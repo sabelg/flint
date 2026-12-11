@@ -123,13 +123,29 @@ struct _Qwen(Movable):
 
 def ultratex_text(root: String, tokens: List[Int], use_gpu: Bool = False) raises -> Tensor:
     """Encode up to 512 tokenizer IDs, including chat framing, using right padding."""
-    if len(tokens) < 1 or len(tokens) > SEQ:
-        raise Error("Expected 1 to 512 Qwen3 chat-template token IDs")
-    for id in tokens:
-        if id < 0 or id >= 151936:
-            raise Error("Qwen3 vocabulary ID out of range")
+    var batch = List[List[Int]]()
+    batch.append(tokens.copy())
+    var out = ultratex_text_batch(root, batch, use_gpu)
+    return out[0].copy()
+
+
+def ultratex_text_batch(root: String, prompts: List[List[Int]], use_gpu: Bool = False) raises -> List[Tensor]:
+    """Encode several token sequences with one resident Qwen3-8B (each [512, 12288])."""
+    for tokens in prompts:
+        if len(tokens) < 1 or len(tokens) > SEQ:
+            raise Error("Expected 1 to 512 Qwen3 chat-template token IDs")
+        for id in tokens:
+            if id < 0 or id >= 151936:
+                raise Error("Qwen3 vocabulary ID out of range")
     var qwen = _Qwen(root, use_gpu)
     var table = qwen.tensor("model.embed_tokens.weight", [151936, WIDTH])
+    var out = List[Tensor]()
+    for tokens in prompts:
+        out.append(_encode(qwen, table, tokens))
+    return out^
+
+
+def _encode(mut qwen: _Qwen, table: Tensor, tokens: List[Int]) raises -> Tensor:
     var x = Tensor.zeros([SEQ, WIDTH])
     for i in range(SEQ):
         var id = tokens[i] if i < len(tokens) else 151643

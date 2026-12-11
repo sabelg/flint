@@ -99,13 +99,16 @@ struct SparkAppState(Resource, Movable):
     var camera_entity: Entity
     var crystal_entity: Entity
     var shot_written: Bool
-    var last_sim_us: Int
-    var last_render_us: Int
+    var sample_tick_us: Int
+    var sample_render_us: Int
     var overlays: FlintDevOverlays
     var tweaks: TweakPanel
     var burst_left: Float32
 
-    def __init__(out self, headless_shots: Bool, shot_out_path: String = "build/shots/flint_spark.png"):
+    def __init__(
+        out self, headless_shots: Bool, shot_out_path: String = "build/shots/flint_spark.png",
+        sample_tick_us: Int = -1, sample_render_us: Int = -1,
+    ):
         self.headless_shots = headless_shots
         self.shot_out_path = shot_out_path
         self.sim_time = Float32(0.0)
@@ -115,8 +118,8 @@ struct SparkAppState(Resource, Movable):
         self.camera_entity = Entity()
         self.crystal_entity = Entity()
         self.shot_written = False
-        self.last_sim_us = 1
-        self.last_render_us = 1
+        self.sample_tick_us = sample_tick_us
+        self.sample_render_us = sample_render_us
         self.overlays = FlintDevOverlays()
         self.overlays.active_backend_name = "TIER0-SIMD"
         self.overlays.show_profiler = True
@@ -391,8 +394,10 @@ def _sys_spark_update(
                 cos(heading) * cos(height), sin(height), sin(heading) * cos(height)
             ).normalized()
 
-    state.last_sim_us = max(1, Int((get_time() - t0) * 1_000_000.0))
-    state.overlays.tick_us = state.last_sim_us
+    state.overlays.tick_us = (
+        state.sample_tick_us if state.sample_tick_us >= 0
+        else max(1, Int((get_time() - t0) * 1_000_000.0))
+    )
     state.overlays.fps = max(1, Int(Float32(1.0) / max(Float32(0.001), dt)))
 
 
@@ -433,7 +438,10 @@ def _sys_spark_present_or_shot(
             2,
         )
 
-    state.overlays.render_us = max(1, Int((get_time() - t_ren) * 1_000_000.0) + 120)
+    state.overlays.render_us = (
+        state.sample_render_us if state.sample_render_us >= 0
+        else max(1, Int((get_time() - t_ren) * 1_000_000.0) + 120)
+    )
     state.overlays.render(renderer.cpu_canvas)
     if not state.headless_shots:
         state.tweaks.render(renderer.cpu_canvas)
@@ -631,10 +639,12 @@ def _populate_spark_scene(mut app: EngineApp, headless_shots: Bool):
     )
 
 
-def main():
+def main() raises:
     var headless_shots = False
     var headless_smoke = False
     var out_png = String("")
+    var sample_tick_us = -1
+    var sample_render_us = -1
     var args = argv()
     var ai = 1
     while ai < len(args):
@@ -643,12 +653,22 @@ def main():
             headless_shots = True
         elif a == "--headless-smoke":
             headless_smoke = True
+        elif a == "--profiler-sample-us":
+            if ai + 2 >= len(args):
+                raise Error("--profiler-sample-us needs tick and render microseconds")
+            sample_tick_us = Int(String(args[ai + 1]))
+            sample_render_us = Int(String(args[ai + 2]))
+            if min(sample_tick_us, sample_render_us) < 0 or max(sample_tick_us, sample_render_us) > 2147483647:
+                raise Error("profiler samples must be nonnegative 32-bit microseconds")
+            ai += 2
         elif a == "--out" and ai + 1 < len(args):
             out_png = String(args[ai + 1])
             ai += 1
         ai += 1
 
     var is_headless_run = headless_shots or headless_smoke
+    if sample_tick_us >= 0 and not is_headless_run:
+        raise Error("--profiler-sample-us requires a headless capture")
     var target_png = out_png
     if target_png.byte_length() == 0:
         target_png = "/tmp/flint_spark_smoke.png" if (headless_smoke and not headless_shots) else "build/shots/flint_spark.png"
@@ -678,7 +698,9 @@ def main():
 
     _ = app.register_component[SparkOrbitComponent]()
     _ = app.register_component[CrystalSatComponent]()
-    app.insert_resource[SparkAppState](SparkAppState(is_headless_run, target_png))
+    app.insert_resource[SparkAppState](
+        SparkAppState(is_headless_run, target_png, sample_tick_us, sample_render_us)
+    )
 
     _ = app.add_system(STAGE_PRE_UPDATE, "spark.pre_resize", _sys_spark_pre_resize, exclusive=True)
     _ = app.add_system(STAGE_UPDATE, "spark.update", _sys_spark_update, exclusive=True)

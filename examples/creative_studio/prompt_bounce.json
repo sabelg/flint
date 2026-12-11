@@ -1,0 +1,16 @@
+{
+  "steps": [
+    {
+      "id": "ball",
+      "workflow": "text-video",
+      "options": {
+        "prompt": "A simple colorful 3D animation of a scarlet ball bouncing. Single matte red sphere in the middle of a gray studio. It drops, squashes on impact with the floor, springs up, reaches the top and falls again. All of the motion is visible in a fixed wide shot.",
+        "width": 640,
+        "height": 384,
+        "frames": 81,
+        "fps": 24,
+        "seed": 7
+      }
+    }
+  ]
+}

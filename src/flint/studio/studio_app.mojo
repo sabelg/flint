@@ -122,6 +122,7 @@ from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeMesh, NativeModel
 from flint.procedural.model_assembly import evaluate_model_source
 from flint.studio.model_source import StudioModelSource, model_part_fingerprint
+from flint.studio.creative_panel import CreativePanel
 from flint.studio.model_inspector import ModelInspectorState
 from flint.audio.qoa import decode_qoa
 from flint.camera.rig import CAM_MODE_FREE_FLY, CAM_MODE_ORBIT_FOLLOW, CameraRig
@@ -713,6 +714,7 @@ from flint.studio.studio_workspace import (
     PANEL_TIMELINE,
     WorkspacePresetManager,
     build_workspace_dockspace,
+    build_creative_dockspace,
 )
 from flint.studio.viewport_hud import (
     HDR_ACT_AGENT_TOGGLE,
@@ -2539,6 +2541,7 @@ struct FlintStudioState(Movable):
     var code_drawer: CodeDrawer
     var mocap: MocapStudioState
     var _mocap_initialized: Bool
+    var creative: CreativePanel
     var model_inspector: ModelInspectorState
     var art_jobs: JobRunner
     var code_build_jobs: JobRunner
@@ -2789,6 +2792,7 @@ struct FlintStudioState(Movable):
         self.code_drawer = CodeDrawer()
         self.mocap = MocapStudioState()
         self._mocap_initialized = False
+        self.creative = CreativePanel()
         self.model_inspector = ModelInspectorState()
         self.art_jobs = JobRunner()
         self.code_build_jobs = JobRunner()
@@ -4795,7 +4799,19 @@ struct FlintStudioState(Movable):
             canon = PANEL_AGENTS
         elif low == "hierarchy" or low == "outliner":
             canon = PANEL_HIERARCHY
+        elif low == "creative" or low == "creative studio":
+            self.creative.visible = True
+            self.creative.refresh(self.project_root)
+            if self.creative.runs:
+                self.creative.inspect(self.project_root, self.creative.runs[self.creative.selected].copy())
+            self.dock = build_creative_dockspace()
+            self.dock.solve_layout(RectF(0,STUDIO_HEADER_BAR_H,self._last_screen_w,max(Float32(64),self._last_screen_h-STUDIO_HEADER_BAR_H-STUDIO_STATUS_BAR_H)))
+            self.ui_ctx.cached_rects.clear()
+            self.ui_ctx.cached_scroll_rects.clear()
+            self.ui_ctx.cached_rect_epochs.clear()
+            canon = "Creative"
         elif low == "assets" or low == "assetbrowser":
+            self.creative.visible = False
             canon = PANEL_ASSET_BROWSER
         elif low == "code" or low == "codedrawer":
             canon = PANEL_CODE_DRAWER
@@ -9172,12 +9188,29 @@ struct FlintStudioState(Movable):
         self.push_toast("Spawned " + entry.name, 0, 2.0)
         return root_eid
 
+    def place_creative_result(mut self, target: Int = -1) raises -> Int:
+        var asset = self.creative.artifact
+        if not self.creative.reviewed_id or not asset:
+            raise Error("Choose a completed run or production step")
+        if not (asset.endswith(".glb") or asset.endswith(".flmat") or asset.endswith(".wav")):
+            raise Error("Choose a mesh, material or WAV result")
+        var entity = target if target >= 0 else self.selected_entity_id
+        if asset.endswith(".flmat") and entity < 0:
+            raise Error("Select a mesh before applying its material")
+        var path = "creative/runs/" + self.creative.reviewed_id + "/" + asset
+        var placed = self.activate_asset_entry(path, target_entity_id=entity, from_drop=True, project_relative=True)
+        if placed < 0:
+            raise Error("Could not use result on the current selection")
+        self.creative.status = "Used " + path
+        return placed
+
     def activate_asset_entry(
         mut self,
         entry_rel: String,
         target_entity_id: Int = -1,
         drop_pos: Vec3 = Vec3(0.0, 0.0, 0.0),
         from_drop: Bool = False,
+        project_relative: Bool = False,
     ) -> Int:
         """Handles Asset Browser click or Viewport/Inspector drop for `cc0://`, `.flscn`, `.glb`, `.flprefab`, `.flmat`, `.png`/`.jpg`, `.wav`/`.qoa`, `.flrig`, `.flanim`."""
         var entry_low = Self._ascii_lower(String(entry_rel.strip()))
@@ -9188,7 +9221,7 @@ struct FlintStudioState(Movable):
                 drop_pos=drop_pos,
             )
 
-        var rel_path = self._project_rel_for_entry(entry_rel)
+        var rel_path = entry_rel if project_relative else self._project_rel_for_entry(entry_rel)
         var lower = Self._ascii_lower(rel_path)
         var full_path = self._resolve_asset_disk_path(entry_rel)
         var base_name = Self._basename(rel_path)

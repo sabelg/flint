@@ -171,6 +171,16 @@ def _str_list12(
     return out^
 
 
+def build_creative_dockspace() -> DockSpace:
+    """A full-height composer beside the live scene and its Inspector."""
+    var dock = DockSpace()
+    dock.set_dock_style_v2(True)
+    var viewport = _add_dual_viewport(dock)
+    var left = dock.split_node(viewport,DOCK_SPLIT_H,Float32(0.34),_str_list2("Creative",PANEL_ASSET_BROWSER),place_new_first=True)
+    _ = dock.split_node(left[1],DOCK_SPLIT_H,Float32(0.72),_str_list3(PANEL_INSPECTOR,PANEL_HIERARCHY,PANEL_TIMELINE))
+    return dock^
+
+
 def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> DockSpace:
     """Builds a zero-gap `DockSpace` layout for the requested `WORKSPACE_*` preset.
 

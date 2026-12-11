@@ -91,6 +91,7 @@ from flint.ui.context import (
     UI_KEY_TAB,
     UI_KEY_V,
     UiContext,
+    hash_ui_id,
     pack_rgba8,
 )
 from flint.ui.flexbox_dock import DOCK_SPLIT_H, DockSpace, RectF
@@ -1305,6 +1306,24 @@ def run_f14_anim_audio_plugins_and_codecs(mut runner: StudioSuiteRunner, tmp: St
     )
 
 
+def _click_rendered_control(
+    mut studio: FlintStudioState, mut inp: InputState, widget_id: UInt64, width: Int, height: Int
+) -> Bool:
+    var rect = studio.ui_ctx.cached_rects.get(widget_id)
+    if not rect:
+        return False
+    var x = rect.value().center_x()
+    var y = rect.value().center_y()
+    inp.begin_frame()
+    inp.move_mouse(x, y)
+    inp.set_mouse(0, True)
+    studio.render_editor_frame(width, height, input=inp)
+    inp.begin_frame()
+    inp.set_mouse(0, False)
+    studio.render_editor_frame(width, height, input=inp)
+    return True
+
+
 def run_pending_m3_m0_runtime_checks(mut runner: StudioSuiteRunner, tmp: String):
     # 1. F11: StudioPlay blocks Esc and Del in PIE
     var studio = FlintStudioState(headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=160, height=120)
@@ -1518,34 +1537,17 @@ def run_pending_m3_m0_runtime_checks(mut runner: StudioSuiteRunner, tmp: String)
 
     # 5. F13: M0 Spawn Cards (Empty, Cube, Point Light, Camera, etc.) in Asset Browser / Studio UI
     var studio_sc = FlintStudioState(headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=1600, height=900)
-    studio_sc.render_editor_frame(1600, 900)
-    var ab_info = studio_sc.dock.find_panel("AssetBrowser")
-    var ab_rect = ab_info[3]
-    var card_centers_x = List[Float32]()
-    var card_centers_y = List[Float32]()
-    for fi in range(len(studio_sc.ui_ctx.bg_focusables)):
-        var wid = studio_sc.ui_ctx.bg_focusables[fi]
-        var r_opt = studio_sc.ui_ctx.cached_rects.get(wid)
-        if r_opt:
-            var cr = r_opt.value()
-            var cx = cr.center_x()
-            var cy = cr.center_y()
-            if ab_rect.contains(cx, cy):
-                card_centers_x.append(cx)
-                card_centers_y.append(cy)
     var sc_inp = InputState()
-    for ci in range(len(card_centers_x)):
-        sc_inp.begin_frame()
-        sc_inp.move_mouse(card_centers_x[ci], card_centers_y[ci])
-        sc_inp.set_mouse(0, True)
-        studio_sc.render_editor_frame(1600, 900, input=sc_inp)
-        sc_inp.begin_frame()
-        sc_inp.set_mouse(0, False)
-        studio_sc.render_editor_frame(1600, 900, input=sc_inp)
-        # The toolbar's Import / Create buttons open a modal that would swallow the later card clicks.
-        studio_sc.asset_browser_state.dialog = 0
+    # Let the dock settle, then click the named Project controls in their rendered positions.
+    for _ in range(3):
         sc_inp.begin_frame()
         studio_sc.render_editor_frame(1600, 900, input=sc_inp)
+    var browser_id = hash_ui_id(UInt64(0xCBF29CE484222325), "dock:AssetBrowser")
+    var cards_id = hash_ui_id(browser_id, "ab_spawn_cards")
+    var all_cards_present = True
+    for card in [String("card_empty"), String("card_cube"), String("card_point_light"), String("card_camera")]:
+        if not _click_rendered_control(studio_sc, sc_inp, hash_ui_id(cards_id, card), 1600, 900):
+            all_cards_present = False
     var spawned_empty = False
     var spawned_cube = False
     var spawned_point_light = False
@@ -1565,15 +1567,35 @@ def run_pending_m3_m0_runtime_checks(mut runner: StudioSuiteRunner, tmp: String)
             spawned_cube = True
         if (not has_mesh) and (not has_pl) and (not has_cam):
             spawned_empty = True
+    var opened_wide = _click_rendered_control(
+        studio_sc, sc_inp, hash_ui_id(cards_id, "asset_creative_composer"), 1600, 900
+    ) and studio_sc.dock.find_panel("Creative")[2]
+    _ = runner.check("t1_m0_creative_wide_launcher", opened_wide, "Creative Studio button failed to open the dock")
     studio_sc.shutdown()
     _ = runner.check(
         "t1_m0_f13_pending_spawn_cards",
-        spawned_empty and spawned_cube and spawned_point_light and spawned_camera,
-        "empty=" + String(spawned_empty)
+        all_cards_present and spawned_empty and spawned_cube and spawned_point_light and spawned_camera,
+        "cards_present=" + String(all_cards_present) + " empty=" + String(spawned_empty)
         + " cube=" + String(spawned_cube)
         + " point_light=" + String(spawned_point_light)
         + " camera=" + String(spawned_camera),
     )
+
+    var compact = FlintStudioState(headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=1280, height=720)
+    var compact_input = InputState()
+    for _ in range(3):
+        compact_input.begin_frame()
+        compact.render_editor_frame(1280, 720, input=compact_input)
+    var create_id = hash_ui_id(hash_ui_id(browser_id, "ab_toolbar"), "ab_create")
+    var opened_compact = _click_rendered_control(compact, compact_input, create_id, 1280, 720)
+    compact_input.begin_frame()
+    compact.render_editor_frame(1280, 720, input=compact_input)
+    var modal_id = hash_ui_id(UInt64(0xCBF29CE484222325), "modal:ab_dialog")
+    opened_compact = opened_compact and _click_rendered_control(
+        compact, compact_input, hash_ui_id(modal_id, "asset_creative_composer"), 1280, 720
+    ) and compact.dock.find_panel("Creative")[2] and compact.asset_browser_state.dialog == 0
+    _ = runner.check("t1_m0_creative_compact_launcher", opened_compact, "Create menu failed to open the Creative dock")
+    compact.shutdown()
 
     # 6. F14: FlintStudioState installs AnimPlugin & AudioServer
     var studio_plg = FlintStudioState(headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=160, height=120)

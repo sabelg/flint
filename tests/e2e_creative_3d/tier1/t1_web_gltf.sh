@@ -71,7 +71,7 @@ import base64, re, struct, zlib
 from pathlib import Path
 html = Path('swatches.html').read_text()
 raw = zlib.decompress(base64.b64decode(re.search(r'<script id="take"[^>]*>(.*?)</script>', html, re.S)[1]))
-assert struct.unpack_from('<I',raw)[0] == 6
+assert struct.unpack_from('<I',raw)[0] == 7
 cursor = 44
 def read(fmt):
     global cursor
@@ -81,12 +81,20 @@ def read(fmt):
 def count():
     return read('I')[0]
 assert count() == 1, "mesh should be shared by both materials"
-for expected in (12,12,8):
-    assert count()==expected
-    read(f'{expected}f')
+flags = count()
+assert count() == 12
+read('12f')
+assert count() == (8 if (flags & 1) else 12)
+read('8h' if (flags & 1) else '12f')
+assert count() == 8
+read('8e' if (flags & 2) else '8f')
 read(f'{count()}s')
-read(f'{count()}I')
-assert read(f'{count()}f') == (.75,.5)*4
+idx_cnt = count()
+read(f'{idx_cnt}H' if (flags & 4) else f'{idx_cnt}I')
+if (flags & 4) and (idx_cnt & 1):
+    read('H')
+uv1_cnt = count()
+assert read(f'{uv1_cnt}{"e" if (flags & 2) else "f"}') == (.75,.5)*4
 for _ in range(count()):
     w,h = read('2I')
     read(f'{4*w*h}s')
@@ -100,7 +108,7 @@ for _ in range(2):
     read('4I30fI')
     assert read('4I')[0]>0
     selectors.add(count())
-    read('5f')  # dielectric specular, sheen RGB and roughness
+    read('5fI')  # dielectric specular, sheen RGB, roughness, and customShaderId
 assert selectors == {0,1}
 PY
 record_case_pass external_buffers_image_data_uri_and_material_selectors
@@ -183,14 +191,26 @@ raw = zlib.decompress(base64.b64decode(re.search(
     r'<script id="take"[^>]*>(.*?)</script>', Path("packed.html").read_text(), re.S)[1]))
 # Both materials use the same original geometry. Only the second one rotates
 # UV1, so it must retain a distinct geometry after the static transform is baked.
-assert struct.unpack_from("<IIf",raw,44) == (2,12,-.5)
+assert struct.unpack_from("<IIIf",raw,44) == (2,7,12,-.5)
 cursor = 48
 uvs = []
 for _ in range(2):
-    for fmt in ("f","f","f","B","I","f"):
+    flags = struct.unpack_from("<I",raw,cursor)[0]
+    cursor += 4
+    fmts = (
+        "f",
+        "h" if (flags & 1) else "f",
+        "e" if (flags & 2) else "f",
+        "B",
+        "H" if (flags & 4) else "I",
+        "e" if (flags & 2) else "f",
+    )
+    for col_idx, fmt in enumerate(fmts):
         n = struct.unpack_from("<I",raw,cursor)[0]
         values = struct.unpack_from(f"<{n}{fmt}",raw,cursor+4)
         cursor += 4+struct.calcsize(fmt)*n
+        if col_idx == 4 and (flags & 4) and (n & 1):
+            cursor += 2
     uvs.append(values[:2])
 assert sorted((round(u,6),round(v,6)) for u,v in uvs) == [(.375,.5),(.75,.5)], uvs
 PY
@@ -201,14 +221,14 @@ import json
 from pathlib import Path
 path = Path("loose/swatches.gltf")
 doc = json.loads(path.read_text())
-doc["extensionsRequired"] = ["KHR_draco_mesh_compression"]
+doc["extensionsRequired"] = ["KHR_xmp_json_ld"]
 Path("loose/required.gltf").write_text(json.dumps(doc))
 PY
 if "$pack" rejected.flpk loose/required.gltf >required.log 2>&1; then
     echo "Expected failure for an unsupported required extension" >&2
     exit 1
 fi
-grep -q 'Unsupported required glTF extension: KHR_draco_mesh_compression' required.log
+grep -q 'Unsupported required glTF extension: KHR_xmp_json_ld' required.log
 mv "loose/quad data.bin" "loose/unavailable.bin"
 if "$pack" rejected.flpk loose/swatches.gltf >missing.log 2>&1; then
     echo "Expected failure for a missing buffer" >&2

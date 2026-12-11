@@ -24,7 +24,7 @@ def uint():
     return read('I')[0]
 
 version, _, count = read('3I')
-assert version == 6 and count == 1
+assert version == 7 and count == 1
 eye, target, (fov, ortho) = read('3f'), read('3f'), read('2f')
 assert not ortho
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -44,12 +44,28 @@ def position(v):
 
 meshes = []
 for _ in range(uint()):
+    flags = uint()
     xyz = read(f'{uint()}f')
-    normals = read(f'{uint()}f')
-    uv = read(f'{uint()}f')
+    normals_raw = read(f'{uint()}{"h" if (flags & 1) else "f"}')
+    if flags & 1:
+        normals = []
+        for i in range(0, len(normals_raw), 2):
+            ox = normals_raw[i] / 32767.0
+            oy = normals_raw[i + 1] / 32767.0
+            oz = 1.0 - abs(ox) - abs(oy)
+            if oz < 0.0:
+                ox, oy = (1.0 - abs(oy)) * (-1.0 if ox < 0.0 else 1.0), (1.0 - abs(ox)) * (-1.0 if oy < 0.0 else 1.0)
+            ln = (ox * ox + oy * oy + oz * oz) ** 0.5 or 1.0
+            normals.extend((ox / ln, oy / ln, oz / ln))
+    else:
+        normals = normals_raw
+    uv = read(f'{uint()}{"e" if (flags & 2) else "f"}')
     read(f'{uint()}s')
-    indices = read(f'{uint()}I')
-    read(f'{uint()}f')
+    idx_cnt = uint()
+    indices = read(f'{idx_cnt}{"H" if (flags & 4) else "I"}')
+    if (flags & 4) and (idx_cnt & 1):
+        read('H')
+    read(f'{uint()}{"e" if (flags & 2) else "f"}')
     mesh = bpy.data.meshes.new("Reference surface")
     mesh.from_pydata([position(xyz[i:i+3]) for i in range(0,len(xyz),3)], [],
                      [indices[i:i+3][::-1] for i in range(0,len(indices),3)])
@@ -142,6 +158,8 @@ for label in ("Enamel","Glazing","Chrome"):
     blend=uint()
     maps=read('4I')
     read('I5f')
+    if version >= 7:
+        uint()
     mesh=meshes[mesh_id].copy()
     obj=bpy.data.objects.new(label,mesh);scene.collection.objects.link(obj)
     obj.location=position(matrix[12:15])

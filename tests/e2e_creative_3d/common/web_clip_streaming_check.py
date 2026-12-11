@@ -28,13 +28,27 @@ def blob(html, name):
 def split_take(data):
     # Return the exact geometry prefix, texture table and remaining frame/lighting data.
     version, = struct.unpack_from('<I', data)
-    assert version == 6
+    assert version == 7
     count, = struct.unpack_from('<I', data, 44)
     cursor = 48
     for _ in range(count):
-        for stride in (4, 4, 4, 1, 4, 4):
+        flags, = struct.unpack_from('<I', data, cursor)
+        cursor += 4
+        strides = (
+            4,
+            2 if (flags & 1) else 4,
+            2 if (flags & 2) else 4,
+            1,
+        )
+        for stride in strides:
             length, = struct.unpack_from('<I', data, cursor)
             cursor += 4 + length * stride
+        idx_cnt, = struct.unpack_from('<I', data, cursor)
+        cursor += 4 + idx_cnt * (2 if (flags & 4) else 4)
+        if (flags & 4) and (idx_cnt & 1):
+            cursor += 2
+        uv1_cnt, = struct.unpack_from('<I', data, cursor)
+        cursor += 4 + uv1_cnt * (2 if (flags & 2) else 4)
     prefix = data[:cursor]
     count, = struct.unpack_from('<I', data, cursor)
     cursor += 4

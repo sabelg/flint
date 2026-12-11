@@ -33,6 +33,10 @@ from flint.assets.glb_native import parse_native_glb
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.image import decode_png, encode_png, write_png
 from flint.assets.jpeg import decode_image_auto
+from flint.studio.creative_jobs import _receipt, _reserve, _live_args, run_creative_worker
+from flint.studio.creative_panel import CreativeWorkflow, creative_workflows
+from flint.studio.creative_render import save_creative_text
+from flint.studio.model_inspector import model_inspector_json
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote, json_text
 from flint.assets.mesh_builder import MeshBuilder
@@ -2212,6 +2216,63 @@ struct McpServerV2(Movable, McpTransportHandler):
 
     # ---- Modularized 4-Domain Studio MCP Tool Dispatch ----
 
+    def submit_creative(mut self, mut studio: FlintStudioState, mut assets: AssetServer, mut pool: JobPool,
+                        lane: CreativeWorkflow, title: String, options: String, background: Bool) raises -> String:
+        var root = real_path(self.workspace_root)[1]
+        var doc = model_inspector_json(options)
+        if not doc.valid or doc.root < 0 or doc.nodes[doc.root].kind != 5:
+            raise Error("Workflow options must be a JSON object")
+        var id = _reserve(root)
+        var relative = "creative/runs/"+id
+        var dir = root+"/"+relative
+        var name = title if title else lane.title
+        save_creative_text(dir+"/request.json",'{"workflow":'+json_quote(lane.key)+',"title":'+json_quote(name)+',"options":'+json_text(doc,doc.root)+'}')
+        _receipt(dir,"running",name,"")
+        try:
+            if not lane.tool:
+                if background:
+                    var exe = real_path("/proc/self/exe")
+                    var args = List[String]()
+                    args.append(exe[1])
+                    args.append("--creative-worker")
+                    args.append(root.copy())
+                    args.append(id.copy())
+                    if not studio.creative.process.start_argv(args,root,dir+"/worker.log"):
+                        raise Error("Could not start native worker")
+                    studio.creative.active_id = id.copy()
+                else:
+                    _ = run_creative_worker(root,id)
+                return id
+            var target = String("")
+            var key = String("")
+            if lane.key == "image" or lane.key == "multiview" or lane.key == "turntable":
+                key = "output_path"
+                target = "orbit.gif" if lane.key == "turntable" else "preview.png"
+            elif lane.key == "mesh":
+                key = "output_glb_path"
+                target = "model.glb"
+            elif lane.key == "scene-film":
+                key = "output"
+                target = "sequence"
+            var input = model_inspector_json(_live_args(doc,key,relative+"/"+target))
+            var result = self._dispatch_tool_call(lane.tool,input,input.root,studio,assets,pool,False,0)
+            if result[0]:
+                _receipt(dir,"failed",name,result[1])
+            else:
+                if lane.key == "blockout":
+                    var base = studio.scene.save_flscnb_bytes(studio.app.world,studio.registry)
+                    var snapshot = studio._compose_flscnb_with_art_meta(base)
+                    if not snapshot[0] or not write_file_durable(dir+"/layout.flscnb",snapshot[1]):
+                        raise Error("Could not save layout snapshot")
+                    target = "layout.flscnb"
+                if target and file_size(dir+"/"+target) < 0:
+                    raise Error("The requested output is missing")
+                _receipt(dir,"complete",name,target,result[1])
+        except error:
+            _receipt(dir,"failed",name,String(error))
+        return id
+
+
     def _dispatch_tool_call_inner(
         mut self,
         tool_name: String,
@@ -2224,6 +2285,60 @@ struct McpServerV2(Movable, McpTransportHandler):
         ren_ptr: Int,
         record_undo: Bool = True,
     ) -> Tuple[Bool, String]:
+        if tool_name == "creative.workflows":
+            var rows = List[String]()
+            for lane in creative_workflows():
+                rows.append('{"workflow":'+json_quote(lane.key)+',"name":'+json_quote(lane.title)+',"defaults":'+lane.options+'}')
+            return (False,'{"workflows":['+String(",").join(rows)+']}')
+        if tool_name == "creative.run":
+            var key = doc.text(doc.object_get(args_node,"workflow"))
+            for lane in creative_workflows():
+                if lane.key == key:
+                    var opts = doc.object_get(args_node,"options")
+                    try:
+                        var id = self.submit_creative(studio,assets,pool,lane,doc.text(doc.object_get(args_node,"title")),json_text(doc,opts) if opts >= 0 else lane.options, False)
+                        var receipt = parse_json(read_bytes(self.workspace_root+"/creative/runs/"+id+"/run.json"))
+                        return (receipt.text(receipt.object_get(receipt.root,"state")) != "complete",'{"id":'+json_quote(id)+',"run":'+json_text(receipt,receipt.root)+'}')
+                    except e:
+                        return (True,'{"error":'+json_quote(String(e))+'}')
+            return (True,'{"error":"Unknown creative workflow"}')
+        if tool_name == "creative.place":
+            var id = doc.text(doc.object_get(args_node, "id"))
+            var step = doc.text(doc.object_get(args_node, "step"))
+            try:
+                studio.creative.refresh(self.workspace_root)
+                if id not in studio.creative.runs:
+                    raise Error("Unknown saved run")
+                studio.creative.inspect(self.workspace_root, id)
+                if step:
+                    if step not in studio.creative.step_ids:
+                        raise Error("Unknown production step")
+                    for i in range(len(studio.creative.step_ids)):
+                        if studio.creative.step_ids[i] == step:
+                            studio.creative.step = i
+                            studio.creative.inspect_step()
+                            break
+                var artifact = studio.creative.artifact
+                if not artifact:
+                    raise Error("This run has no completed artifact")
+                _ = sanitize_output_path(self.workspace_root, "creative/runs/"+id+"/"+artifact)
+                var eid = studio.place_creative_result(doc.integer(doc.object_get(args_node,"entity_id"),-1))
+                return (False, '{"ok":true,"entity_id":'+String(eid)+'}')
+            except error:
+                return (True, '{"ok":false,"error":'+json_quote(String(error))+'}')
+        if tool_name == "creative.history":
+            try:
+                var dir = sanitize_output_path(self.workspace_root,"creative/runs")
+                var rows = List[String]()
+                for id in list_directory(dir):
+                    var path = sanitize_output_path(self.workspace_root,"creative/runs/"+id+"/run.json")
+                    if file_size(path) > 0:
+                        var receipt = parse_json(read_bytes(path))
+                        if receipt.valid:
+                            rows.append('{"id":'+json_quote(id)+',"title":'+json_quote(receipt.text(receipt.object_get(receipt.root,"title")))+',"state":'+json_quote(receipt.text(receipt.object_get(receipt.root,"state")))+'}')
+                return (False,'{"runs":['+String(",").join(rows)+']}')
+            except e:
+                return (True,'{"error":'+json_quote(String(e))+'}')
         if (
             tool_name == "ecs.query_entities"
             or tool_name == "ecs.inspect_components"

@@ -36,3 +36,43 @@ The six districts use editable Mojo meshes. The material generators `bazaar_fini
 The reversible line-inspection trolley waits at the Copper Bazaar and follows the surveyor. Its drive accelerates and brakes, its chassis leans on the wheelsets, and its optical head pauses briefly on each reading. Each district has its own camera, exposure, sun strength and haze settings in `main.web.html`. They blend across the bridges in either direction.
 
 The glass arcades, elevated camera and inspectable machine take inspiration from [@anshuc’s robot city shared by Cheer AI Agents](https://x.com/learnwithcheer/status/2125221144827416964).
+
+### Editable seed stall
+
+Open [Seed Merchant](https://sabelg.github.io/flint/fern-stall/) to arrange a potted fern, seed canister and lantern. Drag a prop onto a support or choose **Place on**. **Duplicate**, **Undo**, and **Redo** work across the counter, upper shelf, and floor. **Save layout** stores the placements on the current browser origin. **Reopen saved** restores them. **Download JSON** and **Open JSON** carry a layout between devices. Walking uses the separate counter collider. Front and aisle reference cameras offer an opacity overlay and accept an aligned local photo. Amber markers identify sampled architecture hidden from both authored views. The front clean plate shows the counter without the three props.
+
+The editable [project manifest](../../art_gallery/fern-stall/project.json) records asset IDs, source evidence, mesh files, per-instance transforms, the reference camera, collider, units and both backdrop resolutions. The seed merchant storefront uses the existing Fern Exchange art. The three-dimensional counter and small canopy are artist-authored. Hidden surfaces are modeled. The source and clean plate are rendered from that geometry.
+
+From the repository root, the agent workflow is:
+
+```bash
+python3 tools/flint_cli.py picture-world build
+python3 tools/flint_cli.py picture-world build --asset canister --rebuild
+python3 tools/flint_cli.py picture-world build --asset reference
+python3 -m http.server --directory examples/art_gallery 8000
+```
+
+Open `http://localhost:8000/fern-stall/`. Jobs verify the source and output hashes on subsequent runs. The builder stores per-project receipts in `build/picture-world/` and publishes each output by atomic rename. A failed rerun keeps the previous usable file. Building the reference resolves its mesh and desktop-plate dependencies. The camera capture uses Chrome and Pillow. To build another local project, supply `--project path/to/project.json`. Build recipes identify trusted local Mojo source paths relative to the repository. Mesh paths, plate pages, and SPZ variants are relative to the manifest.
+
+The desktop canopy has 1,200 Gaussians and the mobile canopy has 300. Both core SPZ v4 files were encoded from an original arrangement with Niantic's [reference encoder](https://github.com/nianticlabs/spz/tree/d5abdee9b37c426a0b66b961c3d43b5857a24f4f). The engine reads gzip SPZ v1–3 and Zstandard core v4 through `stage.load_splats(path)`. It uses the file's default right/up/back axes, retains SH through degree 3 and rejects extension-bearing files. Use a compatible SPZ for each variant when authoring another backdrop. The web export embeds the decoded cloud, so the gallery works without a generation service.
+
+Run the interactive regression with `python3 tests/e2e_creative_3d/common/fern_stall_browser.py`. It exercises desktop mouse and emulated touch input, all three instances, saved and imported layouts, and the counter collider.
+
+
+The [two-lantern layout](https://sabelg.github.io/flint/fern-stall/?example=shelf) starts with a duplicate on the upper shelf. **Copy layout link** carries a snapshot to another browser. **Save layout** on the receiving device keeps future edits. Version 1 files reopen with their original three placements on the counter.
+
+**Arrange with an instruction** previews a proposed layout. Switch between the two views before applying all changes as one undoable edit. The local command vocabulary supports duplication, placement and moving one prop beside another. External agents can use the same validated operations from the browser:
+
+```js
+await flintStall.preview([{action:"duplicate", id:"lamp-01", surface:"shelf"}])
+```
+
+Press **Apply** or **Cancel** in the editor. For exact placements use `{action:"move", id:"lamp-01", surface:"shelf", x:0.8, z:-1.16}`. `flintStall.layout()` returns committed placements while a preview is open. Run `python3 tests/e2e_creative_3d/common/fern_shelf_browser.py` to exercise shelf placement, history, desktop file download and mobile browser import.
+
+### Whole-market editor
+
+[Open Fern Exchange Market](https://sabelg.github.io/flint/fern-stall/market.html) to edit twelve merchant bays in Exchange Hall and Copper Bazaar. **Visit stall** frames a counter. **Market inventory** selects a particular prop, including stock at another counter. Choose a destination and press **Move prop** to carry it to the same kind of support there. You can also drag props between visible supports. Collision checks, rotating, duplicating, instruction previews, lights, references and undo/redo use the same editor as Seed Merchant. For example, enter “Move the lantern to the Brass Factors upper shelf” and review the proposed move.
+
+**Save market** keeps all stalls in this browser. **Copy market link** makes a snapshot you can open on another device and save there. **Download JSON** and **Open JSON** transfer the same inventory. On the first visit, an existing Seed Merchant save in this browser supplies the seed stall's stock. The market keeps a separate save from then on.
+
+The market plate is modeled in `market_plate.mojo`. Run `python3 examples/sketches/fern_exchange/build_market.py` to rebuild its browser export and reference images. Run `python3 tests/e2e_creative_3d/common/fern_market_browser.py` to test a desktop-to-mobile handoff.

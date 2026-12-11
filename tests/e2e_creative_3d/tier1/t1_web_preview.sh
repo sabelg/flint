@@ -47,7 +47,7 @@ def read_take(path):
     html = Path(path).read_text()
     assert 'getContext("webgl2"' in html and "Reset view" in html
     raw = zlib.decompress(base64.b64decode(re.search(r'<script id="take"[^>]*>(.*?)</script>', html, re.S).group(1)))
-    assert struct.unpack_from("<III", raw) == (6, 12, 3)
+    assert struct.unpack_from("<III", raw) == (7, 12, 3)
     cursor = 44
     def read(fmt):
         nonlocal cursor
@@ -58,10 +58,27 @@ def read_take(path):
         return read('I')[0]
     meshes = []
     for _ in range(u32()):
-        pos, normals, uv = (read(f'{u32()}f') for _ in range(3))
+        flags = u32()
+        pos = read(f'{u32()}f')
+        normals_raw = read(f'{u32()}{"h" if (flags & 1) else "f"}')
+        if flags & 1:
+            normals = []
+            for i in range(0, len(normals_raw), 2):
+                ox = normals_raw[i] / 32767.0
+                oy = normals_raw[i + 1] / 32767.0
+                oz = 1.0 - abs(ox) - abs(oy)
+                if oz < 0.0:
+                    ox, oy = (1.0 - abs(oy)) * (-1.0 if ox < 0.0 else 1.0), (1.0 - abs(ox)) * (-1.0 if oy < 0.0 else 1.0)
+                normals.extend((ox, oy, oz))
+        else:
+            normals = normals_raw
+        uv = read(f'{u32()}{"e" if (flags & 2) else "f"}')
         colors = read(f'{u32()}s')[0]
-        indices = read(f'{u32()}I')
-        uv1 = read(f'{u32()}f')
+        idx_cnt = u32()
+        indices = read(f'{idx_cnt}{"H" if (flags & 4) else "I"}')
+        if (flags & 4) and (idx_cnt & 1):
+            read('H')
+        uv1 = read(f'{u32()}{"e" if (flags & 2) else "f"}')
         assert len(uv1) in (0, 2*len(pos)//3)
         assert len(normals) in (0,len(pos))
         assert len(uv) in (0, 2*len(pos)//3)
@@ -91,6 +108,7 @@ def read_take(path):
             maps = read('4I')
             assert u32() == 0  # This sketch uses the default UV set.
             read('5f')  # dielectric specular, sheen RGB and roughness
+            u32()       # Scene v7 customShaderId
             assert all(m == 0 or m in textures for m in maps)
             draws.append((xf, material, maps))
         frames.append((radiance, env, lights, draws))

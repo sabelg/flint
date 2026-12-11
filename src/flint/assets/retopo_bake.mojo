@@ -227,6 +227,8 @@ struct RetopoConfig(Copyable, Movable):
     var uv_seam_weight: Float32
     var preserve_skin: Bool
     var max_error: Float64
+    var retain_endpoints: Bool
+    var fixed_vertices: List[Int]
 
     def __init__(
         out self,
@@ -245,6 +247,8 @@ struct RetopoConfig(Copyable, Movable):
         self.uv_seam_weight = uv_seam_weight
         self.preserve_skin = preserve_skin
         self.max_error = max_error
+        self.retain_endpoints = False
+        self.fixed_vertices = List[Int]()
 
 
 struct MeshTopologyStats(Copyable, ImplicitlyCopyable, Movable):
@@ -264,6 +268,7 @@ struct MeshTopologyStats(Copyable, ImplicitlyCopyable, Movable):
 
 struct RetopoResult(Copyable, Movable):
     var mesh: NativeMesh
+    var source_vertices: List[Int]
     var input_faces: Int
     var output_faces: Int
     var collapses_performed: Int
@@ -272,6 +277,7 @@ struct RetopoResult(Copyable, Movable):
 
     def __init__(out self):
         self.mesh = NativeMesh()
+        self.source_vertices = List[Int]()
         self.input_faces = 0
         self.output_faces = 0
         self.collapses_performed = 0
@@ -485,6 +491,20 @@ def _recompute_smooth_normals(mut mesh: NativeMesh):
             mesh.normals[v * 3 + 1] = Float32(1.0)
 
 
+def _collapse_target(
+    q: Quadric4, positions: List[Vec3], fixed: List[Bool], retain_endpoints: Bool,
+    mut u: Int, mut v: Int,
+) -> Tuple[Vec3, Float64]:
+    # The compact mesh maps its surviving slot u back to the authored vertex.
+    if retain_endpoints or fixed[u] or fixed[v]:
+        if fixed[v] or (not fixed[u] and q.eval(positions[v]) < q.eval(positions[u])):
+            var swap = u
+            u = v
+            v = swap
+        return (positions[u], q.eval(positions[u]))
+    return q.optimal_point(positions[u], positions[v])
+
+
 def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
     """Skin-aware Garland-Heckbert QEM edge-collapse decimation on `NativeMesh`."""
     var res = RetopoResult()
@@ -492,6 +512,8 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
     var fc = len(src.indices) // 3
     res.input_faces = fc
     if vc == 0 or fc == 0:
+        for i in range(vc):
+            res.source_vertices.append(i)
         res.mesh = src.copy()
         res.stats = inspect_mesh_topology(res.mesh)
         return res^
@@ -500,6 +522,8 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
     if target <= 0:
         target = max(4, Int(Float32(fc) * max(Float32(0.02), min(Float32(1.0), cfg.ratio))))
     if target >= fc:
+        for i in range(vc):
+            res.source_vertices.append(i)
         res.mesh = src.copy()
         res.output_faces = fc
         res.stats = inspect_mesh_topology(res.mesh)
@@ -521,6 +545,10 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
 
     var tris = src.indices.copy()
     var tri_alive = List[Bool](length=fc, fill=True)
+    var fixed = List[Bool](length=vc, fill=False)
+    for index in cfg.fixed_vertices:
+        if index >= 0 and index < vc:
+            fixed[index] = True
     var vert_alive = List[Bool](length=vc, fill=True)
     var active_faces = fc
 
@@ -621,8 +649,10 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
             if ek in seen_edges:
                 continue
             seen_edges[ek] = True
+            if fixed[u] and fixed[v]:
+                continue
             var qsum = quads[u] + quads[v]
-            var opt = qsum.optimal_point(pos[u], pos[v])
+            var opt = _collapse_target(qsum, pos, fixed, cfg.retain_endpoints, u, v)
             var cand_p = opt[0]
             var raw_err = opt[1]
             var cost = raw_err + 1.0e-7 * Float64((pos[v] - pos[u]).length_squared())
@@ -657,7 +687,9 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
         var best_raw_err = top.raw_err
 
         # Seam-locking: if one endpoint is a UV seam vertex and the other is interior, snap collapse onto seam
-        if is_uv_seam_vert[best_u] and not is_uv_seam_vert[best_v]:
+        if cfg.retain_endpoints or fixed[best_u]:
+            best_pt = pos[best_u]
+        elif is_uv_seam_vert[best_u] and not is_uv_seam_vert[best_v]:
             best_pt = pos[best_u]
         elif is_uv_seam_vert[best_v] and not is_uv_seam_vert[best_u]:
             best_pt = pos[best_v]
@@ -753,8 +785,10 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
             var nb = new_neighbors[ni]
             var u = best_u if best_u < nb else nb
             var v = nb if best_u < nb else best_u
+            if fixed[u] and fixed[v]:
+                continue
             var qsum = quads[u] + quads[v]
-            var opt = qsum.optimal_point(pos[u], pos[v])
+            var opt = _collapse_target(qsum, pos, fixed, cfg.retain_endpoints, u, v)
             var cand_p = opt[0]
             var raw_err = opt[1]
             var cost = raw_err + 1.0e-7 * Float64((pos[v] - pos[u]).length_squared())
@@ -823,6 +857,7 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
             if remap[vi] < 0:
                 var new_id = len(out.positions) // 3
                 remap[vi] = new_id
+                res.source_vertices.append(vi)
                 out.positions.append(pos[vi].x)
                 out.positions.append(pos[vi].y)
                 out.positions.append(pos[vi].z)

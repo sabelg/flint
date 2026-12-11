@@ -223,14 +223,28 @@ struct UltraTexVAE(Movable):
     var scale: Tensor
 
     def __init__(out self, base_path: String, decoder_path: String) raises:
-        self.base = SafeTensorWeights(base_path, 1 << 30)
-        self.decoder = SafeTensorWeights(decoder_path, 1 << 30)
+        self = Self(
+            SafeTensorWeights(base_path, 1 << 30),
+            SafeTensorWeights(decoder_path, 1 << 30),
+            env_now("FLINT_ULTRATEX_GPU") == "1",
+        )
+
+    def __init__(
+        out self,
+        var base: SafeTensorWeights,
+        var decoder: SafeTensorWeights,
+        use_gpu: Bool,
+    ) raises:
+        """`base` supplies the latent batch-norm statistics (and the encoder, if used);
+        `decoder` holds BFL-named decoder tensors without a `decoder.` prefix."""
+        self.base = base^
+        self.decoder = decoder^
         self.mean = self.base.tensor("bn.running_mean", [128])
         self.scale = self.base.tensor("bn.running_var", [128])
         for i in range(128):
             self.scale.f[i] = sqrt(self.scale.f[i] + 1e-4)
         self.gpu = List[UltraTexVaeGpu]()
-        if env_now("FLINT_ULTRATEX_GPU") == "1":
+        if use_gpu:
             var device = UltraTexVaeGpu()
             if device.ctx.target.is_nvidia_gpu():
                 self.gpu.append(device^)

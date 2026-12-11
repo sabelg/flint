@@ -106,7 +106,21 @@ def test_closed_loop_constraints_and_contact_sheet() raises:
     assert_equal(Int(sheet.png_bytes[3]), 0x47)
 
 
+def test_bone_outside_component_keeps_distance() raises:
+    var level = BrushLevel()
+    _ = level.add_box(Vec3(-0.1, 0, -0.1), Vec3(0.1, 1, 0.1))
+    var mesh = level.build_mesh()
+    var bones = List[RigBoneSegment]()
+    bones.append(RigBoneSegment("local", -1, Vec3(0, 0, 0), Vec3(0, 1, 0)))
+    bones.append(RigBoneSegment("far", -1, Vec3(2, 0, 0), Vec3(2, 1, 0)))
+    var bound = bind_mesh_geodesic_voxel(mesh, bones)
+    for i in range(len(bound.mesh.weights)):
+        if bound.mesh.joints[i] == 1:
+            assert_true(bound.mesh.weights[i] < 0.02, "remote limb influences a separate fitted part")
+
+
 def main() raises:
+    test_bone_outside_component_keeps_distance()
     test_geodesic_voxel_prevents_leg_bleed()
     test_closed_loop_constraints_and_contact_sheet()
     print("[PASS] test_flint_v5_geodesic_rig")

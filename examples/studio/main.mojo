@@ -21,6 +21,11 @@ powered by the unified Engine v5 spine (`EngineApp`, `WindowPlugin`, `TransformP
   - **`--mcp-connect <sock_path>`**:
     Pure-Mojo bidirectional `stdio <-> AF_UNIX` MCP proxy for live Studio Unix socket sessions.
 """
+from flint.studio.creative_actions import tick_creative
+from flint.studio.creative_jobs import run_creative_worker
+from flint.studio.creative_panel import creative_workflows
+from flint.assets.json import parse_json
+from flint.assets.json_write import json_text
 from flint.studio.autosave import recovery_original
 from flint.studio.model_inspector_actions import dispatch_model_inspector
 from std.collections import List
@@ -359,6 +364,10 @@ def _run_studio() raises -> Int:
     var smoke_h = 0
 
     var args = argv()
+    var creative_lane = String("")
+    var creative_options = String("")
+    if len(args) == 4 and String(args[1]) == "--creative-worker":
+        return run_creative_worker(String(args[2]),String(args[3]))
     var exe_path = String(args[0]) if len(args) > 0 else String("flint-studio")
     # Hidden child-process mode: an MCP `assets.list_and_cook` run off the editor's UI thread.
     if len(args) >= 2 and String(args[1]) == MCP_COOK_WORKER_FLAG:
@@ -369,7 +378,16 @@ def _run_studio() raises -> Int:
     var ai = 1
     while ai < len(args):
         var a = String(args[ai])
-        if a == "--mcp-stdio":
+        if a == "--creative" or a == "--creative-options":
+            if ai + 1 >= len(args):
+                print("Missing value for "+a)
+                return 2
+            ai += 1
+            if a == "--creative":
+                creative_lane = String(args[ai])
+            else:
+                creative_options = String(args[ai])
+        elif a == "--mcp-stdio":
             mcp_stdio = True
         elif a == "--mcp-connect":
             if ai + 1 >= len(args):
@@ -534,7 +552,7 @@ def _run_studio() raises -> Int:
                 print("[Flint Studio] ERROR: " + ver_check[1])
                 return 1
 
-    var is_headless = mcp_stdio or headless_smoke or shots_mode or gallery_mode
+    var is_headless = Bool(creative_lane) or mcp_stdio or headless_smoke or shots_mode or gallery_mode
     var out_w = 1280 if is_headless else 1920
     var out_h = 720 if is_headless else 1080
     var render_tier = RENDER_TIER_0_HEADLESS_SIMD if mcp_stdio else RENDER_TIER_2_AAA_VISBUFFER_RT
@@ -619,6 +637,29 @@ def _run_studio() raises -> Int:
     if self_exe[0]:
         mcp.cook_helper_exe = self_exe[1]
 
+    if creative_lane:
+        var workers = JobPool()
+        _ = workers.start(2)
+        var rc = 2
+        for lane in creative_workflows():
+            if creative_lane == "list":
+                print(lane.key, lane.title, lane.options)
+                rc = 0
+            elif lane.key == creative_lane:
+                try:
+                    var id = mcp.submit_creative(studio, assets, workers, lane, "", creative_options if creative_options else lane.options, False)
+                    var receipt = project_root + "/creative/runs/" + id + "/run.json"
+                    var saved = parse_json(read_bytes(receipt))
+                    print(receipt)
+                    print(json_text(saved,saved.root))
+                    rc = 0 if saved.text(saved.object_get(saved.root,"state")) == "complete" else 1
+                except error:
+                    print(String(error))
+                    rc = 1
+                break
+        workers.stop()
+        studio.shutdown()
+        return rc
     if mcp_stdio:
         studio.allow_lazy_headless_vulkan = True
         mcp.suppress_stdio_on_gpu_init = True
@@ -879,6 +920,7 @@ def _run_studio() raises -> Int:
         var now = get_time()
         var dt = Float32(min(0.05, max(0.001, now - t_last)))
         t_last = now
+        tick_creative(mcp,studio,assets,mcp_pool)
         dispatch_model_inspector(mcp, studio)
         _ = studio.tick_autosave(dt)
 
@@ -1140,6 +1182,9 @@ def _run_studio() raises -> Int:
             elif not zero_copy:
                 pace_win.wait_for_frame(17)
 
+    if studio.creative.active_id:
+        studio.creative.request = "cancel"
+        tick_creative(mcp, studio, assets, mcp_pool)
     mcp_sock.close()
     mcp_pool.stop()
     var r_end = studio.app.resources.get_ptr_mut[ScalableRenderer]()

@@ -1,0 +1,30 @@
+{
+  "steps": [
+    {
+      "id": "rolling",
+      "workflow": "text-video",
+      "options": {
+        "prompt": "A stationary camera films a small blue ceramic mug rolling across a wooden tabletop in daylight.",
+        "width": 320,
+        "height": 192,
+        "frames": 33,
+        "seed": 42,
+        "motion_guide": "motion-guides/rolling-guide.png",
+        "guide_steps": 1
+      }
+    },
+    {
+      "id": "ball",
+      "workflow": "text-video",
+      "options": {
+        "prompt": "Locked-off side view of a single bright red rubber ball bouncing on a smooth blue floor against a plain pale wall. The ball enters from the left edge, drops, strikes the ground, and springs up into the air toward the right. The background stays perfectly still throughout the shot.",
+        "width": 320,
+        "height": 192,
+        "frames": 33,
+        "seed": 7,
+        "motion_guide": "motion-guides/ball-guide.png",
+        "guide_steps": 1
+      }
+    }
+  ]
+}

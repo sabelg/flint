@@ -11,7 +11,9 @@ export ROOT
 # shellcheck source=../common/e2e_helpers.sh
 source "${SCRIPT_DIR}/../common/e2e_helpers.sh"
 
-make_isolated_tmp "flint_t1_m1"
+# Studio accepts external imports from this explicitly allowed fixture directory.
+# Use the runner workspace in /tmp even when compiler scratch is on /dev/shm.
+TMPDIR="${FLINT_STUDIO_E2E_TMP:-/tmp}" make_isolated_tmp "flint_t1_m1"
 
 if ! resolve_bin "flint-studio" "studio"; then
     fail_test "t1_m1_mcp_build_studio" "failed to resolve or build flint-studio"

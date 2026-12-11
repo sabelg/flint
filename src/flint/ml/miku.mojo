@@ -447,6 +447,8 @@ struct ViewSamplingPlan(Copyable, Movable):
     var view_u: List[Float32]
     var view_v: List[Float32]
     var confidence: List[Float32]
+    var surface_mask: List[UInt8]
+    var camera_depth: List[Float32]
 
     def __init__(out self, atlas_size: Int = 64):
         self.atlas_size = atlas_size
@@ -454,10 +456,13 @@ struct ViewSamplingPlan(Copyable, Movable):
         self.view_u = List[Float32]()
         self.view_v = List[Float32]()
         self.confidence = List[Float32]()
+        self.surface_mask = List[UInt8]()
+        self.camera_depth = List[Float32]()
 
 
 def build_view_sampling_plan(
-    mesh: NativeMesh, cam: ViewCamera, atlas_size: Int = 64, cos_power: Float32 = 2.0
+    mesh: NativeMesh, cam: ViewCamera, atlas_size: Int = 64, cos_power: Float32 = 2.0,
+    capture_masks: Bool = False, depth_tolerance: Float32 = 0.06,
 ) -> ViewSamplingPlan:
     """Computes depth-tested visibility & view-angle confidence ONCE so Albedo & ORM maps
     share identical geometric sampling (MIKU `projection_plan`)."""
@@ -499,6 +504,8 @@ def build_view_sampling_plan(
                         zbuf[zi] = z
 
     # 2. Rasterize UV triangles, check visibility against zbuf, record sampling plan
+    if capture_masks:
+        plan.surface_mask = List[UInt8](length=atlas_size * atlas_size, fill=0)
     var vdir = cam.view_dir()
     var has_n = len(mesh.normals) >= vc * 3
     var seen = List[Bool](length=atlas_size * atlas_size, fill=False)
@@ -539,6 +546,8 @@ def build_view_sampling_plan(
                 var w2 = Float32(1.0) - w0 - w1
                 if w0 < Float32(-0.002) or w1 < Float32(-0.002) or w2 < Float32(-0.002):
                     continue
+                if capture_masks:
+                    plan.surface_mask[tidx] = 255
                 var wp = p0 * w0 + p1 * w1 + p2 * w2
                 var wn = (n0 * w0 + n1 * w1 + n2 * w2).normalized()
                 var ndv = wn.dot(vdir)
@@ -549,8 +558,8 @@ def build_view_sampling_plan(
                 var ipy = Int(floor(pr.y + Float32(0.5)))
                 if ipx < 0 or ipy < 0 or ipx >= vw or ipy >= vh:
                     continue
-                # Depth visibility test (tolerance 0.06 world units)
-                if pr.z + Float32(0.06) < zbuf[ipy * vw + ipx]:
+                # Compare depths in mesh-local units.
+                if pr.z + depth_tolerance < zbuf[ipy * vw + ipx]:
                     continue
                 var conf = ndv * ndv if cos_power >= Float32(1.5) else ndv
                 seen[tidx] = True
@@ -558,6 +567,8 @@ def build_view_sampling_plan(
                 plan.view_u.append(pr.x)
                 plan.view_v.append(pr.y)
                 plan.confidence.append(conf)
+    if capture_masks:
+        plan.camera_depth = zbuf^
     return plan^
 
 

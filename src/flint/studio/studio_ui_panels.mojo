@@ -728,7 +728,7 @@ def _ab_source_pill_button(
     return clicked
 
 
-def _draw_project_assets(mut studio: FlintStudioState, panel: RectF):
+def _draw_project_assets(mut studio: FlintStudioState, panel: RectF) -> Bool:
     if not studio.asset_browser_scanned and (studio.asset_browser_dir or studio.asset_browser_pack):
         _ = studio.scan_asset_browser()
     ref ui = studio.ui_ctx
@@ -736,6 +736,7 @@ def _draw_project_assets(mut studio: FlintStudioState, panel: RectF):
     var width = max(Float32(1), panel.w - 16)
     var total = len(studio.asset_browser_entries)
     var wide = width >= 800
+    var open_creative = False
     var src_tab = studio.asset_browser_state.source_tab
     var toolbar = FlexStyle.row(gap=5, pad=0)
     toolbar.fixed_h = 28
@@ -870,11 +871,12 @@ def _draw_project_assets(mut studio: FlintStudioState, panel: RectF):
                 var target = studio.selected_entity_id if entry.category == "material" else -1
                 _ = studio.activate_asset_entry(entry.uri, target_entity_id=target, drop_pos=Vec3(Float32(i % 6) * Float32(0.5), 0, 0), from_drop=False)
         ui.end_scroll_view()
-        return
+        return False
 
     if wide:
         ui.begin_box("ab_spawn_cards", toolbar)
         _asset_spawn_controls(studio, 0, 6, 0)
+        open_creative = ui.button("asset_creative_composer", "Creative Studio", 140, 24)
         ui.end_box()
         controls_h += 32
     elif total > 0 and search_w == 0:
@@ -931,6 +933,7 @@ def _draw_project_assets(mut studio: FlintStudioState, panel: RectF):
                 var target = studio.selected_entity_id if (low.endswith(".flmat") or low.endswith(".flrig") or low.endswith(".flanim")) else -1
                 _ = studio.activate_asset_entry(path, target_entity_id=target, drop_pos=Vec3(Float32(i % 6) * Float32(0.5), 0, 0), from_drop=False)
         ui.end_scroll_view()
+    return open_creative
 
 
 def _draw_asset_dialog(mut studio: FlintStudioState):
@@ -939,7 +942,8 @@ def _draw_asset_dialog(mut studio: FlintStudioState):
     var needs_folder = not studio.project_root and not studio.asset_browser_dir
     var open = True
     var width = min(Float32(420), max(Float32(96), ui.screen_w - 20))
-    var height = Float32(268 if needs_folder else 210) if is_import else Float32(162)
+    var open_creative = False
+    var height = Float32(268 if needs_folder else 210) if is_import else Float32(194)
     if ui.begin_modal("ab_dialog", "Import asset" if is_import else "Create scene object", width, height, open):
         if is_import:
             ui.label("Source file")
@@ -974,7 +978,11 @@ def _draw_asset_dialog(mut studio: FlintStudioState):
                 ui.begin_box("ab_create_row_" + String(row), FlexStyle.row(gap=6, pad=0))
                 _asset_spawn_controls(studio, row * 2, row * 2 + 2, (width - 42) * Float32(0.5))
                 ui.end_box()
+            open_creative = ui.button("asset_creative_composer", "Creative Studio", width - 36, 24)
         ui.end_modal()
+    if open_creative:
+        open = False
+        _ = studio.open_dock_panel("creative")
     if not open:
         studio.asset_browser_state.dialog = 0
 
@@ -3702,7 +3710,13 @@ def emit_studio_ui_draw_list(
         studio.ui_ctx.end_dock_panel()
 
     if studio.ui_ctx.begin_dock_panel(studio.dock, "AssetBrowser"):
-        _draw_project_assets(studio, studio.dock.find_panel("AssetBrowser")[3])
+        var asset_rect = studio.dock.find_panel("AssetBrowser")[3]
+        var open_creative = _draw_project_assets(studio, asset_rect)
+        studio.ui_ctx.end_dock_panel()
+        if open_creative:
+            _ = studio.open_dock_panel("creative")
+    if studio.ui_ctx.begin_dock_panel(studio.dock,"Creative"):
+        studio.creative.draw(studio.ui_ctx,max(Float32(120),studio.dock.find_panel("Creative")[3].w-20))
         studio.ui_ctx.end_dock_panel()
 
     if studio.ui_ctx.begin_dock_panel(studio.dock, "MCP v2"):

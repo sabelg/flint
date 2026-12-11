@@ -25,6 +25,7 @@ from flint.ml.miku import (
     inpaint_uv_atlas_3d,
     pack_uv_charts,
 )
+from flint.ml.region_fill import complete_region_atlas
 from flint.ml.vecshape import (
     VecShapeConfig,
     VecShapeWeights,
@@ -210,7 +211,28 @@ def test_vecshape_dit_decoder_and_full_pipeline() raises:
     assert_true(caught)
 
 
+def test_region_fill_isolates_coincident_materials() raises:
+    var labels: List[UInt8] = [1, 2, 1, 2, 3, 0]
+    var observed: List[UInt8] = [255, 255, 0, 0, 0, 0]
+    var xyz = List[UInt8](length=18, fill=120)
+    var rgba = List[UInt8](length=24, fill=42)
+    for channel in range(4):
+        rgba[channel] = UInt8(10+channel)
+        rgba[4+channel] = UInt8(230-channel)
+    var before = rgba.copy()
+    var status = complete_region_atlas(rgba, observed, labels, xyz, grid=4)
+    for channel in range(4):
+        assert_equal(rgba[channel], before[channel])
+        assert_equal(rgba[4+channel], before[4+channel])
+        assert_equal(rgba[8+channel], before[channel])
+        assert_equal(rgba[12+channel], before[4+channel])
+        assert_equal(rgba[16+channel], UInt8(42))
+    var expected: List[UInt8] = [255, 255, 128, 128, 0, 0]
+    assert_equal(status, expected)
+
+
 def main() raises:
+    test_region_fill_isolates_coincident_materials()
     test_miku_autopack_multiview_pbr_and_3d_inpaint()
     test_vecshape_dit_decoder_and_full_pipeline()
     print("[PASS] test_flint_v5_miku_vecshape (MIKU AutoPack/PBR/3D-Inpaint + VecShape DiT/GeoDecoder + Direct3D-V3 chain verified!)")

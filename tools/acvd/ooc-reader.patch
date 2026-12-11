@@ -1,0 +1,47 @@
+--- a/VolumeProcessing/vtkOOCMetaImageReader.cxx
++++ b/VolumeProcessing/vtkOOCMetaImageReader.cxx
+@@ -13,6 +13,7 @@
+ 
+ =========================================================================*/
+ #include "vtkOOCMetaImageReader.h"
++#include <vtksys/SystemTools.hxx>
+ 
+ #include <iostream>
+ #include <cmath>
+@@ -281,24 +282,18 @@
+ 		strcpy(Modality, "?");
+ 	}
+ 
+-	bool usePath;
+-	char pathName[255];
+-	char fName[255];
+-
+-	cout << "FIXME!!! vtkOOCMetaImageREader.cxx" << endl;
+-	exit( 1 );/*
+-	usePath = vtkmetaio::MET_GetFilePath( FileName, pathName );
+-
+-	if(usePath)
+-	{
+-		sprintf(fName, "%s%s", pathName, MetaImagePtr->ElementDataFileName());
+-	}
+-	else
+-	{
+-		strcpy(fName, MetaImagePtr->ElementDataFileName());
+-	}
+-	strcpy( FileName, fName );
+-	parametersAlreadyRead = true;*/
++	// Flint adaptation, December 2026. Resolve a detached raw file without
++	// overwriting VTK's filename allocation; each slice can then seek directly.
++	const std::string rawName = MetaImagePtr->ElementDataFileName();
++	if (rawName.empty() || rawName == "LOCAL" || rawName == "LIST" || MetaImagePtr->CompressedData())
++	{
++		std::cerr << "VolumeOOCSlice requires an uncompressed detached MetaImage." << std::endl;
++		std::exit(EXIT_FAILURE);
++	}
++	const std::string directory = vtksys::SystemTools::GetFilenamePath(this->FileName);
++	const std::string path = vtksys::SystemTools::CollapseFullPath(rawName, directory);
++	this->SetFileName(path.c_str());
++	parametersAlreadyRead = true;
+ }
+ 
+ // This method returns the largest data that can be generated.

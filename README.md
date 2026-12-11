@@ -82,6 +82,10 @@ bash tools/flint.sh model examples/model/orrery.flmodel --out build/orrery.glb -
 
 Studio agents can read a named placement, pattern, part or material, preview a typed source edit and commit it by revision. They can also inspect an assembly without scene changes, apply it as one undoable edit, and reopen its editable source in a saved scene. See the [model recipe and Studio guide](examples/model/README.md). The headless workflow was inspired by [Forma](https://github.com/wrong-nebula/forma).
 
+Use `flint acvd` to remesh a selected GLB primitive, align scans, measure surface error, or extract editable parts from labeled voxels. The optional offline companion adds 41 ACVD reference tools. [Surface and volume workflow guide](tools/acvd/README.md)
+
+Use `flint charpipe auto-rig` to compare character bindings and `flint picture-world` to generate and review individual props, projected textures and Gaussian captures. [Offline asset authoring guide](tools/asset_authoring/README.md)
+
 ### Make a first 3D sketch
 
 From the engine checkout, create a spinning cube and open its live window.
@@ -136,6 +140,8 @@ bash tools/flint.sh new ../my-flint-game
 ---
 
 ## Edit a scene in Flint Studio
+
+Open **Assets → Creative Studio** to generate images, meshes, materials and audio, edit shots and review saved project runs. [Creative Studio guide](docs/CREATIVE_STUDIO.md)
 
 Run `bash tools/flint.sh studio` to open the editor. Use the workspace tabs across the top, or click the current workspace name in a narrow window. **Ctrl+K** opens the command palette.
 

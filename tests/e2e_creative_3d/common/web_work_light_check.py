@@ -16,7 +16,7 @@ def variants(page, directory):
     tag = re.search(r'<script id="take"[^>]*>(.*?)</script>', html, re.S)
     data = bytearray(zlib.decompress(base64.b64decode(tag[1])))
     version, _, frames = struct.unpack_from('<3I', data)
-    assert version == 6 and frames == 1
+    assert version == 7 and frames == 1
     cursor = 44
 
     def uint():
@@ -26,9 +26,16 @@ def variants(page, directory):
         return value
 
     for _ in range(uint()):
-        for stride in (4, 4, 4, 1, 4, 4):
-            size = uint() * stride
-            cursor += size
+        flags = uint()
+        n_pos = uint(); cursor += n_pos * 4
+        n_nrm = uint(); cursor += n_nrm * (2 if (flags & 1) else 4)
+        n_uv0 = uint(); cursor += n_uv0 * (2 if (flags & 2) else 4)
+        n_col = uint(); cursor += n_col
+        idx_cnt = uint()
+        cursor += idx_cnt * (2 if (flags & 4) else 4)
+        if (flags & 4) and (idx_cnt & 1):
+            cursor += 2
+        n_uv1 = uint(); cursor += n_uv1 * (2 if (flags & 2) else 4)
     for _ in range(uint()):
         size = uint()*uint()*4
         cursor += size
@@ -61,7 +68,7 @@ def variants(page, directory):
         if sheen[0] > 0:
             assert abs(specular-.24) < .001 and abs(sheen[-1]-.58) < .001
             sheen_offset = cursor + 4
-        cursor += 20
+        cursor += 20 + (4 if version >= 7 else 0)
     assert sheen_offset is not None
     print(f"{dim}px cubemap, {levels} roughness levels, peak radiance {peak[0]:.2f} to {peak[-1]:.2f}")
 

@@ -17,6 +17,7 @@ struct _Vertex(Copyable, Movable):
     var position: Vec3
     var normal: Vec3
     var uv: Vec2
+    var tint: Vec3
 
 
 def _vec(values: List[Float32], index: Int) -> Vec3:
@@ -83,7 +84,7 @@ def _framing(model: NativeModel, places: List[_Placement]) raises -> Tuple[Vec3,
     return (low * Float32(0.5) + high * Float32(0.5), 2.0 / diameter)
 
 
-def _vertices(mesh: NativeMesh, world: Mat4, center: Vec3, scale: Float64, turn: Quat) -> List[_Vertex]:
+def _vertices(mesh: NativeMesh, world: Mat4, center: Vec3, scale: Float64, turn: Quat, vertex_colors: Bool = False) -> List[_Vertex]:
     # Cofactor columns give the inverse-transpose normal up to a shared scale.
     var x = world.transform_vector(Vec3(1, 0, 0))
     var y = world.transform_vector(Vec3(0, 1, 0))
@@ -110,7 +111,11 @@ def _vertices(mesh: NativeMesh, world: Mat4, center: Vec3, scale: Float64, turn:
             uv = Vec2(mesh.texcoords1[i * 2], mesh.texcoords1[i * 2 + 1])
         elif i * 2 + 1 < len(mesh.texcoords):
             uv = Vec2(mesh.texcoords[i * 2], mesh.texcoords[i * 2 + 1])
-        result.append(_Vertex(turn.rotate(p), turn.rotate(normal), uv))
+        var tint = Vec3(1, 1, 1)
+        if vertex_colors and len(mesh.colors) == 4 * mesh.vertex_count():
+            tint = Vec3(Float32(mesh.colors[4*i]), Float32(mesh.colors[4*i+1]),
+                        Float32(mesh.colors[4*i+2])) * Float32(1.0 / 255)
+        result.append(_Vertex(turn.rotate(p), turn.rotate(normal), uv, tint))
     return result^
 
 
@@ -178,10 +183,11 @@ def _shade_triangle(mut canvas: SimdCanvas, a: _Vertex, b: _Vertex, c: _Vertex,
             var n = (a.normal * u + b.normal * v + c.normal * w).normalized()
             if n.length_squared() < 0.5:
                 n = face
-            var albedo = base
+            var tint = a.tint + (b.tint - a.tint) * v + (c.tint - a.tint) * w
+            var albedo = Vec3(base.x * tint.x, base.y * tint.y, base.z * tint.z)
             if texture_id >= 0 and texture_id < len(textures):
                 var texel = _sample(textures[texture_id], a.uv * u + b.uv * v + c.uv * w)
-                albedo = Vec3(base.x * texel.x, base.y * texel.y, base.z * texel.z)
+                albedo = Vec3(albedo.x * texel.x, albedo.y * texel.y, albedo.z * texel.z)
             canvas.pixels[index] = _studio_color(albedo, n, eye, roughness, metallic)
             canvas.depth[index] = depth
 
@@ -275,3 +281,32 @@ def render_model_contact_sheet(mut model: NativeModel, backfaces: Bool = False) 
 def render_model_material_preview(mut model: NativeModel, turn_degrees: Float32 = 0) raises -> List[UInt8]:
     """Isometric opaque metallic/roughness review with embedded base-color texture sampling."""
     return _review(model, False, False, turn_degrees)
+
+def render_part_views(mesh: NativeMesh, textures: List[NativeTexture], indices: List[Int],
+                      center: Vec3, scale: Float64, size: Int) raises -> List[List[UInt32]]:
+    """Six opaque material views in source-local framing, with original endpoint attributes."""
+    if size < 64 or len(indices) % 3 != 0 or not isfinite(scale) or scale <= 0:
+        raise Error("invalid review dimensions, triangle count or scale")
+    var verts = _vertices(mesh, Mat4(), center, scale, Quat(), True)
+    var directions = [Vec3(1,0,0), Vec3(-1,0,0), Vec3(0,1,0), Vec3(0,-1,0), Vec3(0,0,1), Vec3(0,0,-1)]
+    var result = List[List[UInt32]]()
+    for eye in directions:
+        var cam = Camera3D(size, size, eye * 4, Vec3())
+        cam.ortho_height = 2.1
+        var canvas = SimdCanvas(size, size)
+        canvas.clear(0x282E34, 0x282E34)
+        var projected = List[Vec3]()
+        for vert in verts:
+            var p = cam.project(vert.position)
+            projected.append(Vec3(p[0], p[1], p[2]))
+        for f in range(0, len(indices), 3):
+            var a = indices[f]
+            var b = indices[f+1]
+            var c = indices[f+2]
+            if min(a,b,c) < 0 or max(a,b,c) >= len(verts):
+                raise Error("invalid review triangle")
+            _shade_triangle(canvas, verts[a], verts[b], verts[c], projected[a], projected[b],
+                            projected[c], eye, _rgb(mesh.base_color), mesh.roughness, mesh.metallic,
+                            textures, mesh.texture)
+        result.append(canvas.pixels.copy())
+    return result^

@@ -1,4 +1,7 @@
-"""FLUX.2 Klein two-stream and single-stream denoiser with UltraTex adapters."""
+"""FLUX.2 Klein two-stream and single-stream denoiser with optional UltraTex adapters.
+
+An empty adapter path runs the plain base model. Use ratio=1 for dense attention.
+"""
 from std.collections import Set
 from std.math import cos, exp, pow, sin, sqrt
 from flint.core.ecs import run_parallel_ctx
@@ -188,7 +191,7 @@ def _head_worker(address: Int, lane: Int):
 
 struct UltraTexDiT(Movable):
     var base: SafeTensorWeights
-    var adapter: SafeTensorWeights
+    var adapters: List[SafeTensorWeights]
     var pool: JobPool
     var width: Int
     var heads: Int
@@ -225,7 +228,9 @@ struct UltraTexDiT(Movable):
         ):
             raise Error("Invalid UltraTex denoiser dimensions")
         self.base = SafeTensorWeights(base_path, 32 << 30, private_mapping=True)
-        self.adapter = SafeTensorWeights(adapter_path, 2 << 30)
+        self.adapters = List[SafeTensorWeights]()
+        if adapter_path.byte_length() > 0:
+            self.adapters.append(SafeTensorWeights(adapter_path, 2 << 30))
         self.merged = Set[String]()
         var _, dtype = self.base.storage("img_in.weight", [width, 128])
         self.bf16 = dtype == "BF16"
@@ -256,7 +261,8 @@ struct UltraTexDiT(Movable):
         if len(self.merged):
             self.base.discard_private_changes()
             self.merged.clear()
-        self.adapter = next^
+        self.adapters.clear()
+        self.adapters.append(next^)
 
     def _merge(mut self, key: String, co: Int, k: Int) raises:
         # PEFT safe_merge adds the rank update to the original BF16 matrix.
@@ -267,8 +273,8 @@ struct UltraTexDiT(Movable):
         if dtype != "BF16":
             raise Error("Expected BF16 base matrix for " + key)
         var prefix = "base_model.model." + key + ".lora_"
-        var a = self.adapter.tensor(prefix + "A.default.weight", [self.rank, k])
-        var b = self.adapter.tensor(
+        var a = self.adapters[0].tensor(prefix + "A.default.weight", [self.rank, k])
+        var b = self.adapters[0].tensor(
             prefix + "B.default.weight", [co, self.rank]
         )
         var tile = Tensor.zeros([min(256, co), k])
@@ -298,8 +304,9 @@ struct UltraTexDiT(Movable):
         self.merged.add(key)
 
     def _linear(
-        mut self, x: Tensor, key: String, co: Int, adapt: Bool = False
+        mut self, x: Tensor, key: String, co: Int, lora: Bool = False
     ) raises -> Tensor:
+        var adapt = lora and len(self.adapters) > 0
         if self.bf16 and adapt:
             self._merge(key, co, x.shape[1])
         var out = self.gpu[Int(adapt)].linear(self.base, x, key, co) if len(
@@ -311,7 +318,7 @@ struct UltraTexDiT(Movable):
         elif adapt:
             var prefix = "base_model.model." + key + ".lora_"
             var down = weighted_linear(
-                self.adapter,
+                self.adapters[0],
                 self.pool,
                 x,
                 prefix + "A.default",
@@ -319,7 +326,7 @@ struct UltraTexDiT(Movable):
                 False,
             )
             var delta = weighted_linear(
-                self.adapter, self.pool, down, prefix + "B.default", co, False
+                self.adapters[0], self.pool, down, prefix + "B.default", co, False
             )
             for i in range(len(out.f)):
                 out.f[i] += delta.f[i]
@@ -382,13 +389,14 @@ struct UltraTexDiT(Movable):
         )
 
     def _device_linear(
-        mut self, x: DeviceRows, key: String, co: Int, adapt: Bool = False
+        mut self, x: DeviceRows, key: String, co: Int, lora: Bool = False
     ) raises -> DeviceRows:
+        var adapt = lora and len(self.adapters) > 0
         var bank = Int(adapt)
         var weight = (
             self.gpu[bank]
             .adapted_weight_id(
-                self.base, self.adapter, key, co, x.cols, self.rank
+                self.base, self.adapters[0], key, co, x.cols, self.rank
             ) if adapt else self.gpu[bank]
             .weight_id(self.base, key, co, x.cols)
         )
