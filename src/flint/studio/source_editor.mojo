@@ -6,8 +6,18 @@ from flint.platform.traits import WindowBackend
 from flint.render.font import SdfFont
 from flint.studio.ide_grid import IdeGrid
 from flint.studio.ide_pty import IdePty
-from flint.studio.ide_view import HEADER, CW, CH, BACK, draw_dockable_terminal_ui, raster_workspace, toolbar_hit
+from flint.studio.ide_view import (
+    HEADER,
+    CW,
+    CH,
+    BACK,
+    draw_dockable_terminal_grid_ui,
+    draw_dockable_terminal_ui,
+    raster_workspace,
+    toolbar_hit,
+)
 from flint.ui.draw_list import UiDrawList
+from flint.ui.flexbox_dock import RectF
 
 def special_key(key: Int, modifier: Int) -> String:
     var plain = ["\x1b", "\r", "\t", "\x7f"]
@@ -47,7 +57,8 @@ struct EmbeddedIde(Movable):
     var hover: Int
     var visible: Bool
     var docked_mode: Bool
-    var requested: Bool
+    var terminal_focused: Bool
+    var caret_rect: RectF
     var dirty: Bool
     var pty: IdePty
     var grid: IdeGrid
@@ -62,7 +73,8 @@ struct EmbeddedIde(Movable):
         self.hover = -1
         self.visible = False
         self.docked_mode = False
-        self.requested = False
+        self.terminal_focused = False
+        self.caret_rect = RectF(Float32(0.0), Float32(0.0), Float32(2.0), Float32(14.0))
         self.dirty = False
         self.pty = IdePty()
         self.grid = IdeGrid()
@@ -74,33 +86,54 @@ struct EmbeddedIde(Movable):
         self.height = 0
 
     def start_docked_shell(mut self, cols: Int = 80, rows: Int = 24, shell_path: String = "/bin/bash") -> Bool:
-        """Starts a non-modal dockable GPU-SDF PTY shell via `IdePty.start_shell`."""
+        """Starts a non-modal dockable GPU-SDF PTY shell via `IdePty.start_shell` backed by `IdeGrid`."""
         self.docked_mode = True
         self.status = String("")
+        var c = max(1, cols)
+        var r = max(1, rows)
+        if self.grid.cols != c or self.grid.rows != r:
+            self.grid.resize(c, r)
         if self.pty.fd >= 0:
-            self.pty.resize(max(1, cols), max(1, rows))
+            self.pty.resize(c, r)
             return True
-        if not self.pty.start_shell(max(1, cols), max(1, rows), shell_path):
+        if not self.pty.start_shell(c, r, shell_path):
             self.status = "Could not spawn dockable shell PTY"
             return False
         return True
 
+    def feed_docked_bytes(mut self, data: List[UInt8]) -> Int:
+        """Feeds raw PTY bytes into both `IdeGrid` (ANSI cell decoder) and `IdePty` scrollback."""
+        for i in range(len(data)):
+            self.grid.feed(Int(data[i]))
+        var pushed = self.pty.ingest_output_bytes(data)
+        if len(data) > 0:
+            self.dirty = True
+        return pushed
+
     def tick_docked(mut self, inp: InputState, cols: Int, rows: Int, focused: Bool) -> Int:
         """Non-blocking per-frame update for the dockable `UiDrawList` PTY terminal."""
-        var lines_in = self.pty.poll_nonblocking_into_scrollback(8)
-        if lines_in > 0:
+        var c = max(1, cols)
+        var r = max(1, rows)
+        if self.grid.cols != c or self.grid.rows != r:
+            self.grid.resize(c, r)
+            if self.pty.fd >= 0:
+                self.pty.resize(c, r)
+        var raw = self.pty.poll_nonblocking_bytes(8)
+        for i in range(len(raw)):
+            self.grid.feed(Int(raw[i]))
+        if len(raw) > 0:
             self.dirty = True
         if focused and self.pty.fd >= 0:
             if inp.wheel != Float32(0.0):
                 if inp.wheel > Float32(0.0):
-                    self.pty.scroll_up(3, max(1, rows))
+                    self.pty.scroll_up(3, r)
                 else:
                     self.pty.scroll_down(3)
             self.forward(inp, 0, 0)
-        return lines_in
+        return len(raw)
 
     def draw_docked_ui(
-        self,
+        mut self,
         mut dl: UiDrawList,
         font_slot: Int,
         font: SdfFont,
@@ -110,8 +143,12 @@ struct EmbeddedIde(Movable):
         h: Float32,
         focused: Bool = False,
     ):
-        """Renders the dockable PTY terminal directly into `UiDrawList` (zero CPU raster/usleep)."""
-        draw_dockable_terminal_ui(dl, font_slot, font, self.pty, x, y, w, h, self.status, focused)
+        """Renders the ANSI-parsed `IdeGrid` dockable PTY terminal directly into `UiDrawList`
+        and updates `self.caret_rect` with the real terminal cursor coordinates."""
+        var cr = draw_dockable_terminal_grid_ui(
+            dl, font_slot, font, self.pty, self.grid, x, y, w, h, self.status, focused
+        )
+        self.caret_rect = RectF(cr[0], cr[1], cr[2], cr[3])
 
     def drain(mut self):
         if self.pty.fd < 0:
@@ -183,8 +220,7 @@ struct EmbeddedIde(Movable):
 
     def tick(mut self, inp: InputState, w: Int, h: Int, mx: Int, my: Int, scene_hotkey: Bool = True) -> Bool:
         self.drain()
-        var opening = not self.visible and (self.requested or (scene_hotkey and inp.key_pressed(297)))
-        self.requested = False
+        var opening = not self.visible and (scene_hotkey and inp.key_pressed(297))
         if not self.visible and not opening:
             return False
         var hit = toolbar_hit(mx, my, w, True)

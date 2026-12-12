@@ -1039,6 +1039,16 @@ struct DirectorGraph(Copyable, Movable, Resource):
         )
         if node.last_error.byte_length() > 0:
             out += "\n[Previous Stage Failure Remediation]: " + node.last_error
+        if len(node.last_remediations) > 0:
+            out += "\n[Critic Remediations]:"
+            for ri in range(len(node.last_remediations)):
+                out += "\n- " + node.last_remediations[ri]
+        if len(node.last_offending_editor_ids) > 0:
+            out += "\n[Offending Editor IDs]: "
+            for oi in range(len(node.last_offending_editor_ids)):
+                if oi > 0:
+                    out += ", "
+                out += String(node.last_offending_editor_ids[oi])
         var handoff_count = 0
         for ai in range(len(self.artifacts)):
             ref art = self.artifacts[ai]

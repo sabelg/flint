@@ -202,21 +202,58 @@ def draw_workspace(
         )
 
 
-def draw_dockable_terminal_ui(
+def strip_ansi_escapes(s: String) -> String:
+    """Strips ANSI CSI/OSC/ESC control sequences so raw escape bytes never appear in scrollback text."""
+    var b = s.as_bytes()
+    var n = len(b)
+    var out = List[UInt8](capacity=n)
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if c == 0x1B:
+            i += 1
+            if i < n and b[i] == UInt8(91):  # '['
+                i += 1
+                while i < n and not (b[i] >= 0x40 and b[i] <= 0x7E):
+                    i += 1
+                if i < n:
+                    i += 1
+            elif i < n and b[i] == UInt8(93):  # ']'
+                i += 1
+                while i < n and b[i] != 0x07:
+                    if b[i] == 0x1B and i + 1 < n and b[i + 1] == UInt8(92):  # '\\'
+                        i += 1
+                        break
+                    i += 1
+                if i < n:
+                    i += 1
+            elif i < n:
+                i += 1
+        elif c >= 0x20 or c == 0x09:
+            out.append(c)
+            i += 1
+        else:
+            i += 1
+    return String(unsafe_from_utf8=out) if len(out) > 0 else String("")
+
+
+def draw_dockable_terminal_grid_ui(
     mut ui: UiDrawList,
     font_slot: Int,
     font: SdfFont,
     pty: IdePty,
+    grid: IdeGrid,
     x: Float32,
     y: Float32,
     w: Float32,
     h: Float32,
     status: String = "",
     focused: Bool = False,
-):
-    """Non-blocking GPU SDF `UiDrawList` dockable terminal driven by `IdePty.visible_scrollback_lines`."""
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Non-blocking GPU SDF `UiDrawList` dockable terminal backed by ANSI-parsed `IdeGrid`
+    (with scrollback fallback when scrolled up). Returns the real caret `(cx, cy, cw, ch)`."""
     if w < Float32(64.0) or h < Float32(40.0):
-        return
+        return (x + Float32(8.0), y + Float32(26.0), Float32(2.0), Float32(14.0))
     comptime OBS_L0: UInt32 = 0x0D1014
     comptime OBS_L1: UInt32 = 0x161A20
     comptime OBS_BORDER: UInt32 = 0x2C3440
@@ -236,6 +273,8 @@ def draw_dockable_terminal_ui(
         title += " · active (" + String(pty.scrollback_count()) + " lines)"
     else:
         title += " · idle"
+    if focused:
+        title += " · FOCUSED"
     if font.valid:
         ui.add_text(font_slot, font, title, x + Float32(8.0), y + Float32(15.0), Float32(11.0), ui_color(OBS_TXT_PRI))
     else:
@@ -244,26 +283,107 @@ def draw_dockable_terminal_ui(
     var body_y = y + hdr_h + Float32(4.0)
     var body_h = max(Float32(16.0), h - hdr_h - Float32(8.0))
     var line_h = Float32(16.0)
+    var cell_w = Float32(7.2)
     var vis_rows = max(1, Int(body_h / line_h))
-    var lines = pty.visible_scrollback_lines(vis_rows)
-    if len(lines) == 0:
-        var empty_msg = status if status.byte_length() > 0 else String("Dockable PTY ready (start_shell).")
-        if font.valid:
-            ui.add_text(font_slot, font, empty_msg, x + Float32(8.0), body_y + Float32(12.0), Float32(11.0), ui_color(OBS_TXT_SEC))
-        else:
-            ui.add_rect(x + Float32(8.0), body_y + Float32(4.0), min(w - Float32(16.0), Float32(110.0)), Float32(7.0), ui_color(OBS_TXT_SEC))
-    else:
-        for i in range(len(lines)):
-            var ly = body_y + Float32(i) * line_h
-            if font.valid:
-                ui.add_text(font_slot, font, lines[i], x + Float32(8.0), ly + Float32(12.0), Float32(11.5), ui_color(OBS_TXT_PRI))
+    var caret_x = x + Float32(8.0)
+    var caret_y = body_y + Float32(2.0)
+
+    var use_grid = (pty.scroll_offset == 0) and (grid.rows > 0) and (grid.cols > 0)
+    if use_grid:
+        var draw_rows = min(vis_rows, grid.rows)
+        var start_row = max(0, grid.rows - draw_rows)
+        if grid.y < draw_rows:
+            start_row = 0
+        var any_cell = False
+        for r in range(draw_rows):
+            var gr = start_row + r
+            var ly = body_y + Float32(r) * line_h
+            var row_txt = grid.row_text(gr)
+            var trimmed_len = row_txt.byte_length()
+            var rb = row_txt.as_bytes()
+            while trimmed_len > 0 and rb[trimmed_len - 1] == 32:
+                trimmed_len -= 1
+            if trimmed_len > 0:
+                any_cell = True
+                var clean_row = String(row_txt[byte=0:trimmed_len])
+                # Render background highlights for non-default ANSI cell backgrounds
+                for c in range(min(grid.cols, trimmed_len)):
+                    var cell = grid.cell(gr, c)
+                    if cell.bg != DEFAULT_BG:
+                        ui.add_rect(x + Float32(8.0) + Float32(c) * cell_w, ly, cell_w, line_h, ui_color(cell.bg))
+                if font.valid:
+                    var fg_col = grid.cell(gr, 0).fg
+                    ui.add_text(font_slot, font, clean_row, x + Float32(8.0), ly + Float32(12.0), Float32(11.5), ui_color(fg_col))
+                else:
+                    var rw = min(w - Float32(16.0), Float32(max(4, trimmed_len)) * Float32(6.0))
+                    ui.add_rect(x + Float32(8.0), ly + Float32(4.0), rw, Float32(7.0), ui_color(OBS_TXT_PRI))
+        if not any_cell:
+            var lines = pty.visible_scrollback_lines(vis_rows)
+            if len(lines) == 0:
+                var empty_msg = status if status.byte_length() > 0 else String("Dockable PTY ready (click to focus).")
+                if font.valid:
+                    ui.add_text(font_slot, font, empty_msg, x + Float32(8.0), body_y + Float32(12.0), Float32(11.0), ui_color(OBS_TXT_SEC))
+                else:
+                    ui.add_rect(x + Float32(8.0), body_y + Float32(4.0), min(w - Float32(16.0), Float32(110.0)), Float32(7.0), ui_color(OBS_TXT_SEC))
             else:
-                var rw = min(w - Float32(16.0), Float32(max(4, lines[i].byte_length())) * Float32(6.0))
-                ui.add_rect(x + Float32(8.0), ly + Float32(4.0), rw, Float32(7.0), ui_color(OBS_TXT_PRI))
+                for i in range(len(lines)):
+                    var clean = strip_ansi_escapes(lines[i])
+                    var ly = body_y + Float32(i) * line_h
+                    if font.valid:
+                        ui.add_text(font_slot, font, clean, x + Float32(8.0), ly + Float32(12.0), Float32(11.5), ui_color(OBS_TXT_PRI))
+                    else:
+                        var rw = min(w - Float32(16.0), Float32(max(4, clean.byte_length())) * Float32(6.0))
+                        ui.add_rect(x + Float32(8.0), ly + Float32(4.0), rw, Float32(7.0), ui_color(OBS_TXT_PRI))
+                var last_clean = strip_ansi_escapes(lines[len(lines) - 1])
+                caret_x = min(x + w - Float32(12.0), x + Float32(8.0) + Float32(last_clean.byte_length()) * cell_w)
+                caret_y = body_y + Float32(min(max(0, len(lines) - 1), vis_rows - 1)) * line_h + Float32(2.0)
+        else:
+            var cur_r = max(0, min(draw_rows - 1, grid.y - start_row))
+            var cur_c = max(0, min(grid.cols - 1, grid.x))
+            caret_x = min(x + w - Float32(12.0), x + Float32(8.0) + Float32(cur_c) * cell_w)
+            caret_y = body_y + Float32(cur_r) * line_h + Float32(2.0)
+    else:
+        var lines = pty.visible_scrollback_lines(vis_rows)
+        if len(lines) == 0:
+            var empty_msg = status if status.byte_length() > 0 else String("Dockable PTY ready (click to focus).")
+            if font.valid:
+                ui.add_text(font_slot, font, empty_msg, x + Float32(8.0), body_y + Float32(12.0), Float32(11.0), ui_color(OBS_TXT_SEC))
+            else:
+                ui.add_rect(x + Float32(8.0), body_y + Float32(4.0), min(w - Float32(16.0), Float32(110.0)), Float32(7.0), ui_color(OBS_TXT_SEC))
+        else:
+            for i in range(len(lines)):
+                var clean = strip_ansi_escapes(lines[i])
+                var ly = body_y + Float32(i) * line_h
+                if font.valid:
+                    ui.add_text(font_slot, font, clean, x + Float32(8.0), ly + Float32(12.0), Float32(11.5), ui_color(OBS_TXT_PRI))
+                else:
+                    var rw = min(w - Float32(16.0), Float32(max(4, clean.byte_length())) * Float32(6.0))
+                    ui.add_rect(x + Float32(8.0), ly + Float32(4.0), rw, Float32(7.0), ui_color(OBS_TXT_PRI))
+            var last_clean = strip_ansi_escapes(lines[len(lines) - 1])
+            caret_x = min(x + w - Float32(12.0), x + Float32(8.0) + Float32(last_clean.byte_length()) * cell_w)
+            caret_y = body_y + Float32(min(max(0, len(lines) - 1), vis_rows - 1)) * line_h + Float32(2.0)
+
     if focused:
-        var caret_y = body_y + Float32(min(max(0, len(lines)), vis_rows - 1)) * line_h
-        ui.add_rect(x + Float32(8.0), caret_y + Float32(2.0), Float32(7.0), Float32(12.0), ui_color(OBS_EMBER))
+        ui.add_rect(caret_x, caret_y, Float32(7.0), Float32(12.0), ui_color(OBS_EMBER))
     ui.pop_clip()
+    return (caret_x, caret_y, Float32(7.0), Float32(14.0))
+
+
+def draw_dockable_terminal_ui(
+    mut ui: UiDrawList,
+    font_slot: Int,
+    font: SdfFont,
+    pty: IdePty,
+    x: Float32,
+    y: Float32,
+    w: Float32,
+    h: Float32,
+    status: String = "",
+    focused: Bool = False,
+):
+    """Non-blocking GPU SDF `UiDrawList` dockable terminal driven by `IdePty.visible_scrollback_lines`."""
+    var empty_grid = IdeGrid()
+    _ = draw_dockable_terminal_grid_ui(ui, font_slot, font, pty, empty_grid, x, y, w, h, status, focused)
 
 
 def raster_workspace(

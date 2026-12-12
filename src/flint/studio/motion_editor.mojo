@@ -18,18 +18,21 @@ from flint.anim.choreography import TRACK_FPS, cue_kind
 from std.ffi import external_call
 from std.math import sin, cos
 from std.sys import argv
+from std.sys.info import CompilationTarget
 from flint.anim.choreography import MotionPlayer, MotionSequence
 from flint.anim.pose import write_pose
 from flint.anim.procedural import Placement
 from flint.anim.skinning import SKIN_DQS, skin_mesh
+from flint.app.engine_app import AppConfig, EngineApp
+from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.assets.glb_native import load_native_glb
 from flint.assets.image import write_png
 from flint.assets.model import NativeModel
 from flint.core.math import Vec3
+from flint.input.plugin import InputStateResource
 from flint.platform.audio import NativeAudio, WavClip, load_wav
 from flint.platform.input import InputState
 from flint.platform.os import get_time, parent_directory
-from flint.platform.wayland import WaylandWindow
 from flint.render.simd_canvas import Camera3D, SimdCanvas
 
 comptime W = 960
@@ -250,6 +253,44 @@ def verify(model: NativeModel, seq: MotionSequence, mut player: MotionPlayer) ra
     print("Verified wall placements, reverse seek, contact drift and timing crossings.")
 
 
+def _motion_present_window(mut win_res: WindowStateResource, pixels: List[UInt32], width: Int, height: Int):
+    comptime if CompilationTarget.is_macos():
+        if len(win_res.macos_windows) > 0:
+            win_res.macos_windows[0].present_argb(pixels, width, height)
+    elif CompilationTarget.is_linux():
+        if len(win_res.windows) > 0:
+            win_res.windows[0].present_argb(pixels, width, height)
+    else:
+        if len(win_res.win32_windows) > 0:
+            win_res.win32_windows[0].present_argb(pixels, width, height)
+
+
+def _motion_present_ide(mut ide: EmbeddedIde, mut win_res: WindowStateResource, inp: InputState) -> Bool:
+    comptime if CompilationTarget.is_macos():
+        if len(win_res.macos_windows) > 0:
+            return ide.present(win_res.macos_windows[0], inp)
+    elif CompilationTarget.is_linux():
+        if len(win_res.windows) > 0:
+            return ide.present(win_res.windows[0], inp)
+    else:
+        if len(win_res.win32_windows) > 0:
+            return ide.present(win_res.win32_windows[0], inp)
+    return False
+
+
+def _motion_clear_backend_close(mut win_res: WindowStateResource):
+    win_res.close_requested = False
+    comptime if CompilationTarget.is_macos():
+        if len(win_res.macos_windows) > 0:
+            win_res.macos_windows[0].close_requested = False
+    elif CompilationTarget.is_linux():
+        if len(win_res.windows) > 0:
+            win_res.windows[0].close_requested = False
+    else:
+        if len(win_res.win32_windows) > 0:
+            win_res.win32_windows[0].close_requested = False
+
+
 def run_motion_editor[C: MotionCamera]() raises:
     var args = argv()
     if len(args) < 2:
@@ -283,9 +324,11 @@ def run_motion_editor[C: MotionCamera]() raises:
         tools.tab = TIMING
     elif len(args) != 2:
         raise Error("Expected --check or --shot FRAME.png PHASE")
-    var win = WaylandWindow()
-    win.set_title("Flint Studio - Motion")
-    if not win.initialize(W, H):
+    var app = EngineApp(AppConfig("Flint Studio - Motion", headless=False, worker_threads=0))
+    app.add_plugin(WindowPlugin(headless=False, width=W, height=H, title="Flint Studio - Motion"))
+    app.startup()
+    var win_check = app.resources.get_ptr[WindowStateResource]()
+    if not win_check or not win_check.value()[unsafe_offset=0].initialized:
         raise Error("Motion editor needs a display. Use --shot for headless preview.")
     var audio = NativeAudio()
     var sound = audio.initialize()
@@ -300,7 +343,6 @@ def run_motion_editor[C: MotionCamera]() raises:
     audio.clips.append(effect_sound(0))
     audio.clips.append(effect_sound(1))
     audio.music_loaded = False
-    var inp = InputState()
     var phase = Float32(0)
     var playing = False
     var mesh = True
@@ -317,17 +359,22 @@ def run_motion_editor[C: MotionCamera]() raises:
         var now = get_time()
         var dt = Float32(now - last)
         last = now
-        inp.begin_frame()
-        win.poll(inp)
+        app.step_one_frame(dt)
+        var win_opt = app.resources.get_ptr_mut[WindowStateResource]()
+        var inp_opt = app.resources.get_ptr_mut[InputStateResource]()
+        if not win_opt or not inp_opt:
+            break
+        ref win_res = win_opt.value()[unsafe_offset=0]
+        ref inp = inp_opt.value()[unsafe_offset=0].input
         var asked = False
-        if win.close_requested:
-            win.close_requested = False
+        if win_res.close_requested:
+            _motion_clear_backend_close(win_res)
             if quit.request(history.dirty(seq)):
                 break
             asked = True
             status = UNSAVED
             redraw = True
-        if ide.present(win, inp):
+        if _motion_present_ide(ide, win_res, inp):
             redraw = True
             last = get_time()
             continue
@@ -542,7 +589,7 @@ def run_motion_editor[C: MotionCamera]() raises:
             else:
                 render_motion[C](canvas, model, seq, player, phase, mesh, status, follow, tools, True, history.dirty(seq))
             redraw = False
-        win.present(canvas.pixels, W, H)
+        _motion_present_window(win_res, canvas.pixels, W, H)
         if sound:
             audio.update(0)
         var spare = 1.0 / 60.0 - (get_time() - now)
@@ -550,4 +597,4 @@ def run_motion_editor[C: MotionCamera]() raises:
             _ = external_call["usleep", Int32](UInt32(spare * 1000000))
     audio.close()
     ide.close()
-    win.close()
+    app.shutdown()

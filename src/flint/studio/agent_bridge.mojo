@@ -45,6 +45,7 @@ from flint.devtools.job_runner import (
     JOB_SUCCEEDED,
     JobRunner,
 )
+from flint.devtools.mcp_auth import McpSessionAuth
 from flint.devtools.mcp_transport import McpToolEvent
 from flint.devtools.problems import (
     DIAG_INFO,
@@ -499,6 +500,16 @@ struct StudioAgentRuntime(Movable):
     var last_turn_completed_agent_id: UInt32
     var last_turn_completed_reason: String
     var auto_critic_pending: Bool  # set on AE_DONE so Studio runs post-turn AgentCritic.evaluate()
+    var acp_pool: List[AcpClient]  # pooled per-stage/per-role ACP sessions for concurrent multi-agent turns
+    var pool_roles: List[UInt8]
+    var pool_stage_ids: List[Int]
+    var pool_session_ids: List[String]
+    var pool_auths: List[McpSessionAuth]
+    var active_pool_idx: Int
+    var last_auth_session_id: String
+    var last_auth_stage_id: Int
+    var last_auth_secret: String
+    var has_pending_mcp_auth_binding: Bool
 
     def __init__(out self):
         self.acp = AcpClient()
@@ -526,6 +537,16 @@ struct StudioAgentRuntime(Movable):
         self.last_turn_completed_agent_id = UInt32(0)
         self.last_turn_completed_reason = String()
         self.auto_critic_pending = False
+        self.acp_pool = List[AcpClient]()
+        self.pool_roles = List[UInt8]()
+        self.pool_stage_ids = List[Int]()
+        self.pool_session_ids = List[String]()
+        self.pool_auths = List[McpSessionAuth]()
+        self.active_pool_idx = -1
+        self.last_auth_session_id = String("")
+        self.last_auth_stage_id = -1
+        self.last_auth_secret = String("")
+        self.has_pending_mcp_auth_binding = False
         self.acp_agent_id = 0
         self.acp_command = String()
         self.acp_source = AGENT_SOURCE_NONE
@@ -662,6 +683,37 @@ struct StudioAgentRuntime(Movable):
             self.role_session_ids[r_idx] = self.acp.session_id
         return session_preamble(role, self.workspace_root, self.memory_digest) + text
 
+    def pool_size(self) -> Int:
+        return len(self.acp_pool)
+
+    def acquire_pooled_acp_session(
+        mut self,
+        role: UInt8,
+        stage_id: Int,
+        session_id: String,
+        auth: McpSessionAuth,
+    ) -> Int:
+        """Acquires or creates a pooled `AcpClient` slot cryptographically bound to `(role, stage_id, session_id, auth)`."""
+        for i in range(len(self.pool_session_ids)):
+            if self.pool_session_ids[i] == session_id or (self.pool_roles[i] == role and self.pool_stage_ids[i] == stage_id):
+                self.pool_stage_ids[i] = stage_id
+                self.pool_session_ids[i] = session_id
+                self.pool_auths[i] = auth.copy()
+                if self.mcp_socket_path.byte_length() > 0:
+                    self.acp_pool[i].configure_studio_mcp_socket(self.flint_bin_path, self.mcp_socket_path)
+                self.active_pool_idx = i
+                return i
+        var cli = AcpClient()
+        if self.mcp_socket_path.byte_length() > 0:
+            cli.configure_studio_mcp_socket(self.flint_bin_path, self.mcp_socket_path)
+        self.acp_pool.append(cli^)
+        self.pool_roles.append(role)
+        self.pool_stage_ids.append(stage_id)
+        self.pool_session_ids.append(session_id)
+        self.pool_auths.append(auth.copy())
+        self.active_pool_idx = len(self.acp_pool) - 1
+        return self.active_pool_idx
+
     def submit_director_stage(
         mut self,
         mut graph: DirectorGraph,
@@ -673,16 +725,29 @@ struct StudioAgentRuntime(Movable):
         now_sec: Float64 = 0.0,
         extra_context: String = "",
     ) -> Int:
-        """Starts `DirectorGraph` stage `stage_id`, switches active ACP role, and dispatches a live ACP turn."""
-        var res = graph.begin_stage(stage_id, checkpoint_tx_id, checkpoint_step_id)
+        """Starts `DirectorGraph` stage `stage_id` via cryptographic `begin_stage_authenticated`,
+        pools an authenticated `AcpClient` slot, and dispatches a live ACP turn."""
+        var res = graph.begin_stage_authenticated(stage_id, checkpoint_tx_id, checkpoint_step_id)
         if not res[0]:
             _ = toasts.push(TOAST_WARN, "Director stage blocked", res[1])
             return -1
+        var ident = res[2].copy()
         var role = graph.stage_role(stage_id)
         var aid = self._ensure_role_session(bus, role)
         bus.selected_agent_id = aid
         self.switch_role(role)
         self.active_director_stage = stage_id
+        _ = self.acquire_pooled_acp_session(role, stage_id, ident.session_id, ident.auth)
+        self.last_auth_session_id = ident.session_id
+        self.last_auth_stage_id = stage_id
+        comptime HEX_CHARS: String = "0123456789abcdef"
+        var sec_hex = String("")
+        for bi in range(len(ident.auth.secret)):
+            var b = Int(ident.auth.secret[bi])
+            sec_hex += String(HEX_CHARS[byte = (b >> 4) & 0xF])
+            sec_hex += String(HEX_CHARS[byte = b & 0xF])
+        self.last_auth_secret = sec_hex
+        self.has_pending_mcp_auth_binding = True
         var prompt = graph.stage_prompt(stage_id)
         if extra_context.byte_length() > 0:
             prompt = extra_context + "\n" + prompt
@@ -1784,6 +1849,11 @@ struct StudioAgentRuntime(Movable):
             self._flush_pending_prompt(bus, toasts, now_sec)
         else:
             _ = self.acp.proc.poll_reap()  # a stopped agent's process group, reaped without blocking
+        for pi in range(len(self.acp_pool)):
+            if self.acp_pool[pi].active():
+                self.acp_pool[pi].pump(now_sec)
+            else:
+                _ = self.acp_pool[pi].proc.poll_reap()
         _ = self.poll_jobs(bus, code_drawer, toasts, now_sec)
         if self.demo.active:
             _ = self.tick_scripted_demo(dt, bus, code_drawer, toasts)

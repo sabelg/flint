@@ -1,0 +1,544 @@
+"""Regression tests for Flint Studio v7 Modularization, Panel Fixes & Authenticated Agent Loop.
+
+Covers all audit items in Stream F:
+  - #104 Audio Deck: dirty/eval gating (no mid-keystroke stem transitions), per-stem track lanes + Mute/Solo
+  - #103 CodeDrawer & Terminal: O(1) incremental lexing, IdePty partial prompt line, ANSI stripping,
+    non-modal click-to-focus docked terminal & real caret rect
+  - #102 Graph Inspector & Timeline: live BT param preservation, recursive BT & WorldRecipe Mojo ejection,
+    shared zoom/scroll curve coordinates & lossless .flseq v3 Timeline Undo/Redo snapshots
+  - #28/#108 Motion Editor: verified migrated off WaylandWindow onto WindowPlugin/WindowStateResource
+  - #100 Viewport Controller & GPU Box-Pick: StudioViewportController offscreen compositing via add_image,
+    ortho forwarding to VisBufferGpuPicker & rig projection, GPU marquee box-pick queue/harvest
+  - #101 Live Co-op UDP & Unified Undo: live loopback UdpSocket round-trip of EDLT v2 ops,
+    20 Hz FLCP CoopPeerPresence heartbeat, StudioArtEnvState + F6 TweakPanel sync,
+    unified undo()/redo()/selective_undo_local_peer()
+  - #89 Authenticated Multi-Agent Loop: key-order-independent parse_json HMAC envelope verifier,
+    pooled AcpClient sessions via begin_stage_authenticated, McpServerV2.sync_director_auth_sessions,
+    strict require_hmac_auth enforcement rejecting unsigned/disallowed calls and accepting signed calls
+  - #90 AgentMemoryStore & Critic Diff Retries: MemoryDecision TTL/superseding + Okapi BM25 query scoring,
+    DirectorGraph.stage_prompt remediation/offender injection, live critic software-preview fallback +
+    SemanticSceneDiff capture + compose_agent_prompt enrichment
+"""
+from std.collections import List
+from std.testing import assert_equal, assert_false, assert_true
+
+from flint.ai.behavior_tree import BehaviorTree, Blackboard, BtExecutionState
+from flint.anim.choreography import MotionSequence
+from flint.assets.server import AssetServer
+from flint.core.jobs import JobPool
+from flint.core.math import Vec3
+from flint.devtools.mcp_auth import (
+    MCP_AUTH_ERR_BAD_SIGNATURE,
+    MCP_AUTH_ERR_REPLAY_SEQ,
+    MCP_AUTH_OK,
+    McpSessionAuth,
+    sign_mcp_envelope,
+    verify_mcp_envelope,
+)
+from flint.devtools.mojo_highlight import MojoHighlighter
+from flint.gameplay.combat import CombatTiming
+from flint.net.coop_oplog import CoopPeerPresence
+from flint.platform.os import read_bytes, write_bytes
+from flint.procedural.world_recipe import (
+    RECIPE_OP_SPLINE_CARVE,
+    RECIPE_OP_TERRAIN,
+    RECIPE_OP_WFC_SETTLEMENT,
+    WorldRecipeGraph,
+)
+from flint.studio.agent_bus import ROLE_QA_PLAYTESTER
+from flint.studio.agent_director import AgentSessionIdentity, DirectorGraph, NODE_RUNNING
+from flint.studio.agent_memory import AgentMemoryStore
+from flint.studio.audio_deck_panel import AudioDeckPanelState
+from flint.studio.code_drawer import CodeTab
+from flint.studio.coop_controller import (
+    decode_coop_presence_packet,
+    encode_coop_presence_packet,
+)
+from flint.studio.gizmo import project_world_to_viewport_ortho
+from flint.studio.graph_inspector_panel import (
+    GRAPH_MODE_BEHAVIOR_TREE,
+    GRAPH_MODE_WORLD_RECIPE,
+    GraphInspectorState,
+)
+from flint.studio.ide_pty import IdePty
+from flint.studio.ide_view import strip_ansi_escapes
+from flint.studio.picking import MarqueeSelectionRect, VisBufferGpuPicker
+from flint.studio.source_editor import EmbeddedIde
+from flint.studio.studio_app import FlintStudioState
+from flint.studio.studio_mcp_handlers import McpServerV2
+from flint.studio.timeline_panel import TimelineCurveTrack, TimelinePanelState
+from flint.studio.viewport_controller import StudioViewportController
+from flint.ui.draw_list import UiDrawList
+from flint.ui.flexbox_dock import RectF
+
+
+def _str_bytes(s: String) -> List[UInt8]:
+    var out = List[UInt8](capacity=s.byte_length())
+    for b in s.as_bytes():
+        out.append(b)
+    return out^
+
+
+def test_audio_deck_dirty_gating_and_stems() raises:
+    var deck = AudioDeckPanelState()
+    var script = 'd1 $ s "bd sd bd sd"\nd2 $ s "hh*4"\n'
+    var res = deck.eval_and_analyze_cycles(script, bpm=Float32(120.0), duration_sec=Float32(0.12))
+    assert_true(res[0], "Cycles multi-track script should evaluate cleanly")
+    assert_false(deck.cycles_code_dirty, "eval_and_analyze_cycles should clear dirty flag")
+    assert_true(len(deck.track_names) >= 2, "Expected >= 2 per-stem lanes populated from CycleProgram.tracks")
+    assert_equal(len(deck.track_names), len(deck.track_muted))
+    assert_equal(len(deck.track_names), len(deck.track_solo))
+
+    # Simulate mid-keystroke edit: cycles_code_dirty must become True and last_synced_cycles_code unchanged
+    var before_synced = deck.last_synced_cycles_code
+    deck.apply_cycles_text_edit("x", False)
+    assert_true(deck.cycles_code_dirty, "Editing Cycles text must set cycles_code_dirty=True")
+    assert_equal(deck.last_synced_cycles_code, before_synced)
+
+    # Toggle mute/solo on stem 0
+    deck.track_muted[0] = True
+    deck.track_solo[1] = True
+    assert_true(deck.track_muted[0])
+    assert_true(deck.track_solo[1])
+
+
+def test_code_drawer_incremental_lex_and_terminal() raises:
+    # 1. O(1) incremental lexing in CodeTab
+    var hl = MojoHighlighter()
+    var src = (
+        "def alpha() -> Int:\n"
+        "    var x = 1\n"
+        "    var y = 2\n"
+        "    return x + y\n"
+    )
+    var tab = CodeTab("scripts/sample.mojo", src, src)
+    tab.rebuild_caches(hl)
+    assert_equal(len(tab.line_states), len(tab.lines))
+    assert_false(tab.diff_dirty)
+
+    tab.lines[1] = "    var x = 42"
+    var relexed = tab.update_incremental_from_line(1, hl)
+    assert_true(relexed >= 1, "Incremental update must re-lex edited line")
+    assert_true(relexed <= 2, "Single-line edit with unchanged state should converge in O(1)")
+    assert_true(tab.diff_dirty, "Incremental edit must mark diff_dirty for lazy diff rebuild")
+    assert_equal(len(tab.line_states), len(tab.lines))
+    assert_equal(tab.lines[1], "    var x = 42")
+
+    # 2. IdePty partial active prompt line + ANSI stripping
+    var pty = IdePty()
+    _ = pty.ingest_output_bytes(_str_bytes("hello \x1b[32mgreen\x1b[0m\n$ "))
+    assert_equal(pty.active_partial_line(), "$ ")
+    var vis = pty.visible_scrollback_lines(10)
+    assert_true(len(vis) >= 2, "Visible scrollback should include both completed line and partial prompt")
+    assert_equal(vis[len(vis) - 1], "$ ")
+    assert_equal(strip_ansi_escapes("\x1b[31mERR\x1b[0m \x1b]0;title\x07ok"), "ERR ok")
+
+    # 3. EmbeddedIde non-modal focus & real caret rect
+    var ide = EmbeddedIde()
+    assert_false(ide.terminal_focused, "Docked terminal must start unfocused (explicit click-to-focus)")
+    var studio = FlintStudioState(headless=True)
+    studio.source_editor.docked_mode = True
+    studio.source_editor.terminal_focused = False
+    studio.source_editor.caret_rect = RectF(120.0, 440.0, 7.0, 14.0)
+    var req_unfocused = studio.text_input_request()
+    assert_false(req_unfocused[0], "Unfocused docked terminal must not hijack IME/text input")
+    studio.source_editor.terminal_focused = True
+    var req_focused = studio.text_input_request()
+    assert_true(req_focused[0], "Focused docked terminal must request text input")
+    assert_equal(Int(req_focused[1].x), 120)
+    assert_equal(Int(req_focused[1].y), 440)
+
+
+def test_graph_inspector_and_timeline_fixes() raises:
+    # 1. Behavior Tree live param preservation & recursive Mojo ejection
+    var bt = BehaviorTree()
+    _ = bt.begin_selector()
+    _ = bt.begin_sequence()
+    _ = bt.add_wait(Float32(0.75))
+    _ = bt.add_action(7)
+    bt.end_composite()
+    _ = bt.add_action(9)
+    bt.end_composite()
+    var exec_st = BtExecutionState()
+    var bb = Blackboard()
+
+    var gi = GraphInspectorState()
+    gi.load_behavior_tree(bt, exec_st, bb, entity_label="GuardNPC")
+    assert_equal(gi.mode, GRAPH_MODE_BEHAVIOR_TREE)
+    assert_true(len(gi.params) >= 1, "Wait node should expose tunable float param")
+    # Tweak the wait parameter and verify live BT sync preserves it
+    gi.params[0].value = Float32(2.25)
+    gi.params_dirty = True
+    gi.sync_behavior_tree_live(bt, exec_st, bb, entity_id=12, entity_label="GuardNPC")
+    assert_true(gi.params[0].value > Float32(2.2) and gi.params[0].value < Float32(2.3))
+
+    var bt_ej = gi.eject_to_mojo()
+    assert_true(bt_ej[1].find("begin_selector()") >= 0, "Ejected BT must include selector")
+    assert_true(bt_ej[1].find("begin_sequence()") >= 0, "Ejected BT must traverse edges into child sequence")
+    assert_true(bt_ej[1].find("add_wait(Float32(2.25))") >= 0, "Ejected BT must emit tweaked wait param")
+    assert_true(bt_ej[1].find("end_composite()") >= 0)
+
+    # 2. WorldRecipeGraph Mojo ejection with inputs=[...] edges
+    var wr = WorldRecipeGraph()
+    var n0 = wr.add_node("BaseTerrain", RECIPE_OP_TERRAIN, seed=101)
+    var n1 = wr.add_node("RiverCarve", RECIPE_OP_SPLINE_CARVE, seed=202)
+    wr.nodes[n1].inputs.append(n0)
+    var n2 = wr.add_node("VillageWFC", RECIPE_OP_WFC_SETTLEMENT, seed=303)
+    wr.nodes[n2].inputs.append(n1)
+    gi.load_world_recipe(wr)
+    assert_equal(gi.mode, GRAPH_MODE_WORLD_RECIPE)
+    var wr_ej = gi.eject_to_mojo()
+    assert_true(wr_ej[1].find("RECIPE_OP_TERRAIN") >= 0)
+    assert_true(wr_ej[1].find("RECIPE_OP_SPLINE_CARVE") >= 0)
+    assert_true(wr_ej[1].find("RECIPE_OP_WFC_SETTLEMENT") >= 0)
+    assert_true(wr_ej[1].find("inputs=[n0]") >= 0, "Ejected WorldRecipe must wire node input edges")
+    assert_true(wr_ej[1].find("inputs=[n1]") >= 0, "Ejected WorldRecipe must wire downstream input edges")
+
+    # 3. Timeline zoom-aligned curve mapping + CombatTiming/MotionSequence bind + Undo/Redo snapshots
+    var tl = TimelinePanelState("TestCut", 60, Float32(10.0))
+    tl.curve_tracks.append(TimelineCurveTrack(1, "Cam.Fov"))
+    tl.view_zoom = Float32(2.0)
+    tl.view_scroll_sec = Float32(2.0)
+    var rect = RectF(100.0, 200.0, 400.0, 100.0)
+    var vis_dur = tl.duration_sec / tl.view_zoom  # 5.0s visible: [2.0, 7.0]
+    var mid_pt = tl.curve_tracks[0]._to_screen(Float32(4.5), Float32(0.0), rect, vis_dur, tl.view_scroll_sec)
+    # t=4.5 is exactly midpoint of [2.0, 7.0] => x = 100 + 0.5 * 400 = 300
+    assert_true(mid_pt[0] > Float32(299.0) and mid_pt[0] < Float32(301.0))
+
+    var tmp_ct_path = "/tmp/flint_v7_test_combat.json"
+    var ct_bytes = _str_bytes('{"version":1,"fps":60,"impact":6,"close":12,"chain":18,"end":24,"reach":2.1}')
+    assert_true(write_bytes(tmp_ct_path, ct_bytes))
+    var ct = CombatTiming(tmp_ct_path)
+    tl.bind_combat_timing(ct)
+    assert_true(tl.bound_combat_preset)
+    assert_equal(tl.combat_impact_frame, 6)
+
+    var seq = MotionSequence("examples/motion/fixtures/hero_ledge.motion.json")
+    tl.bind_motion_sequence(seq)
+    assert_true(tl.bound_motion_preset)
+
+    tl.push_undo_snapshot()
+    var orig_len = tl.duration_sec
+    tl.duration_sec = Float32(22.0)
+    assert_true(tl.undo_timeline(), "Timeline undo must restore snapshot")
+    assert_true(tl.duration_sec > orig_len - Float32(0.01) and tl.duration_sec < orig_len + Float32(0.01))
+    assert_true(tl.redo_timeline(), "Timeline redo must re-apply snapshot")
+    assert_true(tl.duration_sec > Float32(21.9) and tl.duration_sec < Float32(22.1))
+
+
+def test_motion_editor_migrated_off_wayland() raises:
+    var raw = read_bytes("src/flint/studio/motion_editor.mojo")
+    assert_true(len(raw) > 0)
+    var text = String(unsafe_from_utf8=raw)
+    assert_true(text.find("WaylandWindow") < 0, "motion_editor.mojo must not reference WaylandWindow directly")
+    assert_true(text.find("WindowStateResource") >= 0, "motion_editor.mojo must use WindowStateResource")
+    assert_true(text.find("WindowPlugin") >= 0, "motion_editor.mojo must use WindowPlugin")
+
+
+def test_viewport_controller_box_pick_and_ortho() raises:
+    var vc = StudioViewportController()
+    vc.quad_view.enabled = True
+    vc.quad_view.pip_enabled = True
+    vc.bind_pane_texture_slot(0, 10)
+    vc.bind_pane_texture_slot(1, 11)
+    vc.bind_pane_texture_slot(4, 14)
+    vc.sync_offscreen_viewports(
+        RectF(0.0, 0.0, 800.0, 600.0),
+        Float32(800.0),
+        Float32(600.0),
+        Float32(1.0),
+        Vec3(0.0, 4.0, 8.0),
+        Vec3(0.0, 0.0, -1.0),
+        Vec3(1.0, 0.0, 0.0),
+        Vec3(0.0, 1.0, 0.0),
+        Vec3(0.0, 0.0, 0.0),
+        Float32(55.0),
+        Float32(0.1),
+        Float32(500.0),
+        True,
+        Float32(6.5),
+    )
+    var dl = UiDrawList()
+    var drawn = vc.composite_bound_panes(dl)
+    assert_equal(drawn, 3, "Expected 2 bound quad panes + 1 bound PiP pane composited via add_image")
+    assert_true(dl.count() >= 3)
+
+    # Ortho forwarding to VisBufferGpuPicker + box-pick queuing
+    var picker = VisBufferGpuPicker()
+    var rid = StudioViewportController.queue_point_pick(picker, 120, 90, True, Float32(7.5))
+    assert_true(rid > UInt64(0))
+    assert_true(picker.queued_is_ortho)
+    assert_true(picker.queued_ortho_half_height > Float32(7.4))
+
+    var box_rid = vc.queue_box_pick(
+        picker,
+        50,
+        60,
+        250,
+        260,
+        additive=True,
+        toggle=False,
+    )
+    assert_true(box_rid > UInt64(0))
+    assert_true(picker.has_pending_box_pick)
+    assert_equal(picker.queued_box_rect.x0, 50)
+    assert_equal(picker.queued_box_rect.x1, 250)
+    _ = MarqueeSelectionRect(50, 60, 250, 260)
+
+    # Ortho projection sanity check
+    var p_ortho = project_world_to_viewport_ortho(
+        Vec3(0.0, 0.0, 0.0),
+        Float32(0.0),
+        Float32(0.0),
+        Float32(800.0),
+        Float32(600.0),
+        Vec3(0.0, 0.0, 10.0),
+        Vec3(0.0, 0.0, -1.0),
+        Vec3(1.0, 0.0, 0.0),
+        Vec3(0.0, 1.0, 0.0),
+        Float32(5.0),
+    )
+    assert_true(p_ortho[3])
+    assert_true(p_ortho[0] > Float32(399.0) and p_ortho[0] < Float32(401.0))
+
+
+def test_coop_udp_transport_and_unified_undo() raises:
+    var peer_a = FlintStudioState(headless=True)
+    var peer_b = FlintStudioState(headless=True)
+    peer_a.coop_bridge.oplog.peer_id = UInt16(1)
+    peer_b.coop_bridge.oplog.peer_id = UInt16(2)
+
+    assert_true(peer_a.start_coop_udp(0, True), "Peer A should bind ephemeral loopback UDP port")
+    assert_true(peer_b.start_coop_udp(0, True), "Peer B should bind ephemeral loopback UDP port")
+    var port_a = peer_a.coop_transport.local_port
+    var port_b = peer_b.coop_transport.local_port
+    assert_true(port_a > 0 and port_b > 0)
+
+    peer_a.connect_coop_peer_ipv4(127, 0, 0, 1, port_b)
+    peer_b.connect_coop_peer_ipv4(127, 0, 0, 1, port_a)
+
+    # Register F6 tweak on both peers and mutate env + tweak on peer A
+    _ = peer_a.pie_tweaks.number("gravity_scale", Float32(1.0), Float32(0.0), Float32(10.0))
+    _ = peer_b.pie_tweaks.number("gravity_scale", Float32(1.0), Float32(0.0), Float32(10.0))
+    peer_a.art_env.mood_name = "nocturne_coop"
+    peer_a.art_env.exposure = Float32(1.75)
+    peer_a.broadcast_art_env_coop()
+    peer_a.broadcast_tweak_coop("gravity_scale", Float32(2.5))
+
+    # Pump A (sends EDLT batch + 20Hz FLCP presence) then pump B (receives both)
+    var tx_a = peer_a.pump_coop_transport(Float32(0.06))
+    assert_true(tx_a[0] >= 1, "Peer A must transmit EDLT v2 batch over UDP")
+    assert_true(peer_a.coop_transport.presence_sent >= 1, "Peer A must transmit 20Hz FLCP presence heartbeat")
+
+    var rx_b = peer_b.pump_coop_transport(Float32(0.06))
+    assert_true(rx_b[1] >= 2, "Peer B must ingest env + tweak EDLT v2 ops from UDP")
+    assert_true(rx_b[2] >= 1, "Peer B must receive FLCP CoopPeerPresence packet")
+    assert_equal(peer_b.art_env.mood_name, "nocturne_coop")
+    assert_true(peer_b.art_env.exposure > Float32(1.7) and peer_b.art_env.exposure < Float32(1.8))
+    assert_true(peer_b.pie_tweaks.get("gravity_scale") > Float32(2.4))
+
+    # Presence packet codec round-trip check
+    var pres = CoopPeerPresence()
+    pres.peer_id = UInt16(7)
+    pres.cam_eye = Vec3(1.0, 2.0, 3.0)
+    var enc_p = encode_coop_presence_packet(pres)
+    var dec_p = decode_coop_presence_packet(enc_p)
+    assert_true(dec_p[0])
+    assert_equal(Int(dec_p[1].peer_id), 7)
+
+    # Unified selective undo + redo check
+    var eid = peer_a.spawn_entity("CoopCrate", Vec3(1.0, 0.5, 0.0))
+    assert_true(eid >= 0)
+    var p0 = peer_a.entities[eid].translation
+    var view = peer_a.entities[eid].copy()
+    view.translation = Vec3(4.0, 0.5, 0.0)
+    assert_true(peer_a.commit_node_edit(eid, view^, "Move CoopCrate"))
+    assert_true(peer_a.selective_undo_local_peer(), "selective_undo_local_peer must revert local peer's edit")
+    assert_true(len(peer_a.redo_stack) >= 1, "Unified selective undo must push onto redo_stack")
+    assert_true(peer_a.entities[eid].translation.x < p0.x + Float32(0.1))
+    assert_true(peer_a.redo(), "Unified redo() must restore selectively undone edit")
+    assert_true(peer_a.entities[eid].translation.x > Float32(3.9))
+
+    peer_a.coop_transport.close()
+    peer_b.coop_transport.close()
+
+
+def test_authenticated_multi_agent_hmac_loop() raises:
+    # 1. Key-order-independent parse_json HMAC envelope verification
+    var signer = McpSessionAuth(seed_entropy=UInt64(0x123456789ABCDEF), reject_replays=True)
+    var verifier = signer.clone_peer()
+    var payload = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ecs.query_entities","arguments":{}}}'
+    var env = sign_mcp_envelope(signer, payload)
+    # Extract sig from env and reorder keys: payload first, then sig, then seq
+    var sig_pos = env.find('"sig":"')
+    assert_true(sig_pos >= 0)
+    var sig_hex = String(env[byte = sig_pos + 7 : sig_pos + 7 + 64])
+    var reordered = '{"payload":' + payload + ',"sig":"' + sig_hex + '","seq":1}'
+    var vr = verify_mcp_envelope(verifier, reordered)
+    assert_true(vr.ok, "Key-order-independent parse_json verifier must accept reordered envelope keys")
+    assert_equal(vr.error_code, MCP_AUTH_OK)
+    assert_equal(vr.payload, payload)
+
+    # Replay must be rejected
+    var rep = verify_mcp_envelope(verifier, reordered)
+    assert_false(rep.ok)
+    assert_equal(rep.error_code, MCP_AUTH_ERR_REPLAY_SEQ)
+
+    # Tampered payload must fail signature check
+    var tampered = '{"payload":{"tampered":true},"sig":"' + sig_hex + '","seq":2}'
+    var bad = verify_mcp_envelope(verifier, tampered)
+    assert_false(bad.ok)
+    assert_equal(bad.error_code, MCP_AUTH_ERR_BAD_SIGNATURE)
+
+    # 2. Live DirectorGraph + StudioAgentRuntime pool + McpServerV2.sync_director_auth_sessions
+    var studio = FlintStudioState(headless=True)
+    var dg = DirectorGraph.brief_to_playable("Build a medieval courtyard", workspace_trusted=True)
+    dg.require_hmac_auth = True
+    studio.app.insert_resource(dg^)
+    studio.agent_runtime.configure_acp("/bin/cat", ".")
+
+    assert_true(studio.dispatch_director_stage(0), "dispatch_director_stage(0) must authenticate & pool session")
+    assert_true(studio.agent_runtime.pool_size() >= 1, "Pooled AcpClient slot must be created")
+    assert_true(studio.agent_runtime.has_pending_mcp_auth_binding)
+    assert_equal(studio.agent_runtime.last_auth_secret.byte_length(), 64)
+
+    var mcp = McpServerV2()
+    var synced = mcp.sync_director_auth_sessions(studio)
+    assert_true(synced >= 1, "sync_director_auth_sessions must bind pooled Director auth sessions")
+    assert_false(studio.agent_runtime.has_pending_mcp_auth_binding)
+    assert_true(mcp.hmac_auth_enabled)
+    assert_equal(mcp.director_stage_id, 0)
+
+    var assets = AssetServer()
+    var pool = JobPool()
+    # Unsigned raw JSON-RPC call must be rejected when HMAC auth is active
+    var req_json = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ecs.query_entities","arguments":{}}}'
+    var resp_unsigned = mcp.handle_jsonrpc(req_json, studio, assets, pool)
+    assert_true(
+        resp_unsigned.find("HMAC") >= 0 or resp_unsigned.find("error") >= 0,
+        "Unsigned request must be rejected under HMAC auth",
+    )
+
+    # Properly signed envelope from the pooled stage session must succeed!
+    var client_signer = studio.agent_runtime.pool_auths[0].clone_peer()
+    var signed_req = sign_mcp_envelope(client_signer, req_json)
+    var resp_signed = mcp.handle_jsonrpc(signed_req, studio, assets, pool)
+    assert_true(
+        resp_signed.find('"isError":false') >= 0 or resp_signed.find('"entities"') >= 0,
+        "Signed request for allowed role tool must pass HMAC + DirectorGraph authorization: " + resp_signed,
+    )
+
+    # Verify disallowed tool for QA role is rejected even with valid HMAC envelope
+    var dg_qa = studio.app.resources.get_ptr_mut[DirectorGraph]()
+    assert_true(Bool(dg_qa))
+    dg_qa.value()[unsafe_offset=0].nodes[3].status = NODE_RUNNING
+    var qa_ident = AgentSessionIdentity(ROLE_QA_PLAYTESTER, "sess_qa_test", 3, key_seed=UInt64(999))
+    var qa_signer = qa_ident.clone_client_signer()
+    dg_qa.value()[unsafe_offset=0].sessions.append(qa_ident.copy())
+    var bad_tool_env = sign_mcp_envelope(qa_signer, '{"tool":"ecs.despawn_entity"}')
+    var auth_qa = dg_qa.value()[unsafe_offset=0].authorize_session_tool(
+        qa_ident.session_id, "ecs.despawn_entity", bad_tool_env
+    )
+    assert_false(auth_qa[0], "QA Playtester role must be denied ecs.despawn_entity even with valid HMAC")
+    assert_true(auth_qa[1].find("not permitted") >= 0 or auth_qa[1].find("role") >= 0 or auth_qa[1].find("domain") >= 0)
+    studio.agent_runtime.acp.stop()
+
+
+def test_memory_ttl_bm25_and_critic_diff_loop() raises:
+    # 1. MemoryDecision TTL expiry, superseding & BM25 query ranking
+    var mem = AgentMemoryStore()
+    _ = mem.upsert_decision(
+        key="lighting.mood",
+        value="golden sunset volumetric fog exposure 1.2",
+        category="lighting",
+        pinned=False,
+        ttl_turns=0,
+        tags="lighting,volumetric,fog,exposure",
+    )
+    _ = mem.upsert_decision(
+        key="temp.hint",
+        value="temporary blockout hint",
+        category="hint",
+        pinned=False,
+        ttl_turns=2,
+        tags="temp",
+    )
+    _ = mem.upsert_decision(
+        key="old.palette",
+        value="neon pink",
+        category="style",
+        pinned=True,
+    )
+    _ = mem.supersede_decision(
+        "old.palette",
+        "new.palette",
+        "muted obsidian brass",
+        category="style",
+        pinned=True,
+    )
+    # Add 8 filler decisions so lighting.mood would normally fall outside newest-8 without BM25
+    for i in range(8):
+        _ = mem.upsert_decision(
+            key="filler.item_" + String(i),
+            value="unrelated audio footstep foley cue " + String(i),
+            category="audio",
+            pinned=False,
+            tags="audio,foley",
+        )
+    # Advance 2 turns -> temp.hint expires (ttl_turns=2)
+    var exp_n = mem.advance_turn_ttl(2)
+    assert_equal(exp_n, 1, "Expected temp.hint to expire after 2 turns")
+
+    var dig = mem.build_preamble_digest(1400, query="volumetric fog exposure lighting")
+    assert_true(dig.find("new.palette") >= 0, "Superseding pinned decision must be present")
+    assert_true(dig.find("old.palette") < 0, "Superseded decision must be excluded from digest")
+    assert_true(dig.find("temp.hint") < 0, "Expired TTL decision must be excluded from digest")
+    assert_true(
+        dig.find("lighting.mood") >= 0,
+        "BM25 query scoring must surface relevant lighting.mood despite 8 newer unrelated decisions",
+    )
+
+    # 2. DirectorGraph.stage_prompt remediation & offending editor_id injection
+    var dg = DirectorGraph.brief_to_playable("Stage courtyard")
+    dg.nodes[0].last_remediations.append("Ground floating statue onto floor")
+    dg.nodes[0].last_offending_editor_ids.append(UInt64(4242))
+    var sp = dg.stage_prompt(0)
+    assert_true(sp.find("Ground floating statue onto floor") >= 0, "stage_prompt must inject last_remediations")
+    assert_true(sp.find("4242") >= 0, "stage_prompt must inject last_offending_editor_ids")
+
+    # 3. Live critic software-preview fallback + SemanticSceneDiff + compose_agent_prompt
+    var studio = FlintStudioState(headless=True)
+    studio.ensure_memory_loaded()
+    var pre_snap = studio.capture_scene_snapshot_digest("before_move")
+    var m_opt = studio.app.resources.get_ptr_mut[AgentMemoryStore]()
+    assert_true(Bool(m_opt))
+    m_opt.value()[unsafe_offset=0].set_baseline_snapshot(pre_snap^)
+    _ = studio.spawn_entity("CriticLantern", Vec3(2.0, 0.5, 0.0))
+
+    # Empty capture cache forces software-preview fallback inside run_live_critic_check
+    studio._capture_cache_px.clear()
+    studio._capture_cache_w = 0
+    studio._capture_cache_h = 0
+    _ = studio.run_live_critic_check(auto_rollback=False)
+
+    var m_after = studio.app.resources.get_ptr[AgentMemoryStore]()
+    assert_true(Bool(m_after))
+    assert_true(
+        m_after.value()[unsafe_offset=0].last_diff.total_changes() >= 1,
+        "run_live_critic_check must compute and store SemanticSceneDiff in AgentMemoryStore",
+    )
+    var composed = studio.compose_agent_prompt("adjust lantern lighting", False)
+    assert_true(composed.find("[Project Memory]") >= 0)
+    assert_true(composed.find("[Recent Scene Diff]") >= 0, "compose_agent_prompt must inject recent scene diff")
+
+
+def main() raises:
+    test_audio_deck_dirty_gating_and_stems()
+    test_code_drawer_incremental_lex_and_terminal()
+    test_graph_inspector_and_timeline_fixes()
+    test_motion_editor_migrated_off_wayland()
+    test_viewport_controller_box_pick_and_ortho()
+    test_coop_udp_transport_and_unified_undo()
+    test_authenticated_multi_agent_hmac_loop()
+    test_memory_ttl_bm25_and_critic_diff_loop()
+    print("[PASS] test_flint_v5_studio_v7_modularization (all 8 Stream F audit groups verified)")

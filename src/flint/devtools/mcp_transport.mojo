@@ -17,7 +17,7 @@ from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote, json_text
 from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Quat, Vec3
-from flint.devtools.mcp_auth import McpSessionAuth
+from flint.devtools.mcp_auth import McpSessionAuth, sign_mcp_envelope
 from flint.devtools.safe_fs import resolve_confined_path
 from flint.platform.os import (
     close_fd,
@@ -2365,20 +2365,65 @@ comptime MCP_BRIDGE_QUEUE_CAP: Int = 8 * 1024 * 1024
 """Per direction: the bridge stops reading a side while this much is waiting for the other side."""
 
 
+def _read_mcp_connect_hmac_secret() -> String:
+    """Reads an ephemeral HMAC-SHA256 secret from an inherited pipe/memfd (`FLINT_MCP_HMAC_SECRET_FD`)
+    or fallback env var (`FLINT_MCP_HMAC_SECRET`) so `run_mcp_connect_stdio` can sign outbound frames."""
+    var fd_str = env_value("FLINT_MCP_HMAC_SECRET_FD")
+    if fd_str.byte_length() > 0:
+        try:
+            var fd = Int(fd_str)
+            if fd > 2:
+                var buf = List[UInt8](length=256, fill=0)
+                var n = Int(external_call["read", Int64](Int32(fd), buf.unsafe_ptr(), Int64(len(buf))))
+                close_fd(fd)
+                if n > 0:
+                    var out = List[UInt8](capacity=n)
+                    for i in range(n):
+                        if buf[i] != 10 and buf[i] != 13:
+                            out.append(buf[i])
+                    if len(out) > 0:
+                        return String(unsafe_from_utf8=out)
+        except:
+            pass
+    return env_value("FLINT_MCP_HMAC_SECRET")
+
+
 def run_mcp_connect_stdio(sock_path: String) -> Int:
     """Pure-Mojo `stdio <-> AF_UNIX` MCP proxy (`flint-studio --mcp-connect <sock>`).
 
     Connects stdin/stdout directly to a live Studio `FlintMcpUnixListener` socket so
-    in-Studio ACP agents can invoke live Studio MCP v2 tools with zero Python wrappers
-    and automatic `SO_PEERCRED` UID authentication.
-
-    Both directions are queued and moved only when `poll` says the destination can take bytes,
-    so a slow reader on one side never stalls the other. On stdin EOF the bridge half-closes
-    the socket (`shutdown(SHUT_WR)`) and keeps delivering Studio's replies until Studio closes.
+    in-Studio ACP agents can invoke live Studio MCP v2 tools with zero Python wrappers,
+    automatic `SO_PEERCRED` UID authentication, and optional HMAC-SHA256 envelope signing
+    via `FLINT_MCP_HMAC_SECRET_FD` / `FLINT_MCP_HMAC_SECRET`.
     """
     var target = sock_path if sock_path.byte_length() > 0 else default_mcp_socket_path()
     if target.byte_length() == 0 or target.byte_length() > 107 or _has_forbidden_path_bytes(target):
         return 1
+
+    var hmac_secret = _read_mcp_connect_hmac_secret()
+    var hmac_active = hmac_secret.byte_length() > 0
+    var hmac_sec_bytes = List[UInt8]()
+    if hmac_active:
+        var sb = hmac_secret.as_bytes()
+        var all_hex = (len(sb) == 64)
+        if all_hex:
+            for hi in range(len(sb)):
+                var ch = sb[hi]
+                if not ((ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102) or (ch >= 65 and ch <= 70)):
+                    all_hex = False
+                    break
+        if all_hex:
+            for hi in range(0, 64, 2):
+                var c0 = sb[hi]
+                var c1 = sb[hi + 1]
+                var n0 = Int(c0 - 48) if (c0 >= 48 and c0 <= 57) else (Int(c0 - 87) if c0 >= 97 else Int(c0 - 55))
+                var n1 = Int(c1 - 48) if (c1 >= 48 and c1 <= 57) else (Int(c1 - 87) if c1 >= 97 else Int(c1 - 55))
+                hmac_sec_bytes.append(UInt8((n0 << 4) | n1))
+        else:
+            for bi in range(len(sb)):
+                hmac_sec_bytes.append(sb[bi])
+    var hmac_auth = McpSessionAuth(hmac_sec_bytes^, True) if hmac_active else McpSessionAuth(UInt64(1))
+    var stdin_line_accum = List[UInt8]()
 
     var sock_fd = Int(external_call["socket", Int32](_AF_UNIX, _SOCK_STREAM | _SOCK_CLOEXEC, Int32(0)))
     if sock_fd < 0:
@@ -2437,9 +2482,28 @@ def run_mcp_connect_stdio(sock_path: String) -> Int:
         if want_in and (rev0 & (_POLLIN | _POLLERR_MASK)) != 0:
             var n0 = Int(external_call["read", Int64](Int32(0), scratch.unsafe_ptr(), Int64(len(scratch))))
             if n0 > 0:
-                for i in range(n0):
-                    up.append(scratch[i])
+                if hmac_active:
+                    for i in range(n0):
+                        var b = scratch[i]
+                        if b == 10:
+                            if len(stdin_line_accum) > 0:
+                                var raw_line = String(unsafe_from_utf8=stdin_line_accum)
+                                stdin_line_accum.clear()
+                                var signed = sign_mcp_envelope(hmac_auth, raw_line) + "\n"
+                                for sb in signed.as_bytes():
+                                    up.append(sb)
+                        elif b != 13:
+                            stdin_line_accum.append(b)
+                else:
+                    for i in range(n0):
+                        up.append(scratch[i])
             elif n0 == 0:
+                if hmac_active and len(stdin_line_accum) > 0:
+                    var raw_line = String(unsafe_from_utf8=stdin_line_accum)
+                    stdin_line_accum.clear()
+                    var signed = sign_mcp_envelope(hmac_auth, raw_line) + "\n"
+                    for sb in signed.as_bytes():
+                        up.append(sb)
                 stdin_eof = True
             elif last_errno() != _EINTR and last_errno() != _EAGAIN:
                 stdin_eof = True

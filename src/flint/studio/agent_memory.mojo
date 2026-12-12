@@ -6,7 +6,7 @@ served live through `flint://memory/*` MCP v2 resources and `memory.read` / `mem
 plus a deterministic `diff_scene_snapshots()` Semantic Scene Diff engine.
 """
 from std.collections import Dict, List
-from std.math import abs, max, sqrt
+from std.math import abs, log, max, min, sqrt
 from flint.app.engine_app import Resource
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
@@ -69,6 +69,35 @@ def _str_to_bytes(s: String) -> List[UInt8]:
     return out^
 
 
+def _memory_tokenize(text: String) -> List[String]:
+    """Splits ASCII text into lowercase alphanumeric tokens (>= 2 bytes) for BM25 scoring."""
+    var tokens = List[String]()
+    var b = text.as_bytes()
+    var n = len(b)
+    var i = 0
+    while i < n:
+        while i < n:
+            var c = b[i]
+            var is_alnum = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+            if is_alnum:
+                break
+            i += 1
+        var start = i
+        var buf = List[UInt8]()
+        while i < n:
+            var c = b[i]
+            if c >= 65 and c <= 90:
+                buf.append(c + 32)
+            elif (c >= 48 and c <= 57) or (c >= 97 and c <= 122):
+                buf.append(c)
+            else:
+                break
+            i += 1
+        if len(buf) >= 2 and i > start:
+            tokens.append(String(unsafe_from_utf8=buf))
+    return tokens^
+
+
 struct MemoryDecision(Copyable, Movable):
     """Single recorded project preference, approval/rejection rule, or architectural choice."""
     var id: String
@@ -78,6 +107,10 @@ struct MemoryDecision(Copyable, Movable):
     var rationale: String
     var author_role: String
     var pinned: Bool
+    var ttl_turns: Int
+    var age_turns: Int
+    var superseded_by: String
+    var tags: String
 
     def __init__(
         out self,
@@ -88,6 +121,10 @@ struct MemoryDecision(Copyable, Movable):
         rationale: String = "",
         author_role: String = "Studio",
         pinned: Bool = False,
+        ttl_turns: Int = 0,
+        age_turns: Int = 0,
+        superseded_by: String = "",
+        tags: String = "",
     ):
         self.id = id
         self.category = category
@@ -96,6 +133,18 @@ struct MemoryDecision(Copyable, Movable):
         self.rationale = rationale
         self.author_role = author_role
         self.pinned = pinned
+        self.ttl_turns = ttl_turns
+        self.age_turns = age_turns
+        self.superseded_by = superseded_by
+        self.tags = tags
+
+    def is_active(self) -> Bool:
+        """False when superseded by a newer decision or expired past `ttl_turns`."""
+        if self.superseded_by.byte_length() > 0:
+            return False
+        if not self.pinned and self.ttl_turns > 0 and self.age_turns >= self.ttl_turns:
+            return False
+        return True
 
     def to_json(self) -> String:
         return (
@@ -113,6 +162,14 @@ struct MemoryDecision(Copyable, Movable):
             + json_quote(self.author_role)
             + ',"pinned":'
             + ("true" if self.pinned else "false")
+            + ',"ttl_turns":'
+            + String(self.ttl_turns)
+            + ',"age_turns":'
+            + String(self.age_turns)
+            + ',"superseded_by":'
+            + json_quote(self.superseded_by)
+            + ',"tags":'
+            + json_quote(self.tags)
             + "}"
         )
 
@@ -583,6 +640,10 @@ struct AgentMemoryStore(Copyable, Movable, Resource):
                                 rationale=doc.text(doc.object_get(item, "rationale"), ""),
                                 author_role=doc.text(doc.object_get(item, "author_role"), "Studio"),
                                 pinned=doc.boolean(doc.object_get(item, "pinned"), False),
+                                ttl_turns=doc.integer(doc.object_get(item, "ttl_turns"), 0),
+                                age_turns=doc.integer(doc.object_get(item, "age_turns"), 0),
+                                superseded_by=doc.text(doc.object_get(item, "superseded_by"), ""),
+                                tags=doc.text(doc.object_get(item, "tags"), ""),
                             )
                             self.decisions.append(d^)
                     self.next_decision_seq = max(self.next_decision_seq, len(self.decisions) + 1)
@@ -646,6 +707,8 @@ struct AgentMemoryStore(Copyable, Movable, Resource):
         rationale: String = "",
         author_role: String = "Studio",
         pinned: Bool = False,
+        ttl_turns: Int = 0,
+        tags: String = "",
     ) -> String:
         """Inserts or updates a project decision by `key` and returns its ID."""
         for i in range(len(self.decisions)):
@@ -656,13 +719,59 @@ struct AgentMemoryStore(Copyable, Movable, Resource):
                     self.decisions[i].rationale = rationale
                 self.decisions[i].author_role = author_role
                 self.decisions[i].pinned = pinned or self.decisions[i].pinned
+                if ttl_turns > 0:
+                    self.decisions[i].ttl_turns = ttl_turns
+                self.decisions[i].age_turns = 0
+                self.decisions[i].superseded_by = String("")
+                if tags.byte_length() > 0:
+                    self.decisions[i].tags = tags
                 return self.decisions[i].id
         var did = "dec_" + String(self.next_decision_seq)
         self.next_decision_seq += 1
         self.decisions.append(
-            MemoryDecision(did, category, key, value, rationale, author_role, pinned)
+            MemoryDecision(
+                did, category, key, value, rationale, author_role, pinned, ttl_turns, 0, "", tags
+            )
         )
         return did
+
+    def supersede_decision(
+        mut self,
+        old_key_or_id: String,
+        new_key: String,
+        new_value: String,
+        category: String = "decision",
+        rationale: String = "",
+        author_role: String = "Studio",
+        pinned: Bool = False,
+        ttl_turns: Int = 0,
+        tags: String = "",
+    ) -> String:
+        """Records a replacement decision and marks any active matching old decision as superseded."""
+        var new_id = self.upsert_decision(
+            new_key, new_value, category, rationale, author_role, pinned, ttl_turns, tags
+        )
+        for i in range(len(self.decisions)):
+            if self.decisions[i].id == new_id:
+                continue
+            if self.decisions[i].key == old_key_or_id or self.decisions[i].id == old_key_or_id:
+                self.decisions[i].superseded_by = new_id
+                self.decisions[i].pinned = False
+        return new_id
+
+    def advance_turn_ttl(mut self, delta: Int = 1) -> Int:
+        """Advances turn age on active non-pinned TTL decisions; returns count newly expired."""
+        var step = max(1, delta)
+        var newly_expired = 0
+        for i in range(len(self.decisions)):
+            ref d = self.decisions[i]
+            if d.superseded_by.byte_length() > 0 or d.pinned or d.ttl_turns <= 0:
+                continue
+            var was_active = d.age_turns < d.ttl_turns
+            self.decisions[i].age_turns += step
+            if was_active and self.decisions[i].age_turns >= self.decisions[i].ttl_turns:
+                newly_expired += 1
+        return newly_expired
 
     def record_approval_decision(
         mut self,
@@ -851,16 +960,18 @@ struct AgentMemoryStore(Copyable, Movable, Resource):
             + "}",
         )
 
-    def render_digest(self, max_bytes: Int = 1400) -> String:
+    def render_digest(self, max_bytes: Int = 1400, query: String = "") -> String:
         """Compact `<1.5 KB` project memory digest for ACP session preambles & prompts."""
-        return self.build_preamble_digest(max_bytes)
+        return self.build_preamble_digest(max_bytes, query)
 
-    def build_preamble_digest(self, max_bytes: Int = 1400) -> String:
-        """Builds a compact project memory digest for ACP session startup.
+    def build_preamble_digest(self, max_bytes: Int = 1400, query: String = "") -> String:
+        """Builds a compact project memory digest for ACP session startup & prompts.
 
-        Honors `MemoryDecision.pinned`: every pinned decision (including human rejections)
-        is emitted first and is NEVER evicted past the 8-item cap. Remaining unpinned
-        decisions fill any remaining slots up to 8 (newest first), and `style_bible` is
+        Honors `MemoryDecision.pinned`, `superseded_by`, and `ttl_turns`: superseded or
+        expired decisions are excluded; every active pinned decision (including human
+        rejections) is emitted first and is NEVER evicted past the 8-item cap. Remaining
+        unpinned slots up to 8 are selected via Okapi BM25 + tag relevance scoring against
+        `query` when non-empty (falling back to newest-first), and `style_bible` is
         trimmed on a safe UTF-8 boundary to fit within `max_bytes`.
         """
         var out = String("# Flint Project Memory Digest\n")
@@ -868,20 +979,85 @@ struct AgentMemoryStore(Copyable, Movable, Resource):
             var pinned_indices = List[Int]()
             var unpinned_indices = List[Int]()
             for i in range(len(self.decisions)):
+                if not self.decisions[i].is_active():
+                    continue
                 if self.decisions[i].pinned:
                     pinned_indices.append(i)
                 else:
                     unpinned_indices.append(i)
-            out += "## Pinned Decisions (" + String(len(pinned_indices)) + " pinned, " + String(len(self.decisions)) + " total)\n"
+            var active_total = len(pinned_indices) + len(unpinned_indices)
+            if active_total > 0:
+                out += (
+                    "## Pinned Decisions ("
+                    + String(len(pinned_indices))
+                    + " pinned, "
+                    + String(active_total)
+                    + " active)\n"
+                )
             for pi in range(len(pinned_indices)):
                 ref d = self.decisions[pinned_indices[pi]]
                 out += "- [PINNED][" + d.category + "] " + d.key + " = " + d.value + "\n"
             var unpinned_slots = 8 - len(pinned_indices)
             if unpinned_slots > 0 and len(unpinned_indices) > 0:
-                var start_u = max(0, len(unpinned_indices) - unpinned_slots)
-                for ui in range(start_u, len(unpinned_indices)):
-                    ref d = self.decisions[unpinned_indices[ui]]
-                    out += "- [" + d.category + "] " + d.key + " = " + d.value + "\n"
+                var q_tokens = _memory_tokenize(query)
+                if len(q_tokens) > 0 and len(unpinned_indices) > 1:
+                    # Lightweight Okapi BM25 + tag relevance ranking over active unpinned decisions
+                    var doc_tokens = List[List[String]](capacity=len(unpinned_indices))
+                    var df = Dict[String, Int]()
+                    var total_len = 0
+                    for ui in range(len(unpinned_indices)):
+                        ref d = self.decisions[unpinned_indices[ui]]
+                        var combined = d.key + " " + d.value + " " + d.category + " " + d.rationale + " " + d.tags + " " + d.tags
+                        var toks = _memory_tokenize(combined)
+                        total_len += len(toks)
+                        var seen = Dict[String, Bool]()
+                        for ti in range(len(toks)):
+                            if toks[ti] not in seen:
+                                seen[toks[ti]] = True
+                                df[toks[ti]] = df.get(toks[ti], 0) + 1
+                        doc_tokens.append(toks^)
+                    var n_docs = Float64(len(unpinned_indices))
+                    var avg_dl = max(Float64(1.0), Float64(total_len) / n_docs)
+                    var scores = List[Float64](capacity=len(unpinned_indices))
+                    for ui in range(len(unpinned_indices)):
+                        ref toks = doc_tokens[ui]
+                        var dl = Float64(len(toks))
+                        var sc = Float64(0.0)
+                        for qi in range(len(q_tokens)):
+                            var qt = q_tokens[qi]
+                            var tf = 0
+                            for ti in range(len(toks)):
+                                if toks[ti] == qt:
+                                    tf += 1
+                            if tf > 0:
+                                var df_q = Float64(df.get(qt, 1))
+                                var idf = log(Float64(1.0) + (n_docs - df_q + Float64(0.5)) / (df_q + Float64(0.5)))
+                                var tf_f = Float64(tf)
+                                var denom = tf_f + Float64(1.2) * (Float64(1.0) - Float64(0.75) + Float64(0.75) * (dl / avg_dl))
+                                sc += idf * (tf_f * Float64(2.2)) / max(Float64(1.0e-6), denom)
+                        # Slight recency tie-breaker for equal BM25 scores
+                        sc += Float64(ui) * Float64(1.0e-4)
+                        scores.append(sc)
+                    # Greedy top-K selection (bounded by unpinned_slots <= 8)
+                    var picked = List[Bool](length=len(unpinned_indices), fill=False)
+                    var emit_n = min(unpinned_slots, len(unpinned_indices))
+                    for _ in range(emit_n):
+                        var best_ui = -1
+                        var best_sc = Float64(-1.0e9)
+                        for ui in range(len(unpinned_indices)):
+                            if not picked[ui] and scores[ui] > best_sc:
+                                best_sc = scores[ui]
+                                best_ui = ui
+                        if best_ui < 0:
+                            break
+                        picked[best_ui] = True
+                        ref d = self.decisions[unpinned_indices[best_ui]]
+                        out += "- [" + d.category + "] " + d.key + " = " + d.value + "\n"
+                else:
+                    var start_u = max(0, len(unpinned_indices) - unpinned_slots)
+                    for ui in range(start_u, len(unpinned_indices)):
+                        ref d = self.decisions[unpinned_indices[ui]]
+                        out += "- [" + d.category + "] " + d.key + " = " + d.value + "\n"
         var pinned_end_bytes = out.byte_length()
         if len(self.materials) > 0:
             var mat_block = String("## Saved Materials (" + String(len(self.materials)) + "): ")

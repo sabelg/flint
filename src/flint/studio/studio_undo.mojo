@@ -888,6 +888,190 @@ struct StudioCoopBridge(Movable):
         stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
         return True
 
+    def stamp_existing_tx_material_edit(
+        mut self,
+        world: World,
+        e: Entity,
+        before_color: Vec3,
+        before_roughness: Float32,
+        before_metallic: Float32,
+        before_emissive: Vec3,
+        before_opacity: Float32,
+        physical_ms: UInt64,
+        mut tx: EditorTransaction,
+    ) -> Bool:
+        """Records an `EDLT_OP_PATCH_MATERIAL` op into `CoopOpLog` + `outbound_ops` and stamps `tx`."""
+        var cid = self.ensure_coop_id(e)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc,
+            EDLT_OP_PATCH_MATERIAL,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            FIELD_MASK_MAT_ALL,
+            encode_material_payload(before_color, before_roughness, before_metallic, before_emissive, before_opacity),
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var cap = capture_edlt_v2_material_op(world, e, cid, ts, self.oplog.actor_kind)
+        if not cap[0]:
+            return False
+        _ = self.oplog.apply_op(cap[1], physical_ms)
+        self.outbound_ops.append(cap[1].copy())
+        stamp_transaction_hlc(tx, ts, cid, before_op, cap[1])
+        return True
+
+    def stamp_existing_tx_spawn_edit(
+        mut self,
+        world: World,
+        e: Entity,
+        physical_ms: UInt64,
+        mut tx: EditorTransaction,
+    ) -> Bool:
+        """Records an `EDLT_OP_SPAWN` op into `CoopOpLog` + `outbound_ops` and stamps `tx`."""
+        if not e.valid() or not world.is_alive(e):
+            return False
+        var cid = self.ensure_coop_id(e)
+        var tp = world.get_ptr[LocalTransform](e)
+        var pos = tp.value()[unsafe_offset=0].translation if tp else Vec3()
+        var rot = tp.value()[unsafe_offset=0].rotation if tp else Quat.identity()
+        var scale = tp.value()[unsafe_offset=0].scale if tp else Vec3(1.0, 1.0, 1.0)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(before_hlc, EDLT_OP_DESPAWN, self.oplog.actor_kind, cid, 0, 0, List[UInt8]())
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(
+            ts,
+            EDLT_OP_SPAWN,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            FIELD_MASK_TRANSFORM_ALL,
+            encode_transform_payload(pos, rot, scale),
+        )
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.outbound_ops.append(after_op.copy())
+        stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
+        return True
+
+    def stamp_existing_tx_despawn_edit(
+        mut self,
+        e: Entity,
+        before_pos: Vec3,
+        before_rot: Quat,
+        before_scale: Vec3,
+        physical_ms: UInt64,
+        mut tx: EditorTransaction,
+    ) -> Bool:
+        """Records an `EDLT_OP_DESPAWN` op into `CoopOpLog` + `outbound_ops` and stamps `tx`."""
+        var cid = self.ensure_coop_id(e)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc,
+            EDLT_OP_SPAWN,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            FIELD_MASK_TRANSFORM_ALL,
+            encode_transform_payload(before_pos, before_rot, before_scale),
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(ts, EDLT_OP_DESPAWN, self.oplog.actor_kind, cid, 0, 0, List[UInt8]())
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.outbound_ops.append(after_op.copy())
+        stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
+        return True
+
+    def stamp_existing_tx_reparent_edit(
+        mut self,
+        e: Entity,
+        prev_parent_coop_id: UInt64,
+        new_parent_coop_id: UInt64,
+        physical_ms: UInt64,
+        mut tx: EditorTransaction,
+    ) -> Bool:
+        """Records an `EDLT_OP_REPARENT` op into `CoopOpLog` + `outbound_ops` and stamps `tx`."""
+        var cid = self.ensure_coop_id(e)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc, EDLT_OP_REPARENT, self.oplog.actor_kind, cid, prev_parent_coop_id, 0, List[UInt8]()
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(
+            ts, EDLT_OP_REPARENT, self.oplog.actor_kind, cid, new_parent_coop_id, 0, List[UInt8]()
+        )
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.outbound_ops.append(after_op.copy())
+        stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
+        return True
+
+    def stamp_existing_tx_env_patch(
+        mut self,
+        prev_env_json: String,
+        new_env_json: String,
+        physical_ms: UInt64,
+        mut tx: EditorTransaction,
+    ) -> Bool:
+        """Records an `EDLT_OP_ENV_PATCH` op into `CoopOpLog` + `outbound_ops` and stamps `tx`."""
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc, EDLT_OP_ENV_PATCH, self.oplog.actor_kind, 0, 0, 0, _str_to_utf8_bytes(prev_env_json)
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(
+            ts, EDLT_OP_ENV_PATCH, self.oplog.actor_kind, 0, 0, 0, _str_to_utf8_bytes(new_env_json)
+        )
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.latest_env_patch = new_env_json
+        self.outbound_ops.append(after_op.copy())
+        stamp_transaction_hlc(tx, ts, 0, before_op, after_op)
+        return True
+
+    def stamp_existing_tx_tweak_set(
+        mut self,
+        key: String,
+        prev_val: Float32,
+        new_val: Float32,
+        physical_ms: UInt64,
+        mut tx: EditorTransaction,
+    ) -> Bool:
+        """Records an `EDLT_OP_TWEAK_SET` op into `CoopOpLog` + `outbound_ops` and stamps `tx`."""
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc, EDLT_OP_TWEAK_SET, self.oplog.actor_kind, 0, 0, 0, encode_tweak_payload(key, prev_val)
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(
+            ts, EDLT_OP_TWEAK_SET, self.oplog.actor_kind, 0, 0, 0, encode_tweak_payload(key, new_val)
+        )
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.synced_tweaks[key] = new_val
+        self.outbound_ops.append(after_op.copy())
+        stamp_transaction_hlc(tx, ts, 0, before_op, after_op)
+        return True
+
+    def emit_tx_undo_op(mut self, tx: EditorTransaction, physical_ms: UInt64) -> Bool:
+        """Emits the inverse `EDLT` v2 op for a unified `undo()` transaction so remote peers stay converged."""
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var inv = make_inverse_edlt_v2_op(tx, ts)
+        if not inv[0]:
+            return False
+        _ = self.oplog.apply_op(inv[1], physical_ms)
+        self.outbound_ops.append(inv[1].copy())
+        return True
+
+    def emit_tx_redo_op(mut self, tx: EditorTransaction, physical_ms: UInt64) -> Bool:
+        """Re-emits the forward `EDLT` v2 op with a fresh HLC for a unified `redo()` transaction."""
+        if len(tx.after_edlt_v2_op) == 0:
+            return False
+        var dec = decode_edlt_v2_batch(tx.after_edlt_v2_op)
+        if len(dec) == 0:
+            return False
+        var op = dec[0].copy()
+        op.hlc = self.oplog.clock.tick_local(physical_ms)
+        _ = self.oplog.apply_op(op, physical_ms)
+        self.outbound_ops.append(op^)
+        return True
+
     def flush_incremental_autosave(mut self) -> UInt64:
         """Encodes pending ops as an integrity-checked `FLAD` incremental delta autosave frame."""
         if len(self.outbound_ops) == 0:
@@ -904,18 +1088,32 @@ struct StudioCoopBridge(Movable):
         physical_ms: UInt64,
     ) -> Tuple[Bool, CoopOp]:
         """Selectively undoes only this peer's newest transaction without reverting remote edits."""
+        var dummy_redo = List[EditorTransaction]()
+        return self.selective_undo_local_unified(world, undo_stack, dummy_redo, physical_ms)
+
+    def selective_undo_local_unified(
+        mut self,
+        mut world: World,
+        mut undo_stack: List[EditorTransaction],
+        mut redo_stack: List[EditorTransaction],
+        physical_ms: UInt64,
+    ) -> Tuple[Bool, CoopOp]:
+        """Unified selective undo: pops this peer's newest transaction, applies & broadcasts its
+        inverse `EDLT` v2 op, and pushes the transaction onto `redo_stack` so `redo()` works seamlessly."""
         var popped = pop_selective_peer_undo(undo_stack, self.oplog.peer_id)
         if not popped[0]:
             return (False, CoopOp())
         var ts = self.oplog.clock.tick_local(physical_ms)
         var inv = make_inverse_edlt_v2_op(popped[1], ts)
         if not inv[0]:
+            undo_stack.append(popped[1].copy())
             return (False, CoopOp())
         _ = self.oplog.apply_op(inv[1], physical_ms)
         var target_bits = self.coop_to_entity.get(inv[1].entity_id)
         if target_bits:
             _ = apply_coop_edlt_v2_to_world(world, Entity.from_bits(target_bits.value()), inv[1])
         self.outbound_ops.append(inv[1].copy())
+        redo_stack.append(popped[1].copy())
         return (True, inv[1].copy())
 
     def drain_outbound_batches(mut self, mtu_bytes: Int = EDLT_V2_MTU_BYTES) -> List[List[UInt8]]:

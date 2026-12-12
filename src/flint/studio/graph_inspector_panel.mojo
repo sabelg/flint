@@ -277,6 +277,8 @@ struct GraphInspectorState(Copyable, Movable, Resource):
     var last_ejected_mojo: String
     var last_ejected_path: String
     var eject_count: Int
+    var bound_entity_id: Int
+    var params_dirty: Bool
 
     def __init__(out self):
         self.mode = GRAPH_MODE_SHADER_IR
@@ -299,6 +301,8 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         self.last_ejected_mojo = String("")
         self.last_ejected_path = String("")
         self.eject_count = 0
+        self.bound_entity_id = -1
+        self.params_dirty = False
 
     def load_shader_ir(mut self, ir: ShaderIrGraph):
         """Read-only adapter: projects a compiled `SurfaceShader` SSA IR into layered DAG nodes."""
@@ -377,9 +381,17 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         bb: Blackboard,
         entity_label: String = "NPC",
     ):
-        """Read/Debug adapter: projects live `BehaviorTree` + `BtExecutionState` execution badges."""
+        """Read/Debug adapter: projects live `BehaviorTree` + `BtExecutionState` execution badges
+        while preserving user-tweaked `self.params` when re-syncing the same tree."""
+        var next_title = "BehaviorTree: " + entity_label
+        var same_tree = (
+            self.mode == GRAPH_MODE_BEHAVIOR_TREE
+            and self.graph_title == next_title
+            and len(self.nodes) == len(tree.nodes)
+        )
+        var prev_params = self.params.copy() if same_tree else List[SafeGraphParam]()
         self.mode = GRAPH_MODE_BEHAVIOR_TREE
-        self.graph_title = "BehaviorTree: " + entity_label
+        self.graph_title = next_title
         self.nodes.clear()
         self.edges.clear()
         self.params.clear()
@@ -407,23 +419,84 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 badge = NODE_BADGE_OK if cond_ok else NODE_BADGE_FAIL
                 b_txt = String("TRUE") if cond_ok else String("FALSE")
 
+            var p_val = nd.param_f32
+            if same_tree and self.params_dirty:
+                for pi in range(len(prev_params)):
+                    if prev_params[pi].owner_node_id == i:
+                        p_val = prev_params[pi].value
+                        break
+
             var sub = (
                 "act=" + String(Int(nd.action_id))
                 if nd.action_id >= 0
-                else ("p=" + _gi_fmt_2dp(nd.param_f32))
+                else ("p=" + _gi_fmt_2dp(p_val))
             )
             self.nodes.append(VisualGraphNode(i, bt_node_kind_label(nd.kind), sub, b_txt, badge, 0, 0, Float32(0.0), Float32(0.0)))
             if nd.parent_idx >= 0 and Int(nd.parent_idx) < len(tree.nodes):
                 self.edges.append(VisualGraphEdge(Int(nd.parent_idx), i))
             if nd.kind == BT_NODE_WAIT or nd.kind == BT_NODE_COOLDOWN or nd.kind == BT_NODE_TIMEOUT or nd.kind == BT_NODE_BLACKBOARD_CMP:
-                self.params.append(SafeGraphParam(i, bt_node_kind_label(nd.kind) + "#" + String(i) + ".param", nd.param_f32, Float32(0.0), Float32(20.0)))
+                self.params.append(SafeGraphParam(i, bt_node_kind_label(nd.kind) + "#" + String(i) + ".param", p_val, Float32(0.0), Float32(20.0)))
 
+        if not same_tree:
+            self.params_dirty = False
         self.bt_bb_summary = (
             "t=" + _gi_fmt_2dp(exec_state.time_s)
             + "s · running=" + String(exec_state.running_node)
             + " · aborts=" + String(exec_state.aborts_triggered)
         )
         compute_sugiyama_layers(self.nodes, self.edges)
+
+    def sync_behavior_tree_live(
+        mut self,
+        tree: BehaviorTree,
+        exec_state: BtExecutionState,
+        bb: Blackboard,
+        entity_label: String,
+        entity_id: Int,
+    ):
+        """Per-frame live refresh: updates execution badges without rebuilding/clobbering `self.params`
+        when the same entity's tree topology is already bound."""
+        var next_title = "BehaviorTree: " + entity_label
+        if (
+            self.mode == GRAPH_MODE_BEHAVIOR_TREE
+            and self.bound_entity_id == entity_id
+            and self.graph_title == next_title
+            and len(self.nodes) == len(tree.nodes)
+        ):
+            for i in range(len(tree.nodes)):
+                ref nd = tree.nodes[i]
+                var badge = NODE_BADGE_IDLE
+                var b_txt = String("IDLE")
+                if exec_state.is_node_running(i):
+                    badge = NODE_BADGE_RUNNING
+                    b_txt = String("RUNNING")
+                elif nd.kind == BT_NODE_ACTION and Int(nd.action_id) >= 0 and Int(nd.action_id) < len(exec_state.action_statuses):
+                    var st = exec_state.action_statuses[Int(nd.action_id)]
+                    if st == BT_SUCCESS:
+                        badge = NODE_BADGE_OK
+                        b_txt = String("SUCCESS")
+                    elif st == BT_RUNNING:
+                        badge = NODE_BADGE_RUNNING
+                        b_txt = String("RUNNING")
+                    elif st == BT_FAILURE:
+                        badge = NODE_BADGE_FAIL
+                        b_txt = String("FAILURE")
+                elif nd.kind == BT_NODE_BLACKBOARD_CMP:
+                    var cond_ok = nd.eval_condition(bb)
+                    badge = NODE_BADGE_OK if cond_ok else NODE_BADGE_FAIL
+                    b_txt = String("TRUE") if cond_ok else String("FALSE")
+                self.nodes[i].badge_kind = badge
+                self.nodes[i].badge_text = b_txt
+            self.bt_bb_summary = (
+                "t=" + _gi_fmt_2dp(exec_state.time_s)
+                + "s · running=" + String(exec_state.running_node)
+                + " · aborts=" + String(exec_state.aborts_triggered)
+            )
+            return
+        if self.bound_entity_id >= 0 and self.bound_entity_id != entity_id:
+            self.params_dirty = False
+        self.bound_entity_id = entity_id
+        self.load_behavior_tree(tree, exec_state, bb, entity_label)
 
     def load_world_recipe(mut self, recipe: WorldRecipeGraph):
         """Read/Debug adapter: projects `WorldRecipeGraph` DAG nodes with live `RecipeCache` HIT/MISS."""
@@ -451,6 +524,80 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 self.params.append(SafeGraphParam(nd.id, nd.name + "." + p.name, p.value, p.min_val, p.max_val))
 
         compute_sugiyama_layers(self.nodes, self.edges)
+
+    def _bt_param_str(self, node_idx: Int, default_s: String) -> String:
+        for pi in range(len(self.params)):
+            if self.params[pi].owner_node_id == node_idx:
+                return _gi_fmt_2dp(self.params[pi].value)
+        ref sub = self.nodes[node_idx].subtitle
+        if sub.startswith("p="):
+            var tail = String(sub[byte=2:])
+            if tail.byte_length() > 0:
+                return tail
+        return default_s
+
+    def _bt_action_id_str(self, node_idx: Int) -> String:
+        ref sub = self.nodes[node_idx].subtitle
+        if sub.startswith("act="):
+            var tail = String(sub[byte=4:])
+            if tail.byte_length() > 0:
+                return tail
+        return String(max(0, self.nodes[node_idx].id))
+
+    def _eject_bt_node(self, node_idx: Int, mut visited: List[Bool], mut src: String, depth: Int):
+        if node_idx < 0 or node_idx >= len(self.nodes) or visited[node_idx] or depth > 32:
+            return
+        visited[node_idx] = True
+        ref nd = self.nodes[node_idx]
+        var kind_low = nd.title.lower()
+        var sub_low = nd.subtitle.lower()
+        var children = List[Int]()
+        for ei in range(len(self.edges)):
+            if self.edges[ei].src_idx == node_idx:
+                var dst = self.edges[ei].dst_idx
+                if dst >= 0 and dst < len(self.nodes) and not visited[dst]:
+                    children.append(dst)
+        if kind_low.find("selector") >= 0 or sub_low.find("selector") >= 0:
+            src += "    _ = b.begin_selector()  # " + nd.title + "\n"
+            for ci in range(len(children)):
+                self._eject_bt_node(children[ci], visited, src, depth + 1)
+            src += "    b.end_composite()\n"
+        elif kind_low.find("sequence") >= 0 or sub_low.find("sequence") >= 0:
+            src += "    _ = b.begin_sequence()  # " + nd.title + "\n"
+            for ci in range(len(children)):
+                self._eject_bt_node(children[ci], visited, src, depth + 1)
+            src += "    b.end_composite()\n"
+        elif kind_low.find("parallel") >= 0 or sub_low.find("parallel") >= 0:
+            src += "    _ = b.begin_parallel()  # " + nd.title + "\n"
+            for ci in range(len(children)):
+                self._eject_bt_node(children[ci], visited, src, depth + 1)
+            src += "    b.end_composite()\n"
+        elif kind_low.find("invert") >= 0:
+            src += "    _ = b.begin_inverter()  # " + nd.title + "\n"
+            for ci in range(len(children)):
+                self._eject_bt_node(children[ci], visited, src, depth + 1)
+            src += "    b.end_composite()\n"
+        elif kind_low.find("cooldown") >= 0:
+            src += "    _ = b.begin_cooldown(Float32(" + self._bt_param_str(node_idx, "1.0") + "))  # " + nd.title + "\n"
+            for ci in range(len(children)):
+                self._eject_bt_node(children[ci], visited, src, depth + 1)
+            src += "    b.end_composite()\n"
+        elif kind_low.find("timeout") >= 0:
+            src += "    _ = b.begin_timeout(Float32(" + self._bt_param_str(node_idx, "2.0") + "))  # " + nd.title + "\n"
+            for ci in range(len(children)):
+                self._eject_bt_node(children[ci], visited, src, depth + 1)
+            src += "    b.end_composite()\n"
+        elif kind_low.find("repeat") >= 0:
+            src += "    _ = b.begin_repeat()  # " + nd.title + "\n"
+            for ci in range(len(children)):
+                self._eject_bt_node(children[ci], visited, src, depth + 1)
+            src += "    b.end_composite()\n"
+        elif kind_low.find("wait") >= 0 or sub_low.find("wait") >= 0:
+            src += "    _ = b.add_wait(Float32(" + self._bt_param_str(node_idx, "0.5") + "))  # " + nd.title + "\n"
+        else:
+            src += "    _ = b.add_action(" + self._bt_action_id_str(node_idx) + ")  # " + nd.title + " (" + nd.subtitle + ")\n"
+            for ci in range(len(children)):
+                self._eject_bt_node(children[ci], visited, src, depth + 1)
 
     @no_inline
     def eject_to_mojo(mut self) -> Tuple[String, String]:
@@ -487,22 +634,30 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 "from flint.ai.behavior_tree import BehaviorTree\n\n"
                 "def build_ejected_behavior_tree() -> BehaviorTree:\n"
                 "    var b = BehaviorTree()\n"
-                "    _ = b.begin_sequence()\n"
             )
-            for i in range(len(self.nodes)):
-                ref nd = self.nodes[i]
-                var sub_low = nd.subtitle.lower()
-                if sub_low.find("selector") >= 0:
-                    src += "    _ = b.begin_selector()  # " + nd.title + "\n"
-                    src += "    b.end_composite()\n"
-                elif sub_low.find("sequence") >= 0:
-                    src += "    _ = b.begin_sequence()  # " + nd.title + "\n"
-                    src += "    b.end_composite()\n"
-                elif sub_low.find("wait") >= 0:
-                    src += "    _ = b.add_wait(Float32(0.5))  # " + nd.title + "\n"
-                else:
-                    src += "    _ = b.add_action(" + String(max(0, nd.id)) + ")  # " + nd.title + " (" + nd.subtitle + ")\n"
-            src += "    b.end_composite()\n"
+            var n_bt = len(self.nodes)
+            var has_parent = List[Bool](length=n_bt, fill=False)
+            for ei in range(len(self.edges)):
+                var dst = self.edges[ei].dst_idx
+                if dst >= 0 and dst < n_bt:
+                    has_parent[dst] = True
+            var roots = List[Int]()
+            for i in range(n_bt):
+                if not has_parent[i]:
+                    roots.append(i)
+            if len(roots) == 0 and n_bt > 0:
+                roots.append(0)
+            var visited = List[Bool](length=n_bt, fill=False)
+            var wrap_root = len(roots) != 1
+            if wrap_root:
+                src += "    _ = b.begin_sequence()\n"
+            for ri in range(len(roots)):
+                self._eject_bt_node(roots[ri], visited, src, 0)
+            for i in range(n_bt):
+                if not visited[i]:
+                    self._eject_bt_node(i, visited, src, 0)
+            if wrap_root:
+                src += "    b.end_composite()\n"
             src += "    return b^\n"
         else:
             path = String("build/ejected_world_recipe.mojo")
@@ -512,6 +667,7 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 "from flint.procedural.world_recipe import (\n"
                 "    RECIPE_OP_TERRAIN, RECIPE_OP_SPLINE_CARVE, RECIPE_OP_SDF_PROP,\n"
                 "    RECIPE_OP_WFC_SETTLEMENT, RECIPE_OP_BIOME_SCATTER, RECIPE_OP_WEATHERING,\n"
+                "    RECIPE_OP_ECOLOGY, RECIPE_OP_BRUSH_LEVEL, RECIPE_OP_LAYOUT_SOLVE,\n"
                 "    WorldRecipeGraph,\n"
                 ")\n\n"
                 "def build_ejected_world_recipe() -> WorldRecipeGraph:\n"
@@ -519,14 +675,35 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             )
             for i in range(len(self.nodes)):
                 ref nd = self.nodes[i]
+                var sub_low = nd.subtitle.lower()
                 var op_c = String("RECIPE_OP_TERRAIN")
-                if nd.subtitle.find("spline") >= 0: op_c = String("RECIPE_OP_SPLINE_CARVE")
-                elif nd.subtitle.find("sdf") >= 0: op_c = String("RECIPE_OP_SDF_PROP")
-                elif nd.subtitle.find("wfc") >= 0: op_c = String("RECIPE_OP_WFC_SETTLEMENT")
-                elif nd.subtitle.find("biome") >= 0: op_c = String("RECIPE_OP_BIOME_SCATTER")
-                elif nd.subtitle.find("weather") >= 0: op_c = String("RECIPE_OP_WEATHERING")
-                src += '    var n' + String(i) + ' = g.add_node("' + nd.title + '", ' + op_c + ')\n'
+                if sub_low.find("spline") >= 0: op_c = String("RECIPE_OP_SPLINE_CARVE")
+                elif sub_low.find("sdf") >= 0: op_c = String("RECIPE_OP_SDF_PROP")
+                elif sub_low.find("wfc") >= 0: op_c = String("RECIPE_OP_WFC_SETTLEMENT")
+                elif sub_low.find("ecology") >= 0: op_c = String("RECIPE_OP_ECOLOGY")
+                elif sub_low.find("brush") >= 0: op_c = String("RECIPE_OP_BRUSH_LEVEL")
+                elif sub_low.find("layout") >= 0: op_c = String("RECIPE_OP_LAYOUT_SOLVE")
+                elif sub_low.find("biome") >= 0 or sub_low.find("scatter") >= 0: op_c = String("RECIPE_OP_BIOME_SCATTER")
+                elif sub_low.find("weather") >= 0: op_c = String("RECIPE_OP_WEATHERING")
+                var in_list = String("")
+                var in_cnt = 0
+                for ei in range(len(self.edges)):
+                    if self.edges[ei].dst_idx == i and self.edges[ei].src_idx >= 0 and self.edges[ei].src_idx < i:
+                        if in_cnt > 0:
+                            in_list += ", "
+                        in_list += "n" + String(self.edges[ei].src_idx)
+                        in_cnt += 1
+                if in_cnt > 0:
+                    src += '    var n' + String(i) + ' = g.add_node("' + nd.title + '", ' + op_c + ', inputs=[' + in_list + '])\n'
+                else:
+                    src += '    var n' + String(i) + ' = g.add_node("' + nd.title + '", ' + op_c + ')\n'
                 src += "    _ = n" + String(i) + "\n"
+            # Wire any forward/non-topological edges explicitly on `g.nodes[dst].inputs`
+            for ei in range(len(self.edges)):
+                var s_idx = self.edges[ei].src_idx
+                var d_idx = self.edges[ei].dst_idx
+                if s_idx >= 0 and s_idx < len(self.nodes) and d_idx >= 0 and d_idx < len(self.nodes) and s_idx >= d_idx:
+                    src += "    g.nodes[n" + String(d_idx) + "].inputs.append(n" + String(s_idx) + ")\n"
             for pi in range(len(self.params)):
                 ref p = self.params[pi]
                 src += (
@@ -772,10 +949,18 @@ def draw_graph_inspector_panel(
         _gi_draw_text(dl, font_slot, ui.font, _gi_fmt_2dp(state.params[pi].value), tr_x + tr_w + Float32(6.0), y + Float32(3.0), Float32(9.5), theme.text_primary)
         if down and _gi_hit(mx, my, tr_x, y, tr_w, Float32(20.0)):
             var nu = max(Float32(0.0), min(Float32(1.0), (mx - tr_x) / max(Float32(1.0), tr_w)))
-            state.params[pi].value = state.params[pi].min_val + nu * span
+            var new_v = state.params[pi].min_val + nu * span
+            state.params[pi].value = new_v
+            state.params_dirty = True
+            var own = state.params[pi].owner_node_id
+            if state.mode == GRAPH_MODE_SHADER_IR and own >= 0 and own < 16:
+                state.shader_params.values[own] = new_v
+            elif state.mode == GRAPH_MODE_BEHAVIOR_TREE and own >= 0 and own < len(state.nodes):
+                if state.nodes[own].subtitle.startswith("p="):
+                    state.nodes[own].subtitle = "p=" + _gi_fmt_2dp(new_v)
             act.kind = GRAPH_ACT_PARAM_TWEAKED
             act.param_index = pi
-            act.param_value = state.params[pi].value
+            act.param_value = new_v
         y += Float32(22.0)
 
     return act^

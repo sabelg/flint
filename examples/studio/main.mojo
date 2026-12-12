@@ -92,6 +92,7 @@ from flint.studio import (
     VisBufferGpuPicker,
     fill_instance_entity_maps,
 )
+from flint.studio.viewport_controller import StudioViewportController
 from flint.studio.viewport_transform import ViewportTransform
 from flint.studio.studio_app import (
     populate_default_studio_scene,
@@ -231,6 +232,8 @@ def _sync_mcp_gate_from_bus(mut mcp: McpServerV2, mut studio: FlintStudioState):
     for di in range(len(dropped)):
         studio.release_mcp_client(dropped[di])
     mcp.tick_builds()
+    if studio.agent_runtime.has_pending_mcp_auth_binding:
+        _ = mcp.sync_director_auth_sessions(studio)
     # Socket clients: each follows the policy of its own agent session, not the one selected in the UI.
     var keys = mcp.client_keys()
     for ki in range(len(keys)):
@@ -990,6 +993,18 @@ def _run_studio() raises -> Int:
                 # A hit on a locked entity is ignored rather than clearing the selection.
                 if not (pick_hit and studio.is_entity_locked(pres.entity_id)):
                     studio.click_select(pres.entity_id, pick_hit, (pick_mods & 1) != 0, (pick_mods & 2) != 0)
+            while True:
+                var box_h = picker.poll_box_pick_ids()
+                if not box_h[0]:
+                    break
+                var b_add = studio.viewport_ctrl.last_box_pick_additive
+                var b_tog = studio.viewport_ctrl.last_box_pick_toggle
+                if not b_add and not b_tog:
+                    studio.clear_selection()
+                for bi in range(len(box_h[2])):
+                    var beid = box_h[2][bi]
+                    if studio.is_alive_id(beid) and (not studio.is_entity_locked(beid)) and studio.entities[beid].visible:
+                        studio.select_entity(beid, multi_select=True, add_only=not b_tog)
 
         if studio.handle_command_menu(frame_input, out_w, out_h):
             # Record held keys without sending menu gestures to the scene.
@@ -1065,9 +1080,21 @@ def _run_studio() raises -> Int:
                 studio.gizmo_drag_end()
             if press_pending:
                 if studio.marquee_active:
-                    _ = studio.marquee_select(press_x, press_y, mx, my, press_additive, toggle=press_toggle)
+                    var r_box = studio.app.resources.get_ptr[ScalableRenderer]()
+                    if r_box and r_box.value()[unsafe_offset=0].uses_vulkan():
+                        _ = studio.viewport_ctrl.queue_box_pick(
+                            picker,
+                            Int(press_x),
+                            Int(press_y),
+                            Int(mx),
+                            Int(my),
+                            additive=press_additive,
+                            toggle=press_toggle,
+                        )
+                    else:
+                        _ = studio.marquee_select(press_x, press_y, mx, my, press_additive, toggle=press_toggle)
                 else:
-                    # Click (no drag): pick what is under the release point.
+                    # Click (no drag): pick what is under the release point (forwarding `is_ortho` & `ortho_half_height`).
                     var r_rel = studio.app.resources.get_ptr[ScalableRenderer]()
                     if r_rel and r_rel.value()[unsafe_offset=0].uses_vulkan():
                         if picker.has_pending_pick:
@@ -1077,11 +1104,29 @@ def _run_studio() raises -> Int:
                                 if pending_pick_ctrls[pi][0] != stale_id:
                                     kept.append(pending_pick_ctrls[pi])
                             pending_pick_ctrls = kept^
-                        var req_id = picker.request_pick(Int(press_x), Int(press_y))
+                        var req_id = StudioViewportController.queue_point_pick(
+                            picker,
+                            Int(press_x),
+                            Int(press_y),
+                            studio.cam_ortho,
+                            studio.cam_ortho_half_height,
+                        )
                         pending_pick_ctrls.append((req_id, (1 if press_additive else 0) | (2 if press_toggle else 0)))
                     else:
                         # Software renderer: pick with the CPU scene raycast instead of the GPU id buffer.
-                        var ray = vxf.ray_phys(press_x, press_y, studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg)
+                        var ray = (
+                            vxf.ray_logical_ortho(
+                                press_x / _ui_s,
+                                press_y / _ui_s,
+                                studio.cam_pos,
+                                studio.cam_fwd,
+                                studio.cam_right,
+                                studio.cam_up,
+                                studio.cam_ortho_half_height,
+                            )
+                            if studio.cam_ortho
+                            else vxf.ray_phys(press_x, press_y, studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg)
+                        )
                         var hit = studio.raycast_scene(ray.origin, ray.dir)
                         var hit_ok = hit.hit and studio.is_alive_id(hit.entity_id)
                         if not (hit_ok and studio.is_entity_locked(hit.entity_id)):

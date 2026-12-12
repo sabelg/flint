@@ -135,17 +135,28 @@ struct IdePty(Movable):
     def scroll_to_bottom(mut self):
         self.scroll_offset = 0
 
+    def active_partial_line(self) -> String:
+        """Returns the current non-newline-terminated PTY line (e.g. active shell prompt)."""
+        if len(self._line_accum) == 0:
+            return String("")
+        return String(unsafe_from_utf8=self._line_accum)
+
     def visible_scrollback_lines(self, viewport_rows: Int) -> List[String]:
-        """Returns up to `viewport_rows` lines anchored at `scroll_offset` from the bottom."""
+        """Returns up to `viewport_rows` lines anchored at `scroll_offset` from the bottom,
+        including any active non-newline-terminated prompt line when at the bottom."""
         var rows = max(1, viewport_rows)
-        var total = self.scrollback_len
-        var max_off = max(0, total - rows)
+        var has_partial = (self.scroll_offset == 0) and len(self._line_accum) > 0
+        var total = self.scrollback_len + (1 if has_partial else 0)
+        var max_off = max(0, self.scrollback_len - rows)
         var eff_off = min(max_off, max(0, self.scroll_offset))
         var end = total - eff_off
         var start = max(0, end - rows)
         var out = List[String](capacity=max(0, end - start))
         for i in range(start, end):
-            out.append(self.scrollback_line_at(i))
+            if has_partial and i == self.scrollback_len:
+                out.append(self.active_partial_line())
+            else:
+                out.append(self.scrollback_line_at(i))
         return out^
 
     def start_shell(mut self, cols: Int, rows: Int, shell_path: String = "/bin/bash") -> Bool:
@@ -242,6 +253,24 @@ struct IdePty(Movable):
             for i in range(n, len(self.pending)):
                 rest.append(self.pending[i])
             self.pending = rest^
+
+    def poll_nonblocking_bytes(mut self, max_reads: Int = 8) -> List[UInt8]:
+        """Non-blocking PTY read returning raw bytes while also feeding circular scrollback."""
+        var raw = List[UInt8]()
+        if self.fd < 0:
+            return raw^
+        var buf = List[UInt8](length=4096, fill=0)
+        for _ in range(max(1, max_reads)):
+            var n = external_call["read", Int](self.fd, buf.unsafe_ptr(), len(buf))
+            if n <= 0:
+                _ = self.reap()
+                break
+            var chunk = List[UInt8](capacity=n)
+            for i in range(n):
+                chunk.append(buf[i])
+                raw.append(buf[i])
+            _ = self.ingest_output_bytes(chunk)
+        return raw^
 
     def poll_nonblocking_into_scrollback(mut self, max_reads: Int = 8) -> Int:
         """Non-blocking PTY drain into the circular scrollback ring (zero sleep, safe per UI frame)."""

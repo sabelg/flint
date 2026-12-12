@@ -370,6 +370,13 @@ from flint.studio.studio_scene_io import (
 )
 from flint.studio.rig_panel import RigPanelState
 from flint.studio.studio_ui_panels import emit_studio_ui_draw_list
+from flint.net.coop_oplog import ACTOR_HUMAN, CoopPeerPresence
+from flint.studio.coop_controller import (
+    StudioCoopTransport,
+    apply_coop_env_and_tweaks,
+    encode_studio_art_env_patch,
+)
+from flint.studio.viewport_controller import StudioViewportController
 from flint.studio.studio_undo import (
     MAX_UNDO_BLOB_BYTES,
     MAX_UNDO_STACK,
@@ -421,7 +428,11 @@ from flint.studio.agent_director import (
     DirectorGraph,
     NODE_RUNNING,
 )
-from flint.studio.agent_memory import AgentMemoryStore
+from flint.studio.agent_memory import (
+    AgentMemoryStore,
+    SceneEntitySnap,
+    SceneSnapshotDigest,
+)
 from flint.studio.agent_panel import (
     AgentMissionControlPanel,
     AgentPanelAction,
@@ -2549,6 +2560,7 @@ struct FlintStudioState(Movable):
     var asset_browser_state: AssetBrowserPanelState
     var agent_bus: AgentTelemetryBus
     var coop_bridge: StudioCoopBridge
+    var coop_transport: StudioCoopTransport
     var agent_panel: AgentMissionControlPanel
     var agent_runtime: StudioAgentRuntime
     var agent_checkpoints: AgentCheckpointLog
@@ -2576,6 +2588,7 @@ struct FlintStudioState(Movable):
     var cam_ortho_half_height: Float32
     var quad_view: QuadViewLayout
     var offscreen_viewport: OffscreenViewportTarget
+    var viewport_ctrl: StudioViewportController
     var pick_feedback: ViewportPickFeedback
     var gallery_play_hud_active: Bool
     var _last_screen_w: Float32
@@ -2806,6 +2819,7 @@ struct FlintStudioState(Movable):
         self.asset_browser_state = AssetBrowserPanelState()
         self.agent_bus = AgentTelemetryBus()
         self.coop_bridge = StudioCoopBridge(UInt16(1))
+        self.coop_transport = StudioCoopTransport()
         self.agent_panel = AgentMissionControlPanel()
         self.agent_runtime = StudioAgentRuntime()
         self.agent_runtime.workspace_root = project_root
@@ -2833,6 +2847,7 @@ struct FlintStudioState(Movable):
         self.cam_ortho_half_height = Float32(6.0)
         self.quad_view = QuadViewLayout()
         self.offscreen_viewport = OffscreenViewportTarget(0)
+        self.viewport_ctrl = StudioViewportController()
         self.pick_feedback = ViewportPickFeedback()
         self.gallery_play_hud_active = False
         self._last_screen_w = Float32(max(320, width))
@@ -4380,7 +4395,8 @@ struct FlintStudioState(Movable):
             _ = self.toggle_dock_panel(PANEL_CODE_DRAWER)
             return True
         if cmd_id == PAL_CMD_OPEN_SOURCE_EDITOR:
-            self.source_editor.requested = True
+            _ = WorkspacePresetManager.ensure_panel_visible(self.dock, PANEL_CODE_DRAWER)
+            _ = self.source_editor.start_docked_shell(80, 18)
             return True
         if cmd_id == PAL_CMD_BUILD_HOT_RELOAD:
             return self.start_code_build()
@@ -5846,16 +5862,96 @@ struct FlintStudioState(Movable):
             self.invalidate_capture_cache()
         return rolled
 
+    def capture_scene_snapshot_digest(
+        self,
+        label: String = "live",
+        floating_count: Int = 0,
+        penetration_count: Int = 0,
+    ) -> SceneSnapshotDigest:
+        """Captures a lightweight semantic `SceneSnapshotDigest` of the live Studio scene."""
+        var snap = SceneSnapshotDigest(label)
+        snap.mood_name = self.art_env.mood_name
+        snap.exposure = self.art_env.exposure
+        snap.fog_density = self.art_env.fog_density
+        snap.floating_count = floating_count
+        snap.penetration_count = penetration_count
+        snap.state_hash = self.state_hash()
+        for i in range(len(self.entities)):
+            ref e = self.entities[i]
+            if not e.alive:
+                continue
+            snap.entities.append(
+                SceneEntitySnap(
+                    self.editor_id_of(i),
+                    e.name,
+                    e.translation,
+                    e.scale,
+                    e.material_id,
+                    e.visible,
+                    e.enabled,
+                )
+            )
+        return snap^
+
+    @staticmethod
+    def _parse_u64_hash_str(raw: String) -> UInt64:
+        var s = String(raw.strip())
+        if s.byte_length() == 0:
+            return UInt64(0)
+        var b = s.as_bytes()
+        var is_hex = len(b) > 2 and b[0] == 48 and (b[1] == 120 or b[1] == 88)
+        var start = 2 if is_hex else 0
+        if not is_hex:
+            for i in range(len(b)):
+                var c = b[i]
+                if (c >= 97 and c <= 102) or (c >= 65 and c <= 70):
+                    is_hex = True
+                    break
+        var acc = UInt64(0)
+        for i in range(start, len(b)):
+            var c = b[i]
+            if is_hex:
+                var d: UInt64
+                if c >= 48 and c <= 57:
+                    d = UInt64(c - 48)
+                elif c >= 97 and c <= 102:
+                    d = UInt64(10 + (c - 97))
+                elif c >= 65 and c <= 70:
+                    d = UInt64(10 + (c - 65))
+                else:
+                    return UInt64(0)
+                acc = (acc << UInt64(4)) | d
+            else:
+                if c < 48 or c > 57:
+                    return UInt64(0)
+                acc = acc * UInt64(10) + UInt64(c - 48)
+        return acc
+
     def dispatch_director_stage(mut self, stage_id: Int) -> Bool:
         """Checkpoints the scene, switches ACP role to `stage_id`'s specialist, and dispatches a live ACP turn."""
         if not self.app.resources.has[DirectorGraph]():
             return False
         self.ensure_memory_loaded()
+        var stage_goal = String("")
+        var d_peek = self.app.resources.get_ptr[DirectorGraph]()
+        if d_peek and stage_id >= 0 and stage_id < len(d_peek.value()[unsafe_offset=0].nodes):
+            stage_goal = (
+                d_peek.value()[unsafe_offset=0].nodes[stage_id].name
+                + " "
+                + d_peek.value()[unsafe_offset=0].nodes[stage_id].prompt_template
+            )
+        var pre_snap = self.capture_scene_snapshot_digest("stage_" + String(stage_id) + "_start")
+        var m_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
+        if m_opt:
+            m_opt.value()[unsafe_offset=0].set_baseline_snapshot(pre_snap^)
+            self.agent_runtime.memory_digest = m_opt.value()[unsafe_offset=0].build_preamble_digest(
+                1400, stage_goal
+            )
         var cp = self._capture_director_checkpoint("Director stage " + String(stage_id))
+        var extra = self.compose_agent_prompt(stage_goal, False)
         var d_opt = self.app.resources.get_ptr_mut[DirectorGraph]()
         if not d_opt:
             return False
-        var extra = self.compose_agent_prompt("", False)
         var rc = self.agent_runtime.submit_director_stage(
             d_opt.value()[unsafe_offset=0],
             stage_id,
@@ -5884,29 +5980,82 @@ struct FlintStudioState(Movable):
             if eh.valid() and ed_id != UInt64(0):
                 self.coop_bridge.bind_entity(eh, ed_id)
 
+    def _apply_coop_post_ingest(mut self):
+        """Propagates remote entity meta names, `StudioArtEnvState` patches, and F6 tweaks into Studio."""
+        for i in range(len(self.entities)):
+            if not self.is_alive_id(i):
+                continue
+            var eh = self.resolve_entity(i)
+            if eh.valid():
+                var cid_opt = self.coop_bridge.entity_to_coop.get(eh.to_bits())
+                if cid_opt:
+                    var nm_opt = self.coop_bridge.entity_meta_names.get(cid_opt.value())
+                    if nm_opt and nm_opt.value().byte_length() > 0:
+                        self.entities[i].name = nm_opt.value()
+                        var mp = self.app.world.get_ptr_mut[StudioEntityMetaComponent](eh)
+                        if mp:
+                            mp.value()[unsafe_offset=0].name = nm_opt.value()
+        var synced = apply_coop_env_and_tweaks(self.coop_bridge, self.art_env, self.pie_tweaks)
+        if synced[0]:
+            self.apply_art_env_to_renderer()
+        self._sync_compat_view()
+        self.invalidate_capture_cache()
+
+    def start_coop_udp(mut self, port: Int = 0, loopback_only: Bool = True) -> Bool:
+        """Starts the non-blocking `StudioCoopTransport` UDP socket for live multi-user replication."""
+        return self.coop_transport.bind_local(port, loopback_only)
+
+    def connect_coop_peer_ipv4(mut self, a: Int, b: Int, c: Int, d: Int, port: Int):
+        """Registers a remote peer UDP endpoint for `EDLT` v2 op & 20 Hz presence replication."""
+        self.coop_transport.add_peer_ipv4(a, b, c, d, port)
+
+    def broadcast_art_env_coop(mut self):
+        """Emits an `EDLT_OP_ENV_PATCH` capturing `self.art_env` into `StudioCoopBridge`."""
+        var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
+        var prev = self.coop_bridge.latest_env_patch
+        var next_j = encode_studio_art_env_patch(self.art_env)
+        if next_j != prev:
+            var dummy_tx = EditorTransaction(TX_PATCH_ENTITY, 0, "Coop Env")
+            _ = self.coop_bridge.stamp_existing_tx_env_patch(prev, next_j, now_ms, dummy_tx)
+
+    def broadcast_tweak_coop(mut self, key: String, val: Float32):
+        """Emits an `EDLT_OP_TWEAK_SET` for a live F6 tweak mutation into `StudioCoopBridge`."""
+        var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
+        var prev_opt = self.coop_bridge.synced_tweaks.get(key)
+        var prev_v = prev_opt.value() if prev_opt else Float32(0.0)
+        var dummy_tx = EditorTransaction(TX_PATCH_ENTITY, 0, "Coop Tweak")
+        _ = self.coop_bridge.stamp_existing_tx_tweak_set(key, prev_v, val, now_ms, dummy_tx)
+
+    def pump_coop_transport(mut self, dt: Float32) -> Tuple[Int, Int, Int]:
+        """Ticks the live `StudioCoopTransport` UDP send/recv pump + 20 Hz presence heartbeat."""
+        if not self.coop_transport.bound:
+            return (0, 0, 0)
+        self._sync_coop_entity_bindings()
+        var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
+        var pres = CoopPeerPresence()
+        pres.peer_id = self.coop_bridge.oplog.peer_id
+        pres.actor_kind = ACTOR_HUMAN
+        pres.cam_eye = self.cam_pos
+        pres.cam_target = self.cam_target
+        pres.fov_y_deg = self.fov_y_deg
+        if self.selected_entity_id >= 0 and self.is_alive_id(self.selected_entity_id):
+            pres.selected_entity_id = self.editor_id_of(self.selected_entity_id)
+            pres.gizmo_pos = self.entities[self.selected_entity_id].translation
+        var res = self.coop_transport.pump_frame(
+            self.coop_bridge, self.app.world, dt, now_ms, pres
+        )
+        if res[1] > 0:
+            self._apply_coop_post_ingest()
+        return res
+
     def ingest_coop_batch(mut self, batch_bytes: List[UInt8]) -> Int:
         """Applies a remote causal `EDLT` v2 co-op batch directly into Studio's live ECS world,
-        entity metadata views, and F6 tweak values."""
+        entity metadata views, `StudioArtEnvState`, and F6 tweak values."""
         self._sync_coop_entity_bindings()
         var now_ms = UInt64(max(0, Int(self.ui_time_sec * Float32(1000.0))))
         var applied = self.coop_bridge.ingest_remote_batch(self.app.world, batch_bytes, now_ms)
         if applied > 0:
-            # Propagate remote meta names into Studio entity view & ECS metadata
-            for i in range(len(self.entities)):
-                if not self.is_alive_id(i):
-                    continue
-                var eh = self.resolve_entity(i)
-                if eh.valid():
-                    var cid_opt = self.coop_bridge.entity_to_coop.get(eh.to_bits())
-                    if cid_opt:
-                        var nm_opt = self.coop_bridge.entity_meta_names.get(cid_opt.value())
-                        if nm_opt and nm_opt.value().byte_length() > 0:
-                            self.entities[i].name = nm_opt.value()
-                            var mp = self.app.world.get_ptr_mut[StudioEntityMetaComponent](eh)
-                            if mp:
-                                mp.value()[unsafe_offset=0].name = nm_opt.value()
-            self._sync_compat_view()
-            self.invalidate_capture_cache()
+            self._apply_coop_post_ingest()
         return applied
 
     def drain_coop_outbound_batches(mut self, mtu_bytes: Int = 1180) -> List[List[UInt8]]:
@@ -5914,9 +6063,12 @@ struct FlintStudioState(Movable):
         return self.coop_bridge.drain_outbound_batches(mtu_bytes)
 
     def selective_undo_local_peer(mut self) -> Bool:
-        """Figma-style selective undo: reverts only this local peer's newest `EDLT` v2 transaction."""
-        var now_ms = UInt64(max(0, Int(self.ui_time_sec * Float32(1000.0))))
-        var res = self.coop_bridge.selective_undo_local(self.app.world, self.undo_stack, now_ms)
+        """Unified selective undo: reverts only this local peer's newest `EDLT` v2 transaction
+        while pushing it onto `self.redo_stack` so `undo()` and `redo()` remain unified."""
+        var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
+        var res = self.coop_bridge.selective_undo_local_unified(
+            self.app.world, self.undo_stack, self.redo_stack, now_ms
+        )
         if res[0]:
             self._sync_compat_view()
             self.mark_dirty(True)
@@ -5941,28 +6093,55 @@ struct FlintStudioState(Movable):
         for oi in range(min(len(health.offending_editor_ids), len(health.offending_reasons))):
             metrics.add_offender(health.offending_editor_ids[oi], health.offending_reasons[oi])
 
-        var cap_px = List[UInt32]()
-        var cap_w = 0
-        var cap_h = 0
+        var cap_px: List[UInt32]
+        var cap_w: Int
+        var cap_h: Int
         if len(self._capture_cache_px) > 0 and self._capture_cache_w > 0 and self._capture_cache_h > 0:
             cap_px = self._capture_cache_px.copy()
             cap_w = self._capture_cache_w
             cap_h = self._capture_cache_h
+        else:
+            # Software/viewport fallback capture so visual exposure & FLIP diffing always run
+            var prev_lazy = self.allow_lazy_headless_vulkan
+            self.allow_lazy_headless_vulkan = False
+            var cap = self.render_viewport_capture(160, 90, suppress_stdio=True)
+            self.allow_lazy_headless_vulkan = prev_lazy
+            cap_w = cap[0]
+            cap_h = cap[1]
+            cap_px = cap[2].copy()
+        if len(cap_px) > 0 and cap_w > 0 and cap_h > 0:
             var exp = compute_image_exposure_ratios(cap_px)
             metrics.clipped_white_ratio = exp[0]
             metrics.crushed_black_ratio = exp[1]
 
+        # Resolve expected_hash from pinned MemoryRegressionEntry (if any) and query for BM25 memory
+        var exp_hash = UInt64(0)
+        var stage_query = String("")
         var has_dir = self.app.resources.has[DirectorGraph]()
         var tmp_dir = DirectorGraph()
         if has_dir:
             var d_ptr = self.app.resources.get_ptr[DirectorGraph]()
             if d_ptr:
                 tmp_dir = d_ptr.value()[unsafe_offset=0].copy()
+                var act_sid = tmp_dir.active_running_stage()
+                if act_sid >= 0 and act_sid < len(tmp_dir.nodes):
+                    stage_query = tmp_dir.nodes[act_sid].name + " " + tmp_dir.nodes[act_sid].prompt_template
+        var m_peek = self.app.resources.get_ptr[AgentMemoryStore]()
+        if m_peek:
+            ref regs = m_peek.value()[unsafe_offset=0].regressions
+            for ri in range(len(regs)):
+                if regs[ri].expected_hash.byte_length() > 0:
+                    var parsed_h = Self._parse_u64_hash_str(regs[ri].expected_hash)
+                    if parsed_h != UInt64(0):
+                        exp_hash = parsed_h
+                        break
 
         var c_opt = self.app.resources.get_ptr_mut[AgentCritic]()
         if not c_opt:
             return False
-        c_opt.value()[unsafe_offset=0].populate_derived_metrics(metrics, cap_px, cap_w, cap_h)
+        c_opt.value()[unsafe_offset=0].populate_derived_metrics(
+            metrics, cap_px, cap_w, cap_h, expected_hash=exp_hash
+        )
         var res = self.agent_runtime.evaluate_post_turn_critic(
             c_opt.value()[unsafe_offset=0],
             metrics,
@@ -5981,6 +6160,20 @@ struct FlintStudioState(Movable):
         var next_stage = res[1]
         var rb_tx = res[2]
         var rb_step = res[3]
+
+        # Compute & store deterministic SemanticSceneDiff and advance TTL memory
+        var live_snap = self.capture_scene_snapshot_digest(
+            "critic_turn", health.floating_count, health.penetration_count
+        )
+        var mem_diff_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
+        if mem_diff_opt:
+            _ = mem_diff_opt.value()[unsafe_offset=0].compute_and_store_diff(
+                live_snap, flip_delta=verdict.flip_mean
+            )
+            _ = mem_diff_opt.value()[unsafe_offset=0].advance_turn_ttl(1)
+            self.agent_runtime.memory_digest = mem_diff_opt.value()[unsafe_offset=0].build_preamble_digest(
+                1400, stage_query
+            )
 
         if verdict.passed:
             var cp = self._capture_director_checkpoint("Critic ratchet pass")
@@ -6013,7 +6206,9 @@ struct FlintStudioState(Movable):
                 _ = mem_opt.value()[unsafe_offset=0].record_approval_decision(False, "critic.ratchet", rem)
                 if mem_opt.value()[unsafe_offset=0].workspace_root.byte_length() > 0:
                     _ = mem_opt.value()[unsafe_offset=0].save_to_disk()
-                self.agent_runtime.memory_digest = mem_opt.value()[unsafe_offset=0].render_digest()
+                self.agent_runtime.memory_digest = mem_opt.value()[unsafe_offset=0].build_preamble_digest(
+                    1400, stage_query + " " + rem
+                )
         if has_dir and next_stage >= 0 and self.agent_runtime.agent_configured():
             _ = self.dispatch_director_stage(next_stage)
         return False
@@ -6176,6 +6371,9 @@ struct FlintStudioState(Movable):
             Float64(self.ui_time_sec),
             safe_dt,
         )
+        # Pump live multi-user co-op UDP transport & 20 Hz presence heartbeat
+        if self.coop_transport.bound:
+            _ = self.pump_coop_transport(safe_dt)
         # Pump live MotionBricks neural inbetweening worker every Studio tick
         var mb_opt = self.app.resources.get_ptr_mut[MotionBricksBridgeResource]()
         if mb_opt:
@@ -6270,20 +6468,33 @@ struct FlintStudioState(Movable):
         return out^
 
     def compose_agent_prompt(self, text: String, steering: Bool) -> String:
-        """The user's words, enriched with `.flint/memory/` digest, active AI lasso region,
-        active Director stage brief, steer notice, and user edits since the last prompt."""
+        """The user's words, enriched with query-scored `.flint/memory/` digest, recent semantic
+        scene diff, active AI lasso region, active Director stage brief, steer notice, and user edits."""
         var out = String()
+        var query = text
+        var dir_opt = self.app.resources.get_ptr[DirectorGraph]()
+        if dir_opt:
+            var sid = dir_opt.value()[unsafe_offset=0].active_running_stage()
+            if sid >= 0 and sid < len(dir_opt.value()[unsafe_offset=0].nodes):
+                if query.byte_length() > 0:
+                    query += " "
+                query += (
+                    dir_opt.value()[unsafe_offset=0].nodes[sid].name
+                    + " "
+                    + dir_opt.value()[unsafe_offset=0].nodes[sid].prompt_template
+                )
         var mem_opt = self.app.resources.get_ptr[AgentMemoryStore]()
         if mem_opt:
             ref ms = mem_opt.value()[unsafe_offset=0]
             if len(ms.decisions) > 0 or len(ms.materials) > 0 or len(ms.regressions) > 0 or ms.loaded:
-                var dig = ms.render_digest()
+                var dig = ms.build_preamble_digest(1400, query)
                 if dig.byte_length() > 0:
                     out += "[Project Memory]\n" + dig + "\n"
+            if ms.last_diff.total_changes() > 0:
+                out += "[Recent Scene Diff] " + ms.last_diff.to_json() + "\n"
         var brush_opt = self.app.resources.get_ptr[BrushToolState]()
         if brush_opt and brush_opt.value()[unsafe_offset=0].ai_lasso.active:
             out += "[AI Lasso Region] " + brush_opt.value()[unsafe_offset=0].ai_lasso.to_mcp_json() + "\n"
-        var dir_opt = self.app.resources.get_ptr[DirectorGraph]()
         if dir_opt:
             var sid = dir_opt.value()[unsafe_offset=0].active_running_stage()
             if sid >= 0:
@@ -6386,9 +6597,9 @@ struct FlintStudioState(Movable):
 
     def text_input_request(self) -> Tuple[Bool, RectF]:
         """Whether a Studio text field holds the keyboard (UI text fields, the CodeDrawer editor,
-        the command palette, the agent prompt, the TurboMojo terminal) and its caret in UI pixels."""
-        if self.source_editor.visible or self.source_editor.docked_mode:
-            return (True, RectF(Float32(8.0), Float32(8.0), Float32(2.0), Float32(18.0)))
+        the command palette, the agent prompt, the docked PTY terminal) and its real caret rect."""
+        if self.source_editor.visible or (self.source_editor.docked_mode and self.source_editor.terminal_focused):
+            return (True, self.source_editor.caret_rect)
         if self.command_palette.is_open:
             return (True, self.command_palette.caret_rect)
         if self.code_drawer.has_keyboard_focus:
@@ -7178,7 +7389,8 @@ struct FlintStudioState(Movable):
         elif action==scene_menu.TOGGLE_COL_OVERLAY:
             self.show_collider_overlay = not self.show_collider_overlay
         elif action==scene_menu.SOURCE:
-            self.source_editor.requested = True
+            _ = WorkspacePresetManager.ensure_panel_visible(self.dock, PANEL_CODE_DRAWER)
+            _ = self.source_editor.start_docked_shell(80, 18)
         elif action==scene_menu.MOTION_TAKES:
             self.menu.open_takes()
         elif action==scene_menu.KIMODO:
@@ -7265,6 +7477,7 @@ struct FlintStudioState(Movable):
             or self.command_palette.is_open
             or self.agent_panel.wants_keyboard()
             or self.code_drawer.has_keyboard_focus
+            or (self.source_editor.docked_mode and self.source_editor.terminal_focused)
             or self.ui_ctx.wants_keyboard()
             or self.menu.bar.group >= 0
         )
@@ -7401,7 +7614,8 @@ struct FlintStudioState(Movable):
                 if self.input_map.just_pressed("editor_quit"):
                     return self.request_quit()
                 if self.input_map.just_pressed("source_editor"):
-                    self.source_editor.requested = True
+                    _ = WorkspacePresetManager.ensure_panel_visible(self.dock, PANEL_CODE_DRAWER)
+                    _ = self.source_editor.start_docked_shell(80, 18)
                 if self.input_map.just_pressed("editor_undo"):
                     _ = self.undo()
                 if self.input_map.just_pressed("editor_redo"):
@@ -9329,7 +9543,9 @@ struct FlintStudioState(Movable):
         self.push_toast("Spawned " + entry.name, 0, 2.0)
         return root_eid
 
-    def place_creative_result(mut self, target: Int = -1) raises -> Int:
+    def place_creative_result(
+        mut self, target: Int = -1, enforce_critic: Bool = True
+    ) raises -> Int:
         var asset = self.creative.artifact
         if not self.creative.reviewed_id or not asset:
             raise Error("Choose a completed run or production step")
@@ -9338,10 +9554,74 @@ struct FlintStudioState(Movable):
         var entity = target if target >= 0 else self.selected_entity_id
         if asset.endswith(".flmat") and entity < 0:
             raise Error("Select a mesh before applying its material")
+        self.ensure_memory_loaded()
+        var pre_health = compute_studio_semantic_health(self)
+        var pre_snap = self.capture_scene_snapshot_digest(
+            "pre_creative", pre_health.floating_count, pre_health.penetration_count
+        )
         var path = "creative/runs/" + self.creative.reviewed_id + "/" + asset
         var placed = self.activate_asset_entry(path, target_entity_id=entity, from_drop=True, project_relative=True)
         if placed < 0:
             raise Error("Could not use result on the current selection")
+
+        # Gate placement through AgentCritic semantic health check
+        var post_health = compute_studio_semantic_health(self)
+        var new_floating = post_health.floating_count - pre_health.floating_count
+        var new_pen = post_health.penetration_count - pre_health.penetration_count
+        if not self.app.resources.has[AgentCritic]():
+            self.app.insert_resource(AgentCritic())
+        var cm = CriticMetrics()
+        cm.floating_count = post_health.floating_count
+        cm.penetration_count = post_health.penetration_count
+        cm.nav_walkable_ratio = post_health.nav_walkable_ratio
+        cm.state_hash = self.state_hash()
+        for oi in range(min(len(post_health.offending_editor_ids), len(post_health.offending_reasons))):
+            cm.add_offender(post_health.offending_editor_ids[oi], post_health.offending_reasons[oi])
+        var critic_ok = True
+        var critic_reason = String("")
+        var c_opt = self.app.resources.get_ptr_mut[AgentCritic]()
+        if c_opt:
+            var verdict = c_opt.value()[unsafe_offset=0].evaluate(cm, List[UInt32](), 0, 0)
+            if not verdict.passed and (new_floating > 0 or new_pen > 0):
+                critic_ok = False
+                for ri in range(len(verdict.remediation)):
+                    if ri > 0:
+                        critic_reason += "; "
+                    critic_reason += verdict.remediation[ri]
+                if critic_reason.byte_length() == 0:
+                    critic_reason = "spatial health regression"
+        if enforce_critic and not critic_ok:
+            _ = self.undo()
+            var mem_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
+            if mem_opt:
+                _ = mem_opt.value()[unsafe_offset=0].record_approval_decision(
+                    False, "creative.place:" + asset, critic_reason
+                )
+            self.creative.status = "Blocked by AgentCritic: " + critic_reason
+            raise Error("Creative placement rejected by AgentCritic: " + critic_reason)
+
+        # Record semantic diff & register placed asset in AgentMemoryStore
+        var post_snap = self.capture_scene_snapshot_digest(
+            "post_creative", post_health.floating_count, post_health.penetration_count
+        )
+        var mem_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
+        if mem_opt:
+            mem_opt.value()[unsafe_offset=0].set_baseline_snapshot(pre_snap^)
+            _ = mem_opt.value()[unsafe_offset=0].compute_and_store_diff(post_snap)
+            if asset.endswith(".flmat"):
+                mem_opt.value()[unsafe_offset=0].save_material_recipe(
+                    asset, '{"path":' + '"' + path + '"}', "", "creative,material"
+                )
+            else:
+                _ = mem_opt.value()[unsafe_offset=0].upsert_decision(
+                    key="creative:placed:" + asset,
+                    value=path,
+                    category="creative",
+                    rationale="Verified via AgentCritic on placement",
+                    author_role="Studio",
+                    pinned=False,
+                    tags="creative,asset," + asset,
+                )
         self.creative.status = "Used " + path
         return placed
 
@@ -10068,6 +10348,40 @@ struct FlintStudioState(Movable):
         tx.next_anchor_id = self.selection_anchor_id
         tx.coalesce_key = coalesce_key
         tx.external_mat_reload_epochs = ext_snap^
+        # Stamp `EDLT` v2 co-op replication op for every world transaction (`SPAWN`/`DESPAWN`/`REPARENT`/`PATCH`)
+        var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
+        if primary_id >= 0 and primary_id < len(self.entities):
+            var eh = self.resolve_entity(primary_id)
+            var ed_id = self.editor_id_of(primary_id)
+            if eh.valid() and ed_id != UInt64(0):
+                self.coop_bridge.bind_entity(eh, ed_id)
+            if op == TX_SPAWN_ENTITY and eh.valid() and self.app.world.is_alive(eh):
+                _ = self.coop_bridge.stamp_existing_tx_spawn_edit(self.app.world, eh, now_ms, tx)
+            elif op == TX_DESPAWN_ENTITY and eh.valid():
+                _ = self.coop_bridge.stamp_existing_tx_despawn_edit(
+                    eh,
+                    self.entities[primary_id].translation,
+                    self.entities[primary_id].rotation,
+                    self.entities[primary_id].scale,
+                    now_ms,
+                    tx,
+                )
+            elif op == TX_REPARENT_ENTITY and eh.valid():
+                var new_p_coop = UInt64(0)
+                var pid = self.entities[primary_id].parent_id
+                if pid >= 0 and self.is_alive_id(pid):
+                    new_p_coop = self.editor_id_of(pid)
+                _ = self.coop_bridge.stamp_existing_tx_reparent_edit(eh, UInt64(0), new_p_coop, now_ms, tx)
+            elif op == TX_PATCH_ENTITY and eh.valid() and self.app.world.is_alive(eh):
+                _ = self.coop_bridge.stamp_existing_tx_transform_edit(
+                    self.app.world,
+                    eh,
+                    self.entities[primary_id].translation,
+                    self.entities[primary_id].rotation,
+                    self.entities[primary_id].scale,
+                    now_ms,
+                    tx,
+                )
         self._push_undo(tx^)
         self.redo_stack.clear()
         self.mark_dirty(True)
@@ -11101,6 +11415,22 @@ struct FlintStudioState(Movable):
             var before_scale = self.entities[entity_id].scale
             var before_name = self.entities[entity_id].name
             var after_name = updated_view.name
+            var before_col = self.entities[entity_id].base_color
+            var before_rough = self.entities[entity_id].roughness
+            var before_metal = self.entities[entity_id].metallic
+            var before_emiss = self.entities[entity_id].emissive
+            var before_opac = self.entities[entity_id].opacity
+            var mat_changed = (
+                updated_view.base_color.x != before_col.x
+                or updated_view.base_color.y != before_col.y
+                or updated_view.base_color.z != before_col.z
+                or updated_view.roughness != before_rough
+                or updated_view.metallic != before_metal
+                or updated_view.emissive.x != before_emiss.x
+                or updated_view.emissive.y != before_emiss.y
+                or updated_view.emissive.z != before_emiss.z
+                or updated_view.opacity != before_opac
+            )
             var before_delta = List[UInt8]() if can_coalesce_delta else self._capture_entity_delta_blob(entity_id)
             if not self._apply_view_to_world(entity_id, updated_view, skip_collider_rb=True):
                 return False
@@ -11125,6 +11455,18 @@ struct FlintStudioState(Movable):
                 if after_name != before_name:
                     _ = self.coop_bridge.stamp_existing_tx_meta_edit(
                         eh, before_name, after_name, now_ms, self.undo_stack[last_i]
+                    )
+                elif mat_changed:
+                    _ = self.coop_bridge.stamp_existing_tx_material_edit(
+                        self.app.world,
+                        eh,
+                        before_col,
+                        before_rough,
+                        before_metal,
+                        before_emiss,
+                        before_opac,
+                        now_ms,
+                        self.undo_stack[last_i],
                     )
                 else:
                     _ = self.coop_bridge.stamp_existing_tx_transform_edit(
@@ -11758,27 +12100,30 @@ struct FlintStudioState(Movable):
         self.sync_offscreen_viewports()
 
     def sync_offscreen_viewports(mut self):
-        """Synchronizes panel-scoped offscreen viewport targets & Quad-View/PiP panes (zero shoulder_offset overdraw)."""
-        var panel = self.viewport_xf.panel
-        if panel.w <= Float32(1.0) or panel.h <= Float32(1.0):
-            panel = RectF(0.0, 0.0, self._last_screen_w, self._last_screen_h)
-        _ = self.offscreen_viewport.resize_if_needed(panel, self.viewport_xf.ui_scale)
-        var off_xf = ViewportTransform.from_offscreen_panel(panel, self.viewport_xf.ui_scale)
-        self.offscreen_viewport.panel_rect = off_xf.panel
-        self.quad_view.focus_target = self.cam_target
-        self.quad_view.ortho_half_height = self.cam_ortho_half_height
-        self.quad_view.sync_layout(
-            panel,
+        """Synchronizes panel-scoped offscreen viewport targets & Quad-View/PiP panes via `StudioViewportController`."""
+        self.viewport_ctrl.quad_view.enabled = self.quad_view.enabled
+        self.viewport_ctrl.quad_view.pip_enabled = self.quad_view.pip_enabled
+        self.viewport_ctrl.quad_view.split_x = self.quad_view.split_x
+        self.viewport_ctrl.quad_view.split_y = self.quad_view.split_y
+        self.viewport_ctrl.quad_view.pip_pane = self.quad_view.pip_pane.copy()
+        self.viewport_ctrl.sync_offscreen_viewports(
+            self.viewport_xf.panel,
+            self._last_screen_w,
+            self._last_screen_h,
             self.viewport_xf.ui_scale,
             self.cam_pos,
             self.cam_fwd,
             self.cam_right,
             self.cam_up,
+            self.cam_target,
             self.fov_y_deg,
             self.near_z,
             Float32(1000.0),
             self.cam_ortho,
+            self.cam_ortho_half_height,
         )
+        self.offscreen_viewport = self.viewport_ctrl.offscreen_viewport
+        self.quad_view = self.viewport_ctrl.quad_view.copy()
 
     def box_pick_entities_visbuffer(
         mut self,
@@ -11794,7 +12139,9 @@ struct FlintStudioState(Movable):
         for i in range(len(self.entities)):
             if not self.is_alive_id(i) or self.entities[i].locked or not self.entities[i].visible:
                 excluded.append(i)
-        var hits = box_pick_ids(rect, vis_w0, vis_w1, buf_w, buf_h, instance_to_entity, excluded)
+        var hits = StudioViewportController.resolve_visbuffer_box_hits(
+            rect, vis_w0, vis_w1, buf_w, buf_h, instance_to_entity, excluded
+        )
         if not rect.additive and not rect.toggle:
             self.clear_selection()
         for k in range(len(hits)):
@@ -12166,6 +12513,8 @@ struct FlintStudioState(Movable):
             self.apply_art_env_to_renderer()
             self._sync_art_camera_to_render_plugin()
         self.invalidate_capture_cache()
+        var undo_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
+        _ = self.coop_bridge.emit_tx_undo_op(tx, undo_ms)
         self.redo_stack.append(tx^)
         self._refresh_dirty_from_history()
         if self._active_tx_agent_id == 0 and tx_agent_id != 0:
@@ -12202,6 +12551,8 @@ struct FlintStudioState(Movable):
             self.apply_art_env_to_renderer()
             self._sync_art_camera_to_render_plugin()
         self.invalidate_capture_cache()
+        var redo_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
+        _ = self.coop_bridge.emit_tx_redo_op(tx, redo_ms)
         # Redo keeps the entry's original origin: whoever triggers the redo, it is still the edit of
         # whoever made it (an agent's MCP redo must not relabel the user's work as the agent's).
         var keep_agent = self._active_tx_agent_id

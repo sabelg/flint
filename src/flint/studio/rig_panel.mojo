@@ -37,6 +37,7 @@ from flint.studio.gizmo import (
     gizmo_world_scale,
     pick_gizmo_handle,
     project_world_to_viewport,
+    project_world_to_viewport_ortho,
     ray_axis_closest_param,
     ray_plane_hit,
     snap_angle_deg,
@@ -442,6 +443,19 @@ def rig_panel_retarget(mut studio: FlintStudioState, bvh_path: String, name: Str
 # ============================================================================
 
 def _proj(studio: FlintStudioState, p: Vec3, vp: RectF) -> Tuple[Float32, Float32, Float32, Bool]:
+    if studio.cam_ortho:
+        return project_world_to_viewport_ortho(
+            p,
+            vp.x,
+            vp.y,
+            vp.w,
+            vp.h,
+            studio.cam_pos,
+            studio.cam_fwd,
+            studio.cam_right,
+            studio.cam_up,
+            studio.cam_ortho_half_height,
+        )
     return project_world_to_viewport(p, vp.x, vp.y, vp.w, vp.h, studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg)
 
 

@@ -356,10 +356,17 @@ struct TimelineCurveTrack(Copyable, Movable):
                 kf.out_dv = -kf.in_dv * scale
         return True
 
-    def _to_screen(self, t: Float32, v: Float32, rect: RectF, duration_sec: Float32) -> Tuple[Float32, Float32]:
-        var dur = max(Float32(0.5), duration_sec)
+    def _to_screen(
+        self,
+        t: Float32,
+        v: Float32,
+        rect: RectF,
+        duration_sec: Float32,
+        t_start: Float32 = 0.0,
+    ) -> Tuple[Float32, Float32]:
+        var dur = max(Float32(0.25), duration_sec)
         var span = max(Float32(0.01), self.max_value - self.min_value)
-        var sx = rect.x + (t / dur) * rect.w
+        var sx = rect.x + ((t - t_start) / dur) * rect.w
         var norm = (v - self.min_value) / span
         var sy = rect.bottom() - Float32(6.0) - norm * max(Float32(4.0), rect.h - Float32(12.0))
         return (sx, sy)
@@ -371,22 +378,23 @@ struct TimelineCurveTrack(Copyable, Movable):
         rect: RectF,
         duration_sec: Float32,
         hit_radius_px: Float32 = 8.0,
+        t_start: Float32 = 0.0,
     ) -> Tuple[Int, Int]:
         """Hit-tests keyframe nodes and incoming/outgoing tangent handles; returns `(kf_idx, CURVE_HANDLE_*)`."""
         var r2 = hit_radius_px * hit_radius_px
         for i in range(len(self.keyframes)):
             var kf = self.keyframes[i]
-            var kp = self._to_screen(kf.time_sec, kf.value, rect, duration_sec)
+            var kp = self._to_screen(kf.time_sec, kf.value, rect, duration_sec, t_start)
             var dx = px - kp[0]
             var dy = py - kp[1]
             if dx * dx + dy * dy <= r2:
                 return (i, CURVE_HANDLE_KEY)
-            var outp = self._to_screen(kf.time_sec + kf.out_dt, kf.value + kf.out_dv, rect, duration_sec)
+            var outp = self._to_screen(kf.time_sec + kf.out_dt, kf.value + kf.out_dv, rect, duration_sec, t_start)
             var odx = px - outp[0]
             var ody = py - outp[1]
             if odx * odx + ody * ody <= r2:
                 return (i, CURVE_HANDLE_OUT_TANGENT)
-            var inp = self._to_screen(kf.time_sec + kf.in_dt, kf.value + kf.in_dv, rect, duration_sec)
+            var inp = self._to_screen(kf.time_sec + kf.in_dt, kf.value + kf.in_dv, rect, duration_sec, t_start)
             var idx_d = px - inp[0]
             var idy_d = py - inp[1]
             if idx_d * idx_d + idy_d * idy_d <= r2:
@@ -399,6 +407,7 @@ struct TimelineCurveTrack(Copyable, Movable):
         rect: RectF,
         duration_sec: Float32,
         selected_idx: Int = -1,
+        t_start: Float32 = 0.0,
     ):
         """Draws cubic Bezier curve segments, tangent stalks/handles, and keyframe markers into `dl`."""
         var n = len(self.keyframes)
@@ -409,23 +418,23 @@ struct TimelineCurveTrack(Copyable, Movable):
         for s in range(n - 1):
             var t0 = self.keyframes[s].time_sec
             var t1 = self.keyframes[s + 1].time_sec
-            var prev = self._to_screen(t0, self.keyframes[s].value, rect, duration_sec)
+            var prev = self._to_screen(t0, self.keyframes[s].value, rect, duration_sec, t_start)
             for k in range(1, steps_per_seg + 1):
                 var frac = Float32(k) / Float32(steps_per_seg)
                 var ts = t0 + (t1 - t0) * frac
                 var vs = self.evaluate(ts)
-                var cur = self._to_screen(ts, vs, rect, duration_sec)
+                var cur = self._to_screen(ts, vs, rect, duration_sec, t_start)
                 dl.add_line(prev[0], prev[1], cur[0], cur[1], Float32(1.8), self.color_rgba)
                 prev = cur
         # Draw keyframe points & tangent handles
         var stalk_col = rgba8_with_alpha(self.color_rgba, 165)
         for i in range(n):
             var kf = self.keyframes[i]
-            var kp = self._to_screen(kf.time_sec, kf.value, rect, duration_sec)
+            var kp = self._to_screen(kf.time_sec, kf.value, rect, duration_sec, t_start)
             var is_sel = (i == selected_idx) or kf.selected
             if is_sel:
-                var inp = self._to_screen(kf.time_sec + kf.in_dt, kf.value + kf.in_dv, rect, duration_sec)
-                var outp = self._to_screen(kf.time_sec + kf.out_dt, kf.value + kf.out_dv, rect, duration_sec)
+                var inp = self._to_screen(kf.time_sec + kf.in_dt, kf.value + kf.in_dv, rect, duration_sec, t_start)
+                var outp = self._to_screen(kf.time_sec + kf.out_dt, kf.value + kf.out_dv, rect, duration_sec, t_start)
                 dl.add_line(inp[0], inp[1], kp[0], kp[1], Float32(1.1), stalk_col)
                 dl.add_line(kp[0], kp[1], outp[0], outp[1], Float32(1.1), stalk_col)
                 dl.add_circle(inp[0], inp[1], Float32(3.2), rgba8(248, 250, 252, 230))
@@ -702,6 +711,8 @@ struct TimelinePanelAction(Copyable, Movable):
     var play_toggled: Bool
     var synthesize_requested: Bool
     var capture_requested: Bool
+    var mutated: Bool
+    var mutation_label: String
 
     def __init__(out self):
         self.scrubbed = False
@@ -709,6 +720,8 @@ struct TimelinePanelAction(Copyable, Movable):
         self.play_toggled = False
         self.synthesize_requested = False
         self.capture_requested = False
+        self.mutated = False
+        self.mutation_label = String("")
 
 
 struct TimelinePanelState(Copyable, Movable, Resource):
@@ -751,6 +764,10 @@ struct TimelinePanelState(Copyable, Movable, Resource):
     var next_clip_id: Int
     var pie_snap_frames: List[Int]
     var pie_snap_blobs: List[List[UInt8]]
+    var undo_snapshots: List[String]
+    var redo_snapshots: List[String]
+    var bound_combat_preset: Bool
+    var bound_motion_preset: Bool
 
     def __init__(out self, name: String = "DirectorCut", fps: Int = 60, duration_sec: Float32 = 8.0):
         self.name = name
@@ -789,6 +806,10 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.next_clip_id = 1
         self.pie_snap_frames = List[Int]()
         self.pie_snap_blobs = List[List[UInt8]]()
+        self.undo_snapshots = List[String]()
+        self.redo_snapshots = List[String]()
+        self.bound_combat_preset = False
+        self.bound_motion_preset = False
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -827,6 +848,36 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.next_clip_id = copy.next_clip_id
         self.pie_snap_frames = copy.pie_snap_frames.copy()
         self.pie_snap_blobs = copy.pie_snap_blobs.copy()
+        self.undo_snapshots = copy.undo_snapshots.copy()
+        self.redo_snapshots = copy.redo_snapshots.copy()
+        self.bound_combat_preset = copy.bound_combat_preset
+        self.bound_motion_preset = copy.bound_motion_preset
+
+    def push_undo_snapshot(mut self):
+        """Captures the current `.flseq` v3 timeline state into the bounded timeline UndoStack."""
+        var snap = self.to_flseq_json()
+        if len(self.undo_snapshots) > 0 and self.undo_snapshots[len(self.undo_snapshots) - 1] == snap:
+            return
+        self.undo_snapshots.append(snap^)
+        if len(self.undo_snapshots) > 64:
+            _ = self.undo_snapshots.pop(0)
+        self.redo_snapshots.clear()
+
+    def undo_timeline(mut self) -> Bool:
+        """Reverts the timeline to the previous snapshot on `undo_snapshots`."""
+        if len(self.undo_snapshots) == 0:
+            return False
+        self.redo_snapshots.append(self.to_flseq_json())
+        var prev = self.undo_snapshots.pop()
+        return self.load_flseq_json(prev)
+
+    def redo_timeline(mut self) -> Bool:
+        """Re-applies an undone timeline snapshot from `redo_snapshots`."""
+        if len(self.redo_snapshots) == 0:
+            return False
+        self.undo_snapshots.append(self.to_flseq_json())
+        var nxt = self.redo_snapshots.pop()
+        return self.load_flseq_json(nxt)
 
     def record_pie_snapshot(mut self, frame_idx: Int, blob: List[UInt8]):
         """Stores a bounded PIE world snapshot ring (max 64 keyframes) for clean backward scrubbing."""
@@ -1016,6 +1067,7 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.combat_close_frame = timing.close
         self.combat_chain_frame = timing.chain
         self.combat_reach = timing.reach
+        self.bound_combat_preset = True
 
     def move_combat_marker(mut self, marker_idx: Int, target_frame: Int) -> Bool:
         """Moves combat marker `0=impact`, `1=close`, `2=chain` preserving strict monotonic frame order."""
@@ -1044,8 +1096,9 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.motion_cue_labels.clear()
         for i in range(len(seq.events)):
             self.motion_cue_frames.append(seq.events[i].frame)
-            var lbl = seq.events[i].effect if seq.events[i].effect.byte_length() > 0 else ("Cue#" + String(seq.events[i].kind))
+            var lbl = "Cue#" + String(seq.events[i].kind)
             self.motion_cue_labels.append(lbl)
+        self.bound_motion_preset = True
 
     def add_motionbricks_clip(
         mut self,
@@ -1726,7 +1779,10 @@ def draw_timeline_panel(
         ui.draw_list.add_rect_styled(addk_r.x, addk_r.y, addk_r.w, addk_r.h, theme.l3_hover if addk_hov else theme.l2_card, theme.border_control, Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
         _tl_draw_text(ui.draw_list, font_slot, ui.font, "+Key", addk_r.x + Float32(7.0), addk_r.y + Float32(4.0), Float32(10.0), theme.text_primary)
         if addk_hov and pressed and state.selected_track >= 0 and state.selected_track < len(state.tracks):
+            state.push_undo_snapshot()
             _ = state.insert_keyframe_at_playhead(state.selected_track)
+            act.mutated = True
+            act.mutation_label = String("Timeline +Key")
         cx = addk_r.right() + Float32(4.0)
 
         var delk_r = RectF(cx, by, Float32(44.0), bh)
@@ -1734,7 +1790,10 @@ def draw_timeline_panel(
         ui.draw_list.add_rect_styled(delk_r.x, delk_r.y, delk_r.w, delk_r.h, theme.l3_hover if delk_hov else theme.l2_card, theme.border_subtle, Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
         _tl_draw_text(ui.draw_list, font_slot, ui.font, "-Key", delk_r.x + Float32(7.0), delk_r.y + Float32(4.0), Float32(10.0), theme.text_secondary)
         if delk_hov and pressed and state.selected_kf_idx >= 0:
+            state.push_undo_snapshot()
             _ = state.delete_keyframe(state.selected_track, state.selected_kf_idx)
+            act.mutated = True
+            act.mutation_label = String("Timeline -Key")
         cx = delk_r.right() + Float32(4.0)
 
     # MotionBricks Inbetween button (right-aligned)
@@ -1748,7 +1807,10 @@ def draw_timeline_panel(
 
     # Delete/Backspace shortcut for selected dope-sheet keyframe
     if (ui.key_del_pressed or ui.key_bs_pressed) and state.selected_kf_idx >= 0 and not state.curve_view:
+        state.push_undo_snapshot()
         _ = state.delete_keyframe(state.selected_track, state.selected_kf_idx)
+        act.mutated = True
+        act.mutation_label = String("Timeline Delete Key")
 
     # 2. Track Header Column + Scrubber Ruler + Zoomable Lanes
     var header_w = min(Float32(146.0), rect.w * Float32(0.32))
@@ -1823,8 +1885,10 @@ def draw_timeline_panel(
             var cs = state.tracks[state.selected_track].clips[state.selected_clip_idx].start_sec
             _ = state.trim_clip(state.selected_track, state.selected_clip_idx, cs, cur_t)
         elif state.dope_drag_mode == DOPE_DRAG_COMBAT_MARKER:
-            var target_f = Int(frac_m * Float32(max(1, state.combat_end_frame)) + Float32(0.5))
-            _ = state.move_combat_marker(state.combat_selected_marker, target_f)
+            var target_f = Int(cur_t * Float32(max(1, state.combat_fps)) + Float32(0.5))
+            if state.move_combat_marker(state.combat_selected_marker, target_f):
+                act.mutated = True
+                act.mutation_label = String("Timeline Combat Marker")
 
     # Track rows (Dope-sheet + interactive hit-testing)
     var row_h = Float32(24.0)
@@ -1852,7 +1916,10 @@ def draw_timeline_panel(
         )
         _tl_draw_text(ui.draw_list, font_slot, ui.font, "M", mute_r.x + Float32(5.0), mute_r.y + Float32(2.0), Float32(9.0), theme.text_on_accent if is_muted else theme.text_muted)
         if pressed and mute_hov:
+            state.push_undo_snapshot()
             _ = state.toggle_track_mute(ti)
+            act.mutated = True
+            act.mutation_label = String("Timeline Track Mute")
         elif pressed and RectF(rect.x, ry, header_w - Float32(24.0), row_h).contains(mx, my):
             state.selected_track = ti
             if state.tracks[ti].curve_track_idx >= 0:
@@ -1873,6 +1940,7 @@ def draw_timeline_panel(
                 var is_sel_cl = (state.selected_track == ti and state.selected_clip_idx == ci)
                 var cl_r = RectF(x0, ry + Float32(3.0), cw, row_h - Float32(6.0))
                 if pressed and not state.curve_view and cl_r.contains(mx, my):
+                    state.push_undo_snapshot()
                     state.selected_track = ti
                     state.selected_clip_idx = ci
                     state.selected_kf_idx = -1
@@ -1884,6 +1952,8 @@ def draw_timeline_panel(
                         state.dope_drag_mode = DOPE_DRAG_CLIP_MOVE
                         var frac_c = max(Float32(0.0), min(Float32(1.0), (mx - ruler_r.x) / max(Float32(1.0), ruler_r.w)))
                         state.dope_drag_anchor_sec = (t_start + frac_c * visible_dur) - cl_start
+                    act.mutated = True
+                    act.mutation_label = String("Timeline Clip Edit")
                 ui.draw_list.add_rect_styled(
                     cl_r.x, cl_r.y, cl_r.w, cl_r.h,
                     rgba8(168, 85, 247, 200 if is_sel_cl else 155),
@@ -1910,10 +1980,13 @@ def draw_timeline_panel(
                     prev_kx = kx
                     prev_ky = ky
                 if pressed and not state.curve_view and abs(mx - kx) <= Float32(7.0) and abs(my - ky) <= Float32(8.0):
+                    state.push_undo_snapshot()
                     state.selected_track = ti
                     state.selected_kf_idx = ki
                     state.selected_clip_idx = -1
                     state.dope_drag_mode = DOPE_DRAG_KEYFRAME
+                    act.mutated = True
+                    act.mutation_label = String("Timeline Key Drag")
                 var is_sel_kf = (state.selected_track == ti and state.selected_kf_idx == ki)
                 ui.draw_list.add_circle(kx, ky, Float32(5.0) if is_sel_kf else Float32(4.0), theme.accent_primary if is_sel_kf else col)
 
@@ -1926,10 +1999,10 @@ def draw_timeline_panel(
             ui.draw_list.add_line(rect.x, cy + row_h, rect.right(), cy + row_h, Float32(0.8), theme.border_subtle)
             ui.draw_list.add_circle(rect.x + Float32(10.0), cy + row_h * Float32(0.5), Float32(3.5), rgba8(244, 63, 94, 230))
             _tl_draw_text(ui.draw_list, font_slot, ui.font, "CombatTiming", rect.x + Float32(19.0), cy + Float32(6.0), Float32(10.0), theme.text_secondary)
-            var c_end = Float32(max(1, state.combat_end_frame))
-            var x_imp = ruler_r.x + (Float32(state.combat_impact_frame) / c_end) * ruler_r.w
-            var x_cls = ruler_r.x + (Float32(state.combat_close_frame) / c_end) * ruler_r.w
-            var x_chn = ruler_r.x + (Float32(state.combat_chain_frame) / c_end) * ruler_r.w
+            var c_fps = Float32(max(1, state.combat_fps))
+            var x_imp = ruler_r.x + ((Float32(state.combat_impact_frame) / c_fps - t_start) / visible_dur) * ruler_r.w
+            var x_cls = ruler_r.x + ((Float32(state.combat_close_frame) / c_fps - t_start) / visible_dur) * ruler_r.w
+            var x_chn = ruler_r.x + ((Float32(state.combat_chain_frame) / c_fps - t_start) / visible_dur) * ruler_r.w
             # Active hit window bar (impact..close) and chain cancel window (close..chain)
             ui.draw_list.add_rect(x_imp, cy + Float32(5.0), max(Float32(4.0), x_cls - x_imp), row_h - Float32(10.0), rgba8(244, 63, 94, 140), Float32(3.0))
             ui.draw_list.add_rect(x_cls, cy + Float32(7.0), max(Float32(4.0), x_chn - x_cls), row_h - Float32(14.0), rgba8(251, 191, 36, 120), Float32(2.0))
@@ -1937,6 +2010,7 @@ def draw_timeline_panel(
             var mk_cols = [rgba8(244, 63, 94, 255), rgba8(251, 146, 60, 255), rgba8(56, 189, 248, 255)]
             for mi in range(3):
                 if pressed and abs(mx - mk_xs[mi]) <= Float32(7.0) and my >= cy and my <= cy + row_h:
+                    state.push_undo_snapshot()
                     state.combat_selected_marker = mi
                     state.dope_drag_mode = DOPE_DRAG_COMBAT_MARKER
                 var sel_m = state.combat_selected_marker == mi
@@ -1950,8 +2024,10 @@ def draw_timeline_panel(
             ui.draw_list.add_line(rect.x, my_row + row_h, rect.right(), my_row + row_h, Float32(0.8), theme.border_subtle)
             ui.draw_list.add_circle(rect.x + Float32(10.0), my_row + row_h * Float32(0.5), Float32(3.5), rgba8(34, 211, 238, 230))
             _tl_draw_text(ui.draw_list, font_slot, ui.font, "MotionCues", rect.x + Float32(19.0), my_row + Float32(6.0), Float32(10.0), theme.text_secondary)
-            var ov_w = max(Float32(12.0), ruler_r.w * state.motion_overlap)
-            ui.draw_list.add_rect(ruler_r.x + Float32(2.0), my_row + Float32(7.0), ov_w, row_h - Float32(14.0), rgba8(34, 211, 238, 70), Float32(3.0))
+            var ov_x0 = ruler_r.x + ((Float32(0.0) - t_start) / visible_dur) * ruler_r.w
+            var ov_x1 = ruler_r.x + ((state.motion_overlap * state.duration_sec - t_start) / visible_dur) * ruler_r.w
+            var ov_w = max(Float32(12.0), ov_x1 - ov_x0)
+            ui.draw_list.add_rect(max(ruler_r.x, ov_x0), my_row + Float32(7.0), min(ruler_r.w, ov_w), row_h - Float32(14.0), rgba8(34, 211, 238, 70), Float32(3.0))
             for ci in range(len(state.motion_cue_frames)):
                 var c_sec = Float32(state.motion_cue_frames[ci]) / Float32(max(1, state.fps))
                 var cx_m = ruler_r.x + ((c_sec - t_start) / visible_dur) * ruler_r.w
@@ -1960,7 +2036,7 @@ def draw_timeline_panel(
                     if ci < len(state.motion_cue_labels) and cx_m + Float32(48.0) <= ruler_r.right():
                         _tl_draw_text(ui.draw_list, font_slot, ui.font, state.motion_cue_labels[ci], cx_m + Float32(6.0), my_row + Float32(6.0), Float32(8.5), theme.text_muted)
 
-    # 4. Interactive Bezier Curve Editor overlay (when curve_view is active)
+    # 4. Interactive Bezier Curve Editor overlay (when curve_view is active, sharing `(t_start, visible_dur)` zoom)
     if state.curve_view and len(state.curve_tracks) > 0:
         var c_rect = RectF(
             ruler_r.x,
@@ -1971,15 +2047,16 @@ def draw_timeline_panel(
         ui.draw_list.add_rect(c_rect.x, c_rect.y, c_rect.w, c_rect.h, rgba8(10, 14, 20, 210), Float32(3.0))
         var ci = max(0, min(len(state.curve_tracks) - 1, state.active_curve_track))
         if pressed and c_rect.contains(mx, my):
-            var hit = state.curve_tracks[ci].hit_test_handle(mx, my, c_rect, state.duration_sec)
+            var hit = state.curve_tracks[ci].hit_test_handle(mx, my, c_rect, visible_dur, t_start=t_start)
             if hit[0] >= 0:
+                state.push_undo_snapshot()
                 state.selected_curve_key = hit[0]
                 state.drag_curve_handle = hit[1]
         elif not down:
             state.drag_curve_handle = CURVE_HANDLE_NONE
         if down and state.drag_curve_handle != CURVE_HANDLE_NONE and state.selected_curve_key >= 0:
             var frac_t = max(Float32(0.0), min(Float32(1.0), (mx - c_rect.x) / max(Float32(1.0), c_rect.w)))
-            var t_val = frac_t * state.duration_sec
+            var t_val = max(Float32(0.0), min(state.duration_sec, t_start + frac_t * visible_dur))
             var norm_v = max(Float32(0.0), min(Float32(1.0), (c_rect.bottom() - Float32(6.0) - my) / max(Float32(4.0), c_rect.h - Float32(12.0))))
             var v_val = state.curve_tracks[ci].min_value + norm_v * (state.curve_tracks[ci].max_value - state.curve_tracks[ci].min_value)
             if state.drag_curve_handle == CURVE_HANDLE_KEY:
@@ -1987,6 +2064,8 @@ def draw_timeline_panel(
                     state.selected_curve_key, t_val, v_val, state.fps
                 )
                 state.sync_dope_from_curve_track(ci)
+                act.mutated = True
+                act.mutation_label = String("Timeline Curve Key")
             elif state.selected_curve_key < len(state.curve_tracks[ci].keyframes):
                 var kf_t = state.curve_tracks[ci].keyframes[state.selected_curve_key].time_sec
                 var kf_v = state.curve_tracks[ci].keyframes[state.selected_curve_key].value
@@ -1997,13 +2076,16 @@ def draw_timeline_panel(
                     v_val - kf_v,
                 )
                 state.sync_dope_from_curve_track(ci)
+                act.mutated = True
+                act.mutation_label = String("Timeline Curve Tangent")
         for ti in range(len(state.curve_tracks)):
             if not state.curve_tracks[ti].muted:
                 state.curve_tracks[ti].draw_curve_editor(
                     ui.draw_list,
                     c_rect,
-                    state.duration_sec,
+                    visible_dur,
                     state.selected_curve_key if ti == ci else -1,
+                    t_start=t_start,
                 )
 
     var ph_x = ruler_r.x + ((state.playhead_sec - t_start) / visible_dur) * ruler_r.w

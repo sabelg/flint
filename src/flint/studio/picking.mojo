@@ -27,6 +27,7 @@ from flint.platform.vulkan import (
     get32,
     get64,
     get_float,
+    put32,
     put64,
 )
 from flint.render.aaa_renderer import FRAMES_IN_FLIGHT, FlintAaaVulkanRenderer
@@ -547,6 +548,14 @@ struct VisBufferGpuPicker(Movable):
     var has_pending_box_pick: Bool
     var queued_box_rect: MarqueeSelectionRect
     var queued_box_request_id: UInt64
+    var box_pipeline: Int
+    var box_cmd_idx: Int
+    var box_rb_buf: GpuBuffer
+    var box_zero_buf: GpuBuffer
+    var box_pending: Bool
+    var box_fence: UInt64
+    var box_active_request_id: UInt64
+    var box_inst_to_ent: List[Int]
     var total_submitted: Int
     var total_harvested: Int
 
@@ -573,11 +582,21 @@ struct VisBufferGpuPicker(Movable):
         self.has_pending_box_pick = False
         self.queued_box_rect = MarqueeSelectionRect()
         self.queued_box_request_id = 0
+        self.box_pipeline = 0
+        self.box_cmd_idx = -1
+        self.box_rb_buf = GpuBuffer()
+        self.box_zero_buf = GpuBuffer()
+        self.box_pending = False
+        self.box_fence = 0
+        self.box_active_request_id = 0
+        self.box_inst_to_ent = List[Int]()
         self.total_submitted = 0
         self.total_harvested = 0
 
     def shutdown(mut self, mut ren: FlintAaaVulkanRenderer):
-        var any_pending = False
+        var any_pending = self.box_pending
+        self.box_pending = False
+        self.box_fence = 0
         for i in range(len(self.slots)):
             if self.slots[i].pending:
                 any_pending = True
@@ -589,11 +608,22 @@ struct VisBufferGpuPicker(Movable):
             if self.rb_buf.vk_buffer != 0 or self.rb_buf.size > 0:
                 ren.vk.destroy_buffer(self.rb_buf)
                 self.rb_buf = GpuBuffer()
+            if self.box_rb_buf.vk_buffer != 0 or self.box_rb_buf.size > 0:
+                ren.vk.destroy_buffer(self.box_rb_buf)
+                self.box_rb_buf = GpuBuffer()
+            if self.box_zero_buf.vk_buffer != 0 or self.box_zero_buf.size > 0:
+                ren.vk.destroy_buffer(self.box_zero_buf)
+                self.box_zero_buf = GpuBuffer()
             if self.pipeline != 0:
                 ren.vk.destroy_pipeline(self.pipeline)
                 self.pipeline = 0
+            if self.box_pipeline != 0:
+                ren.vk.destroy_pipeline(self.box_pipeline)
+                self.box_pipeline = 0
         self.cmd_base = -1
+        self.box_cmd_idx = -1
         self.has_pending_pick = False
+        self.has_pending_box_pick = False
 
     def is_pick_inflight(self) -> Bool:
         if self.has_pending_pick:
@@ -702,14 +732,127 @@ struct VisBufferGpuPicker(Movable):
         self.total_harvested += 1
         return True
 
+    def _harvest_box_slot(mut self) -> Bool:
+        if not self.box_pending:
+            return False
+        var hits = List[Int]()
+        if self.box_rb_buf.cpu_address != 0:
+            comptime MAX_BOX_SLOTS: Int = 1024
+            for inst_id in range(MAX_BOX_SLOTS):
+                if get32(self.box_rb_buf.cpu_address + inst_id * 4) != 0:
+                    var ent_id = (
+                        self.box_inst_to_ent[inst_id]
+                        if (inst_id < len(self.box_inst_to_ent))
+                        else inst_id
+                    )
+                    if ent_id >= 0:
+                        var dup = False
+                        for k in range(len(hits)):
+                            if hits[k] == ent_id:
+                                dup = True
+                                break
+                        if not dup:
+                            hits.append(ent_id)
+        var req_id = self.box_active_request_id
+        self.box_pending = False
+        self.box_fence = 0
+        self.completed_box_picks.append((req_id, hits^))
+        self.total_harvested += 1
+        return True
+
+    def dispatch_pending_box_pick(
+        mut self,
+        mut ren: FlintAaaVulkanRenderer,
+        instance_to_entity: List[Int] = List[Int](),
+    ) -> Bool:
+        """Dispatches `visbuffer_box_pick_shader()` GPU compute scan for a queued marquee rect."""
+        if self.box_pending:
+            if is_timeline_fence_complete(ren.vk, self.box_fence):
+                _ = self._harvest_box_slot()
+            else:
+                return False
+        if (
+            not self.has_pending_box_pick
+            or not ren.active
+            or ren.render_w <= 0
+            or ren.render_h <= 0
+            or ren.vis_img.image == 0
+            or ren.vis_img.layout != LAYOUT_SHADER_READ_ONLY
+        ):
+            return False
+        comptime MAX_BOX_SLOTS: Int = 1024
+        comptime BOX_SCRATCH_WORD_OFF: Int = 1024
+        if self.box_pipeline == 0:
+            self.box_pipeline = ren.vk.create_aaa_compute_pipeline(ren.pipe_layout, visbuffer_box_pick_shader())
+            if self.box_pipeline == 0:
+                return False
+        if self.box_cmd_idx < 0:
+            var base = len(ren.vk.command_buffers)
+            if not ren.vk.allocate_command_buffers(1):
+                return False
+            self.box_cmd_idx = base
+        if self.box_rb_buf.cpu_address == 0:
+            self.box_rb_buf = ren.vk.create_buffer(MAX_BOX_SLOTS * 4, local=False, cpu_reads=True)
+            if self.box_rb_buf.cpu_address == 0:
+                return False
+        if self.box_zero_buf.cpu_address == 0:
+            self.box_zero_buf = ren.vk.create_buffer(MAX_BOX_SLOTS * 4, local=False, cpu_reads=False)
+            if self.box_zero_buf.cpu_address == 0:
+                return False
+            for i in range(MAX_BOX_SLOTS):
+                put32(self.box_zero_buf.cpu_address + i * 4, UInt32(0))
+
+        var nr = self.queued_box_rect.normalized(max(1, ren.output_w), max(1, ren.output_h))
+        var rx0 = max(0, min(ren.render_w - 1, (nr.x0 * ren.render_w) // max(1, ren.output_w)))
+        var ry0 = max(0, min(ren.render_h - 1, (nr.y0 * ren.render_h) // max(1, ren.output_h)))
+        var rx1 = max(rx0, min(ren.render_w - 1, (nr.x1 * ren.render_w) // max(1, ren.output_w)))
+        var ry1 = max(ry0, min(ren.render_h - 1, (nr.y1 * ren.render_h) // max(1, ren.output_h)))
+        var bw = max(1, rx1 - rx0 + 1)
+        var bh = max(1, ry1 - ry0 + 1)
+
+        if not ren.vk.begin_commands(self.box_cmd_idx):
+            return False
+        ren.vk.copy_buffer(self.box_cmd_idx, self.box_zero_buf, 0, ren.buf_post_scratch, BOX_SCRATCH_WORD_OFF * 4, MAX_BOX_SLOTS * 4)
+        ren.vk.memory_barrier2(self.box_cmd_idx, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE))
+        var push = List[UInt32](length=AAA_PUSH_WORDS, fill=0)
+        push[0] = UInt32(rx0)
+        push[1] = UInt32(ry0)
+        push[2] = UInt32(bw)
+        push[3] = UInt32(bh)
+        push[4] = UInt32(BOX_SCRATCH_WORD_OFF)
+        push[5] = UInt32(MAX_BOX_SLOTS)
+        ren.vk.dispatch_aaa(self.box_cmd_idx, self.box_pipeline, ren.pipe_layout, ren.desc_set, push, (bw + 7) // 8, (bh + 7) // 8)
+        ren.vk.memory_barrier2(self.box_cmd_idx, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
+        ren.vk.copy_buffer(self.box_cmd_idx, ren.buf_post_scratch, BOX_SCRATCH_WORD_OFF * 4, self.box_rb_buf, 0, MAX_BOX_SLOTS * 4)
+        ren.vk.memory_barrier2(self.box_cmd_idx, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
+        var fence: UInt64
+        if ren.prev_submitted_fence != 0:
+            fence = ren.vk.submit_with_wait(self.box_cmd_idx, ren.vk.timeline, ren.prev_submitted_fence, PIPELINE_COMPUTE)
+        else:
+            fence = ren.vk.submit(self.box_cmd_idx)
+        if fence == 0:
+            return False
+        ren.prev_submitted_fence = fence
+        self.box_pending = True
+        self.box_fence = fence
+        self.box_active_request_id = self.queued_box_request_id
+        self.box_inst_to_ent = instance_to_entity.copy()
+        self.has_pending_box_pick = False
+        self.total_submitted += 1
+        return True
+
     def _dispatch_pending_pick_impl(
         mut self,
         mut ren: FlintAaaVulkanRenderer,
         instance_to_entity: List[Int],
         instance_to_entity_bits: List[UInt64],
     ) -> Bool:
-        """Dispatches a queued 1-pixel readback on the GPU without blocking the CPU."""
+        """Dispatches a queued 1-pixel readback (and any queued GPU VisBuffer marquee box-pick)
+        without blocking the CPU."""
         _ = self.harvest_completed_picks(ren)
+        var box_dispatched = False
+        if self.has_pending_box_pick:
+            box_dispatched = self.dispatch_pending_box_pick(ren, instance_to_entity)
         if (
             not self.has_pending_pick
             or not ren.active
@@ -720,7 +863,7 @@ struct VisBufferGpuPicker(Movable):
             or ren.vis_img.layout != LAYOUT_SHADER_READ_ONLY
             or ren.depth_img.layout != LAYOUT_SHADER_READ_ONLY
         ):
-            return False
+            return box_dispatched
 
         var slot = self.write_cursor % FRAMES_IN_FLIGHT
         if self.slots[slot].pending:
@@ -826,7 +969,7 @@ struct VisBufferGpuPicker(Movable):
         return self._dispatch_pending_pick_impl(ren, instance_to_entity, instance_to_entity_bits)
 
     def harvest_completed_picks(mut self, mut ren: FlintAaaVulkanRenderer) -> Int:
-        """Non-blocking check of in-flight readback slots via `vkGetSemaphoreCounterValue`."""
+        """Non-blocking check of in-flight 1-pixel and GPU marquee box-pick readback slots."""
         var harvested = 0
         for offset in range(FRAMES_IN_FLIGHT):
             var slot_idx = (self.write_cursor + offset) % FRAMES_IN_FLIGHT
@@ -834,6 +977,9 @@ struct VisBufferGpuPicker(Movable):
                 if is_timeline_fence_complete(ren.vk, self.slots[slot_idx].fence):
                     if self._harvest_slot(slot_idx):
                         harvested += 1
+        if self.box_pending and is_timeline_fence_complete(ren.vk, self.box_fence):
+            if self._harvest_box_slot():
+                harvested += 1
         return harvested
 
     def poll_completed_pick_entry(mut self, mut ren: FlintAaaVulkanRenderer) -> Optional[Tuple[UInt64, ViewportPickResult]]:

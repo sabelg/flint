@@ -1386,6 +1386,7 @@ struct McpServerV2(Movable, McpTransportHandler):
     var hmac_rejected_count: UInt64
     var last_auth_error: String
     var last_verified_seq: UInt64
+    var _active_signed_envelope: String
     var trigger_event_cursor: Int
     var diagnostics_store: ProblemStore
     var tool_events: List[McpToolEvent]
@@ -1471,6 +1472,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         self.hmac_rejected_count = 0
         self.last_auth_error = String("")
         self.last_verified_seq = 0
+        self._active_signed_envelope = String("")
         self.trigger_event_cursor = 0
         self.diagnostics_store = ProblemStore()
         self.tool_events = List[McpToolEvent]()
@@ -1622,6 +1624,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         self.director_session_id = nxt.director_session_id
         self.director_stage_id = nxt.director_stage_id
         self.director_role = nxt.director_role
+        self._active_signed_envelope = String("")
         swap(self.once_allow_tools, nxt.once_allow_tools)
         swap(self.session_allow_tools, nxt.session_allow_tools)
 
@@ -2249,6 +2252,31 @@ struct McpServerV2(Movable, McpTransportHandler):
             self.client_sessions[si].director_stage_id = stage_id
             self.client_sessions[si].director_role = role
 
+    def sync_director_auth_sessions(mut self, mut studio: FlintStudioState) -> Int:
+        """Binds every pooled authenticated `DirectorGraph` stage session in `studio.agent_runtime`
+        onto isolated `McpServerV2` client HMAC auth + Director identity slots."""
+        var count = 0
+        var n_pool = len(studio.agent_runtime.pool_session_ids)
+        for i in range(n_pool):
+            var sid = studio.agent_runtime.pool_session_ids[i]
+            if sid.byte_length() == 0:
+                continue
+            var st_id = studio.agent_runtime.pool_stage_ids[i]
+            var role = studio.agent_runtime.pool_roles[i]
+            var slot_key = 1000 + i
+            self.configure_client_hmac_auth(slot_key, studio.agent_runtime.pool_auths[i].clone_peer())
+            self.bind_client_director_session(slot_key, sid, st_id, role)
+            if i == studio.agent_runtime.active_pool_idx or (
+                studio.agent_runtime.active_pool_idx < 0 and i == n_pool - 1
+            ):
+                self.configure_client_hmac_auth(
+                    self.active_client_key, studio.agent_runtime.pool_auths[i].clone_peer()
+                )
+                self.bind_client_director_session(self.active_client_key, sid, st_id, role)
+            count += 1
+        studio.agent_runtime.has_pending_mcp_auth_binding = False
+        return count
+
     def disable_hmac_auth(mut self):
         """Disables HMAC envelope requirement (falls back to optional static `auth_token` dev mode)."""
         self.hmac_auth_enabled = False
@@ -2505,9 +2533,27 @@ struct McpServerV2(Movable, McpTransportHandler):
                 var artifact = studio.creative.artifact
                 if not artifact:
                     raise Error("This run has no completed artifact")
-                _ = sanitize_output_path(self.workspace_root, "creative/runs/"+id+"/"+artifact)
+                var run_rel = "creative/runs/" + id + "/" + artifact
+                _ = sanitize_output_path(self.workspace_root, run_rel)
                 var eid = studio.place_creative_result(doc.integer(doc.object_get(args_node,"entity_id"),-1))
-                return (False, '{"ok":true,"entity_id":'+String(eid)+'}')
+                var indexed = False
+                if self.siglip and artifact.endswith(".glb"):
+                    try:
+                        var runs_dir = sanitize_output_path(self.workspace_root, "creative/runs")
+                        var cache = runs_dir + "/.siglip_" + self.siglip.value().name + ".flsg"
+                        var index = AssetIndex.open(cache, self.siglip.value())
+                        _ = index.update(self.siglip.value(), runs_dir)
+                        indexed = index.save(cache)
+                    except:
+                        indexed = False
+                return (
+                    False,
+                    '{"ok":true,"entity_id":'
+                    + String(eid)
+                    + ',"asset_indexed":'
+                    + ("true" if indexed else "false")
+                    + "}",
+                )
             except error:
                 return (True, '{"ok":false,"error":'+json_quote(String(error))+'}')
         if tool_name == "creative.history":
@@ -11247,7 +11293,7 @@ struct McpServerV2(Movable, McpTransportHandler):
             return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
         var opened_drawer = studio.open_code_location(safe_path, line)
         if open_ext:
-            studio.source_editor.requested = True
+            _ = studio.source_editor.start_docked_shell(80, 18)
 
         # Resolve loopback dev-bridge URL/token from args -> env -> `.flint/ide_bridge.json`
         if bridge_url.byte_length() == 0:
@@ -12059,6 +12105,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         ren_ptr: Int,
     ) -> String:
         self.requests_handled += 1
+        self._active_signed_envelope = String("")
         var doc: JsonDocument
         if self.hmac_auth_enabled and not self._gate_bypass:
             var raw_str = String(unsafe_from_utf8=raw)
@@ -12077,6 +12124,7 @@ struct McpServerV2(Movable, McpTransportHandler):
             self.last_verified_seq = auth_res.seq
             self.last_auth_error = String("")
             self.session_authenticated = True
+            self._active_signed_envelope = raw_str
             var payload_bytes = List[UInt8](capacity=auth_res.payload.byte_length())
             for pb in auth_res.payload.as_bytes():
                 payload_bytes.append(pb)
@@ -12527,7 +12575,9 @@ struct McpServerV2(Movable, McpTransportHandler):
             var allow_chk = (True, String("allowed"))
             if bound_sid.byte_length() > 0 and dgraph.find_session_index(bound_sid) >= 0:
                 has_dir_check = True
-                allow_chk = dgraph.authorize_session_tool(bound_sid, tname, "", arg_mode, arg_kind, arg_field)
+                allow_chk = dgraph.authorize_session_tool(
+                    bound_sid, tname, self._active_signed_envelope, arg_mode, arg_kind, arg_field
+                )
             elif active_sid >= 0:
                 has_dir_check = True
                 var stage_sess = String("")
@@ -12535,12 +12585,10 @@ struct McpServerV2(Movable, McpTransportHandler):
                     if dgraph.nodes[dni].stage_id == active_sid:
                         stage_sess = dgraph.nodes[dni].session_id
                         break
-                if (
-                    stage_sess.byte_length() > 0
-                    and dgraph.find_session_index(stage_sess) >= 0
-                    and not dgraph.require_hmac_auth
-                ):
-                    allow_chk = dgraph.authorize_session_tool(stage_sess, tname, "", arg_mode, arg_kind, arg_field)
+                if stage_sess.byte_length() > 0 and dgraph.find_session_index(stage_sess) >= 0:
+                    allow_chk = dgraph.authorize_session_tool(
+                        stage_sess, tname, self._active_signed_envelope, arg_mode, arg_kind, arg_field
+                    )
                 else:
                     allow_chk = dgraph.check_tool_allowed(active_sid, tname, arg_mode, arg_kind, arg_field)
             if has_dir_check and not allow_chk[0]:

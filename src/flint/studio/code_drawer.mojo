@@ -45,8 +45,10 @@ from flint.devtools.mojo_highlight import (
     HighlightSpan,
     LANG_MOJO,
     MojoHighlighter,
+    STATE_NORMAL,
     TOK_TEXT,
     lang_for_path,
+    next_line_state,
 )
 from flint.devtools.problems import (
     DIAG_ERROR,
@@ -620,6 +622,10 @@ struct CodeTab(Copyable, Movable):
     var base_text: String
     var lines: List[String]
     var spans: List[List[HighlightSpan]]
+    var line_states: List[Int]
+    """End-of-line lexer state per line (`STATE_*`) for O(1) incremental re-lexing."""
+    var diff_dirty: Bool
+    var incremental_relex_lines: Int
     var symbols: List[SymbolEntry]
     var diff_doc: DiffDocument
     var has_proposal: Bool
@@ -653,6 +659,9 @@ struct CodeTab(Copyable, Movable):
         self.base_text = base_text if base_text.byte_length() > 0 else text
         self.lines = _split_lines(text)
         self.spans = List[List[HighlightSpan]]()
+        self.line_states = List[Int]()
+        self.diff_dirty = False
+        self.incremental_relex_lines = 0
         self.symbols = index_mojo_source(text, path) if self.lang == LANG_MOJO else List[SymbolEntry]()
         self.diff_doc = DiffDocument(path, self.base_text, text)
         self.has_proposal = False
@@ -677,18 +686,88 @@ struct CodeTab(Copyable, Movable):
 
     def rebuild_caches(mut self, hl: MojoHighlighter):
         self.lines = _split_lines(self.text)
-        self.spans = hl.highlight_lines(self.lines, self.lang)
+        self.spans.clear()
+        self.line_states.clear()
+        var st = STATE_NORMAL
+        for i in range(len(self.lines)):
+            var res = hl.highlight_line(self.lines[i], st, self.lang)
+            self.spans.append(res[0].copy())
+            st = res[1]
+            self.line_states.append(st)
+        self.incremental_relex_lines = len(self.lines)
         if self.lang == LANG_MOJO:
             self.symbols = index_mojo_source(self.text, self.path)
         else:
             self.symbols.clear()
         if not self.has_proposal:
             self.diff_doc = DiffDocument(self.path, self.base_text, self.text)
+        self.diff_dirty = False
         self.diff_spans_valid = False
+
+    def update_incremental_from_line(mut self, start_line: Int, hl: MojoHighlighter) -> Int:
+        """Incremental O(1)-amortized line re-lexing using `next_line_state` / `highlight_line`.
+        Stops as soon as the output lexer state converges with the cached `line_states[i]`,
+        deferring full `DiffDocument` rebuilds until diff view is actually entered."""
+        var n = len(self.lines)
+        if n == 0:
+            self.spans.clear()
+            self.line_states.clear()
+            self.incremental_relex_lines = 0
+            self.diff_dirty = True
+            self.diff_spans_valid = False
+            return 0
+        if len(self.spans) != n or len(self.line_states) != n:
+            # Line count changed (newline/join): synchronize spans/states sizes cleanly from `start_line`
+            var s0 = max(0, min(n - 1, start_line))
+            while len(self.spans) < n:
+                self.spans.append(List[HighlightSpan]())
+            while len(self.spans) > n:
+                _ = self.spans.pop()
+            while len(self.line_states) < n:
+                self.line_states.append(-1)
+            while len(self.line_states) > n:
+                _ = self.line_states.pop()
+            var st = self.line_states[s0 - 1] if (s0 > 0 and s0 - 1 < len(self.line_states) and self.line_states[s0 - 1] >= 0) else STATE_NORMAL
+            var relexed = 0
+            for i in range(s0, n):
+                var res = hl.highlight_line(self.lines[i], st, self.lang)
+                self.spans[i] = res[0].copy()
+                var nxt = next_line_state(self.lines[i], st, self.lang)
+                var prev = self.line_states[i]
+                self.line_states[i] = nxt
+                st = nxt
+                relexed += 1
+                if i > s0 and prev == nxt and len(self.spans[i]) > 0:
+                    break
+            self.incremental_relex_lines = relexed
+            self.diff_dirty = True
+            self.diff_spans_valid = False
+            return relexed
+        var s = max(0, min(n - 1, start_line))
+        var st = self.line_states[s - 1] if s > 0 else STATE_NORMAL
+        var relexed = 0
+        for i in range(s, n):
+            var res = hl.highlight_line(self.lines[i], st, self.lang)
+            self.spans[i] = res[0].copy()
+            var nxt = next_line_state(self.lines[i], st, self.lang)
+            var prev = self.line_states[i]
+            self.line_states[i] = nxt
+            st = nxt
+            relexed += 1
+            if nxt == prev:
+                break
+        self.incremental_relex_lines = relexed
+        self.diff_dirty = True
+        self.diff_spans_valid = False
+        return relexed
 
     def ensure_diff_spans(mut self, hl: MojoHighlighter):
         """Highlights both diff sides as whole files so multi-line strings, comments and
         Markdown fences keep their state across diff rows."""
+        if self.diff_dirty and not self.has_proposal:
+            self.diff_doc = DiffDocument(self.path, self.base_text, self.text)
+            self.diff_dirty = False
+            self.diff_spans_valid = False
         if self.diff_spans_valid:
             return
         self.diff_old_spans = hl.highlight_lines(self.diff_doc.old_side.lines, self.lang)
@@ -728,6 +807,7 @@ struct CodeDrawer(Movable):
     var lsp_stdin_fd: Int32
     var lsp_stdout_fd: Int32
     var lsp_pid: Int32
+    var lsp_autostart_attempted: Bool
     var last_hit_count: Int
     var visible_rows: Int
     """Code rows visible in the last drawn body (used by `jump_to_line`)."""
@@ -764,6 +844,7 @@ struct CodeDrawer(Movable):
         self.lsp_stdin_fd = -1
         self.lsp_stdout_fd = -1
         self.lsp_pid = -1
+        self.lsp_autostart_attempted = False
         self.last_hit_count = 0
         self.visible_rows = 12
         self.pending_close_tab = -1
@@ -797,6 +878,7 @@ struct CodeDrawer(Movable):
         self.lsp_stdin_fd = existing.lsp_stdin_fd
         self.lsp_stdout_fd = existing.lsp_stdout_fd
         self.lsp_pid = existing.lsp_pid
+        self.lsp_autostart_attempted = existing.lsp_autostart_attempted
         self.last_hit_count = existing.last_hit_count
         self.visible_rows = existing.visible_rows
         self.pending_close_tab = existing.pending_close_tab
@@ -835,12 +917,15 @@ struct CodeDrawer(Movable):
             out += lines[i]
         return out^
 
-    def _commit_tab_edit(mut self, idx: Int):
+    def _commit_tab_edit(mut self, idx: Int, edited_line: Int = -1):
         if not self._valid(idx):
             return
         self.tabs[idx].text = self._join_lines(self.tabs[idx].lines)
         self.tabs[idx].dirty = True
-        self.tabs[idx].rebuild_caches(self.highlighter)
+        if edited_line >= 0:
+            _ = self.tabs[idx].update_incremental_from_line(edited_line, self.highlighter)
+        else:
+            self.tabs[idx].rebuild_caches(self.highlighter)
         self.lsp.send_did_change(self.tabs[idx].path, self.tabs[idx].text)
 
     def set_cursor(mut self, line_0based: Int, col_0based: Int) -> Bool:
@@ -870,7 +955,7 @@ struct CodeDrawer(Movable):
         self.tabs[idx].lines[ln] = pre + insert + suf
         self.tabs[idx].cursor_line = ln
         self.tabs[idx].cursor_col = col + insert.byte_length()
-        self._commit_tab_edit(idx)
+        self._commit_tab_edit(idx, ln)
         return True
 
     def insert_newline_at_cursor(mut self) -> Bool:
@@ -897,7 +982,7 @@ struct CodeDrawer(Movable):
         self.tabs[idx].lines = new_lines^
         self.tabs[idx].cursor_line = ln + 1
         self.tabs[idx].cursor_col = 0
-        self._commit_tab_edit(idx)
+        self._commit_tab_edit(idx, ln)
         return True
 
     def backspace_at_cursor(mut self) -> Bool:
@@ -934,7 +1019,7 @@ struct CodeDrawer(Movable):
             self.tabs[idx].lines = new_lines^
             self.tabs[idx].cursor_line = ln - 1
             self.tabs[idx].cursor_col = new_col
-        self._commit_tab_edit(idx)
+        self._commit_tab_edit(idx, self.tabs[idx].cursor_line)
         return True
 
     def undo_edit(mut self) -> Bool:
@@ -988,6 +1073,15 @@ struct CodeDrawer(Movable):
             return -1
         ref tab = self.tabs[self.active_tab]
         return self.lsp.send_hover(tab.path, tab.cursor_line, tab.cursor_col)
+
+    def ensure_lsp_started(mut self, root_path: String, server_cmd: String = "mojo-lsp-server") -> Bool:
+        """Auto-starts `mojo-lsp-server` once per project when not already running."""
+        if self.lsp_pid > 0 and self.lsp_stdin_fd >= 0:
+            return True
+        if self.lsp_autostart_attempted or root_path.byte_length() == 0:
+            return False
+        self.lsp_autostart_attempted = True
+        return self.start_lsp_process(root_path, server_cmd)
 
     def start_lsp_process(mut self, root_path: String, server_cmd: String = "mojo-lsp-server") -> Bool:
         """Spawns `server_cmd` over non-blocking POSIX pipes and sends LSP `initialize` + `didOpen`."""
@@ -1301,6 +1395,9 @@ struct CodeDrawer(Movable):
             self.tabs[idx].rebuild_caches(self.highlighter)
         if self.tabs[idx].lang == LANG_MOJO:
             self.symbols.index_source(path, self.tabs[idx].text)
+        if self.lsp_stdin_fd >= 0 or self.lsp.initialized:
+            var lang_id = "mojo" if self.tabs[idx].lang == LANG_MOJO else "plaintext"
+            self.lsp.send_did_open(self.tabs[idx].path, self.tabs[idx].text, lang_id)
         self.active_tab = idx
         self.jump_to_line(focus_line_1based)
         return idx

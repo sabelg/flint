@@ -10,6 +10,8 @@ from std.collections import Dict
 from std.math import abs, ceil, isfinite, max, min
 from flint.ai import BehaviorTreeComponent
 from flint.ai.behavior_tree import BtExecutionState
+from flint.anim.choreography import MotionSequence
+from flint.anim.combat_timing import CombatTiming
 from flint.anim.plugin import AnimAssetCache, AnimatorComponent, BoneSocketComponent, RigComponent, SkeletonComponent
 from flint.app.hot_reload import (
     POD_FIELD_BOOL,
@@ -1818,8 +1820,10 @@ def emit_studio_ui_draw_list(
     elif vhud_act.kind == VHUD_ACT_TOGGLE_ORTHO:
         studio.toggle_ortho_camera()
 
-    # Sync panel-scoped offscreen viewport targets & render Quad-View / PiP dividers when active
+    # Sync panel-scoped offscreen viewport targets, composite any bound offscreen textures via `add_image`,
+    # and render Quad-View / PiP dividers when active.
     studio.sync_offscreen_viewports()
+    _ = studio.viewport_ctrl.composite_bound_panes(studio.ui_ctx.draw_list)
     var q_border = studio.ui_ctx.studio_theme.border_control
     var q_text = studio.ui_ctx.studio_theme.text_primary
     var q_accent = studio.ui_ctx.studio_theme.accent_primary
@@ -3380,6 +3384,8 @@ def emit_studio_ui_draw_list(
 
     _ = studio.poll_code_build()
     _ = studio.code_drawer.poll_disk_changes()
+    if studio.project_root.byte_length() > 0:
+        _ = studio.code_drawer.ensure_lsp_started(studio.project_root)
     if studio.ui_ctx.begin_dock_panel(studio.dock, "CodeDrawer"):
         var cd_info = studio.dock.find_panel("CodeDrawer")
         var cd_r = cd_info[3]
@@ -3387,6 +3393,22 @@ def emit_studio_ui_draw_list(
         if studio.source_editor.docked_mode and cd_r.h >= Float32(180.0):
             term_h = max(Float32(96.0), cd_r.h * Float32(0.36))
         var code_h = max(Float32(64.0), cd_r.h - term_h)
+        # Explicit click-to-focus between CodeDrawer and docked PTY terminal (never steals focus from other panels)
+        if scaled_input.mouse_pressed(0) and not studio.ui_ctx._blocked_by_modal():
+            var tmx = scaled_input.last_mouse_x
+            var tmy = scaled_input.last_mouse_y
+            var in_term = (
+                term_h > Float32(0.0)
+                and tmx >= cd_r.x
+                and tmx <= cd_r.x + cd_r.w
+                and tmy >= cd_r.y + code_h
+                and tmy <= cd_r.y + cd_r.h
+            )
+            if in_term:
+                studio.source_editor.terminal_focused = True
+                studio.code_drawer.has_keyboard_focus = False
+            else:
+                studio.source_editor.terminal_focused = False
         if studio.ui_ctx.clipboard_text.byte_length() > 0:
             studio.code_drawer.clipboard_text = studio.ui_ctx.clipboard_text
         var cd_act = studio.code_drawer.draw_and_handle(
@@ -3403,6 +3425,8 @@ def emit_studio_ui_draw_list(
             mono_font_slot=studio.ui_ctx.font_mono_slot,
             mono_font=studio.ui_ctx.font_mono,
         )
+        if studio.code_drawer.has_keyboard_focus:
+            studio.source_editor.terminal_focused = False
         if studio.code_drawer.clipboard_dirty:
             studio.ui_ctx.clipboard_out = studio.code_drawer.clipboard_text
             studio.ui_ctx.clipboard_out_dirty = True
@@ -3411,7 +3435,7 @@ def emit_studio_ui_draw_list(
             var ty = cd_r.y + code_h
             var tcols = max(20, Int(cd_r.w / Float32(8.0)))
             var trows = max(4, Int((term_h - Float32(26.0)) / Float32(16.0)))
-            var t_focused = not studio.code_drawer.has_keyboard_focus
+            var t_focused = studio.source_editor.terminal_focused
             _ = studio.source_editor.tick_docked(scaled_input, tcols, trows, t_focused)
             if studio.ui_ctx.font_mono.valid:
                 studio.source_editor.draw_docked_ui(
@@ -3421,6 +3445,8 @@ def emit_studio_ui_draw_list(
                 studio.source_editor.draw_docked_ui(
                     studio.ui_ctx.draw_list, font_slot, studio.ui_ctx.font, cd_r.x, ty, cd_r.w, term_h, t_focused
                 )
+        else:
+            studio.source_editor.terminal_focused = False
         if cd_act.kind == CODE_ACT_CLOSE_TAB:
             studio.code_drawer.close_tab(cd_act.tab_index)
         elif cd_act.kind == CODE_ACT_BUILD_HOT_RELOAD:
@@ -3505,10 +3531,14 @@ def emit_studio_ui_draw_list(
 
     if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_TIMELINE):
         studio.ui_ctx.begin_box("tl_art_actions", FlexStyle.row(gap=6, pad=0))
-        if studio.ui_ctx.button("tl_art_review", "Review this shot", 132, 24):
+        if studio.ui_ctx.button("tl_art_review", "Review this shot", 122, 24):
             studio.launch_art_tool("review")
-        if studio.ui_ctx.button("tl_contact_check", "Check animated contact", 172, 24):
+        if studio.ui_ctx.button("tl_contact_check", "Check contact", 112, 24):
             studio.launch_art_tool("contact")
+        var bind_combat_clicked = studio.ui_ctx.button("tl_bind_combat", "Bind Combat", 96, 24)
+        var bind_motion_clicked = studio.ui_ctx.button("tl_bind_motion", "Bind Motion", 96, 24)
+        var tl_undo_clicked = studio.ui_ctx.button("tl_undo", "Undo", 52, 24)
+        var tl_redo_clicked = studio.ui_ctx.button("tl_redo", "Redo", 52, 24)
         studio.ui_ctx.end_box()
         var tl_rect = studio.dock.find_panel(PANEL_TIMELINE)[3]
         # The timeline paints and hit-tests its own absolute canvas below the toolbar.
@@ -3520,14 +3550,56 @@ def emit_studio_ui_draw_list(
         var pie_target_frame = 0
         var pie_fps = 60
         var synth_req = False
+        var tl_toast = String("")
         if tl_ptr:
             ref tstate = tl_ptr.value()[unsafe_offset=0]
+            # Auto-bind project combat/motion `.json` presets once (or on explicit button click)
+            if bind_combat_clicked or (not tstate.bound_combat_preset and studio.project_root.byte_length() > 0):
+                for ei in range(len(studio.asset_browser_entries)):
+                    var ent_p = studio.asset_browser_entries[ei]
+                    if ent_p.endswith(".json") and (ent_p.find("combat") >= 0 or ent_p.find("timing") >= 0):
+                        var full_p = ent_p if ent_p.startswith("/") else (studio.project_root + "/" + ent_p)
+                        try:
+                            var ct = CombatTiming(full_p)
+                            tstate.bind_combat_timing(ct)
+                            if bind_combat_clicked:
+                                tl_toast = "Bound CombatTiming preset: " + ent_p
+                            break
+                        except:
+                            pass
+                if bind_combat_clicked and tl_toast.byte_length() == 0:
+                    tstate.bound_combat_preset = True
+                    tl_toast = "CombatTiming sub-lane synced (" + String(tstate.combat_impact_frame) + "/" + String(tstate.combat_close_frame) + "/" + String(tstate.combat_chain_frame) + ")"
+            if bind_motion_clicked or (not tstate.bound_motion_preset and studio.project_root.byte_length() > 0):
+                for ei in range(len(studio.asset_browser_entries)):
+                    var ent_p = studio.asset_browser_entries[ei]
+                    if ent_p.endswith(".json") and (ent_p.find("motion") >= 0 or ent_p.find("move") >= 0 or ent_p.find("climb") >= 0):
+                        var full_p = ent_p if ent_p.startswith("/") else (studio.project_root + "/" + ent_p)
+                        try:
+                            var mseq = MotionSequence(full_p)
+                            tstate.bind_motion_sequence(mseq)
+                            if bind_motion_clicked:
+                                tl_toast = "Bound MotionSequence preset: " + ent_p
+                            break
+                        except:
+                            pass
+                if bind_motion_clicked and tl_toast.byte_length() == 0:
+                    tstate.bound_motion_preset = True
+                    tl_toast = "MotionCues sub-lane synced (" + String(len(tstate.motion_cue_frames)) + " cues)"
+            if tl_undo_clicked:
+                if tstate.undo_timeline():
+                    tl_toast = "Undid timeline edit"
+            elif tl_redo_clicked:
+                if tstate.redo_timeline():
+                    tl_toast = "Redid timeline edit"
             var tl_act = draw_timeline_panel(
                 studio.ui_ctx,
                 tstate,
                 tl_rect,
                 studio.studio_theme,
             )
+            if tl_act.mutated:
+                studio.mark_dirty(True)
             if tl_act.scrubbed or (tstate.playing and studio.anim_mode != UI_ANIM_INSTANT):
                 var ev = (
                     tstate.scrub_to(tl_act.scrub_time_sec)
@@ -3609,6 +3681,8 @@ def emit_studio_ui_draw_list(
                         break
             if synth_ok:
                 studio.push_toast("Synthesized MotionBricks neural transition clip", 0, 2.2)
+        if tl_toast.byte_length() > 0:
+            studio.push_toast(tl_toast, 0, 1.8)
         studio.ui_ctx.end_dock_panel()
 
     if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_AUDIO_DECK):
@@ -3694,17 +3768,23 @@ def emit_studio_ui_draw_list(
         var eject_src = String("")
         var tweaked_param_name = String("")
         var tweaked_param_val = Float32(0.0)
+        var tweaked_owner_node = -1
+        var tweaked_mode = -1
         if gi_ptr:
             ref gi_state = gi_ptr.value()[unsafe_offset=0]
-            # Auto-sync live BehaviorTreeComponent when inspecting BehaviorTree mode
+            # Auto-sync live BehaviorTreeComponent badges without overwriting `gi_state.params` every frame
             if gi_state.mode == GRAPH_MODE_BEHAVIOR_TREE and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
                 var sel_ent = studio.resolve_entity(studio.selected_entity_id)
                 if sel_ent.valid():
                     var bt_opt = studio.app.world.get_ptr[BehaviorTreeComponent](sel_ent)
                     if bt_opt:
                         ref btc = bt_opt.value()[unsafe_offset=0]
-                        gi_state.load_behavior_tree(
-                            btc.tree, btc.state, btc.blackboard, studio.entities[studio.selected_entity_id].name
+                        gi_state.sync_behavior_tree_live(
+                            btc.tree,
+                            btc.state,
+                            btc.blackboard,
+                            studio.entities[studio.selected_entity_id].name,
+                            studio.selected_entity_id,
                         )
             var gi_act = draw_graph_inspector_panel(
                 studio.ui_ctx,
@@ -3718,8 +3798,16 @@ def emit_studio_ui_draw_list(
             elif gi_act.kind == GRAPH_ACT_PARAM_TWEAKED and gi_act.param_index >= 0 and gi_act.param_index < len(gi_state.params):
                 tweaked_param_name = "graph." + gi_state.params[gi_act.param_index].name
                 tweaked_param_val = gi_act.param_value
+                tweaked_owner_node = gi_state.params[gi_act.param_index].owner_node_id
+                tweaked_mode = gi_state.mode
         if tweaked_param_name.byte_length() > 0:
             _ = studio.pie_tweaks.number(tweaked_param_name, tweaked_param_val, Float32(-1000.0), Float32(1000.0))
+            if tweaked_mode == GRAPH_MODE_BEHAVIOR_TREE and tweaked_owner_node >= 0 and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
+                var sel_ent = studio.resolve_entity(studio.selected_entity_id)
+                if sel_ent.valid():
+                    var bt_m = studio.app.world.get_ptr_mut[BehaviorTreeComponent](sel_ent)
+                    if bt_m and tweaked_owner_node < len(bt_m.value()[unsafe_offset=0].tree.nodes):
+                        bt_m.value()[unsafe_offset=0].tree.nodes[tweaked_owner_node].param_f32 = tweaked_param_val
         if eject_path.byte_length() > 0 and eject_src.byte_length() > 0:
             var abs_ej = eject_path
             if studio.project_root.byte_length() > 0 and not abs_ej.startswith("/"):

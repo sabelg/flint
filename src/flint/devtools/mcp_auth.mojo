@@ -7,6 +7,7 @@ monotonic sequence-number anti-replay protection for local IPC/MCP frames.
 """
 from std.collections import List
 from flint.assets.cooker_v2 import sha256_bytes
+from flint.assets.json import parse_json
 from flint.platform.os import get_time, read_stream, unix_time_sec
 
 
@@ -205,96 +206,117 @@ def sign_mcp_envelope(mut auth: McpSessionAuth, payload_json: String) -> String:
     return '{"seq":' + String(seq) + ',"sig":"' + sig + '","payload":' + payload_json + "}"
 
 
-def verify_mcp_envelope(mut auth: McpSessionAuth, envelope_json: String) -> McpAuthResult:
-    """Verifies envelope structure, constant-time HMAC-SHA256 tag, and monotonic sequence."""
-    var b = envelope_json.as_bytes()
-    var n = len(b)
+def _extract_top_level_raw_value(bytes: Span[UInt8, _], key_name: String) -> Tuple[Bool, String]:
+    """Extracts the exact raw JSON substring for top-level object member `key_name`
+    regardless of JSON key ordering, preserving exact canonical payload bytes for HMAC."""
+    var n = len(bytes)
     var i = 0
-    while i < n and _is_ws(b[i]):
+    while i < n and _is_ws(bytes[i]):
         i += 1
-    var end = n
-    while end > i and _is_ws(b[end - 1]):
-        end -= 1
-    if end - i < 2 or b[i] != 123 or b[end - 1] != 125:  # '{' ... '}'
-        return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
+    if i >= n or bytes[i] != 123:  # '{'
+        return (False, "")
     i += 1
-    var inner_end = end - 1
+    var target_lit = '"' + key_name + '"'
+    while i < n:
+        while i < n and (_is_ws(bytes[i]) or bytes[i] == 44):  # ws or ','
+            i += 1
+        if i >= n or bytes[i] == 125:  # '}'
+            break
+        if bytes[i] != 34:  # '"'
+            return (False, "")
+        var key_start = i
+        i += 1
+        while i < n:
+            if bytes[i] == 92 and i + 1 < n:  # '\\'
+                i += 2
+                continue
+            if bytes[i] == 34:
+                i += 1
+                break
+            i += 1
+        var is_match = (i - key_start == target_lit.byte_length()) and _match_literal(bytes, key_start, target_lit)
+        while i < n and _is_ws(bytes[i]):
+            i += 1
+        if i >= n or bytes[i] != 58:  # ':'
+            return (False, "")
+        i += 1
+        while i < n and _is_ws(bytes[i]):
+            i += 1
+        var val_start = i
+        if i >= n:
+            return (False, "")
+        var c = bytes[i]
+        if c == 123 or c == 91:  # '{' or '['
+            var depth = 0
+            var in_str = False
+            while i < n:
+                var ch = bytes[i]
+                if in_str:
+                    if ch == 92 and i + 1 < n:
+                        i += 2
+                        continue
+                    if ch == 34:
+                        in_str = False
+                else:
+                    if ch == 34:
+                        in_str = True
+                    elif ch == 123 or ch == 91:
+                        depth += 1
+                    elif ch == 125 or ch == 93:
+                        depth -= 1
+                        if depth == 0:
+                            i += 1
+                            break
+                i += 1
+        elif c == 34:  # string
+            i += 1
+            while i < n:
+                if bytes[i] == 92 and i + 1 < n:
+                    i += 2
+                    continue
+                if bytes[i] == 34:
+                    i += 1
+                    break
+                i += 1
+        else:
+            while i < n and not _is_ws(bytes[i]) and bytes[i] != 44 and bytes[i] != 125:
+                i += 1
+        var val_end = i
+        if is_match:
+            return (val_end > val_start, _slice_str(bytes, val_start, val_end))
+    return (False, "")
 
-    while i < inner_end and _is_ws(b[i]):
-        i += 1
-    if not _match_literal(b, i, '"seq"'):
-        return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
-    i += 5
-    while i < inner_end and _is_ws(b[i]):
-        i += 1
-    if i >= inner_end or b[i] != 58:  # ':'
-        return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
-    i += 1
-    while i < inner_end and _is_ws(b[i]):
-        i += 1
-    var seq_start = i
-    var seq: UInt64 = 0
-    while i < inner_end and b[i] >= 48 and b[i] <= 57:
-        seq = seq * 10 + UInt64(b[i] - 48)
-        i += 1
-    if i == seq_start:
-        return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
 
-    while i < inner_end and _is_ws(b[i]):
-        i += 1
-    if i >= inner_end or b[i] != 44:  # ','
+def verify_mcp_envelope(mut auth: McpSessionAuth, envelope_json: String) -> McpAuthResult:
+    """Verifies envelope structure via `parse_json` (key-order independent), constant-time
+    HMAC-SHA256 tag, and strictly monotonic anti-replay sequence."""
+    var b_list = _str_to_bytes(envelope_json)
+    var doc = parse_json(b_list)
+    if not doc.valid or doc.root < 0 or doc.nodes[doc.root].kind != 5:
         return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
-    i += 1
-    while i < inner_end and _is_ws(b[i]):
-        i += 1
-    if not _match_literal(b, i, '"sig"'):
+    var seq_idx = doc.object_get(doc.root, "seq")
+    var sig_idx = doc.object_get(doc.root, "sig")
+    var pay_idx = doc.object_get(doc.root, "payload")
+    if seq_idx < 0 or sig_idx < 0 or pay_idx < 0:
         return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
-    i += 5
-    while i < inner_end and _is_ws(b[i]):
-        i += 1
-    if i >= inner_end or b[i] != 58:
+    if doc.nodes[seq_idx].kind != 2 or doc.nodes[sig_idx].kind != 3:
         return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
-    i += 1
-    while i < inner_end and _is_ws(b[i]):
-        i += 1
-    if i >= inner_end or b[i] != 34:  # '"'
+    var seq_i64 = doc.i64(seq_idx, Int64(-1))
+    if seq_i64 < 0:
         return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
-    i += 1
-    var sig_start = i
-    if sig_start + 64 >= inner_end:
+    var seq = UInt64(seq_i64)
+    var sig_hex = doc.text(sig_idx)
+    if sig_hex.byte_length() != 64:
         return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
+    var sig_b = sig_hex.as_bytes()
     for k in range(64):
-        if not _is_hex_char(b[sig_start + k]):
+        if not _is_hex_char(sig_b[k]):
             return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
-    i = sig_start + 64
-    if i >= inner_end or b[i] != 34:
-        return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
-    var sig_hex = _slice_str(b, sig_start, i)
-    i += 1
 
-    while i < inner_end and _is_ws(b[i]):
-        i += 1
-    if i >= inner_end or b[i] != 44:
+    var raw_pay = _extract_top_level_raw_value(envelope_json.as_bytes(), "payload")
+    if not raw_pay[0] or raw_pay[1].byte_length() == 0:
         return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
-    i += 1
-    while i < inner_end and _is_ws(b[i]):
-        i += 1
-    if not _match_literal(b, i, '"payload"'):
-        return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
-    i += 9
-    while i < inner_end and _is_ws(b[i]):
-        i += 1
-    if i >= inner_end or b[i] != 58:
-        return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
-    i += 1
-    while i < inner_end and _is_ws(b[i]):
-        i += 1
-    var payload_end = inner_end
-    while payload_end > i and _is_ws(b[payload_end - 1]):
-        payload_end -= 1
-    if payload_end <= i:
-        return McpAuthResult(False, 0, MCP_AUTH_ERR_BAD_FORMAT, "")
-    var payload = _slice_str(b, i, payload_end)
+    var payload = raw_pay[1]
 
     var expected_sig = hmac_sha256_hex(auth.secret, String(seq) + ":" + payload)
     if not ct_equal_hex(sig_hex, expected_sig):
