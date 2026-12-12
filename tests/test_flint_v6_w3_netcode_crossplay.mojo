@@ -21,6 +21,8 @@ from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.app.engine_app import AppConfig, EngineApp, FixedTime, FrameTime
+from flint.app.flow import GameFlow
+from flint.assets.json import parse_json
 from flint.assets.replay_stream import CameraPathKnot
 from flint.camera.physical import PhysicalCameraModel
 from flint.camera.plugin import (
@@ -46,6 +48,7 @@ from flint.core.serial import BlobReader, BlobWriter
 from flint.gameplay.combat import CombatStateComponent, HitboxComponent, HurtboxComponent
 from flint.gameplay.dialogue_quest import (
     DialogueRunnerComponent,
+    GameplayEffect,
     QUEST_ACTIVE,
     QUEST_COMPLETED,
     QuestLogComponent,
@@ -84,10 +87,12 @@ from flint.narrative.kit import (
     NarrativePlugin,
     NarrativeResource,
     QuestDef as NarQuestDef,
+    compile_dialogue_json_to_catalog,
     compile_dialogue_to_gameplay,
+    compile_items_json_to_catalog,
+    compile_narrative_to_catalog,
+    compile_quests_json_to_catalog,
     narrative_item_id_hash,
-    sync_narrative_to_quest_log,
-    sync_quest_log_to_narrative,
 )
 from flint.net.combat_net import (
     COMBAT_BTN_LIGHT,
@@ -233,7 +238,8 @@ from flint.scene.sequencer import (
     SequenceTrack,
 )
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, TransformPlugin
-from flint.text.line_break import break_allowed
+from flint.text.bidi import is_grapheme_boundary, next_grapheme_boundary
+from flint.text.line_break import break_allowed, break_allowed_at
 from flint.text.rich_text import resolve_rich_button_prompt
 from flint.text.shaper import UseClusterGlyph, reorder_indic_sea_clusters
 from flint.text.ttf import FEAT_PREF, FEAT_RPHF
@@ -255,12 +261,15 @@ from flint.ui.button_glyphs import (
     PAD_LAYOUT_SONY,
     PAD_LAYOUT_SWITCH,
     PAD_LAYOUT_XBOX,
+    VENDOR_ID_NINTENDO,
+    VENDOR_ID_SONY,
     button_from_pad_code,
     controller_symbol_id,
     pad_badge_label,
+    pad_layout_from_vendor_id,
     resolve_button_glyph_from_input_map,
 )
-from flint.ui.context import UiContext
+from flint.ui.context import SafeAreaInsets, UiContext, VirtualKeyboardConfig
 from flint.ui.hud import (
     AccessibilityProfile,
     COLORBLIND_DEUTAN,
@@ -812,10 +821,8 @@ def test_pillar3_tls13_webrtc_pfs_rekey_and_anticheat() raises:
 
 
 def test_pillar4_gameplay_narrative_saves_and_sequencer_camera() raises:
-    # 1. Live GameplayPlugin + NarrativePlugin unification (dialogue & quests ticking in ECS)
+    # 1. Live GameplayPlugin + NarrativePlugin unification (direct compile into GameplayCatalogResource)
     var app = EngineApp(AppConfig(worker_threads=0))
-    app.add_plugin(NarrativePlugin())
-    app.add_plugin(GameplayPlugin())
 
     var dlg_json = String(
         '{"id":"elder_intro","entry":"greet","nodes":['
@@ -830,14 +837,16 @@ def test_pillar4_gameplay_narrative_saves_and_sequencer_camera() raises:
         '{"id":"kills","description":"Defeat goblins","target":3}'
         '],"reward_flag":"hero_of_pass"}]}'
     )
-    var nar_opt = app.resources.get_ptr_mut[NarrativeResource]()
-    assert_true(Bool(nar_opt))
-    nar_opt.value()[unsafe_offset=0].dialogues.append(NarDialogueGraph.from_json(dlg_json))
-    _ = nar_opt.value()[unsafe_offset=0].quests.load_json(q_json)
+    var nar_plug = NarrativePlugin()
+    nar_plug.add_dialogue_json(dlg_json)
+    nar_plug.add_quests_json(q_json)
+    app.add_plugin(nar_plug)
+    app.add_plugin(GameplayPlugin())
 
     var cat_opt = app.resources.get_ptr_mut[GameplayCatalogResource]()
     assert_true(Bool(cat_opt))
-    cat_opt.value()[unsafe_offset=0].import_from_narrative(nar_opt.value()[unsafe_offset=0])
+    assert_true(cat_opt.value()[unsafe_offset=0].find_dialogue("elder_intro") >= 0)
+    assert_true(cat_opt.value()[unsafe_offset=0].find_quest("slay_goblins") >= 0)
     cat_opt.value()[unsafe_offset=0].items.register(ItemDef(1, "Health Potion", 5, 1, 1, Float32(0.5), -1))
 
     var player = app.world.spawn()
@@ -858,8 +867,6 @@ def test_pillar4_gameplay_narrative_saves_and_sequencer_camera() raises:
     assert_true(ql1[unsafe_offset=0].has_flag("accepted_call"))
     assert_equal(ql1[unsafe_offset=0].get_quest_state("slay_goblins"), QUEST_COMPLETED)
     assert_true(ql1[unsafe_offset=0].has_flag("hero_of_pass"))
-    # v7 cutover: QuestLogComponent is the sole canonical flag owner (per-tick NarrativeResource sync retired)
-    assert_false(nar_opt.value()[unsafe_offset=0].has_flag("hero_of_pass"))
     var bus = app.resources.get_ptr[GameplayEventBus]().value()
     assert_true(bus[unsafe_offset=0].total_dialogue_steps >= 2)
     assert_true(bus[unsafe_offset=0].total_quests_completed >= 1)
@@ -1147,18 +1154,36 @@ def test_round2_netcode_ui_camera_cad_regressions() raises:
     _ = stun_sim.now_ms()
 
     # ------------------------------------------------------------------
-    # R2-95: Narrative cleared-flag no-resurrection + LZ4 v3 GameplaySaveSnapshot compression
+    # R2-95 / v9-F: QuestLogComponent & DialogueRunnerComponent JSON parity + LZ4 v3 save
     # ------------------------------------------------------------------
-    var nar_r = NarrativeResource()
     var ql_r = QuestLogComponent()
-    nar_r.set_flag("door_unlocked")
-    sync_narrative_to_quest_log(nar_r, ql_r)
-    assert_true(ql_r.has_flag("door_unlocked"))
+    ql_r.set_flag("door_unlocked")
     ql_r.clear_flag("door_unlocked")
-    sync_quest_log_to_narrative(ql_r, nar_r)
-    assert_false(nar_r.has_flag("door_unlocked"))
-    sync_narrative_to_quest_log(nar_r, ql_r)
+    ql_r.apply_effect(GameplayEffect.give_item(42, 3))
     assert_false(ql_r.has_flag("door_unlocked"))
+    assert_true(ql_r.was_flag_cleared("door_unlocked"))
+    var ql_json = ql_r.write_json()
+    var ql_jb = List[UInt8](capacity=ql_json.byte_length())
+    for b in ql_json.as_bytes():
+        ql_jb.append(b)
+    var ql_doc = parse_json(ql_jb)
+    var ql_rt = QuestLogComponent.read_json(ql_doc, ql_doc.root)
+    assert_true(ql_rt.was_flag_cleared("door_unlocked"))
+    assert_equal(len(ql_rt.pending_item_deltas), 1)
+    assert_equal(ql_rt.pending_item_deltas[0].item_id, 42)
+    assert_equal(ql_rt.pending_item_deltas[0].delta_qty, 3)
+
+    var dr_j = DialogueRunnerComponent("elder_intro", start_node=1)
+    dr_j.held_item_id = 77
+    dr_j.held_item_count = 4
+    var dr_json = dr_j.write_json()
+    var dr_jb = List[UInt8](capacity=dr_json.byte_length())
+    for b in dr_json.as_bytes():
+        dr_jb.append(b)
+    var dr_doc = parse_json(dr_jb)
+    var dr_rt = DialogueRunnerComponent.read_json(dr_doc, dr_doc.root)
+    assert_equal(dr_rt.held_item_id, 77)
+    assert_equal(dr_rt.held_item_count, 4)
 
     var big_snap = GameplaySaveSnapshot("lz4_world_test", tick=999)
     for i in range(40):
@@ -1448,17 +1473,15 @@ def test_round3_v7_netcode_ui_camera_world_cutovers() raises:
             play0_peak = a
     assert_true(play0_peak > 100)
 
-    # 4. .flitems import -> GameplayCatalogResource, DialogueRunnerComponent codec, & WorldSaveSnapshot binary LZ4
-    var idb = ItemDatabase()
-    assert_true(
-        idb.load_json(
-            '{"items":[{"id":"iron_blade","name":"Iron Blade","max_stack":1,"weight":2.5,"icon_id":7}]}'
-        )
-    )
-    var nar_res = NarrativeResource()
-    nar_res.items = idb^
+    # 4. .flitems import -> GameplayCatalogResource, DialogueRunnerComponent binary hook + codec, & WorldSaveSnapshot binary LZ4
     var gcat = GameplayCatalogResource()
-    gcat.import_from_narrative(nar_res)
+    assert_equal(
+        compile_items_json_to_catalog(
+            '{"items":[{"id":"iron_blade","name":"Iron Blade","max_stack":1,"weight":2.5,"icon_id":7}]}',
+            gcat,
+        ),
+        1,
+    )
     var blade_id = narrative_item_id_hash("iron_blade")
     var blade_idx = gcat.items.find(blade_id)
     assert_true(blade_idx >= 0)
@@ -1468,6 +1491,8 @@ def test_round3_v7_netcode_ui_camera_world_cutovers() raises:
     dlg_comp.runner.current_node_id = 2
     dlg_comp.runner.visited_nodes.append(0)
     dlg_comp.runner.visited_nodes.append(2)
+    dlg_comp.held_item_id = blade_id
+    dlg_comp.held_item_count = 1
     var dbw = BlobWriter()
     dlg_comp.write_bin(dbw)
     var dbr = BlobReader(dbw.data.copy())
@@ -1475,11 +1500,14 @@ def test_round3_v7_netcode_ui_camera_world_cutovers() raises:
     assert_equal(dlg_rt.graph_id, "elder_intro")
     assert_equal(dlg_rt.runner.current_node_id, 2)
     assert_equal(len(dlg_rt.runner.visited_nodes), 2)
+    assert_equal(dlg_rt.held_item_id, blade_id)
 
     var reg = ComponentRegistry()
     register_gameplay_codecs(reg)
     var sw_app = EngineApp(AppConfig(title="V7Save", headless=True, worker_threads=0))
     sw_app.add_plugin(GameplayPlugin())
+    var dr_tid = sw_app.world.register_component[DialogueRunnerComponent]()
+    assert_true(dr_tid >= 0 and sw_app.world.components[dr_tid].has_custom_bin)
     var pe = sw_app.world.spawn()
     var ql_s = QuestLogComponent()
     ql_s.set_flag("cleared_keep")
@@ -1504,9 +1532,18 @@ def test_round3_v7_netcode_ui_camera_world_cutovers() raises:
     assert_equal(len(q_ents), 1)
     assert_true(sw_app2.world.get_ptr[QuestLogComponent](q_ents[0]).value()[unsafe_offset=0].has_flag("cleared_keep"))
     assert_true(sw_app2.world.get_ptr[QuestLogComponent](q_ents[0]).value()[unsafe_offset=0].was_flag_cleared("old_curse"))
+    # Verify GameFlow routes world saves through the same canonical LZ4 .flsav path
+    var gf = GameFlow(save_dir=slot_dir)
+    assert_true(gf.save_world_slot("slot_gf", sw_app.world, reg, "gf_world", tick=88))
+    var sw_app3 = EngineApp(AppConfig(title="V9GfLoad", headless=True, worker_threads=0))
+    sw_app3.add_plugin(GameplayPlugin())
+    assert_true(gf.load_world_slot("slot_gf", sw_app3.world, reg))
+    assert_equal(len(sw_app3.world.query_entities(sw_app3.world.bit_for[DialogueRunnerComponent]())), 1)
     _ = remove_file(slot_dir + "/slot_bin.flsav")
+    _ = remove_file(slot_dir + "/slot_gf.flsav")
     sw_app.shutdown()
     sw_app2.shutdown()
+    sw_app3.shutdown()
 
     # 5. RollbackSession default EcsRollbackArena + ClockPacer + AEAD wire ResyncSnapshot
     var rb_sim = VirtualNetSim(seed=808, one_way_latency_ms=40.0, jitter_ms=0.0, loss_rate=0.0)
@@ -1891,6 +1928,46 @@ def test_round4_v8_netcode_security_ui_cutover() raises:
     assert_true(prof_bad.subtitles_enabled)
 
 
+def test_round5_v9f_text_ui_cutover() raises:
+    # 1. UAX #29 grapheme cluster safety: never break between base + combining mark or across ZWJ emoji
+    var cps_comb = List[Int]()
+    cps_comb.append(0x0065)  # 'e'
+    cps_comb.append(0x0301)  # COMBINING ACUTE ACCENT
+    cps_comb.append(0x0020)  # ' '
+    assert_false(is_grapheme_boundary(cps_comb, 1))
+    assert_equal(next_grapheme_boundary(cps_comb, 0), 2)
+    assert_false(break_allowed_at(cps_comb, 1))
+
+    var cps_zwj = List[Int]()
+    cps_zwj.append(0x1F468)  # MAN (Extended_Pictographic)
+    cps_zwj.append(0x200D)   # ZWJ
+    cps_zwj.append(0x1F469)  # WOMAN (Extended_Pictographic)
+    assert_false(is_grapheme_boundary(cps_zwj, 1))
+    assert_false(is_grapheme_boundary(cps_zwj, 2))
+    assert_equal(next_grapheme_boundary(cps_zwj, 0), 3)
+    assert_false(break_allowed_at(cps_zwj, 2))
+
+    # 2. SafeAreaInsets + VirtualKeyboardConfig threaded into UiContext layout
+    var ui = UiContext()
+    ui.set_safe_area(SafeAreaInsets(top=Float32(44.0), bottom=Float32(34.0), left=Float32(12.0), right=Float32(12.0)))
+    var vk = VirtualKeyboardConfig()
+    vk.visible = True
+    vk.inset_height_px = Float32(280.0)
+    ui.set_virtual_keyboard(vk)
+    var uin = InputState()
+    ui.begin_frame(uin, Float32(1280.0), Float32(720.0), Float32(0.016))
+    var usable = ui.effective_usable_rect()
+    assert_true(abs(usable.x - Float32(12.0)) < Float32(0.01))
+    assert_true(abs(usable.y - Float32(44.0)) < Float32(0.01))
+    assert_true(abs(usable.w - Float32(1256.0)) < Float32(0.01))
+    assert_true(abs(usable.h - Float32(396.0)) < Float32(0.01))
+    ui.end_frame()
+
+    # 3. Switch VID 0x057E & Sony VID 0x054C detection
+    assert_equal(pad_layout_from_vendor_id(VENDOR_ID_NINTENDO), PAD_LAYOUT_SWITCH)
+    assert_equal(pad_layout_from_vendor_id(VENDOR_ID_SONY), PAD_LAYOUT_SONY)
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -1908,4 +1985,6 @@ def main() raises:
     print("[PASS] Round 3 v7 Cutovers: Glyphs, Noise Cookie/Replay/Zeroize, VOIP Jitter, .flitems/WorldSave LZ4, Rollback Arena/Resync, RepGraph Default/Spectator, TLS X.509/DTLS-SCTP, CJK Break, Multi-Slot Optical Camera")
     test_round4_v8_netcode_security_ui_cutover()
     print("[PASS] Round 4 v8 Cutover: Prediction Reconcile/ClockPacer/StaticSync, Canonical Rollback/FlatRing/SimdColumns/MTU-Resync, Fail-Closed Noise/CoopOpLog/TLS-Finished/Spectator, Glyphs, Retained Glass UI & AccessibilityProfile JSON")
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8 NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_round5_v9f_text_ui_cutover()
+    print("[PASS] Round 5 v9-F Cutover: UAX #29 Grapheme-Safe Breaking, SafeArea/VirtualKeyboard UiContext & Switch VID 0x057E")
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9 NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

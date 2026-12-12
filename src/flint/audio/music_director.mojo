@@ -97,11 +97,13 @@ struct MusicStemTrack(Copyable, Movable):
 
 
 struct MusicSection(Copyable, Movable):
-    """Named musical section with tempo/meter metadata and vertical stem tracks."""
+    """Named musical section with tempo/meter metadata, pre-entry/post-exit beats, and vertical stem tracks."""
     var name: String
     var bpm: Float32
     var beats_per_bar: Int
     var length_beats: Float32
+    var pre_entry_beats: Float32
+    var post_exit_beats: Float32
     var stems: List[MusicStemTrack]
 
     def __init__(
@@ -110,11 +112,15 @@ struct MusicSection(Copyable, Movable):
         bpm: Float32 = 120.0,
         beats_per_bar: Int = 4,
         length_beats: Float32 = 16.0,
+        pre_entry_beats: Float32 = 0.0,
+        post_exit_beats: Float32 = 0.0,
     ):
         self.name = name
         self.bpm = _md_pos(bpm, Float32(120.0))
         self.beats_per_bar = max(1, beats_per_bar)
         self.length_beats = _md_pos(length_beats, Float32(16.0))
+        self.pre_entry_beats = max(Float32(0.0), pre_entry_beats) if isfinite(pre_entry_beats) else Float32(0.0)
+        self.post_exit_beats = max(Float32(0.0), post_exit_beats) if isfinite(post_exit_beats) else Float32(0.0)
         self.stems = List[MusicStemTrack]()
 
     def __init__(out self, *, copy: Self):
@@ -122,6 +128,8 @@ struct MusicSection(Copyable, Movable):
         self.bpm = copy.bpm
         self.beats_per_bar = copy.beats_per_bar
         self.length_beats = copy.length_beats
+        self.pre_entry_beats = copy.pre_entry_beats
+        self.post_exit_beats = copy.post_exit_beats
         self.stems = copy.stems.copy()
 
     def add_stem(
@@ -162,17 +170,20 @@ struct _FadingStem(Copyable, ImplicitlyCopyable, Movable):
     var start_gain: Float32
     var elapsed_sec: Float32
     var duration_sec: Float32
+    var start_sample_frame: Int64
 
     def __init__(
         out self,
         handle: SoundHandle = SoundHandle(),
         start_gain: Float32 = 1.0,
         duration_sec: Float32 = 0.5,
+        start_sample_frame: Int64 = 0,
     ):
         self.handle = handle
         self.start_gain = start_gain
         self.elapsed_sec = Float32(0.0)
         self.duration_sec = max(Float32(0.001), duration_sec)
+        self.start_sample_frame = start_sample_frame
 
 
 struct MusicDirector(Copyable, Movable):
@@ -207,6 +218,12 @@ struct MusicDirector(Copyable, Movable):
     var beat_clock: LiveBeatClock
     var last_beat_window: BeatWindowState
     var last_launch_sample_frame: Int64
+    # Deferred sample-accurate transition commit (pre-scheduled at 100 ms lookahead, committed at `target_sf`)
+    var transition_scheduled: Bool
+    var transition_target_sf: Int64
+    var transition_target_beat: Float64
+    var transition_next_section: Int
+    var transition_fade_sec: Float32
 
     def __init__(out self, bpm: Float32 = 120.0, beats_per_bar: Int = 4, bus_id: Int = BUS_MUSIC):
         self.sections = List[MusicSection]()
@@ -238,6 +255,11 @@ struct MusicDirector(Copyable, Movable):
         self.beat_clock = LiveBeatClock(48000, self.bpm, self.beats_per_bar, 0)
         self.last_beat_window = BeatWindowState()
         self.last_launch_sample_frame = 0
+        self.transition_scheduled = False
+        self.transition_target_sf = 0
+        self.transition_target_beat = 0.0
+        self.transition_next_section = -1
+        self.transition_fade_sec = Float32(0.0)
 
     def __init__(out self, *, copy: Self):
         self.sections = copy.sections.copy()
@@ -269,6 +291,11 @@ struct MusicDirector(Copyable, Movable):
         self.beat_clock = copy.beat_clock
         self.last_beat_window = copy.last_beat_window
         self.last_launch_sample_frame = copy.last_launch_sample_frame
+        self.transition_scheduled = copy.transition_scheduled
+        self.transition_target_sf = copy.transition_target_sf
+        self.transition_target_beat = copy.transition_target_beat
+        self.transition_next_section = copy.transition_next_section
+        self.transition_fade_sec = copy.transition_fade_sec
 
     def attach_cycles_stem(mut self, stem_id: Int):
         """Links a `CyclesStemNode` onto `MusicDirector`'s unified musical tempo/clock."""
@@ -346,12 +373,44 @@ struct MusicDirector(Copyable, Movable):
         return target_b
 
     def stop(mut self, mut server: AudioServer, fade_sec: Float32 = 0.25):
-        self._stop_section_stems(server, self.active_section, fade_sec)
+        self._stop_section_stems(server, self.active_section, fade_sec, Int64(0))
+        if self.transition_scheduled and self.transition_next_section >= 0:
+            self._stop_section_stems(server, self.transition_next_section, Float32(0.0), Int64(0))
         self.playing = False
         self.pending_section = -1
+        self.transition_scheduled = False
+        self.transition_next_section = -1
         self.section_fade_in_elapsed = Float32(0.0)
         self.section_fade_in_duration = Float32(0.0)
         self.stingers.clear()
+
+    def _preschedule_section_stems(
+        mut self,
+        mut server: AudioServer,
+        sec_idx: Int,
+        fade_in_sec: Float32,
+        launch_sf: Int64,
+    ):
+        """Pre-schedules incoming section stems at sample-accurate `launch_sf` without
+        prematurely resetting `beat_clock` or mutating `active_section`."""
+        if sec_idx < 0 or sec_idx >= len(self.sections):
+            return
+        var dur = max(Float32(0.0), fade_in_sec) if isfinite(fade_in_sec) else Float32(0.0)
+        var use_fade = dur > Float32(0.01)
+        self.last_launch_sample_frame = launch_sf
+        var n_stems = len(self.sections[sec_idx].stems)
+        for i in range(n_stems):
+            var g = self.sections[sec_idx].stems[i].evaluate_gain(self.intensity) * self.master_gain
+            var start_g = Float32(0.0) if use_fade else g
+            self.sections[sec_idx].stems[i].target_gain = g
+            self.sections[sec_idx].stems[i].current_gain = start_g
+            var aid = self.sections[sec_idx].stems[i].asset_id
+            if aid >= 0:
+                self.sections[sec_idx].stems[i].handle = server.play_2d_at(
+                    aid, launch_sf, start_g, Float32(1.0), Float32(0.0), self.bus_id, True, True
+                )
+            else:
+                self.sections[sec_idx].stems[i].handle = SoundHandle()
 
     def _launch_section_stems(
         mut self,
@@ -368,30 +427,22 @@ struct MusicDirector(Copyable, Movable):
         self.section_fade_in_duration = dur if use_fade else Float32(0.0)
         self.section_beat_pos = 0.0
         var launch_sf = target_sample_frame if target_sample_frame > Int64(0) else server.rt_sample_frame()
-        self.last_launch_sample_frame = launch_sf
         self.beat_clock = LiveBeatClock(server.sample_rate, self.bpm, self.beats_per_bar, launch_sf)
         if self.linked_cycles_stem_id >= 0:
-            _ = server.set_cycles_stem_params(
+            _ = server.sync_cycles_stem_phase(
                 self.linked_cycles_stem_id,
-                Float32(-1.0),
-                self.bpm / Float32(240.0),
-                Float32(-1.0),
+                Float64(0.0),
+                self.bpm / (Float32(60.0) * Float32(max(1, self.beats_per_bar))),
             )
-        var n_stems = len(self.sections[sec_idx].stems)
-        for i in range(n_stems):
-            var g = self.sections[sec_idx].stems[i].evaluate_gain(self.intensity) * self.master_gain
-            var start_g = Float32(0.0) if use_fade else g
-            self.sections[sec_idx].stems[i].target_gain = g
-            self.sections[sec_idx].stems[i].current_gain = start_g
-            var aid = self.sections[sec_idx].stems[i].asset_id
-            if aid >= 0:
-                self.sections[sec_idx].stems[i].handle = server.play_2d_at(
-                    aid, launch_sf, start_g, Float32(1.0), Float32(0.0), self.bus_id, True, True
-                )
-            else:
-                self.sections[sec_idx].stems[i].handle = SoundHandle()
+        self._preschedule_section_stems(server, sec_idx, fade_in_sec, launch_sf)
 
-    def _stop_section_stems(mut self, mut server: AudioServer, sec_idx: Int, fade_sec: Float32):
+    def _stop_section_stems(
+        mut self,
+        mut server: AudioServer,
+        sec_idx: Int,
+        fade_sec: Float32,
+        start_sample_frame: Int64 = 0,
+    ):
         if sec_idx < 0 or sec_idx >= len(self.sections):
             return
         var n_stems = len(self.sections[sec_idx].stems)
@@ -402,14 +453,20 @@ struct MusicDirector(Copyable, Movable):
                     _ = server.stop_sound(h, Float32(0.0))
                 else:
                     self.fading_out.append(
-                        _FadingStem(h, self.sections[sec_idx].stems[i].current_gain, fade_sec)
+                        _FadingStem(
+                            h,
+                            self.sections[sec_idx].stems[i].current_gain,
+                            fade_sec,
+                            start_sample_frame,
+                        )
                     )
             self.sections[sec_idx].stems[i].handle = SoundHandle()
 
     def update(mut self, mut server: AudioServer, dt_sec: Float32):
         """Advances the musical clock (locked to RT `AudioClock` when quanta advance, with frame-dt
-        fallback for headless unit tests), honors `MusicSection.length_beats`, executes equal-power
-        bar-quantized transitions/stingers, and updates unified `beat_sync` window state."""
+        fallback for headless unit tests), honors `MusicSection.length_beats`/`pre_entry_beats`/`post_exit_beats`,
+        defers `beat_clock` reset & outgoing `_FadingStem` crossfades from lookahead to exact `target_sf`,
+        and phase-locks `linked_cycles_stem_id`."""
         var dt = max(Float32(0.0), dt_sec) if isfinite(dt_sec) else Float32(0.0)
         var cur_rt_sf = server.rt_sample_frame()
         if self.use_rt_clock and cur_rt_sf > self.last_rt_sample_frame and server.sample_rate > 0:
@@ -418,7 +475,7 @@ struct MusicDirector(Copyable, Movable):
         self.last_rt_sample_frame = cur_rt_sf
 
         if not self.playing:
-            self._advance_fades(server, dt)
+            self._advance_fades(server, dt, cur_rt_sf)
             return
 
         # 1. Advance musical clock (zero-jitter RT AudioClock synced)
@@ -452,21 +509,66 @@ struct MusicDirector(Copyable, Movable):
             else:
                 self.intensity = max(self.target_intensity, self.intensity - step)
 
-        # 3. Pre-schedule horizontal section transition with 100 ms beat-accurate lookahead
+        # 3a. Pre-schedule horizontal section transition with 100 ms lookahead + pre_entry_beats
+        #     (keeps beat_clock and outgoing stems untouched until sample-accurate `target_sf`!)
         var lookahead_sec = Float64(0.100)
         var lookahead_beats = lookahead_sec * beats_per_sec
-        if self.pending_section >= 0 and (self.current_beat + lookahead_beats) >= self.transition_beat:
-            var fade_sec = Float32(Float64(self.transition_crossfade_beats) / max(0.01, beats_per_sec))
-            var target_sf = self.beat_clock.beat_to_sample_frame(self.transition_beat)
-            if cur_rt_sf > target_sf:
-                target_sf = cur_rt_sf
-            self._stop_section_stems(server, self.active_section, fade_sec)
-            self.active_section = self.pending_section
-            self.pending_section = -1
-            self.bpm = self.sections[self.active_section].bpm
-            self.beats_per_bar = self.sections[self.active_section].beats_per_bar
-            self._launch_section_stems(server, self.active_section, fade_sec, target_sf)
-            self.section_transitions_completed += 1
+        if self.pending_section >= 0 and not self.transition_scheduled:
+            var next_sec = self.pending_section
+            var pre_b = Float64(self.sections[next_sec].pre_entry_beats) if next_sec < len(self.sections) else 0.0
+            if (self.current_beat + lookahead_beats + pre_b) >= self.transition_beat:
+                var post_b = (
+                    Float64(self.sections[self.active_section].post_exit_beats)
+                    if (self.active_section >= 0 and self.active_section < len(self.sections))
+                    else 0.0
+                )
+                var fade_sec = Float32(
+                    (Float64(self.transition_crossfade_beats) + post_b) / max(0.01, beats_per_sec)
+                )
+                var target_sf = self.beat_clock.beat_to_sample_frame(self.transition_beat)
+                if cur_rt_sf > target_sf:
+                    target_sf = cur_rt_sf
+                var pre_sf = Int64(pre_b / max(0.01, beats_per_sec) * Float64(max(8000, server.sample_rate)))
+                var launch_sf = target_sf - pre_sf
+                if launch_sf < cur_rt_sf:
+                    launch_sf = cur_rt_sf
+                self._preschedule_section_stems(server, next_sec, fade_sec, launch_sf)
+                self.transition_scheduled = True
+                self.transition_target_sf = target_sf
+                self.transition_target_beat = self.transition_beat
+                self.transition_next_section = next_sec
+                self.transition_fade_sec = fade_sec
+                self.pending_section = -1
+
+        # 3b. Sample-accurate transition commit at `target_sf`: now reset beat_clock, swap section,
+        #     start outgoing `_FadingStem` crossfade, and phase-lock linked CyclesStemNode!
+        if self.transition_scheduled:
+            var boundary_hit = (
+                cur_rt_sf >= self.transition_target_sf
+                if cur_rt_sf > Int64(0)
+                else self.current_beat >= self.transition_target_beat
+            )
+            if boundary_hit:
+                var commit_sf = self.transition_target_sf
+                var fade_sec = self.transition_fade_sec
+                self._stop_section_stems(server, self.active_section, fade_sec, commit_sf)
+                self.active_section = self.transition_next_section
+                self.transition_scheduled = False
+                self.transition_next_section = -1
+                self.bpm = self.sections[self.active_section].bpm
+                self.beats_per_bar = self.sections[self.active_section].beats_per_bar
+                self.section_beat_pos = 0.0
+                var use_fade = fade_sec > Float32(0.01)
+                self.section_fade_in_elapsed = Float32(0.0)
+                self.section_fade_in_duration = fade_sec if use_fade else Float32(0.0)
+                self.beat_clock = LiveBeatClock(server.sample_rate, self.bpm, self.beats_per_bar, commit_sf)
+                if self.linked_cycles_stem_id >= 0:
+                    _ = server.sync_cycles_stem_phase(
+                        self.linked_cycles_stem_id,
+                        Float64(0.0),
+                        self.bpm / (Float32(60.0) * Float32(max(1, self.beats_per_bar))),
+                    )
+                self.section_transitions_completed += 1
 
         # 4. Pre-schedule beat-quantized stingers with 100 ms lookahead via `beat_to_sample_frame`
         var keep_stingers = List[MusicStinger]()
@@ -522,14 +624,17 @@ struct MusicDirector(Copyable, Movable):
                 if h.is_valid() and abs(new_g - cur_g) > Float32(1.0e-4):
                     _ = server.set_voice_params(h, new_g, Float32(1.0), Float32(-1.0))
 
-        self._advance_fades(server, dt)
+        self._advance_fades(server, dt, cur_rt_sf)
 
-    def _advance_fades(mut self, mut server: AudioServer, dt: Float32):
+    def _advance_fades(mut self, mut server: AudioServer, dt: Float32, cur_rt_sf: Int64 = 0):
         if len(self.fading_out) == 0:
             return
         var keep = List[_FadingStem]()
         for i in range(len(self.fading_out)):
             var f = self.fading_out[i]
+            if f.start_sample_frame > Int64(0) and cur_rt_sf > Int64(0) and cur_rt_sf < f.start_sample_frame:
+                keep.append(f)
+                continue
             f.elapsed_sec += dt
             var u = min(Float32(1.0), f.elapsed_sec / f.duration_sec)
             # Equal-power cos() fade-out pairs with sin() fade-in (0 dB constant-power crossfade)

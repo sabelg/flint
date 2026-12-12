@@ -18,9 +18,10 @@ Zero C/C++ wrapper libraries (no libopus/libogg):
 from std.collections import List
 from std.ffi import external_call
 from std.math import abs, cos, exp, floor, isfinite, log, max, min, sin, sqrt
+from std.sys.info import CompilationTarget
 from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr, _ptr_u64
 from flint.audio.convolution import fft_radix2
-from flint.platform.os import open_read, close_fd, file_size
+from flint.platform.os import open_read, close_fd, file_size, read_at
 
 comptime OPUS_MODE_SILK: Int = 0
 comptime OPUS_MODE_HYBRID: Int = 1
@@ -363,6 +364,31 @@ comptime ec_dec = OpusRangeDecoder
 # RFC 6716 Section 4.3.4.2 CWRS PVQ Combinatorial Indexing (`V(N, K)`)
 # ==============================================================================
 
+comptime _CWRS_STRIDE: Int = _CWRS_MAX_K + 1
+comptime _CWRS_CACHE_LEN: Int = (_CWRS_MAX_N + 1) * _CWRS_STRIDE
+
+
+def _cwrs_build_comptime_cache() -> Array[UInt64, _CWRS_CACHE_LEN]:
+    """Pre-computes the RFC 6716 CWRS combinatorial table `V(n, k)` at compile time
+    for `0 <= n <= _CWRS_MAX_N, 0 <= k <= _CWRS_MAX_K` (zero per-band runtime allocations)."""
+    var tbl = Array[UInt64, _CWRS_CACHE_LEN](fill=UInt64(0))
+    for n in range(_CWRS_MAX_N + 1):
+        tbl[n * _CWRS_STRIDE + 0] = UInt64(1)
+    for k in range(1, _CWRS_MAX_K + 1):
+        tbl[1 * _CWRS_STRIDE + k] = UInt64(2)
+    for n in range(2, _CWRS_MAX_N + 1):
+        for k in range(1, _CWRS_MAX_K + 1):
+            tbl[n * _CWRS_STRIDE + k] = (
+                tbl[(n - 1) * _CWRS_STRIDE + k]
+                + tbl[n * _CWRS_STRIDE + (k - 1)]
+                + tbl[(n - 1) * _CWRS_STRIDE + (k - 1)]
+            )
+    return tbl^
+
+
+comptime _CWRS_CACHE: Array[UInt64, _CWRS_CACHE_LEN] = _cwrs_build_comptime_cache()
+
+
 def _cwrs_build_table(max_n: Int, max_k: Int) -> List[UInt64]:
     """Computes `V(n, k)` for `0 <= n <= max_n, 0 <= k <= max_k` via RFC 6716 recurrence:
     `V(n, k) = V(n - 1, k) + V(n, k - 1) + V(n - 1, k - 1)`."""
@@ -393,6 +419,9 @@ def cwrs_count(n: Int, k: Int) -> UInt64:
         return UInt64(0)
     if n == 1:
         return UInt64(2)
+    if n <= _CWRS_MAX_N and k <= _CWRS_MAX_K:
+        var cache = materialize[_CWRS_CACHE]()
+        return cache[n * _CWRS_STRIDE + k]
     var tbl = _cwrs_build_table(n, k)
     return tbl[n * (k + 1) + k]
 
@@ -405,6 +434,30 @@ def cwrs_encode(pulses: List[Int8]) -> Tuple[UInt64, UInt64]:
         k += abs(Int(pulses[i]))
     if n <= 0 or k == 0:
         return (UInt64(0), UInt64(1))
+    if n <= _CWRS_MAX_N and k <= _CWRS_MAX_K:
+        var cache = materialize[_CWRS_CACHE]()
+        var total = cache[n * _CWRS_STRIDE + k]
+        var idx = UInt64(0)
+        var rem = k
+        for i in range(n):
+            if rem == 0:
+                break
+            var v = Int(pulses[i])
+            var av = abs(v)
+            var n_rest = n - 1 - i
+            if n_rest == 0:
+                if v < 0:
+                    idx += UInt64(1)
+                break
+            if av > 0:
+                var row = n_rest * _CWRS_STRIDE
+                idx += cache[row + rem]
+                for m in range(1, av):
+                    idx += UInt64(2) * cache[row + (rem - m)]
+                if v < 0:
+                    idx += cache[row + (rem - av)]
+                rem -= av
+        return (idx, total)
     var stride = k + 1
     var tbl = _cwrs_build_table(n, k)
     var total = tbl[n * stride + k]
@@ -438,6 +491,42 @@ def cwrs_decode(n: Int, k: Int, index: UInt64, mut pulses_out: List[Int8]):
     for _ in range(n):
         pulses_out.append(Int8(0))
     if k <= 0:
+        return
+    if n <= _CWRS_MAX_N and k <= _CWRS_MAX_K:
+        var cache = materialize[_CWRS_CACHE]()
+        var idx = index
+        var rem = k
+        for i in range(n):
+            if rem == 0:
+                break
+            var n_rest = n - 1 - i
+            if n_rest == 0:
+                pulses_out[i] = Int8(rem) if idx == UInt64(0) else Int8(-rem)
+                break
+            var row = n_rest * _CWRS_STRIDE
+            var c0 = cache[row + rem]
+            if idx < c0:
+                pulses_out[i] = Int8(0)
+            else:
+                idx -= c0
+                var found = False
+                for m in range(1, rem + 1):
+                    var cm = cache[row + (rem - m)]
+                    if idx < cm:
+                        pulses_out[i] = Int8(m)
+                        rem -= m
+                        found = True
+                        break
+                    idx -= cm
+                    if idx < cm:
+                        pulses_out[i] = Int8(-m)
+                        rem -= m
+                        found = True
+                        break
+                    idx -= cm
+                if not found:
+                    pulses_out[i] = Int8(rem)
+                    rem = 0
         return
     var stride = k + 1
     var tbl = _cwrs_build_table(n, k)
@@ -1416,23 +1505,39 @@ def probe_flopus_header_bytes(hdr: List[UInt8]) -> OpusStreamHeader:
     return out
 
 
-def _opus_pread(fd: Int, dst_addr: Int, count: Int, offset: Int) -> Int:
-    var done = 0
-    while done < count:
-        var got = Int(
-            external_call["pread", Int64](
-                Int32(fd), dst_addr + done, Int64(count - done), Int64(offset + done)
+def _opus_pread(fd: Int, dst_addr: Int, count: Int, offset: Int, path: String = "") -> Int:
+    """Cross-OS positioned read: uses `pread(2)` on POSIX and `flint.platform.os.read_at` elsewhere."""
+    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
+        var done = 0
+        while done < count:
+            var got = Int(
+                external_call["pread", Int64](
+                    Int32(fd), dst_addr + done, Int64(count - done), Int64(offset + done)
+                )
             )
-        )
-        if got < 0:
-            var err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
-            if err == 4:
-                continue
-            return done
-        if got == 0:
-            return done
-        done += got
-    return done
+            if got < 0:
+                var err: Int
+                comptime if CompilationTarget.is_linux():
+                    err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+                else:
+                    err = Int(external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+                if err == 4:
+                    continue
+                return done
+            if got == 0:
+                return done
+            done += got
+        return done
+    else:
+        if path.byte_length() == 0 or count <= 0:
+            return 0
+        var chunk = read_at(path, offset, count)
+        var n = min(count, len(chunk))
+        if n > 0:
+            var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=dst_addr)
+            for i in range(n):
+                dst[unsafe_offset=i] = chunk[i]
+        return n
 
 
 struct OpusStreamCursor(Copyable, Movable):
@@ -1505,7 +1610,7 @@ struct OpusStreamCursor(Copyable, Movable):
         if self.fd < 0 or offset < self.region_start or count <= 0 or offset > self.region_end - count:
             return 0
         if self.checksums_offset < 0:
-            return _opus_pread(self.fd, dst_addr, count, offset)
+            return _opus_pread(self.fd, dst_addr, count, offset, self.path)
         if len(self.page_buffer) < AUDIO_STREAM_PAGE_BYTES:
             self.page_buffer.resize(AUDIO_STREAM_PAGE_BYTES, 0)
         var done = 0
@@ -1519,8 +1624,8 @@ struct OpusStreamCursor(Copyable, Movable):
                 var exp_addr = Int(self.crc_expected.unsafe_ptr())
                 var page_addr = Int(self.page_buffer.unsafe_ptr())
                 if (
-                    _opus_pread(self.fd, exp_addr, 8, self.checksums_offset + index * 8) != 8
-                    or _opus_pread(self.fd, page_addr, size, base) != size
+                    _opus_pread(self.fd, exp_addr, 8, self.checksums_offset + index * 8, self.path) != 8
+                    or _opus_pread(self.fd, page_addr, size, base, self.path) != size
                     or crc64_ecma_ptr(page_addr, size, 0) != _ptr_u64(exp_addr, 0)
                 ):
                     self.crc_error = True

@@ -35,6 +35,7 @@ from flint.gameplay.inventory_save import (
     EQUIP_SLOT_NONE,
     EQUIP_SLOT_OFFHAND,
     EQUIP_SLOT_WEAPON,
+    GameplayCatalogResource,
     ItemCatalog as GameplayItemCatalog,
     ItemDef as GameplayItemDef,
 )
@@ -568,14 +569,57 @@ struct NarrativeResource(Resource, Movable):
         return ok
 
 
-struct NarrativePlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
-    """Installs `NarrativeResource` on `EngineApp`."""
+struct NarrativePlugin(EnginePlugin, Copyable, Movable):
+    """Compiles `.fldlg`, `.flquest`, and `.flitems` authoring assets directly into the canonical
+    `GameplayCatalogResource` on `EngineApp` (no parallel runtime sync shims)."""
     var inventory_capacity: Int
+    var items_jsons: List[String]
+    var quests_jsons: List[String]
+    var dialogue_jsons: List[String]
 
     def __init__(out self, inventory_capacity: Int = 32):
         self.inventory_capacity = inventory_capacity
+        self.items_jsons = List[String]()
+        self.quests_jsons = List[String]()
+        self.dialogue_jsons = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.inventory_capacity = copy.inventory_capacity
+        self.items_jsons = copy.items_jsons.copy()
+        self.quests_jsons = copy.quests_jsons.copy()
+        self.dialogue_jsons = copy.dialogue_jsons.copy()
+
+    def add_items_json(mut self, json_str: String):
+        self.items_jsons.append(json_str)
+
+    def add_quests_json(mut self, json_str: String):
+        self.quests_jsons.append(json_str)
+
+    def add_dialogue_json(mut self, json_str: String):
+        self.dialogue_jsons.append(json_str)
 
     def build(self, mut app: EngineApp):
+        if not app.resources.has[GameplayCatalogResource]():
+            app.insert_resource[GameplayCatalogResource](GameplayCatalogResource())
+        var cat_opt = app.resources.get_ptr_mut[GameplayCatalogResource]()
+        if cat_opt:
+            ref cat = cat_opt.value()[unsafe_offset=0]
+            for i in range(len(self.items_jsons)):
+                try:
+                    _ = compile_items_json_to_catalog(self.items_jsons[i], cat)
+                except:
+                    pass
+            for i in range(len(self.quests_jsons)):
+                try:
+                    _ = compile_quests_json_to_catalog(self.quests_jsons[i], cat)
+                except:
+                    pass
+            for i in range(len(self.dialogue_jsons)):
+                try:
+                    _ = compile_dialogue_json_to_catalog(self.dialogue_jsons[i], cat)
+                except:
+                    pass
+        # Keep authoring-only NarrativeResource available for legacy offline tests without runtime sync shims.
         if not app.resources.has[NarrativeResource]():
             app.insert_resource[NarrativeResource](NarrativeResource(self.inventory_capacity))
 
@@ -684,49 +728,45 @@ def compile_quest_to_gameplay(src: QuestDef) -> GameplayQuestDef:
     return out^
 
 
-def sync_narrative_to_quest_log(nar: NarrativeResource, mut ql: QuestLogComponent):
-    """Bridges `NarrativeResource` story flags and quest statuses into `QuestLogComponent`,
-    never resurrecting flags explicitly cleared by `EFF_CLEAR_FLAG`."""
-    for item in nar.flags.items():
-        if item.value:
-            if not ql.was_flag_cleared(item.key):
-                ql.set_flag(item.key)
-        elif ql.has_flag(item.key):
-            ql.clear_flag(item.key)
+def compile_items_json_to_catalog(
+    json_str: String, mut catalog: GameplayCatalogResource
+) raises -> Int:
+    """Parses a `.flitems` JSON document and compiles all items directly into `GameplayCatalogResource`."""
+    var db = ItemDatabase()
+    _ = db.load_json(json_str)
+    return compile_items_to_gameplay(db, catalog.items)
+
+
+def compile_quests_json_to_catalog(
+    json_str: String, mut catalog: GameplayCatalogResource
+) raises -> Int:
+    """Parses a `.flquest` JSON document and compiles all quests directly into `GameplayCatalogResource`."""
+    var ql = QuestLog()
+    _ = ql.load_json(json_str)
+    var added = 0
+    for i in range(len(ql.quests)):
+        catalog.add_quest(compile_quest_to_gameplay(ql.quests[i]))
+        added += 1
+    return added
+
+
+def compile_dialogue_json_to_catalog(
+    json_str: String, mut catalog: GameplayCatalogResource
+) raises -> Int:
+    """Parses a `.fldlg` JSON document, compiles it directly into `GameplayCatalogResource`, and returns its entry node ID."""
+    var dg = DialogueGraph.from_json(json_str)
+    var compiled = compile_dialogue_to_gameplay(dg)
+    catalog.add_dialogue(compiled[0].copy())
+    return compiled[1]
+
+
+def compile_narrative_to_catalog(
+    nar: NarrativeResource, mut catalog: GameplayCatalogResource
+):
+    """Compiles all authoring assets from a `NarrativeResource` directly into `GameplayCatalogResource`."""
+    _ = compile_items_to_gameplay(nar.items, catalog.items)
+    for i in range(len(nar.dialogues)):
+        var compiled = compile_dialogue_to_gameplay(nar.dialogues[i])
+        catalog.add_dialogue(compiled[0].copy())
     for i in range(len(nar.quests.quests)):
-        ref q = nar.quests.quests[i]
-        var gp_state = GP_QUEST_LOCKED
-        if q.status == QUEST_ACTIVE:
-            gp_state = GP_QUEST_ACTIVE
-        elif q.status == QUEST_COMPLETED:
-            gp_state = GP_QUEST_COMPLETED
-        elif q.status == QUEST_FAILED:
-            gp_state = GP_QUEST_FAILED
-        if gp_state != GP_QUEST_LOCKED:
-            ql.set_quest_state(q.id, gp_state)
-        for oi in range(len(q.objectives)):
-            ref obj = q.objectives[oi]
-            var ckey = q.id + ":" + obj.id
-            var cur = ql.get_counter(ckey)
-            if obj.current_count > cur:
-                ql.add_counter(ckey, obj.current_count - cur)
-
-
-def sync_quest_log_to_narrative(mut ql: QuestLogComponent, mut nar: NarrativeResource):
-    """Mirrors `QuestLogComponent` set & cleared flags and quest states back into `NarrativeResource`."""
-    for i in range(len(ql.cleared_flags)):
-        nar.set_flag(ql.cleared_flags[i], False)
-    ql.cleared_flags.clear()
-    for i in range(len(ql.flags)):
-        nar.set_flag(ql.flags[i], True)
-    for i in range(len(ql.quest_ids)):
-        var qid = ql.quest_ids[i]
-        var st = ql.quest_states[i]
-        var qi = nar.quests.find_quest(qid)
-        if qi >= 0:
-            if st == GP_QUEST_ACTIVE and nar.quests.quests[qi].status == QUEST_INACTIVE:
-                nar.quests.quests[qi].status = QUEST_ACTIVE
-            elif st == GP_QUEST_COMPLETED:
-                nar.quests.quests[qi].status = QUEST_COMPLETED
-            elif st == GP_QUEST_FAILED:
-                nar.quests.quests[qi].status = QUEST_FAILED
+        catalog.add_quest(compile_quest_to_gameplay(nar.quests.quests[i]))

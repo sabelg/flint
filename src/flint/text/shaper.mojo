@@ -786,7 +786,47 @@ struct TextShaper(Copyable, Movable):
                 ordered_cps.append(ordered_items[ui].codepoint)
 
             if fi >= 0 and fi < self.chain.count() and self.chain.fonts[fi].valid:
-                self.chain.fonts[fi].apply_gsub(gsub_list, sc, self.lang_tag)
+                var is_indic_or_use = (
+                    sc == "deva"
+                    or sc == "beng"
+                    or sc == "taml"
+                    or sc == "khmr"
+                    or sc == "mymr"
+                    or sc == "thai"
+                )
+                if is_indic_or_use:
+                    # Stage 1: Indic / USE Basic & Syllable-forming GSUB features
+                    var stage1_mask = (
+                        FEAT_LOCL
+                        | FEAT_CCMP
+                        | FEAT_NUKT
+                        | FEAT_AKHN
+                        | FEAT_RPHF
+                        | FEAT_RKRF
+                        | FEAT_PREF
+                        | FEAT_BLWF
+                        | FEAT_ABVF
+                        | FEAT_HALF
+                        | FEAT_PSTF
+                        | FEAT_VATU
+                        | FEAT_CJCT
+                    )
+                    # Stage 2: Indic / USE Presentation & Contextual Ligature GSUB features
+                    var stage2_mask = (
+                        FEAT_PRES
+                        | FEAT_ABVS
+                        | FEAT_BLWS
+                        | FEAT_PSTS
+                        | FEAT_HALN
+                        | FEAT_RLIG
+                        | FEAT_LIGA
+                        | FEAT_CLIG
+                        | FEAT_CALT
+                    )
+                    self.chain.fonts[fi].apply_gsub(gsub_list, sc, self.lang_tag, stage1_mask)
+                    self.chain.fonts[fi].apply_gsub(gsub_list, sc, self.lang_tag, stage2_mask)
+                else:
+                    self.chain.fonts[fi].apply_gsub(gsub_list, sc, self.lang_tag)
 
             var final_gsub = List[GsubGlyph](capacity=len(gsub_list))
             var final_cps = List[Int](capacity=len(gsub_list))

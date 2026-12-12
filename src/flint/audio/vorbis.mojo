@@ -20,7 +20,9 @@ aoTuV encoder emits:
 from std.collections import List
 from std.ffi import external_call
 from std.math import sin, cos, exp, log, floor, abs, min, max
+from std.sys.info import CompilationTarget
 from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr, _ptr_u64
+from flint.platform.os import read_at
 
 comptime _EMPTY: Int32 = -2147483647
 comptime _PI: Float64 = 3.141592653589793
@@ -1725,23 +1727,39 @@ def decode_ogg_vorbis(src: List[UInt8]) -> VorbisClip:
 comptime _VORBIS_IO_BUF_BYTES: Int = 16384
 
 
-def _vorbis_pread(fd: Int, dst_addr: Int, count: Int, offset: Int) -> Int:
-    var done = 0
-    while done < count:
-        var got = Int(
-            external_call["pread", Int64](
-                Int32(fd), dst_addr + done, Int64(count - done), Int64(offset + done)
+def _vorbis_pread(fd: Int, dst_addr: Int, count: Int, offset: Int, path: String = "") -> Int:
+    """Cross-OS positioned read: uses `pread(2)` on POSIX and `flint.platform.os.read_at` elsewhere."""
+    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
+        var done = 0
+        while done < count:
+            var got = Int(
+                external_call["pread", Int64](
+                    Int32(fd), dst_addr + done, Int64(count - done), Int64(offset + done)
+                )
             )
-        )
-        if got < 0:
-            var err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
-            if err == 4:
-                continue
-            return done
-        if got == 0:
-            return done
-        done += got
-    return done
+            if got < 0:
+                var err: Int
+                comptime if CompilationTarget.is_linux():
+                    err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+                else:
+                    err = Int(external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+                if err == 4:
+                    continue
+                return done
+            if got == 0:
+                return done
+            done += got
+        return done
+    else:
+        if path.byte_length() == 0 or count <= 0:
+            return 0
+        var chunk = read_at(path, offset, count)
+        var n = min(count, len(chunk))
+        if n > 0:
+            var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=dst_addr)
+            for i in range(n):
+                dst[unsafe_offset=i] = chunk[i]
+        return n
 
 
 def _ogg_page_crc(buf: List[UInt8], p: Int, page_len: Int, crc: List[UInt32]) -> UInt32:
@@ -1766,6 +1784,7 @@ struct VorbisStreamCursor(Movable):
     and pre-allocated scratch buffers (supports 1/2/4/6 channels, zero full-file RAM buffering)."""
     var valid: Bool
     var fd: Int
+    var path: String
     var region_start: Int
     var region_end: Int
     var checksums_offset: Int
@@ -1806,6 +1825,7 @@ struct VorbisStreamCursor(Movable):
     def __init__(out self):
         self.valid = False
         self.fd = -1
+        self.path = String("")
         self.region_start = 0
         self.region_end = 0
         self.checksums_offset = -1
@@ -1848,7 +1868,7 @@ struct VorbisStreamCursor(Movable):
         if offset < self.region_start or count <= 0 or offset > self.region_end - count:
             return 0
         if self.checksums_offset < 0:
-            return _vorbis_pread(self.fd, dst_addr, count, offset)
+            return _vorbis_pread(self.fd, dst_addr, count, offset, self.path)
         if len(self.page_buffer) < AUDIO_STREAM_PAGE_BYTES:
             self.page_buffer.resize(AUDIO_STREAM_PAGE_BYTES, 0)
         var done = 0
@@ -1862,8 +1882,8 @@ struct VorbisStreamCursor(Movable):
                 var exp_addr = Int(self.crc_expected.unsafe_ptr())
                 var page_addr = Int(self.page_buffer.unsafe_ptr())
                 if (
-                    _vorbis_pread(self.fd, exp_addr, 8, self.checksums_offset + index * 8) != 8
-                    or _vorbis_pread(self.fd, page_addr, size, base) != size
+                    _vorbis_pread(self.fd, exp_addr, 8, self.checksums_offset + index * 8, self.path) != 8
+                    or _vorbis_pread(self.fd, page_addr, size, base, self.path) != size
                     or crc64_ecma_ptr(page_addr, size, 0) != _ptr_u64(exp_addr, 0)
                 ):
                     self.crc_error = True

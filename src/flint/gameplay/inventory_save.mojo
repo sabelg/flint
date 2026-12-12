@@ -12,6 +12,7 @@ Provides:
 """
 from std.collections import List
 from std.math import isfinite, max, min
+from flint.app.engine_app import Resource
 from flint.core.math import Quat, Vec3
 from flint.ecs.world import Component, Entity, STORAGE_TABLE, World, comp_hash64
 from flint.core.lz4 import hash_list, lz4_pack, lz4_unpack
@@ -20,14 +21,28 @@ from flint.platform.os import make_dirs, read_bytes, write_file_durable
 from flint.scene.transform_hierarchy import SerializableComponent
 from flint.scene.scene import ComponentRegistry, Scene
 from flint.assets.json import JsonDocument
-from flint.app.flow import SaveSlotStore
+from flint.app.flow import (
+    SAVE_BLOB_TAG,
+    SAVE_BLOB_VERSION,
+    SAVE_BLOB_VERSION_V2,
+    SAVE_BLOB_VERSION_V3,
+    SAVE_META_TAG,
+    WORLD_SAVE_TAG,
+    WORLD_SAVE_VERSION,
+    SaveSlotStore,
+    WorldSaveSnapshot,
+    pack_lz4_save_envelope,
+    unpack_lz4_save_envelope,
+)
 from flint.gameplay.combat import (
     CombatStateComponent,
     HitboxComponent,
     HurtboxComponent,
 )
 from flint.gameplay.dialogue_quest import (
+    DialogueGraph,
     DialogueRunnerComponent,
+    QuestDef,
     QuestLogComponent,
 )
 
@@ -38,15 +53,8 @@ comptime EQUIP_SLOT_ARMOR: Int = 2
 comptime EQUIP_SLOT_ACCESSORY: Int = 3
 comptime EQUIP_SLOT_COUNT: Int = 4
 
-comptime SAVE_BLOB_TAG: UInt32 = fourcc("FSAV")
-comptime SAVE_BLOB_VERSION: Int = 1
-comptime SAVE_BLOB_VERSION_V2: Int = 2
-comptime SAVE_BLOB_VERSION_V3: Int = 3  # LZ4-compressed payload via lz4_pack/lz4_unpack
-comptime SAVE_META_TAG: UInt32 = fourcc("SMET")
 comptime SAVE_PAYLOAD_TAG: UInt32 = fourcc("SPAY")
 comptime SAVE_WORLD_ENT_TAG: UInt32 = fourcc("SWEN")
-comptime WORLD_SAVE_TAG: UInt32 = fourcc("WSAV")
-comptime WORLD_SAVE_VERSION: Int = 1
 
 
 @fieldwise_init
@@ -510,8 +518,11 @@ struct GameplaySaveSnapshot(Copyable, Movable):
 
         pay.end()
 
-        var stored = lz4_pack(pay.data) if compress else pay.data.copy()
-        var outer_ver = SAVE_BLOB_VERSION_V3 if compress else write_ver
+        if compress:
+            return pack_lz4_save_envelope(pay.data)
+
+        var stored = pay.data.copy()
+        var outer_ver = write_ver
         var checksum = hash_list(stored)
 
         var outer = BlobWriter()
@@ -606,97 +617,6 @@ struct GameplaySaveSnapshot(Copyable, Movable):
         return snap^
 
 
-struct WorldSaveSnapshot(Copyable, Movable):
-    """Canonical `ComponentRegistry`-driven ECS World save snapshot stored as raw LZ4 binary (`WSAV`).
-    Captures every registered `SerializableComponent` across the entire `World` without bespoke field lists."""
-    var label: String
-    var tick: Int
-    var scene_lz4: List[UInt8]
-
-    def __init__(out self, label: String = "", tick: Int = 0):
-        self.label = label
-        self.tick = tick
-        self.scene_lz4 = List[UInt8]()
-
-    def __init__(out self, *, copy: Self):
-        self.label = copy.label
-        self.tick = copy.tick
-        self.scene_lz4 = copy.scene_lz4.copy()
-
-    @staticmethod
-    def capture(
-        world: World,
-        registry: ComponentRegistry,
-        label: String = "",
-        tick: Int = 0,
-    ) -> Self:
-        var snap = Self(label, tick)
-        var ser = Scene()
-        snap.scene_lz4 = ser.save_flscnb_bytes(world, registry)
-        return snap^
-
-    def restore(
-        self,
-        mut world: World,
-        registry: ComponentRegistry,
-        clear_existing: Bool = True,
-    ) raises -> List[Entity]:
-        var ser = Scene()
-        return ser.load_flscnb_bytes(world, registry, self.scene_lz4, clear_existing)
-
-    def serialize_blob(self) -> List[UInt8]:
-        var pay = BlobWriter()
-        pay.begin(WORLD_SAVE_TAG, WORLD_SAVE_VERSION)
-        pay.text(self.label)
-        pay.integer(self.tick)
-        pay.integer(len(self.scene_lz4))
-        for i in range(len(self.scene_lz4)):
-            pay.u8(self.scene_lz4[i])
-        pay.end()
-        var packed = lz4_pack(pay.data)
-        var csum = hash_list(packed)
-        var outer = BlobWriter()
-        outer.begin(SAVE_BLOB_TAG, SAVE_BLOB_VERSION_V3)
-        outer.begin(SAVE_META_TAG, SAVE_BLOB_VERSION_V3)
-        outer.u64(csum)
-        outer.integer(len(packed))
-        outer.end()
-        for i in range(len(packed)):
-            outer.u8(packed[i])
-        outer.end()
-        return outer.data.copy()
-
-    @staticmethod
-    def deserialize_blob(var bytes: List[UInt8]) raises -> Self:
-        var reader = BlobReader(bytes^)
-        _ = reader.enter(SAVE_BLOB_TAG, SAVE_BLOB_VERSION_V3)
-        _ = reader.enter(SAVE_META_TAG, SAVE_BLOB_VERSION_V3)
-        var expected_csum = reader.u64()
-        var plen = reader.integer()
-        reader.leave()
-        if plen <= 0 or reader.offset + plen > reader.limit():
-            raise Error("Corrupt world save blob length")
-        var packed = List[UInt8](capacity=plen)
-        for i in range(plen):
-            packed.append(reader.data[reader.offset + i])
-        if hash_list(packed) != expected_csum:
-            raise Error("World save blob checksum mismatch")
-        var raw = lz4_unpack(packed)
-        if len(raw) == 0:
-            raise Error("Failed to LZ4-decompress world save blob")
-        var pr = BlobReader(raw^)
-        _ = pr.enter(WORLD_SAVE_TAG, WORLD_SAVE_VERSION)
-        var snap = Self()
-        snap.label = pr.text()
-        snap.tick = pr.integer()
-        var slen = max(0, pr.integer())
-        snap.scene_lz4 = List[UInt8](capacity=slen)
-        for _ in range(slen):
-            snap.scene_lz4.append(pr.u8())
-        pr.leave()
-        return snap^
-
-
 struct _MemSaveSlot(Copyable, Movable):
     var name: String
     var blob: List[UInt8]
@@ -710,7 +630,7 @@ struct _MemSaveSlot(Copyable, Movable):
 
 struct SaveSlotManager(Copyable, Movable):
     """Manages versioned raw binary LZ4 `BlobWriter`/`BlobReader` & `ComponentRegistry` save slots
-    with atomic durable `.flsav` disk persistence (no hex encoding)."""
+    with atomic durable `.flsav` disk persistence (single canonical LZ4 path shared with `GameFlow`)."""
     var disk_store: SaveSlotStore
     var mem_slots: List[_MemSaveSlot]
 
@@ -725,7 +645,7 @@ struct SaveSlotManager(Copyable, Movable):
         return -1
 
     def _binary_slot_path(self, slot_name: String) -> String:
-        return self.disk_store.base_dir + "/" + slot_name + ".flsav"
+        return self.disk_store.binary_slot_path(slot_name)
 
     def _write_slot_bytes(mut self, slot_name: String, blob: List[UInt8]) -> Bool:
         if not SaveSlotStore._is_valid_slot_name(slot_name):
@@ -790,6 +710,48 @@ struct SaveSlotManager(Copyable, Movable):
         if self.disk_store.base_dir.byte_length() > 0:
             return len(read_bytes(self._binary_slot_path(slot_name))) > 0
         return False
+
+
+struct GameplayCatalogResource(Resource, Movable):
+    """Shared canonical item catalog, quest registry, dialogue graphs, and save-slot manager for live ECS gameplay."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.gameplay.GameplayCatalogResource")
+
+    var items: ItemCatalog
+    var quests: List[QuestDef]
+    var dialogues: List[DialogueGraph]
+    var saves: SaveSlotManager
+
+    def __init__(out self, save_dir: String = ""):
+        self.items = ItemCatalog()
+        self.quests = List[QuestDef]()
+        self.dialogues = List[DialogueGraph]()
+        self.saves = SaveSlotManager(save_dir)
+
+    def add_dialogue(mut self, var graph: DialogueGraph):
+        for i in range(len(self.dialogues)):
+            if self.dialogues[i].graph_id == graph.graph_id:
+                self.dialogues[i] = graph^
+                return
+        self.dialogues.append(graph^)
+
+    def find_dialogue(self, graph_id: String) -> Int:
+        for i in range(len(self.dialogues)):
+            if self.dialogues[i].graph_id == graph_id:
+                return i
+        return -1
+
+    def add_quest(mut self, var quest: QuestDef):
+        for i in range(len(self.quests)):
+            if self.quests[i].quest_id == quest.quest_id:
+                self.quests[i] = quest^
+                return
+        self.quests.append(quest^)
+
+    def find_quest(self, quest_id: String) -> Int:
+        for i in range(len(self.quests)):
+            if self.quests[i].quest_id == quest_id:
+                return i
+        return -1
 
 
 def register_gameplay_codecs(mut reg: ComponentRegistry):

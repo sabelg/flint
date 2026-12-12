@@ -18,6 +18,7 @@ from flint.input.input_map import InputMap
 from flint.text.catalog import format_locale_int
 from flint.text.rich_text import (
     SPAN_BUTTON,
+    layout_rich,
     layout_rich_shaped,
     parse_rich,
     resolve_rich_button_prompt,
@@ -314,6 +315,9 @@ def hud_subtitles(
     var pad_y = Float32(8.0) * a11y.effective_hud_scale()
     var max_text_w = max(Float32(120.0), sw - Float32(32.0) - pad_x * Float32(2.0))
 
+    var eff_layout = ctx.pad_layout if ctx.pad_layout >= 0 else (PAD_LAYOUT_SONY if ctx.pad_sony else PAD_LAYOUT_XBOX)
+    var safe_bot = ctx.safe_area.bottom if not use_vp else Float32(0.0)
+
     # Route through `layout_rich_shaped` whenever a TrueType/shaper font is active so BiDi/RTL,
     # CJK line breaking, and inline `[btn=...]` prompts render accurately in subtitles.
     if ctx.font.valid and (ctx.font.has_source or len(ctx.font.fallbacks) > 0):
@@ -321,7 +325,6 @@ def hud_subtitles(
         var has_display = ctx.display_font.valid
         if has_display:
             ctx.display_font.sync_shaper()
-        var eff_layout = ctx.pad_layout if ctx.pad_layout >= 0 else (PAD_LAYOUT_SONY if ctx.pad_sony else PAD_LAYOUT_XBOX)
         var max_w = Float32(120.0)
         var total_h = Float32(0.0)
         var entry_heights = List[Float32]()
@@ -342,7 +345,7 @@ def hud_subtitles(
         var box_w = min(sw - Float32(32.0), max_w + pad_x * Float32(2.0))
         var box_h = max(line_h, total_h) + pad_y * Float32(2.0)
         var bx = ox + (sw - box_w) * Float32(0.5)
-        var by = oy + sh - box_h - Float32(44.0) * a11y.effective_hud_scale()
+        var by = oy + sh - safe_bot - box_h - Float32(44.0) * a11y.effective_hud_scale()
         ctx.draw_list.add_glass_lens(
             bx, by, box_w, box_h, a11y.panel_bg(), a11y.panel_border(),
             Float32(8.0), Float32(1.45), Float32(0.02), Float32(8.0), Float32(0.0),
@@ -370,6 +373,54 @@ def hud_subtitles(
             cy += entry_heights[i]
         return len(ctx.draw_list.prims) - start_prims
 
+    # Pre-baked SdfFont / headless fallback: still route through `parse_rich` so inline `[btn=...]`
+    # prompts and `[color=#...]` spans work identically without leaking raw markup tokens.
+    var has_display_fb = ctx.display_font.valid
+    if ctx.font.valid:
+        var max_w_pb = Float32(120.0)
+        var total_h_pb = Float32(0.0)
+        var entry_heights_pb = List[Float32]()
+        var markups_pb = List[String]()
+        for i in range(len(queue.entries)):
+            ref e = queue.entries[i]
+            var markup = (e.speaker + ": " + e.text) if e.speaker.byte_length() > 0 else e.text
+            markups_pb.append(markup)
+            var spans = parse_rich(markup, ctx.action_prompts, ctx.action_glyphs)
+            var rl = layout_rich(spans, ctx.font, ctx.display_font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout) if has_display_fb else layout_rich(spans, ctx.font, ctx.font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout)
+            if rl.width > max_w_pb:
+                max_w_pb = rl.width
+            var eh = max(line_h, rl.height)
+            entry_heights_pb.append(eh)
+            total_h_pb += eh
+        var box_w_pb = min(sw - Float32(32.0), max_w_pb + pad_x * Float32(2.0))
+        var box_h_pb = max(line_h, total_h_pb) + pad_y * Float32(2.0)
+        var bx_pb = ox + (sw - box_w_pb) * Float32(0.5)
+        var by_pb = oy + sh - safe_bot - box_h_pb - Float32(44.0) * a11y.effective_hud_scale()
+        ctx.draw_list.add_glass_lens(
+            bx_pb, by_pb, box_w_pb, box_h_pb, a11y.panel_bg(), a11y.panel_border(),
+            Float32(8.0), Float32(1.45), Float32(0.02), Float32(8.0), Float32(0.0),
+        )
+        var cy_pb = by_pb + pad_y
+        for i in range(len(markups_pb)):
+            var spans = parse_rich(markups_pb[i], ctx.action_prompts, ctx.action_glyphs)
+            var rl = layout_rich(spans, ctx.font, ctx.display_font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout) if has_display_fb else layout_rich(spans, ctx.font, ctx.font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout)
+            for ri in range(len(rl.runs)):
+                ref run = rl.runs[ri]
+                var rx = bx_pb + pad_x + run.x
+                var ry = cy_pb + run.baseline - run.px * Float32(0.82)
+                if run.kind == SPAN_BUTTON:
+                    ctx._draw_prompt(run.action, run.button_label, rx, ry, run.width, run.px, run.button_shape, run.button_id, run.button_color)
+                else:
+                    var col = a11y.text_primary()
+                    if run.color >= 0:
+                        col = rgba8((run.color >> 16) & 0xFF, (run.color >> 8) & 0xFF, run.color & 0xFF, 255)
+                    elif ri == 0 and queue.entries[i].speaker.byte_length() > 0:
+                        col = queue.entries[i].speaker_color_rgba
+                    ctx._draw_text(run.text, rx, ry, run.px, col)
+            cy_pb += entry_heights_pb[i]
+        return len(ctx.draw_list.prims) - start_prims
+
+    # Fontless fallback (e.g. headless unit tests with no SdfFont loaded): parse_rich strips markup cleanly
     var wrapped_lines = List[String]()
     var wrapped_speakers = List[String]()
     var wrapped_colors = List[UInt32]()
@@ -379,7 +430,14 @@ def hud_subtitles(
         var sp_tag = (e.speaker + ": ") if e.speaker.byte_length() > 0 else String("")
         var sp_w = ctx._measure_text(sp_tag, font_px) if sp_tag.byte_length() > 0 else Float32(0.0)
         var first_w = max(Float32(64.0), max_text_w - sp_w)
-        var lines = _wrap_subtitle_words(ctx, e.text, font_px, first_w)
+        var spans = parse_rich(e.text, ctx.action_prompts, ctx.action_glyphs)
+        var plain = String("")
+        for si in range(len(spans)):
+            if spans[si].kind == SPAN_BUTTON:
+                plain += "[" + spans[si].text + "]"
+            else:
+                plain += spans[si].text
+        var lines = _wrap_subtitle_words(ctx, plain, font_px, first_w)
         for li in range(len(lines)):
             var sp_this = sp_tag if li == 0 else String("")
             var line_w = (sp_w if li == 0 else Float32(0.0)) + ctx._measure_text(lines[li], font_px)
@@ -392,7 +450,7 @@ def hud_subtitles(
     var box_w = min(sw - Float32(32.0), max_w + pad_x * Float32(2.0))
     var box_h = Float32(max(1, len(wrapped_lines))) * line_h + pad_y * Float32(2.0)
     var bx = ox + (sw - box_w) * Float32(0.5)
-    var by = oy + sh - box_h - Float32(44.0) * a11y.effective_hud_scale()
+    var by = oy + sh - safe_bot - box_h - Float32(44.0) * a11y.effective_hud_scale()
 
     ctx.draw_list.add_glass_lens(
         bx,

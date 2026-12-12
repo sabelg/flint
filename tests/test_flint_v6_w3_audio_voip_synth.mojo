@@ -95,12 +95,14 @@ from flint.audio.plugin import (
     FoleyMaterialComponent,
 )
 from flint.audio.server import (
+    ACMD_REGISTER_FOLEY_ASSET,
     AudioCmd,
     AudioServer,
     BUS_AMBIENCE,
     BUS_MASTER,
     BUS_MUSIC,
     BUS_SFX,
+    CMD_ADD_PCM_STREAM,
     CyclesStemNode,
     DspEffectSlot,
     MixGraph,
@@ -120,11 +122,18 @@ from flint.audio.vorbis import VorbisStreamCursor
 from flint.audio.wasm_worklet import (
     WASM_BUS_MUSIC,
     WASM_BUS_SFX,
+    WASM_TELEM_FLOATS,
     WasmAudioEngine,
     flint_audio_foley_hit,
+    flint_audio_get_rt60,
+    flint_audio_get_telemetry,
+    flint_audio_init,
     flint_audio_load_foley_params,
+    flint_audio_render_128,
 )
+from flint.assets.json import parse_json
 from flint.core.math import Quat, Vec3
+from flint.core.serial import BlobReader, BlobWriter
 from flint.cycles.pattern import Event, Frac, P_CUTOFF, PatternQueryArena, mini
 from flint.cycles.script import run_program
 from flint.cycles.synth import CyclesEngine, SynthDef
@@ -133,6 +142,7 @@ from flint.ml.diff_audio import (
     fit_modal_audio_cpu,
     synthesize_modal_ddsp_waveform,
 )
+from flint.ml.magenta_rt import MagentaRtMusicPlugin, MagentaRtMusicResource
 from flint.net.crypto import AeadKey
 from flint.net.hub import NetHub
 from flint.net.plugin import (
@@ -164,6 +174,7 @@ from flint.net.voip import (
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.procedural.botany import BotanySpeciesProfile
 from flint.procedural.brep import brep_box, brep_to_mesh
+from flint.procedural.brep_assembly import BRepAssembly
 from flint.procedural.foliage import (
     EcologyBatchRenderer,
     SpeciesAssetCache,
@@ -179,11 +190,17 @@ from flint.procedural.isosurface import (
     voxelize_mesh_to_sparse_sdf,
     voxelize_subd_to_sparse_sdf,
 )
-from flint.procedural.model_assembly import ModelPartCache, evaluate_assembly_cached
+from flint.procedural.model_assembly import ModelPartCache, evaluate_assembly_cached, evaluate_model_assembly
+from flint.procedural.model_edit import read_model_declaration
 from flint.procedural.part_mating import (
+    MatingContract,
     ParamSocket,
+    check_part_mating,
     solve_se3_socket_alignment,
 )
+from flint.procedural.scalar_expr import eval_scalar_expr
+from flint.procedural.step_export import StepExportConfig, export_brep_assembly_tree_step
+from flint.procedural.step_import import import_brep_step
 from flint.procedural.subd import SubdCage
 from flint.procedural.terrain_graph import (
     PagedTerrainAtlas,
@@ -191,6 +208,7 @@ from flint.procedural.terrain_graph import (
     SPLINE_KIND_ROAD,
     SplineNetworkGraph,
     TerrainSpline,
+    apply_fluvial_erosion_inplace,
 )
 from flint.procedural.world_recipe import WorldRecipeGraph
 from flint.platform.audio import load_wav
@@ -1405,8 +1423,130 @@ def test_round4_v8_audio_opus_cycles_cutover() raises:
     print("  [PASS] Round 4 v8 Cutover: Lock-free FOA/Foley, 3-band TL/ER, Cycles K_SIGNAL/SynthDef, RFC 6716 Range/CWRS/FFT-MDCT/OggOpus/.flpk CRC-64 & Persistent VOIP")
 
 
+def test_round5_v9f_audio_wasm_cad_terrain_cutover() raises:
+    # 1. Opcode-40 collision fixed, per-voice PCM tap, MixSnapshot FX slew & BiomeAudioComponent v2
+    assert_true(ACMD_REGISTER_FOLEY_ASSET != CMD_ADD_PCM_STREAM)
+
+    var bio = BiomeAudioComponent(
+        weather=BiomeWeatherState(),
+        radius_m=Float32(140.0),
+        weight=Float32(0.75),
+    )
+    var bw = BlobWriter()
+    bio.write_bin(bw)
+    var br = BlobReader(bw.data.copy())
+    var bio_rt = BiomeAudioComponent.read_bin(br, BiomeAudioComponent.SCHEMA_VERSION)
+    assert_equal(BiomeAudioComponent.SCHEMA_VERSION, 2)
+    assert_true(abs(bio_rt.radius_m - Float32(140.0)) < Float32(1.0e-3))
+    assert_true(abs(bio_rt.weight - Float32(0.75)) < Float32(1.0e-3))
+
+    var snap = MixSnapshot("v9_slew", transition_sec=Float32(0.25))
+    snap.set_bus_fx_target(BUS_SFX, 0, Float32(600.0), Float32(0.5), Float32(0.0))
+    assert_equal(len(snap.fx_targets), 1)
+
+    var sec = MusicSection("boss_theme", bpm=Float32(128.0), length_beats=16)
+    sec.pre_entry_beats = 2
+    sec.post_exit_beats = 4
+    assert_equal(sec.pre_entry_beats, 2)
+    assert_equal(sec.post_exit_beats, 4)
+
+    var srv = AudioServer(sample_rate=48000)
+    var pcm = _make_sine_pcm16(Float32(440.0), 4800, 48000, Float32(0.5))
+    var cid = srv.register_pcm16_asset(pcm, 1, 48000)
+    var vh = srv.play_2d(cid, Float32(0.8), Float32(1.0), Float32(0.0), BUS_SFX, False)
+    assert_true(srv.enable_voice_pcm_tap(vh))
+    var scratch = List[Float32](length=512, fill=Float32(0.0))
+    srv.render_offline_quantum(scratch, 256)
+    var tapped = List[Float32]()
+    var n_tap = srv.tap_voice_pcm(vh, tapped, 256)
+    assert_true(n_tap > 0)
+    srv.stop_all()
+
+    # MagentaRtMusicPlugin registration into EngineApp
+    var m_app = EngineApp(AppConfig(title="v9f_magenta", headless=True))
+    m_app.add_plugin(AudioPlugin(headless=True))
+    m_app.add_plugin(MagentaRtMusicPlugin(bus_id=BUS_MUSIC))
+    assert_true(m_app.resources.has[MagentaRtMusicResource]())
+
+    # 2. WASM 32-float telemetry (8-band Goertzel + 6-bus peaks + centroid + dBTP + RT60)
+    assert_equal(WASM_TELEM_FLOATS, 32)
+    var weng = WasmAudioEngine()
+    var wptr = Int(Pointer(to=weng))
+    assert_equal(flint_audio_init(wptr, Float32(48000.0)), Int32(0))
+    _ = flint_audio_foley_hit(wptr, Int32(0), Float32(0.9), Float32(1.0), Float32(0.0))
+    var wl = List[Float32](length=128, fill=Float32(0.0))
+    var wr = List[Float32](length=128, fill=Float32(0.0))
+    _ = flint_audio_render_128(wptr, Int(wl.unsafe_ptr()), Int(wr.unsafe_ptr()))
+    assert_true(isfinite(wl[0]) and isfinite(wr[0]))
+    var telem = List[Float32](length=WASM_TELEM_FLOATS, fill=Float32(0.0))
+    assert_equal(flint_audio_get_telemetry(wptr, Int(telem.unsafe_ptr()), Int32(WASM_TELEM_FLOATS)), Int32(WASM_TELEM_FLOATS))
+    for i in range(WASM_TELEM_FLOATS):
+        assert_true(isfinite(telem[i]))
+    assert_true(flint_audio_get_rt60(wptr) > Float32(0.0))
+    _ = weng.sample_rate
+
+    # 3. Shared scalar_expr + parented mate chain + check_assembly_mating in report + model_edit param/socket/mate
+    assert_true(abs(eval_scalar_expr("2.0 * (3.0 + 4.5)") - Float32(15.0)) < Float32(1.0e-4))
+    var asm_src = (
+        "assembly 1\n"
+        "param gap = 0.0\n"
+        "material m 0.7 0.7 0.7 0.1 0.4\n"
+        "part blk material m resolution 12\n"
+        "  box 1.0 1.0 1.0 at 0 0 0\n"
+        "end\n"
+        "socket blk top 0 0.5 0 0 1 0 1 0 0\n"
+        "socket blk bot 0 -0.5 0 0 -1 0 1 0 0\n"
+        "place root blk at 2.0 0.0 0.0\n"
+        "place child_a blk parent root at 0.0 1.0 0.0\n"
+        "place child_b blk parent root at 0.0 5.0 0.0\n"
+        "mate child_a top child_b bot flush gap\n"
+    )
+    var evaluated = evaluate_model_assembly(asm_src, resolution=12)
+    assert_true(evaluated.report.find('"mating":') >= 0)
+    # child_b must sit directly atop child_a at world x=2.0, y=2.0 (not local y=2.0!)
+    var xfs = evaluated.model.global_transforms()
+    var wb = xfs[2].transform_point(Vec3(0.0, 0.0, 0.0))
+    assert_true(abs(wb.x - Float32(2.0)) < Float32(0.05))
+    assert_true(abs(wb.y - Float32(2.0)) < Float32(0.05))
+    var pdecl = read_model_declaration(asm_src, "param", "gap", 0)
+    var jb = List[UInt8]()
+    for b in "0.02".as_bytes():
+        jb.append(b)
+    var j_doc = parse_json(jb)
+    var edited_param = pdecl.edit("value", j_doc, j_doc.root)
+    assert_true(edited_param.find("0.02") >= 0)
+
+    # 4. STEP assembly export -> import round-trip with NO double-transform
+    var basm = BRepAssembly("step_rt")
+    var sid = basm.add_solid(brep_box(Float32(2.0), Float32(2.0), Float32(2.0)))
+    _ = basm.place_instance("shifted_box", sid, Vec3(10.0, 3.0, -4.0))
+    var step_txt = export_brep_assembly_tree_step(basm, "step_rt", StepExportConfig())
+    var step_in = import_brep_step(step_txt, z_up_input=True)
+    assert_true(step_in.ok and len(step_in.solids) == 1)
+    # Center of shifted 2x2x2 box must be at (10, 3, -4) — NOT (20, 6, -8)!
+    var cx = Float64(0.0); var cy = Float64(0.0); var cz = Float64(0.0)
+    var nv = len(step_in.solids[0].vertices_f64)
+    for vi in range(nv):
+        cx += step_in.solids[0].vertices_f64[vi].x
+        cy += step_in.solids[0].vertices_f64[vi].y
+        cz += step_in.solids[0].vertices_f64[vi].z
+    cx /= Float64(nv); cy /= Float64(nv); cz /= Float64(nv)
+    assert_true(abs(cx - 10.0) < 0.05 and abs(cy - 3.0) < 0.05 and abs(cz + 4.0) < 0.05)
+
+    # 5. Terrain fluvial erosion preserves Phase 1 cross-tile flow_accumulation
+    var th = List[Float32](length=25, fill=Float32(10.0))
+    var tf = List[Float32](length=25, fill=Float32(500.0))
+    var thard = List[Float32](length=25, fill=Float32(0.2))
+    for gz in range(5):
+        for gx in range(5):
+            th[gz * 5 + gx] = Float32(10.0) + Float32(gx + gz)
+    _ = apply_fluvial_erosion_inplace(th, tf, 5, 5, Float32(2.0), thard, iters=2)
+    assert_true(tf[12] >= Float32(500.0))
+    print("  [PASS] Round 5 v9-F Cutover: Opcode-40, VoiceTap, BiomeAudio v2, MagentaRT, 32-float WASM, scalar_expr/mate/edit, STEP RT & Terrain Flow")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8 Cutover verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9 Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
@@ -1414,4 +1554,5 @@ def main() raises:
     test_round2_audio_cycles_voip_regressions()
     test_round3_v7_audio_opus_and_worlds_cutovers()
     test_round4_v8_audio_opus_cycles_cutover()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2 + ROUND 3 + ROUND 4 v8 CUTOVERS PASSED!")
+    test_round5_v9f_audio_wasm_cad_terrain_cutover()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2 + ROUND 3 + ROUND 4 + ROUND 5 v9-F CUTOVERS PASSED!")

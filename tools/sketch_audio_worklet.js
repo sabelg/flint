@@ -105,7 +105,7 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
     this.ring = new Array(256);
     this.ringHead = 0;
     this.ringTail = 0;
-    // 32-float reactive telemetry buffer aligned with native AudioServer.reactive_telemetry()
+    // 32-float Pure-Mojo reactive telemetry buffer aligned with native AudioServer.reactive_telemetry()
     this.telemFloats = 32;
     this.telemOut = new Float32Array(32);
     this.busGains = new Float32Array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
@@ -115,13 +115,6 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
     this.activeRt60Sec = 0.18;
     this.integratedEnergySum = 0.0;
     this.integratedBlocks = 0;
-    // 8 log-spaced band center frequencies (Hz) for Hann-windowed Goertzel spectrum parity
-    this.bandFreqs = new Float32Array([60, 125, 250, 500, 1000, 2000, 4000, 8000]);
-    this.hannWin = new Float32Array(128);
-    this.monoScratch = new Float32Array(128);
-    for (let i = 0; i < 128; i++) {
-      this.hannWin[i] = 0.5 * (1.0 - Math.cos((2.0 * Math.PI * i) / 127.0));
-    }
 
     this.port.onmessage = (ev) => {
       const msg = ev.data;
@@ -394,79 +387,25 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
     }
   }
 
-  _analyzeQuantumTelemetry(viewL, viewR, wasmFilled) {
-    const sr = typeof sampleRate === "number" && sampleRate > 0 ? sampleRate : 48000;
-    let peak4x = 0.0;
-    let sumSq = 0.0;
-    for (let i = 0; i < 128; i++) {
-      const l = viewL[i];
-      const r = viewR ? viewR[i] : l;
-      const mono = 0.5 * (l + r);
-      this.monoScratch[i] = mono * this.hannWin[i];
-      sumSq += 0.5 * (l * l + r * r);
-      const a = Math.max(Math.abs(l), Math.abs(r));
-      if (a > peak4x) peak4x = a;
-      if (i > 0) {
-        // 4x linear/midpoint inter-sample peak estimate for BS.1770 true-peak dBTP
-        const ml = 0.5 * (viewL[i - 1] + l);
-        const mr = viewR ? 0.5 * (viewR[i - 1] + r) : ml;
-        const ma = Math.max(Math.abs(ml), Math.abs(mr));
-        if (ma > peak4x) peak4x = ma;
-      }
-    }
-    const rmsBlock = Math.sqrt(sumSq / 128.0);
-    if (rmsBlock > 1e-5) {
-      this.integratedEnergySum += sumSq / 128.0;
+  _updateTelemetryMeters() {
+    // Pure-Mojo WASM computes all 32 floats (0..15 base, 16..23 8-band Goertzel, 24..29 6-bus peaks,
+    // 30 spectral centroid Hz, 31 4x true-peak dBTP) directly inside flint_audio_get_telemetry.
+    const rms = this.telemOut[10];
+    if (rms > 1e-5) {
+      this.integratedEnergySum += rms * rms;
       this.integratedBlocks += 1;
     }
-
-    // Fill indices [16..23]: 8-band Hann-windowed Goertzel spectrum when WASM returns < 24 floats
-    let centroidNum = 0.0;
-    let centroidDen = 0.0;
-    for (let bi = 0; bi < 8; bi++) {
-      const freq = this.bandFreqs[bi];
-      let energy = wasmFilled > 16 + bi ? this.telemOut[16 + bi] : 0.0;
-      if (wasmFilled <= 16 + bi) {
-        const omega = (2.0 * Math.PI * freq) / sr;
-        const coeff = 2.0 * Math.cos(omega);
-        let s0 = 0.0, s1 = 0.0, s2 = 0.0;
-        for (let i = 0; i < 128; i++) {
-          s0 = this.monoScratch[i] + coeff * s1 - s2;
-          s2 = s1;
-          s1 = s0;
-        }
-        const power = Math.max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2);
-        energy = Math.min(1.0, Math.sqrt(power) * (2.0 / 128.0));
-        this.telemOut[16 + bi] = energy;
-      }
-      centroidNum += freq * energy;
-      centroidDen += energy;
-    }
-
-    // Fill indices [24..29]: 6-bus peak metering (Master, SFX, Music, Voice, Ambient, UI)
-    const busWeights = [
-      Math.max(peak4x, this.telemOut[11]),
-      Math.max(this.telemOut[4], this.telemOut[5], this.telemOut[11] * 0.6),
-      Math.max(this.telemOut[7], this.telemOut[8], this.telemOut[10]),
-      Math.max(this.telemOut[19], this.telemOut[20]),
-      Math.max(this.telemOut[16], this.telemOut[23]),
-      Math.max(this.telemOut[6], this.telemOut[22]),
-    ];
     for (let b = 0; b < 6; b++) {
-      const effGain = this.busMuted[b] ? 0.0 : this.busGains[b];
-      const pk = wasmFilled > 24 + b ? this.telemOut[24 + b] : Math.min(1.0, busWeights[b] * effGain);
-      this.telemOut[24 + b] = pk;
+      const pk = this.telemOut[24 + b];
       this.busPeaks[b] = pk;
-      const rmsBus = Math.max(1e-5, pk * 0.70710678);
+      const rmsBus = pk * 0.70710678;
       this.busRmsDb[b] = rmsBus > 1e-5 ? Math.max(-100.0, 20.0 * Math.log10(rmsBus)) : -100.0;
     }
-
-    // Index 30: spectral_centroid_hz; Index 31: true_peak_dbtp
-    if (wasmFilled <= 30) {
-      this.telemOut[30] = centroidDen > 1e-6 ? (centroidNum / centroidDen) : 0.0;
-    }
-    if (wasmFilled <= 31) {
-      this.telemOut[31] = peak4x > 1e-5 ? Math.max(-100.0, 20.0 * Math.log10(peak4x)) : -100.0;
+    if (typeof this.wasm.flint_audio_get_rt60 === "function") {
+      const rt = this.wasm.flint_audio_get_rt60(this.enginePtr);
+      if (Number.isFinite(rt) && rt > 0.0) {
+        this.activeRt60Sec = rt;
+      }
     }
   }
 
@@ -484,12 +423,10 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
     }
 
     const rendered = this.wasm.flint_audio_render_128(this.enginePtr, this.outLPtr, this.outRPtr);
-    let viewL = null;
-    let viewR = null;
     if (rendered === 128) {
       const buf = this.mem.buffer;
-      viewL = new Float32Array(buf, this.outLPtr, 128);
-      viewR = new Float32Array(buf, this.outRPtr, 128);
+      const viewL = new Float32Array(buf, this.outLPtr, 128);
+      const viewR = new Float32Array(buf, this.outRPtr, 128);
       chL.set(viewL);
       if (chR) chR.set(viewR);
     } else {
@@ -507,9 +444,7 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
         const filled = Math.min(this.telemFloats, n);
         const view = new Float32Array(this.mem.buffer, this.telemPtr, filled);
         this.telemOut.set(view);
-        if (viewL) {
-          this._analyzeQuantumTelemetry(viewL, viewR, filled);
-        }
+        this._updateTelemetryMeters();
         const intLufs = this.integratedBlocks > 0
           ? Math.max(-100.0, -0.691 + 10.0 * Math.log10(Math.max(1e-10, this.integratedEnergySum / this.integratedBlocks)))
           : -100.0;

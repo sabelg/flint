@@ -1,10 +1,11 @@
 """Scoped, source-preserving edits to declarations in an evaluated model recipe."""
 
+from std.collections import Dict
 from flint.assets.json import JsonDocument
 from flint.assets.json_write import json_quote
 from flint.procedural.model_assembly import _name, _tokens, is_model_assembly
 from flint.procedural.model_profile import _integer
-from flint.procedural.model_recipe import _number
+from flint.procedural.scalar_expr import _number, eval_scalar_expr
 
 
 def _matches(kind: String, op: String) -> Bool:
@@ -12,7 +13,23 @@ def _matches(kind: String, op: String) -> Bool:
         return op == "place"
     if kind == "pattern":
         return op == "linear" or op == "radial"
-    return (kind == "part" and op == "part") or (kind == "material" and op == "material")
+    return (
+        (kind == "part" and op == "part")
+        or (kind == "material" and op == "material")
+        or (kind == "param" and op == "param")
+        or (kind == "socket" and op == "socket")
+        or (kind == "mate" and op == "mate")
+    )
+
+
+def _validate_decl_key(kind: String, key: String) raises:
+    if kind == "socket" or kind == "mate":
+        var dot = key.find(".")
+        if dot > 0 and dot + 1 < key.byte_length():
+            _ = _name(String(key[byte=0:dot]))
+            _ = _name(String(key[byte=dot + 1:key.byte_length()]))
+            return
+    _ = _name(key)
 
 
 @fieldwise_init
@@ -62,6 +79,27 @@ struct ModelDeclaration(Movable):
         var numeric = True
         var integer = False
         var scan = 0
+        # Direct `param` declaration edit: `param NAME = EXPR [# comment]`
+        if op == "param" and (field == "value" or field == "expression"):
+            if value < 0:
+                raise Error("expected a value matching field " + field)
+            var expr_str: String
+            if doc.nodes[value].kind == 2:
+                expr_str = String(_number(String(doc.nodes[value].number)))
+            elif doc.nodes[value].kind == 3:
+                expr_str = String(doc.text(value).strip())
+                if expr_str.byte_length() == 0:
+                    raise Error("empty param expression")
+            else:
+                raise Error("expected a numeric or expression string value for param " + field)
+            var eq = self.line.find("=")
+            if eq < 0:
+                raise Error("malformed param declaration")
+            var comment = self.line.find("#")
+            var tail = String(self.line[byte=comment:self.line.byte_length()]) if (comment >= 0 and comment > eq) else String("")
+            var sp = " " if tail.byte_length() > 0 else ""
+            return String(self.line[byte=0:eq + 1]) + " " + expr_str + sp + tail
+
         if (op == "place" or op == "linear" or op == "radial") and (field == "position_m" or field == "rotation_deg"):
             width = 3
             keyword = "at" if field == "position_m" else "rotate"
@@ -83,6 +121,13 @@ struct ModelDeclaration(Movable):
         elif op == "material" and (field == "color_linear" or field == "metallic" or field == "roughness"):
             first = 2 if field == "color_linear" else (5 if field == "metallic" else 6)
             width = 3 if field == "color_linear" else 1
+        elif op == "socket" and (field == "origin_m" or field == "normal" or field == "tangent"):
+            first = 3 if field == "origin_m" else (6 if field == "normal" else 9)
+            width = 3
+        elif op == "mate" and (field == "mode" or field == "offset_m"):
+            first = 5 if field == "mode" else 6
+            width = 1
+            numeric = field == "offset_m" and value >= 0 and doc.nodes[value].kind == 2
         else:
             raise Error("unsupported field for " + op + ": " + field)
         if keyword:
@@ -97,7 +142,11 @@ struct ModelDeclaration(Movable):
         for i in range(width):
             var node = doc.at(value, i) if width > 1 else value
             if not numeric:
-                values.append(_name(doc.text(node)))
+                var txt = _name(doc.text(node))
+                if op == "mate" and field == "mode":
+                    if txt != "flush" and txt != "clearance" and txt != "socket":
+                        raise Error("mate mode must be flush, clearance, or socket")
+                values.append(txt)
             elif doc.nodes[node].kind != 2:
                 raise Error("expected a numeric value for " + field)
             elif integer:
@@ -119,6 +168,10 @@ struct ModelDeclaration(Movable):
             ends.append(pos)
         if first < 0:
             return String(self.line[byte=0:pos]) + " " + keyword + " " + " ".join(values) + String(self.line[byte=pos:])
+        if op == "socket" and field == "tangent" and len(ends) == 9:
+            return String(self.line[byte=0:pos]) + " " + " ".join(values) + String(self.line[byte=pos:])
+        if op == "mate" and field == "offset_m" and len(ends) == 6:
+            return String(self.line[byte=0:pos]) + " " + " ".join(values) + String(self.line[byte=pos:])
         if first + width > len(ends):
             raise Error("malformed declaration")
         var old_end = ends[first + width - 1]
@@ -128,7 +181,7 @@ struct ModelDeclaration(Movable):
 def read_model_declaration(source: String, kind: String, key: String, offset: Int, read_member: Bool = False) raises -> ModelDeclaration:
     if not is_model_assembly(source):
         raise Error("named declarations require an assembly recipe")
-    _ = _name(key)
+    _validate_decl_key(kind, key)
     var pos = 0
     var start = -1
     var member = -1
@@ -140,6 +193,9 @@ def read_model_declaration(source: String, kind: String, key: String, offset: In
     var body = List[String]()
     var body_end = -1
     var in_part = False
+    var params = Dict[String, Float32]()
+    var has_param_val = False
+    var param_val = Float32(0.0)
     for piece in source.split("\n"):
         var raw = String(piece)
         var w = _tokens(raw)
@@ -156,6 +212,18 @@ def read_model_declaration(source: String, kind: String, key: String, offset: In
             continue
         if len(w) < 2:
             continue
+        if w[0] == "param" and len(w) >= 4 and w[2] == "=":
+            var eq = raw.find("=")
+            var cmt = raw.find("#")
+            var end_e = cmt if (cmt >= 0 and cmt > eq) else raw.byte_length()
+            try:
+                var pv = eval_scalar_expr(String(raw[byte=eq + 1:end_e]), params)
+                params[w[1]] = pv
+                if kind == "param" and w[1] == key:
+                    has_param_val = True
+                    param_val = pv
+            except:
+                pass
         if read_member and kind == "placement" and (w[0] == "linear" or w[0] == "radial") and len(w) >= 4:
             var prefix = w[1] + "_"
             if key.startswith(prefix):
@@ -169,7 +237,15 @@ def read_model_declaration(source: String, kind: String, key: String, offset: In
                         words = w.copy()
                 except:
                     pass
-        if _matches(kind, w[0]) and w[1] == key:
+        var matched = False
+        if _matches(kind, w[0]):
+            if kind == "socket" and len(w) >= 3:
+                matched = (w[1] + "." + w[2]) == key or w[2] == key
+            elif kind == "mate" and len(w) >= 5:
+                matched = (w[1] + "." + w[3]) == key or w[3] == key
+            else:
+                matched = w[1] == key
+        if matched:
             start = here
             line = raw
             words = w.copy()
@@ -190,8 +266,20 @@ def read_model_declaration(source: String, kind: String, key: String, offset: In
                 if w[i] == "material" and i + 1 < len(w) and w[i + 1] == key:
                     linked = True
                 i += 4 if w[i] == "pivot" else (3 if w[i].startswith("uv_") else 2)
+        elif w[0] == "socket" and kind == "part" and len(w) >= 3:
+            linked = w[1] == key
+        elif w[0] == "mate" and len(w) >= 6:
+            if kind == "placement":
+                linked = w[1] == key or w[3] == key
+            elif kind == "param" and len(w) == 7:
+                linked = w[6] == key
+        if kind == "param" and not matched and (w[0] == "param" or w[0] == "socket" or w[0] == "place" or w[0] == "linear" or w[0] == "radial"):
+            for ti in range(2, len(w)):
+                if w[ti] == key:
+                    linked = True
+                    break
         if linked:
-            if kind == "part":
+            if kind == "part" and (w[0] == "place" or w[0] == "linear" or w[0] == "radial"):
                 if w[0] != "place" and len(w) < 4:
                     raise Error("malformed pattern count")
                 placed_instances += 1 if w[0] == "place" else _integer(w[3], 1, 2048)
@@ -201,6 +289,8 @@ def read_model_declaration(source: String, kind: String, key: String, offset: In
     if start < 0:
         raise Error("unknown " + kind + " declaration: " + key)
     var evidence = ',"declaration":' + json_quote(line) + ',"dependent_declarations":[' + ",".join(uses) + '],"dependent_count":' + String(count)
+    if has_param_val:
+        evidence += ',"evaluated_value":' + String(param_val)
     if member >= 0:
         evidence += ',"pattern":' + json_quote(words[1]) + ',"member_index":' + String(member)
     if kind == "pattern":

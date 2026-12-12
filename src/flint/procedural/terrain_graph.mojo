@@ -14,7 +14,7 @@ Pure-Mojo 1.2 non-destructive terrain synthesis, erosion, and spline carving:
     1:1 `HeightfieldCollider` + `NativeMesh`.
 """
 from std.collections import List
-from std.math import abs, ceil, exp, floor, isfinite, max, min, sqrt
+from std.math import abs, ceil, exp, floor, isfinite, max, min, pow, sqrt
 from flint.core.math import Vec2, Vec3
 from flint.core.detmath import det_cos, det_sin
 from flint.core.rng import DetRng
@@ -24,10 +24,7 @@ from flint.procedural.loft_bevel import sweep_profile_rmf_banked
 from flint.procedural.biome_scatter import BiomeExclusionZone
 from flint.procedural.shapes import merge
 from flint.procedural.geology import StrataColumn
-from flint.procedural.fluvial_erosion import (
-    _priority_flood_receivers_rect,
-    apply_fluvial_erosion_inplace,
-)
+from flint.procedural.fluvial_erosion import _priority_flood_receivers_rect
 from flint.physics.shapes_v5 import HeightfieldCollider
 
 comptime SPLINE_KIND_ROAD: Int = 0
@@ -37,6 +34,95 @@ comptime PAGED_TILE_CORE_DEFAULT: Int = 128
 comptime PAGED_TILE_HALO_DEFAULT: Int = 2
 
 comptime _DEG_TO_RAD: Float32 = 0.01745329252
+
+
+def apply_fluvial_erosion_inplace(
+    mut heights: List[Float32],
+    mut drainage_area: List[Float32],
+    nx: Int,
+    nz: Int,
+    cell_size_m: Float32,
+    hardness: List[Float32],
+    iters: Int = 4,
+    dt: Float32 = Float32(0.5),
+    uplift_rate: Float32 = Float32(0.0),
+    k_erode: Float32 = Float32(1.6e-4),
+    m_area: Float32 = Float32(0.45),
+    diffusion: Float32 = Float32(0.04),
+    preserve_boundary_heights: Bool = True,
+) -> Float64:
+    """Strata-hardness-aware implicit stream-power fluvial erosion preserving incoming
+    Phase 1 cross-tile `flow_accumulation` (`drainage_area`) across tile borders."""
+    var n2 = nx * nz
+    if nx < 3 or nz < 3 or len(heights) < n2:
+        return Float64(0.0)
+    if len(drainage_area) < n2:
+        drainage_area = List[Float32](length=n2, fill=Float32(0.0))
+
+    # Preserve Phase 1 cross-tile global watershed discharge seeded before per-tile erosion
+    var phase1_flow = drainage_area.copy()
+    var local_area = List[Float32](length=n2, fill=Float32(0.0))
+    var cell_m = max(Float32(0.05), cell_size_m)
+    var cell_area = cell_m * cell_m
+    var has_hard = len(hardness) >= n2
+    var total_eroded = Float64(0.0)
+
+    for _ in range(max(1, iters)):
+        var pf = _priority_flood_receivers_rect(heights, nx, nz)
+        ref receiver = pf[0]
+        ref topo = pf[1]
+
+        for i in range(n2):
+            local_area[i] = cell_area
+        for ti in range(len(topo) - 1, -1, -1):
+            var c = topo[ti]
+            var rec = receiver[c]
+            if rec != c:
+                local_area[rec] += local_area[c]
+        for i in range(n2):
+            drainage_area[i] = max(phase1_flow[i], local_area[i])
+
+        for ti in range(len(topo)):
+            var c = topo[ti]
+            var rec = receiver[c]
+            if rec == c:
+                if not preserve_boundary_heights:
+                    heights[c] = Float32(0.0)
+                continue
+            var cx = c % nx
+            var cz = c // nx
+            var rx = rec % nx
+            var rz = rec // nx
+            var dist = cell_m * (Float32(1.4142135) if (cx != rx and cz != rz) else Float32(1.0))
+            var area_pow = pow(max(Float32(1.0), drainage_area[c]), m_area)
+            var erod_mul = Float32(1.0)
+            if has_hard:
+                erod_mul = max(Float32(0.15), Float32(1.12) - hardness[c] * Float32(0.95))
+            var coeff = dt * k_erode * erod_mul * area_pow / max(Float32(1e-3), dist)
+            var h_old = heights[c]
+            var h_new = (h_old + dt * uplift_rate + coeff * heights[rec]) / (Float32(1.0) + coeff)
+            var h_clamped = max(heights[rec], h_new)
+            if h_clamped < h_old:
+                total_eroded += Float64(h_old - h_clamped)
+            heights[c] = h_clamped
+
+        if diffusion > Float32(0.0):
+            var nxt = heights.copy()
+            for z in range(1, nz - 1):
+                for x in range(1, nx - 1):
+                    var i = z * nx + x
+                    var avg = (
+                        heights[i - 1]
+                        + heights[i + 1]
+                        + heights[i - nx]
+                        + heights[i + nx]
+                    ) * Float32(0.25)
+                    var d_mul = Float32(1.0)
+                    if has_hard:
+                        d_mul = max(Float32(0.1), Float32(1.0) - hardness[i] * Float32(0.8))
+                    nxt[i] = heights[i] + (avg - heights[i]) * min(Float32(0.5), diffusion * d_mul)
+            heights = nxt^
+    return total_eroded
 
 
 @always_inline

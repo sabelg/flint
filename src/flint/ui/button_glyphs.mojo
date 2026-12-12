@@ -6,6 +6,10 @@ d-pad cross, and stick rings) rendered via `UiDrawList.add_controller_symbol` an
 `UiContext.kbd_pill`.
 """
 from flint.input.input_map import (
+    BIND_KEY,
+    BIND_MOUSE_BUTTON,
+    BIND_MOUSE_DELTA_2D,
+    BIND_MOUSE_WHEEL_1D,
     BIND_PAD_AXIS_1D,
     BIND_PAD_BUTTON,
     BIND_PAD_STICK_2D,
@@ -43,10 +47,39 @@ from flint.platform.input import (
 # Nintendo Switch active-device constant (compatible with `InputMap.active_device`)
 comptime INPUT_DEV_SWITCH: Int = 3
 
+# Controller USB vendor IDs (Xbox / Sony DualSense / Nintendo Switch Pro & Joy-Con)
+comptime VENDOR_ID_SONY: UInt16 = 0x054C
+comptime VENDOR_ID_NINTENDO: UInt16 = 0x057E
+
 # Controller glyph layout families
 comptime PAD_LAYOUT_XBOX: Int = 0
 comptime PAD_LAYOUT_SONY: Int = 1
 comptime PAD_LAYOUT_SWITCH: Int = 2
+
+
+def pad_layout_from_vendor_id(vendor_id: UInt16) -> Int:
+    """Maps a USB/Bluetooth HID vendor ID to its canonical `PAD_LAYOUT_*` family
+    (Nintendo `0x057E` -> `PAD_LAYOUT_SWITCH`, Sony `0x054C` -> `PAD_LAYOUT_SONY`)."""
+    if vendor_id == VENDOR_ID_NINTENDO:
+        return PAD_LAYOUT_SWITCH
+    if vendor_id == VENDOR_ID_SONY:
+        return PAD_LAYOUT_SONY
+    return PAD_LAYOUT_XBOX
+
+
+def mouse_button_label(code: Int) -> String:
+    """Display label for `BIND_MOUSE_BUTTON` codes (`0=LMB, 1=RMB, 2=MMB, 3=MB4, 4=MB5`)."""
+    if code == 0:
+        return "LMB"
+    if code == 1:
+        return "RMB"
+    if code == 2:
+        return "MMB"
+    if code == 3:
+        return "MB4"
+    if code == 4:
+        return "MB5"
+    return "M" + String(code + 1)
 
 # Generic engine-standard prompt action IDs (games can also resolve arbitrary actions via `InputMap`).
 comptime ACTION_NONE: Int = -1
@@ -362,23 +395,60 @@ def _find_pad_binding_button(input_map: InputMap, action_name: String) -> Int:
     return BUTTON_NONE
 
 
+def _find_kbm_mouse_binding_label(input_map: InputMap, action_name: String) -> String:
+    """Searches active stack (top-down) then all contexts for a mouse button/wheel/delta binding."""
+    var s_idx = len(input_map.active_stack) - 1
+    while s_idx >= 0:
+        var ci = input_map._context_index(input_map.active_stack[s_idx])
+        if ci >= 0:
+            for bi in range(len(input_map.contexts[ci].bindings)):
+                ref b = input_map.contexts[ci].bindings[bi]
+                if b.action_name != action_name:
+                    continue
+                if b.source_kind == BIND_MOUSE_BUTTON:
+                    return mouse_button_label(b.code)
+                if b.source_kind == BIND_MOUSE_WHEEL_1D:
+                    return "Scroll"
+                if b.source_kind == BIND_MOUSE_DELTA_2D:
+                    return "Mouse"
+        s_idx -= 1
+    for ci in range(len(input_map.contexts)):
+        for bi in range(len(input_map.contexts[ci].bindings)):
+            ref b = input_map.contexts[ci].bindings[bi]
+            if b.action_name != action_name:
+                continue
+            if b.source_kind == BIND_MOUSE_BUTTON:
+                return mouse_button_label(b.code)
+            if b.source_kind == BIND_MOUSE_WHEEL_1D:
+                return "Scroll"
+            if b.source_kind == BIND_MOUSE_DELTA_2D:
+                return "Mouse"
+    return ""
+
+
 def resolve_button_glyph_from_input_map(
     input_map: InputMap,
     action_name: String,
     pad_layout: Int = -1,
+    vendor_id: UInt16 = 0,
 ) -> ResolvedButtonGlyph:
     """Resolves typed `ResolvedButtonGlyph(shape, button_id, label, color_rgb)` from a live `InputMap`,
     honoring Xbox (`PAD_LAYOUT_XBOX`), PlayStation (`PAD_LAYOUT_SONY`), and Nintendo Switch
-    (`PAD_LAYOUT_SWITCH` / `INPUT_DEV_SWITCH`), plus `BIND_PAD_AXIS_1D` and `BIND_PAD_STICK_2D`."""
+    (`PAD_LAYOUT_SWITCH` / `INPUT_DEV_SWITCH` / VID `0x057E`), plus `BIND_MOUSE_BUTTON`,
+    `BIND_MOUSE_WHEEL_1D`, `BIND_MOUSE_DELTA_2D`, `BIND_PAD_AXIS_1D`, and `BIND_PAD_STICK_2D`."""
     var pg = input_map.prompt_glyph_for(action_name)
     if pg.device_kind == INPUT_DEV_KBM:
         var lbl = String("") if (pg.symbol_id < 0 and pg.label == "?") else pg.label
+        if lbl.byte_length() == 0:
+            lbl = _find_kbm_mouse_binding_label(input_map, action_name)
         return ResolvedButtonGlyph(
             SHAPE_KEYCAP, BUTTON_NONE, lbl, pg.color_rgba8 & UInt32(0x00FFFFFF)
         )
     var eff_layout = pad_layout
     if eff_layout < 0:
-        if pg.device_kind == INPUT_DEV_SONY or input_map.active_device == INPUT_DEV_SONY:
+        if vendor_id != UInt16(0):
+            eff_layout = pad_layout_from_vendor_id(vendor_id)
+        elif pg.device_kind == INPUT_DEV_SONY or input_map.active_device == INPUT_DEV_SONY:
             eff_layout = PAD_LAYOUT_SONY
         elif pg.device_kind == INPUT_DEV_SWITCH or input_map.active_device == INPUT_DEV_SWITCH:
             eff_layout = PAD_LAYOUT_SWITCH

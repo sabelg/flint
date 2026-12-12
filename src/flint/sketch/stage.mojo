@@ -109,6 +109,7 @@ from flint.ecs.world import (
 from flint.input.plugin import InputPlugin, InputStateResource
 from flint.physics.plugin import ClothMeshComponent, RopeChainComponent
 from flint.physics.world import PhysicsWorld
+from flint.core.transform import trs
 from flint.procedural.biome_scatter import BiomeScatterGraph, BiomeScatterResult
 from flint.procedural.botany import SPECIES_FOLIAGE_CONIFER, SPECIES_FOLIAGE_PALM
 from flint.procedural.forest_succession import PLANT_LOD_IMPOSTOR
@@ -808,7 +809,6 @@ struct StageStateResource(Resource, Movable):
     var dynamic_geometry: Dict[UInt64, Int]
     var mesh_cache: Dict[UInt64, Int]
     var cam_rig: CameraRig
-    var dummy_phys: PhysicsWorld
     var cam_target: Vec3
     var cam_near_z: Float32
     var cam_far_z: Float32
@@ -893,7 +893,6 @@ struct StageStateResource(Resource, Movable):
         self.cam_rig.look_offset = Vec3(0.0, 0.0, 0.0)
         self.cam_rig.spring_arm.target_length = Float32(8.0)
         self.cam_rig.spring_arm.current_length.value = Float32(8.0)
-        self.dummy_phys = PhysicsWorld()
         self.cam_target = Vec3(0.0, 0.5, 0.0)
         self.cam_near_z = Float32(0.1)
         self.cam_far_z = Float32(1000.0)
@@ -992,6 +991,7 @@ def _sync_camera_to_world_and_render(
 
 def _frame_all_state(
     mut state: StageStateResource,
+    mut phys: PhysicsWorld,
     mut world: World,
     mut rstate: RenderPluginStateResource,
     view_w: Int,
@@ -1000,7 +1000,7 @@ def _frame_all_state(
 ):
     frame_all_camera(
         state.cam_rig,
-        state.dummy_phys,
+        phys,
         state.cam_target,
         state.ortho_height,
         state.camera_explicitly_set,
@@ -1932,6 +1932,7 @@ def _update_stage_streaming(
     mut world: World,
     mut state: StageStateResource,
     mut renderer: ScalableRenderer,
+    mut phys: PhysicsWorld,
     rstate: RenderPluginStateResource,
 ):
     if len(state.tilesets) == 0 and len(state.virtual_meshes) == 0 and len(state.paged_terrains) == 0:
@@ -1986,13 +1987,14 @@ def _update_stage_streaming(
     for vi in range(len(state.virtual_meshes)):
         _update_virtual_mesh_stream(state.virtual_meshes[vi], cam_pos, fov_rad, vp_h, world, renderer)
     for pi in range(len(state.paged_terrains)):
-        _update_paged_terrain_stream(state.paged_terrains[pi], cam_pos, world, renderer, state.dummy_phys)
+        _update_paged_terrain_stream(state.paged_terrains[pi], cam_pos, world, renderer, phys)
 
 
 def _clear_stage_streaming(
     mut world: World,
     mut state: StageStateResource,
     mut renderer: ScalableRenderer,
+    mut phys: PhysicsWorld,
 ):
     for ti in range(len(state.tilesets)):
         ref ts = state.tilesets[ti]
@@ -2021,7 +2023,7 @@ def _clear_stage_streaming(
             if world.is_alive(rt.entity):
                 _ = despawn_recursive(world, rt.entity)
             if rt.has_collider and rt.phys_body_slot >= 0:
-                state.dummy_phys.remove_body(rt.phys_body_slot)
+                phys.remove_body(rt.phys_body_slot)
         pt.active_tiles.clear()
     state.paged_terrains.clear()
     state.has_streamed_once = False
@@ -2042,9 +2044,15 @@ def _sys_stage_update(
     var rstate_opt = resources.get_ptr_mut[RenderPluginStateResource]()
     if not st_opt or not rend_opt or not rstate_opt:
         return
+    if not resources.has[PhysicsWorld]():
+        resources.insert[PhysicsWorld](PhysicsWorld())
+    var phys_opt = resources.get_ptr_mut[PhysicsWorld]()
+    if not phys_opt:
+        return
     ref state = st_opt.value()[unsafe_offset=0]
     ref renderer = rend_opt.value()[unsafe_offset=0]
     ref rstate = rstate_opt.value()[unsafe_offset=0]
+    ref phys = phys_opt.value()[unsafe_offset=0]
 
     var frame_dt = Float32(1.0 / 60.0)
     var ft_opt = resources.get_ptr[FrameTime]()
@@ -2082,7 +2090,7 @@ def _sys_stage_update(
             handle_camera_navigation(
                 input,
                 state.cam_rig,
-                state.dummy_phys,
+                phys,
                 state.cam_target,
                 state.ortho_height,
                 state.camera_explicitly_set,
@@ -2121,7 +2129,7 @@ def _sys_stage_update(
             look_dist = max(Float32(0.5), (state.camera_spline_path.keyframes[0].look_at - cs.pos).length())
         set_camera_pose(
             state.cam_rig,
-            state.dummy_phys,
+            phys,
             state.cam_target,
             state.camera_explicitly_set,
             state.cam_near_z,
@@ -2137,7 +2145,7 @@ def _sys_stage_update(
         )
         rstate.editor_camera.up = cs.up
     else:
-        state.cam_rig.update(state.dummy_phys, state.cam_target, safe_dt)
+        state.cam_rig.update(phys, state.cam_target, safe_dt)
         _sync_camera_to_world_and_render(state, world, rstate)
 
     # Pump managed AudioServer (listener pose, offline deterministic quantums when headless, and u_audio[4])
@@ -2186,7 +2194,7 @@ def _sys_stage_update(
         state.frame_context = 0
         state.frame_dispatch(addr)
 
-    _update_stage_streaming(world, state, renderer, rstate)
+    _update_stage_streaming(world, state, renderer, phys, rstate)
 
     for i in range(len(state.strokes)):
         ref stroke = state.strokes[i]
@@ -2288,8 +2296,12 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         _ = self.app.world.insert[CameraComponent](
             cam_e, CameraComponent(fov_y_deg=55.0, near_z=0.1, far_z=1000.0, exposure=1.0, active=True, look_target_offset=Vec3(0.0, 0.0, 1.0))
         )
+        if not self.app.resources.has[PhysicsWorld]():
+            self.app.insert_resource[PhysicsWorld](PhysicsWorld())
         st.camera_entity = cam_e
-        st.cam_rig.update(st.dummy_phys, st.cam_target, Float32(0.0))
+        var init_phys_opt = self.app.resources.get_ptr_mut[PhysicsWorld]()
+        if init_phys_opt:
+            st.cam_rig.update(init_phys_opt.value()[unsafe_offset=0], st.cam_target, Float32(0.0))
 
         self.app.insert_resource[StageStateResource](st^)
         self.app.insert_resource[StageCaptureContextResource](StageCaptureContextResource())
@@ -3481,17 +3493,21 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         # 1. Live per-tile CDLOD streaming + AOI HeightfieldCollider sync when PagedTerrainAtlas is present
         if len(out.paged_terrain_atlas.tiles) > 0:
             var t_mat_id = self._resolve_material(terrain_mat)
+            if not self.app.resources.has[PhysicsWorld]():
+                self.app.insert_resource[PhysicsWorld](PhysicsWorld())
             var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
             var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
-            if st_opt and rend_opt:
+            var phys_opt = self.app.resources.get_ptr_mut[PhysicsWorld]()
+            if st_opt and rend_opt and phys_opt:
                 ref st = st_opt.value()[unsafe_offset=0]
                 ref ren = rend_opt.value()[unsafe_offset=0]
+                ref phys = phys_opt.value()[unsafe_offset=0]
                 var h = st.next_stream_handle
                 st.next_stream_handle += 1
                 var entry = _PagedTerrainStreamEntry(
                     h, max(0, t_mat_id), out.paged_terrain_atlas.copy(), out.terrain_streamer.copy(), Float32(3.0)
                 )
-                _update_paged_terrain_stream(entry, active_cam, self.app.world, ren, st.dummy_phys)
+                _update_paged_terrain_stream(entry, active_cam, self.app.world, ren, phys)
                 st.paged_terrains.append(entry^)
                 st.stream_dirty = True
         elif out.terrain_mesh.vertex_count() >= 3 and out.terrain_mesh.triangle_count() > 0:
@@ -3555,9 +3571,20 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
 
             for bi in range(len(out.ecology_batches.batches)):
                 ref batch = out.ecology_batches.batches[bi]
-                if batch.asset_idx < 0 or batch.asset_idx >= len(out.ecology_batches.cache.assets):
+                if batch.asset_idx < 0 or batch.asset_idx >= len(out.ecology_batches.cache.assets) or len(batch.instances) == 0:
                     continue
                 ref asset = out.ecology_batches.cache.assets[batch.asset_idx]
+                var mats_list = List[Mat4](capacity=len(batch.instances))
+                for ii in range(len(batch.instances)):
+                    var tr = batch.instances[ii]
+                    var sc = max(Float32(0.25), tr.scale)
+                    mats_list.append(
+                        trs(
+                            Vec3(tr.x, tr.y, tr.z),
+                            Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), tr.yaw_rad),
+                            Vec3(sc, sc, sc),
+                        )
+                    )
                 if batch.lod_state == PLANT_LOD_IMPOSTOR:
                     var imp_mesh = _build_octa_impostor_card_mesh(asset.impostor_radius, asset.impostor_center)
                     var imp_mat = StageMaterial.pbr(Vec3(0.34, 0.50, 0.26), roughness=Float32(0.82), metallic=Float32(0.0))
@@ -3565,47 +3592,17 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                         imp_mat.pending_albedo_px = asset.impostor_rgba.copy()
                         imp_mat.pending_albedo_w = asset.impostor_dim
                         imp_mat.pending_albedo_h = asset.impostor_dim
-                    for ii in range(len(batch.instances)):
-                        var tr = batch.instances[ii]
-                        var sc = max(Float32(0.25), tr.scale)
-                        _ = self.add(
-                            imp_mesh,
-                            imp_mat,
-                            pos=Vec3(tr.x, tr.y, tr.z),
-                            rot_deg=Vec3(Float32(0.0), tr.yaw_rad * Float32(57.2957795), Float32(0.0)),
-                            scale=Vec3(sc, sc, sc),
-                            name="eco_impostor_" + String(bi) + "_" + String(ii),
-                        )
+                    _ = self.instances(imp_mesh, imp_mat, mats_list)
                 else:
                     var leaf_mat = oak_mat.copy()
                     if asset.foliage_style == SPECIES_FOLIAGE_CONIFER:
                         leaf_mat = conifer_mat.copy()
                     elif asset.foliage_style == SPECIES_FOLIAGE_PALM:
                         leaf_mat = palm_mat.copy()
-                    for ii in range(len(batch.instances)):
-                        var tr = batch.instances[ii]
-                        var sc = max(Float32(0.25), tr.scale)
-                        var rot_v = Vec3(Float32(0.0), tr.yaw_rad * Float32(57.2957795), Float32(0.0))
-                        var sc_v = Vec3(sc, sc, sc)
-                        var p_v = Vec3(tr.x, tr.y, tr.z)
-                        if asset.trunk_mesh.triangle_count() > 0:
-                            _ = self.add(
-                                asset.trunk_mesh,
-                                bark_mat,
-                                pos=p_v,
-                                rot_deg=rot_v,
-                                scale=sc_v,
-                                name="eco_trunk_" + String(bi) + "_" + String(ii),
-                            )
-                        if asset.leaf_mesh.triangle_count() > 0:
-                            _ = self.add(
-                                asset.leaf_mesh,
-                                leaf_mat,
-                                pos=p_v,
-                                rot_deg=rot_v,
-                                scale=sc_v,
-                                name="eco_leaf_" + String(bi) + "_" + String(ii),
-                            )
+                    if asset.trunk_mesh.triangle_count() > 0:
+                        _ = self.instances(asset.trunk_mesh, bark_mat, mats_list)
+                    if asset.leaf_mesh.triangle_count() > 0:
+                        _ = self.instances(asset.leaf_mesh, leaf_mat, mats_list)
         return out^
 
     def bind_foliage_to_terrain_field(
@@ -4331,13 +4328,17 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
 
     def frame_all(mut self, padding: Float32 = 1.15):
         """Auto-frames the orbit camera around the world AABB of all added scene meshes."""
+        if not self.app.resources.has[PhysicsWorld]():
+            self.app.insert_resource[PhysicsWorld](PhysicsWorld())
         var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
         var rs_opt = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
         var rend_opt = self.app.resources.get_ptr[ScalableRenderer]()
-        if not st_opt or not rs_opt or not rend_opt:
+        var phys_opt = self.app.resources.get_ptr_mut[PhysicsWorld]()
+        if not st_opt or not rs_opt or not rend_opt or not phys_opt:
             return
         _frame_all_state(
             st_opt.value()[unsafe_offset=0],
+            phys_opt.value()[unsafe_offset=0],
             self.app.world,
             rs_opt.value()[unsafe_offset=0],
             rend_opt.value()[unsafe_offset=0].width,
@@ -4347,14 +4348,17 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
 
     def set_camera(mut self, eye: Vec3, target: Vec3, fov_deg: Float32 = 55.0):
         """Explicitly positions and aims the camera from `eye` toward `target`."""
+        if not self.app.resources.has[PhysicsWorld]():
+            self.app.insert_resource[PhysicsWorld](PhysicsWorld())
         var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
         var rs_opt = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
-        if not st_opt or not rs_opt:
+        var phys_opt = self.app.resources.get_ptr_mut[PhysicsWorld]()
+        if not st_opt or not rs_opt or not phys_opt:
             return
         ref st = st_opt.value()[unsafe_offset=0]
         set_camera_pose(
             st.cam_rig,
-            st.dummy_phys,
+            phys_opt.value()[unsafe_offset=0],
             st.cam_target,
             st.camera_explicitly_set,
             st.cam_near_z,
@@ -4457,9 +4461,12 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                     DroneKeyframe(nt, k.pos, k.look_at, k.roll_deg, k.fov_deg)
                 )
 
+        if not self.app.resources.has[PhysicsWorld]():
+            self.app.insert_resource[PhysicsWorld](PhysicsWorld())
         var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
         var rs_opt = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
-        if not st_opt or not rs_opt:
+        var phys_opt = self.app.resources.get_ptr_mut[PhysicsWorld]()
+        if not st_opt or not rs_opt or not phys_opt:
             return False
         ref st = st_opt.value()[unsafe_offset=0]
         ref rs = rs_opt.value()[unsafe_offset=0]
@@ -4475,7 +4482,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             look_dist = max(Float32(0.5), (st.camera_spline_path.keyframes[0].look_at - cs0.pos).length())
         set_camera_pose(
             st.cam_rig,
-            st.dummy_phys,
+            phys_opt.value()[unsafe_offset=0],
             st.cam_target,
             st.camera_explicitly_set,
             st.cam_near_z,
@@ -4748,14 +4755,17 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
 
     def clear(mut self):
         """Clears all scene objects, models, and live streaming tilesets/virtual meshes."""
+        if not self.app.resources.has[PhysicsWorld]():
+            self.app.insert_resource[PhysicsWorld](PhysicsWorld())
         var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
         var ren_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
         var rs_opt = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
-        if not st_opt or not ren_opt:
+        var phys_opt = self.app.resources.get_ptr_mut[PhysicsWorld]()
+        if not st_opt or not ren_opt or not phys_opt:
             return
         ref st = st_opt.value()[unsafe_offset=0]
         ref ren = ren_opt.value()[unsafe_offset=0]
-        _clear_stage_streaming(self.app.world, st, ren)
+        _clear_stage_streaming(self.app.world, st, ren, phys_opt.value()[unsafe_offset=0])
         for i in range(len(st.handles)):
             var e = st.handles[i]
             if self.app.world.is_alive(e):

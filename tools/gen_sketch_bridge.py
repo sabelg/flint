@@ -54,7 +54,11 @@ V6_BRIDGED_METHODS: Tuple[str, ...] = (
     "hotswap_surface_shader_spirv",
     "set_surface_shader_params",
     "set_surface_shader_params_by_id",
+    "set_foliage_field",
+    "update_foliage_tramples",
     "clear_foliage_field",
+    "bind_foliage_to_terrain_field",
+    "scatter_biome",
     "add_splat_mesh",
     "set_stylized_lookdev",
     "capture_turntable_gif",
@@ -75,20 +79,16 @@ V6_BRIDGED_METHODS: Tuple[str, ...] = (
 # immediately fails `--check`.
 HOST_ONLY_STAGE3D_METHODS: Dict[str, str] = {
     "add_normal_decal": "Takes engine-internal DecalNormalBlendDesc from flint.render.decal",
-    "bind_foliage_to_terrain_field": "Takes procedural TerrainField & FoliageFieldSystem",
     "capture_ab_comparison": "Host framebuffer pixel buffer comparison helper",
     "capture_pixels": "Host GPU readback returning raw full-frame pixel array",
     "entity_of": "Returns raw ECS Entity (guest exposes entity_of_raw -> UInt64)",
     "handle_for": "Takes raw ECS Entity handle (host-side ECS lookup)",
     "latest_audio_telemetry": "Returns AudioReactiveTelemetry from audio subsystem",
-    "scatter_biome": "Takes/returns heavy procedural BiomeScatterGraph/BiomeScatterResult",
     "set_audio_telemetry": "Takes AudioReactiveTelemetry from audio subsystem",
     "set_biome_weather": "Takes BiomeWeatherState from audio/weather subsystem",
-    "set_foliage_field": "Takes FoliageFieldDispatch/FoliageFieldSystem",
     "set_lut3d": "Takes CubeLut3D volume buffer (guests use set_lut3d_preset)",
     "sync_audio_telemetry": "Takes host AudioServer reference",
     "tweaks": "Returns direct ref[self] TweakPanel (guests use tweak_* methods)",
-    "update_foliage_tramples": "Takes FoliageFieldSystem",
 }
 
 
@@ -704,9 +704,105 @@ def render_guest_block() -> str:
     def set_surface_shader_params(mut self, mat: StageMaterial, params: ShaderParamBlock) -> Bool:
         return self.set_surface_shader_params_by_id(mat.shader_id, params)
 
+    def set_foliage_field(mut self, disp: FoliageFieldDispatch, sys: FoliageFieldSystem) -> Int:
+        self.clear_foliage_field()
+        var total = len(disp.lod0_instances) + len(disp.lod1_instances)
+        if total == 0:
+            return 0
+        self._foliage_blades = List[FoliageInstanceGpu](capacity=total)
+        for i in range(len(disp.lod0_instances)):
+            self._foliage_blades.append(disp.lod0_instances[i])
+        for i in range(len(disp.lod1_instances)):
+            self._foliage_blades.append(disp.lod1_instances[i])
+        var blade_mesh = _guest_foliage_blade_mesh()
+        var blade_mat = StageMaterial.pbr(Vec3(0.26, 0.48, 0.18), roughness=Float32(0.72), metallic=Float32(0.0))
+        var uploaded = 0
+        var offset = 0
+        while offset < len(self._foliage_blades):
+            var end = min(len(self._foliage_blades), offset + _GUEST_SCATTER_CHUNK)
+            var mats = List[Mat4](capacity=end - offset)
+            for i in range(offset, end):
+                mats.append(_guest_foliage_blade_mat4(self._foliage_blades[i], sys.trample_stamps))
+            var h = self.instances(blade_mesh, blade_mat, mats, cast_shadows=False)
+            if h >= 0:
+                self._foliage_handles.append(h)
+                uploaded += len(mats)
+            offset = end
+        return uploaded if uploaded > 0 else disp.total_visible_blades
+
+    def update_foliage_tramples(mut self, sys: FoliageFieldSystem):
+        if len(self._foliage_blades) == 0:
+            return
+        for i in range(len(self._foliage_handles)):
+            _ = self.remove(self._foliage_handles[i])
+        self._foliage_handles.clear()
+        var blade_mesh = _guest_foliage_blade_mesh()
+        var blade_mat = StageMaterial.pbr(Vec3(0.26, 0.48, 0.18), roughness=Float32(0.72), metallic=Float32(0.0))
+        var offset = 0
+        while offset < len(self._foliage_blades):
+            var end = min(len(self._foliage_blades), offset + _GUEST_SCATTER_CHUNK)
+            var mats = List[Mat4](capacity=end - offset)
+            for i in range(offset, end):
+                mats.append(_guest_foliage_blade_mat4(self._foliage_blades[i], sys.trample_stamps))
+            var h = self.instances(blade_mesh, blade_mat, mats, cast_shadows=False)
+            if h >= 0:
+                self._foliage_handles.append(h)
+            offset = end
+
     def clear_foliage_field(mut self):
+        for i in range(len(self._foliage_handles)):
+            _ = self.remove(self._foliage_handles[i])
+        self._foliage_handles.clear()
+        self._foliage_blades.clear()
         if self._valid():
             self._bridge()[unsafe_offset=0].v6_ext.clear_foliage_field(self._host_ctx)
+
+    def bind_foliage_to_terrain_field(
+        mut self,
+        tf: TerrainField,
+        mut fsys: FoliageFieldSystem,
+        cam_pos: Vec3,
+        cam_fwd: Vec3,
+        frustum_cos_limit: Float32 = -0.25,
+        min_normal_y: Float32 = 0.65,
+        exclusion_threshold: Float32 = 0.15,
+    ) -> Int:
+        var disp = fsys.generate_and_cull_on_terrain_field(
+            tf,
+            cam_pos,
+            cam_fwd,
+            frustum_cos_limit=frustum_cos_limit,
+            min_normal_y=min_normal_y,
+            exclusion_threshold=exclusion_threshold,
+        )
+        var uploaded = self.set_foliage_field(disp, fsys)
+        return uploaded if uploaded > 0 else disp.total_visible_blades
+
+    def scatter_biome(
+        mut self,
+        graph: BiomeScatterGraph,
+        surface_mesh: NativeMesh,
+        layer_meshes: List[NativeMesh],
+        layer_mats: List[StageMaterial],
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+    ) -> Tuple[List[Int], BiomeScatterResult]:
+        var res = graph.evaluate(surface_mesh)
+        var roots = List[Int]()
+        var n_layers = min(len(graph.layers), min(len(layer_meshes), len(layer_mats)))
+        for li in range(n_layers):
+            var mats_list = List[Mat4]()
+            for ii in range(len(res.instances)):
+                if res.instances[ii].layer_id == li:
+                    mats_list.append(res.instances[ii].to_mat4())
+            if len(mats_list) > 0:
+                var h = self.instances(
+                    layer_meshes[li], layer_mats[li], mats_list, parent=parent, cast_shadows=cast_shadows
+                )
+                roots.append(h)
+            else:
+                roots.append(-1)
+        return (roots^, res^)
 
     def resident_tile_uris(self, tileset_handle: Int) -> List[String]:
         var out = List[String]()
@@ -995,9 +1091,20 @@ def render_guest_block() -> str:
                 palm_mat.pending_albedo_h = 512
             for bi in range(len(out.ecology_batches.batches)):
                 ref batch = out.ecology_batches.batches[bi]
-                if batch.asset_idx < 0 or batch.asset_idx >= len(out.ecology_batches.cache.assets):
+                if batch.asset_idx < 0 or batch.asset_idx >= len(out.ecology_batches.cache.assets) or len(batch.instances) == 0:
                     continue
                 ref asset = out.ecology_batches.cache.assets[batch.asset_idx]
+                var mats_list = List[Mat4](capacity=len(batch.instances))
+                for ii in range(len(batch.instances)):
+                    var tr = batch.instances[ii]
+                    var sc = max(Float32(0.25), tr.scale)
+                    mats_list.append(
+                        trs(
+                            Vec3(tr.x, tr.y, tr.z),
+                            Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), tr.yaw_rad),
+                            Vec3(sc, sc, sc),
+                        )
+                    )
                 if batch.lod_state == PLANT_LOD_IMPOSTOR:
                     var imp_mesh = _guest_octa_impostor_card_mesh(asset.impostor_radius, asset.impostor_center)
                     var imp_mat = StageMaterial.pbr(Vec3(0.34, 0.50, 0.26), roughness=Float32(0.82), metallic=Float32(0.0))
@@ -1005,47 +1112,17 @@ def render_guest_block() -> str:
                         imp_mat.pending_albedo_px = asset.impostor_rgba.copy()
                         imp_mat.pending_albedo_w = asset.impostor_dim
                         imp_mat.pending_albedo_h = asset.impostor_dim
-                    for ii in range(len(batch.instances)):
-                        var tr = batch.instances[ii]
-                        var sc = max(Float32(0.25), tr.scale)
-                        _ = self.add(
-                            imp_mesh,
-                            imp_mat,
-                            pos=Vec3(tr.x, tr.y, tr.z),
-                            rot_deg=Vec3(Float32(0.0), tr.yaw_rad * Float32(57.2957795), Float32(0.0)),
-                            scale=Vec3(sc, sc, sc),
-                            name="eco_impostor_" + String(bi) + "_" + String(ii),
-                        )
+                    _ = self.instances(imp_mesh, imp_mat, mats_list)
                 else:
                     var leaf_mat = oak_mat.copy()
                     if asset.foliage_style == SPECIES_FOLIAGE_CONIFER:
                         leaf_mat = conifer_mat.copy()
                     elif asset.foliage_style == SPECIES_FOLIAGE_PALM:
                         leaf_mat = palm_mat.copy()
-                    for ii in range(len(batch.instances)):
-                        var tr = batch.instances[ii]
-                        var sc = max(Float32(0.25), tr.scale)
-                        var rot_v = Vec3(Float32(0.0), tr.yaw_rad * Float32(57.2957795), Float32(0.0))
-                        var sc_v = Vec3(sc, sc, sc)
-                        var p_v = Vec3(tr.x, tr.y, tr.z)
-                        if asset.trunk_mesh.triangle_count() > 0:
-                            _ = self.add(
-                                asset.trunk_mesh,
-                                bark_mat,
-                                pos=p_v,
-                                rot_deg=rot_v,
-                                scale=sc_v,
-                                name="eco_trunk_" + String(bi) + "_" + String(ii),
-                            )
-                        if asset.leaf_mesh.triangle_count() > 0:
-                            _ = self.add(
-                                asset.leaf_mesh,
-                                leaf_mat,
-                                pos=p_v,
-                                rot_deg=rot_v,
-                                scale=sc_v,
-                                name="eco_leaf_" + String(bi) + "_" + String(ii),
-                            )
+                    if asset.trunk_mesh.triangle_count() > 0:
+                        _ = self.instances(asset.trunk_mesh, bark_mat, mats_list)
+                    if asset.leaf_mesh.triangle_count() > 0:
+                        _ = self.instances(asset.leaf_mesh, leaf_mat, mats_list)
         return out^
 
     def add_xpbd_cloth(

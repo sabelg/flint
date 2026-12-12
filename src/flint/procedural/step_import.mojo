@@ -29,6 +29,7 @@ from flint.procedural.brep import (
 struct StepImportResult(Copyable, Movable):
     var ok: Bool
     var solids: List[BRepSolid]
+    var instance_translations: List[Vec3]
     var assembly_occurrences: Int
     var analytic_surface_count: Int
     var analytic_circle_count: Int
@@ -38,6 +39,7 @@ struct StepImportResult(Copyable, Movable):
     def __init__(out self):
         self.ok = False
         self.solids = List[BRepSolid]()
+        self.instance_translations = List[Vec3]()
         self.assembly_occurrences = 0
         self.analytic_surface_count = 0
         self.analytic_circle_count = 0
@@ -148,6 +150,135 @@ def _from_step_dir(x: Float64, y: Float64, z: Float64, z_up_input: Bool) -> Vec3
     return Vec3d(x, y, z)
 
 
+def _v3d_dot(a: Vec3d, b: Vec3d) -> Float64:
+    return a.x * b.x + a.y * b.y + a.z * b.z
+
+
+def _v3d_cross(a: Vec3d, b: Vec3d) -> Vec3d:
+    return Vec3d(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+
+
+def _v3d_norm(v: Vec3d, fallback: Vec3d) -> Vec3d:
+    var l2 = _v3d_dot(v, v)
+    if l2 <= 1.0e-20:
+        return fallback
+    var inv = 1.0 / sqrt(l2)
+    return Vec3d(v.x * inv, v.y * inv, v.z * inv)
+
+
+def _resolve_axis2_basis(
+    ax_eid: Int,
+    pts: Dict[Int, Vec3d],
+    dirs: Dict[Int, Vec3d],
+    placements_pt: Dict[Int, Int],
+    placements_ax: Dict[Int, Int],
+    placements_ref: Dict[Int, Int],
+) -> Tuple[Vec3d, Vec3d, Vec3d, Vec3d]:
+    """Resolves an `AXIS2_PLACEMENT_3D` into orthonormal `(origin, U, V, W)` in Flint Y-up space."""
+    var orig = Vec3d(0.0, 0.0, 0.0)
+    var pid = placements_pt.get(ax_eid, -1)
+    if pid >= 0:
+        orig = pts.get(pid, orig)
+    var w = Vec3d(0.0, 1.0, 0.0)
+    var aid = placements_ax.get(ax_eid, -1)
+    if aid >= 0:
+        w = _v3d_norm(dirs.get(aid, w), w)
+    var u_raw = Vec3d(1.0, 0.0, 0.0) if abs(w.x) < 0.9 else Vec3d(0.0, 0.0, 1.0)
+    var rid = placements_ref.get(ax_eid, -1)
+    if rid >= 0:
+        u_raw = dirs.get(rid, u_raw)
+    var proj = _v3d_dot(u_raw, w)
+    var u_orth = Vec3d(u_raw.x - w.x * proj, u_raw.y - w.y * proj, u_raw.z - w.z * proj)
+    var u = _v3d_norm(u_orth, Vec3d(1.0, 0.0, 0.0))
+    var v = _v3d_norm(_v3d_cross(w, u), Vec3d(0.0, 0.0, -1.0))
+    return (orig, u, v, w)
+
+
+def _xform_pt_ax(
+    p: Vec3d,
+    f_o: Vec3d,
+    f_u: Vec3d,
+    f_v: Vec3d,
+    f_w: Vec3d,
+    t_o: Vec3d,
+    t_u: Vec3d,
+    t_v: Vec3d,
+    t_w: Vec3d,
+) -> Vec3d:
+    var d = Vec3d(p.x - f_o.x, p.y - f_o.y, p.z - f_o.z)
+    var lx = _v3d_dot(d, f_u)
+    var ly = _v3d_dot(d, f_v)
+    var lz = _v3d_dot(d, f_w)
+    return Vec3d(
+        t_o.x + t_u.x * lx + t_v.x * ly + t_w.x * lz,
+        t_o.y + t_u.y * lx + t_v.y * ly + t_w.y * lz,
+        t_o.z + t_u.z * lx + t_v.z * ly + t_w.z * lz,
+    )
+
+
+def _xform_dir_ax(
+    d: Vec3d,
+    f_u: Vec3d,
+    f_v: Vec3d,
+    f_w: Vec3d,
+    t_u: Vec3d,
+    t_v: Vec3d,
+    t_w: Vec3d,
+) -> Vec3d:
+    var lx = _v3d_dot(d, f_u)
+    var ly = _v3d_dot(d, f_v)
+    var lz = _v3d_dot(d, f_w)
+    return Vec3d(
+        t_u.x * lx + t_v.x * ly + t_w.x * lz,
+        t_u.y * lx + t_v.y * ly + t_w.y * lz,
+        t_u.z * lx + t_v.z * ly + t_w.z * lz,
+    )
+
+
+def _apply_step_idt_to_solid(
+    mut solid: BRepSolid,
+    from_ax: Int,
+    to_ax: Int,
+    pts: Dict[Int, Vec3d],
+    dirs: Dict[Int, Vec3d],
+    placements_pt: Dict[Int, Int],
+    placements_ax: Dict[Int, Int],
+    placements_ref: Dict[Int, Int],
+) -> Vec3:
+    var fb = _resolve_axis2_basis(from_ax, pts, dirs, placements_pt, placements_ax, placements_ref)
+    var tb = _resolve_axis2_basis(to_ax, pts, dirs, placements_pt, placements_ax, placements_ref)
+    var f_o = fb[0]; var f_u = fb[1]; var f_v = fb[2]; var f_w = fb[3]
+    var t_o = tb[0]; var t_u = tb[1]; var t_v = tb[2]; var t_w = tb[3]
+    for vi in range(len(solid.vertices)):
+        var p = solid.vertex_f64(vi)
+        var tp = _xform_pt_ax(p, f_o, f_u, f_v, f_w, t_o, t_u, t_v, t_w)
+        solid.vertices[vi] = tp.to_vec3()
+        if vi < len(solid.vertices_f64):
+            solid.vertices_f64[vi] = tp
+    for fi in range(len(solid.faces)):
+        var n64 = Vec3d(Float64(solid.faces[fi].normal.x), Float64(solid.faces[fi].normal.y), Float64(solid.faces[fi].normal.z))
+        solid.faces[fi].normal = _xform_dir_ax(n64, f_u, f_v, f_w, t_u, t_v, t_w).to_vec3()
+        solid.faces[fi].surface.origin = _xform_pt_ax(
+            solid.faces[fi].surface.origin, f_o, f_u, f_v, f_w, t_o, t_u, t_v, t_w
+        )
+        solid.faces[fi].surface.axis = _xform_dir_ax(
+            solid.faces[fi].surface.axis, f_u, f_v, f_w, t_u, t_v, t_w
+        )
+    for ci in range(len(solid.edge_curves)):
+        solid.edge_curves[ci].center = _xform_pt_ax(
+            solid.edge_curves[ci].center, f_o, f_u, f_v, f_w, t_o, t_u, t_v, t_w
+        )
+        solid.edge_curves[ci].axis = _xform_dir_ax(
+            solid.edge_curves[ci].axis, f_u, f_v, f_w, t_u, t_v, t_w
+        )
+    var delta = Vec3d(t_o.x - f_o.x, t_o.y - f_o.y, t_o.z - f_o.z)
+    return delta.to_vec3()
+
+
 def import_brep_step(step_text: String, z_up_input: Bool = True) -> StepImportResult:
     """Parse an ISO 10303-21 STEP AP214 string into Float64 analytic `BRepSolid` bodies."""
     try:
@@ -192,6 +323,12 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
     var dirs = Dict[Int, Vec3d]()
     var placements_pt = Dict[Int, Int]()
     var placements_ax = Dict[Int, Int]()
+    var placements_ref = Dict[Int, Int]()
+    var idt_from = Dict[Int, Int]()
+    var idt_to = Dict[Int, Int]()
+    var rep_to_idts = Dict[Int, List[Int]]()
+    var rep_parent = Dict[Int, Int]()
+    var msb_to_rep = Dict[Int, Int]()
     var vtx_to_pt = Dict[Int, Int]()
     var edge_v0 = Dict[Int, Int]()
     var edge_v1 = Dict[Int, Int]()
@@ -206,7 +343,7 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
     var face_surf = Dict[Int, Int]()
     var face_tags = Dict[Int, String]()
     var shell_faces = Dict[Int, List[Int]]()
-    var msb_shell = List[Tuple[String, Int]]()
+    var msb_shell = List[Tuple[String, Int, Int]]()
     var circles = List[EdgeCurve]()
     var circle_by_eid = Dict[Int, EdgeCurve]()
 
@@ -233,6 +370,33 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
             if len(refs) >= 2:
                 placements_pt[eid] = refs[0]
                 placements_ax[eid] = refs[1]
+                if len(refs) >= 3:
+                    placements_ref[eid] = refs[2]
+        elif body.startswith("ITEM_DEFINED_TRANSFORMATION"):
+            var refs = _extract_step_refs(body)
+            if len(refs) >= 2:
+                idt_from[eid] = refs[0]
+                idt_to[eid] = refs[1]
+        elif body.find("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") >= 0:
+            var rr_pos = body.find("REPRESENTATION_RELATIONSHIP(")
+            var rrwt_pos = body.find("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(")
+            if rr_pos >= 0 and rrwt_pos >= 0:
+                var rr_refs = _extract_step_refs(String(body[byte=rr_pos:rrwt_pos]))
+                var tr_refs = _extract_step_refs(String(body[byte=rrwt_pos:body.byte_length()]))
+                if len(rr_refs) >= 2 and len(tr_refs) >= 1:
+                    var child_rep = rr_refs[0]
+                    var par_rep = rr_refs[1]
+                    var idt_id = tr_refs[0]
+                    if child_rep not in rep_to_idts:
+                        rep_to_idts[child_rep] = List[Int]()
+                    rep_to_idts[child_rep].append(idt_id)
+                    rep_parent[child_rep] = par_rep
+        elif body.startswith("ADVANCED_BREP_SHAPE_REPRESENTATION"):
+            var refs = _extract_step_refs(body)
+            # All item refs except the trailing context ref
+            if len(refs) >= 2:
+                for ri in range(len(refs) - 1):
+                    msb_to_rep[refs[ri]] = eid
         elif body.startswith("VERTEX_POINT"):
             var refs = _extract_step_refs(body)
             if len(refs) >= 1:
@@ -266,7 +430,7 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
         elif body.startswith("MANIFOLD_SOLID_BREP"):
             var refs = _extract_step_refs(body)
             if len(refs) >= 1:
-                msb_shell.append((_extract_step_first_quote(body), refs[0]))
+                msb_shell.append((_extract_step_first_quote(body), refs[0], eid))
 
     # Pass 3: Analytic surfaces & CIRCLE curves (depend on placements)
     for idx in range(len(entity_ids)):
@@ -353,10 +517,11 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
                 face_surf[eid] = refs[len(refs) - 1]
                 face_tags[eid] = _extract_step_first_quote(body)
 
-    # Pass 4: Assemble each MANIFOLD_SOLID_BREP into a `BRepSolid` (attaching analytic circles to ALL matching faces/solids)
+    # Pass 4: Assemble each MANIFOLD_SOLID_BREP into a `BRepSolid` and apply any STEP assembly placement transforms
     for mi in range(len(msb_shell)):
         var sname = msb_shell[mi][0]
         var sh_id = msb_shell[mi][1]
+        var msb_id = msb_shell[mi][2]
         if sh_id not in shell_faces:
             continue
         var solid = BRepSolid(sname if sname.byte_length() > 0 else "StepSolid_" + String(mi))
@@ -430,7 +595,49 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
                 if hits >= 2:
                     solid.add_edge_curve(cir)
         solid.bind_face_edge_curves()
-        res.solids.append(solid^)
+        var rep_id = msb_to_rep.get(msb_id, -1)
+        if rep_id >= 0 and rep_id in rep_to_idts and len(rep_to_idts[rep_id]) > 0:
+            ref idts = rep_to_idts[rep_id]
+            for oi in range(len(idts)):
+                var inst_solid = solid.copy()
+                var cur_idt = idts[oi]
+                var total_t = Vec3(0.0, 0.0, 0.0)
+                if cur_idt in idt_from and cur_idt in idt_to:
+                    total_t = total_t + _apply_step_idt_to_solid(
+                        inst_solid,
+                        idt_from[cur_idt],
+                        idt_to[cur_idt],
+                        pts,
+                        dirs,
+                        placements_pt,
+                        placements_ax,
+                        placements_ref,
+                    )
+                # Walk any ancestor assembly representation transforms (nested sub-assemblies)
+                var cur_rep = rep_parent.get(rep_id, -1)
+                var depth_guard = 0
+                while cur_rep >= 0 and cur_rep in rep_to_idts and depth_guard < 32:
+                    depth_guard += 1
+                    ref p_idts = rep_to_idts[cur_rep]
+                    if len(p_idts) > 0:
+                        var pidt = p_idts[0]
+                        if pidt in idt_from and pidt in idt_to:
+                            total_t = total_t + _apply_step_idt_to_solid(
+                                inst_solid,
+                                idt_from[pidt],
+                                idt_to[pidt],
+                                pts,
+                                dirs,
+                                placements_pt,
+                                placements_ax,
+                                placements_ref,
+                            )
+                    cur_rep = rep_parent.get(cur_rep, -1)
+                res.solids.append(inst_solid^)
+                res.instance_translations.append(total_t)
+        else:
+            res.solids.append(solid^)
+            res.instance_translations.append(Vec3(0.0, 0.0, 0.0))
 
     res.ok = len(res.solids) > 0
     return res^

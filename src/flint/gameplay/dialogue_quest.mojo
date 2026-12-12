@@ -351,6 +351,11 @@ struct QuestLogComponent(SerializableComponent):
             if i > 0:
                 s += ","
             s += _escape_json(self.flags[i])
+        s += '],"cleared_flags":['
+        for i in range(len(self.cleared_flags)):
+            if i > 0:
+                s += ","
+            s += _escape_json(self.cleared_flags[i])
         s += '],"counters":['
         for i in range(len(self.counter_keys)):
             if i > 0:
@@ -361,6 +366,17 @@ struct QuestLogComponent(SerializableComponent):
             if i > 0:
                 s += ","
             s += '{"id":' + _escape_json(self.quest_ids[i]) + ',"state":' + String(self.quest_states[i]) + "}"
+        s += '],"pending_item_deltas":['
+        for i in range(len(self.pending_item_deltas)):
+            if i > 0:
+                s += ","
+            s += (
+                '{"id":'
+                + String(self.pending_item_deltas[i].item_id)
+                + ',"qty":'
+                + String(self.pending_item_deltas[i].delta_qty)
+                + "}"
+            )
         s += "]}"
         return s
 
@@ -370,6 +386,9 @@ struct QuestLogComponent(SerializableComponent):
         var f_arr = doc.object_get(node, "flags")
         for i in range(doc.array_size(f_arr)):
             ql.flags.append(doc.text(doc.at(f_arr, i), ""))
+        var cf_arr = doc.object_get(node, "cleared_flags")
+        for i in range(doc.array_size(cf_arr)):
+            ql.cleared_flags.append(doc.text(doc.at(cf_arr, i), ""))
         var c_arr = doc.object_get(node, "counters")
         for i in range(doc.array_size(c_arr)):
             var co = doc.at(c_arr, i)
@@ -380,6 +399,15 @@ struct QuestLogComponent(SerializableComponent):
             var qo = doc.at(q_arr, i)
             ql.quest_ids.append(doc.text(doc.object_get(qo, "id"), ""))
             ql.quest_states.append(doc.integer(doc.object_get(qo, "state"), QUEST_LOCKED))
+        var pd_arr = doc.object_get(node, "pending_item_deltas")
+        for i in range(doc.array_size(pd_arr)):
+            var pdo = doc.at(pd_arr, i)
+            ql.pending_item_deltas.append(
+                PendingItemDelta(
+                    doc.integer(doc.object_get(pdo, "id"), 0),
+                    doc.integer(doc.object_get(pdo, "qty"), 0),
+                )
+            )
         return ql^
 
 
@@ -618,6 +646,8 @@ struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
             s += String(self.runner.visited_nodes[i])
         s += '],"pending_start_node":' + String(self.pending_start_node)
         s += ',"pending_choice_idx":' + String(self.pending_choice_idx)
+        s += ',"held_item_id":' + String(self.held_item_id)
+        s += ',"held_item_count":' + String(self.held_item_count)
         s += ',"choices_executed":' + String(self.choices_executed) + "}"
         return s
 
@@ -632,5 +662,7 @@ struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
             c.runner.visited_nodes.append(doc.integer(doc.at(v_arr, i), -1))
         c.pending_start_node = doc.integer(doc.object_get(node, "pending_start_node"), -1)
         c.pending_choice_idx = doc.integer(doc.object_get(node, "pending_choice_idx"), -1)
+        c.held_item_id = doc.integer(doc.object_get(node, "held_item_id"), -1)
+        c.held_item_count = doc.integer(doc.object_get(node, "held_item_count"), 0)
         c.choices_executed = doc.integer(doc.object_get(node, "choices_executed"), 0)
         return c^

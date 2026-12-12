@@ -24,6 +24,7 @@ from flint.platform.input import (
     PAD_RIGHT,
     POINTER_OUTSIDE,
 )
+from flint.platform.traits import SafeAreaInsets, VirtualKeyboardConfig
 from flint.render.font import SdfFont
 from flint.text.utf8 import decode_utf8, encode_utf8
 from flint.text.bidi import BIDI_AUTO, BIDI_LTR, resolve_bidi, reorder_line
@@ -443,6 +444,8 @@ struct UiContext(Movable):
     # Pointer, keyboard & gamepad frame snapshot
     var screen_w: Float32
     var screen_h: Float32
+    var safe_area: SafeAreaInsets
+    var virtual_keyboard: VirtualKeyboardConfig
     var dt: Float32
     var mouse_x: Float32
     var mouse_y: Float32
@@ -608,6 +611,8 @@ struct UiContext(Movable):
         self.gc_stale_frames = 120
         self.screen_w = 1280.0
         self.screen_h = 720.0
+        self.safe_area = SafeAreaInsets()
+        self.virtual_keyboard = VirtualKeyboardConfig()
         self.dt = 1.0 / 60.0
         self.mouse_x = -10000.0
         self.mouse_y = -10000.0
@@ -1070,20 +1075,41 @@ struct UiContext(Movable):
         elif self.mouse_pressed_l:
             self.focus_visible = False
 
-        # Push root full-screen container box
+        # Push root safe-area / virtual-keyboard usable container box
+        var root_rect = self.effective_usable_rect()
         var root_style = FlexStyle.col(gap=4.0, pad=0.0)
-        root_style.fixed_w = self.screen_w
-        root_style.fixed_h = self.screen_h
-        var f_idx = self.flex.add_node(-1, root_style, self.screen_w, self.screen_h)
-        var root_rect = RectF(0.0, 0.0, self.screen_w, self.screen_h)
-        self.box_stack.append(_BoxScope(UInt64(1), f_idx, root_rect, 0.0, 0.0, FLEX_COL, 4.0, 0.0, 0.0, 0.0, 0.0))
+        root_style.fixed_w = root_rect.w
+        root_style.fixed_h = root_rect.h
+        var f_idx = self.flex.add_node(-1, root_style, root_rect.w, root_rect.h)
+        self.box_stack.append(_BoxScope(UInt64(1), f_idx, root_rect, root_rect.x, root_rect.y, FLEX_COL, 4.0, 0.0, 0.0, 0.0, 0.0))
         self.id_stack.append(UInt64(0xCBF29CE484222325))
+
+    def set_safe_area(mut self, insets: SafeAreaInsets):
+        """Updates display cutout / notch / home-indicator safe-area insets for root layout & HUD."""
+        self.safe_area = insets.clamped()
+
+    def set_virtual_keyboard(mut self, cfg: VirtualKeyboardConfig):
+        """Updates on-screen virtual keyboard state & bottom inset height."""
+        self.virtual_keyboard = cfg
+
+    def safe_viewport_rect(self) -> RectF:
+        """Returns the display safe-area `RectF` inside `(screen_w, screen_h)`."""
+        var u = self.safe_area.usable_rect(self.screen_w, self.screen_h)
+        return RectF(u[0], u[1], u[2], u[3])
+
+    def effective_usable_rect(self) -> RectF:
+        """Returns the usable `RectF` inside `safe_area` minus any visible `virtual_keyboard` inset."""
+        var r = self.safe_viewport_rect()
+        if self.virtual_keyboard.visible and isfinite(self.virtual_keyboard.inset_height_px) and self.virtual_keyboard.inset_height_px > Float32(0.0):
+            var kb_h = max(Float32(0.0), self.virtual_keyboard.inset_height_px - self.safe_area.bottom)
+            r.h = max(Float32(0.0), r.h - kb_h)
+        return r
 
     def end_frame(mut self):
         # Solve full FlexTree (+ detached DockSpace panel roots; scroll roots already solved in
         # `end_scroll_view` against scroll viewport width + unbounded height) and cache solved RectFs.
         if len(self.flex.nodes) > 0:
-            self.flex.solve(RectF(0.0, 0.0, self.screen_w, self.screen_h), 0)
+            self.flex.solve(self.effective_usable_rect(), 0)
             for d_i in range(len(self.dock_flex_root_idxs)):
                 self.flex.solve(self.dock_flex_root_rects[d_i], self.dock_flex_root_idxs[d_i])
             for i in range(len(self.next_frame_ids)):
@@ -1181,6 +1207,8 @@ struct UiContext(Movable):
 
         if self.ime_active and self.ime_widget_id != 0 and (not self._ime_widget_seen or self.focused_id != self.ime_widget_id):
             self.cancel_ime()
+        if not self._focused_text_seen:
+            self.virtual_keyboard.visible = False
 
         var tab_next = self.key_tab_pressed and not self.key_shift
         var tab_prev = self.key_tab_pressed and self.key_shift
@@ -4078,6 +4106,7 @@ struct UiContext(Movable):
         if focused:
             self._focused_text_id = wid
             self._focused_text_seen = True
+            self.virtual_keyboard.visible = True
 
         if not focused and self.ime_active and self.ime_widget_id == wid:
             self.cancel_ime()
@@ -6078,11 +6107,15 @@ struct UiContext(Movable):
         width: Float32 = 260.0,
         height: Float32 = 42.0,
     ) -> RectF:
-        """Lays out a `DynamicIsland` inside `FlexTree` and renders via GPU `PRIM_GLASS_LENS`."""
+        """Lays out a `DynamicIsland` inside `FlexTree` with modal-gating and renders via GPU `PRIM_GLASS_LENS`."""
         var wid = self.widget_id(id)
         var r = self._alloc_item_rect(wid, width, height)
         self.last_item_id = wid
         self.last_item_rect = r
+        var blocked = self._blocked_by_modal() or self.pointer_blocked
+        if not blocked and r.contains(self.mouse_x, self.mouse_y):
+            self.hovered_id = wid
+            self.hovered_rect = self._clip_hovered_rect(r)
         island.step(self.dt, self.animator.mode)
         island.render_rect(self.draw_list, self.studio_theme, r)
         return r
@@ -6094,12 +6127,16 @@ struct UiContext(Movable):
         width: Float32 = 240.0,
         height: Float32 = 120.0,
     ) -> Bool:
-        """Lays out a `ShiftCard` inside `FlexTree` with hover spring response."""
+        """Lays out a `ShiftCard` inside `FlexTree` with modal-gated hover spring response."""
         var wid = self.widget_id(id)
         var r = self._alloc_item_rect(wid, width, height)
         self.last_item_id = wid
         self.last_item_rect = r
-        var hov = (not self.pointer_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        var blocked = self._blocked_by_modal() or self.pointer_blocked or self._is_pointer_blocked_by_popup(wid)
+        var hov = (not blocked) and r.contains(self.mouse_x, self.mouse_y)
+        if hov:
+            self.hovered_id = wid
+            self.hovered_rect = self._clip_hovered_rect(r)
         card.set_hovered(hov)
         card.step(self.dt, self.animator.mode)
         card.render_rect(self.draw_list, self.studio_theme, r)

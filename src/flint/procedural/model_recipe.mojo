@@ -1,29 +1,31 @@
 """Line-oriented solid modeling recipes backed by Flint's SDF graph."""
+from std.collections import Dict
 from std.math import isfinite
 from flint.core.math import Vec3
+from flint.procedural.scalar_expr import _number, eval_scalar_expr
 from flint.procedural.sdf import SdfDcConfig, SdfGraph
-
-
-def _number(word: String) raises -> Float32:
-    var value: Float32
-    try:
-        value = Float32(Float64(word))
-    except:
-        raise Error("expected a number, got '" + word + "'")
-    if not isfinite(value):
-        raise Error("expected a finite number, got '" + word + "'")
-    return value
 
 
 struct ModelRecipe(Movable):
     var graph: SdfGraph
     var low: Vec3
     var high: Vec3
+    var params: Dict[String, Float32]
 
     def __init__(out self):
         self.graph = SdfGraph()
         self.low = Vec3()
         self.high = Vec3()
+        self.params = Dict[String, Float32]()
+
+    def _eval_num(self, word: String) raises -> Float32:
+        if word in self.params:
+            return self.params[word]
+        return eval_scalar_expr(word, self.params)
+
+    def set_param(mut self, name: String, expr: String) raises:
+        var val = eval_scalar_expr(expr, self.params)
+        self.params[name] = val
 
     def config(self, resolution: Int) raises -> SdfDcConfig:
         # Leave an exterior sample layer around the solid on each axis.
@@ -65,10 +67,14 @@ struct ModelRecipe(Movable):
         if len(words) != end:
             if len(words) != end + 4 or words[end] != "at":
                 raise Error(shape + " expects " + String(count) + " dimensions and optional 'at X Y Z'")
-            center = Vec3(_number(words[end + 1]), _number(words[end + 2]), _number(words[end + 3]))
+            center = Vec3(
+                self._eval_num(words[end + 1]),
+                self._eval_num(words[end + 2]),
+                self._eval_num(words[end + 3]),
+            )
         var dims = List[Float32]()
         for i in range(start + 1, end):
-            var value = _number(words[i])
+            var value = self._eval_num(words[i])
             if value <= 0:
                 raise Error("dimensions must be positive")
             dims.append(value)
@@ -132,7 +138,14 @@ def parse_model_recipe(source: String) raises -> ModelRecipe:
             words.append(String(word))
         if len(words) > 0:
             try:
-                recipe._append(words)
+                if words[0] == "param":
+                    if len(words) < 4 or words[2] != "=":
+                        raise Error("param NAME = EXPR")
+                    var eq = line.find("=")
+                    var expr = String(line[byte=eq + 1:line.byte_length()])
+                    recipe.set_param(words[1], expr)
+                else:
+                    recipe._append(words)
             except e:
                 raise Error("line " + String(line_no) + ": " + String(e))
     if recipe.graph.root < 0:

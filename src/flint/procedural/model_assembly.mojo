@@ -3,13 +3,14 @@ from std.collections import Dict
 from std.math import isfinite
 from flint.assets.image import linear_to_srgb_u8
 from flint.assets.json_write import json_quote
-from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeTexture
+from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeTexture, bake_mesh_instance
 from flint.core.math import Quat, Vec2, Vec3
 from flint.procedural.model_dial import apply_dial_print
 from flint.procedural.model_probe import check_model_bore, mesh_point
 from flint.procedural.model_profile import _integer, _point, build_profile_mesh
-from flint.procedural.model_recipe import ModelRecipe, _number, parse_model_recipe
+from flint.procedural.model_recipe import ModelRecipe, parse_model_recipe
 from flint.procedural.part_mating import (
+    AssemblyFitReport,
     FIT_CLEARANCE,
     FIT_FLUSH,
     FIT_SOCKET,
@@ -17,116 +18,13 @@ from flint.procedural.part_mating import (
     MatingContract,
     MatingResult,
     ParamSocket,
+    check_assembly_mating,
     check_part_mating,
     solve_se3_socket_alignment,
     transform_mesh_se3,
 )
+from flint.procedural.scalar_expr import _number, eval_scalar_expr
 from flint.procedural.sdf import contour_sdf
-
-
-struct _ExprParser:
-    var src: String
-    var pos: Int
-    var n: Int
-
-    def __init__(out self, src: String):
-        self.src = src
-        self.pos = 0
-        self.n = src.byte_length()
-
-    def _skip_ws(mut self):
-        while self.pos < self.n:
-            var b = self.src.as_bytes()[self.pos]
-            if b == 32 or b == 9 or b == 13:
-                self.pos += 1
-            else:
-                break
-
-    def _peek(mut self) -> UInt8:
-        self._skip_ws()
-        if self.pos >= self.n:
-            return UInt8(0)
-        return self.src.as_bytes()[self.pos]
-
-    def parse_expr(mut self, params: Dict[String, Float32]) raises -> Float32:
-        var v = self.parse_term(params)
-        while True:
-            var c = self._peek()
-            if c == 43:  # '+'
-                self.pos += 1
-                v += self.parse_term(params)
-            elif c == 45:  # '-'
-                self.pos += 1
-                v -= self.parse_term(params)
-            else:
-                break
-        return v
-
-    def parse_term(mut self, params: Dict[String, Float32]) raises -> Float32:
-        var v = self.parse_factor(params)
-        while True:
-            var c = self._peek()
-            if c == 42:  # '*'
-                self.pos += 1
-                v *= self.parse_factor(params)
-            elif c == 47:  # '/'
-                self.pos += 1
-                var d = self.parse_factor(params)
-                if abs(d) < Float32(1.0e-12):
-                    raise Error("division by zero in param expression")
-                v /= d
-            else:
-                break
-        return v
-
-    def parse_factor(mut self, params: Dict[String, Float32]) raises -> Float32:
-        var c = self._peek()
-        if c == 45:  # unary '-'
-            self.pos += 1
-            return -self.parse_factor(params)
-        if c == 43:  # unary '+'
-            self.pos += 1
-            return self.parse_factor(params)
-        if c == 40:  # '('
-            self.pos += 1
-            var v = self.parse_expr(params)
-            if self._peek() != 41:
-                raise Error("unclosed '(' in param expression")
-            self.pos += 1
-            return v
-        var start = self.pos
-        var bs = self.src.as_bytes()
-        if (c >= 48 and c <= 57) or c == 46:
-            while self.pos < self.n:
-                var b = bs[self.pos]
-                if (b >= 48 and b <= 57) or b == 46 or b == 101 or b == 69:
-                    self.pos += 1
-                else:
-                    break
-            return _number(String(self.src[byte=start:self.pos]))
-        if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95:
-            while self.pos < self.n:
-                var b = bs[self.pos]
-                if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95:
-                    self.pos += 1
-                else:
-                    break
-            var ident = String(self.src[byte=start:self.pos])
-            if ident not in params:
-                raise Error("unknown param " + ident)
-            return params[ident]
-        raise Error("unexpected token in param expression")
-
-
-def eval_scalar_expr(expr: String, params: Dict[String, Float32]) raises -> Float32:
-    """Evaluates a scalar arithmetic expression (`+ - * / ()` and named `param` variables)."""
-    var p = _ExprParser(expr)
-    var val = p.parse_expr(params)
-    if p._peek() != UInt8(0):
-        raise Error("trailing characters in param expression: " + expr)
-    if not isfinite(val):
-        raise Error("non-finite param expression result")
-    return val
 
 
 def _tokens(line: String) -> List[String]:
@@ -383,6 +281,7 @@ struct _Builder(Movable):
         if name in self.parts or len(self.parts) >= 64:
             raise Error("duplicate part name or more than 64 definitions")
         self.part = _Part(self.resolution)
+        self.part.recipe.params = self.params.copy()
         self.part.name = name
         self.part.line = line
         self.part.cache_input = " ".join(w)
@@ -399,7 +298,7 @@ struct _Builder(Movable):
                 self.part.resolution = _integer(w[i + 1], 8, 96)
                 i += 2
             elif (w[i] == "uv_scale" or w[i] == "uv_offset") and i + 2 < len(w):
-                var uv = Vec2(_number(w[i + 1]), _number(w[i + 2]))
+                var uv = Vec2(self._eval_num(w[i + 1]), self._eval_num(w[i + 2]))
                 if w[i] == "uv_scale":
                     if uv.x <= 0 or uv.y <= 0:
                         raise Error("UV scale must be positive")
@@ -408,7 +307,11 @@ struct _Builder(Movable):
                     self.part.uv_offset = uv
                 i += 3
             elif w[i] == "pivot" and i + 3 < len(w):
-                self.part.pivot = _point(w, i + 1)
+                self.part.pivot = Vec3(
+                    self._eval_num(w[i + 1]),
+                    self._eval_num(w[i + 2]),
+                    self._eval_num(w[i + 3]),
+                )
                 i += 4
             else:
                 raise Error("unknown material, malformed resolution, pivot or part option")
@@ -614,13 +517,13 @@ struct _Builder(Movable):
             if len(w) < 7:
                 raise Error("linear PREFIX PART COUNT DX DY DZ")
             count = _integer(w[3], 1, 2048)
-            step = _point(w, 4)
+            step = Vec3(self._eval_num(w[4]), self._eval_num(w[5]), self._eval_num(w[6]))
             i = 7
         elif w[0] == "radial":
             if len(w) < 5:
                 raise Error("radial PREFIX PART COUNT RADIUS")
             count = _integer(w[3], 1, 2048)
-            radius = _number(w[4])
+            radius = self._eval_num(w[4])
             if radius <= 0:
                 raise Error("radial pattern radius must be positive")
             i = 5
@@ -638,10 +541,10 @@ struct _Builder(Movable):
                 parent = self.nodes[w[i + 1]]
                 i += 2
             elif w[i] == "at" and i + 3 < len(w):
-                position = _point(w, i + 1)
+                position = Vec3(self._eval_num(w[i + 1]), self._eval_num(w[i + 2]), self._eval_num(w[i + 3]))
                 i += 4
             elif w[i] == "rotate" and i + 3 < len(w):
-                rotation = _euler(_point(w, i + 1))
+                rotation = _euler(Vec3(self._eval_num(w[i + 1]), self._eval_num(w[i + 2]), self._eval_num(w[i + 3])))
                 i += 4
             else:
                 raise Error("expected parent INSTANCE, at X Y Z or rotate X Y Z")
@@ -717,10 +620,13 @@ struct _Builder(Movable):
             self.placed_verts += verts * instances
             if self.placed_tris > 8_000_000:
                 raise Error("assembly exceeds 8 million placed triangles")
-        # Solve SE(3) socket/mate directives & verify assembly part mating via BVH/GJK-EPA
+        # Solve SE(3) socket/mate directives across arbitrary parented hierarchies via `global_transforms()`
         self.result.params = self.params.copy()
         self.result.mating_results.clear()
         self.result.mating_passed = True
+        var contracts = List[MatingContract]()
+        var mated_node_indices = List[Int]()
+        var mated_node_seen = Dict[Int, Bool]()
         for mi in range(len(self.mates)):
             ref md = self.mates[mi]
             if md.part_a not in self.nodes or md.part_b not in self.nodes:
@@ -735,41 +641,89 @@ struct _Builder(Movable):
                 raise Error("mate references unknown socket: " + ka + " / " + kb)
             var sa_local = self.sockets[ka].copy()
             var sb_local = self.sockets[kb].copy()
-            # Transform socket A into world frame using node A's current global transform
-            var na_rot = self.result.model.nodes[idx_a].rotation
-            var na_pos = self.result.model.nodes[idx_a].translation
+            # Re-evaluate world-space transforms so chained & parented mates resolve accurately
+            var cur_xforms = self.result.model.global_transforms()
+            ref ga = cur_xforms[idx_a]
             var sa_world = ParamSocket(
                 sa_local.name,
-                na_rot.rotate(sa_local.origin) + na_pos,
-                na_rot.rotate(sa_local.normal),
-                na_rot.rotate(sa_local.tangent),
+                ga.transform_point(sa_local.origin),
+                ga.transform_vector(sa_local.normal).normalized(),
+                ga.transform_vector(sa_local.tangent),
             )
             var off = md.default_offset
             if md.param_key.byte_length() > 0 and md.param_key in self.params:
                 off = self.params[md.param_key]
             var rt = solve_se3_socket_alignment(sa_world, sb_local, md.mode, off)
-            self.result.model.nodes[idx_b].rotation = rt[0]
-            self.result.model.nodes[idx_b].translation = rt[1]
-            # Validate mated world meshes with `check_part_mating`
-            var mesh_a = self.result.model.meshes[self.result.model.nodes[idx_a].mesh].copy()
-            transform_mesh_se3(mesh_a, na_rot, na_pos)
-            var mesh_b = self.result.model.meshes[self.result.model.nodes[idx_b].mesh].copy()
-            transform_mesh_se3(mesh_b, rt[0], rt[1])
-            var contract = MatingContract(
-                md.part_a,
-                md.part_b,
-                md.mode,
-                max(Float32(0.0), off - Float32(0.005)) if md.mode == FIT_CLEARANCE else Float32(0.0),
-                (off + Float32(0.005)) if md.mode == FIT_CLEARANCE else Float32(0.015),
-                max(Float32(0.0), off - Float32(0.01)) if md.mode == FIT_SOCKET else Float32(0.0),
-                (off + Float32(0.01)) if md.mode == FIT_SOCKET else Float32(0.005),
+            var world_rot_b = rt[0]
+            var world_pos_b = rt[1]
+            # Convert world SE(3) target back into node B's parent frame when node B is parented
+            var pb = self.parents[idx_b]
+            if pb >= 0:
+                var chain = List[Int]()
+                var cur_p = pb
+                while cur_p >= 0:
+                    chain.append(cur_p)
+                    cur_p = self.parents[cur_p]
+                var p_rot = Quat()
+                var p_pos = Vec3()
+                for ci in range(len(chain) - 1, -1, -1):
+                    ref pn = self.result.model.nodes[chain[ci]]
+                    p_pos = p_pos + p_rot.rotate(pn.translation)
+                    p_rot = (p_rot * pn.rotation).normalized()
+                var local_rot_b = (p_rot.conjugate() * world_rot_b).normalized()
+                var local_pos_b = p_rot.conjugate().rotate(world_pos_b - p_pos)
+                self.result.model.nodes[idx_b].rotation = local_rot_b
+                self.result.model.nodes[idx_b].base_rotation = local_rot_b
+                self.result.model.nodes[idx_b].translation = local_pos_b
+                self.result.model.nodes[idx_b].base_translation = local_pos_b
+            else:
+                self.result.model.nodes[idx_b].rotation = world_rot_b
+                self.result.model.nodes[idx_b].base_rotation = world_rot_b
+                self.result.model.nodes[idx_b].translation = world_pos_b
+                self.result.model.nodes[idx_b].base_translation = world_pos_b
+            self.result.model.transforms_revision += 1
+            contracts.append(
+                MatingContract(
+                    md.part_a,
+                    md.part_b,
+                    md.mode,
+                    max(Float32(0.0), off - Float32(0.005)) if md.mode == FIT_CLEARANCE else Float32(0.0),
+                    (off + Float32(0.005)) if md.mode == FIT_CLEARANCE else Float32(0.015),
+                    max(Float32(0.0), off - Float32(0.01)) if md.mode == FIT_SOCKET else Float32(0.0),
+                    (off + Float32(0.01)) if md.mode == FIT_SOCKET else Float32(0.005),
+                )
             )
-            var mr = check_part_mating(mesh_a, mesh_b, contract)
-            if not mr.passed:
-                self.result.mating_passed = False
-                self.warnings.append(json_quote("mate " + md.part_a + "->" + md.part_b + " failed: " + mr.reason))
-            self.result.mating_results.append(mr^)
+            if idx_a not in mated_node_seen:
+                mated_node_seen[idx_a] = True
+                mated_node_indices.append(idx_a)
+            if idx_b not in mated_node_seen:
+                mated_node_seen[idx_b] = True
+                mated_node_indices.append(idx_b)
         var transforms = self.result.model.global_transforms()
+        var fit_report = AssemblyFitReport()
+        if len(contracts) > 0:
+            var world_meshes = List[NativeMesh](capacity=len(mated_node_indices))
+            var world_names = List[String](capacity=len(mated_node_indices))
+            for wi in range(len(mated_node_indices)):
+                var ni = mated_node_indices[wi]
+                ref node = self.result.model.nodes[ni]
+                world_meshes.append(bake_mesh_instance(self.result.model.meshes[node.mesh], transforms[ni]))
+                world_names.append(node.name)
+            fit_report = check_assembly_mating(
+                world_meshes,
+                world_names,
+                contracts,
+                require_watertight=False,
+            )
+            self.result.mating_passed = fit_report.passed
+            self.result.mating_results = fit_report.mating_results.copy()
+            for mri in range(len(fit_report.mating_results)):
+                ref mr = fit_report.mating_results[mri]
+                if not mr.passed:
+                    self.warnings.append(json_quote("mate " + mr.part_a + "->" + mr.part_b + " failed: " + mr.reason))
+        else:
+            fit_report.parts_checked = len(self.result.model.nodes)
+            fit_report.passed = True
         var first = True
         for i in range(len(transforms)):
             ref mesh = self.result.model.meshes[self.result.model.nodes[i].mesh]
@@ -786,6 +740,9 @@ struct _Builder(Movable):
                     var hi = self.result.high
                     self.result.low = Vec3(min(lo.x, v.x), min(lo.y, v.y), min(lo.z, v.z))
                     self.result.high = Vec3(max(hi.x, v.x), max(hi.y, v.y), max(hi.z, v.z))
+        if len(contracts) == 0:
+            var ext = self.result.high - self.result.low
+            fit_report.max_extent_m = max(ext.x, max(ext.y, ext.z))
         var placements = List[String]()
         for i in range(len(self.parents)):
             ref node = self.result.model.nodes[i]
@@ -822,6 +779,8 @@ struct _Builder(Movable):
             + String(len(self.parts))
             + ',"instance_count":'
             + String(len(self.nodes))
+            + ',"mating":'
+            + fit_report.to_json(compact=False)
             + ',"parts":['
             + ",".join(self.info)
             + '],"placements":['

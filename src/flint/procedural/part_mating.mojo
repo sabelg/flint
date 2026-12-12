@@ -218,6 +218,66 @@ def _aabb_overlap_mate(amin: Vec3, amax: Vec3, bmin: Vec3, bmax: Vec3) -> Bool:
     )
 
 
+@always_inline
+def _aabb_aabb_d2(amin: Vec3, amax: Vec3, bmin: Vec3, bmax: Vec3) -> Float32:
+    var dx = Float32(0.0)
+    if amax.x < bmin.x:
+        dx = bmin.x - amax.x
+    elif bmax.x < amin.x:
+        dx = amin.x - bmax.x
+    var dy = Float32(0.0)
+    if amax.y < bmin.y:
+        dy = bmin.y - amax.y
+    elif bmax.y < amin.y:
+        dy = amin.y - bmax.y
+    var dz = Float32(0.0)
+    if amax.z < bmin.z:
+        dz = bmin.z - amax.z
+    elif bmax.z < amin.z:
+        dz = amin.z - bmax.z
+    return dx * dx + dy * dy + dz * dz
+
+
+def _closest_pts_on_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> Tuple[Float32, Vec3, Vec3]:
+    """Exact closest points between two 3D line segments `[p1, q1]` and `[p2, q2]`."""
+    var d1 = q1 - p1
+    var d2 = q2 - p2
+    var r = p1 - p2
+    var a = d1.dot(d1)
+    var e = d2.dot(d2)
+    var f = d2.dot(r)
+    var eps = Float32(1.0e-12)
+    var s = Float32(0.0)
+    var t = Float32(0.0)
+    if a <= eps and e <= eps:
+        var diff = p1 - p2
+        return (diff.dot(diff), p1, p2)
+    if a <= eps:
+        t = max(Float32(0.0), min(Float32(1.0), f / e))
+    else:
+        var c = d1.dot(r)
+        if e <= eps:
+            s = max(Float32(0.0), min(Float32(1.0), -c / a))
+        else:
+            var b = d1.dot(d2)
+            var denom = a * e - b * b
+            if denom != Float32(0.0):
+                s = max(Float32(0.0), min(Float32(1.0), (b * f - c * e) / denom))
+            else:
+                s = Float32(0.0)
+            t = (b * s + f) / e
+            if t < Float32(0.0):
+                t = Float32(0.0)
+                s = max(Float32(0.0), min(Float32(1.0), -c / a))
+            elif t > Float32(1.0):
+                t = Float32(1.0)
+                s = max(Float32(0.0), min(Float32(1.0), (b - c) / a))
+    var c1 = p1 + d1 * s
+    var c2 = p2 + d2 * t
+    var diff = c1 - c2
+    return (diff.dot(diff), c1, c2)
+
+
 def _support_pts(pts: List[Vec3], dir: Vec3) -> Vec3:
     var best = pts[0]
     var best_d = best.dot(dir)
@@ -601,6 +661,73 @@ def check_part_mating(
             best_pa = pa
             best_pb = q[1]
 
+    # 1b. Dual-BVH pruned exact edge-edge closest distance (catches skew edge-edge contacts/gaps
+    #     where the true surface minimum lies strictly in the interiors of two non-vertex edges)
+    if best_d2 > Float32(1.0e-12) and len(bvh_a.nodes) > 0 and len(bvh_b.nodes) > 0:
+        var estack_a = List[Int](capacity=128)
+        var estack_b = List[Int](capacity=128)
+        estack_a.append(0)
+        estack_b.append(0)
+        while len(estack_a) > 0 and best_d2 > Float32(1.0e-12):
+            var na_i = estack_a.pop()
+            var nb_i = estack_b.pop()
+            var na = bvh_a.nodes[na_i]
+            var nb = bvh_b.nodes[nb_i]
+            if _aabb_aabb_d2(na.bmin, na.bmax, nb.bmin, nb.bmax) >= best_d2:
+                continue
+            if na.count > 0 and nb.count > 0:
+                for ka in range(na.first, na.first + na.count):
+                    var ia = bvh_a.order[ka]
+                    var a0 = pa0[ia]; var a1 = pa1[ia]; var a2 = pa2[ia]
+                    var a_lo = Vec3(min(a0.x, min(a1.x, a2.x)), min(a0.y, min(a1.y, a2.y)), min(a0.z, min(a1.z, a2.z)))
+                    var a_hi = Vec3(max(a0.x, max(a1.x, a2.x)), max(a0.y, max(a1.y, a2.y)), max(a0.z, max(a1.z, a2.z)))
+                    for kb in range(nb.first, nb.first + nb.count):
+                        var ib = bvh_b.order[kb]
+                        var b0 = pb0[ib]; var b1 = pb1[ib]; var b2 = pb2[ib]
+                        var b_lo = Vec3(min(b0.x, min(b1.x, b2.x)), min(b0.y, min(b1.y, b2.y)), min(b0.z, min(b1.z, b2.z)))
+                        var b_hi = Vec3(max(b0.x, max(b1.x, b2.x)), max(b0.y, max(b1.y, b2.y)), max(b0.z, max(b1.z, b2.z)))
+                        if _aabb_aabb_d2(a_lo, a_hi, b_lo, b_hi) >= best_d2:
+                            continue
+                        var ae0: Array[Vec3, 3] = [a0, a1, a2]
+                        var ae1: Array[Vec3, 3] = [a1, a2, a0]
+                        var be0: Array[Vec3, 3] = [b0, b1, b2]
+                        var be1: Array[Vec3, 3] = [b1, b2, b0]
+                        for ei in range(3):
+                            for ej in range(3):
+                                var seg = _closest_pts_on_segments(ae0[ei], ae1[ei], be0[ej], be1[ej])
+                                if seg[0] < best_d2:
+                                    best_d2 = seg[0]
+                                    best_pa = seg[1]
+                                    best_pb = seg[2]
+            elif na.count == 0 and (nb.count > 0 or (na.bmax - na.bmin).length_squared() >= (nb.bmax - nb.bmin).length_squared()):
+                if na.left >= 0 and na.right >= 0:
+                    var dl = _aabb_aabb_d2(bvh_a.nodes[na.left].bmin, bvh_a.nodes[na.left].bmax, nb.bmin, nb.bmax)
+                    var dr = _aabb_aabb_d2(bvh_a.nodes[na.right].bmin, bvh_a.nodes[na.right].bmax, nb.bmin, nb.bmax)
+                    if dl < dr:
+                        if dr < best_d2: estack_a.append(na.right); estack_b.append(nb_i)
+                        if dl < best_d2: estack_a.append(na.left); estack_b.append(nb_i)
+                    else:
+                        if dl < best_d2: estack_a.append(na.left); estack_b.append(nb_i)
+                        if dr < best_d2: estack_a.append(na.right); estack_b.append(nb_i)
+                elif na.left >= 0:
+                    estack_a.append(na.left); estack_b.append(nb_i)
+                elif na.right >= 0:
+                    estack_a.append(na.right); estack_b.append(nb_i)
+            else:
+                if nb.left >= 0 and nb.right >= 0:
+                    var dl = _aabb_aabb_d2(na.bmin, na.bmax, bvh_b.nodes[nb.left].bmin, bvh_b.nodes[nb.left].bmax)
+                    var dr = _aabb_aabb_d2(na.bmin, na.bmax, bvh_b.nodes[nb.right].bmin, bvh_b.nodes[nb.right].bmax)
+                    if dl < dr:
+                        if dr < best_d2: estack_a.append(na_i); estack_b.append(nb.right)
+                        if dl < best_d2: estack_a.append(na_i); estack_b.append(nb.left)
+                    else:
+                        if dl < best_d2: estack_a.append(na_i); estack_b.append(nb.left)
+                        if dr < best_d2: estack_a.append(na_i); estack_b.append(nb.right)
+                elif nb.left >= 0:
+                    estack_a.append(na_i); estack_b.append(nb.left)
+                elif nb.right >= 0:
+                    estack_a.append(na_i); estack_b.append(nb.right)
+
     # 2. Dual-BVH triangle-triangle intersection traversal + local contact vertex gathering
     var local_a = List[Vec3]()
     var local_b = List[Vec3]()
@@ -676,17 +803,21 @@ def check_part_mating(
             res.penetration_depth = epa[1]
             sep_vec = epa[2]
         else:
-            # Fallback to local contact AABB min overlap if degenerate coplanar intersection
-            var la_min = local_a[0]; var la_max = local_a[0]
-            for i in range(1, len(local_a)):
-                var p = local_a[i]
-                la_min = Vec3(min(la_min.x, p.x), min(la_min.y, p.y), min(la_min.z, p.z))
-                la_max = Vec3(max(la_max.x, p.x), max(la_max.y, p.y), max(la_max.z, p.z))
-            var lb_min = local_b[0]; var lb_max = local_b[0]
-            for i in range(1, len(local_b)):
-                var p = local_b[i]
-                lb_min = Vec3(min(lb_min.x, p.x), min(lb_min.y, p.y), min(lb_min.z, p.z))
-                lb_max = Vec3(max(lb_max.x, p.x), max(lb_max.y, p.y), max(lb_max.z, p.z))
+            # Fallback to local contact AABB min overlap if degenerate coplanar or nested containment
+            var la_min = ba[0]; var la_max = ba[1]
+            if len(local_a) > 0:
+                la_min = local_a[0]; la_max = local_a[0]
+                for i in range(1, len(local_a)):
+                    var p = local_a[i]
+                    la_min = Vec3(min(la_min.x, p.x), min(la_min.y, p.y), min(la_min.z, p.z))
+                    la_max = Vec3(max(la_max.x, p.x), max(la_max.y, p.y), max(la_max.z, p.z))
+            var lb_min = bb[0]; var lb_max = bb[1]
+            if len(local_b) > 0:
+                lb_min = local_b[0]; lb_max = local_b[0]
+                for i in range(1, len(local_b)):
+                    var p = local_b[i]
+                    lb_min = Vec3(min(lb_min.x, p.x), min(lb_min.y, p.y), min(lb_min.z, p.z))
+                    lb_max = Vec3(max(lb_max.x, p.x), max(lb_max.y, p.y), max(lb_max.z, p.z))
             var lox = max(Float32(1.0e-4), min(la_max.x, lb_max.x) - max(la_min.x, lb_min.x))
             var loy = max(Float32(1.0e-4), min(la_max.y, lb_max.y) - max(la_min.y, lb_min.y))
             var loz = max(Float32(1.0e-4), min(la_max.z, lb_max.z) - max(la_min.z, lb_min.z))

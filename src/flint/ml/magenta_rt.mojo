@@ -39,17 +39,28 @@ shared machine): LM 17 ms (fp32) / 8.6 ms (int8) per 40 ms frame on the CPU; Spe
 22 ms on the CPU, 4.4 ms on the GPU; int8 LM + GPU codec runs at RTF 0.33.
 """
 
+from std.atomic import Atomic, Ordering
 from std.math import sqrt, exp, log, tanh, sin, cos
 from std.ffi import external_call
+from std.sys.info import size_of
 from std.time import perf_counter_ns
+from flint.app.engine_app import (
+    EngineApp,
+    EnginePlugin,
+    Resource,
+    Resources,
+    STAGE_POST_UPDATE,
+)
+from flint.audio.pcm_stream import PcmStreamRing
+from flint.audio.server import AudioServer, BUS_MUSIC
 from flint.core.jobs import JobPool, default_worker_count
+from flint.ecs.world import ParallelCommands, World, comp_hash64
 from flint.ml.llm.safetensors import SafeTensors, SafeTensor, widen_to_f32
 from flint.ml.llm.quant import QMat, Q_F32, Q_INT8, Q_INT4, qmatmul
 from flint.ml.jax_random import JaxKey, prng_key, fold_in, gumbel
 from flint.ml.audio_codec import FBuf, fp, copy_floats, SpectroStreamDecoder, SS_FRAME_SAMPLES
 from flint.ml.audio_codec_gpu import SpectroStreamGpu
 from flint.ml.musiccoca import MusicCoCaText, blend_embeddings
-from flint.audio.pcm_stream import PcmStreamRing
 
 comptime MRT_SAMPLE_RATE: Int = 48000
 comptime MRT_FRAME_RATE: Int = 25
@@ -909,3 +920,228 @@ struct MagentaRtStream(Movable):
             _ = ring.write(Int(self.frame.unsafe_ptr()), SS_FRAME_SAMPLES)
             made += 1
         return made
+
+
+# ------------------------------------------------------------------- ECS Plugin + JobPool Worker
+
+struct _MagentaRtWorkerBox(Movable):
+    """Heap-pinned state accessed asynchronously by the `JobPool` MagentaRT pump worker."""
+    var stream_ptr: Int
+    var ring: PcmStreamRing
+    var max_frames_per_pump: Int
+    var in_flight_addr: Int
+    var frames_pumped_addr: Int
+    var pending_prompt: String
+    var pending_morph_sec: Float64
+    var has_pending_prompt: Bool
+
+    def __init__(out self, ring_frames: Int = 48000, max_frames_per_pump: Int = 4):
+        self.stream_ptr = 0
+        self.ring = PcmStreamRing.create(max(SS_FRAME_SAMPLES * 4, ring_frames))
+        self.max_frames_per_pump = max(1, max_frames_per_pump)
+        self.in_flight_addr = external_call["calloc", Int](Int(1), Int(64))
+        self.frames_pumped_addr = external_call["calloc", Int](Int(1), Int(64))
+        self.pending_prompt = String("")
+        self.pending_morph_sec = 0.0
+        self.has_pending_prompt = False
+
+    def __deinit__(deinit self):
+        if self.in_flight_addr != 0:
+            external_call["free", NoneType](self.in_flight_addr)
+        if self.frames_pumped_addr != 0:
+            external_call["free", NoneType](self.frames_pumped_addr)
+        if self.stream_ptr != 0:
+            var sp = Pointer[MagentaRtStream, MutAnyOrigin](unsafe_from_address=self.stream_ptr)
+            var owned_s = __get_address_as_owned_value(sp._mlir_value)
+            _ = owned_s^
+            external_call["free", NoneType](self.stream_ptr)
+        self.ring.destroy()
+
+
+def _magenta_rt_pump_job(ctx: Int, _chunk: Int):
+    """Background `JobPool` worker pumping `MagentaRtStream.pump(ring)` into `AudioServer`."""
+    if ctx == 0:
+        return
+    ref box = Pointer[_MagentaRtWorkerBox, MutAnyOrigin](unsafe_from_address=ctx)[unsafe_offset=0]
+    if box.stream_ptr != 0:
+        ref stream = Pointer[MagentaRtStream, MutAnyOrigin](unsafe_from_address=box.stream_ptr)[unsafe_offset=0]
+        if box.has_pending_prompt:
+            stream.set_prompt(box.pending_prompt, box.pending_morph_sec)
+            box.has_pending_prompt = False
+        try:
+            var produced = stream.pump(box.ring, box.max_frames_per_pump)
+            if produced > 0 and box.frames_pumped_addr != 0:
+                var fp_atom = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=box.frames_pumped_addr)
+                _ = fp_atom[unsafe_offset=0].fetch_add(Int64(produced))
+        except:
+            pass
+    if box.in_flight_addr != 0:
+        Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=box.in_flight_addr)[unsafe_offset=0].store[
+            ordering=Ordering.RELEASE
+        ](Int64(0))
+
+
+struct MagentaRtMusicResource(Resource, Movable):
+    """ECS `Resource` driving a background `JobPool` `MagentaRtStream` -> `AudioServer.add_pcm_stream`."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.ml.MagentaRtMusicResource")
+
+    var box_addr: Int
+    var bus_id: Int
+    var gain: Float32
+    var stream_attached: Bool
+    var worker_dispatches: Int
+
+    def __init__(
+        out self,
+        bus_id: Int = BUS_MUSIC,
+        gain: Float32 = Float32(0.85),
+        ring_frames: Int = 48000,
+        max_frames_per_pump: Int = 4,
+    ):
+        var addr = external_call["calloc", Int](Int(1), size_of[_MagentaRtWorkerBox]())
+        if addr != 0:
+            var p = Pointer[_MagentaRtWorkerBox, MutAnyOrigin](unsafe_from_address=addr)
+            __get_address_as_uninit_lvalue(p._mlir_value) = _MagentaRtWorkerBox(
+                ring_frames, max_frames_per_pump
+            )
+        self.box_addr = addr
+        self.bus_id = bus_id
+        self.gain = gain
+        self.stream_attached = False
+        self.worker_dispatches = 0
+
+    def __moveinit__(out self, deinit existing: Self):
+        self.box_addr = existing.box_addr
+        self.bus_id = existing.bus_id
+        self.gain = existing.gain
+        self.stream_attached = existing.stream_attached
+        self.worker_dispatches = existing.worker_dispatches
+
+    def __deinit__(deinit self):
+        if self.box_addr != 0:
+            var p = Pointer[_MagentaRtWorkerBox, MutAnyOrigin](unsafe_from_address=self.box_addr)
+            var owned_b = __get_address_as_owned_value(p._mlir_value)
+            _ = owned_b^
+            external_call["free", NoneType](self.box_addr)
+
+    def attach_stream(mut self, var stream: MagentaRtStream):
+        """Takes ownership of a loaded `MagentaRtStream` for async `JobPool` pumping."""
+        if self.box_addr == 0:
+            return
+        ref box = Pointer[_MagentaRtWorkerBox, MutAnyOrigin](unsafe_from_address=self.box_addr)[unsafe_offset=0]
+        if box.stream_ptr != 0:
+            var old_p = Pointer[MagentaRtStream, MutAnyOrigin](unsafe_from_address=box.stream_ptr)
+            var owned_old = __get_address_as_owned_value(old_p._mlir_value)
+            _ = owned_old^
+            external_call["free", NoneType](box.stream_ptr)
+            box.stream_ptr = 0
+        var saddr = external_call["calloc", Int](Int(1), size_of[MagentaRtStream]())
+        if saddr != 0:
+            var sp = Pointer[MagentaRtStream, MutAnyOrigin](unsafe_from_address=saddr)
+            __get_address_as_uninit_lvalue(sp._mlir_value) = stream^
+            box.stream_ptr = saddr
+
+    def is_loaded(self) -> Bool:
+        if self.box_addr == 0:
+            return False
+        return Pointer[_MagentaRtWorkerBox, ImmutAnyOrigin](unsafe_from_address=self.box_addr)[unsafe_offset=0].stream_ptr != 0
+
+    def set_prompt(mut self, text: String, morph_seconds: Float64 = 2.0):
+        """Queues a style prompt update applied safely on the `JobPool` worker before the next pump."""
+        if self.box_addr == 0:
+            return
+        ref box = Pointer[_MagentaRtWorkerBox, MutAnyOrigin](unsafe_from_address=self.box_addr)[unsafe_offset=0]
+        box.pending_prompt = text
+        box.pending_morph_sec = morph_seconds
+        box.has_pending_prompt = True
+
+    def ring_copy(self) -> PcmStreamRing:
+        if self.box_addr == 0:
+            return PcmStreamRing()
+        return Pointer[_MagentaRtWorkerBox, ImmutAnyOrigin](unsafe_from_address=self.box_addr)[unsafe_offset=0].ring
+
+    def frames_pumped(self) -> Int:
+        if self.box_addr == 0:
+            return 0
+        ref box = Pointer[_MagentaRtWorkerBox, ImmutAnyOrigin](unsafe_from_address=self.box_addr)[unsafe_offset=0]
+        if box.frames_pumped_addr == 0:
+            return 0
+        return Int(
+            Pointer[Atomic[Int64], ImmutAnyOrigin](unsafe_from_address=box.frames_pumped_addr)[unsafe_offset=0].load()
+        )
+
+
+def _sys_magenta_rt_pump(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    ref resources = res_ptr[unsafe_offset=0]
+    var mr_opt = resources.get_ptr_mut[MagentaRtMusicResource]()
+    if not mr_opt:
+        return
+    ref mr = mr_opt.value()[unsafe_offset=0]
+    if mr.box_addr == 0:
+        return
+    ref box = Pointer[_MagentaRtWorkerBox, MutAnyOrigin](unsafe_from_address=mr.box_addr)[unsafe_offset=0]
+    if not mr.stream_attached:
+        var srv_opt = resources.get_ptr_mut[AudioServer]()
+        if srv_opt:
+            _ = srv_opt.value()[unsafe_offset=0].add_pcm_stream(box.ring, mr.bus_id, mr.gain)
+            mr.stream_attached = True
+    if box.stream_ptr == 0 or box.ring.free_frames() < SS_FRAME_SAMPLES:
+        return
+    if box.in_flight_addr == 0:
+        return
+    var infl = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=box.in_flight_addr)
+    if infl[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != Int64(0):
+        return
+    infl[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(1))
+    mr.worker_dispatches += 1
+    ref pool = pool_ptr[unsafe_offset=0]
+    var job = pool.create(_magenta_rt_pump_job, mr.box_addr, chunks=1)
+    if job >= 0:
+        pool.submit(job)
+    else:
+        _magenta_rt_pump_job(mr.box_addr, 0)
+
+
+struct MagentaRtMusicPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
+    """Installs `MagentaRtMusicResource` and its `JobPool` async `MagentaRtStream.pump(ring)` ->
+    `AudioServer.add_pcm_stream` system."""
+    var bus_id: Int
+    var gain: Float32
+    var ring_frames: Int
+    var max_frames_per_pump: Int
+
+    def __init__(
+        out self,
+        bus_id: Int = BUS_MUSIC,
+        gain: Float32 = Float32(0.85),
+        ring_frames: Int = 48000,
+        max_frames_per_pump: Int = 4,
+    ):
+        self.bus_id = bus_id
+        self.gain = gain
+        self.ring_frames = ring_frames
+        self.max_frames_per_pump = max_frames_per_pump
+
+    def build(self, mut app: EngineApp):
+        if not app.resources.has[MagentaRtMusicResource]():
+            app.insert_resource[MagentaRtMusicResource](
+                MagentaRtMusicResource(self.bus_id, self.gain, self.ring_frames, self.max_frames_per_pump)
+            )
+        if app.has_system(STAGE_POST_UPDATE, "flint.ml.magenta_rt_pump"):
+            return
+        var r_writes = List[UInt64]()
+        r_writes.append(MagentaRtMusicResource.RESOURCE_ID)
+        r_writes.append(AudioServer.RESOURCE_ID)
+        _ = app.add_system(
+            STAGE_POST_UPDATE,
+            "flint.ml.magenta_rt_pump",
+            _sys_magenta_rt_pump,
+            exclusive=False,
+            res_writes=r_writes,
+        )

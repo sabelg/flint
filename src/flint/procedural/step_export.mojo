@@ -565,7 +565,24 @@ def export_brep_assembly_tree_step(
         ref inst = assembly.instances[ii]
         if not inst.visible or inst.solid_index < 0 or inst.solid_index >= len(assembly.solids):
             continue
-        var s = assembly.world_solid(inst.id)
+        # Export the solid in its LOCAL part frame so `ITEM_DEFINED_TRANSFORMATION`
+        # applies `inst.rotation` and `inst.translation` exactly once (no double-transform!).
+        var s = assembly.solids[inst.solid_index].copy()
+        if (
+            abs(inst.scale.x - Float32(1.0)) > Float32(1.0e-6)
+            or abs(inst.scale.y - Float32(1.0)) > Float32(1.0e-6)
+            or abs(inst.scale.z - Float32(1.0)) > Float32(1.0e-6)
+        ):
+            for vi in range(len(s.vertices)):
+                var p = s.vertex_f64(vi)
+                var sp = Vec3d(
+                    p.x * Float64(inst.scale.x),
+                    p.y * Float64(inst.scale.y),
+                    p.z * Float64(inst.scale.z),
+                )
+                s.vertices[vi] = sp.to_vec3()
+                if vi < len(s.vertices_f64):
+                    s.vertices_f64[vi] = sp
         var pname = _step_escape(inst.id if inst.id.byte_length() > 0 else "Inst_" + String(ii))
         var prod_id = next_id; next_id += 1
         lines.append("#" + String(prod_id) + "=PRODUCT('" + pname + "','" + pname + "','',(#3));")
@@ -580,9 +597,12 @@ def export_brep_assembly_tree_step(
         var nauo_pds_id = next_id; next_id += 1
         lines.append("#" + String(nauo_pds_id) + "=PRODUCT_DEFINITION_SHAPE('','',#" + String(nauo_id) + ");")
 
-        # Instance placement AXIS2_PLACEMENT_3D + ITEM_DEFINED_TRANSFORMATION
+        # Instance placement AXIS2_PLACEMENT_3D + ITEM_DEFINED_TRANSFORMATION.
+        # In Z-up STEP space (`z_up=True`), `#17`'s Z axis `(0,0,1)` maps from Flint +Y `(0,1,0)`,
+        # and `#17`'s X ref_direction `(1,0,0)` maps from Flint +X `(1,0,0)`.
         var t_pt = _convert_pt_f64(Vec3d(Float64(inst.translation.x), Float64(inst.translation.y), Float64(inst.translation.z)), scale, z_up)
-        var z_dir = _convert_dir(inst.rotation.rotate(Vec3(0.0, 0.0, 1.0)), z_up)
+        var local_up = Vec3(0.0, 1.0, 0.0) if z_up else Vec3(0.0, 0.0, 1.0)
+        var z_dir = _convert_dir(inst.rotation.rotate(local_up), z_up)
         var x_dir = _convert_dir(inst.rotation.rotate(Vec3(1.0, 0.0, 0.0)), z_up)
         var ip_id = next_id; next_id += 1
         lines.append("#" + String(ip_id) + "=CARTESIAN_POINT('',(" + _step_f6(t_pt[0]) + "," + _step_f6(t_pt[1]) + "," + _step_f6(t_pt[2]) + "));")
@@ -786,7 +806,7 @@ def export_brep_assembly_tree_step(
         var msb_id = next_id; next_id += 1
         lines.append("#" + String(msb_id) + "=MANIFOLD_SOLID_BREP('" + pname + "',#" + String(sh_id) + ");")
         var part_rep_id = next_id; next_id += 1
-        lines.append("#" + String(part_rep_id) + "=ADVANCED_BREP_SHAPE_REPRESENTATION('" + pname + "',(#" + String(msb_id) + ",#" + String(pl_id) + "),#13);")
+        lines.append("#" + String(part_rep_id) + "=ADVANCED_BREP_SHAPE_REPRESENTATION('" + pname + "',(#" + String(msb_id) + ",#17),#13);")
         var part_sdr_id = next_id; next_id += 1
         lines.append("#" + String(part_sdr_id) + "=SHAPE_DEFINITION_REPRESENTATION(#" + String(pds_id) + ",#" + String(part_rep_id) + ");")
         var rrwt_id = next_id; next_id += 1

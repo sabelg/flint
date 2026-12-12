@@ -703,7 +703,7 @@ struct BiomeAudioComponent(SerializableComponent, ImplicitlyCopyable):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "BiomeAudioComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("ABIO")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var weather: BiomeWeatherState
     var gain: Float32
@@ -736,10 +736,11 @@ struct BiomeAudioComponent(SerializableComponent, ImplicitlyCopyable):
         out.f32(self.weather.time_of_day_01)
         out.f32(self.gain)
         out.boolean(self.enabled)
+        out.f32(self.radius_m)
+        out.f32(self.weight)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        _ = version
         var ws = reader.f32()
         var wd = reader.vec3()
         var gu = reader.f32()
@@ -750,9 +751,14 @@ struct BiomeAudioComponent(SerializableComponent, ImplicitlyCopyable):
         var td = reader.f32()
         var gn = reader.f32()
         var en = reader.boolean()
+        var rad = Float32(0.0)
+        var wt = Float32(1.0)
+        if version >= 2:
+            rad = reader.f32()
+            wt = reader.f32()
         if reader.failed:
             raise Error("BiomeAudioComponent: truncated blob")
-        return Self(BiomeWeatherState(ws, wd, gu, rn, fo, we, sm, td), gn, en)
+        return Self(BiomeWeatherState(ws, wd, gu, rn, fo, we, sm, td), gn, en, rad, wt)
 
     def write_json(self) -> String:
         return (
@@ -766,6 +772,8 @@ struct BiomeAudioComponent(SerializableComponent, ImplicitlyCopyable):
             + ", \"time_of_day_01\": " + _f32_s(self.weather.time_of_day_01)
             + ", \"gain\": " + _f32_s(self.gain)
             + ", \"enabled\": " + ("true" if self.enabled else "false")
+            + ", \"radius_m\": " + _f32_s(self.radius_m)
+            + ", \"weight\": " + _f32_s(self.weight)
             + "}"
         )
 
@@ -785,6 +793,8 @@ struct BiomeAudioComponent(SerializableComponent, ImplicitlyCopyable):
             weather=w,
             gain=Float32(doc.number(doc.object_get(node, "gain"), 1.0)),
             enabled=doc.boolean(doc.object_get(node, "enabled"), True),
+            radius_m=Float32(doc.number(doc.object_get(node, "radius_m"), 0.0)),
+            weight=Float32(doc.number(doc.object_get(node, "weight"), 1.0)),
         )
 
 

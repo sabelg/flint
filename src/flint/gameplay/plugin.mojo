@@ -42,16 +42,11 @@ from flint.gameplay.dialogue_quest import (
     QuestLogComponent,
 )
 from flint.gameplay.inventory_save import (
+    GameplayCatalogResource,
     InventoryComponent,
     ItemCatalog,
     SaveSlotManager,
     register_gameplay_codecs,
-)
-from flint.narrative.kit import (
-    NarrativeResource,
-    compile_dialogue_to_gameplay,
-    compile_items_to_gameplay,
-    compile_quest_to_gameplay,
 )
 from flint.nav.plugin import NavPluginStateResource
 from flint.nav.streaming_cache import StreamingNavTileCache
@@ -107,7 +102,7 @@ def register_gameplay_components(mut world: World):
     _register_gameplay_bin_hooks[HurtboxComponent](world)
     _register_gameplay_bin_hooks[QuestLogComponent](world)
     _register_gameplay_bin_hooks[InventoryComponent](world)
-    _ = world.register_component[DialogueRunnerComponent]()
+    _register_gameplay_bin_hooks[DialogueRunnerComponent](world)
 
 
 struct GameplayEventBus(Resource, Movable):
@@ -132,52 +127,6 @@ struct GameplayEventBus(Resource, Movable):
         self.total_quests_completed = 0
         self.total_dialogue_steps = 0
         self.fixed_ticks_stepped = 0
-
-
-struct GameplayCatalogResource(Resource, Movable):
-    """Shared item catalog, quest registry, dialogue graphs, and save-slot manager for live ECS gameplay."""
-    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.gameplay.GameplayCatalogResource")
-
-    var items: ItemCatalog
-    var quests: List[QuestDef]
-    var dialogues: List[DialogueGraph]
-    var saves: SaveSlotManager
-
-    def __init__(out self, save_dir: String = ""):
-        self.items = ItemCatalog()
-        self.quests = List[QuestDef]()
-        self.dialogues = List[DialogueGraph]()
-        self.saves = SaveSlotManager(save_dir)
-
-    def add_dialogue(mut self, var graph: DialogueGraph):
-        for i in range(len(self.dialogues)):
-            if self.dialogues[i].graph_id == graph.graph_id:
-                self.dialogues[i] = graph^
-                return
-        self.dialogues.append(graph^)
-
-    def find_dialogue(self, graph_id: String) -> Int:
-        for i in range(len(self.dialogues)):
-            if self.dialogues[i].graph_id == graph_id:
-                return i
-        return -1
-
-    def import_from_narrative(mut self, nar: NarrativeResource):
-        """Compiles all `.flitems`, `.fldlg` dialogues, and `.flquest` quests from `NarrativeResource`
-        into canonical live gameplay assets at load time (zero per-tick sync shim)."""
-        _ = compile_items_to_gameplay(nar.items, self.items)
-        for i in range(len(nar.dialogues)):
-            var compiled = compile_dialogue_to_gameplay(nar.dialogues[i])
-            self.add_dialogue(compiled[0].copy())
-        for i in range(len(nar.quests.quests)):
-            var cq = compile_quest_to_gameplay(nar.quests.quests[i])
-            var exists = False
-            for j in range(len(self.quests)):
-                if self.quests[j].quest_id == cq.quest_id:
-                    exists = True
-                    break
-            if not exists:
-                self.quests.append(cq^)
 
 
 def _world_point_for_entity(world: World, e: Entity, local_offset: Vec3) -> Vec3:
@@ -543,7 +492,8 @@ struct GameplayPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_ht = app.world.bit_for[HurtboxComponent]()
         var b_ql = app.world.bit_for[QuestLogComponent]()
         var b_iv = app.world.bit_for[InventoryComponent]()
-        var all_g = b_cs.union(b_hb).union(b_ht).union(b_ql).union(b_iv)
+        var b_dr = app.world.bit_for[DialogueRunnerComponent]()
+        var all_g = b_cs.union(b_hb).union(b_ht).union(b_ql).union(b_iv).union(b_dr)
 
         if not _has_gameplay_system(app, STAGE_FIXED_UPDATE, "flint.gameplay.fixed"):
             _ = app.add_system(
