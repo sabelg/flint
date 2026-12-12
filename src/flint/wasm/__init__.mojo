@@ -4,7 +4,21 @@ Provides a zero-malloc Arena-ECS + 6-DOF rigid-body/vehicle/character dynamics k
 and mobile/gamepad/gyro input ABI compiling identically on native Linux/macOS/Windows
 and freestanding `wasm32-unknown-unknown` via `tools/sketch_wasm.py --mode world-runtime`.
 """
+from flint.wasm.arena_alloc import (
+    WASM_ARENA_ALIGN,
+    WASM_ARENA_MAGIC,
+    WASM_ARENA_MAX_BLOCKS,
+    WasmArenaBlock,
+    WasmSharedArena,
+    flint_arena_alloc,
+    flint_arena_free,
+    flint_arena_init,
+    flint_arena_size,
+    flint_arena_used_bytes,
+)
 from flint.wasm.world_runtime import (
+    WASM_BROADPHASE_BUCKETS,
+    WASM_BROADPHASE_CELL_SIZE,
     WASM_COMP_CHARACTER,
     WASM_COMP_COLLIDER,
     WASM_COMP_RENDER,
@@ -27,11 +41,15 @@ from flint.wasm.world_runtime import (
     flint_world_add_joint,
     flint_world_alive_count,
     flint_world_apply_impulse,
+    flint_world_attach_pcg,
     flint_world_attach_vehicle,
+    flint_world_broadphase_checks,
     flint_world_despawn,
+    flint_world_eval_sdf,
     flint_world_get_body_pos,
     flint_world_get_body_rot,
     flint_world_init,
+    flint_world_sample_terrain_height,
     flint_world_set_input,
     flint_world_set_touch,
     flint_world_set_vehicle_input,
@@ -39,8 +57,10 @@ from flint.wasm.world_runtime import (
     flint_world_set_virtual_stick,
     flint_world_size,
     flint_world_spawn_body,
+    flint_world_spawn_character,
     flint_world_state_hash,
     flint_world_step,
+    flint_world_step_character,
     flint_world_sync_transform_count,
     flint_world_sync_transforms_ptr,
 )

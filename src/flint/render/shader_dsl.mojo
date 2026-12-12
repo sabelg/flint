@@ -10,6 +10,7 @@ SPIR-V 1.5 directly through `AaaSpirvModule`.
 from std.collections import Dict
 from std.math import floor, isfinite, max, min
 from std.memory import bitcast
+from std.utils import StaticTuple
 from flint.core.math import Vec3
 from flint.devtools.tweaks import TweakPanel
 from flint.render.spirv import (
@@ -2023,6 +2024,12 @@ comptime IR_OP_SUBGROUP_BALLOT: Int = 121
 comptime IR_OP_SUBGROUP_ELECT: Int = 122
 comptime IR_OP_STAGE_INPUT: Int = 123
 comptime IR_OP_STAGE_OUTPUT: Int = 124
+comptime IR_OP_MAT4_CONSTRUCT: Int = 125
+comptime IR_OP_MAT4_MUL_VEC4: Int = 126
+comptime IR_OP_MAT4_MUL_MAT4: Int = 127
+comptime IR_OP_IMAGE_LOAD_RGBA: Int = 128
+comptime IR_OP_IMAGE_STORE_RGBA: Int = 129
+comptime IR_OP_SAMPLE_2D: Int = 130
 
 
 struct IrOp:
@@ -2253,10 +2260,25 @@ struct IrStageMeta(Copyable, ImplicitlyCopyable, Movable):
         self.shading_model = 0
 
 
+struct IrImageDecl(Copyable, Movable):
+    """Typed 2D storage-image binding (`rgba16f` / `rgba32f`) in `ShaderIrGraph` v2."""
+    var binding: Int
+    var name: String
+    var format_code: UInt32
+    var read_only: Bool
+
+    def __init__(out self, binding: Int = 0, name: String = "img0", format_code: UInt32 = IMAGE_FORMAT_RGBA16F, read_only: Bool = False):
+        self.binding = binding
+        self.name = name
+        self.format_code = format_code
+        self.read_only = read_only
+
+
 @fieldwise_init
 struct IrOptStats(Copyable, ImplicitlyCopyable, Movable):
-    """Counters from `ShaderIrGraph.optimize_ir()` (constant folding, CSE, DCE)."""
+    """Counters from `ShaderIrGraph.optimize_ir()` (constant folding, mem2reg, dominator CSE, DCE)."""
     var const_folded: Int
+    var mem2reg_promoted: Int
     var cse_eliminated: Int
     var dce_removed: Int
     var dead_inputs_removed: Int
@@ -2264,6 +2286,7 @@ struct IrOptStats(Copyable, ImplicitlyCopyable, Movable):
 
     def __init__(out self):
         self.const_folded = 0
+        self.mem2reg_promoted = 0
         self.cse_eliminated = 0
         self.dce_removed = 0
         self.dead_inputs_removed = 0
@@ -2357,6 +2380,7 @@ def _ir_op_is_side_effect(op: Int) -> Bool:
         or op == IR_OP_SUBGROUP_BALLOT
         or op == IR_OP_SUBGROUP_ELECT
         or op == IR_OP_STAGE_OUTPUT
+        or op == IR_OP_IMAGE_STORE_RGBA
     )
 
 
@@ -2381,6 +2405,7 @@ def _ir_op_is_pure_cse(op: Int) -> Bool:
         or op == IR_OP_CONSTRUCT_VEC2 or op == IR_OP_CONSTRUCT_VEC3
         or op == IR_OP_CONSTRUCT_VEC4 or op == IR_OP_CONSTRUCT_UVEC2
         or op == IR_OP_EXTRACT or op == IR_OP_VEC_DOT or op == IR_OP_VEC_CROSS
+        or op == IR_OP_MAT4_CONSTRUCT or op == IR_OP_MAT4_MUL_VEC4 or op == IR_OP_MAT4_MUL_MAT4
     ):
         return True
     return False
@@ -2388,7 +2413,7 @@ def _ir_op_is_pure_cse(op: Int) -> Bool:
 
 struct ShaderIrGraph(Copyable, Movable):
     """Structured SSA intermediate representation (`ShaderIrGraph` v2) with typed bindings,
-    workgroup LDS, `IrBlock` structure, and DCE / CSE / constant-folding optimization passes."""
+    storage images, workgroup LDS, `IrBlock` structure, and mem2reg / dominator CSE / DCE passes."""
     var name: String
     var inputs: List[ShaderIrInput]
     var outputs: List[ShaderIrOutput]
@@ -2398,9 +2423,11 @@ struct ShaderIrGraph(Copyable, Movable):
     var uses_sample_grad: Bool
     var uses_wpo: Bool
     var is_portable: Bool
+    var direct_authored: Bool
     var non_portable_reason: String
     var stage_meta: IrStageMeta
     var buffers: List[IrBufferBinding]
+    var images: List[IrImageDecl]
     var lds_arrays: List[IrLdsDecl]
     var blocks: List[IrBlock]
     var push_word_count: Int
@@ -2416,9 +2443,11 @@ struct ShaderIrGraph(Copyable, Movable):
         self.uses_sample_grad = False
         self.uses_wpo = False
         self.is_portable = True
+        self.direct_authored = False
         self.non_portable_reason = String("")
         self.stage_meta = IrStageMeta()
         self.buffers = List[IrBufferBinding]()
+        self.images = List[IrImageDecl]()
         self.lds_arrays = List[IrLdsDecl]()
         self.blocks = List[IrBlock]()
         self.push_word_count = 0
@@ -2724,23 +2753,41 @@ struct ShaderIrGraph(Copyable, Movable):
         self.opt_stats.const_folded += folded
         return folded
 
-    def run_cse(mut self) -> Int:
-        """Common Subexpression Elimination over pure SSA instructions within structured scopes."""
-        var expr_table = Dict[String, UInt32]()
-        var remap = Dict[Int, UInt32]()
-        var eliminated = 0
+    def run_mem2reg(mut self) -> Int:
+        """Promotes non-loop local `IR_OP_VAR_F32`/`IR_OP_VAR_U32` load/store sequences to pure SSA values."""
+        var n = len(self.insts)
+        if n == 0:
+            return 0
+        # Identify variables written inside any control-flow block (if/else/loop); keep those in memory.
+        var var_ids = Dict[Int, Bool]()
+        var var_in_cf = Dict[Int, Bool]()
         var depth = 0
+        for i in range(n):
+            var op = self.insts[i].op
+            if op == IR_OP_VAR_F32 or op == IR_OP_VAR_U32:
+                var_ids[Int(self.insts[i].result_id)] = True
+            elif op == IR_OP_IF_BEGIN or op == IR_OP_LOOP_BEGIN:
+                depth += 1
+            elif op == IR_OP_IF_END or op == IR_OP_LOOP_END:
+                depth = max(0, depth - 1)
+            elif op == IR_OP_STORE_VAR:
+                if depth > 0:
+                    var_in_cf[Int(self.insts[i].a)] = True
 
-        for i in range(len(self.insts)):
+        var cur_val = Dict[Int, UInt32]()
+        var remap = Dict[Int, UInt32]()
+        var promoted = 0
+        var still_loaded = Dict[Int, Bool]()
+        depth = 0
+
+        for i in range(n):
             ref ins = self.insts[i]
             var op = ins.op
-            if op == IR_OP_IF_BEGIN or op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_BEGIN or op == IR_OP_LOOP_END or op == IR_OP_WORKGROUP_BARRIER:
-                if op == IR_OP_IF_BEGIN or op == IR_OP_LOOP_BEGIN:
-                    depth += 1
-                elif op == IR_OP_IF_END or op == IR_OP_LOOP_END:
-                    depth = max(0, depth - 1)
-                if depth > 0 or op == IR_OP_WORKGROUP_BARRIER:
-                    expr_table.clear()
+            if op == IR_OP_IF_BEGIN or op == IR_OP_LOOP_BEGIN:
+                depth += 1
+                continue
+            elif op == IR_OP_IF_END or op == IR_OP_LOOP_END:
+                depth = max(0, depth - 1)
                 continue
             if ins.a != 0:
                 ins.a = self._remap_id(remap, ins.a)
@@ -2751,7 +2798,80 @@ struct ShaderIrGraph(Copyable, Movable):
             if ins.d != 0:
                 ins.d = self._remap_id(remap, ins.d)
 
-            if depth != 0 or ins.result_id == 0:
+            if op == IR_OP_STORE_VAR:
+                var vid = Int(ins.a)
+                if (vid in var_ids) and not (vid in var_in_cf) and depth == 0:
+                    cur_val[vid] = ins.b
+                    ins.op = IR_OP_NOP
+                    ins.a = 0
+                    ins.b = 0
+                    promoted += 1
+            elif op == IR_OP_LOAD_VAR:
+                var vid = Int(ins.a)
+                if (vid in var_ids) and not (vid in var_in_cf):
+                    var val = cur_val.get(vid)
+                    if val:
+                        remap[Int(ins.result_id)] = val.value()
+                        ins.op = IR_OP_NOP
+                        ins.result_id = 0
+                        ins.a = 0
+                        promoted += 1
+                    else:
+                        still_loaded[vid] = True
+                else:
+                    still_loaded[vid] = True
+
+        # Clean up dead var declarations that were fully promoted
+        for i in range(n):
+            var op = self.insts[i].op
+            if op == IR_OP_VAR_F32 or op == IR_OP_VAR_U32:
+                var vid = Int(self.insts[i].result_id)
+                if not (vid in var_in_cf) and not (vid in still_loaded) and (vid in cur_val):
+                    self.insts[i].op = IR_OP_NOP
+                    self.insts[i].result_id = 0
+
+        self._apply_remap(remap)
+        self.opt_stats.mem2reg_promoted += promoted
+        return promoted
+
+    def run_cse(mut self) -> Int:
+        """Dominator-scoped Common Subexpression Elimination across structured control flow."""
+        var scope_stack = List[Dict[String, UInt32]]()
+        scope_stack.append(Dict[String, UInt32]())
+        var remap = Dict[Int, UInt32]()
+        var eliminated = 0
+
+        for i in range(len(self.insts)):
+            ref ins = self.insts[i]
+            var op = ins.op
+            if op == IR_OP_IF_BEGIN or op == IR_OP_LOOP_BEGIN:
+                if ins.a != 0:
+                    ins.a = self._remap_id(remap, ins.a)
+                scope_stack.append(Dict[String, UInt32]())
+                continue
+            elif op == IR_OP_ELSE:
+                if len(scope_stack) > 1:
+                    _ = scope_stack.pop()
+                scope_stack.append(Dict[String, UInt32]())
+                continue
+            elif op == IR_OP_IF_END or op == IR_OP_LOOP_END:
+                if len(scope_stack) > 1:
+                    _ = scope_stack.pop()
+                continue
+            elif op == IR_OP_WORKGROUP_BARRIER:
+                # Barrier fences memory; pure SSA expressions remain valid, so keep dominating scopes intact.
+                continue
+
+            if ins.a != 0:
+                ins.a = self._remap_id(remap, ins.a)
+            if ins.b != 0:
+                ins.b = self._remap_id(remap, ins.b)
+            if ins.c != 0:
+                ins.c = self._remap_id(remap, ins.c)
+            if ins.d != 0:
+                ins.d = self._remap_id(remap, ins.d)
+
+            if ins.result_id == 0:
                 continue
             if _ir_op_is_pure_cse(op):
                 var a = ins.a
@@ -2762,6 +2882,7 @@ struct ShaderIrGraph(Copyable, Movable):
                     or op == IR_OP_IADD or op == IR_OP_IMUL or op == IR_OP_BIT_AND or op == IR_OP_BIT_OR
                     or op == IR_OP_BIT_XOR or op == IR_OP_IEQ or op == IR_OP_INE
                     or op == IR_OP_LOGICAL_AND or op == IR_OP_LOGICAL_OR
+                    or op == IR_OP_SADD or op == IR_OP_SMUL or op == IR_OP_VEC_DOT
                 ):
                     if b < a:
                         var t = a
@@ -2771,14 +2892,21 @@ struct ShaderIrGraph(Copyable, Movable):
                     String(op) + ":" + String(ins.result_type) + ":" + String(a) + ":"
                     + String(b) + ":" + String(ins.c) + ":" + String(ins.d) + ":" + String(ins.const_u32)
                 )
-                var prev = expr_table.get(key)
-                if prev:
-                    remap[Int(ins.result_id)] = prev.value()
+                # Search dominating ancestor scopes from innermost to outermost
+                var found_id = UInt32(0)
+                for si in range(len(scope_stack) - 1, -1, -1):
+                    var prev = scope_stack[si].get(key)
+                    if prev:
+                        found_id = prev.value()
+                        break
+                if found_id != 0:
+                    remap[Int(ins.result_id)] = found_id
                     ins.op = IR_OP_NOP
                     ins.result_id = 0
                     eliminated += 1
                 else:
-                    expr_table[key] = ins.result_id
+                    var top = len(scope_stack) - 1
+                    scope_stack[top][key] = ins.result_id
 
         self._apply_remap(remap)
         self.opt_stats.cse_eliminated += eliminated
@@ -2862,7 +2990,8 @@ struct ShaderIrGraph(Copyable, Movable):
         return removed
 
     def optimize_ir(mut self) -> IrOptStats:
-        """Runs constant folding -> CSE -> DCE -> structured `IrBlock` rebuild on this graph."""
+        """Runs mem2reg -> constant folding -> dominator-scoped CSE -> DCE -> structured `IrBlock` rebuild."""
+        _ = self.run_mem2reg()
         _ = self.run_const_fold()
         _ = self.run_cse()
         _ = self.run_dce()
@@ -3695,6 +3824,19 @@ struct ShaderDsl(Movable):
         _ = anchor
         return g^
 
+    @staticmethod
+    def direct_ir_builder(
+        name: String = "shader",
+        stage_kind: Int = IR_STAGE_SURFACE,
+        workgroup_x: Int = 8,
+        workgroup_y: Int = 8,
+        workgroup_z: Int = 1,
+    ) -> ShaderIrBuilder:
+        """Creates a direct `ShaderIrGraph` v2 authoring builder bypassing eager SPIR-V & `extract_ssa_ir()`."""
+        var b = ShaderIrBuilder(name, stage_kind, workgroup_x, workgroup_y, workgroup_z)
+        b.graph.direct_authored = True
+        return b^
+
     @always_inline
     def global_id_x(mut self) -> GpuU32:
         return GpuU32(self.mod_addr, _mod(self.mod_addr)[].invocation_axis(0))
@@ -3875,9 +4017,20 @@ def validate_ir(ir: ShaderIrGraph) -> IrValidationResult:
         else:
             lds_ids[lid] = True
 
+    var img_bindings = Dict[Int, Bool]()
+    for i in range(len(ir.images)):
+        var b = ir.images[i].binding
+        res.checked_bindings += 1
+        if b < 0:
+            res.fail("negative image binding " + String(b))
+        elif img_bindings.get(b):
+            res.fail("duplicate image binding " + String(b))
+        else:
+            img_bindings[b] = True
+
     var defined = Dict[Int, Int]()
-    var if_depth = 0
-    var loop_depth = 0
+    # LIFO structured-CFG merge-nesting stack: 1 = IF_THEN, 2 = IF_ELSE, 3 = LOOP
+    var cfg_stack = List[Int]()
 
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
@@ -3885,29 +4038,44 @@ def validate_ir(ir: ShaderIrGraph) -> IrValidationResult:
         if op == IR_OP_NOP:
             continue
 
-        # Control-flow structure checks
+        # Structured-CFG merge-nesting validation (LIFO stack rejects cross-nested merges & duplicate else)
         if op == IR_OP_IF_BEGIN:
             _check_ssa_use(res, defined, ins.a, i, IR_TYPE_BOOL)
-            if_depth += 1
+            cfg_stack.append(1)
         elif op == IR_OP_ELSE:
-            if if_depth <= 0:
+            if len(cfg_stack) == 0:
                 res.fail("inst[" + String(i) + "] else without matching if_begin")
-        elif op == IR_OP_IF_END:
-            if if_depth <= 0:
-                res.fail("inst[" + String(i) + "] if_end without matching if_begin")
+            elif cfg_stack[len(cfg_stack) - 1] == 2:
+                res.fail("inst[" + String(i) + "] duplicate else inside same if block")
+            elif cfg_stack[len(cfg_stack) - 1] != 1:
+                res.fail("inst[" + String(i) + "] cross-nested else inside loop block")
             else:
-                if_depth -= 1
+                cfg_stack[len(cfg_stack) - 1] = 2
+        elif op == IR_OP_IF_END:
+            if len(cfg_stack) == 0:
+                res.fail("inst[" + String(i) + "] if_end without matching if_begin")
+            elif cfg_stack[len(cfg_stack) - 1] == 3:
+                res.fail("inst[" + String(i) + "] cross-nested if_end before loop_end")
+            else:
+                _ = cfg_stack.pop()
         elif op == IR_OP_LOOP_BEGIN:
-            loop_depth += 1
+            cfg_stack.append(3)
         elif op == IR_OP_BREAK_IF or op == IR_OP_CONTINUE_IF:
-            if loop_depth <= 0:
+            var in_loop = False
+            for ci in range(len(cfg_stack)):
+                if cfg_stack[ci] == 3:
+                    in_loop = True
+                    break
+            if not in_loop:
                 res.fail("inst[" + String(i) + "] break_if/continue_if outside loop")
             _check_ssa_use(res, defined, ins.a, i, IR_TYPE_BOOL)
         elif op == IR_OP_LOOP_END:
-            if loop_depth <= 0:
+            if len(cfg_stack) == 0:
                 res.fail("inst[" + String(i) + "] loop_end without matching loop_begin")
+            elif cfg_stack[len(cfg_stack) - 1] != 3:
+                res.fail("inst[" + String(i) + "] cross-nested loop_end before if_end")
             else:
-                loop_depth -= 1
+                _ = cfg_stack.pop()
         elif op == IR_OP_RETURN_IF:
             _check_ssa_use(res, defined, ins.a, i, IR_TYPE_BOOL)
         elif (
@@ -3935,6 +4103,20 @@ def validate_ir(ir: ShaderIrGraph) -> IrValidationResult:
                 _check_ssa_use(res, defined, ins.b, i, IR_TYPE_U32)
             elif op == IR_OP_LDS_STORE_F32:
                 _check_ssa_use(res, defined, ins.b, i, IR_TYPE_F32)
+        elif op == IR_OP_IMAGE_LOAD_RGBA or op == IR_OP_IMAGE_STORE_RGBA:
+            res.checked_bindings += 1
+            if not img_bindings.get(Int(ins.const_u32)):
+                res.fail("inst[" + String(i) + "] references undeclared storage image binding " + String(ins.const_u32))
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_UVEC2)
+            if op == IR_OP_IMAGE_STORE_RGBA:
+                _check_ssa_use(res, defined, ins.b, i, IR_TYPE_VEC4)
+        elif (
+            op == IR_OP_FNEG or op == IR_OP_FABS or op == IR_OP_FLOOR or op == IR_OP_FRACT
+            or op == IR_OP_SIN or op == IR_OP_COS or op == IR_OP_EXP2 or op == IR_OP_LOG2
+            or op == IR_OP_SQRT or op == IR_OP_RSQRT or op == IR_OP_F_TO_U or op == IR_OP_F_TO_S
+            or op == IR_OP_BITCAST_U32 or op == IR_OP_SUBGROUP_ADD_F32
+        ):
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_F32)
         elif op == IR_OP_FADD or op == IR_OP_FSUB or op == IR_OP_FMUL or op == IR_OP_FDIV or op == IR_OP_FMIN or op == IR_OP_FMAX or op == IR_OP_POW or op == IR_OP_ATAN2 or op == IR_OP_FLT or op == IR_OP_FGT or op == IR_OP_FGE:
             _check_ssa_use(res, defined, ins.a, i, IR_TYPE_F32)
             _check_ssa_use(res, defined, ins.b, i, IR_TYPE_F32)
@@ -3942,9 +4124,90 @@ def validate_ir(ir: ShaderIrGraph) -> IrValidationResult:
             _check_ssa_use(res, defined, ins.a, i, IR_TYPE_F32)
             _check_ssa_use(res, defined, ins.b, i, IR_TYPE_F32)
             _check_ssa_use(res, defined, ins.c, i, IR_TYPE_F32)
+        elif (
+            op == IR_OP_IADD or op == IR_OP_ISUB or op == IR_OP_IMUL or op == IR_OP_UDIV or op == IR_OP_UMOD
+            or op == IR_OP_BIT_AND or op == IR_OP_BIT_OR or op == IR_OP_BIT_XOR
+            or op == IR_OP_SHL or op == IR_OP_SHR or op == IR_OP_SAR
+            or op == IR_OP_UMIN or op == IR_OP_UMAX or op == IR_OP_ULT or op == IR_OP_UGE
+        ):
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_U32)
+            _check_ssa_use(res, defined, ins.b, i, IR_TYPE_U32)
+        elif op == IR_OP_IEQ or op == IR_OP_INE:
+            _check_ssa_use(res, defined, ins.a, i)
+            _check_ssa_use(res, defined, ins.b, i)
+            var ta = defined.get(Int(ins.a))
+            var tb = defined.get(Int(ins.b))
+            if Bool(ta) and Bool(tb) and ta.value() != tb.value():
+                res.fail("inst[" + String(i) + "] ieq/ine operand type mismatch (" + String(ta.value()) + " vs " + String(tb.value()) + ")")
+        elif op == IR_OP_U_TO_F or op == IR_OP_BITCAST_F32 or op == IR_OP_SUBGROUP_ADD_U32:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_U32)
         elif op == IR_OP_SADD or op == IR_OP_SSUB or op == IR_OP_SMUL or op == IR_OP_SLT or op == IR_OP_SGE:
             _check_ssa_use(res, defined, ins.a, i, IR_TYPE_I32)
             _check_ssa_use(res, defined, ins.b, i, IR_TYPE_I32)
+        elif op == IR_OP_S_TO_F:
+            _check_ssa_use(res, defined, ins.a, i)
+            var ta = defined.get(Int(ins.a))
+            if Bool(ta) and ta.value() != IR_TYPE_I32 and ta.value() != IR_TYPE_U32:
+                res.fail("inst[" + String(i) + "] s_to_f expects i32/u32 operand, got type " + String(ta.value()))
+        elif op == IR_OP_CONSTRUCT_VEC2:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_F32)
+            _check_ssa_use(res, defined, ins.b, i, IR_TYPE_F32)
+        elif op == IR_OP_CONSTRUCT_VEC3:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_F32)
+            _check_ssa_use(res, defined, ins.b, i, IR_TYPE_F32)
+            _check_ssa_use(res, defined, ins.c, i, IR_TYPE_F32)
+        elif op == IR_OP_CONSTRUCT_VEC4:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_F32)
+            _check_ssa_use(res, defined, ins.b, i, IR_TYPE_F32)
+            _check_ssa_use(res, defined, ins.c, i, IR_TYPE_F32)
+            _check_ssa_use(res, defined, ins.d, i, IR_TYPE_F32)
+        elif op == IR_OP_CONSTRUCT_UVEC2:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_U32)
+            _check_ssa_use(res, defined, ins.b, i, IR_TYPE_U32)
+        elif op == IR_OP_VEC_DOT:
+            _check_ssa_use(res, defined, ins.a, i)
+            _check_ssa_use(res, defined, ins.b, i)
+            var ta = defined.get(Int(ins.a))
+            var tb = defined.get(Int(ins.b))
+            if Bool(ta) and (ta.value() < IR_TYPE_VEC2 or ta.value() > IR_TYPE_VEC4):
+                res.fail("inst[" + String(i) + "] vec_dot expects vec2/3/4, got type " + String(ta.value()))
+            if Bool(ta) and Bool(tb) and ta.value() != tb.value():
+                res.fail("inst[" + String(i) + "] vec_dot operand type mismatch")
+        elif op == IR_OP_VEC_CROSS:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_VEC3)
+            _check_ssa_use(res, defined, ins.b, i, IR_TYPE_VEC3)
+        elif op == IR_OP_EXTRACT:
+            _check_ssa_use(res, defined, ins.a, i)
+            var ta = defined.get(Int(ins.a))
+            if ta:
+                var tk = ta.value()
+                var max_lane = 2 if (tk == IR_TYPE_VEC2 or tk == IR_TYPE_UVEC2) else (3 if tk == IR_TYPE_VEC3 else (4 if tk == IR_TYPE_VEC4 else 0))
+                if max_lane == 0:
+                    res.fail("inst[" + String(i) + "] extract on non-vector type " + String(tk))
+                elif Int(ins.const_u32) >= max_lane:
+                    res.fail("inst[" + String(i) + "] extract lane " + String(ins.const_u32) + " out of bounds")
+        elif op == IR_OP_MAT4_CONSTRUCT:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_VEC4)
+            _check_ssa_use(res, defined, ins.b, i, IR_TYPE_VEC4)
+            _check_ssa_use(res, defined, ins.c, i, IR_TYPE_VEC4)
+            _check_ssa_use(res, defined, ins.d, i, IR_TYPE_VEC4)
+        elif op == IR_OP_MAT4_MUL_VEC4:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_MAT4)
+            _check_ssa_use(res, defined, ins.b, i, IR_TYPE_VEC4)
+        elif op == IR_OP_MAT4_MUL_MAT4:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_MAT4)
+            _check_ssa_use(res, defined, ins.b, i, IR_TYPE_MAT4)
+        elif op == IR_OP_SAMPLE_2D:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_VEC2)
+        elif op == IR_OP_SAMPLE_LOD:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_U32)
+            _check_ssa_use(res, defined, ins.b, i, IR_TYPE_VEC2)
+            _check_ssa_use(res, defined, ins.c, i, IR_TYPE_F32)
+        elif op == IR_OP_SAMPLE_GRAD:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_U32)
+            _check_ssa_use(res, defined, ins.b, i, IR_TYPE_VEC2)
+            _check_ssa_use(res, defined, ins.c, i, IR_TYPE_VEC2)
+            _check_ssa_use(res, defined, ins.d, i, IR_TYPE_VEC2)
         elif op == IR_OP_SELECT_F32:
             _check_ssa_use(res, defined, ins.a, i, IR_TYPE_BOOL)
             _check_ssa_use(res, defined, ins.b, i, IR_TYPE_F32)
@@ -3971,10 +4234,12 @@ def validate_ir(ir: ShaderIrGraph) -> IrValidationResult:
                 defined[Int(ins.result_id)] = ins.result_type
                 res.ssa_defs += 1
 
-    if if_depth != 0:
-        res.fail("unclosed if_begin block (depth=" + String(if_depth) + ")")
-    if loop_depth != 0:
-        res.fail("unclosed loop_begin block (depth=" + String(loop_depth) + ")")
+    if len(cfg_stack) != 0:
+        var top = cfg_stack[len(cfg_stack) - 1]
+        if top == 3:
+            res.fail("unclosed loop_begin block (stack_depth=" + String(len(cfg_stack)) + ")")
+        else:
+            res.fail("unclosed if_begin block (stack_depth=" + String(len(cfg_stack)) + ")")
 
     for i in range(len(ir.outputs)):
         if ir.outputs[i].id != 0 and not defined.get(Int(ir.outputs[i].id)):
@@ -4199,6 +4464,11 @@ struct ShaderIrBuilder(Copyable, Movable):
         self.graph.insts.append(ShaderIrInst.make(IR_OP_CONSTRUCT_VEC2, result_id=id, result_type=IR_TYPE_VEC2, a=x, b=y))
         return id
 
+    def uvec2(mut self, x: UInt32, y: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_CONSTRUCT_UVEC2, result_id=id, result_type=IR_TYPE_UVEC2, a=x, b=y))
+        return id
+
     def vec3(mut self, x: UInt32, y: UInt32, z: UInt32) -> UInt32:
         var id = self._alloc_id()
         self.graph.insts.append(ShaderIrInst.make(IR_OP_CONSTRUCT_VEC3, result_id=id, result_type=IR_TYPE_VEC3, a=x, b=y, c=z))
@@ -4341,12 +4611,180 @@ struct ShaderIrBuilder(Copyable, Movable):
     def loop_end(mut self):
         self.graph.insts.append(ShaderIrInst.make(IR_OP_LOOP_END))
 
+    def declare_image(
+        mut self,
+        binding: Int,
+        name: String = "img",
+        format_code: UInt32 = IMAGE_FORMAT_RGBA16F,
+        read_only: Bool = False,
+    ) -> Int:
+        self.graph.images.append(IrImageDecl(binding, name, format_code, read_only))
+        return binding
+
+    def surface_input(mut self, name: String, type_kind: Int = IR_TYPE_F32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.inputs.append(ShaderIrInput(id, name, type_kind, -1))
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_INPUT, result_id=id, result_type=type_kind, label=name))
+        return id
+
+    def surface_param(mut self, slot: Int, default_val: Float32 = 0.0, name: String = "") -> UInt32:
+        var clamped = max(0, min(SHADER_PARAM_MAX_FLOATS - 1, slot))
+        var pname = name if name.byte_length() > 0 else ("param_" + String(clamped))
+        self.graph.params.values[clamped] = default_val
+        var id = self._alloc_id()
+        self.graph.inputs.append(ShaderIrInput(id, pname, IR_TYPE_F32, clamped))
+        self.graph.insts.append(
+            ShaderIrInst.make(
+                IR_OP_PARAM_F32,
+                result_id=id,
+                result_type=IR_TYPE_F32,
+                const_u32=UInt32(clamped),
+                const_f32=default_val,
+                label=pname,
+            )
+        )
+        return id
+
+    def surface_output(mut self, name: String, val_id: UInt32, type_kind: Int = IR_TYPE_F32):
+        self.graph.outputs.append(ShaderIrOutput(name, val_id, type_kind))
+
+    def stage_input(mut self, location: Int, name: String, type_kind: Int = IR_TYPE_VEC4) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.inputs.append(ShaderIrInput(id, name, type_kind, location))
+        self.graph.insts.append(
+            ShaderIrInst.make(
+                IR_OP_STAGE_INPUT,
+                result_id=id,
+                result_type=type_kind,
+                const_u32=UInt32(max(0, location)),
+                label=name,
+            )
+        )
+        return id
+
+    def stage_output(mut self, location: Int, name: String, val_id: UInt32, type_kind: Int = IR_TYPE_VEC4):
+        self.graph.outputs.append(ShaderIrOutput(name, val_id, type_kind))
+        self.graph.insts.append(
+            ShaderIrInst.make(
+                IR_OP_STAGE_OUTPUT,
+                result_type=type_kind,
+                a=val_id,
+                const_u32=UInt32(max(0, location)),
+                label=name,
+            )
+        )
+
+    def mat4_construct(mut self, c0: UInt32, c1: UInt32, c2: UInt32, c3: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(IR_OP_MAT4_CONSTRUCT, result_id=id, result_type=IR_TYPE_MAT4, a=c0, b=c1, c=c2, d=c3)
+        )
+        return id
+
+    def mat4_mul_vec4(mut self, mat_id: UInt32, vec_id: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(IR_OP_MAT4_MUL_VEC4, result_id=id, result_type=IR_TYPE_VEC4, a=mat_id, b=vec_id)
+        )
+        return id
+
+    def mat4_mul_mat4(mut self, m0_id: UInt32, m1_id: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(IR_OP_MAT4_MUL_MAT4, result_id=id, result_type=IR_TYPE_MAT4, a=m0_id, b=m1_id)
+        )
+        return id
+
+    def sample_2d(mut self, uv_id: UInt32, tex_binding: Int = 1) -> UInt32:
+        self.graph.uses_texture = True
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(
+                IR_OP_SAMPLE_2D,
+                result_id=id,
+                result_type=IR_TYPE_VEC4,
+                a=uv_id,
+                const_u32=UInt32(max(0, tex_binding)),
+            )
+        )
+        return id
+
+    def sample_lod(mut self, slot_id: UInt32, uv_id: UInt32, lod_id: UInt32) -> UInt32:
+        self.graph.uses_texture = True
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(
+                IR_OP_SAMPLE_LOD,
+                result_id=id,
+                result_type=IR_TYPE_VEC4,
+                a=slot_id,
+                b=uv_id,
+                c=lod_id,
+            )
+        )
+        return id
+
+    def image_load_rgba(mut self, binding: Int, uvec2_coord: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(
+                IR_OP_IMAGE_LOAD_RGBA,
+                result_id=id,
+                result_type=IR_TYPE_VEC4,
+                a=uvec2_coord,
+                const_u32=UInt32(max(0, binding)),
+            )
+        )
+        return id
+
+    def image_store_rgba(mut self, binding: Int, uvec2_coord: UInt32, rgba_val: UInt32):
+        self.graph.insts.append(
+            ShaderIrInst.make(
+                IR_OP_IMAGE_STORE_RGBA,
+                a=uvec2_coord,
+                b=rgba_val,
+                const_u32=UInt32(max(0, binding)),
+            )
+        )
+
     def build(mut self, optimize: Bool = True) -> ShaderIrGraph:
+        self.graph.direct_authored = True
         if optimize:
             _ = self.graph.optimize_ir()
         else:
             self.graph.rebuild_blocks()
         return self.graph.copy()
+
+
+def _spirv_type_for_ir(m: AaaSpirvModule, tk: Int) -> UInt32:
+    if tk == IR_TYPE_VEC4:
+        return m.type_vec4
+    if tk == IR_TYPE_VEC3:
+        return m.type_vec3
+    if tk == IR_TYPE_VEC2:
+        return m.type_vec2
+    if tk == IR_TYPE_UVEC2:
+        return m.type_uvec2
+    if tk == IR_TYPE_U32 or tk == IR_TYPE_I32:
+        return m.type_uint
+    if tk == IR_TYPE_BOOL:
+        return m.type_bool
+    return m.type_float
+
+
+def _lower_mat4_mul_vec4_spirv(
+    mut m: AaaSpirvModule, cols: StaticTuple[UInt32, 4], v: UInt32
+) -> UInt32:
+    var vx = m.extract_f(v, 0)
+    var vy = m.extract_f(v, 1)
+    var vz = m.extract_f(v, 2)
+    var vw = m.extract_f(v, 3)
+    var c0 = cols[0]; var c1 = cols[1]; var c2 = cols[2]; var c3 = cols[3]
+    var rx = m.fma(m.extract_f(c0, 0), vx, m.fma(m.extract_f(c1, 0), vy, m.fma(m.extract_f(c2, 0), vz, m.fmul(m.extract_f(c3, 0), vw))))
+    var ry = m.fma(m.extract_f(c0, 1), vx, m.fma(m.extract_f(c1, 1), vy, m.fma(m.extract_f(c2, 1), vz, m.fmul(m.extract_f(c3, 1), vw))))
+    var rz = m.fma(m.extract_f(c0, 2), vx, m.fma(m.extract_f(c1, 2), vy, m.fma(m.extract_f(c2, 2), vz, m.fmul(m.extract_f(c3, 2), vw))))
+    var rw = m.fma(m.extract_f(c0, 3), vx, m.fma(m.extract_f(c1, 3), vy, m.fma(m.extract_f(c2, 3), vz, m.fmul(m.extract_f(c3, 3), vw))))
+    return m.vec4(rx, ry, rz, rw)
 
 
 def lower_ir_body_into_spirv(
@@ -4363,6 +4801,14 @@ def lower_ir_body_into_spirv(
     """Lowers an optimized `ShaderIrGraph` v2 instruction stream directly into an existing `AaaSpirvModule`."""
     var id_map = Dict[Int, UInt32]()
     var type_map = Dict[Int, Int]()
+    var mat4_cols = Dict[Int, StaticTuple[UInt32, 4]]()
+    var img_type_map = Dict[Int, UInt32]()
+    var img_var_map = Dict[Int, UInt32]()
+    for ii in range(len(ir.images)):
+        ref im = ir.images[ii]
+        var pair = m.storage_image_2d(im.binding, 0, im.format_code)
+        img_type_map[im.binding] = pair[0]
+        img_var_map[im.binding] = pair[1]
 
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
@@ -4639,6 +5085,67 @@ def lower_ir_body_into_spirv(
             else:
                 var one = m.float(1.0)
                 out_id = m.vec4(one, one, one, one)
+        elif op == IR_OP_SAMPLE_2D:
+            if bindless_var != 0 and bindless_ptr_type != 0:
+                var slot_u = m.uint(ins.const_u32)
+                var safe_slot = m.umin(slot_u, m.uint(BINDLESS_MAX_SLOTS - 1))
+                out_id = m.sample_bindless_lod((bindless_var, bindless_ptr_type), safe_slot, a, m.float(0.0))
+            else:
+                var one = m.float(1.0)
+                out_id = m.vec4(one, one, one, one)
+        elif op == IR_OP_MAT4_CONSTRUCT:
+            mat4_cols[Int(ins.result_id)] = StaticTuple[UInt32, 4](a, b, c, d)
+            out_id = a
+        elif op == IR_OP_MAT4_MUL_VEC4:
+            var mc = mat4_cols.get(Int(ins.a))
+            if mc:
+                out_id = _lower_mat4_mul_vec4_spirv(m, mc.value(), b)
+            else:
+                out_id = b
+        elif op == IR_OP_MAT4_MUL_MAT4:
+            var ma = mat4_cols.get(Int(ins.a))
+            var mb = mat4_cols.get(Int(ins.b))
+            if ma and mb:
+                var r0 = _lower_mat4_mul_vec4_spirv(m, ma.value(), mb.value()[0])
+                var r1 = _lower_mat4_mul_vec4_spirv(m, ma.value(), mb.value()[1])
+                var r2 = _lower_mat4_mul_vec4_spirv(m, ma.value(), mb.value()[2])
+                var r3 = _lower_mat4_mul_vec4_spirv(m, ma.value(), mb.value()[3])
+                mat4_cols[Int(ins.result_id)] = StaticTuple[UInt32, 4](r0, r1, r2, r3)
+                out_id = r0
+            else:
+                out_id = a
+        elif op == IR_OP_IMAGE_LOAD_RGBA:
+            var it = img_type_map.get(Int(ins.const_u32))
+            var iv = img_var_map.get(Int(ins.const_u32))
+            if it and iv:
+                out_id = m.image_read((it.value(), iv.value()), a)
+            else:
+                var z = m.float(0.0)
+                out_id = m.vec4(z, z, z, m.float(1.0))
+        elif op == IR_OP_IMAGE_STORE_RGBA:
+            var it = img_type_map.get(Int(ins.const_u32))
+            var iv = img_var_map.get(Int(ins.const_u32))
+            if it and iv:
+                m.image_write((it.value(), iv.value()), a, b)
+        elif op == IR_OP_STAGE_INPUT:
+            var mapped = input_map.get(ins.label)
+            if mapped:
+                out_id = mapped.value()
+            else:
+                var spv_t = _spirv_type_for_ir(m, ins.result_type)
+                var is_flat = ins.result_type == IR_TYPE_U32 or ins.result_type == IR_TYPE_I32
+                var io = m.add_stage_io(STORAGE_INPUT, spv_t, Int(ins.const_u32), flat=is_flat)
+                out_id = m.fresh()
+                emit(m.code, OP_LOAD, spv_t, out_id, io[1])
+        elif op == IR_OP_STAGE_OUTPUT:
+            if ins.label == "gl_Position" or ins.label == "clip_pos":
+                if m.position_out_var != 0:
+                    emit(m.code, OP_STORE, m.position_out_var, a)
+            else:
+                var spv_t = _spirv_type_for_ir(m, ins.result_type)
+                var is_flat = ins.result_type == IR_TYPE_U32 or ins.result_type == IR_TYPE_I32
+                var io = m.add_stage_io(STORAGE_OUTPUT, spv_t, Int(ins.const_u32), flat=is_flat)
+                emit(m.code, OP_STORE, io[1], a)
         elif op == IR_OP_SUBGROUP_ADD_F32:
             out_id = m.subgroup_fadd(a)
         elif op == IR_OP_SUBGROUP_ADD_U32:

@@ -33,13 +33,22 @@ from flint.render.shader_dsl import (
     BINDLESS_MAX_SLOTS,
     BINDLESS_TEX_NONE_U16,
     IR_OP_IF_BEGIN,
+    IR_OP_IMAGE_LOAD_RGBA,
+    IR_OP_IMAGE_STORE_RGBA,
     IR_OP_LOOP_BEGIN,
+    IR_OP_MAT4_CONSTRUCT,
+    IR_OP_MAT4_MUL_MAT4,
+    IR_OP_MAT4_MUL_VEC4,
     IR_OP_PARAM_F32,
+    IR_OP_SAMPLE_2D,
     IR_OP_SAMPLE_GRAD,
     IR_OP_SAMPLE_LOD,
     IR_STAGE_COMPUTE,
     IR_STAGE_FRAGMENT,
     IR_STAGE_VERTEX,
+    IR_TYPE_F32,
+    IR_TYPE_VEC3,
+    IR_TYPE_VEC4,
     SHADER_PARAM_MAX_FLOATS,
     GpuF32,
     GpuVec2,
@@ -612,6 +621,154 @@ def test_ir_first_validation_stage_dispatch_and_wpo_slicing() raises:
     assert_false(bad_rep.valid, "invalid IR must fail validate_ir()")
 
 
+def _eval_v7_direct_surface_ir(mut b: ShaderIrBuilder):
+    var ux = b.surface_input("uv.x")
+    var uy = b.surface_input("uv.y")
+    var t = b.surface_input("time")
+    var gain = b.surface_param(0, Float32(1.25), "v7.gain")
+    var uv = b.vec2(ux, uy)
+    var sampled = b.sample_2d(uv, 1)
+
+    # Identity-plus-scale mat4 * vec4 transform directly in ShaderIrGraph v2
+    var z = b.const_f32(0.0)
+    var one = b.const_f32(1.0)
+    var c0 = b.vec4(gain, z, z, z)
+    var c1 = b.vec4(z, one, z, z)
+    var c2 = b.vec4(z, z, one, z)
+    var c3 = b.vec4(z, z, z, one)
+    var m = b.mat4_construct(c0, c1, c2, c3)
+    var graded = b.mat4_mul_vec4(m, sampled)
+
+    # Straight-line var_f32 -> store -> load to exercise mem2reg promotion
+    var tmp_var = b.var_f32()
+    var r_ch = b.extract(graded, UInt32(0))
+    b.store_var(tmp_var, r_ch)
+    var r_loaded = b.load_var(tmp_var, IR_TYPE_F32)
+    var g_ch = b.extract(graded, UInt32(1))
+    var b_ch = b.extract(graded, UInt32(2))
+    var a_ch = b.extract(graded, UInt32(3))
+
+    b.surface_output("base_color.x", r_loaded)
+    b.surface_output("base_color.y", g_ch)
+    b.surface_output("base_color.z", b_ch)
+    b.surface_output("roughness", b.const_f32(0.35))
+    b.surface_output("metallic", b.const_f32(0.1))
+    b.surface_output("opacity", a_ch)
+    # Vertex WPO displacement driven by time & gain
+    var wpo_y = b.fmul(t, gain)
+    b.surface_output("world_pos_offset.x", z)
+    b.surface_output("world_pos_offset.y", wpo_y)
+    b.surface_output("world_pos_offset.z", z)
+
+
+def test_v7_direct_shader_ir_v2_spine() raises:
+    # 1. Direct ShaderIrGraph v2 authoring on SurfaceShader (no SPIR-V reverse-lifting!)
+    var sh = SurfaceShader.from_ir_builder("v7_direct_surface", _eval_v7_direct_surface_ir)
+    var ir = sh.compile_ir(optimize=True)
+    assert_true(ir.direct_authored, "SurfaceShader.from_ir_builder must produce direct_authored IR")
+    assert_true(ir.uses_wpo, "direct IR with world_pos_offset must set uses_wpo")
+    assert_true(ir.has_op(IR_OP_MAT4_CONSTRUCT), "direct IR must retain mat4_construct")
+    assert_true(ir.has_op(IR_OP_MAT4_MUL_VEC4), "direct IR must retain mat4_mul_vec4")
+    assert_true(ir.has_op(IR_OP_SAMPLE_2D), "direct IR must retain sample_2d")
+    var vrep = validate_ir(ir)
+    assert_true(vrep.valid, "direct SurfaceShader IR must pass validate_ir")
+
+    # Verify SPIR-V GBuffer, WPO vertex, and forward-alpha lowering all validate cleanly!
+    var spv_gbuf = sh.compile_spirv()
+    assert_true(validate_spirv_module(spv_gbuf).valid, "direct IR GBuffer SPIR-V must validate")
+    var spv_wpo = sh.compile_spirv_wpo_vertex()
+    assert_true(validate_spirv_module(spv_wpo).valid, "direct IR WPO vertex SPIR-V must validate")
+    var spv_fwd = sh.compile_spirv_forward_alpha()
+    assert_true(validate_spirv_module(spv_fwd).valid, "direct IR forward-alpha SPIR-V must validate")
+
+    # Verify WGSL & GLSL ES 3.00 emission for mat4 + sample_2d
+    var wgsl = sh.compile_wgsl()
+    var glsl = sh.compile_glsl_es300()
+    assert_true(validate_wgsl_source(wgsl).valid, "direct IR WGSL must validate: " + validate_wgsl_source(wgsl).error)
+    assert_true(validate_glsl_es300_source(glsl).valid, "direct IR GLSL must validate: " + validate_glsl_es300_source(glsl).error)
+    assert_true(wgsl.find("mat4x4<f32>(") >= 0)
+    assert_true(glsl.find("mat4(") >= 0)
+
+    # 2. Verify mem2reg + dominator-scoped CSE pass stats
+    var mb = ShaderIrBuilder("v7_mem2reg_cse", stage_kind=IR_STAGE_COMPUTE, workgroup_x=64, workgroup_y=1, workgroup_z=1)
+    _ = mb.add_storage_buffer(0, "out_buf", read_only=False)
+    var gid = mb.global_id_x()
+    var a_val = mb.storage_load_f32(UInt32(0), gid)
+    var b_val = mb.const_f32(2.0)
+    # Straight-line var promoted by mem2reg
+    var v_straight = mb.var_f32()
+    var prod1 = mb.fmul(a_val, b_val)
+    mb.store_var(v_straight, prod1)
+    var loaded1 = mb.load_var(v_straight, IR_TYPE_F32)
+    # Duplicate expression in same dominator scope eliminated by CSE
+    var prod2 = mb.fmul(a_val, b_val)
+    var sum_v = mb.fadd(loaded1, prod2)
+    mb.storage_store_f32(UInt32(0), gid, sum_v)
+    var mg = mb.build(optimize=False)
+    var stats = mg.optimize_ir()
+    assert_true(stats.mem2reg_promoted >= 1, "mem2reg must promote straight-line var_f32")
+    assert_true(stats.cse_eliminated >= 1, "dominator CSE must eliminate duplicate fmul")
+    assert_true(validate_ir(mg).valid, "mem2reg+CSE IR must validate")
+    assert_true(validate_spirv_module(lower_ir_to_spirv(mg)).valid, "mem2reg+CSE SPIR-V must validate")
+
+    # 3. Verify storage-image load/store + mat4*mat4 in compute IR across SPIR-V, WGSL & GLSL
+    var ib = ShaderIrBuilder("v7_img_mat4_compute", stage_kind=IR_STAGE_COMPUTE, workgroup_x=8, workgroup_y=8, workgroup_z=1)
+    _ = ib.declare_image(0, "src_img", read_only=True)
+    _ = ib.declare_image(1, "dst_img", read_only=False)
+    var gx = ib.global_id_x()
+    var gy = ib.global_id_y()
+    var coord = ib.uvec2(gx, gy)
+    var px = ib.image_load_rgba(0, coord)
+    var z0 = ib.const_f32(0.0)
+    var o1 = ib.const_f32(1.0)
+    var ic0 = ib.vec4(o1, z0, z0, z0)
+    var ic1 = ib.vec4(z0, o1, z0, z0)
+    var ic2 = ib.vec4(z0, z0, o1, z0)
+    var ic3 = ib.vec4(z0, z0, z0, o1)
+    var m_id = ib.mat4_construct(ic0, ic1, ic2, ic3)
+    var m_sq = ib.mat4_mul_mat4(m_id, m_id)
+    var out_px = ib.mat4_mul_vec4(m_sq, px)
+    ib.image_store_rgba(1, coord, out_px)
+    var ig = ib.build(optimize=True)
+    assert_true(ig.has_op(IR_OP_IMAGE_LOAD_RGBA) and ig.has_op(IR_OP_IMAGE_STORE_RGBA))
+    assert_true(ig.has_op(IR_OP_MAT4_MUL_MAT4))
+    assert_true(validate_ir(ig).valid, "storage-image + mat4 compute IR must validate")
+    assert_true(validate_spirv_module(lower_ir_to_spirv(ig)).valid, "storage-image + mat4 SPIR-V must validate")
+    var img_wgsl = emit_wgsl(ig)
+    var img_glsl = emit_glsl_es300(ig)
+    assert_true(img_wgsl.find("textureLoad(") >= 0 and img_wgsl.find("textureStore(") >= 0)
+    assert_true(img_glsl.find("imageLoad(") >= 0 and img_glsl.find("imageStore(") >= 0)
+
+    # 4. Verify standalone Stage I/O (`stage_input` / `stage_output`) in WGSL & GLSL ES 3.00
+    var sb = ShaderIrBuilder("v7_stage_io_frag", stage_kind=IR_STAGE_FRAGMENT)
+    var in_col = sb.stage_input(0, "in_color", IR_TYPE_VEC4)
+    sb.stage_output(0, "out_color", in_col, IR_TYPE_VEC4)
+    var sg = sb.build(optimize=True)
+    assert_true(validate_ir(sg).valid, "stage I/O fragment IR must validate")
+    var st_wgsl = emit_wgsl(sg)
+    var st_glsl = emit_glsl_es300(sg)
+    assert_true(st_wgsl.find("@location(0)") >= 0 and st_wgsl.find("@fragment") >= 0)
+    assert_true(st_glsl.find("in vec4 in_color;") >= 0 and st_glsl.find("layout(location = 0) out vec4 out_color;") >= 0)
+    assert_true(validate_wgsl_source(st_wgsl).valid)
+    assert_true(validate_glsl_es300_source(st_glsl).valid)
+
+    # 5. Negative validate_ir() checks: cross-nested CFG & operand type mismatches
+    var bad_cfg = ShaderIrBuilder("v7_bad_cross_cfg", stage_kind=IR_STAGE_FRAGMENT)
+    var cond_t = bad_cfg.const_bool(True)
+    bad_cfg.if_begin(cond_t)
+    bad_cfg.loop_begin()
+    bad_cfg.if_end()    # Cross-nested! Innermost block is LOOP, not IF!
+    bad_cfg.loop_end()
+    var bad_cfg_rep = validate_ir(bad_cfg.build(optimize=False))
+    assert_false(bad_cfg_rep.valid, "validate_ir must reject cross-nested IF/LOOP blocks")
+
+    var bad_ty = ShaderIrBuilder("v7_bad_operand_type", stage_kind=IR_STAGE_FRAGMENT)
+    var sf = bad_ty.const_f32(1.0)
+    _ = bad_ty.mat4_mul_vec4(sf, sf)  # Wrong types: f32 instead of mat4 & vec4!
+    var bad_ty_rep = validate_ir(bad_ty.build(optimize=False))
+    assert_false(bad_ty_rep.valid, "validate_ir must reject mismatched mat4_mul_vec4 operand types")
+
+
 def main() raises:
     print("[Flint v5] ShaderDsl v2 Multi-Target & Stylized Lookdev Suite")
     test_bindless_16bit_and_sample_grad_spirv()
@@ -626,4 +783,6 @@ def main() raises:
     print("  [PASS] (5) Stylized lookdev passes (ink/Kuwahara/hatch/halftone) & opt-in golden safety")
     test_ir_first_validation_stage_dispatch_and_wpo_slicing()
     print("  [PASS] (6) IR-first validation, i32/vec/stage dispatch & dead-output WPO slicing")
+    test_v7_direct_shader_ir_v2_spine()
+    print("  [PASS] (7) v7 Direct ShaderIrGraph v2 spine (mat4, storage images, stage I/O, mem2reg+CSE, CFG/type validation, WPO+alpha SPIR-V)")
     print("[Flint v5] ALL ShaderDsl v2 tests PASSED!")

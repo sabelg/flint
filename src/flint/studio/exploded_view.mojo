@@ -12,8 +12,10 @@
 from std.collections import List
 from std.math import abs, cos, floor, max, min, sin, sqrt
 
-from flint.assets.model import NativeMesh
+from flint.assets.glb_native import load_native_glb
+from flint.assets.model import NativeMesh, NativeModel
 from flint.core.math import Vec3
+from flint.procedural.brep import BRepSolid, brep_to_mesh
 from flint.procedural.cad_kit import CadPart, extract_hard_edges
 from flint.procedural.shapes import box, cylinder, torus
 from flint.studio.explainer import (
@@ -752,3 +754,254 @@ def export_exploded_view_html(assembly: ExplodedAssembly) -> String:
     """Exports an offline interactive WebGL2 3D exploded-view explainer supporting `?explode=&cut=&xray=`."""
     var deck = exploded_assembly_to_deck(assembly)
     return export_explainer_html(deck)
+
+
+def _mesh_bounds_centroid(mesh: NativeMesh) -> Tuple[Vec3, Vec3, Vec3]:
+    """Computes `(aabb_min, aabb_max, centroid)` for a `NativeMesh`."""
+    var nv = len(mesh.positions) // 3
+    if nv <= 0:
+        var z = Vec3(0.0, 0.0, 0.0)
+        return (z, z, z)
+    var min_x = mesh.positions[0]; var max_x = min_x
+    var min_y = mesh.positions[1]; var max_y = min_y
+    var min_z = mesh.positions[2]; var max_z = min_z
+    var sx = Float32(0.0); var sy = Float32(0.0); var sz = Float32(0.0)
+    for i in range(nv):
+        var x = mesh.positions[i * 3 + 0]
+        var y = mesh.positions[i * 3 + 1]
+        var z = mesh.positions[i * 3 + 2]
+        if x < min_x: min_x = x
+        if x > max_x: max_x = x
+        if y < min_y: min_y = y
+        if y > max_y: max_y = y
+        if z < min_z: min_z = z
+        if z > max_z: max_z = z
+        sx += x; sy += y; sz += z
+    var inv_n = Float32(1.0) / Float32(nv)
+    return (
+        Vec3(min_x, min_y, min_z),
+        Vec3(max_x, max_y, max_z),
+        Vec3(sx * inv_n, sy * inv_n, sz * inv_n),
+    )
+
+
+def _assembly_part_palette(idx: Int) -> Vec3:
+    var pal = idx % 6
+    if pal == 0:
+        return Vec3(0.76, 0.78, 0.82)
+    if pal == 1:
+        return Vec3(0.86, 0.50, 0.24)
+    if pal == 2:
+        return Vec3(0.32, 0.56, 0.80)
+    if pal == 3:
+        return Vec3(0.34, 0.68, 0.54)
+    if pal == 4:
+        return Vec3(0.78, 0.68, 0.32)
+    return Vec3(0.58, 0.56, 0.62)
+
+
+def meshes_to_exploded_assembly(
+    name: String,
+    meshes: List[NativeMesh],
+    part_names: List[String] = List[String](),
+    explode_scale: Float32 = Float32(1.15),
+    axial_mode: Bool = False,
+) -> ExplodedAssembly:
+    """Converts arbitrary multi-mesh scene geometry into a staged `ExplodedAssembly` by
+    auto-computing radial or axial `explode_offset` vectors from bounding-box centroids
+    and assigning outer-to-inner disassembly stages."""
+    var asm = ExplodedAssembly(name)
+    var n = len(meshes)
+    if n == 0:
+        return asm^
+
+    # Compute per-part centroids, volumes & global assembly centroid/radius
+    var centroids = List[Vec3](capacity=n)
+    var volumes = List[Float32](capacity=n)
+    var g_min = Vec3(Float32(1e18), Float32(1e18), Float32(1e18))
+    var g_max = Vec3(Float32(-1e18), Float32(-1e18), Float32(-1e18))
+    var sum_c = Vec3(0.0, 0.0, 0.0)
+    var max_vol = Float32(0.0)
+
+    for i in range(n):
+        var bc = _mesh_bounds_centroid(meshes[i])
+        var bmin = bc[0]; var bmax = bc[1]; var cen = bc[2]
+        centroids.append(cen)
+        var dx = max(Float32(0.001), bmax.x - bmin.x)
+        var dy = max(Float32(0.001), bmax.y - bmin.y)
+        var dz = max(Float32(0.001), bmax.z - bmin.z)
+        var vol = dx * dy * dz
+        volumes.append(vol)
+        if vol > max_vol:
+            max_vol = vol
+        sum_c = Vec3(sum_c.x + cen.x, sum_c.y + cen.y, sum_c.z + cen.z)
+        g_min = Vec3(min(g_min.x, bmin.x), min(g_min.y, bmin.y), min(g_min.z, bmin.z))
+        g_max = Vec3(max(g_max.x, bmax.x), max(g_max.y, bmax.y), max(g_max.z, bmax.z))
+
+    var inv_n = Float32(1.0) / Float32(n)
+    var asm_center = Vec3(sum_c.x * inv_n, sum_c.y * inv_n, sum_c.z * inv_n)
+    var ext_x = max(Float32(0.05), g_max.x - g_min.x)
+    var ext_y = max(Float32(0.05), g_max.y - g_min.y)
+    var ext_z = max(Float32(0.05), g_max.z - g_min.z)
+    var asm_diag = max(Float32(0.25), sqrt(ext_x * ext_x + ext_y * ext_y + ext_z * ext_z))
+
+    # Dominant axis when axial_mode=True
+    var dom_axis = 0
+    if ext_y >= ext_x and ext_y >= ext_z:
+        dom_axis = 1
+    elif ext_z >= ext_x and ext_z >= ext_y:
+        dom_axis = 2
+
+    # Compute radial distances from assembly centroid to assign 3 disassembly stages (outer -> inner)
+    var dists = List[Float32](capacity=n)
+    var max_dist = Float32(0.001)
+    for i in range(n):
+        var d = Vec3(
+            centroids[i].x - asm_center.x,
+            centroids[i].y - asm_center.y,
+            centroids[i].z - asm_center.z,
+        )
+        var dist = sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+        dists.append(dist)
+        if dist > max_dist:
+            max_dist = dist
+
+    for i in range(n):
+        var pname = part_names[i] if (i < len(part_names) and part_names[i].byte_length() > 0) else (
+            meshes[i].name if meshes[i].name.byte_length() > 0 else ("Part " + String(i + 1))
+        )
+        var d = Vec3(
+            centroids[i].x - asm_center.x,
+            centroids[i].y - asm_center.y,
+            centroids[i].z - asm_center.z,
+        )
+        var dist = dists[i]
+        var dir: Vec3
+        if axial_mode:
+            var sign: Float32
+            if dom_axis == 0:
+                sign = Float32(-1.0) if d.x < Float32(0.0) else Float32(1.0)
+                if abs(d.x) < Float32(1e-4):
+                    sign = Float32(-1.0) if (i % 2 == 1) else Float32(1.0)
+                dir = Vec3(sign, Float32(0.15) * Float32((i % 3) - 1), Float32(0.0))
+            elif dom_axis == 1:
+                sign = Float32(-1.0) if d.y < Float32(0.0) else Float32(1.0)
+                if abs(d.y) < Float32(1e-4):
+                    sign = Float32(-1.0) if (i % 2 == 1) else Float32(1.0)
+                dir = Vec3(Float32(0.15) * Float32((i % 3) - 1), sign, Float32(0.0))
+            else:
+                sign = Float32(-1.0) if d.z < Float32(0.0) else Float32(1.0)
+                if abs(d.z) < Float32(1e-4):
+                    sign = Float32(-1.0) if (i % 2 == 1) else Float32(1.0)
+                dir = Vec3(Float32(0.0), Float32(0.15) * Float32((i % 3) - 1), sign)
+        else:
+            if dist > Float32(1e-4):
+                var inv_d = Float32(1.0) / dist
+                dir = Vec3(d.x * inv_d, d.y * inv_d, d.z * inv_d)
+            else:
+                # Coincident concentric parts fan out along golden-angle azimuth + vertical lift
+                var ang = Float32(i) * Float32(2.3999632)
+                dir = Vec3(cos(ang), Float32(0.35) + Float32(i % 3) * Float32(0.2), sin(ang))
+
+        var norm_r = dist / max_dist
+        # Outer parts explode earlier (stage 0), mid parts stage 1, inner core stage 2
+        var stage = 0 if norm_r >= Float32(0.62) else (1 if norm_r >= Float32(0.28) else 2)
+        if n <= 2:
+            stage = i
+        var low_name = pname.lower()
+        var is_shell = (
+            low_name.find("housing") >= 0
+            or low_name.find("shell") >= 0
+            or low_name.find("casing") >= 0
+            or low_name.find("cover") >= 0
+            or low_name.find("shroud") >= 0
+            or (n >= 3 and volumes[i] >= max_vol * Float32(0.75) and stage == 0)
+        )
+        var mag = asm_diag * Float32(0.45) * explode_scale * (Float32(0.7) + Float32(0.6) * norm_r)
+        var explode_off = Vec3(dir.x * mag, dir.y * mag, dir.z * mag)
+        var col = _assembly_part_palette(i)
+        var cr = max(0, min(255, Int(col.x * Float32(255.0))))
+        var cg = max(0, min(255, Int(col.y * Float32(255.0))))
+        var cb = max(0, min(255, Int(col.z * Float32(255.0))))
+        var col_argb = UInt32(0xFF000000 | (cr << 16) | (cg << 8) | cb)
+        var note = String("Stage ") + String(stage + 1) + (" · Outer shell" if is_shell else " · Sub-assembly")
+        var part = AssemblyPart(
+            pname,
+            note,
+            meshes[i].copy(),
+            Vec3(0.0, 0.0, 0.0),
+            explode_off,
+            centroids[i],
+            stage,
+            is_shell,
+            col_argb,
+        )
+        asm.parts.append(part^)
+    return asm^
+
+
+def brep_to_exploded_assembly(
+    name: String,
+    solids: List[BRepSolid],
+    explode_scale: Float32 = Float32(1.15),
+    axial_mode: Bool = False,
+) -> ExplodedAssembly:
+    """Tessellates a list of exact CAD `BRepSolid` bodies via `brep_to_mesh` and builds a
+    staged `ExplodedAssembly` with centroid-derived radial/axial `explode_offset` vectors."""
+    var meshes = List[NativeMesh](capacity=len(solids))
+    var names = List[String](capacity=len(solids))
+    for i in range(len(solids)):
+        var m = brep_to_mesh(solids[i])
+        var nm = solids[i].name if solids[i].name.byte_length() > 0 else ("Solid_" + String(i + 1))
+        m.name = nm
+        meshes.append(m^)
+        names.append(nm)
+    return meshes_to_exploded_assembly(name, meshes, names, explode_scale=explode_scale, axial_mode=axial_mode)
+
+
+def native_model_to_exploded_assembly(
+    name: String,
+    model: NativeModel,
+    explode_scale: Float32 = Float32(1.15),
+    axial_mode: Bool = False,
+) -> ExplodedAssembly:
+    """Converts a multi-mesh `NativeModel` (e.g. from `load_native_glb` or Studio scene export)
+    into a staged `ExplodedAssembly` with automatic radial/axial explosion and shell tagging."""
+    var meshes = List[NativeMesh](capacity=len(model.meshes))
+    var names = List[String](capacity=len(model.meshes))
+    for i in range(len(model.meshes)):
+        var m = model.meshes[i].copy()
+        var nm = m.name if m.name.byte_length() > 0 else ("Mesh_" + String(i + 1))
+        meshes.append(m^)
+        names.append(nm)
+    return meshes_to_exploded_assembly(name, meshes, names, explode_scale=explode_scale, axial_mode=axial_mode)
+
+
+def scene_or_glb_to_explainer_deck(
+    source_name: String,
+    meshes: List[NativeMesh],
+    part_names: List[String] = List[String](),
+    explode_scale: Float32 = Float32(1.15),
+    axial_mode: Bool = False,
+) -> ExplainerDeck:
+    """Imports arbitrary Studio scene `NativeMesh` lists directly into a live-animated WebGL2 3D `ExplainerDeck`."""
+    var asm = meshes_to_exploded_assembly(
+        source_name, meshes, part_names, explode_scale=explode_scale, axial_mode=axial_mode
+    )
+    return exploded_assembly_to_deck(asm)
+
+
+def scene_or_glb_to_explainer_deck(
+    glb_path: String,
+    title: String = "",
+    explode_scale: Float32 = Float32(1.15),
+    axial_mode: Bool = False,
+) -> ExplainerDeck:
+    """Loads any multi-mesh `.glb` file via `load_native_glb()` and imports it directly into
+    a live-animated WebGL2 3D `ExplainerDeck` with auto-computed explosion stages & callouts."""
+    var model = load_native_glb(glb_path)
+    var deck_name = title if title.byte_length() > 0 else glb_path
+    var asm = native_model_to_exploded_assembly(
+        deck_name, model, explode_scale=explode_scale, axial_mode=axial_mode
+    )
+    return exploded_assembly_to_deck(asm)

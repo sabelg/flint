@@ -11,7 +11,17 @@ Compiles pure-Mojo `ShaderDsl` surface shaders directly into:
 """
 from std.collections import Dict
 from std.utils import StaticTuple
-from flint.render.spirv import MODEL_GL_COMPUTE
+from flint.render.spirv import (
+    MODEL_FRAGMENT,
+    MODEL_GL_COMPUTE,
+    MODEL_VERTEX,
+    OP_LOAD,
+    OP_STORE,
+    STORAGE_INPUT,
+    STORAGE_OUTPUT,
+    AaaSpirvModule,
+    emit,
+)
 from flint.render.aaa_bsdf import (
     AAA_MATERIAL_WORDS,
     AAA_MAT_MAX_TEX_ID,
@@ -29,6 +39,7 @@ from flint.render.shader_dsl import (
     BINDLESS_MAX_SLOTS,
     BINDLESS_TEX_NONE_U16,
     IR_OP_PARAM_F32,
+    IR_STAGE_SURFACE,
     IR_TYPE_F32,
     SHADER_PARAM_MAX_FLOATS,
     BindlessTex2D,
@@ -39,6 +50,7 @@ from flint.render.shader_dsl import (
     GpuVec3,
     GpuVec4,
     ShaderDsl,
+    ShaderIrBuilder,
     ShaderIrGraph,
     ShaderIrOutput,
     ShaderParamBlock,
@@ -238,12 +250,24 @@ def _fallback_mat_eval_fn(mut dsl: ShaderDsl, _inp: SurfaceShaderInputs) -> Surf
     )
 
 
+comptime SurfaceShaderIrEvalFn = def(mut ShaderIrBuilder) thin -> None
+
+
+def _fallback_ir_eval_fn(mut b: ShaderIrBuilder):
+    var c = b.const_f32(0.8)
+    b.surface_output("base_color.x", c)
+    b.surface_output("base_color.y", c)
+    b.surface_output("base_color.z", c)
+
+
 struct SurfaceShader(Copyable, Movable):
     """Pure-Mojo custom surface shader compiled to SPIR-V 1.5, SSA IR, WGSL, and GLSL ES 3.00."""
     var name: String
     var _eval_fn: SurfaceShaderEvalFn
     var _mat_eval_fn: SurfaceShaderMatEvalFn
+    var _ir_eval_fn: SurfaceShaderIrEvalFn
     var _uses_mat_outputs: Bool
+    var _uses_direct_ir: Bool
     var shading_model: Int
     var params: ShaderParamBlock
 
@@ -256,7 +280,9 @@ struct SurfaceShader(Copyable, Movable):
         self.name = name
         self._eval_fn = eval_fn
         self._mat_eval_fn = _fallback_mat_eval_fn
+        self._ir_eval_fn = _fallback_ir_eval_fn
         self._uses_mat_outputs = False
+        self._uses_direct_ir = False
         self.shading_model = shading_model
         self.params = ShaderParamBlock()
 
@@ -269,9 +295,23 @@ struct SurfaceShader(Copyable, Movable):
         self.name = name
         self._eval_fn = _fallback_eval_fn
         self._mat_eval_fn = eval_fn
+        self._ir_eval_fn = _fallback_ir_eval_fn
         self._uses_mat_outputs = True
+        self._uses_direct_ir = False
         self.shading_model = shading_model
         self.params = ShaderParamBlock()
+
+    @staticmethod
+    def from_ir_builder(
+        name: String,
+        ir_eval_fn: SurfaceShaderIrEvalFn,
+        shading_model: Int = SURFACE_SHADING_PBR_STANDARD,
+    ) -> Self:
+        """Creates a `SurfaceShader` authored directly into `ShaderIrGraph` v2 without SPIR-V reverse-lifting."""
+        var s = SurfaceShader(name, _fallback_eval_fn, shading_model)
+        s._ir_eval_fn = ir_eval_fn
+        s._uses_direct_ir = True
+        return s^
 
     def with_params(self, params: ShaderParamBlock) -> Self:
         var out = self.copy()
@@ -615,7 +655,24 @@ struct SurfaceShader(Copyable, Movable):
         return dsl.finish()
 
     def compile_ir(self, optimize: Bool = True) -> ShaderIrGraph:
-        """Captures this `SurfaceShader` into clean, optimized `ShaderIrGraph` v2 without dead input/param bloat."""
+        """Captures this `SurfaceShader` into clean, optimized `ShaderIrGraph` v2 without dead input/param bloat.
+        When authored via `SurfaceShader.from_ir_builder()`, builds `ShaderIrGraph` v2 directly without `extract_ssa_ir()`."""
+        if self._uses_direct_ir:
+            var b = ShaderDsl.direct_ir_builder(self.name, IR_STAGE_SURFACE)
+            b.graph.params = self.params.copy()
+            b.graph.stage_meta.shading_model = self.shading_model
+            self._ir_eval_fn(b)
+            # Detect WPO outputs automatically
+            for oi in range(len(b.graph.outputs)):
+                if (
+                    b.graph.outputs[oi].name == "world_pos_offset.x"
+                    or b.graph.outputs[oi].name == "world_pos_offset.y"
+                    or b.graph.outputs[oi].name == "world_pos_offset.z"
+                ):
+                    b.graph.uses_wpo = True
+                    break
+            return b.build(optimize=optimize)
+
         var dsl = ShaderDsl(
             MODEL_GL_COMPUTE,
             group_width=8,
@@ -773,3 +830,156 @@ struct SurfaceShader(Copyable, Movable):
             include_version_header=include_version_header,
             emit_struct_defs=emit_struct_defs,
         )
+
+    def compile_spirv_wpo_vertex(self) -> List[UInt32]:
+        """Lowers the dead-output-sliced `slice_wpo()` graph directly into a valid `MODEL_VERTEX`
+        SPIR-V 1.5 shader that displaces vertex world positions by `world_pos_offset`."""
+        var wpo_ir = self.compile_ir(optimize=True).slice_wpo()
+        var vrep = validate_ir(wpo_ir)
+        if not vrep.valid:
+            return List[UInt32]()
+
+        var m = AaaSpirvModule(MODEL_VERTEX, push_words=4)
+        var in_pos_io = m.add_stage_io(STORAGE_INPUT, m.type_vec3, 0)
+        var in_nrm_io = m.add_stage_io(STORAGE_INPUT, m.type_vec3, 1)
+        var in_uv_io = m.add_stage_io(STORAGE_INPUT, m.type_vec2, 2)
+        var out_world_io = m.add_stage_io(STORAGE_OUTPUT, m.type_vec3, 0)
+        var out_nrm_io = m.add_stage_io(STORAGE_OUTPUT, m.type_vec3, 1)
+        var out_uv_io = m.add_stage_io(STORAGE_OUTPUT, m.type_vec2, 2)
+
+        var pos_v = m.fresh()
+        emit(m.code, OP_LOAD, m.type_vec3, pos_v, in_pos_io[1])
+        var nrm_v = m.fresh()
+        emit(m.code, OP_LOAD, m.type_vec3, nrm_v, in_nrm_io[1])
+        var uv_v = m.fresh()
+        emit(m.code, OP_LOAD, m.type_vec2, uv_v, in_uv_io[1])
+        var time_f = m.push_float(0)
+
+        var px = m.extract_f(pos_v, 0)
+        var py = m.extract_f(pos_v, 1)
+        var pz = m.extract_f(pos_v, 2)
+        var input_map = Dict[String, UInt32]()
+        input_map["world_pos.x"] = px
+        input_map["world_pos.y"] = py
+        input_map["world_pos.z"] = pz
+        input_map["local_pos.x"] = px
+        input_map["local_pos.y"] = py
+        input_map["local_pos.z"] = pz
+        input_map["normal.x"] = m.extract_f(nrm_v, 0)
+        input_map["normal.y"] = m.extract_f(nrm_v, 1)
+        input_map["normal.z"] = m.extract_f(nrm_v, 2)
+        input_map["uv.x"] = m.extract_f(uv_v, 0)
+        input_map["uv.y"] = m.extract_f(uv_v, 1)
+        input_map["time"] = time_f
+        input_map["instance_id"] = m.instance_index()
+
+        var param_map = Dict[Int, UInt32]()
+        for pi in range(SHADER_PARAM_MAX_FLOATS):
+            param_map[pi] = m.float(self.params.values[pi])
+
+        var empty_bufs = Dict[Int, UInt32]()
+        var empty_lds_p = Dict[Int, UInt32]()
+        var empty_lds_v = Dict[Int, UInt32]()
+        var out_map = lower_ir_body_into_spirv(
+            wpo_ir, m, input_map, param_map, empty_bufs, empty_lds_p, empty_lds_v
+        )
+        var dx = out_map.get("world_pos_offset.x").or_else(m.float(0.0))
+        var dy = out_map.get("world_pos_offset.y").or_else(m.float(0.0))
+        var dz = out_map.get("world_pos_offset.z").or_else(m.float(0.0))
+        var wx = m.fadd(px, dx)
+        var wy = m.fadd(py, dy)
+        var wz = m.fadd(pz, dz)
+        var displaced = m.vec3(wx, wy, wz)
+        emit(m.code, OP_STORE, out_world_io[1], displaced)
+        emit(m.code, OP_STORE, out_nrm_io[1], nrm_v)
+        emit(m.code, OP_STORE, out_uv_io[1], uv_v)
+        m.write_clip_position(wx, wy, wz, m.float(1.0))
+        return m.finish()
+
+    def compile_spirv_forward_alpha(self) -> List[UInt32]:
+        """Lowers this `SurfaceShader`'s optimized `ShaderIrGraph` directly into a valid
+        `MODEL_FRAGMENT` forward-alpha SPIR-V 1.5 shader outputting lit `(rgb, opacity)`."""
+        var ir = self.compile_ir(optimize=True)
+        var vrep = validate_ir(ir)
+        if not vrep.valid:
+            return List[UInt32]()
+
+        var m = AaaSpirvModule(MODEL_FRAGMENT, push_words=4, enable_bindless=ir.uses_texture)
+        var in_world_io = m.add_stage_io(STORAGE_INPUT, m.type_vec3, 0)
+        var in_nrm_io = m.add_stage_io(STORAGE_INPUT, m.type_vec3, 1)
+        var in_uv_io = m.add_stage_io(STORAGE_INPUT, m.type_vec2, 2)
+        var out_rgba_io = m.add_stage_io(STORAGE_OUTPUT, m.type_vec4, 0)
+
+        var wpos_v = m.fresh()
+        emit(m.code, OP_LOAD, m.type_vec3, wpos_v, in_world_io[1])
+        var nrm_v = m.fresh()
+        emit(m.code, OP_LOAD, m.type_vec3, nrm_v, in_nrm_io[1])
+        var uv_v = m.fresh()
+        emit(m.code, OP_LOAD, m.type_vec2, uv_v, in_uv_io[1])
+        var time_f = m.push_float(0)
+
+        var nx = m.extract_f(nrm_v, 0)
+        var ny = m.extract_f(nrm_v, 1)
+        var nz = m.extract_f(nrm_v, 2)
+        var input_map = Dict[String, UInt32]()
+        input_map["world_pos.x"] = m.extract_f(wpos_v, 0)
+        input_map["world_pos.y"] = m.extract_f(wpos_v, 1)
+        input_map["world_pos.z"] = m.extract_f(wpos_v, 2)
+        input_map["local_pos.x"] = m.extract_f(wpos_v, 0)
+        input_map["local_pos.y"] = m.extract_f(wpos_v, 1)
+        input_map["local_pos.z"] = m.extract_f(wpos_v, 2)
+        input_map["normal.x"] = nx
+        input_map["normal.y"] = ny
+        input_map["normal.z"] = nz
+        input_map["uv.x"] = m.extract_f(uv_v, 0)
+        input_map["uv.y"] = m.extract_f(uv_v, 1)
+        input_map["view_dir.x"] = m.float(0.0)
+        input_map["view_dir.y"] = m.float(0.0)
+        input_map["view_dir.z"] = m.float(1.0)
+        input_map["time"] = time_f
+        input_map["color.x"] = m.float(1.0)
+        input_map["color.y"] = m.float(1.0)
+        input_map["color.z"] = m.float(1.0)
+        input_map["values.x"] = m.float(0.5)
+        input_map["values.y"] = m.float(0.0)
+        input_map["values.z"] = m.float(1.0)
+        input_map["vertex_ao"] = m.float(1.0)
+
+        var param_map = Dict[Int, UInt32]()
+        for pi in range(SHADER_PARAM_MAX_FLOATS):
+            param_map[pi] = m.float(self.params.values[pi])
+
+        var bindless_var = UInt32(0)
+        var bindless_ptr_type = UInt32(0)
+        if ir.uses_texture:
+            var bp = m.bindless_sampled_array_2d(0, Int(BINDLESS_MAX_SLOTS))
+            bindless_var = bp[0]
+            bindless_ptr_type = bp[1]
+
+        var empty_bufs = Dict[Int, UInt32]()
+        var empty_lds_p = Dict[Int, UInt32]()
+        var empty_lds_v = Dict[Int, UInt32]()
+        var out_map = lower_ir_body_into_spirv(
+            ir, m, input_map, param_map, empty_bufs, empty_lds_p, empty_lds_v, bindless_var, bindless_ptr_type
+        )
+
+        var bc_r = out_map.get("base_color.x").or_else(m.float(0.8))
+        var bc_g = out_map.get("base_color.y").or_else(m.float(0.8))
+        var bc_b = out_map.get("base_color.z").or_else(m.float(0.8))
+        var em_r = out_map.get("emissive.x").or_else(m.float(0.0))
+        var em_g = out_map.get("emissive.y").or_else(m.float(0.0))
+        var em_b = out_map.get("emissive.z").or_else(m.float(0.0))
+        var op_a = m.nclamp(out_map.get("opacity").or_else(m.float(1.0)), m.float(0.0), m.float(1.0))
+
+        # Analytic directional key + hemisphere ambient shading for forward-alpha pass
+        var ndl = m.nmax(
+            m.fma(nx, m.float(0.35), m.fma(ny, m.float(0.85), m.fmul(nz, m.float(0.39)))),
+            m.float(0.0),
+        )
+        var shade = m.fma(ndl, m.float(0.75), m.float(0.25))
+        var out_r = m.fma(bc_r, shade, em_r)
+        var out_g = m.fma(bc_g, shade, em_g)
+        var out_b = m.fma(bc_b, shade, em_b)
+        var frag_rgba = m.vec4(out_r, out_g, out_b, op_a)
+        emit(m.code, OP_STORE, out_rgba_io[1], frag_rgba)
+        return m.finish()

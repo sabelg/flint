@@ -2020,6 +2020,10 @@ void main() {
           waterFoam: flintMeta.lookdev?.water?.foam ?? 0.25,
           waterMinXZ: flintMeta.lookdev?.water?.min_xz ?? [-20, -20],
           waterMaxXZ: flintMeta.lookdev?.water?.max_xz ?? [20, 20],
+          lutStrength: flintMeta.lookdev?.lut?.strength ?? (typeof flintMeta.lut3d_cube === "string" && flintMeta.lut3d_cube.length > 0 ? 1.0 : 0.0),
+          inkStrength: flintMeta.lookdev?.ink?.enabled ? (flintMeta.lookdev.ink.strength ?? 0.35) : (flintMeta.lookdev?.ink_strength ?? 0.0),
+          kuwaharaStrength: flintMeta.lookdev?.kuwahara?.enabled ? (flintMeta.lookdev.kuwahara.strength ?? 0.25) : (flintMeta.lookdev?.kuwahara_strength ?? 0.0),
+          hatchStrength: flintMeta.lookdev?.hatch?.enabled ? (flintMeta.lookdev.hatch.strength ?? 0.25) : (flintMeta.lookdev?.hatch_strength ?? 0.0),
         };
         let waterDraw = null;
         if (lookdevState.waterEnabled) {
@@ -3303,7 +3307,8 @@ void main() {
           lastCaptureTime = now;
           snapshotPending = false;
         }
-        let planner = gl ? createFlintDrawPlanner(gl) : { visible: () => true, compatible: () => false, instances: () => {}, restore: () => {} };
+        // Backend-agnostic draw planner: real AABB frustum culling runs on BOTH WebGPU (gl=null) and WebGL2.
+        let planner = createFlintDrawPlanner(gl);
         const sceneryDetail=flintSceneryDetail(presentation?.detailLevels,geometry,uploadMesh);
         const audioTelemetryF32 = new Float32Array(16);
         const wgpuViewProj = new Float32Array(16);
@@ -3515,9 +3520,13 @@ void main() {
 }`;
           const COMPOSITE_FS = `#version 300 es
 precision highp float;
+precision highp sampler3D;
 in vec2 v_uv;
 uniform sampler2D u_hdrTex, u_bloomTex;
-uniform float u_exposure, u_bloomIntensity;
+uniform sampler3D u_lutTex;
+uniform float u_exposure, u_bloomIntensity, u_lutStrength, u_lutSize;
+uniform float u_inkStrength, u_kuwaharaStrength, u_hatchStrength;
+uniform vec2 u_texelSize;
 out vec4 fragColor;
 vec3 displayAgX(vec3 hdr) {
   const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
@@ -3545,9 +3554,45 @@ vec3 displayAgX(vec3 hdr) {
 }
 void main() {
   vec4 baseSample = texture(u_hdrTex, v_uv);
+  vec3 rawHdr = baseSample.rgb;
+  // Kuwahara painterly smoothing (Tier-0 parity with FLINT_WEBGPU_POST_WGSL)
+  if (u_kuwaharaStrength > 0.01) {
+    vec3 s0 = texture(u_hdrTex, v_uv + vec2(-u_texelSize.x, -u_texelSize.y)).rgb;
+    vec3 s1 = texture(u_hdrTex, v_uv + vec2( u_texelSize.x, -u_texelSize.y)).rgb;
+    vec3 s2 = texture(u_hdrTex, v_uv + vec2(-u_texelSize.x,  u_texelSize.y)).rgb;
+    vec3 s3 = texture(u_hdrTex, v_uv + vec2( u_texelSize.x,  u_texelSize.y)).rgb;
+    vec3 avg = (rawHdr + s0 + s1 + s2 + s3) * 0.2;
+    rawHdr = mix(rawHdr, avg, clamp(u_kuwaharaStrength, 0.0, 1.0));
+  }
   vec3 blm = texture(u_bloomTex, v_uv).rgb * max(0.0, u_bloomIntensity);
-  vec3 hdr = (baseSample.rgb + blm) * max(0.05, u_exposure);
+  vec3 hdr = (rawHdr + blm) * max(0.05, u_exposure);
   vec3 ldr = displayAgX(hdr);
+  // Post-OETF 3D LUT color grading (matching FLINT_WEBGPU_POST_WGSL)
+  if (u_lutStrength > 0.001 && u_lutSize >= 2.0) {
+    vec3 lutCoord = ldr * ((u_lutSize - 1.0) / u_lutSize) + vec3(0.5 / u_lutSize);
+    vec3 graded = texture(u_lutTex, lutCoord).rgb;
+    ldr = mix(ldr, graded, clamp(u_lutStrength, 0.0, 1.0));
+  }
+  // Sobel luminance crease-ink outlines
+  if (u_inkStrength > 0.01) {
+    float lL = dot(texture(u_hdrTex, v_uv - vec2(u_texelSize.x, 0.0)).rgb, vec3(0.3, 0.59, 0.11));
+    float lR = dot(texture(u_hdrTex, v_uv + vec2(u_texelSize.x, 0.0)).rgb, vec3(0.3, 0.59, 0.11));
+    float lD = dot(texture(u_hdrTex, v_uv - vec2(0.0, u_texelSize.y)).rgb, vec3(0.3, 0.59, 0.11));
+    float lU = dot(texture(u_hdrTex, v_uv + vec2(0.0, u_texelSize.y)).rgb, vec3(0.3, 0.59, 0.11));
+    float edge = smoothstep(0.18, 0.45, abs(lR - lL) + abs(lU - lD));
+    ldr = mix(ldr, vec3(0.05, 0.05, 0.07), edge * clamp(u_inkStrength, 0.0, 1.0));
+  }
+  // Stylized screen-space cross-hatching in shadow bands
+  if (u_hatchStrength > 0.01) {
+    float luma = dot(ldr, vec3(0.2126, 0.7152, 0.0722));
+    vec2 px = v_uv / max(u_texelSize, vec2(1e-5));
+    float h1 = smoothstep(0.35, 0.65, abs(sin((px.x + px.y) * 0.42)));
+    float h2 = smoothstep(0.35, 0.65, abs(sin((px.x - px.y) * 0.42)));
+    float shadowMask = smoothstep(0.55, 0.12, luma);
+    float deepMask = smoothstep(0.28, 0.05, luma);
+    float inkHatch = mix(1.0, h1, shadowMask * 0.55) * mix(1.0, h2, deepMask * 0.45);
+    ldr = mix(ldr, ldr * inkHatch, clamp(u_hatchStrength, 0.0, 1.0));
+  }
   fragColor = vec4(ldr, clamp(baseSample.a, 0.0, 1.0));
 }`;
           function linkFxProgram(fsSrc, uniformList) {
@@ -3619,8 +3664,60 @@ void main() {
               state.bloomDownProg = dRes.prog; state.bloomDownLocs = dRes.locs;
               const uRes = linkFxProgram(BLOOM_UP_FS, ["u_srcTex", "u_baseTex", "u_texelSize", "u_intensity"]);
               state.bloomUpProg = uRes.prog; state.bloomUpLocs = uRes.locs;
-              const cRes = linkFxProgram(COMPOSITE_FS, ["u_hdrTex", "u_bloomTex", "u_exposure", "u_bloomIntensity"]);
+              const cRes = linkFxProgram(COMPOSITE_FS, [
+                "u_hdrTex", "u_bloomTex", "u_lutTex",
+                "u_exposure", "u_bloomIntensity", "u_lutStrength", "u_lutSize",
+                "u_inkStrength", "u_kuwaharaStrength", "u_hatchStrength", "u_texelSize",
+              ]);
               state.compositeProg = cRes.prog; state.compositeLocs = cRes.locs;
+              // Build 3D LUT texture for WebGL2 Tier-0 post-FX parity
+              state.lutSize = 2;
+              state.lutTex = gl.createTexture();
+              function uploadGLLut3D(size, rgbaData) {
+                const s = Math.max(2, size | 0);
+                gl.bindTexture(gl.TEXTURE_3D, state.lutTex);
+                gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+                gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, s, s, s, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgbaData);
+                state.lutSize = s;
+              }
+              const idLut = new Uint8Array([
+                0,0,0,255, 255,0,0,255, 0,255,0,255, 255,255,0,255,
+                0,0,255,255, 255,0,255,255, 0,255,255,255, 255,255,255,255,
+              ]);
+              uploadGLLut3D(2, idLut);
+              state.setLut3D = function setGLLut3D(cubeText) {
+                if (typeof cubeText !== "string" || !cubeText.trim()) return;
+                let s = 0;
+                const vals = [];
+                for (const raw of cubeText.split(/\r?\n/)) {
+                  const l = raw.trim();
+                  if (!l || l.startsWith("#")) continue;
+                  if (l.startsWith("LUT_3D_SIZE")) { s = parseInt(l.split(/\s+/)[1], 10) || 0; continue; }
+                  if (/^(TITLE|DOMAIN_MIN|DOMAIN_MAX|LUT_1D_SIZE)\b/.test(l)) continue;
+                  const p = l.split(/\s+/);
+                  if (p.length >= 3) {
+                    const r = Number(p[0]), g = Number(p[1]), b = Number(p[2]);
+                    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) vals.push(r, g, b);
+                  }
+                }
+                if (s >= 2 && vals.length >= s * s * s * 3) {
+                  const rgba = new Uint8Array(s * s * s * 4);
+                  for (let i = 0; i < s * s * s; i++) {
+                    rgba[i * 4 + 0] = Math.round(Math.max(0, Math.min(1, vals[i * 3 + 0])) * 255);
+                    rgba[i * 4 + 1] = Math.round(Math.max(0, Math.min(1, vals[i * 3 + 1])) * 255);
+                    rgba[i * 4 + 2] = Math.round(Math.max(0, Math.min(1, vals[i * 3 + 2])) * 255);
+                    rgba[i * 4 + 3] = 255;
+                  }
+                  uploadGLLut3D(s, rgba);
+                }
+              };
+              if (typeof flintMeta.lut3d_cube === "string" && flintMeta.lut3d_cube.length > 0) {
+                state.setLut3D(flintMeta.lut3d_cube);
+              }
               state.imageEffects = [];
               if (Array.isArray(flintMeta.image_effects)) {
                 for (const fx of flintMeta.image_effects) {
@@ -4371,7 +4468,7 @@ void main() {
                   gl.enable(gl.DEPTH_TEST);
                 }
 
-                // Pass 3: AgX Tonemap Composite -> Default Backbuffer
+                // Pass 3: AgX + 3D LUT + Ink/Kuwahara/Hatch Composite -> Default Backbuffer
                 gl.bindFramebuffer(gl.FRAMEBUFFER, null);
                 gl.viewport(0, 0, w, h);
                 gl.disable(gl.DEPTH_TEST);
@@ -4381,10 +4478,21 @@ void main() {
                 gl.bindTexture(gl.TEXTURE_2D, activeHdrTex);
                 gl.activeTexture(gl.TEXTURE1);
                 gl.bindTexture(gl.TEXTURE_2D, finalBloomTex);
+                if (glPost.lutTex) {
+                  gl.activeTexture(gl.TEXTURE2);
+                  gl.bindTexture(gl.TEXTURE_3D, glPost.lutTex);
+                }
                 if (glPost.compositeLocs.u_hdrTex) gl.uniform1i(glPost.compositeLocs.u_hdrTex, 0);
                 if (glPost.compositeLocs.u_bloomTex) gl.uniform1i(glPost.compositeLocs.u_bloomTex, 1);
+                if (glPost.compositeLocs.u_lutTex) gl.uniform1i(glPost.compositeLocs.u_lutTex, 2);
                 gl.uniform1f(glPost.compositeLocs.u_exposure, lookdevState.exposureScale ?? 1.0);
                 gl.uniform1f(glPost.compositeLocs.u_bloomIntensity, effBloom);
+                if (glPost.compositeLocs.u_lutStrength) gl.uniform1f(glPost.compositeLocs.u_lutStrength, lookdevState.lutStrength ?? 0.0);
+                if (glPost.compositeLocs.u_lutSize) gl.uniform1f(glPost.compositeLocs.u_lutSize, glPost.lutSize || 2.0);
+                if (glPost.compositeLocs.u_inkStrength) gl.uniform1f(glPost.compositeLocs.u_inkStrength, lookdevState.inkStrength ?? 0.0);
+                if (glPost.compositeLocs.u_kuwaharaStrength) gl.uniform1f(glPost.compositeLocs.u_kuwaharaStrength, lookdevState.kuwaharaStrength ?? 0.0);
+                if (glPost.compositeLocs.u_hatchStrength) gl.uniform1f(glPost.compositeLocs.u_hatchStrength, lookdevState.hatchStrength ?? 0.0);
+                if (glPost.compositeLocs.u_texelSize) gl.uniform2f(glPost.compositeLocs.u_texelSize, 1.0 / Math.max(1, w), 1.0 / Math.max(1, h));
                 gl.bindVertexArray(glPost.emptyVao);
                 gl.drawArrays(gl.TRIANGLES, 0, 3);
                 gl.depthMask(true);

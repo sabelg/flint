@@ -11,29 +11,34 @@ function flintClipPlanes(eye, forward, right, up, slope, aspect, halfHeight, far
   return planes;
 }
 
+// Backend-agnostic AABB frustum visibility test (shared by WebGPU Tier-1 and WebGL2 Tier-0).
+function flintVisibleInFrustum(planes, mesh, matrix) {
+  if (!planes || !planes.length || !mesh?.source?.positions?.length) return true;
+  const box = flintMeshBounds(mesh);
+  const [x,y,z] = box.center, [ex,ey,ez] = box.extent, m = matrix;
+  const cx = m[0]*x+m[4]*y+m[8]*z+m[12], cy = m[1]*x+m[5]*y+m[9]*z+m[13];
+  const cz = m[2]*x+m[6]*y+m[10]*z+m[14];
+  for (const [a,b,c,d] of planes) {
+    // Project the transformed local box, including nonuniform scales and shears.
+    const radius = ex*Math.abs(a*m[0]+b*m[1]+c*m[2]) + ey*Math.abs(a*m[4]+b*m[5]+c*m[6]) +
+                   ez*Math.abs(a*m[8]+b*m[9]+c*m[10]);
+    const distance = a*cx+b*cy+c*cz+d;
+    const epsilon = .0001 + 1e-6*(Math.abs(a*cx)+Math.abs(b*cy)+Math.abs(c*cz)+Math.abs(d)+radius);
+    if (distance + radius < -epsilon) return false;
+  }
+  return true;
+}
+
 function createFlintDrawPlanner(gl) {
-  let instanceBuffer, configured, staging = new Float32Array(0);
+  let instanceBuffer = null, configured = new WeakSet(), staging = new Float32Array(0);
   function restore() {
-    instanceBuffer = gl.createBuffer();
+    instanceBuffer = gl ? gl.createBuffer() : null;
     configured = new WeakSet();
     staging = new Float32Array(0);
   }
   restore();
   function visible(planes, mesh, matrix) {
-    if (!mesh?.source?.positions.length) return true;
-    const box = flintMeshBounds(mesh);
-    const [x,y,z] = box.center, [ex,ey,ez] = box.extent, m = matrix;
-    const cx = m[0]*x+m[4]*y+m[8]*z+m[12], cy = m[1]*x+m[5]*y+m[9]*z+m[13];
-    const cz = m[2]*x+m[6]*y+m[10]*z+m[14];
-    for (const [a,b,c,d] of planes) {
-      // Project the transformed local box, including nonuniform scales and shears.
-      const radius = ex*Math.abs(a*m[0]+b*m[1]+c*m[2]) + ey*Math.abs(a*m[4]+b*m[5]+c*m[6]) +
-                     ez*Math.abs(a*m[8]+b*m[9]+c*m[10]);
-      const distance = a*cx+b*cy+c*cz+d;
-      const epsilon = .0001 + 1e-6*(Math.abs(a*cx)+Math.abs(b*cy)+Math.abs(c*cz)+Math.abs(d)+radius);
-      if (distance + radius < -epsilon) return false;
-    }
-    return true;
+    return flintVisibleInFrustum(planes, mesh, matrix);
   }
   function same(a,b) {
     if (a === b) return true;
@@ -49,6 +54,7 @@ function createFlintDrawPlanner(gl) {
       same(a.uvScale,b.uvScale) && same(a.coat,b.coat) && a.specular===b.specular && same(a.sheen,b.sheen) && same(a.maps,b.maps);
   }
   function instances(mesh, draws, start, end) {
+    if (!gl) return;
     const count = end-start, floats = count*16;
     gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
     if (floats > staging.length) {

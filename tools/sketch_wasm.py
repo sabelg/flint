@@ -98,6 +98,7 @@ WORLD_RUNTIME_EXPORTS = (
     "flint_world_step_character",
     "flint_world_sample_terrain_height",
     "flint_world_eval_sdf",
+    "flint_world_broadphase_checks",
 )
 WORLD_NET_HOST_IMPORTS = (
     "flint_net_join_room",
@@ -334,8 +335,26 @@ const _mathEnv = (() => {
 
 let worldEx = null, worldPtr = 0;
 let pcgEx = null, pcgPtr = 0;
+let sharedWasmMem = null;
+let sharedMemoryBound = false;
+let pcgAttached = false;
 let sharedCtrl = null, sharedSlabs = null;
 let slabMaxFloats = 256 * 12;
+
+function _moduleImportsMemory(mod) {
+  try {
+    return WebAssembly.Module.imports(mod).some((imp) => imp.kind === "memory");
+  } catch (_) {
+    return false;
+  }
+}
+
+function _ensureWasmMemCapacity(mem, neededBytes) {
+  const cur = mem.buffer.byteLength;
+  if (neededBytes > cur) {
+    mem.grow(Math.ceil((neededBytes - cur) / 65536));
+  }
+}
 
 self.onmessage = async (ev) => {
   const msg = ev.data || {};
@@ -349,31 +368,102 @@ self.onmessage = async (ev) => {
           new Float32Array(msg.sharedBuffer, 32 + slabMaxFloats * 4, slabMaxFloats),
         ];
       }
-      if (msg.worldBytes) {
-        const { instance } = await WebAssembly.instantiate(msg.worldBytes, { env: _mathEnv });
+      const worldMod = msg.worldBytes ? await WebAssembly.compile(msg.worldBytes) : null;
+      const pcgMod = msg.pcgBytes ? await WebAssembly.compile(msg.pcgBytes) : null;
+      const worldImportsMem = worldMod ? _moduleImportsMemory(worldMod) : false;
+      const pcgImportsMem = pcgMod ? _moduleImportsMemory(pcgMod) : false;
+      sharedWasmMem = null;
+      sharedMemoryBound = false;
+      pcgAttached = false;
+
+      if (worldImportsMem || pcgImportsMem) {
+        const initPages = Math.max(256, msg.initialPages | 0);
+        const maxPages = Math.max(initPages, (msg.maxPages | 0) || 4096);
+        sharedWasmMem = new WebAssembly.Memory({ initial: initPages, maximum: maxPages });
+        sharedMemoryBound = Boolean(worldImportsMem && (!pcgMod || pcgImportsMem));
+      }
+
+      let sharedCursor = 131072; // 128 KiB safe base above both modules' static data/stack
+      if (worldMod) {
+        const wEnv = worldImportsMem ? { ..._mathEnv, memory: sharedWasmMem } : _mathEnv;
+        const instance = await WebAssembly.instantiate(worldMod, { env: wEnv });
         worldEx = instance.exports;
+        const wMem = worldImportsMem ? sharedWasmMem : worldEx.memory;
         const sz = worldEx.flint_world_size();
         const hb = Number(worldEx.__heap_base?.value ?? 65536);
-        worldPtr = (Math.max(65536, hb) + 63) & ~63;
+        worldPtr = ((worldImportsMem ? Math.max(sharedCursor, hb) : Math.max(65536, hb)) + 63) & ~63;
         const need = worldPtr + sz + 4096;
-        if (need > worldEx.memory.buffer.byteLength) {
-          worldEx.memory.grow(Math.ceil((need - worldEx.memory.buffer.byteLength) / 65536));
-        }
+        _ensureWasmMemCapacity(wMem, need);
+        if (worldImportsMem) sharedCursor = (worldPtr + sz + 4096 + 63) & ~63;
         worldEx.flint_world_init(worldPtr, msg.gravityY ?? -9.81);
       }
-      if (msg.pcgBytes) {
-        const { instance } = await WebAssembly.instantiate(msg.pcgBytes, { env: _mathEnv });
+      if (pcgMod) {
+        const pEnv = pcgImportsMem ? { ..._mathEnv, memory: sharedWasmMem } : _mathEnv;
+        const instance = await WebAssembly.instantiate(pcgMod, { env: pEnv });
         pcgEx = instance.exports;
+        const pMem = pcgImportsMem ? sharedWasmMem : pcgEx.memory;
         const sz = pcgEx.flint_pcg_world_size();
         const hb = Number(pcgEx.__heap_base?.value ?? 65536);
-        pcgPtr = (Math.max(65536, hb) + 63) & ~63;
+        pcgPtr = ((pcgImportsMem ? Math.max(sharedCursor, hb) : Math.max(65536, hb)) + 63) & ~63;
         const need = pcgPtr + sz + 4096;
-        if (need > pcgEx.memory.buffer.byteLength) {
-          pcgEx.memory.grow(Math.ceil((need - pcgEx.memory.buffer.byteLength) / 65536));
-        }
+        _ensureWasmMemCapacity(pMem, need);
+        if (pcgImportsMem) sharedCursor = (pcgPtr + sz + 4096 + 63) & ~63;
         pcgEx.flint_pcg_init(pcgPtr, (msg.seed ?? 1337) >>> 0);
       }
-      self.postMessage({ type: "ready", id: msg.id, hasWorld: Boolean(worldEx), hasPcg: Boolean(pcgEx), shared: Boolean(sharedCtrl) });
+      // Attach PCG directly to World over the unified shared linear memory when both import `env.memory`!
+      if (sharedMemoryBound && worldEx && pcgEx && typeof worldEx.flint_world_attach_pcg === "function") {
+        worldEx.flint_world_attach_pcg(worldPtr, pcgPtr);
+        pcgAttached = true;
+      }
+      self.postMessage({
+        type: "ready",
+        id: msg.id,
+        hasWorld: Boolean(worldEx),
+        hasPcg: Boolean(pcgEx),
+        shared: Boolean(sharedCtrl),
+        sharedWasmMemory: sharedMemoryBound,
+        pcgAttached,
+        worldPtr,
+        pcgPtr,
+      });
+      return;
+    }
+    if (msg.type === "attachPcg" && worldEx && pcgEx) {
+      if (sharedMemoryBound && typeof worldEx.flint_world_attach_pcg === "function") {
+        worldEx.flint_world_attach_pcg(worldPtr, pcgPtr);
+        pcgAttached = true;
+      }
+      self.postMessage({ type: "pcgAttached", id: msg.id, attached: pcgAttached, sharedWasmMemory: sharedMemoryBound, worldPtr, pcgPtr });
+      return;
+    }
+    if (msg.type === "spawnBody" && worldEx && typeof worldEx.flint_world_spawn_body === "function") {
+      const handle = worldEx.flint_world_spawn_body(
+        worldPtr, msg.drawId | 0, msg.shape | 0,
+        Number(msg.x || 0), Number(msg.y || 0), Number(msg.z || 0),
+        Number(msg.hx || 0.5), Number(msg.hy || 0.5), Number(msg.hz || 0.5),
+        Number(msg.mass ?? 1.0)
+      );
+      self.postMessage({ type: "spawnedBody", id: msg.id, handle });
+      return;
+    }
+    if (msg.type === "spawnCharacter" && worldEx && typeof worldEx.flint_world_spawn_character === "function") {
+      const handle = worldEx.flint_world_spawn_character(
+        worldPtr, msg.drawId | 0,
+        Number(msg.x || 0), Number(msg.y || 1.5), Number(msg.z || 0),
+        Number(msg.radius ?? 0.4), Number(msg.halfHeight ?? 0.9),
+        Number(msg.moveSpeed ?? 6.5), Number(msg.jumpVel ?? 7.2)
+      );
+      self.postMessage({ type: "spawnedCharacter", id: msg.id, handle });
+      return;
+    }
+    if (msg.type === "stepCharacter" && worldEx && typeof worldEx.flint_world_step_character === "function") {
+      const ok = worldEx.flint_world_step_character(worldPtr, msg.handle | 0, Number(msg.dt ?? (1 / 60)));
+      self.postMessage({ type: "steppedCharacter", id: msg.id, ok: Boolean(ok) });
+      return;
+    }
+    if (msg.type === "sampleTerrainHeight" && worldEx && typeof worldEx.flint_world_sample_terrain_height === "function") {
+      const height = worldEx.flint_world_sample_terrain_height(worldPtr, Number(msg.x || 0), Number(msg.z || 0));
+      self.postMessage({ type: "terrainHeight", id: msg.id, height });
       return;
     }
     if (msg.type === "step" && worldEx) {
@@ -387,9 +477,11 @@ self.onmessage = async (ev) => {
       const count = worldEx.flint_world_step(worldPtr, msg.dt ?? (1 / 60));
       const ptr = worldEx.flint_world_sync_transforms_ptr(worldPtr) >>> 0;
       const nFloats = Math.min(slabMaxFloats, Math.max(0, count) * 12);
-      const src = new Float32Array(worldEx.memory.buffer, ptr, nFloats);
+      const wMem = sharedWasmMem || worldEx.memory;
+      const src = new Float32Array(wMem.buffer, ptr, nFloats);
       const hashRaw = typeof worldEx.flint_world_state_hash === "function" ? worldEx.flint_world_state_hash(worldPtr) : 0;
       const hash = typeof hashRaw === "bigint" ? hashRaw.toString(16) : String(hashRaw >>> 0);
+      const broadphaseChecks = typeof worldEx.flint_world_broadphase_checks === "function" ? worldEx.flint_world_broadphase_checks(worldPtr) : 0;
       if (sharedCtrl && sharedSlabs) {
         const nextIdx = (Atomics.load(sharedCtrl, 0) ^ 1) & 1;
         sharedSlabs[nextIdx].set(src);
@@ -397,10 +489,10 @@ self.onmessage = async (ev) => {
         Atomics.add(sharedCtrl, 2, 1);
         Atomics.store(sharedCtrl, 0, nextIdx);
         Atomics.notify(sharedCtrl, 0);
-        self.postMessage({ type: "stepped", id: msg.id, count, activeBuf: nextIdx, hash, shared: true });
+        self.postMessage({ type: "stepped", id: msg.id, count, activeBuf: nextIdx, hash, broadphaseChecks, shared: true });
       } else {
         const copy = new Float32Array(src);
-        self.postMessage({ type: "stepped", id: msg.id, count, slab: copy.buffer, hash, shared: false }, [copy.buffer]);
+        self.postMessage({ type: "stepped", id: msg.id, count, slab: copy.buffer, hash, broadphaseChecks, shared: false }, [copy.buffer]);
       }
       return;
     }
@@ -414,11 +506,12 @@ self.onmessage = async (ev) => {
       const vCount = pcgEx.flint_pcg_vertex_count(pcgPtr);
       const iCount = pcgEx.flint_pcg_index_count(pcgPtr);
       const instCount = pcgEx.flint_pcg_instance_count(pcgPtr);
-      const verts = new Float32Array(pcgEx.memory.buffer, pcgEx.flint_pcg_vertex_ptr(pcgPtr) >>> 0, vCount * 12).slice();
-      const idxs = new Uint32Array(pcgEx.memory.buffer, pcgEx.flint_pcg_index_ptr(pcgPtr) >>> 0, iCount).slice();
-      const insts = new Float32Array(pcgEx.memory.buffer, pcgEx.flint_pcg_instance_ptr(pcgPtr) >>> 0, instCount * 12).slice();
+      const pMem = sharedWasmMem || pcgEx.memory;
+      const verts = new Float32Array(pMem.buffer, pcgEx.flint_pcg_vertex_ptr(pcgPtr) >>> 0, vCount * 12).slice();
+      const idxs = new Uint32Array(pMem.buffer, pcgEx.flint_pcg_index_ptr(pcgPtr) >>> 0, iCount).slice();
+      const insts = new Float32Array(pMem.buffer, pcgEx.flint_pcg_instance_ptr(pcgPtr) >>> 0, instCount * 12).slice();
       self.postMessage(
-        { type: "pcgCooked", id: msg.id, triCount, vertexCount: vCount, indexCount: iCount, instanceCount: instCount, vertices: verts.buffer, indices: idxs.buffer, instances: insts.buffer },
+        { type: "pcgCooked", id: msg.id, triCount, vertexCount: vCount, indexCount: iCount, instanceCount: instCount, pcgAttached, vertices: verts.buffer, indices: idxs.buffer, instances: insts.buffer },
         [verts.buffer, idxs.buffer, insts.buffer]
       );
       return;
@@ -517,6 +610,26 @@ self.onmessage = async (ev) => {
         "    return _send({ type: 'cookPcg', params });\n"
         "  }\n"
         "\n"
+        "  function attachPcg() {\n"
+        "    return _send({ type: 'attachPcg' });\n"
+        "  }\n"
+        "\n"
+        "  function spawnBody(drawId, shape = 2, x = 0, y = 2, z = 0, hx = 0.5, hy = 0.5, hz = 0.5, mass = 1.0) {\n"
+        "    return _send({ type: 'spawnBody', drawId, shape, x, y, z, hx, hy, hz, mass });\n"
+        "  }\n"
+        "\n"
+        "  function spawnCharacter(drawId, x = 0, y = 1.5, z = 0, radius = 0.4, halfHeight = 0.9, moveSpeed = 6.5, jumpVel = 7.2) {\n"
+        "    return _send({ type: 'spawnCharacter', drawId, x, y, z, radius, halfHeight, moveSpeed, jumpVel });\n"
+        "  }\n"
+        "\n"
+        "  function stepCharacter(handle, dt = 1 / 60) {\n"
+        "    return _send({ type: 'stepCharacter', handle, dt });\n"
+        "  }\n"
+        "\n"
+        "  function sampleTerrainHeight(x = 0, z = 0) {\n"
+        "    return _send({ type: 'sampleTerrainHeight', x, z });\n"
+        "  }\n"
+        "\n"
         "  function readLatestSlab() {\n"
         "    if (sharedCtrl && sharedSlabs) {\n"
         "      const idx = Atomics.load(sharedCtrl, 0) & 1;\n"
@@ -542,6 +655,11 @@ self.onmessage = async (ev) => {
         "    start,\n"
         "    step,\n"
         "    cookPcg,\n"
+        "    attachPcg,\n"
+        "    spawnBody,\n"
+        "    spawnCharacter,\n"
+        "    stepCharacter,\n"
+        "    sampleTerrainHeight,\n"
         "    readLatestSlab,\n"
         "    terminate,\n"
         "  };\n"
@@ -908,7 +1026,15 @@ def _check_world_runtime_exports_ir(source: str):
             raise ValueError(f'World runtime module must export {sym} with abi("C").')
 
 
-def compile_world_runtime(mojo, source: Path, destination: Path, *, simd128: bool = False):
+def compile_world_runtime(
+    mojo,
+    source: Path,
+    destination: Path,
+    *,
+    simd128: bool = False,
+    import_memory: bool = False,
+    global_base: int = 32768,
+):
     """Compiles `src/flint/wasm/world_runtime.mojo` into a freestanding `wasm32` world runtime `.wasm`."""
     source = Path(source).resolve(strict=True)
     destination = Path(destination)
@@ -950,11 +1076,12 @@ def compile_world_runtime(mojo, source: Path, destination: Path, *, simd128: boo
         math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
         allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
         (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
+        mem_flags = ["--import-memory", f"--global-base={int(global_base)}", "-z", "stack-size=32768"] if import_memory else ["--export-memory"]
         link_args = [
             *linker_cmd,
             "--no-entry",
             "--gc-sections",
-            "--export-memory",
+            *mem_flags,
             "--export=__heap_base",
             *[f"--export={sym}" for sym in WORLD_RUNTIME_EXPORTS],
             "--fatal-warnings",
@@ -974,7 +1101,15 @@ def _check_pcg_runtime_exports_ir(source: str):
             raise ValueError(f'PCG runtime module must export {sym} with abi("C").')
 
 
-def compile_pcg_runtime(mojo, source: Path, destination: Path, *, simd128: bool = False):
+def compile_pcg_runtime(
+    mojo,
+    source: Path,
+    destination: Path,
+    *,
+    simd128: bool = False,
+    import_memory: bool = False,
+    global_base: int = 65536,
+):
     """Compiles `src/flint/wasm/pcg_runtime.mojo` into a freestanding `wasm32` procedural world `.wasm`."""
     source = Path(source).resolve(strict=True)
     destination = Path(destination)
@@ -1016,11 +1151,12 @@ def compile_pcg_runtime(mojo, source: Path, destination: Path, *, simd128: bool 
         math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
         allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
         (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
+        mem_flags = ["--import-memory", f"--global-base={int(global_base)}", "-z", "stack-size=32768"] if import_memory else ["--export-memory"]
         link_args = [
             *linker_cmd,
             "--no-entry",
             "--gc-sections",
-            "--export-memory",
+            *mem_flags,
             "--export=__heap_base",
             *[f"--export={sym}" for sym in PCG_RUNTIME_EXPORTS],
             "--fatal-warnings",
@@ -1031,6 +1167,42 @@ def compile_pcg_runtime(mojo, source: Path, destination: Path, *, simd128: bool 
             str(destination),
         ]
         subprocess.run(link_args, check=True)
+
+
+def compile_unified_world_pcg(
+    mojo,
+    world_source: Path,
+    pcg_source: Path,
+    out_dir: Path,
+    *,
+    simd128: bool = False,
+) -> dict:
+    """Compiles both `world_runtime.wasm` and `pcg_runtime.wasm` with `--import-memory` and
+    disjoint static segments so they share ONE linear `WebAssembly.Memory` inside
+    `createFlintUnifiedWasmWorker` (enabling zero-copy `flint_world_attach_pcg`)."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    world_wasm = out_dir / "world_runtime.wasm"
+    pcg_wasm = out_dir / "pcg_runtime.wasm"
+    compile_world_runtime(mojo, world_source, world_wasm, simd128=simd128, import_memory=True, global_base=32768)
+    compile_pcg_runtime(mojo, pcg_source, pcg_wasm, simd128=simd128, import_memory=True, global_base=65536)
+    manifest = build_worker_manifest(
+        {"world_runtime": world_wasm.name, "pcg_runtime": pcg_wasm.name},
+        simd128=simd128,
+        worker=True,
+        atomics=False,
+    )
+    manifest["shared_linear_memory"] = True
+    manifest_path = out_dir / "unified.manifest.json"
+    worker_js_path = out_dir / "unified.worker.js"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    worker_js_path.write_text(generate_worker_bootstrap_js(manifest), encoding="utf-8")
+    return {
+        "world_wasm": world_wasm,
+        "pcg_wasm": pcg_wasm,
+        "manifest": manifest_path,
+        "worker_js": worker_js_path,
+    }
 
 
 if __name__ == "__main__":
@@ -1052,6 +1224,11 @@ if __name__ == "__main__":
         help="Enable WebAssembly shared-memory atomics (+atomics) for SharedArrayBuffer Web Workers.",
     )
     parser.add_argument(
+        "--import-memory",
+        action="store_true",
+        help="Link with --import-memory (`env.memory`) so world + PCG modules share one linear memory.",
+    )
+    parser.add_argument(
         "--worker",
         action="store_true",
         help="Emit sidecar Dedicated Web Worker + SharedArrayBuffer bootstrap (<dest>.manifest.json + <dest>.worker.js).",
@@ -1064,9 +1241,13 @@ if __name__ == "__main__":
         if args.mode == "audio-worklet":
             compile_audio_worklet(args.mojo, args.source, args.destination, simd128=args.simd128)
         elif args.mode == "world-runtime":
-            compile_world_runtime(args.mojo, args.source, args.destination, simd128=args.simd128)
+            compile_world_runtime(
+                args.mojo, args.source, args.destination, simd128=args.simd128, import_memory=args.import_memory
+            )
         elif args.mode == "pcg-runtime":
-            compile_pcg_runtime(args.mojo, args.source, args.destination, simd128=args.simd128)
+            compile_pcg_runtime(
+                args.mojo, args.source, args.destination, simd128=args.simd128, import_memory=args.import_memory
+            )
         else:
             compile_callback(args.mojo, args.source, args.destination, simd128=args.simd128)
         if args.worker:

@@ -70,6 +70,13 @@ from flint.studio.studio_undo import (
     stamp_transaction_hlc,
 )
 from flint.platform.os import read_bytes
+from flint.wasm.arena_alloc import (
+    WasmSharedArena,
+    flint_arena_alloc,
+    flint_arena_free,
+    flint_arena_init,
+    flint_arena_used_bytes,
+)
 from flint.wasm.pcg_runtime import WasmPcgWorld
 from flint.wasm.world_runtime import (
     WASM_SHAPE_BOX,
@@ -80,6 +87,7 @@ from flint.wasm.world_runtime import (
     flint_world_apply_impulse,
     flint_world_attach_pcg,
     flint_world_attach_vehicle,
+    flint_world_broadphase_checks,
     flint_world_despawn,
     flint_world_eval_sdf,
     flint_world_init,
@@ -617,9 +625,85 @@ def test_wasm_pcg_collision_character_and_webgpu_worker_wiring() raises:
     assert_true("flint_world_step_character" in wasm_py)
 
 
+def test_v7_wasm_shared_arena_broadphase_and_webgpu_parity() raises:
+    print("[Bet G v7] test_v7_wasm_shared_arena_broadphase_and_webgpu_parity...")
+    # 1. Freestanding WasmSharedArena bump + coalescing free-list allocator C-ABI
+    var arena = WasmSharedArena()
+    var ap = Int(Pointer(to=arena))
+    assert_equal(flint_arena_init(ap, 131072, Int32(262144)), Int32(0))
+    var a1 = flint_arena_alloc(ap, Int32(4096), Int32(64))
+    var a2 = flint_arena_alloc(ap, Int32(4096), Int32(64))
+    var a3 = flint_arena_alloc(ap, Int32(4096), Int32(64))
+    assert_true(a1 >= 131072 and a2 == a1 + 4096 and a3 == a2 + 4096)
+    assert_equal(flint_arena_used_bytes(ap), Int32(12288))
+    # Free a1 and a2 -> adjacent blocks must coalesce so an 8192-byte request reuses a1!
+    assert_equal(flint_arena_free(ap, a1), Int32(1))
+    assert_equal(flint_arena_free(ap, a2), Int32(1))
+    var a_merged = flint_arena_alloc(ap, Int32(8192), Int32(64))
+    assert_equal(a_merged, a1, "coalesced free-list must satisfy 8KB request at reused a1 address")
+    _ = arena.alloc_count
+
+    # 2. Spatial-hash broadphase avoids O(N^2) checks for spatially separated bodies while resolving contacts
+    var w = WasmWorldRuntime()
+    var wp = Int(Pointer(to=w))
+    assert_equal(flint_world_init(wp, Float32(-9.81)), Int32(0))
+    # Spawn 24 widely separated bodies (spacing 12m > 4m cell size): naive pairs = 24*23/2 = 276
+    for i in range(24):
+        var bx = Float32(i * 12)
+        _ = flint_world_spawn_body(wp, Int32(200 + i), WASM_SHAPE_SPHERE, bx, Float32(1.0), Float32(0.0), Float32(0.4), Float32(0.4), Float32(0.4), Float32(1.0))
+    _ = flint_world_step(wp, Float32(1.0 / 60.0))
+    var sep_checks = flint_world_broadphase_checks(wp)
+    assert_true(sep_checks < Int32(40), "spatial-hash broadphase must avoid O(N^2)=276 checks, got " + String(sep_checks))
+
+    # Now spawn two overlapping spheres at the same cell and verify contact separation resolves
+    var h_ov1 = flint_world_spawn_body(wp, Int32(301), WASM_SHAPE_SPHERE, Float32(0.0), Float32(2.0), Float32(50.0), Float32(0.5), Float32(0.5), Float32(0.5), Float32(1.0))
+    var h_ov2 = flint_world_spawn_body(wp, Int32(302), WASM_SHAPE_SPHERE, Float32(0.4), Float32(2.0), Float32(50.0), Float32(0.5), Float32(0.5), Float32(0.5), Float32(1.0))
+    _ = flint_world_step(wp, Float32(1.0 / 60.0))
+    assert_true(flint_world_broadphase_checks(wp) >= Int32(1), "overlapping pair in same cell must be checked")
+    var i1 = w.resolve_handle(h_ov1)
+    var i2 = w.resolve_handle(h_ov2)
+    assert_true(abs(w.pos_x[i2] - w.pos_x[i1]) > Float32(0.5), "overlapping spheres must push apart")
+    _ = w.alive_count
+
+    # 3. Verify v7 browser WebGPU/WebGL2/AudioWorklet/WASM parity invariants
+    var draws_js = String(unsafe_from_utf8=read_bytes("tools/sketch_draws.js"))
+    assert_true("flintVisibleInFrustum" in draws_js)
+
+    var web_html = String(unsafe_from_utf8=read_bytes("tools/sketch_web.html"))
+    assert_false("visible: () => true" in web_html, "WebGPU must run real frustum culling, not visible: () => true")
+    assert_true("createFlintDrawPlanner(gl)" in web_html)
+    assert_true("u_lutTex" in web_html and "u_texelSize" in web_html)
+
+    var webgpu_js = String(unsafe_from_utf8=read_bytes("tools/sketch_webgpu.js"))
+    assert_true("@location(4) uv1" in webgpu_js)
+    assert_true("sheen_spec" in webgpu_js)
+    assert_true("lookdev_toon" in webgpu_js)
+    assert_true("lookdev_glass" in webgpu_js)
+    assert_true("flint_eval_pmrem_env" in webgpu_js)
+
+    var compute_js = String(unsafe_from_utf8=read_bytes("tools/sketch_webgpu_compute.js"))
+    assert_true("FLINT_COMPUTE_3DGS_SORT_WGSL" in compute_js)
+    assert_true("dispatchSplatSort" in compute_js)
+
+    var worklet_js = String(unsafe_from_utf8=read_bytes("tools/sketch_audio_worklet.js"))
+    assert_true("FLINT_AUDIO_TELEMETRY_FLOATS = 32" in worklet_js)
+    assert_true("bandEnergies" in worklet_js)
+    assert_true("busPeaks" in worklet_js)
+    assert_true("spectralCentroidHz" in worklet_js)
+    assert_true("truePeakDbtp" in worklet_js)
+    assert_true("activeRt60Sec" in worklet_js)
+
+    var wasm_py = String(unsafe_from_utf8=read_bytes("tools/sketch_wasm.py"))
+    assert_true("--import-memory" in wasm_py)
+    assert_true("compile_unified_world_pcg" in wasm_py)
+    assert_true("createFlintUnifiedWasmWorker" in wasm_py)
+    assert_true("flint_world_broadphase_checks" in wasm_py)
+
+
 def main() raises:
     test_wasm_world_runtime_6dof_vehicle_and_determinism()
     test_wasm_pcg_collision_character_and_webgpu_worker_wiring()
+    test_v7_wasm_shared_arena_broadphase_and_webgpu_parity()
     test_room_codes_relayed_transport_and_host_migration()
     test_rfc6455_ws_transport_and_web_bridge_gateway()
     test_causal_edlt_v2_coop_oplog_and_selective_undo()

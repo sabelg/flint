@@ -29,6 +29,9 @@ comptime WASM_MAX_VEHICLES: Int = 16
 comptime WASM_MAX_JOINTS: Int = 64
 comptime WASM_MAX_TOUCHES: Int = 4
 comptime WASM_SLAB_FLOATS_PER_ENTITY: Int = 12
+comptime WASM_BROADPHASE_BUCKETS: Int = 256
+comptime WASM_BROADPHASE_MAX_NODES: Int = 1024
+comptime WASM_BROADPHASE_CELL_SIZE: Float32 = 4.0
 comptime WASM_NET_PACKET_MAGIC: UInt32 = 0x574E5431  # "WNT1" quantized pose sync packet
 comptime WASM_NET_MAX_PACKET_BYTES: Int = 512
 
@@ -308,6 +311,14 @@ struct WasmWorldRuntime(Movable):
     var tick_count: UInt32
     var sim_time: Float32
     var contact_count: Int32
+    var broadphase_checks: Int32
+
+    # Fixed-memory 3D spatial-hash broadphase grid (zero heap alloc, O(N) average pair query)
+    var bp_head: Array[Int16, WASM_BROADPHASE_BUCKETS]
+    var bp_entity: Array[Int16, WASM_BROADPHASE_MAX_NODES]
+    var bp_next: Array[Int16, WASM_BROADPHASE_MAX_NODES]
+    var bp_seen_stamp: Array[UInt32, WASM_MAX_ENTITIES]
+    var bp_stamp_counter: UInt32
 
     # Packed zero-copy transform slab:
     # 12 f32 per entity: [draw_id, flags, px, py, pz, qx, qy, qz, qw, sx, sy, sz]
@@ -369,6 +380,12 @@ struct WasmWorldRuntime(Movable):
         self.tick_count = 0
         self.sim_time = 0.0
         self.contact_count = 0
+        self.broadphase_checks = 0
+        self.bp_head = Array[Int16, WASM_BROADPHASE_BUCKETS](fill=Int16(-1))
+        self.bp_entity = Array[Int16, WASM_BROADPHASE_MAX_NODES](fill=Int16(-1))
+        self.bp_next = Array[Int16, WASM_BROADPHASE_MAX_NODES](fill=Int16(-1))
+        self.bp_seen_stamp = Array[UInt32, WASM_MAX_ENTITIES](fill=UInt32(0))
+        self.bp_stamp_counter = UInt32(0)
 
         self.transform_slab = Array[Float32, WASM_MAX_ENTITIES * WASM_SLAB_FLOATS_PER_ENTITY](fill=0.0)
         self.transform_slab_count = 0
@@ -927,9 +944,101 @@ struct WasmWorldRuntime(Movable):
                     self.grounded[slot] = UInt8(1)
         return True
 
+    @always_inline
+    def _bp_bucket(self, cx: Int, cy: Int, cz: Int) -> Int:
+        var h = (UInt32(cx) * UInt32(73856093)) ^ (UInt32(cy) * UInt32(19349663)) ^ (UInt32(cz) * UInt32(83492791))
+        return Int(h & UInt32(WASM_BROADPHASE_BUCKETS - 1))
+
+    @always_inline
+    def _bp_coord(self, v: Float32) -> Int:
+        var scaled = v * (Float32(1.0) / WASM_BROADPHASE_CELL_SIZE)
+        var iv = Int(scaled)
+        if Float32(iv) > scaled:
+            iv -= 1
+        return iv
+
+    def _solve_pair_narrowphase(mut self, i: Int, k: Int):
+        var ima = self.inv_mass[i]
+        var imb = self.inv_mass[k]
+        if ima <= Float32(0.0) and imb <= Float32(0.0):
+            return
+        if self.sleeping[i] != 0 and self.sleeping[k] != 0:
+            return
+        self.broadphase_checks += 1
+
+        var dx = self.pos_x[k] - self.pos_x[i]
+        var dy = self.pos_y[k] - self.pos_y[i]
+        var dz = self.pos_z[k] - self.pos_z[i]
+        var ra = self._effective_radius(i)
+        var rb = self._effective_radius(k)
+        var sum_r = ra + rb
+        var dist_sq = dx * dx + dy * dy + dz * dz
+        if dist_sq >= sum_r * sum_r:
+            return
+
+        var nx: Float32
+        var ny: Float32
+        var nz: Float32
+        var pen: Float32
+
+        if self.shape_kind[i] == WASM_SHAPE_BOX and self.shape_kind[k] == WASM_SHAPE_BOX:
+            var ox = (self.half_x[i] + self.half_x[k]) - abs(dx)
+            var oy = (self.half_y[i] + self.half_y[k]) - abs(dy)
+            var oz = (self.half_z[i] + self.half_z[k]) - abs(dz)
+            if ox <= Float32(0.0) or oy <= Float32(0.0) or oz <= Float32(0.0):
+                return
+            if ox <= oy and ox <= oz:
+                pen = ox
+                nx = Float32(1.0) if dx >= Float32(0.0) else Float32(-1.0)
+                ny = 0.0; nz = 0.0
+            elif oy <= oz:
+                pen = oy
+                nx = 0.0
+                ny = Float32(1.0) if dy >= Float32(0.0) else Float32(-1.0)
+                nz = 0.0
+            else:
+                pen = oz
+                nx = 0.0; ny = 0.0
+                nz = Float32(1.0) if dz >= Float32(0.0) else Float32(-1.0)
+        else:
+            var dist = sqrt(max(Float32(1e-8), dist_sq))
+            nx = dx / dist
+            ny = dy / dist
+            nz = dz / dist
+            pen = sum_r - dist
+
+        if pen <= Float32(0.0):
+            return
+        self.contact_count += 1
+        var inv_sum = ima + imb
+        var corr = (pen * Float32(0.8)) / inv_sum
+        self.pos_x[i] -= nx * corr * ima
+        self.pos_y[i] -= ny * corr * ima
+        self.pos_z[i] -= nz * corr * ima
+        self.pos_x[k] += nx * corr * imb
+        self.pos_y[k] += ny * corr * imb
+        self.pos_z[k] += nz * corr * imb
+
+        var rvx = self.vel_x[k] - self.vel_x[i]
+        var rvy = self.vel_y[k] - self.vel_y[i]
+        var rvz = self.vel_z[k] - self.vel_z[i]
+        var vn = rvx * nx + rvy * ny + rvz * nz
+        if vn < Float32(0.0):
+            var e = min(self.restitution[i], self.restitution[k])
+            var jn = -(Float32(1.0) + e) * vn / inv_sum
+            var rax = nx * ra * Float32(0.5)
+            var ray = ny * ra * Float32(0.5)
+            var raz = nz * ra * Float32(0.5)
+            var rbx = -nx * rb * Float32(0.5)
+            var rby = -ny * rb * Float32(0.5)
+            var rbz = -nz * rb * Float32(0.5)
+            self.apply_impulse_at_offset(i, -nx * jn, -ny * jn, -nz * jn, rax, ray, raz)
+            self.apply_impulse_at_offset(k, nx * jn, ny * jn, nz * jn, rbx, rby, rbz)
+
     def _solve_ground_and_pairs(mut self, dt: Float32):
         _ = dt
         self.contact_count = 0
+        self.broadphase_checks = 0
         # 1. Terrain heightfield + PCG SDF rock/arch contacts with 6-DOF angular friction response
         for i in range(WASM_MAX_ENTITIES):
             if self.alive[i] == 0 or self.inv_mass[i] <= Float32(0.0):
@@ -978,89 +1087,81 @@ struct WasmWorldRuntime(Movable):
                         var jn = -(Float32(1.0) + e) * vn / self.inv_mass[i]
                         self.apply_impulse_at_offset(i, n[0] * jn, n[1] * jn, n[2] * jn, -n[0] * rad, -n[1] * rad, -n[2] * rad)
 
-        # 2. Pairwise sphere/box/capsule narrowphase + impulse resolution
+        # 2. Fixed-memory 3D spatial-hash broadphase -> narrowphase impulse resolution
+        for b in range(WASM_BROADPHASE_BUCKETS):
+            self.bp_head[b] = Int16(-1)
+        var node_cursor = 0
+        var overflowed = False
         for i in range(WASM_MAX_ENTITIES):
             if self.alive[i] == 0 or (self.comp_mask[i] & WASM_COMP_COLLIDER) == 0:
                 continue
-            for k in range(i + 1, WASM_MAX_ENTITIES):
-                if self.alive[k] == 0 or (self.comp_mask[k] & WASM_COMP_COLLIDER) == 0:
-                    continue
-                var ima = self.inv_mass[i]
-                var imb = self.inv_mass[k]
-                if ima <= Float32(0.0) and imb <= Float32(0.0):
-                    continue
-                if self.sleeping[i] != 0 and self.sleeping[k] != 0:
-                    continue
+            var r = self._effective_radius(i)
+            var min_cx = self._bp_coord(self.pos_x[i] - r)
+            var max_cx = self._bp_coord(self.pos_x[i] + r)
+            var min_cy = self._bp_coord(self.pos_y[i] - r)
+            var max_cy = self._bp_coord(self.pos_y[i] + r)
+            var min_cz = self._bp_coord(self.pos_z[i] - r)
+            var max_cz = self._bp_coord(self.pos_z[i] + r)
+            # Clamp huge bodies to a 3x3x3 span around center to prevent node exhaustion
+            if max_cx - min_cx > 2 or max_cy - min_cy > 2 or max_cz - min_cz > 2:
+                overflowed = True
+                break
+            for cx in range(min_cx, max_cx + 1):
+                for cy in range(min_cy, max_cy + 1):
+                    for cz in range(min_cz, max_cz + 1):
+                        if node_cursor >= WASM_BROADPHASE_MAX_NODES:
+                            overflowed = True
+                            break
+                        var bkt = self._bp_bucket(cx, cy, cz)
+                        self.bp_entity[node_cursor] = Int16(i)
+                        self.bp_next[node_cursor] = self.bp_head[bkt]
+                        self.bp_head[bkt] = Int16(node_cursor)
+                        node_cursor += 1
+                    if overflowed:
+                        break
+                if overflowed:
+                    break
+            if overflowed:
+                break
 
-                var dx = self.pos_x[k] - self.pos_x[i]
-                var dy = self.pos_y[k] - self.pos_y[i]
-                var dz = self.pos_z[k] - self.pos_z[i]
-                var ra = self._effective_radius(i)
-                var rb = self._effective_radius(k)
-                var sum_r = ra + rb
-                var dist_sq = dx * dx + dy * dy + dz * dz
-                if dist_sq >= sum_r * sum_r:
+        if overflowed:
+            # Conservative fallback only when an oversized collider exceeds the spatial grid budget
+            for i in range(WASM_MAX_ENTITIES):
+                if self.alive[i] == 0 or (self.comp_mask[i] & WASM_COMP_COLLIDER) == 0:
                     continue
-
-                var nx: Float32
-                var ny: Float32
-                var nz: Float32
-                var pen: Float32
-
-                if self.shape_kind[i] == WASM_SHAPE_BOX and self.shape_kind[k] == WASM_SHAPE_BOX:
-                    # SAT-style world AABB overlap for fast box-box
-                    var ox = (self.half_x[i] + self.half_x[k]) - abs(dx)
-                    var oy = (self.half_y[i] + self.half_y[k]) - abs(dy)
-                    var oz = (self.half_z[i] + self.half_z[k]) - abs(dz)
-                    if ox <= Float32(0.0) or oy <= Float32(0.0) or oz <= Float32(0.0):
+                for k in range(i + 1, WASM_MAX_ENTITIES):
+                    if self.alive[k] == 0 or (self.comp_mask[k] & WASM_COMP_COLLIDER) == 0:
                         continue
-                    if ox <= oy and ox <= oz:
-                        pen = ox
-                        nx = Float32(1.0) if dx >= Float32(0.0) else Float32(-1.0)
-                        ny = 0.0; nz = 0.0
-                    elif oy <= oz:
-                        pen = oy
-                        nx = 0.0
-                        ny = Float32(1.0) if dy >= Float32(0.0) else Float32(-1.0)
-                        nz = 0.0
-                    else:
-                        pen = oz
-                        nx = 0.0; ny = 0.0
-                        nz = Float32(1.0) if dz >= Float32(0.0) else Float32(-1.0)
-                else:
-                    var dist = sqrt(max(Float32(1e-8), dist_sq))
-                    nx = dx / dist
-                    ny = dy / dist
-                    nz = dz / dist
-                    pen = sum_r - dist
+                    self._solve_pair_narrowphase(i, k)
+            return
 
-                if pen <= Float32(0.0):
-                    continue
-                self.contact_count += 1
-                var inv_sum = ima + imb
-                var corr = (pen * Float32(0.8)) / inv_sum
-                self.pos_x[i] -= nx * corr * ima
-                self.pos_y[i] -= ny * corr * ima
-                self.pos_z[i] -= nz * corr * ima
-                self.pos_x[k] += nx * corr * imb
-                self.pos_y[k] += ny * corr * imb
-                self.pos_z[k] += nz * corr * imb
-
-                var rvx = self.vel_x[k] - self.vel_x[i]
-                var rvy = self.vel_y[k] - self.vel_y[i]
-                var rvz = self.vel_z[k] - self.vel_z[i]
-                var vn = rvx * nx + rvy * ny + rvz * nz
-                if vn < Float32(0.0):
-                    var e = min(self.restitution[i], self.restitution[k])
-                    var jn = -(Float32(1.0) + e) * vn / inv_sum
-                    var rax = nx * ra * Float32(0.5)
-                    var ray = ny * ra * Float32(0.5)
-                    var raz = nz * ra * Float32(0.5)
-                    var rbx = -nx * rb * Float32(0.5)
-                    var rby = -ny * rb * Float32(0.5)
-                    var rbz = -nz * rb * Float32(0.5)
-                    self.apply_impulse_at_offset(i, -nx * jn, -ny * jn, -nz * jn, rax, ray, raz)
-                    self.apply_impulse_at_offset(k, nx * jn, ny * jn, nz * jn, rbx, rby, rbz)
+        # Query overlapping cells for each alive collider; deduplicate candidate pairs with `bp_seen_stamp`
+        for i in range(WASM_MAX_ENTITIES):
+            if self.alive[i] == 0 or (self.comp_mask[i] & WASM_COMP_COLLIDER) == 0:
+                continue
+            self.bp_stamp_counter += UInt32(1)
+            if self.bp_stamp_counter == UInt32(0):
+                for z in range(WASM_MAX_ENTITIES):
+                    self.bp_seen_stamp[z] = UInt32(0)
+                self.bp_stamp_counter = UInt32(1)
+            var stamp = self.bp_stamp_counter
+            var r = self._effective_radius(i)
+            var min_cx = self._bp_coord(self.pos_x[i] - r)
+            var max_cx = self._bp_coord(self.pos_x[i] + r)
+            var min_cy = self._bp_coord(self.pos_y[i] - r)
+            var max_cy = self._bp_coord(self.pos_y[i] + r)
+            var min_cz = self._bp_coord(self.pos_z[i] - r)
+            var max_cz = self._bp_coord(self.pos_z[i] + r)
+            for cx in range(min_cx, max_cx + 1):
+                for cy in range(min_cy, max_cy + 1):
+                    for cz in range(min_cz, max_cz + 1):
+                        var cur = Int(self.bp_head[self._bp_bucket(cx, cy, cz)])
+                        while cur >= 0:
+                            var k = Int(self.bp_entity[cur])
+                            if k > i and self.bp_seen_stamp[k] != stamp:
+                                self.bp_seen_stamp[k] = stamp
+                                self._solve_pair_narrowphase(i, k)
+                            cur = Int(self.bp_next[cur])
 
     def _pack_transform_slab(mut self):
         var count = 0
@@ -1630,3 +1731,11 @@ def flint_world_eval_sdf(world_ptr: Int, wx: Float32, wy: Float32, wz: Float32) 
         return Float32(0.0)
     ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
     return w.eval_sdf(wx, wy, wz)
+
+
+@export("flint_world_broadphase_checks")
+def flint_world_broadphase_checks(world_ptr: Int) abi("C") -> Int32:
+    if world_ptr == 0:
+        return Int32(0)
+    ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return w.broadphase_checks

@@ -59,6 +59,8 @@ from flint.render.shader_dsl import (
     IR_OP_IEQ,
     IR_OP_IF_BEGIN,
     IR_OP_IF_END,
+    IR_OP_IMAGE_LOAD_RGBA,
+    IR_OP_IMAGE_STORE_RGBA,
     IR_OP_IMUL,
     IR_OP_INE,
     IR_OP_INPUT,
@@ -76,6 +78,9 @@ from flint.render.shader_dsl import (
     IR_OP_LOGICAL_OR,
     IR_OP_LOOP_BEGIN,
     IR_OP_LOOP_END,
+    IR_OP_MAT4_CONSTRUCT,
+    IR_OP_MAT4_MUL_MAT4,
+    IR_OP_MAT4_MUL_VEC4,
     IR_OP_PARAM_F32,
     IR_OP_POW,
     IR_OP_PUSH_F32,
@@ -83,6 +88,7 @@ from flint.render.shader_dsl import (
     IR_OP_RETURN_IF,
     IR_OP_RSQRT,
     IR_OP_SADD,
+    IR_OP_SAMPLE_2D,
     IR_OP_SAMPLE_GRAD,
     IR_OP_SAMPLE_LOD,
     IR_OP_SAR,
@@ -96,6 +102,8 @@ from flint.render.shader_dsl import (
     IR_OP_SMUL,
     IR_OP_SQRT,
     IR_OP_SSUB,
+    IR_OP_STAGE_INPUT,
+    IR_OP_STAGE_OUTPUT,
     IR_OP_STORAGE_LOAD_F32,
     IR_OP_STORAGE_LOAD_U32,
     IR_OP_STORAGE_STORE_F32,
@@ -120,6 +128,7 @@ from flint.render.shader_dsl import (
     IR_OP_WORKGROUP_BARRIER,
     IR_OP_WORKGROUP_ID_X,
     IR_STAGE_COMPUTE,
+    IR_STAGE_FRAGMENT,
     IR_STAGE_VERTEX,
     IR_TYPE_BOOL,
     IR_TYPE_F32,
@@ -597,6 +606,24 @@ def _emit_wgsl_inst(
             )
         else:
             rhs = "textureSampleGrad(flint_albedo_tex, flint_sampler, " + _ssa(ins.b) + ", " + _ssa(ins.c) + ", " + _ssa(ins.d) + ")"
+    elif op == IR_OP_SAMPLE_2D:
+        rhs = "textureSampleLevel(flint_albedo_tex, flint_sampler, " + _ssa(ins.a) + ", 0.0)"
+    elif op == IR_OP_MAT4_CONSTRUCT:
+        rhs = "mat4x4<f32>(" + _ssa(ins.a) + ", " + _ssa(ins.b) + ", " + _ssa(ins.c) + ", " + _ssa(ins.d) + ")"
+    elif op == IR_OP_MAT4_MUL_VEC4:
+        rhs = "(" + _ssa(ins.a) + " * " + _ssa(ins.b) + ")"
+    elif op == IR_OP_MAT4_MUL_MAT4:
+        rhs = "(" + _ssa(ins.a) + " * " + _ssa(ins.b) + ")"
+    elif op == IR_OP_IMAGE_LOAD_RGBA:
+        rhs = "textureLoad(flint_img_" + String(ins.const_u32) + ", vec2<i32>(" + _ssa(ins.a) + "))"
+    elif op == IR_OP_IMAGE_STORE_RGBA:
+        return pad + "textureStore(flint_img_" + String(ins.const_u32) + ", vec2<i32>(" + _ssa(ins.a) + "), " + _ssa(ins.b) + ");\n"
+    elif op == IR_OP_STAGE_INPUT:
+        var field_name = ins.label if ins.label.byte_length() > 0 else ("in_loc_" + String(ins.const_u32))
+        rhs = "stage_in." + field_name
+    elif op == IR_OP_STAGE_OUTPUT:
+        var field_name = ins.label if ins.label.byte_length() > 0 else ("out_loc_" + String(ins.const_u32))
+        return pad + "stage_out." + field_name + " = " + _ssa(ins.a) + ";\n"
     else:
         return String("")
 
@@ -811,8 +838,11 @@ def emit_wgsl(ir: ShaderIrGraph) -> String:
     """Direct WGSL multi-target entry point dispatched by `ir.stage_meta.stage_kind`."""
     if ir.stage_meta.stage_kind == IR_STAGE_COMPUTE:
         return emit_compute_wgsl(ir)
-    if ir.stage_meta.stage_kind == IR_STAGE_VERTEX:
-        return emit_surface_wpo_wgsl(ir)
+    if ir.stage_meta.stage_kind == IR_STAGE_VERTEX or ir.stage_meta.stage_kind == IR_STAGE_FRAGMENT:
+        if ir.has_op(IR_OP_STAGE_INPUT) or ir.has_op(IR_OP_STAGE_OUTPUT):
+            return emit_stage_wgsl(ir)
+        if ir.stage_meta.stage_kind == IR_STAGE_VERTEX:
+            return emit_surface_wpo_wgsl(ir)
     return emit_surface_wgsl(ir)
 
 
@@ -1047,6 +1077,26 @@ def _emit_glsl_inst(
             )
         else:
             rhs = "textureGrad(u_flint_albedo_tex, " + _ssa(ins.b) + ", " + _ssa(ins.c) + ", " + _ssa(ins.d) + ")"
+    elif op == IR_OP_SAMPLE_2D:
+        rhs = "textureLod(u_flint_albedo_tex, " + _ssa(ins.a) + ", 0.0)"
+    elif op == IR_OP_MAT4_CONSTRUCT:
+        rhs = "mat4(" + _ssa(ins.a) + ", " + _ssa(ins.b) + ", " + _ssa(ins.c) + ", " + _ssa(ins.d) + ")"
+    elif op == IR_OP_MAT4_MUL_VEC4:
+        rhs = "(" + _ssa(ins.a) + " * " + _ssa(ins.b) + ")"
+    elif op == IR_OP_MAT4_MUL_MAT4:
+        rhs = "(" + _ssa(ins.a) + " * " + _ssa(ins.b) + ")"
+    elif op == IR_OP_IMAGE_LOAD_RGBA:
+        rhs = "imageLoad(flint_img_" + String(ins.const_u32) + ", ivec2(" + _ssa(ins.a) + "))"
+    elif op == IR_OP_IMAGE_STORE_RGBA:
+        return pad + "imageStore(flint_img_" + String(ins.const_u32) + ", ivec2(" + _ssa(ins.a) + "), " + _ssa(ins.b) + ");\n"
+    elif op == IR_OP_STAGE_INPUT:
+        var in_name = ins.label if ins.label.byte_length() > 0 else ("in_loc_" + String(ins.const_u32))
+        rhs = in_name
+    elif op == IR_OP_STAGE_OUTPUT:
+        var out_name = ins.label if ins.label.byte_length() > 0 else ("out_loc_" + String(ins.const_u32))
+        if out_name == "clip_pos":
+            return pad + "gl_Position = " + _ssa(ins.a) + ";\n"
+        return pad + out_name + " = " + _ssa(ins.a) + ";\n"
     else:
         return String("")
 
@@ -1272,12 +1322,15 @@ def emit_glsl_es300(
     """Direct GLSL ES 3.00 / 3.10 multi-target entry point dispatched by `ir.stage_meta.stage_kind`."""
     if ir.stage_meta.stage_kind == IR_STAGE_COMPUTE:
         return emit_compute_glsl(ir, include_version_header=include_version_header)
-    if ir.stage_meta.stage_kind == IR_STAGE_VERTEX:
-        return emit_surface_wpo_glsl_es300(
-            ir,
-            include_version_header=include_version_header,
-            emit_struct_defs=emit_struct_defs,
-        )
+    if ir.stage_meta.stage_kind == IR_STAGE_VERTEX or ir.stage_meta.stage_kind == IR_STAGE_FRAGMENT:
+        if ir.has_op(IR_OP_STAGE_INPUT) or ir.has_op(IR_OP_STAGE_OUTPUT):
+            return emit_stage_glsl_es300(ir, include_version_header=include_version_header)
+        if ir.stage_meta.stage_kind == IR_STAGE_VERTEX:
+            return emit_surface_wpo_glsl_es300(
+                ir,
+                include_version_header=include_version_header,
+                emit_struct_defs=emit_struct_defs,
+            )
     return emit_surface_glsl_es300(
         ir,
         include_version_header=include_version_header,
@@ -1594,6 +1647,16 @@ def emit_compute_wgsl(ir: ShaderIrGraph) -> String:
             "@group(0) @binding(" + String(b.binding) + ") var<storage, " + access + "> flint_buf_"
             + String(b.binding) + ": array<u32>; // " + b.name + "\n"
         )
+    for i in range(len(ir.images)):
+        ref im = ir.images[i]
+        var im_access = String("read") if im.read_only else String("read_write")
+        s += (
+            "@group(0) @binding(" + String(im.binding) + ") var flint_img_"
+            + String(im.binding) + ": texture_storage_2d<rgba16float, " + im_access + ">; // " + im.name + "\n"
+        )
+    if ir.uses_texture:
+        s += "@group(1) @binding(1) var flint_albedo_tex: texture_2d<f32>;\n"
+        s += "@group(1) @binding(2) var flint_sampler: sampler;\n"
     for i in range(len(ir.lds_arrays)):
         ref ld = ir.lds_arrays[i]
         s += (
@@ -1675,6 +1738,15 @@ def emit_compute_glsl(ir: ShaderIrGraph, include_version_header: Bool = True) ->
             "shared " + _glsl_type(ld.elem_type) + " flint_lds_" + String(ld.id)
             + "[" + String(ld.count) + "]; // " + ld.name + "\n"
         )
+    for i in range(len(ir.images)):
+        ref im = ir.images[i]
+        var qual = String("readonly ") if im.read_only else String("")
+        s += (
+            "layout(rgba16f, binding = " + String(im.binding) + ") " + qual
+            + "uniform highp image2D flint_img_" + String(im.binding) + "; // " + im.name + "\n"
+        )
+    if ir.uses_texture:
+        s += "uniform sampler2D u_flint_albedo_tex;\n"
     s += "\nvoid main() {\n"
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
@@ -1888,13 +1960,171 @@ def emit_surface_wpo_glsl_es300(
     return s^
 
 
+def emit_stage_wgsl(ir: ShaderIrGraph) -> String:
+    """Emits a complete WGSL `@vertex` or `@fragment` stage module with explicit `StageIn`/`StageOut` I/O."""
+    var is_vert = ir.stage_meta.stage_kind == IR_STAGE_VERTEX
+    var stage_tag = String("Vertex") if is_vert else String("Fragment")
+    var s = String("// Flint Engine v7 ShaderIrGraph v2 ") + stage_tag + " Stage -> WGSL (shader: " + ir.name + ")\n"
+    s += "struct FlintShaderParams {\n"
+    s += "    data: array<vec4<f32>, 4>,\n"
+    s += "};\n"
+    s += "@group(1) @binding(0) var<uniform> flint_params: FlintShaderParams;\n"
+    if ir.uses_texture:
+        s += "@group(1) @binding(1) var flint_albedo_tex: texture_2d<f32>;\n"
+        s += "@group(1) @binding(2) var flint_sampler: sampler;\n"
+    for i in range(len(ir.buffers)):
+        ref b = ir.buffers[i]
+        var access = String("read") if b.read_only else String("read_write")
+        s += "@group(0) @binding(" + String(b.binding) + ") var<storage, " + access + "> flint_buf_" + String(b.binding) + ": array<u32>;\n"
+    for i in range(len(ir.images)):
+        ref im = ir.images[i]
+        var im_access = String("read") if im.read_only else String("read_write")
+        s += "@group(0) @binding(" + String(im.binding) + ") var flint_img_" + String(im.binding) + ": texture_storage_2d<rgba16float, " + im_access + ">;\n"
+
+    s += "\nstruct StageIn {\n"
+    var has_in = False
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        if ins.op == IR_OP_STAGE_INPUT:
+            has_in = True
+            var fname = ins.label if ins.label.byte_length() > 0 else ("in_loc_" + String(ins.const_u32))
+            s += "    @location(" + String(ins.const_u32) + ") " + fname + ": " + _wgsl_type(ins.result_type) + ",\n"
+    if not has_in:
+        s += "    @location(0) _unused_in: vec4<f32>,\n"
+    s += "};\n"
+
+    s += "struct StageOut {\n"
+    var has_out = False
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        if ins.op == IR_OP_STAGE_OUTPUT:
+            has_out = True
+            var fname = ins.label if ins.label.byte_length() > 0 else ("out_loc_" + String(ins.const_u32))
+            if is_vert and (fname == "clip_pos" or fname == "gl_Position"):
+                s += "    @builtin(position) " + fname + ": vec4<f32>,\n"
+            else:
+                s += "    @location(" + String(ins.const_u32) + ") " + fname + ": " + _wgsl_type(ins.result_type) + ",\n"
+    if not has_out:
+        if is_vert:
+            s += "    @builtin(position) clip_pos: vec4<f32>,\n"
+        else:
+            s += "    @location(0) frag_color: vec4<f32>,\n"
+    s += "};\n\n"
+
+    s += ("@vertex\nfn vs_main(" if is_vert else "@fragment\nfn fs_main(") + "stage_in: StageIn) -> StageOut {\n"
+    s += "    var stage_out: StageOut;\n"
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        if ins.op == IR_OP_CONST_F32:
+            s += "    let " + _ssa(ins.result_id) + ": f32 = " + _fmt_f32_literal(ins.const_f32) + ";\n"
+        elif ins.op == IR_OP_CONST_U32:
+            s += "    let " + _ssa(ins.result_id) + ": u32 = " + String(ins.const_u32) + "u;\n"
+        elif ins.op == IR_OP_CONST_I32:
+            s += "    let " + _ssa(ins.result_id) + ": i32 = " + String(bitcast[DType.int32](ins.const_u32)) + "i;\n"
+        elif ins.op == IR_OP_CONST_BOOL:
+            var bl = String("true") if ins.const_u32 != 0 else String("false")
+            s += "    let " + _ssa(ins.result_id) + ": bool = " + bl + ";\n"
+        elif ins.op == IR_OP_PARAM_F32:
+            s += "    let " + _ssa(ins.result_id) + ": f32 = " + _param_access_wgsl(Int(ins.const_u32)) + ";\n"
+        elif ins.op == IR_OP_VAR_F32:
+            s += "    var " + _lvar(ins.result_id) + ": f32 = 0.0;\n"
+        elif ins.op == IR_OP_VAR_U32:
+            s += "    var " + _lvar(ins.result_id) + ": u32 = 0u;\n"
+    var indent = 1
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        var op = ins.op
+        if (
+            op == IR_OP_CONST_F32 or op == IR_OP_CONST_U32 or op == IR_OP_CONST_I32
+            or op == IR_OP_CONST_BOOL or op == IR_OP_PARAM_F32 or op == IR_OP_VAR_F32 or op == IR_OP_VAR_U32
+        ):
+            continue
+        if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
+            if indent > 1:
+                indent -= 1
+        s += _emit_wgsl_inst(ins, indent, "stage_out")
+        if op == IR_OP_IF_BEGIN or op == IR_OP_ELSE or op == IR_OP_LOOP_BEGIN:
+            indent += 1
+    s += "    return stage_out;\n"
+    s += "}\n"
+    return s^
+
+
+def emit_stage_glsl_es300(ir: ShaderIrGraph, include_version_header: Bool = True) -> String:
+    """Emits a complete GLSL ES 3.00 vertex or fragment stage shader with `layout(location=...)` I/O."""
+    var is_vert = ir.stage_meta.stage_kind == IR_STAGE_VERTEX
+    var stage_tag = String("Vertex") if is_vert else String("Fragment")
+    var s = String("")
+    if include_version_header:
+        s += "#version 300 es\n"
+        s += "precision highp float;\n"
+        s += "precision highp int;\n"
+    s += "// Flint Engine v7 ShaderIrGraph v2 " + stage_tag + " Stage -> GLSL ES 3.00 (shader: " + ir.name + ")\n"
+    s += "uniform vec4 u_flint_params[4];\n"
+    if ir.uses_texture:
+        s += "uniform sampler2D u_flint_albedo_tex;\n"
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        if ins.op == IR_OP_STAGE_INPUT:
+            var in_name = ins.label if ins.label.byte_length() > 0 else ("in_loc_" + String(ins.const_u32))
+            if is_vert:
+                s += "layout(location = " + String(ins.const_u32) + ") in " + _glsl_type(ins.result_type) + " " + in_name + ";\n"
+            else:
+                s += "in " + _glsl_type(ins.result_type) + " " + in_name + ";\n"
+        elif ins.op == IR_OP_STAGE_OUTPUT:
+            var out_name = ins.label if ins.label.byte_length() > 0 else ("out_loc_" + String(ins.const_u32))
+            if is_vert and (out_name == "clip_pos" or out_name == "gl_Position"):
+                continue
+            if is_vert:
+                s += "out " + _glsl_type(ins.result_type) + " " + out_name + ";\n"
+            else:
+                s += "layout(location = " + String(ins.const_u32) + ") out " + _glsl_type(ins.result_type) + " " + out_name + ";\n"
+
+    s += "\nvoid main() {\n"
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        if ins.op == IR_OP_CONST_F32:
+            s += "    float " + _ssa(ins.result_id) + " = " + _fmt_f32_literal(ins.const_f32) + ";\n"
+        elif ins.op == IR_OP_CONST_U32:
+            s += "    uint " + _ssa(ins.result_id) + " = " + String(ins.const_u32) + "u;\n"
+        elif ins.op == IR_OP_CONST_I32:
+            s += "    int " + _ssa(ins.result_id) + " = " + String(bitcast[DType.int32](ins.const_u32)) + ";\n"
+        elif ins.op == IR_OP_CONST_BOOL:
+            var bl = String("true") if ins.const_u32 != 0 else String("false")
+            s += "    bool " + _ssa(ins.result_id) + " = " + bl + ";\n"
+        elif ins.op == IR_OP_PARAM_F32:
+            s += "    float " + _ssa(ins.result_id) + " = " + _param_access_glsl(Int(ins.const_u32)) + ";\n"
+        elif ins.op == IR_OP_VAR_F32:
+            s += "    float " + _lvar(ins.result_id) + " = 0.0;\n"
+        elif ins.op == IR_OP_VAR_U32:
+            s += "    uint " + _lvar(ins.result_id) + " = 0u;\n"
+    var indent = 1
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        var op = ins.op
+        if (
+            op == IR_OP_CONST_F32 or op == IR_OP_CONST_U32 or op == IR_OP_CONST_I32
+            or op == IR_OP_CONST_BOOL or op == IR_OP_PARAM_F32 or op == IR_OP_VAR_F32 or op == IR_OP_VAR_U32
+        ):
+            continue
+        if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
+            if indent > 1:
+                indent -= 1
+        s += _emit_glsl_inst(ins, indent, "")
+        if op == IR_OP_IF_BEGIN or op == IR_OP_ELSE or op == IR_OP_LOOP_BEGIN:
+            indent += 1
+    s += "}\n"
+    return s^
+
+
 def validate_wgsl_source(src: String) -> ShaderSourceValidation:
     """Validates emitted WGSL syntax invariants (balanced delimiters, required structs/entry, no GLSL leaks)."""
     var bal = _check_balanced_delimiters(src)
     if not bal[0]:
         return ShaderSourceValidation(False, bal[1], bal[2], bal[3])
     var is_compute = src.find("@compute") >= 0 and src.find("fn cs_main(") >= 0
-    if not is_compute:
+    var is_stage = (src.find("@vertex") >= 0 and src.find("fn vs_main(") >= 0) or (src.find("@fragment") >= 0 and src.find("fn fs_main(") >= 0)
+    if not is_compute and not is_stage:
         if src.find("struct FlintShaderParams") < 0:
             return ShaderSourceValidation(False, String("missing FlintShaderParams struct"), bal[2], bal[3])
         if src.find("fn flint_eval_surface(") < 0 and src.find("fn flint_eval_image_effect(") < 0 and src.find("fn flint_eval_wpo(") < 0:
@@ -1914,9 +2144,13 @@ def validate_glsl_es300_source(src: String, require_version_header: Bool = True)
     if not bal[0]:
         return ShaderSourceValidation(False, bal[1], bal[2], bal[3])
     var is_compute = src.find("layout(local_size_x =") >= 0 and src.find("void main()") >= 0
+    var is_stage = (not is_compute) and src.find("void main()") >= 0 and (src.find("layout(location =") >= 0 or src.find("gl_Position") >= 0)
     if is_compute:
         if require_version_header and not src.startswith("#version 310 es\n"):
             return ShaderSourceValidation(False, String("missing #version 310 es header"), bal[2], bal[3])
+    elif is_stage:
+        if require_version_header and not src.startswith("#version 300 es\n"):
+            return ShaderSourceValidation(False, String("missing #version 300 es header"), bal[2], bal[3])
     else:
         if require_version_header and not src.startswith("#version 300 es\n"):
             return ShaderSourceValidation(False, String("missing #version 300 es header"), bal[2], bal[3])

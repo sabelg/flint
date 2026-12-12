@@ -502,7 +502,17 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
   let pcgInstBuf = null;
   let pcgInstCap = 0;
   let lastPcgHash = "";
-  let stats = { foliageDispatches: 0, particleDispatches: 0, skinDispatches: 0, pcgUploads: 0, lastUploadBytes: 0 };
+  let splatSortPipeline = null;
+  try {
+    splatSortPipeline = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module: device.createShaderModule({ code: FLINT_COMPUTE_3DGS_SORT_WGSL }), entryPoint: "main" },
+    });
+  } catch (_) {}
+  const splatSortParamsBuf = device.createBuffer({ size: 48, usage: BU.UNIFORM | BU.COPY_DST });
+  let splatSortKeysBuf = null;
+  let splatSortKeysCap = 0;
+  let stats = { foliageDispatches: 0, particleDispatches: 0, skinDispatches: 0, splatSortDispatches: 0, pcgUploads: 0, lastUploadBytes: 0 };
 
   function uploadPcgWorldToGpu(pcgResult) {
     const vBytes = Math.max(48, pcgResult.vertices.byteLength);
@@ -662,12 +672,73 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
     return { workgroups: wg, vertexCount, mode: mode === FLINT_SKIN_MODE_DQS ? "dqs" : "lbs", outputBuffer: skinOutBuf };
   }
 
+  function dispatchSplatSort(encoder, optsG = {}) {
+    const count = Math.max(0, optsG.count | 0);
+    if (!splatSortPipeline || count <= 1 || !optsG.splatDataBuffer || !optsG.splatIndexBuffer) {
+      return { workgroups: 0, count, passes: 0 };
+    }
+    let paddedN = 1;
+    while (paddedN < count) paddedN <<= 1;
+    const keysBytes = Math.max(64, paddedN * 4);
+    if (!splatSortKeysBuf || keysBytes > splatSortKeysCap) {
+      if (splatSortKeysBuf && splatSortKeysBuf.destroy) splatSortKeysBuf.destroy();
+      splatSortKeysCap = keysBytes;
+      splatSortKeysBuf = device.createBuffer({ size: splatSortKeysCap, usage: BU.STORAGE | BU.COPY_DST });
+    }
+    const bg = device.createBindGroup({
+      layout: splatSortPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: splatSortParamsBuf } },
+        { binding: 1, resource: { buffer: optsG.splatDataBuffer } },
+        { binding: 2, resource: { buffer: splatSortKeysBuf } },
+        { binding: 3, resource: { buffer: optsG.splatIndexBuffer } },
+      ],
+    });
+    const eye = optsG.eye || [0, 0, 0];
+    const fwd = optsG.forward || [0, 0, -1];
+    const stride = Math.max(4, optsG.vec4Stride || 4);
+    const pBuf = new ArrayBuffer(48);
+    const f32 = new Float32Array(pBuf);
+    const u32 = new Uint32Array(pBuf);
+    f32[0] = eye[0]; f32[1] = eye[1]; f32[2] = eye[2]; f32[3] = count;
+    f32[4] = fwd[0]; f32[5] = fwd[1]; f32[6] = fwd[2]; f32[7] = stride;
+    const wg = Math.ceil(paddedN / 64);
+    let passes = 0;
+
+    // Pass 0: generate depth keys + identity indices
+    u32[8] = 0; u32[9] = 0; u32[10] = paddedN; u32[11] = 0;
+    device.queue.writeBuffer(splatSortParamsBuf, 0, pBuf);
+    const keyPass = encoder.beginComputePass({ label: "flint-3dgs-sort-keys" });
+    keyPass.setPipeline(splatSortPipeline);
+    keyPass.setBindGroup(0, bg);
+    keyPass.dispatchWorkgroups(wg);
+    keyPass.end();
+    passes += 1;
+
+    // Bitonic merge network passes (O(log^2 N) GPU compute steps)
+    for (let k = 2; k <= paddedN; k <<= 1) {
+      for (let j = k >> 1; j > 0; j >>= 1) {
+        u32[8] = k; u32[9] = j; u32[10] = paddedN; u32[11] = 1;
+        device.queue.writeBuffer(splatSortParamsBuf, 0, pBuf);
+        const sPass = encoder.beginComputePass({ label: "flint-3dgs-sort-bitonic" });
+        sPass.setPipeline(splatSortPipeline);
+        sPass.setBindGroup(0, bg);
+        sPass.dispatchWorkgroups(wg);
+        sPass.end();
+        passes += 1;
+      }
+    }
+    stats.splatSortDispatches += 1;
+    return { workgroups: wg, count, paddedN, passes };
+  }
+
   function dispose() {
     for (const b of [
       foliageParamsBuf, foliageSrcBuf, foliageVisBuf, foliageIndirectBuf,
       particleParamsBuf, particleBuf,
       skinParamsBuf, skinRestBuf, skinBoneMatBuf, skinBoneDqBuf, skinOutBuf,
       pcgVertBuf, pcgIdxBuf, pcgInstBuf,
+      splatSortParamsBuf, splatSortKeysBuf,
     ]) {
       if (b && typeof b.destroy === "function") b.destroy();
     }
@@ -679,6 +750,7 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
       particles64k: true,
       skinningLbs: true,
       skinningDqs: true,
+      splatGpuSort: Boolean(splatSortPipeline),
       liveWasmPcgUpload: true,
       maxParticles,
       maxFoliage,
@@ -688,6 +760,7 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
     dispatchFoliage,
     dispatchParticles64K,
     dispatchSkinning,
+    dispatchSplatSort,
     getGpuBuffers: () => ({
       foliageIndirectBuf,
       foliageVisBuf,
@@ -702,6 +775,62 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
   };
 }
 
+// GPU 3D Gaussian Splatting (3DGS) depth-key + bitonic sort WGSL compute kernels
+const FLINT_COMPUTE_3DGS_SORT_WGSL = /* wgsl */ `
+struct SplatSortParams {
+  cam_eye_count: vec4<f32>,  // (eye.x, eye.y, eye.z, count)
+  cam_fwd_stride: vec4<f32>, // (fwd.x, fwd.y, fwd.z, vec4_stride)
+  stage_step: vec4<u32>,     // (k_stage, j_step, padded_n, mode: 0=keys, 1=bitonic)
+};
+
+@group(0) @binding(0) var<uniform> params: SplatSortParams;
+@group(0) @binding(1) var<storage, read> splat_data: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> sort_keys: array<f32>;
+@group(0) @binding(3) var<storage, read_write> sort_indices: array<u32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.x;
+  let padded_n = params.stage_step.z;
+  if (idx >= padded_n) {
+    return;
+  }
+  let count = u32(params.cam_eye_count.w);
+  if (params.stage_step.w == 0u) {
+    // Key generation: back-to-front view-depth key (larger depth sorted first)
+    if (idx < count) {
+      let stride = max(4u, u32(params.cam_fwd_stride.w));
+      let p = splat_data[idx * stride].xyz;
+      let d = dot(p - params.cam_eye_count.xyz, params.cam_fwd_stride.xyz);
+      sort_keys[idx] = d;
+      sort_indices[idx] = idx;
+    } else {
+      sort_keys[idx] = -1e30;
+      sort_indices[idx] = idx;
+    }
+    return;
+  }
+  // Parallel bitonic merge step (descending depth for back-to-front alpha blending)
+  let k = params.stage_step.x;
+  let j = params.stage_step.y;
+  let ixj = idx ^ j;
+  if (ixj > idx && ixj < padded_n) {
+    let ascending = (idx & k) == 0u;
+    let ka = sort_keys[idx];
+    let kb = sort_keys[ixj];
+    // Descending order for back-to-front: want larger depth earlier when ascending block
+    let should_swap = select(ka > kb, ka < kb, ascending);
+    if (should_swap) {
+      let ia = sort_indices[idx];
+      sort_keys[idx] = kb;
+      sort_keys[ixj] = ka;
+      sort_indices[idx] = sort_indices[ixj];
+      sort_indices[ixj] = ia;
+    }
+  }
+}
+`;
+
 const FlintWebGPUCompute = {
   FLINT_COMPUTE_PARTICLE_COUNT_64K,
   FLINT_SKIN_MODE_LBS,
@@ -710,6 +839,7 @@ const FlintWebGPUCompute = {
   FLINT_COMPUTE_FOLIAGE_WGSL,
   FLINT_COMPUTE_PARTICLES_64K_WGSL,
   FLINT_COMPUTE_SKINNING_WGSL,
+  FLINT_COMPUTE_3DGS_SORT_WGSL,
   encodeRemixV2Hash,
   decodeRemixV2Hash,
   loadFlintPcgWasm,

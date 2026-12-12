@@ -14,11 +14,13 @@ from flint.assets.jpeg import decode_jpeg
 from flint.core.detmath import quiet_nan
 from flint.platform.os import file_mode, read_bytes, remove_file
 from flint.studio.mp4_muxer import (
+    Mp4StreamWriter,
     encode_mp4_avc1_bytes,
     encode_mp4_video,
     encode_mp4_video_argb,
     extract_mp4_sample,
     inspect_mp4_bytes,
+    write_mp4_avc1_streaming,
 )
 from flint.studio.video_canvas import FrameCanvas, rasterize_frame_argb
 from flint.studio.video_render import (
@@ -782,6 +784,103 @@ def test_avc1_cavlc_compression_and_long_gop() raises:
     )
 
 
+def test_v7_streaming_mdat_and_interleaved_av_framing() raises:
+    var w = 96
+    var h = 64
+    var n_frames = 12
+    var frames = List[List[UInt32]](capacity=n_frames)
+    for fi in range(n_frames):
+        var px = List[UInt32](length=w * h, fill=UInt32(0xFF102030))
+        var shift = fi * 6
+        for y in range(h):
+            for x in range(w):
+                var r = ((x + shift) * 2) & 0xFF
+                var g = (y * 3) & 0xFF
+                var b = ((x + y) >> 1) & 0xFF
+                px[y * w + x] = UInt32(0xFF000000 | (r << 16) | (g << 8) | b)
+        frames.append(px^)
+
+    # 0.5 seconds of mono 44.1 kHz PCM (22,050 samples -> ~22 ALAC packets)
+    var audio_pcm = List[Int16](capacity=22050)
+    for i in range(22050):
+        var tri = ((i * 73) & 1023) - 512
+        audio_pcm.append(Int16(tri * 16))
+
+    # 1. Direct Mp4StreamWriter chunked mdat flush to disk with interleaved video+ALAC chunks
+    var stream_path = "build/test_v7_stream_interleaved.mp4"
+    var writer = Mp4StreamWriter(stream_path, w, h, fps=24, keyframe_interval=6, audio_sample_rate=44100, chunk_frames=4, qp=26)
+    assert_true(writer.open(), "Mp4StreamWriter.open() must succeed")
+    var audio_cursor = 0
+    for fi in range(n_frames):
+        var target_a = ((fi + 1) * len(audio_pcm)) // n_frames
+        var slice_a = List[Int16](capacity=target_a - audio_cursor)
+        for ai in range(audio_cursor, target_a):
+            slice_a.append(audio_pcm[ai])
+        audio_cursor = target_a
+        assert_true(writer.push_audio_pcm(slice_a))
+        assert_true(writer.push_video_frame(frames[fi]))
+    assert_true(writer.chunks_flushed >= 3, "Mp4StreamWriter must flush chunks incrementally")
+    assert_equal(len(writer.pending_video_bytes), 0, "video staging buffer must be drained after flush")
+    var fin = writer.finish()
+    assert_true(fin[0] and fin[1] > 1000, "Mp4StreamWriter.finish() must succeed")
+
+    var disk_bytes = read_bytes(stream_path)
+    assert_equal(len(disk_bytes), fin[1])
+    var s_info = inspect_mp4_bytes(disk_bytes)
+    assert_true(s_info.valid, "streaming MP4 must validate: " + s_info.error)
+    assert_equal(s_info.codec_tag, "avc1")
+    assert_true(s_info.has_avcc and s_info.has_colr_bt709 and s_info.has_stss)
+    assert_true(s_info.has_co64, "streaming MP4 must use 64-bit co64 chunk offsets")
+    assert_true(s_info.has_audio_track and s_info.audio_codec_tag == "alac")
+    assert_equal(s_info.sample_count, n_frames)
+    assert_equal(s_info.video_chunk_count, 3)
+    assert_true(s_info.audio_chunk_count >= 2)
+    assert_true(s_info.is_interleaved, "streaming MP4 chunks must be interleaved A/V")
+    assert_equal(s_info.sync_sample_count, 2)  # GOP=6 across 12 frames -> frames 1 and 7
+
+    # Extract every single video sample across all 3 chunks & verify 4-byte AVCC NALU framing
+    for fi in range(n_frames):
+        var smp = extract_mp4_sample(disk_bytes, s_info, fi)
+        assert_true(len(smp) > 8, "extracted sample must be non-empty")
+        var pos = 0
+        var nalu_cnt = 0
+        while pos + 4 <= len(smp):
+            var nalu_len = _be32(smp, pos)
+            assert_true(nalu_len > 0 and pos + 4 + nalu_len <= len(smp), "AVCC NALU length in bounds")
+            pos += 4 + nalu_len
+            nalu_cnt += 1
+        assert_equal(pos, len(smp), "AVCC NALU chain must cover exact sample byte length")
+        assert_true(nalu_cnt >= 1)
+
+    # 2. Convenience write_mp4_avc1_streaming helper
+    var stream_path2 = "build/test_v7_stream_helper.mp4"
+    var res2 = write_mp4_avc1_streaming(stream_path2, frames, w, h, fps=24, audio_pcm_i16=audio_pcm, audio_sample_rate=44100, chunk_frames=4, keyframe_interval=6, qp=26)
+    assert_true(res2[0] and res2[1] == fin[1])
+    var info2 = inspect_mp4_bytes(read_bytes(stream_path2))
+    assert_true(info2.valid and info2.is_interleaved and info2.has_co64)
+
+    # 3. In-memory fast-start interleaved mux (`moov` before `mdat`, `interleave_chunk_frames=4`)
+    var fast_bytes = encode_mp4_avc1_bytes(
+        frames, w, h, fps=24, keyframe_interval=6, audio_pcm_i16=audio_pcm, audio_sample_rate=44100, use_co64=False, qp=26, interleave_chunk_frames=4
+    )
+    var f_info = inspect_mp4_bytes(fast_bytes)
+    assert_true(f_info.valid, "fast-start interleaved MP4 must validate: " + f_info.error)
+    assert_equal(f_info.video_chunk_count, 3)
+    assert_true(f_info.audio_chunk_count >= 2)
+    assert_true(f_info.is_interleaved)
+    assert_false(f_info.has_co64)
+    # Cross-check extracted sample bytes between streaming and fast-start interleaved files
+    for fi in range(n_frames):
+        var s_a = extract_mp4_sample(disk_bytes, s_info, fi)
+        var s_b = extract_mp4_sample(fast_bytes, f_info, fi)
+        assert_equal(len(s_a), len(s_b))
+        for j in range(len(s_a)):
+            assert_equal(s_a[j], s_b[j])
+
+    _ = remove_file(stream_path)
+    _ = remove_file(stream_path2)
+
+
 def main() raises:
     test_mp4_render_and_iso_bmff_structure()
     print("[PASS] test_mp4_render_and_iso_bmff_structure")
@@ -795,4 +894,6 @@ def main() raises:
     print("[PASS] test_r5_adversarial_bounds_and_y4m_mp4_errors")
     test_avc1_cavlc_compression_and_long_gop()
     print("[PASS] test_avc1_cavlc_compression_and_long_gop")
-    print("ALL R5 MP4 VIDEO TESTS PASSED (6/6)")
+    test_v7_streaming_mdat_and_interleaved_av_framing()
+    print("[PASS] test_v7_streaming_mdat_and_interleaved_av_framing")
+    print("ALL R5 MP4 VIDEO TESTS PASSED (7/7)")

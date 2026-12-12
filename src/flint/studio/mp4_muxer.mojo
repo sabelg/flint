@@ -12,9 +12,10 @@
   - Pure-Mojo ISO BMFF inspection (`inspect_mp4_bytes`) and sample extraction (`extract_mp4_sample`).
 """
 from std.collections import List
+from std.ffi import external_call
 from std.math import abs, cos, max, min, sqrt
 
-from flint.platform.os import make_dirs, parent_directory, write_file_durable
+from flint.platform.os import close_fd, fsync_path, make_dirs, open_write, parent_directory, write_file_durable
 from flint.studio.video_canvas import FrameCanvas, rasterize_frame_argb
 
 
@@ -919,6 +920,11 @@ struct Mp4ValidationInfo(Copyable, Movable):
     var has_co64: Bool
     var has_audio_track: Bool
     var audio_codec_tag: String
+    var video_chunk_count: Int
+    var audio_chunk_count: Int
+    var is_interleaved: Bool
+    var chunk_offsets: List[Int]
+    var chunk_sample_counts: List[Int]
 
     def __init__(out self):
         self.valid = False
@@ -942,6 +948,11 @@ struct Mp4ValidationInfo(Copyable, Movable):
         self.has_co64 = False
         self.has_audio_track = False
         self.audio_codec_tag = ""
+        self.video_chunk_count = 0
+        self.audio_chunk_count = 0
+        self.is_interleaved = False
+        self.chunk_offsets = List[Int]()
+        self.chunk_sample_counts = List[Int]()
 
 
 @always_inline
@@ -1239,19 +1250,52 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
     var stco = _find_child_box(data, stbl[2], stbl[3], "stco")
     var co64 = _find_child_box(data, stbl[2], stbl[3], "co64")
     if stco[0] and stco[3] - stco[2] >= 12 and _read_be32_int(data, stco[2] + 4) >= 1:
+        var c_cnt = _read_be32_int(data, stco[2] + 4)
+        var avail_c = (stco[3] - stco[2] - 8) // 4
+        if c_cnt > avail_c:
+            info.error = "truncated stco table"
+            return info^
+        info.video_chunk_count = c_cnt
         info.chunk_offset_0 = _read_be32_int(data, stco[2] + 8)
+        for ci in range(c_cnt):
+            info.chunk_offsets.append(_read_be32_int(data, stco[2] + 8 + ci * 4))
     elif co64[0] and co64[3] - co64[2] >= 16 and _read_be32_int(data, co64[2] + 4) >= 1:
-        var hi64 = _read_be32_int(data, co64[2] + 8)
-        var lo64 = _read_be32_int(data, co64[2] + 12)
-        info.chunk_offset_0 = (hi64 << 32) | lo64
+        var c_cnt = _read_be32_int(data, co64[2] + 4)
+        var avail_c = (co64[3] - co64[2] - 8) // 8
+        if c_cnt > avail_c:
+            info.error = "truncated co64 table"
+            return info^
+        info.video_chunk_count = c_cnt
+        for ci in range(c_cnt):
+            var hi64 = _read_be32_int(data, co64[2] + 8 + ci * 8)
+            var lo64 = _read_be32_int(data, co64[2] + 12 + ci * 8)
+            info.chunk_offsets.append((hi64 << 32) | lo64)
+        info.chunk_offset_0 = info.chunk_offsets[0]
         info.has_co64 = True
     else:
         info.error = "missing stco/co64"
         return info^
     var mdat_end = info.mdat_payload_offset + info.mdat_payload_size
-    if info.chunk_offset_0 < info.mdat_payload_offset or info.chunk_offset_0 > mdat_end:
-        info.error = "samples exceed mdat bounds"
-        return info^
+    for ci in range(len(info.chunk_offsets)):
+        if info.chunk_offsets[ci] < info.mdat_payload_offset or info.chunk_offsets[ci] > mdat_end:
+            info.error = "samples exceed mdat bounds"
+            return info^
+
+    # Decode `stsc` per-chunk sample counts for multi-chunk extraction
+    var stsc_first = List[Int](capacity=stsc_count)
+    var stsc_spc = List[Int](capacity=stsc_count)
+    for ri in range(stsc_count):
+        stsc_first.append(_read_be32_int(data, stsc[2] + 8 + ri * 12))
+        stsc_spc.append(_read_be32_int(data, stsc[2] + 12 + ri * 12))
+    for ci in range(info.video_chunk_count):
+        var chunk_1b = ci + 1
+        var spc = stsc_spc[0]
+        for ri in range(stsc_count):
+            if stsc_first[ri] <= chunk_1b:
+                spc = stsc_spc[ri]
+            else:
+                break
+        info.chunk_sample_counts.append(spc)
 
     info.sample_count = s_count
     if const_sz > 0:
@@ -1305,6 +1349,24 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
                             var astsd = _find_child_box(data, astbl[2], astbl[3], "stsd")
                             if astsd[0] and astsd[3] - astsd[2] >= 16:
                                 info.audio_codec_tag = _read_fourcc(data, astsd[2] + 12)
+                            var a_off0 = -1
+                            var astco = _find_child_box(data, astbl[2], astbl[3], "stco")
+                            var aco64 = _find_child_box(data, astbl[2], astbl[3], "co64")
+                            if astco[0] and astco[3] - astco[2] >= 12:
+                                info.audio_chunk_count = _read_be32_int(data, astco[2] + 4)
+                                if info.audio_chunk_count >= 1:
+                                    a_off0 = _read_be32_int(data, astco[2] + 8)
+                            elif aco64[0] and aco64[3] - aco64[2] >= 16:
+                                info.audio_chunk_count = _read_be32_int(data, aco64[2] + 4)
+                                if info.audio_chunk_count >= 1:
+                                    a_off0 = (_read_be32_int(data, aco64[2] + 8) << 32) | _read_be32_int(data, aco64[2] + 12)
+                            if (
+                                info.video_chunk_count >= 2
+                                and info.audio_chunk_count >= 1
+                                and a_off0 >= info.mdat_payload_offset
+                                and a_off0 < info.chunk_offsets[len(info.chunk_offsets) - 1]
+                            ):
+                                info.is_interleaved = True
         scan_off += bsz
 
     info.valid = True
@@ -1316,13 +1378,29 @@ def extract_mp4_sample(
     info: Mp4ValidationInfo,
     sample_idx: Int,
 ) -> List[UInt8]:
-    """Extracts the raw compressed frame bytes for `sample_idx` from a validated `.mp4` buffer."""
+    """Extracts the raw compressed frame bytes for `sample_idx` from a validated `.mp4` buffer
+    (supporting both single-chunk and multi-chunk interleaved `stsc`+`stco`/`co64` tables)."""
     var out = List[UInt8]()
     if not info.valid or sample_idx < 0 or sample_idx >= len(info.sample_sizes):
         return out^
     var off = info.chunk_offset_0
-    for i in range(sample_idx):
-        off += info.sample_sizes[i]
+    if len(info.chunk_offsets) > 1 and len(info.chunk_sample_counts) == len(info.chunk_offsets):
+        var base_idx = 0
+        var found = False
+        for ci in range(len(info.chunk_offsets)):
+            var spc = info.chunk_sample_counts[ci]
+            if sample_idx < base_idx + spc:
+                off = info.chunk_offsets[ci]
+                for si in range(base_idx, sample_idx):
+                    off += info.sample_sizes[si]
+                found = True
+                break
+            base_idx += spc
+        if not found:
+            return out^
+    else:
+        for i in range(sample_idx):
+            off += info.sample_sizes[i]
     var sz = info.sample_sizes[sample_idx]
     if off < 0 or sz <= 0 or off + sz > len(data):
         return out^
@@ -2815,59 +2893,99 @@ def _patch_be64(mut out: List[UInt8], offset: Int, v: Int):
         out[offset + s] = UInt8((u >> UInt64((7 - s) * 8)) & UInt64(0xFF))
 
 
-def mux_mp4_avc1_frames(
-    frames_argb: List[List[UInt8]],
-    sync_samples: List[Int],
+def _append_stsc_runs(mut out: List[UInt8], chunk_counts: List[Int]):
+    """Emits a run-length compressed `stsc` box from per-chunk sample counts."""
+    var first_chunks = List[Int]()
+    var spcs = List[Int]()
+    var prev_spc = -1
+    for ci in range(len(chunk_counts)):
+        var spc = chunk_counts[ci]
+        if spc != prev_spc:
+            first_chunks.append(ci + 1)
+            spcs.append(spc)
+            prev_spc = spc
+    if len(first_chunks) == 0:
+        first_chunks.append(1)
+        spcs.append(0)
+    var stsc = _begin_full_box(out, "stsc", 0, 0)
+    _append_be32(out, len(first_chunks))
+    for i in range(len(first_chunks)):
+        _append_be32(out, first_chunks[i])
+        _append_be32(out, spcs[i])
+        _append_be32(out, 1)
+    _end_box(out, stsc)
+
+
+def _write_fd_all(fd: Int, mut data: List[UInt8]) -> Bool:
+    if fd < 0:
+        return False
+    var off = 0
+    var n = len(data)
+    while off < n:
+        var written = Int(
+            external_call["write", Int64](
+                Int32(fd),
+                data.unsafe_ptr().unsafe_offset(off),
+                Int64(n - off),
+            )
+        )
+        if written <= 0:
+            return False
+        off += written
+    return True
+
+
+def _pwrite_fd_all(fd: Int, mut data: List[UInt8], file_offset: Int) -> Bool:
+    if fd < 0 or file_offset < 0:
+        return False
+    var off = 0
+    var n = len(data)
+    while off < n:
+        var written = Int(
+            external_call["pwrite", Int64](
+                Int32(fd),
+                data.unsafe_ptr().unsafe_offset(off),
+                Int64(n - off),
+                Int64(file_offset + off),
+            )
+        )
+        if written <= 0:
+            return False
+        off += written
+    return True
+
+
+def _build_avc1_moov_box(
+    w: Int,
+    h: Int,
+    fps: Int,
     sps: List[UInt8],
     pps: List[UInt8],
-    width: Int,
-    height: Int,
-    fps: Int = 30,
-    audio_pcm_i16: List[Int16] = List[Int16](),
-    audio_sample_rate: Int = 44100,
-    use_co64: Bool = False,
-) -> List[UInt8]:
-    """Mux pre-encoded H.264/AVC AVCC samples into an ISO BMFF `.mp4` with `avc1`/`avcC`,
-    `colr` BT.709, `stss`, optional `co64`, and optional `soun` ALAC audio track."""
-    var empty = List[UInt8]()
-    var w = width & (~1)
-    var h = height & (~1)
-    var n_frames = len(frames_argb)
-    if n_frames == 0 or w < 2 or h < 2 or len(sps) == 0 or len(pps) == 0:
-        return empty^
-
+    video_sample_sizes: List[Int],
+    sync_samples: List[Int],
+    video_chunk_counts: List[Int],
+    video_chunk_offsets: List[Int],
+    has_audio: Bool,
+    audio_sample_rate: Int,
+    audio_sample_counts: List[Int],
+    audio_packet_sizes: List[Int],
+    audio_chunk_counts: List[Int],
+    audio_chunk_offsets: List[Int],
+    use_co64: Bool,
+) -> Tuple[List[UInt8], Int, Int]:
+    """Builds a complete ISO BMFF `moov` box for H.264/AVC (`avc1`/`avcC` + BT.709 `colr` + `stss`)
+    and optional `soun` ALAC track, supporting multi-chunk interleaved `stsc` + `stco`/`co64`.
+    Returns `(moov_bytes, video_chunk_table_offset, audio_chunk_table_offset)` where the table
+    offsets point to the first chunk offset entry inside `moov_bytes` for optional post-patching."""
+    var n_frames = len(video_sample_sizes)
     var safe_fps = max(1, min(1000000, fps))
     var timescale = safe_fps * 1000
     var duration = n_frames * 1000
-
-    # Prepare optional ALAC audio packets (1024 samples per packet)
-    var has_audio = len(audio_pcm_i16) > 0 and audio_sample_rate > 0
-    var audio_packets = List[List[UInt8]]()
-    var audio_sample_counts = List[Int]()
     var audio_total_samples = 0
-    if has_audio:
-        var pkt_sz = 1024
-        var off = 0
-        while off < len(audio_pcm_i16):
-            var cnt = min(pkt_sz, len(audio_pcm_i16) - off)
-            audio_packets.append(_encode_alac_uncompressed_frame(audio_pcm_i16, off, cnt))
-            audio_sample_counts.append(cnt)
-            audio_total_samples += cnt
-            off += cnt
+    for i in range(len(audio_sample_counts)):
+        audio_total_samples += audio_sample_counts[i]
 
     var out = List[UInt8]()
-
-    # 1. `ftyp` with `avc1` compatible brand
-    var ftyp = _begin_box(out, "ftyp")
-    _append_tag(out, "isom")
-    _append_be32(out, 0x00000200)
-    _append_tag(out, "isom")
-    _append_tag(out, "iso2")
-    _append_tag(out, "avc1")
-    _append_tag(out, "mp41")
-    _end_box(out, ftyp)
-
-    # 2. `moov`
     var moov = _begin_box(out, "moov")
 
     var mvhd = _begin_full_box(out, "mvhd", 0, 0)
@@ -2882,7 +3000,7 @@ def mux_mp4_avc1_frames(
     _append_be32(out, 3 if has_audio else 2)  # next_track_ID
     _end_box(out, mvhd)
 
-    # Video `trak` (`avc1` + `avcC` + `colr` BT.709 + `stss` + `stco`/`co64`)
+    # Video `trak` (`avc1` + `avcC` + `colr` BT.709 + `stss` + `stsc` + `stco`/`co64`)
     var vtrak = _begin_box(out, "trak")
     var vtkhd = _begin_full_box(out, "tkhd", 0, 3)
     _append_be32(out, 0); _append_be32(out, 0)
@@ -2929,36 +3047,34 @@ def mux_mp4_avc1_frames(
     _append_be32(out, 1)
     var avc1 = _begin_box(out, "avc1")
     _append_zeros(out, 6)
-    _append_be16(out, 1)  # data_reference_index
+    _append_be16(out, 1)
     _append_zeros(out, 16)
     _append_be16(out, w)
     _append_be16(out, h)
-    _append_be32(out, 0x00480000)  # horiz 72 dpi
-    _append_be32(out, 0x00480000)  # vert 72 dpi
+    _append_be32(out, 0x00480000)
+    _append_be32(out, 0x00480000)
     _append_be32(out, 0)
-    _append_be16(out, 1)           # frame_count
-    _append_zeros(out, 32)         # compressorname
-    _append_be16(out, 0x0018)      # depth = 24
-    _append_be16(out, 0xFFFF)      # pre_defined = -1
+    _append_be16(out, 1)
+    _append_zeros(out, 32)
+    _append_be16(out, 0x0018)
+    _append_be16(out, 0xFFFF)
 
-    # `avcC` decoder configuration record
     var avcc = _begin_box(out, "avcC")
-    out.append(UInt8(1))           # configurationVersion
+    out.append(UInt8(1))
     out.append(sps[1] if len(sps) > 1 else UInt8(66))
     out.append(sps[2] if len(sps) > 2 else UInt8(0xC0))
     out.append(sps[3] if len(sps) > 3 else UInt8(31))
-    out.append(UInt8(0xFF))        # lengthSizeMinusOne = 3 (4-byte NAL lengths)
-    out.append(UInt8(0xE1))        # numOfSequenceParameterSets = 1
+    out.append(UInt8(0xFF))
+    out.append(UInt8(0xE1))
     _append_be16(out, len(sps))
     for i in range(len(sps)):
         out.append(sps[i])
-    out.append(UInt8(1))           # numOfPictureParameterSets = 1
+    out.append(UInt8(1))
     _append_be16(out, len(pps))
     for i in range(len(pps)):
         out.append(pps[i])
     _end_box(out, avcc)
 
-    # `colr` BT.709 color signaling (`nclx`, primaries=1, transfer=1, matrix=1, full_range=0)
     var colr = _begin_box(out, "colr")
     _append_tag(out, "nclx")
     _append_be16(out, 1)
@@ -2976,7 +3092,6 @@ def mux_mp4_avc1_frames(
     _append_be32(out, 1000)
     _end_box(out, vstts)
 
-    # `stss` sync sample table (1-based IDR frame indices)
     var vstss = _begin_full_box(out, "stss", 0, 0)
     var n_sync = len(sync_samples) if len(sync_samples) > 0 else 1
     _append_be32(out, n_sync)
@@ -2987,32 +3102,32 @@ def mux_mp4_avc1_frames(
         _append_be32(out, 1)
     _end_box(out, vstss)
 
-    var vstsc = _begin_full_box(out, "stsc", 0, 0)
-    _append_be32(out, 1)
-    _append_be32(out, 1)
-    _append_be32(out, n_frames)
-    _append_be32(out, 1)
-    _end_box(out, vstsc)
+    _append_stsc_runs(out, video_chunk_counts)
 
     var vstsz = _begin_full_box(out, "stsz", 0, 0)
     _append_be32(out, 0)
     _append_be32(out, n_frames)
     for i in range(n_frames):
-        _append_be32(out, len(frames_argb[i]))
+        _append_be32(out, video_sample_sizes[i])
     _end_box(out, vstsz)
 
-    var v_chunk_patch_pos: Int
+    var v_table_off: Int
+    var n_vchunks = len(video_chunk_counts)
     if use_co64:
         var vco64 = _begin_full_box(out, "co64", 0, 0)
-        _append_be32(out, 1)
-        v_chunk_patch_pos = len(out)
-        _append_be64(out, 0)
+        _append_be32(out, n_vchunks)
+        v_table_off = len(out)
+        for ci in range(n_vchunks):
+            var off_v = video_chunk_offsets[ci] if ci < len(video_chunk_offsets) else 0
+            _append_be64(out, off_v)
         _end_box(out, vco64)
     else:
         var vstco = _begin_full_box(out, "stco", 0, 0)
-        _append_be32(out, 1)
-        v_chunk_patch_pos = len(out)
-        _append_be32(out, 0)
+        _append_be32(out, n_vchunks)
+        v_table_off = len(out)
+        for ci in range(n_vchunks):
+            var off_v = video_chunk_offsets[ci] if ci < len(video_chunk_offsets) else 0
+            _append_be32(out, off_v)
         _end_box(out, vstco)
 
     _end_box(out, vstbl)
@@ -3020,13 +3135,12 @@ def mux_mp4_avc1_frames(
     _end_box(out, vmdia)
     _end_box(out, vtrak)
 
-    # Optional `soun` Audio Track (ALAC lossless PCM)
-    var a_chunk_patch_pos = -1
-    if has_audio:
+    var a_table_off = -1
+    if has_audio and len(audio_packet_sizes) > 0:
         var atrak = _begin_box(out, "trak")
         var atkhd = _begin_full_box(out, "tkhd", 0, 3)
         _append_be32(out, 0); _append_be32(out, 0)
-        _append_be32(out, 2)  # track_id = 2
+        _append_be32(out, 2)
         _append_be32(out, 0)
         _append_be32(out, duration)
         _append_zeros(out, 8)
@@ -3070,21 +3184,20 @@ def mux_mp4_avc1_frames(
         _append_zeros(out, 6)
         _append_be16(out, 1)
         _append_zeros(out, 8)
-        _append_be16(out, 1)                   # channelcount = 1 (mono)
-        _append_be16(out, 16)                  # samplesize = 16
+        _append_be16(out, 1)
+        _append_be16(out, 16)
         _append_be16(out, 0); _append_be16(out, 0)
         _append_be32(out, audio_sample_rate << 16)
-        # ALACSpecificConfig box (`alac`, 36 bytes total)
         var alac_cfg = _begin_full_box(out, "alac", 0, 0)
-        _append_be32(out, 1024)                # frameLength
-        out.append(UInt8(0))                   # compatibleVersion
-        out.append(UInt8(16))                  # bitDepth
-        out.append(UInt8(40)); out.append(UInt8(10)); out.append(UInt8(14))  # pb, mb, kb
-        out.append(UInt8(1))                   # numChannels
-        _append_be16(out, 255)                 # maxRun
-        _append_be32(out, 4096)                # maxFrameBytes
-        _append_be32(out, audio_sample_rate * 16)  # avgBitRate
-        _append_be32(out, audio_sample_rate)   # sampleRate
+        _append_be32(out, 1024)
+        out.append(UInt8(0))
+        out.append(UInt8(16))
+        out.append(UInt8(40)); out.append(UInt8(10)); out.append(UInt8(14))
+        out.append(UInt8(1))
+        _append_be16(out, 255)
+        _append_be32(out, 4096)
+        _append_be32(out, audio_sample_rate * 16)
+        _append_be32(out, audio_sample_rate)
         _end_box(out, alac_cfg)
         _end_box(out, alac_entry)
         _end_box(out, astsd)
@@ -3096,31 +3209,31 @@ def mux_mp4_avc1_frames(
             _append_be32(out, audio_sample_counts[i])
         _end_box(out, astts)
 
-        var astsc = _begin_full_box(out, "stsc", 0, 0)
-        _append_be32(out, 1)
-        _append_be32(out, 1)
-        _append_be32(out, len(audio_packets))
-        _append_be32(out, 1)
-        _end_box(out, astsc)
+        _append_stsc_runs(out, audio_chunk_counts)
 
         var astsz = _begin_full_box(out, "stsz", 0, 0)
         _append_be32(out, 0)
-        _append_be32(out, len(audio_packets))
-        for i in range(len(audio_packets)):
-            _append_be32(out, len(audio_packets[i]))
+        _append_be32(out, len(audio_packet_sizes))
+        for i in range(len(audio_packet_sizes)):
+            _append_be32(out, audio_packet_sizes[i])
         _end_box(out, astsz)
 
+        var n_achunks = len(audio_chunk_counts)
         if use_co64:
             var aco64 = _begin_full_box(out, "co64", 0, 0)
-            _append_be32(out, 1)
-            a_chunk_patch_pos = len(out)
-            _append_be64(out, 0)
+            _append_be32(out, n_achunks)
+            a_table_off = len(out)
+            for ci in range(n_achunks):
+                var off_a = audio_chunk_offsets[ci] if ci < len(audio_chunk_offsets) else 0
+                _append_be64(out, off_a)
             _end_box(out, aco64)
         else:
             var astco = _begin_full_box(out, "stco", 0, 0)
-            _append_be32(out, 1)
-            a_chunk_patch_pos = len(out)
-            _append_be32(out, 0)
+            _append_be32(out, n_achunks)
+            a_table_off = len(out)
+            for ci in range(n_achunks):
+                var off_a = audio_chunk_offsets[ci] if ci < len(audio_chunk_offsets) else 0
+                _append_be32(out, off_a)
             _end_box(out, astco)
 
         _end_box(out, astbl)
@@ -3129,26 +3242,152 @@ def mux_mp4_avc1_frames(
         _end_box(out, atrak)
 
     _end_box(out, moov)
+    return (out^, v_table_off, a_table_off)
 
-    # 3. `mdat` containing video chunk followed by optional audio chunk
-    var mdat = _begin_box(out, "mdat")
-    var v_data_off = len(out)
-    if use_co64:
-        _patch_be64(out, v_chunk_patch_pos, v_data_off)
-    else:
-        _patch_be32(out, v_chunk_patch_pos, v_data_off)
+
+def mux_mp4_avc1_frames(
+    frames_argb: List[List[UInt8]],
+    sync_samples: List[Int],
+    sps: List[UInt8],
+    pps: List[UInt8],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    audio_pcm_i16: List[Int16] = List[Int16](),
+    audio_sample_rate: Int = 44100,
+    use_co64: Bool = False,
+    interleave_chunk_frames: Int = 0,
+) -> List[UInt8]:
+    """Mux pre-encoded H.264/AVC AVCC samples into an ISO BMFF `.mp4` with `avc1`/`avcC`,
+    `colr` BT.709, `stss`, optional `co64`, optional `soun` ALAC audio track, and optional
+    multi-chunk interleaved audio/video framing when `interleave_chunk_frames > 0`."""
+    var empty = List[UInt8]()
+    var w = width & (~1)
+    var h = height & (~1)
+    var n_frames = len(frames_argb)
+    if n_frames == 0 or w < 2 or h < 2 or len(sps) == 0 or len(pps) == 0:
+        return empty^
+
+    # Prepare optional ALAC audio packets (1024 samples per packet)
+    var has_audio = len(audio_pcm_i16) > 0 and audio_sample_rate > 0
+    var audio_packets = List[List[UInt8]]()
+    var audio_sample_counts = List[Int]()
+    var audio_packet_sizes = List[Int]()
+    if has_audio:
+        var pkt_sz = 1024
+        var off = 0
+        while off < len(audio_pcm_i16):
+            var cnt = min(pkt_sz, len(audio_pcm_i16) - off)
+            var pkt = _encode_alac_uncompressed_frame(audio_pcm_i16, off, cnt)
+            audio_packet_sizes.append(len(pkt))
+            audio_packets.append(pkt^)
+            audio_sample_counts.append(cnt)
+            off += cnt
+
+    var video_sample_sizes = List[Int](capacity=n_frames)
     for fi in range(n_frames):
-        for j in range(len(frames_argb[fi])):
-            out.append(frames_argb[fi][j])
-    if has_audio and a_chunk_patch_pos >= 0:
-        var a_data_off = len(out)
+        video_sample_sizes.append(len(frames_argb[fi]))
+
+    # Partition video and audio into 1 chunk (classic) or interleaved chunks of `interleave_chunk_frames`
+    var v_chunk_counts = List[Int]()
+    var a_chunk_counts = List[Int]()
+    var a_chunk_for_v = List[Int]()  # number of audio packets emitted after each video chunk
+    var do_interleave = interleave_chunk_frames > 0 and n_frames > interleave_chunk_frames
+    if do_interleave:
+        var step = max(1, interleave_chunk_frames)
+        var fi = 0
+        while fi < n_frames:
+            var cnt = min(step, n_frames - fi)
+            v_chunk_counts.append(cnt)
+            fi += cnt
+        var n_vchunks = len(v_chunk_counts)
+        if has_audio:
+            var n_apkt = len(audio_packets)
+            for ci in range(n_vchunks):
+                var a0 = (ci * n_apkt) // n_vchunks
+                var a1 = ((ci + 1) * n_apkt) // n_vchunks
+                var ac = a1 - a0
+                a_chunk_for_v.append(ac)
+                if ac > 0:
+                    a_chunk_counts.append(ac)
+    else:
+        v_chunk_counts.append(n_frames)
+        if has_audio:
+            a_chunk_counts.append(len(audio_packets))
+            a_chunk_for_v.append(len(audio_packets))
+
+    var out = List[UInt8]()
+
+    # 1. `ftyp` with `avc1` compatible brand
+    var ftyp = _begin_box(out, "ftyp")
+    _append_tag(out, "isom")
+    _append_be32(out, 0x00000200)
+    _append_tag(out, "isom")
+    _append_tag(out, "iso2")
+    _append_tag(out, "avc1")
+    _append_tag(out, "mp41")
+    _end_box(out, ftyp)
+
+    # 2. `moov` with placeholder chunk offsets
+    var moov_base = len(out)
+    var zero_v_offs = List[Int](length=len(v_chunk_counts), fill=0)
+    var zero_a_offs = List[Int](length=len(a_chunk_counts), fill=0)
+    var moov_res = _build_avc1_moov_box(
+        w,
+        h,
+        fps,
+        sps,
+        pps,
+        video_sample_sizes,
+        sync_samples,
+        v_chunk_counts,
+        zero_v_offs,
+        has_audio,
+        audio_sample_rate,
+        audio_sample_counts,
+        audio_packet_sizes,
+        a_chunk_counts,
+        zero_a_offs,
+        use_co64,
+    )
+    ref moov_bytes = moov_res[0]
+    var v_table_pos = moov_base + moov_res[1]
+    var a_table_pos = (moov_base + moov_res[2]) if moov_res[2] >= 0 else -1
+    for i in range(len(moov_bytes)):
+        out.append(moov_bytes[i])
+
+    # 3. `mdat` containing interleaved `[video_chunk_i, audio_chunk_i]` (or single `[video, audio]`)
+    var mdat = _begin_box(out, "mdat")
+    var entry_stride = 8 if use_co64 else 4
+    var v_cursor = 0
+    var a_cursor = 0
+    var a_chunk_idx = 0
+    for ci in range(len(v_chunk_counts)):
+        var v_off = len(out)
         if use_co64:
-            _patch_be64(out, a_chunk_patch_pos, a_data_off)
+            _patch_be64(out, v_table_pos + ci * entry_stride, v_off)
         else:
-            _patch_be32(out, a_chunk_patch_pos, a_data_off)
-        for pi in range(len(audio_packets)):
-            for j in range(len(audio_packets[pi])):
-                out.append(audio_packets[pi][j])
+            _patch_be32(out, v_table_pos + ci * entry_stride, v_off)
+        var vc = v_chunk_counts[ci]
+        for _ in range(vc):
+            ref frame_bytes = frames_argb[v_cursor]
+            for j in range(len(frame_bytes)):
+                out.append(frame_bytes[j])
+            v_cursor += 1
+        if has_audio and a_table_pos >= 0 and ci < len(a_chunk_for_v):
+            var ac = a_chunk_for_v[ci]
+            if ac > 0:
+                var a_off = len(out)
+                if use_co64:
+                    _patch_be64(out, a_table_pos + a_chunk_idx * entry_stride, a_off)
+                else:
+                    _patch_be32(out, a_table_pos + a_chunk_idx * entry_stride, a_off)
+                for _ in range(ac):
+                    ref pkt = audio_packets[a_cursor]
+                    for j in range(len(pkt)):
+                        out.append(pkt[j])
+                    a_cursor += 1
+                a_chunk_idx += 1
     _end_box(out, mdat)
     return out^
 
@@ -3163,6 +3402,7 @@ def encode_mp4_avc1_bytes(
     audio_sample_rate: Int = 44100,
     use_co64: Bool = False,
     qp: Int = 26,
+    interleave_chunk_frames: Int = 0,
 ) -> List[UInt8]:
     """Encode ARGB frames into a compressed Constrained-Baseline H.264/AVC (`avc1`/`avcC`, CAVLC 4x4 DCT) BT.709 A/V `.mp4`."""
     var n = len(frames)
@@ -3198,7 +3438,19 @@ def encode_mp4_avc1_bytes(
             prev_cb = enc[2].copy()
             prev_cr = enc[3].copy()
 
-    return mux_mp4_avc1_frames(samples, syncs, sps, pps, width, height, fps, audio_pcm_i16, audio_sample_rate, use_co64)
+    return mux_mp4_avc1_frames(
+        samples,
+        syncs,
+        sps,
+        pps,
+        width,
+        height,
+        fps,
+        audio_pcm_i16,
+        audio_sample_rate,
+        use_co64,
+        interleave_chunk_frames,
+    )
 
 
 def write_mp4_avc1_video(
@@ -3215,3 +3467,339 @@ def write_mp4_avc1_video(
     """Encode and durably write a compressed browser-universal H.264/AVC (`avc1`, CAVLC 4x4 DCT) A/V `.mp4`."""
     var buf = encode_mp4_avc1_bytes(frames, width, height, fps, 30, audio_pcm_i16, audio_sample_rate, use_co64, qp)
     return write_mp4_bytes_durable(path, buf)
+
+
+# ---------------------------------------------------------------------------
+# Streaming Chunked `mdat` + Interleaved Audio/Video MP4 Writer (v7 #70)
+# ---------------------------------------------------------------------------
+
+
+struct Mp4StreamWriter(Movable):
+    """Constant-RAM streaming H.264/AVC (`avc1`) + ALAC (`soun`) ISO BMFF `.mp4` writer.
+
+    Layout on disk: `ftyp` -> 64-bit extended `mdat` (flushed chunk-by-chunk as interleaved
+    `[video_chunk, audio_chunk]` pairs via POSIX `write`) -> `moov` (with multi-chunk `stsc`
+    and 64-bit `co64` chunk offsets). On `finish()`, the 64-bit `mdat` `largesize` header is
+    back-patched via `pwrite()`, `moov` is appended, and the file is `fsync`ed and closed.
+    """
+
+    var path: String
+    var fd: Int
+    var width: Int
+    var height: Int
+    var fps: Int
+    var gop: Int
+    var qp: Int
+    var audio_sample_rate: Int
+    var chunk_frames: Int
+
+    var sps: List[UInt8]
+    var pps: List[UInt8]
+    var prev_y: List[UInt8]
+    var prev_cb: List[UInt8]
+    var prev_cr: List[UInt8]
+    var frame_count: Int
+    var idr_count: Int
+
+    var mdat_header_offset: Int
+    var file_cursor: Int
+    var chunks_flushed: Int
+
+    # O(chunk_frames) staging buffers cleared on every `flush_chunk()`
+    var pending_video_bytes: List[UInt8]
+    var pending_video_count: Int
+    var pending_audio_bytes: List[UInt8]
+    var pending_audio_count: Int
+    var audio_tail_pcm: List[Int16]
+
+    # Compact per-sample / per-chunk metadata tables for final `moov`
+    var video_sample_sizes: List[Int]
+    var sync_samples: List[Int]
+    var video_chunk_counts: List[Int]
+    var video_chunk_offsets: List[Int]
+    var audio_sample_counts: List[Int]
+    var audio_packet_sizes: List[Int]
+    var audio_chunk_counts: List[Int]
+    var audio_chunk_offsets: List[Int]
+
+    def __init__(
+        out self,
+        path: String,
+        width: Int,
+        height: Int,
+        fps: Int = 30,
+        keyframe_interval: Int = 30,
+        audio_sample_rate: Int = 44100,
+        chunk_frames: Int = 15,
+        qp: Int = 26,
+    ):
+        self.path = path
+        self.fd = -1
+        self.width = width & (~1)
+        self.height = height & (~1)
+        self.fps = max(1, min(1000000, fps))
+        self.gop = max(1, min(255, keyframe_interval))
+        self.qp = qp
+        self.audio_sample_rate = audio_sample_rate
+        self.chunk_frames = max(1, chunk_frames)
+        self.sps = encode_h264_sps(self.width, self.height)
+        self.pps = encode_h264_pps()
+        self.prev_y = List[UInt8]()
+        self.prev_cb = List[UInt8]()
+        self.prev_cr = List[UInt8]()
+        self.frame_count = 0
+        self.idr_count = 0
+        self.mdat_header_offset = 0
+        self.file_cursor = 0
+        self.chunks_flushed = 0
+        self.pending_video_bytes = List[UInt8]()
+        self.pending_video_count = 0
+        self.pending_audio_bytes = List[UInt8]()
+        self.pending_audio_count = 0
+        self.audio_tail_pcm = List[Int16]()
+        self.video_sample_sizes = List[Int]()
+        self.sync_samples = List[Int]()
+        self.video_chunk_counts = List[Int]()
+        self.video_chunk_offsets = List[Int]()
+        self.audio_sample_counts = List[Int]()
+        self.audio_packet_sizes = List[Int]()
+        self.audio_chunk_counts = List[Int]()
+        self.audio_chunk_offsets = List[Int]()
+
+    def open(mut self) -> Bool:
+        """Opens the output `.mp4` and writes `ftyp` + 16-byte 64-bit extended `mdat` header."""
+        if self.path.byte_length() == 0 or self.width < 2 or self.height < 2:
+            return False
+        var par = parent_directory(self.path)
+        if par.byte_length() > 0 and par != "." and par != "/":
+            _ = make_dirs(par)
+        self.fd = open_write(self.path)
+        if self.fd < 0:
+            return False
+
+        var hdr = List[UInt8](capacity=64)
+        var ftyp = _begin_box(hdr, "ftyp")
+        _append_tag(hdr, "isom")
+        _append_be32(hdr, 0x00000200)
+        _append_tag(hdr, "isom")
+        _append_tag(hdr, "iso2")
+        _append_tag(hdr, "avc1")
+        _append_tag(hdr, "mp41")
+        _end_box(hdr, ftyp)
+
+        self.mdat_header_offset = len(hdr)
+        # 64-bit extended `mdat` box: size=1, tag='mdat', largesize=0 (patched on finish)
+        _append_be32(hdr, 1)
+        _append_tag(hdr, "mdat")
+        _append_be64(hdr, 16)
+
+        if not _write_fd_all(self.fd, hdr):
+            close_fd(self.fd)
+            self.fd = -1
+            return False
+        self.file_cursor = len(hdr)
+        return True
+
+    def push_audio_pcm(mut self, pcm_i16: List[Int16]) -> Bool:
+        """Buffers mono 16-bit PCM and encodes complete 1024-sample ALAC packets into the current chunk."""
+        if self.fd < 0 or self.audio_sample_rate <= 0:
+            return False
+        for i in range(len(pcm_i16)):
+            self.audio_tail_pcm.append(pcm_i16[i])
+        var off = 0
+        var total = len(self.audio_tail_pcm)
+        while total - off >= 1024:
+            var pkt = _encode_alac_uncompressed_frame(self.audio_tail_pcm, off, 1024)
+            self.audio_sample_counts.append(1024)
+            self.audio_packet_sizes.append(len(pkt))
+            for j in range(len(pkt)):
+                self.pending_audio_bytes.append(pkt[j])
+            self.pending_audio_count += 1
+            off += 1024
+        if off > 0:
+            var rem = List[Int16](capacity=total - off)
+            for i in range(off, total):
+                rem.append(self.audio_tail_pcm[i])
+            self.audio_tail_pcm = rem^
+        return True
+
+    def push_encoded_video_sample(mut self, sample: List[UInt8], is_idr: Bool) -> Bool:
+        """Appends a pre-encoded H.264 AVCC sample and auto-flushes when `chunk_frames` is reached."""
+        if self.fd < 0 or len(sample) == 0:
+            return False
+        self.frame_count += 1
+        if is_idr:
+            self.sync_samples.append(self.frame_count)
+        self.video_sample_sizes.append(len(sample))
+        for i in range(len(sample)):
+            self.pending_video_bytes.append(sample[i])
+        self.pending_video_count += 1
+        if self.pending_video_count >= self.chunk_frames:
+            return self.flush_chunk(False)
+        return True
+
+    def push_video_frame(mut self, argb: List[UInt32]) -> Bool:
+        """Encodes one ARGB frame (IDR on GOP boundaries, CAVLC P-frame otherwise) and flushes chunks."""
+        if self.fd < 0 or len(argb) < self.width * self.height:
+            return False
+        var fi = self.frame_count
+        var yuv = _argb_to_bt709_yuv420(argb, self.width, self.height)
+        var is_idr = (fi == 0) or ((fi % self.gop) == 0)
+        var sample: List[UInt8]
+        if is_idr:
+            var enc = _encode_h264_idr_frame_recon(
+                yuv[0], yuv[1], yuv[2], self.width, self.height, self.idr_count, self.qp
+            )
+            sample = enc[0].copy()
+            self.prev_y = enc[1].copy()
+            self.prev_cb = enc[2].copy()
+            self.prev_cr = enc[3].copy()
+            self.idr_count += 1
+        else:
+            var enc = _encode_h264_p_frame_recon(
+                yuv[0], yuv[1], yuv[2],
+                self.prev_y, self.prev_cb, self.prev_cr,
+                self.width, self.height, fi % self.gop, 96, self.qp,
+            )
+            sample = enc[0].copy()
+            self.prev_y = enc[1].copy()
+            self.prev_cb = enc[2].copy()
+            self.prev_cr = enc[3].copy()
+        return self.push_encoded_video_sample(sample, is_idr)
+
+    def flush_chunk(mut self, drain_audio_tail: Bool = False) -> Bool:
+        """Flushes buffered video and audio chunks interleaved (`[video_chunk, audio_chunk]`) to disk."""
+        if self.fd < 0:
+            return False
+        if drain_audio_tail and len(self.audio_tail_pcm) > 0:
+            var rem_cnt = len(self.audio_tail_pcm)
+            var pkt = _encode_alac_uncompressed_frame(self.audio_tail_pcm, 0, rem_cnt)
+            self.audio_sample_counts.append(rem_cnt)
+            self.audio_packet_sizes.append(len(pkt))
+            for j in range(len(pkt)):
+                self.pending_audio_bytes.append(pkt[j])
+            self.pending_audio_count += 1
+            self.audio_tail_pcm.clear()
+
+        var did_flush = False
+        if self.pending_video_count > 0:
+            self.video_chunk_offsets.append(self.file_cursor)
+            self.video_chunk_counts.append(self.pending_video_count)
+            if not _write_fd_all(self.fd, self.pending_video_bytes):
+                return False
+            self.file_cursor += len(self.pending_video_bytes)
+            self.pending_video_bytes.clear()
+            self.pending_video_count = 0
+            did_flush = True
+
+        if self.pending_audio_count > 0:
+            self.audio_chunk_offsets.append(self.file_cursor)
+            self.audio_chunk_counts.append(self.pending_audio_count)
+            if not _write_fd_all(self.fd, self.pending_audio_bytes):
+                return False
+            self.file_cursor += len(self.pending_audio_bytes)
+            self.pending_audio_bytes.clear()
+            self.pending_audio_count = 0
+            did_flush = True
+
+        if did_flush:
+            self.chunks_flushed += 1
+        return True
+
+    def abort(mut self):
+        if self.fd >= 0:
+            close_fd(self.fd)
+            self.fd = -1
+
+    def finish(mut self) -> Tuple[Bool, Int]:
+        """Flushes remaining data, patches 64-bit `mdat` size, appends `moov` with `co64`, and fsyncs."""
+        if self.fd < 0:
+            return (False, 0)
+        if not self.flush_chunk(True):
+            self.abort()
+            return (False, 0)
+        if self.frame_count == 0:
+            self.abort()
+            return (False, 0)
+
+        # Back-patch 64-bit `mdat` largesize (`file_cursor - mdat_header_offset`)
+        var mdat_total_size = self.file_cursor - self.mdat_header_offset
+        var size_patch = List[UInt8](capacity=8)
+        _append_be64(size_patch, mdat_total_size)
+        if not _pwrite_fd_all(self.fd, size_patch, self.mdat_header_offset + 8):
+            self.abort()
+            return (False, 0)
+
+        var has_audio = len(self.audio_packet_sizes) > 0 and self.audio_sample_rate > 0
+        var moov_res = _build_avc1_moov_box(
+            self.width,
+            self.height,
+            self.fps,
+            self.sps,
+            self.pps,
+            self.video_sample_sizes,
+            self.sync_samples,
+            self.video_chunk_counts,
+            self.video_chunk_offsets,
+            has_audio,
+            self.audio_sample_rate,
+            self.audio_sample_counts,
+            self.audio_packet_sizes,
+            self.audio_chunk_counts,
+            self.audio_chunk_offsets,
+            True,  # Always use 64-bit `co64` for streaming >4GB-safe files
+        )
+        var moov_bytes = moov_res[0].copy()
+        if not _write_fd_all(self.fd, moov_bytes):
+            self.abort()
+            return (False, 0)
+        self.file_cursor += len(moov_bytes)
+
+        _ = external_call["fsync", Int32](Int32(self.fd))
+        close_fd(self.fd)
+        self.fd = -1
+        var par = parent_directory(self.path)
+        if par.byte_length() > 0:
+            _ = fsync_path(par, True)
+        return (True, self.file_cursor)
+
+
+def write_mp4_avc1_streaming(
+    path: String,
+    frames: List[List[UInt32]],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    audio_pcm_i16: List[Int16] = List[Int16](),
+    audio_sample_rate: Int = 44100,
+    chunk_frames: Int = 15,
+    keyframe_interval: Int = 30,
+    qp: Int = 26,
+) -> Tuple[Bool, Int]:
+    """Streams ARGB video frames and interleaved ALAC audio chunks directly to disk with O(chunk) RAM."""
+    var n = len(frames)
+    if n == 0 or width < 2 or height < 2:
+        return (False, 0)
+    var writer = Mp4StreamWriter(
+        path, width, height, fps, keyframe_interval, audio_sample_rate, chunk_frames, qp
+    )
+    if not writer.open():
+        return (False, 0)
+    var total_audio = len(audio_pcm_i16)
+    var audio_cursor = 0
+    for fi in range(n):
+        # Push matching audio slice for this frame BEFORE video auto-flush so chunks interleave tightly
+        if total_audio > 0:
+            var target_a = ((fi + 1) * total_audio) // n
+            if target_a > audio_cursor:
+                var slice_a = List[Int16](capacity=target_a - audio_cursor)
+                for ai in range(audio_cursor, target_a):
+                    slice_a.append(audio_pcm_i16[ai])
+                if not writer.push_audio_pcm(slice_a):
+                    writer.abort()
+                    return (False, 0)
+                audio_cursor = target_a
+        if not writer.push_video_frame(frames[fi]):
+            writer.abort()
+            return (False, 0)
+    return writer.finish()

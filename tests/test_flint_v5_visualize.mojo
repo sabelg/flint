@@ -7,9 +7,13 @@ Verifies all 5 capabilities adapted from Aaryan1524/Visualize (MIT License):
      `flint_pipeline`) plus negative tests rejecting Color Lock violations and dangling focus IDs
   4. Zero-dependency standalone offline HTML5 exporter (`explainer_html`) for both Engine A & Engine C
 """
+from std.collections import List
 from std.testing import assert_equal, assert_false, assert_true
 
+from flint.assets.glb_writer import write_native_glb
+from flint.assets.model import NativeMesh, NativeModel
 from flint.core.math import Vec3
+from flint.procedural.brep import BRepSolid, brep_box, brep_cylinder, brep_to_mesh
 from flint.procedural.cad_kit import (
     cad_base_mount,
     cad_blade_ring,
@@ -26,11 +30,13 @@ from flint.procedural.cad_kit import (
     cad_spur_gear,
     cad_token_rgb,
 )
-from flint.platform.os import remove_file
+from flint.platform.os import read_bytes, remove_file
 from flint.studio.exploded_view import (
+    brep_to_exploded_assembly,
     build_electric_motor_assembly,
     exploded_assembly_to_deck,
     export_exploded_view_html,
+    scene_or_glb_to_explainer_deck,
 )
 from flint.studio.explainer import (
     EXPLAINER_ENGINE_CAD_3D,
@@ -45,7 +51,13 @@ from flint.studio.explainer import (
 )
 from flint.studio.explainer_html import export_explainer_html
 from flint.studio.explainer_qa import run_explainer_qa
-from flint.studio.interaction_export import export_assembly_explainer, export_explainer_bundle
+from flint.studio.interaction_export import (
+    export_assembly_explainer,
+    export_brep_explainer,
+    export_explainer_bundle,
+    export_glb_explainer,
+    export_scene_explainer,
+)
 
 
 def test_cad_kit_primitives_color_lock_and_hard_edges() raises:
@@ -203,6 +215,69 @@ def test_sim_expr_ast_live_kinematics_and_3d_exploded_view() raises:
     _ = remove_file(out_html2)
 
 
+def test_v7_scene_glb_brep_importer_callouts_and_multiaxis_cut() raises:
+    # 1. Exact CAD B-Rep solids -> brep_to_exploded_assembly() with centroid-derived offsets
+    var solids = List[BRepSolid]()
+    solids.append(brep_box(Float32(2.4), Float32(1.4), Float32(1.4), Vec3(0.0, 0.0, 0.0), "Outer_Housing"))
+    solids.append(brep_cylinder(Float32(0.45), Float32(1.8), 16, Vec3(0.0, 0.0, 0.0), "Core_Rotor"))
+    solids.append(brep_box(Float32(0.4), Float32(1.1), Float32(1.1), Vec3(1.5, 0.0, 0.0), "End_Cap_Front"))
+    solids.append(brep_box(Float32(0.4), Float32(1.1), Float32(1.1), Vec3(-1.5, 0.0, 0.0), "End_Cap_Rear"))
+
+    var brep_asm = brep_to_exploded_assembly("BRep Actuator", solids)
+    assert_equal(len(brep_asm.parts), 4)
+    var has_nonzero_explode = False
+    for i in range(len(brep_asm.parts)):
+        var o = brep_asm.parts[i].explode_offset
+        if o.x * o.x + o.y * o.y + o.z * o.z > Float32(0.01):
+            has_nonzero_explode = True
+    assert_true(has_nonzero_explode, "brep_to_exploded_assembly must compute non-zero explode vectors")
+
+    var out_brep_html = "build/test_v7_brep_explainer.html"
+    var brep_bytes = export_brep_explainer(out_brep_html, "BRep Actuator", solids)
+    assert_true(brep_bytes > 10000, "export_brep_explainer must emit full HTML5 WebGL2 explainer")
+    var brep_html = String(unsafe_from_utf8=read_bytes(out_brep_html))
+    assert_true(brep_html.find("#version 300 es") >= 0)
+    assert_true(brep_html.find("callout-cv") >= 0, "must include Canvas2D leader-line callout overlay")
+    assert_true(brep_html.find("solveNonOverlappingCallouts") >= 0)
+    assert_true(brep_html.find("ctl-cut-axis") >= 0, "must include X/Y/Z multi-axis section plane selector")
+    assert_true(brep_html.find("<svg") < 0, "3D explainer HTML must remain SVG-free")
+    _ = remove_file(out_brep_html)
+
+    # 2. Arbitrary multi-mesh Studio scene -> scene_or_glb_to_explainer_deck(meshes)
+    var scene_meshes = List[NativeMesh]()
+    var scene_names = List[String]()
+    for i in range(len(solids)):
+        scene_meshes.append(brep_to_mesh(solids[i]))
+        scene_names.append(solids[i].name)
+    var scene_deck = scene_or_glb_to_explainer_deck("Studio Actuator Scene", scene_meshes, scene_names, axial_mode=True)
+    assert_equal(len(scene_deck.parts), 4)
+    assert_true(len(scene_deck.steps) >= 2)
+    var out_scene_html = "build/test_v7_scene_explainer.html"
+    var scene_bytes = export_scene_explainer(out_scene_html, "Studio Actuator Scene", scene_meshes, scene_names)
+    assert_true(scene_bytes > 10000)
+    _ = remove_file(out_scene_html)
+
+    # 3. Real GLB file round-trip -> write_native_glb -> scene_or_glb_to_explainer_deck(glb_path) -> export_glb_explainer
+    var model = NativeModel()
+    for i in range(len(scene_meshes)):
+        var m = scene_meshes[i].copy()
+        m.name = scene_names[i]
+        model.meshes.append(m^)
+    var tmp_glb = "build/test_v7_actuator.glb"
+    assert_true(write_native_glb(tmp_glb, model), "write_native_glb must succeed")
+    var glb_deck = scene_or_glb_to_explainer_deck(tmp_glb, "Imported GLB Actuator")
+    assert_equal(len(glb_deck.parts), 4)
+    var out_glb_html = "build/test_v7_glb_explainer.html"
+    var glb_bytes = export_glb_explainer(out_glb_html, tmp_glb, "Imported GLB Actuator")
+    assert_true(glb_bytes > 10000)
+    var glb_html = String(unsafe_from_utf8=read_bytes(out_glb_html))
+    assert_true(glb_html.find("Imported GLB Actuator") >= 0)
+    assert_true(glb_html.find("uExplodeOffset") >= 0)
+    assert_true(glb_html.find("renderCalloutOverlay") >= 0)
+    _ = remove_file(tmp_glb)
+    _ = remove_file(out_glb_html)
+
+
 def main() raises:
     test_cad_kit_primitives_color_lock_and_hard_edges()
     print("  [PASS] test_cad_kit_primitives_color_lock_and_hard_edges")
@@ -214,4 +289,6 @@ def main() raises:
     print("  [PASS] test_offline_html5_export_engine_a_and_c")
     test_sim_expr_ast_live_kinematics_and_3d_exploded_view()
     print("  [PASS] test_sim_expr_ast_live_kinematics_and_3d_exploded_view")
-    print("ALL 5 VISUALIZE CAD & EXPLAINER TESTS PASSED")
+    test_v7_scene_glb_brep_importer_callouts_and_multiaxis_cut()
+    print("  [PASS] test_v7_scene_glb_brep_importer_callouts_and_multiaxis_cut")
+    print("ALL 6 VISUALIZE CAD & EXPLAINER TESTS PASSED")
