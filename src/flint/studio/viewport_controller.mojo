@@ -43,10 +43,66 @@ struct StudioViewportController(Copyable, Movable):
         """Binds a Vulkan/UI texture slot to Quad-View pane `0..3` or PiP pane `4` for `add_image` compositing."""
         if pane_idx >= 0 and pane_idx < len(self.pane_tex_slots):
             self.pane_tex_slots[pane_idx] = tex_slot
+            if pane_idx == 0:
+                self.offscreen_viewport.color_slot = tex_slot
             if pane_idx < 4:
                 self.quad_view.panes[pane_idx].target.color_slot = tex_slot
             else:
                 self.quad_view.pip_pane.target.color_slot = tex_slot
+
+    def has_bound_pane_target(self, pane_idx: Int = 0) -> Bool:
+        """True when pane `pane_idx` has a bound panel-scoped `OffscreenViewportTarget` texture slot."""
+        if pane_idx >= 0 and pane_idx < len(self.pane_tex_slots):
+            return self.pane_tex_slots[pane_idx] >= 0
+        return False
+
+    def any_bound_pane_target(self) -> Bool:
+        """True when any viewport pane (single offscreen target, Quad-View pane, or PiP) is bound."""
+        if self.offscreen_viewport.color_slot >= 0:
+            return True
+        for i in range(len(self.pane_tex_slots)):
+            if self.pane_tex_slots[i] >= 0:
+                return True
+        return False
+
+    def pane_at_point(self, logical_x: Float32, logical_y: Float32) -> Int:
+        """Returns the active viewport pane index (`4`=PiP, `0..3`=Quad-View, `0`=Single) containing `(logical_x, logical_y)`."""
+        if self.quad_view.pip_enabled and self.quad_view.pip_pane.active:
+            if self.quad_view.pip_pane.rect.contains(logical_x, logical_y):
+                return 4
+        if self.quad_view.enabled:
+            for pi in range(4):
+                if self.quad_view.panes[pi].active and self.quad_view.panes[pi].rect.contains(logical_x, logical_y):
+                    return pi
+        return 0
+
+    def route_pane_pick(
+        self,
+        logical_x: Float32,
+        logical_y: Float32,
+        ui_scale: Float32,
+    ) -> Tuple[Int, Int, Int, Bool, Float32]:
+        """Routes a logical pointer coordinate into panel-local pixel coordinates `(pane_idx, px, py, is_ortho, ortho_half_height)`
+        using the target pane's `OffscreenViewportTarget` rect (no full-window `panel_centre_shoulder_offset` workaround)."""
+        var pi = self.pane_at_point(logical_x, logical_y)
+        var s = ui_scale if ui_scale > Float32(0.0) else Float32(1.0)
+        var rect: RectF
+        var is_ortho: Bool
+        var ortho_hh = self.quad_view.ortho_half_height
+        if pi == 4 and self.quad_view.pip_enabled and self.quad_view.pip_pane.active:
+            rect = self.quad_view.pip_pane.rect
+            is_ortho = self.quad_view.pip_pane.cam_ortho
+        elif self.quad_view.enabled and pi >= 0 and pi < 4:
+            rect = self.quad_view.panes[pi].rect
+            is_ortho = self.quad_view.panes[pi].cam_ortho
+        else:
+            rect = self.offscreen_viewport.panel_rect
+            is_ortho = self.quad_view.panes[0].cam_ortho if len(self.quad_view.panes) > 0 else False
+        var lx = logical_x - rect.x
+        var ly = logical_y - rect.y
+        var px = Int(lx * s)
+        var py = Int(ly * s)
+        return (pi, px, py, is_ortho, ortho_hh)
 
     def sync_offscreen_viewports(
         mut self,
@@ -88,7 +144,7 @@ struct StudioViewportController(Copyable, Movable):
         )
 
     def composite_bound_panes(self, mut dl: UiDrawList) -> Int:
-        """Composites any bound Quad-View/PiP offscreen color attachments into `UiDrawList` via `add_image`."""
+        """Composites any bound single-pane, Quad-View, or PiP offscreen color attachments into `UiDrawList` via `add_image`."""
         var drawn = 0
         if self.quad_view.enabled:
             for pi in range(4):
@@ -97,6 +153,14 @@ struct StudioViewportController(Copyable, Movable):
                 if pane.active and slot >= 0 and pane.rect.w > Float32(1.0) and pane.rect.h > Float32(1.0):
                     dl.add_image(slot, pane.rect.x, pane.rect.y, pane.rect.w, pane.rect.h)
                     drawn += 1
+        else:
+            var single_slot = self.offscreen_viewport.color_slot
+            if single_slot < 0 and len(self.pane_tex_slots) > 0:
+                single_slot = self.pane_tex_slots[0]
+            var sr = self.offscreen_viewport.panel_rect
+            if single_slot >= 0 and sr.w > Float32(1.0) and sr.h > Float32(1.0):
+                dl.add_image(single_slot, sr.x, sr.y, sr.w, sr.h)
+                drawn += 1
         if self.quad_view.pip_enabled and self.quad_view.pip_pane.active:
             var pip_slot = self.pane_tex_slots[4] if len(self.pane_tex_slots) > 4 else -1
             ref pip = self.quad_view.pip_pane

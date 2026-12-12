@@ -13,8 +13,10 @@ from std.testing import assert_equal, assert_false, assert_true
 from flint.assets.jpeg import decode_jpeg
 from flint.core.detmath import quiet_nan
 from flint.platform.os import file_mode, read_bytes, remove_file
+from flint.procedural.brep import brep_to_mesh, cad_preset_by_name
 from flint.studio.mp4_muxer import (
     Mp4StreamWriter,
+    encode_h264_pps,
     encode_mp4_avc1_bytes,
     encode_mp4_video,
     encode_mp4_video_argb,
@@ -22,6 +24,7 @@ from flint.studio.mp4_muxer import (
     inspect_mp4_bytes,
     write_mp4_avc1_streaming,
 )
+from flint.studio.render_reel import ReelConfig, render_product_reel
 from flint.studio.video_canvas import FrameCanvas, rasterize_frame_argb
 from flint.studio.video_render import (
     VideoRenderConfig,
@@ -242,7 +245,7 @@ def _slice_bytes(data: List[UInt8], offset: Int, size: Int) -> List[UInt8]:
 def test_mp4_render_and_iso_bmff_structure() raises:
     var out_path = "build/test_m2_struct.mp4"
     var cfg = VideoRenderConfig("flint_launch_reel", 320, 180, 24, 18, Float32(120.0))
-    var res = render_programmatic_video(cfg, mp4_out=out_path)
+    var res = render_programmatic_video(cfg, mp4_out=out_path, use_avc1=False)
     assert_true(res.ok, "render_programmatic_video must succeed for mp4")
     assert_equal(res.frames_rendered, 18)
     assert_true(res.wrote_mp4, "wrote_mp4 must be True")
@@ -352,7 +355,7 @@ def test_mp4_compression_ratio_vs_y4m_and_1080p_target() raises:
     var y4m_path = "build/test_m2_cmp.y4m"
     var mp4_path = "build/test_m2_cmp.mp4"
     var cfg = VideoRenderConfig("signal_lab_explainer", 320, 180, 24, 24, Float32(120.0))
-    var res = render_programmatic_video(cfg, y4m_out=y4m_path, mp4_out=mp4_path)
+    var res = render_programmatic_video(cfg, y4m_out=y4m_path, mp4_out=mp4_path, use_avc1=False)
     assert_true(res.ok and res.wrote_y4m and res.wrote_mp4)
 
     var y4m_data = read_bytes(y4m_path)
@@ -363,7 +366,7 @@ def test_mp4_compression_ratio_vs_y4m_and_1080p_target() raises:
     # Real multi-second 1080p render (120 frames @ 24fps = 5.0 seconds)
     var hd_path = "build/test_m2_1080p.mp4"
     var cfg_1080p = VideoRenderConfig("flint_launch_reel", 1920, 1080, 24, 120, Float32(120.0), hd_path, 80)
-    var hd_res = render_programmatic_video(cfg_1080p)
+    var hd_res = render_programmatic_video(cfg_1080p, use_avc1=False)
     assert_true(hd_res.ok and hd_res.wrote_mp4, "1080p multi-second render must succeed")
     assert_equal(hd_res.frames_rendered, 120)
 
@@ -451,9 +454,9 @@ def test_mp4_edge_cases_and_negative_inputs() raises:
 
     # 6. `render_programmatic_video` honors explicit `mp4_quality` even when `mp4_out` comes from `cfg`
     var cfg_q35 = VideoRenderConfig("flint_launch_reel", 160, 90, 24, 6, Float32(120.0), "build/test_m2_q35_cfg.mp4", 35)
-    var res_q35 = render_programmatic_video(cfg_q35)
+    var res_q35 = render_programmatic_video(cfg_q35, use_avc1=False)
     var cfg_q95_ov = VideoRenderConfig("flint_launch_reel", 160, 90, 24, 6, Float32(120.0), "build/test_m2_q95_ov.mp4", 35)
-    var res_q95_ov = render_programmatic_video(cfg_q95_ov, mp4_quality=95)
+    var res_q95_ov = render_programmatic_video(cfg_q95_ov, mp4_quality=95, use_avc1=False)
     assert_true(res_q35.ok and res_q95_ov.ok)
     assert_true(res_q95_ov.mp4_bytes > res_q35.mp4_bytes, "explicit mp4_quality=95 must override cfg.mp4_quality=35")
 
@@ -627,6 +630,7 @@ def test_r5_adversarial_bounds_and_y4m_mp4_errors() raises:
     var res_16 = render_programmatic_video(
         VideoRenderConfig("flint_launch_reel", 16, 16, 24, 2, Float32(120.0)),
         mp4_out=path_16,
+        use_avc1=False,
     )
     assert_true(res_16.ok and res_16.wrote_mp4, "16x16 render_programmatic_video must succeed")
     var info_16 = inspect_mp4_bytes(read_bytes(path_16))
@@ -654,7 +658,7 @@ def test_r5_adversarial_bounds_and_y4m_mp4_errors() raises:
         _ = remove_file(p_stream_mp4)
 
         var cfg_s = VideoRenderConfig("beat_kinetic_card", dim, dim, 24, 2, Float32(120.0))
-        var res_s = render_programmatic_video(cfg_s, y4m_out=p_y4m, svg_out=p_svg, mp4_out=p_mp4)
+        var res_s = render_programmatic_video(cfg_s, y4m_out=p_y4m, svg_out=p_svg, mp4_out=p_mp4, use_avc1=False)
         assert_true(res_s.ok and res_s.wrote_y4m and res_s.wrote_svg and res_s.wrote_mp4, tag + " multi-output render failed")
 
         var svg_s = String(unsafe_from_utf8=read_bytes(p_svg))
@@ -708,8 +712,8 @@ def test_r5_adversarial_bounds_and_y4m_mp4_errors() raises:
         for pi in range(dim * dim):
             assert_equal(mp4_dec.pixels[pi], ref_dec.pixels[pi])
 
-        # Check stream_mp4 path (`render_programmatic_video(..., mp4_out=...)` without y4m/gif)
-        var res_stream = render_programmatic_video(cfg_s, mp4_out=p_stream_mp4)
+        # Check stream_mp4 path (`render_programmatic_video(..., mp4_out=..., use_avc1=False)` without y4m/gif)
+        var res_stream = render_programmatic_video(cfg_s, mp4_out=p_stream_mp4, use_avc1=False)
         assert_true(res_stream.ok and res_stream.wrote_mp4)
         var stream_b = read_bytes(p_stream_mp4)
         var stream_info = inspect_mp4_bytes(stream_b)
@@ -728,10 +732,12 @@ def test_r5_adversarial_bounds_and_y4m_mp4_errors() raises:
     var res_cfg_q20 = render_programmatic_video(
         VideoRenderConfig("flint_launch_reel", 128, 72, 24, 4, Float32(120.0), "", 20),
         mp4_out="build/test_r5_adv_q20.mp4",
+        use_avc1=False,
     )
     var res_cfg_q95 = render_programmatic_video(
         VideoRenderConfig("flint_launch_reel", 128, 72, 24, 4, Float32(120.0), "", 95),
         mp4_out="build/test_r5_adv_q95.mp4",
+        use_avc1=False,
     )
     assert_true(res_cfg_q20.ok and res_cfg_q95.ok)
     assert_true(res_cfg_q95.mp4_bytes > res_cfg_q20.mp4_bytes)
@@ -881,6 +887,81 @@ def test_v7_streaming_mdat_and_interleaved_av_framing() raises:
     _ = remove_file(stream_path2)
 
 
+def test_v8_h264_inter_me_deblock_and_default_streaming() raises:
+    # 1. Verify PPS enables deblocking_filter_control_present_flag=1
+    var pps = encode_h264_pps()
+    assert_true(len(pps) >= 4 and Int(pps[0]) == 0x68, "valid H.264 PPS NALU")
+    # Bit-level check of PPS RBSP:
+    # ue(0)=1, ue(0)=1, u(1)=0, u(1)=0, ue(0)=1, ue(0)=1, ue(0)=1, u(1)=0, u(2)=00,
+    # se(0)=1, se(0)=1, se(0)=1, u(1)=deblocking_filter_control_present_flag(1)
+    # Bits (MSB first after NALU header byte 0x68):
+    # byte1: 1 1 0 0 1 1 1 0 = 0xCE
+    # byte2: 0 0 1 1 1 1 0 0 = 0x3C (bit 5 = deblocking=1, bit 6=0, bit 7=0)
+    assert_equal(Int(pps[1]), 0xCE)
+    assert_true((Int(pps[2]) & 0x04) != 0, "deblocking_filter_control_present_flag must be 1 in PPS")
+
+    # 2. Panning high-contrast checkerboard sequence: P_L0_16x16 diamond integer-pel ME should compress P-frames
+    #    much smaller than the IDR keyframe (pure Intra/P_Skip would fail on a translating checkerboard!)
+    var w = 128
+    var h = 96
+    var n_frames = 8
+    var pan_frames = List[List[UInt32]](capacity=n_frames)
+    for fi in range(n_frames):
+        var px = List[UInt32](length=w * h, fill=UInt32(0xFF000000))
+        var shift_x = fi * 4
+        var shift_y = fi * 2
+        for y in range(h):
+            for x in range(w):
+                var sx = (x + shift_x) & 31
+                var sy = (y + shift_y) & 31
+                var hi = ((sx < 16) != (sy < 16))
+                var r = 220 if hi else 36
+                var g = 160 if hi else 48
+                var b = 60 if hi else 190
+                px[y * w + x] = UInt32(0xFF000000 | (r << 16) | (g << 8) | b)
+        pan_frames.append(px^)
+
+    var pan_mp4 = encode_mp4_avc1_bytes(pan_frames, w, h, fps=24, keyframe_interval=30, qp=26)
+    var pan_info = inspect_mp4_bytes(pan_mp4)
+    assert_true(pan_info.valid and pan_info.codec_tag == "avc1" and pan_info.sample_count == n_frames)
+    var idr_sz = pan_info.sample_sizes[0]
+    var p_sum = 0
+    for fi in range(1, n_frames):
+        p_sum += pan_info.sample_sizes[fi]
+    var avg_p_sz = p_sum // (n_frames - 1)
+    assert_true(
+        avg_p_sz < idr_sz,
+        "P_L0_16x16 motion-compensated P-frames must be smaller than IDR on panning texture: avg_p="
+        + String(avg_p_sz)
+        + " vs idr="
+        + String(idr_sz),
+    )
+
+    # 3. Default `render_programmatic_video` now uses `use_avc1=True` + live `Mp4StreamWriter`
+    var def_path = "build/test_v8_default_avc1.mp4"
+    _ = remove_file(def_path)
+    var def_cfg = VideoRenderConfig("flint_launch_reel", 128, 72, 24, 10, Float32(120.0))
+    var def_res = render_programmatic_video(def_cfg, mp4_out=def_path)
+    assert_true(def_res.ok and def_res.wrote_mp4 and def_res.mp4_bytes > 0)
+    var def_info = inspect_mp4_bytes(read_bytes(def_path))
+    assert_true(def_info.valid, "default avc1 streaming MP4 must validate: " + def_info.error)
+    assert_equal(def_info.codec_tag, "avc1")
+    assert_true(def_info.has_co64 and def_info.has_audio_track and def_info.audio_codec_tag == "alac")
+    assert_equal(def_info.sample_count, 10)
+    _ = remove_file(def_path)
+
+    # 4. Streaming `render_product_reel` (no gif/y4m -> O(1) frame RAM Mp4StreamWriter)
+    var reel_path = "build/test_v8_reel_stream.mp4"
+    _ = remove_file(reel_path)
+    var mesh = brep_to_mesh(cad_preset_by_name("mounting_plate"))
+    var rcfg = ReelConfig("v8_reel", 96, 64, 12, 8)
+    var rres = render_product_reel(mesh, rcfg, mp4_out=reel_path)
+    assert_true(rres.ok and rres.wrote_mp4 and rres.mp4_bytes > 0 and rres.frames_rendered == 8)
+    var rinfo = inspect_mp4_bytes(read_bytes(reel_path))
+    assert_true(rinfo.valid and rinfo.codec_tag == "avc1" and rinfo.has_co64 and rinfo.sample_count == 8)
+    _ = remove_file(reel_path)
+
+
 def main() raises:
     test_mp4_render_and_iso_bmff_structure()
     print("[PASS] test_mp4_render_and_iso_bmff_structure")
@@ -896,4 +977,6 @@ def main() raises:
     print("[PASS] test_avc1_cavlc_compression_and_long_gop")
     test_v7_streaming_mdat_and_interleaved_av_framing()
     print("[PASS] test_v7_streaming_mdat_and_interleaved_av_framing")
-    print("ALL R5 MP4 VIDEO TESTS PASSED (7/7)")
+    test_v8_h264_inter_me_deblock_and_default_streaming()
+    print("[PASS] test_v8_h264_inter_me_deblock_and_default_streaming")
+    print("ALL R5 MP4 VIDEO TESTS PASSED (8/8)")

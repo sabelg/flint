@@ -34,6 +34,7 @@ from flint.platform.audio import NativeAudio, WavClip, load_wav
 from flint.platform.input import InputState
 from flint.platform.os import get_time, parent_directory
 from flint.render.simd_canvas import Camera3D, SimdCanvas
+from flint.studio.timeline_panel import TimelinePanelState
 
 comptime W = 960
 comptime H = 640
@@ -291,12 +292,27 @@ def _motion_clear_backend_close(mut win_res: WindowStateResource):
             win_res.win32_windows[0].close_requested = False
 
 
+def bind_motion_to_timeline(mut tl: TimelinePanelState, seq: MotionSequence, path: String = ""):
+    """Consolidation bridge: docks a standalone `MotionSequence` preset into `TimelinePanelState`."""
+    tl.bind_motion_sequence(seq, path)
+
+
+def commit_motion_from_timeline(tl: TimelinePanelState, mut seq: MotionSequence, save_json: Bool = False) -> Bool:
+    """Writes `TimelinePanelState` motion sub-lane edits back into `seq` and optionally persists `.json`."""
+    tl.sync_to_motion_sequence(seq)
+    if save_json:
+        return tl.save_motion_sequence_json()
+    return True
+
+
 def run_motion_editor[C: MotionCamera]() raises:
     var args = argv()
     if len(args) < 2:
         raise Error("studio --motion PRESET.json [--check | --shot FRAME.png PHASE | --game-shot FRAME.png PHASE]")
     var path = String(args[1])
     var seq = MotionSequence(path)
+    var timeline_bridge = TimelinePanelState("MotionEditor", Int(TRACK_FPS), Float32(4.0))
+    timeline_bridge.bind_motion_sequence(seq, path)
     var original = seq.copy()
     var tools = MotionTools()
     var model = load_native_glb(relative_to(path, seq.model_path))
@@ -577,7 +593,9 @@ def run_motion_editor[C: MotionCamera]() raises:
                     player.second = baseline.second
                     tools.original = False
                 else:
+                    timeline_bridge.bind_motion_sequence(seq, path)
                     seq.save(path)
+                timeline_bridge.bind_motion_sequence(seq, path)
                 history.mark_saved(seq)
                 quit.cancel()
                 status = "Saved motion preset"

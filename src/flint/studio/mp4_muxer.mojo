@@ -1552,7 +1552,7 @@ def encode_h264_pps() -> List[UInt8]:
     bw.write_se(0)   # pic_init_qp_minus26
     bw.write_se(0)   # pic_init_qs_minus26
     bw.write_se(0)   # chroma_qp_index_offset
-    bw.write_bit(0)  # deblocking_filter_control_present_flag
+    bw.write_bit(1)  # deblocking_filter_control_present_flag = 1 (in-loop deblocking enabled)
     bw.write_bit(0)  # constrained_intra_pred_flag
     bw.write_bit(0)  # redundant_pic_cnt_present_flag
     bw.finish_rbsp()
@@ -2670,7 +2670,7 @@ def _emit_intra16x16_cavlc_macroblock(
 def _encode_h264_sei_encoder_info(width: Int, height: Int, qp: Int) -> List[UInt8]:
     """Emits ISO/IEC 14496-10 SEI `user_data_unregistered` (NAL type 6, payloadType=5) encoder header."""
     var msg = (
-        "Flint H.264/AVC Constrained Baseline CAVLC 4x4-DCT/Hadamard Intra16x16+PSkip "
+        "Flint H.264/AVC Constrained Baseline CAVLC 4x4-DCT/Hadamard Intra16x16+P_L0_16x16+PSkip+Deblock "
         + String(width) + "x" + String(height) + " QP=" + String(qp) + " BT.709"
     )
     var mb = msg.as_bytes()
@@ -2695,6 +2695,791 @@ def _encode_h264_sei_encoder_info(width: Int, height: Int, qp: Int) -> List[UInt
     return bw.to_nalu(UInt8(0x06))
 
 
+def _h264_inter_cbp_to_codenum(cbp: Int) -> Int:
+    """ISO/IEC 14496-10 Table 9-4 `me(v)` mapping from Inter `coded_block_pattern` (0..47) to `codeNum`."""
+    var inter_cbp_table: Array[Int, 48] = [
+        0, 16, 1, 2, 4, 8, 32, 3,
+        5, 10, 12, 15, 47, 7, 11, 13,
+        14, 6, 9, 31, 35, 37, 42, 44,
+        33, 34, 36, 40, 39, 43, 45, 46,
+        17, 18, 20, 24, 19, 21, 26, 28,
+        23, 27, 29, 30, 22, 25, 38, 41,
+    ]
+    for code_num in range(48):
+        if inter_cbp_table[code_num] == cbp:
+            return code_num
+    return 0
+
+
+@always_inline
+def _h264_median3(a: Int, b: Int, c: Int) -> Int:
+    return max(min(a, b), min(max(a, b), c))
+
+
+def _h264_predict_mv_16x16(
+    mbx: Int,
+    mby: Int,
+    mb_w: Int,
+    mv_x: List[Int],
+    mv_y: List[Int],
+    ref_idx: List[Int],
+) -> Tuple[Int, Int]:
+    """ISO/IEC 14496-10 Section 8.4.1.3.1 median motion vector predictor `(mvp_x, mvp_y)` in quarter-pel units."""
+    var avail_a = mbx > 0
+    var avail_b = mby > 0
+    var avail_c = mby > 0 and (mbx + 1 < mb_w)
+    var avail_d = mbx > 0 and mby > 0
+
+    var idx_a = mby * mb_w + (mbx - 1) if avail_a else -1
+    var idx_b = (mby - 1) * mb_w + mbx if avail_b else -1
+    var idx_c = (mby - 1) * mb_w + (mbx + 1) if avail_c else ((mby - 1) * mb_w + (mbx - 1) if avail_d else -1)
+    var has_c = avail_c or avail_d
+
+    if (not avail_b) and (not has_c):
+        if avail_a and ref_idx[idx_a] == 0:
+            return (mv_x[idx_a], mv_y[idx_a])
+        return (0, 0)
+
+    var ra = ref_idx[idx_a] if avail_a else -1
+    var rb = ref_idx[idx_b] if avail_b else -1
+    var rc = ref_idx[idx_c] if has_c else -1
+    var ax = mv_x[idx_a] if ra == 0 else 0
+    var ay = mv_y[idx_a] if ra == 0 else 0
+    var bx = mv_x[idx_b] if rb == 0 else 0
+    var by = mv_y[idx_b] if rb == 0 else 0
+    var cx = mv_x[idx_c] if rc == 0 else 0
+    var cy = mv_y[idx_c] if rc == 0 else 0
+
+    var match_cnt = (1 if ra == 0 else 0) + (1 if rb == 0 else 0) + (1 if rc == 0 else 0)
+    if match_cnt == 1:
+        if ra == 0:
+            return (ax, ay)
+        if rb == 0:
+            return (bx, by)
+        return (cx, cy)
+    return (_h264_median3(ax, bx, cx), _h264_median3(ay, by, cy))
+
+
+def _h264_skip_mv_16x16(
+    mbx: Int,
+    mby: Int,
+    mb_w: Int,
+    mv_x: List[Int],
+    mv_y: List[Int],
+    ref_idx: List[Int],
+) -> Tuple[Int, Int]:
+    """ISO/IEC 14496-10 Section 8.4.1.1 `P_Skip` motion vector derivation (quarter-pel units)."""
+    if mbx <= 0 or mby <= 0:
+        return (0, 0)
+    var idx_a = mby * mb_w + (mbx - 1)
+    var idx_b = (mby - 1) * mb_w + mbx
+    if (ref_idx[idx_a] == 0 and mv_x[idx_a] == 0 and mv_y[idx_a] == 0) or (
+        ref_idx[idx_b] == 0 and mv_x[idx_b] == 0 and mv_y[idx_b] == 0
+    ):
+        return (0, 0)
+    return _h264_predict_mv_16x16(mbx, mby, mb_w, mv_x, mv_y, ref_idx)
+
+
+@always_inline
+def _h264_mv_cost_bits(dx: Int, dy: Int) -> Int:
+    """Approximate Exp-Golomb `se(v)` bit cost for `(mvd_x, mvd_y)`."""
+    var ax = dx if dx >= 0 else -dx
+    var ay = dy if dy >= 0 else -dy
+    var c = 2
+    var vx = ax * 2
+    while vx > 0:
+        c += 2
+        vx >>= 1
+    var vy = ay * 2
+    while vy > 0:
+        c += 2
+        vy >>= 1
+    return c
+
+
+def _h264_sad_16x16_ref(
+    y_plane: List[UInt8],
+    ref_y: List[UInt8],
+    pw: Int,
+    ph: Int,
+    x0: Int,
+    y0: Int,
+    dx: Int,
+    dy: Int,
+) -> Int:
+    """Computes 16x16 luma SAD against `ref_y` shifted by integer-pel `(dx, dy)` with edge clamping."""
+    var sad = 0
+    for r in range(16):
+        var sy = max(0, min(ph - 1, y0 + dy + r))
+        var cur_row = (y0 + r) * pw + x0
+        var ref_row = sy * pw
+        for c in range(16):
+            var sx = max(0, min(pw - 1, x0 + dx + c))
+            var d = Int(y_plane[cur_row + c]) - Int(ref_y[ref_row + sx])
+            sad += d if d >= 0 else -d
+    return sad
+
+
+def _h264_mc_luma_16x16(
+    ref_y: List[UInt8],
+    pw: Int,
+    ph: Int,
+    x0: Int,
+    y0: Int,
+    dx: Int,
+    dy: Int,
+) -> Array[Int, 256]:
+    """Integer-pel 16x16 luma motion compensation with ISO/IEC 14496-10 picture-boundary clamping."""
+    var pred = Array[Int, 256](fill=128)
+    for r in range(16):
+        var sy = max(0, min(ph - 1, y0 + dy + r))
+        var ref_row = sy * pw
+        for c in range(16):
+            var sx = max(0, min(pw - 1, x0 + dx + c))
+            pred[r * 16 + c] = Int(ref_y[ref_row + sx])
+    return pred^
+
+
+def _h264_mc_chroma_8x8(
+    ref_c: List[UInt8],
+    cw: Int,
+    ch: Int,
+    cx0: Int,
+    cy0: Int,
+    mvx_qpel: Int,
+    mvy_qpel: Int,
+) -> Array[Int, 64]:
+    """ISO/IEC 14496-10 Section 8.4.2.2.2 1/8-pel chroma bilinear interpolation for 4:2:0 8x8 block."""
+    var pred = Array[Int, 64](fill=128)
+    # In 4:2:0, quarter-pel luma MV equals 1/8-pel chroma MV directly
+    var ix = mvx_qpel >> 3
+    var iy = mvy_qpel >> 3
+    var fx = mvx_qpel & 7
+    var fy = mvy_qpel & 7
+    var w00 = (8 - fx) * (8 - fy)
+    var w10 = fx * (8 - fy)
+    var w01 = (8 - fx) * fy
+    var w11 = fx * fy
+    for r in range(8):
+        var y_a = max(0, min(ch - 1, cy0 + iy + r))
+        var y_b = max(0, min(ch - 1, cy0 + iy + r + 1))
+        for c in range(8):
+            var x_a = max(0, min(cw - 1, cx0 + ix + c))
+            var x_b = max(0, min(cw - 1, cx0 + ix + c + 1))
+            var p00 = Int(ref_c[y_a * cw + x_a])
+            var p10 = Int(ref_c[y_a * cw + x_b])
+            var p01 = Int(ref_c[y_b * cw + x_a])
+            var p11 = Int(ref_c[y_b * cw + x_b])
+            pred[r * 8 + c] = (w00 * p00 + w10 * p10 + w01 * p01 + w11 * p11 + 32) >> 6
+    return pred^
+
+
+def _h264_diamond_me_16x16(
+    y_plane: List[UInt8],
+    ref_y: List[UInt8],
+    pw: Int,
+    ph: Int,
+    x0: Int,
+    y0: Int,
+    mvp_x: Int,
+    mvp_y: Int,
+    qp_c: Int,
+    search_range: Int = 16,
+) -> Tuple[Int, Int, Int]:
+    """Diamond integer-pel motion estimation (LDSP + SDSP) returning `(best_dx, best_dy, best_sad)`."""
+    var lam = max(1, (qp_c - 10) // 2) if qp_c > 12 else 1
+    var sr = max(2, min(24, search_range))
+
+    var best_dx = 0
+    var best_dy = 0
+    var best_sad = _h264_sad_16x16_ref(y_plane, ref_y, pw, ph, x0, y0, 0, 0)
+    var best_cost = best_sad + lam * _h264_mv_cost_bits(-mvp_x, -mvp_y)
+
+    # Also test rounded MV predictor as starting candidate
+    var pdx = max(-sr, min(sr, (mvp_x + (2 if mvp_x >= 0 else -2)) // 4))
+    var pdy = max(-sr, min(sr, (mvp_y + (2 if mvp_y >= 0 else -2)) // 4))
+    if pdx != 0 or pdy != 0:
+        var psad = _h264_sad_16x16_ref(y_plane, ref_y, pw, ph, x0, y0, pdx, pdy)
+        var pcost = psad + lam * _h264_mv_cost_bits(pdx * 4 - mvp_x, pdy * 4 - mvp_y)
+        if pcost < best_cost:
+            best_dx = pdx
+            best_dy = pdy
+            best_sad = psad
+            best_cost = pcost
+
+    # Large Diamond Search Pattern (LDSP): 8 neighbors at Manhattan distance 2
+    var ldsp_dx: Array[Int, 8] = [-2, 2, 0, 0, -1, 1, -1, 1]
+    var ldsp_dy: Array[Int, 8] = [0, 0, -2, 2, -1, -1, 1, 1]
+    for _ in range(8):
+        var cx = best_dx
+        var cy = best_dy
+        var improved = False
+        for k in range(8):
+            var nx = cx + ldsp_dx[k]
+            var ny = cy + ldsp_dy[k]
+            if nx < -sr or nx > sr or ny < -sr or ny > sr:
+                continue
+            var s = _h264_sad_16x16_ref(y_plane, ref_y, pw, ph, x0, y0, nx, ny)
+            var cost = s + lam * _h264_mv_cost_bits(nx * 4 - mvp_x, ny * 4 - mvp_y)
+            if cost < best_cost:
+                best_dx = nx
+                best_dy = ny
+                best_sad = s
+                best_cost = cost
+                improved = True
+        if not improved:
+            break
+
+    # Small Diamond Search Pattern (SDSP): 4 neighbors at distance 1
+    var sdsp_dx: Array[Int, 4] = [-1, 1, 0, 0]
+    var sdsp_dy: Array[Int, 4] = [0, 0, -1, 1]
+    var scx = best_dx
+    var scy = best_dy
+    for k in range(4):
+        var nx = scx + sdsp_dx[k]
+        var ny = scy + sdsp_dy[k]
+        if nx < -sr or nx > sr or ny < -sr or ny > sr:
+            continue
+        var s = _h264_sad_16x16_ref(y_plane, ref_y, pw, ph, x0, y0, nx, ny)
+        var cost = s + lam * _h264_mv_cost_bits(nx * 4 - mvp_x, ny * 4 - mvp_y)
+        if cost < best_cost:
+            best_dx = nx
+            best_dy = ny
+            best_sad = s
+            best_cost = cost
+
+    return (best_dx, best_dy, best_sad)
+
+
+def _emit_p_l0_16x16_cavlc_macroblock(
+    mut bw: _H264BitWriter,
+    mbx: Int,
+    mby: Int,
+    mb_w: Int,
+    pw: Int,
+    ph: Int,
+    cw: Int,
+    ch: Int,
+    qp_c: Int,
+    mvx_qpel: Int,
+    mvy_qpel: Int,
+    mvp_x: Int,
+    mvp_y: Int,
+    y_plane: List[UInt8],
+    cb_plane: List[UInt8],
+    cr_plane: List[UInt8],
+    ref_y: List[UInt8],
+    ref_cb: List[UInt8],
+    ref_cr: List[UInt8],
+    mut recon_y: List[UInt8],
+    mut recon_cb: List[UInt8],
+    mut recon_cr: List[UInt8],
+    mut nnz_y: List[Int],
+    mut nnz_cb: List[Int],
+    mut nnz_cr: List[Int],
+):
+    """Emits a compliant `P_L0_16x16` (`mb_type=0`) macroblock with `mvd_l0` and 4x4 CAVLC inter residuals."""
+    var x0 = mbx * 16
+    var y0 = mby * 16
+    var cx0 = mbx * 8
+    var cy0 = mby * 8
+    var dx = mvx_qpel >> 2
+    var dy = mvy_qpel >> 2
+
+    var y_pred = _h264_mc_luma_16x16(ref_y, pw, ph, x0, y0, dx, dy)
+    var cb_pred = _h264_mc_chroma_8x8(ref_cb, cw, ch, cx0, cy0, mvx_qpel, mvy_qpel)
+    var cr_pred = _h264_mc_chroma_8x8(ref_cr, cw, ch, cx0, cy0, mvx_qpel, mvy_qpel)
+
+    var qp_per = qp_c // 6
+    var qp_rem = qp_c % 6
+    var qbits = 15 + qp_per
+    var f_inter = (1 << qbits) // 6  # ISO/IEC 14496-10 Inter deadzone rounding
+
+    var cqp = _h264_chroma_qp(qp_c)
+    var cqp_per = cqp // 6
+    var cqp_rem = cqp % 6
+    var cqbits = 15 + cqp_per
+    var cf_inter = (1 << cqbits) // 6
+    var cqbits_dc = cqbits + 1
+    var cf_dc = (1 << cqbits_dc) // 6
+
+    # 1. Forward 4x4 DCT & Inter quantization for all 16 luma 4x4 blocks (grouped into 4 8x8 CBP bits)
+    var luma_q = List[Array[Int, 16]](capacity=16)
+    var cbp_luma = 0
+    for bi in range(16):
+        var xy = _h264_luma_blk_xy(bi)
+        var sx = xy[0]
+        var sy = xy[1]
+        var res4 = Array[Int, 16](fill=0)
+        for r in range(4):
+            var py = y0 + sy * 4 + r
+            var px = x0 + sx * 4
+            for c in range(4):
+                res4[r * 4 + c] = Int(y_plane[py * pw + px + c]) - y_pred[(sy * 4 + r) * 16 + sx * 4 + c]
+        var dct = _h264_fdct4x4(res4)
+        var zz_q = Array[Int, 16](fill=0)
+        var blk_nz = False
+        for k in range(16):
+            var zi = _h264_zz_idx(k)
+            var mf = _h264_mf(qp_rem, _h264_pos_type(zi))
+            var lvl = _h264_quant_coeff(dct[zi], mf, qbits, f_inter)
+            zz_q[k] = lvl
+            if lvl != 0:
+                blk_nz = True
+        if blk_nz:
+            var i8x8 = bi >> 2
+            cbp_luma |= (1 << i8x8)
+        luma_q.append(zz_q^)
+
+    # 2. Forward 4x4 DCT + 2x2 DC Hadamard for chroma Cb & Cr
+    var cb_dc = Array[Int, 4](fill=0)
+    var cr_dc = Array[Int, 4](fill=0)
+    var cb_ac_q = List[Array[Int, 16]](capacity=4)
+    var cr_ac_q = List[Array[Int, 16]](capacity=4)
+    var has_chroma_ac = False
+    for ci in range(4):
+        var sx = ci & 1
+        var sy = ci >> 1
+        var rcb = Array[Int, 16](fill=0)
+        var rcr = Array[Int, 16](fill=0)
+        for r in range(4):
+            var py = cy0 + sy * 4 + r
+            var px = cx0 + sx * 4
+            for c in range(4):
+                rcb[r * 4 + c] = Int(cb_plane[py * cw + px + c]) - cb_pred[(sy * 4 + r) * 8 + sx * 4 + c]
+                rcr[r * 4 + c] = Int(cr_plane[py * cw + px + c]) - cr_pred[(sy * 4 + r) * 8 + sx * 4 + c]
+        var dcb = _h264_fdct4x4(rcb)
+        var dcr = _h264_fdct4x4(rcr)
+        cb_dc[ci] = dcb[0]
+        cr_dc[ci] = dcr[0]
+        var qcb = Array[Int, 16](fill=0)
+        var qcr = Array[Int, 16](fill=0)
+        for k in range(1, 16):
+            var zi = _h264_zz_idx(k)
+            var mf = _h264_mf(cqp_rem, _h264_pos_type(zi))
+            var lb = _h264_quant_coeff(dcb[zi], mf, cqbits, cf_inter)
+            var lr = _h264_quant_coeff(dcr[zi], mf, cqbits, cf_inter)
+            qcb[k - 1] = lb
+            qcr[k - 1] = lr
+            if lb != 0 or lr != 0:
+                has_chroma_ac = True
+        cb_ac_q.append(qcb^)
+        cr_ac_q.append(qcr^)
+
+    var cb_dc_had = _h264_hadamard2x2(cb_dc)
+    var cr_dc_had = _h264_hadamard2x2(cr_dc)
+    var cb_dc_q = Array[Int, 16](fill=0)
+    var cr_dc_q = Array[Int, 16](fill=0)
+    var cmf_dc = _h264_mf(cqp_rem, 0)
+    var has_chroma_dc = False
+    for k in range(4):
+        var lb = _h264_quant_coeff(cb_dc_had[k], cmf_dc, cqbits_dc, cf_dc)
+        var lr = _h264_quant_coeff(cr_dc_had[k], cmf_dc, cqbits_dc, cf_dc)
+        cb_dc_q[k] = lb
+        cr_dc_q[k] = lr
+        if lb != 0 or lr != 0:
+            has_chroma_dc = True
+
+    var cbp_chroma = 2 if has_chroma_ac else (1 if has_chroma_dc else 0)
+    var cbp = cbp_luma | (cbp_chroma << 4)
+
+    # 3. Emit P_L0_16x16 header + mvd_l0 + mapped Inter CBP + optional mb_qp_delta + CAVLC residuals
+    bw.write_ue(0)                      # mb_type = 0 (P_L0_16x16)
+    bw.write_se(mvx_qpel - mvp_x)       # mvd_l0[0][0][0]
+    bw.write_se(mvy_qpel - mvp_y)       # mvd_l0[0][0][1]
+    bw.write_ue(_h264_inter_cbp_to_codenum(cbp))
+
+    var y_grid_w = mb_w * 4
+    var c_grid_w = mb_w * 2
+    if cbp != 0:
+        bw.write_se(0)  # mb_qp_delta (only present when cbp != 0)
+        for bi in range(16):
+            var i8x8 = bi >> 2
+            var xy = _h264_luma_blk_xy(bi)
+            var gx = mbx * 4 + xy[0]
+            var gy = mby * 4 + xy[1]
+            if (cbp_luma & (1 << i8x8)) != 0:
+                var nc = _h264_nc_neighbor(nnz_y, y_grid_w, gx, gy)
+                nnz_y[gy * y_grid_w + gx] = _cavlc_encode_block(bw, luma_q[bi], 16, nc)
+            else:
+                nnz_y[gy * y_grid_w + gx] = 0
+        if cbp_chroma >= 1:
+            _ = _cavlc_encode_block(bw, cb_dc_q, 4, -1)
+            _ = _cavlc_encode_block(bw, cr_dc_q, 4, -1)
+        if cbp_chroma == 2:
+            for ci in range(4):
+                var gx = mbx * 2 + (ci & 1)
+                var gy = mby * 2 + (ci >> 1)
+                var nc = _h264_nc_neighbor(nnz_cb, c_grid_w, gx, gy)
+                nnz_cb[gy * c_grid_w + gx] = _cavlc_encode_block(bw, cb_ac_q[ci], 15, nc)
+            for ci in range(4):
+                var gx = mbx * 2 + (ci & 1)
+                var gy = mby * 2 + (ci >> 1)
+                var nc = _h264_nc_neighbor(nnz_cr, c_grid_w, gx, gy)
+                nnz_cr[gy * c_grid_w + gx] = _cavlc_encode_block(bw, cr_ac_q[ci], 15, nc)
+        else:
+            for sy in range(2):
+                for sx in range(2):
+                    nnz_cb[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+                    nnz_cr[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+    else:
+        for sy in range(4):
+            for sx in range(4):
+                nnz_y[(mby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 0
+        for sy in range(2):
+            for sx in range(2):
+                nnz_cb[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+                nnz_cr[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+
+    # 4. Closed-loop Inter inverse quant + inverse 4x4 DCT reconstruction
+    for bi in range(16):
+        var xy = _h264_luma_blk_xy(bi)
+        var sx = xy[0]
+        var sy = xy[1]
+        var i8x8 = bi >> 2
+        if (cbp_luma & (1 << i8x8)) != 0:
+            var deq = Array[Int, 16](fill=0)
+            for k in range(16):
+                var ql = luma_q[bi][k]
+                if ql != 0:
+                    var zi = _h264_zz_idx(k)
+                    deq[zi] = (ql * _h264_vscale(qp_rem, _h264_pos_type(zi))) << qp_per
+            var rec_res = _h264_idct4x4(deq)
+            for r in range(4):
+                var py = y0 + sy * 4 + r
+                var px = x0 + sx * 4
+                for c in range(4):
+                    recon_y[py * pw + px + c] = _clip_u8(y_pred[(sy * 4 + r) * 16 + sx * 4 + c] + rec_res[r * 4 + c])
+        else:
+            for r in range(4):
+                var py = y0 + sy * 4 + r
+                var px = x0 + sx * 4
+                for c in range(4):
+                    recon_y[py * pw + px + c] = UInt8(y_pred[(sy * 4 + r) * 16 + sx * 4 + c])
+
+    if cbp_chroma > 0:
+        var cb_dc_4 = Array[Int, 4](fill=0)
+        var cr_dc_4 = Array[Int, 4](fill=0)
+        for k in range(4):
+            cb_dc_4[k] = cb_dc_q[k]
+            cr_dc_4[k] = cr_dc_q[k]
+        var cb_dc_inv = _h264_hadamard2x2(cb_dc_4)
+        var cr_dc_inv = _h264_hadamard2x2(cr_dc_4)
+        var cv_dc_ls = _h264_vscale(cqp_rem, 0) * 16
+        for ci in range(4):
+            var sx = ci & 1
+            var sy = ci >> 1
+            var dcb = Array[Int, 16](fill=0)
+            var dcr = Array[Int, 16](fill=0)
+            dcb[0] = ((cb_dc_inv[ci] * cv_dc_ls) << cqp_per) >> 5
+            dcr[0] = ((cr_dc_inv[ci] * cv_dc_ls) << cqp_per) >> 5
+            if cbp_chroma == 2:
+                for k in range(1, 16):
+                    var zi = _h264_zz_idx(k)
+                    var vs = _h264_vscale(cqp_rem, _h264_pos_type(zi))
+                    if cb_ac_q[ci][k - 1] != 0:
+                        dcb[zi] = (cb_ac_q[ci][k - 1] * vs) << cqp_per
+                    if cr_ac_q[ci][k - 1] != 0:
+                        dcr[zi] = (cr_ac_q[ci][k - 1] * vs) << cqp_per
+            var rcb = _h264_idct4x4(dcb)
+            var rcr = _h264_idct4x4(dcr)
+            for r in range(4):
+                var py = cy0 + sy * 4 + r
+                var px = cx0 + sx * 4
+                for c in range(4):
+                    recon_cb[py * cw + px + c] = _clip_u8(cb_pred[(sy * 4 + r) * 8 + sx * 4 + c] + rcb[r * 4 + c])
+                    recon_cr[py * cw + px + c] = _clip_u8(cr_pred[(sy * 4 + r) * 8 + sx * 4 + c] + rcr[r * 4 + c])
+    else:
+        for r in range(8):
+            var py = cy0 + r
+            for c in range(8):
+                recon_cb[py * cw + cx0 + c] = UInt8(cb_pred[r * 8 + c])
+                recon_cr[py * cw + cx0 + c] = UInt8(cr_pred[r * 8 + c])
+
+
+def _h264_deblock_luma_edge(
+    mut plane: List[UInt8],
+    base: Int,
+    step: Int,
+    bS: Int,
+    alpha: Int,
+    beta: Int,
+    tc0: Int,
+):
+    """ISO/IEC 14496-10 Section 8.7.2.2/8.7.2.3/8.7.2.4 1D luma edge filter (`p3..p0 | q0..q3`)."""
+    var p0 = Int(plane[base - step])
+    var p1 = Int(plane[base - 2 * step])
+    var p2 = Int(plane[base - 3 * step])
+    var q0 = Int(plane[base])
+    var q1 = Int(plane[base + step])
+    var q2 = Int(plane[base + 2 * step])
+    var ad0 = p0 - q0 if p0 >= q0 else q0 - p0
+    var adp = p1 - p0 if p1 >= p0 else p0 - p1
+    var adq = q1 - q0 if q1 >= q0 else q0 - q1
+    if ad0 >= alpha or adp >= beta or adq >= beta:
+        return
+    var ap = (p2 - p0 if p2 >= p0 else p0 - p2) < beta
+    var aq = (q2 - q0 if q2 >= q0 else q0 - q2) < beta
+    if bS == 4:
+        var p3 = Int(plane[base - 4 * step])
+        var q3 = Int(plane[base + 3 * step])
+        var small_gap = ad0 < ((alpha >> 2) + 2)
+        if ap and small_gap:
+            plane[base - step] = _clip_u8((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3)
+            plane[base - 2 * step] = _clip_u8((p2 + p1 + p0 + q0 + 2) >> 2)
+            plane[base - 3 * step] = _clip_u8((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3)
+        else:
+            plane[base - step] = _clip_u8((2 * p1 + p0 + q1 + 2) >> 2)
+        if aq and small_gap:
+            plane[base] = _clip_u8((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3)
+            plane[base + step] = _clip_u8((p0 + q0 + q1 + q2 + 2) >> 2)
+            plane[base + 2 * step] = _clip_u8((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3)
+        else:
+            plane[base] = _clip_u8((2 * q1 + q0 + p1 + 2) >> 2)
+    else:
+        var tc = tc0 + (1 if ap else 0) + (1 if aq else 0)
+        var delta = (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3
+        if delta < -tc:
+            delta = -tc
+        elif delta > tc:
+            delta = tc
+        plane[base - step] = _clip_u8(p0 + delta)
+        plane[base] = _clip_u8(q0 - delta)
+        if ap:
+            var dp1 = (p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1
+            if dp1 < -tc0:
+                dp1 = -tc0
+            elif dp1 > tc0:
+                dp1 = tc0
+            plane[base - 2 * step] = _clip_u8(p1 + dp1)
+        if aq:
+            var dq1 = (q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1
+            if dq1 < -tc0:
+                dq1 = -tc0
+            elif dq1 > tc0:
+                dq1 = tc0
+            plane[base + step] = _clip_u8(q1 + dq1)
+
+
+def _h264_deblock_chroma_edge(
+    mut plane: List[UInt8],
+    base: Int,
+    step: Int,
+    bS: Int,
+    alpha: Int,
+    beta: Int,
+    tc0: Int,
+):
+    """ISO/IEC 14496-10 Section 8.7.2.2/8.7.2.3/8.7.2.4 1D chroma edge filter."""
+    var p0 = Int(plane[base - step])
+    var p1 = Int(plane[base - 2 * step])
+    var q0 = Int(plane[base])
+    var q1 = Int(plane[base + step])
+    var ad0 = p0 - q0 if p0 >= q0 else q0 - p0
+    var adp = p1 - p0 if p1 >= p0 else p0 - p1
+    var adq = q1 - q0 if q1 >= q0 else q0 - q1
+    if ad0 >= alpha or adp >= beta or adq >= beta:
+        return
+    if bS == 4:
+        plane[base - step] = _clip_u8((2 * p1 + p0 + q1 + 2) >> 2)
+        plane[base] = _clip_u8((2 * q1 + q0 + p1 + 2) >> 2)
+    else:
+        var tc = tc0 + 1
+        var delta = (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3
+        if delta < -tc:
+            delta = -tc
+        elif delta > tc:
+            delta = tc
+        plane[base - step] = _clip_u8(p0 + delta)
+        plane[base] = _clip_u8(q0 - delta)
+
+
+def _h264_deblock_frame(
+    mut recon_y: List[UInt8],
+    mut recon_cb: List[UInt8],
+    mut recon_cr: List[UInt8],
+    mb_w: Int,
+    mb_h: Int,
+    qp_c: Int,
+    is_intra_mb: List[Bool],
+    nnz_y: List[Int],
+    mv_x: List[Int],
+    mv_y: List[Int],
+):
+    """ISO/IEC 14496-10 Section 8.7 exact in-loop deblocking filter over reconstructed Y/Cb/Cr planes."""
+    var ALPHA_TBL: Array[Int, 52] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20, 22, 25, 28,
+        32, 36, 40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182,
+        203, 226, 255, 255,
+    ]
+    var BETA_TBL: Array[Int, 52] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8,
+        9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16,
+        17, 17, 18, 18,
+    ]
+    var TC0_BS1: Array[Int, 52] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8,
+        9, 10, 11, 13,
+    ]
+    var TC0_BS2: Array[Int, 52] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2,
+        2, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8, 10, 11,
+        12, 13, 15, 17,
+    ]
+    var TC0_BS3: Array[Int, 52] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3,
+        3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16,
+        18, 20, 23, 25,
+    ]
+
+    var idx_l = max(0, min(51, qp_c))
+    var idx_c = max(0, min(51, _h264_chroma_qp(qp_c)))
+    var alpha_l = ALPHA_TBL[idx_l]
+    var beta_l = BETA_TBL[idx_l]
+    var alpha_c = ALPHA_TBL[idx_c]
+    var beta_c = BETA_TBL[idx_c]
+    if alpha_l == 0 and alpha_c == 0:
+        return
+
+    var pw = mb_w * 16
+    var cw = mb_w * 8
+    var y_grid_w = mb_w * 4
+
+    for mby in range(mb_h):
+        for mbx in range(mb_w):
+            var mb_idx = mby * mb_w + mbx
+            var intra_q = is_intra_mb[mb_idx]
+            var x0 = mbx * 16
+            var y0 = mby * 16
+            var cx0 = mbx * 8
+            var cy0 = mby * 8
+
+            # 1. Vertical luma edges (x = x0, x0+4, x0+8, x0+12)
+            for ex in range(4):
+                var gx_q = mbx * 4 + ex
+                if gx_q == 0:
+                    continue
+                var gx_p = gx_q - 1
+                var is_mb_edge = ex == 0
+                var left_mb = mby * mb_w + (mbx - 1) if is_mb_edge else mb_idx
+                var intra_p = is_intra_mb[left_mb]
+                for seg in range(4):
+                    var gy = mby * 4 + seg
+                    var bS = 0
+                    if intra_q or intra_p:
+                        bS = 4 if is_mb_edge else 3
+                    elif nnz_y[gy * y_grid_w + gx_q] > 0 or nnz_y[gy * y_grid_w + gx_p] > 0:
+                        bS = 2
+                    elif is_mb_edge:
+                        var dvx = mv_x[mb_idx] - mv_x[left_mb]
+                        var dvy = mv_y[mb_idx] - mv_y[left_mb]
+                        if dvx >= 4 or dvx <= -4 or dvy >= 4 or dvy <= -4:
+                            bS = 1
+                    if bS == 0:
+                        continue
+                    var tc0 = TC0_BS1[idx_l] if bS == 1 else (TC0_BS2[idx_l] if bS == 2 else TC0_BS3[idx_l])
+                    var px = x0 + ex * 4
+                    for r in range(4):
+                        var py = y0 + seg * 4 + r
+                        _h264_deblock_luma_edge(recon_y, py * pw + px, 1, bS, alpha_l, beta_l, tc0)
+
+            # 2. Horizontal luma edges (y = y0, y0+4, y0+8, y0+12)
+            for ey in range(4):
+                var gy_q = mby * 4 + ey
+                if gy_q == 0:
+                    continue
+                var gy_p = gy_q - 1
+                var is_mb_edge = ey == 0
+                var top_mb = (mby - 1) * mb_w + mbx if is_mb_edge else mb_idx
+                var intra_p = is_intra_mb[top_mb]
+                for seg in range(4):
+                    var gx = mbx * 4 + seg
+                    var bS = 0
+                    if intra_q or intra_p:
+                        bS = 4 if is_mb_edge else 3
+                    elif nnz_y[gy_q * y_grid_w + gx] > 0 or nnz_y[gy_p * y_grid_w + gx] > 0:
+                        bS = 2
+                    elif is_mb_edge:
+                        var dvx = mv_x[mb_idx] - mv_x[top_mb]
+                        var dvy = mv_y[mb_idx] - mv_y[top_mb]
+                        if dvx >= 4 or dvx <= -4 or dvy >= 4 or dvy <= -4:
+                            bS = 1
+                    if bS == 0:
+                        continue
+                    var tc0 = TC0_BS1[idx_l] if bS == 1 else (TC0_BS2[idx_l] if bS == 2 else TC0_BS3[idx_l])
+                    var py = y0 + ey * 4
+                    for c in range(4):
+                        var px = x0 + seg * 4 + c
+                        _h264_deblock_luma_edge(recon_y, py * pw + px, pw, bS, alpha_l, beta_l, tc0)
+
+            # 3. Vertical chroma edges (cx = cx0, cx0+4)
+            if alpha_c > 0:
+                for ex in range(2):
+                    var cpx = cx0 + ex * 4
+                    if cpx == 0:
+                        continue
+                    var is_mb_edge = ex == 0
+                    var left_mb = mby * mb_w + (mbx - 1) if is_mb_edge else mb_idx
+                    var intra_p = is_intra_mb[left_mb]
+                    var gx_q = mbx * 4 + ex * 2
+                    var gx_p = gx_q - 1
+                    for seg in range(4):
+                        var gy = mby * 4 + seg
+                        var bS = 0
+                        if intra_q or intra_p:
+                            bS = 4 if is_mb_edge else 3
+                        elif nnz_y[gy * y_grid_w + gx_q] > 0 or nnz_y[gy * y_grid_w + gx_p] > 0:
+                            bS = 2
+                        elif is_mb_edge:
+                            var dvx = mv_x[mb_idx] - mv_x[left_mb]
+                            var dvy = mv_y[mb_idx] - mv_y[left_mb]
+                            if dvx >= 4 or dvx <= -4 or dvy >= 4 or dvy <= -4:
+                                bS = 1
+                        if bS == 0:
+                            continue
+                        var tc0 = TC0_BS1[idx_c] if bS == 1 else (TC0_BS2[idx_c] if bS == 2 else TC0_BS3[idx_c])
+                        for r in range(2):
+                            var cpy = cy0 + seg * 2 + r
+                            _h264_deblock_chroma_edge(recon_cb, cpy * cw + cpx, 1, bS, alpha_c, beta_c, tc0)
+                            _h264_deblock_chroma_edge(recon_cr, cpy * cw + cpx, 1, bS, alpha_c, beta_c, tc0)
+
+                # 4. Horizontal chroma edges (cy = cy0, cy0+4)
+                for ey in range(2):
+                    var cpy = cy0 + ey * 4
+                    if cpy == 0:
+                        continue
+                    var is_mb_edge = ey == 0
+                    var top_mb = (mby - 1) * mb_w + mbx if is_mb_edge else mb_idx
+                    var intra_p = is_intra_mb[top_mb]
+                    var gy_q = mby * 4 + ey * 2
+                    var gy_p = gy_q - 1
+                    for seg in range(4):
+                        var gx = mbx * 4 + seg
+                        var bS = 0
+                        if intra_q or intra_p:
+                            bS = 4 if is_mb_edge else 3
+                        elif nnz_y[gy_q * y_grid_w + gx] > 0 or nnz_y[gy_p * y_grid_w + gx] > 0:
+                            bS = 2
+                        elif is_mb_edge:
+                            var dvx = mv_x[mb_idx] - mv_x[top_mb]
+                            var dvy = mv_y[mb_idx] - mv_y[top_mb]
+                            if dvx >= 4 or dvx <= -4 or dvy >= 4 or dvy <= -4:
+                                bS = 1
+                        if bS == 0:
+                            continue
+                        var tc0 = TC0_BS1[idx_c] if bS == 1 else (TC0_BS2[idx_c] if bS == 2 else TC0_BS3[idx_c])
+                        for c in range(2):
+                            var cpx = cx0 + seg * 2 + c
+                            _h264_deblock_chroma_edge(recon_cb, cpy * cw + cpx, cw, bS, alpha_c, beta_c, tc0)
+                            _h264_deblock_chroma_edge(recon_cr, cpy * cw + cpx, cw, bS, alpha_c, beta_c, tc0)
+
+
 def _encode_h264_idr_frame_recon(
     y_plane: List[UInt8],
     cb_plane: List[UInt8],
@@ -2704,7 +3489,7 @@ def _encode_h264_idr_frame_recon(
     idr_pic_id: Int,
     qp: Int,
 ) -> Tuple[List[UInt8], List[UInt8], List[UInt8], List[UInt8]]:
-    """Encodes a compressed H.264 IDR I-slice (`I_16x16` + 4x4 DCT/Hadamard + CAVLC) and returns reconstructed YUV."""
+    """Encodes a compressed H.264 IDR I-slice (`I_16x16` + 4x4 DCT/Hadamard + CAVLC + in-loop deblocking) and returns reconstructed YUV."""
     var w = max(2, width & (~1))
     var h = max(2, height & (~1))
     var mb_w = (w + 15) // 16
@@ -2731,6 +3516,9 @@ def _encode_h264_idr_frame_recon(
     bw.write_bit(0)                # no_output_of_prior_pics_flag
     bw.write_bit(0)                # long_term_reference_flag
     bw.write_se(qp_c - 26)         # slice_qp_delta (PPS pic_init_qp = 26)
+    bw.write_ue(0)                 # disable_deblocking_filter_idc = 0 (enabled)
+    bw.write_se(0)                 # slice_alpha_c0_offset_div2 = 0
+    bw.write_se(0)                 # slice_beta_offset_div2 = 0
 
     for mby in range(mb_h):
         for mbx in range(mb_w):
@@ -2741,6 +3529,12 @@ def _encode_h264_idr_frame_recon(
                 nnz_y, nnz_cb, nnz_cr,
             )
     bw.finish_rbsp()
+
+    # Apply exact Section 8.7 in-loop deblocking filter to reconstructed reference frame
+    var is_intra = List[Bool](length=mb_w * mb_h, fill=True)
+    var zero_mv = List[Int](length=mb_w * mb_h, fill=0)
+    _h264_deblock_frame(recon_y, recon_cb, recon_cr, mb_w, mb_h, qp_c, is_intra, nnz_y, zero_mv, zero_mv)
+
     var nalu = bw.to_nalu(UInt8(0x65))
     var sample = List[UInt8](capacity=160 + len(nalu))
     if idr_pic_id == 0:
@@ -2781,7 +3575,8 @@ def _encode_h264_p_frame_recon(
     skip_sad_thresh: Int = 96,
     qp: Int = 26,
 ) -> Tuple[List[UInt8], List[UInt8], List[UInt8], List[UInt8]]:
-    """Encodes a compressed P-slice (`P_Skip` for static MBs, `I_16x16` CAVLC for changed MBs) with closed-loop ref update."""
+    """Encodes a compressed P-slice with diamond integer-pel motion estimation (`P_L0_16x16` + `mvd_l0` +
+    4x4 CAVLC inter residuals), exact `P_Skip` derivation, `I_16x16` intra fallback, and Section 8.7 in-loop deblocking."""
     var w = max(2, width & (~1))
     var h = max(2, height & (~1))
     var mb_w = (w + 15) // 16
@@ -2792,12 +3587,20 @@ def _encode_h264_p_frame_recon(
     var ch = ph // 2
     var qp_c = max(0, min(51, qp))
 
-    var recon_y = prev_y.copy() if len(prev_y) == pw * ph else List[UInt8](length=pw * ph, fill=UInt8(128))
-    var recon_cb = prev_cb.copy() if len(prev_cb) == cw * ch else List[UInt8](length=cw * ch, fill=UInt8(128))
-    var recon_cr = prev_cr.copy() if len(prev_cr) == cw * ch else List[UInt8](length=cw * ch, fill=UInt8(128))
+    var ref_y = prev_y.copy() if len(prev_y) == pw * ph else List[UInt8](length=pw * ph, fill=UInt8(128))
+    var ref_cb = prev_cb.copy() if len(prev_cb) == cw * ch else List[UInt8](length=cw * ch, fill=UInt8(128))
+    var ref_cr = prev_cr.copy() if len(prev_cr) == cw * ch else List[UInt8](length=cw * ch, fill=UInt8(128))
+
+    var recon_y = ref_y.copy()
+    var recon_cb = ref_cb.copy()
+    var recon_cr = ref_cr.copy()
     var nnz_y = List[Int](length=mb_w * 4 * mb_h * 4, fill=0)
     var nnz_cb = List[Int](length=mb_w * 2 * mb_h * 2, fill=0)
     var nnz_cr = List[Int](length=mb_w * 2 * mb_h * 2, fill=0)
+    var mv_x = List[Int](length=mb_w * mb_h, fill=0)
+    var mv_y = List[Int](length=mb_w * mb_h, fill=0)
+    var ref_idx_grid = List[Int](length=mb_w * mb_h, fill=-1)
+    var is_intra_mb = List[Bool](length=mb_w * mb_h, fill=False)
 
     var bw = _H264BitWriter(mb_w * mb_h * 48 + 32)
     bw.write_ue(0)                    # first_mb_in_slice
@@ -2808,23 +3611,116 @@ def _encode_h264_p_frame_recon(
     bw.write_bit(0)                   # ref_pic_list_modification_flag_l0
     bw.write_bit(0)                   # adaptive_ref_pic_marking_mode_flag
     bw.write_se(qp_c - 26)            # slice_qp_delta
+    bw.write_ue(0)                    # disable_deblocking_filter_idc = 0 (enabled)
+    bw.write_se(0)                    # slice_alpha_c0_offset_div2 = 0
+    bw.write_se(0)                    # slice_beta_offset_div2 = 0
 
     var skip_run = 0
+    var y_grid_w = mb_w * 4
+    var c_grid_w = mb_w * 2
     for mby in range(mb_h):
         for mbx in range(mb_w):
-            var sad = 0
+            var mb_idx = mby * mb_w + mbx
             var y0 = mby * 16
             var x0 = mbx * 16
+            var cx0 = mbx * 8
+            var cy0 = mby * 8
+
+            # 1. Evaluate ISO/IEC 14496-10 Section 8.4.1.1 P_Skip candidate
+            var skip_mv = _h264_skip_mv_16x16(mbx, mby, mb_w, mv_x, mv_y, ref_idx_grid)
+            var can_skip = False
+            if (skip_mv[0] & 3) == 0 and (skip_mv[1] & 3) == 0:
+                var sdx = skip_mv[0] >> 2
+                var sdy = skip_mv[1] >> 2
+                var skip_sad_y = _h264_sad_16x16_ref(y_plane, ref_y, pw, ph, x0, y0, sdx, sdy)
+                if skip_sad_y <= skip_sad_thresh:
+                    var cb_p = _h264_mc_chroma_8x8(ref_cb, cw, ch, cx0, cy0, skip_mv[0], skip_mv[1])
+                    var cr_p = _h264_mc_chroma_8x8(ref_cr, cw, ch, cx0, cy0, skip_mv[0], skip_mv[1])
+                    var skip_sad_c = 0
+                    for r in range(8):
+                        for c in range(8):
+                            var db = Int(cb_plane[(cy0 + r) * cw + cx0 + c]) - cb_p[r * 8 + c]
+                            var dr = Int(cr_plane[(cy0 + r) * cw + cx0 + c]) - cr_p[r * 8 + c]
+                            skip_sad_c += (db if db >= 0 else -db) + (dr if dr >= 0 else -dr)
+                    if skip_sad_c <= skip_sad_thresh:
+                        can_skip = True
+                        skip_run += 1
+                        mv_x[mb_idx] = skip_mv[0]
+                        mv_y[mb_idx] = skip_mv[1]
+                        ref_idx_grid[mb_idx] = 0
+                        is_intra_mb[mb_idx] = False
+                        var y_p = _h264_mc_luma_16x16(ref_y, pw, ph, x0, y0, sdx, sdy)
+                        for r in range(16):
+                            for c in range(16):
+                                recon_y[(y0 + r) * pw + x0 + c] = UInt8(y_p[r * 16 + c])
+                        for r in range(8):
+                            for c in range(8):
+                                recon_cb[(cy0 + r) * cw + cx0 + c] = UInt8(cb_p[r * 8 + c])
+                                recon_cr[(cy0 + r) * cw + cx0 + c] = UInt8(cr_p[r * 8 + c])
+                        for sy in range(4):
+                            for sx in range(4):
+                                nnz_y[(mby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 0
+                        for sy in range(2):
+                            for sx in range(2):
+                                nnz_cb[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+                                nnz_cr[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+
+            if can_skip:
+                continue
+
+            bw.write_ue(skip_run)
+            skip_run = 0
+
+            # 2. Diamond integer-pel motion estimation for P_L0_16x16
+            var mvp = _h264_predict_mv_16x16(mbx, mby, mb_w, mv_x, mv_y, ref_idx_grid)
+            var me = _h264_diamond_me_16x16(y_plane, ref_y, pw, ph, x0, y0, mvp[0], mvp[1], qp_c, 16)
+            var mvx_q = me[0] * 4
+            var mvy_q = me[1] * 4
+            var inter_sad = me[2]
+
+            # 3. Estimate Intra_16x16 DC SAD to choose between P_L0_16x16 and I_16x16
+            var dc_val = 128
+            if mbx > 0 and mby > 0:
+                var s = 0
+                for i in range(16):
+                    s += Int(recon_y[(y0 + i) * pw + (x0 - 1)]) + Int(recon_y[(y0 - 1) * pw + (x0 + i)])
+                dc_val = (s + 16) >> 5
+            elif mbx > 0:
+                var s = 0
+                for i in range(16):
+                    s += Int(recon_y[(y0 + i) * pw + (x0 - 1)])
+                dc_val = (s + 8) >> 4
+            elif mby > 0:
+                var s = 0
+                for i in range(16):
+                    s += Int(recon_y[(y0 - 1) * pw + (x0 + i)])
+                dc_val = (s + 8) >> 4
+            var intra_sad = 0
             for r in range(16):
                 var row = (y0 + r) * pw + x0
                 for c in range(16):
-                    var d = Int(y_plane[row + c]) - Int(recon_y[row + c])
-                    sad += d if d >= 0 else -d
-            if sad <= skip_sad_thresh:
-                skip_run += 1
+                    var d = Int(y_plane[row + c]) - dc_val
+                    intra_sad += d if d >= 0 else -d
+
+            var mv_penalty = _h264_mv_cost_bits(mvx_q - mvp[0], mvy_q - mvp[1]) * 4
+            if inter_sad + mv_penalty <= intra_sad + 128:
+                mv_x[mb_idx] = mvx_q
+                mv_y[mb_idx] = mvy_q
+                ref_idx_grid[mb_idx] = 0
+                is_intra_mb[mb_idx] = False
+                _emit_p_l0_16x16_cavlc_macroblock(
+                    bw, mbx, mby, mb_w, pw, ph, cw, ch, qp_c,
+                    mvx_q, mvy_q, mvp[0], mvp[1],
+                    y_plane, cb_plane, cr_plane,
+                    ref_y, ref_cb, ref_cr,
+                    recon_y, recon_cb, recon_cr,
+                    nnz_y, nnz_cb, nnz_cr,
+                )
             else:
-                bw.write_ue(skip_run)
-                skip_run = 0
+                mv_x[mb_idx] = 0
+                mv_y[mb_idx] = 0
+                ref_idx_grid[mb_idx] = -1
+                is_intra_mb[mb_idx] = True
                 _emit_intra16x16_cavlc_macroblock(
                     bw, mbx, mby, mb_w, pw, cw, qp_c, True,
                     y_plane, cb_plane, cr_plane,
@@ -2834,6 +3730,10 @@ def _encode_h264_p_frame_recon(
     if skip_run > 0:
         bw.write_ue(skip_run)
     bw.finish_rbsp()
+
+    # Apply exact Section 8.7 in-loop deblocking filter to reconstructed reference frame
+    _h264_deblock_frame(recon_y, recon_cb, recon_cr, mb_w, mb_h, qp_c, is_intra_mb, nnz_y, mv_x, mv_y)
+
     var nalu = bw.to_nalu(UInt8(0x41))
     var sample = List[UInt8](capacity=4 + len(nalu))
     _append_be32(sample, len(nalu))

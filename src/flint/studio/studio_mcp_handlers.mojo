@@ -57,8 +57,11 @@ from flint.assets.sfm_io import (
     export_tum_trajectory,
     interpolate_keyframe_trajectory,
     opencv_to_flint_pose,
+    parse_colmap_cameras_bin,
     parse_colmap_cameras_txt,
+    parse_colmap_images_bin,
     parse_colmap_images_txt,
+    parse_colmap_points3d_bin,
     parse_colmap_points3d_txt,
     parse_tum_trajectory,
 )
@@ -362,7 +365,12 @@ from flint.ai.arena import ArenaReport, run_arena_benchmark
 from flint.ai.game_verify import GameVerifyReport, verify_agent_env
 from flint.ai.learning_envs import BigOWarehouseEnv, HarmonyChordBandEnv, PidRocketLanderEnv
 from flint.procedural.brep import brep_to_mesh
-from flint.procedural.mesh_quality import analyze_mesh_quality, repair_mesh_topology
+from flint.procedural.mesh_quality import (
+    analyze_mesh_quality,
+    check_3d_printability_bvh,
+    repair_mesh_topology,
+    repair_mesh_watertight,
+)
 from flint.studio.expert_prompts import (
     get_expert_prompt,
     list_expert_prompts,
@@ -1345,6 +1353,42 @@ def _annotate_tile_som(
     return (has_hero, hero_u, hero_v)
 
 
+def _merge_native_meshes(meshes: List[NativeMesh]) -> NativeMesh:
+    """Merges all submeshes of a multi-mesh GLB into a single `NativeMesh` preserving normals/UVs."""
+    if len(meshes) == 0:
+        return NativeMesh()
+    if len(meshes) == 1:
+        return meshes[0].copy()
+    var out = NativeMesh()
+    out.name = meshes[0].name
+    var v_off = 0
+    for mi in range(len(meshes)):
+        ref m = meshes[mi]
+        var nv = len(m.positions) // 3
+        if nv <= 0 or len(m.indices) == 0:
+            continue
+        for p in range(len(m.positions)):
+            out.positions.append(m.positions[p])
+        if len(m.normals) == nv * 3:
+            for n in range(len(m.normals)):
+                out.normals.append(m.normals[n])
+        else:
+            for _ in range(nv):
+                out.normals.append(Float32(0.0))
+                out.normals.append(Float32(1.0))
+                out.normals.append(Float32(0.0))
+        if len(m.texcoords) == nv * 2:
+            for t in range(len(m.texcoords)):
+                out.texcoords.append(m.texcoords[t])
+        else:
+            for _ in range(nv * 2):
+                out.texcoords.append(Float32(0.0))
+        for ii in range(len(m.indices)):
+            out.indices.append(m.indices[ii] + v_off)
+        v_off += nv
+    return out^
+
+
 def _mcp_eval_shader_pbr(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
     var tint = dsl.param_color("base_color", Vec3(0.75, 0.72, 0.68))
     var rgh = dsl.param_float("roughness", Float32(0.45), Float32(0.04), Float32(1.0))
@@ -2254,7 +2298,8 @@ struct McpServerV2(Movable, McpTransportHandler):
 
     def sync_director_auth_sessions(mut self, mut studio: FlintStudioState) -> Int:
         """Binds every pooled authenticated `DirectorGraph` stage session in `studio.agent_runtime`
-        onto isolated `McpServerV2` client HMAC auth + Director identity slots."""
+        onto isolated `McpServerV2` client HMAC auth + Director identity slots, matching live Unix
+        socket clients via `SO_PEERCRED` peer PID."""
         var count = 0
         var n_pool = len(studio.agent_runtime.pool_session_ids)
         for i in range(n_pool):
@@ -2274,6 +2319,58 @@ struct McpServerV2(Movable, McpTransportHandler):
                 )
                 self.bind_client_director_session(self.active_client_key, sid, st_id, role)
             count += 1
+
+        # Match live Unix socket clients via SO_PEERCRED `peer_pid` against spawned `acp_pool[idx]`
+        # workers and `DirectorGraph` session identities.
+        var matched_keys = List[Int]()
+        var matched_slots = List[Int]()
+        var matched_sids = List[String]()
+        var matched_stages = List[Int]()
+        var matched_roles = List[UInt8]()
+        var d_opt = studio.app.resources.get_ptr[DirectorGraph]()
+        for item in self.client_peer_pids.items():
+            var ck = item.key
+            var pid = item.value
+            if pid <= 0:
+                continue
+            var slot_idx = studio.match_pool_slot_for_peer_pid(pid)
+            if slot_idx >= 0 and slot_idx < len(studio.agent_runtime.pool_auths):
+                matched_keys.append(ck)
+                matched_slots.append(slot_idx)
+                matched_sids.append(studio.agent_runtime.pool_session_ids[slot_idx])
+                matched_stages.append(studio.agent_runtime.pool_stage_ids[slot_idx])
+                matched_roles.append(studio.agent_runtime.pool_roles[slot_idx])
+            elif d_opt:
+                var di = d_opt.value()[unsafe_offset=0].find_session_by_pid(pid)
+                if di >= 0:
+                    ref d_id = d_opt.value()[unsafe_offset=0].sessions[di]
+                    matched_keys.append(ck)
+                    matched_slots.append(-1)
+                    matched_sids.append(d_id.session_id)
+                    matched_stages.append(d_id.stage_id)
+                    matched_roles.append(d_id.role)
+        for mi in range(len(matched_keys)):
+            var ck = matched_keys[mi]
+            var sidx = matched_slots[mi]
+            if sidx >= 0 and sidx < len(studio.agent_runtime.pool_auths):
+                self.configure_client_hmac_auth(ck, studio.agent_runtime.pool_auths[sidx].clone_peer())
+            self.bind_client_director_session(ck, matched_sids[mi], matched_stages[mi], matched_roles[mi])
+
+        # Also flush any pending creative AssetIndex refresh triggered by `place_creative_result`
+        if studio.creative_asset_index_dirty and self.siglip:
+            var runs_dir = (
+                (studio.project_root + "/.flint/gen")
+                if studio.project_root.byte_length() > 0
+                else (self.workspace_root + "/.flint/gen")
+            )
+            try:
+                var cache = runs_dir + "/.siglip_" + self.siglip.value().name + ".flsg"
+                var index = AssetIndex.open(cache, self.siglip.value())
+                _ = index.update(self.siglip.value(), runs_dir)
+                studio.creative_asset_index_dirty = False
+            except:
+                pass
+
         studio.agent_runtime.has_pending_mcp_auth_binding = False
         return count
 
@@ -2631,6 +2728,7 @@ struct McpServerV2(Movable, McpTransportHandler):
             or tool_name == "cad.dxf_to_brep"
             or tool_name == "studio.render_programmatic_video"
             or tool_name == "studio.render_product_reel"
+            or tool_name == "scene.import_sfm_poses"
             or tool_name == "assets.build_virtual_mesh"
             or tool_name == "asset.import"
             or tool_name == "asset.list"
@@ -2674,6 +2772,10 @@ struct McpServerV2(Movable, McpTransportHandler):
             or tool_name == "profiler.capture_frame_breakdown"
             or tool_name == "brush.configure_and_stroke"
             or tool_name == "brush.get_ai_region"
+            or tool_name == "brush.csg_import_map"
+            or tool_name == "brush.csg_audit"
+            or tool_name == "brush.csg_export_recipe"
+            or tool_name == "studio.generate_kimodo_motion"
             or tool_name == "ide.open"
             or tool_name == "world.build_recipe"
             or tool_name == "world.erode_terrain"
@@ -5124,9 +5226,12 @@ struct McpServerV2(Movable, McpTransportHandler):
             var raw_glb = doc.text(doc.object_get(args_node, "glb_path"), "")
             var preset = doc.text(doc.object_get(args_node, "preset"), "mounting_plate")
             var do_repair = doc.boolean(doc.object_get(args_node, "repair"), True)
+            var do_watertight = doc.boolean(doc.object_get(args_node, "watertight"), True)
             var weld_tol = Float32(doc.number(doc.object_get(args_node, "weld_tol"), 1e-5))
+            var min_wall_m = Float32(doc.number(doc.object_get(args_node, "min_wall_thickness_m"), 0.001))
             var target_mesh: NativeMesh
             var source_label: String
+            var mesh_count = 1
             if raw_glb.byte_length() > 0:
                 var glb_path: String
                 try:
@@ -5136,17 +5241,23 @@ struct McpServerV2(Movable, McpTransportHandler):
                 var mdl = load_native_glb(glb_path)
                 if len(mdl.meshes) == 0:
                     return (True, '{"ok":false,"error":"no meshes found in glb_path"}')
-                target_mesh = mdl.meshes[0].copy()
+                mesh_count = len(mdl.meshes)
+                target_mesh = _merge_native_meshes(mdl.meshes)
                 source_label = glb_path
             else:
                 var solid = cad_preset_by_name(preset)
                 target_mesh = brep_to_mesh(solid)
                 source_label = "preset:" + solid.name
             var before = analyze_mesh_quality(target_mesh, weld_tol)
+            var final_mesh = target_mesh.copy()
             var after_score = before.health_score
             var welded = 0
             var dropped = 0
             var loose_removed = 0
+            var holes_filled = 0
+            var hole_tris_added = 0
+            var faces_flipped = 0
+            var non_manifold_splits = 0
             var watertight = before.is_watertight
             var manifold = before.is_manifold
             if do_repair:
@@ -5154,12 +5265,22 @@ struct McpServerV2(Movable, McpTransportHandler):
                 welded = rep_res[1].welded_vertices
                 dropped = rep_res[1].dropped_degenerate_triangles
                 loose_removed = rep_res[1].removed_loose_vertices
-                var after = analyze_mesh_quality(rep_res[0], weld_tol)
+                final_mesh = rep_res[0].copy()
+                if do_watertight:
+                    var wt_res = repair_mesh_watertight(final_mesh, weld_tol)
+                    final_mesh = wt_res[0].copy()
+                    holes_filled = wt_res[1].holes_filled
+                    hole_tris_added = wt_res[1].hole_tris_added
+                    faces_flipped = wt_res[1].faces_flipped
+                    non_manifold_splits = wt_res[1].non_manifold_splits
+                var after = analyze_mesh_quality(final_mesh, weld_tol)
                 after_score = after.health_score
                 watertight = after.is_watertight
                 manifold = after.is_manifold
+            var print_rep = check_3d_printability_bvh(final_mesh, min_wall_m)
             var out_mq = (
                 '{"ok":true,"source":' + json_quote(source_label)
+                + ',"mesh_count":' + String(mesh_count)
                 + ',"health_before":' + String(before.health_score)
                 + ',"health_after":' + String(after_score)
                 + ',"is_watertight":' + ("true" if watertight else "false")
@@ -5167,7 +5288,16 @@ struct McpServerV2(Movable, McpTransportHandler):
                 + ',"overhang_faces_deg45":' + String(before.overhang_faces_deg45)
                 + ',"welded_vertices":' + String(welded)
                 + ',"dropped_degenerate_triangles":' + String(dropped)
-                + ',"removed_loose_vertices":' + String(loose_removed) + "}"
+                + ',"removed_loose_vertices":' + String(loose_removed)
+                + ',"holes_filled":' + String(holes_filled)
+                + ',"hole_tris_added":' + String(hole_tris_added)
+                + ',"faces_flipped":' + String(faces_flipped)
+                + ',"non_manifold_splits":' + String(non_manifold_splits)
+                + ',"printable":' + ("true" if print_rep.printable else "false")
+                + ',"signed_volume":' + String(print_rep.signed_volume)
+                + ',"min_wall_thickness":' + String(Float64(print_rep.min_wall_thickness))
+                + ',"thin_wall_faces":' + String(print_rep.thin_wall_faces)
+                + ',"self_intersecting_pairs":' + String(print_rep.self_intersecting_pairs) + "}"
             )
             return (False, out_mq)
         if tool_name == "studio.expert_prompt":
@@ -5288,6 +5418,7 @@ struct McpServerV2(Movable, McpTransportHandler):
             var align_yaw = doc.boolean(doc.object_get(args_node, "align_yaw"), False)
 
             var pred_mesh: NativeMesh
+            var pred_mesh_count = 1
             if raw_pred.byte_length() > 0:
                 var sp: String
                 try:
@@ -5297,11 +5428,13 @@ struct McpServerV2(Movable, McpTransportHandler):
                 var pm = load_native_glb(sp)
                 if len(pm.meshes) == 0:
                     return (True, '{"ok":false,"error":"no meshes in pred_glb"}')
-                pred_mesh = pm.meshes[0].copy()
+                pred_mesh_count = len(pm.meshes)
+                pred_mesh = _merge_native_meshes(pm.meshes)
             else:
                 pred_mesh = brep_to_mesh(cad_preset_by_name(pred_preset))
 
             var gt_mesh: NativeMesh
+            var gt_mesh_count = 1
             if raw_gt.byte_length() > 0:
                 var sg: String
                 try:
@@ -5311,7 +5444,8 @@ struct McpServerV2(Movable, McpTransportHandler):
                 var gm = load_native_glb(sg)
                 if len(gm.meshes) == 0:
                     return (True, '{"ok":false,"error":"no meshes in gt_glb"}')
-                gt_mesh = gm.meshes[0].copy()
+                gt_mesh_count = len(gm.meshes)
+                gt_mesh = _merge_native_meshes(gm.meshes)
             else:
                 gt_mesh = brep_to_mesh(cad_preset_by_name(gt_preset))
 
@@ -5320,6 +5454,8 @@ struct McpServerV2(Movable, McpTransportHandler):
             return (
                 False,
                 '{"ok":true,"passed":' + ("true" if brep.passed else "false")
+                + ',"pred_mesh_count":' + String(pred_mesh_count)
+                + ',"gt_mesh_count":' + String(gt_mesh_count)
                 + ',"n_points":' + String(brep.n_points)
                 + ',"chamfer_l1":' + String(Float64(brep.chamfer_l1))
                 + ',"chamfer_l2":' + String(Float64(brep.chamfer_l2))
@@ -5669,14 +5805,33 @@ struct McpServerV2(Movable, McpTransportHandler):
                     return (True, '{"ok":false,"error":' + json_quote("sandbox rejected colmap_dir: " + String(e)) + "}")
                 var cb = read_bytes(sc + "/cameras.txt")
                 var ib = read_bytes(sc + "/images.txt")
-                if len(cb) == 0 or len(ib) == 0:
-                    return (True, '{"ok":false,"error":"missing cameras.txt or images.txt in colmap_dir"}')
-                sfm_scene.cameras = parse_colmap_cameras_txt(String(unsafe_from_utf8=cb))
-                sfm_scene.poses = parse_colmap_images_txt(String(unsafe_from_utf8=ib))
-                var pb = read_bytes(sc + "/points3D.txt")
-                if len(pb) > 0:
-                    sfm_scene.points = parse_colmap_points3d_txt(String(unsafe_from_utf8=pb))
-                src_kind = "colmap:" + raw_colmap
+                if len(cb) > 0 and len(ib) > 0:
+                    sfm_scene.cameras = parse_colmap_cameras_txt(String(unsafe_from_utf8=cb))
+                    sfm_scene.poses = parse_colmap_images_txt(String(unsafe_from_utf8=ib))
+                    var pb = read_bytes(sc + "/points3D.txt")
+                    if len(pb) > 0:
+                        sfm_scene.points = parse_colmap_points3d_txt(String(unsafe_from_utf8=pb))
+                    src_kind = "colmap:" + raw_colmap
+                else:
+                    var cbin = read_bytes(sc + "/cameras.bin")
+                    var ibin = read_bytes(sc + "/images.bin")
+                    if len(cbin) == 0 or len(ibin) == 0:
+                        return (
+                            True,
+                            '{"ok":false,"error":"missing cameras.txt/images.txt or cameras.bin/images.bin in colmap_dir"}',
+                        )
+                    sfm_scene.cameras = parse_colmap_cameras_bin(cbin)
+                    var bin_imgs = parse_colmap_images_bin(ibin)
+                    sfm_scene.poses.clear()
+                    for bi in range(len(bin_imgs)):
+                        sfm_scene.poses.append(bin_imgs[bi].pose.copy())
+                    var pbin = read_bytes(sc + "/points3D.bin")
+                    if len(pbin) > 0:
+                        var bin_pts = parse_colmap_points3d_bin(pbin)
+                        sfm_scene.points.clear()
+                        for pi in range(len(bin_pts)):
+                            sfm_scene.points.append(bin_pts[pi].point)
+                    src_kind = "colmap_bin:" + raw_colmap
             else:
                 var bench = build_synthetic_orbit_sfm_bench(8, 36, Float32(0.08), Float32(0.06))
                 sfm_scene = bench[0].copy()
@@ -10589,6 +10744,14 @@ struct McpServerV2(Movable, McpTransportHandler):
             return self._tool_brush_configure_and_stroke(doc, args_node, studio)
         if tool_name == "brush.get_ai_region":
             return self._tool_brush_get_ai_region(studio)
+        if tool_name == "brush.csg_import_map":
+            return self._tool_brush_csg_import_map(doc, args_node, studio)
+        if tool_name == "brush.csg_audit":
+            return self._tool_brush_csg_audit(doc, args_node, studio)
+        if tool_name == "brush.csg_export_recipe":
+            return self._tool_brush_csg_export_recipe(doc, args_node, studio)
+        if tool_name == "studio.generate_kimodo_motion":
+            return self._tool_studio_generate_kimodo_motion(doc, args_node, studio)
         if tool_name == "ide.open":
             return self._tool_ide_open(doc, args_node, studio)
         if tool_name == "world.build_recipe":
@@ -11271,6 +11434,192 @@ struct McpServerV2(Movable, McpTransportHandler):
         return (False, '{"ok":true,"region":' + b_opt.value()[unsafe_offset=0].ai_lasso.to_mcp_json() + "}")
 
     @no_inline
+    def _tool_brush_csg_import_map(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Imports a Quake / TrenchBroom Valve 220 `.map` text or workspace file into Studio's CSG whitebox
+        and materializes per-material submeshes + static BVH colliders."""
+        if not studio.app.resources.has[BrushToolState]():
+            studio.app.insert_resource(BrushToolState())
+        var map_text = doc.text(doc.object_get(args_node, "map_text"), "") if args_node >= 0 else String("")
+        var raw_path = doc.text(doc.object_get(args_node, "map_path"), "") if args_node >= 0 else String("")
+        var lvl_name = doc.text(doc.object_get(args_node, "name"), "studio_imported") if args_node >= 0 else String("studio_imported")
+        var materialize = doc.boolean(doc.object_get(args_node, "materialize"), True) if args_node >= 0 else True
+        if map_text.byte_length() == 0 and raw_path.byte_length() > 0:
+            var sp: String
+            try:
+                sp = _sanitize_workspace_path(self.workspace_root, raw_path, allow_root_dir=False)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected map_path: " + String(e)) + "}")
+            var mb = read_bytes(sp)
+            if len(mb) == 0:
+                return (True, '{"ok":false,"error":"failed to read map_path"}')
+            map_text = String(unsafe_from_utf8=mb)
+        if map_text.byte_length() == 0:
+            return (True, '{"ok":false,"error":"brush.csg_import_map requires map_text or map_path"}')
+        var imported = 0
+        var b_opt = studio.app.resources.get_ptr_mut[BrushToolState]()
+        if b_opt:
+            imported = b_opt.value()[unsafe_offset=0].import_csg_map(map_text, lvl_name)
+        var spawned_submeshes = 0
+        if materialize and imported > 0:
+            var flushed = studio.flush_brush_strokes_to_scene()
+            spawned_submeshes = flushed[2]
+        var eids_json = String("[")
+        var b_read = studio.app.resources.get_ptr[BrushToolState]()
+        if b_read:
+            ref cids = b_read.value()[unsafe_offset=0].csg_entity_ids
+            for ci in range(len(cids)):
+                if ci > 0:
+                    eids_json += ","
+                eids_json += String(cids[ci])
+        eids_json += "]"
+        return (
+            False,
+            '{"ok":true,"name":' + json_quote(lvl_name)
+            + ',"imported_brushes":' + String(imported)
+            + ',"spawned_submeshes":' + String(spawned_submeshes)
+            + ',"entity_ids":' + eids_json + "}",
+        )
+
+    @no_inline
+    def _tool_brush_csg_audit(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Runs CSG sightline LOS, hard-cover, and player-capsule clearance audit on Studio's CSG whitebox."""
+        if not studio.app.resources.has[BrushToolState]():
+            studio.app.insert_resource(BrushToolState())
+        var obs = Vec3(0.0, 0.0, -4.0)
+        var tgt = Vec3(0.0, 0.0, 4.0)
+        var cap_r = Float32(0.4)
+        var cap_h = Float32(1.8)
+        if args_node >= 0:
+            var obs_n = doc.object_get(args_node, "observer")
+            if obs_n >= 0:
+                var pv = _parse_vec3_arg(doc, obs_n, obs)
+                if pv[0]:
+                    obs = pv[1]
+            var tgt_n = doc.object_get(args_node, "target")
+            if tgt_n >= 0:
+                var pv2 = _parse_vec3_arg(doc, tgt_n, tgt)
+                if pv2[0]:
+                    tgt = pv2[1]
+            cap_r = max(Float32(0.1), Float32(doc.number(doc.object_get(args_node, "capsule_radius"), 0.4)))
+            cap_h = max(Float32(0.5), Float32(doc.number(doc.object_get(args_node, "capsule_height"), 1.8)))
+        var b_opt = studio.app.resources.get_ptr_mut[BrushToolState]()
+        if not b_opt:
+            return (True, '{"ok":false,"error":"brush state unavailable"}')
+        var rep = b_opt.value()[unsafe_offset=0].run_csg_sightline_clearance_audit(obs, tgt, cap_r, cap_h)
+        return (
+            False,
+            '{"ok":true,"direct_los":' + ("true" if rep.direct_los else "false")
+            + ',"los_blocked_distance_m":' + String(Float64(rep.los_blocked_distance_m))
+            + ',"cover_ratio":' + String(Float64(rep.cover_ratio))
+            + ',"longest_sightline_m":' + String(Float64(rep.longest_sightline_m))
+            + ',"clearance_ok":' + ("true" if rep.clearance_ok else "false")
+            + ',"solid_brush_count":' + String(rep.solid_brush_count)
+            + ',"subtractive_brush_count":' + String(rep.subtractive_brush_count) + "}",
+        )
+
+    @no_inline
+    def _tool_brush_csg_export_recipe(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Exports Studio's CSG whitebox brushes as a deterministic Pure-Mojo `BrushLevel` recipe and Valve 220 `.map` text."""
+        if not studio.app.resources.has[BrushToolState]():
+            studio.app.insert_resource(BrushToolState())
+        var raw_out = doc.text(doc.object_get(args_node, "out_path"), "") if args_node >= 0 else String("")
+        var raw_map_out = doc.text(doc.object_get(args_node, "map_out_path"), "") if args_node >= 0 else String("")
+        var b_opt = studio.app.resources.get_ptr[BrushToolState]()
+        if not b_opt:
+            return (True, '{"ok":false,"error":"brush state unavailable"}')
+        ref lvl = b_opt.value()[unsafe_offset=0].csg_level
+        var map_txt = lvl.to_valve220_map()
+        var mojo_src = String(
+            '"""Auto-exported Pure-Mojo CSG BrushLevel recipe (`brush.csg_export_recipe`)."""\n'
+            "from flint.procedural.brush_level import BrushLevel, import_quake_map_brushes\n\n\n"
+            "def build_csg_brush_level() -> BrushLevel:\n"
+            '    var map_text = String('
+            + json_quote(map_txt)
+            + ")\n"
+            + "    return import_quake_map_brushes(map_text, "
+            + json_quote(lvl.name)
+            + ")\n"
+        )
+        var wrote_recipe = False
+        if raw_out.byte_length() > 0:
+            var so: String
+            try:
+                so = sanitize_output_path(self.workspace_root, raw_out)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected out_path: " + String(e)) + "}")
+            var mb = List[UInt8](capacity=mojo_src.byte_length())
+            for b in mojo_src.as_bytes():
+                mb.append(b)
+            wrote_recipe = write_file_durable(so, mb)
+        var wrote_map = False
+        if raw_map_out.byte_length() > 0:
+            var smo: String
+            try:
+                smo = sanitize_output_path(self.workspace_root, raw_map_out)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected map_out_path: " + String(e)) + "}")
+            var mmb = List[UInt8](capacity=map_txt.byte_length())
+            for b in map_txt.as_bytes():
+                mmb.append(b)
+            wrote_map = write_file_durable(smo, mmb)
+        return (
+            False,
+            '{"ok":true,"name":' + json_quote(lvl.name)
+            + ',"brush_count":' + String(len(lvl.brushes))
+            + ',"wrote_recipe":' + ("true" if wrote_recipe else "false")
+            + ',"wrote_map":' + ("true" if wrote_map else "false")
+            + ',"mojo_source":' + json_quote(mojo_src)
+            + ',"valve220_map":' + json_quote(map_txt) + "}",
+        )
+
+    @no_inline
+    def _tool_studio_generate_kimodo_motion(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Generates a Pure-Mojo Kimodo text-to-motion clip in-process (ONNX when `model_dir` has Kimodo weights,
+        procedural SOMA fallback otherwise) and binds it onto the target or selected entity."""
+        var prompt = doc.text(doc.object_get(args_node, "prompt"), "walk forward") if args_node >= 0 else String("walk forward")
+        var raw_model_dir = doc.text(doc.object_get(args_node, "model_dir"), "") if args_node >= 0 else String("")
+        var frames = max(8, min(600, doc.integer(doc.object_get(args_node, "frames"), 60))) if args_node >= 0 else 60
+        var fps = Float32(max(10.0, min(120.0, doc.number(doc.object_get(args_node, "fps"), 30.0)))) if args_node >= 0 else Float32(30.0)
+        var target_eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id") if args_node >= 0 else -1
+        var safe_model_dir = String("")
+        if raw_model_dir.byte_length() > 0:
+            try:
+                safe_model_dir = _sanitize_workspace_path(self.workspace_root, raw_model_dir, allow_root_dir=True)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected model_dir: " + String(e)) + "}")
+        var res = studio.run_kimodo_generation(prompt, frames, UInt32(1337), safe_model_dir, fps, target_eid)
+        return (
+            False,
+            '{"ok":' + ("true" if res[0] else "false")
+            + ',"prompt":' + json_quote(prompt)
+            + ',"frames":' + String(res[1])
+            + ',"channels":' + String(res[2])
+            + ',"used_onnx":' + ("true" if res[3] else "false")
+            + ',"entity_id":' + String(target_eid if target_eid >= 0 else studio.selected_entity_id)
+            + ',"status":' + json_quote(res[4]) + "}",
+        )
+
+    @no_inline
     def _tool_ide_open(
         self,
         doc: JsonDocument,
@@ -11349,6 +11698,10 @@ struct McpServerV2(Movable, McpTransportHandler):
         var wfc_nz = max(0, min(8, doc.integer(doc.object_get(args_node, "wfc_nz") if args_node >= 0 else -1, 3)))
         var seed = doc.integer(doc.object_get(args_node, "seed") if args_node >= 0 else -1, 42)
         var spawn_ents = doc.boolean(doc.object_get(args_node, "spawn") if args_node >= 0 else -1, True)
+        var do_ecology = doc.boolean(doc.object_get(args_node, "ecology") if args_node >= 0 else -1, True)
+        var biome_name = doc.text(doc.object_get(args_node, "biome") if args_node >= 0 else -1, "temperate")
+        var eco_gens = max(1, min(12, doc.integer(doc.object_get(args_node, "ecology_generations") if args_node >= 0 else -1, 4)))
+        var eco_max = max(16, min(1024, doc.integer(doc.object_get(args_node, "ecology_max_plants") if args_node >= 0 else -1, 128)))
 
         var graph = WorldRecipeGraph()
         var t_id = graph.add_node("terrain", RECIPE_OP_TERRAIN, seed)
@@ -11356,6 +11709,11 @@ struct McpServerV2(Movable, McpTransportHandler):
         _ = graph.set_param(t_id, "cell_size", max(Float32(0.5), cell_m), 0.5, 16.0)
         _ = graph.set_param(t_id, "height_scale", max(Float32(0.5), amp_m), 0.5, 64.0)
         _ = graph.set_param(t_id, "erosion_droplets", Float32(rain_drops), 0.0, 5000.0)
+
+        if do_ecology:
+            var eco_deps = List[Int](capacity=1)
+            eco_deps.append(t_id)
+            _ = graph.add_ecology_node("ecology", biome_name, eco_gens, eco_max, seed + 17, eco_deps)
 
         if wfc_nx > 0 and wfc_nz > 0:
             graph.wfc_tileset = WfcTileSet.settlement_preset()
@@ -11371,6 +11729,8 @@ struct McpServerV2(Movable, McpTransportHandler):
         var wfc_eid = -1
         var terrain_tris = out.terrain_mesh.triangle_count()
         var wfc_tris = out.settlement_mesh.triangle_count()
+        var eco_plants = len(out.ecology_result.plants)
+        var eco_batches = len(out.ecology_batches.batches)
         if spawn_ents:
             var rend_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
             if terrain_tris > 0:
@@ -11428,6 +11788,10 @@ struct McpServerV2(Movable, McpTransportHandler):
             + String(terrain_tris)
             + ',"wfc_triangles":'
             + String(wfc_tris)
+            + ',"ecology_plants":'
+            + String(eco_plants)
+            + ',"ecology_batches":'
+            + String(eco_batches)
             + ',"terrain_entity_id":'
             + String(terrain_eid)
             + ',"wfc_entity_id":'
@@ -12860,6 +13224,8 @@ def _studio2_tool_is_mutating(tool_name: String) -> Bool:
         or tool_name == "studio.gate_define"
         or tool_name == "studio.ratchet_verify"
         or tool_name == "brush.configure_and_stroke"
+        or tool_name == "brush.csg_import_map"
+        or tool_name == "studio.generate_kimodo_motion"
         or tool_name == "world.build_recipe"
         or tool_name == "world.erode_terrain"
         or tool_name == "world.generate_wfc"
@@ -12910,10 +13276,14 @@ def _studio2_augment_tools_list_json(base: String, structured: Bool) -> String:
     extra += ',{"name":"studio.gate_define","description":"Configures deterministic QualityGateContract thresholds for AgentCritic (spatial floating/penetration, exposure, FLIP mean, PIE violations).","inputSchema":{"type":"object","properties":{"max_floating":{"type":"integer"},"max_penetrations":{"type":"integer"},"max_flip_mean":{"type":"number"},"max_playtest_violations":{"type":"integer"}}}}'
     extra += ',{"name":"studio.ratchet_verify","description":"Runs deterministic AgentCritic evaluation (FLIP diff + exposure + semantic + PIE invariants), ratcheting baseline forward with optional A/B split PNG or rolling back regressions.","inputSchema":{"type":"object","properties":{"reference_path":{"type":"string"},"ab_output_path":{"type":"string"},"auto_rollback":{"type":"boolean"},"floating_count":{"type":"integer"},"penetration_count":{"type":"integer"},"playtest_violations":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"}}}}'
     extra += ',{"name":"profiler.capture_frame_breakdown","description":"Returns live CPU/GPU frame timings, AaaRenderGraph VkQueryPool pass timings (AaaGpuPassTiming), OffsetAllocator VRAM aliasing savings (RgAliasingMetrics), and bottleneck summary.","inputSchema":{"type":"object","properties":{}}}'
-    extra += ',{"name":"brush.configure_and_stroke","description":"Configures the Viewport Brush Suite (foliage, decal, sdf, ai_lasso) and applies deterministic world-space strokes.","inputSchema":{"type":"object","properties":{"mode":{"type":"string"},"radius_m":{"type":"number"},"strength":{"type":"number"},"subtractive":{"type":"boolean"},"prompt_hint":{"type":"string"},"points":{"type":"array"}}}}'
+    extra += ',{"name":"brush.configure_and_stroke","description":"Configures the Viewport Brush Suite (foliage, decal, sdf, ai_lasso, csg) and applies deterministic world-space strokes.","inputSchema":{"type":"object","properties":{"mode":{"type":"string"},"radius_m":{"type":"number"},"strength":{"type":"number"},"subtractive":{"type":"boolean"},"prompt_hint":{"type":"string"},"points":{"type":"array"}}}}'
     extra += ',{"name":"brush.get_ai_region","description":"Returns the active painted 3D AI-region lasso bounding volume, polygon, and contained editor_ids for targeted agent scene dressing.","inputSchema":{"type":"object","properties":{}}}'
+    extra += ',{"name":"brush.csg_import_map","description":"Imports a Quake / TrenchBroom Valve 220 .map text or workspace file into Studio CSG whitebox brushes and materializes per-material submeshes + static BVH colliders.","inputSchema":{"type":"object","properties":{"map_text":{"type":"string"},"map_path":{"type":"string"},"name":{"type":"string"},"materialize":{"type":"boolean"}}}}'
+    extra += ',{"name":"brush.csg_audit","description":"Runs CSG sightline LOS, hard-cover ratio, and standing capsule clearance audit on Studio CSG whitebox brushes.","inputSchema":{"type":"object","properties":{"observer":{"type":"array"},"target":{"type":"array"},"capsule_radius":{"type":"number"},"capsule_height":{"type":"number"}}}}'
+    extra += ',{"name":"brush.csg_export_recipe","description":"Exports Studio CSG whitebox brushes as a deterministic Pure-Mojo BrushLevel recipe and Valve 220 .map text.","inputSchema":{"type":"object","properties":{"out_path":{"type":"string"},"map_out_path":{"type":"string"}}}}'
+    extra += ',{"name":"studio.generate_kimodo_motion","description":"Generates a Pure-Mojo Kimodo text-to-motion clip in-process (ONNX when model_dir is provided, procedural SOMA fallback otherwise) and binds it to the target or selected entity.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"model_dir":{"type":"string"},"frames":{"type":"integer"},"fps":{"type":"number"},"entity_id":{"type":"integer"},"editor_id":{"type":"integer"}}}}'
     extra += ',{"name":"ide.open","description":"Opens a workspace-confined Mojo source location (path, line, col) in Studio CodeDrawer and forwards an authenticated HTTP POST to sketch_live.py /api/ide/open when connected.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"col":{"type":"integer"},"open_external":{"type":"boolean"},"bridge_url":{"type":"string"},"bridge_token":{"type":"string"}}}}'
-    extra += ',{"name":"world.build_recipe","description":"Builds and evaluates a deterministic WorldRecipeGraph DAG (terrain, erosion, WFC settlement) into live Studio entities.","inputSchema":{"type":"object","properties":{"grid_size":{"type":"integer"},"cell_size_m":{"type":"number"},"amplitude_m":{"type":"number"},"droplets":{"type":"integer"},"wfc_nx":{"type":"integer"},"wfc_nz":{"type":"integer"},"seed":{"type":"integer"},"spawn":{"type":"boolean"}}}}'
+    extra += ',{"name":"world.build_recipe","description":"Builds and evaluates a deterministic WorldRecipeGraph DAG (terrain, erosion, forest succession ecology, WFC settlement) into live Studio entities.","inputSchema":{"type":"object","properties":{"grid_size":{"type":"integer"},"cell_size_m":{"type":"number"},"amplitude_m":{"type":"number"},"droplets":{"type":"integer"},"wfc_nx":{"type":"integer"},"wfc_nz":{"type":"integer"},"ecology":{"type":"boolean"},"biome":{"type":"string"},"ecology_generations":{"type":"integer"},"ecology_max_plants":{"type":"integer"},"seed":{"type":"integer"},"spawn":{"type":"boolean"}}}}'
     extra += ',{"name":"world.erode_terrain","description":"Generates a TerrainField and runs hydraulic + thermal erosion, spawning the resulting live NativeMesh in Studio.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"grid_size":{"type":"integer"},"cell_size_m":{"type":"number"},"amplitude_m":{"type":"number"},"droplets":{"type":"integer"},"thermal_iters":{"type":"integer"},"seed":{"type":"integer"}}}}'
     extra += ',{"name":"world.generate_wfc","description":"Runs 3D WfcGrid3D settlement Wave Function Collapse and spawns the merged architectural mesh into Studio.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"nx":{"type":"integer"},"ny":{"type":"integer"},"nz":{"type":"integer"},"cell_size":{"type":"number"},"seed":{"type":"integer"},"origin":{"type":"array"}}}}'
     extra += ',{"name":"gameplay.configure_entity","description":"Attaches/configures flint.gameplay CombatStateComponent, HitboxComponent, HurtboxComponent, QuestLogComponent, and InventoryComponent on a live Studio entity.","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"max_hp":{"type":"number"},"max_stamina":{"type":"number"},"base_damage":{"type":"number"},"hitbox":{"type":"boolean"},"hurtbox":{"type":"boolean"},"quest_log":{"type":"boolean"},"quest_id":{"type":"string"},"inventory":{"type":"boolean"}}}}'

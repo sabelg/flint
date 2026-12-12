@@ -264,10 +264,25 @@ from flint.studio.flook_drawer import (
     draw_flook_drawer,
     draw_flook_viewport_wipe_overlay,
 )
+from flint.procedural.world_recipe import (
+    RECIPE_OP_TERRAIN,
+    RECIPE_OP_WFC_SETTLEMENT,
+    WorldRecipeGraph,
+)
+from flint.render.shader_dsl import ShaderDsl
+from flint.render.surface_shader import (
+    SURFACE_SHADING_PBR_STANDARD,
+    SurfaceShader,
+    SurfaceShaderInputs,
+    SurfaceShaderOutputs,
+)
 from flint.studio.graph_inspector_panel import (
     GRAPH_ACT_EJECT_MOJO,
     GRAPH_ACT_PARAM_TWEAKED,
+    GRAPH_ACT_REEVAL_RECIPE,
     GRAPH_MODE_BEHAVIOR_TREE,
+    GRAPH_MODE_SHADER_IR,
+    GRAPH_MODE_WORLD_RECIPE,
     GraphInspectorState,
     draw_graph_inspector_panel,
 )
@@ -410,6 +425,14 @@ from flint.ui.theme import (
     rgba8_scale_alpha,
     rgba8_with_alpha,
 )
+
+
+def _ui_default_pbr_shader_eval(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var tint = dsl.param_color("base_color", Vec3(0.75, 0.72, 0.68))
+    var rgh = dsl.param_float("roughness", Float32(0.45), Float32(0.04), Float32(1.0))
+    var met = dsl.param_float("metallic", Float32(0.05), Float32(0.0), Float32(1.0))
+    var tex = inp.sample_grad(inp.uv)
+    return SurfaceShaderOutputs(base_color=tex * tint, roughness=rgh, metallic=met)
 
 
 def _studio_hierarchy_row(
@@ -1827,20 +1850,20 @@ def emit_studio_ui_draw_list(
     var q_border = studio.ui_ctx.studio_theme.border_control
     var q_text = studio.ui_ctx.studio_theme.text_primary
     var q_accent = studio.ui_ctx.studio_theme.accent_primary
-    if studio.quad_view.enabled and vp.w >= Float32(160.0) and vp.h >= Float32(120.0):
-        var sx = vp.x + vp.w * studio.quad_view.split_x
-        var sy = vp.y + vp.h * studio.quad_view.split_y
+    if studio.viewport_ctrl.quad_view.enabled and vp.w >= Float32(160.0) and vp.h >= Float32(120.0):
+        var sx = vp.x + vp.w * studio.viewport_ctrl.quad_view.split_x
+        var sy = vp.y + vp.h * studio.viewport_ctrl.quad_view.split_y
         studio.ui_ctx.draw_list.add_line(sx, vp.y, sx, vp.bottom(), Float32(1.5), q_border)
         studio.ui_ctx.draw_list.add_line(vp.x, sy, vp.right(), sy, Float32(1.5), q_border)
         for pi in range(4):
-            ref pane = studio.quad_view.panes[pi]
+            ref pane = studio.viewport_ctrl.quad_view.panes[pi]
             if pane.active:
                 var lx = pane.rect.x + Float32(8.0)
                 var ly = pane.rect.y + Float32(6.0)
                 studio.ui_ctx.draw_list.add_rect(lx - Float32(3.0), ly - Float32(1.0), Float32(92.0), Float32(16.0), rgba8(12, 16, 22, 185), Float32(3.0))
                 studio.ui_ctx._draw_text(pane.label, lx, ly + Float32(1.0), Float32(10.0), q_text)
-    if studio.quad_view.pip_enabled and studio.quad_view.pip_pane.active:
-        ref pip = studio.quad_view.pip_pane
+    if studio.viewport_ctrl.quad_view.pip_enabled and studio.viewport_ctrl.quad_view.pip_pane.active:
+        ref pip = studio.viewport_ctrl.quad_view.pip_pane
         studio.ui_ctx.draw_list.add_rect_styled(
             pip.rect.x, pip.rect.y, pip.rect.w, pip.rect.h,
             rgba8(12, 16, 22, 160), q_accent, Float32(6.0), Float32(1.5), Float32(1.0), UI_FLAG_BORDER,
@@ -3551,6 +3574,12 @@ def emit_studio_ui_draw_list(
         var pie_fps = 60
         var synth_req = False
         var tl_toast = String("")
+        var tl_do_undo = tl_undo_clicked
+        var tl_do_redo = tl_redo_clicked
+        var tl_tx_ready = False
+        var tl_tx_before = String("")
+        var tl_tx_after = String("")
+        var tl_tx_label = String("")
         if tl_ptr:
             ref tstate = tl_ptr.value()[unsafe_offset=0]
             # Auto-bind project combat/motion `.json` presets once (or on explicit button click)
@@ -3561,7 +3590,7 @@ def emit_studio_ui_draw_list(
                         var full_p = ent_p if ent_p.startswith("/") else (studio.project_root + "/" + ent_p)
                         try:
                             var ct = CombatTiming(full_p)
-                            tstate.bind_combat_timing(ct)
+                            tstate.bind_combat_timing(ct, source_path=full_p)
                             if bind_combat_clicked:
                                 tl_toast = "Bound CombatTiming preset: " + ent_p
                             break
@@ -3577,7 +3606,7 @@ def emit_studio_ui_draw_list(
                         var full_p = ent_p if ent_p.startswith("/") else (studio.project_root + "/" + ent_p)
                         try:
                             var mseq = MotionSequence(full_p)
-                            tstate.bind_motion_sequence(mseq)
+                            tstate.bind_motion_sequence(mseq, source_path=full_p)
                             if bind_motion_clicked:
                                 tl_toast = "Bound MotionSequence preset: " + ent_p
                             break
@@ -3586,12 +3615,6 @@ def emit_studio_ui_draw_list(
                 if bind_motion_clicked and tl_toast.byte_length() == 0:
                     tstate.bound_motion_preset = True
                     tl_toast = "MotionCues sub-lane synced (" + String(len(tstate.motion_cue_frames)) + " cues)"
-            if tl_undo_clicked:
-                if tstate.undo_timeline():
-                    tl_toast = "Undid timeline edit"
-            elif tl_redo_clicked:
-                if tstate.redo_timeline():
-                    tl_toast = "Redid timeline edit"
             var tl_act = draw_timeline_panel(
                 studio.ui_ctx,
                 tstate,
@@ -3600,6 +3623,17 @@ def emit_studio_ui_draw_list(
             )
             if tl_act.mutated:
                 studio.mark_dirty(True)
+                if tstate.combat_source_path.byte_length() > 0:
+                    _ = tstate.save_combat_timing_json()
+                if tstate.motion_source_path.byte_length() > 0:
+                    _ = tstate.save_motion_sequence_json()
+            if tstate.has_pending_tx and (tl_act.mutated or not studio.ui_ctx.mouse_down_l):
+                var pending_tx = tstate.take_pending_timeline_tx()
+                if pending_tx[0]:
+                    tl_tx_ready = True
+                    tl_tx_before = pending_tx[1]
+                    tl_tx_after = pending_tx[2]
+                    tl_tx_label = pending_tx[3]
             if tl_act.scrubbed or (tstate.playing and studio.anim_mode != UI_ANIM_INSTANT):
                 var ev = (
                     tstate.scrub_to(tl_act.scrub_time_sec)
@@ -3652,6 +3686,14 @@ def emit_studio_ui_draw_list(
                         do_pie_forward = True
             if tl_act.synthesize_requested:
                 synth_req = True
+        if tl_tx_ready:
+            _ = studio.record_timeline_edit_tx(tl_tx_before, tl_tx_after, tl_tx_label)
+        if tl_do_undo:
+            if studio.undo():
+                tl_toast = "Undid timeline edit"
+        elif tl_do_redo:
+            if studio.redo():
+                tl_toast = "Redid timeline edit"
         if do_pie_rewind:
             _ = studio.rewind_pie_to_timeline_frame(pie_target_frame)
         elif do_pie_forward:
@@ -3766,14 +3808,21 @@ def emit_studio_ui_draw_list(
         var gi_ptr = studio.app.resources.get_ptr_mut[GraphInspectorState]()
         var eject_path = String("")
         var eject_src = String("")
+        var tweaked_param_raw = String("")
         var tweaked_param_name = String("")
         var tweaked_param_val = Float32(0.0)
         var tweaked_owner_node = -1
         var tweaked_mode = -1
+        var reeval_toast = String("")
         if gi_ptr:
             ref gi_state = gi_ptr.value()[unsafe_offset=0]
-            # Auto-sync live BehaviorTreeComponent badges without overwriting `gi_state.params` every frame
-            if gi_state.mode == GRAPH_MODE_BEHAVIOR_TREE and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
+            # Auto-populate live Shader IR / BehaviorTree / WorldRecipe tabs on demand without overwriting active tweaks
+            if gi_state.mode == GRAPH_MODE_SHADER_IR and (not gi_state.has_cached_shader_ir or len(gi_state.nodes) == 0):
+                var sh_name = studio.active_shader_name if studio.active_shader_name.byte_length() > 0 else String("studio_pbr")
+                var sh = SurfaceShader(sh_name, _ui_default_pbr_shader_eval, shading_model=SURFACE_SHADING_PBR_STANDARD)
+                var sh_ir = sh.compile_ir()
+                gi_state.load_shader_ir(sh_ir)
+            elif gi_state.mode == GRAPH_MODE_BEHAVIOR_TREE and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
                 var sel_ent = studio.resolve_entity(studio.selected_entity_id)
                 if sel_ent.valid():
                     var bt_opt = studio.app.world.get_ptr[BehaviorTreeComponent](sel_ent)
@@ -3786,6 +3835,16 @@ def emit_studio_ui_draw_list(
                             studio.entities[studio.selected_entity_id].name,
                             studio.selected_entity_id,
                         )
+            elif gi_state.mode == GRAPH_MODE_WORLD_RECIPE and (not gi_state.has_cached_world_recipe or len(gi_state.nodes) == 0):
+                var wr_def = WorldRecipeGraph()
+                var t_id = wr_def.add_node("Terrain", RECIPE_OP_TERRAIN, 1337)
+                _ = wr_def.set_param(t_id, "amplitude_m", Float32(10.0), Float32(1.0), Float32(40.0))
+                var w_in = List[Int](capacity=1)
+                w_in.append(t_id)
+                _ = wr_def.add_ecology_node("Ecology", "temperate", 4, 192, 1338, w_in)
+                _ = wr_def.add_node("Settlement", RECIPE_OP_WFC_SETTLEMENT, 1339, w_in)
+                _ = wr_def.evaluate()
+                gi_state.load_world_recipe(wr_def)
             var gi_act = draw_graph_inspector_panel(
                 studio.ui_ctx,
                 gi_state,
@@ -3796,18 +3855,58 @@ def emit_studio_ui_draw_list(
                 eject_path = gi_act.ejected_path
                 eject_src = gi_act.ejected_source
             elif gi_act.kind == GRAPH_ACT_PARAM_TWEAKED and gi_act.param_index >= 0 and gi_act.param_index < len(gi_state.params):
-                tweaked_param_name = "graph." + gi_state.params[gi_act.param_index].name
+                tweaked_param_raw = gi_state.params[gi_act.param_index].name
+                tweaked_param_name = "graph." + tweaked_param_raw
                 tweaked_param_val = gi_act.param_value
                 tweaked_owner_node = gi_state.params[gi_act.param_index].owner_node_id
                 tweaked_mode = gi_state.mode
+            elif gi_act.kind == GRAPH_ACT_REEVAL_RECIPE and gi_state.has_cached_world_recipe:
+                var wr_eval = gi_state.cached_world_recipe.evaluate()
+                var wr_copy = gi_state.cached_world_recipe.copy()
+                gi_state.load_world_recipe(wr_copy)
+                reeval_toast = (
+                    "Re-evaluated WorldRecipe ("
+                    + String(len(gi_state.cached_world_recipe.nodes))
+                    + " nodes, "
+                    + String(wr_eval.terrain_mesh.triangle_count() + wr_eval.settlement_mesh.triangle_count())
+                    + " tris, "
+                    + String(len(wr_eval.ecology_result.plants))
+                    + " plants)"
+                )
         if tweaked_param_name.byte_length() > 0:
             _ = studio.pie_tweaks.number(tweaked_param_name, tweaked_param_val, Float32(-1000.0), Float32(1000.0))
-            if tweaked_mode == GRAPH_MODE_BEHAVIOR_TREE and tweaked_owner_node >= 0 and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
+            if tweaked_mode == GRAPH_MODE_SHADER_IR and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
+                var sel_ent = studio.resolve_entity(studio.selected_entity_id)
+                if sel_ent.valid():
+                    var mat_m = studio.app.world.get_ptr_mut[MaterialOverrideComponent](sel_ent)
+                    var low_p = FlintStudioState._ascii_lower(tweaked_param_raw)
+                    if mat_m:
+                        ref mc = mat_m.value()[unsafe_offset=0]
+                        mc.enabled = True
+                        if low_p.find("rough") >= 0:
+                            mc.roughness = max(Float32(0.04), min(Float32(1.0), tweaked_param_val))
+                        elif low_p.find("metal") >= 0:
+                            mc.metallic = max(Float32(0.0), min(Float32(1.0), tweaked_param_val))
+                        elif low_p.find("clearcoat") >= 0:
+                            mc.clearcoat = max(Float32(0.0), min(Float32(1.0), tweaked_param_val))
+                        elif low_p.find("opac") >= 0:
+                            mc.opacity = max(Float32(0.0), min(Float32(1.0), tweaked_param_val))
+                        elif low_p.find("color") >= 0 or low_p.find("tint") >= 0:
+                            var c = max(Float32(0.0), min(Float32(1.0), tweaked_param_val))
+                            mc.base_color = Vec3(c, c, c)
+                        studio.mark_dirty(True)
+            elif tweaked_mode == GRAPH_MODE_BEHAVIOR_TREE and tweaked_owner_node >= 0 and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
                 var sel_ent = studio.resolve_entity(studio.selected_entity_id)
                 if sel_ent.valid():
                     var bt_m = studio.app.world.get_ptr_mut[BehaviorTreeComponent](sel_ent)
                     if bt_m and tweaked_owner_node < len(bt_m.value()[unsafe_offset=0].tree.nodes):
                         bt_m.value()[unsafe_offset=0].tree.nodes[tweaked_owner_node].param_f32 = tweaked_param_val
+                        studio.mark_dirty(True)
+            elif tweaked_mode == GRAPH_MODE_WORLD_RECIPE:
+                studio.mark_dirty(True)
+        if reeval_toast.byte_length() > 0:
+            studio.mark_dirty(True)
+            studio.push_toast(reeval_toast, 0, 2.2)
         if eject_path.byte_length() > 0 and eject_src.byte_length() > 0:
             var abs_ej = eject_path
             if studio.project_root.byte_length() > 0 and not abs_ej.startswith("/"):

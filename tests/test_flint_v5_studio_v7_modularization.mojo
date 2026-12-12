@@ -49,7 +49,9 @@ from flint.studio.agent_bus import ROLE_QA_PLAYTESTER
 from flint.studio.agent_director import AgentSessionIdentity, DirectorGraph, NODE_RUNNING
 from flint.studio.agent_memory import AgentMemoryStore
 from flint.studio.audio_deck_panel import AudioDeckPanelState
+from flint.studio.brush_tool import BRUSH_MODE_CSG, BrushToolState
 from flint.studio.code_drawer import CodeTab
+from flint.studio.combat_editor import CombatTimeline
 from flint.studio.coop_controller import (
     decode_coop_presence_packet,
     encode_coop_presence_packet,
@@ -57,17 +59,25 @@ from flint.studio.coop_controller import (
 from flint.studio.gizmo import project_world_to_viewport_ortho
 from flint.studio.graph_inspector_panel import (
     GRAPH_MODE_BEHAVIOR_TREE,
+    GRAPH_MODE_SHADER_IR,
     GRAPH_MODE_WORLD_RECIPE,
     GraphInspectorState,
 )
 from flint.studio.ide_pty import IdePty
 from flint.studio.ide_view import strip_ansi_escapes
-from flint.studio.picking import MarqueeSelectionRect, VisBufferGpuPicker
+from flint.studio.picking import MAX_BOX_SLOTS, MarqueeSelectionRect, VisBufferGpuPicker
 from flint.studio.source_editor import EmbeddedIde
 from flint.studio.studio_app import FlintStudioState
 from flint.studio.studio_mcp_handlers import McpServerV2
 from flint.studio.timeline_panel import TimelineCurveTrack, TimelinePanelState
 from flint.studio.viewport_controller import StudioViewportController
+from flint.render.shader_dsl import ShaderDsl
+from flint.render.surface_shader import (
+    SURFACE_SHADING_PBR_STANDARD,
+    SurfaceShader,
+    SurfaceShaderInputs,
+    SurfaceShaderOutputs,
+)
 from flint.ui.draw_list import UiDrawList
 from flint.ui.flexbox_dock import RectF
 
@@ -209,21 +219,36 @@ def test_graph_inspector_and_timeline_fixes() raises:
     var ct_bytes = _str_bytes('{"version":1,"fps":60,"impact":6,"close":12,"chain":18,"end":24,"reach":2.1}')
     assert_true(write_bytes(tmp_ct_path, ct_bytes))
     var ct = CombatTiming(tmp_ct_path)
-    tl.bind_combat_timing(ct)
+    tl.bind_combat_timing(ct, source_path=tmp_ct_path)
     assert_true(tl.bound_combat_preset)
     assert_equal(tl.combat_impact_frame, 6)
+    # Two-way CombatTiming JSON write-back
+    assert_true(tl.move_combat_marker(0, 8))
+    assert_true(tl.save_combat_timing_json(), "Timeline must write CombatTiming edits back to source JSON")
+    var ct_reloaded = CombatTiming(tmp_ct_path)
+    assert_equal(ct_reloaded.impact, 8)
 
     var seq = MotionSequence("examples/motion/fixtures/hero_ledge.motion.json")
     tl.bind_motion_sequence(seq)
     assert_true(tl.bound_motion_preset)
 
-    tl.push_undo_snapshot()
-    var orig_len = tl.duration_sec
-    tl.duration_sec = Float32(22.0)
-    assert_true(tl.undo_timeline(), "Timeline undo must restore snapshot")
-    assert_true(tl.duration_sec > orig_len - Float32(0.01) and tl.duration_sec < orig_len + Float32(0.01))
-    assert_true(tl.redo_timeline(), "Timeline redo must re-apply snapshot")
-    assert_true(tl.duration_sec > Float32(21.9) and tl.duration_sec < Float32(22.1))
+    # Unified Timeline Undo/Redo via StudioApp's EditorUndoStack (TX_TIMELINE_EDIT)
+    var tl_studio = FlintStudioState(headless=True)
+    tl_studio.app.insert_resource(tl^)
+    var tl_p = tl_studio.app.resources.get_ptr_mut[TimelinePanelState]()
+    assert_true(Bool(tl_p))
+    var orig_len = tl_p.value()[unsafe_offset=0].duration_sec
+    tl_p.value()[unsafe_offset=0].begin_timeline_tx("Resize Timeline")
+    tl_p.value()[unsafe_offset=0].duration_sec = Float32(22.0)
+    var pend = tl_p.value()[unsafe_offset=0].take_pending_timeline_tx()
+    assert_true(pend[0], "Timeline must emit pending TX_TIMELINE_EDIT delta")
+    assert_true(tl_studio.record_timeline_edit_tx(pend[1], pend[2], pend[3]))
+    assert_true(tl_studio.undo(), "Unified Studio Ctrl+Z must undo timeline edit")
+    var tl_u = tl_studio.app.resources.get_ptr[TimelinePanelState]()
+    assert_true(tl_u.value()[unsafe_offset=0].duration_sec > orig_len - Float32(0.01) and tl_u.value()[unsafe_offset=0].duration_sec < orig_len + Float32(0.01))
+    assert_true(tl_studio.redo(), "Unified Studio Ctrl+Y must redo timeline edit")
+    var tl_r = tl_studio.app.resources.get_ptr[TimelinePanelState]()
+    assert_true(tl_r.value()[unsafe_offset=0].duration_sec > Float32(21.9) and tl_r.value()[unsafe_offset=0].duration_sec < Float32(22.1))
 
 
 def test_motion_editor_migrated_off_wayland() raises:
@@ -532,6 +557,105 @@ def test_memory_ttl_bm25_and_critic_diff_loop() raises:
     assert_true(composed.find("[Recent Scene Diff]") >= 0, "compose_agent_prompt must inject recent scene diff")
 
 
+def _v8_test_shader_eval(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var tint = dsl.param_color("base_color", Vec3(0.7, 0.5, 0.3))
+    var rgh = dsl.param_float("roughness", Float32(0.35), Float32(0.04), Float32(1.0))
+    var met = dsl.param_float("metallic", Float32(0.25), Float32(0.0), Float32(1.0))
+    var tex = inp.sample_grad(inp.uv)
+    return SurfaceShaderOutputs(base_color=tex * tint, roughness=rgh, metallic=met)
+
+
+def test_v8_studio_tracks_1_2_3() raises:
+    # 1. Single-op EDLT v2 redo & pre-edit capture on StudioApp undo/redo
+    var st = FlintStudioState(headless=True)
+    var eid = st.spawn_entity("V8UndoBox", Vec3(1.0, 2.0, 3.0))
+    assert_true(eid >= 0)
+    var orig_rot = st.entities[eid].rotation
+    var orig_scl = st.entities[eid].scale
+    assert_true(st.set_entity_transform(eid, Vec3(9.0, 2.0, 3.0), orig_rot, orig_scl))
+    assert_true(st.undo(), "Undo move must restore pre-edit position")
+    assert_true(st.entities[eid].translation.x < Float32(1.5))
+    assert_true(st.redo(), "Redo move must re-apply and decode single-op EDLT cleanly")
+    assert_true(st.entities[eid].translation.x > Float32(8.5))
+
+    # 2. Full 18-bit MAX_BOX_SLOTS + per-request additive/toggle modifier preservation
+    assert_equal(MAX_BOX_SLOTS, 262144)
+    var picker = VisBufferGpuPicker()
+    var r1 = picker.request_box_pick(MarqueeSelectionRect(10, 10, 80, 80, True, False))
+    var h1 = List[Int]()
+    h1.append(42)
+    picker.push_software_box_pick_result(r1, h1^)
+    var res1 = picker.take_completed_box_pick_with_modifiers()
+    assert_true(res1[0] and res1[1] == r1)
+    assert_equal(len(res1[2]), 1)
+    assert_equal(res1[2][0], 42)
+    assert_true(res1[3], "Per-request additive modifier must survive async harvest")
+    assert_false(res1[4], "Per-request toggle modifier must survive async harvest")
+
+    # 3. ViewportController pane routing & zero shoulder offset when offscreen pane bound
+    st.bind_pane_texture_slot(0, 7)
+    var sh_off = st.panel_centre_shoulder_offset(Float32(6.0))
+    assert_true(sh_off.x == Float32(0.0) and sh_off.y == Float32(0.0) and sh_off.z == Float32(0.0))
+    st.viewport_ctrl.quad_view.enabled = True
+    st.sync_offscreen_viewports()
+    var routed = st.route_viewport_pick(Float32(100.0), Float32(100.0))
+    assert_true(routed[0] >= 0 and routed[0] < 4)
+
+    # 4. BRUSH_MODE_CSG materialization into live per-material submeshes & static BVH colliders
+    var bt_st = BrushToolState()
+    bt_st.active = True
+    bt_st.set_mode(BRUSH_MODE_CSG)
+    _ = bt_st.apply_stamp(Vec3(0.0, 1.0, 0.0), Vec3(0.0, 1.0, 0.0))
+    assert_true(bt_st.pending_csg_dirty())
+    st.app.insert_resource(bt_st^)
+    var flushed = st.flush_brush_strokes_to_scene()
+    assert_true(flushed[2] >= 1, "BRUSH_MODE_CSG must materialize live submesh entities")
+
+    # 5. IdePty streaming ANSI stripping & split UTF-8 multi-byte reassembly
+    var pty = IdePty()
+    var chunk1 = List[UInt8]()
+    chunk1.append(UInt8(0x1B))
+    chunk1.append(UInt8(ord("[")))
+    chunk1.append(UInt8(ord("3")))
+    chunk1.append(UInt8(ord("6")))
+    chunk1.append(UInt8(ord("m")))
+    chunk1.append(UInt8(ord("A")))
+    chunk1.append(UInt8(0xE2))  # first byte of U+2713 '✓' (E2 9C 93)
+    var chunk2 = List[UInt8]()
+    chunk2.append(UInt8(0x9C))
+    chunk2.append(UInt8(0x93))
+    chunk2.append(UInt8(0x1B))
+    chunk2.append(UInt8(ord("[")))
+    chunk2.append(UInt8(ord("0")))
+    chunk2.append(UInt8(ord("m")))
+    chunk2.append(UInt8(ord("\n")))
+    _ = pty.ingest_output_bytes(chunk1)
+    _ = pty.ingest_output_bytes(chunk2)
+    var lines = pty.visible_scrollback_lines(4)
+    assert_true(len(lines) >= 1)
+    assert_equal(lines[0], "A✓")
+
+    # 6. GraphInspectorState real ShaderIrGraph traversal in eject_to_mojo()
+    var sh = SurfaceShader("v8_traversed_pbr", _v8_test_shader_eval, shading_model=SURFACE_SHADING_PBR_STANDARD)
+    var sh_ir = sh.compile_ir()
+    var gi = GraphInspectorState()
+    gi.load_shader_ir(sh_ir)
+    assert_equal(gi.mode, GRAPH_MODE_SHADER_IR)
+    var sh_ej = gi.eject_to_mojo()
+    assert_true(sh_ej[1].find("def eval_ejected_surface") >= 0 and sh_ej[1].find("v8_traversed_pbr") >= 0, sh_ej[1])
+    assert_true(sh_ej[1].find("SurfaceShaderOutputs.pbr(") < 0, "Shader IR eject must emit traversed IR, not hardcoded stub")
+    assert_true(sh_ej[1].find("var s_") >= 0 and sh_ej[1].find("dsl.fmul(") >= 0 and sh_ej[1].find("var out = SurfaceShaderOutputs()") >= 0, sh_ej[1])
+
+    # 7. CombatTimeline delegates through TimelinePanelState
+    var ct_path = "/tmp/flint_v8_combat_delegate.json"
+    var ct_del_bytes = _str_bytes('{"version":1,"fps":60,"impact":5,"close":11,"chain":17,"end":23,"reach":2.0}')
+    assert_true(write_bytes(ct_path, ct_del_bytes))
+    var c_ed = CombatTimeline(0, 600, 0, 24, ct_path)
+    c_ed.bind_preset(CombatTiming(ct_path), ct_path)
+    assert_true(c_ed.timeline.bound_combat_preset)
+    assert_equal(c_ed.timeline.combat_impact_frame, 5)
+
+
 def main() raises:
     test_audio_deck_dirty_gating_and_stems()
     test_code_drawer_incremental_lex_and_terminal()
@@ -541,4 +665,5 @@ def main() raises:
     test_coop_udp_transport_and_unified_undo()
     test_authenticated_multi_agent_hmac_loop()
     test_memory_ttl_bm25_and_critic_diff_loop()
-    print("[PASS] test_flint_v5_studio_v7_modularization (all 8 Stream F audit groups verified)")
+    test_v8_studio_tracks_1_2_3()
+    print("[PASS] test_flint_v5_studio_v7_modularization (all 9 Stream F + v8 audit groups verified)")

@@ -24,7 +24,18 @@ from std.ffi import external_call
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.assets.server import AssetServer
+from flint.assets.sfm_io import (
+    SfmBinaryImage,
+    SfmCameraIntrinsics,
+    SfmImagePose,
+    SfmPoint3D,
+    SfmTrackedPoint3D,
+    write_colmap_cameras_bin,
+    write_colmap_images_bin,
+    write_colmap_points3d_bin,
+)
 from flint.core.jobs import JobPool
+from flint.core.math import Quat, Vec3
 from flint.devtools.acp_client import ACP_READY, AE_SERVICE, AcpClient, PipeProcess, parse_command_argv
 from flint.devtools.job_runner import (
     JOB_FAILED,
@@ -73,6 +84,9 @@ from flint.studio.agent_critic import AgentCritic
 from flint.studio.agent_director import (
     DIRECTOR_STAGE_LAYOUT,
     DirectorGraph,
+    close_hmac_secret_fd,
+    format_mcp_servers_with_secret_fd,
+    provision_hmac_secret_fd,
     role_allows_mcp_tool,
 )
 from flint.studio.agent_memory import AgentMemoryStore
@@ -881,6 +895,194 @@ def test_wave2a_mcp_security_director_critic_and_avc1() raises:
     assets.close()
 
 
+def test_v8_agent_memory_director_critic_and_mcp_tracks() raises:
+    print("  [10/10] v8: query-scoped memory digest, HMAC secret_fd + PID match, CSG/Kimodo/COLMAP.bin/MeshQA/Ecology...")
+    var ws = _tmp_dir("v8_tracks")
+    var studio = FlintStudioState(
+        project_root=ws, headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=320, height=200, worker_threads=0
+    )
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(workspace_root=ws)
+    mcp.require_initialize = True
+    var raw_init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
+    _ = mcp.handle_jsonrpc(raw_init, studio, assets, pool)
+
+    # 1. poll_agent_runtime preserves query-scoped BM25 memory_digest across ticks
+    studio.ensure_memory_loaded()
+    var m_ptr = studio.app.resources.get_ptr_mut[AgentMemoryStore]()
+    assert_true(Bool(m_ptr))
+    _ = m_ptr.value()[unsafe_offset=0].upsert_decision(
+        key="lighting.cathedral",
+        value="shafted amber volumetric sunbeams",
+        category="lookdev",
+        pinned=False,
+        tags="lighting,cathedral",
+    )
+    for fi in range(8):
+        _ = m_ptr.value()[unsafe_offset=0].upsert_decision(
+            key="audio.filler_" + String(fi),
+            value="footstep gravel foley " + String(fi),
+            category="audio",
+            pinned=False,
+        )
+    m_ptr.value()[unsafe_offset=0].set_active_query("cathedral volumetric lighting")
+    studio.agent_runtime.memory_digest = m_ptr.value()[unsafe_offset=0].render_digest_preserving_query()
+    assert_true(studio.agent_runtime.memory_digest.find("lighting.cathedral") >= 0)
+    studio.poll_agent_runtime(Float32(0.016))
+    assert_true(
+        studio.agent_runtime.memory_digest.find("lighting.cathedral") >= 0,
+        "poll_agent_runtime must NOT overwrite query-scoped memory_digest with query=''",
+    )
+
+    # 2. FLINT_MCP_HMAC_SECRET_FD provisioning + SO_PEERCRED peer PID matching in sync_director_auth_sessions
+    var auth_s = McpSessionAuth(UInt64(1337))
+    var sfd = provision_hmac_secret_fd(auth_s)
+    assert_true(sfd >= 0, "provision_hmac_secret_fd must create a readable secret fd")
+    var mcp_cfg = format_mcp_servers_with_secret_fd("flint-studio", "/tmp/flint_test.sock", sfd, "sess_v8_pid")
+    assert_true(mcp_cfg.find("FLINT_MCP_HMAC_SECRET_FD") >= 0, mcp_cfg)
+    assert_true(mcp_cfg.find(String(sfd)) >= 0, mcp_cfg)
+    close_hmac_secret_fd(sfd)
+
+    var dg = DirectorGraph.brief_to_playable("v8 pid match", workspace_trusted=True)
+    var st_res = dg.begin_stage_authenticated(DIRECTOR_STAGE_LAYOUT, UInt64(777), 1, "sess_pid_test", UInt64(101))
+    assert_true(st_res[0], st_res[1])
+    var my_pid = Int(external_call["getpid", Int32]())
+    assert_true(dg.bind_session_peer_pid("sess_pid_test", my_pid))
+    assert_true(dg.find_session_by_pid(my_pid) >= 0, "DirectorGraph.find_session_by_pid must match bound PID")
+    studio.app.insert_resource(dg^)
+    mcp.set_client_peer_pid(77, my_pid)
+    _ = mcp.sync_director_auth_sessions(studio)
+    var found_bound = False
+    for ci in range(len(mcp.client_sessions)):
+        if mcp.client_sessions[ci].client_key == 77 and mcp.client_sessions[ci].director_session_id == "sess_pid_test":
+            found_bound = True
+            break
+    assert_true(found_bound, "sync_director_auth_sessions must bind socket client matched via SO_PEERCRED peer_pid")
+
+    # 3. place_creative_result uses live viewport pixels for AgentCritic & sets creative_asset_index_dirty
+    var cr_eid = studio.spawn_entity("CreativeTestTarget", Vec3(0.0, 0.5, 0.0))
+    var run_dir = ws + "/creative/runs/run_v8_prop"
+    _ = make_dirs(run_dir)
+    var flmat_path = run_dir + "/creative_v8_prop.flmat"
+    var flmat_b = _bytes('{"version":1,"name":"v8_copper","base_color":[0.72,0.45,0.32],"roughness":0.42,"metallic":0.85}')
+    assert_true(write_bytes(flmat_path, flmat_b))
+    studio.creative.reviewed_id = "run_v8_prop"
+    studio.creative.artifact = "creative_v8_prop.flmat"
+    studio._capture_cache_px.clear()
+    studio._capture_cache_w = 0
+    studio._capture_cache_h = 0
+    studio.creative_asset_index_dirty = False
+    var placed = studio.place_creative_result(target=cr_eid, enforce_critic=True)
+    assert_true(placed >= 0 and cr_eid >= 0)
+    assert_true(studio.creative_asset_index_dirty, "Approved creative placement must flag AssetIndex dirty for refresh")
+
+    # 4. CSG MCP tools: brush.csg_import_map, brush.csg_audit, brush.csg_export_recipe
+    var v220_map = String(
+        '{\n"classname" "worldspawn"\n{\n'
+        '( 0 0 0 ) ( 0 64 0 ) ( 64 0 0 ) concrete [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1\n'
+        '( 0 0 64 ) ( 64 0 64 ) ( 0 64 64 ) concrete [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1\n'
+        '( 0 0 0 ) ( 64 0 0 ) ( 0 0 64 ) concrete [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1\n'
+        '( 0 64 0 ) ( 0 64 64 ) ( 64 64 0 ) concrete [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1\n'
+        '( 0 0 0 ) ( 0 0 64 ) ( 0 64 0 ) concrete [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1\n'
+        '( 64 0 0 ) ( 64 64 0 ) ( 64 0 64 ) concrete [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1\n'
+        '}\n}\n'
+    )
+    var map_b = _bytes(v220_map)
+    _ = write_bytes(ws + "/arena.map", map_b)
+    var csg_imp = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"brush.csg_import_map","arguments":{"map_path":"arena.map","name":"v8_arena","materialize":true}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(csg_imp.find('\\"ok\\":true') >= 0 and csg_imp.find('\\"imported_brushes\\":1') >= 0, csg_imp)
+    var csg_aud = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"brush.csg_audit","arguments":{"observer":[0,0,-8],"target":[0,0,8]}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(csg_aud.find('\\"ok\\":true') >= 0 and csg_aud.find('\\"solid_brush_count\\":1') >= 0, csg_aud)
+    var csg_exp = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"brush.csg_export_recipe","arguments":{"out_path":"arena_recipe.mojo"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(csg_exp.find('\\"ok\\":true') >= 0 and csg_exp.find('\\"wrote_recipe\\":true') >= 0, csg_exp)
+
+    # 5. studio.generate_kimodo_motion in-process MCP handler
+    var kim_r = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"studio.generate_kimodo_motion","arguments":{"prompt":"hero jogs forward","frames":36,"fps":30}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(kim_r.find('\\"ok\\":true') >= 0 and kim_r.find('\\"frames\\":36') >= 0, kim_r)
+
+    # 6. mesh.analyze_and_repair (watertight + BVH 3D printability) & mesh.benchmark_compare
+    var mq_r = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"mesh.analyze_and_repair","arguments":{"preset":"mounting_plate","repair":true,"watertight":true}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(
+        mq_r.find('\\"ok\\":true') >= 0
+        and mq_r.find('\\"printable\\":') >= 0
+        and mq_r.find('\\"signed_volume\\":') >= 0
+        and mq_r.find('\\"holes_filled\\":') >= 0,
+        mq_r,
+    )
+    var mb_r = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"mesh.benchmark_compare","arguments":{"pred_preset":"mounting_plate","gt_preset":"mounting_plate","points":256}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(mb_r.find('\\"ok\\":true') >= 0 and mb_r.find('\\"pred_mesh_count\\":1') >= 0, mb_r)
+
+    # 7. COLMAP binary (.bin) loader via scene.import_sfm_poses
+    var col_dir = ws + "/colmap_bin_test"
+    _ = make_dirs(col_dir)
+    var cams = List[SfmCameraIntrinsics]()
+    cams.append(SfmCameraIntrinsics(1, "PINHOLE", 640, 480, Float32(500.0), Float32(500.0), Float32(320.0), Float32(240.0)))
+    var imgs = List[SfmBinaryImage]()
+    imgs.append(SfmBinaryImage(SfmImagePose(1, 1, "frame_0001.png", 0.0, Vec3(0.0, 1.5, 4.0), Quat.identity(), True)))
+    imgs.append(SfmBinaryImage(SfmImagePose(2, 1, "frame_0002.png", 1.0, Vec3(1.0, 1.5, 4.0), Quat.identity(), True)))
+    var pts = List[SfmTrackedPoint3D]()
+    pts.append(SfmTrackedPoint3D(SfmPoint3D(1, Vec3(0.0, 0.5, 0.0), Vec3(0.8, 0.7, 0.6), Float32(0.2))))
+    var cams_b = write_colmap_cameras_bin(cams)
+    var imgs_b = write_colmap_images_bin(imgs)
+    var pts_b = write_colmap_points3d_bin(pts)
+    assert_true(write_bytes(col_dir + "/cameras.bin", cams_b))
+    assert_true(write_bytes(col_dir + "/images.bin", imgs_b))
+    assert_true(write_bytes(col_dir + "/points3D.bin", pts_b))
+    var sfm_r = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"scene.import_sfm_poses","arguments":{"colmap_dir":"colmap_bin_test","refine":false}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(sfm_r.find('\\"ok\\":true') >= 0 and sfm_r.find("colmap_bin:") >= 0, sfm_r)
+
+    # 8. world.build_recipe includes RECIPE_OP_ECOLOGY
+    var wr_r = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"world.build_recipe","arguments":{"grid_size":10,"droplets":20,"wfc_nx":2,"wfc_nz":2,"ecology":true,"spawn":false}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(
+        wr_r.find('\\"ok\\":true') >= 0
+        and wr_r.find('\\"node_count\\":3') >= 0
+        and wr_r.find('\\"ecology_plants\\":') >= 0,
+        wr_r,
+    )
+    assets.close()
+
+
 def main() raises:
     print("============================================================")
     print(" FLINT STUDIO AGENT / PROCESS-LAYER HARDENING SUITE")
@@ -894,4 +1096,5 @@ def main() raises:
     test_mcp_deferred_items()
     test_untrusted_toml_agent_and_no_shell_exec()
     test_wave2a_mcp_security_director_critic_and_avc1()
-    print("[PASS] All 9 agent hardening suites PASSED!")
+    test_v8_agent_memory_director_critic_and_mcp_tracks()
+    print("[PASS] All 10 agent hardening + v8 suites PASSED!")

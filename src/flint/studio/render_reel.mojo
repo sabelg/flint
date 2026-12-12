@@ -21,8 +21,8 @@ from flint.assets.model import NativeMesh
 from flint.core.math import Vec3
 from flint.platform.os import make_dirs, parent_directory, write_file_durable
 from flint.sketch.stage_capture import write_animated_gif
-from flint.studio.mp4_muxer import write_mp4_avc1_video
-from flint.studio.video_render import synthesize_beat_pcm_i16, write_y4m_video
+from flint.studio.mp4_muxer import Mp4StreamWriter
+from flint.studio.video_render import synthesize_beat_pcm_slice_i16, write_y4m_video
 
 
 comptime REEL_PASS_CORAL_HERO: Int = 0
@@ -713,6 +713,98 @@ def _write_str_file(path: String, text: String) -> Bool:
     return write_file_durable(path, buf)
 
 
+def _analyze_reel_frame_step(
+    mut sheet: ReelBeatSheet,
+    fi: Int,
+    cur: List[UInt32],
+    prev: List[UInt32],
+    width: Int,
+    height: Int,
+    cut_threshold: Float32,
+):
+    """Streaming single-frame beat/cut/luma/colourfulness accumulator (O(1) frame RAM)."""
+    var step_x = max(1, width // 64)
+    var step_y = max(1, height // 64)
+    var luma_sum = Float64(0.0)
+    var rg_sum = Float64(0.0)
+    var yb_sum = Float64(0.0)
+    var diff_sum = Float64(0.0)
+    var cnt = 0
+    for y in range(0, height, step_y):
+        var row = y * width
+        for x in range(0, width, step_x):
+            var idx = row + x
+            var p = cur[idx]
+            var r = Float64((p >> 16) & 255) / 255.0
+            var g = Float64((p >> 8) & 255) / 255.0
+            var b = Float64(p & 255) / 255.0
+            luma_sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+            rg_sum += abs(r - g)
+            yb_sum += abs(0.5 * (r + g) - b)
+            if fi > 0 and idx < len(prev):
+                var q = prev[idx]
+                var pr = Float64((q >> 16) & 255) / 255.0
+                var pg = Float64((q >> 8) & 255) / 255.0
+                var pb = Float64(q & 255) / 255.0
+                diff_sum += (abs(r - pr) + abs(g - pg) + abs(b - pb)) / 3.0
+            cnt += 1
+    var inv_c = 1.0 / Float64(max(1, cnt))
+    var mot = Float32(diff_sum * inv_c) if fi > 0 else Float32(0.0)
+    var lum = Float32(luma_sum * inv_c)
+    var col = Float32(sqrt((rg_sum * inv_c) * (rg_sum * inv_c) + (yb_sum * inv_c) * (yb_sum * inv_c)))
+    sheet.motion_energy.append(mot)
+    sheet.brightness.append(lum)
+    sheet.colorfulness.append(col)
+    if fi > 0 and mot >= cut_threshold:
+        sheet.cut_frames.append(fi)
+
+
+def _finalize_reel_beat_shots(mut sheet: ReelBeatSheet, nf: Int):
+    """Partitions accumulated per-frame motion/luma/colourfulness curves into paced shots."""
+    sheet.frame_count = nf
+    sheet.duration_sec = Float32(nf) / Float32(sheet.fps)
+    if nf <= 0:
+        return
+    var starts = List[Int]()
+    starts.append(0)
+    for ci in range(len(sheet.cut_frames)):
+        starts.append(sheet.cut_frames[ci])
+    for si in range(len(starts)):
+        var s0 = starts[si]
+        var s1 = starts[si + 1] if (si + 1 < len(starts)) else nf
+        var m_sum = Float32(0.0)
+        var l_sum = Float32(0.0)
+        var c_sum = Float32(0.0)
+        var first_half_m = Float32(0.0)
+        var second_half_m = Float32(0.0)
+        var mid = s0 + max(1, (s1 - s0) // 2)
+        var fh_n = 0
+        var sh_n = 0
+        for fi in range(s0, s1):
+            var m = sheet.motion_energy[fi] if fi > s0 else Float32(0.0)
+            m_sum += m
+            l_sum += sheet.brightness[fi]
+            c_sum += sheet.colorfulness[fi]
+            if fi > s0:
+                if fi < mid:
+                    first_half_m += m
+                    fh_n += 1
+                else:
+                    second_half_m += m
+                    sh_n += 1
+        var n_shot = Float32(max(1, s1 - s0))
+        var m1 = first_half_m / Float32(max(1, fh_n))
+        var m2 = second_half_m / Float32(max(1, sh_n))
+        var pacing = String("steady")
+        if m2 > m1 * Float32(1.25) + Float32(0.005):
+            pacing = "accel_into_cut"
+        elif m1 > m2 * Float32(1.25) + Float32(0.005):
+            pacing = "ease_out"
+        sheet.shots.append(
+            ReelShot(si, s0, s1, m_sum / n_shot, l_sum / n_shot, c_sum / n_shot, pacing)
+        )
+
+
 def render_product_reel(
     mesh: NativeMesh,
     cfg: ReelConfig,
@@ -723,16 +815,63 @@ def render_product_reel(
     timeline_png_out: String = "",
     mp4_out: String = "",
     mp4_with_audio: Bool = True,
+    mp4_qp: Int = 26,
 ) -> ReelRenderResult:
-    """Renders all 4 product-reel passes, analyzes beats/cuts, and writes requested outputs."""
+    """Renders all 4 product-reel passes, streams H.264/AVC MP4 via `Mp4StreamWriter` in O(1) frame RAM,
+    analyzes beats/cuts incrementally, and writes requested outputs."""
     var res = ReelRenderResult()
-    var frames = List[List[UInt32]](capacity=cfg.frames)
-    for fi in range(cfg.frames):
-        var t = Float32(fi) / Float32(max(1, cfg.frames - 1))
-        frames.append(render_reel_frame(mesh, t, cfg.width, cfg.height))
+    var need_all_frames = gif_out.byte_length() > 0 or y4m_out.byte_length() > 0
+    var effective_mp4_out = mp4_out if mp4_out.byte_length() > 0 else cfg.mp4_out
+    var want_mp4 = effective_mp4_out.byte_length() > 0
+    var n_frames = max(0, cfg.frames)
 
-    var sheet = analyze_reel_frames(frames, cfg.width, cfg.height, cfg.fps, cfg.cut_threshold)
-    res.frames_rendered = len(frames)
+    var mp4_writer = Mp4StreamWriter(
+        effective_mp4_out,
+        cfg.width,
+        cfg.height,
+        fps=max(1, cfg.fps),
+        keyframe_interval=min(30, max(1, cfg.fps)),
+        audio_sample_rate=22050 if mp4_with_audio else 0,
+        chunk_frames=max(1, min(15, max(1, n_frames))),
+        qp=mp4_qp,
+    )
+    var mp4_open_ok = False
+    var mp4_stream_ok = True
+    if want_mp4 and n_frames > 0:
+        mp4_open_ok = mp4_writer.open()
+        if not mp4_open_ok:
+            mp4_stream_ok = False
+    var total_audio = max(1024, Int(max(Float32(0.1), Float32(max(1, n_frames)) / Float32(max(1, cfg.fps))) * Float32(22050))) if mp4_with_audio else 0
+    var audio_cursor = 0
+
+    var frames = List[List[UInt32]](capacity=n_frames if need_all_frames else 0)
+    var prev_frame = List[UInt32]()
+    var sheet = ReelBeatSheet(cfg.fps)
+
+    for fi in range(n_frames):
+        var t = Float32(fi) / Float32(max(1, n_frames - 1))
+        var cur = render_reel_frame(mesh, t, cfg.width, cfg.height)
+        _analyze_reel_frame_step(sheet, fi, cur, prev_frame, cfg.width, cfg.height, cfg.cut_threshold)
+        if want_mp4 and mp4_open_ok:
+            if mp4_with_audio:
+                var target_a = ((fi + 1) * total_audio) // max(1, n_frames)
+                if target_a > audio_cursor:
+                    var pcm_slice = synthesize_beat_pcm_slice_i16(
+                        audio_cursor, target_a - audio_cursor, Float32(120.0), 22050
+                    )
+                    if not mp4_writer.push_audio_pcm(pcm_slice):
+                        mp4_stream_ok = False
+                    audio_cursor = target_a
+            if not mp4_writer.push_video_frame(cur):
+                mp4_stream_ok = False
+        if need_all_frames:
+            prev_frame = cur.copy()
+            frames.append(cur^)
+        else:
+            prev_frame = cur^
+
+    _finalize_reel_beat_shots(sheet, n_frames)
+    res.frames_rendered = n_frames
     res.detected_cuts = len(sheet.cut_frames)
     res.shot_count = len(sheet.shots)
     res.beats_json = reel_beats_to_json(sheet)
@@ -748,12 +887,16 @@ def render_product_reel(
         if pdir.byte_length() > 0:
             _ = make_dirs(pdir)
         res.wrote_y4m = write_y4m_video(y4m_out, frames, cfg.width, cfg.height, cfg.fps)
-    var effective_mp4_out = mp4_out if mp4_out.byte_length() > 0 else cfg.mp4_out
-    if effective_mp4_out.byte_length() > 0:
-        var pcm = synthesize_beat_pcm_i16(Float32(cfg.frames) / Float32(cfg.fps), Float32(120.0), 22050) if mp4_with_audio else List[Int16]()
-        var mres = write_mp4_avc1_video(effective_mp4_out, frames, cfg.width, cfg.height, cfg.fps, pcm, 22050, False)
-        res.wrote_mp4 = mres[0]
-        res.mp4_bytes = mres[1]
+    if want_mp4:
+        if mp4_open_ok and mp4_stream_ok:
+            var mres = mp4_writer.finish()
+            res.wrote_mp4 = mres[0]
+            res.mp4_bytes = mres[1]
+        else:
+            if mp4_open_ok:
+                _ = mp4_writer.finish()
+            res.wrote_mp4 = False
+            res.mp4_bytes = 0
     if html_out.byte_length() > 0:
         res.wrote_html = _write_str_file(html_out, export_reel_preview_html(cfg.name, res.beats_json))
     if beats_out.byte_length() > 0:

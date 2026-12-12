@@ -17,6 +17,7 @@ from flint.platform.os import make_dirs, parent_directory, write_file_durable
 from flint.sketch.stage_capture import write_animated_gif
 from flint.studio.mp4_muxer import (
     Jpeg420EncoderContext,
+    Mp4StreamWriter,
     encode_mp4_avc1_bytes,
     encode_mp4_video,
     encode_mp4_video_argb,
@@ -508,12 +509,14 @@ def render_programmatic_video(
     preview_html_out: String = "",
     mp4_out: String = "",
     mp4_quality: Int = -999999,
-    use_avc1: Bool = False,
+    use_avc1: Bool = True,
     mp4_with_audio: Bool = True,
+    mp4_qp: Int = 26,
 ) -> VideoRenderResult:
     """Renders all frames deterministically and writes any requested `.mp4`, `.gif`, `.y4m`, `.wav`, `.svg`, or `.html`.
-    Pass `use_avc1=True` to emit Pure-Mojo H.264/AVC (`avc1`) BT.709 A/V MP4 via `write_mp4_avc1_av_video`,
-    or leave `use_avc1=False` for legacy MJPEG `mp4v` compatibility."""
+    Defaults to `use_avc1=True`, streaming Pure-Mojo H.264/AVC (`avc1`) BT.709 A/V MP4 directly via
+    `Mp4StreamWriter` inside the per-frame render loop (O(1) ARGB frame RAM), or pass `use_avc1=False`
+    for legacy MJPEG `mp4v` compatibility."""
     var effective_mp4_q = cfg.mp4_quality if mp4_quality == -999999 else mp4_quality
     if (
         not is_valid_video_preset(cfg.preset)
@@ -525,6 +528,8 @@ def render_programmatic_video(
         or cfg.bpm <= Float32(0.0)
         or effective_mp4_q < 0
         or effective_mp4_q > 100
+        or mp4_qp < 0
+        or mp4_qp > 51
     ):
         return VideoRenderResult(
             False, cfg.preset, 0, False, False, False, False, False, 0, 0, False, 0
@@ -536,6 +541,7 @@ def render_programmatic_video(
     var effective_mp4_out = mp4_out if mp4_out.byte_length() > 0 else cfg.mp4_out
     var want_mp4 = effective_mp4_out.byte_length() > 0
     var need_raster = gif_out.byte_length() > 0 or y4m_out.byte_length() > 0
+    var stream_avc1 = want_mp4 and use_avc1
     var stream_mp4 = want_mp4 and (not use_avc1) and (not need_raster)
     var need_all_svg = preview_html_out.byte_length() > 0
     var target_svg_i = max(0, min(n_frames - 1, svg_frame_idx))
@@ -547,18 +553,50 @@ def render_programmatic_video(
     var svg_frames = List[String]()
     var single_svg = String("")
 
+    var avc_audio_sr = 22050 if mp4_with_audio else 0
+    var avc_total_audio = max(1024, Int(max(Float32(0.1), Float32(n_frames) / Float32(fps)) * Float32(22050))) if mp4_with_audio else 0
+    var avc_audio_cursor = 0
+    var avc_writer = Mp4StreamWriter(
+        effective_mp4_out,
+        w,
+        h,
+        fps=fps,
+        keyframe_interval=min(30, max(1, fps)),
+        audio_sample_rate=avc_audio_sr,
+        chunk_frames=max(1, min(15, n_frames)),
+        qp=mp4_qp,
+    )
+    var avc_open_ok = False
+    if stream_avc1:
+        avc_open_ok = avc_writer.open()
+        if not avc_open_ok:
+            mp4_stream_ok = False
+
     for fi in range(n_frames):
         var clk = FrameClock(fi, fps, n_frames)
         var cv = build_video_frame(cfg.preset, clk, w, h, cfg.bpm)
-        if need_raster:
-            raster_frames.append(rasterize_frame_argb(cv))
-        elif stream_mp4:
+        if need_raster or stream_avc1 or stream_mp4:
             var px = rasterize_frame_argb(cv)
-            var sample = mp4_ctx.encode_frame(px, w, h, cv.width)
-            if len(sample) > 0:
-                mp4_encoded.append(sample^)
-            else:
-                mp4_stream_ok = False
+            if stream_avc1 and avc_open_ok:
+                if mp4_with_audio:
+                    var target_a = ((fi + 1) * avc_total_audio) // n_frames
+                    if target_a > avc_audio_cursor:
+                        var pcm_slice = synthesize_beat_pcm_slice_i16(
+                            avc_audio_cursor, target_a - avc_audio_cursor, cfg.bpm, 22050
+                        )
+                        if not avc_writer.push_audio_pcm(pcm_slice):
+                            mp4_stream_ok = False
+                        avc_audio_cursor = target_a
+                if not avc_writer.push_video_frame(px):
+                    mp4_stream_ok = False
+            elif stream_mp4:
+                var sample = mp4_ctx.encode_frame(px, w, h, cv.width)
+                if len(sample) > 0:
+                    mp4_encoded.append(sample^)
+                else:
+                    mp4_stream_ok = False
+            if need_raster:
+                raster_frames.append(px^)
         if need_all_svg:
             var s = export_frame_svg(cv)
             if fi == target_svg_i:
@@ -587,15 +625,16 @@ def render_programmatic_video(
         if not wrote_y4m:
             ok = False
     if want_mp4:
-        if use_avc1:
-            var avc_res: Tuple[Bool, Int]
-            if need_raster and len(raster_frames) == n_frames:
-                var pcm = synthesize_beat_pcm_i16(Float32(n_frames) / Float32(fps), cfg.bpm, 22050) if mp4_with_audio else List[Int16]()
-                avc_res = write_mp4_avc1_video(effective_mp4_out, raster_frames, w, h, fps, pcm, 22050, False)
+        if stream_avc1:
+            if avc_open_ok and mp4_stream_ok:
+                var fin = avc_writer.finish()
+                wrote_mp4 = fin[0]
+                mp4_bytes = fin[1]
             else:
-                avc_res = write_mp4_avc1_av_video(effective_mp4_out, cfg, include_audio=mp4_with_audio)
-            wrote_mp4 = avc_res[0]
-            mp4_bytes = avc_res[1]
+                if avc_open_ok:
+                    _ = avc_writer.finish()
+                wrote_mp4 = False
+                mp4_bytes = 0
             if not wrote_mp4:
                 ok = False
         elif stream_mp4:
@@ -643,15 +682,16 @@ def render_programmatic_video(
     )
 
 
-def synthesize_beat_pcm_i16(
-    duration_sec: Float32, bpm: Float32 = 120.0, sample_rate: Int = 22050
+def synthesize_beat_pcm_slice_i16(
+    start_sample: Int, count: Int, bpm: Float32 = 120.0, sample_rate: Int = 22050
 ) -> List[Int16]:
-    """Synthesize beat-synced 16-bit mono PCM samples for MP4 `soun` audio track muxing."""
+    """Synthesize a phase-continuous slice of beat-synced 16-bit mono PCM samples for streaming MP4 muxing."""
     var sr = max(8000, sample_rate)
-    var n_samples = max(1024, Int(max(Float32(0.1), duration_sec) * Float32(sr)))
-    var out = List[Int16](capacity=n_samples)
+    var n = max(0, count)
+    var out = List[Int16](capacity=n)
     var beat_sec = Float32(60.0) / max(Float32(40.0), bpm)
-    for i in range(n_samples):
+    for k in range(n):
+        var i = start_sample + k
         var t = Float32(i) / Float32(sr)
         var beat_phase = t - floor(t / beat_sec) * beat_sec
         var kick_env = exp(-beat_phase * Float32(18.0))
@@ -662,21 +702,55 @@ def synthesize_beat_pcm_i16(
     return out^
 
 
+def synthesize_beat_pcm_i16(
+    duration_sec: Float32, bpm: Float32 = 120.0, sample_rate: Int = 22050
+) -> List[Int16]:
+    """Synthesize beat-synced 16-bit mono PCM samples for MP4 `soun` audio track muxing."""
+    var sr = max(8000, sample_rate)
+    var n_samples = max(1024, Int(max(Float32(0.1), duration_sec) * Float32(sr)))
+    return synthesize_beat_pcm_slice_i16(0, n_samples, bpm, sr)
+
+
 def write_mp4_avc1_av_video(
     path: String,
     cfg: VideoRenderConfig,
     include_audio: Bool = True,
     use_co64: Bool = False,
+    qp: Int = 26,
 ) -> Tuple[Bool, Int]:
-    """Render a `VideoRenderConfig` preset to a Pure-Mojo H.264/AVC (`avc1`) BT.709 A/V `.mp4`."""
+    """Stream a `VideoRenderConfig` preset directly to Pure-Mojo H.264/AVC (`avc1`) BT.709 A/V `.mp4` via `Mp4StreamWriter`."""
+    _ = use_co64
     var w = max(16, cfg.width & (~1))
     var h = max(16, cfg.height & (~1))
     var fps = max(1, cfg.fps)
     var n_frames = max(1, cfg.total_frames)
-    var frames = List[List[UInt32]](capacity=n_frames)
+    var writer = Mp4StreamWriter(
+        path,
+        w,
+        h,
+        fps=fps,
+        keyframe_interval=min(30, max(1, fps)),
+        audio_sample_rate=22050 if include_audio else 0,
+        chunk_frames=max(1, min(15, n_frames)),
+        qp=qp,
+    )
+    if not writer.open():
+        return (False, 0)
+    var total_audio = max(1024, Int(max(Float32(0.1), Float32(n_frames) / Float32(fps)) * Float32(22050))) if include_audio else 0
+    var audio_cursor = 0
     for fi in range(n_frames):
         var clk = FrameClock(fi, fps, n_frames)
         var cv = build_video_frame(cfg.preset, clk, w, h, cfg.bpm)
-        frames.append(rasterize_frame_argb(cv))
-    var pcm = synthesize_beat_pcm_i16(Float32(n_frames) / Float32(fps), cfg.bpm, 22050) if include_audio else List[Int16]()
-    return write_mp4_avc1_video(path, frames, w, h, fps, pcm, 22050, use_co64)
+        var px = rasterize_frame_argb(cv)
+        if include_audio:
+            var target_a = ((fi + 1) * total_audio) // n_frames
+            if target_a > audio_cursor:
+                var pcm_slice = synthesize_beat_pcm_slice_i16(audio_cursor, target_a - audio_cursor, cfg.bpm, 22050)
+                if not writer.push_audio_pcm(pcm_slice):
+                    _ = writer.finish()
+                    return (False, 0)
+                audio_cursor = target_a
+        if not writer.push_video_frame(px):
+            _ = writer.finish()
+            return (False, 0)
+    return writer.finish()

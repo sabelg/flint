@@ -764,8 +764,11 @@ struct TimelinePanelState(Copyable, Movable, Resource):
     var next_clip_id: Int
     var pie_snap_frames: List[Int]
     var pie_snap_blobs: List[List[UInt8]]
-    var undo_snapshots: List[String]
-    var redo_snapshots: List[String]
+    var pending_tx_before_json: String
+    var pending_tx_label: String
+    var has_pending_tx: Bool
+    var combat_source_path: String
+    var motion_source_path: String
     var bound_combat_preset: Bool
     var bound_motion_preset: Bool
 
@@ -806,8 +809,11 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.next_clip_id = 1
         self.pie_snap_frames = List[Int]()
         self.pie_snap_blobs = List[List[UInt8]]()
-        self.undo_snapshots = List[String]()
-        self.redo_snapshots = List[String]()
+        self.pending_tx_before_json = String("")
+        self.pending_tx_label = String("")
+        self.has_pending_tx = False
+        self.combat_source_path = String("")
+        self.motion_source_path = String("")
         self.bound_combat_preset = False
         self.bound_motion_preset = False
 
@@ -848,36 +854,34 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.next_clip_id = copy.next_clip_id
         self.pie_snap_frames = copy.pie_snap_frames.copy()
         self.pie_snap_blobs = copy.pie_snap_blobs.copy()
-        self.undo_snapshots = copy.undo_snapshots.copy()
-        self.redo_snapshots = copy.redo_snapshots.copy()
+        self.pending_tx_before_json = copy.pending_tx_before_json
+        self.pending_tx_label = copy.pending_tx_label
+        self.has_pending_tx = copy.has_pending_tx
+        self.combat_source_path = copy.combat_source_path
+        self.motion_source_path = copy.motion_source_path
         self.bound_combat_preset = copy.bound_combat_preset
         self.bound_motion_preset = copy.bound_motion_preset
 
-    def push_undo_snapshot(mut self):
-        """Captures the current `.flseq` v3 timeline state into the bounded timeline UndoStack."""
-        var snap = self.to_flseq_json()
-        if len(self.undo_snapshots) > 0 and self.undo_snapshots[len(self.undo_snapshots) - 1] == snap:
-            return
-        self.undo_snapshots.append(snap^)
-        if len(self.undo_snapshots) > 64:
-            _ = self.undo_snapshots.pop(0)
-        self.redo_snapshots.clear()
+    def begin_timeline_tx(mut self, label: String = "Timeline Edit"):
+        """Captures pre-edit `.flseq` v3 state for unified `TX_TIMELINE_EDIT` recording on `StudioApp.undo_stack`."""
+        if not self.has_pending_tx:
+            self.pending_tx_before_json = self.to_flseq_json()
+            self.pending_tx_label = label
+            self.has_pending_tx = True
 
-    def undo_timeline(mut self) -> Bool:
-        """Reverts the timeline to the previous snapshot on `undo_snapshots`."""
-        if len(self.undo_snapshots) == 0:
-            return False
-        self.redo_snapshots.append(self.to_flseq_json())
-        var prev = self.undo_snapshots.pop()
-        return self.load_flseq_json(prev)
-
-    def redo_timeline(mut self) -> Bool:
-        """Re-applies an undone timeline snapshot from `redo_snapshots`."""
-        if len(self.redo_snapshots) == 0:
-            return False
-        self.undo_snapshots.append(self.to_flseq_json())
-        var nxt = self.redo_snapshots.pop()
-        return self.load_flseq_json(nxt)
+    def take_pending_timeline_tx(mut self) -> Tuple[Bool, String, String, String]:
+        """Drains pending `(ok, before_json, after_json, label)` for unified `TX_TIMELINE_EDIT` undo recording."""
+        if not self.has_pending_tx:
+            return (False, String(""), String(""), String(""))
+        var before = self.pending_tx_before_json
+        var lbl = self.pending_tx_label if self.pending_tx_label.byte_length() > 0 else String("Timeline Edit")
+        var after = self.to_flseq_json()
+        self.pending_tx_before_json = String("")
+        self.pending_tx_label = String("")
+        self.has_pending_tx = False
+        if before == after:
+            return (False, String(""), String(""), String(""))
+        return (True, before^, after^, lbl^)
 
     def record_pie_snapshot(mut self, frame_idx: Int, blob: List[UInt8]):
         """Stores a bounded PIE world snapshot ring (max 64 keyframes) for clean backward scrubbing."""
@@ -1059,15 +1063,39 @@ struct TimelinePanelState(Copyable, Movable, Resource):
             self.curve_tracks[cidx].muted = self.tracks[track_idx].muted
         return True
 
-    def bind_combat_timing(mut self, timing: CombatTiming):
-        """Docks a `CombatTiming` preset into the Timeline's interactive combat sub-lane."""
+    def bind_combat_timing(mut self, timing: CombatTiming, source_path: String = ""):
+        """Docks a `CombatTiming` preset into the Timeline's interactive combat sub-lane with optional `.json` write-back path."""
         self.combat_fps = max(1, timing.fps)
         self.combat_end_frame = max(4, timing.end)
         self.combat_impact_frame = timing.impact
         self.combat_close_frame = timing.close
         self.combat_chain_frame = timing.chain
         self.combat_reach = timing.reach
+        if source_path.byte_length() > 0:
+            self.combat_source_path = source_path
         self.bound_combat_preset = True
+
+    def sync_to_combat_timing(self, mut timing: CombatTiming):
+        """Writes edited combat sub-lane markers back into a live `CombatTiming` struct."""
+        timing.fps = max(1, self.combat_fps)
+        timing.end = max(4, self.combat_end_frame)
+        timing.impact = self.combat_impact_frame
+        timing.close = self.combat_close_frame
+        timing.chain = self.combat_chain_frame
+        timing.reach = self.combat_reach
+
+    def save_combat_timing_json(self, path_override: String = "") -> Bool:
+        """Two-way write-back: persists edited `CombatTiming` markers to `combat_source_path` (or `path_override`)."""
+        var dst = path_override if path_override.byte_length() > 0 else self.combat_source_path
+        if dst.byte_length() == 0:
+            return False
+        try:
+            var t = CombatTiming(dst)
+            self.sync_to_combat_timing(t)
+            t.save(dst)
+            return True
+        except:
+            return False
 
     def move_combat_marker(mut self, marker_idx: Int, target_frame: Int) -> Bool:
         """Moves combat marker `0=impact`, `1=close`, `2=chain` preserving strict monotonic frame order."""
@@ -1089,8 +1117,8 @@ struct TimelinePanelState(Copyable, Movable, Resource):
             return changed
         return False
 
-    def bind_motion_sequence(mut self, seq: MotionSequence):
-        """Docks a `MotionSequence` preset's cue events & clip overlap into the Timeline's motion sub-lane."""
+    def bind_motion_sequence(mut self, seq: MotionSequence, source_path: String = ""):
+        """Docks a `MotionSequence` preset's cue events & clip overlap into the Timeline's motion sub-lane with `.json` write-back path."""
         self.motion_overlap = max(Float32(0.0), min(Float32(1.0), seq.overlap))
         self.motion_cue_frames.clear()
         self.motion_cue_labels.clear()
@@ -1098,7 +1126,29 @@ struct TimelinePanelState(Copyable, Movable, Resource):
             self.motion_cue_frames.append(seq.events[i].frame)
             var lbl = "Cue#" + String(seq.events[i].kind)
             self.motion_cue_labels.append(lbl)
+        if source_path.byte_length() > 0:
+            self.motion_source_path = source_path
         self.bound_motion_preset = True
+
+    def sync_to_motion_sequence(self, mut seq: MotionSequence):
+        """Writes edited motion overlap & cue frames back into a live `MotionSequence` struct."""
+        seq.overlap = max(Float32(0.0), min(Float32(1.0), self.motion_overlap))
+        var n_ev = min(len(seq.events), len(self.motion_cue_frames))
+        for i in range(n_ev):
+            seq.events[i].frame = self.motion_cue_frames[i]
+
+    def save_motion_sequence_json(self, path_override: String = "") -> Bool:
+        """Two-way write-back: persists edited `MotionSequence` cues & overlap to `motion_source_path` (or `path_override`)."""
+        var dst = path_override if path_override.byte_length() > 0 else self.motion_source_path
+        if dst.byte_length() == 0:
+            return False
+        try:
+            var seq = MotionSequence(dst)
+            self.sync_to_motion_sequence(seq)
+            seq.save(dst)
+            return True
+        except:
+            return False
 
     def add_motionbricks_clip(
         mut self,
@@ -1779,7 +1829,7 @@ def draw_timeline_panel(
         ui.draw_list.add_rect_styled(addk_r.x, addk_r.y, addk_r.w, addk_r.h, theme.l3_hover if addk_hov else theme.l2_card, theme.border_control, Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
         _tl_draw_text(ui.draw_list, font_slot, ui.font, "+Key", addk_r.x + Float32(7.0), addk_r.y + Float32(4.0), Float32(10.0), theme.text_primary)
         if addk_hov and pressed and state.selected_track >= 0 and state.selected_track < len(state.tracks):
-            state.push_undo_snapshot()
+            state.begin_timeline_tx("Timeline +Key")
             _ = state.insert_keyframe_at_playhead(state.selected_track)
             act.mutated = True
             act.mutation_label = String("Timeline +Key")
@@ -1790,7 +1840,7 @@ def draw_timeline_panel(
         ui.draw_list.add_rect_styled(delk_r.x, delk_r.y, delk_r.w, delk_r.h, theme.l3_hover if delk_hov else theme.l2_card, theme.border_subtle, Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
         _tl_draw_text(ui.draw_list, font_slot, ui.font, "-Key", delk_r.x + Float32(7.0), delk_r.y + Float32(4.0), Float32(10.0), theme.text_secondary)
         if delk_hov and pressed and state.selected_kf_idx >= 0:
-            state.push_undo_snapshot()
+            state.begin_timeline_tx("Timeline -Key")
             _ = state.delete_keyframe(state.selected_track, state.selected_kf_idx)
             act.mutated = True
             act.mutation_label = String("Timeline -Key")
@@ -1807,7 +1857,7 @@ def draw_timeline_panel(
 
     # Delete/Backspace shortcut for selected dope-sheet keyframe
     if (ui.key_del_pressed or ui.key_bs_pressed) and state.selected_kf_idx >= 0 and not state.curve_view:
-        state.push_undo_snapshot()
+        state.begin_timeline_tx("Timeline Delete Key")
         _ = state.delete_keyframe(state.selected_track, state.selected_kf_idx)
         act.mutated = True
         act.mutation_label = String("Timeline Delete Key")
@@ -1916,7 +1966,7 @@ def draw_timeline_panel(
         )
         _tl_draw_text(ui.draw_list, font_slot, ui.font, "M", mute_r.x + Float32(5.0), mute_r.y + Float32(2.0), Float32(9.0), theme.text_on_accent if is_muted else theme.text_muted)
         if pressed and mute_hov:
-            state.push_undo_snapshot()
+            state.begin_timeline_tx("Timeline Track Mute")
             _ = state.toggle_track_mute(ti)
             act.mutated = True
             act.mutation_label = String("Timeline Track Mute")
@@ -1940,7 +1990,7 @@ def draw_timeline_panel(
                 var is_sel_cl = (state.selected_track == ti and state.selected_clip_idx == ci)
                 var cl_r = RectF(x0, ry + Float32(3.0), cw, row_h - Float32(6.0))
                 if pressed and not state.curve_view and cl_r.contains(mx, my):
-                    state.push_undo_snapshot()
+                    state.begin_timeline_tx("Timeline Clip Edit")
                     state.selected_track = ti
                     state.selected_clip_idx = ci
                     state.selected_kf_idx = -1
@@ -1980,7 +2030,7 @@ def draw_timeline_panel(
                     prev_kx = kx
                     prev_ky = ky
                 if pressed and not state.curve_view and abs(mx - kx) <= Float32(7.0) and abs(my - ky) <= Float32(8.0):
-                    state.push_undo_snapshot()
+                    state.begin_timeline_tx("Timeline Key Drag")
                     state.selected_track = ti
                     state.selected_kf_idx = ki
                     state.selected_clip_idx = -1
@@ -2010,7 +2060,7 @@ def draw_timeline_panel(
             var mk_cols = [rgba8(244, 63, 94, 255), rgba8(251, 146, 60, 255), rgba8(56, 189, 248, 255)]
             for mi in range(3):
                 if pressed and abs(mx - mk_xs[mi]) <= Float32(7.0) and my >= cy and my <= cy + row_h:
-                    state.push_undo_snapshot()
+                    state.begin_timeline_tx("Timeline Combat Marker")
                     state.combat_selected_marker = mi
                     state.dope_drag_mode = DOPE_DRAG_COMBAT_MARKER
                 var sel_m = state.combat_selected_marker == mi
@@ -2049,7 +2099,7 @@ def draw_timeline_panel(
         if pressed and c_rect.contains(mx, my):
             var hit = state.curve_tracks[ci].hit_test_handle(mx, my, c_rect, visible_dur, t_start=t_start)
             if hit[0] >= 0:
-                state.push_undo_snapshot()
+                state.begin_timeline_tx("Timeline Curve Edit")
                 state.selected_curve_key = hit[0]
                 state.drag_curve_handle = hit[1]
         elif not down:

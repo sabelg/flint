@@ -533,6 +533,7 @@ struct AgentMemoryStore(Copyable, Movable, Resource):
     var baseline_snap: SceneSnapshotDigest
     var last_diff: SemanticSceneDiff
     var next_decision_seq: Int
+    var active_query: String
 
     def __init__(out self, workspace_root: String = ""):
         self.workspace_root = workspace_root
@@ -549,6 +550,7 @@ struct AgentMemoryStore(Copyable, Movable, Resource):
         self.baseline_snap = SceneSnapshotDigest("baseline")
         self.last_diff = SemanticSceneDiff("baseline", "live")
         self.next_decision_seq = 1
+        self.active_query = String("")
 
     def __init__(out self, *, copy: Self):
         self.workspace_root = copy.workspace_root
@@ -561,6 +563,7 @@ struct AgentMemoryStore(Copyable, Movable, Resource):
         self.baseline_snap = copy.baseline_snap.copy()
         self.last_diff = copy.last_diff.copy()
         self.next_decision_seq = copy.next_decision_seq
+        self.active_query = copy.active_query
 
     def memory_dir(self, root_override: String = "") -> String:
         var base = root_override if root_override.byte_length() > 0 else self.workspace_root
@@ -960,9 +963,18 @@ struct AgentMemoryStore(Copyable, Movable, Resource):
             + "}",
         )
 
+    def set_active_query(mut self, query: String):
+        """Stores the current task/stage BM25 query so subsequent digest renders preserve query-scoped retrieval."""
+        self.active_query = query
+
+    def render_digest_preserving_query(self, max_bytes: Int = 1400) -> String:
+        """Renders `<1.5 KB` digest using the preserved `active_query` (never wiping query-scoped BM25 ranking)."""
+        return self.build_preamble_digest(max_bytes, self.active_query)
+
     def render_digest(self, max_bytes: Int = 1400, query: String = "") -> String:
         """Compact `<1.5 KB` project memory digest for ACP session preambles & prompts."""
-        return self.build_preamble_digest(max_bytes, query)
+        var eff_q = query if query.byte_length() > 0 else self.active_query
+        return self.build_preamble_digest(max_bytes, eff_q)
 
     def build_preamble_digest(self, max_bytes: Int = 1400, query: String = "") -> String:
         """Builds a compact project memory digest for ACP session startup & prompts.

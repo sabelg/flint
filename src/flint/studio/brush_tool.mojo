@@ -290,6 +290,9 @@ struct BrushToolState(Copyable, Movable, Resource):
     var sdf_graph: SdfGraph
     var ai_lasso: AiLassoRegion
     var csg_level: BrushLevel
+    var csg_revision: UInt64
+    var committed_csg_revision: UInt64
+    var csg_entity_ids: List[Int]
     var csg_audit_overlay_enabled: Bool
     var last_csg_audit: BrushAuditOverlaySummary
 
@@ -317,6 +320,9 @@ struct BrushToolState(Copyable, Movable, Resource):
         self.sdf_graph = SdfGraph()
         self.ai_lasso = AiLassoRegion()
         self.csg_level = BrushLevel("studio_whitebox")
+        self.csg_revision = UInt64(0)
+        self.committed_csg_revision = UInt64(0)
+        self.csg_entity_ids = List[Int]()
         self.csg_audit_overlay_enabled = False
         self.last_csg_audit = BrushAuditOverlaySummary()
 
@@ -344,6 +350,9 @@ struct BrushToolState(Copyable, Movable, Resource):
         self.sdf_graph = copy.sdf_graph.copy()
         self.ai_lasso = copy.ai_lasso.copy()
         self.csg_level = copy.csg_level.copy()
+        self.csg_revision = copy.csg_revision
+        self.committed_csg_revision = copy.committed_csg_revision
+        self.csg_entity_ids = copy.csg_entity_ids.copy()
         self.csg_audit_overlay_enabled = copy.csg_audit_overlay_enabled
         self.last_csg_audit = copy.last_csg_audit.copy()
 
@@ -356,11 +365,15 @@ struct BrushToolState(Copyable, Movable, Resource):
     def pending_sdf_count(self) -> Int:
         return max(0, len(self.sdf_ops) - self.committed_sdf_count)
 
+    def pending_csg_dirty(self) -> Bool:
+        return self.csg_revision != self.committed_csg_revision
+
     def has_pending_commits(self) -> Bool:
         return (
             self.pending_foliage_count() > 0
             or self.pending_decal_count() > 0
             or self.pending_sdf_count() > 0
+            or self.pending_csg_dirty()
         )
 
     def set_mode(mut self, mode: Int):
@@ -424,6 +437,7 @@ struct BrushToolState(Copyable, Movable, Resource):
             else:
                 _ = self.csg_level.add_box(hit_pos - he, hit_pos + he, "stone")
                 res.undo_label = "CSG Brush Add"
+            self.csg_revision += 1
             res.sdf_ops_added = 1
         else:
             self.ai_lasso.points.append(hit_pos)
@@ -436,6 +450,7 @@ struct BrushToolState(Copyable, Movable, Resource):
     def import_csg_map(mut self, map_text: String, name: String = "studio_imported") -> Int:
         """Imports Quake / TrenchBroom Valve 220 `.map` brushes directly into Studio's CSG whitebox."""
         self.csg_level = import_quake_map_brushes(map_text, name)
+        self.csg_revision += 1
         return len(self.csg_level.brushes)
 
     def run_csg_sightline_clearance_audit(
@@ -506,6 +521,12 @@ struct BrushToolState(Copyable, Movable, Resource):
             + String(len(self.decal_stamps))
             + ',"sdf_op_count":'
             + String(len(self.sdf_ops))
+            + ',"csg_brush_count":'
+            + String(len(self.csg_level.brushes))
+            + ',"csg_revision":'
+            + String(self.csg_revision)
+            + ',"committed_csg_revision":'
+            + String(self.committed_csg_revision)
             + ',"ai_lasso":'
             + self.ai_lasso.to_mcp_json()
             + "}"

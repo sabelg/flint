@@ -515,10 +515,10 @@ def test_pillar1_offscreen_quadview_and_box_picking() raises:
     studio.toggle_ortho_camera()
     assert_true(studio.cam_ortho)
     studio.toggle_quad_view()
-    assert_true(studio.quad_view.enabled)
-    assert_equal(studio.quad_view.active_pane_count(), 4)
+    assert_true(studio.viewport_ctrl.quad_view.enabled)
+    assert_equal(studio.viewport_ctrl.quad_view.active_pane_count(), 4)
     studio.set_pip_viewport(True, Vec3(0.0, 2.0, 5.0), Vec3(0.0, 0.0, 0.0))
-    assert_equal(studio.quad_view.active_pane_count(), 5)
+    assert_equal(studio.viewport_ctrl.quad_view.active_pane_count(), 5)
     print("[PASS] Pillar 1: Offscreen Viewports, Ortho Quad-View, PiP & GPU Box-Picking")
 
 

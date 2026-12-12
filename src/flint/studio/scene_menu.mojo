@@ -56,6 +56,9 @@ struct SceneMenu(Movable):
     var has_project: Bool
     var has_launcher: Bool
     var message: String
+    var kimodo_in_process_requested: Bool
+    var kimodo_prompt: String
+    var kimodo_model_dir: String
 
     def __init__(out self, project_root: String = ""):
         self.bar = CommandMenu()
@@ -66,6 +69,9 @@ struct SceneMenu(Movable):
         self.has_launcher = file_size(env_value("FLINT_STUDIO_IDE_LAUNCHER")) > 0
         self.has_project = proj.byte_length() > 0 and file_size(proj + "/flint.toml") >= 0
         self.message = ""
+        self.kimodo_in_process_requested = False
+        self.kimodo_prompt = String("a person walks forward confidently")
+        self.kimodo_model_dir = env_value("FLINT_KIMODO_DIR")
         self.bar.add_group("File", 48)
         self.bar.item(SAVE, "Save scene", "Ctrl+S")
         self.bar.item(OPEN_SCENE, "Open scene...", "Ctrl+O")
@@ -98,7 +104,7 @@ struct SceneMenu(Movable):
         self.bar.add_group("Tools", 58)
         self.bar.item(LIBRARY, "Move Library", "", self.has_project and self.has_launcher)
         self.bar.item(SOURCE, "Source editor", "F8")
-        self.bar.item(KIMODO, "Kimodo motion", "", self.has_launcher, True)
+        self.bar.item(KIMODO, "Kimodo motion", "", True, True)
         self.bar.item(MOTION_TAKES, "Motion takes", "", self.has_launcher)
         self.bar.add_group("Scene", 58)
         self.bar.item(SPAWN_EMPTY, "Spawn Empty")
@@ -144,6 +150,9 @@ struct SceneMenu(Movable):
         self.has_project = existing.has_project
         self.has_launcher = existing.has_launcher
         self.message = existing.message^
+        self.kimodo_in_process_requested = existing.kimodo_in_process_requested
+        self.kimodo_prompt = existing.kimodo_prompt^
+        self.kimodo_model_dir = existing.kimodo_model_dir^
         existing.library_pid = -1
 
     def __deinit__(deinit self):
@@ -156,11 +165,26 @@ struct SceneMenu(Movable):
         self.library_pid = _launch('cd -- "$FLINT_STUDIO_PROJECT" && exec bash "$FLINT_STUDIO_IDE_LAUNCHER" studio --moves')
         self.message = "Move Library is open" if self.library_pid > 0 else "Could not open Move Library"
 
-    def open_kimodo(mut self):
+    def open_kimodo(mut self, prompt: String = "", prefer_in_process: Bool = True):
+        """Triggers in-process Pure-Mojo Kimodo generation inside Studio (only falling back to external
+        `--kimodo` shell-out when `prefer_in_process=False` and launcher is configured)."""
         self.poll()
-        if self.kimodo_pid <= 0:
+        if prompt.byte_length() > 0:
+            self.kimodo_prompt = prompt
+        if prefer_in_process:
+            self.kimodo_in_process_requested = True
+            self.message = "Kimodo in-process motion queued"
+            return
+        if self.kimodo_pid <= 0 and self.has_launcher:
             self.kimodo_pid = _launch('cd -- "$FLINT_STUDIO_PROJECT" && exec bash "$FLINT_STUDIO_IDE_LAUNCHER" studio --kimodo')
             self.message = "Kimodo is open" if self.kimodo_pid > 0 else "Could not open Kimodo"
+
+    def take_kimodo_request(mut self) -> Tuple[Bool, String]:
+        """Consumes a queued in-process Kimodo invocation request from Studio's menu."""
+        if not self.kimodo_in_process_requested:
+            return (False, String(""))
+        self.kimodo_in_process_requested = False
+        return (True, self.kimodo_prompt)
 
     def open_takes(mut self):
         self.poll()

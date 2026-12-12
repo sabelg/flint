@@ -3,9 +3,9 @@
 Subcommands:
   presets                                                            List built-in motion video presets
   render [<preset>] [--fps N] [--width W] [--height H] [--frames N]
-                    [--bpm B] [--mp4 F] [--mp4-quality Q] [--gif F]
-                    [--y4m F] [--wav F] [--svg-out F]
-                    [--svg-frame K] [--preview-html F]               Render video/audio/SVG/preview
+                    [--bpm B] [--mp4 F] [--codec avc1|mp4v] [--qp N]
+                    [--mp4-quality Q] [--gif F] [--y4m F] [--wav F]
+                    [--svg-out F] [--svg-frame K] [--preview-html F]   Render video/audio/SVG/preview
 """
 from std.collections import List
 from std.ffi import external_call
@@ -68,6 +68,8 @@ def main() raises:
         var total_frames = 48
         var bpm = Float32(120.0)
         var mp4_out = String("")
+        var mp4_codec = String("avc1")
+        var mp4_qp = 26
         var mp4_quality = 80
         var gif_out = String("")
         var y4m_out = String("")
@@ -115,6 +117,17 @@ def main() raises:
                 bpm = p[1]
             elif k == "--mp4":
                 mp4_out = v
+            elif k == "--codec":
+                if v != "avc1" and v != "mp4v":
+                    _fail("invalid --codec (expected avc1 or mp4v): " + v)
+                    return
+                mp4_codec = v
+            elif k == "--qp":
+                var p = _try_parse_int(v)
+                if not p[0]:
+                    _fail("invalid integer for --qp: " + v)
+                    return
+                mp4_qp = p[1]
             elif k == "--mp4-quality":
                 var p = _try_parse_int(v)
                 if not p[0]:
@@ -163,6 +176,9 @@ def main() raises:
         if mp4_quality < 0 or mp4_quality > 100:
             _fail("invalid --mp4-quality (must be 0..100): " + String(mp4_quality))
             return
+        if mp4_qp < 0 or mp4_qp > 51:
+            _fail("invalid --qp (must be 0..51): " + String(mp4_qp))
+            return
 
         var cfg = VideoRenderConfig(preset, width, height, fps, total_frames, bpm)
         var res = render_programmatic_video(
@@ -175,6 +191,8 @@ def main() raises:
             preview_html,
             mp4_out,
             mp4_quality,
+            use_avc1=(mp4_codec == "avc1"),
+            mp4_qp=mp4_qp,
         )
         print(
             '{"ok":' + ("true" if res.ok else "false")

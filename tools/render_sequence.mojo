@@ -9,7 +9,7 @@ from flint.scene.transform_hierarchy import LocalTransform
 from flint.sketch import Stage3D
 from flint.sketch.stage_camera import compute_world_matrix
 from flint.sketch.stage_capture import execute_capture_subframes_pixels
-from flint.studio.mp4_muxer import write_mp4_avc1_video
+from flint.studio.mp4_muxer import Mp4StreamWriter
 from flint.studio.timeline_panel import TimelinePanelState
 
 
@@ -85,9 +85,24 @@ def main() raises:
     var qp = job.integer(qp_node) if qp_node >= 0 else 26
     var frames = job.object_get(root, "indices")
     var fps = job.integer(job.object_get(root, "fps"))
-    var captured_argb = List[List[UInt32]]()
+    var total_idx = job.array_size(frames)
+    var mp4_writer = Mp4StreamWriter(
+        mp4_out,
+        out_w,
+        out_h,
+        fps=max(1, fps),
+        keyframe_interval=min(30, max(1, fps)),
+        audio_sample_rate=0,
+        chunk_frames=15,
+        qp=qp,
+    )
+    var streaming_mp4 = mp4_out.byte_length() > 0 and contact < 0 and total_idx > 0
+    if streaming_mp4:
+        if not mp4_writer.open():
+            raise Error("Pure-Mojo H.264/AVC Mp4StreamWriter.open failed: " + mp4_out)
+    var mp4_frames_pushed = 0
 
-    for i in range(job.array_size(frames)):
+    for i in range(total_idx):
         var frame = job.integer(job.at(frames, i))
         var t = Float32(frame) / Float32(fps)
         var pose = seq.evaluate_at(t)
@@ -109,7 +124,7 @@ def main() raises:
             print("FLINT_CONTACT", frame, a.x, a.y, a.z, b.x, b.y, b.z)
             continue
         stage.set_camera(pose.cam_eye, pose.cam_target, fov_deg=pose.cam_fov_deg)
-        if mp4_out.byte_length() > 0:
+        if streaming_mp4:
             if not stage.app.started:
                 stage.app.startup()
             stage.time_sec = t
@@ -120,13 +135,15 @@ def main() raises:
                 var png = encode_png(cap[1], cap[2], cap[3])
                 if len(png) == 0 or not write_bytes(folder + "/" + String(frame) + ".png", png):
                     raise Error("PNG write failed at frame " + String(frame))
-            captured_argb.append(cap[1].copy())
+            if not mp4_writer.push_video_frame(cap[1]):
+                raise Error("Pure-Mojo H.264/AVC frame encode failed at frame " + String(frame))
+            mp4_frames_pushed += 1
         else:
             if not stage._capture_at(folder + "/" + String(frame) + ".png", 1 / Float32(fps), t):
                 raise Error("Capture failed at frame " + String(frame))
 
-    if mp4_out.byte_length() > 0 and len(captured_argb) > 0:
-        var res = write_mp4_avc1_video(mp4_out, captured_argb, out_w, out_h, fps, qp=qp)
+    if streaming_mp4 and mp4_frames_pushed > 0:
+        var res = mp4_writer.finish()
         if not res[0]:
-            raise Error("Pure-Mojo H.264/AVC MP4 write failed: " + mp4_out)
-        print("FLINT_MP4_OK", mp4_out, res[1], len(captured_argb))
+            raise Error("Pure-Mojo H.264/AVC MP4 finish failed: " + mp4_out)
+        print("FLINT_MP4_OK", mp4_out, res[1], mp4_frames_pushed)

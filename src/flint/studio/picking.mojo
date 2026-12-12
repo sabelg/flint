@@ -526,6 +526,9 @@ struct PickReadbackSlot(Copyable, Movable):
         self.instance_to_entity_bits = copy.instance_to_entity_bits.copy()
 
 
+comptime MAX_BOX_SLOTS: Int = 262144  # Full 18-bit VisBuffer instance ID space (0..262143)
+
+
 struct VisBufferGpuPicker(Movable):
     """Non-stalling `FRAMES_IN_FLIGHT` ring-buffered 1-pixel VisBuffer + Reverse-Z depth picker."""
     var pipeline: Int
@@ -545,6 +548,7 @@ struct VisBufferGpuPicker(Movable):
     var queued_inst_to_bits: List[UInt64]
     var completed_results: List[Tuple[UInt64, ViewportPickResult]]
     var completed_box_picks: List[Tuple[UInt64, List[Int]]]
+    var completed_box_modifiers: List[Tuple[UInt64, Bool, Bool]]
     var has_pending_box_pick: Bool
     var queued_box_rect: MarqueeSelectionRect
     var queued_box_request_id: UInt64
@@ -552,6 +556,10 @@ struct VisBufferGpuPicker(Movable):
     var box_cmd_idx: Int
     var box_rb_buf: GpuBuffer
     var box_zero_buf: GpuBuffer
+    var box_buf_capacity_slots: Int
+    var box_active_slot_count: Int
+    var box_active_additive: Bool
+    var box_active_toggle: Bool
     var box_pending: Bool
     var box_fence: UInt64
     var box_active_request_id: UInt64
@@ -579,6 +587,7 @@ struct VisBufferGpuPicker(Movable):
         self.queued_inst_to_bits = List[UInt64]()
         self.completed_results = List[Tuple[UInt64, ViewportPickResult]]()
         self.completed_box_picks = List[Tuple[UInt64, List[Int]]]()
+        self.completed_box_modifiers = List[Tuple[UInt64, Bool, Bool]]()
         self.has_pending_box_pick = False
         self.queued_box_rect = MarqueeSelectionRect()
         self.queued_box_request_id = 0
@@ -586,6 +595,10 @@ struct VisBufferGpuPicker(Movable):
         self.box_cmd_idx = -1
         self.box_rb_buf = GpuBuffer()
         self.box_zero_buf = GpuBuffer()
+        self.box_buf_capacity_slots = 0
+        self.box_active_slot_count = 0
+        self.box_active_additive = False
+        self.box_active_toggle = False
         self.box_pending = False
         self.box_fence = 0
         self.box_active_request_id = 0
@@ -732,13 +745,28 @@ struct VisBufferGpuPicker(Movable):
         self.total_harvested += 1
         return True
 
+    def take_completed_box_pick_with_modifiers(mut self) -> Tuple[Bool, UInt64, List[Int], Bool, Bool]:
+        """Pops the oldest completed GPU marquee box-pick along with its per-request `(additive, toggle)` modifiers."""
+        if len(self.completed_box_picks) == 0:
+            return (False, UInt64(0), List[Int](), False, False)
+        var head = self.completed_box_picks.pop(0)
+        var add_mod = False
+        var tog_mod = False
+        for i in range(len(self.completed_box_modifiers)):
+            if self.completed_box_modifiers[i][0] == head[0]:
+                add_mod = self.completed_box_modifiers[i][1]
+                tog_mod = self.completed_box_modifiers[i][2]
+                _ = self.completed_box_modifiers.pop(i)
+                break
+        return (True, head[0], head[1].copy(), add_mod, tog_mod)
+
     def _harvest_box_slot(mut self) -> Bool:
         if not self.box_pending:
             return False
         var hits = List[Int]()
         if self.box_rb_buf.cpu_address != 0:
-            comptime MAX_BOX_SLOTS: Int = 1024
-            for inst_id in range(MAX_BOX_SLOTS):
+            var scan_slots = min(MAX_BOX_SLOTS, max(0, self.box_active_slot_count))
+            for inst_id in range(scan_slots):
                 if get32(self.box_rb_buf.cpu_address + inst_id * 4) != 0:
                     var ent_id = (
                         self.box_inst_to_ent[inst_id]
@@ -757,6 +785,7 @@ struct VisBufferGpuPicker(Movable):
         self.box_pending = False
         self.box_fence = 0
         self.completed_box_picks.append((req_id, hits^))
+        self.completed_box_modifiers.append((req_id, self.box_active_additive, self.box_active_toggle))
         self.total_harvested += 1
         return True
 
@@ -765,7 +794,8 @@ struct VisBufferGpuPicker(Movable):
         mut ren: FlintAaaVulkanRenderer,
         instance_to_entity: List[Int] = List[Int](),
     ) -> Bool:
-        """Dispatches `visbuffer_box_pick_shader()` GPU compute scan for a queued marquee rect."""
+        """Dispatches `visbuffer_box_pick_shader()` GPU compute scan for a queued marquee rect
+        supporting the full 18-bit VisBuffer instance ID range (`MAX_BOX_SLOTS = 262144`, sparse/bounded)."""
         if self.box_pending:
             if is_timeline_fence_complete(ren.vk, self.box_fence):
                 _ = self._harvest_box_slot()
@@ -780,8 +810,18 @@ struct VisBufferGpuPicker(Movable):
             or ren.vis_img.layout != LAYOUT_SHADER_READ_ONLY
         ):
             return False
-        comptime MAX_BOX_SLOTS: Int = 1024
         comptime BOX_SCRATCH_WORD_OFF: Int = 1024
+        var avail_words = max(0, (ren.buf_post_scratch.size // 4) - BOX_SCRATCH_WORD_OFF)
+        if avail_words <= 0:
+            return False
+        var desired_slots = (
+            min(MAX_BOX_SLOTS, max(1024, len(instance_to_entity)))
+            if len(instance_to_entity) > 0
+            else MAX_BOX_SLOTS
+        )
+        var active_slots = min(MAX_BOX_SLOTS, min(desired_slots, avail_words))
+        if active_slots <= 0:
+            return False
         if self.box_pipeline == 0:
             self.box_pipeline = ren.vk.create_aaa_compute_pipeline(ren.pipe_layout, visbuffer_box_pick_shader())
             if self.box_pipeline == 0:
@@ -791,16 +831,25 @@ struct VisBufferGpuPicker(Movable):
             if not ren.vk.allocate_command_buffers(1):
                 return False
             self.box_cmd_idx = base
-        if self.box_rb_buf.cpu_address == 0:
-            self.box_rb_buf = ren.vk.create_buffer(MAX_BOX_SLOTS * 4, local=False, cpu_reads=True)
+        if self.box_rb_buf.cpu_address == 0 or self.box_buf_capacity_slots < active_slots:
+            if self.box_rb_buf.vk_buffer != 0 or self.box_rb_buf.size > 0:
+                ren.vk.destroy_buffer(self.box_rb_buf)
+            if self.box_zero_buf.vk_buffer != 0 or self.box_zero_buf.size > 0:
+                ren.vk.destroy_buffer(self.box_zero_buf)
+            var alloc_slots = min(MAX_BOX_SLOTS, max(active_slots, max(4096, self.box_buf_capacity_slots * 2)))
+            self.box_rb_buf = ren.vk.create_buffer(alloc_slots * 4, local=False, cpu_reads=True)
             if self.box_rb_buf.cpu_address == 0:
+                self.box_buf_capacity_slots = 0
                 return False
-        if self.box_zero_buf.cpu_address == 0:
-            self.box_zero_buf = ren.vk.create_buffer(MAX_BOX_SLOTS * 4, local=False, cpu_reads=False)
+            self.box_zero_buf = ren.vk.create_buffer(alloc_slots * 4, local=False, cpu_reads=False)
             if self.box_zero_buf.cpu_address == 0:
+                ren.vk.destroy_buffer(self.box_rb_buf)
+                self.box_rb_buf = GpuBuffer()
+                self.box_buf_capacity_slots = 0
                 return False
-            for i in range(MAX_BOX_SLOTS):
+            for i in range(alloc_slots):
                 put32(self.box_zero_buf.cpu_address + i * 4, UInt32(0))
+            self.box_buf_capacity_slots = alloc_slots
 
         var nr = self.queued_box_rect.normalized(max(1, ren.output_w), max(1, ren.output_h))
         var rx0 = max(0, min(ren.render_w - 1, (nr.x0 * ren.render_w) // max(1, ren.output_w)))
@@ -812,7 +861,7 @@ struct VisBufferGpuPicker(Movable):
 
         if not ren.vk.begin_commands(self.box_cmd_idx):
             return False
-        ren.vk.copy_buffer(self.box_cmd_idx, self.box_zero_buf, 0, ren.buf_post_scratch, BOX_SCRATCH_WORD_OFF * 4, MAX_BOX_SLOTS * 4)
+        ren.vk.copy_buffer(self.box_cmd_idx, self.box_zero_buf, 0, ren.buf_post_scratch, BOX_SCRATCH_WORD_OFF * 4, active_slots * 4)
         ren.vk.memory_barrier2(self.box_cmd_idx, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE))
         var push = List[UInt32](length=AAA_PUSH_WORDS, fill=0)
         push[0] = UInt32(rx0)
@@ -820,10 +869,10 @@ struct VisBufferGpuPicker(Movable):
         push[2] = UInt32(bw)
         push[3] = UInt32(bh)
         push[4] = UInt32(BOX_SCRATCH_WORD_OFF)
-        push[5] = UInt32(MAX_BOX_SLOTS)
+        push[5] = UInt32(active_slots)
         ren.vk.dispatch_aaa(self.box_cmd_idx, self.box_pipeline, ren.pipe_layout, ren.desc_set, push, (bw + 7) // 8, (bh + 7) // 8)
         ren.vk.memory_barrier2(self.box_cmd_idx, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
-        ren.vk.copy_buffer(self.box_cmd_idx, ren.buf_post_scratch, BOX_SCRATCH_WORD_OFF * 4, self.box_rb_buf, 0, MAX_BOX_SLOTS * 4)
+        ren.vk.copy_buffer(self.box_cmd_idx, ren.buf_post_scratch, BOX_SCRATCH_WORD_OFF * 4, self.box_rb_buf, 0, active_slots * 4)
         ren.vk.memory_barrier2(self.box_cmd_idx, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
         var fence: UInt64
         if ren.prev_submitted_fence != 0:
@@ -836,6 +885,9 @@ struct VisBufferGpuPicker(Movable):
         self.box_pending = True
         self.box_fence = fence
         self.box_active_request_id = self.queued_box_request_id
+        self.box_active_slot_count = active_slots
+        self.box_active_additive = self.queued_box_rect.additive
+        self.box_active_toggle = self.queued_box_rect.toggle
         self.box_inst_to_ent = instance_to_entity.copy()
         self.has_pending_box_pick = False
         self.total_submitted += 1
@@ -1040,11 +1092,24 @@ struct VisBufferGpuPicker(Movable):
         self.has_pending_box_pick = True
         return req_id
 
-    def push_software_box_pick_result(mut self, request_id: UInt64, var entity_ids: List[Int]):
+    def push_software_box_pick_result(
+        mut self,
+        request_id: UInt64,
+        var entity_ids: List[Int],
+        additive: Bool = False,
+        toggle: Bool = False,
+    ):
         """Completes a VisBuffer marquee box-pick into the async harvest queue."""
+        var eff_add = additive
+        var eff_tog = toggle
         if self.has_pending_box_pick and self.queued_box_request_id == request_id:
+            if not eff_add:
+                eff_add = self.queued_box_rect.additive
+            if not eff_tog:
+                eff_tog = self.queued_box_rect.toggle
             self.has_pending_box_pick = False
         self.completed_box_picks.append((request_id, entity_ids^))
+        self.completed_box_modifiers.append((request_id, eff_add, eff_tog))
         self.total_submitted += 1
         self.total_harvested += 1
 
@@ -1058,6 +1123,8 @@ struct VisBufferGpuPicker(Movable):
         for i in range(1, len(self.completed_box_picks)):
             rem.append((self.completed_box_picks[i][0], self.completed_box_picks[i][1].copy()))
         self.completed_box_picks = rem^
+        if len(self.completed_box_modifiers) > 0:
+            _ = self.completed_box_modifiers.pop(0)
         return (True, req_id, ids^)
 
 

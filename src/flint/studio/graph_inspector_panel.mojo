@@ -54,6 +54,38 @@ from flint.procedural.world_recipe import (
 )
 from flint.render.font import SdfFont
 from flint.render.shader_dsl import (
+    IR_OP_CONST_BOOL,
+    IR_OP_CONST_F32,
+    IR_OP_CONST_I32,
+    IR_OP_CONST_U32,
+    IR_OP_CONSTRUCT_VEC2,
+    IR_OP_CONSTRUCT_VEC3,
+    IR_OP_CONSTRUCT_VEC4,
+    IR_OP_COS,
+    IR_OP_EXP2,
+    IR_OP_EXTRACT,
+    IR_OP_FABS,
+    IR_OP_FADD,
+    IR_OP_FCLAMP,
+    IR_OP_FDIV,
+    IR_OP_FLOOR,
+    IR_OP_FMA,
+    IR_OP_FMAX,
+    IR_OP_FMIN,
+    IR_OP_FMUL,
+    IR_OP_FNEG,
+    IR_OP_FRACT,
+    IR_OP_FSUB,
+    IR_OP_INPUT,
+    IR_OP_LOG2,
+    IR_OP_PARAM_F32,
+    IR_OP_POW,
+    IR_OP_RSQRT,
+    IR_OP_SELECT_F32,
+    IR_OP_SIN,
+    IR_OP_SQRT,
+    IR_OP_VEC_CROSS,
+    IR_OP_VEC_DOT,
     SHADER_PARAM_KIND_FLOAT,
     ShaderIrGraph,
     ShaderParamBlock,
@@ -271,6 +303,10 @@ struct GraphInspectorState(Copyable, Movable, Resource):
     var shader_ir_inst_count: Int
     var shader_ir_portable: Bool
     var shader_params: ShaderParamBlock
+    var cached_shader_ir: ShaderIrGraph
+    var has_cached_shader_ir: Bool
+    var cached_world_recipe: WorldRecipeGraph
+    var has_cached_world_recipe: Bool
     var bt_bb_summary: String
     var recipe_cache_hits: Int
     var recipe_cache_misses: Int
@@ -295,6 +331,10 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         self.shader_ir_inst_count = 0
         self.shader_ir_portable = True
         self.shader_params = ShaderParamBlock()
+        self.cached_shader_ir = ShaderIrGraph()
+        self.has_cached_shader_ir = False
+        self.cached_world_recipe = WorldRecipeGraph()
+        self.has_cached_world_recipe = False
         self.bt_bb_summary = String("")
         self.recipe_cache_hits = 0
         self.recipe_cache_misses = 0
@@ -314,6 +354,8 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         self.shader_ir_inst_count = ir.inst_count()
         self.shader_ir_portable = ir.is_portable
         self.shader_params = ir.params.copy()
+        self.cached_shader_ir = ir.copy()
+        self.has_cached_shader_ir = True
 
         var id_to_node = List[Tuple[UInt32, Int]]()
         var max_vis_insts = min(24, len(ir.insts))
@@ -505,6 +547,8 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         self.nodes.clear()
         self.edges.clear()
         self.params.clear()
+        self.cached_world_recipe = recipe.copy()
+        self.has_cached_world_recipe = True
         self.recipe_cache_hits = recipe.cache.cache_hits
         self.recipe_cache_misses = recipe.cache.cache_misses
 
@@ -599,6 +643,189 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             for ci in range(len(children)):
                 self._eject_bt_node(children[ci], visited, src, depth + 1)
 
+    def apply_world_recipe_param(mut self, param_idx: Int, new_val: Float32) -> Bool:
+        """Live write-back: applies a tweaked `SafeGraphParam` onto `cached_world_recipe`."""
+        if not self.has_cached_world_recipe or param_idx < 0 or param_idx >= len(self.params):
+            return False
+        var own = self.params[param_idx].owner_node_id
+        var full_name = self.params[param_idx].name
+        var dot_pos = full_name.find(".")
+        var short_name = (
+            String(full_name[byte = dot_pos + 1 : full_name.byte_length()])
+            if dot_pos >= 0
+            else full_name
+        )
+        return self.cached_world_recipe.set_param(
+            own,
+            short_name,
+            new_val,
+            self.params[param_idx].min_val,
+            self.params[param_idx].max_val,
+        )
+
+    @staticmethod
+    def _shader_ssa_ref(id_u: UInt32, ir: ShaderIrGraph) -> String:
+        for i in range(len(ir.inputs)):
+            if ir.inputs[i].id == id_u:
+                var nm = ir.inputs[i].name
+                if nm == "color" or nm == "base_color" or nm == "albedo":
+                    return "inp.color"
+                if nm == "world_pos" or nm == "pos":
+                    return "inp.world_pos"
+                if nm == "world_normal" or nm == "normal":
+                    return "inp.world_normal"
+                if nm == "uv":
+                    return "inp.uv"
+                if nm == "time":
+                    return "inp.time"
+                return "s_" + String(id_u)
+        return "s_" + String(id_u)
+
+    def _eject_shader_ir_body(self) -> String:
+        """Traverses `cached_shader_ir` SSA instructions and emits real `ShaderDsl` expressions."""
+        ref ir = self.cached_shader_ir
+        if not self.has_cached_shader_ir or (len(ir.insts) == 0 and len(ir.outputs) == 0):
+            return (
+                "    var out = SurfaceShaderOutputs.pbr(dsl, inp.color, roughness=Float32(0.45), metallic=Float32(0.0))\n"
+                "    return out\n"
+            )
+        var body = String("")
+        var emitted_ids = List[Int]()
+        # Bind named SSA inputs & exposed params
+        for i in range(len(ir.inputs)):
+            ref inp_node = ir.inputs[i]
+            emitted_ids.append(Int(inp_node.id))
+            if inp_node.param_slot >= 0:
+                body += (
+                    "    var s_" + String(inp_node.id)
+                    + " = dsl.param_f32(" + String(inp_node.param_slot)
+                    + ")  # " + inp_node.name + "\n"
+                )
+            else:
+                var ref_expr = Self._shader_ssa_ref(inp_node.id, ir)
+                if ref_expr != "s_" + String(inp_node.id):
+                    body += "    var s_" + String(inp_node.id) + " = " + ref_expr + "  # " + inp_node.name + "\n"
+                else:
+                    body += "    var s_" + String(inp_node.id) + " = inp.color  # input " + inp_node.name + "\n"
+
+        # Traverse every SSA instruction in topological IR order
+        for i in range(len(ir.insts)):
+            ref ins = ir.insts[i]
+            if ins.result_id == 0:
+                continue
+            var already = False
+            for ei in range(len(emitted_ids)):
+                if emitted_ids[ei] == Int(ins.result_id):
+                    already = True
+                    break
+            if already:
+                continue
+            emitted_ids.append(Int(ins.result_id))
+            var dst = "s_" + String(ins.result_id)
+            var sa = "s_" + String(ins.a)
+            var sb = "s_" + String(ins.b)
+            var sc = "s_" + String(ins.c)
+            var sd = "s_" + String(ins.d)
+            var expr: String
+            if ins.op == IR_OP_CONST_F32:
+                expr = "dsl.const_f32(Float32(" + _gi_fmt_2dp(ins.const_f32) + "))"
+            elif ins.op == IR_OP_CONST_U32:
+                expr = "dsl.const_u32(UInt32(" + String(ins.const_u32) + "))"
+            elif ins.op == IR_OP_CONST_I32:
+                expr = "dsl.const_i32(Int32(" + String(Int(ins.const_u32)) + "))"
+            elif ins.op == IR_OP_CONST_BOOL:
+                expr = "dsl.const_bool(" + ("True" if ins.const_u32 != 0 else "False") + ")"
+            elif ins.op == IR_OP_PARAM_F32:
+                expr = "dsl.param_f32(" + String(Int(ins.const_u32)) + ")"
+            elif ins.op == IR_OP_INPUT:
+                expr = "inp.color"
+            elif ins.op == IR_OP_FNEG:
+                expr = "dsl.fneg(" + sa + ")"
+            elif ins.op == IR_OP_FADD:
+                expr = "dsl.fadd(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_FSUB:
+                expr = "dsl.fsub(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_FMUL:
+                expr = "dsl.fmul(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_FDIV:
+                expr = "dsl.fdiv(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_FMA:
+                expr = "dsl.fma(" + sa + ", " + sb + ", " + sc + ")"
+            elif ins.op == IR_OP_FABS:
+                expr = "dsl.fabs(" + sa + ")"
+            elif ins.op == IR_OP_FLOOR:
+                expr = "dsl.floor(" + sa + ")"
+            elif ins.op == IR_OP_FRACT:
+                expr = "dsl.fract(" + sa + ")"
+            elif ins.op == IR_OP_SIN:
+                expr = "dsl.sin(" + sa + ")"
+            elif ins.op == IR_OP_COS:
+                expr = "dsl.cos(" + sa + ")"
+            elif ins.op == IR_OP_POW:
+                expr = "dsl.pow(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_EXP2:
+                expr = "dsl.exp2(" + sa + ")"
+            elif ins.op == IR_OP_LOG2:
+                expr = "dsl.log2(" + sa + ")"
+            elif ins.op == IR_OP_SQRT:
+                expr = "dsl.sqrt(" + sa + ")"
+            elif ins.op == IR_OP_RSQRT:
+                expr = "dsl.rsqrt(" + sa + ")"
+            elif ins.op == IR_OP_FMIN:
+                expr = "dsl.fmin(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_FMAX:
+                expr = "dsl.fmax(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_FCLAMP:
+                expr = "dsl.fclamp(" + sa + ", " + sb + ", " + sc + ")"
+            elif ins.op == IR_OP_SELECT_F32:
+                expr = "dsl.select_f32(" + sa + ", " + sb + ", " + sc + ")"
+            elif ins.op == IR_OP_CONSTRUCT_VEC2:
+                expr = "dsl.vec2(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_CONSTRUCT_VEC3:
+                expr = "dsl.vec3(" + sa + ", " + sb + ", " + sc + ")"
+            elif ins.op == IR_OP_CONSTRUCT_VEC4:
+                expr = "dsl.vec4(" + sa + ", " + sb + ", " + sc + ", " + sd + ")"
+            elif ins.op == IR_OP_EXTRACT:
+                expr = "dsl.extract(" + sa + ", " + String(Int(ins.const_u32)) + ")"
+            elif ins.op == IR_OP_VEC_DOT:
+                expr = "dsl.dot(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_VEC_CROSS:
+                expr = "dsl.cross(" + sa + ", " + sb + ")"
+            else:
+                expr = "dsl." + ir_op_name(ins.op) + "(" + sa + (", " + sb if ins.b != 0 else "") + (", " + sc if ins.c != 0 else "") + ")"
+            body += "    var " + dst + " = " + expr + "  # " + ir_op_name(ins.op) + "\n"
+
+        # Bind outputs from traversed SSA IDs
+        var albedo_ref = String("inp.color")
+        var rough_ref = String("dsl.const_f32(Float32(0.45))")
+        var metal_ref = String("dsl.const_f32(Float32(0.0))")
+        var emiss_ref = String("")
+        var opac_ref = String("")
+        for oi in range(len(ir.outputs)):
+            ref outp = ir.outputs[oi]
+            var onm = outp.name.lower()
+            var oref = "s_" + String(outp.id)
+            if onm.find("albedo") >= 0 or onm.find("color") >= 0:
+                albedo_ref = oref
+            elif onm.find("rough") >= 0:
+                rough_ref = oref
+            elif onm.find("metal") >= 0:
+                metal_ref = oref
+            elif onm.find("emiss") >= 0:
+                emiss_ref = oref
+            elif onm.find("opac") >= 0 or onm.find("alpha") >= 0:
+                opac_ref = oref
+        body += "    var out = SurfaceShaderOutputs()\n"
+        body += "    out.base_color = " + albedo_ref + "\n"
+        body += "    out.roughness = " + rough_ref + "\n"
+        body += "    out.metallic = " + metal_ref + "\n"
+        if emiss_ref.byte_length() > 0:
+            body += "    out.emissive = " + emiss_ref + "\n"
+        if opac_ref.byte_length() > 0:
+            body += "    out.opacity = " + opac_ref + "\n"
+        body += "    return out\n"
+        return body^
+
     @no_inline
     def eject_to_mojo(mut self) -> Tuple[String, String]:
         """Generates clean, idiomatic Pure-Mojo 1.2 source code for the currently inspected graph."""
@@ -622,8 +849,8 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             src += (
                 "    return p^\n\n"
                 "def eval_ejected_surface(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:\n"
-                "    var out = SurfaceShaderOutputs.pbr(dsl, inp.color, roughness=Float32(0.45), metallic=Float32(0.0))\n"
-                "    return out\n\n"
+                + self._eject_shader_ir_body()
+                + "\n"
                 "def make_ejected_shader() -> SurfaceShader:\n"
                 '    return SurfaceShader("' + self.graph_title + '", eval_ejected_surface).with_params(build_ejected_params())\n'
             )
@@ -810,11 +1037,35 @@ def draw_graph_inspector_panel(
         )
         _gi_draw_text(dl, font_slot, ui.font, tabs[ti], tx + Float32(7.0), y + Float32(5.0), Float32(10.0), theme.accent_primary if sel else theme.text_primary)
         if click and hov:
-            state.mode = ti
+            if state.mode != ti:
+                state.mode = ti
+                if ti == GRAPH_MODE_SHADER_IR and state.has_cached_shader_ir:
+                    var ir_copy = state.cached_shader_ir.copy()
+                    state.load_shader_ir(ir_copy)
+                elif ti == GRAPH_MODE_WORLD_RECIPE and state.has_cached_world_recipe:
+                    var wr_copy = state.cached_world_recipe.copy()
+                    state.load_world_recipe(wr_copy)
         tx += tw + Float32(4.0)
 
     var ej_w = Float32(96.0)
     var ej_x = x0 + w - ej_w
+    if state.mode == GRAPH_MODE_WORLD_RECIPE and ej_x - tx >= Float32(84.0):
+        var re_w = Float32(78.0)
+        var re_x = ej_x - re_w - Float32(6.0)
+        var re_hov = _gi_hit(mx, my, re_x, y, re_w, th)
+        dl.add_rect_styled(
+            re_x, y, re_w, th,
+            theme.l3_hover if re_hov else theme.l2_card,
+            theme.accent_primary if state.params_dirty else theme.border_control,
+            Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        _gi_draw_text(
+            dl, font_slot, ui.font, "Re-eval",
+            re_x + Float32(14.0), y + Float32(5.0), Float32(10.0),
+            theme.accent_primary if state.params_dirty else theme.text_primary,
+        )
+        if click and re_hov:
+            act.kind = GRAPH_ACT_REEVAL_RECIPE
     var ej_hov = _gi_hit(mx, my, ej_x, y, ej_w, th)
     dl.add_rect_styled(
         ej_x, y, ej_w, th,
@@ -955,6 +1206,8 @@ def draw_graph_inspector_panel(
             var own = state.params[pi].owner_node_id
             if state.mode == GRAPH_MODE_SHADER_IR and own >= 0 and own < 16:
                 state.shader_params.values[own] = new_v
+            elif state.mode == GRAPH_MODE_WORLD_RECIPE:
+                _ = state.apply_world_recipe_param(pi, new_v)
             elif state.mode == GRAPH_MODE_BEHAVIOR_TREE and own >= 0 and own < len(state.nodes):
                 if state.nodes[own].subtitle.startswith("p="):
                     state.nodes[own].subtitle = "p=" + _gi_fmt_2dp(new_v)

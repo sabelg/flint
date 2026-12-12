@@ -54,6 +54,7 @@ comptime TX_PATCH_ENTITY: Int = 3
 comptime TX_REPARENT_ENTITY: Int = 4
 comptime TX_BATCH_EDIT: Int = 5
 comptime TX_FILE_EDIT: Int = 6
+comptime TX_TIMELINE_EDIT: Int = 7
 
 comptime MAX_UNDO_STACK: Int = 512
 comptime MAX_UNDO_BLOB_BYTES: Int = 64 * 1024 * 1024
@@ -113,6 +114,9 @@ struct EditorTransaction(Copyable, Movable):
     var file_before: List[UInt8]
     var file_after: List[UInt8]
     var file_existed: Bool
+    # Timeline edit delta transaction (`TX_TIMELINE_EDIT`, unified Ctrl+Z / Ctrl+Y)
+    var timeline_before_json: String
+    var timeline_after_json: String
 
     def __init__(out self, op: Int = TX_PATCH_ENTITY, entity_id: Int = 0, label: String = "Edit"):
         self.op = op
@@ -159,6 +163,8 @@ struct EditorTransaction(Copyable, Movable):
         self.file_before = List[UInt8]()
         self.file_after = List[UInt8]()
         self.file_existed = False
+        self.timeline_before_json = String()
+        self.timeline_after_json = String()
 
     def __init__(out self, *, copy: Self):
         self.op = copy.op
@@ -205,6 +211,8 @@ struct EditorTransaction(Copyable, Movable):
         self.file_before = copy.file_before.copy()
         self.file_after = copy.file_after.copy()
         self.file_existed = copy.file_existed
+        self.timeline_before_json = copy.timeline_before_json
+        self.timeline_after_json = copy.timeline_after_json
 
     def approx_bytes(self) -> Int:
         return (
@@ -216,6 +224,8 @@ struct EditorTransaction(Copyable, Movable):
             + len(self.after_edlt_v2_op)
             + len(self.file_before)
             + len(self.file_after)
+            + self.timeline_before_json.byte_length()
+            + self.timeline_after_json.byte_length()
             + 128
         )
 
@@ -354,6 +364,40 @@ def restore_entity_delta_blob[
         return not r.failed
     except:
         return False
+
+
+def encode_transform_delta_blob(pos: Vec3, rot: Quat, scale: Vec3) -> List[UInt8]:
+    """Encodes a standalone `ENTITY_DELTA_FOURCC` + `LocalTransform.SCHEMA_FOURCC` pre-edit payload."""
+    var w = BlobWriter()
+    w.begin(ENTITY_DELTA_FOURCC, 1)
+    w.u8(UInt8(1))
+    w.begin(LocalTransform.SCHEMA_FOURCC, LocalTransform.SCHEMA_VERSION)
+    LocalTransform(pos, rot, scale).write_bin(w)
+    w.end()
+    w.end()
+    var out = List[UInt8]()
+    swap(out, w.data)
+    return out^
+
+
+def decode_entity_delta_transform(data: List[UInt8]) -> Tuple[Bool, Vec3, Quat, Vec3]:
+    """Extracts the pre-edit `LocalTransform` (`SCHEMA_FOURCC`) from an `ENTITY_DELTA_FOURCC` blob."""
+    if len(data) == 0:
+        return (False, Vec3(), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+    var r = BlobReader(data.copy())
+    try:
+        _ = r.enter(ENTITY_DELTA_FOURCC, 1)
+        var present = r.u8()
+        if r.failed or present == UInt8(0):
+            return (False, Vec3(), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+        var ver = r.enter(LocalTransform.SCHEMA_FOURCC, LocalTransform.SCHEMA_VERSION)
+        var tr = LocalTransform.read_bin(r, ver)
+        r.leave()
+        if r.failed:
+            return (False, Vec3(), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+        return (True, tr.translation, tr.rotation, tr.scale)
+    except:
+        return (False, Vec3(), Quat.identity(), Vec3(1.0, 1.0, 1.0))
 
 
 # ============================================================================
@@ -953,17 +997,18 @@ struct StudioCoopBridge(Movable):
         stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
         return True
 
-    def stamp_existing_tx_despawn_edit(
+    def stamp_existing_tx_despawn_by_coop_id(
         mut self,
-        e: Entity,
+        cid: UInt64,
         before_pos: Vec3,
         before_rot: Quat,
         before_scale: Vec3,
         physical_ms: UInt64,
         mut tx: EditorTransaction,
     ) -> Bool:
-        """Records an `EDLT_OP_DESPAWN` op into `CoopOpLog` + `outbound_ops` and stamps `tx`."""
-        var cid = self.ensure_coop_id(e)
+        """Records an `EDLT_OP_DESPAWN` op directly by persistent `coop_id` (valid even after `World.despawn`)."""
+        if cid == UInt64(0):
+            return False
         var before_hlc = self.oplog.clock
         var before_op = CoopOp(
             before_hlc,
@@ -980,6 +1025,19 @@ struct StudioCoopBridge(Movable):
         self.outbound_ops.append(after_op.copy())
         stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
         return True
+
+    def stamp_existing_tx_despawn_edit(
+        mut self,
+        e: Entity,
+        before_pos: Vec3,
+        before_rot: Quat,
+        before_scale: Vec3,
+        physical_ms: UInt64,
+        mut tx: EditorTransaction,
+    ) -> Bool:
+        """Records an `EDLT_OP_DESPAWN` op into `CoopOpLog` + `outbound_ops` and stamps `tx`."""
+        var cid = self.ensure_coop_id(e)
+        return self.stamp_existing_tx_despawn_by_coop_id(cid, before_pos, before_rot, before_scale, physical_ms, tx)
 
     def stamp_existing_tx_reparent_edit(
         mut self,
@@ -1063,14 +1121,26 @@ struct StudioCoopBridge(Movable):
         """Re-emits the forward `EDLT` v2 op with a fresh HLC for a unified `redo()` transaction."""
         if len(tx.after_edlt_v2_op) == 0:
             return False
+        # `stamp_transaction_hlc` encodes a single `EDLT` v2 op via `encode_edlt_v2`.
+        var dec1 = decode_edlt_v2(tx.after_edlt_v2_op, 0)
+        if dec1[0]:
+            var op = dec1[1].copy()
+            op.hlc = self.oplog.clock.tick_local(physical_ms)
+            _ = self.oplog.apply_op(op, physical_ms)
+            self.outbound_ops.append(op^)
+            return True
+        # Fallback if a multi-op `EDLT` v2 batch was stored.
         var dec = decode_edlt_v2_batch(tx.after_edlt_v2_op)
         if len(dec) == 0:
             return False
-        var op = dec[0].copy()
-        op.hlc = self.oplog.clock.tick_local(physical_ms)
-        _ = self.oplog.apply_op(op, physical_ms)
-        self.outbound_ops.append(op^)
-        return True
+        var any_ok = False
+        for i in range(len(dec)):
+            var op = dec[i].copy()
+            op.hlc = self.oplog.clock.tick_local(physical_ms)
+            _ = self.oplog.apply_op(op, physical_ms)
+            self.outbound_ops.append(op^)
+            any_ok = True
+        return any_ok
 
     def flush_incremental_autosave(mut self) -> UInt64:
         """Encodes pending ops as an integrity-checked `FLAD` incremental delta autosave frame."""

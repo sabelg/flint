@@ -65,7 +65,7 @@ from flint.devtools.problems import (
     scope_breadcrumbs,
 )
 from flint.platform.input import InputState
-from flint.platform.os import file_stamp, get_time, is_symlink, read_bytes, real_path, write_file_durable
+from flint.platform.os import file_stamp, get_time, is_symlink, last_errno, read_bytes, real_path, write_file_durable
 from flint.render.font import SdfFont
 from flint.ui.flexbox_dock import RectF
 from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL, UiDrawList
@@ -808,6 +808,9 @@ struct CodeDrawer(Movable):
     var lsp_stdout_fd: Int32
     var lsp_pid: Int32
     var lsp_autostart_attempted: Bool
+    var lsp_outbound_buf: List[UInt8]
+    var lsp_outbound_off: Int
+    var lsp_write_errors: Int
     var last_hit_count: Int
     var visible_rows: Int
     """Code rows visible in the last drawn body (used by `jump_to_line`)."""
@@ -845,6 +848,9 @@ struct CodeDrawer(Movable):
         self.lsp_stdout_fd = -1
         self.lsp_pid = -1
         self.lsp_autostart_attempted = False
+        self.lsp_outbound_buf = List[UInt8]()
+        self.lsp_outbound_off = 0
+        self.lsp_write_errors = 0
         self.last_hit_count = 0
         self.visible_rows = 12
         self.pending_close_tab = -1
@@ -879,6 +885,9 @@ struct CodeDrawer(Movable):
         self.lsp_stdout_fd = existing.lsp_stdout_fd
         self.lsp_pid = existing.lsp_pid
         self.lsp_autostart_attempted = existing.lsp_autostart_attempted
+        self.lsp_outbound_buf = existing.lsp_outbound_buf^
+        self.lsp_outbound_off = existing.lsp_outbound_off
+        self.lsp_write_errors = existing.lsp_write_errors
         self.last_hit_count = existing.last_hit_count
         self.visible_rows = existing.visible_rows
         self.pending_close_tab = existing.pending_close_tab
@@ -1141,6 +1150,8 @@ struct CodeDrawer(Movable):
         if self.lsp_stdout_fd >= 0:
             _ = external_call["close", Int32](self.lsp_stdout_fd)
             self.lsp_stdout_fd = -1
+        self.lsp_outbound_buf.clear()
+        self.lsp_outbound_off = 0
         if self.lsp_pid > 0:
             signal_process_group(self.lsp_pid, Int32(15))
             var rr = reap_child(self.lsp_pid, block=False)
@@ -1150,16 +1161,47 @@ struct CodeDrawer(Movable):
             self.lsp_pid = -1
 
     def poll_lsp_frame(mut self) -> Int:
-        """Non-blocking per-frame LSP pump: flushes outbound JSON-RPC frames and reads available stdout."""
-        if self.lsp_stdin_fd >= 0 and len(self.lsp.outbound_queue) > 0:
-            var out_msgs = self.lsp.drain_outbound()
-            for mi in range(len(out_msgs)):
-                var mb = out_msgs[mi].as_bytes()
-                if len(mb) > 0:
-                    var tmp = List[UInt8](capacity=len(mb))
+        """Non-blocking per-frame LSP pump: performs checked non-blocking `write()` retaining partial/EAGAIN
+        bytes across frames so `Content-Length` framing is never corrupted, and reads available stdout."""
+        if self.lsp_stdin_fd >= 0:
+            if len(self.lsp.outbound_queue) > 0:
+                var out_msgs = self.lsp.drain_outbound()
+                for mi in range(len(out_msgs)):
+                    var mb = out_msgs[mi].as_bytes()
                     for bi in range(len(mb)):
-                        tmp.append(mb[bi])
-                    _ = external_call["write", Int](self.lsp_stdin_fd, tmp.unsafe_ptr(), len(tmp))
+                        self.lsp_outbound_buf.append(mb[bi])
+            while self.lsp_outbound_off < len(self.lsp_outbound_buf):
+                var rem = len(self.lsp_outbound_buf) - self.lsp_outbound_off
+                var n = external_call["write", Int](
+                    self.lsp_stdin_fd,
+                    self.lsp_outbound_buf.unsafe_ptr().unsafe_offset(self.lsp_outbound_off),
+                    rem,
+                )
+                if n > 0:
+                    self.lsp_outbound_off += n
+                elif n == 0:
+                    break
+                else:
+                    var err = last_errno()
+                    if err == 11 or err == 4:  # EAGAIN / EWOULDBLOCK / EINTR -> retry next frame
+                        break
+                    self.lsp_write_errors += 1
+                    self.last_error = "LSP stdin write failed (errno=" + String(err) + ")"
+                    _ = external_call["close", Int32](self.lsp_stdin_fd)
+                    self.lsp_stdin_fd = -1
+                    self.lsp_outbound_buf.clear()
+                    self.lsp_outbound_off = 0
+                    break
+            if self.lsp_outbound_off > 0 and self.lsp_outbound_off >= len(self.lsp_outbound_buf):
+                self.lsp_outbound_buf.clear()
+                self.lsp_outbound_off = 0
+            elif self.lsp_outbound_off >= 4096:
+                var tail_len = len(self.lsp_outbound_buf) - self.lsp_outbound_off
+                var tail = List[UInt8](capacity=tail_len)
+                for ti in range(self.lsp_outbound_off, len(self.lsp_outbound_buf)):
+                    tail.append(self.lsp_outbound_buf[ti])
+                self.lsp_outbound_buf = tail^
+                self.lsp_outbound_off = 0
         if self.lsp_stdout_fd < 0:
             return 0
         var buf = List[UInt8](length=4096, fill=0)

@@ -13,9 +13,11 @@ with:
     repro artifacts to `Gameplay Coder` up to `max_retries`).
 """
 from std.collections import List
+from std.ffi import external_call
 from std.math import max, min
 from flint.app.engine_app import Resource
 from flint.assets.json_write import json_quote
+from flint.devtools.mcp_transport import pid_is_descendant_of
 from flint.devtools.mcp_auth import (
     McpSessionAuth,
     hmac_sha256_hex,
@@ -95,6 +97,8 @@ struct AgentSessionIdentity(Copyable, Movable):
     var auth_seq: UInt64
     var key_fingerprint: String
     var auth: McpSessionAuth
+    var peer_pid: Int
+    var secret_fd: Int
 
     def __init__(
         out self,
@@ -114,6 +118,8 @@ struct AgentSessionIdentity(Copyable, Movable):
         self.auth = McpSessionAuth(seed_entropy=key_seed, reject_replays=True)
         var fp = hmac_sha256_hex(self.auth.secret, "flint-agent-fp:" + session_id)
         self.key_fingerprint = String(fp[byte=0 : min(12, fp.byte_length())])
+        self.peer_pid = -1
+        self.secret_fd = -1
 
     def __init__(out self, *, copy: Self):
         self.role = copy.role
@@ -124,6 +130,8 @@ struct AgentSessionIdentity(Copyable, Movable):
         self.auth_seq = copy.auth_seq
         self.key_fingerprint = copy.key_fingerprint
         self.auth = copy.auth.copy()
+        self.peer_pid = copy.peer_pid
+        self.secret_fd = copy.secret_fd
 
     def clone_client_signer(self) -> McpSessionAuth:
         """Creates a client-side HMAC signer sharing this session's ephemeral secret."""
@@ -141,6 +149,61 @@ struct AgentSessionIdentity(Copyable, Movable):
         self.hmac_verified = True
         self.auth_seq = res.seq
         return (True, "", res.payload)
+
+
+def provision_hmac_secret_fd(auth: McpSessionAuth) -> Int:
+    """Creates a read-only anonymous pipe containing the session's hex HMAC-SHA256 secret
+    for `FLINT_MCP_HMAC_SECRET_FD` inheritance without ever exposing the secret in argv/environ."""
+    var fds: Array[Int32, 2] = [-1, -1]
+    if external_call["pipe", Int32](Pointer(to=fds)) != 0:
+        return -1
+    comptime HEX_CHARS: String = "0123456789abcdef"
+    var buf = List[UInt8](capacity=len(auth.secret) * 2 + 1)
+    for bi in range(len(auth.secret)):
+        var v = Int(auth.secret[bi])
+        buf.append(HEX_CHARS.as_bytes()[(v >> 4) & 0xF])
+        buf.append(HEX_CHARS.as_bytes()[v & 0xF])
+    buf.append(UInt8(10))  # '\n'
+    var written = external_call["write", Int](fds[1], buf.unsafe_ptr(), len(buf))
+    _ = external_call["close", Int32](fds[1])
+    if written != len(buf):
+        _ = external_call["close", Int32](fds[0])
+        return -1
+    # Clear FD_CLOEXEC on read end so the spawned ACP child can inherit FLINT_MCP_HMAC_SECRET_FD
+    _ = external_call["fcntl", Int32](fds[0], Int32(2), Int32(0))
+    return Int(fds[0])
+
+
+def close_hmac_secret_fd(fd: Int):
+    if fd >= 0:
+        _ = external_call["close", Int32](Int32(fd))
+
+
+def format_mcp_servers_with_secret_fd(
+    studio_exe: String,
+    socket_path: String,
+    secret_fd: Int,
+    session_id: String,
+    server_name: String = "flint-studio",
+) -> String:
+    """Formats `AcpClient.mcp_servers_json` passing `FLINT_MCP_HMAC_SECRET_FD` (never the raw secret)."""
+    var env_json = (
+        '[{"name":"FLINT_MCP_AUTH_MODE","value":"hmac-sha256"}'
+        + (',{"name":"FLINT_MCP_HMAC_SECRET_FD","value":' + json_quote(String(secret_fd)) + "}" if secret_fd >= 0 else "")
+        + (',{"name":"FLINT_MCP_SESSION_ID","value":' + json_quote(session_id) + "}" if session_id.byte_length() > 0 else "")
+        + "]"
+    )
+    return (
+        '[{"name":'
+        + json_quote(server_name)
+        + ',"command":'
+        + json_quote(studio_exe)
+        + ',"args":["--mcp-connect",'
+        + json_quote(socket_path)
+        + '],"env":'
+        + env_json
+        + "}]"
+    )
 
 
 @fieldwise_init
@@ -217,6 +280,10 @@ def _is_shared_readonly_tool(tool_name: String) -> Bool:
         or tool_name == "nav.query_path"
         or tool_name == "memory.read"
         or tool_name == "brush.get_ai_region"
+        or tool_name == "brush.csg_audit"
+        or tool_name == "brush.csg_export_recipe"
+        or tool_name == "mesh.analyze_and_repair"
+        or tool_name == "mesh.benchmark_compare"
         or tool_name == "director.scrub_and_capture"
         or tool_name == "director.render_sequence"
         or tool_name == "studio.render_programmatic_video"
@@ -266,6 +333,9 @@ def role_allows_mcp_tool(role: UInt8, tool_name: String, mode: String = "", kind
             or tool_name == "prefab.spawn"
             or tool_name == "nav.bake"
             or tool_name == "brush.configure_and_stroke"
+            or tool_name == "brush.csg_import_map"
+            or tool_name == "scene.import_sfm_poses"
+            or tool_name == "studio.generate_kimodo_motion"
             or tool_name == "anim.auto_rig"
             or tool_name == "anim.move_joint"
             or tool_name == "anim.rotate_joint"
@@ -884,6 +954,26 @@ struct DirectorGraph(Copyable, Movable, Resource):
         )
         self._upsert_session(ident.copy())
         return (True, sid, ident^)
+
+    def bind_session_peer_pid(mut self, session_id: String, pid: Int, secret_fd: Int = -1) -> Bool:
+        """Binds the spawned `acp_pool[idx]` process PID (for `SO_PEERCRED` matching) and optional secret FD."""
+        var si = self.find_session_index(session_id)
+        if si < 0:
+            return False
+        self.sessions[si].peer_pid = pid
+        if secret_fd >= 0:
+            self.sessions[si].secret_fd = secret_fd
+        return True
+
+    def find_session_by_pid(self, peer_pid: Int) -> Int:
+        """Matches a `SO_PEERCRED` socket peer PID against bound stage sessions (direct or descendant PID)."""
+        if peer_pid <= 0:
+            return -1
+        for i in range(len(self.sessions)):
+            var spid = self.sessions[i].peer_pid
+            if spid > 0 and (peer_pid == spid or pid_is_descendant_of(peer_pid, spid)):
+                return i
+        return -1
 
     def begin_stage(
         mut self,
