@@ -61,13 +61,14 @@ struct AaaRenderGraphIds(Copyable, ImplicitlyCopyable, Movable):
     var tsr: Int
 
 
-def build_default_aaa_render_graph(
+def build_v6_ssa_aaa_render_graph(
     mut rg: AaaRenderGraph,
     render_w: Int,
     render_h: Int,
     output_w: Int,
     output_h: Int,
     max_draws: Int,
+    include_debug_dead_pass: Bool = False,
     req_p2: VkMemReq = VkMemReq(),
     req_cand: VkMemReq = VkMemReq(),
     req_hdr: VkMemReq = VkMemReq(),
@@ -75,21 +76,25 @@ def build_default_aaa_render_graph(
     req_depth: VkMemReq = VkMemReq(),
     req_post_img: VkMemReq = VkMemReq(),
 ) -> AaaRenderGraphIds:
-    """Constructs and compiles the default 7-pass AAA `AaaRenderGraph` with transient aliasing."""
+    """Builds the live Flint v7 SSA-versioned DAG with explicit `ResourceVersion` edges,
+    dynamic-rendering pass merging, Hi-Z Phase 2 disocclusion, async-compute VSM split,
+    4-node K-buffer OIT, transient heap aliasing (`VkMemReq`), and `FlintTSR v4` exported sink."""
     rg = AaaRenderGraph()
-    var pix_r = render_w * render_h
-    var pix_o = output_w * output_h
+    var pix_r = max(1, render_w * render_h)
+    var pix_o = max(1, output_w * output_h)
+
     var r_indirect = rg.add_resource("IndirectDrawCmds", 64 + max_draws * 20, transient=False, is_image=False)
     var r_indirect_p2 = rg.add_resource("IndirectDrawCmdsP2", 64 + max_draws * 20, transient=True, is_image=False)
     var r_candidates = rg.add_resource("OccludedCandidates", 64 + max_draws * 8, transient=True, is_image=False)
     var r_hiz = rg.add_resource("ReverseZDepth", pix_r * 4, transient=True, is_image=True)
     var r_vis = rg.add_resource("VisBuffer64", pix_r * 8, transient=True, is_image=True)
-    var r_post_img = rg.add_resource("PostTransientImg", max(4096, req_post_img.size), transient=True, is_image=True)
+    var r_post_img = rg.add_resource("PostTransientImg", max(4096, max(req_post_img.size, pix_r * 8)), transient=True, is_image=True)
     var r_vsm_req = rg.add_resource("VsmPageRequests", VSM_TABLE_WORDS * 4, transient=False, is_image=False)
     var r_hdr = rg.add_resource("LinearHdrScratch", pix_r * 32, transient=True, is_image=False)
     var r_svgf = rg.add_resource("SvgfPingPong", pix_r * 32, transient=False, is_image=False)
-    var r_oit = rg.add_resource("Oit4NodePool", max(4096, pix_r * 32), transient=False, is_image=False)
-    var r_tsr = rg.add_resource("TsrUpscaleScratch", pix_o * 16, transient=False, is_image=False)
+    var r_oit = rg.add_resource("Oit4NodeKBuffer", max(4096, pix_r * 32), transient=False, is_image=False)
+    var r_tsr = rg.add_resource("TsrV4OutputImg", pix_o * 8, transient=False, is_image=True, exported=True)
+    var r_dead = rg.add_resource("UnusedDebugScratch", 4096, transient=True, is_image=False)
     if req_p2.size > 0:
         rg.set_resource_requirements(r_indirect_p2, req_p2)
     if req_cand.size > 0:
@@ -102,103 +107,6 @@ def build_default_aaa_render_graph(
         rg.set_resource_requirements(r_hiz, req_depth)
     if req_post_img.size > 0:
         rg.set_resource_requirements(r_post_img, req_post_img)
-
-    var p0 = List[RgResourceAccess]()
-    p0.append(RgResourceAccess(r_indirect, RG_USAGE_COMPUTE_WRITE))
-    p0.append(RgResourceAccess(r_indirect_p2, RG_USAGE_COMPUTE_WRITE))
-    p0.append(RgResourceAccess(r_candidates, RG_USAGE_COMPUTE_WRITE))
-    _ = rg.add_pass("MeshletCull", p0, RG_QUEUE_GRAPHICS)
-
-    var p1 = List[RgResourceAccess]()
-    p1.append(RgResourceAccess(r_indirect, RG_USAGE_INDIRECT_ARGS))
-    p1.append(RgResourceAccess(r_indirect_p2, RG_USAGE_INDIRECT_ARGS))
-    p1.append(RgResourceAccess(r_candidates, RG_USAGE_COMPUTE_READ))
-    p1.append(RgResourceAccess(r_vis, RG_USAGE_COLOR_ATT_WRITE))
-    p1.append(RgResourceAccess(r_hiz, RG_USAGE_DEPTH_ATT_WRITE))
-    _ = rg.add_pass("VisBufferHwRaster", p1, RG_QUEUE_GRAPHICS)
-
-    var p2 = List[RgResourceAccess]()
-    p2.append(RgResourceAccess(r_vis, RG_USAGE_COMPUTE_READ))
-    p2.append(RgResourceAccess(r_hiz, RG_USAGE_COMPUTE_READ))
-    p2.append(RgResourceAccess(r_vsm_req, RG_USAGE_COMPUTE_WRITE))
-    _ = rg.add_pass("VsmMarkPages", p2, RG_QUEUE_ASYNC_COMPUTE)
-
-    var p3 = List[RgResourceAccess]()
-    p3.append(RgResourceAccess(r_vis, RG_USAGE_COMPUTE_READ))
-    p3.append(RgResourceAccess(r_hiz, RG_USAGE_COMPUTE_READ))
-    p3.append(RgResourceAccess(r_vsm_req, RG_USAGE_COMPUTE_READ))
-    p3.append(RgResourceAccess(r_hdr, RG_USAGE_COMPUTE_WRITE))
-    _ = rg.add_pass("DeferredMultiLobeRtShade", p3, RG_QUEUE_GRAPHICS)
-
-    var p4 = List[RgResourceAccess]()
-    p4.append(RgResourceAccess(r_vis, RG_USAGE_COMPUTE_READ))
-    p4.append(RgResourceAccess(r_hiz, RG_USAGE_COMPUTE_READ))
-    p4.append(RgResourceAccess(r_hdr, RG_USAGE_COMPUTE_READ))
-    p4.append(RgResourceAccess(r_svgf, RG_USAGE_COMPUTE_WRITE))
-    _ = rg.add_pass("SvgfAtrousWavelet", p4, RG_QUEUE_GRAPHICS)
-
-    var p5 = List[RgResourceAccess]()
-    p5.append(RgResourceAccess(r_hiz, RG_USAGE_COMPUTE_READ))
-    p5.append(RgResourceAccess(r_svgf, RG_USAGE_COMPUTE_READ))
-    p5.append(RgResourceAccess(r_hdr, RG_USAGE_COMPUTE_WRITE))
-    p5.append(RgResourceAccess(r_oit, RG_USAGE_COMPUTE_WRITE))
-    p5.append(RgResourceAccess(r_post_img, RG_USAGE_COLOR_ATT_WRITE))
-    _ = rg.add_pass("Oit6WayVolumetrics", p5, RG_QUEUE_GRAPHICS)
-
-    var p6 = List[RgResourceAccess]()
-    p6.append(RgResourceAccess(r_hiz, RG_USAGE_COMPUTE_READ))
-    p6.append(RgResourceAccess(r_svgf, RG_USAGE_COMPUTE_READ))
-    p6.append(RgResourceAccess(r_hdr, RG_USAGE_COMPUTE_READ))
-    p6.append(RgResourceAccess(r_oit, RG_USAGE_COMPUTE_READ))
-    p6.append(RgResourceAccess(r_post_img, RG_USAGE_COMPUTE_READ))
-    p6.append(RgResourceAccess(r_tsr, RG_USAGE_COMPUTE_WRITE))
-    _ = rg.add_pass("TsrV2AndDisplayOetf", p6, RG_QUEUE_GRAPHICS)
-
-    _ = rg.compile()
-    var ids = AaaRenderGraphIds(
-        vis=r_vis,
-        depth=r_hiz,
-        indirect=r_indirect,
-        indirect_p2=r_indirect_p2,
-        candidates=r_candidates,
-        vsm_req=r_vsm_req,
-        hdr=r_hdr,
-        oit=r_oit,
-        post_img=r_post_img,
-        svgf=r_svgf,
-        tsr=r_tsr,
-    )
-    return ids
-
-
-def build_v6_ssa_aaa_render_graph(
-    mut rg: AaaRenderGraph,
-    render_w: Int,
-    render_h: Int,
-    output_w: Int,
-    output_h: Int,
-    max_draws: Int,
-    include_debug_dead_pass: Bool = False,
-) -> AaaRenderGraphIds:
-    """Builds the Flint v6 SSA-versioned DAG with explicit `ResourceVersion` edges,
-    dynamic-rendering pass merging, Hi-Z Phase 2 disocclusion, async-compute VSM split,
-    4-node K-buffer OIT, and `FlintTSR v4` exported sink."""
-    rg = AaaRenderGraph()
-    var pix_r = max(1, render_w * render_h)
-    var pix_o = max(1, output_w * output_h)
-
-    var r_indirect = rg.add_resource("IndirectDrawCmds", 64 + max_draws * 20, transient=False, is_image=False)
-    var r_indirect_p2 = rg.add_resource("IndirectDrawCmdsP2", 64 + max_draws * 20, transient=True, is_image=False)
-    var r_candidates = rg.add_resource("OccludedCandidates", 64 + max_draws * 8, transient=True, is_image=False)
-    var r_hiz = rg.add_resource("ReverseZDepth", pix_r * 4, transient=True, is_image=True)
-    var r_vis = rg.add_resource("VisBuffer64", pix_r * 8, transient=True, is_image=True)
-    var r_post_img = rg.add_resource("PostTransientImg", max(4096, pix_r * 8), transient=True, is_image=True)
-    var r_vsm_req = rg.add_resource("VsmPageRequests", VSM_TABLE_WORDS * 4, transient=False, is_image=False)
-    var r_hdr = rg.add_resource("LinearHdrScratch", pix_r * 32, transient=True, is_image=False)
-    var r_svgf = rg.add_resource("SvgfPingPong", pix_r * 32, transient=False, is_image=False)
-    var r_oit = rg.add_resource("Oit4NodeKBuffer", max(4096, pix_r * 32), transient=False, is_image=False)
-    var r_tsr = rg.add_resource("TsrV4OutputImg", pix_o * 8, transient=False, is_image=True, exported=True)
-    var r_dead = rg.add_resource("UnusedDebugScratch", 4096, transient=True, is_image=False)
 
     var w_ind = rg.ssa_write(r_indirect, RG_USAGE_COMPUTE_WRITE)
     var w_ind2 = rg.ssa_write(r_indirect_p2, RG_USAGE_COMPUTE_WRITE)

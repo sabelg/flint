@@ -1631,9 +1631,15 @@ struct VulkanGpu(Movable):
     var aliased_heaps: List[Int]
     var ctrl_ptr: Int
     var robust: VkRobustState  # device-lost latch, OOM counters, VRAM budget, fault hook (vk_robust.mojo)
+    var breadcrumb_buf: GpuBuffer  # 256-byte host-visible GPU pass-marker buffer (`vkCmdFillBuffer`)
+    var last_gpu_breadcrumb_word: UInt32
+    var gpu_breadcrumbs_recorded: Int
 
     def __init__(out self):
         self.robust = VkRobustState()
+        self.breadcrumb_buf = GpuBuffer()
+        self.last_gpu_breadcrumb_word = 0
+        self.gpu_breadcrumbs_recorded = 0
         self.device_call_cache = Dict[String, Int]()
         self.device_call_cache_device = 0
         self.overflow_slabs = List[Int]()
@@ -1809,6 +1815,7 @@ struct VulkanGpu(Movable):
         self.has_sync2 = existing.has_sync2
         self.has_bda = existing.has_bda
         self.has_draw_indirect_count = existing.has_draw_indirect_count
+        self.has_clip_distance = existing.has_clip_distance
         self.has_draw_indirect_first_instance = existing.has_draw_indirect_first_instance
         self.has_storage_read_without_format = existing.has_storage_read_without_format
         self.has_storage_write_without_format = existing.has_storage_write_without_format
@@ -1931,6 +1938,11 @@ struct VulkanGpu(Movable):
         self.overflow_slabs = existing.overflow_slabs^
         self.aliased_heaps = existing.aliased_heaps^
         self.robust = existing.robust^
+        self.breadcrumb_buf = existing.breadcrumb_buf^
+        self.last_gpu_breadcrumb_word = existing.last_gpu_breadcrumb_word
+        self.gpu_breadcrumbs_recorded = existing.gpu_breadcrumbs_recorded
+        existing.last_gpu_breadcrumb_word = 0
+        existing.gpu_breadcrumbs_recorded = 0
 
     def __deinit__(deinit self):
         self.close()
@@ -1949,13 +1961,41 @@ struct VulkanGpu(Movable):
         return True
 
     def write_gpu_breadcrumb(
-        mut self, pass_index: Int, pass_name: String, marker_value: UInt32, stage_bits: Int = 0
+        mut self,
+        pass_index: Int,
+        pass_name: String,
+        marker_value: UInt32,
+        stage_bits: Int = 0,
+        cmd_slot: Int = -1,
     ):
-        """Records a GPU execution pass breadcrumb for post-TDR crash reporting."""
+        """Records a GPU execution pass breadcrumb both in CPU history and via GPU `vkCmdFillBuffer`
+        into a host-visible 256-byte marker buffer for post-TDR crash diagnostics."""
         self.robust.record_breadcrumb(pass_index, pass_name, marker_value, stage_bits)
+        self.gpu_breadcrumbs_recorded += 1
+        if cmd_slot >= 0 and cmd_slot < len(self.command_buffers) and self.device != 0:
+            if self.breadcrumb_buf.vk_buffer == 0:
+                self.breadcrumb_buf = self.create_buffer(256, local=False)
+                if self.breadcrumb_buf.cpu_address != 0:
+                    _ = external_call["memset", Int](self.breadcrumb_buf.cpu_address, Int32(0), 256)
+            if self.breadcrumb_buf.vk_buffer != 0:
+                # Word 0 stores the latest executed pass marker; word (1 + (pass_index & 62)) stores per-pass history.
+                var vk_buf = self.breadcrumb_buf.vk_buffer
+                var fn_fill = self.device_call("vkCmdFillBuffer")
+                var cmd = self.command_buffers[cmd_slot]
+                if fn_fill != 0 and cmd != 0:
+                    _ = call5(fn_fill, cmd, vk_buf, 0, 4, Int(marker_value))
+                    var hist_slot = 1 + (max(0, pass_index) & 62)
+                    _ = call5(fn_fill, cmd, vk_buf, hist_slot * 4, 4, Int(marker_value))
+
+    def read_last_gpu_breadcrumb(mut self) -> UInt32:
+        """Reads back the latest GPU-written pass marker from the host-visible breadcrumb buffer."""
+        if self.breadcrumb_buf.cpu_address != 0:
+            self.last_gpu_breadcrumb_word = get32(self.breadcrumb_buf.cpu_address)
+        return self.last_gpu_breadcrumb_word
 
     def query_device_fault_info(mut self) -> VkDeviceFaultReport:
-        """Extracts `VK_EXT_device_fault` crash diagnostics (if supported) plus active pass breadcrumbs."""
+        """Extracts `VK_EXT_device_fault` crash diagnostics (if supported) plus GPU-written & CPU pass breadcrumbs."""
+        var gpu_marker = self.read_last_gpu_breadcrumb()
         if self.device != 0 and self.has_device_fault and self.fn_get_device_fault_info != 0:
             var saved = self.mark()
             var counts = self.scratch(DEVICE_FAULT_COUNTS_BYTES)
@@ -1982,10 +2022,14 @@ struct VulkanGpu(Movable):
                     var rep = self.robust.parse_device_fault_buffers(
                         info + 16, got_addr, addr_buf, got_ven, ven_buf, bin_sz
                     )
+                    if gpu_marker != 0:
+                        rep.description += " [gpu_marker=" + String(Int(gpu_marker)) + "]"
                     self.reset_to(saved)
                     return rep^
             self.reset_to(saved)
         var reason = self.robust.device_lost_reason
+        if gpu_marker != 0:
+            reason += " [gpu_marker=" + String(Int(gpu_marker)) + "]"
         return self.robust.snapshot_breadcrumbs_into_fault(reason)
 
     def set_hdr_metadata(mut self, meta: VkHdrMasteringMetadata) -> Bool:
@@ -2650,9 +2694,11 @@ struct VulkanGpu(Movable):
             put32(feat2 + 16 + 116, get32(q_feat2 + 16 + 116))  # shaderStorageImageExtendedFormats
             put32(feat2 + 16 + 124, get32(q_feat2 + 16 + 124))  # shaderStorageImageReadWithoutFormat
             put32(feat2 + 16 + 128, get32(q_feat2 + 16 + 128))  # shaderStorageImageWriteWithoutFormat
+            put32(feat2 + 16 + 148, get32(q_feat2 + 16 + 148))  # shaderClipDistance
             self.has_draw_indirect_first_instance = get32(q_feat2 + 16 + 40) != 0
             self.has_storage_read_without_format = get32(q_feat2 + 16 + 124) != 0
             self.has_storage_write_without_format = get32(q_feat2 + 16 + 128) != 0
+            self.has_clip_distance = get32(q_feat2 + 16 + 148) != 0
 
             # Vulkan 1.2 features
             put32(vk12 + 20, get32(q_vk12 + 20))   # drawIndirectCount
@@ -5027,6 +5073,10 @@ struct VulkanGpu(Movable):
         self.rewind()
         if self.device != 0:
             _ = call1(self.device_call("vkDeviceWaitIdle"), self.device)
+            if self.breadcrumb_buf.vk_buffer != 0:
+                var b_buf = self.breadcrumb_buf^
+                self.breadcrumb_buf = GpuBuffer()
+                self.destroy_buffer(b_buf)
             for index in range(len(self.pipelines)):
                 _ = call3(self.device_call("vkDestroyPipeline"), self.device, self.pipelines[index], 0)
             self.pipelines.clear()
@@ -6159,130 +6209,6 @@ struct VulkanGpu(Movable):
         for i in range(n):
             specs.append(VkSpecConstant(spec_ids[i], spec_values[i]))
         return self.create_aaa_compute_pipeline(pipeline_layout, code, specs)
-
-    def sota_submit_waiting(mut self, frame: Int, on_side: Bool, wait_main: UInt64, wait_side: UInt64, wait_stage: Int) -> UInt64:
-        if self._submit_blocked():
-            return 0
-        var side = on_side and self.has_side_queue()
-        if not self.check(call1(self.fn_end_commands, self.command_buffers[frame]), "vkEndCommandBuffer"):
-            return 0
-        var value = self.side_next if side else self.next_signal
-        var main_wait = wait_main
-        if not self.has_side_queue() and wait_side > main_wait:
-            main_wait = wait_side
-        if self.has_sync2 and self.fn_queue_submit2 != 0:
-            var waits = List[VkSubmit2SemaphoreDesc]()
-            if main_wait > 0:
-                waits.append(VkSubmit2SemaphoreDesc(self.timeline, main_wait, wait_stage, 0))
-            if wait_side > 0 and self.has_side_queue():
-                waits.append(VkSubmit2SemaphoreDesc(self.side_timeline, wait_side, wait_stage, 0))
-            var signals = List[VkSubmit2SemaphoreDesc]()
-            signals.append(
-                VkSubmit2SemaphoreDesc(
-                    self.side_timeline if side else self.timeline,
-                    value,
-                    PIPELINE_ALL_COMMANDS,
-                    0,
-                )
-            )
-            if not self._queue_submit2_impl(
-                self.side_queue if side else self.queue,
-                self.command_buffers[frame],
-                waits,
-                signals,
-                "vkQueueSubmit2(sota)",
-            ):
-                return 0
-            if side:
-                self.side_next += 1
-            else:
-                self.next_signal += 1
-            return value
-        self.rewind()
-        var commands = self.scratch(8)
-        put64(commands, self.command_buffers[frame])
-        var signal = self.scratch(8)
-        put64(signal, self.side_timeline if side else self.timeline)
-        var signal_value = self.scratch(8)
-        put64(signal_value, Int(value))
-        var wait_sems = self.scratch(16)
-        var wait_values = self.scratch(16)
-        var wait_stages = self.scratch(8)
-        var n_wait = 0
-        if main_wait > 0:
-            put64(wait_sems, self.timeline)
-            put64(wait_values, Int(main_wait))
-            put32(wait_stages, UInt32(wait_stage))
-            n_wait += 1
-        if wait_side > 0 and self.has_side_queue():
-            put64(wait_sems + n_wait * 8, self.side_timeline)
-            put64(wait_values + n_wait * 8, Int(wait_side))
-            put32(wait_stages + n_wait * 4, UInt32(wait_stage))
-            n_wait += 1
-        var timeline = self.scratch(48)
-        put32(timeline, TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
-        put32(timeline + 16, UInt32(n_wait))
-        put64(timeline + 24, wait_values)
-        put32(timeline + 32, 1)
-        put64(timeline + 40, signal_value)
-        var info = self.scratch(72)
-        put32(info, TYPE_SUBMIT_INFO)
-        put64(info + 8, timeline)
-        put32(info + 16, UInt32(n_wait))
-        put64(info + 24, wait_sems)
-        put64(info + 32, wait_stages)
-        put32(info + 40, 1)
-        put64(info + 48, commands)
-        put32(info + 56, 1)
-        put64(info + 64, signal)
-        if not self.check(call4(self.fn_queue_submit, self.side_queue if side else self.queue, 1, info, 0), "vkQueueSubmit"):
-            return 0
-        if side:
-            self.side_next += 1
-        else:
-            self.next_signal += 1
-        return value
-
-    def sota_side_family_differs(self) -> Bool:
-        return self.has_side_queue() and self.side_family != self.family
-
-    def sota_buffer_ownership(
-        mut self, frame: Int, buf: GpuBuffer, to_side: Bool, src_stage: Int, src_access: Int, dst_stage: Int, dst_access: Int
-    ):
-        self.rewind()
-        var src_family = UInt32(0xFFFFFFFF)
-        var dst_family = UInt32(0xFFFFFFFF)
-        if self.sota_side_family_differs():
-            src_family = self.family if to_side else self.side_family
-            dst_family = self.side_family if to_side else self.family
-        if self.has_sync2:
-            var bb = self.scratch(80)
-            put32(bb, 1000314001)
-            put64(bb + 16, src_stage)
-            put64(bb + 24, src_access)
-            put64(bb + 32, dst_stage)
-            put64(bb + 40, dst_access)
-            put32(bb + 48, src_family)
-            put32(bb + 52, dst_family)
-            put64(bb + 56, buf.vk_buffer)
-            put64(bb + 64, 0)
-            put64(bb + 72, -1)
-            var dep = self.scratch(64)
-            put32(dep, TYPE_DEPENDENCY_INFO)
-            put32(dep + 32, 1)
-            put64(dep + 40, bb)
-            _ = call2(self.device_call("vkCmdPipelineBarrier2"), self.command_buffers[frame], dep)
-        else:
-            var b1 = self.scratch(56)
-            put32(b1, 44)
-            put32(b1 + 16, UInt32(src_access))
-            put32(b1 + 20, UInt32(dst_access))
-            put32(b1 + 24, src_family)
-            put32(b1 + 28, dst_family)
-            put64(b1 + 32, buf.vk_buffer)
-            put64(b1 + 40, 0)
-            put64(b1 + 48, -1)
-            _ = call10(self.fn_pipeline_barrier, self.command_buffers[frame], max(src_stage, PIPELINE_TOP), max(dst_stage, PIPELINE_TOP), 0, 0, 0, 1, b1, 0, 0)
 
     def create_graphics_pipeline(
         mut self,

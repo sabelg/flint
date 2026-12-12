@@ -1933,28 +1933,59 @@ def unpack_splat_sh16(words: List[UInt32], offset: Int = 0) -> GaussianSplat3D:
     )
 
 
+def gs3d_tile_touch_count_shader() -> List[UInt32]:
+    """SPIR-V 1.5 compute shader on 10-binding `gs3d_pipe_layout`: writes per-splat 16x16 screen-tile
+    touch count `(max_tx - min_tx + 1) * (max_ty - min_ty + 1)` into `BIND_3DGS_META[counts_off + gid]`.
+    Bindings: `BIND_3DGS_PROJ (2)`, `BIND_3DGS_META (7)`.
+    Push[0]=max_vis_n, Push[1]=counts_off."""
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=256, group_height=1, push_words=AAA_PUSH_WORDS)
+    var b_proj = dsl.buffer(BIND_3DGS_PROJ)
+    var b_meta = dsl.buffer(BIND_3DGS_META)
+    var gid = dsl.global_id_x()
+    var vis_n = b_meta.load_u32(dsl.u32(0))
+    var max_n = dsl.push_u32(0)
+    var counts_off = dsl.push_u32(1)
+    dsl.return_if(gid.ge(max_n))
+    var cnt = dsl.var_u32(dsl.u32(0))
+    dsl.if_then(gid.lt(vis_n))
+    var pb = gid * UInt32(GS3D_PROJ_WORDS)
+    var min_tx = b_proj.load_u32(pb + UInt32(10))
+    var min_ty = b_proj.load_u32(pb + UInt32(11))
+    var max_tx = b_proj.load_u32(pb + UInt32(12))
+    var max_ty = b_proj.load_u32(pb + UInt32(13))
+    dsl.if_then(max_tx.ge(min_tx) & max_ty.ge(min_ty))
+    cnt.set((max_tx - min_tx + UInt32(1)) * (max_ty - min_ty + UInt32(1)))
+    dsl.end_if()
+    dsl.end_if()
+    b_meta.store_u32(counts_off + gid, cnt.get())
+    return dsl.finish()
+
+
 def gs3d_tile_count_and_expand_shader() -> List[UInt32]:
-    """SPIR-V 1.5 compute shader: emits per-splat `(tile_id, front_to_back_depth16)` keys
-    using Blelloch-scanned `tile_offsets[vis_idx]` so `100K+` splats scatter in `O(1)` per tile touch.
-    Bindings:
-      0 = proj (`GS3D_PROJ_WORDS` per visible splat; `[9]=z_view, [10..13]=min_tx,min_ty,max_tx,max_ty`)
-      1 = tile_offsets (`u32[vis_n]` exclusive Blelloch prefix sum of tile-touch counts)
-      2 = keys_out (`u32[]` packed `(tile_id << 16) | depth16`)
-      3 = vals_out (`u32[]` visible splat index)
-    Push[0] = vis_n, Push[1] = tiles_x, Push[2] = max_expanded_keys, Push[3] = z_far_bits.
+    """SPIR-V 1.5 compute shader on 10-binding `gs3d_pipe_layout`: emits per-splat `(tile_id, front_to_back_depth16)`
+    keys using Blelloch-scanned `BIND_3DGS_META[offsets_off + gid]` so `100K+` splats scatter in `O(1)` per tile touch.
+    Bindings (`GS3D_STORAGE_COUNT = 10` parity):
+      `BIND_3DGS_PROJ (2)`   = proj (`GS3D_PROJ_WORDS` per visible splat; `[9]=z_view, [10..13]=min_tx..max_ty`)
+      `BIND_3DGS_KEYS_A (3)` = keys_out (`u32[]` packed `(tile_id << 16) | depth16`)
+      `BIND_3DGS_VALS_A (4)` = vals_out (`u32[]` visible splat index)
+      `BIND_3DGS_META (7)`   = `[0]=vis_n`, `[offsets_off + gid]=exclusive prefix sum`
+    Push[0]=max_vis_n, Push[1]=tiles_x, Push[2]=max_expanded_keys, Push[3]=z_far_bits, Push[4]=offsets_off.
     """
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=256, group_height=1, push_words=4)
-    var b_proj = dsl.buffer(0)
-    var b_off = dsl.buffer(1)
-    var b_keys = dsl.buffer(2)
-    var b_vals = dsl.buffer(3)
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=256, group_height=1, push_words=AAA_PUSH_WORDS)
+    var b_proj = dsl.buffer(BIND_3DGS_PROJ)
+    var b_keys = dsl.buffer(BIND_3DGS_KEYS_A)
+    var b_vals = dsl.buffer(BIND_3DGS_VALS_A)
+    var b_meta = dsl.buffer(BIND_3DGS_META)
 
     var gid = dsl.global_id_x()
-    var vis_n = dsl.push_u32(0)
+    var vis_n = b_meta.load_u32(dsl.u32(0))
+    var max_vis_n = dsl.push_u32(0)
+    var eff_vis = select_u(vis_n.lt(max_vis_n), vis_n, max_vis_n)
     var tiles_x = dsl.push_u32(1)
     var max_keys = dsl.push_u32(2)
     var z_far = max_f(dsl.push_f32(3), Float32(1.0))
-    dsl.return_if(gid.ge(vis_n))
+    var offsets_off = dsl.push_u32(4)
+    dsl.return_if(gid.ge(eff_vis))
 
     var pb = gid * UInt32(GS3D_PROJ_WORDS)
     var z_view = b_proj.load_f32(pb + UInt32(9))
@@ -1967,7 +1998,7 @@ def gs3d_tile_count_and_expand_shader() -> List[UInt32]:
     var d16_raw = GpuU32(dsl.mod_addr, dsl.raw_module()[].uint_from_float((z_norm * dsl.f32(65535.0)).id))
     var d16 = d16_raw & UInt32(0xFFFF)
 
-    var cursor = dsl.var_u32(b_off.load_u32(gid))
+    var cursor = dsl.var_u32(b_meta.load_u32(offsets_off + gid))
     var ty = dsl.var_u32(min_ty)
     dsl.begin_loop()
     var ty_c = ty.get()
@@ -1992,33 +2023,34 @@ def gs3d_tile_count_and_expand_shader() -> List[UInt32]:
 
 
 def gs3d_tile_binned_raster_shader() -> List[UInt32]:
-    """Flint v6 tile-binned 16x16 3DGS compute rasterizer (`O(tile_splats)` per tile, NOT `O(vis_n)`!).
-    Streams ONLY the splats in `tile_ranges[tile_id] = [start, end)` front-to-back with early
+    """Flint v7 tile-binned 16x16 3DGS compute rasterizer (`O(tile_splats)` per tile, NOT `O(vis_n)`!)
+    with full 10-binding `gs3d_pipe_layout` parity (`BIND_3DGS_*`).
+    Streams ONLY the splats in `BIND_3DGS_META[ranges_off + tile_id * 2 .. +1]` front-to-back with early
     transmittance termination (`T < 0.004`), depth-interleaved against the opaque scene Z.
-    Bindings:
-      0 = proj (`GS3D_PROJ_WORDS` per splat), 1 = sorted_vals (`u32[]`),
-      2 = tile_ranges (`u32[num_tiles * 2]`), 3 = hdr_out (`8` f32 words/pixel).
-    Push[0] = width, Push[1] = height, Push[2] = tiles_x.
+    Bindings (`GS3D_STORAGE_COUNT = 10` parity):
+      `BIND_3DGS_PROJ (2)`, `BIND_3DGS_VALS_A (4)`, `BIND_3DGS_META (7)`, `BIND_3DGS_HDR_OUT (9)`.
+    Push[0] = width, Push[1] = height, Push[2] = tiles_x, Push[3] = ranges_off.
     """
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=GS3D_TILE_SIZE, group_height=GS3D_TILE_SIZE, push_words=4)
-    var b_proj = dsl.buffer(0)
-    var b_vals = dsl.buffer(1)
-    var b_ranges = dsl.buffer(2)
-    var b_hdr = dsl.buffer(3)
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=GS3D_TILE_SIZE, group_height=GS3D_TILE_SIZE, push_words=AAA_PUSH_WORDS)
+    var b_proj = dsl.buffer(BIND_3DGS_PROJ)
+    var b_vals = dsl.buffer(BIND_3DGS_VALS_A)
+    var b_ranges = dsl.buffer(BIND_3DGS_META)
+    var b_hdr = dsl.buffer(BIND_3DGS_HDR_OUT)
 
     var px = dsl.global_id_x()
     var py = dsl.global_id_y()
     var w = dsl.push_u32(0)
     var h = dsl.push_u32(1)
     var tiles_x = dsl.push_u32(2)
+    var ranges_off = dsl.push_u32(3)
     var active = px.lt(w) & py.lt(h)
     dsl.return_if(~active)
 
     var tx = px >> UInt32(4)
     var ty = py >> UInt32(4)
     var tile_id = ty * tiles_x + tx
-    var r_start = b_ranges.load_u32(tile_id * UInt32(2))
-    var r_end = b_ranges.load_u32(tile_id * UInt32(2) + UInt32(1))
+    var r_start = b_ranges.load_u32(ranges_off + tile_id * UInt32(2))
+    var r_end = b_ranges.load_u32(ranges_off + tile_id * UInt32(2) + UInt32(1))
     dsl.return_if(r_start.ge(r_end))
 
     var pix = py * w + px

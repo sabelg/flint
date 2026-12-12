@@ -772,6 +772,7 @@ struct SotaShadowGpu(Movable):
     var grows: Int
     # counters of the newest finished frame (read one frame late from the shared header)
     var dirty_last: Int
+    var cached_hits_last: Int
     var draws_last: Int
     var wanted_last: Int
     var wanted_max: Int
@@ -807,6 +808,7 @@ struct SotaShadowGpu(Movable):
         self.epoch = 1
         self.grows = 0
         self.dirty_last = 0
+        self.cached_hits_last = 0
         self.draws_last = 0
         self.wanted_last = 0
         self.wanted_max = 0
@@ -929,6 +931,13 @@ struct SotaShadowGpu(Movable):
         var pool = Int(get32(a + SOTA_SHADOW_H_FREE * 4)) + Int(get32(a + SOTA_SHADOW_H_OLD * 4))
         pool += Int(get32(a + SOTA_SHADOW_H_RECENT * 4))
         self.unmapped_last = max(0, need - pool)
+        var touched = 0
+        var ep_u = UInt32(self.epoch)
+        for p in range(VSM_PHYS_TILE_COUNT):
+            if get32(a + (SOTA_SHADOW_LAST + p) * 4) == ep_u:
+                touched += 1
+        self.requested_last = touched
+        self.cached_hits_last = max(0, touched - self.dirty_last)
 
     def upload(mut self, slot: Int, items: List[UInt32], mut virtual_valid: List[Bool]):
         """Caster items and the invalidation bitmap of frame slot `slot` (the slot's last frame has finished)."""
@@ -978,7 +987,7 @@ struct SotaShadowGpu(Movable):
             vk.memory_barrier2(
                 frame, PIPELINE_COMPUTE, rw, PIPELINE_COMPUTE | PIPELINE_DRAW_INDIRECT, rw | Int(ACCESS_INDIRECT_READ)
             )
-            vk.dispatch_aaa_indirect(frame, self.pipe_cull, pipe_layout, desc_set, push, self.buf, SOTA_SHADOW_H_CULL_ARGS * 4)
+            vk.dispatch_indirect_aaa(frame, self.pipe_cull, pipe_layout, desc_set, push, self.buf, SOTA_SHADOW_H_CULL_ARGS * 4)
         vk.memory_barrier2(
             frame, PIPELINE_COMPUTE, rw, PIPELINE_DRAW_INDIRECT | PIPELINE_VERTEX_SHADER | PIPELINE_COMPUTE,
             Int(ACCESS_INDIRECT_READ | ACCESS_SHADER_READ),
@@ -1029,7 +1038,7 @@ struct SotaShadowGpu(Movable):
         vk.memory_barrier2(
             frame, PIPELINE_COMPUTE, rw, PIPELINE_COMPUTE | PIPELINE_DRAW_INDIRECT, rw | Int(ACCESS_INDIRECT_READ)
         )
-        vk.dispatch_aaa_indirect(frame, self.pipe_cull, pipe_layout, desc_set, pb, self.buf, SOTA_SHADOW_H_CULL_ARGS * 4)
+        vk.dispatch_indirect_aaa(frame, self.pipe_cull, pipe_layout, desc_set, pb, self.buf, SOTA_SHADOW_H_CULL_ARGS * 4)
         vk.memory_barrier2(
             frame, PIPELINE_COMPUTE, rw, PIPELINE_DRAW_INDIRECT | PIPELINE_VERTEX_SHADER | PIPELINE_COMPUTE,
             Int(ACCESS_INDIRECT_READ | ACCESS_SHADER_READ),

@@ -16,7 +16,7 @@ from flint.camera.physical import PhysicalCameraModel
 from flint.camera.rig import CameraRig
 from flint.core.math import Vec3
 from flint.platform.vulkan import sota_e_spirv_hash
-from flint.render.sota_geometry_visid import sota_vis_decode, sota_vis_encode
+from flint.render.sota_geometry_visid import sota_draw_pack, sota_draw_pair_words, sota_vis_decode, sota_vis_encode
 from flint.render.sota_atmo_core import (
     SotaAtmoParams,
     cornette_shanks_phase,
@@ -24,6 +24,8 @@ from flint.render.sota_atmo_core import (
     sota_atmo_densities,
     sota_atmo_extinction,
 )
+from flint.render.sota_atmo_ibl import sota_atmo_ibl_cube_shader, sota_atmo_ibl_sh_shader
+from flint.render.sota_ml_denoise import SOTA_ML_SCRATCH_WORDS_PER_PIXEL, SotaMlDenoiser
 from flint.render.sota_camera_exposure import (
     SotaAutoExposure,
     ev100_from_nits_cpu,
@@ -160,10 +162,32 @@ def test_area_a_g_f_cluster_dag_and_vsm() raises:
     print("  Area A + G + F (ClusterDag, unified 40-bit VisID, toroidal VSM remap, VSM cache): ok")
 
 
+def test_v7_render_sota_cutover() raises:
+    # v7 cutover: GPU VSM defaults on, draw-pair slot alignment, cloud-attenuated IBL SPIR-V, ML denoiser scratch
+    var sh = SotaShadowState()
+    assert_true(sh.gpu_pages, "v7 cutover: SotaShadowState.gpu_pages defaults True")
+    assert_true(sh.toroidal, "v7 cutover: SotaShadowState.toroidal defaults True")
+    var dp = sota_draw_pack(42, 300000, draw_pair_slot=19)
+    assert_equal(dp[0], UInt32(19))
+    assert_equal(dp[1], UInt32(0))
+    var pw = sota_draw_pair_words(42, 300000)
+    assert_equal(pw[0], UInt32(42))
+    assert_equal(pw[1], UInt32(300000))
+    var ibl_sh = sota_atmo_ibl_sh_shader()
+    var ibl_cube = sota_atmo_ibl_cube_shader()
+    assert_true(len(ibl_sh) > 16 and ibl_sh[0] == UInt32(0x07230203), "cloud-attenuated IBL SH SPIR-V valid")
+    assert_true(len(ibl_cube) > 16 and ibl_cube[0] == UInt32(0x07230203), "cloud-attenuated IBL cube SPIR-V valid")
+    var ml = SotaMlDenoiser()
+    assert_equal(SOTA_ML_SCRATCH_WORDS_PER_PIXEL, 12)
+    _ = ml
+    print("  v7 SOTA Cutover (GPU VSM default, BIND_AAA_DRAW_PAIRS parity, cloud-IBL SPIR-V, ML denoiser): ok")
+
+
 def main() raises:
     print("=== Flint v5/v6 SOTA Renderer Modules Suite ===")
     test_area_d_camera_exposure_hdr()
     test_area_h_atmo()
     test_area_i_layered_bsdf_and_area_e_characters()
     test_area_a_g_f_cluster_dag_and_vsm()
+    test_v7_render_sota_cutover()
     print("=== ALL SOTA RENDERER MODULE TESTS PASSED ===")

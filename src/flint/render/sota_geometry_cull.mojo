@@ -50,9 +50,9 @@ from flint.render.sota_geometry_dag_cache import DagCacheStats, build_cluster_da
 from flint.render.sota_perf_dag_cache import sota_dag_cache_default_dir  # --- sota:perf hook ---
 from flint.assets.model import NativeMesh
 from flint.core.jobs import JobPool, default_worker_count
-from flint.render.sota_geometry_visid import SOTA_MAX_GLOBAL_MESHLETS_WIDE, emit_sota_draw_first_instance, emit_sota_draw_vertex_offset
+from flint.render.sota_geometry_visid import SOTA_MAX_GLOBAL_MESHLETS_WIDE, emit_sota_draw_pair_write
 
-# Own descriptor-set layout (does not touch the shared AAA layout):
+# Own descriptor-set layout (aligned with `BIND_AAA_DRAW_PAIRS` so `visbuffer_vertex_shader` consumes draws directly!):
 comptime SOTA_BIND_MESHLETS: Int = 0
 comptime SOTA_BIND_INSTANCES: Int = 1
 comptime SOTA_BIND_INDIRECT: Int = 2
@@ -61,8 +61,9 @@ comptime SOTA_BIND_CANDIDATES: Int = 4
 comptime SOTA_BIND_DAG: Int = 5
 comptime SOTA_BIND_HIZ: Int = 6
 comptime SOTA_BIND_STATS: Int = 7
-comptime SOTA_STORAGE_COUNT: Int = 8
-comptime SOTA_BIND_DEPTH: Int = 8          # combined image sampler (reverse-Z D32 depth)
+comptime SOTA_BIND_DRAW_PAIRS: Int = 8
+comptime SOTA_STORAGE_COUNT: Int = 9
+comptime SOTA_BIND_DEPTH: Int = 9          # combined image sampler (reverse-Z D32 depth)
 comptime SOTA_SAMPLER_COUNT: Int = 1
 comptime SOTA_PUSH_WORDS: Int = 16
 
@@ -112,6 +113,7 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
     var b_dag = s.buffer(SOTA_BIND_DAG)
     var b_hiz = s.buffer(SOTA_BIND_HIZ)
     var b_stats = s.buffer(SOTA_BIND_STATS)
+    var b_draw_pairs = s.buffer(SOTA_BIND_DRAW_PAIRS)
 
     var inst_count = s.push_word(0)
     var max_draws = s.push_word(1)
@@ -386,15 +388,17 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
     s.end_if()
     s.end_if()
 
-    # ---- Append VkDrawIndexedIndirectCommand ------------------------------------------------
+    # ---- Append VkDrawIndexedIndirectCommand + BIND_AAA_DRAW_PAIRS entry --------------------
     var slot = s.atomic_add_word(b_indirect, s.uint(0), s.uint(1))
     s.begin_if(s.ult(slot, max_draws))
+    var pair_slot = s.select_u(is_p1, slot, s.iadd(max_draws, slot))
+    emit_sota_draw_pair_write(s, b_draw_pairs, pair_slot, inst_idx, ml_id)
     var cmd = s.iadd(s.uint(4), s.imul(slot, s.uint(5)))
     s.store_word(b_indirect, cmd, s.imul(tri_cnt, s.uint(3)))
     s.store_word(b_indirect, s.iadd(cmd, s.uint(1)), s.uint(1))
     s.store_word(b_indirect, s.iadd(cmd, s.uint(2)), s.imul(first_tri, s.uint(3)))
-    s.store_word(b_indirect, s.iadd(cmd, s.uint(3)), emit_sota_draw_vertex_offset(s, ml_id))
-    s.store_word(b_indirect, s.iadd(cmd, s.uint(4)), emit_sota_draw_first_instance(s, inst_idx, ml_id))
+    s.store_word(b_indirect, s.iadd(cmd, s.uint(3)), s.uint(0))
+    s.store_word(b_indirect, s.iadd(cmd, s.uint(4)), pair_slot)
     s.end_if()
     s.begin_if(stats_on)
     _ = s.atomic_add_word(b_stats, s.select_u(is_p1, s.uint(0), s.uint(2)), s.uint(1))
@@ -594,6 +598,7 @@ struct SotaGeometryGpu(Movable):
         ring_globals: List[GpuBuffer],
         buf_candidates: GpuBuffer,
         buf_indirect_phase2: GpuBuffer,
+        ring_draw_pairs: List[GpuBuffer],
         depth_view: Int,
         sampler: Int,
     ) -> Bool:
@@ -666,6 +671,7 @@ struct SotaGeometryGpu(Movable):
                 vk.write_descriptor(ds, SOTA_BIND_DAG, self.buf_dag)
                 vk.write_descriptor(ds, SOTA_BIND_HIZ, self.buf_hiz)
                 vk.write_descriptor(ds, SOTA_BIND_STATS, self.buf_stats[f])
+                vk.write_descriptor(ds, SOTA_BIND_DRAW_PAIRS, ring_draw_pairs[f])
                 vk.write_aaa_texture(ds, SOTA_BIND_DEPTH, 0, sampler, depth_view)
                 if ph == 0:
                     self.sets_p1.append(ds)
@@ -698,16 +704,33 @@ struct SotaGeometryGpu(Movable):
             vk.write_descriptor(ds, SOTA_BIND_DAG, self.buf_dag)
         return ok
 
-    def rebind_draws(mut self, mut vk: VulkanGpu, ring_indirect: List[GpuBuffer], buf_indirect_phase2: GpuBuffer, buf_candidates: GpuBuffer):
-        """The renderer grew its draw buffers (max_draws): rebind them."""
+    def rebind_draws(
+        mut self,
+        mut vk: VulkanGpu,
+        ring_indirect: List[GpuBuffer],
+        buf_indirect_phase2: GpuBuffer,
+        buf_candidates: GpuBuffer,
+        ring_draw_pairs: List[GpuBuffer],
+        depth_view: Int = 0,
+        sampler: Int = 0,
+    ):
+        """The renderer grew its draw buffers (max_draws) or resized depth: rebind them."""
         if not self.active:
             return
         for f in range(len(self.sets_p1)):
             vk.write_descriptor(self.sets_p1[f], SOTA_BIND_INDIRECT, ring_indirect[f])
             vk.write_descriptor(self.sets_p1[f], SOTA_BIND_CANDIDATES, buf_candidates)
+            if f < len(ring_draw_pairs):
+                vk.write_descriptor(self.sets_p1[f], SOTA_BIND_DRAW_PAIRS, ring_draw_pairs[f])
+            if depth_view != 0 and sampler != 0:
+                vk.write_aaa_texture(self.sets_p1[f], SOTA_BIND_DEPTH, 0, sampler, depth_view)
         for f in range(len(self.sets_p2)):
             vk.write_descriptor(self.sets_p2[f], SOTA_BIND_INDIRECT, buf_indirect_phase2)
             vk.write_descriptor(self.sets_p2[f], SOTA_BIND_CANDIDATES, buf_candidates)
+            if f < len(ring_draw_pairs):
+                vk.write_descriptor(self.sets_p2[f], SOTA_BIND_DRAW_PAIRS, ring_draw_pairs[f])
+            if depth_view != 0 and sampler != 0:
+                vk.write_aaa_texture(self.sets_p2[f], SOTA_BIND_DEPTH, 0, sampler, depth_view)
 
     # -- DAG records ---------------------------------------------------------------------------------------
     def write_dag_records(mut self, first_meshlet: Int, records: List[UInt32]):
@@ -765,9 +788,11 @@ struct SotaGeometryGpu(Movable):
             self.last_stats[i] = get32(a + i * 4)
 
     def record_cull(
-        mut self, mut vk: VulkanGpu, slot: Int, phase: Int, n_inst: Int, max_draws: Int, max_ml_per_inst: Int,
+        mut self, mut vk: VulkanGpu, cmd_slot: Int, phase: Int, n_inst: Int, max_draws: Int, max_ml_per_inst: Int,
         cone: Bool, occlusion: Bool, render_w: Int, render_h: Int, lod_px: Float32, rt_active: Bool = False,
+        ring_slot: Int = -1,
     ):
+        var dslot = ring_slot if ring_slot >= 0 else cmd_slot
         var push = List[UInt32](length=SOTA_PUSH_WORDS, fill=0)
         push[0] = UInt32(n_inst)
         push[1] = UInt32(max_draws)
@@ -782,20 +807,21 @@ struct SotaGeometryGpu(Movable):
             push[9] = bitcast[DType.uint32](self.rt_bias_base)
             push[10] = bitcast[DType.uint32](self.rt_bias_slope)
         if phase == 0:
-            self.last_slot = slot
-            vk.dispatch_aaa(slot, self.pipe_cull, self.layout, self.sets_p1[slot], push, (n_inst + 7) // 8, (max_ml_per_inst + 7) // 8)
+            self.last_slot = dslot
+            vk.dispatch_aaa(cmd_slot, self.pipe_cull, self.layout, self.sets_p1[dslot], push, (n_inst + 7) // 8, (max_ml_per_inst + 7) // 8)
         else:
-            vk.dispatch_aaa(slot, self.pipe_cull, self.layout, self.sets_p2[slot], push, (max_draws + 63) // 64, 1)
+            vk.dispatch_aaa(cmd_slot, self.pipe_cull, self.layout, self.sets_p2[dslot], push, (max_draws + 63) // 64, 1)
 
-    def record_hiz_build(mut self, mut vk: VulkanGpu, slot: Int):
+    def record_hiz_build(mut self, mut vk: VulkanGpu, cmd_slot: Int, ring_slot: Int = -1):
         """Depth must be in SHADER_READ_ONLY layout and its writes visible to compute."""
+        var dslot = ring_slot if ring_slot >= 0 else cmd_slot
         var push = List[UInt32](length=SOTA_PUSH_WORDS, fill=0)
         push[0] = UInt32(self.hiz_w[0])
         push[1] = UInt32(self.hiz_h[0])
         push[2] = UInt32(self.hiz_off[0])
-        vk.dispatch_aaa(slot, self.pipe_hiz_copy, self.layout, self.sets_p1[slot], push, (self.hiz_w[0] + 7) // 8, (self.hiz_h[0] + 7) // 8)
+        vk.dispatch_aaa(cmd_slot, self.pipe_hiz_copy, self.layout, self.sets_p1[dslot], push, (self.hiz_w[0] + 7) // 8, (self.hiz_h[0] + 7) // 8)
         for l in range(1, self.hiz_levels):
-            vk.memory_barrier2(slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ))
+            vk.memory_barrier2(cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ))
             var p = List[UInt32](length=SOTA_PUSH_WORDS, fill=0)
             p[0] = UInt32(self.hiz_off[l - 1])
             p[1] = UInt32(self.hiz_w[l - 1])
@@ -803,8 +829,8 @@ struct SotaGeometryGpu(Movable):
             p[3] = UInt32(self.hiz_off[l])
             p[4] = UInt32(self.hiz_w[l])
             p[5] = UInt32(self.hiz_h[l])
-            vk.dispatch_aaa(slot, self.pipe_hiz_reduce, self.layout, self.sets_p1[slot], p, (self.hiz_w[l] + 7) // 8, (self.hiz_h[l] + 7) // 8)
-        vk.memory_barrier2(slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE | PIPELINE_DRAW_INDIRECT, Int(ACCESS_SHADER_READ | ACCESS_INDIRECT_READ))
+            vk.dispatch_aaa(cmd_slot, self.pipe_hiz_reduce, self.layout, self.sets_p1[dslot], p, (self.hiz_w[l] + 7) // 8, (self.hiz_h[l] + 7) // 8)
+        vk.memory_barrier2(cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE | PIPELINE_DRAW_INDIRECT, Int(ACCESS_SHADER_READ | ACCESS_INDIRECT_READ))
         self.hiz_valid = True
 
     def invalidate_hiz(mut self):
@@ -844,8 +870,8 @@ struct SotaGeometryGpu(Movable):
         self.pipe_hiz_reduce = 0
         vk.destroy_buffer(self.buf_dag)
         vk.destroy_buffer(self.buf_hiz)
-        for b in self.buf_stats:
-            vk.destroy_buffer(b)
+        for i in range(len(self.buf_stats)):
+            vk.destroy_buffer(self.buf_stats[i])
         self.buf_dag = GpuBuffer()
         self.buf_hiz = GpuBuffer()
         self.buf_stats = List[GpuBuffer]()

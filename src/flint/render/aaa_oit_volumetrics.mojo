@@ -569,28 +569,83 @@ def eval_translucent_tri_kbuffer4_cpu(
     return (Vec3(comp[0], comp[1], comp[2]), comp[3], kb.count)
 
 
+comptime KBUF_NODE_WORDS: Int = 6  # (r, g, b, alpha, depth, packed_ior_and_layer_kind)
+comptime KBUF_PIXEL_WORDS: Int = KBUFFER_MAX_NODES * KBUF_NODE_WORDS  # 24 words/pixel
+
+
 def kbuffer_translucent_tri_raster_shader() -> List[UInt32]:
-    """SPIR-V 1.5 compute shader: rasterizes double-sided screen-space translucent triangles into per-pixel
-    4-node front-to-back K-buffers (`16` f32 words/pixel) on unified `BIND_AAA_*` / `AAA_PUSH_WORDS` layout.
+    """SPIR-V 1.5 compute shader: 16x16 workgroup tile-binned cooperative rasterization of double-sided
+    screen-space translucent triangles into per-pixel 4-node front-to-back K-buffers (`24` words/pixel:
+    4 x `(r, g, b, alpha, depth, packed_ior_layer)`) preserving depth, IOR, and `KBUF_LAYER_*`.
     Bindings:
       `BIND_AAA_OIT_NODES`    = translucent triangle list at `push[3]` (`AAA_TRANSLUCENT_TRI_WORDS` per tri)
       `BIND_AAA_HDR_OUT`      = opaque HDR+depth (`8` f32 words/pixel, `[3]=opaque_depth`)
-      `BIND_AAA_POST_SCRATCH` = 4-node K-buffer output at `push[4]` (`16` f32 words/pixel: 4 x `(r, g, b, alpha)`)
+      `BIND_AAA_POST_SCRATCH` = 4-node K-buffer output at `push[4]` (`24` words/pixel)
     Push[0] = width, Push[1] = height, Push[2] = tri_count, Push[3] = tris_word_off, Push[4] = kbuf_word_off.
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=16, group_height=16, push_words=AAA_PUSH_WORDS)
     var b_tris = s.buffer(BIND_AAA_OIT_NODES)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_kbuf = s.buffer(BIND_AAA_POST_SCRATCH)
 
     var px_u = s.invocation_axis(0)
     var py_u = s.invocation_axis(1)
+    var lx = s.local_axis(0)
+    var ly = s.local_axis(1)
+    var wx = s.workgroup_axis(0)
+    var wy = s.workgroup_axis(1)
+    var local_idx = s.iadd(s.imul(ly, s.uint(16)), lx)
+
     var w = s.push_word(0)
     var h = s.push_word(1)
     var tri_cnt = s.push_word(2)
     var tris_off = s.push_word(3)
     var kbuf_off = s.push_word(4)
-    s.return_if(s.logical_or(s.uge(px_u, w), s.uge(py_u, h)))
+    var in_screen = s.logical_and(s.ult(px_u, w), s.ult(py_u, h))
+
+    # Cooperative 16x16 screen-tile triangle AABB binning in workgroup LDS (`[0..63]=tri_ids, [64]=tile_cnt`)
+    var tile_lds = s.workgroup_array_u32(65)
+    s.begin_if(s.ieq(local_idx, s.uint(0)))
+    s.store_workgroup_u32(tile_lds[0], tile_lds[1], s.uint(64), s.uint(0))
+    s.end_if()
+    s.workgroup_barrier()
+
+    var tx0 = s.float_from_uint(s.imul(wx, s.uint(16)))
+    var ty0 = s.float_from_uint(s.imul(wy, s.uint(16)))
+    var tx1 = s.fadd(tx0, s.float(16.0))
+    var ty1 = s.fadd(ty0, s.float(16.0))
+
+    var scan_i = s.uvar(local_idx)
+    s.begin_loop()
+    var ti_s = s.load_u(scan_i)
+    s.break_if(s.uge(ti_s, tri_cnt))
+    var tb_s = s.iadd(tris_off, s.imul(ti_s, s.uint(UInt32(AAA_TRANSLUCENT_TRI_WORDS))))
+    var sx0 = s.load_float(b_tris, tb_s)
+    var sy0 = s.load_float(b_tris, s.iadd(tb_s, s.uint(1)))
+    var sx1 = s.load_float(b_tris, s.iadd(tb_s, s.uint(3)))
+    var sy1 = s.load_float(b_tris, s.iadd(tb_s, s.uint(4)))
+    var sx2 = s.load_float(b_tris, s.iadd(tb_s, s.uint(6)))
+    var sy2 = s.load_float(b_tris, s.iadd(tb_s, s.uint(7)))
+    var min_x = s.nmin(sx0, s.nmin(sx1, sx2))
+    var max_x = s.nmax(sx0, s.nmax(sx1, sx2))
+    var min_y = s.nmin(sy0, s.nmin(sy1, sy2))
+    var max_y = s.nmax(sy0, s.nmax(sy1, sy2))
+    var overlaps = s.logical_and(
+        s.logical_and(s.fle(min_x, tx1), s.fge(max_x, tx0)),
+        s.logical_and(s.fle(min_y, ty1), s.fge(max_y, ty0)),
+    )
+    s.begin_if(overlaps)
+    var slot = s.atomic_add_workgroup_u32(tile_lds[0], tile_lds[1], s.uint(64), s.uint(1))
+    s.begin_if(s.ult(slot, s.uint(64)))
+    s.store_workgroup_u32(tile_lds[0], tile_lds[1], slot, ti_s)
+    s.end_if()
+    s.end_if()
+    s.store(scan_i, s.iadd(ti_s, s.uint(256)))
+    s.end_loop()
+    s.workgroup_barrier()
+
+    s.return_if(s.logical_not(in_screen))
+    var n_tile_tris = s.umin(s.uint(64), s.load_workgroup_u32(tile_lds[0], tile_lds[1], s.uint(64)))
 
     var px = s.fadd(s.float_from_uint(px_u), s.float(0.5))
     var py = s.fadd(s.float_from_uint(py_u), s.float(0.5))
@@ -598,15 +653,16 @@ def kbuffer_translucent_tri_raster_shader() -> List[UInt32]:
     var z_op = s.load_float(b_hdr, s.iadd(s.imul(pix, s.uint(8)), s.uint(3)))
     var z_max = s.select_f(s.fgt(z_op, s.float(0.0)), z_op, s.float(1e20))
 
-    var d0 = s.fvar(s.float(1e30)); var r0 = s.fvar(s.float(0.0)); var g0 = s.fvar(s.float(0.0)); var b0 = s.fvar(s.float(0.0)); var a0 = s.fvar(s.float(0.0))
-    var d1 = s.fvar(s.float(1e30)); var r1 = s.fvar(s.float(0.0)); var g1 = s.fvar(s.float(0.0)); var b1 = s.fvar(s.float(0.0)); var a1 = s.fvar(s.float(0.0))
-    var d2 = s.fvar(s.float(1e30)); var r2 = s.fvar(s.float(0.0)); var g2 = s.fvar(s.float(0.0)); var b2 = s.fvar(s.float(0.0)); var a2 = s.fvar(s.float(0.0))
-    var d3 = s.fvar(s.float(1e30)); var r3 = s.fvar(s.float(0.0)); var g3 = s.fvar(s.float(0.0)); var b3 = s.fvar(s.float(0.0)); var a3 = s.fvar(s.float(0.0))
+    var d0 = s.fvar(s.float(1e30)); var r0 = s.fvar(s.float(0.0)); var g0 = s.fvar(s.float(0.0)); var b0 = s.fvar(s.float(0.0)); var a0 = s.fvar(s.float(0.0)); var m0 = s.uvar(s.uint(0))
+    var d1 = s.fvar(s.float(1e30)); var r1 = s.fvar(s.float(0.0)); var g1 = s.fvar(s.float(0.0)); var b1 = s.fvar(s.float(0.0)); var a1 = s.fvar(s.float(0.0)); var m1 = s.uvar(s.uint(0))
+    var d2 = s.fvar(s.float(1e30)); var r2 = s.fvar(s.float(0.0)); var g2 = s.fvar(s.float(0.0)); var b2 = s.fvar(s.float(0.0)); var a2 = s.fvar(s.float(0.0)); var m2 = s.uvar(s.uint(0))
+    var d3 = s.fvar(s.float(1e30)); var r3 = s.fvar(s.float(0.0)); var g3 = s.fvar(s.float(0.0)); var b3 = s.fvar(s.float(0.0)); var a3 = s.fvar(s.float(0.0)); var m3 = s.uvar(s.uint(0))
 
     var ti = s.uvar(s.uint(0))
     s.begin_loop()
-    var t_cur = s.load_u(ti)
-    s.break_if(s.uge(t_cur, tri_cnt))
+    var t_idx = s.load_u(ti)
+    s.break_if(s.uge(t_idx, n_tile_tris))
+    var t_cur = s.load_workgroup_u32(tile_lds[0], tile_lds[1], t_idx)
     var tb = s.iadd(tris_off, s.imul(t_cur, s.uint(UInt32(AAA_TRANSLUCENT_TRI_WORDS))))
     var x0 = s.load_float(b_tris, tb)
     var y0 = s.load_float(b_tris, s.iadd(tb, s.uint(1)))
@@ -623,7 +679,6 @@ def kbuffer_translucent_tri_raster_shader() -> List[UInt32]:
     var e1 = s.fsub(s.fmul(s.fsub(px, x2), s.fsub(y0, y2)), s.fmul(s.fsub(py, y2), s.fsub(x0, x2)))
     var e2 = s.fsub(s.fmul(s.fsub(px, x0), s.fsub(y1, y0)), s.fmul(s.fsub(py, y0), s.fsub(x1, x0)))
 
-    # Double-sided winding acceptance (`area > 1e-5 && e>=0` OR `area < -1e-5 && e<=0`)
     var pos_in = s.logical_and(
         s.fgt(area, s.float(1e-5)),
         s.logical_and(s.fge(e0, s.float(0.0)), s.logical_and(s.fge(e1, s.float(0.0)), s.fge(e2, s.float(0.0)))),
@@ -642,61 +697,128 @@ def kbuffer_translucent_tri_raster_shader() -> List[UInt32]:
     var cg = s.load_float(b_tris, s.iadd(tb, s.uint(10)))
     var cb = s.load_float(b_tris, s.iadd(tb, s.uint(11)))
     var ca = s.nclamp(s.load_float(b_tris, s.iadd(tb, s.uint(12))), s.float(0.0), s.float(1.0))
+    var c_ior = s.nclamp(s.load_float(b_tris, s.iadd(tb, s.uint(13))), s.float(1.0), s.float(4.0))
+    var c_kind = s.bit_and(s.load_word(b_tris, s.iadd(tb, s.uint(14))), s.uint(0xF))
+    var c_meta = s.bit_or(s.shl(s.saturate_uint(s.fmul(c_ior, s.float(1000.0))), s.uint(4)), c_kind)
 
-    # Insertion-sort into 4-node short-stack (front-to-back)
-    var cd = s.fvar(z_hit); var vr = s.fvar(cr); var vg = s.fvar(cg); var vb = s.fvar(cb); var va = s.fvar(ca)
+    # Insertion-sort into 4-node short-stack (front-to-back) preserving depth, IOR & KBUF_LAYER_*
+    var cd = s.fvar(z_hit); var vr = s.fvar(cr); var vg = s.fvar(cg); var vb = s.fvar(cb); var va = s.fvar(ca); var vm = s.uvar(c_meta)
     s.begin_if(s.flt(s.load_f(cd), s.load_f(d0)))
-    var td0 = s.load_f(d0); var tr0 = s.load_f(r0); var tg0 = s.load_f(g0); var tb0 = s.load_f(b0); var ta0 = s.load_f(a0)
-    s.store(d0, s.load_f(cd)); s.store(r0, s.load_f(vr)); s.store(g0, s.load_f(vg)); s.store(b0, s.load_f(vb)); s.store(a0, s.load_f(va))
-    s.store(cd, td0); s.store(vr, tr0); s.store(vg, tg0); s.store(vb, tb0); s.store(va, ta0)
+    var td0 = s.load_f(d0); var tr0 = s.load_f(r0); var tg0 = s.load_f(g0); var tb0 = s.load_f(b0); var ta0 = s.load_f(a0); var tm0 = s.load_u(m0)
+    s.store(d0, s.load_f(cd)); s.store(r0, s.load_f(vr)); s.store(g0, s.load_f(vg)); s.store(b0, s.load_f(vb)); s.store(a0, s.load_f(va)); s.store(m0, s.load_u(vm))
+    s.store(cd, td0); s.store(vr, tr0); s.store(vg, tg0); s.store(vb, tb0); s.store(va, ta0); s.store(vm, tm0)
     s.end_if()
 
     s.begin_if(s.flt(s.load_f(cd), s.load_f(d1)))
-    var td1 = s.load_f(d1); var tr1 = s.load_f(r1); var tg1 = s.load_f(g1); var tb1 = s.load_f(b1); var ta1 = s.load_f(a1)
-    s.store(d1, s.load_f(cd)); s.store(r1, s.load_f(vr)); s.store(g1, s.load_f(vg)); s.store(b1, s.load_f(vb)); s.store(a1, s.load_f(va))
-    s.store(cd, td1); s.store(vr, tr1); s.store(vg, tg1); s.store(vb, tb1); s.store(va, ta1)
+    var td1 = s.load_f(d1); var tr1 = s.load_f(r1); var tg1 = s.load_f(g1); var tb1 = s.load_f(b1); var ta1 = s.load_f(a1); var tm1 = s.load_u(m1)
+    s.store(d1, s.load_f(cd)); s.store(r1, s.load_f(vr)); s.store(g1, s.load_f(vg)); s.store(b1, s.load_f(vb)); s.store(a1, s.load_f(va)); s.store(m1, s.load_u(vm))
+    s.store(cd, td1); s.store(vr, tr1); s.store(vg, tg1); s.store(vb, tb1); s.store(va, ta1); s.store(vm, tm1)
     s.end_if()
 
     s.begin_if(s.flt(s.load_f(cd), s.load_f(d2)))
-    var td2 = s.load_f(d2); var tr2 = s.load_f(r2); var tg2 = s.load_f(g2); var tb2 = s.load_f(b2); var ta2 = s.load_f(a2)
-    s.store(d2, s.load_f(cd)); s.store(r2, s.load_f(vr)); s.store(g2, s.load_f(vg)); s.store(b2, s.load_f(vb)); s.store(a2, s.load_f(va))
-    s.store(cd, td2); s.store(vr, tr2); s.store(vg, tg2); s.store(vb, tb2); s.store(va, ta2)
+    var td2 = s.load_f(d2); var tr2 = s.load_f(r2); var tg2 = s.load_f(g2); var tb2 = s.load_f(b2); var ta2 = s.load_f(a2); var tm2 = s.load_u(m2)
+    s.store(d2, s.load_f(cd)); s.store(r2, s.load_f(vr)); s.store(g2, s.load_f(vg)); s.store(b2, s.load_f(vb)); s.store(a2, s.load_f(va)); s.store(m2, s.load_u(vm))
+    s.store(cd, td2); s.store(vr, tr2); s.store(vg, tg2); s.store(vb, tb2); s.store(va, ta2); s.store(vm, tm2)
     s.end_if()
 
     s.begin_if(s.flt(s.load_f(cd), s.load_f(d3)))
-    s.store(d3, s.load_f(cd)); s.store(r3, s.load_f(vr)); s.store(g3, s.load_f(vg)); s.store(b3, s.load_f(vb)); s.store(a3, s.load_f(va))
+    s.store(d3, s.load_f(cd)); s.store(r3, s.load_f(vr)); s.store(g3, s.load_f(vg)); s.store(b3, s.load_f(vb)); s.store(a3, s.load_f(va)); s.store(m3, s.load_u(vm))
     s.end_if()
 
     s.end_if()
     s.end_if()
 
-    s.store(ti, s.iadd(t_cur, s.uint(1)))
+    s.store(ti, s.iadd(t_idx, s.uint(1)))
     s.end_loop()
 
-    var kb = s.iadd(kbuf_off, s.imul(pix, s.uint(16)))
+    var kb = s.iadd(kbuf_off, s.imul(pix, s.uint(UInt32(KBUF_PIXEL_WORDS))))
     s.store_float(b_kbuf, s.iadd(kb, s.uint(0)), s.load_f(r0))
     s.store_float(b_kbuf, s.iadd(kb, s.uint(1)), s.load_f(g0))
     s.store_float(b_kbuf, s.iadd(kb, s.uint(2)), s.load_f(b0))
     s.store_float(b_kbuf, s.iadd(kb, s.uint(3)), s.load_f(a0))
-    s.store_float(b_kbuf, s.iadd(kb, s.uint(4)), s.load_f(r1))
-    s.store_float(b_kbuf, s.iadd(kb, s.uint(5)), s.load_f(g1))
-    s.store_float(b_kbuf, s.iadd(kb, s.uint(6)), s.load_f(b1))
-    s.store_float(b_kbuf, s.iadd(kb, s.uint(7)), s.load_f(a1))
-    s.store_float(b_kbuf, s.iadd(kb, s.uint(8)), s.load_f(r2))
-    s.store_float(b_kbuf, s.iadd(kb, s.uint(9)), s.load_f(g2))
-    s.store_float(b_kbuf, s.iadd(kb, s.uint(10)), s.load_f(b2))
-    s.store_float(b_kbuf, s.iadd(kb, s.uint(11)), s.load_f(a2))
-    s.store_float(b_kbuf, s.iadd(kb, s.uint(12)), s.load_f(r3))
-    s.store_float(b_kbuf, s.iadd(kb, s.uint(13)), s.load_f(g3))
-    s.store_float(b_kbuf, s.iadd(kb, s.uint(14)), s.load_f(b3))
-    s.store_float(b_kbuf, s.iadd(kb, s.uint(15)), s.load_f(a3))
-    _ = KBUF_LAYER_GLASS
-    _ = KBUF_LAYER_TRANSLUCENT
-    _ = KBUF_LAYER_WATER
-    _ = KBUFFER_MAX_NODES
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(4)), s.load_f(d0))
+    s.store_word(b_kbuf, s.iadd(kb, s.uint(5)), s.load_u(m0))
+
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(6)), s.load_f(r1))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(7)), s.load_f(g1))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(8)), s.load_f(b1))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(9)), s.load_f(a1))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(10)), s.load_f(d1))
+    s.store_word(b_kbuf, s.iadd(kb, s.uint(11)), s.load_u(m1))
+
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(12)), s.load_f(r2))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(13)), s.load_f(g2))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(14)), s.load_f(b2))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(15)), s.load_f(a2))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(16)), s.load_f(d2))
+    s.store_word(b_kbuf, s.iadd(kb, s.uint(17)), s.load_u(m2))
+
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(18)), s.load_f(r3))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(19)), s.load_f(g3))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(20)), s.load_f(b3))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(21)), s.load_f(a3))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(22)), s.load_f(d3))
+    s.store_word(b_kbuf, s.iadd(kb, s.uint(23)), s.load_u(m3))
     return s.finish()
 
 
 def kbuffer_translucent_tri_resolve_shader() -> List[UInt32]:
-    """Resolves per-pixel 4-node K-buffers written by `kbuffer_translucent_tri_raster_shader()`."""
-    return kbuffer4_tile_resolve_shader()
+    """Resolves per-pixel 4-node 24-word K-buffers written by `kbuffer_translucent_tri_raster_shader()`,
+    preserving depth-ordered Fresnel/IOR modulation for `KBUF_LAYER_GLASS` & `KBUF_LAYER_WATER` layers
+    and compositing front-to-back over `BIND_AAA_HDR_OUT`!
+    Push[0]=width, Push[1]=height, Push[2]=kbuf_word_off."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_kbuf = s.buffer(BIND_AAA_POST_SCRATCH)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w = s.push_word(0)
+    var h = s.push_word(1)
+    var kbuf_off = s.push_word(2)
+    s.return_if(s.logical_or(s.uge(px, w), s.uge(py, h)))
+
+    var pix = s.iadd(s.imul(py, w), px)
+    var kb = s.iadd(kbuf_off, s.imul(pix, s.uint(UInt32(KBUF_PIXEL_WORDS))))
+    var hb = s.imul(pix, s.uint(8))
+    var bg_r = s.load_float(b_hdr, hb)
+    var bg_g = s.load_float(b_hdr, s.iadd(hb, s.uint(1)))
+    var bg_b = s.load_float(b_hdr, s.iadd(hb, s.uint(2)))
+    var z_op = s.load_float(b_hdr, s.iadd(hb, s.uint(3)))
+
+    var acc_r = s.fvar(s.float(0.0))
+    var acc_g = s.fvar(s.float(0.0))
+    var acc_b = s.fvar(s.float(0.0))
+    var trans = s.fvar(s.float(1.0))
+
+    for k in range(KBUFFER_MAX_NODES):
+        var nb = s.iadd(kb, s.uint(UInt32(k * KBUF_NODE_WORDS)))
+        var nr = s.load_float(b_kbuf, nb)
+        var ng = s.load_float(b_kbuf, s.iadd(nb, s.uint(1)))
+        var nb_c = s.load_float(b_kbuf, s.iadd(nb, s.uint(2)))
+        var na = s.nclamp(s.load_float(b_kbuf, s.iadd(nb, s.uint(3))), s.float(0.0), s.float(1.0))
+        var nd = s.load_float(b_kbuf, s.iadd(nb, s.uint(4)))
+        var nm = s.load_word(b_kbuf, s.iadd(nb, s.uint(5)))
+        s.begin_if(s.logical_and(s.fgt(na, s.float(1e-4)), s.flt(nd, s.float(1e20))))
+        var lkind = s.bit_and(nm, s.uint(0xF))
+        var ior = s.nmax(s.float(1.0), s.fmul(s.float_from_uint(s.shr(nm, s.uint(4))), s.float(0.001)))
+        var f0_r = s.fdiv(s.fsub(ior, s.float(1.0)), s.fadd(ior, s.float(1.0)))
+        var f0 = s.fmul(f0_r, f0_r)
+        var is_dielec = s.logical_or(s.ieq(lkind, s.uint(UInt32(KBUF_LAYER_GLASS))), s.ieq(lkind, s.uint(UInt32(KBUF_LAYER_WATER))))
+        var thick_m = s.nclamp(s.fsub(z_op, nd), s.float(0.02), s.float(8.0))
+        var dielec_a = s.nclamp(s.fma(f0, s.float(0.5), s.fsub(s.float(1.0), s.exp2(s.fmul(s.fneg(thick_m), s.fmul(na, s.float(0.75)))))), s.float(0.0), s.float(1.0))
+        var eff_a = s.select_f(is_dielec, dielec_a, na)
+        var cur_t = s.load_f(trans)
+        var w_n = s.fmul(cur_t, eff_a)
+        s.store(acc_r, s.fma(nr, w_n, s.load_f(acc_r)))
+        s.store(acc_g, s.fma(ng, w_n, s.load_f(acc_g)))
+        s.store(acc_b, s.fma(nb_c, w_n, s.load_f(acc_b)))
+        s.store(trans, s.fmul(cur_t, s.fsub(s.float(1.0), eff_a)))
+        s.end_if()
+
+    var fin_t = s.load_f(trans)
+    s.store_float(b_hdr, hb, s.fma(bg_r, fin_t, s.load_f(acc_r)))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fma(bg_g, fin_t, s.load_f(acc_g)))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fma(bg_b, fin_t, s.load_f(acc_b)))
+    _ = KBUF_LAYER_TRANSLUCENT
+    return s.finish()

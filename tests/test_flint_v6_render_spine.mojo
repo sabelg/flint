@@ -54,10 +54,12 @@ from flint.render.aaa_3dgs import (
     gs3d_tile_bin_and_sort_cpu,
     gs3d_tile_binned_raster_shader,
     gs3d_tile_count_and_expand_shader,
+    gs3d_tile_touch_count_shader,
     pack_splat_sh16,
     unpack_splat_sh16,
 )
-from flint.render.aaa_clustered_lights import restir_di_spatial_reuse_shader
+from flint.render.aaa_caustics_rt import caustics_blur_shader, caustics_photon_splat_shader
+from flint.render.aaa_clustered_lights import restir_di_initial_ris_shader, restir_di_spatial_reuse_shader
 from flint.render.aaa_foliage_field import (
     foliage_forward_fragment_shader,
     foliage_forward_vertex_shader,
@@ -111,10 +113,12 @@ from flint.render.aaa_post_tsr import (
     aaa_display_tonemap_shader,
     aaa_fxaa_spatial_fallback_shader,
     aaa_tsr_v4_image_resolve_shader,
+    aaa_tsr_v4_pack_inputs_shader,
     hdr_composite_ui_paper_white_cpu,
     hdr_display_encode_cpu,
     tsr_v4_mip_bias,
 )
+from flint.render.aaa_pathtrace import aaa_pathtrace_shader
 from flint.render.aaa_render_graph import (
     AaaRenderGraph,
     RG_QUEUE_ASYNC_COMPUTE,
@@ -138,7 +142,9 @@ from flint.render.material_graph import (
 )
 from flint.render.plugin import RenderPluginStateResource
 from flint.render.simd_canvas import SimdCanvas
-from flint.render.sota_geometry_visid import sota_vis_decode, sota_vis_encode
+from flint.render.sota_atmo_ibl import sota_atmo_ibl_cube_shader, sota_atmo_ibl_sh_shader
+from flint.render.sota_geometry_cull import sota_cluster_cull_shader
+from flint.render.sota_geometry_visid import sota_draw_pack, sota_draw_pair_words, sota_vis_decode, sota_vis_encode
 from flint.render.ui_cpu_raster import rasterize_ui_draw_list_cpu
 from flint.render.ui_overlay import (
     aaa_ui_overlay_direct_shader,
@@ -778,13 +784,16 @@ def test_pillar6_round2_render_vfx_cutover() raises:
     _assert_spv_valid(gpu_particle_sim_and_bin_shader(), "gpu_particle_sim_and_bin_shader")
     _assert_spv_valid(gpu_particle_tile_composite_shader(), "gpu_particle_tile_composite_shader(v6_flags)")
 
-    # 3. Sync2 `CommandRecorder.fn_copy_buffer` + `sota_submit_waiting` `_submit_blocked()` guard
+    # 3. Sync2 `CommandRecorder.fn_copy_buffer` + GPU breadcrumb & TDR device-fault diagnostics
     var vk = VulkanGpu()
     vk.fn_copy_buffer = 0x12345
     var rec = vk.make_command_recorder_raw(0x7001, 0)
     assert_equal(rec.fn_copy_buffer, 0x12345)
+    vk.write_gpu_breadcrumb(3, "DeferredShade", UInt32(0x103), 0)
     vk.mark_device_lost("injected_test_fault")
-    assert_equal(vk.sota_submit_waiting(0, False, 0, 0, PIPELINE_COMPUTE), UInt64(0))
+    assert_true(vk._submit_blocked())
+    var fault_info = vk.query_device_fault_info().format_report()
+    assert_true("DeferredShade" in fault_info)
 
     # 4. Unified 22-bit meshlet / 18-bit instance VisBuffer encoding in `sota_geometry_visid`
     var v_enc = sota_vis_encode(195000, 3_500_000, 412, 117)
@@ -819,6 +828,85 @@ def test_pillar6_round2_render_vfx_cutover() raises:
     print("  [PASS] Pillar 6: Round 2 Render & VFX Cutover (scRGB, PRIM_GLASS_LENS, multi-carrier VFX, TSR v4, Sync2, VSM/ReSTIR/3DGS/GI/Foliage/OIT)")
 
 
+def test_pillar7_v7_one_path_production_cutover() raises:
+    # 1. scRGB UI linearization + HDR calibration sync from SwapchainSurface
+    var ren = FlintAaaVulkanRenderer()
+    var surf = SwapchainSurface()
+    surf.peak_luminance_nits = Float32(1600.0)
+    surf.paper_white_nits = Float32(250.0)
+    ren.sync_hdr_calibration(surf)
+    assert_true(abs(ren.hdr_peak_luminance_nits - Float32(1600.0)) < Float32(1e-3))
+    assert_true(abs(ren.hdr_paper_white_nits - Float32(250.0)) < Float32(1e-3))
+    _assert_spv_valid(aaa_ui_overlay_shader(), "aaa_ui_overlay_shader(scrgb_linearized)")
+    _assert_spv_valid(aaa_ui_overlay_direct_shader(), "aaa_ui_overlay_direct_shader(scrgb_linearized)")
+
+    # 2. Live SSA RenderGraph cutover + KTX2 GPU mip upload + GPU VSM default-on
+    assert_true(ren.sota_shadow.gpu_pages, "v7: GPU VSM defaults on")
+    assert_true(ren.sota_atmo.enabled, "v7: GPU SotaAtmosphere defaults on")
+    var ssa_g = AaaRenderGraph()
+    var ssa_ids = build_v6_ssa_aaa_render_graph(ssa_g, 1280, 720, 1280, 720, 65536)
+    _ = ssa_ids
+    assert_true(ssa_g.compile(), "v7: live SSA AAA render graph compiles cleanly")
+    assert_true(len(ssa_g.compiled_pass_order) >= 8, "v7: live SSA graph schedules full AAA pass spine")
+
+    # 3. Upgraded ReSTIR DI (spot cones + Heitz LTC area + GGX specular)
+    _assert_spv_valid(restir_di_initial_ris_shader(), "restir_di_initial_ris_shader(spot_ltc_ggx)")
+    _assert_spv_valid(restir_di_spatial_reuse_shader(), "restir_di_spatial_reuse_shader(spot_ltc_ggx)")
+
+    # 4. Cloud-attenuated GPU SotaAtmosphere IBL
+    _assert_spv_valid(sota_atmo_ibl_sh_shader(), "sota_atmo_ibl_sh_shader(cloud_attenuated)")
+    _assert_spv_valid(sota_atmo_ibl_cube_shader(), "sota_atmo_ibl_cube_shader(cloud_attenuated)")
+
+    # 5. Veach MIS Path Tracer + Guide AOVs (both ray-query and BVH2 fallback variants)
+    _assert_spv_valid(aaa_pathtrace_shader(True), "aaa_pathtrace_shader(veach_mis_rq)")
+    _assert_spv_valid(aaa_pathtrace_shader(False), "aaa_pathtrace_shader(veach_mis_bvh2)")
+
+    # 6. HZB Glass, HZB Water/Underwater, 16x16 tile-binned 4-node K-buffer OIT, fixed-point atomic caustics
+    _assert_spv_valid(aaa_glass_hzb_ssr_refract_shader(), "aaa_glass_hzb_ssr_refract_shader(hzb_march)")
+    _assert_spv_valid(aaa_water_hzb_refract_and_underwater_shader(), "aaa_water_hzb_refract_and_underwater_shader")
+    _assert_spv_valid(kbuffer_translucent_tri_raster_shader(), "kbuffer_translucent_tri_raster_shader(16x16_tile)")
+    _assert_spv_valid(kbuffer_translucent_tri_resolve_shader(), "kbuffer_translucent_tri_resolve_shader(depth_ior_layer)")
+    _assert_spv_valid(caustics_photon_splat_shader(), "caustics_photon_splat_shader(atomic_iadd)")
+    _assert_spv_valid(caustics_blur_shader(), "caustics_blur_shader")
+    ren.submit_translucent_triangle(
+        TranslucentTriangleDesc(
+            Vec3(-1.0, 0.0, -3.0),
+            Vec3(1.0, 0.0, -3.0),
+            Vec3(0.0, 1.5, -3.0),
+            Vec3(0.2, 0.6, 0.9),
+            Float32(0.45),
+            Float32(1.5),
+            KBUF_LAYER_GLASS,
+        )
+    )
+    assert_equal(len(ren.frame_translucent_tris), 1)
+
+    # 7. SotaGeometryGpu BIND_AAA_DRAW_PAIRS parity, Image TSR v4 pack+resolve, 10-binding 3DGS, multi-carrier VFX
+    var dp = sota_draw_pack(12, 2048, draw_pair_slot=7)
+    assert_equal(dp[0], UInt32(7))
+    assert_equal(dp[1], UInt32(0))
+    var pw = sota_draw_pair_words(12, 2048)
+    assert_equal(pw[0], UInt32(12))
+    assert_equal(pw[1], UInt32(2048))
+    _assert_spv_valid(sota_cluster_cull_shader(0), "sota_cluster_cull_shader(p1_draw_pairs)")
+    _assert_spv_valid(sota_cluster_cull_shader(1), "sota_cluster_cull_shader(p2_draw_pairs)")
+    _assert_spv_valid(aaa_tsr_v4_pack_inputs_shader(), "aaa_tsr_v4_pack_inputs_shader")
+    _assert_spv_valid(aaa_tsr_v4_image_resolve_shader(), "aaa_tsr_v4_image_resolve_shader(oct_normal_jitter)")
+    _assert_spv_valid(aaa_fxaa_spatial_fallback_shader(), "aaa_fxaa_spatial_fallback_shader")
+    _assert_spv_valid(gs3d_tile_touch_count_shader(), "gs3d_tile_touch_count_shader(10_binding)")
+    _assert_spv_valid(gs3d_tile_count_and_expand_shader(), "gs3d_tile_count_and_expand_shader(10_binding)")
+    _assert_spv_valid(gs3d_tile_binned_raster_shader(), "gs3d_tile_binned_raster_shader(10_binding)")
+    _assert_spv_valid(blelloch_block_scan_shader(bind_in=4, bind_out=5, bind_sums=6), "blelloch_block_scan_shader(3dgs_parity)")
+    _assert_spv_valid(blelloch_block_add_shader(bind_data=5, bind_sums=6), "blelloch_block_add_shader(3dgs_parity)")
+    _assert_spv_valid(tile_radix_histogram_shader(bind_keys=2, bind_hist=7), "tile_radix_histogram_shader(3dgs_parity)")
+    _assert_spv_valid(tile_radix_scatter_shader(bind_kin=2, bind_vin=3, bind_off=7, bind_kout=8, bind_vout=9), "tile_radix_scatter_shader(3dgs_parity)")
+    _assert_spv_valid(tile_range_extract_shader(bind_keys=2, bind_ranges=5), "tile_range_extract_shader(3dgs_parity)")
+    _assert_spv_valid(gpu_vfx_ribbon_strip_build_shader(), "gpu_vfx_ribbon_strip_build_shader")
+    _assert_spv_valid(gpu_vfx_mesh_instance_sim_shader(), "gpu_vfx_mesh_instance_sim_shader")
+    _assert_spv_valid(gpu_particle_tile_sorted_flipbook_shader(), "gpu_particle_tile_sorted_flipbook_shader")
+    print("  [PASS] Pillar 7: Round 3 v7 One-Path Production Cutover (scRGB UI, SSA RG, GPU VSM, ReSTIR DI, SotaAtmo+IBL, Veach MIS PT, HZB Glass/Water/OIT/Caustics, SotaGeom/TSR4/3DGS/VFX)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -827,4 +915,5 @@ def main() raises:
     test_pillar4_tile_sort_3dgs_oit_glass_water_vfx()
     test_pillar5_tsr_v4_and_hdr10_scrgb()
     test_pillar6_round2_render_vfx_cutover()
-    print("=== ALL 6 Flint v6 Render Spine Pillars PASSED ===")
+    test_pillar7_v7_one_path_production_cutover()
+    print("=== ALL 7 Flint v6/v7 Render Spine Pillars PASSED ===")

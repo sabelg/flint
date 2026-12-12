@@ -5,6 +5,7 @@ compact and eliminate all per-frame push-constant heap allocations (`zero_push_s
 """
 from std.ffi import external_call
 from std.memory import bitcast
+from flint.core.math import Vec3
 from flint.platform.amdgpu import GpuBuffer
 from flint.platform.vulkan import (
     ACCESS_SHADER_READ,
@@ -425,8 +426,14 @@ def record_gpu_particles_pass(
     frame_ribbon_strips: List[GpuRibbonStripDesc] = List[GpuRibbonStripDesc](),
     frame_mesh_particles: List[GpuMeshParticleInstance] = List[GpuMeshParticleInstance](),
     frame_sub_emitter_ring: GpuSubEmitterRing = GpuSubEmitterRing(),
+    pipe_ribbon_build: Int = 0,
+    pipe_mesh_sim: Int = 0,
+    pipe_flipbook_comp: Int = 0,
+    cam_pos: Vec3 = Vec3(),
 ):
-    """Records `64K` GPU Compute Particle Simulation, `16x16` Tile Binning & Froxel-Lit Composite."""
+    """Records `64K` GPU Compute Particle Simulation, `16x16` Tile Binning, Multi-Carrier GPU Ribbon/Mesh
+    Indirect Dispatch (`gpu_vfx_ribbon_strip_build_shader`, `gpu_vfx_mesh_instance_sim_shader`),
+    Bindless Flipbook Tile Composite (`gpu_particle_tile_sorted_flipbook_shader`), and Froxel-Lit Composite."""
     var q_pt = next_q
     if use_prof and q_pt + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_pt, PIPELINE_TOP)
@@ -499,6 +506,50 @@ def record_gpu_particles_pass(
         Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
     )
 
+    # Live GPU Multi-Carrier Dispatch 1: `gpu_vfx_ribbon_strip_build_shader` (expands ribbon control points + indirect draw)
+    if pipe_ribbon_build != 0 and len(frame_ribbon_strips) > 0:
+        var n_pts = min(64, len(frame_ribbon_strips) * 2)
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(n_pts)
+        push_scratch[1] = bitcast[DType.uint32](cam_pos.x)
+        push_scratch[2] = bitcast[DType.uint32](cam_pos.y)
+        push_scratch[3] = bitcast[DType.uint32](cam_pos.z)
+        push_scratch[4] = UInt32(em_off)
+        push_scratch[5] = UInt32(128)  # scratch ribbon vertex output in `BIND_AAA_POST_SCRATCH`
+        push_scratch[6] = UInt32(64)   # indirect draw args in `BIND_AAA_POST_SCRATCH[64..67]`
+        vk.dispatch_aaa(
+            cur_slot, pipe_ribbon_build, pipe_layout, desc_set, push_scratch, (n_pts + 63) // 64, 1
+        )
+        vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
+
+    # Live GPU Multi-Carrier Dispatch 2: `gpu_vfx_mesh_instance_sim_shader` (simulates mesh particles + sub-emitter ring)
+    if pipe_mesh_sim != 0 and len(frame_mesh_particles) > 0:
+        var n_mp = min(256, len(frame_mesh_particles))
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(n_mp)
+        push_scratch[1] = bitcast[DType.uint32](max(Float32(0.0005), min(Float32(0.1), particle_dt_sec)))
+        push_scratch[2] = bitcast[DType.uint32](Float32(-9.81))
+        push_scratch[3] = UInt32(64)   # sub-emitter ring capacity
+        push_scratch[4] = UInt32(em_off)
+        push_scratch[5] = UInt32(72)   # indirect draw args in `BIND_AAA_POST_SCRATCH[72..76]`
+        push_scratch[6] = UInt32(80)   # sub-emitter ring base in `BIND_AAA_POST_SCRATCH`
+        vk.dispatch_aaa(
+            cur_slot, pipe_mesh_sim, pipe_layout, desc_set, push_scratch, (n_mp + 63) // 64, 1
+        )
+        vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
+
     zero_push_scratch(push_scratch)
     push_scratch[0] = UInt32(render_w)
     push_scratch[1] = UInt32(render_h)
@@ -508,6 +559,31 @@ def record_gpu_particles_pass(
     push_scratch[5] = UInt32(frox_prefix)
     push_scratch[6] = UInt32(1) if froxel_lit else UInt32(0)
     vk.dispatch_aaa(cur_slot, pipe_comp, pipe_layout, desc_set, push_scratch, tiles_x, tiles_y)
+
+    # Live GPU Multi-Carrier Dispatch 3: `gpu_particle_tile_sorted_flipbook_shader` (bindless flipbook sub-UV composite)
+    if pipe_flipbook_comp != 0:
+        var has_any_fb = False
+        for e_i in range(n_em):
+            if (all_emitters[e_i].flags & PARTICLE_FLAG_FLIPBOOK) != 0:
+                has_any_fb = True
+                break
+        if has_any_fb:
+            vk.memory_barrier2(
+                cur_slot,
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_WRITE),
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+            )
+            zero_push_scratch(push_scratch)
+            push_scratch[0] = UInt32(render_w)
+            push_scratch[1] = UInt32(render_h)
+            push_scratch[2] = UInt32(tiles_x)
+            push_scratch[3] = UInt32(pool_off)
+            push_scratch[4] = UInt32(t_cnt_off)
+            push_scratch[5] = UInt32(t_bin_off)
+            vk.dispatch_aaa(cur_slot, pipe_flipbook_comp, pipe_layout, desc_set, push_scratch, tiles_x, tiles_y)
+
     if use_prof and q_pt + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_pt + 1, PIPELINE_BOTTOM)
     vk.memory_barrier2(

@@ -45,7 +45,9 @@ from flint.render.shader_dsl import (
     GpuVec3,
     ShaderDsl,
     abs_f,
+    clamp_f,
     cos_f,
+    exp2_f,
     max_f,
     max_u,
     min_f,
@@ -57,8 +59,8 @@ from flint.render.shader_dsl import (
     sqrt_f,
 )
 from flint.render.sota_atmo_core import RGB, SOTA_ATMO_SKY_H, SOTA_ATMO_SKY_W, SotaAtmoParams, sample_sky_view
-from flint.render.sota_atmo_dsl import _Atmo, _sky_view_radiance
-from flint.render.sota_atmo_night import hash_u32
+from flint.render.sota_atmo_dsl import SOTA_ATMO_G2, _Atmo, _sky_view_radiance
+from flint.render.sota_atmo_night import SOTA_NIGHT_W_FLAGS, hash_u32
 
 comptime SOTA_IBL_SH_DIM: Int = 16
 comptime SOTA_IBL_SH_THREADS: Int = 256
@@ -250,6 +252,41 @@ struct _Bits128(Movable):
             self.w[wi + 1] = self.w[wi + 1] | (masked >> UInt32(32 - sh))
 
 
+def _sky_with_clouds_radiance(
+    mut dsl: ShaderDsl,
+    b_glob: BufferRef[1],
+    b_hist: BufferRef[1],
+    s_off: GpuU32,
+    a: _Atmo,
+    d: GpuVec3,
+) -> GpuVec3:
+    """Evaluates physical sky-view radiance attenuated & in-scattered by active `SotaClouds` slab
+    so both SH9 diffuse irradiance and GGX specular cubemap reflect live cloud cover."""
+    var sky = _sky_view_radiance(dsl, b_hist, s_off, a, d)
+    var out = dsl.var_vec3(sky)
+    var nflags = b_glob.load_u32(dsl.u32(UInt32(SOTA_ATMO_G2 + SOTA_NIGHT_W_FLAGS)))
+    var clouds_on = (nflags & UInt32(2)).ne(UInt32(0))
+    dsl.if_then(clouds_on & d.y().gt(0.015))
+    var bottom_km = b_glob.load_f32(dsl.u32(UInt32(SOTA_ATMO_G2 + 20)))
+    var top_km = b_glob.load_f32(dsl.u32(UInt32(SOTA_ATMO_G2 + 21)))
+    var cov = clamp_f(b_glob.load_f32(dsl.u32(UInt32(SOTA_ATMO_G2 + 22))), Float32(0.0), Float32(1.0))
+    var dens = max_f(b_glob.load_f32(dsl.u32(UInt32(SOTA_ATMO_G2 + 23))), Float32(0.0))
+    var amb = clamp_f(b_glob.load_f32(dsl.u32(UInt32(SOTA_ATMO_G2 + 40))), Float32(0.05), Float32(1.0))
+    var slab_km = max_f(top_km - bottom_km, Float32(0.05))
+    var slant_km = min_f(slab_km / max_f(d.y(), Float32(0.08)), Float32(16.0))
+    var tau = cov * dens * slant_km * Float32(0.38)
+    var trans = exp2_f(tau * Float32(-1.442695))
+    var sun_cos = max_f(d.dot(a.sun_d), Float32(0.0))
+    var fwd_lobe = sun_cos * sun_cos * sun_cos
+    var powder = Float32(1.0) - exp2_f(tau * Float32(-2.1))
+    var sun_lit = a.sun_e * ((Float32(0.18) + Float32(0.52) * fwd_lobe) * powder)
+    var sky_bounce = sky * (Float32(0.32) + Float32(0.48) * amb)
+    var in_scat = (sun_lit + sky_bounce) * (Float32(1.0) - trans)
+    out.set(sky * trans + in_scat)
+    dsl.end_if()
+    return out.get()
+
+
 # ============================================================================
 # 1. SH9 projection
 # ============================================================================
@@ -284,7 +321,7 @@ def sota_atmo_ibl_sh_shader() -> List[UInt32]:
     var tmp = tx * tx + ty * ty + 1.0
     var d_omega = 4.0 / (sqrt_f(tmp) * tmp)
     var d = _g_cube_dir(dsl, face, fu, fv)
-    var c = _sky_view_radiance(dsl, b_hist, s_off, a, d)
+    var c = _sky_with_clouds_radiance(dsl, b_glob, b_hist, s_off, a, d)
     var basis = List[GpuF32]()
     basis.append(d_omega * 0.282095)
     basis.append(d.y() * (d_omega * 0.488603))
@@ -392,7 +429,7 @@ def sota_atmo_ibl_cube_shader() -> List[UInt32]:
     var fv = (y.to_f32() + 0.5) / fm
     var n = _g_cube_dir(dsl, face, fu, fv)
     dsl.if_then(mip.eq(UInt32(0)))
-    col.set(_sky_view_radiance(dsl, b_hist, s_off, a, n))
+    col.set(_sky_with_clouds_radiance(dsl, b_glob, b_hist, s_off, a, n))
     dsl.else_branch()
     var up = select_vec3(abs_f(n.z()).gt(0.999), dsl.vec3_const(1.0, 0.0, 0.0), dsl.vec3_const(0.0, 0.0, 1.0))
     var tx = up.cross(n).normalized()
@@ -409,7 +446,7 @@ def sota_atmo_ibl_cube_shader() -> List[UInt32]:
         var l = (hv * (n.dot(hv) * 2.0) - n).normalized()
         var ndl = n.dot(l)
         dsl.if_then(ndl.gt(0.0))
-        acc.set(acc.get() + _sky_view_radiance(dsl, b_hist, s_off, a, l) * ndl)
+        acc.set(acc.get() + _sky_with_clouds_radiance(dsl, b_glob, b_hist, s_off, a, l) * ndl)
         wt.set(wt.get() + ndl)
         dsl.end_if()
     col.set(acc.get() * (1.0 / max_f(wt.get(), 1e-5)))

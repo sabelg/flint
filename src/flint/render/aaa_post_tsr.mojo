@@ -2725,36 +2725,90 @@ def tsr_v4_mip_bias(tsr_scale: Float32, extra_bias: Float32 = Float32(0.0)) -> F
     return log2(s) + extra_bias
 
 
+comptime TSR4_STORAGE_COUNT: Int = 2
+comptime TSR4_SAMPLER_COUNT: Int = 4
+comptime TSR4_STORAGE_IMG_COUNT: Int = 2
+comptime TSR4_PUSH_WORDS: Int = 16
+comptime BIND_TSR4_HDR: Int = 0
+comptime BIND_TSR4_POST: Int = 1
+comptime BIND_TSR4_CUR_TEX: Int = 2
+comptime BIND_TSR4_HIST_TEX: Int = 3
+comptime BIND_TSR4_META_TEX: Int = 4
+comptime BIND_TSR4_LOCK_TEX: Int = 5
+comptime BIND_TSR4_OUT_IMG: Int = 6
+comptime BIND_TSR4_LOCK_IMG: Int = 7
+
+
+def aaa_tsr_v4_pack_inputs_shader() -> List[UInt32]:
+    """Packs render-res `b_hdr` + `b_post` velocity/reactive into hardware-bilinear `RGBA16F` `VkImage`s
+    (`img_out` = `cur_color_img`, `img_lock` = `cur_meta_img`) on the unified `BIND_TSR4_*` layout.
+    Push[0]=render_w, Push[1]=render_h, Push[2]=vel_base_word_off (default 1024)."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
+    var b_hdr = s.buffer(BIND_TSR4_HDR)
+    var b_post = s.buffer(BIND_TSR4_POST)
+    var img_cur = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=IMAGE_FORMAT_RGBA16F)
+    var img_meta = s.storage_image_2d(BIND_TSR4_LOCK_IMG, format=IMAGE_FORMAT_RGBA16F)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var rw = s.push_word(0)
+    var rh = s.push_word(1)
+    var vel_base = s.push_word(2)
+    s.return_if(s.logical_or(s.uge(px, rw), s.uge(py, rh)))
+
+    var pix = s.iadd(s.imul(py, rw), px)
+    var hb = s.imul(pix, s.uint(8))
+    var cr = s.load_float(b_hdr, hb)
+    var cg = s.load_float(b_hdr, s.iadd(hb, s.uint(1)))
+    var cb = s.load_float(b_hdr, s.iadd(hb, s.uint(2)))
+    var cz = s.load_float(b_hdr, s.iadd(hb, s.uint(3)))
+    var reactive = s.nclamp(s.load_float(b_hdr, s.iadd(hb, s.uint(4))), s.float(0.0), s.float(1.0))
+    var oct_nx = s.load_float(b_hdr, s.iadd(hb, s.uint(6)))
+
+    var pb = s.iadd(vel_base, s.imul(pix, s.uint(8)))
+    var vx = s.load_float(b_post, s.iadd(pb, s.uint(6)))
+    var vy = s.load_float(b_post, s.iadd(pb, s.uint(7)))
+
+    var coord = s.uvec2(px, py)
+    s.image_write(img_cur, coord, s.vec4(cr, cg, cb, oct_nx))
+    s.image_write(img_meta, coord, s.vec4(vx, vy, cz, reactive))
+    return s.finish()
+
+
 def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     """FlintTSR v4 Image-Backed `RGBA16F` Resolve Compute Shader (`group = 8 x 8`).
 
-    Upgrades `FlintTSR v3` onto hardware-bilinear `RGBA16F` `VkImage` targets:
+    Upgrades `FlintTSR v3` onto hardware-bilinear `RGBA16F` `VkImage` targets with zero `vk.copy_buffer`:
       1. 5-tap Jimenez Catmull-Rom bicubic history sampling via hardware `sample_2d_lod`
-         (5 HW bilinear taps instead of 80 SSBO loads + eliminates `vk.copy_buffer` round-trip!).
-      2. Karis-tonemapped temporal accumulation (`c / (1 + luma(c))` -> blend -> inverse Karis)
-         suppressing firefly shimmering and specular energy pumping.
-      3. Persistent per-pixel sample-confidence & normal-consistency lock image (`RGBA16F`:
-         `(lock_count, prev_nx, prev_ny, prev_z)`), rejecting history cleanly on normal discontinuities.
-      4. Reactive mask modulation & 3x3 neighborhood YCoCg variance clipping.
+         (5 HW bilinear taps instead of 80 SSBO loads + writes directly to `img_out` & `b_hdr`).
+      2. Karis-tonemapped temporal accumulation (`c / (1 + luma(c))` -> blend -> inverse Karis).
+      3. Persistent per-pixel sample-confidence & true 2-component octahedral normal lock (`b_hdr[6..7]`).
+      4. Reactive mask modulation, exact `visbuffer_vertex_shader`-matched Halton unjitter sign (`+jit_y`),
+         and 3x3 neighborhood YCoCg variance clipping.
 
-    Bindings:
-      0 = `cur_color_tex` (`sampler2D` RGBA16F render-res current color + alpha)
-      1 = `prev_hist_tex` (`sampler2D` RGBA16F output-res previous resolved history)
-      2 = `cur_meta_tex` (`sampler2D` RGBA16F render-res `(vel_x, vel_y, depth, reactive)`)
-      3 = `prev_lock_tex` (`sampler2D` RGBA16F output-res `(confidence, prev_nx, prev_ny, prev_depth)`)
-      4 = `out_hist_img` (`storage image2D` RGBA16F output-res resolved HDR + confidence)
-      5 = `out_lock_img` (`storage image2D` RGBA16F output-res updated `(confidence, nx, ny, depth)`)
+    Bindings (`BIND_TSR4_*`, compatible with `vk.create_aaa_layouts(2, 4, 0, False, 64, 2)`):
+      0 = `b_hdr` (`BIND_AAA_HDR_OUT` SSBO: true octahedral `(oct_nx, oct_ny)` read + direct resolved HDR write)
+      1 = `b_post` (`BIND_AAA_POST_SCRATCH` SSBO)
+      2 = `cur_color_tex` (`sampler2D` RGBA16F render-res current color + oct_nx)
+      3 = `prev_hist_tex` (`sampler2D` RGBA16F output-res previous resolved history)
+      4 = `cur_meta_tex` (`sampler2D` RGBA16F render-res `(vel_x, vel_y, depth, reactive)`)
+      5 = `prev_lock_tex` (`sampler2D` RGBA16F output-res `(confidence, prev_nx, prev_ny, prev_depth)`)
+      6 = `out_hist_img` (`storage image2D` RGBA16F output-res resolved HDR + confidence)
+      7 = `out_lock_img` (`storage image2D` RGBA16F output-res updated `(confidence, nx, ny, depth)`)
     Push[0]=out_w, Push[1]=out_h, Push[2]=render_w, Push[3]=render_h,
     Push[4]=reset_history, Push[5]=base_blend_alpha_bits, Push[6]=normal_lock_thresh_bits,
     Push[7]=jitter_x_px_bits, Push[8]=jitter_y_px_bits, Push[9]=ycocg_gamma_bits (default 1.0).
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=10)
-    var tex_cur = s.sampled_image_2d(0)
-    var tex_hist = s.sampled_image_2d(1)
-    var tex_meta = s.sampled_image_2d(2)
-    var tex_lock = s.sampled_image_2d(3)
-    var img_out = s.storage_image_2d(4, format=IMAGE_FORMAT_RGBA16F)
-    var img_lock = s.storage_image_2d(5, format=IMAGE_FORMAT_RGBA16F)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
+    var b_hdr = s.buffer(BIND_TSR4_HDR)
+    var b_post = s.buffer(BIND_TSR4_POST)
+    _ = b_post
+    var tex_cur = s.sampled_image_2d(BIND_TSR4_CUR_TEX)
+    var tex_hist = s.sampled_image_2d(BIND_TSR4_HIST_TEX)
+    var tex_meta = s.sampled_image_2d(BIND_TSR4_META_TEX)
+    var tex_lock = s.sampled_image_2d(BIND_TSR4_LOCK_TEX)
+    var img_out = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=IMAGE_FORMAT_RGBA16F)
+    var img_lock = s.storage_image_2d(BIND_TSR4_LOCK_IMG, format=IMAGE_FORMAT_RGBA16F)
 
     var dx = s.invocation_axis(0)
     var dy = s.invocation_axis(1)
@@ -2783,9 +2837,9 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var u = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), inv_ow)
     var v = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), inv_oh)
 
-    # Halton sub-pixel unjittered coordinate for current-frame sampling
+    # Halton sub-pixel unjittered coordinate matching `visbuffer_vertex_shader` & `aaa_tsr_v3_resolve_shader` (`-jx`, `+jy`)
     var u_cur = s.nclamp(s.fsub(u, s.fmul(jit_x_px, inv_rw)), s.float(0.0), s.float(1.0))
-    var v_cur = s.nclamp(s.fsub(v, s.fmul(jit_y_px, inv_rh)), s.float(0.0), s.float(1.0))
+    var v_cur = s.nclamp(s.fma(jit_y_px, inv_rh, v), s.float(0.0), s.float(1.0))
     var uv_cur = s.vec2(u_cur, v_cur)
 
     # Full 3x3 neighborhood sampling around unjittered current pixel for Blackman-Harris + YCoCg variance clipping
@@ -2915,9 +2969,12 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var z_ok = s.flt(z_diff, s.fma(s.fabs(cur_z), s.float(0.08), s.float(0.05)))
     var prev_nx = s.extract_f(prev_lock, 1)
     var prev_ny = s.extract_f(prev_lock, 2)
-    var cur_nx = s.extract_f(c_mid, 3)
-    # Derive second normal component `cur_ny` from vertical depth/normal differential across neighbors
-    var cur_ny = s.nclamp(s.fsub(s.extract_f(c_b, 3), s.extract_f(c_t, 3)), s.float(-1.0), s.float(1.0))
+    # Load true 2-component octahedral normal `(cur_nx, cur_ny)` directly from `b_hdr[src_pix * 8 + 6..7]`!
+    var sx_n = s.umin(s.isub(ren_w, s.uint(1)), s.uint_from_float(s.fmul(u_cur, frw)))
+    var sy_n = s.umin(s.isub(ren_h, s.uint(1)), s.uint_from_float(s.fmul(v_cur, frh)))
+    var src_hb = s.imul(s.iadd(s.imul(sy_n, ren_w), sx_n), s.uint(8))
+    var cur_nx = s.load_float(b_hdr, s.iadd(src_hb, s.uint(6)))
+    var cur_ny = s.load_float(b_hdr, s.iadd(src_hb, s.uint(7)))
     var n_err = s.fadd(s.fabs(s.fsub(cur_nx, prev_nx)), s.fabs(s.fsub(cur_ny, prev_ny)))
     var n_ok = s.fge(s.fsub(s.float(1.0), s.fmul(n_err, s.float(0.5))), norm_thresh)
     var valid_h = s.logical_and(s.logical_not(reset_h), s.logical_and(in_hist, s.logical_and(z_ok, n_ok)))
@@ -2949,17 +3006,26 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var coord = s.uvec2(dx, dy)
     s.image_write(img_out, coord, s.vec4(fin_r, fin_g, fin_b, eff_conf))
     s.image_write(img_lock, coord, s.vec4(eff_conf, cur_nx, cur_ny, cur_z))
+    # Direct writeback to `b_hdr` (zero `vk.copy_buffer` round-trip!) so Bloom/Exposure/Tonemap consume TSR v4 directly
+    var out_hb = s.imul(s.iadd(s.imul(dy, out_w), dx), s.uint(8))
+    s.store_float(b_hdr, out_hb, fin_r)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(1)), fin_g)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(2)), fin_b)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(3)), cur_z)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(6)), cur_nx)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(7)), cur_ny)
     return s.finish()
 
 
 def aaa_fxaa_spatial_fallback_shader() -> List[UInt32]:
-    """Fast FXAA 3.11-style luma edge-detect spatial AA fallback when TSR history is disabled.
-    Bindings: 0 = `src_tex` (`sampler2D` RGBA16F), 1 = `dst_img` (`storage image2D` RGBA16F).
+    """Fast FXAA 3.11-style luma edge-detect spatial AA fallback when TSR history is disabled,
+    sharing the exact `BIND_TSR4_*` descriptor layout (`tex_cur` at 2, `img_out` at 6, `b_hdr` at 0).
     Push[0]=width, Push[1]=height, Push[2]=edge_threshold_bits (default 0.0833), Push[3]=subpix_blend_bits (0.75).
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=4)
-    var tex_src = s.sampled_image_2d(0)
-    var img_dst = s.storage_image_2d(1, format=IMAGE_FORMAT_RGBA16F)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
+    var b_hdr = s.buffer(BIND_TSR4_HDR)
+    var tex_src = s.sampled_image_2d(BIND_TSR4_CUR_TEX)
+    var img_dst = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=IMAGE_FORMAT_RGBA16F)
 
     var dx = s.invocation_axis(0)
     var dy = s.invocation_axis(1)
@@ -3002,6 +3068,10 @@ def aaa_fxaa_spatial_fallback_shader() -> List[UInt32]:
     var step_v = s.select_f(is_horiz, s.fmul(ih, blend), s.float(0.0))
     var out_c = s.sample_2d_lod(tex_src, s.vec2(s.fadd(u, step_u), s.fadd(v, step_v)), s.float(0.0))
     s.image_write(img_dst, s.uvec2(dx, dy), out_c)
+    var out_hb = s.imul(s.iadd(s.imul(dy, w), dx), s.uint(8))
+    s.store_float(b_hdr, out_hb, s.extract_f(out_c, 0))
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(1)), s.extract_f(out_c, 1))
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(2)), s.extract_f(out_c, 2))
     return s.finish()
 
 

@@ -93,7 +93,7 @@ struct SotaShadowState(Copyable, Movable):
         self.vsm_cmds_dropped_total = 0
         self.vsm_pages_retried_total = 0
         self.vsm_cmd_grows = 0
-        self.toroidal = False
+        self.toroidal = True
         self.toroidal_active = False
         self.toroidal_scrolled_pages_last = 0
         self.cascade_full_invalidations = 0
@@ -106,7 +106,7 @@ struct SotaShadowState(Copyable, Movable):
         self.contact = False
         self.contact_length_m = Float32(0.35)
         self.contact_thickness_m = Float32(0.15)
-        self.gpu_pages = False
+        self.gpu_pages = True
         self.gpu_active = False
         self.gpu_was_active = False
         self.coarse_fallback = True

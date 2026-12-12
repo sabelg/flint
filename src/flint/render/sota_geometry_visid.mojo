@@ -28,11 +28,20 @@ comptime SOTA_CANDIDATE_WORDS: Int = 2                  # words per occlusion ca
 
 
 # ---------------------------------------------------------------- CPU reference / packers
-def sota_draw_pack(inst: Int, meshlet: Int) -> Tuple[UInt32, UInt32]:
-    """`(firstInstance, vertexOffset)` of a meshlet draw."""
+def sota_draw_pack(inst: Int, meshlet: Int, draw_pair_slot: Int = -1) -> Tuple[UInt32, UInt32]:
+    """`(firstInstance, vertexOffset)` of a meshlet draw.
+    When `draw_pair_slot >= 0`, aligns directly with `BIND_AAA_DRAW_PAIRS` (`firstInstance = draw_pair_slot`,
+    `vertexOffset = 0`, where `b_draw_pairs[draw_pair_slot * 2 + 0..1] = (inst, meshlet)`)."""
+    if draw_pair_slot >= 0:
+        return (UInt32(draw_pair_slot), UInt32(0))
     var fi = (UInt32(inst) << 17) | (UInt32(meshlet) & UInt32(0x1FFFF))
     var vo = (UInt32(meshlet) >> 17) << 24
     return (fi, vo)
+
+
+def sota_draw_pair_words(inst: Int, meshlet: Int) -> Tuple[UInt32, UInt32]:
+    """Packs `(inst_id, meshlet_id)` for `BIND_AAA_DRAW_PAIRS` (`b_draw_pairs[slot * 2 + 0..1]`)."""
+    return (UInt32(inst), UInt32(meshlet))
 
 
 def sota_draw_unpack(vertex_index: UInt32, instance_index: UInt32) -> Tuple[Int, Int, Int]:
@@ -80,6 +89,30 @@ def emit_sota_draw_vertex_offset(mut s: AaaSpirvModule, meshlet: UInt32) -> UInt
 
 def emit_sota_draw_first_instance(mut s: AaaSpirvModule, inst: UInt32, meshlet: UInt32) -> UInt32:
     return s.bit_or(s.shl(inst, s.uint(17)), s.bit_and(meshlet, s.uint(0x1FFFF)))
+
+
+def emit_sota_draw_pair_write(
+    mut s: AaaSpirvModule,
+    b_draw_pairs: UInt32,
+    pair_slot: UInt32,
+    inst: UInt32,
+    meshlet: UInt32,
+):
+    """Writes `(inst, meshlet)` into `BIND_AAA_DRAW_PAIRS` (`b_draw_pairs[pair_slot * 2 + 0..1]`),
+    matching `visbuffer_vertex_shader` (`gl_InstanceIndex == pair_slot`)."""
+    var base = s.imul(pair_slot, s.uint(2))
+    s.store_word(b_draw_pairs, base, inst)
+    s.store_word(b_draw_pairs, s.iadd(base, s.uint(1)), meshlet)
+
+
+def emit_sota_draw_pair_decode(
+    mut s: AaaSpirvModule,
+    b_draw_pairs: UInt32,
+    instance_index: UInt32,
+) -> Tuple[UInt32, UInt32]:
+    """Decodes `(inst, meshlet)` from `BIND_AAA_DRAW_PAIRS` at `gl_InstanceIndex`."""
+    var base = s.imul(instance_index, s.uint(2))
+    return (s.load_word(b_draw_pairs, base), s.load_word(b_draw_pairs, s.iadd(base, s.uint(1))))
 
 
 def emit_sota_vis_payload(mut s: AaaSpirvModule, inst: UInt32, meshlet: UInt32, mat: UInt32) -> Tuple[UInt32, UInt32]:

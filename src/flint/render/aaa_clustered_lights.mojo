@@ -20,10 +20,12 @@ from flint.render.aaa_raytracing import emit_rt_shadow_query
 from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
 from flint.render.aaa_visbuffer import (
     AAA_PUSH_WORDS,
+    BIND_AAA_BRDF_LUT,
     BIND_AAA_CLUSTERS,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
     BIND_AAA_HISTORY,
+    BIND_AAA_LTC_LUT,
     BIND_AAA_POST_SCRATCH,
     BIND_AAA_TLAS,
     emit_camera_ray,
@@ -1808,8 +1810,14 @@ def _emit_restir_eval_p_hat_spv(
     nx: UInt32,
     ny: UInt32,
     nz: UInt32,
+    vx: UInt32 = 0,
+    vy: UInt32 = 0,
+    vz: UInt32 = 0,
+    rough: UInt32 = 0,
 ) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
-    """Emit ReSTIR DI target PDF `p_hat` and light world position `(p_hat, lx, ly, lz)`."""
+    """Emit ReSTIR DI target PDF `p_hat` and light world position `(p_hat, lx, ly, lz)`.
+    Handles Point, Spot (smooth cone falloff), Heitz LTC Rect & Tube Area lights (solid-angle +
+    front-facing culling), and GGX specular microfacet importance weighting."""
     var l_off = s.iadd(s.uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)), s.imul(light_id, s.uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))))
     var lx = s.load_float(b_clusters, l_off)
     var ly = s.load_float(b_clusters, s.iadd(l_off, s.uint(1)))
@@ -1818,17 +1826,76 @@ def _emit_restir_eval_p_hat_spv(
     var lrr = s.load_float(b_clusters, s.iadd(l_off, s.uint(4)))
     var lrg = s.load_float(b_clusters, s.iadd(l_off, s.uint(5)))
     var lrb = s.load_float(b_clusters, s.iadd(l_off, s.uint(6)))
+    var kind = s.bit_and(s.load_word(b_clusters, s.iadd(l_off, s.uint(7))), s.uint(0xFF))
+    var aux_x = s.load_float(b_clusters, s.iadd(l_off, s.uint(8)))
+    var aux_y = s.load_float(b_clusters, s.iadd(l_off, s.uint(9)))
+    var aux_z = s.load_float(b_clusters, s.iadd(l_off, s.uint(10)))
+    var p0_f = s.load_float(b_clusters, s.iadd(l_off, s.uint(11)))
+    var avx_x = s.load_float(b_clusters, s.iadd(l_off, s.uint(12)))
+    var avx_y = s.load_float(b_clusters, s.iadd(l_off, s.uint(13)))
+    var avx_z = s.load_float(b_clusters, s.iadd(l_off, s.uint(14)))
+    var p1_f = s.load_float(b_clusters, s.iadd(l_off, s.uint(15)))
+
     var dx = s.fsub(lx, wx)
     var dy = s.fsub(ly, wy)
     var dz = s.fsub(lz, wz)
     var d2 = s.fma(dx, dx, s.fma(dy, dy, s.fmul(dz, dz)))
     var inv_d = s.inverse_sqrt(s.nmax(s.float(1e-6), d2))
-    var ndotl = s.nmax(s.float(0.0), s.fmul(s.fma(nx, dx, s.fma(ny, dy, s.fmul(nz, dz))), inv_d))
+    var ldx = s.fmul(dx, inv_d)
+    var ldy = s.fmul(dy, inv_d)
+    var ldz = s.fmul(dz, inv_d)
+    var ndotl = s.nmax(s.float(0.0), s.fma(nx, ldx, s.fma(ny, ldy, s.fmul(nz, ldz))))
     var r2 = s.nmax(s.float(1e-4), s.fmul(lrad, lrad))
-    var att_w = s.nclamp(s.fsub(s.float(1.0), s.fdiv(d2, r2)), s.float(0.0), s.float(1.0))
-    var atten = s.fdiv(s.fmul(att_w, att_w), s.fadd(d2, s.float(0.25)))
+    var q = s.fdiv(d2, r2)
+    var att_w = s.nclamp(s.fsub(s.float(1.0), s.fmul(q, q)), s.float(0.0), s.float(1.0))
+    var win = s.fmul(att_w, att_w)
     var luma = s.fma(lrr, s.float(0.2126), s.fma(lrg, s.float(0.7152), s.fmul(lrb, s.float(0.0722))))
-    return (s.fmul(s.fmul(luma, atten), ndotl), lx, ly, lz)
+
+    var p_val = s.fvar(s.float(0.0))
+    s.begin_if(s.uge(kind, s.uint(AAA_LIGHT_LTC_RECT)))
+    # Heitz LTC Rect/Tube area light: projected solid angle & emitter front-face test
+    var u_len = s.fsqrt(s.nmax(s.float(1e-6), s.fma(aux_x, aux_x, s.fma(aux_y, aux_y, s.fmul(aux_z, aux_z)))))
+    var v_len = s.select_f(
+        s.ieq(kind, s.uint(AAA_LIGHT_LTC_TUBE)),
+        s.nmax(s.float(0.02), p1_f),
+        s.fsqrt(s.nmax(s.float(1e-6), s.fma(avx_x, avx_x, s.fma(avx_y, avx_y, s.fmul(avx_z, avx_z))))),
+    )
+    var area_4 = s.fmul(s.float(4.0), s.fmul(u_len, v_len))
+    var lnx = s.fsub(s.fmul(aux_y, avx_z), s.fmul(aux_z, avx_y))
+    var lny = s.fsub(s.fmul(aux_z, avx_x), s.fmul(aux_x, avx_z))
+    var lnz = s.fsub(s.fmul(aux_x, avx_y), s.fmul(aux_y, avx_x))
+    var front_dot = s.fneg(s.fma(dx, lnx, s.fma(dy, lny, s.fmul(dz, lnz))))
+    var is_tube = s.ieq(kind, s.uint(AAA_LIGHT_LTC_TUBE))
+    var emit_ok = s.logical_or(is_tube, s.logical_or(s.fgt(p0_f, s.float(0.5)), s.fgt(front_dot, s.float(0.0))))
+    var solid_ang = s.fdiv(area_4, s.fadd(d2, s.fmul(area_4, s.float(0.318309886))))
+    var eff_cos = s.nmax(ndotl, s.fmul(s.nmin(s.float(1.0), solid_ang), s.float(0.35)))
+    var area_p = s.fmul(s.fmul(luma, win), s.fmul(solid_ang, eff_cos))
+    s.store(p_val, s.select_f(emit_ok, area_p, s.float(0.0)))
+    s.begin_else()
+    # Point & Spot lights with smooth cone attenuation
+    var atten = s.fvar(s.fdiv(win, s.fadd(d2, s.float(0.25))))
+    s.begin_if(s.ieq(kind, s.uint(AAA_LIGHT_SPOT)))
+    var cos_cone = s.fneg(s.fma(ldx, aux_x, s.fma(ldy, aux_y, s.fmul(ldz, aux_z))))
+    var spot_w = s.nclamp(s.fmul(s.fsub(cos_cone, p0_f), p1_f), s.float(0.0), s.float(1.0))
+    s.store(atten, s.fmul(s.load_f(atten), s.fmul(spot_w, spot_w)))
+    s.end_if()
+    var brdf_w = s.fvar(s.float(0.318309886))
+    if vx != 0 and vy != 0 and vz != 0:
+        var hx = s.fadd(vx, ldx)
+        var hy = s.fadd(vy, ldy)
+        var hz = s.fadd(vz, ldz)
+        var inv_h = s.inverse_sqrt(s.nmax(s.float(1e-8), s.fma(hx, hx, s.fma(hy, hy, s.fmul(hz, hz)))))
+        var ndoth = s.nmax(s.float(0.0), s.fmul(s.fma(nx, hx, s.fma(ny, hy, s.fmul(nz, hz))), inv_h))
+        var r_eff = s.nclamp(rough, s.float(0.06), s.float(0.99)) if rough != 0 else s.float(0.45)
+        var alpha = s.nmax(s.float(0.004), s.fmul(r_eff, r_eff))
+        var a2 = s.fmul(alpha, alpha)
+        var d_den = s.fma(s.fmul(ndoth, ndoth), s.fsub(a2, s.float(1.0)), s.float(1.0))
+        var d_ggx = s.fdiv(a2, s.nmax(s.float(1e-5), s.fmul(s.float(3.14159265), s.fmul(d_den, d_den))))
+        # Add bounded GGX specular lobe into target PDF so glossy highlights prioritize specular-aligned lights
+        s.store(brdf_w, s.fma(s.nmin(d_ggx, s.float(16.0)), s.float(0.08), s.float(0.318309886)))
+    s.store(p_val, s.fmul(s.fmul(luma, s.load_f(atten)), s.fmul(ndotl, s.load_f(brdf_w))))
+    s.end_if()
+    return (s.load_f(p_val), lx, ly, lz)
 
 
 def restir_di_initial_ris_shader(enable_ray_query: Bool = True) -> List[UInt32]:
@@ -2106,6 +2173,8 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
     var b_hist = s.buffer(BIND_AAA_HISTORY)
     var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
     var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var brdf_lut = s.sampled_image_2d(BIND_AAA_BRDF_LUT)
+    var ltc_lut = s.sampled_image_2d(BIND_AAA_LTC_LUT)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
@@ -2258,7 +2327,7 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
     var fin_ucw = s.select_f(s.fgt(bpdf, s.float(1e-7)), s.fdiv(s.load_f(out_ws), bpdf), s.float(0.0))
     s.store(out_ucw, fin_ucw)
 
-    # Evaluate finalized spatial reservoir directly into live HDR / demodulated direct buffer!
+    # Evaluate finalized spatial reservoir with full Point/Spot/Heitz-LTC-Area + GGX Specular BRDF!
     var fin_lid = s.load_u(out_lid)
     s.begin_if(
         s.logical_and(
@@ -2266,41 +2335,49 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
             s.logical_and(s.ine(fin_lid, s.uint(RESTIR_DI_EMPTY_LIGHT)), s.fgt(fin_ucw, s.float(1e-6))),
         )
     )
-    var l_off = s.iadd(s.uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)), s.imul(fin_lid, s.uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))))
-    var lx = s.load_float(b_clusters, l_off)
-    var ly = s.load_float(b_clusters, s.iadd(l_off, s.uint(1)))
-    var lz = s.load_float(b_clusters, s.iadd(l_off, s.uint(2)))
-    var lrad = s.load_float(b_clusters, s.iadd(l_off, s.uint(3)))
-    var lrr = s.load_float(b_clusters, s.iadd(l_off, s.uint(4)))
-    var lrg = s.load_float(b_clusters, s.iadd(l_off, s.uint(5)))
-    var lrb = s.load_float(b_clusters, s.iadd(l_off, s.uint(6)))
-    var dx = s.fsub(lx, wx)
-    var dy = s.fsub(ly, wy)
-    var dz = s.fsub(lz, wz)
-    var d2 = s.fma(dx, dx, s.fma(dy, dy, s.fmul(dz, dz)))
-    var inv_d = s.inverse_sqrt(s.nmax(s.float(1e-6), d2))
-    var ndotl = s.nmax(s.float(0.0), s.fmul(s.fma(nx, dx, s.fma(ny, dy, s.fmul(nz, dz))), inv_d))
-    var r2 = s.nmax(s.float(1e-4), s.fmul(lrad, lrad))
-    var att_w = s.nclamp(s.fsub(s.float(1.0), s.fdiv(d2, r2)), s.float(0.0), s.float(1.0))
-    var atten = s.fdiv(s.fmul(att_w, att_w), s.fadd(d2, s.float(0.25)))
-    var clamped_ucw = s.nmin(fin_ucw, s.float(32.0))
-    var irr_s = s.fmul(s.fmul(atten, ndotl), s.fmul(clamped_ucw, s.float(1.0 / 3.14159265)))
-    var add_r = s.fmul(lrr, irr_s)
-    var add_g = s.fmul(lrg, irr_s)
-    var add_b = s.fmul(lrb, irr_s)
+    var cam_x = s.load_float(b_globals, s.uint(32))
+    var cam_y = s.load_float(b_globals, s.uint(33))
+    var cam_z = s.load_float(b_globals, s.uint(34))
+    var vdx = s.fsub(cam_x, wx)
+    var vdy = s.fsub(cam_y, wy)
+    var vdz = s.fsub(cam_z, wz)
+    var inv_vd = s.inverse_sqrt(s.nmax(s.float(1e-8), s.fma(vdx, vdx, s.fma(vdy, vdy, s.fmul(vdz, vdz)))))
+    var vx_r = s.fmul(vdx, inv_vd)
+    var vy_r = s.fmul(vdy, inv_vd)
+    var vz_r = s.fmul(vdz, inv_vd)
+    var ndotv_r = s.nmax(s.float(0.01), s.fma(nx, vx_r, s.fma(ny, vy_r, s.fmul(nz, vz_r))))
 
-    s.begin_if(s.ieq(shade_mode, s.uint(2)))
     var p_base = s.iadd(s.uint(UInt32(_RESTIR_POST_DEMOD_BASE)), s.imul(pix, s.uint(8)))
-    var alb_r = s.load_float(b_post, s.iadd(p_base, s.uint(3)))
-    var alb_g = s.load_float(b_post, s.iadd(p_base, s.uint(4)))
-    var alb_b = s.load_float(b_post, s.iadd(p_base, s.uint(5)))
-    s.store_float(b_post, p_base, s.fma(add_r, alb_r, s.load_float(b_post, p_base)))
-    s.store_float(b_post, s.iadd(p_base, s.uint(1)), s.fma(add_g, alb_g, s.load_float(b_post, s.iadd(p_base, s.uint(1)))))
-    s.store_float(b_post, s.iadd(p_base, s.uint(2)), s.fma(add_b, alb_b, s.load_float(b_post, s.iadd(p_base, s.uint(2)))))
+    var is_demod = s.ieq(shade_mode, s.uint(2))
+    var alb_r = s.select_f(is_demod, s.load_float(b_post, s.iadd(p_base, s.uint(3))), s.float(0.5))
+    var alb_g = s.select_f(is_demod, s.load_float(b_post, s.iadd(p_base, s.uint(4))), s.float(0.5))
+    var alb_b = s.select_f(is_demod, s.load_float(b_post, s.iadd(p_base, s.uint(5))), s.float(0.5))
+    var raw_rgh = s.load_float(b_hdr, s.iadd(h_base, s.uint(5)))
+    var rough_r = s.select_f(s.fgt(raw_rgh, s.float(0.01)), s.nclamp(raw_rgh, s.float(0.05), s.float(0.99)), s.float(0.45))
+    var metal_r = s.float(0.0)
+    var brdf_s = s.sample_2d_lod(brdf_lut, s.vec2(ndotv_r, rough_r), s.float(0.0))
+    var lut_a = s.extract_f(brdf_s, 0)
+    var lut_b = s.extract_f(brdf_s, 1)
+
+    var eval_c = emit_eval_single_cluster_light(
+        s, b_clusters, ltc_lut, fin_lid, wx, wy, wz, nx, ny, nz, vx_r, vy_r, vz_r, ndotv_r,
+        alb_r, alb_g, alb_b,
+        s.float(0.04), s.float(0.04), s.float(0.04), s.float(1.0),
+        lut_a, lut_b, rough_r, metal_r,
+    )
+    var clamped_ucw = s.nmin(fin_ucw, s.float(32.0))
+    var add_r = s.fmul(eval_c[0], clamped_ucw)
+    var add_g = s.fmul(eval_c[1], clamped_ucw)
+    var add_b = s.fmul(eval_c[2], clamped_ucw)
+
+    s.begin_if(is_demod)
+    s.store_float(b_post, p_base, s.fadd(add_r, s.load_float(b_post, p_base)))
+    s.store_float(b_post, s.iadd(p_base, s.uint(1)), s.fadd(add_g, s.load_float(b_post, s.iadd(p_base, s.uint(1)))))
+    s.store_float(b_post, s.iadd(p_base, s.uint(2)), s.fadd(add_b, s.load_float(b_post, s.iadd(p_base, s.uint(2)))))
     s.begin_else()
-    s.store_float(b_hdr, h_base, s.fma(add_r, s.float(0.5), s.load_float(b_hdr, h_base)))
-    s.store_float(b_hdr, s.iadd(h_base, s.uint(1)), s.fma(add_g, s.float(0.5), s.load_float(b_hdr, s.iadd(h_base, s.uint(1)))))
-    s.store_float(b_hdr, s.iadd(h_base, s.uint(2)), s.fma(add_b, s.float(0.5), s.load_float(b_hdr, s.iadd(h_base, s.uint(2)))))
+    s.store_float(b_hdr, h_base, s.fadd(add_r, s.load_float(b_hdr, h_base)))
+    s.store_float(b_hdr, s.iadd(h_base, s.uint(1)), s.fadd(add_g, s.load_float(b_hdr, s.iadd(h_base, s.uint(1)))))
+    s.store_float(b_hdr, s.iadd(h_base, s.uint(2)), s.fadd(add_b, s.load_float(b_hdr, s.iadd(h_base, s.uint(2)))))
     s.end_if()
     s.end_if()
     s.end_if()

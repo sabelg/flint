@@ -132,18 +132,21 @@ def blelloch_prefix_scan_cpu(values: List[UInt32]) -> Tuple[List[UInt32], UInt32
     return (out^, total)
 
 
-def blelloch_block_scan_shader() -> List[UInt32]:
+def blelloch_block_scan_shader(
+    bind_in: Int = 0,
+    bind_out: Int = 1,
+    bind_sums: Int = 2,
+    push_words: Int = 16,
+) -> List[UInt32]:
     """SPIR-V 1.5 compute shader: 256-lane workgroup Blelloch exclusive prefix scan.
-    Bindings:
-      0 = input `u32[]`
-      1 = output `u32[]` (per-block exclusive prefix)
-      2 = block_sums `u32[]` (total sum of each 256-element block)
-    Push[0] = element count `n`.
+    Supports both standalone bindings `(0, 1, 2)` and 10-binding `gs3d_pipe_layout` parity (`BIND_3DGS_META = 7`)
+    via word offsets `push[1]=in_off, push[2]=out_off, push[3]=sums_off`.
+    Push[0] = element count `n` (or indirect from `b_in[push[4]]` when `push[0] == 0xFFFFFFFF`).
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=4)
-    var b_in = s.buffer(0)
-    var b_out = s.buffer(1)
-    var b_sums = s.buffer(2)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=push_words)
+    var b_in = s.buffer(bind_in)
+    var b_out = b_in if bind_out == bind_in else s.buffer(bind_out)
+    var b_sums = b_in if bind_sums == bind_in else (b_out if bind_sums == bind_out else s.buffer(bind_sums))
 
     var lds = s.workgroup_array_u32(TILE_SORT_BLOCK_SIZE)
     var lds_ptr = lds[0]
@@ -153,11 +156,14 @@ def blelloch_block_scan_shader() -> List[UInt32]:
     var wgid = s.workgroup_axis(0)
     var gid = s.invocation_axis(0)
     var n = s.push_word(0)
+    var in_off = s.push_word(1)
+    var out_off = s.push_word(2)
+    var sums_off = s.push_word(3)
 
     var in_bounds = s.ult(gid, n)
     var val_v = s.uvar(s.uint(0))
     s.begin_if(in_bounds)
-    s.store(val_v, s.load_word(b_in, gid))
+    s.store(val_v, s.load_word(b_in, s.iadd(in_off, gid)))
     s.end_if()
     s.store_workgroup_u32(lds_ptr, lds_var, lid, s.load_u(val_v))
     s.workgroup_barrier()
@@ -183,7 +189,7 @@ def blelloch_block_scan_shader() -> List[UInt32]:
     s.begin_if(is_zero)
     var last_idx = s.uint(UInt32(TILE_SORT_BLOCK_SIZE - 1))
     var tot = s.load_workgroup_u32(lds_ptr, lds_var, last_idx)
-    s.store_word(b_sums, wgid, tot)
+    s.store_word(b_sums, s.iadd(sums_off, wgid), tot)
     s.store_workgroup_u32(lds_ptr, lds_var, last_idx, s.uint(0))
     s.end_if()
     s.workgroup_barrier()
@@ -206,26 +212,32 @@ def blelloch_block_scan_shader() -> List[UInt32]:
         d_off //= 2
 
     s.begin_if(in_bounds)
-    s.store_word(b_out, gid, s.load_workgroup_u32(lds_ptr, lds_var, lid))
+    s.store_word(b_out, s.iadd(out_off, gid), s.load_workgroup_u32(lds_ptr, lds_var, lid))
     s.end_if()
     return s.finish()
 
 
-def blelloch_block_add_shader() -> List[UInt32]:
+def blelloch_block_add_shader(
+    bind_data: Int = 0,
+    bind_sums: Int = 1,
+    push_words: Int = 16,
+) -> List[UInt32]:
     """SPIR-V 1.5 compute shader: adds scanned `block_sums[wgid]` back to every element in block `wgid`.
-    Bindings: 0 = scanned_data `u32[]` (in-place), 1 = scanned_block_sums `u32[]`.
-    Push[0] = element count `n`.
+    Push[0] = element count `n`, Push[1] = data_off, Push[2] = sums_off.
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=4)
-    var b_data = s.buffer(0)
-    var b_sums = s.buffer(1)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=push_words)
+    var b_data = s.buffer(bind_data)
+    var b_sums = b_data if bind_sums == bind_data else s.buffer(bind_sums)
     var gid = s.invocation_axis(0)
     var wgid = s.workgroup_axis(0)
     var n = s.push_word(0)
+    var data_off = s.push_word(1)
+    var sums_off = s.push_word(2)
     s.return_if(s.uge(gid, n))
-    var add_v = s.load_word(b_sums, wgid)
-    var cur_v = s.load_word(b_data, gid)
-    s.store_word(b_data, gid, s.iadd(cur_v, add_v))
+    var add_v = s.load_word(b_sums, s.iadd(sums_off, wgid))
+    var d_idx = s.iadd(data_off, gid)
+    var cur_v = s.load_word(b_data, d_idx)
+    s.store_word(b_data, d_idx, s.iadd(cur_v, add_v))
     return s.finish()
 
 
@@ -233,16 +245,21 @@ def blelloch_block_add_shader() -> List[UInt32]:
 # 3. Tile-Binned 4-Bit Radix Sort & Per-Tile Range Extraction (SPIR-V + CPU)
 # ============================================================================
 
-def tile_radix_histogram_shader() -> List[UInt32]:
+def tile_radix_histogram_shader(
+    bind_keys: Int = 0,
+    bind_hist: Int = 1,
+    push_words: Int = 16,
+    bind_keys_alt: Int = -1,
+) -> List[UInt32]:
     """SPIR-V 1.5 compute shader: 256-lane workgroup 4-bit radix digit histogram.
-    Bindings:
-      0 = keys_in `u32[]`
-      1 = block_hist `u32[16 * num_blocks]` (bucket-major `[bucket * num_blocks + wgid]`)
-    Push[0] = n, Push[1] = bit_shift (0, 4, 8, ..., 28), Push[2] = num_blocks.
+    Push[0] = n, Push[1] = bit_shift (0..28), Push[2] = num_blocks, Push[3] = hist_off, Push[4] = use_alt_keys (0|1).
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=4)
-    var b_keys = s.buffer(0)
-    var b_hist = s.buffer(1)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=push_words)
+    var b_keys = s.buffer(bind_keys)
+    var b_hist = b_keys if bind_hist == bind_keys else s.buffer(bind_hist)
+    var b_keys_alt = b_keys
+    if bind_keys_alt >= 0 and bind_keys_alt != bind_keys and bind_keys_alt != bind_hist:
+        b_keys_alt = s.buffer(bind_keys_alt)
 
     var lds_h = s.workgroup_array_u32(TILE_SORT_BUCKETS)
     var lds_ptr = lds_h[0]
@@ -254,6 +271,8 @@ def tile_radix_histogram_shader() -> List[UInt32]:
     var n = s.push_word(0)
     var shift = s.push_word(1)
     var num_blocks = s.push_word(2)
+    var hist_off = s.push_word(3)
+    var use_alt = s.ine(s.push_word(4), s.uint(0))
 
     var is_bkt = s.ult(lid, s.uint(UInt32(TILE_SORT_BUCKETS)))
     s.begin_if(is_bkt)
@@ -263,33 +282,46 @@ def tile_radix_histogram_shader() -> List[UInt32]:
 
     var in_b = s.ult(gid, n)
     s.begin_if(in_b)
-    var k = s.load_word(b_keys, gid)
-    var d = s.bit_and(s.shr(k, shift), s.uint(15))
+    var k_v = s.uvar(s.uint(0))
+    if bind_keys_alt >= 0 and bind_keys_alt != bind_keys:
+        s.begin_if(use_alt)
+        s.store(k_v, s.load_word(b_keys_alt, gid))
+        s.begin_else()
+        s.store(k_v, s.load_word(b_keys, gid))
+        s.end_if()
+    else:
+        s.store(k_v, s.load_word(b_keys, gid))
+    var d = s.bit_and(s.shr(s.load_u(k_v), shift), s.uint(15))
     _ = s.atomic_add_workgroup_u32(lds_ptr, lds_var, d, s.uint(1))
     s.end_if()
     s.workgroup_barrier()
 
     s.begin_if(is_bkt)
     var cnt = s.load_workgroup_u32(lds_ptr, lds_var, lid)
-    var out_idx = s.iadd(s.imul(lid, num_blocks), wgid)
+    var out_idx = s.iadd(hist_off, s.iadd(s.imul(lid, num_blocks), wgid))
     s.store_word(b_hist, out_idx, cnt)
     s.end_if()
     return s.finish()
 
 
-def tile_radix_scatter_shader() -> List[UInt32]:
+def tile_radix_scatter_shader(
+    bind_kin: Int = 0,
+    bind_vin: Int = 1,
+    bind_off: Int = 2,
+    bind_kout: Int = 3,
+    bind_vout: Int = 4,
+    push_words: Int = 16,
+) -> List[UInt32]:
     """SPIR-V 1.5 compute shader: stable 256-lane workgroup 4-bit radix scatter.
-    Bindings:
-      0 = keys_in, 1 = vals_in, 2 = scanned_hist (`[bucket * num_blocks + wgid]`),
-      3 = keys_out, 4 = vals_out.
-    Push[0] = n, Push[1] = bit_shift, Push[2] = num_blocks.
+    Supports bidirectional ping-pong (`push[4] == 1` swaps A<->B) on 10-binding `gs3d_pipe_layout`.
+    Push[0] = n, Push[1] = bit_shift, Push[2] = num_blocks, Push[3] = off_base, Push[4] = swap_ab (0|1).
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=4)
-    var b_kin = s.buffer(0)
-    var b_vin = s.buffer(1)
-    var b_off = s.buffer(2)
-    var b_kout = s.buffer(3)
-    var b_vout = s.buffer(4)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=push_words)
+    var b_kin = s.buffer(bind_kin)
+    var b_vin = s.buffer(bind_vin)
+    var b_off = s.buffer(bind_off)
+    var b_kout = s.buffer(bind_kout)
+    var b_vout = s.buffer(bind_vout)
 
     var lds_d = s.workgroup_array_u32(TILE_SORT_BLOCK_SIZE)
     var lds_base = s.workgroup_array_u32(TILE_SORT_BUCKETS)
@@ -300,10 +332,12 @@ def tile_radix_scatter_shader() -> List[UInt32]:
     var n = s.push_word(0)
     var shift = s.push_word(1)
     var num_blocks = s.push_word(2)
+    var off_base = s.push_word(3)
+    var swap_ab = s.ine(s.push_word(4), s.uint(0))
 
     var is_bkt = s.ult(lid, s.uint(UInt32(TILE_SORT_BUCKETS)))
     s.begin_if(is_bkt)
-    var off_idx = s.iadd(s.imul(lid, num_blocks), wgid)
+    var off_idx = s.iadd(off_base, s.iadd(s.imul(lid, num_blocks), wgid))
     s.store_workgroup_u32(lds_base[0], lds_base[1], lid, s.load_word(b_off, off_idx))
     s.end_if()
 
@@ -312,10 +346,17 @@ def tile_radix_scatter_shader() -> List[UInt32]:
     var val_v = s.uvar(s.uint(0))
     var dig_v = s.uvar(s.uint(16))
     s.begin_if(in_b)
+    s.begin_if(swap_ab)
+    var k2 = s.load_word(b_kout, gid)
+    s.store(key_v, k2)
+    s.store(val_v, s.load_word(b_vout, gid))
+    s.store(dig_v, s.bit_and(s.shr(k2, shift), s.uint(15)))
+    s.begin_else()
     var k = s.load_word(b_kin, gid)
     s.store(key_v, k)
     s.store(val_v, s.load_word(b_vin, gid))
     s.store(dig_v, s.bit_and(s.shr(k, shift), s.uint(15)))
+    s.end_if()
     s.end_if()
     s.store_workgroup_u32(lds_d[0], lds_d[1], lid, s.load_u(dig_v))
     s.workgroup_barrier()
@@ -334,23 +375,32 @@ def tile_radix_scatter_shader() -> List[UInt32]:
     s.end_loop()
 
     var dst = s.iadd(s.load_workgroup_u32(lds_base[0], lds_base[1], my_d), s.load_u(rank_v))
+    s.begin_if(swap_ab)
+    s.store_word(b_kin, dst, s.load_u(key_v))
+    s.store_word(b_vin, dst, s.load_u(val_v))
+    s.begin_else()
     s.store_word(b_kout, dst, s.load_u(key_v))
     s.store_word(b_vout, dst, s.load_u(val_v))
+    s.end_if()
     s.end_if()
     return s.finish()
 
 
-def tile_range_extract_shader() -> List[UInt32]:
+def tile_range_extract_shader(
+    bind_keys: Int = 0,
+    bind_ranges: Int = 1,
+    push_words: Int = 16,
+) -> List[UInt32]:
     """SPIR-V 1.5 compute shader: extracts `[start, end)` index bounds per `tile_id` from sorted keys.
-    Bindings: 0 = sorted_keys `u32[]`, 1 = tile_ranges `u32[num_tiles * 2]` (`[2*t]=start, [2*t+1]=end`).
-    Push[0] = n, Push[1] = num_tiles.
+    Push[0] = n, Push[1] = num_tiles, Push[2] = ranges_off.
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=4)
-    var b_keys = s.buffer(0)
-    var b_ranges = s.buffer(1)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=push_words)
+    var b_keys = s.buffer(bind_keys)
+    var b_ranges = b_keys if bind_ranges == bind_keys else s.buffer(bind_ranges)
     var gid = s.invocation_axis(0)
     var n = s.push_word(0)
     var num_tiles = s.push_word(1)
+    var r_off = s.push_word(2)
     s.return_if(s.uge(gid, n))
 
     var cur_tile = s.shr(s.load_word(b_keys, gid), s.uint(16))
@@ -358,22 +408,22 @@ def tile_range_extract_shader() -> List[UInt32]:
 
     var is_first = s.ieq(gid, s.uint(0))
     s.begin_if(is_first)
-    s.store_word(b_ranges, s.imul(cur_tile, s.uint(2)), s.uint(0))
+    s.store_word(b_ranges, s.iadd(r_off, s.imul(cur_tile, s.uint(2))), s.uint(0))
     s.begin_else()
     var prev_tile = s.shr(s.load_word(b_keys, s.isub(gid, s.uint(1))), s.uint(16))
     var changed = s.ine(prev_tile, cur_tile)
     s.begin_if(changed)
-    s.store_word(b_ranges, s.imul(cur_tile, s.uint(2)), gid)
+    s.store_word(b_ranges, s.iadd(r_off, s.imul(cur_tile, s.uint(2))), gid)
     var prev_ok = s.ult(prev_tile, num_tiles)
     s.begin_if(prev_ok)
-    s.store_word(b_ranges, s.iadd(s.imul(prev_tile, s.uint(2)), s.uint(1)), gid)
+    s.store_word(b_ranges, s.iadd(r_off, s.iadd(s.imul(prev_tile, s.uint(2)), s.uint(1))), gid)
     s.end_if()
     s.end_if()
     s.end_if()
 
     var is_last = s.ieq(s.iadd(gid, s.uint(1)), n)
     s.begin_if(is_last)
-    s.store_word(b_ranges, s.iadd(s.imul(cur_tile, s.uint(2)), s.uint(1)), n)
+    s.store_word(b_ranges, s.iadd(r_off, s.iadd(s.imul(cur_tile, s.uint(2)), s.uint(1))), n)
     s.end_if()
     return s.finish()
 

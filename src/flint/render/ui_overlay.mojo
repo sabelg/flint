@@ -269,27 +269,37 @@ def _emit_pq_oetf_100nits(mut s: AaaSpirvModule, lin_100nits: UInt32) -> UInt32:
 def _emit_ui_srgb_to_working(
     mut s: AaaSpirvModule,
     is_hdr10: UInt32,
+    is_scrgb: UInt32,
+    pw_nits: UInt32,
     sr: UInt32,
     sg: UInt32,
     sb: UInt32,
 ) -> Tuple[UInt32, UInt32, UInt32]:
     """Converts `[0..1]` sRGB UI color into working composite space:
-      - `disp_mode != 1`: stays in `[0..1]` sRGB (exact SDR UI blending & bit-exact `0xAARRGGBB` output)
-      - `disp_mode == 1`: converts sRGB -> linear Rec.709 -> Rec.2020 @ `203 nits` paper-white (`2.03` in 100-nit units)."""
+      - SDR (`disp_mode` neither 1 nor 3): stays in `[0..1]` sRGB (exact SDR UI blending & `0xAARRGGBB` output)
+      - HDR10 PQ (`disp_mode == 1`): linearizes sRGB -> Rec.2020 scaled by `pw_nits / 100.0`
+      - scRGB FP16 (`disp_mode == 3`): linearizes sRGB -> linear Rec.709 scaled by `pw_nits / 80.0`."""
     var wr = s.fvar(sr)
     var wg = s.fvar(sg)
     var wb = s.fvar(sb)
-    s.begin_if(is_hdr10)
+    s.begin_if(s.logical_or(is_hdr10, is_scrgb))
     var lr = _emit_srgb_eotf(s, sr)
     var lg = _emit_srgb_eotf(s, sg)
     var lb = _emit_srgb_eotf(s, sb)
-    var pw = s.float(2.03)  # ITU-R BT.2408 203 nits reference UI paper-white
-    var r2020 = s.fmul(pw, s.fma(lr, s.float(0.627404), s.fma(lg, s.float(0.329283), s.fmul(lb, s.float(0.043313)))))
-    var g2020 = s.fmul(pw, s.fma(lr, s.float(0.069097), s.fma(lg, s.float(0.919540), s.fmul(lb, s.float(0.011362)))))
-    var b2020 = s.fmul(pw, s.fma(lr, s.float(0.016391), s.fma(lg, s.float(0.088013), s.fmul(lb, s.float(0.895595)))))
+    s.begin_if(is_hdr10)
+    var pw100 = s.fdiv(pw_nits, s.float(100.0))
+    var r2020 = s.fmul(pw100, s.fma(lr, s.float(0.627404), s.fma(lg, s.float(0.329283), s.fmul(lb, s.float(0.043313)))))
+    var g2020 = s.fmul(pw100, s.fma(lr, s.float(0.069097), s.fma(lg, s.float(0.919540), s.fmul(lb, s.float(0.011362)))))
+    var b2020 = s.fmul(pw100, s.fma(lr, s.float(0.016391), s.fma(lg, s.float(0.088013), s.fmul(lb, s.float(0.895595)))))
     s.store(wr, r2020)
     s.store(wg, g2020)
     s.store(wb, b2020)
+    s.begin_else()
+    var scrgb_pw = s.fdiv(pw_nits, s.float(80.0))
+    s.store(wr, s.fmul(lr, scrgb_pw))
+    s.store(wg, s.fmul(lg, scrgb_pw))
+    s.store(wb, s.fmul(lb, scrgb_pw))
+    s.end_if()
     s.end_if()
     return (s.load_f(wr), s.load_f(wg), s.load_f(wb))
 
@@ -434,7 +444,6 @@ def aaa_ui_overlay_shader(
     var ui_global_flags = s.push_word(8)
     var raw_pw_nits = s.push_float(12)
     var pw_nits = s.select_f(s.fgt(raw_pw_nits, s.float(1.0)), raw_pw_nits, s.float(203.0))
-    var scrgb_pw = s.fdiv(pw_nits, s.float(80.0))
 
     # Uniform early exit if draw list is empty
     s.return_if(s.ieq(prim_cnt, s.uint(0)))
@@ -768,7 +777,7 @@ def aaa_ui_overlay_shader(
     var gg_c = s.select_f(use_sec_glow, sg, cg)
     var gb_c = s.select_f(use_sec_glow, sb, cb)
     var ga_c = s.select_f(use_sec_glow, sa, ca)
-    var wg_col = _emit_ui_srgb_to_working(s, is_hdr10, gr_c, gg_c, gb_c)
+    var wg_col = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, gr_c, gg_c, gb_c)
     _emit_blend_over(s, accum_r, accum_g, accum_b, wg_col[0], wg_col[1], wg_col[2], s.fmul(ga_c, g_fall))
     s.end_if()
 
@@ -834,13 +843,13 @@ def aaa_ui_overlay_shader(
 
     s.begin_if(has_border)
     var cov_inner = s.nclamp(s.fsub(s.float(0.5), s.fadd(d_shape, param1)), s.float(0.0), s.float(1.0))
-    var wf = _emit_ui_srgb_to_working(s, is_hdr10, s.load_f(fill_r_v), s.load_f(fill_g_v), s.load_f(fill_b_v))
+    var wf = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, s.load_f(fill_r_v), s.load_f(fill_g_v), s.load_f(fill_b_v))
     _emit_blend_over(s, accum_r, accum_g, accum_b, wf[0], wf[1], wf[2], s.fmul(s.load_f(fill_a_v), cov_inner))
     var brd_cov = s.nmax(s.float(0.0), s.fsub(cov_outer, cov_inner))
-    var wb = _emit_ui_srgb_to_working(s, is_hdr10, sr, sg, sb)
+    var wb = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, sr, sg, sb)
     _emit_blend_over(s, accum_r, accum_g, accum_b, wb[0], wb[1], wb[2], s.fmul(sa, brd_cov))
     s.begin_else()
-    var wf2 = _emit_ui_srgb_to_working(s, is_hdr10, s.load_f(fill_r_v), s.load_f(fill_g_v), s.load_f(fill_b_v))
+    var wf2 = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, s.load_f(fill_r_v), s.load_f(fill_g_v), s.load_f(fill_b_v))
     _emit_blend_over(s, accum_r, accum_g, accum_b, wf2[0], wf2[1], wf2[2], s.fmul(s.load_f(fill_a_v), cov_outer))
     s.end_if()
 
@@ -850,7 +859,7 @@ def aaa_ui_overlay_shader(
     var inner_band = s.nclamp(s.fsub(s.float(0.5), s.fabs(s.fadd(d_shape, bev_inset))), s.float(0.0), s.float(1.0))
     var top_mask = s.nclamp(s.fsub(s.float(1.0), s.fdiv(s.fsub(fgy, y0), s.nmax(s.float(3.0), s.fadd(eff_r, s.float(2.0))))), s.float(0.0), s.float(1.0))
     var bev_a = s.fmul(s.float(0.09), s.fmul(inner_band, s.fmul(top_mask, s.fmul(cov_outer, ca))))
-    var wbev = _emit_ui_srgb_to_working(s, is_hdr10, s.float(1.0), s.float(1.0), s.float(1.0))
+    var wbev = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, s.float(1.0), s.float(1.0), s.float(1.0))
     _emit_blend_over(s, accum_r, accum_g, accum_b, wbev[0], wbev[1], wbev[2], bev_a)
     s.end_if()
     s.end_if()
@@ -898,10 +907,10 @@ def aaa_ui_overlay_shader(
     var sd_stroke_base = s.select_f(is_mtsdf, s.fmul(s.fsub(s.extract_f(samp, 3), s.float(0.5)), distance_scale), sd)
     var cov_out = s.nclamp(s.fadd(s.fadd(sd_stroke_base, param1), s.float(0.5)), s.float(0.0), s.float(1.0))
     var stroke_w = s.nmax(s.float(0.0), s.fsub(cov_out, cov))
-    var wo = _emit_ui_srgb_to_working(s, is_hdr10, sr, sg, sb)
+    var wo = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, sr, sg, sb)
     _emit_blend_over(s, accum_r, accum_g, accum_b, wo[0], wo[1], wo[2], s.fmul(sa, stroke_w))
     s.end_if()
-    var wg = _emit_ui_srgb_to_working(s, is_hdr10, cr, cg, cb)
+    var wg = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, cr, cg, cb)
     _emit_blend_over(s, accum_r, accum_g, accum_b, wg[0], wg[1], wg[2], s.fmul(ca, cov))
     s.end_if()
     s.end_if()
@@ -940,7 +949,7 @@ def aaa_ui_overlay_shader(
     var nsb_srgb = s.select_f(is_lin_ns, _emit_srgb_oetf(s, s.extract_f(ns_samp, 2)), s.extract_f(ns_samp, 2))
     var nsa = s.extract_f(ns_samp, 3)
     var wns = _emit_ui_srgb_to_working(
-        s, is_hdr10, s.fmul(cr, nsr_srgb), s.fmul(cg, nsg_srgb), s.fmul(cb, nsb_srgb)
+        s, is_hdr10, is_scrgb, pw_nits, s.fmul(cr, nsr_srgb), s.fmul(cg, nsg_srgb), s.fmul(cb, nsb_srgb)
     )
     _emit_blend_over(s, accum_r, accum_g, accum_b, wns[0], wns[1], wns[2], s.fmul(ca, nsa))
     s.end_if()
@@ -968,7 +977,7 @@ def aaa_ui_overlay_shader(
     var r_len = s.fsqrt(s.fma(nx, nx, s.fmul(ny, ny)))
     var badge_d = s.fmul(s.fsub(r_len, s.float(0.92)), r_half)
     var badge_cov = s.nclamp(s.fsub(s.float(0.5), badge_d), s.float(0.0), s.float(1.0))
-    var wbadge = _emit_ui_srgb_to_working(s, is_hdr10, sr, sg, sb)
+    var wbadge = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, sr, sg, sb)
     _emit_blend_over(s, accum_r, accum_g, accum_b, wbadge[0], wbadge[1], wbadge[2], s.fmul(sa, badge_cov))
     s.end_if()
 
@@ -1062,7 +1071,7 @@ def aaa_ui_overlay_shader(
     s.end_if()
 
     var cov_sym = s.nclamp(s.fsub(s.float(0.5), s.fmul(s.load_f(d_sym), r_half)), s.float(0.0), s.float(1.0))
-    var wsym = _emit_ui_srgb_to_working(s, is_hdr10, cr, cg, cb)
+    var wsym = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, cr, cg, cb)
     _emit_blend_over(s, accum_r, accum_g, accum_b, wsym[0], wsym[1], wsym[2], s.fmul(ca, cov_sym))
     s.end_if()
 
@@ -1140,7 +1149,7 @@ def aaa_ui_overlay_shader(
     var feather = s.select_f(is_bez, s.float(1.0), s.nmax(param2, s.float(0.5)))
     var sd_line = s.fsub(s.load_f(d_line), half_thick)
     var cov_line = s.nclamp(s.fsub(s.float(0.5), s.fdiv(sd_line, feather)), s.float(0.0), s.float(1.0))
-    var wln = _emit_ui_srgb_to_working(s, is_hdr10, cr, cg, cb)
+    var wln = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, cr, cg, cb)
     s.begin_if(is_flow)
     var f_dash = s.nmax(s.float(2.0), s.float_from_uint(s.bit_and(sec_raw, s.uint(0xFF))))
     var f_gap = s.float_from_uint(s.bit_and(s.shr(sec_raw, s.uint(8)), s.uint(0xFF)))
@@ -1187,7 +1196,7 @@ def aaa_ui_overlay_shader(
     var has_arc_track = s.logical_and(s.ine(s.bit_and(flags, s.uint(UI_FLAG_BORDER)), s.uint(0)), s.fgt(sa, s.float(0.001)))
     s.begin_if(has_arc_track)
     var cov_tr = s.nclamp(s.fsub(s.float(0.5), d_arc_ring), s.float(0.0), s.float(1.0))
-    var wtr = _emit_ui_srgb_to_working(s, is_hdr10, sr, sg, sb)
+    var wtr = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, sr, sg, sb)
     _emit_blend_over(s, accum_r, accum_g, accum_b, wtr[0], wtr[1], wtr[2], s.fmul(sa, cov_tr))
     s.end_if()
 
@@ -1218,7 +1227,7 @@ def aaa_ui_overlay_shader(
     s.end_if()
     var da_val = s.load_f(d_arc)
     var cov_arc = s.nclamp(s.fsub(s.float(0.5), da_val), s.float(0.0), s.float(1.0))
-    var warc = _emit_ui_srgb_to_working(s, is_hdr10, cr, cg, cb)
+    var warc = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, cr, cg, cb)
     s.begin_if(s.logical_and(has_outer_glow, s.fgt(param2, s.float(0.01))))
     var ag_soft = s.nclamp(param2, s.float(1.5), s.float(28.0))
     var ag_u = s.fdiv(s.nmax(da_val, s.float(0.0)), ag_soft)
@@ -1288,7 +1297,7 @@ def aaa_ui_overlay_shader(
     var pg_inside = s.fgt(s.fabs(s.load_f(pg_wn)), s.float(0.5))
     var pg_sd = s.select_f(pg_inside, s.fneg(s.load_f(pg_dmin)), s.load_f(pg_dmin))
     var cov_pg = s.nclamp(s.fsub(s.float(0.5), pg_sd), s.float(0.0), s.float(1.0))
-    var wpg = _emit_ui_srgb_to_working(s, is_hdr10, cr, cg, cb)
+    var wpg = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, cr, cg, cb)
     _emit_blend_over(s, accum_r, accum_g, accum_b, wpg[0], wpg[1], wpg[2], s.fmul(ca, cov_pg))
     s.end_if()
 
@@ -1317,12 +1326,12 @@ def aaa_ui_overlay_shader(
     var has_img_border = s.logical_and(s.ine(s.bit_and(flags, s.uint(2)), s.uint(0)), s.fgt(param1, s.float(0.01)))
     s.begin_if(has_img_border)
     var cov_img_in = s.nclamp(s.fsub(s.float(0.5), s.fadd(d_img, param1)), s.float(0.0), s.float(1.0))
-    var wim = _emit_ui_srgb_to_working(s, is_hdr10, s.fmul(cr, ir_srgb), s.fmul(cg, ig_srgb), s.fmul(cb, ib_srgb))
+    var wim = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, s.fmul(cr, ir_srgb), s.fmul(cg, ig_srgb), s.fmul(cb, ib_srgb))
     _emit_blend_over(s, accum_r, accum_g, accum_b, wim[0], wim[1], wim[2], s.fmul(s.fmul(ca, ia), cov_img_in))
-    var wb_im = _emit_ui_srgb_to_working(s, is_hdr10, sr, sg, sb)
+    var wb_im = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, sr, sg, sb)
     _emit_blend_over(s, accum_r, accum_g, accum_b, wb_im[0], wb_im[1], wb_im[2], s.fmul(sa, s.nmax(s.float(0.0), s.fsub(cov_img, cov_img_in))))
     s.begin_else()
-    var wim2 = _emit_ui_srgb_to_working(s, is_hdr10, s.fmul(cr, ir_srgb), s.fmul(cg, ig_srgb), s.fmul(cb, ib_srgb))
+    var wim2 = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, s.fmul(cr, ir_srgb), s.fmul(cg, ig_srgb), s.fmul(cb, ib_srgb))
     _emit_blend_over(s, accum_r, accum_g, accum_b, wim2[0], wim2[1], wim2[2], s.fmul(s.fmul(ca, ia), cov_img))
     s.end_if()
     s.end_if()
@@ -1473,12 +1482,9 @@ def aaa_ui_overlay_shader(
     _emit_blend_over(s, accum_r, accum_g, accum_b, gl_ref_r, gl_ref_g, gl_ref_b, cov_gl)
     s.end_if()
 
-    # Glass body tint
-    var wgl_t = _emit_ui_srgb_to_working(s, is_hdr10, cr, cg, cb)
-    var gl_tr = s.select_f(is_scrgb, s.fmul(_emit_srgb_eotf(s, cr), scrgb_pw), wgl_t[0])
-    var gl_tg = s.select_f(is_scrgb, s.fmul(_emit_srgb_eotf(s, cg), scrgb_pw), wgl_t[1])
-    var gl_tb = s.select_f(is_scrgb, s.fmul(_emit_srgb_eotf(s, cb), scrgb_pw), wgl_t[2])
-    _emit_blend_over(s, accum_r, accum_g, accum_b, gl_tr, gl_tg, gl_tb, s.fmul(ca, cov_gl))
+    # Glass body tint (already linearized + paper-white scaled for both HDR10 & scRGB by `_emit_ui_srgb_to_working`)
+    var wgl_t = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, cr, cg, cb)
+    _emit_blend_over(s, accum_r, accum_g, accum_b, wgl_t[0], wgl_t[1], wgl_t[2], s.fmul(ca, cov_gl))
 
     # Schlick Fresnel rim + bevel specular highlight
     var f0_ratio = s.fdiv(s.fsub(gl_ior, s.float(1.0)), s.fadd(gl_ior, s.float(1.0)))
@@ -1489,19 +1495,13 @@ def aaa_ui_overlay_shader(
     var gl_fres = s.nclamp(s.fmul(s.fma(s.fsub(s.float(1.0), f0), om5, f0), gl_fres_str), s.float(0.0), s.float(1.0))
     var gl_rim_band = s.nclamp(s.fsub(s.float(1.5), s.fabs(s.fadd(d_gl, s.float(0.75)))), s.float(0.0), s.float(1.0))
     var gl_rim_a = s.fmul(s.fmul(sa, s.nclamp(s.fma(gl_fres, s.float(0.65), s.fmul(gl_rim_band, s.float(0.45))), s.float(0.0), s.float(1.0))), cov_gl)
-    var wgl_r = _emit_ui_srgb_to_working(s, is_hdr10, sr, sg, sb)
-    var gl_rr = s.select_f(is_scrgb, s.fmul(_emit_srgb_eotf(s, sr), scrgb_pw), wgl_r[0])
-    var gl_rg = s.select_f(is_scrgb, s.fmul(_emit_srgb_eotf(s, sg), scrgb_pw), wgl_r[1])
-    var gl_rb = s.select_f(is_scrgb, s.fmul(_emit_srgb_eotf(s, sb), scrgb_pw), wgl_r[2])
-    _emit_blend_over(s, accum_r, accum_g, accum_b, gl_rr, gl_rg, gl_rb, gl_rim_a)
+    var wgl_r = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, sr, sg, sb)
+    _emit_blend_over(s, accum_r, accum_g, accum_b, wgl_r[0], wgl_r[1], wgl_r[2], gl_rim_a)
 
     var gl_spec_dir = s.nmax(s.float(0.0), s.fma(gl_nx, s.float(-0.55), s.fmul(gl_ny, s.float(-0.83))))
     var gl_spec_a = s.fmul(s.fmul(s.fmul(gl_spec_dir, gl_sin_th), s.float(0.35)), cov_gl)
-    var wgl_sp = _emit_ui_srgb_to_working(s, is_hdr10, s.float(1.0), s.float(1.0), s.float(1.0))
-    var gl_spr = s.select_f(is_scrgb, scrgb_pw, wgl_sp[0])
-    var gl_spg = s.select_f(is_scrgb, scrgb_pw, wgl_sp[1])
-    var gl_spb = s.select_f(is_scrgb, scrgb_pw, wgl_sp[2])
-    _emit_blend_over(s, accum_r, accum_g, accum_b, gl_spr, gl_spg, gl_spb, gl_spec_a)
+    var wgl_sp = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, s.float(1.0), s.float(1.0), s.float(1.0))
+    _emit_blend_over(s, accum_r, accum_g, accum_b, wgl_sp[0], wgl_sp[1], wgl_sp[2], gl_spec_a)
     s.end_if()
     s.end_if()
 

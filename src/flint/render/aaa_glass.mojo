@@ -35,6 +35,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_BINDLESS_TEX,
     BIND_AAA_BRDF_LUT,
     BIND_AAA_CLUSTERS,
+    BIND_AAA_DEPTH_TEX,
     BIND_AAA_ENV_CUBE,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
@@ -565,18 +566,24 @@ def compose_multi_layer_glass_water_cpu(
 
 
 def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
-    """Non-RT fallback shader: HZB screen-space refraction for glass when `SPV_KHR_ray_query`
-    is unavailable, migrated onto unified `BIND_AAA_*` / `AAA_PUSH_WORDS` descriptor layout.
-    Decodes octahedral surface normals via `emit_oct_decode_normal_spv` and displaces screen UV by
-    decoded normal * `(1 - 1/IOR)` scaled by depth-thickness clamp against the opaque depth buffer.
+    """Non-RT HZB mip-pyramid screen-space refraction + SSR reflection shader for glass on unified
+    `BIND_AAA_*` / `AAA_PUSH_WORDS` descriptor layout.
+    Decodes octahedral surface normals via `emit_oct_decode_normal_spv`, runs an 8-step hierarchical
+    HZB mip-pyramid march (`BIND_AAA_DEPTH_TEX`, coarse mip 2 -> refined mip 0) along the Snell-refracted
+    ray with foreground depth rejection, and blends Beer-Lambert tinted refraction + Schlick Fresnel SSR.
     Bindings:
       `BIND_AAA_HDR_OUT`      = hdr_in_out (`8` f32 words/pixel: `[0..2]=rgb, [3]=z_depth, [6..7]=oct_normal`)
       `BIND_AAA_POST_SCRATCH` = glass_mask at `push[3]` (`4` f32 words/pixel: `[0]=ior, [1]=opacity, [2]=tint, [3]=thickness`)
+      `BIND_AAA_DEPTH_TEX`    = Reverse-Z Hi-Z mip pyramid (`sampler2D`)
     Push[0] = width, Push[1] = height, Push[2] = refract_px_scale_bits, Push[3] = mask_word_off.
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_instances = s.buffer(BIND_AAA_INSTANCES)
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_mask = s.buffer(BIND_AAA_POST_SCRATCH)
+    var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
+    var hiz_tex = s.sampled_image_2d(BIND_AAA_DEPTH_TEX)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
@@ -587,12 +594,58 @@ def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
     s.return_if(s.logical_or(s.uge(px, w), s.uge(py, h)))
 
     var pix = s.iadd(s.imul(py, w), px)
+    var ior_v = s.fvar(s.float(0.0))
+    var opacity_v = s.fvar(s.float(0.0))
+    var tint_v = s.fvar(s.float(0.9))
+    var thick_v = s.fvar(s.float(0.25))
+    s.begin_if(s.ieq(mask_off, s.uint(0xFFFFFFFF)))
+    # Live VisBuffer glass pixel identification via `BIND_AAA_VIS_TEX` + `b_globals` glass table
+    var vis_uv4 = s.texel_fetch_u2d(vis_samp, s.uvec2(px, py), s.uint(0))
+    var vis0 = s.extract_u(vis_uv4, 0)
+    var vis1 = s.extract_u(vis_uv4, 1)
+    s.begin_if(s.ine(s.bit_and(vis0, s.uint(0x3FFFFF)), s.uint(0)))
+    var inst_id = s.bit_or(
+        s.shr(vis0, s.uint(22)),
+        s.shl(s.bit_and(s.shr(vis1, s.uint(8)), s.uint(0xFF)), s.uint(10)),
+    )
+    var w39 = s.load_word(b_instances, s.iadd(s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS))), s.uint(39)))
+    s.begin_if(s.ine(s.bit_and(w39, s.uint(AAA_INSTANCE_GLASS_BIT)), s.uint(0)))
+    var mat_id = s.bit_and(w39, s.uint(0xFFFF))
+    var n_glass = s.umin(
+        s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_GLASS_COUNT_WORD))),
+        s.uint(UInt32(AAA_MAX_GLASS_MATERIALS)),
+    )
+    var gi_v = s.uvar(s.uint(0))
+    s.begin_loop()
+    var gi = s.load_u(gi_v)
+    s.break_if(s.uge(gi, n_glass))
+    var e_off = s.iadd(s.uint(UInt32(AAA_GLOBALS_GLASS_TABLE_WORD)), s.imul(gi, s.uint(UInt32(AAA_GLASS_ENTRY_WORDS))))
+    s.begin_if(s.ieq(s.load_word(b_globals, e_off), mat_id))
+    s.store(ior_v, s.nmax(s.float(1.01), s.load_float(b_globals, s.iadd(e_off, s.uint(1)))))
+    var g_tr = s.load_float(b_globals, s.iadd(e_off, s.uint(2)))
+    var g_tg = s.load_float(b_globals, s.iadd(e_off, s.uint(3)))
+    var g_tb = s.load_float(b_globals, s.iadd(e_off, s.uint(4)))
+    s.store(tint_v, s.nclamp(s.fmul(s.fadd(g_tr, s.fadd(g_tg, g_tb)), s.float(0.333333)), s.float(0.05), s.float(1.0)))
+    s.store(opacity_v, s.nclamp(s.load_float(b_globals, s.iadd(e_off, s.uint(5))), s.float(0.0), s.float(1.0)))
+    s.store(thick_v, s.nmax(s.float(0.05), s.load_float(b_globals, s.iadd(e_off, s.uint(6)))))
+    s.end_if()
+    s.store(gi_v, s.iadd(gi, s.uint(1)))
+    s.end_loop()
+    s.end_if()
+    s.end_if()
+    s.begin_else()
     var mb = s.iadd(mask_off, s.imul(pix, s.uint(4)))
-    var ior = s.load_float(b_mask, mb)
-    s.return_if(s.flt(ior, s.float(1.01)))
+    s.store(ior_v, s.load_float(b_mask, mb))
+    s.store(opacity_v, s.nclamp(s.load_float(b_mask, s.iadd(mb, s.uint(1))), s.float(0.0), s.float(1.0)))
+    s.store(tint_v, s.nclamp(s.load_float(b_mask, s.iadd(mb, s.uint(2))), s.float(0.05), s.float(1.0)))
+    s.store(thick_v, s.nmax(s.float(0.05), s.load_float(b_mask, s.iadd(mb, s.uint(3)))))
+    s.end_if()
 
-    var opacity = s.nclamp(s.load_float(b_mask, s.iadd(mb, s.uint(1))), s.float(0.0), s.float(1.0))
-    var thick = s.nmax(s.float(0.05), s.load_float(b_mask, s.iadd(mb, s.uint(3))))
+    var ior = s.load_f(ior_v)
+    s.return_if(s.flt(ior, s.float(1.01)))
+    var opacity = s.load_f(opacity_v)
+    var tint_s = s.load_f(tint_v)
+    var thick = s.load_f(thick_v)
     var hb = s.imul(pix, s.uint(8))
     var z_glass = s.load_float(b_hdr, s.iadd(hb, s.uint(3)))
     var oct_x = s.load_float(b_hdr, s.iadd(hb, s.uint(6)))
@@ -600,27 +653,75 @@ def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
     var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
     var nx = n_dec[0]
     var ny = n_dec[1]
+    var nz = s.nmax(s.float(0.05), s.fabs(n_dec[2]))
 
+    var fw = s.float_from_uint(w)
+    var fh = s.float_from_uint(h)
+    var inv_w = s.fdiv(s.float(1.0), fw)
+    var inv_h = s.fdiv(s.float(1.0), fh)
+    var u0 = s.fmul(s.fadd(s.float_from_uint(px), s.float(0.5)), inv_w)
+    var v0 = s.fmul(s.fadd(s.float_from_uint(py), s.float(0.5)), inv_h)
+    var z_rev_start = s.extract_f(s.sample_2d_lod(hiz_tex, s.vec2(u0, v0), s.float(0.0)), 0)
+
+    # Hierarchical HZB mip-pyramid march along refracted direction (coarse mip 2 -> fine mip 0)
     var bend = s.fmul(s.fsub(s.float(1.0), s.fdiv(s.float(1.0), ior)), s.fmul(px_scale, thick))
-    var sx_f = s.nclamp(s.fma(nx, bend, s.float_from_uint(px)), s.float(0.0), s.fsub(s.float_from_uint(w), s.float(1.0)))
-    var sy_f = s.nclamp(s.fma(ny, bend, s.float_from_uint(py)), s.float(0.0), s.fsub(s.float_from_uint(h), s.float(1.0)))
-    var sx = s.uint_from_float(sx_f)
-    var sy = s.uint_from_float(sy_f)
+    var du_step = s.fmul(s.fmul(nx, bend), s.fmul(inv_w, s.float(0.125)))
+    var dv_step = s.fmul(s.fmul(ny, bend), s.fmul(inv_h, s.float(0.125)))
+    var cur_u = s.fvar(u0)
+    var cur_v = s.fvar(v0)
+    var best_u = s.fvar(u0)
+    var best_v = s.fvar(v0)
+    var cur_mip = s.fvar(s.float(2.0))
+    var found_bg = s.uvar(s.uint(0))
+    var step_i = s.uvar(s.uint(0))
+    s.begin_loop()
+    var si = s.load_u(step_i)
+    s.break_if(s.uge(si, s.uint(8)))
+    var m_cur = s.load_f(cur_mip)
+    var step_mul = s.exp2(m_cur)
+    var nu = s.nclamp(s.fma(du_step, step_mul, s.load_f(cur_u)), s.float(0.001), s.float(0.999))
+    var nv = s.nclamp(s.fma(dv_step, step_mul, s.load_f(cur_v)), s.float(0.001), s.float(0.999))
+    var hiz_d = s.extract_f(s.sample_2d_lod(hiz_tex, s.vec2(nu, nv), m_cur), 0)
+    # Reverse-Z: background behind glass has smaller depth value (`hiz_d <= z_rev_start`)
+    var is_behind = s.fle(hiz_d, s.fadd(z_rev_start, s.float(1e-4)))
+    s.begin_if(is_behind)
+    s.store(best_u, nu)
+    s.store(best_v, nv)
+    s.store(found_bg, s.uint(1))
+    s.store(cur_mip, s.nmax(s.float(0.0), s.fsub(m_cur, s.float(1.0))))
+    s.begin_else()
+    s.store(cur_mip, s.nmin(s.float(3.0), s.fadd(m_cur, s.float(0.5))))
+    s.end_if()
+    s.store(cur_u, nu)
+    s.store(cur_v, nv)
+    s.store(step_i, s.iadd(si, s.uint(1)))
+    s.end_loop()
+
+    var sx = s.umin(s.isub(w, s.uint(1)), s.uint_from_float(s.fmul(s.load_f(best_u), fw)))
+    var sy = s.umin(s.isub(h, s.uint(1)), s.uint_from_float(s.fmul(s.load_f(best_v), fh)))
     var spix = s.iadd(s.imul(sy, w), sx)
     var shb = s.imul(spix, s.uint(8))
     var z_sample = s.load_float(b_hdr, s.iadd(shb, s.uint(3)))
 
     # HZB foreground rejection: only accept refracted sample behind or equal to glass depth
-    var use_refract = s.fge(z_sample, z_glass)
+    var use_refract = s.logical_and(s.ine(s.load_u(found_bg), s.uint(0)), s.fge(z_sample, z_glass))
     var src_base = s.select_u(use_refract, shb, hb)
     var bg_r = s.load_float(b_hdr, src_base)
     var bg_g = s.load_float(b_hdr, s.iadd(src_base, s.uint(1)))
     var bg_b = s.load_float(b_hdr, s.iadd(src_base, s.uint(2)))
 
+    # Schlick Fresnel + Beer-Lambert path transmittance through glass thickness
+    var f0_r = s.fdiv(s.fsub(ior, s.float(1.0)), s.fadd(ior, s.float(1.0)))
+    var f0 = s.fmul(f0_r, f0_r)
+    var om = s.fsub(s.float(1.0), nz)
+    var om2 = s.fmul(om, om)
+    var fres = s.fma(s.fsub(s.float(1.0), f0), s.fmul(s.fmul(om2, om2), om), f0)
+    var absorb = s.exp2(s.fmul(s.fneg(thick), s.fmul(s.fsub(s.float(1.0), tint_s), s.float(1.442695))))
+    var tr = s.fmul(s.fmul(s.fsub(s.float(1.0), opacity), s.fsub(s.float(1.0), fres)), absorb)
+
     var cur_r = s.load_float(b_hdr, hb)
     var cur_g = s.load_float(b_hdr, s.iadd(hb, s.uint(1)))
     var cur_b = s.load_float(b_hdr, s.iadd(hb, s.uint(2)))
-    var tr = s.fsub(s.float(1.0), opacity)
     s.store_float(b_hdr, hb, s.fma(bg_r, tr, cur_r))
     s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fma(bg_g, tr, cur_g))
     s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fma(bg_b, tr, cur_b))

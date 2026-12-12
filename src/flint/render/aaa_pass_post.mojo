@@ -189,6 +189,75 @@ def record_tsr_v4_image_resolve_pass(
         vk.write_timestamp(cur_slot, q_tsr4 + 1, PIPELINE_BOTTOM)
 
 
+def record_tsr_v4_pack_inputs_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_pack: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    render_w: Int,
+    render_h: Int,
+    vel_base_word: Int,
+    mut push_scratch: List[UInt32],
+):
+    """Packs render-res `b_hdr` + `b_post` velocity/reactive into `RGBA16F` `VkImage`s for `FlintTSR v4`."""
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(render_w)
+    push_scratch[1] = UInt32(render_h)
+    push_scratch[2] = UInt32(vel_base_word)
+    vk.dispatch_aaa(
+        cur_slot, pipe_pack, pipe_layout, desc_set, push_scratch, (render_w + 7) // 8, (render_h + 7) // 8
+    )
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+
+
+def record_fxaa_spatial_fallback_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_fxaa: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    output_w: Int,
+    output_h: Int,
+    edge_threshold: Float32,
+    subpix_blend: Float32,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+):
+    """Records `aaa_fxaa_spatial_fallback_shader` when `tsr_history_weight <= 0.01`."""
+    var q_fx = next_q
+    if use_prof and q_fx + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_fx, PIPELINE_TOP)
+        next_q += 2
+        prof_pairs.append((String("FxaaSpatialFallback"), q_fx))
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(output_w)
+    push_scratch[1] = UInt32(output_h)
+    push_scratch[2] = bitcast[DType.uint32](edge_threshold)
+    push_scratch[3] = bitcast[DType.uint32](subpix_blend)
+    vk.dispatch_aaa(
+        cur_slot, pipe_fxaa, pipe_layout, desc_set, push_scratch, (output_w + 7) // 8, (output_h + 7) // 8
+    )
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+    if use_prof and q_fx + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_fx + 1, PIPELINE_BOTTOM)
+
+
 def record_bokeh_dof_pass(
     mut vk: VulkanGpu,
     cur_slot: Int,

@@ -24,7 +24,7 @@ from std.memory import bitcast
 from flint.assets.bc_compress import downsample_argb_2x
 from flint.assets.hdr_image import HdrImage
 from flint.assets.meshlet import AAA_VERTEX_WORDS, AaaGeometryPool, CookedMeshEntry, GeomMeshSpan
-from flint.assets.model import NativeMesh, NativeModel
+from flint.assets.model import NativeMesh, NativeModel, NativeTexture
 from flint.render.texture_bake import TextureBake
 from flint.core.detsort import stable_order
 from flint.core.math import Mat4, Vec3
@@ -1377,6 +1377,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             return self.surface.initialize_headless(self.width, self.height, display_mode, present_mode)
         var ok = self.surface.initialize(window, self.gpu_slot[0].vk, self.width, self.height, present_mode, display_mode)
         self.gpu_slot[0].display_mode = self.surface.display_mode
+        self.gpu_slot[0].sync_hdr_calibration(self.surface)
         return ok
 
     def _alloc_cpu_material_slot(mut self, var mat: MaterialAsset) -> Int:
@@ -1451,6 +1452,14 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         return self.gpu_slot[0].upload_bc7_texture(
             pixels_argb, w, h, srgb=srgb, generate_mips=generate_mips, max_slot=AAA_MAX_BINDLESS
         )
+
+    def upload_gpu_mip_chain(mut self, tex: NativeTexture, srgb: Bool = True) -> Int:
+        """Uploads a pre-compressed KTX2/BCn GPU mip chain (`NativeTexture.has_gpu_mips()`) directly to Vulkan."""
+        if not tex.has_gpu_mips() or not self.uses_vulkan():
+            return -1
+        if not self.gpu_slot[0]._has_bindless_capacity(1, AAA_MAX_BINDLESS):
+            return -1
+        return self.gpu_slot[0].upload_gpu_mip_chain(tex, srgb=srgb, max_slot=AAA_MAX_BINDLESS)
 
     def upload_bc5_normal_texture(
         mut self,
@@ -2680,7 +2689,11 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         var cap_dim = max(16, max_tex_dim)
         if m.texture >= 0 and m.texture < n_tex:
             ref tx = model.textures[m.texture]
-            if tx.width > 0 and tx.height > 0 and len(tx.pixels) >= tx.width * tx.height:
+            if tx.has_gpu_mips() and not self.texture_bake.enabled:
+                var alb_slot = self.upload_gpu_mip_chain(tx, srgb=True)
+                if alb_slot >= 0:
+                    ma.set_albedo_slot(alb_slot)
+            elif tx.width > 0 and tx.height > 0 and len(tx.pixels) >= tx.width * tx.height:
                 var cur_px = tx.pixels.copy()
                 var cw = tx.width
                 var ch = tx.height
@@ -2694,7 +2707,11 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                     ma.set_albedo_slot(alb_slot)
         if m.normal_orm_texture >= 0 and m.normal_orm_texture < n_tex:
             ref ntx = model.textures[m.normal_orm_texture]
-            if ntx.width > 0 and ntx.height > 0 and len(ntx.pixels) >= ntx.width * ntx.height:
+            if ntx.has_gpu_mips() and not self.texture_bake.enabled:
+                var nrm_slot = self.upload_gpu_mip_chain(ntx, srgb=False)
+                if nrm_slot >= 0:
+                    ma.set_normal_slot(nrm_slot)
+            elif ntx.width > 0 and ntx.height > 0 and len(ntx.pixels) >= ntx.width * ntx.height:
                 var cur_np = ntx.pixels.copy()
                 var nw = ntx.width
                 var nh = ntx.height
@@ -2718,7 +2735,11 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                     ma.set_normal_slot(nrm_slot)
         if m.orm_texture >= 0 and m.orm_texture < n_tex:
             ref otx = model.textures[m.orm_texture]
-            if otx.width > 0 and otx.height > 0 and len(otx.pixels) >= otx.width * otx.height:
+            if otx.has_gpu_mips() and not self.texture_bake.enabled:
+                var orm_slot = self.upload_gpu_mip_chain(otx, srgb=False)
+                if orm_slot >= 0:
+                    ma.set_orm_slot(orm_slot)
+            elif otx.width > 0 and otx.height > 0 and len(otx.pixels) >= otx.width * otx.height:
                 var cur_op = otx.pixels.copy()
                 var ow = otx.width
                 var oh = otx.height
@@ -2818,7 +2839,11 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                     ma.set_orm_slot(orm_slot)
         if m.emissive_texture >= 0 and m.emissive_texture < n_tex:
             ref etx = model.textures[m.emissive_texture]
-            if etx.width > 0 and etx.height > 0 and len(etx.pixels) >= etx.width * etx.height:
+            if etx.has_gpu_mips() and not self.texture_bake.enabled:
+                var emi_slot = self.upload_gpu_mip_chain(etx, srgb=True)
+                if emi_slot >= 0:
+                    ma.set_emissive_slot(emi_slot)
+            elif etx.width > 0 and etx.height > 0 and len(etx.pixels) >= etx.width * etx.height:
                 var cur_ep = etx.pixels.copy()
                 var ew = etx.width
                 var eh = etx.height
@@ -3688,6 +3713,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.width = self.gpu_slot[0].output_w
         self.height = self.gpu_slot[0].output_h
         self.gpu_slot[0].display_mode = self.surface.display_mode
+        self.gpu_slot[0].sync_hdr_calibration(self.surface)
         self.gpu_slot[0].swapchain_out_of_date = False
         return ok_sc and ok_ren
 
@@ -3711,6 +3737,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         ):
             _ = self.resize(self.width, self.height)
 
+        self.gpu_slot[0].sync_hdr_calibration(self.surface)
         ref gpu = self.gpu_slot[0]
         if world.terrain_clipmap.active:
             var td = world.terrain_clipmap.desc.copy()
