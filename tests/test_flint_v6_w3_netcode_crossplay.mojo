@@ -25,14 +25,17 @@ from flint.assets.replay_stream import CameraPathKnot
 from flint.camera.physical import PhysicalCameraModel
 from flint.camera.plugin import (
     CameraBrainResource,
+    CameraOpticsPacket,
     CameraPlugin,
     VirtualCameraComponent,
 )
-from flint.camera.rig import CAM_MODE_RAIL_DOLLY
+from flint.camera.rig import CAM_MODE_ORBIT_FOLLOW, CAM_MODE_RAIL_DOLLY, CameraRig
+from flint.camera.spline_sequencer import DroneKeyframe, DroneSplinePath
 from flint.camera.vcam import (
     CAM_BLEND_EASE_IN,
     CAM_BLEND_LINEAR,
     CameraBrain,
+    VCAM_DRONE_SPLINE,
     VCAM_FIXED,
     VCAM_RAIL_DOLLY,
     VirtualCamera,
@@ -52,6 +55,8 @@ from flint.gameplay.inventory_save import (
     InventoryComponent,
     ItemDef,
     SavedWorldEntity,
+    WorldSaveSnapshot,
+    register_gameplay_codecs,
 )
 from flint.gameplay.plugin import (
     GameplayCatalogResource,
@@ -60,12 +65,15 @@ from flint.gameplay.plugin import (
 )
 from flint.input.input_map import INPUT_DEV_XBOX, InputContext, InputMap
 from flint.platform.input import InputState, PAD_A
+from flint.platform.os import read_bytes, remove_file
 from flint.narrative.kit import (
     DialogueGraph as NarDialogueGraph,
+    ItemDatabase,
     NarrativePlugin,
     NarrativeResource,
     QuestDef as NarQuestDef,
     compile_dialogue_to_gameplay,
+    narrative_item_id_hash,
     sync_narrative_to_quest_log,
     sync_quest_log_to_narrative,
 )
@@ -94,6 +102,7 @@ from flint.net.coop_oplog import (
 from flint.net.crypto import AeadKey, constant_time_eq, sha512, zeroize_bytes
 from flint.net.hub import NetHub
 from flint.net.plugin import (
+    NET_MODE_SERVER,
     NET_MODE_VIRTUAL,
     NetConfigResource,
     NetPlugin,
@@ -130,6 +139,8 @@ from flint.net.relay import (
     STUN_BINDING_REQUEST,
     STUN_BINDING_RESPONSE,
     StunMessage,
+    UDP_DEMUX_DTLS,
+    classify_udp_datagram,
 )
 from flint.net.rep_graph import (
     REP_TIER_ACTIVE,
@@ -143,6 +154,8 @@ from flint.net.rollback import (
     ClockPacer,
     EcsRollbackArena,
     EcsRollbackEntitySlot,
+    PhysicsRollbackAdapter,
+    PhysicsRollbackInput,
     ResyncSnapshot,
     RollbackInput,
     RollbackSession,
@@ -155,15 +168,21 @@ from flint.net.spectator_fanout import (
     decode_cinema_wire_frame,
 )
 from flint.net.virtual_sim import VirtualEndpoint, VirtualNetSim
+from flint.net.voip import (
+    VoipJitterBuffer,
+    encode_voice_frame_opus,
+)
 from flint.net.ws_transport import (
     DataChannelFrame,
     SCTP_PPID_WEBRTC_BINARY,
+    SctpPacket,
     TLS_CONTENT_APPLICATION_DATA,
     Tls13Session,
     WS_OP_BINARY,
     WebBridgeGateway,
     WebRtcTransportSession,
     WsTransport,
+    extract_x509_ed25519_pubkey,
     tls13_build_client_hello,
     tls13_build_server_hello,
     tls13_process_server_hello,
@@ -186,6 +205,7 @@ from flint.procedural.floorplan import generate_floorplan_for_footprint
 from flint.procedural.grammar_wfc import ScopeBox, eval_cga_building_facades
 from flint.procedural.layout_solver import LayoutConstraint, LayoutEntityProxy
 from flint.procedural.world_recipe import WorldRecipeGraph
+from flint.scene.scene import ComponentRegistry
 from flint.scene.sequencer import (
     SEQ_INTERP_STEP,
     SEQ_TRACK_CAMERA_CUT,
@@ -196,12 +216,26 @@ from flint.scene.sequencer import (
     SequenceTrack,
 )
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, TransformPlugin
+from flint.text.line_break import break_allowed
 from flint.text.rich_text import resolve_rich_button_prompt
 from flint.text.shaper import UseClusterGlyph, reorder_indic_sea_clusters
 from flint.text.ttf import FEAT_PREF, FEAT_RPHF
 from flint.ui.button_glyphs import (
     ACTION_JUMP,
+    BUTTON_A,
+    BUTTON_B,
+    BUTTON_DPAD_UP,
+    BUTTON_LB,
+    BUTTON_X,
+    BUTTON_Y,
+    CTRL_SYM_NONE,
+    CTRL_SYM_SONY_CROSS,
+    CTRL_SYM_XBOX_A,
+    PAD_LAYOUT_SONY,
     PAD_LAYOUT_SWITCH,
+    PAD_LAYOUT_XBOX,
+    controller_symbol_id,
+    pad_badge_label,
     resolve_button_glyph_from_input_map,
 )
 from flint.ui.context import UiContext
@@ -789,7 +823,8 @@ def test_pillar4_gameplay_narrative_saves_and_sequencer_camera() raises:
     assert_true(ql1[unsafe_offset=0].has_flag("accepted_call"))
     assert_equal(ql1[unsafe_offset=0].get_quest_state("slay_goblins"), QUEST_COMPLETED)
     assert_true(ql1[unsafe_offset=0].has_flag("hero_of_pass"))
-    assert_true(nar_opt.value()[unsafe_offset=0].has_flag("hero_of_pass"))
+    # v7 cutover: QuestLogComponent is the sole canonical flag owner (per-tick NarrativeResource sync retired)
+    assert_false(nar_opt.value()[unsafe_offset=0].has_flag("hero_of_pass"))
     var bus = app.resources.get_ptr[GameplayEventBus]().value()
     assert_true(bus[unsafe_offset=0].total_dialogue_steps >= 2)
     assert_true(bus[unsafe_offset=0].total_quests_completed >= 1)
@@ -1286,6 +1321,322 @@ def test_round2_netcode_ui_camera_cad_regressions() raises:
     assert_true(len(fac.floorplan.doors) > 0)
 
 
+# ==============================================================================
+# Round 3 / Flint v7 Cutover Verification (Glyphs, Crypto, VOIP, Save, Rollback, RepGraph, TLS/SCTP, Text, Camera)
+# ==============================================================================
+
+
+def test_round3_v7_netcode_ui_camera_world_cutovers() raises:
+    # 1. Glyph ID decoupling: BUTTON_* (0..17) decoupled from PRIM_CONTROLLER_SYMBOL (0..10)
+    assert_equal(controller_symbol_id(BUTTON_A, PAD_LAYOUT_XBOX), CTRL_SYM_XBOX_A)
+    assert_equal(controller_symbol_id(BUTTON_A, PAD_LAYOUT_SONY), CTRL_SYM_SONY_CROSS)
+    assert_equal(controller_symbol_id(BUTTON_A, PAD_LAYOUT_SWITCH), CTRL_SYM_NONE)
+    assert_equal(controller_symbol_id(BUTTON_DPAD_UP, PAD_LAYOUT_XBOX), CTRL_SYM_NONE)
+    assert_equal(controller_symbol_id(BUTTON_LB, PAD_LAYOUT_SONY), CTRL_SYM_NONE)
+    assert_equal(pad_badge_label(BUTTON_B, PAD_LAYOUT_SWITCH), "A")
+    assert_equal(pad_badge_label(BUTTON_LB, PAD_LAYOUT_SONY), "L1")
+
+    # 2. Noise cookie gate + token replay + handshake slot TTL + NetChannel key zeroization + CoopOpLog commitment
+    var vsim_sec = VirtualNetSim(seed=707, one_way_latency_ms=4.0, jitter_ms=0.0, loss_rate=0.0)
+    var s_hub = NetHub[VirtualEndpoint](vsim_sec.create_ipv4_peer(0), accept=True, max_channels=4)
+    var c_hub = NetHub[VirtualEndpoint](vsim_sec.create_ipv4_peer(1), accept=False, max_channels=4)
+    var cookie_key = AeadKey.from_bytes(_bytes_from_str("flint_v7_cookie_secret_key_32b!!"))
+    var tok_key_bytes = _bytes_from_str("flint_v7_token_secret_key_32by!!")
+    s_hub.enable_cookie_handshake(cookie_key)
+    s_hub.require_connect_tokens(tok_key_bytes, UInt32(0x464C4E54))
+    var srv_priv = x25519_generate_private()
+    var cli_priv = x25519_generate_private()
+    var ed_seed = _bytes_from_str("flint_v7_server_ed25519_seed_32b")
+    var ed_pub = ed25519_public_key(ed_seed)
+    assert_true(s_hub.enable_noise_pfs_handshake(srv_priv, ed_seed, NOISE_PATTERN_XX))
+    var tok = issue_encrypted_connect_token(
+        tok_key_bytes,
+        UInt32(0x464C4E54),
+        UInt64(4242),
+        expire_ms=UInt64(120000),
+    )
+    assert_equal(len(tok), ENCRYPTED_CONNECT_TOKEN_BYTES)
+    assert_true(
+        c_hub.begin_noise_pfs_connect(
+            s_hub.local_endpoint(),
+            cli_priv,
+            client_id=UInt64(4242),
+            expected_server_ed_pub=ed_pub,
+            connect_token=tok,
+            pattern=NOISE_PATTERN_XX,
+        )
+    )
+    for _ in range(20):
+        c_hub.poll(vsim_sec.now_ms())
+        vsim_sec.advance_ms(6.0)
+        s_hub.poll(vsim_sec.now_ms())
+        vsim_sec.advance_ms(6.0)
+    assert_true(c_hub.kx_established)
+    assert_true(s_hub.secure_sessions >= 1)
+    assert_equal(s_hub.peer_client_id(0), UInt64(4242))
+    # Verify NetChannel secret zeroization on drop()
+    s_hub.drop(0)
+    assert_equal(s_hub.chans[0].aead_key.w0, UInt32(0))
+    assert_equal(s_hub.chans[0].aead_key.w7, UInt32(0))
+    assert_equal(s_hub.chans[0].aead_rx_key.w0, UInt32(0))
+    assert_equal(s_hub.chans[0].aead_rx_key.w7, UInt32(0))
+    # CoopOpLog HMAC-SHA256 state commitment
+    var oplog = CoopOpLog(peer_id=1)
+    var op_comm = oplog.state_commitment(_bytes_from_str("flint_v7_oplog_commit_key_32byte"))
+    assert_equal(len(op_comm), 32)
+    assert_true(oplog.verify_state_commitment(_bytes_from_str("flint_v7_oplog_commit_key_32byte"), op_comm))
+    op_comm[0] ^= UInt8(0xFF)
+    assert_false(oplog.verify_state_commitment(_bytes_from_str("flint_v7_oplog_commit_key_32byte"), op_comm))
+
+    # 3. VOIP JitterBuffer target_delay_frames gating
+    var jb = VoipJitterBuffer(target_delay_frames=2)
+    var pcm = List[Int16](length=320, fill=Int16(1200))
+    var f0 = encode_voice_frame_opus(pcm, seq=UInt16(0))
+    var f1 = encode_voice_frame_opus(pcm, seq=UInt16(1))
+    assert_true(len(f0) > 4)
+    jb.push_packet(f0)
+    assert_false(jb.primed)
+    var hold0 = jb.pop_frame()
+    var hold0_peak = 0
+    for hi in range(len(hold0)):
+        var a = abs(Int(hold0[hi]))
+        if a > hold0_peak:
+            hold0_peak = a
+    assert_equal(hold0_peak, 0)  # Held silent until target_delay_frames=2 buffered!
+    jb.push_packet(f1)
+    assert_true(jb.primed)
+    var play0 = jb.pop_frame()
+    var play0_peak = 0
+    for pi in range(len(play0)):
+        var a = abs(Int(play0[pi]))
+        if a > play0_peak:
+            play0_peak = a
+    assert_true(play0_peak > 100)
+
+    # 4. .flitems import -> GameplayCatalogResource, DialogueRunnerComponent codec, & WorldSaveSnapshot binary LZ4
+    var idb = ItemDatabase()
+    assert_true(
+        idb.load_json(
+            '{"items":[{"id":"iron_blade","name":"Iron Blade","max_stack":1,"weight":2.5,"icon_id":7}]}'
+        )
+    )
+    var nar_res = NarrativeResource()
+    nar_res.items = idb^
+    var gcat = GameplayCatalogResource()
+    gcat.import_from_narrative(nar_res)
+    var blade_id = narrative_item_id_hash("iron_blade")
+    var blade_idx = gcat.items.find(blade_id)
+    assert_true(blade_idx >= 0)
+    assert_equal(gcat.items.items[blade_idx].name, "Iron Blade")
+
+    var dlg_comp = DialogueRunnerComponent("elder_intro", start_node=2)
+    dlg_comp.runner.current_node_id = 2
+    dlg_comp.runner.visited_nodes.append(0)
+    dlg_comp.runner.visited_nodes.append(2)
+    var dbw = BlobWriter()
+    dlg_comp.write_bin(dbw)
+    var dbr = BlobReader(dbw.data.copy())
+    var dlg_rt = DialogueRunnerComponent.read_bin(dbr, DialogueRunnerComponent.SCHEMA_VERSION)
+    assert_equal(dlg_rt.graph_id, "elder_intro")
+    assert_equal(dlg_rt.runner.current_node_id, 2)
+    assert_equal(len(dlg_rt.runner.visited_nodes), 2)
+
+    var reg = ComponentRegistry()
+    register_gameplay_codecs(reg)
+    var sw_app = EngineApp(AppConfig(title="V7Save", headless=True, worker_threads=0))
+    sw_app.add_plugin(GameplayPlugin())
+    var pe = sw_app.world.spawn()
+    var ql_s = QuestLogComponent()
+    ql_s.set_flag("cleared_keep")
+    ql_s.clear_flag("old_curse")
+    _ = sw_app.world.insert(pe, ql_s^)
+    _ = sw_app.world.insert(pe, DialogueRunnerComponent("elder_intro", start_node=3))
+    var slot_dir = "/tmp/flint_v7_saves"
+    gcat.saves.disk_store.base_dir = slot_dir
+    assert_true(gcat.saves.save_world_slot("slot_bin", sw_app.world, reg, "v7_world", tick=77))
+    var raw_disk = read_bytes(slot_dir + "/slot_bin.flsav")
+    assert_true(len(raw_disk) >= 4)
+    # Must be raw binary BlobWriter+LZ4 ("FSAV"), NOT hex-encoded ASCII/JSON!
+    assert_equal(raw_disk[0], UInt8(ord("F")))
+    assert_equal(raw_disk[1], UInt8(ord("S")))
+    assert_equal(raw_disk[2], UInt8(ord("A")))
+    assert_equal(raw_disk[3], UInt8(ord("V")))
+    var sw_app2 = EngineApp(AppConfig(title="V7Load", headless=True, worker_threads=0))
+    sw_app2.add_plugin(GameplayPlugin())
+    var wloaded = gcat.saves.load_world_slot("slot_bin", sw_app2.world, reg)
+    assert_equal(wloaded[0].tick, 77)
+    var q_ents = sw_app2.world.query_entities(sw_app2.world.bit_for[QuestLogComponent]())
+    assert_equal(len(q_ents), 1)
+    assert_true(sw_app2.world.get_ptr[QuestLogComponent](q_ents[0]).value()[unsafe_offset=0].has_flag("cleared_keep"))
+    assert_true(sw_app2.world.get_ptr[QuestLogComponent](q_ents[0]).value()[unsafe_offset=0].was_flag_cleared("old_curse"))
+    _ = remove_file(slot_dir + "/slot_bin.flsav")
+    sw_app.shutdown()
+    sw_app2.shutdown()
+
+    # 5. RollbackSession default EcsRollbackArena + ClockPacer + AEAD wire ResyncSnapshot
+    var rb_sim = VirtualNetSim(seed=808, one_way_latency_ms=40.0, jitter_ms=0.0, loss_rate=0.0)
+    var ep0_tr = rb_sim.create_ipv4_peer(0)
+    var ep1_tr = rb_sim.create_ipv4_peer(1)
+    var rb_eps = List[NetEndpoint]()
+    rb_eps.append(ep0_tr.local_endpoint())
+    rb_eps.append(ep1_tr.local_endpoint())
+    var rb_sec = _bytes_from_str("flint_v7_rollback_match_key_32b!")
+    var s0 = RollbackSession[PhysicsRollbackInput](0, rb_eps, input_delay_ticks=1, session_secret=rb_sec)
+    var s1 = RollbackSession[PhysicsRollbackInput](1, rb_eps, input_delay_ticks=1, session_secret=rb_sec)
+    assert_true(s0.use_ecs_arena)
+    var w0 = PhysicsRollbackAdapter.create_arena(2)
+    var w1 = PhysicsRollbackAdapter.create_arena(2)
+    s0.bind_world(w0)
+    s1.bind_world(w1)
+    for f in range(12):
+        var in0 = PhysicsRollbackInput(Float32(3.0 if f >= 2 else 0.0), Float32(0.0), Float32(0.0), Float32(0.0), 0)
+        var in1 = PhysicsRollbackInput(Float32(-2.0 if f >= 3 else 0.0), Float32(0.0), Float32(1.0), Float32(0.0), 0)
+        _ = s0.step_frame(in0, w0, ep0_tr, rb_sim.now_ms())
+        _ = s1.step_frame(in1, w1, ep1_tr, rb_sim.now_ms())
+        rb_sim.advance_ms(16.6667)
+    assert_true(s0.ecs_arena.captures_performed >= 10)
+    assert_true(s0.ecs_arena.restores_performed >= 1 or s1.ecs_arena.restores_performed >= 1)
+    assert_true(s0.clock_pacer.samples > 0)
+    # Trigger wire AEAD ResyncSnapshot from peer 0 -> peer 1
+    s1.desync_detected = True
+    assert_true(s0.send_resync_snapshot(w0, ep0_tr, 1, rb_sim.now_ms()))
+    assert_equal(s0.resync_packets_sent, 1)
+    rb_sim.advance_ms(50.0)
+    s1.poll_network(w1, ep1_tr, rb_sim.now_ms())
+    assert_equal(s1.resync_packets_applied, 1)
+    assert_false(s1.desync_detected)
+
+    # 6. NetPlugin default use_replication_graph=True + SpectatorFanoutChannel live broadcast
+    var def_cfg = NetConfigResource()
+    assert_true(def_cfg.use_replication_graph)
+    var rg_app = EngineApp(AppConfig(title="V7RepSpec", headless=True, worker_threads=0))
+    rg_app.add_plugin(TransformPlugin())
+    rg_app.insert_resource(NetConfigResource(NET_MODE_SERVER))
+    rg_app.add_plugin(NetPlugin())
+    var re = rg_app.world.spawn()
+    _ = rg_app.world.insert(re, LocalTransform(Vec3(12.0, 1.0, -5.0)))
+    _ = rg_app.world.insert(re, GlobalTransform())
+    _ = rg_app.world.insert(re, NetworkIdentityComponent(net_id=1, owner_peer_id=1, is_local=False, authority=0, prefab_id=UInt32(99)))
+    _ = rg_app.world.insert(re, ReplicationComponent())
+    ref rg_res = rg_app.resources.get_ptr_mut[ReplicationGraphResource]().value()[unsafe_offset=0]
+    _ = rg_res.spectator_fanout.add_spectator(1001, NetEndpoint())
+    rg_app.step_one_frame(Float32(1.0 / 30.0))
+    assert_true(rg_res.spectator_frames_published >= 1)
+    assert_equal(len(rg_res.graph.dirty_ids), 0)  # dirty changelist cleared after tick!
+    rg_app.shutdown()
+
+    # 7. TLS 1.3 X.509 Ed25519 Certificate + EncryptedExtensions + DTLS/SCTP CRC32c/INIT/FORWARD-TSN + Relay DTLS demux
+    var tls_c = Tls13Session(is_server=False)
+    var tls_s = Tls13Session(is_server=True)
+    assert_true(tls_s.set_server_identity(ed_seed, "game.flint.local"))
+    var ch = tls13_build_client_hello(tls_c, "game.flint.local")
+    var sh = tls13_build_server_hello(tls_s, ch)
+    assert_true(sh[0])
+    assert_true(tls13_process_server_hello(tls_c, sh[1]))
+    assert_true(tls_c.encrypted_extensions_received)
+    assert_true(tls_c.cert_verified)
+    var cert_pub = extract_x509_ed25519_pubkey(tls_c.peer_cert_der)
+    assert_true(cert_pub[0])
+    assert_true(constant_time_eq(cert_pub[1], ed_pub))
+
+    var rtc_s = WebRtcTransportSession(is_server=True)
+    var rtc_c = WebRtcTransportSession(is_server=False)
+    var rch = tls13_build_client_hello(rtc_c.dtls, "rtc.flint.local")
+    var rsh = tls13_build_server_hello(rtc_s.dtls, rch)
+    assert_true(rsh[0] and tls13_process_server_hello(rtc_c.dtls, rsh[1]))
+    var init_dtls = rtc_c.seal_sctp_init(is_ack=False)
+    assert_true(init_dtls[0])
+    assert_equal(classify_udp_datagram(init_dtls[1][0]), UDP_DEMUX_DTLS)
+    _ = rtc_s.open_data_channel_frame(init_dtls[1])
+    assert_true(rtc_s.sctp_associated)
+    var fwd_tsn = rtc_c.seal_sctp_forward_tsn(UInt32(10))
+    assert_true(fwd_tsn[0])
+    _ = rtc_s.open_data_channel_frame(fwd_tsn[1])
+    assert_equal(rtc_s.cumulative_tsn_ack, UInt32(10))
+    # Verify SCTP CRC32c rejects corrupted packet
+    var sctp_raw = SctpPacket(5000, 5000, UInt32(0x1234), UInt8(0x03), SctpPacket.build_sack_chunk(UInt32(5))).encode()
+    assert_true(SctpPacket.decode(sctp_raw)[0])
+    sctp_raw[len(sctp_raw) - 1] ^= UInt8(0x01)
+    assert_false(SctpPacket.decode(sctp_raw)[0])
+    # RelayServer RFC 7983 DTLS UDP demux path
+    var dsim = VirtualNetSim(seed=909, one_way_latency_ms=2.0, jitter_ms=0.0, loss_rate=0.0)
+    var r_sock = dsim.create_ipv4_peer(0)
+    var p_sock = dsim.create_ipv4_peer(1)
+    var r_srv = RelayServer(r_sock.local_endpoint())
+    assert_true(p_sock.send_raw(r_sock.local_endpoint(), Int(init_dtls[1].unsafe_ptr()), len(init_dtls[1])))
+    dsim.advance_ms(5.0)
+    r_srv.poll(r_sock, dsim.now_ms())
+    assert_equal(r_srv.dtls_packets_demuxed, 1)
+    var pop_d = r_srv.pop_dtls_datagram()
+    assert_true(pop_d[0])
+    assert_equal(len(pop_d[2]), len(init_dtls[1]))
+
+    # 8. Text CJK Kinsoku line-breaking
+    assert_true(break_allowed(0x65E5, 0x672C))   # CJK ideograph -> CJK ideograph allowed
+    assert_false(break_allowed(0x65E5, 0x3002))  # Forbidden before '。'
+    assert_false(break_allowed(0x65E5, 0x3001))  # Forbidden before '、'
+    assert_false(break_allowed(0x300C, 0x65E5))  # Forbidden after '「'
+
+    # 9. Multi-slot CameraBrain.blend_stack + DroneSplinePath + CameraRig dead-zone + CameraOpticsPacket
+    var pw = PhysicsWorld()
+    var brain = CameraBrain()
+    var vc_a = VirtualCamera.fixed(Vec3(0.0, 2.0, 0.0), priority=1, look_at_target=False)
+    vc_a.set_physical_lens(PhysicalCameraModel(focal_length_mm=24.0, fstop=2.0))
+    var vc_b = VirtualCamera.fixed(Vec3(10.0, 2.0, 0.0), priority=2, look_at_target=False)
+    vc_b.blend_in_time = Float32(1.0)
+    vc_b.set_physical_lens(PhysicalCameraModel(focal_length_mm=50.0, fstop=4.0))
+    var vc_c = VirtualCamera.fixed(Vec3(10.0, 12.0, 0.0), priority=3, look_at_target=False)
+    vc_c.blend_in_time = Float32(1.0)
+    vc_c.set_physical_lens(PhysicalCameraModel(focal_length_mm=85.0, fstop=5.6))
+    var id_a = brain.add_vcam(vc_a^)
+    var id_b = brain.add_vcam(vc_b^)
+    var id_c = brain.add_vcam(vc_c^)
+    brain.set_enabled(id_b, False)
+    brain.set_enabled(id_c, False)
+    brain.update(pw, Float32(0.016))
+    assert_equal(brain.active_id, id_a)
+    brain.set_enabled(id_b, True)
+    brain.update(pw, Float32(0.25))
+    assert_equal(brain.active_blend_count(), 1)
+    # Interrupt mid-blend A->B with C: multi-slot stack holds BOTH transitions!
+    brain.set_enabled(id_c, True)
+    brain.update(pw, Float32(0.25))
+    assert_equal(brain.active_blend_count(), 2)
+    assert_true(brain.lens.focal_length_mm > Float32(24.0) and brain.lens.focal_length_mm < Float32(85.0))
+    # DroneSplinePath on VirtualCamera + CameraRig dead-zone
+    var dp = DroneSplinePath("v7_test")
+    dp.keyframes.append(DroneKeyframe(0.0, Vec3(0.0, 5.0, 0.0), Vec3(0.0, 5.0, 20.0), 0.0, 50.0))
+    dp.keyframes.append(DroneKeyframe(2.0, Vec3(10.0, 8.0, 20.0), Vec3(10.0, 5.0, 40.0), 12.0, 62.0))
+    var vc_d = VirtualCamera(VCAM_DRONE_SPLINE, priority=5)
+    vc_d.set_drone_spline(dp)
+    vc_d.solve(pw, Float32(1.0))
+    assert_true(vc_d.pos.z > Float32(5.0))
+    var dz_rig = CameraRig(CAM_MODE_ORBIT_FOLLOW)
+    dz_rig.dead_zone_radius = Float32(2.0)
+    dz_rig.update(pw, Vec3(0.0, 0.0, 0.0), Float32(0.016))
+    var p_init = dz_rig.pivot_spring.value
+    dz_rig.update(pw, Vec3(0.5, 0.0, 0.0), Float32(0.1))  # Inside 2m dead-zone!
+    assert_true((dz_rig.pivot_spring.value - p_init).length() < Float32(0.05))
+    # CameraPlugin populates CameraBrainResource.optics from VirtualCameraComponent
+    var cam_app = EngineApp(AppConfig(title="V7Optics", headless=True, worker_threads=0))
+    cam_app.add_plugin(TransformPlugin())
+    cam_app.add_plugin(CameraPlugin())
+    var ce = cam_app.world.spawn()
+    _ = cam_app.world.insert(ce, LocalTransform(Vec3(0.0, 3.0, -5.0)))
+    _ = cam_app.world.insert(ce, GlobalTransform())
+    var vcc = VirtualCameraComponent(VCAM_FIXED, priority=10)
+    vcc.use_physical_lens = True
+    vcc.focal_length_mm = Float32(85.0)
+    vcc.aperture_fstop = Float32(1.8)
+    _ = cam_app.world.insert(ce, vcc)
+    cam_app.step_one_frame(Float32(1.0 / 60.0))
+    ref cbr = cam_app.resources.get_ptr[CameraBrainResource]().value()[unsafe_offset=0]
+    assert_true(cbr.optics.use_physical_lens)
+    assert_true(abs(cbr.optics.focal_length_mm - Float32(85.0)) < Float32(0.1))
+    assert_true(cbr.optics.hyperfocal_m > Float32(10.0))
+    cam_app.shutdown()
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -1299,4 +1650,6 @@ def main() raises:
     print("[PASS] Pillar 4: Unified Narrative/Gameplay ECS ticking + Multi-Entity World Saves + Sequencer->CameraBrain live cuts")
     test_round2_netcode_ui_camera_cad_regressions()
     print("[PASS] Round 2 Regressions: RepGraph rot/wrap/NetPlugin, Noise PFS/spoof, Rollback ECS, STUN/NAT, LZ4 save/flags, Optics, UI/Switch/Indic, BRep f64, DXF, WorldRecipe, Floorplan +Z")
-    print("=== ALL FLINT v6 WAVE 3 NETCODE/CROSSPLAY/GAMEPLAY/CAMERA + ROUND 2 TESTS PASSED ===")
+    test_round3_v7_netcode_ui_camera_world_cutovers()
+    print("[PASS] Round 3 v7 Cutovers: Glyphs, Noise Cookie/Replay/Zeroize, VOIP Jitter, .flitems/WorldSave LZ4, Rollback Arena/Resync, RepGraph Default/Spectator, TLS X.509/DTLS-SCTP, CJK Break, Multi-Slot Optical Camera")
+    print("=== ALL FLINT v6 WAVE 3 + v7 ROUND 3 NETCODE/CROSSPLAY/GAMEPLAY/CAMERA TESTS PASSED ===")

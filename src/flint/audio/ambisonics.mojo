@@ -692,6 +692,16 @@ struct HoaRotator(Copyable, Movable):
             foa_r.r12, foa_r.r10, foa_r.r11,
         )
 
+    @staticmethod
+    def from_basis(fwd: Vec3, right: Vec3, up: Vec3) -> Self:
+        """Builds an exact 3rd-order Wigner-D rotator from listener `(fwd, right, up)` basis vectors."""
+        var foa_r = FoaRotator.from_basis(fwd, right, up)
+        return Self.from_ambisonic_3x3(
+            foa_r.r22, foa_r.r20, foa_r.r21,
+            foa_r.r02, foa_r.r00, foa_r.r01,
+            foa_r.r12, foa_r.r10, foa_r.r11,
+        )
+
     def rotate_bus_frames(self, mut bus: HoaBus, frames: Int):
         var n = min(bus.frames, max(0, frames))
         var tmp = Array[Float32, HOA_CHANNELS](fill=Float32(0.0))
@@ -910,6 +920,8 @@ struct HrirBinauralDecoder(Copyable, Movable):
     var sh_hist_head: Int
     var mono_hist: List[Float32]     # [ir_len]
     var mono_hist_head: Int
+    var scratch_hl: List[Float32]    # [ir_len] preallocated RT scratch
+    var scratch_hr: List[Float32]    # [ir_len] preallocated RT scratch
 
     def __init__(out self, sample_rate: Float32 = 48000.0):
         var sr = max(Float32(8000.0), _fin_f32(sample_rate, 48000.0))
@@ -928,6 +940,8 @@ struct HrirBinauralDecoder(Copyable, Movable):
         self.sh_hist_head = 0
         self.mono_hist = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
         self.mono_hist_head = 0
+        self.scratch_hl = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
+        self.scratch_hr = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
 
         # Populate built-in KEMAR/SOFA spherical HRIR bank
         var tmp_l = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))

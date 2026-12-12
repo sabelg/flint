@@ -18,6 +18,7 @@ from std.math import isfinite, max
 from std.memory import bitcast
 from flint.core.math import Quat, Vec3
 from flint.core.serial import fourcc
+from flint.net.crypto import constant_time_eq, hmac_sha256
 
 comptime EDLT_V2_FOURCC: UInt32 = fourcc("EDLT")
 comptime EDLT_V2_VERSION: UInt8 = 2
@@ -926,3 +927,25 @@ struct CoopOpLog(Movable):
         for eb in range(len(self.env_patch_blob)):
             h = (h ^ UInt64(self.env_patch_blob[eb])) * UInt64(1099511628211)
         return h
+
+    def state_commitment(self, key: List[UInt8]) -> List[UInt8]:
+        """Cryptographic 32-byte HMAC-SHA256 state commitment over canonical `state_hash()`,
+        entity count, applied op count, and HLC timestamp to detect tampered co-op state."""
+        var sh = self.state_hash()
+        var msg = List[UInt8](capacity=32)
+        var vals = [
+            sh,
+            UInt64(len(self.entities)),
+            UInt64(self.applied_count),
+            self.clock.ms,
+        ]
+        for vi in range(4):
+            var v = vals[vi]
+            for s in range(8):
+                msg.append(UInt8((v >> UInt64(s * 8)) & UInt64(0xFF)))
+        return hmac_sha256(key, msg)
+
+    def verify_state_commitment(self, key: List[UInt8], expected_mac: List[UInt8]) -> Bool:
+        """Constant-time verification of a peer's HMAC-SHA256 `state_commitment`."""
+        var got = self.state_commitment(key)
+        return constant_time_eq(got, expected_mac)

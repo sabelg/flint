@@ -21,6 +21,7 @@ Pure-Mojo 1.2 + MAX GPU procedural geometry & terrain simulation engine with zer
 
 from std.collections import Dict, List
 from std.math import abs, cos, floor, isfinite, max, min, sin, sqrt
+from std.memory import stack_allocation
 from std.utils import StaticTuple
 from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
@@ -29,6 +30,13 @@ from flint.assets.model import NativeMesh
 from flint.core.math import Vec3
 from flint.ml.gpu import FP, _dptr
 from flint.ml.vk_interop import SharedGpuBuffer
+from flint.procedural.isosurface import (
+    BRICK,
+    SparseSdfGrid,
+    voxelize_mesh_to_sparse_sdf,
+    voxelize_subd_to_sparse_sdf,
+)
+from flint.procedural.subd import SubdCage
 from flint.procedural.sdf import (
     SDF_BEND,
     SDF_BOX,
@@ -462,6 +470,127 @@ def _sdf_brush_sculpt_gpu_kernel(
         idx += _SDF_GPU_BLK
 
 
+@always_inline
+def _trilin_normal(
+    c000: Float32, c100: Float32, c010: Float32, c110: Float32,
+    c001: Float32, c101: Float32, c011: Float32, c111: Float32,
+    u: Float32, v: Float32, w: Float32,
+) -> Tuple[Float32, Float32, Float32]:
+    """Evaluates normalized trilinear SDF gradient at local cell coordinates `(u,v,w)`."""
+    var om_u = Float32(1.0) - u
+    var om_v = Float32(1.0) - v
+    var om_w = Float32(1.0) - w
+    var gx = (
+        (c100 - c000) * om_v * om_w
+        + (c110 - c010) * v * om_w
+        + (c101 - c001) * om_v * w
+        + (c111 - c011) * v * w
+    )
+    var gy = (
+        (c010 - c000) * om_u * om_w
+        + (c110 - c100) * u * om_w
+        + (c011 - c001) * om_u * w
+        + (c111 - c101) * u * w
+    )
+    var gz = (
+        (c001 - c000) * om_u * om_v
+        + (c101 - c100) * u * om_v
+        + (c011 - c010) * om_u * v
+        + (c111 - c110) * u * v
+    )
+    var gl = sqrt(max(Float32(1.0e-10), gx * gx + gy * gy + gz * gz))
+    return (gx / gl, gy / gl, gz / gl)
+
+
+@always_inline
+def _jacobi_rot_3x3(
+    mut a00: Float32, mut a01: Float32, mut a02: Float32,
+    mut a11: Float32, mut a12: Float32, mut a22: Float32,
+    mut v00: Float32, mut v01: Float32, mut v02: Float32,
+    mut v10: Float32, mut v11: Float32, mut v12: Float32,
+    mut v20: Float32, mut v21: Float32, mut v22: Float32,
+    p: Int, q: Int,
+):
+    """Single 2x2 Givens rotation zeroing off-diagonal `(p, q)` of symmetric 3x3 matrix `A`."""
+    var app = a00 if p == 0 else (a11 if p == 1 else a22)
+    var aqq = a00 if q == 0 else (a11 if q == 1 else a22)
+    var apq = a01 if (p == 0 and q == 1) else (a02 if (p == 0 and q == 2) else a12)
+    if abs(apq) < Float32(1.0e-7):
+        return
+    var tau = (aqq - app) / (Float32(2.0) * apq)
+    var t = (Float32(1.0) / (tau + sqrt(Float32(1.0) + tau * tau))) if tau >= Float32(0.0) else (
+        Float32(-1.0) / (-tau + sqrt(Float32(1.0) + tau * tau))
+    )
+    var c = Float32(1.0) / sqrt(Float32(1.0) + t * t)
+    var s = t * c
+    var n_app = c * c * app - Float32(2.0) * s * c * apq + s * s * aqq
+    var n_aqq = s * s * app + Float32(2.0) * s * c * apq + c * c * aqq
+    if p == 0 and q == 1:
+        var r02 = c * a02 - s * a12
+        var r12 = s * a02 + c * a12
+        a00 = n_app; a11 = n_aqq; a01 = Float32(0.0); a02 = r02; a12 = r12
+        var tv00 = c * v00 - s * v01; var tv01 = s * v00 + c * v01
+        var tv10 = c * v10 - s * v11; var tv11 = s * v10 + c * v11
+        var tv20 = c * v20 - s * v21; var tv21 = s * v20 + c * v21
+        v00 = tv00; v01 = tv01; v10 = tv10; v11 = tv11; v20 = tv20; v21 = tv21
+    elif p == 0 and q == 2:
+        var r01 = c * a01 - s * a12
+        var r12 = s * a01 + c * a12
+        a00 = n_app; a22 = n_aqq; a02 = Float32(0.0); a01 = r01; a12 = r12
+        var tv00 = c * v00 - s * v02; var tv02 = s * v00 + c * v02
+        var tv10 = c * v10 - s * v12; var tv12 = s * v10 + c * v12
+        var tv20 = c * v20 - s * v22; var tv22 = s * v20 + c * v22
+        v00 = tv00; v02 = tv02; v10 = tv10; v12 = tv12; v20 = tv20; v22 = tv22
+    else:
+        var r01 = c * a01 - s * a02
+        var r02 = s * a01 + c * a02
+        a11 = n_app; a22 = n_aqq; a12 = Float32(0.0); a01 = r01; a02 = r02
+        var tv01 = c * v01 - s * v02; var tv02 = s * v01 + c * v02
+        var tv11 = c * v11 - s * v12; var tv12 = s * v11 + c * v12
+        var tv21 = c * v21 - s * v22; var tv22 = s * v21 + c * v22
+        v01 = tv01; v02 = tv02; v11 = tv11; v12 = tv12; v21 = tv21; v22 = tv22
+
+
+@always_inline
+def _solve_qef_jacobi_3x3(
+    ata00: Float32, ata01: Float32, ata02: Float32,
+    ata11: Float32, ata12: Float32, ata22: Float32,
+    atb0: Float32, atb1: Float32, atb2: Float32,
+    mx: Float32, my: Float32, mz: Float32,
+) -> Tuple[Float32, Float32, Float32]:
+    """Solves regularized 3x3 symmetric QEF via 5-sweep Jacobi eigendecomposition + truncated pseudoinverse."""
+    var reg: Float32 = 0.03
+    var a00 = ata00 + reg; var a01 = ata01; var a02 = ata02
+    var a11 = ata11 + reg; var a12 = ata12; var a22 = ata22 + reg
+    # Solve around mass point m: A * dx = atb - ATA * m
+    var r0 = atb0 - (ata00 * mx + ata01 * my + ata02 * mz)
+    var r1 = atb1 - (ata01 * mx + ata11 * my + ata12 * mz)
+    var r2 = atb2 - (ata02 * mx + ata12 * my + ata22 * mz)
+    var v00: Float32 = 1.0; var v01: Float32 = 0.0; var v02: Float32 = 0.0
+    var v10: Float32 = 0.0; var v11: Float32 = 1.0; var v12: Float32 = 0.0
+    var v20: Float32 = 0.0; var v21: Float32 = 0.0; var v22: Float32 = 1.0
+    for _ in range(5):
+        _jacobi_rot_3x3(a00, a01, a02, a11, a12, a22, v00, v01, v02, v10, v11, v12, v20, v21, v22, 0, 1)
+        _jacobi_rot_3x3(a00, a01, a02, a11, a12, a22, v00, v01, v02, v10, v11, v12, v20, v21, v22, 0, 2)
+        _jacobi_rot_3x3(a00, a01, a02, a11, a12, a22, v00, v01, v02, v10, v11, v12, v20, v21, v22, 1, 2)
+    # V^T * r
+    var y0 = v00 * r0 + v10 * r1 + v20 * r2
+    var y1 = v01 * r0 + v11 * r1 + v21 * r2
+    var y2 = v02 * r0 + v12 * r1 + v22 * r2
+    var eps: Float32 = 0.02
+    var z0 = (y0 / a00) if a00 > eps else Float32(0.0)
+    var z1 = (y1 / a11) if a11 > eps else Float32(0.0)
+    var z2 = (y2 / a22) if a22 > eps else Float32(0.0)
+    var dx = v00 * z0 + v01 * z1 + v02 * z2
+    var dy = v10 * z0 + v11 * z1 + v12 * z2
+    var dz = v20 * z0 + v21 * z1 + v22 * z2
+    return (
+        _clamp(mx + dx, Float32(0.02), Float32(0.98)),
+        _clamp(my + dy, Float32(0.02), Float32(0.98)),
+        _clamp(mz + dz, Float32(0.02), Float32(0.98)),
+    )
+
+
 def _sdf_dc_cells_gpu_kernel(
     brick_origins: FP,   # [num_bricks * 3]
     brick_samples: FP,   # [num_bricks * 729]
@@ -472,8 +601,9 @@ def _sdf_dc_cells_gpu_kernel(
 ):
     """Parallel GPU Dual Contouring cell vertex solver (`grid=num_bricks, block=128`).
 
-    Each thread solves regularized QEF vertex placement & surface normal for active sign-change
-    cells inside an `8x8x8` brick and writes directly into zero-copy `SharedGpuBuffer` VRAM.
+    Each thread accumulates Hermite edge-crossing planes `(p_i, n_i)` across all 12 cube edges,
+    solves the regularized 3x3 symmetric QEF via 5-sweep Jacobi eigendecomposition to preserve
+    sharp edges/corners, and writes directly into zero-copy `SharedGpuBuffer` VRAM.
     """
     var b = Int(block_idx.x)
     if b >= Int(num_bricks):
@@ -505,99 +635,58 @@ def _sdf_dc_cells_gpu_kernel(
         var max_c = max(max(max(c000, c100), max(c010, c110)), max(max(c001, c101), max(c011, c111)))
 
         if min_c < Float32(0.0) and max_c >= Float32(0.0):
-            # Compute edge-crossing mass point + regularized 3x3 QEF Newton refinement
-            var px_sum: Float32 = 0.0
-            var py_sum: Float32 = 0.0
-            var pz_sum: Float32 = 0.0
+            var px_sum: Float32 = 0.0; var py_sum: Float32 = 0.0; var pz_sum: Float32 = 0.0
             var n_cross: Float32 = 0.0
+            var a00: Float32 = 0.0; var a01: Float32 = 0.0; var a02: Float32 = 0.0
+            var a11: Float32 = 0.0; var a12: Float32 = 0.0; var a22: Float32 = 0.0
+            var b0: Float32 = 0.0; var b1: Float32 = 0.0; var b2: Float32 = 0.0
 
-            # 12 cube edges (4 along X, 4 along Y, 4 along Z)
-            # X edges
-            if (c000 < Float32(0.0)) != (c100 < Float32(0.0)):
-                px_sum += c000 / (c000 - c100)
-                n_cross += Float32(1.0)
-            if (c010 < Float32(0.0)) != (c110 < Float32(0.0)):
-                px_sum += c010 / (c010 - c110)
-                py_sum += Float32(1.0)
-                n_cross += Float32(1.0)
-            if (c001 < Float32(0.0)) != (c101 < Float32(0.0)):
-                px_sum += c001 / (c001 - c101)
-                pz_sum += Float32(1.0)
-                n_cross += Float32(1.0)
-            if (c011 < Float32(0.0)) != (c111 < Float32(0.0)):
-                px_sum += c011 / (c011 - c111)
-                py_sum += Float32(1.0)
-                pz_sum += Float32(1.0)
-                n_cross += Float32(1.0)
-            # Y edges
-            if (c000 < Float32(0.0)) != (c010 < Float32(0.0)):
-                py_sum += c000 / (c000 - c010)
-                n_cross += Float32(1.0)
-            if (c100 < Float32(0.0)) != (c110 < Float32(0.0)):
-                px_sum += Float32(1.0)
-                py_sum += c100 / (c100 - c110)
-                n_cross += Float32(1.0)
-            if (c001 < Float32(0.0)) != (c011 < Float32(0.0)):
-                py_sum += c001 / (c001 - c011)
-                pz_sum += Float32(1.0)
-                n_cross += Float32(1.0)
-            if (c101 < Float32(0.0)) != (c111 < Float32(0.0)):
-                px_sum += Float32(1.0)
-                py_sum += c101 / (c101 - c111)
-                pz_sum += Float32(1.0)
-                n_cross += Float32(1.0)
-            # Z edges
-            if (c000 < Float32(0.0)) != (c001 < Float32(0.0)):
-                pz_sum += c000 / (c000 - c001)
-                n_cross += Float32(1.0)
-            if (c100 < Float32(0.0)) != (c101 < Float32(0.0)):
-                px_sum += Float32(1.0)
-                pz_sum += c100 / (c100 - c101)
-                n_cross += Float32(1.0)
-            if (c010 < Float32(0.0)) != (c011 < Float32(0.0)):
-                py_sum += Float32(1.0)
-                pz_sum += c010 / (c010 - c011)
-                n_cross += Float32(1.0)
-            if (c110 < Float32(0.0)) != (c111 < Float32(0.0)):
-                px_sum += Float32(1.0)
-                py_sum += Float32(1.0)
-                pz_sum += c110 / (c110 - c111)
-                n_cross += Float32(1.0)
+            @always_inline
+            def _acc_edge(fa: Float32, fb: Float32, ax: Float32, ay: Float32, az: Float32, dx: Float32, dy: Float32, dz: Float32):
+                if (fa < Float32(0.0)) != (fb < Float32(0.0)):
+                    var t = _clamp(fa / (fa - fb), Float32(0.0), Float32(1.0))
+                    var ex = ax + dx * t; var ey = ay + dy * t; var ez = az + dz * t
+                    px_sum += ex; py_sum += ey; pz_sum += ez
+                    n_cross += Float32(1.0)
+                    var en = _trilin_normal(c000, c100, c010, c110, c001, c101, c011, c111, ex, ey, ez)
+                    var enx = en[0]; var eny = en[1]; var enz = en[2]
+                    var d = enx * ex + eny * ey + enz * ez
+                    a00 += enx * enx; a01 += enx * eny; a02 += enx * enz
+                    a11 += eny * eny; a12 += eny * enz; a22 += enz * enz
+                    b0 += enx * d; b1 += eny * d; b2 += enz * d
+
+            # 4 X-edges
+            _acc_edge(c000, c100, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            _acc_edge(c010, c110, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0)
+            _acc_edge(c001, c101, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+            _acc_edge(c011, c111, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0)
+            # 4 Y-edges
+            _acc_edge(c000, c010, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+            _acc_edge(c100, c110, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+            _acc_edge(c001, c011, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0)
+            _acc_edge(c101, c111, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0)
+            # 4 Z-edges
+            _acc_edge(c000, c001, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+            _acc_edge(c100, c101, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+            _acc_edge(c010, c011, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+            _acc_edge(c110, c111, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 
             var inv_c = Float32(1.0) / max(Float32(1.0), n_cross)
-            var lx = _clamp(px_sum * inv_c, Float32(0.05), Float32(0.95))
-            var ly = _clamp(py_sum * inv_c, Float32(0.05), Float32(0.95))
-            var lz = _clamp(pz_sum * inv_c, Float32(0.05), Float32(0.95))
+            var mx = _clamp(px_sum * inv_c, Float32(0.05), Float32(0.95))
+            var my = _clamp(py_sum * inv_c, Float32(0.05), Float32(0.95))
+            var mz = _clamp(pz_sum * inv_c, Float32(0.05), Float32(0.95))
 
-            # Trilinear gradient normal & 1-step QEF surface projection onto SDF=0 isosurface
-            var gx = ((c100 - c000) + (c110 - c010) + (c101 - c001) + (c111 - c011)) * Float32(0.25)
-            var gy = ((c010 - c000) + (c110 - c100) + (c011 - c001) + (c111 - c101)) * Float32(0.25)
-            var gz = ((c001 - c000) + (c101 - c100) + (c011 - c010) + (c111 - c110)) * Float32(0.25)
-            var gl = sqrt(max(Float32(1.0e-8), gx * gx + gy * gy + gz * gz))
-            var nx = gx / gl
-            var ny = gy / gl
-            var nz = gz / gl
-
-            # Trilinear SDF value at mass point for sharp-crease QEF snap
-            var d00 = c000 + (c100 - c000) * lx
-            var d10 = c010 + (c110 - c010) * lx
-            var d01 = c001 + (c101 - c001) * lx
-            var d11 = c011 + (c111 - c011) * lx
-            var d0 = d00 + (d10 - d00) * ly
-            var d1 = d01 + (d11 - d01) * ly
-            var d_mid = d0 + (d1 - d0) * lz
-            var snap = _clamp(d_mid / max(gl, Float32(0.1)), Float32(-0.35), Float32(0.35))
-            lx = _clamp(lx - nx * snap, Float32(0.02), Float32(0.98))
-            ly = _clamp(ly - ny * snap, Float32(0.02), Float32(0.98))
-            lz = _clamp(lz - nz * snap, Float32(0.02), Float32(0.98))
+            var qef_p = _solve_qef_jacobi_3x3(a00, a01, a02, a11, a12, a22, b0, b1, b2, mx, my, mz)
+            var lx = qef_p[0]; var ly = qef_p[1]; var lz = qef_p[2]
+            var nrm = _trilin_normal(c000, c100, c010, c110, c001, c101, c011, c111, lx, ly, lz)
 
             var vb = (cbase + cell) * SDF_GPU_VERT_FLOATS
             out_verts.unsafe_offset(vb + 0).unsafe_store(ox + (Float32(cx) + lx) * voxel_size)
             out_verts.unsafe_offset(vb + 1).unsafe_store(oy + (Float32(cy) + ly) * voxel_size)
             out_verts.unsafe_offset(vb + 2).unsafe_store(oz + (Float32(cz) + lz) * voxel_size)
-            out_verts.unsafe_offset(vb + 3).unsafe_store(nx)
-            out_verts.unsafe_offset(vb + 4).unsafe_store(ny)
-            out_verts.unsafe_offset(vb + 5).unsafe_store(nz)
+            out_verts.unsafe_offset(vb + 3).unsafe_store(nrm[0])
+            out_verts.unsafe_offset(vb + 4).unsafe_store(nrm[1])
+            out_verts.unsafe_offset(vb + 5).unsafe_store(nrm[2])
             out_active.unsafe_offset(cbase + cell).unsafe_store(Float32(1.0))
         else:
             out_active.unsafe_offset(cbase + cell).unsafe_store(Float32(0.0))
@@ -1277,48 +1366,298 @@ def _sdf_dirty_brush_gpu_kernel(
         idx += _SDF_GPU_BLK
 
 
-def _sdf_emit_brick_quads_gpu_kernel(
+@always_inline
+def _lookup_dc_cell_slot(
+    b: Int,
+    lx: Int,
+    ly: Int,
+    lz: Int,
+    brick_neighbors: Pointer[Int32, MutAnyOrigin],
+) -> Int32:
+    """Resolves a Dual Contouring cell vertex index across brick seams via 7-way neighbor table:
+    slot 0=(-1,0,0), 1=(0,-1,0), 2=(0,0,-1), 3=(-1,-1,0), 4=(-1,0,-1), 5=(0,-1,-1), 6=(-1,-1,-1)."""
+    var nx = lx; var ny = ly; var nz = lz
+    var nb = b
+    var ox = 1 if lx < 0 else 0
+    var oy = 1 if ly < 0 else 0
+    var oz = 1 if lz < 0 else 0
+    var mask = ox | (oy << 1) | (oz << 2)
+    if mask != 0:
+        var nslot = 0
+        if mask == 1:
+            nslot = 0
+        elif mask == 2:
+            nslot = 1
+        elif mask == 4:
+            nslot = 2
+        elif mask == 3:
+            nslot = 3
+        elif mask == 5:
+            nslot = 4
+        elif mask == 6:
+            nslot = 5
+        else:
+            nslot = 6
+        nb = Int(brick_neighbors.unsafe_offset(b * 7 + nslot).unsafe_load())
+        if nb < 0:
+            return Int32(-1)
+        if ox != 0:
+            nx = SDF_BRICK_DIM - 1
+        if oy != 0:
+            ny = SDF_BRICK_DIM - 1
+        if oz != 0:
+            nz = SDF_BRICK_DIM - 1
+    return Int32(nb * SDF_BRICK_CELLS + (nz * SDF_BRICK_DIM + ny) * SDF_BRICK_DIM + nx)
+
+
+@always_inline
+def _dc_quad_valid(
+    c0: Int32, c1: Int32, c2: Int32, c3: Int32, cell_active: FP
+) -> Bool:
+    if c0 < 0 or c1 < 0 or c2 < 0 or c3 < 0:
+        return False
+    return (
+        cell_active.unsafe_offset(Int(c0)).unsafe_load() > Float32(0.5)
+        and cell_active.unsafe_offset(Int(c1)).unsafe_load() > Float32(0.5)
+        and cell_active.unsafe_offset(Int(c2)).unsafe_load() > Float32(0.5)
+        and cell_active.unsafe_offset(Int(c3)).unsafe_load() > Float32(0.5)
+    )
+
+
+def _sdf_count_brick_tris_gpu_kernel(
     brick_samples: FP,
     cell_active: FP,
-    quad_indices_out: Pointer[Int32, MutAnyOrigin],
-    quad_counts_out: Pointer[Int32, MutAnyOrigin],
+    brick_neighbors: Pointer[Int32, MutAnyOrigin],
+    cell_tri_counts: Pointer[Int32, MutAnyOrigin],
+    brick_tri_counts: Pointer[Int32, MutAnyOrigin],
     num_bricks: Int32,
 ):
-    """GPU-resident per-brick quad index emitter writing directly to VRAM with zero CPU readback."""
+    """128-thread parallel X/Y/Z edge-crossing + neighbor-brick triangle counter (`grid=num_bricks, block=128`)."""
     var b = Int(block_idx.x)
     if b >= Int(num_bricks):
         return
-    if Int(thread_idx.x) != 0:
-        return
+    var tid = Int(thread_idx.x)
     var s_base = b * SDF_BRICK_SAMPLES
     var c_base = b * SDF_BRICK_CELLS
-    var q_cap = SDF_BRICK_CELLS * 3
-    var q_base = b * q_cap * 4
-    var q_cnt = 0
-    for lz in range(1, SDF_BRICK_DIM):
-        for ly in range(1, SDF_BRICK_DIM):
-            for lx in range(1, SDF_BRICK_DIM):
-                var d0 = brick_samples.unsafe_offset(s_base + (lz * 9 + ly) * 9 + lx).unsafe_load()
-                var dx = brick_samples.unsafe_offset(s_base + (lz * 9 + ly) * 9 + (lx + 1)).unsafe_load()
-                if (d0 < Float32(0.0)) != (dx < Float32(0.0)):
-                    var c0 = c_base + (lz * 8 + ly) * 8 + lx
-                    var c1 = c_base + (lz * 8 + (ly - 1)) * 8 + lx
-                    var c2 = c_base + ((lz - 1) * 8 + (ly - 1)) * 8 + lx
-                    var c3 = c_base + ((lz - 1) * 8 + ly) * 8 + lx
-                    if (
-                        cell_active.unsafe_offset(c0).unsafe_load() > Float32(0.5)
-                        and cell_active.unsafe_offset(c1).unsafe_load() > Float32(0.5)
-                        and cell_active.unsafe_offset(c2).unsafe_load() > Float32(0.5)
-                        and cell_active.unsafe_offset(c3).unsafe_load() > Float32(0.5)
-                        and q_cnt < q_cap
-                    ):
-                        var o = q_base + q_cnt * 4
-                        quad_indices_out.unsafe_offset(o).unsafe_store(Int32(c0))
-                        quad_indices_out.unsafe_offset(o + 1).unsafe_store(Int32(c1))
-                        quad_indices_out.unsafe_offset(o + 2).unsafe_store(Int32(c2))
-                        quad_indices_out.unsafe_offset(o + 3).unsafe_store(Int32(c3))
-                        q_cnt += 1
-    quad_counts_out.unsafe_offset(b).unsafe_store(Int32(q_cnt))
+    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.SHARED]()
+
+    var local_tris = Int32(0)
+    var cell = tid
+    while cell < SDF_BRICK_CELLS:
+        var lx = cell % SDF_BRICK_DIM
+        var ly = (cell // SDF_BRICK_DIM) % SDF_BRICK_DIM
+        var lz = cell // (SDF_BRICK_DIM * SDF_BRICK_DIM)
+        var d0 = brick_samples.unsafe_offset(s_base + (lz * 9 + ly) * 9 + lx).unsafe_load()
+        var cnt = Int32(0)
+
+        # X-edge: (lx, ly, lz) -> (lx+1, ly, lz)
+        var dx = brick_samples.unsafe_offset(s_base + (lz * 9 + ly) * 9 + (lx + 1)).unsafe_load()
+        if (d0 < Float32(0.0)) != (dx < Float32(0.0)):
+            var c0 = _lookup_dc_cell_slot(b, lx, ly, lz, brick_neighbors)
+            var c1 = _lookup_dc_cell_slot(b, lx, ly - 1, lz, brick_neighbors)
+            var c2 = _lookup_dc_cell_slot(b, lx, ly - 1, lz - 1, brick_neighbors)
+            var c3 = _lookup_dc_cell_slot(b, lx, ly, lz - 1, brick_neighbors)
+            if _dc_quad_valid(c0, c1, c2, c3, cell_active):
+                cnt += Int32(2)
+
+        # Y-edge: (lx, ly, lz) -> (lx, ly+1, lz)
+        var dy = brick_samples.unsafe_offset(s_base + (lz * 9 + (ly + 1)) * 9 + lx).unsafe_load()
+        if (d0 < Float32(0.0)) != (dy < Float32(0.0)):
+            var c0 = _lookup_dc_cell_slot(b, lx, ly, lz, brick_neighbors)
+            var c1 = _lookup_dc_cell_slot(b, lx, ly, lz - 1, brick_neighbors)
+            var c2 = _lookup_dc_cell_slot(b, lx - 1, ly, lz - 1, brick_neighbors)
+            var c3 = _lookup_dc_cell_slot(b, lx - 1, ly, lz, brick_neighbors)
+            if _dc_quad_valid(c0, c1, c2, c3, cell_active):
+                cnt += Int32(2)
+
+        # Z-edge: (lx, ly, lz) -> (lx, ly, lz+1)
+        var dz = brick_samples.unsafe_offset(s_base + ((lz + 1) * 9 + ly) * 9 + lx).unsafe_load()
+        if (d0 < Float32(0.0)) != (dz < Float32(0.0)):
+            var c0 = _lookup_dc_cell_slot(b, lx, ly, lz, brick_neighbors)
+            var c1 = _lookup_dc_cell_slot(b, lx - 1, ly, lz, brick_neighbors)
+            var c2 = _lookup_dc_cell_slot(b, lx - 1, ly - 1, lz, brick_neighbors)
+            var c3 = _lookup_dc_cell_slot(b, lx, ly - 1, lz, brick_neighbors)
+            if _dc_quad_valid(c0, c1, c2, c3, cell_active):
+                cnt += Int32(2)
+
+        cell_tri_counts.unsafe_offset(c_base + cell).unsafe_store(cnt)
+        local_tris += cnt
+        cell += _SDF_GPU_BLK
+
+    sh.unsafe_offset(tid).unsafe_store(local_tris)
+    barrier()
+    var stride = _SDF_GPU_BLK // 2
+    while stride > 0:
+        if tid < stride:
+            sh.unsafe_offset(tid).unsafe_store(
+                sh.unsafe_offset(tid).unsafe_load() + sh.unsafe_offset(tid + stride).unsafe_load()
+            )
+        barrier()
+        stride //= 2
+    if tid == 0:
+        brick_tri_counts.unsafe_offset(b).unsafe_store(sh.unsafe_offset(0).unsafe_load())
+
+
+def _sdf_prefix_sum_bricks_gpu_kernel(
+    brick_tri_counts: Pointer[Int32, MutAnyOrigin],
+    brick_tri_offsets: Pointer[Int32, MutAnyOrigin],
+    total_tris_out: Pointer[Int32, MutAnyOrigin],
+    num_bricks: Int32,
+):
+    """GPU exclusive prefix sum across brick triangle counts (`grid=1, block=128`)."""
+    var tid = Int(thread_idx.x)
+    var nb = Int(num_bricks)
+    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.SHARED]()
+    var running = Int32(0)
+    var base = 0
+    while base < nb:
+        var idx = base + tid
+        var val = brick_tri_counts.unsafe_offset(idx).unsafe_load() if idx < nb else Int32(0)
+        sh.unsafe_offset(tid).unsafe_store(val)
+        barrier()
+        # Hillis-Steele inclusive scan across 128 lanes
+        var step = 1
+        while step < _SDF_GPU_BLK:
+            var prev = sh.unsafe_offset(tid - step).unsafe_load() if tid >= step else Int32(0)
+            barrier()
+            sh.unsafe_offset(tid).unsafe_store(sh.unsafe_offset(tid).unsafe_load() + prev)
+            barrier()
+            step *= 2
+        if idx < nb:
+            var excl = running + (sh.unsafe_offset(tid - 1).unsafe_load() if tid > 0 else Int32(0))
+            brick_tri_offsets.unsafe_offset(idx).unsafe_store(excl)
+        running += sh.unsafe_offset(_SDF_GPU_BLK - 1).unsafe_load()
+        barrier()
+        base += _SDF_GPU_BLK
+    if tid == 0:
+        total_tris_out.unsafe_offset(0).unsafe_store(running)
+
+
+def _sdf_compact_brick_tris_gpu_kernel(
+    brick_samples: FP,
+    cell_active: FP,
+    brick_neighbors: Pointer[Int32, MutAnyOrigin],
+    brick_tri_offsets: Pointer[Int32, MutAnyOrigin],
+    cell_tri_counts: Pointer[Int32, MutAnyOrigin],
+    tri_indices_out: Pointer[UInt32, MutAnyOrigin],
+    max_tris: Int32,
+    num_bricks: Int32,
+):
+    """128-thread parallel X/Y/Z edge-crossing + shared-memory prefix-sum triangle compactor
+    writing tightly packed `uint32` triangle indices directly into VRAM / `SharedGpuBuffer`."""
+    var b = Int(block_idx.x)
+    if b >= Int(num_bricks):
+        return
+    var tid = Int(thread_idx.x)
+    var s_base = b * SDF_BRICK_SAMPLES
+    var c_base = b * SDF_BRICK_CELLS
+    var sh = stack_allocation[SDF_BRICK_CELLS, Int32, address_space=AddressSpace.SHARED]()
+
+    # Load all 512 cell triangle counts into shared memory (4 cells per thread)
+    var c = tid
+    while c < SDF_BRICK_CELLS:
+        sh.unsafe_offset(c).unsafe_store(cell_tri_counts.unsafe_offset(c_base + c).unsafe_load())
+        c += _SDF_GPU_BLK
+    barrier()
+
+    # Parallel Hillis-Steele inclusive prefix sum over 512 cells in shared memory
+    var sh_tmp = stack_allocation[SDF_BRICK_CELLS, Int32, address_space=AddressSpace.SHARED]()
+    var step = 1
+    while step < SDF_BRICK_CELLS:
+        c = tid
+        while c < SDF_BRICK_CELLS:
+            var v = sh.unsafe_offset(c).unsafe_load()
+            if c >= step:
+                v += sh.unsafe_offset(c - step).unsafe_load()
+            sh_tmp.unsafe_offset(c).unsafe_store(v)
+            c += _SDF_GPU_BLK
+        barrier()
+        c = tid
+        while c < SDF_BRICK_CELLS:
+            sh.unsafe_offset(c).unsafe_store(sh_tmp.unsafe_offset(c).unsafe_load())
+            c += _SDF_GPU_BLK
+        barrier()
+        step *= 2
+
+    var brick_off = Int(brick_tri_offsets.unsafe_offset(b).unsafe_load())
+    var limit_tris = Int(max_tris)
+
+    @always_inline
+    def _emit_quad_tris(mut tri_cursor: Int, flip: Bool, c0: Int32, c1: Int32, c2: Int32, c3: Int32):
+        if tri_cursor + 2 <= limit_tris:
+            var o = tri_cursor * 3
+            if not flip:
+                tri_indices_out.unsafe_offset(o + 0).unsafe_store(UInt32(c0))
+                tri_indices_out.unsafe_offset(o + 1).unsafe_store(UInt32(c1))
+                tri_indices_out.unsafe_offset(o + 2).unsafe_store(UInt32(c2))
+                tri_indices_out.unsafe_offset(o + 3).unsafe_store(UInt32(c0))
+                tri_indices_out.unsafe_offset(o + 4).unsafe_store(UInt32(c2))
+                tri_indices_out.unsafe_offset(o + 5).unsafe_store(UInt32(c3))
+            else:
+                tri_indices_out.unsafe_offset(o + 0).unsafe_store(UInt32(c0))
+                tri_indices_out.unsafe_offset(o + 1).unsafe_store(UInt32(c2))
+                tri_indices_out.unsafe_offset(o + 2).unsafe_store(UInt32(c1))
+                tri_indices_out.unsafe_offset(o + 3).unsafe_store(UInt32(c0))
+                tri_indices_out.unsafe_offset(o + 4).unsafe_store(UInt32(c3))
+                tri_indices_out.unsafe_offset(o + 5).unsafe_store(UInt32(c2))
+        tri_cursor += 2
+
+    c = tid
+    while c < SDF_BRICK_CELLS:
+        var my_cnt = Int(cell_tri_counts.unsafe_offset(c_base + c).unsafe_load())
+        if my_cnt > 0:
+            var excl_cell = Int(sh.unsafe_offset(c - 1).unsafe_load()) if c > 0 else 0
+            var tri_cursor = brick_off + excl_cell
+            var lx = c % SDF_BRICK_DIM
+            var ly = (c // SDF_BRICK_DIM) % SDF_BRICK_DIM
+            var lz = c // (SDF_BRICK_DIM * SDF_BRICK_DIM)
+            var d0 = brick_samples.unsafe_offset(s_base + (lz * 9 + ly) * 9 + lx).unsafe_load()
+
+            var dx = brick_samples.unsafe_offset(s_base + (lz * 9 + ly) * 9 + (lx + 1)).unsafe_load()
+            if (d0 < Float32(0.0)) != (dx < Float32(0.0)):
+                var c0 = _lookup_dc_cell_slot(b, lx, ly, lz, brick_neighbors)
+                var c1 = _lookup_dc_cell_slot(b, lx, ly - 1, lz, brick_neighbors)
+                var c2 = _lookup_dc_cell_slot(b, lx, ly - 1, lz - 1, brick_neighbors)
+                var c3 = _lookup_dc_cell_slot(b, lx, ly, lz - 1, brick_neighbors)
+                if _dc_quad_valid(c0, c1, c2, c3, cell_active):
+                    _emit_quad_tris(tri_cursor, d0 >= Float32(0.0), c0, c1, c2, c3)
+
+            var dy = brick_samples.unsafe_offset(s_base + (lz * 9 + (ly + 1)) * 9 + lx).unsafe_load()
+            if (d0 < Float32(0.0)) != (dy < Float32(0.0)):
+                var c0 = _lookup_dc_cell_slot(b, lx, ly, lz, brick_neighbors)
+                var c1 = _lookup_dc_cell_slot(b, lx, ly, lz - 1, brick_neighbors)
+                var c2 = _lookup_dc_cell_slot(b, lx - 1, ly, lz - 1, brick_neighbors)
+                var c3 = _lookup_dc_cell_slot(b, lx - 1, ly, lz, brick_neighbors)
+                if _dc_quad_valid(c0, c1, c2, c3, cell_active):
+                    _emit_quad_tris(tri_cursor, d0 >= Float32(0.0), c0, c1, c2, c3)
+
+            var dz = brick_samples.unsafe_offset(s_base + ((lz + 1) * 9 + ly) * 9 + lx).unsafe_load()
+            if (d0 < Float32(0.0)) != (dz < Float32(0.0)):
+                var c0 = _lookup_dc_cell_slot(b, lx, ly, lz, brick_neighbors)
+                var c1 = _lookup_dc_cell_slot(b, lx - 1, ly, lz, brick_neighbors)
+                var c2 = _lookup_dc_cell_slot(b, lx - 1, ly - 1, lz, brick_neighbors)
+                var c3 = _lookup_dc_cell_slot(b, lx, ly - 1, lz, brick_neighbors)
+                if _dc_quad_valid(c0, c1, c2, c3, cell_active):
+                    _emit_quad_tris(tri_cursor, d0 >= Float32(0.0), c0, c1, c2, c3)
+        c += _SDF_GPU_BLK
+
+
+def _sdf_init_new_bricks_gpu_kernel(
+    brick_samples: FP,
+    start_brick: Int32,
+    new_count: Int32,
+    bg_val: Float32,
+):
+    """Initializes dynamically allocated sparse bricks in device VRAM to background distance."""
+    var rel = Int(block_idx.x)
+    if rel >= Int(new_count):
+        return
+    var b = Int(start_brick) + rel
+    var base = b * SDF_BRICK_SAMPLES
+    var idx = Int(thread_idx.x)
+    while idx < SDF_BRICK_SAMPLES:
+        brick_samples.unsafe_offset(base + idx).unsafe_store(bg_val)
+        idx += _SDF_GPU_BLK
 
 
 struct SdfZeroReadbackDescriptor(Copyable, ImplicitlyCopyable, Movable):
@@ -1330,6 +1669,8 @@ struct SdfZeroReadbackDescriptor(Copyable, ImplicitlyCopyable, Movable):
     var allocated_bricks: Int
     var dirty_bricks_updated: Int
     var max_vertex_slots: Int
+    var triangle_count: Int
+    var used_shared_gpu_buffer: Bool
     var zero_readback_ready: Bool
     var host_readbacks_performed: Int
 
@@ -1340,28 +1681,86 @@ struct SdfZeroReadbackDescriptor(Copyable, ImplicitlyCopyable, Movable):
         self.allocated_bricks = 0
         self.dirty_bricks_updated = 0
         self.max_vertex_slots = 0
+        self.triangle_count = 0
+        self.used_shared_gpu_buffer = False
         self.zero_readback_ready = False
         self.host_readbacks_performed = 0
 
 
 struct GpuSdfVolume(Movable):
-    """Persistent GPU sparse-brick `8x8x8` SDF volume with dirty-brick cache & zero-readback DC."""
+    """Persistent GPU sparse-brick `8x8x8` SDF volume with dynamic dirty-brick allocation,
+    3x3 Jacobi QEF Dual Contouring, and 128-thread GPU prefix-sum triangle compaction."""
 
     var ctx: DeviceContext
     var voxel_size: Float32
     var bmin: Vec3
     var brick_table: Dict[Int64, Int]
+    var brick_coords_host: List[Int]   # [bx, by, bz] per brick
     var brick_origins_host: List[Float32]
+    var brick_neighbors_host: List[Int32]  # 7 neighbor brick slots per brick
     var brick_count: Int
+    var brick_capacity: Int
     var dirty_bricks: List[Int]
     var d_origins: DeviceBuffer[DType.float32]
+    var d_neighbors: DeviceBuffer[DType.int32]
     var d_samples: DeviceBuffer[DType.float32]
     var d_verts: DeviceBuffer[DType.float32]
     var d_active: DeviceBuffer[DType.float32]
-    var d_quad_indices: DeviceBuffer[DType.int32]
-    var d_quad_counts: DeviceBuffer[DType.int32]
+    var d_cell_tri_counts: DeviceBuffer[DType.int32]
+    var d_brick_tri_counts: DeviceBuffer[DType.int32]
+    var d_brick_tri_offsets: DeviceBuffer[DType.int32]
+    var d_total_tris: DeviceBuffer[DType.int32]
+    var d_tri_indices: DeviceBuffer[DType.uint32]
     var total_strokes: Int
     var total_dirty_updates: Int
+    var dynamic_bricks_allocated: Int
+
+    def _rebuild_neighbors_and_upload(mut self) raises:
+        """Recomputes 7-way negative neighbor brick indices (`-x,-y,-z,-xy,-xz,-yz,-xyz`) and uploads metadata."""
+        self.brick_neighbors_host = List[Int32](length=max(1, self.brick_count) * 7, fill=Int32(-1))
+        for b in range(self.brick_count):
+            var bx = self.brick_coords_host[b * 3 + 0]
+            var by = self.brick_coords_host[b * 3 + 1]
+            var bz = self.brick_coords_host[b * 3 + 2]
+            var offs = [
+                (-1, 0, 0), (0, -1, 0), (0, 0, -1),
+                (-1, -1, 0), (-1, 0, -1), (0, -1, -1), (-1, -1, -1),
+            ]
+            for k in range(7):
+                var key = _pack_brick_coord(bx + offs[k][0], by + offs[k][1], bz + offs[k][2])
+                var n_opt = self.brick_table.get(key)
+                self.brick_neighbors_host[b * 7 + k] = Int32(n_opt.value()) if n_opt else Int32(-1)
+        with self.d_origins.map_to_host() as ho:
+            for i in range(len(self.brick_origins_host)):
+                ho[i] = self.brick_origins_host[i]
+        with self.d_neighbors.map_to_host() as hn:
+            for i in range(self.brick_count * 7):
+                hn[i] = self.brick_neighbors_host[i]
+
+    def _ensure_capacity(mut self, needed_bricks: Int) raises:
+        """Grows persistent GPU VRAM buffers preserving existing `d_samples` when brush strokes allocate new bricks."""
+        if needed_bricks <= self.brick_capacity:
+            return
+        var new_cap = max(needed_bricks, max(8, self.brick_capacity * 2))
+        var old_samples_host = List[Float32](length=self.brick_count * SDF_BRICK_SAMPLES, fill=Float32(0.0))
+        if self.brick_count > 0:
+            with self.d_samples.map_to_host() as hs:
+                for i in range(self.brick_count * SDF_BRICK_SAMPLES):
+                    old_samples_host[i] = hs[i]
+        self.brick_capacity = new_cap
+        self.d_origins = self.ctx.enqueue_create_buffer[DType.float32](new_cap * 3)
+        self.d_neighbors = self.ctx.enqueue_create_buffer[DType.int32](new_cap * 7)
+        self.d_samples = self.ctx.enqueue_create_buffer[DType.float32](new_cap * SDF_BRICK_SAMPLES)
+        self.d_verts = self.ctx.enqueue_create_buffer[DType.float32](new_cap * SDF_BRICK_CELLS * SDF_GPU_VERT_FLOATS)
+        self.d_active = self.ctx.enqueue_create_buffer[DType.float32](new_cap * SDF_BRICK_CELLS)
+        self.d_cell_tri_counts = self.ctx.enqueue_create_buffer[DType.int32](new_cap * SDF_BRICK_CELLS)
+        self.d_brick_tri_counts = self.ctx.enqueue_create_buffer[DType.int32](new_cap)
+        self.d_brick_tri_offsets = self.ctx.enqueue_create_buffer[DType.int32](new_cap)
+        self.d_tri_indices = self.ctx.enqueue_create_buffer[DType.uint32](new_cap * SDF_BRICK_CELLS * 18)
+        if self.brick_count > 0:
+            with self.d_samples.map_to_host() as hs_new:
+                for i in range(self.brick_count * SDF_BRICK_SAMPLES):
+                    hs_new[i] = old_samples_host[i]
 
     def __init__(
         out self,
@@ -1376,10 +1775,13 @@ struct GpuSdfVolume(Movable):
         self.voxel_size = max(Float32(0.01), voxel_size)
         self.bmin = bmin
         self.brick_table = Dict[Int64, Int]()
+        self.brick_coords_host = List[Int]()
         self.brick_origins_host = List[Float32]()
+        self.brick_neighbors_host = List[Int32]()
         self.dirty_bricks = List[Int]()
         self.total_strokes = 0
         self.total_dirty_updates = 0
+        self.dynamic_bricks_allocated = 0
 
         var brick_span = self.voxel_size * Float32(SDF_BRICK_DIM)
         var nx = max(1, Int(floor((bmax.x - bmin.x) / brick_span)) + 1)
@@ -1401,6 +1803,9 @@ struct GpuSdfVolume(Movable):
                     if abs(graph._eval_node_dist(root_idx, cen, 0)) <= band:
                         var slot = len(self.brick_origins_host) // 3
                         self.brick_table[_pack_brick_coord(bx, by, bz)] = slot
+                        self.brick_coords_host.append(bx)
+                        self.brick_coords_host.append(by)
+                        self.brick_coords_host.append(bz)
                         self.brick_origins_host.append(ox)
                         self.brick_origins_host.append(oy)
                         self.brick_origins_host.append(oz)
@@ -1408,26 +1813,32 @@ struct GpuSdfVolume(Movable):
 
         if len(self.brick_origins_host) == 0:
             self.brick_table[_pack_brick_coord(0, 0, 0)] = 0
+            self.brick_coords_host.append(0)
+            self.brick_coords_host.append(0)
+            self.brick_coords_host.append(0)
             self.brick_origins_host.append(bmin.x)
             self.brick_origins_host.append(bmin.y)
             self.brick_origins_host.append(bmin.z)
             self.dirty_bricks.append(0)
 
         self.brick_count = len(self.brick_origins_host) // 3
-        self.d_origins = self.ctx.enqueue_create_buffer[DType.float32](self.brick_count * 3)
-        self.d_samples = self.ctx.enqueue_create_buffer[DType.float32](self.brick_count * SDF_BRICK_SAMPLES)
-        self.d_verts = self.ctx.enqueue_create_buffer[DType.float32](self.brick_count * SDF_BRICK_CELLS * SDF_GPU_VERT_FLOATS)
-        self.d_active = self.ctx.enqueue_create_buffer[DType.float32](self.brick_count * SDF_BRICK_CELLS)
-        self.d_quad_indices = self.ctx.enqueue_create_buffer[DType.int32](self.brick_count * SDF_BRICK_CELLS * 12)
-        self.d_quad_counts = self.ctx.enqueue_create_buffer[DType.int32](self.brick_count)
+        self.brick_capacity = max(self.brick_count + 8, self.brick_count * 2)
+        self.d_origins = self.ctx.enqueue_create_buffer[DType.float32](self.brick_capacity * 3)
+        self.d_neighbors = self.ctx.enqueue_create_buffer[DType.int32](self.brick_capacity * 7)
+        self.d_samples = self.ctx.enqueue_create_buffer[DType.float32](self.brick_capacity * SDF_BRICK_SAMPLES)
+        self.d_verts = self.ctx.enqueue_create_buffer[DType.float32](self.brick_capacity * SDF_BRICK_CELLS * SDF_GPU_VERT_FLOATS)
+        self.d_active = self.ctx.enqueue_create_buffer[DType.float32](self.brick_capacity * SDF_BRICK_CELLS)
+        self.d_cell_tri_counts = self.ctx.enqueue_create_buffer[DType.int32](self.brick_capacity * SDF_BRICK_CELLS)
+        self.d_brick_tri_counts = self.ctx.enqueue_create_buffer[DType.int32](self.brick_capacity)
+        self.d_brick_tri_offsets = self.ctx.enqueue_create_buffer[DType.int32](self.brick_capacity)
+        self.d_total_tris = self.ctx.enqueue_create_buffer[DType.int32](1)
+        self.d_tri_indices = self.ctx.enqueue_create_buffer[DType.uint32](self.brick_capacity * SDF_BRICK_CELLS * 18)
 
         var d_nodes = self.ctx.enqueue_create_buffer[DType.float32](max(1, len(nodes_flat)))
         with d_nodes.map_to_host() as hn:
             for i in range(len(nodes_flat)):
                 hn[i] = nodes_flat[i]
-        with self.d_origins.map_to_host() as ho:
-            for i in range(len(self.brick_origins_host)):
-                ho[i] = self.brick_origins_host[i]
+        self._rebuild_neighbors_and_upload()
 
         self.ctx.enqueue_function[_sdf_eval_bricks_gpu_kernel](
             _dptr(d_nodes),
@@ -1442,6 +1853,73 @@ struct GpuSdfVolume(Movable):
         )
         self.ctx.synchronize()
 
+    @staticmethod
+    def from_sparse_grid(ctx: DeviceContext, grid: SparseSdfGrid) raises -> Self:
+        """Uploads any `SparseSdfGrid` (including voxelized `NativeMesh`/`SubdCage` volumes) directly into `GpuSdfVolume`."""
+        var dummy = SdfGraph()
+        var root = dummy.sphere(Float32(0.01))
+        var sp = max(Float32(0.01), grid.spacing)
+        var vol = Self(ctx, dummy, root, grid.origin, grid.origin + Vec3(sp, sp, sp), sp)
+        var nb = grid.brick_count()
+        if nb <= 0:
+            return vol^
+        vol.brick_table.clear()
+        vol.brick_coords_host.clear()
+        vol.brick_origins_host.clear()
+        vol.dirty_bricks.clear()
+        vol.brick_count = 0
+        vol._ensure_capacity(nb)
+        var brick_span = sp * Float32(SDF_BRICK_DIM)
+        for b in range(nb):
+            var bx = grid.brick_coords[b * 3 + 0]
+            var by = grid.brick_coords[b * 3 + 1]
+            var bz = grid.brick_coords[b * 3 + 2]
+            vol.brick_table[_pack_brick_coord(bx, by, bz)] = b
+            vol.brick_coords_host.append(bx)
+            vol.brick_coords_host.append(by)
+            vol.brick_coords_host.append(bz)
+            vol.brick_origins_host.append(grid.origin.x + Float32(bx) * brick_span)
+            vol.brick_origins_host.append(grid.origin.y + Float32(by) * brick_span)
+            vol.brick_origins_host.append(grid.origin.z + Float32(bz) * brick_span)
+            vol.dirty_bricks.append(b)
+        vol.brick_count = nb
+        vol._rebuild_neighbors_and_upload()
+        with vol.d_samples.map_to_host() as hs:
+            for b in range(nb):
+                var bx = grid.brick_coords[b * 3 + 0] * BRICK
+                var by = grid.brick_coords[b * 3 + 1] * BRICK
+                var bz = grid.brick_coords[b * 3 + 2] * BRICK
+                var sbase = b * SDF_BRICK_SAMPLES
+                for lz in range(SDF_BRICK_CORNERS):
+                    for ly in range(SDF_BRICK_CORNERS):
+                        for lx in range(SDF_BRICK_CORNERS):
+                            hs[sbase + (lz * 9 + ly) * 9 + lx] = grid.value(bx + lx, by + ly, bz + lz)
+        vol.ctx.synchronize()
+        return vol^
+
+    @staticmethod
+    def from_mesh(
+        ctx: DeviceContext,
+        mesh: NativeMesh,
+        voxel_size: Float32 = Float32(0.06),
+        band_voxels: Int = 3,
+    ) raises -> Self:
+        """Voxelizes a `NativeMesh` into a narrow-band `SparseSdfGrid` and uploads it into `GpuSdfVolume`."""
+        var grid = voxelize_mesh_to_sparse_sdf(mesh, voxel_size, band_voxels)
+        return Self.from_sparse_grid(ctx, grid)
+
+    @staticmethod
+    def from_subd_cage(
+        ctx: DeviceContext,
+        cage: SubdCage,
+        subd_levels: Int = 2,
+        voxel_size: Float32 = Float32(0.06),
+        band_voxels: Int = 3,
+    ) raises -> Self:
+        """Subdivides a `SubdCage`, voxelizes to `SparseSdfGrid`, and uploads directly into `GpuSdfVolume`."""
+        var grid = voxelize_subd_to_sparse_sdf(cage, subd_levels, voxel_size, band_voxels)
+        return Self.from_sparse_grid(ctx, grid)
+
     def apply_brush_stroke(
         mut self,
         center: Vec3,
@@ -1449,10 +1927,58 @@ struct GpuSdfVolume(Movable):
         strength: Float32,
         brush_kind: Int = SDF_BRUSH_ADD,
     ) raises -> Int:
-        """Apply a brush stroke strictly to overlapping dirty bricks in persistent GPU VRAM."""
+        """Apply a brush stroke to overlapping bricks in persistent GPU VRAM, dynamically allocating
+        any newly touched sparse bricks on additive strokes so sculpts can grow freely beyond initial bounds."""
         var brick_span = self.voxel_size * Float32(SDF_BRICK_DIM)
-        var dirty = List[Int]()
         var r_pad = radius + self.voxel_size * Float32(2.0)
+
+        # Dynamic dirty-brick allocation for newly touched space (additive strokes)
+        var newly_added = 0
+        var start_new = self.brick_count
+        if brush_kind == SDF_BRUSH_ADD:
+            var bx0 = Int(floor((center.x - r_pad - self.bmin.x) / brick_span))
+            var by0 = Int(floor((center.y - r_pad - self.bmin.y) / brick_span))
+            var bz0 = Int(floor((center.z - r_pad - self.bmin.z) / brick_span))
+            var bx1 = Int(floor((center.x + r_pad - self.bmin.x) / brick_span))
+            var by1 = Int(floor((center.y + r_pad - self.bmin.y) / brick_span))
+            var bz1 = Int(floor((center.z + r_pad - self.bmin.z) / brick_span))
+            var to_add = List[Int]()
+            for bz in range(bz0, bz1 + 1):
+                for by in range(by0, by1 + 1):
+                    for bx in range(bx0, bx1 + 1):
+                        var key = _pack_brick_coord(bx, by, bz)
+                        if not self.brick_table.get(key):
+                            to_add.append(bx)
+                            to_add.append(by)
+                            to_add.append(bz)
+            newly_added = len(to_add) // 3
+            if newly_added > 0:
+                self._ensure_capacity(self.brick_count + newly_added)
+                for i in range(newly_added):
+                    var bx = to_add[i * 3 + 0]
+                    var by = to_add[i * 3 + 1]
+                    var bz = to_add[i * 3 + 2]
+                    var slot = self.brick_count
+                    self.brick_table[_pack_brick_coord(bx, by, bz)] = slot
+                    self.brick_coords_host.append(bx)
+                    self.brick_coords_host.append(by)
+                    self.brick_coords_host.append(bz)
+                    self.brick_origins_host.append(self.bmin.x + Float32(bx) * brick_span)
+                    self.brick_origins_host.append(self.bmin.y + Float32(by) * brick_span)
+                    self.brick_origins_host.append(self.bmin.z + Float32(bz) * brick_span)
+                    self.brick_count += 1
+                self.dynamic_bricks_allocated += newly_added
+                self._rebuild_neighbors_and_upload()
+                self.ctx.enqueue_function[_sdf_init_new_bricks_gpu_kernel](
+                    _dptr(self.d_samples),
+                    Int32(start_new),
+                    Int32(newly_added),
+                    brick_span * Float32(2.0),
+                    grid_dim=newly_added,
+                    block_dim=_SDF_GPU_BLK,
+                )
+
+        var dirty = List[Int]()
         for b in range(self.brick_count):
             var ox = self.brick_origins_host[b * 3]
             var oy = self.brick_origins_host[b * 3 + 1]
@@ -1489,38 +2015,93 @@ struct GpuSdfVolume(Movable):
         )
         return len(dirty)
 
-    def extract_surface_zero_readback(mut self) raises -> SdfZeroReadbackDescriptor:
-        """Run GPU Dual Contouring + GPU quad index emission with ZERO CPU readback."""
+    def extract_surface_zero_readback(
+        mut self,
+        shared_verts_out: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None,
+        shared_indices_out: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None,
+    ) raises -> SdfZeroReadbackDescriptor:
+        """Run 128-thread GPU Jacobi QEF Dual Contouring + X/Y/Z seam-free edge crossing + GPU
+        prefix-sum triangle compaction directly into VRAM or Vulkan-bound `SharedGpuBuffer` with ZERO CPU readback."""
         var desc = SdfZeroReadbackDescriptor()
         var p_active = _dptr(self.d_active)
-        var p_qidx = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_quad_indices.unsafe_ptr()))
-        var p_qcnt = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_quad_counts.unsafe_ptr()))
+        var p_nbrs = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_neighbors.unsafe_ptr()))
+        var p_ctri = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_cell_tri_counts.unsafe_ptr()))
+        var p_btri = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_brick_tri_counts.unsafe_ptr()))
+        var p_boff = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_brick_tri_offsets.unsafe_ptr()))
+        var p_tot = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_total_tris.unsafe_ptr()))
+
+        var v_ptr = _dptr(self.d_verts)
+        var i_ptr = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(self.d_tri_indices.unsafe_ptr()))
+        var max_tris = self.brick_capacity * SDF_BRICK_CELLS * 6
+        var used_sb = False
+
+        if shared_verts_out:
+            ref sbv = shared_verts_out.value()[unsafe_offset=0]
+            if sbv.has_gpu_device_memory() and sbv.num_floats >= self.brick_count * SDF_BRICK_CELLS * SDF_GPU_VERT_FLOATS:
+                v_ptr = sbv.max_device_ptr()
+                used_sb = True
+        if shared_indices_out:
+            ref sbi = shared_indices_out.value()[unsafe_offset=0]
+            if sbi.has_gpu_device_memory() and sbi.num_floats >= 6:
+                i_ptr = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(sbi.max_device_ptr()))
+                max_tris = min(max_tris, sbi.num_floats // 3)
+                used_sb = True
+
         self.ctx.enqueue_function[_sdf_dc_cells_gpu_kernel](
             _dptr(self.d_origins),
             _dptr(self.d_samples),
-            _dptr(self.d_verts),
+            v_ptr,
             p_active,
             Int32(self.brick_count),
             self.voxel_size,
             grid_dim=self.brick_count,
             block_dim=_SDF_GPU_BLK,
         )
-        self.ctx.enqueue_function[_sdf_emit_brick_quads_gpu_kernel](
+        self.ctx.enqueue_function[_sdf_count_brick_tris_gpu_kernel](
             _dptr(self.d_samples),
             p_active,
-            p_qidx,
-            p_qcnt,
+            p_nbrs,
+            p_ctri,
+            p_btri,
             Int32(self.brick_count),
             grid_dim=self.brick_count,
-            block_dim=32,
+            block_dim=_SDF_GPU_BLK,
+        )
+        self.ctx.enqueue_function[_sdf_prefix_sum_bricks_gpu_kernel](
+            p_btri,
+            p_boff,
+            p_tot,
+            Int32(self.brick_count),
+            grid_dim=1,
+            block_dim=_SDF_GPU_BLK,
+        )
+        self.ctx.enqueue_function[_sdf_compact_brick_tris_gpu_kernel](
+            _dptr(self.d_samples),
+            p_active,
+            p_nbrs,
+            p_boff,
+            p_ctri,
+            i_ptr,
+            Int32(max_tris),
+            Int32(self.brick_count),
+            grid_dim=self.brick_count,
+            block_dim=_SDF_GPU_BLK,
         )
         self.ctx.synchronize()
-        desc.vertex_device_ptr = Int(self.d_verts.unsafe_ptr())
-        desc.index_device_ptr = Int(self.d_quad_indices.unsafe_ptr())
+        desc.vertex_device_ptr = Int(v_ptr)
+        desc.index_device_ptr = Int(i_ptr)
         desc.allocated_bricks = self.brick_count
         desc.dirty_bricks_updated = len(self.dirty_bricks)
         desc.max_vertex_slots = self.brick_count * SDF_BRICK_CELLS
+        desc.used_shared_gpu_buffer = used_sb
         desc.zero_readback_ready = desc.vertex_device_ptr != 0 and desc.index_device_ptr != 0
         desc.host_readbacks_performed = 0
         self.dirty_bricks.clear()
         return desc^
+
+    def read_triangle_count(self) raises -> Int:
+        """Optional diagnostic helper reading back the 4-byte compacted GPU triangle count."""
+        var tot = 0
+        with self.d_total_tris.map_to_host() as ht:
+            tot = Int(ht[0])
+        return tot

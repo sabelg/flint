@@ -29,6 +29,15 @@ from flint.gameplay.dialogue_quest import (
     QuestDef as GameplayQuestDef,
     QuestLogComponent,
 )
+from flint.gameplay.inventory_save import (
+    EQUIP_SLOT_ACCESSORY,
+    EQUIP_SLOT_ARMOR,
+    EQUIP_SLOT_NONE,
+    EQUIP_SLOT_OFFHAND,
+    EQUIP_SLOT_WEAPON,
+    ItemCatalog as GameplayItemCatalog,
+    ItemDef as GameplayItemDef,
+)
 
 comptime QUEST_INACTIVE: Int = 0
 comptime QUEST_ACTIVE: Int = 1
@@ -616,6 +625,46 @@ def _narrative_item_id_hash(name: String) -> Int:
         h *= UInt64(1099511628211)
     var id = Int(h & UInt64(0x7FFFFFFF))
     return id if id > 0 else 1
+
+
+def narrative_item_id_hash(name: String) -> Int:
+    """Public alias for deterministic `.flquest`/`.flitems` string-to-Int item ID hashing."""
+    return _narrative_item_id_hash(name)
+
+
+def compile_items_to_gameplay(db: ItemDatabase, mut catalog: GameplayItemCatalog) -> Int:
+    """Compiles all `.flitems` `ItemDef`s from `ItemDatabase` into a live `flint.gameplay.ItemCatalog`
+    using the exact `_narrative_item_id_hash(it.id)` IDs emitted by `compile_quest_to_gameplay`."""
+    var added = 0
+    for i in range(len(db.items)):
+        ref src = db.items[i]
+        if src.id.byte_length() == 0:
+            continue
+        var iid = _narrative_item_id_hash(src.id)
+        var equip_slot = EQUIP_SLOT_NONE
+        if src.has_tag("weapon"):
+            equip_slot = EQUIP_SLOT_WEAPON
+        elif src.has_tag("offhand") or src.has_tag("shield"):
+            equip_slot = EQUIP_SLOT_OFFHAND
+        elif src.has_tag("armor"):
+            equip_slot = EQUIP_SLOT_ARMOR
+        elif src.has_tag("accessory") or src.has_tag("ring"):
+            equip_slot = EQUIP_SLOT_ACCESSORY
+        var disp_name = src.name if src.name.byte_length() > 0 else src.id
+        var weight = Float32(0.5) if src.has_tag("light") else Float32(1.0)
+        catalog.register(
+            GameplayItemDef.make(
+                item_id=iid,
+                name=disp_name,
+                max_stack=max(1, src.max_stack),
+                grid_w=1,
+                grid_h=1,
+                weight=weight,
+                equip_slot=equip_slot,
+            )
+        )
+        added += 1
+    return added
 
 
 def compile_quest_to_gameplay(src: QuestDef) -> GameplayQuestDef:

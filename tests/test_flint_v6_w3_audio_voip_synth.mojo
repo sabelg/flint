@@ -32,6 +32,7 @@ from flint.audio.acoustics import (
     AcousticMaterialTable,
     MAT_CARPET,
     MAT_CONCRETE,
+    MultiBandRoomAcoustics,
     trace_multiband_room_acoustics,
 )
 from flint.audio.ambisonics import (
@@ -57,13 +58,24 @@ from flint.audio.convolution import (
 from flint.audio.design import SoundBank
 from flint.audio.foley import (
     FOLEY_MAT_CERAMIC,
+    FoleyMaterialAsset,
     load_flfoley_file,
 )
 from flint.audio.music_director import MusicDirector, MusicSection
+from flint.audio.opus import (
+    OPUS_MODE_CELT,
+    OPUS_MODE_SILK,
+    OpusDecoder,
+    OpusEncoder,
+    OpusStreamCursor,
+    encode_flopus_container,
+    parse_opus_toc,
+)
 from flint.audio.plugin import (
     AudioListenerComponent,
     AudioPlugin,
     AudioSyncStateResource,
+    BiomeAudioComponent,
 )
 from flint.audio.server import (
     AudioCmd,
@@ -78,6 +90,7 @@ from flint.audio.server import (
 )
 from flint.audio.stream import (
     AudioStreamPool,
+    STREAM_FMT_OPUS,
     STREAM_FMT_VORBIS,
     probe_stream_source,
     stream_ring_channel_sample,
@@ -98,6 +111,7 @@ from flint.ml.diff_audio import (
     fit_modal_audio_cpu,
     synthesize_modal_ddsp_waveform,
 )
+from flint.net.crypto import AeadKey
 from flint.net.hub import NetHub
 from flint.net.plugin import (
     NET_MODE_VIRTUAL,
@@ -118,11 +132,44 @@ from flint.net.voip import (
     VoipChannelPacket,
     VoipJitterBuffer,
     VoipPeerAoi,
+    decode_voice_frame_opus,
     encode_voice_frame,
+    encode_voice_frame_opus,
     filter_voip_aoi_recipients,
     voice_frame_rms,
 )
 from flint.physics.bvh import Bvh8MeshCollider
+from flint.procedural.botany import BotanySpeciesProfile
+from flint.procedural.brep import brep_box, brep_to_mesh
+from flint.procedural.foliage import (
+    EcologyBatchRenderer,
+    SpeciesAssetCache,
+    build_species_foliage_tree,
+)
+from flint.procedural.forest_succession import (
+    ForestSuccessionResult,
+    PlantInstance,
+    ROLE_CLIMAX,
+    ROLE_PIONEER,
+)
+from flint.procedural.isosurface import (
+    voxelize_mesh_to_sparse_sdf,
+    voxelize_subd_to_sparse_sdf,
+)
+from flint.procedural.model_assembly import ModelPartCache, evaluate_assembly_cached
+from flint.procedural.part_mating import (
+    ParamSocket,
+    solve_se3_socket_alignment,
+)
+from flint.procedural.subd import SubdCage
+from flint.procedural.terrain_graph import (
+    PagedTerrainAtlas,
+    PagedTerrainStreamer,
+    SPLINE_KIND_ROAD,
+    SplineNetworkGraph,
+    TerrainSpline,
+)
+from flint.procedural.world_recipe import WorldRecipeGraph
 from flint.platform.audio import load_wav
 from flint.platform.os import (
     close_fd,
@@ -896,11 +943,210 @@ def test_round2_audio_cycles_voip_regressions() raises:
     print("  [PASS] Round 2 Regressions: MixSend topo, DspEffectSlot SR, CyclesStemNode delay, AEC ref + NetPlugin VOIP AOI, Vorbis CRC-64 & subloop")
 
 
+# ==============================================================================
+# Round 3 / Flint v7 Cutover Verification (Opus, Spatial SIMD Audio, #75 SDF, #79 Ecology, #77 Terrain, #76 SE(3))
+# ==============================================================================
+
+
+def test_round3_v7_audio_opus_and_worlds_cutovers() raises:
+    # 1. Pure-Mojo RFC 6716 Opus (CELT MDCT/PVQ + SILK framing + .flopus STREAM_FMT_OPUS + AEAD wideband VOIP)
+    var celt_enc = OpusEncoder(48000, 1, 960, 48000, OPUS_MODE_CELT)
+    var celt_dec = OpusDecoder(48000, 1)
+    var tone_in = List[Float32](capacity=960)
+    for i in range(960):
+        tone_in.append(Float32(0.5) * sin(Float32(6.2831853 * 440.0) * Float32(i) / Float32(48000.0)))
+    var pkt_celt = celt_enc.encode_frame_f32(tone_in)
+    assert_true(len(pkt_celt) > 8)
+    var toc_c = parse_opus_toc(pkt_celt[0])
+    assert_equal(toc_c.mode, OPUS_MODE_CELT)
+    assert_false(toc_c.stereo)
+    var dec_c = celt_dec.decode_frame_f32(pkt_celt)
+    assert_true(dec_c[0])
+    assert_equal(len(dec_c[3]), 960)
+    # Run second frame so MDCT overlap-add settles and verify strong finite energy
+    var pkt_celt2 = celt_enc.encode_frame_f32(tone_in)
+    var dec_c2 = celt_dec.decode_frame_f32(pkt_celt2)
+    assert_true(dec_c2[0])
+    var celt_rms = Float32(0.0)
+    for i in range(len(dec_c2[3])):
+        var sv = dec_c2[3][i]
+        assert_true(isfinite(sv))
+        celt_rms += sv * sv
+    assert_true(sqrt(celt_rms / Float32(len(dec_c2[3]))) > Float32(0.10))
+
+    # SILK wideband voice mode
+    var silk_enc = OpusEncoder(16000, 1, 320, 24000, OPUS_MODE_SILK)
+    var silk_dec = OpusDecoder(16000, 1)
+    var voice_f = List[Float32](capacity=320)
+    for i in range(320):
+        voice_f.append(Float32(0.45) * sin(Float32(6.2831853 * 260.0) * Float32(i) / Float32(16000.0)))
+    var pkt_silk = silk_enc.encode_frame_f32(voice_f)
+    assert_equal(parse_opus_toc(pkt_silk[0]).mode, OPUS_MODE_SILK)
+    var dec_s = silk_dec.decode_frame_f32(pkt_silk)
+    assert_true(dec_s[0] and len(dec_s[3]) == 320)
+
+    # Seekable .flopus container -> probe_stream_source(STREAM_FMT_OPUS) -> AudioStreamPool
+    var stereo_pcm = List[Float32](capacity=4800 * 2)
+    for i in range(4800):
+        var s = Float32(0.4) * sin(Float32(6.2831853 * 330.0) * Float32(i) / Float32(48000.0))
+        stereo_pcm.append(s)
+        stereo_pcm.append(-s)
+    var flopus_bytes = encode_flopus_container(stereo_pcm, 48000, 2, 64000)
+    var flopus_path = "/tmp/flint_v7_test_stream.flopus"
+    assert_true(write_bytes(flopus_path, flopus_bytes))
+    var oinfo = probe_stream_source(flopus_path)
+    assert_true(oinfo.valid)
+    assert_equal(oinfo.format, STREAM_FMT_OPUS)
+    assert_equal(oinfo.channels, 2)
+    var opool = AudioStreamPool()
+    var oslot = opool.claim(oinfo, False, 0, UInt32(1), 0)
+    assert_true(oslot >= 0)
+    var oprod = opool.service_all()
+    assert_true(oprod)
+    opool.release_from_main(oslot)
+    opool.destroy()
+    _ = remove_file(flopus_path)
+
+    # AEAD ChaCha20-Poly1305 wideband Opus VOIP frame round-trip + tamper rejection
+    var v_key = AeadKey.from_bytes(List[UInt8](length=32, fill=UInt8(0x3C)))
+    var pcm16 = List[Int16](capacity=VOIP_FRAME_SAMPLES)
+    for i in range(VOIP_FRAME_SAMPLES):
+        pcm16.append(Int16(Int(Float32(9000.0) * sin(Float32(6.2831853 * 320.0) * Float32(i) / Float32(VOIP_SAMPLE_RATE)))))
+    var aead_pkt = encode_voice_frame_opus(pcm16, aead_key=v_key, seq=UInt16(7), nonce_salt=UInt32(99))
+    var dec_ok = decode_voice_frame_opus(aead_pkt, aead_key=v_key, nonce_salt=UInt32(99))
+    assert_equal(dec_ok[0], UInt16(7))
+    assert_equal(len(dec_ok[1]), VOIP_FRAME_SAMPLES)
+    assert_true(voice_frame_rms(dec_ok[1]) > Float32(0.05))
+    var tampered = aead_pkt.copy()
+    tampered[len(tampered) - 1] ^= UInt8(0xFF)
+    assert_equal(len(decode_voice_frame_opus(tampered, aead_key=v_key, nonce_salt=UInt32(99))[1]), 0)
+
+    # 2. Spatial Audio: zero ir[0] spike in room/FOA IR, amortized NUPOLA, HOA/HRIR & runtime .flfoley on AudioServer
+    var mb_ac = MultiBandRoomAcoustics()
+    mb_ac.rt60_low = Float32(1.0)
+    mb_ac.rt60_mid = Float32(0.85)
+    mb_ac.rt60_high = Float32(0.6)
+    var ir_pair = synthesize_multiband_room_ir(mb_ac, Float32(48000.0), 12000)
+    assert_true(abs(ir_pair[0][0]) < Float32(1.0e-4))
+    var foa_ir = synthesize_multiband_foa_ir(mb_ac, Float32(48000.0), 12000)
+    assert_true(abs(foa_ir[0][0]) < Float32(1.0e-4))
+
+    var srv = AudioServer(sample_rate=48000)
+    assert_true(srv.install_foa_room_acoustics(mb_ac, Float32(0.35)))
+    srv.set_hrir_binaural_mode(True, True)
+    var f_asset = FoleyMaterialAsset()
+    f_asset.name = "v7_crystal"
+    f_asset.preset.base_freq_hz = Float32(980.0)
+    f_asset.preset.mode_decays[0] = Float32(0.4)
+    f_asset.preset.mode_gains[0] = Float32(0.8)
+    f_asset.noise_bands[2] = Float32(0.25)
+    var custom_mat_id = srv.register_foley_asset(f_asset)
+    assert_true(custom_mat_id >= 0)
+    var mix_out = List[Float32](length=512, fill=Float32(0.0))
+    srv.render_offline_quantum(mix_out, 256)
+    for i in range(len(mix_out)):
+        assert_true(isfinite(mix_out[i]))
+    srv.stop_all()
+
+    # 3. Lift #75: NativeMesh & SubdCage -> SparseSdfGrid narrow-band voxelizer
+    var bm = brep_to_mesh(brep_box(Float32(1.0), Float32(1.0), Float32(1.0)))
+    var sdf_m = voxelize_mesh_to_sparse_sdf(bm, spacing=Float32(0.25), band_voxels=2)
+    assert_true(sdf_m.brick_count() > 0)
+    var ci_m = Int((Float32(0.0) - sdf_m.origin.x) / sdf_m.spacing)
+    var cj_m = Int((Float32(0.0) - sdf_m.origin.y) / sdf_m.spacing)
+    var ck_m = Int((Float32(0.0) - sdf_m.origin.z) / sdf_m.spacing)
+    assert_true(sdf_m.value(ci_m, cj_m, ck_m) < Float32(0.0))   # Inside box
+    var scage = SubdCage()
+    var h = Float32(0.45)
+    var v0 = scage.add_vert(Vec3(-h, -h, -h))
+    var v1 = scage.add_vert(Vec3(h, -h, -h))
+    var v2 = scage.add_vert(Vec3(h, h, -h))
+    var v3 = scage.add_vert(Vec3(-h, h, -h))
+    var v4 = scage.add_vert(Vec3(-h, -h, h))
+    var v5 = scage.add_vert(Vec3(h, -h, h))
+    var v6 = scage.add_vert(Vec3(h, h, h))
+    var v7 = scage.add_vert(Vec3(-h, h, h))
+    scage.add_quad(v0, v3, v2, v1)
+    scage.add_quad(v4, v5, v6, v7)
+    scage.add_quad(v0, v1, v5, v4)
+    scage.add_quad(v2, v3, v7, v6)
+    scage.add_quad(v0, v4, v7, v3)
+    scage.add_quad(v1, v2, v6, v5)
+    var sdf_s = voxelize_subd_to_sparse_sdf(scage, subd_levels=1, spacing=Float32(0.25), band_voxels=2)
+    assert_true(sdf_s.brick_count() > 0)
+    var ci_s = Int((Float32(0.0) - sdf_s.origin.x) / sdf_s.spacing)
+    var cj_s = Int((Float32(0.0) - sdf_s.origin.y) / sdf_s.spacing)
+    var ck_s = Int((Float32(0.0) - sdf_s.origin.z) / sdf_s.spacing)
+    assert_true(sdf_s.value(ci_s, cj_s, ck_s) < Float32(0.0))
+
+    # 4. Lift #79: SpeciesAssetCache + EcologyBatchRenderer + RMF botany tubes
+    var batcher = EcologyBatchRenderer()
+    var f_res = ForestSuccessionResult()
+    f_res.plants.append(PlantInstance(Float32(4.0), Float32(0.0), Float32(4.0), Float32(1.0), Float32(0.2), ROLE_CLIMAX, 1, 2, Float32(45.0), Float32(3.5), Float32(0.9), 0))
+    f_res.plants.append(PlantInstance(Float32(60.0), Float32(0.0), Float32(4.0), Float32(1.1), Float32(1.1), ROLE_PIONEER, 1, 2, Float32(80.0), Float32(4.0), Float32(0.95), 1))
+    f_res.plants.append(PlantInstance(Float32(220.0), Float32(0.0), Float32(4.0), Float32(1.0), Float32(2.3), ROLE_CLIMAX, 2, 0, Float32(60.0), Float32(3.8), Float32(0.85), 0))
+    var n_batches = batcher.build_batches(f_res, Vec3(0.0, 2.0, 0.0), bake_atlases=False)
+    assert_true(n_batches >= 2)
+    assert_true(len(batcher.cache.assets) >= 2)
+    var oak_m = build_species_foliage_tree(BotanySpeciesProfile(), Float32(40.0), 7)
+    assert_true(len(oak_m[0].positions) > 16 and len(oak_m[1].positions) > 16)
+
+    # 5. Lift #77: PagedTerrainStreamer + cross-tile watershed/droplet erosion + SplineNetworkGraph.carve
+    var patlas = PagedTerrainAtlas.generate_km_world(2, 2, tile_core=8, cell_size=Float32(4.0), height_scale=Float32(20.0), seed=42)
+    var snet = SplineNetworkGraph()
+    var rpts = List[Vec3]()
+    rpts.append(Vec3(4.0, 0.0, 16.0))
+    rpts.append(Vec3(32.0, 0.0, 16.0))
+    rpts.append(Vec3(56.0, 0.0, 32.0))
+    var road_sp = TerrainSpline(
+        1, SPLINE_KIND_ROAD, rpts^, Float32(4.0), Float32(2.0), Float32(0.5), Float32(0.0), Float32(4.0), 16
+    )
+    _ = snet.add_spline(road_sp^)
+    var carve_res = patlas.carve_splines(snet)
+    assert_true(carve_res.road_sample_count > 0)
+    _ = patlas.erode_paged_atlas(passes=1, fluvial_iters_per_pass=2, hydraulic_droplets_per_tile=100, seed=99)
+    var streamer = PagedTerrainStreamer(lod_range_base=Float32(64.0), collider_aoi_radius_m=Float32(48.0))
+    var active_tiles = streamer.update(patlas, Vec3(16.0, 10.0, 16.0))
+    assert_true(active_tiles > 0)
+    assert_true(streamer.active_collider_count > 0)
+
+    # 6. Lift #76: SE(3) ParamSocket alignment + model_assembly param/socket/mate evaluation
+    var sock_a = ParamSocket("mount_top", Vec3(0.0, 1.0, 0.0), Vec3(0.0, 1.0, 0.0), Vec3(1.0, 0.0, 0.0))
+    var sock_b = ParamSocket("mount_bot", Vec3(0.0, -0.5, 0.0), Vec3(0.0, 0.0, 1.0), Vec3(1.0, 0.0, 0.0))
+    var se3 = solve_se3_socket_alignment(sock_a, sock_b)
+    var aligned_n = se3[0].rotate(sock_b.normal)
+    # Opposing normals: aligned_n should point along -sock_a.normal = (0, -1, 0)
+    assert_true(abs(aligned_n.y + Float32(1.0)) < Float32(0.05))
+    var asm_src = (
+        "assembly 1\n"
+        "param base_h = 0.6 + 0.4\n"
+        "material steel 0.7 0.7 0.75 0.9 0.25\n"
+        "part base material steel resolution 12\n"
+        "  box 1.0 1.0 1.0 at 0 0 0\n"
+        "end\n"
+        "socket base top 0 0.5 0 0 1 0 1 0 0\n"
+        "part cap material steel resolution 12\n"
+        "  box 0.6 0.5 0.6 at 0 0 0\n"
+        "end\n"
+        "socket cap bottom 0 -0.25 0 0 -1 0 1 0 0\n"
+        "place base_n base at 0 0 0\n"
+        "place cap_n cap at 0 0 0\n"
+        "mate base_n top cap_n bottom flush\n"
+    )
+    var pcache = ModelPartCache()
+    var masm = evaluate_assembly_cached(asm_src, 12, 16, pcache)
+    assert_equal(len(masm.part_names), 2)
+    assert_true(masm.mating_passed)
+    assert_true(abs(masm.params["base_h"] - Float32(1.0)) < Float32(1.0e-4))
+    print("  [PASS] Round 3 v7 Cutovers: Opus CELT/SILK/.flopus/AEAD VOIP, Amortized NUPOLA/FOA/HOA/HRIR/Foley, #75 SDF Voxelizer, #79 Ecology Batcher/RMF, #77 PagedTerrainStreamer, #76 SE(3) Mate Assembly")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 full verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7 Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
     test_pillar4_voip_plugin_end_to_end()
     test_round2_audio_cycles_voip_regressions()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2 REGRESSIONS PASSED!")
+    test_round3_v7_audio_opus_and_worlds_cutovers()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2 + ROUND 3 v7 CUTOVERS PASSED!")

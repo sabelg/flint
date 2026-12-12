@@ -1575,6 +1575,85 @@ struct PagedTerrainAtlas(Copyable, Movable):
 
         return synced
 
+    def _propagate_global_coarse_watershed(mut self):
+        """Phase 1 coarse global watershed pass across all tiles so river drainage area flows seamlessly across tile borders."""
+        var sub = 4
+        var gx_n = self.tiles_x * sub + 1
+        var gz_n = self.tiles_z * sub + 1
+        var n_tot = gx_n * gz_n
+        var ch = List[Float32](length=n_tot, fill=Float32(0.0))
+        var wx_span = self.world_size_x_m()
+        var wz_span = self.world_size_z_m()
+        for gz in range(gz_n):
+            var wz = self.origin.z + Float32(gz) * (wz_span / Float32(max(1, gz_n - 1)))
+            for gx in range(gx_n):
+                var wx = self.origin.x + Float32(gx) * (wx_span / Float32(max(1, gx_n - 1)))
+                ch[gz * gx_n + gx] = self.sample_height(wx, wz)
+
+        # Sort indices descending by elevation for acyclic D8 global accumulation
+        var order = List[Int](capacity=n_tot)
+        for i in range(n_tot):
+            order.append(i)
+        for i in range(1, n_tot):
+            var k = order[i]
+            var kh = ch[k]
+            var j = i - 1
+            while j >= 0 and ch[order[j]] < kh:
+                order[j + 1] = order[j]
+                j -= 1
+            order[j + 1] = k
+
+        var cell_area = (wx_span / Float32(max(1, gx_n - 1))) * (wz_span / Float32(max(1, gz_n - 1)))
+        var accum = List[Float32](length=n_tot, fill=cell_area)
+        for oi in range(n_tot):
+            var idx = order[oi]
+            var cx = idx % gx_n
+            var cz = idx // gx_n
+            var h0 = ch[idx]
+            var best_nb = -1
+            var best_drop = Float32(0.0)
+            for dz in range(-1, 2):
+                var nz = cz + dz
+                if nz < 0 or nz >= gz_n:
+                    continue
+                for dx in range(-1, 2):
+                    if dx == 0 and dz == 0:
+                        continue
+                    var nx = cx + dx
+                    if nx < 0 or nx >= gx_n:
+                        continue
+                    var nidx = nz * gx_n + nx
+                    var drop = h0 - ch[nidx]
+                    if dx != 0 and dz != 0:
+                        drop *= Float32(0.70710678)
+                    if drop > best_drop:
+                        best_drop = drop
+                        best_nb = nidx
+            if best_nb >= 0:
+                accum[best_nb] += accum[idx]
+
+        # Seed each tile's flow_accumulation & baseline wetness from global watershed
+        var inv_wx = Float32(gx_n - 1) / max(Float32(1.0), wx_span)
+        var inv_wz = Float32(gz_n - 1) / max(Float32(1.0), wz_span)
+        for ti in range(len(self.tiles)):
+            var st = self.tiles[ti].stride
+            var h_off = self.tiles[ti].halo
+            var t_ox = self.tiles[ti].origin.x
+            var t_oz = self.tiles[ti].origin.z
+            var cs = self.tiles[ti].cell_size
+            for bz in range(st):
+                var wz = t_oz + Float32(bz - h_off) * cs
+                var fz = max(Float32(0.0), min(Float32(gz_n - 1), (wz - self.origin.z) * inv_wz))
+                var z0 = min(gz_n - 1, Int(floor(fz)))
+                for bx in range(st):
+                    var wx = t_ox + Float32(bx - h_off) * cs
+                    var fx = max(Float32(0.0), min(Float32(gx_n - 1), (wx - self.origin.x) * inv_wx))
+                    var x0 = min(gx_n - 1, Int(floor(fx)))
+                    var g_acc = accum[z0 * gx_n + x0]
+                    var idx = bz * st + bx
+                    if g_acc > self.tiles[ti].flow_accumulation[idx]:
+                        self.tiles[ti].flow_accumulation[idx] = g_acc
+
     def erode_paged_atlas(
         mut self,
         passes: Int = 2,
@@ -1582,10 +1661,9 @@ struct PagedTerrainAtlas(Copyable, Movable):
         hydraulic_droplets_per_tile: Int = 300,
         seed: Int = 202607,
     ) -> ErosionStats:
-        """Runs cross-border strata-aware fluvial & hydraulic erosion across all paged tiles.
-
-        Alternates per-tile erosion (computed over `core + 2*halo`) with `sync_tile_halos()`
-        so carved valleys, sediment fans, and wetness cross tile borders seamlessly.
+        """Runs two-phase cross-border strata-aware erosion across all paged tiles:
+          Phase 1: Global coarse D8 watershed accumulation propagating upstream drainage across tile borders.
+          Phase 2: Per-tile fluvial erosion + hydraulic droplets with cross-tile boundary handoff queue + `sync_tile_halos()`.
         """
         var stats = ErosionStats()
         for ti in range(len(self.tiles)):
@@ -1596,10 +1674,26 @@ struct PagedTerrainAtlas(Copyable, Movable):
 
         var n_passes = max(1, passes)
         for p in range(n_passes):
+            # Phase 1: Global coarse watershed propagation across all tiles
+            self._propagate_global_coarse_watershed()
+
+            # Cross-tile hydraulic droplet handoff queue: (dst_ti, px, pz, vx, vz, speed, water, sed, steps_left)
+            var handoff_ti = List[Int]()
+            var handoff_px = List[Float32]()
+            var handoff_pz = List[Float32]()
+            var handoff_vx = List[Float32]()
+            var handoff_vz = List[Float32]()
+            var handoff_spd = List[Float32]()
+            var handoff_wat = List[Float32]()
+            var handoff_sed = List[Float32]()
+            var handoff_stp = List[Int]()
+
             for ti in range(len(self.tiles)):
                 var st = self.tiles[ti].stride
-                # Refresh strata hardness at current elevation
                 var h_off = self.tiles[ti].halo
+                var core = self.tile_core
+                var tx_i = ti % self.tiles_x
+                var tz_i = ti // self.tiles_x
                 var t_ox = self.tiles[ti].origin.x
                 var t_oz = self.tiles[ti].origin.z
                 var cs = self.tiles[ti].cell_size
@@ -1630,18 +1724,19 @@ struct PagedTerrainAtlas(Copyable, Movable):
                 )
                 stats.total_eroded += eroded
 
-                # 2. Deterministic strata-aware hydraulic droplets over full tile + halo
+                # 2. Deterministic strata-aware hydraulic droplets with cross-tile boundary handoff
                 var rng = DetRng(UInt64(seed + p * 7919 + ti * 1009))
                 var n_drop = max(0, hydraulic_droplets_per_tile)
                 for _ in range(n_drop):
-                    var px = Float32(1.0) + rng.next_f32() * Float32(st - 3)
-                    var pz = Float32(1.0) + rng.next_f32() * Float32(st - 3)
+                    var px = Float32(h_off) + rng.next_f32() * Float32(max(1, core - 1))
+                    var pz = Float32(h_off) + rng.next_f32() * Float32(max(1, core - 1))
                     var vx = Float32(0.0)
                     var vz = Float32(0.0)
                     var speed = Float32(1.0)
                     var water = Float32(1.0)
                     var sed = Float32(0.0)
-                    for _ in range(28):
+                    var handed_off = False
+                    for step_i in range(28):
                         var x0 = max(1, min(st - 2, Int(floor(px))))
                         var z0 = max(1, min(st - 2, Int(floor(pz))))
                         var idx = z0 * st + x0
@@ -1655,6 +1750,35 @@ struct PagedTerrainAtlas(Copyable, Movable):
                         vx /= vl; vz /= vl
                         var nx = px + vx
                         var nz = pz + vz
+                        # Detect crossing into adjacent tile and enqueue cross-tile droplet handoff
+                        var dtx = 0
+                        var dtz = 0
+                        if nx < Float32(h_off):
+                            dtx = -1
+                        elif nx >= Float32(h_off + core):
+                            dtx = 1
+                        if nz < Float32(h_off):
+                            dtz = -1
+                        elif nz >= Float32(h_off + core):
+                            dtz = 1
+                        if (dtx != 0 or dtz != 0) and step_i < 26:
+                            var ntx = tx_i + dtx
+                            var ntz = tz_i + dtz
+                            if ntx >= 0 and ntx < self.tiles_x and ntz >= 0 and ntz < self.tiles_z:
+                                var dst_ti = self.tile_index(ntx, ntz)
+                                var hpx = nx - Float32(dtx * core)
+                                var hpz = nz - Float32(dtz * core)
+                                handoff_ti.append(dst_ti)
+                                handoff_px.append(max(Float32(1.0), min(Float32(st - 2), hpx)))
+                                handoff_pz.append(max(Float32(1.0), min(Float32(st - 2), hpz)))
+                                handoff_vx.append(vx)
+                                handoff_vz.append(vz)
+                                handoff_spd.append(speed)
+                                handoff_wat.append(water)
+                                handoff_sed.append(sed)
+                                handoff_stp.append(27 - step_i)
+                                handed_off = True
+                                break
                         if nx < Float32(1.0) or nx >= Float32(st - 2) or nz < Float32(1.0) or nz >= Float32(st - 2):
                             break
                         var nx0 = Int(floor(nx))
@@ -1682,7 +1806,7 @@ struct PagedTerrainAtlas(Copyable, Movable):
                         water *= Float32(0.96)
                         px = nx; pz = nz
                         stats.steps_executed += 1
-                    if sed > Float32(0.0):
+                    if not handed_off and sed > Float32(0.0):
                         var fx = max(1, min(st - 2, Int(floor(px))))
                         var fz = max(1, min(st - 2, Int(floor(pz))))
                         var fidx = fz * st + fx
@@ -1690,7 +1814,58 @@ struct PagedTerrainAtlas(Copyable, Movable):
                         self.tiles[ti].sediment[fidx] += sed
                         stats.total_deposited += Float64(sed)
 
-                # Derive wetness boost from fluvial drainage area
+            # Drain cross-tile handed-off hydraulic droplets across destination tiles
+            for hi in range(len(handoff_ti)):
+                var ti = handoff_ti[hi]
+                var st = self.tiles[ti].stride
+                var px = handoff_px[hi]; var pz = handoff_pz[hi]
+                var vx = handoff_vx[hi]; var vz = handoff_vz[hi]
+                var speed = handoff_spd[hi]; var water = handoff_wat[hi]; var sed = handoff_sed[hi]
+                var n_st = handoff_stp[hi]
+                for _ in range(n_st):
+                    var x0 = max(1, min(st - 2, Int(floor(px))))
+                    var z0 = max(1, min(st - 2, Int(floor(pz))))
+                    var idx = z0 * st + x0
+                    var gx = (self.tiles[ti].heights[idx + 1] - self.tiles[ti].heights[idx - 1]) * Float32(0.5)
+                    var gz = (self.tiles[ti].heights[idx + st] - self.tiles[ti].heights[idx - st]) * Float32(0.5)
+                    vx = vx * Float32(0.1) - gx * Float32(0.9)
+                    vz = vz * Float32(0.1) - gz * Float32(0.9)
+                    var vl = sqrt(vx * vx + vz * vz)
+                    if vl < Float32(1.0e-5):
+                        break
+                    vx /= vl; vz /= vl
+                    var nx = px + vx; var nz = pz + vz
+                    if nx < Float32(1.0) or nx >= Float32(st - 2) or nz < Float32(1.0) or nz >= Float32(st - 2):
+                        break
+                    var nidx = Int(floor(nz)) * st + Int(floor(nx))
+                    var dh = self.tiles[ti].heights[nidx] - self.tiles[ti].heights[idx]
+                    var cap = max(Float32(0.01), -dh * speed * water * Float32(3.5))
+                    if sed > cap or dh > Float32(0.0):
+                        var dep = min(sed, dh) if dh > Float32(0.0) else (sed - cap) * Float32(0.3)
+                        self.tiles[ti].heights[idx] += dep
+                        self.tiles[ti].sediment[idx] += dep
+                        sed -= dep
+                        stats.total_deposited += Float64(dep)
+                    else:
+                        var erod_mul = max(Float32(0.15), Float32(1.12) - self.tiles[ti].hardness[idx] * Float32(0.95))
+                        var amt = min((cap - sed) * Float32(0.22) * erod_mul, -dh * Float32(0.85))
+                        self.tiles[ti].heights[idx] -= amt
+                        sed += amt
+                        stats.total_eroded += Float64(amt)
+                    self.tiles[ti].wetness[idx] = min(Float32(1.0), self.tiles[ti].wetness[idx] + water * Float32(0.05))
+                    speed = sqrt(max(Float32(0.01), speed * speed + max(Float32(0.0), -dh) * Float32(4.0)))
+                    water *= Float32(0.96)
+                    px = nx; pz = nz
+                    stats.steps_executed += 1
+                if sed > Float32(0.0):
+                    var fidx = max(1, min(st - 2, Int(floor(pz)))) * st + max(1, min(st - 2, Int(floor(px))))
+                    self.tiles[ti].heights[fidx] += sed
+                    self.tiles[ti].sediment[fidx] += sed
+                    stats.total_deposited += Float64(sed)
+
+            for ti in range(len(self.tiles)):
+                var st = self.tiles[ti].stride
+                var cs = self.tiles[ti].cell_size
                 var area_norm = Float32(1.0) / max(Float32(1.0), cs * cs * Float32(40.0))
                 for i in range(st * st):
                     var fl_wet = min(Float32(1.0), self.tiles[ti].flow_accumulation[i] * area_norm * Float32(0.15))
@@ -1816,4 +1991,197 @@ struct PagedTerrainAtlas(Copyable, Movable):
     def extract_tile_terrain_field(self, tx: Int, tz: Int) -> TerrainField:
         """Extracts tile `(tx, tz)` as a standalone `TerrainField` for scatter/physics."""
         return self.tiles[self.tile_index(tx, tz)].to_terrain_field()
+
+    def carve_splines(mut self, splines: SplineNetworkGraph) -> SplineCarveResult:
+        """Carves a `SplineNetworkGraph` (rivers, roads, bridges) across ALL tiles of this
+        `PagedTerrainAtlas` and synchronizes tile halos so carved corridors cross borders seamlessly."""
+        var combined = SplineCarveResult()
+        var road_parts = List[NativeMesh]()
+        var river_parts = List[NativeMesh]()
+        var bridge_parts = List[NativeMesh]()
+        for ti in range(len(self.tiles)):
+            var tf = self.tiles[ti].to_terrain_field()
+            var tile_res = splines.carve(tf)
+            # Write carved heights & wetness back into tile core
+            var core = self.tile_core
+            for cz in range(core + 1):
+                for cx in range(core + 1):
+                    var tidx = self.tiles[ti].core_idx(cx, cz)
+                    var fidx = cz * tf.nx + cx
+                    self.tiles[ti].heights[tidx] = tf.heights[fidx]
+                    self.tiles[ti].wetness[tidx] = max(self.tiles[ti].wetness[tidx], tf.wetness[fidx])
+                    if tf.river_mask[fidx] > Float32(0.1):
+                        self.tiles[ti].wetness[tidx] = max(self.tiles[ti].wetness[tidx], tf.river_mask[fidx])
+            if tile_res.road_mesh.triangle_count() > 0:
+                road_parts.append(tile_res.road_mesh.copy())
+            if tile_res.river_water_mesh.triangle_count() > 0:
+                river_parts.append(tile_res.river_water_mesh.copy())
+            if tile_res.bridge_mesh.triangle_count() > 0:
+                bridge_parts.append(tile_res.bridge_mesh.copy())
+            for ei in range(len(tile_res.exclusion_zones)):
+                combined.exclusion_zones.append(tile_res.exclusion_zones[ei].copy())
+            combined.bridge_count += tile_res.bridge_count
+            combined.river_sample_count += tile_res.river_sample_count
+            combined.road_sample_count += tile_res.road_sample_count
+        _ = self.sync_tile_halos()
+        for ti in range(len(self.tiles)):
+            self.tiles[ti].compute_splat_weights_u24()
+            self.tiles[ti].update_bounds()
+        if len(road_parts) > 0:
+            combined.road_mesh = merge(road_parts)
+        if len(river_parts) > 0:
+            combined.river_water_mesh = merge(river_parts)
+        if len(bridge_parts) > 0:
+            combined.bridge_mesh = merge(bridge_parts)
+        return combined^
+
+
+struct StreamedTerrainTileEntry(Copyable, Movable):
+    """Live streamed CDLOD tile mesh + optional AOI `HeightfieldCollider` managed by `PagedTerrainStreamer`."""
+    var tile_x: Int
+    var tile_z: Int
+    var lod_level: Int
+    var has_collider: Bool
+    var mesh: NativeMesh
+    var collider: HeightfieldCollider
+
+    def __init__(out self, tx: Int = 0, tz: Int = 0, lod: Int = 0):
+        self.tile_x = tx
+        self.tile_z = tz
+        self.lod_level = lod
+        self.has_collider = False
+        self.mesh = NativeMesh()
+        self.collider = HeightfieldCollider()
+
+    def __init__(out self, *, copy: Self):
+        self.tile_x = copy.tile_x
+        self.tile_z = copy.tile_z
+        self.lod_level = copy.lod_level
+        self.has_collider = copy.has_collider
+        self.mesh = copy.mesh.copy()
+        self.collider = copy.collider.copy()
+
+
+struct PagedTerrainStreamer(Copyable, Movable):
+    """Camera-driven CDLOD tile & AOI `HeightfieldCollider` streamer for `PagedTerrainAtlas`.
+    Dynamically selects CDLOD nodes around `camera_pos`, streams/re-LODs only changed tiles,
+    and attaches `HeightfieldCollider` strictly to tiles within `collider_aoi_radius_m`."""
+    var entries: List[StreamedTerrainTileEntry]
+    var active_cdlod_nodes: List[CdlodNode]
+    var last_camera_pos: Vec3
+    var lod_range_base: Float32
+    var collider_aoi_radius_m: Float32
+    var tiles_streamed_in: Int
+    var tiles_re_loded: Int
+    var tiles_culled: Int
+    var active_collider_count: Int
+
+    def __init__(
+        out self,
+        lod_range_base: Float32 = Float32(320.0),
+        collider_aoi_radius_m: Float32 = Float32(256.0),
+    ):
+        self.entries = List[StreamedTerrainTileEntry]()
+        self.active_cdlod_nodes = List[CdlodNode]()
+        self.last_camera_pos = Vec3()
+        self.lod_range_base = max(Float32(32.0), lod_range_base)
+        self.collider_aoi_radius_m = max(Float32(32.0), collider_aoi_radius_m)
+        self.tiles_streamed_in = 0
+        self.tiles_re_loded = 0
+        self.tiles_culled = 0
+        self.active_collider_count = 0
+
+    def __init__(out self, *, copy: Self):
+        self.entries = copy.entries.copy()
+        self.active_cdlod_nodes = copy.active_cdlod_nodes.copy()
+        self.last_camera_pos = copy.last_camera_pos
+        self.lod_range_base = copy.lod_range_base
+        self.collider_aoi_radius_m = copy.collider_aoi_radius_m
+        self.tiles_streamed_in = copy.tiles_streamed_in
+        self.tiles_re_loded = copy.tiles_re_loded
+        self.tiles_culled = copy.tiles_culled
+        self.active_collider_count = copy.active_collider_count
+
+    def _find_entry(self, tx: Int, tz: Int) -> Int:
+        for i in range(len(self.entries)):
+            if self.entries[i].tile_x == tx and self.entries[i].tile_z == tz:
+                return i
+        return -1
+
+    def update(
+        mut self,
+        atlas: PagedTerrainAtlas,
+        camera_pos: Vec3,
+        skirt_depth: Float32 = Float32(4.0),
+        view_cull_radius_m: Float32 = Float32(0.0),
+    ) -> Int:
+        """Updates streamed tile meshes & AOI physics colliders for `camera_pos`.
+        Returns the number of active streamed tiles."""
+        self.last_camera_pos = camera_pos
+        self.active_cdlod_nodes = atlas.select_cdlod_nodes(camera_pos, self.lod_range_base, Float32(0.7))
+        var tile_span_m = Float32(atlas.tile_core) * atlas.cell_size
+        var max_view_r = view_cull_radius_m if view_cull_radius_m > Float32(0.0) else (
+            max(atlas.world_size_x_m(), atlas.world_size_z_m()) * Float32(2.0)
+        )
+        var keep_flags = List[Bool](length=len(self.entries), fill=False)
+
+        for ni in range(len(self.active_cdlod_nodes)):
+            var nd = self.active_cdlod_nodes[ni]
+            var tx1 = min(atlas.tiles_x, nd.tile_x + nd.span_tiles)
+            var tz1 = min(atlas.tiles_z, nd.tile_z + nd.span_tiles)
+            for tz in range(nd.tile_z, tz1):
+                for tx in range(nd.tile_x, tx1):
+                    var cx = atlas.origin.x + (Float32(tx) + Float32(0.5)) * tile_span_m
+                    var cz = atlas.origin.z + (Float32(tz) + Float32(0.5)) * tile_span_m
+                    var dx = cx - camera_pos.x
+                    var dz = cz - camera_pos.z
+                    var dist_xz = sqrt(dx * dx + dz * dz)
+                    if dist_xz > max_view_r + tile_span_m:
+                        continue
+                    var want_collider = dist_xz <= (self.collider_aoi_radius_m + tile_span_m * Float32(0.75))
+                    var ti = atlas.tile_index(tx, tz)
+                    var eidx = self._find_entry(tx, tz)
+                    if eidx < 0:
+                        var ent = StreamedTerrainTileEntry(tx, tz, nd.lod_level)
+                        ent.mesh = atlas.tiles[ti].build_lod_mesh(nd.lod_level, nd.morph_factor, skirt_depth)
+                        if want_collider:
+                            ent.collider = atlas.tiles[ti].to_heightfield_collider()
+                            ent.has_collider = True
+                        self.entries.append(ent^)
+                        keep_flags.append(True)
+                        self.tiles_streamed_in += 1
+                    else:
+                        keep_flags[eidx] = True
+                        if self.entries[eidx].lod_level != nd.lod_level:
+                            self.entries[eidx].lod_level = nd.lod_level
+                            self.entries[eidx].mesh = atlas.tiles[ti].build_lod_mesh(nd.lod_level, nd.morph_factor, skirt_depth)
+                            self.tiles_re_loded += 1
+                        if want_collider and not self.entries[eidx].has_collider:
+                            self.entries[eidx].collider = atlas.tiles[ti].to_heightfield_collider()
+                            self.entries[eidx].has_collider = True
+                        elif not want_collider and self.entries[eidx].has_collider:
+                            self.entries[eidx].collider = HeightfieldCollider()
+                            self.entries[eidx].has_collider = False
+
+        # Evict culled tiles outside `view_cull_radius_m`
+        var kept = List[StreamedTerrainTileEntry](capacity=len(self.entries))
+        var col_cnt = 0
+        for i in range(len(self.entries)):
+            if keep_flags[i]:
+                if self.entries[i].has_collider:
+                    col_cnt += 1
+                kept.append(self.entries[i].copy())
+            else:
+                self.tiles_culled += 1
+        self.entries = kept^
+        self.active_collider_count = col_cnt
+        return len(self.entries)
+
+    def build_combined_mesh(self) -> NativeMesh:
+        if len(self.entries) == 0:
+            return NativeMesh()
+        var parts = List[NativeMesh](capacity=len(self.entries))
+        for i in range(len(self.entries)):
+            parts.append(self.entries[i].mesh.copy())
+        return merge(parts)
 

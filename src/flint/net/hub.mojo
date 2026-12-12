@@ -186,9 +186,13 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
     var noise_client_hs: List[NoiseHandshakeState]
     var noise_client_dst: NetEndpoint
     var noise_client_id: UInt64
+    var noise_client_m1: List[UInt8]
     var noise_server_hs_eps: List[NetEndpoint]
     var noise_server_hs: List[NoiseHandshakeState]
     var noise_server_cids: List[UInt64]
+    var noise_server_hs_ts: List[Float64]
+    var noise_hs_ttl_ms: Float64
+    var noise_hs_expired: Int
     var noise_pfs_sessions: Int
 
     def __init__(
@@ -254,17 +258,24 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.noise_client_hs = List[NoiseHandshakeState]()
         self.noise_client_dst = NetEndpoint()
         self.noise_client_id = 0
+        self.noise_client_m1 = List[UInt8]()
         self.noise_server_hs_eps = List[NetEndpoint]()
         self.noise_server_hs = List[NoiseHandshakeState]()
         self.noise_server_cids = List[UInt64]()
+        self.noise_server_hs_ts = List[Float64]()
+        self.noise_hs_ttl_ms = 10000.0
+        self.noise_hs_expired = 0
         self.noise_pfs_sessions = 0
 
     def zeroize_secrets(mut self):
-        """Wipes all long-term private keys, AEAD keys, token keys, and pending Noise handshakes."""
+        """Wipes all long-term private keys, AEAD keys, token keys, channel session keys, and pending Noise handshakes."""
         zeroize_bytes(self.kx_private)
         zeroize_bytes(self.token_key)
         zeroize_bytes(self.noise_ed_seed)
+        zeroize_bytes(self.noise_client_m1)
         zeroize_key(self.default_aead_key)
+        for i in range(self.count):
+            self.chans[i].zeroize_secrets()
         for i in range(len(self.noise_client_hs)):
             self.noise_client_hs[i].zeroize_secrets()
         self.noise_client_hs.clear()
@@ -273,12 +284,20 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.noise_server_hs.clear()
         self.noise_server_hs_eps.clear()
         self.noise_server_cids.clear()
+        self.noise_server_hs_ts.clear()
 
     def __deinit__(deinit self):
         zeroize_bytes(self.kx_private)
         zeroize_bytes(self.token_key)
         zeroize_bytes(self.noise_ed_seed)
+        zeroize_bytes(self.noise_client_m1)
         zeroize_key(self.default_aead_key)
+        for i in range(self.count):
+            self.chans[i].zeroize_secrets()
+        for i in range(len(self.noise_client_hs)):
+            self.noise_client_hs[i].zeroize_secrets()
+        for i in range(len(self.noise_server_hs)):
+            self.noise_server_hs[i].zeroize_secrets()
 
     def enable_cookie_handshake(
         mut self, secret: AeadKey, bucket_ms: Float64 = 10000.0
@@ -412,8 +431,8 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         for i in range(len(body)):
             pkt.append(body[i])
         var ok = self.transport.queue_send_raw(dst, Int(pkt.unsafe_ptr()), len(pkt))
-        _ = len(pkt)
         _ = self.transport.flush_sends()
+        _ = len(pkt)
         return ok
 
     @staticmethod
@@ -457,7 +476,41 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         if not info.valid:
             self.tokens_rejected += 1
             return (False, UInt64(0))
+        var tok_key_lo: UInt64
+        var tok_key_hi: UInt64
+        var tok_is_explicit: Bool
+        if info.nonce != UInt64(0):
+            tok_key_lo = info.nonce
+            tok_key_hi = UInt64(0)
+            tok_is_explicit = True
+        elif len(token) >= 56:
+            tok_key_lo = _read_u64_le_list(token, 40)
+            tok_key_hi = _read_u64_le_list(token, 48)
+            tok_is_explicit = False
+        else:
+            tok_key_lo = _read_u64_le_list(token, 0) if len(token) >= 8 else UInt64(0)
+            tok_key_hi = UInt64(len(token))
+            tok_is_explicit = False
+        if not self._check_token_replay(tok_key_lo, tok_key_hi, tok_is_explicit, now_ms):
+            self.tokens_rejected += 1
+            return (False, UInt64(0))
+        self._token_replay_cache.append(
+            _TokenReplayEntry(tok_key_lo, tok_key_hi, tok_is_explicit, Float64(info.expire_ms))
+        )
         return (True, info.client_id)
+
+    def _evict_expired_noise_handshakes(mut self, now_ms: Float64):
+        """Evicts stale pending `Noise_XX` responder handshakes past `noise_hs_ttl_ms` and wipes secrets."""
+        var i = len(self.noise_server_hs) - 1
+        while i >= 0:
+            if (now_ms - self.noise_server_hs_ts[i]) >= self.noise_hs_ttl_ms:
+                var expired_hs = self.noise_server_hs.pop(i)
+                expired_hs.zeroize_secrets()
+                _ = self.noise_server_hs_eps.pop(i)
+                _ = self.noise_server_cids.pop(i)
+                _ = self.noise_server_hs_ts.pop(i)
+                self.noise_hs_expired += 1
+            i -= 1
 
     def enable_noise_pfs_handshake(
         mut self,
@@ -481,9 +534,12 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
             if len(ed25519_seed) == ED25519_SEED_BYTES
             else List[UInt8]()
         )
+        for i in range(len(self.noise_server_hs)):
+            self.noise_server_hs[i].zeroize_secrets()
         self.noise_server_hs_eps.clear()
         self.noise_server_hs.clear()
         self.noise_server_cids.clear()
+        self.noise_server_hs_ts.clear()
         return True
 
     def begin_noise_pfs_connect(
@@ -496,7 +552,9 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         connect_token: List[UInt8] = List[UInt8](),
         pattern: Int = NOISE_PATTERN_XX,
     ) -> Bool:
-        """Client: initiates live in-band `Noise_XX` / `Noise_IK` PFS handshake with `dst`."""
+        """Client: initiates live in-band `Noise_XX` / `Noise_IK` PFS handshake with `dst`.
+        For `NOISE_PATTERN_XX`, `client_id` and `connect_token` are withheld from cleartext `MSG1`
+        and transmitted exclusively inside AEAD-encrypted `MSG3`."""
         if len(static_priv) != X25519_KEY_BYTES or is_all_zero(static_priv):
             return False
         var hs = NoiseHandshakeState(
@@ -506,8 +564,13 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
             remote_static_pub=remote_static_pub,
             expected_remote_ed_pub=expected_server_ed_pub,
         )
-        var payload = Self._encode_noise_client_payload(client_id, connect_token)
-        var m1 = hs.write_message(payload)
+        # Never expose client_id/connect_token in cleartext XX MSG1; IK encrypts MSG1 under server static key.
+        var m1_payload = (
+            Self._encode_noise_client_payload(client_id, connect_token)
+            if pattern == NOISE_PATTERN_IK
+            else List[UInt8]()
+        )
+        var m1 = hs.write_message(m1_payload)
         if not m1[0]:
             self.kx_rejected += 1
             return False
@@ -515,6 +578,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.noise_client_hs.append(hs^)
         self.noise_client_dst = dst
         self.noise_client_id = client_id
+        self.noise_client_m1 = m1[1].copy()
         self.kx_token = connect_token.copy()
         self.kx_dst = dst
         self.kx_pending = True
@@ -605,9 +669,10 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         return cid
 
     def drop(mut self, cid: Int):
-        """Forget a channel (its queued messages too)."""
+        """Forget a channel (its queued messages and AEAD session keys too)."""
         if self.is_open(cid):
             var ep = self.chans[cid].peer_endpoint
+            self.chans[cid].zeroize_secrets()
             self.alive[cid] = False
             self.last_rx_ms[cid] = -1.0
             _ = self.endpoint_to_cid.pop(ep, -1)
@@ -626,6 +691,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                 and (now_ms - self.last_rx_ms[i]) >= self.idle_timeout_ms
             ):
                 var ep = self.chans[i].peer_endpoint
+                self.chans[i].zeroize_secrets()
                 self.alive[i] = False
                 self.last_rx_ms[i] = -1.0
                 _ = self.endpoint_to_cid.pop(ep, -1)
@@ -930,6 +996,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         var cid = self.connect(v.sender)
         if cid < 0 and self.idle_timeout_ms > 0.0:
             self._evict_idle_channels(now_ms)
+            self._evict_expired_noise_handshakes(now_ms)
             cid = self.connect(v.sender)
         if cid < 0:
             return -1
@@ -972,7 +1039,22 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                 # Live Noise_XX / Noise_IK PFS wire handshake dispatch
                 if kind == CHAN_NOISE_MSG1:
                     if self.accept and self.noise_enabled and v.length > WIRE_HEADER_BYTES:
-                        var body = _copy_ptr_bytes(v.data_ptr, WIRE_HEADER_BYTES, v.length - WIRE_HEADER_BYTES)
+                        self._evict_expired_noise_handshakes(now_ms)
+                        var body_off = WIRE_HEADER_BYTES
+                        if self.require_cookie:
+                            if (
+                                v.length <= WIRE_HEADER_BYTES + _COOKIE_BYTES
+                                or not self.cookie_auth.verify_cookie(
+                                    v.sender,
+                                    v.data_ptr + WIRE_HEADER_BYTES,
+                                    now_ms,
+                                )
+                            ):
+                                self._queue_cookie_reply(v.sender, now_ms)
+                                self.cookies_rejected += 1
+                                continue
+                            body_off = WIRE_HEADER_BYTES + _COOKIE_BYTES
+                        var body = _copy_ptr_bytes(v.data_ptr, body_off, v.length - body_off)
                         var hs = NoiseHandshakeState(
                             pattern=self.noise_pattern,
                             is_initiator=False,
@@ -981,14 +1063,21 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                         )
                         var r1 = hs.read_message(body)
                         if not r1[0]:
+                            hs.zeroize_secrets()
                             self.kx_rejected += 1
                             continue
-                        var v_id = self._verify_noise_client_payload(r1[1], now_ms)
+                        var v_id = (
+                            self._verify_noise_client_payload(r1[1], now_ms)
+                            if self.noise_pattern == NOISE_PATTERN_IK
+                            else (True, UInt64(0))
+                        )
                         if not v_id[0]:
+                            hs.zeroize_secrets()
                             self.kx_rejected += 1
                             continue
                         var m2 = hs.write_message()
                         if not m2[0]:
+                            hs.zeroize_secrets()
                             self.kx_rejected += 1
                             continue
                         _ = self._send_noise_frame(v.sender, CHAN_NOISE_MSG2, m2[1])
@@ -999,19 +1088,25 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                                 self.last_rx_ms[ncid] = now_ms
                                 self.datagrams_routed += 1
                         else:
-                            # Store pending Noise_XX responder awaiting MSG3
+                            # Store pending Noise_XX responder awaiting MSG3 (bounded by TTL & cap)
                             var existing_idx = -1
                             for pi in range(len(self.noise_server_hs_eps)):
                                 if self.noise_server_hs_eps[pi] == v.sender:
                                     existing_idx = pi
                                     break
                             if existing_idx >= 0:
+                                self.noise_server_hs[existing_idx].zeroize_secrets()
                                 self.noise_server_hs[existing_idx] = hs^
                                 self.noise_server_cids[existing_idx] = v_id[1]
+                                self.noise_server_hs_ts[existing_idx] = now_ms
                             elif len(self.noise_server_hs) < _NOISE_MAX_PENDING_HS:
                                 self.noise_server_hs_eps.append(v.sender)
                                 self.noise_server_hs.append(hs^)
                                 self.noise_server_cids.append(v_id[1])
+                                self.noise_server_hs_ts.append(now_ms)
+                            else:
+                                hs.zeroize_secrets()
+                                self.kx_rejected += 1
                     else:
                         self.datagrams_ignored += 1
                     continue
@@ -1024,14 +1119,17 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                     ):
                         var body = _copy_ptr_bytes(v.data_ptr, WIRE_HEADER_BYTES, v.length - WIRE_HEADER_BYTES)
                         var hs = self.noise_client_hs.pop()
+                        zeroize_bytes(self.noise_client_m1)
                         var r2 = hs.read_message(body)
                         if not r2[0]:
+                            hs.zeroize_secrets()
                             self.kx_rejected += 1
                             continue
                         if not hs.complete:
                             var payload = Self._encode_noise_client_payload(self.noise_client_id, self.kx_token)
                             var m3 = hs.write_message(payload)
                             if not m3[0]:
+                                hs.zeroize_secrets()
                                 self.kx_rejected += 1
                                 continue
                             _ = self._send_noise_frame(v.sender, CHAN_NOISE_MSG3, m3[1])
@@ -1048,6 +1146,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
 
                 if kind == CHAN_NOISE_MSG3:
                     if self.accept and self.noise_enabled and v.length > WIRE_HEADER_BYTES:
+                        self._evict_expired_noise_handshakes(now_ms)
                         var found_idx = -1
                         for pi in range(len(self.noise_server_hs_eps)):
                             if self.noise_server_hs_eps[pi] == v.sender:
@@ -1060,12 +1159,15 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                         var hs = self.noise_server_hs.pop(found_idx)
                         _ = self.noise_server_hs_eps.pop(found_idx)
                         var saved_cid = self.noise_server_cids.pop(found_idx)
+                        _ = self.noise_server_hs_ts.pop(found_idx)
                         var r3 = hs.read_message(body)
                         if not r3[0] or not hs.complete:
+                            hs.zeroize_secrets()
                             self.kx_rejected += 1
                             continue
                         var v_id = self._verify_noise_client_payload(r3[1], now_ms)
                         if not v_id[0]:
+                            hs.zeroize_secrets()
                             self.kx_rejected += 1
                             continue
                         var final_cid = v_id[1] if v_id[1] != 0 else saved_cid
@@ -1080,6 +1182,20 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
 
                 # Client side: echo server handshake cookies ONLY when a handshake to `v.sender` is pending
                 if kind == CHAN_HANDSHAKE_COOKIE:
+                    if (
+                        len(self.noise_client_hs) > 0
+                        and v.sender == self.noise_client_dst
+                        and len(self.noise_client_m1) > 0
+                        and v.length >= WIRE_HEADER_BYTES + _COOKIE_BYTES
+                    ):
+                        # Re-send Noise MSG1 prefixed with the server's stateless 16-byte cookie
+                        var framed = List[UInt8](capacity=_COOKIE_BYTES + len(self.noise_client_m1))
+                        for ci in range(_COOKIE_BYTES):
+                            framed.append(v.byte_at(WIRE_HEADER_BYTES + ci))
+                        for mi in range(len(self.noise_client_m1)):
+                            framed.append(self.noise_client_m1[mi])
+                        _ = self._send_noise_frame(v.sender, CHAN_NOISE_MSG1, framed)
+                        continue
                     if self.kx_pending and v.sender == self.kx_dst:
                         if v.length < _KX_COOKIE_MSG_BYTES:
                             self.kx_rejected += 1
@@ -1148,6 +1264,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                     cid = self.connect(v.sender)
                     if cid < 0 and self.idle_timeout_ms > 0.0:
                         self._evict_idle_channels(now_ms)
+                        self._evict_expired_noise_handshakes(now_ms)
                         cid = self.connect(v.sender)
                     if cid < 0:
                         self.datagrams_ignored += 1
@@ -1180,6 +1297,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
             if self.alive[i] and self.last_rx_ms[i] < 0.0:
                 self.last_rx_ms[i] = now_ms
         self._evict_idle_channels(now_ms)
+        self._evict_expired_noise_handshakes(now_ms)
         for i in range(self.count):
             if self.alive[i]:
                 self.chans[i].poll(self.transport, now_ms, False, False)

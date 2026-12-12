@@ -58,6 +58,7 @@ comptime FOLEY_MODE_SPLASH: Int = 2
 comptime FOLEY_MAX_IMPACT_VOICES: Int = 16
 comptime FOLEY_MAX_CONTINUOUS_VOICES: Int = 8
 comptime FOLEY_MAX_COOLDOWNS: Int = 32
+comptime FOLEY_MAX_CUSTOM_PRESETS: Int = 32
 comptime FOLEY_MAX_BODY_PROFILES: Int = 128
 
 comptime _F32x8 = SIMD[DType.float32, 8]
@@ -344,6 +345,16 @@ struct ModalVoice8(Copyable, ImplicitlyCopyable, Movable):
     var hardness: Float32
     var seed: Int
     var pair_key: UInt64
+    # Inline 8-band SIMD8 Cytomic SVF DDSP filtered-noise transient texture (zero heap alloc)
+    var ddsp_gains: _F32x8
+    var ddsp_a1: _F32x8
+    var ddsp_a2: _F32x8
+    var ddsp_a3: _F32x8
+    var ddsp_ic1: _F32x8
+    var ddsp_ic2: _F32x8
+    var ddsp_env: Float32
+    var ddsp_decay_mul: Float32
+    var ddsp_active: Bool
 
     def __init__(out self):
         self.active = False
@@ -365,6 +376,51 @@ struct ModalVoice8(Copyable, ImplicitlyCopyable, Movable):
         self.hardness = 0.5
         self.seed = 0
         self.pair_key = 0
+        self.ddsp_gains = _F32x8(0.0)
+        self.ddsp_a1 = _F32x8(0.0)
+        self.ddsp_a2 = _F32x8(0.0)
+        self.ddsp_a3 = _F32x8(0.0)
+        self.ddsp_ic1 = _F32x8(0.0)
+        self.ddsp_ic2 = _F32x8(0.0)
+        self.ddsp_env = 0.0
+        self.ddsp_decay_mul = 0.999
+        self.ddsp_active = False
+
+    def configure_ddsp_noise(
+        mut self,
+        band_gains: _F32x8,
+        decay_sec: Float32,
+        sample_rate: Float32,
+    ):
+        """Configures the 8-band SIMD8 Cytomic bandpass SVF filterbank for runtime `.flfoley`/DDSP noise."""
+        var sr = _clamp_f32(sample_rate, 8000.0, 192000.0, 48000.0)
+        var centers = _F32x8(140.0, 280.0, 560.0, 1120.0, 2240.0, 4480.0, 8000.0, 11520.0)
+        var k_damp = Float32(0.75)  # Q ≈ 1.33 musical bandpass per octave band
+        var a1 = _F32x8(0.0)
+        var a2 = _F32x8(0.0)
+        var a3 = _F32x8(0.0)
+        var any_gain = False
+        for b in range(8):
+            var g_band = max(Float32(0.0), min(Float32(2.0), band_gains[b]))
+            if g_band > Float32(1.0e-4):
+                any_gain = True
+            var fc = min(sr * Float32(0.42), centers[b])
+            var w = Float32(DSP_PI) * fc / sr
+            var g = sin(w) / max(Float32(1.0e-4), cos(w))
+            var ca1 = Float32(1.0) / (Float32(1.0) + g * (g + k_damp))
+            a1[b] = ca1
+            a2[b] = g * ca1
+            a3[b] = g * g * ca1
+        self.ddsp_gains = band_gains
+        self.ddsp_a1 = a1
+        self.ddsp_a2 = a2
+        self.ddsp_a3 = a3
+        self.ddsp_ic1 = _F32x8(0.0)
+        self.ddsp_ic2 = _F32x8(0.0)
+        self.ddsp_env = Float32(1.0) if any_gain else Float32(0.0)
+        var tau = max(Float32(0.008), min(Float32(2.0), decay_sec))
+        self.ddsp_decay_mul = exp(-Float32(3.0) / (tau * sr))
+        self.ddsp_active = any_gain
 
     def trigger(
         mut self,
@@ -493,6 +549,19 @@ struct ModalVoice8(Copyable, ImplicitlyCopyable, Movable):
         self.y1 = y0
 
         var sum_out = y0.reduce_add()
+        # Inline vectorized 8-band Cytomic SVF DDSP filtered-noise transient texture
+        if self.ddsp_active and self.ddsp_env > Float32(1.0e-4):
+            var w0 = hash_white_noise(self.seed + self.age_samples * 31 + 11)
+            var v0 = _F32x8(w0)
+            var v3 = v0 - self.ddsp_ic2
+            var v1 = self.ddsp_a1 * self.ddsp_ic1 + self.ddsp_a2 * v3
+            var v2 = self.ddsp_ic2 + self.ddsp_a2 * self.ddsp_ic1 + self.ddsp_a3 * v3
+            self.ddsp_ic1 = v1 * _F32x8(2.0) - self.ddsp_ic1
+            self.ddsp_ic2 = v2 * _F32x8(2.0) - self.ddsp_ic2
+            # Bandpass output per Cytomic SVF = v1
+            var ddsp_sample = (v1 * self.ddsp_gains).reduce_add() * self.ddsp_env * Float32(0.35)
+            sum_out += ddsp_sample
+            self.ddsp_env *= self.ddsp_decay_mul
         if not isfinite(sum_out):
             self.active = False
             self.y1 = _F32x8(0.0)
@@ -822,6 +891,11 @@ struct ModalFoleyBank(Copyable, Movable):
     var trigger_count: Int
     var stolen_count: Int
     var energy_norm: Float32
+    # Fixed-capacity runtime `.flfoley` / DDSP preset table (`material_id >= FOLEY_MAT_COUNT`)
+    var custom_presets: Array[ModalMaterialPreset, FOLEY_MAX_CUSTOM_PRESETS]
+    var custom_ddsp_bands: Array[_F32x8, FOLEY_MAX_CUSTOM_PRESETS]
+    var custom_ddsp_decay: Array[Float32, FOLEY_MAX_CUSTOM_PRESETS]
+    var custom_count: Int
 
     def __init__(out self, sample_rate: Float32 = 48000.0, seed: UInt64 = 0x517CC1B727220A95):
         var sr = _clamp_f32(sample_rate, 8000.0, 192000.0, 48000.0)
@@ -835,6 +909,26 @@ struct ModalFoleyBank(Copyable, Movable):
         self.trigger_count = 0
         self.stolen_count = 0
         self.energy_norm = 1.0
+        self.custom_presets = Array[ModalMaterialPreset, FOLEY_MAX_CUSTOM_PRESETS](
+            fill=modal_material_preset(FOLEY_MAT_WOOD)
+        )
+        self.custom_ddsp_bands = Array[_F32x8, FOLEY_MAX_CUSTOM_PRESETS](fill=_F32x8(0.0))
+        self.custom_ddsp_decay = Array[Float32, FOLEY_MAX_CUSTOM_PRESETS](fill=Float32(0.065))
+        self.custom_count = 0
+
+    def register_foley_asset(mut self, asset: FoleyMaterialAsset) -> Int:
+        """Registers a `.flfoley` / `diff_audio`-fitted material for live zero-WAV runtime synthesis.
+        Returns a `material_id >= FOLEY_MAT_COUNT` usable in `trigger_impact` & `ACMD_FOLEY_IMPACT`."""
+        var idx = self.custom_count if self.custom_count < FOLEY_MAX_CUSTOM_PRESETS else (FOLEY_MAX_CUSTOM_PRESETS - 1)
+        var mid = FOLEY_MAT_COUNT + idx
+        var p = asset.preset
+        p.material_id = mid
+        self.custom_presets[idx] = p
+        self.custom_ddsp_bands[idx] = asset.noise_bands
+        self.custom_ddsp_decay[idx] = max(Float32(0.008), asset.noise_decay_sec)
+        if self.custom_count < FOLEY_MAX_CUSTOM_PRESETS:
+            self.custom_count += 1
+        return mid
 
     def reset(mut self):
         for i in range(FOLEY_MAX_IMPACT_VOICES):
@@ -906,17 +1000,36 @@ struct ModalFoleyBank(Copyable, Movable):
             self.stolen_count += 1
 
         var s = self._next_seed(pair_key ^ UInt64(material_id + 1))
-        self.impact_voices[slot].trigger(
-            material_id,
-            imp,
-            spd,
-            mass_kg,
-            pan,
-            self.sample_rate,
-            s,
-            other_material_id,
-            pair_key,
-        )
+        var custom_idx = material_id - FOLEY_MAT_COUNT
+        if custom_idx >= 0 and custom_idx < self.custom_count:
+            self.impact_voices[slot].trigger_preset(
+                self.custom_presets[custom_idx],
+                imp,
+                spd,
+                mass_kg,
+                pan,
+                self.sample_rate,
+                s,
+                other_material_id,
+                pair_key,
+            )
+            self.impact_voices[slot].configure_ddsp_noise(
+                self.custom_ddsp_bands[custom_idx],
+                self.custom_ddsp_decay[custom_idx],
+                self.sample_rate,
+            )
+        else:
+            self.impact_voices[slot].trigger(
+                material_id,
+                imp,
+                spd,
+                mass_kg,
+                pan,
+                self.sample_rate,
+                s,
+                other_material_id,
+                pair_key,
+            )
         self.trigger_count += 1
         return slot
 

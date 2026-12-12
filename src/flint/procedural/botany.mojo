@@ -148,6 +148,16 @@ def _orthonormal_perp(d: Vec3) -> Vec3:
     return d.cross(ref_v).normalized()
 
 
+def _rmf_transport_u(axis: Vec3, prev_u: Vec3) -> Vec3:
+    """Rotation-Minimizing Frame (RMF) parallel transport of `prev_u` onto the plane orthogonal to `axis`."""
+    if prev_u.length_squared() > Float32(1.0e-6):
+        var proj = prev_u - axis * prev_u.dot(axis)
+        var plen2 = proj.length_squared()
+        if plen2 > Float32(1.0e-6):
+            return proj * (Float32(1.0) / sqrt(plen2))
+    return _orthonormal_perp(axis)
+
+
 def _append_tapered_tube(
     mut mesh: NativeMesh,
     p0: Vec3,
@@ -160,14 +170,15 @@ def _append_tapered_tube(
     bark_r: UInt8,
     bark_g: UInt8,
     bark_b: UInt8,
-):
-    """Append one clean tapered tubular branch segment with Pivot-Painter wind weight in vertex alpha/UV."""
+    prev_u: Vec3 = Vec3(0.0, 0.0, 0.0),
+) -> Vec3:
+    """Append one twist-free RMF parallel-transported tapered tubular branch segment with Pivot-Painter wind weight."""
     var dv = p1 - p0
     var seg_len = dv.length()
     if seg_len < Float32(1.0e-4):
-        return
+        return prev_u
     var axis = dv * (Float32(1.0) / seg_len)
-    var t_u = _orthonormal_perp(axis)
+    var t_u = _rmf_transport_u(axis, prev_u)
     var t_v = axis.cross(t_u).normalized()
 
     var n_seg = max(4, segs)
@@ -224,6 +235,7 @@ def _append_tapered_tube(
         mesh.indices.append(i00)
         mesh.indices.append(i11)
         mesh.indices.append(i01)
+    return t_u
 
 
 # ---------------------------------------------------------------------------
@@ -402,8 +414,9 @@ def generate_living_tree(
         if p >= 0:
             acc_pow[p] += my_pow
 
-    # 5. Sweep tapered tubular `NativeMesh`, track obstacle clearance, and emit `FoliageAnchor`s
+    # 5. Sweep twist-free RMF tapered tubular `NativeMesh`, track obstacle clearance, and emit `FoliageAnchor`s
     var min_clear: Float32 = 1000.0
+    var node_u = List[Vec3](length=len(nodes), fill=Vec3(1.0, 0.0, 0.0))
     for ni in range(len(nodes)):
         if has_obs:
             var d_node = obstacle.eval(nodes[ni].pos)
@@ -413,7 +426,7 @@ def generate_living_tree(
         if p >= 0:
             var w0 = Float32(nodes[p].depth) / Float32(max(1, max_depth))
             var w1 = Float32(nodes[ni].depth) / Float32(max(1, max_depth))
-            _append_tapered_tube(
+            node_u[ni] = _append_tapered_tube(
                 out.mesh,
                 nodes[p].pos,
                 nodes[ni].pos,
@@ -425,6 +438,7 @@ def generate_living_tree(
                 UInt8(92),
                 UInt8(68),
                 UInt8(48),
+                node_u[p],
             )
         # Emit foliage sprig anchors on terminal twigs and high canopy nodes
         if nodes[ni].child_count == 0 or nodes[ni].depth >= max(2, max_depth - 2):
@@ -478,6 +492,7 @@ def generate_climbing_vines(
         ).normalized()
         var drooping = False
         var parent_idx = -1
+        var vine_u = Vec3(1.0, 0.0, 0.0)
 
         for st in range(steps_per_vine):
             var t_frac = Float32(st) / Float32(max(1, steps_per_vine - 1))
@@ -495,7 +510,7 @@ def generate_climbing_vines(
             out.nodes.append(BranchNode(pos, climb_dir, parent_idx, rad, st, 0))
             if parent_idx >= 0:
                 out.nodes[parent_idx].child_count += 1
-                _append_tapered_tube(
+                vine_u = _append_tapered_tube(
                     out.mesh,
                     out.nodes[parent_idx].pos,
                     pos,
@@ -507,6 +522,7 @@ def generate_climbing_vines(
                     UInt8(42),
                     UInt8(96),
                     UInt8(38),
+                    vine_u,
                 )
 
             # Emit ivy leaf anchors along stem

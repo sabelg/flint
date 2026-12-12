@@ -253,6 +253,131 @@ struct PartitionedConvolver(Copyable, Movable):
 
         self.fdl_head = (self.fdl_head + 1) % p_count
 
+    def clear_amortized_acc(mut self):
+        """Zeroes frequency-domain accumulator at the start of an amortized super-block."""
+        for k in range(self.fft_size):
+            self.acc_re[k] = Float32(0.0)
+            self.acc_im[k] = Float32(0.0)
+
+    def accum_fdl_range(mut self, p_start: Int, p_end: Int):
+        """Amortized FDL complex MAC over historical partitions `[p_start, p_end)` (with `p >= 1`)."""
+        var p_count = self.num_partitions
+        if p_count <= 1:
+            return
+        var lo = max(1, p_start)
+        var hi = min(p_count, p_end)
+        if lo >= hi:
+            return
+        var n_fft = self.fft_size
+        var half_n = n_fft >> 1
+        var half_vec = half_n & ~3
+        for p in range(lo, hi):
+            var slot = (self.fdl_head - p + p_count) % p_count
+            var x_off = slot * n_fft
+            var h_off = p * n_fft
+            var k = 0
+            while k < half_vec:
+                var xr = SIMD[DType.float32, 4](
+                    self.fdl_re[x_off + k], self.fdl_re[x_off + k + 1],
+                    self.fdl_re[x_off + k + 2], self.fdl_re[x_off + k + 3],
+                )
+                var xi = SIMD[DType.float32, 4](
+                    self.fdl_im[x_off + k], self.fdl_im[x_off + k + 1],
+                    self.fdl_im[x_off + k + 2], self.fdl_im[x_off + k + 3],
+                )
+                var hr = SIMD[DType.float32, 4](
+                    self.ir_re[h_off + k], self.ir_re[h_off + k + 1],
+                    self.ir_re[h_off + k + 2], self.ir_re[h_off + k + 3],
+                )
+                var hi_v = SIMD[DType.float32, 4](
+                    self.ir_im[h_off + k], self.ir_im[h_off + k + 1],
+                    self.ir_im[h_off + k + 2], self.ir_im[h_off + k + 3],
+                )
+                var pr = xr * hr - xi * hi_v
+                var pi = xr * hi_v + xi * hr
+                self.acc_re[k + 0] += pr[0]; self.acc_im[k + 0] += pi[0]
+                self.acc_re[k + 1] += pr[1]; self.acc_im[k + 1] += pi[1]
+                self.acc_re[k + 2] += pr[2]; self.acc_im[k + 2] += pi[2]
+                self.acc_re[k + 3] += pr[3]; self.acc_im[k + 3] += pi[3]
+                k += 4
+            while k <= half_n:
+                var xr = self.fdl_re[x_off + k]
+                var xi = self.fdl_im[x_off + k]
+                var hr = self.ir_re[h_off + k]
+                var hi_s = self.ir_im[h_off + k]
+                self.acc_re[k] += xr * hr - xi * hi_s
+                self.acc_im[k] += xr * hi_s + xi * hr
+                k += 1
+
+    def finish_amortized_block(mut self, input_block: List[Float32], mut output_block: List[Float32]):
+        """Completes an amortized super-block: forward FFT of current `input_block`, partition-0 MAC,
+        Hermitian mirror, IFFT, and overlap-add (bit-exact with `process_block`)."""
+        var b = self.block_size
+        var n_fft = self.fft_size
+        var p_count = self.num_partitions
+        if p_count == 0:
+            for k in range(b):
+                output_block[k] = Float32(0.0)
+            return
+        var in_n = min(b, len(input_block))
+        for k in range(in_n):
+            var s = input_block[k]
+            self.work_re[k] = s if isfinite(s) else Float32(0.0)
+            self.work_im[k] = Float32(0.0)
+        for k in range(in_n, n_fft):
+            self.work_re[k] = Float32(0.0)
+            self.work_im[k] = Float32(0.0)
+        fft_radix2(self.work_re, self.work_im, False)
+
+        var head_off = self.fdl_head * n_fft
+        for k in range(n_fft):
+            self.fdl_re[head_off + k] = self.work_re[k]
+            self.fdl_im[head_off + k] = self.work_im[k]
+
+        var half_n = n_fft >> 1
+        var half_vec = half_n & ~3
+        var k = 0
+        while k < half_vec:
+            var xr = SIMD[DType.float32, 4](
+                self.work_re[k], self.work_re[k + 1], self.work_re[k + 2], self.work_re[k + 3]
+            )
+            var xi = SIMD[DType.float32, 4](
+                self.work_im[k], self.work_im[k + 1], self.work_im[k + 2], self.work_im[k + 3]
+            )
+            var hr = SIMD[DType.float32, 4](
+                self.ir_re[k], self.ir_re[k + 1], self.ir_re[k + 2], self.ir_re[k + 3]
+            )
+            var hi_v = SIMD[DType.float32, 4](
+                self.ir_im[k], self.ir_im[k + 1], self.ir_im[k + 2], self.ir_im[k + 3]
+            )
+            var pr = xr * hr - xi * hi_v
+            var pi = xr * hi_v + xi * hr
+            self.acc_re[k + 0] += pr[0]; self.acc_im[k + 0] += pi[0]
+            self.acc_re[k + 1] += pr[1]; self.acc_im[k + 1] += pi[1]
+            self.acc_re[k + 2] += pr[2]; self.acc_im[k + 2] += pi[2]
+            self.acc_re[k + 3] += pr[3]; self.acc_im[k + 3] += pi[3]
+            k += 4
+        while k <= half_n:
+            var xr = self.work_re[k]
+            var xi = self.work_im[k]
+            var hr = self.ir_re[k]
+            var hi_s = self.ir_im[k]
+            self.acc_re[k] += xr * hr - xi * hi_s
+            self.acc_im[k] += xr * hi_s + xi * hr
+            k += 1
+
+        for m in range(1, half_n):
+            self.acc_re[n_fft - m] = self.acc_re[m]
+            self.acc_im[n_fft - m] = -self.acc_im[m]
+
+        fft_radix2(self.acc_re, self.acc_im, True)
+        for m in range(b):
+            var y = self.acc_re[m] + self.overlap[m]
+            output_block[m] = y if isfinite(y) else Float32(0.0)
+            self.overlap[m] = self.acc_re[b + m]
+
+        self.fdl_head = (self.fdl_head + 1) % p_count
+
     def swap_prebaked(
         mut self,
         num_partitions: Int,
@@ -834,23 +959,37 @@ struct NupolaConvolver(Copyable, Movable):
         var sub2 = self.block_counter & 15
         var in_n = min(b, len(input_block))
 
-        # 2. Tier 1 mid response [4*B, 16*B)
+        # 2. Tier 1 mid response [4*B, 16*B) — amortized FDL MACs across sub-blocks 0..2, FFT/p0/IFFT on sub 3
         if self.tier1.num_partitions > 0:
             var off1 = sub1 * b
             for i in range(b):
                 output_block[i] += self.t1_out[off1 + i]
                 self.t1_in[off1 + i] = input_block[i] if i < in_n else Float32(0.0)
-            if sub1 == 3:
-                self.tier1.process_block(self.t1_in, self.t1_out)
+            var p1_hist = self.tier1.num_partitions - 1
+            if sub1 == 0:
+                self.tier1.clear_amortized_acc()
+            if sub1 < 3 and p1_hist > 0:
+                var ps = 1 + (sub1 * p1_hist) // 3
+                var pe = 1 + ((sub1 + 1) * p1_hist) // 3
+                self.tier1.accum_fdl_range(ps, pe)
+            elif sub1 == 3:
+                self.tier1.finish_amortized_block(self.t1_in, self.t1_out)
 
-        # 3. Tier 2 long diffuse tail [16*B, end)
+        # 3. Tier 2 long diffuse tail [16*B, end) — amortized FDL MACs across sub-blocks 0..14, FFT/p0/IFFT on sub 15
         if self.tier2.num_partitions > 0:
             var off2 = sub2 * b
             for i in range(b):
                 output_block[i] += self.t2_out[off2 + i]
                 self.t2_in[off2 + i] = input_block[i] if i < in_n else Float32(0.0)
-            if sub2 == 15:
-                self.tier2.process_block(self.t2_in, self.t2_out)
+            var p2_hist = self.tier2.num_partitions - 1
+            if sub2 == 0:
+                self.tier2.clear_amortized_acc()
+            if sub2 < 15 and p2_hist > 0:
+                var ps = 1 + (sub2 * p2_hist) // 15
+                var pe = 1 + ((sub2 + 1) * p2_hist) // 15
+                self.tier2.accum_fdl_range(ps, pe)
+            elif sub2 == 15:
+                self.tier2.finish_amortized_block(self.t2_in, self.t2_out)
 
         self.block_counter += 1
 
@@ -1004,6 +1143,23 @@ struct FoaNupolaConvolver(Copyable, Movable):
         self.conv_z.load_ir(ir_z)
         self.conv_x.load_ir(ir_x)
 
+    def process_block(
+        mut self,
+        in_w: List[Float32],
+        in_y: List[Float32],
+        in_z: List[Float32],
+        in_x: List[Float32],
+        mut out_w: List[Float32],
+        mut out_y: List[Float32],
+        mut out_z: List[Float32],
+        mut out_x: List[Float32],
+    ):
+        """Convolves 4 planar FOA channels `(W, Y, Z, X)` through 4 amortized NUPOLA convolvers."""
+        self.conv_w.process_block(in_w, out_w)
+        self.conv_y.process_block(in_y, out_y)
+        self.conv_z.process_block(in_z, out_z)
+        self.conv_x.process_block(in_x, out_x)
+
     def process_mono_to_foa_block(mut self, mono_in: List[Float32], mut out_foa_interleaved: List[Float32]):
         """Convolves one mono `base_block` into a 4-channel interleaved ACN/SN3D FOA block."""
         var b = self.conv_w.base_block
@@ -1043,9 +1199,7 @@ def synthesize_multiband_room_ir(
     var ir_r = List[Float32](length=n, fill=Float32(0.0))
     var rng = DetRng(UInt64(seed if seed != 0 else 9001))
 
-    # Direct impulse
-    ir_l[0] = Float32(0.55)
-    ir_r[0] = Float32(0.55)
+    # Pure wet reverb IR: NO `ir[0]` direct-path spike (dry direct path is already rendered by emitters)
 
     # Geometry-coupled directional early reflections (equal-power stereo pan from arrival X)
     var n_er = len(acoustics.early_reflections)
@@ -1115,7 +1269,7 @@ def synthesize_multiband_foa_ir(
     var ir_x = List[Float32](length=n, fill=Float32(0.0))
     var rng = DetRng(UInt64(seed if seed != 0 else 9001))
 
-    ir_w[0] = Float32(0.55)
+    # Pure wet FOA IR: NO `ir_w[0]` direct-path spike (dry emitters feed FOA directly)
     for k in range(len(acoustics.early_reflections)):
         var er = acoustics.early_reflections[k]
         var idx = Int(er.delay_sec * sr)
@@ -1127,16 +1281,36 @@ def synthesize_multiband_foa_ir(
             ir_z[idx] += avg_g * d.y
             ir_x[idx] += avg_g * (-d.z)
 
+    # 3-band `CytomicSVF` split FOA diffuse tail: low (<350 Hz), mid (350-2600 Hz), high (>2600 Hz)
     var dec_lo = Float32(6.907755) / (rt_lo * sr)
     var dec_mid = Float32(6.907755) / (rt_mid * sr)
     var dec_hi = Float32(6.907755) / (rt_hi * sr)
+    var svf_lo_w = CytomicSVF(350.0, 0.707, sr); var svf_hi_w = CytomicSVF(2600.0, 0.707, sr)
+    var svf_lo_y = CytomicSVF(350.0, 0.707, sr); var svf_hi_y = CytomicSVF(2600.0, 0.707, sr)
+    var svf_lo_z = CytomicSVF(350.0, 0.707, sr); var svf_hi_z = CytomicSVF(2600.0, 0.707, sr)
+    var svf_lo_x = CytomicSVF(350.0, 0.707, sr); var svf_hi_x = CytomicSVF(2600.0, 0.707, sr)
+
     var start_tail = max(1, min(n - 1, Int(sr * Float32(0.014))))
     var scale = Float32(0.14) + acoustics.mean_scattering * Float32(0.08)
     for i in range(start_tail, n):
         var dt = Float32(i - start_tail)
-        var e = (exp(-dec_lo * dt) + exp(-dec_mid * dt) + exp(-dec_hi * dt)) * Float32(0.33333334) * scale
-        ir_w[i] += (rng.next_f32() * Float32(2.0) - Float32(1.0)) * e
-        ir_y[i] += (rng.next_f32() * Float32(2.0) - Float32(1.0)) * e * Float32(0.577)
-        ir_z[i] += (rng.next_f32() * Float32(2.0) - Float32(1.0)) * e * Float32(0.577)
-        ir_x[i] += (rng.next_f32() * Float32(2.0) - Float32(1.0)) * e * Float32(0.577)
+        var e_lo = exp(-dec_lo * dt)
+        var e_mid = exp(-dec_mid * dt)
+        var e_hi = exp(-dec_hi * dt)
+
+        var nw = rng.next_f32() * Float32(2.0) - Float32(1.0)
+        var lo_w = svf_lo_w.process(nw); _ = svf_hi_w.process(nw - lo_w)
+        ir_w[i] += (lo_w * e_lo + svf_hi_w.lp * e_mid + svf_hi_w.hp * e_hi) * scale
+
+        var ny = rng.next_f32() * Float32(2.0) - Float32(1.0)
+        var lo_y = svf_lo_y.process(ny); _ = svf_hi_y.process(ny - lo_y)
+        ir_y[i] += (lo_y * e_lo + svf_hi_y.lp * e_mid + svf_hi_y.hp * e_hi) * scale * Float32(0.577)
+
+        var nz = rng.next_f32() * Float32(2.0) - Float32(1.0)
+        var lo_z = svf_lo_z.process(nz); _ = svf_hi_z.process(nz - lo_z)
+        ir_z[i] += (lo_z * e_lo + svf_hi_z.lp * e_mid + svf_hi_z.hp * e_hi) * scale * Float32(0.577)
+
+        var nx = rng.next_f32() * Float32(2.0) - Float32(1.0)
+        var lo_x = svf_lo_x.process(nx); _ = svf_hi_x.process(nx - lo_x)
+        ir_x[i] += (lo_x * e_lo + svf_hi_x.lp * e_mid + svf_hi_x.hp * e_hi) * scale * Float32(0.577)
     return (ir_w^, ir_y^, ir_z^, ir_x^)

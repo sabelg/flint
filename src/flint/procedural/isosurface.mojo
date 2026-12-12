@@ -25,10 +25,11 @@ Extractors (both produce watertight, outward-facing triangle meshes for closed l
 Conventions: `inside_negative = True` treats `value < level` as solid (signed distance fields);
 pass False for occupancy / density fields where larger means inside.
 """
-from std.math import abs, max, min, sqrt
+from std.math import abs, floor, max, min, sqrt
 from flint.core.math import Vec3
 from flint.assets.model import NativeMesh
 from flint.assets.mesh_kit import EdgeMap, recompute_normals, unit
+from flint.procedural.subd import SubdCage, subdivide_to_mesh
 
 
 comptime BRICK: Int = 8
@@ -636,3 +637,163 @@ def dual_contouring(g: SdfGrid, level: Float32 = 0.0, inside_negative: Bool = Tr
 def dual_contouring_sparse(s: SparseSdfGrid, level: Float32 = 0.0, regularization: Float64 = 0.02) -> NativeMesh:
     var cells = _sparse_cells(s)
     return _dc_run(s, cells, level, True, regularization)
+
+
+def _closest_point_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Tuple[Vec3, Int]:
+    """Ericson closest point on triangle `(a,b,c)` plus Voronoi region code (`0=face, 1..3=vert, 4..6=edge`)."""
+    var ab = b - a
+    var ac = c - a
+    var ap = p - a
+    var d1 = ab.dot(ap)
+    var d2 = ac.dot(ap)
+    if d1 <= Float32(0.0) and d2 <= Float32(0.0):
+        return (a, 1)
+    var bp = p - b
+    var d3 = ab.dot(bp)
+    var d4 = ac.dot(bp)
+    if d3 >= Float32(0.0) and d4 <= d3:
+        return (b, 2)
+    var vc = d1 * d4 - d3 * d2
+    if vc <= Float32(0.0) and d1 >= Float32(0.0) and d3 <= Float32(0.0):
+        var v = d1 / max(Float32(1e-12), d1 - d3)
+        return (a + ab * v, 4)
+    var cp = p - c
+    var d5 = ab.dot(cp)
+    var d6 = ac.dot(cp)
+    if d6 >= Float32(0.0) and d5 <= d6:
+        return (c, 3)
+    var vb = d5 * d2 - d1 * d6
+    if vb <= Float32(0.0) and d2 >= Float32(0.0) and d6 <= Float32(0.0):
+        var w = d2 / max(Float32(1e-12), d2 - d6)
+        return (a + ac * w, 6)
+    var va = d3 * d6 - d5 * d4
+    if va <= Float32(0.0) and (d4 - d3) >= Float32(0.0) and (d5 - d6) >= Float32(0.0):
+        var w = (d4 - d3) / max(Float32(1e-12), (d4 - d3) + (d5 - d6))
+        return (b + (c - b) * w, 5)
+    var denom = Float32(1.0) / max(Float32(1e-12), va + vb + vc)
+    var v = vb * denom
+    var w = vc * denom
+    return (a + ab * v + ac * w, 0)
+
+
+@always_inline
+def _mesh_vpos(mesh: NativeMesh, idx: Int) -> Vec3:
+    var k = idx * 3
+    return Vec3(mesh.positions[k], mesh.positions[k + 1], mesh.positions[k + 2])
+
+
+def voxelize_mesh_to_sparse_sdf(
+    mesh: NativeMesh,
+    spacing: Float32 = 0.05,
+    band_voxels: Int = 3,
+) -> SparseSdfGrid:
+    """Narrow-band exact signed-distance voxelizer from any closed `NativeMesh` into `SparseSdfGrid`.
+    Uses angle-weighted vertex/face pseudo-normals (`Baerentzen & Aanaes 2005`) for robust sign
+    determination and allocates only surface-adjacent `8^3` bricks."""
+    var sp = max(Float32(1e-4), spacing)
+    var band = max(2, band_voxels)
+    var band_m = Float32(band) * sp
+    var n_verts = len(mesh.positions) // 3
+    var n_tris = len(mesh.indices) // 3
+    if n_verts == 0 or n_tris == 0:
+        return SparseSdfGrid(Vec3(), sp, band_m * Float32(2.0))
+
+    var bmin = _mesh_vpos(mesh, 0)
+    var bmax = _mesh_vpos(mesh, 0)
+    for i in range(1, n_verts):
+        var p = _mesh_vpos(mesh, i)
+        bmin = Vec3(min(bmin.x, p.x), min(bmin.y, p.y), min(bmin.z, p.z))
+        bmax = Vec3(max(bmax.x, p.x), max(bmax.y, p.y), max(bmax.z, p.z))
+    var origin = bmin - Vec3(band_m + sp, band_m + sp, band_m + sp)
+
+    # Precompute face normals & angle-weighted vertex pseudo-normals for exact sign
+    var v_norm = List[Vec3](length=n_verts, fill=Vec3())
+    var f_norm = List[Vec3](capacity=n_tris)
+    for t in range(n_tris):
+        var ia = mesh.indices[t * 3]
+        var ib = mesh.indices[t * 3 + 1]
+        var ic = mesh.indices[t * 3 + 2]
+        if ia < 0 or ib < 0 or ic < 0 or ia >= n_verts or ib >= n_verts or ic >= n_verts:
+            f_norm.append(Vec3(0.0, 1.0, 0.0))
+            continue
+        var a = _mesh_vpos(mesh, ia)
+        var b = _mesh_vpos(mesh, ib)
+        var c = _mesh_vpos(mesh, ic)
+        var fn_vec = unit((b - a).cross(c - a))
+        f_norm.append(fn_vec)
+        var eab = unit(b - a)
+        var eac = unit(c - a)
+        var ebc = unit(c - b)
+        var wa = Float32(1.0) - max(Float32(-1.0), min(Float32(1.0), eab.dot(eac)))
+        var wb = Float32(1.0) - max(Float32(-1.0), min(Float32(1.0), (-eab).dot(ebc)))
+        var wc = Float32(1.0) - max(Float32(-1.0), min(Float32(1.0), (-eac).dot(-ebc)))
+        v_norm[ia] = v_norm[ia] + fn_vec * max(Float32(0.05), wa)
+        v_norm[ib] = v_norm[ib] + fn_vec * max(Float32(0.05), wb)
+        v_norm[ic] = v_norm[ic] + fn_vec * max(Float32(0.05), wc)
+    for i in range(n_verts):
+        v_norm[i] = unit(v_norm[i])
+
+    var bg = band_m * Float32(2.0)
+    var grid = SparseSdfGrid(origin, sp, bg)
+    var inv_sp = Float32(1.0) / sp
+
+    for t in range(n_tris):
+        var ia = mesh.indices[t * 3]
+        var ib = mesh.indices[t * 3 + 1]
+        var ic = mesh.indices[t * 3 + 2]
+        if ia < 0 or ib < 0 or ic < 0 or ia >= n_verts or ib >= n_verts or ic >= n_verts:
+            continue
+        var a = _mesh_vpos(mesh, ia)
+        var b = _mesh_vpos(mesh, ib)
+        var c = _mesh_vpos(mesh, ic)
+        var tmin = Vec3(min(a.x, min(b.x, c.x)), min(a.y, min(b.y, c.y)), min(a.z, min(b.z, c.z)))
+        var tmax = Vec3(max(a.x, max(b.x, c.x)), max(a.y, max(b.y, c.y)), max(a.z, max(b.z, c.z)))
+        var ix0 = Int(floor((tmin.x - band_m - origin.x) * inv_sp))
+        var iy0 = Int(floor((tmin.y - band_m - origin.y) * inv_sp))
+        var iz0 = Int(floor((tmin.z - band_m - origin.z) * inv_sp))
+        var ix1 = Int(floor((tmax.x + band_m - origin.x) * inv_sp)) + 1
+        var iy1 = Int(floor((tmax.y + band_m - origin.y) * inv_sp)) + 1
+        var iz1 = Int(floor((tmax.z + band_m - origin.z) * inv_sp)) + 1
+        var fn_vec = f_norm[t]
+        var na = v_norm[ia]
+        var nb = v_norm[ib]
+        var nc = v_norm[ic]
+        for iz in range(iz0, iz1 + 1):
+            for iy in range(iy0, iy1 + 1):
+                for ix in range(ix0, ix1 + 1):
+                    var wp = grid.point(ix, iy, iz)
+                    var cp_reg = _closest_point_on_tri(wp, a, b, c)
+                    var diff = wp - cp_reg[0]
+                    var dist = sqrt(diff.dot(diff))
+                    if dist > band_m:
+                        continue
+                    var cur = grid.value(ix, iy, iz)
+                    if dist < abs(cur):
+                        var reg = cp_reg[1]
+                        var pnorm = fn_vec
+                        if reg == 1:
+                            pnorm = na
+                        elif reg == 2:
+                            pnorm = nb
+                        elif reg == 3:
+                            pnorm = nc
+                        elif reg == 4:
+                            pnorm = unit(na + nb)
+                        elif reg == 5:
+                            pnorm = unit(nb + nc)
+                        elif reg == 6:
+                            pnorm = unit(nc + na)
+                        var signed_d = -dist if diff.dot(pnorm) < Float32(0.0) else dist
+                        grid.set(ix, iy, iz, signed_d)
+    return grid^
+
+
+def voxelize_subd_to_sparse_sdf(
+    cage: SubdCage,
+    subd_levels: Int = 2,
+    spacing: Float32 = 0.05,
+    band_voxels: Int = 3,
+) -> SparseSdfGrid:
+    """Subdivides a Catmull-Clark `SubdCage` and voxelizes the resulting limit mesh into `SparseSdfGrid`."""
+    var mesh = subdivide_to_mesh(cage, subd_levels)
+    return voxelize_mesh_to_sparse_sdf(mesh, spacing, band_voxels)

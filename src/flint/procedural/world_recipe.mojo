@@ -41,6 +41,7 @@ from flint.procedural.weathering import (
 from flint.procedural.terrain_graph import (
     HydraulicErosionConfig,
     PagedTerrainAtlas,
+    PagedTerrainStreamer,
     SplineCarveResult,
     SplineNetworkGraph,
     TerrainField,
@@ -48,6 +49,7 @@ from flint.procedural.terrain_graph import (
     ThermalErosionConfig,
 )
 from flint.procedural.geology import StrataColumn
+from flint.procedural.foliage import EcologyBatchRenderer
 from flint.procedural.forest_succession import ForestSuccessionResult
 from flint.procedural.brush_level import BrushLevel, BrushPlane, BrushSolid
 from flint.procedural.layout_solver import (
@@ -315,7 +317,9 @@ struct RecipeNodeArtifact(Copyable, Movable):
     var splat_u24: List[UInt32]
     var exclusion_zones: List[BiomeExclusionZone]
     var paged_atlas: PagedTerrainAtlas
+    var terrain_streamer: PagedTerrainStreamer
     var ecology_result: ForestSuccessionResult
+    var ecology_batches: EcologyBatchRenderer
     var layout_result: LayoutSolveResult
     var urban_block: UrbanBlockOutput
 
@@ -332,7 +336,9 @@ struct RecipeNodeArtifact(Copyable, Movable):
         self.splat_u24 = List[UInt32]()
         self.exclusion_zones = List[BiomeExclusionZone]()
         self.paged_atlas = PagedTerrainAtlas(1, 1, 8, 1, 4.0)
+        self.terrain_streamer = PagedTerrainStreamer()
         self.ecology_result = ForestSuccessionResult()
+        self.ecology_batches = EcologyBatchRenderer()
         self.layout_result = LayoutSolveResult()
         self.urban_block = UrbanBlockOutput()
 
@@ -384,7 +390,9 @@ struct WorldRecipeOutput(Copyable, Movable):
     var bridge_count: Int
     var brush_level_mesh: NativeMesh
     var paged_terrain_atlas: PagedTerrainAtlas
+    var terrain_streamer: PagedTerrainStreamer
     var ecology_result: ForestSuccessionResult
+    var ecology_batches: EcologyBatchRenderer
     var layout_result: LayoutSolveResult
     var urban_block_mesh: NativeMesh
 
@@ -410,7 +418,9 @@ struct WorldRecipeOutput(Copyable, Movable):
         self.bridge_count = 0
         self.brush_level_mesh = NativeMesh()
         self.paged_terrain_atlas = PagedTerrainAtlas(1, 1, 8, 1, 4.0)
+        self.terrain_streamer = PagedTerrainStreamer()
         self.ecology_result = ForestSuccessionResult()
+        self.ecology_batches = EcologyBatchRenderer()
         self.layout_result = LayoutSolveResult()
         self.urban_block_mesh = NativeMesh()
 
@@ -742,11 +752,13 @@ struct WorldRecipeGraph(Copyable, Movable):
                 out.layout_result = self.cache.entries[nid].layout_result.copy()
             elif op == RECIPE_OP_PAGED_TERRAIN:
                 out.paged_terrain_atlas = self.cache.entries[nid].paged_atlas.copy()
+                out.terrain_streamer = self.cache.entries[nid].terrain_streamer.copy()
                 out.terrain_mesh = self.cache.entries[nid].mesh.copy()
                 out.terrain_field = self.cache.entries[nid].terrain.copy()
                 out.heightfield = self.cache.entries[nid].heightfield.copy()
             elif op == RECIPE_OP_ECOLOGY:
                 out.ecology_result = self.cache.entries[nid].ecology_result.copy()
+                out.ecology_batches = self.cache.entries[nid].ecology_batches.copy()
                 out.scatter_result = self.cache.entries[nid].scatter_result.copy()
             elif op == RECIPE_OP_URBAN_BLOCK:
                 out.urban_block_mesh = self.cache.entries[nid].mesh.copy()
@@ -792,15 +804,32 @@ struct WorldRecipeGraph(Copyable, Movable):
             art.terrain = tf^
 
         elif nd.op_kind == RECIPE_OP_SPLINE_CARVE:
-            var src = self._find_upstream_op(nd, RECIPE_OP_TERRAIN)
-            var tf = self.cache.entries[src].terrain.copy() if src >= 0 else TerrainField(16, 16, 2.0)
-            var carved = self.splines.carve(tf)
-            art.mesh = tf.to_native_mesh()
-            art.heightfield = carved.heightfield.copy()
-            art.exclusion_zones = carved.exclusion_zones.copy()
-            art.splat_u24 = tf.splat_u24.copy()
-            art.spline_result = carved^
-            art.terrain = tf^
+            var paged_src = self._find_upstream_op(nd, RECIPE_OP_PAGED_TERRAIN)
+            if paged_src >= 0 and len(self.cache.entries[paged_src].paged_atlas.tiles) > 0:
+                var atlas = self.cache.entries[paged_src].paged_atlas.copy()
+                var carved = atlas.carve_splines(self.splines)
+                var cam = Vec3(atlas.world_size_x_m() * Float32(0.5), Float32(80.0), atlas.world_size_z_m() * Float32(0.5))
+                var streamer = PagedTerrainStreamer()
+                _ = streamer.update(atlas, cam, Float32(3.0))
+                art.mesh = streamer.build_combined_mesh()
+                var tf0 = atlas.extract_tile_terrain_field(0, 0)
+                art.heightfield = tf0.to_heightfield_collider()
+                art.exclusion_zones = carved.exclusion_zones.copy()
+                art.splat_u24 = tf0.splat_u24.copy()
+                art.spline_result = carved^
+                art.terrain = tf0^
+                art.terrain_streamer = streamer^
+                art.paged_atlas = atlas^
+            else:
+                var src = self._find_upstream_op(nd, RECIPE_OP_TERRAIN)
+                var tf = self.cache.entries[src].terrain.copy() if src >= 0 else TerrainField(16, 16, 2.0)
+                var carved = self.splines.carve(tf)
+                art.mesh = tf.to_native_mesh()
+                art.heightfield = carved.heightfield.copy()
+                art.exclusion_zones = carved.exclusion_zones.copy()
+                art.splat_u24 = tf.splat_u24.copy()
+                art.spline_result = carved^
+                art.terrain = tf^
 
         elif nd.op_kind == RECIPE_OP_SDF_PROP:
             var res_n = max(8, min(40, Int(nd.get_param("resolution", 14.0))))
@@ -930,20 +959,25 @@ struct WorldRecipeGraph(Copyable, Movable):
             if passes > 0:
                 _ = atlas.erode_paged_atlas(passes, 2, 120, nd.seed)
             var cam = Vec3(atlas.world_size_x_m() * Float32(0.5), hs, atlas.world_size_z_m() * Float32(0.5))
-            art.mesh = atlas.build_cdlod_mesh(cam, Float32(320.0), Float32(3.0))
+            var streamer = PagedTerrainStreamer(Float32(320.0), Float32(256.0))
+            _ = streamer.update(atlas, cam, Float32(3.0))
+            art.mesh = streamer.build_combined_mesh()
             var tf0 = atlas.extract_tile_terrain_field(0, 0)
             art.heightfield = tf0.to_heightfield_collider()
             art.terrain = tf0^
+            art.terrain_streamer = streamer^
             art.paged_atlas = atlas^
 
         elif nd.op_kind == RECIPE_OP_ECOLOGY:
-            var surf_src = self._find_upstream_op(nd, RECIPE_OP_PAGED_TERRAIN)
+            var surf_src = self._find_upstream_op(nd, RECIPE_OP_SPLINE_CARVE)
             if surf_src < 0:
-                surf_src = self._find_upstream_op(nd, RECIPE_OP_SPLINE_CARVE)
+                surf_src = self._find_upstream_op(nd, RECIPE_OP_PAGED_TERRAIN)
             if surf_src < 0:
                 surf_src = self._find_upstream_op(nd, RECIPE_OP_TERRAIN)
             var gens = max(1, min(10, Int(nd.get_param("generations", Float32(4.0)))))
             var max_p = max(16, min(2048, Int(nd.get_param("max_plants", Float32(256.0)))))
+            var mesh_dist = max(Float32(20.0), nd.get_param("lod_mesh_dist", Float32(80.0)))
+            var diss_dist = max(mesh_dist + Float32(10.0), nd.get_param("lod_dissolve_dist", Float32(120.0)))
             var bg = BiomeScatterGraph(nd.seed)
             for k in range(len(nd.inputs)):
                 var src = nd.inputs[k]
@@ -951,15 +985,35 @@ struct WorldRecipeGraph(Copyable, Movable):
                     for z_i in range(len(self.cache.entries[src].exclusion_zones)):
                         bg.add_exclusion(self.cache.entries[src].exclusion_zones[z_i].copy())
             if surf_src >= 0 and self.cache.entries[surf_src].mesh.triangle_count() > 0:
+                ref src_tf = self.cache.entries[surf_src].terrain
                 var eco = bg.evaluate_with_succession(
                     self.cache.entries[surf_src].mesh,
                     nd.payload.biome_name,
                     gens,
                     max_p,
                     24,
+                    src_tf.width,
+                    src_tf.height,
+                    src_tf.origin,
+                    src_tf.cell_size,
+                    src_tf.wetness,
+                    src_tf.river_mask,
                 )
                 art.scatter_result = eco[0].copy()
                 art.ecology_result = eco[1].copy()
+                var cam_pos = Vec3(
+                    src_tf.origin.x + Float32(src_tf.width) * src_tf.cell_size * Float32(0.5),
+                    Float32(10.0),
+                    src_tf.origin.z + Float32(src_tf.height) * src_tf.cell_size * Float32(0.5),
+                )
+                _ = art.ecology_batches.build_batches(
+                    art.ecology_result,
+                    cam_pos,
+                    mesh_dist,
+                    diss_dist,
+                    nd.seed,
+                    False,
+                )
 
         elif nd.op_kind == RECIPE_OP_URBAN_BLOCK:
             var bw = max(Float32(12.0), nd.get_param("block_w", Float32(48.0)))

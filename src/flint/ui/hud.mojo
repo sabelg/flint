@@ -15,15 +15,24 @@ from std.collections import List
 from std.math import isfinite, max, min
 from flint.input.input_map import InputMap
 from flint.text.catalog import format_locale_int
-from flint.text.rich_text import resolve_rich_button_prompt
+from flint.text.rich_text import (
+    SPAN_BUTTON,
+    layout_rich_shaped,
+    parse_rich,
+    resolve_rich_button_prompt,
+)
 from flint.ui.button_glyphs import (
+    CTRL_SYM_NONE,
     PAD_LAYOUT_SONY,
     PAD_LAYOUT_SWITCH,
     PAD_LAYOUT_XBOX,
     ResolvedButtonGlyph,
+    SHAPE_FACE,
     SHAPE_KEYCAP,
     action_id,
+    controller_symbol_id,
     glyph_from_input_map,
+    pad_badge_label,
     pad_button,
     resolve_button_glyph_from_input_map,
 )
@@ -242,6 +251,62 @@ def hud_subtitles(
     var pad_x = Float32(14.0) * a11y.effective_hud_scale()
     var pad_y = Float32(8.0) * a11y.effective_hud_scale()
     var max_text_w = max(Float32(120.0), sw - Float32(32.0) - pad_x * Float32(2.0))
+
+    # Route through `layout_rich_shaped` whenever a TrueType/shaper font is active so BiDi/RTL,
+    # CJK line breaking, and inline `[btn=...]` prompts render accurately in subtitles.
+    if ctx.font.valid and (ctx.font.has_source or len(ctx.font.fallbacks) > 0):
+        ctx.font.sync_shaper()
+        var has_display = ctx.display_font.valid
+        if has_display:
+            ctx.display_font.sync_shaper()
+        var eff_layout = ctx.pad_layout if ctx.pad_layout >= 0 else (PAD_LAYOUT_SONY if ctx.pad_sony else PAD_LAYOUT_XBOX)
+        var max_w = Float32(120.0)
+        var total_h = Float32(0.0)
+        var entry_heights = List[Float32]()
+        var entry_layouts = List[Int]()
+        var markups = List[String]()
+        for i in range(len(queue.entries)):
+            ref e = queue.entries[i]
+            var markup = (e.speaker + ": " + e.text) if e.speaker.byte_length() > 0 else e.text
+            markups.append(markup)
+            var spans = parse_rich(markup, ctx.action_prompts, ctx.action_glyphs)
+            var rls = layout_rich_shaped(spans, ctx.font, ctx.display_font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout) if has_display else layout_rich_shaped(spans, ctx.font, ctx.font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout)
+            if rls.width > max_w:
+                max_w = rls.width
+            var eh = max(line_h, rls.height)
+            entry_heights.append(eh)
+            total_h += eh
+            entry_layouts.append(i)
+        var box_w = min(sw - Float32(32.0), max_w + pad_x * Float32(2.0))
+        var box_h = max(line_h, total_h) + pad_y * Float32(2.0)
+        var bx = ox + (sw - box_w) * Float32(0.5)
+        var by = oy + sh - box_h - Float32(44.0) * a11y.effective_hud_scale()
+        ctx.draw_list.add_glass_lens(
+            bx, by, box_w, box_h, a11y.panel_bg(), a11y.panel_border(),
+            Float32(8.0), Float32(1.45), Float32(0.02), Float32(8.0), Float32(0.0),
+        )
+        var cy = by + pad_y
+        for i in range(len(entry_layouts)):
+            var spans = parse_rich(markups[i], ctx.action_prompts, ctx.action_glyphs)
+            var rls = layout_rich_shaped(spans, ctx.font, ctx.display_font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout) if has_display else layout_rich_shaped(spans, ctx.font, ctx.font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout)
+            for ri in range(len(rls.runs)):
+                ref run = rls.runs[ri]
+                var rx = bx + pad_x + run.x
+                var ry = cy + run.baseline - run.px * Float32(0.82)
+                if run.kind == SPAN_BUTTON:
+                    ctx._draw_prompt(run.action, run.button_label, rx, ry, run.width, run.px, run.button_shape, run.button_id, run.button_color)
+                else:
+                    var col = a11y.text_primary()
+                    if run.color >= 0:
+                        col = rgba8((run.color >> 16) & 0xFF, (run.color >> 8) & 0xFF, run.color & 0xFF, 255)
+                    elif ri == 0 and queue.entries[i].speaker.byte_length() > 0:
+                        col = queue.entries[i].speaker_color_rgba
+                    if run.face == 1 and has_display:
+                        UiContext._emit_shaped_glyphs(ctx.draw_list, ctx.font_slot, ctx.display_font, run.glyphs, rx, cy + run.baseline, run.px, col)
+                    else:
+                        UiContext._emit_shaped_glyphs(ctx.draw_list, ctx.font_slot, ctx.font, run.glyphs, rx, cy + run.baseline, run.px, col)
+            cy += entry_heights[i]
+        return len(ctx.draw_list.prims) - start_prims
 
     var wrapped_lines = List[String]()
     var wrapped_speakers = List[String]()
@@ -614,20 +679,62 @@ def _draw_hud_prompt_badge(
     cy: Float32,
     font_px: Float32,
     high_contrast: Bool,
+    pad_layout: Int = -1,
 ) -> Float32:
-    """Draws a controller symbol (`add_controller_symbol`) for gamepad bindings or keycap for KBM."""
+    """Draws a renderer `PRIM_CONTROLLER_SYMBOL` (0..7) for Xbox/Sony face buttons, a styled pill badge
+    for Switch/shoulder/trigger/d-pad/stick buttons, or a keycap for KBM bindings."""
+    var eff_layout = pad_layout if pad_layout >= 0 else (
+        ctx.pad_layout if ctx.pad_layout >= 0 else (PAD_LAYOUT_SONY if ctx.pad_sony else PAD_LAYOUT_XBOX)
+    )
     if glyph.shape != SHAPE_KEYCAP and glyph.button_id >= 0:
-        var sz = font_px * Float32(1.6)
-        ctx.draw_list.add_controller_symbol(
-            glyph.button_id,
-            x,
-            cy - sz * Float32(0.5),
-            sz,
-            sz,
-            UInt32(0xFF000000) | glyph.color_rgb,
+        var sym_id = controller_symbol_id(glyph.button_id, eff_layout)
+        if sym_id != CTRL_SYM_NONE:
+            var sz = font_px * Float32(1.6)
+            ctx.draw_list.add_controller_symbol(
+                sym_id,
+                x,
+                cy - sz * Float32(0.5),
+                sz,
+                sz,
+                UInt32(0xFF000000) | glyph.color_rgb,
+            )
+            return sz
+        var lbl = glyph.label if glyph.label.byte_length() > 0 else pad_badge_label(glyph.button_id, eff_layout)
+        var tw = ctx._measure_text(lbl, font_px)
+        var w = max(font_px * Float32(1.75), tw + Float32(10.0))
+        var h = font_px + Float32(6.0)
+        var y = cy - h * Float32(0.5)
+        var rad = h * Float32(0.5) if (glyph.shape == SHAPE_FACE or eff_layout == PAD_LAYOUT_SWITCH) else Float32(4.0)
+        var bg = (UInt32(0xFF000000) | glyph.color_rgb) if glyph.shape == SHAPE_FACE else (
+            rgba8(24, 30, 42, 245) if high_contrast else rgba8(24, 30, 44, 232)
         )
-        return sz
+        var brd = rgba8(236, 242, 255, 240) if high_contrast else rgba8(130, 148, 178, 170)
+        ctx.draw_list.add_rect_styled(
+            x, y, w, h, bg, brd, rad, Float32(1.0), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL
+        )
+        ctx._draw_text(
+            lbl,
+            x + (w - tw) * Float32(0.5),
+            y + (h - font_px) * Float32(0.5),
+            font_px,
+            rgba8(248, 250, 255, 255),
+        )
+        return w
     return _draw_hud_keycap(ctx, glyph.label, x, cy, font_px, high_contrast)
+
+
+def _measure_hud_prompt_badge_w(
+    ctx: UiContext,
+    glyph: ResolvedButtonGlyph,
+    font_px: Float32,
+    pad_layout: Int,
+) -> Float32:
+    if glyph.shape != SHAPE_KEYCAP and glyph.button_id >= 0:
+        if controller_symbol_id(glyph.button_id, pad_layout) != CTRL_SYM_NONE:
+            return font_px * Float32(1.6)
+        var lbl = glyph.label if glyph.label.byte_length() > 0 else pad_badge_label(glyph.button_id, pad_layout)
+        return max(font_px * Float32(1.75), ctx._measure_text(lbl, font_px) + Float32(10.0))
+    return max(Float32(20.0), ctx._measure_text(glyph.label, font_px) + Float32(10.0))
 
 
 def game_hud_with_input_map(
@@ -689,8 +796,8 @@ def game_hud_with_input_map(
             var lbl1 = ctx.catalog.message_or("hud.pause", "Pause")
             var sep = String("·")
             var lbl2 = ctx.catalog.message_or("hud.eject", "Eject")
-            var k1_w = k_sz * Float32(1.6) if (p_rg.shape != SHAPE_KEYCAP and p_rg.button_id >= 0) else max(Float32(20.0), ctx._measure_text(p_rg.label, k_sz) + Float32(10.0))
-            var k2_w = k_sz * Float32(1.6) if (e_rg.shape != SHAPE_KEYCAP and e_rg.button_id >= 0) else max(Float32(20.0), ctx._measure_text(e_rg.label, k_sz) + Float32(10.0))
+            var k1_w = _measure_hud_prompt_badge_w(ctx, p_rg, k_sz, eff_layout)
+            var k2_w = _measure_hud_prompt_badge_w(ctx, e_rg, k_sz, eff_layout)
             var t1_w = ctx._measure_text(lbl1, t_sz)
             var sep_w = ctx._measure_text(sep, t_sz)
             var t2_w = ctx._measure_text(lbl2, t_sz)
@@ -703,13 +810,13 @@ def game_hud_with_input_map(
             var col_muted = rgba8(210, 218, 232, 235) if a11y.high_contrast else rgba8(152, 162, 178, 220)
             ctx.draw_list.add_glass_lens(hx, hy, hint_w, hint_h, a11y.panel_bg(), a11y.panel_border(), hint_h * Float32(0.5), Float32(1.45), Float32(0.02), Float32(4.0), Float32(0.0))
             var cx = hx + Float32(8.0)
-            cx += _draw_hud_prompt_badge(ctx, p_rg, cx, hcy, k_sz, a11y.high_contrast) + Float32(5.0)
+            cx += _draw_hud_prompt_badge(ctx, p_rg, cx, hcy, k_sz, a11y.high_contrast, eff_layout) + Float32(5.0)
             var t_base = hcy + t_sz * Float32(0.34)
             ctx._draw_text(lbl1, cx, t_base - t_sz * Float32(0.82), t_sz, col_secondary)
             cx += t1_w + Float32(9.0)
             ctx._draw_text(sep, cx, t_base - t_sz * Float32(0.82), t_sz, col_muted)
             cx += sep_w + Float32(9.0)
-            cx += _draw_hud_prompt_badge(ctx, e_rg, cx, hcy, k_sz, a11y.high_contrast) + Float32(5.0)
+            cx += _draw_hud_prompt_badge(ctx, e_rg, cx, hcy, k_sz, a11y.high_contrast, eff_layout) + Float32(5.0)
             ctx._draw_text(lbl2, cx, t_base - t_sz * Float32(0.82), t_sz, col_secondary)
         prims += len(ctx.draw_list.prims) - start_p
     return prims

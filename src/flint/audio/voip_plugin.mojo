@@ -51,6 +51,7 @@ from flint.ecs.world import (
     World,
     comp_hash64,
 )
+from flint.net.crypto import AeadKey
 from flint.net.voip import (
     HangoverVad,
     NlmsEchoCanceller,
@@ -63,6 +64,7 @@ from flint.net.voip import (
     VoipJitterBuffer,
     VoipPeerAoi,
     encode_voice_frame,
+    encode_voice_frame_opus,
     filter_voip_aoi_recipients,
     voice_frame_rms,
 )
@@ -183,6 +185,10 @@ struct VoipRuntimeResource(Resource, Movable):
     var frames_suppressed_vad: Int
     var active_talkers: Int
     var auto_capture: Bool
+    var use_opus_codec: Bool
+    var voip_aead_enabled: Bool
+    var voip_aead_key: AeadKey
+    var voip_aead_salt: UInt32
 
     def __init__(
         out self,
@@ -217,6 +223,16 @@ struct VoipRuntimeResource(Resource, Movable):
         self.frames_suppressed_vad = 0
         self.active_talkers = 0
         self.auto_capture = True
+        self.use_opus_codec = True
+        self.voip_aead_enabled = False
+        self.voip_aead_key = AeadKey()
+        self.voip_aead_salt = UInt32(0)
+
+    def set_voice_aead_key(mut self, key: AeadKey, nonce_salt: UInt32 = 0):
+        """Enables ChaCha20-Poly1305 AEAD encryption on wideband Opus VOIP frames."""
+        self.voip_aead_key = key
+        self.voip_aead_salt = nonce_salt
+        self.voip_aead_enabled = True
 
     def open_loopback_mic(mut self):
         self.capture.open_loopback(self.sample_rate, 1, self.frame_samples)
@@ -262,7 +278,18 @@ struct VoipRuntimeResource(Resource, Movable):
             if self.vad_enabled and not self.vad.process_frame(clean_pcm):
                 self.frames_suppressed_vad += 1
                 continue
-            var adpcm = encode_voice_frame(clean_pcm, self.local_seq)
+            var key_opt: Optional[AeadKey] = self.voip_aead_key if self.voip_aead_enabled else None
+            var encoded_voice = (
+                encode_voice_frame_opus(
+                    clean_pcm,
+                    self.local_seq,
+                    self.sample_rate,
+                    key_opt,
+                    self.voip_aead_salt,
+                )
+                if self.use_opus_codec
+                else encode_voice_frame(clean_pcm, self.local_seq)
+            )
             var pkt = VoipChannelPacket(
                 self.local_talker_id,
                 self.local_channel,
@@ -270,7 +297,7 @@ struct VoipRuntimeResource(Resource, Movable):
                 self.local_seq,
                 local_pos,
                 max_range,
-                adpcm^,
+                encoded_voice^,
             )
             self.outbound_queue.append(pkt.encode())
             self.local_seq = UInt16((Int(self.local_seq) + 1) & 0xFFFF)
@@ -362,7 +389,8 @@ struct VoipRuntimeResource(Resource, Movable):
                     continue
                 ref tc = tc_opt.value()[unsafe_offset=0]
                 if tc.talker_id == tid:
-                    tc.jitter.push_packet(dec[1].adpcm_payload)
+                    var key_opt: Optional[AeadKey] = self.voip_aead_key if self.voip_aead_enabled else None
+                    tc.jitter.push_packet(dec[1].adpcm_payload, key_opt, self.voip_aead_salt)
                     tc.packets_received += 1
                     tc.channel = dec[1].channel
                     tc.spatial = dec[1].channel == VOIP_CH_PROXIMITY

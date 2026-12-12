@@ -167,7 +167,7 @@ struct QuestLogComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "QuestLogComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("GQLG")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var flags: List[String]
     var cleared_flags: List[String]
@@ -316,6 +316,9 @@ struct QuestLogComponent(SerializableComponent):
         for i in range(len(self.pending_item_deltas)):
             out.integer(self.pending_item_deltas[i].item_id)
             out.integer(self.pending_item_deltas[i].delta_qty)
+        out.integer(len(self.cleared_flags))
+        for i in range(len(self.cleared_flags)):
+            out.text(self.cleared_flags[i])
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -336,6 +339,10 @@ struct QuestLogComponent(SerializableComponent):
             var iid = reader.integer()
             var dqty = reader.integer()
             ql.pending_item_deltas.append(PendingItemDelta(iid, dqty))
+        if version >= 2:
+            var n_cf = max(0, reader.integer())
+            for _ in range(n_cf):
+                ql.cleared_flags.append(reader.text())
         return ql^
 
     def write_json(self) -> String:
@@ -525,10 +532,13 @@ struct DialogueRunner(Copyable, Movable):
         return self.start(graph, ch.next_node_id, quest_log)
 
 
-struct DialogueRunnerComponent(Component, Copyable, Movable):
+struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
     """ECS Component wrapping a live `DialogueRunner` ticked inside `GameplayPlugin`."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.gameplay.DialogueRunnerComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "DialogueRunner"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("DLGR")
+    comptime SCHEMA_VERSION: Int = 1
 
     var graph_id: String
     var runner: DialogueRunner
@@ -567,3 +577,60 @@ struct DialogueRunnerComponent(Component, Copyable, Movable):
 
     def queue_choice(mut self, choice_idx: Int):
         self.pending_choice_idx = choice_idx
+
+    def write_bin(self, mut out: BlobWriter):
+        out.text(self.graph_id)
+        out.boolean(self.runner.active)
+        out.integer(self.runner.current_node_id)
+        out.integer(len(self.runner.visited_nodes))
+        for i in range(len(self.runner.visited_nodes)):
+            out.integer(self.runner.visited_nodes[i])
+        out.integer(self.pending_start_node)
+        out.integer(self.pending_choice_idx)
+        out.integer(self.held_item_id)
+        out.integer(self.held_item_count)
+        out.integer(self.choices_executed)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        var c = Self()
+        c.graph_id = reader.text()
+        c.runner.active = reader.boolean()
+        c.runner.current_node_id = reader.integer()
+        var n_vis = max(0, reader.integer())
+        for _ in range(n_vis):
+            c.runner.visited_nodes.append(reader.integer())
+        c.pending_start_node = reader.integer()
+        c.pending_choice_idx = reader.integer()
+        c.held_item_id = reader.integer()
+        c.held_item_count = reader.integer()
+        c.choices_executed = reader.integer()
+        return c^
+
+    def write_json(self) -> String:
+        var s = String('{"graph_id":') + _escape_json(self.graph_id)
+        s += ',"active":' + ("true" if self.runner.active else "false")
+        s += ',"current_node_id":' + String(self.runner.current_node_id)
+        s += ',"visited":['
+        for i in range(len(self.runner.visited_nodes)):
+            if i > 0:
+                s += ","
+            s += String(self.runner.visited_nodes[i])
+        s += '],"pending_start_node":' + String(self.pending_start_node)
+        s += ',"pending_choice_idx":' + String(self.pending_choice_idx)
+        s += ',"choices_executed":' + String(self.choices_executed) + "}"
+        return s
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var c = Self()
+        c.graph_id = doc.text(doc.object_get(node, "graph_id"), "default")
+        c.runner.active = doc.boolean(doc.object_get(node, "active"), False)
+        c.runner.current_node_id = doc.integer(doc.object_get(node, "current_node_id"), -1)
+        var v_arr = doc.object_get(node, "visited")
+        for i in range(doc.array_size(v_arr)):
+            c.runner.visited_nodes.append(doc.integer(doc.at(v_arr, i), -1))
+        c.pending_start_node = doc.integer(doc.object_get(node, "pending_start_node"), -1)
+        c.pending_choice_idx = doc.integer(doc.object_get(node, "pending_choice_idx"), -1)
+        c.choices_executed = doc.integer(doc.object_get(node, "choices_executed"), 0)
+        return c^

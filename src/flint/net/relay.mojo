@@ -47,6 +47,21 @@ comptime NAT_PUNCH_DEFAULT_TIMEOUT_MS: Float64 = 1000.0
 comptime NAT_PUNCH_KEEPALIVE_MS: Float64 = 2000.0
 comptime NAT_DIRECT_IDLE_FALLBACK_MS: Float64 = 5000.0
 
+comptime UDP_DEMUX_UNKNOWN: Int = 0
+comptime UDP_DEMUX_STUN: Int = 1
+comptime UDP_DEMUX_DTLS: Int = 2
+comptime UDP_DEMUX_RELAY: Int = 3
+
+
+@always_inline
+def classify_udp_datagram(first_byte: UInt8) -> Int:
+    """RFC 7983 UDP packet demultiplexer: `[0..3]` = STUN, `[20..63]` = DTLS (SCTP/WebRTC)."""
+    if first_byte <= UInt8(3):
+        return UDP_DEMUX_STUN
+    if first_byte >= UInt8(20) and first_byte <= UInt8(63):
+        return UDP_DEMUX_DTLS
+    return UDP_DEMUX_RELAY
+
 
 @always_inline
 def _r_load_u16_le(base: Int, off: Int) -> UInt16:
@@ -218,6 +233,10 @@ struct RelayServer(Movable):
     var unroutable_drops: Int
     var stun_hmac_key: List[UInt8]
     var stun_responses_sent: Int
+    var dtls_inbox_senders: List[NetEndpoint]
+    var dtls_inbox_packets: List[List[UInt8]]
+    var dtls_packets_demuxed: Int
+    var dtls_packets_sent: Int
     var _rx_views: List[DatagramView]
     var _tx_scratch: List[UInt8]
     var _ctrl_scratch: List[UInt8]
@@ -243,12 +262,50 @@ struct RelayServer(Movable):
         self.unroutable_drops = 0
         self.stun_hmac_key = List[UInt8]()
         self.stun_responses_sent = 0
+        self.dtls_inbox_senders = List[NetEndpoint]()
+        self.dtls_inbox_packets = List[List[UInt8]]()
+        self.dtls_packets_demuxed = 0
+        self.dtls_packets_sent = 0
         self._rx_views = List[DatagramView](capacity=64)
         self._tx_scratch = List[UInt8](capacity=1500)
         self._ctrl_scratch = List[UInt8](
             unsafe_uninit_length=RELAY_HEADER_BYTES + RELAY_ENDPOINT_PAYLOAD_BYTES
         )
         self._batch_ok = List[Bool](capacity=64)
+
+    def pop_dtls_datagram(mut self) -> Tuple[Bool, NetEndpoint, List[UInt8]]:
+        """Pops one RFC 7983 demuxed DTLS/SCTP UDP datagram received on this relay socket."""
+        if len(self.dtls_inbox_packets) == 0:
+            return (False, NetEndpoint(), List[UInt8]())
+        var ep = self.dtls_inbox_senders[0]
+        var pkt = self.dtls_inbox_packets[0].copy()
+        var rem_ep = List[NetEndpoint]()
+        var rem_pkt = List[List[UInt8]]()
+        for i in range(1, len(self.dtls_inbox_packets)):
+            rem_ep.append(self.dtls_inbox_senders[i])
+            rem_pkt.append(self.dtls_inbox_packets[i].copy())
+        self.dtls_inbox_senders = rem_ep^
+        self.dtls_inbox_packets = rem_pkt^
+        return (True, ep, pkt^)
+
+    def send_dtls_datagram[
+        TransT: NetTransport
+    ](
+        mut self,
+        mut transport: TransT,
+        dst: NetEndpoint,
+        dtls_record: List[UInt8],
+    ) -> Bool:
+        """Transmits a DTLS/SCTP UDP datagram directly to `dst` on the shared relay socket."""
+        if len(dtls_record) == 0 or dst.port == 0:
+            return False
+        var ok = transport.send_raw(
+            dst, Int(dtls_record.unsafe_ptr()), len(dtls_record)
+        )
+        _ = len(dtls_record)
+        if ok:
+            self.dtls_packets_sent += 1
+        return ok
 
     def enable_cookie_auth(
         mut self, secret: AeadKey, bucket_ms: Float64 = 10000.0
@@ -408,6 +465,17 @@ struct RelayServer(Movable):
                             _ = len(resp)
                         else:
                             self.invalid_packets_dropped += 1
+                        continue
+                # RFC 7983 DTLS/SCTP UDP packet demux (content types 20..63, >= 13-byte DTLS header)
+                if view.length >= 13 and view.data_ptr != 0:
+                    var p_dtls = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=view.data_ptr)
+                    if classify_udp_datagram(p_dtls[unsafe_offset=0]) == UDP_DEMUX_DTLS:
+                        var rec = List[UInt8](capacity=view.length)
+                        for b in range(view.length):
+                            rec.append(p_dtls[unsafe_offset=b])
+                        self.dtls_inbox_senders.append(view.sender)
+                        self.dtls_inbox_packets.append(rec^)
+                        self.dtls_packets_demuxed += 1
                         continue
                 var parsed = RelayForwardHeader.parse_from_ptr(
                     view.data_ptr, view.length

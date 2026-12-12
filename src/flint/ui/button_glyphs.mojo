@@ -84,6 +84,41 @@ comptime SHAPE_PILL: Int = 2
 comptime SHAPE_DPAD: Int = 3
 comptime SHAPE_STICK: Int = 4
 
+# Canonical `PRIM_CONTROLLER_SYMBOL` renderer IDs (strictly decoupled from `BUTTON_*` 0..17).
+# `ui_cpu_raster` / `ui_overlay` decode:
+#   0..3 = Xbox A/B/X/Y, 4..7 = Sony Cross/Circle/Triangle/Square, 8=Play, 9=Pause, 10+=Gizmo.
+comptime CTRL_SYM_NONE: Int = -1
+comptime CTRL_SYM_XBOX_A: Int = 0
+comptime CTRL_SYM_XBOX_B: Int = 1
+comptime CTRL_SYM_XBOX_X: Int = 2
+comptime CTRL_SYM_XBOX_Y: Int = 3
+comptime CTRL_SYM_SONY_CROSS: Int = 4
+comptime CTRL_SYM_SONY_CIRCLE: Int = 5
+comptime CTRL_SYM_SONY_TRIANGLE: Int = 6
+comptime CTRL_SYM_SONY_SQUARE: Int = 7
+
+
+def controller_symbol_id(button_id: Int, pad_layout: Int) -> Int:
+    """Maps a semantic `BUTTON_*` ID (0..17) + `PAD_LAYOUT_*` to a renderer `PRIM_CONTROLLER_SYMBOL` ID
+    (0..7), or `CTRL_SYM_NONE` (-1) when the prompt must be rendered as a styled pill/label badge.
+    Prevents Sony/Switch face buttons, shoulders/triggers, D-Pad, and sticks from colliding with
+    renderer symbol slots 0..10 (Xbox ABXY / PS shapes / Play / Pause / Gizmo)."""
+    if button_id < BUTTON_A or button_id > BUTTON_Y:
+        return CTRL_SYM_NONE
+    if pad_layout == PAD_LAYOUT_XBOX:
+        return button_id  # 0=A, 1=B, 2=X, 3=Y
+    if pad_layout == PAD_LAYOUT_SONY:
+        if button_id == BUTTON_A:
+            return CTRL_SYM_SONY_CROSS
+        if button_id == BUTTON_B:
+            return CTRL_SYM_SONY_CIRCLE
+        if button_id == BUTTON_X:
+            return CTRL_SYM_SONY_SQUARE
+        if button_id == BUTTON_Y:
+            return CTRL_SYM_SONY_TRIANGLE
+    # PAD_LAYOUT_SWITCH and unknown layouts render as styled round/pill badges with `pad_label_for_layout`.
+    return CTRL_SYM_NONE
+
 
 @fieldwise_init
 struct ResolvedButtonGlyph(Copyable, Movable):
@@ -98,6 +133,12 @@ struct ResolvedButtonGlyph(Copyable, Movable):
         self.button_id = -1
         self.label = String("")
         self.color_rgb = UInt32(0xE2E8F0)
+
+    def renderer_symbol_id(self, pad_layout: Int) -> Int:
+        """Returns the renderer `PRIM_CONTROLLER_SYMBOL` ID (0..7) or `CTRL_SYM_NONE` (-1)."""
+        if self.shape != SHAPE_FACE:
+            return CTRL_SYM_NONE
+        return controller_symbol_id(self.button_id, pad_layout)
 
 
 def action_names() -> List[String]:
@@ -342,6 +383,22 @@ def pad_label(button: Int, sony: Bool) -> String:
     """Text printed on a controller button; empty where the shape says it
     (the PlayStation face buttons and the d-pad)."""
     return pad_label_for_layout(button, PAD_LAYOUT_SONY if sony else PAD_LAYOUT_XBOX)
+
+
+def pad_badge_label(button: Int, layout: Int) -> String:
+    """Legible badge label for pill/stick/d-pad/Switch prompts when not rendered via `PRIM_CONTROLLER_SYMBOL`."""
+    var lbl = pad_label_for_layout(button, layout)
+    if lbl.byte_length() > 0:
+        return lbl
+    if button == BUTTON_DPAD_UP:
+        return "D-Up"
+    if button == BUTTON_DPAD_RIGHT:
+        return "D-Right"
+    if button == BUTTON_DPAD_DOWN:
+        return "D-Down"
+    if button == BUTTON_DPAD_LEFT:
+        return "D-Left"
+    return "?"
 
 
 def face_color_for_layout(button: Int, layout: Int) -> UInt32:

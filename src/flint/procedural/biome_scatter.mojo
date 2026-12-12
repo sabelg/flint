@@ -913,8 +913,16 @@ struct BiomeScatterGraph(Copyable, Movable):
         generations: Int = 5,
         max_plants: Int = 512,
         grid_res: Int = 32,
+        moisture_nx: Int = 0,
+        moisture_nz: Int = 0,
+        moisture_origin: Vec3 = Vec3(),
+        moisture_cell_size: Float32 = Float32(1.0),
+        terrain_wetness: List[Float32] = List[Float32](),
+        terrain_river_mask: List[Float32] = List[Float32](),
     ) -> Tuple[BiomeScatterResult, ForestSuccessionResult]:
-        """Samples `surface_mesh` onto an ecological height+moisture grid, runs competitive
+        """Samples `surface_mesh` onto an ecological height+moisture grid, deriving real soil moisture
+        from upstream `TerrainField` `wetness`/`river_mask` (with topographic concavity/drainage
+        diffusion when a terrain grid is provided or fallback concavity estimation), runs competitive
         multi-decade `forest_succession`, and emits species-profiled `BiomeScatterResult` instances."""
         var gn = max(8, min(96, grid_res))
         var surf = _SurfaceTriangleIndex(surface_mesh)
@@ -936,7 +944,15 @@ struct BiomeScatterGraph(Copyable, Movable):
         var span_z = max(Float32(4.0), max_z - min_z)
         var cell_m = max(span_x, span_z) / Float32(gn - 1)
         var heights = List[Float32](length=gn * gn, fill=Float32(0.0))
-        var wetness = List[Float32](length=gn * gn, fill=Float32(0.35))
+        var wetness = List[Float32](length=gn * gn, fill=Float32(0.25))
+        var has_real_moisture = (
+            moisture_nx > 1
+            and moisture_nz > 1
+            and moisture_cell_size > Float32(1.0e-5)
+            and (len(terrain_wetness) >= moisture_nx * moisture_nz or len(terrain_river_mask) >= moisture_nx * moisture_nz)
+        )
+        var inv_mc = Float32(1.0) / max(Float32(1.0e-5), moisture_cell_size)
+
         for gz in range(gn):
             var wz = min_z + Float32(gz) * (span_z / Float32(gn - 1))
             for gx in range(gn):
@@ -945,8 +961,44 @@ struct BiomeScatterGraph(Copyable, Movable):
                 var idx = gz * gn + gx
                 if proj.valid:
                     heights[idx] = proj.pos.y
-                    var m_fbm = fbm2d(wx * Float32(0.04) + Float32(self.seed % 251), wz * Float32(0.04), 3)
-                    wetness[idx] = max(Float32(0.05), min(Float32(1.0), Float32(0.5) + m_fbm * Float32(0.5)))
+                if has_real_moisture:
+                    var fx = max(Float32(0.0), min(Float32(moisture_nx - 1), (wx - moisture_origin.x) * inv_mc))
+                    var fz = max(Float32(0.0), min(Float32(moisture_nz - 1), (wz - moisture_origin.z) * inv_mc))
+                    var x0 = min(moisture_nx - 1, Int(floor(fx)))
+                    var z0 = min(moisture_nz - 1, Int(floor(fz)))
+                    var x1 = min(moisture_nx - 1, x0 + 1)
+                    var z1 = min(moisture_nz - 1, z0 + 1)
+                    var tx = fx - Float32(x0)
+                    var tz = fz - Float32(z0)
+                    var w_val = Float32(0.0)
+                    if len(terrain_wetness) >= moisture_nx * moisture_nz:
+                        var w00 = terrain_wetness[z0 * moisture_nx + x0]
+                        var w10 = terrain_wetness[z0 * moisture_nx + x1]
+                        var w01 = terrain_wetness[z1 * moisture_nx + x0]
+                        var w11 = terrain_wetness[z1 * moisture_nx + x1]
+                        w_val = (w00 + (w10 - w00) * tx) * (Float32(1.0) - tz) + (w01 + (w11 - w01) * tx) * tz
+                    var r_val = Float32(0.0)
+                    if len(terrain_river_mask) >= moisture_nx * moisture_nz:
+                        var r00 = terrain_river_mask[z0 * moisture_nx + x0]
+                        var r10 = terrain_river_mask[z0 * moisture_nx + x1]
+                        var r01 = terrain_river_mask[z1 * moisture_nx + x0]
+                        var r11 = terrain_river_mask[z1 * moisture_nx + x1]
+                        r_val = (r00 + (r10 - r00) * tx) * (Float32(1.0) - tz) + (r01 + (r11 - r01) * tx) * tz
+                    wetness[idx] = _clamp01(max(w_val, r_val * Float32(0.95)) + Float32(0.12))
+
+        # Topographic drainage concavity augmentation (valley floors collect runoff; ridges shed moisture)
+        for gz in range(1, gn - 1):
+            for gx in range(1, gn - 1):
+                var idx = gz * gn + gx
+                var hc = heights[idx]
+                var avg_nb = Float32(0.25) * (
+                    heights[idx - 1] + heights[idx + 1] + heights[idx - gn] + heights[idx + gn]
+                )
+                var concavity = _clamp01((avg_nb - hc) / max(Float32(0.5), cell_m * Float32(0.25)) + Float32(0.5))
+                if has_real_moisture:
+                    wetness[idx] = _clamp01(wetness[idx] * Float32(0.82) + concavity * Float32(0.18))
+                else:
+                    wetness[idx] = _clamp01(Float32(0.15) + concavity * Float32(0.75))
 
         var succ = simulate_competitive_succession_on_heightfield(
             heights,

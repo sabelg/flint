@@ -12,11 +12,11 @@
     scale-envelope JSON reports (`compact: true` on clean pass).
 """
 from std.collections import Dict, List
-from std.math import abs, max, min, sqrt
+from std.math import abs, acos, atan2, max, min, sqrt
 from flint.assets.json_write import json_quote
 from flint.assets.model import NativeMesh
 from flint.assets.retopo_bake import MeshTopologyStats, inspect_mesh_topology
-from flint.core.math import Vec3
+from flint.core.math import Quat, Vec3
 
 
 struct _MateBvhNode(Copyable, ImplicitlyCopyable, Movable):
@@ -808,22 +808,35 @@ def check_assembly_mating(
 # ---------------------------------------------------------------------------
 
 
+def _default_socket_tangent(n: Vec3) -> Vec3:
+    var ref_v = Vec3(1.0, 0.0, 0.0) if abs(n.x) < Float32(0.9) else Vec3(0.0, 0.0, 1.0)
+    var t = ref_v - n * ref_v.dot(n)
+    return t.normalized() if t.length_squared() > Float32(1.0e-8) else Vec3(1.0, 0.0, 0.0)
+
+
 struct ParamSocket(Copyable, Movable):
-    """Named socket anchor frame on a part for parametric `mate` assembly placement."""
+    """Named SE(3) socket anchor frame `(origin, normal, tangent)` on a part for parametric `mate` placement."""
 
     var name: String
     var origin: Vec3
     var normal: Vec3
+    var tangent: Vec3
 
     def __init__(
         out self,
         name: String = "socket",
         origin: Vec3 = Vec3(),
         normal: Vec3 = Vec3(0.0, 1.0, 0.0),
+        tangent: Vec3 = Vec3(0.0, 0.0, 0.0),
     ):
         self.name = name
         self.origin = origin
         self.normal = normal.normalized() if normal.length_squared() > Float32(1.0e-8) else Vec3(0.0, 1.0, 0.0)
+        if tangent.length_squared() > Float32(1.0e-8):
+            var proj = tangent - self.normal * tangent.dot(self.normal)
+            self.tangent = proj.normalized() if proj.length_squared() > Float32(1.0e-8) else _default_socket_tangent(self.normal)
+        else:
+            self.tangent = _default_socket_tangent(self.normal)
 
 
 struct MateDirective(Copyable, Movable):
@@ -856,25 +869,85 @@ struct MateDirective(Copyable, Movable):
         self.default_offset = default_offset
 
 
-def solve_mate_directive(
+def _quat_from_two_unit_vecs(u: Vec3, v: Vec3) -> Quat:
+    """Shortest-arc unit quaternion rotating unit vector `u` onto unit vector `v`."""
+    var d = max(Float32(-1.0), min(Float32(1.0), u.dot(v)))
+    if d >= Float32(0.99999):
+        return Quat.identity()
+    if d <= Float32(-0.99999):
+        var axis = _default_socket_tangent(u)
+        return Quat.from_axis_angle(axis, Float32(3.141592653589793))
+    var axis = u.cross(v).normalized()
+    return Quat.from_axis_angle(axis, acos(d))
+
+
+def solve_se3_socket_alignment(
+    sock_a: ParamSocket,
+    sock_b: ParamSocket,
+    mode: Int = FIT_FLUSH,
+    offset: Float32 = Float32(0.0),
+) -> Tuple[Quat, Vec3]:
+    """Solves exact full SE(3) `(rotation: Quat, translation: Vec3)` aligning `sock_b` onto `sock_a`
+    so `q.rotate(sock_b.normal) == -sock_a.normal`, `q.rotate(sock_b.tangent) == sock_a.tangent`,
+    and `q.rotate(sock_b.origin) + t == target_a_origin`."""
+    var target_n = Vec3(-sock_a.normal.x, -sock_a.normal.y, -sock_a.normal.z)
+    var q1 = _quat_from_two_unit_vecs(sock_b.normal, target_n)
+    var rot_tb = q1.rotate(sock_b.tangent)
+    # Remove any numerical component along target_n and align tangent frame via twist around target_n
+    var tb_proj = rot_tb - target_n * rot_tb.dot(target_n)
+    var ta_proj = sock_a.tangent - target_n * sock_a.tangent.dot(target_n)
+    var q_twist = Quat.identity()
+    if tb_proj.length_squared() > Float32(1.0e-8) and ta_proj.length_squared() > Float32(1.0e-8):
+        var tb_u = tb_proj.normalized()
+        var ta_u = ta_proj.normalized()
+        var sin_a = tb_u.cross(ta_u).dot(target_n)
+        var cos_a = max(Float32(-1.0), min(Float32(1.0), tb_u.dot(ta_u)))
+        var ang = atan2(sin_a, cos_a)
+        if abs(ang) > Float32(1.0e-5):
+            q_twist = Quat.from_axis_angle(target_n, ang)
+    var q = (q_twist * q1).normalized()
+    var target_origin = sock_a.origin
+    if mode == FIT_CLEARANCE:
+        target_origin = sock_a.origin + sock_a.normal * max(Float32(0.0), offset)
+    elif mode == FIT_SOCKET:
+        target_origin = sock_a.origin - sock_a.normal * max(Float32(0.0), offset)
+    var t = target_origin - q.rotate(sock_b.origin)
+    return (q, t)
+
+
+def transform_mesh_se3(mut mesh: NativeMesh, rot: Quat, trans: Vec3):
+    """Applies rigid SE(3) `(rot, trans)` in-place to `mesh.positions` and `mesh.normals`."""
+    var vc = mesh.vertex_count()
+    for i in range(vc):
+        var p = Vec3(mesh.positions[i * 3], mesh.positions[i * 3 + 1], mesh.positions[i * 3 + 2])
+        var rp = rot.rotate(p) + trans
+        mesh.positions[i * 3] = rp.x
+        mesh.positions[i * 3 + 1] = rp.y
+        mesh.positions[i * 3 + 2] = rp.z
+    var nc = len(mesh.normals) // 3
+    for i in range(nc):
+        var n = Vec3(mesh.normals[i * 3], mesh.normals[i * 3 + 1], mesh.normals[i * 3 + 2])
+        var rn = rot.rotate(n).normalized()
+        mesh.normals[i * 3] = rn.x
+        mesh.normals[i * 3 + 1] = rn.y
+        mesh.normals[i * 3 + 2] = rn.z
+    mesh.ensure_bounds()
+
+
+def solve_mate_directive_se3(
     mesh_a: NativeMesh,
     mut mesh_b: NativeMesh,
     sock_a: ParamSocket,
     sock_b: ParamSocket,
     directive: MateDirective,
     params: Dict[String, Float32] = Dict[String, Float32](),
-) -> Tuple[Vec3, MatingResult]:
-    """Solves exact placement translation for `mesh_b` from `param`/`socket`/`mate` and verifies via BVH/GJK-EPA."""
+) -> Tuple[Quat, Vec3, MatingResult]:
+    """Solves exact full SE(3) rotation + translation for `mesh_b` from `param`/`socket`/`mate` and verifies via BVH/GJK-EPA."""
     var off = directive.default_offset
     if directive.param_key.byte_length() > 0:
         off = params.get(directive.param_key, off)
-    var target_b_socket = sock_a.origin
-    if directive.mode == FIT_CLEARANCE:
-        target_b_socket = sock_a.origin + sock_a.normal * max(Float32(0.0), off)
-    elif directive.mode == FIT_SOCKET:
-        target_b_socket = sock_a.origin - sock_a.normal * max(Float32(0.0), off)
-    var delta = target_b_socket - sock_b.origin
-    translate_mesh(mesh_b, delta)
+    var rt = solve_se3_socket_alignment(sock_a, sock_b, directive.mode, off)
+    transform_mesh_se3(mesh_b, rt[0], rt[1])
     var contract = MatingContract(
         directive.part_a,
         directive.part_b,
@@ -885,4 +958,17 @@ def solve_mate_directive(
         (off + Float32(0.01)) if directive.mode == FIT_SOCKET else Float32(0.005),
     )
     var mr = check_part_mating(mesh_a, mesh_b, contract)
-    return (delta, mr^)
+    return (rt[0], rt[1], mr^)
+
+
+def solve_mate_directive(
+    mesh_a: NativeMesh,
+    mut mesh_b: NativeMesh,
+    sock_a: ParamSocket,
+    sock_b: ParamSocket,
+    directive: MateDirective,
+    params: Dict[String, Float32] = Dict[String, Float32](),
+) -> Tuple[Vec3, MatingResult]:
+    """Solves exact SE(3) placement for `mesh_b` from `param`/`socket`/`mate` and verifies via BVH/GJK-EPA."""
+    var res = solve_mate_directive_se3(mesh_a, mesh_b, sock_a, sock_b, directive, params)
+    return (res[1], res[2].copy())

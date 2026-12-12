@@ -49,6 +49,7 @@ from flint.audio.acoustics import (
 )
 from flint.audio.biome_soundscape import (
     BiomeWeatherState,
+    blend_biome_weather,
     extract_vehicle_audio_telemetry,
 )
 from flint.audio.design import SoundBank
@@ -701,16 +702,22 @@ struct BiomeAudioComponent(SerializableComponent, ImplicitlyCopyable):
     var weather: BiomeWeatherState
     var gain: Float32
     var enabled: Bool
+    var radius_m: Float32
+    var weight: Float32
 
     def __init__(
         out self,
         weather: BiomeWeatherState = BiomeWeatherState(),
         gain: Float32 = 1.0,
         enabled: Bool = True,
+        radius_m: Float32 = 0.0,
+        weight: Float32 = 1.0,
     ):
         self.weather = weather
         self.gain = max(Float32(0.0), gain)
         self.enabled = enabled
+        self.radius_m = max(Float32(0.0), radius_m)
+        self.weight = max(Float32(0.0), weight)
 
     def write_bin(self, mut out: BlobWriter):
         out.f32(self.weather.wind_speed_mps)
@@ -1561,20 +1568,43 @@ def _sys_audio_sync(
                     ):
                         sync.foley_continuous_updates += 1
 
-    # 5. Live Zero-WAV FOA BiomeAudioComponent sync
+    # 5. Live Multi-Zone Zero-WAV FOA BiomeAudioComponent blending via `blend_biome_weather`
     var b_mask = world.bit_for[BiomeAudioComponent]()
     var b_entities = world.query_entities(b_mask)
     if len(b_entities) > 0:
-        var found_biome = False
+        var blended_weather = BiomeWeatherState()
+        var total_w = Float32(0.0)
+        var blended_gain_num = Float32(0.0)
         for bi in range(len(b_entities)):
-            var bc_opt = world.get_ptr[BiomeAudioComponent](b_entities[bi])
-            if bc_opt and bc_opt.value()[unsafe_offset=0].enabled:
-                ref bc = bc_opt.value()[unsafe_offset=0]
-                _ = server.set_biome_weather(bc.weather, True, bc.gain)
-                sync.biome_sync_count += 1
-                found_biome = True
-                break
-        if not found_biome:
+            var be = b_entities[bi]
+            var bc_opt = world.get_ptr[BiomeAudioComponent](be)
+            if not bc_opt or not bc_opt.value()[unsafe_offset=0].enabled:
+                continue
+            ref bc = bc_opt.value()[unsafe_offset=0]
+            var zone_w = max(Float32(0.0), bc.weight)
+            if bc.radius_m > Float32(0.0) and has_listener:
+                var bgt_opt = world.get_ptr[GlobalTransform](be)
+                if bgt_opt:
+                    var z_pos = bgt_opt.value()[unsafe_offset=0].translation
+                    var d = (z_pos - listener_pos).length()
+                    if d >= bc.radius_m:
+                        continue
+                    var falloff = Float32(1.0) - (d / bc.radius_m)
+                    zone_w *= falloff * falloff
+            if zone_w <= Float32(1.0e-5):
+                continue
+            if total_w <= Float32(1.0e-5):
+                blended_weather = bc.weather
+            else:
+                var t_blend = zone_w / (total_w + zone_w)
+                blended_weather = blend_biome_weather(blended_weather, bc.weather, t_blend)
+            total_w += zone_w
+            blended_gain_num += bc.gain * zone_w
+        if total_w > Float32(1.0e-5):
+            var eff_gain = blended_gain_num / total_w
+            _ = server.set_biome_weather(blended_weather, True, eff_gain)
+            sync.biome_sync_count += 1
+        else:
             _ = server.set_biome_weather(BiomeWeatherState(), False, Float32(0.0))
 
     # 6. Live VehicleComponent -> VehicleSoundscapeGenerator FOA telemetry sync

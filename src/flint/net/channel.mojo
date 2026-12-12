@@ -20,6 +20,8 @@ from flint.net.crypto import (
     ReplayWindow64,
     aead_open_raw,
     aead_seal_raw,
+    zeroize_bytes,
+    zeroize_key,
 )
 from flint.net.kex import fill_secure_random, hkdf_sha256, rekey_aead_key
 from flint.net.socket_udp import DatagramView, NetEndpoint, NetTransport
@@ -525,6 +527,25 @@ struct NetChannel(Movable):
         self.packets_received = 0
         self.retransmissions = 0
         self.duplicate_packets_ignored = 0
+
+    def zeroize_secrets(mut self):
+        """Wipes all AEAD session keys, previous rekey material, salts, and crypto scratch buffers."""
+        zeroize_key(self.aead_key)
+        zeroize_key(self.aead_rx_key)
+        zeroize_key(self.prev_rx_key)
+        self.has_prev_rx_key = False
+        self.crypto_enabled = False
+        self.aead_tx_salt = 0
+        self.aead_rx_salt = 0
+        zeroize_bytes(self._crypto_scratch)
+        zeroize_bytes(self._decrypt_scratch)
+
+    def __deinit__(deinit self):
+        zeroize_key(self.aead_key)
+        zeroize_key(self.aead_rx_key)
+        zeroize_key(self.prev_rx_key)
+        zeroize_bytes(self._crypto_scratch)
+        zeroize_bytes(self._decrypt_scratch)
 
     def enable_encryption(
         mut self,

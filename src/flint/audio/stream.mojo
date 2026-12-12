@@ -23,7 +23,7 @@ from std.atomic import Atomic
 from std.collections import List
 from std.ffi import external_call
 from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr, _ptr_u64
-from flint.platform.os import open_read, close_fd, file_size
+from flint.platform.os import open_read, close_fd, file_size, os_sleep_ms
 from flint.audio.qoa import (
     QOA_MAGIC,
     QOA_SLICE_LEN,
@@ -32,6 +32,11 @@ from flint.audio.qoa import (
     qoa_full_frame_bytes,
     _qoa_dequant,
     _clamp_i16,
+)
+from flint.audio.opus import (
+    FLOPUS_MAGIC,
+    OpusStreamCursor,
+    probe_flopus_header_bytes,
 )
 from flint.audio.vorbis import VorbisStreamCursor, probe_vorbis_region_fd
 
@@ -47,6 +52,7 @@ comptime STREAM_FMT_NONE: Int = 0
 comptime STREAM_FMT_WAV16: Int = 1
 comptime STREAM_FMT_QOA: Int = 2
 comptime STREAM_FMT_VORBIS: Int = 3
+comptime STREAM_FMT_OPUS: Int = 4
 
 comptime STREAM_STATE_FREE: Int64 = 0
 comptime STREAM_STATE_CLAIMED: Int64 = 1
@@ -291,6 +297,21 @@ def probe_stream_region(
         info.data_offset = start + 8
         return info^
 
+    # Pure-Mojo RFC 6716 Opus stream container ("FLOP")
+    if hdr[0] == 70 and hdr[1] == 76 and hdr[2] == 79 and hdr[3] == 80:
+        if size >= 20:
+            var ohdr = List[UInt8](length=20, fill=0)
+            if _pread_fd(fd, Int(ohdr.unsafe_ptr()), 20, start) == 20:
+                var oh = probe_flopus_header_bytes(ohdr)
+                if oh.valid:
+                    info.valid = True
+                    info.format = STREAM_FMT_OPUS
+                    info.channels = oh.channels
+                    info.sample_rate = oh.sample_rate
+                    info.total_frames = oh.total_frames
+                    info.data_offset = start
+        return info^
+
     # Ogg Vorbis ("OggS")
     if hdr[0] == 79 and hdr[1] == 103 and hdr[2] == 103 and hdr[3] == 83:
         var vp = probe_vorbis_region_fd(fd, start, start + size)
@@ -375,6 +396,8 @@ struct _StreamProducer(Movable):
     var ring_channels: Int
     var vorbis_cursor: VorbisStreamCursor
     var vorbis_scratch: List[Float32]
+    var opus_cursor: OpusStreamCursor
+    var opus_scratch: List[Float32]
 
     def __init__(out self):
         self.fd = -1
@@ -398,6 +421,8 @@ struct _StreamProducer(Movable):
         self.ring_channels = 2
         self.vorbis_cursor = VorbisStreamCursor()
         self.vorbis_scratch = List[Float32]()
+        self.opus_cursor = OpusStreamCursor()
+        self.opus_scratch = List[Float32]()
 
     def read_samples(mut self, dest: Int, count: Int, offset: Int) -> Int:
         if offset < self.region_start or count < 0 or offset > self.file_bytes - count:
@@ -532,6 +557,15 @@ struct AudioStreamPool(Movable):
             var need_v = STREAM_CHUNK_FRAMES * max(1, info.channels)
             if len(p.vorbis_scratch) < need_v:
                 p.vorbis_scratch.resize(need_v, Float32(0.0))
+        elif info.format == STREAM_FMT_OPUS:
+            if not p.opus_cursor.open_file(info.path):
+                close_fd(fd)
+                p.fd = -1
+                stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_FREE)
+                return -1
+            var need_o = STREAM_CHUNK_FRAMES * 2
+            if len(p.opus_scratch) < need_o:
+                p.opus_scratch.resize(need_o, Float32(0.0))
         else:
             var need_b = qoa_full_frame_bytes(info.channels)
             if len(p.byte_buf) < need_b:
@@ -632,6 +666,8 @@ struct AudioStreamPool(Movable):
                 got = self._produce_wav(ch, ring, s, f, run)
             elif fmt == STREAM_FMT_VORBIS:
                 got = self._produce_vorbis(ch, ring, s, f, run)
+            elif fmt == STREAM_FMT_OPUS:
+                got = self._produce_opus(ch, ring, s, f, run)
             else:
                 got = self._produce_qoa(ch, ring, s, f, run)
             if got <= 0:
@@ -703,6 +739,26 @@ struct AudioStreamPool(Movable):
                     rptr[unsafe_offset=slot + cc] = p.vorbis_scratch[sb + cc]
                 for cc in range(copy_c, rch):
                     rptr[unsafe_offset=slot + cc] = 0.0
+        return got_f
+
+    def _produce_opus(mut self, ch: Int, ring: Int, s: Int, f: Int, run: Int) -> Int:
+        ref p = self.producers[ch]
+        if not p.opus_cursor.valid:
+            return 0
+        if p.opus_cursor.cur_frame != f:
+            p.opus_cursor.seek_frame(f)
+        var want_f = min(run, STREAM_CHUNK_FRAMES)
+        var got_f = p.opus_cursor.read_stereo_frames(p.opus_scratch, want_f)
+        if got_f <= 0:
+            return 0
+        var rptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)
+        var rch = max(2, p.ring_channels)
+        for k in range(got_f):
+            var slot = ((s + k) & STREAM_RING_MASK) * rch
+            rptr[unsafe_offset=slot + 0] = p.opus_scratch[k * 2 + 0]
+            rptr[unsafe_offset=slot + 1] = p.opus_scratch[k * 2 + 1]
+            for cc in range(2, rch):
+                rptr[unsafe_offset=slot + cc] = 0.0
         return got_f
 
     def _load_qoa_frame(mut self, ch: Int, qf: Int) -> Bool:
@@ -804,8 +860,5 @@ def _audio_stream_thread_entry(pool_addr: Int) abi("C") -> Int:
     while running[unsafe_offset=0].load() != 0:
         var did = pool.service_all()
         if not did:
-            var ts = Array[Int64, 2](fill=0)
-            ts[1] = 2_000_000  # 2 ms idle poll
-            _ = external_call["nanosleep", Int32](Pointer(to=ts), Int(0))
-            _ = ts[1]
+            os_sleep_ms(2)
     return 0

@@ -27,7 +27,7 @@ from flint.core.detmath import (
     f32_from_bits,
 )
 from flint.core.detsort import mix64
-from flint.core.lz4 import address_of, hash_list
+from flint.core.lz4 import address_of, hash_list, lz4_pack, lz4_unpack
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
 from flint.net.bitpack import BitReader, BitWriter
@@ -76,6 +76,7 @@ comptime _INPUT_RING_MASK: Int = 255
 comptime _CHECKSUM_RING_CAP: Int = 256
 comptime _CHECKSUM_RING_MASK: Int = 255
 comptime _RB_WIRE_MAGIC: UInt32 = 0x50474746  # "FGGP"
+comptime _RB_RESYNC_WIRE_MAGIC: UInt32 = 0x52474746  # "FGGR" (AEAD ResyncSnapshot)
 comptime _RB_AEAD_HEADER_BYTES: Int = 21  # magic(4) + session_token(8) + sender_id(1) + nonce(8)
 comptime _RB_AEAD_OVERHEAD_BYTES: Int = _RB_AEAD_HEADER_BYTES + AEAD_TAG_BYTES  # 37 bytes
 comptime _RB_MAX_REMOTE_TICK_DRIFT: Int = 256
@@ -442,9 +443,11 @@ struct RollbackSession[InputT: RollbackInput](Movable):
     var confirmed_hash: UInt64
     var local_scheduled_tick: Int
 
-    # 64-slot O(1) snapshot ring (`tick & 63`) + zero-alloc flat ECS rollback arena
+    # 64-slot O(1) snapshot ring (`tick & 63`) + default zero-alloc flat ECS rollback arena
     var snapshots: List[SnapshotRingSlot]
     var ecs_arena: EcsRollbackArena
+    var use_ecs_arena: Bool
+    var _arena_entities_scratch: List[EcsRollbackEntitySlot]
 
     # Per-peer confirmed & predicted input rings (`num_peers * 256`)
     var auth_inputs: List[Self.InputT]
@@ -466,6 +469,7 @@ struct RollbackSession[InputT: RollbackInput](Movable):
     var rift_stall_threshold: Float32
     var enable_rift_pacing: Bool
     var _stall_cooldown: Int
+    var clock_pacer: ClockPacer
 
     # Confirmed-tick checksum ring + full optional history for audit/fuzz verification
     var local_checksum_tick: List[Int]
@@ -479,6 +483,8 @@ struct RollbackSession[InputT: RollbackInput](Movable):
     var desync_tick: Int
     var desync_peer: Int
     var resyncs_applied: Int
+    var resync_packets_sent: Int
+    var resync_packets_applied: Int
 
     # Reusable zero-alloc scratch buffers
     var tx_bit_writer: BitWriter
@@ -614,6 +620,8 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         for _ in range(ROLLBACK_SNAPSHOT_RING):
             self.snapshots.append(SnapshotRingSlot())
         self.ecs_arena = EcsRollbackArena(ring_capacity=ROLLBACK_SNAPSHOT_RING)
+        self.use_ecs_arena = True
+        self._arena_entities_scratch = List[EcsRollbackEntitySlot]()
 
         var total_in_slots = self.num_peers * _INPUT_RING_CAP
         self.auth_inputs = List[Self.InputT](
@@ -644,6 +652,7 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self.rift_stall_threshold = 2.25
         self.enable_rift_pacing = True
         self._stall_cooldown = 0
+        self.clock_pacer = ClockPacer()
 
         self.local_checksum_tick = List[Int](
             length=_CHECKSUM_RING_CAP, fill=-1
@@ -664,6 +673,8 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self.desync_tick = -1
         self.desync_peer = -1
         self.resyncs_applied = 0
+        self.resync_packets_sent = 0
+        self.resync_packets_applied = 0
 
         self.tx_bit_writer = BitWriter(256)
         self.canon_writer = BitWriter(64)
@@ -903,7 +914,7 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         return Self.InputT()
 
     def bind_world[WorldT: RollbackWorld](mut self, world: WorldT):
-        """Captures initial `tick = 0` pre-step world snapshot and pre-warms ring capacities."""
+        """Captures initial `tick = 0` pre-step world snapshot and pre-warms ring & `EcsRollbackArena`."""
         for s in range(ROLLBACK_SNAPSHOT_RING):
             self.snapshots[s].writer.clear()
             if s == 0:
@@ -912,6 +923,16 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                 self.snapshots[0].state_hash = hash_list(
                     self.snapshots[0].writer.data
                 )
+                if self.use_ecs_arena:
+                    var sz = len(self.snapshots[0].writer.data)
+                    self.ecs_arena.ensure_raw_capacity(sz)
+                    _ = self.ecs_arena.capture_tick(
+                        0,
+                        self._arena_entities_scratch,
+                        address_of(self.snapshots[0].writer.data),
+                        sz,
+                    )
+                    _ = len(self.snapshots[0].writer.data)
             else:
                 self.snapshots[s].writer.data.reserve(
                     max(64, len(self.snapshots[0].writer.data))
@@ -925,6 +946,16 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self.snapshots[slot].writer.clear()
         world.save_snapshot(self.snapshots[slot].writer)
         self.snapshots[slot].tick = tick
+        if self.use_ecs_arena:
+            var sz = len(self.snapshots[slot].writer.data)
+            self.ecs_arena.ensure_raw_capacity(sz)
+            _ = self.ecs_arena.capture_tick(
+                tick,
+                self._arena_entities_scratch,
+                address_of(self.snapshots[slot].writer.data),
+                sz,
+            )
+            _ = len(self.snapshots[slot].writer.data)
 
     def _verify_checksum_pair(
         mut self, peer: Int, tick: Int, local_h: UInt64, remote_h: UInt64
@@ -1072,10 +1103,22 @@ struct RollbackSession[InputT: RollbackInput](Movable):
             return
 
         var t0_ns = monotonic()
-        world.load_snapshot(
-            address_of(self.snapshots[slot0].writer.data),
-            len(self.snapshots[slot0].writer.data),
-        )
+        if (
+            self.use_ecs_arena
+            and self.ecs_arena.slot_ticks[slot0] == from_tick
+            and self.ecs_arena.slot_raw_lengths[slot0] > 0
+        ):
+            var raw_base = slot0 * self.ecs_arena.raw_slot_capacity
+            world.load_snapshot(
+                Int(self.ecs_arena.raw_flat.unsafe_ptr()) + raw_base,
+                self.ecs_arena.slot_raw_lengths[slot0],
+            )
+            self.ecs_arena.restores_performed += 1
+        else:
+            world.load_snapshot(
+                address_of(self.snapshots[slot0].writer.data),
+                len(self.snapshots[slot0].writer.data),
+            )
 
         for t in range(from_tick, self.current_tick):
             if t > from_tick:
@@ -1409,7 +1452,7 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                     pkt_len = view.length - RELAY_HEADER_BYTES
                     expected_src_peer = hdr.src_peer
                     is_relayed_rx = True
-                elif magic != _RB_WIRE_MAGIC:
+                elif magic != _RB_WIRE_MAGIC and magic != _RB_RESYNC_WIRE_MAGIC:
                     continue
 
                 if not self._crypto_ready or pkt_len < _RB_AEAD_OVERHEAD_BYTES:
@@ -1423,7 +1466,10 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                 var pkt_token = hdr_r.read_u64()
                 var sender_id = Int(hdr_r.read_u8())
                 var pkt_nonce = hdr_r.read_u64()
-                if hdr_r.overflowed or inner_magic != _RB_WIRE_MAGIC:
+                if hdr_r.overflowed or (
+                    inner_magic != _RB_WIRE_MAGIC
+                    and inner_magic != _RB_RESYNC_WIRE_MAGIC
+                ):
                     self.spoofed_packets_dropped += 1
                     continue
 
@@ -1467,6 +1513,32 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                     self.crypto_auth_failures += 1
                     continue
                 self.peer_rx_replay[sender_id].record(pkt_nonce)
+
+                if inner_magic == _RB_RESYNC_WIRE_MAGIC:
+                    var resync_raw = self._rx_decrypt_scratch.copy()
+                    if (
+                        len(resync_raw) > 1
+                        and resync_raw[0] == UInt8(1)
+                    ):
+                        var packed = List[UInt8](capacity=len(resync_raw) - 1)
+                        for ri in range(1, len(resync_raw)):
+                            packed.append(resync_raw[ri])
+                        resync_raw = lz4_unpack(packed)
+                    elif len(resync_raw) > 1 and resync_raw[0] == UInt8(0):
+                        var raw_only = List[UInt8](capacity=len(resync_raw) - 1)
+                        for ri in range(1, len(resync_raw)):
+                            raw_only.append(resync_raw[ri])
+                        resync_raw = raw_only^
+                    var dec_resync = ResyncSnapshot.decode_bytes(resync_raw)
+                    if dec_resync[0] and self.apply_resync_snapshot(
+                        dec_resync[1], world
+                    ):
+                        self.resync_packets_applied += 1
+                        self.packets_received += 1
+                        earliest_mispredict = self.current_tick
+                    else:
+                        self.spoofed_packets_dropped += 1
+                    continue
 
                 var pt_r = BitReader.from_raw_ptr(
                     Int(self._rx_decrypt_scratch.unsafe_ptr()),
@@ -1574,8 +1646,9 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                 ):
                     self.peer_confirmed_tick[sender_id] += 1
 
-        # Update Rift remote tick-advantage estimate against most-lagging peer
+        # Update Rift remote tick-advantage estimate and ClockPacer against most-lagging peer
         var worst_adv = Float32(-1000.0)
+        var worst_peer = -1
         var any_remote = False
         for p in range(self.num_peers):
             if p == self.local_peer_id or not self.peer_has_seq[p]:
@@ -1590,11 +1663,19 @@ struct RollbackSession[InputT: RollbackInput](Movable):
             var adv = Float32(self.current_tick) - est_remote_now
             if adv > worst_adv:
                 worst_adv = adv
+                worst_peer = p
         if any_remote:
             self.rift_advantage_ticks = (
                 self.rift_advantage_ticks * Float32(0.85)
                 + worst_adv * Float32(0.15)
             )
+            if worst_peer >= 0:
+                _ = self.clock_pacer.observe_server_tick(
+                    self.current_tick,
+                    self.peer_remote_tick[worst_peer],
+                    self.peer_srtt_ms[worst_peer],
+                    self.tick_dt_ms,
+                )
 
         if earliest_mispredict < self.current_tick:
             self.rollback_and_resimulate(earliest_mispredict, world)
@@ -1613,7 +1694,13 @@ struct RollbackSession[InputT: RollbackInput](Movable):
             return False
         if (
             self.enable_rift_pacing
-            and self.rift_advantage_ticks > self.rift_stall_threshold
+            and (
+                self.rift_advantage_ticks > self.rift_stall_threshold
+                or (
+                    self.clock_pacer.samples >= 4
+                    and self.clock_pacer.recommended_step_delta() < 0
+                )
+            )
         ):
             self._stall_cooldown = 6
             return True
@@ -1713,6 +1800,16 @@ struct RollbackSession[InputT: RollbackInput](Movable):
             self.snapshots[slot].writer.data.append(snap.raw_payload[i])
         self.snapshots[slot].tick = snap.tick
         self.snapshots[slot].state_hash = computed
+        if self.use_ecs_arena:
+            var sz = len(snap.raw_payload)
+            self.ecs_arena.ensure_raw_capacity(sz)
+            _ = self.ecs_arena.capture_tick(
+                snap.tick,
+                snap.entities,
+                Int(snap.raw_payload.unsafe_ptr()),
+                sz,
+            )
+            _ = len(snap.raw_payload)
         var c_slot = max(0, snap.tick - 1) & _CHECKSUM_RING_MASK
         self.local_checksum_tick[c_slot] = max(0, snap.tick - 1)
         self.local_checksum_hash[c_slot] = computed
@@ -1721,6 +1818,100 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self.desync_peer = -1
         self.resyncs_applied += 1
         return True
+
+    def send_resync_snapshot[
+        WorldT: RollbackWorld, TransT: NetTransport
+    ](
+        mut self,
+        world: WorldT,
+        mut transport: TransT,
+        dst_peer: Int,
+        now_ms: Float64 = 0.0,
+        tick: Int = -1,
+    ) -> Bool:
+        """Transmits an AEAD-protected authoritative `ResyncSnapshot` directly over `transport` to `dst_peer`."""
+        _ = now_ms
+        if (
+            not self._crypto_ready
+            or dst_peer < 0
+            or dst_peer >= self.num_peers
+            or dst_peer == self.local_peer_id
+        ):
+            return False
+        var snap = self.export_resync_snapshot(world, tick=tick)
+        var raw_pt = snap.encode_bytes()
+        if len(raw_pt) == 0:
+            return False
+        var packed_pt = lz4_pack(raw_pt)
+        var pt = List[UInt8](capacity=1 + min(len(raw_pt), len(packed_pt)))
+        if len(packed_pt) > 0 and len(packed_pt) < len(raw_pt):
+            pt.append(UInt8(1))
+            for pi in range(len(packed_pt)):
+                pt.append(packed_pt[pi])
+        else:
+            pt.append(UInt8(0))
+            for pi in range(len(raw_pt)):
+                pt.append(raw_pt[pi])
+        var pt_len = len(pt)
+        var nonce = self.peer_tx_nonce[dst_peer]
+        self.peer_tx_nonce[dst_peer] = nonce + 1
+        self._tx_aead_scratch.clear()
+        self._tx_aead_scratch.reserve(_RB_AEAD_OVERHEAD_BYTES + pt_len)
+        _rb_append_u32_le(self._tx_aead_scratch, _RB_RESYNC_WIRE_MAGIC)
+        _rb_append_u64_le(self._tx_aead_scratch, self.session_token)
+        self._tx_aead_scratch.append(UInt8(self.local_peer_id & 0xFF))
+        _rb_append_u64_le(self._tx_aead_scratch, nonce)
+        var n1 = UInt32(nonce & 0xFFFFFFFF)
+        var n2 = UInt32(nonce >> 32)
+        aead_seal_raw(
+            self.peer_tx_keys[dst_peer],
+            UInt32(0),
+            n1,
+            n2,
+            Int(self._tx_aead_scratch.unsafe_ptr()),
+            _RB_AEAD_HEADER_BYTES,
+            Int(pt.unsafe_ptr()),
+            pt_len,
+            self._tx_aead_scratch,
+        )
+        _ = len(pt)
+        var inner_len = len(self._tx_aead_scratch)
+        var ok: Bool
+        if self.is_peer_relayed(dst_peer):
+            self.relay_tx_scratch.resize(
+                unsafe_uninit_length=RELAY_HEADER_BYTES + inner_len
+            )
+            var data_hdr = RelayForwardHeader(
+                session_token=self.session_token,
+                src_peer=self.local_peer_id,
+                dst_peer=dst_peer,
+                flags=RELAY_FLAG_DATA,
+                seq=self.local_pkt_seq,
+                hop_ttl=1,
+            )
+            data_hdr.write_into(self.relay_tx_scratch)
+            _ = external_call["memcpy", Int](
+                Int(self.relay_tx_scratch.unsafe_ptr()) + RELAY_HEADER_BYTES,
+                Int(self._tx_aead_scratch.unsafe_ptr()),
+                Int64(inner_len),
+            )
+            ok = transport.queue_send_raw(
+                self.relay_endpoint,
+                Int(self.relay_tx_scratch.unsafe_ptr()),
+                RELAY_HEADER_BYTES + inner_len,
+            )
+        else:
+            ok = transport.queue_send_raw(
+                self.peer_endpoints[dst_peer],
+                Int(self._tx_aead_scratch.unsafe_ptr()),
+                inner_len,
+            )
+        _ = len(self._tx_aead_scratch)
+        if ok:
+            self.resync_packets_sent += 1
+            self.packets_sent += 1
+            _ = transport.flush_sends()
+        return ok
 
     def capture_ecs_frame(
         mut self,
@@ -2193,6 +2384,27 @@ struct EcsRollbackArena(Movable):
     def _slot_index(self, tick: Int) -> Int:
         var m = tick % self.ring_capacity
         return m if m >= 0 else (m + self.ring_capacity)
+
+    def ensure_raw_capacity(mut self, required_bytes: Int):
+        """Grows per-slot raw capacity once during warmup if a world snapshot exceeds `raw_slot_capacity`."""
+        if required_bytes <= self.raw_slot_capacity:
+            return
+        var new_cap = self.raw_slot_capacity
+        while new_cap < required_bytes:
+            new_cap *= 2
+        var new_raw = List[UInt8](
+            length=self.ring_capacity * new_cap, fill=UInt8(0)
+        )
+        for s in range(self.ring_capacity):
+            var rlen = self.slot_raw_lengths[s]
+            if rlen > 0:
+                _ = external_call["memcpy", Int](
+                    Int(new_raw.unsafe_ptr()) + s * new_cap,
+                    Int(self.raw_flat.unsafe_ptr()) + s * self.raw_slot_capacity,
+                    rlen,
+                )
+        self.raw_flat = new_raw^
+        self.raw_slot_capacity = new_cap
 
     def capture_tick(
         mut self,

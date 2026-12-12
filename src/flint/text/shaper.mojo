@@ -13,7 +13,6 @@ from flint.text.utf8 import decode_utf8
 from flint.text.ttf import (
     TrueTypeFont,
     GsubGlyph,
-    GDEF_CLASS_MARK,
     FEAT_LOCL,
     FEAT_CCMP,
     FEAT_ISOL,
@@ -808,11 +807,21 @@ struct TextShaper(Copyable, Movable):
             var b_scale = px / safe_bake_px
             if not isfinite(b_scale):
                 b_scale = Float32(0.0)
-            var last_base_gid = -1
-            var last_base_adv = Float32(0.0)
-            var last_mark_gid = -1
-            var last_mark_x_off = Float32(0.0)
-            var last_mark_y_off = Float32(0.0)
+
+            var run_gids = List[Int](capacity=m)
+            var raw_adv = List[Float32](capacity=m)
+            var raw_xoff = List[Float32](length=m, fill=Float32(0.0))
+            var raw_yoff = List[Float32](length=m, fill=Float32(0.0))
+            if not use_baked_primary and fi >= 0 and fi < self.chain.count():
+                for g_i in range(m):
+                    var gid = final_gsub[g_i].glyph_id
+                    run_gids.append(gid)
+                    raw_adv.append(self.chain.fonts[fi].advance(gid))
+                # Unified script/lang-scoped GPOS (LookupTypes 1..9 + GDEF mark-skipping)
+                self.chain.fonts[fi].apply_gpos(
+                    run_gids, raw_adv, raw_xoff, raw_yoff, sc, self.lang_tag
+                )
+
             for g_i in range(m):
                 var gid = final_gsub[g_i].glyph_id
                 var cl = final_gsub[g_i].cluster
@@ -820,10 +829,6 @@ struct TextShaper(Copyable, Movable):
                 var adv: Float32 = 0.0
                 var x_off: Float32 = 0.0
                 var y_off: Float32 = 0.0
-                var is_mark = _is_combining_mark(cp)
-                if not is_mark and not use_baked_primary and fi >= 0 and fi < self.chain.count():
-                    if self.chain.fonts[fi].gdef_glyph_class(gid) == GDEF_CLASS_MARK:
-                        is_mark = True
                 if use_baked_primary:
                     var ds_idx = gid - 1
                     if ds_idx >= 0 and ds_idx < len(self.chain.baked_advances):
@@ -841,47 +846,16 @@ struct TextShaper(Copyable, Movable):
                         var k_opt = self.chain.baked_kerning.get(cp * 65536 + final_cps[g_i + 1])
                         if k_opt:
                             adv += k_opt.value() * b_scale
-                else:
-                    adv = self.chain.fonts[fi].advance(gid) * scale if (fi >= 0 and fi < self.chain.count()) else Float32(0.0)
-                    if fi >= 0 and fi < self.chain.count():
-                        var spos = self.chain.fonts[fi].single_pos_offset(gid)
-                        if spos[0]:
-                            x_off += spos[1] * scale
-                            y_off += spos[2] * scale
-                            adv += spos[3] * scale
-                    if g_i + 1 < m and fi >= 0 and fi < self.chain.count():
-                        adv += self.chain.fonts[fi].kerning(gid, final_gsub[g_i + 1].glyph_id) * scale
-                    if is_mark and fi >= 0 and fi < self.chain.count():
-                        var attached = False
-                        if last_mark_gid >= 0:
-                            var mkpos = self.chain.fonts[fi].mark_mark_offset(last_mark_gid, gid)
-                            if mkpos[0]:
-                                x_off = last_mark_x_off + mkpos[1] * scale
-                                y_off = last_mark_y_off + mkpos[2] * scale
-                                adv = Float32(0.0)
-                                attached = True
-                        if not attached and last_base_gid >= 0:
-                            var mpos = self.chain.fonts[fi].mark_base_offset(last_base_gid, gid)
-                            if mpos[0]:
-                                x_off = mpos[1] * scale - last_base_adv
-                                y_off = mpos[2] * scale
-                                adv = Float32(0.0)
+                elif fi >= 0 and fi < self.chain.count():
+                    adv = raw_adv[g_i] * scale
+                    x_off = raw_xoff[g_i] * scale
+                    y_off = raw_yoff[g_i] * scale
                 if not isfinite(adv):
                     adv = Float32(0.0)
                 if not isfinite(x_off):
                     x_off = Float32(0.0)
                 if not isfinite(y_off):
                     y_off = Float32(0.0)
-                if not is_mark:
-                    last_base_gid = gid
-                    last_base_adv = adv
-                    last_mark_gid = -1
-                    last_mark_x_off = Float32(0.0)
-                    last_mark_y_off = Float32(0.0)
-                else:
-                    last_mark_gid = gid
-                    last_mark_x_off = x_off
-                    last_mark_y_off = y_off
                 srun.glyphs.append(ShapedGlyph(cp, gid, fi, cl, adv, 0.0, x_off, y_off, rtl))
                 srun.width += adv
 

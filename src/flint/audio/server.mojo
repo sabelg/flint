@@ -34,6 +34,9 @@ from flint.platform.os import (
     get_time,
     list_directory,
     file_size,
+    os_join_thread,
+    os_sleep_ms,
+    os_spawn_thread,
     TARGET_OS_LINUX,
     TARGET_OS_WINDOWS,
     TARGET_OS_MACOS,
@@ -66,7 +69,15 @@ from flint.cycles.synth import CyclesEngine, Voice, VK_NONE
 from flint.cycles.script import Program, run_program
 from flint.audio.qoa import QoaAsset, QoaStreamCursor
 from flint.audio.acoustics import CLEAR_CUTOFF_HZ, MultiBandRoomAcoustics, RoomProbeResult
-from flint.audio.ambisonics import FoaBus, FoaDecoder, FoaRotator
+from flint.audio.ambisonics import (
+    FoaBus,
+    FoaDecoder,
+    FoaRotator,
+    HoaBus,
+    HoaDecoder,
+    HoaRotator,
+    HrirBinauralDecoder,
+)
 from flint.audio.attenuation import AttenuationPreset
 from flint.audio.biome_soundscape import (
     BiomeSoundscapeGenerator,
@@ -76,13 +87,15 @@ from flint.audio.biome_soundscape import (
 )
 from flint.audio.convolution import (
     CrossfadingConvolver,
+    FoaNupolaConvolver,
     PrebakedConvolutionIr,
     PrebakedNupolaIr,
     fft_radix2,
+    synthesize_multiband_foa_ir,
     synthesize_multiband_room_ir,
     synthesize_procedural_room_ir,
 )
-from flint.audio.foley import FOLEY_MAT_STONE, ModalFoleyBank
+from flint.audio.foley import FOLEY_MAT_STONE, FoleyMaterialAsset, ModalFoleyBank
 from flint.audio.vorbis import is_ogg_vorbis, decode_ogg_vorbis
 from flint.audio.pcm_stream import PcmStreamRing
 from flint.audio.stream import (
@@ -2128,6 +2141,96 @@ def _audio_recovery_thread_entry(rt_engine_addr: Int) abi("C") -> Int:
     return 0
 
 
+struct CompiledMixGraph(Copyable, Movable):
+    """Double-buffered compiled planar SIMD4/SIMD8 mix graph executor (`#55`).
+    Stores planar `(left[N], right[N])` bus scratch banks, compiled topological execution
+    order, and per-bus slew targets so `ACMD_SWAP_MIX_GRAPH` flips buffers cleanly."""
+    var version: UInt64
+    var bus_count: Int
+    var order: List[Int]
+    var target_gains: List[Float32]
+    var muted: List[Bool]
+    var planar_l: List[Float32]
+    var planar_r: List[Float32]
+
+    def __init__(out self, max_buses: Int = MAX_AUDIO_BUSES):
+        self.version = UInt64(1)
+        self.bus_count = min(max_buses, 6)
+        self.order = List[Int](capacity=max_buses)
+        self.target_gains = List[Float32](length=max_buses, fill=Float32(1.0))
+        self.muted = List[Bool](length=max_buses, fill=False)
+        self.planar_l = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
+        self.planar_r = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
+
+    def __init__(out self, *, copy: Self):
+        self.version = copy.version
+        self.bus_count = copy.bus_count
+        self.order = copy.order.copy()
+        self.target_gains = copy.target_gains.copy()
+        self.muted = copy.muted.copy()
+        self.planar_l = copy.planar_l.copy()
+        self.planar_r = copy.planar_r.copy()
+
+
+@always_inline
+def _simd4_planar_gain_ramp_and_meter(
+    mut buf_lr: List[Float32],
+    mut planar_l: List[Float32],
+    mut planar_r: List[Float32],
+    n_frames: Int,
+    g_start: Float32,
+    g_end: Float32,
+) -> Tuple[Float32, Float32]:
+    """Deinterleaves `buf_lr` into planar `(planar_l, planar_r)`, applies per-sample SIMD4
+    linear gain slew `[g_start -> g_end]`, writes back to `buf_lr`, and computes `(sum_sq, peak)`
+    in a single vectorized pass (zero heap allocations)."""
+    var inv_n = Float32(1.0) / Float32(max(1, n_frames))
+    var dg = (g_end - g_start) * inv_n
+    var sum_sq_v = SIMD[DType.float32, 4](0.0)
+    var peak_v = SIMD[DType.float32, 4](0.0)
+    var f = 0
+    var n_vec = n_frames & ~3
+    while f < n_vec:
+        var xl = SIMD[DType.float32, 4](
+            buf_lr[(f + 0) * 2], buf_lr[(f + 1) * 2], buf_lr[(f + 2) * 2], buf_lr[(f + 3) * 2]
+        )
+        var xr = SIMD[DType.float32, 4](
+            buf_lr[(f + 0) * 2 + 1], buf_lr[(f + 1) * 2 + 1], buf_lr[(f + 2) * 2 + 1], buf_lr[(f + 3) * 2 + 1]
+        )
+        var gv = SIMD[DType.float32, 4](
+            g_start + dg * Float32(f),
+            g_start + dg * Float32(f + 1),
+            g_start + dg * Float32(f + 2),
+            g_start + dg * Float32(f + 3),
+        )
+        xl *= gv
+        xr *= gv
+        planar_l[f + 0] = xl[0]; planar_l[f + 1] = xl[1]; planar_l[f + 2] = xl[2]; planar_l[f + 3] = xl[3]
+        planar_r[f + 0] = xr[0]; planar_r[f + 1] = xr[1]; planar_r[f + 2] = xr[2]; planar_r[f + 3] = xr[3]
+        buf_lr[(f + 0) * 2] = xl[0]; buf_lr[(f + 0) * 2 + 1] = xr[0]
+        buf_lr[(f + 1) * 2] = xl[1]; buf_lr[(f + 1) * 2 + 1] = xr[1]
+        buf_lr[(f + 2) * 2] = xl[2]; buf_lr[(f + 2) * 2 + 1] = xr[2]
+        buf_lr[(f + 3) * 2] = xl[3]; buf_lr[(f + 3) * 2 + 1] = xr[3]
+        sum_sq_v += SIMD[DType.float32, 4](0.5) * (xl * xl + xr * xr)
+        var pk4 = max(abs(xl), abs(xr))
+        peak_v = max(peak_v, pk4)
+        f += 4
+    var sum_sq = sum_sq_v.reduce_add()
+    var peak = max(max(peak_v[0], peak_v[1]), max(peak_v[2], peak_v[3]))
+    while f < n_frames:
+        var gf = g_start + dg * Float32(f)
+        var xl = buf_lr[f * 2] * gf
+        var xr = buf_lr[f * 2 + 1] * gf
+        planar_l[f] = xl
+        planar_r[f] = xr
+        buf_lr[f * 2] = xl
+        buf_lr[f * 2 + 1] = xr
+        sum_sq += Float32(0.5) * (xl * xl + xr * xr)
+        peak = max(peak, max(abs(xl), abs(xr)))
+        f += 1
+    return (sum_sq, peak)
+
+
 struct AudioRtEngine(Movable):
     """Heap-pinned real-time mixer core whose memory address NEVER moves across
     `AudioServer.__moveinit__` relocations. Exclusively mutated by the RT mixer
@@ -2174,10 +2277,28 @@ struct AudioRtEngine(Movable):
     var foley_reverb_send: Float32
     var foley_reverb_zone: Int
     var foley_bus_id: Int
-    # Live FOA Ambisonics, UPOLA Crossfading Convolution, Zero-WAV Biome & Vehicle DSP
+    # Live FOA/HOA Ambisonics, MagLS HRIR Binaural, Amortized FOA NUPOLA Convolution, Planar CompiledMixGraph
     var foa_bus: FoaBus
     var foa_decoder: FoaDecoder
     var foa_binaural: Bool
+    var hoa_bus: HoaBus
+    var hrir_decoder: HrirBinauralDecoder
+    var use_hrir_binaural: Bool
+    var use_hoa_mode: Bool
+    var foa_convolver: FoaNupolaConvolver
+    var foa_convolver_enabled: Bool
+    var foa_convolver_wet: Float32
+    var foa_in_w: List[Float32]
+    var foa_in_y: List[Float32]
+    var foa_in_z: List[Float32]
+    var foa_in_x: List[Float32]
+    var foa_wet_w: List[Float32]
+    var foa_wet_y: List[Float32]
+    var foa_wet_z: List[Float32]
+    var foa_wet_x: List[Float32]
+    var compiled_graphs: List[CompiledMixGraph]
+    var active_compiled_graph: Int
+    var prev_bus_gains: List[Float32]
     var convolver: CrossfadingConvolver
     var convolver_enabled: Bool
     var convolver_zone: Int
@@ -2372,6 +2493,26 @@ struct AudioRtEngine(Movable):
         self.foa_bus = FoaBus(MAX_QUANTUM_FRAMES)
         self.foa_decoder = FoaDecoder(self.sr_f)
         self.foa_binaural = True
+        self.hoa_bus = HoaBus(MAX_QUANTUM_FRAMES)
+        self.hrir_decoder = HrirBinauralDecoder(self.sr_f)
+        self.use_hrir_binaural = True
+        self.use_hoa_mode = False
+        self.foa_convolver = FoaNupolaConvolver(self.quantum_frames)
+        self.foa_convolver_enabled = False
+        self.foa_convolver_wet = Float32(0.25)
+        self.foa_in_w = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
+        self.foa_in_y = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
+        self.foa_in_z = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
+        self.foa_in_x = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
+        self.foa_wet_w = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
+        self.foa_wet_y = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
+        self.foa_wet_z = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
+        self.foa_wet_x = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
+        self.compiled_graphs = List[CompiledMixGraph](capacity=2)
+        self.compiled_graphs.append(CompiledMixGraph(MAX_AUDIO_BUSES))
+        self.compiled_graphs.append(CompiledMixGraph(MAX_AUDIO_BUSES))
+        self.active_compiled_graph = 0
+        self.prev_bus_gains = List[Float32](length=MAX_AUDIO_BUSES, fill=Float32(1.0))
         self.convolver = CrossfadingConvolver(256, Float32(0.25), 512)
         self.convolver_enabled = False
         self.convolver_zone = 3
@@ -3383,15 +3524,25 @@ struct AudioRtEngine(Movable):
                     )
                     var mg = _heap_box_take_nofree[MixGraph](p)
                     self.mix_graph_version = mg.version
+                    var next_slot = 1 - self.active_compiled_graph
+                    self.compiled_graphs[next_slot].version = mg.version
+                    self.compiled_graphs[next_slot].bus_count = len(self.buses)
                     for ni in range(len(mg.nodes)):
                         var bid = mg.nodes[ni].bus_id
                         if bid >= 0 and bid < len(self.buses):
+                            var ng = max(Float32(0.0), mg.nodes[ni].gain)
                             self.buses[bid].parent_bus = mg.nodes[ni].parent_bus
-                            self.buses[bid].gain = max(Float32(0.0), mg.nodes[ni].gain)
+                            self.buses[bid].gain = ng
                             self.buses[bid].muted = mg.nodes[ni].muted
+                            self.compiled_graphs[next_slot].target_gains[bid] = ng
+                            self.compiled_graphs[next_slot].muted[bid] = mg.nodes[ni].muted
                             swap(self.buses[bid].effect_slots, mg.nodes[ni].effect_slots)
                             swap(self.buses[bid].sends, mg.nodes[ni].sends)
                     self.rebuild_topology()
+                    self.compiled_graphs[next_slot].order.clear()
+                    for oi in range(len(self.post_order)):
+                        self.compiled_graphs[next_slot].order.append(self.post_order[oi])
+                    self.active_compiled_graph = next_slot
                     _heap_box_put[MixGraph](p, mg^)
                     self._retire_ptr(_RETIRE_BOX_MIX_GRAPH, ptr_addr)
             elif k == ACMD_APPLY_MIX_SNAPSHOT:
@@ -4460,8 +4611,52 @@ struct AudioRtEngine(Movable):
                 self.listener_fwd, self.listener_right, self.listener_up
             )
             rot.rotate_bus_frames(self.foa_bus, n_frames)
+            # Amortized 4-channel FOA NUPOLA convolution (diffuse 3D tail, zero `ir[0]` spike)
+            if self.foa_convolver_enabled and n_frames <= MAX_QUANTUM_FRAMES:
+                for f in range(n_frames):
+                    var fr = self.foa_bus.get_frame(f)
+                    self.foa_in_w[f] = fr[0]
+                    self.foa_in_y[f] = fr[1]
+                    self.foa_in_z[f] = fr[2]
+                    self.foa_in_x[f] = fr[3]
+                self.foa_convolver.process_block(
+                    self.foa_in_w, self.foa_in_y, self.foa_in_z, self.foa_in_x,
+                    self.foa_wet_w, self.foa_wet_y, self.foa_wet_z, self.foa_wet_x,
+                )
+                var fw = self.foa_convolver_wet
+                for f in range(n_frames):
+                    self.foa_bus.add_frame(
+                        f,
+                        SIMD[DType.float32, 4](
+                            self.foa_wet_w[f] * fw,
+                            self.foa_wet_y[f] * fw,
+                            self.foa_wet_z[f] * fw,
+                            self.foa_wet_x[f] * fw,
+                        ),
+                    )
             var amb_bus = min(n_buses - 1, BUS_AMBIENCE)
-            if self.foa_binaural:
+            if self.foa_binaural and self.use_hrir_binaural:
+                if self.use_hoa_mode:
+                    self.hoa_bus.clear_frames(n_frames)
+                    for f in range(n_frames):
+                        var fr = self.foa_bus.get_frame(f)
+                        var hb = f * 16
+                        self.hoa_bus.samples[hb + 0] = fr[0]
+                        self.hoa_bus.samples[hb + 1] = fr[1]
+                        self.hoa_bus.samples[hb + 2] = fr[2]
+                        self.hoa_bus.samples[hb + 3] = fr[3]
+                    var hrot = HoaRotator.from_basis(
+                        self.listener_fwd, self.listener_right, self.listener_up
+                    )
+                    hrot.rotate_bus_frames(self.hoa_bus, n_frames)
+                    self.hrir_decoder.decode_hoa_binaural_frames(
+                        self.hoa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                    )
+                else:
+                    self.hrir_decoder.decode_foa_binaural_frames(
+                        self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                    )
+            elif self.foa_binaural:
                 self.foa_decoder.decode_binaural_frames(
                     self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
                 )
@@ -4580,84 +4775,103 @@ struct AudioRtEngine(Movable):
             var low_d = self.buses[b].eq_low_gain - Float32(1.0)
             var mid_d = self.buses[b].eq_mid_gain - Float32(1.0)
             var high_d = self.buses[b].eq_high_gain - Float32(1.0)
+            var g_start = self.prev_bus_gains[b] if b < len(self.prev_bus_gains) else bus_gain
+            if b < len(self.prev_bus_gains):
+                self.prev_bus_gains[b] = bus_gain
 
-            for f in range(n_frames):
-                var xl = self.buses[b].buf_lr[f * 2] * bus_gain
-                var xr = self.buses[b].buf_lr[f * 2 + 1] * bus_gain
+            if not use_eq and not self.buses[b].comp_enabled and sc_id < 0:
+                # Planar SIMD4 vectorized per-sample gain-slew ramp + meter in one pass
+                var cg_idx = self.active_compiled_graph
+                var pm = _simd4_planar_gain_ramp_and_meter(
+                    self.buses[b].buf_lr,
+                    self.compiled_graphs[cg_idx].planar_l,
+                    self.compiled_graphs[cg_idx].planar_r,
+                    n_frames,
+                    g_start,
+                    bus_gain,
+                )
+                sum_sq = pm[0]
+                peak_b = pm[1]
+            else:
+                var dg_slew = (bus_gain - g_start) * inv_frames
+                for f in range(n_frames):
+                    var g_cur = g_start + dg_slew * Float32(f)
+                    var xl = self.buses[b].buf_lr[f * 2] * g_cur
+                    var xr = self.buses[b].buf_lr[f * 2 + 1] * g_cur
 
-                if use_eq:
-                    _ = self.buses[b].svf_low_l.process(xl)
-                    _ = self.buses[b].svf_low_r.process(xr)
-                    xl += low_d * self.buses[b].svf_low_l.lp
-                    xr += low_d * self.buses[b].svf_low_r.lp
+                    if use_eq:
+                        _ = self.buses[b].svf_low_l.process(xl)
+                        _ = self.buses[b].svf_low_r.process(xr)
+                        xl += low_d * self.buses[b].svf_low_l.lp
+                        xr += low_d * self.buses[b].svf_low_r.lp
 
-                    _ = self.buses[b].svf_mid_l.process(xl)
-                    _ = self.buses[b].svf_mid_r.process(xr)
-                    xl += mid_d * (
-                        self.buses[b].svf_mid_l.k * self.buses[b].svf_mid_l.bp
-                    )
-                    xr += mid_d * (
-                        self.buses[b].svf_mid_r.k * self.buses[b].svf_mid_r.bp
-                    )
-
-                    _ = self.buses[b].svf_high_l.process(xl)
-                    _ = self.buses[b].svf_high_r.process(xr)
-                    xl += high_d * self.buses[b].svf_high_l.hp
-                    xr += high_d * self.buses[b].svf_high_r.hp
-
-                if self.buses[b].comp_enabled:
-                    var p_sq = Float32(0.5) * (xl * xl + xr * xr)
-                    var c_coef = (
-                        self.buses[b].comp_attack_coeff
-                        if p_sq > self.buses[b].comp_env_sq
-                        else self.buses[b].comp_release_coeff
-                    )
-                    self.buses[b].comp_env_sq = (
-                        p_sq + (self.buses[b].comp_env_sq - p_sq) * c_coef
-                    )
-                    if self.buses[b].comp_env_sq > Float32(1.0e-10):
-                        var env_db = Float32(
-                            10.0 * log10(Float64(self.buses[b].comp_env_sq))
+                        _ = self.buses[b].svf_mid_l.process(xl)
+                        _ = self.buses[b].svf_mid_r.process(xr)
+                        xl += mid_d * (
+                            self.buses[b].svf_mid_l.k * self.buses[b].svf_mid_l.bp
                         )
-                        if env_db > self.buses[b].comp_threshold_db:
-                            var gr_db = (
-                                self.buses[b].comp_threshold_db - env_db
-                            ) * (
-                                Float32(1.0)
-                                - Float32(1.0)
-                                / max(Float32(1.0), self.buses[b].comp_ratio)
+                        xr += mid_d * (
+                            self.buses[b].svf_mid_r.k * self.buses[b].svf_mid_r.bp
+                        )
+
+                        _ = self.buses[b].svf_high_l.process(xl)
+                        _ = self.buses[b].svf_high_r.process(xr)
+                        xl += high_d * self.buses[b].svf_high_l.hp
+                        xr += high_d * self.buses[b].svf_high_r.hp
+
+                    if self.buses[b].comp_enabled:
+                        var p_sq = Float32(0.5) * (xl * xl + xr * xr)
+                        var c_coef = (
+                            self.buses[b].comp_attack_coeff
+                            if p_sq > self.buses[b].comp_env_sq
+                            else self.buses[b].comp_release_coeff
+                        )
+                        self.buses[b].comp_env_sq = (
+                            p_sq + (self.buses[b].comp_env_sq - p_sq) * c_coef
+                        )
+                        if self.buses[b].comp_env_sq > Float32(1.0e-10):
+                            var env_db = Float32(
+                                10.0 * log10(Float64(self.buses[b].comp_env_sq))
                             )
-                            var cg = (
-                                exp(gr_db * Float32(0.11512925465))
-                                * self.buses[b].comp_makeup_gain
-                            )
-                            xl *= cg
-                            xr *= cg
-                        else:
-                            xl *= self.buses[b].comp_makeup_gain
-                            xr *= self.buses[b].comp_makeup_gain
+                            if env_db > self.buses[b].comp_threshold_db:
+                                var gr_db = (
+                                    self.buses[b].comp_threshold_db - env_db
+                                ) * (
+                                    Float32(1.0)
+                                    - Float32(1.0)
+                                    / max(Float32(1.0), self.buses[b].comp_ratio)
+                                )
+                                var cg = (
+                                    exp(gr_db * Float32(0.11512925465))
+                                    * self.buses[b].comp_makeup_gain
+                                )
+                                xl *= cg
+                                xr *= cg
+                            else:
+                                xl *= self.buses[b].comp_makeup_gain
+                                xr *= self.buses[b].comp_makeup_gain
 
-                if sc_id >= 0:
-                    var d_coef = (
-                        self.buses[b].duck_attack_coeff
-                        if target_duck < self.buses[b].duck_env
-                        else self.buses[b].duck_release_coeff
-                    )
-                    self.buses[b].duck_env = (
-                        target_duck
-                        + (self.buses[b].duck_env - target_duck) * d_coef
-                    )
-                    xl *= self.buses[b].duck_env
-                    xr *= self.buses[b].duck_env
+                    if sc_id >= 0:
+                        var d_coef = (
+                            self.buses[b].duck_attack_coeff
+                            if target_duck < self.buses[b].duck_env
+                            else self.buses[b].duck_release_coeff
+                        )
+                        self.buses[b].duck_env = (
+                            target_duck
+                            + (self.buses[b].duck_env - target_duck) * d_coef
+                        )
+                        xl *= self.buses[b].duck_env
+                        xr *= self.buses[b].duck_env
 
-                self.buses[b].buf_lr[f * 2] = xl
-                self.buses[b].buf_lr[f * 2 + 1] = xr
+                    self.buses[b].buf_lr[f * 2] = xl
+                    self.buses[b].buf_lr[f * 2 + 1] = xr
 
-                var sq = Float32(0.5) * (xl * xl + xr * xr)
-                sum_sq += sq
-                var pk = max(abs(xl), abs(xr))
-                if pk > peak_b:
-                    peak_b = pk
+                    var sq = Float32(0.5) * (xl * xl + xr * xr)
+                    sum_sq += sq
+                    var pk = max(abs(xl), abs(xr))
+                    if pk > peak_b:
+                        peak_b = pk
 
             # Execute modular DspEffectSlot insert rack attached to this MixNode / AudioBus
             if len(self.buses[b].effect_slots) > 0:
@@ -5202,11 +5416,14 @@ struct AudioRtEngine(Movable):
 
 
 def _rt_sleep_ns(ns: Int):
-    var ts = Array[Int64, 2](fill=0)
-    ts[0] = Int64(ns // 1_000_000_000)
-    ts[1] = Int64(ns % 1_000_000_000)
-    _ = external_call["nanosleep", Int32](Pointer(to=ts), Int(0))
-    _ = ts[1]
+    var ms = (ns + 999_999) // 1_000_000
+    os_sleep_ms(max(1, ms))
+
+
+@always_inline
+def _thread_entry_addr(entry: def(Int) thin abi("C") -> Int) -> Int:
+    var slot = entry
+    return Pointer(to=slot).unsafe_bitcast[Int]()[unsafe_offset=0]
 
 
 def _alsa_open_node(path: String, rate: Int, preferred_period: Int, mut out_period: Int, mut out_buffer: Int) -> Int:
@@ -6493,13 +6710,10 @@ struct AudioServer(Resource, Movable):
         if self.rt_running:
             if self._rt_core()[].headless_rt_mode:
                 var target_q = self.quantums_rendered() + 2
-                var ts = Array[Int64, 2](fill=0)
-                ts[1] = 200_000  # 0.2 ms
                 for _ in range(30):
                     if self.quantums_rendered() >= target_q:
                         break
-                    _ = external_call["nanosleep", Int32](Pointer(to=ts), Int(0))
-                    _ = ts[1]
+                    os_sleep_ms(1)
         else:
             self._rt_core()[]._drain_commands()
         self._rt_core()[].active_logical_local = 0
@@ -6536,14 +6750,11 @@ struct AudioServer(Resource, Movable):
             return self.stream_thread_running
         var run_addr = self._stream_pool()[].running_addr
         Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=run_addr)[unsafe_offset=0].store(1)
-        var tid = UInt64(0)
-        var rc = external_call["pthread_create", Int32](
-            Pointer(to=tid),
-            Int(0),
-            _audio_stream_thread_entry,
+        var tid = os_spawn_thread(
+            _thread_entry_addr(_audio_stream_thread_entry),
             self.stream_pool_addr,
         )
-        if rc != 0:
+        if tid == UInt64(0):
             Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=run_addr)[unsafe_offset=0].store(0)
             return False
         self.stream_thread_handle = tid
@@ -6555,7 +6766,7 @@ struct AudioServer(Resource, Movable):
             return
         var run_addr = self._stream_pool()[].running_addr
         Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=run_addr)[unsafe_offset=0].store(0)
-        _ = external_call["pthread_join", Int32](self.stream_thread_handle, Int(0))
+        _ = os_join_thread(self.stream_thread_handle)
         self.stream_thread_handle = 0
         self.stream_thread_running = False
 
@@ -6716,6 +6927,37 @@ struct AudioServer(Resource, Movable):
         var ir_pair = synthesize_multiband_room_ir(acoustics, sr, 192000, seed)
         var wm = wet_mix if (isfinite(wet_mix) and wet_mix >= Float32(0.0)) else acoustics.wet_send
         return self.install_nupola_convolver_ir(ir_pair[0], ir_pair[1], wm)
+
+    def install_foa_room_acoustics(
+        mut self,
+        acoustics: MultiBandRoomAcoustics,
+        wet_mix: Float32 = 0.25,
+        seed: Int = 9001,
+    ) -> Bool:
+        """Synthesizes a 3-band `CytomicSVF` 4-channel ACN/SN3D FOA room IR (zero `ir[0]` spike)
+        and loads it into `AudioRtEngine`'s amortized `FoaNupolaConvolver`."""
+        if self.rt_core_addr == 0:
+            return False
+        var sr = Float32(self.sample_rate)
+        var foa_ir = synthesize_multiband_foa_ir(acoustics, sr, 96000, seed)
+        self._rt_core()[].foa_convolver.load_foa_ir(foa_ir[0], foa_ir[1], foa_ir[2], foa_ir[3])
+        self._rt_core()[].foa_convolver_wet = max(Float32(0.0), min(Float32(1.0), wet_mix))
+        self._rt_core()[].foa_convolver_enabled = True
+        return True
+
+    def set_hrir_binaural_mode(mut self, enabled: Bool, use_hoa: Bool = False):
+        """Selects live MagLS SH-HRIR binaural decoding (`HrirBinauralDecoder`) for FOA or 3rd-order HOA."""
+        if self.rt_core_addr == 0:
+            return
+        self._rt_core()[].use_hrir_binaural = enabled
+        self._rt_core()[].use_hoa_mode = use_hoa
+
+    def register_foley_asset(mut self, asset: FoleyMaterialAsset) -> Int:
+        """Registers a `.flfoley` / `diff_audio` material with 8-band SIMD8 DDSP noise on the live
+        `ModalFoleyBank`, returning a runtime `material_id >= FOLEY_MAT_COUNT`."""
+        if self.rt_core_addr == 0:
+            return -1
+        return self._rt_core()[].foley_bank.register_foley_asset(asset)
 
     def install_procedural_room_ir(
         mut self,
@@ -6965,26 +7207,20 @@ struct AudioServer(Resource, Movable):
             _RECONNECT_IDLE
         )
         self._rt_core()[]._running_ptr()[unsafe_offset=0].store(1)
-        var tid = UInt64(0)
-        var rc = external_call["pthread_create", Int32](
-            Pointer(to=tid),
-            Int(0),
-            _audio_rt_thread_entry,
+        var tid = os_spawn_thread(
+            _thread_entry_addr(_audio_rt_thread_entry),
             self.rt_core_addr,
         )
-        if rc != 0:
+        if tid == UInt64(0):
             self._rt_core()[]._running_ptr()[unsafe_offset=0].store(0)
             return False
         self.rt_thread_handle = tid
         self.rt_running = True
-        var rtid = UInt64(0)
-        var rrc = external_call["pthread_create", Int32](
-            Pointer(to=rtid),
-            Int(0),
-            _audio_recovery_thread_entry,
+        var rtid = os_spawn_thread(
+            _thread_entry_addr(_audio_recovery_thread_entry),
             self.rt_core_addr,
         )
-        if rrc == 0:
+        if rtid != UInt64(0):
             self.recovery_thread_handle = rtid
             self.recovery_thread_running = True
         _ = self._start_stream_thread()
@@ -7035,15 +7271,11 @@ struct AudioServer(Resource, Movable):
         if self.rt_running or self.recovery_thread_running:
             self._rt_core()[]._running_ptr()[unsafe_offset=0].store(0)
         if self.rt_running:
-            _ = external_call["pthread_join", Int32](
-                self.rt_thread_handle, Int(0)
-            )
+            _ = os_join_thread(self.rt_thread_handle)
             self.rt_thread_handle = 0
             self.rt_running = False
         if self.recovery_thread_running:
-            _ = external_call["pthread_join", Int32](
-                self.recovery_thread_handle, Int(0)
-            )
+            _ = os_join_thread(self.recovery_thread_handle)
             self.recovery_thread_handle = 0
             self.recovery_thread_running = False
         self._stop_stream_thread()

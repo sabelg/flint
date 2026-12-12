@@ -88,6 +88,7 @@ from flint.net.replicator import (
 from flint.net.rollback import ClockPacer, RollbackInput, RollbackSession, VisualSmoother
 from flint.net.room import RelayedTransport, RoomCode, RoomSession
 from flint.net.socket_udp import NetEndpoint, NetTransport, UdpSocket
+from flint.net.spectator_fanout import CameraPathKnot, SpectatorFanoutChannel
 from flint.net.virtual_sim import VirtualEndpoint
 from flint.net.voip import VoipChannelPacket, VoipPeerAoi, filter_voip_aoi_recipients
 from flint.net.ws_transport import WebBridgeGateway, WsTransport
@@ -278,8 +279,8 @@ struct NetConfigResource(Resource, Copyable, ImplicitlyCopyable, Movable):
         # Owned, server-authoritative entities are marked `is_local` (predicted by the game via
         # `PredictionResource`) and are not overwritten by snapshots/interpolation.
         self.predict_owned_entities = False
-        # When True, server sends chunked `ReplicationGraph` snapshots (`_NET_RG_CHUNK_MAGIC`).
-        self.use_replication_graph = False
+        # v7 default: server sends sparse CoW chunked `ReplicationGraph` snapshots (`_NET_RG_CHUNK_MAGIC`).
+        self.use_replication_graph = True
 
 
 struct NetReplicationResource(Resource, Movable):
@@ -327,9 +328,12 @@ struct NetReplicationResource(Resource, Movable):
     var voip_peer_pos: Dict[Int, Vec3]
     var voip_peer_team: Dict[Int, UInt16]
     var voip_peer_talker: Dict[Int, UInt32]
+    var voip_peer_muted: Dict[Int, Bool]
+    var voip_peer_radio: Dict[Int, Bool]
     var voip_packets_sent: Int
     var voip_packets_relayed: Int
     var voip_packets_received: Int
+    var voip_spoofs_corrected: Int
     var rg_chunks_sent: Int
     var rg_snapshots_applied: Int
 
@@ -390,11 +394,32 @@ struct NetReplicationResource(Resource, Movable):
         self.voip_peer_pos = Dict[Int, Vec3]()
         self.voip_peer_team = Dict[Int, UInt16]()
         self.voip_peer_talker = Dict[Int, UInt32]()
+        self.voip_peer_muted = Dict[Int, Bool]()
+        self.voip_peer_radio = Dict[Int, Bool]()
         self.voip_packets_sent = 0
         self.voip_packets_relayed = 0
         self.voip_packets_received = 0
+        self.voip_spoofs_corrected = 0
         self.rg_chunks_sent = 0
         self.rg_snapshots_applied = 0
+
+    def set_voip_peer_authority(
+        mut self,
+        cid: Int,
+        pos: Vec3,
+        team_id: UInt16,
+        muted: Bool = False,
+        radio_subscribed: Bool = True,
+        talker_id: UInt32 = 0,
+    ):
+        """Server: sets authoritative VOIP AOI metadata for client `cid` (never overwritten by client packets)."""
+        self.voip_peer_pos[cid] = pos
+        self.voip_peer_team[cid] = team_id
+        self.voip_peer_muted[cid] = muted
+        self.voip_peer_radio[cid] = radio_subscribed
+        self.voip_peer_talker[cid] = (
+            talker_id if talker_id != UInt32(0) else UInt32(net_peer_id_for_client(cid))
+        )
 
     def register_spawn_hook(mut self, prefab_id: UInt32, hook: NetSpawnFn):
         """Client: builds entities whose replicated `prefab_id` matches (replaces an existing hook)."""
@@ -631,10 +656,15 @@ struct RollbackSessionResource[InputT: RollbackInput](Resource, Movable):
 
 
 struct ReplicationGraphResource(Resource, Movable):
-    """ECS `Resource` hosting v6 hierarchical `ReplicationGraph` & `RepChunkAssembler`."""
+    """ECS `Resource` hosting v7 default hierarchical `ReplicationGraph`, `RepChunkAssembler`,
+    and live `SpectatorFanoutChannel` broadcast fan-out."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.net.ReplicationGraphResource")
     var graph: ReplicationGraph
     var assembler: RepChunkAssembler
+    var spectator_fanout: SpectatorFanoutChannel
+    var spectator_observer_pos: Vec3
+    var spectator_aoi_radius: Float32
+    var spectator_frames_published: Int
 
     def __init__(
         out self,
@@ -650,6 +680,10 @@ struct ReplicationGraphResource(Resource, Movable):
             low_freq_radius=low_freq_radius,
         )
         self.assembler = RepChunkAssembler()
+        self.spectator_fanout = SpectatorFanoutChannel()
+        self.spectator_observer_pos = Vec3()
+        self.spectator_aoi_radius = low_freq_radius
+        self.spectator_frames_published = 0
 
 
 struct PredictionResource[InputT: RollbackInput](Resource, Movable):
@@ -697,13 +731,16 @@ struct PredictionResource[InputT: RollbackInput](Resource, Movable):
         return (True, acked, PredictedState(e.pos, e.vel, e.rot, e.state_flags))
 
     def reconcile_from_server(
-        mut self, rep: NetReplicationResource, net_id: Int
+        mut self, rep: NetReplicationResource, net_id: Int, rtt_ms: Float64 = 0.0
     ) -> Tuple[Bool, PredictedState]:
-        """Client: when a snapshot acked a newer input tick, rewinds to the server state of `net_id`
-        and replays the unacked inputs (delta replay + `VisualSmoother` correction)."""
+        """Client: when a snapshot acked a newer input tick, rewinds to the server state of `net_id`,
+        updates `ClockPacer`, and replays the unacked inputs (delta replay + `VisualSmoother` correction)."""
         var a = self._auth_state(rep, net_id)
         if not a[0]:
             return (False, self.buffer.latest_predicted_state())
+        _ = self.clock_pacer.observe_server_tick(
+            self.buffer.latest_input_seq, a[1], rtt_ms
+        )
         var st = self.buffer.reconcile_smoothed(a[1], a[2], self.smoother)
         return (True, st)
 
@@ -1405,17 +1442,41 @@ def _encode_rg_ack(seq: UInt16) -> List[UInt8]:
     return pkt^
 
 
+def _has_any_pod_slot(rep: NetReplicationResource) -> Bool:
+    for s in range(REPL_EXTRA_SLOTS):
+        if rep.pod_slot_used[s]:
+            return True
+    return False
+
+
 def _apply_rep_graph_updates(
     world_ptr: Pointer[World, MutAnyOrigin],
     mut cfg: NetConfigResource,
     mut rep: NetReplicationResource,
+    tick: Int,
+    input_ack_tick: Int,
+    server_time_ms: UInt32,
     updates: List[RepGraphUpdate],
 ):
     ref world = world_ptr[unsafe_offset=0]
+    cfg.last_server_tick = UInt16(tick & 0xFFFF)
+    if input_ack_tick >= 0:
+        rep.receiver.has_acked_input_seq = True
+        rep.receiver.last_acked_input_seq = input_ack_tick
+    if server_time_ms != UInt32(0):
+        rep.receiver.has_server_time = True
+        rep.receiver.last_server_time_ms = server_time_ms
+    var snap_t = cfg.now_ms
+    if rep.receiver.has_server_time:
+        snap_t = _update_server_clock(rep, cfg.now_ms)
+
+    var interp_on = cfg.interp_delay_ms > 0.0
     for i in range(len(updates)):
         var u = updates[i]
         var e_opt = rep.net_id_to_entity.get(u.net_id)
         if u.op == REP_OP_REMOVE:
+            if u.net_id >= 0 and u.net_id < len(rep.receiver.entities):
+                rep.receiver.entities[u.net_id].active = False
             if e_opt:
                 var e = Entity.from_bits(e_opt.value())
                 if world.is_alive(e):
@@ -1425,26 +1486,47 @@ def _apply_rep_graph_updates(
                 except:
                     pass
             continue
+        var snap = ReplicatedEntity()
+        snap.net_id = u.net_id
+        snap.active = True
+        snap.pos = u.pos
+        snap.rot = u.rot
+        snap.vel = u.vel
+        snap.state_flags = u.state_flags
+        snap.prefab_id = u.prefab_id
+        snap.owner_peer_id = Int(u.owner_peer_id)
+        snap.authority = u.authority
+        if u.net_id >= 0 and u.net_id < len(rep.receiver.entities):
+            rep.receiver.entities[u.net_id] = snap
         var e: Entity
+        var fresh = False
         if e_opt and world.is_alive(Entity.from_bits(e_opt.value())):
             e = Entity.from_bits(e_opt.value())
+            _sync_identity(world, e, cfg, snap)
         else:
-            var bits = rep.default_spawn_fn(world_ptr, UInt32(0), u.net_id)
+            var hook = rep._spawn_hook_for(u.prefab_id)
+            var bits = hook(world_ptr, u.prefab_id, u.net_id)
             e = Entity.from_bits(bits)
-            _ = world.insert(e, NetworkIdentityComponent(u.net_id, 0, False, NET_AUTHORITY_SERVER, UInt32(0)))
+            if not world.is_alive(e):
+                continue
+            _sync_identity(world, e, cfg, snap)
             rep.net_id_to_entity[u.net_id] = bits
             rep.spawned_remote += 1
-        var lt_opt = world.get_ptr_mut[LocalTransform](e)
-        if lt_opt:
-            lt_opt.value()[unsafe_offset=0].translation = u.pos
-            lt_opt.value()[unsafe_offset=0].rotation = u.rot
-        var gt_opt = world.get_ptr_mut[GlobalTransform](e)
-        if gt_opt:
-            gt_opt.value()[unsafe_offset=0].translation = u.pos
-            gt_opt.value()[unsafe_offset=0].rotation = u.rot
+            fresh = True
+        if fresh:
+            _write_snap_transform(world, e, snap)
+        if _is_local_entity(world, e):
+            continue
+        if not interp_on:
+            _write_snap_transform(world, e, snap)
+            var gt_opt = world.get_ptr_mut[GlobalTransform](e)
+            if gt_opt:
+                gt_opt.value()[unsafe_offset=0].translation = u.pos
+                gt_opt.value()[unsafe_offset=0].rotation = u.rot
         var rc_opt = world.get_ptr_mut[ReplicationComponent](e)
-        if rc_opt:
+        if rc_opt and rc_opt.value()[unsafe_offset=0].replicate_state:
             rc_opt.value()[unsafe_offset=0].state_flags = u.state_flags
+    rep.interp.push_snapshot(snap_t, rep.receiver.entities)
     rep.rg_snapshots_applied += 1
     cfg.packets_received += 1
 
@@ -1461,11 +1543,58 @@ def _server_relay_voip[T: NetTransport & Deinitable](
     var dec = VoipChannelPacket.decode(inner)
     if not dec[0]:
         return
-    ref vpkt = dec[1]
+    ref raw_vpkt = dec[1]
+    # Server-authoritative VOIP sender metadata: NEVER trust client-reported talker_id, team_id, or pos.
+    var auth_talker_id = raw_vpkt.talker_id
+    var auth_team_id = raw_vpkt.team_id
+    var auth_pos = raw_vpkt.pos
     if src_cid >= 0:
-        rep.voip_peer_pos[src_cid] = vpkt.pos
-        rep.voip_peer_team[src_cid] = vpkt.team_id
-        rep.voip_peer_talker[src_cid] = vpkt.talker_id
+        var s_muted_opt = rep.voip_peer_muted.get(src_cid)
+        if s_muted_opt and s_muted_opt.value():
+            return
+        var s_tid_opt = rep.voip_peer_talker.get(src_cid)
+        var cid_auth_id = hub.peer_client_id(src_cid)
+        var fallback_tid = UInt32(net_peer_id_for_client(src_cid))
+        if voip_opt and fallback_tid == voip_opt.value()[unsafe_offset=0].local_talker_id:
+            fallback_tid = UInt32(net_peer_id_for_client(src_cid) + 1)
+        auth_talker_id = (
+            s_tid_opt.value()
+            if s_tid_opt
+            else (
+                UInt32(cid_auth_id & UInt64(0xFFFFFFFF))
+                if cid_auth_id != UInt64(0)
+                else fallback_tid
+            )
+        )
+        var s_team_opt = rep.voip_peer_team.get(src_cid)
+        auth_team_id = s_team_opt.value() if s_team_opt else UInt16(0)
+        var s_pos_opt = rep.voip_peer_pos.get(src_cid)
+        auth_pos = (
+            s_pos_opt.value()
+            if s_pos_opt
+            else (
+                rep.replicator.clients[src_cid].observer_pos
+                if src_cid < len(rep.replicator.clients)
+                else Vec3()
+            )
+        )
+        if (
+            raw_vpkt.talker_id != auth_talker_id
+            or raw_vpkt.team_id != auth_team_id
+            or (raw_vpkt.pos - auth_pos).length_squared() > Float32(1.0e-3)
+        ):
+            rep.voip_spoofs_corrected += 1
+    var vpkt = VoipChannelPacket(
+        auth_talker_id,
+        raw_vpkt.channel,
+        auth_team_id,
+        raw_vpkt.seq,
+        auth_pos,
+        raw_vpkt.max_range,
+        raw_vpkt.adpcm_payload.copy(),
+    )
+    var auth_inner = vpkt.encode()
+    var auth_wire = _encode_voip_wire(auth_inner)
     var peers = List[VoipPeerAoi]()
     var peer_cids = List[Int]()
     for dst_cid in range(hub.count):
@@ -1485,21 +1614,25 @@ def _server_relay_voip[T: NetTransport & Deinitable](
         var p_team = p_team_opt.value() if p_team_opt else UInt16(0)
         var p_tid_opt = rep.voip_peer_talker.get(dst_cid)
         var p_tid = p_tid_opt.value() if p_tid_opt else UInt32(net_peer_id_for_client(dst_cid))
-        peers.append(VoipPeerAoi(p_tid, p_team, p_pos, False, True))
+        var p_muted_opt = rep.voip_peer_muted.get(dst_cid)
+        var p_muted = p_muted_opt.value() if p_muted_opt else False
+        var p_radio_opt = rep.voip_peer_radio.get(dst_cid)
+        var p_radio = p_radio_opt.value() if p_radio_opt else True
+        peers.append(VoipPeerAoi(p_tid, p_team, p_pos, p_muted, p_radio))
         peer_cids.append(dst_cid)
     var recips = filter_voip_aoi_recipients(vpkt, peers)
     for ri in range(len(recips)):
         var target_pid = recips[ri]
         for pi in range(len(peers)):
             if peers[pi].peer_id == target_pid:
-                if hub.send_unreliable(peer_cids[pi], wire_pkt, cfg.now_ms):
+                if hub.send_unreliable(peer_cids[pi], auth_wire, cfg.now_ms):
                     rep.voip_packets_relayed += 1
                 break
     # Listen-server host delivery if a local VoipRuntimeResource is active
     if voip_opt and src_cid >= 0:
         ref local_voip = voip_opt.value()[unsafe_offset=0]
         if local_voip.local_talker_id != vpkt.talker_id:
-            local_voip.receive_packet(inner)
+            local_voip.receive_packet(auth_inner)
             rep.voip_packets_received += 1
 
 
@@ -1519,9 +1652,12 @@ def _server_handle_unreliable(
             rep.replicator.notify_client_ack(cid, ack[1])
         return
     if magic == _NET_RG_ACK_MAGIC and len(pkt) >= 4:
+        var ack_seq = UInt16(pkt[2]) | (UInt16(pkt[3]) << 8)
         if rg_opt:
-            var ack_seq = UInt16(pkt[2]) | (UInt16(pkt[3]) << 8)
             rg_opt.value()[unsafe_offset=0].graph.ack_client_seq(cid, ack_seq)
+        if cid >= 0 and cid < len(rep.replicator.clients):
+            rep.replicator.clients[cid].has_acked_seq = True
+            rep.replicator.clients[cid].last_acked_seq = ack_seq
         return
     # BitWriter u16 fields are little-endian on the wire
     if magic == _NET_INPUT_MAGIC:
@@ -1539,13 +1675,17 @@ def _encode_welcome(peer_id: Int) -> List[UInt8]:
 
 
 def _server_after_hub_poll[T: NetTransport & Deinitable](
-    hub: NetHub[T], mut rep: NetReplicationResource
+    hub: NetHub[T],
+    mut rep: NetReplicationResource,
+    rg_opt: Optional[Pointer[ReplicationGraphResource, MutAnyOrigin]] = None,
 ):
     """Fresh / reused channel slots start a clean replication + input session."""
     for i in range(len(hub.accepted)):
         var cid = hub.accepted[i]
         rep._reset_client_slot(cid)
         rep.replicator.reset_client(cid)
+        if rg_opt:
+            rg_opt.value()[unsafe_offset=0].graph.reset_client(cid)
 
 
 def _poll_hub[T: NetTransport & Deinitable](
@@ -1589,9 +1729,11 @@ def _poll_hub[T: NetTransport & Deinitable](
                             ref rg = rg_opt.value()[unsafe_offset=0]
                             var reasm = rg.assembler.ingest_chunk(_strip_u16_magic(msg[1]))
                             if reasm[0]:
-                                var dec = ReplicationGraph.decode_updates(reasm[2])
+                                var dec = ReplicationGraph.decode_updates_ext(reasm[2])
                                 if dec[0]:
-                                    _apply_rep_graph_updates(world_ptr, cfg, rep, dec[3])
+                                    _apply_rep_graph_updates(
+                                        world_ptr, cfg, rep, dec[2], dec[3], dec[4], dec[5]
+                                    )
                                     rg_ack_needed = True
                                     rg_ack_seq = dec[1]
                         continue
@@ -1603,7 +1745,7 @@ def _poll_hub[T: NetTransport & Deinitable](
             if rg_ack_needed:
                 _ = hub.send_unreliable(cid, _encode_rg_ack(rg_ack_seq), cfg.now_ms)
     elif is_server_hub:
-        _server_after_hub_poll(hub, rep)
+        _server_after_hub_poll(hub, rep, rg_opt)
         for cid in range(hub.count):
             if not hub.is_open(cid):
                 if cid < len(rep.peer_welcomed) and (
@@ -1800,10 +1942,12 @@ def _server_send_hub[T: NetTransport & Deinitable](
     var is_server_hub = (cfg.mode == NET_MODE_SERVER) or (cfg.mode == NET_MODE_VIRTUAL and hub.accept)
     if not is_server_hub:
         return
+    var use_rg = cfg.use_replication_graph and Bool(rg_opt) and not _has_any_pod_slot(rep)
+    var srv_ms_u32 = UInt32(Int(cfg.now_ms) & 0xFFFFFFFF)
     for cid in range(hub.count):
         if cid >= rep.replicator.max_clients or not hub.is_open(cid):
             continue
-        if cfg.use_replication_graph and rg_opt:
+        if use_rg and rg_opt:
             ref rg = rg_opt.value()[unsafe_offset=0]
             var obs = (
                 rep.replicator.clients[cid].observer_pos
@@ -1815,8 +1959,18 @@ def _server_send_hub[T: NetTransport & Deinitable](
                 if cid < len(rep.replicator.clients) and rep.replicator.clients[cid].interest_radius > Float32(0.0)
                 else rg.graph.low_freq_radius
             )
-            var snap = rg.graph.build_client_snapshot_chunks(
-                cid, obs, aoi_r, Int(cfg.last_server_tick)
+            var ack_tick = (
+                Int(rep.replicator.clients[cid].last_acked_input_seq)
+                if cid < len(rep.replicator.clients) and rep.replicator.clients[cid].has_acked_input_seq
+                else -1
+            )
+            var snap = rg.graph.build_client_snapshot_chunks_ext(
+                cid,
+                obs,
+                aoi_r,
+                Int(cfg.last_server_tick),
+                input_ack_tick=ack_tick,
+                server_time_ms=srv_ms_u32,
             )
             for ci in range(len(snap[2])):
                 if hub.send_unreliable(cid, _encode_rg_chunk_wire(snap[2][ci]), cfg.now_ms):
@@ -1833,7 +1987,7 @@ def _server_send_hub[T: NetTransport & Deinitable](
             if tp == NET_PEER_ALL or tp == peer:
                 _ = hub.send_reliable(cid, rep.rpc_out_bytes[ri])
     hub.poll(cfg.now_ms)
-    _server_after_hub_poll(hub, rep)
+    _server_after_hub_poll(hub, rep, rg_opt)
 
 
 def _build_input_packet(cfg: NetConfigResource, mut rep: NetReplicationResource) -> List[UInt8]:
@@ -2053,7 +2207,16 @@ def _sys_net_replicate(
         )
         if rg_opt:
             rg_opt.value()[unsafe_offset=0].graph.upsert_entity(
-                nc.net_id, eff_pos, eff_rot, vel, eff_flags, rc.base_priority
+                nc.net_id,
+                eff_pos,
+                eff_rot,
+                vel,
+                eff_flags,
+                rc.base_priority,
+                wake=True,
+                prefab_id=nc.prefab_id,
+                owner_peer_id=nc.owner_peer_id,
+                authority=nc.authority,
             )
         for slot in range(REPL_EXTRA_SLOTS):
             if not rep.pod_slot_used[slot]:
@@ -2073,7 +2236,9 @@ def _sys_net_replicate(
             _ = rep.net_id_to_entity.pop(nid, 0)
 
     cfg.last_server_tick = UInt16((Int(cfg.last_server_tick) + 1) & 0xFFFF)
-    rep.replicator.prepare_tick()
+    var use_rg = cfg.use_replication_graph and Bool(rg_opt) and not _has_any_pod_slot(rep)
+    if not use_rg:
+        rep.replicator.prepare_tick()
 
     for hi in range(len(tr.virtual_hubs)):
         _server_send_hub(tr.virtual_hubs[hi], cfg, rep, rg_opt)
@@ -2083,6 +2248,25 @@ def _sys_net_replicate(
         _server_send_hub(tr.relayed_hubs[hi], cfg, rep, rg_opt)
     for hi in range(len(tr.ws_hubs)):
         _server_send_hub(tr.ws_hubs[hi], cfg, rep, rg_opt)
+    if rg_opt:
+        ref rg = rg_opt.value()[unsafe_offset=0]
+        if len(rg.spectator_fanout.spectators) > 0:
+            var cam_knot = CameraPathKnot(
+                Int(cfg.last_server_tick),
+                rg.spectator_observer_pos,
+                rg.spectator_observer_pos + Vec3(0.0, 0.0, 1.0),
+                Float32(60.0),
+            )
+            _ = rg.spectator_fanout.publish_from_rep_graph(
+                Int(cfg.last_server_tick),
+                cfg.now_ms,
+                rg.graph,
+                rg.spectator_observer_pos,
+                rg.spectator_aoi_radius,
+                cam_knot,
+            )
+            rg.spectator_frames_published += 1
+        rg.graph.clear_dirty_changelist()
     rep.rpc_out_peer.clear()
     rep.rpc_out_bytes.clear()
 
@@ -2151,7 +2335,10 @@ struct NetPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             app.insert_resource[NetTransportResource](NetTransportResource())
         if not app.resources.has[ReplicationGraphResource]():
             app.insert_resource[ReplicationGraphResource](
-                ReplicationGraphResource(cell_size=self.chunk_size)
+                ReplicationGraphResource(
+                    cell_size=self.chunk_size,
+                    low_freq_radius=max(Float32(256.0), self.world_bounds),
+                )
             )
 
         var b_nid = app.world.bit_for[NetworkIdentityComponent]()

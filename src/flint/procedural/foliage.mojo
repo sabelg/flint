@@ -27,6 +27,14 @@ from flint.procedural.botany import (
     SPECIES_FOLIAGE_PALM,
     SPECIES_FOLIAGE_SHRUB,
     generate_species_tree,
+    species_profile_for_biome_role,
+)
+from flint.procedural.forest_succession import (
+    ForestSuccessionResult,
+    PLANT_LOD_DISSOLVE,
+    PLANT_LOD_IMPOSTOR,
+    PLANT_LOD_MESH,
+    classify_forest_lods,
 )
 
 comptime _PI_FOL: Float32 = 3.14159265
@@ -1337,4 +1345,272 @@ def build_species_foliage_tree(
         leaf_m.colors[vi * 4 + 3] = UInt8(max(38, min(255, Int(w_wind * Float32(255.0)))))
     leaf_m.ensure_bounds()
     return (trunk_m^, leaf_m^)
+
+
+# ---------------------------------------------------------------------------
+# 4. SpeciesAssetCache & EcologyBatchRenderer (Age-Binned Instanced LOD Batches)
+# ---------------------------------------------------------------------------
+
+comptime ECO_AGE_BIN_SAPLING: Int = 0
+comptime ECO_AGE_BIN_MATURE: Int = 1
+comptime ECO_AGE_BIN_ANCIENT: Int = 2
+
+
+def ecology_age_bin(age_years: Float32) -> Int:
+    if age_years < Float32(25.0):
+        return ECO_AGE_BIN_SAPLING
+    if age_years < Float32(75.0):
+        return ECO_AGE_BIN_MATURE
+    return ECO_AGE_BIN_ANCIENT
+
+
+def _age_years_for_bin(age_bin: Int) -> Float32:
+    if age_bin == ECO_AGE_BIN_SAPLING:
+        return Float32(16.0)
+    if age_bin == ECO_AGE_BIN_MATURE:
+        return Float32(55.0)
+    return Float32(115.0)
+
+
+struct SpeciesAgeAsset(Copyable, Movable):
+    """Cached age-binned `(trunk_mesh, leaf_mesh)` + species foliage style + octahedral impostor card."""
+    var biome_name: String
+    var species_role: Int
+    var age_bin: Int
+    var foliage_style: Int
+    var trunk_mesh: NativeMesh
+    var leaf_mesh: NativeMesh
+    var impostor_dim: Int
+    var impostor_rgba: List[UInt32]
+
+    def __init__(out self):
+        self.biome_name = String("temperate")
+        self.species_role = 0
+        self.age_bin = ECO_AGE_BIN_MATURE
+        self.foliage_style = 0
+        self.trunk_mesh = NativeMesh()
+        self.leaf_mesh = NativeMesh()
+        self.impostor_dim = 0
+        self.impostor_rgba = List[UInt32]()
+
+    def __init__(out self, *, copy: Self):
+        self.biome_name = copy.biome_name
+        self.species_role = copy.species_role
+        self.age_bin = copy.age_bin
+        self.foliage_style = copy.foliage_style
+        self.trunk_mesh = copy.trunk_mesh.copy()
+        self.leaf_mesh = copy.leaf_mesh.copy()
+        self.impostor_dim = copy.impostor_dim
+        self.impostor_rgba = copy.impostor_rgba.copy()
+
+
+def _bake_species_octa_impostor_card(
+    profile: BotanySpeciesProfile,
+    dim: Int = 32,
+) -> List[UInt32]:
+    """Synthesizes a 4x4 octahedral impostor atlas tile-sheet for distant `PLANT_LOD_IMPOSTOR` plants."""
+    var d = max(16, dim)
+    var out = List[UInt32](length=d * d, fill=UInt32(0))
+    var inner = _vec3_to_argb_fol(profile.leaf_inner_color)
+    var outer = _vec3_to_argb_fol(profile.leaf_outer_color)
+    var bark = _pack_argb_fol(255, 92, 68, 48)
+    var grid = 4
+    var cell = max(4, d // grid)
+    for gy in range(grid):
+        for gx in range(grid):
+            var ox = gx * cell
+            var oy = gy * cell
+            var elev = Float32(gy) / Float32(max(1, grid - 1))
+            for py in range(cell):
+                var v = Float32(py) / Float32(max(1, cell - 1))
+                for px in range(cell):
+                    var u = Float32(px) / Float32(max(1, cell - 1))
+                    var dx = (u - Float32(0.5)) * Float32(2.0)
+                    var dy = (v - (Float32(0.38) + elev * Float32(0.12))) * Float32(2.0)
+                    var r2 = dx * dx + dy * dy
+                    var col = UInt32(0)
+                    if r2 <= Float32(0.58):
+                        col = outer if (dy < Float32(0.05) and r2 > Float32(0.18)) else inner
+                    elif abs(dx) < Float32(0.14) and v >= Float32(0.55):
+                        col = bark
+                    var ix = ox + px
+                    var iy = oy + py
+                    if ix < d and iy < d:
+                        out[iy * d + ix] = col
+    return out^
+
+
+struct SpeciesAssetCache(Copyable, Movable):
+    """Deduplicated cache of age-binned botanical species meshes, species-matched 512x512 sprig /
+    256x256 bark atlases, and octahedral impostor sheets."""
+    var assets: List[SpeciesAgeAsset]
+    var bark_rgba_256: List[UInt32]
+    var oak_sprig_rgba_512: List[UInt32]
+    var conifer_sprig_rgba_512: List[UInt32]
+    var palm_sprig_rgba_512: List[UInt32]
+    var atlases_baked: Bool
+
+    def __init__(out self):
+        self.assets = List[SpeciesAgeAsset]()
+        self.bark_rgba_256 = List[UInt32]()
+        self.oak_sprig_rgba_512 = List[UInt32]()
+        self.conifer_sprig_rgba_512 = List[UInt32]()
+        self.palm_sprig_rgba_512 = List[UInt32]()
+        self.atlases_baked = False
+
+    def __init__(out self, *, copy: Self):
+        self.assets = copy.assets.copy()
+        self.bark_rgba_256 = copy.bark_rgba_256.copy()
+        self.oak_sprig_rgba_512 = copy.oak_sprig_rgba_512.copy()
+        self.conifer_sprig_rgba_512 = copy.conifer_sprig_rgba_512.copy()
+        self.palm_sprig_rgba_512 = copy.palm_sprig_rgba_512.copy()
+        self.atlases_baked = copy.atlases_baked
+
+    def ensure_species_atlases(mut self):
+        """Lazily bakes the species-matched 512x512 sprig & 256x256 bark atlases once for GPU upload."""
+        if self.atlases_baked:
+            return
+        var b = bake_fissured_bark_256()
+        self.bark_rgba_256 = b[0].copy()
+        var o = bake_oak_leaf_sprig_512()
+        self.oak_sprig_rgba_512 = o[0].copy()
+        var c = bake_conifer_needle_sprig_512()
+        self.conifer_sprig_rgba_512 = c[0].copy()
+        var p = bake_palm_frond_512()
+        self.palm_sprig_rgba_512 = p[0].copy()
+        self.atlases_baked = True
+
+    def get_or_build(
+        mut self,
+        biome_name: String,
+        species_role: Int,
+        age_bin: Int,
+        seed: Int = 42,
+    ) -> Int:
+        var ab = max(ECO_AGE_BIN_SAPLING, min(ECO_AGE_BIN_ANCIENT, age_bin))
+        for i in range(len(self.assets)):
+            if (
+                self.assets[i].biome_name == biome_name
+                and self.assets[i].species_role == species_role
+                and self.assets[i].age_bin == ab
+            ):
+                return i
+        var prof = species_profile_for_biome_role(biome_name, species_role)
+        var pair = build_species_foliage_tree(
+            prof,
+            age_years=_age_years_for_bin(ab),
+            seed=seed + species_role * 97 + ab * 31,
+            light_exposure=Float32(0.85) if ab == ECO_AGE_BIN_SAPLING else Float32(1.0),
+        )
+        var asset = SpeciesAgeAsset()
+        asset.biome_name = biome_name
+        asset.species_role = species_role
+        asset.age_bin = ab
+        asset.foliage_style = prof.foliage_style
+        asset.trunk_mesh = pair[0].copy()
+        asset.leaf_mesh = pair[1].copy()
+        asset.impostor_dim = 32
+        asset.impostor_rgba = _bake_species_octa_impostor_card(prof, 32)
+        var idx = len(self.assets)
+        self.assets.append(asset^)
+        return idx
+
+
+@fieldwise_init
+struct EcologyInstanceTransform(Copyable, ImplicitlyCopyable, Movable):
+    var x: Float32
+    var y: Float32
+    var z: Float32
+    var scale: Float32
+    var yaw_rad: Float32
+
+
+struct EcologyDrawBatch(Copyable, Movable):
+    """Single instanced draw batch keyed by `(asset_idx, lod_state)` for GPU indirect/instanced submission."""
+    var asset_idx: Int
+    var species_role: Int
+    var age_bin: Int
+    var lod_state: Int
+    var instances: List[EcologyInstanceTransform]
+
+    def __init__(out self, asset_idx: Int = 0, species_role: Int = 0, age_bin: Int = 0, lod_state: Int = PLANT_LOD_MESH):
+        self.asset_idx = asset_idx
+        self.species_role = species_role
+        self.age_bin = age_bin
+        self.lod_state = lod_state
+        self.instances = List[EcologyInstanceTransform]()
+
+    def __init__(out self, *, copy: Self):
+        self.asset_idx = copy.asset_idx
+        self.species_role = copy.species_role
+        self.age_bin = copy.age_bin
+        self.lod_state = copy.lod_state
+        self.instances = copy.instances.copy()
+
+
+struct EcologyBatchRenderer(Copyable, Movable):
+    """Camera-driven ecology LOD classifier & instanced batch generator bridging `ForestSuccessionResult`
+    to `SpeciesAssetCache` meshes/impostors via `classify_forest_lods`."""
+    var cache: SpeciesAssetCache
+    var batches: List[EcologyDrawBatch]
+    var mesh_instance_count: Int
+    var dissolve_instance_count: Int
+    var impostor_instance_count: Int
+    var last_cam_pos: Vec3
+
+    def __init__(out self):
+        self.cache = SpeciesAssetCache()
+        self.batches = List[EcologyDrawBatch]()
+        self.mesh_instance_count = 0
+        self.dissolve_instance_count = 0
+        self.impostor_instance_count = 0
+        self.last_cam_pos = Vec3()
+
+    def __init__(out self, *, copy: Self):
+        self.cache = copy.cache.copy()
+        self.batches = copy.batches.copy()
+        self.mesh_instance_count = copy.mesh_instance_count
+        self.dissolve_instance_count = copy.dissolve_instance_count
+        self.impostor_instance_count = copy.impostor_instance_count
+        self.last_cam_pos = copy.last_cam_pos
+
+    def build_batches(
+        mut self,
+        mut forest: ForestSuccessionResult,
+        cam_pos: Vec3,
+        mesh_dist_m: Float32 = Float32(80.0),
+        dissolve_dist_m: Float32 = Float32(120.0),
+        seed: Int = 42,
+        bake_atlases: Bool = False,
+    ) -> Int:
+        """Runs `classify_forest_lods`, populates age-binned species assets in `SpeciesAssetCache`,
+        and partitions all plants into instanced `MESH`/`DISSOLVE`/`IMPOSTOR` draw batches."""
+        var lod_counts = classify_forest_lods(forest, cam_pos, mesh_dist_m, dissolve_dist_m)
+        self.mesh_instance_count = lod_counts[0]
+        self.dissolve_instance_count = lod_counts[1]
+        self.impostor_instance_count = lod_counts[2]
+        self.last_cam_pos = cam_pos
+        self.batches.clear()
+        if bake_atlases:
+            self.cache.ensure_species_atlases()
+
+        for i in range(len(forest.plants)):
+            ref p = forest.plants[i]
+            var ab = ecology_age_bin(p.age_years)
+            var aidx = self.cache.get_or_build(forest.biome_name, p.species_role, ab, seed)
+            var b_idx = -1
+            for bi in range(len(self.batches)):
+                if self.batches[bi].asset_idx == aidx and self.batches[bi].lod_state == p.lod_state:
+                    b_idx = bi
+                    break
+            if b_idx < 0:
+                b_idx = len(self.batches)
+                self.batches.append(EcologyDrawBatch(aidx, p.species_role, ab, p.lod_state))
+            self.batches[b_idx].instances.append(
+                EcologyInstanceTransform(p.x, p.y, p.z, p.scale, p.yaw_rad)
+            )
+        return len(self.batches)
+
+    def total_instances(self) -> Int:
+        return self.mesh_instance_count + self.dissolve_instance_count + self.impostor_instance_count
 

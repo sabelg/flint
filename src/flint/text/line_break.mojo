@@ -65,13 +65,30 @@ def is_closing(code: Int) -> Bool:
         return True
     if code == 0x060C or code == 0x061B or code == 0x061F:
         return True
-    return code == 0x3001 or code == 0x3002 or code == 0x300D or code == 0x300F or code == 0xFF09 or code == 0xFF01 or code == 0xFF1F
+    # CJK / Kinsoku line-start forbidden punctuation (CL/EX/NS)
+    if (
+        code == 0x3001 or code == 0x3002 or code == 0x3009 or code == 0x300B
+        or code == 0x300D or code == 0x300F or code == 0x3011 or code == 0x3015
+        or code == 0x3017 or code == 0x3019 or code == 0x301B or code == 0x30FB
+        or code == 0x30FC or code == 0xFF01 or code == 0xFF09 or code == 0xFF0C
+        or code == 0xFF0E or code == 0xFF1A or code == 0xFF1B or code == 0xFF1F
+        or code == 0xFF3D or code == 0xFF5D or code == 0xFF61 or code == 0xFF63
+        or code == 0xFF64
+    ):
+        return True
+    return False
 
 
 def is_opening(code: Int) -> Bool:
     if code == 0x28 or code == 0x5B or code == 0x7B or code == 0xAB or code == 0xBF or code == 0xA1 or code == 0x2018 or code == 0x201C:
         return True
-    return code == 0x300C or code == 0x300E or code == 0xFF08
+    # CJK / Kinsoku line-end forbidden opening brackets (OP)
+    return (
+        code == 0x3008 or code == 0x300A or code == 0x300C or code == 0x300E
+        or code == 0x3010 or code == 0x3014 or code == 0x3016 or code == 0x3018
+        or code == 0x301A or code == 0xFF08 or code == 0xFF3B or code == 0xFF5B
+        or code == 0xFF62
+    )
 
 
 def is_dash(code: Int) -> Bool:
@@ -79,7 +96,16 @@ def is_dash(code: Int) -> Bool:
 
 
 def is_cjk(code: Int) -> Bool:
-    return (code >= 0x3040 and code <= 0x30FF) or (code >= 0x3400 and code <= 0x9FFF) or (code >= 0xAC00 and code <= 0xD7AF) or (code >= 0xF900 and code <= 0xFAFF)
+    return (
+        (code >= 0x1100 and code <= 0x11FF)      # Hangul Jamo
+        or (code >= 0x2E80 and code <= 0x2FDF)   # CJK Radicals
+        or (code >= 0x3040 and code <= 0x31FF)   # Hiragana, Katakana, Bopomofo, Hangul Compat
+        or (code >= 0x3400 and code <= 0x9FFF)   # CJK Unified Ideographs + Ext A
+        or (code >= 0xAC00 and code <= 0xD7AF)   # Hangul Syllables
+        or (code >= 0xF900 and code <= 0xFAFF)   # CJK Compatibility Ideographs
+        or (code >= 0xFF65 and code <= 0xFF9F)   # Halfwidth Katakana
+        or (code >= 0x20000 and code <= 0x2FA1F) # CJK Ext B..F
+    )
 
 
 def break_allowed(before: Int, after: Int) -> Bool:

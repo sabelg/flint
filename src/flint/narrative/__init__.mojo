@@ -16,4 +16,8 @@ from flint.narrative.kit import (
     QuestDef,
     QuestLog,
     QuestObjective,
+    compile_dialogue_to_gameplay,
+    compile_items_to_gameplay,
+    compile_quest_to_gameplay,
+    narrative_item_id_hash,
 )

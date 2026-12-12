@@ -50,9 +50,8 @@ from flint.gameplay.inventory_save import (
 from flint.narrative.kit import (
     NarrativeResource,
     compile_dialogue_to_gameplay,
+    compile_items_to_gameplay,
     compile_quest_to_gameplay,
-    sync_narrative_to_quest_log,
-    sync_quest_log_to_narrative,
 )
 from flint.nav.plugin import NavPluginStateResource
 from flint.nav.streaming_cache import StreamingNavTileCache
@@ -164,7 +163,9 @@ struct GameplayCatalogResource(Resource, Movable):
         return -1
 
     def import_from_narrative(mut self, nar: NarrativeResource):
-        """Compiles all `.fldlg` dialogues and `.flquest` quests from `NarrativeResource` into live gameplay assets."""
+        """Compiles all `.flitems`, `.fldlg` dialogues, and `.flquest` quests from `NarrativeResource`
+        into canonical live gameplay assets at load time (zero per-tick sync shim)."""
+        _ = compile_items_to_gameplay(nar.items, self.items)
         for i in range(len(nar.dialogues)):
             var compiled = compile_dialogue_to_gameplay(nar.dialogues[i])
             self.add_dialogue(compiled[0].copy())
@@ -316,9 +317,8 @@ def _sys_gameplay_fixed(
                     if ev.caused_kill:
                         bus.total_kills += 1
 
-    # 3. Tick live DialogueRunnerComponents, advance QuestLogComponents, sync NarrativeResource & drain item deltas
+    # 3. Tick live DialogueRunnerComponents, advance QuestLogComponents & drain item deltas
     var cat_opt = resources.get_ptr[GameplayCatalogResource]()
-    var nar_opt = resources.get_ptr_mut[NarrativeResource]()
 
     # 3a. Live DialogueRunnerComponent ticking (start queued graph or execute queued choice)
     if cat_opt:
@@ -355,7 +355,7 @@ def _sys_gameplay_fixed(
                         bus_opt.value()[unsafe_offset=0].total_dialogue_steps += 1
                 dr.pending_choice_idx = -1
 
-    # 3b. Advance all QuestLogComponents against registered QuestDefs & bridge NarrativeResource
+    # 3b. Advance all QuestLogComponents against registered QuestDefs (canonical ECS state; no per-tick NarrativeResource shim)
     var ql_only_mask = world.bit_for[QuestLogComponent]()
     var ql_entities = world.query_entities(ql_only_mask)
     for qi in range(len(ql_entities)):
@@ -364,14 +364,10 @@ def _sys_gameplay_fixed(
         if not ql_opt:
             continue
         ref ql = ql_opt.value()[unsafe_offset=0]
-        if nar_opt:
-            sync_narrative_to_quest_log(nar_opt.value()[unsafe_offset=0], ql)
         if cat_opt and len(cat_opt.value()[unsafe_offset=0].quests) > 0:
             var done = ql.advance_quests(cat_opt.value()[unsafe_offset=0].quests)
             if bus_opt and len(done) > 0:
                 bus_opt.value()[unsafe_offset=0].total_quests_completed += len(done)
-        if nar_opt:
-            sync_quest_log_to_narrative(ql, nar_opt.value()[unsafe_offset=0])
 
     # 3c. Drain QuestLogComponent.pending_item_deltas into sibling InventoryComponent
     var q_mask = world.bit_for[QuestLogComponent]().union(world.bit_for[InventoryComponent]())

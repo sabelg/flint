@@ -13,11 +13,12 @@ Provides:
 from std.collections import List
 from std.math import isfinite, max, min
 from flint.core.math import Quat, Vec3
-from flint.ecs.world import Component, STORAGE_TABLE, comp_hash64
+from flint.ecs.world import Component, Entity, STORAGE_TABLE, World, comp_hash64
 from flint.core.lz4 import hash_list, lz4_pack, lz4_unpack
 from flint.core.serial import BlobReader, BlobWriter, fourcc
+from flint.platform.os import make_dirs, read_bytes, write_file_durable
 from flint.scene.transform_hierarchy import SerializableComponent
-from flint.scene.scene import ComponentRegistry
+from flint.scene.scene import ComponentRegistry, Scene
 from flint.assets.json import JsonDocument
 from flint.app.flow import SaveSlotStore
 from flint.gameplay.combat import (
@@ -25,7 +26,10 @@ from flint.gameplay.combat import (
     HitboxComponent,
     HurtboxComponent,
 )
-from flint.gameplay.dialogue_quest import QuestLogComponent
+from flint.gameplay.dialogue_quest import (
+    DialogueRunnerComponent,
+    QuestLogComponent,
+)
 
 comptime EQUIP_SLOT_NONE: Int = -1
 comptime EQUIP_SLOT_WEAPON: Int = 0
@@ -41,6 +45,8 @@ comptime SAVE_BLOB_VERSION_V3: Int = 3  # LZ4-compressed payload via lz4_pack/lz
 comptime SAVE_META_TAG: UInt32 = fourcc("SMET")
 comptime SAVE_PAYLOAD_TAG: UInt32 = fourcc("SPAY")
 comptime SAVE_WORLD_ENT_TAG: UInt32 = fourcc("SWEN")
+comptime WORLD_SAVE_TAG: UInt32 = fourcc("WSAV")
+comptime WORLD_SAVE_VERSION: Int = 1
 
 
 @fieldwise_init
@@ -600,38 +606,95 @@ struct GameplaySaveSnapshot(Copyable, Movable):
         return snap^
 
 
-def _bytes_to_hex(data: List[UInt8]) -> String:
-    var hex_chars = StaticString("0123456789abcdef").as_bytes()
-    var out = String()
-    for i in range(len(data)):
-        var b = Int(data[i])
-        out += chr(Int(hex_chars[(b >> 4) & 0xF]))
-        out += chr(Int(hex_chars[b & 0xF]))
-    return out
+struct WorldSaveSnapshot(Copyable, Movable):
+    """Canonical `ComponentRegistry`-driven ECS World save snapshot stored as raw LZ4 binary (`WSAV`).
+    Captures every registered `SerializableComponent` across the entire `World` without bespoke field lists."""
+    var label: String
+    var tick: Int
+    var scene_lz4: List[UInt8]
 
+    def __init__(out self, label: String = "", tick: Int = 0):
+        self.label = label
+        self.tick = tick
+        self.scene_lz4 = List[UInt8]()
 
-def _hex_nibble(b: UInt8) -> Int:
-    if b >= 48 and b <= 57:
-        return Int(b - 48)
-    if b >= 97 and b <= 102:
-        return Int(b - 97) + 10
-    if b >= 65 and b <= 70:
-        return Int(b - 65) + 10
-    return -1
+    def __init__(out self, *, copy: Self):
+        self.label = copy.label
+        self.tick = copy.tick
+        self.scene_lz4 = copy.scene_lz4.copy()
 
+    @staticmethod
+    def capture(
+        world: World,
+        registry: ComponentRegistry,
+        label: String = "",
+        tick: Int = 0,
+    ) -> Self:
+        var snap = Self(label, tick)
+        var ser = Scene()
+        snap.scene_lz4 = ser.save_flscnb_bytes(world, registry)
+        return snap^
 
-def _hex_to_bytes(hex_str: String) raises -> List[UInt8]:
-    var bs = hex_str.as_bytes()
-    if (len(bs) & 1) != 0:
-        raise Error("Invalid hex byte string length")
-    var out = List[UInt8](capacity=len(bs) // 2)
-    for i in range(0, len(bs), 2):
-        var hi = _hex_nibble(bs[i])
-        var lo = _hex_nibble(bs[i + 1])
-        if hi < 0 or lo < 0:
-            raise Error("Invalid hex character in save slot")
-        out.append(UInt8((hi << 4) | lo))
-    return out^
+    def restore(
+        self,
+        mut world: World,
+        registry: ComponentRegistry,
+        clear_existing: Bool = True,
+    ) raises -> List[Entity]:
+        var ser = Scene()
+        return ser.load_flscnb_bytes(world, registry, self.scene_lz4, clear_existing)
+
+    def serialize_blob(self) -> List[UInt8]:
+        var pay = BlobWriter()
+        pay.begin(WORLD_SAVE_TAG, WORLD_SAVE_VERSION)
+        pay.text(self.label)
+        pay.integer(self.tick)
+        pay.integer(len(self.scene_lz4))
+        for i in range(len(self.scene_lz4)):
+            pay.u8(self.scene_lz4[i])
+        pay.end()
+        var packed = lz4_pack(pay.data)
+        var csum = hash_list(packed)
+        var outer = BlobWriter()
+        outer.begin(SAVE_BLOB_TAG, SAVE_BLOB_VERSION_V3)
+        outer.begin(SAVE_META_TAG, SAVE_BLOB_VERSION_V3)
+        outer.u64(csum)
+        outer.integer(len(packed))
+        outer.end()
+        for i in range(len(packed)):
+            outer.u8(packed[i])
+        outer.end()
+        return outer.data.copy()
+
+    @staticmethod
+    def deserialize_blob(var bytes: List[UInt8]) raises -> Self:
+        var reader = BlobReader(bytes^)
+        _ = reader.enter(SAVE_BLOB_TAG, SAVE_BLOB_VERSION_V3)
+        _ = reader.enter(SAVE_META_TAG, SAVE_BLOB_VERSION_V3)
+        var expected_csum = reader.u64()
+        var plen = reader.integer()
+        reader.leave()
+        if plen <= 0 or reader.offset + plen > reader.limit():
+            raise Error("Corrupt world save blob length")
+        var packed = List[UInt8](capacity=plen)
+        for i in range(plen):
+            packed.append(reader.data[reader.offset + i])
+        if hash_list(packed) != expected_csum:
+            raise Error("World save blob checksum mismatch")
+        var raw = lz4_unpack(packed)
+        if len(raw) == 0:
+            raise Error("Failed to LZ4-decompress world save blob")
+        var pr = BlobReader(raw^)
+        _ = pr.enter(WORLD_SAVE_TAG, WORLD_SAVE_VERSION)
+        var snap = Self()
+        snap.label = pr.text()
+        snap.tick = pr.integer()
+        var slen = max(0, pr.integer())
+        snap.scene_lz4 = List[UInt8](capacity=slen)
+        for _ in range(slen):
+            snap.scene_lz4.append(pr.u8())
+        pr.leave()
+        return snap^
 
 
 struct _MemSaveSlot(Copyable, Movable):
@@ -646,7 +709,8 @@ struct _MemSaveSlot(Copyable, Movable):
 
 
 struct SaveSlotManager(Copyable, Movable):
-    """Manages versioned `BlobWriter`/`BlobReader` gameplay save slots with optional durable disk backing."""
+    """Manages versioned raw binary LZ4 `BlobWriter`/`BlobReader` & `ComponentRegistry` save slots
+    with atomic durable `.flsav` disk persistence (no hex encoding)."""
     var disk_store: SaveSlotStore
     var mem_slots: List[_MemSaveSlot]
 
@@ -660,10 +724,12 @@ struct SaveSlotManager(Copyable, Movable):
                 return i
         return -1
 
-    def save_slot(mut self, slot_name: String, snapshot: GameplaySaveSnapshot) -> Bool:
+    def _binary_slot_path(self, slot_name: String) -> String:
+        return self.disk_store.base_dir + "/" + slot_name + ".flsav"
+
+    def _write_slot_bytes(mut self, slot_name: String, blob: List[UInt8]) -> Bool:
         if not SaveSlotStore._is_valid_slot_name(slot_name):
             return False
-        var blob = snapshot.serialize_blob()
         var csum = hash_list(blob)
         var idx = self._find_mem(slot_name)
         if idx >= 0:
@@ -671,23 +737,59 @@ struct SaveSlotManager(Copyable, Movable):
         else:
             self.mem_slots.append(_MemSaveSlot(slot_name, blob.copy(), csum))
         if self.disk_store.base_dir.byte_length() > 0:
-            return self.disk_store.save_slot(slot_name, _bytes_to_hex(blob))
+            _ = make_dirs(self.disk_store.base_dir)
+            var blob_mut = blob.copy()
+            return write_file_durable(self._binary_slot_path(slot_name), blob_mut)
         return True
 
-    def load_slot(self, slot_name: String) raises -> GameplaySaveSnapshot:
+    def _read_slot_bytes(self, slot_name: String) raises -> List[UInt8]:
         var idx = self._find_mem(slot_name)
         if idx >= 0:
-            return GameplaySaveSnapshot.deserialize_blob(self.mem_slots[idx].blob.copy())
-        if self.disk_store.base_dir.byte_length() > 0 and self.disk_store.has_slot(slot_name):
-            var hex = self.disk_store.load_slot(slot_name)
-            var raw = _hex_to_bytes(hex)
-            return GameplaySaveSnapshot.deserialize_blob(raw^)
+            return self.mem_slots[idx].blob.copy()
+        if self.disk_store.base_dir.byte_length() > 0:
+            var raw = read_bytes(self._binary_slot_path(slot_name))
+            if len(raw) > 0:
+                return raw^
         raise Error("Save slot not found: " + slot_name)
+
+    def save_world_slot(
+        mut self,
+        slot_name: String,
+        world: World,
+        registry: ComponentRegistry,
+        label: String = "",
+        tick: Int = 0,
+    ) -> Bool:
+        """Captures an entire ECS `World` via `ComponentRegistry` and saves raw LZ4 binary `.flsav`."""
+        var snap = WorldSaveSnapshot.capture(world, registry, label, tick)
+        return self._write_slot_bytes(slot_name, snap.serialize_blob())
+
+    def load_world_slot(
+        self,
+        slot_name: String,
+        mut world: World,
+        registry: ComponentRegistry,
+        clear_existing: Bool = True,
+    ) raises -> Tuple[WorldSaveSnapshot, List[Entity]]:
+        """Loads a canonical binary LZ4 `WorldSaveSnapshot` and restores every registered component."""
+        var raw = self._read_slot_bytes(slot_name)
+        var snap = WorldSaveSnapshot.deserialize_blob(raw^)
+        var ents = snap.restore(world, registry, clear_existing)
+        return (snap^, ents^)
+
+    def save_slot(mut self, slot_name: String, snapshot: GameplaySaveSnapshot) -> Bool:
+        return self._write_slot_bytes(slot_name, snapshot.serialize_blob())
+
+    def load_slot(self, slot_name: String) raises -> GameplaySaveSnapshot:
+        var raw = self._read_slot_bytes(slot_name)
+        return GameplaySaveSnapshot.deserialize_blob(raw^)
 
     def has_slot(self, slot_name: String) -> Bool:
         if self._find_mem(slot_name) >= 0:
             return True
-        return self.disk_store.base_dir.byte_length() > 0 and self.disk_store.has_slot(slot_name)
+        if self.disk_store.base_dir.byte_length() > 0:
+            return len(read_bytes(self._binary_slot_path(slot_name))) > 0
+        return False
 
 
 def register_gameplay_codecs(mut reg: ComponentRegistry):
@@ -697,3 +799,4 @@ def register_gameplay_codecs(mut reg: ComponentRegistry):
     reg.register[HurtboxComponent]()
     reg.register[QuestLogComponent]()
     reg.register[InventoryComponent]()
+    reg.register[DialogueRunnerComponent]()

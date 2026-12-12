@@ -29,6 +29,7 @@ comptime REP_CHUNK_DEFAULT_MTU: Int = 1180
 comptime REP_CHUNK_MAX_COUNT: Int = 256
 comptime REP_CHUNK_MAX_TOTAL_BYTES: Int = 262144  # 256 KiB safety cap
 comptime REP_SNAP_MAGIC: UInt32 = 0x47524C46  # LE "FLRG"
+comptime REP_SNAP_EXT_MAGIC: UInt32 = 0x32524C46  # LE "FLR2" (extended identity + ack + server time)
 comptime REP_HANDOFF_MAGIC: UInt32 = 0x48534C46  # LE "FLSH"
 
 comptime REP_OP_UPDATE: UInt8 = 1
@@ -121,6 +122,9 @@ struct RepEntityRecord(Copyable, ImplicitlyCopyable, Movable):
     var cell_z: Int
     var cell_key: UInt64
     var last_sent_tick: Int
+    var prefab_id: UInt32
+    var owner_peer_id: UInt16
+    var authority: UInt8
 
     def __init__(out self, net_id: Int = -1):
         self.net_id = net_id
@@ -137,9 +141,11 @@ struct RepEntityRecord(Copyable, ImplicitlyCopyable, Movable):
         self.cell_z = 0
         self.cell_key = 0
         self.last_sent_tick = -1
+        self.prefab_id = UInt32(0)
+        self.owner_peer_id = UInt16(0)
+        self.authority = UInt8(0)
 
 
-@fieldwise_init
 struct RepGraphUpdate(Copyable, ImplicitlyCopyable, Movable):
     """Single entity replication delta emitted by `ReplicationGraph` for a client."""
     var op: UInt8
@@ -150,16 +156,35 @@ struct RepGraphUpdate(Copyable, ImplicitlyCopyable, Movable):
     var rot: Quat
     var vel: Vec3
     var state_flags: UInt32
+    var prefab_id: UInt32
+    var owner_peer_id: UInt16
+    var authority: UInt8
 
-    def __init__(out self):
-        self.op = REP_OP_UPDATE
-        self.net_id = -1
-        self.tier = REP_TIER_ACTIVE
-        self.version = 0
-        self.pos = Vec3()
-        self.rot = Quat.identity()
-        self.vel = Vec3()
-        self.state_flags = 0
+    def __init__(
+        out self,
+        op: UInt8 = REP_OP_UPDATE,
+        net_id: Int = -1,
+        tier: UInt8 = REP_TIER_ACTIVE,
+        version: UInt64 = 0,
+        pos: Vec3 = Vec3(),
+        rot: Quat = Quat.identity(),
+        vel: Vec3 = Vec3(),
+        state_flags: UInt32 = 0,
+        prefab_id: UInt32 = 0,
+        owner_peer_id: UInt16 = 0,
+        authority: UInt8 = 0,
+    ):
+        self.op = op
+        self.net_id = net_id
+        self.tier = tier
+        self.version = version
+        self.pos = pos
+        self.rot = rot
+        self.vel = vel
+        self.state_flags = state_flags
+        self.prefab_id = prefab_id
+        self.owner_peer_id = owner_peer_id
+        self.authority = authority
 
 
 @fieldwise_init
@@ -595,30 +620,57 @@ struct ReplicationGraph(Movable):
         state_flags: UInt32 = 0,
         base_priority: Float32 = Float32(1.0),
         wake: Bool = True,
+        prefab_id: UInt32 = UInt32(0),
+        owner_peer_id: Int = 0,
+        authority: UInt8 = UInt8(0),
     ):
         """Inserts or updates a sparse entity and moves it across spatial cells if needed."""
         var cx = _rg_cell_coord(pos.x, self.inv_cell_size)
         var cy = _rg_cell_coord(pos.y, self.inv_cell_size)
         var cz = _rg_cell_coord(pos.z, self.inv_cell_size)
         var ckey = _rg_cell_hash(cx, cy, cz)
+        var nrot = rot.normalized()
+        var owner_u16 = UInt16(max(0, min(65535, owner_peer_id)))
 
         var prev_opt = self.entities.get(net_id)
         var rec = RepEntityRecord(net_id)
+        var changed = True
         if prev_opt:
             rec = prev_opt.value()
             if rec.cell_key != ckey:
                 self._cell_remove(rec.cell_key, net_id)
                 self._cell_insert(ckey, net_id)
-            rec.version += 1
+            changed = (
+                f32_bits(rec.pos.x) != f32_bits(pos.x)
+                or f32_bits(rec.pos.y) != f32_bits(pos.y)
+                or f32_bits(rec.pos.z) != f32_bits(pos.z)
+                or f32_bits(rec.rot.x) != f32_bits(nrot.x)
+                or f32_bits(rec.rot.y) != f32_bits(nrot.y)
+                or f32_bits(rec.rot.z) != f32_bits(nrot.z)
+                or f32_bits(rec.rot.w) != f32_bits(nrot.w)
+                or f32_bits(rec.vel.x) != f32_bits(vel.x)
+                or f32_bits(rec.vel.y) != f32_bits(vel.y)
+                or f32_bits(rec.vel.z) != f32_bits(vel.z)
+                or rec.state_flags != state_flags
+                or rec.prefab_id != prefab_id
+                or rec.owner_peer_id != owner_u16
+                or rec.authority != authority
+                or (wake and rec.dormant)
+            )
+            if changed:
+                rec.version += 1
         else:
             self._cell_insert(ckey, net_id)
             rec.version = 1
 
         rec.pos = pos
-        rec.rot = rot.normalized()
+        rec.rot = nrot
         rec.vel = vel
         rec.state_flags = state_flags
         rec.base_priority = max(Float32(0.01), base_priority)
+        rec.prefab_id = prefab_id
+        rec.owner_peer_id = owner_u16
+        rec.authority = authority
         if wake:
             rec.dormant = False
             rec.tier = REP_TIER_ACTIVE
@@ -627,7 +679,14 @@ struct ReplicationGraph(Movable):
         rec.cell_z = cz
         rec.cell_key = ckey
         self.entities[net_id] = rec
-        self.dirty_ids.append(net_id)
+        if changed:
+            self.dirty_ids.append(net_id)
+
+    def reset_client(mut self, client_id: Int):
+        """Resets a client's sparse baseline and pending CoW queue (used on disconnect/rejoin)."""
+        var slot_opt = self.client_id_to_slot.get(client_id)
+        if slot_opt:
+            self.client_slots[slot_opt.value()] = _RepGraphClient(client_id)
 
     def remove_entity(mut self, net_id: Int) -> Bool:
         var prev_opt = self.entities.get(net_id)
@@ -808,6 +867,9 @@ struct ReplicationGraph(Movable):
                     rot=rec.rot,
                     vel=rec.vel,
                     state_flags=rec.state_flags,
+                    prefab_id=rec.prefab_id,
+                    owner_peer_id=rec.owner_peer_id,
+                    authority=rec.authority,
                 )
             )
             cow_pkt.deltas.append(_CowDeltaEntry(nid, rec.version, False))
@@ -906,6 +968,91 @@ struct ReplicationGraph(Movable):
             out.append(u)
         return (True, seq, tick, out^)
 
+    @staticmethod
+    def encode_updates_ext(
+        seq: UInt16,
+        tick: Int,
+        updates: List[RepGraphUpdate],
+        input_ack_tick: Int = -1,
+        server_time_ms: UInt32 = 0,
+    ) -> List[UInt8]:
+        """Encodes `RepGraphUpdate` list into extended `FLR2` binary bytes carrying prefab/owner/authority,
+        `input_ack_tick`, and `server_time_ms` for full `NetPlugin` parity."""
+        var n = len(updates)
+        var out = List[UInt8](capacity=20 + n * 45)
+        _rg_put_u32(out, REP_SNAP_EXT_MAGIC)
+        _rg_put_u16(out, seq)
+        _rg_put_u16(out, UInt16(min(65535, n)))
+        _rg_put_u32(out, UInt32(max(0, tick)))
+        _rg_put_u32(out, UInt32(input_ack_tick & 0xFFFFFFFF))
+        _rg_put_u32(out, server_time_ms)
+        for i in range(n):
+            var u = updates[i]
+            out.append(u.op)
+            out.append(u.tier)
+            _rg_put_u32(out, UInt32(u.net_id))
+            _rg_put_u32(out, u.prefab_id)
+            _rg_put_u16(out, u.owner_peer_id)
+            out.append(u.authority)
+            _rg_put_f32(out, u.pos.x)
+            _rg_put_f32(out, u.pos.y)
+            _rg_put_f32(out, u.pos.z)
+            _rg_put_u32(out, pack_quat_smallest_three(u.rot))
+            _rg_put_f32(out, u.vel.x)
+            _rg_put_f32(out, u.vel.y)
+            _rg_put_f32(out, u.vel.z)
+            _rg_put_u32(out, u.state_flags)
+        return out^
+
+    @staticmethod
+    def decode_updates_ext(
+        data: List[UInt8],
+    ) -> Tuple[Bool, UInt16, Int, Int, UInt32, List[RepGraphUpdate]]:
+        """Decodes either `FLR2` or legacy `FLRG` snapshot bytes into
+        `(ok, seq, tick, input_ack_tick, server_time_ms, updates)`."""
+        var out = List[RepGraphUpdate]()
+        if len(data) < 12:
+            return (False, UInt16(0), 0, -1, UInt32(0), out^)
+        var magic = _rg_get_u32(data, 0)
+        if magic == REP_SNAP_MAGIC:
+            var leg = Self.decode_updates(data)
+            return (leg[0], leg[1], leg[2], -1, UInt32(0), leg[3].copy())
+        if magic != REP_SNAP_EXT_MAGIC or len(data) < 20:
+            return (False, UInt16(0), 0, -1, UInt32(0), out^)
+        var seq = _rg_get_u16(data, 4)
+        var n = Int(_rg_get_u16(data, 6))
+        var tick = Int(_rg_get_u32(data, 8))
+        var ack_raw = Int(_rg_get_u32(data, 12))
+        var input_ack_tick = ack_raw - 0x100000000 if ack_raw >= 0x80000000 else ack_raw
+        var srv_ms = _rg_get_u32(data, 16)
+        var cur = 20
+        if cur + n * 45 > len(data):
+            return (False, seq, tick, input_ack_tick, srv_ms, out^)
+        out.reserve(n)
+        for _ in range(n):
+            var u = RepGraphUpdate()
+            u.op = data[cur]
+            u.tier = data[cur + 1]
+            u.net_id = Int(_rg_get_u32(data, cur + 2))
+            u.prefab_id = _rg_get_u32(data, cur + 6)
+            u.owner_peer_id = _rg_get_u16(data, cur + 10)
+            u.authority = data[cur + 12]
+            u.pos = Vec3(
+                _rg_get_f32(data, cur + 13),
+                _rg_get_f32(data, cur + 17),
+                _rg_get_f32(data, cur + 21),
+            )
+            u.rot = unpack_quat_smallest_three(_rg_get_u32(data, cur + 25))
+            u.vel = Vec3(
+                _rg_get_f32(data, cur + 29),
+                _rg_get_f32(data, cur + 33),
+                _rg_get_f32(data, cur + 37),
+            )
+            u.state_flags = _rg_get_u32(data, cur + 41)
+            cur += 45
+            out.append(u)
+        return (True, seq, tick, input_ack_tick, srv_ms, out^)
+
     def build_client_snapshot_chunks(
         mut self,
         client_id: Int,
@@ -917,6 +1064,26 @@ struct ReplicationGraph(Movable):
         """Collects CoW updates, encodes an arbitrary-size snapshot, and fragments into `<= mtu_bytes` chunks."""
         var res = self.collect_client_updates(client_id, observer_pos, aoi_radius, tick)
         var payload = Self.encode_updates(res[0], tick, res[1])
+        var snap_id = self.next_snapshot_id
+        self.next_snapshot_id += 1
+        var chunks = RepChunkAssembler.fragment(snap_id, payload, mtu_bytes)
+        return (snap_id, res[0], chunks^)
+
+    def build_client_snapshot_chunks_ext(
+        mut self,
+        client_id: Int,
+        observer_pos: Vec3,
+        aoi_radius: Float32,
+        tick: Int,
+        input_ack_tick: Int = -1,
+        server_time_ms: UInt32 = 0,
+        mtu_bytes: Int = REP_CHUNK_DEFAULT_MTU,
+    ) -> Tuple[UInt32, UInt16, List[List[UInt8]]]:
+        """Collects CoW updates, encodes extended `FLR2` identity/clock/ack snapshot, and fragments into MTU chunks."""
+        var res = self.collect_client_updates(client_id, observer_pos, aoi_radius, tick)
+        var payload = Self.encode_updates_ext(
+            res[0], tick, res[1], input_ack_tick=input_ack_tick, server_time_ms=server_time_ms
+        )
         var snap_id = self.next_snapshot_id
         self.next_snapshot_id += 1
         var chunks = RepChunkAssembler.fragment(snap_id, payload, mtu_bytes)

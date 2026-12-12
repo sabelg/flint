@@ -452,26 +452,34 @@ struct MusicDirector(Copyable, Movable):
             else:
                 self.intensity = max(self.target_intensity, self.intensity - step)
 
-        # 3. Execute queued horizontal section transition on beat/bar boundary
-        if self.pending_section >= 0 and self.current_beat >= self.transition_beat:
+        # 3. Pre-schedule horizontal section transition with 100 ms beat-accurate lookahead
+        var lookahead_sec = Float64(0.100)
+        var lookahead_beats = lookahead_sec * beats_per_sec
+        if self.pending_section >= 0 and (self.current_beat + lookahead_beats) >= self.transition_beat:
             var fade_sec = Float32(Float64(self.transition_crossfade_beats) / max(0.01, beats_per_sec))
+            var target_sf = self.beat_clock.beat_to_sample_frame(self.transition_beat)
+            if cur_rt_sf > target_sf:
+                target_sf = cur_rt_sf
             self._stop_section_stems(server, self.active_section, fade_sec)
             self.active_section = self.pending_section
             self.pending_section = -1
             self.bpm = self.sections[self.active_section].bpm
             self.beats_per_bar = self.sections[self.active_section].beats_per_bar
-            self._launch_section_stems(server, self.active_section, fade_sec, cur_rt_sf)
+            self._launch_section_stems(server, self.active_section, fade_sec, target_sf)
             self.section_transitions_completed += 1
 
-        # 4. Fire beat-quantized stingers (sample-accurate direct stereo)
+        # 4. Pre-schedule beat-quantized stingers with 100 ms lookahead via `beat_to_sample_frame`
         var keep_stingers = List[MusicStinger]()
         for i in range(len(self.stingers)):
             var st = self.stingers[i]
-            if not st.fired and self.current_beat >= st.trigger_beat:
+            if not st.fired and (self.current_beat + lookahead_beats) >= st.trigger_beat:
+                var st_sf = self.beat_clock.beat_to_sample_frame(st.trigger_beat)
+                if cur_rt_sf > st_sf:
+                    st_sf = cur_rt_sf
                 if st.asset_id >= 0:
                     _ = server.play_2d_at(
                         st.asset_id,
-                        cur_rt_sf,
+                        st_sf,
                         st.gain * self.master_gain,
                         Float32(1.0),
                         Float32(0.0),

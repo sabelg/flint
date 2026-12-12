@@ -50,15 +50,19 @@ from flint.ui.animator import (
 )
 from flint.input.input_map import InputMap
 from flint.ui.button_glyphs import (
+    CTRL_SYM_NONE,
     PAD_LAYOUT_SONY,
     PAD_LAYOUT_SWITCH,
     PAD_LAYOUT_XBOX,
     ResolvedButtonGlyph,
+    SHAPE_FACE,
     SHAPE_KEYCAP,
+    controller_symbol_id,
     face_color,
     face_color_for_layout,
     glyph_from_input_map,
     key_label,
+    pad_badge_label,
     pad_button,
     resolve_button_glyph_from_input_map,
 )
@@ -2697,31 +2701,44 @@ struct UiContext(Movable):
         button_color: UInt32 = UInt32(0),
     ):
         var eff_layout = self.pad_layout if self.pad_layout >= 0 else (PAD_LAYOUT_SONY if self.pad_sony else PAD_LAYOUT_XBOX)
-        # Render true controller symbol whenever a typed gamepad shape was preserved
-        if button_shape >= 0 and button_shape != SHAPE_KEYCAP:
+        var is_pad_prompt = (button_shape >= 0 and button_shape != SHAPE_KEYCAP) or (button_shape < 0 and self.from_pad)
+        if is_pad_prompt:
             var btn = button_id if button_id >= 0 else pad_button(action)
+            var sym_id = controller_symbol_id(btn, eff_layout)
             var rgb = button_color if button_color != UInt32(0) else face_color_for_layout(btn, eff_layout)
-            self.draw_list.add_controller_symbol(btn, x, y, width, px * 1.1, UInt32(0xFF000000) | rgb)
-            return
-        var effective_label = label
-        if effective_label.byte_length() == 0 and not self.from_pad:
-            effective_label = key_label(action)
-        if effective_label.byte_length() and button_shape <= SHAPE_KEYCAP:
+            if sym_id != CTRL_SYM_NONE:
+                self.draw_list.add_controller_symbol(sym_id, x, y, width, px * Float32(1.1), UInt32(0xFF000000) | rgb)
+                return
+            # Styled pill / round face badge for Switch face buttons, shoulders/triggers, D-Pad, and sticks
+            var badge_lbl = label if label.byte_length() > 0 else pad_badge_label(btn, eff_layout)
             var kh = px * Float32(1.1)
-            var rad = min(RADIUS_XS, px * Float32(0.22))
+            var rad = kh * Float32(0.5) if (button_shape == SHAPE_FACE or eff_layout == PAD_LAYOUT_SWITCH) else min(kh * Float32(0.45), px * Float32(0.32))
+            var bg_col = (UInt32(0xFF000000) | rgb) if (button_shape == SHAPE_FACE) else (self.studio_theme.l2_card if self.dock_style_v2 else self.theme.bg_widget)
+            var brd_col = self.studio_theme.border_control if self.dock_style_v2 else self.theme.border
             self.draw_list.add_rect(x, y + Float32(1.0), width, kh, pack_rgba8(0, 0, 0, 120), rad)
             self.draw_list.add_rect_styled(
-                x, y, width, kh,
-                self.studio_theme.l2_card if self.dock_style_v2 else self.theme.bg_widget,
-                self.studio_theme.border_control if self.dock_style_v2 else self.theme.border,
+                x, y, width, kh, bg_col, brd_col,
                 rad, Float32(1.0), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL,
             )
-            var label_px = px * Float32(0.74)
+            var label_px = px * Float32(0.72)
             var r = RectF(x, y, width, kh)
-            self.draw_text_in_rect(r, effective_label, label_px, self.theme.text_primary, UI_ALIGN_CENTER, UI_FONT_MONO)
-        else:
-            var btn = button_id if button_id >= 0 else pad_button(action)
-            self.draw_list.add_controller_symbol(btn, x, y, width, px * 1.1, UInt32(0xFF000000) | face_color_for_layout(btn, eff_layout))
+            self.draw_text_in_rect(r, badge_lbl, label_px, self.theme.text_primary, UI_ALIGN_CENTER, UI_FONT_MONO)
+            return
+        var effective_label = label
+        if effective_label.byte_length() == 0:
+            effective_label = key_label(action)
+        var kh = px * Float32(1.1)
+        var rad = min(RADIUS_XS, px * Float32(0.22))
+        self.draw_list.add_rect(x, y + Float32(1.0), width, kh, pack_rgba8(0, 0, 0, 120), rad)
+        self.draw_list.add_rect_styled(
+            x, y, width, kh,
+            self.studio_theme.l2_card if self.dock_style_v2 else self.theme.bg_widget,
+            self.studio_theme.border_control if self.dock_style_v2 else self.theme.border,
+            rad, Float32(1.0), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL,
+        )
+        var label_px = px * Float32(0.74)
+        var r = RectF(x, y, width, kh)
+        self.draw_text_in_rect(r, effective_label, label_px, self.theme.text_primary, UI_ALIGN_CENTER, UI_FONT_MONO)
 
     def rich_label(mut self, markup: String, max_width: Float32 = 0.0):
         var safe_max_w = max_width if (isfinite(max_width) and max_width > Float32(0.0)) else Float32(0.0)

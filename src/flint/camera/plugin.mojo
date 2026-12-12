@@ -31,6 +31,7 @@ from flint.render.render_world import RenderCameraPacket, RenderWorld
 from flint.scene.scene import ComponentRegistry
 from flint.scene.sequencer import SequencePlayerComponent
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, SerializableComponent
+from flint.camera.physical import PhysicalCameraModel
 from flint.camera.vcam import (
     VirtualCamera,
     CameraBrain,
@@ -59,13 +60,73 @@ def _cam_read_vec3_json(doc: JsonDocument, node: Int, fallback: Vec3 = Vec3()) -
     )
 
 
+@fieldwise_init
+struct CameraOpticsPacket(Copyable, ImplicitlyCopyable, Movable):
+    """Extracted immutable physical-camera optical packet synced from `CameraBrain.lens` each frame."""
+    var use_physical_lens: Bool
+    var focal_length_mm: Float32
+    var aperture_fstop: Float32
+    var focus_distance_m: Float32
+    var shutter_speed_s: Float32
+    var iso: Float32
+    var sensor_width_mm: Float32
+    var sensor_height_mm: Float32
+    var exposure_scale: Float32
+    var coc_scale_mm: Float32
+    var vignette_intensity: Float32
+    var shutter_angle_deg: Float32
+    var hyperfocal_m: Float32
+    var near_focus_m: Float32
+    var far_focus_m: Float32
+
+    def __init__(out self):
+        self.use_physical_lens = False
+        self.focal_length_mm = 35.0
+        self.aperture_fstop = 2.8
+        self.focus_distance_m = 5.0
+        self.shutter_speed_s = Float32(1.0 / 60.0)
+        self.iso = 100.0
+        self.sensor_width_mm = 36.0
+        self.sensor_height_mm = 24.0
+        self.exposure_scale = 1.0
+        self.coc_scale_mm = 0.03
+        self.vignette_intensity = 0.0
+        self.shutter_angle_deg = 180.0
+        self.hyperfocal_m = 14.5
+        self.near_focus_m = 3.7
+        self.far_focus_m = 7.6
+
+    @staticmethod
+    def from_lens(
+        lens: PhysicalCameraModel, enabled: Bool, frame_dt_s: Float32 = Float32(1.0 / 60.0)
+    ) -> Self:
+        var dof = lens.depth_of_field_limits_m()
+        return Self(
+            use_physical_lens=enabled,
+            focal_length_mm=lens.focal_length_mm,
+            aperture_fstop=lens.fstop,
+            focus_distance_m=lens.focus_distance_m,
+            shutter_speed_s=lens.shutter_s,
+            iso=lens.iso,
+            sensor_width_mm=lens.sensor_width_mm,
+            sensor_height_mm=lens.sensor_height_mm,
+            exposure_scale=lens.exposure_scale(),
+            coc_scale_mm=lens.acceptable_coc_mm(),
+            vignette_intensity=lens.optical_vignette_strength(),
+            shutter_angle_deg=lens.shutter_angle_deg(max(Float32(1.0 / 240.0), frame_dt_s)),
+            hyperfocal_m=lens.hyperfocal_distance_m(),
+            near_focus_m=dof[0],
+            far_focus_m=dof[1],
+        )
+
+
 struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
     """Virtual camera shot attached to an entity (FIXED vcams use the entity's own transform)."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.camera.VirtualCameraComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "VirtualCameraComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("VCAM")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var priority: Int
     var mode: UInt8
@@ -79,6 +140,15 @@ struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
     var yaw_deg: Float32
     var look_offset: Vec3
     var follow_yaw_from_target: Bool  # VCAM_FOLLOW: chase the follow entity's facing (rotation yaw)
+    var use_physical_lens: Bool
+    var focal_length_mm: Float32
+    var aperture_fstop: Float32
+    var focus_distance_m: Float32
+    var shutter_speed_s: Float32
+    var iso: Float32
+    var sensor_width_mm: Float32
+    var dead_zone_radius: Float32
+    var look_ahead_time: Float32
     var vcam_id: Int  # brain id (runtime, -1 until registered)
 
     def __init__(out self, mode: UInt8 = VCAM_FOLLOW, priority: Int = 0, follow_entity: UInt64 = 0):
@@ -94,6 +164,15 @@ struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
         self.yaw_deg = 0.0
         self.look_offset = Vec3(0.0, 1.5, 0.0)
         self.follow_yaw_from_target = True
+        self.use_physical_lens = False
+        self.focal_length_mm = 35.0
+        self.aperture_fstop = 2.8
+        self.focus_distance_m = 5.0
+        self.shutter_speed_s = Float32(1.0 / 60.0)
+        self.iso = 100.0
+        self.sensor_width_mm = 36.0
+        self.dead_zone_radius = 0.0
+        self.look_ahead_time = 0.0
         self.vcam_id = -1
 
     def write_bin(self, mut out: BlobWriter):
@@ -109,10 +188,18 @@ struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
         out.f32(self.yaw_deg)
         out.vec3(self.look_offset)
         out.boolean(self.follow_yaw_from_target)
+        out.boolean(self.use_physical_lens)
+        out.f32(self.focal_length_mm)
+        out.f32(self.aperture_fstop)
+        out.f32(self.focus_distance_m)
+        out.f32(self.shutter_speed_s)
+        out.f32(self.iso)
+        out.f32(self.sensor_width_mm)
+        out.f32(self.dead_zone_radius)
+        out.f32(self.look_ahead_time)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        _ = version
         var prio = reader.integer()
         var mode = reader.u8()
         var en = reader.boolean()
@@ -137,6 +224,18 @@ struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
         out.yaw_deg = yaw
         out.look_offset = loff
         out.follow_yaw_from_target = fyaw
+        if version >= 2:
+            out.use_physical_lens = reader.boolean()
+            out.focal_length_mm = reader.f32()
+            out.aperture_fstop = reader.f32()
+            out.focus_distance_m = reader.f32()
+            out.shutter_speed_s = reader.f32()
+            out.iso = reader.f32()
+            out.sensor_width_mm = reader.f32()
+            out.dead_zone_radius = reader.f32()
+            out.look_ahead_time = reader.f32()
+            if reader.failed:
+                raise Error("VirtualCameraComponent: truncated v2 blob")
         out.vcam_id = -1
         return out
 
@@ -154,6 +253,15 @@ struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
             + ", \"yaw_deg\": " + _cam_f32_s(self.yaw_deg)
             + ", \"look_offset\": " + _cam_vec3_json(self.look_offset)
             + ", \"follow_yaw_from_target\": " + ("true" if self.follow_yaw_from_target else "false")
+            + ", \"use_physical_lens\": " + ("true" if self.use_physical_lens else "false")
+            + ", \"focal_length_mm\": " + _cam_f32_s(self.focal_length_mm)
+            + ", \"aperture_fstop\": " + _cam_f32_s(self.aperture_fstop)
+            + ", \"focus_distance_m\": " + _cam_f32_s(self.focus_distance_m)
+            + ", \"shutter_speed_s\": " + _cam_f32_s(self.shutter_speed_s)
+            + ", \"iso\": " + _cam_f32_s(self.iso)
+            + ", \"sensor_width_mm\": " + _cam_f32_s(self.sensor_width_mm)
+            + ", \"dead_zone_radius\": " + _cam_f32_s(self.dead_zone_radius)
+            + ", \"look_ahead_time\": " + _cam_f32_s(self.look_ahead_time)
             + "}"
         )
 
@@ -172,6 +280,15 @@ struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
         out.yaw_deg = Float32(doc.number(doc.object_get(node, "yaw_deg"), 0.0))
         out.look_offset = _cam_read_vec3_json(doc, doc.object_get(node, "look_offset"), Vec3(0.0, 1.5, 0.0))
         out.follow_yaw_from_target = doc.boolean(doc.object_get(node, "follow_yaw_from_target"), True)
+        out.use_physical_lens = doc.boolean(doc.object_get(node, "use_physical_lens"), False)
+        out.focal_length_mm = Float32(doc.number(doc.object_get(node, "focal_length_mm"), 35.0))
+        out.aperture_fstop = Float32(doc.number(doc.object_get(node, "aperture_fstop"), 2.8))
+        out.focus_distance_m = Float32(doc.number(doc.object_get(node, "focus_distance_m"), 5.0))
+        out.shutter_speed_s = Float32(doc.number(doc.object_get(node, "shutter_speed_s"), 1.0 / 60.0))
+        out.iso = Float32(doc.number(doc.object_get(node, "iso"), 100.0))
+        out.sensor_width_mm = Float32(doc.number(doc.object_get(node, "sensor_width_mm"), 36.0))
+        out.dead_zone_radius = Float32(doc.number(doc.object_get(node, "dead_zone_radius"), 0.0))
+        out.look_ahead_time = Float32(doc.number(doc.object_get(node, "look_ahead_time"), 0.0))
         out.vcam_id = -1
         return out
 
@@ -179,11 +296,13 @@ struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
 struct CameraBrainResource(Resource, Movable):
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.camera.CameraBrainResource")
     var brain: CameraBrain
+    var optics: CameraOpticsPacket
     var entity_to_vcam: Dict[UInt64, Int]
     var fallback_world: PhysicsWorld
 
     def __init__(out self):
         self.brain = CameraBrain()
+        self.optics = CameraOpticsPacket()
         self.entity_to_vcam = Dict[UInt64, Int]()
         self.fallback_world = PhysicsWorld()
 
@@ -263,7 +382,21 @@ def _sys_camera_brain(
         cam.rig.spring_arm.target_length = vc.distance
         cam.rig.pitch_deg = vc.pitch_deg
         cam.rig.look_offset = vc.look_offset
+        cam.rig.dead_zone_radius = vc.dead_zone_radius
+        cam.rig.look_ahead_time = vc.look_ahead_time
         cam.lock_distance = vc.distance
+        if vc.use_physical_lens:
+            var lens = PhysicalCameraModel(
+                focal_length_mm=vc.focal_length_mm,
+                fstop=vc.aperture_fstop,
+                shutter_s=vc.shutter_speed_s,
+                iso=vc.iso,
+                sensor_width_mm=vc.sensor_width_mm,
+                focus_distance_m=vc.focus_distance_m,
+            )
+            cam.set_physical_lens(lens)
+        else:
+            cam.use_physical_lens = False
         var own = _entity_pose(world, bits)
         if vc.mode == VCAM_FIXED and own[0]:
             cam.fixed_pos = own[1]
@@ -330,8 +463,11 @@ def _sys_camera_brain(
     else:
         st.brain.update(st.fallback_world, dt)
 
-    # Sync active blended CameraBrain pose into RenderWorld when at least one vcam is enabled
+    # Sync active blended CameraBrain pose & full PhysicalCameraModel optics into CameraBrainResource & RenderWorld
     if st.brain.active_id >= 0:
+        st.optics = CameraOpticsPacket.from_lens(
+            st.brain.lens, st.brain.has_physical_lens, dt
+        )
         var rw_opt = resources.get_ptr_mut[RenderWorld]()
         if rw_opt:
             var eye = st.brain.pos

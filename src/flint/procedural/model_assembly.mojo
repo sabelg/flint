@@ -9,7 +9,124 @@ from flint.procedural.model_dial import apply_dial_print
 from flint.procedural.model_probe import check_model_bore, mesh_point
 from flint.procedural.model_profile import _integer, _point, build_profile_mesh
 from flint.procedural.model_recipe import ModelRecipe, _number, parse_model_recipe
+from flint.procedural.part_mating import (
+    FIT_CLEARANCE,
+    FIT_FLUSH,
+    FIT_SOCKET,
+    MateDirective,
+    MatingContract,
+    MatingResult,
+    ParamSocket,
+    check_part_mating,
+    solve_se3_socket_alignment,
+    transform_mesh_se3,
+)
 from flint.procedural.sdf import contour_sdf
+
+
+struct _ExprParser:
+    var src: String
+    var pos: Int
+    var n: Int
+
+    def __init__(out self, src: String):
+        self.src = src
+        self.pos = 0
+        self.n = src.byte_length()
+
+    def _skip_ws(mut self):
+        while self.pos < self.n:
+            var b = self.src.as_bytes()[self.pos]
+            if b == 32 or b == 9 or b == 13:
+                self.pos += 1
+            else:
+                break
+
+    def _peek(mut self) -> UInt8:
+        self._skip_ws()
+        if self.pos >= self.n:
+            return UInt8(0)
+        return self.src.as_bytes()[self.pos]
+
+    def parse_expr(mut self, params: Dict[String, Float32]) raises -> Float32:
+        var v = self.parse_term(params)
+        while True:
+            var c = self._peek()
+            if c == 43:  # '+'
+                self.pos += 1
+                v += self.parse_term(params)
+            elif c == 45:  # '-'
+                self.pos += 1
+                v -= self.parse_term(params)
+            else:
+                break
+        return v
+
+    def parse_term(mut self, params: Dict[String, Float32]) raises -> Float32:
+        var v = self.parse_factor(params)
+        while True:
+            var c = self._peek()
+            if c == 42:  # '*'
+                self.pos += 1
+                v *= self.parse_factor(params)
+            elif c == 47:  # '/'
+                self.pos += 1
+                var d = self.parse_factor(params)
+                if abs(d) < Float32(1.0e-12):
+                    raise Error("division by zero in param expression")
+                v /= d
+            else:
+                break
+        return v
+
+    def parse_factor(mut self, params: Dict[String, Float32]) raises -> Float32:
+        var c = self._peek()
+        if c == 45:  # unary '-'
+            self.pos += 1
+            return -self.parse_factor(params)
+        if c == 43:  # unary '+'
+            self.pos += 1
+            return self.parse_factor(params)
+        if c == 40:  # '('
+            self.pos += 1
+            var v = self.parse_expr(params)
+            if self._peek() != 41:
+                raise Error("unclosed '(' in param expression")
+            self.pos += 1
+            return v
+        var start = self.pos
+        var bs = self.src.as_bytes()
+        if (c >= 48 and c <= 57) or c == 46:
+            while self.pos < self.n:
+                var b = bs[self.pos]
+                if (b >= 48 and b <= 57) or b == 46 or b == 101 or b == 69:
+                    self.pos += 1
+                else:
+                    break
+            return _number(String(self.src[byte=start:self.pos]))
+        if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95:
+            while self.pos < self.n:
+                var b = bs[self.pos]
+                if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95:
+                    self.pos += 1
+                else:
+                    break
+            var ident = String(self.src[byte=start:self.pos])
+            if ident not in params:
+                raise Error("unknown param " + ident)
+            return params[ident]
+        raise Error("unexpected token in param expression")
+
+
+def eval_scalar_expr(expr: String, params: Dict[String, Float32]) raises -> Float32:
+    """Evaluates a scalar arithmetic expression (`+ - * / ()` and named `param` variables)."""
+    var p = _ExprParser(expr)
+    var val = p.parse_expr(params)
+    if p._peek() != UInt8(0):
+        raise Error("trailing characters in param expression: " + expr)
+    if not isfinite(val):
+        raise Error("non-finite param expression result")
+    return val
 
 
 def _tokens(line: String) -> List[String]:
@@ -103,6 +220,9 @@ struct ModelAssembly(Movable):
     var report: String
     var cache_hits: Int
     var part_names: List[String]
+    var params: Dict[String, Float32]
+    var mating_results: List[MatingResult]
+    var mating_passed: Bool
 
     def __init__(out self):
         self.model = NativeModel()
@@ -111,6 +231,9 @@ struct ModelAssembly(Movable):
         self.report = ""
         self.cache_hits = 0
         self.part_names = List[String]()
+        self.params = Dict[String, Float32]()
+        self.mating_results = List[MatingResult]()
+        self.mating_passed = True
 
 
 def _euler(degrees: Vec3) raises -> Quat:
@@ -160,6 +283,9 @@ struct _Builder(Movable):
     var placed_verts: Int
     var resolution: Int
     var limit: Int
+    var params: Dict[String, Float32]
+    var sockets: Dict[String, ParamSocket]
+    var mates: List[MateDirective]
 
     def __init__(out self, resolution: Int, limit: Int):
         self.result = ModelAssembly()
@@ -180,6 +306,63 @@ struct _Builder(Movable):
         self.placed_verts = 0
         self.resolution = resolution
         self.limit = limit
+        self.params = Dict[String, Float32]()
+        self.sockets = Dict[String, ParamSocket]()
+        self.mates = List[MateDirective]()
+
+    def param_def(mut self, w: List[String], raw_line: String) raises:
+        if len(w) < 4 or w[2] != "=":
+            raise Error("param NAME = EXPR")
+        var name = _name(w[1])
+        var eq = raw_line.find("=")
+        var comment = raw_line.find("#")
+        var end = comment if (comment >= 0 and comment > eq) else raw_line.byte_length()
+        var expr = String(raw_line[byte=eq + 1:end])
+        var val = eval_scalar_expr(expr, self.params)
+        self.params[name] = val
+
+    def _eval_num(self, word: String) raises -> Float32:
+        if word in self.params:
+            return self.params[word]
+        return eval_scalar_expr(word, self.params)
+
+    def socket_def(mut self, w: List[String]) raises:
+        if len(w) != 9 and len(w) != 12:
+            raise Error("socket PART NAME OX OY OZ NX NY NZ [TX TY TZ]")
+        var part_name = _name(w[1])
+        var sock_name = _name(w[2])
+        var origin = Vec3(self._eval_num(w[3]), self._eval_num(w[4]), self._eval_num(w[5]))
+        var normal = Vec3(self._eval_num(w[6]), self._eval_num(w[7]), self._eval_num(w[8]))
+        var tangent = Vec3(0.0, 0.0, 0.0)
+        if len(w) == 12:
+            tangent = Vec3(self._eval_num(w[9]), self._eval_num(w[10]), self._eval_num(w[11]))
+        self.sockets[part_name + "." + sock_name] = ParamSocket(sock_name, origin, normal, tangent)
+
+    def mate_def(mut self, w: List[String]) raises:
+        if len(w) < 6 or len(w) > 7:
+            raise Error("mate NODE_A SOCK_A NODE_B SOCK_B flush|clearance|socket [OFFSET_OR_PARAM]")
+        var node_a = _name(w[1])
+        var sock_a = _name(w[2])
+        var node_b = _name(w[3])
+        var sock_b = _name(w[4])
+        var mode: Int
+        if w[5] == "flush":
+            mode = FIT_FLUSH
+        elif w[5] == "clearance":
+            mode = FIT_CLEARANCE
+        elif w[5] == "socket":
+            mode = FIT_SOCKET
+        else:
+            raise Error("unknown mate mode " + w[5] + " (expected flush|clearance|socket)")
+        var pkey = String("")
+        var off = Float32(0.0)
+        if len(w) == 7:
+            if w[6] in self.params:
+                pkey = w[6]
+                off = self.params[w[6]]
+            else:
+                off = self._eval_num(w[6])
+        self.mates.append(MateDirective(node_a, sock_a, node_b, sock_b, mode, pkey, off))
 
     def material(mut self, w: List[String]) raises:
         if len(w) != 7:
@@ -534,6 +717,58 @@ struct _Builder(Movable):
             self.placed_verts += verts * instances
             if self.placed_tris > 8_000_000:
                 raise Error("assembly exceeds 8 million placed triangles")
+        # Solve SE(3) socket/mate directives & verify assembly part mating via BVH/GJK-EPA
+        self.result.params = self.params.copy()
+        self.result.mating_results.clear()
+        self.result.mating_passed = True
+        for mi in range(len(self.mates)):
+            ref md = self.mates[mi]
+            if md.part_a not in self.nodes or md.part_b not in self.nodes:
+                raise Error("mate references unknown placement node: " + md.part_a + " / " + md.part_b)
+            var idx_a = self.nodes[md.part_a]
+            var idx_b = self.nodes[md.part_b]
+            var pname_a = self.result.part_names[self.result.model.nodes[idx_a].mesh]
+            var pname_b = self.result.part_names[self.result.model.nodes[idx_b].mesh]
+            var ka = pname_a + "." + md.socket_a
+            var kb = pname_b + "." + md.socket_b
+            if ka not in self.sockets or kb not in self.sockets:
+                raise Error("mate references unknown socket: " + ka + " / " + kb)
+            var sa_local = self.sockets[ka].copy()
+            var sb_local = self.sockets[kb].copy()
+            # Transform socket A into world frame using node A's current global transform
+            var na_rot = self.result.model.nodes[idx_a].rotation
+            var na_pos = self.result.model.nodes[idx_a].translation
+            var sa_world = ParamSocket(
+                sa_local.name,
+                na_rot.rotate(sa_local.origin) + na_pos,
+                na_rot.rotate(sa_local.normal),
+                na_rot.rotate(sa_local.tangent),
+            )
+            var off = md.default_offset
+            if md.param_key.byte_length() > 0 and md.param_key in self.params:
+                off = self.params[md.param_key]
+            var rt = solve_se3_socket_alignment(sa_world, sb_local, md.mode, off)
+            self.result.model.nodes[idx_b].rotation = rt[0]
+            self.result.model.nodes[idx_b].translation = rt[1]
+            # Validate mated world meshes with `check_part_mating`
+            var mesh_a = self.result.model.meshes[self.result.model.nodes[idx_a].mesh].copy()
+            transform_mesh_se3(mesh_a, na_rot, na_pos)
+            var mesh_b = self.result.model.meshes[self.result.model.nodes[idx_b].mesh].copy()
+            transform_mesh_se3(mesh_b, rt[0], rt[1])
+            var contract = MatingContract(
+                md.part_a,
+                md.part_b,
+                md.mode,
+                max(Float32(0.0), off - Float32(0.005)) if md.mode == FIT_CLEARANCE else Float32(0.0),
+                (off + Float32(0.005)) if md.mode == FIT_CLEARANCE else Float32(0.015),
+                max(Float32(0.0), off - Float32(0.01)) if md.mode == FIT_SOCKET else Float32(0.0),
+                (off + Float32(0.01)) if md.mode == FIT_SOCKET else Float32(0.005),
+            )
+            var mr = check_part_mating(mesh_a, mesh_b, contract)
+            if not mr.passed:
+                self.result.mating_passed = False
+                self.warnings.append(json_quote("mate " + md.part_a + "->" + md.part_b + " failed: " + mr.reason))
+            self.result.mating_results.append(mr^)
         var transforms = self.result.model.global_transforms()
         var first = True
         for i in range(len(transforms)):
@@ -627,6 +862,12 @@ def evaluate_assembly_cached(source: String, resolution: Int, max_resolution: In
                     b.body(words, line)
             elif words[0] == "label":
                 b.label(words)
+            elif words[0] == "param":
+                b.param_def(words, String(raw))
+            elif words[0] == "socket":
+                b.socket_def(words)
+            elif words[0] == "mate":
+                b.mate_def(words)
             elif words[0] == "material":
                 b.material(words)
             elif words[0] == "part":
@@ -634,7 +875,7 @@ def evaluate_assembly_cached(source: String, resolution: Int, max_resolution: In
             elif words[0] == "place" or words[0] == "linear" or words[0] == "radial":
                 b.placement(words)
             else:
-                raise Error("expected a part, material or placement")
+                raise Error("expected a part, material, param, socket, mate or placement")
         except e:
             var context = " (part " + b.part.name + ")" if b.part.name else String("")
             raise Error("line " + String(line) + context + ": " + String(e))

@@ -40,11 +40,16 @@ from flint.audio.ambisonics import (
     FOA_CH_Z,
     FOA_CH_X,
     FOA_CHANNELS,
+    HOA_CHANNELS,
     foa_encode_dir,
     foa_encode_az_el,
     FoaBus,
     FoaRotator,
     FoaDecoder,
+    HoaBus,
+    HoaRotator,
+    HoaDecoder,
+    HrirBinauralDecoder,
 )
 from flint.audio.convolution import (
     is_power_of_two,
@@ -52,8 +57,14 @@ from flint.audio.convolution import (
     PartitionedConvolver,
     PrebakedConvolutionIr,
     StereoPartitionedConvolver,
+    NupolaConvolver,
+    PrebakedNupolaIr,
+    StereoNupolaConvolver,
+    FoaNupolaConvolver,
     CrossfadingConvolver,
     synthesize_procedural_room_ir,
+    synthesize_multiband_room_ir,
+    synthesize_multiband_foa_ir,
 )
 from flint.audio.biome_soundscape import (
     BiomeWeatherState,
@@ -192,4 +203,25 @@ from flint.audio.beat_sync import (
     compute_game_timing_retime,
     detect_beats,
     snap_hit_to_nearest_beat,
+)
+from flint.audio.opus import (
+    OPUS_MODE_SILK,
+    OPUS_MODE_HYBRID,
+    OPUS_MODE_CELT,
+    OpusTocInfo,
+    OpusEncoder,
+    OpusDecoder,
+    OpusStreamHeader,
+    OpusStreamCursor,
+    encode_opus_toc,
+    parse_opus_toc,
+    encode_flopus_container,
+    probe_flopus_header_bytes,
+)
+from flint.audio.stream import (
+    STREAM_FMT_NONE,
+    STREAM_FMT_WAV16,
+    STREAM_FMT_QOA,
+    STREAM_FMT_VORBIS,
+    STREAM_FMT_OPUS,
 )
