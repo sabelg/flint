@@ -591,6 +591,63 @@ def _solve_qef_jacobi_3x3(
     )
 
 
+@always_inline
+def _sdf_dc_acc_edge(
+    fa: Float32,
+    fb: Float32,
+    ax: Float32,
+    ay: Float32,
+    az: Float32,
+    dx: Float32,
+    dy: Float32,
+    dz: Float32,
+    c000: Float32,
+    c100: Float32,
+    c010: Float32,
+    c110: Float32,
+    c001: Float32,
+    c101: Float32,
+    c011: Float32,
+    c111: Float32,
+    mut px_sum: Float32,
+    mut py_sum: Float32,
+    mut pz_sum: Float32,
+    mut n_cross: Float32,
+    mut a00: Float32,
+    mut a01: Float32,
+    mut a02: Float32,
+    mut a11: Float32,
+    mut a12: Float32,
+    mut a22: Float32,
+    mut b0: Float32,
+    mut b1: Float32,
+    mut b2: Float32,
+):
+    if (fa < Float32(0.0)) != (fb < Float32(0.0)):
+        var t = _clamp(fa / (fa - fb), Float32(0.0), Float32(1.0))
+        var ex = ax + dx * t
+        var ey = ay + dy * t
+        var ez = az + dz * t
+        px_sum += ex
+        py_sum += ey
+        pz_sum += ez
+        n_cross += Float32(1.0)
+        var en = _trilin_normal(c000, c100, c010, c110, c001, c101, c011, c111, ex, ey, ez)
+        var enx = en[0]
+        var eny = en[1]
+        var enz = en[2]
+        var d = enx * ex + eny * ey + enz * ez
+        a00 += enx * enx
+        a01 += enx * eny
+        a02 += enx * enz
+        a11 += eny * eny
+        a12 += eny * enz
+        a22 += enz * enz
+        b0 += enx * d
+        b1 += eny * d
+        b2 += enz * d
+
+
 def _sdf_dc_cells_gpu_kernel(
     brick_origins: FP,   # [num_bricks * 3]
     brick_samples: FP,   # [num_bricks * 729]
@@ -641,35 +698,21 @@ def _sdf_dc_cells_gpu_kernel(
             var a11: Float32 = 0.0; var a12: Float32 = 0.0; var a22: Float32 = 0.0
             var b0: Float32 = 0.0; var b1: Float32 = 0.0; var b2: Float32 = 0.0
 
-            @always_inline
-            def _acc_edge(fa: Float32, fb: Float32, ax: Float32, ay: Float32, az: Float32, dx: Float32, dy: Float32, dz: Float32):
-                if (fa < Float32(0.0)) != (fb < Float32(0.0)):
-                    var t = _clamp(fa / (fa - fb), Float32(0.0), Float32(1.0))
-                    var ex = ax + dx * t; var ey = ay + dy * t; var ez = az + dz * t
-                    px_sum += ex; py_sum += ey; pz_sum += ez
-                    n_cross += Float32(1.0)
-                    var en = _trilin_normal(c000, c100, c010, c110, c001, c101, c011, c111, ex, ey, ez)
-                    var enx = en[0]; var eny = en[1]; var enz = en[2]
-                    var d = enx * ex + eny * ey + enz * ez
-                    a00 += enx * enx; a01 += enx * eny; a02 += enx * enz
-                    a11 += eny * eny; a12 += eny * enz; a22 += enz * enz
-                    b0 += enx * d; b1 += eny * d; b2 += enz * d
-
             # 4 X-edges
-            _acc_edge(c000, c100, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-            _acc_edge(c010, c110, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0)
-            _acc_edge(c001, c101, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
-            _acc_edge(c011, c111, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0)
+            _sdf_dc_acc_edge(c000, c100, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, c000, c100, c010, c110, c001, c101, c011, c111, px_sum, py_sum, pz_sum, n_cross, a00, a01, a02, a11, a12, a22, b0, b1, b2)
+            _sdf_dc_acc_edge(c010, c110, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, c000, c100, c010, c110, c001, c101, c011, c111, px_sum, py_sum, pz_sum, n_cross, a00, a01, a02, a11, a12, a22, b0, b1, b2)
+            _sdf_dc_acc_edge(c001, c101, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, c000, c100, c010, c110, c001, c101, c011, c111, px_sum, py_sum, pz_sum, n_cross, a00, a01, a02, a11, a12, a22, b0, b1, b2)
+            _sdf_dc_acc_edge(c011, c111, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, c000, c100, c010, c110, c001, c101, c011, c111, px_sum, py_sum, pz_sum, n_cross, a00, a01, a02, a11, a12, a22, b0, b1, b2)
             # 4 Y-edges
-            _acc_edge(c000, c010, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
-            _acc_edge(c100, c110, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
-            _acc_edge(c001, c011, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0)
-            _acc_edge(c101, c111, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0)
+            _sdf_dc_acc_edge(c000, c010, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, c000, c100, c010, c110, c001, c101, c011, c111, px_sum, py_sum, pz_sum, n_cross, a00, a01, a02, a11, a12, a22, b0, b1, b2)
+            _sdf_dc_acc_edge(c100, c110, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, c000, c100, c010, c110, c001, c101, c011, c111, px_sum, py_sum, pz_sum, n_cross, a00, a01, a02, a11, a12, a22, b0, b1, b2)
+            _sdf_dc_acc_edge(c001, c011, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, c000, c100, c010, c110, c001, c101, c011, c111, px_sum, py_sum, pz_sum, n_cross, a00, a01, a02, a11, a12, a22, b0, b1, b2)
+            _sdf_dc_acc_edge(c101, c111, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, c000, c100, c010, c110, c001, c101, c011, c111, px_sum, py_sum, pz_sum, n_cross, a00, a01, a02, a11, a12, a22, b0, b1, b2)
             # 4 Z-edges
-            _acc_edge(c000, c001, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
-            _acc_edge(c100, c101, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
-            _acc_edge(c010, c011, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
-            _acc_edge(c110, c111, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+            _sdf_dc_acc_edge(c000, c001, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, c000, c100, c010, c110, c001, c101, c011, c111, px_sum, py_sum, pz_sum, n_cross, a00, a01, a02, a11, a12, a22, b0, b1, b2)
+            _sdf_dc_acc_edge(c100, c101, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, c000, c100, c010, c110, c001, c101, c011, c111, px_sum, py_sum, pz_sum, n_cross, a00, a01, a02, a11, a12, a22, b0, b1, b2)
+            _sdf_dc_acc_edge(c010, c011, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, c000, c100, c010, c110, c001, c101, c011, c111, px_sum, py_sum, pz_sum, n_cross, a00, a01, a02, a11, a12, a22, b0, b1, b2)
+            _sdf_dc_acc_edge(c110, c111, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, c000, c100, c010, c110, c001, c101, c011, c111, px_sum, py_sum, pz_sum, n_cross, a00, a01, a02, a11, a12, a22, b0, b1, b2)
 
             var inv_c = Float32(1.0) / max(Float32(1.0), n_cross)
             var mx = _clamp(px_sum * inv_c, Float32(0.05), Float32(0.95))
@@ -1383,7 +1426,7 @@ def _lookup_dc_cell_slot(
     var oz = 1 if lz < 0 else 0
     var mask = ox | (oy << 1) | (oz << 2)
     if mask != 0:
-        var nslot = 0
+        var nslot: Int
         if mask == 1:
             nslot = 0
         elif mask == 2:
@@ -1533,6 +1576,36 @@ def _sdf_prefix_sum_bricks_gpu_kernel(
         total_tris_out.unsafe_offset(0).unsafe_store(running)
 
 
+@always_inline
+def _sdf_emit_quad_tris(
+    tri_indices_out: Pointer[UInt32, MutAnyOrigin],
+    limit_tris: Int,
+    mut tri_cursor: Int,
+    flip: Bool,
+    c0: Int32,
+    c1: Int32,
+    c2: Int32,
+    c3: Int32,
+):
+    if tri_cursor + 2 <= limit_tris:
+        var o = tri_cursor * 3
+        if not flip:
+            tri_indices_out.unsafe_offset(o + 0).unsafe_store(UInt32(c0))
+            tri_indices_out.unsafe_offset(o + 1).unsafe_store(UInt32(c1))
+            tri_indices_out.unsafe_offset(o + 2).unsafe_store(UInt32(c2))
+            tri_indices_out.unsafe_offset(o + 3).unsafe_store(UInt32(c0))
+            tri_indices_out.unsafe_offset(o + 4).unsafe_store(UInt32(c2))
+            tri_indices_out.unsafe_offset(o + 5).unsafe_store(UInt32(c3))
+        else:
+            tri_indices_out.unsafe_offset(o + 0).unsafe_store(UInt32(c0))
+            tri_indices_out.unsafe_offset(o + 1).unsafe_store(UInt32(c2))
+            tri_indices_out.unsafe_offset(o + 2).unsafe_store(UInt32(c1))
+            tri_indices_out.unsafe_offset(o + 3).unsafe_store(UInt32(c0))
+            tri_indices_out.unsafe_offset(o + 4).unsafe_store(UInt32(c3))
+            tri_indices_out.unsafe_offset(o + 5).unsafe_store(UInt32(c2))
+    tri_cursor += 2
+
+
 def _sdf_compact_brick_tris_gpu_kernel(
     brick_samples: FP,
     cell_active: FP,
@@ -1582,26 +1655,6 @@ def _sdf_compact_brick_tris_gpu_kernel(
     var brick_off = Int(brick_tri_offsets.unsafe_offset(b).unsafe_load())
     var limit_tris = Int(max_tris)
 
-    @always_inline
-    def _emit_quad_tris(mut tri_cursor: Int, flip: Bool, c0: Int32, c1: Int32, c2: Int32, c3: Int32):
-        if tri_cursor + 2 <= limit_tris:
-            var o = tri_cursor * 3
-            if not flip:
-                tri_indices_out.unsafe_offset(o + 0).unsafe_store(UInt32(c0))
-                tri_indices_out.unsafe_offset(o + 1).unsafe_store(UInt32(c1))
-                tri_indices_out.unsafe_offset(o + 2).unsafe_store(UInt32(c2))
-                tri_indices_out.unsafe_offset(o + 3).unsafe_store(UInt32(c0))
-                tri_indices_out.unsafe_offset(o + 4).unsafe_store(UInt32(c2))
-                tri_indices_out.unsafe_offset(o + 5).unsafe_store(UInt32(c3))
-            else:
-                tri_indices_out.unsafe_offset(o + 0).unsafe_store(UInt32(c0))
-                tri_indices_out.unsafe_offset(o + 1).unsafe_store(UInt32(c2))
-                tri_indices_out.unsafe_offset(o + 2).unsafe_store(UInt32(c1))
-                tri_indices_out.unsafe_offset(o + 3).unsafe_store(UInt32(c0))
-                tri_indices_out.unsafe_offset(o + 4).unsafe_store(UInt32(c3))
-                tri_indices_out.unsafe_offset(o + 5).unsafe_store(UInt32(c2))
-        tri_cursor += 2
-
     c = tid
     while c < SDF_BRICK_CELLS:
         var my_cnt = Int(cell_tri_counts.unsafe_offset(c_base + c).unsafe_load())
@@ -1620,7 +1673,7 @@ def _sdf_compact_brick_tris_gpu_kernel(
                 var c2 = _lookup_dc_cell_slot(b, lx, ly - 1, lz - 1, brick_neighbors)
                 var c3 = _lookup_dc_cell_slot(b, lx, ly, lz - 1, brick_neighbors)
                 if _dc_quad_valid(c0, c1, c2, c3, cell_active):
-                    _emit_quad_tris(tri_cursor, d0 >= Float32(0.0), c0, c1, c2, c3)
+                    _sdf_emit_quad_tris(tri_indices_out, limit_tris, tri_cursor, d0 >= Float32(0.0), c0, c1, c2, c3)
 
             var dy = brick_samples.unsafe_offset(s_base + (lz * 9 + (ly + 1)) * 9 + lx).unsafe_load()
             if (d0 < Float32(0.0)) != (dy < Float32(0.0)):
@@ -1629,7 +1682,7 @@ def _sdf_compact_brick_tris_gpu_kernel(
                 var c2 = _lookup_dc_cell_slot(b, lx - 1, ly, lz - 1, brick_neighbors)
                 var c3 = _lookup_dc_cell_slot(b, lx - 1, ly, lz, brick_neighbors)
                 if _dc_quad_valid(c0, c1, c2, c3, cell_active):
-                    _emit_quad_tris(tri_cursor, d0 >= Float32(0.0), c0, c1, c2, c3)
+                    _sdf_emit_quad_tris(tri_indices_out, limit_tris, tri_cursor, d0 >= Float32(0.0), c0, c1, c2, c3)
 
             var dz = brick_samples.unsafe_offset(s_base + ((lz + 1) * 9 + ly) * 9 + lx).unsafe_load()
             if (d0 < Float32(0.0)) != (dz < Float32(0.0)):
@@ -1638,7 +1691,7 @@ def _sdf_compact_brick_tris_gpu_kernel(
                 var c2 = _lookup_dc_cell_slot(b, lx - 1, ly - 1, lz, brick_neighbors)
                 var c3 = _lookup_dc_cell_slot(b, lx, ly - 1, lz, brick_neighbors)
                 if _dc_quad_valid(c0, c1, c2, c3, cell_active):
-                    _emit_quad_tris(tri_cursor, d0 >= Float32(0.0), c0, c1, c2, c3)
+                    _sdf_emit_quad_tris(tri_indices_out, limit_tris, tri_cursor, d0 >= Float32(0.0), c0, c1, c2, c3)
         c += _SDF_GPU_BLK
 
 

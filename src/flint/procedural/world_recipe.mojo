@@ -992,8 +992,8 @@ struct WorldRecipeGraph(Copyable, Movable):
                     gens,
                     max_p,
                     24,
-                    src_tf.width,
-                    src_tf.height,
+                    src_tf.nx,
+                    src_tf.nz,
                     src_tf.origin,
                     src_tf.cell_size,
                     src_tf.wetness,
@@ -1002,9 +1002,9 @@ struct WorldRecipeGraph(Copyable, Movable):
                 art.scatter_result = eco[0].copy()
                 art.ecology_result = eco[1].copy()
                 var cam_pos = Vec3(
-                    src_tf.origin.x + Float32(src_tf.width) * src_tf.cell_size * Float32(0.5),
+                    src_tf.origin.x + Float32(src_tf.nx) * src_tf.cell_size * Float32(0.5),
                     Float32(10.0),
-                    src_tf.origin.z + Float32(src_tf.height) * src_tf.cell_size * Float32(0.5),
+                    src_tf.origin.z + Float32(src_tf.nz) * src_tf.cell_size * Float32(0.5),
                 )
                 _ = art.ecology_batches.build_batches(
                     art.ecology_result,
