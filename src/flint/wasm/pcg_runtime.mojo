@@ -459,6 +459,18 @@ struct WasmPcgWorld(Copyable, Movable):
                 d = _pcg_smin(d, dp, Float32(0.35))
         return d
 
+    def eval_sdf_normal(self, wx: Float32, wy: Float32, wz: Float32) -> Tuple[Float32, Float32, Float32]:
+        """Computes normalized central-difference gradient normal of the combined terrain+SDF field."""
+        var eps = Float32(0.08)
+        var gx = self.eval_sdf(wx + eps, wy, wz) - self.eval_sdf(wx - eps, wy, wz)
+        var gy = self.eval_sdf(wx, wy + eps, wz) - self.eval_sdf(wx, wy - eps, wz)
+        var gz = self.eval_sdf(wx, wy, wz + eps) - self.eval_sdf(wx, wy, wz - eps)
+        var l2 = gx * gx + gy * gy + gz * gz
+        if not isfinite(l2) or l2 <= Float32(1e-10):
+            return (Float32(0.0), Float32(1.0), Float32(0.0))
+        var inv = Float32(1.0) / sqrt(l2)
+        return (gx * inv, gy * inv, gz * inv)
+
     def _push_vert(
         mut self,
         px: Float32, py: Float32, pz: Float32,

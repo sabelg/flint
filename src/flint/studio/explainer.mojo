@@ -34,6 +34,378 @@ from flint.procedural.cad_kit import (
 comptime EXPLAINER_ENGINE_CAD_3D: Int = 0
 comptime EXPLAINER_ENGINE_TACTILE_2D: Int = 1
 
+# ---------------------------------------------------------------------------
+# Pure-Mojo `SimExpr` AST (Single Source -> Mojo Evaluator + JS Compiler)
+# ---------------------------------------------------------------------------
+
+comptime SIM_OP_CONST: Int = 0
+comptime SIM_OP_PARAM: Int = 1
+comptime SIM_OP_VAR: Int = 2
+comptime SIM_OP_TIME: Int = 3
+comptime SIM_OP_ADD: Int = 4
+comptime SIM_OP_SUB: Int = 5
+comptime SIM_OP_MUL: Int = 6
+comptime SIM_OP_DIV: Int = 7
+comptime SIM_OP_NEG: Int = 8
+comptime SIM_OP_MIN: Int = 9
+comptime SIM_OP_MAX: Int = 10
+comptime SIM_OP_CLAMP: Int = 11
+comptime SIM_OP_SIN: Int = 12
+comptime SIM_OP_COS: Int = 13
+comptime SIM_OP_SQRT: Int = 14
+comptime SIM_OP_ABS: Int = 15
+
+comptime KIN_NONE: Int = 0
+comptime KIN_SPIN_X: Int = 1
+comptime KIN_SPIN_Y: Int = 2
+comptime KIN_SPIN_Z: Int = 3
+comptime KIN_RECIPROCATE: Int = 4
+comptime KIN_SCALE_PULSE: Int = 5
+
+
+def _sim_fmt_f32(v: Float32) -> String:
+    if v == Float32(0.0):
+        return String("0")
+    return String(Float64(v))
+
+
+@fieldwise_init
+struct SimExprNode(Copyable, ImplicitlyCopyable, Movable):
+    var op: Int
+    var a: Int
+    var b: Int
+    var c: Int
+    var imm_val: Float32
+
+
+struct SimExpr(Copyable, Movable):
+    """Flat SSA-indexed Pure-Mojo math expression AST compiling to both Mojo evaluation and JS."""
+    var nodes: List[SimExprNode]
+    var root: Int
+
+    def __init__(out self):
+        self.nodes = List[SimExprNode]()
+        self.root = -1
+
+    def __init__(out self, *, copy: Self):
+        self.nodes = copy.nodes.copy()
+        self.root = copy.root
+
+    def _push(mut self, op: Int, a: Int = -1, b: Int = -1, c: Int = -1, imm_val: Float32 = 0.0) -> Int:
+        var idx = len(self.nodes)
+        self.nodes.append(SimExprNode(op, a, b, c, imm_val))
+        self.root = idx
+        return idx
+
+    def const_f(mut self, v: Float32) -> Int:
+        return self._push(SIM_OP_CONST, imm_val=v)
+
+    def param(mut self, idx: Int) -> Int:
+        return self._push(SIM_OP_PARAM, a=idx)
+
+    def ref_var(mut self, var_idx: Int) -> Int:
+        return self._push(SIM_OP_VAR, a=var_idx)
+
+    def time_s(mut self) -> Int:
+        return self._push(SIM_OP_TIME)
+
+    def add(mut self, a: Int, b: Int) -> Int:
+        return self._push(SIM_OP_ADD, a, b)
+
+    def sub(mut self, a: Int, b: Int) -> Int:
+        return self._push(SIM_OP_SUB, a, b)
+
+    def mul(mut self, a: Int, b: Int) -> Int:
+        return self._push(SIM_OP_MUL, a, b)
+
+    def div(mut self, a: Int, b: Int) -> Int:
+        return self._push(SIM_OP_DIV, a, b)
+
+    def neg(mut self, a: Int) -> Int:
+        return self._push(SIM_OP_NEG, a)
+
+    def min_v(mut self, a: Int, b: Int) -> Int:
+        return self._push(SIM_OP_MIN, a, b)
+
+    def max_v(mut self, a: Int, b: Int) -> Int:
+        return self._push(SIM_OP_MAX, a, b)
+
+    def clamp_v(mut self, x: Int, lo: Int, hi: Int) -> Int:
+        return self._push(SIM_OP_CLAMP, x, lo, hi)
+
+    def sin_v(mut self, a: Int) -> Int:
+        return self._push(SIM_OP_SIN, a)
+
+    def cos_v(mut self, a: Int) -> Int:
+        return self._push(SIM_OP_COS, a)
+
+    def sqrt_v(mut self, a: Int) -> Int:
+        return self._push(SIM_OP_SQRT, a)
+
+    def abs_v(mut self, a: Int) -> Int:
+        return self._push(SIM_OP_ABS, a)
+
+    def is_empty(self) -> Bool:
+        return self.root < 0 or self.root >= len(self.nodes)
+
+    def eval(self, params: List[Float32], vars: List[Float32], time_sec: Float32 = 0.0) -> Float32:
+        if self.is_empty():
+            return Float32(0.0)
+        var n = len(self.nodes)
+        var vals = List[Float32](length=n, fill=Float32(0.0))
+        for i in range(n):
+            ref nd = self.nodes[i]
+            var op = nd.op
+            if op == SIM_OP_CONST:
+                vals[i] = nd.imm_val
+            elif op == SIM_OP_PARAM:
+                vals[i] = params[nd.a] if (nd.a >= 0 and nd.a < len(params)) else Float32(0.0)
+            elif op == SIM_OP_VAR:
+                vals[i] = vars[nd.a] if (nd.a >= 0 and nd.a < len(vars)) else Float32(0.0)
+            elif op == SIM_OP_TIME:
+                vals[i] = time_sec
+            elif op == SIM_OP_ADD:
+                vals[i] = vals[nd.a] + vals[nd.b]
+            elif op == SIM_OP_SUB:
+                vals[i] = vals[nd.a] - vals[nd.b]
+            elif op == SIM_OP_MUL:
+                vals[i] = vals[nd.a] * vals[nd.b]
+            elif op == SIM_OP_DIV:
+                var d = vals[nd.b]
+                vals[i] = vals[nd.a] / d if abs(d) > Float32(1e-9) else Float32(0.0)
+            elif op == SIM_OP_NEG:
+                vals[i] = -vals[nd.a]
+            elif op == SIM_OP_MIN:
+                vals[i] = min(vals[nd.a], vals[nd.b])
+            elif op == SIM_OP_MAX:
+                vals[i] = max(vals[nd.a], vals[nd.b])
+            elif op == SIM_OP_CLAMP:
+                vals[i] = max(vals[nd.b], min(vals[nd.c], vals[nd.a]))
+            elif op == SIM_OP_SIN:
+                vals[i] = sin(vals[nd.a])
+            elif op == SIM_OP_COS:
+                vals[i] = cos(vals[nd.a])
+            elif op == SIM_OP_SQRT:
+                vals[i] = sqrt(max(Float32(0.0), vals[nd.a]))
+            elif op == SIM_OP_ABS:
+                vals[i] = abs(vals[nd.a])
+        return vals[self.root]
+
+    def compile_js(self, var_names: List[String]) -> String:
+        """Compiles this `SimExpr` AST to a deterministic, side-effect-free JavaScript expression."""
+        if self.is_empty():
+            return String("0")
+        var n = len(self.nodes)
+        var strs = List[String](capacity=n)
+        for i in range(n):
+            ref nd = self.nodes[i]
+            var op = nd.op
+            if op == SIM_OP_CONST:
+                strs.append(_sim_fmt_f32(nd.imm_val))
+            elif op == SIM_OP_PARAM:
+                strs.append("(p[" + String(nd.a) + "]||0)")
+            elif op == SIM_OP_VAR:
+                var vn = var_names[nd.a] if (nd.a >= 0 and nd.a < len(var_names)) else ("v" + String(nd.a))
+                strs.append(vn)
+            elif op == SIM_OP_TIME:
+                strs.append("t")
+            elif op == SIM_OP_ADD:
+                strs.append("(" + strs[nd.a] + "+" + strs[nd.b] + ")")
+            elif op == SIM_OP_SUB:
+                strs.append("(" + strs[nd.a] + "-" + strs[nd.b] + ")")
+            elif op == SIM_OP_MUL:
+                strs.append("(" + strs[nd.a] + "*" + strs[nd.b] + ")")
+            elif op == SIM_OP_DIV:
+                strs.append("(" + strs[nd.a] + "/(Math.abs(" + strs[nd.b] + ")>1e-9?" + strs[nd.b] + ":1))")
+            elif op == SIM_OP_NEG:
+                strs.append("(-" + strs[nd.a] + ")")
+            elif op == SIM_OP_MIN:
+                strs.append("Math.min(" + strs[nd.a] + "," + strs[nd.b] + ")")
+            elif op == SIM_OP_MAX:
+                strs.append("Math.max(" + strs[nd.a] + "," + strs[nd.b] + ")")
+            elif op == SIM_OP_CLAMP:
+                strs.append("Math.max(" + strs[nd.b] + ",Math.min(" + strs[nd.c] + "," + strs[nd.a] + "))")
+            elif op == SIM_OP_SIN:
+                strs.append("Math.sin(" + strs[nd.a] + ")")
+            elif op == SIM_OP_COS:
+                strs.append("Math.cos(" + strs[nd.a] + ")")
+            elif op == SIM_OP_SQRT:
+                strs.append("Math.sqrt(Math.max(0," + strs[nd.a] + "))")
+            elif op == SIM_OP_ABS:
+                strs.append("Math.abs(" + strs[nd.a] + ")")
+            else:
+                strs.append("0")
+        return strs[self.root]
+
+    @staticmethod
+    def constant(v: Float32) -> SimExpr:
+        var e = SimExpr()
+        _ = e.const_f(v)
+        return e^
+
+    @staticmethod
+    def param_scaled(param_idx: Int, scale: Float32, bias: Float32 = 0.0) -> SimExpr:
+        var e = SimExpr()
+        var p = e.param(param_idx)
+        var s = e.const_f(scale)
+        var m = e.mul(p, s)
+        if bias != Float32(0.0):
+            var b = e.const_f(bias)
+            _ = e.add(m, b)
+        return e^
+
+
+struct SimLetBinding(Copyable, Movable):
+    var name: String
+    var expr: SimExpr
+
+    def __init__(out self, name: String, var expr: SimExpr):
+        self.name = name
+        self.expr = expr^
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.expr = copy.expr.copy()
+
+
+struct SimTelemetryRule(Copyable, Movable):
+    var id: String
+    var label: String
+    var unit: String
+    var accent_token: String
+    var expr: SimExpr
+
+    def __init__(
+        out self,
+        id: String,
+        label: String,
+        unit: String,
+        accent_token: String,
+        var expr: SimExpr,
+    ):
+        self.id = id
+        self.label = label
+        self.unit = unit
+        self.accent_token = accent_token
+        self.expr = expr^
+
+    def __init__(out self, *, copy: Self):
+        self.id = copy.id
+        self.label = copy.label
+        self.unit = copy.unit
+        self.accent_token = copy.accent_token
+        self.expr = copy.expr.copy()
+
+
+struct SimModelGraph(Copyable, Movable):
+    """Single-source declarative simulation graph compiled to both Mojo (`eval_mojo`) and JS (`compile_js_function`)."""
+    var lets: List[SimLetBinding]
+    var metrics: List[SimTelemetryRule]
+
+    def __init__(out self):
+        self.lets = List[SimLetBinding]()
+        self.metrics = List[SimTelemetryRule]()
+
+    def __init__(out self, *, copy: Self):
+        self.lets = copy.lets.copy()
+        self.metrics = copy.metrics.copy()
+
+    def is_empty(self) -> Bool:
+        return len(self.metrics) == 0
+
+    def add_let(mut self, name: String, var expr: SimExpr) -> Int:
+        var idx = len(self.lets)
+        self.lets.append(SimLetBinding(name, expr^))
+        return idx
+
+    def add_metric(
+        mut self,
+        id: String,
+        label: String,
+        unit: String,
+        accent_token: String,
+        var expr: SimExpr,
+    ):
+        self.metrics.append(SimTelemetryRule(id, label, unit, accent_token, expr^))
+
+    def eval_mojo(self, params: List[Float32]) -> List[ExplainerTelemetryItem]:
+        var vars = List[Float32](capacity=len(self.lets))
+        for i in range(len(self.lets)):
+            vars.append(self.lets[i].expr.eval(params, vars))
+        var out = List[ExplainerTelemetryItem](capacity=len(self.metrics))
+        for i in range(len(self.metrics)):
+            ref m = self.metrics[i]
+            var v = m.expr.eval(params, vars)
+            out.append(ExplainerTelemetryItem(m.id, m.label, m.unit, v, m.accent_token))
+        return out^
+
+    def compile_js_function(self) -> String:
+        """Compiles this `SimModelGraph` into a standalone JS `function simModel(p){...}`."""
+        var vnames = List[String](capacity=len(self.lets))
+        var js = String("function simModel(p){")
+        for i in range(len(self.lets)):
+            var vname = "v_" + String(i)
+            var expr_js = self.lets[i].expr.compile_js(vnames)
+            js += "const " + vname + "=" + expr_js + ";"
+            vnames.append(vname)
+        js += "return ["
+        for i in range(len(self.metrics)):
+            if i > 0:
+                js += ","
+            ref m = self.metrics[i]
+            js += (
+                "{id:'" + m.id + "',label:'" + m.label + "',unit:'" + m.unit
+                + "',v:" + m.expr.compile_js(vnames) + "}"
+            )
+        js += "];}"
+        return js^
+
+
+struct PartKinematicBinding(Copyable, Movable):
+    """Per-part staged explode, shell X-ray, and live slider-driven 3D kinematic animation binding."""
+    var part_id: String
+    var stage: Int
+    var explode_offset: Vec3
+    var is_shell: Bool
+    var kinematic_kind: Int
+    var pivot: Vec3
+    var axis: Vec3
+    var rate_expr: SimExpr
+    var amp_expr: SimExpr
+
+    def __init__(
+        out self,
+        part_id: String = "",
+        stage: Int = 0,
+        explode_offset: Vec3 = Vec3(0.0, 0.0, 0.0),
+        is_shell: Bool = False,
+        kinematic_kind: Int = KIN_NONE,
+        pivot: Vec3 = Vec3(0.0, 0.0, 0.0),
+        axis: Vec3 = Vec3(1.0, 0.0, 0.0),
+        var rate_expr: SimExpr = SimExpr(),
+        var amp_expr: SimExpr = SimExpr(),
+    ):
+        self.part_id = part_id
+        self.stage = max(0, stage)
+        self.explode_offset = explode_offset
+        self.is_shell = is_shell
+        self.kinematic_kind = kinematic_kind
+        self.pivot = pivot
+        self.axis = axis
+        self.rate_expr = rate_expr^
+        self.amp_expr = amp_expr^
+
+    def __init__(out self, *, copy: Self):
+        self.part_id = copy.part_id
+        self.stage = copy.stage
+        self.explode_offset = copy.explode_offset
+        self.is_shell = copy.is_shell
+        self.kinematic_kind = copy.kinematic_kind
+        self.pivot = copy.pivot
+        self.axis = copy.axis
+        self.rate_expr = copy.rate_expr.copy()
+        self.amp_expr = copy.amp_expr.copy()
+
 
 # ---------------------------------------------------------------------------
 # Topic Router (Engine A: 3D CAD vs Engine C: 2D Tactile Instrument)
@@ -291,6 +663,10 @@ struct ExplainerDeck(Copyable, Movable):
     var sliders: List[ExplainerSlider]
     var variants: List[ExplainerVariant]
     var challenge: ExplainerChallenge
+    var sim_graph: SimModelGraph
+    var kinematics: List[PartKinematicBinding]
+    var explode_default: Float32
+    var section_plane_default: Float32
 
     def __init__(
         out self,
@@ -312,6 +688,10 @@ struct ExplainerDeck(Copyable, Movable):
         self.sliders = List[ExplainerSlider]()
         self.variants = List[ExplainerVariant]()
         self.challenge = ExplainerChallenge()
+        self.sim_graph = SimModelGraph()
+        self.kinematics = List[PartKinematicBinding]()
+        self.explode_default = Float32(0.0)
+        self.section_plane_default = Float32(0.0)
 
     def __init__(out self, *, copy: Self):
         self.slug = copy.slug
@@ -326,12 +706,22 @@ struct ExplainerDeck(Copyable, Movable):
         self.sliders = copy.sliders.copy()
         self.variants = copy.variants.copy()
         self.challenge = copy.challenge.copy()
+        self.sim_graph = copy.sim_graph.copy()
+        self.kinematics = copy.kinematics.copy()
+        self.explode_default = copy.explode_default
+        self.section_plane_default = copy.section_plane_default
 
     def default_params(self) -> List[Float32]:
         var out = List[Float32]()
         for i in range(len(self.sliders)):
             out.append(self.sliders[i].default_val)
         return out^
+
+    def find_kinematic(self, part_id: String) -> Int:
+        for i in range(len(self.kinematics)):
+            if self.kinematics[i].part_id == part_id:
+                return i
+        return -1
 
 
 # ---------------------------------------------------------------------------
@@ -397,63 +787,201 @@ struct ExplainerSimOutput(Copyable, Movable):
         return (False, Float32(0.0))
 
 
-def evaluate_explainer_sim(deck: ExplainerDeck, params: List[Float32]) -> ExplainerSimOutput:
-    """Single source of truth for telemetry readouts, variant diffs & Now You Try challenges."""
-    var out = ExplainerSimOutput()
-    var p0 = params[0] if len(params) > 0 else Float32(0.0)
-    var p1 = params[1] if len(params) > 1 else Float32(0.0)
-    var p2 = params[2] if len(params) > 2 else Float32(0.0)
+def _build_turbofan_sim_graph() -> SimModelGraph:
+    """Declarative `SimExpr` AST for the high-bypass turbofan (compiled to both Mojo & JS)."""
+    var g = SimModelGraph()
+    var e_bpr = SimExpr()
+    _ = e_bpr.clamp_v(e_bpr.param(0), e_bpr.const_f(1.0), e_bpr.const_f(12.0))
+    var v_bpr = g.add_let("bpr", e_bpr^)
 
+    var e_thr = SimExpr()
+    _ = e_thr.clamp_v(e_thr.param(1), e_thr.const_f(0.2), e_thr.const_f(1.0))
+    var v_thr = g.add_let("thr", e_thr^)
+
+    var e_alt = SimExpr()
+    _ = e_alt.clamp_v(e_alt.param(2), e_alt.const_f(0.0), e_alt.const_f(12.0))
+    var v_alt = g.add_let("alt", e_alt^)
+
+    var e_rho = SimExpr()
+    var r0 = e_rho.sub(e_rho.const_f(1.0), e_rho.mul(e_rho.ref_var(v_alt), e_rho.const_f(0.058)))
+    _ = e_rho.max_v(e_rho.const_f(0.25), r0)
+    var v_rho = g.add_let("rho", e_rho^)
+
+    var e_cm = SimExpr()
+    _ = e_cm.mul(e_cm.mul(e_cm.const_f(42.0), e_cm.ref_var(v_thr)), e_cm.ref_var(v_rho))
+    var v_cm = g.add_let("core_mass", e_cm^)
+
+    var e_bm = SimExpr()
+    _ = e_bm.mul(e_bm.ref_var(v_cm), e_bm.ref_var(v_bpr))
+    var v_bm = g.add_let("bypass_mass", e_bm^)
+
+    var e_vc = SimExpr()
+    _ = e_vc.mul(e_vc.const_f(540.0), e_vc.sqrt_v(e_vc.ref_var(v_thr)))
+    var v_vc = g.add_let("v_core", e_vc^)
+
+    var e_vb = SimExpr()
+    var vb_num = e_vb.mul(e_vb.const_f(280.0), e_vb.sqrt_v(e_vb.ref_var(v_thr)))
+    var vb_den = e_vb.add(e_vb.const_f(1.0), e_vb.mul(e_vb.ref_var(v_bpr), e_vb.const_f(0.04)))
+    _ = e_vb.div(vb_num, vb_den)
+    var v_vb = g.add_let("v_bypass", e_vb^)
+
+    var m_thrust = SimExpr()
+    var t_sum = m_thrust.add(
+        m_thrust.mul(m_thrust.ref_var(v_cm), m_thrust.ref_var(v_vc)),
+        m_thrust.mul(m_thrust.ref_var(v_bm), m_thrust.ref_var(v_vb)),
+    )
+    _ = m_thrust.mul(t_sum, m_thrust.const_f(0.001))
+    g.add_metric("thrust_kn", "Net Thrust", "kN", "orange", m_thrust^)
+
+    var m_tsfc = SimExpr()
+    var ts_a = m_tsfc.div(
+        m_tsfc.const_f(0.84),
+        m_tsfc.add(m_tsfc.const_f(1.0), m_tsfc.mul(m_tsfc.const_f(0.075), m_tsfc.ref_var(v_bpr))),
+    )
+    var ts_b = m_tsfc.add(m_tsfc.const_f(0.92), m_tsfc.mul(m_tsfc.const_f(0.14), m_tsfc.ref_var(v_thr)))
+    _ = m_tsfc.mul(ts_a, ts_b)
+    g.add_metric("tsfc", "TSFC", "lb/lbf-h", "teal", m_tsfc^)
+
+    var m_egt = SimExpr()
+    var egt0 = m_egt.add(m_egt.const_f(440.0), m_egt.mul(m_egt.const_f(510.0), m_egt.ref_var(v_thr)))
+    _ = m_egt.sub(egt0, m_egt.mul(m_egt.ref_var(v_bpr), m_egt.const_f(8.0)))
+    g.add_metric("egt_c", "Exhaust Gas Temp", "C", "ember", m_egt^)
+
+    var m_bpct = SimExpr()
+    var bp_n = m_bpct.mul(m_bpct.const_f(100.0), m_bpct.ref_var(v_bpr))
+    var bp_d = m_bpct.add(m_bpct.const_f(1.0), m_bpct.ref_var(v_bpr))
+    _ = m_bpct.div(bp_n, bp_d)
+    g.add_metric("bypass_pct", "Bypass Airflow", "%", "cobalt", m_bpct^)
+    return g^
+
+
+def _build_v6_sim_graph() -> SimModelGraph:
+    """Declarative `SimExpr` AST for the 60-deg V6 engine (compiled to both Mojo & JS)."""
+    var g = SimModelGraph()
+    var e_rpm = SimExpr()
+    _ = e_rpm.clamp_v(e_rpm.param(0), e_rpm.const_f(800.0), e_rpm.const_f(7200.0))
+    var v_rpm = g.add_let("rpm", e_rpm^)
+
+    var e_thr = SimExpr()
+    _ = e_thr.clamp_v(e_thr.param(1), e_thr.const_f(0.1), e_thr.const_f(1.0))
+    var v_thr = g.add_let("thr", e_thr^)
+
+    var e_bst = SimExpr()
+    _ = e_bst.clamp_v(e_bst.param(2), e_bst.const_f(0.0), e_bst.const_f(1.6))
+    var v_bst = g.add_let("bst", e_bst^)
+
+    var e_ve = SimExpr()
+    var ph = e_ve.mul(
+        e_ve.div(e_ve.sub(e_ve.ref_var(v_rpm), e_ve.const_f(800.0)), e_ve.const_f(6400.0)),
+        e_ve.const_f(2.6),
+    )
+    _ = e_ve.add(e_ve.const_f(0.82), e_ve.mul(e_ve.const_f(0.14), e_ve.sin_v(ph)))
+    var v_ve = g.add_let("ve", e_ve^)
+
+    var e_bmep = SimExpr()
+    var b0 = e_bmep.mul(e_bmep.const_f(11.5), e_bmep.ref_var(v_thr))
+    var b1 = e_bmep.add(e_bmep.const_f(1.0), e_bmep.mul(e_bmep.ref_var(v_bst), e_bmep.const_f(0.78)))
+    _ = e_bmep.mul(e_bmep.mul(b0, b1), e_bmep.ref_var(v_ve))
+    var v_bmep = g.add_let("bmep", e_bmep^)
+
+    var e_tq = SimExpr()
+    _ = e_tq.div(e_tq.mul(e_tq.ref_var(v_bmep), e_tq.const_f(300.0)), e_tq.const_f(12.56637))
+    var v_tq = g.add_let("torque", e_tq^)
+
+    var m_kw = SimExpr()
+    _ = m_kw.div(m_kw.mul(m_kw.ref_var(v_tq), m_kw.ref_var(v_rpm)), m_kw.const_f(9549.3))
+    g.add_metric("power_kw", "Shaft Power", "kW", "orange", m_kw^)
+
+    var m_tq = SimExpr()
+    _ = m_tq.ref_var(v_tq)
+    g.add_metric("torque_nm", "Crank Torque", "Nm", "gold", m_tq^)
+
+    var m_bmep = SimExpr()
+    _ = m_bmep.ref_var(v_bmep)
+    g.add_metric("bmep_bar", "BMEP", "bar", "ember", m_bmep^)
+
+    var m_hz = SimExpr()
+    _ = m_hz.mul(m_hz.div(m_hz.ref_var(v_rpm), m_hz.const_f(60.0)), m_hz.const_f(3.0))
+    g.add_metric("firing_hz", "Firing Freq", "Hz", "cobalt", m_hz^)
+    return g^
+
+
+def _build_pipeline_sim_graph() -> SimModelGraph:
+    """Declarative `SimExpr` AST for the Flint Parallel ECS & VisBuffer pipeline."""
+    var g = SimModelGraph()
+    var e_ents = SimExpr()
+    _ = e_ents.clamp_v(e_ents.param(0), e_ents.const_f(1000.0), e_ents.const_f(100000.0))
+    var v_ents = g.add_let("ents", e_ents^)
+
+    var e_lod = SimExpr()
+    _ = e_lod.clamp_v(e_lod.param(1), e_lod.const_f(0.5), e_lod.const_f(2.0))
+    var v_lod = g.add_let("lod", e_lod^)
+
+    var e_w = SimExpr()
+    _ = e_w.clamp_v(e_w.param(2), e_w.const_f(1.0), e_w.const_f(16.0))
+    var v_w = g.add_let("workers", e_w^)
+
+    var e_sp = SimExpr()
+    var sp_d = e_sp.add(
+        e_sp.const_f(1.0),
+        e_sp.mul(e_sp.const_f(0.06), e_sp.sub(e_sp.ref_var(v_w), e_sp.const_f(1.0))),
+    )
+    _ = e_sp.div(e_sp.ref_var(v_w), sp_d)
+    var v_sp = g.add_let("speedup", e_sp^)
+
+    var e_ecs = SimExpr()
+    _ = e_ecs.div(e_ecs.mul(e_ecs.ref_var(v_ents), e_ecs.const_f(0.00018)), e_ecs.ref_var(v_sp))
+    var v_ecs = g.add_let("ecs_ms", e_ecs^)
+
+    var e_cull = SimExpr()
+    _ = e_cull.min_v(
+        e_cull.const_f(94.0),
+        e_cull.add(e_cull.const_f(62.0), e_cull.mul(e_cull.ref_var(v_lod), e_cull.const_f(14.0))),
+    )
+    var v_cull = g.add_let("cull", e_cull^)
+
+    var e_gpu = SimExpr()
+    var tr0 = e_gpu.mul(e_gpu.ref_var(v_ents), e_gpu.const_f(0.00014))
+    var tr1 = e_gpu.sub(e_gpu.const_f(1.0), e_gpu.mul(e_gpu.ref_var(v_cull), e_gpu.const_f(0.01)))
+    var tr2 = e_gpu.div(e_gpu.const_f(1.6), e_gpu.ref_var(v_lod))
+    var tris = e_gpu.mul(e_gpu.mul(tr0, tr1), tr2)
+    _ = e_gpu.add(e_gpu.const_f(2.2), e_gpu.mul(tris, e_gpu.const_f(2.4)))
+    var v_gpu = g.add_let("gpu_ms", e_gpu^)
+
+    var m_ms = SimExpr()
+    _ = m_ms.add(m_ms.max_v(m_ms.ref_var(v_ecs), m_ms.ref_var(v_gpu)), m_ms.const_f(1.1))
+    g.add_metric("frame_ms", "Frame Time", "ms", "teal", m_ms^)
+
+    var m_sp = SimExpr()
+    _ = m_sp.ref_var(v_sp)
+    g.add_metric("ecs_speedup", "ECS Speedup", "x", "orange", m_sp^)
+
+    var m_cull = SimExpr()
+    _ = m_cull.ref_var(v_cull)
+    g.add_metric("cull_ratio", "Hi-Z Culled", "%", "cobalt", m_cull^)
+
+    var m_ek = SimExpr()
+    _ = m_ek.mul(m_ek.ref_var(v_ents), m_ek.const_f(0.001))
+    g.add_metric("ents_k", "Active Entities", "k", "gold", m_ek^)
+    return g^
+
+
+def resolve_deck_sim_graph(deck: ExplainerDeck) -> SimModelGraph:
+    """Returns `deck.sim_graph` if authored, else resolves the built-in `SimExpr` AST for `deck.sim_id`."""
+    if not deck.sim_graph.is_empty():
+        return deck.sim_graph.copy()
     if deck.sim_id == "turbofan":
-        # p0 = bypass_ratio (1..12), p1 = throttle (0.2..1.0), p2 = altitude_km (0..12)
-        var bpr = max(Float32(1.0), min(Float32(12.0), p0))
-        var thr = max(Float32(0.2), min(Float32(1.0), p1))
-        var alt = max(Float32(0.0), min(Float32(12.0), p2))
-        var air_density_ratio = max(Float32(0.25), Float32(1.0) - alt * Float32(0.058))
-        var core_mass = Float32(42.0) * thr * air_density_ratio
-        var bypass_mass = core_mass * bpr
-        var v_jet_core = Float32(540.0) * sqrt(thr)
-        var v_jet_bypass = Float32(280.0) * sqrt(thr) / (Float32(1.0) + bpr * Float32(0.04))
-        var thrust_kn = (core_mass * v_jet_core + bypass_mass * v_jet_bypass) * Float32(0.001)
-        var tsfc = (Float32(0.84) / (Float32(1.0) + Float32(0.075) * bpr)) * (Float32(0.92) + Float32(0.14) * thr)
-        var egt_c = Float32(440.0) + Float32(510.0) * thr - bpr * Float32(8.0)
-        var bypass_pct = (Float32(100.0) * bpr) / (Float32(1.0) + bpr)
-        out.telemetry.append(ExplainerTelemetryItem("thrust_kn", "Net Thrust", "kN", thrust_kn, "orange"))
-        out.telemetry.append(ExplainerTelemetryItem("tsfc", "TSFC", "lb/lbf-h", tsfc, "teal"))
-        out.telemetry.append(ExplainerTelemetryItem("egt_c", "Exhaust Gas Temp", "C", egt_c, "ember"))
-        out.telemetry.append(ExplainerTelemetryItem("bypass_pct", "Bypass Airflow", "%", bypass_pct, "cobalt"))
+        return _build_turbofan_sim_graph()
+    if deck.sim_id == "v6_engine":
+        return _build_v6_sim_graph()
+    return _build_pipeline_sim_graph()
 
-    elif deck.sim_id == "v6_engine":
-        # p0 = rpm (800..7200), p1 = throttle (0.1..1.0), p2 = boost_bar (0..1.6)
-        var rpm = max(Float32(800.0), min(Float32(7200.0), p0))
-        var thr = max(Float32(0.1), min(Float32(1.0), p1))
-        var boost = max(Float32(0.0), min(Float32(1.6), p2))
-        var disp_l = Float32(3.0)
-        var ve = Float32(0.82) + Float32(0.14) * sin(((rpm - Float32(800.0)) / Float32(6400.0)) * Float32(2.6))
-        var bmep_bar = Float32(11.5) * thr * (Float32(1.0) + boost * Float32(0.78)) * ve
-        var torque_nm = (bmep_bar * Float32(100.0) * disp_l) / Float32(12.56637)
-        var power_kw = (torque_nm * rpm) / Float32(9549.3)
-        var firing_hz = (rpm / Float32(60.0)) * Float32(3.0)  # 6-cyl 4-stroke: 3 fires/rev
-        out.telemetry.append(ExplainerTelemetryItem("power_kw", "Shaft Power", "kW", power_kw, "orange"))
-        out.telemetry.append(ExplainerTelemetryItem("torque_nm", "Crank Torque", "Nm", torque_nm, "gold"))
-        out.telemetry.append(ExplainerTelemetryItem("bmep_bar", "BMEP", "bar", bmep_bar, "ember"))
-        out.telemetry.append(ExplainerTelemetryItem("firing_hz", "Firing Freq", "Hz", firing_hz, "cobalt"))
 
-    else:
-        # flint_pipeline: p0 = entity_count (1000..100000), p1 = lod_bias (0.5..2.0), p2 = worker_threads (1..16)
-        var ents = max(Float32(1000.0), min(Float32(100000.0), p0))
-        var lod = max(Float32(0.5), min(Float32(2.0), p1))
-        var workers = max(Float32(1.0), min(Float32(16.0), p2))
-        var speedup = workers / (Float32(1.0) + Float32(0.06) * (workers - Float32(1.0)))
-        var ecs_ms = (ents * Float32(0.00018)) / speedup
-        var cull_ratio = min(Float32(94.0), Float32(62.0) + lod * Float32(14.0))
-        var vis_tris_m = (ents * Float32(0.00014)) * (Float32(1.0) - cull_ratio * Float32(0.01)) * (Float32(1.6) / lod)
-        var gpu_ms = Float32(2.2) + vis_tris_m * Float32(2.4)
-        var frame_ms = max(ecs_ms, gpu_ms) + Float32(1.1)
-        out.telemetry.append(ExplainerTelemetryItem("frame_ms", "Frame Time", "ms", frame_ms, "teal"))
-        out.telemetry.append(ExplainerTelemetryItem("ecs_speedup", "ECS Speedup", "x", speedup, "orange"))
-        out.telemetry.append(ExplainerTelemetryItem("cull_ratio", "Hi-Z Culled", "%", cull_ratio, "cobalt"))
-        out.telemetry.append(ExplainerTelemetryItem("ents_k", "Active Entities", "k", ents * Float32(0.001), "gold"))
+def evaluate_explainer_sim(deck: ExplainerDeck, params: List[Float32]) -> ExplainerSimOutput:
+    """Single source of truth evaluating the deck's `SimExpr` AST for telemetry, variants & challenges."""
+    var out = ExplainerSimOutput()
+    var graph = resolve_deck_sim_graph(deck)
+    out.telemetry = graph.eval_mojo(params)
 
     # Evaluate Now You Try challenge against the same telemetry!
     if deck.challenge.metric_id.byte_length() > 0:
@@ -537,6 +1065,17 @@ def _deck_turbofan() -> ExplainerDeck:
         "tsfc", Float32(0.0), Float32(0.56), "thrust_kn", Float32(95.0),
         "Increase Bypass Ratio above 7:1 and keep Altitude low with moderate-high Throttle.",
     )
+    d.sim_graph = _build_turbofan_sim_graph()
+    # Live slider-coupled 3D kinematics & staged disassembly
+    d.kinematics.append(PartKinematicBinding("nacelle", 0, Vec3(0.0, 0.55, 0.0), True, KIN_NONE))
+    d.kinematics.append(PartKinematicBinding("core_casing", 1, Vec3(0.0, -0.35, 0.35), True, KIN_NONE))
+    d.kinematics.append(PartKinematicBinding("intake_fan", 1, Vec3(-0.75, 0.0, 0.0), False, KIN_SPIN_X, Vec3(-0.85, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), SimExpr.param_scaled(1, Float32(9.0), Float32(1.5)), SimExpr.constant(Float32(1.0))))
+    d.kinematics.append(PartKinematicBinding("compressor", 2, Vec3(-0.25, 0.0, 0.0), False, KIN_SPIN_X, Vec3(-0.20, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), SimExpr.param_scaled(1, Float32(14.0), Float32(2.0)), SimExpr.constant(Float32(1.0))))
+    d.kinematics.append(PartKinematicBinding("combustor", 2, Vec3(0.25, 0.0, 0.0), False, KIN_SCALE_PULSE, Vec3(0.30, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), SimExpr.param_scaled(1, Float32(8.0), Float32(2.0)), SimExpr.param_scaled(1, Float32(0.14))))
+    d.kinematics.append(PartKinematicBinding("turbine", 2, Vec3(0.70, 0.0, 0.0), False, KIN_SPIN_X, Vec3(0.75, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), SimExpr.param_scaled(1, Float32(-14.0), Float32(-2.0)), SimExpr.constant(Float32(1.0))))
+    d.kinematics.append(PartKinematicBinding("main_shaft", 3, Vec3(0.0, 0.0, 0.0), False, KIN_SPIN_X, Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), SimExpr.param_scaled(1, Float32(9.0), Float32(1.5)), SimExpr.constant(Float32(1.0))))
+    d.kinematics.append(PartKinematicBinding("bypass_air", 1, Vec3(0.0, 0.35, 0.0), False, KIN_SCALE_PULSE, Vec3(0.0, 0.62, 0.0), Vec3(1.0, 0.0, 0.0), SimExpr.param_scaled(0, Float32(0.5), Float32(1.5)), SimExpr.param_scaled(0, Float32(0.025))))
+    d.kinematics.append(PartKinematicBinding("exhaust_plume", 2, Vec3(0.55, 0.0, 0.0), False, KIN_SCALE_PULSE, Vec3(1.45, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), SimExpr.param_scaled(1, Float32(10.0), Float32(2.0)), SimExpr.param_scaled(1, Float32(0.22))))
     return d^
 
 
@@ -596,6 +1135,16 @@ def _deck_v6_engine() -> ExplainerDeck:
         "power_kw", Float32(260.0), Float32(600.0), "bmep_bar", Float32(10.0),
         "Raise Throttle near 1.0, RPM around 5600+, and dial Turbo Boost near 1.0-1.2 bar.",
     )
+    d.sim_graph = _build_v6_sim_graph()
+    # Live RPM-coupled crankshaft spin, piston reciprocation, and cutaway block explode
+    d.kinematics.append(PartKinematicBinding("engine_block", 0, Vec3(0.0, -0.45, 0.0), True, KIN_NONE))
+    d.kinematics.append(PartKinematicBinding("bank_left", 0, Vec3(0.0, 0.42, 0.48), True, KIN_NONE))
+    d.kinematics.append(PartKinematicBinding("bank_right", 0, Vec3(0.0, 0.42, -0.48), True, KIN_NONE))
+    d.kinematics.append(PartKinematicBinding("crankshaft", 2, Vec3(0.0, -0.15, 0.0), False, KIN_SPIN_X, Vec3(0.0, -0.42, 0.0), Vec3(1.0, 0.0, 0.0), SimExpr.param_scaled(0, Float32(0.004)), SimExpr.constant(Float32(1.0))))
+    d.kinematics.append(PartKinematicBinding("flywheel", 1, Vec3(-0.55, 0.0, 0.0), False, KIN_SPIN_X, Vec3(-1.22, -0.42, 0.0), Vec3(1.0, 0.0, 0.0), SimExpr.param_scaled(0, Float32(0.004)), SimExpr.constant(Float32(1.0))))
+    d.kinematics.append(PartKinematicBinding("piston_l1", 1, Vec3(0.0, 0.30, 0.25), False, KIN_RECIPROCATE, Vec3(0.0, 0.52, 0.42), bank_l_axis, SimExpr.param_scaled(0, Float32(0.004)), SimExpr.constant(Float32(0.14))))
+    d.kinematics.append(PartKinematicBinding("piston_r1", 1, Vec3(0.0, 0.30, -0.25), False, KIN_RECIPROCATE, Vec3(0.0, 0.28, -0.30), bank_r_axis, SimExpr.param_scaled(0, Float32(0.004), Float32(1.0)), SimExpr.constant(Float32(-0.14))))
+    d.kinematics.append(PartKinematicBinding("power_stroke", 1, Vec3(0.0, 0.45, 0.32), False, KIN_SCALE_PULSE, Vec3(0.0, 0.72, 0.52), bank_l_axis, SimExpr.param_scaled(0, Float32(0.004)), SimExpr.param_scaled(1, Float32(0.28))))
     return d^
 
 
@@ -646,6 +1195,7 @@ def _deck_flint_pipeline() -> ExplainerDeck:
         "frame_ms", Float32(0.0), Float32(16.6), "ents_k", Float32(50.0),
         "Raise Active Entities >= 50,000, use 8+ JobPool Workers, and tune Meshlet LOD Bias >= 1.1.",
     )
+    d.sim_graph = _build_pipeline_sim_graph()
     return d^
 
 

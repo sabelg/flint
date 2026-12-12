@@ -13,7 +13,13 @@ from std.testing import assert_equal, assert_false, assert_true
 from flint.assets.jpeg import decode_jpeg
 from flint.core.detmath import quiet_nan
 from flint.platform.os import file_mode, read_bytes, remove_file
-from flint.studio.mp4_muxer import encode_mp4_video, encode_mp4_video_argb, extract_mp4_sample, inspect_mp4_bytes
+from flint.studio.mp4_muxer import (
+    encode_mp4_avc1_bytes,
+    encode_mp4_video,
+    encode_mp4_video_argb,
+    extract_mp4_sample,
+    inspect_mp4_bytes,
+)
 from flint.studio.video_canvas import FrameCanvas, rasterize_frame_argb
 from flint.studio.video_render import (
     VideoRenderConfig,
@@ -731,6 +737,51 @@ def test_r5_adversarial_bounds_and_y4m_mp4_errors() raises:
     _ = remove_file("build/test_r5_adv_q95.mp4")
 
 
+def test_avc1_cavlc_compression_and_long_gop() raises:
+    # 1. Build a 128x96 smooth gradient + moving bar sequence across 20 frames (gop=30 > 16)
+    #    Verifies real 4x4 DCT + Intra_16x16 + CAVLC compression (much smaller than raw YUV420 I_PCM!)
+    #    AND verifies 8-bit frame_num (log2_max_frame_num_minus4=4) handles gop=30 without 4-bit wrap.
+    var w = 128
+    var h = 96
+    var n_frames = 20
+    var frames = List[List[UInt32]](capacity=n_frames)
+    for fi in range(n_frames):
+        var px = List[UInt32](length=w * h, fill=UInt32(0xFF000000))
+        var bar_x = (fi * 4) % w
+        for y in range(h):
+            for x in range(w):
+                var r = (x * 2) & 0xFF
+                var g = (y * 2) & 0xFF
+                var b = ((x + y) >> 1) & 0xFF
+                if x >= bar_x and x < bar_x + 12 and y >= 24 and y < 72:
+                    r = 230
+                    g = 180
+                    b = 40
+                px[y * w + x] = UInt32(0xFF000000 | (r << 16) | (g << 8) | b)
+        frames.append(px^)
+
+    var avc_bytes = encode_mp4_avc1_bytes(frames, w, h, fps=24, keyframe_interval=30)
+    var info = inspect_mp4_bytes(avc_bytes)
+    assert_true(info.valid, "AVC1 CAVLC MP4 must be valid: " + info.error)
+    assert_equal(info.codec_tag, "avc1")
+    assert_true(info.has_avcc)
+    assert_equal(info.sample_count, n_frames)
+    assert_equal(info.width, w)
+    assert_equal(info.height, h)
+    # Raw YUV420 I_PCM for 128x96 is 128*96*1.5 = 18,432 B/frame (~368 KB for 20 frames).
+    # Real 4x4 DCT + Intra_16x16 + CAVLC + P_Skip should achieve well over 5x compression!
+    var raw_yuv_total = w * h * 3 // 2 * n_frames
+    assert_true(
+        len(avc_bytes) < raw_yuv_total // 5,
+        "CAVLC H.264 stream must compress >5x vs raw YUV420: got " + String(len(avc_bytes)) + " vs raw " + String(raw_yuv_total),
+    )
+    # Also verify frame 0 IDR itself is genuinely compressed (not raw I_PCM ~18.5KB)
+    assert_true(
+        info.sample_sizes[0] < (w * h * 3 // 2) // 2,
+        "IDR frame 0 must be genuinely DCT/CAVLC compressed (not I_PCM): got " + String(info.sample_sizes[0]),
+    )
+
+
 def main() raises:
     test_mp4_render_and_iso_bmff_structure()
     print("[PASS] test_mp4_render_and_iso_bmff_structure")
@@ -742,4 +793,6 @@ def main() raises:
     print("[PASS] test_mp4_edge_cases_and_negative_inputs")
     test_r5_adversarial_bounds_and_y4m_mp4_errors()
     print("[PASS] test_r5_adversarial_bounds_and_y4m_mp4_errors")
-    print("ALL R5 MP4 VIDEO TESTS PASSED (5/5)")
+    test_avc1_cavlc_compression_and_long_gop()
+    print("[PASS] test_avc1_cavlc_compression_and_long_gop")
+    print("ALL R5 MP4 VIDEO TESTS PASSED (6/6)")

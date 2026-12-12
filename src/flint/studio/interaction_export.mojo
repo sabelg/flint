@@ -1,7 +1,32 @@
-"""Emit an editable native and web plate-gate sketch using the selected scene anchors."""
+"""Emit editable native/web plate-gate sketches and standalone interactive 3D explainer bundles."""
 from std.ffi import external_call
 from flint.core.math import Vec3
 from flint.platform.os import last_errno, make_dirs, read_bytes, remove_file, write_file_durable
+from flint.studio.explainer import ExplainerDeck
+from flint.studio.explainer_html import export_explainer_html
+from flint.studio.exploded_view import ExplodedAssembly, export_exploded_view_html
+
+
+def export_explainer_bundle(out_html_path: String, deck: ExplainerDeck) raises -> Int:
+    """Exports an `ExplainerDeck` (with `SimExpr` AST & live WebGL2 3D kinematics) durably to disk."""
+    var html = export_explainer_html(deck)
+    var raw = List[UInt8](capacity=html.byte_length())
+    for b in html.as_bytes():
+        raw.append(b)
+    if len(raw) == 0 or not write_file_durable(out_html_path, raw):
+        raise Error("Cannot write explainer HTML bundle: " + out_html_path)
+    return len(raw)
+
+
+def export_assembly_explainer(out_html_path: String, assembly: ExplodedAssembly) raises -> Int:
+    """Exports any `ExplodedAssembly` as a live WebGL2 3D exploded-view HTML5 bundle."""
+    var html = export_exploded_view_html(assembly)
+    var raw = List[UInt8](capacity=html.byte_length())
+    for b in html.as_bytes():
+        raw.append(b)
+    if len(raw) == 0 or not write_file_durable(out_html_path, raw):
+        raise Error("Cannot write exploded-view HTML bundle: " + out_html_path)
+    return len(raw)
 
 def _world_point(p: Vec3) -> String:
     return "Vec3(" + String(p.x) + ", " + String(p.y) + ", " + String(p.z) + ")"

@@ -294,6 +294,19 @@
                 }
               },
             });
+            if (webgpuRenderer) {
+              if (typeof webgpuRenderer.initComputeEngine === "function") {
+                try {
+                  await webgpuRenderer.initComputeEngine(flintMeta.compute || {});
+                  if (flintMeta.compute_workload && typeof webgpuRenderer.setComputeWorkload === "function") {
+                    webgpuRenderer.setComputeWorkload(flintMeta.compute_workload);
+                  }
+                } catch (_) {}
+              }
+              if (typeof flintMeta.lut3d_cube === "string" && flintMeta.lut3d_cube.length > 0 && typeof webgpuRenderer.setLut3D === "function") {
+                webgpuRenderer.setLut3D(flintMeta.lut3d_cube);
+              }
+            }
           } catch (wgpuErr) {
             console.warn("[Flint WebGPU] Tier-1 initialization failed; falling back to WebGL2 Tier-0:", wgpuErr);
             webgpuRenderer = null;
@@ -3922,6 +3935,22 @@ void main() {
             webgpuRenderer.resize(w, h);
             webgpuRenderer.setAudioTelemetry(audioVecs);
             webgpuRenderer.setCustomShaderParams(customShaderParams);
+            const activeProbe = probes[frame.probe || 0];
+            if (activeProbe && activeProbe.sh && typeof webgpuRenderer.setEnvironmentProbe === "function") {
+              webgpuRenderer.setEnvironmentProbe({ irradianceSH: activeProbe.sh, strength: 1.0 });
+            }
+            const wgpuPlanes = presentation?.frustumCulling === false ? null :
+              flintClipPlanes(cameraEye, forward, right, up, tanHalfFov, aspect, halfHeight, farPlane);
+            const wgpuDraws = [];
+            for (const draw of draws) {
+              if (wgpuPlanes && !planner.visible(wgpuPlanes, geometry[draw.id], draw.matrix)) {
+                culled++;
+              } else {
+                const detail = sceneryDetail(draw, cameraEye);
+                if (detail !== draw) distantDraws++;
+                wgpuDraws.push(detail);
+              }
+            }
             if (splatState.count > 0) webgpuRenderer.setSplatOrder(splatState.sortedIndices, splatState.visibleCount);
             const wgpuRes = webgpuRenderer.renderFrame({
               width: w,
@@ -3936,7 +3965,7 @@ void main() {
               halfHeight,
               time: elapsed || now * 0.001,
               frame,
-              draws,
+              draws: wgpuDraws,
               geometry,
               lightRows: liveLights?.activeRows ?? frame.lights,
               lookdevState,

@@ -14,7 +14,21 @@ from std.math import abs, cos, floor, max, min, sin, sqrt
 
 from flint.assets.model import NativeMesh
 from flint.core.math import Vec3
+from flint.procedural.cad_kit import CadPart, extract_hard_edges
 from flint.procedural.shapes import box, cylinder, torus
+from flint.studio.explainer import (
+    EXPLAINER_ENGINE_CAD_3D,
+    ExplainerDeck,
+    ExplainerSlider,
+    ExplainerStep,
+    ExplainerVariant,
+    KIN_NONE,
+    KIN_SPIN_X,
+    PartKinematicBinding,
+    SimExpr,
+    SimModelGraph,
+)
+from flint.studio.explainer_html import export_explainer_html
 
 
 @always_inline
@@ -605,42 +619,136 @@ def render_exploded_view(
     return (pixels^, callouts^, sil_min_x, sil_max_x)
 
 
-def export_exploded_view_html(assembly: ExplodedAssembly) -> String:
-    """Exports an offline interactive HTML5 exploded-view explainer supporting `?explode=&cut=&xray=`."""
-    var parts_js = String("[")
-    for i in range(len(assembly.parts)):
-        if i > 0:
-            parts_js += ","
-        ref p = assembly.parts[i]
-        parts_js += (
-            '{"name":"' + p.name + '","note":"' + p.note
-            + '","stage":' + String(p.stage)
-            + ',"shell":' + ("true" if p.is_shell else "false")
-            + ',"bx":' + String(Float64(p.base_offset.x))
-            + ',"by":' + String(Float64(p.base_offset.y))
-            + ',"ex":' + String(Float64(p.explode_offset.x))
-            + ',"ey":' + String(Float64(p.explode_offset.y)) + "}"
-        )
-    parts_js += "]"
-    return (
-        "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'/>"
-        + "<title>Flint Exploded View — " + assembly.name + "</title>"
-        + "<style>body{margin:0;background:#f4f2ee;color:#1d2028;font-family:system-ui,sans-serif;padding:24px}"
-        + ".ctl{display:flex;gap:18px;align-items:center;margin-bottom:16px}svg{background:#fff;border:1px solid #d8d4cc;border-radius:12px}</style></head><body>"
-        + "<h2>" + assembly.name + " — Staged Exploded View</h2>"
-        + "<div class='ctl'><label>Explode <input id='ex' type='range' min='0' max='1' step='0.01' value='0.8'/></label>"
-        + "<label>Section Cut <input id='cut' type='checkbox'/></label>"
-        + "<label>X-Ray Shells <input id='xray' type='checkbox'/></label></div>"
-        + "<svg id='cv' width='760' height='420'></svg><script>"
-        + "const P=" + parts_js + ";const q=new URLSearchParams(location.search);"
-        + "const ex=document.getElementById('ex'),cut=document.getElementById('cut'),xray=document.getElementById('xray');"
-        + "if(q.has('explode'))ex.value=q.get('explode');if(q.get('cut')==='1')cut.checked=true;if(q.get('xray')==='1')xray.checked=true;"
-        + "function stageF(t,s){const span=2/4,u=Math.max(0,Math.min(1,(t-s*0.5*span)/span));return u*u*(3-2*u);}"
-        + "function draw(){const t=+ex.value,isCut=cut.checked,isX=xray.checked;let h='';"
-        + "P.forEach((p,i)=>{const f=stageF(t,p.stage),x=380+(p.bx+p.ex*f)*110,y=210-(p.by+p.ey*f)*110;"
-        + "const op=(p.shell&&isX)?0.25:0.95;const w=(p.shell&&isCut)?42:84;"
-        + "h+=`<rect x='${x-w/2}' y='${y-22}' width='${w}' height='44' rx='6' fill='${p.shell?'#4a80ba':'#d67a3e'}' fill-opacity='${op}' stroke='#1d2028'/>`;"
-        + "const lx=i%2?590:24,ly=48+i*56;h+=`<line x1='${x}' y1='${y}' x2='${i%2?lx:lx+140}' y2='${ly+12}' stroke='#2a2e38'/>`;"
-        + "h+=`<rect x='${lx}' y='${ly}' width='146' height='24' rx='4' fill='#fff' stroke='#2a2e38'/><text x='${lx+8}' y='${ly+16}' font-size='11'>${p.name}</text>`;});"
-        + "document.getElementById('cv').innerHTML=h;}ex.oninput=cut.onchange=xray.onchange=draw;draw();</script></body></html>"
+def _slug_part_id(name: String, idx: Int) -> String:
+    var low = name.lower()
+    var out_bytes = List[UInt8]()
+    for b in low.as_bytes():
+        if (b >= 97 and b <= 122) or (b >= 48 and b <= 57):
+            out_bytes.append(b)
+        elif b == 32 or b == 45 or b == 95:
+            out_bytes.append(UInt8(95))
+    if len(out_bytes) == 0:
+        return "part_" + String(idx)
+    return String(unsafe_from_utf8=out_bytes) + "_" + String(idx)
+
+
+def exploded_assembly_to_deck(assembly: ExplodedAssembly) -> ExplainerDeck:
+    """Bridges any `ExplodedAssembly` into a unified `ExplainerDeck` with live 3D WebGL2 meshes,
+    staged `explode_offset` kinematics, section-plane support, and a `SimExpr` telemetry AST."""
+    var d = ExplainerDeck(
+        assembly.name,
+        assembly.name + " — Staged 3D Exploded View",
+        "Live WebGL2 3D Assembly · Staged Disassembly, Section Plane & X-Ray Shells",
+        EXPLAINER_ENGINE_CAD_3D,
+        assembly.name,
     )
+    d.explode_default = Float32(0.8)
+    d.section_plane_default = Float32(0.0)
+    d.verified_architecture = (
+        "Auto-bridged 3D ExplodedAssembly (" + String(len(assembly.parts))
+        + " parts, " + String(assembly.max_stage() + 1) + " disassembly stages)."
+    )
+
+    var max_st = assembly.max_stage()
+    var part_ids = List[String](capacity=len(assembly.parts))
+
+    for i in range(len(assembly.parts)):
+        ref p = assembly.parts[i]
+        var pid = _slug_part_id(p.name, i)
+        part_ids.append(pid)
+        var tok = String("clayLight") if p.is_shell else (String("clayMid") if p.stage <= 1 else String("graphite"))
+        var cp = CadPart(pid, p.name, tok, False)
+        var m = p.mesh.copy()
+        var nv = len(m.positions) // 3
+        for vi in range(nv):
+            m.positions[vi * 3 + 0] += p.base_offset.x
+            m.positions[vi * 3 + 1] += p.base_offset.y
+            m.positions[vi * 3 + 2] += p.base_offset.z
+        cp.edges = extract_hard_edges(m, Float32(28.0))
+        cp.mesh = m^
+        d.parts.append(cp^)
+
+        var low_n = p.name.lower()
+        var is_rot = (
+            low_n.find("rotor") >= 0
+            or low_n.find("shaft") >= 0
+            or low_n.find("gear") >= 0
+            or low_n.find("fan") >= 0
+        )
+        if is_rot:
+            d.kinematics.append(
+                PartKinematicBinding(
+                    pid,
+                    p.stage,
+                    p.explode_offset,
+                    p.is_shell,
+                    KIN_SPIN_X,
+                    p.base_offset,
+                    Vec3(1.0, 0.0, 0.0),
+                    SimExpr.param_scaled(0, Float32(0.005)),
+                    SimExpr.constant(Float32(1.0)),
+                )
+            )
+        else:
+            d.kinematics.append(
+                PartKinematicBinding(pid, p.stage, p.explode_offset, p.is_shell, KIN_NONE)
+            )
+
+    d.sliders.append(ExplainerSlider("drive_rpm", "Drive Speed", Float32(0.0), Float32(3600.0), Float32(1200.0), Float32(100.0), "RPM"))
+    d.sliders.append(ExplainerSlider("load_torque", "Load Torque", Float32(5.0), Float32(120.0), Float32(35.0), Float32(5.0), "Nm"))
+
+    var v_idle = ExplainerVariant("assembled_idle", "Idle Inspection", "Low-speed inspection regime")
+    v_idle.param_values.append(Float32(600.0)); v_idle.param_values.append(Float32(15.0))
+    d.variants.append(v_idle^)
+    var v_load = ExplainerVariant("rated_load", "Rated Load", "Full rated operating speed and load")
+    v_load.param_values.append(Float32(2800.0)); v_load.param_values.append(Float32(85.0))
+    d.variants.append(v_load^)
+
+    # Build SimExpr AST telemetry graph (single source -> Mojo & JS)
+    var g = SimModelGraph()
+    var e_rpm = SimExpr(); _ = e_rpm.clamp_v(e_rpm.param(0), e_rpm.const_f(0.0), e_rpm.const_f(3600.0))
+    var v_rpm = g.add_let("rpm", e_rpm^)
+    var e_tq = SimExpr(); _ = e_tq.clamp_v(e_tq.param(1), e_tq.const_f(5.0), e_tq.const_f(120.0))
+    var v_tq = g.add_let("tq", e_tq^)
+
+    var m_kw = SimExpr()
+    _ = m_kw.div(m_kw.mul(m_kw.ref_var(v_tq), m_kw.ref_var(v_rpm)), m_kw.const_f(9549.3))
+    g.add_metric("mech_kw", "Shaft Power", "kW", "orange", m_kw^)
+
+    var m_hz = SimExpr()
+    _ = m_hz.div(m_hz.ref_var(v_rpm), m_hz.const_f(60.0))
+    g.add_metric("rot_hz", "Rotor Freq", "Hz", "cobalt", m_hz^)
+
+    var m_parts = SimExpr(); _ = m_parts.const_f(Float32(len(assembly.parts)))
+    g.add_metric("part_count", "Assembly Parts", "pcs", "teal", m_parts^)
+
+    var m_stages = SimExpr(); _ = m_stages.const_f(Float32(max_st + 1))
+    g.add_metric("stage_count", "Explode Stages", "stg", "gold", m_stages^)
+    d.sim_graph = g^
+
+    # Generate stage-by-stage Dim & Illuminate tour steps
+    var s_all = ExplainerStep(
+        "1. Complete Assembly",
+        "Full 3D cutaway with staged disassembly & section plane.",
+        "Drag to orbit, adjust Explode to separate stages, or enable Section Cut & X-Ray Shells.",
+        Float32(34.0), Float32(22.0), Float32(1.0),
+    )
+    d.steps.append(s_all^)
+    for st in range(max_st + 1):
+        var step = ExplainerStep(
+            String(st + 2) + ". Stage " + String(st) + " Subassembly",
+            "Spotlight on disassembly stage " + String(st) + " hardware.",
+            "Dim & Illuminate isolates stage " + String(st) + " parts while keeping outer geometry translucent.",
+            Float32(28.0 + Float32(st) * 18.0), Float32(18.0), Float32(1.1),
+        )
+        for pi in range(len(assembly.parts)):
+            if assembly.parts[pi].stage == st:
+                step.focus_part_ids.append(part_ids[pi])
+        d.steps.append(step^)
+    return d^
+
+
+def export_exploded_view_html(assembly: ExplodedAssembly) -> String:
+    """Exports an offline interactive WebGL2 3D exploded-view explainer supporting `?explode=&cut=&xray=`."""
+    var deck = exploded_assembly_to_deck(assembly)
+    return export_explainer_html(deck)

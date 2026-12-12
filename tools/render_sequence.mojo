@@ -1,11 +1,15 @@
-"""Native image-sequence worker for the render-sequence CLI."""
+"""Native image-sequence & zero-ffmpeg H.264/AVC MP4 worker for the render-sequence CLI."""
+from std.collections import Dict, List
 from std.sys import argv
+from flint.assets.image import encode_png
 from flint.assets.json import JsonDocument, parse_json
 from flint.core.math import Vec3
-from flint.platform.os import read_bytes
+from flint.platform.os import read_bytes, write_bytes
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.sketch import Stage3D
 from flint.sketch.stage_camera import compute_world_matrix
+from flint.sketch.stage_capture import execute_capture_subframes_pixels
+from flint.studio.mp4_muxer import write_mp4_avc1_video
 from flint.studio.timeline_panel import TimelinePanelState
 
 
@@ -19,16 +23,17 @@ def vector(doc: JsonDocument, arr: Int) -> Vec3:
 
 def main() raises:
     var args = argv()
-    if len(args) != 2:
-        raise Error("Expected the resolved render job")
+    if len(args) < 2 or len(args) > 3:
+        raise Error("Expected the resolved render job (and optional output .mp4 path)")
     var job = parse_json(read_bytes(args[1]))
     var root = job.root
     var seq = TimelinePanelState()
     var data = read_bytes(job.text(job.object_get(root, "sequence")))
     if not seq.load_flseq_json(String(unsafe_from_utf8=data)):
         raise Error("Could not read Director sequence")
-    var stage = Stage3D("Director render", width=job.integer(job.object_get(root, "width")),
-        height=job.integer(job.object_get(root, "height")), headless=True,
+    var out_w = job.integer(job.object_get(root, "width"))
+    var out_h = job.integer(job.object_get(root, "height"))
+    var stage = Stage3D("Director render", width=out_w, height=out_h, headless=True,
         mood=job.text(job.object_get(root, "mood")))
     var model = stage.load_model(job.text(job.object_get(root, "scene")))
     if model < 0:
@@ -72,12 +77,19 @@ def main() raises:
     var exposure = job.object_get(root, "exposure")
     if exposure >= 0:
         stage.set_exposure(Float32(job.number(exposure)))
-    var folder = job.text(job.object_get(root, "frames"))
+    var folder_node = job.object_get(root, "frames")
+    var folder = job.text(folder_node) if folder_node >= 0 else String("")
+    var mp4_node = job.object_get(root, "mp4_out")
+    var mp4_out = args[2] if len(args) == 3 else (job.text(mp4_node) if mp4_node >= 0 else String(""))
+    var qp_node = job.object_get(root, "qp")
+    var qp = job.integer(qp_node) if qp_node >= 0 else 26
     var frames = job.object_get(root, "indices")
     var fps = job.integer(job.object_get(root, "fps"))
+    var captured_argb = List[List[UInt32]]()
+
     for i in range(job.array_size(frames)):
         var frame = job.integer(job.at(frames, i))
-        var t = Float32(frame)/Float32(fps)
+        var t = Float32(frame) / Float32(fps)
         var pose = seq.evaluate_at(t)
         if not pose.has_camera:
             raise Error("The sequence needs an active camera track")
@@ -97,5 +109,24 @@ def main() raises:
             print("FLINT_CONTACT", frame, a.x, a.y, a.z, b.x, b.y, b.z)
             continue
         stage.set_camera(pose.cam_eye, pose.cam_target, fov_deg=pose.cam_fov_deg)
-        if not stage._capture_at(folder + "/" + String(frame) + ".png", 1/Float32(fps), t):
-            raise Error("Capture failed at frame " + String(frame))
+        if mp4_out.byte_length() > 0:
+            if not stage.app.started:
+                stage.app.startup()
+            stage.time_sec = t
+            var cap = execute_capture_subframes_pixels(stage.app, Float32(1.0) / Float32(fps))
+            if not cap[0] or len(cap[1]) == 0:
+                raise Error("Capture failed at frame " + String(frame))
+            if folder.byte_length() > 0:
+                var png = encode_png(cap[1], cap[2], cap[3])
+                if len(png) == 0 or not write_bytes(folder + "/" + String(frame) + ".png", png):
+                    raise Error("PNG write failed at frame " + String(frame))
+            captured_argb.append(cap[1].copy())
+        else:
+            if not stage._capture_at(folder + "/" + String(frame) + ".png", 1 / Float32(fps), t):
+                raise Error("Capture failed at frame " + String(frame))
+
+    if mp4_out.byte_length() > 0 and len(captured_argb) > 0:
+        var res = write_mp4_avc1_video(mp4_out, captured_argb, out_w, out_h, fps, qp=qp)
+        if not res[0]:
+            raise Error("Pure-Mojo H.264/AVC MP4 write failed: " + mp4_out)
+        print("FLINT_MP4_OK", mp4_out, res[1], len(captured_argb))

@@ -93,6 +93,11 @@ WORLD_RUNTIME_EXPORTS = (
     "flint_world_get_body_pos",
     "flint_world_get_body_rot",
     "wasm_world_net_sync",
+    "flint_world_attach_pcg",
+    "flint_world_spawn_character",
+    "flint_world_step_character",
+    "flint_world_sample_terrain_height",
+    "flint_world_eval_sdf",
 )
 WORLD_NET_HOST_IMPORTS = (
     "flint_net_join_room",
@@ -306,14 +311,131 @@ def build_worker_manifest(
 
 
 def generate_worker_bootstrap_js(manifest: dict) -> str:
-    """Emits a zero-dependency Web Worker + SIMD128 capability probe bootstrap script."""
+    """Emits a zero-dependency Dedicated Web Worker + SharedArrayBuffer / double-buffered transform-slab host."""
     manifest_json = json.dumps(manifest, separators=(",", ":"))
+    worker_body = r"""
+const _mathEnv = (() => {
+  const m = Math;
+  const ops = {
+    sin: m.sin, cos: m.cos, tan: m.tan, asin: m.asin, acos: m.acos, atan: m.atan, atan2: m.atan2,
+    pow: m.pow, exp: m.exp, exp2: (x) => m.pow(2, x), expm1: m.expm1, log: m.log, log2: m.log2,
+    log10: m.log10, log1p: m.log1p, sqrt: m.sqrt, floor: m.floor, ceil: m.ceil, fabs: m.abs,
+    fmod: (a, b) => a % b, hypot: m.hypot, fmin: m.min, fmax: m.max,
+    copysign: (x, y) => (y < 0 || (y === 0 && 1 / y < 0) ? -m.abs(x) : m.abs(x)),
+    fma: (a, b, c) => a * b + c, trunc: m.trunc, round: m.round, rint: m.round,
+  };
+  const env = {
+    flint_net_join_room: () => 0, flint_net_poll: () => 0, flint_net_send: () => 0,
+    flint_net_recv: () => 0, flint_net_peer_id: () => 1, flint_net_state: () => 0,
+  };
+  for (const [k, fn] of Object.entries(ops)) { env[k] = fn; env[k + "f"] = fn; }
+  return env;
+})();
+
+let worldEx = null, worldPtr = 0;
+let pcgEx = null, pcgPtr = 0;
+let sharedCtrl = null, sharedSlabs = null;
+let slabMaxFloats = 256 * 12;
+
+self.onmessage = async (ev) => {
+  const msg = ev.data || {};
+  try {
+    if (msg.type === "init") {
+      if (msg.sharedBuffer) {
+        sharedCtrl = new Int32Array(msg.sharedBuffer, 0, 8);
+        slabMaxFloats = msg.slabFloats || (256 * 12);
+        sharedSlabs = [
+          new Float32Array(msg.sharedBuffer, 32, slabMaxFloats),
+          new Float32Array(msg.sharedBuffer, 32 + slabMaxFloats * 4, slabMaxFloats),
+        ];
+      }
+      if (msg.worldBytes) {
+        const { instance } = await WebAssembly.instantiate(msg.worldBytes, { env: _mathEnv });
+        worldEx = instance.exports;
+        const sz = worldEx.flint_world_size();
+        const hb = Number(worldEx.__heap_base?.value ?? 65536);
+        worldPtr = (Math.max(65536, hb) + 63) & ~63;
+        const need = worldPtr + sz + 4096;
+        if (need > worldEx.memory.buffer.byteLength) {
+          worldEx.memory.grow(Math.ceil((need - worldEx.memory.buffer.byteLength) / 65536));
+        }
+        worldEx.flint_world_init(worldPtr, msg.gravityY ?? -9.81);
+      }
+      if (msg.pcgBytes) {
+        const { instance } = await WebAssembly.instantiate(msg.pcgBytes, { env: _mathEnv });
+        pcgEx = instance.exports;
+        const sz = pcgEx.flint_pcg_world_size();
+        const hb = Number(pcgEx.__heap_base?.value ?? 65536);
+        pcgPtr = (Math.max(65536, hb) + 63) & ~63;
+        const need = pcgPtr + sz + 4096;
+        if (need > pcgEx.memory.buffer.byteLength) {
+          pcgEx.memory.grow(Math.ceil((need - pcgEx.memory.buffer.byteLength) / 65536));
+        }
+        pcgEx.flint_pcg_init(pcgPtr, (msg.seed ?? 1337) >>> 0);
+      }
+      self.postMessage({ type: "ready", id: msg.id, hasWorld: Boolean(worldEx), hasPcg: Boolean(pcgEx), shared: Boolean(sharedCtrl) });
+      return;
+    }
+    if (msg.type === "step" && worldEx) {
+      if (msg.input && typeof worldEx.flint_world_set_input === "function") {
+        const inp = msg.input;
+        worldEx.flint_world_set_input(
+          worldPtr, inp.lx || 0, inp.ly || 0, inp.rx || 0, inp.ry || 0, inp.buttons | 0,
+          inp.gx || 0, inp.gy || 0, inp.gz || 0, inp.gw ?? 1
+        );
+      }
+      const count = worldEx.flint_world_step(worldPtr, msg.dt ?? (1 / 60));
+      const ptr = worldEx.flint_world_sync_transforms_ptr(worldPtr) >>> 0;
+      const nFloats = Math.min(slabMaxFloats, Math.max(0, count) * 12);
+      const src = new Float32Array(worldEx.memory.buffer, ptr, nFloats);
+      const hashRaw = typeof worldEx.flint_world_state_hash === "function" ? worldEx.flint_world_state_hash(worldPtr) : 0;
+      const hash = typeof hashRaw === "bigint" ? hashRaw.toString(16) : String(hashRaw >>> 0);
+      if (sharedCtrl && sharedSlabs) {
+        const nextIdx = (Atomics.load(sharedCtrl, 0) ^ 1) & 1;
+        sharedSlabs[nextIdx].set(src);
+        Atomics.store(sharedCtrl, 1, count);
+        Atomics.add(sharedCtrl, 2, 1);
+        Atomics.store(sharedCtrl, 0, nextIdx);
+        Atomics.notify(sharedCtrl, 0);
+        self.postMessage({ type: "stepped", id: msg.id, count, activeBuf: nextIdx, hash, shared: true });
+      } else {
+        const copy = new Float32Array(src);
+        self.postMessage({ type: "stepped", id: msg.id, count, slab: copy.buffer, hash, shared: false }, [copy.buffer]);
+      }
+      return;
+    }
+    if (msg.type === "cookPcg" && pcgEx) {
+      if (msg.params && typeof msg.params === "object") {
+        for (const [pid, val] of Object.entries(msg.params)) {
+          pcgEx.flint_pcg_set_param(pcgPtr, Number(pid) | 0, Number(val));
+        }
+      }
+      const triCount = pcgEx.flint_pcg_cook(pcgPtr);
+      const vCount = pcgEx.flint_pcg_vertex_count(pcgPtr);
+      const iCount = pcgEx.flint_pcg_index_count(pcgPtr);
+      const instCount = pcgEx.flint_pcg_instance_count(pcgPtr);
+      const verts = new Float32Array(pcgEx.memory.buffer, pcgEx.flint_pcg_vertex_ptr(pcgPtr) >>> 0, vCount * 12).slice();
+      const idxs = new Uint32Array(pcgEx.memory.buffer, pcgEx.flint_pcg_index_ptr(pcgPtr) >>> 0, iCount).slice();
+      const insts = new Float32Array(pcgEx.memory.buffer, pcgEx.flint_pcg_instance_ptr(pcgPtr) >>> 0, instCount * 12).slice();
+      self.postMessage(
+        { type: "pcgCooked", id: msg.id, triCount, vertexCount: vCount, indexCount: iCount, instanceCount: instCount, vertices: verts.buffer, indices: idxs.buffer, instances: insts.buffer },
+        [verts.buffer, idxs.buffer, insts.buffer]
+      );
+      return;
+    }
+    self.postMessage({ type: "error", id: msg.id, error: "Unsupported message or uninitialized module: " + msg.type });
+  } catch (err) {
+    self.postMessage({ type: "error", id: msg.id, error: String(err && err.message ? err.message : err) });
+  }
+};
+"""
+    worker_source_json = json.dumps(worker_body)
     return (
-        "// Flint Engine v6 Unified WASM Worker & SIMD128 Bootstrap\n"
+        "// Flint Engine v6 Dedicated WASM Worker + SharedArrayBuffer / Transferable Slab Bootstrap\n"
         f"const FLINT_WASM_MANIFEST = {manifest_json};\n"
+        f"const FLINT_WASM_WORKER_SOURCE = {worker_source_json};\n"
         "function flintDetectWasmSimd128() {\n"
         "  try {\n"
-        "    // Minimal valid wasm32 v128.const probe module (47 bytes)\n"
         "    const probe = new Uint8Array([\n"
         "      0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11\n"
         "    ]);\n"
@@ -323,16 +445,110 @@ def generate_worker_bootstrap_js(manifest: dict) -> str:
         "function createFlintUnifiedWasmWorker(options = {}) {\n"
         "  const simdSupported = flintDetectWasmSimd128();\n"
         "  const useWorker = Boolean(FLINT_WASM_MANIFEST.worker && typeof Worker !== 'undefined' && options.worker !== false);\n"
+        "  const sharedMemorySupported = Boolean(typeof SharedArrayBuffer !== 'undefined' && (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated));\n"
+        "  const slabFloats = Math.max(12, (options.maxEntities || 256) * 12);\n"
+        "  let worker = null;\n"
+        "  let workerUrl = null;\n"
+        "  let sharedBuffer = null;\n"
+        "  let sharedCtrl = null;\n"
+        "  let sharedSlabs = null;\n"
+        "  let latestSlab = new Float32Array(0);\n"
+        "  let latestCount = 0;\n"
+        "  let nextReqId = 1;\n"
+        "  const pending = new Map();\n"
+        "\n"
+        "  function _send(msg, transfers = []) {\n"
+        "    if (!worker) return Promise.reject(new Error('Flint WASM Worker not started'));\n"
+        "    const id = nextReqId++;\n"
+        "    msg.id = id;\n"
+        "    return new Promise((resolve, reject) => {\n"
+        "      pending.set(id, { resolve, reject });\n"
+        "      worker.postMessage(msg, transfers);\n"
+        "    });\n"
+        "  }\n"
+        "\n"
+        "  async function start(initOpts = {}) {\n"
+        "    if (!useWorker) return { workerStarted: false, shared: false };\n"
+        "    if (worker) return { workerStarted: true, shared: Boolean(sharedBuffer) };\n"
+        "    const blob = new Blob([FLINT_WASM_WORKER_SOURCE], { type: 'application/javascript' });\n"
+        "    workerUrl = URL.createObjectURL(blob);\n"
+        "    worker = new Worker(workerUrl);\n"
+        "    worker.onmessage = (ev) => {\n"
+        "      const d = ev.data || {};\n"
+        "      if (d.type === 'stepped') {\n"
+        "        latestCount = d.count || 0;\n"
+        "        if (d.shared && sharedSlabs) {\n"
+        "          latestSlab = sharedSlabs[d.activeBuf & 1].subarray(0, latestCount * 12);\n"
+        "        } else if (d.slab) {\n"
+        "          latestSlab = new Float32Array(d.slab);\n"
+        "        }\n"
+        "      }\n"
+        "      const p = pending.get(d.id);\n"
+        "      if (p) {\n"
+        "        pending.delete(d.id);\n"
+        "        if (d.type === 'error') p.reject(new Error(d.error || 'Worker error'));\n"
+        "        else p.resolve(d);\n"
+        "      }\n"
+        "    };\n"
+        "    if (sharedMemorySupported && options.sharedMemory !== false) {\n"
+        "      sharedBuffer = new SharedArrayBuffer(32 + slabFloats * 4 * 2);\n"
+        "      sharedCtrl = new Int32Array(sharedBuffer, 0, 8);\n"
+        "      sharedSlabs = [\n"
+        "        new Float32Array(sharedBuffer, 32, slabFloats),\n"
+        "        new Float32Array(sharedBuffer, 32 + slabFloats * 4, slabFloats),\n"
+        "      ];\n"
+        "    }\n"
+        "    return _send({\n"
+        "      type: 'init',\n"
+        "      sharedBuffer,\n"
+        "      slabFloats,\n"
+        "      worldBytes: initOpts.worldBytes || null,\n"
+        "      pcgBytes: initOpts.pcgBytes || null,\n"
+        "      gravityY: initOpts.gravityY ?? -9.81,\n"
+        "      seed: initOpts.seed ?? 1337,\n"
+        "    });\n"
+        "  }\n"
+        "\n"
+        "  function step(dt = 1 / 60, input = null) {\n"
+        "    return _send({ type: 'step', dt, input });\n"
+        "  }\n"
+        "\n"
+        "  function cookPcg(params = {}) {\n"
+        "    return _send({ type: 'cookPcg', params });\n"
+        "  }\n"
+        "\n"
+        "  function readLatestSlab() {\n"
+        "    if (sharedCtrl && sharedSlabs) {\n"
+        "      const idx = Atomics.load(sharedCtrl, 0) & 1;\n"
+        "      const cnt = Atomics.load(sharedCtrl, 1);\n"
+        "      return { count: cnt, tick: Atomics.load(sharedCtrl, 2), slab: sharedSlabs[idx].subarray(0, cnt * 12) };\n"
+        "    }\n"
+        "    return { count: latestCount, tick: 0, slab: latestSlab };\n"
+        "  }\n"
+        "\n"
+        "  function terminate() {\n"
+        "    if (worker) { worker.terminate(); worker = null; }\n"
+        "    if (workerUrl) { URL.revokeObjectURL(workerUrl); workerUrl = null; }\n"
+        "    pending.clear();\n"
+        "  }\n"
+        "\n"
         "  return {\n"
         "    manifest: FLINT_WASM_MANIFEST,\n"
         "    simd128Supported: simdSupported,\n"
         "    simd128Requested: Boolean(FLINT_WASM_MANIFEST.simd128),\n"
         "    workerEnabled: useWorker,\n"
+        "    sharedMemorySupported,\n"
         "    modules: Object.keys(FLINT_WASM_MANIFEST.modules || {}),\n"
+        "    start,\n"
+        "    step,\n"
+        "    cookPcg,\n"
+        "    readLatestSlab,\n"
+        "    terminate,\n"
         "  };\n"
         "}\n"
         "if (typeof globalThis !== 'undefined') {\n"
         "  globalThis.FLINT_WASM_MANIFEST = FLINT_WASM_MANIFEST;\n"
+        "  globalThis.FLINT_WASM_WORKER_SOURCE = FLINT_WASM_WORKER_SOURCE;\n"
         "  globalThis.flintDetectWasmSimd128 = flintDetectWasmSimd128;\n"
         "  globalThis.createFlintUnifiedWasmWorker = createFlintUnifiedWasmWorker;\n"
         "}\n"
@@ -831,9 +1047,14 @@ if __name__ == "__main__":
         help="Enable WebAssembly SIMD128 (+simd128) target feature during LLVM lowering.",
     )
     parser.add_argument(
+        "--atomics",
+        action="store_true",
+        help="Enable WebAssembly shared-memory atomics (+atomics) for SharedArrayBuffer Web Workers.",
+    )
+    parser.add_argument(
         "--worker",
         action="store_true",
-        help="Emit sidecar unified Web Worker bootstrap manifest (<dest>.manifest.json + <dest>.worker.js).",
+        help="Emit sidecar Dedicated Web Worker + SharedArrayBuffer bootstrap (<dest>.manifest.json + <dest>.worker.js).",
     )
     parser.add_argument("mojo")
     parser.add_argument("source", type=Path)
@@ -853,6 +1074,7 @@ if __name__ == "__main__":
                 {args.mode: args.destination.name},
                 simd128=args.simd128,
                 worker=True,
+                atomics=args.atomics,
             )
             args.destination.with_suffix(".manifest.json").write_text(
                 json.dumps(manifest, indent=2) + "\n", encoding="utf-8"

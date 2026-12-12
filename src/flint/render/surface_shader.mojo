@@ -9,6 +9,7 @@ Compiles pure-Mojo `ShaderDsl` surface shaders directly into:
   3. Direct **WGSL** (`compile_wgsl`) and **GLSL ES 3.00** (`compile_glsl_es300`) with
      zero C++ `shaderc`/`naga`/`Slang` dependencies.
 """
+from std.collections import Dict
 from std.utils import StaticTuple
 from flint.render.spirv import MODEL_GL_COMPUTE
 from flint.render.aaa_bsdf import (
@@ -24,8 +25,10 @@ from flint.render.aaa_visbuffer_shade import (
 )
 from flint.render.material_graph import SurfaceMaterialOutputs
 from flint.render.shader_dsl import (
+    AAA_GLOBALS_AUDIO_TELEMETRY_WORD,
     BINDLESS_MAX_SLOTS,
     BINDLESS_TEX_NONE_U16,
+    IR_OP_PARAM_F32,
     IR_TYPE_F32,
     SHADER_PARAM_MAX_FLOATS,
     BindlessTex2D,
@@ -41,12 +44,19 @@ from flint.render.shader_dsl import (
     ShaderParamBlock,
     clamp_f,
     dot,
+    lower_ir_body_into_spirv,
     max_f,
     select_vec3,
     select_vec4,
     sqrt_f,
+    validate_ir,
 )
-from flint.render.shader_transpile import emit_surface_glsl_es300, emit_surface_wgsl
+from flint.render.shader_transpile import (
+    emit_surface_glsl_es300,
+    emit_surface_wgsl,
+    emit_surface_wpo_glsl_es300,
+    emit_surface_wpo_wgsl,
+)
 
 comptime SURFACE_SHADING_PBR_STANDARD: Int = 0
 comptime SURFACE_SHADING_PBR_MULTILOBE: Int = 1
@@ -273,6 +283,11 @@ struct SurfaceShader(Copyable, Movable):
         enable_ray_query: Bool = False,
         use_tile_list: Bool = True,
     ) -> List[UInt32]:
+        """Compiles this `SurfaceShader` through the unified `ShaderIrGraph` v2 optimizer & validator
+        (const-fold, CSE, DCE, SSA/binding validation) into a VisBuffer SPIR-V 1.5 compute module."""
+        var ir = self.compile_ir(optimize=True)
+        var vrep = validate_ir(ir)
+
         var dsl = ShaderDsl(
             MODEL_GL_COMPUTE,
             group_width=8,
@@ -291,75 +306,201 @@ struct SurfaceShader(Copyable, Movable):
         var shader_slot_id = dsl.raw_module()[].push_word(9)
         dsl.configure_spirv_param_source(pre.b_globals, shader_slot_id, self.params)
 
-        var param_ids = StaticTuple[UInt32, SHADER_PARAM_MAX_FLOATS](0)
-        for p_i in range(SHADER_PARAM_MAX_FLOATS):
-            var p_val = dsl._emit_param_slot_f32(p_i, self.params.values[p_i], "param_" + String(p_i))
-            param_ids[p_i] = p_val.id
+        var mat_out: SurfaceMaterialOutputs
+        if ir.is_portable and vrep.valid:
+            # Unified IR-first path: bind only live inputs & live params from the optimized IR!
+            var live_in = Dict[String, Bool]()
+            for i in range(len(ir.inputs)):
+                live_in[ir.inputs[i].name] = True
 
-        ref mod = dsl.raw_module()[]
-        var mb = mod.imul(pre.mat_id, mod.uint(UInt32(AAA_MATERIAL_WORDS)))
-        var color = GpuVec3(
-            dsl.mod_addr,
-            mod.load_float(pre.b_materials, mb),
-            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(1))),
-            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(2))),
-        )
-        # Preserve legacy `values` float3 from sheen_color words [16..18] for backward compatibility.
-        var values = GpuVec3(
-            dsl.mod_addr,
-            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(16))),
-            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(17))),
-            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(18))),
-        )
+            var param_map = Dict[Int, UInt32]()
+            for i in range(len(ir.insts)):
+                if ir.insts[i].op == IR_OP_PARAM_F32:
+                    var slot = Int(ir.insts[i].const_u32)
+                    if not param_map.get(slot):
+                        var pv = dsl._emit_param_slot_f32(slot, self.params.values[slot], "param_" + String(slot))
+                        param_map[slot] = pv.id
 
-        # Full 16-bit bindless texture slot decode (`0..4095`, `0xFFFF = unbound`), lifting the 8-bit cap!
-        var tex_ids = emit_decode_material_tex_ids(mod, pre.b_materials, mb)
-        var max_tex_u = mod.uint(UInt32(AAA_MAT_MAX_TEX_ID))
-        var has_alb = mod.ult(tex_ids[0], max_tex_u)
-        var has_nrm = mod.ult(tex_ids[1], max_tex_u)
-        var has_orm = mod.ult(tex_ids[2], max_tex_u)
-        var has_det = mod.ult(tex_ids[3], max_tex_u)
-        var safe_alb = mod.select_u(has_alb, tex_ids[0], mod.uint(0))
+            ref mod = dsl.raw_module()[]
+            var input_map = Dict[String, UInt32]()
+            input_map["world_pos.x"] = pre.wx
+            input_map["world_pos.y"] = pre.wy
+            input_map["world_pos.z"] = pre.wz
+            input_map["local_pos.x"] = pre.cur_loc_x
+            input_map["local_pos.y"] = pre.cur_loc_y
+            input_map["local_pos.z"] = pre.cur_loc_z
+            input_map["normal.x"] = pre.wn_geom[0]
+            input_map["normal.y"] = pre.wn_geom[1]
+            input_map["normal.z"] = pre.wn_geom[2]
+            input_map["uv.x"] = pre.uv_u
+            input_map["uv.y"] = pre.uv_v
+            input_map["ddx_uv.x"] = pre.ddx_u
+            input_map["ddx_uv.y"] = pre.ddx_v
+            input_map["ddy_uv.x"] = pre.ddy_u
+            input_map["ddy_uv.y"] = pre.ddy_v
+            input_map["view_dir.x"] = pre.vx
+            input_map["view_dir.y"] = pre.vy
+            input_map["view_dir.z"] = pre.vz
+            input_map["time"] = pre.time_sec
+            input_map["vertex_ao"] = pre.vtx_ao
+            input_map["instance_id"] = pre.inst_id
+            input_map["material_id"] = pre.mat_id
 
-        var cam_pos = GpuVec3(
-            dsl.mod_addr,
-            mod.load_float(pre.b_globals, mod.uint(32)),
-            mod.load_float(pre.b_globals, mod.uint(33)),
-            mod.load_float(pre.b_globals, mod.uint(34)),
-        )
+            var need_mat = (
+                live_in.get("color.x") or live_in.get("color.y") or live_in.get("color.z")
+                or live_in.get("values.x") or live_in.get("values.y") or live_in.get("values.z")
+                or live_in.get("has_texture") or live_in.get("has_normal_tex")
+                or live_in.get("has_orm_tex") or live_in.get("has_detail_tex")
+                or live_in.get("albedo_tex") or live_in.get("normal_tex")
+                or live_in.get("orm_tex") or live_in.get("detail_tex")
+            )
+            if need_mat:
+                var mb = mod.imul(pre.mat_id, mod.uint(UInt32(AAA_MATERIAL_WORDS)))
+                if live_in.get("color.x") or live_in.get("color.y") or live_in.get("color.z"):
+                    input_map["color.x"] = mod.load_float(pre.b_materials, mb)
+                    input_map["color.y"] = mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(1)))
+                    input_map["color.z"] = mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(2)))
+                if live_in.get("values.x") or live_in.get("values.y") or live_in.get("values.z"):
+                    input_map["values.x"] = mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(16)))
+                    input_map["values.y"] = mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(17)))
+                    input_map["values.z"] = mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(18)))
+                if (
+                    live_in.get("has_texture") or live_in.get("has_normal_tex")
+                    or live_in.get("has_orm_tex") or live_in.get("has_detail_tex")
+                    or live_in.get("albedo_tex") or live_in.get("normal_tex")
+                    or live_in.get("orm_tex") or live_in.get("detail_tex")
+                ):
+                    var tex_ids = emit_decode_material_tex_ids(mod, pre.b_materials, mb)
+                    var max_tex_u = mod.uint(UInt32(AAA_MAT_MAX_TEX_ID))
+                    input_map["has_texture"] = mod.ult(tex_ids[0], max_tex_u)
+                    input_map["has_normal_tex"] = mod.ult(tex_ids[1], max_tex_u)
+                    input_map["has_orm_tex"] = mod.ult(tex_ids[2], max_tex_u)
+                    input_map["has_detail_tex"] = mod.ult(tex_ids[3], max_tex_u)
+                    input_map["albedo_tex"] = tex_ids[0]
+                    input_map["normal_tex"] = tex_ids[1]
+                    input_map["orm_tex"] = tex_ids[2]
+                    input_map["detail_tex"] = tex_ids[3]
 
-        var inp = SurfaceShaderInputs(
-            world_pos=GpuVec3(dsl.mod_addr, pre.wx, pre.wy, pre.wz),
-            local_pos=GpuVec3(dsl.mod_addr, pre.cur_loc_x, pre.cur_loc_y, pre.cur_loc_z),
-            normal=GpuVec3(dsl.mod_addr, pre.wn_geom[0], pre.wn_geom[1], pre.wn_geom[2]),
-            uv=GpuVec2(dsl.mod_addr, pre.uv_u, pre.uv_v),
-            view_dir=GpuVec3(dsl.mod_addr, pre.vx, pre.vy, pre.vz),
-            time=GpuF32(dsl.mod_addr, pre.time_sec),
-            color=color,
-            values=values,
-            has_texture=GpuBool(dsl.mod_addr, has_alb),
-            _texture=BindlessTex2D(dsl.mod_addr, pre.bindless_arr[0], pre.bindless_arr[1]),
-            _slot=GpuU32(dsl.mod_addr, safe_alb),
-            ddx_uv=GpuVec2(dsl.mod_addr, pre.ddx_u, pre.ddx_v),
-            ddy_uv=GpuVec2(dsl.mod_addr, pre.ddy_u, pre.ddy_v),
-            albedo_tex=GpuU32(dsl.mod_addr, tex_ids[0]),
-            normal_tex=GpuU32(dsl.mod_addr, tex_ids[1]),
-            orm_tex=GpuU32(dsl.mod_addr, tex_ids[2]),
-            detail_tex=GpuU32(dsl.mod_addr, tex_ids[3]),
-            has_normal_tex=GpuBool(dsl.mod_addr, has_nrm),
-            has_orm_tex=GpuBool(dsl.mod_addr, has_orm),
-            has_detail_tex=GpuBool(dsl.mod_addr, has_det),
-            vertex_ao=GpuF32(dsl.mod_addr, pre.vtx_ao),
-            instance_id=GpuU32(dsl.mod_addr, pre.inst_id),
-            material_id=GpuU32(dsl.mod_addr, pre.mat_id),
-            camera_pos=cam_pos,
-            _param_ids=param_ids,
-        )
-        var mat_out = (
-            self._mat_eval_fn(dsl, inp)
-            if self._uses_mat_outputs
-            else self._eval_fn(dsl, inp).to_material_outputs(dsl)
-        )
+            if live_in.get("camera_pos.x") or live_in.get("camera_pos.y") or live_in.get("camera_pos.z"):
+                input_map["camera_pos.x"] = mod.load_float(pre.b_globals, mod.uint(32))
+                input_map["camera_pos.y"] = mod.load_float(pre.b_globals, mod.uint(33))
+                input_map["camera_pos.z"] = mod.load_float(pre.b_globals, mod.uint(34))
+
+            for ai in range(16):
+                var aname = "u_audio_" + String(ai)
+                if live_in.get(aname):
+                    input_map[aname] = mod.load_float(
+                        pre.b_globals, mod.uint(UInt32(AAA_GLOBALS_AUDIO_TELEMETRY_WORD + ai))
+                    )
+
+            var empty_bufs = Dict[Int, UInt32]()
+            var empty_lds_p = Dict[Int, UInt32]()
+            var empty_lds_v = Dict[Int, UInt32]()
+            var out_map = lower_ir_body_into_spirv(
+                ir,
+                mod,
+                input_map,
+                param_map,
+                empty_bufs,
+                empty_lds_p,
+                empty_lds_v,
+                pre.bindless_arr[0],
+                pre.bindless_arr[1],
+            )
+            var bc_x = out_map.get("base_color.x").or_else(mod.float(0.8))
+            var bc_y = out_map.get("base_color.y").or_else(mod.float(0.8))
+            var bc_z = out_map.get("base_color.z").or_else(mod.float(0.8))
+            var nt_x = out_map.get("normal_ts.x").or_else(mod.float(0.0))
+            var nt_y = out_map.get("normal_ts.y").or_else(mod.float(0.0))
+            var nt_z = out_map.get("normal_ts.z").or_else(mod.float(1.0))
+            var rgh_id = out_map.get("roughness").or_else(mod.float(0.5))
+            var met_id = out_map.get("metallic").or_else(mod.float(0.0))
+            var em_x = out_map.get("emissive.x").or_else(mod.float(0.0))
+            var em_y = out_map.get("emissive.y").or_else(mod.float(0.0))
+            var em_z = out_map.get("emissive.z").or_else(mod.float(0.0))
+            var op_id = out_map.get("opacity").or_else(mod.float(1.0))
+            var cc_id = out_map.get("clearcoat").or_else(mod.float(0.0))
+            var ccr_id = out_map.get("clearcoat_roughness").or_else(mod.float(0.1))
+            var wpo_x_id = out_map.get("world_pos_offset.x").or_else(mod.float(0.0))
+            var wpo_y_id = out_map.get("world_pos_offset.y").or_else(mod.float(0.0))
+            var wpo_z_id = out_map.get("world_pos_offset.z").or_else(mod.float(0.0))
+            mat_out = SurfaceMaterialOutputs(
+                GpuVec3(dsl.mod_addr, bc_x, bc_y, bc_z),
+                GpuVec3(dsl.mod_addr, nt_x, nt_y, nt_z),
+                GpuF32(dsl.mod_addr, rgh_id),
+                GpuF32(dsl.mod_addr, met_id),
+                GpuVec3(dsl.mod_addr, em_x, em_y, em_z),
+                GpuF32(dsl.mod_addr, op_id),
+                GpuF32(dsl.mod_addr, cc_id),
+                GpuF32(dsl.mod_addr, ccr_id),
+                GpuVec3(dsl.mod_addr, wpo_x_id, wpo_y_id, wpo_z_id),
+            )
+        else:
+            # Non-portable fallback (e.g., direct hardware ray-query inside custom SurfaceShader)
+            var param_ids = StaticTuple[UInt32, SHADER_PARAM_MAX_FLOATS](0)
+            for p_i in range(SHADER_PARAM_MAX_FLOATS):
+                var p_val = dsl._emit_param_slot_f32(p_i, self.params.values[p_i], "param_" + String(p_i))
+                param_ids[p_i] = p_val.id
+
+            ref mod = dsl.raw_module()[]
+            var mb = mod.imul(pre.mat_id, mod.uint(UInt32(AAA_MATERIAL_WORDS)))
+            var color = GpuVec3(
+                dsl.mod_addr,
+                mod.load_float(pre.b_materials, mb),
+                mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(1))),
+                mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(2))),
+            )
+            var values = GpuVec3(
+                dsl.mod_addr,
+                mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(16))),
+                mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(17))),
+                mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(18))),
+            )
+            var tex_ids = emit_decode_material_tex_ids(mod, pre.b_materials, mb)
+            var max_tex_u = mod.uint(UInt32(AAA_MAT_MAX_TEX_ID))
+            var has_alb = mod.ult(tex_ids[0], max_tex_u)
+            var has_nrm = mod.ult(tex_ids[1], max_tex_u)
+            var has_orm = mod.ult(tex_ids[2], max_tex_u)
+            var has_det = mod.ult(tex_ids[3], max_tex_u)
+            var safe_alb = mod.select_u(has_alb, tex_ids[0], mod.uint(0))
+            var cam_pos = GpuVec3(
+                dsl.mod_addr,
+                mod.load_float(pre.b_globals, mod.uint(32)),
+                mod.load_float(pre.b_globals, mod.uint(33)),
+                mod.load_float(pre.b_globals, mod.uint(34)),
+            )
+            var inp = SurfaceShaderInputs(
+                world_pos=GpuVec3(dsl.mod_addr, pre.wx, pre.wy, pre.wz),
+                local_pos=GpuVec3(dsl.mod_addr, pre.cur_loc_x, pre.cur_loc_y, pre.cur_loc_z),
+                normal=GpuVec3(dsl.mod_addr, pre.wn_geom[0], pre.wn_geom[1], pre.wn_geom[2]),
+                uv=GpuVec2(dsl.mod_addr, pre.uv_u, pre.uv_v),
+                view_dir=GpuVec3(dsl.mod_addr, pre.vx, pre.vy, pre.vz),
+                time=GpuF32(dsl.mod_addr, pre.time_sec),
+                color=color,
+                values=values,
+                has_texture=GpuBool(dsl.mod_addr, has_alb),
+                _texture=BindlessTex2D(dsl.mod_addr, pre.bindless_arr[0], pre.bindless_arr[1]),
+                _slot=GpuU32(dsl.mod_addr, safe_alb),
+                ddx_uv=GpuVec2(dsl.mod_addr, pre.ddx_u, pre.ddx_v),
+                ddy_uv=GpuVec2(dsl.mod_addr, pre.ddy_u, pre.ddy_v),
+                albedo_tex=GpuU32(dsl.mod_addr, tex_ids[0]),
+                normal_tex=GpuU32(dsl.mod_addr, tex_ids[1]),
+                orm_tex=GpuU32(dsl.mod_addr, tex_ids[2]),
+                detail_tex=GpuU32(dsl.mod_addr, tex_ids[3]),
+                has_normal_tex=GpuBool(dsl.mod_addr, has_nrm),
+                has_orm_tex=GpuBool(dsl.mod_addr, has_orm),
+                has_detail_tex=GpuBool(dsl.mod_addr, has_det),
+                vertex_ao=GpuF32(dsl.mod_addr, pre.vtx_ao),
+                instance_id=GpuU32(dsl.mod_addr, pre.inst_id),
+                material_id=GpuU32(dsl.mod_addr, pre.mat_id),
+                camera_pos=cam_pos,
+                _param_ids=param_ids,
+            )
+            mat_out = (
+                self._mat_eval_fn(dsl, inp)
+                if self._uses_mat_outputs
+                else self._eval_fn(dsl, inp).to_material_outputs(dsl)
+            )
 
         var bc_r = clamp_f(mat_out.base_color.x(), Float32(0.0), Float32(1.0))
         var bc_g = clamp_f(mat_out.base_color.y(), Float32(0.0), Float32(1.0))
@@ -612,6 +753,22 @@ struct SurfaceShader(Copyable, Movable):
         """Compiles this `SurfaceShader` directly to GLSL ES 3.00 with zero external C++ compilers."""
         var ir = self.compile_ir()
         return emit_surface_glsl_es300(
+            ir,
+            include_version_header=include_version_header,
+            emit_struct_defs=emit_struct_defs,
+        )
+
+    def compile_wpo_wgsl(self) -> String:
+        """Compiles a dead-output-sliced vertex WPO WGSL helper from this `SurfaceShader`."""
+        var ir = self.compile_ir()
+        return emit_surface_wpo_wgsl(ir)
+
+    def compile_wpo_glsl_es300(
+        self, include_version_header: Bool = True, emit_struct_defs: Bool = True
+    ) -> String:
+        """Compiles a dead-output-sliced vertex WPO GLSL ES 3.00 helper from this `SurfaceShader`."""
+        var ir = self.compile_ir()
+        return emit_surface_wpo_glsl_es300(
             ir,
             include_version_header=include_version_header,
             emit_struct_defs=emit_struct_defs,

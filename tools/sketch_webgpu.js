@@ -133,6 +133,156 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+// Live HDR draw shaders consuming `sketch_webgpu_compute.js` GPU buffers (`foliageVisBuf`, `particleBuf`, `skinOutBuf`).
+const FLINT_WEBGPU_FOLIAGE_DRAW_WGSL = /* wgsl */ `
+struct FlintComputeFrame {
+  view_proj: mat4x4<f32>,
+  sun_view_proj: mat4x4<f32>,
+  cam_pos_time: vec4<f32>,
+  sun_dir_int: vec4<f32>,
+  sun_col_exp: vec4<f32>,
+};
+struct FoliageVisibleInstance {
+  pos_sway_x: vec4<f32>,
+  scale_sway_z: vec4<f32>,
+  yaw_bend_kind: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> frame: FlintComputeFrame;
+@group(0) @binding(1) var<storage, read> visible_instances: array<FoliageVisibleInstance>;
+
+struct FoliageVsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) color: vec3<f32>,
+  @location(1) fade: f32,
+};
+
+@vertex
+fn vs_foliage(
+  @location(0) local_pos: vec3<f32>,
+  @builtin(instance_index) inst_idx: u32,
+) -> FoliageVsOut {
+  let inst = visible_instances[inst_idx];
+  let cy = cos(inst.yaw_bend_kind.x);
+  let sy = sin(inst.yaw_bend_kind.x);
+  let h = clamp(local_pos.y, 0.0, 1.0);
+  let bend = h * h;
+  let scaled = local_pos * inst.scale_sway_z.xyz;
+  let rx = scaled.x * cy - scaled.z * sy;
+  let rz = scaled.x * sy + scaled.z * cy;
+  let world = inst.pos_sway_x.xyz + vec3<f32>(
+    rx + inst.pos_sway_x.w * bend,
+    scaled.y * (1.0 - inst.yaw_bend_kind.y * 0.45 * bend),
+    rz + inst.scale_sway_z.w * bend,
+  );
+  var out: FoliageVsOut;
+  out.pos = frame.view_proj * vec4<f32>(world, 1.0);
+  let base_col = mix(vec3<f32>(0.11, 0.24, 0.08), vec3<f32>(0.32, 0.56, 0.16), h);
+  let n_dot_l = clamp(0.45 + 0.55 * max(frame.sun_dir_int.y, 0.1), 0.2, 1.0);
+  out.color = base_col * frame.sun_col_exp.rgb * n_dot_l;
+  out.fade = inst.yaw_bend_kind.w;
+  return out;
+}
+
+@fragment
+fn fs_foliage(v: FoliageVsOut) -> @location(0) vec4<f32> {
+  if (v.fade <= 0.01) { discard; }
+  return vec4<f32>(v.color, v.fade);
+}
+`;
+
+const FLINT_WEBGPU_PARTICLES_DRAW_WGSL = /* wgsl */ `
+struct FlintComputeFrame {
+  view_proj: mat4x4<f32>,
+  sun_view_proj: mat4x4<f32>,
+  cam_pos_time: vec4<f32>,
+  sun_dir_int: vec4<f32>,
+  sun_col_exp: vec4<f32>,
+};
+struct GpuParticle64k {
+  pos_life: vec4<f32>,
+  vel_size: vec4<f32>,
+  color_seed: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> frame: FlintComputeFrame;
+@group(0) @binding(1) var<storage, read> particles: array<GpuParticle64k>;
+
+struct ParticleVsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) quad_uv: vec2<f32>,
+  @location(1) color_alpha: vec4<f32>,
+};
+
+@vertex
+fn vs_particles(
+  @builtin(vertex_index) vid: u32,
+  @builtin(instance_index) inst_idx: u32,
+) -> ParticleVsOut {
+  let p = particles[inst_idx];
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+  );
+  let c = corners[vid % 6u];
+  let sz = max(0.02, p.vel_size.w);
+  let to_cam = normalize(frame.cam_pos_time.xyz - p.pos_life.xyz + vec3<f32>(0.0, 0.0001, 0.0));
+  let right = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), to_cam));
+  let up = cross(to_cam, right);
+  let world = p.pos_life.xyz + (right * c.x + up * c.y) * sz;
+  var out: ParticleVsOut;
+  out.pos = frame.view_proj * vec4<f32>(world, 1.0);
+  out.quad_uv = c;
+  let alpha = clamp(p.pos_life.w * 0.5, 0.0, 1.0);
+  out.color_alpha = vec4<f32>(max(p.color_seed.rgb, vec3<f32>(0.25, 0.35, 0.55)), alpha);
+  return out;
+}
+
+@fragment
+fn fs_particles(v: ParticleVsOut) -> @location(0) vec4<f32> {
+  let r2 = dot(v.quad_uv, v.quad_uv);
+  if (r2 > 1.0 || v.color_alpha.a <= 0.005) { discard; }
+  let glow = (1.0 - r2) * (1.0 - r2);
+  return vec4<f32>(v.color_alpha.rgb * glow * 1.6, v.color_alpha.a * glow);
+}
+`;
+
+const FLINT_WEBGPU_SKINNED_DRAW_WGSL = /* wgsl */ `
+struct FlintComputeFrame {
+  view_proj: mat4x4<f32>,
+  sun_view_proj: mat4x4<f32>,
+  cam_pos_time: vec4<f32>,
+  sun_dir_int: vec4<f32>,
+  sun_col_exp: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> frame: FlintComputeFrame;
+
+struct SkinnedVsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) normal: vec3<f32>,
+  @location(1) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_skinned(
+  @location(0) pos_u: vec4<f32>,
+  @location(1) normal_v: vec4<f32>,
+) -> SkinnedVsOut {
+  var out: SkinnedVsOut;
+  out.pos = frame.view_proj * vec4<f32>(pos_u.xyz, 1.0);
+  out.normal = normalize(normal_v.xyz);
+  out.uv = vec2<f32>(pos_u.w, normal_v.w);
+  return out;
+}
+
+@fragment
+fn fs_skinned(v: SkinnedVsOut) -> @location(0) vec4<f32> {
+  let n = normalize(v.normal);
+  let l = normalize(frame.sun_dir_int.xyz);
+  let ndl = max(dot(n, l), 0.0);
+  let lit = vec3<f32>(0.72, 0.74, 0.78) * (0.25 + 0.75 * ndl) * frame.sun_col_exp.rgb;
+  return vec4<f32>(lit, 1.0);
+}
+`;
+
 const FLINT_WEBGPU_BLOOM_WGSL = /* wgsl */ `
 struct BloomParams {
   threshold_knee: vec4<f32>, // (threshold, knee, intensity, pass_mode: 0=bright+down, 1=down, 2=upsample+add)
@@ -1397,6 +1547,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     drawCalls: 0,
     transparentDraws: 0,
     computeDispatches: 0,
+    computeDraws: 0,
     mipmappedTextures: 0,
     triangles: 0,
     framesRendered: 0,
@@ -1668,6 +1819,15 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   let skyPipeline = null;
   let waterPipeline = null;
   let splatPipeline = null;
+  let foliageDrawPipeline = null;
+  let particlesDrawPipeline = null;
+  let skinnedDrawPipeline = null;
+  let foliageBladeVbo = null;
+  let foliageBladeIbo = null;
+  let computeDrawBgEngine = null;
+  let foliageDrawBg = null;
+  let particlesDrawBg = null;
+  let skinnedDrawBg = null;
   let clusterBindGroup = null;
   try {
     const postMod = device.createShaderModule({ code: FLINT_WEBGPU_POST_WGSL });
@@ -1761,6 +1921,72 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less" },
       primitive: { topology: "triangle-list", cullMode: "none" },
     });
+    // Live render pipelines consuming `sketch_webgpu_compute.js` output buffers
+    try {
+      const foliageDrawMod = device.createShaderModule({ code: FLINT_WEBGPU_FOLIAGE_DRAW_WGSL });
+      foliageDrawPipeline = await device.createRenderPipelineAsync({
+        layout: "auto",
+        vertex: {
+          module: foliageDrawMod,
+          entryPoint: "vs_foliage",
+          buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }],
+        },
+        fragment: { module: foliageDrawMod, entryPoint: "fs_foliage", targets: [{ format: "rgba16float" }] },
+        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+        primitive: { topology: "triangle-list", cullMode: "none" },
+      });
+      const bladeVerts = new Float32Array([
+        -0.06, 0.0, 0.0,   0.06, 0.0, 0.0,
+        -0.04, 0.4, 0.02,  0.04, 0.4, 0.02,
+        -0.02, 0.78, 0.05, 0.02, 0.78, 0.05,
+         0.0,  1.0,  0.08,
+      ]);
+      const bladeIdx = new Uint32Array([0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4, 4, 5, 6]);
+      foliageBladeVbo = device.createBuffer({ size: bladeVerts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+      device.queue.writeBuffer(foliageBladeVbo, 0, bladeVerts);
+      foliageBladeIbo = device.createBuffer({ size: bladeIdx.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+      device.queue.writeBuffer(foliageBladeIbo, 0, bladeIdx);
+
+      const partDrawMod = device.createShaderModule({ code: FLINT_WEBGPU_PARTICLES_DRAW_WGSL });
+      particlesDrawPipeline = await device.createRenderPipelineAsync({
+        layout: "auto",
+        vertex: { module: partDrawMod, entryPoint: "vs_particles" },
+        fragment: {
+          module: partDrawMod,
+          entryPoint: "fs_particles",
+          targets: [{
+            format: "rgba16float",
+            blend: {
+              color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
+              alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+            },
+          }],
+        },
+        depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less-equal" },
+        primitive: { topology: "triangle-list", cullMode: "none" },
+      });
+
+      const skinDrawMod = device.createShaderModule({ code: FLINT_WEBGPU_SKINNED_DRAW_WGSL });
+      skinnedDrawPipeline = await device.createRenderPipelineAsync({
+        layout: "auto",
+        vertex: {
+          module: skinDrawMod,
+          entryPoint: "vs_skinned",
+          buffers: [{
+            arrayStride: 32,
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: "float32x4" },
+              { shaderLocation: 1, offset: 16, format: "float32x4" },
+            ],
+          }],
+        },
+        fragment: { module: skinDrawMod, entryPoint: "fs_skinned", targets: [{ format: "rgba16float" }] },
+        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+        primitive: { topology: "triangle-list", cullMode: "back" },
+      });
+    } catch (_) {
+      // Optional compute draw pipelines stay disabled on minimal mock devices
+    }
     if (typeof device.createBindGroup === "function" && typeof clusterPipeline.getBindGroupLayout === "function") {
       clusterBindGroup = device.createBindGroup({
         layout: clusterPipeline.getBindGroupLayout(0),
@@ -2724,9 +2950,12 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     const encoder = device.createCommandEncoder();
 
     // Pass -1: Wired WebGPU Compute Engine workloads (`sketch_webgpu_compute.js`: foliage / 64K particles / skinning)
+    let dispatchedFoliage = null;
+    let dispatchedParticles = null;
+    let dispatchedSkinning = null;
     if (computeEngine) {
       if (computeWorkload.foliage && typeof computeEngine.dispatchFoliage === "function") {
-        computeEngine.dispatchFoliage(encoder, {
+        dispatchedFoliage = computeEngine.dispatchFoliage(encoder, {
           time,
           camX: cx,
           camY: cy,
@@ -2736,15 +2965,43 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         stats.computeDispatches += 1;
       }
       if (computeWorkload.particles && typeof computeEngine.dispatchParticles64K === "function") {
-        computeEngine.dispatchParticles64K(encoder, {
+        dispatchedParticles = computeEngine.dispatchParticles64K(encoder, {
           time,
           ...computeWorkload.particles,
         });
         stats.computeDispatches += 1;
       }
       if (computeWorkload.skinning && typeof computeEngine.dispatchSkinning === "function") {
-        computeEngine.dispatchSkinning(encoder, computeWorkload.skinning);
+        dispatchedSkinning = computeEngine.dispatchSkinning(encoder, computeWorkload.skinning);
         stats.computeDispatches += 1;
+      }
+      if (computeDrawBgEngine !== computeEngine && typeof computeEngine.getGpuBuffers === "function" && typeof device.createBindGroup === "function") {
+        const cBufs = computeEngine.getGpuBuffers();
+        computeDrawBgEngine = computeEngine;
+        foliageDrawBg = (foliageDrawPipeline && cBufs.foliageVisBuf && typeof foliageDrawPipeline.getBindGroupLayout === "function")
+          ? device.createBindGroup({
+            layout: foliageDrawPipeline.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: frameBuffer } },
+              { binding: 1, resource: { buffer: cBufs.foliageVisBuf } },
+            ],
+          })
+          : null;
+        particlesDrawBg = (particlesDrawPipeline && cBufs.particleBuf && typeof particlesDrawPipeline.getBindGroupLayout === "function")
+          ? device.createBindGroup({
+            layout: particlesDrawPipeline.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: frameBuffer } },
+              { binding: 1, resource: { buffer: cBufs.particleBuf } },
+            ],
+          })
+          : null;
+        skinnedDrawBg = (skinnedDrawPipeline && typeof skinnedDrawPipeline.getBindGroupLayout === "function")
+          ? device.createBindGroup({
+            layout: skinnedDrawPipeline.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: frameBuffer } }],
+          })
+          : null;
       }
     }
 
@@ -2987,6 +3244,48 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         const wFallbackRes = encodeSurfaceDrawList(mainPass, waterDraws, frameBindGroup, true);
         drawCalls += wFallbackRes.calls;
         triangles += wFallbackRes.tris;
+      }
+      // Live Compute-Output Draws inside HDR main pass (`foliageIndirectBuf`, `skinOutBuf`, `particleBuf`)
+      if (computeEngine && typeof computeEngine.getGpuBuffers === "function") {
+        const cBufs = computeEngine.getGpuBuffers();
+        if (dispatchedFoliage && foliageDrawPipeline && foliageDrawBg && foliageBladeVbo && foliageBladeIbo && cBufs.foliageIndirectBuf) {
+          mainPass.setPipeline(foliageDrawPipeline);
+          mainPass.setBindGroup(0, foliageDrawBg);
+          mainPass.setVertexBuffer(0, foliageBladeVbo);
+          mainPass.setIndexBuffer(foliageBladeIbo, "uint32");
+          if (typeof mainPass.drawIndexedIndirect === "function") {
+            mainPass.drawIndexedIndirect(cBufs.foliageIndirectBuf, 0);
+          } else {
+            mainPass.drawIndexed(15, dispatchedFoliage.instanceCount || 1, 0, 0, 0);
+          }
+          drawCalls++;
+          stats.computeDraws += 1;
+        }
+        if (dispatchedSkinning && skinnedDrawPipeline && skinnedDrawBg && cBufs.skinOutBuf && dispatchedSkinning.vertexCount > 0) {
+          mainPass.setPipeline(skinnedDrawPipeline);
+          mainPass.setBindGroup(0, skinnedDrawBg);
+          mainPass.setVertexBuffer(0, cBufs.skinOutBuf);
+          const skinIdxBuf = computeWorkload.skinning?.indexBuffer || null;
+          const skinIdxCount = computeWorkload.skinning?.indexCount || 0;
+          if (skinIdxBuf && skinIdxCount > 0) {
+            mainPass.setIndexBuffer(skinIdxBuf, "uint32");
+            mainPass.drawIndexed(skinIdxCount, 1, 0, 0, 0);
+            triangles += Math.floor(skinIdxCount / 3);
+          } else {
+            mainPass.draw(dispatchedSkinning.vertexCount, 1, 0, 0);
+            triangles += Math.floor(dispatchedSkinning.vertexCount / 3);
+          }
+          drawCalls++;
+          stats.computeDraws += 1;
+        }
+        if (dispatchedParticles && particlesDrawPipeline && particlesDrawBg && cBufs.particleBuf && dispatchedParticles.count > 0) {
+          mainPass.setPipeline(particlesDrawPipeline);
+          mainPass.setBindGroup(0, particlesDrawBg);
+          mainPass.draw(6, dispatchedParticles.count, 0, 0);
+          drawCalls++;
+          triangles += dispatchedParticles.count * 2;
+          stats.computeDraws += 1;
+        }
       }
       mainPass.end();
     }
@@ -3297,6 +3596,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       alphaSortedTransparency: true,
       agxOetfParity: true,
       computeEngineAvailable: typeof globalThis !== "undefined" && typeof globalThis.createFlintWebGPUComputeEngine === "function",
+      computeDrawsWired: Boolean(foliageDrawPipeline || particlesDrawPipeline || skinnedDrawPipeline),
       lut3D: true,
       stylizedPost: Boolean(postPipeline),
     },
@@ -3372,6 +3672,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       shadowTexture?.destroy?.();
       computeEngine?.dispose?.();
       computeEngine = null;
+      foliageBladeVbo?.destroy?.();
+      foliageBladeIbo?.destroy?.();
       for (const bt of bloomTextures) bt?.destroy?.();
       for (const m of gpuMeshes.values()) {
         m.vertexBuffer?.destroy?.();

@@ -22,6 +22,7 @@ from std.ffi import external_call
 from std.math import abs, cos, isfinite, max, min, sin, sqrt
 from std.sys import size_of
 from std.memory import bitcast
+from flint.wasm.pcg_runtime import WasmPcgWorld
 
 comptime WASM_MAX_ENTITIES: Int = 256
 comptime WASM_MAX_VEHICLES: Int = 16
@@ -284,6 +285,14 @@ struct WasmWorldRuntime(Movable):
     var half_y: Array[Float32, WASM_MAX_ENTITIES]
     var half_z: Array[Float32, WASM_MAX_ENTITIES]
 
+    # SoA Capsule Character Controller (`WASM_COMP_CHARACTER`)
+    var char_move_speed: Array[Float32, WASM_MAX_ENTITIES]
+    var char_jump_vel: Array[Float32, WASM_MAX_ENTITIES]
+    var char_yaw: Array[Float32, WASM_MAX_ENTITIES]
+
+    # Attached freestanding `WasmPcgWorld` linear-memory pointer (0 = flat `ground_y`)
+    var pcg_ptr: Int
+
     # Vehicles & Joints
     var vehicles: Array[WasmVehicle, WASM_MAX_VEHICLES]
     var joints: Array[WasmJoint, WASM_MAX_JOINTS]
@@ -344,6 +353,10 @@ struct WasmWorldRuntime(Movable):
         self.half_x = Array[Float32, WASM_MAX_ENTITIES](fill=0.5)
         self.half_y = Array[Float32, WASM_MAX_ENTITIES](fill=0.5)
         self.half_z = Array[Float32, WASM_MAX_ENTITIES](fill=0.5)
+        self.char_move_speed = Array[Float32, WASM_MAX_ENTITIES](fill=6.5)
+        self.char_jump_vel = Array[Float32, WASM_MAX_ENTITIES](fill=7.2)
+        self.char_yaw = Array[Float32, WASM_MAX_ENTITIES](fill=0.0)
+        self.pcg_ptr = 0
 
         self.vehicles = Array[WasmVehicle, WASM_MAX_VEHICLES](fill=WasmVehicle())
         self.joints = Array[WasmJoint, WASM_MAX_JOINTS](fill=WasmJoint())
@@ -380,6 +393,10 @@ struct WasmWorldRuntime(Movable):
             self.grounded[i] = UInt8(0)
             self.shape_kind[i] = WASM_SHAPE_NONE
             self.half_x[i] = 0.5; self.half_y[i] = 0.5; self.half_z[i] = 0.5
+            self.char_move_speed[i] = 6.5
+            self.char_jump_vel[i] = 7.2
+            self.char_yaw[i] = 0.0
+        self.pcg_ptr = 0
         for v in range(WASM_MAX_VEHICLES):
             self.vehicles[v] = WasmVehicle()
         for j in range(WASM_MAX_JOINTS):
@@ -726,8 +743,11 @@ struct WasmWorldRuntime(Movable):
                 var lz = -half_wb if (w_idx < 2) else half_wb
                 var ly = -self.half_y[slot] * Float32(0.5)
                 var r_w = _quat_rotate(qx, qy, qz, qw, lx, ly, lz)
+                var anchor_x = self.pos_x[slot] + r_w[0]
                 var anchor_y = py + r_w[1]
-                var dist_to_ground = anchor_y - self.ground_y
+                var anchor_z = self.pos_z[slot] + r_w[2]
+                var ground_h = self.sample_terrain_height(anchor_x, anchor_z)
+                var dist_to_ground = anchor_y - ground_h
                 if dist_to_ground < rest:
                     self.vehicles[v].wheel_grounded[w_idx] = UInt8(1)
                     var comp = max(Float32(0.0), rest - dist_to_ground)
@@ -799,17 +819,126 @@ struct WasmWorldRuntime(Movable):
             self.apply_impulse_at_offset(sa, nx * f, ny * f, nz * f, 0.0, 0.0, 0.0)
             self.apply_impulse_at_offset(sb, -nx * f, -ny * f, -nz * f, 0.0, 0.0, 0.0)
 
+    def attach_pcg(mut self, pcg_addr: Int):
+        """Attaches a cooked `WasmPcgWorld` in linear memory for terrain heightfield & SDF rock/arch collision."""
+        self.pcg_ptr = pcg_addr
+
+    @always_inline
+    def sample_terrain_height(self, wx: Float32, wz: Float32) -> Float32:
+        """Queries attached `WasmPcgWorld.sample_height(wx, wz)` or falls back to flat `self.ground_y`."""
+        if self.pcg_ptr != 0:
+            return Pointer[WasmPcgWorld, MutAnyOrigin](unsafe_from_address=self.pcg_ptr)[unsafe_offset=0].sample_height(wx, wz)
+        return self.ground_y
+
+    @always_inline
+    def eval_sdf(self, wx: Float32, wy: Float32, wz: Float32) -> Float32:
+        """Queries attached `WasmPcgWorld.eval_sdf(wx, wy, wz)` or flat ground plane SDF."""
+        if self.pcg_ptr != 0:
+            return Pointer[WasmPcgWorld, MutAnyOrigin](unsafe_from_address=self.pcg_ptr)[unsafe_offset=0].eval_sdf(wx, wy, wz)
+        return wy - self.ground_y
+
+    @always_inline
+    def eval_sdf_normal(self, wx: Float32, wy: Float32, wz: Float32) -> Tuple[Float32, Float32, Float32]:
+        if self.pcg_ptr != 0:
+            return Pointer[WasmPcgWorld, MutAnyOrigin](unsafe_from_address=self.pcg_ptr)[unsafe_offset=0].eval_sdf_normal(wx, wy, wz)
+        return (Float32(0.0), Float32(1.0), Float32(0.0))
+
+    def spawn_character(
+        mut self,
+        draw_id: Int32,
+        px: Float32, py: Float32, pz: Float32,
+        radius: Float32 = 0.4,
+        half_height: Float32 = 0.9,
+        move_speed: Float32 = 6.5,
+        jump_vel: Float32 = 7.2,
+    ) -> Int32:
+        """Spawns a capsule character controller entity (`WASM_COMP_CHARACTER`) grounded over terrain & SDF props."""
+        var r = _wf_clamp(radius, 0.15, 2.0, 0.4)
+        var hh = _wf_clamp(half_height, 0.25, 4.0, 0.9)
+        var handle = self.spawn_body(draw_id, WASM_SHAPE_CAPSULE, px, py, pz, r, hh, r, Float32(75.0))
+        var slot = self.resolve_handle(handle)
+        if slot < 0:
+            return Int32(0)
+        self.comp_mask[slot] |= WASM_COMP_CHARACTER
+        # Lock upright capsule inertia so characters do not topple sideways
+        self.inv_ix[slot] = 0.0
+        self.inv_iy[slot] = 0.0
+        self.inv_iz[slot] = 0.0
+        self.restitution[slot] = 0.0
+        self.char_move_speed[slot] = _wf_clamp(move_speed, 0.5, 40.0, 6.5)
+        self.char_jump_vel[slot] = _wf_clamp(jump_vel, 0.0, 30.0, 7.2)
+        self.char_yaw[slot] = 0.0
+        return handle
+
+    def step_character(mut self, handle: Int32, dt_in: Float32) -> Bool:
+        """Steps a capsule character controller from `WasmInputState` with terrain + `WasmPcgWorld` SDF sliding."""
+        var slot = self.resolve_handle(handle)
+        if slot < 0 or (self.comp_mask[slot] & WASM_COMP_CHARACTER) == 0:
+            return False
+        var dt = _wf_clamp(dt_in, Float32(1.0 / 240.0), Float32(1.0 / 15.0), WASM_FIXED_DT)
+        self.sleeping[slot] = UInt8(0)
+        self.sleep_timer[slot] = 0.0
+
+        # Yaw steering from right stick + desired horizontal locomotion from left stick / virtual stick
+        var look_x = _wf_clamp(self.input.pad_rx + self.input.vstick_rx, -1.0, 1.0, 0.0)
+        self.char_yaw[slot] += look_x * Float32(2.4) * dt
+        var yaw = self.char_yaw[slot]
+        var cy = cos(yaw)
+        var sy = sin(yaw)
+        var mx = self.input.move_x()
+        var my = self.input.move_y()
+        var spd = self.char_move_speed[slot]
+        # Forward = (-sin(yaw), 0, -cos(yaw)), Right = (cos(yaw), 0, -sin(yaw))
+        var wish_vx = (mx * cy - my * sy) * spd
+        var wish_vz = (-mx * sy - my * cy) * spd
+        var blend = min(Float32(1.0), dt * (Float32(14.0) if self.grounded[slot] != 0 else Float32(4.0)))
+        self.vel_x[slot] += (wish_vx - self.vel_x[slot]) * blend
+        self.vel_z[slot] += (wish_vz - self.vel_z[slot]) * blend
+
+        # Jump button (bit 0) when grounded
+        if self.grounded[slot] != 0 and (self.input.buttons & UInt32(1)) != 0:
+            self.vel_y[slot] = self.char_jump_vel[slot]
+            self.grounded[slot] = UInt8(0)
+
+        # Keep upright yaw orientation quaternion
+        var half_yaw = yaw * Float32(0.5)
+        self.rot_x[slot] = 0.0
+        self.rot_y[slot] = sin(half_yaw)
+        self.rot_z[slot] = 0.0
+        self.rot_w[slot] = cos(half_yaw)
+        self.ang_x[slot] = 0.0; self.ang_y[slot] = 0.0; self.ang_z[slot] = 0.0
+
+        # Resolve SDF rock/arch wall push-out & tangent velocity slide
+        if self.pcg_ptr != 0:
+            var rad = max(Float32(0.15), self.half_x[slot])
+            var d = self.eval_sdf(self.pos_x[slot], self.pos_y[slot], self.pos_z[slot])
+            if d < rad:
+                var n = self.eval_sdf_normal(self.pos_x[slot], self.pos_y[slot], self.pos_z[slot])
+                var pen = rad - d
+                self.pos_x[slot] += n[0] * pen
+                self.pos_y[slot] += n[1] * pen
+                self.pos_z[slot] += n[2] * pen
+                var vn = self.vel_x[slot] * n[0] + self.vel_y[slot] * n[1] + self.vel_z[slot] * n[2]
+                if vn < Float32(0.0):
+                    self.vel_x[slot] -= n[0] * vn
+                    self.vel_y[slot] -= n[1] * vn
+                    self.vel_z[slot] -= n[2] * vn
+                if n[1] > Float32(0.55):
+                    self.grounded[slot] = UInt8(1)
+        return True
+
     def _solve_ground_and_pairs(mut self, dt: Float32):
         _ = dt
         self.contact_count = 0
-        # 1. Ground plane contacts with 6-DOF angular friction response
+        # 1. Terrain heightfield + PCG SDF rock/arch contacts with 6-DOF angular friction response
         for i in range(WASM_MAX_ENTITIES):
             if self.alive[i] == 0 or self.inv_mass[i] <= Float32(0.0):
                 continue
             var ext_y = self._support_y_extent(i)
+            var ground_h = self.sample_terrain_height(self.pos_x[i], self.pos_z[i])
             var bottom_y = self.pos_y[i] - ext_y
-            if bottom_y < self.ground_y:
-                var pen = self.ground_y - bottom_y
+            if bottom_y < ground_h:
+                var pen = ground_h - bottom_y
                 self.pos_y[i] += pen * Float32(0.85)
                 self.grounded[i] = UInt8(1)
                 self.contact_count += 1
@@ -819,7 +948,7 @@ struct WasmWorldRuntime(Movable):
                     var e = self.restitution[i] if abs(vy) > Float32(0.6) else Float32(0.0)
                     var jn = -(Float32(1.0) + e) * vy / self.inv_mass[i]
                     self.apply_impulse_at_offset(i, 0.0, jn, 0.0, 0.0, ry, 0.0)
-                    # Tangential Coulomb friction at ground contact
+                    # Tangential Coulomb friction at terrain contact
                     var vt_x = self.vel_x[i] - self.ang_z[i] * ry
                     var vt_z = self.vel_z[i] + self.ang_x[i] * ry
                     var vt_mag = sqrt(vt_x * vt_x + vt_z * vt_z)
@@ -829,6 +958,25 @@ struct WasmWorldRuntime(Movable):
                         var tx = -vt_x / vt_mag
                         var tz = -vt_z / vt_mag
                         self.apply_impulse_at_offset(i, tx * jt, 0.0, tz * jt, 0.0, ry, 0.0)
+
+            # Analytic SDF rock/arch narrowphase when a `WasmPcgWorld` is attached
+            if self.pcg_ptr != 0:
+                var rad = self._effective_radius(i)
+                var sdf_d = self.eval_sdf(self.pos_x[i], self.pos_y[i], self.pos_z[i])
+                if sdf_d < rad:
+                    var n = self.eval_sdf_normal(self.pos_x[i], self.pos_y[i], self.pos_z[i])
+                    var pen = rad - sdf_d
+                    self.pos_x[i] += n[0] * pen * Float32(0.85)
+                    self.pos_y[i] += n[1] * pen * Float32(0.85)
+                    self.pos_z[i] += n[2] * pen * Float32(0.85)
+                    self.contact_count += 1
+                    if n[1] > Float32(0.5):
+                        self.grounded[i] = UInt8(1)
+                    var vn = self.vel_x[i] * n[0] + self.vel_y[i] * n[1] + self.vel_z[i] * n[2]
+                    if vn < Float32(0.0):
+                        var e = self.restitution[i] if abs(vn) > Float32(0.6) else Float32(0.0)
+                        var jn = -(Float32(1.0) + e) * vn / self.inv_mass[i]
+                        self.apply_impulse_at_offset(i, n[0] * jn, n[1] * jn, n[2] * jn, -n[0] * rad, -n[1] * rad, -n[2] * rad)
 
         # 2. Pairwise sphere/box/capsule narrowphase + impulse resolution
         for i in range(WASM_MAX_ENTITIES):
@@ -940,6 +1088,11 @@ struct WasmWorldRuntime(Movable):
         var dt = _wf_clamp(dt_in, Float32(1.0 / 240.0), Float32(1.0 / 15.0), WASM_FIXED_DT)
         var lin_damp = max(Float32(0.0), Float32(1.0) - self.linear_damping * dt)
         var ang_damp = max(Float32(0.0), Float32(1.0) - self.angular_damping * dt)
+
+        # 0. Capsule character controller locomotion & jump (uses previous step's grounded contact)
+        for i in range(WASM_MAX_ENTITIES):
+            if self.alive[i] != 0 and (self.comp_mask[i] & WASM_COMP_CHARACTER) != 0:
+                _ = self.step_character(self._encode_handle(i), dt)
 
         # 1. Gravity + damping
         for i in range(WASM_MAX_ENTITIES):
@@ -1430,3 +1583,50 @@ def flint_world_net_sync(world_ptr: Int) abi("C") -> Int32:
         return Int32(-1)
     ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
     return wasm_world_net_sync(w)
+
+
+@export("flint_world_attach_pcg")
+def flint_world_attach_pcg(world_ptr: Int, pcg_ptr: Int) abi("C") -> Int32:
+    if world_ptr == 0:
+        return Int32(-1)
+    ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    w.attach_pcg(pcg_ptr)
+    return Int32(0)
+
+
+@export("flint_world_spawn_character")
+def flint_world_spawn_character(
+    world_ptr: Int,
+    draw_id: Int32,
+    px: Float32, py: Float32, pz: Float32,
+    radius: Float32, half_height: Float32,
+    move_speed: Float32, jump_vel: Float32,
+) abi("C") -> Int32:
+    if world_ptr == 0:
+        return Int32(0)
+    ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return w.spawn_character(draw_id, px, py, pz, radius, half_height, move_speed, jump_vel)
+
+
+@export("flint_world_step_character")
+def flint_world_step_character(world_ptr: Int, handle: Int32, dt: Float32) abi("C") -> Int32:
+    if world_ptr == 0:
+        return Int32(-1)
+    ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return Int32(1) if w.step_character(handle, dt) else Int32(0)
+
+
+@export("flint_world_sample_terrain_height")
+def flint_world_sample_terrain_height(world_ptr: Int, wx: Float32, wz: Float32) abi("C") -> Float32:
+    if world_ptr == 0:
+        return Float32(0.0)
+    ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return w.sample_terrain_height(wx, wz)
+
+
+@export("flint_world_eval_sdf")
+def flint_world_eval_sdf(world_ptr: Int, wx: Float32, wy: Float32, wz: Float32) abi("C") -> Float32:
+    if world_ptr == 0:
+        return Float32(0.0)
+    ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return w.eval_sdf(wx, wy, wz)

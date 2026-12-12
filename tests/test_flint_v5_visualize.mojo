@@ -26,17 +26,26 @@ from flint.procedural.cad_kit import (
     cad_spur_gear,
     cad_token_rgb,
 )
+from flint.platform.os import remove_file
+from flint.studio.exploded_view import (
+    build_electric_motor_assembly,
+    exploded_assembly_to_deck,
+    export_exploded_view_html,
+)
 from flint.studio.explainer import (
     EXPLAINER_ENGINE_CAD_3D,
     EXPLAINER_ENGINE_TACTILE_2D,
+    SimExpr,
     evaluate_explainer_sim,
     explainer_preset_by_name,
     explainer_preset_names,
+    resolve_deck_sim_graph,
     resolve_dim_and_illuminate,
     route_explainer_topic,
 )
 from flint.studio.explainer_html import export_explainer_html
 from flint.studio.explainer_qa import run_explainer_qa
+from flint.studio.interaction_export import export_assembly_explainer, export_explainer_bundle
 
 
 def test_cad_kit_primitives_color_lock_and_hard_edges() raises:
@@ -142,6 +151,58 @@ def test_offline_html5_export_engine_a_and_c() raises:
     assert_true(html_c.find("Flint Engine v5 Parallel ECS") >= 0)
 
 
+def test_sim_expr_ast_live_kinematics_and_3d_exploded_view() raises:
+    # 1. Verify SimExpr AST dual Mojo evaluation and JS compilation
+    var e = SimExpr()
+    var p0 = e.param(0)
+    var c2 = e.const_f(Float32(2.5))
+    var prod = e.mul(p0, c2)
+    var c1 = e.const_f(Float32(10.0))
+    _ = e.add(prod, c1)
+    var params = List[Float32]()
+    params.append(Float32(4.0))
+    var empty_vars = List[Float32]()
+    var val = e.eval(params, empty_vars)
+    assert_true(val > Float32(19.99) and val < Float32(20.01))
+    var js = e.compile_js(List[String]())
+    assert_true(js.find("p[0]") >= 0 and js.find("2.5") >= 0 and js.find("10") >= 0)
+
+    # 2. Verify all 3 decks use SimModelGraph (zero hand-coded JS if(DECK.id===...) branches)
+    var tf = explainer_preset_by_name("turbofan")
+    var sg = resolve_deck_sim_graph(tf)
+    assert_true(not sg.is_empty())
+    assert_true(len(tf.kinematics) >= 3)
+    var html_tf = export_explainer_html(tf)
+    assert_true(html_tf.find("uPartModel") >= 0)
+    assert_true(html_tf.find("uExplodeOffset") >= 0)
+    assert_true(html_tf.find("uExplodeFactor") >= 0)
+    assert_true(html_tf.find("uSectionPlane") >= 0)
+    assert_true(html_tf.find("uSectionEnabled") >= 0)
+    assert_true(html_tf.find("KIN_EVAL") >= 0)
+    assert_true(html_tf.find("DECK.id==='turbofan'") < 0, "simModel must be compiled from SimExpr AST, not duplicated JS branches")
+
+    # 3. Verify exploded_assembly_to_deck + export_exploded_view_html emit live WebGL2 3D (no 2D <svg> rects)
+    var motor = build_electric_motor_assembly()
+    var deck = exploded_assembly_to_deck(motor)
+    assert_equal(len(deck.parts), len(motor.parts))
+    assert_true(len(deck.kinematics) >= 1)
+    var html_exp = export_exploded_view_html(motor)
+    assert_true(html_exp.find("#version 300 es") >= 0)
+    assert_true(html_exp.find("uExplodeOffset") >= 0)
+    assert_true(html_exp.find("uSectionPlane") >= 0)
+    assert_true(html_exp.find("<svg") < 0, "export_exploded_view_html must render WebGL2 3D, not 2D <svg> rectangles")
+
+    # 4. Verify interaction_export bundle helpers
+    var out_html1 = "build/test_vis_bundle_tf.html"
+    var bytes1 = export_explainer_bundle(out_html1, tf)
+    assert_true(bytes1 > 40000)
+    var out_html2 = "build/test_vis_bundle_motor.html"
+    var bytes2 = export_assembly_explainer(out_html2, motor)
+    assert_true(bytes2 > 10000)
+    _ = remove_file(out_html1)
+    _ = remove_file(out_html2)
+
+
 def main() raises:
     test_cad_kit_primitives_color_lock_and_hard_edges()
     print("  [PASS] test_cad_kit_primitives_color_lock_and_hard_edges")
@@ -151,4 +212,6 @@ def main() raises:
     print("  [PASS] test_all_3_decks_pass_qa_and_reject_violations")
     test_offline_html5_export_engine_a_and_c()
     print("  [PASS] test_offline_html5_export_engine_a_and_c")
-    print("ALL 4 VISUALIZE CAD & EXPLAINER TESTS PASSED")
+    test_sim_expr_ast_live_kinematics_and_3d_exploded_view()
+    print("  [PASS] test_sim_expr_ast_live_kinematics_and_3d_exploded_view")
+    print("ALL 5 VISUALIZE CAD & EXPLAINER TESTS PASSED")

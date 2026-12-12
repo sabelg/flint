@@ -69,6 +69,8 @@ from flint.studio.studio_undo import (
     pop_selective_peer_undo,
     stamp_transaction_hlc,
 )
+from flint.platform.os import read_bytes
+from flint.wasm.pcg_runtime import WasmPcgWorld
 from flint.wasm.world_runtime import (
     WASM_SHAPE_BOX,
     WASM_SHAPE_SPHERE,
@@ -76,17 +78,22 @@ from flint.wasm.world_runtime import (
     WasmWorldRuntime,
     flint_world_alive_count,
     flint_world_apply_impulse,
+    flint_world_attach_pcg,
     flint_world_attach_vehicle,
     flint_world_despawn,
+    flint_world_eval_sdf,
     flint_world_init,
+    flint_world_sample_terrain_height,
     flint_world_set_input,
     flint_world_set_touch,
     flint_world_set_vehicle_input,
     flint_world_set_virtual_stick,
     flint_world_size,
     flint_world_spawn_body,
+    flint_world_spawn_character,
     flint_world_state_hash,
     flint_world_step,
+    flint_world_step_character,
     flint_world_sync_transform_count,
     flint_world_sync_transforms_ptr,
 )
@@ -548,8 +555,71 @@ def test_causal_edlt_v2_coop_oplog_and_selective_undo() raises:
     assert_true(abs(mp.value()[unsafe_offset=0].metallic - Float32(0.9)) < Float32(1e-4))
 
 
+def test_wasm_pcg_collision_character_and_webgpu_worker_wiring() raises:
+    print("[Bet G] test_wasm_pcg_collision_character_and_webgpu_worker_wiring...")
+    # 1. Cook a deterministic WasmPcgWorld and bind it to WasmWorldRuntime
+    var pcg = WasmPcgWorld(1337)
+    assert_true(pcg.cook() > Int32(0))
+    var w = WasmWorldRuntime()
+    var wp = Int(Pointer(to=w))
+    var pp = Int(Pointer(to=pcg))
+    assert_equal(flint_world_init(wp, Float32(-9.81)), Int32(0))
+    assert_equal(flint_world_attach_pcg(wp, pp), Int32(0))
+
+    var ground_h = flint_world_sample_terrain_height(wp, Float32(4.0), Float32(4.0))
+    assert_true(isfinite(ground_h))
+    var sdf_far = flint_world_eval_sdf(wp, Float32(4.0), ground_h + Float32(50.0), Float32(4.0))
+    assert_true(isfinite(sdf_far) and sdf_far > Float32(0.0))
+
+    # 2. Spawn a capsule character above terrain, let it settle, then walk + jump
+    var ch = flint_world_spawn_character(
+        wp, 500, Float32(4.0), ground_h + Float32(2.5), Float32(4.0),
+        Float32(0.4), Float32(0.9), Float32(6.0), Float32(8.0),
+    )
+    assert_true(ch > 0)
+    _ = flint_world_set_input(wp, Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Int32(0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(1.0))
+    for _ in range(45):
+        _ = flint_world_step(wp, Float32(1.0 / 60.0))
+    # Character should settle on or above the PCG terrain surface
+    var idx = w.resolve_handle(ch)
+    assert_true(idx >= 0)
+    assert_true(w.pos_y[idx] >= ground_h + Float32(0.4), "character must rest on PCG terrain, y=" + String(w.pos_y[idx]) + " ground=" + String(ground_h))
+
+    # Walk + jump impulse lifts character and moves horizontally (lx=1.0, buttons=1 for jump)
+    var x_before = w.pos_x[idx]
+    var y_before = w.pos_y[idx]
+    _ = flint_world_set_input(wp, Float32(1.0), Float32(0.0), Float32(0.0), Float32(0.0), Int32(1), Float32(0.0), Float32(0.0), Float32(0.0), Float32(1.0))
+    assert_equal(flint_world_step_character(wp, ch, Float32(1.0 / 60.0)), Int32(1))
+    _ = flint_world_set_input(wp, Float32(1.0), Float32(0.0), Float32(0.0), Float32(0.0), Int32(0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(1.0))
+    for _ in range(8):
+        _ = flint_world_step(wp, Float32(1.0 / 60.0))
+    assert_true(w.pos_x[idx] > x_before + Float32(0.2), "character horizontal movement failed")
+    assert_true(w.pos_y[idx] > y_before + Float32(0.15), "character jump lift failed")
+
+    # 3. Verify live WebGPU compute draw paths, HTML compute/IBL hooks, and real Dedicated Worker scaffold
+    var webgpu_js = String(unsafe_from_utf8=read_bytes("tools/sketch_webgpu.js"))
+    assert_true("drawIndexedIndirect" in webgpu_js)
+    assert_true("foliageIndirectBuf" in webgpu_js)
+    assert_true("skinOutBuf" in webgpu_js)
+    assert_true("particleBuf" in webgpu_js)
+    assert_true("computeDrawsWired" in webgpu_js)
+
+    var web_html = String(unsafe_from_utf8=read_bytes("tools/sketch_web.html"))
+    assert_true("initComputeEngine" in web_html)
+    assert_true("setEnvironmentProbe" in web_html)
+    assert_true("setLut3D" in web_html)
+
+    var wasm_py = String(unsafe_from_utf8=read_bytes("tools/sketch_wasm.py"))
+    assert_true("new Worker(" in wasm_py)
+    assert_true("SharedArrayBuffer" in wasm_py)
+    assert_true("--atomics" in wasm_py)
+    assert_true("flint_world_attach_pcg" in wasm_py)
+    assert_true("flint_world_step_character" in wasm_py)
+
+
 def main() raises:
     test_wasm_world_runtime_6dof_vehicle_and_determinism()
+    test_wasm_pcg_collision_character_and_webgpu_worker_wiring()
     test_room_codes_relayed_transport_and_host_migration()
     test_rfc6455_ws_transport_and_web_bridge_gateway()
     test_causal_edlt_v2_coop_oplog_and_selective_undo()

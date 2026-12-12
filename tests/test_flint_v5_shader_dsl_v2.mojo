@@ -37,16 +37,21 @@ from flint.render.shader_dsl import (
     IR_OP_PARAM_F32,
     IR_OP_SAMPLE_GRAD,
     IR_OP_SAMPLE_LOD,
+    IR_STAGE_COMPUTE,
+    IR_STAGE_FRAGMENT,
+    IR_STAGE_VERTEX,
     SHADER_PARAM_MAX_FLOATS,
     GpuF32,
     GpuVec2,
     GpuVec3,
     ShaderDsl,
+    ShaderIrBuilder,
     ShaderParamBlock,
     clamp_f,
     cosine_palette,
     fbm,
     fresnel,
+    lower_ir_to_spirv,
     mix_vec3,
     noise3d,
     sample_grad,
@@ -54,6 +59,7 @@ from flint.render.shader_dsl import (
     sin_f,
     smoothstep,
     triplanar,
+    validate_ir,
     voronoi,
 )
 from flint.render.shader_transpile import (
@@ -553,6 +559,59 @@ def test_stylized_lookdev_passes_and_opt_in_defaults() raises:
     assert_true(abs(id_grade.z - agx_mid.z) < Float32(1e-6))
 
 
+def test_ir_first_validation_stage_dispatch_and_wpo_slicing() raises:
+    # 1. Verify SurfaceShader IR-first compile_spirv + compile_wpo_wgsl / compile_wpo_glsl_es300
+    var sh = SurfaceShader("ir_first_wpo_test", _eval_v2_full_shader)
+    var ir = sh.compile_ir(optimize=True)
+    var vrep = validate_ir(ir)
+    assert_true(vrep.valid, "optimized SurfaceShader IR must pass pre-emission validation")
+
+    var wpo_wgsl = sh.compile_wpo_wgsl()
+    var wpo_glsl = sh.compile_wpo_glsl_es300()
+    assert_true(wpo_wgsl.find("fn flint_eval_wpo") >= 0)
+    assert_true(wpo_glsl.find("vec3 flint_eval_wpo") >= 0)
+    assert_true(validate_wgsl_source(wpo_wgsl).valid, "WPO WGSL must validate")
+    assert_true(validate_glsl_es300_source(wpo_glsl).valid, "WPO GLSL ES 3.00 must validate")
+
+    # 2. Verify i32/vector/subgroup IR ops & const folding + stage_kind dispatch across SPIR-V, WGSL, GLSL
+    var b = ShaderIrBuilder("ir_v2_vec_i32_compute", stage_kind=IR_STAGE_COMPUTE, workgroup_x=64, workgroup_y=1, workgroup_z=1)
+    _ = b.add_storage_buffer(0, "out_buf", read_only=False)
+    var gid = b.global_id_x()
+    var ci1 = b.const_i32(7)
+    var ci2 = b.const_i32(-3)
+    var ci_sum = b.sadd(ci1, ci2)  # Folds to 4
+    var f_sum = b.s_to_f(ci_sum)
+    var v1 = b.vec3(f_sum, b.const_f32(1.0), b.const_f32(0.0))
+    var v2 = b.vec3(b.const_f32(0.0), b.const_f32(1.0), b.const_f32(0.0))
+    var cr = b.vec_cross(v1, v2)
+    var dt = b.vec_dot(v1, cr)
+    b.storage_store_f32(UInt32(0), gid, dt)
+    var cg = b.build(optimize=True)
+    assert_true(validate_ir(cg).valid, "compute IR with i32 + vec_dot + vec_cross must validate")
+    var spv_c = lower_ir_to_spirv(cg)
+    assert_true(validate_spirv_module(spv_c).valid, "lowered i32/vec compute SPIR-V must validate")
+    var wgsl_c = emit_wgsl(cg)
+    assert_true(wgsl_c.find("@compute") >= 0 and wgsl_c.find("cross(") >= 0 and wgsl_c.find("dot(") >= 0)
+    var glsl_c = emit_glsl_es300(cg)
+    assert_true(glsl_c.find("cross(") >= 0 and glsl_c.find("dot(") >= 0)
+
+    # 3. Verify vertex stage_kind dispatch across WGSL & GLSL ES 3.00
+    var bv = ShaderIrBuilder("ir_v2_vert_stage", stage_kind=IR_STAGE_VERTEX)
+    var c1 = bv.const_f32(1.0)
+    var v_out = bv.vec3(c1, c1, c1)
+    _ = bv.extract(v_out, UInt32(0))
+    var vg = bv.build(optimize=False)
+    assert_true(emit_wgsl(vg).find("fn flint_eval_wpo") >= 0)
+    assert_true(emit_glsl_es300(vg).find("vec3 flint_eval_wpo") >= 0)
+
+    # 4. Verify negative pre-emission validation rejects undeclared SSA operands & unmatched control flow
+    var bad = ShaderIrBuilder("ir_bad_ssa", stage_kind=IR_STAGE_FRAGMENT)
+    bad.if_begin(UInt32(9999))  # Undeclared SSA id + unclosed if_begin
+    var bad_g = bad.build(optimize=False)
+    var bad_rep = validate_ir(bad_g)
+    assert_false(bad_rep.valid, "invalid IR must fail validate_ir()")
+
+
 def main() raises:
     print("[Flint v5] ShaderDsl v2 Multi-Target & Stylized Lookdev Suite")
     test_bindless_16bit_and_sample_grad_spirv()
@@ -565,4 +624,6 @@ def main() raises:
     print("  [PASS] (4) Pure-Mojo .cube 3D LUT parser, 32^3 trilinear/tetrahedral sampler & presets")
     test_stylized_lookdev_passes_and_opt_in_defaults()
     print("  [PASS] (5) Stylized lookdev passes (ink/Kuwahara/hatch/halftone) & opt-in golden safety")
+    test_ir_first_validation_stage_dispatch_and_wpo_slicing()
+    print("  [PASS] (6) IR-first validation, i32/vec/stage dispatch & dead-output WPO slicing")
     print("[Flint v5] ALL ShaderDsl v2 tests PASSED!")
