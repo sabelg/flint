@@ -29,6 +29,7 @@ comptime SURFACE_PLANE: Int = 0
 comptime SURFACE_CYLINDER: Int = 1
 comptime SURFACE_SPHERE: Int = 2
 comptime SURFACE_CONE: Int = 3
+comptime SURFACE_TORUS: Int = 4
 
 comptime EDGE_LINE: Int = 0
 comptime EDGE_CIRCLE: Int = 1
@@ -83,12 +84,13 @@ struct EdgeCurve(Copyable, ImplicitlyCopyable, Movable):
 
 
 struct AnalyticSurface(Copyable, ImplicitlyCopyable, Movable):
-    """Precision Float64 analytic surface carrier (`PLANE` / `CYLINDER` / `SPHERE` / `CONE`)."""
+    """Precision Float64 analytic surface carrier (`PLANE` / `CYLINDER` / `SPHERE` / `CONE` / `TORUS`)."""
     var kind: Int
     var origin: Vec3d
     var axis: Vec3d
     var radius: Float64
     var half_angle_rad: Float64
+    var minor_radius: Float64
 
     def __init__(
         out self,
@@ -97,12 +99,14 @@ struct AnalyticSurface(Copyable, ImplicitlyCopyable, Movable):
         axis: Vec3d = Vec3d(0.0, 1.0, 0.0),
         radius: Float64 = 0.0,
         half_angle_rad: Float64 = 0.0,
+        minor_radius: Float64 = 0.0,
     ):
         self.kind = kind
         self.origin = origin
         self.axis = axis
         self.radius = radius
         self.half_angle_rad = half_angle_rad
+        self.minor_radius = minor_radius
 
 
 # ---------------------------------------------------------------------------
@@ -213,10 +217,12 @@ def wire_regular_polygon(sides: Int, radius: Float32, center: Vec2 = Vec2()) -> 
 # ---------------------------------------------------------------------------
 
 struct BRepFace(Copyable, Movable):
-    """B-Rep face with outward normal, outer CCW loop, optional CW hole loops, and Float64 analytic surface."""
+    """B-Rep face with outward normal, outer CCW loop, optional CW hole loops, `EdgeCurve` index bindings, and Float64 analytic surface."""
     var face_id: Int
     var outer: List[Int]
     var holes: List[List[Int]]
+    var outer_edges: List[Int]
+    var hole_edges: List[List[Int]]
     var normal: Vec3
     var tag: String
     var surface: AnalyticSurface
@@ -231,6 +237,8 @@ struct BRepFace(Copyable, Movable):
         self.face_id = face_id
         self.outer = List[Int]()
         self.holes = List[List[Int]]()
+        self.outer_edges = List[Int]()
+        self.hole_edges = List[List[Int]]()
         self.normal = normal
         self.tag = tag
         self.surface = surface
@@ -241,6 +249,10 @@ struct BRepFace(Copyable, Movable):
         self.holes = List[List[Int]]()
         for i in range(len(copy.holes)):
             self.holes.append(copy.holes[i].copy())
+        self.outer_edges = copy.outer_edges.copy()
+        self.hole_edges = List[List[Int]]()
+        for i in range(len(copy.hole_edges)):
+            self.hole_edges.append(copy.hole_edges[i].copy())
         self.normal = copy.normal
         self.tag = copy.tag
         self.surface = copy.surface
@@ -294,13 +306,84 @@ struct BRepSolid(Copyable, Movable):
     def add_edge_curve(mut self, ec: EdgeCurve):
         self.edge_curves.append(ec)
 
+    def add_edge_curve_indexed(mut self, ec: EdgeCurve) -> Int:
+        var idx = len(self.edge_curves)
+        self.edge_curves.append(ec)
+        return idx
+
+    def bind_face_edge_curves(mut self, create_lines: Bool = False):
+        """Populates `outer_edges` and `hole_edges` on every face with shared `EdgeCurve` indices.
+
+        Binds every loop segment matching an existing analytic curve (`EDGE_CIRCLE`/`EDGE_ARC`/`EDGE_LINE`).
+        When `create_lines=True`, also materializes shared `EDGE_LINE` entries for straight segments.
+        """
+        self.ensure_f64_sync()
+        var line_map = Dict[UInt64, Int]()
+        for eci in range(len(self.edge_curves)):
+            ref ec = self.edge_curves[eci]
+            if ec.kind == EDGE_LINE and ec.v0 != ec.v1:
+                var lo = ec.v0 if ec.v0 < ec.v1 else ec.v1
+                var hi = ec.v1 if ec.v0 < ec.v1 else ec.v0
+                line_map[(UInt64(lo) << 32) | UInt64(hi)] = eci
+
+        for fi in range(len(self.faces)):
+            var n_o = len(self.faces[fi].outer)
+            var o_edges = List[Int](capacity=n_o)
+            for k in range(n_o):
+                var a = self.faces[fi].outer[k]
+                var b = self.faces[fi].outer[(k + 1) % n_o]
+                o_edges.append(self._resolve_edge_curve(a, b, line_map, create_lines))
+            self.faces[fi].outer_edges = o_edges^
+
+            var h_edges = List[List[Int]]()
+            for hi in range(len(self.faces[fi].holes)):
+                var nh = len(self.faces[fi].holes[hi])
+                var he = List[Int](capacity=nh)
+                for k in range(nh):
+                    var a = self.faces[fi].holes[hi][k]
+                    var b = self.faces[fi].holes[hi][(k + 1) % nh]
+                    he.append(self._resolve_edge_curve(a, b, line_map, create_lines))
+                h_edges.append(he^)
+            self.faces[fi].hole_edges = h_edges^
+
+    def _resolve_edge_curve(mut self, a: Int, b: Int, mut line_map: Dict[UInt64, Int], create_lines: Bool) -> Int:
+        var lo = a if a < b else b
+        var hi = b if a < b else a
+        var plo = self.vertex_f64(lo)
+        var phi = self.vertex_f64(hi)
+        for eci in range(len(self.edge_curves)):
+            ref ec = self.edge_curves[eci]
+            if (ec.kind == EDGE_CIRCLE or ec.kind == EDGE_ARC) and ec.radius > 1.0e-7:
+                var dlo = Vec3d(plo.x - ec.center.x, plo.y - ec.center.y, plo.z - ec.center.z)
+                var dhi = Vec3d(phi.x - ec.center.x, phi.y - ec.center.y, phi.z - ec.center.z)
+                var alo = dlo.x * ec.axis.x + dlo.y * ec.axis.y + dlo.z * ec.axis.z
+                var ahi = dhi.x * ec.axis.x + dhi.y * ec.axis.y + dhi.z * ec.axis.z
+                if abs(alo) <= 1.0e-3 and abs(ahi) <= 1.0e-3:
+                    var rlo = sqrt(max(0.0, dlo.x * dlo.x + dlo.y * dlo.y + dlo.z * dlo.z - alo * alo))
+                    var rhi = sqrt(max(0.0, dhi.x * dhi.x + dhi.y * dhi.y + dhi.z * dhi.z - ahi * ahi))
+                    var tol = max(1.0e-3, ec.radius * 0.02)
+                    if abs(rlo - ec.radius) <= tol and abs(rhi - ec.radius) <= tol:
+                        return eci
+        var ek = (UInt64(lo) << 32) | UInt64(hi)
+        var existing = line_map.get(ek)
+        if existing:
+            return existing.value()
+        if not create_lines:
+            return -1
+        var idx = len(self.edge_curves)
+        self.edge_curves.append(EdgeCurve(EDGE_LINE, lo, hi, plo, _norm_f64(Vec3d(phi.x - plo.x, phi.y - plo.y, phi.z - plo.z)), 0.0))
+        line_map[ek] = idx
+        return idx
+
     def add_face_indices(mut self, indices: List[Int], tag: String = "") -> Int:
         if len(indices) < 3:
             return -1
-        var n = _compute_loop_normal(self.vertices, indices)
+        self.ensure_f64_sync()
+        var n64 = _compute_loop_normal_f64(self.vertices_f64, indices)
+        var n = n64.to_vec3()
         var fid = len(self.faces)
         var orig = self.vertex_f64(indices[0])
-        var surf = AnalyticSurface(SURFACE_PLANE, orig, Vec3d.from_vec3(n), 0.0, 0.0)
+        var surf = AnalyticSurface(SURFACE_PLANE, orig, n64, 0.0, 0.0)
         var f = BRepFace(fid, n, tag, surf)
         f.outer = indices.copy()
         self.faces.append(f^)
@@ -332,6 +415,22 @@ struct BRepBooleanReport(Copyable, Movable):
         self.tjunctions_stitched = copy.tjunctions_stitched
 
 
+def _compute_loop_normal_f64(verts: List[Vec3d], loop: List[Int]) -> Vec3d:
+    """Newell's method in Float64 for robust planar polygon normal."""
+    var n = len(loop)
+    var nx = 0.0
+    var ny = 0.0
+    var nz = 0.0
+    for i in range(n):
+        var a = verts[loop[i]]
+        var b = verts[loop[(i + 1) % n]]
+        nx += (a.y - b.y) * (a.z + b.z)
+        ny += (a.z - b.z) * (a.x + b.x)
+        nz += (a.x - b.x) * (a.y + b.y)
+    var l = sqrt(nx * nx + ny * ny + nz * nz)
+    return Vec3d(nx / l, ny / l, nz / l) if l > 1.0e-12 else Vec3d(0.0, 1.0, 0.0)
+
+
 def _compute_loop_normal(verts: List[Vec3], loop: List[Int]) -> Vec3:
     """Newell's method for robust planar polygon normal."""
     var n = len(loop)
@@ -357,18 +456,22 @@ def _splitmix64(x: UInt64) -> UInt64:
     return z ^ (z >> UInt64(31))
 
 
-def _weld_key(p: Vec3) -> UInt64:
-    """Quantizes position to 0.01mm grid (`1e-5` m) and hashes full `Int64` coords via SplitMix64."""
-    var s = Float64(100000.0)
-    var px = Float64(p.x) if isfinite(p.x) else 0.0
-    var py = Float64(p.y) if isfinite(p.y) else 0.0
-    var pz = Float64(p.z) if isfinite(p.z) else 0.0
+def _weld_key_f64(p: Vec3d) -> UInt64:
+    """Quantizes Float64 position to 0.01mm grid (`1e-5` m) and hashes full `Int64` coords via SplitMix64."""
+    var s = 100000.0
+    var px = p.x if isfinite(p.x) else 0.0
+    var py = p.y if isfinite(p.y) else 0.0
+    var pz = p.z if isfinite(p.z) else 0.0
     var ix = Int64(px * s + (0.5 if px >= 0.0 else -0.5))
     var iy = Int64(py * s + (0.5 if py >= 0.0 else -0.5))
     var iz = Int64(pz * s + (0.5 if pz >= 0.0 else -0.5))
     var hx = _splitmix64(bitcast[DType.uint64](ix))
     var hy = _splitmix64(hx ^ bitcast[DType.uint64](iy) ^ UInt64(0x9E3779B97F4A7C15))
     return _splitmix64(hy ^ bitcast[DType.uint64](iz) ^ UInt64(0xBF58476D1CE4E5B9))
+
+
+def _weld_key(p: Vec3) -> UInt64:
+    return _weld_key_f64(Vec3d.from_vec3(p))
 
 
 # ---------------------------------------------------------------------------
@@ -840,6 +943,8 @@ def brep_transformed(
         else:
             surf.axis = _norm_f64(_quat_rotate_f64(q, Vec3d(surf.axis.x * sx, surf.axis.y * sy, surf.axis.z * sz)))
             surf.radius = surf.radius * mean_abs_scale
+            if surf.kind == SURFACE_TORUS:
+                surf.minor_radius = surf.minor_radius * mean_abs_scale
 
     for ei in range(len(out.edge_curves)):
         ref ec = out.edge_curves[ei]
@@ -896,6 +1001,7 @@ def brep_mirrored(
 
 
 def _flip_solid_winding(mut solid: BRepSolid):
+    solid.ensure_f64_sync()
     for fi in range(len(solid.faces)):
         ref f = solid.faces[fi]
         var no = len(f.outer)
@@ -903,13 +1009,24 @@ def _flip_solid_winding(mut solid: BRepSolid):
             var tmp = f.outer[k]
             f.outer[k] = f.outer[no - 1 - k]
             f.outer[no - 1 - k] = tmp
+        var noe = len(f.outer_edges)
+        for k in range(noe // 2):
+            var tmp = f.outer_edges[k]
+            f.outer_edges[k] = f.outer_edges[noe - 1 - k]
+            f.outer_edges[noe - 1 - k] = tmp
         for hi in range(len(f.holes)):
             var nh = len(f.holes[hi])
             for k in range(nh // 2):
                 var tmp = f.holes[hi][k]
                 f.holes[hi][k] = f.holes[hi][nh - 1 - k]
                 f.holes[hi][nh - 1 - k] = tmp
-        f.normal = _compute_loop_normal(solid.vertices, f.outer)
+        for hi in range(len(f.hole_edges)):
+            var nhe = len(f.hole_edges[hi])
+            for k in range(nhe // 2):
+                var tmp = f.hole_edges[hi][k]
+                f.hole_edges[hi][k] = f.hole_edges[hi][nhe - 1 - k]
+                f.hole_edges[hi][nhe - 1 - k] = tmp
+        f.normal = _compute_loop_normal_f64(solid.vertices_f64, f.outer).to_vec3()
 
 
 # ---------------------------------------------------------------------------
@@ -1076,26 +1193,224 @@ def _fast_signed_volume(solid: BRepSolid) -> Float32:
     return Float32(vol6 / 6.0)
 
 
+def _project_2d_basis_f64(normal: Vec3d) -> Tuple[Vec3d, Vec3d]:
+    var n = _norm_f64(normal)
+    var ref_v = Vec3d(0.0, 1.0, 0.0) if abs(n.y) < 0.9 else Vec3d(1.0, 0.0, 0.0)
+    var u = _norm_f64(
+        Vec3d(
+            ref_v.y * n.z - ref_v.z * n.y,
+            ref_v.z * n.x - ref_v.x * n.z,
+            ref_v.x * n.y - ref_v.y * n.x,
+        )
+    )
+    var v = _norm_f64(
+        Vec3d(
+            n.y * u.z - n.z * u.y,
+            n.z * u.x - n.x * u.z,
+            n.x * u.y - n.y * u.x,
+        )
+    )
+    return (u, v)
+
+
+def _pt_in_tri_2d_f64(px: Float64, py: Float64, ax: Float64, ay: Float64, bx: Float64, by: Float64, cx: Float64, cy: Float64) -> Bool:
+    var c1 = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+    var c2 = (cx - bx) * (py - by) - (cy - by) * (px - bx)
+    var c3 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx)
+    var eps = -1.0e-11
+    return c1 >= eps and c2 >= eps and c3 >= eps
+
+
+def triangulate_brep_face_f64(verts: List[Vec3d], face: BRepFace) -> List[Int]:
+    """Float64 hole-bridging & ear-clipping triangulator outputting outward-wound triangle index triples."""
+    var n64 = _compute_loop_normal_f64(verts, face.outer) if len(face.outer) >= 3 else Vec3d.from_vec3(face.normal)
+    var basis = _project_2d_basis_f64(n64)
+    var bu = basis[0]
+    var bv = basis[1]
+
+    var poly = face.outer.copy()
+    if len(poly) < 3:
+        return List[Int]()
+
+    @always_inline
+    def _px(p: Vec3d, u: Vec3d) -> Float64:
+        return p.x * u.x + p.y * u.y + p.z * u.z
+
+    var n_holes = len(face.holes)
+    var hole_used = List[Bool](length=n_holes, fill=False)
+    for _ in range(n_holes):
+        var best_hi = -1
+        var best_hx = -1.0e30
+        var best_hvi = 0
+        for hi in range(n_holes):
+            if hole_used[hi] or len(face.holes[hi]) < 3:
+                continue
+            for k in range(len(face.holes[hi])):
+                var x2 = _px(verts[face.holes[hi][k]], bu)
+                if x2 > best_hx:
+                    best_hx = x2
+                    best_hi = hi
+                    best_hvi = k
+        if best_hi < 0:
+            break
+        hole_used[best_hi] = True
+        ref hloop = face.holes[best_hi]
+        var hp = verts[hloop[best_hvi]]
+        var hpx = _px(hp, bu)
+        var hpy = _px(hp, bv)
+
+        var best_oi = 0
+        var best_dist = 1.0e30
+        for oi in range(len(poly)):
+            var op = verts[poly[oi]]
+            var dx = _px(op, bu) - hpx
+            var dy = _px(op, bv) - hpy
+            var d = sqrt(dx * dx + dy * dy)
+            var penalty = 0.0 if dx >= -1.0e-7 else 100.0
+            if d + penalty < best_dist:
+                best_dist = d + penalty
+                best_oi = oi
+
+        var merged = List[Int]()
+        for oi in range(best_oi + 1):
+            merged.append(poly[oi])
+        var nh = len(hloop)
+        for step in range(nh):
+            merged.append(hloop[(best_hvi + step) % nh])
+        merged.append(hloop[best_hvi])
+        for oi in range(best_oi, len(poly)):
+            merged.append(poly[oi])
+        poly = merged^
+
+    var out = List[Int]()
+    var rem = poly.copy()
+    var a2 = 0.0
+    for i in range(len(rem)):
+        var pa = verts[rem[i]]
+        var pb = verts[rem[(i + 1) % len(rem)]]
+        a2 += _px(pa, bu) * _px(pb, bv) - _px(pb, bu) * _px(pa, bv)
+    var flipped = a2 < 0.0
+    if flipped:
+        var m = len(rem)
+        for i in range(m // 2):
+            var tmp = rem[i]
+            rem[i] = rem[m - 1 - i]
+            rem[m - 1 - i] = tmp
+
+    var guard = len(rem) * len(rem) + 16
+    var iter_count = 0
+    while len(rem) > 3 and iter_count < guard:
+        iter_count += 1
+        var clipped = False
+        var m = len(rem)
+        for i in range(m):
+            var i_prev = (i + m - 1) % m
+            var i_next = (i + 1) % m
+            var pa = verts[rem[i_prev]]
+            var pb = verts[rem[i]]
+            var pc = verts[rem[i_next]]
+            var ax = _px(pa, bu); var ay = _px(pa, bv)
+            var bx = _px(pb, bu); var by = _px(pb, bv)
+            var cx = _px(pc, bu); var cy = _px(pc, bv)
+            var cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+            if cross <= 1.0e-12:
+                continue
+            var contains = False
+            for j in range(m):
+                if j == i_prev or j == i or j == i_next:
+                    continue
+                if rem[j] == rem[i_prev] or rem[j] == rem[i] or rem[j] == rem[i_next]:
+                    continue
+                var pj = verts[rem[j]]
+                if _pt_in_tri_2d_f64(_px(pj, bu), _px(pj, bv), ax, ay, bx, by, cx, cy):
+                    contains = True
+                    break
+            if not contains:
+                if flipped:
+                    out.append(rem[i_prev]); out.append(rem[i_next]); out.append(rem[i])
+                else:
+                    out.append(rem[i_prev]); out.append(rem[i]); out.append(rem[i_next])
+                var nxt = List[Int]()
+                for k in range(m):
+                    if k != i:
+                        nxt.append(rem[k])
+                rem = nxt^
+                clipped = True
+                break
+        if not clipped:
+            break
+
+    if len(rem) >= 3:
+        for i in range(1, len(rem) - 1):
+            if flipped:
+                out.append(rem[0]); out.append(rem[i + 1]); out.append(rem[i])
+            else:
+                out.append(rem[0]); out.append(rem[i]); out.append(rem[i + 1])
+    return out^
+
+
+def _analytic_surface_normal(surf: AnalyticSurface, p: Vec3d, fallback: Vec3) -> Vec3:
+    """Computes exact Float64 outward analytic surface normal at `p` (aligned with `fallback`)."""
+    var n64 = Vec3d.from_vec3(fallback)
+    if surf.kind == SURFACE_CYLINDER and surf.radius > 1.0e-9:
+        var ax = _norm_f64(surf.axis)
+        var d = Vec3d(p.x - surf.origin.x, p.y - surf.origin.y, p.z - surf.origin.z)
+        var proj = d.x * ax.x + d.y * ax.y + d.z * ax.z
+        var rad = Vec3d(d.x - ax.x * proj, d.y - ax.y * proj, d.z - ax.z * proj)
+        if rad.x * rad.x + rad.y * rad.y + rad.z * rad.z > 1.0e-18:
+            n64 = _norm_f64(rad)
+    elif surf.kind == SURFACE_SPHERE and surf.radius > 1.0e-9:
+        var d = Vec3d(p.x - surf.origin.x, p.y - surf.origin.y, p.z - surf.origin.z)
+        if d.x * d.x + d.y * d.y + d.z * d.z > 1.0e-18:
+            n64 = _norm_f64(d)
+    elif surf.kind == SURFACE_TORUS and surf.radius > 1.0e-9 and surf.minor_radius > 1.0e-9:
+        var ax = _norm_f64(surf.axis)
+        var d = Vec3d(p.x - surf.origin.x, p.y - surf.origin.y, p.z - surf.origin.z)
+        var proj = d.x * ax.x + d.y * ax.y + d.z * ax.z
+        var radial = Vec3d(d.x - ax.x * proj, d.y - ax.y * proj, d.z - ax.z * proj)
+        var rl = sqrt(radial.x * radial.x + radial.y * radial.y + radial.z * radial.z)
+        if rl > 1.0e-9:
+            var ring_c = Vec3d(
+                surf.origin.x + radial.x * (surf.radius / rl),
+                surf.origin.y + radial.y * (surf.radius / rl),
+                surf.origin.z + radial.z * (surf.radius / rl),
+            )
+            n64 = _norm_f64(Vec3d(p.x - ring_c.x, p.y - ring_c.y, p.z - ring_c.z))
+    else:
+        return fallback
+    var dot_f = n64.x * Float64(fallback.x) + n64.y * Float64(fallback.y) + n64.z * Float64(fallback.z)
+    if dot_f < 0.0:
+        n64 = Vec3d(-n64.x, -n64.y, -n64.z)
+    return n64.to_vec3()
+
+
 def brep_to_mesh(solid: BRepSolid) -> NativeMesh:
-    """Tessellates a `BRepSolid` (including faces with inner holes) into a sharp-normal `NativeMesh`."""
+    """Tessellates a `BRepSolid` in Float64 (with analytic surface normals & inner holes) into a `NativeMesh`."""
     var mesh = NativeMesh()
     mesh.name = solid.name
+    var v64 = List[Vec3d](capacity=len(solid.vertices))
+    for i in range(len(solid.vertices)):
+        v64.append(solid.vertex_f64(i))
     for fi in range(len(solid.faces)):
         ref f = solid.faces[fi]
-        var tris = triangulate_brep_face(solid.vertices, f)
-        var basis = _project_2d_basis(f.normal)
+        var tris = triangulate_brep_face_f64(v64, f)
+        var f_n64 = _compute_loop_normal_f64(v64, f.outer) if len(f.outer) >= 3 else Vec3d.from_vec3(f.normal)
+        var basis = _project_2d_basis_f64(f_n64)
+        var bu = basis[0]
+        var bv = basis[1]
         var nt = len(tris) // 3
         for ti in range(nt):
-            var i0 = tris[ti * 3]
-            var i1 = tris[ti * 3 + 1]
-            var i2 = tris[ti * 3 + 2]
-            var pts = [solid.vertices[i0], solid.vertices[i1], solid.vertices[i2]]
+            var idxs = [tris[ti * 3], tris[ti * 3 + 1], tris[ti * 3 + 2]]
             var base_idx = len(mesh.positions) // 3
             for k in range(3):
-                var p = pts[k]
+                var p64 = v64[idxs[k]]
+                var p = p64.to_vec3()
+                var n = _analytic_surface_normal(f.surface, p64, f.normal)
                 mesh.positions.append(p.x); mesh.positions.append(p.y); mesh.positions.append(p.z)
-                mesh.normals.append(f.normal.x); mesh.normals.append(f.normal.y); mesh.normals.append(f.normal.z)
-                mesh.texcoords.append(p.dot(basis[0])); mesh.texcoords.append(p.dot(basis[1]))
+                mesh.normals.append(n.x); mesh.normals.append(n.y); mesh.normals.append(n.z)
+                var u = Float32(p64.x * bu.x + p64.y * bu.y + p64.z * bu.z)
+                var v = Float32(p64.x * bv.x + p64.y * bv.y + p64.z * bv.z)
+                mesh.texcoords.append(u); mesh.texcoords.append(v)
             mesh.indices.append(base_idx)
             mesh.indices.append(base_idx + 1)
             mesh.indices.append(base_idx + 2)
@@ -1387,29 +1702,33 @@ struct _BspTree(Copyable, Movable):
 
 def _solid_to_bsp_polys(solid: BRepSolid) -> List[_BspPoly]:
     var out = List[_BspPoly]()
+    var v64 = List[Vec3d](capacity=len(solid.vertices))
+    for i in range(len(solid.vertices)):
+        v64.append(solid.vertex_f64(i))
     for fi in range(len(solid.faces)):
         ref f = solid.faces[fi]
         if len(f.holes) == 0 and len(f.outer) >= 3:
             var pts = List[_Vec3d]()
             for k in range(len(f.outer)):
-                var v = solid.vertices[f.outer[k]]
-                pts.append(_Vec3d(Float64(v.x), Float64(v.y), Float64(v.z)))
-            var n = _Vec3d(Float64(f.normal.x), Float64(f.normal.y), Float64(f.normal.z))
+                var v = v64[f.outer[k]]
+                pts.append(_Vec3d(v.x, v.y, v.z))
+            var n64 = _compute_loop_normal_f64(v64, f.outer)
+            var n = _Vec3d(n64.x, n64.y, n64.z)
             var nl = n.length()
             if nl > 1e-12:
                 n = n * (1.0 / nl)
                 var w = n.dot(pts[0])
                 out.append(_BspPoly(pts^, _Plane(n, w), f.tag))
         else:
-            var tris = triangulate_brep_face(solid.vertices, f)
+            var tris = triangulate_brep_face_f64(v64, f)
             var nt = len(tris) // 3
             for ti in range(nt):
-                var a = solid.vertices[tris[ti * 3]]
-                var b = solid.vertices[tris[ti * 3 + 1]]
-                var c = solid.vertices[tris[ti * 3 + 2]]
-                var pa = _Vec3d(Float64(a.x), Float64(a.y), Float64(a.z))
-                var pb = _Vec3d(Float64(b.x), Float64(b.y), Float64(b.z))
-                var pc = _Vec3d(Float64(c.x), Float64(c.y), Float64(c.z))
+                var a = v64[tris[ti * 3]]
+                var b = v64[tris[ti * 3 + 1]]
+                var c = v64[tris[ti * 3 + 2]]
+                var pa = _Vec3d(a.x, a.y, a.z)
+                var pb = _Vec3d(b.x, b.y, b.z)
+                var pc = _Vec3d(c.x, c.y, c.z)
                 var cr = (pb - pa).cross(pc - pa)
                 var cl = cr.length()
                 if cl < 1e-12:
@@ -1424,7 +1743,7 @@ def _solid_to_bsp_polys(solid: BRepSolid) -> List[_BspPoly]:
 def _weld_and_stitch_brep(
     polys: List[_BspPoly], name: String
 ) -> Tuple[BRepSolid, Int]:
-    """Welds shared vertices and stitches collinear T-junction vertices so the result is watertight."""
+    """Welds shared vertices in Float64 and stitches collinear T-junction vertices so the result is watertight."""
     var solid = BRepSolid(name)
     var vmap = Dict[UInt64, Int]()
     var raw_loops = List[List[Int]]()
@@ -1434,14 +1753,14 @@ def _weld_and_stitch_brep(
         ref poly = polys[pi]
         var loop = List[Int]()
         for k in range(len(poly.pts)):
-            var p = Vec3(Float32(poly.pts[k].x), Float32(poly.pts[k].y), Float32(poly.pts[k].z))
-            var key = _weld_key(p)
+            var p64 = Vec3d(poly.pts[k].x, poly.pts[k].y, poly.pts[k].z)
+            var key = _weld_key_f64(p64)
             var found = vmap.get(key)
             var vi: Int
             if found:
                 vi = found.value()
             else:
-                vi = solid.add_vertex(p)
+                vi = solid.add_vertex_f64(p64)
                 vmap[key] = vi
             if len(loop) == 0 or loop[len(loop) - 1] != vi:
                 loop.append(vi)
@@ -1451,9 +1770,9 @@ def _weld_and_stitch_brep(
             raw_loops.append(loop^)
             raw_tags.append(poly.tag)
 
-    # Collinear T-junction stitching: insert any welded vertex lying strictly inside edge (a, b)
+    # Collinear T-junction stitching in Float64: insert any welded vertex lying strictly inside edge (a, b)
     var stitched = 0
-    var nv = len(solid.vertices)
+    var nv = len(solid.vertices_f64)
     for li in range(len(raw_loops)):
         ref loop = raw_loops[li]
         var m = len(loop)
@@ -1462,23 +1781,30 @@ def _weld_and_stitch_brep(
             var ia = loop[ei]
             var ib = loop[(ei + 1) % m]
             new_loop.append(ia)
-            var pa = solid.vertices[ia]
-            var pb = solid.vertices[ib]
-            var ab = pb - pa
-            var ab2 = ab.length_squared()
-            if ab2 < Float32(1e-10):
+            var pa = solid.vertices_f64[ia]
+            var pb = solid.vertices_f64[ib]
+            var abx = pb.x - pa.x
+            var aby = pb.y - pa.y
+            var abz = pb.z - pa.z
+            var ab2 = abx * abx + aby * aby + abz * abz
+            if ab2 < 1.0e-14:
                 continue
             var splits_v = List[Int]()
-            var splits_t = List[Float32]()
+            var splits_t = List[Float64]()
             for vi in range(nv):
                 if vi == ia or vi == ib:
                     continue
-                var pv = solid.vertices[vi]
-                var t = (pv - pa).dot(ab) / ab2
-                if t <= Float32(1e-4) or t >= Float32(1.0 - 1e-4):
+                var pv = solid.vertices_f64[vi]
+                var dx = pv.x - pa.x
+                var dy = pv.y - pa.y
+                var dz = pv.z - pa.z
+                var t = (dx * abx + dy * aby + dz * abz) / ab2
+                if t <= 1.0e-5 or t >= 1.0 - 1.0e-5:
                     continue
-                var proj = pa + ab * t
-                if (pv - proj).length_squared() < Float32(1e-8):
+                var ex = dx - abx * t
+                var ey = dy - aby * t
+                var ez = dz - abz * t
+                if ex * ex + ey * ey + ez * ez < 1.0e-10:
                     splits_v.append(vi)
                     splits_t.append(t)
             # Insertion-sort splits by parameter t along edge
@@ -1497,6 +1823,7 @@ def _weld_and_stitch_brep(
                 stitched += 1
         _ = solid.add_face_indices(new_loop, raw_tags[li])
 
+    solid.bind_face_edge_curves()
     return (solid^, stitched)
 
 
@@ -1645,6 +1972,7 @@ def brep_cylinder_analytic(
             s.faces[fi].surface = cyl_surf
     s.add_edge_curve(EdgeCurve(EDGE_CIRCLE, 0, 0, Vec3d(center.x, center.y - hh, center.z), Vec3d(0.0, 1.0, 0.0), radius))
     s.add_edge_curve(EdgeCurve(EDGE_CIRCLE, n, n, Vec3d(center.x, center.y + hh, center.z), Vec3d(0.0, 1.0, 0.0), radius))
+    s.bind_face_edge_curves()
     return s^
 
 
@@ -1696,6 +2024,7 @@ def brep_sphere_analytic(
         if fid >= 0:
             s.faces[fid].surface = sph_surf
     s.add_edge_curve(EdgeCurve(EDGE_CIRCLE, rings[len(rings) // 2][0], rings[len(rings) // 2][0], center, Vec3d(0.0, 1.0, 0.0), radius))
+    s.bind_face_edge_curves()
     return s^
 
 
@@ -1734,8 +2063,57 @@ def brep_cone_analytic(
         var fid = s.add_face_indices([bot[i], bot[nxt], top[nxt], top[i]], "cone_side")
         if fid >= 0:
             s.faces[fid].surface = cone_surf
+    if _fast_signed_volume(s) < Float32(0.0):
+        _flip_solid_winding(s)
     s.add_edge_curve(EdgeCurve(EDGE_CIRCLE, bot[0], bot[0], Vec3d(center.x, center.y - hh, center.z), Vec3d(0.0, 1.0, 0.0), r0))
     s.add_edge_curve(EdgeCurve(EDGE_CIRCLE, top[0], top[0], Vec3d(center.x, center.y + hh, center.z), Vec3d(0.0, 1.0, 0.0), r1))
+    s.bind_face_edge_curves()
+    return s^
+
+
+def brep_torus_analytic(
+    major_radius: Float64,
+    minor_radius: Float64,
+    major_segs: Int = 24,
+    minor_segs: Int = 12,
+    center: Vec3d = Vec3d(0.0, 0.0, 0.0),
+    name: String = "AnalyticTorus",
+) -> BRepSolid:
+    """Precision Float64 torus B-Rep solid carrying exact `SURFACE_TORUS` and `EDGE_CIRCLE` carriers."""
+    var s = BRepSolid(name)
+    var R = max(1.0e-3, major_radius)
+    var r = max(1.0e-4, min(minor_radius, R * 0.95))
+    var nu = max(8, major_segs)
+    var nv = max(6, minor_segs)
+    var tau64 = 6.283185307179586
+    var tor_surf = AnalyticSurface(SURFACE_TORUS, center, Vec3d(0.0, 1.0, 0.0), R, 0.0, r)
+
+    var rings = List[List[Int]]()
+    for iu in range(nu):
+        var th = tau64 * Float64(iu) / Float64(nu)
+        var ct = cos(th); var st = sin(th)
+        var ring = List[Int](capacity=nv)
+        for iv in range(nv):
+            var ph = tau64 * Float64(iv) / Float64(nv)
+            var cp = cos(ph); var sp = sin(ph)
+            var rad = R + r * cp
+            ring.append(s.add_vertex_f64(Vec3d(center.x + rad * ct, center.y + r * sp, center.z + rad * st)))
+        rings.append(ring^)
+
+    for iu in range(nu):
+        var iu1 = (iu + 1) % nu
+        for iv in range(nv):
+            var iv1 = (iv + 1) % nv
+            var fid = s.add_face_indices(
+                [rings[iu][iv], rings[iu1][iv], rings[iu1][iv1], rings[iu][iv1]], "torus"
+            )
+            if fid >= 0:
+                s.faces[fid].surface = tor_surf
+    if _fast_signed_volume(s) < Float32(0.0):
+        _flip_solid_winding(s)
+    s.add_edge_curve(EdgeCurve(EDGE_CIRCLE, rings[0][0], rings[0][0], center, Vec3d(0.0, 1.0, 0.0), R + r))
+    s.add_edge_curve(EdgeCurve(EDGE_CIRCLE, rings[0][nv // 2], rings[0][nv // 2], center, Vec3d(0.0, 1.0, 0.0), R - r))
+    s.bind_face_edge_curves()
     return s^
 
 
@@ -1785,6 +2163,7 @@ def brep_fillet_box(
                 0.0,
             )
             solid.faces[fi].tag = "fillet_cylinder"
+    solid.bind_face_edge_curves()
     return solid^
 
 

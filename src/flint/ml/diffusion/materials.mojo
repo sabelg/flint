@@ -23,10 +23,13 @@ by Flint's GLB loader and any glTF viewer) and a `<name>.material.json` descript
 """
 
 from std.math import sqrt, cos, sin, pi
+from flint.audio.convolution import fft_radix2
 from flint.platform.os import read_bytes, write_bytes, make_dirs
 from flint.assets.image import write_png
 from flint.assets.model import NativeModel, NativeMesh, NativeTexture
 from flint.assets.glb_writer import write_native_glb
+from flint.procedural.pbr_catalog import PeriodicPbrSet, bake_periodic_pbr_maps
+from flint.procedural.textures import TEX_KIND_ALBEDO, TexCanvas
 from flint.ml.tensor import Tensor, fptr_at
 from flint.ml.safetensors import SafeTensors
 from flint.ml.diffusion.nn import Runtime, Act, Conv
@@ -170,9 +173,75 @@ struct PbrMaps(Copyable, Movable):
         m.raw = raw^
         return m^
 
+    def to_periodic_pbr_set(
+        self,
+        material_id: String = "diffusion_material",
+        real_world_size_m: Float32 = Float32(1.0),
+        bump_scale_m: Float32 = Float32(0.03),
+    ) -> PeriodicPbrSet:
+        """Converts diffusion-generated `PbrMaps` into a full `PeriodicPbrSet` with HBAO, bent normals,
+        curvature/cavity aux, Toksvig specular AA, and seam audit (preserving the decoded tangent normal)."""
+        var sz = max(1, self.size)
+        var n = sz * sz
+        var albedo = TexCanvas(sz, sz, 0xFF808080)
+        albedo.map_kind = TEX_KIND_ALBEDO
+        var heights = List[Float32](length=n, fill=Float32(0.5))
+        var roughs = List[Float32](length=n, fill=Float32(0.5))
+        var metals = List[Float32](length=n, fill=Float32(0.0))
+
+        var has_bc = len(self.basecolor) >= n * 3
+        var has_h = len(self.height) >= n
+        var has_r = len(self.roughness) >= n
+        var has_m = len(self.metallic) >= n
+        for i in range(n):
+            if has_bc:
+                var cr = UInt32(Int(_clamp01(self.basecolor[i * 3]) * Float32(255.0) + Float32(0.5)))
+                var cg = UInt32(Int(_clamp01(self.basecolor[i * 3 + 1]) * Float32(255.0) + Float32(0.5)))
+                var cb = UInt32(Int(_clamp01(self.basecolor[i * 3 + 2]) * Float32(255.0) + Float32(0.5)))
+                albedo.pixels[i] = (UInt32(0xFF) << UInt32(24)) | (cr << UInt32(16)) | (cg << UInt32(8)) | cb
+            var hv = _clamp01(self.height[i]) if has_h else Float32(0.5)
+            albedo.heights[i] = hv
+            heights[i] = hv
+            roughs[i] = _clamp01(self.roughness[i]) if has_r else Float32(0.5)
+            metals[i] = _clamp01(self.metallic[i]) if has_m else Float32(0.0)
+
+        var pbr = bake_periodic_pbr_maps(
+            albedo,
+            heights,
+            roughs,
+            metals,
+            real_world_size_m,
+            bump_scale_m,
+            max(3, sz // 24),
+            material_id,
+        )
+        if len(self.normal) >= n * 3:
+            for i in range(n):
+                var nr = UInt32(Int(_clamp01(self.normal[i * 3]) * Float32(255.0) + Float32(0.5)))
+                var ng = UInt32(Int(_clamp01(self.normal[i * 3 + 1]) * Float32(255.0) + Float32(0.5)))
+                var nb = UInt32(Int(_clamp01(self.normal[i * 3 + 2]) * Float32(255.0) + Float32(0.5)))
+                pbr.normal.pixels[i] = (UInt32(0xFF) << UInt32(24)) | (nr << UInt32(16)) | (ng << UInt32(8)) | nb
+        return pbr^
+
 
 def _dft_rows(mut re: List[Float64], mut im: List[Float64], n: Int, inverse: Bool, transpose: Bool):
-    """In-place 1-D DFT of every row (or column) of an n x n complex array (direct O(n^2) per line)."""
+    """In-place 1-D FFT (`flint.audio.convolution.fft_radix2`, O(n log n)) of every row/column of an n×n array,
+    falling back to direct O(n^2) DFT only for non-power-of-two sizes."""
+    if n > 0 and (n & (n - 1)) == 0:
+        var lr = List[Float32](length=n, fill=Float32(0.0))
+        var li = List[Float32](length=n, fill=Float32(0.0))
+        for line in range(n):
+            for j in range(n):
+                var idx = j * n + line if transpose else line * n + j
+                lr[j] = Float32(re[idx])
+                li[j] = Float32(im[idx])
+            fft_radix2(lr, li, inverse)
+            for k in range(n):
+                var idx = k * n + line if transpose else line * n + k
+                re[idx] = Float64(lr[k])
+                im[idx] = Float64(li[k])
+        return
+
     var cs = List[Float64](length=n, fill=0.0)
     var sn = List[Float64](length=n, fill=0.0)
     var sign: Float64 = 1.0 if inverse else -1.0
@@ -180,20 +249,20 @@ def _dft_rows(mut re: List[Float64], mut im: List[Float64], n: Int, inverse: Boo
         var a = 2.0 * pi * Float64(k) / Float64(n)
         cs[k] = cos(a)
         sn[k] = sign * sin(a)
-    var lr = List[Float64](length=n, fill=0.0)
-    var li = List[Float64](length=n, fill=0.0)
+    var lr_d = List[Float64](length=n, fill=0.0)
+    var li_d = List[Float64](length=n, fill=0.0)
     for line in range(n):
         for j in range(n):
             var idx = j * n + line if transpose else line * n + j
-            lr[j] = re[idx]
-            li[j] = im[idx]
+            lr_d[j] = re[idx]
+            li_d[j] = im[idx]
         for k in range(n):
             var sr: Float64 = 0
             var si: Float64 = 0
             var step = 0
             for j in range(n):
-                sr += lr[j] * cs[step] - li[j] * sn[step]
-                si += lr[j] * sn[step] + li[j] * cs[step]
+                sr += lr_d[j] * cs[step] - li_d[j] * sn[step]
+                si += lr_d[j] * sn[step] + li_d[j] * cs[step]
                 step += k
                 if step >= n:
                     step -= n

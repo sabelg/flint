@@ -24,7 +24,10 @@ from flint.procedural.loft_bevel import sweep_profile_rmf_banked
 from flint.procedural.biome_scatter import BiomeExclusionZone
 from flint.procedural.shapes import merge
 from flint.procedural.geology import StrataColumn
-from flint.procedural.fluvial_erosion import apply_fluvial_erosion_inplace
+from flint.procedural.fluvial_erosion import (
+    _priority_flood_receivers_rect,
+    apply_fluvial_erosion_inplace,
+)
 from flint.physics.shapes_v5 import HeightfieldCollider
 
 comptime SPLINE_KIND_ROAD: Int = 0
@@ -992,6 +995,9 @@ struct PagedTerrainTile(Copyable, Movable):
     var hardness: List[Float32]
     var flow_accumulation: List[Float32]
     var wetness: List[Float32]
+    var river_mask: List[Float32]
+    var road_mask: List[Float32]
+    var exclusion_mask: List[Float32]
     var splat_u24: List[UInt32]
     var min_y: Float32
     var max_y: Float32
@@ -1028,6 +1034,9 @@ struct PagedTerrainTile(Copyable, Movable):
         self.hardness = List[Float32](length=n, fill=Float32(0.55))
         self.flow_accumulation = List[Float32](length=n, fill=Float32(0.0))
         self.wetness = List[Float32](length=n, fill=Float32(0.0))
+        self.river_mask = List[Float32](length=n, fill=Float32(0.0))
+        self.road_mask = List[Float32](length=n, fill=Float32(0.0))
+        self.exclusion_mask = List[Float32](length=n, fill=Float32(0.0))
         self.splat_u24 = List[UInt32](length=n, fill=UInt32(0))
         self.min_y = Float32(0.0)
         self.max_y = Float32(0.0)
@@ -1116,6 +1125,9 @@ struct PagedTerrainTile(Copyable, Movable):
                 tf.sediment[dst] = self.sediment[src]
                 tf.flow_accumulation[dst] = self.flow_accumulation[src]
                 tf.wetness[dst] = self.wetness[src]
+                tf.river_mask[dst] = self.river_mask[src]
+                tf.road_mask[dst] = self.road_mask[src]
+                tf.exclusion_mask[dst] = self.exclusion_mask[src]
                 tf.splat_u24[dst] = self.splat_u24[src]
         return tf^
 
@@ -1472,11 +1484,17 @@ struct PagedTerrainAtlas(Copyable, Movable):
                     var sm = (self.tiles[l_i].sediment[li] + self.tiles[r_i].sediment[ri]) * Float32(0.5)
                     var fm = (self.tiles[l_i].flow_accumulation[li] + self.tiles[r_i].flow_accumulation[ri]) * Float32(0.5)
                     var wm = (self.tiles[l_i].wetness[li] + self.tiles[r_i].wetness[ri]) * Float32(0.5)
+                    var rvm = max(self.tiles[l_i].river_mask[li], self.tiles[r_i].river_mask[ri])
+                    var rdm = max(self.tiles[l_i].road_mask[li], self.tiles[r_i].road_mask[ri])
+                    var exm = max(self.tiles[l_i].exclusion_mask[li], self.tiles[r_i].exclusion_mask[ri])
                     self.tiles[l_i].heights[li] = hm; self.tiles[r_i].heights[ri] = hm
                     self.tiles[l_i].bedrock[li] = bm; self.tiles[r_i].bedrock[ri] = bm
                     self.tiles[l_i].sediment[li] = sm; self.tiles[r_i].sediment[ri] = sm
                     self.tiles[l_i].flow_accumulation[li] = fm; self.tiles[r_i].flow_accumulation[ri] = fm
                     self.tiles[l_i].wetness[li] = wm; self.tiles[r_i].wetness[ri] = wm
+                    self.tiles[l_i].river_mask[li] = rvm; self.tiles[r_i].river_mask[ri] = rvm
+                    self.tiles[l_i].road_mask[li] = rdm; self.tiles[r_i].road_mask[ri] = rdm
+                    self.tiles[l_i].exclusion_mask[li] = exm; self.tiles[r_i].exclusion_mask[ri] = exm
                     synced += 2
 
         # 2. Average shared north-south seams (cz = core on bottom <-> cz = 0 on top)
@@ -1492,11 +1510,17 @@ struct PagedTerrainAtlas(Copyable, Movable):
                     var sm = (self.tiles[d_i].sediment[di] + self.tiles[u_i].sediment[ui]) * Float32(0.5)
                     var fm = (self.tiles[d_i].flow_accumulation[di] + self.tiles[u_i].flow_accumulation[ui]) * Float32(0.5)
                     var wm = (self.tiles[d_i].wetness[di] + self.tiles[u_i].wetness[ui]) * Float32(0.5)
+                    var rvm = max(self.tiles[d_i].river_mask[di], self.tiles[u_i].river_mask[ui])
+                    var rdm = max(self.tiles[d_i].road_mask[di], self.tiles[u_i].road_mask[ui])
+                    var exm = max(self.tiles[d_i].exclusion_mask[di], self.tiles[u_i].exclusion_mask[ui])
                     self.tiles[d_i].heights[di] = hm; self.tiles[u_i].heights[ui] = hm
                     self.tiles[d_i].bedrock[di] = bm; self.tiles[u_i].bedrock[ui] = bm
                     self.tiles[d_i].sediment[di] = sm; self.tiles[u_i].sediment[ui] = sm
                     self.tiles[d_i].flow_accumulation[di] = fm; self.tiles[u_i].flow_accumulation[ui] = fm
                     self.tiles[d_i].wetness[di] = wm; self.tiles[u_i].wetness[ui] = wm
+                    self.tiles[d_i].river_mask[di] = rvm; self.tiles[u_i].river_mask[ui] = rvm
+                    self.tiles[d_i].road_mask[di] = rdm; self.tiles[u_i].road_mask[ui] = rdm
+                    self.tiles[d_i].exclusion_mask[di] = exm; self.tiles[u_i].exclusion_mask[ui] = exm
                     synced += 2
 
         # 3. Sync 4-way tile corner vertices so diagonal seams match identically
@@ -1576,7 +1600,8 @@ struct PagedTerrainAtlas(Copyable, Movable):
         return synced
 
     def _propagate_global_coarse_watershed(mut self):
-        """Phase 1 coarse global watershed pass across all tiles so river drainage area flows seamlessly across tile borders."""
+        """Phase 1 O(N log N) priority-flood global watershed across all tiles via `_priority_flood_receivers_rect`
+        so river drainage area flows seamlessly across tile borders and pits."""
         var sub = 4
         var gx_n = self.tiles_x * sub + 1
         var gz_n = self.tiles_z * sub + 1
@@ -1590,47 +1615,18 @@ struct PagedTerrainAtlas(Copyable, Movable):
                 var wx = self.origin.x + Float32(gx) * (wx_span / Float32(max(1, gx_n - 1)))
                 ch[gz * gx_n + gx] = self.sample_height(wx, wz)
 
-        # Sort indices descending by elevation for acyclic D8 global accumulation
-        var order = List[Int](capacity=n_tot)
-        for i in range(n_tot):
-            order.append(i)
-        for i in range(1, n_tot):
-            var k = order[i]
-            var kh = ch[k]
-            var j = i - 1
-            while j >= 0 and ch[order[j]] < kh:
-                order[j + 1] = order[j]
-                j -= 1
-            order[j + 1] = k
+        # O(N log N) Priority-Flood depression-filling receivers + topological order
+        var pf = _priority_flood_receivers_rect(ch, gx_n, gz_n)
+        ref receiver = pf[0]
+        ref topo = pf[1]
 
         var cell_area = (wx_span / Float32(max(1, gx_n - 1))) * (wz_span / Float32(max(1, gz_n - 1)))
         var accum = List[Float32](length=n_tot, fill=cell_area)
-        for oi in range(n_tot):
-            var idx = order[oi]
-            var cx = idx % gx_n
-            var cz = idx // gx_n
-            var h0 = ch[idx]
-            var best_nb = -1
-            var best_drop = Float32(0.0)
-            for dz in range(-1, 2):
-                var nz = cz + dz
-                if nz < 0 or nz >= gz_n:
-                    continue
-                for dx in range(-1, 2):
-                    if dx == 0 and dz == 0:
-                        continue
-                    var nx = cx + dx
-                    if nx < 0 or nx >= gx_n:
-                        continue
-                    var nidx = nz * gx_n + nx
-                    var drop = h0 - ch[nidx]
-                    if dx != 0 and dz != 0:
-                        drop *= Float32(0.70710678)
-                    if drop > best_drop:
-                        best_drop = drop
-                        best_nb = nidx
-            if best_nb >= 0:
-                accum[best_nb] += accum[idx]
+        for ti in range(len(topo) - 1, -1, -1):
+            var c = topo[ti]
+            var rec = receiver[c]
+            if rec >= 0 and rec != c:
+                accum[rec] += accum[c]
 
         # Seed each tile's flow_accumulation & baseline wetness from global watershed
         var inv_wx = Float32(gx_n - 1) / max(Float32(1.0), wx_span)
@@ -1814,54 +1810,104 @@ struct PagedTerrainAtlas(Copyable, Movable):
                         self.tiles[ti].sediment[fidx] += sed
                         stats.total_deposited += Float64(sed)
 
-            # Drain cross-tile handed-off hydraulic droplets across destination tiles
-            for hi in range(len(handoff_ti)):
-                var ti = handoff_ti[hi]
-                var st = self.tiles[ti].stride
-                var px = handoff_px[hi]; var pz = handoff_pz[hi]
-                var vx = handoff_vx[hi]; var vz = handoff_vz[hi]
-                var speed = handoff_spd[hi]; var water = handoff_wat[hi]; var sed = handoff_sed[hi]
-                var n_st = handoff_stp[hi]
-                for _ in range(n_st):
-                    var x0 = max(1, min(st - 2, Int(floor(px))))
-                    var z0 = max(1, min(st - 2, Int(floor(pz))))
-                    var idx = z0 * st + x0
-                    var gx = (self.tiles[ti].heights[idx + 1] - self.tiles[ti].heights[idx - 1]) * Float32(0.5)
-                    var gz = (self.tiles[ti].heights[idx + st] - self.tiles[ti].heights[idx - st]) * Float32(0.5)
-                    vx = vx * Float32(0.1) - gx * Float32(0.9)
-                    vz = vz * Float32(0.1) - gz * Float32(0.9)
-                    var vl = sqrt(vx * vx + vz * vz)
-                    if vl < Float32(1.0e-5):
-                        break
-                    vx /= vl; vz /= vl
-                    var nx = px + vx; var nz = pz + vz
-                    if nx < Float32(1.0) or nx >= Float32(st - 2) or nz < Float32(1.0) or nz >= Float32(st - 2):
-                        break
-                    var nidx = Int(floor(nz)) * st + Int(floor(nx))
-                    var dh = self.tiles[ti].heights[nidx] - self.tiles[ti].heights[idx]
-                    var cap = max(Float32(0.01), -dh * speed * water * Float32(3.5))
-                    if sed > cap or dh > Float32(0.0):
-                        var dep = min(sed, dh) if dh > Float32(0.0) else (sed - cap) * Float32(0.3)
-                        self.tiles[ti].heights[idx] += dep
-                        self.tiles[ti].sediment[idx] += dep
-                        sed -= dep
-                        stats.total_deposited += Float64(dep)
-                    else:
-                        var erod_mul = max(Float32(0.15), Float32(1.12) - self.tiles[ti].hardness[idx] * Float32(0.95))
-                        var amt = min((cap - sed) * Float32(0.22) * erod_mul, -dh * Float32(0.85))
-                        self.tiles[ti].heights[idx] -= amt
-                        sed += amt
-                        stats.total_eroded += Float64(amt)
-                    self.tiles[ti].wetness[idx] = min(Float32(1.0), self.tiles[ti].wetness[idx] + water * Float32(0.05))
-                    speed = sqrt(max(Float32(0.01), speed * speed + max(Float32(0.0), -dh) * Float32(4.0)))
-                    water *= Float32(0.96)
-                    px = nx; pz = nz
-                    stats.steps_executed += 1
-                if sed > Float32(0.0):
-                    var fidx = max(1, min(st - 2, Int(floor(pz)))) * st + max(1, min(st - 2, Int(floor(px))))
-                    self.tiles[ti].heights[fidx] += sed
-                    self.tiles[ti].sediment[fidx] += sed
-                    stats.total_deposited += Float64(sed)
+            # Multi-hop drain of cross-tile handed-off hydraulic droplets across adjacent tiles
+            var hop = 0
+            while len(handoff_ti) > 0 and hop < 8:
+                hop += 1
+                var next_ti = List[Int]()
+                var next_px = List[Float32]()
+                var next_pz = List[Float32]()
+                var next_vx = List[Float32]()
+                var next_vz = List[Float32]()
+                var next_spd = List[Float32]()
+                var next_wat = List[Float32]()
+                var next_sed = List[Float32]()
+                var next_stp = List[Int]()
+                for hi in range(len(handoff_ti)):
+                    var ti = handoff_ti[hi]
+                    var st = self.tiles[ti].stride
+                    var h_off = self.tiles[ti].halo
+                    var core = self.tile_core
+                    var tx_i = ti % self.tiles_x
+                    var tz_i = ti // self.tiles_x
+                    var px = handoff_px[hi]; var pz = handoff_pz[hi]
+                    var vx = handoff_vx[hi]; var vz = handoff_vz[hi]
+                    var speed = handoff_spd[hi]; var water = handoff_wat[hi]; var sed = handoff_sed[hi]
+                    var n_st = handoff_stp[hi]
+                    var re_handed = False
+                    for step_h in range(n_st):
+                        var x0 = max(1, min(st - 2, Int(floor(px))))
+                        var z0 = max(1, min(st - 2, Int(floor(pz))))
+                        var idx = z0 * st + x0
+                        var gx = (self.tiles[ti].heights[idx + 1] - self.tiles[ti].heights[idx - 1]) * Float32(0.5)
+                        var gz = (self.tiles[ti].heights[idx + st] - self.tiles[ti].heights[idx - st]) * Float32(0.5)
+                        vx = vx * Float32(0.1) - gx * Float32(0.9)
+                        vz = vz * Float32(0.1) - gz * Float32(0.9)
+                        var vl = sqrt(vx * vx + vz * vz)
+                        if vl < Float32(1.0e-5):
+                            break
+                        vx /= vl; vz /= vl
+                        var nx = px + vx; var nz = pz + vz
+                        var dtx = 0; var dtz = 0
+                        if nx < Float32(h_off):
+                            dtx = -1
+                        elif nx >= Float32(h_off + core):
+                            dtx = 1
+                        if nz < Float32(h_off):
+                            dtz = -1
+                        elif nz >= Float32(h_off + core):
+                            dtz = 1
+                        if (dtx != 0 or dtz != 0) and (n_st - step_h) > 1:
+                            var ntx = tx_i + dtx
+                            var ntz = tz_i + dtz
+                            if ntx >= 0 and ntx < self.tiles_x and ntz >= 0 and ntz < self.tiles_z:
+                                next_ti.append(self.tile_index(ntx, ntz))
+                                next_px.append(max(Float32(1.0), min(Float32(st - 2), nx - Float32(dtx * core))))
+                                next_pz.append(max(Float32(1.0), min(Float32(st - 2), nz - Float32(dtz * core))))
+                                next_vx.append(vx); next_vz.append(vz)
+                                next_spd.append(speed); next_wat.append(water); next_sed.append(sed)
+                                next_stp.append(n_st - step_h - 1)
+                                re_handed = True
+                                break
+                        if nx < Float32(1.0) or nx >= Float32(st - 2) or nz < Float32(1.0) or nz >= Float32(st - 2):
+                            break
+                        var nidx = Int(floor(nz)) * st + Int(floor(nx))
+                        var dh = self.tiles[ti].heights[nidx] - self.tiles[ti].heights[idx]
+                        var cap = max(Float32(0.01), -dh * speed * water * Float32(3.5))
+                        if sed > cap or dh > Float32(0.0):
+                            var dep = min(sed, dh) if dh > Float32(0.0) else (sed - cap) * Float32(0.3)
+                            self.tiles[ti].heights[idx] += dep
+                            self.tiles[ti].sediment[idx] += dep
+                            sed -= dep
+                            stats.total_deposited += Float64(dep)
+                        else:
+                            var erod_mul = max(Float32(0.15), Float32(1.12) - self.tiles[ti].hardness[idx] * Float32(0.95))
+                            var amt = min((cap - sed) * Float32(0.22) * erod_mul, -dh * Float32(0.85))
+                            self.tiles[ti].heights[idx] -= amt
+                            var s_take = min(self.tiles[ti].sediment[idx], amt)
+                            self.tiles[ti].sediment[idx] -= s_take
+                            self.tiles[ti].bedrock[idx] -= (amt - s_take)
+                            sed += amt
+                            stats.total_eroded += Float64(amt)
+                        self.tiles[ti].wetness[idx] = min(Float32(1.0), self.tiles[ti].wetness[idx] + water * Float32(0.05))
+                        speed = sqrt(max(Float32(0.01), speed * speed + max(Float32(0.0), -dh) * Float32(4.0)))
+                        water *= Float32(0.96)
+                        px = nx; pz = nz
+                        stats.steps_executed += 1
+                    if not re_handed and sed > Float32(0.0):
+                        var fidx = max(1, min(st - 2, Int(floor(pz)))) * st + max(1, min(st - 2, Int(floor(px))))
+                        self.tiles[ti].heights[fidx] += sed
+                        self.tiles[ti].sediment[fidx] += sed
+                        stats.total_deposited += Float64(sed)
+                handoff_ti = next_ti^
+                handoff_px = next_px^
+                handoff_pz = next_pz^
+                handoff_vx = next_vx^
+                handoff_vz = next_vz^
+                handoff_spd = next_spd^
+                handoff_wat = next_wat^
+                handoff_sed = next_sed^
+                handoff_stp = next_stp^
 
             for ti in range(len(self.tiles)):
                 var st = self.tiles[ti].stride
@@ -1967,23 +2013,181 @@ struct PagedTerrainAtlas(Copyable, Movable):
         self._select_cdlod_rec(0, 0, root_span, root_lod, camera_pos, base_r, morph_start_ratio, nodes)
         return nodes^
 
+    def sample_river_mask(self, wx: Float32, wz: Float32) -> Float32:
+        var tile_span = Float32(self.tile_core) * self.cell_size
+        var tx = max(0, min(self.tiles_x - 1, Int(floor((wx - self.origin.x) / tile_span))))
+        var tz = max(0, min(self.tiles_z - 1, Int(floor((wz - self.origin.z) / tile_span))))
+        ref t = self.tiles[self.tile_index(tx, tz)]
+        var cx = max(0, min(t.core_size, Int(floor((wx - t.origin.x) / t.cell_size + Float32(0.5)))))
+        var cz = max(0, min(t.core_size, Int(floor((wz - t.origin.z) / t.cell_size + Float32(0.5)))))
+        return t.river_mask[t.core_idx(cx, cz)]
+
+    def to_global_terrain_field(self, max_dim: Int = 96) -> TerrainField:
+        """Samples the entire multi-tile `PagedTerrainAtlas` into a single global `TerrainField`
+        (heights, wetness, river_mask, road_mask, exclusion_mask, splats) for downstream world ops."""
+        var sx = self.world_size_x_m()
+        var sz = self.world_size_z_m()
+        var target_nx = min(max(8, max_dim), self.total_samples_x())
+        var target_nz = min(max(8, max_dim), self.total_samples_z())
+        var cs_x = sx / Float32(max(1, target_nx - 1))
+        var cs_z = sz / Float32(max(1, target_nz - 1))
+        var cs = max(Float32(0.25), (cs_x + cs_z) * Float32(0.5))
+        var nx = max(4, Int(floor(sx / cs)) + 1)
+        var nz = max(4, Int(floor(sz / cs)) + 1)
+        var tf = TerrainField(nx, nz, cs, self.origin)
+        var tile_span = Float32(self.tile_core) * self.cell_size
+        for gz in range(nz):
+            var wz = self.origin.z + Float32(gz) * cs
+            var tz = max(0, min(self.tiles_z - 1, Int(floor((wz - self.origin.z) / tile_span))))
+            for gx in range(nx):
+                var wx = self.origin.x + Float32(gx) * cs
+                var tx = max(0, min(self.tiles_x - 1, Int(floor((wx - self.origin.x) / tile_span))))
+                ref t = self.tiles[self.tile_index(tx, tz)]
+                var cx = max(0, min(t.core_size, Int(floor((wx - t.origin.x) / t.cell_size + Float32(0.5)))))
+                var cz = max(0, min(t.core_size, Int(floor((wz - t.origin.z) / t.cell_size + Float32(0.5)))))
+                var ti = t.core_idx(cx, cz)
+                var dst = gz * nx + gx
+                tf.heights[dst] = t.sample_height(wx, wz)
+                tf.sediment[dst] = t.sediment[ti]
+                tf.flow_accumulation[dst] = t.flow_accumulation[ti]
+                tf.wetness[dst] = t.wetness[ti]
+                tf.river_mask[dst] = t.river_mask[ti]
+                tf.road_mask[dst] = t.road_mask[ti]
+                tf.exclusion_mask[dst] = t.exclusion_mask[ti]
+        tf.compute_splat_weights_u24()
+        return tf^
+
+    def build_block_lod_mesh(
+        self,
+        tx0: Int,
+        tz0: Int,
+        span_tiles: Int,
+        lod_level: Int,
+        morph_factor: Float32 = Float32(0.0),
+        skirt_depth: Float32 = Float32(4.0),
+    ) -> NativeMesh:
+        """Builds a single coalesced coarse CDLOD mesh spanning `span_tiles x span_tiles` tiles."""
+        var tx1 = min(self.tiles_x, tx0 + max(1, span_tiles))
+        var tz1 = min(self.tiles_z, tz0 + max(1, span_tiles))
+        if tx1 <= tx0 or tz1 <= tz0:
+            return NativeMesh()
+        if tx1 - tx0 == 1 and tz1 - tz0 == 1:
+            return self.tiles[self.tile_index(tx0, tz0)].build_lod_mesh(lod_level, morph_factor, skirt_depth)
+
+        var tile_span = Float32(self.tile_core) * self.cell_size
+        var min_x = self.origin.x + Float32(tx0) * tile_span
+        var min_z = self.origin.z + Float32(tz0) * tile_span
+        var span_x = Float32(tx1 - tx0) * tile_span
+        var span_z = Float32(tz1 - tz0) * tile_span
+        var quads_x = max(4, min(self.tile_core, (self.tile_core * (tx1 - tx0)) // max(1, 1 << min(5, max(0, lod_level)))))
+        var quads_z = max(4, min(self.tile_core, (self.tile_core * (tz1 - tz0)) // max(1, 1 << min(5, max(0, lod_level)))))
+        var nx = quads_x + 1
+        var nz = quads_z + 1
+        var dx = span_x / Float32(quads_x)
+        var dz = span_z / Float32(quads_z)
+        var morph = _clamp_f32(morph_factor, Float32(0.0), Float32(1.0), Float32(0.0))
+
+        var mesh = NativeMesh()
+        mesh.name = "cdlod_block_" + String(tx0) + "_" + String(tz0) + "_s" + String(span_tiles) + "_l" + String(lod_level)
+        var hs = List[Float32](capacity=nx * nz)
+        for iz in range(nz):
+            var wz = min_z + Float32(iz) * dz
+            for ix in range(nx):
+                var wx = min_x + Float32(ix) * dx
+                hs.append(self.sample_height(wx, wz))
+
+        # Apply CDLOD geomorphing on odd vertices toward parent-level interpolation
+        if morph > Float32(1.0e-3):
+            for iz in range(nz):
+                for ix in range(nx):
+                    var odd_x = (ix & 1) != 0 and ix > 0 and ix < nx - 1
+                    var odd_z = (iz & 1) != 0 and iz > 0 and iz < nz - 1
+                    if odd_x and odd_z:
+                        var parent_h = (
+                            hs[(iz - 1) * nx + (ix - 1)]
+                            + hs[(iz - 1) * nx + (ix + 1)]
+                            + hs[(iz + 1) * nx + (ix - 1)]
+                            + hs[(iz + 1) * nx + (ix + 1)]
+                        ) * Float32(0.25)
+                        hs[iz * nx + ix] = hs[iz * nx + ix] + (parent_h - hs[iz * nx + ix]) * morph
+                    elif odd_x:
+                        var parent_h = (hs[iz * nx + (ix - 1)] + hs[iz * nx + (ix + 1)]) * Float32(0.5)
+                        hs[iz * nx + ix] = hs[iz * nx + ix] + (parent_h - hs[iz * nx + ix]) * morph
+                    elif odd_z:
+                        var parent_h = (hs[(iz - 1) * nx + ix] + hs[(iz + 1) * nx + ix]) * Float32(0.5)
+                        hs[iz * nx + ix] = hs[iz * nx + ix] + (parent_h - hs[iz * nx + ix]) * morph
+
+        for iz in range(nz):
+            var wz = min_z + Float32(iz) * dz
+            var zm = max(0, iz - 1); var zp = min(nz - 1, iz + 1)
+            for ix in range(nx):
+                var wx = min_x + Float32(ix) * dx
+                var xm = max(0, ix - 1); var xp = min(nx - 1, ix + 1)
+                var h = hs[iz * nx + ix]
+                var gx = (hs[iz * nx + xp] - hs[iz * nx + xm]) / max(Float32(0.1), Float32(xp - xm) * dx)
+                var gz = (hs[zp * nx + ix] - hs[zm * nx + ix]) / max(Float32(0.1), Float32(zp - zm) * dz)
+                var n = Vec3(-gx, Float32(1.0), -gz).normalized()
+                mesh.positions.append(wx); mesh.positions.append(h); mesh.positions.append(wz)
+                mesh.normals.append(n.x); mesh.normals.append(n.y); mesh.normals.append(n.z)
+                mesh.texcoords.append(Float32(ix) / Float32(quads_x))
+                mesh.texcoords.append(Float32(iz) / Float32(quads_z))
+                mesh.colors.append(UInt8(128)); mesh.colors.append(UInt8(152))
+                mesh.colors.append(UInt8(116)); mesh.colors.append(UInt8(255))
+
+        for iz in range(quads_z):
+            for ix in range(quads_x):
+                var i00 = iz * nx + ix
+                var i10 = i00 + 1
+                var i01 = i00 + nx
+                var i11 = i01 + 1
+                mesh.indices.append(i00); mesh.indices.append(i01); mesh.indices.append(i10)
+                mesh.indices.append(i10); mesh.indices.append(i01); mesh.indices.append(i11)
+
+        # Drop vertical perimeter skirts to guarantee zero cracks against finer neighbor nodes
+        if skirt_depth > Float32(1.0e-3):
+            var base_v = nx * nz
+            var border_idx = List[Int]()
+            for ix in range(nx):
+                border_idx.append(ix)
+            for iz in range(1, nz):
+                border_idx.append(iz * nx + (nx - 1))
+            for ix in range(nx - 2, -1, -1):
+                border_idx.append((nz - 1) * nx + ix)
+            for iz in range(nz - 2, 0, -1):
+                border_idx.append(iz * nx)
+            var nb = len(border_idx)
+            for k in range(nb):
+                var vi = border_idx[k]
+                mesh.positions.append(mesh.positions[vi * 3 + 0])
+                mesh.positions.append(mesh.positions[vi * 3 + 1] - skirt_depth)
+                mesh.positions.append(mesh.positions[vi * 3 + 2])
+                mesh.normals.append(mesh.normals[vi * 3 + 0])
+                mesh.normals.append(mesh.normals[vi * 3 + 1])
+                mesh.normals.append(mesh.normals[vi * 3 + 2])
+                mesh.texcoords.append(mesh.texcoords[vi * 2 + 0])
+                mesh.texcoords.append(mesh.texcoords[vi * 2 + 1])
+                mesh.colors.append(UInt8(100)); mesh.colors.append(UInt8(118))
+                mesh.colors.append(UInt8(92)); mesh.colors.append(UInt8(255))
+            for k in range(nb):
+                var kn = (k + 1) % nb
+                var t0 = border_idx[k]; var t1 = border_idx[kn]
+                var b0 = base_v + k; var b1 = base_v + kn
+                mesh.indices.append(t0); mesh.indices.append(b0); mesh.indices.append(t1)
+                mesh.indices.append(t1); mesh.indices.append(b0); mesh.indices.append(b1)
+        return mesh^
+
     def build_cdlod_mesh(
         self,
         camera_pos: Vec3,
         lod_range_base: Float32 = Float32(320.0),
         skirt_depth: Float32 = Float32(4.0),
     ) -> NativeMesh:
-        """Builds a complete crack-free skirted CDLOD mesh for all tiles using selected LODs."""
+        """Builds a complete crack-free skirted CDLOD mesh coalescing coarse `span_tiles > 1` blocks."""
         var nodes = self.select_cdlod_nodes(camera_pos, lod_range_base, Float32(0.7))
         var parts = List[NativeMesh]()
         for ni in range(len(nodes)):
             var nd = nodes[ni]
-            var tx1 = min(self.tiles_x, nd.tile_x + nd.span_tiles)
-            var tz1 = min(self.tiles_z, nd.tile_z + nd.span_tiles)
-            for tz in range(nd.tile_z, tz1):
-                for tx in range(nd.tile_x, tx1):
-                    var ti = self.tile_index(tx, tz)
-                    parts.append(self.tiles[ti].build_lod_mesh(nd.lod_level, nd.morph_factor, skirt_depth))
+            parts.append(self.build_block_lod_mesh(nd.tile_x, nd.tile_z, nd.span_tiles, nd.lod_level, nd.morph_factor, skirt_depth))
         if len(parts) == 0:
             return NativeMesh()
         return merge(parts)
@@ -1993,36 +2197,172 @@ struct PagedTerrainAtlas(Copyable, Movable):
         return self.tiles[self.tile_index(tx, tz)].to_terrain_field()
 
     def carve_splines(mut self, splines: SplineNetworkGraph) -> SplineCarveResult:
-        """Carves a `SplineNetworkGraph` (rivers, roads, bridges) across ALL tiles of this
-        `PagedTerrainAtlas` and synchronizes tile halos so carved corridors cross borders seamlessly."""
+        """Evaluates `SplineNetworkGraph` GLOBALLY across tile seams (continuous rivers, roads & bridges)
+        and stamps `heights`, `river_mask`, `road_mask`, `wetness`, and `exclusion_mask` into all
+        overlapping tiles before halo synchronization."""
         var combined = SplineCarveResult()
         var road_parts = List[NativeMesh]()
         var river_parts = List[NativeMesh]()
         var bridge_parts = List[NativeMesh]()
-        for ti in range(len(self.tiles)):
-            var tf = self.tiles[ti].to_terrain_field()
-            var tile_res = splines.carve(tf)
-            # Write carved heights & wetness back into tile core
-            var core = self.tile_core
-            for cz in range(core + 1):
-                for cx in range(core + 1):
-                    var tidx = self.tiles[ti].core_idx(cx, cz)
-                    var fidx = cz * tf.nx + cx
-                    self.tiles[ti].heights[tidx] = tf.heights[fidx]
-                    self.tiles[ti].wetness[tidx] = max(self.tiles[ti].wetness[tidx], tf.wetness[fidx])
-                    if tf.river_mask[fidx] > Float32(0.1):
-                        self.tiles[ti].wetness[tidx] = max(self.tiles[ti].wetness[tidx], tf.river_mask[fidx])
-            if tile_res.road_mesh.triangle_count() > 0:
-                road_parts.append(tile_res.road_mesh.copy())
-            if tile_res.river_water_mesh.triangle_count() > 0:
-                river_parts.append(tile_res.river_water_mesh.copy())
-            if tile_res.bridge_mesh.triangle_count() > 0:
-                bridge_parts.append(tile_res.bridge_mesh.copy())
-            for ei in range(len(tile_res.exclusion_zones)):
-                combined.exclusion_zones.append(tile_res.exclusion_zones[ei].copy())
-            combined.bridge_count += tile_res.bridge_count
-            combined.river_sample_count += tile_res.river_sample_count
-            combined.road_sample_count += tile_res.road_sample_count
+        var tile_span = Float32(self.tile_core) * self.cell_size
+
+        # Pass 1: Global river evaluation & cross-tile stamping
+        for s_idx in range(len(splines.splines)):
+            ref sp = splines.splines[s_idx]
+            if sp.kind != SPLINE_KIND_RIVER or len(sp.control_points) < 2:
+                continue
+            var pts = sample_catmull_rom_polyline(sp.control_points, sp.subdivisions)
+            if len(pts) < 2:
+                continue
+            combined.river_sample_count += len(pts)
+            var water_pts = List[Vec3](capacity=len(pts))
+            var running_y = self.sample_height(pts[0].x, pts[0].z)
+            for k in range(len(pts)):
+                var ty = self.sample_height(pts[k].x, pts[k].z)
+                if ty < running_y:
+                    running_y = ty
+                var bed_y = running_y - sp.carve_depth
+                water_pts.append(Vec3(pts[k].x, bed_y + sp.carve_depth * Float32(0.68), pts[k].z))
+                pts[k] = Vec3(pts[k].x, bed_y, pts[k].z)
+
+            var total_r = sp.half_width + sp.shoulder_width
+            for k in range(len(pts) - 1):
+                var a = pts[k]; var b = pts[k + 1]
+                combined.exclusion_zones.append(
+                    BiomeExclusionZone.corridor_xz(a, b, sp.half_width + sp.shoulder_width * Float32(0.5))
+                )
+                var tx0 = max(0, Int(floor((min(a.x, b.x) - total_r - self.origin.x) / tile_span)))
+                var tx1 = min(self.tiles_x - 1, Int(floor((max(a.x, b.x) + total_r - self.origin.x) / tile_span)))
+                var tz0 = max(0, Int(floor((min(a.z, b.z) - total_r - self.origin.z) / tile_span)))
+                var tz1 = min(self.tiles_z - 1, Int(floor((max(a.z, b.z) + total_r - self.origin.z) / tile_span)))
+                for tz in range(tz0, tz1 + 1):
+                    for tx in range(tx0, tx1 + 1):
+                        var ti = self.tile_index(tx, tz)
+                        var core = self.tile_core
+                        var cs = self.tiles[ti].cell_size
+                        var ox = self.tiles[ti].origin.x
+                        var oz = self.tiles[ti].origin.z
+                        var ix0 = max(0, Int(floor((min(a.x, b.x) - total_r - ox) / cs)))
+                        var ix1 = min(core, Int(ceil((max(a.x, b.x) + total_r - ox) / cs)))
+                        var iz0 = max(0, Int(floor((min(a.z, b.z) - total_r - oz) / cs)))
+                        var iz1 = min(core, Int(ceil((max(a.z, b.z) + total_r - oz) / cs)))
+                        for cz in range(iz0, iz1 + 1):
+                            var wz = oz + Float32(cz) * cs
+                            for cx in range(ix0, ix1 + 1):
+                                var wx = ox + Float32(cx) * cs
+                                var dt = _closest_dist_to_segment_xz(wx, wz, a, b)
+                                if dt[0] <= total_r:
+                                    var target_bed = a.y + (b.y - a.y) * dt[1]
+                                    var w = Float32(1.0) - _smoothstep(sp.half_width * Float32(0.4), total_r, dt[0])
+                                    var ci = self.tiles[ti].core_idx(cx, cz)
+                                    var cur_h = self.tiles[ti].heights[ci]
+                                    self.tiles[ti].heights[ci] = min(cur_h, cur_h + (target_bed - cur_h) * w)
+                                    self.tiles[ti].river_mask[ci] = max(self.tiles[ti].river_mask[ci], w)
+                                    self.tiles[ti].wetness[ci] = max(self.tiles[ti].wetness[ci], min(Float32(1.0), w * Float32(1.3)))
+                                    self.tiles[ti].exclusion_mask[ci] = max(self.tiles[ti].exclusion_mask[ci], w)
+
+            var banks = List[Float32](length=len(water_pts), fill=Float32(0.0))
+            var prof = _build_ribbon_profile(sp.half_width * Float32(0.92), Float32(0.18))
+            var rmesh = sweep_profile_rmf_banked(
+                water_pts, prof, banks, False, True, Vec3(0.0, 1.0, 0.0), 0.25, 0.25, True, 0xFFCC7733
+            )
+            if rmesh.vertex_count() > 0:
+                river_parts.append(rmesh^)
+
+        # Pass 2: Global road evaluation, bridge detection across tile seams & stamping
+        for s_idx in range(len(splines.splines)):
+            ref sp = splines.splines[s_idx]
+            if sp.kind != SPLINE_KIND_ROAD or len(sp.control_points) < 2:
+                continue
+            var pts = sample_catmull_rom_polyline(sp.control_points, sp.subdivisions)
+            if len(pts) < 2:
+                continue
+            combined.road_sample_count += len(pts)
+            var is_bridge = List[Bool](length=len(pts), fill=False)
+            var road_pts = List[Vec3](capacity=len(pts))
+            for k in range(len(pts)):
+                var ty = self.sample_height(pts[k].x, pts[k].z)
+                var over_river = self.sample_river_mask(pts[k].x, pts[k].z) > Float32(0.25)
+                var over_ravine = (pts[k].y - ty) > sp.bridge_clearance and abs(pts[k].y) > Float32(1.0e-4)
+                is_bridge[k] = over_river or over_ravine
+                road_pts.append(Vec3(pts[k].x, pts[k].y if over_ravine else (ty + Float32(0.08)), pts[k].z))
+
+            var k = 0
+            while k < len(road_pts):
+                if is_bridge[k]:
+                    var start_b = k
+                    while k < len(road_pts) and is_bridge[k]:
+                        k += 1
+                    var end_b = k - 1
+                    var a_idx = max(0, start_b - 1)
+                    var b_idx = min(len(road_pts) - 1, end_b + 1)
+                    var y_start = road_pts[a_idx].y
+                    var y_end = road_pts[b_idx].y
+                    var span_len = max(1, b_idx - a_idx)
+                    var arch_pts = List[Vec3]()
+                    for j in range(a_idx, b_idx + 1):
+                        var u = Float32(j - a_idx) / Float32(span_len)
+                        var arch = Float32(4.0) * u * (Float32(1.0) - u) * sp.bridge_clearance
+                        var by = y_start + (y_end - y_start) * u + arch + Float32(0.35)
+                        road_pts[j] = Vec3(road_pts[j].x, by, road_pts[j].z)
+                        arch_pts.append(road_pts[j])
+                    if len(arch_pts) >= 2:
+                        var b_banks = List[Float32](length=len(arch_pts), fill=Float32(0.0))
+                        var b_prof = _build_ribbon_profile(sp.half_width * Float32(1.05), Float32(0.45), Float32(0.85))
+                        var bmesh = sweep_profile_rmf_banked(
+                            arch_pts, b_prof, b_banks, False, True, Vec3(0.0, 1.0, 0.0), 0.3, 0.3, True, 0xFF888480
+                        )
+                        if bmesh.vertex_count() > 0:
+                            bridge_parts.append(bmesh^)
+                            combined.bridge_count += 1
+                else:
+                    k += 1
+
+            var total_r = sp.half_width + sp.shoulder_width
+            for seg in range(len(road_pts) - 1):
+                var a = road_pts[seg]; var b = road_pts[seg + 1]
+                combined.exclusion_zones.append(
+                    BiomeExclusionZone.corridor_xz(a, b, sp.half_width + sp.shoulder_width * Float32(0.5))
+                )
+                if is_bridge[seg] and is_bridge[seg + 1]:
+                    continue
+                var tx0 = max(0, Int(floor((min(a.x, b.x) - total_r - self.origin.x) / tile_span)))
+                var tx1 = min(self.tiles_x - 1, Int(floor((max(a.x, b.x) + total_r - self.origin.x) / tile_span)))
+                var tz0 = max(0, Int(floor((min(a.z, b.z) - total_r - self.origin.z) / tile_span)))
+                var tz1 = min(self.tiles_z - 1, Int(floor((max(a.z, b.z) + total_r - self.origin.z) / tile_span)))
+                for tz in range(tz0, tz1 + 1):
+                    for tx in range(tx0, tx1 + 1):
+                        var ti = self.tile_index(tx, tz)
+                        var core = self.tile_core
+                        var cs = self.tiles[ti].cell_size
+                        var ox = self.tiles[ti].origin.x
+                        var oz = self.tiles[ti].origin.z
+                        var ix0 = max(0, Int(floor((min(a.x, b.x) - total_r - ox) / cs)))
+                        var ix1 = min(core, Int(ceil((max(a.x, b.x) + total_r - ox) / cs)))
+                        var iz0 = max(0, Int(floor((min(a.z, b.z) - total_r - oz) / cs)))
+                        var iz1 = min(core, Int(ceil((max(a.z, b.z) + total_r - oz) / cs)))
+                        for cz in range(iz0, iz1 + 1):
+                            var wz = oz + Float32(cz) * cs
+                            for cx in range(ix0, ix1 + 1):
+                                var wx = ox + Float32(cx) * cs
+                                var dt = _closest_dist_to_segment_xz(wx, wz, a, b)
+                                if dt[0] <= total_r:
+                                    var target_y = a.y + (b.y - a.y) * dt[1] - Float32(0.05)
+                                    var w = Float32(1.0) - _smoothstep(sp.half_width, total_r, dt[0])
+                                    var ci = self.tiles[ti].core_idx(cx, cz)
+                                    if self.tiles[ti].river_mask[ci] < Float32(0.2):
+                                        self.tiles[ti].heights[ci] = self.tiles[ti].heights[ci] + (target_y - self.tiles[ti].heights[ci]) * w
+                                        self.tiles[ti].road_mask[ci] = max(self.tiles[ti].road_mask[ci], w)
+                                    self.tiles[ti].exclusion_mask[ci] = max(self.tiles[ti].exclusion_mask[ci], w)
+
+            var r_banks = List[Float32](length=len(road_pts), fill=sp.bank_angle_rad)
+            var r_prof = _build_ribbon_profile(sp.half_width, Float32(0.14))
+            var rd_mesh = sweep_profile_rmf_banked(
+                road_pts, r_prof, r_banks, False, True, Vec3(0.0, 1.0, 0.0), 0.3, 0.3, True, 0xFF666666
+            )
+            if rd_mesh.vertex_count() > 0:
+                road_parts.append(rd_mesh^)
+
         _ = self.sync_tile_halos()
         for ti in range(len(self.tiles)):
             self.tiles[ti].compute_splat_weights_u24()
@@ -2037,18 +2377,22 @@ struct PagedTerrainAtlas(Copyable, Movable):
 
 
 struct StreamedTerrainTileEntry(Copyable, Movable):
-    """Live streamed CDLOD tile mesh + optional AOI `HeightfieldCollider` managed by `PagedTerrainStreamer`."""
+    """Live streamed CDLOD tile or coalesced block mesh + optional AOI `HeightfieldCollider`."""
     var tile_x: Int
     var tile_z: Int
+    var span_tiles: Int
     var lod_level: Int
+    var morph_factor: Float32
     var has_collider: Bool
     var mesh: NativeMesh
     var collider: HeightfieldCollider
 
-    def __init__(out self, tx: Int = 0, tz: Int = 0, lod: Int = 0):
+    def __init__(out self, tx: Int = 0, tz: Int = 0, lod: Int = 0, span: Int = 1, morph: Float32 = Float32(0.0)):
         self.tile_x = tx
         self.tile_z = tz
+        self.span_tiles = max(1, span)
         self.lod_level = lod
+        self.morph_factor = morph
         self.has_collider = False
         self.mesh = NativeMesh()
         self.collider = HeightfieldCollider()
@@ -2056,16 +2400,18 @@ struct StreamedTerrainTileEntry(Copyable, Movable):
     def __init__(out self, *, copy: Self):
         self.tile_x = copy.tile_x
         self.tile_z = copy.tile_z
+        self.span_tiles = copy.span_tiles
         self.lod_level = copy.lod_level
+        self.morph_factor = copy.morph_factor
         self.has_collider = copy.has_collider
         self.mesh = copy.mesh.copy()
         self.collider = copy.collider.copy()
 
 
 struct PagedTerrainStreamer(Copyable, Movable):
-    """Camera-driven CDLOD tile & AOI `HeightfieldCollider` streamer for `PagedTerrainAtlas`.
-    Dynamically selects CDLOD nodes around `camera_pos`, streams/re-LODs only changed tiles,
-    and attaches `HeightfieldCollider` strictly to tiles within `collider_aoi_radius_m`."""
+    """Camera-driven CDLOD tile/block & AOI `HeightfieldCollider` streamer for `PagedTerrainAtlas`.
+    Coalesces coarse `span_tiles > 1` CDLOD blocks, continuously refreshes `morph_factor` even at
+    constant `lod_level`, and attaches `HeightfieldCollider` strictly within `collider_aoi_radius_m`."""
     var entries: List[StreamedTerrainTileEntry]
     var active_cdlod_nodes: List[CdlodNode]
     var last_camera_pos: Vec3
@@ -2073,6 +2419,7 @@ struct PagedTerrainStreamer(Copyable, Movable):
     var collider_aoi_radius_m: Float32
     var tiles_streamed_in: Int
     var tiles_re_loded: Int
+    var tiles_morphed: Int
     var tiles_culled: Int
     var active_collider_count: Int
 
@@ -2088,6 +2435,7 @@ struct PagedTerrainStreamer(Copyable, Movable):
         self.collider_aoi_radius_m = max(Float32(32.0), collider_aoi_radius_m)
         self.tiles_streamed_in = 0
         self.tiles_re_loded = 0
+        self.tiles_morphed = 0
         self.tiles_culled = 0
         self.active_collider_count = 0
 
@@ -2099,12 +2447,17 @@ struct PagedTerrainStreamer(Copyable, Movable):
         self.collider_aoi_radius_m = copy.collider_aoi_radius_m
         self.tiles_streamed_in = copy.tiles_streamed_in
         self.tiles_re_loded = copy.tiles_re_loded
+        self.tiles_morphed = copy.tiles_morphed
         self.tiles_culled = copy.tiles_culled
         self.active_collider_count = copy.active_collider_count
 
-    def _find_entry(self, tx: Int, tz: Int) -> Int:
+    def _find_entry(self, tx: Int, tz: Int, span: Int = 1) -> Int:
         for i in range(len(self.entries)):
-            if self.entries[i].tile_x == tx and self.entries[i].tile_z == tz:
+            if (
+                self.entries[i].tile_x == tx
+                and self.entries[i].tile_z == tz
+                and self.entries[i].span_tiles == span
+            ):
                 return i
         return -1
 
@@ -2115,8 +2468,7 @@ struct PagedTerrainStreamer(Copyable, Movable):
         skirt_depth: Float32 = Float32(4.0),
         view_cull_radius_m: Float32 = Float32(0.0),
     ) -> Int:
-        """Updates streamed tile meshes & AOI physics colliders for `camera_pos`.
-        Returns the number of active streamed tiles."""
+        """Updates streamed CDLOD tiles/coalesced blocks, continuous morph weights, and AOI colliders."""
         self.last_camera_pos = camera_pos
         self.active_cdlod_nodes = atlas.select_cdlod_nodes(camera_pos, self.lod_range_base, Float32(0.7))
         var tile_span_m = Float32(atlas.tile_core) * atlas.cell_size
@@ -2129,41 +2481,51 @@ struct PagedTerrainStreamer(Copyable, Movable):
             var nd = self.active_cdlod_nodes[ni]
             var tx1 = min(atlas.tiles_x, nd.tile_x + nd.span_tiles)
             var tz1 = min(atlas.tiles_z, nd.tile_z + nd.span_tiles)
-            for tz in range(nd.tile_z, tz1):
-                for tx in range(nd.tile_x, tx1):
-                    var cx = atlas.origin.x + (Float32(tx) + Float32(0.5)) * tile_span_m
-                    var cz = atlas.origin.z + (Float32(tz) + Float32(0.5)) * tile_span_m
-                    var dx = cx - camera_pos.x
-                    var dz = cz - camera_pos.z
-                    var dist_xz = sqrt(dx * dx + dz * dz)
-                    if dist_xz > max_view_r + tile_span_m:
-                        continue
-                    var want_collider = dist_xz <= (self.collider_aoi_radius_m + tile_span_m * Float32(0.75))
-                    var ti = atlas.tile_index(tx, tz)
-                    var eidx = self._find_entry(tx, tz)
-                    if eidx < 0:
-                        var ent = StreamedTerrainTileEntry(tx, tz, nd.lod_level)
-                        ent.mesh = atlas.tiles[ti].build_lod_mesh(nd.lod_level, nd.morph_factor, skirt_depth)
-                        if want_collider:
-                            ent.collider = atlas.tiles[ti].to_heightfield_collider()
-                            ent.has_collider = True
-                        self.entries.append(ent^)
-                        keep_flags.append(True)
-                        self.tiles_streamed_in += 1
-                    else:
-                        keep_flags[eidx] = True
-                        if self.entries[eidx].lod_level != nd.lod_level:
-                            self.entries[eidx].lod_level = nd.lod_level
-                            self.entries[eidx].mesh = atlas.tiles[ti].build_lod_mesh(nd.lod_level, nd.morph_factor, skirt_depth)
-                            self.tiles_re_loded += 1
-                        if want_collider and not self.entries[eidx].has_collider:
-                            self.entries[eidx].collider = atlas.tiles[ti].to_heightfield_collider()
-                            self.entries[eidx].has_collider = True
-                        elif not want_collider and self.entries[eidx].has_collider:
-                            self.entries[eidx].collider = HeightfieldCollider()
-                            self.entries[eidx].has_collider = False
+            var eff_span = max(1, max(tx1 - nd.tile_x, tz1 - nd.tile_z))
+            var block_cx = (nd.min_x + nd.max_x) * Float32(0.5)
+            var block_cz = (nd.min_z + nd.max_z) * Float32(0.5)
+            var block_half_r = Float32(eff_span) * tile_span_m * Float32(0.75)
+            var dx = block_cx - camera_pos.x
+            var dz = block_cz - camera_pos.z
+            var dist_xz = sqrt(dx * dx + dz * dz)
+            if dist_xz > max_view_r + block_half_r:
+                continue
 
-        # Evict culled tiles outside `view_cull_radius_m`
+            var want_collider = eff_span == 1 and dist_xz <= (self.collider_aoi_radius_m + tile_span_m * Float32(0.75))
+            var eidx = self._find_entry(nd.tile_x, nd.tile_z, nd.span_tiles)
+            if eidx < 0:
+                var ent = StreamedTerrainTileEntry(nd.tile_x, nd.tile_z, nd.lod_level, nd.span_tiles, nd.morph_factor)
+                ent.mesh = atlas.build_block_lod_mesh(
+                    nd.tile_x, nd.tile_z, nd.span_tiles, nd.lod_level, nd.morph_factor, skirt_depth
+                )
+                if want_collider:
+                    ent.collider = atlas.tiles[atlas.tile_index(nd.tile_x, nd.tile_z)].to_heightfield_collider()
+                    ent.has_collider = True
+                self.entries.append(ent^)
+                keep_flags.append(True)
+                self.tiles_streamed_in += 1
+            else:
+                keep_flags[eidx] = True
+                var lod_changed = self.entries[eidx].lod_level != nd.lod_level
+                var morph_changed = abs(self.entries[eidx].morph_factor - nd.morph_factor) > Float32(0.02)
+                if lod_changed or morph_changed:
+                    self.entries[eidx].lod_level = nd.lod_level
+                    self.entries[eidx].morph_factor = nd.morph_factor
+                    self.entries[eidx].mesh = atlas.build_block_lod_mesh(
+                        nd.tile_x, nd.tile_z, nd.span_tiles, nd.lod_level, nd.morph_factor, skirt_depth
+                    )
+                    if lod_changed:
+                        self.tiles_re_loded += 1
+                    else:
+                        self.tiles_morphed += 1
+                if want_collider and not self.entries[eidx].has_collider:
+                    self.entries[eidx].collider = atlas.tiles[atlas.tile_index(nd.tile_x, nd.tile_z)].to_heightfield_collider()
+                    self.entries[eidx].has_collider = True
+                elif not want_collider and self.entries[eidx].has_collider:
+                    self.entries[eidx].collider = HeightfieldCollider()
+                    self.entries[eidx].has_collider = False
+
+        # Evict culled tiles/blocks outside `view_cull_radius_m` or replaced by finer/coarser spans
         var kept = List[StreamedTerrainTileEntry](capacity=len(self.entries))
         var col_cnt = 0
         for i in range(len(self.entries)):

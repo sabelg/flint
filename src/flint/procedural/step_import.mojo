@@ -9,6 +9,7 @@
     Flint Y-up metres (when `z_up_input=True`).
 """
 from std.collections import Dict, List
+from std.math import abs, max, sqrt
 from flint.core.math import Vec3
 from flint.procedural.brep import (
     AnalyticSurface,
@@ -20,6 +21,7 @@ from flint.procedural.brep import (
     SURFACE_CYLINDER,
     SURFACE_PLANE,
     SURFACE_SPHERE,
+    SURFACE_TORUS,
     Vec3d,
 )
 
@@ -193,6 +195,7 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
     var vtx_to_pt = Dict[Int, Int]()
     var edge_v0 = Dict[Int, Int]()
     var edge_v1 = Dict[Int, Int]()
+    var edge_geom = Dict[Int, Int]()
     var oe_edge = Dict[Int, Int]()
     var oe_sense = Dict[Int, Bool]()
     var loops = Dict[Int, List[Int]]()
@@ -205,6 +208,7 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
     var shell_faces = Dict[Int, List[Int]]()
     var msb_shell = List[Tuple[String, Int]]()
     var circles = List[EdgeCurve]()
+    var circle_by_eid = Dict[Int, EdgeCurve]()
 
     for idx in range(len(entity_ids)):
         var eid = entity_ids[idx]
@@ -238,6 +242,8 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
             if len(refs) >= 2:
                 edge_v0[eid] = refs[0]
                 edge_v1[eid] = refs[1]
+                if len(refs) >= 3:
+                    edge_geom[eid] = refs[2]
         elif body.startswith("ORIENTED_EDGE"):
             var refs = _extract_step_refs(body)
             if len(refs) >= 1:
@@ -312,6 +318,18 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
             var hang = fs[len(fs) - 1] if len(fs) >= 2 else 0.0
             surfaces[eid] = AnalyticSurface(SURFACE_CONE, orig, ax, rad, hang)
             res.analytic_surface_count += 1
+        elif body.startswith("TOROIDAL_SURFACE"):
+            var refs = _extract_step_refs(body)
+            var fs = _extract_step_floats(body)
+            var orig = Vec3d(0.0, 0.0, 0.0); var ax = Vec3d(0.0, 1.0, 0.0)
+            if len(refs) >= 1:
+                var pid = placements_pt.get(refs[0], -1); var aid = placements_ax.get(refs[0], -1)
+                if pid >= 0 and pid in pts: orig = pts[pid]
+                if aid >= 0 and aid in dirs: ax = dirs[aid]
+            var maj_r = fs[len(fs) - 2] * inv_scale if len(fs) >= 2 else 0.0
+            var min_r = fs[len(fs) - 1] * inv_scale if len(fs) >= 2 else 0.0
+            surfaces[eid] = AnalyticSurface(SURFACE_TORUS, orig, ax, maj_r, 0.0, min_r)
+            res.analytic_surface_count += 1
         elif body.startswith("CIRCLE"):
             var refs = _extract_step_refs(body)
             var fs = _extract_step_floats(body)
@@ -321,7 +339,9 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
                 if pid >= 0 and pid in pts: orig = pts[pid]
                 if aid >= 0 and aid in dirs: ax = dirs[aid]
             var rad = fs[len(fs) - 1] * inv_scale if len(fs) >= 1 else 0.0
-            circles.append(EdgeCurve(EDGE_CIRCLE, 0, 0, orig, ax, rad))
+            var c_ec = EdgeCurve(EDGE_CIRCLE, 0, 0, orig, ax, rad)
+            circles.append(c_ec)
+            circle_by_eid[eid] = c_ec
             res.analytic_circle_count += 1
         elif body.startswith("ADVANCED_FACE"):
             var refs = _extract_step_refs(body)
@@ -333,7 +353,7 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
                 face_surf[eid] = refs[len(refs) - 1]
                 face_tags[eid] = _extract_step_first_quote(body)
 
-    # Pass 4: Assemble each MANIFOLD_SOLID_BREP into a `BRepSolid`
+    # Pass 4: Assemble each MANIFOLD_SOLID_BREP into a `BRepSolid` (attaching analytic circles to ALL matching faces/solids)
     for mi in range(len(msb_shell)):
         var sname = msb_shell[mi][0]
         var sh_id = msb_shell[mi][1]
@@ -341,6 +361,7 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
             continue
         var solid = BRepSolid(sname if sname.byte_length() > 0 else "StepSolid_" + String(mi))
         var step_v_to_local = Dict[Int, Int]()
+        var solid_circle_eid_to_idx = Dict[Int, Int]()
         ref af_list = shell_faces[sh_id]
         for fi in range(len(af_list)):
             var af_id = af_list[fi]
@@ -372,6 +393,11 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
                         lv = solid.add_vertex_f64(p64)
                         step_v_to_local[sv] = lv
                     v_loop.append(lv)
+                    # Attach any CIRCLE curve referenced by this EDGE_CURVE directly to this solid
+                    var g_id = edge_geom.get(ec_id, -1)
+                    if g_id >= 0 and g_id in circle_by_eid and g_id not in solid_circle_eid_to_idx:
+                        var c_idx = solid.add_edge_curve_indexed(circle_by_eid[g_id])
+                        solid_circle_eid_to_idx[g_id] = c_idx
                 if len(v_loop) >= 3:
                     if bound_is_outer.get(bid, True) and len(outer_loop) == 0:
                         outer_loop = v_loop^
@@ -384,9 +410,26 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
                     var sid = face_surf.get(af_id, -1)
                     if sid >= 0 and sid in surfaces:
                         solid.faces[fid].surface = surfaces[sid]
-        if mi == 0:
+        # Fallback for unreferenced CIRCLEs: attach any circle whose geometry matches vertices of this solid (for all mi >= 0)
+        if len(solid_circle_eid_to_idx) == 0 and len(circles) > 0:
             for ci in range(len(circles)):
-                solid.add_edge_curve(circles[ci])
+                ref cir = circles[ci]
+                var hits = 0
+                for vi in range(len(solid.vertices_f64)):
+                    var p = solid.vertices_f64[vi]
+                    var dx = p.x - cir.center.x
+                    var dy = p.y - cir.center.y
+                    var dz = p.z - cir.center.z
+                    var a = dx * cir.axis.x + dy * cir.axis.y + dz * cir.axis.z
+                    if abs(a) <= 1.0e-3:
+                        var r = sqrt(max(0.0, dx * dx + dy * dy + dz * dz - a * a))
+                        if abs(r - cir.radius) <= max(1.0e-3, cir.radius * 0.02):
+                            hits += 1
+                            if hits >= 2:
+                                break
+                if hits >= 2:
+                    solid.add_edge_curve(cir)
+        solid.bind_face_edge_curves()
         res.solids.append(solid^)
 
     res.ok = len(res.solids) > 0

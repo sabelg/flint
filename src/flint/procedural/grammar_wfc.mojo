@@ -18,6 +18,7 @@ from std.math import abs, isfinite, log, max, min, sqrt
 from flint.core.math import Quat, Vec3
 from flint.core.detmath import det_cos, det_sin
 from flint.core.rng import DetRng
+from flint.assets.json import parse_json
 from flint.assets.model import NativeMesh
 from flint.procedural.shapes import box, merge, recompute_normals
 from flint.procedural.arch_kit import (
@@ -29,6 +30,8 @@ from flint.procedural.arch_kit import (
 from flint.procedural.biome_scatter import BiomeExclusionZone
 from flint.procedural.floorplan import (
     FloorplanSpec,
+    PortalSpec,
+    build_multistory_floorplan_mesh,
     floorplan_to_3d_mesh,
     generate_floorplan_for_footprint,
 )
@@ -237,7 +240,7 @@ def _transform_mesh(mut mesh: NativeMesh, pos: Vec3, yaw_rad: Float32, scale: Ve
 
 @fieldwise_init
 struct WfcTileDef(Copyable, Movable):
-    """Oriented tile prototype with 6-face socket IDs and structural rules."""
+    """Oriented tile prototype with 6-face socket IDs, multi-cell `footprint_xz`, and structural rules."""
     var tile_id: Int
     var name: String
     var sockets: Array[Int, 6]
@@ -246,6 +249,7 @@ struct WfcTileDef(Copyable, Movable):
     var requires_support: Bool
     var rot_y_steps: Int
     var role: Int
+    var footprint_xz: Tuple[Int, Int]
 
     @staticmethod
     def make(
@@ -262,6 +266,8 @@ struct WfcTileDef(Copyable, Movable):
         requires_support: Bool = False,
         rot_y_steps: Int = 0,
         role: Int = WFC_ROLE_EMPTY,
+        footprint_x: Int = 1,
+        footprint_z: Int = 1,
     ) -> Self:
         var s = Array[Int, 6](fill=0)
         s[0] = pos_x
@@ -279,6 +285,7 @@ struct WfcTileDef(Copyable, Movable):
             requires_support=requires_support,
             rot_y_steps=rot_y_steps & 3,
             role=role,
+            footprint_xz=(max(1, footprint_x), max(1, footprint_z)),
         )
 
     def rotated_y_90(self, new_id: Int) -> Self:
@@ -299,6 +306,7 @@ struct WfcTileDef(Copyable, Movable):
             requires_support=self.requires_support,
             rot_y_steps=(self.rot_y_steps + 1) & 3,
             role=self.role,
+            footprint_xz=(self.footprint_xz[1], self.footprint_xz[0]),
         )
 
 
@@ -1068,6 +1076,7 @@ struct BuildingStyle(Copyable, ImplicitlyCopyable, Movable):
     var use_mullion_facade: Bool
     var add_rooftop_hvac: Bool
     var cornice_overhang: Float32
+    var bay_width: Float32
 
     def __init__(out self):
         self.stories = 2
@@ -1078,6 +1087,7 @@ struct BuildingStyle(Copyable, ImplicitlyCopyable, Movable):
         self.use_mullion_facade = True
         self.add_rooftop_hvac = False
         self.cornice_overhang = 0.28
+        self.bay_width = 2.4
 
 
 struct BuildingMeshOutput(Copyable, Movable):
@@ -1250,12 +1260,13 @@ def synthesize_split_grammar_building(
 
 
 struct CgaBuildingWithInterior(Copyable, Movable):
-    """Coupled 4-sided `ScopeBox` CGA exterior facade + generative door-carved interior `FloorplanSpec`."""
+    """Coupled portal-carved 4-sided `ScopeBox` CGA exterior facade + multi-story door-carved interior."""
 
     var exterior_mesh: NativeMesh
     var interior_mesh: NativeMesh
     var combined_mesh: NativeMesh
     var floorplan: FloorplanSpec
+    var portals: List[PortalSpec]
     var facade_scopes: List[ScopeBox]
     var exclusion_zone: BiomeExclusionZone
     var layout_proxy: LayoutEntityProxy
@@ -1265,9 +1276,43 @@ struct CgaBuildingWithInterior(Copyable, Movable):
         self.interior_mesh = NativeMesh()
         self.combined_mesh = NativeMesh()
         self.floorplan = FloorplanSpec()
+        self.portals = List[PortalSpec]()
         self.facade_scopes = List[ScopeBox]()
         self.exclusion_zone = BiomeExclusionZone.aabb(Vec3(), Vec3())
         self.layout_proxy = LayoutEntityProxy(0)
+
+
+def load_cga_style_from_json(json_text: String) -> BuildingStyle:
+    """Loads a CGA `BuildingStyle` rule specification from JSON text (data-driven CGA rule loader)."""
+    var style = BuildingStyle()
+    var raw = List[UInt8](capacity=json_text.byte_length())
+    for b in json_text.as_bytes():
+        raw.append(b)
+    var doc = parse_json(raw)
+    if not doc.valid or doc.root < 0:
+        return style
+    var r = doc.root
+    var st = doc.integer(doc.object_get(r, "stories"), style.stories)
+    style.stories = max(1, min(12, st))
+    style.story_height = max(Float32(2.4), Float32(doc.number(doc.object_get(r, "story_height"), Float64(style.story_height))))
+    style.plinth_depth = max(Float32(0.0), Float32(doc.number(doc.object_get(r, "plinth_depth"), Float64(style.plinth_depth))))
+    style.roof_pitch_height = max(Float32(0.0), Float32(doc.number(doc.object_get(r, "roof_pitch_height"), Float64(style.roof_pitch_height))))
+    style.bay_width = max(Float32(1.4), Float32(doc.number(doc.object_get(r, "bay_width"), Float64(style.bay_width))))
+    style.use_arcade_ground = doc.boolean(doc.object_get(r, "use_arcade_ground"), style.use_arcade_ground)
+    style.use_mullion_facade = doc.boolean(doc.object_get(r, "use_mullion_facade"), style.use_mullion_facade)
+    return style
+
+
+def eval_cga_program_json(
+    json_text: String,
+    scope: ScopeBox,
+    include_interior: Bool = True,
+    seed: Int = 42,
+    entity_id: Int = 1,
+) -> CgaBuildingWithInterior:
+    """Data-driven CGA entry point: loads JSON CGA rules and evaluates portal-carved facades + interiors."""
+    var style = load_cga_style_from_json(json_text)
+    return eval_cga_building_facades(scope, style, include_interior, 5, seed, entity_id)
 
 
 def eval_cga_building_facades(
@@ -1278,8 +1323,8 @@ def eval_cga_building_facades(
     seed: Int = 42,
     entity_id: Int = 1,
 ) -> CgaBuildingWithInterior:
-    """Evaluates a 4-sided `ScopeBox` CGA split/repeat/setback facade grammar coupled to a
-    generative door-carved `FloorplanSpec` interior matching the building footprint."""
+    """Evaluates a portal-carved 4-sided `ScopeBox` CGA split/repeat/setback facade grammar coupled to
+    multi-story door-carved `FloorplanSpec` floorplates and stairwell cores."""
     var out = CgaBuildingWithInterior()
     var w = max(Float32(6.0), scope.size.x)
     var d = max(Float32(6.0), scope.size.z)
@@ -1289,10 +1334,31 @@ def eval_cga_building_facades(
     var body_scope = ScopeBox(scope.origin, Vec3(w, total_h, d), scope.yaw_rad)
     out.facade_scopes = body_scope.comp_side_faces(Float32(0.16))
 
-    # 1. 4-sided CGA facade shell + stepped upper setback (if >= 3 stories) + roof
+    # 1. Generate multi-story door-carved floorplates + stairwell core FIRST to extract exact PortalSpecs
+    out.floorplan = generate_floorplan_for_footprint(
+        "cga_interior_" + String(entity_id),
+        max(Float32(5.2), w - Float32(0.4)),
+        max(Float32(5.2), d - Float32(0.4)),
+        sh,
+        room_count,
+        seed,
+        front_entry_pos_z=True,
+    )
+    var ms = build_multistory_floorplan_mesh(
+        out.floorplan, stories, min(Float32(2.2), sh - Float32(0.4)), include_stairwell=True
+    )
+    out.portals = ms[1].copy()
+
+    # 2. Portal-carved 4-sided CGA facade shell + foundation plinth + upper setback + roof
     var ext_parts = List[NativeMesh]()
+    if style.plinth_depth > Float32(0.05):
+        var plinth = box(w + Float32(0.25), style.plinth_depth, d + Float32(0.25))
+        _transform_mesh(plinth, Vec3(scope.origin.x, scope.origin.y - style.plinth_depth * Float32(0.5), scope.origin.z), scope.yaw_rad)
+        ext_parts.append(plinth^)
+
+    var bay_w = max(Float32(1.4), style.bay_width) if style.bay_width > Float32(0.5) else Float32(2.4)
     var shell = build_4sided_cga_facade_shell(
-        w, total_h, d, stories, Float32(2.4), True, Float32(1.8)
+        w, total_h, d, stories, bay_w, True, Float32(1.8), out.portals
     )
     _transform_mesh(shell, scope.origin, scope.yaw_rad)
     ext_parts.append(shell^)
@@ -1320,20 +1386,8 @@ def eval_cga_building_facades(
     out.exterior_mesh = merge(ext_parts)
     out.exterior_mesh.ensure_bounds()
 
-    # 2. Generative door-carved interior floorplan aligned inside the ground-floor footprint
-    #    with its primary exterior entrance aligned on the +Z front street facade (`front_entry_pos_z=True`).
-    out.floorplan = generate_floorplan_for_footprint(
-        "cga_interior_" + String(entity_id),
-        max(Float32(5.2), w - Float32(0.4)),
-        max(Float32(5.2), d - Float32(0.4)),
-        sh,
-        room_count,
-        seed,
-        front_entry_pos_z=True,
-    )
     if include_interior:
-        var int_mesh = floorplan_to_3d_mesh(out.floorplan, min(Float32(2.2), sh - Float32(0.4)))
-        # Center floorplan `[0..fp_w] x [0..fp_h]` around `scope.origin` and rotate by `scope.yaw_rad`
+        var int_mesh = ms[0].copy()
         var nv = int_mesh.vertex_count()
         var half_fw = out.floorplan.footprint_w_m * Float32(0.5)
         var half_fh = out.floorplan.footprint_h_m * Float32(0.5)
@@ -1364,6 +1418,43 @@ def eval_cga_building_facades(
     return out^
 
 
+def _merge_wfc_building_rects(
+    placements: List[WfcPlacement],
+    grid: WfcGrid3D,
+) -> List[Tuple[Int, Int, Int]]:
+    """Greedily merges adjacent same-role/same-floor WFC building placements (and honors tile `footprint_xz`)
+    into multi-cell `(placement_idx, span_x, span_z)` building rects; merged follower cells are marked `-1`."""
+    var n = len(placements)
+    var used = List[Bool](length=n, fill=False)
+    var out = List[Tuple[Int, Int, Int]]()
+    for i in range(n):
+        if used[i]:
+            continue
+        ref p = placements[i]
+        var is_bldg = p.role == WFC_ROLE_HOUSE or p.role == WFC_ROLE_ARCADE
+        var fx = 1
+        var fz = 1
+        if p.tile_id >= 0 and p.tile_id < len(grid.tileset.tiles):
+            fx = max(1, grid.tileset.tiles[p.tile_id].footprint_xz[0])
+            fz = max(1, grid.tileset.tiles[p.tile_id].footprint_xz[1])
+        used[i] = True
+        if not is_bldg:
+            out.append((i, fx, fz))
+            continue
+        # Try extending along +X if an unused same-role placement sits at (grid_x + 1, grid_y, grid_z)
+        var span_x = fx
+        var span_z = fz
+        for j in range(i + 1, n):
+            if used[j]:
+                continue
+            ref q = placements[j]
+            if q.role == p.role and q.grid_y == p.grid_y and q.grid_z == p.grid_z and q.grid_x == p.grid_x + span_x:
+                used[j] = True
+                span_x += 1
+        out.append((i, span_x, span_z))
+    return out^
+
+
 def build_wfc_settlement_mesh(
     grid: WfcGrid3D,
     res: WfcSolveResult,
@@ -1371,11 +1462,20 @@ def build_wfc_settlement_mesh(
     cell_size: Float32 = 6.0,
     story_height: Float32 = 4.0,
 ) -> NativeMesh:
-    """Converts a solved `WfcGrid3D` settlement into a clean merged architectural `NativeMesh`."""
+    """Converts a solved `WfcGrid3D` settlement with multi-cell `footprint_xz` merging into a clean `NativeMesh`."""
     var placements = grid.to_placements(res, origin, cell_size, story_height)
+    var rects = _merge_wfc_building_rects(placements, grid)
     var parts = List[NativeMesh]()
-    for i in range(len(placements)):
+    for ri in range(len(rects)):
+        var i = rects[ri][0]
+        var sx = rects[ri][1]
+        var sz = rects[ri][2]
         ref p = placements[i]
+        var center = Vec3(
+            p.position.x + Float32(sx - 1) * p.cell_size * Float32(0.5),
+            p.position.y,
+            p.position.z + Float32(sz - 1) * p.cell_size * Float32(0.5),
+        )
         if p.role == WFC_ROLE_STREET or p.role == WFC_ROLE_PLAZA:
             var slab = box(p.cell_size, Float32(0.24), p.cell_size)
             _transform_mesh(slab, Vec3(p.position.x, p.position.y - Float32(0.12), p.position.z), p.yaw_rad)
@@ -1388,8 +1488,10 @@ def build_wfc_settlement_mesh(
             st.roof_pitch_height = 0.0
             st.use_arcade_ground = (p.role == WFC_ROLE_ARCADE)
             st.use_mullion_facade = True
+            var bw = p.cell_size * (Float32(sx) - Float32(0.16))
+            var bd = p.cell_size * (Float32(sz) - Float32(0.16))
             var b = synthesize_split_grammar_building(
-                ScopeBox(p.position, Vec3(p.cell_size * Float32(0.84), story_height, p.cell_size * Float32(0.84)), p.yaw_rad),
+                ScopeBox(center, Vec3(bw, story_height, bd), p.yaw_rad if (sx == 1 and sz == 1) else Float32(0.0)),
                 st,
                 i + 1,
             )
@@ -1425,19 +1527,28 @@ def build_wfc_settlement_mesh_on_terrain(
     story_height: Float32 = 4.0,
     max_slope: Float32 = 0.72,
 ) -> NativeMesh:
-    """Converts a solved `WfcGrid3D` into a terrain-conforming `NativeMesh` with adaptive
-    sloped foundation plinth depths derived from local terrain elevation deltas."""
+    """Converts a solved `WfcGrid3D` with multi-cell `footprint_xz` merging into a terrain-conforming `NativeMesh`."""
     var placements = grid.to_placements_on_terrain(res, terrain, origin, cell_size, story_height, max_slope)
+    var rects = _merge_wfc_building_rects(placements, grid)
     var parts = List[NativeMesh]()
-    for i in range(len(placements)):
+    for ri in range(len(rects)):
+        var i = rects[ri][0]
+        var sx = rects[ri][1]
+        var sz = rects[ri][2]
         ref p = placements[i]
-        var half = p.cell_size * Float32(0.42)
-        var h00 = terrain.sample_height(p.position.x - half, p.position.z - half)
-        var h10 = terrain.sample_height(p.position.x + half, p.position.z - half)
-        var h01 = terrain.sample_height(p.position.x - half, p.position.z + half)
-        var h11 = terrain.sample_height(p.position.x + half, p.position.z + half)
+        var center = Vec3(
+            p.position.x + Float32(sx - 1) * p.cell_size * Float32(0.5),
+            p.position.y,
+            p.position.z + Float32(sz - 1) * p.cell_size * Float32(0.5),
+        )
+        var half_x = p.cell_size * Float32(sx) * Float32(0.45)
+        var half_z = p.cell_size * Float32(sz) * Float32(0.45)
+        var h00 = terrain.sample_height(center.x - half_x, center.z - half_z)
+        var h10 = terrain.sample_height(center.x + half_x, center.z - half_z)
+        var h01 = terrain.sample_height(center.x - half_x, center.z + half_z)
+        var h11 = terrain.sample_height(center.x + half_x, center.z + half_z)
         var min_corner = min(min(h00, h10), min(h01, h11))
-        var plinth_d = max(Float32(0.8), (p.position.y - min_corner) + Float32(0.55))
+        var plinth_d = max(Float32(0.8), (center.y - min_corner) + Float32(0.55))
 
         if p.role == WFC_ROLE_STREET or p.role == WFC_ROLE_PLAZA:
             var slab_h = max(Float32(0.28), plinth_d * Float32(0.65))
@@ -1452,8 +1563,10 @@ def build_wfc_settlement_mesh_on_terrain(
             st.roof_pitch_height = 0.0
             st.use_arcade_ground = (p.role == WFC_ROLE_ARCADE)
             st.use_mullion_facade = True
+            var bw = p.cell_size * (Float32(sx) - Float32(0.16))
+            var bd = p.cell_size * (Float32(sz) - Float32(0.16))
             var b = synthesize_split_grammar_building(
-                ScopeBox(p.position, Vec3(p.cell_size * Float32(0.84), story_height, p.cell_size * Float32(0.84)), p.yaw_rad),
+                ScopeBox(center, Vec3(bw, story_height, bd), p.yaw_rad if (sx == 1 and sz == 1) else Float32(0.0)),
                 st,
                 i + 1,
             )

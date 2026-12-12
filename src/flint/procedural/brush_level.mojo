@@ -30,19 +30,55 @@ comptime _PLANE_EPS: Float32 = 1.0e-4
 
 
 struct BrushPlane(Copyable, Movable):
-    """Outward-facing half-space plane: points inside satisfy `dot(normal, p) <= dist`."""
+    """Outward-facing half-space plane: points inside satisfy `dot(normal, p) <= dist`.
+
+    Optionally stores Valve 220 UV projection axes (`[ ux uy uz uoff ] [ vx vy vz voff ] rot scale_u scale_v`)
+    and per-face `material` / `face_color` tags.
+    """
 
     var normal: Vec3
     var dist: Float32
     var material: String
+    var u_axis: Vec3
+    var u_offset: Float32
+    var v_axis: Vec3
+    var v_offset: Float32
+    var uv_rot_deg: Float32
+    var u_scale: Float32
+    var v_scale: Float32
+    var has_explicit_uv: Bool
+    var face_color: UInt32
 
-    def __init__(out self, normal: Vec3, dist: Float32, material: String = "stone"):
+    def __init__(
+        out self,
+        normal: Vec3,
+        dist: Float32,
+        material: String = "stone",
+        u_axis: Vec3 = Vec3(),
+        u_offset: Float32 = Float32(0.0),
+        v_axis: Vec3 = Vec3(),
+        v_offset: Float32 = Float32(0.0),
+        uv_rot_deg: Float32 = Float32(0.0),
+        u_scale: Float32 = Float32(1.0),
+        v_scale: Float32 = Float32(1.0),
+        has_explicit_uv: Bool = False,
+        face_color: UInt32 = 0,
+    ):
         var n = normal.normalized()
         if n.length_squared() < Float32(1.0e-8):
             n = Vec3(0, 1, 0)
         self.normal = n
         self.dist = dist
         self.material = material
+        self.u_axis = u_axis
+        self.u_offset = u_offset
+        self.v_axis = v_axis
+        self.v_offset = v_offset
+        self.uv_rot_deg = uv_rot_deg
+        self.u_scale = u_scale if abs(u_scale) > Float32(1.0e-5) else Float32(1.0)
+        self.v_scale = v_scale if abs(v_scale) > Float32(1.0e-5) else Float32(1.0)
+        self.has_explicit_uv = has_explicit_uv
+        self.face_color = face_color
 
     @staticmethod
     def from_point_normal(point: Vec3, normal: Vec3, material: String = "stone") -> Self:
@@ -207,23 +243,83 @@ def _clip_polygon_by_plane(poly: List[Vec3], plane: BrushPlane) -> List[Vec3]:
     return clean^
 
 
-def compile_brush_to_mesh(brush: BrushSolid, mut mesh: NativeMesh, uv_scale: Float32 = Float32(0.5)) -> Int:
+def _material_color_for_face(material: String, fallback_color: UInt32, face_color: UInt32) -> UInt32:
+    """Resolves a deterministic per-face ARGB color from `face_color` or `BrushPlane.material`."""
+    if face_color != 0:
+        return face_color
+    if material.byte_length() == 0 or material == "stone":
+        return fallback_color
+    if material == "brick" or material == "red_brick":
+        return 0xFFB85C48
+    if material == "wood" or material == "oak" or material == "timber":
+        return 0xFF9C7248
+    if material == "metal" or material == "steel" or material == "iron":
+        return 0xFF8C96A2
+    if material == "concrete":
+        return 0xFFB8B8B4
+    if material == "ashlar":
+        return 0xFFD8D0C2
+    if material == "glass":
+        return 0xFF88BCD4
+    if material == "grass" or material == "moss":
+        return 0xFF5D8A48
+    if material == "trim" or material == "gold":
+        return 0xFFD4B064
+    if material == "cut":
+        return 0xFFBEB6AA
+    # Deterministic FNV-1a tint for arbitrary custom material names
+    var h = UInt32(2166136261)
+    for b in material.as_bytes():
+        h = (h ^ UInt32(b)) * UInt32(16777619)
+    var r = 96 + Int(h & UInt32(0x7F))
+    var g = 96 + Int((h >> 8) & UInt32(0x7F))
+    var bl = 96 + Int((h >> 16) & UInt32(0x7F))
+    return (UInt32(0xFF) << 24) | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(bl)
+
+
+def _eval_face_uv(pi: BrushPlane, p: Vec3, fallback_u: Vec3, fallback_v: Vec3, uv_scale: Float32) -> Tuple[Float32, Float32]:
+    """Evaluates Valve 220 explicit UV projection (axes, offsets, rotation, scales) or fallback tangent projection."""
+    if pi.has_explicit_uv:
+        var ua = pi.u_axis if pi.u_axis.length_squared() > Float32(1.0e-8) else fallback_u
+        var va = pi.v_axis if pi.v_axis.length_squared() > Float32(1.0e-8) else fallback_v
+        var su = pi.u_scale if abs(pi.u_scale) > Float32(1.0e-5) else Float32(1.0)
+        var sv = pi.v_scale if abs(pi.v_scale) > Float32(1.0e-5) else Float32(1.0)
+        var u0 = p.dot(ua) / su
+        var v0 = p.dot(va) / sv
+        if abs(pi.uv_rot_deg) > Float32(1.0e-4):
+            var rad = pi.uv_rot_deg * (_PI / Float32(180.0))
+            var cr = cos(rad)
+            var sr = sin(rad)
+            var ru = u0 * cr - v0 * sr
+            var rv = u0 * sr + v0 * cr
+            u0 = ru
+            v0 = rv
+        return ((u0 + pi.u_offset) * uv_scale, (v0 + pi.v_offset) * uv_scale)
+    return (p.dot(fallback_u) * uv_scale, p.dot(fallback_v) * uv_scale)
+
+
+def compile_brush_to_mesh(
+    brush: BrushSolid,
+    mut mesh: NativeMesh,
+    uv_scale: Float32 = Float32(0.5),
+    material_filter: String = "",
+) -> Int:
     """Polygonizes a convex half-space `BrushSolid` and appends its triangles to `mesh`.
 
+    Honors per-face `BrushPlane.material` colors/filters and Valve 220 explicit UV projection tokens.
     Returns the number of triangles appended.
     """
     var np = len(brush.planes)
     if np < 4:
         return 0
-    var r = UInt8((brush.color >> 16) & 255)
-    var g = UInt8((brush.color >> 8) & 255)
-    var b = UInt8(brush.color & 255)
-    var a = UInt8((brush.color >> 24) & 255)
+    var has_filter = material_filter.byte_length() > 0
     var tris_added = 0
     var huge = Float32(4096.0)
 
     for i in range(np):
         ref pi = brush.planes[i]
+        if has_filter and pi.material != material_filter:
+            continue
         var basis = _tangent_basis(pi.normal)
         var u_ax = basis[0]
         var v_ax = basis[1]
@@ -252,17 +348,24 @@ def compile_brush_to_mesh(brush: BrushSolid, mut mesh: NativeMesh, uv_scale: Flo
             continue
         var flip = face_n.dot(pi.normal) < Float32(0.0)
 
+        var fc = _material_color_for_face(pi.material, brush.color, pi.face_color)
+        var r = UInt8((fc >> 16) & 255)
+        var g = UInt8((fc >> 8) & 255)
+        var b = UInt8(fc & 255)
+        var a = UInt8((fc >> 24) & 255)
+
         var base_v = mesh.vertex_count()
         for k in range(len(poly)):
             var p = poly[k]
+            var uv = _eval_face_uv(pi, p, u_ax, v_ax, uv_scale)
             mesh.positions.append(p.x)
             mesh.positions.append(p.y)
             mesh.positions.append(p.z)
             mesh.normals.append(pi.normal.x)
             mesh.normals.append(pi.normal.y)
             mesh.normals.append(pi.normal.z)
-            mesh.texcoords.append(p.dot(u_ax) * uv_scale)
-            mesh.texcoords.append(p.dot(v_ax) * uv_scale)
+            mesh.texcoords.append(uv[0])
+            mesh.texcoords.append(uv[1])
             mesh.colors.append(r)
             mesh.colors.append(g)
             mesh.colors.append(b)
@@ -280,6 +383,35 @@ def compile_brush_to_mesh(brush: BrushSolid, mut mesh: NativeMesh, uv_scale: Flo
                 mesh.indices.append(base_v + k)
             tris_added += 1
     return tris_added
+
+
+def compile_level_meshes_by_material(
+    level: BrushLevel,
+    uv_scale: Float32 = Float32(0.5),
+) -> List[Tuple[String, NativeMesh]]:
+    """Compiles CSG-evaluated level solids into separate per-material `(material_name, NativeMesh)` buckets."""
+    var solids = level.compile_csg_solids()
+    var mats = List[String]()
+    for si in range(len(solids)):
+        ref sb = solids[si]
+        for pi in range(len(sb.planes)):
+            var mname = sb.planes[pi].material
+            var seen = False
+            for mi in range(len(mats)):
+                if mats[mi] == mname:
+                    seen = True
+                    break
+            if not seen:
+                mats.append(mname)
+    var out = List[Tuple[String, NativeMesh]]()
+    for mi in range(len(mats)):
+        var mesh = NativeMesh()
+        for si in range(len(solids)):
+            _ = compile_brush_to_mesh(solids[si], mesh, uv_scale, mats[mi])
+        if mesh.triangle_count() > 0:
+            mesh.ensure_bounds()
+            out.append((mats[mi], mesh^))
+    return out^
 
 
 def make_box_brush(
@@ -721,11 +853,16 @@ struct BrushLevel(Copyable, Movable):
             for pi in range(len(b.planes)):
                 ref pl = b.planes[pi]
                 var basis = _tangent_basis(pl.normal)
-                var u = basis[0]
-                var v = basis[1]
+                var u = pl.u_axis if (pl.has_explicit_uv and pl.u_axis.length_squared() > Float32(1.0e-8)) else basis[0]
+                var v = pl.v_axis if (pl.has_explicit_uv and pl.v_axis.length_squared() > Float32(1.0e-8)) else basis[1]
+                var uoff = pl.u_offset if pl.has_explicit_uv else Float32(0.0)
+                var voff = pl.v_offset if pl.has_explicit_uv else Float32(0.0)
+                var urot = pl.uv_rot_deg if pl.has_explicit_uv else Float32(0.0)
+                var uscl = pl.u_scale if pl.has_explicit_uv else Float32(1.0)
+                var vscl = pl.v_scale if pl.has_explicit_uv else Float32(1.0)
                 var p0 = pl.normal * pl.dist
-                var p1 = p0 + v * Float32(64.0)
-                var p2 = p0 + u * Float32(64.0)
+                var p1 = p0 + basis[1] * Float32(64.0)
+                var p2 = p0 + basis[0] * Float32(64.0)
                 s += (
                     "( "
                     + String(Float64(p0.x)) + " " + String(Float64(p0.y)) + " " + String(Float64(p0.z))
@@ -735,9 +872,10 @@ struct BrushLevel(Copyable, Movable):
                     + String(Float64(p2.x)) + " " + String(Float64(p2.y)) + " " + String(Float64(p2.z))
                     + " ) " + pl.material + " [ "
                     + String(Float64(u.x)) + " " + String(Float64(u.y)) + " " + String(Float64(u.z))
-                    + " 0 ] [ "
+                    + " " + String(Float64(uoff)) + " ] [ "
                     + String(Float64(v.x)) + " " + String(Float64(v.y)) + " " + String(Float64(v.z))
-                    + " 0 ] 0 1 1\n"
+                    + " " + String(Float64(voff)) + " ] "
+                    + String(Float64(urot)) + " " + String(Float64(uscl)) + " " + String(Float64(vscl)) + "\n"
                 )
             s += "}\n"
         s += "}\n"
@@ -808,7 +946,7 @@ struct LevelVoxelGrid(Copyable, Movable):
 
 
 def rasterize_level_voxels(level: BrushLevel, voxel_size: Float32 = Float32(0.5)) -> LevelVoxelGrid:
-    """Rasterizes all solid convex brushes into a padded 3D voxel occupancy grid."""
+    """Rasterizes CSG-compiled solid convex brushes (`compile_csg_solids`) into a padded 3D voxel occupancy grid."""
     var vs = max(Float32(0.1), voxel_size)
     var bounds = level.compute_bounds()
     var lo = bounds[0] - Vec3(vs * Float32(2.0), vs * Float32(2.0), vs * Float32(2.0))
@@ -818,6 +956,7 @@ def rasterize_level_voxels(level: BrushLevel, voxel_size: Float32 = Float32(0.5)
     var nz = max(4, Int(floor((hi.z - lo.z) / vs)) + 1)
     var grid = LevelVoxelGrid(lo, vs, nx, ny, nz)
     var half_margin = vs * Float32(0.05)
+    var solids = level.compile_csg_solids()
 
     for y in range(ny):
         var wy = lo.y + (Float32(y) + Float32(0.5)) * vs
@@ -826,8 +965,8 @@ def rasterize_level_voxels(level: BrushLevel, voxel_size: Float32 = Float32(0.5)
             for x in range(nx):
                 var wx = lo.x + (Float32(x) + Float32(0.5)) * vs
                 var p = Vec3(wx, wy, wz)
-                for bi in range(len(level.brushes)):
-                    ref br = level.brushes[bi]
+                for bi in range(len(solids)):
+                    ref br = solids[bi]
                     if br.is_solid and br.contains_point(p, half_margin):
                         grid.solid[grid.idx(x, y, z)] = UInt8(1)
                         break
@@ -1191,15 +1330,28 @@ struct SightlineCoverAuditResult(Copyable, Movable):
 
 
 def raycast_level_brushes(level: BrushLevel, origin: Vec3, dir: Vec3, max_dist: Float32) -> Float32:
-    """Exact analytic raycast against all solid convex brushes. Returns nearest hit `t` or `-1.0`."""
+    """Exact analytic raycast against all CSG-evaluated solid convex brushes. Returns nearest hit `t` or `-1.0`."""
     var d = dir.normalized()
     var best_t = max_dist
     var hit = False
+    var has_subtractive = False
     for i in range(len(level.brushes)):
-        ref br = level.brushes[i]
-        if not br.is_solid:
-            continue
-        var t = br.intersect_ray(origin, d, best_t)
+        if not level.brushes[i].is_solid:
+            has_subtractive = True
+            break
+    if not has_subtractive:
+        for i in range(len(level.brushes)):
+            ref br = level.brushes[i]
+            if not br.is_solid:
+                continue
+            var t = br.intersect_ray(origin, d, best_t)
+            if t >= Float32(1.0e-4) and t < best_t:
+                best_t = t
+                hit = True
+        return best_t if hit else Float32(-1.0)
+    var solids = level.compile_csg_solids()
+    for i in range(len(solids)):
+        var t = solids[i].intersect_ray(origin, d, best_t)
         if t >= Float32(1.0e-4) and t < best_t:
             best_t = t
             hit = True
@@ -1496,7 +1648,9 @@ def import_quake_map_brushes(map_text: String, level_name: String = "imported_ma
                     lvl.add_entity(cur_class, cur_origin, cur_targetname, cur_angle)
             depth = max(0, depth - 1)
         elif depth == 2 and in_brush and toks[0] == "(" and len(toks) >= 16:
-            # Plane line: ( x0 y0 z0 ) ( x1 y1 z1 ) ( x2 y2 z2 ) MATERIAL ...
+            # Plane line:
+            #   Valve 220: ( x0 y0 z0 ) ( x1 y1 z1 ) ( x2 y2 z2 ) MAT [ ux uy uz uoff ] [ vx vy vz voff ] rot su sv
+            #   Quake 1:   ( x0 y0 z0 ) ( x1 y1 z1 ) ( x2 y2 z2 ) MAT uoff voff rot su sv
             var p0 = Vec3(_parse_f32_token(toks[1]), _parse_f32_token(toks[2]), _parse_f32_token(toks[3]))
             var p1 = Vec3(_parse_f32_token(toks[6]), _parse_f32_token(toks[7]), _parse_f32_token(toks[8]))
             var p2 = Vec3(_parse_f32_token(toks[11]), _parse_f32_token(toks[12]), _parse_f32_token(toks[13]))
@@ -1505,7 +1659,38 @@ def import_quake_map_brushes(map_text: String, level_name: String = "imported_ma
             var raw_n = (p2 - p0).cross(p1 - p0)
             if raw_n.length_squared() > Float32(1.0e-8):
                 var nrm = raw_n.normalized()
-                cur_brush.planes.append(BrushPlane.from_point_normal(p0, nrm, mat))
+                var dist = nrm.dot(p0)
+                if len(toks) >= 31 and toks[16] == "[" and toks[21] == "]" and toks[22] == "[" and toks[27] == "]":
+                    var u_ax = Vec3(
+                        _parse_f32_token(toks[17]),
+                        _parse_f32_token(toks[18]),
+                        _parse_f32_token(toks[19]),
+                    )
+                    var u_off = _parse_f32_token(toks[20], Float32(0.0))
+                    var v_ax = Vec3(
+                        _parse_f32_token(toks[23]),
+                        _parse_f32_token(toks[24]),
+                        _parse_f32_token(toks[25]),
+                    )
+                    var v_off = _parse_f32_token(toks[26], Float32(0.0))
+                    var uv_rot = _parse_f32_token(toks[28], Float32(0.0))
+                    var u_sc = _parse_f32_token(toks[29], Float32(1.0))
+                    var v_sc = _parse_f32_token(toks[30], Float32(1.0))
+                    cur_brush.planes.append(
+                        BrushPlane(nrm, dist, mat, u_ax, u_off, v_ax, v_off, uv_rot, u_sc, v_sc, True, 0)
+                    )
+                elif len(toks) >= 21 and toks[16] != "[":
+                    var basis = _tangent_basis(nrm)
+                    var u_off = _parse_f32_token(toks[16], Float32(0.0))
+                    var v_off = _parse_f32_token(toks[17], Float32(0.0))
+                    var uv_rot = _parse_f32_token(toks[18], Float32(0.0))
+                    var u_sc = _parse_f32_token(toks[19], Float32(1.0))
+                    var v_sc = _parse_f32_token(toks[20], Float32(1.0))
+                    cur_brush.planes.append(
+                        BrushPlane(nrm, dist, mat, basis[0], u_off, basis[1], v_off, uv_rot, u_sc, v_sc, True, 0)
+                    )
+                else:
+                    cur_brush.planes.append(BrushPlane.from_point_normal(p0, nrm, mat))
         elif depth == 1 and len(toks) >= 2:
             var key = toks[0]
             var val = toks[1]

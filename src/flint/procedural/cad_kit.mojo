@@ -15,6 +15,7 @@ from std.math import abs, cos, max, min, sin, sqrt
 
 from flint.assets.model import NativeMesh
 from flint.core.math import Vec3
+from flint.procedural.dxf import DxfDocument
 
 comptime _PI: Float32 = 3.14159265
 comptime _TAU: Float32 = 6.28318530
@@ -631,3 +632,86 @@ def cad_base_mount(
     return cad_box_plate(
         id, label, Vec3(width * Float32(0.5), height * Float32(0.5), depth * Float32(0.5)), center, color_token
     )
+
+
+def cad_kit_to_dxf_ortho(
+    parts: List[CadPart],
+    view_dir: Vec3 = Vec3(0.0, 0.0, 1.0),
+    section_plane: Vec3 = Vec3(0.0, 0.0, 0.0),
+    section_offset: Float32 = Float32(0.0),
+    name: String = "cad_ortho",
+) -> DxfDocument:
+    """Projects 3D `CadPart` crease edges & optional section-plane cuts into a layered orthographic `DxfDocument`."""
+    var doc = DxfDocument(name, "m")
+    doc.ensure_layer("OUTLINE", 7)
+    doc.ensure_layer("SECTION", 1)
+    doc.ensure_layer("DIM", 2)
+    doc.ensure_layer("ANNOTATIONS", 4)
+
+    var basis = _basis_for_axis(view_dir)
+    var bu = basis[1]
+    var bv = basis[2]
+
+    var has_section = section_plane.length_squared() > Float32(1e-6)
+    var sec_n = section_plane.normalized() if has_section else Vec3(0.0, 0.0, 1.0)
+
+    var mnu = Float32(1e30)
+    var mnv = Float32(1e30)
+    var mxu = Float32(-1e30)
+    var mxv = Float32(-1e30)
+    var has_pts = False
+
+    for pi in range(len(parts)):
+        ref part = parts[pi]
+        var layer_name = "OUTLINE"
+        if part.is_force:
+            layer_name = "FORCE"
+            doc.ensure_layer(layer_name, 30)
+        for ei in range(len(part.edges)):
+            var a = part.edges[ei].a
+            var b = part.edges[ei].b
+            var ua = a.dot(bu); var va = a.dot(bv)
+            var ub = b.dot(bu); var vb = b.dot(bv)
+            if (ub - ua) * (ub - ua) + (vb - va) * (vb - va) < Float32(1e-10):
+                continue
+            doc.add_line(ua, va, ub, vb, layer_name)
+            mnu = min(mnu, min(ua, ub)); mnv = min(mnv, min(va, vb))
+            mxu = max(mxu, max(ua, ub)); mxv = max(mxv, max(va, vb))
+            has_pts = True
+
+        if has_section:
+            var n_tris = len(part.mesh.indices) // 3
+            for ti in range(n_tris):
+                var p0 = _vert_pos(part.mesh, part.mesh.indices[ti * 3])
+                var p1 = _vert_pos(part.mesh, part.mesh.indices[ti * 3 + 1])
+                var p2 = _vert_pos(part.mesh, part.mesh.indices[ti * 3 + 2])
+                var d0 = p0.dot(sec_n) - section_offset
+                var d1 = p1.dot(sec_n) - section_offset
+                var d2 = p2.dot(sec_n) - section_offset
+                var hits = List[Vec3](capacity=3)
+                var tri_a = [p0, p1, p2]
+                var tri_b = [p1, p2, p0]
+                var da = [d0, d1, d2]
+                var db = [d1, d2, d0]
+                for k in range(3):
+                    var va_d = da[k]
+                    var vb_d = db[k]
+                    if (va_d > Float32(0.0) and vb_d <= Float32(0.0)) or (va_d <= Float32(0.0) and vb_d > Float32(0.0)):
+                        var denom = va_d - vb_d
+                        if abs(denom) > Float32(1e-8):
+                            var t = va_d / denom
+                            hits.append(tri_a[k] + (tri_b[k] - tri_a[k]) * t)
+                if len(hits) >= 2:
+                    var h0 = hits[0]
+                    var h1 = hits[1]
+                    var hu0 = h0.dot(bu); var hv0 = h0.dot(bv)
+                    var hu1 = h1.dot(bu); var hv1 = h1.dot(bv)
+                    if (hu1 - hu0) * (hu1 - hu0) + (hv1 - hv0) * (hv1 - hv0) > Float32(1e-10):
+                        doc.add_line(hu0, hv0, hu1, hv1, "SECTION")
+
+    if has_pts:
+        var margin = max(Float32(0.05), max(mxu - mnu, mxv - mnv) * Float32(0.08))
+        doc.add_dimension(mnu, mnv - margin, mxu, mnv - margin, "", "DIM")
+        doc.add_dimension(mxu + margin, mnv, mxu + margin, mxv, "", "DIM")
+        doc.add_text(mnu, mxv + margin * Float32(0.5), name, margin * Float32(0.4), "ANNOTATIONS")
+    return doc^

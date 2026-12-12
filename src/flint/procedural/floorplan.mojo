@@ -74,6 +74,18 @@ struct FloorplanDoor(Copyable, ImplicitlyCopyable, Movable):
     var horizontal: Bool
 
 
+@fieldwise_init
+struct PortalSpec(Copyable, ImplicitlyCopyable, Movable):
+    """Exterior facade opening specification (`face`: 0=+Z, 1=+X, 2=-Z, 3=-X) for portal-carved CGA shells."""
+    var face: Int
+    var center_u: Float32
+    var y_bottom: Float32
+    var width_m: Float32
+    var height_m: Float32
+    var story: Int
+    var is_door: Bool
+
+
 struct FloorplanSpec(Copyable, Movable):
     var name: String
     var footprint_w_m: Float32
@@ -929,4 +941,84 @@ def generate_floorplan_for_footprint(
         var zone = "public" if i == 0 else ("production" if (i % 3 == 1) else ("office" if (i % 3 == 2) else "service"))
         prog.rooms.append(RoomProgramEntry("Room " + String(i + 1), zone, base_a * jitter))
     return generate_floorplan(prog, seed, front_entry_pos_z)
+
+
+def extract_floorplan_exterior_portals(
+    spec: FloorplanSpec,
+    story: Int = 0,
+    story_y0: Float32 = Float32(0.0),
+    door_height_m: Float32 = Float32(2.2),
+) -> List[PortalSpec]:
+    """Extracts centered facade `PortalSpec` openings (`face`: 0=+Z, 1=+X, 2=-Z, 3=-X) from exterior doors."""
+    var portals = List[PortalSpec]()
+    var hw = spec.footprint_w_m * Float32(0.5)
+    var hh = spec.footprint_h_m * Float32(0.5)
+    var eps = Float32(0.15)
+    var dh = min(door_height_m, max(Float32(1.8), spec.wall_height_m - Float32(0.3)))
+    for di in range(len(spec.doors)):
+        var d = spec.doors[di]
+        if d.room_b_idx >= 0:
+            continue
+        if abs(d.y - spec.footprint_h_m) <= eps:
+            portals.append(PortalSpec(0, d.x - hw, story_y0, d.width_m, dh, story, True))
+        elif abs(d.y) <= eps:
+            portals.append(PortalSpec(2, hw - d.x, story_y0, d.width_m, dh, story, True))
+        elif abs(d.x - spec.footprint_w_m) <= eps:
+            portals.append(PortalSpec(1, hh - d.y, story_y0, d.width_m, dh, story, True))
+        elif abs(d.x) <= eps:
+            portals.append(PortalSpec(3, d.y - hh, story_y0, d.width_m, dh, story, True))
+    return portals^
+
+
+def build_multistory_floorplan_mesh(
+    spec: FloorplanSpec,
+    stories: Int = 1,
+    door_height_m: Float32 = Float32(2.2),
+    include_stairwell: Bool = True,
+) -> Tuple[NativeMesh, List[PortalSpec]]:
+    """Builds multi-story floorplates, door-carved room partitions, stairwell core flights, and
+    returns `(combined_interior_mesh, exterior_portals)` ready for portal-carved CGA facade shells."""
+    var n_st = max(1, min(12, stories))
+    var sh = max(Float32(2.4), spec.wall_height_m)
+    var parts = List[NativeMesh]()
+    var all_portals = List[PortalSpec]()
+
+    var stair_w = min(Float32(2.4), spec.footprint_w_m * Float32(0.24))
+    var stair_d = min(Float32(3.6), spec.footprint_h_m * Float32(0.32))
+    var stair_cx = spec.footprint_w_m - stair_w * Float32(0.5) - Float32(0.35)
+    var stair_cz = spec.footprint_h_m * Float32(0.5)
+
+    for s in range(n_st):
+        var y0 = Float32(s) * sh
+        var floor_m = floorplan_to_3d_mesh(spec, door_height_m)
+        var nv = floor_m.vertex_count()
+        for vi in range(nv):
+            floor_m.positions[vi * 3 + 1] += y0
+        parts.append(floor_m^)
+
+        if s == 0:
+            var ps = extract_floorplan_exterior_portals(spec, s, y0, door_height_m)
+            for pi in range(len(ps)):
+                all_portals.append(ps[pi])
+        else:
+            # Upper-story exterior balcony/window portals aligned above ground entry
+            var hw = spec.footprint_w_m * Float32(0.5)
+            all_portals.append(PortalSpec(0, Float32(0.0), y0 + Float32(0.9), min(Float32(2.0), hw * Float32(0.5)), sh * Float32(0.5), s, False))
+
+        # Vertical stairwell core enclosure & stepped flight connecting story `s` -> `s + 1`
+        if include_stairwell and n_st > 1 and s < n_st - 1:
+            var n_steps = 10
+            var step_h = sh / Float32(n_steps)
+            var step_d = stair_d / Float32(n_steps)
+            for k in range(n_steps):
+                var sy = y0 + (Float32(k) + Float32(0.5)) * step_h
+                var sz = stair_cz - stair_d * Float32(0.5) + (Float32(k) + Float32(0.5)) * step_d
+                parts.append(_translated_box(stair_cx, sy, sz, stair_w * Float32(0.85), step_h, step_d))
+            # Core stringer side walls
+            var wall_t = Float32(0.14)
+            parts.append(_translated_box(stair_cx - stair_w * Float32(0.5), y0 + sh * Float32(0.5), stair_cz, wall_t, sh, stair_d))
+            parts.append(_translated_box(stair_cx + stair_w * Float32(0.5), y0 + sh * Float32(0.5), stair_cz, wall_t, sh, stair_d))
+
+    var combined = merge(parts) if len(parts) > 0 else NativeMesh()
+    return (combined^, all_portals^)
 

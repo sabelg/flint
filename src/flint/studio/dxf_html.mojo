@@ -8,11 +8,16 @@ optional revision-diff / scalloped revision-cloud overlay controls.
 from std.collections import List
 from flint.assets.json_write import json_quote
 from flint.procedural.dxf import (
+    DXF_ELLIPSE,
+    DXF_SPLINE,
     DxfDocument,
     DxfEntity,
     DxfLayer,
     aci_to_hex,
     entity_kind_name,
+    expand_dxf_inserts,
+    tessellate_dxf_ellipse,
+    tessellate_dxf_spline,
 )
 from flint.procedural.dxf_diff import (
     DxfDiffReport,
@@ -22,10 +27,23 @@ from flint.procedural.dxf_diff import (
 
 def _entity_to_json(e: DxfEntity, status: String) -> String:
     var pts = String("[")
-    for i in range(len(e.points)):
-        if i > 0:
-            pts += ","
-        pts += "[" + String(Float64(e.points[i].x)) + "," + String(Float64(e.points[i].y)) + "]"
+    if e.kind == DXF_SPLINE:
+        var spts = tessellate_dxf_spline(e, 8)
+        for i in range(len(spts)):
+            if i > 0:
+                pts += ","
+            pts += "[" + String(Float64(spts[i].x)) + "," + String(Float64(spts[i].y)) + "]"
+    elif e.kind == DXF_ELLIPSE:
+        var epts = tessellate_dxf_ellipse(e, 32)
+        for i in range(len(epts)):
+            if i > 0:
+                pts += ","
+            pts += "[" + String(Float64(epts[i].x)) + "," + String(Float64(epts[i].y)) + "]"
+    else:
+        for i in range(len(e.points)):
+            if i > 0:
+                pts += ","
+            pts += "[" + String(Float64(e.points[i].x)) + "," + String(Float64(e.points[i].y)) + "]"
     pts += "]"
     var bulges = String("[")
     for i in range(len(e.bulges)):
@@ -43,6 +61,8 @@ def _entity_to_json(e: DxfEntity, status: String) -> String:
         + ',"x1":' + String(Float64(e.x1))
         + ',"y1":' + String(Float64(e.y1))
         + ',"r":' + String(Float64(e.radius))
+        + ',"ratio":' + String(Float64(e.ratio))
+        + ',"rot":' + String(Float64(e.rotation_deg))
         + ',"a0":' + String(Float64(e.start_deg))
         + ',"a1":' + String(Float64(e.end_deg))
         + ',"closed":' + ("true" if e.closed else "false")
@@ -95,9 +115,9 @@ def _build_offline_html(title: String, payload_json: String) -> String:
     html += "function w2s(x,y){return[(x-cam.x)*cam.s+cv.width/2,cv.height/2-(y-cam.y)*cam.s];}\n"
     html += "function s2w(sx,sy){return[(sx-cv.width/2)/cam.s+cam.x,(cv.height/2-sy)/cam.s+cam.y];}\n"
     html += "function bulgeArc(p0,p1,b){if(!b||Math.abs(b)<1e-4)return null;const dx=p1[0]-p0[0],dy=p1[1]-p0[1],d=Math.hypot(dx,dy);if(d<1e-5)return null;const th=4*Math.atan(b),sh=Math.sin(th/2);if(Math.abs(sh)<1e-6)return null;const r=Math.abs(d/(2*sh)),mx=(p0[0]+p1[0])/2,my=(p0[1]+p1[1])/2,nx=-dy/d,ny=dx/d;let h=r*Math.cos(th/2);if(b<0)h=-h;const cx=mx+nx*h,cy=my+ny*h,a0=Math.atan2(p0[1]-cy,p0[0]-cx);return{cx,cy,r,a0,th,b};}\n"
-    html += "function snapWorld(w){const tol=12*devicePixelRatio/Math.max(1e-6,cam.s);let best=w,bd=tol;const chk=(x,y)=>{const d=Math.hypot(x-w[0],y-w[1]);if(d<bd){bd=d;best=[x,y];}};for(const e of DATA.entities){if(layerVis[e.layer]===false)continue;if(e.kind==='LINE'){chk(e.x0,e.y0);chk(e.x1,e.y1);}else if(e.kind==='CIRCLE'||e.kind==='ARC'){chk(e.x0,e.y0);}else if(e.kind==='LWPOLYLINE'&&e.pts){const n=e.pts.length,sc=e.closed?n:Math.max(0,n-1);for(let i=0;i<n;i++)chk(e.pts[i][0],e.pts[i][1]);if(e.bulges){for(let i=0;i<sc;i++){const arc=bulgeArc(e.pts[i],e.pts[(i+1)%n],e.bulges[i]||0);if(arc)chk(arc.cx,arc.cy);}}}}return best;}\n"
+    html += "function snapWorld(w){const tol=12*devicePixelRatio/Math.max(1e-6,cam.s);let best=w,bd=tol;const chk=(x,y)=>{const d=Math.hypot(x-w[0],y-w[1]);if(d<bd){bd=d;best=[x,y];}};for(const e of DATA.entities){if(layerVis[e.layer]===false)continue;if(e.kind==='LINE'||e.kind==='DIMENSION'){chk(e.x0,e.y0);chk(e.x1,e.y1);}else if(e.kind==='CIRCLE'||e.kind==='ARC'||e.kind==='ELLIPSE'){chk(e.x0,e.y0);}else if((e.kind==='LWPOLYLINE'||e.kind==='SPLINE')&&e.pts){const n=e.pts.length,sc=e.closed?n:Math.max(0,n-1);for(let i=0;i<n;i++)chk(e.pts[i][0],e.pts[i][1]);if(e.kind==='LWPOLYLINE'&&e.bulges){for(let i=0;i<sc;i++){const arc=bulgeArc(e.pts[i],e.pts[(i+1)%n],e.bulges[i]||0);if(arc)chk(arc.cx,arc.cy);}}}}return best;}\n"
     html += "function fit(){let mnx=1e9,mny=1e9,mxx=-1e9,mxy=-1e9;const add=(x,y)=>{if(x<mnx)mnx=x;if(y<mny)mny=y;if(x>mxx)mxx=x;if(y>mxy)mxy=y;};\n"
-    html += "for(const e of DATA.entities){if(e.kind==='LINE'){add(e.x0,e.y0);add(e.x1,e.y1);}else if(e.kind==='CIRCLE'||e.kind==='ARC'){add(e.x0-e.r,e.y0-e.r);add(e.x0+e.r,e.y0+e.r);}else if(e.kind==='LWPOLYLINE'){const n=e.pts.length,sc=e.closed?n:Math.max(0,n-1);for(const p of e.pts)add(p[0],p[1]);if(e.bulges){for(let i=0;i<sc;i++){const arc=bulgeArc(e.pts[i],e.pts[(i+1)%n],e.bulges[i]||0);if(arc){for(let k=1;k<8;k++){const a=arc.a0+arc.th*k/8;add(arc.cx+Math.cos(a)*arc.r,arc.cy+Math.sin(a)*arc.r);}}}}}else{add(e.x0,e.y0);}}\n"
+    html += "for(const e of DATA.entities){if(e.kind==='LINE'||e.kind==='DIMENSION'){add(e.x0,e.y0);add(e.x1,e.y1);}else if(e.kind==='CIRCLE'||e.kind==='ARC'){add(e.x0-e.r,e.y0-e.r);add(e.x0+e.r,e.y0+e.r);}else if((e.kind==='LWPOLYLINE'||e.kind==='SPLINE'||e.kind==='ELLIPSE')&&e.pts&&e.pts.length>0){const n=e.pts.length,sc=e.closed?n:Math.max(0,n-1);for(const p of e.pts)add(p[0],p[1]);if(e.kind==='LWPOLYLINE'&&e.bulges){for(let i=0;i<sc;i++){const arc=bulgeArc(e.pts[i],e.pts[(i+1)%n],e.bulges[i]||0);if(arc){for(let k=1;k<8;k++){const a=arc.a0+arc.th*k/8;add(arc.cx+Math.cos(a)*arc.r,arc.cy+Math.sin(a)*arc.r);}}}}}else{add(e.x0,e.y0);}}\n"
     html += "if(mnx>mxx){mnx=0;mny=0;mxx=100;mxy=100;}cam.x=(mnx+mxx)/2;cam.y=(mny+mxy)/2;cam.s=0.82*Math.min(cv.width/Math.max(1e-3,mxx-mnx),cv.height/Math.max(1e-3,mxy-mny));draw();}\n"
     html += "function draw(){ctx.fillStyle='#0f172a';ctx.fillRect(0,0,cv.width,cv.height);ctx.lineWidth=1.5*devicePixelRatio;\n"
     html += "for(const e of DATA.entities){if(layerVis[e.layer]===false)continue;\n"
@@ -105,6 +125,9 @@ def _build_offline_html(title: String, payload_json: String) -> String:
     html += "if(e.kind==='LINE'){const a=w2s(e.x0,e.y0),b=w2s(e.x1,e.y1);ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();}\n"
     html += "else if(e.kind==='CIRCLE'){const c=w2s(e.x0,e.y0);ctx.beginPath();ctx.arc(c[0],c[1],Math.max(1,e.r*cam.s),0,Math.PI*2);ctx.stroke();}\n"
     html += "else if(e.kind==='ARC'){const c=w2s(e.x0,e.y0);ctx.beginPath();ctx.arc(c[0],c[1],Math.max(1,e.r*cam.s),-e.a1*Math.PI/180,-e.a0*Math.PI/180);ctx.stroke();}\n"
+    html += "else if(e.kind==='ELLIPSE'&&e.pts&&e.pts.length>1){ctx.beginPath();const p0=w2s(e.pts[0][0],e.pts[0][1]);ctx.moveTo(p0[0],p0[1]);for(let i=1;i<e.pts.length;i++){const p=w2s(e.pts[i][0],e.pts[i][1]);ctx.lineTo(p[0],p[1]);}if(Math.abs((e.a1-e.a0)-Math.PI*2)<0.05)ctx.closePath();ctx.stroke();}\n"
+    html += "else if(e.kind==='SPLINE'&&e.pts&&e.pts.length>1){ctx.beginPath();const p0=w2s(e.pts[0][0],e.pts[0][1]);ctx.moveTo(p0[0],p0[1]);for(let i=1;i<e.pts.length;i++){const p=w2s(e.pts[i][0],e.pts[i][1]);ctx.lineTo(p[0],p[1]);}if(e.closed)ctx.closePath();ctx.stroke();}\n"
+    html += "else if(e.kind==='DIMENSION'){const a=w2s(e.x0,e.y0),b=w2s(e.x1,e.y1);const dx=b[0]-a[0],dy=b[1]-a[1],L=Math.max(1,Math.hypot(dx,dy)),nx=-dy/L,ny=dx/L,tk=5*devicePixelRatio;ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.moveTo(a[0]-nx*tk,a[1]-ny*tk);ctx.lineTo(a[0]+nx*tk,a[1]+ny*tk);ctx.moveTo(b[0]-nx*tk,b[1]-ny*tk);ctx.lineTo(b[0]+nx*tk,b[1]+ny*tk);ctx.stroke();const dist=Math.hypot(e.x1-e.x0,e.y1-e.y0);const lbl=e.text&&e.text.length?e.text:(dist.toFixed(2)+' '+DATA.units);ctx.font=Math.max(10,11*devicePixelRatio)+'px monospace';ctx.fillText(lbl,(a[0]+b[0])/2+nx*tk*1.6,(a[1]+b[1])/2+ny*tk*1.6);}\n"
     html += "else if(e.kind==='LWPOLYLINE'&&e.pts.length>1){const n=e.pts.length,sc=e.closed?n:n-1;ctx.beginPath();const p0=w2s(e.pts[0][0],e.pts[0][1]);ctx.moveTo(p0[0],p0[1]);for(let i=0;i<sc;i++){const a=e.pts[i],b=e.pts[(i+1)%n],bg=(e.bulges&&i<e.bulges.length)?e.bulges[i]:0;const arc=bulgeArc(a,b,bg);if(arc){const c=w2s(arc.cx,arc.cy);ctx.arc(c[0],c[1],Math.max(0.5,arc.r*cam.s),-arc.a0,-(arc.a0+arc.th),arc.b>0);}else{const p=w2s(b[0],b[1]);ctx.lineTo(p[0],p[1]);}}ctx.stroke();}\n"
     html += "else if(e.kind==='TEXT'){const p=w2s(e.x0,e.y0);ctx.font=Math.max(10,e.th*cam.s)+'px monospace';ctx.fillText(e.text,p[0],p[1]);}}\n"
     html += "if(showClouds&&DATA.clouds){ctx.strokeStyle='#f43f5e';ctx.lineWidth=2*devicePixelRatio;for(const cl of DATA.clouds){if(cl.pts.length<3)continue;ctx.beginPath();const p0=w2s(cl.pts[0][0],cl.pts[0][1]);ctx.moveTo(p0[0],p0[1]);for(let i=1;i<cl.pts.length;i++){const p=w2s(cl.pts[i][0],cl.pts[i][1]);ctx.lineTo(p[0],p[1]);}ctx.closePath();ctx.stroke();}}\n"
@@ -122,15 +145,16 @@ def _build_offline_html(title: String, payload_json: String) -> String:
 
 
 def export_dxf_viewer_html(doc: DxfDocument) -> String:
-    """Exports a `DxfDocument` as a single self-contained offline interactive HTML viewer."""
+    """Exports a `DxfDocument` (with expanded `INSERT` blocks, `ELLIPSE`, `SPLINE`, `DIMENSION`) as a single self-contained offline HTML viewer."""
+    var flat = expand_dxf_inserts(doc)
     var ents = String("[")
-    for i in range(len(doc.entities)):
+    for i in range(len(flat)):
         if i > 0:
             ents += ","
-        ents += _entity_to_json(doc.entities[i], "unchanged")
+        ents += _entity_to_json(flat[i], "unchanged")
     ents += "]"
     var summary = (
-        "Entities: " + String(len(doc.entities))
+        "Entities: " + String(len(flat))
         + " | Layers: " + String(len(doc.layers))
         + " | Units: " + doc.units
     )

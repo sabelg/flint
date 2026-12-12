@@ -36,6 +36,8 @@ from flint.procedural.forest_succession import (
     PLANT_LOD_MESH,
     classify_forest_lods,
 )
+from flint.procedural.shapes import merge
+from flint.render.octa_impostor import bake_octa_impostor_atlas
 
 comptime _PI_FOL: Float32 = 3.14159265
 comptime _TAU_FOL: Float32 = 6.28318530
@@ -1373,7 +1375,7 @@ def _age_years_for_bin(age_bin: Int) -> Float32:
 
 
 struct SpeciesAgeAsset(Copyable, Movable):
-    """Cached age-binned `(trunk_mesh, leaf_mesh)` + species foliage style + octahedral impostor card."""
+    """Cached age-binned `(trunk_mesh, leaf_mesh)` + species foliage style + hemi-octahedral impostor atlas."""
     var biome_name: String
     var species_role: Int
     var age_bin: Int
@@ -1381,7 +1383,11 @@ struct SpeciesAgeAsset(Copyable, Movable):
     var trunk_mesh: NativeMesh
     var leaf_mesh: NativeMesh
     var impostor_dim: Int
+    var impostor_radius: Float32
+    var impostor_center: Vec3
     var impostor_rgba: List[UInt32]
+    var impostor_normal_rgba: List[UInt32]
+    var impostor_depth_rgba: List[UInt32]
 
     def __init__(out self):
         self.biome_name = String("temperate")
@@ -1391,7 +1397,11 @@ struct SpeciesAgeAsset(Copyable, Movable):
         self.trunk_mesh = NativeMesh()
         self.leaf_mesh = NativeMesh()
         self.impostor_dim = 0
+        self.impostor_radius = Float32(1.0)
+        self.impostor_center = Vec3()
         self.impostor_rgba = List[UInt32]()
+        self.impostor_normal_rgba = List[UInt32]()
+        self.impostor_depth_rgba = List[UInt32]()
 
     def __init__(out self, *, copy: Self):
         self.biome_name = copy.biome_name
@@ -1401,43 +1411,11 @@ struct SpeciesAgeAsset(Copyable, Movable):
         self.trunk_mesh = copy.trunk_mesh.copy()
         self.leaf_mesh = copy.leaf_mesh.copy()
         self.impostor_dim = copy.impostor_dim
+        self.impostor_radius = copy.impostor_radius
+        self.impostor_center = copy.impostor_center
         self.impostor_rgba = copy.impostor_rgba.copy()
-
-
-def _bake_species_octa_impostor_card(
-    profile: BotanySpeciesProfile,
-    dim: Int = 32,
-) -> List[UInt32]:
-    """Synthesizes a 4x4 octahedral impostor atlas tile-sheet for distant `PLANT_LOD_IMPOSTOR` plants."""
-    var d = max(16, dim)
-    var out = List[UInt32](length=d * d, fill=UInt32(0))
-    var inner = _vec3_to_argb_fol(profile.leaf_inner_color)
-    var outer = _vec3_to_argb_fol(profile.leaf_outer_color)
-    var bark = _pack_argb_fol(255, 92, 68, 48)
-    var grid = 4
-    var cell = max(4, d // grid)
-    for gy in range(grid):
-        for gx in range(grid):
-            var ox = gx * cell
-            var oy = gy * cell
-            var elev = Float32(gy) / Float32(max(1, grid - 1))
-            for py in range(cell):
-                var v = Float32(py) / Float32(max(1, cell - 1))
-                for px in range(cell):
-                    var u = Float32(px) / Float32(max(1, cell - 1))
-                    var dx = (u - Float32(0.5)) * Float32(2.0)
-                    var dy = (v - (Float32(0.38) + elev * Float32(0.12))) * Float32(2.0)
-                    var r2 = dx * dx + dy * dy
-                    var col = UInt32(0)
-                    if r2 <= Float32(0.58):
-                        col = outer if (dy < Float32(0.05) and r2 > Float32(0.18)) else inner
-                    elif abs(dx) < Float32(0.14) and v >= Float32(0.55):
-                        col = bark
-                    var ix = ox + px
-                    var iy = oy + py
-                    if ix < d and iy < d:
-                        out[iy * d + ix] = col
-    return out^
+        self.impostor_normal_rgba = copy.impostor_normal_rgba.copy()
+        self.impostor_depth_rgba = copy.impostor_depth_rgba.copy()
 
 
 struct SpeciesAssetCache(Copyable, Movable):
@@ -1509,8 +1487,25 @@ struct SpeciesAssetCache(Copyable, Movable):
         asset.foliage_style = prof.foliage_style
         asset.trunk_mesh = pair[0].copy()
         asset.leaf_mesh = pair[1].copy()
-        asset.impostor_dim = 32
-        asset.impostor_rgba = _bake_species_octa_impostor_card(prof, 32)
+        var imp_parts = List[NativeMesh](capacity=2)
+        if asset.trunk_mesh.triangle_count() > 0:
+            imp_parts.append(asset.trunk_mesh.copy())
+        if asset.leaf_mesh.triangle_count() > 0:
+            imp_parts.append(asset.leaf_mesh.copy())
+        var combined_tree = merge(imp_parts) if len(imp_parts) > 0 else NativeMesh()
+        var octa = bake_octa_impostor_atlas(
+            combined_tree,
+            grid_n=4,
+            cell_res=16,
+            name=biome_name + "_r" + String(species_role) + "_a" + String(ab),
+            base_color=prof.leaf_outer_color,
+        )
+        asset.impostor_dim = octa.atlas_dim
+        asset.impostor_radius = octa.radius
+        asset.impostor_center = octa.center
+        asset.impostor_rgba = octa.albedo_ao.copy()
+        asset.impostor_normal_rgba = octa.normal_spread.copy()
+        asset.impostor_depth_rgba = octa.depth_cov.copy()
         var idx = len(self.assets)
         self.assets.append(asset^)
         return idx

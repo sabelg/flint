@@ -634,9 +634,175 @@ def dual_contouring(g: SdfGrid, level: Float32 = 0.0, inside_negative: Bool = Tr
     return _dc_run(neg, cells, -level, True, regularization)
 
 
+def _dc_sparse_brick_lookup(
+    b: Int,
+    lx: Int,
+    ly: Int,
+    lz: Int,
+    brick_neighbors: List[Int],
+) -> Int:
+    """7-way negative-neighbor brick lookup matching `sdf_gpu._lookup_dc_cell_slot`."""
+    var nx = lx
+    var ny = ly
+    var nz = lz
+    var nb = b
+    var ox = 1 if lx < 0 else 0
+    var oy = 1 if ly < 0 else 0
+    var oz = 1 if lz < 0 else 0
+    var mask = ox | (oy << 1) | (oz << 2)
+    if mask != 0:
+        var nslot: Int
+        if mask == 1:
+            nslot = 0
+        elif mask == 2:
+            nslot = 1
+        elif mask == 4:
+            nslot = 2
+        elif mask == 3:
+            nslot = 3
+        elif mask == 5:
+            nslot = 4
+        elif mask == 6:
+            nslot = 5
+        else:
+            nslot = 6
+        nb = brick_neighbors[b * 7 + nslot]
+        if nb < 0:
+            return -1
+        if ox != 0:
+            nx = BRICK - 1
+        if oy != 0:
+            ny = BRICK - 1
+        if oz != 0:
+            nz = BRICK - 1
+    return nb * BRICK3 + (nz * BRICK + ny) * BRICK + nx
+
+
 def dual_contouring_sparse(s: SparseSdfGrid, level: Float32 = 0.0, regularization: Float64 = 0.02) -> NativeMesh:
-    var cells = _sparse_cells(s)
-    return _dc_run(s, cells, level, True, regularization)
+    """Sparse-brick Dual Contouring using the unified `8x8x8` brick + 7-way neighbor table topology
+    matching `flint.procedural.sdf_gpu.GpuSdfVolume`."""
+    var nb = s.brick_count()
+    if nb <= 0:
+        return NativeMesh()
+
+    # Build expanded brick list including -1 border bricks adjacent to allocated bricks (for boundary crossings)
+    var brick_map = EdgeMap(nb * 4 + 16)
+    var bx_list = List[Int]()
+    var by_list = List[Int]()
+    var bz_list = List[Int]()
+    for b in range(nb):
+        var bx = s.brick_coords[b * 3]
+        var by = s.brick_coords[b * 3 + 1]
+        var bz = s.brick_coords[b * 3 + 2]
+        for dz in range(-1, 1):
+            for dy in range(-1, 1):
+                for dx in range(-1, 1):
+                    var cx = bx + dx
+                    var cy = by + dy
+                    var cz = bz + dz
+                    var key = _brick_key(cx, cy, cz)
+                    if brick_map.find(key) < 0:
+                        var slot = len(bx_list)
+                        brick_map.set(key, slot)
+                        bx_list.append(cx)
+                        by_list.append(cy)
+                        bz_list.append(cz)
+
+    var total_bricks = len(bx_list)
+    var brick_neighbors = List[Int](length=total_bricks * 7, fill=-1)
+    var offs = [
+        (-1, 0, 0), (0, -1, 0), (0, 0, -1),
+        (-1, -1, 0), (-1, 0, -1), (0, -1, -1), (-1, -1, -1),
+    ]
+    for b in range(total_bricks):
+        var bx = bx_list[b]
+        var by = by_list[b]
+        var bz = bz_list[b]
+        for k in range(7):
+            brick_neighbors[b * 7 + k] = brick_map.find(_brick_key(bx + offs[k][0], by + offs[k][1], bz + offs[k][2]))
+
+    var tab = _CellTables()
+    var out = NativeMesh()
+    var cell_vid = List[Int](length=total_bricks * BRICK3, fill=-1)
+
+    for b in range(total_bricks):
+        var bx0 = bx_list[b] * BRICK
+        var by0 = by_list[b] * BRICK
+        var bz0 = bz_list[b] * BRICK
+        var cbase = b * BRICK3
+        for lz in range(BRICK):
+            for ly in range(BRICK):
+                for lx in range(BRICK):
+                    var r = _dc_vertex(s, bx0 + lx, by0 + ly, bz0 + lz, level, tab, regularization)
+                    if r[0]:
+                        cell_vid[cbase + (lz * BRICK + ly) * BRICK + lx] = out.vertex_count()
+                        out.positions.append(r[1].x)
+                        out.positions.append(r[1].y)
+                        out.positions.append(r[1].z)
+
+    for b in range(total_bricks):
+        var bx0 = bx_list[b] * BRICK
+        var by0 = by_list[b] * BRICK
+        var bz0 = bz_list[b] * BRICK
+        for lz in range(BRICK):
+            for ly in range(BRICK):
+                for lx in range(BRICK):
+                    var gi = bx0 + lx
+                    var gj = by0 + ly
+                    var gk = bz0 + lz
+                    var v0 = s.value(gi, gj, gk)
+                    var in0 = v0 < level
+                    for axis in range(3):
+                        var di = 1 if axis == 0 else 0
+                        var dj = 1 if axis == 1 else 0
+                        var dk = 1 if axis == 2 else 0
+                        var in1 = s.value(gi + di, gj + dj, gk + dk) < level
+                        if in0 == in1:
+                            continue
+                        var s0: Int
+                        var s1: Int
+                        var s2: Int
+                        var s3: Int
+                        if axis == 0:
+                            s0 = _dc_sparse_brick_lookup(b, lx, ly, lz, brick_neighbors)
+                            s1 = _dc_sparse_brick_lookup(b, lx, ly - 1, lz, brick_neighbors)
+                            s2 = _dc_sparse_brick_lookup(b, lx, ly - 1, lz - 1, brick_neighbors)
+                            s3 = _dc_sparse_brick_lookup(b, lx, ly, lz - 1, brick_neighbors)
+                        elif axis == 1:
+                            s0 = _dc_sparse_brick_lookup(b, lx, ly, lz, brick_neighbors)
+                            s1 = _dc_sparse_brick_lookup(b, lx, ly, lz - 1, brick_neighbors)
+                            s2 = _dc_sparse_brick_lookup(b, lx - 1, ly, lz - 1, brick_neighbors)
+                            s3 = _dc_sparse_brick_lookup(b, lx - 1, ly, lz, brick_neighbors)
+                        else:
+                            s0 = _dc_sparse_brick_lookup(b, lx, ly, lz, brick_neighbors)
+                            s1 = _dc_sparse_brick_lookup(b, lx - 1, ly, lz, brick_neighbors)
+                            s2 = _dc_sparse_brick_lookup(b, lx - 1, ly - 1, lz, brick_neighbors)
+                            s3 = _dc_sparse_brick_lookup(b, lx, ly - 1, lz, brick_neighbors)
+                        if s0 < 0 or s1 < 0 or s2 < 0 or s3 < 0:
+                            continue
+                        var a = cell_vid[s0]
+                        var bb = cell_vid[s1]
+                        var cc = cell_vid[s2]
+                        var d = cell_vid[s3]
+                        if a < 0 or bb < 0 or cc < 0 or d < 0:
+                            continue
+                        var pa = Vec3(out.positions[a * 3], out.positions[a * 3 + 1], out.positions[a * 3 + 2])
+                        var pb = Vec3(out.positions[bb * 3], out.positions[bb * 3 + 1], out.positions[bb * 3 + 2])
+                        var pc = Vec3(out.positions[cc * 3], out.positions[cc * 3 + 1], out.positions[cc * 3 + 2])
+                        var pd = Vec3(out.positions[d * 3], out.positions[d * 3 + 1], out.positions[d * 3 + 2])
+                        var split_ac = (pa - pc).length_squared() <= (pb - pd).length_squared()
+                        if in0:
+                            if split_ac:
+                                _tri(out, a, bb, cc); _tri(out, a, cc, d)
+                            else:
+                                _tri(out, a, bb, d); _tri(out, bb, cc, d)
+                        else:
+                            if split_ac:
+                                _tri(out, a, cc, bb); _tri(out, a, d, cc)
+                            else:
+                                _tri(out, a, d, bb); _tri(out, bb, d, cc)
+    recompute_normals(out, False)
+    return out^
 
 
 def _closest_point_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Tuple[Vec3, Int]:
@@ -682,17 +848,100 @@ def _mesh_vpos(mesh: NativeMesh, idx: Int) -> Vec3:
     return Vec3(mesh.positions[k], mesh.positions[k + 1], mesh.positions[k + 2])
 
 
+@fieldwise_init
+struct _TriBvhNode(Copyable, ImplicitlyCopyable, Movable):
+    var bmin: Vec3
+    var bmax: Vec3
+    var left: Int
+    var right: Int
+    var start: Int
+    var count: Int
+
+
+@always_inline
+def _point_aabb_dist2(p: Vec3, bmin: Vec3, bmax: Vec3) -> Float32:
+    var dx = max(Float32(0.0), max(bmin.x - p.x, p.x - bmax.x))
+    var dy = max(Float32(0.0), max(bmin.y - p.y, p.y - bmax.y))
+    var dz = max(Float32(0.0), max(bmin.z - p.z, p.z - bmax.z))
+    return dx * dx + dy * dy + dz * dz
+
+
+def _build_tri_bvh(
+    tri_min: List[Vec3],
+    tri_max: List[Vec3],
+    tri_cen: List[Vec3],
+    mut order: List[Int],
+    mut nodes: List[_TriBvhNode],
+    start: Int,
+    count: Int,
+) -> Int:
+    var bmin = tri_min[order[start]]
+    var bmax = tri_max[order[start]]
+    var cmin = tri_cen[order[start]]
+    var cmax = cmin
+    for k in range(1, count):
+        var t = order[start + k]
+        var tmn = tri_min[t]
+        var tmx = tri_max[t]
+        var tc = tri_cen[t]
+        bmin = Vec3(min(bmin.x, tmn.x), min(bmin.y, tmn.y), min(bmin.z, tmn.z))
+        bmax = Vec3(max(bmax.x, tmx.x), max(bmax.y, tmx.y), max(bmax.z, tmx.z))
+        cmin = Vec3(min(cmin.x, tc.x), min(cmin.y, tc.y), min(cmin.z, tc.z))
+        cmax = Vec3(max(cmax.x, tc.x), max(cmax.y, tc.y), max(cmax.z, tc.z))
+
+    var node_idx = len(nodes)
+    nodes.append(_TriBvhNode(bmin, bmax, -1, -1, start, count))
+    if count <= 4:
+        return node_idx
+
+    var ext = cmax - cmin
+    var axis = 0
+    if ext.y > ext.x and ext.y >= ext.z:
+        axis = 1
+    elif ext.z > ext.x and ext.z >= ext.y:
+        axis = 2
+    var mid_val = (cmin.x + cmax.x) * Float32(0.5)
+    if axis == 1:
+        mid_val = (cmin.y + cmax.y) * Float32(0.5)
+    elif axis == 2:
+        mid_val = (cmin.z + cmax.z) * Float32(0.5)
+
+    var lo = start
+    var hi = start + count - 1
+    while lo <= hi:
+        var tc = tri_cen[order[lo]]
+        var v = tc.x if axis == 0 else (tc.y if axis == 1 else tc.z)
+        if v < mid_val:
+            lo += 1
+        else:
+            var tmp = order[lo]
+            order[lo] = order[hi]
+            order[hi] = tmp
+            hi -= 1
+    var left_cnt = lo - start
+    if left_cnt <= 0 or left_cnt >= count:
+        left_cnt = count // 2
+
+    var left_idx = _build_tri_bvh(tri_min, tri_max, tri_cen, order, nodes, start, left_cnt)
+    var right_idx = _build_tri_bvh(tri_min, tri_max, tri_cen, order, nodes, start + left_cnt, count - left_cnt)
+    nodes[node_idx].left = left_idx
+    nodes[node_idx].right = right_idx
+    nodes[node_idx].count = 0
+    return node_idx
+
+
 def voxelize_mesh_to_sparse_sdf(
     mesh: NativeMesh,
     spacing: Float32 = 0.05,
     band_voxels: Int = 3,
 ) -> SparseSdfGrid:
-    """Narrow-band exact signed-distance voxelizer from any closed `NativeMesh` into `SparseSdfGrid`.
-    Uses angle-weighted vertex/face pseudo-normals (`Baerentzen & Aanaes 2005`) for robust sign
-    determination and allocates only surface-adjacent `8^3` bricks."""
+    """BVH-accelerated narrow-band exact signed-distance voxelizer from any closed `NativeMesh` into `SparseSdfGrid`.
+    Uses a binary AABB BVH with branch-and-bound distance pruning and angle-weighted vertex/face
+    pseudo-normals (`Baerentzen & Aanaes 2005`) for exact O(log T) sign & distance queries."""
     var sp = max(Float32(1e-4), spacing)
     var band = max(2, band_voxels)
     var band_m = Float32(band) * sp
+    var band_m2 = band_m * band_m
     var n_verts = len(mesh.positions) // 3
     var n_tris = len(mesh.indices) // 3
     if n_verts == 0 or n_tris == 0:
@@ -706,21 +955,37 @@ def voxelize_mesh_to_sparse_sdf(
         bmax = Vec3(max(bmax.x, p.x), max(bmax.y, p.y), max(bmax.z, p.z))
     var origin = bmin - Vec3(band_m + sp, band_m + sp, band_m + sp)
 
-    # Precompute face normals & angle-weighted vertex pseudo-normals for exact sign
+    # Precompute face normals, angle-weighted vertex pseudo-normals, and triangle AABBs for BVH
     var v_norm = List[Vec3](length=n_verts, fill=Vec3())
     var f_norm = List[Vec3](capacity=n_tris)
+    var tri_a = List[Vec3](capacity=n_tris)
+    var tri_b = List[Vec3](capacity=n_tris)
+    var tri_c = List[Vec3](capacity=n_tris)
+    var tri_ia = List[Int](capacity=n_tris)
+    var tri_ib = List[Int](capacity=n_tris)
+    var tri_ic = List[Int](capacity=n_tris)
+    var tri_min = List[Vec3](capacity=n_tris)
+    var tri_max = List[Vec3](capacity=n_tris)
+    var tri_cen = List[Vec3](capacity=n_tris)
+
     for t in range(n_tris):
         var ia = mesh.indices[t * 3]
         var ib = mesh.indices[t * 3 + 1]
         var ic = mesh.indices[t * 3 + 2]
         if ia < 0 or ib < 0 or ic < 0 or ia >= n_verts or ib >= n_verts or ic >= n_verts:
-            f_norm.append(Vec3(0.0, 1.0, 0.0))
             continue
         var a = _mesh_vpos(mesh, ia)
         var b = _mesh_vpos(mesh, ib)
         var c = _mesh_vpos(mesh, ic)
         var fn_vec = unit((b - a).cross(c - a))
         f_norm.append(fn_vec)
+        tri_a.append(a); tri_b.append(b); tri_c.append(c)
+        tri_ia.append(ia); tri_ib.append(ib); tri_ic.append(ic)
+        var tmn = Vec3(min(a.x, min(b.x, c.x)), min(a.y, min(b.y, c.y)), min(a.z, min(b.z, c.z)))
+        var tmx = Vec3(max(a.x, max(b.x, c.x)), max(a.y, max(b.y, c.y)), max(a.z, max(b.z, c.z)))
+        tri_min.append(tmn)
+        tri_max.append(tmx)
+        tri_cen.append((a + b + c) * Float32(1.0 / 3.0))
         var eab = unit(b - a)
         var eac = unit(c - a)
         var ebc = unit(c - b)
@@ -733,55 +998,111 @@ def voxelize_mesh_to_sparse_sdf(
     for i in range(n_verts):
         v_norm[i] = unit(v_norm[i])
 
+    var valid_tris = len(tri_a)
     var bg = band_m * Float32(2.0)
     var grid = SparseSdfGrid(origin, sp, bg)
-    var inv_sp = Float32(1.0) / sp
+    if valid_tris == 0:
+        return grid^
 
-    for t in range(n_tris):
-        var ia = mesh.indices[t * 3]
-        var ib = mesh.indices[t * 3 + 1]
-        var ic = mesh.indices[t * 3 + 2]
-        if ia < 0 or ib < 0 or ic < 0 or ia >= n_verts or ib >= n_verts or ic >= n_verts:
-            continue
-        var a = _mesh_vpos(mesh, ia)
-        var b = _mesh_vpos(mesh, ib)
-        var c = _mesh_vpos(mesh, ic)
-        var tmin = Vec3(min(a.x, min(b.x, c.x)), min(a.y, min(b.y, c.y)), min(a.z, min(b.z, c.z)))
-        var tmax = Vec3(max(a.x, max(b.x, c.x)), max(a.y, max(b.y, c.y)), max(a.z, max(b.z, c.z)))
-        var ix0 = Int(floor((tmin.x - band_m - origin.x) * inv_sp))
-        var iy0 = Int(floor((tmin.y - band_m - origin.y) * inv_sp))
-        var iz0 = Int(floor((tmin.z - band_m - origin.z) * inv_sp))
-        var ix1 = Int(floor((tmax.x + band_m - origin.x) * inv_sp)) + 1
-        var iy1 = Int(floor((tmax.y + band_m - origin.y) * inv_sp)) + 1
-        var iz1 = Int(floor((tmax.z + band_m - origin.z) * inv_sp)) + 1
-        var fn_vec = f_norm[t]
-        var na = v_norm[ia]
-        var nb = v_norm[ib]
-        var nc = v_norm[ic]
-        for iz in range(iz0, iz1 + 1):
-            for iy in range(iy0, iy1 + 1):
-                for ix in range(ix0, ix1 + 1):
+    # Build binary AABB BVH over valid triangles
+    var order = List[Int](capacity=valid_tris)
+    for t in range(valid_tris):
+        order.append(t)
+    var bvh_nodes = List[_TriBvhNode](capacity=valid_tris * 2)
+    var root_node = _build_tri_bvh(tri_min, tri_max, tri_cen, order, bvh_nodes, 0, valid_tris)
+
+    # Discover only bricks whose expanded AABBs touch any triangle narrow band
+    var inv_sp = Float32(1.0) / sp
+    var active_bricks_map = EdgeMap(valid_tris * 2 + 16)
+    var brick_coords = List[Int]()
+    for t in range(valid_tris):
+        var tmn = tri_min[t]
+        var tmx = tri_max[t]
+        var bx0 = _floor_div(Int(floor((tmn.x - band_m - origin.x) * inv_sp)), BRICK)
+        var by0 = _floor_div(Int(floor((tmn.y - band_m - origin.y) * inv_sp)), BRICK)
+        var bz0 = _floor_div(Int(floor((tmn.z - band_m - origin.z) * inv_sp)), BRICK)
+        var bx1 = _floor_div(Int(floor((tmx.x + band_m - origin.x) * inv_sp)) + 1, BRICK)
+        var by1 = _floor_div(Int(floor((tmx.y + band_m - origin.y) * inv_sp)) + 1, BRICK)
+        var bz1 = _floor_div(Int(floor((tmx.z + band_m - origin.z) * inv_sp)) + 1, BRICK)
+        for bz in range(bz0, bz1 + 1):
+            for by in range(by0, by1 + 1):
+                for bx in range(bx0, bx1 + 1):
+                    var key = _brick_key(bx, by, bz)
+                    if active_bricks_map.find(key) < 0:
+                        active_bricks_map.set(key, 1)
+                        brick_coords.append(bx)
+                        brick_coords.append(by)
+                        brick_coords.append(bz)
+
+    # Evaluate each active brick's voxels via branch-and-bound BVH closest-triangle traversal
+    var stack = List[Int](capacity=64)
+    var n_bricks = len(brick_coords) // 3
+    for bi in range(n_bricks):
+        var bx0 = brick_coords[bi * 3] * BRICK
+        var by0 = brick_coords[bi * 3 + 1] * BRICK
+        var bz0 = brick_coords[bi * 3 + 2] * BRICK
+        for lk in range(BRICK):
+            for lj in range(BRICK):
+                for li in range(BRICK):
+                    var ix = bx0 + li
+                    var iy = by0 + lj
+                    var iz = bz0 + lk
                     var wp = grid.point(ix, iy, iz)
-                    var cp_reg = _closest_point_on_tri(wp, a, b, c)
-                    var diff = wp - cp_reg[0]
-                    var dist = sqrt(diff.dot(diff))
-                    if dist > band_m:
-                        continue
-                    var cur = grid.value(ix, iy, iz)
-                    if dist < abs(cur):
-                        var reg = cp_reg[1]
-                        var pnorm = fn_vec
-                        if reg == 1:
+                    var best_d2 = band_m2 + Float32(1.0e-6)
+                    var best_t = -1
+                    var best_cp = Vec3()
+                    var best_reg = 0
+                    stack.clear()
+                    stack.append(root_node)
+                    while len(stack) > 0:
+                        var ni = stack.pop()
+                        ref nd = bvh_nodes[ni]
+                        if _point_aabb_dist2(wp, nd.bmin, nd.bmax) >= best_d2:
+                            continue
+                        if nd.count > 0:
+                            for k in range(nd.count):
+                                var t = order[nd.start + k]
+                                if _point_aabb_dist2(wp, tri_min[t], tri_max[t]) >= best_d2:
+                                    continue
+                                var cp_reg = _closest_point_on_tri(wp, tri_a[t], tri_b[t], tri_c[t])
+                                var diff = wp - cp_reg[0]
+                                var d2 = diff.dot(diff)
+                                if d2 < best_d2:
+                                    best_d2 = d2
+                                    best_t = t
+                                    best_cp = cp_reg[0]
+                                    best_reg = cp_reg[1]
+                        else:
+                            var dl = _point_aabb_dist2(wp, bvh_nodes[nd.left].bmin, bvh_nodes[nd.left].bmax)
+                            var dr = _point_aabb_dist2(wp, bvh_nodes[nd.right].bmin, bvh_nodes[nd.right].bmax)
+                            if dl < dr:
+                                if dr < best_d2:
+                                    stack.append(nd.right)
+                                if dl < best_d2:
+                                    stack.append(nd.left)
+                            else:
+                                if dl < best_d2:
+                                    stack.append(nd.left)
+                                if dr < best_d2:
+                                    stack.append(nd.right)
+                    if best_t >= 0 and best_d2 <= band_m2:
+                        var diff = wp - best_cp
+                        var dist = sqrt(best_d2)
+                        var pnorm = f_norm[best_t]
+                        var na = v_norm[tri_ia[best_t]]
+                        var nb = v_norm[tri_ib[best_t]]
+                        var nc = v_norm[tri_ic[best_t]]
+                        if best_reg == 1:
                             pnorm = na
-                        elif reg == 2:
+                        elif best_reg == 2:
                             pnorm = nb
-                        elif reg == 3:
+                        elif best_reg == 3:
                             pnorm = nc
-                        elif reg == 4:
+                        elif best_reg == 4:
                             pnorm = unit(na + nb)
-                        elif reg == 5:
+                        elif best_reg == 5:
                             pnorm = unit(nb + nc)
-                        elif reg == 6:
+                        elif best_reg == 6:
                             pnorm = unit(nc + na)
                         var signed_d = -dist if diff.dot(pnorm) < Float32(0.0) else dist
                         grid.set(ix, iy, iz, signed_d)

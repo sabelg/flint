@@ -48,6 +48,8 @@ from flint.render.sketch_effects import (
     compile_image_effect_ir,
 )
 from flint.physics.plugin import ClothMeshComponent, RopeChainComponent
+from flint.procedural.botany import SPECIES_FOLIAGE_CONIFER, SPECIES_FOLIAGE_PALM
+from flint.procedural.forest_succession import PLANT_LOD_IMPOSTOR
 from flint.procedural.grammar_wfc import (
     WfcGrid3D,
     WfcSolveResult,
@@ -112,6 +114,36 @@ def _fn_to_addr(cb: StageFrameFn) -> Int:
 def _addr_to_fn(addr: Int) -> StageFrameFn:
     var slot = addr
     return Pointer(to=slot).unsafe_bitcast[StageFrameFn]()[unsafe_offset=0]
+
+
+def _guest_octa_impostor_card_mesh(radius: Float32, center: Vec3) -> NativeMesh:
+    var m = NativeMesh()
+    m.name = "octa_impostor_card"
+    m.double_sided = True
+    m.alpha_mode = 1
+    m.alpha_cutoff = Float32(0.35)
+    var r = max(Float32(0.5), radius)
+    var cy = center.y
+    var u0 = Float32(0.0); var u1 = Float32(0.25)
+    var v0 = Float32(0.0); var v1 = Float32(0.25)
+    var q_pts = [
+        Vec3(-r, cy - r, 0.0), Vec3(r, cy - r, 0.0), Vec3(r, cy + r, 0.0), Vec3(-r, cy + r, 0.0),
+        Vec3(0.0, cy - r, -r), Vec3(0.0, cy - r, r), Vec3(0.0, cy + r, r), Vec3(0.0, cy + r, -r),
+    ]
+    var q_nrm = [Vec3(0.0, 0.0, 1.0), Vec3(1.0, 0.0, 0.0)]
+    var q_uv = [u0, v1, u1, v1, u1, v0, u0, v0]
+    for qi in range(2):
+        var base = len(m.positions) // 3
+        var n = q_nrm[qi]
+        for k in range(4):
+            var p = q_pts[qi * 4 + k]
+            m.positions.append(p.x); m.positions.append(p.y); m.positions.append(p.z)
+            m.normals.append(n.x); m.normals.append(n.y); m.normals.append(n.z)
+            m.texcoords.append(q_uv[k * 2]); m.texcoords.append(q_uv[k * 2 + 1])
+            m.colors.append(UInt8(230)); m.colors.append(UInt8(235)); m.colors.append(UInt8(225)); m.colors.append(UInt8(255))
+        m.indices.append(base); m.indices.append(base + 1); m.indices.append(base + 2)
+        m.indices.append(base); m.indices.append(base + 2); m.indices.append(base + 3)
+    return m^
 
 
 def _guest_bind_host(api_ptr: Int, res_ptr: Int, is_reload: Int32) -> Bool:
@@ -2163,6 +2195,10 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 )
             else:
                 _ = self.add(out.settlement_mesh, settlement_mat, name="recipe_settlement")
+        if out.urban_block_mesh.vertex_count() >= 3 and out.urban_block_mesh.triangle_count() > 0:
+            _ = self.add(out.urban_block_mesh, settlement_mat, name="recipe_urban_block")
+        if out.brush_level_mesh.vertex_count() >= 3 and out.brush_level_mesh.triangle_count() > 0:
+            _ = self.add(out.brush_level_mesh, settlement_mat, name="recipe_brush_level")
         if out.sdf_prop_mesh.vertex_count() >= 3 and out.sdf_prop_mesh.triangle_count() > 0:
             if len(out.sdf_splats) == out.sdf_prop_mesh.vertex_count():
                 _ = self.add_splat_mesh(
@@ -2170,6 +2206,89 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 )
             else:
                 _ = self.add(out.sdf_prop_mesh, sdf_mat, pos=sdf_pos, name="recipe_sdf_prop")
+        if len(out.ecology_result.plants) > 0:
+            var active_cam = self.camera_pos()
+            _ = out.ecology_batches.build_batches(
+                out.ecology_result,
+                active_cam,
+                Float32(80.0),
+                Float32(120.0),
+                42,
+                True,
+            )
+            var bark_mat = StageMaterial.pbr(Vec3(0.38, 0.29, 0.22), roughness=Float32(0.88), metallic=Float32(0.0))
+            if len(out.ecology_batches.cache.bark_rgba_256) >= 256 * 256:
+                bark_mat.pending_albedo_px = out.ecology_batches.cache.bark_rgba_256.copy()
+                bark_mat.pending_albedo_w = 256
+                bark_mat.pending_albedo_h = 256
+            var oak_mat = StageMaterial.pbr(Vec3(0.32, 0.50, 0.24), roughness=Float32(0.68), metallic=Float32(0.0))
+            if len(out.ecology_batches.cache.oak_sprig_rgba_512) >= 512 * 512:
+                oak_mat.pending_albedo_px = out.ecology_batches.cache.oak_sprig_rgba_512.copy()
+                oak_mat.pending_albedo_w = 512
+                oak_mat.pending_albedo_h = 512
+            var conifer_mat = StageMaterial.pbr(Vec3(0.22, 0.38, 0.22), roughness=Float32(0.72), metallic=Float32(0.0))
+            if len(out.ecology_batches.cache.conifer_sprig_rgba_512) >= 512 * 512:
+                conifer_mat.pending_albedo_px = out.ecology_batches.cache.conifer_sprig_rgba_512.copy()
+                conifer_mat.pending_albedo_w = 512
+                conifer_mat.pending_albedo_h = 512
+            var palm_mat = StageMaterial.pbr(Vec3(0.38, 0.56, 0.24), roughness=Float32(0.62), metallic=Float32(0.0))
+            if len(out.ecology_batches.cache.palm_sprig_rgba_512) >= 512 * 512:
+                palm_mat.pending_albedo_px = out.ecology_batches.cache.palm_sprig_rgba_512.copy()
+                palm_mat.pending_albedo_w = 512
+                palm_mat.pending_albedo_h = 512
+            for bi in range(len(out.ecology_batches.batches)):
+                ref batch = out.ecology_batches.batches[bi]
+                if batch.asset_idx < 0 or batch.asset_idx >= len(out.ecology_batches.cache.assets):
+                    continue
+                ref asset = out.ecology_batches.cache.assets[batch.asset_idx]
+                if batch.lod_state == PLANT_LOD_IMPOSTOR:
+                    var imp_mesh = _guest_octa_impostor_card_mesh(asset.impostor_radius, asset.impostor_center)
+                    var imp_mat = StageMaterial.pbr(Vec3(0.34, 0.50, 0.26), roughness=Float32(0.82), metallic=Float32(0.0))
+                    if asset.impostor_dim > 0 and len(asset.impostor_rgba) >= asset.impostor_dim * asset.impostor_dim:
+                        imp_mat.pending_albedo_px = asset.impostor_rgba.copy()
+                        imp_mat.pending_albedo_w = asset.impostor_dim
+                        imp_mat.pending_albedo_h = asset.impostor_dim
+                    for ii in range(len(batch.instances)):
+                        var tr = batch.instances[ii]
+                        var sc = max(Float32(0.25), tr.scale)
+                        _ = self.add(
+                            imp_mesh,
+                            imp_mat,
+                            pos=Vec3(tr.x, tr.y, tr.z),
+                            rot_deg=Vec3(Float32(0.0), tr.yaw_rad * Float32(57.2957795), Float32(0.0)),
+                            scale=Vec3(sc, sc, sc),
+                            name="eco_impostor_" + String(bi) + "_" + String(ii),
+                        )
+                else:
+                    var leaf_mat = oak_mat.copy()
+                    if asset.foliage_style == SPECIES_FOLIAGE_CONIFER:
+                        leaf_mat = conifer_mat.copy()
+                    elif asset.foliage_style == SPECIES_FOLIAGE_PALM:
+                        leaf_mat = palm_mat.copy()
+                    for ii in range(len(batch.instances)):
+                        var tr = batch.instances[ii]
+                        var sc = max(Float32(0.25), tr.scale)
+                        var rot_v = Vec3(Float32(0.0), tr.yaw_rad * Float32(57.2957795), Float32(0.0))
+                        var sc_v = Vec3(sc, sc, sc)
+                        var p_v = Vec3(tr.x, tr.y, tr.z)
+                        if asset.trunk_mesh.triangle_count() > 0:
+                            _ = self.add(
+                                asset.trunk_mesh,
+                                bark_mat,
+                                pos=p_v,
+                                rot_deg=rot_v,
+                                scale=sc_v,
+                                name="eco_trunk_" + String(bi) + "_" + String(ii),
+                            )
+                        if asset.leaf_mesh.triangle_count() > 0:
+                            _ = self.add(
+                                asset.leaf_mesh,
+                                leaf_mat,
+                                pos=p_v,
+                                rot_deg=rot_v,
+                                scale=sc_v,
+                                name="eco_leaf_" + String(bi) + "_" + String(ii),
+                            )
         return out^
 
     def add_xpbd_cloth(

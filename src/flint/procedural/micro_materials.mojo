@@ -61,6 +61,30 @@ def _pack_argb(a: Int, r: Int, g: Int, b: Int) -> UInt32:
     )
 
 
+@fieldwise_init
+struct ThinFilmParams(Copyable, ImplicitlyCopyable, Movable):
+    """View-dependent thin-film interference parameters evaluated per-fragment against `N·V`."""
+
+    var enabled: Bool
+    var thickness_min_nm: Float32
+    var thickness_max_nm: Float32
+    var ior: Float32
+    var strength: Float32
+
+    @staticmethod
+    def none() -> Self:
+        return Self(False, Float32(0.0), Float32(0.0), Float32(1.0), Float32(0.0))
+
+
+def thinfilm_params_for_material(material_id: String) -> ThinFilmParams:
+    """Returns view-dependent thin-film parameters for optical/structural-color microstructure materials."""
+    if material_id == "thinfilm_soap_iridescent":
+        return ThinFilmParams(True, Float32(140.0), Float32(1010.0), Float32(1.333), Float32(0.92))
+    if material_id == "precious_opal_matrix":
+        return ThinFilmParams(True, Float32(220.0), Float32(920.0), Float32(1.45), Float32(0.75))
+    return ThinFilmParams.none()
+
+
 def thinfilm_interference_rgb(
     thickness_nm: Float32, ior: Float32 = 1.333, cos_theta_t: Float32 = 0.85
 ) -> Vec3:
@@ -80,6 +104,22 @@ def thinfilm_interference_rgb(
     var g = Float32(0.5) * (Float32(1.0) - coherence) + coherence * (pg * pg)
     var b = Float32(0.5) * (Float32(1.0) - coherence) + coherence * (pb * pb)
     return Vec3(_clamp01(r), _clamp01(g), _clamp01(b))
+
+
+def eval_view_dependent_thinfilm(
+    thickness_norm: Float32,
+    params: ThinFilmParams,
+    ndotv: Float32,
+) -> Vec3:
+    """Evaluates view-dependent Snell-refracted thin-film interference RGB from `thickness_norm ∈ [0,1]` and `N·V`."""
+    if not params.enabled:
+        return Vec3(1.0, 1.0, 1.0)
+    var nv = _clamp01(ndotv)
+    var inv_ior = Float32(1.0) / max(Float32(1.0), params.ior)
+    var sin2_t = max(Float32(0.0), Float32(1.0) - nv * nv) * (inv_ior * inv_ior)
+    var cos_theta_t = sqrt(max(Float32(0.0), Float32(1.0) - sin2_t))
+    var thick_nm = params.thickness_min_nm + _clamp01(thickness_norm) * (params.thickness_max_nm - params.thickness_min_nm)
+    return thinfilm_interference_rgb(thick_nm, params.ior, cos_theta_t)
 
 
 def micro_material_ids() -> List[String]:
@@ -251,12 +291,15 @@ def synthesize_micro_material(
                     3, 3, 4, Float32(0.5), seed + UInt32(37),
                 )
                 var ripples = sin((v * Float32(6.0) + swirl_u * Float32(1.4)) * _TAU) * Float32(0.5) + Float32(0.5)
-                var thick_nm = Float32(140.0) + thickness_field * Float32(760.0) + ripples * Float32(110.0)
-                var irid = thinfilm_interference_rgb(thick_nm, Float32(1.333), Float32(0.86))
-                col = irid * Float32(0.85) + Vec3(0.12, 0.14, 0.18)
-                h_val = _clamp01(Float32(0.35) + thickness_field * Float32(0.45) + ripples * Float32(0.15))
+                # View-dependent thin-film workflow: store normalized film thickness in `heights` (mapped by
+                # `thinfilm_params_for_material` -> [140nm, 1010nm], IOR 1.333) and keep static albedo
+                # view-angle-neutral instead of baking a fixed `cos_theta_t=0.86` rainbow into albedo.
+                var thick_norm = _clamp01((thickness_field * Float32(760.0) + ripples * Float32(110.0)) / Float32(870.0))
+                var film_density = Float32(0.84) + thick_norm * Float32(0.10)
+                col = Vec3(film_density * Float32(0.96), film_density * Float32(0.99), min(Float32(0.98), film_density * Float32(1.03)))
+                h_val = thick_norm
                 rough = _clamp01(Float32(0.05) + (Float32(1.0) - thickness_field) * Float32(0.08))
-                met = Float32(0.18)
+                met = Float32(0.04)
 
             elif material_id == "damascus_folded_steel":
                 var warp_a = periodic_fbm2d(u, v, 4, 4, 4, Float32(0.55), seed + UInt32(11))

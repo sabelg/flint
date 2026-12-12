@@ -20,6 +20,15 @@ from flint.assets.image import encode_png
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeMesh
 from flint.core.math import Vec2, Vec3
+from flint.procedural.arch_kit import (
+    bake_cyber_billboard_512,
+    bake_interior_windowbox_atlas_512,
+    build_rooftop_hvac_chiller,
+    build_rooftop_vtol_helipad,
+    build_street_bollard_and_grate,
+    build_street_traffic_cantilever,
+    build_transit_shelter,
+)
 from flint.procedural.grammar_wfc import (
     BuildingStyle,
     CgaBuildingWithInterior,
@@ -27,6 +36,7 @@ from flint.procedural.grammar_wfc import (
     eval_cga_building_facades,
 )
 from flint.procedural.shapes import box, merge
+from flint.procedural.terrain_graph import TerrainField
 
 
 @fieldwise_init
@@ -471,16 +481,54 @@ struct UrbanParcel(Copyable, ImplicitlyCopyable, Movable):
 
 
 struct UrbanBlockOutput(Copyable, Movable):
-    """Synthesized street block combining subdivided parcels, 4-sided CGA facades & door-carved interiors."""
+    """Synthesized street block combining OBB parcels, 4-sided portal-carved CGA facades, interiors,
+    rooftop/street `arch_kit` dressing, and baked windowbox/billboard 512² atlases."""
 
     var parcels: List[UrbanParcel]
     var buildings: List[CgaBuildingWithInterior]
     var combined_mesh: NativeMesh
+    var street_props_mesh: NativeMesh
+    var rooftop_kits_mesh: NativeMesh
+    var windowbox_albedo_512: List[UInt32]
+    var windowbox_emissive_512: List[UInt32]
+    var billboard_rgba_512: List[UInt32]
 
     def __init__(out self):
         self.parcels = List[UrbanParcel]()
         self.buildings = List[CgaBuildingWithInterior]()
         self.combined_mesh = NativeMesh()
+        self.street_props_mesh = NativeMesh()
+        self.rooftop_kits_mesh = NativeMesh()
+        self.windowbox_albedo_512 = List[UInt32]()
+        self.windowbox_emissive_512 = List[UInt32]()
+        self.billboard_rgba_512 = List[UInt32]()
+
+
+def _transform_urban_mesh(mut m: NativeMesh, offset: Vec3, yaw_rad: Float32):
+    var cy = cos(yaw_rad)
+    var sy = sin(yaw_rad)
+    var vc = m.vertex_count()
+    for i in range(vc):
+        var px = m.positions[i * 3]
+        var py = m.positions[i * 3 + 1]
+        var pz = m.positions[i * 3 + 2]
+        m.positions[i * 3] = px * cy + pz * sy + offset.x
+        m.positions[i * 3 + 1] = py + offset.y
+        m.positions[i * 3 + 2] = -px * sy + pz * cy + offset.z
+    if len(m.normals) == vc * 3:
+        for i in range(vc):
+            var nx = m.normals[i * 3]
+            var ny = m.normals[i * 3 + 1]
+            var nz = m.normals[i * 3 + 2]
+            m.normals[i * 3] = nx * cy + nz * sy
+            m.normals[i * 3 + 1] = ny
+            m.normals[i * 3 + 2] = -nx * sy + nz * cy
+
+
+def _rotate_xz_offset(origin: Vec3, lx: Float32, lz: Float32, yaw_rad: Float32) -> Vec3:
+    var cy = cos(yaw_rad)
+    var sy = sin(yaw_rad)
+    return Vec3(origin.x + lx * cy + lz * sy, origin.y, origin.z - lx * sy + lz * cy)
 
 
 def subdivide_urban_block_parcels(
@@ -492,8 +540,9 @@ def subdivide_urban_block_parcels(
     stories_min: Int = 2,
     stories_max: Int = 5,
     seed: Int = 2026,
+    block_yaw_rad: Float32 = Float32(0.0),
 ) -> List[UrbanParcel]:
-    """Subdivides a city street block into dual-facing buildable architectural parcels."""
+    """Subdivides an oriented (OBB) city street block into dual-facing buildable architectural parcels."""
     var out = List[UrbanParcel]()
     var usable_w = max(Float32(8.0), block_width_m - sidewalk_margin_m * Float32(2.0))
     var usable_d = max(Float32(8.0), block_depth_m - sidewalk_margin_m * Float32(2.0))
@@ -507,16 +556,18 @@ def subdivide_urban_block_parcels(
 
     var idx = 0
     for r in range(rows):
-        var cz = block_origin.z - usable_d * Float32(0.5) + (Float32(r) + Float32(0.5)) * lot_d
-        var yaw = Float32(0.0) if (r == rows - 1) else Float32(3.14159265)
+        var lz = -usable_d * Float32(0.5) + (Float32(r) + Float32(0.5)) * lot_d
+        var local_yaw = Float32(0.0) if (r == rows - 1) else Float32(3.14159265)
+        var yaw = block_yaw_rad + local_yaw
         for c in range(cols):
-            var cx = block_origin.x - usable_w * Float32(0.5) + (Float32(c) + Float32(0.5)) * lot_w
+            var lx = -usable_w * Float32(0.5) + (Float32(c) + Float32(0.5)) * lot_w
+            var world_pos = _rotate_xz_offset(block_origin, lx, lz, block_yaw_rad)
             var h_rnd = _hash01(idx, 11, UInt32(max(1, seed)))
             var st = s_lo + Int(h_rnd * Float32(s_hi - s_lo + 1))
             st = min(s_hi, max(s_lo, st))
             out.append(
                 UrbanParcel(
-                    Vec3(cx, block_origin.y, cz),
+                    world_pos,
                     max(Float32(6.0), lot_w - gap),
                     max(Float32(6.0), lot_d - gap),
                     yaw,
@@ -528,39 +579,206 @@ def subdivide_urban_block_parcels(
     return out^
 
 
-def build_cga_urban_block(
-    block_origin: Vec3 = Vec3(),
-    block_width_m: Float32 = Float32(48.0),
-    block_depth_m: Float32 = Float32(36.0),
-    include_interiors: Bool = True,
-    seed: Int = 2026,
+def _sample_parcel_terrain_bounds(
+    terrain: TerrainField,
+    center: Vec3,
+    w: Float32,
+    d: Float32,
+    yaw_rad: Float32,
+) -> Tuple[Float32, Float32]:
+    """Samples terrain elevation at the OBB parcel center and 4 rotated corners, returning `(center_y, min_corner_y)`."""
+    var hw = w * Float32(0.5)
+    var hd = d * Float32(0.5)
+    var h_c = terrain.sample_height(center.x, center.z)
+    var c0 = _rotate_xz_offset(center, -hw, -hd, yaw_rad)
+    var c1 = _rotate_xz_offset(center, hw, -hd, yaw_rad)
+    var c2 = _rotate_xz_offset(center, hw, hd, yaw_rad)
+    var c3 = _rotate_xz_offset(center, -hw, hd, yaw_rad)
+    var h0 = terrain.sample_height(c0.x, c0.z)
+    var h1 = terrain.sample_height(c1.x, c1.z)
+    var h2 = terrain.sample_height(c2.x, c2.z)
+    var h3 = terrain.sample_height(c3.x, c3.z)
+    var h_min = min(min(h0, h1), min(h2, h3))
+    return (h_c, min(h_c, h_min))
+
+
+def _build_cga_urban_block_impl(
+    block_origin: Vec3,
+    block_width_m: Float32,
+    block_depth_m: Float32,
+    include_interiors: Bool,
+    seed: Int,
+    block_yaw_rad: Float32,
+    bake_atlases: Bool,
+    has_terrain: Bool,
+    terrain: TerrainField,
 ) -> UrbanBlockOutput:
-    """Synthesizes a complete street block: sidewalk plinth + subdivided parcels + 4-sided CGA facades & interiors."""
     var out = UrbanBlockOutput()
+    var origin_y = terrain.sample_height(block_origin.x, block_origin.z) if has_terrain else block_origin.y
+    var snapped_origin = Vec3(block_origin.x, origin_y, block_origin.z)
     out.parcels = subdivide_urban_block_parcels(
-        block_origin, block_width_m, block_depth_m, Float32(3.0), Float32(14.0), 2, 4, seed
+        snapped_origin,
+        block_width_m,
+        block_depth_m,
+        Float32(3.0),
+        Float32(14.0),
+        2,
+        4,
+        seed,
+        block_yaw_rad,
     )
+
     var parts = List[NativeMesh]()
-    # Street-level sidewalk slab
-    var curb = box(block_width_m, Float32(0.24), block_depth_m)
-    var cvc = curb.vertex_count()
-    for vi in range(cvc):
-        curb.positions[vi * 3] += block_origin.x
-        curb.positions[vi * 3 + 1] += block_origin.y - Float32(0.12)
-        curb.positions[vi * 3 + 2] += block_origin.z
+    var street_parts = List[NativeMesh]()
+    var roof_parts = List[NativeMesh]()
+
+    # OBB sidewalk plinth snapped cleanly to terrain slope
+    var curb_h = Float32(0.24)
+    if has_terrain:
+        var b_sample = _sample_parcel_terrain_bounds(terrain, snapped_origin, block_width_m, block_depth_m, block_yaw_rad)
+        curb_h = max(Float32(0.32), (b_sample[0] - b_sample[1]) + Float32(0.4))
+    var curb = box(block_width_m, curb_h, block_depth_m)
+    _transform_urban_mesh(curb, Vec3(snapped_origin.x, origin_y - curb_h * Float32(0.5), snapped_origin.z), block_yaw_rad)
     parts.append(curb^)
+
+    var tallest_idx = 0
+    var tallest_stories = 0
+    for pi in range(len(out.parcels)):
+        if out.parcels[pi].stories > tallest_stories:
+            tallest_stories = out.parcels[pi].stories
+            tallest_idx = pi
 
     for pi in range(len(out.parcels)):
         var p = out.parcels[pi]
         var style = BuildingStyle()
         style.stories = p.stories
         style.story_height = Float32(3.4)
+        if has_terrain:
+            var ps = _sample_parcel_terrain_bounds(terrain, p.origin, p.width_m, p.depth_m, p.yaw_rad)
+            p.origin.y = ps[0]
+            out.parcels[pi] = p
+            style.plinth_depth = max(Float32(1.2), (ps[0] - ps[1]) + Float32(0.65))
         var sc = ScopeBox(p.origin, Vec3(p.width_m, Float32(p.stories) * style.story_height, p.depth_m), p.yaw_rad)
         var bldg = eval_cga_building_facades(sc, style, include_interiors, 4, p.seed, pi + 1)
         parts.append(bldg.combined_mesh.copy())
+
+        # Rooftop arch_kit dressing (HVAC chiller + helipad on tallest flat-top tower)
+        var roof_y = p.origin.y + Float32(p.stories) * style.story_height + Float32(0.26)
+        if p.stories >= 3:
+            roof_y += style.story_height * Float32(0.85)
+        var hvac = build_rooftop_hvac_chiller()
+        var hvac_pos = _rotate_xz_offset(Vec3(p.origin.x, roof_y, p.origin.z), p.width_m * Float32(0.18), Float32(0.0), p.yaw_rad)
+        _transform_urban_mesh(hvac, hvac_pos, p.yaw_rad)
+        roof_parts.append(hvac.copy())
+        parts.append(hvac^)
+        if pi == tallest_idx and min(p.width_m, p.depth_m) >= Float32(9.0):
+            var pad_r = min(Float32(3.6), min(p.width_m, p.depth_m) * Float32(0.26))
+            var helipad = build_rooftop_vtol_helipad(pad_r)
+            var pad_pos = _rotate_xz_offset(Vec3(p.origin.x, roof_y + Float32(0.06), p.origin.z), -p.width_m * Float32(0.12), Float32(0.0), p.yaw_rad)
+            _transform_urban_mesh(helipad, pad_pos, p.yaw_rad)
+            roof_parts.append(helipad.copy())
+            parts.append(helipad^)
+
         out.buildings.append(bldg^)
+
+    # Street-level arch_kit furniture along the OBB sidewalk perimeter snapped to terrain
+    var hw = block_width_m * Float32(0.5) - Float32(1.1)
+    var hd = block_depth_m * Float32(0.5) - Float32(1.1)
+    var corner_coords: List[Tuple[Float32, Float32, Float32]] = [
+        (-hw, hd, block_yaw_rad),
+        (hw, -hd, block_yaw_rad + Float32(3.14159265)),
+    ]
+    for ci in range(len(corner_coords)):
+        var pos = _rotate_xz_offset(snapped_origin, corner_coords[ci][0], corner_coords[ci][1], block_yaw_rad)
+        if has_terrain:
+            pos.y = terrain.sample_height(pos.x, pos.z)
+        var cant = build_street_traffic_cantilever()
+        _transform_urban_mesh(cant, pos, corner_coords[ci][2])
+        street_parts.append(cant.copy())
+        parts.append(cant^)
+
+    var shelter_pos = _rotate_xz_offset(snapped_origin, Float32(0.0), hd, block_yaw_rad)
+    if has_terrain:
+        shelter_pos.y = terrain.sample_height(shelter_pos.x, shelter_pos.z)
+    var shelter = build_transit_shelter()
+    _transform_urban_mesh(shelter, shelter_pos, block_yaw_rad)
+    street_parts.append(shelter.copy())
+    parts.append(shelter^)
+
+    var bollard_lx: List[Float32] = [-hw * Float32(0.55), hw * Float32(0.55), -hw * Float32(0.55), hw * Float32(0.55)]
+    var bollard_lz: List[Float32] = [hd, hd, -hd, -hd]
+    for bi in range(len(bollard_lx)):
+        var bpos = _rotate_xz_offset(snapped_origin, bollard_lx[bi], bollard_lz[bi], block_yaw_rad)
+        if has_terrain:
+            bpos.y = terrain.sample_height(bpos.x, bpos.z)
+        var bol = build_street_bollard_and_grate()
+        _transform_urban_mesh(bol, bpos, block_yaw_rad)
+        street_parts.append(bol.copy())
+        parts.append(bol^)
+
+    if len(street_parts) > 0:
+        out.street_props_mesh = merge(street_parts)
+        out.street_props_mesh.ensure_bounds()
+    if len(roof_parts) > 0:
+        out.rooftop_kits_mesh = merge(roof_parts)
+        out.rooftop_kits_mesh.ensure_bounds()
+
+    if bake_atlases:
+        var wb = bake_interior_windowbox_atlas_512()
+        out.windowbox_albedo_512 = wb[0].copy()
+        out.windowbox_emissive_512 = wb[2].copy()
+        out.billboard_rgba_512 = bake_cyber_billboard_512(abs(seed) % 8)
 
     out.combined_mesh = merge(parts)
     out.combined_mesh.ensure_bounds()
     return out^
+
+
+def build_cga_urban_block(
+    block_origin: Vec3 = Vec3(),
+    block_width_m: Float32 = Float32(48.0),
+    block_depth_m: Float32 = Float32(36.0),
+    include_interiors: Bool = True,
+    seed: Int = 2026,
+    block_yaw_rad: Float32 = Float32(0.0),
+    bake_atlases: Bool = True,
+) -> UrbanBlockOutput:
+    """Synthesizes an oriented street block: OBB parcels, 4-sided portal-carved CGA facades & interiors,
+    rooftop/street `arch_kit` props, and baked windowbox/billboard 512² atlases."""
+    return _build_cga_urban_block_impl(
+        block_origin,
+        block_width_m,
+        block_depth_m,
+        include_interiors,
+        seed,
+        block_yaw_rad,
+        bake_atlases,
+        False,
+        TerrainField(),
+    )
+
+
+def build_cga_urban_block_on_terrain(
+    terrain: TerrainField,
+    block_origin: Vec3 = Vec3(),
+    block_width_m: Float32 = Float32(48.0),
+    block_depth_m: Float32 = Float32(36.0),
+    include_interiors: Bool = True,
+    seed: Int = 2026,
+    block_yaw_rad: Float32 = Float32(0.0),
+    bake_atlases: Bool = True,
+) -> UrbanBlockOutput:
+    """Synthesizes a terrain-snapped OBB street block with adaptive foundation plinths, rooftop/street kits,
+    and baked interior windowbox + cyber billboard atlases."""
+    return _build_cga_urban_block_impl(
+        block_origin,
+        block_width_m,
+        block_depth_m,
+        include_interiors,
+        seed,
+        block_yaw_rad,
+        bake_atlases,
+        terrain.nx >= 2 and terrain.nz >= 2,
+        terrain,
+    )
 

@@ -56,7 +56,10 @@ struct DxfEntity(Copyable, Movable):
     var block_name: String    # INSERT referenced block name
     var scale_x: Float32      # INSERT X scale
     var scale_y: Float32      # INSERT Y scale
-    var rotation_deg: Float32 # INSERT rotation in degrees
+    var rotation_deg: Float32 # INSERT / TEXT rotation in degrees
+    var spline_degree: Int    # SPLINE degree (code 71)
+    var knots: List[Float32]  # SPLINE knot vector (code 40)
+    var weights: List[Float32] # SPLINE rational weights (code 41)
 
     def __init__(out self, kind: Int = DXF_LINE, layer: String = "0"):
         self.kind = kind
@@ -79,6 +82,9 @@ struct DxfEntity(Copyable, Movable):
         self.scale_x = Float32(1.0)
         self.scale_y = Float32(1.0)
         self.rotation_deg = Float32(0.0)
+        self.spline_degree = 3
+        self.knots = List[Float32]()
+        self.weights = List[Float32]()
 
 
 struct DxfBlock(Copyable, Movable):
@@ -593,6 +599,10 @@ def parse_dxf(text: String, name: String = "drawing") -> DxfDocument:
                         block_ent = DxfEntity(DXF_ELLIPSE, "0"); block_has_ent = True
                     elif val == "SPLINE":
                         block_ent = DxfEntity(DXF_SPLINE, "0"); block_has_ent = True
+                    elif val == "DIMENSION":
+                        block_ent = DxfEntity(DXF_DIMENSION, "0"); block_has_ent = True
+                    elif val == "INSERT":
+                        block_ent = DxfEntity(DXF_INSERT, "0"); block_has_ent = True
                     elif val == "TEXT" or val == "MTEXT":
                         block_ent = DxfEntity(DXF_TEXT, "0"); block_has_ent = True
             elif in_block and not block_has_ent:
@@ -605,34 +615,98 @@ def parse_dxf(text: String, name: String = "drawing") -> DxfDocument:
             elif in_block and block_has_ent:
                 if code == 8:
                     block_ent.layer = val
-                elif code == 10:
-                    if block_ent.kind == DXF_LWPOLYLINE or block_ent.kind == DXF_SPLINE:
+                    doc.ensure_layer(val)
+                elif code == 62:
+                    block_ent.aci_color = _to_int(val, 0)
+                elif block_ent.kind == DXF_LWPOLYLINE:
+                    if code == 70:
+                        block_ent.closed = (_to_int(val, 0) & 1) != 0
+                    elif code == 10:
                         pending_x = _to_f32(val); have_pending_x = True
-                    else:
-                        block_ent.x0 = _to_f32(val)
-                elif code == 20:
-                    if block_ent.kind == DXF_LWPOLYLINE or block_ent.kind == DXF_SPLINE:
+                    elif code == 20:
                         if have_pending_x:
                             block_ent.points.append(Vec2(pending_x, _to_f32(val)))
                             block_ent.bulges.append(Float32(0.0))
                             have_pending_x = False
-                    else:
+                    elif code == 42 and len(block_ent.bulges) > 0:
+                        block_ent.bulges[len(block_ent.bulges) - 1] = _to_f32(val)
+                elif block_ent.kind == DXF_SPLINE:
+                    if code == 70:
+                        block_ent.closed = (_to_int(val, 0) & 1) != 0
+                    elif code == 71:
+                        block_ent.spline_degree = max(1, _to_int(val, 3))
+                    elif code == 40:
+                        block_ent.knots.append(_to_f32(val))
+                    elif code == 41:
+                        block_ent.weights.append(_to_f32(val, Float32(1.0)))
+                    elif code == 10:
+                        pending_x = _to_f32(val); have_pending_x = True
+                    elif code == 20:
+                        if have_pending_x:
+                            block_ent.points.append(Vec2(pending_x, _to_f32(val)))
+                            have_pending_x = False
+                elif block_ent.kind == DXF_INSERT:
+                    if code == 2:
+                        block_ent.block_name = val
+                    elif code == 10:
+                        block_ent.x0 = _to_f32(val)
+                    elif code == 20:
                         block_ent.y0 = _to_f32(val)
-                elif code == 11:
-                    block_ent.x1 = _to_f32(val)
-                elif code == 21:
-                    block_ent.y1 = _to_f32(val)
-                elif code == 40:
-                    if block_ent.kind == DXF_ELLIPSE:
-                        block_ent.ratio = _to_f32(val, Float32(1.0))
-                    else:
-                        block_ent.radius = max(Float32(1e-4), _to_f32(val))
-                elif code == 50:
-                    block_ent.start_deg = _to_f32(val)
-                elif code == 51:
-                    block_ent.end_deg = _to_f32(val)
-                elif code == 70:
-                    block_ent.closed = (_to_int(val, 0) & 1) != 0
+                    elif code == 41:
+                        block_ent.scale_x = _to_f32(val, Float32(1.0))
+                    elif code == 42:
+                        block_ent.scale_y = _to_f32(val, Float32(1.0))
+                    elif code == 50:
+                        block_ent.rotation_deg = _to_f32(val, Float32(0.0))
+                elif block_ent.kind == DXF_ELLIPSE:
+                    if code == 10:
+                        block_ent.x0 = _to_f32(val)
+                    elif code == 20:
+                        block_ent.y0 = _to_f32(val)
+                    elif code == 11:
+                        block_ent.x1 = _to_f32(val)
+                    elif code == 21:
+                        block_ent.y1 = _to_f32(val)
+                    elif code == 40:
+                        block_ent.ratio = max(Float32(1e-4), _to_f32(val, Float32(1.0)))
+                    elif code == 41:
+                        block_ent.start_deg = _to_f32(val, Float32(0.0))
+                    elif code == 42:
+                        block_ent.end_deg = _to_f32(val, _TAU)
+                elif block_ent.kind == DXF_DIMENSION:
+                    if code == 10 or code == 13:
+                        block_ent.x0 = _to_f32(val)
+                    elif code == 20 or code == 23:
+                        block_ent.y0 = _to_f32(val)
+                    elif code == 14 or code == 11:
+                        block_ent.x1 = _to_f32(val)
+                    elif code == 24 or code == 21:
+                        block_ent.y1 = _to_f32(val)
+                    elif code == 1:
+                        block_ent.text = val
+                else:
+                    if code == 10:
+                        block_ent.x0 = _to_f32(val)
+                    elif code == 20:
+                        block_ent.y0 = _to_f32(val)
+                    elif code == 11:
+                        block_ent.x1 = _to_f32(val)
+                    elif code == 21:
+                        block_ent.y1 = _to_f32(val)
+                    elif code == 40:
+                        if block_ent.kind == DXF_TEXT:
+                            block_ent.text_height = max(Float32(0.1), _to_f32(val, Float32(2.5)))
+                        else:
+                            block_ent.radius = max(Float32(1e-4), _to_f32(val))
+                    elif code == 50:
+                        if block_ent.kind == DXF_TEXT:
+                            block_ent.rotation_deg = _to_f32(val)
+                        else:
+                            block_ent.start_deg = _to_f32(val)
+                    elif code == 51:
+                        block_ent.end_deg = _to_f32(val)
+                    elif code == 1:
+                        block_ent.text = val
 
         elif section == "ENTITIES":
             if code == 0:
@@ -673,7 +747,7 @@ def parse_dxf(text: String, name: String = "drawing") -> DxfDocument:
                     doc.ensure_layer(val)
                 elif code == 62:
                     ent.aci_color = _to_int(val, 0)
-                elif ent.kind == DXF_LWPOLYLINE or ent.kind == DXF_SPLINE:
+                elif ent.kind == DXF_LWPOLYLINE:
                     if code == 70:
                         ent.closed = (_to_int(val, 0) & 1) != 0
                     elif code == 10:
@@ -687,6 +761,23 @@ def parse_dxf(text: String, name: String = "drawing") -> DxfDocument:
                             have_pending_x = False
                     elif code == 42 and len(ent.bulges) > 0:
                         ent.bulges[len(ent.bulges) - 1] = _to_f32(val)
+                elif ent.kind == DXF_SPLINE:
+                    if code == 70:
+                        ent.closed = (_to_int(val, 0) & 1) != 0
+                    elif code == 71:
+                        ent.spline_degree = max(1, _to_int(val, 3))
+                    elif code == 40:
+                        ent.knots.append(_to_f32(val))
+                    elif code == 41:
+                        ent.weights.append(_to_f32(val, Float32(1.0)))
+                    elif code == 10:
+                        pending_x = _to_f32(val)
+                        have_pending_x = True
+                    elif code == 20:
+                        var py = _to_f32(val)
+                        if have_pending_x:
+                            ent.points.append(Vec2(pending_x, py))
+                            have_pending_x = False
                 elif ent.kind == DXF_INSERT:
                     if code == 2:
                         ent.block_name = val
@@ -756,6 +847,84 @@ def _pair(code: Int, val: String) -> String:
     return String(code) + "\n" + val + "\n"
 
 
+def _export_dxf_entity(e: DxfEntity) -> String:
+    var out = String("")
+    if e.kind == DXF_LINE:
+        out += _pair(0, "LINE") + _pair(8, e.layer)
+        if e.aci_color > 0:
+            out += _pair(62, String(e.aci_color))
+        out += _pair(10, String(Float64(e.x0))) + _pair(20, String(Float64(e.y0)))
+        out += _pair(11, String(Float64(e.x1))) + _pair(21, String(Float64(e.y1)))
+    elif e.kind == DXF_CIRCLE:
+        out += _pair(0, "CIRCLE") + _pair(8, e.layer)
+        if e.aci_color > 0:
+            out += _pair(62, String(e.aci_color))
+        out += _pair(10, String(Float64(e.x0))) + _pair(20, String(Float64(e.y0))) + _pair(40, String(Float64(e.radius)))
+    elif e.kind == DXF_ARC:
+        out += _pair(0, "ARC") + _pair(8, e.layer)
+        if e.aci_color > 0:
+            out += _pair(62, String(e.aci_color))
+        out += _pair(10, String(Float64(e.x0))) + _pair(20, String(Float64(e.y0))) + _pair(40, String(Float64(e.radius)))
+        out += _pair(50, String(Float64(e.start_deg))) + _pair(51, String(Float64(e.end_deg)))
+    elif e.kind == DXF_ELLIPSE:
+        out += _pair(0, "ELLIPSE") + _pair(8, e.layer)
+        if e.aci_color > 0:
+            out += _pair(62, String(e.aci_color))
+        out += _pair(10, String(Float64(e.x0))) + _pair(20, String(Float64(e.y0)))
+        out += _pair(11, String(Float64(e.x1))) + _pair(21, String(Float64(e.y1)))
+        out += _pair(40, String(Float64(e.ratio)))
+        out += _pair(41, String(Float64(e.start_deg))) + _pair(42, String(Float64(e.end_deg)))
+    elif e.kind == DXF_SPLINE:
+        out += _pair(0, "SPLINE") + _pair(8, e.layer)
+        if e.aci_color > 0:
+            out += _pair(62, String(e.aci_color))
+        var deg = max(1, e.spline_degree)
+        out += _pair(70, "1" if e.closed else "0")
+        out += _pair(71, String(deg))
+        if len(e.knots) > 0:
+            out += _pair(72, String(len(e.knots)))
+        out += _pair(73, String(len(e.points)))
+        for ki in range(len(e.knots)):
+            out += _pair(40, String(Float64(e.knots[ki])))
+        for pi in range(len(e.points)):
+            out += _pair(10, String(Float64(e.points[pi].x))) + _pair(20, String(Float64(e.points[pi].y)))
+            if pi < len(e.weights):
+                out += _pair(41, String(Float64(e.weights[pi])))
+    elif e.kind == DXF_DIMENSION:
+        out += _pair(0, "DIMENSION") + _pair(8, e.layer)
+        if e.aci_color > 0:
+            out += _pair(62, String(e.aci_color))
+        out += _pair(10, String(Float64(e.x0))) + _pair(20, String(Float64(e.y0)))
+        out += _pair(14, String(Float64(e.x1))) + _pair(24, String(Float64(e.y1)))
+        if e.text.byte_length() > 0:
+            out += _pair(1, e.text)
+    elif e.kind == DXF_INSERT:
+        out += _pair(0, "INSERT") + _pair(8, e.layer)
+        out += _pair(2, e.block_name)
+        out += _pair(10, String(Float64(e.x0))) + _pair(20, String(Float64(e.y0)))
+        out += _pair(41, String(Float64(e.scale_x))) + _pair(42, String(Float64(e.scale_y)))
+        out += _pair(50, String(Float64(e.rotation_deg)))
+    elif e.kind == DXF_LWPOLYLINE:
+        out += _pair(0, "LWPOLYLINE") + _pair(8, e.layer)
+        if e.aci_color > 0:
+            out += _pair(62, String(e.aci_color))
+        out += _pair(90, String(len(e.points))) + _pair(70, "1" if e.closed else "0")
+        for pi in range(len(e.points)):
+            out += _pair(10, String(Float64(e.points[pi].x))) + _pair(20, String(Float64(e.points[pi].y)))
+            if pi < len(e.bulges) and abs(e.bulges[pi]) > Float32(1e-6):
+                out += _pair(42, String(Float64(e.bulges[pi])))
+    else:
+        out += _pair(0, "TEXT") + _pair(8, e.layer)
+        if e.aci_color > 0:
+            out += _pair(62, String(e.aci_color))
+        out += _pair(10, String(Float64(e.x0))) + _pair(20, String(Float64(e.y0)))
+        out += _pair(40, String(Float64(e.text_height)))
+        if abs(e.rotation_deg) > Float32(1e-5):
+            out += _pair(50, String(Float64(e.rotation_deg)))
+        out += _pair(1, e.text)
+    return out^
+
+
 def export_dxf(doc: DxfDocument) -> String:
     """Exports a `DxfDocument` to valid AutoCAD R2000 (AC1015) ASCII DXF text."""
     var out = String("")
@@ -799,115 +968,14 @@ def export_dxf(doc: DxfDocument) -> String:
             out += _pair(10, String(Float64(blk.base_x)))
             out += _pair(20, String(Float64(blk.base_y)))
             for ei in range(len(blk.entities)):
-                ref be = blk.entities[ei]
-                if be.kind == DXF_LINE:
-                    out += _pair(0, "LINE") + _pair(8, be.layer)
-                    out += _pair(10, String(Float64(be.x0))) + _pair(20, String(Float64(be.y0)))
-                    out += _pair(11, String(Float64(be.x1))) + _pair(21, String(Float64(be.y1)))
-                elif be.kind == DXF_CIRCLE:
-                    out += _pair(0, "CIRCLE") + _pair(8, be.layer)
-                    out += _pair(10, String(Float64(be.x0))) + _pair(20, String(Float64(be.y0))) + _pair(40, String(Float64(be.radius)))
-                elif be.kind == DXF_ARC:
-                    out += _pair(0, "ARC") + _pair(8, be.layer)
-                    out += _pair(10, String(Float64(be.x0))) + _pair(20, String(Float64(be.y0))) + _pair(40, String(Float64(be.radius)))
-                    out += _pair(50, String(Float64(be.start_deg))) + _pair(51, String(Float64(be.end_deg)))
-                elif be.kind == DXF_LWPOLYLINE:
-                    out += _pair(0, "LWPOLYLINE") + _pair(8, be.layer)
-                    out += _pair(90, String(len(be.points))) + _pair(70, "1" if be.closed else "0")
-                    for pi in range(len(be.points)):
-                        out += _pair(10, String(Float64(be.points[pi].x))) + _pair(20, String(Float64(be.points[pi].y)))
+                out += _export_dxf_entity(blk.entities[ei])
             out += _pair(0, "ENDBLK")
         out += _pair(0, "ENDSEC")
 
     out += _pair(0, "SECTION")
     out += _pair(2, "ENTITIES")
     for i in range(len(doc.entities)):
-        ref e = doc.entities[i]
-        if e.kind == DXF_LINE:
-            out += _pair(0, "LINE")
-            out += _pair(8, e.layer)
-            if e.aci_color > 0:
-                out += _pair(62, String(e.aci_color))
-            out += _pair(10, String(Float64(e.x0)))
-            out += _pair(20, String(Float64(e.y0)))
-            out += _pair(11, String(Float64(e.x1)))
-            out += _pair(21, String(Float64(e.y1)))
-        elif e.kind == DXF_CIRCLE:
-            out += _pair(0, "CIRCLE")
-            out += _pair(8, e.layer)
-            if e.aci_color > 0:
-                out += _pair(62, String(e.aci_color))
-            out += _pair(10, String(Float64(e.x0)))
-            out += _pair(20, String(Float64(e.y0)))
-            out += _pair(40, String(Float64(e.radius)))
-        elif e.kind == DXF_ARC:
-            out += _pair(0, "ARC")
-            out += _pair(8, e.layer)
-            if e.aci_color > 0:
-                out += _pair(62, String(e.aci_color))
-            out += _pair(10, String(Float64(e.x0)))
-            out += _pair(20, String(Float64(e.y0)))
-            out += _pair(40, String(Float64(e.radius)))
-            out += _pair(50, String(Float64(e.start_deg)))
-            out += _pair(51, String(Float64(e.end_deg)))
-        elif e.kind == DXF_ELLIPSE:
-            out += _pair(0, "ELLIPSE")
-            out += _pair(8, e.layer)
-            out += _pair(10, String(Float64(e.x0)))
-            out += _pair(20, String(Float64(e.y0)))
-            out += _pair(11, String(Float64(e.x1)))
-            out += _pair(21, String(Float64(e.y1)))
-            out += _pair(40, String(Float64(e.ratio)))
-            out += _pair(41, String(Float64(e.start_deg)))
-            out += _pair(42, String(Float64(e.end_deg)))
-        elif e.kind == DXF_SPLINE:
-            out += _pair(0, "SPLINE")
-            out += _pair(8, e.layer)
-            out += _pair(70, "1" if e.closed else "0")
-            out += _pair(71, "3")
-            out += _pair(73, String(len(e.points)))
-            for pi in range(len(e.points)):
-                out += _pair(10, String(Float64(e.points[pi].x)))
-                out += _pair(20, String(Float64(e.points[pi].y)))
-        elif e.kind == DXF_DIMENSION:
-            out += _pair(0, "DIMENSION")
-            out += _pair(8, e.layer)
-            out += _pair(10, String(Float64(e.x0)))
-            out += _pair(20, String(Float64(e.y0)))
-            out += _pair(14, String(Float64(e.x1)))
-            out += _pair(24, String(Float64(e.y1)))
-            if e.text.byte_length() > 0:
-                out += _pair(1, e.text)
-        elif e.kind == DXF_INSERT:
-            out += _pair(0, "INSERT")
-            out += _pair(8, e.layer)
-            out += _pair(2, e.block_name)
-            out += _pair(10, String(Float64(e.x0)))
-            out += _pair(20, String(Float64(e.y0)))
-            out += _pair(41, String(Float64(e.scale_x)))
-            out += _pair(42, String(Float64(e.scale_y)))
-            out += _pair(50, String(Float64(e.rotation_deg)))
-        elif e.kind == DXF_LWPOLYLINE:
-            out += _pair(0, "LWPOLYLINE")
-            out += _pair(8, e.layer)
-            if e.aci_color > 0:
-                out += _pair(62, String(e.aci_color))
-            out += _pair(90, String(len(e.points)))
-            out += _pair(70, "1" if e.closed else "0")
-            for pi in range(len(e.points)):
-                out += _pair(10, String(Float64(e.points[pi].x)))
-                out += _pair(20, String(Float64(e.points[pi].y)))
-                if pi < len(e.bulges) and abs(e.bulges[pi]) > Float32(1e-6):
-                    out += _pair(42, String(Float64(e.bulges[pi])))
-        else:
-            out += _pair(0, "TEXT")
-            out += _pair(8, e.layer)
-            if e.aci_color > 0:
-                out += _pair(62, String(e.aci_color))
-            out += _pair(10, String(Float64(e.x0)))
-            out += _pair(20, String(Float64(e.y0)))
-            out += _pair(40, String(Float64(e.text_height)))
-            out += _pair(1, e.text)
+        out += _export_dxf_entity(doc.entities[i])
     out += _pair(0, "ENDSEC")
     out += _pair(0, "EOF")
     return out
@@ -969,44 +1037,168 @@ def _xform_pt_2d(
     return Vec2(lx * c - ly * s + tx, lx * s + ly * c + ty)
 
 
-def expand_dxf_inserts(doc: DxfDocument) -> List[DxfEntity]:
-    """Flatten `INSERT` block references into transformed concrete entities."""
+def _xform_vec_2d(v: Vec2, sx: Float32, sy: Float32, c: Float32, s: Float32) -> Vec2:
+    var lx = v.x * sx
+    var ly = v.y * sy
+    return Vec2(lx * c - ly * s, lx * s + ly * c)
+
+
+def _transform_dxf_entity(
+    src: DxfEntity,
+    bx: Float32,
+    by: Float32,
+    sx: Float32,
+    sy: Float32,
+    ca: Float32,
+    sa: Float32,
+    tx: Float32,
+    ty: Float32,
+    rot_deg: Float32,
+    parent_layer: String,
+) -> DxfEntity:
+    var inst = src.copy()
+    if inst.layer == "0" and parent_layer.byte_length() > 0:
+        inst.layer = parent_layer
+    var reflected = (sx * sy) < Float32(0.0)
+    if inst.kind == DXF_LINE or inst.kind == DXF_DIMENSION:
+        var p0 = _xform_pt_2d(Vec2(inst.x0, inst.y0), bx, by, sx, sy, ca, sa, tx, ty)
+        var p1 = _xform_pt_2d(Vec2(inst.x1, inst.y1), bx, by, sx, sy, ca, sa, tx, ty)
+        inst.x0 = p0.x; inst.y0 = p0.y; inst.x1 = p1.x; inst.y1 = p1.y
+    elif inst.kind == DXF_CIRCLE or inst.kind == DXF_ARC:
+        var p0 = _xform_pt_2d(Vec2(inst.x0, inst.y0), bx, by, sx, sy, ca, sa, tx, ty)
+        inst.x0 = p0.x; inst.y0 = p0.y
+        inst.radius *= max(abs(sx), abs(sy))
+        if inst.kind == DXF_ARC:
+            var r0 = inst.start_deg * _DEG2RAD
+            var r1 = inst.end_deg * _DEG2RAD
+            var d0 = _xform_vec_2d(Vec2(cos(r0), sin(r0)), sx, sy, ca, sa)
+            var d1 = _xform_vec_2d(Vec2(cos(r1), sin(r1)), sx, sy, ca, sa)
+            var na0 = atan2(d0.y, d0.x) / _DEG2RAD
+            var na1 = atan2(d1.y, d1.x) / _DEG2RAD
+            if reflected:
+                inst.start_deg = na1
+                inst.end_deg = na0
+            else:
+                inst.start_deg = na0
+                inst.end_deg = na1
+    elif inst.kind == DXF_ELLIPSE:
+        var c_pt = _xform_pt_2d(Vec2(inst.x0, inst.y0), bx, by, sx, sy, ca, sa, tx, ty)
+        var maj = Vec2(inst.x1, inst.y1)
+        var min_v = Vec2(-maj.y * inst.ratio, maj.x * inst.ratio)
+        var t_maj = _xform_vec_2d(maj, sx, sy, ca, sa)
+        var t_min = _xform_vec_2d(min_v, sx, sy, ca, sa)
+        var len_maj = sqrt(t_maj.x * t_maj.x + t_maj.y * t_maj.y)
+        var len_min = sqrt(t_min.x * t_min.x + t_min.y * t_min.y)
+        inst.x0 = c_pt.x; inst.y0 = c_pt.y
+        if len_min > len_maj and len_min > Float32(1e-5):
+            inst.x1 = t_min.x; inst.y1 = t_min.y
+            inst.ratio = max(Float32(1e-4), len_maj / len_min)
+        else:
+            inst.x1 = t_maj.x; inst.y1 = t_maj.y
+            inst.ratio = max(Float32(1e-4), len_min / max(Float32(1e-5), len_maj))
+        if reflected:
+            var s0 = inst.start_deg
+            inst.start_deg = _TAU - inst.end_deg
+            inst.end_deg = _TAU - s0
+    elif inst.kind == DXF_TEXT:
+        var p0 = _xform_pt_2d(Vec2(inst.x0, inst.y0), bx, by, sx, sy, ca, sa, tx, ty)
+        inst.x0 = p0.x; inst.y0 = p0.y
+        inst.text_height *= max(abs(sx), abs(sy))
+        inst.rotation_deg = (-inst.rotation_deg if reflected else inst.rotation_deg) + rot_deg
+    elif inst.kind == DXF_LWPOLYLINE or inst.kind == DXF_SPLINE:
+        for pi in range(len(inst.points)):
+            inst.points[pi] = _xform_pt_2d(inst.points[pi], bx, by, sx, sy, ca, sa, tx, ty)
+        if inst.kind == DXF_LWPOLYLINE and reflected:
+            for bi in range(len(inst.bulges)):
+                inst.bulges[bi] = -inst.bulges[bi]
+    return inst^
+
+
+struct _InsertFrame(Copyable, Movable):
+    var bx: Float32
+    var by: Float32
+    var sx: Float32
+    var sy: Float32
+    var ca: Float32
+    var sa: Float32
+    var tx: Float32
+    var ty: Float32
+    var rot_deg: Float32
+    var layer: String
+
+    def __init__(
+        out self,
+        bx: Float32,
+        by: Float32,
+        sx: Float32,
+        sy: Float32,
+        ca: Float32,
+        sa: Float32,
+        tx: Float32,
+        ty: Float32,
+        rot_deg: Float32,
+        layer: String,
+    ):
+        self.bx = bx; self.by = by
+        self.sx = sx; self.sy = sy
+        self.ca = ca; self.sa = sa
+        self.tx = tx; self.ty = ty
+        self.rot_deg = rot_deg
+        self.layer = layer
+
+
+def expand_dxf_inserts(doc: DxfDocument, max_depth: Int = 8) -> List[DxfEntity]:
+    """Recursively (stack-iteratively) flatten nested `INSERT` block references into
+    reflection-aware transformed concrete entities."""
     var out = List[DxfEntity]()
-    for i in range(len(doc.entities)):
-        ref e = doc.entities[i]
-        if e.kind != DXF_INSERT:
-            out.append(e.copy())
+    var stack_ents = List[List[DxfEntity]]()
+    var stack_idx = List[Int]()
+    var stack_xform = List[_InsertFrame]()
+    stack_ents.append(doc.entities.copy())
+    stack_idx.append(0)
+
+    while len(stack_ents) > 0:
+        var top = len(stack_ents) - 1
+        var ei = stack_idx[top]
+        if ei >= len(stack_ents[top]):
+            _ = stack_ents.pop()
+            _ = stack_idx.pop()
+            if len(stack_xform) > 0:
+                _ = stack_xform.pop()
             continue
-        var b_idx = -1
-        for bi in range(len(doc.blocks)):
-            if doc.blocks[bi].name == e.block_name:
-                b_idx = bi
-                break
-        if b_idx < 0:
-            continue
-        ref blk = doc.blocks[b_idx]
-        var ang = e.rotation_deg * _DEG2RAD
-        var ca = cos(ang); var sa = sin(ang)
-        var sx = e.scale_x; var sy = e.scale_y
-        for ei in range(len(blk.entities)):
-            var inst = blk.entities[ei].copy()
-            if inst.layer == "0" and e.layer.byte_length() > 0:
-                inst.layer = e.layer
-            if inst.kind == DXF_LINE:
-                var p0 = _xform_pt_2d(Vec2(inst.x0, inst.y0), blk.base_x, blk.base_y, sx, sy, ca, sa, e.x0, e.y0)
-                var p1 = _xform_pt_2d(Vec2(inst.x1, inst.y1), blk.base_x, blk.base_y, sx, sy, ca, sa, e.x0, e.y0)
-                inst.x0 = p0.x; inst.y0 = p0.y; inst.x1 = p1.x; inst.y1 = p1.y
-            elif inst.kind == DXF_CIRCLE or inst.kind == DXF_ARC:
-                var p0 = _xform_pt_2d(Vec2(inst.x0, inst.y0), blk.base_x, blk.base_y, sx, sy, ca, sa, e.x0, e.y0)
-                inst.x0 = p0.x; inst.y0 = p0.y
-                inst.radius *= max(abs(sx), abs(sy))
-                if inst.kind == DXF_ARC:
-                    inst.start_deg += e.rotation_deg
-                    inst.end_deg += e.rotation_deg
-            elif inst.kind == DXF_LWPOLYLINE or inst.kind == DXF_SPLINE:
-                for pi in range(len(inst.points)):
-                    inst.points[pi] = _xform_pt_2d(inst.points[pi], blk.base_x, blk.base_y, sx, sy, ca, sa, e.x0, e.y0)
-            out.append(inst^)
+        stack_idx[top] = ei + 1
+        var e = stack_ents[top][ei].copy()
+        if e.kind == DXF_INSERT:
+            if len(stack_xform) >= max_depth:
+                continue
+            var b_idx = -1
+            for bi in range(len(doc.blocks)):
+                if doc.blocks[bi].name == e.block_name:
+                    b_idx = bi
+                    break
+            if b_idx < 0:
+                continue
+            ref blk = doc.blocks[b_idx]
+            var ang = e.rotation_deg * _DEG2RAD
+            stack_xform.append(
+                _InsertFrame(
+                    blk.base_x, blk.base_y,
+                    e.scale_x, e.scale_y,
+                    cos(ang), sin(ang),
+                    e.x0, e.y0, e.rotation_deg, e.layer,
+                )
+            )
+            stack_ents.append(blk.entities.copy())
+            stack_idx.append(0)
+        else:
+            var cur = e^
+            var xf_n = len(stack_xform)
+            for k in range(xf_n - 1, -1, -1):
+                ref xf = stack_xform[k]
+                cur = _transform_dxf_entity(
+                    cur, xf.bx, xf.by, xf.sx, xf.sy, xf.ca, xf.sa, xf.tx, xf.ty, xf.rot_deg, xf.layer
+                )
+            out.append(cur^)
     return out^
 
 
@@ -1027,25 +1219,95 @@ def tessellate_dxf_ellipse(e: DxfEntity, segs: Int = 24) -> List[Vec2]:
     return pts^
 
 
+def _bspline_basis(i: Int, p: Int, u: Float64, knots: List[Float64]) -> Float64:
+    """Iterative Cox-de Boor B-spline basis N_{i,p}(u) evaluation."""
+    if p == 0:
+        var k0 = knots[i]
+        var k1 = knots[i + 1]
+        if (u >= k0 and u < k1) or (u == knots[len(knots) - 1] and u >= k0 and u <= k1 and k0 < k1):
+            return 1.0
+        return 0.0
+    var n = List[Float64](length=p + 1, fill=0.0)
+    var u_max = knots[len(knots) - 1]
+    for j in range(p + 1):
+        var k0 = knots[i + j]
+        var k1 = knots[i + j + 1]
+        if (u >= k0 and u < k1) or (abs(u - u_max) <= 1.0e-12 and u >= k0 and u <= k1 and k0 < k1):
+            n[j] = 1.0
+    for d in range(1, p + 1):
+        for j in range(p + 1 - d):
+            var denom1 = knots[i + j + d] - knots[i + j]
+            var denom2 = knots[i + j + d + 1] - knots[i + j + 1]
+            var left = ((u - knots[i + j]) / denom1) * n[j] if abs(denom1) > 1.0e-12 else 0.0
+            var right = ((knots[i + j + d + 1] - u) / denom2) * n[j + 1] if abs(denom2) > 1.0e-12 else 0.0
+            n[j] = left + right
+    return n[0]
+
+
 def tessellate_dxf_spline(e: DxfEntity, samples_per_seg: Int = 8) -> List[Vec2]:
-    """Evaluate a `DXF_SPLINE` control polygon via uniform quadratic/cubic B-spline subdivision."""
-    var n = len(e.points)
-    if n < 3:
+    """Evaluate a `DXF_SPLINE` via exact Cox-de Boor NURBS / B-spline basis (knots, weights, degree)."""
+    var n_orig = len(e.points)
+    if n_orig < 2:
         return e.points.copy()
-    var out = List[Vec2]()
-    var sp = max(2, samples_per_seg)
-    var n_segs = n if e.closed else (n - 2)
-    for seg in range(n_segs):
-        var p0 = e.points[seg % n]
-        var p1 = e.points[(seg + 1) % n]
-        var p2 = e.points[(seg + 2) % n]
-        var q0 = (p0 + p1) * Float32(0.5) if (e.closed or seg > 0) else p0
-        var q2 = (p1 + p2) * Float32(0.5) if (e.closed or seg + 1 < n_segs) else p2
-        var steps = sp if (seg + 1 < n_segs or e.closed) else (sp + 1)
-        for k in range(steps):
-            var t = Float32(k) / Float32(sp)
-            var u = Float32(1.0) - t
-            out.append(q0 * (u * u) + p1 * (Float32(2.0) * u * t) + q2 * (t * t))
+    var deg = max(1, min(e.spline_degree if e.spline_degree > 0 else 3, n_orig - 1))
+    var ctrl = List[Vec2]()
+    var wts = List[Float64]()
+    for i in range(n_orig):
+        ctrl.append(e.points[i])
+        var w = Float64(e.weights[i]) if i < len(e.weights) and e.weights[i] > Float32(1e-6) else 1.0
+        wts.append(w)
+    var use_given_knots = len(e.knots) == n_orig + deg + 1
+    if e.closed and not use_given_knots:
+        for i in range(deg):
+            ctrl.append(e.points[i % n_orig])
+            var w = Float64(e.weights[i % n_orig]) if (i % n_orig) < len(e.weights) and e.weights[i % n_orig] > Float32(1e-6) else 1.0
+            wts.append(w)
+    var n = len(ctrl)
+    var knots = List[Float64]()
+    if use_given_knots:
+        for i in range(len(e.knots)):
+            knots.append(Float64(e.knots[i]))
+    elif e.closed:
+        var m = n + deg + 1
+        for i in range(m):
+            knots.append(Float64(i))
+    else:
+        # Clamped uniform knot vector of length n + deg + 1
+        var n_internal = n - deg - 1
+        for _ in range(deg + 1):
+            knots.append(0.0)
+        for i in range(1, n_internal + 1):
+            knots.append(Float64(i) / Float64(n_internal + 1))
+        for _ in range(deg + 1):
+            knots.append(1.0)
+
+    var u0 = knots[deg]
+    var u1 = knots[n]
+    if u1 <= u0 + 1.0e-12:
+        return e.points.copy()
+    var n_spans = max(1, n - deg)
+    var total_steps = max(4, n_spans * max(2, samples_per_seg))
+    var out = List[Vec2](capacity=total_steps + 1)
+    var end_cnt = total_steps if e.closed else (total_steps + 1)
+    for step in range(end_cnt):
+        var t = Float64(step) / Float64(total_steps)
+        var u = u0 + (u1 - u0) * t
+        if step == total_steps:
+            u = u1
+        var sx = 0.0
+        var sy = 0.0
+        var sw = 0.0
+        for i in range(n):
+            var bi = _bspline_basis(i, deg, u, knots)
+            if bi > 0.0:
+                var wb = bi * wts[i]
+                sx += Float64(ctrl[i].x) * wb
+                sy += Float64(ctrl[i].y) * wb
+                sw += wb
+        if sw > 1.0e-12:
+            out.append(Vec2(Float32(sx / sw), Float32(sy / sw)))
+        else:
+            out.append(ctrl[min(n - 1, (step * n) // max(1, total_steps))])
     return out^
 
 

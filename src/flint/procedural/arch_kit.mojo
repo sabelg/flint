@@ -27,6 +27,7 @@ from flint.core.math import Vec2, Vec3
 from flint.core.transform import Quat
 from flint.assets.model import NativeMesh
 from flint.assets.mesh_builder import MeshBuilder
+from flint.procedural.floorplan import PortalSpec
 from flint.procedural.loft_bevel import extrude_profile_beveled
 
 comptime _TAU_ARCH: Float32 = 6.28318530
@@ -1102,6 +1103,91 @@ def _transform_arch_mesh(mut m: NativeMesh, offset: Vec3, yaw_rad: Float32):
     m.ensure_bounds()
 
 
+def build_facade_mullion_spandrel_grid_with_portals(
+    width: Float32,
+    height: Float32,
+    cols: Int,
+    rows: Int,
+    portals: List[PortalSpec],
+    face_idx: Int,
+    y_offset: Float32 = Float32(0.0),
+) -> NativeMesh:
+    """Portal-carved curtain-wall mullion & spandrel grid omitting bars inside `PortalSpec` openings
+    and framing each portal cleanly with architectural jambs and lintels."""
+    var hw = max(Float32(2.0), width * Float32(0.5))
+    var n_cols = max(1, cols)
+    var n_rows = max(1, rows)
+    var h = max(Float32(3.0), height)
+
+    var mb = MeshBuilder(base_color=0xFFFFFFFF, roughness=0.32, metallic=0.78)
+    mb.mesh.clearcoat = 0.45
+    mb.mesh.clearcoat_roughness = 0.08
+
+    # Collect portals targeting this face
+    var face_portals = List[PortalSpec]()
+    for pi in range(len(portals)):
+        if portals[pi].face == face_idx:
+            face_portals.append(portals[pi])
+
+    # Vertical mullions split cleanly above/below any intersecting portal
+    for c in range(n_cols + 1):
+        var x = -hw + (Float32(c) / Float32(n_cols)) * (hw * Float32(2.0))
+        var fin_w = Float32(0.11) if (c == 0 or c == n_cols) else Float32(0.065)
+        var fin_d = Float32(0.22) if (c == 0 or c == n_cols) else Float32(0.15)
+        var seg_y0 = Float32(0.0)
+        for pi in range(len(face_portals)):
+            var p = face_portals[pi]
+            var pu0 = p.center_u - p.width_m * Float32(0.5)
+            var pu1 = p.center_u + p.width_m * Float32(0.5)
+            if x > pu0 + Float32(0.05) and x < pu1 - Float32(0.05):
+                var py0 = max(Float32(0.0), p.y_bottom - y_offset)
+                var py1 = min(h, p.y_bottom + p.height_m - y_offset)
+                if py0 > seg_y0 + Float32(0.05):
+                    var sh = py0 - seg_y0
+                    mb.add_beveled_box(Vec3(x, seg_y0 + sh * Float32(0.5), fin_d), Vec3(fin_w, sh * Float32(0.5), fin_d), bevel=0.018, color=0xFF454F5E)
+                seg_y0 = max(seg_y0, py1)
+        if h > seg_y0 + Float32(0.05):
+            var sh = h - seg_y0
+            mb.add_beveled_box(Vec3(x, seg_y0 + sh * Float32(0.5), fin_d), Vec3(fin_w, sh * Float32(0.5), fin_d), bevel=0.018, color=0xFF454F5E)
+
+    # Horizontal spandrels split cleanly around any intersecting portal
+    for r in range(n_rows + 1):
+        var y = (Float32(r) / Float32(n_rows)) * h
+        var sp_h = Float32(0.22) if (r == 0 or r == n_rows) else Float32(0.16)
+        var seg_x0 = -hw - Float32(0.06)
+        var end_x = hw + Float32(0.06)
+        for pi in range(len(face_portals)):
+            var p = face_portals[pi]
+            var py0 = p.y_bottom - y_offset
+            var py1 = p.y_bottom + p.height_m - y_offset
+            if y >= py0 - sp_h and y <= py1 + sp_h * Float32(0.5):
+                var pu0 = max(seg_x0, p.center_u - p.width_m * Float32(0.5))
+                var pu1 = min(end_x, p.center_u + p.width_m * Float32(0.5))
+                if pu0 > seg_x0 + Float32(0.08):
+                    var sw = pu0 - seg_x0
+                    mb.add_beveled_box(Vec3(seg_x0 + sw * Float32(0.5), y, 0.18), Vec3(sw * Float32(0.5), sp_h, 0.18), bevel=0.025, color=0xFF343C48)
+                seg_x0 = max(seg_x0, pu1)
+        if end_x > seg_x0 + Float32(0.08):
+            var sw = end_x - seg_x0
+            mb.add_beveled_box(Vec3(seg_x0 + sw * Float32(0.5), y, 0.18), Vec3(sw * Float32(0.5), sp_h, 0.18), bevel=0.025, color=0xFF343C48)
+
+    # Explicit portal jambs + lintel + canopy for door portals
+    for pi in range(len(face_portals)):
+        var p = face_portals[pi]
+        var py0 = max(Float32(0.0), p.y_bottom - y_offset)
+        var ph = max(Float32(0.8), min(h - py0, p.height_m))
+        var pw = max(Float32(0.8), min(width * Float32(0.5), p.width_m))
+        mb.add_beveled_box(Vec3(p.center_u - pw * Float32(0.5) - Float32(0.08), py0 + ph * Float32(0.5), 0.16), Vec3(0.08, ph * Float32(0.5), 0.16), bevel=0.015, color=0xFF424B58)
+        mb.add_beveled_box(Vec3(p.center_u + pw * Float32(0.5) + Float32(0.08), py0 + ph * Float32(0.5), 0.16), Vec3(0.08, ph * Float32(0.5), 0.16), bevel=0.015, color=0xFF424B58)
+        var cap_z = Float32(0.22) if p.is_door else Float32(0.16)
+        var cap_d = Float32(0.36) if p.is_door else Float32(0.16)
+        mb.add_beveled_box(Vec3(p.center_u, py0 + ph + Float32(0.10), cap_z), Vec3(pw * Float32(0.58), Float32(0.09), cap_d), bevel=0.02, color=0xFF3A4350)
+
+    var out = mb^.finish()
+    _finalize_arch_ao(out, h)
+    return out^
+
+
 def build_4sided_cga_facade_shell(
     width: Float32 = Float32(12.0),
     height: Float32 = Float32(9.6),
@@ -1110,13 +1196,9 @@ def build_4sided_cga_facade_shell(
     bay_width: Float32 = Float32(2.4),
     has_ground_entry: Bool = True,
     entry_door_width: Float32 = Float32(1.8),
+    portals: List[PortalSpec] = List[PortalSpec](),
 ) -> NativeMesh:
-    """Builds a 4-sided CGA facade curtain/mullion shell with corner pilasters, cornice & entry portal.
-
-    Detailing is placed on all 4 sides (`+Z` front, `+X` right, `-Z` back, `-X` left)
-    with `y in [0, height]` centered on `(0, 0)` in XZ so it directly wraps an interior
-    `FloorplanSpec` of matching footprint.
-    """
+    """Builds a portal-carved 4-sided CGA facade curtain/mullion shell with corner pilasters, cornice & entry portals."""
     var w = max(Float32(3.0), width)
     var h = max(Float32(2.8), height)
     var d = max(Float32(3.0), depth)
@@ -1124,6 +1206,12 @@ def build_4sided_cga_facade_shell(
     var bw = max(Float32(1.2), bay_width)
     var hw = w * Float32(0.5)
     var hd = d * Float32(0.5)
+
+    var eff_portals = portals.copy()
+    if len(eff_portals) == 0 and has_ground_entry:
+        var ew = max(Float32(1.0), min(w * Float32(0.4), entry_door_width))
+        var eh = min(Float32(2.6), h / Float32(st) * Float32(0.82))
+        eff_portals.append(PortalSpec(0, Float32(0.0), Float32(0.0), ew, eh, 0, True))
 
     var mb = MeshBuilder(base_color=0xFFFFFFFF, roughness=0.58, metallic=0.18)
     # 4 architectural corner pilasters framing all 4 facades
@@ -1145,39 +1233,29 @@ def build_4sided_cga_facade_shell(
     mb.add_beveled_box(Vec3( hw + over * Float32(0.5), h + corn_h * Float32(0.5), 0.0), Vec3(over * Float32(0.6), corn_h * Float32(0.5), hd + over), bevel=0.02, color=0xFFD2D6DE)
     mb.add_beveled_box(Vec3(-hw - over * Float32(0.5), h + corn_h * Float32(0.5), 0.0), Vec3(over * Float32(0.6), corn_h * Float32(0.5), hd + over), bevel=0.02, color=0xFFD2D6DE)
 
-    # Entry portal canopy & jamb frame on front (+Z) ground face
-    if has_ground_entry:
-        var ew = max(Float32(1.0), min(w * Float32(0.4), entry_door_width))
-        var eh = min(Float32(2.6), h / Float32(st) * Float32(0.82))
-        mb.add_beveled_box(Vec3(-ew * Float32(0.5) - Float32(0.12), eh * Float32(0.5), hd + Float32(0.10)), Vec3(0.10, eh * Float32(0.5), 0.14), bevel=0.015, color=0xFF424B58)
-        mb.add_beveled_box(Vec3( ew * Float32(0.5) + Float32(0.12), eh * Float32(0.5), hd + Float32(0.10)), Vec3(0.10, eh * Float32(0.5), 0.14), bevel=0.015, color=0xFF424B58)
-        mb.add_beveled_box(Vec3(0.0, eh + Float32(0.14), hd + Float32(0.42)), Vec3(ew * Float32(0.65), 0.09, 0.48), bevel=0.02, color=0xFF3A4350)
-
     var shell = mb^.finish()
     _finalize_arch_ao(shell, h)
 
-    # Attach 4-sided mullion/spandrel grids (front +Z, back -Z, right +X, left -X)
+    # Attach portal-carved 4-sided mullion/spandrel grids (0=+Z front, 1=+X right, 2=-Z back, 3=-X left)
     var cols_x = max(2, min(12, Int(w / bw)))
     var cols_z = max(2, min(12, Int(d / bw)))
-    var fac_y0 = Float32(0.25)
-    var fac_h = max(Float32(1.2), h - Float32(0.35))
+    var fac_y0 = Float32(0.0)
+    var fac_h = max(Float32(1.2), h - Float32(0.10))
     var out = shell.copy()
 
-    # +Z front & -Z back
-    var f_posz = build_facade_mullion_spandrel_grid(w * Float32(0.92), fac_h, cols_x, st)
+    var f_posz = build_facade_mullion_spandrel_grid_with_portals(w * Float32(0.92), fac_h, cols_x, st, eff_portals, 0, fac_y0)
     _transform_arch_mesh(f_posz, Vec3(0.0, fac_y0, hd + Float32(0.05)), Float32(0.0))
     out = _merge_arch_pair(out, f_posz)
 
-    var f_negz = build_facade_mullion_spandrel_grid(w * Float32(0.92), fac_h, cols_x, st)
-    _transform_arch_mesh(f_negz, Vec3(0.0, fac_y0, -hd - Float32(0.05)), Float32(3.14159265))
-    out = _merge_arch_pair(out, f_negz)
-
-    # +X right & -X left
-    var f_posx = build_facade_mullion_spandrel_grid(d * Float32(0.92), fac_h, cols_z, st)
+    var f_posx = build_facade_mullion_spandrel_grid_with_portals(d * Float32(0.92), fac_h, cols_z, st, eff_portals, 1, fac_y0)
     _transform_arch_mesh(f_posx, Vec3(hw + Float32(0.05), fac_y0, 0.0), Float32(1.57079633))
     out = _merge_arch_pair(out, f_posx)
 
-    var f_negx = build_facade_mullion_spandrel_grid(d * Float32(0.92), fac_h, cols_z, st)
+    var f_negz = build_facade_mullion_spandrel_grid_with_portals(w * Float32(0.92), fac_h, cols_x, st, eff_portals, 2, fac_y0)
+    _transform_arch_mesh(f_negz, Vec3(0.0, fac_y0, -hd - Float32(0.05)), Float32(3.14159265))
+    out = _merge_arch_pair(out, f_negz)
+
+    var f_negx = build_facade_mullion_spandrel_grid_with_portals(d * Float32(0.92), fac_h, cols_z, st, eff_portals, 3, fac_y0)
     _transform_arch_mesh(f_negx, Vec3(-hw - Float32(0.05), fac_y0, 0.0), Float32(-1.57079633))
     out = _merge_arch_pair(out, f_negx)
 

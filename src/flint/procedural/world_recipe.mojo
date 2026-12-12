@@ -59,7 +59,7 @@ from flint.procedural.layout_solver import (
     LayoutSolveResult,
     solve_layout,
 )
-from flint.procedural.urban_twilight import UrbanBlockOutput, build_cga_urban_block
+from flint.procedural.urban_twilight import UrbanBlockOutput, build_cga_urban_block, build_cga_urban_block_on_terrain
 from flint.procedural.grammar_wfc import (
     WfcGrid3D,
     WfcSolveResult,
@@ -667,6 +667,56 @@ struct WorldRecipeGraph(Copyable, Movable):
                 return src
         return -1
 
+    def _find_upstream_surface(self, nid: Int, node: WorldRecipeNode) -> Int:
+        """Resolves the highest-priority upstream world surface node (`SPLINE_CARVE`, `PAGED_TERRAIN`,
+        `TERRAIN`, or `BRUSH_LEVEL`), checking explicit DAG inputs first and earlier cached nodes as fallback."""
+        var s = self._find_upstream_op(node, RECIPE_OP_SPLINE_CARVE)
+        if s >= 0:
+            return s
+        s = self._find_upstream_op(node, RECIPE_OP_PAGED_TERRAIN)
+        if s >= 0:
+            return s
+        s = self._find_upstream_op(node, RECIPE_OP_TERRAIN)
+        if s >= 0:
+            return s
+        s = self._find_upstream_op(node, RECIPE_OP_BRUSH_LEVEL)
+        if s >= 0:
+            return s
+        # Fallback: latest evaluated surface node before `nid`
+        var best = -1
+        for ci in range(nid):
+            if self.cache.entries[ci].valid:
+                var k = self.nodes[ci].op_kind
+                if k == RECIPE_OP_SPLINE_CARVE or k == RECIPE_OP_PAGED_TERRAIN or k == RECIPE_OP_TERRAIN or k == RECIPE_OP_BRUSH_LEVEL:
+                    best = ci
+        return best
+
+    def _sample_surface_height(self, surf_src: Int, wx: Float32, wz: Float32, fallback_y: Float32 = Float32(0.0)) -> Float32:
+        """Globally samples elevation at `(wx, wz)` across an upstream `PAGED_TERRAIN`, `TERRAIN`,
+        `SPLINE_CARVE`, or `BRUSH_LEVEL` artifact."""
+        if surf_src < 0 or surf_src >= len(self.cache.entries) or not self.cache.entries[surf_src].valid:
+            return fallback_y
+        ref ent = self.cache.entries[surf_src]
+        if len(ent.paged_atlas.tiles) > 0:
+            return ent.paged_atlas.sample_height(wx, wz)
+        if ent.terrain.nx >= 2 and ent.terrain.nz >= 2:
+            return ent.terrain.sample_height(wx, wz)
+        if ent.mesh.vertex_count() > 0:
+            # Nearest-vertex XZ elevation fallback for BRUSH_LEVEL surfaces
+            var best_d2 = Float32(1.0e30)
+            var best_y = fallback_y
+            var nv = len(ent.mesh.positions) // 3
+            for vi in range(nv):
+                var px = ent.mesh.positions[vi * 3 + 0]
+                var py = ent.mesh.positions[vi * 3 + 1]
+                var pz = ent.mesh.positions[vi * 3 + 2]
+                var d2 = (px - wx) * (px - wx) + (pz - wz) * (pz - wz)
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_y = py
+            return best_y
+        return fallback_y
+
     def evaluate(mut self) -> WorldRecipeOutput:
         """Evaluates the DAG in topological order, reusing cached outputs whenever a node's
         content hash (including upstream hashes) matches its cached artifact."""
@@ -713,6 +763,9 @@ struct WorldRecipeGraph(Copyable, Movable):
             elif op == RECIPE_OP_SPLINE_CARVE:
                 out.terrain_mesh = self.cache.entries[nid].mesh.copy()
                 out.terrain_field = self.cache.entries[nid].terrain.copy()
+                if len(self.cache.entries[nid].paged_atlas.tiles) > 0:
+                    out.paged_terrain_atlas = self.cache.entries[nid].paged_atlas.copy()
+                    out.terrain_streamer = self.cache.entries[nid].terrain_streamer.copy()
                 out.road_mesh = self.cache.entries[nid].spline_result.road_mesh.copy()
                 out.river_mesh = self.cache.entries[nid].spline_result.river_water_mesh.copy()
                 out.bridge_mesh = self.cache.entries[nid].spline_result.bridge_mesh.copy()
@@ -812,12 +865,12 @@ struct WorldRecipeGraph(Copyable, Movable):
                 var streamer = PagedTerrainStreamer()
                 _ = streamer.update(atlas, cam, Float32(3.0))
                 art.mesh = streamer.build_combined_mesh()
-                var tf0 = atlas.extract_tile_terrain_field(0, 0)
-                art.heightfield = tf0.to_heightfield_collider()
+                var tf_global = atlas.to_global_terrain_field(96)
+                art.heightfield = tf_global.to_heightfield_collider()
                 art.exclusion_zones = carved.exclusion_zones.copy()
-                art.splat_u24 = tf0.splat_u24.copy()
+                art.splat_u24 = tf_global.splat_u24.copy()
                 art.spline_result = carved^
-                art.terrain = tf0^
+                art.terrain = tf_global^
                 art.terrain_streamer = streamer^
                 art.paged_atlas = atlas^
             else:
@@ -861,36 +914,25 @@ struct WorldRecipeGraph(Copyable, Movable):
             var max_slope = nd.get_param("max_slope", 0.85)
             var wfc = WfcGrid3D(gx, gy, gz, self.wfc_tileset)
             var wres = wfc.solve(nd.seed, 256)
-            # Sample upstream carved/eroded TerrainField elevation & slope when available!
-            var terrain_src = self._find_upstream_op(nd, RECIPE_OP_SPLINE_CARVE)
-            if terrain_src < 0:
-                terrain_src = self._find_upstream_op(nd, RECIPE_OP_TERRAIN)
-            if terrain_src < 0:
-                # Fallback: check any earlier evaluated terrain node in cache
-                for ci in range(nid):
-                    if self.cache.entries[ci].valid and (
-                        self.nodes[ci].op_kind == RECIPE_OP_SPLINE_CARVE
-                        or self.nodes[ci].op_kind == RECIPE_OP_TERRAIN
-                    ):
-                        terrain_src = ci
+            # Sample upstream carved/eroded/paged terrain elevation & slope globally when available!
+            var terrain_src = self._find_upstream_surface(nid, nd)
             if terrain_src >= 0 and self.cache.entries[terrain_src].terrain.nx >= 4:
                 ref tf = self.cache.entries[terrain_src].terrain
                 var settle_orig = Vec3(ox, tf.origin.y, oz)
                 art.mesh = build_wfc_settlement_mesh_on_terrain(wfc, wres, tf, settle_orig, cs, sh, max_slope)
                 art.exclusion_zones = wfc.to_exclusion_zones_on_terrain(wres, tf, settle_orig, cs, sh, max_slope)
             else:
-                art.mesh = build_wfc_settlement_mesh(wfc, wres, Vec3(ox, 0.0, oz), cs, sh)
-                art.exclusion_zones = wfc.to_exclusion_zones(wres, Vec3(ox, 0.0, oz), cs, sh)
+                var base_y = self._sample_surface_height(terrain_src, ox, oz, Float32(0.0))
+                art.mesh = build_wfc_settlement_mesh(wfc, wres, Vec3(ox, base_y, oz), cs, sh)
+                art.exclusion_zones = wfc.to_exclusion_zones(wres, Vec3(ox, base_y, oz), cs, sh)
             if art.mesh.vertex_count() > 0:
                 var sw = analyze_mesh_weathering(art.mesh, WeatheringConfig.default(0.0))
                 art.splat_u24 = sw.to_splat_weights_u24()
             art.wfc_result = wres^
 
         elif nd.op_kind == RECIPE_OP_BIOME_SCATTER:
-            # Find upstream surface mesh (prefer spline-carved terrain, fallback to raw terrain)
-            var surf_src = self._find_upstream_op(nd, RECIPE_OP_SPLINE_CARVE)
-            if surf_src < 0:
-                surf_src = self._find_upstream_op(nd, RECIPE_OP_TERRAIN)
+            # Find upstream global surface mesh (SPLINE_CARVE / PAGED_TERRAIN / TERRAIN / BRUSH_LEVEL)
+            var surf_src = self._find_upstream_surface(nid, nd)
             var bg = BiomeScatterGraph(nd.seed)
             var density_mul = max(Float32(0.1), nd.get_param("density_scale", 1.0))
             if len(self.biome_layers) == 0:
@@ -933,10 +975,18 @@ struct WorldRecipeGraph(Copyable, Movable):
             art.mesh = mesh^
 
         elif nd.op_kind == RECIPE_OP_LAYOUT_SOLVE:
+            var surf_src = self._find_upstream_surface(nid, nd)
             var ground_y = nd.get_param("ground_y", Float32(0.0))
             var max_it = max(1, Int(nd.get_param("max_iterations", Float32(24.0))))
-            art.layout_result = solve_layout(
-                nd.payload.layout_proxies,
+            var proxies = nd.payload.layout_proxies.copy()
+            if surf_src >= 0 and len(proxies) > 0:
+                var y_acc = Float32(0.0)
+                for pi in range(len(proxies)):
+                    var sy = self._sample_surface_height(surf_src, proxies[pi].position.x, proxies[pi].position.z, ground_y)
+                    y_acc += sy
+                ground_y = y_acc / Float32(len(proxies))
+            var lres = solve_layout(
+                proxies,
                 nd.payload.layout_constraints,
                 nd.payload.layout_arrangement,
                 nd.seed,
@@ -945,6 +995,13 @@ struct WorldRecipeGraph(Copyable, Movable):
                 ground_y,
                 True,
             )
+            if surf_src >= 0:
+                for pi in range(len(lres.transforms)):
+                    var p = lres.transforms[pi].position
+                    var sy = self._sample_surface_height(surf_src, p.x, p.z, p.y)
+                    var half_y = proxies[pi].local_half_extents.y * proxies[pi].scale.y if pi < len(proxies) else Float32(0.0)
+                    lres.transforms[pi].position = Vec3(p.x, sy + half_y, p.z)
+            art.layout_result = lres^
 
         elif nd.op_kind == RECIPE_OP_PAGED_TERRAIN:
             var tx = max(1, min(16, Int(nd.get_param("tiles_x", Float32(2.0)))))
@@ -962,18 +1019,15 @@ struct WorldRecipeGraph(Copyable, Movable):
             var streamer = PagedTerrainStreamer(Float32(320.0), Float32(256.0))
             _ = streamer.update(atlas, cam, Float32(3.0))
             art.mesh = streamer.build_combined_mesh()
-            var tf0 = atlas.extract_tile_terrain_field(0, 0)
-            art.heightfield = tf0.to_heightfield_collider()
-            art.terrain = tf0^
+            var tf_global = atlas.to_global_terrain_field(96)
+            art.heightfield = tf_global.to_heightfield_collider()
+            art.splat_u24 = tf_global.splat_u24.copy()
+            art.terrain = tf_global^
             art.terrain_streamer = streamer^
             art.paged_atlas = atlas^
 
         elif nd.op_kind == RECIPE_OP_ECOLOGY:
-            var surf_src = self._find_upstream_op(nd, RECIPE_OP_SPLINE_CARVE)
-            if surf_src < 0:
-                surf_src = self._find_upstream_op(nd, RECIPE_OP_PAGED_TERRAIN)
-            if surf_src < 0:
-                surf_src = self._find_upstream_op(nd, RECIPE_OP_TERRAIN)
+            var surf_src = self._find_upstream_surface(nid, nd)
             var gens = max(1, min(10, Int(nd.get_param("generations", Float32(4.0)))))
             var max_p = max(16, min(2048, Int(nd.get_param("max_plants", Float32(256.0)))))
             var mesh_dist = max(Float32(20.0), nd.get_param("lod_mesh_dist", Float32(80.0)))
@@ -1020,9 +1074,31 @@ struct WorldRecipeGraph(Copyable, Movable):
             var bd = max(Float32(12.0), nd.get_param("block_d", Float32(36.0)))
             var ox = nd.get_param("origin_x", Float32(0.0))
             var oz = nd.get_param("origin_z", Float32(0.0))
-            var blk = build_cga_urban_block(
-                Vec3(ox, Float32(0.0), oz), bw, bd, nd.payload.urban_include_interiors, nd.seed
-            )
+            var yaw = nd.get_param("block_yaw_rad", Float32(0.0))
+            var surf_src = self._find_upstream_surface(nid, nd)
+            var blk: UrbanBlockOutput
+            if surf_src >= 0 and self.cache.entries[surf_src].terrain.nx >= 2:
+                blk = build_cga_urban_block_on_terrain(
+                    self.cache.entries[surf_src].terrain,
+                    Vec3(ox, Float32(0.0), oz),
+                    bw,
+                    bd,
+                    nd.payload.urban_include_interiors,
+                    nd.seed,
+                    yaw,
+                    True,
+                )
+            else:
+                var base_y = self._sample_surface_height(surf_src, ox + bw * Float32(0.5), oz + bd * Float32(0.5), Float32(0.0))
+                blk = build_cga_urban_block(
+                    Vec3(ox, base_y, oz),
+                    bw,
+                    bd,
+                    nd.payload.urban_include_interiors,
+                    nd.seed,
+                    yaw,
+                    True,
+                )
             for bi in range(len(blk.buildings)):
                 art.exclusion_zones.append(blk.buildings[bi].exclusion_zone.copy())
             art.mesh = blk.combined_mesh.copy()

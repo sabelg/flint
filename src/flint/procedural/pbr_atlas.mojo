@@ -11,6 +11,8 @@ from std.collections import List
 from std.math import abs, cos, floor, isfinite, max, min, sin, sqrt
 from flint.assets.image import encode_png
 from flint.assets.json_write import json_quote
+from flint.core.ecs import run_parallel_ctx
+from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.platform.os import make_dirs, write_file_durable
 from flint.procedural.pbr_catalog import (
@@ -351,12 +353,281 @@ def get_pbr_atlas() -> List[PbrMaterialSpec]:
     return all_specs^
 
 
+struct _PbrAtlasCtx(Movable):
+    var spec_addr: Int
+    var out_albedo: Int
+    var out_albedo_heights: Int
+    var out_heights: Int
+    var out_roughs: Int
+    var out_metals: Int
+    var res: Int
+    var seed: UInt32
+
+    def __init__(out self):
+        self.spec_addr = 0
+        self.out_albedo = 0
+        self.out_albedo_heights = 0
+        self.out_heights = 0
+        self.out_roughs = 0
+        self.out_metals = 0
+        self.res = 0
+        self.seed = UInt32(101)
+
+
+def _pbr_atlas_row_worker(ctx_addr: Int, y: Int):
+    var ctx = Pointer[_PbrAtlasCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    ref sp = Pointer[PbrMaterialSpec, ImmutAnyOrigin](unsafe_from_address=ctx[].spec_addr)[]
+    var res = ctx[].res
+    var seed = ctx[].seed
+    var out_alb = UnsafePointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo)
+    var out_ah = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo_heights)
+    var out_h = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_heights)
+    var out_r = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_roughs)
+    var out_m = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_metals)
+    var inv_res = Float32(1.0) / Float32(res)
+    var v = (Float32(y) + Float32(0.5)) * inv_res
+
+    for x in range(res):
+        var u = (Float32(x) + Float32(0.5)) * inv_res
+        var idx = y * res + x
+        var h_val: Float32
+        var col: Vec3
+        var rough: Float32
+        var met = sp.base_metallic
+
+        # Seamless high-frequency micro-detail pass
+        var micro = periodic_fbm2d(u, v, 16, 16, 3, Float32(0.5), seed + UInt32(191))
+
+        if sp.generator_family == GEN_EXT_TREAD_PLATE:
+            if sp.id == "corrugated_steel":
+                var wave = sin(u * Float32(10.0) * _TAU) * Float32(0.5) + Float32(0.5)
+                var brush = periodic_fbm2d(u, v, 4, 24, 3, Float32(0.5), seed + UInt32(17))
+                h_val = _clamp01(Float32(0.18) + wave * Float32(0.68) + (brush - Float32(0.5)) * Float32(0.08))
+                col = (sp.color_a * wave + sp.color_b * (Float32(1.0) - wave)) * (Float32(0.92) + brush * Float32(0.16))
+                rough = _clamp01(sp.base_roughness + (Float32(1.0) - wave) * Float32(0.14) + (micro - Float32(0.5)) * Float32(0.10))
+            elif sp.id == "perforated_metal_mesh":
+                var gx = u * Float32(12.0)
+                var gy = v * Float32(12.0)
+                var fx = gx - floor(gx) - Float32(0.5)
+                var fy = gy - floor(gy) - Float32(0.5)
+                var d = sqrt(fx * fx + fy * fy)
+                var rim = _clamp01((d - Float32(0.24)) / Float32(0.08))
+                h_val = _clamp01(Float32(0.08) + rim * Float32(0.76) + (micro - Float32(0.5)) * Float32(0.06))
+                col = sp.mortar_color * (Float32(1.0) - rim) + (sp.color_a * (Float32(0.8) + micro * Float32(0.2))) * rim
+                rough = _clamp01(sp.base_roughness + (Float32(1.0) - rim) * Float32(0.45))
+                met = sp.base_metallic * rim
+            else:
+                # Diamond tread plate (alternating orthogonal lozenges)
+                var cells = 8
+                var gx = u * Float32(cells)
+                var gy = v * Float32(cells)
+                var cx = _wrap_mod(Int(floor(gx)), cells)
+                var cy = _wrap_mod(Int(floor(gy)), cells)
+                var fx = gx - floor(gx) - Float32(0.5)
+                var fy = gy - floor(gy) - Float32(0.5)
+                var orient = (cx + cy) % 2
+                var lx = fx if orient == 0 else fy
+                var ly = fy if orient == 0 else fx
+                var lozenge = _clamp01(Float32(1.0) - (abs(lx) * Float32(2.8) + abs(ly) * Float32(7.5)))
+                var tread = _clamp01(lozenge * Float32(2.4))
+                h_val = _clamp01(Float32(0.28) + tread * Float32(0.58) + (micro - Float32(0.5)) * Float32(0.08))
+                col = sp.color_b * (Float32(1.0) - tread) + sp.color_a * tread
+                col = col * (Float32(0.92) + micro * Float32(0.16))
+                rough = _clamp01(sp.base_roughness + (Float32(1.0) - tread) * Float32(0.18) + (micro - Float32(0.5)) * Float32(0.08))
+
+        elif sp.generator_family == GEN_EXT_HARDOPS_PANEL:
+            if sp.id == "carbon_fiber_twill":
+                var wv = 20
+                var tu = u * Float32(wv)
+                var tv = v * Float32(wv)
+                var diag = Int(floor(tu)) + Int(floor(tv))
+                var band = ((diag % 4) + 4) % 4
+                var is_warp = band < 2
+                var sheen = (sin(tu * _TAU) * Float32(0.5) + Float32(0.5)) if is_warp else (sin(tv * _TAU) * Float32(0.5) + Float32(0.5))
+                h_val = _clamp01(Float32(0.35) + sheen * Float32(0.45) + (micro - Float32(0.5)) * Float32(0.06))
+                var base_cf = sp.color_a if is_warp else sp.color_b
+                col = base_cf * (Float32(0.75) + sheen * Float32(0.38))
+                rough = _clamp01(sp.base_roughness + (Float32(1.0) - sheen) * Float32(0.14))
+            elif sp.id == "brushed_titanium" or sp.id == "anodized_aluminum":
+                var streak = periodic_fbm2d(u, v, 2, 32, 3, Float32(0.55), seed + UInt32(23))
+                h_val = _clamp01(Float32(0.46) + (streak - Float32(0.5)) * Float32(0.24) + (micro - Float32(0.5)) * Float32(0.08))
+                col = sp.color_a * streak + sp.color_b * (Float32(1.0) - streak)
+                rough = _clamp01(sp.base_roughness + (streak - Float32(0.5)) * Float32(0.12))
+            elif sp.id == "circuit_board_pcb":
+                var gx = u * Float32(8.0)
+                var gy = v * Float32(8.0)
+                var fx = gx - floor(gx)
+                var fy = gy - floor(gy)
+                var trace_x = _clamp01(Float32(1.0) - abs(fx - Float32(0.5)) * Float32(18.0))
+                var trace_y = _clamp01(Float32(1.0) - abs(fy - Float32(0.5)) * Float32(18.0))
+                var pad_d = sqrt((fx - Float32(0.2)) * (fx - Float32(0.2)) + (fy - Float32(0.2)) * (fy - Float32(0.2)))
+                var pad = _clamp01((Float32(0.11) - pad_d) * Float32(20.0))
+                var trace = max(trace_x, trace_y)
+                h_val = _clamp01(Float32(0.28) + trace * Float32(0.25) + pad * Float32(0.36) + (micro - Float32(0.5)) * Float32(0.05))
+                var board = sp.color_a * (Float32(1.0) - trace * Float32(0.6)) + sp.color_b * (trace * Float32(0.6))
+                col = board * (Float32(1.0) - pad) + sp.mortar_color * pad
+                rough = _clamp01(sp.base_roughness - pad * Float32(0.16) + (micro - Float32(0.5)) * Float32(0.08))
+                met = _clamp01(sp.base_metallic + pad * Float32(0.75))
+            else:
+                # Machined hardops panel or patinated bronze with recessed seams & rivets
+                var px = u * Float32(2.0)
+                var py = v * Float32(2.0)
+                var fx = px - floor(px)
+                var fy = py - floor(py)
+                var edge_d = min(min(fx, Float32(1.0) - fx), min(fy, Float32(1.0) - fy))
+                var seam = _clamp01((edge_d - Float32(0.015)) / Float32(0.025))
+                var pat = periodic_fbm2d(u, v, 6, 6, 4, Float32(0.55), seed + UInt32(51))
+                var pat_mask = _clamp01((Float32(1.0) - seam) * Float32(0.75) + max(Float32(0.0), pat - Float32(0.55)) * Float32(1.4))
+                h_val = _clamp01(Float32(0.16) + seam * Float32(0.62) + (pat - Float32(0.5)) * Float32(0.14) + (micro - Float32(0.5)) * Float32(0.06))
+                var base_p = sp.color_a * (Float32(0.6) + pat * Float32(0.4)) + sp.color_b * (Float32(0.4) - pat * Float32(0.4))
+                var pm_k = Float32(0.75) if sp.id == "patinated_verdigris_bronze" else Float32(0.45)
+                col = base_p * (Float32(1.0) - pat_mask * pm_k) + sp.mortar_color * (pat_mask * pm_k)
+                rough = _clamp01(sp.base_roughness + pat_mask * Float32(0.32) + (micro - Float32(0.5)) * Float32(0.08))
+                met = _clamp01(sp.base_metallic * (Float32(1.0) - pat_mask * Float32(0.65)))
+
+        elif sp.generator_family == GEN_EXT_GATED_MARBLE:
+            if sp.id == "terrazzo_speckled":
+                var chips = periodic_worley2d(u, v, 14, 14, Float32(0.88), seed + UInt32(19))
+                var chip_mask = _clamp01((Float32(0.30) - chips[0]) * Float32(9.0))
+                var chip_col = sp.color_b if chips[2] < Float32(0.55) else sp.mortar_color
+                h_val = _clamp01(Float32(0.52) + chip_mask * Float32(0.14) + (micro - Float32(0.5)) * Float32(0.08))
+                col = (sp.color_a * (Float32(1.0) - chip_mask) + chip_col * chip_mask) * (Float32(0.94) + micro * Float32(0.12))
+                rough = _clamp01(sp.base_roughness + (Float32(1.0) - chip_mask) * Float32(0.08) + (micro - Float32(0.5)) * Float32(0.06))
+            elif sp.id == "concrete_board_formed":
+                var boards = 6
+                var bf = v * Float32(boards)
+                var bfrac = bf - floor(bf)
+                var bseam = _clamp01(min(bfrac, Float32(1.0) - bfrac) / Float32(0.04))
+                var grain = periodic_fbm2d(u, v, 3, 18, 4, Float32(0.55), seed + UInt32(67))
+                var pores = periodic_worley2d(u, v, 16, 16, Float32(0.8), seed + UInt32(91))
+                var pit = _clamp01((Float32(0.16) - pores[0]) * Float32(8.0))
+                h_val = _clamp01(Float32(0.24) + bseam * (Float32(0.48) + grain * Float32(0.18)) - pit * Float32(0.22))
+                col = (sp.color_a * grain + sp.color_b * (Float32(1.0) - grain)) * (Float32(0.88) + bseam * Float32(0.14))
+                col = col * (Float32(1.0) - pit * Float32(0.32))
+                rough = _clamp01(sp.base_roughness + pit * Float32(0.14) + (micro - Float32(0.5)) * Float32(0.10))
+            else:
+                # Gated multi-scale marble / travertine / granite / basalt vein network
+                var warp = periodic_fbm2d(u, v, 3, 3, 4, Float32(0.52), seed + UInt32(11))
+                var gate = periodic_fbm2d(u, v, 2, 2, 3, Float32(0.55), seed + UInt32(41))
+                var vein_primary = periodic_ridged2d(u + warp * Float32(0.22), v + warp * Float32(0.18), 3, 3, 4, seed + UInt32(29))
+                var vein_fine = periodic_ridged2d(u + warp * Float32(0.14), v - warp * Float32(0.14), 8, 8, 3, seed + UInt32(83))
+                var vein = _clamp01(((vein_primary - Float32(0.66)) * Float32(4.2) + (vein_fine - Float32(0.74)) * Float32(2.6)) * _clamp01((gate - Float32(0.25)) * Float32(2.0)))
+                h_val = _clamp01(Float32(0.56) - vein * Float32(0.22) + (warp - Float32(0.5)) * Float32(0.16) + (micro - Float32(0.5)) * Float32(0.08))
+                var rock = sp.color_a * (Float32(0.55) + warp * Float32(0.45)) + sp.color_b * (Float32(0.45) - warp * Float32(0.45))
+                col = (rock * (Float32(1.0) - vein) + sp.mortar_color * vein) * (Float32(0.93) + micro * Float32(0.14))
+                rough = _clamp01(sp.base_roughness + vein * Float32(0.14) + (micro - Float32(0.5)) * Float32(0.08))
+
+        elif sp.generator_family == GEN_EXT_GEOMETRIC_TILE:
+            if sp.id == "herringbone_parquet" or sp.id == "chevron_oak_floor":
+                var cells = 8
+                var gx = u * Float32(cells) + Float32(0.5)
+                var gy = v * Float32(cells) + Float32(0.5)
+                var ix = _wrap_mod(Int(floor(gx)), cells)
+                var iy = _wrap_mod(Int(floor(gy)), cells)
+                var fx = gx - floor(gx)
+                var fy = gy - floor(gy)
+                var is_h = ((ix + iy) % 2) == 0
+                var edge_d = min(min(fx, Float32(1.0) - fx), min(fy, Float32(1.0) - fy))
+                var gap = _clamp01(edge_d / Float32(0.055))
+                var p_hash = _hash2_f01(ix, iy, seed)
+                var wood_g = periodic_fbm2d(u, v, 16 if is_h else 4, 4 if is_h else 16, 3, Float32(0.5), seed + UInt32(31))
+                h_val = _clamp01(Float32(0.18) + gap * (Float32(0.58) + wood_g * Float32(0.18)))
+                var plank_c = (sp.color_a * p_hash + sp.color_b * (Float32(1.0) - p_hash)) * (Float32(0.84) + wood_g * Float32(0.30))
+                col = sp.mortar_color * (Float32(1.0) - gap) + plank_c * gap
+                rough = _clamp01(sp.base_roughness + (Float32(1.0) - gap) * Float32(0.25) + (wood_g - Float32(0.5)) * Float32(0.10))
+            else:
+                # Subway ceramic, hex mosaic, or checker vinyl tile (half-cell phase keeps borders inside tiles)
+                var cols = 4 if sp.id != "hex_mosaic_tile" else 8
+                var rows = 8 if sp.id == "subway_ceramic_tile" else cols
+                var rf = v * Float32(rows) + Float32(0.5)
+                var row_i = _wrap_mod(Int(floor(rf)), rows)
+                var row_f = rf - floor(rf)
+                var stag = Float32(0.5) if (sp.id != "checker_vinyl_tile" and row_i % 2 == 1) else Float32(0.0)
+                var cf = u * Float32(cols) + stag + Float32(0.5)
+                var col_i = _wrap_mod(Int(floor(cf)), cols)
+                var col_f = cf - floor(cf)
+                var grout_w = Float32(0.055) if sp.id != "checker_vinyl_tile" else Float32(0.025)
+                var ed = min(min(col_f, Float32(1.0) - col_f), min(row_f, Float32(1.0) - row_f))
+                var tile = _clamp01(ed / grout_w)
+                var alt = ((col_i + row_i) % 2) == 0
+                var tc = sp.color_a if (alt or sp.id == "subway_ceramic_tile") else sp.color_b
+                h_val = _clamp01(Float32(0.16) + tile * Float32(0.68) + (micro - Float32(0.5)) * Float32(0.05))
+                col = sp.mortar_color * (Float32(1.0) - tile) + (tc * (Float32(0.95) + micro * Float32(0.10))) * tile
+                rough = _clamp01(sp.base_roughness + (Float32(1.0) - tile) * Float32(0.55) + (micro - Float32(0.5)) * Float32(0.05))
+
+        elif sp.generator_family == GEN_EXT_ORGANIC_GROUND:
+            if sp.id == "dry_cracked_mud":
+                var wv = periodic_worley2d(u, v, 7, 7, Float32(0.88), seed + UInt32(13))
+                var crack = _clamp01((wv[1] - Float32(0.03)) / Float32(0.09))
+                var dust = periodic_fbm2d(u, v, 8, 8, 4, Float32(0.52), seed + UInt32(59))
+                h_val = _clamp01(Float32(0.08) + crack * (Float32(0.66) + dust * Float32(0.18)))
+                var plate = sp.color_a * dust + sp.color_b * (Float32(1.0) - dust)
+                col = sp.mortar_color * (Float32(1.0) - crack) + plate * crack
+                rough = _clamp01(sp.base_roughness + (Float32(1.0) - crack) * Float32(0.08))
+            elif sp.id == "beach_sand_rippled" or sp.id == "snow_windpacked":
+                var warp = periodic_fbm2d(u, v, 3, 3, 3, Float32(0.5), seed + UInt32(27))
+                var rip = sin((v * Float32(9.0) + warp * Float32(1.4)) * _TAU) * Float32(0.5) + Float32(0.5)
+                h_val = _clamp01(Float32(0.24) + rip * Float32(0.52) + (micro - Float32(0.5)) * Float32(0.14))
+                col = (sp.color_a * rip + sp.color_b * (Float32(1.0) - rip)) * (Float32(0.94) + micro * Float32(0.12))
+                rough = _clamp01(sp.base_roughness + (Float32(1.0) - rip) * Float32(0.12) + (micro - Float32(0.5)) * Float32(0.10))
+            else:
+                # Mossy forest litter / pine needle floor / volcanic scoria
+                var macro = periodic_fbm2d(u, v, 4, 4, 4, Float32(0.55), seed + UInt32(5))
+                var scatter = periodic_worley2d(u, v, 14, 14, Float32(0.92), seed + UInt32(47))
+                var tuft = _clamp01((Float32(0.36) - scatter[0]) * Float32(4.0))
+                h_val = _clamp01(macro * Float32(0.52) + tuft * Float32(0.34) + micro * Float32(0.14))
+                var base_g = sp.color_a * macro + sp.color_b * (Float32(1.0) - macro)
+                col = (base_g * (Float32(1.0) - tuft * Float32(0.55)) + sp.mortar_color * (tuft * Float32(0.55))) * (Float32(0.88) + micro * Float32(0.24))
+                rough = _clamp01(sp.base_roughness + (micro - Float32(0.5)) * Float32(0.12))
+
+        else:
+            # GEN_EXT_TECH_SYNTH: asphalt, rubber gym mat, stitched leather, velvet, frosted glass
+            if sp.id == "leather_stitched":
+                var grain = periodic_worley2d(u, v, 18, 18, Float32(0.85), seed + UInt32(31))
+                var cell = _clamp01(grain[1] * Float32(3.5))
+                var stitch_band = _clamp01(Float32(1.0) - abs(v - Float32(0.5)) * Float32(40.0))
+                var dash = Float32(1.0) if (sin(u * Float32(28.0) * _TAU) > Float32(0.15)) else Float32(0.0)
+                var stitch = stitch_band * dash
+                h_val = _clamp01(Float32(0.32) + cell * Float32(0.40) + stitch * Float32(0.24))
+                var lcol = (sp.color_a * cell + sp.color_b * (Float32(1.0) - cell)) * (Float32(0.92) + micro * Float32(0.16))
+                col = lcol * (Float32(1.0) - stitch) + sp.mortar_color * stitch
+                rough = _clamp01(sp.base_roughness + (Float32(1.0) - cell) * Float32(0.18) + stitch * Float32(0.30))
+            elif sp.id == "asphalt_road_worn":
+                var agg = periodic_worley2d(u, v, 20, 20, Float32(0.9), seed + UInt32(61))
+                var wear = periodic_fbm2d(u, v, 3, 3, 4, Float32(0.55), seed + UInt32(79))
+                var spec = _clamp01((Float32(0.22) - agg[0]) * Float32(7.0))
+                h_val = _clamp01(Float32(0.32) + wear * Float32(0.34) + spec * Float32(0.24) + (micro - Float32(0.5)) * Float32(0.10))
+                var tar = sp.color_a * wear + sp.color_b * (Float32(1.0) - wear)
+                col = tar * (Float32(1.0) - spec * Float32(0.45)) + sp.mortar_color * (spec * Float32(0.45))
+                rough = _clamp01(sp.base_roughness - wear * Float32(0.14) + (micro - Float32(0.5)) * Float32(0.12))
+            else:
+                # Rubber gym mat, velvet upholstery, frosted etched glass
+                var macro = periodic_fbm2d(u, v, 6, 6, 4, Float32(0.52), seed + UInt32(13))
+                var fleck = periodic_worley2d(u, v, 18, 18, Float32(0.9), seed + UInt32(89))
+                var dot_m = _clamp01((Float32(0.18) - fleck[0]) * Float32(8.0)) if sp.id == "rubber_gym_mat" else Float32(0.0)
+                h_val = _clamp01(Float32(0.42) + (macro - Float32(0.5)) * Float32(0.24) + (micro - Float32(0.5)) * Float32(0.16))
+                var base_s = sp.color_a * macro + sp.color_b * (Float32(1.0) - macro)
+                col = (base_s * (Float32(1.0) - dot_m * Float32(0.6)) + sp.mortar_color * (dot_m * Float32(0.6))) * (Float32(0.94) + micro * Float32(0.12))
+                rough = _clamp01(sp.base_roughness + (micro - Float32(0.5)) * Float32(0.10))
+
+        out_h[idx] = h_val
+        out_r[idx] = rough
+        out_m[idx] = met
+        out_alb[idx] = _pack_argb(
+            255,
+            Int(_clamp01(col.x) * Float32(255.0) + Float32(0.5)),
+            Int(_clamp01(col.y) * Float32(255.0) + Float32(0.5)),
+            Int(_clamp01(col.z) * Float32(255.0) + Float32(0.5)),
+        )
+        out_ah[idx] = h_val
+
+
 def synthesize_atlas_material(
     material_id: String,
     resolution: Int = 128,
     seed: UInt32 = 101,
 ) -> PeriodicPbrSet:
-    """Synthesizes any of the 50 Agent PBR Atlas materials with zero wrap seams."""
+    """Synthesizes any of the 50 Agent PBR Atlas materials with zero wrap seams (row-parallelized via `JobPool`)."""
     var base_cat = get_pbr_catalog()
     for i in range(len(base_cat)):
         if base_cat[i].id == material_id:
@@ -371,261 +642,41 @@ def synthesize_atlas_material(
     if spec_idx < 0:
         return synthesize_catalog_material(material_id, resolution, seed)
 
-    ref sp = ext[spec_idx]
+    var sp_copy = ext[spec_idx].copy()
     var res = max(16, min(1024, resolution))
     var n = res * res
     var albedo = TexCanvas(res, res, 0xFF808080)
     albedo.map_kind = TEX_KIND_ALBEDO
     var heights = List[Float32](length=n, fill=Float32(0.5))
-    var roughs = List[Float32](length=n, fill=sp.base_roughness)
-    var metals = List[Float32](length=n, fill=sp.base_metallic)
-    var inv_res = Float32(1.0) / Float32(res)
+    var roughs = List[Float32](length=n, fill=sp_copy.base_roughness)
+    var metals = List[Float32](length=n, fill=sp_copy.base_metallic)
 
-    for y in range(res):
-        var v = (Float32(y) + Float32(0.5)) * inv_res
-        for x in range(res):
-            var u = (Float32(x) + Float32(0.5)) * inv_res
-            var idx = y * res + x
-            var h_val: Float32
-            var col: Vec3
-            var rough: Float32
-            var met = sp.base_metallic
+    var ctx = _PbrAtlasCtx()
+    ctx.spec_addr = Int(Pointer(to=sp_copy))
+    ctx.out_albedo = Int(albedo.pixels.unsafe_ptr())
+    ctx.out_albedo_heights = Int(albedo.heights.unsafe_ptr())
+    ctx.out_heights = Int(heights.unsafe_ptr())
+    ctx.out_roughs = Int(roughs.unsafe_ptr())
+    ctx.out_metals = Int(metals.unsafe_ptr())
+    ctx.res = res
+    ctx.seed = seed
 
-            # Seamless high-frequency micro-detail pass
-            var micro = periodic_fbm2d(u, v, 16, 16, 3, Float32(0.5), seed + UInt32(191))
+    var pool = JobPool()
+    run_parallel_ctx(pool, res, ctx, _pbr_atlas_row_worker)
 
-            if sp.generator_family == GEN_EXT_TREAD_PLATE:
-                if sp.id == "corrugated_steel":
-                    var wave = sin(u * Float32(10.0) * _TAU) * Float32(0.5) + Float32(0.5)
-                    var brush = periodic_fbm2d(u, v, 4, 24, 3, Float32(0.5), seed + UInt32(17))
-                    h_val = _clamp01(Float32(0.18) + wave * Float32(0.68) + (brush - Float32(0.5)) * Float32(0.08))
-                    col = (sp.color_a * wave + sp.color_b * (Float32(1.0) - wave)) * (Float32(0.92) + brush * Float32(0.16))
-                    rough = _clamp01(sp.base_roughness + (Float32(1.0) - wave) * Float32(0.14) + (micro - Float32(0.5)) * Float32(0.10))
-                elif sp.id == "perforated_metal_mesh":
-                    var gx = u * Float32(12.0)
-                    var gy = v * Float32(12.0)
-                    var fx = gx - floor(gx) - Float32(0.5)
-                    var fy = gy - floor(gy) - Float32(0.5)
-                    var d = sqrt(fx * fx + fy * fy)
-                    var rim = _clamp01((d - Float32(0.24)) / Float32(0.08))
-                    h_val = _clamp01(Float32(0.08) + rim * Float32(0.76) + (micro - Float32(0.5)) * Float32(0.06))
-                    col = sp.mortar_color * (Float32(1.0) - rim) + (sp.color_a * (Float32(0.8) + micro * Float32(0.2))) * rim
-                    rough = _clamp01(sp.base_roughness + (Float32(1.0) - rim) * Float32(0.45))
-                    met = sp.base_metallic * rim
-                else:
-                    # Diamond tread plate (alternating orthogonal lozenges)
-                    var cells = 8
-                    var gx = u * Float32(cells)
-                    var gy = v * Float32(cells)
-                    var cx = _wrap_mod(Int(floor(gx)), cells)
-                    var cy = _wrap_mod(Int(floor(gy)), cells)
-                    var fx = gx - floor(gx) - Float32(0.5)
-                    var fy = gy - floor(gy) - Float32(0.5)
-                    var orient = (cx + cy) % 2
-                    var lx = fx if orient == 0 else fy
-                    var ly = fy if orient == 0 else fx
-                    var lozenge = _clamp01(Float32(1.0) - (abs(lx) * Float32(2.8) + abs(ly) * Float32(7.5)))
-                    var tread = _clamp01(lozenge * Float32(2.4))
-                    h_val = _clamp01(Float32(0.28) + tread * Float32(0.58) + (micro - Float32(0.5)) * Float32(0.08))
-                    col = sp.color_b * (Float32(1.0) - tread) + sp.color_a * tread
-                    col = col * (Float32(0.92) + micro * Float32(0.16))
-                    rough = _clamp01(sp.base_roughness + (Float32(1.0) - tread) * Float32(0.18) + (micro - Float32(0.5)) * Float32(0.08))
-
-            elif sp.generator_family == GEN_EXT_HARDOPS_PANEL:
-                if sp.id == "carbon_fiber_twill":
-                    var wv = 20
-                    var tu = u * Float32(wv)
-                    var tv = v * Float32(wv)
-                    var diag = Int(floor(tu)) + Int(floor(tv))
-                    var band = ((diag % 4) + 4) % 4
-                    var is_warp = band < 2
-                    var sheen = (sin(tu * _TAU) * Float32(0.5) + Float32(0.5)) if is_warp else (sin(tv * _TAU) * Float32(0.5) + Float32(0.5))
-                    h_val = _clamp01(Float32(0.35) + sheen * Float32(0.45) + (micro - Float32(0.5)) * Float32(0.06))
-                    var base_cf = sp.color_a if is_warp else sp.color_b
-                    col = base_cf * (Float32(0.75) + sheen * Float32(0.38))
-                    rough = _clamp01(sp.base_roughness + (Float32(1.0) - sheen) * Float32(0.14))
-                elif sp.id == "brushed_titanium" or sp.id == "anodized_aluminum":
-                    var streak = periodic_fbm2d(u, v, 2, 32, 3, Float32(0.55), seed + UInt32(23))
-                    h_val = _clamp01(Float32(0.46) + (streak - Float32(0.5)) * Float32(0.24) + (micro - Float32(0.5)) * Float32(0.08))
-                    col = sp.color_a * streak + sp.color_b * (Float32(1.0) - streak)
-                    rough = _clamp01(sp.base_roughness + (streak - Float32(0.5)) * Float32(0.12))
-                elif sp.id == "circuit_board_pcb":
-                    var gx = u * Float32(8.0)
-                    var gy = v * Float32(8.0)
-                    var fx = gx - floor(gx)
-                    var fy = gy - floor(gy)
-                    var trace_x = _clamp01(Float32(1.0) - abs(fx - Float32(0.5)) * Float32(18.0))
-                    var trace_y = _clamp01(Float32(1.0) - abs(fy - Float32(0.5)) * Float32(18.0))
-                    var pad_d = sqrt((fx - Float32(0.2)) * (fx - Float32(0.2)) + (fy - Float32(0.2)) * (fy - Float32(0.2)))
-                    var pad = _clamp01((Float32(0.11) - pad_d) * Float32(20.0))
-                    var trace = max(trace_x, trace_y)
-                    h_val = _clamp01(Float32(0.28) + trace * Float32(0.25) + pad * Float32(0.36) + (micro - Float32(0.5)) * Float32(0.05))
-                    var board = sp.color_a * (Float32(1.0) - trace * Float32(0.6)) + sp.color_b * (trace * Float32(0.6))
-                    col = board * (Float32(1.0) - pad) + sp.mortar_color * pad
-                    rough = _clamp01(sp.base_roughness - pad * Float32(0.16) + (micro - Float32(0.5)) * Float32(0.08))
-                    met = _clamp01(sp.base_metallic + pad * Float32(0.75))
-                else:
-                    # Machined hardops panel or patinated bronze with recessed seams & rivets
-                    var px = u * Float32(2.0)
-                    var py = v * Float32(2.0)
-                    var fx = px - floor(px)
-                    var fy = py - floor(py)
-                    var edge_d = min(min(fx, Float32(1.0) - fx), min(fy, Float32(1.0) - fy))
-                    var seam = _clamp01((edge_d - Float32(0.015)) / Float32(0.025))
-                    var pat = periodic_fbm2d(u, v, 6, 6, 4, Float32(0.55), seed + UInt32(51))
-                    var pat_mask = _clamp01((Float32(1.0) - seam) * Float32(0.75) + max(Float32(0.0), pat - Float32(0.55)) * Float32(1.4))
-                    h_val = _clamp01(Float32(0.16) + seam * Float32(0.62) + (pat - Float32(0.5)) * Float32(0.14) + (micro - Float32(0.5)) * Float32(0.06))
-                    var base_p = sp.color_a * (Float32(0.6) + pat * Float32(0.4)) + sp.color_b * (Float32(0.4) - pat * Float32(0.4))
-                    var pm_k = Float32(0.75) if sp.id == "patinated_verdigris_bronze" else Float32(0.45)
-                    col = base_p * (Float32(1.0) - pat_mask * pm_k) + sp.mortar_color * (pat_mask * pm_k)
-                    rough = _clamp01(sp.base_roughness + pat_mask * Float32(0.32) + (micro - Float32(0.5)) * Float32(0.08))
-                    met = _clamp01(sp.base_metallic * (Float32(1.0) - pat_mask * Float32(0.65)))
-
-            elif sp.generator_family == GEN_EXT_GATED_MARBLE:
-                if sp.id == "terrazzo_speckled":
-                    var chips = periodic_worley2d(u, v, 14, 14, Float32(0.88), seed + UInt32(19))
-                    var chip_mask = _clamp01((Float32(0.30) - chips[0]) * Float32(9.0))
-                    var chip_col = sp.color_b if chips[2] < Float32(0.55) else sp.mortar_color
-                    h_val = _clamp01(Float32(0.52) + chip_mask * Float32(0.14) + (micro - Float32(0.5)) * Float32(0.08))
-                    col = (sp.color_a * (Float32(1.0) - chip_mask) + chip_col * chip_mask) * (Float32(0.94) + micro * Float32(0.12))
-                    rough = _clamp01(sp.base_roughness + (Float32(1.0) - chip_mask) * Float32(0.08) + (micro - Float32(0.5)) * Float32(0.06))
-                elif sp.id == "concrete_board_formed":
-                    var boards = 6
-                    var bf = v * Float32(boards)
-                    var bfrac = bf - floor(bf)
-                    var bseam = _clamp01(min(bfrac, Float32(1.0) - bfrac) / Float32(0.04))
-                    var grain = periodic_fbm2d(u, v, 3, 18, 4, Float32(0.55), seed + UInt32(67))
-                    var pores = periodic_worley2d(u, v, 16, 16, Float32(0.8), seed + UInt32(91))
-                    var pit = _clamp01((Float32(0.16) - pores[0]) * Float32(8.0))
-                    h_val = _clamp01(Float32(0.24) + bseam * (Float32(0.48) + grain * Float32(0.18)) - pit * Float32(0.22))
-                    col = (sp.color_a * grain + sp.color_b * (Float32(1.0) - grain)) * (Float32(0.88) + bseam * Float32(0.14))
-                    col = col * (Float32(1.0) - pit * Float32(0.32))
-                    rough = _clamp01(sp.base_roughness + pit * Float32(0.14) + (micro - Float32(0.5)) * Float32(0.10))
-                else:
-                    # Gated multi-scale marble / travertine / granite / basalt vein network
-                    var warp = periodic_fbm2d(u, v, 3, 3, 4, Float32(0.52), seed + UInt32(11))
-                    var gate = periodic_fbm2d(u, v, 2, 2, 3, Float32(0.55), seed + UInt32(41))
-                    var vein_primary = periodic_ridged2d(u + warp * Float32(0.22), v + warp * Float32(0.18), 3, 3, 4, seed + UInt32(29))
-                    var vein_fine = periodic_ridged2d(u + warp * Float32(0.14), v - warp * Float32(0.14), 8, 8, 3, seed + UInt32(83))
-                    var vein = _clamp01(((vein_primary - Float32(0.66)) * Float32(4.2) + (vein_fine - Float32(0.74)) * Float32(2.6)) * _clamp01((gate - Float32(0.25)) * Float32(2.0)))
-                    h_val = _clamp01(Float32(0.56) - vein * Float32(0.22) + (warp - Float32(0.5)) * Float32(0.16) + (micro - Float32(0.5)) * Float32(0.08))
-                    var rock = sp.color_a * (Float32(0.55) + warp * Float32(0.45)) + sp.color_b * (Float32(0.45) - warp * Float32(0.45))
-                    col = (rock * (Float32(1.0) - vein) + sp.mortar_color * vein) * (Float32(0.93) + micro * Float32(0.14))
-                    rough = _clamp01(sp.base_roughness + vein * Float32(0.14) + (micro - Float32(0.5)) * Float32(0.08))
-
-            elif sp.generator_family == GEN_EXT_GEOMETRIC_TILE:
-                if sp.id == "herringbone_parquet" or sp.id == "chevron_oak_floor":
-                    var cells = 8
-                    var gx = u * Float32(cells) + Float32(0.5)
-                    var gy = v * Float32(cells) + Float32(0.5)
-                    var ix = _wrap_mod(Int(floor(gx)), cells)
-                    var iy = _wrap_mod(Int(floor(gy)), cells)
-                    var fx = gx - floor(gx)
-                    var fy = gy - floor(gy)
-                    var is_h = ((ix + iy) % 2) == 0
-                    var edge_d = min(min(fx, Float32(1.0) - fx), min(fy, Float32(1.0) - fy))
-                    var gap = _clamp01(edge_d / Float32(0.055))
-                    var p_hash = _hash2_f01(ix, iy, seed)
-                    var wood_g = periodic_fbm2d(u, v, 16 if is_h else 4, 4 if is_h else 16, 3, Float32(0.5), seed + UInt32(31))
-                    h_val = _clamp01(Float32(0.18) + gap * (Float32(0.58) + wood_g * Float32(0.18)))
-                    var plank_c = (sp.color_a * p_hash + sp.color_b * (Float32(1.0) - p_hash)) * (Float32(0.84) + wood_g * Float32(0.30))
-                    col = sp.mortar_color * (Float32(1.0) - gap) + plank_c * gap
-                    rough = _clamp01(sp.base_roughness + (Float32(1.0) - gap) * Float32(0.25) + (wood_g - Float32(0.5)) * Float32(0.10))
-                else:
-                    # Subway ceramic, hex mosaic, or checker vinyl tile (half-cell phase keeps borders inside tiles)
-                    var cols = 4 if sp.id != "hex_mosaic_tile" else 8
-                    var rows = 8 if sp.id == "subway_ceramic_tile" else cols
-                    var rf = v * Float32(rows) + Float32(0.5)
-                    var row_i = _wrap_mod(Int(floor(rf)), rows)
-                    var row_f = rf - floor(rf)
-                    var stag = Float32(0.5) if (sp.id != "checker_vinyl_tile" and row_i % 2 == 1) else Float32(0.0)
-                    var cf = u * Float32(cols) + stag + Float32(0.5)
-                    var col_i = _wrap_mod(Int(floor(cf)), cols)
-                    var col_f = cf - floor(cf)
-                    var grout_w = Float32(0.055) if sp.id != "checker_vinyl_tile" else Float32(0.025)
-                    var ed = min(min(col_f, Float32(1.0) - col_f), min(row_f, Float32(1.0) - row_f))
-                    var tile = _clamp01(ed / grout_w)
-                    var alt = ((col_i + row_i) % 2) == 0
-                    var tc = sp.color_a if (alt or sp.id == "subway_ceramic_tile") else sp.color_b
-                    h_val = _clamp01(Float32(0.16) + tile * Float32(0.68) + (micro - Float32(0.5)) * Float32(0.05))
-                    col = sp.mortar_color * (Float32(1.0) - tile) + (tc * (Float32(0.95) + micro * Float32(0.10))) * tile
-                    rough = _clamp01(sp.base_roughness + (Float32(1.0) - tile) * Float32(0.55) + (micro - Float32(0.5)) * Float32(0.05))
-
-            elif sp.generator_family == GEN_EXT_ORGANIC_GROUND:
-                if sp.id == "dry_cracked_mud":
-                    var wv = periodic_worley2d(u, v, 7, 7, Float32(0.88), seed + UInt32(13))
-                    var crack = _clamp01((wv[1] - Float32(0.03)) / Float32(0.09))
-                    var dust = periodic_fbm2d(u, v, 8, 8, 4, Float32(0.52), seed + UInt32(59))
-                    h_val = _clamp01(Float32(0.08) + crack * (Float32(0.66) + dust * Float32(0.18)))
-                    var plate = sp.color_a * dust + sp.color_b * (Float32(1.0) - dust)
-                    col = sp.mortar_color * (Float32(1.0) - crack) + plate * crack
-                    rough = _clamp01(sp.base_roughness + (Float32(1.0) - crack) * Float32(0.08))
-                elif sp.id == "beach_sand_rippled" or sp.id == "snow_windpacked":
-                    var warp = periodic_fbm2d(u, v, 3, 3, 3, Float32(0.5), seed + UInt32(27))
-                    var rip = sin((v * Float32(9.0) + warp * Float32(1.4)) * _TAU) * Float32(0.5) + Float32(0.5)
-                    h_val = _clamp01(Float32(0.24) + rip * Float32(0.52) + (micro - Float32(0.5)) * Float32(0.14))
-                    col = (sp.color_a * rip + sp.color_b * (Float32(1.0) - rip)) * (Float32(0.94) + micro * Float32(0.12))
-                    rough = _clamp01(sp.base_roughness + (Float32(1.0) - rip) * Float32(0.12) + (micro - Float32(0.5)) * Float32(0.10))
-                else:
-                    # Mossy forest litter / pine needle floor / volcanic scoria
-                    var macro = periodic_fbm2d(u, v, 4, 4, 4, Float32(0.55), seed + UInt32(5))
-                    var scatter = periodic_worley2d(u, v, 14, 14, Float32(0.92), seed + UInt32(47))
-                    var tuft = _clamp01((Float32(0.36) - scatter[0]) * Float32(4.0))
-                    h_val = _clamp01(macro * Float32(0.52) + tuft * Float32(0.34) + micro * Float32(0.14))
-                    var base_g = sp.color_a * macro + sp.color_b * (Float32(1.0) - macro)
-                    col = (base_g * (Float32(1.0) - tuft * Float32(0.55)) + sp.mortar_color * (tuft * Float32(0.55))) * (Float32(0.88) + micro * Float32(0.24))
-                    rough = _clamp01(sp.base_roughness + (micro - Float32(0.5)) * Float32(0.12))
-
-            else:
-                # GEN_EXT_TECH_SYNTH: asphalt, rubber gym mat, stitched leather, velvet, frosted glass
-                if sp.id == "leather_stitched":
-                    var grain = periodic_worley2d(u, v, 18, 18, Float32(0.85), seed + UInt32(31))
-                    var cell = _clamp01(grain[1] * Float32(3.5))
-                    var stitch_band = _clamp01(Float32(1.0) - abs(v - Float32(0.5)) * Float32(40.0))
-                    var dash = Float32(1.0) if (sin(u * Float32(28.0) * _TAU) > Float32(0.15)) else Float32(0.0)
-                    var stitch = stitch_band * dash
-                    h_val = _clamp01(Float32(0.32) + cell * Float32(0.40) + stitch * Float32(0.24))
-                    var lcol = (sp.color_a * cell + sp.color_b * (Float32(1.0) - cell)) * (Float32(0.92) + micro * Float32(0.16))
-                    col = lcol * (Float32(1.0) - stitch) + sp.mortar_color * stitch
-                    rough = _clamp01(sp.base_roughness + (Float32(1.0) - cell) * Float32(0.18) + stitch * Float32(0.30))
-                elif sp.id == "asphalt_road_worn":
-                    var agg = periodic_worley2d(u, v, 20, 20, Float32(0.9), seed + UInt32(61))
-                    var wear = periodic_fbm2d(u, v, 3, 3, 4, Float32(0.55), seed + UInt32(79))
-                    var spec = _clamp01((Float32(0.22) - agg[0]) * Float32(7.0))
-                    h_val = _clamp01(Float32(0.32) + wear * Float32(0.34) + spec * Float32(0.24) + (micro - Float32(0.5)) * Float32(0.10))
-                    var tar = sp.color_a * wear + sp.color_b * (Float32(1.0) - wear)
-                    col = tar * (Float32(1.0) - spec * Float32(0.45)) + sp.mortar_color * (spec * Float32(0.45))
-                    rough = _clamp01(sp.base_roughness - wear * Float32(0.14) + (micro - Float32(0.5)) * Float32(0.12))
-                else:
-                    # Rubber gym mat, velvet upholstery, frosted etched glass
-                    var macro = periodic_fbm2d(u, v, 6, 6, 4, Float32(0.52), seed + UInt32(13))
-                    var fleck = periodic_worley2d(u, v, 18, 18, Float32(0.9), seed + UInt32(89))
-                    var dot_m = _clamp01((Float32(0.18) - fleck[0]) * Float32(8.0)) if sp.id == "rubber_gym_mat" else Float32(0.0)
-                    h_val = _clamp01(Float32(0.42) + (macro - Float32(0.5)) * Float32(0.24) + (micro - Float32(0.5)) * Float32(0.16))
-                    var base_s = sp.color_a * macro + sp.color_b * (Float32(1.0) - macro)
-                    col = (base_s * (Float32(1.0) - dot_m * Float32(0.6)) + sp.mortar_color * (dot_m * Float32(0.6))) * (Float32(0.94) + micro * Float32(0.12))
-                    rough = _clamp01(sp.base_roughness + (micro - Float32(0.5)) * Float32(0.10))
-
-            heights[idx] = h_val
-            roughs[idx] = rough
-            metals[idx] = met
-            albedo.pixels[idx] = _pack_argb(
-                255,
-                Int(_clamp01(col.x) * Float32(255.0) + Float32(0.5)),
-                Int(_clamp01(col.y) * Float32(255.0) + Float32(0.5)),
-                Int(_clamp01(col.z) * Float32(255.0) + Float32(0.5)),
-            )
-            albedo.heights[idx] = h_val
-
+    var out_size = sp_copy.real_world_size_m
+    var out_bump = sp_copy.bump_scale_m
+    var out_id = sp_copy.id
+    _ = sp_copy^
     return bake_periodic_pbr_maps(
         albedo,
         heights,
         roughs,
         metals,
-        sp.real_world_size_m,
-        sp.bump_scale_m,
+        out_size,
+        out_bump,
         max(3, res // 24),
-        sp.id,
+        out_id,
     )
 
 
