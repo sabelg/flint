@@ -53,6 +53,7 @@ jobs:
             build/fuzz_tool
             build/flint-v6-build-dx-ci-test
             build/flint-v6-build-dx-ci-test.opt
+            build/flint-v6-build-dx-ci-test.deps.sha256
             build/graphics-qualification/flint-flip-check
           key: flint-v6-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/core/perf_history.mojo', 'tools/fuzz_tool.mojo') }}
           restore-keys: |
@@ -271,6 +272,58 @@ jobs:
               node --check "$js"
             fi
           done
+
+  macos-smoke:
+    name: macOS 14 (arm64) Cross-Platform Smoke
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Verify CLI, bridge parity, templates & import graph on macOS
+        run: |
+          python3 tools/gen_sketch_bridge.py --check
+          python3 tools/flint_cli.py version
+          python3 tools/flint_cli.py ci-plan --changed src/flint/platform/macos_window.mojo --json
+          python3 tools/flint_cli.py new /tmp/flint-macos-smoke --template plugin-kit --json
+          python3 tools/flint_cli.py test --project /tmp/flint-macos-smoke --dry-run --json
+
+      - name: Optional native Mojo macOS platform smoke compile
+        run: |
+          if command -v mojo >/dev/null 2>&1; then
+            mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_macos_smoke
+            ./build/test_macos_smoke
+          else
+            echo "[macOS Smoke] Native Mojo toolchain not installed on runner; skipped Mojo compile step."
+          fi
+
+  windows-smoke:
+    name: Windows (x64) Cross-Platform Smoke
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Verify CLI, bridge parity, templates & import graph on Windows
+        shell: pwsh
+        run: |
+          python tools/gen_sketch_bridge.py --check
+          python tools/flint_cli.py version
+          python tools/flint_cli.py ci-plan --changed src/flint/platform/win32_window.mojo --json
+          $smokeDir = Join-Path $env:RUNNER_TEMP "flint-win-smoke"
+          python tools/flint_cli.py new $smokeDir --template plugin-kit --json
+          python tools/flint_cli.py test --project $smokeDir --dry-run --json
+
+      - name: Optional native Mojo Windows platform smoke compile
+        shell: pwsh
+        run: |
+          if (Get-Command mojo -ErrorAction SilentlyContinue) {
+            New-Item -ItemType Directory -Force -Path build | Out-Null
+            mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_windows_smoke.exe
+            & ./build/test_windows_smoke.exe
+          } else {
+            Write-Host "[Windows Smoke] Native Mojo toolchain not installed on runner; skipped Mojo compile step."
+          }
 
   gate:
     name: Full gate (self-hosted GPU)

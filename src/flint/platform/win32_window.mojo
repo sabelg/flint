@@ -1674,6 +1674,9 @@ struct Win32Window(WindowBackend):
                         return out
         return self.clipboard_text
 
+    def presents_on_gpu(self) -> Bool:
+        return self.gpu_swapchain != 0
+
     def attach_vulkan(
         mut self,
         mut vk: VulkanGpu,
@@ -1692,7 +1695,7 @@ struct Win32Window(WindowBackend):
             prefer_mailbox=prefer_mailbox,
             prefer_hdr10=prefer_hdr10,
         )
-        self.gpu_swapchain = sc.vk_swapchain
+        self.gpu_swapchain = UInt64(sc.vk_swapchain)
         return sc^
 
     def shutdown(mut self):

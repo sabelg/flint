@@ -145,17 +145,27 @@ if [[ "$pr_fast" -eq 1 ]]; then
     fi
     tail -n 1 "$LOG_DIR/fuzz.log"
 
-    # Run Pure-Mojo FLIP visual verifier smoke check against golden frame
-    if [[ -f "${ROOT}/tests/golden/shots/flint_spark.png" ]]; then
-        stamp "Verifying Pure-Mojo FLIP regression harness (qualify_graphics.sh)"
+    # Honest Pure-Mojo FLIP visual check: compare a real rendered candidate against the golden
+    # reference when present; NEVER compare a golden PNG against itself.
+    _flip_ref="${FLINT_PR_FLIP_REF:-${ROOT}/tests/golden/shots/flint_spark.png}"
+    _flip_cand="${FLINT_PR_FLIP_CANDIDATE:-}"
+    if [[ -n "$_flip_cand" && -f "$_flip_cand" && -f "$_flip_ref" ]]; then
+        if [[ "$(realpath "$_flip_cand" 2>/dev/null || echo "$_flip_cand")" == "$(realpath "$_flip_ref" 2>/dev/null || echo "$_flip_ref")" ]]; then
+            stamp "FAIL FLIP check: candidate and reference resolve to the same file (${_flip_ref})"
+            exit 1
+        fi
+        stamp "Verifying Pure-Mojo FLIP candidate vs golden reference (qualify_graphics.sh)"
         if ! bash tools/qualify_graphics.sh --verify-pair \
-            tests/golden/shots/flint_spark.png tests/golden/shots/flint_spark.png --flip-limit 0.02 \
+            "$_flip_cand" "$_flip_ref" --flip-limit "${FLINT_FLIP_LIMIT:-0.02}" \
+            --heatmap "$LOG_DIR/flip_failure_heatmap.png" \
             > "$LOG_DIR/flip_verify.log" 2>&1; then
             cat "$LOG_DIR/flip_verify.log"
             stamp "FAIL Pure-Mojo FLIP check"
             exit 1
         fi
         tail -n 1 "$LOG_DIR/flip_verify.log"
+    else
+        stamp "SKIP FLIP visual diff: no rendered candidate frame provided (set FLINT_PR_FLIP_CANDIDATE=<cand.png>; refusing self-referential golden compare)"
     fi
 
     # Always run v6 CLI/CI/template smoke tests in PR-fast mode
@@ -237,7 +247,8 @@ if [[ "$pr_fast" -eq 1 && "${_full_rb:-0}" == "0" ]]; then
                 return 0
             fi
             echo "[PR-Fast] Building ${src#${ROOT}/} -> ${out#${ROOT}/}"
-            "$_pixi_mojo" build "$src" -I "${ROOT}/src" -I "${ROOT}/tests" -O3 --fp-mode contract=off --Werror -o "$out"
+            "$_pixi_mojo" build "$src" -I "${ROOT}/src" -I "${ROOT}/tests" -O3 --fp-mode contract=off --Werror -o "$out" || return 1
+            python3 "${ROOT}/tools/flint_import_graph.py" write-manifest --entry "$src" --out "$out" --exclude-build-stamp -I "${ROOT}/src" -I "${ROOT}/tests" >/dev/null 2>&1 || true
         }
         _build_one "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo" "${ROOT}/build/flint-v6-build-dx-ci-test"
         mapfile -t _imp_v5 < <(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("\n".join(d.get("impacted_v5_suites", [])))')

@@ -43,10 +43,16 @@ comptime MACOS_AU_RING_MASK: Int = MACOS_AU_RING_FRAMES - 1
 
 comptime K_AUDIO_UNIT_TYPE_OUTPUT: UInt32 = 0x61756F75          # 'auou'
 comptime K_AUDIO_UNIT_SUBTYPE_DEFAULT_OUTPUT: UInt32 = 0x64656620  # 'def '
+comptime K_AUDIO_UNIT_SUBTYPE_HAL_OUTPUT: UInt32 = 0x6168616C      # 'ahal'
 comptime K_AUDIO_UNIT_MANUFACTURER_APPLE: UInt32 = 0x6170706C   # 'appl'
 comptime K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT: UInt32 = 8
 comptime K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: UInt32 = 23
+comptime K_AUDIO_OUTPUT_UNIT_PROPERTY_CURRENT_DEVICE: UInt32 = 2000
+comptime K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO: UInt32 = 2003
+comptime K_AUDIO_UNIT_SCOPE_GLOBAL: UInt32 = 0
 comptime K_AUDIO_UNIT_SCOPE_INPUT: UInt32 = 1
+comptime K_AUDIO_UNIT_SCOPE_OUTPUT: UInt32 = 2
+comptime K_CF_STRING_ENCODING_UTF8: UInt32 = 0x08000100
 
 comptime K_AUDIO_OBJECT_SYSTEM_OBJECT: UInt32 = 1
 comptime K_AUDIO_HARDWARE_PROPERTY_DEVICES: UInt32 = 0x64657623          # 'dev#'
@@ -590,14 +596,84 @@ struct MacOsAudioDeviceDesc(Copyable, Movable):
     var is_default: Bool
 
 
+def macos_parse_coreaudio_device_id(device_id: String) -> UInt32:
+    """Parses `'coreaudio:<id>'` or `'<id>'` into a CoreAudio `AudioDeviceID` (0 for default/invalid)."""
+    var raw = device_id
+    if raw.startswith("coreaudio:"):
+        var tail = String(raw[byte=10:])
+        raw = tail^
+    if raw.byte_length() == 0 or raw == "default":
+        return UInt32(0)
+    var b = raw.as_bytes()
+    var val = UInt64(0)
+    for i in range(len(b)):
+        if b[i] < 48 or b[i] > 57:
+            return UInt32(0)
+        val = val * 10 + UInt64(b[i] - 48)
+        if val > UInt64(0xFFFFFFFF):
+            return UInt32(0)
+    return UInt32(val)
+
+
+def _macos_read_device_name(
+    ca_fn_data: Int,
+    cf_fn_get_cstr: Int,
+    cf_fn_release: Int,
+    did: UInt32,
+) -> String:
+    """Reads `kAudioObjectPropertyName` (`CFStringRef`) for a CoreAudio device via CoreFoundation."""
+    comptime if CompilationTarget.is_macos():
+        if ca_fn_data == 0 or cf_fn_get_cstr == 0:
+            return String()
+        comptime PropDataFn = def(UInt32, Int, UInt32, Int, Int, Int) thin abi("C") -> Int32
+        comptime CfGetCStrFn = def(Int, Int, Int, UInt32) thin abi("C") -> UInt8
+        comptime CfReleaseFn = def(Int) thin abi("C") -> None
+        var addr_name = macos_pack_audio_object_property_address(
+            K_AUDIO_OBJECT_PROPERTY_NAME,
+            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            0,
+        )
+        var cf_str = 0
+        var sz: UInt32 = 8
+        var rc = Pointer(to=ca_fn_data).unsafe_bitcast[PropDataFn]()[unsafe_offset=0](
+            did, Int(addr_name.unsafe_ptr()), 0, 0, Int(Pointer(to=sz)), Int(Pointer(to=cf_str))
+        )
+        _ = len(addr_name)
+        if rc != 0 or cf_str == 0:
+            return String()
+        var buf = List[UInt8](length=256, fill=0)
+        var ok = Pointer(to=cf_fn_get_cstr).unsafe_bitcast[CfGetCStrFn]()[unsafe_offset=0](
+            cf_str, Int(buf.unsafe_ptr()), 256, K_CF_STRING_ENCODING_UTF8
+        )
+        if cf_fn_release != 0:
+            Pointer(to=cf_fn_release).unsafe_bitcast[CfReleaseFn]()[unsafe_offset=0](cf_str)
+        if ok == 0:
+            return String()
+        var out_b = List[UInt8]()
+        for i in range(len(buf)):
+            if buf[i] == 0:
+                break
+            out_b.append(buf[i])
+        return String(unsafe_from_utf8=out_b)
+    else:
+        _ = ca_fn_data
+        _ = cf_fn_get_cstr
+        _ = cf_fn_release
+        _ = did
+        return String()
+
+
 def enumerate_coreaudio_output_devices() -> List[MacOsAudioDeviceDesc]:
     """Enumerates CoreAudio output devices via `AudioObjectGetPropertyData` (with safe non-macOS default)."""
     var out = List[MacOsAudioDeviceDesc]()
     comptime if CompilationTarget.is_macos():
         var ca_lib = dl_open("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+        var cf_lib = dl_open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
         if ca_lib != 0:
             var fn_size = dl_sym(ca_lib, "AudioObjectGetPropertyDataSize")
             var fn_data = dl_sym(ca_lib, "AudioObjectGetPropertyData")
+            var fn_cf_cstr = dl_sym(cf_lib, "CFStringGetCString") if cf_lib != 0 else 0
+            var fn_cf_rel = dl_sym(cf_lib, "CFRelease") if cf_lib != 0 else 0
             if fn_size != 0 and fn_data != 0:
                 comptime PropSizeFn = def(UInt32, Int, UInt32, Int, Int) thin abi("C") -> Int32
                 comptime PropDataFn = def(UInt32, Int, UInt32, Int, Int, Int) thin abi("C") -> Int32
@@ -654,11 +730,18 @@ def enumerate_coreaudio_output_devices() -> List[MacOsAudioDeviceDesc]:
                             ) == 0 and s_sz > 0:
                                 var is_def = did == def_id
                                 var tag = "coreaudio:default" if is_def else ("coreaudio:" + String(Int(did)))
-                                var label = "Default Output" if is_def else ("CoreAudio Device " + String(Int(did)))
-                                out.append(MacOsAudioDeviceDesc(tag, did, label, "CoreAudio AudioUnit Output", is_def))
+                                var real_name = _macos_read_device_name(fn_data, fn_cf_cstr, fn_cf_rel, did)
+                                var label = (
+                                    real_name
+                                    if real_name.byte_length() > 0
+                                    else ("Default Output" if is_def else ("CoreAudio Device " + String(Int(did))))
+                                )
+                                out.append(MacOsAudioDeviceDesc(tag, did, label, "CoreAudio HALOutput Device", is_def))
                         _ = len(addr_streams)
                 _ = len(addr_devs)
             _ = dl_close(ca_lib)
+        if cf_lib != 0:
+            _ = dl_close(cf_lib)
     if len(out) == 0:
         out.append(
             MacOsAudioDeviceDesc(
@@ -692,6 +775,8 @@ struct MacOsAudioUnitSink(Movable):
     var last_hotplug_gen: Int32
     var frames_written: UInt64
     var device_id: String
+    var selected_hal_device_id: UInt32
+    var uses_hal_output: Bool
 
     def __init__(out self):
         self.sample_rate = MACOS_AUDIO_SAMPLE_RATE
@@ -706,6 +791,8 @@ struct MacOsAudioUnitSink(Movable):
         self.last_hotplug_gen = 0
         self.frames_written = 0
         self.device_id = "coreaudio:default"
+        self.selected_hal_device_id = UInt32(0)
+        self.uses_hal_output = False
 
     def __moveinit__(out self, deinit existing: Self):
         self.sample_rate = existing.sample_rate
@@ -720,12 +807,16 @@ struct MacOsAudioUnitSink(Movable):
         self.last_hotplug_gen = existing.last_hotplug_gen
         self.frames_written = existing.frames_written
         self.device_id = existing.device_id^
+        self.selected_hal_device_id = existing.selected_hal_device_id
+        self.uses_hal_output = existing.uses_hal_output
         existing.active_flag = False
         existing.toolbox_lib = 0
         existing.coreaudio_lib = 0
         existing.audio_unit = 0
         existing.ring_state_ptr = 0
         existing.hotplug_listener_registered = False
+        existing.selected_hal_device_id = UInt32(0)
+        existing.uses_hal_output = False
 
     def __deinit__(deinit self):
         self.close()
@@ -803,6 +894,8 @@ struct MacOsAudioUnitSink(Movable):
         self.sample_rate = max(8000, sample_rate)
         self.quantum_frames = max(64, quantum_frames)
         self.device_id = device_id if device_id.byte_length() > 0 else String("coreaudio:default")
+        self.selected_hal_device_id = macos_parse_coreaudio_device_id(self.device_id)
+        self.uses_hal_output = False
         comptime if CompilationTarget.is_macos():
             self.toolbox_lib = dl_open("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox")
             self.coreaudio_lib = dl_open("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
@@ -821,10 +914,25 @@ struct MacOsAudioUnitSink(Movable):
                 self.close()
                 return False
 
-            var desc = macos_pack_audio_component_desc()
             comptime FindFn = def(Int, Int) thin abi("C") -> Int
-            var comp = Pointer(to=fn_find).unsafe_bitcast[FindFn]()[unsafe_offset=0](0, Int(desc.unsafe_ptr()))
-            _ = len(desc)
+            # Prefer `kAudioUnitSubType_HALOutput` so explicit device routing via
+            # `kAudioOutputUnitProperty_CurrentDevice` works seamlessly; fall back to `DefaultOutput`.
+            var hal_desc = macos_pack_audio_component_desc(
+                K_AUDIO_UNIT_TYPE_OUTPUT,
+                K_AUDIO_UNIT_SUBTYPE_HAL_OUTPUT,
+                K_AUDIO_UNIT_MANUFACTURER_APPLE,
+            )
+            var comp = Pointer(to=fn_find).unsafe_bitcast[FindFn]()[unsafe_offset=0](0, Int(hal_desc.unsafe_ptr()))
+            _ = len(hal_desc)
+            var using_hal = comp != 0
+            if comp == 0:
+                var def_desc = macos_pack_audio_component_desc(
+                    K_AUDIO_UNIT_TYPE_OUTPUT,
+                    K_AUDIO_UNIT_SUBTYPE_DEFAULT_OUTPUT,
+                    K_AUDIO_UNIT_MANUFACTURER_APPLE,
+                )
+                comp = Pointer(to=fn_find).unsafe_bitcast[FindFn]()[unsafe_offset=0](0, Int(def_desc.unsafe_ptr()))
+                _ = len(def_desc)
             if comp == 0:
                 self.close()
                 return False
@@ -835,8 +943,61 @@ struct MacOsAudioUnitSink(Movable):
                 self.close()
                 return False
             self.audio_unit = unit
+            self.uses_hal_output = using_hal
 
             comptime SetPropFn = def(Int, UInt32, UInt32, UInt32, Int, UInt32) thin abi("C") -> Int32
+            if using_hal:
+                var enable_out: UInt32 = 1
+                var disable_in: UInt32 = 0
+                _ = Pointer(to=fn_set_prop).unsafe_bitcast[SetPropFn]()[unsafe_offset=0](
+                    self.audio_unit,
+                    K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO,
+                    K_AUDIO_UNIT_SCOPE_OUTPUT,
+                    0,
+                    Int(Pointer(to=enable_out)),
+                    UInt32(4),
+                )
+                _ = Pointer(to=fn_set_prop).unsafe_bitcast[SetPropFn]()[unsafe_offset=0](
+                    self.audio_unit,
+                    K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO,
+                    K_AUDIO_UNIT_SCOPE_INPUT,
+                    1,
+                    Int(Pointer(to=disable_in)),
+                    UInt32(4),
+                )
+                var target_dev = self.selected_hal_device_id
+                if target_dev == UInt32(0) and self.coreaudio_lib != 0:
+                    var fn_ca_data = dl_sym(self.coreaudio_lib, "AudioObjectGetPropertyData")
+                    if fn_ca_data != 0:
+                        comptime PropDataFn = def(UInt32, Int, UInt32, Int, Int, Int) thin abi("C") -> Int32
+                        var addr_def = macos_pack_audio_object_property_address(
+                            K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+                            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                            0,
+                        )
+                        var def_sz: UInt32 = 4
+                        _ = Pointer(to=fn_ca_data).unsafe_bitcast[PropDataFn]()[unsafe_offset=0](
+                            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                            Int(addr_def.unsafe_ptr()),
+                            0,
+                            0,
+                            Int(Pointer(to=def_sz)),
+                            Int(Pointer(to=target_dev)),
+                        )
+                        _ = len(addr_def)
+                if target_dev != UInt32(0):
+                    if Pointer(to=fn_set_prop).unsafe_bitcast[SetPropFn]()[unsafe_offset=0](
+                        self.audio_unit,
+                        K_AUDIO_OUTPUT_UNIT_PROPERTY_CURRENT_DEVICE,
+                        K_AUDIO_UNIT_SCOPE_GLOBAL,
+                        0,
+                        Int(Pointer(to=target_dev)),
+                        UInt32(4),
+                    ) != 0:
+                        self.close()
+                        return False
+                    self.selected_hal_device_id = target_dev
+
             var asbd = macos_pack_asbd(Float64(self.sample_rate), UInt32(self.channels), 32, True)
             if Pointer(to=fn_set_prop).unsafe_bitcast[SetPropFn]()[unsafe_offset=0](
                 self.audio_unit,

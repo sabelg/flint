@@ -87,6 +87,12 @@ def main() raises:
             print("[QualifyFLIP] Wrote FLIP failure heatmap:", heatmap_path)
         raise Error("FLIP regression: mean_flip=" + String(mean_flip) + " > limit=" + String(flip_limit))
 MOJO
+    if [[ ! -f "$root/src/flint/core/build_stamp.mojo" ]]; then
+        local _rev _ver
+        _rev="$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo dev)"
+        _ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo 1.2.0)"
+        printf 'comptime BUILD_COMMIT: String = "%s"\ncomptime BUILD_DIRTY: Bool = False\ncomptime BUILD_MOJO: String = "%s"\n' "$_rev" "$_ver" > "$root/src/flint/core/build_stamp.mojo"
+    fi
     "$MOJO_BIN" build "$src_out" -I "$root/src" -O3 --fp-mode contract=off --Werror -o "$bin_out"
 }
 
@@ -208,6 +214,7 @@ PY
 
 # 2. Perceptual Pure-Mojo FLIP visual regression assertions against golden/reference captures
 flip_checked=0
+flip_missing=0
 for scene in sponza bistro forest; do
     for variant in static moving_cam moving_light skinned; do
         cand="$out/$scene/${scene}_1080p_high_${variant}.png"
@@ -217,12 +224,17 @@ for scene in sponza bistro forest; do
         elif [[ -f "$out/$scene/${scene}_1080p_high_${variant}_ref.png" ]]; then
             ref_img="$out/$scene/${scene}_1080p_high_${variant}_ref.png"
         else
-            # Self-consistency + non-degenerate pixel spread check when no golden dir is mounted yet
-            ref_img="$cand"
+            flip_missing=$((flip_missing + 1))
+            if [[ "${FLINT_ALLOW_MISSING_REF:-0}" == "1" ]]; then
+                echo "[Qualify] SKIP FLIP for ${scene}/${variant}: no golden reference under ${ref_dir} (refusing self-comparison)." >&2
+                continue
+            fi
+            echo "[Qualify] ERROR: Missing golden reference PNG for ${scene}/${variant} under ${ref_dir} (pass --ref-dir <dir> or set FLINT_ALLOW_MISSING_REF=1 to skip; refusing self-comparison)." >&2
+            exit 1
         fi
         heatmap="$out/$scene/${scene}_1080p_high_${variant}_flip_diff.png"
         "$flip_bin" "$cand" "$ref_img" "$flip_limit" "$heatmap"
         flip_checked=$((flip_checked + 1))
     done
 done
-printf 'Qualified %d scene/variant pairs at 1080p with Pure-Mojo FLIP (limit=%s). Reports and images: %s\n' "$flip_checked" "$flip_limit" "$out"
+printf 'Qualified %d scene/variant pairs at 1080p with Pure-Mojo FLIP (skipped=%d, limit=%s). Reports and images: %s\n' "$flip_checked" "$flip_missing" "$flip_limit" "$out"

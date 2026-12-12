@@ -7,6 +7,9 @@ from std.ffi import external_call
 from std.math import isfinite
 from std.sys.info import CompilationTarget
 from std.time import monotonic
+from flint.platform.dynlib import dl_close, dl_open, dl_sym
+
+comptime _IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
 
 # Explicit target OS and architecture identifiers (desktop + mobile + web).
 comptime TARGET_OS_LINUX: Int = 1
@@ -596,71 +599,100 @@ def run_process_redirected(
     and waiting synchronously. Returns exit code (0..255), 128+sig on signal, or -1 on error."""
     if len(args) == 0 or args[0].byte_length() == 0:
         return Int32(-1)
+    comptime if not CompilationTarget.is_linux():
+        _ = cwd
+        _ = log_path
+        return Int32(-1)
+    else:
+        var arg_buf = List[UInt8]()
+        var offsets = List[Int](capacity=len(args))
+        for i in range(len(args)):
+            offsets.append(len(arg_buf))
+            var sb = args[i].as_bytes()
+            for j in range(len(sb)):
+                arg_buf.append(sb[j])
+            arg_buf.append(0)
 
-    var arg_buf = List[UInt8]()
-    var offsets = List[Int](capacity=len(args))
-    for i in range(len(args)):
-        offsets.append(len(arg_buf))
-        var sb = args[i].as_bytes()
-        for j in range(len(sb)):
-            arg_buf.append(sb[j])
-        arg_buf.append(0)
+        var base_addr = Int(arg_buf.unsafe_ptr())
+        var ptrs = List[Int](capacity=len(args) + 1)
+        for i in range(len(args)):
+            ptrs.append(base_addr + offsets[i])
+        ptrs.append(0)
 
-    var base_addr = Int(arg_buf.unsafe_ptr())
-    var ptrs = List[Int](capacity=len(args) + 1)
-    for i in range(len(args)):
-        ptrs.append(base_addr + offsets[i])
-    ptrs.append(0)
+        var cwd_buf = List[UInt8]()
+        if cwd.byte_length() > 0:
+            var cb = cwd.as_bytes()
+            for i in range(len(cb)):
+                cwd_buf.append(cb[i])
+            cwd_buf.append(0)
 
-    var cwd_buf = List[UInt8]()
-    if cwd.byte_length() > 0:
-        var cb = cwd.as_bytes()
-        for i in range(len(cb)):
-            cwd_buf.append(cb[i])
-        cwd_buf.append(0)
+        var log_buf = List[UInt8]()
+        if log_path.byte_length() > 0:
+            var lb = log_path.as_bytes()
+            for i in range(len(lb)):
+                log_buf.append(lb[i])
+            log_buf.append(0)
 
-    var log_buf = List[UInt8]()
-    if log_path.byte_length() > 0:
-        var lb = log_path.as_bytes()
-        for i in range(len(lb)):
-            log_buf.append(lb[i])
-        log_buf.append(0)
+        var devnull_buf = List[UInt8](capacity=10)
+        var dn = String("/dev/null")
+        var dnb = dn.as_bytes()
+        for i in range(len(dnb)):
+            devnull_buf.append(dnb[i])
+        devnull_buf.append(0)
 
-    var devnull_buf = List[UInt8](capacity=10)
-    var dn = String("/dev/null")
-    var dnb = dn.as_bytes()
-    for i in range(len(dnb)):
-        devnull_buf.append(dnb[i])
-    devnull_buf.append(0)
+        var status_buf = List[Int32](length=1, fill=0)
+        var pid = external_call["fork", Int32]()
+        if pid == Int32(0):
+            if len(cwd_buf) > 0:
+                if external_call["chdir", Int32](cwd_buf.unsafe_ptr()) != Int32(0):
+                    external_call["_exit", NoneType](Int32(126))
+            var in_fd = external_call["openat", Int32](Int32(-100), devnull_buf.unsafe_ptr(), Int32(0), Int32(0))
+            if in_fd >= Int32(0):
+                _ = external_call["dup2", Int32](in_fd, Int32(0))
+                if in_fd > Int32(2):
+                    _ = external_call["close", Int32](in_fd)
+            var out_fd = Int32(-1)
+            if len(log_buf) > 0:
+                out_fd = external_call["openat", Int32](
+                    Int32(-100), log_buf.unsafe_ptr(), Int32(1 | 64 | 512), Int32(420)
+                )
+            if out_fd < Int32(0):
+                out_fd = external_call["openat", Int32](Int32(-100), devnull_buf.unsafe_ptr(), Int32(1), Int32(0))
+            if out_fd >= Int32(0):
+                _ = external_call["dup2", Int32](out_fd, Int32(1))
+                _ = external_call["dup2", Int32](out_fd, Int32(2))
+                if out_fd > Int32(2):
+                    _ = external_call["close", Int32](out_fd)
+            _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
+            _ = external_call["execv", Int32](arg_buf.unsafe_ptr(), ptrs.unsafe_ptr())
+            external_call["_exit", NoneType](Int32(127))
 
-    var status_buf = List[Int32](length=1, fill=0)
-    var pid = external_call["fork", Int32]()
-    if pid == Int32(0):
-        if len(cwd_buf) > 0:
-            if external_call["chdir", Int32](cwd_buf.unsafe_ptr()) != Int32(0):
-                external_call["_exit", NoneType](Int32(126))
-        var in_fd = external_call["openat", Int32](Int32(-100), devnull_buf.unsafe_ptr(), Int32(0), Int32(0))
-        if in_fd >= Int32(0):
-            _ = external_call["dup2", Int32](in_fd, Int32(0))
-            if in_fd > Int32(2):
-                _ = external_call["close", Int32](in_fd)
-        var out_fd = Int32(-1)
-        if len(log_buf) > 0:
-            out_fd = external_call["openat", Int32](
-                Int32(-100), log_buf.unsafe_ptr(), Int32(1 | 64 | 512), Int32(420)
-            )
-        if out_fd < Int32(0):
-            out_fd = external_call["openat", Int32](Int32(-100), devnull_buf.unsafe_ptr(), Int32(1), Int32(0))
-        if out_fd >= Int32(0):
-            _ = external_call["dup2", Int32](out_fd, Int32(1))
-            _ = external_call["dup2", Int32](out_fd, Int32(2))
-            if out_fd > Int32(2):
-                _ = external_call["close", Int32](out_fd)
-        _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
-        _ = external_call["execv", Int32](arg_buf.unsafe_ptr(), ptrs.unsafe_ptr())
-        external_call["_exit", NoneType](Int32(127))
+        if pid < Int32(0):
+            _ = len(arg_buf)
+            _ = len(offsets)
+            _ = len(ptrs)
+            _ = len(cwd_buf)
+            _ = len(log_buf)
+            _ = len(devnull_buf)
+            _ = len(status_buf)
+            return Int32(-1)
 
-    if pid < Int32(0):
+        while True:
+            var w = external_call["waitpid", Int32](pid, status_buf.unsafe_ptr(), Int32(0))
+            if w == pid:
+                break
+            if w < Int32(0) and last_errno() == EINTR:
+                continue
+            _ = len(arg_buf)
+            _ = len(offsets)
+            _ = len(ptrs)
+            _ = len(cwd_buf)
+            _ = len(log_buf)
+            _ = len(devnull_buf)
+            _ = len(status_buf)
+            return Int32(-1)
+
+        var st = status_buf[0]
         _ = len(arg_buf)
         _ = len(offsets)
         _ = len(ptrs)
@@ -668,35 +700,10 @@ def run_process_redirected(
         _ = len(log_buf)
         _ = len(devnull_buf)
         _ = len(status_buf)
-        return Int32(-1)
-
-    while True:
-        var w = external_call["waitpid", Int32](pid, status_buf.unsafe_ptr(), Int32(0))
-        if w == pid:
-            break
-        if w < Int32(0) and last_errno() == EINTR:
-            continue
-        _ = len(arg_buf)
-        _ = len(offsets)
-        _ = len(ptrs)
-        _ = len(cwd_buf)
-        _ = len(log_buf)
-        _ = len(devnull_buf)
-        _ = len(status_buf)
-        return Int32(-1)
-
-    var st = status_buf[0]
-    _ = len(arg_buf)
-    _ = len(offsets)
-    _ = len(ptrs)
-    _ = len(cwd_buf)
-    _ = len(log_buf)
-    _ = len(devnull_buf)
-    _ = len(status_buf)
-    var sig = st & Int32(0x7F)
-    if sig == Int32(0):
-        return (st >> Int32(8)) & Int32(0xFF)
-    return Int32(128) + sig
+        var sig = st & Int32(0x7F)
+        if sig == Int32(0):
+            return (st >> Int32(8)) & Int32(0xFF)
+        return Int32(128) + sig
 
 
 def _fstat_regular_size(fd: Int) -> Int:
@@ -746,26 +753,61 @@ def file_size(path: String) -> Int:
 comptime EINTR: Int32 = 4
 
 
+def _stat_read_mode(buf: List[UInt8], abi: TargetOsAbiLayout) -> UInt32:
+    """Reads `st_mode` from a `stat`/`lstat` buffer using `abi.stat_mode_offset` and target width."""
+    comptime if CompilationTarget.is_macos():
+        return UInt32(
+            Pointer[UInt16, ImmutAnyOrigin](
+                unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
+            )[unsafe_offset=0]
+        )
+    elif _IS_WINDOWS:
+        return UInt32(
+            Pointer[UInt16, ImmutAnyOrigin](
+                unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
+            )[unsafe_offset=0]
+        )
+    else:
+        return Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
+        )[unsafe_offset=0]
+
+
 def is_symlink(path: String) -> Bool:
-    """Returns True if `path` is a symbolic link (`lstat` `S_IFMT == S_IFLNK`)."""
+    """Returns True if `path` is a symbolic link (`lstat` `S_IFMT == S_IFLNK`), ABI-safe via `current_os_abi_layout()`."""
     if path.byte_length() == 0:
         return False
-    comptime STAT_MODE_OFF: Int = 24 if CompilationTarget.is_x86() else 16
-    comptime S_IFMT: UInt32 = 0o170000
-    comptime S_IFLNK: UInt32 = 0o120000
-    var owned = path
-    var buf = List[UInt8](length=256, fill=0)
-    if external_call["lstat", Int32](owned.as_c_string_span(), buf.unsafe_ptr()) != 0:
-        return False
-    var mode = Pointer[UInt32, ImmutAnyOrigin](
-        unsafe_from_address=Int(buf.unsafe_ptr()) + STAT_MODE_OFF
-    )[unsafe_offset=0]
-    _ = len(buf)
-    return (mode & S_IFMT) == S_IFLNK
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return False
+        var fn_attr = dl_sym(k32, "GetFileAttributesA")
+        var res = False
+        if fn_attr != 0:
+            comptime GetAttrFn = def(Int) thin abi("C") -> UInt32
+            var owned = path
+            var attrs = Pointer(to=fn_attr).unsafe_bitcast[GetAttrFn]()[unsafe_offset=0](
+                Int(owned.as_c_string_span().ptr())
+            )
+            # INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF; FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+            res = attrs != UInt32(0xFFFFFFFF) and (attrs & UInt32(0x0400)) != 0
+        _ = dl_close(k32)
+        return res
+    else:
+        var abi = current_os_abi_layout()
+        comptime S_IFMT: UInt32 = 0o170000
+        comptime S_IFLNK: UInt32 = 0o120000
+        var owned = path
+        var buf = List[UInt8](length=256, fill=0)
+        if external_call["lstat", Int32](owned.as_c_string_span(), buf.unsafe_ptr()) != 0:
+            return False
+        var mode = _stat_read_mode(buf, abi)
+        _ = len(buf)
+        return (mode & S_IFMT) == S_IFLNK
 
 
 def is_directory(path: String, follow_symlinks: Bool = False) -> Bool:
-    """Returns True if `path` is a directory (`S_IFMT == S_IFDIR`).
+    """Returns True if `path` is a directory (`S_IFMT == S_IFDIR`), ABI-safe via `current_os_abi_layout()`.
     By default uses `lstat` (symlink-safe: returns False for symlinks to avoid traversal cycles)."""
     if path.byte_length() == 0:
         return False
@@ -773,22 +815,37 @@ def is_directory(path: String, follow_symlinks: Bool = False) -> Bool:
     while clean.byte_length() > 1 and clean.as_bytes()[clean.byte_length() - 1] == 47:
         var trimmed = String(clean[byte=0 : clean.byte_length() - 1])
         clean = trimmed^
-    comptime STAT_MODE_OFF: Int = 24 if CompilationTarget.is_x86() else 16
-    comptime S_IFMT: UInt32 = 0o170000
-    comptime S_IFDIR: UInt32 = 0o040000
-    var buf = List[UInt8](length=256, fill=0)
-    var rc = (
-        external_call["stat", Int32](clean.as_c_string_span(), buf.unsafe_ptr())
-        if follow_symlinks
-        else external_call["lstat", Int32](clean.as_c_string_span(), buf.unsafe_ptr())
-    )
-    if rc != 0:
-        return False
-    var mode = Pointer[UInt32, ImmutAnyOrigin](
-        unsafe_from_address=Int(buf.unsafe_ptr()) + STAT_MODE_OFF
-    )[unsafe_offset=0]
-    _ = len(buf)
-    return (mode & S_IFMT) == S_IFDIR
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return False
+        var fn_attr = dl_sym(k32, "GetFileAttributesA")
+        var res = False
+        if fn_attr != 0:
+            comptime GetAttrFn = def(Int) thin abi("C") -> UInt32
+            var attrs = Pointer(to=fn_attr).unsafe_bitcast[GetAttrFn]()[unsafe_offset=0](
+                Int(clean.as_c_string_span().ptr())
+            )
+            # FILE_ATTRIBUTE_DIRECTORY = 0x10; FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+            if attrs != UInt32(0xFFFFFFFF) and (attrs & UInt32(0x10)) != 0:
+                res = follow_symlinks or (attrs & UInt32(0x0400)) == 0
+        _ = dl_close(k32)
+        return res
+    else:
+        var abi = current_os_abi_layout()
+        comptime S_IFMT: UInt32 = 0o170000
+        comptime S_IFDIR: UInt32 = 0o040000
+        var buf = List[UInt8](length=256, fill=0)
+        var rc = (
+            external_call["stat", Int32](clean.as_c_string_span(), buf.unsafe_ptr())
+            if follow_symlinks
+            else external_call["lstat", Int32](clean.as_c_string_span(), buf.unsafe_ptr())
+        )
+        if rc != 0:
+            return False
+        var mode = _stat_read_mode(buf, abi)
+        _ = len(buf)
+        return (mode & S_IFMT) == S_IFDIR
 
 
 def real_path(path: String) -> Tuple[Bool, String]:
@@ -888,13 +945,99 @@ def read_at(path: String, offset: Int, count: Int) -> List[UInt8]:
 
 
 def last_errno() -> Int32:
-    """This thread's errno across Linux glibc, macOS/iOS Darwin, and Windows UCRT."""
+    """This thread's errno across Linux glibc, Android Bionic, macOS/iOS Darwin, and Windows UCRT."""
     comptime if CompilationTarget.is_macos():
         return external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
     elif CompilationTarget.is_linux():
+        var abi = current_os_abi_layout()
+        if abi.errno_symbol_id == ERRNO_SYM_BIONIC:
+            var libc = dl_open("libc.so")
+            if libc != 0:
+                var fn_err = dl_sym(libc, "__errno")
+                if fn_err != 0:
+                    comptime BionicErrnoFn = def() thin abi("C") -> Int
+                    var ptr = Pointer(to=fn_err).unsafe_bitcast[BionicErrnoFn]()[unsafe_offset=0]()
+                    _ = dl_close(libc)
+                    if ptr != 0:
+                        return Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
+                else:
+                    _ = dl_close(libc)
+            return Int32(0)
         return external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
     else:
-        return external_call["_errno", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+        var err = external_call["_errno", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+        if err != Int32(0):
+            return err
+        return Int32(external_call["GetLastError", UInt32]())
+
+
+def os_sleep_ms(ms: Int):
+    """Cross-platform millisecond sleep (Win32 `kernel32.dll` `Sleep` vs POSIX `nanosleep`)."""
+    if ms <= 0:
+        return
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 != 0:
+            var fn_sleep = dl_sym(k32, "Sleep")
+            if fn_sleep != 0:
+                comptime SleepFn = def(UInt32) thin abi("C") -> None
+                Pointer(to=fn_sleep).unsafe_bitcast[SleepFn]()[unsafe_offset=0](UInt32(ms))
+            _ = dl_close(k32)
+    else:
+        var ts = SIMD[DType.int64, 2](Int64(ms // 1000), Int64((ms % 1000) * 1000000))
+        _ = external_call["nanosleep", Int32](Pointer(to=ts), Int(0))
+        _ = ts[1]
+
+
+def os_spawn_thread(entry_addr: Int, arg_addr: Int) -> UInt64:
+    """Spawns a native OS thread (Win32 `CreateThread` vs POSIX `pthread_create`). Returns handle/tid or 0."""
+    if entry_addr == 0:
+        return UInt64(0)
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return UInt64(0)
+        var fn_create = dl_sym(k32, "CreateThread")
+        var handle = UInt64(0)
+        if fn_create != 0:
+            var tid = UInt32(0)
+            comptime CreateThreadFn = def(Int, Int, Int, Int, UInt32, Int) thin abi("C") -> UInt64
+            handle = Pointer(to=fn_create).unsafe_bitcast[CreateThreadFn]()[unsafe_offset=0](
+                0, 0, entry_addr, arg_addr, UInt32(0), Int(Pointer(to=tid))
+            )
+        _ = dl_close(k32)
+        return handle
+    else:
+        comptime ThreadEntryFn = def(Int) thin abi("C") -> Int
+        var fn_ptr = Pointer(to=entry_addr).unsafe_bitcast[ThreadEntryFn]()[unsafe_offset=0]
+        var tid = Int(0)
+        var rc = external_call["pthread_create", Int32](
+            Pointer(to=tid), Int(0), fn_ptr, arg_addr
+        )
+        return UInt64(tid) if rc == Int32(0) else UInt64(0)
+
+
+def os_join_thread(handle: UInt64) -> Bool:
+    """Joins a thread created by `os_spawn_thread` (Win32 `WaitForSingleObject`+`CloseHandle` vs `pthread_join`)."""
+    if handle == UInt64(0):
+        return False
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return False
+        var fn_wait = dl_sym(k32, "WaitForSingleObject")
+        var fn_close = dl_sym(k32, "CloseHandle")
+        var ok = False
+        if fn_wait != 0:
+            comptime WaitFn = def(UInt64, UInt32) thin abi("C") -> UInt32
+            ok = Pointer(to=fn_wait).unsafe_bitcast[WaitFn]()[unsafe_offset=0](handle, UInt32(0xFFFFFFFF)) == UInt32(0)
+        if fn_close != 0:
+            comptime CloseFn = def(UInt64) thin abi("C") -> Int32
+            _ = Pointer(to=fn_close).unsafe_bitcast[CloseFn]()[unsafe_offset=0](handle)
+        _ = dl_close(k32)
+        return ok
+    else:
+        return external_call["pthread_join", Int32](Int(handle), Int(0)) == Int32(0)
 
 
 def read_bytes(path: String) -> List[UInt8]:
@@ -984,29 +1127,33 @@ def read_save(mut path: String, count: Int) -> List[Int32]:
 
 
 def process_status_bytes(field: String) -> UInt64:
-    """A "Name:  1234 kB" line of /proc/self/status, in bytes; 0 if missing."""
-    var data = read_stream("/proc/self/status")
-    var name = field.as_bytes()
-    var length = len(name)
-    var index = 0
-    while index + length < len(data):
-        var matches = index == 0 or data[index - 1] == 10
-        if matches:
-            for offset in range(length):
-                if data[index + offset] != name[offset]:
-                    matches = False
-                    break
-        if matches and data[index + length] == 58:
-            index += length + 1
-            var value = UInt64(0)
-            while index < len(data) and (data[index] == 32 or data[index] == 9):
-                index += 1
-            while index < len(data) and data[index] >= 48 and data[index] <= 57:
-                value = value * 10 + UInt64(data[index] - 48)
-                index += 1
-            return value * 1024
-        index += 1
-    return 0
+    """A "Name:  1234 kB" line of /proc/self/status, in bytes; 0 if missing (Linux-only)."""
+    comptime if not CompilationTarget.is_linux():
+        _ = field
+        return UInt64(0)
+    else:
+        var data = read_stream("/proc/self/status")
+        var name = field.as_bytes()
+        var length = len(name)
+        var index = 0
+        while index + length < len(data):
+            var matches = index == 0 or data[index - 1] == 10
+            if matches:
+                for offset in range(length):
+                    if data[index + offset] != name[offset]:
+                        matches = False
+                        break
+            if matches and data[index + length] == 58:
+                index += length + 1
+                var value = UInt64(0)
+                while index < len(data) and (data[index] == 32 or data[index] == 9):
+                    index += 1
+                while index < len(data) and data[index] >= 48 and data[index] <= 57:
+                    value = value * 10 + UInt64(data[index] - 48)
+                    index += 1
+                return value * 1024
+            index += 1
+        return 0
 
 
 def process_rss_bytes() -> UInt64:

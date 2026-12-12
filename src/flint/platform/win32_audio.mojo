@@ -1110,21 +1110,8 @@ struct Win32WasapiSink(Movable):
             _ = len(iid_render)
             self.wasapi_render = p_render
 
-            # Promote RT thread via MMCSS `AvSetMmThreadCharacteristicsW("Pro Audio")`
-            if self.procs.fn_av_set_mm_thread != 0:
-                var task_w = utf8_to_utf16le("Pro Audio", True)
-                var task_idx: UInt32 = 0
-                comptime AvSetFn = def(Int, Int) thin abi("C") -> UInt64
-                var fn_av = self.procs.fn_av_set_mm_thread
-                var h_task = Pointer(to=fn_av).unsafe_bitcast[AvSetFn]()[unsafe_offset=0](
-                    Int(task_w.unsafe_ptr()), Int(Pointer(to=task_idx))
-                )
-                _ = len(task_w)
-                if h_task != 0:
-                    self.mmcss_task_handle = h_task
-                    self.mmcss_task_index = task_idx
-                    self.mmcss_promoted = True
-
+            # Note: MMCSS `AvSetMmThreadCharacteristicsW("Pro Audio")` is deferred to `promote_rt_thread()`
+            # so the actual real-time audio worker thread (not the `open()` caller thread) is promoted.
             var fn_start = _com_vtable_fn(self.wasapi_client, VTBL_CLIENT_START)
             comptime StartFn = def(Int) thin abi("C") -> Int32
             if fn_start == 0 or not self.handle_hresult(
@@ -1137,10 +1124,58 @@ struct Win32WasapiSink(Movable):
         else:
             return False
 
+    def promote_rt_thread(mut self, task_name: String = "Pro Audio") -> Bool:
+        """Promotes the calling real-time audio thread via MMCSS `AvSetMmThreadCharacteristicsW` (idempotent)."""
+        if self.mmcss_promoted and self.mmcss_task_handle != 0:
+            return True
+        comptime if IS_WINDOWS:
+            if self.procs.fn_av_set_mm_thread == 0:
+                if self.dll_avrt == 0:
+                    self.dll_avrt = _win32_load_dll("avrt.dll")
+                if self.dll_avrt != 0:
+                    self.procs.fn_av_set_mm_thread = _win32_get_proc(
+                        self.dll_avrt, "AvSetMmThreadCharacteristicsW"
+                    )
+                    self.procs.fn_av_revert_mm_thread = _win32_get_proc(
+                        self.dll_avrt, "AvRevertMmThreadCharacteristics"
+                    )
+            if self.procs.fn_av_set_mm_thread == 0:
+                return False
+            var task_w = utf8_to_utf16le(task_name, True)
+            var task_idx: UInt32 = 0
+            comptime AvSetFn = def(Int, Int) thin abi("C") -> UInt64
+            var fn_av = self.procs.fn_av_set_mm_thread
+            var h_task = Pointer(to=fn_av).unsafe_bitcast[AvSetFn]()[unsafe_offset=0](
+                Int(task_w.unsafe_ptr()), Int(Pointer(to=task_idx))
+            )
+            _ = len(task_w)
+            if h_task != 0:
+                self.mmcss_task_handle = h_task
+                self.mmcss_task_index = task_idx
+                self.mmcss_promoted = True
+                return True
+            return False
+        else:
+            _ = task_name
+            return False
+
+    def revert_rt_thread(mut self):
+        """Reverts MMCSS promotion on the calling RT thread cleanly (`AvRevertMmThreadCharacteristics`)."""
+        comptime if IS_WINDOWS:
+            if self.mmcss_task_handle != 0 and self.procs.fn_av_revert_mm_thread != 0:
+                comptime AvRevFn = def(UInt64) thin abi("C") -> Int32
+                var fn_rev = self.procs.fn_av_revert_mm_thread
+                _ = Pointer(to=fn_rev).unsafe_bitcast[AvRevFn]()[unsafe_offset=0](self.mmcss_task_handle)
+        self.mmcss_task_handle = 0
+        self.mmcss_task_index = 0
+        self.mmcss_promoted = False
+
     def wait_buffer_ready(mut self, timeout_ms: UInt32 = 20) -> Bool:
         comptime if IS_WINDOWS:
             if not self.connected() or self.event_handle == 0 or self.procs.fn_wait_for_single_object == 0:
                 return False
+            if not self.mmcss_promoted:
+                _ = self.promote_rt_thread()
             comptime WaitFn = def(UInt64, UInt32) thin abi("C") -> UInt32
             var fn_w = self.procs.fn_wait_for_single_object
             var rc = Pointer(to=fn_w).unsafe_bitcast[WaitFn]()[unsafe_offset=0](self.event_handle, timeout_ms)
@@ -1152,6 +1187,9 @@ struct Win32WasapiSink(Movable):
         """Submits interleaved IEEE-Float stereo frames to WASAPI. Returns frames written, or -1 on device loss."""
         if not self.connected():
             return -1
+        comptime if IS_WINDOWS:
+            if not self.mmcss_promoted:
+                _ = self.promote_rt_thread()
         var staged = self.stage_float_buffer(samples_lr, frames)
         if staged <= 0:
             return 0
@@ -1206,10 +1244,7 @@ struct Win32WasapiSink(Movable):
                     var fn_r = _com_vtable_fn(obj, VTBL_IUNKNOWN_RELEASE)
                     if fn_r != 0:
                         _ = Pointer(to=fn_r).unsafe_bitcast[RelComFn]()[unsafe_offset=0](obj)
-            if self.mmcss_task_handle != 0 and self.procs.fn_av_revert_mm_thread != 0:
-                comptime AvRevFn = def(UInt64) thin abi("C") -> Int32
-                var fn_rev = self.procs.fn_av_revert_mm_thread
-                _ = Pointer(to=fn_rev).unsafe_bitcast[AvRevFn]()[unsafe_offset=0](self.mmcss_task_handle)
+            self.revert_rt_thread()
             if self.event_handle != 0 and self.procs.fn_close_handle != 0:
                 comptime CloseHFn = def(UInt64) thin abi("C") -> Int32
                 var fn_ch = self.procs.fn_close_handle

@@ -81,6 +81,21 @@ class TestFlintV6ImportGraphAndCiPlan(unittest.TestCase):
             self.assertFalse(fresh3, "Transitive dep edit MUST invalidate binary")
             self.assertEqual(trigger3, dep_b.resolve())
 
+            # Content SHA-256 manifest survives checkout mtime resets (fresh even if dep mtime > bin mtime)
+            manifest = flint_import_graph.write_hash_manifest(entry, out_bin, [src], root=base)
+            self.assertTrue(manifest.is_file())
+            os.utime(dep_b, (now + 100, now + 100))
+            os.utime(entry, (now + 100, now + 100))
+            fresh4, _, trigger4 = flint_import_graph.check_binary_fresh(entry, out_bin, [src], root=base)
+            self.assertTrue(fresh4, f"SHA-256 manifest must survive mtime bump without content change (trigger={trigger4})")
+
+            # Modifying content invalidates binary even if mtime is moved into the past
+            dep_b.write_text("comptime VAL: Int = 8\n", encoding="utf-8")
+            os.utime(dep_b, (now - 100, now - 100))
+            fresh5, _, trigger5 = flint_import_graph.check_binary_fresh(entry, out_bin, [src], root=base)
+            self.assertFalse(fresh5, "SHA-256 manifest MUST detect content change even with older mtime")
+            self.assertEqual(trigger5, dep_b.resolve())
+
     def test_ci_plan_narrow_impact_and_budget(self):
         plan = flint_import_graph.compute_ci_plan(
             root=ROOT, changed_files=["src/flint/core/perf_history.mojo"], base_ref="HEAD"
@@ -114,8 +129,33 @@ class TestFlintV6BridgeParity(unittest.TestCase):
         self.assertEqual(report["uncategorized_missing"], [])
         self.assertEqual(report["missing_v6_bridged"], [])
         self.assertEqual(report["drift_files"], [])
+        self.assertEqual(report["default_arg_issues"], [])
         self.assertEqual(report["behavior_issues"], [])
         self.assertGreaterEqual(report["v6_bridged_methods"], 20)
+
+        # Negative test: default-argument drift on a shared method MUST be caught
+        with tempfile.TemporaryDirectory(prefix="flint-def-parity-") as tmp:
+            stage_f = Path(tmp) / "stage.mojo"
+            guest_f = Path(tmp) / "guest.mojo"
+            stage_f.write_text(
+                "struct Stage3D:\n"
+                "    def set_hdri(mut self, path: String, intensity: Float32 = 1.0) -> Bool:\n"
+                "        return True\n",
+                encoding="utf-8",
+            )
+            guest_f.write_text(
+                "struct Stage3D:\n"
+                "    def set_hdri(mut self, path: String, intensity: Float32 = 2.5) -> Bool:\n"
+                "        return True\n",
+                encoding="utf-8",
+            )
+            errs, _ = gen_sketch_bridge.check_default_arg_parity(stage_f, guest_f)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("set_hdri.intensity", errs[0])
+
+        # Verify tools/flint.sh gate invokes gen_sketch_bridge.py --check
+        flint_sh_text = (TOOLS / "flint.sh").read_text(encoding="utf-8")
+        self.assertIn("gen_sketch_bridge.py", flint_sh_text)
 
         proc = subprocess.run(
             [sys.executable, str(TOOLS / "gen_sketch_bridge.py"), "--check", "--json"],
@@ -186,9 +226,37 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
                     self.assertEqual(default_cmd, "flint run")
                 elif tmpl == "plugin-kit":
                     self.assertIn("flint pkg verify", default_cmd)
+                    pixi_text = (proj / "pixi.toml").read_text(encoding="utf-8")
+                    self.assertIn('test = "flint test"', pixi_text)
+                    self.assertNotIn('play = "flint run"', pixi_text)
+                    # Verify project-aware `flint test --dry-run --json` discovers tests/test_plugin.mojo
+                    tproc = subprocess.run(
+                        [sys.executable, str(TOOLS / "flint_cli.py"), "test", "--project", str(proj), "--dry-run", "--json"],
+                        cwd=str(ROOT),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(tproc.returncode, 0, tproc.stdout + tproc.stderr)
+                    tdata = json.loads(tproc.stdout)
+                    self.assertTrue(tdata["ok"])
+                    self.assertEqual(tdata["opt"], "-O1")
+                    self.assertTrue(any(it["name"] == "test_plugin" for it in tdata["tests"]))
 
             # Verify studio-game ships the real interactive loop, NOT the old 1-frame headless stub!
             studio_proj = base / "proj-studio-game"
+            rproc = subprocess.run(
+                [sys.executable, str(TOOLS / "flint_cli.py"), "run", "--fast", "--project", str(studio_proj), "--dry-run", "--json"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rproc.returncode, 0, rproc.stdout + rproc.stderr)
+            rdata = json.loads(rproc.stdout)
+            self.assertTrue(rdata["ok"])
+            self.assertEqual(rdata["opt"], "-O1")
+            self.assertTrue(rdata["fast"])
             main_mojo = (studio_proj / "src" / "main.mojo").read_text(encoding="utf-8")
             self.assertIn("HotReloadHost", main_mojo)
             self.assertIn("TweakPanel", main_mojo)
@@ -217,6 +285,35 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
             toml_text = (proj / "flint.toml").read_text(encoding="utf-8")
             self.assertIn('name = "UnifiedGame"', toml_text)
             self.assertIn("5.0.0+", toml_text)
+            self.assertIn(f'template = "{flint_cli.DEFAULT_PROJECT_TEMPLATE}"', toml_text)
+
+            # --force allows re-scaffolding into existing directory; --help exits 0
+            res_force = subprocess.run(
+                ["bash", str(TOOLS / "flint.sh"), "new", str(proj), "--force"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_force.returncode, 0, res_force.stderr + res_force.stdout)
+            res_help = subprocess.run(
+                ["bash", str(TOOLS / "flint.sh"), "new", "--help"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_help.returncode, 0, res_help.stderr + res_help.stdout)
+            self.assertIn("--template", res_help.stdout)
+
+            # Aligned default template between `flint new` and `flint.sh new`
+            cli_proj = Path(tmp) / "CliDefaultGame"
+            rc_cli = flint_cli.main(["new", str(cli_proj), "--json"])
+            self.assertEqual(rc_cli, 0)
+            self.assertIn(
+                f'template = "{flint_cli.DEFAULT_PROJECT_TEMPLATE}"',
+                (cli_proj / "flint.toml").read_text(encoding="utf-8"),
+            )
 
             # Refuses symlinked src directory
             bad = Path(tmp) / "BadSymlink"
@@ -364,6 +461,23 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_honest_ci_no_self_flip_and_opt_tag_excludes_build_stamp(self):
+        # 1. No self-referential FLIP fallback in ci.sh or qualify_graphics.sh
+        ci_text = (TOOLS / "ci.sh").read_text(encoding="utf-8")
+        self.assertNotIn("flint_spark.png tests/golden/shots/flint_spark.png", ci_text)
+        qual_text = (TOOLS / "qualify_graphics.sh").read_text(encoding="utf-8")
+        self.assertNotIn('ref_img="$cand"', qual_text)
+
+        # 2. compute_opt_tag excludes build_stamp.mojo by default
+        flint_sh_text = (TOOLS / "flint.sh").read_text(encoding="utf-8")
+        self.assertIn('FLINT_STAMP_IN_OPT_TAG:-0', flint_sh_text)
+        self.assertIn('build/pkgs/flint/', flint_sh_text)
+
+        # 3. Cross-platform CI smoke jobs exist in .github/workflows/ci.yml
+        ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("runs-on: macos-14", ci_yml)
+        self.assertIn("runs-on: windows-latest", ci_yml)
 
 
 if __name__ == "__main__":

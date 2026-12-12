@@ -12,6 +12,7 @@ Exit codes for `is-fresh`:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -290,6 +291,58 @@ class ImportGraphResolver:
         return sorted(visited)
 
 
+def _sha256_file(path: Path) -> Optional[str]:
+    """Returns hex SHA-256 digest of `path`, or None if unreadable."""
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def _hash_manifest_path(out_bin: Path) -> Path:
+    return Path(str(out_bin) + ".deps.sha256")
+
+
+def _normalize_dep_key(dep: Path, root: Path = ROOT) -> str:
+    """Stable relative path key for CI cache portability across checkout directories."""
+    rp = dep.resolve()
+    try:
+        return rp.relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return rp.as_posix()
+
+
+def write_hash_manifest(
+    entry: Path,
+    out_bin: Path,
+    include_dirs: Sequence[Path],
+    *,
+    exclude_build_stamp: bool = True,
+    root: Path = ROOT,
+) -> Path:
+    """Writes a content SHA-256 manifest (`<out_bin>.deps.sha256`) for `entry` and its transitive deps."""
+    resolver = ImportGraphResolver(include_dirs, exclude_build_stamp=exclude_build_stamp)
+    deps = resolver.transitive_deps(entry)
+    entries: Dict[str, str] = {}
+    for dep in deps:
+        digest = _sha256_file(dep)
+        if digest is not None:
+            entries[_normalize_dep_key(dep, root)] = digest
+    payload = {
+        "schema": "flint-deps-sha256-v1",
+        "entry": _normalize_dep_key(entry, root),
+        "exclude_build_stamp": exclude_build_stamp,
+        "files": entries,
+    }
+    manifest = _hash_manifest_path(out_bin)
+    manifest.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
 def check_binary_fresh(
     entry: Path,
     out_bin: Path,
@@ -297,14 +350,18 @@ def check_binary_fresh(
     *,
     exclude_build_stamp: bool = True,
     write_manifest: bool = False,
+    root: Path = ROOT,
 ) -> Tuple[bool, List[Path], Optional[Path]]:
-    """Checks whether `out_bin` is newer than `entry` and all transitive `.mojo` imports.
+    """Checks whether `out_bin` is fresh relative to `entry` and all transitive `.mojo` imports.
+
+    Prefers content SHA-256 manifests (`<out_bin>.deps.sha256`) so CI caches restored across
+    `actions/checkout` (where mtimes reset) remain valid; falls back to `st_mtime_ns` when no
+    content manifest has been written yet.
 
     Returns `(is_fresh, deps, stale_trigger)`.
     """
     if not out_bin.is_file() or not entry.is_file():
         return False, [], entry if not out_bin.is_file() else None
-    out_mtime = out_bin.stat().st_mtime_ns
     resolver = ImportGraphResolver(include_dirs, exclude_build_stamp=exclude_build_stamp)
     deps = resolver.transitive_deps(entry)
     if not deps:
@@ -317,6 +374,29 @@ def check_binary_fresh(
         except OSError:
             pass
 
+    hash_manifest = _hash_manifest_path(out_bin)
+    if hash_manifest.is_file():
+        try:
+            saved = json.loads(hash_manifest.read_text(encoding="utf-8"))
+            saved_files = saved.get("files") if isinstance(saved, dict) else None
+        except (OSError, ValueError):
+            saved_files = None
+        if isinstance(saved_files, dict):
+            current_keys: Set[str] = set()
+            for dep in deps:
+                key = _normalize_dep_key(dep, root)
+                current_keys.add(key)
+                expected_hash = saved_files.get(key)
+                if not isinstance(expected_hash, str):
+                    return False, deps, dep
+                actual_hash = _sha256_file(dep)
+                if actual_hash is None or actual_hash != expected_hash:
+                    return False, deps, dep
+            if set(saved_files.keys()) != current_keys:
+                return False, deps, entry.resolve()
+            return True, deps, None
+
+    out_mtime = out_bin.stat().st_mtime_ns
     for dep in deps:
         try:
             dep_mtime = dep.stat().st_mtime_ns
@@ -571,13 +651,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_deps.add_argument("--exclude-build-stamp", action="store_true")
     p_deps.add_argument("--json", action="store_true")
 
-    p_fresh = sub.add_parser("is-fresh", help="Exit 0 if --out is newer than all transitive deps, 1 if stale.")
+    p_fresh = sub.add_parser("is-fresh", help="Exit 0 if --out matches SHA-256 manifest (or mtimes) of all transitive deps, 1 if stale.")
     p_fresh.add_argument("--entry", required=True, type=Path)
     p_fresh.add_argument("--out", required=True, type=Path)
     p_fresh.add_argument("-I", "--include", action="append", default=[], type=Path)
     p_fresh.add_argument("--exclude-build-stamp", action="store_true")
     p_fresh.add_argument("--write-manifest", action="store_true")
     p_fresh.add_argument("--verbose", action="store_true")
+
+    p_wm = sub.add_parser("write-manifest", help="Write content SHA-256 dependency manifest (<out>.deps.sha256).")
+    p_wm.add_argument("--entry", required=True, type=Path)
+    p_wm.add_argument("--out", required=True, type=Path)
+    p_wm.add_argument("-I", "--include", action="append", default=[], type=Path)
+    p_wm.add_argument("--exclude-build-stamp", action="store_true")
 
     p_impact = sub.add_parser("impact", help="Compute minimal impacted CI test/build plan.")
     p_impact.add_argument("--base", default="HEAD~1")
@@ -618,6 +704,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 else:
                     print(f"stale (trigger={trigger}, deps={len(deps)})")
             return 0 if fresh else 1
+
+        if args.cmd == "write-manifest":
+            incs = args.include or [ROOT / "src", ROOT / "tests"]
+            mpath = write_hash_manifest(
+                args.entry,
+                args.out,
+                incs,
+                exclude_build_stamp=args.exclude_build_stamp,
+            )
+            print(str(mpath))
+            return 0
 
         if args.cmd == "impact":
             plan = compute_ci_plan(root=args.root, changed_files=args.changed, base_ref=args.base)

@@ -14,6 +14,8 @@ from std.sys import align_of, size_of
 from flint.core.math import Vec3
 from flint.devtools.tweaks import TweakPanel
 from flint.render.material_graph import MAT_FLAG_EMISSIVE_BLOOM, MaterialAsset
+from flint.render.plugin import MeshRendererComponent
+from flint.render.render_world import ScalableRenderer
 from flint.render.stage_material import StageMaterial
 from flint.sketch.browser import (
     find_draw as _browser_find_draw,
@@ -297,14 +299,26 @@ struct BehaviorScene[is_browser: Bool = False](Copyable, ImplicitlyCopyable, Mov
             if self._stage_addr != 0:
                 _ = self._stage_ptr()[unsafe_offset=0].set_visible(handle, visible)
 
+    def _existing_material_asset(mut self, handle: Int, fallback_color: Vec3) -> MaterialAsset:
+        ref st = self._stage_ptr()[unsafe_offset=0]
+        var entity = st.entity_of(handle)
+        var comp = st.app.world.get_ptr[MeshRendererComponent](entity)
+        var ren_opt = st.app.resources.get_ptr[ScalableRenderer]()
+        if comp and ren_opt:
+            var mid = comp.value()[unsafe_offset=0].material_id
+            ref ren = ren_opt.value()[unsafe_offset=0]
+            if mid >= 0 and mid < len(ren.materials):
+                return ren.materials[mid].copy()
+        return MaterialAsset(base_color=fallback_color, roughness=Float32(0.45), metallic=Float32(0.0))
+
     def set_color(mut self, handle: Int, rgb: Vec3):
         comptime if Self.is_browser:
             _browser_set_color(handle, rgb.x, rgb.y, rgb.z)
         else:
             if self._stage_addr != 0:
-                var mat = StageMaterial(
-                    MaterialAsset(base_color=rgb, roughness=Float32(0.45), metallic=Float32(0.0))
-                )
+                var asset = self._existing_material_asset(handle, rgb)
+                asset.base_color = rgb
+                var mat = StageMaterial(asset)
                 _ = self._stage_ptr()[unsafe_offset=0].set_material(handle, mat)
 
     def set_emission(mut self, handle: Int, rgb: Vec3):
@@ -312,12 +326,12 @@ struct BehaviorScene[is_browser: Bool = False](Copyable, ImplicitlyCopyable, Mov
             _browser_set_emission(handle, rgb.x, rgb.y, rgb.z)
         else:
             if self._stage_addr != 0:
-                var asset = MaterialAsset(
-                    base_color=rgb, roughness=Float32(0.45), metallic=Float32(0.0)
-                )
+                var asset = self._existing_material_asset(handle, Vec3(1.0, 1.0, 1.0))
                 asset.emissive = rgb
                 if rgb.x > Float32(0.0) or rgb.y > Float32(0.0) or rgb.z > Float32(0.0):
                     asset.flags = asset.flags | MAT_FLAG_EMISSIVE_BLOOM
+                else:
+                    asset.flags = asset.flags & ~MAT_FLAG_EMISSIVE_BLOOM
                 var mat = StageMaterial(asset)
                 _ = self._stage_ptr()[unsafe_offset=0].set_material(handle, mat)
 

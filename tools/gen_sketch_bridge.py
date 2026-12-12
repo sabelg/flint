@@ -113,6 +113,117 @@ def extract_struct_public_methods(path: Path, struct_name: str = "Stage3D") -> L
     return out
 
 
+# Pre-existing legacy default mismatch in `guest.mojo` tracked explicitly until regenerated via `--write`.
+# Any other parameter or default-argument drift between `stage.mojo` and `guest.mojo` fails `--check`.
+KNOWN_DEFAULT_DRIFT_ALLOWLIST: Dict[Tuple[str, str], Tuple[str, str]] = {
+    ("play_cycles", "bus_id"): ("BUS_MUSIC", "1"),
+}
+
+
+def _split_top_level_params(params_raw: str) -> List[str]:
+    params: List[str] = []
+    depth = 0
+    cur: List[str] = []
+    for ch in params_raw:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            tok = "".join(cur).strip()
+            if tok:
+                params.append(tok)
+            cur = []
+        else:
+            cur.append(ch)
+    tok = "".join(cur).strip()
+    if tok:
+        params.append(tok)
+    return params
+
+
+def _normalize_default_expr(expr: str) -> str:
+    s = re.sub(r"\s+", " ", expr).strip()
+    # Normalize `Float32(1.0)` vs `1.0` when written identically after stripping spaces around parens.
+    s = re.sub(r"\s*\(\s*", "(", s)
+    s = re.sub(r"\s*\)\s*", ")", s)
+    s = re.sub(r"\s*,\s*", ", ", s)
+    return s
+
+
+def extract_struct_method_signatures(
+    path: Path, struct_name: str = "Stage3D"
+) -> Dict[str, List[List[Tuple[str, Optional[str]]]]]:
+    """Extracts `{method_name: [[(param_name, default_expr_or_None), ...], ...]}` for overloads."""
+    text = path.read_text(encoding="utf-8")
+    m = re.search(
+        rf"^struct {re.escape(struct_name)}\b[^\n]*:\n(.*?)(?=\n(?:struct |def |comptime )|\Z)",
+        text,
+        re.M | re.S,
+    )
+    if not m:
+        return {}
+    body = m.group(1)
+    sigs: Dict[str, List[List[Tuple[str, Optional[str]]]]] = {}
+    for m_def in re.finditer(r"^[ \t]+def[ \t]+([A-Za-z0-9_]+)[ \t]*\((.*?)\)", body, re.M | re.S):
+        name = m_def.group(1)
+        if name.startswith("_"):
+            continue
+        parsed: List[Tuple[str, Optional[str]]] = []
+        for raw_p in _split_top_level_params(m_def.group(2)):
+            p = re.sub(r"\s+", " ", raw_p).strip()
+            if p in ("self", "mut self", "var self", "out self", "/", "*") or p.startswith("self:"):
+                continue
+            if "=" in p:
+                lhs, rhs = p.split("=", 1)
+                pname = lhs.split(":", 1)[0].strip().split()[-1]
+                parsed.append((pname, _normalize_default_expr(rhs)))
+            else:
+                pname = p.split(":", 1)[0].strip().split()[-1]
+                parsed.append((pname, None))
+        sigs.setdefault(name, []).append(parsed)
+    return sigs
+
+
+def check_default_arg_parity(stage_path: Path, guest_path: Path) -> Tuple[List[str], List[str]]:
+    """Checks parameter-name and default-argument parity for every shared `Stage3D` method.
+
+    Returns `(errors, allowlisted_notes)`.
+    """
+    stage_sigs = extract_struct_method_signatures(stage_path, "Stage3D")
+    guest_sigs = extract_struct_method_signatures(guest_path, "Stage3D")
+    errors: List[str] = []
+    notes: List[str] = []
+
+    for name in sorted(set(stage_sigs) & set(guest_sigs)):
+        s_overloads = stage_sigs[name]
+        g_overloads = guest_sigs[name]
+        if len(s_overloads) != len(g_overloads):
+            errors.append(
+                f"{name}: overload count mismatch (stage={len(s_overloads)}, guest={len(g_overloads)})"
+            )
+            continue
+        for ov_idx, (s_params, g_params) in enumerate(zip(s_overloads, g_overloads)):
+            if len(s_params) != len(g_params):
+                errors.append(
+                    f"{name}[{ov_idx}]: parameter count mismatch (stage={len(s_params)}, guest={len(g_params)})"
+                )
+                continue
+            for (sp_name, sp_def), (gp_name, gp_def) in zip(s_params, g_params):
+                if sp_name != gp_name:
+                    errors.append(f"{name}: parameter name mismatch (stage='{sp_name}', guest='{gp_name}')")
+                    continue
+                if sp_def != gp_def:
+                    allowed = KNOWN_DEFAULT_DRIFT_ALLOWLIST.get((name, sp_name))
+                    if allowed is not None and allowed == (sp_def, gp_def):
+                        notes.append(f"{name}.{sp_name}: tracked legacy default drift (stage={sp_def}, guest={gp_def})")
+                    else:
+                        errors.append(
+                            f"{name}.{sp_name}: default argument mismatch (stage={sp_def!r}, guest={gp_def!r})"
+                        )
+    return errors, notes
+
+
 def render_bridge_block() -> str:
     return f"""{BEGIN_MARKER}
 @fieldwise_init
@@ -740,7 +851,7 @@ def _replace_marked_block(path: Path, new_block: str) -> bool:
 
 
 def check_behavior_parity(behavior_path: Path = BEHAVIOR_PATH) -> List[str]:
-    """Ensures native `BehaviorScene.set_color` and `set_emission` are not silent no-ops."""
+    """Ensures native `BehaviorScene.set_color` and `set_emission` forward to `set_material` and preserve existing materials."""
     issues: List[str] = []
     text = behavior_path.read_text(encoding="utf-8")
     for fn_name in ("set_color", "set_emission"):
@@ -757,6 +868,10 @@ def check_behavior_parity(behavior_path: Path = BEHAVIOR_PATH) -> List[str]:
             issues.append(f"BehaviorScene.{fn_name} is still a silent no-op on native branch")
         if "set_material" not in body:
             issues.append(f"BehaviorScene.{fn_name} does not forward to Stage3D.set_material on native branch")
+        if "_existing_material_asset" not in body and "ren.materials" not in body:
+            issues.append(
+                f"BehaviorScene.{fn_name} overwrites MaterialAsset instead of preserving existing material properties"
+            )
     return issues
 
 
@@ -785,11 +900,13 @@ def run_check(root: Path = ROOT) -> Dict[str, object]:
         if actual != expected:
             drift_files.append(path.relative_to(root).as_posix())
 
+    default_arg_issues, default_arg_allowlisted = check_default_arg_parity(stage_p, guest_p)
     behavior_issues = check_behavior_parity(behavior_p)
     ok = (
         len(uncategorized_missing) == 0
         and len(missing_v6_bridged) == 0
         and len(drift_files) == 0
+        and len(default_arg_issues) == 0
         and len(behavior_issues) == 0
     )
     return {
@@ -801,6 +918,8 @@ def run_check(root: Path = ROOT) -> Dict[str, object]:
         "uncategorized_missing": uncategorized_missing,
         "missing_v6_bridged": missing_v6_bridged,
         "drift_files": drift_files,
+        "default_arg_issues": default_arg_issues,
+        "default_arg_allowlisted": default_arg_allowlisted,
         "behavior_issues": behavior_issues,
     }
 
@@ -834,7 +953,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(
             f"[gen_sketch_bridge] {status}: Stage3D={report['stage_public_methods']} "
             f"guest={report['guest_public_methods']} v6_bridged={report['v6_bridged_methods']} "
-            f"host_only={report['host_only_allowlisted']}"
+            f"host_only={report['host_only_allowlisted']} default_arg_issues={len(report['default_arg_issues'])}"
         )
         if report["uncategorized_missing"]:
             print("  Uncategorized missing Stage3D methods:", ", ".join(report["uncategorized_missing"]))
@@ -842,6 +961,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("  Missing V6 bridged methods:", ", ".join(report["missing_v6_bridged"]))
         if report["drift_files"]:
             print("  Generated block drift in:", ", ".join(report["drift_files"]))
+        if report["default_arg_issues"]:
+            for issue in report["default_arg_issues"]:
+                print("  Default-arg parity issue:", issue)
         if report["behavior_issues"]:
             for issue in report["behavior_issues"]:
                 print("  BehaviorScene parity issue:", issue)

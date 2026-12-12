@@ -1016,6 +1016,7 @@ def _normalize_argv(argv: Sequence[str]) -> List[str]:
 # ---------------------------------------------------------------------------
 
 FLINT_CLI_VERSION = "5.0.0"
+DEFAULT_PROJECT_TEMPLATE = "studio-game"
 PROJECT_TEMPLATES = (
     "sketch",
     "web-interactive",
@@ -1024,7 +1025,7 @@ PROJECT_TEMPLATES = (
     "plugin-kit",
 )
 PUBLISH_TARGETS = ("web", "pwa", "steamdeck", "appimage", "flatpak", "itch", "windows", "macos", "server")
-CLI_SUBCOMMANDS = ("furnish", "acvd", "picture-world", "new", "pkg", "publish", "ci-plan", "fuzz", "cache-prune", "toml-get", "models", "charpipe", "vfx", "studies", "visualize", "cad", "rig", "game", "meshqa", "pbr", "bench3d", "dxf", "video", "vmesh", "reel", "sfm", "plan", "impostor", "city", "vsix", "relay", "doctor", "sdk-root", "version")
+CLI_SUBCOMMANDS = ("furnish", "acvd", "picture-world", "new", "run", "test", "pkg", "publish", "ci-plan", "fuzz", "cache-prune", "toml-get", "models", "charpipe", "vfx", "studies", "visualize", "cad", "rig", "game", "meshqa", "pbr", "bench3d", "dxf", "video", "vmesh", "reel", "sfm", "plan", "impostor", "city", "vsix", "relay", "doctor", "sdk-root", "version")
 DELEGATED_FLINT_SH_COMMANDS = (
     "art-review",
     "first-art-edit",
@@ -1036,12 +1037,10 @@ DELEGATED_FLINT_SH_COMMANDS = (
     "build",
     "pkg-cache",
     "clean",
-    "run",
     "play",
     "preview",
     "package",
     "pack",
-    "test",
     "cycles",
     "kms",
     "kms3d",
@@ -1179,7 +1178,29 @@ _STUDIO_GAME_MAIN_MOJO = '"""Flint Engine v5 game: __FLINT_APP_NAME__.\n\n`add_g
 
 def _common_project_files(app_name: str, template: str) -> Dict[str, str]:
     """Common `pixi.toml` and `.gitignore` emitted for every `flint new` template."""
-    task_cmd = "bash tools/run.sh" if template == "studio-game" else ("flint sketch main.mojo" if template in ("sketch", "web-interactive") else "flint run")
+    if template == "plugin-kit":
+        tasks_block = (
+            "[tasks]\n"
+            'test = "flint test"\n'
+            'verify = "flint pkg verify"\n'
+        )
+    elif template == "studio-game":
+        tasks_block = (
+            "[tasks]\n"
+            'play = "bash tools/run.sh"\n'
+            'play-fast = "flint run --fast"\n'
+        )
+    elif template in ("sketch", "web-interactive"):
+        tasks_block = (
+            "[tasks]\n"
+            'play = "flint sketch main.mojo"\n'
+        )
+    else:
+        tasks_block = (
+            "[tasks]\n"
+            'play = "flint run"\n'
+            'play-fast = "flint run --fast"\n'
+        )
     pixi_toml = (
         "[workspace]\n"
         f'name = "{app_name}"\n'
@@ -1189,8 +1210,7 @@ def _common_project_files(app_name: str, template: str) -> Dict[str, str]:
         'platforms = ["linux-64", "linux-aarch64"]\n\n'
         "[dependencies]\n"
         'mojo = ">=1.2.0,<1.3"\n\n'
-        "[tasks]\n"
-        f'play = "{task_cmd}"\n'
+        + tasks_block
     )
     gitignore = (
         "build/\n"
@@ -1792,7 +1812,7 @@ def _ide_and_mcp_files(project_name: str, template: str, sdk_root: Path, flint_v
 def scaffold_project(
     target_dir: Path,
     *,
-    template: str = "sketch",
+    template: str = DEFAULT_PROJECT_TEMPLATE,
     name: str = "",
     flint_version: str = "^5.0",
     sdk_root: Path = ROOT,
@@ -1845,9 +1865,9 @@ def _cmd_new(argv: Sequence[str]) -> int:
     p.add_argument(
         "--template",
         "-t",
-        default="sketch",
+        default=DEFAULT_PROJECT_TEMPLATE,
         choices=PROJECT_TEMPLATES,
-        help="Project template (default: sketch).",
+        help=f"Project template (default: {DEFAULT_PROJECT_TEMPLATE}).",
     )
     p.add_argument("--name", default="", help="Override project display/package name.")
     p.add_argument("--flint-version", default="^5.0", help="Flint version constraint for flint.toml.")
@@ -4451,6 +4471,191 @@ def _cmd_vsix(argv: Sequence[str]) -> int:
     return 0
 
 
+_ENGINE_TEST_SUBCOMMANDS = frozenset({
+    "unit",
+    "e2e",
+    "v5",
+    "studio",
+    "e2e-studio",
+    "e2e-creative-3d",
+    "--check-orphans",
+    "--list-studio-suites",
+    "all",
+})
+
+
+def _cmd_run(argv: Sequence[str], *, root: Path = ROOT) -> int:
+    """Builds and runs a Flint project (`flint run [--fast|-O1|--debug|-O0|--release|-O3] [-- <args>]`)."""
+    p = argparse.ArgumentParser(
+        prog="flint run",
+        description="Build and run a Flint project defined by flint.toml.",
+    )
+    p.add_argument("--fast", "-O1", action="store_true", help="Compile at -O1 for fast dev iteration.")
+    p.add_argument("--debug", "-O0", action="store_true", help="Compile at -O0 for fastest compile.")
+    p.add_argument("--release", "-O3", action="store_true", help="Compile at -O3 (default).")
+    p.add_argument("--project", type=Path, default=None, help="Project directory containing flint.toml (default: cwd).")
+    p.add_argument("--dry-run", action="store_true", help="Print build/run plan without compiling or executing.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output (with --dry-run).")
+    args, passthrough = p.parse_known_args(argv)
+    if passthrough and passthrough[0] == "--":
+        passthrough = passthrough[1:]
+
+    opt = "-O1" if args.fast else ("-O0" if args.debug else "-O3")
+    proj_dir = (args.project if args.project is not None else Path.cwd()).resolve()
+    toml_path = proj_dir / "flint.toml"
+    if not toml_path.is_file():
+        sys.stderr.write(f"[flint run] ERROR: No flint.toml found in {proj_dir}.\n")
+        return 1
+
+    parsed_toml = _parse_simple_toml(toml_path)
+    proj_sec = parsed_toml.get("project", {})
+    proj_name = proj_sec.get("name") or proj_dir.name
+    proj_entry = proj_sec.get("entry") or "src/main.mojo"
+    cmd = ["bash", str(root / "tools" / "flint.sh"), "run", opt]
+    if passthrough:
+        cmd.append("--")
+        cmd.extend(passthrough)
+
+    if args.dry_run:
+        payload = {
+            "ok": True,
+            "command": "run",
+            "project_dir": str(proj_dir),
+            "name": proj_name,
+            "entry": proj_entry,
+            "opt": opt,
+            "fast": args.fast,
+            "cmd": cmd,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"[flint run] dry-run: {proj_name} ({proj_entry}, {opt})")
+        return 0
+
+    proc = subprocess.run(cmd, cwd=str(proj_dir), check=False)
+    return int(proc.returncode)
+
+
+def _cmd_test(argv: Sequence[str], *, root: Path = ROOT) -> int:
+    """Runs project-local `tests/test_*.mojo` suites or delegates engine test suites to `tools/flint.sh test`."""
+    raw = list(argv)
+    if raw and raw[0] in _ENGINE_TEST_SUBCOMMANDS:
+        return _delegate_flint_sh("test", raw, root=root)
+
+    p = argparse.ArgumentParser(
+        prog="flint test",
+        description="Compile and run project tests (`tests/test_*.mojo`), or engine suites (`unit|e2e|v5|studio`).",
+    )
+    p.add_argument("--project", type=Path, default=None, help="Project directory containing flint.toml (default: cwd).")
+    p.add_argument("--fast", "-O1", action="store_true", help="Compile tests at -O1 (default for project tests).")
+    p.add_argument("--debug", "-O0", action="store_true", help="Compile tests at -O0.")
+    p.add_argument("--release", "-O3", action="store_true", help="Compile tests at -O3.")
+    p.add_argument("--filter", default="", help="Only run test files whose stem contains this substring.")
+    p.add_argument("--dry-run", action="store_true", help="List discovered project tests and compile commands without executing.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(raw)
+
+    proj_dir = (args.project if args.project is not None else Path.cwd()).resolve()
+    resolved_root = root.resolve()
+    is_project = (args.project is not None) or (proj_dir != resolved_root and (proj_dir / "flint.toml").is_file())
+    if not is_project:
+        return _delegate_flint_sh("test", raw, root=root)
+
+    toml_path = proj_dir / "flint.toml"
+    if not toml_path.is_file():
+        sys.stderr.write(f"[flint test] ERROR: No flint.toml found in {proj_dir}.\n")
+        return 1
+
+    tests_dir = proj_dir / "tests"
+    discovered = sorted(tests_dir.glob("test_*.mojo")) if tests_dir.is_dir() else []
+    if args.filter:
+        discovered = [t for t in discovered if args.filter in t.stem]
+    if not discovered:
+        msg = f"[flint test] No matching tests/test_*.mojo found in {proj_dir}."
+        if args.json:
+            print(json.dumps({"ok": False, "command": "test", "project_dir": str(proj_dir), "tests": [], "error": msg}, indent=2))
+        else:
+            sys.stderr.write(msg + "\n")
+        return 1
+
+    opt = "-O3" if args.release else ("-O0" if args.debug else "-O1")
+    parsed_toml = _parse_simple_toml(toml_path)
+    eng_sec = parsed_toml.get("engine", {})
+    werror_val = eng_sec.get("werror", "true").lower()
+    det_fp_val = eng_sec.get("deterministic_fp", "true").lower()
+
+    build_dir = proj_dir / "build" / "tests"
+    plan_items: List[Dict[str, Any]] = []
+    for test_src in discovered:
+        out_bin = build_dir / test_src.stem
+        inc_flags = ["-I", str(resolved_root / "src")]
+        if (proj_dir / "src").is_dir():
+            inc_flags.extend(["-I", str(proj_dir / "src")])
+        if tests_dir.is_dir():
+            inc_flags.extend(["-I", str(tests_dir)])
+        if (proj_dir / ".flint" / "packages").is_dir():
+            inc_flags.extend(["-I", str(proj_dir / ".flint" / "packages")])
+        cmd = ["mojo", "build", str(test_src), *inc_flags, opt]
+        if det_fp_val != "false":
+            cmd.extend(["--fp-mode", "contract=off"])
+        if werror_val != "false":
+            cmd.append("--Werror")
+        cmd.extend(["-o", str(out_bin)])
+        plan_items.append({
+            "name": test_src.stem,
+            "source": str(test_src),
+            "binary": str(out_bin),
+            "build_cmd": cmd,
+        })
+
+    if args.dry_run:
+        payload = {
+            "ok": True,
+            "command": "test",
+            "project_dir": str(proj_dir),
+            "opt": opt,
+            "tests": plan_items,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"[flint test] dry-run ({opt}): {len(plan_items)} test(s) in {proj_dir}")
+            for it in plan_items:
+                print(f"  - {it['name']}: {' '.join(it['build_cmd'])}")
+        return 0
+
+    try:
+        mojo_bin, mojo_env = _resolve_mojo_env(resolved_root)
+    except FileNotFoundError as exc:
+        sys.stderr.write(f"[flint test] ERROR: {exc}\n")
+        return 1
+    _ensure_build_stamp(mojo_bin, mojo_env, resolved_root)
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    results: List[Dict[str, Any]] = []
+    failed = 0
+    for it in plan_items:
+        bcmd = [mojo_bin, *it["build_cmd"][1:]]
+        bproc = subprocess.run(bcmd, cwd=str(proj_dir), env=mojo_env, capture_output=args.json, text=True, check=False)
+        if bproc.returncode != 0:
+            failed += 1
+            results.append({"name": it["name"], "status": "build_failed", "rc": bproc.returncode})
+            continue
+        rproc = subprocess.run([it["binary"], *extra], cwd=str(proj_dir), env=mojo_env, capture_output=args.json, text=True, check=False)
+        if rproc.returncode != 0:
+            failed += 1
+            results.append({"name": it["name"], "status": "failed", "rc": rproc.returncode})
+        else:
+            results.append({"name": it["name"], "status": "passed", "rc": 0})
+
+    if args.json:
+        print(json.dumps({"ok": failed == 0, "command": "test", "project_dir": str(proj_dir), "opt": opt, "results": results}, indent=2))
+    else:
+        print(f"[flint test] {len(results) - failed}/{len(results)} passed ({opt})")
+    return 0 if failed == 0 else 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] in CLI_SUBCOMMANDS:
@@ -4467,6 +4672,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return build_picture_world(rest)
         if sub == "new":
             return _cmd_new(rest)
+        if sub == "run":
+            return _cmd_run(rest)
+        if sub == "test":
+            return _cmd_test(rest)
         if sub == "pkg":
             return _cmd_pkg(rest)
         if sub == "publish":

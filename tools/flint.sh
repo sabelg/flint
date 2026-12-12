@@ -186,15 +186,18 @@ validate_project_flint_version() {
 
 compute_opt_tag() {
     local opt="${1:--O3}"
-    local stamp_file="${ROOT}/src/flint/core/build_stamp.mojo"
-    local stamp_sig="missing"
-    if [[ -f "$stamp_file" ]]; then
-        stamp_sig="$(sha256sum "$stamp_file" 2>/dev/null | awk '{print substr($1, 1, 16)}' || true)"
-        [[ -n "$stamp_sig" ]] || stamp_sig="present"
-    fi
     local opt_tag="${opt}|relinc_v2|werror=${FLINT_WERROR:-1}|fp=${FLINT_DETERMINISTIC_FP:-1}|strip=${FLINT_STRIP_SOURCE_PATHS:-0}|mojopkg=${FLINT_USE_MOJOPKG:-0}|gc=${FLINT_GC_SECTIONS:-0}"
     [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || opt_tag+="|lines=1"
-    opt_tag+="|stamp=${stamp_sig}"
+    # Exclude build_stamp.mojo by default so regenerating build provenance does not bust every cached binary.
+    if [[ "${FLINT_STAMP_IN_OPT_TAG:-0}" == "1" ]]; then
+        local stamp_file="${ROOT}/src/flint/core/build_stamp.mojo"
+        local stamp_sig="missing"
+        if [[ -f "$stamp_file" ]]; then
+            stamp_sig="$(sha256sum "$stamp_file" 2>/dev/null | awk '{print substr($1, 1, 16)}' || true)"
+            [[ -n "$stamp_sig" ]] || stamp_sig="present"
+        fi
+        opt_tag+="|stamp=${stamp_sig}"
+    fi
     printf '%s' "$opt_tag"
 }
 
@@ -211,10 +214,9 @@ is_binary_fresh() {
     local prev_opt
     prev_opt="$(cat "${out}.opt" 2>/dev/null || true)"
     [[ "$prev_opt" == "$opt_tag" ]] || return 1
-    [[ "$src" -nt "$out" ]] && return 1
 
-    # v6: Transitive Mojo import-graph freshness check (invalidates only targets whose actual
-    # transitive imports changed, with safe fallback to src/-wide mtime scan if parsing fails).
+    # v6: Transitive Mojo import-graph freshness check using content SHA-256 manifests (survives
+    # CI cache restores where checkout mtimes reset), with safe fallback to mtime scan on error.
     if [[ "${FLINT_NAIVE_FRESHNESS:-0}" != "1" ]] && command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT}/tools/flint_import_graph.py" ]]; then
         local ig_args=(
             "${ROOT}/tools/flint_import_graph.py"
@@ -242,6 +244,8 @@ is_binary_fresh() {
         fi
         # Exit code >= 2 indicates parse/resolution error: fall through to conservative scan.
     fi
+
+    [[ "$src" -nt "$out" ]] && return 1
 
     local hit
     hit="$(find "${ROOT}/src" -name '*.mojo' ! -name 'build_stamp.mojo' -newer "$out" -print -quit 2>/dev/null || true)"
@@ -295,7 +299,10 @@ compile_mojo() {
     local inc_args=()
     if [[ "${FLINT_USE_MOJOPKG:-0}" == "1" && -d "${ROOT}/build/pkgs" ]]; then
         local has_pkg=0
-        if compgen -G "${ROOT}/build/pkgs/*.mojoc" >/dev/null 2>&1 || compgen -G "${ROOT}/build/pkgs/*.mojopkg" >/dev/null 2>&1; then
+        if compgen -G "${ROOT}/build/pkgs/flint/*.mojoc" >/dev/null 2>&1 \
+            || compgen -G "${ROOT}/build/pkgs/flint/*.mojopkg" >/dev/null 2>&1 \
+            || compgen -G "${ROOT}/build/pkgs/*.mojoc" >/dev/null 2>&1 \
+            || compgen -G "${ROOT}/build/pkgs/*.mojopkg" >/dev/null 2>&1; then
             has_pkg=1
         fi
         if [[ "$has_pkg" -eq 1 ]]; then
@@ -354,15 +361,36 @@ compile_mojo() {
     mv -f "$tmp" "$out"
     mv -f "$opt_tmp" "${out}.opt"
     rm -rf "$stage_dir"
+    if [[ "${FLINT_NAIVE_FRESHNESS:-0}" != "1" ]] && command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT}/tools/flint_import_graph.py" ]]; then
+        local wm_args=(
+            "${ROOT}/tools/flint_import_graph.py"
+            "write-manifest"
+            "--entry" "$src"
+            "--out" "$out"
+            "--exclude-build-stamp"
+            "-I" "${ROOT}/src"
+        )
+        if [[ "$extra_inc" == "__DEFAULT_TESTS__" ]]; then
+            wm_args+=("-I" "${ROOT}/tests")
+        elif [[ -n "$extra_inc" && -d "$extra_inc" ]]; then
+            wm_args+=("-I" "$extra_inc")
+        fi
+        local wm_pkg
+        for wm_pkg in "${CALLER_PWD}/.flint/packages" "${ROOT}/.flint/packages"; do
+            [[ -d "$wm_pkg" ]] && wm_args+=("-I" "$wm_pkg")
+        done
+        python3 "${wm_args[@]}" >/dev/null 2>&1 || true
+    fi
 }
 
 # Layered `.mojoc`/`.mojopkg` precompilation cache (`bash tools/flint.sh pkg-cache`).
-# Precompiles core Flint subsystem layers into `build/pkgs/<layer>.mojoc` (with `.mojopkg` symlinks)
-# using Mojo 1.2's `mojo precompile` (or `mojo package` on older CLIs).
+# Precompiles core Flint subsystem layers into `build/pkgs/flint/<layer>.mojoc` (with `.mojopkg`
+# symlinks and `build/pkgs/flint/__init__.mojo`) so `-I build/pkgs` preserves `flint.<layer>` imports.
 cmd_pkg_cache() {
     resolve_mojo
     write_build_stamp "$MOJO_BIN"
     local pkg_root="${ROOT}/build/pkgs"
+    local ns_root="${pkg_root}/flint"
     local stage_root="${pkg_root}/.stage"
     local layers=()
     local clean_first=0
@@ -374,7 +402,7 @@ cmd_pkg_cache() {
             --verify) verify_only=1; shift ;;
             -h|--help)
                 echo "Usage: bash tools/flint.sh pkg-cache [core|assets|physics|audio|render|studio ...] [--clean] [--verify]"
-                echo "  Precompiles layered Flint subsystem packages into build/pkgs/*.mojoc (+ *.mojopkg symlinks)."
+                echo "  Precompiles layered Flint subsystem packages into build/pkgs/flint/*.mojoc (+ *.mojopkg symlinks)."
                 return 0
                 ;;
             *) layers+=("$1"); shift ;;
@@ -386,7 +414,10 @@ cmd_pkg_cache() {
     if [[ "$clean_first" -eq 1 ]]; then
         rm -rf "$pkg_root"
     fi
-    mkdir -p "$pkg_root" "$stage_root"
+    mkdir -p "$pkg_root" "$ns_root" "$stage_root"
+    if [[ ! -f "${ns_root}/__init__.mojo" ]]; then
+        printf '"""Flint precompiled subsystem namespace package."""\n' > "${ns_root}/__init__.mojo"
+    fi
 
     local mojo_sub="precompile"
     local ext="mojoc"
@@ -410,23 +441,23 @@ cmd_pkg_cache() {
             echo "[Flint PkgCache] WARN: unknown layer '${layer}' (${src_dir} missing); skipping." >&2
             continue
         fi
-        local out_pkg="${pkg_root}/${layer}.${ext}"
-        local out_alias="${pkg_root}/${layer}.mojopkg"
+        local out_pkg="${ns_root}/${layer}.${ext}"
+        local out_alias="${ns_root}/${layer}.mojopkg"
         if [[ "$verify_only" -eq 1 ]]; then
             if [[ -s "$out_pkg" ]]; then
-                echo "[Flint PkgCache] [OK]   ${layer} -> ${out_pkg#${ROOT}/} ($(stat -c%s "$out_pkg" 2>/dev/null || echo 0) bytes)"
+                echo "[Flint PkgCache] [OK]   flint/${layer} -> ${out_pkg#${ROOT}/} ($(stat -c%s "$out_pkg" 2>/dev/null || echo 0) bytes)"
             else
-                echo "[Flint PkgCache] [MISS] ${layer} (${out_pkg#${ROOT}/})"
+                echo "[Flint PkgCache] [MISS] flint/${layer} (${out_pkg#${ROOT}/})"
                 failed=$((failed + 1))
             fi
             continue
         fi
 
-        # Check freshness of all non-wasm .mojo files in this layer.
+        # Check recursive freshness of all non-wasm .mojo files in this layer (excluding build_stamp.mojo).
         local fresh=0
         if [[ -s "$out_pkg" && "${FLINT_FORCE_BUILD:-0}" != "1" ]]; then
             local newer
-            newer="$(find "$src_dir" -maxdepth 1 -name '*.mojo' ! -name '*wasm*' ! -name 'build_stamp.mojo' -newer "$out_pkg" -print -quit 2>/dev/null || true)"
+            newer="$(find "$src_dir" -type f -name '*.mojo' ! -name '*wasm*' ! -name 'build_stamp.mojo' -newer "$out_pkg" -print -quit 2>/dev/null || true)"
             [[ -z "$newer" ]] && fresh=1
         fi
         if [[ "$fresh" -eq 1 ]]; then
@@ -435,21 +466,22 @@ cmd_pkg_cache() {
             continue
         fi
 
-        local lstage="${stage_root}/${layer}"
+        local lstage="${stage_root}/flint/${layer}"
         rm -rf "$lstage"
         mkdir -p "$lstage"
-        local f
-        for f in "$src_dir"/*.mojo; do
-            [[ -f "$f" ]] || continue
-            [[ "$(basename "$f")" == *wasm* ]] && continue
-            ln -sf "$f" "${lstage}/$(basename "$f")"
-        done
+        # Recursively mirror all non-wasm .mojo files while preserving nested subpackage structure.
+        local f rel_f
+        while IFS= read -r -d '' f; do
+            rel_f="${f#${src_dir}/}"
+            mkdir -p "${lstage}/$(dirname "$rel_f")"
+            ln -sf "$f" "${lstage}/${rel_f}"
+        done < <(find "$src_dir" -type f -name '*.mojo' ! -name '*wasm*' -print0)
         if [[ ! -e "${lstage}/__init__.mojo" ]]; then
             printf '"""Flint precompiled %s layer package."""\n' "$layer" > "${lstage}/__init__.mojo"
         fi
-        local tmp_pkg="${pkg_root}/.${layer}.tmp.${ext}"
+        local tmp_pkg="${ns_root}/.${layer}.tmp.${ext}"
         rm -f "$tmp_pkg"
-        echo "[Flint PkgCache] Precompiling layer '${layer}' -> build/pkgs/${layer}.${ext} ..."
+        echo "[Flint PkgCache] Precompiling layer 'flint/${layer}' -> build/pkgs/flint/${layer}.${ext} ..."
         if "$MOJO_BIN" "$mojo_sub" "$lstage" -I "${ROOT}/src" -o "$tmp_pkg" >/dev/null 2>&1; then
             mv -f "$tmp_pkg" "$out_pkg"
             if [[ "$ext" != "mojopkg" ]]; then
@@ -459,7 +491,7 @@ cmd_pkg_cache() {
             echo "[Flint PkgCache] Cached ${out_pkg#${ROOT}/} ($(stat -c%s "$out_pkg" 2>/dev/null || echo 0) bytes)"
         else
             rm -f "$tmp_pkg"
-            echo "[Flint PkgCache] Note: layer '${layer}' requires source-mode elaboration (skipped .${ext} cache)."
+            echo "[Flint PkgCache] Note: layer 'flint/${layer}' requires source-mode elaboration (skipped .${ext} cache)."
             failed=$((failed + 1))
         fi
     done
@@ -473,17 +505,18 @@ cmd_pkg_cache() {
         python3 - "$pkg_root" "$mojo_ver" "${layers[@]}" <<'PY'
 import json, pathlib, sys
 pkg_root = pathlib.Path(sys.argv[1])
+ns_root = pkg_root / "flint"
 mojo_ver = sys.argv[2]
 layers = sys.argv[3:]
 entries = {}
 for layer in layers:
     for ext in ("mojoc", "mojopkg"):
-        p = pkg_root / f"{layer}.{ext}"
+        p = ns_root / f"{layer}.{ext}"
         if p.is_file():
-            entries[layer] = {"file": p.name, "bytes": p.stat().st_size}
+            entries[f"flint/{layer}"] = {"file": f"flint/{p.name}", "bytes": p.stat().st_size}
             break
 (pkg_root / "manifest.json").write_text(
-    json.dumps({"mojo_version": mojo_ver, "layers": entries}, indent=2) + "\n",
+    json.dumps({"mojo_version": mojo_ver, "namespace": "flint", "layers": entries}, indent=2) + "\n",
     encoding="utf-8",
 )
 PY
@@ -816,6 +849,44 @@ cmd_build() {
 }
 
 cmd_run() {
+    local run_opt="-O3"
+    local run_args=()
+    local passthrough=0
+    while [[ $# -gt 0 ]]; do
+        if [[ "$passthrough" -eq 1 ]]; then
+            run_args+=("$1")
+            shift
+            continue
+        fi
+        case "$1" in
+            --fast|-O1)
+                run_opt="-O1"
+                shift
+                ;;
+            --debug|-O0)
+                run_opt="-O0"
+                shift
+                ;;
+            --release|-O3)
+                run_opt="-O3"
+                shift
+                ;;
+            -h|--help)
+                echo "Usage: flint run [--fast|-O1|--debug|-O0|--release|-O3] [-- <game args...>]"
+                echo "  Builds and runs the Flint project defined by ./flint.toml."
+                return 0
+                ;;
+            --)
+                passthrough=1
+                shift
+                ;;
+            *)
+                passthrough=1
+                run_args+=("$1")
+                shift
+                ;;
+        esac
+    done
     if [[ ! -f "${CALLER_PWD}/flint.toml" ]]; then
         echo "[Flint] ERROR: No flint.toml found in ${CALLER_PWD}. Run from a scaffolded Flint game directory or use 'play'/'world'/'studio'." >&2
         return 1
@@ -836,11 +907,11 @@ cmd_run() {
     [[ "$toml_werror" == "false" ]] && eff_werror="0"
     [[ "$toml_det_fp" == "false" ]] && eff_det_fp="0"
     local bin="${CALLER_PWD}/build/${proj_name}"
-    echo "[Flint] Building ${proj_name} (${proj_entry}) -> ${bin} ..."
+    echo "[Flint] Building ${proj_name} (${proj_entry}, ${run_opt}) -> ${bin} ..."
     FLINT_WERROR="$eff_werror" FLINT_DETERMINISTIC_FP="$eff_det_fp" \
-        compile_mojo "${CALLER_PWD}/${proj_entry}" "$bin" "-O3" "${CALLER_PWD}/src"
+        compile_mojo "${CALLER_PWD}/${proj_entry}" "$bin" "$run_opt" "${CALLER_PWD}/src"
     cd "$CALLER_PWD"
-    exec "$bin" "$@"
+    exec "$bin" "${run_args[@]}"
 }
 
 cmd_pack() {
@@ -1094,6 +1165,14 @@ run_v5_suites() {
 
 cmd_test() {
     local sub="${1:-}"
+    if [[ "$CALLER_PWD" != "$ROOT" && -f "${CALLER_PWD}/flint.toml" ]]; then
+        case "$sub" in
+            ""|--fast|-O1|--debug|-O0|--release|-O3|--filter|-h|--help)
+                python3 "${ROOT}/tools/flint_cli.py" test --project "$CALLER_PWD" "$@"
+                return $?
+                ;;
+        esac
+    fi
     if [[ "$sub" == "--list-studio-suites" ]]; then
         printf '%s\n' "${STUDIO_TEST_SUITES[@]}"
         return 0
@@ -1853,6 +1932,10 @@ cmd_gate() {
     echo "============================================================"
     cmd_sync --verify
     verify_no_orphan_tests
+    if [[ -f "${ROOT}/tools/gen_sketch_bridge.py" ]] && command -v python3 >/dev/null 2>&1; then
+        echo "[Flint Gate] Verifying Stage3D <-> guest bridge & signature parity (tools/gen_sketch_bridge.py --check)..."
+        python3 "${ROOT}/tools/gen_sketch_bridge.py" --check
+    fi
     echo "[Flint Gate] Verifying zero flint.ml imports in non-ML core subsystems (allowlist: src/flint/procedural/sdf_gpu.mojo)..."
     local ml_leaks=""
     ml_leaks="$(grep -rnE '^[[:space:]]*(from|import)[[:space:]]+flint\.ml\b' \
@@ -2665,11 +2748,16 @@ EOF
 }
 
 cmd_new() (
-    local dest="${1:-}"
-    if [[ -z "$dest" ]]; then
-        echo "Usage: tools/flint.sh new <target_directory>" >&2
+    local first="${1:-}"
+    if [[ -z "$first" ]]; then
+        echo "Usage: tools/flint.sh new <target_directory> [--template <name>] [--force]" >&2
         exit 1
     fi
+    if [[ "$first" == "-h" || "$first" == "--help" ]]; then
+        python3 "${ROOT}/tools/flint_cli.py" new --help
+        return $?
+    fi
+    local dest="$first"
     shift
     if [[ "$dest" != /* ]]; then
         dest="${CALLER_PWD}/${dest}"
@@ -2678,28 +2766,40 @@ cmd_new() (
         echo "[Flint] Target path exists and is not a directory: $dest" >&2
         return 1
     fi
+    local has_force=0
+    local has_template=0
+    local has_help=0
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --force) has_force=1 ;;
+            --template|-t|--template=*) has_template=1 ;;
+            -h|--help) has_help=1 ;;
+        esac
+    done
+    if [[ "$has_help" -eq 1 ]]; then
+        python3 "${ROOT}/tools/flint_cli.py" new --help
+        return $?
+    fi
     mkdir -p -- "$dest"
     local scaffold_lock scaffold_path
     exec {scaffold_lock}<"$dest"
     flock -x "$scaffold_lock"
-    for scaffold_path in flint.toml pixi.toml .gitignore README.md src/main.mojo src/gameplay.mojo assets/main.flscn tools/run.sh; do
-        if [[ -e "$dest/$scaffold_path" || -L "$dest/$scaffold_path" ]]; then
-            echo "[Flint] Existing project file would be overwritten: $dest/$scaffold_path" >&2
-            return 1
-        fi
-    done
     for scaffold_path in src assets tools; do
         if [[ -L "$dest/$scaffold_path" || ( -e "$dest/$scaffold_path" && ! -d "$dest/$scaffold_path" ) ]]; then
             echo "[Flint] Project directory is occupied: $dest/$scaffold_path" >&2
             return 1
         fi
     done
+    if [[ "$has_force" -eq 0 ]]; then
+        for scaffold_path in flint.toml pixi.toml .gitignore README.md src/main.mojo src/gameplay.mojo assets/main.flscn tools/run.sh; do
+            if [[ -e "$dest/$scaffold_path" || -L "$dest/$scaffold_path" ]]; then
+                echo "[Flint] Existing project file would be overwritten: $dest/$scaffold_path" >&2
+                return 1
+            fi
+        done
+    fi
 
-    local has_template=0
-    local arg
-    for arg in "$@"; do
-        [[ "$arg" == "--template" || "$arg" == "-t" || "$arg" == --template=* ]] && has_template=1
-    done
     local cli_args=("${ROOT}/tools/flint_cli.py" "new" "$dest" "--pin-commit" "--preserve-raw-name")
     [[ "$has_template" -eq 0 ]] && cli_args+=("--template" "studio-game")
     cli_args+=("$@")

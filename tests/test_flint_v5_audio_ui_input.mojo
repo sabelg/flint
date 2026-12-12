@@ -181,7 +181,18 @@ from flint.text.shaper import FontFallbackChain, TextShaper, shape_text
 from flint.text.line_break import wrap_shaped
 from flint.text.rich_text import parse_rich, layout_rich, layout_rich_shaped
 from flint.render.font import SdfFont
-from flint.platform.os import is_directory, make_dirs, read_bytes, remove_file, write_bytes
+from flint.platform.os import (
+    is_directory,
+    is_symlink,
+    last_errno,
+    make_dirs,
+    os_join_thread,
+    os_sleep_ms,
+    os_spawn_thread,
+    read_bytes,
+    remove_file,
+    write_bytes,
+)
 from flint.app.engine_app import AppConfig, EngineApp
 from flint.assets.cooker_v2 import cook_workspace
 from flint.assets.server import AssetServer
@@ -219,11 +230,24 @@ from flint.input import (
     InputContext,
     InputMap,
 )
+from flint.input.plugin import InputPlugin, InputStateResource
 from flint.net import NetTransport, UdpSocket
-from flint.platform.macos_audio import MacOsAudio
+from flint.platform.logind import (
+    LOGIND_EVENT_PAUSE_DEVICE,
+    LOGIND_EVENT_RESUME_DEVICE,
+    LogindDeviceEvent,
+)
+from flint.platform.macos_audio import MacOsAudio, MacOsAudioUnitSink, macos_parse_coreaudio_device_id
 from flint.platform.macos_window import CocoaWindow
-from flint.platform.traits import AudioBackend, WindowBackend
-from flint.platform.win32_audio import Win32Audio
+from flint.platform.traits import (
+    AudioBackend,
+    LIFECYCLE_PAUSE,
+    LIFECYCLE_RESUME,
+    LIFECYCLE_SURFACE_LOST,
+    LIFECYCLE_SURFACE_RESTORED,
+    WindowBackend,
+)
+from flint.platform.win32_audio import Win32Audio, Win32WasapiSink
 from flint.platform.win32_window import Win32Window
 
 comptime TAU64: Float64 = 6.283185307179586
@@ -4867,6 +4891,109 @@ def test_t5_audio_plugin_flpk_vfs_resolution() raises:
         _ = external_call["system", Int32](cmd.as_c_string_span())
 
 
+def _w1c_worker_entry(arg: Int) abi("C") -> Int:
+    if arg != 0:
+        Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=arg)[unsafe_offset=0] = Int32(0x1C77)
+    return 0
+
+
+def test_w1c_platform_os_haptics_and_desktop_cutover() raises:
+    # 1. Cross-platform os_sleep_ms + os_spawn_thread / os_join_thread + ABI-safe is_directory/is_symlink
+    var t0 = get_time()
+    os_sleep_ms(2)
+    assert_true(get_time() >= t0)
+
+    var flag = List[Int32](length=1, fill=0)
+    comptime WorkerFn = def(Int) thin abi("C") -> Int
+    var fn_w: WorkerFn = _w1c_worker_entry
+    var entry_addr = Pointer(to=fn_w).unsafe_bitcast[Int]()[unsafe_offset=0]
+    var th = os_spawn_thread(entry_addr, Int(flag.unsafe_ptr()))
+    assert_true(th != UInt64(0), "os_spawn_thread must spawn a thread cleanly")
+    assert_true(os_join_thread(th), "os_join_thread must join cleanly")
+    assert_equal(flag[0], Int32(0x1C77))
+    assert_true(is_directory("/tmp"))
+    assert_false(is_symlink("/tmp"))
+    _ = last_errno()
+
+    # 2. WaylandWindow ephemeral proxy release via wl_display.delete_id & destroy_shared
+    var ww = WaylandWindow()
+    ww.bridge.track_proxy(42, 0x1001)
+    ww.bridge.track_proxy(43, 0x1002)
+    ww.bridge.track_proxy(44, 0x1003)
+    assert_equal(ww.bridge.tracked_proxy_count(), 3)
+    var del_pkt = List[UInt8](length=12, fill=0)
+    wl_put32(del_pkt, 0, 1)
+    wl_put16(del_pkt, 4, 1)
+    wl_put16(del_pkt, 6, 12)
+    wl_put32(del_pkt, 8, 42)
+    ww.handle_event(del_pkt, 1, 1, 12)
+    assert_equal(ww.bridge.tracked_proxy_count(), 2)
+    ww.buffers.append(43)
+    ww.buffer_busy.append(False)
+    ww.pool = 44
+    ww.destroy_shared()
+    assert_equal(ww.bridge.tracked_proxy_count(), 0)
+
+    # 3. KmsWindow logind VT-switch lifecycle & EvdevHub pause/resume ownership
+    var kms = KmsWindow()
+    kms.drm_major = 226
+    kms.drm_minor = 0
+    kms.width = 1920
+    kms.height = 1080
+    var pause_ev = LogindDeviceEvent()
+    pause_ev.kind = LOGIND_EVENT_PAUSE_DEVICE
+    pause_ev.major = 226
+    pause_ev.minor = 0
+    pause_ev.pause_type = "pause"
+    kms.handle_logind_event(pause_ev)
+    assert_true(kms.session_paused and kms.evdev_paused)
+    assert_equal(kms.poll_lifecycle_event().kind, LIFECYCLE_PAUSE)
+    assert_equal(kms.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_LOST)
+
+    var resume_ev = LogindDeviceEvent()
+    resume_ev.kind = LOGIND_EVENT_RESUME_DEVICE
+    resume_ev.major = 226
+    resume_ev.minor = 0
+    resume_ev.fd = -1
+    kms.handle_logind_event(resume_ev)
+    assert_false(kms.session_paused)
+    assert_false(kms.evdev_paused)
+    assert_equal(kms.poll_lifecycle_event().kind, LIFECYCLE_RESUME)
+    assert_equal(kms.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_RESTORED)
+
+    # 4. macOS CoreAudio HALOutput device ID parsing + Win32 WASAPI RT MMCSS hooks
+    assert_equal(macos_parse_coreaudio_device_id("coreaudio:42"), UInt32(42))
+    assert_equal(macos_parse_coreaudio_device_id("coreaudio:default"), UInt32(0))
+    assert_equal(macos_parse_coreaudio_device_id(""), UInt32(0))
+    var mac_au = MacOsAudioUnitSink()
+    assert_false(mac_au.open(48000, 256, "coreaudio:42"))
+    assert_equal(mac_au.selected_hal_device_id, UInt32(42))
+
+    var win_au = Win32WasapiSink()
+    assert_false(win_au.promote_rt_thread("Pro Audio"))
+    win_au.revert_rt_thread()
+    assert_false(win_au.mmcss_promoted)
+
+    var mac_w = CocoaWindow()
+    assert_false(mac_w.presents_on_gpu())
+    var win_w = Win32Window()
+    assert_false(win_w.presents_on_gpu())
+
+    # 5. InputPlugin ticks HapticBus.tick_haptics() each frame
+    var app = EngineApp(AppConfig(title="w1c_haptics", headless=True, worker_threads=0))
+    app.add_plugin(InputPlugin(enable_evdev=False))
+    app.startup()
+    var in_opt = app.resources.get_ptr_mut[InputStateResource]()
+    assert_true(Bool(in_opt))
+    assert_true(in_opt.value()[unsafe_offset=0].input.player_haptic_pulse(0, Float32(0.8), Float32(0.6), Float32(30.0)))
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(in_opt.value()[unsafe_offset=0].input.haptic_bus.slot_weak[0] > Float32(0.1))
+    for _ in range(4):
+        app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(in_opt.value()[unsafe_offset=0].input.haptic_bus.slot_weak[0], Float32(0.0))
+    app.shutdown()
+
+
 def main() raises:
     test_audio_clip_memory_lifetime()
     var t_start = get_time()
@@ -4904,6 +5031,8 @@ def main() raises:
     print("[PASS] (n) M3a InputMap Chord Specificity, os.is_directory & AudioServer stop_all/path_cache")
     test_t5_audio_plugin_flpk_vfs_resolution()
     print("[PASS] (o) Tier 5 AudioPlugin .flpk VFS Resolution (WAV & QOA from empty CWD)")
+    test_w1c_platform_os_haptics_and_desktop_cutover()
+    print("[PASS] (p) Wave 1C OS Threading/ABI, Wayland release_id, KMS/Evdev VT-Switch, macOS/Win32 Audio & InputPlugin Haptics")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)

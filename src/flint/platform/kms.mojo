@@ -825,6 +825,9 @@ struct KmsWindow(WindowBackend):
     var vt_switch_count: Int
     var input_majors: List[Int]
     var input_minors: List[Int]
+    var evdev_majors: List[Int]
+    var evdev_minors: List[Int]
+    var evdev_paused: Bool
     var lifecycle_queue: List[LifecycleEvent]
     var input_note: String
     var cursor_x: Float32
@@ -887,6 +890,9 @@ struct KmsWindow(WindowBackend):
         self.vt_switch_count = 0
         self.input_majors = List[Int]()
         self.input_minors = List[Int]()
+        self.evdev_majors = List[Int]()
+        self.evdev_minors = List[Int]()
+        self.evdev_paused = False
         self.lifecycle_queue = List[LifecycleEvent]()
         self.input_note = ""
         self.cursor_x = 0
@@ -949,6 +955,9 @@ struct KmsWindow(WindowBackend):
         self.vt_switch_count = move.vt_switch_count
         self.input_majors = move.input_majors^
         self.input_minors = move.input_minors^
+        self.evdev_majors = move.evdev_majors^
+        self.evdev_minors = move.evdev_minors^
+        self.evdev_paused = move.evdev_paused
         self.lifecycle_queue = move.lifecycle_queue^
         self.input_note = move.input_note^
         self.cursor_x = move.cursor_x
@@ -1429,7 +1438,12 @@ struct KmsWindow(WindowBackend):
                 self.input_majors.append(numbers[0])
                 self.input_minors.append(numbers[1])
                 kept += 1
+            elif fd >= 0 and self.evdev.adopt_fd(fd, "/dev/input/" + name, numbers[0], numbers[1]):
+                self.evdev_majors.append(numbers[0])
+                self.evdev_minors.append(numbers[1])
+                kept += 1
             elif fd >= 0:
+                close_fd(fd)
                 _ = self.logind.release_device(numbers[0], numbers[1])
         self.input_note = "input via logind: " + String(kept) + " devices"
 
@@ -1453,8 +1467,23 @@ struct KmsWindow(WindowBackend):
                 self.session_paused = True
                 self.focused = False
                 self.flip_pending = False
+                if not self.evdev_paused:
+                    if len(self.evdev_majors) == 0:
+                        self.evdev.close()
+                    else:
+                        for i in range(min(len(self.evdev_majors), len(self.evdev_minors))):
+                            _ = self.evdev.pause_device(self.evdev_majors[i], self.evdev_minors[i])
+                    self.evdev_paused = True
                 self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, ev.major)
                 self._push_lifecycle(LIFECYCLE_SURFACE_LOST, 0, 0, ev.minor)
+            else:
+                for i in range(min(len(self.input_majors), len(self.input_fds))):
+                    if self.input_majors[i] == ev.major and self.input_minors[i] == ev.minor:
+                        if self.input_fds[i] >= 0:
+                            close_fd(self.input_fds[i])
+                            self.input_fds[i] = -1
+                        break
+                _ = self.evdev.pause_device(ev.major, ev.minor)
         elif ev.kind == LOGIND_EVENT_RESUME_DEVICE:
             var is_drm = (
                 (self.drm_major >= 0 and ev.major == self.drm_major and ev.minor == self.drm_minor)
@@ -1471,20 +1500,27 @@ struct KmsWindow(WindowBackend):
                     _ = ioctl_value(self.drm_fd, DRM_IOCTL_SET_MASTER, 0)
                 self.session_paused = False
                 self.focused = True
+                if self.evdev_paused:
+                    self.evdev_paused = False
+                    if len(self.evdev_majors) == 0 and not self.using_logind:
+                        _ = self.evdev.discover_initial()
                 if not self.for_vulkan and len(self.fb_ids) == 2 and self.drm_fd >= 0:
                     _ = self.set_crtc(self.front)
                 self._push_lifecycle(LIFECYCLE_RESUME, self.width, self.height, ev.major)
                 self._push_lifecycle(LIFECYCLE_SURFACE_RESTORED, self.width, self.height, ev.minor)
             elif ev.fd >= 0:
-                # Re-adopt resumed evdev input device fd if we track this major:minor
+                # Re-adopt resumed evdev input or gamepad device fd if we track this major:minor
                 var matched = False
                 for i in range(min(len(self.input_majors), len(self.input_fds))):
                     if self.input_majors[i] == ev.major and self.input_minors[i] == ev.minor:
                         if self.input_fds[i] != ev.fd:
-                            close_fd(self.input_fds[i])
+                            if self.input_fds[i] >= 0:
+                                close_fd(self.input_fds[i])
                             self.input_fds[i] = ev.fd
                         matched = True
                         break
+                if not matched:
+                    matched = self.evdev.resume_device(ev.major, ev.minor, ev.fd)
                 if not matched:
                     close_fd(ev.fd)
 
@@ -1596,10 +1632,15 @@ struct KmsWindow(WindowBackend):
         if self.using_logind:
             for i in range(min(len(self.input_majors), len(self.input_minors))):
                 _ = self.logind.release_device(self.input_majors[i], self.input_minors[i])
+            for i in range(min(len(self.evdev_majors), len(self.evdev_minors))):
+                _ = self.logind.release_device(self.evdev_majors[i], self.evdev_minors[i])
             if self.drm_via_logind and self.drm_major >= 0 and self.drm_minor >= 0:
                 _ = self.logind.release_device(self.drm_major, self.drm_minor)
         self.input_majors.clear()
         self.input_minors.clear()
+        self.evdev_majors.clear()
+        self.evdev_minors.clear()
+        self.evdev_paused = False
         self.logind.close()  # logind also puts the VT back when control is released
         self.using_logind = False
         self.drm_via_logind = False
@@ -1783,6 +1824,8 @@ struct KmsWindow(WindowBackend):
     def read_evdev(mut self):
         var buf = List[UInt8](length=INPUT_EVENT_BYTES * 64, fill=0)
         for device in range(len(self.input_fds)):
+            if self.input_fds[device] < 0:
+                continue
             while True:
                 var count = Int(external_call["read", Int64](Int32(self.input_fds[device]), buf.unsafe_ptr(), Int64(len(buf))))
                 if count <= 0:

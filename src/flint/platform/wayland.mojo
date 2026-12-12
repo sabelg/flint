@@ -882,6 +882,11 @@ struct WaylandWindow(WindowBackend):
         self.next_id += 1
         return result
 
+    def _release_ephemeral_id(mut self, id: Int):
+        """Releases a tracked ephemeral proxy ID in `WaylandBridge` so `tracked_proxies` stays bounded."""
+        if id > 0:
+            _ = self.bridge.release_id(id)
+
     def write_all(mut self, mut data: List[UInt8]) -> Bool:
         if self.bridge.active():
             var sent = self.bridge.write_all(Int(data.unsafe_ptr()), len(data))
@@ -1443,10 +1448,13 @@ struct WaylandWindow(WindowBackend):
                 self.close_requested = True
             return
         if object == 1 and opcode == 1:
-            if size >= 12 and self.feedback_ids:
+            if size >= 12:
                 var id = wl_get32(pkt, 8)
-                if id in self.feedback_ids and id not in self.feedback_free:
-                    self.feedback_free.append(id)
+                if self.feedback_ids and id in self.feedback_ids:
+                    if id not in self.feedback_free:
+                        self.feedback_free.append(id)
+                else:
+                    self._release_ephemeral_id(id)
             return
         if self.feedback_ids and object in self.feedback_ids:
             if opcode == 1 and size >= 36:  # wp_presentation_feedback.presented
@@ -1792,6 +1800,7 @@ struct WaylandWindow(WindowBackend):
                     self.buffer_releases += 1
             return
         if object == self.frame_callback and opcode == 0:
+            self._release_ephemeral_id(object)
             self.frame_callback = 0
             return
         # Only awaited syncs are kept. Frame callbacks replaced before they fired, which
@@ -1801,6 +1810,7 @@ struct WaylandWindow(WindowBackend):
                 if self.awaiting_syncs[index] == object:
                     _ = self.awaiting_syncs.pop(index)
                     self.done_callbacks.append(object)
+                    self._release_ephemeral_id(object)
                     return
 
     def create_input_devices(mut self):
@@ -2212,10 +2222,12 @@ struct WaylandWindow(WindowBackend):
     def destroy_shared(mut self):
         for buffer in self.buffers:
             _ = self.empty_request(buffer, 0)
+            self._release_ephemeral_id(buffer)
         self.buffers.clear()
         self.buffer_busy.clear()
         if self.pool > 0:
             _ = self.empty_request(self.pool, 1)
+            self._release_ephemeral_id(self.pool)
             self.pool = 0
         close_fd(self.shared_fd)
         self.shared_fd = -1
@@ -2432,6 +2444,8 @@ struct WaylandWindow(WindowBackend):
         wl_append32(body, self.width)
         wl_append32(body, self.height)
         _ = self.request(self.surface, 2, body)
+        if self.frame_callback > 0:
+            self._release_ephemeral_id(self.frame_callback)
         self.frame_callback = self.allocate_id()
         self.frame_requested_at = get_time()
         body = List[UInt8]()
@@ -2471,6 +2485,7 @@ struct WaylandWindow(WindowBackend):
         if not self.request(params, 3, body):  # create_immed
             return -1
         _ = self.empty_request(params, 0)
+        self._release_ephemeral_id(params)
         self.buffers.append(buffer)
         self.buffer_busy.append(False)
         return len(self.buffers) - 1
@@ -2505,7 +2520,9 @@ struct WaylandWindow(WindowBackend):
             self.pointer_locked = True
             self.hide_cursor()
         elif not active and self.locked_pointer != 0:
-            _ = self.empty_request(self.locked_pointer, 0)
+            var old_locked = self.locked_pointer
+            _ = self.empty_request(old_locked, 0)
+            self._release_ephemeral_id(old_locked)
             self.locked_pointer = 0
             self.pointer_locked = False
 
@@ -2647,7 +2664,9 @@ struct WaylandWindow(WindowBackend):
         if self.fd < 0 or self.data_device_manager == 0 or self.data_device == 0:
             return
         if self.clipboard_source != 0:
-            _ = self.empty_request(self.clipboard_source, 1)  # destroy old source
+            var old_src = self.clipboard_source
+            _ = self.empty_request(old_src, 1)  # destroy old source
+            self._release_ephemeral_id(old_src)
             self.clipboard_source = 0
         self.clipboard_source = self.allocate_id()
         if self.bridge.active():

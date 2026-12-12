@@ -96,19 +96,76 @@ struct CocoaSize(Copyable, ImplicitlyCopyable, Movable):
         self.height = 0.0
 
 
-def _cocoa_delegate_state_from_self(self_obj: UInt64) -> Int:
-    """Reads the heap-pinned delegate state pointer stored via `objc_getAssociatedObject` (key = 0x464C4E54)."""
+def _cocoa_parse_hex_addr(ptr: Int) -> Int:
+    if ptr == 0:
+        return 0
+    var acc = 0
+    var i = 0
+    while i < 32:
+        var b = Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ptr + i)[unsafe_offset=0])
+        if b == 0:
+            break
+        var d: Int
+        if b >= 48 and b <= 57:
+            d = b - 48
+        elif b >= 97 and b <= 102:
+            d = 10 + (b - 97)
+        elif b >= 65 and b <= 70:
+            d = 10 + (b - 65)
+        else:
+            break
+        acc = (acc << 4) | d
+        i += 1
+    return acc
+
+
+def _cocoa_format_hex_addr(val: Int) -> String:
+    var hex = String("0123456789abcdef")
+    var hb = hex.as_bytes()
+    var out = List[UInt8](capacity=16)
+    var started = False
+    for shift in range(60, -1, -4):
+        var nib = (val >> shift) & 0xF
+        if nib != 0 or started or shift == 0:
+            started = True
+            out.append(hb[nib])
+    return String(unsafe_from_utf8=out)
+
+
+def _cocoa_cache_objc_get_assoc(lib_hint: Int = 0) -> Int:
+    """Returns cached `objc_getAssociatedObject` symbol address without per-callback `dl_open`/`dl_close`."""
     comptime if CompilationTarget.is_macos():
-        var lib = dl_open("/usr/lib/libobjc.A.dylib")
+        var env_key = String("FLINT_COCOA_OBJC_GET_ASSOC")
+        var existing = external_call["getenv", Int](env_key.as_c_string_span())
+        if existing != 0:
+            var cached_fn = _cocoa_parse_hex_addr(existing)
+            if cached_fn != 0:
+                return cached_fn
+        var lib = lib_hint if lib_hint != 0 else dl_open("/usr/lib/libobjc.A.dylib")
         if lib == 0:
             return 0
         var fn_get = dl_sym(lib, "objc_getAssociatedObject")
-        var val = 0
         if fn_get != 0:
-            comptime GetAssocFn = def(UInt64, Int) thin abi("C") -> Int
-            val = Pointer(to=fn_get).unsafe_bitcast[GetAssocFn]()[unsafe_offset=0](self_obj, 0x464C4E54)
-        _ = dl_close(lib)
-        return val
+            var hex_val = _cocoa_format_hex_addr(fn_get)
+            _ = external_call["setenv", Int32](
+                env_key.as_c_string_span(), hex_val.as_c_string_span(), Int32(1)
+            )
+            _ = hex_val.byte_length()
+        _ = env_key.byte_length()
+        return fn_get
+    else:
+        _ = lib_hint
+        return 0
+
+
+def _cocoa_delegate_state_from_self(self_obj: UInt64) -> Int:
+    """Reads the heap-pinned delegate state pointer stored via `objc_getAssociatedObject` (key = 0x464C4E54)."""
+    comptime if CompilationTarget.is_macos():
+        var fn_get = _cocoa_cache_objc_get_assoc(0)
+        if fn_get == 0:
+            return 0
+        comptime GetAssocFn = def(UInt64, Int) thin abi("C") -> Int
+        return Pointer(to=fn_get).unsafe_bitcast[GetAssocFn]()[unsafe_offset=0](self_obj, 0x464C4E54)
     else:
         _ = self_obj
         return 0
@@ -863,6 +920,7 @@ struct CocoaWindow(WindowBackend):
             if cls_del != 0:
                 self.ns_delegate = self._msg0(self._msg0(cls_del, "alloc"), "init")
                 if self.ns_delegate != 0:
+                    _ = _cocoa_cache_objc_get_assoc(self.objc_lib)
                     var fn_set_assoc = dl_sym(self.objc_lib, "objc_setAssociatedObject")
                     if fn_set_assoc != 0:
                         comptime SetAssocFn = def(UInt64, Int, Int, Int) thin abi("C") -> None
@@ -1206,6 +1264,9 @@ struct CocoaWindow(WindowBackend):
                     return out
         return self.clipboard_text
 
+    def presents_on_gpu(self) -> Bool:
+        return self.gpu_swapchain != 0
+
     def attach_vulkan(
         mut self,
         mut vk: VulkanGpu,
@@ -1224,7 +1285,7 @@ struct CocoaWindow(WindowBackend):
             prefer_mailbox=prefer_mailbox,
             prefer_hdr10=prefer_hdr10,
         )
-        self.gpu_swapchain = sc.vk_swapchain
+        self.gpu_swapchain = UInt64(sc.vk_swapchain)
         return sc^
 
     def poll_lifecycle_event(mut self) -> LifecycleEvent:
