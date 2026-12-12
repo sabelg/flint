@@ -820,6 +820,13 @@ struct CodeDrawer(Movable):
     var last_disk_poll: Float64
     var mirrored_source_hash: List[UInt64]
     """Per-`DIAG_SRC_*` fingerprint of the last mirrored external `ProblemStore`."""
+    var did_change_debounce_sec: Float64
+    var undo_coalesce_sec: Float64
+    var _pending_did_change_tab: Int
+    var _pending_did_change_at: Float64
+    var _last_undo_snap_at: Float64
+    var _last_undo_snap_tab: Int
+    var _last_undo_snap_kind: Int
 
     def __init__(out self):
         self.tabs = List[CodeTab]()
@@ -857,6 +864,13 @@ struct CodeDrawer(Movable):
         self.last_error = ""
         self.last_disk_poll = -1.0e9
         self.mirrored_source_hash = List[UInt64](length=4, fill=UInt64(0))
+        self.did_change_debounce_sec = 0.15
+        self.undo_coalesce_sec = 0.45
+        self._pending_did_change_tab = -1
+        self._pending_did_change_at = 0.0
+        self._last_undo_snap_at = -1.0e9
+        self._last_undo_snap_tab = -1
+        self._last_undo_snap_kind = 0
 
     def __moveinit__(out self, deinit existing: Self):
         self.tabs = existing.tabs^
@@ -894,6 +908,13 @@ struct CodeDrawer(Movable):
         self.last_error = existing.last_error^
         self.last_disk_poll = existing.last_disk_poll
         self.mirrored_source_hash = existing.mirrored_source_hash^
+        self.did_change_debounce_sec = existing.did_change_debounce_sec
+        self.undo_coalesce_sec = existing.undo_coalesce_sec
+        self._pending_did_change_tab = existing._pending_did_change_tab
+        self._pending_did_change_at = existing._pending_did_change_at
+        self._last_undo_snap_at = existing._last_undo_snap_at
+        self._last_undo_snap_tab = existing._last_undo_snap_tab
+        self._last_undo_snap_kind = existing._last_undo_snap_kind
         existing.lsp_stdin_fd = -1
         existing.lsp_stdout_fd = -1
         existing.lsp_pid = -1
@@ -926,16 +947,56 @@ struct CodeDrawer(Movable):
             out += lines[i]
         return out^
 
+    def _maybe_push_undo_snapshot(mut self, idx: Int, edit_kind: Int, now_sec: Float64 = -1.0):
+        """Coalesces rapid consecutive typing/backspace snapshots within `undo_coalesce_sec`
+        while always recording boundaries on edit-kind switches, newlines, or tab changes."""
+        if not self._valid(idx):
+            return
+        var now = now_sec if now_sec >= 0.0 else get_time()
+        var should_snap = (
+            len(self.tabs[idx].undo_texts) == 0
+            or idx != self._last_undo_snap_tab
+            or edit_kind != self._last_undo_snap_kind
+            or edit_kind == 3
+            or (now - self._last_undo_snap_at) >= self.undo_coalesce_sec
+        )
+        if should_snap:
+            if len(self.tabs[idx].undo_texts) >= 128:
+                _ = self.tabs[idx].undo_texts.pop(0)
+            self.tabs[idx].undo_texts.append(self.tabs[idx].text)
+            self._last_undo_snap_at = now
+            self._last_undo_snap_tab = idx
+            self._last_undo_snap_kind = edit_kind
+        self.tabs[idx].redo_texts.clear()
+
+    def flush_pending_did_change(mut self, force: Bool = False, now_sec: Float64 = -1.0) -> Bool:
+        """Flushes debounced `textDocument/didChange` LSP sync when `did_change_debounce_sec` elapses or `force=True`."""
+        var tid = self._pending_did_change_tab
+        if not self._valid(tid):
+            self._pending_did_change_tab = -1
+            return False
+        var now = now_sec if now_sec >= 0.0 else get_time()
+        if not force and (now - self._pending_did_change_at) < self.did_change_debounce_sec:
+            return False
+        self.lsp.send_did_change(self.tabs[tid].path, self.tabs[tid].text)
+        self._pending_did_change_tab = -1
+        return True
+
     def _commit_tab_edit(mut self, idx: Int, edited_line: Int = -1):
         if not self._valid(idx):
             return
+        if self._pending_did_change_tab >= 0 and self._pending_did_change_tab != idx:
+            _ = self.flush_pending_did_change(force=True)
         self.tabs[idx].text = self._join_lines(self.tabs[idx].lines)
         self.tabs[idx].dirty = True
         if edited_line >= 0:
             _ = self.tabs[idx].update_incremental_from_line(edited_line, self.highlighter)
         else:
             self.tabs[idx].rebuild_caches(self.highlighter)
-        self.lsp.send_did_change(self.tabs[idx].path, self.tabs[idx].text)
+        self._pending_did_change_tab = idx
+        self._pending_did_change_at = get_time()
+        if self.did_change_debounce_sec <= 0.0:
+            _ = self.flush_pending_did_change(force=True)
 
     def set_cursor(mut self, line_0based: Int, col_0based: Int) -> Bool:
         if not self._valid(self.active_tab):
@@ -948,12 +1009,11 @@ struct CodeDrawer(Movable):
         return True
 
     def insert_text_at_cursor(mut self, insert: String) -> Bool:
-        """Inline GPU-SDF buffer insertion at `(cursor_line, cursor_col)` with undo & LSP sync."""
+        """Inline GPU-SDF buffer insertion at `(cursor_line, cursor_col)` with debounced undo & LSP sync."""
         if not self._valid(self.active_tab) or insert.byte_length() == 0:
             return False
         var idx = self.active_tab
-        self.tabs[idx].undo_texts.append(self.tabs[idx].text)
-        self.tabs[idx].redo_texts.clear()
+        self._maybe_push_undo_snapshot(idx, 1)
         if len(self.tabs[idx].lines) == 0:
             self.tabs[idx].lines.append("")
         var ln = max(0, min(len(self.tabs[idx].lines) - 1, self.tabs[idx].cursor_line))
@@ -968,12 +1028,11 @@ struct CodeDrawer(Movable):
         return True
 
     def insert_newline_at_cursor(mut self) -> Bool:
-        """Splits current line at `(cursor_line, cursor_col)` with undo & LSP sync."""
+        """Splits current line at `(cursor_line, cursor_col)` with undo & debounced LSP sync."""
         if not self._valid(self.active_tab):
             return False
         var idx = self.active_tab
-        self.tabs[idx].undo_texts.append(self.tabs[idx].text)
-        self.tabs[idx].redo_texts.clear()
+        self._maybe_push_undo_snapshot(idx, 3)
         if len(self.tabs[idx].lines) == 0:
             self.tabs[idx].lines.append("")
         var ln = max(0, min(len(self.tabs[idx].lines) - 1, self.tabs[idx].cursor_line))
@@ -995,7 +1054,7 @@ struct CodeDrawer(Movable):
         return True
 
     def backspace_at_cursor(mut self) -> Bool:
-        """Deletes the byte/char before cursor (or joins with previous line) with undo & LSP sync."""
+        """Deletes the byte/char before cursor (or joins with previous line) with debounced undo & LSP sync."""
         if not self._valid(self.active_tab):
             return False
         var idx = self.active_tab
@@ -1006,8 +1065,7 @@ struct CodeDrawer(Movable):
         var col = max(0, min(cur.byte_length(), self.tabs[idx].cursor_col))
         if col == 0 and ln == 0:
             return False
-        self.tabs[idx].undo_texts.append(self.tabs[idx].text)
-        self.tabs[idx].redo_texts.clear()
+        self._maybe_push_undo_snapshot(idx, 2)
         if col > 0:
             var b = cur.as_bytes()
             var cut = col - 1
@@ -1042,6 +1100,8 @@ struct CodeDrawer(Movable):
         self.tabs[idx].text = self.tabs[idx].undo_texts.pop()
         self.tabs[idx].dirty = (self.tabs[idx].text != self.tabs[idx].base_text)
         self.tabs[idx].rebuild_caches(self.highlighter)
+        self._pending_did_change_tab = -1
+        self._last_undo_snap_at = -1.0e9
         self.lsp.send_did_change(self.tabs[idx].path, self.tabs[idx].text)
         return True
 
@@ -1056,6 +1116,8 @@ struct CodeDrawer(Movable):
         self.tabs[idx].text = self.tabs[idx].redo_texts.pop()
         self.tabs[idx].dirty = (self.tabs[idx].text != self.tabs[idx].base_text)
         self.tabs[idx].rebuild_caches(self.highlighter)
+        self._pending_did_change_tab = -1
+        self._last_undo_snap_at = -1.0e9
         self.lsp.send_did_change(self.tabs[idx].path, self.tabs[idx].text)
         return True
 
@@ -1074,12 +1136,14 @@ struct CodeDrawer(Movable):
     def lsp_request_completion(mut self) -> Int:
         if not self._valid(self.active_tab):
             return -1
+        _ = self.flush_pending_did_change(force=True)
         ref tab = self.tabs[self.active_tab]
         return self.lsp.send_completion(tab.path, tab.cursor_line, tab.cursor_col)
 
     def lsp_request_hover(mut self) -> Int:
         if not self._valid(self.active_tab):
             return -1
+        _ = self.flush_pending_did_change(force=True)
         ref tab = self.tabs[self.active_tab]
         return self.lsp.send_hover(tab.path, tab.cursor_line, tab.cursor_col)
 
@@ -1161,8 +1225,9 @@ struct CodeDrawer(Movable):
             self.lsp_pid = -1
 
     def poll_lsp_frame(mut self) -> Int:
-        """Non-blocking per-frame LSP pump: performs checked non-blocking `write()` retaining partial/EAGAIN
-        bytes across frames so `Content-Length` framing is never corrupted, and reads available stdout."""
+        """Non-blocking per-frame LSP pump: flushes debounced `didChange`, performs checked non-blocking
+        `write()` retaining partial/EAGAIN bytes across frames, and reads available stdout."""
+        _ = self.flush_pending_did_change(force=False)
         if self.lsp_stdin_fd >= 0:
             if len(self.lsp.outbound_queue) > 0:
                 var out_msgs = self.lsp.drain_outbound()

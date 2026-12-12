@@ -363,6 +363,7 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
     var track_names: List[String]
     var track_muted: List[Bool]
     var track_solo: List[Bool]
+    var last_synced_track_mask: UInt64
     var code_editing: Bool
     var code_cursor: Int
     var user_rt60_override: Bool
@@ -403,6 +404,7 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         self.track_names = [String("d1")]
         self.track_muted = [False]
         self.track_solo = [False]
+        self.last_synced_track_mask = UInt64(1)
         self.code_editing = False
         self.code_cursor = self.cycles_code.byte_length()
         self.user_rt60_override = False
@@ -510,32 +512,111 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         self.last_report = analyze_pcm_spectrum_lufs(pcm, sr, 1024)
         return (True, String(""))
 
+    def active_track_mask(self) -> UInt64:
+        """Computes the audible stem bitmask from `track_muted` and `track_solo` (bit `i` = track `i` audible)."""
+        var n = min(64, max(len(self.track_names), max(len(self.track_muted), len(self.track_solo))))
+        var any_solo = False
+        for i in range(n):
+            if i < len(self.track_solo) and self.track_solo[i]:
+                any_solo = True
+                break
+        var mask = UInt64(0)
+        for i in range(n):
+            var muted = self.track_muted[i] if i < len(self.track_muted) else False
+            var solo = self.track_solo[i] if i < len(self.track_solo) else False
+            if (not muted) and ((not any_solo) or solo):
+                mask |= UInt64(1) << UInt64(i)
+        return mask
+
+    def is_track_audible(self, idx: Int, mask: UInt64) -> Bool:
+        """True if track index `idx` is audible under bitmask `mask`."""
+        if idx < 0:
+            return False
+        if idx >= 64:
+            return True
+        return ((mask >> UInt64(idx)) & UInt64(1)) != UInt64(0)
+
+    def filter_cycles_code_by_track_mask(self, code: String) -> String:
+        """Filters Cycles script track assignments against `active_track_mask()` so muted/non-soloed
+        stems are silenced cleanly when pushed into `AudioServer`."""
+        var mask = self.active_track_mask()
+        if mask == UInt64(0):
+            return String('d1 $ s "~"')
+        var raw_lines = code.split("\n")
+        var out = String("")
+        var kept_track = False
+        for li in range(len(raw_lines)):
+            var line = String(raw_lines[li])
+            var trimmed = String(line.strip())
+            var matched_idx = -1
+            for ti in range(len(self.track_names)):
+                var tnm = self.track_names[ti]
+                if tnm.byte_length() > 0 and trimmed.startswith(tnm):
+                    var rem = String(trimmed[byte=tnm.byte_length():])
+                    if rem.byte_length() == 0 or rem.startswith(" ") or rem.startswith("\t") or rem.startswith("$") or rem.startswith("="):
+                        matched_idx = ti
+                        break
+            if matched_idx >= 0:
+                if not self.is_track_audible(matched_idx, mask):
+                    continue
+                kept_track = True
+            if out.byte_length() > 0:
+                out += "\n"
+            out += line
+        if not kept_track:
+            return String('d1 $ s "~"')
+        return out^
+
     def inspect_mix_spectrum_lufs(
         mut self,
         duration_sec: Float32 = 0.5,
         sample_rate: Int = 48000,
         include_biome: Bool = True,
     ) -> AudioSpectrumLufsReport:
-        """Renders the active Cycles pattern + FOA Biome soundscape mix deterministically and
-        returns real FFT spectrum bands, BS.1770 LUFS loudness, and clipping diagnostics."""
+        """Renders the active Cycles pattern (filtered by `track_muted`/`track_solo` bitmask) +
+        FOA Biome soundscape mix deterministically and returns real FFT spectrum bands, BS.1770 LUFS
+        loudness, and clipping diagnostics."""
         var sr = max(8000, sample_rate)
         var dur = max(Float32(0.08), min(Float32(4.0), duration_sec))
         var n_frames = max(1024, Int(dur * Float32(sr)))
+        var any_bus_solo = False
+        for b in range(DEFAULT_BUS_COUNT):
+            if self.bus_solo[b]:
+                any_bus_solo = True
+                break
         var master_gain = Float32(0.0) if self.bus_muted[BUS_MASTER] else self.bus_gains[BUS_MASTER]
-        var music_gain = Float32(0.0) if self.bus_muted[BUS_MUSIC] else self.bus_gains[BUS_MUSIC]
-        var amb_gain = Float32(0.0) if self.bus_muted[BUS_AMBIENCE] else self.bus_gains[BUS_AMBIENCE]
+        var music_muted = self.bus_muted[BUS_MUSIC] or (any_bus_solo and not self.bus_solo[BUS_MUSIC])
+        var amb_muted = self.bus_muted[BUS_AMBIENCE] or (any_bus_solo and not self.bus_solo[BUS_AMBIENCE])
+        var music_gain = Float32(0.0) if music_muted else self.bus_gains[BUS_MUSIC]
+        var amb_gain = Float32(0.0) if amb_muted else self.bus_gains[BUS_AMBIENCE]
+        var track_mask = self.active_track_mask()
 
         var pcm = List[Float32](length=n_frames * 2, fill=Float32(0.0))
-        if self.cycles_code.byte_length() > 0 and music_gain > Float32(0.0):
-            var eng = CyclesEngine(sr)
-            eng.set_cps(Float64(self.bpm) / 240.0)
-            eng.set_live_modulation(music_gain, self.cutoff_scale)
-            var errs = eng.load(self.cycles_code)
-            if len(errs) == 0:
-                var cyc = eng.render(n_frames)
-                var lim = min(len(pcm), len(cyc))
-                for i in range(lim):
-                    pcm[i] += cyc[i]
+        if self.cycles_code.byte_length() > 0 and music_gain > Float32(0.0) and track_mask != UInt64(0):
+            var prog = run_program(self.cycles_code)
+            if len(prog.errors) == 0:
+                var kept = List[Int]()
+                for ti in range(len(prog.tracks)):
+                    var lane_i = ti
+                    for ni in range(len(self.track_names)):
+                        if self.track_names[ni] == prog.tracks[ti].name:
+                            lane_i = ni
+                            break
+                    if self.is_track_audible(lane_i, track_mask):
+                        kept.append(ti)
+                if len(kept) > 0:
+                    var filtered_tracks = prog.tracks.copy()
+                    prog.tracks.clear()
+                    for ki in range(len(kept)):
+                        prog.tracks.append(filtered_tracks[kept[ki]].copy())
+                    var eng = CyclesEngine(sr)
+                    eng.set_cps(Float64(self.bpm) / 240.0)
+                    eng.set_live_modulation(music_gain, self.cutoff_scale)
+                    _ = eng.load_program(prog^)
+                    var cyc = eng.render(n_frames)
+                    var lim = min(len(pcm), len(cyc))
+                    for i in range(lim):
+                        pcm[i] += cyc[i]
 
         if include_biome and amb_gain > Float32(0.0) and (self.wind > Float32(0.01) or self.rain > Float32(0.01)):
             var weather = BiomeWeatherState()
@@ -566,21 +647,29 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         return self.last_report.copy()
 
     def sync_to_audio_server(mut self, mut srv: AudioServer):
-        """Pushes live deck state (Cycles stem, swing, transport pause, 6-bus mixer, FOA biome
-        weather, portal_openness, room_rt60_sec, wet_mix) into `AudioServer` and pulls live
-        8-band FFT, LUFS, true-peak, centroid & per-bus meters back into the deck."""
-        if self.dirty_audio_sync:
+        """Pushes live deck state (Cycles stem filtered by `track_muted`/`track_solo` bitmask, swing,
+        transport pause, 6-bus mixer, FOA biome weather, portal_openness, room_rt60_sec, wet_mix)
+        into `AudioServer` and pulls live 8-band FFT, LUFS, true-peak, centroid & per-bus meters back."""
+        var cur_mask = self.active_track_mask()
+        if self.dirty_audio_sync or cur_mask != self.last_synced_track_mask:
             if self.last_synced_cycles_code.byte_length() > 0 and self.last_parse_ok and (not self.cycles_code_dirty):
+                var eff_code = self.filter_cycles_code_by_track_mask(self.last_synced_cycles_code)
                 if self.active_stem_id < 0:
-                    self.active_stem_id = srv.add_cycles_stem(self.last_synced_cycles_code, BUS_MUSIC)
+                    self.active_stem_id = srv.add_cycles_stem(eff_code, BUS_MUSIC)
                 else:
-                    srv.transition_cycles_stem(self.active_stem_id, self.last_synced_cycles_code, Float32(0.5))
+                    srv.transition_cycles_stem(self.active_stem_id, eff_code, Float32(0.25))
+                var eff_stem_gain = (
+                    self.bus_gains[BUS_MUSIC]
+                    if (self.is_playing and cur_mask != UInt64(0))
+                    else Float32(0.0)
+                )
                 _ = srv.set_cycles_stem_params(
                     self.active_stem_id,
-                    self.bus_gains[BUS_MUSIC] if self.is_playing else Float32(0.0),
+                    eff_stem_gain,
                     self.bpm / Float32(240.0),
                     self.cutoff_scale,
                 )
+                self.last_synced_track_mask = cur_mask
             _ = srv.set_cycles_swing(self.swing)
             _ = srv.set_bus_paused(BUS_MUSIC, not self.is_playing)
             var any_solo = False

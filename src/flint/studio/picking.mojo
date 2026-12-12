@@ -543,6 +543,7 @@ struct VisBufferGpuPicker(Movable):
     var queued_is_ortho: Bool
     var queued_ortho_half_height: Float32
     var queued_far_z: Float32
+    var queued_pane_id: Int
     var next_request_id: UInt64
     var queued_inst_to_ent: List[Int]
     var queued_inst_to_bits: List[UInt64]
@@ -582,6 +583,7 @@ struct VisBufferGpuPicker(Movable):
         self.queued_is_ortho = False
         self.queued_ortho_half_height = Float32(6.0)
         self.queued_far_z = Float32(1000.0)
+        self.queued_pane_id = 0
         self.next_request_id = 1
         self.queued_inst_to_ent = List[Int]()
         self.queued_inst_to_bits = List[UInt64]()
@@ -658,8 +660,9 @@ struct VisBufferGpuPicker(Movable):
         is_ortho: Bool = False,
         ortho_half_height: Float32 = 6.0,
         far_z: Float32 = 1000.0,
+        pane_id: Int = 0,
     ) -> UInt64:
-        """Queues a 1-pixel pick request with zero GPU calls and zero CPU waits."""
+        """Queues a 1-pixel pick request for `pane_id` with zero GPU calls and zero CPU waits."""
         var req_id = self.next_request_id
         self.next_request_id += 1
         self.queued_px = out_px
@@ -668,6 +671,7 @@ struct VisBufferGpuPicker(Movable):
         self.queued_is_ortho = is_ortho
         self.queued_ortho_half_height = ortho_half_height
         self.queued_far_z = far_z
+        self.queued_pane_id = pane_id
         self.queued_inst_to_ent = instance_to_entity.copy()
         self.queued_inst_to_bits = instance_to_entity_bits.copy()
         self.has_pending_pick = True

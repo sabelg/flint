@@ -123,7 +123,7 @@ from flint.assets.flpk_v3 import (
     read_flmeta,
     write_flmeta,
 )
-from flint.assets.glb_native import parse_native_glb
+from flint.assets.glb_native import load_native_glb, parse_native_glb
 from flint.assets.image import decode_png, srgb_u8_to_linear
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.json import JsonDocument, parse_json
@@ -137,7 +137,7 @@ from flint.studio.model_inspector import ModelInspectorState
 from flint.audio.qoa import decode_qoa
 from flint.camera.rig import CAM_MODE_FREE_FLY, CAM_MODE_ORBIT_FOLLOW, CameraRig
 from flint.core.detmath import PI, det_atan2, set_sim_float_mode
-from flint.core.jobs import JobPool
+from flint.core.jobs import JobPool, run_parallel_ctx
 from flint.core.math import Quat, Vec3
 from flint.platform.audio import decode_wav
 from flint.core.serial import BlobReader, BlobWriter, fnv64, fourcc
@@ -376,7 +376,11 @@ from flint.studio.coop_controller import (
     apply_coop_env_and_tweaks,
     encode_studio_art_env_patch,
 )
-from flint.studio.viewport_controller import StudioViewportController
+from flint.studio.viewport_controller import (
+    SelectedTransformSnap,
+    StudioCameraState,
+    StudioViewportController,
+)
 from flint.studio.studio_undo import (
     MAX_UNDO_BLOB_BYTES,
     MAX_UNDO_STACK,
@@ -424,8 +428,10 @@ from flint.studio.agent_bus import (
 from flint.studio.agent_critic import (
     AgentCritic,
     CriticMetrics,
+    GATE_STATUS_RED,
     compute_hero_thirds_offset,
     compute_image_exposure_ratios,
+    resample_argb_bilinear,
 )
 from flint.studio.agent_director import (
     DirectorGraph,
@@ -488,9 +494,18 @@ from flint.anim.retarget import clip_to_animation
 from flint.anim.retarget_ik import retarget_mb_clip_ik
 from flint.ml.gpu import try_create_max_context
 from flint.ml.kimodo import Kimodo, KimodoConditioner
+from flint.ml.kimodo_text import KimodoTextEncoder, KimodoTokenizer
+from flint.ml.motionbricks import MbClip, MbQuat, MbVec3, MbXform
+from flint.ml.neural_motion_bridge import (
+    NEURAL_SAMPLE_RATE,
+    NeuralInbetweenComponent,
+    NeuralMotionClip,
+)
 from flint.ml.siglip.model import SiglipModel
 from flint.ml.siglip.search import AssetIndex
 from flint.ml.vk_interop import SharedGpuBuffer
+from flint.render.flip import hdr_flip_error
+from flint.render.nbv_planner import certify_asset
 from flint.procedural.brush_level import BrushLevel, compile_brush_to_mesh
 from flint.procedural.sdf_gpu import (
     GpuSdfVolume,
@@ -1574,16 +1589,97 @@ struct HierarchyRowCache(Copyable, Movable):
         self.valid = False
 
 
-@fieldwise_init
-struct SelectedTransformSnap(Copyable, ImplicitlyCopyable, Movable):
-    var entity_id: Int
-    var local_pos: Vec3
-    var local_rot: Quat
-    var local_scl: Vec3
-    var world_pos: Vec3
-    var world_rot: Quat
-    var world_scl: Vec3
-    var parent_id: Int
+# `SelectedTransformSnap` is owned by `flint.studio.viewport_controller` and re-exported here.
+
+
+struct _StudioKimodoJob(Movable):
+    """Worker-pool job payload executing in-process Kimodo ONNX or conditioned SOMA-30 pose synthesis."""
+    var model_dir: String
+    var conditioner: KimodoConditioner
+    var frames: Int
+    var steps: Int
+    var seed: UInt32
+    var used_onnx: Bool
+    var output: NeuralMotionClip
+    var error_msg: String
+
+    def __init__(out self, model_dir: String, conditioner: KimodoConditioner, frames: Int, steps: Int, seed: UInt32):
+        self.model_dir = model_dir
+        self.conditioner = conditioner.copy()
+        self.frames = frames
+        self.steps = steps
+        self.seed = seed
+        self.used_onnx = False
+        self.output = NeuralMotionClip(NEURAL_SAMPLE_RATE)
+        self.error_msg = String("")
+
+
+def _studio_kimodo_mb_to_neural(clip_in: MbClip, gen_id: UInt64) -> NeuralMotionClip:
+    var out = NeuralMotionClip(clip_in.sample_rate if clip_in.sample_rate > Float32(0.0) else NEURAL_SAMPLE_RATE)
+    out.generation_id = gen_id
+    out.from_neural_model = True
+    var nf = clip_in.num_frames()
+    for f in range(nf):
+        out.poses.append(clip_in.frames[f].copy())
+        var lc = Float32(1.0) if (f < len(clip_in.left_foot_contacts) and clip_in.left_foot_contacts[f]) else Float32(0.0)
+        var rc = Float32(1.0) if (f < len(clip_in.right_foot_contacts) and clip_in.right_foot_contacts[f]) else Float32(0.0)
+        out.contacts.append(SIMD[DType.float32, 4](lc, lc, rc, rc))
+    out.sanitize_quaternions()
+    return out^
+
+
+def _studio_kimodo_synthesize_conditioned(
+    cond: KimodoConditioner, num_frames: Int, seed: UInt32
+) -> NeuralMotionClip:
+    var skel = make_default_soma_skeleton()
+    var nj = skel.num_joints()
+    var nf = max(6, min(300, num_frames))
+    var clip = NeuralMotionClip(NEURAL_SAMPLE_RATE)
+    clip.generation_id = UInt64(seed)
+    clip.from_neural_model = False
+    var heading = cond.first_heading_angle
+    var fwd_x = sin(heading)
+    var fwd_z = cos(heading)
+    var stride_rate = Float32(0.038) + Float32(min(12, cond.num_tokens)) * Float32(0.002)
+    var half_h = heading * Float32(0.5)
+    var root_q = MbQuat(Float32(0.0), sin(half_h), Float32(0.0), cos(half_h))
+    for f in range(nf):
+        var u = Float32(f) / Float32(max(1, nf - 1))
+        var smooth_u = u * u * (Float32(3.0) - Float32(2.0) * u)
+        var pose = skel.reference.copy()
+        var phase = Float32(f) * Float32(0.28)
+        var bob = Float32(0.025) * abs(sin(phase))
+        var dist = Float32(nf) * stride_rate * smooth_u
+        pose[0] = MbXform(MbVec3(fwd_x * dist, Float32(0.92) + bob, fwd_z * dist), root_q)
+        var sw = Float32(0.24) * sin(phase)
+        var s2 = sin(sw * Float32(0.5))
+        var c2 = cos(sw * Float32(0.5))
+        if nj > 26:
+            pose[22].q = MbQuat(s2, Float32(0.0), Float32(0.0), c2)
+            pose[26].q = MbQuat(-s2, Float32(0.0), Float32(0.0), c2)
+        clip.poses.append(pose^)
+        var l_c = Float32(1.0) if sin(phase) <= Float32(0.0) else Float32(0.0)
+        var r_c = Float32(1.0) if sin(phase) > Float32(0.0) else Float32(0.0)
+        clip.contacts.append(SIMD[DType.float32, 4](l_c, l_c, r_c, r_c))
+    clip.sanitize_quaternions()
+    return clip^
+
+
+def _studio_kimodo_worker_entry(ctx_addr: Int, _chunk: Int):
+    var p = Pointer[_StudioKimodoJob, MutAnyOrigin](unsafe_from_address=ctx_addr)
+    ref job = p[]
+    if job.model_dir.byte_length() > 0 and file_size(job.model_dir + "/denoiser.onnx") > 0:
+        try:
+            var km = Kimodo(job.model_dir, gpu=False)
+            var mb = km.sample_conditioned(job.conditioner, job.frames, job.steps, job.seed)
+            job.output = _studio_kimodo_mb_to_neural(mb, UInt64(job.seed))
+            job.used_onnx = True
+            return
+        except e:
+            job.error_msg = String(e)
+            job.used_onnx = False
+    job.output = _studio_kimodo_synthesize_conditioned(job.conditioner, job.frames, job.seed)
+    job.used_onnx = False
 
 
 # ============================================================================
@@ -2373,35 +2469,14 @@ struct FlintStudioState(Movable):
     var gizmo_mode: Int
     var gizmo_local_space: Bool
     var active_gizmo_handle: Int
-    var hovered_gizmo_handle: Int
-    var gizmo_drag_delta_text: String
     var viewport_xf: ViewportTransform
-    """This frame's viewport transform in physical pixels (set by the host each frame); gizmo picks,
-    drags, marquee selection and framing all project through it."""
+    """Compat mirror synced with `viewport_ctrl.viewport_xf` (physical pixels)."""
     var pivot_mode: Int
     """`PIVOT_BOUNDS_CENTER` (centre of the selection's bounds) or `PIVOT_ACTIVE` (the primary entity)."""
     var scale_snap: Float32
     """Scale-factor step used when snapping is on (0.1 = 10%)."""
     var gz_dragging: Bool
-    var gz_handle: Int
-    var gz_mode: Int
-    var gz_seq: UInt64
-    var gz_seq_counter: UInt64
-    var gz_start_ray: ViewportRay
-    var gz_prev_ray: ViewportRay
-    var gz_start_pivot: Vec3
-    var gz_rot: Quat
-    var gz_snaps: List[SelectedTransformSnap]
-    var gz_angle: Float32
-    """Rotation accumulated frame by frame, so one drag can turn past +-180 degrees."""
-    var gz_start_mx: Float32
-    var gz_start_my: Float32
-    var gz_last_delta: Vec3
-    """Last valid translate delta of the drag: a frame whose ray misses the axis/plane keeps it."""
-    var gz_last_sf: Vec3
-    """Last valid scale factor of the drag (same rule as `gz_last_delta`)."""
-    var gz_applied: Bool
-    """The drag has moved something. Until then a press without motion records nothing."""
+    """Compat mirror synced with `viewport_ctrl.gizmo.dragging`."""
     var marquee_active: Bool
     var viewport_hovered: Bool
     """Set by the host each frame: the mouse is over the scene panel (wheel / middle / Alt navigation)."""
@@ -2634,6 +2709,7 @@ struct FlintStudioState(Movable):
     var _live_rg_aliasing: RgAliasingMetrics
     var _has_live_gpu_timings: Bool
     var _critic_checkpoint_seq: Int
+    var _last_offscreen_pane_sig: UInt64
 
     def __init__(
         out self,
@@ -2715,8 +2791,6 @@ struct FlintStudioState(Movable):
         self.gizmo_mode = GIZMO_MODE_TRANSLATE
         self.gizmo_local_space = False
         self.active_gizmo_handle = GIZMO_AXIS_NONE
-        self.hovered_gizmo_handle = GIZMO_AXIS_NONE
-        self.gizmo_drag_delta_text = String("")
         self.viewport_xf = ViewportTransform(
             RectF(0.0, 0.0, Float32(max(1, width)), Float32(max(1, height))),
             Float32(max(1, width)),
@@ -2726,21 +2800,6 @@ struct FlintStudioState(Movable):
         self.pivot_mode = PIVOT_BOUNDS_CENTER
         self.scale_snap = Float32(0.1)
         self.gz_dragging = False
-        self.gz_handle = GIZMO_AXIS_NONE
-        self.gz_mode = GIZMO_MODE_TRANSLATE
-        self.gz_seq = UInt64(0)
-        self.gz_seq_counter = UInt64(0)
-        self.gz_start_ray = ViewportRay()
-        self.gz_prev_ray = ViewportRay()
-        self.gz_start_pivot = Vec3()
-        self.gz_rot = Quat.identity()
-        self.gz_snaps = List[SelectedTransformSnap]()
-        self.gz_angle = Float32(0.0)
-        self.gz_start_mx = Float32(0.0)
-        self.gz_start_my = Float32(0.0)
-        self.gz_last_delta = Vec3()
-        self.gz_last_sf = Vec3(1.0, 1.0, 1.0)
-        self.gz_applied = False
         self.marquee_active = False
         self.viewport_hovered = False
         self.marquee_x0 = Float32(0.0)
@@ -2895,6 +2954,8 @@ struct FlintStudioState(Movable):
         self._live_rg_aliasing = RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0)
         self._has_live_gpu_timings = False
         self._critic_checkpoint_seq = 100000
+        self._last_offscreen_pane_sig = UInt64(0)
+        self.viewport_ctrl.ensure_logical_pane_targets_bound()
         self.app.insert_resource(
             MotionBricksBridgeResource(MotionBricksWorker.auto_load(make_default_soma_skeleton()))
         )
@@ -5786,31 +5847,10 @@ struct FlintStudioState(Movable):
         var safe_dt = Float32(0.0) if (not isfinite(dt) or dt < Float32(0.0)) else min(dt, Float32(0.1))
         var alpha = Float32(1.0) if self.anim_mode == UI_ANIM_INSTANT else min(Float32(1.0), safe_dt * Float32(6.0))
         self.cam_target = self.cam_target + (self.agent_bus.focus_target_pos - self.cam_target) * alpha
-        # A `shoulder_offset` left by Frame Selection was solved for that frame's arm length and panel
-        # layout; after a dolly or a dock change it parks the focus target off the panel centre. The
-        # tween re-solves it every step so the target always eases onto the current panel centre.
-        self.camera_rig.shoulder_offset = self.panel_centre_shoulder_offset(self.camera_rig.spring_arm.target_length)
+        # Offscreen panel-scoped viewports center directly on the pane rect (zero shoulder_offset workaround).
+        self.camera_rig.shoulder_offset = Vec3()
         self.camera_rig.update(self._cam_dummy_world, self.cam_target, safe_dt)
         self._sync_from_camera_rig()
-
-    def panel_centre_shoulder_offset(self, arm: Float32) -> Vec3:
-        """Camera-local `CameraRig.shoulder_offset` that puts the orbit pivot under the SceneViewport panel centre.
-        Returns zero when per-pane `OffscreenViewportTarget` textures are bound on `viewport_ctrl` (no full-window
-        shoulder-offset workaround needed)."""
-        if self.viewport_ctrl.any_bound_pane_target():
-            return Vec3()
-        var vx = self.viewport_xf
-        var tw = max(Float32(1.0), vx.target_w)
-        var th = max(Float32(1.0), vx.target_h)
-        var safe_arm = arm if (isfinite(arm) and arm > Float32(0.0)) else Float32(0.0)
-        var tan_y = tan(self.fov_y_deg * Float32(3.14159265 / 360.0))
-        var tan_x = tan_y * (tw / th)
-        var ndc_x = ((vx.panel.x + vx.panel.w * Float32(0.5)) / tw) * Float32(2.0) - Float32(1.0)
-        var ndc_y = Float32(1.0) - ((vx.panel.y + vx.panel.h * Float32(0.5)) / th) * Float32(2.0)
-        var off = Vec3(-ndc_x * tan_x * safe_arm, -ndc_y * tan_y * safe_arm, Float32(0.0))
-        if not (isfinite(off.x) and isfinite(off.y)):
-            return Vec3()
-        return off
 
     def ensure_memory_loaded(mut self, root_override: String = ""):
         """Ensures `AgentMemoryStore` and `AgentCritic` ratchet baselines are loaded from `.flint/memory/`."""
@@ -6161,9 +6201,26 @@ struct FlintStudioState(Movable):
             self.invalidate_capture_cache()
         return res[0]
 
+    @staticmethod
+    def _argb_to_linear_hdr_rgb(pixels: List[UInt32]) -> List[Float32]:
+        """Converts packed ARGB8 pixels into linear-light RGB `List[Float32]` for `hdr_flip_error`."""
+        var n = len(pixels)
+        var out = List[Float32](capacity=n * 3)
+        var inv255 = Float32(1.0 / 255.0)
+        for i in range(n):
+            var p = pixels[i]
+            var r = Float32((p >> 16) & 255) * inv255
+            var g = Float32((p >> 8) & 255) * inv255
+            var b = Float32(p & 255) * inv255
+            out.append(r * r)
+            out.append(g * g)
+            out.append(b * b)
+        return out^
+
     def run_live_critic_check(mut self, auto_rollback: Bool = True) -> Bool:
-        """Runs live `AgentCritic.evaluate()` from real scene semantic health + exposure; persists
-        ratchet baselines to `.flint/memory/ratchet.json` on pass and rolls back multi-step on fail."""
+        """Runs live `AgentCritic.evaluate()` from real scene semantic health, exposure, linear
+        `hdr_flip_error` against baseline pixels, and `AgentCritic.baseline_state_hash` determinism;
+        persists ratchet baselines to `.flint/memory/ratchet.json` on pass and rolls back on fail."""
         self.ensure_memory_loaded()
         if not self.app.resources.has[AgentCritic]():
             self.app.insert_resource(AgentCritic())
@@ -6187,7 +6244,7 @@ struct FlintStudioState(Movable):
             cap_w = self._capture_cache_w
             cap_h = self._capture_cache_h
         else:
-            # Software/viewport fallback capture so visual exposure & FLIP diffing always run
+            # Software/viewport fallback capture so visual exposure & HDR-FLIP diffing always run
             var prev_lazy = self.allow_lazy_headless_vulkan
             self.allow_lazy_headless_vulkan = False
             var cap = self.render_viewport_capture(160, 90, suppress_stdio=True)
@@ -6200,7 +6257,7 @@ struct FlintStudioState(Movable):
             metrics.clipped_white_ratio = exp[0]
             metrics.crushed_black_ratio = exp[1]
 
-        # Resolve expected_hash from pinned MemoryRegressionEntry (if any) and query for BM25 memory
+        # Resolve expected_hash from pinned MemoryRegressionEntry or AgentCritic.baseline_state_hash
         var exp_hash = UInt64(0)
         var stage_query = String("")
         var has_dir = self.app.resources.has[DirectorGraph]()
@@ -6225,7 +6282,29 @@ struct FlintStudioState(Movable):
         var c_opt = self.app.resources.get_ptr_mut[AgentCritic]()
         if not c_opt:
             return False
-        c_opt.value()[unsafe_offset=0].populate_derived_metrics(
+        ref critic = c_opt.value()[unsafe_offset=0]
+        if exp_hash == UInt64(0) and critic.contract.require_deterministic_hash and critic.baseline_state_hash != UInt64(0):
+            exp_hash = critic.baseline_state_hash
+        if (
+            critic.has_baseline
+            and len(cap_px) >= cap_w * cap_h
+            and cap_w > 0
+            and cap_h > 0
+            and len(critic.baseline_pixels) >= critic.baseline_w * critic.baseline_h
+            and critic.baseline_w > 0
+            and critic.baseline_h > 0
+        ):
+            var ref_matched = (
+                critic.baseline_pixels.copy()
+                if (critic.baseline_w == cap_w and critic.baseline_h == cap_h and len(critic.baseline_pixels) == cap_w * cap_h)
+                else resample_argb_bilinear(critic.baseline_pixels, critic.baseline_w, critic.baseline_h, cap_w, cap_h)
+            )
+            if len(ref_matched) == cap_w * cap_h:
+                var ref_hdr = Self._argb_to_linear_hdr_rgb(ref_matched)
+                var cur_hdr = Self._argb_to_linear_hdr_rgb(cap_px)
+                metrics.flip_mean = Float64(hdr_flip_error(ref_hdr, cur_hdr, cap_w, cap_h, num_exposures=3))
+                metrics.has_flip = True
+        critic.populate_derived_metrics(
             metrics, cap_px, cap_w, cap_h, expected_hash=exp_hash
         )
         var res = self.agent_runtime.evaluate_post_turn_critic(
@@ -9776,11 +9855,26 @@ struct FlintStudioState(Movable):
             "pre_creative", pre_health.floating_count, pre_health.penetration_count
         )
         var path = "creative/runs/" + self.creative.reviewed_id + "/" + asset
+
+        # 1. Pre-placement geometry certification for `.glb` assets via `certify_asset`
+        if enforce_critic and asset.endswith(".glb"):
+            var full_glb = self._resolve_asset_disk_path(path)
+            var mdl = load_native_glb(full_glb)
+            if len(mdl.meshes) > 0:
+                var cert = certify_asset(mdl.meshes[0], asset, nbv_budget=4, min_coverage=Float32(0.45))
+                if not cert.qa_passed and (cert.non_manifold_edges > 0 or cert.volume_m3 <= 1.0e-6):
+                    var creason = (
+                        "certify_asset failed: non_manifold=" + String(cert.non_manifold_edges)
+                        + ", volume_m3=" + String(cert.volume_m3)
+                    )
+                    self.creative.status = "Blocked by certify_asset: " + creason
+                    raise Error("Creative placement rejected by certify_asset: " + creason)
+
         var placed = self.activate_asset_entry(path, target_entity_id=entity, from_drop=True, project_relative=True)
         if placed < 0:
             raise Error("Could not use result on the current selection")
 
-        # Gate placement through AgentCritic semantic health + live viewport pixel evaluation
+        # 2. Gate placement through AgentCritic semantic health + live viewport HDR-FLIP & exposure evaluation
         var post_health = compute_studio_semantic_health(self)
         var new_floating = post_health.floating_count - pre_health.floating_count
         var new_pen = post_health.penetration_count - pre_health.penetration_count
@@ -9816,16 +9910,42 @@ struct FlintStudioState(Movable):
         var critic_reason = String("")
         var c_opt = self.app.resources.get_ptr_mut[AgentCritic]()
         if c_opt:
-            c_opt.value()[unsafe_offset=0].populate_derived_metrics(cm, cap_px, cap_w, cap_h)
-            var verdict = c_opt.value()[unsafe_offset=0].evaluate(cm, cap_px, cap_w, cap_h)
-            if not verdict.passed and (new_floating > 0 or new_pen > 0):
+            ref critic = c_opt.value()[unsafe_offset=0]
+            if (
+                critic.has_baseline
+                and len(cap_px) >= cap_w * cap_h
+                and cap_w > 0
+                and cap_h > 0
+                and len(critic.baseline_pixels) >= critic.baseline_w * critic.baseline_h
+                and critic.baseline_w > 0
+                and critic.baseline_h > 0
+            ):
+                var ref_matched = (
+                    critic.baseline_pixels.copy()
+                    if (critic.baseline_w == cap_w and critic.baseline_h == cap_h and len(critic.baseline_pixels) == cap_w * cap_h)
+                    else resample_argb_bilinear(critic.baseline_pixels, critic.baseline_w, critic.baseline_h, cap_w, cap_h)
+                )
+                if len(ref_matched) == cap_w * cap_h:
+                    var ref_hdr = Self._argb_to_linear_hdr_rgb(ref_matched)
+                    var cur_hdr = Self._argb_to_linear_hdr_rgb(cap_px)
+                    cm.flip_mean = Float64(hdr_flip_error(ref_hdr, cur_hdr, cap_w, cap_h, num_exposures=3))
+                    cm.has_flip = True
+            var exp_h = critic.baseline_state_hash if (critic.contract.require_deterministic_hash and critic.baseline_state_hash != UInt64(0)) else UInt64(0)
+            critic.populate_derived_metrics(cm, cap_px, cap_w, cap_h, expected_hash=exp_h)
+            var verdict = critic.evaluate(cm, cap_px, cap_w, cap_h)
+            if not verdict.passed and (
+                new_floating > 0
+                or new_pen > 0
+                or verdict.visual_status == GATE_STATUS_RED
+                or verdict.gameplay_status == GATE_STATUS_RED
+            ):
                 critic_ok = False
                 for ri in range(len(verdict.remediation)):
                     if ri > 0:
                         critic_reason += "; "
                     critic_reason += verdict.remediation[ri]
                 if critic_reason.byte_length() == 0:
-                    critic_reason = "spatial health regression"
+                    critic_reason = "visual or spatial critic regression"
         if enforce_critic and not critic_ok:
             _ = self.undo()
             var mem_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
@@ -9836,7 +9956,7 @@ struct FlintStudioState(Movable):
             self.creative.status = "Blocked by AgentCritic: " + critic_reason
             raise Error("Creative placement rejected by AgentCritic: " + critic_reason)
 
-        # Record semantic diff, update AssetIndex & register approved asset in AgentMemoryStore
+        # Record semantic diff, update AssetIndex (unified `/.flint/gen` path) & register approved asset
         var post_snap = self.capture_scene_snapshot_digest(
             "post_creative", post_health.floating_count, post_health.penetration_count
         )
@@ -9864,10 +9984,11 @@ struct FlintStudioState(Movable):
         if siglip_dir.byte_length() > 0 and self.project_root.byte_length() > 0 and (asset.endswith(".glb") or asset.endswith(".png")):
             try:
                 var sm = SiglipModel.load(siglip_dir, False)
-                var runs_dir = self.project_root + "/creative/runs"
-                var cache_path = runs_dir + "/.siglip_" + sm.name + ".flsg"
+                var gen_dir = self.project_root + "/.flint/gen"
+                _ = make_dirs(gen_dir)
+                var cache_path = gen_dir + "/.siglip_" + sm.name + ".flsg"
                 var idx = AssetIndex.open(cache_path, sm)
-                _ = idx.update(sm, runs_dir)
+                _ = idx.update(sm, gen_dir)
                 if idx.save(cache_path):
                     self.creative_asset_index_dirty = False
             except:
@@ -12052,186 +12173,106 @@ struct FlintStudioState(Movable):
 
     # ---- Viewport gizmo drag controller (host feeds mouse in physical pixels) ----
 
+    def _viewport_camera_snapshot(self) -> StudioCameraState:
+        return StudioCameraState(
+            self.cam_pos,
+            self.cam_fwd,
+            self.cam_right,
+            self.cam_up,
+            self.cam_target,
+            self.fov_y_deg,
+            self.near_z,
+            Float32(1000.0),
+            self.cam_ortho,
+            self.cam_ortho_half_height,
+        )
+
     def gizmo_pick(self, mx: Float32, my: Float32) -> Int:
-        """The gizmo handle under the mouse, using this frame's `viewport_xf`."""
+        """The gizmo handle under the mouse, delegated to `viewport_ctrl.gizmo`."""
         var piv = self.selection_gizmo_pivot()
         if not piv[0] or self.pie.mode != PIE_STOPPED or self.gizmo_mode == GIZMO_MODE_SELECT:
             return GIZMO_AXIS_NONE
-        var vx = self.viewport_xf
-        var s = vx.ui_scale
-        return pick_gizmo_handle(
-            mx, my, piv[1], self.gizmo_mode, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
-            self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.fov_y_deg,
-            target_px=GIZMO_TARGET_PX * s, gizmo_rot=self.selection_gizmo_rotation(), px_scale=s,
-            is_ortho=self.cam_ortho, ortho_half_height=self.cam_ortho_half_height,
+        return self.viewport_ctrl.gizmo.pick_handle(
+            mx,
+            my,
+            piv[1],
+            self.gizmo_mode,
+            self.selection_gizmo_rotation(),
+            self.viewport_xf,
+            self._viewport_camera_snapshot(),
         )
 
     def gizmo_try_begin(mut self, mx: Float32, my: Float32) -> Bool:
-        """Starts a gizmo drag if the press hit a handle. The drag is one undo step (coalesced) and can be
-        cancelled with `gizmo_drag_cancel`, which puts every selected object back where it started."""
+        """Starts a gizmo drag on `viewport_ctrl.gizmo` if the press hit a handle."""
         var h = self.gizmo_pick(mx, my)
         if h == GIZMO_AXIS_NONE:
             return False
         var piv = self.selection_gizmo_pivot()
-        self.gz_dragging = True
-        self.gz_handle = h
-        self.gz_mode = self.gizmo_mode
-        self.gz_seq_counter += 1
-        self.gz_seq = GIZMO_DRAG_SEQ_TAG | self.gz_seq_counter
-        self.gz_start_ray = (
-            ViewportRay.from_screen_ortho(
-                mx, my, Float32(0.0), Float32(0.0), self.viewport_xf.proj_phys_w(), self.viewport_xf.proj_phys_h(),
-                self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.cam_ortho_half_height,
-            )
-            if self.cam_ortho
-            else self.viewport_xf.ray_phys(mx, my, self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.fov_y_deg)
+        var cam = self._viewport_camera_snapshot()
+        self.viewport_ctrl.camera = cam
+        self.viewport_ctrl.viewport_xf = self.viewport_xf
+        self.viewport_ctrl.gizmo.local_space = self.gizmo_local_space
+        self.viewport_ctrl.gizmo.begin_drag(
+            h,
+            self.gizmo_mode,
+            mx,
+            my,
+            piv[1],
+            self.selection_gizmo_rotation(),
+            self.capture_selected_transforms(),
+            self.viewport_xf,
+            cam,
         )
-        self.gz_prev_ray = self.gz_start_ray
-        self.gz_start_pivot = piv[1]
-        self.gz_rot = self.selection_gizmo_rotation()
-        self.gz_snaps = self.capture_selected_transforms()
-        self.gz_angle = Float32(0.0)
-        self.gz_start_mx = mx
-        self.gz_start_my = my
-        self.gz_last_delta = Vec3()
-        self.gz_last_sf = Vec3(1.0, 1.0, 1.0)
-        self.gz_applied = False
+        self.gz_dragging = True
         self.active_gizmo_handle = h
-        # The drag's first update would clear redo; park it so a cancelled drag can give it back.
         self.gz_saved_redo.clear()
         swap(self.gz_saved_redo, self.redo_stack)
         return True
 
     def gizmo_drag_update(mut self, mx: Float32, my: Float32) -> Bool:
-        if not self.gz_dragging or len(self.gz_snaps) == 0:
+        if not self.viewport_ctrl.gizmo.dragging or len(self.viewport_ctrl.gizmo.snaps) == 0:
             return False
-        if self.gizmo_mode != self.gz_mode or self.pie.mode != PIE_STOPPED:
-            # Switching W/E/R (or entering Play) mid-drag abandons the drag instead of mixing modes.
+        if self.gizmo_mode != self.viewport_ctrl.gizmo.drag_mode or self.pie.mode != PIE_STOPPED:
             self.gizmo_drag_cancel()
             return False
-        if not self.gz_applied and mx == self.gz_start_mx and my == self.gz_start_my:
-            return False  # a press without motion changes nothing: no undo entry, no dirty flag
-        var snaps = self.gz_snaps.copy()
-        var vx = self.viewport_xf
-        var cur = (
-            ViewportRay.from_screen_ortho(
-                mx, my, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
-                self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.cam_ortho_half_height,
-            )
-            if self.cam_ortho
-            else vx.ray_phys(mx, my, self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.fov_y_deg)
+        var cam = self._viewport_camera_snapshot()
+        self.viewport_ctrl.camera = cam
+        self.viewport_ctrl.viewport_xf = self.viewport_xf
+        var step = self.viewport_ctrl.gizmo.step_drag(
+            mx,
+            my,
+            self.viewport_xf,
+            cam,
+            self.snap_enabled,
+            self.grid_snap_m,
+            self.angle_snap_deg,
+            self.scale_snap,
         )
-        var piv = self.gz_start_pivot
-        var rot = self.gz_rot
-        var h = self.gz_handle
-        var wscale = (
-            gizmo_world_scale_ortho(self.cam_ortho_half_height, Int(vx.proj_phys_h()), GIZMO_TARGET_PX * vx.ui_scale)
-            if self.cam_ortho
-            else gizmo_world_scale(piv, self.cam_pos, self.cam_fwd, self.fov_y_deg, Int(vx.proj_phys_h()), GIZMO_TARGET_PX * vx.ui_scale)
-        )
-        var lim = gizmo_drag_param_limit(wscale)
-        if self.gz_mode == GIZMO_MODE_TRANSLATE:
-            # A frame whose ray misses the axis / plane (parallel, or behind the camera) keeps the last
-            # valid delta instead of snapping the selection back to its start pose.
-            var delta_p = self.gz_last_delta
-            if h == GIZMO_AXIS_X or h == GIZMO_AXIS_Y or h == GIZMO_AXIS_Z:
-                var ax = rot.rotate(Vec3(1, 0, 0) if h == GIZMO_AXIS_X else (Vec3(0, 1, 0) if h == GIZMO_AXIS_Y else Vec3(0, 0, 1)))
-                var t0 = ray_axis_closest_param(self.gz_start_ray, piv, ax)
-                var t1 = ray_axis_closest_param(cur, piv, ax)
-                if t0[0] and t1[0]:
-                    delta_p = ax * (clamp_gizmo_param(t1[1], lim) - clamp_gizmo_param(t0[1], lim))
-            elif h == GIZMO_PLANE_XY or h == GIZMO_PLANE_XZ or h == GIZMO_PLANE_YZ:
-                var pn = rot.rotate(Vec3(0, 0, 1) if h == GIZMO_PLANE_XY else (Vec3(0, 1, 0) if h == GIZMO_PLANE_XZ else Vec3(1, 0, 0)))
-                var p0 = ray_plane_hit(self.gz_start_ray, piv, pn)
-                var p1 = ray_plane_hit(cur, piv, pn)
-                if p0[0] and p1[0]:
-                    var o0 = p0[1] - piv
-                    var o1 = p1[1] - piv
-                    var l0 = o0.length()
-                    var l1 = o1.length()
-                    if l0 > lim:
-                        o0 = o0 * (lim / l0)
-                    if l1 > lim:
-                        o1 = o1 * (lim / l1)
-                    delta_p = o1 - o0
-            self.gz_last_delta = delta_p
-            if self.snap_enabled:
-                delta_p = snap_constrained_delta(piv, delta_p, h, self.grid_snap_m, rot)
-            if not self.gz_applied and delta_p.length_squared() == Float32(0.0):
-                return False
-            self.gz_applied = True
-            return self.apply_gizmo_drag_selected(
-                snaps, piv, delta_p, Quat.identity(), Vec3(1.0, 1.0, 1.0), GIZMO_MODE_TRANSLATE,
-                coalesce_key=self.gz_seq, gizmo_rot=rot,
-            )
-        if self.gz_mode == GIZMO_MODE_ROTATE:
-            var rax: Vec3
-            if h == GIZMO_AXIS_VIEW:
-                rax = self.cam_fwd * Float32(-1.0)
-            else:
-                rax = rot.rotate(Vec3(1, 0, 0) if h == GIZMO_AXIS_X else (Vec3(0, 1, 0) if h == GIZMO_AXIS_Y else Vec3(0, 0, 1)))
-            # Accumulate frame-to-frame deltas: a single start-to-current angle wraps at +-180 degrees.
-            self.gz_angle += gizmo_rotation_delta_rad(self.gz_prev_ray, cur, piv, rax, self.cam_fwd, wscale)
-            self.gz_prev_ray = cur
-            var drad = self.gz_angle
-            if self.snap_enabled:
-                drad = snap_angle_deg(drad, self.angle_snap_deg)
-            if not self.gz_applied and drad == Float32(0.0):
-                return False
-            self.gz_applied = True
-            var hs = sin(drad * Float32(0.5))
-            var dq = Quat(rax.x * hs, rax.y * hs, rax.z * hs, cos(drad * Float32(0.5)))
-            return self.apply_gizmo_drag_selected(
-                snaps, piv, Vec3(), dq, Vec3(1.0, 1.0, 1.0), GIZMO_MODE_ROTATE,
-                coalesce_key=self.gz_seq, gizmo_rot=rot,
-            )
-        # Scale
-        var sf = self.gz_last_sf
-        if h == GIZMO_SCALE_UNIFORM:
-            var c = (
-                project_world_to_viewport_ortho(
-                    piv, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
-                    self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.cam_ortho_half_height,
-                )
-                if self.cam_ortho
-                else project_world_to_viewport(
-                    piv, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
-                    self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.fov_y_deg,
-                )
-            )
-            if c[3]:
-                var f = gizmo_uniform_scale_screen(self.gz_start_mx, self.gz_start_my, mx, my, c[0], c[1])
-                sf = Vec3(f, f, f)
-        else:
-            var sax = rot.rotate(Vec3(1, 0, 0) if h == GIZMO_AXIS_X else (Vec3(0, 1, 0) if h == GIZMO_AXIS_Y else Vec3(0, 0, 1)))
-            var v0 = ray_axis_closest_param(self.gz_start_ray, piv, sax)
-            var v1 = ray_axis_closest_param(cur, piv, sax)
-            if v0[0] and v1[0]:
-                sf = gizmo_scale_drag(
-                    self.gz_start_ray, cur, piv, h, wscale, self.cam_fwd, self.cam_right, Vec3(1.0, 1.0, 1.0),
-                    gizmo_rot=rot, max_param=lim,
-                )
-        self.gz_last_sf = sf
-        if not self.gz_applied and sf.x == Float32(1.0) and sf.y == Float32(1.0) and sf.z == Float32(1.0):
+        if not step.apply:
             return False
-        self.gz_applied = True
-        # Snap the resulting local scale (not the drag factor), so a 1.3-scale object snaps to the grid.
-        var ssnap = self.scale_snap if self.snap_enabled else Float32(0.0)
+        var snaps = self.viewport_ctrl.gizmo.snaps.copy()
         return self.apply_gizmo_drag_selected(
-            snaps, piv, Vec3(), Quat.identity(), sf, GIZMO_MODE_SCALE, coalesce_key=self.gz_seq, gizmo_rot=rot,
-            scale_snap=ssnap,
+            snaps,
+            step.pivot,
+            step.world_delta_pos,
+            step.world_dq_rot,
+            step.scale_factor,
+            step.mode,
+            coalesce_key=step.coalesce_key,
+            gizmo_rot=step.gizmo_rot,
+            scale_snap=step.scale_snap,
         )
 
     def gizmo_drag_cancel(mut self):
-        """Esc / right-click / mode switch during a drag: everything goes back to where it was and the
-        drag leaves no undo entry behind."""
-        if not self.gz_dragging:
+        """Esc / right-click / mode switch during a drag: restores start pose and leaves no undo entry."""
+        if not self.viewport_ctrl.gizmo.dragging:
             return
+        var gz_seq = self.viewport_ctrl.gizmo.seq
         var restored = False
         var had_tx = False
         if len(self.undo_stack) > 0 and len(self.redo_stack) == 0:
             ref top = self.undo_stack[len(self.undo_stack) - 1]
-            if top.coalesce_key == self.gz_seq and top.op == TX_BATCH_EDIT:
+            if top.coalesce_key == gz_seq and top.op == TX_BATCH_EDIT:
                 had_tx = True
                 var tx = self.undo_stack.pop()
                 restored = self._restore_tx_state(tx, use_after=False)
@@ -12240,43 +12281,40 @@ struct FlintStudioState(Movable):
                 else:
                     self._restore_selection(tx.prev_selected_ids, tx.prev_selected_id, tx.prev_anchor_id)
                     self._refresh_dirty_from_history()
-        if not restored and self.gz_applied and len(self.gz_snaps) > 0:
-            # Nothing coalesced (no motion yet, or Play swallowed the entry): re-apply the start pose.
-            var start_snaps = self.gz_snaps.copy()
-            var start_piv = self.gz_start_pivot
+        if not restored and self.viewport_ctrl.gizmo.applied and len(self.viewport_ctrl.gizmo.snaps) > 0:
+            var start_snaps = self.viewport_ctrl.gizmo.snaps.copy()
+            var start_piv = self.viewport_ctrl.gizmo.start_pivot
             _ = self.apply_gizmo_drag_selected(
                 start_snaps, start_piv, Vec3(), Quat.identity(), Vec3(1.0, 1.0, 1.0), GIZMO_MODE_TRANSLATE,
-                coalesce_key=self.gz_seq,
+                coalesce_key=gz_seq,
             )
             if (
                 not had_tx
                 and len(self.undo_stack) > 0
-                and self.undo_stack[len(self.undo_stack) - 1].coalesce_key == self.gz_seq
+                and self.undo_stack[len(self.undo_stack) - 1].coalesce_key == gz_seq
             ):
-                _ = self.undo_stack.pop()  # the start pose re-applied is no edit: leave no entry
+                _ = self.undo_stack.pop()
                 self._refresh_dirty_from_history()
         if restored or not had_tx:
-            # The drag left no entry behind: the redo history it parked is valid again.
             swap(self.gz_saved_redo, self.redo_stack)
         self.gz_saved_redo.clear()
         self._end_gizmo_drag_state()
 
     def gizmo_drag_end(mut self):
-        if self.gz_dragging and len(self.redo_stack) == 0:
+        var gz_seq = self.viewport_ctrl.gizmo.seq
+        if self.viewport_ctrl.gizmo.dragging and len(self.redo_stack) == 0:
             var moved = (
                 len(self.undo_stack) > 0
-                and self.undo_stack[len(self.undo_stack) - 1].coalesce_key == self.gz_seq
+                and self.undo_stack[len(self.undo_stack) - 1].coalesce_key == gz_seq
             )
             if not moved:
-                swap(self.gz_saved_redo, self.redo_stack)  # a click without motion keeps redo
+                swap(self.gz_saved_redo, self.redo_stack)
         self.gz_saved_redo.clear()
         self._end_gizmo_drag_state()
 
     def _end_gizmo_drag_state(mut self):
+        self.viewport_ctrl.gizmo.end_drag()
         self.gz_dragging = False
-        self.gz_handle = GIZMO_AXIS_NONE
-        self.gz_snaps.clear()
-        self.gz_applied = False
         self.active_gizmo_handle = GIZMO_AXIS_NONE
 
     # ---- Marquee selection, nudging and framing ----
@@ -12423,20 +12461,30 @@ struct FlintStudioState(Movable):
         self.viewport_ctrl.quad_view.configure_pip(enabled, cam_pos, cam_target, fov_y_deg, label)
         self.sync_offscreen_viewports()
 
-    def bind_pane_texture_slot(mut self, pane_idx: Int, tex_slot: Int):
+    def bind_pane_texture_slot(mut self, pane_idx: Int, tex_slot: Int, is_gpu_slot: Bool = True):
         """Binds a per-pane `OffscreenViewportTarget` texture slot directly onto `viewport_ctrl`."""
-        self.viewport_ctrl.bind_pane_texture_slot(pane_idx, tex_slot)
+        self.viewport_ctrl.bind_pane_texture_slot(pane_idx, tex_slot, is_gpu_slot=is_gpu_slot)
 
     def route_viewport_pick(self, logical_x: Float32, logical_y: Float32) -> Tuple[Int, Int, Int, Bool, Float32]:
         """Routes pointer coordinates to `(pane_idx, px, py, is_ortho, ortho_half_height)` using bound per-pane
-        `OffscreenViewportTarget` rects without the `panel_centre_shoulder_offset` workaround."""
+        `OffscreenViewportTarget` rects."""
         if self.viewport_ctrl.any_bound_pane_target() or self.viewport_ctrl.quad_view.enabled:
             return self.viewport_ctrl.route_pane_pick(logical_x, logical_y, self.viewport_xf.ui_scale)
         var s = self.viewport_xf.ui_scale if self.viewport_xf.ui_scale > Float32(0.0) else Float32(1.0)
         return (0, Int(logical_x * s), Int(logical_y * s), self.cam_ortho, self.cam_ortho_half_height)
 
+    def dispatch_routed_viewport_pick(
+        mut self, logical_x: Float32, logical_y: Float32
+    ) -> Tuple[Int, UInt64]:
+        """Routes `(logical_x, logical_y)` to its active offscreen pane and queues a 1-pixel pick on
+        that pane's `VisBufferGpuPicker` (`viewport_ctrl.pane_pickers[pane_idx]`)."""
+        return self.viewport_ctrl.queue_routed_point_pick(
+            logical_x, logical_y, self.viewport_xf.ui_scale, far_z=Float32(1000.0)
+        )
+
     def sync_offscreen_viewports(mut self):
-        """Synchronizes panel-scoped offscreen viewport targets & Quad-View/PiP panes via `viewport_ctrl` (single source of truth)."""
+        """Synchronizes panel-scoped offscreen viewport targets & Quad-View/PiP panes via `viewport_ctrl`
+        and ensures active pane targets are bound so `any_bound_pane_target()` is `True` at runtime."""
         self.viewport_ctrl.sync_offscreen_viewports(
             self.viewport_xf.panel,
             self._last_screen_w,
@@ -12453,6 +12501,105 @@ struct FlintStudioState(Movable):
             self.cam_ortho,
             self.cam_ortho_half_height,
         )
+        self.viewport_ctrl.ensure_logical_pane_targets_bound()
+
+    def render_offscreen_viewport_panes(mut self) -> Int:
+        """Renders active secondary offscreen panes (Quad-View Persp/Top/Front/Right & PiP) from their
+        real pane cameras and uploads/binds live `OffscreenViewportTarget` RGBA8 textures onto `viewport_ctrl`."""
+        self.sync_offscreen_viewports()
+        var need_quad = self.viewport_ctrl.quad_view.enabled
+        var need_pip = self.viewport_ctrl.quad_view.pip_enabled and self.viewport_ctrl.quad_view.pip_pane.active
+        if not need_quad and not need_pip:
+            return 1 if self.viewport_ctrl.any_bound_pane_target() else 0
+
+        var sig = self.scene_version ^ (UInt64(1 if need_quad else 0) << 40) ^ (UInt64(1 if need_pip else 0) << 41)
+        sig ^= UInt64(Int(self.cam_pos.x * 100.0)) * UInt64(0x9E3779B97F4A7C15)
+        sig ^= UInt64(Int(self.cam_pos.y * 100.0)) * UInt64(0xBF58476D1CE4E5B9)
+        sig ^= UInt64(Int(self.cam_pos.z * 100.0)) * UInt64(0x94D049BB133111EB)
+        if sig == self._last_offscreen_pane_sig and self.viewport_ctrl.any_bound_pane_target():
+            var active_n = 4 if need_quad else 1
+            if need_pip:
+                active_n += 1
+            return active_n
+        self._last_offscreen_pane_sig = sig
+
+        var saved_pos = self.cam_pos
+        var saved_fwd = self.cam_fwd
+        var saved_rgt = self.cam_right
+        var saved_up = self.cam_up
+        var saved_fov = self.fov_y_deg
+        var saved_ortho = self.cam_ortho
+        var saved_hh = self.cam_ortho_half_height
+        var saved_lazy = self.allow_lazy_headless_vulkan
+        self.allow_lazy_headless_vulkan = False
+
+        var rendered = 0
+        var pane_indices = List[Int]()
+        if need_quad:
+            for pi in range(4):
+                pane_indices.append(pi)
+        if need_pip:
+            pane_indices.append(4)
+
+        for idx in range(len(pane_indices)):
+            var pi = pane_indices[idx]
+            var p_pos: Vec3
+            var p_fwd: Vec3
+            var p_rgt: Vec3
+            var p_up: Vec3
+            var p_fov: Float32
+            var p_ortho: Bool
+            var p_hh: Float32
+            var p_w: Int
+            var p_h: Int
+            if pi == 4:
+                ref pip = self.viewport_ctrl.quad_view.pip_pane
+                p_pos = pip.cam_pos
+                p_fwd = pip.cam_fwd
+                p_rgt = pip.cam_right
+                p_up = pip.cam_up
+                p_fov = pip.fov_y_deg
+                p_ortho = pip.cam_ortho
+                p_hh = pip.ortho_half_height
+                p_w = max(96, min(320, Int(pip.rect.w)))
+                p_h = max(64, min(240, Int(pip.rect.h)))
+            else:
+                ref q = self.viewport_ctrl.quad_view.panes[pi]
+                p_pos = q.cam_pos
+                p_fwd = q.cam_fwd
+                p_rgt = q.cam_right
+                p_up = q.cam_up
+                p_fov = q.fov_y_deg
+                p_ortho = q.cam_ortho
+                p_hh = q.ortho_half_height
+                p_w = max(96, min(384, Int(q.rect.w)))
+                p_h = max(64, min(288, Int(q.rect.h)))
+            self.cam_pos = p_pos
+            self.cam_fwd = p_fwd
+            self.cam_right = p_rgt
+            self.cam_up = p_up
+            self.fov_y_deg = p_fov
+            self.cam_ortho = p_ortho
+            self.cam_ortho_half_height = p_hh
+            var cap = self.render_viewport_capture(p_w, p_h, suppress_stdio=True)
+            var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+            if rend_opt:
+                _ = self.viewport_ctrl.upload_and_bind_pane_pixels(
+                    pi, cap[2], cap[0], cap[1], rend_opt.value()[unsafe_offset=0]
+                )
+            else:
+                self.viewport_ctrl.bind_pane_texture_slot(pi, pi, is_gpu_slot=False)
+            rendered += 1
+
+        self.cam_pos = saved_pos
+        self.cam_fwd = saved_fwd
+        self.cam_right = saved_rgt
+        self.cam_up = saved_up
+        self.fov_y_deg = saved_fov
+        self.cam_ortho = saved_ortho
+        self.cam_ortho_half_height = saved_hh
+        self.allow_lazy_headless_vulkan = saved_lazy
+        return rendered
 
     def run_kimodo_generation(
         mut self,
@@ -12463,47 +12610,84 @@ struct FlintStudioState(Movable):
         fps: Float32 = Float32(30.0),
         target_entity_id: Int = -1,
     ) -> Tuple[Bool, Int, Int, Bool, String]:
-        """In-process Pure-Mojo Kimodo text-to-motion invocation (replaces external `--kimodo` shell-out).
-        Uses `Kimodo(model_dir)` ONNX weights when present on disk, or deterministic `KimodoConditioner` +
-        `MotionBricksWorker` synthesis fallback, and registers a Timeline motion track on success."""
+        """In-process Pure-Mojo Kimodo text-to-motion invocation using `KimodoTextEncoder` + async
+        `KimodoWorker` and binding the resulting generated `MbClip` poses directly onto the target
+        entity (`NeuralInbetweenComponent` + root pose) and docked Timeline clip."""
         var eff_prompt = prompt if prompt.byte_length() > 0 else String("a person walks forward confidently")
-        var n_frames = max(8, min(600, frames))
+        var n_frames = max(8, min(300, frames))
         var eff_fps = max(Float32(10.0), min(Float32(120.0), fps))
         var eff_eid = target_entity_id if target_entity_id >= 0 else max(0, self.selected_entity_id)
-        var cond = KimodoConditioner()
-        cond.encode_prompt(eff_prompt)
         var eff_dir = model_dir if model_dir.byte_length() > 0 else env_value("FLINT_KIMODO_DIR")
-        var used_onnx = False
-        var out_frames = n_frames
-        var out_channels = 22
-        if eff_dir.byte_length() > 0 and file_size(eff_dir + "/denoiser.onnx") > 0:
+
+        # 1. Text conditioning via `KimodoTextEncoder` + `KimodoTokenizer` when Q4 weights exist
+        var cond = KimodoConditioner()
+        var text_path = env_value("FLINT_KIMODO_TEXT_PATH")
+        if text_path.byte_length() == 0 and eff_dir.byte_length() > 0:
+            text_path = eff_dir + "/text_encoder_q4.bin"
+        var tok_path = (eff_dir + "/tokenizer.json") if eff_dir.byte_length() > 0 else String("")
+        var used_text_enc = False
+        if text_path.byte_length() > 0 and file_size(text_path) > 0 and tok_path.byte_length() > 0 and file_size(tok_path) > 0:
             try:
-                var km = Kimodo(eff_dir, gpu=False)
-                var clip = km.sample_conditioned(cond, n_frames, 8, seed)
-                out_frames = clip.num_frames()
-                out_channels = len(clip.frames[0]) if len(clip.frames) > 0 else 22
-                used_onnx = True
-            except e:
-                self._last_kimodo_status = "Kimodo ONNX fallback (" + String(e) + ")"
-                used_onnx = False
+                var tok = KimodoTokenizer(tok_path)
+                var enc = KimodoTextEncoder(text_path)
+                cond.encode_prompt_with_encoder(eff_prompt, tok, enc)
+                used_text_enc = cond.used_neural_encoder
+            except:
+                cond.encode_prompt(eff_prompt)
+        else:
+            cond.encode_prompt(eff_prompt)
+
+        # 2. Async worker-pool Kimodo generation via `run_parallel_ctx` (ONNX `MbClip` if present, else conditioned SOMA-30)
+        var job = _StudioKimodoJob(eff_dir, cond, n_frames, 8, seed)
+        run_parallel_ctx(self.app.pool, 1, job, _studio_kimodo_worker_entry)
+        var used_onnx = job.used_onnx
+        var gen_clip = job.output.copy()
+        var out_frames = max(1, gen_clip.num_frames())
+        var out_channels = len(gen_clip.poses[0]) if (len(gen_clip.poses) > 0 and len(gen_clip.poses[0]) > 0) else 22
+
+        # 3. Bind real generated `MbClip` poses onto the target ECS entity (`NeuralInbetweenComponent`)
+        if self.is_alive_id(eff_eid):
+            var e_handle = self.resolve_entity(eff_eid)
+            var nic = NeuralInbetweenComponent()
+            nic.front_clip = gen_clip.copy()
+            nic.playback_time = Float32(0.0)
+            _ = self.app.world.insert(e_handle, nic^)
+            if len(gen_clip.poses) > 0 and len(gen_clip.poses[0]) > 0:
+                var p0 = gen_clip.poses[0][0].p
+                var q0 = gen_clip.poses[0][0].q
+                var cur_scl = self.entities[eff_eid].scale
+                _ = self.set_entity_transform(
+                    eff_eid,
+                    Vec3(p0.x, p0.y, p0.z),
+                    Quat(q0.x, q0.y, q0.z, q0.w),
+                    cur_scl,
+                    coalesce_key=UInt64(0x4B494D4F444F5030),
+                )
+
+        # 4. Bind the real generated `NeuralMotionClip` poses onto the Timeline clip (never a dummy "idle" clip!)
         if not self.app.resources.has[TimelinePanelState]():
             self.app.insert_resource(TimelinePanelState())
         var tl_opt = self.app.resources.get_ptr_mut[TimelinePanelState]()
         if tl_opt:
             ref tl = tl_opt.value()[unsafe_offset=0]
             var tid = tl.add_track(2, "Kimodo: " + eff_prompt, eff_eid)
-            _ = tl.add_motionbricks_clip(
+            var cid = tl.add_motionbricks_clip(
                 tid,
                 eff_eid,
                 Float32(0.0),
                 Float32(out_frames) / eff_fps,
-                "idle",
+                "kimodo_pose",
                 eff_prompt,
                 True,
                 UInt64(seed),
             )
-        var mode_s = "kimodo_onnx" if used_onnx else "kimodo_in_process_conditioned"
-        var status_msg = "Kimodo (" + mode_s + "): " + String(out_frames) + "f for '" + eff_prompt + "'"
+            _ = tl.bind_neural_clip(tid, cid, gen_clip^)
+
+        var mode_s = (
+            "kimodo_onnx_text_enc" if (used_onnx and used_text_enc)
+            else ("kimodo_onnx" if used_onnx else "kimodo_worker_bound")
+        )
+        var status_msg = "Kimodo (" + mode_s + "): " + String(out_frames) + "f bound to #" + String(eff_eid) + " '" + eff_prompt + "'"
         self._last_kimodo_status = status_msg
         self.menu.message = status_msg
         self.push_toast(status_msg, 0, 2.5)
@@ -12670,16 +12854,16 @@ struct FlintStudioState(Movable):
             var mag = world_delta_pos.length()
             if isfinite(mag) and mag > Float32(1.0e-4):
                 var sgn = String("+") if (world_delta_pos.x + world_delta_pos.y + world_delta_pos.z) >= Float32(0.0) else String("-")
-                self.gizmo_drag_delta_text = sgn + _fmt_f32_2dp(mag) + "m"
+                self.viewport_ctrl.gizmo.drag_delta_text = sgn + _fmt_f32_2dp(mag) + "m"
         elif mode == GIZMO_MODE_ROTATE:
             var w_clamped = max(Float32(-1.0), min(Float32(1.0), abs(world_dq_rot.w)))
             var ang_deg = Float32(2.0) * Float32(acos(Float64(w_clamped))) * (Float32(180.0) / PI)
             if isfinite(ang_deg) and ang_deg > Float32(0.05):
-                self.gizmo_drag_delta_text = _fmt_f32_2dp(ang_deg) + "°"
+                self.viewport_ctrl.gizmo.drag_delta_text = _fmt_f32_2dp(ang_deg) + "°"
         elif mode == GIZMO_MODE_SCALE:
             var avg_s = (scale_factor.x + scale_factor.y + scale_factor.z) / Float32(3.0)
             if isfinite(avg_s) and abs(avg_s - Float32(1.0)) > Float32(1.0e-3):
-                self.gizmo_drag_delta_text = _fmt_f32_2dp(avg_s) + "x"
+                self.viewport_ctrl.gizmo.drag_delta_text = _fmt_f32_2dp(avg_s) + "x"
 
         if single_delta:
             self._sync_ecs_and_physics_entity(primary_id)

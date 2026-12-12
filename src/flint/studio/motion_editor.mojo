@@ -28,9 +28,10 @@ from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.assets.glb_native import load_native_glb
 from flint.assets.image import write_png
 from flint.assets.model import NativeModel
+from flint.audio.server import AudioServer, BUS_SFX
 from flint.core.math import Vec3
 from flint.input.plugin import InputStateResource
-from flint.platform.audio import NativeAudio, WavClip, load_wav
+from flint.platform.audio import WavClip, load_wav
 from flint.platform.input import InputState
 from flint.platform.os import get_time, parent_directory
 from flint.render.simd_canvas import Camera3D, SimdCanvas
@@ -346,19 +347,16 @@ def run_motion_editor[C: MotionCamera]() raises:
     var win_check = app.resources.get_ptr[WindowStateResource]()
     if not win_check or not win_check.value()[unsafe_offset=0].initialized:
         raise Error("Motion editor needs a display. Use --shot for headless preview.")
-    var audio = NativeAudio()
-    var sound = audio.initialize()
+    var audio = AudioServer(48000)
+    var sound = audio.start_realtime_thread()
     var clip = timing_click()
     if seq.sound:
         clip = load_wav(relative_to(path, seq.sound))
         if not clip.valid:
             raise Error("Could not load WAV: " + seq.sound)
-    var sound_id = len(audio.clips)
-    audio.clips.append(clip^)
-    var effects = len(audio.clips)
-    audio.clips.append(effect_sound(0))
-    audio.clips.append(effect_sound(1))
-    audio.music_loaded = False
+    var sound_id = audio.register_wav_asset(clip)
+    var effect0_id = audio.register_wav_asset(effect_sound(0))
+    var effect1_id = audio.register_wav_asset(effect_sound(1))
     var phase = Float32(0)
     var playing = False
     var mesh = True
@@ -476,10 +474,10 @@ def run_motion_editor[C: MotionCamera]() raises:
             if sound:
                 ref viewed = original if tools.original else seq
                 if viewed.cue_crossed(from_seconds/duration,min(phase,high)):
-                    audio.play_sound(sound_id)
+                    _ = audio.play_2d(sound_id, bus_id=BUS_SFX)
                 for ev in viewed.events:
                     if ev.kind < 2 and ev.crossed(from_seconds,min(phase,high)*duration):
-                        audio.play_sound(effects + ev.kind)
+                        _ = audio.play_2d(effect0_id if ev.kind == 0 else effect1_id, bus_id=BUS_SFX)
             if phase >= high:
                 if tools.tab == TRANSITION and tools.loop_join:
                     phase = low
@@ -608,11 +606,9 @@ def run_motion_editor[C: MotionCamera]() raises:
                 render_motion[C](canvas, model, seq, player, phase, mesh, status, follow, tools, True, history.dirty(seq))
             redraw = False
         _motion_present_window(win_res, canvas.pixels, W, H)
-        if sound:
-            audio.update(0)
         var spare = 1.0 / 60.0 - (get_time() - now)
         if spare > 0:
             _ = external_call["usleep", Int32](UInt32(spare * 1000000))
-    audio.close()
+    audio.stop()
     ide.close()
     app.shutdown()

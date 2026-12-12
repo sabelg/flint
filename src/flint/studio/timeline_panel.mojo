@@ -767,6 +767,7 @@ struct TimelinePanelState(Copyable, Movable, Resource):
     var pending_tx_before_json: String
     var pending_tx_label: String
     var has_pending_tx: Bool
+    var dirty_json_save: Bool
     var combat_source_path: String
     var motion_source_path: String
     var bound_combat_preset: Bool
@@ -812,6 +813,7 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.pending_tx_before_json = String("")
         self.pending_tx_label = String("")
         self.has_pending_tx = False
+        self.dirty_json_save = False
         self.combat_source_path = String("")
         self.motion_source_path = String("")
         self.bound_combat_preset = False
@@ -857,10 +859,15 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.pending_tx_before_json = copy.pending_tx_before_json
         self.pending_tx_label = copy.pending_tx_label
         self.has_pending_tx = copy.has_pending_tx
+        self.dirty_json_save = copy.dirty_json_save
         self.combat_source_path = copy.combat_source_path
         self.motion_source_path = copy.motion_source_path
         self.bound_combat_preset = copy.bound_combat_preset
         self.bound_motion_preset = copy.bound_motion_preset
+
+    def is_dragging(self) -> Bool:
+        """True while any dope-sheet keyframe/clip/combat-marker or curve-handle drag is active."""
+        return self.dope_drag_mode != DOPE_DRAG_NONE or self.drag_curve_handle != CURVE_HANDLE_NONE
 
     def begin_timeline_tx(mut self, label: String = "Timeline Edit"):
         """Captures pre-edit `.flseq` v3 state for unified `TX_TIMELINE_EDIT` recording on `StudioApp.undo_stack`."""
@@ -882,6 +889,26 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         if before == after:
             return (False, String(""), String(""), String(""))
         return (True, before^, after^, lbl^)
+
+    def take_pending_timeline_tx_if_idle(
+        mut self, mouse_down: Bool
+    ) -> Tuple[Bool, String, String, String]:
+        """Flushes `TX_TIMELINE_EDIT` only on mouse-up / idle (never mid-drag)."""
+        if mouse_down or self.is_dragging():
+            return (False, String(""), String(""), String(""))
+        return self.take_pending_timeline_tx()
+
+    def flush_pending_json_saves_if_idle(mut self, mouse_down: Bool) -> Bool:
+        """Persists modified CombatTiming/MotionSequence JSON presets once on mouse-up instead of every drag frame."""
+        if not self.dirty_json_save or mouse_down or self.is_dragging():
+            return False
+        var wrote = False
+        if self.combat_source_path.byte_length() > 0:
+            wrote = self.save_combat_timing_json() or wrote
+        if self.motion_source_path.byte_length() > 0:
+            wrote = self.save_motion_sequence_json() or wrote
+        self.dirty_json_save = False
+        return wrote
 
     def record_pie_snapshot(mut self, frame_idx: Int, blob: List[UInt8]):
         """Stores a bounded PIE world snapshot ring (max 64 keyframes) for clean backward scrubbing."""
@@ -1253,6 +1280,40 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.tracks[track_idx].clips[clip_idx].from_neural_model = synth_clip.from_neural_model
         self.tracks[track_idx].clips[clip_idx].pose_hash = h
         self.tracks[track_idx].clips[clip_idx].neural_clip = synth_clip^
+        return True
+
+    def bind_neural_clip(
+        mut self,
+        track_idx: Int,
+        clip_idx: Int,
+        var neural_clip: NeuralMotionClip,
+    ) -> Bool:
+        """Binds a generated `NeuralMotionClip` (e.g. from `KimodoWorker`) directly onto a Timeline clip,
+        hashing its real joint poses & foot contacts for live playback and scrubbing."""
+        if track_idx < 0 or track_idx >= len(self.tracks):
+            return False
+        if clip_idx < 0 or clip_idx >= len(self.tracks[track_idx].clips):
+            return False
+        var actual_frames = neural_clip.num_frames()
+        if actual_frames <= 0:
+            return False
+        var h = UInt64(0xCBF29CE484222325)
+        h = _tl_hash_u64(h, UInt64(actual_frames))
+        h = _tl_hash_u64(h, UInt64(1 if neural_clip.from_neural_model else 0))
+        for fi in range(actual_frames):
+            if len(neural_clip.poses[fi]) > 0:
+                var rp = neural_clip.poses[fi][0].p
+                h = _tl_hash_f32(h, rp.x)
+                h = _tl_hash_f32(h, rp.y)
+                h = _tl_hash_f32(h, rp.z)
+            if fi < len(neural_clip.contacts):
+                h = _tl_hash_f32(h, neural_clip.contacts[fi][0])
+                h = _tl_hash_f32(h, neural_clip.contacts[fi][2])
+        self.tracks[track_idx].clips[clip_idx].synthesized = True
+        self.tracks[track_idx].clips[clip_idx].synthesized_frames = actual_frames
+        self.tracks[track_idx].clips[clip_idx].from_neural_model = neural_clip.from_neural_model
+        self.tracks[track_idx].clips[clip_idx].pose_hash = h
+        self.tracks[track_idx].clips[clip_idx].neural_clip = neural_clip^
         return True
 
     def synthesize_motionbricks_clip(mut self, track_idx: Int, clip_idx: Int) -> Bool:

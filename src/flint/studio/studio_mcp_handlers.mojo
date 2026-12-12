@@ -347,10 +347,16 @@ from flint.procedural.sdf_qa import (
     run_geometry_check_suite,
     run_sdf_stability_qa,
 )
-from flint.studio.explainer import explainer_preset_by_name, route_explainer_topic
+from flint.studio.explainer import ExplainerDeck, explainer_preset_by_name, route_explainer_topic
 from flint.studio.explainer_html import export_explainer_html
 from flint.studio.explainer_qa import run_explainer_qa
-from flint.procedural.brep import cad_preset_by_name
+from flint.studio.exploded_view import (
+    brep_to_exploded_assembly,
+    exploded_assembly_to_deck,
+    flscn_scene_to_explainer_deck,
+    scene_or_glb_to_explainer_deck,
+)
+from flint.procedural.brep import BRepSolid, cad_preset_by_name
 from flint.procedural.brep_query import brep_measure, brep_validate
 from flint.procedural.step_export import (
     STEP_UNIT_M,
@@ -5053,6 +5059,10 @@ struct McpServerV2(Movable, McpTransportHandler):
             return (False, out_st)
         if tool_name == "studio.build_explainer_and_qa":
             var preset_name = doc.text(doc.object_get(args_node, "preset"), "turbofan")
+            var glb_raw = doc.text(doc.object_get(args_node, "glb_path"), "")
+            var cad_preset = doc.text(doc.object_get(args_node, "cad_preset"), "")
+            var scene_raw = doc.text(doc.object_get(args_node, "scene_path"), "")
+            var title_override = doc.text(doc.object_get(args_node, "title"), "")
             var topic_str = doc.text(doc.object_get(args_node, "topic"), "")
             var raw_out = doc.text(doc.object_get(args_node, "out_html"), "")
 
@@ -5063,7 +5073,57 @@ struct McpServerV2(Movable, McpTransportHandler):
                 routed_engine = "A_CAD_3D" if rt[0] == 0 else "C_TACTILE_2D"
                 route_conf = rt[1]
 
-            var deck = explainer_preset_by_name(preset_name)
+            var deck: ExplainerDeck
+            var source_tag: String
+            if glb_raw.byte_length() > 0:
+                try:
+                    var safe_glb = _sanitize_workspace_path(self.workspace_root, glb_raw, allow_root_dir=False)
+                    deck = scene_or_glb_to_explainer_deck(safe_glb, title=title_override)
+                    source_tag = "glb:" + glb_raw
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+            elif cad_preset.byte_length() > 0:
+                var solid = cad_preset_by_name(cad_preset)
+                var solids = List[BRepSolid]()
+                solids.append(solid^)
+                var nm = title_override if title_override.byte_length() > 0 else cad_preset
+                var asm = brep_to_exploded_assembly(nm, solids)
+                deck = exploded_assembly_to_deck(asm)
+                source_tag = "cad:" + cad_preset
+            elif scene_raw.byte_length() > 0:
+                if scene_raw == "current" or scene_raw == "live":
+                    var smeshes = List[NativeMesh]()
+                    var snames = List[String]()
+                    for ei in range(len(studio.entities)):
+                        if not studio.entities[ei].alive or not studio.entities[ei].visible:
+                            continue
+                        var ent = studio.entities[ei].copy()
+                        var sx = max(Float32(0.05), ent.scale.x)
+                        var sy = max(Float32(0.05), ent.scale.y)
+                        var sz = max(Float32(0.05), ent.scale.z)
+                        var m = proc_box(sx, sy, sz, bevel=Float32(0.0), smooth=False)
+                        var nv = len(m.positions) // 3
+                        for vi in range(nv):
+                            m.positions[vi * 3 + 0] += ent.translation.x
+                            m.positions[vi * 3 + 1] += ent.translation.y
+                            m.positions[vi * 3 + 2] += ent.translation.z
+                        m.name = ent.name
+                        smeshes.append(m^)
+                        snames.append(ent.name)
+                    var nm = title_override if title_override.byte_length() > 0 else studio.scene.name
+                    deck = scene_or_glb_to_explainer_deck(nm, smeshes, snames)
+                    source_tag = "scene:live"
+                else:
+                    try:
+                        var safe_sc = _sanitize_workspace_path(self.workspace_root, scene_raw, allow_root_dir=False)
+                        deck = flscn_scene_to_explainer_deck(safe_sc, title=title_override)
+                        source_tag = "scene:" + scene_raw
+                    except e:
+                        return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+            else:
+                deck = explainer_preset_by_name(preset_name)
+                source_tag = "preset:" + deck.slug
+
             var rep = run_explainer_qa(deck)
             var html = export_explainer_html(deck)
             var wrote_html = False
@@ -5090,6 +5150,7 @@ struct McpServerV2(Movable, McpTransportHandler):
             var out_vis = (
                 '{"ok":' + ("true" if rep.passed else "false")
                 + ',"preset":' + json_quote(deck.slug)
+                + ',"source":' + json_quote(source_tag)
                 + ',"routed_engine":' + json_quote(routed_engine)
                 + ',"route_confidence":' + String(Float64(route_conf))
                 + ',"parts_checked":' + String(rep.parts_checked)

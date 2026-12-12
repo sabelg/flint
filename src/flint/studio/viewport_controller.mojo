@@ -1,13 +1,48 @@
-"""Flint Studio Multi-Pane Offscreen Viewport, Ortho Forwarding & GPU Box-Pick Controller
+"""Flint Studio Multi-Pane Offscreen Viewport, Camera, Gizmo Drag & Per-Pane GPU Picking Controller
 (`flint.studio.viewport_controller`).
 
-Extracted out of `studio_app.mojo` to cleanly isolate:
-  - Panel-scoped `OffscreenViewportTarget` & 4-pane `QuadViewLayout` + PiP synchronization
+Extracted out of `studio_app.mojo` to cleanly own:
+  - `StudioCameraState` & canonical `ViewportTransform` (`viewport_xf`)
+  - `StudioGizmoDragState` (`SelectedTransformSnap`, handle picking, axis/plane/rotate/scale drag math)
+  - Panel-scoped `OffscreenViewportTarget` & 4-pane `QuadViewLayout` + PiP synchronization & RGBA8 GPU upload
   - Compositing bound offscreen viewport color targets directly into `UiDrawList` via `add_image`
-  - Orthographic-aware 1-pixel and GPU `visbuffer_box_pick_shader` marquee picking dispatch
+  - Per-pane `VisBufferGpuPicker` routing (`0..3` Quad-View + `4` PiP) with orthographic forwarding & box-pick
 """
 from std.collections import List
-from flint.core.math import Vec3
+from std.math import cos, max, min, sin
+from flint.core.math import Quat, Vec3
+from flint.render.render_world import ScalableRenderer
+from flint.studio.gizmo import (
+    GIZMO_AXIS_NONE,
+    GIZMO_AXIS_VIEW,
+    GIZMO_AXIS_X,
+    GIZMO_AXIS_Y,
+    GIZMO_AXIS_Z,
+    GIZMO_MODE_ROTATE,
+    GIZMO_MODE_SCALE,
+    GIZMO_MODE_SELECT,
+    GIZMO_MODE_TRANSLATE,
+    GIZMO_PLANE_XY,
+    GIZMO_PLANE_XZ,
+    GIZMO_PLANE_YZ,
+    GIZMO_SCALE_UNIFORM,
+    GIZMO_TARGET_PX,
+    ViewportRay,
+    clamp_gizmo_param,
+    gizmo_drag_param_limit,
+    gizmo_rotation_delta_rad,
+    gizmo_scale_drag,
+    gizmo_uniform_scale_screen,
+    gizmo_world_scale,
+    gizmo_world_scale_ortho,
+    pick_gizmo_handle,
+    project_world_to_viewport,
+    project_world_to_viewport_ortho,
+    ray_axis_closest_param,
+    ray_plane_hit,
+    snap_angle_deg,
+    snap_constrained_delta,
+)
 from flint.studio.picking import (
     MarqueeSelectionRect,
     VisBufferGpuPicker,
@@ -21,12 +56,362 @@ from flint.studio.viewport_transform import (
 from flint.ui.draw_list import UiDrawList
 from flint.ui.flexbox_dock import RectF
 
+comptime GIZMO_DRAG_SEQ_TAG_VC: UInt64 = 0x4000000000000000
+comptime MAX_VIEWPORT_PANES: Int = 5
 
-struct StudioViewportController(Copyable, Movable):
-    """Owns multi-pane offscreen viewport layout, texture compositing slots, and GPU pick forwarding."""
+
+@fieldwise_init
+struct SelectedTransformSnap(Copyable, ImplicitlyCopyable, Movable):
+    """Per-entity local + world transform snapshot captured at the start of a gizmo drag."""
+    var entity_id: Int
+    var local_pos: Vec3
+    var local_rot: Quat
+    var local_scl: Vec3
+    var world_pos: Vec3
+    var world_rot: Quat
+    var world_scl: Vec3
+    var parent_id: Int
+
+
+@fieldwise_init
+struct StudioCameraState(Copyable, ImplicitlyCopyable, Movable):
+    """Canonical editor viewport camera pose and projection parameters owned by `StudioViewportController`."""
+    var pos: Vec3
+    var fwd: Vec3
+    var right: Vec3
+    var up: Vec3
+    var target: Vec3
+    var fov_y_deg: Float32
+    var near_z: Float32
+    var far_z: Float32
+    var ortho: Bool
+    var ortho_half_height: Float32
+
+    def __init__(out self):
+        self.pos = Vec3(0.0, 4.5, 9.0)
+        self.fwd = Vec3(0.0, -0.38, -0.92).normalized()
+        self.right = Vec3(1.0, 0.0, 0.0)
+        self.up = Vec3(0.0, 0.92, -0.38).normalized()
+        self.target = Vec3(0.0, 1.0, 0.0)
+        self.fov_y_deg = Float32(55.0)
+        self.near_z = Float32(0.15)
+        self.far_z = Float32(1000.0)
+        self.ortho = False
+        self.ortho_half_height = Float32(6.0)
+
+
+@fieldwise_init
+struct GizmoDragStepResult(Copyable, ImplicitlyCopyable, Movable):
+    """Output of a single `StudioGizmoDragState.step_drag` frame ready for `apply_gizmo_drag_selected`."""
+    var apply: Bool
+    var mode: Int
+    var pivot: Vec3
+    var world_delta_pos: Vec3
+    var world_dq_rot: Quat
+    var scale_factor: Vec3
+    var coalesce_key: UInt64
+    var gizmo_rot: Quat
+    var scale_snap: Float32
+
+    def __init__(out self):
+        self.apply = False
+        self.mode = GIZMO_MODE_TRANSLATE
+        self.pivot = Vec3()
+        self.world_delta_pos = Vec3()
+        self.world_dq_rot = Quat.identity()
+        self.scale_factor = Vec3(1.0, 1.0, 1.0)
+        self.coalesce_key = UInt64(0)
+        self.gizmo_rot = Quat.identity()
+        self.scale_snap = Float32(0.0)
+
+
+struct StudioGizmoDragState(Copyable, Movable):
+    """Owns all interactive gizmo hover, drag, ray-projection, and delta-readout state."""
+    var mode: Int
+    var local_space: Bool
+    var active_handle: Int
+    var hovered_handle: Int
+    var drag_delta_text: String
+    var dragging: Bool
+    var handle: Int
+    var drag_mode: Int
+    var seq: UInt64
+    var seq_counter: UInt64
+    var start_ray: ViewportRay
+    var prev_ray: ViewportRay
+    var start_pivot: Vec3
+    var rot: Quat
+    var snaps: List[SelectedTransformSnap]
+    var angle: Float32
+    var start_mx: Float32
+    var start_my: Float32
+    var last_delta: Vec3
+    var last_sf: Vec3
+    var applied: Bool
+
+    def __init__(out self):
+        self.mode = GIZMO_MODE_TRANSLATE
+        self.local_space = False
+        self.active_handle = GIZMO_AXIS_NONE
+        self.hovered_handle = GIZMO_AXIS_NONE
+        self.drag_delta_text = String("")
+        self.dragging = False
+        self.handle = GIZMO_AXIS_NONE
+        self.drag_mode = GIZMO_MODE_TRANSLATE
+        self.seq = UInt64(0)
+        self.seq_counter = UInt64(0)
+        self.start_ray = ViewportRay()
+        self.prev_ray = ViewportRay()
+        self.start_pivot = Vec3()
+        self.rot = Quat.identity()
+        self.snaps = List[SelectedTransformSnap]()
+        self.angle = Float32(0.0)
+        self.start_mx = Float32(0.0)
+        self.start_my = Float32(0.0)
+        self.last_delta = Vec3()
+        self.last_sf = Vec3(1.0, 1.0, 1.0)
+        self.applied = False
+
+    def __init__(out self, *, copy: Self):
+        self.mode = copy.mode
+        self.local_space = copy.local_space
+        self.active_handle = copy.active_handle
+        self.hovered_handle = copy.hovered_handle
+        self.drag_delta_text = copy.drag_delta_text
+        self.dragging = copy.dragging
+        self.handle = copy.handle
+        self.drag_mode = copy.drag_mode
+        self.seq = copy.seq
+        self.seq_counter = copy.seq_counter
+        self.start_ray = copy.start_ray
+        self.prev_ray = copy.prev_ray
+        self.start_pivot = copy.start_pivot
+        self.rot = copy.rot
+        self.snaps = copy.snaps.copy()
+        self.angle = copy.angle
+        self.start_mx = copy.start_mx
+        self.start_my = copy.start_my
+        self.last_delta = copy.last_delta
+        self.last_sf = copy.last_sf
+        self.applied = copy.applied
+
+    def pick_handle(
+        self,
+        mx: Float32,
+        my: Float32,
+        pivot: Vec3,
+        gizmo_mode: Int,
+        gizmo_rot: Quat,
+        vx: ViewportTransform,
+        cam: StudioCameraState,
+    ) -> Int:
+        if gizmo_mode == GIZMO_MODE_SELECT:
+            return GIZMO_AXIS_NONE
+        var s = vx.ui_scale
+        return pick_gizmo_handle(
+            mx, my, pivot, gizmo_mode, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
+            cam.pos, cam.fwd, cam.right, cam.up, cam.fov_y_deg,
+            target_px=GIZMO_TARGET_PX * s, gizmo_rot=gizmo_rot, px_scale=s,
+            is_ortho=cam.ortho, ortho_half_height=cam.ortho_half_height,
+        )
+
+    def begin_drag(
+        mut self,
+        handle: Int,
+        gizmo_mode: Int,
+        mx: Float32,
+        my: Float32,
+        pivot: Vec3,
+        gizmo_rot: Quat,
+        var snaps: List[SelectedTransformSnap],
+        vx: ViewportTransform,
+        cam: StudioCameraState,
+    ):
+        self.dragging = True
+        self.handle = handle
+        self.drag_mode = gizmo_mode
+        self.mode = gizmo_mode
+        self.seq_counter += 1
+        self.seq = GIZMO_DRAG_SEQ_TAG_VC | self.seq_counter
+        self.start_ray = (
+            ViewportRay.from_screen_ortho(
+                mx, my, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
+                cam.pos, cam.fwd, cam.right, cam.up, cam.ortho_half_height,
+            )
+            if cam.ortho
+            else vx.ray_phys(mx, my, cam.pos, cam.fwd, cam.right, cam.up, cam.fov_y_deg)
+        )
+        self.prev_ray = self.start_ray
+        self.start_pivot = pivot
+        self.rot = gizmo_rot
+        self.snaps = snaps^
+        self.angle = Float32(0.0)
+        self.start_mx = mx
+        self.start_my = my
+        self.last_delta = Vec3()
+        self.last_sf = Vec3(1.0, 1.0, 1.0)
+        self.applied = False
+        self.active_handle = handle
+
+    def step_drag(
+        mut self,
+        mx: Float32,
+        my: Float32,
+        vx: ViewportTransform,
+        cam: StudioCameraState,
+        snap_enabled: Bool,
+        grid_snap_m: Float32,
+        angle_snap_deg: Float32,
+        scale_snap: Float32,
+    ) -> GizmoDragStepResult:
+        var out = GizmoDragStepResult()
+        if not self.dragging or len(self.snaps) == 0:
+            return out
+        if not self.applied and mx == self.start_mx and my == self.start_my:
+            return out
+        var cur = (
+            ViewportRay.from_screen_ortho(
+                mx, my, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
+                cam.pos, cam.fwd, cam.right, cam.up, cam.ortho_half_height,
+            )
+            if cam.ortho
+            else vx.ray_phys(mx, my, cam.pos, cam.fwd, cam.right, cam.up, cam.fov_y_deg)
+        )
+        var piv = self.start_pivot
+        var rot = self.rot
+        var h = self.handle
+        var wscale = (
+            gizmo_world_scale_ortho(cam.ortho_half_height, Int(vx.proj_phys_h()), GIZMO_TARGET_PX * vx.ui_scale)
+            if cam.ortho
+            else gizmo_world_scale(piv, cam.pos, cam.fwd, cam.fov_y_deg, Int(vx.proj_phys_h()), GIZMO_TARGET_PX * vx.ui_scale)
+        )
+        var lim = gizmo_drag_param_limit(wscale)
+        out.pivot = piv
+        out.coalesce_key = self.seq
+        out.gizmo_rot = rot
+
+        if self.drag_mode == GIZMO_MODE_TRANSLATE:
+            var delta_p = self.last_delta
+            if h == GIZMO_AXIS_X or h == GIZMO_AXIS_Y or h == GIZMO_AXIS_Z:
+                var ax = rot.rotate(Vec3(1, 0, 0) if h == GIZMO_AXIS_X else (Vec3(0, 1, 0) if h == GIZMO_AXIS_Y else Vec3(0, 0, 1)))
+                var t0 = ray_axis_closest_param(self.start_ray, piv, ax)
+                var t1 = ray_axis_closest_param(cur, piv, ax)
+                if t0[0] and t1[0]:
+                    delta_p = ax * (clamp_gizmo_param(t1[1], lim) - clamp_gizmo_param(t0[1], lim))
+            elif h == GIZMO_PLANE_XY or h == GIZMO_PLANE_XZ or h == GIZMO_PLANE_YZ:
+                var pn = rot.rotate(Vec3(0, 0, 1) if h == GIZMO_PLANE_XY else (Vec3(0, 1, 0) if h == GIZMO_PLANE_XZ else Vec3(1, 0, 0)))
+                var p0 = ray_plane_hit(self.start_ray, piv, pn)
+                var p1 = ray_plane_hit(cur, piv, pn)
+                if p0[0] and p1[0]:
+                    var o0 = p0[1] - piv
+                    var o1 = p1[1] - piv
+                    var l0 = o0.length()
+                    var l1 = o1.length()
+                    if l0 > lim:
+                        o0 = o0 * (lim / l0)
+                    if l1 > lim:
+                        o1 = o1 * (lim / l1)
+                    delta_p = o1 - o0
+            self.last_delta = delta_p
+            if snap_enabled:
+                delta_p = snap_constrained_delta(piv, delta_p, h, grid_snap_m, rot)
+            if not self.applied and delta_p.length_squared() == Float32(0.0):
+                return out
+            self.applied = True
+            out.apply = True
+            out.mode = GIZMO_MODE_TRANSLATE
+            out.world_delta_pos = delta_p
+            return out
+
+        if self.drag_mode == GIZMO_MODE_ROTATE:
+            var rax: Vec3
+            if h == GIZMO_AXIS_VIEW:
+                rax = cam.fwd * Float32(-1.0)
+            else:
+                rax = rot.rotate(Vec3(1, 0, 0) if h == GIZMO_AXIS_X else (Vec3(0, 1, 0) if h == GIZMO_AXIS_Y else Vec3(0, 0, 1)))
+            self.angle += gizmo_rotation_delta_rad(self.prev_ray, cur, piv, rax, cam.fwd, wscale)
+            self.prev_ray = cur
+            var drad = self.angle
+            if snap_enabled:
+                drad = snap_angle_deg(drad, angle_snap_deg)
+            if not self.applied and drad == Float32(0.0):
+                return out
+            self.applied = True
+            var hs = sin(drad * Float32(0.5))
+            out.apply = True
+            out.mode = GIZMO_MODE_ROTATE
+            out.world_dq_rot = Quat(rax.x * hs, rax.y * hs, rax.z * hs, cos(drad * Float32(0.5)))
+            return out
+
+        var sf = self.last_sf
+        if h == GIZMO_SCALE_UNIFORM:
+            var c = (
+                project_world_to_viewport_ortho(
+                    piv, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
+                    cam.pos, cam.fwd, cam.right, cam.up, cam.ortho_half_height,
+                )
+                if cam.ortho
+                else project_world_to_viewport(
+                    piv, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
+                    cam.pos, cam.fwd, cam.right, cam.up, cam.fov_y_deg,
+                )
+            )
+            if c[3]:
+                var f = gizmo_uniform_scale_screen(self.start_mx, self.start_my, mx, my, c[0], c[1])
+                sf = Vec3(f, f, f)
+        else:
+            var sax = rot.rotate(Vec3(1, 0, 0) if h == GIZMO_AXIS_X else (Vec3(0, 1, 0) if h == GIZMO_AXIS_Y else Vec3(0, 0, 1)))
+            var v0 = ray_axis_closest_param(self.start_ray, piv, sax)
+            var v1 = ray_axis_closest_param(cur, piv, sax)
+            if v0[0] and v1[0]:
+                sf = gizmo_scale_drag(
+                    self.start_ray, cur, piv, h, wscale, cam.fwd, cam.right, Vec3(1.0, 1.0, 1.0),
+                    gizmo_rot=rot, max_param=lim,
+                )
+        self.last_sf = sf
+        if not self.applied and sf.x == Float32(1.0) and sf.y == Float32(1.0) and sf.z == Float32(1.0):
+            return out
+        self.applied = True
+        out.apply = True
+        out.mode = GIZMO_MODE_SCALE
+        out.scale_factor = sf
+        out.scale_snap = scale_snap if snap_enabled else Float32(0.0)
+        return out
+
+    def end_drag(mut self):
+        self.dragging = False
+        self.handle = GIZMO_AXIS_NONE
+        self.snaps.clear()
+        self.applied = False
+        self.active_handle = GIZMO_AXIS_NONE
+
+
+def _argb_to_rgba8_bytes(pixels: List[UInt32]) -> List[UInt8]:
+    var n = len(pixels)
+    var out = List[UInt8](capacity=n * 4)
+    for i in range(n):
+        var p = pixels[i]
+        out.append(UInt8((p >> 16) & 255))
+        out.append(UInt8((p >> 8) & 255))
+        out.append(UInt8(p & 255))
+        out.append(UInt8((p >> 24) & 255))
+    return out^
+
+
+struct StudioViewportController(Movable):
+    """Owns multi-pane offscreen viewport layout, texture compositing slots, camera state,
+    gizmo drag state, and per-pane `VisBufferGpuPicker` routing."""
     var offscreen_viewport: OffscreenViewportTarget
     var quad_view: QuadViewLayout
-    var pane_tex_slots: List[Int]  # [0..3] quad panes, [4] PiP pane; -1 = unbound
+    var viewport_xf: ViewportTransform
+    var camera: StudioCameraState
+    var gizmo: StudioGizmoDragState
+    var pane_tex_slots: List[Int]        # [0..3] quad panes, [4] PiP pane; -1 = unbound
+    var pane_is_gpu_slot: List[Bool]     # True when slot is a live Vulkan bindless texture
+    var pane_tex_dims: List[Tuple[Int, Int]]
+    var pane_pixels: List[List[UInt32]]  # CPU/headless offscreen pixel store per pane
+    var pane_pickers: List[VisBufferGpuPicker]  # Per-pane async VisBuffer pickers [0..4]
+    var last_routed_pane_idx: Int
     var last_box_pick_request_id: UInt64
     var last_box_pick_additive: Bool
     var last_box_pick_toggle: Bool
@@ -34,21 +419,80 @@ struct StudioViewportController(Copyable, Movable):
     def __init__(out self):
         self.offscreen_viewport = OffscreenViewportTarget(0)
         self.quad_view = QuadViewLayout()
-        self.pane_tex_slots = List[Int](length=5, fill=-1)
+        self.viewport_xf = ViewportTransform(
+            RectF(0.0, 0.0, 1280.0, 720.0), Float32(1280.0), Float32(720.0), Float32(1.0)
+        )
+        self.camera = StudioCameraState()
+        self.gizmo = StudioGizmoDragState()
+        self.pane_tex_slots = List[Int](length=MAX_VIEWPORT_PANES, fill=-1)
+        self.pane_is_gpu_slot = List[Bool](length=MAX_VIEWPORT_PANES, fill=False)
+        self.pane_tex_dims = List[Tuple[Int, Int]](capacity=MAX_VIEWPORT_PANES)
+        self.pane_pixels = List[List[UInt32]](capacity=MAX_VIEWPORT_PANES)
+        self.pane_pickers = List[VisBufferGpuPicker](capacity=MAX_VIEWPORT_PANES)
+        for _ in range(MAX_VIEWPORT_PANES):
+            self.pane_tex_dims.append((0, 0))
+            self.pane_pixels.append(List[UInt32]())
+            self.pane_pickers.append(VisBufferGpuPicker())
+        self.last_routed_pane_idx = 0
         self.last_box_pick_request_id = UInt64(0)
         self.last_box_pick_additive = False
         self.last_box_pick_toggle = False
 
-    def bind_pane_texture_slot(mut self, pane_idx: Int, tex_slot: Int):
+    def bind_pane_texture_slot(mut self, pane_idx: Int, tex_slot: Int, is_gpu_slot: Bool = True):
         """Binds a Vulkan/UI texture slot to Quad-View pane `0..3` or PiP pane `4` for `add_image` compositing."""
         if pane_idx >= 0 and pane_idx < len(self.pane_tex_slots):
             self.pane_tex_slots[pane_idx] = tex_slot
+            self.pane_is_gpu_slot[pane_idx] = is_gpu_slot
             if pane_idx == 0:
                 self.offscreen_viewport.color_slot = tex_slot
             if pane_idx < 4:
                 self.quad_view.panes[pane_idx].target.color_slot = tex_slot
             else:
                 self.quad_view.pip_pane.target.color_slot = tex_slot
+
+    def upload_and_bind_pane_pixels(
+        mut self,
+        pane_idx: Int,
+        pixels: List[UInt32],
+        width: Int,
+        height: Int,
+        mut renderer: ScalableRenderer,
+    ) -> Int:
+        """Stores offscreen pixels for `pane_idx` and uploads/updates a live Vulkan `RGBA8` bindless texture
+        slot when Vulkan is active (or binds logical offscreen slot `pane_idx` in Tier-0 headless mode)."""
+        if pane_idx < 0 or pane_idx >= MAX_VIEWPORT_PANES or width <= 0 or height <= 0:
+            return -1
+        if len(pixels) >= width * height:
+            self.pane_pixels[pane_idx] = pixels.copy()
+        if renderer.uses_vulkan() and len(pixels) >= width * height:
+            var rgba = _argb_to_rgba8_bytes(pixels)
+            var cur_slot = self.pane_tex_slots[pane_idx]
+            var cur_dims = self.pane_tex_dims[pane_idx]
+            if cur_slot >= 0 and self.pane_is_gpu_slot[pane_idx] and cur_dims[0] == width and cur_dims[1] == height:
+                if renderer.gpu_slot[0].update_rgba8_region(cur_slot, 0, 0, width, height, rgba):
+                    return cur_slot
+            var fresh = renderer.upload_rgba8_texture(rgba, width, height)
+            if fresh >= 0:
+                self.pane_tex_dims[pane_idx] = (width, height)
+                self.bind_pane_texture_slot(pane_idx, fresh, is_gpu_slot=True)
+                return fresh
+        # Tier-0 / headless: retain panel-scoped pixel buffer and bind logical offscreen slot `pane_idx`
+        self.pane_tex_dims[pane_idx] = (width, height)
+        self.bind_pane_texture_slot(pane_idx, pane_idx, is_gpu_slot=False)
+        return pane_idx
+
+    def ensure_logical_pane_targets_bound(mut self):
+        """Guarantees active offscreen panes (`0`, `1..3` in Quad-View, `4` in PiP) have valid bound
+        `OffscreenViewportTarget` slots even before the first GPU upload."""
+        if self.pane_tex_slots[0] < 0:
+            self.bind_pane_texture_slot(0, 0, is_gpu_slot=False)
+        if self.quad_view.enabled:
+            for pi in range(4):
+                if self.pane_tex_slots[pi] < 0:
+                    self.bind_pane_texture_slot(pi, pi, is_gpu_slot=False)
+        if self.quad_view.pip_enabled and self.quad_view.pip_pane.active:
+            if self.pane_tex_slots[4] < 0:
+                self.bind_pane_texture_slot(4, 4, is_gpu_slot=False)
 
     def has_bound_pane_target(self, pane_idx: Int = 0) -> Bool:
         """True when pane `pane_idx` has a bound panel-scoped `OffscreenViewportTarget` texture slot."""
@@ -82,8 +526,8 @@ struct StudioViewportController(Copyable, Movable):
         logical_y: Float32,
         ui_scale: Float32,
     ) -> Tuple[Int, Int, Int, Bool, Float32]:
-        """Routes a logical pointer coordinate into panel-local pixel coordinates `(pane_idx, px, py, is_ortho, ortho_half_height)`
-        using the target pane's `OffscreenViewportTarget` rect (no full-window `panel_centre_shoulder_offset` workaround)."""
+        """Routes a logical pointer coordinate into panel-local pixel coordinates
+        `(pane_idx, px, py, is_ortho, ortho_half_height)` using the target pane's `OffscreenViewportTarget` rect."""
         var pi = self.pane_at_point(logical_x, logical_y)
         var s = ui_scale if ui_scale > Float32(0.0) else Float32(1.0)
         var rect: RectF
@@ -97,12 +541,56 @@ struct StudioViewportController(Copyable, Movable):
             is_ortho = self.quad_view.panes[pi].cam_ortho
         else:
             rect = self.offscreen_viewport.panel_rect
-            is_ortho = self.quad_view.panes[0].cam_ortho if len(self.quad_view.panes) > 0 else False
+            is_ortho = self.quad_view.panes[0].cam_ortho if len(self.quad_view.panes) > 0 else self.camera.ortho
         var lx = logical_x - rect.x
         var ly = logical_y - rect.y
         var px = Int(lx * s)
         var py = Int(ly * s)
         return (pi, px, py, is_ortho, ortho_hh)
+
+    def queue_routed_point_pick(
+        mut self,
+        logical_x: Float32,
+        logical_y: Float32,
+        ui_scale: Float32,
+        far_z: Float32 = 1000.0,
+    ) -> Tuple[Int, UInt64]:
+        """Routes `(logical_x, logical_y)` to its owning offscreen pane and queues a 1-pixel pick on
+        that pane's `VisBufferGpuPicker`, returning `(pane_idx, request_id)`."""
+        var routed = self.route_pane_pick(logical_x, logical_y, ui_scale)
+        var pi = max(0, min(MAX_VIEWPORT_PANES - 1, routed[0]))
+        self.last_routed_pane_idx = pi
+        var rid = self.pane_pickers[pi].request_pick(
+            routed[1],
+            routed[2],
+            is_ortho=routed[3],
+            ortho_half_height=routed[4],
+            far_z=far_z,
+            pane_id=pi,
+        )
+        return (pi, rid)
+
+    def queue_routed_box_pick(
+        mut self,
+        lx0: Float32,
+        ly0: Float32,
+        lx1: Float32,
+        ly1: Float32,
+        ui_scale: Float32,
+        additive: Bool = False,
+        toggle: Bool = False,
+    ) -> Tuple[Int, UInt64]:
+        """Routes a marquee selection drag to its owning pane's `VisBufferGpuPicker`."""
+        var r0 = self.route_pane_pick(lx0, ly0, ui_scale)
+        var r1 = self.route_pane_pick(lx1, ly1, ui_scale)
+        var pi = max(0, min(MAX_VIEWPORT_PANES - 1, r0[0]))
+        self.last_routed_pane_idx = pi
+        var rect = MarqueeSelectionRect(r0[1], r0[2], r1[1], r1[2], additive, toggle, pane_id=pi)
+        var req_id = self.pane_pickers[pi].request_box_pick(rect)
+        self.last_box_pick_request_id = req_id
+        self.last_box_pick_additive = additive
+        self.last_box_pick_toggle = toggle
+        return (pi, req_id)
 
     def sync_offscreen_viewports(
         mut self,
@@ -121,12 +609,24 @@ struct StudioViewportController(Copyable, Movable):
         is_ortho: Bool,
         ortho_half_height: Float32,
     ):
-        """Synchronizes panel-scoped offscreen viewport targets & Quad-View/PiP panes."""
+        """Synchronizes canonical camera state, panel-scoped offscreen viewport targets & Quad-View/PiP panes."""
+        self.camera.pos = cam_pos
+        self.camera.fwd = cam_fwd
+        self.camera.right = cam_right
+        self.camera.up = cam_up
+        self.camera.target = cam_target
+        self.camera.fov_y_deg = fov_y_deg
+        self.camera.near_z = near_z
+        self.camera.far_z = far_z
+        self.camera.ortho = is_ortho
+        self.camera.ortho_half_height = ortho_half_height
+
         var panel = panel_in
         if panel.w <= Float32(1.0) or panel.h <= Float32(1.0):
-            panel = RectF(0.0, 0.0, screen_w, screen_h)
+            panel = RectF(0.0, 0.0, max(Float32(1.0), screen_w), max(Float32(1.0), screen_h))
         _ = self.offscreen_viewport.resize_if_needed(panel, ui_scale)
         var off_xf = ViewportTransform.from_offscreen_panel(panel, ui_scale)
+        self.viewport_xf = off_xf
         self.offscreen_viewport.panel_rect = off_xf.panel
         self.quad_view.focus_target = cam_target
         self.quad_view.ortho_half_height = ortho_half_height
@@ -144,14 +644,16 @@ struct StudioViewportController(Copyable, Movable):
         )
 
     def composite_bound_panes(self, mut dl: UiDrawList) -> Int:
-        """Composites any bound single-pane, Quad-View, or PiP offscreen color attachments into `UiDrawList` via `add_image`."""
+        """Composites all bound single-pane, Quad-View, and PiP offscreen color attachments into
+        `UiDrawList` via `add_image`."""
         var drawn = 0
         if self.quad_view.enabled:
             for pi in range(4):
                 ref pane = self.quad_view.panes[pi]
                 var slot = self.pane_tex_slots[pi] if pi < len(self.pane_tex_slots) else -1
                 if pane.active and slot >= 0 and pane.rect.w > Float32(1.0) and pane.rect.h > Float32(1.0):
-                    dl.add_image(slot, pane.rect.x, pane.rect.y, pane.rect.w, pane.rect.h)
+                    var tint = UInt32(0xFFFFFFFF) if self.pane_is_gpu_slot[pi] else UInt32(0x00FFFFFF)
+                    dl.add_image(slot, pane.rect.x, pane.rect.y, pane.rect.w, pane.rect.h, tint_color=tint)
                     drawn += 1
         else:
             var single_slot = self.offscreen_viewport.color_slot
@@ -159,18 +661,21 @@ struct StudioViewportController(Copyable, Movable):
                 single_slot = self.pane_tex_slots[0]
             var sr = self.offscreen_viewport.panel_rect
             if single_slot >= 0 and sr.w > Float32(1.0) and sr.h > Float32(1.0):
-                dl.add_image(single_slot, sr.x, sr.y, sr.w, sr.h)
+                var tint = UInt32(0xFFFFFFFF) if self.pane_is_gpu_slot[0] else UInt32(0x00FFFFFF)
+                dl.add_image(single_slot, sr.x, sr.y, sr.w, sr.h, tint_color=tint)
                 drawn += 1
         if self.quad_view.pip_enabled and self.quad_view.pip_pane.active:
             var pip_slot = self.pane_tex_slots[4] if len(self.pane_tex_slots) > 4 else -1
             ref pip = self.quad_view.pip_pane
             if pip_slot >= 0 and pip.rect.w > Float32(1.0) and pip.rect.h > Float32(1.0):
+                var tint = UInt32(0xFFFFFFFF) if self.pane_is_gpu_slot[4] else UInt32(0x00FFFFFF)
                 dl.add_image(
                     pip_slot,
                     pip.rect.x,
                     pip.rect.y,
                     pip.rect.w,
                     pip.rect.h,
+                    tint_color=tint,
                     corner_radius=Float32(6.0),
                 )
                 drawn += 1
@@ -184,6 +689,7 @@ struct StudioViewportController(Copyable, Movable):
         is_ortho: Bool,
         ortho_half_height: Float32,
         far_z: Float32 = 1000.0,
+        pane_id: Int = 0,
     ) -> UInt64:
         """Queues a GPU 1-pixel VisBuffer pick forwarding orthographic projection parameters."""
         return picker.request_pick(
@@ -192,6 +698,7 @@ struct StudioViewportController(Copyable, Movable):
             is_ortho=is_ortho,
             ortho_half_height=ortho_half_height,
             far_z=far_z,
+            pane_id=pane_id,
         )
 
     def queue_box_pick(
@@ -203,9 +710,10 @@ struct StudioViewportController(Copyable, Movable):
         y1: Int,
         additive: Bool = False,
         toggle: Bool = False,
+        pane_id: Int = 0,
     ) -> UInt64:
         """Queues a GPU `visbuffer_box_pick_shader` marquee selection scan."""
-        var rect = MarqueeSelectionRect(x0, y0, x1, y1, additive, toggle)
+        var rect = MarqueeSelectionRect(x0, y0, x1, y1, additive, toggle, pane_id=pane_id)
         var req_id = picker.request_box_pick(rect)
         self.last_box_pick_request_id = req_id
         self.last_box_pick_additive = additive

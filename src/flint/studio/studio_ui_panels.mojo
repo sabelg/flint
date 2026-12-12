@@ -237,6 +237,7 @@ from flint.ml.flintgym import NeuralPolicyComponent
 from flint.ml.neural_motion_bridge import MotionBricksBridgeResource
 from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
 from flint.render.render_world import ScalableRenderer
+from flint.studio.model_inspector import THUMB_H, THUMB_W
 from flint.studio.agent_critic import AgentCritic
 from flint.studio.agent_director import DirectorGraph
 from flint.studio.agent_memory import AgentMemoryStore
@@ -1395,8 +1396,8 @@ def emit_studio_ui_draw_list(
     var show_edit_gizmo = (studio.pie.mode != PIE_PLAYING) or studio.pie_camera_ejected
     var giz_piv = studio.selection_gizmo_pivot()
     if studio.active_gizmo_handle == GIZMO_AXIS_NONE and not studio.gz_dragging:
-        studio.gizmo_drag_delta_text = String("")
-    studio.hovered_gizmo_handle = GIZMO_AXIS_NONE
+        studio.viewport_ctrl.gizmo.drag_delta_text = String("")
+    studio.viewport_ctrl.gizmo.hovered_handle = GIZMO_AXIS_NONE
     if show_edit_gizmo and giz_piv[0] and studio.gizmo_mode != GIZMO_MODE_SELECT:
         # Hover highlight: the same physical-pixel pick `gizmo_try_begin` uses for the press.
         if (
@@ -1405,7 +1406,7 @@ def emit_studio_ui_draw_list(
             and vp.contains(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y)
             and not studio.viewport_hud.contains_point(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y)
         ):
-            studio.hovered_gizmo_handle = studio.gizmo_pick(studio.ui_ctx.mouse_x * ui_sc, studio.ui_ctx.mouse_y * ui_sc)
+            studio.viewport_ctrl.gizmo.hovered_handle = studio.gizmo_pick(studio.ui_ctx.mouse_x * ui_sc, studio.ui_ctx.mouse_y * ui_sc)
         # `ui` is in physical pixels (only `ui_ctx.draw_list` is scaled later), so emit the gizmo
         # in physical space with a scaled target size; `main.mojo` picks with the same numbers.
         var gvx = vp.x * ui_sc
@@ -1429,12 +1430,12 @@ def emit_studio_ui_draw_list(
             studio.fov_y_deg,
             target_px=GIZMO_TARGET_PX * ui_sc,
             gizmo_rot=studio.selection_gizmo_rotation(),
-            hovered_handle=studio.hovered_gizmo_handle,
+            hovered_handle=studio.viewport_ctrl.gizmo.hovered_handle,
             axis_x_color=studio.studio_theme.axis_x,
             axis_y_color=studio.studio_theme.axis_y,
             axis_z_color=studio.studio_theme.axis_z,
             active_color=studio.studio_theme.play_paused,
-            drag_angle_rad=studio.gz_angle if studio.gz_dragging else Float32(0.0),
+            drag_angle_rad=studio.viewport_ctrl.gizmo.angle if studio.gz_dragging else Float32(0.0),
             px_scale=ui_sc,
             is_ortho=studio.cam_ortho,
             ortho_half_height=studio.cam_ortho_half_height,
@@ -1769,7 +1770,7 @@ def emit_studio_ui_draw_list(
         studio.cam_up,
         studio.cam_fwd,
         studio.selected_count(),
-        studio.gizmo_drag_delta_text if studio.active_gizmo_handle != GIZMO_AXIS_NONE else String(""),
+        studio.viewport_ctrl.gizmo.drag_delta_text if studio.active_gizmo_handle != GIZMO_AXIS_NONE else String(""),
         studio.ui_ctx.mouse_x,
         studio.ui_ctx.mouse_y,
         studio.ui_ctx.mouse_down_l and (not overlay_blocked),
@@ -1843,9 +1844,9 @@ def emit_studio_ui_draw_list(
     elif vhud_act.kind == VHUD_ACT_TOGGLE_ORTHO:
         studio.toggle_ortho_camera()
 
-    # Sync panel-scoped offscreen viewport targets, composite any bound offscreen textures via `add_image`,
+    # Sync & render panel-scoped offscreen viewport targets, composite bound offscreen textures via `add_image`,
     # and render Quad-View / PiP dividers when active.
-    studio.sync_offscreen_viewports()
+    _ = studio.render_offscreen_viewport_panes()
     _ = studio.viewport_ctrl.composite_bound_panes(studio.ui_ctx.draw_list)
     var q_border = studio.ui_ctx.studio_theme.border_control
     var q_text = studio.ui_ctx.studio_theme.text_primary
@@ -3623,12 +3624,11 @@ def emit_studio_ui_draw_list(
             )
             if tl_act.mutated:
                 studio.mark_dirty(True)
-                if tstate.combat_source_path.byte_length() > 0:
-                    _ = tstate.save_combat_timing_json()
-                if tstate.motion_source_path.byte_length() > 0:
-                    _ = tstate.save_motion_sequence_json()
-            if tstate.has_pending_tx and (tl_act.mutated or not studio.ui_ctx.mouse_down_l):
-                var pending_tx = tstate.take_pending_timeline_tx()
+                tstate.dirty_json_save = True
+            # Flush CombatTiming / MotionSequence JSON saves and `TX_TIMELINE_EDIT` undo once on mouse-up!
+            _ = tstate.flush_pending_json_saves_if_idle(studio.ui_ctx.mouse_down_l)
+            if tstate.has_pending_tx:
+                var pending_tx = tstate.take_pending_timeline_tx_if_idle(studio.ui_ctx.mouse_down_l)
                 if pending_tx[0]:
                     tl_tx_ready = True
                     tl_tx_before = pending_tx[1]
@@ -3976,8 +3976,24 @@ def emit_studio_ui_draw_list(
         studio.ui_ctx.end_dock_panel()
         if open_creative:
             _ = studio.open_dock_panel("creative")
-    if studio.ui_ctx.begin_dock_panel(studio.dock,"Creative"):
-        studio.creative.draw(studio.ui_ctx,max(Float32(120),studio.dock.find_panel("Creative")[3].w-20))
+    if studio.ui_ctx.begin_dock_panel(studio.dock, "Creative"):
+        if studio.creative.preview_tex_dirty and len(studio.creative.preview) == THUMB_W * THUMB_H:
+            var cr_ren_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+            if cr_ren_opt and cr_ren_opt.value()[unsafe_offset=0].uses_vulkan():
+                var rgba = studio.creative.preview_rgba8_bytes()
+                var cur_slot = studio.creative.preview_tex_slot
+                var updated = False
+                if cur_slot >= 0:
+                    updated = cr_ren_opt.value()[unsafe_offset=0].gpu_slot[0].update_rgba8_region(
+                        cur_slot, 0, 0, THUMB_W, THUMB_H, rgba
+                    )
+                if updated:
+                    studio.creative.bind_preview_texture_slot(cur_slot)
+                else:
+                    var fresh_slot = cr_ren_opt.value()[unsafe_offset=0].upload_rgba8_texture(rgba, THUMB_W, THUMB_H)
+                    if fresh_slot >= 0:
+                        studio.creative.bind_preview_texture_slot(fresh_slot)
+        studio.creative.draw(studio.ui_ctx, max(Float32(120), studio.dock.find_panel("Creative")[3].w - 20))
         studio.ui_ctx.end_dock_panel()
 
     if studio.ui_ctx.begin_dock_panel(studio.dock, "MCP v2"):

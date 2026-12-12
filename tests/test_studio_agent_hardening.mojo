@@ -1080,6 +1080,69 @@ def test_v8_agent_memory_director_critic_and_mcp_tracks() raises:
         and wr_r.find('\\"ecology_plants\\":') >= 0,
         wr_r,
     )
+
+    # 9. v9: place_creative_result visual critic rejection on clipped white capture
+    var white_px = List[UInt32](length=32 * 32, fill=UInt32(0xFFFFFFFF))
+    studio._capture_cache_px = white_px^
+    studio._capture_cache_w = 32
+    studio._capture_cache_h = 32
+    var rejected_visual = False
+    try:
+        _ = studio.place_creative_result(target=cr_eid, enforce_critic=True)
+    except:
+        rejected_visual = True
+    assert_true(rejected_visual, "place_creative_result must reject visually clipped frames via AgentCritic")
+    studio.invalidate_capture_cache()
+    assets.close()
+
+
+def test_v9_explainer_mcp_cad_and_live_scene() raises:
+    print("  [11/11] v9: studio.build_explainer_and_qa (cad_preset, live scene_path, stencil caps, BOM)...")
+    var ws = _tmp_dir("v9_explainer_mcp")
+    var studio = FlintStudioState(
+        project_root=ws, headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=320, height=200, worker_threads=0
+    )
+    _ = studio.spawn_entity("ExplainerAnchorA", Vec3(-1.0, 0.5, 0.0))
+    _ = studio.spawn_entity("ExplainerAnchorB", Vec3(1.0, 0.5, 0.0))
+    var assets = AssetServer()
+    var pool = JobPool()
+    var exp_mcp = McpServerV2(workspace_root=ws)
+    exp_mcp.require_initialize = True
+    _ = exp_mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}',
+        studio,
+        assets,
+        pool,
+    )
+    var cad_exp_r = exp_mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"studio.build_explainer_and_qa","arguments":{"cad_preset":"mounting_plate","out_html":"explainer_cad.html"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(
+        cad_exp_r.find('\\"ok\\":true') >= 0
+        and cad_exp_r.find('\\"wrote_html\\":true') >= 0
+        and cad_exp_r.find("cad:mounting_plate") >= 0,
+        cad_exp_r,
+    )
+    var cad_html_bytes = read_bytes(ws + "/explainer_cad.html")
+    var cad_html_text = String(unsafe_from_utf8=Span[UInt8](cad_html_bytes))
+    assert_true(cad_html_text.find("stencil:true") >= 0, "MCP CAD explainer HTML must enable WebGL2 stencil")
+    assert_true(cad_html_text.find("bom_volume") >= 0, "MCP CAD explainer HTML must include geometry BOM metrics")
+
+    var sc_exp_r = exp_mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"studio.build_explainer_and_qa","arguments":{"scene_path":"live","out_html":"explainer_scene.html"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(
+        sc_exp_r.find('\\"ok\\":true') >= 0
+        and sc_exp_r.find('\\"wrote_html\\":true') >= 0
+        and sc_exp_r.find("scene:live") >= 0,
+        sc_exp_r,
+    )
     assets.close()
 
 
@@ -1097,4 +1160,5 @@ def main() raises:
     test_untrusted_toml_agent_and_no_shell_exec()
     test_wave2a_mcp_security_director_critic_and_avc1()
     test_v8_agent_memory_director_critic_and_mcp_tracks()
-    print("[PASS] All 10 agent hardening + v8 suites PASSED!")
+    test_v9_explainer_mcp_cad_and_live_scene()
+    print("[PASS] All 11 agent hardening + v8 + v9 suites PASSED!")

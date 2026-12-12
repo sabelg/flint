@@ -1,10 +1,155 @@
 """The native Creative Studio composer and project-local run library."""
 from flint.devtools.acp_client import PipeProcess
-from std.math import min, max
-from flint.assets.json import parse_json
+from std.math import min, max, round
+from flint.assets.json import JsonDocument, parse_json
+from flint.assets.json_write import json_quote
 from flint.platform.os import read_bytes, list_directory, file_size
 from flint.studio.model_inspector import _thumbnail, THUMB_W, THUMB_H
 from flint.ui.context import UiContext
+from flint.ui.draw_list import UI_FLAG_BORDER
+
+
+comptime CREATIVE_OPT_BOOL: Int = 1
+comptime CREATIVE_OPT_NUM: Int = 2
+comptime CREATIVE_OPT_STR: Int = 3
+comptime CREATIVE_OPT_RAW: Int = 4
+
+
+@fieldwise_init
+struct CreativeOptionField(Copyable, Movable):
+    """Typed workflow parameter parsed from `CreativeWorkflow.options` JSON."""
+    var key: String
+    var kind: Int
+    var str_val: String
+    var num_val: Float32
+    var bool_val: Bool
+    var is_int: Bool
+    var min_val: Float32
+    var max_val: Float32
+    var raw_json: String
+
+
+def _creative_num_bounds(key: String, cur: Float32) -> Tuple[Float32, Float32]:
+    if key == "size" or key == "width" or key == "height" or key == "resolution":
+        return (Float32(64.0), Float32(2048.0))
+    if key == "steps":
+        return (Float32(1.0), Float32(64.0))
+    if key == "frames":
+        return (Float32(1.0), Float32(240.0))
+    if key == "fps":
+        return (Float32(5.0), Float32(60.0))
+    if key == "bpm":
+        return (Float32(40.0), Float32(240.0))
+    if key == "seed":
+        return (Float32(0.0), Float32(99999.0))
+    if key == "sun_elevation":
+        return (Float32(-10.0), Float32(90.0))
+    if key == "sun_azimuth":
+        return (Float32(0.0), Float32(360.0))
+    if key == "turbidity":
+        return (Float32(1.0), Float32(10.0))
+    if key == "duration" or key == "seconds":
+        return (Float32(1.0), Float32(60.0))
+    if key == "grid_size":
+        return (Float32(4.0), Float32(64.0))
+    if key == "wfc_nx" or key == "wfc_nz":
+        return (Float32(1.0), Float32(16.0))
+    if key == "entity_id" or key == "view" or key == "candidate":
+        return (Float32(0.0), Float32(1024.0))
+    var hi = max(Float32(100.0), cur * Float32(4.0))
+    var lo = min(Float32(0.0), cur * Float32(2.0))
+    return (lo, hi)
+
+
+def _creative_serialize_json_node(doc: JsonDocument, node: Int) -> String:
+    if node < 0 or node >= len(doc.nodes):
+        return "null"
+    var k = doc.nodes[node].kind
+    if k == 0:
+        return "null"
+    if k == 1:
+        return "true" if doc.nodes[node].boolean else "false"
+    if k == 2:
+        var nt = doc.nodes[node].text
+        return nt if nt.byte_length() > 0 else String(doc.nodes[node].number)
+    if k == 3:
+        return json_quote(doc.nodes[node].text)
+    if k == 4:
+        var s = String("[")
+        for i in range(len(doc.nodes[node].children)):
+            if i > 0:
+                s += ","
+            s += _creative_serialize_json_node(doc, doc.nodes[node].children[i])
+        return s + "]"
+    if k == 5:
+        var s = String("{")
+        for i in range(len(doc.nodes[node].keys)):
+            if i > 0:
+                s += ","
+            s += json_quote(doc.nodes[node].keys[i]) + ":" + _creative_serialize_json_node(doc, doc.nodes[node].children[i])
+        return s + "}"
+    return "null"
+
+
+def _creative_fmt_f32(v: Float32, is_int: Bool) -> String:
+    if is_int:
+        return String(Int(round(Float64(v))))
+    var scaled = Int(round(Float64(v) * 100.0))
+    var neg = scaled < 0
+    var a = -scaled if neg else scaled
+    var frac = a % 100
+    var fs = ("0" + String(frac)) if frac < 10 else String(frac)
+    return ("-" if neg else "") + String(a // 100) + "." + fs
+
+
+def parse_creative_options(options_json: String) -> List[CreativeOptionField]:
+    """Parses a workflow options JSON object into typed UI field descriptors."""
+    var out = List[CreativeOptionField]()
+    var raw = List[UInt8](capacity=options_json.byte_length())
+    for b in options_json.as_bytes():
+        raw.append(b)
+    var doc = parse_json(raw)
+    if not doc.valid or doc.root < 0 or doc.root >= len(doc.nodes) or doc.nodes[doc.root].kind != 5:
+        return out^
+    var n_keys = len(doc.nodes[doc.root].keys)
+    for i in range(n_keys):
+        var k = doc.nodes[doc.root].keys[i]
+        var ch = doc.nodes[doc.root].children[i]
+        if ch < 0 or ch >= len(doc.nodes):
+            continue
+        var ck = doc.nodes[ch].kind
+        if ck == 1:
+            out.append(CreativeOptionField(k, CREATIVE_OPT_BOOL, "", Float32(0.0), doc.nodes[ch].boolean, False, Float32(0.0), Float32(1.0), ""))
+        elif ck == 2:
+            var fv = Float32(doc.nodes[ch].number)
+            var is_i = doc.nodes[ch].text.find(".") < 0 and doc.nodes[ch].text.find("e") < 0 and doc.nodes[ch].text.find("E") < 0
+            var bnd = _creative_num_bounds(k, fv)
+            out.append(CreativeOptionField(k, CREATIVE_OPT_NUM, "", fv, False, is_i, bnd[0], bnd[1], ""))
+        elif ck == 3:
+            out.append(CreativeOptionField(k, CREATIVE_OPT_STR, doc.nodes[ch].text, Float32(0.0), False, False, Float32(0.0), Float32(1.0), ""))
+        else:
+            out.append(CreativeOptionField(k, CREATIVE_OPT_RAW, "", Float32(0.0), False, False, Float32(0.0), Float32(1.0), _creative_serialize_json_node(doc, ch)))
+    return out^
+
+
+def serialize_creative_options(fields: List[CreativeOptionField]) -> String:
+    """Serializes typed `CreativeOptionField` entries back into deterministic workflow options JSON."""
+    var s = String("{")
+    for i in range(len(fields)):
+        if i > 0:
+            s += ","
+        ref f = fields[i]
+        s += json_quote(f.key) + ":"
+        if f.kind == CREATIVE_OPT_BOOL:
+            s += "true" if f.bool_val else "false"
+        elif f.kind == CREATIVE_OPT_NUM:
+            s += _creative_fmt_f32(f.num_val, f.is_int)
+        elif f.kind == CREATIVE_OPT_STR:
+            s += json_quote(f.str_val)
+        else:
+            s += f.raw_json if f.raw_json.byte_length() > 0 else "null"
+    s += "}"
+    return s^
 
 
 @fieldwise_init
@@ -259,6 +404,8 @@ struct CreativePanel(Movable):
     var visible: Bool
     var choice: Int
     var options: String
+    var typed_options: List[CreativeOptionField]
+    var _parsed_options_src: String
     var title: String
     var prompt: String
     var request: String
@@ -272,6 +419,8 @@ struct CreativePanel(Movable):
     var step: Int
     var step_ids: List[String]
     var preview: List[UInt32]
+    var preview_tex_slot: Int
+    var preview_tex_dirty: Bool
     var lanes: List[CreativeWorkflow]
     var process: PipeProcess
     var active_id: String
@@ -282,6 +431,8 @@ struct CreativePanel(Movable):
         self.choice = 1
         self.lanes = creative_workflows()
         self.options = self.lanes[self.choice].options.copy()
+        self.typed_options = parse_creative_options(self.options)
+        self._parsed_options_src = self.options.copy()
         self.title = ""
         self.prompt = ""
         self.request = ""
@@ -295,9 +446,39 @@ struct CreativePanel(Movable):
         self.step = 0
         self.step_ids = List[String]()
         self.preview = List[UInt32]()
+        self.preview_tex_slot = -1
+        self.preview_tex_dirty = False
         self.process = PipeProcess()
         self.active_id = ""
         self.last_root = ""
+
+    def sync_typed_options(mut self):
+        """Re-parses `self.typed_options` whenever `self.options` changed externally (e.g. workflow switch or reuse)."""
+        if self._parsed_options_src != self.options:
+            self.typed_options = parse_creative_options(self.options)
+            self._parsed_options_src = self.options.copy()
+
+    def flush_typed_options_to_json(mut self):
+        """Serializes edited `self.typed_options` back into `self.options` JSON."""
+        self.options = serialize_creative_options(self.typed_options)
+        self._parsed_options_src = self.options.copy()
+
+    def bind_preview_texture_slot(mut self, tex_slot: Int):
+        """Binds a GPU-uploaded `RGBA8` thumbnail bindless slot onto `CreativePanel`."""
+        self.preview_tex_slot = tex_slot
+        self.preview_tex_dirty = False
+
+    def preview_rgba8_bytes(self) -> List[UInt8]:
+        """Converts `self.preview` (packed ARGB `UInt32`) into tightly packed `RGBA8` bytes for GPU texture upload."""
+        var n = len(self.preview)
+        var out = List[UInt8](capacity=n * 4)
+        for i in range(n):
+            var p = self.preview[i]
+            out.append(UInt8((p >> 16) & 255))
+            out.append(UInt8((p >> 8) & 255))
+            out.append(UInt8(p & 255))
+            out.append(UInt8((p >> 24) & 255))
+        return out^
 
     def refresh(mut self, root: String):
         self.last_root = root
@@ -363,9 +544,12 @@ struct CreativePanel(Movable):
 
     def load_preview(mut self, dir: String):
         self.preview.clear()
+        self.preview_tex_dirty = False
         if file_size(dir + "/preview.png") > 0:
             try:
                 self.preview = _thumbnail(dir + "/preview.png")
+                if len(self.preview) == THUMB_W * THUMB_H:
+                    self.preview_tex_dirty = True
             except:
                 self.status += " (preview unavailable)"
 
@@ -421,7 +605,9 @@ struct CreativePanel(Movable):
         if switched or picked:
             self.choice = indices[selected]
             self.options = self.lanes[self.choice].options.copy()
+            self.sync_typed_options()
             self.prompt = ""
+        self.sync_typed_options()
         _ = ui.text_input("creative_title", self.title, width, "Run name")
         if '"prompt"' in self.lanes[self.choice].options:
             _ = ui.text_input(
@@ -430,9 +616,32 @@ struct CreativePanel(Movable):
                 width,
                 "Prompt (overrides options)",
             )
-        _ = ui.text_input(
-            "creative_options", self.options, width, "Workflow options (JSON)"
-        )
+        var opts_changed = False
+        for fi in range(len(self.typed_options)):
+            var fk = self.typed_options[fi].key
+            var fkind = self.typed_options[fi].kind
+            if fk == "prompt" and '"prompt"' in self.lanes[self.choice].options:
+                continue
+            var wid_k = "creative_opt_" + self.lanes[self.choice].key + "_" + fk
+            if fkind == CREATIVE_OPT_BOOL:
+                var bv = self.typed_options[fi].bool_val
+                if ui.checkbox(wid_k, fk, bv):
+                    self.typed_options[fi].bool_val = bv
+                    opts_changed = True
+            elif fkind == CREATIVE_OPT_NUM:
+                var nv = self.typed_options[fi].num_val
+                var lo = self.typed_options[fi].min_val
+                var hi = self.typed_options[fi].max_val
+                if ui.slider_float_v2(wid_k, fk, nv, lo, hi, w=width):
+                    self.typed_options[fi].num_val = Float32(Int(round(Float64(nv)))) if self.typed_options[fi].is_int else nv
+                    opts_changed = True
+            elif fkind == CREATIVE_OPT_STR:
+                var sv = self.typed_options[fi].str_val
+                if ui.text_input(wid_k, sv, width, fk):
+                    self.typed_options[fi].str_val = sv
+                    opts_changed = True
+        if opts_changed:
+            self.flush_typed_options_to_json()
         if self.active_id:
             if ui.button("creative_cancel", "Cancel current job", width, 24):
                 self.request = "cancel"
@@ -495,19 +704,41 @@ struct CreativePanel(Movable):
         if self.status:
             var status_rect = ui._alloc_item_rect(ui.widget_id("creative_status"), width, ui.theme.row_height)
             ui._draw_text(self.status, status_rect.x + 2, status_rect.y + 3, ui.theme.font_size, ui.theme.text_primary)
-        if len(self.preview) == THUMB_W * THUMB_H:
+        if len(self.preview) == THUMB_W * THUMB_H or self.preview_tex_slot >= 0:
             var scale = min(Float32(3), width / Float32(THUMB_W))
+            var img_w = Float32(THUMB_W) * scale
+            var img_h = Float32(THUMB_H) * scale
             var r = ui._alloc_item_rect(
                 ui.widget_id("creative_preview"),
                 width,
-                Float32(THUMB_H) * scale,
+                img_h,
             )
-            for y in range(THUMB_H):
-                for x in range(THUMB_W):
-                    ui.draw_list.add_rect(
-                        r.x + Float32(x) * scale,
-                        r.y + Float32(y) * scale,
-                        scale,
-                        scale,
-                        self.preview[y * THUMB_W + x],
-                    )
+            if self.preview_tex_slot >= 0:
+                ui.draw_list.add_image(
+                    self.preview_tex_slot,
+                    r.x,
+                    r.y,
+                    img_w,
+                    img_h,
+                    corner_radius=Float32(4.0),
+                )
+            else:
+                ui.draw_list.add_rect_styled(
+                    r.x,
+                    r.y,
+                    img_w,
+                    img_h,
+                    ui.studio_theme.l0_canvas,
+                    ui.studio_theme.border_subtle,
+                    Float32(4.0),
+                    Float32(1.0),
+                    Float32(1.0),
+                    UI_FLAG_BORDER,
+                )
+                ui._draw_text(
+                    "Preview ready (" + String(THUMB_W) + "x" + String(THUMB_H) + ")",
+                    r.x + Float32(8.0),
+                    r.y + img_h * Float32(0.5) - Float32(6.0),
+                    ui.theme.font_size,
+                    ui.theme.text_muted,
+                )

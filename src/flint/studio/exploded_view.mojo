@@ -13,11 +13,13 @@ from std.collections import List
 from std.math import abs, cos, floor, max, min, sin, sqrt
 
 from flint.assets.glb_native import load_native_glb
+from flint.assets.json import parse_json
 from flint.assets.model import NativeMesh, NativeModel
 from flint.core.math import Vec3
+from flint.platform.os import parent_directory, read_bytes
 from flint.procedural.brep import BRepSolid, brep_to_mesh
 from flint.procedural.cad_kit import CadPart, extract_hard_edges
-from flint.procedural.shapes import box, cylinder, torus
+from flint.procedural.shapes import box, cylinder, sphere, torus
 from flint.studio.explainer import (
     EXPLAINER_ENGINE_CAD_3D,
     ExplainerDeck,
@@ -634,25 +636,68 @@ def _slug_part_id(name: String, idx: Int) -> String:
     return String(unsafe_from_utf8=out_bytes) + "_" + String(idx)
 
 
+def _mesh_area_and_volume(mesh: NativeMesh) -> Tuple[Float32, Float32]:
+    """Computes triangle surface area (m^2) and polyhedral volume (m^3) of `mesh` (with AABB fallback for open shells)."""
+    var nv = len(mesh.positions) // 3
+    var ni = len(mesh.indices)
+    if nv < 3 or ni < 3:
+        return (Float32(0.0), Float32(0.0))
+    var area = Float64(0.0)
+    var signed_vol6 = Float64(0.0)
+    var ti = 0
+    while ti + 2 < ni:
+        var i0 = Int(mesh.indices[ti + 0])
+        var i1 = Int(mesh.indices[ti + 1])
+        var i2 = Int(mesh.indices[ti + 2])
+        ti += 3
+        if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= nv or i1 >= nv or i2 >= nv:
+            continue
+        var ax = Float64(mesh.positions[i0 * 3 + 0])
+        var ay = Float64(mesh.positions[i0 * 3 + 1])
+        var az = Float64(mesh.positions[i0 * 3 + 2])
+        var bx = Float64(mesh.positions[i1 * 3 + 0])
+        var by = Float64(mesh.positions[i1 * 3 + 1])
+        var bz = Float64(mesh.positions[i1 * 3 + 2])
+        var cx = Float64(mesh.positions[i2 * 3 + 0])
+        var cy = Float64(mesh.positions[i2 * 3 + 1])
+        var cz = Float64(mesh.positions[i2 * 3 + 2])
+        var e1x = bx - ax; var e1y = by - ay; var e1z = bz - az
+        var e2x = cx - ax; var e2y = cy - ay; var e2z = cz - az
+        var crx = e1y * e2z - e1z * e2y
+        var cry = e1z * e2x - e1x * e2z
+        var crz = e1x * e2y - e1y * e2x
+        area += 0.5 * sqrt(crx * crx + cry * cry + crz * crz)
+        signed_vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+    var vol = abs(signed_vol6) / 6.0
+    if vol < 1.0e-7:
+        var bc = _mesh_bounds_centroid(mesh)
+        var dx = max(Float32(0.001), bc[1].x - bc[0].x)
+        var dy = max(Float32(0.001), bc[1].y - bc[0].y)
+        var dz = max(Float32(0.001), bc[1].z - bc[0].z)
+        vol = Float64(dx * dy * dz)
+    return (Float32(area), Float32(vol))
+
+
 def exploded_assembly_to_deck(assembly: ExplodedAssembly) -> ExplainerDeck:
     """Bridges any `ExplodedAssembly` into a unified `ExplainerDeck` with live 3D WebGL2 meshes,
-    staged `explode_offset` kinematics, section-plane support, and a `SimExpr` telemetry AST."""
+    staged `explode_offset` kinematics, section-plane support, and geometry-derived BOM `SimExpr` telemetry."""
     var d = ExplainerDeck(
         assembly.name,
         assembly.name + " — Staged 3D Exploded View",
-        "Live WebGL2 3D Assembly · Staged Disassembly, Section Plane & X-Ray Shells",
+        "Live WebGL2 3D Assembly · Staged Disassembly, Geometry BOM, Stencil Section Caps & X-Ray Shells",
         EXPLAINER_ENGINE_CAD_3D,
         assembly.name,
     )
     d.explode_default = Float32(0.8)
     d.section_plane_default = Float32(0.0)
-    d.verified_architecture = (
-        "Auto-bridged 3D ExplodedAssembly (" + String(len(assembly.parts))
-        + " parts, " + String(assembly.max_stage() + 1) + " disassembly stages)."
-    )
 
     var max_st = assembly.max_stage()
     var part_ids = List[String](capacity=len(assembly.parts))
+    var g_min = Vec3(Float32(1e18), Float32(1e18), Float32(1e18))
+    var g_max = Vec3(Float32(-1e18), Float32(-1e18), Float32(-1e18))
+    var total_area = Float32(0.0)
+    var total_vol = Float32(0.0)
+    var has_bounds = False
 
     for i in range(len(assembly.parts)):
         ref p = assembly.parts[i]
@@ -666,7 +711,17 @@ def exploded_assembly_to_deck(assembly: ExplodedAssembly) -> ExplainerDeck:
             m.positions[vi * 3 + 0] += p.base_offset.x
             m.positions[vi * 3 + 1] += p.base_offset.y
             m.positions[vi * 3 + 2] += p.base_offset.z
+        if nv > 0:
+            var bc = _mesh_bounds_centroid(m)
+            g_min = Vec3(min(g_min.x, bc[0].x), min(g_min.y, bc[0].y), min(g_min.z, bc[0].z))
+            g_max = Vec3(max(g_max.x, bc[1].x), max(g_max.y, bc[1].y), max(g_max.z, bc[1].z))
+            has_bounds = True
+            var av = _mesh_area_and_volume(m)
+            total_area += av[0]
+            total_vol += av[1]
         cp.edges = extract_hard_edges(m, Float32(28.0))
+        if len(cp.edges) == 0:
+            cp.edges = extract_hard_edges(m, Float32(0.0))
         cp.mesh = m^
         d.parts.append(cp^)
 
@@ -687,7 +742,7 @@ def exploded_assembly_to_deck(assembly: ExplodedAssembly) -> ExplainerDeck:
                     KIN_SPIN_X,
                     p.base_offset,
                     Vec3(1.0, 0.0, 0.0),
-                    SimExpr.param_scaled(0, Float32(0.005)),
+                    SimExpr.param_scaled(0, Float32(1.5)),
                     SimExpr.constant(Float32(1.0)),
                 )
             )
@@ -696,47 +751,78 @@ def exploded_assembly_to_deck(assembly: ExplodedAssembly) -> ExplainerDeck:
                 PartKinematicBinding(pid, p.stage, p.explode_offset, p.is_shell, KIN_NONE)
             )
 
-    d.sliders.append(ExplainerSlider("drive_rpm", "Drive Speed", Float32(0.0), Float32(3600.0), Float32(1200.0), Float32(100.0), "RPM"))
-    d.sliders.append(ExplainerSlider("load_torque", "Load Torque", Float32(5.0), Float32(120.0), Float32(35.0), Float32(5.0), "Nm"))
+    var bbox_w = max(Float32(0.001), g_max.x - g_min.x) if has_bounds else Float32(0.0)
+    var bbox_h = max(Float32(0.001), g_max.y - g_min.y) if has_bounds else Float32(0.0)
+    var bbox_d = max(Float32(0.001), g_max.z - g_min.z) if has_bounds else Float32(0.0)
+    var bbox_diag = sqrt(bbox_w * bbox_w + bbox_h * bbox_h + bbox_d * bbox_d)
+    var eff_area = max(Float32(0.001), total_area)
+    var eff_vol = max(Float32(0.0001), total_vol)
 
-    var v_idle = ExplainerVariant("assembled_idle", "Idle Inspection", "Low-speed inspection regime")
-    v_idle.param_values.append(Float32(600.0)); v_idle.param_values.append(Float32(15.0))
-    d.variants.append(v_idle^)
-    var v_load = ExplainerVariant("rated_load", "Rated Load", "Full rated operating speed and load")
-    v_load.param_values.append(Float32(2800.0)); v_load.param_values.append(Float32(85.0))
-    d.variants.append(v_load^)
+    d.verified_architecture = (
+        "Auto-bridged 3D ExplodedAssembly (" + String(len(assembly.parts))
+        + " parts, " + String(max_st + 1) + " stages, AABB "
+        + String(Int(bbox_w * Float32(1000.0))) + "x"
+        + String(Int(bbox_h * Float32(1000.0))) + "x"
+        + String(Int(bbox_d * Float32(1000.0))) + " mm)."
+    )
 
-    # Build SimExpr AST telemetry graph (single source -> Mojo & JS)
+    # Geometry-derived BOM sliders & What-If material/scale regimes (zero hardcoded motor metrics)
+    d.sliders.append(ExplainerSlider("scale_factor", "Assembly Scale", Float32(0.25), Float32(4.0), Float32(1.0), Float32(0.05), "x"))
+    d.sliders.append(ExplainerSlider("material_density", "Alloy Density", Float32(500.0), Float32(8500.0), Float32(2700.0), Float32(100.0), "kg/m3"))
+
+    var v_al = ExplainerVariant("nominal_al", "Nominal (Al 6061)", "1.0x CAD scale in 6061 Aluminum (2700 kg/m3)")
+    v_al.param_values.append(Float32(1.0)); v_al.param_values.append(Float32(2700.0))
+    d.variants.append(v_al^)
+    var v_steel = ExplainerVariant("scaled_steel", "2x Steel (A36)", "2.0x scaled fabrication in A36 Steel (7850 kg/m3)")
+    v_steel.param_values.append(Float32(2.0)); v_steel.param_values.append(Float32(7850.0))
+    d.variants.append(v_steel^)
+
+    # Build geometry-derived BOM SimExpr AST telemetry graph (single source -> Mojo & JS)
     var g = SimModelGraph()
-    var e_rpm = SimExpr(); _ = e_rpm.clamp_v(e_rpm.param(0), e_rpm.const_f(0.0), e_rpm.const_f(3600.0))
-    var v_rpm = g.add_let("rpm", e_rpm^)
-    var e_tq = SimExpr(); _ = e_tq.clamp_v(e_tq.param(1), e_tq.const_f(5.0), e_tq.const_f(120.0))
-    var v_tq = g.add_let("tq", e_tq^)
-
-    var m_kw = SimExpr()
-    _ = m_kw.div(m_kw.mul(m_kw.ref_var(v_tq), m_kw.ref_var(v_rpm)), m_kw.const_f(9549.3))
-    g.add_metric("mech_kw", "Shaft Power", "kW", "orange", m_kw^)
-
-    var m_hz = SimExpr()
-    _ = m_hz.div(m_hz.ref_var(v_rpm), m_hz.const_f(60.0))
-    g.add_metric("rot_hz", "Rotor Freq", "Hz", "cobalt", m_hz^)
+    var e_sc = SimExpr(); _ = e_sc.clamp_v(e_sc.param(0), e_sc.const_f(0.25), e_sc.const_f(4.0))
+    var v_sc = g.add_let("sc", e_sc^)
+    var e_den = SimExpr(); _ = e_den.clamp_v(e_den.param(1), e_den.const_f(500.0), e_den.const_f(8500.0))
+    var v_den = g.add_let("den", e_den^)
+    var e_sc2 = SimExpr(); _ = e_sc2.mul(e_sc2.ref_var(v_sc), e_sc2.ref_var(v_sc))
+    var v_sc2 = g.add_let("sc2", e_sc2^)
+    var e_sc3 = SimExpr(); _ = e_sc3.mul(e_sc3.ref_var(v_sc2), e_sc3.ref_var(v_sc))
+    var v_sc3 = g.add_let("sc3", e_sc3^)
 
     var m_parts = SimExpr(); _ = m_parts.const_f(Float32(len(assembly.parts)))
-    g.add_metric("part_count", "Assembly Parts", "pcs", "teal", m_parts^)
+    g.add_metric("part_count", "BOM Parts", "pcs", "teal", m_parts^)
 
-    var m_stages = SimExpr(); _ = m_stages.const_f(Float32(max_st + 1))
-    g.add_metric("stage_count", "Explode Stages", "stg", "gold", m_stages^)
+    var m_aabb_w = SimExpr(); _ = m_aabb_w.mul(m_aabb_w.const_f(bbox_w), m_aabb_w.ref_var(v_sc))
+    g.add_metric("aabb_width", "AABB Width (X)", "m", "cobalt", m_aabb_w^)
+
+    var m_aabb_h = SimExpr(); _ = m_aabb_h.mul(m_aabb_h.const_f(bbox_h), m_aabb_h.ref_var(v_sc))
+    g.add_metric("aabb_height", "AABB Height (Y)", "m", "cobalt", m_aabb_h^)
+
+    var m_aabb_d = SimExpr(); _ = m_aabb_d.mul(m_aabb_d.const_f(bbox_d), m_aabb_d.ref_var(v_sc))
+    g.add_metric("aabb_depth", "AABB Depth (Z)", "m", "cobalt", m_aabb_d^)
+
+    var m_vol = SimExpr(); _ = m_vol.mul(m_vol.const_f(eff_vol), m_vol.ref_var(v_sc3))
+    g.add_metric("bom_volume", "Solid Volume", "m3", "orange", m_vol^)
+
+    var m_area = SimExpr(); _ = m_area.mul(m_area.const_f(eff_area), m_area.ref_var(v_sc2))
+    g.add_metric("bom_area", "Surface Area", "m2", "gold", m_area^)
+
+    var m_mass = SimExpr()
+    _ = m_mass.mul(m_mass.mul(m_mass.const_f(eff_vol), m_mass.ref_var(v_sc3)), m_mass.ref_var(v_den))
+    g.add_metric("bom_mass", "Est. Mass", "kg", "orange", m_mass^)
+
+    var m_diag = SimExpr(); _ = m_diag.mul(m_diag.const_f(bbox_diag), m_diag.ref_var(v_sc))
+    g.add_metric("aabb_diag", "Envelope Diag", "m", "teal", m_diag^)
     d.sim_graph = g^
 
-    # Generate stage-by-stage Dim & Illuminate tour steps
+    # Generate stage-by-stage Dim & Illuminate tour steps (always 3..10 steps, <=4 focus IDs per step for QA)
     var s_all = ExplainerStep(
         "1. Complete Assembly",
-        "Full 3D cutaway with staged disassembly & section plane.",
+        "Full 3D cutaway with staged disassembly & stencil-capped section plane.",
         "Drag to orbit, adjust Explode to separate stages, or enable Section Cut & X-Ray Shells.",
         Float32(34.0), Float32(22.0), Float32(1.0),
     )
     d.steps.append(s_all^)
-    for st in range(max_st + 1):
+    for st in range(min(8, max_st + 1)):
         var step = ExplainerStep(
             String(st + 2) + ". Stage " + String(st) + " Subassembly",
             "Spotlight on disassembly stage " + String(st) + " hardware.",
@@ -744,9 +830,20 @@ def exploded_assembly_to_deck(assembly: ExplodedAssembly) -> ExplainerDeck:
             Float32(28.0 + Float32(st) * 18.0), Float32(18.0), Float32(1.1),
         )
         for pi in range(len(assembly.parts)):
-            if assembly.parts[pi].stage == st:
+            if assembly.parts[pi].stage == st and len(step.focus_part_ids) < 4:
                 step.focus_part_ids.append(part_ids[pi])
         d.steps.append(step^)
+    while len(d.steps) < 3:
+        var idx = len(d.steps) + 1
+        var extra = ExplainerStep(
+            String(idx) + (". Cross-Section Inspection" if idx == 2 else ". Geometry BOM & Envelope"),
+            "Inspect solid cross-section caps and bounding-envelope proportions.",
+            "Toggle Section Cut along X, Y, or Z to inspect internal clearances and wall thickness.",
+            Float32(48.0 + Float32(idx) * 16.0), Float32(24.0), Float32(1.05),
+        )
+        if len(part_ids) > 0:
+            extra.focus_part_ids.append(part_ids[min(idx - 2, len(part_ids) - 1)])
+        d.steps.append(extra^)
     return d^
 
 
@@ -1003,5 +1100,105 @@ def scene_or_glb_to_explainer_deck(
     var deck_name = title if title.byte_length() > 0 else glb_path
     var asm = native_model_to_exploded_assembly(
         deck_name, model, explode_scale=explode_scale, axial_mode=axial_mode
+    )
+    return exploded_assembly_to_deck(asm)
+
+
+def flscn_scene_to_exploded_assembly(
+    scene_path: String,
+    title: String = "",
+    explode_scale: Float32 = Float32(1.15),
+    axial_mode: Bool = False,
+) -> ExplodedAssembly:
+    """Parses a Flint `.flscn` JSON scene file (or `.glb` fallback) into a multi-part `ExplodedAssembly`
+    preserving entity names, translations, scales, and referenced `.glb` meshes."""
+    if scene_path.endswith(".glb") or scene_path.endswith(".GLB"):
+        var mdl = load_native_glb(scene_path)
+        var nm = title if title.byte_length() > 0 else scene_path
+        return native_model_to_exploded_assembly(nm, mdl, explode_scale=explode_scale, axial_mode=axial_mode)
+
+    var raw = read_bytes(scene_path)
+    var doc = parse_json(raw)
+    var asm_name = title if title.byte_length() > 0 else scene_path
+    var meshes = List[NativeMesh]()
+    var names = List[String]()
+    if doc.valid:
+        var sname = doc.text(doc.object_get(doc.root, "name"), "")
+        if title.byte_length() == 0 and sname.byte_length() > 0:
+            asm_name = sname
+        var base_dir = parent_directory(scene_path)
+        var ents = doc.object_get(doc.root, "entities")
+        var n_ent = doc.array_size(ents)
+        for i in range(n_ent):
+            var en = doc.at(ents, i)
+            var ename = doc.text(doc.object_get(en, "name"), "Entity_" + String(i + 1))
+            var tx = Float32(0.0); var ty = Float32(0.0); var tz = Float32(0.0)
+            var sx = Float32(1.0); var sy = Float32(1.0); var sz = Float32(1.0)
+            var comps = doc.object_get(en, "components")
+            var tr_node = doc.object_get(en, "translation")
+            var sc_node = doc.object_get(en, "scale")
+            var mesh_ref = doc.text(doc.object_get(en, "mesh_path"), "")
+            var prim_kind = doc.text(doc.object_get(en, "primitive"), "")
+            if comps >= 0:
+                var lt = doc.object_get(comps, "LocalTransform")
+                if lt >= 0:
+                    if tr_node < 0:
+                        tr_node = doc.object_get(lt, "translation")
+                    if sc_node < 0:
+                        sc_node = doc.object_get(lt, "scale")
+                var mr = doc.object_get(comps, "MeshRenderer")
+                if mr >= 0 and mesh_ref.byte_length() == 0:
+                    mesh_ref = doc.text(doc.object_get(mr, "mesh_path"), "")
+                    if prim_kind.byte_length() == 0:
+                        prim_kind = doc.text(doc.object_get(mr, "primitive"), "")
+            if tr_node >= 0 and doc.array_size(tr_node) >= 3:
+                tx = Float32(doc.number(doc.at(tr_node, 0), 0.0))
+                ty = Float32(doc.number(doc.at(tr_node, 1), 0.0))
+                tz = Float32(doc.number(doc.at(tr_node, 2), 0.0))
+            if sc_node >= 0 and doc.array_size(sc_node) >= 3:
+                sx = max(Float32(0.05), Float32(doc.number(doc.at(sc_node, 0), 1.0)))
+                sy = max(Float32(0.05), Float32(doc.number(doc.at(sc_node, 1), 1.0)))
+                sz = max(Float32(0.05), Float32(doc.number(doc.at(sc_node, 2), 1.0)))
+
+            var m = NativeMesh()
+            if mesh_ref.byte_length() > 0 and (mesh_ref.endswith(".glb") or mesh_ref.endswith(".GLB")):
+                var full_m = mesh_ref if mesh_ref.startswith("/") else (
+                    (base_dir + "/" + mesh_ref) if base_dir.byte_length() > 0 else mesh_ref
+                )
+                var gm = load_native_glb(full_m)
+                if len(gm.meshes) > 0:
+                    m = gm.meshes[0].copy()
+            if len(m.positions) < 9:
+                var low_p = prim_kind.lower()
+                if low_p == "cylinder":
+                    m = cylinder(Float32(0.5), Float32(0.5), Float32(1.0), 18, True)
+                elif low_p == "sphere":
+                    m = sphere(Float32(0.5), 14, True)
+                elif low_p == "torus":
+                    m = torus(Float32(0.5), Float32(0.18), 20, 10, True)
+                else:
+                    m = box(Float32(1.0), Float32(1.0), Float32(1.0))
+            var nv = len(m.positions) // 3
+            for vi in range(nv):
+                m.positions[vi * 3 + 0] = m.positions[vi * 3 + 0] * sx + tx
+                m.positions[vi * 3 + 1] = m.positions[vi * 3 + 1] * sy + ty
+                m.positions[vi * 3 + 2] = m.positions[vi * 3 + 2] * sz + tz
+            m.name = ename
+            meshes.append(m^)
+            names.append(ename)
+    return meshes_to_exploded_assembly(
+        asm_name, meshes, names, explode_scale=explode_scale, axial_mode=axial_mode
+    )
+
+
+def flscn_scene_to_explainer_deck(
+    scene_path: String,
+    title: String = "",
+    explode_scale: Float32 = Float32(1.15),
+    axial_mode: Bool = False,
+) -> ExplainerDeck:
+    """Loads a Flint `.flscn` scene file (or `.glb`) directly into an interactive WebGL2 `ExplainerDeck`."""
+    var asm = flscn_scene_to_exploded_assembly(
+        scene_path, title=title, explode_scale=explode_scale, axial_mode=axial_mode
     )
     return exploded_assembly_to_deck(asm)

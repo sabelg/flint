@@ -19,14 +19,17 @@ from flint.assets.image import encode_png
 from flint.assets.json_write import json_quote
 from flint.assets.model import NativeMesh
 from flint.platform.os import make_dirs, parent_directory, write_file_durable
-from flint.procedural.brep import brep_to_mesh, cad_preset_by_name
+from flint.procedural.brep import BRepSolid, brep_to_mesh, cad_preset_by_name
 from flint.procedural.shapes import icosahedron, merge, sphere, torus, torus_knot
 from flint.studio.exploded_view import (
     ExplodedAssembly,
     ExplodedRenderConfig,
+    brep_to_exploded_assembly,
     build_electric_motor_assembly,
     build_gearbox_assembly,
     export_exploded_view_html,
+    flscn_scene_to_exploded_assembly,
+    native_model_to_exploded_assembly,
     render_exploded_view,
 )
 from flint.studio.motion_prep import (
@@ -152,7 +155,10 @@ def _cmd_render(args: List[String]):
 
 
 def _cmd_explode(args: List[String]):
-    var which = args[2] if len(args) >= 3 else String("motor")
+    var which = args[2] if (len(args) >= 3 and not args[2].startswith("--")) else String("motor")
+    var glb_opt = _parse_str_opt(args, "--glb", "")
+    var cad_opt = _parse_str_opt(args, "--cad", "")
+    var scene_opt = _parse_str_opt(args, "--scene", "")
     var t = _parse_f32_opt(args, "--t", Float32(0.85))
     var xray = _parse_f32_opt(args, "--xray", Float32(1.0))
     var cut = _parse_f32_opt(args, "--cut", Float32(100.0))
@@ -160,13 +166,37 @@ def _cmd_explode(args: List[String]):
     var html_out = _parse_str_opt(args, "--html", "")
 
     var asm: ExplodedAssembly
-    if which == "motor":
+    if glb_opt.byte_length() > 0 or which.endswith(".glb") or which.endswith(".GLB"):
+        var glb_p = glb_opt if glb_opt.byte_length() > 0 else which
+        var mdl = load_native_glb(glb_p)
+        if len(mdl.meshes) == 0:
+            _fail("failed to load glb for explode: " + glb_p)
+            return
+        asm = native_model_to_exploded_assembly(glb_p, mdl)
+    elif scene_opt.byte_length() > 0 or which.endswith(".flscn"):
+        var sc_p = scene_opt if scene_opt.byte_length() > 0 else which
+        asm = flscn_scene_to_exploded_assembly(sc_p)
+        if len(asm.parts) == 0:
+            _fail("failed to load scene for explode: " + sc_p)
+            return
+    elif cad_opt.byte_length() > 0:
+        var solid = cad_preset_by_name(cad_opt)
+        var solids = List[BRepSolid]()
+        solids.append(solid^)
+        asm = brep_to_exploded_assembly(cad_opt, solids)
+    elif which == "motor":
         asm = build_electric_motor_assembly()
     elif which == "gearbox":
         asm = build_gearbox_assembly()
     else:
-        _fail("unknown exploded assembly: " + which + " (expected motor|gearbox)")
-        return
+        # Fallback: treat positional arg as a B-Rep CAD preset name
+        var solid = cad_preset_by_name(which)
+        var solids = List[BRepSolid]()
+        solids.append(solid^)
+        asm = brep_to_exploded_assembly(which, solids)
+        if len(asm.parts) == 0:
+            _fail("unknown exploded assembly: " + which + " (expected motor|gearbox|<file.glb>|<file.flscn>|<cad_preset>)")
+            return
 
     var cfg = ExplodedRenderConfig(480, 320, t, xray, cut, Float32(32.0), Float32(18.0), True)
     var rr = render_exploded_view(asm, cfg)

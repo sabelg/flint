@@ -274,6 +274,30 @@ def test_v7_scene_glb_brep_importer_callouts_and_multiaxis_cut() raises:
     assert_true(glb_html.find("Imported GLB Actuator") >= 0)
     assert_true(glb_html.find("uExplodeOffset") >= 0)
     assert_true(glb_html.find("renderCalloutOverlay") >= 0)
+    # 4. v9: Verify two-pass WebGL2 stencil cross-section caps (no hollow discard shells)
+    assert_true(glb_html.find("stencil:true") >= 0, "WebGL2 context must request stencil:true")
+    assert_true(glb_html.find("STENCIL_TEST") >= 0 and glb_html.find("INCR_WRAP") >= 0 and glb_html.find("DECR_WRAP") >= 0, "Explainer HTML must render two-pass stencil cross-section caps")
+    assert_true(glb_html.find("updateSectionCapQuad") >= 0)
+    # 5. v9: Verify geometry-derived BOM metrics (no hardcoded drive_rpm/load_torque motor metrics)
+    assert_true(glb_html.find("drive_rpm") < 0 and glb_html.find("load_torque") < 0, "Imported assemblies must not emit hardcoded motor metrics")
+    var glb_sim = evaluate_explainer_sim(glb_deck, glb_deck.default_params())
+    var saw_parts = False
+    var saw_vol = False
+    var saw_area = False
+    var saw_aabb = False
+    for mi in range(len(glb_sim.telemetry)):
+        var tid = glb_sim.telemetry[mi].id
+        if tid == "part_count" and glb_sim.telemetry[mi].numeric_value > Float32(3.5):
+            saw_parts = True
+        elif tid == "bom_volume" and glb_sim.telemetry[mi].numeric_value > Float32(0.0):
+            saw_vol = True
+        elif tid == "bom_area" and glb_sim.telemetry[mi].numeric_value > Float32(0.0):
+            saw_area = True
+        elif tid == "aabb_width" and glb_sim.telemetry[mi].numeric_value > Float32(0.0):
+            saw_aabb = True
+    assert_true(saw_parts and saw_vol and saw_area and saw_aabb, "Geometry BOM telemetry must expose part_count, aabb_width, bom_volume, and bom_area")
+    var glb_qa = run_explainer_qa(glb_deck)
+    assert_true(glb_qa.passed, "Imported GLB explainer deck must pass automated run_explainer_qa gate")
     _ = remove_file(tmp_glb)
     _ = remove_file(out_glb_html)
 

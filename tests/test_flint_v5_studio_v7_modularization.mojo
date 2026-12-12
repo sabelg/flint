@@ -50,7 +50,8 @@ from flint.studio.agent_director import AgentSessionIdentity, DirectorGraph, NOD
 from flint.studio.agent_memory import AgentMemoryStore
 from flint.studio.audio_deck_panel import AudioDeckPanelState
 from flint.studio.brush_tool import BRUSH_MODE_CSG, BrushToolState
-from flint.studio.code_drawer import CodeTab
+from flint.platform.input import InputState
+from flint.studio.code_drawer import CodeDrawer, CodeTab
 from flint.studio.combat_editor import CombatTimeline
 from flint.studio.coop_controller import (
     decode_coop_presence_packet,
@@ -78,7 +79,19 @@ from flint.render.surface_shader import (
     SurfaceShaderInputs,
     SurfaceShaderOutputs,
 )
-from flint.ui.draw_list import UiDrawList
+from flint.audio.server import AudioServer
+from flint.studio.creative_panel import (
+    CREATIVE_OPT_BOOL,
+    CREATIVE_OPT_NUM,
+    CREATIVE_OPT_STR,
+    CreativePanel,
+    parse_creative_options,
+    serialize_creative_options,
+)
+from flint.studio.model_inspector import THUMB_H, THUMB_W
+from flint.ml.neural_motion_bridge import NeuralInbetweenComponent
+from flint.ui.context import UiContext
+from flint.ui.draw_list import PRIM_IMAGE, UiDrawList
 from flint.ui.flexbox_dock import RectF
 
 
@@ -258,6 +271,8 @@ def test_motion_editor_migrated_off_wayland() raises:
     assert_true(text.find("WaylandWindow") < 0, "motion_editor.mojo must not reference WaylandWindow directly")
     assert_true(text.find("WindowStateResource") >= 0, "motion_editor.mojo must use WindowStateResource")
     assert_true(text.find("WindowPlugin") >= 0, "motion_editor.mojo must use WindowPlugin")
+    assert_true(text.find("NativeAudio") < 0, "motion_editor.mojo must be migrated off legacy NativeAudio")
+    assert_true(text.find("AudioServer") >= 0, "motion_editor.mojo must use AudioServer")
 
 
 def test_viewport_controller_box_pick_and_ortho() raises:
@@ -592,14 +607,19 @@ def test_v8_studio_tracks_1_2_3() raises:
     assert_true(res1[3], "Per-request additive modifier must survive async harvest")
     assert_false(res1[4], "Per-request toggle modifier must survive async harvest")
 
-    # 3. ViewportController pane routing & zero shoulder offset when offscreen pane bound
-    st.bind_pane_texture_slot(0, 7)
-    var sh_off = st.panel_centre_shoulder_offset(Float32(6.0))
-    assert_true(sh_off.x == Float32(0.0) and sh_off.y == Float32(0.0) and sh_off.z == Float32(0.0))
+    # 3. ViewportController pane routing, live bound offscreen targets, per-pane picking & shoulder_offset deleted
+    assert_true(st.viewport_ctrl.any_bound_pane_target(), "Offscreen viewport target must be bound at runtime")
     st.viewport_ctrl.quad_view.enabled = True
-    st.sync_offscreen_viewports()
+    var rendered_panes = st.render_offscreen_viewport_panes()
+    assert_true(rendered_panes >= 4, "Quad-View must render & bind all 4 offscreen panes")
     var routed = st.route_viewport_pick(Float32(100.0), Float32(100.0))
     assert_true(routed[0] >= 0 and routed[0] < 4)
+    var queued = st.dispatch_routed_viewport_pick(Float32(100.0), Float32(100.0))
+    assert_true(queued[0] >= 0 and queued[0] < 4 and queued[1] > UInt64(0))
+    assert_true(st.viewport_ctrl.pane_pickers[queued[0]].has_pending_pick, "Per-pane VisBufferGpuPicker must queue pick")
+    var sa_raw = read_bytes("src/flint/studio/studio_app.mojo")
+    var sa_txt = String(unsafe_from_utf8=sa_raw)
+    assert_true(sa_txt.find("def panel_centre_shoulder_offset") < 0, "panel_centre_shoulder_offset must be deleted from studio_app.mojo")
 
     # 4. BRUSH_MODE_CSG materialization into live per-material submeshes & static BVH colliders
     var bt_st = BrushToolState()
@@ -656,6 +676,108 @@ def test_v8_studio_tracks_1_2_3() raises:
     assert_equal(c_ed.timeline.combat_impact_frame, 5)
 
 
+def test_v9_creative_audio_code_timeline_kimodo_cutover() raises:
+    # 1. CreativePanel typed option widgets (no raw JSON creative_options input) + GPU thumbnail slot
+    var cp = CreativePanel()
+    cp.choice = 0  # text-image: prompt, size, steps, seed
+    cp.options = cp.lanes[0].options.copy()
+    cp.sync_typed_options()
+    assert_true(len(cp.typed_options) >= 4, "CreativePanel must parse typed fields from CreativeWorkflow.options")
+    var saw_num = False
+    var saw_str = False
+    for fi in range(len(cp.typed_options)):
+        if cp.typed_options[fi].kind == CREATIVE_OPT_NUM:
+            saw_num = True
+        elif cp.typed_options[fi].kind == CREATIVE_OPT_STR:
+            saw_str = True
+    assert_true(saw_num and saw_str)
+    var cp_src = String(unsafe_from_utf8=read_bytes("src/flint/studio/creative_panel.mojo"))
+    assert_true(cp_src.find('ui.text_input(\n            "creative_options"') < 0 and cp_src.find('"creative_options"') < 0, "Raw JSON creative_options text_input must be removed")
+    cp.preview = List[UInt32](length=THUMB_W * THUMB_H, fill=UInt32(0xFF336699))
+    var rgba = cp.preview_rgba8_bytes()
+    assert_equal(len(rgba), THUMB_W * THUMB_H * 4)
+    cp.bind_preview_texture_slot(19)
+    var ui_cp = UiContext()
+    ui_cp.begin_frame(InputState(), Float32(640.0), Float32(480.0))
+    cp.draw(ui_cp, Float32(280.0))
+    var img_prims = 0
+    for pi in range(len(ui_cp.draw_list.prims)):
+        if (ui_cp.draw_list.prims[pi].header & UInt32(0xF)) == PRIM_IMAGE:
+            img_prims += 1
+    assert_equal(img_prims, 1, "CreativePanel thumbnail must draw via 1 GPU add_image primitive, not THUMB_W*THUMB_H rects")
+
+    # 2. AudioDeckPanelState track_muted & track_solo bitmask filtering in inspect_mix_spectrum_lufs & sync_to_audio_server
+    var ad = AudioDeckPanelState()
+    var eval_res = ad.eval_and_analyze_cycles('d1 $ s "bd sn"\nd2 $ s "hh*4"\n', bpm=Float32(120.0), duration_sec=Float32(0.12))
+    assert_true(eval_res[0] and len(ad.track_names) >= 2)
+    assert_equal(ad.active_track_mask(), UInt64(3))
+    var rep_full = ad.inspect_mix_spectrum_lufs(duration_sec=Float32(0.12), include_biome=False)
+    assert_true(rep_full.integrated_lufs > Float32(-60.0), "Unmuted Cycles tracks must produce audible LUFS")
+    # Mute all tracks -> mask == 0 -> silent spectrum report & silent AudioServer stem sync
+    ad.track_muted[0] = True
+    ad.track_muted[1] = True
+    assert_equal(ad.active_track_mask(), UInt64(0))
+    var rep_muted = ad.inspect_mix_spectrum_lufs(duration_sec=Float32(0.12), include_biome=False)
+    assert_true(rep_muted.silence_ratio > Float32(0.99), "Muting all tracks via bitmask must silence inspect_mix_spectrum_lufs")
+    # Solo track 1 (unmuted) -> mask == 2 -> only d2 retained
+    ad.track_muted[1] = False
+    ad.track_solo[1] = True
+    assert_equal(ad.active_track_mask(), UInt64(2))
+    var filtered = ad.filter_cycles_code_by_track_mask(ad.cycles_code)
+    assert_true(filtered.find("d2") >= 0 and filtered.find("d1") < 0, "Solo bitmask must filter d1 out and keep d2")
+    var asrv = AudioServer(48000)
+    ad.sync_to_audio_server(asrv)
+    assert_equal(ad.last_synced_track_mask, UInt64(2))
+
+    # 3. CodeDrawer debounced didChange & undo snapshot coalescing
+    var cd = CodeDrawer()
+    _ = cd.open_source("/tmp/v9_debounce.mojo", "var a = 1\n")
+    _ = cd.lsp_initialize("/tmp")
+    _ = cd.lsp.drain_outbound()
+    _ = cd.set_cursor(0, 9)
+    assert_true(cd.insert_text_at_cursor("0"))
+    assert_true(cd.insert_text_at_cursor("1"))
+    assert_true(cd.insert_text_at_cursor("2"))
+    assert_equal(len(cd.tabs[0].undo_texts), 1, "Rapid consecutive typing must coalesce into 1 undo snapshot")
+    assert_equal(len(cd.lsp.outbound_queue), 0, "didChange must be debounced rather than sent on every keystroke")
+    assert_true(cd.flush_pending_did_change(force=True), "Explicit flush must emit single coalesced didChange")
+    assert_equal(len(cd.lsp.outbound_queue), 1)
+
+    # 4. TimelinePanelState mouse-up flush for TX_TIMELINE_EDIT & JSON saves
+    var tl = TimelinePanelState("V9DragFlush", 60, Float32(8.0))
+    var tmp_ct = "/tmp/flint_v9_drag_combat.json"
+    var tmp_ct_b = _str_bytes('{"version":1,"fps":60,"impact":6,"close":12,"chain":18,"end":24,"reach":2.0}')
+    assert_true(write_bytes(tmp_ct, tmp_ct_b))
+    tl.bind_combat_timing(CombatTiming(tmp_ct), source_path=tmp_ct)
+    tl.begin_timeline_tx("Drag Impact")
+    _ = tl.move_combat_marker(0, 9)
+    tl.dirty_json_save = True
+    # While mouse is down (dragging), neither JSON save nor TX_TIMELINE_EDIT should flush!
+    assert_false(tl.flush_pending_json_saves_if_idle(True), "JSON save must defer while mouse is down")
+    var mid_tx = tl.take_pending_timeline_tx_if_idle(True)
+    assert_false(mid_tx[0], "TX_TIMELINE_EDIT must defer until mouse-up")
+    # On mouse-up, both flush cleanly once!
+    assert_true(tl.flush_pending_json_saves_if_idle(False), "JSON save must flush on mouse-up")
+    var done_tx = tl.take_pending_timeline_tx_if_idle(False)
+    assert_true(done_tx[0], "TX_TIMELINE_EDIT must flush on mouse-up")
+    assert_equal(CombatTiming(tmp_ct).impact, 9)
+
+    # 5. run_kimodo_generation invokes KimodoWorker & binds real poses onto target entity & timeline clip
+    var ks = FlintStudioState(headless=True)
+    var keid = ks.spawn_entity("KimodoHero", Vec3(0.0, 0.0, 0.0))
+    var kres = ks.run_kimodo_generation("sprint forward and leap", frames=24, seed=UInt32(42), target_entity_id=keid)
+    assert_true(kres[0] and kres[1] >= 24)
+    var k_ent = ks.resolve_entity(keid)
+    assert_true(ks.app.world.has[NeuralInbetweenComponent](k_ent), "Kimodo generation must bind NeuralInbetweenComponent onto target entity")
+    var nic = ks.app.world.get_ptr[NeuralInbetweenComponent](k_ent)
+    assert_true(Bool(nic) and nic.value()[unsafe_offset=0].front_clip.num_frames() >= 24)
+    var ktl = ks.app.resources.get_ptr[TimelinePanelState]()
+    assert_true(Bool(ktl) and len(ktl.value()[unsafe_offset=0].tracks) >= 1)
+    ref ktr = ktl.value()[unsafe_offset=0].tracks[len(ktl.value()[unsafe_offset=0].tracks) - 1]
+    assert_true(len(ktr.clips) >= 1 and ktr.clips[0].synthesized and not ktr.clips[0].neural_clip.is_empty(), "Kimodo clip must bind real generated poses, not dummy idle")
+    assert_true(ktr.clips[0].from_pose != "idle", "Kimodo clip must not insert dummy idle from_pose")
+
+
 def main() raises:
     test_audio_deck_dirty_gating_and_stems()
     test_code_drawer_incremental_lex_and_terminal()
@@ -666,4 +788,5 @@ def main() raises:
     test_authenticated_multi_agent_hmac_loop()
     test_memory_ttl_bm25_and_critic_diff_loop()
     test_v8_studio_tracks_1_2_3()
-    print("[PASS] test_flint_v5_studio_v7_modularization (all 9 Stream F + v8 audit groups verified)")
+    test_v9_creative_audio_code_timeline_kimodo_cutover()
+    print("[PASS] test_flint_v5_studio_v7_modularization (all 10 Stream F + v8 + v9 audit groups verified)")
