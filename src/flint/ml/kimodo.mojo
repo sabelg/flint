@@ -10,6 +10,7 @@ from flint.ml.motionbricks import (
     soma_joint_names,
     quat_from_basis,
 )
+from flint.ml.kimodo_text import KimodoTextEncoder, KimodoTokenizer
 from flint.ml.onnx import OnnxModel
 from flint.ml.tensor import Tensor, DT_BOOL, DT_I64
 from flint.platform.os import read_bytes
@@ -114,6 +115,7 @@ struct KimodoConditioner(Copyable, Movable):
 
     var token_embeddings: List[Float32]
     var num_tokens: Int
+    var used_neural_encoder: Bool
     var first_heading_angle: Float32
     var spatial_constraints: List[KimodoSpatialConstraint]
     var prefix_frames: List[List[Float32]]
@@ -121,6 +123,7 @@ struct KimodoConditioner(Copyable, Movable):
     def __init__(out self):
         self.token_embeddings = List[Float32]()
         self.num_tokens = 0
+        self.used_neural_encoder = False
         self.first_heading_angle = Float32(0.0)
         self.spatial_constraints = List[KimodoSpatialConstraint]()
         self.prefix_frames = List[List[Float32]]()
@@ -138,6 +141,44 @@ struct KimodoConditioner(Copyable, Movable):
                 raise Error("KimodoConditioner: nonfinite token embedding value")
             self.token_embeddings.append(embeddings[i])
         self.num_tokens = nt
+        self.used_neural_encoder = False
+
+    def encode_prompt_with_encoder(
+        mut self,
+        prompt: String,
+        tokenizer: KimodoTokenizer,
+        mut encoder: KimodoTextEncoder,
+    ) raises:
+        """Encodes `prompt` using the real `KimodoTextEncoder.encode_sequence` LLM2Vec weights
+        when `encoder.is_loaded()` is True; falls back to deterministic `encode_prompt` otherwise."""
+        if encoder.is_loaded():
+            var ids = tokenizer.encode(prompt)
+            if len(ids) > KIMODO_MAX_TOKENS + 1:
+                var trimmed = List[Int](capacity=KIMODO_MAX_TOKENS + 1)
+                for i in range(KIMODO_MAX_TOKENS + 1):
+                    trimmed.append(ids[i])
+                ids = trimmed^
+            var seq = encoder.encode_sequence(ids)
+            self.set_token_embeddings(seq)
+            self.used_neural_encoder = True
+            return
+        self.encode_prompt(prompt)
+        self.used_neural_encoder = False
+
+    def encode_prompt_ids_with_encoder(
+        mut self,
+        ids: List[Int],
+        mut encoder: KimodoTextEncoder,
+        fallback_prompt: String = "",
+    ) raises:
+        """Encodes pre-tokenized LLM2Vec IDs using `KimodoTextEncoder.encode_sequence` when loaded."""
+        if encoder.is_loaded():
+            var seq = encoder.encode_sequence(ids)
+            self.set_token_embeddings(seq)
+            self.used_neural_encoder = True
+            return
+        self.encode_prompt(fallback_prompt)
+        self.used_neural_encoder = False
 
     def encode_prompt(mut self, prompt: String):
         """Deterministically encode a text prompt into multi-token `[T, 4096]` embeddings (`T <= 50`).
@@ -146,6 +187,7 @@ struct KimodoConditioner(Copyable, Movable):
         (plus character trigram projections) so every token slot up to `len(tokens)` carries
         distinct, non-zero conditioning signal.
         """
+        self.used_neural_encoder = False
         var words = _split_prompt_tokens(prompt)
         var nt = min(KIMODO_MAX_TOKENS, len(words))
         if nt == 0:

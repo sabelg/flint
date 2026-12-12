@@ -51,7 +51,7 @@ comptime RAGDOLL_STEP: Float32 = 1.0 / 120.0
 comptime RAGDOLL_MAX_STEPS: Int = 12
 comptime RAGDOLL_SUBSTEPS: Int = 2
 comptime RAGDOLL_BLOB_TAG: UInt32 = fourcc("RAGD")
-comptime RAGDOLL_BLOB_VERSION: Int = 1
+comptime RAGDOLL_BLOB_VERSION: Int = 2
 
 comptime RAGDOLL_ANIMATED: Int = 0
 comptime RAGDOLL_REACTING: Int = 1
@@ -1520,6 +1520,52 @@ struct ArticulatedRagdoll(Copyable, Movable):
             self.self_collision_masks[limb_a] &= ~bit_b
             self.self_collision_masks[limb_b] &= ~bit_a
 
+    def evaluate_balance_state(mut self) -> Bool:
+        """Evaluates Capture-Point balance against current floor contact support polygon,
+        updating `self.balance_lost` and `self.last_capture_point_err`. Returns `self.balance_lost`."""
+        if not self.use_physical_balance:
+            self.balance_lost = False
+            self.last_capture_point_err = Float32(0.0)
+            return False
+        var n_limbs = len(self.limbs)
+        if n_limbs == 0 or not self.has_floor:
+            self.balance_lost = True
+            self.last_capture_point_err = Float32(1.0e3)
+            return True
+        var n_f = self.floor_normal
+        var grounded_count = 0
+        var support_sum = Vec3()
+        for i in range(n_limbs):
+            var is_g = self.states[i].on_surface
+            if not is_g:
+                var half_s = self.states[i].rotation.rotate(
+                    self.limbs[i].local_axis * (Float32(0.5) * self.limbs[i].length * self.scale)
+                )
+                var r_c = self.limbs[i].radius * self.scale
+                var da = (dot(n_f, self.states[i].com_pos - half_s) - self.floor_offset) - r_c
+                var db = (dot(n_f, self.states[i].com_pos + half_s) - self.floor_offset) - r_c
+                if min(da, db) <= Float32(0.06) * self.scale:
+                    is_g = True
+            if is_g:
+                grounded_count += 1
+                support_sum = support_sum + self.states[i].com_pos
+        if grounded_count == 0:
+            self.balance_lost = True
+            self.last_capture_point_err = Float32(1.0e3)
+            return True
+        var sup_c = support_sum * (Float32(1.0) / Float32(grounded_count))
+        var com = self.total_center_of_mass()
+        var com_v = self.total_com_velocity()
+        var g_mag = max(Float32(0.5), self.gravity.length())
+        var h_com = max(Float32(0.15), dot(com - sup_c, n_f))
+        var omega_inv = sqrt(h_com / g_mag)
+        var cp = com + com_v * omega_inv
+        var d_cp = cp - sup_c
+        var d_cp_horiz = d_cp - n_f * dot(d_cp, n_f)
+        self.last_capture_point_err = d_cp_horiz.length()
+        self.balance_lost = self.last_capture_point_err > self.balance_fall_radius * self.scale
+        return self.balance_lost
+
     def _apply_active_pd_motors(mut self, h: Float32):
         if self.is_limp or self.motor_scale <= Float32(1.0e-5):
             return
@@ -2444,11 +2490,22 @@ struct ArticulatedRagdoll(Copyable, Movable):
         w.boolean(self.is_active)
         w.f32(self.still_seconds)
         w.integer(self.steps_taken)
+        # v2: balance, gravity-compensation & self-collision state
+        w.boolean(self.use_physical_balance)
+        w.boolean(self.enable_gravity_comp)
+        w.f32(self.balance_fall_radius)
+        w.boolean(self.balance_lost)
+        w.f32(self.last_capture_point_err)
+        w.boolean(self.enable_self_collision)
+        w.integer(len(self.self_collision_masks))
+        for i in range(len(self.self_collision_masks)):
+            w.u32(self.self_collision_masks[i])
+        w.integer(self.self_collision_contacts)
         w.end()
 
     def deserialize(mut self, mut r: BlobReader) raises:
-        """Restores `ArticulatedRagdoll` from a binary snapshot."""
-        _ = r.enter(RAGDOLL_BLOB_TAG, RAGDOLL_BLOB_VERSION)
+        """Restores `ArticulatedRagdoll` from a binary snapshot (v1 or v2)."""
+        var ver = r.enter(RAGDOLL_BLOB_TAG, RAGDOLL_BLOB_VERSION)
         var n_limbs = r.integer()
         if r.failed or n_limbs < 0 or n_limbs > 4096 or n_limbs > max(0, r.limit() - r.offset) // 125:
             raise Error("ragdoll blob: invalid limb count")
@@ -2556,6 +2613,29 @@ struct ArticulatedRagdoll(Copyable, Movable):
         self.is_active = r.boolean()
         self.still_seconds = r.f32()
         self.steps_taken = r.integer()
+        if ver >= 2:
+            self.use_physical_balance = r.boolean()
+            self.enable_gravity_comp = r.boolean()
+            self.balance_fall_radius = r.f32()
+            self.balance_lost = r.boolean()
+            self.last_capture_point_err = r.f32()
+            self.enable_self_collision = r.boolean()
+            var n_masks = r.integer()
+            if r.failed or n_masks < 0 or n_masks > 4096 or n_masks > max(0, r.limit() - r.offset) // 4:
+                raise Error("ragdoll blob: invalid self_collision_masks count")
+            self.self_collision_masks.clear()
+            for _ in range(n_masks):
+                self.self_collision_masks.append(r.u32())
+            self.self_collision_contacts = r.integer()
+        else:
+            self.use_physical_balance = True
+            self.enable_gravity_comp = True
+            self.balance_fall_radius = Float32(0.55)
+            self.balance_lost = False
+            self.last_capture_point_err = Float32(0.0)
+            self.enable_self_collision = False
+            self.self_collision_masks.clear()
+            self.self_collision_contacts = 0
         r.leave()
 
         for i in range(n_par):

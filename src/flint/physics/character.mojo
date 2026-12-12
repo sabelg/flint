@@ -780,6 +780,17 @@ struct CharacterController(Copyable, Movable):
                     self.pos = self.pos - up * safe_down
                     self.grounded = True
                     self.on_steep_slope = False
+                    if down_hit.body_id >= 0 and self.vertical_vel < Float32(-0.5):
+                        var land_imp = self.compute_landing_impulse(self.cfg.mass)
+                        if land_imp.length_squared() > Float32(1.0e-6):
+                            var g_slot = world.find_slot_by_id(down_hit.body_id)
+                            if (
+                                g_slot >= 0
+                                and world.bodies[g_slot].active
+                                and world.bodies[g_slot].motion_mode == BODY_MOTION_DYNAMIC
+                            ):
+                                world.wake(g_slot)
+                                world.apply_impulse_at(g_slot, land_imp, down_hit.point)
                     self.vertical_vel = Float32(0.0)
                     self.ground_normal = surf_n
                     self.ground_body_id = down_hit.body_id

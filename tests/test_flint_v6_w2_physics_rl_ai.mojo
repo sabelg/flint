@@ -23,8 +23,10 @@ from flint.ai.behavior_tree import (
     BehaviorTree,
     BehaviorTreeComponent,
     Blackboard,
+    BtExecutionState,
     BtNode,
 )
+from flint.ai.tasks import BtAgentContext, BtTaskLibrary
 from flint.ai.eqs import (
     CoverMap,
     EQS_STATUS_DONE,
@@ -36,7 +38,7 @@ from flint.ai.perception import (
     Perceiver,
     PerceptionSystem,
 )
-from flint.app.engine_app import Resources
+from flint.app.engine_app import AppConfig, EngineApp, FixedTime, Resources
 from flint.assets.model import NativeMesh
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
@@ -53,11 +55,13 @@ from flint.ml.flintgym import (
     BatchedColliderSpec,
     GpuBatchedPhysicsWorld,
     GymAgentEnvBridge,
+    LeaguePolicyBridge,
     NeuralPolicyComponent,
+    VecPolicyTrainer,
     register_neural_policy_component,
     update_neural_policies,
 )
-from flint.nav.navmesh import NavMesh, NavPoly
+from flint.nav.navmesh import NavMesh, NavPoly, OffMeshLink
 from flint.nav.orca import CrowdNavBridge, CrowdSimulator
 from flint.nav.streaming_cache import StreamingNavConfig, StreamingNavTileCache
 from flint.physics.aero6dof import Aero6DofConfig, Aero6DofControls, Aero6DofState
@@ -66,6 +70,7 @@ from flint.physics.articulated_asset import (
     compile_to_featherstone,
 )
 from flint.physics.articulation import (
+    ARTIC_JOINT_FREE,
     ARTIC_JOINT_REVOLUTE,
     ARTIC_JOINT_SPHERICAL,
     ArticulationLink,
@@ -84,14 +89,19 @@ from flint.physics.character import (
     CharacterControllerConfig,
     resolve_kcc_pair,
 )
-from flint.physics.destruction import DestructibleComponent
+from flint.physics.destruction import BlastImpulseRequest, DestructibleComponent
 from flint.physics.forces import FieldVolume, SHAPE_BOX
 from flint.physics.joints import JOINT_REVOLUTE, JointDef
 from flint.physics.narrowphase import (
     ConvexHull,
     gjk_distance_convex_convex,
 )
-from flint.physics.plugin import RigidBodyComponent
+from flint.physics.plugin import (
+    CharacterControllerComponent,
+    DestructionQueueResource,
+    PhysicsPlugin,
+    RigidBodyComponent,
+)
 from flint.physics.rca_ccd import swept_hull_rca
 from flint.physics.shapes_v5 import HeightfieldCollider, SixDofMotorJoint
 from flint.physics.solver_bodies import SolverBodies
@@ -990,6 +1000,212 @@ def test_pillar4_budgeted_tactical_ai_and_bt_serialization() raises:
     print("[PASS] Pillar 4D: budgeted Perception->Blackboard, CoverMap/EQS & lossless BT v3 binary roundtrip")
 
 
+def _test_r2_bt_service_cb(mut bb: Blackboard, service_id: Int, dt: Float32):
+    var k = bb.def_key("svc_hits")
+    bb.set_int(k, bb.get_int(k) + 1)
+    var ks = bb.def_key("svc_last_id")
+    bb.set_int(ks, service_id)
+
+
+def test_round2_cutover_physics_nav_ai_rl() raises:
+    # 1. #44 Aero6Dof no double-stepping of morph_u / fuel_mass in PhysicsWorld.step
+    var wa = PhysicsWorld()
+    var acfg = Aero6DofConfig()
+    var ast = Aero6DofState()
+    ast.pos = Vec3(0.0, 50.0, 0.0)
+    ast.morph_u = Float32(0.0)
+    ast.fuel_mass = Float32(1000.0)
+    var actrl = Aero6DofControls()
+    actrl.morph_u_target = Float32(1.0)
+    actrl.morph_rate = Float32(1.0)
+    actrl.throttle = Float32(0.5)
+    var aslot = wa.add_aero_body(ast, acfg, actrl)
+    wa.step(Float32(0.1))
+    var ast_after = wa.aero_state(aslot)
+    assert_true(
+        abs(ast_after.morph_u - Float32(0.1)) < Float32(0.015),
+        "Aero6Dof morph_u must advance by ~dt (0.1), never double-stepped to 0.2",
+    )
+
+    # 2. #37 Hybrid <=64-body lock-free island dispatch WITH a >64-body mega-island + pooled WideContacts
+    var wh = PhysicsWorld()
+    _ = wh.add_box(Vec3(0.0, -0.5, 0.0), Vec3(60.0, 0.5, 60.0), Float32(0.0))
+    # Build one 68-body connected chain (mega-island > 64)
+    var prev_bid = -1
+    for i in range(68):
+        var s = wh.add_box(Vec3(Float32(i) * Float32(0.6) - Float32(20.0), 1.5, 0.0), Vec3(0.25, 0.25, 0.25), Float32(1.0))
+        if prev_bid >= 0:
+            var jd = JointDef(JOINT_REVOLUTE, prev_bid, wh.bodies[s].id, Vec3(Float32(i) * Float32(0.6) - Float32(20.3), 1.5, 0.0), Vec3(0.0, 0.0, 1.0))
+            _ = wh.add_joint(jd)
+        prev_bid = wh.bodies[s].id
+    # Plus 2 independent small 2-body islands far away
+    _ = wh.add_box(Vec3(0.0, 0.5, 30.0), Vec3(0.4, 0.4, 0.4), Float32(1.0))
+    _ = wh.add_box(Vec3(0.0, 1.32, 30.0), Vec3(0.4, 0.4, 0.4), Float32(1.0))
+    _ = wh.add_box(Vec3(12.0, 0.5, 30.0), Vec3(0.4, 0.4, 0.4), Float32(1.0))
+    _ = wh.add_box(Vec3(12.0, 1.32, 30.0), Vec3(0.4, 0.4, 0.4), Float32(1.0))
+    wh.step(Float32(1.0 / 60.0))
+    assert_true(wh.last_solve_result.island_parallel_used, "Hybrid solver must run <=64 islands lock-free even with mega-island")
+    assert_true(wh.last_solve_result.lockfree_islands >= 2, "At least 2 small islands must run lock-free")
+    assert_true(len(wh.solver_workspace.island_contacts) >= 2, "Per-island WideContacts pool must be populated")
+    # #38 SplitBroadphaseBvh8 live in PhysicsWorld: static layer rebuilt once, dynamic refitted on tick 2
+    assert_equal(wh.split_broadphase.static_rebuilds, 1)
+    wh.step(Float32(1.0 / 60.0))
+    assert_equal(wh.split_broadphase.static_rebuilds, 1)
+    assert_true(wh.split_broadphase.dynamic_refits >= 1)
+
+    # 3. #40 ARTIC_JOINT_FREE floating-base ABA<->RNEA duality + ArticulationCollider contact coupling
+    var fart = FeatherstoneArticulation("free_base_bot")
+    var free_lk = ArticulationLink(
+        "pelvis",
+        -1,
+        ARTIC_JOINT_FREE,
+        Vec3d(0.0, 1.0, 0.0),
+        SpatialTransform(),
+        SpatialInertia.from_sphere(5.0, 0.25),
+    )
+    var l0 = fart.add_link(free_lk^)
+    assert_equal(fart.total_dof, 6)
+    fart.q[4] = 0.6  # initial y = 0.6 m
+    var qdd_des: List[Float64] = [0.2, -0.3, 0.1, 0.4, -1.2, 0.5]
+    var tau_rnea = fart.rnea_inverse_dynamics(fart.q, fart.qd, qdd_des, Vec3d(0.0, -9.81, 0.0))
+    var qdd_aba = fart.aba_forward_dynamics(fart.q, fart.qd, tau_rnea, Vec3d(0.0, -9.81, 0.0))
+    for k in range(6):
+        assert_true(abs(qdd_aba[k] - qdd_des[k]) < 1.0e-8, "ARTIC_JOINT_FREE ABA<->RNEA duality must match < 1e-8")
+    _ = fart.add_link_collider(l0, 0.25, Vec3d(), 0.05, 0.6)
+    var wf = PhysicsWorld()
+    _ = wf.add_box(Vec3(0.0, -0.5, 0.0), Vec3(10.0, 0.5, 10.0), Float32(0.0))
+    wf.rebuild_broadphase()
+    var art_idx = wf.add_articulation(fart^)
+    for _ in range(45):
+        wf.step(Float32(1.0 / 60.0))
+    var resting_y = wf.articulations[art_idx].link_world_position(0).y
+    assert_true(resting_y > 0.05 and resting_y < 0.55, "Floating-base ArticulationCollider must rest on floor")
+
+    # 4. #41 KCC landing impulse + PhysicsPlugin crouch/pair separation + #43 rotated DestructibleComponent
+    var wk = PhysicsWorld()
+    var dyn_pad = wk.add_box(Vec3(0.0, 0.5, 0.0), Vec3(1.5, 0.5, 1.5), Float32(25.0))
+    wk.rebuild_broadphase()
+    var kcfg = CharacterControllerConfig()
+    kcfg.mass = Float32(80.0)
+    var kcc = CharacterController(Vec3(0.0, 1.85, 0.0), kcfg)
+    kcc.vertical_vel = Float32(-6.0)
+    _ = kcc.move_and_slide(wk, Vec3(), Float32(1.0 / 60.0), Float32(0.0))
+    assert_true(wk.bodies[dyn_pad].linear_vel.y < Float32(-0.5), "KCC landing must impart downward impulse to dynamic support")
+
+    var app_p = EngineApp(AppConfig(worker_threads=0))
+    PhysicsPlugin().build(app_p)
+    app_p.insert_resource[FixedTime](FixedTime(Float32(60.0)))
+    # Two overlapping KCC entities + crouch target_half_height
+    var ke1 = app_p.world.spawn()
+    var kc1 = CharacterControllerComponent(Vec3(0.0, 2.0, 0.0))
+    kc1.target_half_height = Float32(0.30)
+    _ = app_p.world.insert[LocalTransform](ke1, LocalTransform(Vec3(0.0, 2.0, 0.0)))
+    _ = app_p.world.insert[CharacterControllerComponent](ke1, kc1^)
+    var ke2 = app_p.world.spawn()
+    _ = app_p.world.insert[LocalTransform](ke2, LocalTransform(Vec3(0.1, 2.0, 0.0)))
+    _ = app_p.world.insert[CharacterControllerComponent](ke2, CharacterControllerComponent(Vec3(0.1, 2.0, 0.0)))
+    # Rotated 90-deg DestructibleComponent wall (half_extents=(2.0, 1.0, 0.25) -> rotated along Z!)
+    var de = app_p.world.spawn()
+    var q90 = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(1.5707963))
+    _ = app_p.world.insert[LocalTransform](de, LocalTransform(Vec3(10.0, 1.0, 0.0), q90))
+    _ = app_p.world.insert[DestructibleComponent](de, DestructibleComponent(Vec3(2.0, 1.0, 0.25), num_sites=16, tensile_strength=Float32(10.0)))
+    # Blast at z=1.4 with radius=1.1: outside unrotated wall (dist 1.15 > 1.1), inside rotated wall (d=0)!
+    app_p.resources.get_ptr_mut[DestructionQueueResource]().value()[].pending_blasts.append(
+        BlastImpulseRequest(Vec3(10.0, 1.0, 1.4), Float32(1.1), Float32(2500.0))
+    )
+    app_p.step_one_frame(Float32(1.0 / 60.0))
+    var k1_after = app_p.world.get_ptr[CharacterControllerComponent](ke1).value()[].controller.copy()
+    var k2_after = app_p.world.get_ptr[CharacterControllerComponent](ke2).value()[].controller.copy()
+    assert_true(abs(k1_after.cfg.half_height - Float32(0.30)) < Float32(1.0e-3), "PhysicsPlugin must apply target_half_height")
+    assert_true((k1_after.pos - k2_after.pos).length() >= Float32(0.68), "PhysicsPlugin must separate overlapping KCC pairs")
+    var dc_after = app_p.world.get_ptr[DestructibleComponent](de).value()
+    assert_true(dc_after[].fractured, "Rotated DestructibleComponent must preserve pose[1] and shatter on rotated-corner blast")
+    app_p.shutdown()
+
+    # 5. #87 CRITICAL StreamingNavTileCache: never zeroes tiles_x/tiles_z, preserves OffMeshLinks, unlinks LRU evictions
+    var wn = PhysicsWorld()
+    _ = wn.add_box(Vec3(8.0, -0.5, 8.0), Vec3(12.0, 0.5, 12.0), Float32(0.0))
+    var ncfg = StreamingNavConfig()
+    ncfg.tile_world_size = Float32(4.0)
+    ncfg.max_cached_tiles = 4
+    var ncache = StreamingNavTileCache(ncfg)
+    var snav = NavMesh()
+    for tx in range(2):
+        for tz in range(2):
+            _ = ncache.ensure_tile(tx, tz)
+    _ = ncache.step_rebuild_sync(wn, snav, max_tiles_override=8)
+    assert_true(snav.tiles_x >= 2 and snav.tiles_z >= 2, "StreamingNavTileCache must maintain tiles_x/tiles_z > 0")
+    var authored_link = OffMeshLink(7777, Vec3(1.0, 0.0, 1.0), Vec3(6.0, 0.0, 6.0))
+    _ = snav.add_off_mesh_link(authored_link^)
+    # Force an incremental dirty patch AND an LRU eviction (5th tile when max_cached_tiles=4)
+    ncache.frame_index += 10
+    _ = ncache.ensure_tile(2, 0)
+    _ = ncache.step_rebuild_sync(wn, snav, max_tiles_override=4)
+    assert_true(snav.tiles_x >= 2 and snav.tiles_z >= 1, "Incremental splice must NOT zero tiles_x/tiles_z")
+    var kept_authored = False
+    for li in range(len(snav.off_mesh_links)):
+        if snav.off_mesh_links[li].id == 7777:
+            kept_authored = True
+    assert_true(kept_authored, "StreamingNavTileCache must preserve user-authored OffMeshLinks across splices")
+    # Ensure zero dangling neighbor IDs pointing to cleared/empty evicted polygons
+    for pi in range(len(snav.polys)):
+        for ni in range(len(snav.polys[pi].neighbors)):
+            var nb = snav.polys[pi].neighbors[ni]
+            assert_true(nb >= 0 and nb < len(snav.polys) and len(snav.polys[nb].verts) >= 3, "Evicted polygons must be unlinked from neighbors")
+
+    # 6. #86 BT_NODE_SERVICE callback dispatch + RunEQS / FindCover built-in tasks
+    var wai = PhysicsWorld()
+    _ = wai.add_box(Vec3(2.0, 0.75, 2.35), Vec3(2.0, 0.75, 0.25), Float32(0.0))
+    var nav_ai = _make_bridge_navmesh()
+    var bt_eq = BehaviorTree()
+    _ = bt_eq.begin_service(42, Float32(0.0))
+    _ = bt_eq.begin_sequence()
+    _ = bt_eq.add_action(10)  # RunEQS
+    _ = bt_eq.add_action(11)  # FindCover
+    bt_eq.end_composite()
+    bt_eq.end_composite()
+
+    var lib = BtTaskLibrary()
+    lib.register_service(42, _test_r2_bt_service_cb)
+    var bb_ai = Blackboard()
+    var k_eqs = bb_ai.def_key("eqs_pos")
+    var k_cov = bb_ai.def_key("cover_pos")
+    var k_thr = bb_ai.def_key("threat")
+    bb_ai.set_vec3(k_thr, Vec3(2.0, 1.0, 5.0))
+    var q_bt = EnvQuery.ring(Vec3(2.0, 0.0, 1.0), Float32(0.5), Float32(2.0), rings=2, points_per_ring=8)
+    _ = q_bt.add_distance_test(Vec3(7.0, 0.0, 1.0), Float32(1.0), prefer_far=False)
+    _ = lib.add_run_eqs(10, k_eqs, q_bt^)
+    _ = lib.add_find_cover(11, k_cov, k_thr, search_radius=Float32(6.0))
+    var st_ai = BtExecutionState()
+    lib.prime(st_ai)
+    var ctx_ai = BtAgentContext(Vec3(2.0, 0.0, 1.0))
+    for _ in range(4):
+        _ = lib.tick_with_physics(bt_eq, bb_ai, st_ai, ctx_ai, nav_ai, wai, Float32(0.1))
+    assert_true(bb_ai.get_int(bb_ai.def_key("svc_hits")) >= 1, "BT_NODE_SERVICE callback must be dispatched")
+    assert_equal(bb_ai.get_int(bb_ai.def_key("svc_last_id")), 42)
+    assert_true(lib.eqs_tasks_executed >= 1 and lib.cover_tasks_executed >= 1, "RunEQS and FindCover leaves must execute")
+    assert_true(bb_ai.get_vec3(k_eqs).x > Float32(0.5), "RunEQS must write valid best Vec3 to blackboard")
+
+    # 7. #88 VecPolicyTrainer + LeaguePolicyBridge neural PPO & self-play
+    var venv = VecAgentEnv[BigOWarehouseEnv](BigOWarehouseEnv(), num_envs=4, base_seed=500)
+    var vtrainer = VecPolicyTrainer(venv.obs_dim, venv.action_count, hid_dim=16, seed=77)
+    var w_before = vtrainer.trainer.actor.w2[0]
+    var vmet = vtrainer.train_iteration(venv, horizon=8, ppo_epochs=2, base_seed=500)
+    assert_true(vmet.total_env_steps == 32 and isfinite(vmet.policy_loss) and isfinite(vmet.value_loss))
+    assert_true(vtrainer.trainer.actor.w2[0] != w_before, "VecPolicyTrainer must update actor weights via PPO")
+
+    var duel_env = ZeroSumDuelEnv()
+    var duel_tr = VecPolicyTrainer(6, 4, hid_dim=16, seed=99)
+    var lbridge = LeaguePolicyBridge(2026)
+    var p0_idx = lbridge.snapshot_from_trainer("focal", duel_tr, 1200.0)
+    var opp_tr = VecPolicyTrainer(6, 4, hid_dim=16, seed=101)
+    _ = lbridge.snapshot_from_trainer("frozen_v0", opp_tr, 1200.0)
+    var smet = lbridge.run_neural_self_play(duel_env, duel_tr, p0_idx, rounds=3, max_steps=20, ppo_epochs=2)
+    assert_equal(lbridge.league.matches_played, 3)
+    assert_true(isfinite(smet.policy_loss) and smet.total_env_steps > 0)
+    print("[PASS] Round 2 Cutover: Aero6Dof, Hybrid Island, Free-Base Artics, KCC/Destruction, NavSplice, BT Services/EQS & Neural SelfPlay")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -1001,4 +1217,5 @@ def main() raises:
     test_pillar4_multiagent_vec_env_and_league()
     test_pillar4_navmesh_clamped_orca_and_streaming_cache()
     test_pillar4_budgeted_tactical_ai_and_bt_serialization()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (10/10)")
+    test_round2_cutover_physics_nav_ai_rl()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (11/11)")

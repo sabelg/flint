@@ -671,9 +671,12 @@ struct FacialRigComponent(SerializableComponent):
             var ch = mesh_to_arkit_map[i]
             out_weights[i] = self.weights[ch] if (ch >= 0 and ch < ARKIT_BLENDSHAPE_COUNT) else Float32(0.0)
 
-    def apply_to_skeleton(self, mut skel: SkeletonInstance, model: NativeModel):
-        """Syncs ARKit-52 morphs into `skel.pose.morphs[target_morph_node]` AND drives hybrid
-        jaw / left-eye / right-eye bone rotations when configured."""
+    def apply_to_skeleton(
+        self, mut skel: SkeletonInstance, model: NativeModel, additive: Bool = True
+    ):
+        """Syncs ARKit-52 morphs into `skel.pose.morphs[target_morph_node]` (blending additively
+        by default so post-IK corrective morphs are preserved) AND drives hybrid jaw / left-eye /
+        right-eye bone rotations when configured."""
         skel.ensure_topology(model)
         var wrote_bones = False
         if self.jaw_bone_node >= 0 and self.jaw_bone_node < skel.pose.count():
@@ -704,14 +707,25 @@ struct FacialRigComponent(SerializableComponent):
 
         var m_node = self.target_morph_node
         if m_node >= 0 and m_node < skel.node_count:
+            var existing_opt = skel.pose.morphs.get(m_node)
+            var existing_len = len(existing_opt.value()) if existing_opt else 0
             var n_morphs = len(model.morph_names)
             if m_node < len(model.nodes):
                 n_morphs = max(n_morphs, len(model.nodes[m_node].base_morph_weights))
+            n_morphs = max(n_morphs, existing_len)
             if n_morphs == 0:
                 n_morphs = ARKIT_BLENDSHAPE_COUNT
-            var out_w = List[Float32](length=n_morphs, fill=Float32(0.0))
-            self.write_morph_weights(out_w, self.mesh_to_arkit_map)
-            skel.pose.morphs[m_node] = out_w^
+            var fac_w = List[Float32](length=n_morphs, fill=Float32(0.0))
+            self.write_morph_weights(fac_w, self.mesh_to_arkit_map)
+            if additive and existing_opt:
+                var merged = existing_opt.value().copy()
+                if len(merged) < n_morphs:
+                    merged.resize(n_morphs, Float32(0.0))
+                for k in range(n_morphs):
+                    merged[k] = _f_clamp01(merged[k] + fac_w[k])
+                skel.pose.morphs[m_node] = merged^
+            else:
+                skel.pose.morphs[m_node] = fac_w^
 
     def apply_to_model(self, mut model: NativeModel):
         """Writes ARKit-52 weights directly into `model.nodes[target_morph_node].morph_weights`."""

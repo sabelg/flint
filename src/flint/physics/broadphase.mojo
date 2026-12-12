@@ -681,7 +681,8 @@ def find_pairs_into_bvh8(
 struct SplitBroadphaseBvh8(Copyable, Movable):
     """Two-layer 8-wide SAH BVH broadphase splitting static geometry (`static_nodes8`,
     rebuilt lazily only on static insert/remove) from dynamic bodies (`dynamic_nodes8`,
-    O(N)-refitted when dynamic count is unchanged), with incremental insert/remove."""
+    O(N)-refitted when dynamic count is unchanged), with per-slot `CollisionFilter`
+    masking and `JobPool`-parallel awake queries."""
     var static_nodes8: List[BroadphaseNode8]
     var dynamic_nodes8: List[BroadphaseNode8]
     var is_static: List[Bool]
@@ -689,6 +690,7 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
     var awake: List[Bool]
     var lo: List[Vec3]
     var hi: List[Vec3]
+    var filters: List[CollisionFilter]
     var static_dirty: Bool
     var dynamic_dirty: Bool
     var static_rebuilds: Int
@@ -705,6 +707,7 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
         self.awake = List[Bool]()
         self.lo = List[Vec3]()
         self.hi = List[Vec3]()
+        self.filters = List[CollisionFilter]()
         self.static_dirty = True
         self.dynamic_dirty = True
         self.static_rebuilds = 0
@@ -720,8 +723,11 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
             self.awake.append(False)
             self.lo.append(Vec3())
             self.hi.append(Vec3())
+            self.filters.append(CollisionFilter())
 
-    def insert_static(mut self, slot: Int, blo: Vec3, bhi: Vec3):
+    def insert_static(
+        mut self, slot: Int, blo: Vec3, bhi: Vec3, filt: CollisionFilter = CollisionFilter()
+    ):
         self._ensure_slot(slot)
         if not self.live[slot]:
             self.static_count += 1
@@ -734,6 +740,7 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
         self.awake[slot] = False
         self.lo[slot] = blo
         self.hi[slot] = bhi
+        self.filters[slot] = filt
         self.static_dirty = True
 
     def remove_static(mut self, slot: Int):
@@ -742,7 +749,14 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
             self.static_count -= 1
             self.static_dirty = True
 
-    def insert_dynamic(mut self, slot: Int, blo: Vec3, bhi: Vec3, is_awake: Bool = True):
+    def insert_dynamic(
+        mut self,
+        slot: Int,
+        blo: Vec3,
+        bhi: Vec3,
+        is_awake: Bool = True,
+        filt: CollisionFilter = CollisionFilter(),
+    ):
         self._ensure_slot(slot)
         var topology_changed = False
         if not self.live[slot]:
@@ -758,16 +772,25 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
         self.awake[slot] = is_awake
         self.lo[slot] = blo
         self.hi[slot] = bhi
+        self.filters[slot] = filt
         if topology_changed:
             self.dynamic_dirty = True
 
-    def update_dynamic(mut self, slot: Int, blo: Vec3, bhi: Vec3, is_awake: Bool = True):
+    def update_dynamic(
+        mut self,
+        slot: Int,
+        blo: Vec3,
+        bhi: Vec3,
+        is_awake: Bool = True,
+        filt: CollisionFilter = CollisionFilter(),
+    ):
         if slot >= 0 and slot < len(self.live) and self.live[slot] and not self.is_static[slot]:
             self.lo[slot] = blo
             self.hi[slot] = bhi
             self.awake[slot] = is_awake
+            self.filters[slot] = filt
         else:
-            self.insert_dynamic(slot, blo, bhi, is_awake)
+            self.insert_dynamic(slot, blo, bhi, is_awake, filt)
 
     def remove_dynamic(mut self, slot: Int):
         if slot >= 0 and slot < len(self.live) and self.live[slot] and not self.is_static[slot]:
@@ -792,17 +815,21 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
                     else:
                         self.remove_dynamic(r)
                 continue
+            var filt = input.filters[r]
             if want_static:
                 var changed = (
                     not self.live[r]
                     or not self.is_static[r]
                     or (self.lo[r] - input.lo[r]).length_squared() > Float32(1.0e-10)
                     or (self.hi[r] - input.hi[r]).length_squared() > Float32(1.0e-10)
+                    or self.filters[r].category != filt.category
+                    or self.filters[r].mask != filt.mask
+                    or self.filters[r].group != filt.group
                 )
                 if changed:
-                    self.insert_static(r, input.lo[r], input.hi[r])
+                    self.insert_static(r, input.lo[r], input.hi[r], filt)
             else:
-                self.update_dynamic(r, input.lo[r], input.hi[r], input.awake[r])
+                self.update_dynamic(r, input.lo[r], input.hi[r], input.awake[r], filt)
         for r in range(rows, len(self.live)):
             if self.live[r]:
                 if self.is_static[r]:
@@ -817,7 +844,6 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
         var rows = len(self.live)
         var layer_rows = List[Int]()
         var bp_in = BroadphaseInput()
-        var default_filter = CollisionFilter()
         var cx = List[Float32](length=rows, fill=0.0)
         var cy = List[Float32](length=rows, fill=0.0)
         var cz = List[Float32](length=rows, fill=0.0)
@@ -829,7 +855,7 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
                 and self.is_static[r] == want_static
                 and blo.x <= bhi.x and blo.y <= bhi.y and blo.z <= bhi.z
             )
-            bp_in.add(blo, bhi, active_in_layer, self.awake[r], default_filter)
+            bp_in.add(blo, bhi, active_in_layer, self.awake[r], self.filters[r])
             if active_in_layer:
                 layer_rows.append(r)
                 cx[r] = (blo.x + bhi.x) * Float32(0.5)
@@ -844,10 +870,11 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
         _ = _collapse_bp_bvh8(bin_nodes, bin_root, out_nodes)
         return out_nodes^
 
-    def query_pairs(mut self) -> PairResult:
+    def query_pairs(mut self, jobs: Int = 0) -> PairResult:
         """Updates dynamic BVH8 (refitting O(N) when topology is unchanged) and lazily rebuilds
         static BVH8 only when `static_dirty`, then returns sorted, deduplicated `(a, b)` pairs
-        covering dynamic-vs-dynamic AND dynamic-vs-static overlaps (zero static-vs-static work)."""
+        covering dynamic-vs-dynamic AND dynamic-vs-static overlaps (zero static-vs-static work),
+        respecting per-body `CollisionFilter` and accelerating awake queries via `JobPool`."""
         var result = PairResult()
         var rows = len(self.live)
         if rows < 2:
@@ -859,7 +886,6 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
             self.static_rebuilds += 1
 
         var dyn_in = BroadphaseInput()
-        var default_filter = CollisionFilter()
         var awake_dyn = List[Int]()
         var dyn_live = 0
         for r in range(rows):
@@ -870,13 +896,14 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
                 and not self.is_static[r]
                 and blo.x <= bhi.x and blo.y <= bhi.y and blo.z <= bhi.z
             )
-            dyn_in.add(blo, bhi, is_dyn, self.awake[r], default_filter)
+            dyn_in.add(blo, bhi, is_dyn, self.awake[r], self.filters[r])
             if is_dyn:
                 dyn_live += 1
                 if self.awake[r]:
                     awake_dyn.append(r)
 
-        if len(awake_dyn) == 0:
+        var awake_count = len(awake_dyn)
+        if awake_count == 0:
             return result^
 
         var did_refit = False
@@ -889,16 +916,59 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
             self.dynamic_dirty = False
             self.dynamic_rebuilds += 1
 
-        # Build unified input for query bounds check
+        # Build unified filter-aware input for query bounds & CollisionFilter checks
         var all_in = BroadphaseInput()
         for r in range(rows):
-            all_in.add(self.lo[r], self.hi[r], self.live[r], self.awake[r], default_filter)
+            all_in.add(self.lo[r], self.hi[r], self.live[r], self.awake[r], self.filters[r])
 
-        if len(self.dynamic_nodes8) > 0:
-            _query_awake_chunk(all_in, self.dynamic_nodes8, awake_dyn, 0, len(awake_dyn), rows, result.pairs)
-        if len(self.static_nodes8) > 0:
-            _query_awake_chunk(all_in, self.static_nodes8, awake_dyn, 0, len(awake_dyn), rows, result.pairs)
+        var job_count = (awake_count + ROWS_PER_JOB - 1) // ROWS_PER_JOB
+        if jobs != 0 and job_count > 1:
+            ref pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=jobs)[unsafe_offset=0]
+            if len(self.dynamic_nodes8) > 0:
+                var out_dyn = List[List[Int]](capacity=job_count)
+                for _ in range(job_count):
+                    out_dyn.append(List[Int]())
+                var sh_dyn = _BpQueryShared(
+                    Int(Pointer(to=all_in)),
+                    Int(Pointer(to=self.dynamic_nodes8)),
+                    Int(Pointer(to=awake_dyn)),
+                    Int(Pointer(to=out_dyn)),
+                    rows,
+                    awake_count,
+                )
+                run_parallel_ctx(pool, job_count, sh_dyn, _run_bp_query_job)
+                _ = sh_dyn.rows
+                for j in range(job_count):
+                    ref sub = out_dyn[j]
+                    for k in range(len(sub)):
+                        result.pairs.append(sub[k])
+            if len(self.static_nodes8) > 0:
+                var out_sta = List[List[Int]](capacity=job_count)
+                for _ in range(job_count):
+                    out_sta.append(List[Int]())
+                var sh_sta = _BpQueryShared(
+                    Int(Pointer(to=all_in)),
+                    Int(Pointer(to=self.static_nodes8)),
+                    Int(Pointer(to=awake_dyn)),
+                    Int(Pointer(to=out_sta)),
+                    rows,
+                    awake_count,
+                )
+                run_parallel_ctx(pool, job_count, sh_sta, _run_bp_query_job)
+                _ = sh_sta.rows
+                for j in range(job_count):
+                    ref sub = out_sta[j]
+                    for k in range(len(sub)):
+                        result.pairs.append(sub[k])
+            _ = len(awake_dyn)
+            _ = all_in.rows()
+            result.jobs = job_count
+        else:
+            if len(self.dynamic_nodes8) > 0:
+                _query_awake_chunk(all_in, self.dynamic_nodes8, awake_dyn, 0, awake_count, rows, result.pairs)
+            if len(self.static_nodes8) > 0:
+                _query_awake_chunk(all_in, self.static_nodes8, awake_dyn, 0, awake_count, rows, result.pairs)
+            result.jobs = 1
         _sort_and_dedup_pairs(result.pairs)
         result.cells = len(self.static_nodes8) + len(self.dynamic_nodes8)
-        result.jobs = 1
         return result^

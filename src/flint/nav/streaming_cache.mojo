@@ -610,6 +610,8 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
     var max_breach_rebuild_frames: Int
     var last_rebuilt_this_frame: Int
     var tile_poly_ids: List[List[Int]]
+    var _evicted_poly_ids: List[Int]
+    var _auto_link_ids: List[Int]
     var incremental_patch_count: Int
     var last_stitch_pair_checks: Int
 
@@ -630,6 +632,8 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
         self.max_breach_rebuild_frames = 0
         self.last_rebuilt_this_frame = 0
         self.tile_poly_ids = List[List[Int]]()
+        self._evicted_poly_ids = List[Int]()
+        self._auto_link_ids = List[Int]()
         self.incremental_patch_count = 0
         self.last_stitch_pair_checks = 0
 
@@ -671,6 +675,10 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
                     oldest_frame = self.tiles[i].last_used_frame
                     evict_idx = i
             if evict_idx >= 0:
+                if evict_idx < len(self.tile_poly_ids):
+                    for pi in range(len(self.tile_poly_ids[evict_idx])):
+                        self._evicted_poly_ids.append(self.tile_poly_ids[evict_idx][pi])
+                    self.tile_poly_ids[evict_idx].clear()
                 self.tiles[evict_idx] = StreamingNavTile(tx, tz, self.cfg.tile_world_size)
                 self.tiles[evict_idx].priority = priority
                 self.tiles[evict_idx].last_used_frame = self.frame_index
@@ -1074,6 +1082,23 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
 
         if can_incremental:
             var free_slots = List[Int]()
+            # 0. Unlink any LRU-evicted polygon IDs from ALL nav polygons and recycle their slots
+            if len(self._evicted_poly_ids) > 0:
+                for ei in range(len(self._evicted_poly_ids)):
+                    var dead_id = self._evicted_poly_ids[ei]
+                    if dead_id >= 0 and dead_id < len(nav.polys):
+                        # Remove back-references from neighbors of the evicted polygon
+                        var old_nbs = nav.polys[dead_id].neighbors.copy()
+                        for ni in range(len(old_nbs)):
+                            var nb_pid = old_nbs[ni]
+                            if nb_pid >= 0 and nb_pid < len(nav.polys):
+                                Self._unlink_neighbor(nav.polys[nb_pid], dead_id)
+                        nav.polys[dead_id] = NavPoly()
+                        if dead_id < len(nav.poly_owner_tile):
+                            nav.poly_owner_tile[dead_id] = -1
+                        free_slots.append(dead_id)
+                self._evicted_poly_ids.clear()
+
             # 1. Unlink stale polygons of dirty tiles from their <= 4 neighbor tiles and recycle slots
             for di in range(len(dirty_slots)):
                 var slot = dirty_slots[di]
@@ -1084,7 +1109,12 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
                 for oi in range(len(old_ids)):
                     var dead_id = old_ids[oi]
                     if dead_id >= 0 and dead_id < len(nav.polys):
-                        # Remove back-references from cardinal neighbor tiles
+                        # Remove back-references from all recorded neighbors + cardinal neighbor tiles
+                        var old_nbs = nav.polys[dead_id].neighbors.copy()
+                        for ni in range(len(old_nbs)):
+                            var nb_pid = old_nbs[ni]
+                            if nb_pid >= 0 and nb_pid < len(nav.polys):
+                                Self._unlink_neighbor(nav.polys[nb_pid], dead_id)
                         for ni in range(len(nbs)):
                             ref nb_ids = self.tile_poly_ids[nbs[ni]]
                             for npi in range(len(nb_ids)):
@@ -1138,6 +1168,7 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
             self.incremental_patch_count += 1
         else:
             # Initial tile-indexed stitch (O(N) cardinal-neighbor stitching instead of O(N^2))
+            self._evicted_poly_ids.clear()
             nav.polys.clear()
             nav.poly_owner_tile.clear()
             self.tile_poly_ids.clear()
@@ -1169,21 +1200,63 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
                             pair_checks += 1
                             Self._try_link_poly_pair(nav, ids[a], nb_ids[b], max_dy, edge_tol)
 
-        # Keep nav.tiles spatial buckets synchronized for O(tile) queries
-        nav.tiles.clear()
-        for ti in range(n_tiles):
-            var nt = NavTile(self.tiles[ti].tx, self.tiles[ti].tz, 0, 0, 0, 0)
-            nt.poly_ids = self.tile_poly_ids[ti].copy()
-            nav.tiles.append(nt^)
-        nav.tiles_x = 0
-        nav.tiles_z = 0
+        # Keep nav.tiles dense 2D spatial grid synchronized so `find_nearest_poly` stays O(1)
+        # (NEVER zero `nav.tiles_x`/`nav.tiles_z` when tiles are present!).
+        if n_tiles > 0:
+            var min_tx = self.tiles[0].tx
+            var max_tx = self.tiles[0].tx
+            var min_tz = self.tiles[0].tz
+            var max_tz = self.tiles[0].tz
+            for ti in range(1, n_tiles):
+                var txi = self.tiles[ti].tx
+                var tzi = self.tiles[ti].tz
+                if txi < min_tx: min_tx = txi
+                if txi > max_tx: max_tx = txi
+                if tzi < min_tz: min_tz = tzi
+                if tzi > max_tz: max_tz = tzi
+            var gx = max(1, max_tx - min_tx + 1)
+            var gz = max(1, max_tz - min_tz + 1)
+            var ts = max(Float32(1.0), self.cfg.tile_world_size)
+            var cs_cfg = max(Float32(0.05), nav.cfg.cell_size)
+            var t_cells = max(1, Int(Float32(ts / cs_cfg) + Float32(0.5)))
+            nav.tile_size = t_cells
+            nav.chf.cell_size = ts / Float32(t_cells)
+            nav.chf.origin = Vec3(Float32(min_tx) * ts, nav.chf.origin.y, Float32(min_tz) * ts)
+            nav.tiles_x = gx
+            nav.tiles_z = gz
+            nav.tiles.clear()
+            nav.tiles.reserve(gx * gz)
+            for tz in range(min_tz, max_tz + 1):
+                for tx in range(min_tx, max_tx + 1):
+                    nav.tiles.append(NavTile(tx, tz, 0, 0, 0, 0))
+            for ti in range(n_tiles):
+                var ox = self.tiles[ti].tx - min_tx
+                var oz = self.tiles[ti].tz - min_tz
+                var g_idx = oz * gx + ox
+                if g_idx >= 0 and g_idx < len(nav.tiles):
+                    nav.tiles[g_idx].poly_ids = self.tile_poly_ids[ti].copy()
 
-        # Refresh auto-generated OffMeshLinks
+        # Refresh auto-generated OffMeshLinks while PRESERVING all user-authored `nav.off_mesh_links`!
+        var preserved_links = List[OffMeshLink]()
+        for oi in range(len(nav.off_mesh_links)):
+            var lid = nav.off_mesh_links[oi].id
+            var is_auto = False
+            for ai in range(len(self._auto_link_ids)):
+                if self._auto_link_ids[ai] == lid:
+                    is_auto = True
+                    break
+            if not is_auto:
+                preserved_links.append(nav.off_mesh_links[oi].copy())
         nav.off_mesh_links.clear()
+        for pi in range(len(preserved_links)):
+            _ = nav.add_off_mesh_link(preserved_links[pi].copy())
+        self._auto_link_ids.clear()
         for ti in range(n_tiles):
             ref links = self.tiles[ti].auto_links
             for li in range(len(links)):
-                _ = nav.add_off_mesh_link(links[li].copy())
+                var lk = links[li].copy()
+                self._auto_link_ids.append(lk.id)
+                _ = nav.add_off_mesh_link(lk^)
 
         nav.area_flags[Int(NAV_AREA_BREACH)] = NAV_FLAG_WALK
         nav.area_flags[Int(NAV_AREA_BRIDGE)] = NAV_FLAG_WALK

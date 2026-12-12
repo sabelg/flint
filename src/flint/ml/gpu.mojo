@@ -1797,3 +1797,23 @@ struct GpuMatmul(Movable):
         else:
             self._launch_mm(pa, _dptr(self.buffers[w_idx]), pc, pc, False, m, k, n)
         self.products += 1
+
+    def matmul_compact(
+        mut self,
+        dtype: Int,
+        pa_host: Int,
+        w_idx: Int,
+        pc_host: Int,
+        m: Int,
+        k: Int,
+        n: Int,
+        trans_b: Bool = False,
+    ) raises:
+        """Host-backed convenience wrapper for compact F16/BF16/INT8 weight GEMM."""
+        var sa = self.alloc(m * k)
+        var sc = self.alloc(m * n)
+        self.upload(sa, pa_host, m * k)
+        self.matmul_compact_dev(dtype, _dptr(self.pool[sa]), w_idx, _dptr(self.pool[sc]), m, k, n, trans_b)
+        self.download(sc, pc_host, m * n)
+        self.release(sc)
+        self.release(sa)

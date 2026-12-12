@@ -214,6 +214,16 @@ struct ExternalGpuDriver(Movable):
                 drv.fn_wait_ext_sem = dl_sym(lib, "hipWaitExternalSemaphoresAsync")
                 drv.fn_signal_ext_sem = dl_sym(lib, "hipSignalExternalSemaphoresAsync")
                 drv.fn_destroy_ext_sem = dl_sym(lib, "hipDestroyExternalSemaphore")
+                var hip_htod = dl_sym(lib, "hipMemcpyHtoD")
+                if hip_htod == 0:
+                    hip_htod = dl_sym(lib, "hipMemcpyHtoDAsync")
+                drv.fn_memcpy_htod = hip_htod
+                var hip_dtoh = dl_sym(lib, "hipMemcpyDtoH")
+                if hip_dtoh == 0:
+                    hip_dtoh = dl_sym(lib, "hipMemcpyDtoHAsync")
+                drv.fn_memcpy_dtoh = hip_dtoh
+                drv.fn_ctx_get_device = dl_sym(lib, "hipGetDevice")
+                drv.fn_device_get_uuid = dl_sym(lib, "hipDeviceGetUuid")
                 drv.fn_ctx_sync = dl_sym(lib, "hipDeviceSynchronize")
                 drv.fn_stream_sync = dl_sym(lib, "hipStreamSynchronize")
                 return drv^
@@ -239,9 +249,12 @@ struct ExternalGpuDriver(Movable):
         )
 
     def query_cuda_device_uuid(self) -> List[UInt8]:
-        """Return the 16-byte CUDA UUID of the active context's GPU, or empty if unavailable."""
+        """Return the 16-byte CUDA or HIP UUID of the active context's GPU, or empty if unavailable."""
         var out = List[UInt8]()
-        if self.backend_mode != INTEROP_MODE_ZERO_COPY_CUDA:
+        if (
+            self.backend_mode != INTEROP_MODE_ZERO_COPY_CUDA
+            and self.backend_mode != INTEROP_MODE_ZERO_COPY_HIP
+        ):
             return out^
         if self.fn_ctx_get_device == 0 or self.fn_device_get_uuid == 0:
             return out^

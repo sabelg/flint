@@ -13,7 +13,13 @@ Wires Flint's existing tactical AI stack (`flint.ai.behavior_tree`, `flint.ai.ta
 from std.collections import List
 from std.math import abs, isfinite, max
 
-from flint.ai.behavior_tree import BehaviorTree, Blackboard, BtExecutionState
+from flint.ai.behavior_tree import (
+    BehaviorTree,
+    Blackboard,
+    BtExecutionState,
+    BtServiceCallback,
+    BtServiceRegistry,
+)
 from flint.ai.eqs import (
     CoverMap,
     CoverPoint,
@@ -58,6 +64,8 @@ struct TacticalAiResource(Resource, Movable):
     var cover_queries_run: Int
     var agent_ticks: Int
     var services_drained: Int
+    var services_dispatched: Int
+    var services: BtServiceRegistry
     var cover_map: CoverMap
     var eqs_manager: EnvQueryManager
 
@@ -66,8 +74,14 @@ struct TacticalAiResource(Resource, Movable):
         self.cover_queries_run = 0
         self.agent_ticks = 0
         self.services_drained = 0
+        self.services_dispatched = 0
+        self.services = BtServiceRegistry()
         self.cover_map = CoverMap()
         self.eqs_manager = EnvQueryManager(eqs_ops_per_frame)
+
+    def register_service(mut self, service_id: Int, callback: BtServiceCallback):
+        """Registers a world-wide `BT_NODE_SERVICE` callback dispatched for all tactical agents."""
+        self.services.register(service_id, callback)
 
     def bake_cover_map(
         mut self,
@@ -205,7 +219,20 @@ def _sys_tactical_ai_update(
         if lt_opt:
             ag.ctx.position = lt_opt.value()[unsafe_offset=0].translation
         var prev_yaw = ag.ctx.yaw_deg
-        if nav_opt:
+        var prev_svc_disp = ag.tasks.services.dispatch_count
+        var prev_eqs_tasks = ag.tasks.eqs_tasks_executed
+        var prev_cov_tasks = ag.tasks.cover_tasks_executed
+        if nav_opt and phys_opt:
+            ag.last_status = ag.tasks.tick_with_physics(
+                ag.tree,
+                ag.blackboard,
+                ag.state,
+                ag.ctx,
+                nav_opt.value()[unsafe_offset=0].navmesh,
+                phys_opt.value()[unsafe_offset=0],
+                dt,
+            )
+        elif nav_opt:
             ag.last_status = ag.tasks.tick(
                 ag.tree, ag.blackboard, ag.state, ag.ctx, nav_opt.value()[unsafe_offset=0].navmesh, dt
             )
@@ -213,10 +240,16 @@ def _sys_tactical_ai_update(
             ag.last_status = ag.tasks.tick(
                 ag.tree, ag.blackboard, ag.state, ag.ctx, empty_nav, dt
             )
-        # Drain pending BT_NODE_SERVICE callbacks
+        var local_dispatched = ag.tasks.services.dispatch_count - prev_svc_disp
+        # Dispatch remaining pending BT_NODE_SERVICE callbacks via TacticalAiResource.services
         var svcs = ag.state.take_services()
-        if tac_opt and len(svcs) > 0:
-            tac_opt.value()[unsafe_offset=0].services_drained += len(svcs)
+        if tac_opt:
+            ref tac = tac_opt.value()[unsafe_offset=0]
+            tac.eqs_queries_run += ag.tasks.eqs_tasks_executed - prev_eqs_tasks
+            tac.cover_queries_run += ag.tasks.cover_tasks_executed - prev_cov_tasks
+            var global_dispatched = tac.services.dispatch_ids(svcs, ag.blackboard, dt)
+            tac.services_dispatched += local_dispatched + global_dispatched
+            tac.services_drained += local_dispatched + len(svcs)
         if lt_opt and not world.has[Parent](e):
             ref lt = lt_opt.value()[unsafe_offset=0]
             if ag.ctx.auto_integrate:

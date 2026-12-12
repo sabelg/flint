@@ -22,9 +22,25 @@ from flint.core.jobs import JobPool
 from flint.ml.gpu import GpuMatmul
 from flint.ml.onnx import OnnxModel
 from flint.ml.protobuf import PbReader
-from flint.ml.tensor import Tensor, DT_F32, DT_I64, broadcast_offsets, f32_from_bits
+from flint.ml.tensor import (
+    Tensor,
+    DT_F32,
+    DT_F16,
+    DT_BF16,
+    DT_I8,
+    DT_I64,
+    broadcast_offsets,
+    f32_from_bits,
+)
+from flint.ml.vk_interop import ExternalGpuDriver
 from flint.ml.ops import (
+    unary,
     binary,
+    clip,
+    cast,
+    transpose,
+    matmul,
+    conv1d,
     where,
     concat,
     topk,
@@ -37,6 +53,7 @@ from flint.ml.ops import (
     gemm,
     softmax,
     layer_norm,
+    U_RELU,
     B_ADD,
     B_EQ,
     B_MUL,
@@ -1184,6 +1201,99 @@ def test_t5_onnx_split_num_outputs_uneven() raises:
     print("  t5 onnx Split(num_outputs=4) on [5] -> [2, 1, 1, 1]: ok")
 
 
+def test_round2_compact_ops_gpu_and_interop() raises:
+    # 1. #82 Memory safety on compact DT_F16 / DT_BF16 / DT_I8 tensors across ops.mojo
+    var jp = JobPool()
+    var f16_a = Tensor.from_f32_as_f16([2, 3], [Float32(-1.0), 2.0, -3.0, 4.0, -5.0, 6.0])
+    var f16_b = Tensor.from_f32_as_f16([2, 3], [Float32(1.0), 1.0, 1.0, 1.0, 1.0, 1.0])
+    var bf16_a = Tensor.from_f32_as_bf16([2, 3], [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0])
+    var i8_w = Tensor.quantize_int8(Tensor.floats([3, 2], [Float32(1.0), 0.0, 0.0, 1.0, 1.0, 1.0]))
+
+    var r_relu = unary(U_RELU, f16_a)
+    assert_equal(r_relu.fget(0), Float32(0.0))
+    assert_true(abs(r_relu.fget(1) - Float32(2.0)) < Float32(1.0e-2))
+
+    var r_add = binary(B_ADD, f16_a, f16_b)
+    assert_true(abs(r_add.fget(1) - Float32(3.0)) < Float32(1.0e-2))
+
+    var r_clip = clip(f16_a, Float64(-2.0), Float64(3.0))
+    assert_true(abs(r_clip.fget(2) - Float32(-2.0)) < Float32(1.0e-2))
+    assert_true(abs(r_clip.fget(5) - Float32(3.0)) < Float32(1.0e-2))
+
+    var r_cast_f32 = cast(f16_a, DT_F32)
+    assert_equal(r_cast_f32.dtype, DT_F32)
+    assert_true(abs(r_cast_f32.fget(3) - Float32(4.0)) < Float32(1.0e-2))
+    var r_cast_f16 = cast(r_cast_f32, DT_F16)
+    assert_equal(r_cast_f16.dtype, DT_F16)
+
+    var tr_f16 = transpose(f16_a, [1, 0])
+    assert_equal(tr_f16.dtype, DT_F16)
+    assert_equal(tr_f16.shape[0], 3)
+    assert_equal(tr_f16.shape[1], 2)
+    assert_true(abs(tr_f16.fget(1) - Float32(4.0)) < Float32(1.0e-2))
+
+    var tr_bf16 = transpose(bf16_a, [1, 0])
+    assert_equal(tr_bf16.dtype, DT_BF16)
+    assert_true(abs(tr_bf16.fget(1) - Float32(4.0)) < Float32(0.1))
+
+    var tr_i8 = transpose(i8_w, [1, 0])
+    assert_equal(tr_i8.dtype, DT_I8)
+    assert_equal(tr_i8.shape[0], 2)
+    assert_equal(tr_i8.shape[1], 3)
+
+    var ln_scale = Tensor.from_f32_as_f16([3], [Float32(1.0), 1.0, 1.0])
+    var ln_bias = Tensor.from_f32_as_f16([3], [Float32(0.0), 0.0, 0.0])
+    var ln_out = layer_norm(bf16_a, ln_scale, ln_bias, True, Float32(1.0e-5))
+    assert_true(isfinite(ln_out.fget(0)) and abs(ln_out.fget(1)) < Float32(1.0e-2))
+
+    var mm_f16 = matmul(jp, f16_a, tr_f16)
+    assert_equal(mm_f16.shape[0], 2)
+    assert_equal(mm_f16.shape[1], 2)
+    assert_true(abs(mm_f16.fget(0) - Float32(14.0)) < Float32(0.1))
+
+    var mm_i8 = matmul(jp, Tensor.floats([2, 3], [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0]), i8_w)
+    assert_true(abs(mm_i8.fget(0) - Float32(4.0)) < Float32(0.1))
+    assert_true(abs(mm_i8.fget(1) - Float32(5.0)) < Float32(0.1))
+
+    var c_x = Tensor.from_f32_as_f16([1, 2, 3], [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0])
+    var c_w = Tensor.from_f32_as_f16([1, 2, 2], [Float32(1.0), 0.0, 0.0, 1.0])
+    var c_b = Tensor.from_f32_as_f16([1], [Float32(0.5)])
+    var c_out = conv1d(jp, c_x, c_w, c_b, True, 0, 0, 1, 1, 1)
+    assert_true(abs(c_out.fget(0) - Float32(6.5)) < Float32(0.1))
+
+    # 2. #82 Compact F16 static weight MatMul through OnnxModel (CPU + GPU _gpu_product)
+    var pid = Int(external_call["getpid", Int32]())
+    var vi_in = List[UInt8](); _pb_str(vi_in, 1, "x")
+    var vi_out = List[UInt8](); _pb_str(vi_out, 1, "y")
+    var w_f16 = Tensor.from_f32_as_f16([3, 2], [Float32(1.0), 0.0, 0.0, 1.0, 1.0, 1.0])
+    var t_w16 = List[UInt8]()
+    _pb_varint(t_w16, (1 << 3) | 0); _pb_varint(t_w16, 3)
+    _pb_varint(t_w16, (1 << 3) | 0); _pb_varint(t_w16, 2)
+    _pb_varint(t_w16, (2 << 3) | 0); _pb_varint(t_w16, DT_F16)
+    _pb_str(t_w16, 8, "w16")
+    _pb_bytes(t_w16, 9, w_f16.raw)
+    var n_mm16 = List[UInt8]()
+    _pb_str(n_mm16, 1, "x"); _pb_str(n_mm16, 1, "w16"); _pb_str(n_mm16, 2, "y"); _pb_str(n_mm16, 4, "MatMul")
+    var g_mm16 = List[UInt8]()
+    _pb_bytes(g_mm16, 1, n_mm16)
+    _pb_bytes(g_mm16, 5, t_w16)
+    _pb_bytes(g_mm16, 11, vi_in); _pb_bytes(g_mm16, 12, vi_out)
+    var m16 = _load_temp_onnx("/tmp/flint_r2_mm16_" + String(pid) + ".onnx", g_mm16)
+    _ = m16.use_gpu()
+    m16.set_input("x", Tensor.floats([2, 3], [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0]))
+    m16.run()
+    var y16 = m16.output("y")
+    assert_true(abs(y16.fget(0) - Float32(4.0)) < Float32(0.05))
+    assert_true(abs(y16.fget(1) - Float32(5.0)) < Float32(0.05))
+    assert_true(abs(y16.fget(2) - Float32(10.0)) < Float32(0.05))
+    assert_true(abs(y16.fget(3) - Float32(11.0)) < Float32(0.05))
+
+    # 3. #83 ExternalGpuDriver.probe() smoke check (CUDA/HIP symbol binding)
+    var drv = ExternalGpuDriver.probe()
+    _ = drv.query_cuda_device_uuid()
+    print("  round2 compact ops memory safety + F16 GPU MatMul + vk_interop probe: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -1196,4 +1306,5 @@ def main() raises:
     test_t5_onnx_and_ops_negative()
     test_t5_gpu_product_and_overflow_guards()
     test_t5_onnx_split_num_outputs_uneven()
+    test_round2_compact_ops_gpu_and_interop()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

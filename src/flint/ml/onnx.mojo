@@ -1225,7 +1225,11 @@ struct OnnxModel(Movable):
             return Tensor()
         var xi = node.inputs[0]
         var wid = node.inputs[1]
-        if not self.static_value[wid] or self.values[wid].dtype != DT_F32 or not self.values[wid].has_valid_storage():
+        if not self.static_value[wid] or not self.values[wid].has_valid_storage():
+            return Tensor()
+        var w_dt = self.values[wid].dtype
+        var w_compact = (w_dt == DT_F16 or w_dt == DT_BF16 or w_dt == DT_I8)
+        if w_dt != DT_F32 and not w_compact:
             return Tensor()
         ref x = self.values[xi]
         ref w = self.values[wid]
@@ -1250,6 +1254,22 @@ struct OnnxModel(Movable):
             s[len(s) - 1] = n
             if numel_of(s) < 0:
                 return Tensor()
+            if w_compact:
+                var widx: Int
+                if w_dt == DT_F16:
+                    widx = self.gpu.value().weight_f16(wid * 4, w.raw_ptr(), kk, n)
+                elif w_dt == DT_BF16:
+                    widx = self.gpu.value().weight_bf16(wid * 4, w.raw_ptr(), kk, n)
+                else:
+                    widx = self.gpu.value().weight_i8(wid * 4, w.raw_ptr(), kk, n, w.scale, w.zero_point)
+                if self.resident:
+                    var pa = self._dev(xi)
+                    var outd = self._dev_out(s^)
+                    self.gpu.value().matmul_compact_dev(w_dt, pa, widx, self._pend_ptr(), m, kk, n, False)
+                    return outd^
+                var out = Tensor.zeros(s^)
+                self.gpu.value().matmul_compact(w_dt, x.fptr(), widx, out.fptr(), m, kk, n, False)
+                return out^
             var widx = self.gpu.value().weight(wid * 4, w.fptr(), kk, n, False)
             if self.resident:
                 var pa = self._dev(xi)
@@ -1274,13 +1294,32 @@ struct OnnxModel(Movable):
             if m > 0x7FFFFFFF // max(kk, n) or m > MAX_RANGE_ELEMS // max(1, n):
                 return Tensor()
             var ci = self._in(k, 2)
+            if w_compact:
+                if ci >= 0:
+                    return Tensor()
+                var widx: Int
+                var wkey = wid * 4 + (1 if tb else 0)
+                if w_dt == DT_F16:
+                    widx = self.gpu.value().weight_f16(wkey, w.raw_ptr(), w.shape[0], w.shape[1])
+                elif w_dt == DT_BF16:
+                    widx = self.gpu.value().weight_bf16(wkey, w.raw_ptr(), w.shape[0], w.shape[1])
+                else:
+                    widx = self.gpu.value().weight_i8(wkey, w.raw_ptr(), w.shape[0], w.shape[1], w.scale, w.zero_point)
+                if self.resident:
+                    var pa = self._dev(xi)
+                    var outd = self._dev_out([m, n])
+                    self.gpu.value().matmul_compact_dev(w_dt, pa, widx, self._pend_ptr(), m, kk, n, tb)
+                    return outd^
+                var out = Tensor.zeros([m, n])
+                self.gpu.value().matmul_compact(w_dt, x.fptr(), widx, out.fptr(), m, kk, n, tb)
+                return out^
             var bias = 0
             var bias_key = 0
             if ci >= 0:
                 if ci >= len(self.values) or not self.static_value[ci]:
                     return Tensor()
                 ref c = self.values[ci]
-                if not c.is_float() or not c.has_valid_storage():
+                if c.dtype != DT_F32 or not c.has_valid_storage():
                     return Tensor()
                 var is_row_bias = (c.rank() == 1 and c.shape[0] == n) or (c.rank() == 2 and c.shape[0] == 1 and c.shape[1] == n)
                 if not is_row_bias:
@@ -1296,6 +1335,8 @@ struct OnnxModel(Movable):
             var out = Tensor.zeros([m, n])
             self.gpu.value().matmul(x.fptr(), widx, out.fptr(), bias, bias_key, m, kk, n)
             return out^
+        if w_compact:
+            return Tensor()
         # Conv1d: im2col^T [t, cin*kw] @ W^T [cin*kw, cout]
         if x.rank() != 3 or w.rank() != 3 or node.attr_i("group", 1) != 1:
             return Tensor()

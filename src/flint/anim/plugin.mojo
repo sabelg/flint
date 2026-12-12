@@ -26,6 +26,7 @@ from flint.anim.flanim_ecs import (
     solve_foot_plant_world,
 )
 from flint.anim.graph import AnimGraphDef, Condition
+from flint.anim.jacobian_ik import FullBodyIkResult, FullBodyIkSolver, IkEffectorTarget
 from flint.anim.motion_matching import MotionMatchingComponent
 from flint.anim.neural_motion import NeuralInbetweenComponent
 from flint.anim.pose import Pose, SkeletonInstance, blend_into, sample_pose
@@ -1077,6 +1078,45 @@ struct PostIkDeformationComponent(Component, Copyable, Movable):
         self.enabled = copy.enabled
 
 
+struct FullBodyIkComponent(Component, Copyable, Movable):
+    """Per-entity Full-Body Branched-Tree 6-DOF IK component backed by `FullBodyIkSolver`,
+    evaluated in `STAGE_UPDATE` after `flint.anim.foot_plant` and before post-IK deformation."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.FullBodyIkComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var solver: FullBodyIkSolver
+    var effectors: List[IkEffectorTarget]
+    var max_iters: Int
+    var tol: Float32
+    var enabled: Bool
+    var last_result: FullBodyIkResult
+    var solves_executed: Int
+
+    def __init__(
+        out self,
+        pelvis_node: Int = 0,
+        max_iters: Int = 16,
+        tol: Float32 = Float32(1.0e-3),
+        enabled: Bool = True,
+    ):
+        self.solver = FullBodyIkSolver(pelvis_node)
+        self.effectors = List[IkEffectorTarget]()
+        self.max_iters = max(1, max_iters)
+        self.tol = max(Float32(1.0e-5), tol)
+        self.enabled = enabled
+        self.last_result = FullBodyIkResult(True, 0, Float32(0.0), Float32(0.0), Vec3(), Vec3())
+        self.solves_executed = 0
+
+    def __init__(out self, *, copy: Self):
+        self.solver = copy.solver.copy()
+        self.effectors = copy.effectors.copy()
+        self.max_iters = copy.max_iters
+        self.tol = copy.tol
+        self.enabled = copy.enabled
+        self.last_result = copy.last_result
+        self.solves_executed = copy.solves_executed
+
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
@@ -1092,6 +1132,7 @@ def register_anim_components(mut world: World):
     _register_non_trivial_anim[FacialRigComponent](world)
     _ = world.register_component[SecondaryMotionComponent]()
     _ = world.register_component[PostIkDeformationComponent]()
+    _ = world.register_component[FullBodyIkComponent]()
     _ = world.register_component[MotionMatchingComponent]()
 
 
@@ -1860,6 +1901,41 @@ def _sys_anim_motion_matching(
         )
 
 
+def _sys_anim_full_body_ik(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Evaluates `FullBodyIkComponent` effectors via `FullBodyIkSolver` directly on `SkeletonInstance`."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var cache_opt = resources.get_ptr[AnimAssetCache]()
+    if not cache_opt:
+        return
+    ref cache = cache_opt.value()[unsafe_offset=0]
+    var fbik_mask = world.bit_for[FullBodyIkComponent]().union(world.bit_for[SkeletonComponent]())
+    var ents = world.query_entities(fbik_mask)
+    for i in range(len(ents)):
+        var e = ents[i]
+        var ik_opt = world.get_ptr_mut[FullBodyIkComponent](e)
+        var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
+        if not ik_opt or not sk_opt:
+            continue
+        ref fbik = ik_opt.value()[unsafe_offset=0]
+        if not fbik.enabled or len(fbik.effectors) == 0:
+            continue
+        ref sk = sk_opt.value()[unsafe_offset=0]
+        var m_idx = cache.find_model(sk.model_id)
+        if m_idx < 0:
+            continue
+        fbik.last_result = fbik.solver.solve(
+            sk.skeleton, cache.models[m_idx], fbik.effectors, fbik.max_iters, fbik.tol
+        )
+        fbik.solves_executed += 1
+
+
 def _sys_anim_post_ik_deformation(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -1869,10 +1945,11 @@ def _sys_anim_post_ik_deformation(
 ):
     """Post-IK deformation stage executing:
     1. `HelperJoints -> RbfPoseDriver -> Correctives` (`PostIkDeformationComponent`).
-    2. `FacialRigComponent` hybrid jaw/eye bone & `skel.pose.morphs` / `NativeNode.morph_weights` sync."""
+    2. `FacialRigComponent` hybrid jaw/eye bone & additive `skel.pose.morphs` sync
+       (never clobbering post-IK morphs and never mutating shared `AnimAssetCache.models`)."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
-    var cache_opt = resources.get_ptr_mut[AnimAssetCache]()
+    var cache_opt = resources.get_ptr[AnimAssetCache]()
     if not cache_opt:
         return
     ref cache = cache_opt.value()[unsafe_offset=0]
@@ -1907,8 +1984,7 @@ def _sys_anim_post_ik_deformation(
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
             continue
-        fac.apply_to_skeleton(sk.skeleton, cache.models[m_idx])
-        fac.apply_to_model(cache.models[m_idx])
+        fac.apply_to_skeleton(sk.skeleton, cache.models[m_idx], additive=True)
 
 
 def _sys_anim_secondary_motion(
@@ -2081,11 +2157,12 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_neural = app.world.bit_for[NeuralInbetweenComponent]()
         var b_sec = app.world.bit_for[SecondaryMotionComponent]()
         var b_post = app.world.bit_for[PostIkDeformationComponent]()
+        var b_fbik = app.world.bit_for[FullBodyIkComponent]()
         var b_fac = app.world.bit_for[FacialRigComponent]()
         var b_mm = app.world.bit_for[MotionMatchingComponent]()
         var all_anim = (
             b_lt.union(b_skel).union(b_anim).union(b_rag).union(b_sock)
-            .union(b_neural).union(b_sec).union(b_post).union(b_fac).union(b_mm)
+            .union(b_neural).union(b_sec).union(b_post).union(b_fbik).union(b_fac).union(b_mm)
         )
 
         FacialPlugin().build(app)
@@ -2179,8 +2256,20 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             res_reads=mm_r_reads,
         )
         _ = id_mm
-        var post_r_writes = List[UInt64]()
-        post_r_writes.append(AnimAssetCache.RESOURCE_ID)
+        var fbik_r_reads = List[UInt64]()
+        fbik_r_reads.append(AnimAssetCache.RESOURCE_ID)
+        var id_fbik = app.add_system(
+            STAGE_UPDATE,
+            "flint.anim.full_body_ik",
+            _sys_anim_full_body_ik,
+            reads=b_skel.union(b_fbik),
+            writes=b_skel.union(b_fbik),
+            exclusive=False,
+            after_system_id=id_ik,
+            res_reads=fbik_r_reads,
+        )
+        var post_r_reads = List[UInt64]()
+        post_r_reads.append(AnimAssetCache.RESOURCE_ID)
         var id_post_ik = app.add_system(
             STAGE_UPDATE,
             "flint.anim.post_ik_deformation",
@@ -2188,8 +2277,8 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             reads=b_skel.union(b_post).union(b_fac),
             writes=b_skel.union(b_post),
             exclusive=False,
-            after_system_id=id_ik,
-            res_writes=post_r_writes,
+            after_system_id=id_fbik,
+            res_reads=post_r_reads,
         )
         var sec_r_reads = List[UInt64]()
         sec_r_reads.append(AnimAssetCache.RESOURCE_ID)

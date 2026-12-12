@@ -1496,12 +1496,15 @@ struct Bvh8MeshCollider(Copyable, Movable):
         reduce_manifold_candidates(m, cands)
         return m^
 
-    def collide_convex(self, hull: ConvexHull, center: Vec3, rot: Quat) -> ContactManifold:
-        """Discrete ConvexHull vs BVH8 static triangle mesh collision manifold with
+    def collide_convex(
+        self, hull: ConvexHull, center: Vec3, rot: Quat, speculative_dist: Float32 = 0.0
+    ) -> ContactManifold:
+        """Discrete + speculative ConvexHull vs BVH8 static triangle mesh collision manifold with
         signed-dihedral active-edge normal clamping (normal points outward from mesh toward hull)."""
         var m = ContactManifold(0, -1)
         if len(hull.vertices) == 0 or len(self.triangles) == 0:
             return m^
+        var spec = max(Float32(0.0), speculative_dist)
         var wmin = Vec3(1.0e30, 1.0e30, 1.0e30)
         var wmax = Vec3(-1.0e30, -1.0e30, -1.0e30)
         for i in range(len(hull.vertices)):
@@ -1512,7 +1515,8 @@ struct Bvh8MeshCollider(Copyable, Movable):
             if wp.x > wmax.x: wmax.x = wp.x
             if wp.y > wmax.y: wmax.y = wp.y
             if wp.z > wmax.z: wmax.z = wp.z
-        var pad = Vec3(1.0e-3, 1.0e-3, 1.0e-3)
+        var pad_v = Float32(1.0e-3) + spec
+        var pad = Vec3(pad_v, pad_v, pad_v)
         var cand_tris = List[Int]()
         self._query_aabb_triangles(wmin - pad, wmax + pad, cand_tris)
         if len(cand_tris) == 0:
@@ -1538,6 +1542,17 @@ struct Bvh8MeshCollider(Copyable, Movable):
                     elif n_out.dot(tri.normal) < Float32(0.0):
                         continue
                     cands.append(ContactPoint(cp.point, n_out, cp.depth, UInt32(ti * 16 + pi)))
+            elif spec > Float32(0.0):
+                var gjk = gjk_distance_convex_convex(hull, center, rot, tri_hull, Vec3(), Quat())
+                if not gjk.overlapping and gjk.distance < spec:
+                    var n_out = -gjk.normal_a_to_b
+                    if tri.active_edges != EDGE_ACTIVE_ALL:
+                        if n_out.dot(tri.normal) > Float32(0.35):
+                            n_out = tri.normal
+                    elif n_out.dot(tri.normal) < Float32(0.0):
+                        continue
+                    var cp_w = (gjk.point_a + gjk.point_b) * Float32(0.5)
+                    cands.append(ContactPoint(cp_w, n_out, -gjk.distance, UInt32(ti * 16)))
         reduce_manifold_candidates(m, cands)
         return m^
 

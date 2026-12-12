@@ -559,6 +559,75 @@ struct BtExecutionState(Copyable, Movable):
             self._sync_running_node()
 
 
+comptime BtServiceCallback = def(mut Blackboard, Int, Float32) thin -> None
+
+
+@fieldwise_init
+struct BtServiceBinding(Copyable, ImplicitlyCopyable, Movable):
+    var service_id: Int
+    var callback: BtServiceCallback
+
+
+struct BtServiceRegistry(Copyable, Movable):
+    """Typed callback dispatch table for `BT_NODE_SERVICE` decorators."""
+    var bindings: List[BtServiceBinding]
+    var dispatch_count: Int
+
+    def __init__(out self):
+        self.bindings = List[BtServiceBinding]()
+        self.dispatch_count = 0
+
+    def register(mut self, service_id: Int, callback: BtServiceCallback):
+        for i in range(len(self.bindings)):
+            if self.bindings[i].service_id == service_id:
+                self.bindings[i].callback = callback
+                return
+        self.bindings.append(BtServiceBinding(service_id, callback))
+
+    def has_service(self, service_id: Int) -> Bool:
+        for i in range(len(self.bindings)):
+            if self.bindings[i].service_id == service_id:
+                return True
+        return False
+
+    def dispatch_ids(
+        mut self, service_ids: List[Int], mut bb: Blackboard, dt: Float32
+    ) -> Int:
+        var ran = 0
+        for i in range(len(service_ids)):
+            var sid = service_ids[i]
+            for j in range(len(self.bindings)):
+                if self.bindings[j].service_id == sid:
+                    self.bindings[j].callback(bb, sid, dt)
+                    ran += 1
+                    self.dispatch_count += 1
+                    break
+        return ran
+
+    def dispatch_state(
+        mut self, mut state: BtExecutionState, mut bb: Blackboard, dt: Float32
+    ) -> Int:
+        """Dispatches matching `state.pending_services`, leaving unmatched IDs for downstream handlers."""
+        if len(state.pending_services) == 0 or len(self.bindings) == 0:
+            return 0
+        var remaining = List[Int]()
+        var ran = 0
+        for i in range(len(state.pending_services)):
+            var sid = state.pending_services[i]
+            var matched = False
+            for j in range(len(self.bindings)):
+                if self.bindings[j].service_id == sid:
+                    self.bindings[j].callback(bb, sid, dt)
+                    ran += 1
+                    self.dispatch_count += 1
+                    matched = True
+                    break
+            if not matched:
+                remaining.append(sid)
+        state.pending_services = remaining^
+        return ran
+
+
 struct BehaviorTree(Copyable, Movable):
     """Flat contiguous DFS pre-order Behavior Tree with O(1) `subtree_skip` jumps,
     UtilitySelect composites, and reactive `BT_ABORT_LOWER_PRIORITY` / `BT_ABORT_SELF`."""

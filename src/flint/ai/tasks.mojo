@@ -20,10 +20,14 @@ from flint.core.math import Vec3
 from flint.core.detmath import det_atan2
 from flint.nav.navmesh import NavMesh
 from flint.nav.pathfollow import NavPathFollower, NAV_FOLLOW_FAILED, NAV_FOLLOW_ARRIVED, NAV_FOLLOW_OFFMESH_TRAVERSE
+from flint.physics.world import PhysicsWorld
+from flint.ai.eqs import CoverPoint, EnvQuery, generate_cover_points, find_best_cover
 from flint.ai.behavior_tree import (
     Blackboard,
     BehaviorTree,
     BtExecutionState,
+    BtServiceCallback,
+    BtServiceRegistry,
     BT_SUCCESS,
     BT_FAILURE,
     BT_RUNNING,
@@ -33,6 +37,8 @@ comptime BT_TASK_MOVE_TO: Int = 0
 comptime BT_TASK_WAIT: Int = 1
 comptime BT_TASK_ROTATE_TO: Int = 2
 comptime BT_TASK_SET_BLACKBOARD: Int = 3
+comptime BT_TASK_RUN_EQS: Int = 4
+comptime BT_TASK_FIND_COVER: Int = 5
 
 comptime BB_VALUE_FLOAT: Int = 0
 comptime BB_VALUE_INT: Int = 1
@@ -57,9 +63,19 @@ struct BtTaskSpec(Copyable, ImplicitlyCopyable, Movable):
     var value_vec: Vec3
     var value_bool: Bool
     var value_entity: UInt64
-    var radius: Float32  # MoveTo acceptance radius / RotateTo tolerance (deg) / Wait seconds
+    var radius: Float32  # MoveTo acceptance / RotateTo tol (deg) / Wait s / FindCover search radius
+    var aux_key: Int     # FindCover/RunEQS threat Vec3 blackboard key (-1 if unused)
+    var aux_f32: Float32 # FindCover crouch height
 
-    def __init__(out self, kind: Int, action_id: Int, bb_key: Int = -1, radius: Float32 = 0.0):
+    def __init__(
+        out self,
+        kind: Int,
+        action_id: Int,
+        bb_key: Int = -1,
+        radius: Float32 = 0.0,
+        aux_key: Int = -1,
+        aux_f32: Float32 = 0.8,
+    ):
         self.kind = kind
         self.action_id = action_id
         self.bb_key = bb_key
@@ -70,6 +86,8 @@ struct BtTaskSpec(Copyable, ImplicitlyCopyable, Movable):
         self.value_bool = False
         self.value_entity = 0
         self.radius = radius
+        self.aux_key = aux_key
+        self.aux_f32 = aux_f32
 
 
 struct BtAgentContext(Copyable, Movable):
@@ -96,6 +114,10 @@ struct BtTaskLibrary(Copyable, Movable):
     var last_exec: List[Int]
     var timer: List[Float32]
     var goal_cache: List[Vec3]
+    var eqs_queries: List[EnvQuery]
+    var services: BtServiceRegistry
+    var eqs_tasks_executed: Int
+    var cover_tasks_executed: Int
 
     def __init__(out self):
         self.specs = List[BtTaskSpec]()
@@ -103,6 +125,14 @@ struct BtTaskLibrary(Copyable, Movable):
         self.last_exec = List[Int]()
         self.timer = List[Float32]()
         self.goal_cache = List[Vec3]()
+        self.eqs_queries = List[EnvQuery]()
+        self.services = BtServiceRegistry()
+        self.eqs_tasks_executed = 0
+        self.cover_tasks_executed = 0
+
+    def register_service(mut self, service_id: Int, callback: BtServiceCallback):
+        """Registers a typed callback invoked when `BT_NODE_SERVICE` schedules `service_id`."""
+        self.services.register(service_id, callback)
 
     def _add(mut self, spec: BtTaskSpec) -> Int:
         self.specs.append(spec)
@@ -149,6 +179,41 @@ struct BtTaskLibrary(Copyable, Movable):
         var s = BtTaskSpec(BT_TASK_SET_BLACKBOARD, action_id, key)
         s.value_type = BB_VALUE_ENTITY
         s.value_entity = value
+        return self._add(s)
+
+    def add_run_eqs(
+        mut self,
+        action_id: Int,
+        out_bb_key: Int,
+        var query: EnvQuery,
+        threat_key: Int = -1,
+    ) -> Int:
+        """Built-in `RunEQS` task leaf: evaluates `query` around the agent and writes the best
+        `Vec3` candidate to `out_bb_key` (returning `BT_SUCCESS` if valid else `BT_FAILURE`)."""
+        var q_idx = len(self.eqs_queries)
+        self.eqs_queries.append(query^)
+        var s = BtTaskSpec(BT_TASK_RUN_EQS, action_id, out_bb_key, Float32(0.0), threat_key)
+        s.value_int = q_idx
+        return self._add(s)
+
+    def add_find_cover(
+        mut self,
+        action_id: Int,
+        out_bb_key: Int,
+        threat_key: Int,
+        search_radius: Float32 = 12.0,
+        crouch_height: Float32 = 0.8,
+    ) -> Int:
+        """Built-in `FindCover` task leaf: locates the best cover position hidden from
+        `bb.get_vec3(threat_key)` within `search_radius` and writes it to `out_bb_key`."""
+        var s = BtTaskSpec(
+            BT_TASK_FIND_COVER,
+            action_id,
+            out_bb_key,
+            max(Float32(1.0), search_radius),
+            threat_key,
+            max(Float32(0.2), crouch_height),
+        )
         return self._add(s)
 
     def prime(self, mut state: BtExecutionState):
@@ -234,6 +299,44 @@ struct BtTaskLibrary(Copyable, Movable):
             ctx.yaw_deg = det_atan2(ctx.velocity.x, ctx.velocity.z) * _RAD_TO_DEG
         return BT_RUNNING
 
+    def _step_with_physics(
+        mut self,
+        i: Int,
+        mut bb: Blackboard,
+        mut ctx: BtAgentContext,
+        nav: NavMesh,
+        physics: PhysicsWorld,
+        dt: Float32,
+    ) -> UInt8:
+        var sp = self.specs[i]
+        if sp.kind == BT_TASK_RUN_EQS:
+            var q_idx = sp.value_int
+            if q_idx < 0 or q_idx >= len(self.eqs_queries):
+                return BT_FAILURE
+            var q = self.eqs_queries[q_idx].copy()
+            q.center = ctx.position
+            var res = q.run(nav, physics)
+            self.eqs_tasks_executed += 1
+            if res.best_index >= 0 and res.best_index < len(res.items):
+                bb.set_vec3(sp.bb_key, res.items[res.best_index].pos)
+                return BT_SUCCESS
+            return BT_FAILURE
+        if sp.kind == BT_TASK_FIND_COVER:
+            var threat = bb.get_vec3(sp.aux_key) if sp.aux_key >= 0 else Vec3()
+            var pts = generate_cover_points(nav, physics, Float32(1.0), sp.aux_f32)
+            var filtered = List[CoverPoint]()
+            var r2 = sp.radius * sp.radius
+            for pi in range(len(pts)):
+                if (pts[pi].pos - ctx.position).length_squared() <= r2:
+                    filtered.append(pts[pi])
+            var best_i = find_best_cover(filtered, ctx.position, threat, physics, sp.aux_f32)
+            self.cover_tasks_executed += 1
+            if best_i >= 0 and best_i < len(filtered):
+                bb.set_vec3(sp.bb_key, filtered[best_i].pos)
+                return BT_SUCCESS
+            return BT_FAILURE
+        return self._step(i, bb, ctx, nav, dt)
+
     def tick(
         mut self,
         tree: BehaviorTree,
@@ -243,8 +346,22 @@ struct BtTaskLibrary(Copyable, Movable):
         nav: NavMesh,
         dt: Float32,
     ) -> UInt8:
+        var empty_phys = PhysicsWorld()
+        return self.tick_with_physics(tree, bb, state, ctx, nav, empty_phys, dt)
+
+    def tick_with_physics(
+        mut self,
+        tree: BehaviorTree,
+        mut bb: Blackboard,
+        mut state: BtExecutionState,
+        mut ctx: BtAgentContext,
+        nav: NavMesh,
+        physics: PhysicsWorld,
+        dt: Float32,
+    ) -> UInt8:
         var safe_dt = dt if (isfinite(dt) and dt > Float32(0.0)) else Float32(0.0)
         var st = tree.tick(bb, state, safe_dt)
+        _ = self.services.dispatch_state(state, bb, safe_dt)
         ctx.velocity = Vec3()
         for i in range(len(self.specs)):
             var aid = self.specs[i].action_id
@@ -260,7 +377,7 @@ struct BtTaskLibrary(Copyable, Movable):
                 if self.phase[i] == _TASK_IDLE:
                     self._start(i, bb, ctx, nav)
                     self.phase[i] = _TASK_ACTIVE
-                var r = self._step(i, bb, ctx, nav, safe_dt)
+                var r = self._step_with_physics(i, bb, ctx, nav, physics, safe_dt)
                 if r != BT_RUNNING:
                     self.phase[i] = _TASK_DONE
                     state.set_action_status(aid, r)

@@ -738,6 +738,8 @@ struct RagdollStateMachine(Copyable, Movable):
     var recovery_count: Int
     var world_ragdoll_slot: Int
     var _world_dirty: Bool
+    var balance_collapse_delay: Float32
+    var balance_lost_timer: Float32
     var scratch_pose: Pose
     var scratch_ahead: Pose
 
@@ -763,6 +765,8 @@ struct RagdollStateMachine(Copyable, Movable):
         self.recovery_count = 0
         self.world_ragdoll_slot = -1
         self._world_dirty = False
+        self.balance_collapse_delay = Float32(0.15)
+        self.balance_lost_timer = Float32(0.0)
         self.scratch_pose = Pose()
         self.scratch_ahead = Pose()
 
@@ -998,11 +1002,23 @@ struct RagdollStateMachine(Copyable, Movable):
 
         if self.state == RAGDOLL_SM_ACTIVE_PD:
             self.sync_physics_environment(world)
+            if self.ragdoll.enable_self_collision and len(self.ragdoll.self_collision_masks) != len(self.ragdoll.limbs):
+                self.ragdoll.enable_non_adjacent_self_collisions()
             if anim_pose.count() == len(model.nodes):
                 self.ragdoll.set_target_pose(anim_pose, placement.yaw * DEG)
             self.ragdoll.step(dt, substeps)
             self.ragdoll.write_to_skeleton(skel, model, placement)
             self.active_pd_timer += max(Float32(0.0), dt)
+            if self.ragdoll.use_physical_balance and self.ragdoll.balance_lost:
+                self.balance_lost_timer += max(Float32(0.0), dt)
+                if self.balance_lost_timer >= self.balance_collapse_delay:
+                    self.ragdoll.go_limp()
+                    self.state = RAGDOLL_SM_LIMP
+                    self.limp_timer = Float32(0.0)
+                    self.balance_lost_timer = Float32(0.0)
+                    return
+            else:
+                self.balance_lost_timer = Float32(0.0)
             if auto_recover and self.active_pd_timer >= self.active_pd_duration:
                 # Re-root smoothly from Active-PD pose back onto `anim_pose` via Inertializer
                 if anim_pose.count() == len(model.nodes):
@@ -1162,6 +1178,26 @@ struct RagdollStateMachine(Copyable, Movable):
 
             if self.state == RAGDOLL_SM_ACTIVE_PD:
                 self.active_pd_timer += max(Float32(0.0), dt)
+                if self.ragdoll.use_physical_balance:
+                    self._sync_floor_plane_from_world(world)
+                    if self.ragdoll.evaluate_balance_state():
+                        self.balance_lost_timer += max(Float32(0.0), dt)
+                        if self.balance_lost_timer >= self.balance_collapse_delay:
+                            self.ragdoll.go_limp()
+                            var empty_t = List[Quat]()
+                            world.set_ragdoll_targets(
+                                self.world_ragdoll_slot,
+                                empty_t,
+                                self.ragdoll.target_root_world_rot,
+                                Float32(0.0),
+                                True,
+                            )
+                            self.state = RAGDOLL_SM_LIMP
+                            self.limp_timer = Float32(0.0)
+                            self.balance_lost_timer = Float32(0.0)
+                            return
+                    else:
+                        self.balance_lost_timer = Float32(0.0)
                 if auto_recover and self.active_pd_timer >= self.active_pd_duration:
                     world.set_ragdoll_active(self.world_ragdoll_slot, False)
                     self._sync_floor_plane_from_world(world)

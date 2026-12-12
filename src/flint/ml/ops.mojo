@@ -11,7 +11,8 @@ from std.memory import bitcast
 from flint.core.jobs import JobPool
 from flint.core.ecs import run_parallel_ctx
 from flint.ml.tensor import (
-    Tensor, DT_F32, DT_U8, DT_I32, DT_I64, DT_BOOL, DT_BF16, bf16_round, numel_of, strides_of, shape_str,
+    Tensor, DT_F32, DT_F16, DT_I8, DT_U8, DT_I32, DT_I64, DT_BOOL, DT_BF16,
+    bf16_round, dtype_bytes, numel_of, strides_of, shape_str,
     broadcast_shape, broadcast_offsets, norm_axis, fptr_at,
 )
 
@@ -74,12 +75,12 @@ def unary(op: Int, x: Tensor, alpha: Float32 = 0.01) raises -> Tensor:
             raise Error("unary Not requires integer/bool tensor")
         var o = List[Int](length=n, fill=0)
         for k in range(n):
-            o[k] = 1 if x.i[k] == 0 else 0
+            o[k] = 1 if x.int_at(k) == 0 else 0
         return Tensor.ints(DT_BOOL, x.shape.copy(), o^)
     if not x.is_float():
         var o = List[Int](length=n, fill=0)
         for k in range(n):
-            var v = x.i[k]
+            var v = x.int_at(k)
             if op == U_ABS:
                 o[k] = -v if v < 0 else v
             elif op == U_NEG:
@@ -88,9 +89,10 @@ def unary(op: Int, x: Tensor, alpha: Float32 = 0.01) raises -> Tensor:
                 o[k] = max(v, 0)
             else:
                 raise Error("unary op " + String(op) + " on an integer tensor")
-        return Tensor.ints(x.dtype, x.shape.copy(), o^)
+        var out_dt = DT_I64 if x.is_compact_storage() else x.dtype
+        return Tensor.ints(out_dt, x.shape.copy(), o^)
     var o = List[Float32](length=n, fill=0.0)
-    if op == U_RELU and x.ext == 0:
+    if op == U_RELU and x.dtype == DT_F32 and x.ext == 0:
         var px = x.f.unsafe_ptr()
         var po = o.unsafe_ptr()
         var e = 0
@@ -356,7 +358,7 @@ def binary(op: Int, a: Tensor, b: Tensor) raises -> Tensor:
         return Tensor.ints(DT_BOOL, out_shape^, o^)
     if a.is_float():
         var o = List[Float32](length=n, fill=0.0)
-        if plain_a and plain_b and a.ext == 0 and b.ext == 0:
+        if plain_a and plain_b and a.dtype == DT_F32 and b.dtype == DT_F32 and a.ext == 0 and b.ext == 0:
             var pa = a.f.unsafe_ptr()
             var pb = b.f.unsafe_ptr()
             var po = o.unsafe_ptr()
@@ -387,11 +389,12 @@ def binary(op: Int, a: Tensor, b: Tensor) raises -> Tensor:
     for e in range(n):
         var ia = e if plain_a else oa[e]
         var ib = e if plain_b else ob[e]
-        var bv = b.i[ib]
+        var bv = b.int_at(ib)
         if (op == B_DIV or op == B_MOD) and bv == 0:
             raise Error("binary: integer division by zero")
-        o[e] = _iop(op, a.i[ia], bv)
-    return Tensor.ints(a.dtype, out_shape^, o^)
+        o[e] = _iop(op, a.int_at(ia), bv)
+    var out_dt = DT_I64 if a.is_compact_storage() else a.dtype
+    return Tensor.ints(out_dt, out_shape^, o^)
 
 
 def where(c: Tensor, x: Tensor, y: Tensor) raises -> Tensor:
@@ -409,14 +412,18 @@ def where(c: Tensor, x: Tensor, y: Tensor) raises -> Tensor:
     var oc = broadcast_offsets(c.shape, s)
     var ox = broadcast_offsets(x.shape, s)
     var oy = broadcast_offsets(y.shape, s)
-    var out = Tensor.like(x, s.copy())
-    for e in range(n):
-        var take_x = c.i[oc[e]] != 0
-        if x.is_float():
+    if x.is_float():
+        var out = Tensor.zeros(s.copy())
+        for e in range(n):
+            var take_x = c.int_at(oc[e]) != 0
             out.f[e] = x.fget(ox[e]) if take_x else y.fget(oy[e])
-        else:
-            out.i[e] = x.i[ox[e]] if take_x else y.i[oy[e]]
-    return out^
+        return out^
+    var oi = List[Int](length=n, fill=0)
+    for e in range(n):
+        var take_x = c.int_at(oc[e]) != 0
+        oi[e] = x.int_at(ox[e]) if take_x else y.int_at(oy[e])
+    var out_dt = DT_I64 if x.is_compact_storage() else x.dtype
+    return Tensor.ints(out_dt, s^, oi^)
 
 
 @always_inline
@@ -446,18 +453,21 @@ def clip(x: Tensor, lo: Float64, hi: Float64) raises -> Tensor:
     var n = x.numel()
     if n < 0 or n > MAX_RANGE_ELEMS:
         raise Error("clip: tensor shape overflow or exceeds maximum limit")
-    var out = Tensor.like(x, x.shape.copy())
-    for e in range(n):
-        if x.is_float():
+    if x.is_float():
+        var out = Tensor.zeros(x.shape.copy())
+        for e in range(n):
             out.f[e] = min(max(x.fget(e), Float32(lo)), Float32(hi))
-        else:
-            var v = Float64(x.i[e])
-            if not isnan(lo) and v < lo:
-                v = lo
-            if not isnan(hi) and v > hi:
-                v = hi
-            out.i[e] = _f64_to_i64_sat(v)
-    return out^
+        return out^
+    var oi = List[Int](length=n, fill=0)
+    for e in range(n):
+        var v = Float64(x.int_at(e))
+        if not isnan(lo) and v < lo:
+            v = lo
+        if not isnan(hi) and v > hi:
+            v = hi
+        oi[e] = _f64_to_i64_sat(v)
+    var out_dt = DT_I64 if x.is_compact_storage() else x.dtype
+    return Tensor.ints(out_dt, x.shape.copy(), oi^)
 
 
 def cast(x: Tensor, to: Int) raises -> Tensor:
@@ -473,13 +483,27 @@ def cast(x: Tensor, to: Int) raises -> Tensor:
         for e in range(n):
             o[e] = bf16_round(x.fget(e))
         return Tensor.floats(x.shape.copy(), o^)
+    if to == DT_F16:
+        if x.dtype == DT_F16:
+            return x.copy()
+        var xf = x.to_f32() if x.is_float() else cast(x, DT_F32)
+        return Tensor.from_f32_as_f16(xf.shape.copy(), xf.owned_floats())
     if to == DT_F32:
-        if x.is_float():
+        if x.dtype == DT_F32:
             return x.reshaped(x.shape.copy())
+        if x.is_float() or x.is_quantized():
+            return x.to_f32()
         var o = List[Float32](length=n, fill=0.0)
         for e in range(n):
-            o[e] = Float32(x.i[e])
+            o[e] = Float32(x.int_at(e))
         return Tensor.floats(x.shape.copy(), o^)
+    if to == DT_I8:
+        var raw_i8 = List[UInt8](length=n, fill=0)
+        for e in range(n):
+            var v = Int(x.fget(e)) if x.is_float() else x.int_at(e)
+            var clamped = min(max(v, -128), 127)
+            raw_i8[e] = UInt8(clamped & 0xFF)
+        return Tensor.int8(x.shape.copy(), raw_i8^, Float32(1.0), 0)
     if to == DT_U8:
         var ou = List[Int](length=n, fill=0)
         for e in range(n):
@@ -500,12 +524,13 @@ def cast(x: Tensor, to: Int) raises -> Tensor:
             else:
                 v = _f64_to_i64_sat(Float64(f))
         else:
+            var xi = x.int_at(e)
             if to == DT_BOOL:
-                v = 1 if x.i[e] != 0 else 0
+                v = 1 if xi != 0 else 0
             elif to == DT_I32:
-                v = Int(Int32(x.i[e]))
+                v = Int(Int32(xi))
             else:
-                v = x.i[e]
+                v = xi
         o[e] = v
     return Tensor.ints(to, x.shape.copy(), o^)
 
@@ -513,10 +538,17 @@ def cast(x: Tensor, to: Int) raises -> Tensor:
 # -------------------------------------------------------------------------- data movement
 
 def _copy_elem(mut dst: Tensor, di: Int, src: Tensor, si: Int):
-    if src.is_float():
+    if src.is_compact_storage():
+        var eb = dtype_bytes(src.dtype)
+        var s_ptr = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=src.raw_ptr())
+        var s_off = si * eb
+        var d_off = di * eb
+        for b in range(eb):
+            dst.raw[d_off + b] = s_ptr[unsafe_offset=s_off + b]
+    elif src.dtype == DT_F32:
         dst.f[di] = src.fget(si)
     else:
-        dst.i[di] = src.i[si]
+        dst.i[di] = src.int_at(si)
 
 
 def transpose(x: Tensor, perm: List[Int]) raises -> Tensor:
@@ -542,15 +574,14 @@ def transpose(x: Tensor, perm: List[Int]) raises -> Tensor:
         pst[k] = st[perm[k]]
     var out = Tensor.like(x, out_shape.copy())
     if r == 0:
-        if n > 0:
-            if (x.is_float() and (x.ext != 0 or len(x.f) > 0)) or (not x.is_float() and len(x.i) > 0):
-                _copy_elem(out, 0, x, 0)
+        if n > 0 and x.has_valid_storage():
+            _copy_elem(out, 0, x, 0)
         return out^
     if n == 0:
         return out^
     var ctr = List[Int](length=r, fill=0)
     var cur = 0
-    if x.is_float():
+    if x.dtype == DT_F32:
         var src = fptr_at(x.fptr())
         var dst = out.f.unsafe_ptr()
         var inner = out_shape[r - 1]
@@ -559,6 +590,30 @@ def transpose(x: Tensor, perm: List[Int]) raises -> Tensor:
         while e < n:
             for q in range(inner):
                 dst.unsafe_offset(e + q).unsafe_store(src.unsafe_offset(cur + q * istride).unsafe_load[alignment=1]())
+            e += inner
+            var d = r - 2
+            while d >= 0:
+                ctr[d] += 1
+                cur += pst[d]
+                if ctr[d] < out_shape[d]:
+                    break
+                cur -= pst[d] * ctr[d]
+                ctr[d] = 0
+                d -= 1
+        return out^
+    if x.is_compact_storage():
+        var eb = dtype_bytes(x.dtype)
+        var s_ptr = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=x.raw_ptr())
+        var d_ptr = out.raw.unsafe_ptr()
+        var inner = out_shape[r - 1]
+        var istride = pst[r - 1]
+        var e = 0
+        while e < n:
+            for q in range(inner):
+                var s_off = (cur + q * istride) * eb
+                var d_off = (e + q) * eb
+                for b in range(eb):
+                    d_ptr[unsafe_offset=d_off + b] = s_ptr[unsafe_offset=s_off + b]
             e += inner
             var d = r - 2
             while d >= 0:
@@ -1335,7 +1390,7 @@ def layer_norm(x: Tensor, scale: Tensor, bias: Tensor, has_bias: Bool, eps: Floa
             if not isfinite(bias.fget(j)):
                 raise Error("layer_norm: non-finite element in bias")
     var rows = x.numel() // n
-    var out = Tensor.like(x, x.shape.copy())
+    var out = Tensor.zeros(x.shape.copy())
     for r in range(rows):
         var base = r * n
         var mean: Float64 = 0.0
@@ -1566,8 +1621,8 @@ def _contiguous(t: Tensor) -> Tensor:
 def matmul(mut pool: JobPool, a: Tensor, b: Tensor) raises -> Tensor:
     _require_valid_tensor(a, "matmul")
     _require_valid_tensor(b, "matmul")
-    if not a.is_float() or not b.is_float():
-        raise Error("MatMul: operands must be float tensors")
+    if (not a.is_float() and not a.is_quantized()) or (not b.is_float() and not b.is_quantized()):
+        raise Error("MatMul: operands must be float or quantized tensors")
     if a.rank() < 2 or b.rank() < 2:
         raise Error("MatMul: rank-1 operands are not supported")
     var ra = a.rank()
@@ -1596,11 +1651,15 @@ def matmul(mut pool: JobPool, a: Tensor, b: Tensor) raises -> Tensor:
         return out^
     var oa = broadcast_offsets(ba, bs)
     var ob = broadcast_offsets(bb, bs)
-    var pa = a.fptr()
-    var pb = b.fptr()
+    var af_tmp = a.to_f32() if a.dtype != DT_F32 else Tensor()
+    var bf_tmp = b.to_f32() if b.dtype != DT_F32 else Tensor()
+    var pa = af_tmp.fptr() if a.dtype != DT_F32 else a.fptr()
+    var pb = bf_tmp.fptr() if b.dtype != DT_F32 else b.fptr()
     var pc = out.fptr()
     for t in range(batches):
         matmul_2d(pool, pa + oa[t] * m * k * 4, pb + ob[t] * k * n * 4, pc + t * m * n * 4, 0, m, k, n, False)
+    _ = af_tmp.numel()
+    _ = bf_tmp.numel()
     return out^
 
 
@@ -1610,8 +1669,8 @@ def gemm(mut pool: JobPool, a: Tensor, b: Tensor, c: Tensor, has_c: Bool, alpha:
     _require_valid_tensor(b, "gemm")
     if has_c:
         _require_valid_tensor(c, "gemm")
-    if not a.is_float() or not b.is_float() or (has_c and not c.is_float()):
-        raise Error("Gemm: operands must be float tensors")
+    if (not a.is_float() and not a.is_quantized()) or (not b.is_float() and not b.is_quantized()) or (has_c and not c.is_float() and not c.is_quantized()):
+        raise Error("Gemm: operands must be float or quantized tensors")
     if a.rank() != 2 or b.rank() != 2:
         raise Error("Gemm: inputs must be 2-D")
     if trans_a or alpha != 1 or (has_c and beta != 1):
@@ -1635,17 +1694,25 @@ def gemm(mut pool: JobPool, a: Tensor, b: Tensor, c: Tensor, has_c: Bool, alpha:
     var out = Tensor.zeros([m, n])
     if out_n == 0:
         return out^
+    var af_tmp = a.to_f32() if a.dtype != DT_F32 else Tensor()
+    var bf_tmp = b.to_f32() if b.dtype != DT_F32 else Tensor()
+    var cf_tmp = c.to_f32() if (has_c and c.dtype != DT_F32) else Tensor()
+    var pa = af_tmp.fptr() if a.dtype != DT_F32 else a.fptr()
+    var pb = bf_tmp.fptr() if b.dtype != DT_F32 else b.fptr()
     var bias = 0
     var cfull = Tensor()
     if has_c:
         if (c.rank() == 1 and c.shape[0] == n) or (c.rank() == 2 and c.shape[0] == 1 and c.shape[1] == n):
-            bias = c.fptr()
+            bias = cf_tmp.fptr() if c.dtype != DT_F32 else c.fptr()
         else:
-            cfull = expand(c, [m, n])
-    matmul_2d(pool, a.fptr(), b.fptr(), out.fptr(), bias, m, k, n, trans_b)
+            cfull = expand(cf_tmp if c.dtype != DT_F32 else c, [m, n])
+    matmul_2d(pool, pa, pb, out.fptr(), bias, m, k, n, trans_b)
     if has_c and bias == 0:
         for e in range(out_n):
-            out.f[e] += cfull.f[e]
+            out.f[e] += cfull.fget(e)
+    _ = af_tmp.numel()
+    _ = bf_tmp.numel()
+    _ = cf_tmp.numel()
     return out^
 
 
@@ -1655,8 +1722,8 @@ def conv1d(mut pool: JobPool, x: Tensor, w: Tensor, b: Tensor, has_b: Bool, pad0
     _require_valid_tensor(w, "conv1d")
     if has_b:
         _require_valid_tensor(b, "conv1d")
-    if not x.is_float() or not w.is_float() or (has_b and not b.is_float()):
-        raise Error("Conv: operands must be float tensors")
+    if (not x.is_float() and not x.is_quantized()) or (not w.is_float() and not w.is_quantized()) or (has_b and not b.is_float() and not b.is_quantized()):
+        raise Error("Conv: operands must be float or quantized tensors")
     if x.rank() != 3 or w.rank() != 3 or group != 1 or stride != 1:
         raise Error("Conv: only 1-D, group 1, stride 1 is supported")
     var batch = x.shape[0]
@@ -1684,7 +1751,10 @@ def conv1d(mut pool: JobPool, x: Tensor, w: Tensor, b: Tensor, has_b: Bool, pad0
     var out = Tensor.zeros([batch, cout, t_out])
     if out_n == 0:
         return out^
-    var bias_ptr = b.fptr() if has_b else 0
+    var wf_tmp = w.to_f32() if w.dtype != DT_F32 else Tensor()
+    var bf_tmp = b.to_f32() if (has_b and b.dtype != DT_F32) else Tensor()
+    var pw = wf_tmp.fptr() if w.dtype != DT_F32 else w.fptr()
+    var bias_ptr = (bf_tmp.fptr() if b.dtype != DT_F32 else b.fptr()) if has_b else 0
     # im2col^T: col[t, ci*kw + kk] so each output row is a dot product with W[co, :]
     var col = List[Float32](length=col_n, fill=0.0)
     for bi in range(batch):
@@ -1698,11 +1768,13 @@ def conv1d(mut pool: JobPool, x: Tensor, w: Tensor, b: Tensor, has_b: Bool, pad0
                         col[t * j + ci * kw + kk] = 0
         # out^T[t, co] = col[t, :] . W[co, :]
         var tmp = List[Float32](length=tmp_n, fill=0.0)
-        matmul_2d(pool, Int(col.unsafe_ptr()), w.fptr(), Int(tmp.unsafe_ptr()), bias_ptr,
+        matmul_2d(pool, Int(col.unsafe_ptr()), pw, Int(tmp.unsafe_ptr()), bias_ptr,
                   t_out, j, cout, True)
         for co in range(cout):
             for t in range(t_out):
                 out.f[(bi * cout + co) * t_out + t] = tmp[t * cout + co]
+    _ = wf_tmp.numel()
+    _ = bf_tmp.numel()
     return out^
 
 
@@ -1713,7 +1785,7 @@ def _permuted(x: Tensor, perm: List[Int]) raises -> Tensor:
     for i in range(len(perm)):
         if perm[i] != i:
             ident = False
-    if ident and x.is_float() and (x.ext != 0 or len(x.f) == x.numel()):
+    if ident and x.dtype == DT_F32 and (x.ext != 0 or len(x.f) == x.numel()):
         var v = Tensor()
         v.dtype = x.dtype
         v.shape = x.shape.copy()

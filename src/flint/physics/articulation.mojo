@@ -18,7 +18,7 @@ Implements Roy Featherstone's *Rigid Body Dynamics Algorithms* (2008) in exact `
 """
 from std.collections import List
 from std.utils import StaticTuple
-from std.math import abs, cos, max, min, sin, sqrt
+from std.math import abs, acos, cos, max, min, sin, sqrt
 
 from flint.core.math import Quat, Vec3
 from flint.physics.poly_inertia import PolyInertiaResult
@@ -27,6 +27,7 @@ comptime ARTIC_JOINT_FIXED: Int = 0
 comptime ARTIC_JOINT_REVOLUTE: Int = 1
 comptime ARTIC_JOINT_PRISMATIC: Int = 2
 comptime ARTIC_JOINT_SPHERICAL: Int = 3
+comptime ARTIC_JOINT_FREE: Int = 4
 
 
 # =========================================================================
@@ -203,6 +204,36 @@ struct Mat3d(Copyable, ImplicitlyCopyable, Movable):
             qy = (r.m[5] + r.m[7]) / s
             qz = 0.25 * s
         return Quat(Float32(qx), Float32(qy), Float32(qz), Float32(qw)).normalized()
+
+    def to_axis_angle_passive(self) -> Vec3d:
+        """Inverse of `from_axis_angle` for passive rotation `E = exp(-[rv]_x)`:
+        returns rotation vector `rv = axis * angle` in radians."""
+        var tr = self.m[0] + self.m[4] + self.m[8]
+        var c = max(-1.0, min(1.0, 0.5 * (tr - 1.0)))
+        var ang = acos(c)
+        if ang < 1.0e-10:
+            # Small angle: E ~= I - [rv]_x => rv_x = (E21-E12)/2, rv_y = (E02-E20)/2, rv_z = (E10-E01)/2
+            # Wait: E = I - s*[u]_x -> E[5]=-s*ux, E[7]=s*ux -> ux = (E[7]-E[5])/(2s) = (E21-E12)/2?
+            # Check from_axis_angle: m[5]=+u.x*s, m[7]=-u.x*s => (m[5]-m[7])*0.5 = u.x*s!
+            return Vec3d(
+                0.5 * (self.m[5] - self.m[7]),
+                0.5 * (self.m[6] - self.m[2]),
+                0.5 * (self.m[1] - self.m[3]),
+            )
+        var s = sin(ang)
+        if abs(s) < 1.0e-7:
+            var q = self.to_quat_active()
+            var v = Vec3d(Float64(q.x), Float64(q.y), Float64(q.z))
+            var vl = v.length()
+            if vl < 1.0e-12:
+                return Vec3d()
+            return v * (ang / vl)
+        var k = ang / (2.0 * s)
+        return Vec3d(
+            (self.m[5] - self.m[7]) * k,
+            (self.m[6] - self.m[2]) * k,
+            (self.m[1] - self.m[3]) * k,
+        )
 
     @always_inline
     def get(self, r: Int, c: Int) -> Float64:
@@ -423,6 +454,59 @@ struct SpatialMat6(Copyable, ImplicitlyCopyable, Movable):
                 out.m[r6 + c] = ar * bv[c]
         return out
 
+    def solve(self, rhs: SpatialVec6) -> SpatialVec6:
+        """Solves `self * x = rhs` via exact 6x6 Gaussian elimination with partial pivoting."""
+        var a = self.m
+        var b = StaticTuple[Float64, 6](rhs.w.x, rhs.w.y, rhs.w.z, rhs.v.x, rhs.v.y, rhs.v.z)
+        for col in range(6):
+            var piv = col
+            var best = abs(a[col * 6 + col])
+            for r in range(col + 1, 6):
+                var v = abs(a[r * 6 + col])
+                if v > best:
+                    best = v
+                    piv = r
+            if best < 1.0e-15:
+                continue
+            if piv != col:
+                for c in range(col, 6):
+                    var tmp = a[col * 6 + c]
+                    a[col * 6 + c] = a[piv * 6 + c]
+                    a[piv * 6 + c] = tmp
+                var tb = b[col]
+                b[col] = b[piv]
+                b[piv] = tb
+            var diag = a[col * 6 + col]
+            for r in range(col + 1, 6):
+                var fac = a[r * 6 + col] / diag
+                if fac == 0.0:
+                    continue
+                for c in range(col + 1, 6):
+                    a[r * 6 + c] -= fac * a[col * 6 + c]
+                b[r] -= fac * b[col]
+        var x = StaticTuple[Float64, 6](fill=0.0)
+        for r in range(5, -1, -1):
+            var diag = a[r * 6 + r]
+            if abs(diag) < 1.0e-15:
+                x[r] = 0.0
+                continue
+            var s = b[r]
+            for c in range(r + 1, 6):
+                s -= a[r * 6 + c] * x[c]
+            x[r] = s / diag
+        return SpatialVec6.from_array(x)
+
+    def inverse(self) -> Self:
+        """Exact 6x6 matrix inverse via column-wise `solve`."""
+        var out = Self()
+        for c in range(6):
+            var e = StaticTuple[Float64, 6](fill=0.0)
+            e[c] = 1.0
+            var col = self.solve(SpatialVec6.from_array(e))
+            for r in range(6):
+                out.set(r, c, col.at(r))
+        return out
+
 
 @fieldwise_init
 struct SpatialTransform(Copyable, ImplicitlyCopyable, Movable):
@@ -603,18 +687,49 @@ struct ArticulationLink(Copyable, Movable):
             self.dof = 0
         elif joint_type == ARTIC_JOINT_SPHERICAL:
             self.dof = 3
+        elif joint_type == ARTIC_JOINT_FREE:
+            self.dof = 6
         else:
             self.dof = 1
+
+
+@fieldwise_init
+struct ArticulationCollider(Copyable, ImplicitlyCopyable, Movable):
+    """Sphere proxy collider attached to an articulation link for two-way `PhysicsWorld` contact coupling."""
+    var link_idx: Int
+    var local_offset: Vec3d
+    var radius: Float64
+    var restitution: Float64
+    var friction: Float64
+    var proxy_body_id: Int
+
+    def __init__(
+        out self,
+        link_idx: Int = 0,
+        radius: Float64 = 0.15,
+        local_offset: Vec3d = Vec3d(),
+        restitution: Float64 = 0.1,
+        friction: Float64 = 0.6,
+    ):
+        self.link_idx = link_idx
+        self.local_offset = local_offset
+        self.radius = max(1.0e-3, radius)
+        self.restitution = max(0.0, min(1.0, restitution))
+        self.friction = max(0.0, friction)
+        self.proxy_body_id = -1
 
 
 struct FeatherstoneArticulation(Copyable, Movable):
     """Reduced-coordinate multi-body tree solver implementing exact O(N) Featherstone
     Articulated Body Algorithm (ABA) forward dynamics & Recursive Newton-Euler (RNEA)
-    inverse dynamics with zero coordinate drift."""
+    inverse dynamics with fixed or 6-DOF floating-base (`ARTIC_JOINT_FREE`) support
+    and `ArticulationCollider` proxy contact coupling."""
     var name: String
     var base_pos: Vec3d
     var base_rot: Mat3d        # passive world-to-base rotation
     var links: List[ArticulationLink]
+    var colliders: List[ArticulationCollider]
+    var ext_forces: List[SpatialVec6]
     var q: List[Float64]
     var qd: List[Float64]
     var qdd: List[Float64]
@@ -626,6 +741,8 @@ struct FeatherstoneArticulation(Copyable, Movable):
         self.base_pos = Vec3d()
         self.base_rot = Mat3d.identity()
         self.links = List[ArticulationLink]()
+        self.colliders = List[ArticulationCollider]()
+        self.ext_forces = List[SpatialVec6]()
         self.q = List[Float64]()
         self.qd = List[Float64]()
         self.qdd = List[Float64]()
@@ -642,7 +759,93 @@ struct FeatherstoneArticulation(Copyable, Movable):
             self.tau.append(0.0)
         self.total_dof += link.dof
         self.links.append(link^)
+        self.ext_forces.append(SpatialVec6())
         return idx
+
+    def add_link_collider(
+        mut self,
+        link_idx: Int,
+        radius: Float64,
+        local_offset: Vec3d = Vec3d(),
+        restitution: Float64 = 0.1,
+        friction: Float64 = 0.6,
+    ) -> Int:
+        """Attaches a sphere contact proxy collider to `link_idx` for `PhysicsWorld` coupling."""
+        var idx = len(self.colliders)
+        self.colliders.append(
+            ArticulationCollider(link_idx, radius, local_offset, restitution, friction)
+        )
+        return idx
+
+    def clear_ext_forces(mut self):
+        if len(self.ext_forces) < len(self.links):
+            self.ext_forces.resize(len(self.links), SpatialVec6())
+        for i in range(len(self.ext_forces)):
+            self.ext_forces[i] = SpatialVec6()
+
+    def add_world_force(mut self, link_idx: Int, world_point: Vec3d, world_force: Vec3d):
+        """Accumulates a world-frame force applied at `world_point` into `self.ext_forces[link_idx]`."""
+        if link_idx < 0 or link_idx >= len(self.links):
+            return
+        if len(self.ext_forces) < len(self.links):
+            self.ext_forces.resize(len(self.links), SpatialVec6())
+        # Featherstone world-origin spatial force: [p x f; f]
+        var wrench = SpatialVec6(world_point.cross(world_force), world_force)
+        self.ext_forces[link_idx] = self.ext_forces[link_idx] + wrench
+
+    def apply_world_impulse(
+        mut self, link_idx: Int, world_point: Vec3d, world_impulse: Vec3d
+    ):
+        """Applies an instantaneous world-frame linear impulse at `world_point` on `link_idx`
+        via exact O(N) ABA operational-space inverse inertia (`delta_qd = M(q)^{-1} J^T j`)."""
+        if link_idx < 0 or link_idx >= len(self.links) or self.total_dof == 0:
+            return
+        var n = len(self.links)
+        var qd_zero = List[Float64](length=self.total_dof, fill=0.0)
+        var tau_zero = List[Float64](length=self.total_dof, fill=0.0)
+        var imp_forces = List[SpatialVec6](length=n, fill=SpatialVec6())
+        imp_forces[link_idx] = SpatialVec6(world_point.cross(world_impulse), world_impulse)
+        var delta_qd = self.aba_forward_dynamics(
+            self.q, qd_zero, tau_zero, Vec3d(), imp_forces, 0.0
+        )
+        for j in range(self.total_dof):
+            self.qd[j] += delta_qd[j]
+
+    def link_world_velocities(self) -> List[SpatialVec6]:
+        """Computes per-link spatial velocities expressed in link frames (w_link, v_link)."""
+        var n = len(self.links)
+        var v = List[SpatialVec6](length=n, fill=SpatialVec6())
+        for i in range(n):
+            ref lk = self.links[i]
+            var X_j = self._joint_transform(i, self.q)
+            var X_up = lk.parent_to_joint.compose(X_j)
+            var v_j = SpatialVec6()
+            if lk.dof == 1:
+                v_j = self._joint_motion_subspace_1dof(i) * self.qd[lk.q_offset]
+            elif lk.dof == 3:
+                var off = lk.q_offset
+                v_j = SpatialVec6(Vec3d(self.qd[off], self.qd[off + 1], self.qd[off + 2]), Vec3d())
+            elif lk.dof == 6:
+                var off = lk.q_offset
+                v_j = SpatialVec6(
+                    Vec3d(self.qd[off], self.qd[off + 1], self.qd[off + 2]),
+                    Vec3d(self.qd[off + 3], self.qd[off + 4], self.qd[off + 5]),
+                )
+            if lk.parent < 0:
+                v[i] = v_j
+            else:
+                v[i] = X_up.apply_motion(v[lk.parent]) + v_j
+        return v^
+
+    def link_point_world_velocity(
+        self, link_idx: Int, local_offset: Vec3d, fk: List[SpatialTransform], v_links: List[SpatialVec6]
+    ) -> Vec3d:
+        """World-frame linear velocity of point `local_offset` fixed on `link_idx`."""
+        if link_idx < 0 or link_idx >= len(fk) or link_idx >= len(v_links):
+            return Vec3d()
+        var vl = v_links[link_idx]
+        var v_pt_link = vl.v + vl.w.cross(local_offset)
+        return fk[link_idx].E.mul_transpose_vec(v_pt_link)
 
     def set_pd_drive(
         mut self,
@@ -673,6 +876,12 @@ struct FeatherstoneArticulation(Copyable, Movable):
             if ang < 1.0e-12:
                 return SpatialTransform()
             return SpatialTransform(Mat3d.from_axis_angle(rv * (1.0 / ang), ang), Vec3d())
+        elif lk.joint_type == ARTIC_JOINT_FREE:
+            var rv = Vec3d(q_vec[off], q_vec[off + 1], q_vec[off + 2])
+            var pos = Vec3d(q_vec[off + 3], q_vec[off + 4], q_vec[off + 5])
+            var ang = rv.length()
+            var E = Mat3d.identity() if ang < 1.0e-12 else Mat3d.from_axis_angle(rv * (1.0 / ang), ang)
+            return SpatialTransform(E, pos)
         return SpatialTransform()
 
     def _joint_motion_subspace_1dof(self, i: Int) -> SpatialVec6:
@@ -731,6 +940,12 @@ struct FeatherstoneArticulation(Copyable, Movable):
             elif lk.dof == 3:
                 var off = lk.q_offset
                 v_j = SpatialVec6(Vec3d(self.qd[off], self.qd[off + 1], self.qd[off + 2]), Vec3d())
+            elif lk.dof == 6:
+                var off = lk.q_offset
+                v_j = SpatialVec6(
+                    Vec3d(self.qd[off], self.qd[off + 1], self.qd[off + 2]),
+                    Vec3d(self.qd[off + 3], self.qd[off + 4], self.qd[off + 5]),
+                )
             if lk.parent < 0:
                 v[i] = v_j
             else:
@@ -786,6 +1001,16 @@ struct FeatherstoneArticulation(Copyable, Movable):
                 var off = lk.q_offset
                 v_j = SpatialVec6(Vec3d(qd_vec[off], qd_vec[off + 1], qd_vec[off + 2]), Vec3d())
                 a_j = SpatialVec6(Vec3d(qdd_des[off], qdd_des[off + 1], qdd_des[off + 2]), Vec3d())
+            elif lk.dof == 6:
+                var off = lk.q_offset
+                v_j = SpatialVec6(
+                    Vec3d(qd_vec[off], qd_vec[off + 1], qd_vec[off + 2]),
+                    Vec3d(qd_vec[off + 3], qd_vec[off + 4], qd_vec[off + 5]),
+                )
+                a_j = SpatialVec6(
+                    Vec3d(qdd_des[off], qdd_des[off + 1], qdd_des[off + 2]),
+                    Vec3d(qdd_des[off + 3], qdd_des[off + 4], qdd_des[off + 5]),
+                )
 
             if lk.parent < 0:
                 v[i] = v_j
@@ -817,6 +1042,14 @@ struct FeatherstoneArticulation(Copyable, Movable):
                 out_tau[off] = f[i].w.x + lk.armature * qdd_des[off] + lk.damping * qd_vec[off]
                 out_tau[off + 1] = f[i].w.y + lk.armature * qdd_des[off + 1] + lk.damping * qd_vec[off + 1]
                 out_tau[off + 2] = f[i].w.z + lk.armature * qdd_des[off + 2] + lk.damping * qd_vec[off + 2]
+            elif lk.dof == 6:
+                var off = lk.q_offset
+                out_tau[off] = f[i].w.x + lk.armature * qdd_des[off] + lk.damping * qd_vec[off]
+                out_tau[off + 1] = f[i].w.y + lk.armature * qdd_des[off + 1] + lk.damping * qd_vec[off + 1]
+                out_tau[off + 2] = f[i].w.z + lk.armature * qdd_des[off + 2] + lk.damping * qd_vec[off + 2]
+                out_tau[off + 3] = f[i].v.x + lk.armature * qdd_des[off + 3] + lk.damping * qd_vec[off + 3]
+                out_tau[off + 4] = f[i].v.y + lk.armature * qdd_des[off + 4] + lk.damping * qd_vec[off + 4]
+                out_tau[off + 5] = f[i].v.z + lk.armature * qdd_des[off + 5] + lk.damping * qd_vec[off + 5]
             if lk.parent >= 0:
                 f[lk.parent] = f[lk.parent] + X_up[i].apply_inv_force(f[i])
 
@@ -856,6 +1089,9 @@ struct FeatherstoneArticulation(Copyable, Movable):
         var U3_2 = List[SpatialVec6](length=n, fill=SpatialVec6())
         var D3_inv = List[Mat3d](length=n, fill=Mat3d.identity())
         var u_3 = List[Vec3d](length=n, fill=Vec3d())
+        # 6-DOF free-base scratch: D_6 (6x6), u_6 (SpatialVec6)
+        var D_6 = List[SpatialMat6](length=n, fill=SpatialMat6())
+        var u_6 = List[SpatialVec6](length=n, fill=SpatialVec6())
 
         var X_base = SpatialTransform(self.base_rot, self.base_pos)
         var a_base = SpatialVec6(Vec3d(), -gravity)
@@ -875,6 +1111,12 @@ struct FeatherstoneArticulation(Copyable, Movable):
             elif lk.dof == 3:
                 var off = lk.q_offset
                 v_j = SpatialVec6(Vec3d(qd_vec[off], qd_vec[off + 1], qd_vec[off + 2]), Vec3d())
+            elif lk.dof == 6:
+                var off = lk.q_offset
+                v_j = SpatialVec6(
+                    Vec3d(qd_vec[off], qd_vec[off + 1], qd_vec[off + 2]),
+                    Vec3d(qd_vec[off + 3], qd_vec[off + 4], qd_vec[off + 5]),
+                )
 
             if lk.parent < 0:
                 v[i] = v_j
@@ -980,6 +1222,37 @@ struct FeatherstoneArticulation(Copyable, Movable):
                     var p_idx = lk.parent
                     I_A[p_idx] = I_A[p_idx].add(X_up[i].transform_inertia_to_parent(I_red))
                     p_A[p_idx] = p_A[p_idx] + X_up[i].apply_inv_force(p_red)
+            elif lk.dof == 6:
+                var off = lk.q_offset
+                var d_diag = lk.armature
+                if implicit_dt > 0.0:
+                    d_diag += implicit_dt * lk.damping
+                var D6 = I_a
+                if d_diag > 0.0:
+                    for k in range(6):
+                        D6.set(k, k, D6.get(k, k) + d_diag)
+                var tau6 = SpatialVec6(
+                    Vec3d(
+                        tau_vec[off] - lk.damping * qd_vec[off],
+                        tau_vec[off + 1] - lk.damping * qd_vec[off + 1],
+                        tau_vec[off + 2] - lk.damping * qd_vec[off + 2],
+                    ),
+                    Vec3d(
+                        tau_vec[off + 3] - lk.damping * qd_vec[off + 3],
+                        tau_vec[off + 4] - lk.damping * qd_vec[off + 4],
+                        tau_vec[off + 5] - lk.damping * qd_vec[off + 5],
+                    ),
+                )
+                var u6 = tau6 - p_a
+                D_6[i] = D6
+                u_6[i] = u6
+                if lk.parent >= 0:
+                    var D6_inv = D6.inverse()
+                    var I_red = I_a.sub(I_a.mul_mat(D6_inv.mul_mat(I_a)))
+                    var p_red = p_a + I_red.mul_vec(c_bias[i]) + I_a.mul_vec(D6_inv.mul_vec(u6))
+                    var p_idx = lk.parent
+                    I_A[p_idx] = I_A[p_idx].add(X_up[i].transform_inertia_to_parent(I_red))
+                    p_A[p_idx] = p_A[p_idx] + X_up[i].apply_inv_force(p_red)
 
         # Pass 3: Forward spatial accelerations & generalized qdd
         var a = List[SpatialVec6](length=n, fill=SpatialVec6())
@@ -1005,8 +1278,54 @@ struct FeatherstoneArticulation(Copyable, Movable):
                 out_qdd[off + 1] = qdd3.y
                 out_qdd[off + 2] = qdd3.z
                 a[i] = a_prime + SpatialVec6(qdd3, Vec3d())
+            elif lk.dof == 6:
+                var off = lk.q_offset
+                var qdd6 = D_6[i].solve(u_6[i] - I_A[i].mul_vec(a_prime))
+                out_qdd[off] = qdd6.w.x
+                out_qdd[off + 1] = qdd6.w.y
+                out_qdd[off + 2] = qdd6.w.z
+                out_qdd[off + 3] = qdd6.v.x
+                out_qdd[off + 4] = qdd6.v.y
+                out_qdd[off + 5] = qdd6.v.z
+                a[i] = a_prime + qdd6
 
         return out_qdd^
+
+    def _integrate_q_inplace(mut self, h: Float64):
+        """Advances generalized coordinates `self.q` by `self.qd * h`, using exact SE(3)
+        kinematics (`dr = E^T * v_link * h`, `E_next = exp(-[w_link*h]_x) * E`) for `ARTIC_JOINT_FREE`."""
+        for i in range(len(self.links)):
+            ref lk = self.links[i]
+            var off = lk.q_offset
+            if lk.dof == 1:
+                self.q[off] += self.qd[off] * h
+            elif lk.dof == 3:
+                var rv0 = Vec3d(self.q[off], self.q[off + 1], self.q[off + 2])
+                var ang0 = rv0.length()
+                var E0 = Mat3d.identity() if ang0 < 1.0e-12 else Mat3d.from_axis_angle(rv0 * (1.0 / ang0), ang0)
+                var w = Vec3d(self.qd[off], self.qd[off + 1], self.qd[off + 2])
+                var dw = w.length() * h
+                var E1 = Mat3d.from_axis_angle(w * (1.0 / w.length()), dw).mul(E0) if dw > 1.0e-12 else E0
+                var rv1 = E1.to_axis_angle_passive()
+                self.q[off] = rv1.x
+                self.q[off + 1] = rv1.y
+                self.q[off + 2] = rv1.z
+            elif lk.dof == 6:
+                var rv0 = Vec3d(self.q[off], self.q[off + 1], self.q[off + 2])
+                var ang0 = rv0.length()
+                var E0 = Mat3d.identity() if ang0 < 1.0e-12 else Mat3d.from_axis_angle(rv0 * (1.0 / ang0), ang0)
+                var w = Vec3d(self.qd[off], self.qd[off + 1], self.qd[off + 2])
+                var v_loc = Vec3d(self.qd[off + 3], self.qd[off + 4], self.qd[off + 5])
+                var v_parent = E0.mul_transpose_vec(v_loc)
+                self.q[off + 3] += v_parent.x * h
+                self.q[off + 4] += v_parent.y * h
+                self.q[off + 5] += v_parent.z * h
+                var dw = w.length() * h
+                var E1 = Mat3d.from_axis_angle(w * (1.0 / w.length()), dw).mul(E0) if dw > 1.0e-12 else E0
+                var rv1 = E1.to_axis_angle_passive()
+                self.q[off] = rv1.x
+                self.q[off + 1] = rv1.y
+                self.q[off + 2] = rv1.z
 
     def step(
         mut self,
@@ -1054,7 +1373,7 @@ struct FeatherstoneArticulation(Copyable, Movable):
                 for j in range(self.total_dof):
                     self.qdd[j] = qdd_now[j]
                     self.qd[j] += qdd_now[j] * h
-                    self.q[j] += self.qd[j] * h
+                self._integrate_q_inplace(h)
             # Hard joint limit clamping (zero drift)
             for i in range(len(self.links)):
                 ref lk = self.links[i]
@@ -1327,6 +1646,8 @@ def compile_urdf_xml(xml: String) -> FeatherstoneArticulation:
             jr.joint_type = ARTIC_JOINT_PRISMATIC
         elif jtype == "spherical" or jtype == "ball":
             jr.joint_type = ARTIC_JOINT_SPHERICAL
+        elif jtype == "floating" or jtype == "free":
+            jr.joint_type = ARTIC_JOINT_FREE
         else:
             jr.joint_type = ARTIC_JOINT_REVOLUTE
 
@@ -1498,8 +1819,11 @@ def compile_mjcf_xml(xml: String) -> FeatherstoneArticulation:
         var has_lim = False
         var qmin = -3.141592653589793
         var qmax = 3.141592653589793
+        var fp = _xml_find_substr(own_blk, "<freejoint", 0)
         var jp = _xml_find_substr(own_blk, "<joint", 0)
-        if jp >= 0:
+        if fp >= 0:
+            jtype = ARTIC_JOINT_FREE
+        elif jp >= 0:
             var je = _xml_find_substr(own_blk, ">", jp)
             var jtag = _xml_slice(own_blk, jp, je + 1)
             var jt = _xml_attr(jtag, "type", "hinge")
@@ -1507,6 +1831,8 @@ def compile_mjcf_xml(xml: String) -> FeatherstoneArticulation:
                 jtype = ARTIC_JOINT_PRISMATIC
             elif jt == "ball":
                 jtype = ARTIC_JOINT_SPHERICAL
+            elif jt == "free":
+                jtype = ARTIC_JOINT_FREE
             else:
                 jtype = ARTIC_JOINT_REVOLUTE
             jaxis = _parse_vec3d(_xml_attr(jtag, "axis", "0 0 1"), Vec3d(0.0, 0.0, 1.0)).normalized()

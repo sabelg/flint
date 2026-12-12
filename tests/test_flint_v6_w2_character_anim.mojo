@@ -33,6 +33,9 @@ from flint.anim.facial import (
 )
 from flint.anim.flanim_ecs import (
     FLANIM_VERSION,
+    RAGDOLL_SM_ACTIVE_PD,
+    RAGDOLL_SM_LIMP,
+    RagdollStateMachine,
     load_flanim_bytes,
     save_flanim_bytes,
 )
@@ -93,7 +96,17 @@ from flint.anim.motion_matching import (
     MotionFeature,
     MotionMatchingController,
 )
-from flint.anim.plugin import register_anim_codecs
+from flint.anim.plugin import (
+    AnimAssetCache,
+    AnimPlugin,
+    FullBodyIkComponent,
+    PostIkDeformationComponent,
+    SkeletonComponent,
+    register_anim_codecs,
+)
+from flint.app.engine_app import AppConfig, EngineApp
+from flint.physics.world import PhysicsWorld
+from flint.scene.transform_hierarchy import LocalTransform
 from flint.anim.pose import Inertializer, Pose, SkeletonInstance
 from flint.anim.procedural import Placement
 from flint.anim.ragdoll import ArticulatedRagdoll
@@ -122,6 +135,7 @@ from flint.ml.kimodo import (
     KIMODO_TOKEN_DIM,
     KimodoConditioner,
 )
+from flint.ml.kimodo_text import KimodoTextEncoder
 from flint.ml.rgbmocap import generate_demo_mocap_take, mocap_take_to_mb_clip
 from flint.procedural.brush_level import BrushLevel
 from flint.render.aaa_skinning_rt import (
@@ -930,10 +944,168 @@ def test_pillar4_flrig_v2_geodesic_ik_retarget_kimodo_amp() raises:
         )
 
 
+def test_round2_anim_runtime_closure() raises:
+    print("  [5/5] Round 2 Cutover: Additive Facial/No-Mutate, FullBodyIkComponent, Ragdoll v2/Collapse, Animator Pool & Kimodo Encoder...")
+
+    # 1. #46/#51 FacialRigComponent blends additively into per-entity SkeletonInstance.pose.morphs
+    #    without clobbering PostIkDeformationComponent morphs or mutating shared AnimAssetCache.models
+    var model = _make_test_humanoid_model()
+    model.morph_names = ["jawOpen", "mouthSmileLeft", "bicepFlex"]
+    model.nodes[0].base_morph_weights = [Float32(0.0), Float32(0.0), Float32(0.0)]
+    model.nodes[0].morph_weights = [Float32(0.0), Float32(0.0), Float32(0.0)]
+
+    var app = EngineApp(AppConfig(worker_threads=0))
+    AnimPlugin().build(app)
+    var mid = UInt64(9001)
+    app.resources.get_ptr_mut[AnimAssetCache]().value()[].register_model(mid, model^)
+
+    var e1 = app.world.spawn()
+    var sk1 = SkeletonComponent(mid)
+    sk1.skeleton.reset_to_rest(app.resources.get_ptr[AnimAssetCache]().value()[].models[0])
+    sk1.skeleton.pose.morphs[0] = [Float32(0.0), Float32(0.0), Float32(0.7)]
+    var fac1 = FacialRigComponent()
+    fac1.target_morph_node = 0
+    fac1.mesh_to_arkit_map = [ARKIT_JAW_OPEN, ARKIT_MOUTH_SMILE_LEFT, -1]
+    fac1.weights[ARKIT_JAW_OPEN] = Float32(0.6)
+    fac1.weights[ARKIT_MOUTH_SMILE_LEFT] = Float32(0.4)
+    fac1.expression_targets[ARKIT_JAW_OPEN] = Float32(0.6)
+    fac1.expression_targets[ARKIT_MOUTH_SMILE_LEFT] = Float32(0.4)
+    fac1.auto_blink = False
+    fac1.auto_saccades = False
+    _ = app.world.insert[LocalTransform](e1, LocalTransform())
+    _ = app.world.insert[SkeletonComponent](e1, sk1^)
+    _ = app.world.insert[FacialRigComponent](e1, fac1^)
+
+    var e2 = app.world.spawn()
+    var sk2 = SkeletonComponent(mid)
+    var fac2 = FacialRigComponent()
+    fac2.target_morph_node = 0
+    fac2.mesh_to_arkit_map = [ARKIT_JAW_OPEN, ARKIT_MOUTH_SMILE_LEFT, -1]
+    fac2.weights[ARKIT_JAW_OPEN] = Float32(0.1)
+    fac2.expression_targets[ARKIT_JAW_OPEN] = Float32(0.1)
+    fac2.auto_blink = False
+    fac2.auto_saccades = False
+    _ = app.world.insert[LocalTransform](e2, LocalTransform())
+    _ = app.world.insert[SkeletonComponent](e2, sk2^)
+    _ = app.world.insert[FacialRigComponent](e2, fac2^)
+
+    # 2. #49 FullBodyIkComponent wired into AnimPlugin STAGE_UPDATE
+    var fbik = FullBodyIkComponent(pelvis_node=1, max_iters=10)
+    fbik.effectors.append(
+        IkEffectorTarget.position_rot(
+            bone_node=10,
+            target_pos=Vec3(0.45, 1.35, 0.35),
+            pos_weight=Float32(1.0),
+        )
+    )
+    _ = app.world.insert[FullBodyIkComponent](e1, fbik^)
+
+    app.step_one_frame(Float32(1.0 / 60.0))
+
+    ref cache = app.resources.get_ptr[AnimAssetCache]().value()[]
+    var cidx = cache.find_model(mid)
+    assert_true(cidx >= 0)
+    assert_true(
+        abs(cache.models[cidx].nodes[0].morph_weights[0]) < Float32(1.0e-5),
+        "Shared AnimAssetCache.models morph_weights must NEVER be mutated by FacialRigComponent",
+    )
+    var m1_opt = app.world.get_ptr[SkeletonComponent](e1).value()[].skeleton.pose.morphs.get(0)
+    var m2_opt = app.world.get_ptr[SkeletonComponent](e2).value()[].skeleton.pose.morphs.get(0)
+    assert_true(Bool(m1_opt) and Bool(m2_opt))
+    assert_true(m1_opt.value()[0] > Float32(0.3), "Entity 1 facial jawOpen must be blended into skeleton pose morphs")
+    assert_true(abs(m1_opt.value()[2] - Float32(0.7)) < Float32(1.0e-4), "Pre-existing post-IK corrective morph must NOT be clobbered")
+    assert_true(m2_opt.value()[0] < Float32(0.25), "Entity 2 must keep independent per-entity facial morphs")
+    assert_true(app.world.get_ptr[FullBodyIkComponent](e1).value()[].solves_executed >= 1, "AnimPlugin must execute FullBodyIkComponent")
+    app.shutdown()
+
+    # 3. #50 ArticulatedRagdoll v2 serialization (balance/gravity-comp/self-collision) + RagdollStateMachine collapse
+    var rag = ArticulatedRagdoll()
+    var rm = _make_test_humanoid_model()
+    rm.animations.append(_make_simple_clip("clip0", 1, Float32(0.94), Float32(1.04)))
+    rm.animations.append(_make_simple_clip("clip1", 1, Float32(0.94), Float32(0.84)))
+    _ = rag.add_limb_from_model(rm, 1, -1, 14.0, 0.14, 0.3)
+    _ = rag.add_limb_from_model(rm, 2, 0, 12.0, 0.14, 0.3)
+    _ = rag.add_limb_from_model(rm, 4, 1, 4.0, 0.08, 0.3)
+    rag.use_physical_balance = True
+    rag.enable_gravity_comp = False
+    rag.balance_fall_radius = Float32(0.42)
+    rag.balance_lost = True
+    rag.last_capture_point_err = Float32(0.77)
+    rag.enable_non_adjacent_self_collisions()
+    var bw = BlobWriter()
+    rag.serialize(bw)
+    var br = BlobReader(bw.data.copy())
+    var rag2 = ArticulatedRagdoll()
+    rag2.deserialize(br)
+    assert_equal(rag2.use_physical_balance, True)
+    assert_equal(rag2.enable_gravity_comp, False)
+    assert_true(abs(rag2.balance_fall_radius - Float32(0.42)) < Float32(1.0e-5))
+    assert_equal(rag2.balance_lost, True)
+    assert_true(abs(rag2.last_capture_point_err - Float32(0.77)) < Float32(1.0e-5))
+    assert_equal(rag2.enable_self_collision, True)
+    assert_equal(len(rag2.self_collision_masks), len(rag.self_collision_masks))
+
+    var rsm = RagdollStateMachine()
+    rsm.ragdoll = rag2^
+    rsm.balance_collapse_delay = Float32(0.05)
+    var rsk = SkeletonInstance()
+    rsk.reset_to_rest(rm)
+    var rpl = Placement(Vec3(0.0, 4.0, 0.0), Vec3(1.0, 1.0, 1.0), Float32(0.0))
+    var rpose = Pose()
+    rpose.rest(rm)
+    var empty_pw = PhysicsWorld()
+    rsm.enter_active_pd(rsk, rpl, rm, Float32(1.0 / 60.0))
+    assert_equal(rsm.state, RAGDOLL_SM_ACTIVE_PD)
+    for _ in range(8):
+        rsm.update(empty_pw, rsk, rpl, rm, rpose, Float32(1.0 / 60.0))
+    assert_equal(rsm.state, RAGDOLL_SM_LIMP)
+
+    # 4. #47 Animator reusable Pose scratch pool & per-node clocks on state + LayerDef.blend_node
+    var g = AnimGraphDef()
+    var bn_a = g.add_blend_node(BlendNodeDef.clip_node(0, rate=Float32(1.0), loop=True))
+    var bn_b = g.add_blend_node(BlendNodeDef.clip_node(1, rate=Float32(2.0), loop=True))
+    var bn_lerp = g.add_blend_node(BlendNodeDef.lerp_node(bn_a, bn_b, Float32(0.5)))
+    var st0 = StateDef()
+    st0.name = "blend_root"
+    st0.clip = -1
+    st0.blend_node = bn_lerp
+    g.states.append(st0^)
+    var ldef = LayerDef()
+    ldef.name = "overlay_bn"
+    ldef.blend_node = bn_b
+    ldef.weight = Float32(1.0)
+    ldef.fade = Float32(0.0)
+    g.layers.append(ldef^)
+    var anim = Animator()
+    var clips = List[ClipInfo]()
+    clips.append(ClipInfo("clip0", Float32(1.0), True, Float32(1.0)))
+    clips.append(ClipInfo("clip1", Float32(1.0), True, Float32(1.0)))
+    anim.configure(g, clips)
+    for _ in range(5):
+        anim.update(rm, 42, Float32(0.05))
+    var scratch_sz_5 = len(anim._blend_scratch)
+    assert_true(scratch_sz_5 > 0, "Animator must populate reusable _blend_scratch Pose pool")
+    assert_equal(len(anim.node_times), 3)
+    assert_true(anim.node_times[bn_b] > anim.node_times[bn_a] * Float32(1.5), "Per-node clocks must advance at independent node rates")
+    for _ in range(5):
+        anim.update(rm, 42, Float32(0.05))
+    assert_equal(len(anim._blend_scratch), scratch_sz_5)
+
+    # 5. #54 KimodoConditioner encoder wiring (unloaded fallback + sequence API)
+    var kenc = KimodoTextEncoder()
+    assert_false(kenc.is_loaded(), "Default KimodoTextEncoder must report unloaded")
+    var kc = KimodoConditioner()
+    var dummy_ids: List[Int] = [128000, 10, 20]
+    kc.encode_prompt_ids_with_encoder(dummy_ids, kenc, "walk forward briskly")
+    assert_false(kc.used_neural_encoder)
+    assert_equal(kc.num_tokens, 3)
+
+
 def main() raises:
     print("Running Flint v6 Wave 2 — Initiative #8 Character Stack Verification Suite...")
     test_pillar1_hsm_blend_nodes_and_bollo_morphs()
     test_pillar2_motion_matching_full_body_ik_and_ragdoll()
     test_pillar3_post_ik_facial_and_compute_skinning()
     test_pillar4_flrig_v2_geodesic_ik_retarget_kimodo_amp()
-    print("[PASS] test_flint_v6_w2_character_anim (all 4 pillars verified)")
+    test_round2_anim_runtime_closure()
+    print("[PASS] test_flint_v6_w2_character_anim (all 5 suites verified)")

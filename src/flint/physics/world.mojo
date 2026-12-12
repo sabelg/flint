@@ -27,7 +27,7 @@ from flint.physics.filter import CollisionFilter, CAT_TERRAIN, CAT_DEBRIS, CAT_S
 from flint.physics.broadphase import (
     BroadphaseInput,
     BroadphaseNode8,
-    find_pairs_into_bvh8,
+    SplitBroadphaseBvh8,
     boxes_overlap,
     _BpBinNode,
     _build_bp_bvh2,
@@ -43,6 +43,9 @@ from flint.physics.narrowphase import (
     collide_capsule_box,
     collide_box_box,
     collide_convex_convex,
+    collide_convex_sphere,
+    collide_convex_capsule,
+    collide_convex_box,
     reduce_manifold_candidates,
     ContactPoint as NarrowContactPoint,
     get_box_axes,
@@ -57,7 +60,7 @@ from flint.physics.ccd import (
     swept_sphere_obb,
 )
 from flint.physics.rca_ccd import swept_hull_rca
-from flint.physics.articulation import FeatherstoneArticulation, Vec3d
+from flint.physics.articulation import FeatherstoneArticulation, SpatialVec6, Vec3d
 from flint.physics.shapes_v5 import (
     CompoundChild,
     CompoundShape,
@@ -143,8 +146,7 @@ from flint.physics.aero6dof import (
     Aero6DofConfig,
     Aero6DofControls,
     Aero6DofState,
-    eval_aero6dof_forces,
-    step_aero6dof,
+    step_aero6dof_substep,
 )
 from flint.physics.xpbd import (
     ParticleChain,
@@ -995,6 +997,7 @@ struct _NarrowphaseJobShared(Movable):
     var n_pairs: Int
     var n_rows: Int
     var speculative_dist: Float32
+    var step_dt: Float32
 
     def __init__(
         out self,
@@ -1004,6 +1007,7 @@ struct _NarrowphaseJobShared(Movable):
         n_pairs: Int,
         n_rows: Int,
         speculative_dist: Float32,
+        step_dt: Float32,
     ):
         self.world_addr = world_addr
         self.pairs_addr = pairs_addr
@@ -1011,6 +1015,7 @@ struct _NarrowphaseJobShared(Movable):
         self.n_pairs = n_pairs
         self.n_rows = n_rows
         self.speculative_dist = speculative_dist
+        self.step_dt = step_dt
 
 
 def _run_narrowphase_job(context: Int, chunk: Int):
@@ -1023,13 +1028,21 @@ def _run_narrowphase_job(context: Int, chunk: Int):
     var end = min(sh.n_pairs, first + _NARROWPHASE_PAIRS_PER_JOB)
     var n_rows = sh.n_rows
     var spec = sh.speculative_dist
+    var dt = sh.step_dt
     for pk in range(first, end):
         var code = pairs[pk]
         var row_a = code // n_rows
         var row_b = code % n_rows
         if world.bodies[row_a].is_static and world.bodies[row_b].is_static:
             continue
-        world._collide_pair_into(row_a, row_b, out_buf, spec)
+        var rel_v = world.bodies[row_a].linear_vel - world.bodies[row_b].linear_vel
+        var rel_ang = (
+            world.bodies[row_a].angular_vel.length() * world.bodies[row_a].radius
+            + world.bodies[row_b].angular_vel.length() * world.bodies[row_b].radius
+        )
+        var vel_spec = min(Float32(0.25), (rel_v.length() + rel_ang) * dt * Float32(0.5))
+        var eff_spec = max(spec, vel_spec)
+        world._collide_pair_into(row_a, row_b, out_buf, eff_spec)
 
 
 def _shortest_arc_quat(a: Vec3, b: Vec3) -> Quat:
@@ -1177,6 +1190,7 @@ struct PhysicsWorld(Resource, Movable):
     var bodies: List[RigidBody]
     var id_to_slot: List[Int]
     var broadphase_nodes: List[BroadphaseNode8]
+    var split_broadphase: SplitBroadphaseBvh8
     var _body_batch_depth: Int
     var _body_batch_dirty: Bool
     var hulls: List[ConvexHull]
@@ -1263,6 +1277,7 @@ struct PhysicsWorld(Resource, Movable):
         self.bodies = List[RigidBody]()
         self.id_to_slot = List[Int]()
         self.broadphase_nodes = List[BroadphaseNode8]()
+        self.split_broadphase = SplitBroadphaseBvh8()
         self._body_batch_depth = 0
         self._body_batch_dirty = False
         self.hulls = List[ConvexHull]()
@@ -2419,10 +2434,9 @@ struct PhysicsWorld(Resource, Movable):
             var f_sum = Vec3()
             var tau_b_sum = Vec3()
             for _ in range(n_aero_sub):
-                var ft = eval_aero6dof_forces(sim_st, entry.config, eff_ctrl, sub_dt)
+                var ft = step_aero6dof_substep(sim_st, entry.config, eff_ctrl, sub_dt)
                 f_sum = f_sum + ft[0]
                 tau_b_sum = tau_b_sum + ft[1]
-                step_aero6dof(sim_st, entry.config, eff_ctrl, sub_dt, 1)
             entry.state.current_mass = sim_st.current_mass
             entry.state.current_inertia = sim_st.current_inertia
             entry.state.morph_u = sim_st.morph_u
@@ -4672,9 +4686,9 @@ struct PhysicsWorld(Resource, Movable):
         elif shape_kind == BODY_SHAPE_BOX:
             lm = bvh.collide_box(l_pos, l_rot, half_extents)
             if not lm.has_collision and speculative_dist > Float32(0.0):
-                lm = self._convex_terrain_contacts(_make_box_hull(half_extents), l_pos, l_rot, mesh_slot, speculative_dist)
+                lm = bvh.collide_convex(_make_box_hull(half_extents), l_pos, l_rot, speculative_dist)
         elif shape_kind == BODY_SHAPE_CONVEX_HULL and hull_idx >= 0 and hull_idx < len(self.hulls):
-            lm = self._convex_terrain_contacts(self.hulls[hull_idx], l_pos, l_rot, mesh_slot, speculative_dist)
+            lm = bvh.collide_convex(self.hulls[hull_idx], l_pos, l_rot, speculative_dist)
         return lm^
 
     def _collide_local_shape_vs_heightfield(
@@ -4707,9 +4721,9 @@ struct PhysicsWorld(Resource, Movable):
         elif shape_kind == BODY_SHAPE_BOX:
             lm = hf.collide_box(l_pos, l_rot, half_extents)
             if not lm.has_collision and speculative_dist > Float32(0.0):
-                lm = self._convex_terrain_contacts(_make_box_hull(half_extents), l_pos, l_rot, hf_slot, speculative_dist)
+                lm = hf.collide_convex(_make_box_hull(half_extents), l_pos, l_rot, speculative_dist)
         elif shape_kind == BODY_SHAPE_CONVEX_HULL and hull_idx >= 0 and hull_idx < len(self.hulls):
-            lm = self._convex_terrain_contacts(self.hulls[hull_idx], l_pos, l_rot, hf_slot, speculative_dist)
+            lm = hf.collide_convex(self.hulls[hull_idx], l_pos, l_rot, speculative_dist)
         return lm^
 
     def _collide_compound_child_vs_terrain(
@@ -5110,13 +5124,49 @@ struct PhysicsWorld(Resource, Movable):
         if sa == BODY_SHAPE_BOX and sb == BODY_SHAPE_BOX:
             return _collide_box_box_spec(a.pos, a.rot, a.half_extents, b.pos, b.rot, b.half_extents, row_a, row_b, speculative_dist)
 
-        if sa == BODY_SHAPE_SPHERE and sb == BODY_SHAPE_CONVEX_HULL:
-            return self._collide_sphere_hull(a.pos, a.radius, self.hulls[b.shape_index], b.pos, b.rot, row_a, row_b, speculative_dist)
         if sa == BODY_SHAPE_CONVEX_HULL and sb == BODY_SHAPE_SPHERE:
-            var m = self._collide_sphere_hull(b.pos, b.radius, self.hulls[a.shape_index], a.pos, a.rot, row_a, row_b, speculative_dist)
+            return collide_convex_sphere(
+                self.hulls[a.shape_index], a.pos, a.rot, b.pos, b.radius, row_a, row_b, speculative_dist
+            )
+        if sa == BODY_SHAPE_SPHERE and sb == BODY_SHAPE_CONVEX_HULL:
+            var m = collide_convex_sphere(
+                self.hulls[b.shape_index], b.pos, b.rot, a.pos, a.radius, row_a, row_b, speculative_dist
+            )
             if m.has_collision:
                 _negate_manifold_normals(m)
             return m^
+
+        if sa == BODY_SHAPE_CONVEX_HULL and sb == BODY_SHAPE_CAPSULE:
+            var eb = b.capsule_endpoints()
+            return collide_convex_capsule(
+                self.hulls[a.shape_index], a.pos, a.rot, eb[0], eb[1], b.radius, row_a, row_b, speculative_dist
+            )
+        if sa == BODY_SHAPE_CAPSULE and sb == BODY_SHAPE_CONVEX_HULL:
+            var ea = a.capsule_endpoints()
+            var m = collide_convex_capsule(
+                self.hulls[b.shape_index], b.pos, b.rot, ea[0], ea[1], a.radius, row_a, row_b, speculative_dist
+            )
+            if m.has_collision:
+                _negate_manifold_normals(m)
+            return m^
+
+        if sa == BODY_SHAPE_CONVEX_HULL and sb == BODY_SHAPE_BOX:
+            return collide_convex_box(
+                self.hulls[a.shape_index], a.pos, a.rot, b.pos, b.rot, b.half_extents, row_a, row_b, speculative_dist
+            )
+        if sa == BODY_SHAPE_BOX and sb == BODY_SHAPE_CONVEX_HULL:
+            var m = collide_convex_box(
+                self.hulls[b.shape_index], b.pos, b.rot, a.pos, a.rot, a.half_extents, row_a, row_b, speculative_dist
+            )
+            if m.has_collision:
+                _negate_manifold_normals(m)
+            return m^
+
+        if sa == BODY_SHAPE_CONVEX_HULL and sb == BODY_SHAPE_CONVEX_HULL:
+            return _collide_convex_convex_spec(
+                self.hulls[a.shape_index], a.pos, a.rot, self.hulls[b.shape_index], b.pos, b.rot,
+                row_a, row_b, speculative_dist,
+            )
 
         var ha = self._body_as_hull(row_a)
         var hb = self._body_as_hull(row_b)
@@ -6018,10 +6068,12 @@ struct PhysicsWorld(Resource, Movable):
         swap(bp_in, self._bp_in)
         bp_in.clear()
         var spec = Vec3(SPECULATIVE_DISTANCE, SPECULATIVE_DISTANCE, SPECULATIVE_DISTANCE)
+        var static_flags = List[Bool](capacity=n_rows)
         for i in range(n_rows):
             ref b = self.bodies[i]
             if not b.active:
                 bp_in.add(Vec3(), Vec3(), False, False, b.filter)
+                static_flags.append(True)
                 continue
             var tb = b.tight_aabb_full(self.hulls, self.meshes, self.heightfields, self.compounds)
             var lo = tb[0] - spec
@@ -6040,14 +6092,10 @@ struct PhysicsWorld(Resource, Movable):
                     lo = lo - rp
                     hi = hi + rp
             bp_in.add(lo, hi, True, is_moving, b.filter)
+            static_flags.append(b.is_static and b.motion_mode != BODY_MOTION_KINEMATIC)
 
-        var can_refit = (not self._bp_topology_dirty) and len(self.broadphase_nodes) > 0 and self._bp_refit_ticks < 32
-        var bp_res = find_pairs_into_bvh8(bp_in, self.broadphase_nodes, pool_address, allow_refit=can_refit)
-        if can_refit and bp_res.cells > 0:
-            self._bp_refit_ticks += 1
-        elif bp_res.cells > 0:
-            self._bp_topology_dirty = False
-            self._bp_refit_ticks = 0
+        self.split_broadphase.sync_from_input(bp_in, static_flags)
+        var bp_res = self.split_broadphase.query_pairs(pool_address)
         self._bp_in = bp_in^
 
         # 4. Discrete + Speculative Narrowphase (parallel over JobPool with deterministic chunk-order merge)
@@ -6067,6 +6115,7 @@ struct PhysicsWorld(Resource, Movable):
                 n_pairs,
                 n_rows,
                 SPECULATIVE_DISTANCE,
+                step_dt,
             )
             ref pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
             run_parallel_ctx(pool, job_count, np_shared, _run_narrowphase_job)
@@ -6080,6 +6129,8 @@ struct PhysicsWorld(Resource, Movable):
                 for j in range(job_count):
                     ref sub = chunk_manifolds[j]
                     for k in range(len(sub)):
+                        if sub[k].count > 0 and sub[k].p0.depth < Float32(0.0):
+                            self.speculative_contacts_generated += 1
                         var ra = sub[k].body_a
                         var rb = sub[k].body_b
                         if not self.bodies[ra].is_static and not self.bodies[ra].awake:
@@ -6504,8 +6555,121 @@ struct PhysicsWorld(Resource, Movable):
         if len(self.articulations) > 0:
             var grav_d = Vec3d(0.0, -Float64(self.gravity), 0.0)
             var n_sub = max(1, min(16, self.settings.substeps))
+            var sub_h_d = Float64(step_dt) / Float64(n_sub)
             for ai in range(len(self.articulations)):
-                self.articulations[ai].step(Float64(step_dt), grav_d, substeps=n_sub)
+                var n_links = len(self.articulations[ai].links)
+                if len(self.articulations[ai].colliders) == 0:
+                    var ext_copy = self.articulations[ai].ext_forces.copy()
+                    self.articulations[ai].step(Float64(step_dt), grav_d, ext_copy, substeps=n_sub)
+                    continue
+                for _ in range(n_sub):
+                    var step_ext = List[SpatialVec6](length=n_links, fill=SpatialVec6())
+                    for li in range(min(n_links, len(self.articulations[ai].ext_forces))):
+                        step_ext[li] = self.articulations[ai].ext_forces[li]
+                    var fk = self.articulations[ai].forward_kinematics()
+                    var v_links = self.articulations[ai].link_world_velocities()
+                    var n_cols = len(self.articulations[ai].colliders)
+                    for ci in range(n_cols):
+                        var col = self.articulations[ai].colliders[ci]
+                        var li = col.link_idx
+                        if li < 0 or li >= n_links:
+                            continue
+                        var c_w = fk[li].r + fk[li].E.mul_transpose_vec(col.local_offset)
+                        var c_pos = c_w.to_vec3()
+                        var c_rad = Float32(col.radius)
+                        var pad_v = Vec3(c_rad, c_rad, c_rad)
+                        var cand_slots = self.overlap_aabb(c_pos - pad_v, c_pos + pad_v)
+                        if len(cand_slots) == 0 and len(self.broadphase_nodes) == 0:
+                            for bs in range(len(self.bodies)):
+                                if self.bodies[bs].active:
+                                    cand_slots.append(bs)
+                        var link_mass = max(0.25, self.articulations[ai].links[li].inertia.mass)
+                        for si in range(len(cand_slots)):
+                            var bs = cand_slots[si]
+                            if bs < 0 or bs >= len(self.bodies) or not self.bodies[bs].active:
+                                continue
+                            var b_id = self.bodies[bs].id
+                            if col.proxy_body_id >= 0 and b_id == col.proxy_body_id:
+                                continue
+                            var b_shape = self.bodies[bs].shape
+                            var b_pos = self.bodies[bs].pos
+                            var b_rot = self.bodies[bs].rot
+                            var b_rad = self.bodies[bs].radius
+                            var b_he = self.bodies[bs].half_extents
+                            var b_sidx = self.bodies[bs].shape_index
+                            var b_lin_vel = self.bodies[bs].linear_vel
+                            var b_is_static = self.bodies[bs].is_static
+                            var b_inv_mass = self.bodies[bs].inv_mass
+                            var cm = ContactManifold()
+                            if b_shape == BODY_SHAPE_SPHERE:
+                                cm = collide_sphere_sphere(c_pos, c_rad, b_pos, b_rad, 0, bs, Float32(0.0))
+                            elif b_shape == BODY_SHAPE_BOX:
+                                cm = collide_sphere_box(c_pos, c_rad, b_pos, b_rot, b_he, 0, bs, Float32(0.0))
+                            elif b_shape == BODY_SHAPE_CAPSULE:
+                                var eb = self.bodies[bs].capsule_endpoints()
+                                cm = collide_sphere_capsule(c_pos, c_rad, eb[0], eb[1], b_rad, 0, bs, Float32(0.0))
+                            elif b_shape == BODY_SHAPE_CONVEX_HULL and b_sidx >= 0 and b_sidx < len(self.hulls):
+                                cm = collide_convex_sphere(self.hulls[b_sidx], b_pos, b_rot, c_pos, c_rad, 0, bs, Float32(0.0))
+                                if cm.has_collision:
+                                    _negate_manifold_normals(cm)
+                            elif b_shape == BODY_SHAPE_MESH_BVH8 and b_sidx >= 0 and b_sidx < len(self.meshes):
+                                var lp = b_rot.conjugate().rotate(c_pos - b_pos)
+                                var lm = self.meshes[b_sidx].collide_sphere(lp, c_rad)
+                                if lm.has_collision:
+                                    for pi in range(lm.count):
+                                        var p = lm.get_point(pi)
+                                        var wn = -b_rot.rotate(p.normal).normalized()
+                                        var wp = b_pos + b_rot.rotate(p.point)
+                                        cm.add_point(wp, wn, p.depth, p.id)
+                            elif b_shape == BODY_SHAPE_HEIGHTFIELD and b_sidx >= 0 and b_sidx < len(self.heightfields):
+                                var lp = b_rot.conjugate().rotate(c_pos - b_pos)
+                                var lm = self.heightfields[b_sidx].collide_sphere(lp, c_rad)
+                                if lm.has_collision:
+                                    for pi in range(lm.count):
+                                        var p = lm.get_point(pi)
+                                        var wn = -b_rot.rotate(p.normal).normalized()
+                                        var wp = b_pos + b_rot.rotate(p.point)
+                                        cm.add_point(wp, wn, p.depth, p.id)
+                            if not cm.has_collision or cm.count == 0:
+                                continue
+                            var cp = cm.get_point(0)
+                            if cp.depth <= Float32(0.0):
+                                continue
+                            # cm normal points sphere -> body; negate so n_out pushes articulation out of body
+                            var n_out = Vec3d.from_vec3(-cp.normal).normalized()
+                            var cp_w = Vec3d.from_vec3(cp.point)
+                            var v_link = self.articulations[ai].link_point_world_velocity(li, col.local_offset, fk, v_links)
+                            var v_body = Vec3d.from_vec3(b_lin_vel)
+                            var v_rel = v_link - v_body
+                            var vn = v_rel.dot(n_out)
+                            var depth_d = Float64(cp.depth)
+                            var k_p = link_mass * (0.35 / max(1.0e-5, sub_h_d * sub_h_d))
+                            var k_d = link_mass * (0.9 / max(1.0e-4, sub_h_d))
+                            var fn_mag = max(0.0, k_p * depth_d - k_d * vn)
+                            var f_world = n_out * fn_mag
+                            var vt = v_rel - n_out * vn
+                            var vt_len = vt.length()
+                            if vt_len > 1.0e-5 and col.friction > 0.0:
+                                var ft_mag = min(col.friction * fn_mag, link_mass * vt_len / max(1.0e-4, sub_h_d))
+                                f_world = f_world - vt * (ft_mag / vt_len)
+                            step_ext[li] = step_ext[li] + SpatialVec6(cp_w.cross(f_world), f_world)
+                            if vn < -1.0e-4:
+                                var b_inv_m = Float64(b_inv_mass) if not b_is_static else 0.0
+                                var eff_m = 1.0 / (1.0 / link_mass + b_inv_m)
+                                var j_n = -(1.0 + col.restitution) * vn * eff_m * 0.5
+                                var j_vec = n_out * j_n
+                                self.articulations[ai].apply_world_impulse(li, cp_w, j_vec)
+                                if not b_is_static and bs < len(row_to_solver):
+                                    var sbi = row_to_solver[bs]
+                                    if sbi >= 0:
+                                        var imp_b = (-j_vec).to_vec3() * b_inv_mass
+                                        sbodies.vx[sbi] += imp_b.x
+                                        sbodies.vy[sbi] += imp_b.y
+                                        sbodies.vz[sbi] += imp_b.z
+                                    else:
+                                        self.wake(bs)
+                                        self.apply_impulse_at(bs, (-j_vec).to_vec3(), cp.point)
+                    self.articulations[ai].step(sub_h_d, grav_d, step_ext, substeps=1)
 
         # 6. Convert narrowphase ContactManifolds into solver Manifolds (explicit A->B to B->A normal negation!)
         var solver_manifolds = List[Manifold]()

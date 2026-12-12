@@ -45,7 +45,7 @@ from flint.ecs.world import (
 )
 from flint.audio.foley import ModalFoleyBank
 from flint.physics.aero6dof import Aero6DofConfig, Aero6DofControls, Aero6DofState
-from flint.physics.character import CharacterController, CharacterControllerConfig
+from flint.physics.character import CharacterController, CharacterControllerConfig, resolve_kcc_pair
 from flint.physics.destruction import (
     BlastImpulseRequest,
     DestructibleComponent,
@@ -1222,6 +1222,7 @@ struct CharacterControllerComponent(SerializableComponent):
     var jump_speed: Float32
     var active: Bool
     var parkour_override: Bool
+    var target_half_height: Float32
     # Transient outputs for the current physics tick, in actor and world space respectively.
     var root_motion_local: Vec3
     var root_motion_yaw: Float32
@@ -1241,6 +1242,7 @@ struct CharacterControllerComponent(SerializableComponent):
         self.jump_speed = jump_speed
         self.active = active
         self.parkour_override = False
+        self.target_half_height = Float32(0.0)
         self.root_motion_local = Vec3()
         self.root_motion_yaw = Float32(0.0)
         self.actual_displacement = Vec3()
@@ -2750,7 +2752,7 @@ def _sys_physics_fixed_step(
     if root_system:
         root_system.value()[].sample(world_ptr, res_ptr, pool_ptr, _cmds_ptr, 1)
 
-    # 1. Step CharacterControllers
+    # 1. Step CharacterControllers (crouch/stand resize + move_and_slide + KCC-vs-KCC separation)
     var sync_opt = resources.get_ptr_mut[PhysicsSyncStateResource]()
     var kcc_mask = world.bit_for[CharacterControllerComponent]()
     var kcc_entities = world.query_entities(kcc_mask)
@@ -2762,6 +2764,11 @@ def _sys_physics_fixed_step(
         ref kc = kc_opt.value()[unsafe_offset=0]
         if not kc.active or kc.parkour_override:
             continue
+        if kc.target_half_height > Float32(0.0) and abs(
+            kc.target_half_height - kc.controller.cfg.half_height
+        ) > Float32(1.0e-4):
+            if kc.controller.try_set_capsule_height(physics, kc.target_half_height):
+                kc.config.half_height = kc.controller.cfg.half_height
         var rot = _entity_world_pose(world, e)[1]
         var before = kc.controller.pos
         var previous_yaw = kc.controller.yaw
@@ -2775,6 +2782,46 @@ def _sys_physics_fixed_step(
         kc.root_motion_yaw = Float32(0.0)
         kc.jump_speed = Float32(0.0)
         _write_world_pose_to_local(world, e, new_pos, rot)
+
+    # 1b. Pairwise KCC-vs-KCC solid capsule separation
+    var n_kcc = len(kcc_entities)
+    if n_kcc >= 2:
+        for i in range(n_kcc):
+            var ea = kcc_entities[i]
+            var ka_opt = world.get_ptr_mut[CharacterControllerComponent](ea)
+            if not ka_opt:
+                continue
+            ref ka = ka_opt.value()[unsafe_offset=0]
+            if not ka.active or ka.parkour_override:
+                continue
+            for j in range(i + 1, n_kcc):
+                var eb = kcc_entities[j]
+                var kb_opt = world.get_ptr_mut[CharacterControllerComponent](eb)
+                if not kb_opt:
+                    continue
+                ref kb = kb_opt.value()[unsafe_offset=0]
+                if not kb.active or kb.parkour_override:
+                    continue
+                var before_a = ka.controller.pos
+                var before_b = kb.controller.pos
+                if resolve_kcc_pair(ka.controller, kb.controller):
+                    ka.actual_displacement = ka.actual_displacement + (ka.controller.pos - before_a)
+                    kb.actual_displacement = kb.actual_displacement + (kb.controller.pos - before_b)
+                    var rot_a = _entity_world_pose(world, ea)[1]
+                    var rot_b = _entity_world_pose(world, eb)[1]
+                    _write_world_pose_to_local(world, ea, ka.controller.pos, rot_a)
+                    _write_world_pose_to_local(world, eb, kb.controller.pos, rot_b)
+
+    # 1c. Sync KCC trigger proxies to post-separation world positions
+    for i in range(n_kcc):
+        var e = kcc_entities[i]
+        var kc_opt = world.get_ptr_mut[CharacterControllerComponent](e)
+        if not kc_opt:
+            continue
+        ref kc = kc_opt.value()[unsafe_offset=0]
+        if not kc.active or kc.parkour_override:
+            continue
+        var new_pos = kc.controller.pos
         if sync_opt:
             ref sync = sync_opt.value()[unsafe_offset=0]
             var pid = sync.find_kcc_proxy(e)
@@ -2995,11 +3042,12 @@ def _sys_physics_destruction(
             continue
         var pose = _entity_world_pose(world, e)
         var w_pos = pose[0]
+        var w_rot = pose[1]
         var dc_opt = world.get_ptr_mut[DestructibleComponent](e)
         if not dc_opt:
             continue
         ref dc = dc_opt.value()[unsafe_offset=0]
-        dc.ensure_cluster(w_pos)
+        dc.ensure_cluster(w_pos, w_rot)
 
         # Snapshot pre-blast detached & standing-proxy state
         var n_shards = len(dc.cluster.shards)
@@ -3009,16 +3057,18 @@ def _sys_physics_destruction(
             was_detached[si] = dc.cluster.shards[si].detached
             prev_static_bids[si] = dc.cluster.shards[si].static_body_id
 
+        var inv_rot = w_rot.conjugate()
         var any_new = False
         for bi in range(len(blasts)):
             ref bl = blasts[bi]
-            # Coarse AABB-sphere overlap check
-            var lo = w_pos - dc.half_extents
-            var hi = w_pos + dc.half_extents
-            var cx = max(lo.x, min(hi.x, bl.origin.x))
-            var cy = max(lo.y, min(hi.y, bl.origin.y))
-            var cz = max(lo.z, min(hi.z, bl.origin.z))
-            var d2 = (Vec3(cx, cy, cz) - bl.origin).length_squared()
+            # Coarse OBB-sphere overlap check in rotated entity local frame
+            var rel_origin = inv_rot.rotate(bl.origin - w_pos)
+            var lo = -dc.half_extents
+            var hi = dc.half_extents
+            var cx = max(lo.x, min(hi.x, rel_origin.x))
+            var cy = max(lo.y, min(hi.y, rel_origin.y))
+            var cz = max(lo.z, min(hi.z, rel_origin.z))
+            var d2 = (Vec3(cx, cy, cz) - rel_origin).length_squared()
             if d2 > bl.radius * bl.radius:
                 continue
 

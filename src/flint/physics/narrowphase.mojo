@@ -2354,17 +2354,19 @@ def collide_convex_sphere(
     hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
     center_s: Vec3, radius_s: Float32,
     body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
 ) -> ContactManifold:
     """Direct ConvexHull vs Sphere narrowphase using GJK closest-point + merged face penetration."""
     var m = ContactManifold(body_a, body_b)
     if len(hull.vertices) == 0 or radius_s <= Float32(0.0):
         return m^
+    var pad = max(Float32(0.0), speculative_dist)
     var pt_verts = List[Vec3](capacity=1)
     pt_verts.append(Vec3())
     var pt_hull = ConvexHull(pt_verts)
     var gjk = gjk_distance_convex_convex(hull, pos_h, rot_h, pt_hull, center_s, Quat())
     if not gjk.overlapping:
-        if gjk.distance < radius_s:
+        if gjk.distance < radius_s + pad:
             var n = gjk.normal_a_to_b
             var depth = radius_s - gjk.distance
             var cp = gjk.point_a + n * (depth * Float32(0.5))
@@ -2386,7 +2388,7 @@ def collide_convex_sphere(
                 best_fid = f.face_id
         var wn = rot_h.rotate(best_n).normalized()
         var depth = radius_s - best_sep
-        if depth > Float32(0.0):
+        if depth > -pad:
             m.add_point(center_s - wn * (radius_s - depth * Float32(0.5)), wn, depth, best_fid)
         return m^
     # Fallback without topology
@@ -2401,11 +2403,13 @@ def collide_convex_capsule(
     hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
     cap_a: Vec3, cap_b: Vec3, radius_c: Float32,
     body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
 ) -> ContactManifold:
     """Direct ConvexHull vs Capsule narrowphase using GJK closest-point against capsule segment."""
     var m = ContactManifold(body_a, body_b)
     if len(hull.vertices) == 0 or radius_c <= Float32(0.0):
         return m^
+    var pad = max(Float32(0.0), speculative_dist)
     var mid = (cap_a + cap_b) * Float32(0.5)
     var seg_verts = List[Vec3](capacity=2)
     seg_verts.append(cap_a - mid)
@@ -2413,13 +2417,13 @@ def collide_convex_capsule(
     var seg_hull = ConvexHull(seg_verts)
     var gjk = gjk_distance_convex_convex(hull, pos_h, rot_h, seg_hull, mid, Quat())
     if not gjk.overlapping:
-        if gjk.distance < radius_c:
+        if gjk.distance < radius_c + pad:
             var n = gjk.normal_a_to_b
             var depth = radius_c - gjk.distance
             var cp = gjk.point_a + n * (depth * Float32(0.5))
             m.add_point(cp, n, depth, 2)
         return m^
-    # Segment penetrates hull: fallback to endpoint sphere contacts + convex-segment EPA
+    # Segment penetrates hull: fallback to convex-segment EPA
     var m_epa = collide_convex_convex(hull, pos_h, rot_h, seg_hull, mid, Quat(), body_a, body_b)
     if m_epa.has_collision:
         for pi in range(m_epa.count):
@@ -2432,8 +2436,10 @@ def collide_convex_box(
     hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
     pos_b: Vec3, rot_b: Quat, half_b: Vec3,
     body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
 ) -> ContactManifold:
-    """Direct ConvexHull vs oriented Box narrowphase with persistent 6-face box topology."""
+    """Direct ConvexHull vs oriented Box narrowphase with persistent 6-face box topology
+    and optional speculative distance margin."""
     var bverts = List[Vec3](capacity=8)
     bverts.append(Vec3(-half_b.x, -half_b.y, -half_b.z))
     bverts.append(Vec3(half_b.x, -half_b.y, -half_b.z))
@@ -2455,4 +2461,10 @@ def collide_convex_box(
     for k in range(36):
         bindices.append(Int32(tris[k]))
     var box_hull = ConvexHull(bverts, bindices)
-    return collide_convex_convex(hull, pos_h, rot_h, box_hull, pos_b, rot_b, body_a, body_b)
+    var m = collide_convex_convex(hull, pos_h, rot_h, box_hull, pos_b, rot_b, body_a, body_b)
+    if not m.has_collision and speculative_dist > Float32(0.0):
+        var gjk = gjk_distance_convex_convex(hull, pos_h, rot_h, box_hull, pos_b, rot_b)
+        if not gjk.overlapping and gjk.distance < speculative_dist:
+            var cp = (gjk.point_a + gjk.point_b) * Float32(0.5)
+            m.add_point(cp, gjk.normal_a_to_b, -gjk.distance, 3)
+    return m^

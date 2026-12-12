@@ -29,7 +29,8 @@ from flint.app.engine_app import (
     STAGE_FIXED_UPDATE,
 )
 from flint.assets.json import JsonDocument, parse_json
-from flint.ai.agent_env import ActionSpec, AgentEnv
+from flint.ai.agent_env import ActionSpec, AgentEnv, MultiAgentEnv
+from flint.ai.arena import SelfPlayLeague, VecAgentEnv
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
@@ -3966,4 +3967,440 @@ struct GymAgentEnvBridge[E: AgentEnv](Movable):
             total_rew += sr.reward
             steps += 1
         return (total_rew, steps, sr.is_done())
+
+
+# ---------------------------------------------------------------------------
+# Masked Categorical Softmax Helper + VecPolicyTrainer & LeaguePolicy Bridge
+# ---------------------------------------------------------------------------
+
+
+def _masked_softmax_probs(
+    logits: List[Float32],
+    mask: List[Bool],
+    n_act: Int,
+    mut probs_out: List[Float32],
+):
+    """Computes numerically stable masked Categorical probabilities over `0..n_act-1`."""
+    var max_l = Float32(-1.0e30)
+    var any_legal = False
+    for a in range(n_act):
+        var legal = True if a >= len(mask) else mask[a]
+        if legal:
+            any_legal = True
+            var v = logits[a] if a < len(logits) else Float32(0.0)
+            if isfinite(v) and v > max_l:
+                max_l = v
+    var sum_e = Float32(0.0)
+    for a in range(n_act):
+        var legal = (not any_legal) or (a >= len(mask) or mask[a])
+        if legal:
+            var v = logits[a] if a < len(logits) else Float32(0.0)
+            var ev = exp(_clamp(v - (max_l if any_legal else Float32(0.0)), Float32(-30.0), Float32(0.0)))
+            probs_out[a] = ev
+            sum_e += ev
+        else:
+            probs_out[a] = Float32(0.0)
+    var inv_s = Float32(1.0) / max(Float32(1.0e-12), sum_e)
+    for a in range(n_act):
+        probs_out[a] *= inv_s
+
+
+def _sample_categorical(probs: List[Float32], n_act: Int, mut rng: UInt32) -> Int:
+    var u = _xorshift32(rng)
+    var acc = Float32(0.0)
+    var last_nz = 0
+    for a in range(n_act):
+        if probs[a] > Float32(0.0):
+            last_nz = a
+            acc += probs[a]
+            if u <= acc:
+                return a
+    return last_nz
+
+
+struct LeaguePolicy(Copyable, Movable):
+    """Named neural policy snapshot usable inside `SelfPlayLeague` / `LeaguePolicyBridge`."""
+
+    var name: String
+    var policy: NeuralPolicyComponent
+    var frozen: Bool
+    var elo_index: Int
+
+    def __init__(
+        out self,
+        name: String,
+        var policy: NeuralPolicyComponent,
+        frozen: Bool = True,
+        elo_index: Int = -1,
+    ):
+        self.name = name
+        self.policy = policy^
+        self.frozen = frozen
+        self.elo_index = elo_index
+
+    def select_action(
+        self,
+        obs: List[Float32],
+        mask: List[Bool],
+        mut rng: UInt32,
+        deterministic: Bool = False,
+    ) -> Tuple[Int, Float32]:
+        """Evaluates `self.policy` with action-mask enforcement, returning `(action, log_prob)`."""
+        var n_act = max(1, self.policy.act_dim)
+        var p_obs = List[Float32](length=self.policy.obs_dim, fill=Float32(0.0))
+        for i in range(min(self.policy.obs_dim, len(obs))):
+            p_obs[i] = obs[i]
+        var logits = List[Float32](length=n_act, fill=Float32(0.0))
+        self.policy.evaluate_into(p_obs, logits)
+        var probs = List[Float32](length=n_act, fill=Float32(0.0))
+        _masked_softmax_probs(logits, mask, n_act, probs)
+        var act = 0
+        if deterministic:
+            var best_p = Float32(-1.0)
+            for a in range(n_act):
+                if probs[a] > best_p:
+                    best_p = probs[a]
+                    act = a
+        else:
+            act = _sample_categorical(probs, n_act, rng)
+        var lp = log(max(Float32(1.0e-8), probs[act]))
+        return (act, lp)
+
+
+struct VecPolicyTrainer(Movable):
+    """Bridges `VecAgentEnv` and `MultiAgentEnv` onto `PpoAmpTrainer` for closed-loop
+    masked Categorical PPO training with GAE and Adam weight updates."""
+
+    var trainer: PpoAmpTrainer
+    var gamma: Float32
+    var gae_lambda: Float32
+    var total_env_steps: Int
+    var updates_run: Int
+
+    def __init__(
+        out self,
+        obs_dim: Int,
+        act_dim: Int,
+        hid_dim: Int = GYM_DEFAULT_HIDDEN,
+        lr_actor: Float32 = 3.0e-3,
+        lr_critic: Float32 = 5.0e-3,
+        seed: UInt32 = 1337,
+    ):
+        self.trainer = PpoAmpTrainer(
+            obs_dim=max(1, obs_dim),
+            act_dim=max(1, act_dim),
+            hid_dim=max(4, hid_dim),
+            lr_actor=lr_actor,
+            lr_critic=lr_critic,
+            seed=seed,
+        )
+        self.gamma = Float32(0.99)
+        self.gae_lambda = Float32(0.95)
+        self.total_env_steps = 0
+        self.updates_run = 0
+
+    def export_league_policy(self, name: String, frozen: Bool = True) -> LeaguePolicy:
+        return LeaguePolicy(name, self.trainer.export_policy_component(), frozen=frozen)
+
+    def _ppo_update_discrete(
+        mut self,
+        obs_buf: List[Float32],
+        mask_buf: List[List[Bool]],
+        act_buf: List[Int],
+        old_lp_buf: List[Float32],
+        rew_buf: List[Float32],
+        val_buf: List[Float32],
+        done_buf: List[Bool],
+        n_steps: Int,
+        n_envs: Int,
+        ppo_epochs: Int,
+    ) -> GymTrainMetrics:
+        var obs_dim = self.trainer.obs_dim
+        var act_dim = self.trainer.act_dim
+        var hid_dim = self.trainer.hid_dim
+        var total_samples = n_steps * n_envs
+        var adv = List[Float32](length=total_samples, fill=Float32(0.0))
+        var ret = List[Float32](length=total_samples, fill=Float32(0.0))
+
+        # GAE(lambda) per vectorized env stream
+        for e in range(n_envs):
+            var gae = Float32(0.0)
+            for t in range(n_steps - 1, -1, -1):
+                var idx = t * n_envs + e
+                var non_term = Float32(0.0) if done_buf[idx] else Float32(1.0)
+                var next_v = val_buf[(t + 1) * n_envs + e] if (t + 1 < n_steps) else Float32(0.0)
+                var delta = rew_buf[idx] + self.gamma * next_v * non_term - val_buf[idx]
+                gae = delta + self.gamma * self.gae_lambda * non_term * gae
+                adv[idx] = gae
+                ret[idx] = gae + val_buf[idx]
+
+        # Normalize advantages
+        var mean_a = Float32(0.0)
+        var mean_r = Float32(0.0)
+        for i in range(total_samples):
+            mean_a += adv[i]
+            mean_r += rew_buf[i]
+        var inv_n = Float32(1.0) / Float32(max(1, total_samples))
+        mean_a *= inv_n
+        mean_r *= inv_n
+        var var_a = Float32(0.0)
+        for i in range(total_samples):
+            var d = adv[i] - mean_a
+            var_a += d * d
+        var inv_std = Float32(1.0) / max(Float32(1.0e-5), sqrt(var_a * inv_n))
+        for i in range(total_samples):
+            adv[i] = (adv[i] - mean_a) * inv_std
+
+        var h0_a = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var h1_a = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var logits = List[Float32](length=act_dim, fill=Float32(0.0))
+        var probs = List[Float32](length=act_dim, fill=Float32(0.0))
+        var d_logits = List[Float32](length=act_dim, fill=Float32(0.0))
+
+        var h0_c = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var h1_c = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var val_out = List[Float32](length=1, fill=Float32(0.0))
+        var d_val = List[Float32](length=1, fill=Float32(0.0))
+
+        var g_actor = List[Float32](length=self.trainer.actor.total_params(), fill=Float32(0.0))
+        var g_critic = List[Float32](length=self.trainer.critic.total_params(), fill=Float32(0.0))
+
+        var last_p_loss = Float32(0.0)
+        var last_v_loss = Float32(0.0)
+        var last_kl = Float32(0.0)
+        var eps = self.trainer.clip_eps
+        var ent_c = self.trainer.entropy_coef
+        var n_ep = max(1, ppo_epochs)
+
+        for _ in range(n_ep):
+            for k in range(len(g_actor)):
+                g_actor[k] = Float32(0.0)
+            for k in range(len(g_critic)):
+                g_critic[k] = Float32(0.0)
+            var p_loss_acc = Float32(0.0)
+            var v_loss_acc = Float32(0.0)
+            var kl_acc = Float32(0.0)
+            for idx in range(total_samples):
+                var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
+                self.trainer.actor.forward_into(x_ptr, h0_a, h1_a, logits)
+                _masked_softmax_probs(logits, mask_buf[idx], act_dim, probs)
+                var a_taken = max(0, min(act_dim - 1, act_buf[idx]))
+                var new_lp = log(max(Float32(1.0e-8), probs[a_taken]))
+                var kl = old_lp_buf[idx] - new_lp
+                kl_acc += abs(kl)
+                var ratio = exp(_clamp(new_lp - old_lp_buf[idx], Float32(-10.0), Float32(10.0)))
+                var a_val = adv[idx]
+                var s1 = ratio * a_val
+                var r_clip = _clamp(ratio, Float32(1.0) - eps, Float32(1.0) + eps)
+                var s2 = r_clip * a_val
+                var clipped = (a_val >= Float32(0.0) and ratio > Float32(1.0) + eps) or (
+                    a_val < Float32(0.0) and ratio < Float32(1.0) - eps
+                )
+                p_loss_acc += -min(s1, s2)
+                var coeff = Float32(0.0) if clipped else (-ratio * a_val * inv_n)
+                for a in range(act_dim):
+                    var one_hot = Float32(1.0) if a == a_taken else Float32(0.0)
+                    var p_a = probs[a]
+                    var g_ent = Float32(0.0)
+                    if p_a > Float32(1.0e-7):
+                        g_ent = ent_c * inv_n * p_a * (log(p_a) + Float32(1.0))
+                    d_logits[a] = coeff * (one_hot - p_a) + g_ent
+                self.trainer.actor.backward_accum(x_ptr, h0_a, h1_a, d_logits, g_actor)
+
+                self.trainer.critic.forward_into(x_ptr, h0_c, h1_c, val_out)
+                var v_err = val_out[0] - ret[idx]
+                v_loss_acc += Float32(0.5) * v_err * v_err
+                d_val[0] = v_err * inv_n
+                self.trainer.critic.backward_accum(x_ptr, h0_c, h1_c, d_val, g_critic)
+
+            self.trainer.actor.adam_update(g_actor, self.trainer.lr_actor)
+            self.trainer.critic.adam_update(g_critic, self.trainer.lr_critic)
+            last_p_loss = p_loss_acc * inv_n
+            last_v_loss = v_loss_acc * inv_n
+            last_kl = kl_acc * inv_n
+
+        self.trainer.iteration += 1
+        self.updates_run += 1
+        self.total_env_steps += total_samples
+        return GymTrainMetrics(
+            self.trainer.iteration,
+            mean_r,
+            Float32(0.0),
+            last_p_loss,
+            last_v_loss,
+            Float32(0.0),
+            last_kl,
+            self.total_env_steps,
+        )
+
+    def train_iteration[E: AgentEnv](
+        mut self,
+        mut vec_env: VecAgentEnv[E],
+        horizon: Int = 16,
+        ppo_epochs: Int = 2,
+        base_seed: UInt64 = 100,
+        pool_address: Int = 0,
+    ) -> GymTrainMetrics:
+        """Runs a vectorized masked-Categorical PPO rollout & Adam update over `VecAgentEnv`."""
+        var n_envs = vec_env.num_envs()
+        var n_steps = max(2, horizon)
+        var obs_dim = self.trainer.obs_dim
+        var act_dim = self.trainer.act_dim
+        var hid_dim = self.trainer.hid_dim
+        var total = n_steps * n_envs
+
+        var obs_buf = List[Float32](length=total * obs_dim, fill=Float32(0.0))
+        var mask_buf = List[List[Bool]](capacity=total)
+        var act_buf = List[Int](length=total, fill=0)
+        var old_lp_buf = List[Float32](length=total, fill=Float32(0.0))
+        var rew_buf = List[Float32](length=total, fill=Float32(0.0))
+        var val_buf = List[Float32](length=total, fill=Float32(0.0))
+        var done_buf = List[Bool](length=total, fill=False)
+
+        var batch = vec_env.reset_all(base_seed)
+        var h0 = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var h1 = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var logits = List[Float32](length=act_dim, fill=Float32(0.0))
+        var probs = List[Float32](length=act_dim, fill=Float32(0.0))
+        var v_out = List[Float32](length=1, fill=Float32(0.0))
+
+        for t in range(n_steps):
+            var step_acts = List[Int](capacity=n_envs)
+            for e in range(n_envs):
+                var idx = t * n_envs + e
+                var dst_off = idx * obs_dim
+                var src_off = e * vec_env.obs_dim
+                var copy_n = min(obs_dim, vec_env.obs_dim)
+                for d in range(copy_n):
+                    obs_buf[dst_off + d] = batch.obs[src_off + d]
+                var m_copy = batch.masks[e].copy()
+                var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + dst_off * 4)
+                self.trainer.actor.forward_into(x_ptr, h0, h1, logits)
+                _masked_softmax_probs(logits, m_copy, act_dim, probs)
+                var a = _sample_categorical(probs, act_dim, self.trainer.rng_state)
+                act_buf[idx] = a
+                old_lp_buf[idx] = log(max(Float32(1.0e-8), probs[a]))
+                self.trainer.critic.forward_into(x_ptr, h0, h1, v_out)
+                val_buf[idx] = v_out[0]
+                mask_buf.append(m_copy^)
+                step_acts.append(a)
+            batch = vec_env.step_batch(step_acts, pool_address, auto_reset=True)
+            for e in range(n_envs):
+                var idx = t * n_envs + e
+                rew_buf[idx] = batch.rewards[e]
+                done_buf[idx] = batch.dones[e]
+
+        return self._ppo_update_discrete(
+            obs_buf, mask_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, n_steps, n_envs, ppo_epochs
+        )
+
+
+struct LeaguePolicyBridge(Movable):
+    """Closed-loop neural self-play league connecting `SelfPlayLeague` Elo/Glicko-1 matchmaking
+    with frozen/active `LeaguePolicy` snapshots trained by `VecPolicyTrainer` (`PpoAmpTrainer`)."""
+
+    var league: SelfPlayLeague
+    var policies: List[LeaguePolicy]
+    var rng_state: UInt32
+
+    def __init__(out self, seed: UInt64 = 2026):
+        self.league = SelfPlayLeague(seed)
+        self.policies = List[LeaguePolicy]()
+        self.rng_state = UInt32((seed ^ UInt64(0x5E1F91A7)) & UInt64(0xFFFFFFFF))
+        if self.rng_state == 0:
+            self.rng_state = UInt32(0x12345678)
+
+    def register_policy(mut self, var lp: LeaguePolicy, initial_elo: Float64 = 1200.0) -> Int:
+        var idx = self.league.register_player(lp.name, len(self.policies), initial_elo)
+        lp.elo_index = idx
+        self.policies.append(lp^)
+        return idx
+
+    def snapshot_from_trainer(
+        mut self, name: String, trainer: VecPolicyTrainer, initial_elo: Float64 = 1200.0
+    ) -> Int:
+        return self.register_policy(trainer.export_league_policy(name, frozen=True), initial_elo)
+
+    def run_neural_self_play[M: MultiAgentEnv](
+        mut self,
+        mut env: M,
+        mut focal_trainer: VecPolicyTrainer,
+        focal_idx: Int,
+        rounds: Int = 4,
+        max_steps: Int = 48,
+        ppo_epochs: Int = 2,
+        base_seed: UInt64 = 8000,
+    ) -> GymTrainMetrics:
+        """Executes closed-loop neural self-play rounds in `MultiAgentEnv`: pits `focal_trainer`
+        against Elo-matched `LeaguePolicy` snapshots, updates focal actor/critic weights via PPO,
+        refreshes `self.policies[focal_idx]`, and records real Elo/Glicko-1 match outcomes."""
+        var n_pol = len(self.policies)
+        if n_pol < 2 or focal_idx < 0 or focal_idx >= n_pol:
+            return GymTrainMetrics(0, Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), 0)
+
+        var obs_dim = focal_trainer.trainer.obs_dim
+        var act_dim = focal_trainer.trainer.act_dim
+        var hid_dim = focal_trainer.trainer.hid_dim
+        var obs_buf = List[Float32]()
+        var mask_buf = List[List[Bool]]()
+        var act_buf = List[Int]()
+        var old_lp_buf = List[Float32]()
+        var rew_buf = List[Float32]()
+        var val_buf = List[Float32]()
+        var done_buf = List[Bool]()
+
+        var h0 = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var h1 = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var logits = List[Float32](length=act_dim, fill=Float32(0.0))
+        var probs = List[Float32](length=act_dim, fill=Float32(0.0))
+        var v_out = List[Float32](length=1, fill=Float32(0.0))
+        var x_tmp = List[Float32](length=obs_dim, fill=Float32(0.0))
+
+        for r_i in range(max(1, rounds)):
+            var pair = self.league.select_matchmaking_pair(focal_idx)
+            var opp_idx = pair[1] if pair[0] == focal_idx else pair[0]
+            var st = env.reset_multi(base_seed + UInt64(r_i * 67 + 11))
+            for _ in range(max(1, max_steps)):
+                if st.all_done():
+                    break
+                # Focal player 0 uses focal_trainer live actor/critic
+                for d in range(obs_dim):
+                    x_tmp[d] = st.observations[0][d] if d < len(st.observations[0]) else Float32(0.0)
+                    obs_buf.append(x_tmp[d])
+                var m0 = st.action_masks[0].copy()
+                var x_ptr = FP(unsafe_from_address=Int(x_tmp.unsafe_ptr()))
+                focal_trainer.trainer.actor.forward_into(x_ptr, h0, h1, logits)
+                _masked_softmax_probs(logits, m0, act_dim, probs)
+                var a0 = _sample_categorical(probs, act_dim, focal_trainer.trainer.rng_state)
+                var lp0 = log(max(Float32(1.0e-8), probs[a0]))
+                focal_trainer.trainer.critic.forward_into(x_ptr, h0, h1, v_out)
+                # Opponent player 1 uses frozen LeaguePolicy neural snapshot
+                var opp_res = self.policies[opp_idx].select_action(
+                    st.observations[1], st.action_masks[1], self.rng_state, deterministic=False
+                )
+                var a1 = opp_res[0]
+                var acts: List[Int] = [a0, a1]
+                st = env.step_joint(acts)
+                mask_buf.append(m0^)
+                act_buf.append(a0)
+                old_lp_buf.append(lp0)
+                rew_buf.append(st.rewards[0] if len(st.rewards) > 0 else Float32(0.0))
+                val_buf.append(v_out[0])
+                done_buf.append(st.all_done())
+            var sc_focal = 0.5
+            if st.winner == 0:
+                sc_focal = 1.0
+            elif st.winner == 1:
+                sc_focal = 0.0
+            self.league.record_match(focal_idx, opp_idx, sc_focal)
+
+        var n_samples = len(act_buf)
+        if n_samples == 0:
+            return GymTrainMetrics(0, Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), 0)
+        var metrics = focal_trainer._ppo_update_discrete(
+            obs_buf, mask_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, n_samples, 1, ppo_epochs
+        )
+        # Keep the league entry for focal_idx synchronized with updated actor weights
+        self.policies[focal_idx].policy = focal_trainer.trainer.export_policy_component()
+        return metrics
 
