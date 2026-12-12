@@ -360,6 +360,14 @@ struct CVarRegistry(Resource, Copyable, Movable):
             var has_b = e.flag
             var lo = 0.0 if e.flag else -1.0e30
             var hi = 1.0 if e.flag else 1.0e30
+            if index == CVAR_DEBUG_RANGE:
+                has_b = True
+                lo = 0.0
+                hi = 200.0
+            elif index == CVAR_TERRAIN_MESH_BUDGET:
+                has_b = True
+                lo = 1.0
+                hi = 64.0
             self.values.append(v)
             self.int_values.append(iv)
             self.str_values.append(show_value(v))
@@ -393,6 +401,48 @@ struct CVarRegistry(Resource, Copyable, Movable):
         if index < 0 or index >= len(self.metas):
             return CVarMeta("", CVAR_TYPE_FLOAT, CVAR_FLAG_NONE, 0, 0, "", 0.0, 0.0, False, "")
         return self.metas[index].copy()
+
+    def slider_bounds(self, index: Int) -> Tuple[Float32, Float32, Float32]:
+        """Returns `(min_val, max_val, step)` derived directly from `CVarMeta`."""
+        if index < 0 or index >= len(self.metas):
+            return (Float32(0.0), Float32(1.0), Float32(1.0))
+        ref m = self.metas[index]
+        if m.kind == CVAR_TYPE_BOOL:
+            return (Float32(0.0), Float32(1.0), Float32(1.0))
+        var lo = Float32(m.min_val) if m.has_bounds else Float32(0.0)
+        var hi = Float32(m.max_val) if m.has_bounds else max(Float32(100.0), abs(m.default_f32) * Float32(2.0) + Float32(1.0))
+        var step = Float32(1.0)
+        if index == CVAR_DEBUG_RANGE:
+            step = Float32(5.0)
+        elif m.kind == CVAR_TYPE_INT:
+            var span = hi - lo
+            step = Float32(256.0) if span >= Float32(1024.0) else Float32(1.0)
+        else:
+            var span = hi - lo
+            if span <= Float32(2.0):
+                step = Float32(0.05)
+            elif span <= Float32(16.0):
+                step = Float32(0.25)
+            elif span >= Float32(100.0):
+                step = Float32(5.0)
+        return (lo, hi, step)
+
+    def interactive_slider_indices(self) -> List[Int]:
+        """Canonical ordered CVar indices exposed to interactive dev overlays."""
+        var out = List[Int](capacity=16)
+        out.append(CVAR_DEBUG_DRAW)
+        out.append(CVAR_DEBUG_RANGE)
+        out.append(CVAR_TERRAIN_GPU_MESH)
+        out.append(CVAR_TERRAIN_MESH_BUDGET)
+        out.append(CVAR_PARTICLES_GPU)
+        out.append(CVAR_SKIN_GPU)
+        out.append(CVAR_FX_SPEED_LINES)
+        for i in range(CVAR_COUNT, len(self.metas)):
+            ref m = self.metas[i]
+            if (m.flags & CVAR_FLAG_RENDERER) != 0 and (m.flags & CVAR_FLAG_READONLY) == 0:
+                if m.kind != CVAR_TYPE_STRING:
+                    out.append(i)
+        return out^
 
     def find(self, name: String) -> Int:
         """O(1) hash lookup by CVar name; returns -1 if unregistered."""

@@ -214,11 +214,12 @@ def export_usda(
     var s = String('#usda 1.0\n(\n    upAxis = "Y"\n    metersPerUnit = 1.0\n    defaultPrim = "Root"\n)\n\n')
     s += 'def Xform "Root"\n{\n'
 
-    # Materials (`UsdPreviewSurface`)
+    # Materials (`UsdShadeMaterial` + `UsdPreviewSurface` + `UsdUVTexture`)
     for mi in range(len(materials)):
         ref mat = materials[mi]
         var mname = _sanitize_prim_name(mat.name, "Material_" + String(mi))
         s += '    def Material "' + mname + '"\n    {\n'
+        s += '        token outputs:surface.connect = </Root/' + mname + '/PreviewSurface.outputs:surface>\n'
         s += '        def Shader "PreviewSurface"\n        {\n'
         s += '            uniform token info:id = "UsdPreviewSurface"\n'
         s += (
@@ -230,7 +231,11 @@ def export_usda(
             + String(Float64(mat.base_color.z))
             + ")\n"
         )
+        if mat.albedo_tex.rel_path.byte_length() > 0:
+            s += '            color3f inputs:diffuseColor.connect = </Root/' + mname + '/AlbedoTex.outputs:rgb>\n'
         s += "            float inputs:roughness = " + String(Float64(mat.roughness)) + "\n"
+        if mat.orm_tex.rel_path.byte_length() > 0:
+            s += '            float inputs:roughness.connect = </Root/' + mname + '/OrmTex.outputs:g>\n'
         s += "            float inputs:metallic = " + String(Float64(mat.metallic)) + "\n"
         s += "            float inputs:opacity = " + String(Float64(mat.opacity)) + "\n"
         s += (
@@ -242,7 +247,36 @@ def export_usda(
             + String(Float64(mat.emissive.z))
             + ")\n"
         )
-        s += "        }\n    }\n"
+        if mat.emissive_tex.rel_path.byte_length() > 0:
+            s += '            color3f inputs:emissiveColor.connect = </Root/' + mname + '/EmissiveTex.outputs:rgb>\n'
+        if mat.normal_tex.rel_path.byte_length() > 0:
+            s += '            normal3f inputs:normal.connect = </Root/' + mname + '/NormalTex.outputs:rgb>\n'
+        s += "        }\n"
+        if mat.albedo_tex.rel_path.byte_length() > 0:
+            s += '        def Shader "AlbedoTex"\n        {\n'
+            s += '            uniform token info:id = "UsdUVTexture"\n'
+            s += '            asset inputs:file = @' + mat.albedo_tex.rel_path + '@\n'
+            s += '            token inputs:sourceColorSpace = "sRGB"\n'
+            s += "        }\n"
+        if mat.normal_tex.rel_path.byte_length() > 0:
+            s += '        def Shader "NormalTex"\n        {\n'
+            s += '            uniform token info:id = "UsdUVTexture"\n'
+            s += '            asset inputs:file = @' + mat.normal_tex.rel_path + '@\n'
+            s += '            token inputs:sourceColorSpace = "raw"\n'
+            s += "        }\n"
+        if mat.orm_tex.rel_path.byte_length() > 0:
+            s += '        def Shader "OrmTex"\n        {\n'
+            s += '            uniform token info:id = "UsdUVTexture"\n'
+            s += '            asset inputs:file = @' + mat.orm_tex.rel_path + '@\n'
+            s += '            token inputs:sourceColorSpace = "raw"\n'
+            s += "        }\n"
+        if mat.emissive_tex.rel_path.byte_length() > 0:
+            s += '        def Shader "EmissiveTex"\n        {\n'
+            s += '            uniform token info:id = "UsdUVTexture"\n'
+            s += '            asset inputs:file = @' + mat.emissive_tex.rel_path + '@\n'
+            s += '            token inputs:sourceColorSpace = "sRGB"\n'
+            s += "        }\n"
+        s += "    }\n"
 
     # Meshes (`UsdGeomMesh`)
     for mi in range(len(model.meshes)):
@@ -440,6 +474,7 @@ def import_usda(text: String) -> UsdScene:
     var cur_mesh = NativeMesh()
     var cur_counts = List[Int]()
     var cur_mat = FlmatAsset()
+    var cur_shader_name = String()
     var cur_cam = UsdCamera()
     var cur_skel = UsdSkeletonData()
 
@@ -538,30 +573,54 @@ def import_usda(text: String) -> UsdScene:
                 if slash >= 0 and gt > slash:
                     cur_mesh.material_name = String(rhs[byte=slash + 1:gt])
         elif mode == 2:
+            if trimmed.startswith("def Shader "):
+                cur_shader_name = _extract_quoted_str(trimmed)
+                continue
             var eq = trimmed.find("=")
             if eq < 0:
                 continue
             var rhs = String(trimmed[byte=eq + 1:trimmed.byte_length()])
-            if trimmed.find("inputs:diffuseColor") >= 0:
+            if trimmed.find("inputs:diffuseColor") >= 0 and trimmed.find(".connect") < 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 3:
                     cur_mat.base_color = Vec3(fs[0], fs[1], fs[2])
-            elif trimmed.find("inputs:roughness") >= 0:
+            elif trimmed.find("inputs:roughness") >= 0 and trimmed.find(".connect") < 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 1:
                     cur_mat.roughness = fs[0]
-            elif trimmed.find("inputs:metallic") >= 0:
+            elif trimmed.find("inputs:metallic") >= 0 and trimmed.find(".connect") < 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 1:
                     cur_mat.metallic = fs[0]
-            elif trimmed.find("inputs:opacity") >= 0:
+            elif trimmed.find("inputs:opacity") >= 0 and trimmed.find(".connect") < 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 1:
                     cur_mat.opacity = fs[0]
-            elif trimmed.find("inputs:emissiveColor") >= 0:
+            elif trimmed.find("inputs:emissiveColor") >= 0 and trimmed.find(".connect") < 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 3:
                     cur_mat.emissive = Vec3(fs[0], fs[1], fs[2])
+            elif trimmed.find("inputs:file") >= 0:
+                var at0 = rhs.find("@")
+                var path_val = String()
+                if at0 >= 0:
+                    var rest = String(rhs[byte=at0 + 1:rhs.byte_length()])
+                    var at1 = rest.find("@")
+                    if at1 > 0:
+                        path_val = String(rest[byte=0:at1])
+                if path_val.byte_length() == 0:
+                    path_val = _extract_quoted_str(rhs)
+                if path_val.byte_length() > 0:
+                    var tref = AssetRef.from_path(path_val, ASSET_KIND_TEXTURE)
+                    var sn = cur_shader_name.lower()
+                    if sn.find("normal") >= 0 or sn.find("bump") >= 0:
+                        cur_mat.normal_tex = tref^
+                    elif sn.find("orm") >= 0 or sn.find("rough") >= 0 or sn.find("metal") >= 0 or sn.find("occl") >= 0:
+                        cur_mat.orm_tex = tref^
+                    elif sn.find("emiss") >= 0:
+                        cur_mat.emissive_tex = tref^
+                    else:
+                        cur_mat.albedo_tex = tref^
         elif mode == 3:
             var eq = trimmed.find("=")
             if eq < 0:
@@ -631,6 +690,7 @@ comptime _CRATE_TYPE_TOKEN: UInt64 = 10
 comptime _CRATE_TYPE_VEC2F: UInt64 = 17
 comptime _CRATE_TYPE_VEC3F: UInt64 = 20
 comptime _CRATE_TYPE_MATRIX4D: UInt64 = 24
+comptime _CRATE_TYPE_ASSET_PATH: UInt64 = 38
 
 comptime _CRATE_FLAG_COMPRESSED: UInt64 = UInt64(1) << UInt64(61)
 comptime _CRATE_FLAG_INLINED: UInt64 = UInt64(1) << UInt64(62)
@@ -638,9 +698,189 @@ comptime _CRATE_FLAG_ARRAY: UInt64 = UInt64(1) << UInt64(63)
 comptime _CRATE_PAYLOAD_MASK: UInt64 = (UInt64(1) << UInt64(48)) - UInt64(1)
 
 comptime _CRATE_SPEC_ATTRIBUTE: UInt32 = 2
+comptime _CRATE_SPEC_RELATIONSHIP: UInt32 = 4
 comptime _CRATE_SPEC_PRIM: UInt32 = 5
 comptime _CRATE_SPEC_PSEUDOROOT: UInt32 = 6
 comptime _CRATE_FIELDSET_END: UInt32 = 0xFFFFFFFF
+
+
+# ---------------------------------------------------------------------------
+# OpenUSD Crate v0.8.0 Integer Compression (Delta + Common + 2-bit Code + LZ4)
+# ---------------------------------------------------------------------------
+
+
+def _crate_int_compress_u32(vals: List[UInt32]) -> Tuple[List[UInt8], Int]:
+    """Encode `UInt32` array with OpenUSD Crate v0.8.0 integer coding + LZ4.
+
+    Returns `(payload_bytes, uncompressed_int_coded_len)`.
+    Layout of int-coded buffer before LZ4:
+      `[Int32 common_delta][ceil(N/4) code bytes (2 bits/elem)][variable delta bytes]`
+    where 2-bit codewords are: `0=common_delta (0B)`, `1=Int8 (1B)`, `2=Int16 (2B)`, `3=Int32 (4B)`.
+    """
+    var n = len(vals)
+    if n == 0:
+        return (List[UInt8](), 0)
+    var deltas = List[Int32](capacity=n)
+    var freq = Dict[Int32, Int]()
+    var prev = UInt32(0)
+    var best_delta = Int32(0)
+    var best_cnt = 0
+    for i in range(n):
+        var d = bitcast[DType.int32](vals[i] - prev)
+        prev = vals[i]
+        deltas.append(d)
+        var cnt = freq.get(d, 0) + 1
+        freq[d] = cnt
+        if cnt > best_cnt:
+            best_cnt = cnt
+            best_delta = d
+
+    var code_bytes = (n + 3) // 4
+    var raw = List[UInt8](capacity=4 + code_bytes + n * 2)
+    _w_i32(raw, best_delta)
+    for _ in range(code_bytes):
+        raw.append(UInt8(0))
+
+    for i in range(n):
+        var d = deltas[i]
+        var code: UInt8
+        if d == best_delta:
+            code = UInt8(0)
+        elif d >= Int32(-128) and d <= Int32(127):
+            code = UInt8(1)
+            raw.append(UInt8(Int(d) & 0xFF))
+        elif d >= Int32(-32768) and d <= Int32(32767):
+            code = UInt8(2)
+            var u16 = Int(d) & 0xFFFF
+            raw.append(UInt8(u16 & 0xFF))
+            raw.append(UInt8((u16 >> 8) & 0xFF))
+        else:
+            code = UInt8(3)
+            _w_i32(raw, d)
+        raw[4 + (i >> 2)] |= code << UInt8((i & 3) * 2)
+
+    var raw_len = len(raw)
+    if raw_len >= 16:
+        var lz = lz4_compress(raw)
+        if len(lz) > 0 and len(lz) < raw_len:
+            return (lz^, raw_len)
+    return (raw^, raw_len)
+
+
+def _crate_write_compressed_u32(mut dst: List[UInt8], vals: List[UInt32]):
+    var enc = _crate_int_compress_u32(vals)
+    _w_u64(dst, UInt64(enc[1]))
+    _w_u64(dst, UInt64(len(enc[0])))
+    for i in range(len(enc[0])):
+        dst.append(enc[0][i])
+
+
+def _crate_read_compressed_u32(
+    data: List[UInt8], cur: Int, end: Int, count: Int
+) -> Tuple[Bool, List[UInt32], Int]:
+    """Decode a Crate v0.8.0 compressed `UInt32` stream; returns `(ok, values, next_cur)`."""
+    if count < 0 or cur < 88 or cur + 16 > end or end > len(data):
+        return (False, List[UInt32](), cur)
+    var raw_len = Int(_r_u64(data, cur))
+    var comp_len = Int(_r_u64(data, cur + 8))
+    var p = cur + 16
+    if count == 0:
+        if raw_len == 0 and comp_len == 0:
+            return (True, List[UInt32](), p)
+        return (False, List[UInt32](), cur)
+    if raw_len <= 0 or comp_len <= 0 or comp_len > raw_len or p + comp_len > end or raw_len > (128 << 20):
+        return (False, List[UInt32](), cur)
+    var raw: List[UInt8]
+    if comp_len == raw_len:
+        raw = List[UInt8](capacity=raw_len)
+        for i in range(raw_len):
+            raw.append(data[p + i])
+    else:
+        var cbuf = List[UInt8](capacity=comp_len)
+        for i in range(comp_len):
+            cbuf.append(data[p + i])
+        raw = lz4_decompress(cbuf, raw_len)
+        if len(raw) != raw_len:
+            return (False, List[UInt32](), cur)
+    var code_bytes = (count + 3) // 4
+    if len(raw) < 4 + code_bytes:
+        return (False, List[UInt32](), cur)
+    var common_delta = _r_i32(raw, 0)
+    var vcur = 4 + code_bytes
+    var out = List[UInt32](capacity=count)
+    var acc = UInt32(0)
+    for i in range(count):
+        var code = (Int(raw[4 + (i >> 2)]) >> ((i & 3) * 2)) & 3
+        var d = common_delta
+        if code == 1:
+            if vcur + 1 > len(raw):
+                return (False, List[UInt32](), cur)
+            var b0 = Int(raw[vcur])
+            vcur += 1
+            d = Int32(b0 - 256 if b0 >= 128 else b0)
+        elif code == 2:
+            if vcur + 2 > len(raw):
+                return (False, List[UInt32](), cur)
+            var u16 = Int(raw[vcur]) | (Int(raw[vcur + 1]) << 8)
+            vcur += 2
+            d = Int32(u16 - 65536 if u16 >= 32768 else u16)
+        elif code == 3:
+            if vcur + 4 > len(raw):
+                return (False, List[UInt32](), cur)
+            d = _r_i32(raw, vcur)
+            vcur += 4
+        acc = acc + bitcast[DType.uint32](d)
+        out.append(acc)
+    if vcur != len(raw):
+        return (False, List[UInt32](), cur)
+    return (True, out^, p + comp_len)
+
+
+def _crate_write_lz4_u64s(mut dst: List[UInt8], vals: List[UInt64]):
+    var raw = List[UInt8](capacity=len(vals) * 8)
+    for i in range(len(vals)):
+        _w_u64(raw, vals[i])
+    var raw_len = len(raw)
+    if raw_len >= 16:
+        var lz = lz4_compress(raw)
+        if len(lz) > 0 and len(lz) < raw_len:
+            _w_u64(dst, UInt64(raw_len))
+            _w_u64(dst, UInt64(len(lz)))
+            for i in range(len(lz)):
+                dst.append(lz[i])
+            return
+    _w_u64(dst, UInt64(raw_len))
+    _w_u64(dst, UInt64(raw_len))
+    for i in range(raw_len):
+        dst.append(raw[i])
+
+
+def _crate_read_lz4_u64s(
+    data: List[UInt8], cur: Int, end: Int, count: Int
+) -> Tuple[Bool, List[UInt64], Int]:
+    if count < 0 or cur < 88 or cur + 16 > end or end > len(data):
+        return (False, List[UInt64](), cur)
+    var raw_len = Int(_r_u64(data, cur))
+    var comp_len = Int(_r_u64(data, cur + 8))
+    var p = cur + 16
+    if raw_len != count * 8 or comp_len < 0 or comp_len > raw_len or p + comp_len > end:
+        return (False, List[UInt64](), cur)
+    var raw: List[UInt8]
+    if comp_len == raw_len:
+        raw = List[UInt8](capacity=raw_len)
+        for i in range(raw_len):
+            raw.append(data[p + i])
+    else:
+        var cbuf = List[UInt8](capacity=comp_len)
+        for i in range(comp_len):
+            cbuf.append(data[p + i])
+        raw = lz4_decompress(cbuf, raw_len)
+        if len(raw) != raw_len:
+            return (False, List[UInt64](), cur)
+    var out = List[UInt64](capacity=count)
+    for i in range(count):
+        out.append(_r_u64(raw, i * 8))
+    return (True, out^, p + comp_len)
 
 
 @always_inline
@@ -761,6 +1001,9 @@ struct _CrateWriter(Movable):
     def write_token_inline(mut self, s: String) -> UInt64:
         return _crate_make_rep(_CRATE_TYPE_TOKEN, UInt64(self.intern_token(s)), is_array=False, is_inlined=True)
 
+    def write_asset_path_inline(mut self, s: String) -> UInt64:
+        return _crate_make_rep(_CRATE_TYPE_ASSET_PATH, UInt64(self.intern_token(s)), is_array=False, is_inlined=True)
+
     def finish(mut self) -> List[UInt8]:
         var sec_names = List[String]()
         var sec_starts = List[Int]()
@@ -794,41 +1037,52 @@ struct _CrateWriter(Movable):
             _w_u32(self.data, self.strings[i])
         sec_names.append("STRINGS"); sec_starts.append(str_start); sec_sizes.append(len(self.data) - str_start)
 
-        # 3. FIELDS section
+        # 3. FIELDS section (OpenUSD Crate v0.8.0 compressed integer token indices + LZ4 ValueReps)
         var fld_start = len(self.data)
         _w_u64(self.data, UInt64(len(self.field_names)))
-        for i in range(len(self.field_names)):
-            _w_u32(self.data, self.field_names[i])
-        for i in range(len(self.field_reps)):
-            _w_u64(self.data, self.field_reps[i])
+        _crate_write_compressed_u32(self.data, self.field_names)
+        _crate_write_lz4_u64s(self.data, self.field_reps)
         sec_names.append("FIELDS"); sec_starts.append(fld_start); sec_sizes.append(len(self.data) - fld_start)
 
-        # 4. FIELDSETS section
+        # 4. FIELDSETS section (OpenUSD Crate v0.8.0 compressed integer field index stream)
         var fs_start = len(self.data)
         _w_u64(self.data, UInt64(len(self.fieldsets)))
-        for i in range(len(self.fieldsets)):
-            _w_u32(self.data, self.fieldsets[i])
+        _crate_write_compressed_u32(self.data, self.fieldsets)
         sec_names.append("FIELDSETS"); sec_starts.append(fs_start); sec_sizes.append(len(self.data) - fs_start)
 
-        # 5. PATHS section
+        # 5. PATHS section (OpenUSD Crate v0.8.0 compressed integer path/parent/signed-element streams)
         var p_start = len(self.data)
-        _w_u64(self.data, UInt64(len(self.paths)))
-        for i in range(len(self.paths)):
+        var n_paths = len(self.paths)
+        var p_ids = List[UInt32](capacity=n_paths)
+        var p_pars = List[UInt32](capacity=n_paths)
+        var p_elems = List[UInt32](capacity=n_paths)
+        for i in range(n_paths):
             ref pr = self.paths[i]
-            _w_u32(self.data, pr.path_idx)
-            _w_u32(self.data, bitcast[DType.uint32](pr.parent_idx))
-            _w_u32(self.data, pr.elem_tok)
-            self.data.append(pr.is_prim)
+            p_ids.append(pr.path_idx)
+            p_pars.append(bitcast[DType.uint32](pr.parent_idx))
+            var signed_tok = Int32(Int(pr.elem_tok) + 1) if pr.is_prim != 0 else Int32(-(Int(pr.elem_tok) + 1))
+            p_elems.append(bitcast[DType.uint32](signed_tok))
+        _w_u64(self.data, UInt64(n_paths))
+        _crate_write_compressed_u32(self.data, p_ids)
+        _crate_write_compressed_u32(self.data, p_pars)
+        _crate_write_compressed_u32(self.data, p_elems)
         sec_names.append("PATHS"); sec_starts.append(p_start); sec_sizes.append(len(self.data) - p_start)
 
-        # 6. SPECS section
+        # 6. SPECS section (OpenUSD Crate v0.8.0 compressed integer path/fieldset/specType streams)
         var sp_start = len(self.data)
-        _w_u64(self.data, UInt64(len(self.specs)))
-        for i in range(len(self.specs)):
+        var n_specs = len(self.specs)
+        var s_pids = List[UInt32](capacity=n_specs)
+        var s_fsids = List[UInt32](capacity=n_specs)
+        var s_types = List[UInt32](capacity=n_specs)
+        for i in range(n_specs):
             ref sr = self.specs[i]
-            _w_u32(self.data, sr.path_idx)
-            _w_u32(self.data, sr.fieldset_idx)
-            _w_u32(self.data, sr.spec_type)
+            s_pids.append(sr.path_idx)
+            s_fsids.append(sr.fieldset_idx)
+            s_types.append(sr.spec_type)
+        _w_u64(self.data, UInt64(n_specs))
+        _crate_write_compressed_u32(self.data, s_pids)
+        _crate_write_compressed_u32(self.data, s_fsids)
+        _crate_write_compressed_u32(self.data, s_types)
         sec_names.append("SPECS"); sec_starts.append(sp_start); sec_sizes.append(len(self.data) - sp_start)
 
         # Write Table of Contents at `toc_off`
@@ -958,6 +1212,12 @@ def export_usdc(
             f_uv.append(cw.add_field("default", cw.write_array_block(nv, uvbuf, _CRATE_TYPE_VEC2F)))
             cw.add_spec(ap_uv, cw.add_fieldset(f_uv), _CRATE_SPEC_ATTRIBUTE)
 
+        if m.material_name.byte_length() > 0:
+            var ap_mb = cw.add_path(Int(mp), "material:binding", False)
+            var f_mb = List[UInt32]()
+            f_mb.append(cw.add_field("default", cw.write_token_inline("/World/" + m.material_name)))
+            cw.add_spec(ap_mb, cw.add_fieldset(f_mb), _CRATE_SPEC_RELATIONSHIP)
+
     for mati in range(len(materials)):
         ref mat = materials[mati]
         var mat_name = mat.name if mat.name.byte_length() > 0 else ("Material_" + String(mati))
@@ -966,21 +1226,62 @@ def export_usdc(
         mat_f.append(cw.add_field("typeName", cw.write_token_inline("Material")))
         cw.add_spec(mat_p, cw.add_fieldset(mat_f), _CRATE_SPEC_PRIM)
 
-        var ap_dc = cw.add_path(Int(mat_p), "inputs:diffuseColor", False)
+        # UsdShadeShader child: PreviewSurface (`info:id = "UsdPreviewSurface"`)
+        var ps_p = cw.add_path(Int(mat_p), "PreviewSurface", True)
+        var ps_f = List[UInt32]()
+        ps_f.append(cw.add_field("typeName", cw.write_token_inline("Shader")))
+        cw.add_spec(ps_p, cw.add_fieldset(ps_f), _CRATE_SPEC_PRIM)
+
+        var ap_id = cw.add_path(Int(ps_p), "info:id", False)
+        var f_id = List[UInt32](); f_id.append(cw.add_field("default", cw.write_token_inline("UsdPreviewSurface")))
+        cw.add_spec(ap_id, cw.add_fieldset(f_id), _CRATE_SPEC_ATTRIBUTE)
+
+        var ap_dc = cw.add_path(Int(ps_p), "inputs:diffuseColor", False)
         var f_dc = List[UInt32](); f_dc.append(cw.add_field("default", cw.write_vec3f(mat.base_color)))
         cw.add_spec(ap_dc, cw.add_fieldset(f_dc), _CRATE_SPEC_ATTRIBUTE)
 
-        var ap_rg = cw.add_path(Int(mat_p), "inputs:roughness", False)
+        var ap_rg = cw.add_path(Int(ps_p), "inputs:roughness", False)
         var f_rg = List[UInt32](); f_rg.append(cw.add_field("default", cw.write_f32_inline(mat.roughness)))
         cw.add_spec(ap_rg, cw.add_fieldset(f_rg), _CRATE_SPEC_ATTRIBUTE)
 
-        var ap_mt = cw.add_path(Int(mat_p), "inputs:metallic", False)
+        var ap_mt = cw.add_path(Int(ps_p), "inputs:metallic", False)
         var f_mt = List[UInt32](); f_mt.append(cw.add_field("default", cw.write_f32_inline(mat.metallic)))
         cw.add_spec(ap_mt, cw.add_fieldset(f_mt), _CRATE_SPEC_ATTRIBUTE)
 
-        var ap_em = cw.add_path(Int(mat_p), "inputs:emissiveColor", False)
+        var ap_op = cw.add_path(Int(ps_p), "inputs:opacity", False)
+        var f_op = List[UInt32](); f_op.append(cw.add_field("default", cw.write_f32_inline(mat.opacity)))
+        cw.add_spec(ap_op, cw.add_fieldset(f_op), _CRATE_SPEC_ATTRIBUTE)
+
+        var ap_em = cw.add_path(Int(ps_p), "inputs:emissiveColor", False)
         var f_em = List[UInt32](); f_em.append(cw.add_field("default", cw.write_vec3f(mat.emissive)))
         cw.add_spec(ap_em, cw.add_fieldset(f_em), _CRATE_SPEC_ATTRIBUTE)
+
+        # UsdShadeShader children: UsdUVTexture samplers for bound PBR textures
+        var tex_names = List[String]()
+        var tex_paths = List[String]()
+        var tex_spaces = List[String]()
+        if mat.albedo_tex.rel_path.byte_length() > 0:
+            tex_names.append("AlbedoTex"); tex_paths.append(mat.albedo_tex.rel_path); tex_spaces.append("sRGB")
+        if mat.normal_tex.rel_path.byte_length() > 0:
+            tex_names.append("NormalTex"); tex_paths.append(mat.normal_tex.rel_path); tex_spaces.append("raw")
+        if mat.orm_tex.rel_path.byte_length() > 0:
+            tex_names.append("OrmTex"); tex_paths.append(mat.orm_tex.rel_path); tex_spaces.append("raw")
+        if mat.emissive_tex.rel_path.byte_length() > 0:
+            tex_names.append("EmissiveTex"); tex_paths.append(mat.emissive_tex.rel_path); tex_spaces.append("sRGB")
+        for ti in range(len(tex_names)):
+            var tp = cw.add_path(Int(mat_p), tex_names[ti], True)
+            var tf = List[UInt32]()
+            tf.append(cw.add_field("typeName", cw.write_token_inline("Shader")))
+            cw.add_spec(tp, cw.add_fieldset(tf), _CRATE_SPEC_PRIM)
+            var ap_tid = cw.add_path(Int(tp), "info:id", False)
+            var f_tid = List[UInt32](); f_tid.append(cw.add_field("default", cw.write_token_inline("UsdUVTexture")))
+            cw.add_spec(ap_tid, cw.add_fieldset(f_tid), _CRATE_SPEC_ATTRIBUTE)
+            var ap_file = cw.add_path(Int(tp), "inputs:file", False)
+            var f_file = List[UInt32](); f_file.append(cw.add_field("default", cw.write_asset_path_inline(tex_paths[ti])))
+            cw.add_spec(ap_file, cw.add_fieldset(f_file), _CRATE_SPEC_ATTRIBUTE)
+            var ap_cs = cw.add_path(Int(tp), "inputs:sourceColorSpace", False)
+            var f_cs = List[UInt32](); f_cs.append(cw.add_field("default", cw.write_token_inline(tex_spaces[ti])))
+            cw.add_spec(ap_cs, cw.add_fieldset(f_cs), _CRATE_SPEC_ATTRIBUTE)
 
     for ci in range(len(cameras)):
         ref cam = cameras[ci]
@@ -1068,64 +1369,128 @@ def _crate_decode_tables(
         if tc < len(tok_bytes):
             tc += 1
 
-    # 2. Decode FIELDS
+    # 2. Decode FIELDS (Crate v0.8.0 compressed ints + LZ4 ValueReps, with legacy raw fallback)
     if fld_s < 88 or fld_n < 8 or fld_s + fld_n > len(data):
         return scene^
     var n_flds = Int(_r_u64(data, fld_s))
-    if n_flds < 0 or fld_s + 8 + n_flds * 12 > len(data):
+    if n_flds < 0:
         return scene^
-    var fld_names = List[UInt32](capacity=n_flds)
-    var fld_reps = List[UInt64](capacity=n_flds)
-    for i in range(n_flds):
-        fld_names.append(_r_u32(data, fld_s + 8 + i * 4))
-    var reps_off = fld_s + 8 + n_flds * 4
-    for i in range(n_flds):
-        fld_reps.append(_r_u64(data, reps_off + i * 8))
+    var fld_names = List[UInt32]()
+    var fld_reps = List[UInt64]()
+    var fld_end = fld_s + fld_n
+    var fn_dec = _crate_read_compressed_u32(data, fld_s + 8, fld_end, n_flds)
+    var decoded_flds_v08 = False
+    if fn_dec[0]:
+        var fr_dec = _crate_read_lz4_u64s(data, fn_dec[2], fld_end, n_flds)
+        if fr_dec[0] and fr_dec[2] == fld_end:
+            fld_names = fn_dec[1].copy()
+            fld_reps = fr_dec[1].copy()
+            decoded_flds_v08 = True
+    if not decoded_flds_v08:
+        if fld_s + 8 + n_flds * 12 > len(data):
+            return scene^
+        fld_names = List[UInt32](capacity=n_flds)
+        fld_reps = List[UInt64](capacity=n_flds)
+        for i in range(n_flds):
+            fld_names.append(_r_u32(data, fld_s + 8 + i * 4))
+        var reps_off = fld_s + 8 + n_flds * 4
+        for i in range(n_flds):
+            fld_reps.append(_r_u64(data, reps_off + i * 8))
 
-    # 3. Decode FIELDSETS
+    # 3. Decode FIELDSETS (Crate v0.8.0 compressed ints, with legacy raw fallback)
     if fs_s < 88 or fs_n < 8 or fs_s + fs_n > len(data):
         return scene^
     var n_fs = Int(_r_u64(data, fs_s))
-    if n_fs < 0 or fs_s + 8 + n_fs * 4 > len(data):
+    if n_fs < 0:
         return scene^
-    var fsets = List[UInt32](capacity=n_fs)
-    for i in range(n_fs):
-        fsets.append(_r_u32(data, fs_s + 8 + i * 4))
+    var fsets: List[UInt32]
+    var fs_end = fs_s + fs_n
+    var fs_dec = _crate_read_compressed_u32(data, fs_s + 8, fs_end, n_fs)
+    if fs_dec[0] and fs_dec[2] == fs_end:
+        fsets = fs_dec[1].copy()
+    else:
+        if fs_s + 8 + n_fs * 4 > len(data):
+            return scene^
+        fsets = List[UInt32](capacity=n_fs)
+        for i in range(n_fs):
+            fsets.append(_r_u32(data, fs_s + 8 + i * 4))
 
-    # 4. Decode PATHS
+    # 4. Decode PATHS (Crate v0.8.0 compressed integer streams, with legacy raw fallback)
     if path_s < 88 or path_n < 8 or path_s + path_n > len(data):
         return scene^
     var n_paths = Int(_r_u64(data, path_s))
-    if n_paths < 0 or path_s + 8 + n_paths * 13 > len(data):
+    if n_paths < 0:
         return scene^
     var paths = List[_CratePathRec](capacity=n_paths)
-    for i in range(n_paths):
-        var po = path_s + 8 + i * 13
-        var pid = _r_u32(data, po)
-        var par = _r_i32(data, po + 4)
-        var tok = _r_u32(data, po + 8)
-        var isp = data[po + 12]
-        paths.append(_CratePathRec(pid, par, tok, isp))
+    var path_end = path_s + path_n
+    var p_ids_dec = _crate_read_compressed_u32(data, path_s + 8, path_end, n_paths)
+    var decoded_paths_v08 = False
+    if p_ids_dec[0]:
+        var p_pars_dec = _crate_read_compressed_u32(data, p_ids_dec[2], path_end, n_paths)
+        if p_pars_dec[0]:
+            var p_elems_dec = _crate_read_compressed_u32(data, p_pars_dec[2], path_end, n_paths)
+            if p_elems_dec[0] and p_elems_dec[2] == path_end:
+                for i in range(n_paths):
+                    var signed_tok = bitcast[DType.int32](p_elems_dec[1][i])
+                    var is_prim = UInt8(1) if signed_tok > Int32(0) else UInt8(0)
+                    var raw_tok = Int(signed_tok) - 1 if signed_tok > Int32(0) else (-Int(signed_tok)) - 1
+                    paths.append(
+                        _CratePathRec(
+                            p_ids_dec[1][i],
+                            bitcast[DType.int32](p_pars_dec[1][i]),
+                            UInt32(max(0, raw_tok)),
+                            is_prim,
+                        )
+                    )
+                decoded_paths_v08 = True
+    if not decoded_paths_v08:
+        if path_s + 8 + n_paths * 13 > len(data):
+            return scene^
+        for i in range(n_paths):
+            var po = path_s + 8 + i * 13
+            var pid = _r_u32(data, po)
+            var par = _r_i32(data, po + 4)
+            var tok = _r_u32(data, po + 8)
+            var isp = data[po + 12]
+            paths.append(_CratePathRec(pid, par, tok, isp))
 
-    # 5. Decode SPECS
+    # 5. Decode SPECS (Crate v0.8.0 compressed integer streams, with legacy raw fallback)
     if spec_s < 88 or spec_n < 8 or spec_s + spec_n > len(data):
         return scene^
     var n_specs = Int(_r_u64(data, spec_s))
-    if n_specs < 0 or spec_s + 8 + n_specs * 12 > len(data):
+    if n_specs < 0:
         return scene^
     var specs = List[_CrateSpecRec](capacity=n_specs)
-    for i in range(n_specs):
-        var so = spec_s + 8 + i * 12
-        specs.append(_CrateSpecRec(_r_u32(data, so), _r_u32(data, so + 4), _r_u32(data, so + 8)))
+    var spec_end = spec_s + spec_n
+    var s_pids_dec = _crate_read_compressed_u32(data, spec_s + 8, spec_end, n_specs)
+    var decoded_specs_v08 = False
+    if s_pids_dec[0]:
+        var s_fs_dec = _crate_read_compressed_u32(data, s_pids_dec[2], spec_end, n_specs)
+        if s_fs_dec[0]:
+            var s_ty_dec = _crate_read_compressed_u32(data, s_fs_dec[2], spec_end, n_specs)
+            if s_ty_dec[0] and s_ty_dec[2] == spec_end:
+                for i in range(n_specs):
+                    specs.append(_CrateSpecRec(s_pids_dec[1][i], s_fs_dec[1][i], s_ty_dec[1][i]))
+                decoded_specs_v08 = True
+    if not decoded_specs_v08:
+        if spec_s + 8 + n_specs * 12 > len(data):
+            return scene^
+        for i in range(n_specs):
+            var so = spec_s + 8 + i * 12
+            specs.append(_CrateSpecRec(_r_u32(data, so), _r_u32(data, so + 4), _r_u32(data, so + 8)))
 
     scene.valid = True
     scene.format_tag = "usdc"
 
-    # First pass: materialize Prims by path_idx
+    # First pass: materialize Prims by path_idx (including UsdShadeShader child prims)
     var path_to_mesh = Dict[Int, Int]()
     var path_to_mat = Dict[Int, Int]()
+    var path_to_shader_mat = Dict[Int, Int]()
+    var path_to_shader_name = Dict[Int, String]()
+    var path_to_shader_id = Dict[Int, String]()
     var path_to_cam = Dict[Int, Int]()
     var path_to_skel = Dict[Int, Int]()
+    var shader_pids = List[Int]()
     var mesh_fvc = Dict[Int, List[Int]]()
     var mesh_fvi = Dict[Int, List[Int]]()
 
@@ -1169,6 +1534,9 @@ def _crate_decode_tables(
             elif type_name == "Material":
                 path_to_mat[pid] = len(scene.materials)
                 scene.materials.append(FlmatAsset(pname))
+            elif type_name == "Shader":
+                path_to_shader_name[pid] = pname
+                shader_pids.append(pid)
             elif type_name == "Camera":
                 path_to_cam[pid] = len(scene.cameras)
                 scene.cameras.append(UsdCamera(pname))
@@ -1176,10 +1544,23 @@ def _crate_decode_tables(
                 path_to_skel[pid] = len(scene.skeletons)
                 scene.skeletons.append(UsdSkeletonData(pname))
 
-    # Second pass: decode Attribute specs onto their parent Prims
+    # Map Shader prims to their enclosing Material prim (walking parent_idx chain)
+    for si in range(len(shader_pids)):
+        var spid = shader_pids[si]
+        var cur_p = Int(paths[spid].parent_idx)
+        var hops = 0
+        while cur_p >= 0 and cur_p < len(paths) and hops < 8:
+            var mhit = path_to_mat.get(cur_p)
+            if mhit:
+                path_to_shader_mat[spid] = mhit.value()
+                break
+            cur_p = Int(paths[cur_p].parent_idx)
+            hops += 1
+
+    # Second pass: decode Attribute & Relationship specs onto their parent Prims
     for si in range(len(specs)):
         ref sp = specs[si]
-        if sp.spec_type != _CRATE_SPEC_ATTRIBUTE:
+        if sp.spec_type != _CRATE_SPEC_ATTRIBUTE and sp.spec_type != _CRATE_SPEC_RELATIONSHIP:
             continue
         var pid = Int(sp.path_idx)
         if pid < 0 or pid >= len(paths):
@@ -1240,12 +1621,29 @@ def _crate_decode_tables(
                     for k in range(r[1]):
                         idxs.append(Int(_r_i32(r[2], k * 4)))
                     mesh_fvi[mi] = idxs^
+            elif aname == "material:binding":
+                var vt = Int(def_rep & _CRATE_PAYLOAD_MASK)
+                if vt >= 0 and vt < len(tokens):
+                    var raw_ref = tokens[vt]
+                    var slash = raw_ref.rfind("/")
+                    if slash >= 0 and slash + 1 < raw_ref.byte_length():
+                        var tail_ref = String(raw_ref[byte=slash + 1:raw_ref.byte_length()])
+                        raw_ref = tail_ref
+                    if raw_ref.endswith(">"):
+                        var stripped_ref = String(raw_ref[byte=0:raw_ref.byte_length() - 1])
+                        raw_ref = stripped_ref
+                    scene.model.meshes[mi].material_name = raw_ref
             continue
 
+        var shmat_hit = path_to_shader_mat.get(parent_pid)
         var mathit = path_to_mat.get(parent_pid)
-        if mathit:
-            var mati = mathit.value()
-            if aname == "inputs:diffuseColor":
+        if mathit or shmat_hit:
+            var mati = mathit.value() if mathit else shmat_hit.value()
+            if aname == "info:id":
+                var vt = Int(def_rep & _CRATE_PAYLOAD_MASK)
+                if vt >= 0 and vt < len(tokens):
+                    path_to_shader_id[parent_pid] = tokens[vt]
+            elif aname == "inputs:diffuseColor":
                 var off = Int(def_rep & _CRATE_PAYLOAD_MASK)
                 if off >= 88 and off + 12 <= len(data):
                     scene.materials[mati].base_color = Vec3(_r_f32(data, off), _r_f32(data, off + 4), _r_f32(data, off + 8))
@@ -1257,6 +1655,23 @@ def _crate_decode_tables(
                 scene.materials[mati].roughness = bitcast[DType.float32](UInt32(def_rep & UInt64(0xFFFFFFFF)))
             elif aname == "inputs:metallic":
                 scene.materials[mati].metallic = bitcast[DType.float32](UInt32(def_rep & UInt64(0xFFFFFFFF)))
+            elif aname == "inputs:opacity":
+                scene.materials[mati].opacity = bitcast[DType.float32](UInt32(def_rep & UInt64(0xFFFFFFFF)))
+            elif aname == "inputs:file":
+                var vt = Int(def_rep & _CRATE_PAYLOAD_MASK)
+                if vt >= 0 and vt < len(tokens):
+                    var tpath = tokens[vt]
+                    if tpath.byte_length() > 0:
+                        var tref = AssetRef.from_path(tpath, ASSET_KIND_TEXTURE)
+                        var sname = path_to_shader_name.get(parent_pid, String("AlbedoTex")).lower()
+                        if sname.find("normal") >= 0 or sname.find("bump") >= 0:
+                            scene.materials[mati].normal_tex = tref^
+                        elif sname.find("orm") >= 0 or sname.find("rough") >= 0 or sname.find("metal") >= 0 or sname.find("occl") >= 0:
+                            scene.materials[mati].orm_tex = tref^
+                        elif sname.find("emiss") >= 0:
+                            scene.materials[mati].emissive_tex = tref^
+                        else:
+                            scene.materials[mati].albedo_tex = tref^
             continue
 
         var chit = path_to_cam.get(parent_pid)
@@ -1618,13 +2033,20 @@ def export_fbx_binary(
     _w_u32(out, UInt32(7400))
 
     var objs_st = _fbx_begin_node(out, "Objects", 0, 0)
+    var oo_links = List[Tuple[Int64, Int64]]()
+    var mat_name_to_uid = Dict[String, Int64]()
 
-    # Geometry nodes
+    # Geometry & Model nodes (with standard FBX 7.4 Int64 UIDs and Geometry -> Model OO links)
     for mi in range(len(model.meshes)):
         ref m = model.meshes[mi]
+        var mname = m.name if m.name.byte_length() > 0 else "Mesh_" + String(mi)
+        var geom_uid = Int64(10000 + mi)
+        var model_uid = Int64(20000 + mi)
         var gprops = List[UInt8]()
-        _fbx_prop_str(gprops, m.name if m.name.byte_length() > 0 else "Mesh_" + String(mi))
-        var gst = _fbx_begin_node(out, "Geometry", 1, len(gprops))
+        _fbx_prop_i64(gprops, geom_uid)
+        _fbx_prop_str(gprops, mname)
+        _fbx_prop_str(gprops, "Mesh")
+        var gst = _fbx_begin_node(out, "Geometry", 3, len(gprops))
         for b in gprops:
             out.append(b)
         var verts = List[Float64](capacity=len(m.positions))
@@ -1663,17 +2085,54 @@ def export_fbx_binary(
 
         _fbx_end_node(out, gst, True)
 
-    # Material nodes
+        # Emit owning Model node so standard FBX Material -> Model -> Geometry OO graph round-trips cleanly
+        var mdp = List[UInt8]()
+        _fbx_prop_i64(mdp, model_uid)
+        _fbx_prop_str(mdp, mname)
+        _fbx_prop_str(mdp, "Mesh")
+        _fbx_emit_leaf(out, "Model", 3, mdp)
+        oo_links.append((geom_uid, model_uid))
+
+    # Material nodes (with Int64 UID + standard FBX Properties70 PBR records)
     for mi in range(len(materials)):
         ref mat = materials[mi]
+        var mat_uid = Int64(30000 + mi)
+        if mat.name.byte_length() > 0:
+            mat_name_to_uid[mat.name] = mat_uid
         var mp = List[UInt8]()
+        _fbx_prop_i64(mp, mat_uid)
         _fbx_prop_str(mp, mat.name)
-        _fbx_prop_f64(mp, Float64(mat.base_color.x))
-        _fbx_prop_f64(mp, Float64(mat.base_color.y))
-        _fbx_prop_f64(mp, Float64(mat.base_color.z))
-        _fbx_prop_f64(mp, Float64(mat.roughness))
-        _fbx_prop_f64(mp, Float64(mat.metallic))
-        _fbx_emit_leaf(out, "Material", 6, mp)
+        _fbx_prop_str(mp, "")
+        var mst = _fbx_begin_node(out, "Material", 3, len(mp))
+        for b in mp:
+            out.append(b)
+        var p70 = _fbx_begin_node(out, "Properties70", 0, 0)
+        var p_dc = List[UInt8]()
+        _fbx_prop_str(p_dc, "DiffuseColor"); _fbx_prop_str(p_dc, "Color"); _fbx_prop_str(p_dc, ""); _fbx_prop_str(p_dc, "A")
+        _fbx_prop_f64(p_dc, Float64(mat.base_color.x)); _fbx_prop_f64(p_dc, Float64(mat.base_color.y)); _fbx_prop_f64(p_dc, Float64(mat.base_color.z))
+        _fbx_emit_leaf(out, "P", 7, p_dc)
+        var p_rg = List[UInt8]()
+        _fbx_prop_str(p_rg, "Roughness"); _fbx_prop_str(p_rg, "Number"); _fbx_prop_str(p_rg, ""); _fbx_prop_str(p_rg, "A")
+        _fbx_prop_f64(p_rg, Float64(mat.roughness))
+        _fbx_emit_leaf(out, "P", 5, p_rg)
+        var p_mt = List[UInt8]()
+        _fbx_prop_str(p_mt, "Metallic"); _fbx_prop_str(p_mt, "Number"); _fbx_prop_str(p_mt, ""); _fbx_prop_str(p_mt, "A")
+        _fbx_prop_f64(p_mt, Float64(mat.metallic))
+        _fbx_emit_leaf(out, "P", 5, p_mt)
+        var p_em = List[UInt8]()
+        _fbx_prop_str(p_em, "EmissiveColor"); _fbx_prop_str(p_em, "Color"); _fbx_prop_str(p_em, ""); _fbx_prop_str(p_em, "A")
+        _fbx_prop_f64(p_em, Float64(mat.emissive.x)); _fbx_prop_f64(p_em, Float64(mat.emissive.y)); _fbx_prop_f64(p_em, Float64(mat.emissive.z))
+        _fbx_emit_leaf(out, "P", 7, p_em)
+        _fbx_end_node(out, p70, True)
+        _fbx_end_node(out, mst, True)
+
+    # Wire Material -> Model OO links for meshes whose `material_name` matches an exported Material
+    for mi in range(len(model.meshes)):
+        ref m = model.meshes[mi]
+        if m.material_name.byte_length() > 0:
+            var muid = mat_name_to_uid.get(m.material_name)
+            if muid:
+                oo_links.append((muid.value(), Int64(20000 + mi)))
 
     # Camera nodes
     for ci in range(len(cameras)):
@@ -1705,6 +2164,18 @@ def export_fbx_binary(
         _fbx_end_node(out, sst, True)
 
     _fbx_end_node(out, objs_st, True)
+
+    # Connections section (`C: "OO", child_uid, parent_uid`)
+    if len(oo_links) > 0:
+        var conn_st = _fbx_begin_node(out, "Connections", 0, 0)
+        for li in range(len(oo_links)):
+            var cp = List[UInt8]()
+            _fbx_prop_str(cp, "OO")
+            _fbx_prop_i64(cp, oo_links[li][0])
+            _fbx_prop_i64(cp, oo_links[li][1])
+            _fbx_emit_leaf(out, "C", 3, cp)
+        _fbx_end_node(out, conn_st, True)
+
     # Root 13-byte null sentinel
     for _ in range(13):
         out.append(UInt8(0))
@@ -2597,6 +3068,8 @@ def import_fbx_binary(data: List[UInt8]) -> UsdScene:
         var nidx = len(scene.model.nodes)
         model_uid_to_native_node[mn.uid] = nidx
         scene.model.nodes.append(node^)
+    var model_uid_to_meshes = Dict[Int64, List[Int]]()
+    var model_uid_to_mat = Dict[Int64, Int]()
     for oi in range(len(conn_oo_children)):
         var ch_u = conn_oo_children[oi][0]
         var par_u = conn_oo_children[oi][1]
@@ -2607,6 +3080,44 @@ def import_fbx_binary(data: List[UInt8]) -> UsdScene:
         var g_m = geom_uid_to_mesh.get(ch_u)
         if g_m and par_n:
             scene.model.nodes[par_n.value()].mesh = g_m.value()
+            var ml_opt = model_uid_to_meshes.get(par_u)
+            if ml_opt:
+                var ml = ml_opt.value().copy()
+                ml.append(g_m.value())
+                model_uid_to_meshes[par_u] = ml^
+            else:
+                var ml = List[Int]()
+                ml.append(g_m.value())
+                model_uid_to_meshes[par_u] = ml^
+        var mat_i = mat_uid_to_idx.get(ch_u)
+        if mat_i and par_n:
+            model_uid_to_mat[par_u] = mat_i.value()
+        # Direct Material -> Geometry OO fallback
+        var par_gm = geom_uid_to_mesh.get(par_u)
+        if mat_i and par_gm:
+            var midx = mat_i.value()
+            var gidx = par_gm.value()
+            if midx >= 0 and midx < len(scene.materials) and gidx >= 0 and gidx < len(scene.model.meshes):
+                scene.model.meshes[gidx].material_name = scene.materials[midx].name
+                scene.model.meshes[gidx].roughness = scene.materials[midx].roughness
+                scene.model.meshes[gidx].metallic = scene.materials[midx].metallic
+
+    # Wire standard FBX `Material -> Model -> Geometry` OO bindings onto `NativeMesh.material_name`
+    for mi in range(len(model_nodes)):
+        var m_uid = model_nodes[mi].uid
+        var mat_opt = model_uid_to_mat.get(m_uid)
+        var mlist_opt = model_uid_to_meshes.get(m_uid)
+        if mat_opt and mlist_opt:
+            var midx = mat_opt.value()
+            if midx >= 0 and midx < len(scene.materials):
+                ref mat = scene.materials[midx]
+                ref mlist = mlist_opt.value()
+                for k in range(len(mlist)):
+                    var gidx = mlist[k]
+                    if gidx >= 0 and gidx < len(scene.model.meshes):
+                        scene.model.meshes[gidx].material_name = mat.name
+                        scene.model.meshes[gidx].roughness = mat.roughness
+                        scene.model.meshes[gidx].metallic = mat.metallic
 
     # Materialize multi-skin FBX Cluster skinning grouped by parent_skin_uid
     if len(clusters) > 0:

@@ -44,6 +44,7 @@ from flint.scene.transform_hierarchy import (
     GlobalTransform,
     LocalTransform,
     Parent,
+    PrevGlobalTransform,
     SerializableComponent,
     set_parent,
 )
@@ -172,6 +173,9 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
     var sector_size: Float64
     var rebase_threshold: Float64
     var rebase_count: Int
+    var cell_x: Int64
+    var cell_z: Int64
+    var last_rebase_tick: UInt32
 
     def __init__(
         out self,
@@ -187,6 +191,9 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
         self.sector_size = max(1.0, sector_size)
         self.rebase_threshold = max(1.0, rebase_threshold)
         self.rebase_count = 0
+        self.cell_x = Int64(floor(self.origin_x / self.sector_size))
+        self.cell_z = Int64(floor(self.origin_z / self.sector_size))
+        self.last_rebase_tick = UInt32(0)
 
     def sector_x(self) -> Int64:
         return Int64(floor(self.origin_x / self.sector_size))
@@ -211,8 +218,10 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
         )
 
     def maybe_rebase(mut self, mut world: World, focus_local: Vec3) -> Tuple[Bool, Vec3]:
-        """Rebases all root `LocalTransform` and `GlobalTransform` translations when `focus_local`
-        drifts beyond `rebase_threshold` on X or Z. Returns `(did_rebase, rebased_focus_local)`."""
+        """Atomically rebases `LocalTransform` (roots), `GlobalTransform` (translation + 4x4 matrix),
+        `PrevGlobalTransform` (translation + 4x4 matrix), ECS dirty ticks, and origin/cell coordinates
+        when `focus_local` drifts beyond `rebase_threshold` on X or Z.
+        Returns `(did_rebase, rebased_focus_local)`."""
         if (
             abs(Float64(focus_local.x)) < self.rebase_threshold
             and abs(Float64(focus_local.z)) < self.rebase_threshold
@@ -225,6 +234,10 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
             sz = Float64(focus_local.z)
         self.origin_x += sx
         self.origin_z += sz
+        self.cell_x = Int64(floor(self.origin_x / self.sector_size))
+        self.cell_z = Int64(floor(self.origin_z / self.sector_size))
+        # Advance world change tick so all shifted transforms receive a strictly newer dirty tick
+        self.last_rebase_tick = world.advance_tick()
         var shift = Vec3(Float32(-sx), Float32(0.0), Float32(-sz))
         var lt_mask = world.bit_for[LocalTransform]()
         var lt_ents = world.query_entities(lt_mask)
@@ -240,7 +253,21 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
         for i in range(len(gt_ents)):
             var gt = world.get_ptr_mut[GlobalTransform](gt_ents[i])
             if gt:
-                gt.value()[unsafe_offset=0].translation = gt.value()[unsafe_offset=0].translation + shift
+                ref g = gt.value()[unsafe_offset=0]
+                g.translation = g.translation + shift
+                g.matrix.values[12] += shift.x
+                g.matrix.values[13] += shift.y
+                g.matrix.values[14] += shift.z
+        var pgt_mask = world.bit_for[PrevGlobalTransform]()
+        var pgt_ents = world.query_entities(pgt_mask)
+        for i in range(len(pgt_ents)):
+            var pgt = world.get_ptr_mut[PrevGlobalTransform](pgt_ents[i])
+            if pgt:
+                ref pg = pgt.value()[unsafe_offset=0].value
+                pg.translation = pg.translation + shift
+                pg.matrix.values[12] += shift.x
+                pg.matrix.values[13] += shift.y
+                pg.matrix.values[14] += shift.z
         self.rebase_count += 1
         return (True, focus_local + shift)
 
@@ -646,6 +673,7 @@ struct WorldCellStreamer(Movable):
     def update(
         mut self, mut world: World, mut registry: ComponentRegistry, mut assets: AssetServer,
         focus: Vec3, load_budget: Int = 1, time_budget_ms: Float64 = 0,
+        origin_x: Float64 = 0.0, origin_z: Float64 = 0.0,
     ) raises -> Bool:
         """Advance the window by at most load_budget synchronous loads. True means ready.
         A positive time budget stops scheduling additional cells once elapsed. The first load
@@ -653,8 +681,8 @@ struct WorldCellStreamer(Movable):
         """
         if self.radius < 0 or not isfinite(self.cell_size) or self.cell_size <= 0 or load_budget <= 0 or not isfinite(time_budget_ms) or time_budget_ms < 0:
             raise Error("invalid world streaming window or budget")
-        var fx = floor(Float64(focus.x) / Float64(self.cell_size))
-        var fz = floor(Float64(focus.z) / Float64(self.cell_size))
+        var fx = floor((origin_x + Float64(focus.x)) / Float64(self.cell_size))
+        var fz = floor((origin_z + Float64(focus.z)) / Float64(self.cell_size))
         if not (fx >= -2147483648 and fx <= 2147483647 and fz >= -2147483648 and fz <= 2147483647):
             raise Error("world streaming focus exceeds grid coordinates")
         var x = Int(fx)
@@ -1172,6 +1200,8 @@ def _sys_world_streaming_update(
                 focus,
                 ws.load_budget_per_frame,
                 ws.time_budget_ms,
+                origin_x=origin_x,
+                origin_z=origin_z,
             )
         ws.updates_executed += 1
         ws.last_error = ""

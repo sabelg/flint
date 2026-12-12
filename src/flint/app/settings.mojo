@@ -221,6 +221,12 @@ struct GameSettings(Resource, Copyable, Movable):
 
     def apply_window(self, mut win_res: WindowStateResource):
         """Applies `width`, `height`, and `fullscreen` from settings onto `WindowStateResource`."""
+        var _unused_vsync = self.vsync
+        _ = self.apply_window(win_res, _unused_vsync)
+
+    def apply_window(self, mut win_res: WindowStateResource, mut vsync_out: Bool) -> Bool:
+        """Applies `width`, `height`, `fullscreen`, and `vsync` onto `WindowStateResource` and `vsync_out`.
+        Returns True when `vsync_out` changed so the caller can update swapchain present mode."""
         if self.width >= 320 and self.height >= 200:
             if win_res.width != self.width or win_res.height != self.height:
                 win_res.width = self.width
@@ -232,9 +238,32 @@ struct GameSettings(Resource, Copyable, Movable):
             if not self.fullscreen and self.width >= 320 and self.height >= 200:
                 win_res.windows[0].width = self.width
                 win_res.windows[0].height = self.height
+        if len(win_res.macos_windows) > 0 and self.width >= 320 and self.height >= 200:
+            win_res.macos_windows[0].width = self.width
+            win_res.macos_windows[0].height = self.height
+        if len(win_res.win32_windows) > 0 and self.width >= 320 and self.height >= 200:
+            win_res.win32_windows[0].width = self.width
+            win_res.win32_windows[0].height = self.height
+        var vsync_changed = vsync_out != self.vsync
+        vsync_out = self.vsync
+        return vsync_changed
 
     def quality_params(self) -> QualityPresetParams:
         return quality_preset_params(self.quality)
+
+    def sync_quality_preset_cvars(self, mut cvars: CVarRegistry):
+        """Projects `QUALITY_*` scalability tier parameters into live renderer CVars (`r.*`)."""
+        var qp = self.quality_params()
+        var h_sh = cvars.register_int("r.shadow_resolution", qp.shadow_resolution, 256, 8192, CVAR_FLAG_RENDERER, "shadow cascade resolution")
+        var h_lb = cvars.register_float("r.lod_bias", qp.lod_bias, Float32(-2.0), Float32(4.0), CVAR_FLAG_RENDERER, "mesh LOD distance bias")
+        var h_ssr = cvars.register_bool("r.ssr", qp.ssr_enabled, CVAR_FLAG_RENDERER, "screen-space reflections")
+        var h_gi = cvars.register_int("r.gi_bounces", qp.gi_bounces, 0, 4, CVAR_FLAG_RENDERER, "diffuse GI bounce count")
+        var h_an = cvars.register_int("r.anisotropy", qp.anisotropy, 1, 16, CVAR_FLAG_RENDERER, "max texture anisotropy")
+        _ = cvars.set_int(h_sh, qp.shadow_resolution)
+        _ = cvars.set_float(h_lb, qp.lod_bias)
+        _ = cvars.set_bool(h_ssr, qp.ssr_enabled)
+        _ = cvars.set_int(h_gi, qp.gi_bounces)
+        _ = cvars.set_int(h_an, qp.anisotropy)
 
     def register_and_sync_cvars(self, mut cvars: CVarRegistry):
         """Registers and pushes all `GameSettings` fields (`width`, `height`, `vsync`, `QUALITY_*`,
@@ -255,17 +284,7 @@ struct GameSettings(Resource, Copyable, Movable):
         _ = cvars.set_int(h_q, self.quality)
 
         # Project QUALITY_* scalability tier parameters into live renderer CVars
-        var qp = self.quality_params()
-        var h_sh = cvars.register_int("r.shadow_resolution", qp.shadow_resolution, 256, 8192, CVAR_FLAG_RENDERER, "shadow cascade resolution")
-        var h_lb = cvars.register_float("r.lod_bias", qp.lod_bias, Float32(-2.0), Float32(4.0), CVAR_FLAG_RENDERER, "mesh LOD distance bias")
-        var h_ssr = cvars.register_bool("r.ssr", qp.ssr_enabled, CVAR_FLAG_RENDERER, "screen-space reflections")
-        var h_gi = cvars.register_int("r.gi_bounces", qp.gi_bounces, 0, 4, CVAR_FLAG_RENDERER, "diffuse GI bounce count")
-        var h_an = cvars.register_int("r.anisotropy", qp.anisotropy, 1, 16, CVAR_FLAG_RENDERER, "max texture anisotropy")
-        _ = cvars.set_int(h_sh, qp.shadow_resolution)
-        _ = cvars.set_float(h_lb, qp.lod_bias)
-        _ = cvars.set_bool(h_ssr, qp.ssr_enabled)
-        _ = cvars.set_int(h_gi, qp.gi_bounces)
-        _ = cvars.set_int(h_an, qp.anisotropy)
+        self.sync_quality_preset_cvars(cvars)
 
         # Audio / Input / UI user settings
         var h_am = cvars.register_float("audio.master", self.master_volume, Float32(0.0), Float32(1.0), user_arch, "master bus volume")
@@ -329,6 +348,68 @@ struct GameSettings(Resource, Copyable, Movable):
             var v = cvars.get_int(hq)
             if v >= QUALITY_LOW and v <= QUALITY_ULTRA and v != self.quality:
                 self.quality = v
+                changed = True
+        var ham = cvars.find_handle("audio.master")
+        if ham.valid():
+            var v = _clamp01(Float64(cvars.get_float(ham)), self.master_volume)
+            if v != self.master_volume:
+                self.master_volume = v
+                changed = True
+        var hamu = cvars.find_handle("audio.music")
+        if hamu.valid():
+            var v = _clamp01(Float64(cvars.get_float(hamu)), self.music_volume)
+            if v != self.music_volume:
+                self.music_volume = v
+                changed = True
+        var has = cvars.find_handle("audio.sfx")
+        if has.valid():
+            var v = _clamp01(Float64(cvars.get_float(has)), self.sfx_volume)
+            if v != self.sfx_volume:
+                self.sfx_volume = v
+                changed = True
+        var hav = cvars.find_handle("audio.voice")
+        if hav.valid():
+            var v = _clamp01(Float64(cvars.get_float(hav)), self.voice_volume)
+            if v != self.voice_volume:
+                self.voice_volume = v
+                changed = True
+        var haa = cvars.find_handle("audio.ambience")
+        if haa.valid():
+            var v = _clamp01(Float64(cvars.get_float(haa)), self.ambience_volume)
+            if v != self.ambience_volume:
+                self.ambience_volume = v
+                changed = True
+        var hau = cvars.find_handle("audio.ui")
+        if hau.valid():
+            var v = _clamp01(Float64(cvars.get_float(hau)), self.ui_volume)
+            if v != self.ui_volume:
+                self.ui_volume = v
+                changed = True
+        var hms = cvars.find_handle("input.mouse_sensitivity")
+        if hms.valid():
+            var raw_ms = cvars.get_float(hms)
+            if isfinite(raw_ms):
+                var v = Float32(max(0.05, min(10.0, Float64(raw_ms))))
+                if v != self.mouse_sensitivity:
+                    self.mouse_sensitivity = v
+                    changed = True
+        var hiy = cvars.find_handle("input.invert_y")
+        if hiy.valid():
+            var v = cvars.get_bool(hiy)
+            if v != self.invert_y:
+                self.invert_y = v
+                changed = True
+        var hsub = cvars.find_handle("ui.subtitles")
+        if hsub.valid():
+            var v = cvars.get_bool(hsub)
+            if v != self.subtitles:
+                self.subtitles = v
+                changed = True
+        var hcap = cvars.find_handle("ui.caption_size")
+        if hcap.valid():
+            var v = max(12, min(64, cvars.get_int(hcap)))
+            if v != self.caption_size:
+                self.caption_size = v
                 changed = True
         var hlng = cvars.find_handle("ui.language")
         if hlng.valid():

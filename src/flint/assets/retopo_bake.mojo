@@ -10,7 +10,7 @@
 """
 from std.collections import Dict, List
 from std.math import abs, cos, floor, max, min, sin, sqrt
-from flint.assets.model import NativeMesh
+from flint.assets.model import NativeMesh, NativeTexture
 from flint.core.math import Vec2, Vec3
 
 
@@ -229,6 +229,7 @@ struct RetopoConfig(Copyable, Movable):
     var max_error: Float64
     var retain_endpoints: Bool
     var fixed_vertices: List[Int]
+    var crease_angle_deg: Float32
 
     def __init__(
         out self,
@@ -239,6 +240,7 @@ struct RetopoConfig(Copyable, Movable):
         uv_seam_weight: Float32 = 2.0,
         preserve_skin: Bool = True,
         max_error: Float64 = 1.0e9,
+        crease_angle_deg: Float32 = Float32(45.0),
     ):
         self.target_faces = target_faces
         self.ratio = ratio
@@ -249,6 +251,7 @@ struct RetopoConfig(Copyable, Movable):
         self.max_error = max_error
         self.retain_endpoints = False
         self.fixed_vertices = List[Int]()
+        self.crease_angle_deg = crease_angle_deg
 
 
 struct MeshTopologyStats(Copyable, ImplicitlyCopyable, Movable):
@@ -491,6 +494,146 @@ def _recompute_smooth_normals(mut mesh: NativeMesh):
             mesh.normals[v * 3 + 1] = Float32(1.0)
 
 
+def _recompute_crease_normals(mut mesh: NativeMesh, crease_angle_deg: Float32):
+    """Recomputes area-weighted vertex normals while splitting hard crease edges beyond `crease_angle_deg`,
+    preserving `texcoords`, `texcoords1`, `tangents`, `colors`, `ao`, `joints`, and `weights`."""
+    var vc = len(mesh.positions) // 3
+    var fc = len(mesh.indices) // 3
+    if vc == 0 or fc == 0:
+        return
+    if crease_angle_deg >= Float32(179.9):
+        _recompute_smooth_normals(mesh)
+        return
+
+    var cos_thresh = cos(max(Float32(0.0), min(Float32(180.0), crease_angle_deg)) * Float32(0.01745329252))
+    var face_n = List[Vec3](capacity=fc)
+    var face_w = List[Vec3](capacity=fc)
+    var v_faces = List[List[Int]](capacity=vc)
+    for _ in range(vc):
+        v_faces.append(List[Int]())
+    for f in range(fc):
+        var i0 = mesh.indices[f * 3]
+        var i1 = mesh.indices[f * 3 + 1]
+        var i2 = mesh.indices[f * 3 + 2]
+        var cr = (_pos_of(mesh, i1) - _pos_of(mesh, i0)).cross(_pos_of(mesh, i2) - _pos_of(mesh, i0))
+        face_w.append(cr)
+        var l = cr.length()
+        face_n.append(cr * (Float32(1.0) / l) if l > Float32(1.0e-9) else Vec3(0.0, 1.0, 0.0))
+        v_faces[i0].append(f)
+        v_faces[i1].append(f)
+        v_faces[i2].append(f)
+
+    # Check if any vertex actually has a hard crease; if not, keep vertex count unchanged.
+    var any_crease = False
+    for v in range(vc):
+        ref vf = v_faces[v]
+        if len(vf) <= 1:
+            continue
+        var n0 = face_n[vf[0]]
+        for k in range(1, len(vf)):
+            if n0.dot(face_n[vf[k]]) < cos_thresh:
+                any_crease = True
+                break
+        if any_crease:
+            break
+    if not any_crease:
+        _recompute_smooth_normals(mesh)
+        return
+
+    var has_uv0 = len(mesh.texcoords) >= vc * 2
+    var has_uv1 = len(mesh.texcoords1) >= vc * 2
+    var has_tan = len(mesh.tangents) >= vc * 4
+    var has_col = len(mesh.colors) >= vc * 4
+    var has_ao = len(mesh.ao) >= vc
+    var has_skin = len(mesh.joints) >= vc * 4 and len(mesh.weights) >= vc * 4
+
+    var new_pos = List[Float32](capacity=vc * 3)
+    var new_nrm = List[Float32](capacity=vc * 3)
+    var new_tan = List[Float32](capacity=vc * 4 if has_tan else 0)
+    var new_uv0 = List[Float32](capacity=vc * 2 if has_uv0 else 0)
+    var new_uv1 = List[Float32](capacity=vc * 2 if has_uv1 else 0)
+    var new_col = List[UInt8](capacity=vc * 4 if has_col else 0)
+    var new_ao = List[UInt8](capacity=vc if has_ao else 0)
+    var new_jnt = List[UInt16](capacity=vc * 4 if has_skin else 0)
+    var new_wgt = List[Float32](capacity=vc * 4 if has_skin else 0)
+    var new_idx = mesh.indices.copy()
+
+    # For each original vertex, group incident faces into smooth fans separated by creases
+    for v in range(vc):
+        ref vf = v_faces[v]
+        var nf = len(vf)
+        if nf == 0:
+            continue
+        var assigned = List[Int](length=nf, fill=-1)
+        var n_groups = 0
+        var group_norms = List[Vec3]()
+        for seed in range(nf):
+            if assigned[seed] >= 0:
+                continue
+            var gid = n_groups
+            n_groups += 1
+            assigned[seed] = gid
+            var acc = face_w[vf[seed]]
+            var seed_n = face_n[vf[seed]]
+            for other in range(seed + 1, nf):
+                if assigned[other] < 0 and seed_n.dot(face_n[vf[other]]) >= cos_thresh:
+                    assigned[other] = gid
+                    acc = acc + face_w[vf[other]]
+            var al = acc.length()
+            group_norms.append(acc * (Float32(1.0) / al) if al > Float32(1.0e-9) else seed_n)
+
+        var group_vid = List[Int](capacity=n_groups)
+        for gid in range(n_groups):
+            var nid = len(new_pos) // 3
+            group_vid.append(nid)
+            var gn = group_norms[gid]
+            new_pos.append(mesh.positions[v * 3]); new_pos.append(mesh.positions[v * 3 + 1]); new_pos.append(mesh.positions[v * 3 + 2])
+            new_nrm.append(gn.x); new_nrm.append(gn.y); new_nrm.append(gn.z)
+            if has_tan:
+                var t_raw = Vec3(mesh.tangents[v * 4], mesh.tangents[v * 4 + 1], mesh.tangents[v * 4 + 2])
+                var t_orth = t_raw - gn * gn.dot(t_raw)
+                var tl = t_orth.length()
+                var t_fin = t_orth * (Float32(1.0) / tl) if tl > Float32(1.0e-6) else _hemi_basis(gn)[0]
+                new_tan.append(t_fin.x); new_tan.append(t_fin.y); new_tan.append(t_fin.z); new_tan.append(mesh.tangents[v * 4 + 3])
+            if has_uv0:
+                new_uv0.append(mesh.texcoords[v * 2]); new_uv0.append(mesh.texcoords[v * 2 + 1])
+            if has_uv1:
+                new_uv1.append(mesh.texcoords1[v * 2]); new_uv1.append(mesh.texcoords1[v * 2 + 1])
+            if has_col:
+                for c in range(4):
+                    new_col.append(mesh.colors[v * 4 + c])
+            if has_ao:
+                new_ao.append(mesh.ao[v])
+            if has_skin:
+                for j in range(4):
+                    new_jnt.append(mesh.joints[v * 4 + j])
+                    new_wgt.append(mesh.weights[v * 4 + j])
+
+        for fi in range(nf):
+            var f = vf[fi]
+            var nid = group_vid[assigned[fi]]
+            for k in range(3):
+                if mesh.indices[f * 3 + k] == v:
+                    new_idx[f * 3 + k] = nid
+
+    mesh.positions = new_pos^
+    mesh.normals = new_nrm^
+    if has_tan:
+        mesh.tangents = new_tan^
+    if has_uv0:
+        mesh.texcoords = new_uv0^
+    if has_uv1:
+        mesh.texcoords1 = new_uv1^
+    if has_col:
+        mesh.colors = new_col^
+    if has_ao:
+        mesh.ao = new_ao^
+    if has_skin:
+        mesh.joints = new_jnt^
+        mesh.weights = new_wgt^
+    mesh.indices = new_idx^
+
+
 def _collapse_target(
     q: Quadric4, positions: List[Vec3], fixed: List[Bool], retain_endpoints: Bool,
     mut u: Int, mut v: Int,
@@ -537,6 +680,15 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
     var uvs = List[Vec2](capacity=vc)
     for v in range(vc):
         uvs.append(_uv_of(src, v))
+    var has_uv1 = len(src.texcoords1) >= vc * 2
+    var uv1s = List[Vec2](capacity=vc if has_uv1 else 0)
+    if has_uv1:
+        for v in range(vc):
+            uv1s.append(Vec2(src.texcoords1[v * 2], src.texcoords1[v * 2 + 1]))
+    var has_tan = len(src.tangents) >= vc * 4
+    var tangs = src.tangents.copy() if has_tan else List[Float32]()
+    var has_ao = len(src.ao) >= vc
+    var aos = src.ao.copy() if has_ao else List[UInt8]()
     var has_col = len(src.colors) >= vc * 4
     var cols = src.colors.copy() if has_col else List[UInt8]()
     var has_skin = cfg.preserve_skin and len(src.joints) >= vc * 4 and len(src.weights) >= vc * 4
@@ -742,6 +894,21 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
                 uvs[best_u] = uvs[best_v]
             else:
                 uvs[best_u] = uvs[best_u] * (Float32(1.0) - alpha) + uvs[best_v] * alpha
+        if has_uv1:
+            uv1s[best_u] = uv1s[best_u] * (Float32(1.0) - alpha) + uv1s[best_v] * alpha
+        if has_tan:
+            var tx = tangs[best_u * 4] * (Float32(1.0) - alpha) + tangs[best_v * 4] * alpha
+            var ty = tangs[best_u * 4 + 1] * (Float32(1.0) - alpha) + tangs[best_v * 4 + 1] * alpha
+            var tz = tangs[best_u * 4 + 2] * (Float32(1.0) - alpha) + tangs[best_v * 4 + 2] * alpha
+            var tl = sqrt(tx * tx + ty * ty + tz * tz)
+            if tl > Float32(1.0e-6):
+                tangs[best_u * 4] = tx / tl
+                tangs[best_u * 4 + 1] = ty / tl
+                tangs[best_u * 4 + 2] = tz / tl
+        if has_ao:
+            var a0 = Float32(aos[best_u])
+            var a1 = Float32(aos[best_v])
+            aos[best_u] = UInt8(max(0, min(255, Int(a0 * (Float32(1.0) - alpha) + a1 * alpha + Float32(0.5)))))
         if has_col:
             for c in range(4):
                 var c0 = Float32(cols[best_u * 4 + c])
@@ -864,6 +1031,14 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
                 if has_uv:
                     out.texcoords.append(uvs[vi].x)
                     out.texcoords.append(uvs[vi].y)
+                if has_uv1:
+                    out.texcoords1.append(uv1s[vi].x)
+                    out.texcoords1.append(uv1s[vi].y)
+                if has_tan:
+                    for tq in range(4):
+                        out.tangents.append(tangs[vi * 4 + tq])
+                if has_ao:
+                    out.ao.append(aos[vi])
                 if has_col:
                     for c in range(4):
                         out.colors.append(cols[vi * 4 + c])
@@ -873,7 +1048,18 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
                         out.weights.append(weights[vi * 4 + j])
             out.indices.append(remap[vi])
 
-    _recompute_smooth_normals(out)
+    _recompute_crease_normals(out, cfg.crease_angle_deg)
+    # Orthonormalize preserved tangents against recomputed normals when no crease split occurred
+    if has_tan and len(out.tangents) == out.vertex_count() * 4 and len(out.normals) >= out.vertex_count() * 3:
+        for vi in range(out.vertex_count()):
+            var gn = Vec3(out.normals[vi * 3], out.normals[vi * 3 + 1], out.normals[vi * 3 + 2])
+            var tv = Vec3(out.tangents[vi * 4], out.tangents[vi * 4 + 1], out.tangents[vi * 4 + 2])
+            var to = tv - gn * gn.dot(tv)
+            var tl = to.length()
+            var tf = to * (Float32(1.0) / tl) if tl > Float32(1.0e-6) else _hemi_basis(gn)[0]
+            out.tangents[vi * 4] = tf.x
+            out.tangents[vi * 4 + 1] = tf.y
+            out.tangents[vi * 4 + 2] = tf.z
     res.output_faces = len(out.indices) // 3
     res.stats = inspect_mesh_topology(out)
     res.mesh = out^
@@ -1038,427 +1224,70 @@ def _hemi_basis(n: Vec3) -> Tuple[Vec3, Vec3]:
     return (t, b)
 
 
-comptime BAKE_GRID_DIM: Int = 16
-
-
-def _grid_coord(v: Float32, origin: Float32, inv_size: Float32, dim: Int) -> Int:
-    var c = Int(floor((v - origin) * inv_size))
-    if c < 0:
-        return 0
-    if c >= dim:
-        return dim - 1
-    return c
-
-
-struct _TriGrid(Copyable, Movable):
-    """Uniform 3D spatial grid (CSR buckets) over high-poly triangle AABBs."""
-
-    var dim: Int
-    var gmin: Vec3
-    var gmax: Vec3
-    var cell_size: Vec3
-    var inv_cell: Vec3
-    var cell_offsets: List[Int]
-    var cell_tris: List[Int]
-
-    def __init__(out self, hbmin: List[Vec3], hbmax: List[Vec3], dim: Int = BAKE_GRID_DIM):
-        self.dim = max(1, dim)
-        var n_tris = len(hbmin)
-        var n_cells = self.dim * self.dim * self.dim
-        self.cell_offsets = List[Int](length=n_cells + 1, fill=0)
-        self.cell_tris = List[Int]()
-        if n_tris == 0:
-            self.gmin = Vec3()
-            self.gmax = Vec3(1.0, 1.0, 1.0)
-            self.cell_size = Vec3(1.0, 1.0, 1.0)
-            self.inv_cell = Vec3(1.0, 1.0, 1.0)
-            return
-
-        var bmin = hbmin[0]
-        var bmax = hbmax[0]
-        for i in range(1, n_tris):
-            var lo = hbmin[i]
-            var hi = hbmax[i]
-            bmin = Vec3(min(bmin.x, lo.x), min(bmin.y, lo.y), min(bmin.z, lo.z))
-            bmax = Vec3(max(bmax.x, hi.x), max(bmax.y, hi.y), max(bmax.z, hi.z))
-
-        var ext_x = max(Float32(1.0e-4), bmax.x - bmin.x)
-        var ext_y = max(Float32(1.0e-4), bmax.y - bmin.y)
-        var ext_z = max(Float32(1.0e-4), bmax.z - bmin.z)
-        var pad_x = ext_x * Float32(1.0e-3) + Float32(1.0e-4)
-        var pad_y = ext_y * Float32(1.0e-3) + Float32(1.0e-4)
-        var pad_z = ext_z * Float32(1.0e-3) + Float32(1.0e-4)
-        self.gmin = Vec3(bmin.x - pad_x, bmin.y - pad_y, bmin.z - pad_z)
-        self.gmax = Vec3(bmax.x + pad_x, bmax.y + pad_y, bmax.z + pad_z)
-
-        var fdim = Float32(self.dim)
-        self.cell_size = Vec3(
-            (self.gmax.x - self.gmin.x) / fdim,
-            (self.gmax.y - self.gmin.y) / fdim,
-            (self.gmax.z - self.gmin.z) / fdim,
-        )
-        self.inv_cell = Vec3(
-            Float32(1.0) / self.cell_size.x,
-            Float32(1.0) / self.cell_size.y,
-            Float32(1.0) / self.cell_size.z,
-        )
-
-        # Tiny per-axis inflation when binning triangles so boundary-grazing rays never miss.
-        var eps_x = self.cell_size.x * Float32(1.0e-3) + Float32(1.0e-5)
-        var eps_y = self.cell_size.y * Float32(1.0e-3) + Float32(1.0e-5)
-        var eps_z = self.cell_size.z * Float32(1.0e-3) + Float32(1.0e-5)
-
-        var counts = List[Int](length=n_cells, fill=0)
-        for i in range(n_tris):
-            var lo = hbmin[i]
-            var hi = hbmax[i]
-            var cx0 = _grid_coord(lo.x - eps_x, self.gmin.x, self.inv_cell.x, self.dim)
-            var cx1 = _grid_coord(hi.x + eps_x, self.gmin.x, self.inv_cell.x, self.dim)
-            var cy0 = _grid_coord(lo.y - eps_y, self.gmin.y, self.inv_cell.y, self.dim)
-            var cy1 = _grid_coord(hi.y + eps_y, self.gmin.y, self.inv_cell.y, self.dim)
-            var cz0 = _grid_coord(lo.z - eps_z, self.gmin.z, self.inv_cell.z, self.dim)
-            var cz1 = _grid_coord(hi.z + eps_z, self.gmin.z, self.inv_cell.z, self.dim)
-            for cz in range(cz0, cz1 + 1):
-                var z_base = cz * self.dim
-                for cy in range(cy0, cy1 + 1):
-                    var zy_base = (z_base + cy) * self.dim
-                    for cx in range(cx0, cx1 + 1):
-                        counts[zy_base + cx] += 1
-
-        var total = 0
-        for c in range(n_cells):
-            self.cell_offsets[c] = total
-            total += counts[c]
-        self.cell_offsets[n_cells] = total
-
-        self.cell_tris = List[Int](length=total, fill=0)
-        var cursor = self.cell_offsets.copy()
-        for i in range(n_tris):
-            var lo = hbmin[i]
-            var hi = hbmax[i]
-            var cx0 = _grid_coord(lo.x - eps_x, self.gmin.x, self.inv_cell.x, self.dim)
-            var cx1 = _grid_coord(hi.x + eps_x, self.gmin.x, self.inv_cell.x, self.dim)
-            var cy0 = _grid_coord(lo.y - eps_y, self.gmin.y, self.inv_cell.y, self.dim)
-            var cy1 = _grid_coord(hi.y + eps_y, self.gmin.y, self.inv_cell.y, self.dim)
-            var cz0 = _grid_coord(lo.z - eps_z, self.gmin.z, self.inv_cell.z, self.dim)
-            var cz1 = _grid_coord(hi.z + eps_z, self.gmin.z, self.inv_cell.z, self.dim)
-            for cz in range(cz0, cz1 + 1):
-                var z_base = cz * self.dim
-                for cy in range(cy0, cy1 + 1):
-                    var zy_base = (z_base + cy) * self.dim
-                    for cx in range(cx0, cx1 + 1):
-                        var cid = zy_base + cx
-                        var pos_idx = cursor[cid]
-                        self.cell_tris[pos_idx] = i
-                        cursor[cid] = pos_idx + 1
-
-    def _ray_slab_clip(
-        self, orig: Vec3, dir: Vec3, t_max: Float32
-    ) -> Tuple[Bool, Float32, Float32]:
-        if t_max <= Float32(1.0e-5):
-            return (False, Float32(0.0), Float32(0.0))
-        var t_near = Float32(0.0)
-        var t_far = t_max
-        if abs(dir.x) < Float32(1.0e-8):
-            if orig.x < self.gmin.x or orig.x > self.gmax.x:
-                return (False, Float32(0.0), Float32(0.0))
-        else:
-            var inv_dx = Float32(1.0) / dir.x
-            var tx0 = (self.gmin.x - orig.x) * inv_dx
-            var tx1 = (self.gmax.x - orig.x) * inv_dx
-            if tx0 > tx1:
-                var tmp = tx0
-                tx0 = tx1
-                tx1 = tmp
-            if tx0 > t_near:
-                t_near = tx0
-            if tx1 < t_far:
-                t_far = tx1
-            if t_near > t_far:
-                return (False, Float32(0.0), Float32(0.0))
-        if abs(dir.y) < Float32(1.0e-8):
-            if orig.y < self.gmin.y or orig.y > self.gmax.y:
-                return (False, Float32(0.0), Float32(0.0))
-        else:
-            var inv_dy = Float32(1.0) / dir.y
-            var ty0 = (self.gmin.y - orig.y) * inv_dy
-            var ty1 = (self.gmax.y - orig.y) * inv_dy
-            if ty0 > ty1:
-                var tmp = ty0
-                ty0 = ty1
-                ty1 = tmp
-            if ty0 > t_near:
-                t_near = ty0
-            if ty1 < t_far:
-                t_far = ty1
-            if t_near > t_far:
-                return (False, Float32(0.0), Float32(0.0))
-        if abs(dir.z) < Float32(1.0e-8):
-            if orig.z < self.gmin.z or orig.z > self.gmax.z:
-                return (False, Float32(0.0), Float32(0.0))
-        else:
-            var inv_dz = Float32(1.0) / dir.z
-            var tz0 = (self.gmin.z - orig.z) * inv_dz
-            var tz1 = (self.gmax.z - orig.z) * inv_dz
-            if tz0 > tz1:
-                var tmp = tz0
-                tz0 = tz1
-                tz1 = tmp
-            if tz0 > t_near:
-                t_near = tz0
-            if tz1 < t_far:
-                t_far = tz1
-            if t_near > t_far:
-                return (False, Float32(0.0), Float32(0.0))
-        return (True, t_near, t_far)
-
-    def find_closest_to_cage(
-        self,
-        orig: Vec3,
-        dir: Vec3,
-        cage: Float32,
-        hp0: List[Vec3],
-        hp1: List[Vec3],
-        hp2: List[Vec3],
-        hbmin: List[Vec3],
-        hbmax: List[Vec3],
-        mut tri_stamp: List[Int],
-        mut stamp: Int,
-    ) -> Tuple[Int, Float32, Float32, Float32]:
-        """3D DDA grid raycast returning (best_f, best_t, best_u, best_v) nearest to `cage`."""
-        var t_max = cage * Float32(2.0)
-        var best_t = t_max + Float32(1.0e-3)
-        var best_f = -1
-        var best_u = Float32(0.0)
-        var best_v = Float32(0.0)
-        var clip = self._ray_slab_clip(orig, dir, t_max)
-        if not clip[0]:
-            return (best_f, best_t, best_u, best_v)
-
-        var t_cur = clip[1]
-        var t_end = clip[2]
-        var p_start = orig + dir * t_cur
-        var p_end = orig + dir * t_end
-        var eps = Float32(1.0e-5)
-        var rmin_x = min(p_start.x, p_end.x) - eps
-        var rmax_x = max(p_start.x, p_end.x) + eps
-        var rmin_y = min(p_start.y, p_end.y) - eps
-        var rmax_y = max(p_start.y, p_end.y) + eps
-        var rmin_z = min(p_start.z, p_end.z) - eps
-        var rmax_z = max(p_start.z, p_end.z) + eps
-
-        var cx = _grid_coord(p_start.x, self.gmin.x, self.inv_cell.x, self.dim)
-        var cy = _grid_coord(p_start.y, self.gmin.y, self.inv_cell.y, self.dim)
-        var cz = _grid_coord(p_start.z, self.gmin.z, self.inv_cell.z, self.dim)
-
-        var step_x = 0
-        var t_max_x = Float32(1.0e30)
-        var t_delta_x = Float32(1.0e30)
-        if dir.x > Float32(1.0e-8):
-            step_x = 1
-            t_max_x = (self.gmin.x + Float32(cx + 1) * self.cell_size.x - orig.x) / dir.x
-            t_delta_x = self.cell_size.x / dir.x
-        elif dir.x < Float32(-1.0e-8):
-            step_x = -1
-            t_max_x = (self.gmin.x + Float32(cx) * self.cell_size.x - orig.x) / dir.x
-            t_delta_x = -self.cell_size.x / dir.x
-
-        var step_y = 0
-        var t_max_y = Float32(1.0e30)
-        var t_delta_y = Float32(1.0e30)
-        if dir.y > Float32(1.0e-8):
-            step_y = 1
-            t_max_y = (self.gmin.y + Float32(cy + 1) * self.cell_size.y - orig.y) / dir.y
-            t_delta_y = self.cell_size.y / dir.y
-        elif dir.y < Float32(-1.0e-8):
-            step_y = -1
-            t_max_y = (self.gmin.y + Float32(cy) * self.cell_size.y - orig.y) / dir.y
-            t_delta_y = -self.cell_size.y / dir.y
-
-        var step_z = 0
-        var t_max_z = Float32(1.0e30)
-        var t_delta_z = Float32(1.0e30)
-        if dir.z > Float32(1.0e-8):
-            step_z = 1
-            t_max_z = (self.gmin.z + Float32(cz + 1) * self.cell_size.z - orig.z) / dir.z
-            t_delta_z = self.cell_size.z / dir.z
-        elif dir.z < Float32(-1.0e-8):
-            step_z = -1
-            t_max_z = (self.gmin.z + Float32(cz) * self.cell_size.z - orig.z) / dir.z
-            t_delta_z = -self.cell_size.z / dir.z
-
-        stamp += 1
-        if stamp <= 0:
-            for k in range(len(tri_stamp)):
-                tri_stamp[k] = 0
-            stamp = 1
-
-        var best_dist_to_low = cage * Float32(3.0)
-        var max_steps = self.dim * 3 + 3
-        for _ in range(max_steps):
-            if cx < 0 or cx >= self.dim or cy < 0 or cy >= self.dim or cz < 0 or cz >= self.dim:
-                break
-            var cid = (cz * self.dim + cy) * self.dim + cx
-            var s_idx = self.cell_offsets[cid]
-            var e_idx = self.cell_offsets[cid + 1]
-            for idx in range(s_idx, e_idx):
-                var hf = self.cell_tris[idx]
-                if tri_stamp[hf] == stamp:
-                    continue
-                tri_stamp[hf] = stamp
-                if (
-                    hbmax[hf].x < rmin_x or hbmin[hf].x > rmax_x
-                    or hbmax[hf].y < rmin_y or hbmin[hf].y > rmax_y
-                    or hbmax[hf].z < rmin_z or hbmin[hf].z > rmax_z
-                ):
-                    continue
-                var hit = _ray_tri_hit(orig, dir, hp0[hf], hp1[hf], hp2[hf], t_max)
-                if hit[0]:
-                    var d_low = abs(hit[1] - cage)
-                    if d_low < best_dist_to_low:
-                        best_dist_to_low = d_low
-                        best_t = hit[1]
-                        best_f = hf
-                        best_u = hit[2]
-                        best_v = hit[3]
-
-            if t_max_x <= t_max_y and t_max_x <= t_max_z:
-                t_cur = t_max_x
-                cx += step_x
-                t_max_x += t_delta_x
-            elif t_max_y <= t_max_z:
-                t_cur = t_max_y
-                cy += step_y
-                t_max_y += t_delta_y
-            else:
-                t_cur = t_max_z
-                cz += step_z
-                t_max_z += t_delta_z
-            if t_cur > t_end + Float32(1.0e-5):
-                break
-            if best_f >= 0 and t_cur > cage + best_dist_to_low + Float32(1.0e-4):
-                break
-
-        return (best_f, best_t, best_u, best_v)
-
-    def ray_occluded(
-        self,
-        orig: Vec3,
-        dir: Vec3,
-        t_max: Float32,
-        hp0: List[Vec3],
-        hp1: List[Vec3],
-        hp2: List[Vec3],
-        hbmin: List[Vec3],
-        hbmax: List[Vec3],
-        mut tri_stamp: List[Int],
-        mut stamp: Int,
-    ) -> Bool:
-        """3D DDA grid shadow/AO ray test returning True on first hit within `(1e-5, t_max]`."""
-        var clip = self._ray_slab_clip(orig, dir, t_max)
-        if not clip[0]:
-            return False
-
-        var t_cur = clip[1]
-        var t_end = clip[2]
-        var p_start = orig + dir * t_cur
-        var p_end = orig + dir * t_end
-        var eps = Float32(1.0e-5)
-        var rmin_x = min(p_start.x, p_end.x) - eps
-        var rmax_x = max(p_start.x, p_end.x) + eps
-        var rmin_y = min(p_start.y, p_end.y) - eps
-        var rmax_y = max(p_start.y, p_end.y) + eps
-        var rmin_z = min(p_start.z, p_end.z) - eps
-        var rmax_z = max(p_start.z, p_end.z) + eps
-
-        var cx = _grid_coord(p_start.x, self.gmin.x, self.inv_cell.x, self.dim)
-        var cy = _grid_coord(p_start.y, self.gmin.y, self.inv_cell.y, self.dim)
-        var cz = _grid_coord(p_start.z, self.gmin.z, self.inv_cell.z, self.dim)
-
-        var step_x = 0
-        var t_max_x = Float32(1.0e30)
-        var t_delta_x = Float32(1.0e30)
-        if dir.x > Float32(1.0e-8):
-            step_x = 1
-            t_max_x = (self.gmin.x + Float32(cx + 1) * self.cell_size.x - orig.x) / dir.x
-            t_delta_x = self.cell_size.x / dir.x
-        elif dir.x < Float32(-1.0e-8):
-            step_x = -1
-            t_max_x = (self.gmin.x + Float32(cx) * self.cell_size.x - orig.x) / dir.x
-            t_delta_x = -self.cell_size.x / dir.x
-
-        var step_y = 0
-        var t_max_y = Float32(1.0e30)
-        var t_delta_y = Float32(1.0e30)
-        if dir.y > Float32(1.0e-8):
-            step_y = 1
-            t_max_y = (self.gmin.y + Float32(cy + 1) * self.cell_size.y - orig.y) / dir.y
-            t_delta_y = self.cell_size.y / dir.y
-        elif dir.y < Float32(-1.0e-8):
-            step_y = -1
-            t_max_y = (self.gmin.y + Float32(cy) * self.cell_size.y - orig.y) / dir.y
-            t_delta_y = -self.cell_size.y / dir.y
-
-        var step_z = 0
-        var t_max_z = Float32(1.0e30)
-        var t_delta_z = Float32(1.0e30)
-        if dir.z > Float32(1.0e-8):
-            step_z = 1
-            t_max_z = (self.gmin.z + Float32(cz + 1) * self.cell_size.z - orig.z) / dir.z
-            t_delta_z = self.cell_size.z / dir.z
-        elif dir.z < Float32(-1.0e-8):
-            step_z = -1
-            t_max_z = (self.gmin.z + Float32(cz) * self.cell_size.z - orig.z) / dir.z
-            t_delta_z = -self.cell_size.z / dir.z
-
-        stamp += 1
-        if stamp <= 0:
-            for k in range(len(tri_stamp)):
-                tri_stamp[k] = 0
-            stamp = 1
-
-        var max_steps = self.dim * 3 + 3
-        for _ in range(max_steps):
-            if cx < 0 or cx >= self.dim or cy < 0 or cy >= self.dim or cz < 0 or cz >= self.dim:
-                break
-            var cid = (cz * self.dim + cy) * self.dim + cx
-            var s_idx = self.cell_offsets[cid]
-            var e_idx = self.cell_offsets[cid + 1]
-            for idx in range(s_idx, e_idx):
-                var hf = self.cell_tris[idx]
-                if tri_stamp[hf] == stamp:
-                    continue
-                tri_stamp[hf] = stamp
-                if (
-                    hbmax[hf].x < rmin_x or hbmin[hf].x > rmax_x
-                    or hbmax[hf].y < rmin_y or hbmin[hf].y > rmax_y
-                    or hbmax[hf].z < rmin_z or hbmin[hf].z > rmax_z
-                ):
-                    continue
-                var h_ao = _ray_tri_hit(orig, dir, hp0[hf], hp1[hf], hp2[hf], t_max)
-                if h_ao[0]:
-                    return True
-
-            if t_max_x <= t_max_y and t_max_x <= t_max_z:
-                t_cur = t_max_x
-                cx += step_x
-                t_max_x += t_delta_x
-            elif t_max_y <= t_max_z:
-                t_cur = t_max_y
-                cy += step_y
-                t_max_y += t_delta_y
-            else:
-                t_cur = t_max_z
-                cz += step_z
-                t_max_z += t_delta_z
-            if t_cur > t_end + Float32(1.0e-5):
-                break
-
-        return False
+def _sample_native_texture_bilinear(
+    tex: NativeTexture, u: Float32, v: Float32
+) -> Tuple[UInt8, UInt8, UInt8, UInt8]:
+    """Bilinearly samples an ARGB `NativeTexture` (`0xAARRGGBB`) at wrapped UV `(u, v)`."""
+    if tex.width <= 0 or tex.height <= 0 or len(tex.pixels) < tex.width * tex.height:
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var uu = u - floor(u)
+    var vv = v - floor(v)
+    var fx = uu * Float32(tex.width) - Float32(0.5)
+    var fy = vv * Float32(tex.height) - Float32(0.5)
+    var x0 = Int(floor(fx))
+    var y0 = Int(floor(fy))
+    var tx = fx - Float32(x0)
+    var ty = fy - Float32(y0)
+    var ix0 = ((x0 % tex.width) + tex.width) % tex.width
+    var iy0 = ((y0 % tex.height) + tex.height) % tex.height
+    var ix1 = (ix0 + 1) % tex.width
+    var iy1 = (iy0 + 1) % tex.height
+    var p00 = tex.pixels[iy0 * tex.width + ix0]
+    var p10 = tex.pixels[iy0 * tex.width + ix1]
+    var p01 = tex.pixels[iy1 * tex.width + ix0]
+    var p11 = tex.pixels[iy1 * tex.width + ix1]
+    var w00 = (Float32(1.0) - tx) * (Float32(1.0) - ty)
+    var w10 = tx * (Float32(1.0) - ty)
+    var w01 = (Float32(1.0) - tx) * ty
+    var w11 = tx * ty
+    var r = (
+        Float32((p00 >> 16) & 0xFF) * w00
+        + Float32((p10 >> 16) & 0xFF) * w10
+        + Float32((p01 >> 16) & 0xFF) * w01
+        + Float32((p11 >> 16) & 0xFF) * w11
+    )
+    var g = (
+        Float32((p00 >> 8) & 0xFF) * w00
+        + Float32((p10 >> 8) & 0xFF) * w10
+        + Float32((p01 >> 8) & 0xFF) * w01
+        + Float32((p11 >> 8) & 0xFF) * w11
+    )
+    var b = (
+        Float32(p00 & 0xFF) * w00
+        + Float32(p10 & 0xFF) * w10
+        + Float32(p01 & 0xFF) * w01
+        + Float32(p11 & 0xFF) * w11
+    )
+    var a = (
+        Float32((p00 >> 24) & 0xFF) * w00
+        + Float32((p10 >> 24) & 0xFF) * w10
+        + Float32((p01 >> 24) & 0xFF) * w01
+        + Float32((p11 >> 24) & 0xFF) * w11
+    )
+    return (_clamp_u8(r), _clamp_u8(g), _clamp_u8(b), _clamp_u8(a))
 
 
 def bake_maps(high: NativeMesh, low: NativeMesh, cfg: BakeConfig) -> BakedMaps:
-    """Bakes tangent-space Normal, Base Color, and raycast AO from `high` onto `low`'s UVs."""
+    """Bakes tangent-space Normal, Base Color, and raycast AO from `high` onto `low`'s UVs via `_BakeBvh`."""
+    var empty_tex = NativeTexture()
+    return bake_maps(high, low, cfg, empty_tex)
+
+
+def bake_maps(
+    high: NativeMesh, low: NativeMesh, cfg: BakeConfig, high_albedo_tex: NativeTexture
+) -> BakedMaps:
+    """Bakes tangent-space Normal, Base Color (with optional high-poly `NativeTexture` albedo sampling),
+    and raycast AO from `high` onto `low`'s UVs through the unified `_BakeBvh` accelerator."""
     var sz = max(8, cfg.size)
     var out = BakedMaps(sz, sz)
     # Initialize default flat tangent-space normal (128, 128, 255, 255)
@@ -1477,17 +1306,22 @@ def bake_maps(high: NativeMesh, low: NativeMesh, cfg: BakeConfig) -> BakedMaps:
     if low_fc == 0 or high_fc == 0 or len(low.texcoords) < (len(low.positions) // 3) * 2:
         return out^
 
-    # Precompute high-poly triangle data & AABBs for fast ray rejection
     var hp0 = List[Vec3](capacity=high_fc)
     var hp1 = List[Vec3](capacity=high_fc)
     var hp2 = List[Vec3](capacity=high_fc)
     var hn0 = List[Vec3](capacity=high_fc)
     var hn1 = List[Vec3](capacity=high_fc)
     var hn2 = List[Vec3](capacity=high_fc)
-    var hbmin = List[Vec3](capacity=high_fc)
-    var hbmax = List[Vec3](capacity=high_fc)
+    var high_vc = len(high.positions) // 3
     var high_has_n = len(high.normals) >= len(high.positions)
-    var high_has_c = len(high.colors) >= (len(high.positions) // 3) * 4
+    var high_has_c = len(high.colors) >= high_vc * 4
+    var high_has_uv = len(high.texcoords) >= high_vc * 2
+    var has_high_tex = (
+        high_albedo_tex.width > 0
+        and high_albedo_tex.height > 0
+        and len(high_albedo_tex.pixels) >= high_albedo_tex.width * high_albedo_tex.height
+        and high_has_uv
+    )
 
     for f in range(high_fc):
         var i0 = high.indices[f * 3]
@@ -1508,13 +1342,10 @@ def bake_maps(high: NativeMesh, low: NativeMesh, cfg: BakeConfig) -> BakedMaps:
             hn0.append(fn_vec)
             hn1.append(fn_vec)
             hn2.append(fn_vec)
-        hbmin.append(Vec3(min(a.x, min(b.x, c.x)), min(a.y, min(b.y, c.y)), min(a.z, min(b.z, c.z))))
-        hbmax.append(Vec3(max(a.x, max(b.x, c.x)), max(a.y, max(b.y, c.y)), max(a.z, max(b.z, c.z))))
 
-    # Build 16x16x16 uniform spatial grid over high-poly triangle AABBs
-    var grid = _TriGrid(hbmin, hbmax, BAKE_GRID_DIM)
-    var tri_stamp = List[Int](length=high_fc, fill=0)
-    var stamp = 0
+    # Unified BVH over high-poly triangles (shared with curvature/ORM/thickness baker)
+    var bvh = _BakeBvh()
+    bvh.build(hp0, hp1, hp2)
 
     # Precompute Fibonacci-hemisphere AO sample directions in tangent space
     var ao_dirs = List[Vec3](capacity=max(1, cfg.ao_samples))
@@ -1597,12 +1428,10 @@ def bake_maps(high: NativeMesh, low: NativeMesh, cfg: BakeConfig) -> BakedMaps:
                     t_vec = _hemi_basis(ln)[0]
                 var b_vec = ln.cross(t_vec).normalized()
 
-                # Ray-cage probe from lp + ln*cage inward along -ln via 3D grid
+                # Ray-cage probe from lp + ln*cage inward along -ln via unified `_BakeBvh`
                 var ray_orig = lp + ln * cage
                 var ray_dir = -ln
-                var probe = grid.find_closest_to_cage(
-                    ray_orig, ray_dir, cage, hp0, hp1, hp2, hbmin, hbmax, tri_stamp, stamp
-                )
+                var probe = bvh.find_closest_to_cage(ray_orig, ray_dir, cage, hp0, hp1, hp2)
                 var best_f = probe[0]
                 var best_t = probe[1]
                 var best_u = probe[2]
@@ -1627,10 +1456,36 @@ def bake_maps(high: NativeMesh, low: NativeMesh, cfg: BakeConfig) -> BakedMaps:
                         out.normal_rgba[tidx * 4 + 3] = UInt8(255)
 
                     if cfg.bake_albedo:
-                        if high_has_c:
-                            var hi0 = high.indices[best_f * 3]
-                            var hi1 = high.indices[best_f * 3 + 1]
-                            var hi2 = high.indices[best_f * 3 + 2]
+                        var hi0 = high.indices[best_f * 3]
+                        var hi1 = high.indices[best_f * 3 + 1]
+                        var hi2 = high.indices[best_f * 3 + 2]
+                        if has_high_tex:
+                            var hu = (
+                                high.texcoords[hi0 * 2] * bw
+                                + high.texcoords[hi1 * 2] * best_u
+                                + high.texcoords[hi2 * 2] * best_v
+                            )
+                            var hv = (
+                                high.texcoords[hi0 * 2 + 1] * bw
+                                + high.texcoords[hi1 * 2 + 1] * best_u
+                                + high.texcoords[hi2 * 2 + 1] * best_v
+                            )
+                            var tex_rgba = _sample_native_texture_bilinear(high_albedo_tex, hu, hv)
+                            if high_has_c:
+                                var vc0 = Float32(high.colors[hi0 * 4]) * bw + Float32(high.colors[hi1 * 4]) * best_u + Float32(high.colors[hi2 * 4]) * best_v
+                                var vc1 = Float32(high.colors[hi0 * 4 + 1]) * bw + Float32(high.colors[hi1 * 4 + 1]) * best_u + Float32(high.colors[hi2 * 4 + 1]) * best_v
+                                var vc2 = Float32(high.colors[hi0 * 4 + 2]) * bw + Float32(high.colors[hi1 * 4 + 2]) * best_u + Float32(high.colors[hi2 * 4 + 2]) * best_v
+                                var vc3 = Float32(high.colors[hi0 * 4 + 3]) * bw + Float32(high.colors[hi1 * 4 + 3]) * best_u + Float32(high.colors[hi2 * 4 + 3]) * best_v
+                                out.albedo_rgba[tidx * 4] = _clamp_u8(Float32(tex_rgba[0]) * vc0 / Float32(255.0))
+                                out.albedo_rgba[tidx * 4 + 1] = _clamp_u8(Float32(tex_rgba[1]) * vc1 / Float32(255.0))
+                                out.albedo_rgba[tidx * 4 + 2] = _clamp_u8(Float32(tex_rgba[2]) * vc2 / Float32(255.0))
+                                out.albedo_rgba[tidx * 4 + 3] = _clamp_u8(Float32(tex_rgba[3]) * vc3 / Float32(255.0))
+                            else:
+                                out.albedo_rgba[tidx * 4] = tex_rgba[0]
+                                out.albedo_rgba[tidx * 4 + 1] = tex_rgba[1]
+                                out.albedo_rgba[tidx * 4 + 2] = tex_rgba[2]
+                                out.albedo_rgba[tidx * 4 + 3] = tex_rgba[3]
+                        elif high_has_c:
                             for c in range(4):
                                 var col_f = (
                                     Float32(high.colors[hi0 * 4 + c]) * bw
@@ -1651,9 +1506,7 @@ def bake_maps(high: NativeMesh, low: NativeMesh, cfg: BakeConfig) -> BakedMaps:
                     for s in range(n_ao):
                         var d_ts = ao_dirs[s]
                         var d_ws = (hb[0] * d_ts.x + hb[1] * d_ts.y + surf_n * d_ts.z).normalized()
-                        if grid.ray_occluded(
-                            ao_orig, d_ws, cfg.ao_radius, hp0, hp1, hp2, hbmin, hbmax, tri_stamp, stamp
-                        ):
+                        if bvh.ray_occluded(ao_orig, d_ws, cfg.ao_radius, hp0, hp1, hp2):
                             occ += 1
                     var vis = Float32(1.0) - Float32(occ) / Float32(n_ao)
                     var ao_u8 = _clamp_u8(vis * Float32(255.0))
@@ -1808,6 +1661,104 @@ struct _BakeBvh(Movable):
                     stack.append(nd.right)
         return best_t
 
+    def find_closest_to_cage(
+        self,
+        orig: Vec3,
+        dir: Vec3,
+        cage: Float32,
+        p0: List[Vec3],
+        p1: List[Vec3],
+        p2: List[Vec3],
+    ) -> Tuple[Int, Float32, Float32, Float32]:
+        """Finds the triangle hit in `[0, 2*cage]` minimizing `|t - cage|` via `_BakeBvh`."""
+        var max_t = cage * Float32(2.0)
+        if len(self.nodes) == 0:
+            return (-1, Float32(0.0), Float32(0.0), Float32(0.0))
+        var inv = Vec3(
+            Float32(1.0) / dir.x if abs(dir.x) > Float32(1.0e-8) else Float32(1.0e18),
+            Float32(1.0) / dir.y if abs(dir.y) > Float32(1.0e-8) else Float32(1.0e18),
+            Float32(1.0) / dir.z if abs(dir.z) > Float32(1.0e-8) else Float32(1.0e18),
+        )
+        var best_f = -1
+        var best_t = Float32(0.0)
+        var best_u = Float32(0.0)
+        var best_v = Float32(0.0)
+        var best_dist = Float32(1.0e30)
+        var stack = List[Int](capacity=64)
+        stack.append(0)
+        while len(stack) > 0:
+            var ni = stack.pop()
+            var nd = self.nodes[ni]
+            var t0x = (nd.bmin.x - orig.x) * inv.x; var t1x = (nd.bmax.x - orig.x) * inv.x
+            var tmin = min(t0x, t1x); var tmax = max(t0x, t1x)
+            var t0y = (nd.bmin.y - orig.y) * inv.y; var t1y = (nd.bmax.y - orig.y) * inv.y
+            tmin = max(tmin, min(t0y, t1y)); tmax = min(tmax, max(t0y, t1y))
+            var t0z = (nd.bmin.z - orig.z) * inv.z; var t1z = (nd.bmax.z - orig.z) * inv.z
+            tmin = max(tmin, min(t0z, t1z)); tmax = min(tmax, max(t0z, t1z))
+            if tmax < Float32(0.0) or tmin > max_t or tmax < tmin:
+                continue
+            if nd.count > 0:
+                for k in range(nd.first, nd.first + nd.count):
+                    var ti = self.order[k]
+                    var hit = _ray_tri_hit(orig, dir, p0[ti], p1[ti], p2[ti], max_t)
+                    if hit[0]:
+                        var dist_to_low = abs(hit[1] - cage)
+                        if dist_to_low < best_dist:
+                            best_dist = dist_to_low
+                            best_f = ti
+                            best_t = hit[1]
+                            best_u = hit[2]
+                            best_v = hit[3]
+            else:
+                if nd.left >= 0:
+                    stack.append(nd.left)
+                if nd.right >= 0:
+                    stack.append(nd.right)
+        return (best_f, best_t, best_u, best_v)
+
+    def ray_occluded(
+        self,
+        orig: Vec3,
+        dir: Vec3,
+        max_t: Float32,
+        p0: List[Vec3],
+        p1: List[Vec3],
+        p2: List[Vec3],
+    ) -> Bool:
+        """Any-hit shadow/AO occlusion query through `_BakeBvh`."""
+        if len(self.nodes) == 0:
+            return False
+        var inv = Vec3(
+            Float32(1.0) / dir.x if abs(dir.x) > Float32(1.0e-8) else Float32(1.0e18),
+            Float32(1.0) / dir.y if abs(dir.y) > Float32(1.0e-8) else Float32(1.0e18),
+            Float32(1.0) / dir.z if abs(dir.z) > Float32(1.0e-8) else Float32(1.0e18),
+        )
+        var stack = List[Int](capacity=64)
+        stack.append(0)
+        while len(stack) > 0:
+            var ni = stack.pop()
+            var nd = self.nodes[ni]
+            var t0x = (nd.bmin.x - orig.x) * inv.x; var t1x = (nd.bmax.x - orig.x) * inv.x
+            var tmin = min(t0x, t1x); var tmax = max(t0x, t1x)
+            var t0y = (nd.bmin.y - orig.y) * inv.y; var t1y = (nd.bmax.y - orig.y) * inv.y
+            tmin = max(tmin, min(t0y, t1y)); tmax = min(tmax, max(t0y, t1y))
+            var t0z = (nd.bmin.z - orig.z) * inv.z; var t1z = (nd.bmax.z - orig.z) * inv.z
+            tmin = max(tmin, min(t0z, t1z)); tmax = min(tmax, max(t0z, t1z))
+            if tmax < max(Float32(0.0), tmin) or tmin > max_t:
+                continue
+            if nd.count > 0:
+                for k in range(nd.first, nd.first + nd.count):
+                    var ti = self.order[k]
+                    var hit = _ray_tri_hit(orig, dir, p0[ti], p1[ti], p2[ti], max_t)
+                    if hit[0]:
+                        return True
+            else:
+                if nd.left >= 0:
+                    stack.append(nd.left)
+                if nd.right >= 0:
+                    stack.append(nd.right)
+        return False
+
 
 struct BakedPbrExtras(Copyable, Movable):
     """BVH-baked curvature, subsurface thickness, and packed ORM (R=AO, G=Roughness, B=Metallic)."""
@@ -1831,14 +1782,17 @@ def bake_curvature_orm_thickness_bvh(
     mesh: NativeMesh,
     resolution: Int = 64,
     max_ray_dist: Float32 = Float32(1.0),
+    pad_px: Int = 4,
 ) -> BakedPbrExtras:
-    """BVH-accelerated curvature, interior raycast thickness, and packed ORM baking."""
+    """BVH-accelerated curvature, interior raycast thickness, and packed ORM baking with `_dilate_rgba` padding."""
     var sz = max(8, resolution)
     var out = BakedPbrExtras(sz)
     var vc = mesh.vertex_count()
     var fc = len(mesh.indices) // 3
     if vc < 3 or fc == 0 or len(mesh.texcoords) < vc * 2:
         return out^
+
+    var mask = List[UInt8](length=sz * sz, fill=UInt8(0))
 
     var p0 = List[Vec3](capacity=fc)
     var p1 = List[Vec3](capacity=fc)
@@ -1917,7 +1871,9 @@ def bake_curvature_orm_thickness_bvh(
                 # Trace outward normal ray for simple cavity AO
                 var ao_d = bvh.trace_closest(pos_w + nrm_w * Float32(2.0e-3), nrm_w, max_ray_dist * Float32(0.5), p0, p1, p2)
                 var ao_norm = min(Float32(1.0), ao_d / max(Float32(1.0e-4), max_ray_dist * Float32(0.5)))
-                var tidx = (y * sz + x) * 4
+                var pix = y * sz + x
+                mask[pix] = UInt8(1)
+                var tidx = pix * 4
                 out.curvature_rgba[tidx] = curv_u8
                 out.curvature_rgba[tidx + 1] = curv_u8
                 out.curvature_rgba[tidx + 2] = curv_u8
@@ -1931,4 +1887,8 @@ def bake_curvature_orm_thickness_bvh(
                 out.orm_rgba[tidx + 2] = _clamp_u8(m_base * Float32(255.0))
                 out.orm_rgba[tidx + 3] = UInt8(255)
                 out.texels_baked += 1
+    if pad_px > 0:
+        _dilate_rgba(out.curvature_rgba, mask, sz, sz, pad_px)
+        _dilate_rgba(out.thickness_rgba, mask, sz, sz, pad_px)
+        _dilate_rgba(out.orm_rgba, mask, sz, sz, pad_px)
     return out^

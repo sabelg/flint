@@ -22,17 +22,21 @@ from std.math import abs, cos, sin, sqrt
 from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 
+from flint.assets.asset_ref import AssetRef
 from flint.assets.bc_compress import encode_bc7_rgba
 from flint.assets.cooker_v2 import (
     AssetDepGraph,
     AssetMeta,
+    SUB_ID_FLMAT_MATERIALS,
     TEX_FMT_BC7_SRGB,
     TEX_FMT_BC7_UNORM,
+    cook_native_model_bundle,
     cook_png_texture_bundle,
     cook_workspace,
     prune_cook_cache_lru,
+    touch_file_mtime,
 )
-from flint.assets.flpk_v3 import decode_texture_tail_slab
+from flint.assets.flpk_v3 import ASSET_KIND_TEXTURE, decode_texture_tail_slab
 from flint.assets.flmat import FlmatAsset
 from flint.assets.geometry_kit import KitOptions, process_model
 from flint.assets.glb_native import (
@@ -49,7 +53,23 @@ from flint.assets.glb_native import (
     parse_native_glb,
     resolve_texture_samplers,
 )
-from flint.assets.glb_writer import encode_native_glb
+from flint.assets.glb_writer import (
+    encode_binary_stl,
+    encode_native_glb,
+    merge_native_model_meshes,
+    write_binary_stl,
+)
+from flint.assets.mesh_lod import build_meshlets, build_meshlets_packed
+from flint.assets.virtual_mesh_dag import build_virtual_mesh_dag, pack_virtual_mesh_dag_meshlets
+from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeTexture
+from flint.assets.retopo_bake import (
+    BakeConfig,
+    RetopoConfig,
+    bake_curvature_orm_thickness_bvh,
+    bake_maps,
+    retopo_mesh,
+)
+from flint.assets.uv_unwrap import UnwrapConfig, UvUnwrapConfig, unwrap_mesh, unwrap_mesh_uvs, uv_unwrap
 from flint.assets.server import AssetServer
 from flint.assets.watcher import AssetWatcher
 from flint.assets.gltf_resources import embed_gltf, unsupported_required_extension
@@ -68,12 +88,6 @@ from flint.assets.meshlet import (
     PACKED_VERTEX_BYTES,
     build_packed_meshlets,
     unpack_packed_meshlet_positions,
-)
-from flint.assets.model import NativeMesh, NativeModel
-from flint.assets.retopo_bake import (
-    RetopoConfig,
-    bake_curvature_orm_thickness_bvh,
-    retopo_mesh,
 )
 from flint.assets.sfm_io import (
     SfmBinaryImage,
@@ -104,7 +118,6 @@ from flint.assets.usd_io import (
     import_usdc,
     import_usdz,
 )
-from flint.assets.uv_unwrap import UvUnwrapConfig, unwrap_mesh_uvs, uv_unwrap
 from flint.assets.virtual_mesh_pack import (
     pack_flvm_meshlets_compressed,
     unpack_flvm_meshlets_compressed,
@@ -163,7 +176,9 @@ from flint.procedural.mesh_benchmark import score_mesh_pair
 from flint.procedural.mesh_quality import (
     analyze_mesh_quality,
     check_3d_printability_bvh,
+    fill_boundary_holes,
     repair_mesh_watertight,
+    split_non_manifold_vertices,
 )
 from flint.procedural.part_mating import (
     FIT_CLEARANCE,
@@ -197,11 +212,16 @@ from flint.render.unrender_fit import (
     ClosedLoopSceneParams,
     Line2D,
     UnrenderCamera,
+    backproject_residuals_to_face_weights,
+    detect_lines_sobel_lsd,
     extract_vanishing_points_ransac,
     optimize_unrender_closed_loop,
+    plan_residual_guided_next_best_views,
     project_world_to_pixel,
+    render_mesh_pbr_hdr,
     render_parametric_sphere_hdr,
     solve_pnp_6dof,
+    solve_pnp_6dof_ransac,
 )
 from flint.studio.mp4_muxer import encode_mp4_avc1_bytes, inspect_mp4_bytes
 from flint.studio.render_reel import ReelConfig, render_product_reel
@@ -1590,6 +1610,240 @@ def test_pillar7_v7_assets_meshopt_ddc_bake_usd_crate_fbx_live() raises:
     print("  [PASS] Pillar 7: Round 3 v7 meshopt 0xA1 & multi-buf rebase, bake attach, real Pixar Crate .usdc, FBX layers/tex/TRS/multi-skin, live USD/FBX cook+DDC+LRU")
 
 
+# ============================================================================
+# Pillar 8: Round 4 v8 Cutover — Async Hot-Reload + True LRU + Unified Meshlets,
+#           BVH Albedo/Dilate Bake + Lightmap UV1 + Crate v0.8.0/UsdShade/FBX OO,
+#           STL/Merge + Full Attr QA + Symmetric Printability + PBR/LSD/NBV Unrender
+# ============================================================================
+
+
+def test_pillar8_v8_assets_meshlets_bake_usd_stl_unrender() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#065) AssetServer async JobPool hot-reload + load_raw dep scan + touch_file_mtime true-LRU
+    var hr_dir = "/tmp/flint_v8_hr_" + String(pid)
+    _ = make_dirs(hr_dir)
+    var raw_rel = "mat_v8.flmat"
+    var raw_abs = hr_dir + "/" + raw_rel
+    var dep_rel = "tex_v8.png"
+    var dep_bytes: List[UInt8] = [UInt8(1), UInt8(2)]
+    assert_true(write_file_durable(hr_dir + "/" + dep_rel, dep_bytes, sync=False))
+    var mat_v1 = List[UInt8](('{"base_color_texture":"' + dep_rel + '"}').as_bytes())
+    assert_true(write_file_durable(raw_abs, mat_v1, sync=False))
+
+    var pool = JobPool()
+    assert_true(pool.start(2))
+    var srv = AssetServer()
+    _ = srv.watch_loose_directory(hr_dir)
+    srv.attach_job_pool(pool)
+    var h_raw = srv.load_raw(raw_rel)
+    assert_true(h_raw.is_valid())
+    # load_raw automatically scanned dependencies into dep_graph
+    var deps = srv.dep_graph.dependencies_of(raw_rel)
+    assert_true(len(deps) >= 1)
+    # Trigger async hot-reload offloaded to JobPool and harvest via tick()
+    var mat_v2 = List[UInt8](('{"base_color_texture":"' + dep_rel + '","roughness":0.2}').as_bytes())
+    assert_true(write_file_durable(raw_abs, mat_v2, sync=False))
+    assert_true(srv.enqueue_hot_reload_async(raw_rel, pool))
+    for _ in range(200):
+        _ = srv.tick()
+        if srv.pending_hot_reload_count() == 0:
+            break
+        _ = external_call["usleep", Int32](Int32(1000))
+    assert_equal(srv.pending_hot_reload_count(), 0)
+    assert_true(srv.hot_reloads_applied >= 1)
+    assert_true(touch_file_mtime(raw_abs))
+    pool.stop()
+
+    # 2. (#065) Unified canonical clusterize_triangles + PackedMeshletBuffer across mesh_lod & virtual_mesh_dag
+    var sph = _make_uv_sphere_mesh(12, 8, Float32(1.0))
+    var ml_list = build_meshlets(sph)
+    var ml_packed = build_meshlets_packed(sph)
+    assert_true(len(ml_list.meshlets) >= 1 and len(ml_list.meshlets) == len(ml_packed.meshlets))
+    assert_equal(len(ml_packed.quantized_vertices) % PACKED_VERTEX_BYTES, 0)
+    var vdag = build_virtual_mesh_dag(sph, 64, 124)
+    assert_true(len(vdag.clusters) >= 1)
+    var dag_packed = pack_virtual_mesh_dag_meshlets(vdag)
+    assert_true(len(dag_packed) >= 1)
+
+    # 3. (#069) Unified _BakeBvh albedo NativeTexture sampling + _dilate_rgba ORM/curv/thick + lightmap UV1 + crease normals
+    var lo_box = _make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    var uv0 = uv_unwrap(lo_box).mesh.copy()
+    var lm_cfg = UnwrapConfig.lightmap(128, 4)
+    var uv1_res = unwrap_mesh(uv0, lm_cfg)
+    assert_equal(len(uv1_res.mesh.texcoords1), uv1_res.mesh.vertex_count() * 2)
+    assert_equal(len(uv1_res.mesh.texcoords), uv1_res.mesh.vertex_count() * 2)
+    assert_equal(len(uv1_res.mesh.tangents), uv1_res.mesh.vertex_count() * 4)
+
+    var hi_tex = NativeTexture()
+    hi_tex.width = 4; hi_tex.height = 4
+    hi_tex.pixels = List[UInt32](length=16, fill=UInt32(0xFFCC4422))
+    var bcfg = BakeConfig(16)
+    var baked_maps = bake_maps(uv1_res.mesh, uv1_res.mesh, bcfg, hi_tex)
+    assert_equal(len(baked_maps.albedo_rgba), 16 * 16 * 4)
+    var bvh_orm = bake_curvature_orm_thickness_bvh(uv1_res.mesh, 16, pad_px=4)
+    assert_equal(len(bvh_orm.orm_rgba), 16 * 16 * 4)
+    assert_equal(len(bvh_orm.curvature_rgba), 16 * 16 * 4)
+    var rcfg = RetopoConfig(10)
+    rcfg.crease_angle_deg = Float32(45.0)
+    var ret = retopo_mesh(uv1_res.mesh, rcfg)
+    assert_equal(len(ret.mesh.texcoords1), ret.mesh.vertex_count() * 2)
+    assert_equal(len(ret.mesh.tangents), ret.mesh.vertex_count() * 4)
+
+    # 4. (#071) OpenUSD Crate v0.8.0 compressed tables + UsdShadeShader (PreviewSurface + UsdUVTexture) + FBX OO + cooked .flmat
+    var u_mdl = NativeModel()
+    var um = _make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    um.name = "HeroChest"
+    um.material_name = "GoldTrim"
+    u_mdl.meshes.append(um.copy())
+    var u_mat = FlmatAsset("GoldTrim")
+    u_mat.base_color = Vec3(0.9, 0.75, 0.2)
+    u_mat.roughness = Float32(0.22)
+    u_mat.metallic = Float32(0.92)
+    u_mat.albedo_tex = AssetRef.from_path("textures/gold_albedo.png", ASSET_KIND_TEXTURE)
+    u_mat.normal_tex = AssetRef.from_path("textures/gold_normal.png", ASSET_KIND_TEXTURE)
+    u_mat.orm_tex = AssetRef.from_path("textures/gold_orm.png", ASSET_KIND_TEXTURE)
+    var usdc_b = export_usdc(u_mdl, List[UsdCamera](), [u_mat.copy()])
+    var usdc_sc = import_usdc(usdc_b)
+    assert_true(usdc_sc.valid)
+    assert_equal(usdc_sc.model.meshes[0].material_name, "GoldTrim")
+    assert_equal(len(usdc_sc.materials), 1)
+    assert_equal(usdc_sc.materials[0].albedo_tex.rel_path, "textures/gold_albedo.png")
+    assert_equal(usdc_sc.materials[0].normal_tex.rel_path, "textures/gold_normal.png")
+    assert_equal(usdc_sc.materials[0].orm_tex.rel_path, "textures/gold_orm.png")
+    assert_true(abs(usdc_sc.materials[0].metallic - Float32(0.92)) < Float32(1e-3))
+
+    # FBX export/import Material -> Model -> Geometry OO binding onto NativeMesh.material_name
+    var fbx_b = export_fbx_binary(u_mdl, List[UsdCamera](), [u_mat.copy()])
+    var fbx_sc = import_fbx_binary(fbx_b)
+    assert_true(fbx_sc.valid)
+    assert_equal(fbx_sc.model.meshes[0].material_name, "GoldTrim")
+    assert_true(abs(fbx_sc.materials[0].metallic - Float32(0.92)) < Float32(1e-3))
+
+    # Cooker v2 emits cooked `.flmat` chunk (`SUB_ID_FLMAT_MATERIALS`) alongside model bundle
+    var c_meta = AssetMeta()
+    var c_bundle = cook_native_model_bundle(u_mdl, c_meta, "models/chest.glb")
+    var found_flmat = False
+    for ci in range(len(c_bundle.chunks)):
+        if c_bundle.chunks[ci].sub_id == SUB_ID_FLMAT_MATERIALS:
+            found_flmat = True
+            break
+    assert_true(found_flmat)
+
+    # 5. (#072) Binary STL writer + merge_native_model_meshes + full vertex-attr preservation + symmetric (o, t) printability
+    var multi_mdl = NativeModel()
+    var m_a = _make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    var m_b = _make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    multi_mdl.meshes.append(m_a.copy())
+    multi_mdl.meshes.append(m_b.copy())
+    var nd0 = NativeNode(); nd0.name = "A"; nd0.mesh = 0
+    var nd1 = NativeNode(); nd1.name = "B"; nd1.mesh = 1; nd1.translation = Vec3(3.0, 0.0, 0.0)
+    multi_mdl.nodes.append(nd0^)
+    multi_mdl.nodes.append(nd1^)
+    multi_mdl.roots.append(0); multi_mdl.roots.append(1)
+    var merged = merge_native_model_meshes(multi_mdl)
+    assert_equal(merged.vertex_count(), m_a.vertex_count() + m_b.vertex_count())
+    var stl_bytes = encode_binary_stl(merged)
+    assert_equal(len(stl_bytes), 84 + (len(merged.indices) // 3) * 50)
+    var stl_path = "/tmp/flint_v8_merged_" + String(pid) + ".stl"
+    assert_true(write_binary_stl(stl_path, multi_mdl))
+    _ = remove_file(stl_path)
+
+    # Attribute preservation on fill_boundary_holes (tangents, texcoords1, colors, ao, joints, weights, centers, morph_*)
+    var attr_m = NativeMesh()
+    # 5-vertex open pentagon ring (1 hole with 5 boundary verts -> centroid inserted)
+    var ring_p: List[Float32] = [
+        0.0, 0.0, 0.0,  1.0, 0.0, 0.0,  1.2, 0.0, 1.0,  0.5, 0.0, 1.5,  -0.2, 0.0, 1.0,
+        0.5, 1.0, 0.7,
+    ]
+    attr_m.positions = ring_p^
+    var nv_a = 6
+    attr_m.normals = List[Float32](length=nv_a * 3, fill=Float32(0.0))
+    attr_m.tangents = List[Float32](length=nv_a * 4, fill=Float32(1.0))
+    attr_m.texcoords = List[Float32](length=nv_a * 2, fill=Float32(0.5))
+    attr_m.texcoords1 = List[Float32](length=nv_a * 2, fill=Float32(0.25))
+    attr_m.colors = List[UInt8](length=nv_a * 4, fill=UInt8(200))
+    attr_m.ao = List[UInt8](length=nv_a, fill=UInt8(180))
+    attr_m.joints = List[UInt16](length=nv_a * 4, fill=UInt16(0))
+    attr_m.weights = List[Float32](length=nv_a * 4, fill=Float32(0.25))
+    attr_m.centers = List[Float32](length=nv_a * 3, fill=Float32(0.1))
+    attr_m.morph_count = 1
+    attr_m.morph_names.append("smile")
+    attr_m.morph_positions = List[Float32](length=nv_a * 3, fill=Float32(0.05))
+    attr_m.morph_normals = List[Float32](length=nv_a * 3, fill=Float32(0.0))
+    attr_m.indices = [0, 1, 5, 1, 2, 5, 2, 3, 5, 3, 4, 5, 4, 0, 5]
+    var hf = fill_boundary_holes(attr_m)
+    assert_true(hf[0] >= 1)
+    var nv_after = attr_m.vertex_count()
+    assert_equal(len(attr_m.tangents), nv_after * 4)
+    assert_equal(len(attr_m.texcoords1), nv_after * 2)
+    assert_equal(len(attr_m.colors), nv_after * 4)
+    assert_equal(len(attr_m.ao), nv_after)
+    assert_equal(len(attr_m.joints), nv_after * 4)
+    assert_equal(len(attr_m.weights), nv_after * 4)
+    assert_equal(len(attr_m.centers), nv_after * 3)
+    assert_equal(len(attr_m.morph_positions), nv_after * 3)
+    assert_equal(len(attr_m.morph_normals), nv_after * 3)
+
+    # Symmetric (o, t) edge-triangle test: tiny triangle `o` pierces huge triangle `t` interior (t's edges don't touch o!)
+    var pierce = NativeMesh()
+    pierce.positions = [
+        -10.0, 0.0, -10.0,  10.0, 0.0, -10.0,  0.0, 0.0, 10.0,   # tri 0 (huge)
+        0.0, -1.0, 0.0,     0.0, 1.0, 0.0,     0.5, 0.0, 0.2,    # tri 1 (small, pierces tri 0)
+    ]
+    pierce.indices = [0, 1, 2, 3, 4, 5]
+    var pr_sym = check_3d_printability_bvh(pierce)
+    assert_true(pr_sym.self_intersecting_pairs >= 1)
+
+    # 6. (#017) Pure-Mojo NativeMesh Cook-Torrance PBR/IBL closed-loop + Sobel/LSD Line2D + RANSAC PnP + Residual -> NBV face_weights
+    var mesh_pbr = _make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    var gt_params = ClosedLoopSceneParams(16.0, 16.0, 9.0, 0.85, 0.25, 0.20, 2.5, 0.28)
+    var ref_pbr = render_mesh_pbr_hdr(mesh_pbr, gt_params, 32, 32)
+    var init_params = ClosedLoopSceneParams(14.5, 17.5, 7.5, 0.45, 0.45, 0.45, 1.6, 0.6)
+    var opt_pbr = optimize_unrender_closed_loop(ref_pbr[0], ref_pbr[1], 32, 32, init_params, 16, mesh_pbr)
+    assert_true(opt_pbr.final_loss < opt_pbr.initial_loss)
+
+    # Sobel + LSD Line2D detector on synthetic high-contrast image containing sharp edges
+    var lsd_w = 48; var lsd_h = 48
+    var lsd_img = List[UInt8](length=lsd_w * lsd_h * 4, fill=UInt8(20))
+    for y in range(10, 38):
+        for x in range(12, 36):
+            var b = (y * lsd_w + x) * 4
+            lsd_img[b] = UInt8(235); lsd_img[b + 1] = UInt8(235); lsd_img[b + 2] = UInt8(235); lsd_img[b + 3] = UInt8(255)
+    var det_lines = detect_lines_sobel_lsd(lsd_img, lsd_w, lsd_h, grad_thresh=Float32(25.0), min_length_px=Float32(8.0))
+    assert_true(len(det_lines) >= 2)
+
+    # RANSAC-wrapped solve_pnp_6dof recovers pose despite a gross outlier!
+    var gt_cam = UnrenderCamera(width=640, height=480, fov_y_deg=50.0, eye=Vec3(0.0, 1.5, 4.0), yaw_deg=5.0, pitch_deg=-3.0, roll_deg=0.0)
+    var p3d = List[Vec3]()
+    p3d.append(Vec3(-1.0, 0.5, 0.0)); p3d.append(Vec3(1.0, 0.5, 0.0))
+    p3d.append(Vec3(1.0, 2.0, -0.5)); p3d.append(Vec3(-1.0, 2.0, -0.5))
+    p3d.append(Vec3(0.0, 1.2, 0.6)); p3d.append(Vec3(0.5, 0.8, -1.0))
+    var p2d = List[Vec2]()
+    for i in range(len(p3d)):
+        p2d.append(project_world_to_pixel(gt_cam, p3d[i])[1])
+    # Corrupt last point by 180px outlier!
+    p2d[5] = Vec2(p2d[5].x + Float32(180.0), p2d[5].y - Float32(140.0))
+    var noisy_cam = UnrenderCamera(width=640, height=480, fov_y_deg=50.0, eye=Vec3(0.3, 1.7, 4.4), yaw_deg=1.0, pitch_deg=0.0, roll_deg=0.0)
+    var pnp_r = solve_pnp_6dof_ransac(p3d, p2d, noisy_cam, inlier_thresh_px=Float32(4.0), ransac_trials=24, max_iters=32)
+    assert_true(pnp_r.inlier_count >= 5)
+    assert_true(pnp_r.reproj_rmse_px < Float32(1.5))
+
+    # Back-project rank_image_residuals onto triangle face_weights for plan_next_best_views
+    var nbv_cam = UnrenderCamera(width=32, height=32, fov_y_deg=50.0, eye=Vec3(0.0, 0.0, 3.0))
+    var act_rgba = List[UInt8](length=32 * 32 * 4, fill=UInt8(120))
+    var ref_rgba = List[UInt8](length=32 * 32 * 4, fill=UInt8(120))
+    for y in range(16):
+        for x in range(16):
+            var b = (y * 32 + x) * 4
+            ref_rgba[b] = UInt8(240); ref_rgba[b + 1] = UInt8(40); ref_rgba[b + 2] = UInt8(40)
+    var guided = plan_residual_guided_next_best_views(mesh_pbr, nbv_cam, act_rgba, ref_rgba, 32, 32, budget=3)
+    assert_equal(len(guided[1]), len(mesh_pbr.indices) // 3)
+    assert_true(len(guided[0].views) >= 1)
+    assert_true(guided[2].global_rmse > Float32(0.05))
+    print("  [PASS] Pillar 8: Round 4 v8 async hot-reload/LRU, unified meshlets, BVH albedo/dilate/UV1, Crate v0.8.0/UsdShade/FBX OO/.flmat, STL/merge/attr/sym-printability, PBR/LSD/RANSAC-PnP/NBV")
+
+
 def main() raises:
     print("=== Flint v6 Wave 2 — Initiative #6 Content/CAD/ML Suite ===")
     test_pillar1_ml_compact_and_resident()
@@ -1599,4 +1853,5 @@ def main() raises:
     test_pillar5_cad_dxf_mating_and_gpu_sdf()
     test_pillar6_r2_asset_wiring_depgraph_and_fbx_zlib()
     test_pillar7_v7_assets_meshopt_ddc_bake_usd_crate_fbx_live()
-    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (7/7) ===")
+    test_pillar8_v8_assets_meshlets_bake_usd_stl_unrender()
+    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (8/8) ===")

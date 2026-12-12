@@ -30,6 +30,7 @@ phase and since the `v5.0` baseline (`drift`); see `docs/PERF_HISTORY.md`.
 
 comptime REGRESSION_LIMIT: Float64 = 0.10
 from std.math import isfinite
+from flint.core.profiler import read_proc_statm_rss_mb, report_ms
 # Tracked memory peaks are exact: growth past 2% fails.
 comptime MEMORY_GROWTH_LIMIT: Float64 = 0.02
 comptime BASELINE_ROWS: Int = 3
@@ -790,3 +791,13 @@ def judge_lab_row(
                 break
         findings.append(finding^)
     return findings^
+
+
+def sample_memory_rss_mb() -> Float64:
+    """Samples live process RSS in MiB from `/proc/self/statm` (Linux) or `process_rss_bytes()`."""
+    return read_proc_statm_rss_mb()
+
+
+def format_memory_rss_counter() -> String:
+    """Emits the canonical `memory_rss_mb=<val>` perf counter line parsed by `perf_metrics()`."""
+    return "memory_rss_mb=" + report_ms(Float32(sample_memory_rss_mb()))

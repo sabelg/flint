@@ -42,6 +42,57 @@ from flint.core.memory import (
     tls_bind_profiler_ring,
     tls_get_profiler_ring,
 )
+from flint.platform.os import (
+    os_join_thread,
+    os_sleep_ms,
+    os_spawn_thread,
+    process_rss_bytes,
+    read_bytes,
+)
+
+
+comptime _PROF_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
+
+
+@always_inline
+def _prof_yield_thread():
+    """Cross-OS thread yield (`SwitchToThread` on Windows, `sched_yield` on POSIX)."""
+    comptime if _PROF_IS_WINDOWS:
+        _ = external_call["SwitchToThread", Int32]()
+    else:
+        _ = external_call["sched_yield", Int32]()
+
+
+@always_inline
+def _prof_current_tid() -> UInt64:
+    """Cross-OS current thread ID (`GetCurrentThreadId` on Windows, `pthread_self` on POSIX)."""
+    comptime if _PROF_IS_WINDOWS:
+        return UInt64(external_call["GetCurrentThreadId", UInt32]())
+    else:
+        return external_call["pthread_self", UInt64]()
+
+
+def read_proc_statm_rss_mb() -> Float64:
+    """Samples process resident set size (MiB) from `/proc/self/statm` on Linux,
+    falling back to `flint.platform.os.process_rss_bytes()` on other platforms."""
+    comptime if CompilationTarget.is_linux():
+        var raw = read_bytes("/proc/self/statm")
+        if len(raw) > 0:
+            # Format: `<size_pages> <rss_pages> <shared> ...`
+            var text = String(unsafe_from_utf8=raw)
+            var parts = text.split(" ")
+            if len(parts) >= 2:
+                try:
+                    var rss_pages = Int(String(parts[1]).strip())
+                    if rss_pages > 0:
+                        var page_sz = Int(external_call["sysconf", Int64](Int32(30)))  # _SC_PAGESIZE
+                        if page_sz <= 0:
+                            page_sz = 4096
+                        return Float64(rss_pages * page_sz) / 1048576.0
+                except:
+                    pass
+    var rss_bytes = process_rss_bytes()
+    return Float64(rss_bytes) / 1048576.0
 
 comptime ZONE_NONE: Int = -1
 # Whole frame, on the main thread.
@@ -425,7 +476,7 @@ struct Profiler(Copyable, Movable):
                 failure_ordering=Ordering.RELAXED, success_ordering=Ordering.ACQUIRE
             ](exp, Int64(1)):
                 break
-            _ = external_call["sched_yield", Int32]()
+            _prof_yield_thread()
         self._publish_to_ring(ring_slot, zone, started, ended, thread)
         lck[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
 
@@ -448,7 +499,7 @@ struct Profiler(Copyable, Movable):
     @always_inline
     def record(self, zone: Int, started: UInt64, ended: UInt64):
         if self.address != 0:
-            var tid = UInt64(external_call["pthread_self", Int]())
+            var tid = _prof_current_tid()
             var slot = self._resolve_ring_slot(tid)
             self._publish_cpu_ring(slot, zone, started, ended, tid)
 
@@ -491,7 +542,7 @@ struct Profiler(Copyable, Movable):
         """Records a Chrome Trace `\"ph\":\"C\"` counter sample on this thread's lock-free ring."""
         if self.address != 0:
             var ts = profile_ticks()
-            var tid = UInt64(external_call["pthread_self", Int]())
+            var tid = _prof_current_tid()
             var slot = self._resolve_ring_slot(tid)
             self._publish_cpu_ring(slot, zone, ts, UInt64(value), COUNTER_THREAD_TAG)
 
@@ -615,15 +666,18 @@ def _async_trace_writer_thread(state_addr: Int) abi("C") -> Int:
             == words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.ACQUIRE]()
             and words[unsafe_offset=_ASYNC_W_STOP].load[ordering=Ordering.ACQUIRE]() == 0
         ):
-            _ = external_call["syscall", Int](
-                _PROF_SYS_FUTEX,
-                state_addr + _ASYNC_W_EPOCH * 8,
-                _PROF_FUTEX_WAIT_PRIVATE,
-                epoch & 0xFFFFFFFF,
-                Int(0),
-                Int(0),
-                Int(0),
-            )
+            comptime if CompilationTarget.is_linux():
+                _ = external_call["syscall", Int](
+                    _PROF_SYS_FUTEX,
+                    state_addr + _ASYNC_W_EPOCH * 8,
+                    _PROF_FUTEX_WAIT_PRIVATE,
+                    epoch & 0xFFFFFFFF,
+                    Int(0),
+                    Int(0),
+                    Int(0),
+                )
+            else:
+                os_sleep_ms(1)
 
 
 struct ProfileTimeline(Movable):
@@ -726,17 +780,18 @@ struct ProfileTimeline(Movable):
             var words = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=self._async_state)
             words[unsafe_offset=_ASYNC_W_STOP].store[ordering=Ordering.RELEASE](1)
             _ = words[unsafe_offset=_ASYNC_W_EPOCH].fetch_add(1)
-            _ = external_call["syscall", Int](
-                _PROF_SYS_FUTEX,
-                self._async_state + _ASYNC_W_EPOCH * 8,
-                _PROF_FUTEX_WAKE_PRIVATE,
-                Int(1),
-                Int(0),
-                Int(0),
-                Int(0),
-            )
+            comptime if CompilationTarget.is_linux():
+                _ = external_call["syscall", Int](
+                    _PROF_SYS_FUTEX,
+                    self._async_state + _ASYNC_W_EPOCH * 8,
+                    _PROF_FUTEX_WAKE_PRIVATE,
+                    Int(1),
+                    Int(0),
+                    Int(0),
+                    Int(0),
+                )
             if self._async_thread != 0:
-                _ = external_call["pthread_join", Int32](self._async_thread, Int(0))
+                _ = os_join_thread(self._async_thread)
                 self._async_thread = 0
             self._async_flushes_done = Int(
                 words[unsafe_offset=_ASYNC_W_FLUSHED_CHUNKS].load[ordering=Ordering.ACQUIRE]()
@@ -807,7 +862,7 @@ struct ProfileTimeline(Movable):
                 return False
             self.raw_block = memory
             self.handle = Profiler(memory)
-        var main_tid = UInt64(external_call["pthread_self", Int]())
+        var main_tid = _prof_current_tid()
         self.handle.word(ACTIVE_RINGS_WORD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(FIRST_WORKER_RING_SLOT))
         self.handle.ring_word(MAIN_RING_SLOT, RING_TID_OFF)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(main_tid))
         self.handle.ring_word(GPU_RING_SLOT, RING_TID_OFF)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(GPU_THREAD_TAG))
@@ -1054,7 +1109,7 @@ struct ProfileTimeline(Movable):
             self.buffer = 0
 
     def report(mut self):
-        """Print key=value lines: per-frame cost of every zone that ran."""
+        """Print key=value lines: per-frame cost of every zone that ran plus `memory_rss_mb=`."""
         print("profile_frames=" + String(self.frame))
         print("profile_events=" + String(self.events_total))
         print("profile_dropped=" + String(self.handle.dropped()))
@@ -1062,6 +1117,7 @@ struct ProfileTimeline(Movable):
         print("profile_gpu_missing=" + String(self.handle.gpu_missing()))
         print("profile_threads=" + String(len(self.lane_threads)))
         print("profile_ticks_per_second=" + String(Int(self.ticks_per_second())))
+        print("memory_rss_mb=" + report_ms(Float32(read_proc_statm_rss_mb())))
         if self.path.byte_length() > 0:
             print("profile_file=" + self.path + " bytes=" + String(self.file_bytes) + (" FULL" if self.file_full else ""))
         var frames = min(self.frame, HISTORY_FRAMES)
@@ -1083,6 +1139,27 @@ struct ProfileTimeline(Movable):
                 + " p99=" + report_ms(percentile_of(values, 0.99))
                 + " max=" + report_ms(worst)
             )
+
+    def format_flight_recorder(self, max_frames: Int = 30) -> String:
+        """Formats the last `max_frames` (default 30) profiled frames and RSS memory for crash reports."""
+        var n_frames = min(max(0, max_frames), min(self.frame, HISTORY_FRAMES))
+        var out = String("flight_recorder_frames=") + String(n_frames)
+        out += " total_frames=" + String(self.frame)
+        out += " memory_rss_mb=" + report_ms(Float32(read_proc_statm_rss_mb())) + "\n"
+        var zcount = self.zone_count()
+        for k in range(n_frames):
+            var fnum = self.frame - n_frames + k
+            var slot = fnum % HISTORY_FRAMES
+            var frame_ms = self.history[ZONE_FRAME * HISTORY_FRAMES + slot] if len(self.history) > ZONE_FRAME * HISTORY_FRAMES + slot else Float32(0.0)
+            out += "  frame=" + String(fnum) + " total_ms=" + report_ms(frame_ms)
+            for z in range(1, zcount):
+                var idx = z * HISTORY_FRAMES + slot
+                if idx < len(self.history):
+                    var zm = self.history[idx]
+                    if zm > Float32(0.0):
+                        out += " " + self.zone_label(z) + "=" + report_ms(zm)
+            out += "\n"
+        return out^
 
     # ---- the file ----
 
@@ -1120,11 +1197,11 @@ struct ProfileTimeline(Movable):
             if st != 0:
                 var words = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=st)
                 words[unsafe_offset=_ASYNC_W_FD].store[ordering=Ordering.RELEASE](Int64(self.fd))
-                var tid = UInt64(0)
-                var rc = external_call["pthread_create", Int32](
-                    Pointer(to=tid), Int(0), _async_trace_writer_thread, st
-                )
-                if rc == 0:
+                comptime WriterFn = def(Int) thin abi("C") -> Int
+                var wfn: WriterFn = _async_trace_writer_thread
+                var entry_addr = Pointer(to=wfn).unsafe_bitcast[Int]()[unsafe_offset=0]
+                var tid = os_spawn_thread(entry_addr, st)
+                if tid != 0:
                     self._async_state = st
                     self._async_thread = tid
                 else:
@@ -1320,21 +1397,22 @@ struct ProfileTimeline(Movable):
                 var chunk = min(self.buffer_used - off, _ASYNC_SLOT_CAP)
                 var head = words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.RELAXED]()
                 while Int(head - words[unsafe_offset=_ASYNC_W_TAIL].load[ordering=Ordering.ACQUIRE]()) >= _ASYNC_RING_SLOTS:
-                    _ = external_call["sched_yield", Int32]()
+                    _prof_yield_thread()
                 var slot = Int(head) & (_ASYNC_RING_SLOTS - 1)
                 _ = external_call["memcpy", Int](data_base + slot * _ASYNC_SLOT_CAP, self.buffer + off, chunk)
                 slot_lens[unsafe_offset=slot] = Int64(chunk)
                 words[unsafe_offset=_ASYNC_W_HEAD].store[ordering=Ordering.RELEASE](head + 1)
                 _ = words[unsafe_offset=_ASYNC_W_EPOCH].fetch_add(1)
-                _ = external_call["syscall", Int](
-                    _PROF_SYS_FUTEX,
-                    self._async_state + _ASYNC_W_EPOCH * 8,
-                    _PROF_FUTEX_WAKE_PRIVATE,
-                    Int(1),
-                    Int(0),
-                    Int(0),
-                    Int(0),
-                )
+                comptime if CompilationTarget.is_linux():
+                    _ = external_call["syscall", Int](
+                        _PROF_SYS_FUTEX,
+                        self._async_state + _ASYNC_W_EPOCH * 8,
+                        _PROF_FUTEX_WAKE_PRIVATE,
+                        Int(1),
+                        Int(0),
+                        Int(0),
+                        Int(0),
+                    )
                 off += chunk
             self.file_bytes += self.buffer_used
             self.buffer_used = 0

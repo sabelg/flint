@@ -11,14 +11,17 @@ import settings + cooker version) and packs them into zero-parse `.flpk` v3 arch
 """
 from std.collections import Dict, List
 from std.ffi import external_call
+from std.sys.info import CompilationTarget
 from flint.assets.image import srgb_u8_to_linear as _srgb_u8_to_linear, linear_to_srgb_u8 as _linear_to_srgb_u8
 from std.memory import bitcast
+from flint.core.detsort import stable_order
 from flint.core.ecs import run_parallel_ctx
 from flint.core.jobs import JobPool
 from flint.core.lz4 import hash_list
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.assets.json import JsonDocument, parse_json
+from flint.assets.json_write import json_quote
 from flint.assets.ktx2 import (
     KTX2_TARGET_BC7,
     VK_FORMAT_BC5_UNORM,
@@ -77,10 +80,11 @@ from flint.assets.gltf_resources import embed_gltf
 from flint.assets.glb_native import little_u32, parse_native_glb
 from flint.assets.hdr_image import decode_hdr_or_exr
 from flint.assets.jpeg import decode_image_auto
-from flint.assets.meshlet import AaaGeometryPool
+from flint.assets.meshlet import AaaGeometryPool, PackedMeshletBuffer, pack_clusterized_meshlets
 from flint.assets.glb_writer import encode_native_glb
 from flint.procedural.model_assembly import model_from_recipe_bytes, model_mesh_inputs
 from flint.assets.model import NativeModel
+from flint.render.sota_geometry_cluster_dag import clusterize_triangles, weld_positions
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.platform.audio import decode_wav
 from flint.assets.usd_io import (
@@ -270,6 +274,80 @@ def _is_normal_rel_path(rel_path: String) -> Bool:
     )
 
 
+comptime _COOK_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
+comptime SUB_ID_PACKED_MESHLETS: UInt16 = 22
+comptime SUB_ID_FLMAT_MATERIALS: UInt16 = 23
+
+
+def touch_file_mtime(path: String) -> Bool:
+    """Updates `path`'s access & modification timestamps to now so `.flcook` DDC cache hits
+    promote entries to MRU for true LRU eviction in `prune_cook_cache_lru`."""
+    if path.byte_length() == 0:
+        return False
+    comptime if not _COOK_IS_WINDOWS:
+        var owned = path
+        # utimensat(AT_FDCWD=-100, path, NULL, 0) sets atime & mtime to current wall-clock time.
+        var rc = external_call["utimensat", Int32](Int32(-100), owned.as_c_string_span(), Int(0), Int32(0))
+        return rc == 0
+    else:
+        return False
+
+
+def cook_packed_meshlets_for_model(model: NativeModel) -> List[PackedMeshletBuffer]:
+    """Builds canonical `PackedMeshletBuffer` (`12 B/vert` + `3 B/tri`) for every mesh in `model`
+    through the single `sota_geometry_cluster_dag.clusterize_triangles` path."""
+    var out = List[PackedMeshletBuffer](capacity=len(model.meshes))
+    for mi in range(len(model.meshes)):
+        ref mesh = model.meshes[mi]
+        var nv = mesh.vertex_count()
+        if nv <= 0 or len(mesh.indices) < 3:
+            out.append(PackedMeshletBuffer())
+            continue
+        var welded = weld_positions(mesh)
+        var vstamp = List[Int](length=nv, fill=0)
+        var stamp_base = 0
+        var clusters = clusterize_triangles(mesh, welded[0], welded[1], mesh.indices, vstamp, stamp_base)
+        out.append(pack_clusterized_meshlets(mesh, clusters))
+    return out^
+
+
+def encode_flmat_materials_chunk(model: NativeModel) -> List[UInt8]:
+    """Serializes per-mesh PBR material definitions from `model` into a cooked `.flmat` JSON chunk."""
+    var s = String('{"format":"flmat","version":1,"materials":[')
+    for mi in range(len(model.meshes)):
+        ref m = model.meshes[mi]
+        if mi > 0:
+            s += ","
+        var mat_name = m.material_name if m.material_name.byte_length() > 0 else ("material_" + String(mi))
+        var r = Float32((m.base_color >> 16) & 0xFF) / Float32(255.0)
+        var g = Float32((m.base_color >> 8) & 0xFF) / Float32(255.0)
+        var b = Float32(m.base_color & 0xFF) / Float32(255.0)
+        var a = Float32((m.base_color >> 24) & 0xFF) / Float32(255.0)
+        s += (
+            '{"mesh_index":' + String(mi)
+            + ',"name":' + json_quote(mat_name)
+            + ',"base_color":[' + String(r) + "," + String(g) + "," + String(b) + "," + String(a) + "]"
+            + ',"roughness":' + String(m.roughness)
+            + ',"metallic":' + String(m.metallic)
+            + ',"emissive":[' + String(m.emissive_color.x) + "," + String(m.emissive_color.y) + "," + String(m.emissive_color.z) + "]"
+            + ',"emissive_strength":' + String(m.emissive_strength)
+            + ',"clearcoat":' + String(m.clearcoat)
+            + ',"alpha_mode":' + String(m.alpha_mode)
+            + ',"alpha_cutoff":' + String(m.alpha_cutoff)
+            + ',"double_sided":' + ("true" if m.double_sided else "false")
+            + ',"texture":' + String(m.texture)
+            + ',"normal_orm_texture":' + String(m.normal_orm_texture)
+            + ',"orm_texture":' + String(m.orm_texture)
+            + ',"emissive_texture":' + String(m.emissive_texture)
+            + "}"
+        )
+    s += "]}"
+    var out = List[UInt8](capacity=s.byte_length())
+    for b in s.as_bytes():
+        out.append(b)
+    return out^
+
+
 def _load_bundle_from_cache(cache_path: String, expected_rel_path: String = "") -> CookedAssetBundle:
     var b = CookedAssetBundle()
     var raw = read_bytes(cache_path)
@@ -303,6 +381,7 @@ def _load_bundle_from_cache(cache_path: String, expected_rel_path: String = "") 
         r.leave()
         if not r.failed:
             b.valid = True
+            _ = touch_file_mtime(cache_path)
     except:
         return CookedAssetBundle()
     return b^
@@ -389,6 +468,13 @@ def cook_native_model_bundle(
         var rig_slab = encode_cooked_rig_slab(save_flrig_bytes(rig))
         bundle.chunks.append(
             FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_RIG, ASSET_KIND_MESH, rig_slab^, comp_mode)
+        )
+
+    # Emit cooked `.flmat` material descriptors alongside the model bundle
+    var flmat_chunk = encode_flmat_materials_chunk(model)
+    if len(flmat_chunk) > 0:
+        bundle.chunks.append(
+            FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_FLMAT_MATERIALS, ASSET_KIND_RAW, flmat_chunk^, comp_mode)
         )
 
     bundle.valid = True
@@ -1727,21 +1813,9 @@ def prune_cook_cache_lru(cache_dir: String, max_bytes: Int = DEFAULT_COOK_CACHE_
     if total_bytes <= max_bytes:
         return 0
 
-    # Insertion-sort indices by ascending (mtime_ns, path) so oldest cache entries evict first.
-    var n = len(paths)
-    var order = List[Int](capacity=n)
-    for i in range(n):
-        order.append(i)
-    for i in range(1, n):
-        var key = order[i]
-        var j = i - 1
-        while j >= 0 and (
-            mtimes[order[j]] > mtimes[key]
-            or (mtimes[order[j]] == mtimes[key] and paths[order[j]] > paths[key])
-        ):
-            order[j + 1] = order[j]
-            j -= 1
-        order[j + 1] = key
+    # Deterministic O(N log N) stable sort by ascending mtime_ns so least-recently-used entries evict first.
+    var order = stable_order(mtimes)
+    var n = len(order)
 
     var evicted = 0
     for oi in range(n):

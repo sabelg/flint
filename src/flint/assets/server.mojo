@@ -786,6 +786,191 @@ def _tex_async_job_worker(box_addr: Int, _chunk: Int):
     job.ok = True
 
 
+comptime _HOT_RELOAD_RAW: Int = 0
+comptime _HOT_RELOAD_TEXTURE: Int = 1
+comptime _HOT_RELOAD_MESH: Int = 2
+comptime _HOT_RELOAD_HDR: Int = 3
+comptime _HOT_RELOAD_FONT: Int = 4
+comptime _HOT_RELOAD_AUDIO: Int = 5
+comptime _HOT_RELOAD_FLMETA: Int = 6
+
+
+struct _PendingHotReload(Movable):
+    var kind: Int
+    var rel_path: String
+    var tex_rel: String
+    var full_path: String
+    var cache_dir: String
+    var slot_idx: Int
+    var slot_gen: UInt32
+    var role: Int
+    var has_flmeta: Bool
+    var ok: Bool
+    var used_ddc: Bool
+    var was_ddc_hit: Bool
+    var raw_bytes: List[UInt8]
+    var tex_asset: CookedTextureAsset
+    var mesh_asset: CookedMeshAsset
+    var hdr_asset: CookedHdrAsset
+    var font_asset: CookedFontAsset
+    var audio_asset: CookedAudioAsset
+
+    def __init__(
+        out self,
+        kind: Int,
+        rel_path: String,
+        tex_rel: String,
+        full_path: String,
+        cache_dir: String,
+        slot_idx: Int,
+        slot_gen: UInt32,
+        role: Int = 0,
+        has_flmeta: Bool = False,
+    ):
+        self.kind = kind
+        self.rel_path = rel_path
+        self.tex_rel = tex_rel
+        self.full_path = full_path
+        self.cache_dir = cache_dir
+        self.slot_idx = slot_idx
+        self.slot_gen = slot_gen
+        self.role = role
+        self.has_flmeta = has_flmeta
+        self.ok = False
+        self.used_ddc = False
+        self.was_ddc_hit = False
+        self.raw_bytes = List[UInt8]()
+        self.tex_asset = CookedTextureAsset()
+        self.mesh_asset = CookedMeshAsset()
+        self.hdr_asset = CookedHdrAsset()
+        self.font_asset = CookedFontAsset()
+        self.audio_asset = CookedAudioAsset()
+
+
+def _hot_reload_async_job_worker(box_addr: Int, _chunk: Int):
+    """Off-thread `JobPool` worker for asset hot-reload I/O, DDC cooking, and slab decoding."""
+    ref job = Pointer[_PendingHotReload, MutAnyOrigin](unsafe_from_address=box_addr)[unsafe_offset=0]
+    var raw = read_bytes(job.full_path)
+    if len(raw) == 0:
+        if job.kind == _HOT_RELOAD_RAW:
+            job.raw_bytes = raw^
+            job.ok = True
+        else:
+            job.ok = False
+        return
+
+    if job.kind == _HOT_RELOAD_FLMETA or job.kind == _HOT_RELOAD_RAW:
+        job.raw_bytes = raw^
+        job.ok = True
+        return
+
+    if job.kind == _HOT_RELOAD_TEXTURE:
+        var meta = load_or_init_flmeta(job.full_path, job.tex_rel, ASSET_KIND_TEXTURE, persist_if_missing=False)
+        if not job.has_flmeta and (job.role == 1 or job.role == 2):
+            meta.srgb = False
+        var ddc_t = lookup_or_cook_ddc(
+            raw, meta, job.tex_rel, job.full_path, job.cache_dir, force_normal=(not job.has_flmeta and job.role == 1)
+        )
+        job.used_ddc = True
+        job.was_ddc_hit = ddc_t[1]
+        ref cooked = ddc_t[0]
+        if not cooked.valid or len(cooked.chunks) == 0:
+            job.ok = False
+            return
+        var dec = decode_texture_tail_slab(cooked.chunks[0].raw_payload)
+        if not dec[0]:
+            job.ok = False
+            return
+        var hdr = dec[1].copy()
+        job.tex_asset.width = Int(hdr.width)
+        job.tex_asset.height = Int(hdr.height)
+        job.tex_asset.mip_count = Int(hdr.mip_count)
+        job.tex_asset.tail_first_mip = Int(hdr.tail_first_mip)
+        job.tex_asset.resident_min_mip = 0
+        job.tex_asset.tex_format = hdr.tex_format
+        job.tex_asset.mip_sizes = hdr.mip_sizes.copy()
+        job.tex_asset.mips = dec[2].copy()
+        for ci in range(1, len(cooked.chunks)):
+            var sm = Int(cooked.chunks[ci].sub_id) - 1
+            if sm >= 0 and sm < len(job.tex_asset.mips):
+                job.tex_asset.mips[sm] = cooked.chunks[ci].raw_payload.copy()
+        job.ok = True
+        return
+
+    if job.kind == _HOT_RELOAD_MESH:
+        var meta = load_or_init_flmeta(job.full_path, job.rel_path, ASSET_KIND_MESH, persist_if_missing=False)
+        var ddc_m = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir)
+        job.used_ddc = True
+        job.was_ddc_hit = ddc_m[1]
+        ref b = ddc_m[0]
+        if not b.valid or len(b.chunks) == 0:
+            job.ok = False
+            return
+        var dec = decode_cooked_mesh_slab_into(b.chunks[0].raw_payload, job.mesh_asset.geom)
+        if not dec[0]:
+            job.ok = False
+            return
+        if len(b.chunks) > 1 and b.chunks[1].sub_id == SUB_ID_BVH8_COLLIDER:
+            var cdec = decode_bvh8_collider_slab(b.chunks[1].raw_payload)
+            job.mesh_asset.has_collider = cdec[0]
+            job.mesh_asset.collider = cdec[1].copy()
+        job.ok = True
+        return
+
+    if job.kind == _HOT_RELOAD_HDR:
+        var meta = load_or_init_flmeta(job.full_path, job.rel_path, ASSET_KIND_HDR, persist_if_missing=False)
+        var ddc_h = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir)
+        job.used_ddc = True
+        job.was_ddc_hit = ddc_h[1]
+        ref cooked = ddc_h[0]
+        if not cooked.valid or len(cooked.chunks) == 0:
+            job.ok = False
+            return
+        var dec = decode_texture_tail_slab(cooked.chunks[0].raw_payload)
+        if not dec[0]:
+            job.ok = False
+            return
+        var hdr = dec[1].copy()
+        job.hdr_asset.width = Int(hdr.width)
+        job.hdr_asset.height = Int(hdr.height)
+        job.hdr_asset.mip_count = Int(hdr.mip_count)
+        job.hdr_asset.tail_first_mip = Int(hdr.tail_first_mip)
+        job.hdr_asset.resident_min_mip = 0
+        job.hdr_asset.mip_sizes = hdr.mip_sizes.copy()
+        job.hdr_asset.mips = dec[2].copy()
+        for ci in range(1, len(cooked.chunks)):
+            var sm = Int(cooked.chunks[ci].sub_id) - 1
+            if sm >= 0 and sm < len(job.hdr_asset.mips):
+                job.hdr_asset.mips[sm] = cooked.chunks[ci].raw_payload.copy()
+        job.ok = True
+        return
+
+    if job.kind == _HOT_RELOAD_FONT:
+        var loaded_ok = job.font_asset.font.load_bytes(raw)
+        if loaded_ok:
+            job.font_asset.dsf_data = raw.copy()
+        else:
+            var meta = load_or_init_flmeta(job.full_path, job.rel_path, ASSET_KIND_FONT, persist_if_missing=False)
+            var ddc_f = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir)
+            job.used_ddc = True
+            job.was_ddc_hit = ddc_f[1]
+            ref cooked = ddc_f[0]
+            if cooked.valid and len(cooked.chunks) > 0:
+                job.font_asset.dsf_data = cooked.chunks[0].raw_payload.copy()
+                loaded_ok = (
+                    job.font_asset.font.load_bytes(job.font_asset.dsf_data)
+                    and job.font_asset.font.attach_source_bytes(raw.copy())
+                )
+        job.ok = loaded_ok
+        return
+
+    if job.kind == _HOT_RELOAD_AUDIO:
+        job.ok = AssetServer._decode_audio_bytes_into(raw, job.audio_asset)
+        return
+
+    job.ok = False
+
+
 # ============================================================================
 # 4. Async `AssetServer`
 # ============================================================================
@@ -864,6 +1049,7 @@ struct AssetServer(Resource, Movable):
 
     var pending_mesh_loads: List[_AsyncJobSlot]
     var pending_texture_loads: List[_AsyncJobSlot]
+    var pending_hot_reloads: List[_AsyncJobSlot]
     var async_pool_addr: Int
     var texture_roles: Dict[String, Int]
     var cook_cache_dir: String
@@ -899,6 +1085,7 @@ struct AssetServer(Resource, Movable):
 
         self.pending_mesh_loads = List[_AsyncJobSlot]()
         self.pending_texture_loads = List[_AsyncJobSlot]()
+        self.pending_hot_reloads = List[_AsyncJobSlot]()
         self.async_pool_addr = 0
         self.texture_roles = Dict[String, Int]()
         self.cook_cache_dir = cook_cache_dir
@@ -930,6 +1117,7 @@ struct AssetServer(Resource, Movable):
         self.raws = move.raws^
         self.pending_mesh_loads = move.pending_mesh_loads^
         self.pending_texture_loads = move.pending_texture_loads^
+        self.pending_hot_reloads = move.pending_hot_reloads^
         self.async_pool_addr = move.async_pool_addr
         self.texture_roles = move.texture_roles^
         self.cook_cache_dir = move.cook_cache_dir^
@@ -974,6 +1162,15 @@ struct AssetServer(Resource, Movable):
             if slot.box_addr != 0:
                 _ = _async_box_take[_PendingTextureLoad](slot.box_addr)
         self.pending_texture_loads.clear()
+        for i in range(len(self.pending_hot_reloads)):
+            var slot = self.pending_hot_reloads[i]
+            if slot.job_handle != NO_JOB and slot.pool_addr != 0:
+                Pointer[JobPool, MutAnyOrigin](unsafe_from_address=slot.pool_addr)[unsafe_offset=0].wait(
+                    slot.job_handle
+                )
+            if slot.box_addr != 0:
+                _ = _async_box_take[_PendingHotReload](slot.box_addr)
+        self.pending_hot_reloads.clear()
 
     def close(mut self):
         self._drain_pending_async_boxes()
@@ -1964,6 +2161,7 @@ struct AssetServer(Resource, Movable):
         var full = self._resolve_loose_disk_path(clean_rel, allow_empty=True)
         if full.byte_length() > 0:
             var raw = read_bytes(full)
+            self.dep_graph.scan_asset_dependencies(full, clean_rel)
             return self.raws.insert(RawBytesAsset(raw^), AssetUuid.from_path(clean_rel), clean_rel, self.current_tick)
         return Handle[RawBytesAsset]()
 
@@ -1987,7 +2185,10 @@ struct AssetServer(Resource, Movable):
         return self.textures.asset_state(handle)
 
     def pending_async_count(self) -> Int:
-        return len(self.pending_mesh_loads) + len(self.pending_texture_loads)
+        return len(self.pending_mesh_loads) + len(self.pending_texture_loads) + len(self.pending_hot_reloads)
+
+    def pending_hot_reload_count(self) -> Int:
+        return len(self.pending_hot_reloads)
 
     def _enqueue_mesh_async(mut self, rel_path: String, pool_addr: Int) -> Handle[CookedMeshAsset]:
         var norm = normalize_asset_rel_path(rel_path)
@@ -2241,10 +2442,36 @@ struct AssetServer(Resource, Movable):
                     remaining_t.append(slot)
             self.pending_texture_loads = remaining_t^
 
+        for i in range(len(self.pending_hot_reloads)):
+            if self.pending_hot_reloads[i].job_handle == NO_JOB and not self.pending_hot_reloads[i].inline_done:
+                var baddr = self.pending_hot_reloads[i].box_addr
+                if has_workers:
+                    var jh = pool.create(_hot_reload_async_job_worker, baddr, chunks=1)
+                    if jh != NO_JOB:
+                        pool.submit(jh)
+                        self.pending_hot_reloads[i].job_handle = jh
+                        self.pending_hot_reloads[i].pool_addr = pool_addr
+                        continue
+                _hot_reload_async_job_worker(baddr, 0)
+                self.pending_hot_reloads[i].inline_done = True
+
+        if len(self.pending_hot_reloads) > 0:
+            var remaining_hr = List[_AsyncJobSlot]()
+            for i in range(len(self.pending_hot_reloads)):
+                var slot = self.pending_hot_reloads[i]
+                var is_ready = slot.inline_done or (slot.job_handle != NO_JOB and pool.finished(slot.job_handle))
+                if is_ready:
+                    var job = _async_box_take[_PendingHotReload](slot.box_addr)
+                    if self._commit_hot_reload_job(job^):
+                        completed += 1
+                else:
+                    remaining_hr.append(slot)
+            self.pending_hot_reloads = remaining_hr^
+
         return completed
 
     def flush_async_loads(mut self, mut pool: JobPool) -> Int:
-        """Waits for all in-flight async loads to finish and harvests them."""
+        """Waits for all in-flight async loads and hot-reloads to finish and harvests them."""
         var total = self.poll_async_loads(pool)
         for i in range(len(self.pending_mesh_loads)):
             var jh = self.pending_mesh_loads[i].job_handle
@@ -2254,8 +2481,164 @@ struct AssetServer(Resource, Movable):
             var jh = self.pending_texture_loads[i].job_handle
             if jh != NO_JOB:
                 pool.wait(jh)
+        for i in range(len(self.pending_hot_reloads)):
+            var jh = self.pending_hot_reloads[i].job_handle
+            if jh != NO_JOB:
+                pool.wait(jh)
         total += self.poll_async_loads(pool)
         return total
+
+    def _enqueue_hot_reload_async(mut self, rel_path: String, pool_addr: Int) -> Bool:
+        """Schedules `_hot_reload_async_job_worker` onto `JobPool` so `AssetServer.tick()` never
+        blocks on disk I/O or DDC re-cooking during live hot-reload."""
+        if self.loose_root.byte_length() == 0 or pool_addr == 0:
+            return False
+        var norm = normalize_asset_rel_path(rel_path)
+        if not norm[0] or norm[1].byte_length() == 0:
+            return False
+        var clean_rel = norm[1]
+        var rs_pre = self.raws.find_slot_by_path(clean_rel)
+        var full = self._resolve_loose_disk_path(clean_rel, allow_empty=(rs_pre >= 0))
+        if full.byte_length() == 0:
+            return False
+
+        var kind = -1
+        var slot_idx = -1
+        var slot_gen = UInt32(0)
+        var tex_rel = clean_rel
+        var role = 0
+        var has_flmeta = False
+
+        if clean_rel.endswith(".flmeta"):
+            kind = _HOT_RELOAD_FLMETA
+        else:
+            var ts = self.textures.find_slot_by_path(clean_rel)
+            if ts >= 0:
+                kind = _HOT_RELOAD_TEXTURE
+                slot_idx = ts
+                slot_gen = self.textures.generations[ts]
+                tex_rel = self.textures.rel_paths[ts]
+                has_flmeta = read_flmeta(full + ".flmeta")[0]
+                var role_opt = self.texture_roles.get(clean_rel)
+                if not role_opt:
+                    role_opt = self.texture_roles.get(tex_rel)
+                if not role_opt:
+                    var alt_rel = Self._assets_prefix_alt(clean_rel)
+                    if alt_rel.byte_length() > 0:
+                        role_opt = self.texture_roles.get(alt_rel)
+                role = role_opt.value() if role_opt else 0
+            else:
+                var ms = self.meshes.find_slot_by_path(clean_rel)
+                if ms >= 0:
+                    kind = _HOT_RELOAD_MESH
+                    slot_idx = ms
+                    slot_gen = self.meshes.generations[ms]
+                else:
+                    var hs = self.hdrs.find_slot_by_path(clean_rel)
+                    if hs >= 0:
+                        kind = _HOT_RELOAD_HDR
+                        slot_idx = hs
+                        slot_gen = self.hdrs.generations[hs]
+                    else:
+                        var fs = self.fonts.find_slot_by_path(clean_rel)
+                        if fs >= 0:
+                            kind = _HOT_RELOAD_FONT
+                            slot_idx = fs
+                            slot_gen = self.fonts.generations[fs]
+                        else:
+                            var aus = self.audios.find_slot_by_path(clean_rel)
+                            if aus >= 0:
+                                kind = _HOT_RELOAD_AUDIO
+                                slot_idx = aus
+                                slot_gen = self.audios.generations[aus]
+                            elif rs_pre >= 0:
+                                kind = _HOT_RELOAD_RAW
+                                slot_idx = rs_pre
+                                slot_gen = self.raws.generations[rs_pre]
+
+        if kind < 0:
+            return False
+
+        var job = _PendingHotReload(
+            kind, clean_rel, tex_rel, full, self.cook_cache_dir, slot_idx, slot_gen, role, has_flmeta
+        )
+        var baddr = _async_box_alloc(job^)
+        var jh = NO_JOB
+        var inline_done = False
+        ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_addr)[unsafe_offset=0]
+        if pool.allocated() and pool.workers > 0:
+            jh = pool.create(_hot_reload_async_job_worker, baddr, chunks=1)
+            if jh != NO_JOB:
+                pool.submit(jh)
+        if jh == NO_JOB:
+            _hot_reload_async_job_worker(baddr, 0)
+            inline_done = True
+        self.pending_hot_reloads.append(_AsyncJobSlot(baddr, jh, pool_addr if jh != NO_JOB else 0, inline_done))
+        return True
+
+    def enqueue_hot_reload_async(mut self, rel_path: String, mut pool: JobPool) -> Bool:
+        """Public entry point to enqueue an off-thread `JobPool` hot-reload for `rel_path`."""
+        return self._enqueue_hot_reload_async(rel_path, Int(Pointer(to=pool)))
+
+    def _commit_hot_reload_job(mut self, var job: _PendingHotReload) -> Bool:
+        if job.used_ddc:
+            if job.was_ddc_hit:
+                self.ddc_hits += 1
+            else:
+                self.ddc_misses += 1
+        if not job.ok:
+            return False
+        if job.kind == _HOT_RELOAD_FLMETA:
+            var parsed = parse_flmeta_bytes(job.raw_bytes)
+            if parsed[0]:
+                var asset_rel = String(job.rel_path[byte=0 : job.rel_path.byte_length() - 7])
+                if asset_rel.byte_length() > 0:
+                    var key = TypedAssetStorage[CookedMeshAsset]._uuid_key(parsed[1].uuid)
+                    self.loose_uuid_to_rel[key] = asset_rel
+                    if self.async_pool_addr != 0:
+                        _ = self._enqueue_hot_reload_async(asset_rel, self.async_pool_addr)
+                    else:
+                        _ = self._hot_reload_path(asset_rel)
+                    return True
+            return False
+        if job.kind == _HOT_RELOAD_TEXTURE:
+            var h = Handle[CookedTextureAsset](UInt32(job.slot_idx), job.slot_gen)
+            if self.textures.replace_in_place(h, job.tex_asset.copy(), self.current_tick):
+                self._upload_resident_mips_to_gpu(h)
+                self.hot_reloads_applied += 1
+                return True
+            return False
+        if job.kind == _HOT_RELOAD_MESH:
+            var h = Handle[CookedMeshAsset](UInt32(job.slot_idx), job.slot_gen)
+            if self.meshes.replace_in_place(h, job.mesh_asset.copy(), self.current_tick):
+                self.hot_reloads_applied += 1
+                return True
+            return False
+        if job.kind == _HOT_RELOAD_HDR:
+            var h = Handle[CookedHdrAsset](UInt32(job.slot_idx), job.slot_gen)
+            if self.hdrs.replace_in_place(h, job.hdr_asset.copy(), self.current_tick):
+                self.hot_reloads_applied += 1
+                return True
+            return False
+        if job.kind == _HOT_RELOAD_FONT:
+            var h = Handle[CookedFontAsset](UInt32(job.slot_idx), job.slot_gen)
+            if self.fonts.replace_in_place(h, job.font_asset.copy(), self.current_tick):
+                self.hot_reloads_applied += 1
+                return True
+            return False
+        if job.kind == _HOT_RELOAD_AUDIO:
+            var h = Handle[CookedAudioAsset](UInt32(job.slot_idx), job.slot_gen)
+            if self.audios.replace_in_place(h, job.audio_asset.copy(), self.current_tick):
+                self.hot_reloads_applied += 1
+                return True
+            return False
+        if job.kind == _HOT_RELOAD_RAW:
+            var h = Handle[RawBytesAsset](UInt32(job.slot_idx), job.slot_gen)
+            if self.raws.replace_in_place(h, RawBytesAsset(job.raw_bytes.copy()), self.current_tick):
+                self.hot_reloads_applied += 1
+                return True
+            return False
+        return False
 
     # ---- Per-Frame Tick: Progressive Mip Streaming + Live `inotify` Hot-Reload ----
 
@@ -2487,9 +2870,11 @@ struct AssetServer(Resource, Movable):
         self.current_tick += 1
         var work_done = 0
 
-        # 0. Harvest any completed JobPool async loads if a JobPool is attached
+        # 0. Harvest any completed JobPool async loads and off-thread hot-reloads if a JobPool is attached
         if self.async_pool_addr != 0 and (
-            len(self.pending_mesh_loads) > 0 or len(self.pending_texture_loads) > 0
+            len(self.pending_mesh_loads) > 0
+            or len(self.pending_texture_loads) > 0
+            or len(self.pending_hot_reloads) > 0
         ):
             ref attached_pool = Pointer[JobPool, MutAnyOrigin](
                 unsafe_from_address=self.async_pool_addr
@@ -2564,20 +2949,31 @@ struct AssetServer(Resource, Movable):
                         work_done += 1
 
         # 2. Poll recursive `inotify` AssetWatcher for live hot-reload + transitive dep invalidation + deletions
+        # When a `JobPool` is attached, offload hot-reload I/O & DDC cooking onto worker threads!
         var changed = self.watcher.poll_ready(now)
         var reloaded_set = Dict[String, Bool]()
         for rel_p in changed:
             if not reloaded_set.get(rel_p, False):
                 reloaded_set[rel_p] = True
-                if self._hot_reload_path(rel_p):
+                if self.async_pool_addr != 0:
+                    _ = self._enqueue_hot_reload_async(rel_p, self.async_pool_addr)
+                elif self._hot_reload_path(rel_p):
                     work_done += 1
             var dependents = self.dep_graph.dependents_of(rel_p)
             for di in range(len(dependents)):
                 var dep_rel = dependents[di]
                 if not reloaded_set.get(dep_rel, False):
                     reloaded_set[dep_rel] = True
-                    if self._hot_reload_path(dep_rel):
+                    if self.async_pool_addr != 0:
+                        _ = self._enqueue_hot_reload_async(dep_rel, self.async_pool_addr)
+                    elif self._hot_reload_path(dep_rel):
                         work_done += 1
+        # If an attached pool executed hot-reloads inline (0 workers), harvest them on the same tick.
+        if self.async_pool_addr != 0 and len(self.pending_hot_reloads) > 0:
+            ref attached_pool2 = Pointer[JobPool, MutAnyOrigin](
+                unsafe_from_address=self.async_pool_addr
+            )[unsafe_offset=0]
+            work_done += self.poll_async_loads(attached_pool2)
         var deleted = self.watcher.poll_deleted(now)
         for del_p in deleted:
             var del_keys = List[String]()

@@ -57,6 +57,10 @@ comptime QUARTER_PI_F64: Float64 = 0.7853981633974482789994908671360462903976440
 comptime TWO_OVER_PI_F64: Float64 = 0.63661977236758138243288840385503135621547698974609375
 comptime PIO2_F64_HI: Float64 = 1.5707963267948965579989817342720925807952880859375
 comptime PIO2_F64_LO: Float64 = 6.1232339957367660358688201472919830231284606233879e-17
+comptime LOG2E_F64: Float64 = 1.4426950408889634073599246810018921374266459541530
+comptime LN2_F64_HI: Float64 = 6.93147180369123816490e-01
+comptime LN2_F64_LO: Float64 = 1.90821492927058770002e-10
+comptime SQRT_HALF_F64: Float64 = 0.7071067811865475244008443621048490392848359376885
 
 # Exact 1280-bit (40 x 32-bit unsigned limbs) binary expansion of 2/pi for cross-ISA
 # integer Payne-Hanek trig range reduction (bit-exact across x86-64 and ARM64).
@@ -535,6 +539,210 @@ def det_atan2_f64(y: Float64, x: Float64) -> Float64:
     if x < 0.0:
         angle = angle - PI_F64 if y < 0.0 else angle + PI_F64
     return angle
+
+
+def scale_by_pow2_f64(x: Float64, n: Int) -> Float64:
+    """Exact `x * 2^n` for `Float64` by exponent adjustment (deterministic across x86-64/ARM64)."""
+    var value = x
+    var e = n
+    while e > 1023:
+        value *= f64_from_bits(UInt64(2046) << 52)
+        e -= 1023
+        if not is_finite64(value):
+            return value
+    while e < -1022:
+        value *= f64_from_bits(UInt64(1) << 52)
+        e += 1022
+        if value == 0.0:
+            return value
+    return value * f64_from_bits(UInt64(e + 1023) << 52)
+
+
+def det_asin_f64(x: Float64) -> Float64:
+    """Deterministic `Float64` arcsine in `[-pi/2, pi/2]` with canonical NaN."""
+    var a = abs(x)
+    if not (a <= 1.0):
+        return quiet_nan_f64()
+    if a == 1.0:
+        return -HALF_PI_F64 if x < 0.0 else HALF_PI_F64
+    var res: Float64
+    if a <= 0.5:
+        res = det_atan_f64(a / sqrt(1.0 - a * a))
+    else:
+        res = HALF_PI_F64 - det_atan_f64(sqrt((1.0 - a) * (1.0 + a)) / a)
+    return -res if x < 0.0 else res
+
+
+def det_acos_f64(x: Float64) -> Float64:
+    """Deterministic `Float64` arccosine in `[0, pi]` with canonical NaN."""
+    if not (abs(x) <= 1.0):
+        return quiet_nan_f64()
+    if x < -0.5:
+        return PI_F64 - 2.0 * det_asin_f64(sqrt(0.5 * (1.0 + x)))
+    if x > 0.5:
+        return 2.0 * det_asin_f64(sqrt(0.5 * (1.0 - x)))
+    return HALF_PI_F64 - det_asin_f64(x)
+
+
+def det_exp_f64(x: Float64) -> Float64:
+    """Deterministic `Float64` exponential (`e^x`) with Cody-Waite range reduction and degree-11 minimax polynomial."""
+    if is_nan_f64(x):
+        return quiet_nan_f64()
+    if x > 709.782712893384:
+        return infinity_f64()
+    if x < -745.1332191019412:
+        return 0.0
+    var n = floor(LOG2E_F64 * x + 0.5)
+    var r = (x - n * LN2_F64_HI) - n * LN2_F64_LO
+    var p = (
+        1.0
+        + r
+        * (
+            1.0
+            + r
+            * (
+                5.00000000000000000000e-01
+                + r
+                * (
+                    1.66666666666666657415e-01
+                    + r
+                    * (
+                        4.16666666666666643537e-02
+                        + r
+                        * (
+                            8.33333333333333321769e-03
+                            + r
+                            * (
+                                1.38888888888888894190e-03
+                                + r
+                                * (
+                                    1.98412698412698412527e-04
+                                    + r
+                                    * (
+                                        2.48015873015873015659e-05
+                                        + r
+                                        * (
+                                            2.75573192239858925107e-06
+                                            + r
+                                            * (
+                                                2.75573192239858882745e-07
+                                                + r * 2.50521083854417202299e-08
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    return scale_by_pow2_f64(p, Int(n))
+
+
+def det_log_f64(x: Float64) -> Float64:
+    """Deterministic `Float64` natural logarithm: `-inf` at 0, canonical NaN for `< 0`."""
+    if is_nan_f64(x) or x < 0.0:
+        return quiet_nan_f64()
+    if x == 0.0:
+        return -infinity_f64()
+    if not is_finite64(x):
+        return x
+    var bits = f64_bits(x)
+    var e = 0
+    if (bits & 0x7FF0000000000000) == 0:
+        # Subnormal: scale up by 2^54 first
+        bits = f64_bits(x * f64_from_bits(UInt64(1023 + 54) << 52))
+        e = -54
+    e += Int((bits >> 52) & 0x7FF) - 1022
+    var m = f64_from_bits((bits & 0x000FFFFFFFFFFFFF) | 0x3FE0000000000000)  # in [0.5, 1.0)
+    if m < SQRT_HALF_F64:
+        e -= 1
+        m = m + m
+    var f = m - 1.0
+    var s = f / (2.0 + f)
+    var z = s * s
+    var w = z * z
+    # fdlibm Remez approximation for ln((1+s)/(1-s)) on |s| <= (sqrt(2)-1)/(sqrt(2)+1)
+    var t1 = w * (
+        3.999999999940941908e-01
+        + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01)
+    )
+    var t2 = z * (
+        6.666666666666735130e-01
+        + w * (
+            2.857142874366239149e-01
+            + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)
+        )
+    )
+    var r = t1 + t2
+    var hfsq = 0.5 * f * f
+    var fe = Float64(e)
+    return fe * LN2_F64_HI + ((s * (hfsq + r) + fe * LN2_F64_LO) - hfsq + f)
+
+
+def det_pow_f64(x: Float64, y: Float64) -> Float64:
+    """Deterministic `Float64` `x^y` with IEEE/C special-case rules and canonical NaN."""
+    if y == 0.0 or x == 1.0:
+        return 1.0
+    if is_nan_f64(x) or is_nan_f64(y):
+        return quiet_nan_f64()
+    if x == 0.0:
+        return 0.0 if y > 0.0 else infinity_f64()
+    if x < 0.0:
+        if floor(y) != y:
+            return quiet_nan_f64()
+        var mag = det_exp_f64(y * det_log_f64(-x))
+        var half = y * 0.5
+        return -mag if floor(half) != half else mag
+    return det_exp_f64(y * det_log_f64(x))
+
+
+# Clean Float64 overloads mirroring the Float32 `det_*` API
+@always_inline
+def det_sin(x: Float64) -> Float64:
+    return det_sin_f64(x)
+
+
+@always_inline
+def det_cos(x: Float64) -> Float64:
+    return det_cos_f64(x)
+
+
+@always_inline
+def det_atan(x: Float64) -> Float64:
+    return det_atan_f64(x)
+
+
+@always_inline
+def det_atan2(y: Float64, x: Float64) -> Float64:
+    return det_atan2_f64(y, x)
+
+
+@always_inline
+def det_asin(x: Float64) -> Float64:
+    return det_asin_f64(x)
+
+
+@always_inline
+def det_acos(x: Float64) -> Float64:
+    return det_acos_f64(x)
+
+
+@always_inline
+def det_exp(x: Float64) -> Float64:
+    return det_exp_f64(x)
+
+
+@always_inline
+def det_log(x: Float64) -> Float64:
+    return det_log_f64(x)
+
+
+@always_inline
+def det_pow(x: Float64, y: Float64) -> Float64:
+    return det_pow_f64(x, y)
 
 
 @fieldwise_init

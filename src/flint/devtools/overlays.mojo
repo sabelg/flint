@@ -2,15 +2,9 @@
 from flint.assets.meshlet import MESHLET_MAX_TRIS, MESHLET_MAX_VERTS
 from flint.core.console import DevConsole
 from flint.core.cvars import (
-    ConsoleVars,
-    CVAR_DEBUG_DRAW,
-    CVAR_DEBUG_RANGE,
-    CVAR_FX_SPEED_LINES,
-    CVAR_PARTICLES_GPU,
-    CVAR_SKIN_GPU,
-    CVAR_TERRAIN_GPU_MESH,
-    CVAR_TERRAIN_MESH_BUDGET,
-    cvar_entry,
+    CVAR_TYPE_BOOL,
+    CVarHandle,
+    CVarRegistry,
     show_value,
 )
 from flint.core.memory import (
@@ -119,34 +113,10 @@ struct GpuInspectorStats(Copyable, Movable):
         self.vk_error = String()
 
 
-struct CVarSliderSpec(Copyable, ImplicitlyCopyable, Movable):
-    var cvar_id: Int
-    var min_val: Float32
-    var max_val: Float32
-    var step: Float32
-
-    def __init__(out self, cvar_id: Int, min_val: Float32, max_val: Float32, step: Float32):
-        self.cvar_id = cvar_id
-        self.min_val = min_val
-        self.max_val = max_val
-        self.step = step
-
-
-def _cvar_slider_specs() -> List[CVarSliderSpec]:
-    var specs = List[CVarSliderSpec](capacity=7)
-    specs.append(CVarSliderSpec(CVAR_DEBUG_DRAW, Float32(0.0), Float32(1.0), Float32(1.0)))
-    specs.append(CVarSliderSpec(CVAR_DEBUG_RANGE, Float32(0.0), Float32(200.0), Float32(5.0)))
-    specs.append(CVarSliderSpec(CVAR_TERRAIN_GPU_MESH, Float32(0.0), Float32(1.0), Float32(1.0)))
-    specs.append(CVarSliderSpec(CVAR_TERRAIN_MESH_BUDGET, Float32(1.0), Float32(64.0), Float32(1.0)))
-    specs.append(CVarSliderSpec(CVAR_PARTICLES_GPU, Float32(0.0), Float32(1.0), Float32(1.0)))
-    specs.append(CVarSliderSpec(CVAR_SKIN_GPU, Float32(0.0), Float32(1.0), Float32(1.0)))
-    specs.append(CVarSliderSpec(CVAR_FX_SPEED_LINES, Float32(0.0), Float32(1.0), Float32(1.0)))
-    return specs^
-
-
 struct FlintDevOverlays(Movable):
     var console: DevConsole
-    var cvars: ConsoleVars
+    var cvars: CVarRegistry
+    var _bound_cvars_addr: Int
     var show_profiler: Bool
     var show_memory: Bool
     var show_gpu_inspector: Bool
@@ -160,7 +130,8 @@ struct FlintDevOverlays(Movable):
 
     def __init__(out self):
         self.console = DevConsole()
-        self.cvars = ConsoleVars()
+        self.cvars = CVarRegistry()
+        self._bound_cvars_addr = 0
         self.show_profiler = False
         self.show_memory = False
         self.show_gpu_inspector = False
@@ -172,6 +143,13 @@ struct FlintDevOverlays(Movable):
         self.active_backend_name = "SIMD-CPU"
         self.gpu_stats = GpuInspectorStats()
         self.console.say("FLINT ENGINE DEV CONSOLE READY - TYPE 'LIST' OR 'LOG'")
+
+    def bind_cvars(mut self, mut reg: CVarRegistry):
+        """Binds this overlay directly to the live ECS `CVarRegistry` resource."""
+        self._bound_cvars_addr = Int(Pointer(to=reg))
+
+    def unbind_cvars(mut self):
+        self._bound_cvars_addr = 0
 
     def sync_aaa_renderer(mut self, ren: FlintAaaVulkanRenderer):
         self.gpu_stats.attached = True
@@ -215,8 +193,8 @@ struct FlintDevOverlays(Movable):
         if ren.active:
             self.active_backend_name = "VULKAN-AAA-RT" if ren.vk.has_ray_query else "VULKAN-AAA"
 
-    def move_cvar_cursor(mut self, delta: Int):
-        var n = len(_cvar_slider_specs())
+    def move_cvar_cursor(mut self, delta: Int, cvars: CVarRegistry):
+        var n = len(cvars.interactive_slider_indices())
         if n <= 0:
             self.cvar_cursor = 0
             return
@@ -224,30 +202,111 @@ struct FlintDevOverlays(Movable):
         if self.cvar_cursor < 0:
             self.cvar_cursor += n
 
-    def adjust_cvar_slider(mut self, direction: Int):
-        var specs = _cvar_slider_specs()
-        if self.cvar_cursor < 0 or self.cvar_cursor >= len(specs):
+    def move_cvar_cursor(mut self, delta: Int):
+        if self._bound_cvars_addr != 0:
+            ref reg = Pointer[CVarRegistry, MutAnyOrigin](unsafe_from_address=self._bound_cvars_addr)[unsafe_offset=0]
+            self.move_cvar_cursor(delta, reg)
             return
-        var spec = specs[self.cvar_cursor]
-        var entry = cvar_entry(spec.cvar_id)
-        var cur = self.cvars.get(spec.cvar_id)
-        if entry.flag:
+        var n = len(self.cvars.interactive_slider_indices())
+        if n <= 0:
+            self.cvar_cursor = 0
+            return
+        self.cvar_cursor = (self.cvar_cursor + delta) % n
+        if self.cvar_cursor < 0:
+            self.cvar_cursor += n
+
+    def adjust_cvar_slider(mut self, direction: Int, mut cvars: CVarRegistry):
+        var ids = cvars.interactive_slider_indices()
+        if self.cvar_cursor < 0 or self.cvar_cursor >= len(ids):
+            return
+        var cid = ids[self.cvar_cursor]
+        var m = cvars.meta(cid)
+        var bounds = cvars.slider_bounds(cid)
+        var h = CVarHandle(cid)
+        if m.kind == CVAR_TYPE_BOOL:
+            var cur = cvars.get_bool(h)
             if direction == 0:
-                self.cvars.set(spec.cvar_id, Float32(0.0) if cur != Float32(0.0) else Float32(1.0))
+                _ = cvars.set_bool(h, not cur)
             elif direction > 0:
-                self.cvars.set(spec.cvar_id, Float32(1.0))
+                _ = cvars.set_bool(h, True)
             else:
-                self.cvars.set(spec.cvar_id, Float32(0.0))
+                _ = cvars.set_bool(h, False)
         else:
             if direction == 0:
-                self.cvars.set(spec.cvar_id, entry.default)
+                _ = cvars.reset_to_default(h)
             else:
-                var next_v = cur + Float32(direction) * spec.step
-                next_v = max(spec.min_val, min(spec.max_val, next_v))
-                self.cvars.set(spec.cvar_id, next_v)
+                var cur = cvars.get_float(h)
+                var next_v = cur + Float32(direction) * bounds[2]
+                next_v = max(bounds[0], min(bounds[1], next_v))
+                _ = cvars.set_float(h, next_v)
+
+    def adjust_cvar_slider(mut self, direction: Int):
+        if self._bound_cvars_addr != 0:
+            ref reg = Pointer[CVarRegistry, MutAnyOrigin](unsafe_from_address=self._bound_cvars_addr)[unsafe_offset=0]
+            self.adjust_cvar_slider(direction, reg)
+            return
+        var ids = self.cvars.interactive_slider_indices()
+        if self.cvar_cursor < 0 or self.cvar_cursor >= len(ids):
+            return
+        var cid = ids[self.cvar_cursor]
+        var m = self.cvars.meta(cid)
+        var bounds = self.cvars.slider_bounds(cid)
+        var h = CVarHandle(cid)
+        if m.kind == CVAR_TYPE_BOOL:
+            var cur = self.cvars.get_bool(h)
+            if direction == 0:
+                _ = self.cvars.set_bool(h, not cur)
+            elif direction > 0:
+                _ = self.cvars.set_bool(h, True)
+            else:
+                _ = self.cvars.set_bool(h, False)
+        else:
+            if direction == 0:
+                _ = self.cvars.reset_to_default(h)
+            else:
+                var cur = self.cvars.get_float(h)
+                var next_v = cur + Float32(direction) * bounds[2]
+                next_v = max(bounds[0], min(bounds[1], next_v))
+                _ = self.cvars.set_float(h, next_v)
+
+    def handle_input(mut self, mut input: InputState, mut cvars: CVarRegistry) -> Bool:
+        """Processes `~`, `F2`-`F5`, CVar sliders, and console typing directly against `CVarRegistry`."""
+        if input.key_pressed(KEY_GRAVE):
+            self.console.open = not self.console.open
+            return self.console.open
+
+        if self.console.open:
+            for key_code in range(32, 310):
+                if key_code != KEY_GRAVE and input.key_pressed(key_code):
+                    self.console.key(key_code, cvars)
+            return True
+
+        if input.key_pressed(KEY_F2):
+            self.show_profiler = not self.show_profiler
+        if input.key_pressed(KEY_F3):
+            self.show_memory = not self.show_memory
+        if input.key_pressed(KEY_F4):
+            self.show_gpu_inspector = not self.show_gpu_inspector
+        if input.key_pressed(KEY_F5):
+            self.show_cvars = not self.show_cvars
+        if self.show_cvars:
+            if input.key_pressed(KEY_UP):
+                self.move_cvar_cursor(-1, cvars)
+            if input.key_pressed(KEY_DOWN):
+                self.move_cvar_cursor(1, cvars)
+            if input.key_pressed(KEY_LEFT) or input.key_pressed(KEY_MINUS):
+                self.adjust_cvar_slider(-1, cvars)
+            if input.key_pressed(KEY_RIGHT) or input.key_pressed(KEY_EQUAL):
+                self.adjust_cvar_slider(1, cvars)
+            if input.key_pressed(KEY_ENTER):
+                self.adjust_cvar_slider(0, cvars)
+        return False
 
     def handle_input(mut self, mut input: InputState) -> Bool:
-        """Processes `~`, `F2`-`F5`, CVar sliders, and console typing. Returns True while console consumes input."""
+        """Processes `~`, `F2`-`F5`, CVar sliders, and console typing. Uses bound ECS `CVarRegistry` when set."""
+        if self._bound_cvars_addr != 0:
+            ref reg = Pointer[CVarRegistry, MutAnyOrigin](unsafe_from_address=self._bound_cvars_addr)[unsafe_offset=0]
+            return self.handle_input(input, reg)
         if input.key_pressed(KEY_GRAVE):
             self.console.open = not self.console.open
             return self.console.open
@@ -280,6 +339,13 @@ struct FlintDevOverlays(Movable):
         return False
 
     def render(self, mut canvas: SimdCanvas):
+        if self._bound_cvars_addr != 0:
+            ref reg = Pointer[CVarRegistry, MutAnyOrigin](unsafe_from_address=self._bound_cvars_addr)[unsafe_offset=0]
+            self.render(canvas, reg)
+            return
+        self.render(canvas, self.cvars)
+
+    def render(self, mut canvas: SimdCanvas, cvars: CVarRegistry):
         var top_off = 232 if self.console.open else 46
         if self.show_profiler:
             var px = 14
@@ -417,23 +483,28 @@ struct FlintDevOverlays(Movable):
         if self.show_cvars:
             var cx = canvas.width - 406
             var cy = top_off + (216 if self.show_memory else 0)
-            canvas.draw_panel(cx, cy, 392, 216, 0x140E1E, 0xC792EA)
-            canvas.draw_rect_dim(cx + 2, cy + 2, 388, 212, 0x140E1E)
+            var ids = cvars.interactive_slider_indices()
+            var vis_n = min(10, len(ids))
+            var panel_h = max(216, 48 + vis_n * 23)
+            canvas.draw_panel(cx, cy, 392, panel_h, 0x140E1E, 0xC792EA)
+            canvas.draw_rect_dim(cx + 2, cy + 2, 388, panel_h - 4, 0x140E1E)
             canvas.draw_text(cx + 10, cy + 10, "INTERACTIVE CVAR SLIDERS [F5]", 0xC792EA, 2)
             canvas.draw_text(cx + 10, cy + 28, "[UP/DN] SEL [LT/RT] ADJ [RET] TOGGLE", 0xB8C7D8, 1)
-            var specs = _cvar_slider_specs()
+            var start_idx = max(0, min(len(ids) - vis_n, self.cvar_cursor - vis_n // 2))
             var item_y = cy + 44
-            for idx in range(len(specs)):
-                var spec = specs[idx]
-                var entry = cvar_entry(spec.cvar_id)
-                var val = self.cvars.get(spec.cvar_id)
+            for row in range(vis_n):
+                var idx = start_idx + row
+                var cid = ids[idx]
+                var m = cvars.meta(cid)
+                var bounds = cvars.slider_bounds(cid)
+                var val = cvars.get(cid)
                 var is_sel = (idx == self.cvar_cursor)
                 var prefix = String("> ") if is_sel else String("  ")
                 var txt_col = UInt32(0xFFE082) if is_sel else UInt32(0xF2F5F8)
-                canvas.draw_text(cx + 10, item_y, prefix + entry.name + " = " + show_value(val), txt_col, 1)
+                canvas.draw_text(cx + 10, item_y, prefix + m.name + " = " + show_value(val), txt_col, 1)
                 canvas.draw_rect(cx + 10, item_y + 13, 220, 6, 0x2A1F3A)
-                var span = max(Float32(1e-5), spec.max_val - spec.min_val)
-                var frac = max(Float32(0.0), min(Float32(1.0), (val - spec.min_val) / span))
+                var span = max(Float32(1e-5), bounds[1] - bounds[0])
+                var frac = max(Float32(0.0), min(Float32(1.0), (val - bounds[0]) / span))
                 var filled_w = Int(frac * Float32(220.0))
                 if filled_w > 0:
                     canvas.draw_rect(cx + 10, item_y + 13, filled_w, 6, UInt32(0xFFE082) if is_sel else UInt32(0xC792EA))

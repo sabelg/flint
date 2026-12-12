@@ -183,10 +183,11 @@ def process_model(mut model: NativeModel, opts: KitOptions) raises -> String:
             var q = pair_quads(model.meshes[m])
             quads += len(q.quads) // 4
             quad_tris += len(q.triangles) // 3
-        elif op == "unwrap":
-            var cfg = UnwrapConfig()
-            cfg.resolution = opts.resolution
-            cfg.padding = opts.padding
+        elif op == "unwrap" or op == "lightmap_uv":
+            var cfg = UnwrapConfig.lightmap(opts.resolution, opts.padding) if op == "lightmap_uv" else UnwrapConfig()
+            if op == "unwrap":
+                cfg.resolution = opts.resolution
+                cfg.padding = opts.padding
             var u = unwrap_mesh(src, cfg)
             var rep = uv_report(u.mesh, u.chart_of_triangle, u.resolution)
             charts += rep.charts
@@ -215,10 +216,14 @@ def process_model(mut model: NativeModel, opts: KitOptions) raises -> String:
                 ucfg.resolution = bake_res
                 ucfg.padding = opts.padding
                 low = unwrap_mesh(src, ucfg).mesh.copy()
-            var bcfg = BakeConfig(size=bake_res)
-            var bmaps = bake_maps(src, low, bcfg)
+            var bcfg = BakeConfig(size=bake_res, pad_px=max(2, opts.padding))
+            var bmaps = (
+                bake_maps(src, low, bcfg, model.textures[src.texture])
+                if src.texture >= 0 and src.texture < len(model.textures)
+                else bake_maps(src, low, bcfg)
+            )
             baked_texels += bmaps.covered_texels
-            var bextras = bake_curvature_orm_thickness_bvh(low, bake_res, Float32(2.5))
+            var bextras = bake_curvature_orm_thickness_bvh(low, bake_res, Float32(2.5), pad_px=max(2, opts.padding))
             baked_extra_texels += bextras.texels_baked
             # Attach baked normal, ORM/AO, and albedo (when absent) onto NativeModel.textures
             if bmaps.width > 0 and bmaps.height > 0:

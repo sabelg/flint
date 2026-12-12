@@ -11,9 +11,11 @@
 """
 from std.collections import Dict, List
 from std.math import abs, floor, max, min, sqrt
-from flint.assets.meshlet import simplify_mesh_qem
+from flint.assets.meshlet import PackedMeshletBuffer, pack_clusterized_meshlets, simplify_mesh_qem
 from flint.assets.model import NativeMesh
+from flint.core.detsort import stable_order_f32
 from flint.core.math import Vec3
+from flint.render.sota_geometry_cluster_dag import clusterize_triangles, weld_positions
 
 
 comptime VIRTUAL_CLUSTER_MAX_TRIS: Int = 128
@@ -265,35 +267,6 @@ def _compute_cluster_bounds(mut c: VirtualCluster):
     c.parent_bounds_radius = c.bounds_radius
 
 
-def _sort_tri_indices_by_axis(mesh: NativeMesh, axis: Int) -> List[Int]:
-    var nt = len(mesh.indices) // 3
-    var order = List[Int](capacity=nt)
-    var keys = List[Float32](capacity=nt)
-    for ti in range(nt):
-        order.append(ti)
-        var p0 = _vert_pos(mesh.positions, mesh.indices[ti * 3])
-        var p1 = _vert_pos(mesh.positions, mesh.indices[ti * 3 + 1])
-        var p2 = _vert_pos(mesh.positions, mesh.indices[ti * 3 + 2])
-        var c = (p0 + p1 + p2) * Float32(1.0 / 3.0)
-        var k = c.x if axis == 0 else (c.y if axis == 1 else c.z)
-        keys.append(k)
-    # Deterministic Shell sort (O(N log^2 N), zero recursion)
-    var gap = nt // 2
-    while gap > 0:
-        for i in range(gap, nt):
-            var oi = order[i]
-            var ki = keys[i]
-            var j = i
-            while j >= gap and keys[j - gap] > ki:
-                order[j] = order[j - gap]
-                keys[j] = keys[j - gap]
-                j -= gap
-            order[j] = oi
-            keys[j] = ki
-        gap //= 2
-    return order^
-
-
 def _partition_mesh_into_clusters(
     mesh: NativeMesh,
     lod_level: Int,
@@ -304,54 +277,62 @@ def _partition_mesh_into_clusters(
     sort_axis: Int,
     material_id: Int = 0,
 ) -> List[VirtualCluster]:
+    """Partitions `mesh` via canonical `sota_geometry_cluster_dag.clusterize_triangles`
+    (respecting `max_tris` cap) with zero ad-hoc Shell-sort loops."""
+    _ = sort_axis
     var out = List[VirtualCluster]()
     var nt = len(mesh.indices) // 3
     var nv = len(mesh.positions) // 3
     if nt == 0 or nv == 0:
         return out^
     var cap = max(8, min(VIRTUAL_CLUSTER_MAX_TRIS, max_tris))
-    var order = _sort_tri_indices_by_axis(mesh, sort_axis % 3)
+    var welded = weld_positions(mesh)
+    var vstamp = List[Int](length=nv, fill=0)
+    var stamp_base = 0
+    var raw_clusters = clusterize_triangles(mesh, welded[0], welded[1], mesh.indices, vstamp, stamp_base)
     var has_n = len(mesh.normals) >= nv * 3
     var has_uv = len(mesh.texcoords) >= nv * 2
 
-    var start = 0
-    while start < nt:
-        var end = min(nt, start + cap)
-        var c = VirtualCluster(next_id, lod_level, group_id, material_id)
-        next_id += 1
-        c.self_error = self_error
-        var vmap = Dict[Int, Int]()
-        for k in range(start, end):
-            var ti = order[k]
-            for corner in range(3):
-                var gi = mesh.indices[ti * 3 + corner]
-                var li: Int
-                if gi in vmap:
-                    try:
-                        li = vmap[gi]
-                    except:
-                        li = 0
-                else:
-                    li = c.vertex_count()
-                    vmap[gi] = li
-                    var b = gi * 3
-                    c.positions.append(mesh.positions[b])
-                    c.positions.append(mesh.positions[b + 1])
-                    c.positions.append(mesh.positions[b + 2])
-                    if has_n:
-                        c.normals.append(mesh.normals[b])
-                        c.normals.append(mesh.normals[b + 1])
-                        c.normals.append(mesh.normals[b + 2])
+    for rci in range(len(raw_clusters)):
+        ref rtris = raw_clusters[rci]
+        var rnt = len(rtris) // 3
+        var start = 0
+        while start < rnt:
+            var end = min(rnt, start + cap)
+            var c = VirtualCluster(next_id, lod_level, group_id, material_id)
+            next_id += 1
+            c.self_error = self_error
+            var vmap = Dict[Int, Int]()
+            for ti in range(start, end):
+                for corner in range(3):
+                    var gi = rtris[ti * 3 + corner]
+                    var li: Int
+                    if gi in vmap:
+                        try:
+                            li = vmap[gi]
+                        except:
+                            li = 0
                     else:
-                        c.normals.append(Float32(0.0)); c.normals.append(Float32(1.0)); c.normals.append(Float32(0.0))
-                    if has_uv:
-                        var uvb = gi * 2
-                        c.texcoords.append(mesh.texcoords[uvb])
-                        c.texcoords.append(mesh.texcoords[uvb + 1])
-                c.indices.append(li)
-        _compute_cluster_bounds(c)
-        out.append(c^)
-        start = end
+                        li = c.vertex_count()
+                        vmap[gi] = li
+                        var b = gi * 3
+                        c.positions.append(mesh.positions[b])
+                        c.positions.append(mesh.positions[b + 1])
+                        c.positions.append(mesh.positions[b + 2])
+                        if has_n:
+                            c.normals.append(mesh.normals[b])
+                            c.normals.append(mesh.normals[b + 1])
+                            c.normals.append(mesh.normals[b + 2])
+                        else:
+                            c.normals.append(Float32(0.0)); c.normals.append(Float32(1.0)); c.normals.append(Float32(0.0))
+                        if has_uv:
+                            var uvb = gi * 2
+                            c.texcoords.append(mesh.texcoords[uvb])
+                            c.texcoords.append(mesh.texcoords[uvb + 1])
+                    c.indices.append(li)
+            _compute_cluster_bounds(c)
+            out.append(c^)
+            start = end
     return out^
 
 
@@ -411,24 +392,34 @@ def _merge_clusters_welded(clusters: List[VirtualCluster], ids: List[Int]) -> Na
 
 def _sort_cluster_ids_by_axis(clusters: List[VirtualCluster], ids: List[Int], axis: Int) -> List[Int]:
     var n = len(ids)
-    var out = ids.copy()
     var keys = List[Float32](capacity=n)
     for i in range(n):
-        var c = clusters[out[i]].bounds_center
+        var c = clusters[ids[i]].bounds_center
         keys.append(c.x if axis == 0 else (c.y if axis == 1 else c.z))
-    var gap = n // 2
-    while gap > 0:
-        for i in range(gap, n):
-            var oi = out[i]
-            var ki = keys[i]
-            var j = i
-            while j >= gap and keys[j - gap] > ki:
-                out[j] = out[j - gap]
-                keys[j] = keys[j - gap]
-                j -= gap
-            out[j] = oi
-            keys[j] = ki
-        gap //= 2
+    var order = stable_order_f32(keys)
+    var out = List[Int](capacity=n)
+    for i in range(n):
+        out.append(ids[order[i]])
+    return out^
+
+
+def pack_cluster_to_meshlet_buffer(c: VirtualCluster) -> PackedMeshletBuffer:
+    """Packs one `VirtualCluster` into the canonical `PackedMeshletBuffer` (`12 B/vert + 3 B/tri`)."""
+    var nm = NativeMesh()
+    nm.positions = c.positions.copy()
+    nm.normals = c.normals.copy()
+    nm.texcoords = c.texcoords.copy()
+    nm.indices = c.indices.copy()
+    var clusters = List[List[Int]](capacity=1)
+    clusters.append(c.indices.copy())
+    return pack_clusterized_meshlets(nm, clusters)
+
+
+def pack_virtual_mesh_dag_meshlets(dag: VirtualMeshDag) -> List[PackedMeshletBuffer]:
+    """Packs every cluster in `dag` into canonical `PackedMeshletBuffer`s."""
+    var out = List[PackedMeshletBuffer](capacity=len(dag.clusters))
+    for i in range(len(dag.clusters)):
+        out.append(pack_cluster_to_meshlet_buffer(dag.clusters[i]))
     return out^
 
 

@@ -5,10 +5,48 @@
 """
 from std.math import sqrt
 from flint.core.detmath import det_sin, det_cos
-from flint.core.math import Vec3, Quat as MathQuat, Mat4 as MathMat4
+from flint.core.math import (
+    Vec3,
+    Quat as MathQuat,
+    Mat4 as MathMat4,
+    DVec3 as MathDVec3,
+    DQuat as MathDQuat,
+    DMat4 as MathDMat4,
+)
 
 comptime Quat = MathQuat
 comptime Mat4 = MathMat4
+comptime DVec3 = MathDVec3
+comptime DQuat = MathDQuat
+comptime DMat4 = MathDMat4
+
+
+def dtrs(translation: DVec3, rotation: DQuat, scale: DVec3) -> DMat4:
+    """Double-precision TRS matrix (`translation * rotation * scale`)."""
+    var result = DMat4()
+    var q = rotation.normalized()
+    var xx = q.x * q.x
+    var yy = q.y * q.y
+    var zz = q.z * q.z
+    var xy = q.x * q.y
+    var xz = q.x * q.z
+    var yz = q.y * q.z
+    var wx = q.w * q.x
+    var wy = q.w * q.y
+    var wz = q.w * q.z
+    result.set(0, 0, (1.0 - 2.0 * (yy + zz)) * scale.x)
+    result.set(0, 1, (2.0 * (xy - wz)) * scale.y)
+    result.set(0, 2, (2.0 * (xz + wy)) * scale.z)
+    result.set(1, 0, (2.0 * (xy + wz)) * scale.x)
+    result.set(1, 1, (1.0 - 2.0 * (xx + zz)) * scale.y)
+    result.set(1, 2, (2.0 * (yz - wx)) * scale.z)
+    result.set(2, 0, (2.0 * (xz - wy)) * scale.x)
+    result.set(2, 1, (2.0 * (yz + wx)) * scale.y)
+    result.set(2, 2, (1.0 - 2.0 * (xx + yy)) * scale.z)
+    result.set(0, 3, translation.x)
+    result.set(1, 3, translation.y)
+    result.set(2, 3, translation.z)
+    return result^
 
 
 def trs(translation: Vec3, rotation: Quat, scale: Vec3) -> Mat4:

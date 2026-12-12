@@ -181,6 +181,7 @@ struct UnwrapConfig(Copyable, Movable):
     var cg_iterations: Int
     var cg_tolerance: Float64
     var generate_tangents: Bool            # populate MikkTSpace vec4 tangents on output mesh
+    var target_texcoord_set: Int           # 0 = primary `texcoords`, 1 = lightmap `texcoords1` (preserves UV0)
 
     def __init__(out self):
         self.max_normal_deviation_deg = 55.0
@@ -195,6 +196,17 @@ struct UnwrapConfig(Copyable, Movable):
         self.cg_iterations = 2000
         self.cg_tolerance = 1e-10
         self.generate_tangents = True
+        self.target_texcoord_set = 0
+
+    @staticmethod
+    def lightmap(resolution: Int = 512, padding: Int = 4) -> UnwrapConfig:
+        """Preset targeting non-overlapping lightmap UVs in `texcoords1` while preserving `texcoords`."""
+        var c = UnwrapConfig()
+        c.resolution = max(32, resolution)
+        c.padding = max(2, padding)
+        c.generate_tangents = False
+        c.target_texcoord_set = 1
+        return c^
 
 
 struct UnwrapResult(Movable):
@@ -1290,7 +1302,11 @@ def unwrap_mesh(mesh: NativeMesh, cfg: UnwrapConfig) -> UnwrapResult:
     var out = NativeMesh()
     copy_mesh_material(mesh, out)
     var nv = mesh.vertex_count()
+    var lightmap_mode = cfg.target_texcoord_set == 1
     var has_n = len(mesh.normals) >= nv * 3
+    var has_t = len(mesh.tangents) >= nv * 4
+    var has_uv0 = len(mesh.texcoords) >= nv * 2
+    var has_uv1 = len(mesh.texcoords1) >= nv * 2
     var has_c = len(mesh.colors) >= nv * 4
     var has_j = len(mesh.joints) >= nv * 4
     var has_w = len(mesh.weights) >= nv * 4
@@ -1316,6 +1332,9 @@ def unwrap_mesh(mesh: NativeMesh, cfg: UnwrapConfig) -> UnwrapResult:
                     if has_n:
                         for q in range(3):
                             out.normals.append(mesh.normals[ov * 3 + q])
+                    if lightmap_mode and has_t:
+                        for q in range(4):
+                            out.tangents.append(mesh.tangents[ov * 4 + q])
                     if has_c:
                         for q in range(4):
                             out.colors.append(mesh.colors[ov * 4 + q])
@@ -1333,8 +1352,20 @@ def unwrap_mesh(mesh: NativeMesh, cfg: UnwrapConfig) -> UnwrapResult:
                         var t = x
                         x = chh[c] * best_s - y
                         y = t
-                    out.texcoords.append(Float32((Float64(pl.x + pad) + 0.5 + x) * invR))
-                    out.texcoords.append(Float32((Float64(pl.y + pad) + 0.5 + y) * invR))
+                    var u_out = Float32((Float64(pl.x + pad) + 0.5 + x) * invR)
+                    var v_out = Float32((Float64(pl.y + pad) + 0.5 + y) * invR)
+                    if lightmap_mode:
+                        if has_uv0:
+                            out.texcoords.append(mesh.texcoords[ov * 2])
+                            out.texcoords.append(mesh.texcoords[ov * 2 + 1])
+                        out.texcoords1.append(u_out)
+                        out.texcoords1.append(v_out)
+                    else:
+                        out.texcoords.append(u_out)
+                        out.texcoords.append(v_out)
+                        if has_uv1:
+                            out.texcoords1.append(mesh.texcoords1[ov * 2])
+                            out.texcoords1.append(mesh.texcoords1[ov * 2 + 1])
                 tri_out[f * 3 + k] = id
     for f in range(g.nf):
         var t0 = tri_out[f * 3]
@@ -1343,10 +1374,15 @@ def unwrap_mesh(mesh: NativeMesh, cfg: UnwrapConfig) -> UnwrapResult:
         out.indices.append(t0)
         out.indices.append(t1)
         out.indices.append(t2)
-        uv_area += abs(_orient(Float64(out.texcoords[t0 * 2]), Float64(out.texcoords[t0 * 2 + 1]),
-                               Float64(out.texcoords[t1 * 2]), Float64(out.texcoords[t1 * 2 + 1]),
-                               Float64(out.texcoords[t2 * 2]), Float64(out.texcoords[t2 * 2 + 1]))) * 0.5
-    if cfg.generate_tangents:
+        if lightmap_mode:
+            uv_area += abs(_orient(Float64(out.texcoords1[t0 * 2]), Float64(out.texcoords1[t0 * 2 + 1]),
+                                   Float64(out.texcoords1[t1 * 2]), Float64(out.texcoords1[t1 * 2 + 1]),
+                                   Float64(out.texcoords1[t2 * 2]), Float64(out.texcoords1[t2 * 2 + 1]))) * 0.5
+        else:
+            uv_area += abs(_orient(Float64(out.texcoords[t0 * 2]), Float64(out.texcoords[t0 * 2 + 1]),
+                                   Float64(out.texcoords[t1 * 2]), Float64(out.texcoords[t1 * 2 + 1]),
+                                   Float64(out.texcoords[t2 * 2]), Float64(out.texcoords[t2 * 2 + 1]))) * 0.5
+    if cfg.generate_tangents and not lightmap_mode:
         generate_mikkt_tangents(out)
     res.mesh = out^
     res.chart_count = nc

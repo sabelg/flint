@@ -7,15 +7,13 @@ zero game-specific coupling.
 from std.atomic import Atomic
 from std.ffi import external_call
 from std.math import abs, cos, max, min, sin
-from std.memory import bitcast
 from flint.assets.image import decode_png
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
 from flint.core.build_info import build_stamp
-from flint.core.cvars import ConsoleVars, CVAR_COUNT, cvar_entry
+from flint.core.cvars import CVarHandle, CVarRegistry
 from flint.core.math import Vec3
 from flint.core.memory import W_CPU_LIVE, W_VRAM_LIVE, mem_total
-from flint.core.serial import fnv64
 from flint.core.transform import Quat, Mat4, trs
 from flint.platform.os import read_bytes, close_fd, last_errno
 from flint.render.aaa_clustered_lights import AAA_LIGHT_SPOT, AAA_MAX_CLUSTERED_LIGHTS, AaaClusterLight
@@ -33,10 +31,6 @@ comptime EAGAIN: Int32 = 11
 comptime MCP_MAX_CLIENTS: Int = 16
 comptime MCP_MAX_REQ_BYTES: Int = 4096
 comptime MCP_CLIENT_IDLE_POLLS: Int = 300
-
-comptime MCP_CVAR_BASE: Int = 0x5D5E00000000
-comptime MCP_CVAR_BYTES: Int = 4096
-comptime MCP_CVAR_MAGIC: Int64 = 0x4D43504356415231  # "MCPCVAR1"
 
 comptime MCP_SCENE_BASE: Int = 0x5D5E00010000
 comptime MCP_SCENE_BYTES: Int = 16384
@@ -58,79 +52,19 @@ comptime SMASK_F2: UInt32 = 32
 comptime SMASK_F3: UInt32 = 64
 
 
-def _mcp_name_hash(name: String) -> UInt64:
-    var bs = List[UInt8]()
-    for b in name.as_bytes():
-        bs.append(b)
-    return fnv64(bs)
+def _cvar_registry_set(mut cvars: CVarRegistry, name: String, val: Float32) -> Float32:
+    """Routes MCP CVar writes directly through the unified `CVarRegistry`."""
+    var idx = cvars.find(name)
+    if idx < 0:
+        idx = cvars.register_cvar(name, val)
+    var h = CVarHandle(idx)
+    _ = cvars.set_float(h, val)
+    return cvars.get_float(h)
 
 
-def _mcp_cvar_ensure() -> Bool:
-    if external_call["msync", Int32](MCP_CVAR_BASE, 4096, Int32(1)) == 0:
-        var magic = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_CVAR_BASE)[unsafe_offset=0].load()
-        if magic == MCP_CVAR_MAGIC:
-            return True
-    var got = external_call["mmap", Int](
-        MCP_CVAR_BASE, MCP_CVAR_BYTES, Int32(3), Int32(0x22 | 0x100000), Int32(-1), Int(0)
-    )
-    if got != MCP_CVAR_BASE:
-        return external_call["msync", Int32](MCP_CVAR_BASE, 4096, Int32(1)) == 0
-    var p_u32 = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=MCP_CVAR_BASE + 64)
-    for i in range(CVAR_COUNT):
-        p_u32[unsafe_offset=i] = bitcast[DType.uint32](cvar_entry(i).default)
-    Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_CVAR_BASE)[unsafe_offset=0].store(MCP_CVAR_MAGIC)
-    return True
-
-
-def _mcp_cvar_set(name: String, val: Float32) -> Float32:
-    var cv = ConsoleVars()
-    var idx = cv.find(name)
-    var eff = (Float32(1.0) if val != Float32(0.0) else Float32(0.0)) if (idx >= 0 and cvar_entry(idx).flag) else val
-    if not _mcp_cvar_ensure():
-        return eff
-    if idx >= 0 and idx < 256:
-        Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=MCP_CVAR_BASE + 64 + idx * 4)[unsafe_offset=0].store(
-            bitcast[DType.int32](eff)
-        )
-        return eff
-    var h = _mcp_name_hash(name)
-    var cnt_p = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_CVAR_BASE + 8)
-    var cnt = Int(cnt_p[unsafe_offset=0].load())
-    for k in range(min(64, cnt)):
-        var slot_addr = MCP_CVAR_BASE + 1024 + k * 16
-        var sh = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=slot_addr)[unsafe_offset=0]
-        if sh == h:
-            Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=slot_addr + 8)[unsafe_offset=0].store(
-                bitcast[DType.int32](eff)
-            )
-            return eff
-    if cnt < 64:
-        var slot_addr = MCP_CVAR_BASE + 1024 + cnt * 16
-        Pointer[UInt64, MutAnyOrigin](unsafe_from_address=slot_addr)[unsafe_offset=0] = h
-        Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=slot_addr + 8)[unsafe_offset=0].store(
-            bitcast[DType.int32](eff)
-        )
-        cnt_p[unsafe_offset=0].store(Int64(cnt + 1))
-    return eff
-
-
-def _mcp_cvar_get(name: String) -> Float32:
-    var cv = ConsoleVars()
-    var idx = cv.find(name)
-    if not _mcp_cvar_ensure():
-        return cv.get(idx) if idx >= 0 else Float32(0.0)
-    if idx >= 0 and idx < 256:
-        var bits = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=MCP_CVAR_BASE + 64 + idx * 4)[unsafe_offset=0].load()
-        return bitcast[DType.float32](bits)
-    var h = _mcp_name_hash(name)
-    var cnt = Int(Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_CVAR_BASE + 8)[unsafe_offset=0].load())
-    for k in range(min(64, cnt)):
-        var slot_addr = MCP_CVAR_BASE + 1024 + k * 16
-        var sh = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=slot_addr)[unsafe_offset=0]
-        if sh == h:
-            var bits = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=slot_addr + 8)[unsafe_offset=0].load()
-            return bitcast[DType.float32](bits)
-    return Float32(0.0)
+def _cvar_registry_get(cvars: CVarRegistry, name: String) -> Float32:
+    """Routes MCP CVar reads directly through the unified `CVarRegistry`."""
+    return cvars.get_by_name(name, Float32(0.0))
 
 
 def _json_node_to_string(doc: JsonDocument, node: Int) -> String:
@@ -408,7 +342,7 @@ def _parse_quat_or_euler(doc: JsonDocument, node: Int) -> Tuple[Bool, Quat]:
     return (False, Quat())
 
 
-def _handle_flint_mutate_scene(args_json: String) -> String:
+def _handle_flint_mutate_scene(args_json: String, mut cvars: CVarRegistry) -> String:
     var raw = List[UInt8]()
     for b in args_json.as_bytes():
         raw.append(b)
@@ -686,12 +620,12 @@ def _handle_flint_mutate_scene(args_json: String) -> String:
         if name_node < 0:
             name_node = doc.object_get(doc.root, "cvar")
         var cvar_name = doc.text(name_node)
-        if cvar_name.byte_length() == 0 or ConsoleVars().find(cvar_name) < 0:
+        if cvar_name.byte_length() == 0 or cvars.find(cvar_name) < 0:
             return '{"ok":false,"error":"unknown or missing cvar name"}'
         var val_node = doc.object_get(doc.root, "value")
         if val_node < 0 or doc.nodes[val_node].kind != 2 or not _is_finite_f64(doc.nodes[val_node].number):
             return '{"ok":false,"error":"invalid cvar value"}'
-        var eff = _mcp_cvar_set(cvar_name, Float32(doc.nodes[val_node].number))
+        var eff = _cvar_registry_set(cvars, cvar_name, Float32(doc.nodes[val_node].number))
         var seq = _mcp_scene_bump_seq()
         return (
             '{"ok":true,"mutated":true,"op":"set_cvar","seq":'
@@ -833,6 +767,7 @@ struct FlintMcpInfo(Copyable, Movable):
     var tick: Int
     var backend: String
     var custom_state_json: String
+    var cvar_registry_ptr: Int
 
     def __init__(
         out self,
@@ -840,14 +775,31 @@ struct FlintMcpInfo(Copyable, Movable):
         tick: Int = 0,
         backend: String = "SIMD-CPU",
         custom_state_json: String = "{}",
+        cvar_registry_ptr: Int = 0,
     ):
         self.app_name = app_name
         self.tick = tick
         self.backend = backend
         self.custom_state_json = custom_state_json
+        self.cvar_registry_ptr = cvar_registry_ptr
+
+    def bind_cvars(mut self, mut cvars: CVarRegistry):
+        """Binds this MCP endpoint info directly to the live ECS `CVarRegistry`."""
+        self.cvar_registry_ptr = Int(Pointer(to=cvars))
 
 
 def handle_flint_mcp_query(method: String, args_json: String, info: FlintMcpInfo) -> String:
+    """Pure JSON responder routing CVar operations through `info.cvar_registry_ptr` (when bound)."""
+    if info.cvar_registry_ptr != 0:
+        ref reg = Pointer[CVarRegistry, MutAnyOrigin](unsafe_from_address=info.cvar_registry_ptr)[unsafe_offset=0]
+        return handle_flint_mcp_query(method, args_json, info, reg)
+    var local_cvars = CVarRegistry()
+    return handle_flint_mcp_query(method, args_json, info, local_cvars)
+
+
+def handle_flint_mcp_query(
+    method: String, args_json: String, info: FlintMcpInfo, mut cvars: CVarRegistry
+) -> String:
     """Pure JSON responder callable over LiveLink Unix sockets, stdio MCP, or unit tests."""
     if method == "ping":
         return '{"ok":true,"pong":true}'
@@ -911,7 +863,7 @@ def handle_flint_mcp_query(method: String, args_json: String, info: FlintMcpInfo
             return '{"ok":false,"error":"missing cvar name"}'
         var val_node = doc.object_get(doc.root, "value")
         var cvar_val = Float32(doc.number(val_node, 0.0))
-        var stored_val = _mcp_cvar_set(cvar_name, cvar_val)
+        var stored_val = _cvar_registry_set(cvars, cvar_name, cvar_val)
         return '{"ok":true,"name":' + json_quote(cvar_name) + ',"value":' + String(stored_val) + "}"
     if method == "flint_get_cvar":
         var raw = List[UInt8]()
@@ -926,10 +878,10 @@ def handle_flint_mcp_query(method: String, args_json: String, info: FlintMcpInfo
         var cvar_name = doc.text(name_node)
         if cvar_name.byte_length() == 0:
             return '{"ok":false,"error":"missing cvar name"}'
-        var cur_val = _mcp_cvar_get(cvar_name)
+        var cur_val = _cvar_registry_get(cvars, cvar_name)
         return '{"ok":true,"name":' + json_quote(cvar_name) + ',"value":' + String(cur_val) + "}"
     if method == "flint_mutate_scene":
-        return _handle_flint_mutate_scene(args_json)
+        return _handle_flint_mutate_scene(args_json, cvars)
     return '{"ok":false,"error":' + json_quote("unknown method: " + method) + "}"
 
 
@@ -1035,6 +987,12 @@ struct FlintMcpLiveEndpoint(Movable):
         )
         self._drop_client(idx)
         return True
+
+    def poll_once(mut self, info: FlintMcpInfo, mut cvars: CVarRegistry) -> Int:
+        """Accepts and answers queued MCP requests routed directly through `cvars`."""
+        var bound = info.copy()
+        bound.bind_cvars(cvars)
+        return self.poll_once(bound)
 
     def poll_once(mut self, info: FlintMcpInfo) -> Int:
         """Accepts and answers any queued non-blocking MCP requests. Returns count answered."""

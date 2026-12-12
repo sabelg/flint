@@ -142,6 +142,27 @@ comptime FUTEX_WAKE_PRIVATE: Int = 129
 comptime FUTEX_WAKE_EVERYONE: Int = 0x7FFFFFFF
 
 
+comptime _IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
+
+
+@always_inline
+def _os_yield_thread():
+    """Cross-OS cooperative thread yield (`SwitchToThread` on Windows, `sched_yield` on POSIX)."""
+    comptime if _IS_WINDOWS:
+        _ = external_call["SwitchToThread", Int32]()
+    else:
+        _ = external_call["sched_yield", Int32]()
+
+
+@always_inline
+def _os_current_tid() -> UInt64:
+    """Cross-OS current thread identifier (`GetCurrentThreadId` on Windows, `pthread_self` on POSIX)."""
+    comptime if _IS_WINDOWS:
+        return UInt64(external_call["GetCurrentThreadId", UInt32]())
+    else:
+        return external_call["pthread_self", UInt64]()
+
+
 def job_slot(handle: Int) -> Int:
     return handle & (JOB_SLOTS - 1)
 
@@ -163,7 +184,7 @@ def job_worker(boot_ptr: Int) abi("C") -> Int:
     tls_bind_worker_slot(pool_addr, worker_slot)
     var pool = _JobPoolRef(pool_addr, worker_slot)
     while pool.word(START_GATE_WORD)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() == 0 and not pool.stopping():
-        _ = external_call["sched_yield", Int32]()
+        _os_yield_thread()
     var spins = 0
     while True:
         if pool.help():
@@ -173,7 +194,7 @@ def job_worker(boot_ptr: Int) abi("C") -> Int:
             return 0
         spins += 1
         if spins < SPINS_BEFORE_SLEEP:
-            _ = external_call["sched_yield", Int32]()
+            _os_yield_thread()
         else:
             pool.sleep()
             spins = 0
@@ -220,7 +241,7 @@ struct _JobPoolRef(Copyable, Movable):
         var tls_slot = tls_get_worker_slot(self.address)
         if tls_slot >= 0:
             return tls_slot
-        var self_tid = Int64(external_call["pthread_self", UInt64]())
+        var self_tid = Int64(_os_current_tid())
         var main_word = self.word(MAIN_TID_WORD)
         var tid = main_word[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
         if tid == 0:
@@ -572,7 +593,7 @@ struct _JobPoolRef(Copyable, Movable):
                 failure_ordering=Ordering.RELAXED, success_ordering=Ordering.ACQUIRE
             ](free, 1):
                 return
-            _ = external_call["sched_yield", Int32]()
+            _os_yield_thread()
 
     def unlock(self, slot: Int):
         self.slot_word(slot, SLOT_LOCK)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
@@ -629,7 +650,7 @@ struct JobPool(Movable):
         if self.dep_slab.ctrl_addr == 0:
             self.dep_slab = SlabPageAllocator(MEM_FRAME)
         self.word(DEP_SLAB_CTRL_WORD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(self.dep_slab.ctrl_addr))
-        var self_tid = Int64(external_call["pthread_self", UInt64]())
+        var self_tid = Int64(_os_current_tid())
         self.word(MAIN_TID_WORD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](self_tid)
         tls_bind_worker_slot(self.address, 0)
         var r = self._ref()
@@ -802,7 +823,7 @@ struct JobPool(Movable):
                             "job slots exhausted with no ready work progressing; returning NO_JOB",
                         )
                         return NO_JOB
-                _ = external_call["sched_yield", Int32]()
+                _os_yield_thread()
         var generation = Int(self.slot_word(slot, SLOT_GENERATION)[unsafe_offset=0].load()) + 1
         self.slot_word(slot, SLOT_GENERATION)[unsafe_offset=0].store(Int64(generation))
         var body = Pointer[JobBody, origin=MutAnyOrigin](unsafe_from_address=self.address + (SLOTS_WORD + slot * SLOT_WORDS + SLOT_BODY) * 8)
@@ -958,7 +979,7 @@ struct JobPool(Movable):
                 continue
             idle_spins += 1
             if idle_spins < WAIT_SPINS_BEFORE_PARK or r.worker_count() <= 0 or r.stopping():
-                _ = external_call["sched_yield", Int32]()
+                _os_yield_thread()
                 continue
             # Short spin exhausted with active workers and no ready work: park on SLOT_DONE via futex.
             _ = self.slot_word(slot, SLOT_WAITERS)[unsafe_offset=0].fetch_add(1)
@@ -1042,7 +1063,7 @@ struct JobPool(Movable):
         var n_workers = Int(self.word(WORKERS_WORD)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
         if n_workers <= 0:
             return 0
-        var self_tid = external_call["pthread_self", UInt64]()
+        var self_tid = _os_current_tid()
         for index in range(n_workers):
             var handle = UInt64(self.word(THREADS_WORD + index)[unsafe_offset=0].load())
             if handle == self_tid:
@@ -1132,7 +1153,15 @@ def _run_affine_task(context: Int, chunk: Int):
 
 def default_worker_count() -> Int:
     """One worker per physical core, leaving one for the main thread."""
-    var logical = Int(external_call["sysconf", Int64](Int32(84)))  # _SC_NPROCESSORS_ONLN
+    var logical: Int
+    comptime if _IS_WINDOWS:
+        logical = Int(external_call["GetActiveProcessorCount", UInt32](UInt16(0xFFFF)))
+        if logical <= 0:
+            logical = 4
+    elif CompilationTarget.is_macos():
+        logical = Int(external_call["sysconf", Int64](Int32(58)))  # _SC_NPROCESSORS_ONLN on macOS
+    else:
+        logical = Int(external_call["sysconf", Int64](Int32(84)))  # _SC_NPROCESSORS_ONLN on Linux
     return max(0, min(31, logical // 2 - 1))
 
 

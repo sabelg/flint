@@ -1,7 +1,7 @@
 """Pure-Mojo binary glTF 2.0 (.glb) serializer for NativeModel."""
 from std.math import isfinite
 from flint.platform.os import write_bytes
-from flint.core.math import Vec3
+from flint.core.math import Mat4, Vec3
 from flint.assets.image import encode_png, srgb_u8_to_linear
 from flint.assets.jpeg import encode_jpeg_baseline
 from flint.assets.json_write import json_quote
@@ -1001,3 +1001,237 @@ def write_native_glb(path: String, mut model: NativeModel, quantize: Bool = Fals
 def write_native_glb_quantized(path: String, mut model: NativeModel) -> Bool:
     var bytes = encode_native_glb(model, 0, True)
     return Bool(len(bytes)) and write_bytes(path, bytes)
+
+
+def _node_local_mat4(model: NativeModel, node_idx: Int) -> Mat4:
+    ref nd = model.nodes[node_idx]
+    if nd.has_matrix:
+        return nd.matrix.copy()
+    var rot = nd.rotation.to_mat4()
+    var out = Mat4()
+    for r in range(3):
+        out.set(r, 0, rot.at(r, 0) * nd.scale.x)
+        out.set(r, 1, rot.at(r, 1) * nd.scale.y)
+        out.set(r, 2, rot.at(r, 2) * nd.scale.z)
+    out.set(0, 3, nd.translation.x)
+    out.set(1, 3, nd.translation.y)
+    out.set(2, 3, nd.translation.z)
+    return out^
+
+
+def _collect_node_mesh_instances(
+    model: NativeModel,
+    node_idx: Int,
+    parent_mat: Mat4,
+    mut visited: List[Bool],
+    mut inst_meshes: List[Int],
+    mut inst_mats: List[Mat4],
+):
+    if node_idx < 0 or node_idx >= len(model.nodes) or visited[node_idx]:
+        return
+    visited[node_idx] = True
+    var world = parent_mat.multiply(_node_local_mat4(model, node_idx))
+    ref nd = model.nodes[node_idx]
+    if len(nd.mesh_indices) > 0:
+        for k in range(len(nd.mesh_indices)):
+            var mi = nd.mesh_indices[k]
+            if mi >= 0 and mi < len(model.meshes):
+                inst_meshes.append(mi)
+                inst_mats.append(world.copy())
+    elif nd.mesh >= 0 and nd.mesh < len(model.meshes):
+        inst_meshes.append(nd.mesh)
+        inst_mats.append(world.copy())
+    for c in range(len(nd.children)):
+        _collect_node_mesh_instances(model, nd.children[c], world, visited, inst_meshes, inst_mats)
+
+
+def merge_native_model_meshes(model: NativeModel) -> NativeMesh:
+    """Merge all `NativeMesh` primitives of a `NativeModel` into a single world-space `NativeMesh`.
+
+    Respects `model.nodes` TRS/matrix hierarchy when present (falling back to identity transforms
+    for unreferenced meshes), preserves vertex attributes (`normals`, `texcoords`, `texcoords1`,
+    `tangents`, `colors`, `ao`), and properly offsets triangle indices.
+    """
+    var n_meshes = len(model.meshes)
+    if n_meshes == 0:
+        return NativeMesh()
+    if n_meshes == 1 and len(model.nodes) == 0:
+        return model.meshes[0].copy()
+
+    var inst_meshes = List[Int]()
+    var inst_mats = List[Mat4]()
+    if len(model.nodes) > 0:
+        var visited = List[Bool](length=len(model.nodes), fill=False)
+        var ident = Mat4()
+        if len(model.roots) > 0:
+            for r in range(len(model.roots)):
+                _collect_node_mesh_instances(model, model.roots[r], ident, visited, inst_meshes, inst_mats)
+        else:
+            var is_child = List[Bool](length=len(model.nodes), fill=False)
+            for ni in range(len(model.nodes)):
+                for ci in range(len(model.nodes[ni].children)):
+                    var ch = model.nodes[ni].children[ci]
+                    if ch >= 0 and ch < len(is_child):
+                        is_child[ch] = True
+            for ni in range(len(model.nodes)):
+                if not is_child[ni]:
+                    _collect_node_mesh_instances(model, ni, ident, visited, inst_meshes, inst_mats)
+        for ni in range(len(model.nodes)):
+            if not visited[ni]:
+                _collect_node_mesh_instances(model, ni, ident, visited, inst_meshes, inst_mats)
+
+    if len(inst_meshes) == 0:
+        for mi in range(n_meshes):
+            inst_meshes.append(mi)
+            inst_mats.append(Mat4())
+
+    var out = NativeMesh()
+    out.name = model.meshes[inst_meshes[0]].name
+    out.material_name = model.meshes[inst_meshes[0]].material_name
+    out.base_color = model.meshes[inst_meshes[0]].base_color
+    out.roughness = model.meshes[inst_meshes[0]].roughness
+    out.metallic = model.meshes[inst_meshes[0]].metallic
+    out.double_sided = model.meshes[inst_meshes[0]].double_sided
+
+    var any_normals = False
+    var any_uv0 = False
+    var any_uv1 = False
+    var any_tangents = False
+    var any_colors = False
+    var any_ao = False
+    for ii in range(len(inst_meshes)):
+        ref m = model.meshes[inst_meshes[ii]]
+        var vc = m.vertex_count()
+        if vc <= 0:
+            continue
+        if len(m.normals) >= vc * 3:
+            any_normals = True
+        if len(m.texcoords) >= vc * 2:
+            any_uv0 = True
+        if len(m.texcoords1) >= vc * 2:
+            any_uv1 = True
+        if len(m.tangents) >= vc * 4:
+            any_tangents = True
+        if len(m.colors) >= vc * 4:
+            any_colors = True
+        if len(m.ao) >= vc:
+            any_ao = True
+
+    for ii in range(len(inst_meshes)):
+        ref m = model.meshes[inst_meshes[ii]]
+        ref xf = inst_mats[ii]
+        var vc = m.vertex_count()
+        if vc <= 0:
+            continue
+        var base_v = out.vertex_count()
+        var has_n = len(m.normals) >= vc * 3
+        var has_uv = len(m.texcoords) >= vc * 2
+        var has_uv1 = len(m.texcoords1) >= vc * 2
+        var has_t = len(m.tangents) >= vc * 4
+        var has_c = len(m.colors) >= vc * 4
+        var has_a = len(m.ao) >= vc
+
+        # Detect negative determinant (mirrored scale) so triangle winding stays outward
+        var c0 = Vec3(xf.at(0, 0), xf.at(1, 0), xf.at(2, 0))
+        var c1 = Vec3(xf.at(0, 1), xf.at(1, 1), xf.at(2, 1))
+        var c2 = Vec3(xf.at(0, 2), xf.at(1, 2), xf.at(2, 2))
+        var flip_winding = c0.cross(c1).dot(c2) < Float32(0.0)
+
+        for v in range(vc):
+            var p = xf.transform_point(Vec3(m.positions[v * 3], m.positions[v * 3 + 1], m.positions[v * 3 + 2]))
+            out.positions.append(p.x); out.positions.append(p.y); out.positions.append(p.z)
+            if any_normals:
+                var n_loc = Vec3(m.normals[v * 3], m.normals[v * 3 + 1], m.normals[v * 3 + 2]) if has_n else Vec3(0.0, 1.0, 0.0)
+                var n_w = xf.transform_vector(n_loc).normalized()
+                if n_w.length_squared() < Float32(1.0e-6):
+                    n_w = Vec3(0.0, 1.0, 0.0)
+                out.normals.append(n_w.x); out.normals.append(n_w.y); out.normals.append(n_w.z)
+            if any_uv0:
+                if has_uv:
+                    out.texcoords.append(m.texcoords[v * 2]); out.texcoords.append(m.texcoords[v * 2 + 1])
+                else:
+                    out.texcoords.append(Float32(0.0)); out.texcoords.append(Float32(0.0))
+            if any_uv1:
+                if has_uv1:
+                    out.texcoords1.append(m.texcoords1[v * 2]); out.texcoords1.append(m.texcoords1[v * 2 + 1])
+                else:
+                    out.texcoords1.append(Float32(0.0)); out.texcoords1.append(Float32(0.0))
+            if any_tangents:
+                if has_t:
+                    var tw = xf.transform_vector(Vec3(m.tangents[v * 4], m.tangents[v * 4 + 1], m.tangents[v * 4 + 2])).normalized()
+                    if tw.length_squared() < Float32(1.0e-6):
+                        tw = Vec3(1.0, 0.0, 0.0)
+                    out.tangents.append(tw.x); out.tangents.append(tw.y); out.tangents.append(tw.z)
+                    out.tangents.append(-m.tangents[v * 4 + 3] if flip_winding else m.tangents[v * 4 + 3])
+                else:
+                    out.tangents.append(Float32(1.0)); out.tangents.append(Float32(0.0))
+                    out.tangents.append(Float32(0.0)); out.tangents.append(Float32(1.0))
+            if any_colors:
+                if has_c:
+                    out.colors.append(m.colors[v * 4]); out.colors.append(m.colors[v * 4 + 1])
+                    out.colors.append(m.colors[v * 4 + 2]); out.colors.append(m.colors[v * 4 + 3])
+                else:
+                    out.colors.append(UInt8(255)); out.colors.append(UInt8(255))
+                    out.colors.append(UInt8(255)); out.colors.append(UInt8(255))
+            if any_ao:
+                out.ao.append(m.ao[v] if has_a else UInt8(255))
+
+        if len(m.indices) >= 3:
+            var nt = len(m.indices) // 3
+            for t in range(nt):
+                var i0 = base_v + m.indices[t * 3]
+                var i1 = base_v + m.indices[t * 3 + 1]
+                var i2 = base_v + m.indices[t * 3 + 2]
+                if flip_winding:
+                    out.indices.append(i0); out.indices.append(i2); out.indices.append(i1)
+                else:
+                    out.indices.append(i0); out.indices.append(i1); out.indices.append(i2)
+        else:
+            var nt = vc // 3
+            for t in range(nt):
+                var i0 = base_v + t * 3
+                var i1 = base_v + t * 3 + 1
+                var i2 = base_v + t * 3 + 2
+                if flip_winding:
+                    out.indices.append(i0); out.indices.append(i2); out.indices.append(i1)
+                else:
+                    out.indices.append(i0); out.indices.append(i1); out.indices.append(i2)
+    return out^
+
+
+def encode_binary_stl(mesh: NativeMesh, header_text: String = "Flint Pure-Mojo Binary STL") -> List[UInt8]:
+    """Serialize a `NativeMesh` into standard 80B-header + 50B/triangle IEEE-754 Binary STL."""
+    var vc = mesh.vertex_count()
+    var has_idx = len(mesh.indices) >= 3
+    var nt = (len(mesh.indices) // 3) if has_idx else (vc // 3)
+    var out = List[UInt8](capacity=84 + nt * 50)
+    var hb = header_text.as_bytes()
+    for i in range(80):
+        out.append(hb[i] if i < len(hb) else UInt8(0))
+    append_u32_le(out, nt)
+    for t in range(nt):
+        var i0 = mesh.indices[t * 3] if has_idx else (t * 3)
+        var i1 = mesh.indices[t * 3 + 1] if has_idx else (t * 3 + 1)
+        var i2 = mesh.indices[t * 3 + 2] if has_idx else (t * 3 + 2)
+        var p0 = Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2]) if (i0 >= 0 and i0 < vc) else Vec3()
+        var p1 = Vec3(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2]) if (i1 >= 0 and i1 < vc) else Vec3()
+        var p2 = Vec3(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2]) if (i2 >= 0 and i2 < vc) else Vec3()
+        var nrm = (p1 - p0).cross(p2 - p0).normalized()
+        append_f32_le(out, nrm.x); append_f32_le(out, nrm.y); append_f32_le(out, nrm.z)
+        append_f32_le(out, p0.x); append_f32_le(out, p0.y); append_f32_le(out, p0.z)
+        append_f32_le(out, p1.x); append_f32_le(out, p1.y); append_f32_le(out, p1.z)
+        append_f32_le(out, p2.x); append_f32_le(out, p2.y); append_f32_le(out, p2.z)
+        append_u16_le(out, 0)
+    return out^
+
+
+def write_binary_stl(path: String, mesh: NativeMesh, header_text: String = "Flint Pure-Mojo Binary STL") -> Bool:
+    """Write a `NativeMesh` as an IEEE-754 Binary `.stl` file."""
+    var bytes = encode_binary_stl(mesh, header_text)
+    return len(bytes) >= 84 and write_bytes(path, bytes)
+
+
+def write_binary_stl(path: String, model: NativeModel, header_text: String = "Flint Pure-Mojo Binary STL") -> Bool:
+    """Merge all meshes of a `NativeModel` and write as an IEEE-754 Binary `.stl` file."""
+    var merged = merge_native_model_meshes(model)
+    return write_binary_stl(path, merged, header_text)

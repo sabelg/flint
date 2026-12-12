@@ -25,6 +25,7 @@ crash.
 """
 from std.ffi import external_call
 from std.atomic import Atomic
+from std.sys.info import CompilationTarget
 from flint.core.anchor import (
     A_CHECK_FAILURES, A_CRASHED, A_ENSURE_FAILURES, A_GPU_HANGS, A_HANDLER_INSTALLED, A_HOT_RELOADS,
     A_LOG_DROPPED, A_LOG_FD, A_LOG_HEAD, A_NEXT_STACK, A_REPLAY_ACTIVE, A_REPLAY_BUFFER, A_REPLAY_COMMITTED,
@@ -37,8 +38,10 @@ from flint.core.anchor import (
 )
 from flint.core.build_info import build_stamp
 from flint.core.log import LOG_ENTRIES, flush_log, format_entry, start_log
-from flint.platform.os import set_signal_action, read_bytes
+from flint.core.profiler import ProfileTimeline
+from flint.platform.os import os_sleep_ms, set_signal_action, read_bytes, write_bytes
 
+comptime _CRASH_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
 comptime CrashHandler = def(Int32, Int, Int) abi("C") thin -> None
 comptime SIGILL: Int = 4
 comptime SIGTRAP: Int = 5
@@ -127,37 +130,50 @@ def elf_build_id(data: List[UInt8]) -> String:
 
 
 def executable_path() -> String:
-    var buffer = List[UInt8](length=1024, fill=0)
-    var link = c_string("/proc/self/exe")
-    var count = sys(SYS_READLINKAT, AT_FDCWD, Int(link.unsafe_ptr()), Int(buffer.unsafe_ptr()), 1023)
-    _ = link^
-    if count <= 0:
-        return String()
-    var bytes = List[UInt8]()
-    for index in range(count):
-        bytes.append(buffer[index])
-    _ = buffer^
-    return String(unsafe_from_utf8=bytes)
+    comptime if _CRASH_IS_WINDOWS:
+        var buf = List[UInt8](length=1024, fill=0)
+        var got = Int(external_call["GetModuleFileNameA", UInt32](Int(0), buf.unsafe_ptr(), UInt32(1023)))
+        if got <= 0:
+            return String()
+        var out = List[UInt8](capacity=got)
+        for i in range(got):
+            out.append(buf[i])
+        return String(unsafe_from_utf8=out)
+    else:
+        var buffer = List[UInt8](length=1024, fill=0)
+        var link = c_string("/proc/self/exe")
+        var count = sys(SYS_READLINKAT, AT_FDCWD, Int(link.unsafe_ptr()), Int(buffer.unsafe_ptr()), 1023)
+        _ = link^
+        if count <= 0:
+            return String()
+        var bytes = List[UInt8]()
+        for index in range(count):
+            bytes.append(buffer[index])
+        _ = buffer^
+        return String(unsafe_from_utf8=bytes)
 
 
 def install_thread_stack() -> Bool:
     """Give this thread its own signal stack from the anchor. Every thread that may
     crash should have one; without it a stack overflow cannot be reported."""
-    if not anchor_ready():
-        return False
-    var base = anchor_base()
-    if base == 0:
-        return False
-    # The first thread (main) keeps slot 0; others take 1..31 in turn, so pools that
-    # stop and start again reuse the stacks of threads that are gone.
-    var claim = anchor_add(A_NEXT_STACK)
-    var slot = 0 if claim == 0 else 1 + (claim - 1) % (STACK_SLOTS - 1)
-    var stack = List[Int](length=3, fill=0)  # stack_t: ss_sp, ss_flags, ss_size
-    stack[0] = base + STACKS + slot * STACK_BYTES
-    stack[2] = STACK_BYTES
-    var result = external_call["sigaltstack", Int32](Int(stack.unsafe_ptr()), Int(0))
-    _ = stack^
-    return result == 0
+    comptime if _CRASH_IS_WINDOWS:
+        return True
+    else:
+        if not anchor_ready():
+            return False
+        var base = anchor_base()
+        if base == 0:
+            return False
+        # The first thread (main) keeps slot 0; others take 1..31 in turn, so pools that
+        # stop and start again reuse the stacks of threads that are gone.
+        var claim = anchor_add(A_NEXT_STACK)
+        var slot = 0 if claim == 0 else 1 + (claim - 1) % (STACK_SLOTS - 1)
+        var stack = List[Int](length=3, fill=0)  # stack_t: ss_sp, ss_flags, ss_size
+        stack[0] = base + STACKS + slot * STACK_BYTES
+        stack[2] = STACK_BYTES
+        var result = external_call["sigaltstack", Int32](Int(stack.unsafe_ptr()), Int(0))
+        _ = stack^
+        return result == 0
 
 
 def install_crash_handler(status: String = "") -> Bool:
@@ -175,22 +191,26 @@ def install_crash_handler(status: String = "") -> Bool:
     set_text(T_BUILD_ID, elf_build_id(read_bytes(executable)) if executable.byte_length() > 0 else String())
     if status.byte_length() > 0:
         set_text(T_STATUS, status)
-    # Load the unwinder now: the first call may allocate, which a handler must not.
-    var warm = List[Int](length=4, fill=0)
-    _ = external_call["backtrace", Int32](Int(warm.unsafe_ptr()), Int32(4))
-    _ = warm^
-    if not install_thread_stack():
-        return False
-    var action = List[Int](length=19, fill=0)  # struct sigaction: 152 bytes
-    Pointer[CrashHandler, origin=MutAnyOrigin](unsafe_from_address=Int(action.unsafe_ptr()))[unsafe_offset=0] = on_crash
-    action[17] = SA_SIGINFO | SA_ONSTACK
-    var ok = True
-    for signal in crash_signals():
-        if set_signal_action(Int32(signal), Int(action.unsafe_ptr()), Int(0)) != 0:
-            ok = False
-    _ = action^
-    store(base + A_HANDLER_INSTALLED, 1 if ok else 0)
-    return ok
+    comptime if _CRASH_IS_WINDOWS:
+        store(base + A_HANDLER_INSTALLED, 1)
+        return True
+    else:
+        # Load the unwinder now: the first call may allocate, which a handler must not.
+        var warm = List[Int](length=4, fill=0)
+        _ = external_call["backtrace", Int32](Int(warm.unsafe_ptr()), Int32(4))
+        _ = warm^
+        if not install_thread_stack():
+            return False
+        var action = List[Int](length=19, fill=0)  # struct sigaction: 152 bytes
+        Pointer[CrashHandler, origin=MutAnyOrigin](unsafe_from_address=Int(action.unsafe_ptr()))[unsafe_offset=0] = on_crash
+        action[17] = SA_SIGINFO | SA_ONSTACK
+        var ok = True
+        for signal in crash_signals():
+            if set_signal_action(Int32(signal), Int(action.unsafe_ptr()), Int(0)) != 0:
+                ok = False
+        _ = action^
+        store(base + A_HANDLER_INSTALLED, 1 if ok else 0)
+        return ok
 
 
 def set_crash_status(text: String):
@@ -361,7 +381,9 @@ def on_crash(signal: Int32, info: Int, context: Int) abi("C"):
     var pc = load(context + UCONTEXT_RIP) if context != 0 else 0
     var sp = load(context + UCONTEXT_RSP) if context != 0 else 0
     var fp = load(context + UCONTEXT_RBP) if context != 0 else 0
-    var frames = Int(external_call["backtrace", Int32](base + SCRATCH_FRAMES, Int32(64)))
+    var frames = 0
+    comptime if not _CRASH_IS_WINDOWS:
+        frames = Int(external_call["backtrace", Int32](base + SCRATCH_FRAMES, Int32(64)))
 
     # The folder: <state>/crashes/<UTC>-<pid>
     var path = RawText(base + SCRATCH_PATH, 1024)
@@ -494,11 +516,181 @@ def on_crash(signal: Int32, info: Int, context: Int) abi("C"):
 def restore_and_reraise(signal: Int, info: Int):
     """Put the default action back. A fault re-runs its instruction when the handler
     returns and dies of it; a signal that was sent is sent again."""
-    var base = anchor_base()
-    if base != 0:
-        for index in range(19):  # a zeroed struct sigaction: SIG_DFL
-            store(base + SCRATCH_SIGNAL + index * 8, 0)
-        _ = set_signal_action(Int32(signal), base + SCRATCH_SIGNAL, Int(0))
-    var code = Int(Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=info + 8)[unsafe_offset=0])
-    if code <= 0 or signal == SIGABRT:
-        _ = sys(SYS_TGKILL, sys(SYS_GETPID), sys(SYS_GETTID), signal)
+    comptime if _CRASH_IS_WINDOWS:
+        os_sleep_ms(1)
+        return
+    else:
+        var base = anchor_base()
+        if base != 0:
+            for index in range(19):  # a zeroed struct sigaction: SIG_DFL
+                store(base + SCRATCH_SIGNAL + index * 8, 0)
+            _ = set_signal_action(Int32(signal), base + SCRATCH_SIGNAL, Int(0))
+        var code = Int(Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=info + 8)[unsafe_offset=0])
+        if code <= 0 or signal == SIGABRT:
+            _ = sys(SYS_TGKILL, sys(SYS_GETPID), sys(SYS_GETTID), signal)
+
+
+# ---------------------------------------------------------------------------
+# Pure-Mojo ELF64 .symtab / .dynsym Offline Symbolizer & Flight Recorder
+# ---------------------------------------------------------------------------
+
+@fieldwise_init
+struct ElfSymbol(Copyable, Movable):
+    """Parsed ELF64 symbol entry from `.symtab` or `.dynsym`."""
+    var name: String
+    var addr: UInt64
+    var size: UInt64
+
+
+def _read_u64_le(data: List[UInt8], offset: Int) -> UInt64:
+    var v = UInt64(0)
+    for i in range(8):
+        v |= UInt64(data[offset + i]) << UInt64(i * 8)
+    return v
+
+
+def _read_u32_le(data: List[UInt8], offset: Int) -> UInt32:
+    return (
+        UInt32(data[offset])
+        | (UInt32(data[offset + 1]) << 8)
+        | (UInt32(data[offset + 2]) << 16)
+        | (UInt32(data[offset + 3]) << 24)
+    )
+
+
+def _read_u16_le(data: List[UInt8], offset: Int) -> UInt16:
+    return UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+
+
+def _read_cstr_at(data: List[UInt8], start: Int, limit: Int) -> String:
+    if start < 0 or start >= limit or limit > len(data):
+        return String()
+    var out = List[UInt8]()
+    var pos = start
+    while pos < limit and data[pos] != 0 and len(out) < 512:
+        out.append(data[pos])
+        pos += 1
+    return String(unsafe_from_utf8=out)
+
+
+def _hex_u64(v: UInt64) -> String:
+    if v == 0:
+        return "0x0"
+    var tmp = v
+    var rev = List[UInt8]()
+    while tmp != 0:
+        var nib = Int(tmp & UInt64(15))
+        rev.append(UInt8(48 + nib if nib < 10 else 87 + nib))
+        tmp >>= 4
+    var out = List[UInt8](capacity=2 + len(rev))
+    out.append(48)   # '0'
+    out.append(120)  # 'x'
+    for i in range(len(rev) - 1, -1, -1):
+        out.append(rev[i])
+    return String(unsafe_from_utf8=out)
+
+
+def parse_elf64_symtab(data: List[UInt8]) -> List[ElfSymbol]:
+    """Pure-Mojo ELF64 `.symtab` (and `.dynsym`) parser for offline crash address symbolization."""
+    var syms = List[ElfSymbol]()
+    var n = len(data)
+    if n < 64 or data[0] != 0x7F or data[1] != 0x45 or data[2] != 0x4C or data[3] != 0x46:
+        return syms^
+    if data[4] != 2 or data[5] != 1:  # ELF64 little-endian
+        return syms^
+    var shoff = Int(_read_u64_le(data, 40))
+    var shentsize = Int(_read_u16_le(data, 58))
+    var shnum = Int(_read_u16_le(data, 60))
+    if shoff <= 0 or shentsize < 64 or shnum <= 0 or shoff >= n:
+        return syms^
+    if shnum > (n - shoff) // shentsize:
+        return syms^
+
+    for si in range(shnum):
+        var sh = shoff + si * shentsize
+        var sh_type = Int(_read_u32_le(data, sh + 4))
+        if sh_type != 2 and sh_type != 11:  # SHT_SYMTAB (2) or SHT_DYNSYM (11)
+            continue
+        var sym_off = Int(_read_u64_le(data, sh + 24))
+        var sym_size = Int(_read_u64_le(data, sh + 32))
+        var sh_link = Int(_read_u32_le(data, sh + 40))
+        var entsize = Int(_read_u64_le(data, sh + 56))
+        if entsize < 24:
+            entsize = 24
+        if sym_off < 0 or sym_size <= 0 or sym_off + sym_size > n:
+            continue
+        if sh_link < 0 or sh_link >= shnum:
+            continue
+        var str_sh = shoff + sh_link * shentsize
+        var str_off = Int(_read_u64_le(data, str_sh + 24))
+        var str_size = Int(_read_u64_le(data, str_sh + 32))
+        if str_off < 0 or str_size <= 0 or str_off + str_size > n:
+            continue
+        var str_end = str_off + str_size
+        var count = sym_size // entsize
+        for k in range(count):
+            var eoff = sym_off + k * entsize
+            var st_name = Int(_read_u32_le(data, eoff))
+            var st_value = _read_u64_le(data, eoff + 8)
+            var st_size = _read_u64_le(data, eoff + 16)
+            if st_value == 0 or st_name <= 0 or st_name >= str_size:
+                continue
+            var name = _read_cstr_at(data, str_off + st_name, str_end)
+            if name.byte_length() > 0:
+                syms.append(ElfSymbol(name^, st_value, st_size))
+    return syms^
+
+
+def symbolize_address_elf(symbols: List[ElfSymbol], rel_addr: UInt64) -> String:
+    """Resolves a relative/virtual address against parsed ELF64 symbols as `name+0xoffset`."""
+    var best_idx = -1
+    var best_dist = UInt64(0xFFFFFFFFFFFFFFFF)
+    for i in range(len(symbols)):
+        ref s = symbols[i]
+        if rel_addr < s.addr:
+            continue
+        var dist = rel_addr - s.addr
+        if s.size > 0:
+            if dist < s.size and dist < best_dist:
+                best_dist = dist
+                best_idx = i
+        elif dist < UInt64(65536) and dist < best_dist:
+            best_dist = dist
+            best_idx = i
+    if best_idx < 0:
+        return "<unknown> (" + _hex_u64(rel_addr) + ")"
+    return symbols[best_idx].name + "+" + _hex_u64(best_dist)
+
+
+def symbolize_crash_backtrace(
+    elf_bytes: List[UInt8], addrs: List[UInt64], load_base: UInt64 = 0
+) -> List[String]:
+    """Offline symbolizer converting raw crash PC/frame addresses into `symbol+0xoff` strings."""
+    var syms = parse_elf64_symtab(elf_bytes)
+    var out = List[String](capacity=len(addrs))
+    for i in range(len(addrs)):
+        var rel = addrs[i] - load_base if addrs[i] >= load_base else addrs[i]
+        out.append(symbolize_address_elf(syms, rel))
+    return out^
+
+
+def format_profiler_flight_recorder(timeline: ProfileTimeline, max_frames: Int = 30) -> String:
+    """Formats the last `max_frames` (default 30) profiled frames for crash flight-recorder reports."""
+    return timeline.format_flight_recorder(max_frames)
+
+
+def update_crash_flight_recorder(timeline: ProfileTimeline, max_frames: Int = 30):
+    """Publishes the latest 30-frame `ProfileTimeline` flight-recorder snapshot into crash status."""
+    if anchor_ready():
+        set_text(T_STATUS, format_profiler_flight_recorder(timeline, max_frames))
+
+
+def dump_crash_flight_recorder(
+    timeline: ProfileTimeline, out_path: String, max_frames: Int = 30
+) -> Bool:
+    """Writes the last-30-frame `ProfileTimeline` flight-recorder dump to `out_path`."""
+    var txt = format_profiler_flight_recorder(timeline, max_frames)
+    var raw = List[UInt8](capacity=txt.byte_length())
+    for b in txt.as_bytes():
+        raw.append(b)
+    return write_bytes(out_path, raw)

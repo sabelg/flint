@@ -10,10 +10,11 @@ zero Blender/Python/external deps):
   5. First-Person Walk-Clearance Auditor (`audit_walk_clearance`)
 """
 from std.collections import List
-from std.math import abs, atan, atan2, cos, exp, log, max, min, sin, sqrt, tan
+from std.math import abs, atan, atan2, cos, exp, floor, log, max, min, sin, sqrt, tan
 from flint.assets.json_write import json_quote
 from flint.assets.model import NativeMesh
 from flint.core.math import Vec2, Vec3
+from flint.render.nbv_planner import NbvPlanResult, plan_next_best_views
 from flint.render.qa_score import score_hdr_flip_and_chamfer
 
 
@@ -622,7 +623,7 @@ def audit_walk_clearance(
 
 
 # ---------------------------------------------------------------------------
-# 6. Automated RANSAC Vanishing-Point Extraction & 6-DoF PnP Camera Pose Solver
+# 6. Sobel + LSD Line Detector, RANSAC Vanishing-Point & RANSAC 6-DoF PnP Solver
 # ---------------------------------------------------------------------------
 
 
@@ -632,6 +633,173 @@ def _line_point_dist(l: Line2D, p: Vec2) -> Float32:
     if ln < Float32(1.0e-5):
         return (p - l.a).length()
     return abs(d.x * (l.a.y - p.y) - (l.a.x - p.x) * d.y) / ln
+
+
+def detect_lines_sobel_lsd(
+    rgba: List[UInt8],
+    width: Int,
+    height: Int,
+    grad_thresh: Float32 = Float32(28.0),
+    min_length_px: Float32 = Float32(8.0),
+    angle_tol_deg: Float32 = Float32(22.5),
+) -> List[Line2D]:
+    """Pure-Mojo Sobel gradient + LSD level-line region-growing `Line2D` detector.
+
+    Computes 3x3 Sobel gradients, extracts level-line orientations perpendicular to
+    gradients, grows 8-connected orientation-consistent support regions, and fits
+    gradient-weighted principal line segments suitable for `extract_vanishing_points_ransac`.
+    """
+    var out = List[Line2D]()
+    if width < 4 or height < 4 or len(rgba) < width * height * 4:
+        return out^
+
+    var n = width * height
+    var lum = List[Float32](length=n, fill=Float32(0.0))
+    for i in range(n):
+        var b = i * 4
+        lum[i] = (
+            Float32(0.2126) * Float32(rgba[b])
+            + Float32(0.7152) * Float32(rgba[b + 1])
+            + Float32(0.0722) * Float32(rgba[b + 2])
+        )
+
+    var gmag = List[Float32](length=n, fill=Float32(0.0))
+    var gcos = List[Float32](length=n, fill=Float32(0.0))
+    var gsin = List[Float32](length=n, fill=Float32(0.0))
+    var seeds = List[Int]()
+
+    for y in range(1, height - 1):
+        for x in range(1, width - 1):
+            var idx = y * width + x
+            var tl = lum[(y - 1) * width + (x - 1)]
+            var tc = lum[(y - 1) * width + x]
+            var tr = lum[(y - 1) * width + (x + 1)]
+            var ml = lum[y * width + (x - 1)]
+            var mr = lum[y * width + (x + 1)]
+            var bl = lum[(y + 1) * width + (x - 1)]
+            var bc = lum[(y + 1) * width + x]
+            var br = lum[(y + 1) * width + (x + 1)]
+            var gx = (tr + Float32(2.0) * mr + br) - (tl + Float32(2.0) * ml + bl)
+            var gy = (bl + Float32(2.0) * bc + br) - (tl + Float32(2.0) * tc + tr)
+            var mag = sqrt(gx * gx + gy * gy) * Float32(0.25)
+            if mag >= grad_thresh:
+                gmag[idx] = mag
+                # Level-line unit direction perpendicular to gradient: (-gy, gx)
+                var inv_m = Float32(1.0) / max(Float32(1.0e-5), sqrt(gx * gx + gy * gy))
+                gcos[idx] = -gy * inv_m
+                gsin[idx] = gx * inv_m
+                seeds.append(idx)
+
+    # Sort seeds descending by gradient magnitude (bucketed / coarse selection up to 1024 strongest)
+    var used = List[Bool](length=n, fill=False)
+    comptime DEG2RAD = Float32(0.0174532925)
+    var cos_tol = cos(max(Float32(2.0), min(Float32(60.0), angle_tol_deg)) * DEG2RAD)
+
+    for si in range(len(seeds)):
+        var sidx = seeds[si]
+        if used[sidx]:
+            continue
+        var reg = List[Int]()
+        reg.append(sidx)
+        used[sidx] = True
+        var sum_c = gcos[sidx] * gmag[sidx]
+        var sum_s = gsin[sidx] * gmag[sidx]
+        var qh = 0
+        while qh < len(reg) and len(reg) < 2048:
+            var cur = reg[qh]
+            qh += 1
+            var cx = cur % width
+            var cy = cur // width
+            var rlen = max(Float32(1.0e-5), sqrt(sum_c * sum_c + sum_s * sum_s))
+            var rc = sum_c / rlen
+            var rs = sum_s / rlen
+            for dy in range(-1, 2):
+                var ny = cy + dy
+                if ny <= 0 or ny >= height - 1:
+                    continue
+                for dx in range(-1, 2):
+                    if dx == 0 and dy == 0:
+                        continue
+                    var nx = cx + dx
+                    if nx <= 0 or nx >= width - 1:
+                        continue
+                    var nidx = ny * width + nx
+                    if used[nidx] or gmag[nidx] < grad_thresh:
+                        continue
+                    # Undirected alignment (|dot| >= cos_tol handles +/- level-line polarity)
+                    var dot_dir = gcos[nidx] * rc + gsin[nidx] * rs
+                    if abs(dot_dir) >= cos_tol:
+                        used[nidx] = True
+                        reg.append(nidx)
+                        var sgn = Float32(1.0) if dot_dir >= Float32(0.0) else Float32(-1.0)
+                        sum_c += sgn * gcos[nidx] * gmag[nidx]
+                        sum_s += sgn * gsin[nidx] * gmag[nidx]
+
+        if len(reg) < 4:
+            continue
+        # Gradient-weighted centroid & principal axis covariance fit
+        var wsum = Float64(0.0)
+        var mx = Float64(0.0); var my = Float64(0.0)
+        for ri in range(len(reg)):
+            var p = reg[ri]
+            var w = Float64(gmag[p])
+            mx += Float64(p % width) * w
+            my += Float64(p // width) * w
+            wsum += w
+        if wsum < 1.0e-6:
+            continue
+        mx /= wsum; my /= wsum
+
+        var sxx = Float64(0.0); var syy = Float64(0.0); var sxy = Float64(0.0)
+        for ri in range(len(reg)):
+            var p = reg[ri]
+            var w = Float64(gmag[p])
+            var dx = Float64(p % width) - mx
+            var dy = Float64(p // width) - my
+            sxx += w * dx * dx
+            syy += w * dy * dy
+            sxy += w * dx * dy
+        var theta = Float64(0.5) * Float64(atan2(Float32(2.0 * sxy), Float32(sxx - syy)))
+        var dir_x = Float32(cos(Float32(theta)))
+        var dir_y = Float32(sin(Float32(theta)))
+        var t_min = Float32(1.0e9)
+        var t_max = Float32(-1.0e9)
+        var perp_max = Float32(0.0)
+        for ri in range(len(reg)):
+            var p = reg[ri]
+            var dx = Float32(Float64(p % width) - mx)
+            var dy = Float32(Float64(p // width) - my)
+            var t = dx * dir_x + dy * dir_y
+            var perp = abs(-dx * dir_y + dy * dir_x)
+            if t < t_min:
+                t_min = t
+            if t > t_max:
+                t_max = t
+            if perp > perp_max:
+                perp_max = perp
+        var seg_len = t_max - t_min
+        if seg_len >= min_length_px and perp_max <= max(Float32(3.0), seg_len * Float32(0.25)):
+            var pa = Vec2(Float32(mx) + dir_x * t_min, Float32(my) + dir_y * t_min)
+            var pb = Vec2(Float32(mx) + dir_x * t_max, Float32(my) + dir_y * t_max)
+            out.append(Line2D(pa, pb))
+    return out^
+
+
+def estimate_camera_from_image_lines(
+    rgba: List[UInt8],
+    width: Int,
+    height: Int,
+    grad_thresh: Float32 = Float32(28.0),
+    min_length_px: Float32 = Float32(8.0),
+    inlier_thresh_px: Float32 = Float32(4.0),
+) -> Tuple[Bool, UnrenderCamera, List[Line2D]]:
+    """End-to-end Sobel+LSD line detection -> RANSAC vanishing points -> pinhole camera intrinsics/orientation."""
+    var lines = detect_lines_sobel_lsd(rgba, width, height, grad_thresh, min_length_px)
+    var vps = extract_vanishing_points_ransac(lines, inlier_thresh_px)
+    if not vps[0]:
+        return (False, UnrenderCamera(width=width, height=height), lines^)
+    var solved = solve_camera_from_vanishing_points(vps[1], vps[2], width, height)
+    return (solved[0], solved[1], lines^)
 
 
 def extract_vanishing_points_ransac(
@@ -698,12 +866,14 @@ struct PnpPoseResult(Copyable, ImplicitlyCopyable, Movable):
     var reproj_rmse_px: Float32
     var iterations: Int
     var converged: Bool
+    var inlier_count: Int
 
     def __init__(out self):
         self.camera = UnrenderCamera()
         self.reproj_rmse_px = Float32(1.0e9)
         self.iterations = 0
         self.converged = False
+        self.inlier_count = 0
 
 
 def _solve_linear_6x6(mut a: List[Float64], mut b: List[Float64]) -> Tuple[Bool, List[Float64]]:
@@ -769,13 +939,13 @@ def _apply_pnp_delta(base: UnrenderCamera, p: List[Float64]) -> UnrenderCamera:
     return c
 
 
-def solve_pnp_6dof(
+def _solve_pnp_6dof_lm(
     pts3d: List[Vec3],
     pts2d: List[Vec2],
     init_cam: UnrenderCamera,
     max_iters: Int = 40,
 ) -> PnpPoseResult:
-    """Refines 6-DoF camera pose `[eye.xyz, yaw, pitch, roll]` via Levenberg-Marquardt PnP."""
+    """Core Levenberg-Marquardt 6-DoF Perspective-n-Point solver."""
     var res = PnpPoseResult()
     res.camera = init_cam
     var n = min(len(pts3d), len(pts2d))
@@ -851,13 +1021,104 @@ def solve_pnp_6dof(
 
     res.camera = cur_cam
     res.reproj_rmse_px = cur_rmse
+    res.inlier_count = n
     if cur_rmse < Float32(1.0):
         res.converged = True
     return res^
 
 
+def solve_pnp_6dof_ransac(
+    pts3d: List[Vec3],
+    pts2d: List[Vec2],
+    init_cam: UnrenderCamera,
+    inlier_thresh_px: Float32 = Float32(3.5),
+    ransac_trials: Int = 24,
+    max_iters: Int = 32,
+) -> PnpPoseResult:
+    """Outlier-robust RANSAC-wrapped 6-DoF PnP pose estimator with final all-inlier LM refit."""
+    var n = min(len(pts3d), len(pts2d))
+    if n <= 4:
+        return _solve_pnp_6dof_lm(pts3d, pts2d, init_cam, max_iters)
+
+    var thresh2 = inlier_thresh_px * inlier_thresh_px
+    var best_inliers = List[Int]()
+    var best_err = Float32(1.0e9)
+    var best_cam = init_cam
+    var total_iters = 0
+
+    var rng: UInt32 = UInt32(0xA5A55A5A)
+    var trials = max(4, ransac_trials)
+    for _ in range(trials):
+        # Sample 4 distinct correspondences deterministically
+        var pick = List[Int](capacity=4)
+        var attempts = 0
+        while len(pick) < 4 and attempts < 64:
+            attempts += 1
+            rng = rng * UInt32(1664525) + UInt32(1013904223)
+            var idx = Int((rng >> UInt32(16)) % UInt32(n))
+            var dup = False
+            for k in range(len(pick)):
+                if pick[k] == idx:
+                    dup = True
+                    break
+            if not dup:
+                pick.append(idx)
+        if len(pick) < 4:
+            continue
+        var sub3 = List[Vec3](capacity=4)
+        var sub2 = List[Vec2](capacity=4)
+        for k in range(4):
+            sub3.append(pts3d[pick[k]])
+            sub2.append(pts2d[pick[k]])
+        var hyp = _solve_pnp_6dof_lm(sub3, sub2, init_cam, max(8, max_iters // 2))
+        total_iters += hyp.iterations
+        var inl = List[Int]()
+        var inl_sq = Float64(0.0)
+        for i in range(n):
+            var pr = project_world_to_pixel(hyp.camera, pts3d[i])
+            if pr[0]:
+                var dx = pr[1].x - pts2d[i].x
+                var dy = pr[1].y - pts2d[i].y
+                var d2 = dx * dx + dy * dy
+                if d2 <= thresh2:
+                    inl.append(i)
+                    inl_sq += Float64(d2)
+        var mean_e = Float32(sqrt(inl_sq / Float64(max(1, len(inl))))) if len(inl) > 0 else Float32(1.0e9)
+        if len(inl) > len(best_inliers) or (len(inl) == len(best_inliers) and mean_e < best_err):
+            best_inliers = inl^
+            best_err = mean_e
+            best_cam = hyp.camera
+
+    if len(best_inliers) >= 4:
+        var in3 = List[Vec3](capacity=len(best_inliers))
+        var in2 = List[Vec2](capacity=len(best_inliers))
+        for k in range(len(best_inliers)):
+            in3.append(pts3d[best_inliers[k]])
+            in2.append(pts2d[best_inliers[k]])
+        var refined = _solve_pnp_6dof_lm(in3, in2, best_cam, max_iters)
+        refined.inlier_count = len(best_inliers)
+        refined.iterations += total_iters
+        return refined^
+    var fallback = _solve_pnp_6dof_lm(pts3d, pts2d, init_cam, max_iters)
+    fallback.iterations += total_iters
+    return fallback^
+
+
+def solve_pnp_6dof(
+    pts3d: List[Vec3],
+    pts2d: List[Vec2],
+    init_cam: UnrenderCamera,
+    max_iters: Int = 40,
+    ransac_inlier_thresh_px: Float32 = Float32(0.0),
+) -> PnpPoseResult:
+    """Refines 6-DoF camera pose `[eye.xyz, yaw, pitch, roll]` via LM PnP (or RANSAC-wrapped PnP when `ransac_inlier_thresh_px > 0`)."""
+    if ransac_inlier_thresh_px > Float32(0.0) and min(len(pts3d), len(pts2d)) > 4:
+        return solve_pnp_6dof_ransac(pts3d, pts2d, init_cam, ransac_inlier_thresh_px, 24, max_iters)
+    return _solve_pnp_6dof_lm(pts3d, pts2d, init_cam, max_iters)
+
+
 # ---------------------------------------------------------------------------
-# 7. Closed-Loop SPSA / Gauss-Newton Inverse-Rendering Optimizer
+# 7. Pure-Mojo Rasterized NativeMesh Cook-Torrance PBR/IBL Forward Pass & SPSA
 # ---------------------------------------------------------------------------
 
 
@@ -894,41 +1155,306 @@ struct ClosedLoopSceneParams(Copyable, ImplicitlyCopyable, Movable):
         self.roughness = roughness
 
 
-def render_parametric_sphere_hdr(
-    params: ClosedLoopSceneParams, width: Int, height: Int
+def _build_default_pbr_sphere_mesh(segs: Int = 16, rings: Int = 10) -> NativeMesh:
+    """Builds a smooth unit-radius `NativeMesh` UV-sphere for the canonical Cook-Torrance PBR forward pass."""
+    var m = NativeMesh()
+    m.name = "unrender_unit_sphere"
+    comptime PI = Float32(3.14159265358979323846)
+    for r in range(rings + 1):
+        var phi = PI * Float32(r) / Float32(rings)
+        var sp = sin(phi); var cp = cos(phi)
+        for s in range(segs + 1):
+            var theta = Float32(2.0) * PI * Float32(s) / Float32(segs)
+            var x = sp * cos(theta)
+            var y = cp
+            var z = sp * sin(theta)
+            m.positions.append(x); m.positions.append(y); m.positions.append(z)
+            m.normals.append(x); m.normals.append(y); m.normals.append(z)
+    var stride = segs + 1
+    for r in range(rings):
+        for s in range(segs):
+            var i0 = r * stride + s
+            var i1 = i0 + 1
+            var i2 = (r + 1) * stride + s
+            var i3 = i2 + 1
+            m.indices.append(i0); m.indices.append(i1); m.indices.append(i2)
+            m.indices.append(i1); m.indices.append(i3); m.indices.append(i2)
+    return m^
+
+
+@always_inline
+def _shade_cook_torrance_ibl(
+    nrm: Vec3,
+    vdir: Vec3,
+    ldir: Vec3,
+    albedo: Vec3,
+    roughness: Float32,
+    metallic: Float32,
+    light_intensity: Float32,
+) -> Vec3:
+    """Physically-based Cook-Torrance GGX specular + Lambertian diffuse + hemisphere sky/ground IBL."""
+    comptime PI = Float32(3.14159265358979323846)
+    var n = nrm.normalized()
+    var v = vdir.normalized()
+    var l = ldir.normalized()
+    var h = (l + v).normalized()
+    var rough = max(Float32(0.06), min(Float32(0.98), roughness))
+    var metal = max(Float32(0.0), min(Float32(1.0), metallic))
+    var ndl = max(Float32(0.0), n.dot(l))
+    var ndv = max(Float32(1.0e-4), n.dot(v))
+    var ndh = max(Float32(0.0), n.dot(h))
+    var vdh = max(Float32(0.0), v.dot(h))
+
+    # GGX normal distribution (Trowbridge-Reitz)
+    var a = rough * rough
+    var a2 = a * a
+    var denom_d = ndh * ndh * (a2 - Float32(1.0)) + Float32(1.0)
+    var d_ggx = a2 / max(Float32(1.0e-5), PI * denom_d * denom_d)
+
+    # Smith Schlick-GGX geometry visibility
+    var k = (rough + Float32(1.0)) * (rough + Float32(1.0)) * Float32(0.125)
+    var gv = ndv / (ndv * (Float32(1.0) - k) + k)
+    var gl = ndl / (ndl * (Float32(1.0) - k) + k)
+    var g_smith = gv * gl
+
+    # Schlick Fresnel reflectance
+    var f0 = Vec3(
+        Float32(0.04) * (Float32(1.0) - metal) + albedo.x * metal,
+        Float32(0.04) * (Float32(1.0) - metal) + albedo.y * metal,
+        Float32(0.04) * (Float32(1.0) - metal) + albedo.z * metal,
+    )
+    var omt = Float32(1.0) - vdh
+    var omt5 = omt * omt * omt * omt * omt
+    var fres = Vec3(
+        f0.x + (Float32(1.0) - f0.x) * omt5,
+        f0.y + (Float32(1.0) - f0.y) * omt5,
+        f0.z + (Float32(1.0) - f0.z) * omt5,
+    )
+
+    var spec_scale = (d_ggx * g_smith) / max(Float32(1.0e-4), Float32(4.0) * ndv * ndl)
+    var spec = Vec3(fres.x * spec_scale, fres.y * spec_scale, fres.z * spec_scale)
+    var kd = Vec3(
+        (Float32(1.0) - fres.x) * (Float32(1.0) - metal),
+        (Float32(1.0) - fres.y) * (Float32(1.0) - metal),
+        (Float32(1.0) - fres.z) * (Float32(1.0) - metal),
+    )
+    var diff = Vec3(kd.x * albedo.x / PI, kd.y * albedo.y / PI, kd.z * albedo.z / PI)
+    var direct = Vec3(
+        (diff.x + spec.x) * ndl * light_intensity,
+        (diff.y + spec.y) * ndl * light_intensity,
+        (diff.z + spec.z) * ndl * light_intensity,
+    )
+
+    # Analytic hemisphere IBL (diffuse sky/ground irradiance + prefiltered reflection)
+    var sky = Vec3(Float32(0.32), Float32(0.38), Float32(0.46))
+    var gnd = Vec3(Float32(0.12), Float32(0.11), Float32(0.10))
+    var ht = max(Float32(0.0), min(Float32(1.0), n.y * Float32(0.5) + Float32(0.5)))
+    var env_d = gnd * (Float32(1.0) - ht) + sky * ht
+    var rvec = (n * (Float32(2.0) * n.dot(v)) - v).normalized()
+    var rt = max(Float32(0.0), min(Float32(1.0), rvec.y * Float32(0.5) + Float32(0.5)))
+    var env_s = (gnd * (Float32(1.0) - rt) + sky * rt) * (Float32(1.0) - rough * Float32(0.65))
+    var ibl = Vec3(
+        env_d.x * kd.x * albedo.x + env_s.x * fres.x,
+        env_d.y * kd.y * albedo.y + env_s.y * fres.y,
+        env_d.z * kd.z * albedo.z + env_s.z * fres.z,
+    )
+    return Vec3(
+        max(Float32(0.0), direct.x + ibl.x),
+        max(Float32(0.0), direct.y + ibl.y),
+        max(Float32(0.0), direct.z + ibl.z),
+    )
+
+
+def render_mesh_pbr_hdr(
+    mesh: NativeMesh,
+    params: ClosedLoopSceneParams,
+    width: Int,
+    height: Int,
+    metallic: Float32 = Float32(0.0),
 ) -> Tuple[List[Float32], List[UInt8]]:
-    """Fast analytical linear HDR PBR sphere renderer returning `(hdr_rgb, silhouette_mask)`."""
+    """Pure-Mojo Z-buffered rasterized `NativeMesh` Cook-Torrance GGX PBR + hemisphere IBL renderer.
+
+    Normalizes `mesh` to its bounding sphere, places it at `(params.center_x, params.center_y)` with
+    screen radius `params.radius_px`, and returns `(linear_hdr_rgb, silhouette_mask)`.
+    """
     var n = width * height
     var hdr = List[Float32](length=n * 3, fill=Float32(0.05))
     var mask = List[UInt8](length=n, fill=UInt8(0))
-    var r_safe = max(Float32(1.5), params.radius_px)
-    var r2 = r_safe * r_safe
+    var zbuf = List[Float32](length=n, fill=Float32(-1.0e9))
+    var vc = mesh.vertex_count()
+    var nt = len(mesh.indices) // 3
+    if vc < 3 or nt == 0 or width <= 0 or height <= 0:
+        return (hdr^, mask^)
+
+    # Compute mesh bounding sphere for normalized screen-space placement
+    var lo = Vec3(mesh.positions[0], mesh.positions[1], mesh.positions[2])
+    var hi = lo
+    for v in range(1, vc):
+        var p = Vec3(mesh.positions[v * 3], mesh.positions[v * 3 + 1], mesh.positions[v * 3 + 2])
+        lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+        hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+    var mcen = (lo + hi) * Float32(0.5)
+    var mrad = max(Float32(1.0e-5), max(hi.x - lo.x, max(hi.y - lo.y, hi.z - lo.z)) * Float32(0.5))
+    var scale = max(Float32(1.5), params.radius_px) / mrad
+
+    var has_nrm = len(mesh.normals) >= vc * 3
+    var sx = List[Float32](capacity=vc)
+    var sy = List[Float32](capacity=vc)
+    var sz = List[Float32](capacity=vc)
+    var vn = List[Vec3](capacity=vc)
+    for v in range(vc):
+        var px = mesh.positions[v * 3] - mcen.x
+        var py = mesh.positions[v * 3 + 1] - mcen.y
+        var pz = mesh.positions[v * 3 + 2] - mcen.z
+        sx.append(params.center_x + px * scale)
+        sy.append(params.center_y - py * scale)
+        sz.append(pz * scale)
+        if has_nrm:
+            vn.append(Vec3(mesh.normals[v * 3], mesh.normals[v * 3 + 1], mesh.normals[v * 3 + 2]).normalized())
+        else:
+            vn.append(Vec3(px, py, pz).normalized())
+
     var ldir = Vec3(Float32(0.45), Float32(0.65), Float32(0.61)).normalized()
     var vdir = Vec3(Float32(0.0), Float32(0.0), Float32(1.0))
-    var hdir = (ldir + vdir).normalized()
-    var rough = max(Float32(0.08), min(Float32(0.95), params.roughness))
-    var shininess = Float32(2.0) / (rough * rough) - Float32(2.0)
+    var albedo = Vec3(params.albedo_r, params.albedo_g, params.albedo_b)
     var li = max(Float32(0.05), params.light_intensity)
 
-    for y in range(height):
-        for x in range(width):
-            var dx = Float32(x) + Float32(0.5) - params.center_x
-            var dy = Float32(y) + Float32(0.5) - params.center_y
-            var d2 = dx * dx + dy * dy
-            if d2 <= r2:
-                var idx = y * width + x
-                mask[idx] = UInt8(255)
-                var nz = sqrt(max(Float32(0.0), r2 - d2)) / r_safe
-                var nrm = Vec3(dx / r_safe, -dy / r_safe, nz).normalized()
-                var ndl = max(Float32(0.0), nrm.dot(ldir))
-                var ndh = max(Float32(0.0), nrm.dot(hdir))
-                var spec = (ndh ** shininess) * Float32(0.4) * (Float32(1.0) - rough) * li
-                var amb = Float32(0.12)
-                var b = idx * 3
-                hdr[b] = max(Float32(0.0), params.albedo_r * (amb + ndl * li) + spec)
-                hdr[b + 1] = max(Float32(0.0), params.albedo_g * (amb + ndl * li) + spec)
-                hdr[b + 2] = max(Float32(0.0), params.albedo_b * (amb + ndl * li) + spec)
+    for t in range(nt):
+        var i0 = mesh.indices[t * 3]
+        var i1 = mesh.indices[t * 3 + 1]
+        var i2 = mesh.indices[t * 3 + 2]
+        if i0 < 0 or i0 >= vc or i1 < 0 or i1 >= vc or i2 < 0 or i2 >= vc:
+            continue
+        var x0 = sx[i0]; var y0 = sy[i0]; var z0 = sz[i0]
+        var x1 = sx[i1]; var y1 = sy[i1]; var z1 = sz[i1]
+        var x2 = sx[i2]; var y2 = sy[i2]; var z2 = sz[i2]
+        var area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        if abs(area) < Float32(1.0e-5):
+            continue
+        var inv_a = Float32(1.0) / area
+        var min_x = max(0, Int(floor(min(x0, min(x1, x2)))))
+        var max_x = min(width - 1, Int(floor(max(x0, max(x1, x2)))) + 1)
+        var min_y = max(0, Int(floor(min(y0, min(y1, y2)))))
+        var max_y = min(height - 1, Int(floor(max(y0, max(y1, y2)))) + 1)
+        var n0 = vn[i0]; var n1 = vn[i1]; var n2 = vn[i2]
+        for py_i in range(min_y, max_y + 1):
+            var py = Float32(py_i) + Float32(0.5)
+            for px_i in range(min_x, max_x + 1):
+                var px = Float32(px_i) + Float32(0.5)
+                var w0 = ((x1 - px) * (y2 - py) - (y1 - py) * (x2 - px)) * inv_a
+                var w1 = ((x2 - px) * (y0 - py) - (y2 - py) * (x0 - px)) * inv_a
+                var w2 = Float32(1.0) - w0 - w1
+                if w0 < Float32(-1.0e-4) or w1 < Float32(-1.0e-4) or w2 < Float32(-1.0e-4):
+                    continue
+                var pz = w0 * z0 + w1 * z1 + w2 * z2
+                var idx = py_i * width + px_i
+                if pz > zbuf[idx]:
+                    zbuf[idx] = pz
+                    mask[idx] = UInt8(255)
+                    var nrm = (n0 * w0 + n1 * w1 + n2 * w2).normalized()
+                    if nrm.z < Float32(0.0):
+                        nrm = Vec3(-nrm.x, -nrm.y, -nrm.z)
+                    var rgb = _shade_cook_torrance_ibl(nrm, vdir, ldir, albedo, params.roughness, metallic, li)
+                    var b = idx * 3
+                    hdr[b] = rgb.x; hdr[b + 1] = rgb.y; hdr[b + 2] = rgb.z
     return (hdr^, mask^)
+
+
+def render_mesh_pbr_camera_hdr(
+    mesh: NativeMesh,
+    cam: UnrenderCamera,
+    albedo: Vec3 = Vec3(0.6, 0.55, 0.5),
+    roughness: Float32 = Float32(0.35),
+    metallic: Float32 = Float32(0.0),
+    light_intensity: Float32 = Float32(2.2),
+) -> Tuple[List[Float32], List[UInt8], List[Int]]:
+    """Perspective `UnrenderCamera` Z-buffered Cook-Torrance PBR/IBL rasterizer returning `(hdr_rgb, mask, tri_ids)`."""
+    var w = cam.width
+    var h = cam.height
+    var n = w * h
+    var hdr = List[Float32](length=n * 3, fill=Float32(0.05))
+    var mask = List[UInt8](length=n, fill=UInt8(0))
+    var tri_ids = List[Int](length=n, fill=-1)
+    var zbuf = List[Float32](length=n, fill=Float32(1.0e9))
+    var vc = mesh.vertex_count()
+    var nt = len(mesh.indices) // 3
+    if vc < 3 or nt == 0 or w <= 0 or h <= 0:
+        return (hdr^, mask^, tri_ids^)
+
+    var has_nrm = len(mesh.normals) >= vc * 3
+    var proj_ok = List[Bool](capacity=vc)
+    var proj_x = List[Float32](capacity=vc)
+    var proj_y = List[Float32](capacity=vc)
+    var proj_z = List[Float32](capacity=vc)
+    for v in range(vc):
+        var wp = Vec3(mesh.positions[v * 3], mesh.positions[v * 3 + 1], mesh.positions[v * 3 + 2])
+        var pr = project_world_to_pixel(cam, wp)
+        proj_ok.append(pr[0])
+        proj_x.append(pr[1].x)
+        proj_y.append(pr[1].y)
+        proj_z.append(pr[2])
+
+    var ldir = Vec3(Float32(0.45), Float32(0.65), Float32(0.61)).normalized()
+    for t in range(nt):
+        var i0 = mesh.indices[t * 3]
+        var i1 = mesh.indices[t * 3 + 1]
+        var i2 = mesh.indices[t * 3 + 2]
+        if i0 < 0 or i0 >= vc or i1 < 0 or i1 >= vc or i2 < 0 or i2 >= vc:
+            continue
+        if not (proj_ok[i0] and proj_ok[i1] and proj_ok[i2]):
+            continue
+        var x0 = proj_x[i0]; var y0 = proj_y[i0]; var z0 = proj_z[i0]
+        var x1 = proj_x[i1]; var y1 = proj_y[i1]; var z1 = proj_z[i1]
+        var x2 = proj_x[i2]; var y2 = proj_y[i2]; var z2 = proj_z[i2]
+        var area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        if abs(area) < Float32(1.0e-5):
+            continue
+        var inv_a = Float32(1.0) / area
+        var min_x = max(0, Int(floor(min(x0, min(x1, x2)))))
+        var max_x = min(w - 1, Int(floor(max(x0, max(x1, x2)))) + 1)
+        var min_y = max(0, Int(floor(min(y0, min(y1, y2)))))
+        var max_y = min(h - 1, Int(floor(max(y0, max(y1, y2)))) + 1)
+
+        var p0 = Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2])
+        var p1 = Vec3(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2])
+        var p2 = Vec3(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2])
+        var f_nrm = (p1 - p0).cross(p2 - p0).normalized()
+        var n0 = Vec3(mesh.normals[i0 * 3], mesh.normals[i0 * 3 + 1], mesh.normals[i0 * 3 + 2]).normalized() if has_nrm else f_nrm
+        var n1 = Vec3(mesh.normals[i1 * 3], mesh.normals[i1 * 3 + 1], mesh.normals[i1 * 3 + 2]).normalized() if has_nrm else f_nrm
+        var n2 = Vec3(mesh.normals[i2 * 3], mesh.normals[i2 * 3 + 1], mesh.normals[i2 * 3 + 2]).normalized() if has_nrm else f_nrm
+
+        for py_i in range(min_y, max_y + 1):
+            var py = Float32(py_i) + Float32(0.5)
+            for px_i in range(min_x, max_x + 1):
+                var px = Float32(px_i) + Float32(0.5)
+                var w0 = ((x1 - px) * (y2 - py) - (y1 - py) * (x2 - px)) * inv_a
+                var w1 = ((x2 - px) * (y0 - py) - (y2 - py) * (x0 - px)) * inv_a
+                var w2 = Float32(1.0) - w0 - w1
+                if w0 < Float32(-1.0e-4) or w1 < Float32(-1.0e-4) or w2 < Float32(-1.0e-4):
+                    continue
+                var pz = w0 * z0 + w1 * z1 + w2 * z2
+                var idx = py_i * w + px_i
+                if pz > Float32(1.0e-4) and pz < zbuf[idx]:
+                    zbuf[idx] = pz
+                    mask[idx] = UInt8(255)
+                    tri_ids[idx] = t
+                    var wp = p0 * w0 + p1 * w1 + p2 * w2
+                    var vdir = (cam.eye - wp).normalized()
+                    var nrm = (n0 * w0 + n1 * w1 + n2 * w2).normalized()
+                    if nrm.dot(vdir) < Float32(0.0):
+                        nrm = Vec3(-nrm.x, -nrm.y, -nrm.z)
+                    var rgb = _shade_cook_torrance_ibl(nrm, vdir, ldir, albedo, roughness, metallic, light_intensity)
+                    var b = idx * 3
+                    hdr[b] = rgb.x; hdr[b + 1] = rgb.y; hdr[b + 2] = rgb.z
+    return (hdr^, mask^, tri_ids^)
+
+
+def render_parametric_sphere_hdr(
+    params: ClosedLoopSceneParams, width: Int, height: Int
+) -> Tuple[List[Float32], List[UInt8]]:
+    """Canonical Cook-Torrance PBR/IBL `NativeMesh` forward pass for default unit sphere."""
+    var sphere = _build_default_pbr_sphere_mesh(16, 10)
+    return render_mesh_pbr_hdr(sphere, params, width, height)
 
 
 struct ClosedLoopFitResult(Copyable, ImplicitlyCopyable, Movable):
@@ -978,11 +1504,13 @@ def optimize_unrender_closed_loop(
     height: Int,
     init_params: ClosedLoopSceneParams,
     iters: Int = 24,
+    mesh: NativeMesh = NativeMesh(),
 ) -> ClosedLoopFitResult:
-    """Closed-loop SPSA + coordinate refinement minimizing linear HDR-FLIP + 2D Chamfer error."""
+    """Closed-loop SPSA + coordinate refinement using the Pure-Mojo rasterized `NativeMesh` Cook-Torrance PBR/IBL forward pass."""
+    var active_mesh = mesh.copy() if len(mesh.indices) >= 3 else _build_default_pbr_sphere_mesh(16, 10)
     var res = ClosedLoopFitResult()
     var v = _params_to_vec(init_params)
-    var init_render = render_parametric_sphere_hdr(init_params, width, height)
+    var init_render = render_mesh_pbr_hdr(active_mesh, init_params, width, height)
     var init_sc = score_hdr_flip_and_chamfer(init_render[0], ref_hdr_rgb, init_render[1], ref_mask, width, height)
     res.initial_loss = init_sc.total_loss
     res.initial_hdr_flip = init_sc.hdr_flip
@@ -1012,8 +1540,8 @@ def optimize_unrender_closed_loop(
             delta[d] = sgn * ck
             vp[d] += delta[d]
             vm[d] -= delta[d]
-        var rp = render_parametric_sphere_hdr(_vec_to_params(vp, width, height), width, height)
-        var rm = render_parametric_sphere_hdr(_vec_to_params(vm, width, height), width, height)
+        var rp = render_mesh_pbr_hdr(active_mesh, _vec_to_params(vp, width, height), width, height)
+        var rm = render_mesh_pbr_hdr(active_mesh, _vec_to_params(vm, width, height), width, height)
         var sp = score_hdr_flip_and_chamfer(rp[0], ref_hdr_rgb, rp[1], ref_mask, width, height)
         var sm = score_hdr_flip_and_chamfer(rm[0], ref_hdr_rgb, rm[1], ref_mask, width, height)
 
@@ -1038,7 +1566,7 @@ def optimize_unrender_closed_loop(
                 var upd = max(-step_scale[d] * decay, min(step_scale[d] * decay, -lr * g_est))
                 cand[d] += upd
         var cand_p = _vec_to_params(cand, width, height)
-        var rc = render_parametric_sphere_hdr(cand_p, width, height)
+        var rc = render_mesh_pbr_hdr(active_mesh, cand_p, width, height)
         var sc = score_hdr_flip_and_chamfer(rc[0], ref_hdr_rgb, rc[1], ref_mask, width, height)
         if sc.total_loss < best_loss:
             best_loss = sc.total_loss
@@ -1051,3 +1579,70 @@ def optimize_unrender_closed_loop(
     res.final_hdr_flip = best_flip
     res.final_chamfer_px = best_chamfer
     return res^
+
+
+# ---------------------------------------------------------------------------
+# 8. Residual Back-Projection onto Triangle `face_weights` -> Next-Best-View
+# ---------------------------------------------------------------------------
+
+
+def backproject_residuals_to_face_weights(
+    mesh: NativeMesh,
+    cam: UnrenderCamera,
+    residual_report: ResidualReport,
+    grid_x: Int = 4,
+    grid_y: Int = 4,
+    base_weight: Float32 = Float32(0.25),
+    residual_gain: Float32 = Float32(8.0),
+) -> List[Float32]:
+    """Back-projects `rank_image_residuals` patch RMSEs onto visible `NativeMesh` triangle `face_weights`."""
+    var nt = len(mesh.indices) // 3
+    var weights = List[Float32](length=nt, fill=base_weight)
+    if nt == 0 or cam.width <= 0 or cam.height <= 0:
+        return weights^
+
+    var gx = max(1, grid_x)
+    var gy = max(1, grid_y)
+    var patch_rmse = List[Float32](length=gx * gy, fill=Float32(0.0))
+    for pi in range(len(residual_report.ranked_patches)):
+        ref pr = residual_report.ranked_patches[pi]
+        if pr.row >= 0 and pr.row < gy and pr.col >= 0 and pr.col < gx:
+            patch_rmse[pr.row * gx + pr.col] = pr.rmse
+
+    var rast = render_mesh_pbr_camera_hdr(mesh, cam)
+    ref tri_ids = rast[2]
+    var err_sum = List[Float64](length=nt, fill=0.0)
+    var pix_cnt = List[Int](length=nt, fill=0)
+
+    for y in range(cam.height):
+        var row = min(gy - 1, (y * gy) // cam.height)
+        for x in range(cam.width):
+            var tid = tri_ids[y * cam.width + x]
+            if tid >= 0 and tid < nt:
+                var col = min(gx - 1, (x * gx) // cam.width)
+                err_sum[tid] += Float64(patch_rmse[row * gx + col])
+                pix_cnt[tid] += 1
+
+    for t in range(nt):
+        if pix_cnt[t] > 0:
+            var mean_rmse = Float32(err_sum[t] / Float64(pix_cnt[t]))
+            weights[t] = base_weight + residual_gain * mean_rmse
+    return weights^
+
+
+def plan_residual_guided_next_best_views(
+    mesh: NativeMesh,
+    cam: UnrenderCamera,
+    actual_rgba: List[UInt8],
+    ref_rgba: List[UInt8],
+    width: Int,
+    height: Int,
+    budget: Int = 4,
+    grid_x: Int = 4,
+    grid_y: Int = 4,
+) -> Tuple[NbvPlanResult, List[Float32], ResidualReport]:
+    """Full residual-guided capture loop: `rank_image_residuals` -> triangle `face_weights` -> `plan_next_best_views`."""
+    var rep = rank_image_residuals(actual_rgba, ref_rgba, width, height, grid_x, grid_y)
+    var fweights = backproject_residuals_to_face_weights(mesh, cam, rep, grid_x, grid_y)
+    var plan = plan_next_best_views(mesh, budget=budget, face_weights=fweights)
+    return (plan^, fweights^, rep^)

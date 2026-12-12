@@ -2247,6 +2247,152 @@ def _pack_f16_le(v: Float32) -> Tuple[UInt8, UInt8]:
     return (UInt8(bits & UInt16(0xFF)), UInt8((bits >> UInt16(8)) & UInt16(0xFF)))
 
 
+def _pack_single_cluster_into_buffer(
+    mesh: NativeMesh,
+    cur_verts: List[Int],
+    cur_tri_indices: List[Int],
+    vert_in_cur: List[Int],
+    has_n: Bool,
+    has_uv: Bool,
+    mut out: PackedMeshletBuffer,
+):
+    """Packs one cluster's global vertices & triangle indices into canonical `12 B/vert + 3 B/tri` layout."""
+    var ml = PackedMeshlet()
+    ml.vertex_offset = len(out.local_vertex_remap)
+    ml.vertex_count = len(cur_verts)
+    ml.micro_index_offset = len(out.micro_indices)
+    ml.tri_count = len(cur_tri_indices) // 3
+
+    var bmin = Vec3(1.0e9, 1.0e9, 1.0e9)
+    var bmax = Vec3(-1.0e9, -1.0e9, -1.0e9)
+    for li in range(len(cur_verts)):
+        var gv = cur_verts[li]
+        var p = Vec3(mesh.positions[gv * 3], mesh.positions[gv * 3 + 1], mesh.positions[gv * 3 + 2])
+        bmin = Vec3(min(bmin.x, p.x), min(bmin.y, p.y), min(bmin.z, p.z))
+        bmax = Vec3(max(bmax.x, p.x), max(bmax.y, p.y), max(bmax.z, p.z))
+        out.local_vertex_remap.append(UInt32(gv))
+    ml.aabb_min = bmin
+    ml.aabb_max = bmax
+    ml.center = (bmin + bmax) * Float32(0.5)
+    var r2 = Float32(0.0)
+    for li in range(len(cur_verts)):
+        var gv = cur_verts[li]
+        var p = Vec3(mesh.positions[gv * 3], mesh.positions[gv * 3 + 1], mesh.positions[gv * 3 + 2])
+        r2 = max(r2, (p - ml.center).length_squared())
+    ml.radius = max(Float32(1.0e-5), sqrt(r2))
+
+    var ext = bmax - bmin
+    var inv_x = Float32(65535.0) / max(Float32(1.0e-6), ext.x)
+    var inv_y = Float32(65535.0) / max(Float32(1.0e-6), ext.y)
+    var inv_z = Float32(65535.0) / max(Float32(1.0e-6), ext.z)
+
+    for li in range(len(cur_verts)):
+        var gv = cur_verts[li]
+        var p = Vec3(mesh.positions[gv * 3], mesh.positions[gv * 3 + 1], mesh.positions[gv * 3 + 2])
+        var qx = UInt16(max(0, min(65535, Int((p.x - bmin.x) * inv_x + Float32(0.5)))))
+        var qy = UInt16(max(0, min(65535, Int((p.y - bmin.y) * inv_y + Float32(0.5)))))
+        var qz = UInt16(max(0, min(65535, Int((p.z - bmin.z) * inv_z + Float32(0.5)))))
+        out.quantized_vertices.append(UInt8(qx & UInt16(0xFF)))
+        out.quantized_vertices.append(UInt8((qx >> UInt16(8)) & UInt16(0xFF)))
+        out.quantized_vertices.append(UInt8(qy & UInt16(0xFF)))
+        out.quantized_vertices.append(UInt8((qy >> UInt16(8)) & UInt16(0xFF)))
+        out.quantized_vertices.append(UInt8(qz & UInt16(0xFF)))
+        out.quantized_vertices.append(UInt8((qz >> UInt16(8)) & UInt16(0xFF)))
+        var nrm = Vec3(mesh.normals[gv * 3], mesh.normals[gv * 3 + 1], mesh.normals[gv * 3 + 2]) if has_n else Vec3(0.0, 1.0, 0.0)
+        var oct = _pack_oct_snorm8(nrm)
+        out.quantized_vertices.append(oct[0])
+        out.quantized_vertices.append(oct[1])
+        var u = mesh.texcoords[gv * 2] if has_uv else Float32(0.0)
+        var v = mesh.texcoords[gv * 2 + 1] if has_uv else Float32(0.0)
+        var hu = _pack_f16_le(u)
+        var hv = _pack_f16_le(v)
+        out.quantized_vertices.append(hu[0]); out.quantized_vertices.append(hu[1])
+        out.quantized_vertices.append(hv[0]); out.quantized_vertices.append(hv[1])
+
+    var nt = len(cur_tri_indices) // 3
+    var tri_normals = List[Vec3](capacity=nt)
+    var n_sum = Vec3(0.0, 0.0, 0.0)
+    for ti in range(nt):
+        var i0 = cur_tri_indices[ti * 3]
+        var i1 = cur_tri_indices[ti * 3 + 1]
+        var i2 = cur_tri_indices[ti * 3 + 2]
+        out.micro_indices.append(UInt8(vert_in_cur[i0]))
+        out.micro_indices.append(UInt8(vert_in_cur[i1]))
+        out.micro_indices.append(UInt8(vert_in_cur[i2]))
+        var p0 = Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2])
+        var p1 = Vec3(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2])
+        var p2 = Vec3(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2])
+        var cr = (p1 - p0).cross(p2 - p0)
+        var tn = cr.normalized() if cr.length_squared() > Float32(1.0e-12) else Vec3(0.0, 1.0, 0.0)
+        tri_normals.append(tn)
+        n_sum = n_sum + tn
+    if n_sum.length_squared() > Float32(1.0e-6):
+        var axis = n_sum.normalized()
+        var mindp = Float32(1.0)
+        for ti in range(nt):
+            mindp = min(mindp, axis.dot(tri_normals[ti]))
+        ml.cone_axis = axis
+        ml.cone_sin = sqrt(max(Float32(0.0), Float32(1.0) - mindp * mindp)) if mindp > Float32(0.0) else Float32(2.0)
+    out.meshlets.append(ml^)
+
+
+def pack_clusterized_meshlets(
+    mesh: NativeMesh,
+    clusters: List[List[Int]],
+    max_verts: Int = PACKED_MESHLET_MAX_VERTS,
+    max_tris: Int = PACKED_MESHLET_MAX_TRIS,
+) -> PackedMeshletBuffer:
+    """Packs canonical `sota_geometry_cluster_dag.clusterize_triangles` clusters into `PackedMeshletBuffer`
+    (`12 B/vert` quantized attributes + `3 B/tri` uint8 micro-indices), respecting `max_verts`/`max_tris`."""
+    var out = PackedMeshletBuffer()
+    var vc = mesh.vertex_count()
+    if vc == 0 or len(clusters) == 0:
+        return out^
+    var mv = max(3, min(255, max_verts))
+    var mt = max(1, max_tris)
+    var has_n = len(mesh.normals) >= vc * 3
+    var has_uv = len(mesh.texcoords) >= vc * 2
+    var vert_in_cur = List[Int](length=vc, fill=-1)
+    var cur_verts = List[Int](capacity=mv)
+    var cur_tris = List[Int](capacity=mt * 3)
+
+    for ci in range(len(clusters)):
+        ref ctris = clusters[ci]
+        var cnt = len(ctris) // 3
+        for ti in range(cnt):
+            var i0 = ctris[ti * 3]
+            var i1 = ctris[ti * 3 + 1]
+            var i2 = ctris[ti * 3 + 2]
+            if i0 < 0 or i0 >= vc or i1 < 0 or i1 >= vc or i2 < 0 or i2 >= vc:
+                continue
+            var extra = 0
+            if vert_in_cur[i0] < 0:
+                extra += 1
+            if i1 != i0 and vert_in_cur[i1] < 0:
+                extra += 1
+            if i2 != i0 and i2 != i1 and vert_in_cur[i2] < 0:
+                extra += 1
+            if len(cur_tris) // 3 >= mt or len(cur_verts) + extra > mv:
+                if len(cur_tris) > 0:
+                    _pack_single_cluster_into_buffer(mesh, cur_verts, cur_tris, vert_in_cur, has_n, has_uv, out)
+                    for li in range(len(cur_verts)):
+                        vert_in_cur[cur_verts[li]] = -1
+                    cur_verts.clear()
+                    cur_tris.clear()
+            for gv in [i0, i1, i2]:
+                if vert_in_cur[gv] < 0:
+                    vert_in_cur[gv] = len(cur_verts)
+                    cur_verts.append(gv)
+            cur_tris.append(i0); cur_tris.append(i1); cur_tris.append(i2)
+        if len(cur_tris) > 0:
+            _pack_single_cluster_into_buffer(mesh, cur_verts, cur_tris, vert_in_cur, has_n, has_uv, out)
+            for li in range(len(cur_verts)):
+                vert_in_cur[cur_verts[li]] = -1
+            cur_verts.clear()
+            cur_tris.clear()
+    return out^
+
+
 def build_packed_meshlets(
     mesh: NativeMesh,
     max_verts: Int = PACKED_MESHLET_MAX_VERTS,
@@ -2285,12 +2431,11 @@ def build_packed_meshlets(
             break
 
         var cur_verts = List[Int](capacity=mv)
-        var cur_tris = List[Int](capacity=mt)
+        var cur_tris = List[Int](capacity=mt * 3)
         var frontier = List[Int]()
         frontier.append(seed_cursor)
 
-        while len(cur_tris) < mt:
-            # Pick candidate triangle from frontier maximizing shared vertices in `cur_verts`
+        while len(cur_tris) // 3 < mt:
             var best_f = -1
             var best_score = -1000
             for fi in range(len(frontier)):
@@ -2314,9 +2459,11 @@ def build_packed_meshlets(
             if best_f < 0:
                 break
             emitted[best_f] = True
-            cur_tris.append(best_f)
-            for k in range(3):
-                var gv = mesh.indices[best_f * 3 + k]
+            var i0 = mesh.indices[best_f * 3]
+            var i1 = mesh.indices[best_f * 3 + 1]
+            var i2 = mesh.indices[best_f * 3 + 2]
+            cur_tris.append(i0); cur_tris.append(i1); cur_tris.append(i2)
+            for gv in [i0, i1, i2]:
                 if vert_in_cur[gv] < 0:
                     var lv = len(cur_verts)
                     vert_in_cur[gv] = lv
@@ -2326,72 +2473,8 @@ def build_packed_meshlets(
                         if not emitted[nf]:
                             frontier.append(nf)
 
-        # Emit packed meshlet metadata + uint8 micro-indices + quantized 12 B/vert payload
-        var ml = PackedMeshlet()
-        ml.vertex_offset = len(out.local_vertex_remap)
-        ml.vertex_count = len(cur_verts)
-        ml.micro_index_offset = len(out.micro_indices)
-        ml.tri_count = len(cur_tris)
-
-        var bmin = Vec3(1.0e9, 1.0e9, 1.0e9)
-        var bmax = Vec3(-1.0e9, -1.0e9, -1.0e9)
-        for li in range(len(cur_verts)):
-            var gv = cur_verts[li]
-            var p = Vec3(mesh.positions[gv * 3], mesh.positions[gv * 3 + 1], mesh.positions[gv * 3 + 2])
-            bmin = Vec3(min(bmin.x, p.x), min(bmin.y, p.y), min(bmin.z, p.z))
-            bmax = Vec3(max(bmax.x, p.x), max(bmax.y, p.y), max(bmax.z, p.z))
-            out.local_vertex_remap.append(UInt32(gv))
-        ml.aabb_min = bmin
-        ml.aabb_max = bmax
-        ml.center = (bmin + bmax) * Float32(0.5)
-        ml.radius = max(Float32(1.0e-5), (bmax - bmin).length() * Float32(0.5))
-
-        var ext = bmax - bmin
-        var inv_x = Float32(65535.0) / max(Float32(1.0e-6), ext.x)
-        var inv_y = Float32(65535.0) / max(Float32(1.0e-6), ext.y)
-        var inv_z = Float32(65535.0) / max(Float32(1.0e-6), ext.z)
-
-        for li in range(len(cur_verts)):
-            var gv = cur_verts[li]
-            var p = Vec3(mesh.positions[gv * 3], mesh.positions[gv * 3 + 1], mesh.positions[gv * 3 + 2])
-            var qx = UInt16(max(0, min(65535, Int((p.x - bmin.x) * inv_x + Float32(0.5)))))
-            var qy = UInt16(max(0, min(65535, Int((p.y - bmin.y) * inv_y + Float32(0.5)))))
-            var qz = UInt16(max(0, min(65535, Int((p.z - bmin.z) * inv_z + Float32(0.5)))))
-            out.quantized_vertices.append(UInt8(qx & UInt16(0xFF)))
-            out.quantized_vertices.append(UInt8((qx >> UInt16(8)) & UInt16(0xFF)))
-            out.quantized_vertices.append(UInt8(qy & UInt16(0xFF)))
-            out.quantized_vertices.append(UInt8((qy >> UInt16(8)) & UInt16(0xFF)))
-            out.quantized_vertices.append(UInt8(qz & UInt16(0xFF)))
-            out.quantized_vertices.append(UInt8((qz >> UInt16(8)) & UInt16(0xFF)))
-            var nrm = Vec3(mesh.normals[gv * 3], mesh.normals[gv * 3 + 1], mesh.normals[gv * 3 + 2]) if has_n else Vec3(0.0, 1.0, 0.0)
-            var oct = _pack_oct_snorm8(nrm)
-            out.quantized_vertices.append(oct[0])
-            out.quantized_vertices.append(oct[1])
-            var u = mesh.texcoords[gv * 2] if has_uv else Float32(0.0)
-            var v = mesh.texcoords[gv * 2 + 1] if has_uv else Float32(0.0)
-            var hu = _pack_f16_le(u)
-            var hv = _pack_f16_le(v)
-            out.quantized_vertices.append(hu[0]); out.quantized_vertices.append(hu[1])
-            out.quantized_vertices.append(hv[0]); out.quantized_vertices.append(hv[1])
-
-        var n_sum = Vec3(0.0, 0.0, 0.0)
-        for ti in range(len(cur_tris)):
-            var f = cur_tris[ti]
-            var i0 = mesh.indices[f * 3]; var i1 = mesh.indices[f * 3 + 1]; var i2 = mesh.indices[f * 3 + 2]
-            out.micro_indices.append(UInt8(vert_in_cur[i0]))
-            out.micro_indices.append(UInt8(vert_in_cur[i1]))
-            out.micro_indices.append(UInt8(vert_in_cur[i2]))
-            var p0 = Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2])
-            var p1 = Vec3(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2])
-            var p2 = Vec3(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2])
-            var cr = (p1 - p0).cross(p2 - p0)
-            if cr.length_squared() > Float32(1.0e-12):
-                n_sum = n_sum + cr.normalized()
-        if n_sum.length_squared() > Float32(1.0e-6):
-            ml.cone_axis = n_sum.normalized()
-            ml.cone_sin = Float32(1.0)
-        out.meshlets.append(ml^)
-
+        if len(cur_tris) > 0:
+            _pack_single_cluster_into_buffer(mesh, cur_verts, cur_tris, vert_in_cur, has_n, has_uv, out)
         for li in range(len(cur_verts)):
             vert_in_cur[cur_verts[li]] = -1
 

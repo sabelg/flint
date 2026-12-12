@@ -17,6 +17,7 @@ from flint.assets.asset_card import (
     check_dataset_leak,
 )
 from flint.assets.glb_native import load_native_glb
+from flint.assets.glb_writer import merge_native_model_meshes
 from flint.assets.json_write import json_quote
 from flint.assets.model import NativeMesh
 from flint.ml.blip3d_cond import (
@@ -63,7 +64,7 @@ def _load_mesh(target: String) -> Tuple[Bool, String, NativeMesh]:
         var mdl = load_native_glb(target)
         if len(mdl.meshes) == 0:
             return (False, "failed to load meshes from " + target, NativeMesh())
-        return (True, target, mdl.meshes[0].copy())
+        return (True, target, merge_native_model_meshes(mdl))
     if target == "box" or target == "cube":
         return (True, "preset:box", brep_to_mesh(brep_box(1.0, 1.0, 1.0, name="unit_box")))
     if target == "cylinder":

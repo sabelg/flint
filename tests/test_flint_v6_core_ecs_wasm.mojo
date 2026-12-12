@@ -105,12 +105,20 @@ from flint.core.console import (
     KEY_UP,
 )
 from flint.core.cvars import (
+    CVAR_DEBUG_DRAW,
+    CVAR_DEBUG_RANGE,
     CVAR_FLAG_ARCHIVE,
     CVAR_FLAG_CHEAT,
     CVAR_FLAG_DEV,
     CVAR_FLAG_READONLY,
     CVAR_FLAG_RENDERER,
     CVarRegistry,
+)
+from flint.core.crash import (
+    ElfSymbol,
+    format_profiler_flight_recorder,
+    parse_elf64_symtab,
+    symbolize_address_elf,
 )
 from flint.core.detmath import (
     CANONICAL_QNAN_F32_BITS,
@@ -119,10 +127,15 @@ from flint.core.detmath import (
     canonicalize_f32,
     canonicalize_f32x8,
     canonicalize_f64,
+    det_acos_f64,
+    det_asin_f64,
     det_atan,
     det_cos,
     det_cos_f64,
     det_exp,
+    det_exp_f64,
+    det_log_f64,
+    det_pow_f64,
     det_sin,
     det_sin_f64,
     det_sqrt_f64,
@@ -133,6 +146,22 @@ from flint.core.detmath import (
     f64_bits,
     f64_from_bits,
 )
+from flint.core.detsort import (
+    MinHeap,
+    f32_to_sortable_u32,
+    sortable_u32_to_f32,
+    stable_order_f32_into,
+    stable_order_into,
+)
+from flint.core.math import DMat4, DQuat, DVec3
+from flint.core.transform import dtrs
+from flint.core.perf_history import format_memory_rss_counter, sample_memory_rss_mb
+from flint.core.profiler import read_proc_statm_rss_mb
+from flint.devtools.mcp_server import (
+    FlintMcpInfo,
+    handle_flint_mcp_query,
+)
+from flint.devtools.overlays import FlintDevOverlays
 from flint.core.jobs import JobPool, NO_JOB, run_parallel_ctx
 from flint.core.lz4 import address_of
 from flint.core.memory import (
@@ -2133,6 +2162,141 @@ def test_pillar8_v7_core_cvars_wasm_drain_ed25519_schema_origin() raises:
     print("  [PASS] (8) Round 3 v7: 600-frame Wasm drain, RFC 8032 Ed25519, Wasm validator, unified CVarRegistry/Console/TweakPanel/Settings, multi-tag TLS tcache, WorldOrigin, TypeTree/UnknownFieldBag, FlpkStreamWriter tombstones")
 
 
+# ============================================================================
+# Pillar 9: Round 4 v8 Cutover — Unified CVars (Zero Shadow Islands),
+#           DVec3/DQuat/DMat4 + det_*_f64, Generic MinHeap & stable_order_into,
+#           RSS Counter + ELF .symtab + Flight Recorder, Atomic WorldOrigin Rebase
+# ============================================================================
+
+def test_pillar9_v8_cvars_detmath_detsort_crash_origin() raises:
+    # 1. (#026) Unified CVarRegistry directly driving FlintDevOverlays, MCP server & GameSettings (audio/input/ui/vsync)
+    var cv = CVarRegistry()
+    var gs = GameSettings("v8_test")
+    gs.vsync = False
+    gs.master_volume = Float32(0.75)
+    gs.mouse_sensitivity = Float32(1.8)
+    gs.invert_y = True
+    gs.subtitles = False
+    gs.caption_size = 24
+    gs.register_and_sync_cvars(cv)
+    assert_true(abs(cv.get_float(cv.find_handle("audio.master")) - Float32(0.75)) < Float32(1e-4))
+    assert_true(abs(cv.get_float(cv.find_handle("input.mouse_sensitivity")) - Float32(1.8)) < Float32(1e-4))
+    assert_true(cv.get_bool(cv.find_handle("input.invert_y")))
+    assert_false(cv.get_bool(cv.find_handle("ui.subtitles")))
+    assert_equal(cv.get_int(cv.find_handle("ui.caption_size")), 24)
+
+    # Mutate audio/input/ui/vsync via CVarRegistry and pull back into GameSettings + apply_window(vsync)
+    assert_true(cv.set_float(cv.find_handle("audio.music"), Float32(0.42)))
+    assert_true(cv.set_bool(cv.find_handle("ui.subtitles"), True))
+    assert_true(cv.set_bool(cv.find_handle("video.vsync"), True))
+    var gs2 = GameSettings("v8_test")
+    _ = gs2.pull_from_cvars(cv)
+    assert_true(abs(gs2.music_volume - Float32(0.42)) < Float32(1e-4))
+    assert_true(gs2.subtitles)
+    assert_true(gs2.vsync)
+    var win_r = WindowStateResource()
+    var vsync_out = False
+    _ = gs2.apply_window(win_r, vsync_out)
+    assert_true(vsync_out)
+
+    # MCP server routes flint_set_cvar / flint_get_cvar directly through CVarRegistry (zero shadow mmap!)
+    var mcp_info = FlintMcpInfo()
+    var set_resp = handle_flint_mcp_query(
+        "flint_set_cvar",
+        '{"name":"r.lod_bias","value":1.5}',
+        mcp_info,
+        cv,
+    )
+    assert_true("1.5" in set_resp)
+    assert_true(abs(cv.get_float(cv.find_handle("r.lod_bias")) - Float32(1.5)) < Float32(1e-4))
+    var get_resp = handle_flint_mcp_query(
+        "flint_get_cvar",
+        '{"name":"r.lod_bias"}',
+        mcp_info,
+        cv,
+    )
+    assert_true("1.5" in get_resp)
+
+    # FlintDevOverlays slider list derived from CVarRegistry metadata (no shadow CVarSliderSpec)
+    var ov = FlintDevOverlays()
+    ov.bind_cvars(cv)
+    var slider_idxs = cv.interactive_slider_indices()
+    assert_true(len(slider_idxs) >= 2)
+    assert_equal(slider_idxs[0], CVAR_DEBUG_DRAW)
+    assert_equal(slider_idxs[1], CVAR_DEBUG_RANGE)
+
+    # 2. (#020) Double-precision DVec3 / DQuat / DMat4 & det_*_f64 transcendentals
+    assert_true(abs(det_exp_f64(1.0) - 2.718281828459045) < 1e-12)
+    assert_true(abs(det_log_f64(2.718281828459045) - 1.0) < 1e-12)
+    assert_true(abs(det_pow_f64(2.0, 10.0) - 1024.0) < 1e-9)
+    assert_true(abs(det_asin_f64(0.5) - 0.5235987755982989) < 1e-12)
+    assert_true(abs(det_acos_f64(0.5) - 1.0471975511965979) < 1e-12)
+    var dq = DQuat.from_axis_angle(DVec3(0.0, 1.0, 0.0), 1.5707963267948966)
+    var rot_p = dq.rotate(DVec3(1.0, 0.0, 0.0))
+    assert_true(abs(rot_p.x) < 1e-10 and abs(rot_p.z + 1.0) < 1e-10)
+    var dm = dtrs(DVec3(100000.0, 2.0, -50000.0), dq, DVec3(2.0, 2.0, 2.0))
+    var tp_d = dm.transform_point(DVec3(1.0, 0.0, 0.0))
+    assert_true(abs(tp_d.x - 100000.0) < 1e-9 and abs(tp_d.z - (-50002.0)) < 1e-9)
+
+    # 3. (#021) Scratch-reusing stable_order_into + generic MinHeap[UInt32, Int] + IEEE-754 sortable float keys
+    var fkeys: List[Float32] = [Float32(3.5), Float32(-0.0), Float32(-10.25), Float32(0.0), Float32(1.25)]
+    var order_buf = List[Int]()
+    var scratch_buf = List[Int]()
+    var encoded_buf = List[UInt32]()
+    stable_order_f32_into(fkeys, order_buf, scratch_buf, encoded_buf)
+    assert_equal(order_buf[0], 2)  # -10.25
+    assert_equal(order_buf[4], 0)  # 3.5
+    var fheap = MinHeap[UInt32, Int]()
+    for i in range(len(fkeys)):
+        fheap.push(f32_to_sortable_u32(fkeys[i]), i)
+    var first_pop = fheap.pop()
+    assert_equal(first_pop.value, 2)
+    assert_true(abs(sortable_u32_to_f32(first_pop.key) - Float32(-10.25)) < Float32(1e-5))
+    var ikeys: List[Int] = [40, 10, 40, 20]
+    stable_order_into[Int](ikeys, order_buf, scratch_buf)
+    assert_equal(order_buf[0], 1)
+    assert_equal(order_buf[2], 0)  # stability: index 0 precedes index 2 for equal key 40
+    assert_equal(order_buf[3], 2)
+
+    # 4. (#024) Profiler RSS memory counter + Crash ELF .symtab offline symbolizer & 30-frame flight recorder
+    assert_true(read_proc_statm_rss_mb() >= Float64(0.0))
+    assert_true(sample_memory_rss_mb() >= Float64(0.0))
+    assert_true("memory_rss_mb=" in format_memory_rss_counter())
+    var pt = ProfileTimeline()
+    assert_true(pt.start("", overlay=True, async_flush=False))
+    pt.begin_frame(); pt.end_frame()
+    pt.begin_frame(); pt.end_frame()
+    var fr_dump = format_profiler_flight_recorder(pt, max_frames=30)
+    assert_true("flight_recorder_frames=" in fr_dump and "memory_rss_mb=" in fr_dump and "frame=" in fr_dump)
+    var syms = List[ElfSymbol]()
+    syms.append(ElfSymbol("flint_sim_step", UInt64(0x401000), UInt64(0x120)))
+    assert_equal(symbolize_address_elf(syms, UInt64(0x401040)), "flint_sim_step+0x40")
+    var empty_elf = List[UInt8]()
+    var parsed_empty = parse_elf64_symtab(empty_elf)
+    assert_equal(len(parsed_empty), 0)
+
+    # 5. (#022) WorldOrigin.maybe_rebase atomically shifts LocalTransform, GlobalTransform.matrix, PrevGlobalTransform & dirty ticks
+    var wo2 = WorldOrigin(0.0, 0.0, 0.0, sector_size=512.0, rebase_threshold=512.0)
+    var rw2 = World()
+    var e2 = rw2.spawn_empty()
+    _ = rw2.insert[LocalTransform](e2, LocalTransform(Vec3(700.0, 5.0, 0.0)))
+    var gt = GlobalTransform()
+    gt.translation = Vec3(700.0, 5.0, 0.0)
+    gt.matrix.values[12] = Float32(700.0); gt.matrix.values[13] = Float32(5.0)
+    _ = rw2.insert[GlobalTransform](e2, gt^)
+    var pgt = PrevGlobalTransform()
+    pgt.value.translation = Vec3(698.0, 5.0, 0.0)
+    pgt.value.matrix.values[12] = Float32(698.0); pgt.value.matrix.values[13] = Float32(5.0)
+    _ = rw2.insert[PrevGlobalTransform](e2, pgt^)
+    var tick_before = rw2.current_tick
+    var rb2 = wo2.maybe_rebase(rw2, Vec3(700.0, 5.0, 0.0))
+    assert_true(rb2[0])
+    assert_true(wo2.last_rebase_tick > tick_before)
+    assert_true(abs(rw2.get_ptr[GlobalTransform](e2).value()[unsafe_offset=0].matrix.values[12] - Float32(188.0)) < Float32(1e-3))
+    assert_true(abs(rw2.get_ptr[PrevGlobalTransform](e2).value()[unsafe_offset=0].value.matrix.values[12] - Float32(186.0)) < Float32(1e-3))
+    print("  [PASS] (9) Round 4 v8: Live CVarRegistry (zero shadow islands), DVec3/DQuat/DMat4 + det_*_f64, generic MinHeap/detsort, RSS/ELF symtab/flight recorder, atomic WorldOrigin rebase")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -2143,4 +2307,5 @@ def main() raises:
     test_pillar6_wasm32_sandbox_and_engine_app()
     test_pillar7_r2_core_ecs_scene_profiler_wasm_hardening()
     test_pillar8_v7_core_cvars_wasm_drain_ed25519_schema_origin()
+    test_pillar9_v8_cvars_detmath_detsort_crash_origin()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

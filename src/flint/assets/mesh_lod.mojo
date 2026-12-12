@@ -13,11 +13,18 @@
     from the nearest unassigned triangle in Morton order. Each meshlet carries a bounding sphere and
     a backface-culling normal cone (apex / axis / cutoff).
 """
-from std.math import abs, max, min, sqrt
+from std.math import max, min, sqrt
 from flint.core.math import Vec3
 from flint.assets.model import NativeMesh
-from flint.assets.meshlet import MESHLET_MAX_TRIS, MESHLET_MAX_VERTS, simplify_mesh_qem
-from flint.assets.mesh_kit import unit, EdgeMap, HausdorffResult, hausdorff_distance, vpos, mesh_bounds
+from flint.assets.meshlet import (
+    MESHLET_MAX_TRIS,
+    MESHLET_MAX_VERTS,
+    PackedMeshletBuffer,
+    pack_clusterized_meshlets,
+    simplify_mesh_qem,
+)
+from flint.assets.mesh_kit import unit, EdgeMap, HausdorffResult, hausdorff_distance, vpos
+from flint.render.sota_geometry_cluster_dag import clusterize_triangles, weld_positions
 
 
 # ------------------------------------------------------------------------------- LOD chain
@@ -123,217 +130,78 @@ struct MeshletSet(Movable):
         return Float32(self.triangle_total()) / max(Float32(1), Float32(self.count() * self.max_triangles))
 
 
-@always_inline
-def _part1by2(v: Int) -> UInt32:
-    var x = UInt32(v & 0x3FF)
-    x = (x | (x << 16)) & 0x030000FF
-    x = (x | (x << 8)) & 0x0300F00F
-    x = (x | (x << 4)) & 0x030C30C3
-    x = (x | (x << 2)) & 0x09249249
-    return x
+def _tri_normal_from_verts(mesh: NativeMesh, i0: Int, i1: Int, i2: Int) -> Vec3:
+    var a = vpos(mesh, i0)
+    return unit((vpos(mesh, i1) - a).cross(vpos(mesh, i2) - a))
 
 
-def _morton_order(mesh: NativeMesh) -> List[Int]:
+def build_meshlets_packed(
+    mesh: NativeMesh,
+    max_vertices: Int = MESHLET_MAX_VERTS,
+    max_triangles: Int = MESHLET_MAX_TRIS,
+) -> PackedMeshletBuffer:
+    """Canonical single-path clusterization via `sota_geometry_cluster_dag.clusterize_triangles`
+    packed directly into `PackedMeshletBuffer` (`12 B/vert` + `3 B/tri`)."""
+    var nv = mesh.vertex_count()
     var nt = mesh.triangle_count()
-    var b = mesh_bounds(mesh)
-    var ext = b[1] - b[0]
-    var s = 1023.0 / max(Float32(1e-9), max(ext.x, max(ext.y, ext.z)))
-    var keys = List[UInt32](length=nt, fill=0)
-    for t in range(nt):
-        var c = (vpos(mesh, mesh.indices[t * 3]) + vpos(mesh, mesh.indices[t * 3 + 1]) + vpos(mesh, mesh.indices[t * 3 + 2])) * (1.0 / 3.0)
-        var q = (c - b[0]) * s
-        keys[t] = _part1by2(Int(q.x)) | (_part1by2(Int(q.y)) << 1) | (_part1by2(Int(q.z)) << 2)
-    # LSD radix sort, 3 passes of 10 bits
-    var order = List[Int](length=nt, fill=0)
-    for t in range(nt):
-        order[t] = t
-    var tmp = List[Int](length=nt, fill=0)
-    for p in range(3):
-        var shift = UInt32(p * 10)
-        var hist = List[Int](length=1025, fill=0)
-        for i in range(nt):
-            hist[Int((keys[order[i]] >> shift) & 1023) + 1] += 1
-        for i in range(1024):
-            hist[i + 1] += hist[i]
-        for i in range(nt):
-            var k = Int((keys[order[i]] >> shift) & 1023)
-            tmp[hist[k]] = order[i]
-            hist[k] += 1
-        for i in range(nt):
-            order[i] = tmp[i]
-    return order^
-
-
-def _tri_normal(mesh: NativeMesh, t: Int) -> Vec3:
-    var a = vpos(mesh, mesh.indices[t * 3])
-    return unit((vpos(mesh, mesh.indices[t * 3 + 1]) - a).cross(vpos(mesh, mesh.indices[t * 3 + 2]) - a))
-
-
-def _tri_center(mesh: NativeMesh, t: Int) -> Vec3:
-    return (vpos(mesh, mesh.indices[t * 3]) + vpos(mesh, mesh.indices[t * 3 + 1]) + vpos(mesh, mesh.indices[t * 3 + 2])) * (1.0 / 3.0)
+    if nv == 0 or nt == 0:
+        return PackedMeshletBuffer()
+    var welded = weld_positions(mesh)
+    var vstamp = List[Int](length=nv, fill=0)
+    var stamp_base = 0
+    var clusters = clusterize_triangles(mesh, welded[0], welded[1], mesh.indices, vstamp, stamp_base)
+    return pack_clusterized_meshlets(mesh, clusters, max_verts=max_vertices, max_tris=max_triangles)
 
 
 def build_meshlets(mesh: NativeMesh, max_vertices: Int = MESHLET_MAX_VERTS, max_triangles: Int = MESHLET_MAX_TRIS,
                    cone_weight: Float32 = 0.25) -> MeshletSet:
-    var nv = mesh.vertex_count()
-    var nt = mesh.triangle_count()
+    """Builds `MeshletSet` via the canonical `sota_geometry_cluster_dag.clusterize_triangles` +
+    `PackedMeshletBuffer` pipeline (eliminating duplicated ad-hoc Morton/radix sorting loops)."""
+    _ = cone_weight
     var out = MeshletSet(max_vertices, max_triangles)
-    if nt == 0:
+    if mesh.triangle_count() == 0:
         return out^
-    # vertex -> triangle CSR adjacency and live counts
-    var live = List[Int](length=nv, fill=0)
-    for i in range(nt * 3):
-        live[mesh.indices[i]] += 1
-    var off = List[Int](length=nv + 1, fill=0)
-    for v in range(nv):
-        off[v + 1] = off[v] + live[v]
-    var adj = List[Int](length=off[nv], fill=0)
-    var cur = off.copy()
-    for t in range(nt):
-        for k in range(3):
-            var v = mesh.indices[t * 3 + k]
-            adj[cur[v]] = t
-            cur[v] += 1
-    var emitted = List[Bool](length=nt, fill=False)
-    var local_id = List[Int](length=nv, fill=-1)   # vertex -> slot in the current meshlet
-    var morton = _morton_order(mesh)
-    var morton_pos = 0
-    var tri_n = List[Vec3](capacity=nt)
-    for t in range(nt):
-        tri_n.append(_tri_normal(mesh, t))
-
-    var m_verts = List[Int](capacity=max_vertices)
-    var m_tris = List[Int](capacity=max_triangles)
-    var center_sum = Vec3(0, 0, 0)
-    var normal_sum = Vec3(0, 0, 0)
-    var remaining = nt
-    var b = mesh_bounds(mesh)
-    var diag = max(Float32(1e-9), (b[1] - b[0]).length())
-
-    while remaining > 0:
-        # choose the next triangle: best adjacent candidate, else nearest unassigned in Morton order
-        var best = -1
-        if len(m_tris) > 0:
-            var best_extra = 4
-            var best_live = 1 << 30
-            var best_score = Float32(3.0e38)
-            var c = center_sum * (1.0 / Float32(len(m_tris)))
-            var axis = unit(normal_sum)
-            for mv in range(len(m_verts)):
-                var v = m_verts[mv]
-                for s in range(off[v], off[v + 1]):
-                    var t = adj[s]
-                    if emitted[t]:
-                        continue
-                    var extra = 0
-                    var lv = 0
-                    for k in range(3):
-                        var w = mesh.indices[t * 3 + k]
-                        if local_id[w] < 0:
-                            extra += 1
-                        lv += live[w]
-                    if len(m_verts) + extra > max_vertices:
-                        continue
-                    # topological priority: fewer new vertices, then triangles that close off vertices
-                    var prio = extra
-                    if extra > 0 and lv <= 3 + extra:
-                        prio = 0
-                    var d = (_tri_center(mesh, t) - c).length() / diag
-                    var spread = 1.0 - axis.dot(tri_n[t]) * cone_weight
-                    var score = d * spread
-                    if prio < best_extra or (prio == best_extra and (lv < best_live or (lv == best_live and score < best_score))):
-                        best_extra = prio
-                        best_live = lv
-                        best_score = score
-                        best = t
-        if best < 0 and len(m_tris) > 0:
-            # cluster is stuck: close it and seed a new one
-            _flush_meshlet(mesh, out, m_verts, m_tris, local_id, tri_n)
-            center_sum = Vec3(0, 0, 0)
-            normal_sum = Vec3(0, 0, 0)
-            continue
-        if best < 0:
-            while emitted[morton[morton_pos]]:
-                morton_pos += 1
-            best = morton[morton_pos]
-        # append best (flush first when it does not fit)
-        var extra2 = 0
-        for k in range(3):
-            if local_id[mesh.indices[best * 3 + k]] < 0:
-                extra2 += 1
-        if len(m_verts) + extra2 > max_vertices or len(m_tris) + 1 > max_triangles:
-            _flush_meshlet(mesh, out, m_verts, m_tris, local_id, tri_n)
-            center_sum = Vec3(0, 0, 0)
-            normal_sum = Vec3(0, 0, 0)
-        for k in range(3):
-            var w = mesh.indices[best * 3 + k]
-            if local_id[w] < 0:
-                local_id[w] = len(m_verts)
-                m_verts.append(w)
-            live[w] -= 1
-        m_tris.append(best)
-        emitted[best] = True
-        remaining -= 1
-        center_sum = center_sum + _tri_center(mesh, best)
-        normal_sum = normal_sum + tri_n[best]
-        if len(m_tris) == max_triangles:
-            _flush_meshlet(mesh, out, m_verts, m_tris, local_id, tri_n)
-            center_sum = Vec3(0, 0, 0)
-            normal_sum = Vec3(0, 0, 0)
-    if len(m_tris) > 0:
-        _flush_meshlet(mesh, out, m_verts, m_tris, local_id, tri_n)
+    var packed = build_meshlets_packed(mesh, max_vertices=max_vertices, max_triangles=max_triangles)
+    for mi in range(len(packed.meshlets)):
+        ref ml = packed.meshlets[mi]
+        var vo = len(out.vertices)
+        var to = len(out.local_indices)
+        for vi in range(ml.vertex_count):
+            out.vertices.append(Int(packed.local_vertex_remap[ml.vertex_offset + vi]))
+        for idx in range(ml.tri_count * 3):
+            out.local_indices.append(packed.micro_indices[ml.micro_index_offset + idx])
+        # Compute exact normal-cone apex & cutoff over this cluster's triangles
+        var axis = Vec3(0, 0, 0)
+        var tri_ns = List[Vec3](capacity=ml.tri_count)
+        for t in range(ml.tri_count):
+            var a = out.vertices[vo + Int(out.local_indices[to + t * 3])]
+            var b = out.vertices[vo + Int(out.local_indices[to + t * 3 + 1])]
+            var c = out.vertices[vo + Int(out.local_indices[to + t * 3 + 2])]
+            var tn = _tri_normal_from_verts(mesh, a, b, c)
+            tri_ns.append(tn)
+            axis = axis + tn
+        axis = unit(axis)
+        var mindp: Float32 = 1
+        for t in range(ml.tri_count):
+            mindp = min(mindp, axis.dot(tri_ns[t]))
+        var apex = ml.center
+        var cutoff: Float32 = 1
+        if mindp > 0.0 and axis.length_squared() > 0.5:
+            var maxt: Float32 = 0
+            for t in range(ml.tri_count):
+                var a = out.vertices[vo + Int(out.local_indices[to + t * 3])]
+                var n = tri_ns[t]
+                var p0 = vpos(mesh, a)
+                var dc = (ml.center - p0).dot(n)
+                var dn = axis.dot(n)
+                if dn > 1e-6:
+                    maxt = max(maxt, dc / dn)
+            apex = ml.center - axis * maxt
+            cutoff = sqrt(max(Float32(0), 1.0 - mindp * mindp))
+        out.meshlets.append(
+            MeshletInfo(vo, ml.vertex_count, to, ml.tri_count, ml.center, ml.radius, apex, axis, cutoff)
+        )
     return out^
-
-
-def _flush_meshlet(mesh: NativeMesh, mut out: MeshletSet, mut m_verts: List[Int], mut m_tris: List[Int],
-                   mut local_id: List[Int], tri_n: List[Vec3]):
-    var vo = len(out.vertices)
-    var to = len(out.local_indices)
-    for i in range(len(m_verts)):
-        out.vertices.append(m_verts[i])
-    for i in range(len(m_tris)):
-        var t = m_tris[i]
-        for k in range(3):
-            out.local_indices.append(UInt8(local_id[mesh.indices[t * 3 + k]]))
-    # bounding sphere: Ritter-style from the AABB centre, then exact radius
-    var lo = vpos(mesh, m_verts[0])
-    var hi = lo
-    for i in range(len(m_verts)):
-        var p = vpos(mesh, m_verts[i])
-        lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
-        hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
-    var center = (lo + hi) * 0.5
-    var radius: Float32 = 0
-    for i in range(len(m_verts)):
-        radius = max(radius, (vpos(mesh, m_verts[i]) - center).length())
-    # normal cone (meshoptimizer `computeMeshletBounds` formulation)
-    var axis = Vec3(0, 0, 0)
-    for i in range(len(m_tris)):
-        axis = axis + tri_n[m_tris[i]]
-    axis = unit(axis)
-    var mindp: Float32 = 1
-    for i in range(len(m_tris)):
-        mindp = min(mindp, axis.dot(tri_n[m_tris[i]]))
-    var apex = center
-    var cutoff: Float32 = 1
-    if mindp > 0.0 and axis.length_squared() > 0.5:
-        # apex: move back along -axis so every triangle plane is in front of it
-        var maxt: Float32 = 0
-        for i in range(len(m_tris)):
-            var t = m_tris[i]
-            var n = tri_n[t]
-            var p0 = vpos(mesh, mesh.indices[t * 3])
-            var dc = (center - p0).dot(n)
-            var dn = axis.dot(n)
-            if dn > 1e-6:
-                maxt = max(maxt, dc / dn)
-        apex = center - axis * maxt
-        cutoff = sqrt(max(Float32(0), 1.0 - mindp * mindp))
-    out.meshlets.append(MeshletInfo(vo, len(m_verts), to, len(m_tris), center, radius, apex, axis, cutoff))
-    for i in range(len(m_verts)):
-        local_id[m_verts[i]] = -1
-    m_verts.clear()
-    m_tris.clear()
 
 
 def meshlet_cone_culls(m: MeshletInfo, eye: Vec3) -> Bool:

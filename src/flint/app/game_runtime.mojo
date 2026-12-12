@@ -24,15 +24,19 @@ from flint.app.engine_app import (
     Resource,
     Resources,
     STAGE_LAST,
+    STAGE_PRE_UPDATE,
 )
-from flint.app.settings import GameSettings
+from flint.app.settings import GameSettings, QUALITY_HIGH
 from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.assets.asset_plugin import AssetPlugin
 from flint.assets.mesh_builder import MeshBuilder
 from flint.audio.plugin import AudioPlugin, register_audio_codecs
+from flint.audio.server import AudioServer
 from flint.camera.plugin import CameraPlugin, register_camera_codecs
+from flint.core.cvars import CVarRegistry
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
+from flint.devtools.tweaks import TweakPanel
 from flint.ecs.world import ParallelCommands, World, comp_hash64
 from flint.gameplay.inventory_save import register_gameplay_codecs
 from flint.gameplay.plugin import GameplayPlugin
@@ -66,7 +70,7 @@ from flint.platform.vulkan import SwapchainHandle
 from flint.platform.x11 import X11Window
 from flint.render.material_graph import MaterialAsset
 from flint.render.plugin import RenderPlugin, register_render_codecs
-from flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT, ScalableRenderer
+from flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT, RenderWorld, ScalableRenderer
 from flint.render.swapchain_surface import (
     DISPLAY_SDR_SRGB,
     PRESENT_FIFO,
@@ -173,6 +177,14 @@ struct GamePresentStateResource(Resource, Movable):
     var recovery_failed: Bool
     var requested_render_scale: Float32
     var applied_render_scale: Float32
+    # v8 Live unified CVarRegistry synchronization & renderer scalability state.
+    var cvars_registered_from_settings: Bool
+    var last_synced_quality: Int
+    var applied_shadow_resolution: Int
+    var applied_lod_bias: Float32
+    var applied_ssr: Bool
+    var applied_gi_bounces: Int
+    var applied_anisotropy: Int
     # v7 Cross-OS & Mobile lifecycle, safe-area, thermal, touch, and IMU runtime state.
     var surface_paused: Bool
     var app_paused: Bool
@@ -199,6 +211,13 @@ struct GamePresentStateResource(Resource, Movable):
         self.recovery_failed = False
         self.requested_render_scale = Float32(1.0)
         self.applied_render_scale = Float32(1.0)
+        self.cvars_registered_from_settings = False
+        self.last_synced_quality = QUALITY_HIGH
+        self.applied_shadow_resolution = 2048
+        self.applied_lod_bias = Float32(0.0)
+        self.applied_ssr = True
+        self.applied_gi_bounces = 1
+        self.applied_anisotropy = 8
         self.surface_paused = False
         self.app_paused = False
         self.surface_losses = 0
@@ -439,6 +458,116 @@ def _pump_ios_mobile_present(
     return True
 
 
+def sync_renderer_cvars(
+    mut renderer: ScalableRenderer,
+    cvars: CVarRegistry,
+    mut st: GamePresentStateResource,
+    rw_opt: Optional[Pointer[RenderWorld, MutAnyOrigin]] = None,
+):
+    """Reads `r.shadow_resolution`, `r.lod_bias`, `r.ssr`, `r.gi_bounces`, `r.anisotropy`,
+    and `video.render_scale` from `CVarRegistry` and applies them live onto `ScalableRenderer`."""
+    var h_sh = cvars.find_handle("r.shadow_resolution")
+    if h_sh.valid():
+        var sr = max(256, min(8192, cvars.get_int(h_sh)))
+        st.applied_shadow_resolution = sr
+        if renderer.uses_vulkan():
+            ref gpu = renderer.gpu_slot[0]
+            gpu.enable_vsm = sr >= 256
+            gpu.enable_vsm_clipmap_cascades = sr >= 1024
+            gpu.enable_rt_shadows = sr >= 2048 and gpu.vk.has_ray_query
+            gpu.cloud_shadow_dim = max(64, min(512, sr // 8))
+    var h_lb = cvars.find_handle("r.lod_bias")
+    if h_lb.valid():
+        st.applied_lod_bias = cvars.get_float(h_lb)
+    var h_ssr = cvars.find_handle("r.ssr")
+    if h_ssr.valid():
+        var ssr_on = cvars.get_bool(h_ssr)
+        st.applied_ssr = ssr_on
+        if renderer.uses_vulkan():
+            ref gpu = renderer.gpu_slot[0]
+            gpu.enable_rt_reflections = ssr_on
+            gpu.enable_spec_reblur = ssr_on
+    var h_gi = cvars.find_handle("r.gi_bounces")
+    if h_gi.valid():
+        var bounces = max(0, min(4, cvars.get_int(h_gi)))
+        st.applied_gi_bounces = bounces
+        renderer.pt_max_bounces = max(1, bounces)
+        if renderer.uses_vulkan():
+            ref gpu = renderer.gpu_slot[0]
+            gpu.gi_bounces = bounces
+            gpu.enable_rt_gi = bounces > 0
+            gpu.enable_restir_gi = bounces > 0
+        if rw_opt:
+            rw_opt.value()[unsafe_offset=0].enable_restir_gi = bounces > 0
+    var h_an = cvars.find_handle("r.anisotropy")
+    if h_an.valid():
+        st.applied_anisotropy = max(1, min(16, cvars.get_int(h_an)))
+    var h_rs = cvars.find_handle("video.render_scale")
+    if h_rs.valid():
+        var want = max(Float32(0.5), min(Float32(1.0), cvars.get_float(h_rs)))
+        if abs(want - st.requested_render_scale) > Float32(1.0e-3):
+            st.requested_render_scale = want
+            if renderer.uses_vulkan():
+                if renderer.gpu_slot[0].set_render_scale(want):
+                    st.applied_render_scale = want
+            else:
+                st.applied_render_scale = want
+
+
+def _run_cvar_runtime_sync(mut resources: Resources):
+    var cv_opt = resources.get_ptr_mut[CVarRegistry]()
+    var st_opt = resources.get_ptr_mut[GamePresentStateResource]()
+    if not cv_opt or not st_opt:
+        return
+    ref cvars = cv_opt.value()[unsafe_offset=0]
+    ref st = st_opt.value()[unsafe_offset=0]
+    var set_opt = resources.get_ptr_mut[GameSettings]()
+    if set_opt:
+        ref settings = set_opt.value()[unsafe_offset=0]
+        if not st.cvars_registered_from_settings:
+            settings.register_and_sync_cvars(cvars)
+            st.cvars_registered_from_settings = True
+            st.last_synced_quality = settings.quality
+        var changed = settings.pull_from_cvars(cvars)
+        if settings.quality != st.last_synced_quality:
+            st.last_synced_quality = settings.quality
+            settings.sync_quality_preset_cvars(cvars)
+        var win_opt = resources.get_ptr_mut[WindowStateResource]()
+        if win_opt:
+            var vsync_changed = settings.apply_window(win_opt.value()[unsafe_offset=0], st.vsync)
+            if vsync_changed:
+                var rend_v = resources.get_ptr_mut[ScalableRenderer]()
+                if rend_v:
+                    rend_v.value()[unsafe_offset=0].surface.present_mode = (
+                        PRESENT_FIFO if st.vsync else PRESENT_MAILBOX
+                    )
+        if changed:
+            var aud_opt = resources.get_ptr[AudioServer]()
+            if aud_opt:
+                _ = settings.apply_audio(aud_opt.value()[unsafe_offset=0])
+    var tw_opt = resources.get_ptr_mut[TweakPanel]()
+    if tw_opt:
+        _ = tw_opt.value()[unsafe_offset=0].sync_cvars(cvars)
+    var rend_opt = resources.get_ptr_mut[ScalableRenderer]()
+    if rend_opt:
+        sync_renderer_cvars(
+            rend_opt.value()[unsafe_offset=0],
+            cvars,
+            st,
+            resources.get_ptr_mut[RenderWorld](),
+        )
+
+
+def _sys_cvar_runtime_sync(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    _run_cvar_runtime_sync(res_ptr[unsafe_offset=0])
+
+
 def _sys_game_present(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -447,6 +576,7 @@ def _sys_game_present(
     _ctx: Int,
 ):
     ref resources = res_ptr[unsafe_offset=0]
+    _run_cvar_runtime_sync(resources)
     var st_opt = resources.get_ptr_mut[GamePresentStateResource]()
     var rend_opt = resources.get_ptr_mut[ScalableRenderer]()
     var win_opt = resources.get_ptr_mut[WindowStateResource]()
@@ -648,8 +778,29 @@ struct GamePresentPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         self.vsync = vsync
 
     def build(self, mut app: EngineApp):
+        if not app.resources.has[CVarRegistry]():
+            app.insert_resource[CVarRegistry](CVarRegistry())
         if not app.resources.has[GamePresentStateResource]():
             app.insert_resource[GamePresentStateResource](GamePresentStateResource(self.vsync))
+        var cv_opt = app.resources.get_ptr_mut[CVarRegistry]()
+        var st_opt = app.resources.get_ptr_mut[GamePresentStateResource]()
+        if cv_opt and st_opt:
+            var set_opt = app.resources.get_ptr[GameSettings]()
+            if set_opt:
+                set_opt.value()[unsafe_offset=0].register_and_sync_cvars(cv_opt.value()[unsafe_offset=0])
+                st_opt.value()[unsafe_offset=0].cvars_registered_from_settings = True
+                st_opt.value()[unsafe_offset=0].last_synced_quality = set_opt.value()[unsafe_offset=0].quality
+            else:
+                var defaults = GameSettings()
+                defaults.vsync = self.vsync
+                defaults.register_and_sync_cvars(cv_opt.value()[unsafe_offset=0])
+        if _find_system_id(app, STAGE_PRE_UPDATE, "flint.app.cvar_runtime_sync") < 0:
+            _ = app.add_system(
+                STAGE_PRE_UPDATE,
+                "flint.app.cvar_runtime_sync",
+                _sys_cvar_runtime_sync,
+                exclusive=True,
+            )
         if _find_system_id(app, STAGE_LAST, "flint.app.game_present") >= 0:
             return
         var draw_id = _find_system_id(app, STAGE_LAST, "flint.render.extract_and_draw")
