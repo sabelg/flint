@@ -267,6 +267,7 @@ struct GraphInspectorState(Copyable, Movable, Resource):
     var pan_x: Float32
     var pan_y: Float32
     var zoom: Float32
+    var is_panning: Bool
     var shader_ir_inst_count: Int
     var shader_ir_portable: Bool
     var shader_params: ShaderParamBlock
@@ -288,6 +289,7 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         self.pan_x = Float32(0.0)
         self.pan_y = Float32(0.0)
         self.zoom = Float32(1.0)
+        self.is_panning = False
         self.shader_ir_inst_count = 0
         self.shader_ir_portable = True
         self.shader_params = ShaderParamBlock()
@@ -482,13 +484,26 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             path = String("build/ejected_behavior_tree.mojo")
             src = (
                 '"""Ejected from Flint Studio Graph Inspector (BehaviorTree -> Pure Mojo 1.2)."""\n'
-                "from flint.ai.behavior_tree import BehaviorTree, BT_NODE_ACTION, BT_NODE_SEQUENCE, BT_NODE_SELECTOR\n\n"
+                "from flint.ai.behavior_tree import BehaviorTree\n\n"
                 "def build_ejected_behavior_tree() -> BehaviorTree:\n"
-                "    var bt = BehaviorTree()\n"
+                "    var b = BehaviorTree()\n"
+                "    _ = b.begin_sequence()\n"
             )
             for i in range(len(self.nodes)):
-                src += "    # Node #" + String(i) + ": " + self.nodes[i].title + " (" + self.nodes[i].subtitle + ")\n"
-            src += "    return bt^\n"
+                ref nd = self.nodes[i]
+                var sub_low = nd.subtitle.lower()
+                if sub_low.find("selector") >= 0:
+                    src += "    _ = b.begin_selector()  # " + nd.title + "\n"
+                    src += "    b.end_composite()\n"
+                elif sub_low.find("sequence") >= 0:
+                    src += "    _ = b.begin_sequence()  # " + nd.title + "\n"
+                    src += "    b.end_composite()\n"
+                elif sub_low.find("wait") >= 0:
+                    src += "    _ = b.add_wait(Float32(0.5))  # " + nd.title + "\n"
+                else:
+                    src += "    _ = b.add_action(" + String(max(0, nd.id)) + ")  # " + nd.title + " (" + nd.subtitle + ")\n"
+            src += "    b.end_composite()\n"
+            src += "    return b^\n"
         else:
             path = String("build/ejected_world_recipe.mojo")
             src = (
@@ -656,6 +671,24 @@ def draw_graph_inspector_panel(
     # Layered DAG Canvas
     var param_area_h = Float32(min(4, len(state.params)) * 22 + 10) if len(state.params) > 0 else Float32(0.0)
     var canvas_h = max(Float32(64.0), rect.bottom() - y - param_area_h - Float32(6.0))
+    var canvas_hov = _gi_hit(mx, my, x0, y, w, canvas_h)
+
+    # Interactive wheel-zoom centered on pointer & pointer drag panning
+    if canvas_hov and ui.mouse_wheel != Float32(0.0):
+        var old_z = max(Float32(0.35), state.zoom)
+        var z_factor = Float32(1.12) if ui.mouse_wheel > Float32(0.0) else Float32(0.89)
+        var new_z = max(Float32(0.35), min(Float32(3.0), old_z * z_factor))
+        var local_x = mx - x0
+        var local_y = my - y
+        var world_x = (local_x - state.pan_x) / old_z
+        var world_y = (local_y - state.pan_y) / old_z
+        state.zoom = new_z
+        state.pan_x = local_x - world_x * new_z
+        state.pan_y = local_y - world_y * new_z
+
+    if not down:
+        state.is_panning = False
+
     dl.add_rect(x0, y, w, canvas_h, theme.l0_canvas, Float32(4.0), Float32(1.0), theme.border_subtle)
     dl.push_clip(
         Int(x0 + Float32(1.0)),
@@ -664,8 +697,10 @@ def draw_graph_inspector_panel(
         Int(y + canvas_h - Float32(1.0)),
     )
 
-    var node_w = Float32(124.0)
-    var node_h = Float32(38.0)
+    var z = max(Float32(0.35), min(Float32(3.0), state.zoom))
+    var node_w = Float32(124.0) * z
+    var node_h = Float32(38.0) * z
+    var hit_any_node = False
     if len(state.nodes) == 0:
         _gi_draw_text(
             dl, font_slot, ui.font,
@@ -679,19 +714,19 @@ def draw_graph_inspector_panel(
             var d = state.edges[ei].dst_idx
             if s < 0 or s >= len(state.nodes) or d < 0 or d >= len(state.nodes):
                 continue
-            var sx = x0 + state.nodes[s].x * state.zoom + state.pan_x + node_w
-            var sy = y + state.nodes[s].y * state.zoom + state.pan_y + node_h * Float32(0.5)
-            var dx = x0 + state.nodes[d].x * state.zoom + state.pan_x
-            var dy = y + state.nodes[d].y * state.zoom + state.pan_y + node_h * Float32(0.5)
+            var sx = x0 + state.nodes[s].x * z + state.pan_x + node_w
+            var sy = y + state.nodes[s].y * z + state.pan_y + node_h * Float32(0.5)
+            var dx = x0 + state.nodes[d].x * z + state.pan_x
+            var dy = y + state.nodes[d].y * z + state.pan_y + node_h * Float32(0.5)
             var cx = Float32(0.5) * (sx + dx)
             var cy = Float32(0.5) * (sy + dy)
-            dl.add_quad_bezier(sx, sy, cx, cy, dx, dy, Float32(1.6), rgba8_with_alpha(theme.accent_primary, 175))
+            dl.add_quad_bezier(sx, sy, cx, cy, dx, dy, max(Float32(1.0), Float32(1.6) * z), rgba8_with_alpha(theme.accent_primary, 175))
 
         # Draw nodes
         for ni in range(len(state.nodes)):
             ref nd = state.nodes[ni]
-            var nx = x0 + nd.x * state.zoom + state.pan_x
-            var ny = y + nd.y * state.zoom + state.pan_y
+            var nx = x0 + nd.x * z + state.pan_x
+            var ny = y + nd.y * z + state.pan_y
             var bcol = _badge_color(nd.badge_kind, theme)
             var sel = state.selected_node == ni
             var hov = _gi_hit(mx, my, nx, ny, node_w, node_h)
@@ -699,16 +734,23 @@ def draw_graph_inspector_panel(
                 nx, ny, node_w, node_h,
                 theme.l3_hover if (sel or hov) else theme.l2_card,
                 theme.accent_primary if sel else bcol,
-                Float32(4.0), Float32(1.2), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL,
+                Float32(4.0) * z, Float32(1.2), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL,
             )
-            dl.add_rect(nx + Float32(2.0), ny + Float32(4.0), Float32(3.0), node_h - Float32(8.0), bcol, Float32(1.5))
-            _gi_draw_text(dl, font_slot, ui.font, nd.title, nx + Float32(9.0), ny + Float32(5.0), Float32(10.0), theme.text_primary)
-            _gi_draw_text(dl, font_slot, ui.font, nd.subtitle, nx + Float32(9.0), ny + Float32(20.0), Float32(8.8), theme.text_muted)
-            _gi_draw_text(dl, font_slot, ui.font, nd.badge_text, nx + node_w - Float32(34.0), ny + Float32(5.0), Float32(8.5), bcol)
+            dl.add_rect(nx + Float32(2.0), ny + Float32(4.0) * z, Float32(3.0), max(Float32(4.0), node_h - Float32(8.0) * z), bcol, Float32(1.5))
+            _gi_draw_text(dl, font_slot, ui.font, nd.title, nx + Float32(9.0) * z, ny + Float32(5.0) * z, max(Float32(7.0), Float32(10.0) * z), theme.text_primary)
+            _gi_draw_text(dl, font_slot, ui.font, nd.subtitle, nx + Float32(9.0) * z, ny + Float32(20.0) * z, max(Float32(6.5), Float32(8.8) * z), theme.text_muted)
+            _gi_draw_text(dl, font_slot, ui.font, nd.badge_text, nx + node_w - Float32(34.0) * z, ny + Float32(5.0) * z, max(Float32(6.5), Float32(8.5) * z), bcol)
             if click and hov:
+                hit_any_node = True
                 state.selected_node = ni
                 if state.mode == GRAPH_MODE_WORLD_RECIPE:
                     state.solo_stage_id = nd.id
+
+    if click and canvas_hov and not hit_any_node:
+        state.is_panning = True
+    if down and state.is_panning:
+        state.pan_x += ui.mouse_delta_x
+        state.pan_y += ui.mouse_delta_y
 
     dl.pop_clip()
     y += canvas_h + Float32(6.0)

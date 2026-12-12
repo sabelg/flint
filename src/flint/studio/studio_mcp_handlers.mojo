@@ -1379,6 +1379,9 @@ struct McpServerV2(Movable, McpTransportHandler):
     var session_authenticated: Bool
     var session_auth: McpSessionAuth
     var hmac_auth_enabled: Bool
+    var director_session_id: String
+    var director_stage_id: Int
+    var director_role: UInt8
     var hmac_verified_count: UInt64
     var hmac_rejected_count: UInt64
     var last_auth_error: String
@@ -1461,6 +1464,9 @@ struct McpServerV2(Movable, McpTransportHandler):
         self.session_authenticated = auth_token.byte_length() == 0
         self.session_auth = McpSessionAuth(UInt64(1))
         self.hmac_auth_enabled = False
+        self.director_session_id = String("")
+        self.director_stage_id = -1
+        self.director_role = 0
         self.hmac_verified_count = 0
         self.hmac_rejected_count = 0
         self.last_auth_error = String("")
@@ -1579,8 +1585,9 @@ struct McpServerV2(Movable, McpTransportHandler):
         return -1
 
     def select_client(mut self, key: Int):
-        """Makes `key` the active client: its name, init flag, gate mode and approvals are swapped into
-        the server fields, so approvals for one agent never let another agent's calls through."""
+        """Makes `key` the active client: its name, init flag, gate mode, per-client HMAC auth,
+        bound Director session identity, and approvals are swapped into the server fields, so
+        approvals or auth state for one agent never leak into another client."""
         if key == self.active_client_key:
             return
         var cur = McpClientSession(self.active_client_key, self.gate_mode)
@@ -1589,10 +1596,18 @@ struct McpServerV2(Movable, McpTransportHandler):
         cur.trigger_event_cursor = self.trigger_event_cursor
         cur.turn_allow = self.turn_allow
         cur.protocol_version = self.protocol_version
+        cur.session_auth = self.session_auth.copy()
+        cur.hmac_auth_enabled = self.hmac_auth_enabled
+        cur.session_authenticated = self.session_authenticated
+        cur.director_session_id = self.director_session_id
+        cur.director_stage_id = self.director_stage_id
+        cur.director_role = self.director_role
         swap(cur.once_allow_tools, self.once_allow_tools)
         swap(cur.session_allow_tools, self.session_allow_tools)
         var si = self._find_stored(key)
         var nxt = self.client_sessions.pop(si) if si >= 0 else McpClientSession(key, self.default_gate_mode)
+        if si < 0:
+            nxt.session_authenticated = self.auth_token.byte_length() == 0
         self.client_sessions.append(cur^)
         self.active_client_key = key
         self.client_name = nxt.client_name
@@ -1601,6 +1616,12 @@ struct McpServerV2(Movable, McpTransportHandler):
         self.trigger_event_cursor = nxt.trigger_event_cursor
         self.turn_allow = nxt.turn_allow
         self.protocol_version = nxt.protocol_version
+        self.session_auth = nxt.session_auth.copy()
+        self.hmac_auth_enabled = nxt.hmac_auth_enabled
+        self.session_authenticated = nxt.session_authenticated
+        self.director_session_id = nxt.director_session_id
+        self.director_stage_id = nxt.director_stage_id
+        self.director_role = nxt.director_role
         swap(self.once_allow_tools, nxt.once_allow_tools)
         swap(self.session_allow_tools, nxt.session_allow_tools)
 
@@ -2186,6 +2207,48 @@ struct McpServerV2(Movable, McpTransportHandler):
         """Generates a fresh per-session ephemeral HMAC-SHA256 secret and enforces signed envelopes."""
         self.configure_hmac_auth(McpSessionAuth(seed_entropy, reject_replays))
 
+    def configure_client_hmac_auth(mut self, client_key: Int, var auth: McpSessionAuth):
+        """Configures isolated per-client HMAC-SHA256 auth on `client_key` without overwriting other clients."""
+        if client_key == self.active_client_key:
+            self.configure_hmac_auth(auth^)
+            return
+        var si = self._find_stored(client_key)
+        if si < 0:
+            var sess = McpClientSession(client_key, self.default_gate_mode)
+            sess.session_auth = auth^
+            sess.hmac_auth_enabled = True
+            sess.session_authenticated = False
+            self.client_sessions.append(sess^)
+        else:
+            self.client_sessions[si].session_auth = auth^
+            self.client_sessions[si].hmac_auth_enabled = True
+            self.client_sessions[si].session_authenticated = False
+
+    def bind_client_director_session(
+        mut self,
+        client_key: Int,
+        session_id: String,
+        stage_id: Int,
+        role: UInt8,
+    ):
+        """Binds a `DirectorGraph` `AgentSessionIdentity` to `client_key` for per-session tool authorization."""
+        if client_key == self.active_client_key:
+            self.director_session_id = session_id
+            self.director_stage_id = stage_id
+            self.director_role = role
+            return
+        var si = self._find_stored(client_key)
+        if si < 0:
+            var sess = McpClientSession(client_key, self.default_gate_mode)
+            sess.director_session_id = session_id
+            sess.director_stage_id = stage_id
+            sess.director_role = role
+            self.client_sessions.append(sess^)
+        else:
+            self.client_sessions[si].director_session_id = session_id
+            self.client_sessions[si].director_stage_id = stage_id
+            self.client_sessions[si].director_role = role
+
     def disable_hmac_auth(mut self):
         """Disables HMAC envelope requirement (falls back to optional static `auth_token` dev mode)."""
         self.hmac_auth_enabled = False
@@ -2521,6 +2584,8 @@ struct McpServerV2(Movable, McpTransportHandler):
             or tool_name == "cad.dxf_diff_and_html"
             or tool_name == "cad.dxf_to_brep"
             or tool_name == "studio.render_programmatic_video"
+            or tool_name == "studio.render_product_reel"
+            or tool_name == "assets.build_virtual_mesh"
             or tool_name == "asset.import"
             or tool_name == "asset.list"
             or tool_name == "prefab.spawn"
@@ -5333,6 +5398,10 @@ struct McpServerV2(Movable, McpTransportHandler):
             var raw_wav = doc.text(doc.object_get(args_node, "wav_out"), "")
             var raw_svg = doc.text(doc.object_get(args_node, "svg_out"), "")
             var raw_html = doc.text(doc.object_get(args_node, "preview_html_out"), "")
+            var raw_mp4 = doc.text(doc.object_get(args_node, "mp4_out"), "")
+            var codec_str = doc.text(doc.object_get(args_node, "codec"), "avc1")
+            var use_avc1 = doc.boolean(doc.object_get(args_node, "use_avc1"), codec_str != "mp4v")
+            var mp4_with_audio = doc.boolean(doc.object_get(args_node, "mp4_with_audio"), True)
             var svg_idx = doc.integer(doc.object_get(args_node, "svg_frame"), 0)
 
             var gif_p = String("")
@@ -5340,6 +5409,7 @@ struct McpServerV2(Movable, McpTransportHandler):
             var wav_p = String("")
             var svg_p = String("")
             var html_p = String("")
+            var mp4_p = String("")
             try:
                 if raw_gif.byte_length() > 0:
                     gif_p = sanitize_output_path(self.workspace_root, raw_gif)
@@ -5351,20 +5421,28 @@ struct McpServerV2(Movable, McpTransportHandler):
                     svg_p = sanitize_output_path(self.workspace_root, raw_svg)
                 if raw_html.byte_length() > 0:
                     html_p = sanitize_output_path(self.workspace_root, raw_html)
+                if raw_mp4.byte_length() > 0:
+                    mp4_p = sanitize_output_path(self.workspace_root, raw_mp4)
             except e:
                 return (True, '{"ok":false,"error":' + json_quote("sandbox rejected video output path: " + String(e)) + "}")
 
             var vcfg = VideoRenderConfig(preset, w, h, fps, frames, bpm)
-            var vres = render_programmatic_video(vcfg, gif_p, y4m_p, wav_p, svg_p, svg_idx, html_p)
+            var vres = render_programmatic_video(
+                vcfg, gif_p, y4m_p, wav_p, svg_p, svg_idx, html_p, mp4_p,
+                use_avc1=use_avc1, mp4_with_audio=mp4_with_audio,
+            )
             return (
                 False,
                 '{"ok":' + ("true" if vres.ok else "false")
                 + ',"preset":' + json_quote(vres.preset)
+                + ',"codec":' + json_quote("avc1" if use_avc1 else "mp4v")
                 + ',"frames_rendered":' + String(vres.frames_rendered)
                 + ',"wrote_gif":' + ("true" if vres.wrote_gif else "false")
                 + ',"wrote_y4m":' + ("true" if vres.wrote_y4m else "false")
                 + ',"wrote_wav":' + ("true" if vres.wrote_wav else "false")
                 + ',"wrote_svg":' + ("true" if vres.wrote_svg else "false")
+                + ',"wrote_mp4":' + ("true" if vres.wrote_mp4 else "false")
+                + ',"mp4_bytes":' + String(vres.mp4_bytes)
                 + ',"wrote_preview_html":' + ("true" if vres.wrote_preview_html else "false") + "}",
             )
         if tool_name == "assets.build_virtual_mesh":
@@ -5441,6 +5519,7 @@ struct McpServerV2(Movable, McpTransportHandler):
             var frames = max(8, min(180, doc.integer(doc.object_get(args_node, "frames"), 32)))
             var raw_gif = doc.text(doc.object_get(args_node, "gif_out"), "")
             var raw_y4m = doc.text(doc.object_get(args_node, "y4m_out"), "")
+            var raw_mp4 = doc.text(doc.object_get(args_node, "mp4_out"), "")
             var raw_html = doc.text(doc.object_get(args_node, "html_out"), "")
             var raw_beats = doc.text(doc.object_get(args_node, "beats_out"), "")
             var raw_tl = doc.text(doc.object_get(args_node, "timeline_png_out"), "")
@@ -5473,6 +5552,7 @@ struct McpServerV2(Movable, McpTransportHandler):
 
             var gif_p = String("")
             var y4m_p = String("")
+            var mp4_p = String("")
             var html_p = String("")
             var beats_p = String("")
             var tl_p = String("")
@@ -5481,6 +5561,8 @@ struct McpServerV2(Movable, McpTransportHandler):
                     gif_p = sanitize_output_path(self.workspace_root, raw_gif)
                 if raw_y4m.byte_length() > 0:
                     y4m_p = sanitize_output_path(self.workspace_root, raw_y4m)
+                if raw_mp4.byte_length() > 0:
+                    mp4_p = sanitize_output_path(self.workspace_root, raw_mp4)
                 if raw_html.byte_length() > 0:
                     html_p = sanitize_output_path(self.workspace_root, raw_html)
                 if raw_beats.byte_length() > 0:
@@ -5490,7 +5572,7 @@ struct McpServerV2(Movable, McpTransportHandler):
             except e:
                 return (True, '{"ok":false,"error":' + json_quote("sandbox rejected reel output path: " + String(e)) + "}")
 
-            var rres = render_product_reel(src_mesh, ReelConfig(src_label, w, h, fps, frames), gif_p, y4m_p, html_p, beats_p, tl_p)
+            var rres = render_product_reel(src_mesh, ReelConfig(src_label, w, h, fps, frames), gif_p, y4m_p, html_p, beats_p, tl_p, mp4_p)
             return (
                 False,
                 '{"ok":' + ("true" if rres.ok else "false")
@@ -5500,6 +5582,8 @@ struct McpServerV2(Movable, McpTransportHandler):
                 + ',"shot_count":' + String(rres.shot_count)
                 + ',"wrote_gif":' + ("true" if rres.wrote_gif else "false")
                 + ',"wrote_y4m":' + ("true" if rres.wrote_y4m else "false")
+                + ',"wrote_mp4":' + ("true" if rres.wrote_mp4 else "false")
+                + ',"mp4_bytes":' + String(rres.mp4_bytes)
                 + ',"wrote_html":' + ("true" if rres.wrote_html else "false")
                 + ',"wrote_beats":' + ("true" if rres.wrote_beats else "false")
                 + ',"wrote_timeline_png":' + ("true" if rres.wrote_timeline_png else "false")
@@ -10561,6 +10645,8 @@ struct McpServerV2(Movable, McpTransportHandler):
             g = DirectorGraph.photo_to_lookdev(photo, goal, workspace_trusted=trusted)
         elif wf == "autonomous_bug_hunt":
             g = DirectorGraph.autonomous_bug_hunt(goal, workspace_trusted=trusted)
+        elif wf == "concurrent_studio_pipeline":
+            g = DirectorGraph.concurrent_studio_pipeline(goal, workspace_trusted=trusted)
         else:
             g = DirectorGraph.brief_to_playable(goal, workspace_trusted=trusted)
         var out_json = g.to_json()
@@ -10840,8 +10926,15 @@ struct McpServerV2(Movable, McpTransportHandler):
     ) -> Tuple[Bool, String]:
         if not studio.app.resources.has[AgentCritic]():
             studio.app.insert_resource(AgentCritic())
+        var mem_root = studio.project_root if studio.project_root.byte_length() > 0 else self.workspace_root
+        var mem_dir = (mem_root + "/.flint/memory") if mem_root.byte_length() > 0 else String("")
+        if mem_dir.byte_length() > 0:
+            var c_init = studio.app.resources.get_ptr_mut[AgentCritic]()
+            if c_init and not c_init.value()[unsafe_offset=0].has_baseline:
+                _ = c_init.value()[unsafe_offset=0].load_baselines(mem_dir)
         var auto_rb = doc.boolean(doc.object_get(args_node, "auto_rollback"), True) if args_node >= 0 else True
         var ref_rel = doc.text(doc.object_get(args_node, "reference_path"), "") if args_node >= 0 else String("")
+        var web_rel = doc.text(doc.object_get(args_node, "web_capture_path"), "") if args_node >= 0 else String("")
         var ab_rel = doc.text(doc.object_get(args_node, "ab_output_path"), "") if args_node >= 0 else String("")
         var cap_w = max(64, min(256, doc.integer(doc.object_get(args_node, "width"), 160))) if args_node >= 0 else 160
         var cap_h = max(64, min(256, doc.integer(doc.object_get(args_node, "height"), 96))) if args_node >= 0 else 96
@@ -10926,10 +11019,37 @@ struct McpServerV2(Movable, McpTransportHandler):
                 metrics.has_web_parity = True
                 metrics.web_parity_flip = max(0.0, doc.number(wpf_n, 0.0))
 
+        var web_px = List[UInt32]()
+        var web_w = 0
+        var web_h = 0
+        if web_rel.byte_length() > 0:
+            var wsafe = String("")
+            var wok: Bool
+            try:
+                wsafe = _sanitize_workspace_path(self.workspace_root, web_rel)
+                wok = True
+            except:
+                wok = False
+            if wok:
+                var wimg = decode_png(read_bytes(wsafe))
+                if wimg.valid and wimg.width > 0 and wimg.height > 0:
+                    web_px = wimg.pixels.copy()
+                    web_w = wimg.width
+                    web_h = wimg.height
+
         var c_opt = studio.app.resources.get_ptr_mut[AgentCritic]()
         if not c_opt:
             return (True, '{"ok":false,"error":"critic unavailable"}')
         ref critic = c_opt.value()[unsafe_offset=0]
+        var prev_ht = metrics.hero_thirds_offset
+        var prev_eh = metrics.expected_hash
+        var prev_has_wp = metrics.has_web_parity
+        var prev_wp = metrics.web_parity_flip
+        critic.populate_derived_metrics(metrics, pixels, cap_w, cap_h, web_px, web_w, web_h, prev_eh)
+        metrics.hero_thirds_offset = max(metrics.hero_thirds_offset, prev_ht)
+        if prev_has_wp:
+            metrics.has_web_parity = True
+            metrics.web_parity_flip = max(metrics.web_parity_flip, prev_wp)
         var prev_px = critic.baseline_pixels.copy()
         var prev_w = critic.baseline_w
         var prev_h = critic.baseline_h
@@ -10965,6 +11085,8 @@ struct McpServerV2(Movable, McpTransportHandler):
             if c_upd:
                 c_upd.value()[unsafe_offset=0].baseline_tx_id = cp[0]
                 c_upd.value()[unsafe_offset=0].baseline_step_id = cp[1]
+                if mem_dir.byte_length() > 0:
+                    _ = c_upd.value()[unsafe_offset=0].save_baselines(mem_dir)
         elif verdict.should_rollback and auto_rb:
             rolled_steps = studio.rollback_to_checkpoint(base_tx, base_step)
             if rolled_steps > 0:
@@ -12392,37 +12514,57 @@ struct McpServerV2(Movable, McpTransportHandler):
             if replayed[0]:
                 return _jsonrpc_ok(id_raw, _mcp_tool_result(replayed[1], is_error=False, structured=self._structured()))
 
-        # HARD Director DAG role allowlist & stage turn-budget enforcement (never advisory-only!)
-        var dir_opt = studio.app.resources.get_ptr[DirectorGraph]()
+        # HARD Director DAG role allowlist, session authorization & stage turn-budget enforcement
+        var dir_opt = studio.app.resources.get_ptr_mut[DirectorGraph]()
         if dir_opt:
             ref dgraph = dir_opt.value()[unsafe_offset=0]
-            var active_sid = dgraph.active_running_stage()
-            if active_sid >= 0:
-                var allow_chk = dgraph.check_tool_allowed(active_sid, tname,
-                    doc.text(doc.object_get(args_node, "mode")), doc.text(doc.object_get(args_node, "kind")),
-                    doc.text(doc.object_get(args_node, "field")))
-                if not allow_chk[0]:
-                    var forbid_json = (
-                        '{"ok":false,"forbidden_by_director":true,"stage_id":'
-                        + String(active_sid)
-                        + ',"tool":'
-                        + json_quote(tname)
-                        + ',"error":'
-                        + json_quote(allow_chk[1])
-                        + "}"
-                    )
-                    var fev = McpToolEvent(
-                        seq=ev_seq,
-                        tool_name=tname,
-                        params_json=args_str,
-                        result_json=forbid_json,
-                        elapsed_ms=0.0,
-                        ok=False,
-                        is_mutating=mutating,
-                        blocked_by_gate=True,
-                    )
-                    self._record_tool_event(fev^)
-                    return _jsonrpc_err(id_raw, MCP_ERR_FORBIDDEN, allow_chk[1])
+            var arg_mode = doc.text(doc.object_get(args_node, "mode")) if args_node >= 0 else String("")
+            var arg_kind = doc.text(doc.object_get(args_node, "kind")) if args_node >= 0 else String("")
+            var arg_field = doc.text(doc.object_get(args_node, "field")) if args_node >= 0 else String("")
+            var bound_sid = self.director_session_id
+            var active_sid = self.director_stage_id if self.director_stage_id >= 0 else dgraph.active_running_stage()
+            var has_dir_check = False
+            var allow_chk = (True, String("allowed"))
+            if bound_sid.byte_length() > 0 and dgraph.find_session_index(bound_sid) >= 0:
+                has_dir_check = True
+                allow_chk = dgraph.authorize_session_tool(bound_sid, tname, "", arg_mode, arg_kind, arg_field)
+            elif active_sid >= 0:
+                has_dir_check = True
+                var stage_sess = String("")
+                for dni in range(len(dgraph.nodes)):
+                    if dgraph.nodes[dni].stage_id == active_sid:
+                        stage_sess = dgraph.nodes[dni].session_id
+                        break
+                if (
+                    stage_sess.byte_length() > 0
+                    and dgraph.find_session_index(stage_sess) >= 0
+                    and not dgraph.require_hmac_auth
+                ):
+                    allow_chk = dgraph.authorize_session_tool(stage_sess, tname, "", arg_mode, arg_kind, arg_field)
+                else:
+                    allow_chk = dgraph.check_tool_allowed(active_sid, tname, arg_mode, arg_kind, arg_field)
+            if has_dir_check and not allow_chk[0]:
+                var forbid_json = (
+                    '{"ok":false,"forbidden_by_director":true,"stage_id":'
+                    + String(active_sid)
+                    + ',"tool":'
+                    + json_quote(tname)
+                    + ',"error":'
+                    + json_quote(allow_chk[1])
+                    + "}"
+                )
+                var fev = McpToolEvent(
+                    seq=ev_seq,
+                    tool_name=tname,
+                    params_json=args_str,
+                    result_json=forbid_json,
+                    elapsed_ms=0.0,
+                    ok=False,
+                    is_mutating=mutating,
+                    blocked_by_gate=True,
+                )
+                self._record_tool_event(fev^)
+                return _jsonrpc_err(id_raw, MCP_ERR_FORBIDDEN, allow_chk[1])
 
         # `code.build_status` only finishes a build the gate already let through.
         var gate_ok = tname == "code.build_status" or self._consume_gate_allowance(tname, mutating, args_str)

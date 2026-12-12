@@ -508,8 +508,12 @@ def render_programmatic_video(
     preview_html_out: String = "",
     mp4_out: String = "",
     mp4_quality: Int = -999999,
+    use_avc1: Bool = False,
+    mp4_with_audio: Bool = True,
 ) -> VideoRenderResult:
-    """Renders all frames deterministically and writes any requested `.mp4`, `.gif`, `.y4m`, `.wav`, `.svg`, or `.html`."""
+    """Renders all frames deterministically and writes any requested `.mp4`, `.gif`, `.y4m`, `.wav`, `.svg`, or `.html`.
+    Pass `use_avc1=True` to emit Pure-Mojo H.264/AVC (`avc1`) BT.709 A/V MP4 via `write_mp4_avc1_av_video`,
+    or leave `use_avc1=False` for legacy MJPEG `mp4v` compatibility."""
     var effective_mp4_q = cfg.mp4_quality if mp4_quality == -999999 else mp4_quality
     if (
         not is_valid_video_preset(cfg.preset)
@@ -532,7 +536,7 @@ def render_programmatic_video(
     var effective_mp4_out = mp4_out if mp4_out.byte_length() > 0 else cfg.mp4_out
     var want_mp4 = effective_mp4_out.byte_length() > 0
     var need_raster = gif_out.byte_length() > 0 or y4m_out.byte_length() > 0
-    var stream_mp4 = want_mp4 and not need_raster
+    var stream_mp4 = want_mp4 and (not use_avc1) and (not need_raster)
     var need_all_svg = preview_html_out.byte_length() > 0
     var target_svg_i = max(0, min(n_frames - 1, svg_frame_idx))
 
@@ -583,7 +587,18 @@ def render_programmatic_video(
         if not wrote_y4m:
             ok = False
     if want_mp4:
-        if stream_mp4:
+        if use_avc1:
+            var avc_res: Tuple[Bool, Int]
+            if need_raster and len(raster_frames) == n_frames:
+                var pcm = synthesize_beat_pcm_i16(Float32(n_frames) / Float32(fps), cfg.bpm, 22050) if mp4_with_audio else List[Int16]()
+                avc_res = write_mp4_avc1_video(effective_mp4_out, raster_frames, w, h, fps, pcm, 22050, False)
+            else:
+                avc_res = write_mp4_avc1_av_video(effective_mp4_out, cfg, include_audio=mp4_with_audio)
+            wrote_mp4 = avc_res[0]
+            mp4_bytes = avc_res[1]
+            if not wrote_mp4:
+                ok = False
+        elif stream_mp4:
             if mp4_stream_ok and len(mp4_encoded) == n_frames:
                 var mp4_buf = mux_mp4_mjpeg_frames(mp4_encoded, w, h, fps)
                 var mp4_res = write_mp4_bytes_durable(effective_mp4_out, mp4_buf)

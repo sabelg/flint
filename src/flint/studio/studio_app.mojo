@@ -19,7 +19,17 @@ Implements:
 """
 from flint.studio.source_editor import EmbeddedIde
 from flint.studio import scene_menu
-from flint.studio.autosave import discard_snapshot, recovery_directory, recovery_original, snapshot_original, snapshot_path, write_snapshot
+from flint.studio.autosave import (
+    delta_journal_path,
+    discard_snapshot,
+    read_delta_journal,
+    recovery_directory,
+    recovery_original,
+    snapshot_original,
+    snapshot_path,
+    write_delta_journal,
+    write_snapshot,
+)
 from std.collections import Dict, Optional
 from std.ffi import external_call
 from std.math import abs, acos, asin, ceil, cos, isfinite, isinf, isnan, max, min, sin, sqrt, tan
@@ -2450,6 +2460,7 @@ struct FlintStudioState(Movable):
 
     var dirty: Bool
     var _autosave_pending: Bool
+    var _autosave_base_entity_count: Int
     """Edits since the last autosave (set by `mark_dirty(True)`, cleared by each autosave write)."""
     var quit_requested: Bool
     var confirm_modal_open: Bool
@@ -2867,6 +2878,7 @@ struct FlintStudioState(Movable):
         self.asset_browser_scanned = False
         self.dirty = False
         self._autosave_pending = False
+        self._autosave_base_entity_count = -1
         self.quit_requested = False
         self.confirm_modal_open = False
         self.confirm_modal_action = 0
@@ -5753,13 +5765,15 @@ struct FlintStudioState(Movable):
         return off
 
     def ensure_memory_loaded(mut self, root_override: String = ""):
-        """Ensures `AgentMemoryStore` is instantiated and loaded from `.flint/memory/`."""
+        """Ensures `AgentMemoryStore` and `AgentCritic` ratchet baselines are loaded from `.flint/memory/`."""
         var eff_root = root_override if root_override.byte_length() > 0 else self.project_root
         if eff_root.byte_length() == 0:
             eff_root = self.agent_runtime.workspace_root
+        var mem_dir = String("")
         if not self.app.resources.has[AgentMemoryStore]():
             var store = AgentMemoryStore(eff_root)
             _ = store.load_from_disk(eff_root)
+            mem_dir = store.memory_dir(eff_root)
             self.agent_runtime.memory_digest = store.render_digest()
             self.app.insert_resource(store^)
         else:
@@ -5768,7 +5782,17 @@ struct FlintStudioState(Movable):
                 ref st = mem_opt.value()[unsafe_offset=0]
                 if not st.loaded:
                     _ = st.load_from_disk(eff_root)
+                mem_dir = st.memory_dir(eff_root)
                 self.agent_runtime.memory_digest = st.render_digest()
+        if not self.app.resources.has[AgentCritic]():
+            var critic = AgentCritic()
+            if mem_dir.byte_length() > 0:
+                _ = critic.load_baselines(mem_dir)
+            self.app.insert_resource(critic^)
+        elif mem_dir.byte_length() > 0:
+            var c_opt = self.app.resources.get_ptr_mut[AgentCritic]()
+            if c_opt and not c_opt.value()[unsafe_offset=0].has_baseline:
+                _ = c_opt.value()[unsafe_offset=0].load_baselines(mem_dir)
 
     def _capture_director_checkpoint(mut self, label: String) -> Tuple[UInt64, Int]:
         """Snapshots the live world into `agent_checkpoints` for multi-step Director/Critic rollback."""
@@ -5848,18 +5872,65 @@ struct FlintStudioState(Movable):
             return True
         return False
 
+    def _sync_coop_entity_bindings(mut self):
+        """Binds every live Studio entity's ECS handle to its persistent `editor_id` inside `StudioCoopBridge`
+        so `EDLT` v2 ops and `FLAD` v1 incremental autosave deltas survive crash recovery and peer sync."""
+        self._ensure_editor_ids()
+        for i in range(len(self.entities)):
+            if not self.is_alive_id(i):
+                continue
+            var eh = self.resolve_entity(i)
+            var ed_id = self.editor_id_of(i)
+            if eh.valid() and ed_id != UInt64(0):
+                self.coop_bridge.bind_entity(eh, ed_id)
+
     def ingest_coop_batch(mut self, batch_bytes: List[UInt8]) -> Int:
-        """Applies a remote causal `EDLT` v2 co-op batch directly into Studio's live ECS world."""
+        """Applies a remote causal `EDLT` v2 co-op batch directly into Studio's live ECS world,
+        entity metadata views, and F6 tweak values."""
+        self._sync_coop_entity_bindings()
         var now_ms = UInt64(max(0, Int(self.ui_time_sec * Float32(1000.0))))
         var applied = self.coop_bridge.ingest_remote_batch(self.app.world, batch_bytes, now_ms)
         if applied > 0:
+            # Propagate remote meta names into Studio entity view & ECS metadata
+            for i in range(len(self.entities)):
+                if not self.is_alive_id(i):
+                    continue
+                var eh = self.resolve_entity(i)
+                if eh.valid():
+                    var cid_opt = self.coop_bridge.entity_to_coop.get(eh.to_bits())
+                    if cid_opt:
+                        var nm_opt = self.coop_bridge.entity_meta_names.get(cid_opt.value())
+                        if nm_opt and nm_opt.value().byte_length() > 0:
+                            self.entities[i].name = nm_opt.value()
+                            var mp = self.app.world.get_ptr_mut[StudioEntityMetaComponent](eh)
+                            if mp:
+                                mp.value()[unsafe_offset=0].name = nm_opt.value()
+            self._sync_compat_view()
             self.invalidate_capture_cache()
         return applied
 
+    def drain_coop_outbound_batches(mut self, mtu_bytes: Int = 1180) -> List[List[UInt8]]:
+        """Drains pending local `EDLT` v2 co-op edit batches ready for UDP peer replication."""
+        return self.coop_bridge.drain_outbound_batches(mtu_bytes)
+
+    def selective_undo_local_peer(mut self) -> Bool:
+        """Figma-style selective undo: reverts only this local peer's newest `EDLT` v2 transaction."""
+        var now_ms = UInt64(max(0, Int(self.ui_time_sec * Float32(1000.0))))
+        var res = self.coop_bridge.selective_undo_local(self.app.world, self.undo_stack, now_ms)
+        if res[0]:
+            self._sync_compat_view()
+            self.mark_dirty(True)
+            self.invalidate_capture_cache()
+        return res[0]
+
     def run_live_critic_check(mut self, auto_rollback: Bool = True) -> Bool:
-        """Runs live `AgentCritic.evaluate()` from real scene semantic health + exposure; rolls back multi-step on fail."""
+        """Runs live `AgentCritic.evaluate()` from real scene semantic health + exposure; persists
+        ratchet baselines to `.flint/memory/ratchet.json` on pass and rolls back multi-step on fail."""
+        self.ensure_memory_loaded()
         if not self.app.resources.has[AgentCritic]():
             self.app.insert_resource(AgentCritic())
+        var mem_root = self.project_root if self.project_root.byte_length() > 0 else self.agent_runtime.workspace_root
+        var mem_dir = (mem_root + "/.flint/memory") if mem_root.byte_length() > 0 else String("")
         var health = compute_studio_semantic_health(self)
         var metrics = CriticMetrics()
         metrics.floating_count = health.floating_count
@@ -5880,7 +5951,6 @@ struct FlintStudioState(Movable):
             var exp = compute_image_exposure_ratios(cap_px)
             metrics.clipped_white_ratio = exp[0]
             metrics.crushed_black_ratio = exp[1]
-            metrics.hero_thirds_offset = compute_hero_thirds_offset(cap_px, cap_w, cap_h)
 
         var has_dir = self.app.resources.has[DirectorGraph]()
         var tmp_dir = DirectorGraph()
@@ -5892,6 +5962,7 @@ struct FlintStudioState(Movable):
         var c_opt = self.app.resources.get_ptr_mut[AgentCritic]()
         if not c_opt:
             return False
+        c_opt.value()[unsafe_offset=0].populate_derived_metrics(metrics, cap_px, cap_w, cap_h)
         var res = self.agent_runtime.evaluate_post_turn_critic(
             c_opt.value()[unsafe_offset=0],
             metrics,
@@ -5917,6 +5988,8 @@ struct FlintStudioState(Movable):
             if c_upd:
                 c_upd.value()[unsafe_offset=0].baseline_tx_id = cp[0]
                 c_upd.value()[unsafe_offset=0].baseline_step_id = cp[1]
+                if mem_dir.byte_length() > 0:
+                    _ = c_upd.value()[unsafe_offset=0].save_baselines(mem_dir)
             if has_dir and next_stage >= 0 and self.agent_runtime.agent_configured():
                 _ = self.dispatch_director_stage(next_stage)
             return True
@@ -5930,10 +6003,17 @@ struct FlintStudioState(Movable):
             self.ensure_memory_loaded()
             var mem_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
             if mem_opt:
-                var rem = verdict.remediation[0] if len(verdict.remediation) > 0 else String("critic regression")
+                var rem = String("")
+                for ri in range(len(verdict.remediation)):
+                    if ri > 0:
+                        rem += "; "
+                    rem += verdict.remediation[ri]
+                if rem.byte_length() == 0:
+                    rem = String("critic regression")
                 _ = mem_opt.value()[unsafe_offset=0].record_approval_decision(False, "critic.ratchet", rem)
                 if mem_opt.value()[unsafe_offset=0].workspace_root.byte_length() > 0:
                     _ = mem_opt.value()[unsafe_offset=0].save_to_disk()
+                self.agent_runtime.memory_digest = mem_opt.value()[unsafe_offset=0].render_digest()
         if has_dir and next_stage >= 0 and self.agent_runtime.agent_configured():
             _ = self.dispatch_director_stage(next_stage)
         return False
@@ -6305,12 +6385,14 @@ struct FlintStudioState(Movable):
             self.gallery_play_hud_active = True
 
     def text_input_request(self) -> Tuple[Bool, RectF]:
-        """Whether a Studio text field holds the keyboard (UI text fields, the command palette, the
-        agent prompt, the TurboMojo terminal) and its caret in UI pixels, for the platform IME."""
-        if self.source_editor.visible:
+        """Whether a Studio text field holds the keyboard (UI text fields, the CodeDrawer editor,
+        the command palette, the agent prompt, the TurboMojo terminal) and its caret in UI pixels."""
+        if self.source_editor.visible or self.source_editor.docked_mode:
             return (True, RectF(Float32(8.0), Float32(8.0), Float32(2.0), Float32(18.0)))
         if self.command_palette.is_open:
             return (True, self.command_palette.caret_rect)
+        if self.code_drawer.has_keyboard_focus:
+            return (True, self.code_drawer.caret_rect)
         if self.ui_ctx.wants_text_input():
             return (True, self.ui_ctx.text_caret_rect)
         if self.agent_panel.wants_keyboard():
@@ -8068,24 +8150,47 @@ struct FlintStudioState(Movable):
             _ = remove_file(p)
 
     def write_autosave(mut self) -> Bool:
-        """Writes the current world to `autosave_path()` without touching `scene_file_path` or the dirty
-        flag, so a crash loses at most one autosave interval of work. The write is durable (tmp + fsync
-        + rename) and the file records which scene path it belongs to."""
+        """Writes an incremental `FLAD` v1 delta journal when a base autosave snapshot already exists
+        and pending `EDLT` v2 ops are available (compacting back to a full `.flscnb` snapshot every
+        32 delta frames or on first autosave)."""
         var target = self.autosave_path()
         var parent = parent_directory(target)
         if parent.byte_length() > 0 and parent != ".":
             _ = make_dirs(parent)
+        var src = self.autosave_source_path()
+
+        # Incremental FLAD v1 delta fast-path: avoid full-world LZ4 snapshots on small transform/meta edits!
+        _ = self.coop_bridge.flush_incremental_autosave()
+        var live_ent_cnt = self.live_entity_count()
+        if (
+            src.byte_length() > 0
+            and file_size(target) > 0
+            and self._autosave_base_entity_count == live_ent_cnt
+            and self.coop_bridge.autosave_journal.frame_count() > 0
+            and self.coop_bridge.autosave_journal.frame_count() <= 32
+        ):
+            if write_delta_journal(self.project_root, src, self.coop_bridge.autosave_journal):
+                self.coop_bridge.outbound_ops.clear()
+                self.last_autosave_path = delta_journal_path(self.project_root, src)
+                self._autosave_pending = False
+                return True
+
         var payload = self.scene.save_flscnb_bytes(self.app.world, self.registry)
         if len(payload) == 0:
             return False
-        var src = self.autosave_source_path()
         var wrapped = Self._wrap_autosave(src, payload)
         if src.byte_length() > 0:
             # Publishes the `.origin` identity first, then the snapshot (both durable).
             if not write_snapshot(self.project_root, src, wrapped):
                 return False
+            var jp = delta_journal_path(self.project_root, src)
+            if file_size(jp) >= 0:
+                _ = remove_file(jp)
         elif not write_file_durable(target, wrapped):
             return False
+        self.coop_bridge.autosave_journal.clear(self.state_hash())
+        self.coop_bridge.outbound_ops.clear()
+        self._autosave_base_entity_count = live_ent_cnt
         self.last_autosave_path = target
         self._autosave_pending = False
         return True
@@ -8115,7 +8220,14 @@ struct FlintStudioState(Movable):
             return False
         var p = self.autosave_path()
         if file_size(p) > 0:
-            return self.load_scene_file(p, recovery=True)
+            var ok = self.load_scene_file(p, recovery=True)
+            if ok:
+                var src = self.autosave_source_path()
+                var dj = read_delta_journal(self.project_root, src)
+                if dj[0]:
+                    for bi in range(len(dj[1])):
+                        _ = self.ingest_coop_batch(dj[1][bi])
+            return ok
         # Nothing for this scene: offer the newest recoverable scene of the project (a crash while
         # editing another level). The work comes back under that scene's own path, still dirty.
         var current = self.autosave_source_path()
@@ -8126,7 +8238,13 @@ struct FlintStudioState(Movable):
         if self.dirty and not self.write_autosave():
             self.push_toast("Recover refused: the current scene's unsaved work could not be autosaved", 2, 4.0)
             return False
-        return self.load_scene_file(snapshot_path(self.project_root, original), recovered_original=original)
+        var ok = self.load_scene_file(snapshot_path(self.project_root, original), recovered_original=original)
+        if ok:
+            var dj = read_delta_journal(self.project_root, original)
+            if dj[0]:
+                for bi in range(len(dj[1])):
+                    _ = self.ingest_coop_batch(dj[1][bi])
+        return ok
 
     def _untitled_save_suggestion(self) -> String:
         return untitled_save_suggestion(self.project_root)
@@ -8493,6 +8611,7 @@ struct FlintStudioState(Movable):
         if is_recovery:
             self.mark_dirty(True)
             self._autosave_pending = False  # the recovered autosave is already the latest snapshot
+            self._autosave_base_entity_count = self.live_entity_count()
             if recovered_original.byte_length() > 0:
                 self.push_toast("Recovered unsaved edits for " + recovered_original + ". Save to keep them", 0, 4.0)
             else:
@@ -10977,6 +11096,11 @@ struct FlintStudioState(Movable):
                 and self.undo_stack[len(self.undo_stack) - 1].entity_id == entity_id
                 and self.undo_stack[len(self.undo_stack) - 1].coalesce_key == coalesce_key
             )
+            var before_pos = self.entities[entity_id].translation
+            var before_rot = self.entities[entity_id].rotation
+            var before_scale = self.entities[entity_id].scale
+            var before_name = self.entities[entity_id].name
+            var after_name = updated_view.name
             var before_delta = List[UInt8]() if can_coalesce_delta else self._capture_entity_delta_blob(entity_id)
             if not self._apply_view_to_world(entity_id, updated_view, skip_collider_rb=True):
                 return False
@@ -10991,6 +11115,21 @@ struct FlintStudioState(Movable):
                 label,
                 coalesce_key=coalesce_key,
             )
+            var eh = self.resolve_entity(entity_id)
+            if eh.valid() and len(self.undo_stack) > 0:
+                var ed_id = self.editor_id_of(entity_id)
+                if ed_id != UInt64(0):
+                    self.coop_bridge.bind_entity(eh, ed_id)
+                var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
+                var last_i = len(self.undo_stack) - 1
+                if after_name != before_name:
+                    _ = self.coop_bridge.stamp_existing_tx_meta_edit(
+                        eh, before_name, after_name, now_ms, self.undo_stack[last_i]
+                    )
+                else:
+                    _ = self.coop_bridge.stamp_existing_tx_transform_edit(
+                        self.app.world, eh, before_pos, before_rot, before_scale, now_ms, self.undo_stack[last_i]
+                    )
             return True
 
         var can_coalesce = (
@@ -11258,6 +11397,7 @@ struct FlintStudioState(Movable):
             mx, my, piv[1], self.gizmo_mode, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
             self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.fov_y_deg,
             target_px=GIZMO_TARGET_PX * s, gizmo_rot=self.selection_gizmo_rotation(), px_scale=s,
+            is_ortho=self.cam_ortho, ortho_half_height=self.cam_ortho_half_height,
         )
 
     def gizmo_try_begin(mut self, mx: Float32, my: Float32) -> Bool:
@@ -11272,7 +11412,14 @@ struct FlintStudioState(Movable):
         self.gz_mode = self.gizmo_mode
         self.gz_seq_counter += 1
         self.gz_seq = GIZMO_DRAG_SEQ_TAG | self.gz_seq_counter
-        self.gz_start_ray = self.viewport_xf.ray_phys(mx, my, self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.fov_y_deg)
+        self.gz_start_ray = (
+            ViewportRay.from_screen_ortho(
+                mx, my, Float32(0.0), Float32(0.0), self.viewport_xf.proj_phys_w(), self.viewport_xf.proj_phys_h(),
+                self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.cam_ortho_half_height,
+            )
+            if self.cam_ortho
+            else self.viewport_xf.ray_phys(mx, my, self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.fov_y_deg)
+        )
         self.gz_prev_ray = self.gz_start_ray
         self.gz_start_pivot = piv[1]
         self.gz_rot = self.selection_gizmo_rotation()
@@ -11300,11 +11447,22 @@ struct FlintStudioState(Movable):
             return False  # a press without motion changes nothing: no undo entry, no dirty flag
         var snaps = self.gz_snaps.copy()
         var vx = self.viewport_xf
-        var cur = vx.ray_phys(mx, my, self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.fov_y_deg)
+        var cur = (
+            ViewportRay.from_screen_ortho(
+                mx, my, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
+                self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.cam_ortho_half_height,
+            )
+            if self.cam_ortho
+            else vx.ray_phys(mx, my, self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.fov_y_deg)
+        )
         var piv = self.gz_start_pivot
         var rot = self.gz_rot
         var h = self.gz_handle
-        var wscale = gizmo_world_scale(piv, self.cam_pos, self.cam_fwd, self.fov_y_deg, Int(vx.proj_phys_h()), GIZMO_TARGET_PX * vx.ui_scale)
+        var wscale = (
+            gizmo_world_scale_ortho(self.cam_ortho_half_height, Int(vx.proj_phys_h()), GIZMO_TARGET_PX * vx.ui_scale)
+            if self.cam_ortho
+            else gizmo_world_scale(piv, self.cam_pos, self.cam_fwd, self.fov_y_deg, Int(vx.proj_phys_h()), GIZMO_TARGET_PX * vx.ui_scale)
+        )
         var lim = gizmo_drag_param_limit(wscale)
         if self.gz_mode == GIZMO_MODE_TRANSLATE:
             # A frame whose ray misses the axis / plane (parallel, or behind the camera) keeps the last
@@ -11364,9 +11522,16 @@ struct FlintStudioState(Movable):
         # Scale
         var sf = self.gz_last_sf
         if h == GIZMO_SCALE_UNIFORM:
-            var c = project_world_to_viewport(
-                piv, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
-                self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.fov_y_deg,
+            var c = (
+                project_world_to_viewport_ortho(
+                    piv, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
+                    self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.cam_ortho_half_height,
+                )
+                if self.cam_ortho
+                else project_world_to_viewport(
+                    piv, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
+                    self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.fov_y_deg,
+                )
             )
             if c[3]:
                 var f = gizmo_uniform_scale_screen(self.gz_start_mx, self.gz_start_my, mx, my, c[0], c[1])
@@ -11598,6 +11763,8 @@ struct FlintStudioState(Movable):
         if panel.w <= Float32(1.0) or panel.h <= Float32(1.0):
             panel = RectF(0.0, 0.0, self._last_screen_w, self._last_screen_h)
         _ = self.offscreen_viewport.resize_if_needed(panel, self.viewport_xf.ui_scale)
+        var off_xf = ViewportTransform.from_offscreen_panel(panel, self.viewport_xf.ui_scale)
+        self.offscreen_viewport.panel_rect = off_xf.panel
         self.quad_view.focus_target = self.cam_target
         self.quad_view.ortho_half_height = self.cam_ortho_half_height
         self.quad_view.sync_layout(
@@ -13076,6 +13243,7 @@ struct FlintStudioState(Movable):
 
     def _sync_art_camera_to_render_plugin(mut self):
         var ed_exp = self.art_env.exposure if self.art_env.has_override else Float32(1.08)
+        var ortho_h = (self.cam_ortho_half_height * Float32(2.0)) if self.cam_ortho else Float32(0.0)
         var ed_cam = RenderCameraPacket(
             self.cam_pos,
             self.cam_pos + self.cam_fwd * Float32(10.0),
@@ -13084,6 +13252,7 @@ struct FlintStudioState(Movable):
             self.near_z,
             Float32(1000.0),
             ed_exp,
+            ortho_height=ortho_h,
         )
         var rps_opt = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
         if rps_opt:

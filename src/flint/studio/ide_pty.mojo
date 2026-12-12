@@ -243,6 +243,23 @@ struct IdePty(Movable):
                 rest.append(self.pending[i])
             self.pending = rest^
 
+    def poll_nonblocking_into_scrollback(mut self, max_reads: Int = 8) -> Int:
+        """Non-blocking PTY drain into the circular scrollback ring (zero sleep, safe per UI frame)."""
+        if self.fd < 0:
+            return 0
+        var buf = List[UInt8](length=4096, fill=0)
+        var total_lines = 0
+        for _ in range(max(1, max_reads)):
+            var n = external_call["read", Int](self.fd, buf.unsafe_ptr(), len(buf))
+            if n <= 0:
+                _ = self.reap()
+                break
+            var chunk = List[UInt8](capacity=n)
+            for i in range(n):
+                chunk.append(buf[i])
+            total_lines += self.ingest_output_bytes(chunk)
+        return total_lines
+
     def reap(mut self, wait: Bool = False) -> Bool:
         if self.pid <= 0:
             return True

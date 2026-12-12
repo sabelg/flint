@@ -13,9 +13,16 @@ CPU SIMD rasterizer). Integrates:
 - Live `[Build & Hot-Reload]` status pill with `PRIM_ARC` progress spinner & error badge
 """
 from std.collections import Dict, List
-from std.math import max, min
+from std.ffi import external_call
+from std.math import abs, max, min
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
+from flint.devtools.job_runner import (
+    ChildExecPrelude,
+    child_exec_prelude,
+    reap_child,
+    signal_process_group,
+)
 from flint.devtools.diff_view import (
     DIFF_ROW_HEADER,
     DIFF_ROW_NEW,
@@ -58,6 +65,7 @@ from flint.devtools.problems import (
 from flint.platform.input import InputState
 from flint.platform.os import file_stamp, get_time, is_symlink, read_bytes, real_path, write_file_durable
 from flint.render.font import SdfFont
+from flint.ui.flexbox_dock import RectF
 from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL, UiDrawList
 from flint.ui.icons import draw_studio_chevron, draw_studio_icon
 from flint.ui.theme import (
@@ -711,6 +719,15 @@ struct CodeDrawer(Movable):
     var symbols: SymbolIndex
     var lsp: LspClient
     var has_keyboard_focus: Bool
+    var caret_rect: RectF
+    var clipboard_text: String
+    var clipboard_dirty: Bool
+    var completion_popup_open: Bool
+    var completion_selected: Int
+    var hover_popup_open: Bool
+    var lsp_stdin_fd: Int32
+    var lsp_stdout_fd: Int32
+    var lsp_pid: Int32
     var last_hit_count: Int
     var visible_rows: Int
     """Code rows visible in the last drawn body (used by `jump_to_line`)."""
@@ -738,12 +755,60 @@ struct CodeDrawer(Movable):
         self.symbols = SymbolIndex()
         self.lsp = LspClient()
         self.has_keyboard_focus = False
+        self.caret_rect = RectF(Float32(0.0), Float32(0.0), Float32(2.0), Float32(18.0))
+        self.clipboard_text = String("")
+        self.clipboard_dirty = False
+        self.completion_popup_open = False
+        self.completion_selected = 0
+        self.hover_popup_open = False
+        self.lsp_stdin_fd = -1
+        self.lsp_stdout_fd = -1
+        self.lsp_pid = -1
         self.last_hit_count = 0
         self.visible_rows = 12
         self.pending_close_tab = -1
         self.last_error = ""
         self.last_disk_poll = -1.0e9
         self.mirrored_source_hash = List[UInt64](length=4, fill=UInt64(0))
+
+    def __moveinit__(out self, deinit existing: Self):
+        self.tabs = existing.tabs^
+        self.active_tab = existing.active_tab
+        self.view_mode = existing.view_mode
+        self.problems_open = existing.problems_open
+        self.problems_height = existing.problems_height
+        self.problems_scroll = existing.problems_scroll
+        self.build_status = existing.build_status
+        self.build_generation = existing.build_generation
+        self.build_error_count = existing.build_error_count
+        self.build_warning_count = existing.build_warning_count
+        self.build_label = existing.build_label^
+        self.highlighter = existing.highlighter^
+        self.problems = existing.problems^
+        self.symbols = existing.symbols^
+        self.lsp = existing.lsp^
+        self.has_keyboard_focus = existing.has_keyboard_focus
+        self.caret_rect = existing.caret_rect
+        self.clipboard_text = existing.clipboard_text^
+        self.clipboard_dirty = existing.clipboard_dirty
+        self.completion_popup_open = existing.completion_popup_open
+        self.completion_selected = existing.completion_selected
+        self.hover_popup_open = existing.hover_popup_open
+        self.lsp_stdin_fd = existing.lsp_stdin_fd
+        self.lsp_stdout_fd = existing.lsp_stdout_fd
+        self.lsp_pid = existing.lsp_pid
+        self.last_hit_count = existing.last_hit_count
+        self.visible_rows = existing.visible_rows
+        self.pending_close_tab = existing.pending_close_tab
+        self.last_error = existing.last_error^
+        self.last_disk_poll = existing.last_disk_poll
+        self.mirrored_source_hash = existing.mirrored_source_hash^
+        existing.lsp_stdin_fd = -1
+        existing.lsp_stdout_fd = -1
+        existing.lsp_pid = -1
+
+    def __deinit__(deinit self):
+        self.stop_lsp_process()
 
     def find_tab(self, path: String) -> Int:
         if path.byte_length() == 0:
@@ -923,6 +988,283 @@ struct CodeDrawer(Movable):
             return -1
         ref tab = self.tabs[self.active_tab]
         return self.lsp.send_hover(tab.path, tab.cursor_line, tab.cursor_col)
+
+    def start_lsp_process(mut self, root_path: String, server_cmd: String = "mojo-lsp-server") -> Bool:
+        """Spawns `server_cmd` over non-blocking POSIX pipes and sends LSP `initialize` + `didOpen`."""
+        self.stop_lsp_process()
+        var in_pipe: Array[Int32, 2] = [-1, -1]
+        var out_pipe: Array[Int32, 2] = [-1, -1]
+        if external_call["pipe", Int32](Pointer(to=in_pipe)) != 0:
+            return False
+        if external_call["pipe", Int32](Pointer(to=out_pipe)) != 0:
+            _ = external_call["close", Int32](in_pipe[0])
+            _ = external_call["close", Int32](in_pipe[1])
+            return False
+        var prog = List[UInt8](capacity=server_cmd.byte_length() + 1)
+        for b in server_cmd.as_bytes():
+            prog.append(b)
+        prog.append(0)
+        var argv = List[Int](length=2, fill=0)
+        argv[0] = Int(prog.unsafe_ptr())
+        var prelude = ChildExecPrelude()
+        var pid = external_call["fork", Int32]()
+        if pid == 0:
+            child_exec_prelude(prelude, new_group=True)
+            _ = external_call["dup2", Int32](in_pipe[0], Int32(0))
+            _ = external_call["dup2", Int32](out_pipe[1], Int32(1))
+            _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
+            _ = external_call["execvp", Int32](prog.unsafe_ptr(), argv.unsafe_ptr())
+            external_call["_exit", NoneType](Int32(127))
+        _ = prog[0]
+        _ = argv[0]
+        _ = prelude.sigdfl[0]
+        _ = external_call["close", Int32](in_pipe[0])
+        _ = external_call["close", Int32](out_pipe[1])
+        if pid < 0:
+            _ = external_call["close", Int32](in_pipe[1])
+            _ = external_call["close", Int32](out_pipe[0])
+            return False
+        self.lsp_stdin_fd = in_pipe[1]
+        self.lsp_stdout_fd = out_pipe[0]
+        self.lsp_pid = pid
+        # Set CLOEXEC + O_NONBLOCK on both parent pipe ends
+        _ = external_call["fcntl", Int32](self.lsp_stdin_fd, Int32(2), Int32(1))
+        _ = external_call["fcntl", Int32](self.lsp_stdout_fd, Int32(2), Int32(1))
+        var fl_in = external_call["fcntl", Int32](self.lsp_stdin_fd, Int32(3), Int32(0))
+        if fl_in >= 0:
+            _ = external_call["fcntl", Int32](self.lsp_stdin_fd, Int32(4), fl_in | Int32(2048))
+        var fl_out = external_call["fcntl", Int32](self.lsp_stdout_fd, Int32(3), Int32(0))
+        if fl_out >= 0:
+            _ = external_call["fcntl", Int32](self.lsp_stdout_fd, Int32(4), fl_out | Int32(2048))
+        _ = self.lsp_initialize(root_path)
+        _ = self.poll_lsp_frame()
+        return True
+
+    def stop_lsp_process(mut self):
+        if self.lsp_stdin_fd >= 0:
+            _ = external_call["close", Int32](self.lsp_stdin_fd)
+            self.lsp_stdin_fd = -1
+        if self.lsp_stdout_fd >= 0:
+            _ = external_call["close", Int32](self.lsp_stdout_fd)
+            self.lsp_stdout_fd = -1
+        if self.lsp_pid > 0:
+            signal_process_group(self.lsp_pid, Int32(15))
+            var rr = reap_child(self.lsp_pid, block=False)
+            if not rr[0]:
+                signal_process_group(self.lsp_pid, Int32(9))
+                _ = reap_child(self.lsp_pid, block=True)
+            self.lsp_pid = -1
+
+    def poll_lsp_frame(mut self) -> Int:
+        """Non-blocking per-frame LSP pump: flushes outbound JSON-RPC frames and reads available stdout."""
+        if self.lsp_stdin_fd >= 0 and len(self.lsp.outbound_queue) > 0:
+            var out_msgs = self.lsp.drain_outbound()
+            for mi in range(len(out_msgs)):
+                var mb = out_msgs[mi].as_bytes()
+                if len(mb) > 0:
+                    var tmp = List[UInt8](capacity=len(mb))
+                    for bi in range(len(mb)):
+                        tmp.append(mb[bi])
+                    _ = external_call["write", Int](self.lsp_stdin_fd, tmp.unsafe_ptr(), len(tmp))
+        if self.lsp_stdout_fd < 0:
+            return 0
+        var buf = List[UInt8](length=4096, fill=0)
+        var parsed_total = 0
+        for _ in range(4):
+            var n = external_call["read", Int](self.lsp_stdout_fd, buf.unsafe_ptr(), len(buf))
+            if n <= 0:
+                if self.lsp_pid > 0:
+                    var rr = reap_child(self.lsp_pid, block=False)
+                    if rr[0]:
+                        self.lsp_pid = -1
+                        if self.lsp_stdout_fd >= 0:
+                            _ = external_call["close", Int32](self.lsp_stdout_fd)
+                            self.lsp_stdout_fd = -1
+                break
+            var chunk = List[UInt8](capacity=n)
+            for i in range(n):
+                chunk.append(buf[i])
+            parsed_total += self.lsp_feed_bytes(chunk)
+        return parsed_total
+
+    def clear_selection(mut self):
+        if self._valid(self.active_tab):
+            self.tabs[self.active_tab].sel_anchor_line = -1
+            self.tabs[self.active_tab].sel_anchor_col = 0
+
+    def has_selection(self) -> Bool:
+        if not self._valid(self.active_tab):
+            return False
+        ref tab = self.tabs[self.active_tab]
+        return tab.sel_anchor_line >= 0 and (
+            tab.sel_anchor_line != tab.cursor_line or tab.sel_anchor_col != tab.cursor_col
+        )
+
+    def _begin_selection_if_needed(mut self, extend_sel: Bool):
+        if not self._valid(self.active_tab):
+            return
+        if extend_sel:
+            if self.tabs[self.active_tab].sel_anchor_line < 0:
+                self.tabs[self.active_tab].sel_anchor_line = self.tabs[self.active_tab].cursor_line
+                self.tabs[self.active_tab].sel_anchor_col = self.tabs[self.active_tab].cursor_col
+        else:
+            self.tabs[self.active_tab].sel_anchor_line = -1
+            self.tabs[self.active_tab].sel_anchor_col = 0
+
+    def move_cursor_left(mut self, extend_sel: Bool = False):
+        if not self._valid(self.active_tab):
+            return
+        self._begin_selection_if_needed(extend_sel)
+        var idx = self.active_tab
+        var ln = max(0, min(len(self.tabs[idx].lines) - 1, self.tabs[idx].cursor_line))
+        var col = max(0, self.tabs[idx].cursor_col)
+        if col > 0 and ln < len(self.tabs[idx].lines):
+            var b = self.tabs[idx].lines[ln].as_bytes()
+            var nc = min(col, len(b)) - 1
+            while nc > 0 and (b[nc] & 0xC0) == 0x80:
+                nc -= 1
+            self.tabs[idx].cursor_col = nc
+        elif ln > 0:
+            self.tabs[idx].cursor_line = ln - 1
+            self.tabs[idx].cursor_col = self.tabs[idx].lines[ln - 1].byte_length()
+        self._ensure_cursor_visible()
+
+    def move_cursor_right(mut self, extend_sel: Bool = False):
+        if not self._valid(self.active_tab):
+            return
+        self._begin_selection_if_needed(extend_sel)
+        var idx = self.active_tab
+        if len(self.tabs[idx].lines) == 0:
+            return
+        var ln = max(0, min(len(self.tabs[idx].lines) - 1, self.tabs[idx].cursor_line))
+        var b = self.tabs[idx].lines[ln].as_bytes()
+        var col = max(0, min(len(b), self.tabs[idx].cursor_col))
+        if col < len(b):
+            var nc = col + 1
+            while nc < len(b) and (b[nc] & 0xC0) == 0x80:
+                nc += 1
+            self.tabs[idx].cursor_col = nc
+        elif ln + 1 < len(self.tabs[idx].lines):
+            self.tabs[idx].cursor_line = ln + 1
+            self.tabs[idx].cursor_col = 0
+        self._ensure_cursor_visible()
+
+    def move_cursor_home(mut self, extend_sel: Bool = False):
+        if not self._valid(self.active_tab):
+            return
+        self._begin_selection_if_needed(extend_sel)
+        self.tabs[self.active_tab].cursor_col = 0
+
+    def move_cursor_end(mut self, extend_sel: Bool = False):
+        if not self._valid(self.active_tab):
+            return
+        self._begin_selection_if_needed(extend_sel)
+        var idx = self.active_tab
+        if len(self.tabs[idx].lines) == 0:
+            return
+        var ln = max(0, min(len(self.tabs[idx].lines) - 1, self.tabs[idx].cursor_line))
+        self.tabs[idx].cursor_col = self.tabs[idx].lines[ln].byte_length()
+
+    def _selection_range(self) -> Tuple[Int, Int, Int, Int]:
+        """Returns normalized `(start_line, start_col, end_line, end_col)`."""
+        if not self._valid(self.active_tab):
+            return (0, 0, 0, 0)
+        ref tab = self.tabs[self.active_tab]
+        var a_l = tab.sel_anchor_line
+        var a_c = tab.sel_anchor_col
+        var b_l = tab.cursor_line
+        var b_c = tab.cursor_col
+        if a_l < 0:
+            return (b_l, b_c, b_l, b_c)
+        if a_l < b_l or (a_l == b_l and a_c <= b_c):
+            return (a_l, a_c, b_l, b_c)
+        return (b_l, b_c, a_l, a_c)
+
+    def selected_text(self) -> String:
+        if not self.has_selection():
+            return String("")
+        var idx = self.active_tab
+        var rng = self._selection_range()
+        var s_l = max(0, min(len(self.tabs[idx].lines) - 1, rng[0]))
+        var e_l = max(0, min(len(self.tabs[idx].lines) - 1, rng[2]))
+        if s_l == e_l:
+            var line = self.tabs[idx].lines[s_l]
+            var c0 = max(0, min(line.byte_length(), rng[1]))
+            var c1 = max(c0, min(line.byte_length(), rng[3]))
+            return String(line[byte=c0:c1])
+        var first = self.tabs[idx].lines[s_l]
+        var out = String(first[byte=max(0, min(first.byte_length(), rng[1])) : first.byte_length()])
+        for l in range(s_l + 1, e_l):
+            out += "\n" + self.tabs[idx].lines[l]
+        var last = self.tabs[idx].lines[e_l]
+        out += "\n" + String(last[byte=0 : max(0, min(last.byte_length(), rng[3]))])
+        return out^
+
+    def delete_selection(mut self) -> Bool:
+        if not self.has_selection():
+            return False
+        var idx = self.active_tab
+        var rng = self._selection_range()
+        var s_l = max(0, min(len(self.tabs[idx].lines) - 1, rng[0]))
+        var e_l = max(0, min(len(self.tabs[idx].lines) - 1, rng[2]))
+        var first = self.tabs[idx].lines[s_l]
+        var last = self.tabs[idx].lines[e_l]
+        var c0 = max(0, min(first.byte_length(), rng[1]))
+        var c1 = max(0, min(last.byte_length(), rng[3]))
+        self.tabs[idx].undo_texts.append(self.tabs[idx].text)
+        self.tabs[idx].redo_texts.clear()
+        var merged = String(first[byte=0:c0]) + String(last[byte=c1 : last.byte_length()])
+        var new_lines = List[String](capacity=len(self.tabs[idx].lines) - (e_l - s_l))
+        for i in range(len(self.tabs[idx].lines)):
+            if i == s_l:
+                new_lines.append(merged)
+            elif i < s_l or i > e_l:
+                new_lines.append(self.tabs[idx].lines[i])
+        self.tabs[idx].lines = new_lines^
+        self.tabs[idx].cursor_line = s_l
+        self.tabs[idx].cursor_col = c0
+        self.clear_selection()
+        self._commit_tab_edit(idx)
+        return True
+
+    def copy_selection(mut self) -> String:
+        var s = self.selected_text()
+        if s.byte_length() > 0:
+            self.clipboard_text = s
+            self.clipboard_dirty = True
+        return s^
+
+    def cut_selection(mut self) -> String:
+        var s = self.copy_selection()
+        if s.byte_length() > 0:
+            _ = self.delete_selection()
+        return s^
+
+    def paste_text(mut self, clip: String) -> Bool:
+        if not self._valid(self.active_tab) or clip.byte_length() == 0:
+            return False
+        if self.has_selection():
+            _ = self.delete_selection()
+        var parts = clip.split("\n")
+        for i in range(len(parts)):
+            if i > 0:
+                _ = self.insert_newline_at_cursor()
+            var p = String(parts[i])
+            if p.byte_length() > 0:
+                _ = self.insert_text_at_cursor(p)
+        return True
+
+    def accept_selected_completion(mut self) -> Bool:
+        if not self.completion_popup_open or len(self.lsp.last_completions) == 0:
+            return False
+        var ci = max(0, min(len(self.lsp.last_completions) - 1, self.completion_selected))
+        var txt = self.lsp.last_completions[ci].insert_text
+        if txt.byte_length() == 0:
+            txt = self.lsp.last_completions[ci].label
+        self.completion_popup_open = False
+        if self.has_selection():
+            _ = self.delete_selection()
+        return self.insert_text_at_cursor(txt)
 
     def open_source(
         mut self,
@@ -1398,6 +1740,7 @@ struct CodeDrawer(Movable):
         """Draws the complete GPU-rendered Code/Diff/Problems drawer and processes pointer/keyboard input."""
         var action = CodeDrawerAction(CODE_ACT_NONE)
         self.last_hit_count = 0
+        _ = self.poll_lsp_frame()
         if w < Float32(64.0) or h < Float32(64.0):
             return action^
 
@@ -1809,22 +2152,101 @@ struct CodeDrawer(Movable):
                     0, self.tabs[self.active_tab].scroll_line + delta
                 )
             if self.has_keyboard_focus and self.view_mode == CODE_MODE_SOURCE:
+                var ctrl = inp.key_down(341) or inp.key_down(345)
+                var shift = inp.key_down(340) or inp.key_down(344)
                 var last_ln = max(0, len(self.tabs[self.active_tab].lines) - 1)
-                var cur = self.tabs[self.active_tab].cursor_line
-                var moved = True
-                if inp.key_pressed(265):  # Up
-                    cur -= 1
-                elif inp.key_pressed(264):  # Down
-                    cur += 1
+                if inp.key_pressed(256):  # Escape
+                    self.completion_popup_open = False
+                    self.hover_popup_open = False
+                    self.clear_selection()
+                elif ctrl and inp.key_pressed(90):  # Ctrl+Z / Ctrl+Shift+Z
+                    if shift:
+                        _ = self.redo_edit()
+                    else:
+                        _ = self.undo_edit()
+                elif ctrl and inp.key_pressed(89):  # Ctrl+Y
+                    _ = self.redo_edit()
+                elif ctrl and inp.key_pressed(67):  # Ctrl+C
+                    _ = self.copy_selection()
+                elif ctrl and inp.key_pressed(88):  # Ctrl+X
+                    _ = self.cut_selection()
+                elif ctrl and inp.key_pressed(86):  # Ctrl+V
+                    var clip_copy = self.clipboard_text
+                    _ = self.paste_text(clip_copy)
+                elif ctrl and inp.key_pressed(32):  # Ctrl+Space -> LSP completion
+                    _ = self.lsp_request_completion()
+                    self.completion_popup_open = True
+                    self.completion_selected = 0
+                elif ctrl and inp.key_pressed(75):  # Ctrl+K -> LSP hover
+                    _ = self.lsp_request_hover()
+                    self.hover_popup_open = True
+                elif inp.key_pressed_or_repeat(263):  # Left
+                    self.move_cursor_left(shift)
+                elif inp.key_pressed_or_repeat(262):  # Right
+                    self.move_cursor_right(shift)
+                elif inp.key_pressed(268):  # Home
+                    self.move_cursor_home(shift)
+                elif inp.key_pressed(269):  # End
+                    self.move_cursor_end(shift)
+                elif inp.key_pressed_or_repeat(265):  # Up
+                    if self.completion_popup_open and len(self.lsp.last_completions) > 0:
+                        self.completion_selected = max(0, self.completion_selected - 1)
+                    else:
+                        self._begin_selection_if_needed(shift)
+                        self.tabs[self.active_tab].cursor_line = max(0, self.tabs[self.active_tab].cursor_line - 1)
+                        var cln = self.tabs[self.active_tab].cursor_line
+                        if cln < len(self.tabs[self.active_tab].lines):
+                            self.tabs[self.active_tab].cursor_col = min(self.tabs[self.active_tab].cursor_col, self.tabs[self.active_tab].lines[cln].byte_length())
+                        self._ensure_cursor_visible()
+                elif inp.key_pressed_or_repeat(264):  # Down
+                    if self.completion_popup_open and len(self.lsp.last_completions) > 0:
+                        self.completion_selected = min(len(self.lsp.last_completions) - 1, self.completion_selected + 1)
+                    else:
+                        self._begin_selection_if_needed(shift)
+                        self.tabs[self.active_tab].cursor_line = min(last_ln, self.tabs[self.active_tab].cursor_line + 1)
+                        var cln = self.tabs[self.active_tab].cursor_line
+                        if cln < len(self.tabs[self.active_tab].lines):
+                            self.tabs[self.active_tab].cursor_col = min(self.tabs[self.active_tab].cursor_col, self.tabs[self.active_tab].lines[cln].byte_length())
+                        self._ensure_cursor_visible()
                 elif inp.key_pressed(266):  # Page Up
-                    cur -= max(1, visible_rows - 1)
-                elif inp.key_pressed(267):  # Page Down
-                    cur += max(1, visible_rows - 1)
-                else:
-                    moved = False
-                if moved:
-                    self.tabs[self.active_tab].cursor_line = max(0, min(last_ln, cur))
+                    self._begin_selection_if_needed(shift)
+                    self.tabs[self.active_tab].cursor_line = max(0, self.tabs[self.active_tab].cursor_line - max(1, visible_rows - 1))
                     self._ensure_cursor_visible()
+                elif inp.key_pressed(267):  # Page Down
+                    self._begin_selection_if_needed(shift)
+                    self.tabs[self.active_tab].cursor_line = min(last_ln, self.tabs[self.active_tab].cursor_line + max(1, visible_rows - 1))
+                    self._ensure_cursor_visible()
+                elif inp.key_pressed_or_repeat(259):  # Backspace
+                    if not self.delete_selection():
+                        _ = self.backspace_at_cursor()
+                    self._ensure_cursor_visible()
+                elif inp.key_pressed_or_repeat(257):  # Enter
+                    if self.completion_popup_open and len(self.lsp.last_completions) > 0:
+                        _ = self.accept_selected_completion()
+                    else:
+                        if self.has_selection():
+                            _ = self.delete_selection()
+                        _ = self.insert_newline_at_cursor()
+                    self._ensure_cursor_visible()
+                elif inp.key_pressed(258):  # Tab
+                    if self.completion_popup_open and len(self.lsp.last_completions) > 0:
+                        _ = self.accept_selected_completion()
+                    else:
+                        if self.has_selection():
+                            _ = self.delete_selection()
+                        _ = self.insert_text_at_cursor("    ")
+                elif not ctrl:
+                    var typed = inp.ime_commit if inp.ime_commit.byte_length() > 0 else inp.text_input_utf8
+                    if typed.byte_length() > 0:
+                        var clean = List[UInt8](capacity=typed.byte_length())
+                        for b in typed.as_bytes():
+                            if b >= 32 and b != 127:
+                                clean.append(b)
+                        if len(clean) > 0:
+                            if self.has_selection():
+                                _ = self.delete_selection()
+                            _ = self.insert_text_at_cursor(String(unsafe_from_utf8=clean))
+                            self._ensure_cursor_visible()
 
             if self.view_mode == CODE_MODE_SOURCE:
                 self._draw_source_canvas(
@@ -2094,28 +2516,68 @@ struct CodeDrawer(Movable):
         my: Float32,
         click: Bool,
     ):
-        ref tab = self.tabs[self.active_tab]
+        var ai = self.active_tab
         var gutter_w = Float32(46.0)
-        var marks = tab.diff_doc.gutter_marks()
-        var file_diags = self.problems.for_file(tab.path)
-        var n_lines = len(tab.lines)
-        var top = max(0, min(max(0, n_lines - 1), tab.scroll_line))
-        self.tabs[self.active_tab].scroll_line = top
+        var marks = self.tabs[ai].diff_doc.gutter_marks()
+        var file_diags = self.problems.for_file(self.tabs[ai].path)
+        var n_lines = len(self.tabs[ai].lines)
+        var top = max(0, min(max(0, n_lines - 1), self.tabs[ai].scroll_line))
+        self.tabs[ai].scroll_line = top
 
         dl.add_rect(x, y, gutter_w, h, theme.l1_shell)
         dl.add_rect(x + gutter_w, y, Float32(1.0), h, theme.border_subtle)
+
+        var has_sel = self.has_selection()
+        var sel_rng = self._selection_range()
+        var caret_x = x + gutter_w + Float32(10.0)
+        var caret_y = y
+        var caret_visible = False
 
         for vi in range(visible_rows):
             var ln = top + vi
             if ln >= n_lines:
                 break
             var ry = y + Float32(vi) * line_h
-            var is_cur = ln == tab.cursor_line
+            var code_x = x + gutter_w + Float32(10.0)
+
+            if click and _hit_rect(mx, my, x, ry, w, line_h):
+                self.tabs[ai].cursor_line = ln
+                var line_click = self.tabs[ai].lines[ln]
+                var best_col = 0
+                var best_dist = abs(mx - code_x)
+                var lb = line_click.as_bytes()
+                var bi = 0
+                while bi < len(lb):
+                    var nxt = bi + 1
+                    while nxt < len(lb) and (lb[nxt] & 0xC0) == 0x80:
+                        nxt += 1
+                    var px = advance_text(font, mono_px, code_x, code_x, String(line_click[byte=0:nxt]))
+                    var d = abs(mx - px)
+                    if d <= best_dist:
+                        best_dist = d
+                        best_col = nxt
+                    bi = nxt
+                self.tabs[ai].cursor_col = best_col
+                self.clear_selection()
+                has_sel = False
+                self.completion_popup_open = False
+
+            var is_cur = ln == self.tabs[ai].cursor_line
             if is_cur:
                 dl.add_rect(x + gutter_w + Float32(1.0), ry, w - gutter_w - Float32(1.0), line_h, rgba8_with_alpha(theme.accent_primary, 22))
 
-            if click and _hit_rect(mx, my, x, ry, w, line_h):
-                self.tabs[self.active_tab].cursor_line = ln
+            var line_s = self.tabs[ai].lines[ln]
+
+            # Selection highlight rect on this line
+            if has_sel and ln >= sel_rng[0] and ln <= sel_rng[2]:
+                var sc0 = sel_rng[1] if ln == sel_rng[0] else 0
+                var sc1 = sel_rng[3] if ln == sel_rng[2] else line_s.byte_length()
+                sc0 = max(0, min(line_s.byte_length(), sc0))
+                sc1 = max(sc0, min(line_s.byte_length(), sc1))
+                var sx0 = advance_text(font, mono_px, code_x, code_x, String(line_s[byte=0:sc0]))
+                var sx1 = advance_text(font, mono_px, code_x, code_x, String(line_s[byte=0:sc1]))
+                var sw_sel = max(Float32(6.0), sx1 - sx0)
+                dl.add_rect(sx0, ry + Float32(1.0), sw_sel, line_h - Float32(2.0), rgba8_with_alpha(theme.accent_primary, 72))
 
             # Diff gutter mark
             if ln < len(marks):
@@ -2137,13 +2599,20 @@ struct CodeDrawer(Movable):
             )
 
             # Syntax-highlighted code line (4px+ right inset clip so glyphs never kiss right dock border)
-            var code_x = x + gutter_w + Float32(10.0)
             var base_y = ry + (line_h + mono_px * Float32(0.66)) * Float32(0.5)
             dl.push_clip(Int(x + gutter_w + Float32(1.0)), Int(ry), Int(x + w - Float32(8.0)), Int(ry + line_h))
-            if ln < len(tab.spans):
-                self._draw_syntax_text(dl, font_slot, font, theme, tab.lines[ln], tab.spans[ln], code_x, base_y, mono_px)
+            if ln < len(self.tabs[ai].spans):
+                self._draw_syntax_text(dl, font_slot, font, theme, line_s, self.tabs[ai].spans[ln], code_x, base_y, mono_px)
             else:
-                dl.add_text(font_slot, font, tab.lines[ln], code_x, base_y, mono_px, theme.text_primary)
+                dl.add_text(font_slot, font, line_s, code_x, base_y, mono_px, theme.text_primary)
+            if is_cur:
+                var ccol = max(0, min(line_s.byte_length(), self.tabs[ai].cursor_col))
+                caret_x = advance_text(font, mono_px, code_x, code_x, String(line_s[byte=0:ccol]))
+                caret_y = ry
+                caret_visible = True
+                self.caret_rect = RectF(caret_x, ry, Float32(2.0), line_h)
+                if self.has_keyboard_focus:
+                    dl.add_rect(caret_x, ry + Float32(2.0), Float32(1.8), line_h - Float32(4.0), theme.accent_primary)
             dl.pop_clip()
 
             # Inline diagnostic squiggle & badge for diagnostics on this line
@@ -2151,15 +2620,48 @@ struct CodeDrawer(Movable):
                 ref d = file_diags[di]
                 if d.line == ln + 1:
                     var dcol = theme.status_danger if d.severity == DIAG_ERROR else theme.status_warn
-                    var span = diag_squiggle_span(font, mono_px, tab.lines[ln], d.col, d.end_col if d.end_line == d.line or d.end_line == 0 else 0)
+                    var span = diag_squiggle_span(font, mono_px, line_s, d.col, d.end_col if d.end_line == d.line or d.end_line == 0 else 0)
                     self._draw_squiggle(dl, code_x + span[0], ry + line_h - Float32(2.0), span[1], dcol)
                     var badge = _truncate_text(d.message, 32)
-                    var line_end_x = advance_text(font, mono_px, code_x, code_x, tab.lines[ln])
+                    var line_end_x = advance_text(font, mono_px, code_x, code_x, line_s)
                     var bx = max(line_end_x + Float32(16.0), x + w - Float32(220.0))
                     if bx + Float32(60.0) < x + w:
                         dl.add_rect(bx, ry + Float32(2.0), x + w - bx - Float32(10.0), line_h - Float32(4.0), rgba8_with_alpha(dcol, 34), theme.radius_xs)
                         _draw_cd_mid(dl, font_slot, font, badge, bx + Float32(6.0), ry, line_h, Float32(10.0), dcol)
                     break
+
+        # Floating LSP Completion Popup near caret
+        if self.completion_popup_open and len(self.lsp.last_completions) > 0 and caret_visible:
+            var n_comp = min(6, len(self.lsp.last_completions))
+            var pop_w = min(Float32(260.0), max(Float32(120.0), w - gutter_w - Float32(16.0)))
+            var row_ch = Float32(20.0)
+            var pop_h = Float32(n_comp) * row_ch + Float32(4.0)
+            var pop_x = min(x + w - pop_w - Float32(8.0), max(x + gutter_w + Float32(4.0), caret_x))
+            var pop_y = caret_y + line_h + Float32(2.0)
+            if pop_y + pop_h > y + h:
+                pop_y = max(y + Float32(2.0), caret_y - pop_h - Float32(2.0))
+            dl.add_rect_styled(pop_x, pop_y, pop_w, pop_h, theme.l2_card, theme.accent_primary, Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
+            for ci in range(n_comp):
+                var item_y = pop_y + Float32(2.0) + Float32(ci) * row_ch
+                var sel_c = ci == self.completion_selected
+                var hov_c = _hit_rect(mx, my, pop_x, item_y, pop_w, row_ch)
+                if sel_c or hov_c:
+                    dl.add_rect(pop_x + Float32(2.0), item_y, pop_w - Float32(4.0), row_ch, theme.accent_soft if sel_c else theme.l3_hover, Float32(2.0))
+                var lbl = self.lsp.last_completions[ci].label
+                _draw_cd_mid(dl, font_slot, font, _truncate_text(lbl, 28), pop_x + Float32(8.0), item_y, row_ch, Float32(10.5), theme.text_primary)
+                if click and hov_c:
+                    self.completion_selected = ci
+                    _ = self.accept_selected_completion()
+                    break
+
+        # Floating LSP Hover Card near caret
+        elif self.hover_popup_open and self.lsp.last_hover.valid and self.lsp.last_hover.contents.byte_length() > 0 and caret_visible:
+            var h_w = min(Float32(320.0), max(Float32(140.0), w - gutter_w - Float32(16.0)))
+            var h_h = Float32(26.0)
+            var h_x = min(x + w - h_w - Float32(8.0), max(x + gutter_w + Float32(4.0), caret_x))
+            var h_y = max(y + Float32(2.0), caret_y - h_h - Float32(4.0))
+            dl.add_rect_styled(h_x, h_y, h_w, h_h, theme.l2_card, theme.border_strong, Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
+            _draw_cd_mid(dl, font_slot, font, _truncate_text(self.lsp.last_hover.contents, 42), h_x + Float32(8.0), h_y, h_h, Float32(10.0), theme.text_secondary)
 
         # Sleek 4px vertical scrollbar thumb when file exceeds viewport
         if n_lines > visible_rows and h > Float32(24.0):

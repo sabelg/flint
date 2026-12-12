@@ -2,6 +2,7 @@
 
 from flint.core.serial import BlobReader, BlobWriter, fnv64, fourcc
 from flint.platform.os import file_size, file_stamp, list_directory, make_dirs, read_bytes, remove_file, write_file_durable
+from flint.studio.studio_scene_io import IncrementalAutosaveJournal, unwrap_incremental_autosave_delta
 
 
 def recovery_directory(project: String) -> String:
@@ -55,12 +56,68 @@ def write_snapshot(project: String, original: String, mut packed_scene: List[UIn
     return write_file_durable(target, packed_scene)
 
 
+def delta_journal_path(project: String, original: String) -> String:
+    """Sidecar `FLAD` v1 incremental autosave delta journal adjacent to `snapshot_path`."""
+    return snapshot_path(project, original) + ".flad"
+
+
+def write_delta_journal(
+    project: String, original: String, journal: IncrementalAutosaveJournal
+) -> Bool:
+    """Durably writes integrity-checked `FLAD` v1 delta frames alongside the base autosave snapshot."""
+    if not original or journal.frame_count() == 0 or not make_dirs(recovery_directory(project)):
+        return False
+    var target = delta_journal_path(project, original)
+    var w = BlobWriter()
+    w.begin(fourcc("FLAJ"), 1)
+    w.u64(journal.base_scene_hash)
+    w.u64(journal.next_seq)
+    w.u32(UInt32(len(journal.frames)))
+    for i in range(len(journal.frames)):
+        ref fr = journal.frames[i]
+        w.u32(UInt32(len(fr)))
+        for bi in range(len(fr)):
+            w.u8(fr[bi])
+    w.end()
+    return write_file_durable(target, w.data)
+
+
+def read_delta_journal(project: String, original: String) -> Tuple[Bool, List[List[UInt8]]]:
+    """Reads and verifies every `FLAD` v1 delta batch from the sidecar journal (`EDLT` v2 payloads)."""
+    var batches = List[List[UInt8]]()
+    if not original:
+        return (False, batches^)
+    var raw = read_bytes(delta_journal_path(project, original))
+    if len(raw) == 0:
+        return (False, batches^)
+    var r = BlobReader(raw^)
+    try:
+        _ = r.enter(fourcc("FLAJ"), 1)
+        _ = r.u64()  # base_scene_hash
+        _ = r.u64()  # next_seq
+        var count = Int(r.u32())
+        for _ in range(count):
+            var flen = Int(r.u32())
+            var frame = List[UInt8](capacity=max(0, flen))
+            for _ in range(flen):
+                frame.append(r.u8())
+            var un = unwrap_incremental_autosave_delta(frame)
+            if un[0] and len(un[3]) > 0:
+                batches.append(un[3].copy())
+        r.leave()
+        return (len(batches) > 0, batches^)
+    except:
+        return (False, List[List[UInt8]]())
+
+
 def discard_snapshot(project: String, original: String):
     var target = snapshot_path(project, original)
     if file_size(target) >= 0 and not remove_file(target):
         return
     if file_size(target + ".origin") >= 0:
         _ = remove_file(target + ".origin")
+    if file_size(target + ".flad") >= 0:
+        _ = remove_file(target + ".flad")
 
 
 def snapshot_original(project: String, path: String) -> String:

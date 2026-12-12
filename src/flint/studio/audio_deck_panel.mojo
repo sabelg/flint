@@ -360,6 +360,7 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
     var dirty_audio_sync: Bool
     var code_editing: Bool
     var code_cursor: Int
+    var user_rt60_override: Bool
 
     def __init__(out self):
         self.active_tab = AUDIO_TAB_CYCLES
@@ -394,6 +395,7 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         self.dirty_audio_sync = True
         self.code_editing = False
         self.code_cursor = self.cycles_code.byte_length()
+        self.user_rt60_override = False
 
     def apply_cycles_text_edit(mut self, insert_text: String = "", backspace: Bool = False):
         """Edits `cycles_code` inline at `code_cursor` and marks deck dirty for live sync."""
@@ -583,7 +585,7 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         for b in range(DEFAULT_BUS_COUNT):
             self.bus_peaks[b] = tel.bus_peaks[b]
             self.bus_rms_db[b] = tel.bus_rms_db[b]
-        if tel.active_rt60_sec > Float32(0.01) and not self.dirty_audio_sync:
+        if tel.active_rt60_sec > Float32(0.01) and (not self.dirty_audio_sync) and (not self.user_rt60_override):
             self.room_rt60_sec = tel.active_rt60_sec
 
 
@@ -691,31 +693,93 @@ def draw_audio_deck_panel(
     y += hdr_h + Float32(8.0)
 
     if state.active_tab == AUDIO_TAB_CYCLES:
-        # Pattern code well
-        var code_h = Float32(44.0)
+        # Live-editable Cycles Pattern code well (click-to-focus, UTF-8 typing, caret, Enter/Ctrl+Enter eval)
+        var code_h = Float32(46.0)
+        var code_hov = _ad_hit(mx, my, x0, y, w, code_h)
+        if click:
+            if code_hov:
+                state.code_editing = True
+                state.code_cursor = max(0, min(state.cycles_code.byte_length(), state.code_cursor))
+            elif _ad_hit(mx, my, rect.x, rect.y, rect.w, rect.h):
+                state.code_editing = False
+        if state.code_editing:
+            var wid_code = ui.widget_id("audio_cycles_code")
+            ui._focused_text_id = wid_code
+            ui._focused_text_seen = True
+            if ui.key_esc_pressed:
+                state.code_editing = False
+            elif ui.key_left_pressed:
+                state.code_cursor = max(0, state.code_cursor - 1)
+            elif ui.key_right_pressed:
+                state.code_cursor = min(state.cycles_code.byte_length(), state.code_cursor + 1)
+            elif ui.key_home_pressed:
+                state.code_cursor = 0
+            elif ui.key_end_pressed:
+                state.code_cursor = state.cycles_code.byte_length()
+            elif ui.key_bs_pressed:
+                state.apply_cycles_text_edit("", backspace=True)
+            elif ui.key_enter_pressed:
+                act.kind = AUDIO_ACT_EVAL_CYCLES
+                act.cycles_code = state.cycles_code
+            elif ui.text_utf8.byte_length() > 0:
+                state.apply_cycles_text_edit(ui.text_utf8, backspace=False)
+
+        var code_bdr = (
+            theme.accent_primary
+            if state.code_editing
+            else (theme.status_ok if state.last_parse_ok else theme.status_danger)
+        )
         dl.add_rect_styled(
             x0, y, w, code_h,
             theme.l0_canvas,
-            theme.status_ok if state.last_parse_ok else theme.status_danger,
-            Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+            code_bdr,
+            Float32(4.0), Float32(1.3) if state.code_editing else Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
         )
+        var code_disp = state.cycles_code if state.cycles_code.byte_length() > 0 else String("(click to type Cycles pattern)")
         _ad_draw_text(
             dl, font_slot, ui.font,
-            state.cycles_code if state.cycles_code.byte_length() > 0 else String("(empty pattern)"),
+            code_disp,
             x0 + Float32(8.0), y + Float32(7.0), Float32(11.0),
-            theme.text_primary,
+            theme.text_primary if state.cycles_code.byte_length() > 0 else theme.text_muted,
         )
+        if state.code_editing:
+            var cpos = max(0, min(state.cycles_code.byte_length(), state.code_cursor))
+            var pre = String(state.cycles_code[byte=0:cpos])
+            var cx_off = ui.font.measure(pre, Float32(11.0)) if ui.font.valid else (Float32(cpos) * Float32(6.2))
+            var caret_x = min(x0 + w - Float32(8.0), x0 + Float32(8.0) + cx_off)
+            dl.add_rect(caret_x, y + Float32(6.0), Float32(1.6), Float32(14.0), theme.accent_primary)
+            ui.text_caret_rect = RectF(caret_x, y + Float32(6.0), Float32(2.0), Float32(14.0))
         var status_line = (
-            "OK · BPM " + _ad_fmt_1dp(state.bpm) + " · Tracks " + String(state.track_count) + " · Eval #" + String(state.eval_count)
+            ("EDIT · " if state.code_editing else "OK · ")
+            + "BPM " + _ad_fmt_1dp(state.bpm) + " · Tracks " + String(state.track_count) + " · Eval #" + String(state.eval_count)
             if state.last_parse_ok
             else ("ERR: " + state.last_error)
         )
         _ad_draw_text(
             dl, font_slot, ui.font, status_line,
-            x0 + Float32(8.0), y + Float32(25.0), Float32(9.5),
+            x0 + Float32(8.0), y + Float32(26.0), Float32(9.5),
             theme.text_secondary if state.last_parse_ok else theme.status_danger,
         )
         y += code_h + Float32(6.0)
+
+        # Live Multi-Stem Beat-Grid Lane Strip driven by `track_count` & `beat_phase`
+        var grid_h = Float32(16.0)
+        dl.add_rect(x0, y, w, grid_h, theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        var n_steps = 8
+        var cur_step = Int(max(Float32(0.0), min(Float32(0.999), state.beat_phase)) * Float32(n_steps))
+        var step_gap = Float32(3.0)
+        var step_w = max(Float32(6.0), (w - Float32(8.0) - step_gap * Float32(n_steps - 1)) / Float32(n_steps))
+        for si in range(n_steps):
+            var sx = x0 + Float32(4.0) + Float32(si) * (step_w + step_gap)
+            var active_step = si == cur_step
+            var beat_accent = (si % 2 == 0)
+            var scol = (
+                theme.accent_primary
+                if active_step
+                else (theme.accent_soft if beat_accent else theme.l2_card)
+            )
+            dl.add_rect(sx, y + Float32(3.0), step_w, grid_h - Float32(6.0), scol, Float32(2.0))
+        y += grid_h + Float32(6.0)
 
         # Preset chips + Eval + Analyze buttons
         var presets = [
@@ -875,7 +939,10 @@ def draw_audio_deck_panel(
             dl.add_rect(sl_x, sl_y, sl_w, sl_h, theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
             var g_norm = gain_to_fader_norm(state.bus_gains[b])
             dl.add_rect(sl_x + Float32(1.0), sl_y + Float32(1.0), max(Float32(2.0), (sl_w - Float32(2.0)) * g_norm), sl_h - Float32(2.0), theme.text_muted if state.bus_muted[b] else theme.accent_primary, Float32(2.0))
-            # Live per-bus peak meter strip along bottom edge of fader
+            # Live per-bus dual RMS + peak meter strips along fader
+            var rms_norm = max(Float32(0.0), min(Float32(1.0), (state.bus_rms_db[b] + Float32(60.0)) / Float32(60.0)))
+            if rms_norm > Float32(0.01):
+                dl.add_rect(sl_x + Float32(1.0), sl_y + Float32(1.0), (sl_w - Float32(2.0)) * rms_norm, Float32(2.0), theme.accent_soft, Float32(1.0))
             var pk_norm = max(Float32(0.0), min(Float32(1.0), state.bus_peaks[b]))
             if pk_norm > Float32(0.01):
                 dl.add_rect(sl_x + Float32(1.0), sl_y + sl_h - Float32(3.0), (sl_w - Float32(2.0)) * pk_norm, Float32(2.0), theme.status_danger if pk_norm > Float32(0.95) else theme.status_ok, Float32(1.0))
@@ -920,10 +987,11 @@ def draw_audio_deck_panel(
             state.dirty_audio_sync = True
             act.kind = AUDIO_ACT_MIXER_CHANGED
 
-        var env_w = max(Float32(36.0), (w - Float32(104.0)) / Float32(2.0))
+        var env_w = max(Float32(32.0), (w - Float32(110.0)) / Float32(3.0))
         var ex1 = x0 + Float32(98.0)
         var ex2 = ex1 + env_w + Float32(6.0)
-        # Wind & Rain sliders
+        var ex3 = ex2 + env_w + Float32(6.0)
+        # Wind, Rain & Biome Blend sliders
         dl.add_rect(ex1, y, env_w, Float32(18.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
         dl.add_rect(ex1 + Float32(1.0), y + Float32(1.0), (env_w - Float32(2.0)) * max(Float32(0.0), min(Float32(1.0), state.wind)), Float32(16.0), theme.accent_soft, Float32(2.0))
         _ad_draw_text(dl, font_slot, ui.font, "Wind:" + _ad_fmt_2dp(state.wind), ex1 + Float32(4.0), y + Float32(3.0), Float32(8.5), theme.text_primary)
@@ -937,6 +1005,14 @@ def draw_audio_deck_panel(
         _ad_draw_text(dl, font_slot, ui.font, "Rain:" + _ad_fmt_2dp(state.rain), ex2 + Float32(4.0), y + Float32(3.0), Float32(8.5), theme.text_primary)
         if down and _ad_hit(mx, my, ex2, y, env_w, Float32(18.0)):
             state.rain = max(Float32(0.0), min(Float32(1.0), (mx - ex2) / max(Float32(1.0), env_w)))
+            state.dirty_audio_sync = True
+            act.kind = AUDIO_ACT_MIXER_CHANGED
+
+        dl.add_rect(ex3, y, env_w, Float32(18.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        dl.add_rect(ex3 + Float32(1.0), y + Float32(1.0), (env_w - Float32(2.0)) * max(Float32(0.0), min(Float32(1.0), state.biome_blend)), Float32(16.0), theme.accent_soft, Float32(2.0))
+        _ad_draw_text(dl, font_slot, ui.font, "Bio:" + _ad_fmt_2dp(state.biome_blend), ex3 + Float32(4.0), y + Float32(3.0), Float32(8.5), theme.text_primary)
+        if down and _ad_hit(mx, my, ex3, y, env_w, Float32(18.0)):
+            state.biome_blend = max(Float32(0.0), min(Float32(1.0), (mx - ex3) / max(Float32(1.0), env_w)))
             state.dirty_audio_sync = True
             act.kind = AUDIO_ACT_MIXER_CHANGED
 
@@ -961,6 +1037,7 @@ def draw_audio_deck_panel(
         if down and _ad_hit(mx, my, ax1, y, ac_w, Float32(18.0)):
             var u = max(Float32(0.0), min(Float32(1.0), (mx - ax1) / max(Float32(1.0), ac_w)))
             state.room_rt60_sec = Float32(0.1) + u * Float32(3.9)
+            state.user_rt60_override = True
             state.dirty_audio_sync = True
             act.kind = AUDIO_ACT_MIXER_CHANGED
 

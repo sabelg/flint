@@ -17,6 +17,7 @@ from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote, json_text
 from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Quat, Vec3
+from flint.devtools.mcp_auth import McpSessionAuth
 from flint.devtools.safe_fs import resolve_confined_path
 from flint.platform.os import (
     close_fd,
@@ -1594,7 +1595,8 @@ def _extract_affected_entities(
 
 
 struct McpClientSession(Copyable, Movable):
-    """Per-connection MCP state: who the client is and what the user has approved for it.
+    """Per-connection MCP state: who the client is, its HMAC auth context, bound Director
+    session identity, and what the user has approved for it.
     Key 0 is the in-process / stdio client; socket clients get a unique connection id."""
     var client_key: Int
     var client_name: String
@@ -1607,6 +1609,14 @@ struct McpClientSession(Copyable, Movable):
     var turn_allow: Bool
     """"Approve for turn": gated calls pass while the host keeps this set (cleared when the turn ends)."""
     var protocol_version: String
+    var session_auth: McpSessionAuth
+    """Per-client HMAC-SHA256 signer and monotonic anti-replay sequence state."""
+    var hmac_auth_enabled: Bool
+    var session_authenticated: Bool
+    var director_session_id: String
+    """Optional `DirectorGraph` session identity bound to this MCP connection."""
+    var director_stage_id: Int
+    var director_role: UInt8
 
     def __init__(out self, client_key: Int, gate_mode: Int):
         self.client_key = client_key
@@ -1618,6 +1628,12 @@ struct McpClientSession(Copyable, Movable):
         self.trigger_event_cursor = 0
         self.turn_allow = False
         self.protocol_version = String(MCP_PROTOCOL_VERSION)
+        self.session_auth = McpSessionAuth(UInt64(max(1, client_key + 1)))
+        self.hmac_auth_enabled = False
+        self.session_authenticated = True
+        self.director_session_id = String("")
+        self.director_stage_id = -1
+        self.director_role = 0
 
 
 

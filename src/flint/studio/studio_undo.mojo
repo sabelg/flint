@@ -832,6 +832,62 @@ struct StudioCoopBridge(Movable):
         undo_stack.append(tx^)
         return (True, after_op^)
 
+    def stamp_existing_tx_transform_edit(
+        mut self,
+        world: World,
+        e: Entity,
+        before_pos: Vec3,
+        before_rot: Quat,
+        before_scale: Vec3,
+        physical_ms: UInt64,
+        mut tx: EditorTransaction,
+    ) -> Bool:
+        """Records an `EDLT` v2 transform op into `CoopOpLog` + `outbound_ops` and stamps an existing
+        `EditorTransaction` in-place (avoiding duplicate undo entries during Studio `commit_node_edit`)."""
+        var cid = self.ensure_coop_id(e)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc,
+            EDLT_OP_PATCH_TRANSFORM,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            FIELD_MASK_TRANSFORM_ALL,
+            encode_transform_payload(before_pos, before_rot, before_scale),
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var cap = capture_edlt_v2_transform_op(world, e, cid, ts, self.oplog.actor_kind)
+        if not cap[0]:
+            return False
+        _ = self.oplog.apply_op(cap[1], physical_ms)
+        self.outbound_ops.append(cap[1].copy())
+        stamp_transaction_hlc(tx, ts, cid, before_op, cap[1])
+        return True
+
+    def stamp_existing_tx_meta_edit(
+        mut self,
+        e: Entity,
+        prev_name: String,
+        new_name: String,
+        physical_ms: UInt64,
+        mut tx: EditorTransaction,
+    ) -> Bool:
+        """Records an `EDLT_OP_PATCH_META` op into `CoopOpLog` + `outbound_ops` and stamps `tx`."""
+        var cid = self.ensure_coop_id(e)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc, EDLT_OP_PATCH_META, self.oplog.actor_kind, cid, 0, 0, _str_to_utf8_bytes(prev_name)
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(
+            ts, EDLT_OP_PATCH_META, self.oplog.actor_kind, cid, 0, 0, _str_to_utf8_bytes(new_name)
+        )
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.entity_meta_names[cid] = new_name
+        self.outbound_ops.append(after_op.copy())
+        stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
+        return True
+
     def flush_incremental_autosave(mut self) -> UInt64:
         """Encodes pending ops as an integrity-checked `FLAD` incremental delta autosave frame."""
         if len(self.outbound_ops) == 0:

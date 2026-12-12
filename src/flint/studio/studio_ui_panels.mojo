@@ -1411,6 +1411,8 @@ def emit_studio_ui_draw_list(
             active_color=studio.studio_theme.play_paused,
             drag_angle_rad=studio.gz_angle if studio.gz_dragging else Float32(0.0),
             px_scale=ui_sc,
+            is_ortho=studio.cam_ortho,
+            ortho_half_height=studio.cam_ortho_half_height,
         )
         ui.pop_clip()
 
@@ -1428,7 +1430,11 @@ def emit_studio_ui_draw_list(
     # Visual Agent Theatre 2D Viewport Overlays (presence pills, Bezier flow beams, PRIM_ARC reticles, inline [✓]/[✗])
     studio._last_theatre_hits.clear()
     if studio.agent_bus.has_active_visuals() and vp.w > Float32(40.0) and vp.h > Float32(40.0):
-        var vp_mat = vxf.hud_view_proj(studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg, studio.near_z, Float32(1000.0))
+        var vp_mat = (
+            vxf.hud_view_proj_ortho(studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.cam_ortho_half_height, studio.near_z, Float32(1000.0))
+            if studio.cam_ortho
+            else vxf.hud_view_proj(studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg, studio.near_z, Float32(1000.0))
+        )
         _ = emit_agent_viewport_hud_overlays_with_font(
             studio.agent_bus,
             studio.ui_ctx.draw_list,
@@ -1532,6 +1538,8 @@ def emit_studio_ui_draw_list(
                 studio.cam_right,
                 studio.cam_up,
                 studio.fov_y_deg,
+                is_ortho=studio.cam_ortho,
+                ortho_half_height=studio.cam_ortho_half_height,
             )
             studio.ui_ctx.draw_list.pop_clip()
 
@@ -3375,6 +3383,12 @@ def emit_studio_ui_draw_list(
     if studio.ui_ctx.begin_dock_panel(studio.dock, "CodeDrawer"):
         var cd_info = studio.dock.find_panel("CodeDrawer")
         var cd_r = cd_info[3]
+        var term_h = Float32(0.0)
+        if studio.source_editor.docked_mode and cd_r.h >= Float32(180.0):
+            term_h = max(Float32(96.0), cd_r.h * Float32(0.36))
+        var code_h = max(Float32(64.0), cd_r.h - term_h)
+        if studio.ui_ctx.clipboard_text.byte_length() > 0:
+            studio.code_drawer.clipboard_text = studio.ui_ctx.clipboard_text
         var cd_act = studio.code_drawer.draw_and_handle(
             studio.ui_ctx.draw_list,
             font_slot,
@@ -3383,18 +3397,39 @@ def emit_studio_ui_draw_list(
             cd_r.x,
             cd_r.y,
             cd_r.w,
-            cd_r.h,
+            code_h,
             scaled_input,
             studio.ui_time_sec,
             mono_font_slot=studio.ui_ctx.font_mono_slot,
             mono_font=studio.ui_ctx.font_mono,
         )
+        if studio.code_drawer.clipboard_dirty:
+            studio.ui_ctx.clipboard_out = studio.code_drawer.clipboard_text
+            studio.ui_ctx.clipboard_out_dirty = True
+            studio.code_drawer.clipboard_dirty = False
+        if term_h > Float32(0.0):
+            var ty = cd_r.y + code_h
+            var tcols = max(20, Int(cd_r.w / Float32(8.0)))
+            var trows = max(4, Int((term_h - Float32(26.0)) / Float32(16.0)))
+            var t_focused = not studio.code_drawer.has_keyboard_focus
+            _ = studio.source_editor.tick_docked(scaled_input, tcols, trows, t_focused)
+            if studio.ui_ctx.font_mono.valid:
+                studio.source_editor.draw_docked_ui(
+                    studio.ui_ctx.draw_list, studio.ui_ctx.font_mono_slot, studio.ui_ctx.font_mono, cd_r.x, ty, cd_r.w, term_h, t_focused
+                )
+            else:
+                studio.source_editor.draw_docked_ui(
+                    studio.ui_ctx.draw_list, font_slot, studio.ui_ctx.font, cd_r.x, ty, cd_r.w, term_h, t_focused
+                )
         if cd_act.kind == CODE_ACT_CLOSE_TAB:
             studio.code_drawer.close_tab(cd_act.tab_index)
         elif cd_act.kind == CODE_ACT_BUILD_HOT_RELOAD:
             _ = studio.execute_palette_command(PAL_CMD_BUILD_HOT_RELOAD)
         elif cd_act.kind == CODE_ACT_OPEN_EXTERNAL_IDE:
-            studio.source_editor.requested = True
+            if studio.source_editor.docked_mode:
+                studio.source_editor.docked_mode = False
+            else:
+                _ = studio.source_editor.start_docked_shell(80, 18)
         elif cd_act.kind == CODE_ACT_ACCEPT_ALL_DIFF or cd_act.kind == CODE_ACT_REJECT_ALL_DIFF:
             var acc = cd_act.kind == CODE_ACT_ACCEPT_ALL_DIFF
             for pi in range(len(studio.agent_bus.pending_approvals)):

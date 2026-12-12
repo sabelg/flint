@@ -472,6 +472,9 @@ struct PickReadbackSlot(Copyable, Movable):
     var cam_up: Vec3
     var fov_y_deg: Float32
     var near_z: Float32
+    var far_z: Float32
+    var is_ortho: Bool
+    var ortho_half_height: Float32
     var jitter_clip_x: Float32
     var jitter_clip_y: Float32
     var instance_to_entity: List[Int]
@@ -491,6 +494,9 @@ struct PickReadbackSlot(Copyable, Movable):
         self.cam_up = Vec3(0.0, 1.0, 0.0)
         self.fov_y_deg = Float32(55.0)
         self.near_z = Float32(0.15)
+        self.far_z = Float32(1000.0)
+        self.is_ortho = False
+        self.ortho_half_height = Float32(6.0)
         self.jitter_clip_x = Float32(0.0)
         self.jitter_clip_y = Float32(0.0)
         self.instance_to_entity = List[Int]()
@@ -510,6 +516,9 @@ struct PickReadbackSlot(Copyable, Movable):
         self.cam_up = copy.cam_up
         self.fov_y_deg = copy.fov_y_deg
         self.near_z = copy.near_z
+        self.far_z = copy.far_z
+        self.is_ortho = copy.is_ortho
+        self.ortho_half_height = copy.ortho_half_height
         self.jitter_clip_x = copy.jitter_clip_x
         self.jitter_clip_y = copy.jitter_clip_y
         self.instance_to_entity = copy.instance_to_entity.copy()
@@ -527,6 +536,9 @@ struct VisBufferGpuPicker(Movable):
     var queued_px: Int
     var queued_py: Int
     var queued_request_id: UInt64
+    var queued_is_ortho: Bool
+    var queued_ortho_half_height: Float32
+    var queued_far_z: Float32
     var next_request_id: UInt64
     var queued_inst_to_ent: List[Int]
     var queued_inst_to_bits: List[UInt64]
@@ -550,6 +562,9 @@ struct VisBufferGpuPicker(Movable):
         self.queued_px = 0
         self.queued_py = 0
         self.queued_request_id = 0
+        self.queued_is_ortho = False
+        self.queued_ortho_half_height = Float32(6.0)
+        self.queued_far_z = Float32(1000.0)
         self.next_request_id = 1
         self.queued_inst_to_ent = List[Int]()
         self.queued_inst_to_bits = List[UInt64]()
@@ -597,6 +612,9 @@ struct VisBufferGpuPicker(Movable):
         out_py: Int,
         instance_to_entity: List[Int] = List[Int](),
         instance_to_entity_bits: List[UInt64] = List[UInt64](),
+        is_ortho: Bool = False,
+        ortho_half_height: Float32 = 6.0,
+        far_z: Float32 = 1000.0,
     ) -> UInt64:
         """Queues a 1-pixel pick request with zero GPU calls and zero CPU waits."""
         var req_id = self.next_request_id
@@ -604,6 +622,9 @@ struct VisBufferGpuPicker(Movable):
         self.queued_px = out_px
         self.queued_py = out_py
         self.queued_request_id = req_id
+        self.queued_is_ortho = is_ortho
+        self.queued_ortho_half_height = ortho_half_height
+        self.queued_far_z = far_z
         self.queued_inst_to_ent = instance_to_entity.copy()
         self.queued_inst_to_bits = instance_to_entity_bits.copy()
         self.has_pending_pick = True
@@ -634,24 +655,45 @@ struct VisBufferGpuPicker(Movable):
         var d_f32 = bitcast[DType.float32](d_bits)
 
         ref s = self.slots[slot_idx]
-        var res = decode_visbuffer_pick(
-            s.rx,
-            s.ry,
-            w0,
-            w1,
-            d_f32,
-            s.render_w,
-            s.render_h,
-            s.cam_pos,
-            s.cam_fwd,
-            s.cam_right,
-            s.cam_up,
-            s.fov_y_deg,
-            s.near_z,
-            s.instance_to_entity,
-            s.jitter_clip_x,
-            s.jitter_clip_y,
-            s.instance_to_entity_bits,
+        var res = (
+            decode_visbuffer_pick_ortho(
+                s.rx,
+                s.ry,
+                w0,
+                w1,
+                d_f32,
+                s.render_w,
+                s.render_h,
+                s.cam_pos,
+                s.cam_fwd,
+                s.cam_right,
+                s.cam_up,
+                s.ortho_half_height,
+                s.near_z,
+                s.far_z,
+                s.instance_to_entity,
+                s.instance_to_entity_bits,
+            )
+            if s.is_ortho
+            else decode_visbuffer_pick(
+                s.rx,
+                s.ry,
+                w0,
+                w1,
+                d_f32,
+                s.render_w,
+                s.render_h,
+                s.cam_pos,
+                s.cam_fwd,
+                s.cam_right,
+                s.cam_up,
+                s.fov_y_deg,
+                s.near_z,
+                s.instance_to_entity,
+                s.jitter_clip_x,
+                s.jitter_clip_y,
+                s.instance_to_entity_bits,
+            )
         )
         var req_id = s.request_id
         s.pending = False
@@ -751,6 +793,9 @@ struct VisBufferGpuPicker(Movable):
         s.cam_up = ren.cam_up
         s.fov_y_deg = ren.fov_y_deg
         s.near_z = ren.near_z
+        s.far_z = self.queued_far_z
+        s.is_ortho = self.queued_is_ortho
+        s.ortho_half_height = self.queued_ortho_half_height
         s.jitter_clip_x = jx_clip
         s.jitter_clip_y = jy_clip
         s.instance_to_entity = instance_to_entity.copy()

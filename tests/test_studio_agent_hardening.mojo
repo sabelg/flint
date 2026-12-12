@@ -33,6 +33,7 @@ from flint.devtools.job_runner import (
     JobRunner,
     reap_child,
 )
+from flint.devtools.mcp_auth import McpSessionAuth, sign_mcp_envelope
 from flint.devtools.mcp_v2 import (
     MCP_ERR_NOT_INITIALIZED,
     MCP_ERR_UNAUTHORIZED,
@@ -64,7 +65,18 @@ from flint.studio.agent_bus import (
     AgentTelemetryBus,
     PendingApproval,
     ROLE_GAMEPLAY_CODER,
+    ROLE_LOOKDEV_ARTIST,
+    ROLE_QA_PLAYTESTER,
+    ROLE_SCENE_BUILDER,
 )
+from flint.studio.agent_critic import AgentCritic
+from flint.studio.agent_director import (
+    DIRECTOR_STAGE_LAYOUT,
+    DirectorGraph,
+    role_allows_mcp_tool,
+)
+from flint.studio.agent_memory import AgentMemoryStore
+from flint.studio.mp4_muxer import inspect_mp4_bytes
 from flint.studio.agent_bridge import StudioAgentRuntime
 from flint.studio.agent_launch import (
     AGENT_SOURCE_ENV,
@@ -723,6 +735,152 @@ def test_untrusted_toml_agent_and_no_shell_exec() raises:
     assert_true(is_project_agent_trusted(proj, "/bin/true --again", trust_cfg))
 
 
+# ---------------------------------------------------------------------------
+# 9. Wave 2A: Per-client HMAC isolation, Director allowlist, Critic persistence & AVC1 MCP
+# ---------------------------------------------------------------------------
+
+def test_wave2a_mcp_security_director_critic_and_avc1() raises:
+    print("  [9/9] Wave 2A: Per-client HMAC isolation, Director anim/gen allowlist, Critic ratchets & AVC1 MCP...")
+    var ws = _tmp_dir("wave2a_mcp")
+    var studio = FlintStudioState(
+        project_root=ws, headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=320, height=200, worker_threads=0
+    )
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(workspace_root=ws)
+    mcp.require_initialize = False
+
+    # 9a. Per-client isolated HMAC-SHA256 auth: client 1 and client 2 carry separate keys & sequences.
+    var auth_c1 = McpSessionAuth(UInt64(0x1111222233334444))
+    var client1_signer = auth_c1.clone_peer()
+    var auth_c2 = McpSessionAuth(UInt64(0x5555666677778888))
+    var client2_signer = auth_c2.clone_peer()
+    mcp.configure_client_hmac_auth(1, auth_c1^)
+    mcp.configure_client_hmac_auth(2, auth_c2^)
+
+    mcp.select_client(1)
+    var raw_init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
+    var raw_list = '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+    var unsigned_c1 = mcp.handle_jsonrpc(raw_init, studio, assets, pool)
+    assert_true(unsigned_c1.find(String(MCP_ERR_UNAUTHORIZED)) >= 0, "unsigned call on HMAC client 1 must fail: " + unsigned_c1)
+    # Signed with client 2's key MUST be rejected on client 1!
+    var wrong_key_env = sign_mcp_envelope(client2_signer, raw_init)
+    var wrong_c1 = mcp.handle_jsonrpc(wrong_key_env, studio, assets, pool)
+    assert_true(wrong_c1.find(String(MCP_ERR_UNAUTHORIZED)) >= 0, "client 2 envelope must be rejected on client 1: " + wrong_c1)
+    # Signed with client 1's key MUST succeed on client 1!
+    var init_c1 = mcp.handle_jsonrpc(sign_mcp_envelope(client1_signer, raw_init), studio, assets, pool)
+    assert_true(init_c1.find('"protocolVersion"') >= 0, "valid HMAC initialize on client 1 must succeed: " + init_c1)
+    var ok_c1 = mcp.handle_jsonrpc(sign_mcp_envelope(client1_signer, raw_list), studio, assets, pool)
+    assert_true(ok_c1.find('"tools"') >= 0, "valid HMAC tools/list on client 1 must succeed: " + ok_c1)
+    # Switching to client 2 must NOT inherit client 1's auth/initialized state!
+    mcp.select_client(2)
+    var init_c2 = mcp.handle_jsonrpc(sign_mcp_envelope(client2_signer, raw_init), studio, assets, pool)
+    assert_true(init_c2.find('"protocolVersion"') >= 0, "valid HMAC initialize on client 2 must succeed: " + init_c2)
+    var ok_c2 = mcp.handle_jsonrpc(sign_mcp_envelope(client2_signer, raw_list), studio, assets, pool)
+    assert_true(ok_c2.find('"tools"') >= 0, "valid HMAC tools/list on client 2 must succeed: " + ok_c2)
+    # Client 0 (unconfigured local default) remains unaffected.
+    mcp.select_client(0)
+
+    # 9b. DirectorGraph role allowlists for anim.* & gen.* tools + concurrent_studio_pipeline via director.plan.
+    assert_true(role_allows_mcp_tool(ROLE_SCENE_BUILDER, "anim.auto_rig"))
+    assert_true(role_allows_mcp_tool(ROLE_SCENE_BUILDER, "gen.character"))
+    assert_true(role_allows_mcp_tool(ROLE_LOOKDEV_ARTIST, "gen.character"))
+    assert_true(role_allows_mcp_tool(ROLE_GAMEPLAY_CODER, "anim.retarget_clip"))
+    assert_true(role_allows_mcp_tool(ROLE_QA_PLAYTESTER, "anim.inspect_rig"))
+    assert_true(role_allows_mcp_tool(ROLE_QA_PLAYTESTER, "gen.job_status"))
+    assert_false(role_allows_mcp_tool(ROLE_QA_PLAYTESTER, "anim.auto_rig"))
+    assert_false(role_allows_mcp_tool(ROLE_QA_PLAYTESTER, "gen.character"))
+
+    var plan_r = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"director.plan","arguments":{"workflow":"concurrent_studio_pipeline","goal":"Wave 2A test","trust_workspace":true}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(plan_r.find('\\"ok\\":true') >= 0 and plan_r.find("concurrent_studio_pipeline") >= 0, "director.plan concurrent_studio_pipeline must succeed: " + plan_r)
+    assert_true(studio.app.resources.has[DirectorGraph](), "DirectorGraph must be inserted into studio resources")
+
+    # Bind client 3 to a running Layout stage and verify _finish_tool_call enforces DirectorGraph.authorize_session_tool!
+    var d_ptr = studio.app.resources.get_ptr_mut[DirectorGraph]()
+    assert_true(Bool(d_ptr))
+    d_ptr.value()[].require_hmac_auth = False
+    var started = d_ptr.value()[].begin_stage_authenticated(DIRECTOR_STAGE_LAYOUT, UInt64(9001), 1, "sess_w2a_layout", UInt64(1337))
+    assert_true(started[0], "Layout stage must start: " + started[1])
+    mcp.select_client(3)
+    _ = mcp.handle_jsonrpc(raw_init, studio, assets, pool)
+    mcp.bind_client_director_session(3, "sess_w2a_layout", DIRECTOR_STAGE_LAYOUT, ROLE_SCENE_BUILDER)
+    # SceneBuilder is NOT allowed to call code.build_hot_reload -> must be denied by DirectorGraph!
+    var denied_dir = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"code.build_hot_reload","arguments":{}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(denied_dir.find("-32003") >= 0 and denied_dir.find("not allowed") >= 0, "DirectorGraph must block unauthorized tool for bound session: " + denied_dir)
+    # SceneBuilder IS allowed to call ecs.query_entities -> succeeds and records audit trail!
+    var allowed_dir = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"ecs.query_entities","arguments":{}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(allowed_dir.find("-32003") < 0 and allowed_dir.find('"isError":false') >= 0, "DirectorGraph must allow permitted tool: " + allowed_dir)
+    assert_true(len(d_ptr.value()[].audit_log) >= 2, "DirectorGraph audit log must record both tool checks")
+    mcp.select_client(0)
+
+    # 9c. AgentCritic baseline persistence + populate_derived_metrics + AgentMemoryStore recent scene diff digest.
+    var rat_r = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"studio.ratchet_verify","arguments":{"save_baseline":true,"preset":"default"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(rat_r.find('\\"ok\\":true') >= 0, "studio.ratchet_verify must succeed: " + rat_r)
+    var critic_reloaded = AgentCritic()
+    assert_true(critic_reloaded.load_baselines(ws + "/.flint/memory"), "AgentCritic baselines must persist to project workspace")
+    var fresh_studio = FlintStudioState(
+        project_root=ws, headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=320, height=200, worker_threads=0
+    )
+    fresh_studio.ensure_memory_loaded()
+    assert_true(fresh_studio.app.resources.has[AgentCritic]())
+    _ = fresh_studio.run_live_critic_check()
+
+    var mem = AgentMemoryStore()
+    mem.last_diff.from_label = "t0"
+    mem.last_diff.to_label = "t1"
+    mem.last_diff.added_ids.append(UInt64(42))
+    mem.last_diff.moved_ids.append(UInt64(7))
+    mem.last_diff.mood_changed = True
+    mem.last_diff.next_mood = "sunset"
+    var digest = mem.build_preamble_digest(4096)
+    assert_true(digest.find("## Recent Scene Diff") >= 0 and digest.find("+1") >= 0 and digest.find("sunset") >= 0)
+
+    # 9d. studio.render_programmatic_video defaults to Pure-Mojo avc1 MP4 & studio.render_product_reel wires mp4_out.
+    var vid_r = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"studio.render_programmatic_video","arguments":{"preset":"flint_launch_reel","width":64,"height":64,"fps":12,"frames":4,"mp4_out":"out_avc1.mp4"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(vid_r.find('\\"wrote_mp4\\":true') >= 0 and vid_r.find('\\"codec\\":\\"avc1\\"') >= 0, "MCP video render must emit avc1 MP4: " + vid_r)
+    var vid_info = inspect_mp4_bytes(read_bytes(ws + "/out_avc1.mp4"))
+    assert_true(vid_info.valid, "MCP avc1 MP4 must be valid ISO BMFF: " + vid_info.error)
+    assert_equal(vid_info.codec_tag, "avc1")
+    assert_true(vid_info.has_avcc and vid_info.has_colr_bt709)
+
+    var reel_r = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"studio.render_product_reel","arguments":{"preset":"torus","width":64,"height":64,"fps":12,"frames":4,"mp4_out":"reel_avc1.mp4"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(reel_r.find('\\"wrote_mp4\\":true') >= 0, "MCP render_product_reel must write mp4_out: " + reel_r)
+    var reel_info = inspect_mp4_bytes(read_bytes(ws + "/reel_avc1.mp4"))
+    assert_true(reel_info.valid and reel_info.codec_tag == "avc1", "Reel MP4 must be valid avc1: " + reel_info.error)
+
+    assets.close()
+
+
 def main() raises:
     print("============================================================")
     print(" FLINT STUDIO AGENT / PROCESS-LAYER HARDENING SUITE")
@@ -735,4 +893,5 @@ def main() raises:
     test_safe_fs_and_revert_guard()
     test_mcp_deferred_items()
     test_untrusted_toml_agent_and_no_shell_exec()
-    print("[PASS] All 8 agent hardening suites PASSED!")
+    test_wave2a_mcp_security_director_critic_and_avc1()
+    print("[PASS] All 9 agent hardening suites PASSED!")

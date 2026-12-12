@@ -905,6 +905,31 @@ struct AgentMemoryStore(Copyable, Movable, Resource):
                     var line = "- " + r.id + " (" + r.flrp_path + "): " + r.invariant + "\n"
                     if out.byte_length() + line.byte_length() <= max_bytes:
                         out += line
+        var n_diff_changes = (
+            len(self.last_diff.added_ids)
+            + len(self.last_diff.removed_ids)
+            + len(self.last_diff.moved_ids)
+            + len(self.last_diff.material_changed_ids)
+            + (1 if self.last_diff.mood_changed else 0)
+        )
+        if n_diff_changes > 0:
+            var diff_line = (
+                "## Recent Scene Diff ("
+                + self.last_diff.from_label
+                + " -> "
+                + self.last_diff.to_label
+                + "): +"
+                + String(len(self.last_diff.added_ids))
+                + " / -"
+                + String(len(self.last_diff.removed_ids))
+                + " / ~"
+                + String(len(self.last_diff.moved_ids))
+                + " moved"
+                + (" / mood:" + self.last_diff.next_mood if self.last_diff.mood_changed else "")
+                + "\n"
+            )
+            if out.byte_length() + diff_line.byte_length() <= max_bytes:
+                out += diff_line
         if self.style_bible.byte_length() > 0:
             var sb_hdr = String("## Style Bible\n")
             var avail = max_bytes - out.byte_length() - sb_hdr.byte_length()

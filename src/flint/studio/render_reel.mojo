@@ -636,6 +636,7 @@ struct ReelConfig(Copyable, Movable):
     var fps: Int
     var frames: Int
     var cut_threshold: Float32
+    var mp4_out: String
 
     def __init__(
         out self,
@@ -645,6 +646,7 @@ struct ReelConfig(Copyable, Movable):
         fps: Int = 24,
         frames: Int = 32,
         cut_threshold: Float32 = Float32(0.18),
+        mp4_out: String = "",
     ):
         self.name = name
         self.width = max(64, width)
@@ -652,6 +654,7 @@ struct ReelConfig(Copyable, Movable):
         self.fps = max(5, fps)
         self.frames = max(8, frames)
         self.cut_threshold = cut_threshold
+        self.mp4_out = mp4_out
 
 
 struct ReelRenderResult(Copyable, Movable):
@@ -745,9 +748,10 @@ def render_product_reel(
         if pdir.byte_length() > 0:
             _ = make_dirs(pdir)
         res.wrote_y4m = write_y4m_video(y4m_out, frames, cfg.width, cfg.height, cfg.fps)
-    if mp4_out.byte_length() > 0:
+    var effective_mp4_out = mp4_out if mp4_out.byte_length() > 0 else cfg.mp4_out
+    if effective_mp4_out.byte_length() > 0:
         var pcm = synthesize_beat_pcm_i16(Float32(cfg.frames) / Float32(cfg.fps), Float32(120.0), 22050) if mp4_with_audio else List[Int16]()
-        var mres = write_mp4_avc1_video(mp4_out, frames, cfg.width, cfg.height, cfg.fps, pcm, 22050, False)
+        var mres = write_mp4_avc1_video(effective_mp4_out, frames, cfg.width, cfg.height, cfg.fps, pcm, 22050, False)
         res.wrote_mp4 = mres[0]
         res.mp4_bytes = mres[1]
     if html_out.byte_length() > 0:

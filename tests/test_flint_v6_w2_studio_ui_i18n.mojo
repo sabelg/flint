@@ -12,13 +12,19 @@ Tests all 5 pillars in 100% Pure Mojo 1.2 under `-O3 --fp-mode contract=off --We
      and immutable audit trails
 """
 from std.collections import Dict, List
+from std.ffi import external_call
 from std.math import abs
 from std.testing import assert_equal, assert_false, assert_true
+from std.time import monotonic
+from flint.ai.behavior_tree import BehaviorTree, Blackboard, BtExecutionState
+from flint.audio.server import AudioServer
 from flint.core.math import Quat, Vec3
 from flint.devtools.mcp_auth import sign_mcp_envelope
 from flint.devtools.problems import DIAG_ERROR, DIAG_SRC_LSP, DIAG_WARNING
 from flint.ecs.world import Entity, World
 from flint.input.input_map import InputMap
+from flint.platform.os import file_size, make_dirs, remove_file
+from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, RenderCameraPacket
 from flint.net.coop_oplog import (
     ACTOR_HUMAN,
     EDLT_OP_DESPAWN,
@@ -58,9 +64,24 @@ from flint.studio.agent_director import (
     DirectorNode,
 )
 from flint.studio.agent_panel import director_concurrency_badge, draw_authenticated_theatre_strip
+from flint.studio.audio_deck_panel import AudioDeckPanelState
+from flint.studio.autosave import delta_journal_path, discard_snapshot, snapshot_path
 from flint.studio.code_drawer import CodeDrawer, lsp_frame_jsonrpc
-from flint.studio.gizmo import ViewportRay, gizmo_world_scale_ortho
+from flint.studio.gizmo import (
+    GIZMO_AXIS_NONE,
+    GIZMO_MODE_TRANSLATE,
+    ViewportRay,
+    emit_gizmo_draw_list,
+    gizmo_world_scale_ortho,
+    pick_gizmo_handle,
+)
+from flint.studio.graph_inspector_panel import (
+    GRAPH_MODE_BEHAVIOR_TREE,
+    GraphInspectorState,
+    draw_graph_inspector_panel,
+)
 from flint.studio.ide_pty import IdePty
+from flint.studio.source_editor import EmbeddedIde
 from flint.studio.picking import (
     MarqueeSelectionRect,
     box_pick_ids,
@@ -75,7 +96,9 @@ from flint.studio.timeline_panel import (
     BezierKeyframe,
     CURVE_HANDLE_KEY,
     CURVE_HANDLE_OUT_TANGENT,
+    INTERP_BEZIER,
     TANGENT_MODE_ALIGNED,
+    TRACK_FLOAT_CURVE,
     TimelineCurveTrack,
     TimelinePanelState,
     draw_timeline_panel,
@@ -1011,10 +1034,190 @@ def test_pillar5_concurrent_authenticated_agent_theatre() raises:
     print("[PASS] Pillar 5: Concurrent Domain-Locked Authenticated Multi-Agent Studio Theatre")
 
 
+# ============================================================================
+# Pillar 6 Tests: Wave 2A Live Studio Authoring Cutover
+# ============================================================================
+
+def test_pillar6_wave2a_authoring_cutover() raises:
+    # 6a. Timeline CurveTrack bridge, .flseq v3 roundtrip, dope-sheet authoring & Combat/Motion sub-lanes
+    var tl = TimelinePanelState()
+    var ti = tl.add_track(TRACK_FLOAT_CURVE, "Exposure")
+    assert_true(tl.tracks[ti].curve_track_idx >= 0, "TRACK_FLOAT_CURVE must auto-bridge to TimelineCurveTrack")
+    tl.playhead_sec = Float32(0.0)
+    _ = tl.insert_keyframe_at_playhead(ti)
+    tl.tracks[ti].keyframes[0].v0 = Float32(1.0)
+    tl.playhead_sec = Float32(1.0)
+    _ = tl.insert_keyframe_at_playhead(ti)
+    tl.tracks[ti].keyframes[1].v0 = Float32(3.0)
+    tl.tracks[ti].keyframes[0].interp = INTERP_BEZIER
+    tl.sync_curve_track_from_dope(ti)
+    var cidx = tl.tracks[ti].curve_track_idx
+    tl.curve_tracks[cidx].keyframes[0].out_dt = Float32(0.25)
+    tl.curve_tracks[cidx].keyframes[0].out_dv = Float32(0.8)
+
+    var eval_mid = tl.evaluate_at(Float32(0.5))
+    assert_true(len(eval_mid.curve_values) >= 1 and eval_mid.curve_values[0] > Float32(1.0) and eval_mid.curve_values[0] < Float32(3.5))
+    # Mute track suppresses evaluation
+    assert_true(tl.toggle_track_mute(ti))
+    assert_true(tl.tracks[ti].muted)
+    var eval_muted = tl.evaluate_at(Float32(0.5))
+    assert_equal(len(eval_muted.curve_values), 0)
+    assert_true(tl.toggle_track_mute(ti))
+    assert_false(tl.tracks[ti].muted)
+
+    # .flseq v3 JSON roundtrip preserves curve track Bezier tangents
+    var flseq_v3 = tl.to_flseq_json()
+    assert_true(flseq_v3.find('"version":3') >= 0 and flseq_v3.find('"curve_tracks"') >= 0)
+    var tl_reloaded = TimelinePanelState()
+    assert_true(tl_reloaded.load_flseq_json(flseq_v3))
+    assert_true(len(tl_reloaded.curve_tracks) >= 1)
+    assert_true(abs(tl_reloaded.curve_tracks[0].keyframes[0].out_dv - Float32(0.8)) < Float32(0.01))
+
+    # Move/delete keyframe, CombatTiming & MotionSequence docked sub-lanes
+    var moved_idx = tl.move_keyframe(ti, 1, Float32(1.5))
+    assert_true(moved_idx >= 0 and abs(tl.tracks[ti].keyframes[moved_idx].time_sec - Float32(1.5)) < Float32(0.02))
+    assert_true(tl.delete_keyframe(ti, moved_idx))
+    assert_equal(len(tl.tracks[ti].keyframes), 1)
+    tl.combat_fps = 60
+    tl.combat_end_frame = 40
+    tl.combat_impact_frame = 10
+    tl.combat_close_frame = 20
+    tl.combat_chain_frame = 28
+    assert_true(tl.move_combat_marker(0, 14))
+    assert_equal(tl.combat_impact_frame, 14)
+    tl.motion_cue_frames.append(12)
+    tl.motion_cue_labels.append("HitSpark")
+    var ui_tl = UiContext()
+    ui_tl.begin_frame(InputState(), Float32(800.0), Float32(600.0))
+    _ = draw_timeline_panel(ui_tl, tl, RectF(0, 0, 760, 260), StudioTheme())
+    assert_true(len(ui_tl.draw_list.prims) > 20)
+
+    # 6b. Graph Inspector real BehaviorTree Mojo ejection + pan/zoom canvas
+    var gi = GraphInspectorState()
+    var bt = BehaviorTree()
+    _ = bt.begin_sequence()
+    _ = bt.add_wait(Float32(0.5))
+    _ = bt.add_action(1)
+    bt.end_composite()
+    var bt_exec = BtExecutionState()
+    var bt_bb = Blackboard()
+    gi.load_behavior_tree(bt, bt_exec, bt_bb, "Guard")
+    assert_equal(gi.mode, GRAPH_MODE_BEHAVIOR_TREE)
+    var ej = gi.eject_to_mojo()
+    assert_true(ej[1].find("var b = BehaviorTree()") >= 0 and ej[1].find("b.end_composite()") >= 0, "BT eject must emit real BehaviorTree code: " + ej[1])
+    assert_true(ej[1].find("TODO") < 0, "BT eject must not emit TODO stubs")
+    var ui_gi = UiContext()
+    ui_gi.begin_frame(InputState(), Float32(800.0), Float32(600.0))
+    ui_gi.mouse_x = Float32(200.0)
+    ui_gi.mouse_y = Float32(180.0)
+    ui_gi.mouse_wheel = Float32(1.0)
+    var old_zoom = gi.zoom
+    _ = draw_graph_inspector_panel(ui_gi, gi, RectF(0, 0, 600, 360), StudioTheme())
+    assert_true(gi.zoom > old_zoom, "Graph Inspector wheel scroll must zoom in around cursor")
+
+    # 6c. CodeDrawer live UTF-8 editing, selection, clipboard, undo/redo, completion popup & docked PTY UI
+    var cd = CodeDrawer()
+    _ = cd.open_source("test.mojo", "var x = 1\n")
+    cd.has_keyboard_focus = True
+    _ = cd.set_cursor(0, 9)
+    assert_true(cd.insert_text_at_cursor(" + 2"))
+    assert_equal(cd.tabs[0].lines[0], "var x = 1 + 2")
+    for _ in range(5):
+        cd.move_cursor_left(True)
+    var copied = cd.copy_selection()
+    assert_equal(copied, "1 + 2")
+    assert_true(cd.delete_selection())
+    assert_equal(cd.tabs[0].lines[0], "var x = ")
+    assert_true(cd.paste_text(copied))
+    assert_equal(cd.tabs[0].lines[0], "var x = 1 + 2")
+    assert_true(cd.undo_edit())
+    assert_true(cd.redo_edit())
+    var ide = EmbeddedIde()
+    ide.docked_mode = True
+    var dl_pty = UiDrawList()
+    ide.draw_docked_ui(dl_pty, 0, SdfFont(), Float32(0.0), Float32(0.0), Float32(480.0), Float32(220.0), True)
+    assert_true(len(dl_pty.prims) > 0, "EmbeddedIde.draw_docked_ui must emit GPU SDF terminal primitives")
+
+    # 6d. AudioDeck live Cycles editing + user_rt60_override survives AudioServer telemetry sync
+    var ad = AudioDeckPanelState()
+    ad.cycles_code = ""
+    ad.code_cursor = 0
+    ad.code_editing = True
+    ad.apply_cycles_text_edit("bd ~ sn ~")
+    assert_equal(ad.cycles_code, "bd ~ sn ~")
+    ad.room_rt60_sec = Float32(1.85)
+    ad.user_rt60_override = True
+    var asrv = AudioServer()
+    ad.sync_to_audio_server(asrv)
+    assert_true(abs(ad.room_rt60_sec - Float32(1.85)) < Float32(0.01), "user_rt60_override must prevent telemetry clobber")
+
+    # 6e. Ortho gizmo picking/drawing + RenderCameraPacket.ortho_height + live EDLT/FLAD incremental autosave & recovery
+    var cam_pkt = RenderCameraPacket(ortho_height=Float32(10.0))
+    assert_true(abs(cam_pkt.ortho_height - Float32(10.0)) < Float32(0.001))
+    var dl_gz = UiDrawList()
+    emit_gizmo_draw_list(
+        dl_gz, Vec3(0.0, 0.0, 0.0), GIZMO_MODE_TRANSLATE, GIZMO_AXIS_NONE,
+        Float32(0.0), Float32(0.0), Float32(640.0), Float32(480.0),
+        Vec3(0.0, 0.0, 10.0), Vec3(0.0, 0.0, -1.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0),
+        Float32(60.0), is_ortho=True, ortho_half_height=Float32(5.0),
+    )
+    assert_true(len(dl_gz.prims) > 0, "Ortho gizmo emit_gizmo_draw_list must render handles")
+    var picked_h = pick_gizmo_handle(
+        Float32(360.0), Float32(240.0),
+        Vec3(0.0, 0.0, 0.0), GIZMO_MODE_TRANSLATE,
+        Float32(0.0), Float32(0.0), Float32(640.0), Float32(480.0),
+        Vec3(0.0, 0.0, 10.0), Vec3(0.0, 0.0, -1.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0),
+        Float32(60.0), is_ortho=True, ortho_half_height=Float32(5.0),
+    )
+    assert_true(picked_h != GIZMO_AXIS_NONE, "Ortho pick_gizmo_handle must hit +X axis handle")
+
+    var tmp_root = "/tmp/flint-w2a-flad-" + String(external_call["getpid", Int32]()) + "-" + String(monotonic())
+    assert_true(make_dirs(tmp_root))
+    var sc_path = tmp_root + "/scenes/demo.flscn"
+    var st = FlintStudioState(
+        project_root=tmp_root, headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=320, height=200, worker_threads=0
+    )
+    st.scene_file_path = sc_path
+    var eid = st.spawn_entity("HeroProp")
+    assert_true(st.save_scene_file())
+    # First autosave writes full base snapshot
+    assert_true(st.write_autosave())
+    assert_true(file_size(snapshot_path(tmp_root, sc_path)) > 0)
+    # Transform edit via commit_node_edit stamps EDLT v2 op -> second autosave writes incremental FLAD v1 delta journal!
+    var view = st.entities[eid].copy()
+    view.translation = Vec3(Float32(7.25), Float32(1.5), Float32(-3.0))
+    assert_true(st.commit_node_edit(eid, view^, "Move HeroProp"))
+    assert_true(len(st.coop_bridge.outbound_ops) >= 1, "commit_node_edit must stamp live EDLT v2 op")
+    assert_true(st.write_autosave())
+    var flad_p = delta_journal_path(tmp_root, sc_path)
+    assert_true(file_size(flad_p) > 0, "Second autosave after transform edit must write incremental FLAD v1 journal")
+
+    # Selective peer undo reverts local peer transform edit cleanly
+    assert_true(st.selective_undo_local_peer())
+    assert_true(abs(st.entities[eid].translation.x) < Float32(0.01), "selective_undo_local_peer must revert local peer edit")
+
+    # Fresh session recovers base snapshot + replays FLAD v1 delta journal!
+    var fresh = FlintStudioState(
+        project_root=tmp_root, headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=320, height=200, worker_threads=0
+    )
+    assert_true(fresh.recover_autosave())
+    var rec_e = -1
+    for ei in range(len(fresh.entities)):
+        if fresh.entities[ei].alive and fresh.entities[ei].name == "HeroProp":
+            rec_e = ei
+            break
+    assert_true(rec_e >= 0)
+    assert_true(abs(fresh.entities[rec_e].translation.x - Float32(7.25)) < Float32(0.05), "Recovered scene must replay FLAD v1 transform delta")
+    discard_snapshot(tmp_root, sc_path)
+    _ = remove_file(sc_path)
+    print("[PASS] Pillar 6: Wave 2A Timeline/Graph/CodeDrawer/AudioDeck/OrthoGizmo & Incremental FLAD Autosave")
+
+
 def main() raises:
     test_pillar1_offscreen_quadview_and_box_picking()
     test_pillar2_studio_shell_lsp_pty_curves_coop()
     test_pillar3_gpu_liquid_glass_hud_a11y_and_glyphs()
     test_pillar4_ttc_indic_sea_gpos_and_fluent_icu()
     test_pillar5_concurrent_authenticated_agent_theatre()
-    print("=== ALL 5 FLINT V6 W2 STUDIO/UI/I18N/AGENT PILLARS PASSED ===")
+    test_pillar6_wave2a_authoring_cutover()
+    print("=== ALL 6 FLINT V6 W2 STUDIO/UI/I18N/AGENT/WAVE2A PILLARS PASSED ===")

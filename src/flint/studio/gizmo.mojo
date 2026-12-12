@@ -750,6 +750,30 @@ def _gizmo_ring_seg_is_back(mid: Vec3, pivot: Vec3, view_dir: Vec3, wscale: Floa
     return (mid - pivot).dot(view_dir) > wscale * Float32(0.05)
 
 
+@always_inline
+def _project_gizmo_pt(
+    world_pt: Vec3,
+    vp_x: Float32,
+    vp_y: Float32,
+    vp_w: Float32,
+    vp_h: Float32,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    fov_y_deg: Float32,
+    is_ortho: Bool,
+    ortho_half_height: Float32,
+) -> Tuple[Float32, Float32, Float32, Bool]:
+    if is_ortho:
+        return project_world_to_viewport_ortho(
+            world_pt, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, ortho_half_height
+        )
+    return project_world_to_viewport(
+        world_pt, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg
+    )
+
+
 def pick_gizmo_handle(
     mouse_x: Float32,
     mouse_y: Float32,
@@ -767,12 +791,11 @@ def pick_gizmo_handle(
     target_px: Float32 = 96.0,
     gizmo_rot: Quat = Quat.identity(),
     px_scale: Float32 = 1.0,
+    is_ortho: Bool = False,
+    ortho_half_height: Float32 = 6.0,
 ) -> Int:
     """Screen-space handle picker returning `GIZMO_AXIS_*`, `GIZMO_PLANE_*`, `GIZMO_SCALE_UNIFORM` or
-    `GIZMO_AXIS_VIEW`. `px_scale` (physical pixels per UI point) scales every hit tolerance, so handles
-    are as easy to grab at 200% UI scale as at 100%. Rotate rings only accept hits on the half facing
-    the camera: the far half is behind the selection and grabbing it turns the object the wrong way.
-    `GIZMO_MODE_SELECT` never picks a handle."""
+    `GIZMO_AXIS_VIEW`. Supports both perspective and Reverse-Z orthographic cameras (`is_ortho`)."""
     if mode == GIZMO_MODE_SELECT:
         return GIZMO_AXIS_NONE
     var k = px_scale if (isfinite(px_scale) and px_scale > Float32(0.0)) else Float32(1.0)
@@ -783,16 +806,20 @@ def pick_gizmo_handle(
         and isfinite(target_px)
     ):
         return GIZMO_AXIS_NONE
-    var c_proj = project_world_to_viewport(pivot, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
+    var c_proj = _project_gizmo_pt(pivot, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
     if not c_proj[3]:
         return GIZMO_AXIS_NONE
     var vph_i = Int(max(Float32(1.0), min(Float32(16384.0), vp_h)))
-    var wscale = gizmo_world_scale(pivot, cam_pos, cam_fwd, fov_y_deg, vph_i, target_px)
+    var wscale = (
+        gizmo_world_scale_ortho(ortho_half_height, vph_i, target_px)
+        if is_ortho
+        else gizmo_world_scale(pivot, cam_pos, cam_fwd, fov_y_deg, vph_i, target_px)
+    )
     var rot = _sanitize_gizmo_rot(gizmo_rot)
     var bx = rot.rotate(Vec3(1.0, 0.0, 0.0))
     var by = rot.rotate(Vec3(0.0, 1.0, 0.0))
     var bz = rot.rotate(Vec3(0.0, 0.0, 1.0))
-    var view_dir = _gizmo_view_dir(pivot, cam_pos, cam_fwd)
+    var view_dir = cam_fwd.normalized() if is_ortho else _gizmo_view_dir(pivot, cam_pos, cam_fwd)
 
     if mode == GIZMO_MODE_SCALE:
         var dc = _point_seg_dist_px(mouse_x, mouse_y, c_proj[0], c_proj[1], c_proj[0], c_proj[1])
@@ -801,7 +828,7 @@ def pick_gizmo_handle(
 
     if mode == GIZMO_MODE_TRANSLATE or mode == GIZMO_MODE_SCALE:
         if mode == GIZMO_MODE_TRANSLATE:
-            # True perspective plane quads (front-most wins); hidden when seen (nearly) edge-on.
+            # True perspective/ortho plane quads (front-most wins); hidden when seen (nearly) edge-on.
             var pl_u = [bx, bx, by]
             var pl_v = [by, bz, bz]
             var pl_n = [bz, by, bx]
@@ -814,10 +841,10 @@ def pick_gizmo_handle(
                 var grazing = abs(pl_n[pi].dot(view_dir))
                 if grazing < GIZMO_PLANE_GRAZING_MIN or not gizmo_plane_usable(pl_n[pi], view_dir):
                     continue
-                var q0 = project_world_to_viewport(pivot + pl_u[pi] * s0 + pl_v[pi] * s0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
-                var q1 = project_world_to_viewport(pivot + pl_u[pi] * s1 + pl_v[pi] * s0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
-                var q2 = project_world_to_viewport(pivot + pl_u[pi] * s1 + pl_v[pi] * s1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
-                var q3 = project_world_to_viewport(pivot + pl_u[pi] * s0 + pl_v[pi] * s1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
+                var q0 = _project_gizmo_pt(pivot + pl_u[pi] * s0 + pl_v[pi] * s0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
+                var q1 = _project_gizmo_pt(pivot + pl_u[pi] * s1 + pl_v[pi] * s0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
+                var q2 = _project_gizmo_pt(pivot + pl_u[pi] * s1 + pl_v[pi] * s1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
+                var q3 = _project_gizmo_pt(pivot + pl_u[pi] * s0 + pl_v[pi] * s1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
                 if q0[3] and q1[3] and q2[3] and q3[3]:
                     var hit_q = _point_in_quad_px(mouse_x, mouse_y, q0[0], q0[1], q1[0], q1[1], q2[0], q2[1], q3[0], q3[1])
                     var mid_x = (q0[0] + q1[0] + q2[0] + q3[0]) * Float32(0.25)
@@ -838,7 +865,7 @@ def pick_gizmo_handle(
         for a in range(3):
             if not gizmo_axis_usable(axes[a], view_dir):
                 continue
-            var tip = project_world_to_viewport(pivot + axes[a] * wscale, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
+            var tip = _project_gizmo_pt(pivot + axes[a] * wscale, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
             if tip[3]:
                 var d = _point_seg_dist_px(mouse_x, mouse_y, c_proj[0], c_proj[1], tip[0], tip[1])
                 if d < best_d:
@@ -861,8 +888,8 @@ def pick_gizmo_handle(
             var p1 = pivot + (ring_u[ri] * cos(a1) + ring_v[ri] * sin(a1)) * wscale
             if _gizmo_ring_seg_is_back((p0 + p1) * Float32(0.5), pivot, view_dir, wscale):
                 continue  # far half of the ring
-            var s0 = project_world_to_viewport(p0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
-            var s1 = project_world_to_viewport(p1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
+            var s0 = _project_gizmo_pt(p0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
+            var s1 = _project_gizmo_pt(p1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
             if s0[3] and s1[3]:
                 var d = _point_seg_dist_px(mouse_x, mouse_y, s0[0], s0[1], s1[0], s1[1])
                 if d < best_rd:
@@ -916,20 +943,17 @@ def emit_gizmo_draw_list(
     active_color: UInt32 = GIZMO_COLOR_ACTIVE,
     drag_angle_rad: Float32 = 0.0,
     px_scale: Float32 = 1.0,
+    is_ortho: Bool = False,
+    ortho_half_height: Float32 = 6.0,
 ):
-    """Emits razor-sharp analytical GPU SDF 3D gizmos (depth-sorted `PRIM_LINE` shafts + contrast halos,
-    tapered `PRIM_POLYGON` cone arrowheads, true 3D perspective plane quads with grazing-angle fade,
-    hemisphere-cued rotation rings + view-axis ring, scale cubes, and ringed center reticle) into
-    `UiDrawList` clipped to the 3D viewport. `px_scale` (physical pixels per UI point) scales every
-    handle size and stroke, matching the pick tolerance in `pick_gizmo_handle`, so handles look as big
-    at 200% UI scale as they are to grab. Handles `pick_gizmo_handle` rejects (edge-on axes/planes, the
-    far ring half) are hidden or ghosted. `GIZMO_MODE_SELECT` draws nothing."""
+    """Emits razor-sharp analytical GPU SDF 3D gizmos (perspective or orthographic via `is_ortho`) into
+    `UiDrawList` clipped to the 3D viewport."""
     if mode == GIZMO_MODE_SELECT:
         return
     if not (isfinite(vp_x) and isfinite(vp_y) and isfinite(vp_w) and isfinite(vp_h) and isfinite(target_px)):
         return
     var k = px_scale if (isfinite(px_scale) and px_scale > Float32(0.0)) else Float32(1.0)
-    var c = project_world_to_viewport(pivot, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
+    var c = _project_gizmo_pt(pivot, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
     if not c[3]:
         return
     var cx0 = Int(max(Float32(-1.0e6), min(Float32(1.0e6), vp_x)))
@@ -939,12 +963,16 @@ def emit_gizmo_draw_list(
     var vph_i = max(1, min(16384, cy1 - cy0))
     ui.push_clip(cx0, cy0, cx1, cy1)
 
-    var wscale = gizmo_world_scale(pivot, cam_pos, cam_fwd, fov_y_deg, vph_i, target_px)
+    var wscale = (
+        gizmo_world_scale_ortho(ortho_half_height, vph_i, target_px)
+        if is_ortho
+        else gizmo_world_scale(pivot, cam_pos, cam_fwd, fov_y_deg, vph_i, target_px)
+    )
     var rot = _sanitize_gizmo_rot(gizmo_rot)
     var bx = rot.rotate(Vec3(1.0, 0.0, 0.0))
     var by = rot.rotate(Vec3(0.0, 1.0, 0.0))
     var bz = rot.rotate(Vec3(0.0, 0.0, 1.0))
-    var view_dir = _gizmo_view_dir(pivot, cam_pos, cam_fwd)
+    var view_dir = cam_fwd.normalized() if is_ortho else _gizmo_view_dir(pivot, cam_pos, cam_fwd)
 
     var axes = [bx, by, bz]
     var cols = [axis_x_color, axis_y_color, axis_z_color]
@@ -967,10 +995,10 @@ def emit_gizmo_draw_list(
                 if grazing < GIZMO_PLANE_GRAZING_MIN or not gizmo_plane_usable(pl_n[pi], view_dir):
                     continue
                 var vis_t = min(Float32(1.0), (grazing - GIZMO_PLANE_GRAZING_MIN) / Float32(0.18))
-                var q0 = project_world_to_viewport(pivot + pl_u[pi] * s0 + pl_v[pi] * s0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
-                var q1 = project_world_to_viewport(pivot + pl_u[pi] * s1 + pl_v[pi] * s0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
-                var q2 = project_world_to_viewport(pivot + pl_u[pi] * s1 + pl_v[pi] * s1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
-                var q3 = project_world_to_viewport(pivot + pl_u[pi] * s0 + pl_v[pi] * s1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
+                var q0 = _project_gizmo_pt(pivot + pl_u[pi] * s0 + pl_v[pi] * s0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
+                var q1 = _project_gizmo_pt(pivot + pl_u[pi] * s1 + pl_v[pi] * s0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
+                var q2 = _project_gizmo_pt(pivot + pl_u[pi] * s1 + pl_v[pi] * s1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
+                var q3 = _project_gizmo_pt(pivot + pl_u[pi] * s0 + pl_v[pi] * s1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
                 if q0[3] and q1[3] and q2[3] and q3[3]:
                     var is_act = active_handle == pl_ids[pi]
                     var is_hov = hovered_handle == pl_ids[pi]
@@ -997,7 +1025,7 @@ def emit_gizmo_draw_list(
         var tip_zs = [Float32(0.0), Float32(0.0), Float32(0.0)]
         var tip_ok = [False, False, False]
         for a in range(3):
-            var tip = project_world_to_viewport(pivot + axes[a] * wscale, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
+            var tip = _project_gizmo_pt(pivot + axes[a] * wscale, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
             tip_xs[a] = tip[0]
             tip_ys[a] = tip[1]
             tip_zs[a] = tip[2]
@@ -1103,7 +1131,7 @@ def emit_gizmo_draw_list(
                 for wi in range(wedge_steps + 1):
                     var ang = drag_angle_rad * (Float32(wi) / Float32(wedge_steps))
                     var wp = pivot + (ring_u[act_ri] * cos(ang) + ring_v[act_ri] * sin(ang)) * wscale
-                    var sp = project_world_to_viewport(wp, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
+                    var sp = _project_gizmo_pt(wp, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
                     if not sp[3]:
                         ok_wedge = False
                         break
@@ -1127,8 +1155,8 @@ def emit_gizmo_draw_list(
                 var p1 = pivot + (ring_u[ri] * cos(a1) + ring_v[ri] * sin(a1)) * wscale
                 if not _gizmo_ring_seg_is_back((p0 + p1) * Float32(0.5), pivot, view_dir, wscale):
                     continue
-                var s0 = project_world_to_viewport(p0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
-                var s1 = project_world_to_viewport(p1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
+                var s0 = _project_gizmo_pt(p0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
+                var s1 = _project_gizmo_pt(p1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
                 if s0[3] and s1[3]:
                     ui.add_line(s0[0], s0[1], s1[0], s1[1], Float32(1.3) * k, back_c)
 
@@ -1145,8 +1173,8 @@ def emit_gizmo_draw_list(
                 var p1 = pivot + (ring_u[ri] * cos(a1) + ring_v[ri] * sin(a1)) * wscale
                 if _gizmo_ring_seg_is_back((p0 + p1) * Float32(0.5), pivot, view_dir, wscale):
                     continue
-                var s0 = project_world_to_viewport(p0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
-                var s1 = project_world_to_viewport(p1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
+                var s0 = _project_gizmo_pt(p0, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
+                var s1 = _project_gizmo_pt(p1, vp_x, vp_y, vp_w, vp_h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, is_ortho, ortho_half_height)
                 if s0[3] and s1[3]:
                     ui.add_line(s0[0], s0[1], s1[0], s1[1], rt + Float32(2.0) * k, GIZMO_COLOR_HALO)
                     ui.add_line(s0[0], s0[1], s1[0], s1[1], rt, rcol)
