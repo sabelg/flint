@@ -64,6 +64,7 @@ from flint.devtools.mcp_transport import (
     _fmt_quat_json,
     _fmt_vec3_json,
     _mcp_tools_list_json,
+    _sanitize_workspace_path,
     default_mcp_socket_path,
     encode_mcp_frame,
     extract_next_mcp_frame,

@@ -67,6 +67,171 @@ comptime VSM_GLOBALS_CASCADE_1_WORD: Int = 168    # 16 floats: [168..183]
 comptime VSM_GLOBALS_CASCADE_2_WORD: Int = 184    # 16 floats: [184..199]
 comptime VSM_GLOBALS_CASCADE_3_WORD: Int = 200    # 16 floats: [200..215]
 
+# --- sota:shadow hook --- Area G `b_globals` words (in the 216..255 gap after the cascades; 236..243 is Area G's so
+# other areas can take 216..235): 236 toroidal flag, 237..240 per-cascade toroidal slot offsets `ox | oy << 8`,
+# 241..243 contact shadows (length m, thickness m, steps; 0 steps = off). See `sota_shadow_vsm.mojo`.
+comptime SOTA_SHADOW_GLOBALS_TOROIDAL_WORD: Int = 236
+comptime SOTA_SHADOW_GLOBALS_TOROIDAL_OFFSETS_WORD: Int = 237
+comptime SOTA_SHADOW_GLOBALS_CONTACT_WORD: Int = 241
+# r3 (taken from the shared 216..235 range): 234 flags (bit 0 coarse fallback: samplers use the finest *resident*
+# cascade; bit 1 froxel fog requests its own pages; bit 2 soft fog taps; bit 3 parent pages are requested and the pool
+# allocates coarse-first, only while it is oversubscribed),
+# 235 fog shadow footprint scale (float, fog cascade = finest whose texel >= scale x froxel width).
+comptime SOTA_SHADOW_GLOBALS_FLAGS_WORD: Int = 234
+comptime SOTA_SHADOW_GLOBALS_FOG_WORD: Int = 235
+comptime SOTA_SHADOW_FLAG_COARSE_FALLBACK: Int = 1
+comptime SOTA_SHADOW_FLAG_FOG_REQUESTS: Int = 2
+comptime SOTA_SHADOW_FLAG_FOG_SOFT: Int = 4
+comptime SOTA_SHADOW_FLAG_PARENT_MARKS: Int = 8  # set only while the pool is oversubscribed (see SotaShadowState)
+comptime SOTA_SHADOW_FLAG_TIGHT_MARKS: Int = 16  # neighbour pages only when the PCSS kernel reaches them
+
+
+def emit_sota_shadow_neighbour_needs(
+    mut s: AaaSpirvModule, b_globals: UInt32, casc: UInt32, lu: UInt32, lv: UInt32
+) -> List[UInt32]:
+    """Bools (left, right, up, down): does the PCSS kernel of a pixel at window coords (lu, lv) in cascade `casc` reach
+    that neighbour page? v5 requests all four for every pixel. With the flag the kernel reach is
+    max(search = clamp(sun radius, 0.00025, 0.012), filter <= 0.010) x 4^-cascade window uv (`emit_vsm_pcss_shadow`
+    scales its filter cap by the cascade too while the flag is on), + 0.06 page for the normal offset and texel
+    snapping. All true when flag bit 4 is off."""
+    var on = emit_sota_shadow_flag(s, b_globals, SOTA_SHADOW_FLAG_TIGHT_MARKS)
+    var sc = s.select_f(
+        s.ieq(casc, s.uint(0)),
+        s.float(1.0),
+        s.select_f(s.ieq(casc, s.uint(1)), s.float(0.25), s.select_f(s.ieq(casc, s.uint(2)), s.float(0.0625), s.float(0.015625))),
+    )
+    var search = s.nclamp(s.load_float(b_globals, s.uint(51)), s.float(0.00025), s.float(0.012))
+    var m = s.fma(s.fmul(s.nmax(search, s.float(0.010)), sc), s.float(64.0), s.float(0.06))
+    var fx = s.fract(s.fmul(lu, s.float(64.0)))
+    var fy = s.fract(s.fmul(lv, s.float(64.0)))
+    var off = s.logical_not(on)
+    var out = List[UInt32]()
+    out.append(s.logical_or(off, s.flt(fx, m)))
+    out.append(s.logical_or(off, s.fgt(fx, s.fsub(s.float(1.0), m))))
+    out.append(s.logical_or(off, s.flt(fy, m)))
+    out.append(s.logical_or(off, s.fgt(fy, s.fsub(s.float(1.0), m))))
+    return out^
+
+
+def emit_sota_shadow_flag(mut s: AaaSpirvModule, b_globals: UInt32, flag: Int) -> UInt32:
+    """Bool SSA: Area G flag `flag` is set in `b_globals[234]`."""
+    var w = s.load_word(b_globals, s.uint(UInt32(SOTA_SHADOW_GLOBALS_FLAGS_WORD)))
+    return s.ine(s.bit_and(w, s.uint(UInt32(flag))), s.uint(0))
+
+
+def emit_sota_shadow_page_slot(
+    mut s: AaaSpirvModule, b_globals: UInt32, cascade: UInt32, lu: UInt32, lv: UInt32
+) -> UInt32:
+    """Table index (0..16383, toroidal slot) of the page holding cascade-local window coords (lu, lv) in [0, 1]."""
+    var lx = s.umin(s.uint(63), s.saturate_uint(s.fmul(lu, s.float(64.0))))
+    var ly = s.umin(s.uint(63), s.saturate_uint(s.fmul(lv, s.float(64.0))))
+    var qx = s.imul(s.bit_and(cascade, s.uint(1)), s.uint(64))
+    var qy = s.imul(s.shr(cascade, s.uint(1)), s.uint(64))
+    var slot = emit_sota_shadow_toroidal_remap(s, b_globals, s.iadd(qx, lx), s.iadd(qy, ly))
+    return s.iadd(s.imul(slot[1], s.uint(128)), slot[0])
+
+
+def emit_sota_shadow_select_resident_cascade(
+    mut s: AaaSpirvModule, b_globals: UInt32, b_vsm: UInt32, wx: UInt32, wy: UInt32, wz: UInt32, min_casc: UInt32 = 0
+) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32]:
+    """`_emit_select_vsm_cascade` that skips cascades whose page at the point is not resident (pool oversubscribed,
+    or a point no visible surface requested, e.g. fog) when the coarse fallback flag is on: the finest cascade that
+    fits *and* is mapped wins; with none mapped (or the flag off) it is v5's finest fitting cascade.
+    `min_casc` (SSA uint, 0 = none) prefers cascades at least that coarse (the fog's footprint-matched cascade)."""
+    var r = emit_sota_shadow_select_resident_cascade_ex(s, b_globals, b_vsm, wx, wy, wz, min_casc)
+    return (r[0], r[1], r[2], r[3], r[4], r[5], r[6])
+
+
+def emit_sota_shadow_select_resident_cascade_ex(
+    mut s: AaaSpirvModule, b_globals: UInt32, b_vsm: UInt32, wx: UInt32, wy: UInt32, wz: UInt32, min_casc: UInt32 = 0
+) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32]:
+    """As `emit_sota_shadow_select_resident_cascade`, plus [7] = Bool: some cascade has a resident page at the point.
+    Order: the finest resident cascade >= `min_casc`; else the coarsest resident one below it; else v5's finest
+    fitting cascade >= `min_casc` (unmapped: reads lit)."""
+    var mats = List[UInt32]()
+    mats.append(s.uint(56))
+    mats.append(s.uint(UInt32(VSM_GLOBALS_CASCADE_1_WORD)))
+    mats.append(s.uint(UInt32(VSM_GLOBALS_CASCADE_2_WORD)))
+    mats.append(s.uint(UInt32(VSM_GLOBALS_CASCADE_3_WORD)))
+    var biases = List[Float32]()
+    biases.append(0.012)
+    biases.append(0.036)
+    biases.append(0.11)
+    biases.append(0.35)
+    var fb_on = emit_sota_shadow_flag(s, b_globals, SOTA_SHADOW_FLAG_COARSE_FALLBACK)
+    var lcs = List[Tuple[UInt32, UInt32, UInt32, UInt32]]()
+    var fit = List[UInt32]()  # fits and >= min
+    var ok = List[UInt32]()  # fits, >= min, resident (or fallback off)
+    var res = List[UInt32]()  # fits, resident, fallback on (any cascade)
+    for k in range(4):
+        var lc = emit_mat4_mul_point(s, b_globals, mats[k], wx, wy, wz)
+        var f_any = _emit_cascade_fits(s, lc, Float32(0.99) if k == 3 else Float32(0.95))
+        var f = f_any
+        if min_casc != 0:
+            f = s.logical_and(f_any, s.uge(s.uint(UInt32(k)), min_casc))
+        var lu = s.fma(lc[0], s.float(0.5), s.float(0.5))
+        var lv = s.fma(s.fneg(lc[1]), s.float(0.5), s.float(0.5))
+        var e = s.load_word(b_vsm, emit_sota_shadow_page_slot(s, b_globals, s.uint(UInt32(k)), lu, lv))
+        var mapped = s.ine(s.bit_and(e, s.uint(0x10000)), s.uint(0))
+        lcs.append(lc)
+        fit.append(f)
+        ok.append(s.logical_and(f, s.logical_or(s.logical_not(fb_on), mapped)))
+        res.append(s.logical_and(fb_on, s.logical_and(f_any, mapped)))
+    # finest ok, else coarsest resident, else finest fit (else 3)
+    var c_ok = s.select_u(ok[0], s.uint(0), s.select_u(ok[1], s.uint(1), s.select_u(ok[2], s.uint(2), s.select_u(ok[3], s.uint(3), s.uint(4)))))
+    var c_res = s.select_u(res[3], s.uint(3), s.select_u(res[2], s.uint(2), s.select_u(res[1], s.uint(1), s.select_u(res[0], s.uint(0), s.uint(4)))))
+    var c_fit = s.select_u(fit[0], s.uint(0), s.select_u(fit[1], s.uint(1), s.select_u(fit[2], s.uint(2), s.uint(3))))
+    var casc = s.select_u(s.ult(c_ok, s.uint(4)), c_ok, s.select_u(s.ult(c_res, s.uint(4)), c_res, c_fit))
+    var sel = List[UInt32]()
+    for k in range(4):
+        sel.append(s.ieq(casc, s.uint(UInt32(k))))
+    var mat_off = s.select_u(sel[0], mats[0], s.select_u(sel[1], mats[1], s.select_u(sel[2], mats[2], mats[3])))
+    var lcx = s.select_f(sel[0], lcs[0][0], s.select_f(sel[1], lcs[1][0], s.select_f(sel[2], lcs[2][0], lcs[3][0])))
+    var lcy = s.select_f(sel[0], lcs[0][1], s.select_f(sel[1], lcs[1][1], s.select_f(sel[2], lcs[2][1], lcs[3][1])))
+    var lcz = s.select_f(sel[0], lcs[0][2], s.select_f(sel[1], lcs[1][2], s.select_f(sel[2], lcs[2][2], lcs[3][2])))
+    var n_bias = s.select_f(
+        sel[0], s.float(biases[0]), s.select_f(sel[1], s.float(biases[1]), s.select_f(sel[2], s.float(biases[2]), s.float(biases[3])))
+    )
+    var any_fit = s.logical_or(s.logical_or(fit[0], fit[1]), s.logical_or(fit[2], fit[3]))
+    var any_res = s.logical_or(s.logical_or(res[0], res[1]), s.logical_or(res[2], res[3]))
+    any_fit = s.logical_or(any_fit, any_res)
+    return (any_fit, casc, mat_off, lcx, lcy, lcz, n_bias, any_res)
+
+
+def emit_sota_shadow_mark_parents(
+    mut s: AaaSpirvModule, b_globals: UInt32, b_vsm: UInt32, casc: UInt32, wx: UInt32, wy: UInt32, wz: UInt32
+):
+    """Coarse fallback marking (only while the pool is oversubscribed): also request the page under the point in every
+    coarser cascade (a parent page covers 4 x 4 pages of the next finer cascade: ~7 % more requests, but coarse pages
+    are the expensive ones to raster, +60 pages cost Forest ~75 ms) so a dropped fine page has a resident parent."""
+    s.begin_if(emit_sota_shadow_flag(s, b_globals, SOTA_SHADOW_FLAG_PARENT_MARKS))
+    for k in range(1, 4):
+        s.begin_if(s.ult(casc, s.uint(UInt32(k))))
+        var lc = emit_mat4_mul_point(s, b_globals, s.uint(UInt32(vsm_cascade_globals_word_offset(k))), wx, wy, wz)
+        var lu = s.fma(lc[0], s.float(0.5), s.float(0.5))
+        var lv = s.fma(s.fneg(lc[1]), s.float(0.5), s.float(0.5))
+        var idx = emit_sota_shadow_page_slot(s, b_globals, s.uint(UInt32(k)), lu, lv)
+        s.store_word(b_vsm, s.iadd(s.uint(16384), idx), s.uint(1))
+        s.end_if()
+    s.end_if()
+
+
+def emit_sota_shadow_toroidal_remap(
+    mut s: AaaSpirvModule, b_globals: UInt32, vx: UInt32, vy: UInt32
+) -> Tuple[UInt32, UInt32]:
+    """Table page (vx, vy) in 0..127 -> toroidal slot page when `b_globals[236] != 0` (cascade mode only):
+    slot = (window-local page + cascade offset) mod 64 inside the cascade's quadrant."""
+    var on = s.ine(s.load_word(b_globals, s.uint(UInt32(SOTA_SHADOW_GLOBALS_TOROIDAL_WORD))), s.uint(0))
+    var hx = s.bit_and(vx, s.uint(64))
+    var hy = s.bit_and(vy, s.uint(64))
+    var c = s.iadd(s.shr(hx, s.uint(6)), s.shr(hy, s.uint(5)))
+    var offw = s.load_word(b_globals, s.iadd(s.uint(UInt32(SOTA_SHADOW_GLOBALS_TOROIDAL_OFFSETS_WORD)), c))
+    var sx = s.bit_or(hx, s.bit_and(s.iadd(s.bit_and(vx, s.uint(63)), s.bit_and(offw, s.uint(63))), s.uint(63)))
+    var sy = s.bit_or(hy, s.bit_and(s.iadd(s.bit_and(vy, s.uint(63)), s.bit_and(s.shr(offw, s.uint(8)), s.uint(63))), s.uint(63)))
+    return (s.select_u(on, sx, vx), s.select_u(on, sy, vy))
+# --- end sota:shadow hook ---
+
+
 
 @always_inline
 def vsm_cascade_quadrant_origin(cascade: Int) -> Tuple[Int, Int]:

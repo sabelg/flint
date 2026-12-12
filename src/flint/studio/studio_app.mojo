@@ -358,12 +358,14 @@ from flint.studio.studio_scene_io import (
     unwrap_autosave_payload,
     wrap_autosave_payload,
 )
+from flint.studio.rig_panel import RigPanelState
 from flint.studio.studio_ui_panels import emit_studio_ui_draw_list
 from flint.studio.studio_undo import (
     MAX_UNDO_BLOB_BYTES,
     MAX_UNDO_STACK,
     TX_BATCH_EDIT,
     TX_DESPAWN_ENTITY,
+    TX_FILE_EDIT,
     TX_PATCH_ENTITY,
     TX_REPARENT_ENTITY,
     TX_SPAWN_ENTITY,
@@ -709,6 +711,7 @@ from flint.studio.studio_workspace import (
     PANEL_INPUT_MAP,
     PANEL_INSPECTOR,
     PANEL_MOCAP,
+    PANEL_RIG,
     PANEL_PROFILER,
     PANEL_SCENE_VIEWPORT,
     PANEL_TIMELINE,
@@ -2064,6 +2067,7 @@ def _load_studio_dockspace() -> DockSpace:
         _ensure_dock_panel_tab(loaded, "InputMap", "AssetBrowser")
         _ensure_dock_panel_tab(loaded, "MCP v2", "AssetBrowser")
         _ensure_dock_panel_tab(loaded, PANEL_MOCAP, PANEL_INSPECTOR)
+        _ensure_dock_panel_tab(loaded, PANEL_RIG, PANEL_INSPECTOR)
         return loaded^
     return d^
 
@@ -2541,6 +2545,13 @@ struct FlintStudioState(Movable):
     var code_drawer: CodeDrawer
     var mocap: MocapStudioState
     var _mocap_initialized: Bool
+    var rig: RigPanelState
+    var rig_revision: Int
+    var last_file_edit_path: String
+    var viewport_model_path: String
+    var viewport_model_revision: Int
+    var viewport_model_origin: Vec3
+    var viewport_model_yaw_deg: Float32
     var creative: CreativePanel
     var model_inspector: ModelInspectorState
     var art_jobs: JobRunner
@@ -2792,6 +2803,13 @@ struct FlintStudioState(Movable):
         self.code_drawer = CodeDrawer()
         self.mocap = MocapStudioState()
         self._mocap_initialized = False
+        self.rig = RigPanelState()
+        self.rig_revision = 0
+        self.last_file_edit_path = String()
+        self.viewport_model_path = String()
+        self.viewport_model_revision = 0
+        self.viewport_model_origin = Vec3(Float32(3.5), Float32(0.0), Float32(0.0))
+        self.viewport_model_yaw_deg = Float32(180.0)
         self.creative = CreativePanel()
         self.model_inspector = ModelInspectorState()
         self.art_jobs = JobRunner()
@@ -4793,6 +4811,8 @@ struct FlintStudioState(Movable):
         var canon = String(panel_name.strip())
         if low == "mocap" or low == "rgbmocap":
             canon = PANEL_MOCAP
+        elif low == "rig":
+            canon = PANEL_RIG
         elif low == "inspector":
             canon = PANEL_INSPECTOR
         elif low == "agents" or low == "agent":
@@ -4824,6 +4844,8 @@ struct FlintStudioState(Movable):
         if canon == PANEL_MOCAP:
             self.ensure_mocap_initialized()
             _ensure_dock_panel_tab(self.dock, PANEL_MOCAP, PANEL_INSPECTOR)
+        elif canon == PANEL_RIG:
+            _ensure_dock_panel_tab(self.dock, PANEL_RIG, PANEL_INSPECTOR)
         return WorkspacePresetManager.ensure_panel_visible(self.dock, canon)
 
     def _trigger_mocap_capture(mut self):
@@ -9720,7 +9742,51 @@ struct FlintStudioState(Movable):
         self._sync_ecs_and_physics_entity(entity_id)
         return True
 
+    def rig_isolating(self) -> Bool:
+        return self.rig.loaded and self.rig.isolate
+
+    def record_file_edit(
+        mut self,
+        path: String,
+        var before: List[UInt8],
+        var after: List[UInt8],
+        existed: Bool,
+        label: String = "File Edit",
+    ) -> Bool:
+        """Writes `after` to `path` and pushes a reversible `TX_FILE_EDIT` onto the Studio undo stack."""
+        if not write_bytes(path, after):
+            return False
+        var tx = EditorTransaction(TX_FILE_EDIT, -1, label)
+        tx.file_path = path
+        tx.file_before = before^
+        tx.file_after = after^
+        tx.file_existed = existed
+        tx.prev_selected_id = self.selected_entity_id
+        tx.next_selected_id = self.selected_entity_id
+        self.undo_stack.append(tx^)
+        self.redo_stack.clear()
+        self.rig_revision += 1
+        self.last_file_edit_path = path
+        return True
+
+    def show_model(mut self, path: String):
+        """Requests the Studio host to (re)load and display the GLB at `path`."""
+        self.viewport_model_path = path
+        self.viewport_model_revision += 1
+
     def _restore_tx_state(mut self, tx: EditorTransaction, use_after: Bool) -> Bool:
+        if tx.op == TX_FILE_EDIT:
+            if use_after:
+                var buf_after = tx.file_after.copy()
+                _ = write_bytes(tx.file_path, buf_after)
+            elif tx.file_existed:
+                var buf_before = tx.file_before.copy()
+                _ = write_bytes(tx.file_path, buf_before)
+            else:
+                _ = remove_file(tx.file_path)
+            self.rig_revision += 1
+            self.last_file_edit_path = tx.file_path
+            return True
         if tx.is_entity_delta:
             return self._restore_entity_delta_blob(
                 tx.entity_id,

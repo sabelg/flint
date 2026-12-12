@@ -41,6 +41,7 @@ comptime PANEL_AGENTS: String = "Agents"
 comptime PANEL_CODE_DRAWER: String = "CodeDrawer"
 comptime PANEL_INPUT_MAP: String = "InputMap"
 comptime PANEL_MOCAP: String = "MoCap"
+comptime PANEL_RIG: String = "Rig"
 comptime PANEL_PROFILER: String = "Profiler"
 comptime PANEL_TIMELINE: String = "Timeline"
 comptime PANEL_AUDIO_DECK: String = "AudioDeck"
@@ -201,7 +202,7 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
             vp, DOCK_SPLIT_H, Float32(0.17), _str_list2(PANEL_HIERARCHY, PANEL_OUTLINER), place_new_first=True
         )
         var s_right = d.split_node(
-            s_left[1], DOCK_SPLIT_H, Float32(0.61), _str_list4(PANEL_AGENTS, PANEL_INSPECTOR, PANEL_FLOOK_DRAWER, PANEL_MOCAP), place_new_first=False
+            s_left[1], DOCK_SPLIT_H, Float32(0.61), _str_list5(PANEL_AGENTS, PANEL_INSPECTOR, PANEL_FLOOK_DRAWER, PANEL_MOCAP, PANEL_RIG), place_new_first=False
         )
         _ = d.split_node(
             s_right[0],
@@ -242,7 +243,7 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
             place_new_first=False,
         )
         _ = d.split_node(
-            s_code[1], DOCK_SPLIT_H, Float32(0.58), _str_list4(PANEL_INSPECTOR, PANEL_AGENTS, PANEL_FLOOK_DRAWER, PANEL_MOCAP), place_new_first=False
+            s_code[1], DOCK_SPLIT_H, Float32(0.58), _str_list5(PANEL_INSPECTOR, PANEL_AGENTS, PANEL_FLOOK_DRAWER, PANEL_MOCAP, PANEL_RIG), place_new_first=False
         )
         return d^
 
@@ -252,7 +253,7 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
             vp, DOCK_SPLIT_H, Float32(0.165), _str_list2(PANEL_HIERARCHY, PANEL_OUTLINER), place_new_first=True
         )
         var s_right = d.split_node(
-            s_left[1], DOCK_SPLIT_H, Float32(0.72), _str_list4(PANEL_INSPECTOR, PANEL_FLOOK_DRAWER, PANEL_AGENTS, PANEL_MOCAP), place_new_first=False
+            s_left[1], DOCK_SPLIT_H, Float32(0.72), _str_list5(PANEL_INSPECTOR, PANEL_FLOOK_DRAWER, PANEL_AGENTS, PANEL_MOCAP, PANEL_RIG), place_new_first=False
         )
         var s_bot = d.split_node(
             s_right[0],
@@ -306,7 +307,7 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
         vp, DOCK_SPLIT_H, Float32(0.19), _str_list2(PANEL_HIERARCHY, PANEL_OUTLINER), place_new_first=True
     )
     var s_right = d.split_node(
-        s_left[1], DOCK_SPLIT_H, Float32(0.705), _str_list4(PANEL_INSPECTOR, PANEL_FLOOK_DRAWER, PANEL_AGENTS, PANEL_MOCAP), place_new_first=False
+        s_left[1], DOCK_SPLIT_H, Float32(0.705), _str_list5(PANEL_INSPECTOR, PANEL_FLOOK_DRAWER, PANEL_AGENTS, PANEL_MOCAP, PANEL_RIG), place_new_first=False
     )
     _ = d.split_node(
         s_right[0],
@@ -418,6 +419,7 @@ struct WorkspacePresetManager(Copyable, Movable):
         Self._ensure_tab_next_to(dock, PANEL_GRAPH_INSPECTOR, PANEL_ASSET_BROWSER)
         Self._ensure_tab_next_to(dock, PANEL_FLINTGYM, PANEL_ASSET_BROWSER)
         Self._ensure_tab_next_to(dock, PANEL_FLOOK_DRAWER, PANEL_INSPECTOR)
+        Self._ensure_tab_next_to(dock, PANEL_RIG, PANEL_INSPECTOR)
 
     @staticmethod
     def ensure_panel_visible(mut dock: DockSpace, panel_name: String) -> Bool:
@@ -427,6 +429,7 @@ struct WorkspacePresetManager(Copyable, Movable):
             or panel_name == PANEL_GRAPH_INSPECTOR
             or panel_name == PANEL_FLINTGYM
             or panel_name == PANEL_FLOOK_DRAWER
+            or panel_name == PANEL_RIG
         ):
             Self.ensure_studio_deck_tabs(dock)
         var info = dock.find_panel(panel_name)

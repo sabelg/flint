@@ -1,21 +1,26 @@
-"""Hi3D 512 image- and mesh-conditioned refinement on the CPU, in Mojo 1.2."""
+"""Hi3D 512 image- and mesh-conditioned refinement, in Mojo 1.2.
+
+The flow transformer runs on the GPU (`Hi3DGpuTransformer`); set FLINT_HI3D_GPU=0 for the
+CPU port (`Hi3DTransformer`). Conditioning, voxelization and decoding stay on the CPU.
+"""
 from std.math import isfinite
 from flint.assets.image import NativeImage
 from flint.assets.json import parse_json
 from flint.assets.model import NativeModel
 from flint.core.jobs import JobPool, default_worker_count
 from flint.ml.hi3d_decoder import Hi3DField
-from flint.ml.hi3d_flow import hi3d_sample
+from flint.ml.hi3d_flow import Hi3DVelocityModel, hi3d_sample
+from flint.ml.hi3d_gpu import Hi3DGpuTransformer
 from flint.ml.hi3d_image import hi3d_condition
 from flint.ml.hi3d_mesh import hi3d_surface, hi3d_model
 from flint.ml.hi3d_transformer import Hi3DTransformer
 from flint.ml.hi3d_voxels import hi3d_model_voxels
 from flint.ml.hi3d_noise import hi3d_noise
 from flint.ml.tensor import Tensor
-from flint.platform.os import read_bytes
+from flint.platform.os import env_now, read_bytes
 
 
-def hi3d_latents(mut net: Hi3DTransformer, var x: Tensor, root: String, steps: Int) raises -> Tensor:
+def hi3d_latents[M: Hi3DVelocityModel](mut net: M, var x: Tensor, root: String, steps: Int) raises -> Tensor:
     var cfg = parse_json(read_bytes(root + "/config.json"))
     var mean = cfg.object_get(cfg.root, "latent_mean")
     var std = cfg.object_get(cfg.root, "latent_std")
@@ -41,8 +46,11 @@ def hi3d_latents(mut net: Hi3DTransformer, var x: Tensor, root: String, steps: I
 
 def _predict(model_dir: String, coord: Tensor, var cond: Tensor, seed: UInt32, steps: Int) raises -> Tensor:
     var root = model_dir + "/transformer_512"
-    var net = Hi3DTransformer(root + "/model.safetensors", coord.copy(), cond^)
     var noise = hi3d_noise(coord.shape[0], seed)
+    if env_now("FLINT_HI3D_GPU") == "0":
+        var cpu = Hi3DTransformer(root + "/model.safetensors", coord.copy(), cond^)
+        return hi3d_latents(cpu, noise^, root, steps)
+    var net = Hi3DGpuTransformer(root + "/model.safetensors", coord.copy(), cond^)
     return hi3d_latents(net, noise^, root, steps)
 
 

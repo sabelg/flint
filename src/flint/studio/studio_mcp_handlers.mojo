@@ -11,7 +11,7 @@ Studio-side MCP v2 implementation layered *above* `flint.devtools.mcp_transport`
        PIE control, undo/redo, async gameplay build & diagnostics)
   - Software viewport preview fallback (`_render_studio_software_preview`) and Studio enum mappers.
 """
-from std.collections import Dict
+from std.collections import Dict, Optional
 from std.ffi import external_call
 from std.math import abs, cos, isfinite, max, min, sin, sqrt, tan
 from flint.anim.flanim_ecs import load_flanim_bytes
@@ -29,8 +29,13 @@ from flint.assets.checkpoint import pack_checkpoint_lz4
 from flint.assets.cooker_v2 import DEFAULT_COOK_CACHE_DIR, CookWorkspaceReport, cook_workspace
 from flint.assets.flmat import FlmatAsset, load_flmat_bytes
 from flint.assets.flpk_v3 import ASSET_KIND_AUDIO, ASSET_KIND_MESH, ASSET_KIND_RAW, ASSET_KIND_TEXTURE
-from flint.assets.glb_native import parse_native_glb
-from flint.assets.glb_writer import encode_native_glb
+from flint.assets.geometry_kit import KitOptions, process_model
+from flint.assets.glb_native import load_native_glb, parse_native_glb
+from flint.assets.glb_writer import encode_native_glb, write_native_glb
+from flint.devtools.mcp_anim import AnimToolState, anim_tools_list_json, dispatch_anim_tool, is_anim_tool
+from flint.devtools.mcp_gen import GenToolState, dispatch_gen_tool, gen_tools_list_json, is_gen_tool
+from flint.ml.siglip.model import SiglipModel
+from flint.ml.siglip.search import AssetIndex, ASSET_GLB
 from flint.assets.image import decode_png, encode_png, write_png
 from flint.assets.jpeg import decode_image_auto
 from flint.studio.creative_jobs import _receipt, _reserve, _live_args, run_creative_worker
@@ -1441,6 +1446,10 @@ struct McpServerV2(Movable, McpTransportHandler):
     var _last_inline_images_b64: List[String]
     var _last_inline_images_mime: List[String]
     """Transient inline MCP `image` content blocks populated by visual/playtest tools during a single call."""
+    var siglip: Optional[SiglipModel]
+    var siglip_dir: String
+    var anim: AnimToolState
+    var gen: GenToolState
 
     def __init__(out self, workspace_root: String = ".", auth_token: String = ""):
         self.initialized = False
@@ -1499,10 +1508,25 @@ struct McpServerV2(Movable, McpTransportHandler):
         self.suppress_stdio_on_gpu_init = False
         self._last_inline_images_b64 = List[String]()
         self._last_inline_images_mime = List[String]()
+        self.siglip = None
+        self.siglip_dir = String()
+        self.anim = AnimToolState()
+        self.gen = GenToolState()
         var env_dirs = env_value("FLINT_MCP_IMPORT_DIRS")
         if env_dirs.byte_length() > 0:
             for part in env_dirs.split(":"):
                 self.allow_import_dir(String(part))
+
+    def poll_jobs(mut self, mut studio: FlintStudioState):
+        """UI thread, every frame: commits finished async `anim.*` / `gen.*` work (undoable file
+        writes, viewport refresh) without waiting for the agent to poll."""
+        self.anim.poll(studio)
+        self.gen.poll(studio)
+
+    def shutdown_jobs(mut self):
+        """Cancels `gen.*` jobs after their current stage and waits for every worker thread."""
+        self.gen.shutdown()
+        self.anim.shutdown()
 
     def _attach_inline_png(mut self, png_bytes: List[UInt8]) -> Bool:
         """Encodes `png_bytes` as base64 and attaches an inline MCP `image/png` block if within cap."""
@@ -2273,6 +2297,66 @@ struct McpServerV2(Movable, McpTransportHandler):
         return id
 
 
+    def _semantic_search(mut self, doc: JsonDocument, args_node: Int) -> Tuple[Bool, String]:
+        var query = doc.text(doc.object_get(args_node, "query"), "")
+        if query.byte_length() == 0:
+            return (True, '{"ok":false,"error":"query is required"}')
+        var k = max(1, min(100, doc.integer(doc.object_get(args_node, "k"), 8)))
+        var do_update = doc.boolean(doc.object_get(args_node, "update_index"), True)
+        var use_gpu = doc.boolean(doc.object_get(args_node, "use_gpu"), False)
+        var raw_assets = doc.text(doc.object_get(args_node, "assets_dir"), ".")
+        var raw_model = doc.text(doc.object_get(args_node, "model_dir"), "")
+        var raw_cache = doc.text(doc.object_get(args_node, "cache_path"), "")
+        var assets_dir: String
+        var model_dir: String
+        try:
+            assets_dir = _sanitize_workspace_path(self.workspace_root, raw_assets, allow_root_dir=True)
+            if raw_model.byte_length() > 0:
+                model_dir = _sanitize_workspace_path(self.workspace_root, raw_model, allow_root_dir=False)
+            else:
+                model_dir = env_value("FLINT_SIGLIP_DIR")
+        except e:
+            return (True, '{"ok":false,"error":' + json_quote("sandbox rejected path: " + String(e)) + "}")
+        if model_dir.byte_length() == 0:
+            return (True, '{"ok":false,"error":"no model: pass model_dir inside workspace_root or set FLINT_SIGLIP_DIR"}')
+        try:
+            if not self.siglip or self.siglip_dir != model_dir:
+                self.siglip = None
+                self.siglip = SiglipModel.load(model_dir, use_gpu)
+                self.siglip_dir = model_dir
+            var cache: String
+            if raw_cache.byte_length() > 0:
+                cache = sanitize_output_path(self.workspace_root, raw_cache)
+            else:
+                cache = assets_dir + "/.siglip_" + self.siglip.value().name + ".flsg"
+            var index = AssetIndex.open(cache, self.siglip.value())
+            var rep_json = String("null")
+            if do_update:
+                var rep = index.update(self.siglip.value(), assets_dir)
+                _ = index.save(cache)
+                rep_json = (
+                    '{"scanned":' + String(rep.scanned) + ',"embedded":' + String(rep.embedded)
+                    + ',"cached":' + String(rep.reused) + ',"removed":' + String(rep.removed)
+                    + ',"failed":' + String(rep.failed) + ',"seconds":' + String(rep.seconds) + "}"
+                )
+            var hits = index.search(self.siglip.value(), query, k)
+            var arr = String("[")
+            for i in range(len(hits)):
+                if i > 0:
+                    arr += ","
+                arr += (
+                    '{"path":' + json_quote(hits[i].path) + ',"kind":' + ('"glb"' if hits[i].kind == ASSET_GLB else '"png"')
+                    + ',"probability":' + String(Float64(hits[i].prob)) + ',"logit":' + String(Float64(hits[i].logit)) + "}"
+                )
+            arr += "]"
+            return (
+                False,
+                '{"ok":true,"model":' + json_quote(self.siglip.value().name) + ',"query":' + json_quote(query)
+                + ',"assets":' + String(index.count()) + ',"index":' + rep_json + ',"results":' + arr + "}",
+            )
+        except e:
+            return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+
     def _dispatch_tool_call_inner(
         mut self,
         tool_name: String,
@@ -2285,6 +2369,43 @@ struct McpServerV2(Movable, McpTransportHandler):
         ren_ptr: Int,
         record_undo: Bool = True,
     ) -> Tuple[Bool, String]:
+        if is_anim_tool(tool_name):
+            return dispatch_anim_tool(self.anim, self.workspace_root, tool_name, doc, args_node, studio)
+        if is_gen_tool(tool_name):
+            return dispatch_gen_tool(self.gen, self.workspace_root, tool_name, doc, args_node, studio)
+        if tool_name == "assets.process_mesh":
+            var raw_in = doc.text(doc.object_get(args_node, "input_glb_path"), "")
+            var raw_out = doc.text(doc.object_get(args_node, "output_glb_path"), "")
+            var kit = KitOptions(doc.text(doc.object_get(args_node, "op"), "stats"))
+            kit.ratio = Float32(max(0.01, min(1.0, doc.number(doc.object_get(args_node, "ratio"), 0.5))))
+            kit.target_vertices = max(0, doc.integer(doc.object_get(args_node, "target_vertices"), 0))
+            kit.resolution = max(64, min(8192, doc.integer(doc.object_get(args_node, "resolution"), 1024)))
+            kit.padding = max(0, min(16, doc.integer(doc.object_get(args_node, "padding"), 2)))
+            var in_glb: String
+            var out_mesh_glb = String("")
+            try:
+                in_glb = sanitize_output_path(self.workspace_root, raw_in)
+                if raw_out.byte_length() > 0:
+                    out_mesh_glb = sanitize_output_path(self.workspace_root, raw_out)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected path: " + String(e)) + "}")
+            var kit_model = load_native_glb(in_glb)
+            if len(kit_model.meshes) == 0:
+                return (True, '{"ok":false,"error":' + json_quote("no meshes in " + in_glb) + "}")
+            var kit_report: String
+            try:
+                kit_report = process_model(kit_model, kit)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+            if out_mesh_glb.byte_length() > 0:
+                var odir = parent_directory(out_mesh_glb)
+                if odir.byte_length() > 0 and odir != ".":
+                    _ = make_dirs(odir)
+                if not write_native_glb(out_mesh_glb, kit_model):
+                    return (True, '{"ok":false,"error":"failed to write output_glb_path"}')
+            return (False, '{"ok":true,"output_glb_path":' + json_quote(out_mesh_glb) + ',"report":' + kit_report + "}")
+        if tool_name == "assets.semantic_search":
+            return self._semantic_search(doc, args_node)
         if tool_name == "creative.workflows":
             var rows = List[String]()
             for lane in creative_workflows():
@@ -12613,6 +12734,10 @@ def _studio2_augment_tools_list_json(base: String, structured: Bool) -> String:
     extra += ',{"name":"studio.inspect_graph","description":"Read/Debug-First Graph Inspector MCP: inspects live SurfaceShader SSA IR, BehaviorTree execution states, or WorldRecipeGraph DAG caches with safe F6 parameter tweaks and 1-click Eject to Mojo source generation.","inputSchema":{"type":"object","properties":{"mode":{"type":"string"},"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"param_name":{"type":"string"},"param_value":{"type":"number"},"eject_mojo":{"type":"boolean"}}}}'
     extra += ',{"name":"flook.set_wipe","description":"Controls the docked .flook Lookdev 2.0 Drawer and live Before/After viewport split-wipe curtain slider (0.0..1.0), presets, and .flook file save/load.","inputSchema":{"type":"object","properties":{"enabled":{"type":"boolean"},"wipe_x_norm":{"type":"number"},"preset":{"type":"string"},"save_path":{"type":"string"},"load_path":{"type":"string"}}}}'
     extra += ',{"name":"gym.control","description":"Drives the live 64-arena PANEL_FLINTGYM RL training deck (status, step, pause, resume, live reward weights, and 1-click .safetensors policy export).","inputSchema":{"type":"object","properties":{"action":{"type":"string"},"iterations":{"type":"integer"},"num_arenas":{"type":"integer"},"pose_track":{"type":"number"},"velocity_track":{"type":"number"},"energy_penalty":{"type":"number"},"upright_bonus":{"type":"number"},"amp_style":{"type":"number"},"export_path":{"type":"string"}}}}'
+    extra += ',{"name":"assets.process_mesh","description":"Runs the geometry kit on every mesh of a GLB inside workspace_root: stats, QEM lod (ratio), meshlets, xatlas-style UV unwrap, or isotropic remesh; writes output_glb_path and returns before/after numbers.","inputSchema":{"type":"object","required":["input_glb_path","op"],"properties":{"input_glb_path":{"type":"string"},"op":{"type":"string"},"output_glb_path":{"type":"string"},"ratio":{"type":"number"},"target_vertices":{"type":"integer"},"resolution":{"type":"integer"},"padding":{"type":"integer"}}}}'
+    extra += ',{"name":"assets.semantic_search","description":"SigLIP 2 text-to-image search over the PNG and GLB files under assets_dir (GLBs rendered to thumbnails); embeddings are cached in cache_path and only new or changed files are embedded.","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"assets_dir":{"type":"string"},"k":{"type":"integer"},"model_dir":{"type":"string"},"cache_path":{"type":"string"},"update_index":{"type":"boolean"},"use_gpu":{"type":"boolean"}}}}'
+    extra += anim_tools_list_json()
+    extra += gen_tools_list_json()
     if structured:
         extra = extra.replace('"inputSchema":', '"outputSchema":{"type":"object"},"inputSchema":')
     if base.endswith("]}"):

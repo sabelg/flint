@@ -17,6 +17,7 @@ from flint.core.detsort import mix64
 from flint.core.springs import SpringFloat, SpringVec3
 from flint.physics.filter import CollisionFilter, CAT_TERRAIN, CAT_STATIC
 from flint.physics.world import PhysicsWorld
+from flint.camera.physical import PhysicalCameraModel
 
 comptime CAM_MODE_FIRST_PERSON: UInt8 = 0
 comptime CAM_MODE_ORBIT_FOLLOW: UInt8 = 1
@@ -197,6 +198,7 @@ struct CameraRig(Copyable, Movable):
     var world_rot: Quat
     var unshaken_pos: Vec3
     var unshaken_rot: Quat
+    var lens: PhysicalCameraModel
 
     def __init__(out self, mode: UInt8 = CAM_MODE_ORBIT_FOLLOW):
         self.mode = mode
@@ -234,6 +236,15 @@ struct CameraRig(Copyable, Movable):
         self.world_rot = Quat()
         self.unshaken_pos = self.world_pos
         self.unshaken_rot = Quat()
+        self.lens = PhysicalCameraModel()
+
+    def use_lens_fov(mut self):
+        """Vertical FOV from the lens' focal length and sensor height."""
+        self.fov_deg = self.lens.fov_y_deg()
+
+    def focus_on(mut self, world_point: Vec3):
+        """Pull focus to a world point (thin-lens focus distance along the optical axis)."""
+        self.lens.focus_distance_m = max(Float32(0.05), (world_point - self.world_pos).dot(self.forward()))
 
     def add_trauma(mut self, amount: Float32):
         if not isfinite(amount):

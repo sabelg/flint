@@ -22,3 +22,11 @@ from flint.camera.plugin import (
     VirtualCameraComponent,
     register_camera_components,
 )
+from flint.camera.physical import (
+    ExposureTriangle,
+    PhysicalCameraModel,
+    PHYS_EXPOSURE_APERTURE_PRIORITY,
+    PHYS_EXPOSURE_MANUAL,
+    PHYS_EXPOSURE_PROGRAM,
+    PHYS_EXPOSURE_SHUTTER_PRIORITY,
+)

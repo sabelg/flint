@@ -84,6 +84,7 @@ from flint.audio.convolution import (
 )
 from flint.audio.foley import FOLEY_MAT_STONE, ModalFoleyBank
 from flint.audio.vorbis import is_ogg_vorbis, decode_ogg_vorbis
+from flint.audio.pcm_stream import PcmStreamRing
 from flint.audio.stream import (
     AudioStreamPool,
     StreamSourceInfo,
@@ -197,6 +198,7 @@ comptime ACMD_CONFIG_BUS_FX: UInt32 = 36
 comptime ACMD_SET_BUS_SEND: UInt32 = 37
 comptime ACMD_SET_PORTAL_OPENNESS: UInt32 = 38
 comptime ACMD_SET_CYCLES_SWING: UInt32 = 39
+comptime CMD_ADD_PCM_STREAM: UInt32 = 40
 comptime MAX_VEHICLE_AUDIO_SLOTS: Int = 4
 comptime MAX_BUS_FX_SLOTS: Int = 6
 comptime MAX_BUS_SENDS: Int = 4
@@ -2208,6 +2210,9 @@ struct AudioRtEngine(Movable):
     var aux_send_l: List[Float32]
     var aux_send_r: List[Float32]
     var cycles_stem: List[CyclesStemNode]
+    var pcm_streams: List[PcmStreamRing]
+    var pcm_stream_bus: List[Int]
+    var pcm_stream_gain: List[Float32]
     var foley_bank: ModalFoleyBank
     var foley_reverb_send: Float32
     var foley_reverb_zone: Int
@@ -2396,6 +2401,9 @@ struct AudioRtEngine(Movable):
         )
 
         self.cycles_stem = List[CyclesStemNode](capacity=MAX_CYCLES_STEMS)
+        self.pcm_streams = List[PcmStreamRing]()
+        self.pcm_stream_bus = List[Int]()
+        self.pcm_stream_gain = List[Float32]()
         self.foley_bank = ModalFoleyBank(self.sr_f)
         self.foley_reverb_send = Float32(0.22)
         self.foley_reverb_zone = 3
@@ -2940,6 +2948,21 @@ struct AudioRtEngine(Movable):
                         self.reverb_target_wet[z] = g
                 elif sub == _MASTER_CFG_LIMITER_CEIL:
                     self.limiter.set_ceiling_db(cmd.p0)
+            elif k == CMD_ADD_PCM_STREAM:
+                var ring = PcmStreamRing()
+                ring.base = _unpack_ptr_from_cmd(cmd)
+                ring.capacity = Int(cmd.slot)
+                var found = -1
+                for pi in range(len(self.pcm_streams)):
+                    if self.pcm_streams[pi].base == ring.base:
+                        found = pi
+                if found < 0:
+                    self.pcm_streams.append(ring)
+                    self.pcm_stream_bus.append(Int(cmd.bus_id))
+                    self.pcm_stream_gain.append(cmd.p2)
+                else:
+                    self.pcm_stream_bus[found] = Int(cmd.bus_id)
+                    self.pcm_stream_gain[found] = cmd.p2
             elif k == CMD_ADD_STEM:
                 var ptr_addr = _unpack_ptr_from_cmd(cmd)
                 if ptr_addr != 0:
@@ -4396,6 +4419,9 @@ struct AudioRtEngine(Movable):
         for si in range(len(self.cycles_stem)):
             var sb = max(0, min(n_buses - 1, self.cycles_stem[si].bus_id))
             self.cycles_stem[si].mix_into_bus(self.buses[sb].buf_lr, n_frames)
+        for pi in range(len(self.pcm_streams)):
+            var pb = max(0, min(n_buses - 1, self.pcm_stream_bus[pi]))
+            self.pcm_streams[pi].mix_into(self.buses[pb].buf_lr, n_frames, self.pcm_stream_gain[pi])
 
         # Mix zero-WAV SIMD8 Modal Foley into BUS_SFX + dynamic Sabine reverb aux zone
         if self.foley_bank.active_impact_count() > 0 or self.foley_bank.active_continuous_count() > 0:
@@ -6012,6 +6038,17 @@ struct AudioServer(Resource, Movable):
         _pack_ptr_into_cmd(cmd, Int(boxed))
         self._enqueue_guaranteed(cmd)
         return sid
+
+    def add_pcm_stream(mut self, ring: PcmStreamRing, bus_id: Int = BUS_MUSIC, gain: Float32 = 1.0):
+        """Mixes a producer-fed `PcmStreamRing` (e.g. `flint.ml.magenta_rt` music) into `bus_id`;
+        calling it again for the same ring changes its bus and gain."""
+        var cmd = AudioCmd()
+        cmd.kind = CMD_ADD_PCM_STREAM
+        cmd.slot = Int32(ring.capacity)
+        cmd.bus_id = Int32(bus_id)
+        cmd.p2 = gain
+        _pack_ptr_into_cmd(cmd, ring.base)
+        self._enqueue_guaranteed(cmd)
 
     def transition_cycles_stem(
         mut self,

@@ -11,7 +11,7 @@ from std.memory import bitcast
 from flint.core.jobs import JobPool
 from flint.core.ecs import run_parallel_ctx
 from flint.ml.tensor import (
-    Tensor, DT_F32, DT_I32, DT_I64, DT_BOOL, DT_BF16, bf16_round, numel_of, strides_of, shape_str,
+    Tensor, DT_F32, DT_U8, DT_I32, DT_I64, DT_BOOL, DT_BF16, bf16_round, numel_of, strides_of, shape_str,
     broadcast_shape, broadcast_offsets, norm_axis, fptr_at,
 )
 
@@ -480,6 +480,12 @@ def cast(x: Tensor, to: Int) raises -> Tensor:
         for e in range(n):
             o[e] = Float32(x.i[e])
         return Tensor.floats(x.shape.copy(), o^)
+    if to == DT_U8:
+        var ou = List[Int](length=n, fill=0)
+        for e in range(n):
+            var v = Int(x.fget(e)) if x.is_float() else x.int_at(e)
+            ou[e] = min(max(v, 0), 255)
+        return Tensor.ints(DT_U8, x.shape.copy(), ou^)
     if to != DT_I32 and to != DT_I64 and to != DT_BOOL:
         raise Error("Cast to unsupported type " + String(to))
     var o = List[Int](length=n, fill=0)

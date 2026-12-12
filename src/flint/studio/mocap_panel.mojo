@@ -37,6 +37,7 @@ from flint.ml.rgbmocap import (
     MocapCameraPose,
     MocapFrame,
     MocapTake,
+    export_mocap_take_bvh,
     SOMA77_CHEST,
     SOMA77_HEAD,
     SOMA77_HIPS,
@@ -223,6 +224,17 @@ struct MocapStudioState(Copyable, Movable):
             accum = max(0.0, accum - frame_dt)
             self.current_frame = (self.current_frame + 1) % nf
         self.playback_accum = Float32(accum)
+
+    def export_bvh(mut self, out_path: String = "") raises -> String:
+        """Writes the cleaned take as a SOMA BVH; returns the written path."""
+        if not self.has_take or self.clean_take.num_frames() == 0:
+            raise Error("no MoCap take loaded")
+        var path = out_path if out_path.byte_length() > 0 else self.output_bvh_path
+        if path.byte_length() == 0:
+            path = "build/mocap_export.bvh"
+        export_mocap_take_bvh(self.clean_take, path)
+        self.status_message = "Exported " + String(self.clean_take.num_frames()) + "f BVH -> " + path
+        return path
 
 
 struct MocapPanelResult(Copyable, Movable):

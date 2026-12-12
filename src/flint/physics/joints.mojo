@@ -157,6 +157,16 @@ struct Joint(Copyable, ImplicitlyCopyable, Movable):
     var motor_target: Float32      # implicit PD target angle/position (rad or m)
     var motor_stiffness: Float32   # implicit PD proportional gain kp (N*m/rad or N/m; 0 uses velocity motor)
     var motor_damping: Float32     # implicit PD derivative gain kd (N*m*s/rad or N*s/m)
+    # Revolute actuator (v5 Metatron/MJCF): explicit joint-space PD drive + reflected rotor + frictionloss
+    var enable_drive: Bool
+    var drive_target: Float32
+    var drive_velocity: Float32
+    var drive_kp: Float32
+    var drive_kd: Float32
+    var drive_max_torque: Float32
+    var friction_torque: Float32
+    var rotor_speed: Float32
+    var drive_impulse: Float32
 
     def __init__(out self):
         self.id = 0
@@ -202,6 +212,15 @@ struct Joint(Copyable, ImplicitlyCopyable, Movable):
         self.motor_target = 0
         self.motor_stiffness = 0
         self.motor_damping = 0
+        self.enable_drive = False
+        self.drive_target = 0
+        self.drive_velocity = 0
+        self.drive_kp = 0
+        self.drive_kd = 0
+        self.drive_max_torque = 0
+        self.friction_torque = 0
+        self.rotor_speed = 0
+        self.drive_impulse = 0
 
     def serialize(self, mut out: BlobWriter):
         out.integer(self.id)
@@ -794,6 +813,42 @@ def swing_axis(joint: Joint, f: Frame) -> Tuple[Vec3, Float32]:
     return (unit_or(c, Vec3()), angle)
 
 
+def solve_revolute_actuator(mut joint: Joint, angle: Float32, axis: Vec3, mut m: Motion, h: Float32, use_bias: Bool):
+    """Armature rotor, PD drive and friction loss of a revolute joint, in joint space."""
+    var kinv = dot3(axis, m.ia.plus(m.ib).apply(axis))
+    if kinv <= 0:
+        return
+    var meff = 1.0 / kinv
+    var J = joint.armature
+    var qd = m.angular_cdot(axis)
+    if J > 0:
+        var lg = (joint.rotor_speed - qd) / (kinv + 1.0 / J)
+        m.angular(axis * lg)
+        joint.rotor_speed -= lg / J
+        qd += lg * kinv
+    if not use_bias:
+        return
+    var M = meff + J
+    var total = Float32(0)
+    if joint.enable_drive:
+        var e = wrap_angle(joint.drive_target - angle)
+        var lam = h * (joint.drive_kp * e - joint.drive_kd * (qd - joint.drive_velocity))
+        if joint.drive_max_torque > 0:
+            var cap = joint.drive_max_torque * h
+            lam = max(-cap, min(cap, lam))
+        joint.drive_impulse = lam
+        total += lam
+        qd += lam / M
+    if joint.friction_torque > 0:
+        var cap = joint.friction_torque * h
+        var lf = max(-cap, min(cap, -qd * M))
+        total += lf
+    if total != 0:
+        m.angular(axis * (total * meff / M))
+        if J > 0:
+            joint.rotor_speed += total / M
+
+
 def joint_solve_2_12(mut joint: Joint, row: JointRow, mut bodies: SolverBodies, h: Float32, use_bias: Bool):
     var f = Frame(joint, bodies, row.a, row.b)
     var m = Motion(bodies, row.a, row.b)
@@ -802,6 +857,8 @@ def joint_solve_2_12(mut joint: Joint, row: JointRow, mut bodies: SolverBodies, 
     var force: Vec3
     if kind == JOINT_REVOLUTE:
         var angle = twist_angle(joint, f.turn_a, f.turn_b)
+        if joint.enable_drive or joint.friction_torque > 0 or (joint.armature > 0 and joint.motor_stiffness == 0 and not joint.enable_motor):
+            solve_revolute_actuator(joint, angle, f.axis, m, h, use_bias)
         solve_axis_rows(joint, AxisRow(angle, f.axis, Vec3(), Vec3(), True), m, row.angular, h, use_bias, False)
         solve_axis_lock(joint, f, m, row.angular, use_bias)
         solve_point(joint, f, m, row.linear, use_bias)

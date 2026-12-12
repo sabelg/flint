@@ -876,7 +876,7 @@ def read_at(path: String, offset: Int, count: Int) -> List[UInt8]:
     data.resize(unsafe_uninit_length=count)
     var done = 0
     while done < count:
-        var got = Int(external_call["pread", Int64](Int32(fd), data.unsafe_ptr().unsafe_offset(done), Int64(count - done), Int64(offset + done)))
+        var got = Int(external_call["pread", Int64](Int32(fd), Int(data.unsafe_ptr().unsafe_offset(done)), Int64(count - done), Int64(offset + done)))
         if got < 0 and last_errno() == EINTR:
             continue
         if got <= 0:

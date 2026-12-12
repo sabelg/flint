@@ -116,6 +116,13 @@ from flint.studio.mocap_panel import (
     draw_mocap_panel,
     emit_mocap_viewport_overlay,
 )
+from flint.studio.rig_panel import (
+    draw_rig_panel,
+    emit_rig_viewport_overlay,
+    handle_rig_viewport_input,
+    rig_gizmo_pivot,
+    rig_panel_sync,
+)
 from flint.studio.notifications import (
     draw_job_progress_pills,
     draw_toast_stack,
@@ -281,6 +288,7 @@ from flint.studio.studio_workspace import (
     PANEL_INPUT_MAP,
     PANEL_INSPECTOR,
     PANEL_MOCAP,
+    PANEL_RIG,
     PANEL_PROFILER,
     PANEL_SCENE_VIEWPORT,
     PANEL_TIMELINE,
@@ -1499,6 +1507,33 @@ def emit_studio_ui_draw_list(
             mc_vp_mat,
             studio.studio_theme,
         )
+
+    # Rig panel: reload after agent edits / undo, viewport picking + gizmo drags + overlay
+    rig_panel_sync(studio)
+    var rig_tab_info = studio.dock.find_panel(PANEL_RIG)
+    if studio.rig.loaded:
+        if rig_tab_info[0] >= 0 and rig_tab_info[2]:
+            handle_rig_viewport_input(studio, vp)
+        emit_rig_viewport_overlay(studio, vp)
+        var rig_piv = rig_gizmo_pivot(studio)
+        if rig_piv[0] and rig_tab_info[0] >= 0 and rig_tab_info[2]:
+            studio.ui_ctx.draw_list.push_clip(Int(vp.x), Int(vp.y), Int(vp.right()), Int(vp.bottom()))
+            emit_gizmo_draw_list(
+                studio.ui_ctx.draw_list,
+                rig_piv[1],
+                studio.rig.gizmo_mode,
+                studio.rig.drag_axis if studio.rig.dragging else GIZMO_AXIS_NONE,
+                vp.x,
+                vp.y,
+                vp.w,
+                vp.h,
+                studio.cam_pos,
+                studio.cam_fwd,
+                studio.cam_right,
+                studio.cam_up,
+                studio.fov_y_deg,
+            )
+            studio.ui_ctx.draw_list.pop_clip()
 
     # Ensure Studio 2.0 live ECS resources (`ProfilerPanelState`, `TimelinePanelState`, `BrushToolState`)
     # NOTE: Do NOT mask empty GPU passes with fake seeded telemetry!
@@ -3307,6 +3342,10 @@ def emit_studio_ui_draw_list(
                 _ = WorkspacePresetManager.ensure_panel_visible(studio.dock, PANEL_FLOOK_DRAWER)
             else:
                 studio.apply_agent_panel_action(ag_acts[ai])
+        studio.ui_ctx.end_dock_panel()
+
+    if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_RIG):
+        draw_rig_panel(studio, rig_tab_info[3], dt)
         studio.ui_ctx.end_dock_panel()
 
     if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_MOCAP):

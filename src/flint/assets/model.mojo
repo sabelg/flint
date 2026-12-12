@@ -2,7 +2,7 @@
 from std.math import isfinite, sqrt
 from std.sys import size_of
 from flint.core.math import Vec3
-from flint.core.transform import Quat, Mat4, trs
+from flint.core.transform import Quat, Mat4, trs, transform_normal, inverse_transpose_vector, linear_determinant
 from flint.core.springs import decay_spring
 from flint.core.ik import two_bone_ik, aim_rotation
 from flint.assets.manifest import ClipEvent
@@ -12,11 +12,26 @@ struct NativeTexture(Copyable, Movable):
     var width: Int
     var height: Int
     var pixels: List[UInt32]
+    var encoded: List[UInt8]
+    var mime: String
+    var mag_filter: Int
+    var min_filter: Int
+    var wrap_s: Int
+    var wrap_t: Int
 
     def __init__(out self):
         self.width = 0
         self.height = 0
         self.pixels = List[UInt32]()
+        self.encoded = List[UInt8]()
+        self.mime = String()
+        self.mag_filter = -1
+        self.min_filter = -1
+        self.wrap_s = -1
+        self.wrap_t = -1
+
+    def has_sampler(self) -> Bool:
+        return self.mag_filter >= 0 or self.min_filter >= 0 or self.wrap_s >= 0 or self.wrap_t >= 0
 
 
 struct NativeNode(Copyable, Movable):
@@ -64,10 +79,12 @@ struct NativeNode(Copyable, Movable):
 struct NativeSkin(Copyable, Movable):
     var joints: List[Int]
     var inverse_bind: List[Float32]
+    var name: String
 
     def __init__(out self):
         self.joints = List[Int]()
         self.inverse_bind = List[Float32]()
+        self.name = String()
 
 
 struct NativeMesh(Copyable, Movable):
@@ -991,6 +1008,18 @@ struct NativeModel(Copyable, Movable):
         self.update_cached_transforms()
         return self.cached_transforms.copy()
 
+    def attachment_matrix(mut self, bone: Int, matrix: List[Float32]) -> Mat4:
+        """Model-space transform of a socket on a bone in the current pose."""
+        if bone < 0 or bone >= len(self.nodes):
+            return Mat4()
+        var world = self.global_transforms()[bone].copy()
+        if len(matrix) != 16:
+            return world^
+        var local = Mat4()
+        for i in range(16):
+            local.values[i] = matrix[i]
+        return world.multiply(local)
+
     def mesh_bounds(self, mesh: Int) -> List[Float32]:
         if mesh < 0 or mesh >= len(self.meshes) or self.meshes[mesh].vertex_count() == 0:
             return List[Float32]()
@@ -1007,3 +1036,40 @@ struct NativeModel(Copyable, Movable):
                 result[axis] = min(result[axis], value)
                 result[axis + 3] = max(result[axis + 3], value)
         return result^
+
+
+def bake_mesh_instance(m: NativeMesh, xf: Mat4) -> NativeMesh:
+    """A copy of mesh `m` placed by `xf`: positions and morph position deltas through `xf`,
+    normals and morph normal deltas through its inverse transpose, and triangle winding
+    flipped when `xf` mirrors."""
+    var nv = m.vertex_count()
+    var mesh = m.copy()
+    for i in range(nv):
+        var p = xf.transform_point(Vec3(m.positions[i * 3], m.positions[i * 3 + 1], m.positions[i * 3 + 2]))
+        mesh.positions[i * 3] = p.x
+        mesh.positions[i * 3 + 1] = p.y
+        mesh.positions[i * 3 + 2] = p.z
+        if i * 3 + 2 < len(m.normals):
+            var nn = transform_normal(xf, Vec3(m.normals[i * 3], m.normals[i * 3 + 1], m.normals[i * 3 + 2]))
+            mesh.normals[i * 3] = nn.x
+            mesh.normals[i * 3 + 1] = nn.y
+            mesh.normals[i * 3 + 2] = nn.z
+    for d in range(len(mesh.morph_positions) // 3):
+        var dp = xf.transform_vector(Vec3(mesh.morph_positions[d * 3], mesh.morph_positions[d * 3 + 1], mesh.morph_positions[d * 3 + 2]))
+        mesh.morph_positions[d * 3] = dp.x
+        mesh.morph_positions[d * 3 + 1] = dp.y
+        mesh.morph_positions[d * 3 + 2] = dp.z
+    for d in range(len(mesh.morph_normals) // 3):
+        var dn = inverse_transpose_vector(xf, Vec3(mesh.morph_normals[d * 3], mesh.morph_normals[d * 3 + 1], mesh.morph_normals[d * 3 + 2]))
+        mesh.morph_normals[d * 3] = dn.x
+        mesh.morph_normals[d * 3 + 1] = dn.y
+        mesh.morph_normals[d * 3 + 2] = dn.z
+    if len(mesh.indices) == 0:
+        for idx in range(nv - nv % 3):
+            mesh.indices.append(idx)
+    if linear_determinant(xf) < 0:
+        for t in range(len(mesh.indices) // 3):
+            var a = mesh.indices[t * 3 + 1]
+            mesh.indices[t * 3 + 1] = mesh.indices[t * 3 + 2]
+            mesh.indices[t * 3 + 2] = a
+    return mesh^

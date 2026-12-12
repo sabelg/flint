@@ -689,6 +689,81 @@ def load_native_glb(path: String) -> NativeModel:
     return load_native_glb(path, dependencies)
 
 
+def load_native_gltf(path: String) -> NativeModel:
+    """Loads a `.gltf` (external `.bin` / images) or `.glb` file into a `NativeModel`."""
+    return load_native_glb(path)
+
+
+def load_native_model_file(path: String) -> NativeModel:
+    """Loads either a `.glb` or `.gltf` asset from disk."""
+    return load_native_glb(path)
+
+
+def sniff_image_mime(data: List[UInt8]) -> String:
+    """The image type of encoded bytes from their magic number."""
+    if len(data) >= 3 and data[0] == 0xFF and data[1] == 0xD8:
+        return "image/jpeg"
+    if len(data) >= 4 and data[0] == 0x89 and data[1] == 0x50 and data[2] == 0x4E and data[3] == 0x47:
+        return "image/png"
+    if len(data) >= 12 and data[0] == 0x52 and data[1] == 0x49 and data[8] == 0x57 and data[9] == 0x45:
+        return "image/webp"
+    if len(data) >= 12 and data[0] == 0xAB and data[1] == 0x4B and data[2] == 0x54 and data[3] == 0x58:
+        return "image/ktx2"
+    if len(data) >= 4 and data[0] == 0x44 and data[1] == 0x44 and data[2] == 0x53:
+        return "image/vnd-ms.dds"
+    return ""
+
+
+def _data_uri_mime(uri: String) -> String:
+    var end = -1
+    for i in range(5, uri.byte_length()):
+        if uri[byte=i] == ";" or uri[byte=i] == ",":
+            end = i
+            break
+    if end <= 5:
+        return ""
+    return String(uri[byte=5:end])
+
+
+def _data_uri_bytes(uri: String) -> List[UInt8]:
+    var out = List[UInt8]()
+    var start = -1
+    for i in range(uri.byte_length()):
+        if uri[byte=i] == ",":
+            start = i + 1
+            break
+    if start < 0:
+        return out^
+    var head = String(uri[byte=0:start])
+    if not head.endswith(";base64,"):
+        return out^
+    var bits = 0
+    var acc = 0
+    var p = uri.unsafe_ptr()
+    for i in range(start, uri.byte_length()):
+        var c = Int(p[unsafe_offset=i])
+        var v = -1
+        if c >= 65 and c <= 90:
+            v = c - 65
+        elif c >= 97 and c <= 122:
+            v = c - 71
+        elif c >= 48 and c <= 57:
+            v = c + 4
+        elif c == 43 or c == 45:
+            v = 62
+        elif c == 47 or c == 95:
+            v = 63
+        elif c == 61:
+            break
+        if v >= 0:
+            acc = (acc << 6) | v
+            bits += 6
+            if bits >= 8:
+                bits -= 8
+                out.append(UInt8((acc >> bits) & 0xFF))
+    return out^
+
+
 def _decode_glb_image_node(
     document: JsonDocument,
     images: Int,
@@ -702,18 +777,32 @@ def _decode_glb_image_node(
     var image_node = document.at(images, img_idx)
     if image_node < 0:
         return texture^
+    var bytes = List[UInt8]()
+    var mime = document.text(document.object_get(image_node, "mimeType"))
     var view = document.at(views, document.integer(document.object_get(image_node, "bufferView"), -1))
     if view >= 0:
         var offset = document.integer(document.object_get(view, "byteOffset"), 0)
         var length = document.integer(document.object_get(view, "byteLength"), 0)
         if offset >= 0 and length > 0 and offset <= len(binary) and length <= len(binary) - offset:
-            var bytes = List[UInt8](length=length, fill=0)
+            bytes = List[UInt8](length=length, fill=0)
             _ = external_call["memcpy", Int](Int(bytes.unsafe_ptr()), Int(binary.unsafe_ptr()) + offset, length)
-            var decoded = decode_image_auto(bytes, 4096)
-            if decoded.valid:
-                texture.width = decoded.width
-                texture.height = decoded.height
-                swap(texture.pixels, decoded.pixels)
+    else:
+        var uri = document.text(document.object_get(image_node, "uri"))
+        if uri.startswith("data:"):
+            bytes = _data_uri_bytes(uri)
+            if mime.byte_length() == 0:
+                mime = _data_uri_mime(uri)
+    if len(bytes) > 0:
+        var decoded = decode_image_auto(bytes, 4096)
+        if decoded.valid:
+            texture.width = decoded.width
+            texture.height = decoded.height
+            swap(texture.pixels, decoded.pixels)
+        else:
+            if mime.byte_length() == 0:
+                mime = sniff_image_mime(bytes)
+            texture.encoded = bytes^
+            texture.mime = mime
     return texture^
 
 
@@ -791,6 +880,7 @@ def _parse_native_glb_impl(
 
     var images = document.object_get(document.root, "images")
     var textures = document.object_get(document.root, "textures")
+    var samplers = document.object_get(document.root, "samplers")
     for texture_index in range(document.array_size(textures)):
         var texture_node = document.at(textures, texture_index)
         var std_source = document.integer(document.object_get(texture_node, "source"), -1)
@@ -807,11 +897,18 @@ def _parse_native_glb_impl(
         var texture = NativeTexture()
         if basisu_source >= 0:
             texture = _decode_glb_image_node(document, images, views, binary, basisu_source)
-        if texture.width <= 0 and webp_source >= 0 and webp_source != basisu_source:
+        if texture.width <= 0 and len(texture.encoded) == 0 and webp_source >= 0 and webp_source != basisu_source:
             texture = _decode_glb_image_node(document, images, views, binary, webp_source)
-        if texture.width <= 0 and std_source >= 0 and std_source != basisu_source and std_source != webp_source:
+        if texture.width <= 0 and len(texture.encoded) == 0 and std_source >= 0 and std_source != basisu_source and std_source != webp_source:
             texture = _decode_glb_image_node(document, images, views, binary, std_source)
-        if texture.width <= 0 and source_path.endswith(".gltf"):
+        var samp_idx = document.integer(document.object_get(texture_node, "sampler"), -1)
+        var samp_node = document.at(samplers, samp_idx) if samp_idx >= 0 else -1
+        if samp_node >= 0:
+            texture.mag_filter = document.integer(document.object_get(samp_node, "magFilter"), -1)
+            texture.min_filter = document.integer(document.object_get(samp_node, "minFilter"), -1)
+            texture.wrap_s = document.integer(document.object_get(samp_node, "wrapS"), -1)
+            texture.wrap_t = document.integer(document.object_get(samp_node, "wrapT"), -1)
+        if texture.width <= 0 and len(texture.encoded) == 0 and source_path.endswith(".gltf"):
             print("[Flint glTF]", source_path, "Could not decode image for texture", texture_index)
             return NativeModel()
         model.textures.append(texture^)
@@ -1452,6 +1549,7 @@ def _parse_native_glb_impl(
     for skin_index in range(document.array_size(skins)):
         var source = document.at(skins, skin_index)
         var skin = NativeSkin()
+        skin.name = document.text(document.object_get(source, "name"))
         var joints = document.object_get(source, "joints")
         for index in range(document.array_size(joints)):
             skin.joints.append(document.integer(document.at(joints, index), -1))

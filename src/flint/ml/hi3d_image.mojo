@@ -134,8 +134,15 @@ def _residual(mut x: Tensor, update: Tensor, weights: SafeTensorWeights, key: St
 
 def _encode(mut pool: JobPool, frame: List[UInt32], path: String, clip: Bool) raises -> Tensor:
     var weights = SafeTensorWeights(path, 2 << 30)
+    return vision_tower(pool, weights, _patches(frame, clip), clip)
+
+
+def vision_tower(mut pool: JobPool, weights: SafeTensorWeights, patches: Tensor, clip: Bool) raises -> Tensor:
+    """ViT-L/14 over [grid*grid, 588] patches: CLIP (16x16 grid, `vision_model.*`) gives the
+    post-LayerNorm class token [1, 1024]; DINOv2 (54x54) gives every normalized token."""
     var grid = 16 if clip else 54
-    var patches = _patches(frame, clip)
+    if patches.shape != [grid * grid, 588]:
+        raise Error("Expected [" + String(grid * grid) + ", 588] image patches")
     var h = Tensor.zeros([1 + grid * grid, WIDTH])
     var p = String("vision_model.embeddings.") if clip else String("embeddings.")
     var cls = weights.tensor(p + "class_embedding", [WIDTH]) if clip else weights.tensor(

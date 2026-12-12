@@ -905,6 +905,7 @@ struct AaaSpirvModule(Movable):
     var group_width: UInt32
     var group_height: UInt32
     var early_depth: Bool
+    var sota_mat_layered: Bool
 
     def __init__(
         out self,
@@ -988,6 +989,7 @@ struct AaaSpirvModule(Movable):
         self.group_width = UInt32(group_width)
         self.group_height = UInt32(group_height)
         self.early_depth = early_depth
+        self.sota_mat_layered = False
         self._declare_core_types(push_words, enable_ray_query)
         var first = self.fresh()
         emit(self.code, OP_LABEL, first)
@@ -1882,6 +1884,27 @@ struct AaaSpirvModule(Movable):
         self.label(kill_blk)
         emit(self.code, OP_KILL)
         self.label(carry_on)
+
+    def write_clip_distances(mut self, values: List[UInt32]):
+        """Declares `float gl_ClipDistance[len(values)]` and stores `values` into it."""
+        var n = len(values)
+        if n == 0:
+            return
+        self.capabilities.append(UInt32(32))  # Capability ClipDistance
+        var arr_t = self.fresh()
+        emit(self.globals, OP_TYPE_ARRAY, arr_t, self.type_float, self.uint(UInt32(n)))
+        var ptr_arr = self.fresh()
+        emit(self.globals, OP_TYPE_POINTER, ptr_arr, STORAGE_OUTPUT, arr_t)
+        var var_id = self.fresh()
+        emit(self.globals, OP_VARIABLE, ptr_arr, var_id, STORAGE_OUTPUT)
+        emit(self.decorations, OP_DECORATE, var_id, DECORATION_BUILT_IN, UInt32(3))
+        self.interface_vars.append(var_id)
+        var ptr_f = self.fresh()
+        emit(self.globals, OP_TYPE_POINTER, ptr_f, STORAGE_OUTPUT, self.type_float)
+        for i in range(n):
+            var elem = self.fresh()
+            emit(self.code, OP_ACCESS_CHAIN, ptr_f, elem, var_id, self.uint(UInt32(i)))
+            emit(self.code, OP_STORE, elem, values[i])
 
     def primitive_id(mut self) -> UInt32:
         """Loads the BuiltIn PrimitiveId (gl_PrimitiveID) for fragment stage primitive indexing."""

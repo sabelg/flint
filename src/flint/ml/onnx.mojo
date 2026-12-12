@@ -9,7 +9,7 @@ the operators listed in `op_code`. Unsupported operators fail at load time, not 
 """
 
 from std.collections import Dict
-from std.math import isfinite
+from std.math import floor, isfinite
 from std.time import perf_counter_ns
 from std.ffi import external_call
 from flint.core.jobs import JobPool, default_worker_count
@@ -17,6 +17,17 @@ from flint.devtools.safe_fs import SAFE_FS_OK, _O_RDONLY, open_beneath, resolve_
 from flint.platform.os import _fstat_regular_size, open_read, close_fd, write_bytes
 from std.collections import Optional
 from flint.ml.protobuf import PbReader, WIRE_LEN
+from flint.ml.ops_more import (
+    instance_norm, reduce_max, gru, softplus, ceil_op, conv_rows_in, conv_rows_out, conv1d_gpu_batched,
+    chan_binary_applies, par_chan_binary, par_instance_norm, is_last_axis, par_reduce_sum_last,
+)
+from flint.ml.ops_ext import (
+    reduce_mean, lstm, conv1d_ext, conv_transpose1d, pad, round_even, stft, nonzero, resize_linear,
+    conv1d_par, conv1d_gpu, row_binary_applies, par_row_binary, par_sin_cos_square, PAR_MIN,
+    gather_nd, reduce_min_max,
+)
+from flint.ml.ops_conv2d import conv2d_nchw, conv2d_nchw_gpu
+from flint.ml.ops_image import par_leaky_relu, par_clip, resize2d, pad2d_constant
 from flint.ml.gpu import GpuMatmul, FP, gpu_binary_supported, gpu_unary_supported, GU_BF16
 from flint.ml.tensor import (
     Tensor,
@@ -84,6 +95,27 @@ comptime OP_QUANTIZE_LINEAR: Int = 36
 comptime OP_DEQUANTIZE_LINEAR: Int = 37
 comptime OP_QLINEAR_MATMUL: Int = 38
 comptime OP_MATMUL_INTEGER: Int = 39
+comptime OP_REDUCE_MEAN: Int = 60
+comptime OP_LSTM: Int = 61
+comptime OP_CONV_TRANSPOSE: Int = 62
+comptime OP_PAD: Int = 63
+comptime OP_ROUND: Int = 64
+comptime OP_GREATER_EQ: Int = 65
+comptime OP_LESS_EQ: Int = 66
+comptime OP_STFT: Int = 67
+comptime OP_NONZERO: Int = 68
+comptime OP_GATHER_ND: Int = 69
+comptime OP_REDUCE_MIN: Int = 70
+comptime OP_INSTANCE_NORM: Int = 80
+comptime OP_REDUCE_MAX: Int = 81
+comptime OP_GRU: Int = 82
+comptime OP_SOFTPLUS: Int = 83
+comptime OP_CEIL: Int = 84
+comptime OP_CONV2D: Int = 90
+comptime OP_PAR_LEAKY: Int = 91
+comptime OP_PAR_CLIP: Int = 92
+comptime OP_RESIZE2D: Int = 93
+comptime OP_PAD2D: Int = 94
 comptime OP_UNARY: Int = 100   # + U_* code
 comptime OP_BINARY: Int = 200  # + B_* code
 comptime MAX_TENSOR_BYTES: Int = 1 << 34  # 16 GiB overflow ceiling for tensor byte-size math
@@ -99,6 +131,22 @@ def op_code(name: String) -> Int:
     if name == "DequantizeLinear": return OP_DEQUANTIZE_LINEAR
     if name == "QLinearMatMul": return OP_QLINEAR_MATMUL
     if name == "MatMulInteger": return OP_MATMUL_INTEGER
+    if name == "ReduceMean": return OP_REDUCE_MEAN
+    if name == "LSTM": return OP_LSTM
+    if name == "ConvTranspose": return OP_CONV_TRANSPOSE
+    if name == "Pad": return OP_PAD
+    if name == "Round": return OP_ROUND
+    if name == "GreaterOrEqual": return OP_GREATER_EQ
+    if name == "LessOrEqual": return OP_LESS_EQ
+    if name == "STFT": return OP_STFT
+    if name == "NonZero": return OP_NONZERO
+    if name == "InstanceNormalization": return OP_INSTANCE_NORM
+    if name == "ReduceMax": return OP_REDUCE_MAX
+    if name == "GRU": return OP_GRU
+    if name == "Softplus": return OP_SOFTPLUS
+    if name == "Ceil": return OP_CEIL
+    if name == "GatherND": return OP_GATHER_ND
+    if name == "ReduceMin": return OP_REDUCE_MIN
     if name == "Erf": return OP_UNARY + U_ERF
     if name == "Exp": return OP_UNARY + U_EXP
     if name == "Tanh": return OP_UNARY + U_TANH
@@ -532,6 +580,7 @@ struct OnnxModel(Movable):
                 top.skip()
         if not graph_found:
             raise Error("ONNX: no graph in " + path)
+        m._axes_attr_to_input()
         for k in range(len(m.nodes)):
             for v in m.nodes[k].inputs:
                 if v >= 0:
@@ -1512,7 +1561,7 @@ struct OnnxModel(Movable):
         if self.gpu and op0 == OP_MATMUL and has_fuse and self.fuse[k] == 3:
             out.append(self._gpu_gather_matmul(k))
             return out^
-        if self.gpu and (op0 == OP_MATMUL or op0 == OP_GEMM or op0 == OP_CONV):
+        if self.gpu and (op0 == OP_MATMUL or op0 == OP_GEMM or (op0 == OP_CONV and not self._is_ext(k))):
             if op0 == OP_CONV and len(self.nodes[k].inputs) > 0 and self.nodes[k].inputs[0] >= 0:
                 self._ensure_host(self.nodes[k].inputs[0])
             var g = self._gpu_product(k)
@@ -1562,6 +1611,8 @@ struct OnnxModel(Movable):
             if has_fuse and self.fuse[k] == 2:
                 self._ensure_host(self.fuse_q[k])
                 self._ensure_host(self.fuse_k[k])
+        if self._is_ext(k):
+            return self._exec_ext(k)
         ref node = self.nodes[k]
         var op = node.op
         if op == OP_EINSUM and has_fuse and self.fuse[k] == 2:
@@ -2025,6 +2076,346 @@ struct OnnxModel(Movable):
         else:
             raise Error("operator not implemented")
         return out^
+
+
+
+    def _is_ext(self, k: Int) -> Bool:
+        """Whether node k runs through `_exec_ext`: ops 60..79, strided / grouped Conv, linear Resize."""
+        ref node = self.nodes[k]
+        var op = node.op
+        if op >= 60 and op < 90:
+            return True
+        if op >= OP_CONV2D and op < 100:
+            return True
+        if op == OP_CONV:
+            ref xx = self.values[node.inputs[0]]
+            ref ww = self.values[node.inputs[1]]
+            # rank 4 with a 1 x k or k x 1 kernel: lowered to 1-D (`ops_more.conv_rows_in`)
+            return xx.rank() == 3 or (xx.rank() == 4 and ww.rank() == 4 and (ww.shape[2] == 1 or ww.shape[3] == 1))
+        if op == OP_RESIZE:
+            return node.attr_s("mode") == "linear"
+        if len(node.inputs) == 2 and op >= OP_BINARY:
+            ref a = self.values[node.inputs[0]]
+            ref b = self.values[node.inputs[1]]
+            if op - OP_BINARY == B_POW:
+                return a.is_float() and a.numel() >= PAR_MIN and b.numel() == 1 and b.is_float() and b.fget(0) == 2.0
+            return row_binary_applies(op - OP_BINARY, a, b) or chan_binary_applies(op - OP_BINARY, a, b)
+        if (op == OP_UNARY + U_SIN or op == OP_UNARY + U_COS) and len(node.inputs) > 0:
+            ref a = self.values[node.inputs[0]]
+            return a.is_float() and a.numel() >= PAR_MIN
+        return False
+
+    def _exec_ext(mut self, k: Int) raises -> List[Tensor]:
+        var out = List[Tensor]()
+        ref node = self.nodes[k]
+        var op = node.op
+        ref x = self.values[node.inputs[0]]
+        if op == OP_REDUCE_MEAN:
+            var axes = node.attr_ints("axes")
+            var ai = self._in(k, 1)
+            if ai >= 0:
+                axes = self.values[ai].int_list()
+            if len(axes) == 0 and node.attr_i("noop_with_empty_axes", 0) != 0:
+                out.append(x.reshaped(x.shape.copy()))
+            else:
+                out.append(reduce_mean(x, axes, node.attr_i("keepdims", 1) != 0))
+        elif op == OP_LSTM:
+            if self._in(k, 4) >= 0 or self._in(k, 7) >= 0:
+                raise Error("LSTM: sequence_lens and peepholes are not supported")
+            if node.attr_i("input_forget", 0) != 0 or node.find("activations") >= 0 or node.find("clip") >= 0:
+                raise Error("LSTM: only the default activations are supported")
+            var bi = self._in(k, 3)
+            var hi = self._in(k, 5)
+            var ci = self._in(k, 6)
+            var dirn = node.attr_s("direction")
+            var res = lstm(self.pool, x, self.values[node.inputs[1]], self.values[node.inputs[2]],
+                           self.values[bi if bi >= 0 else node.inputs[0]], bi >= 0,
+                           self.values[hi if hi >= 0 else node.inputs[0]], hi >= 0,
+                           self.values[ci if ci >= 0 else node.inputs[0]], ci >= 0,
+                           node.attr_i("hidden_size", 0), dirn if dirn.byte_length() > 0 else "forward",
+                           node.attr_i("layout", 0))
+            for t in res:
+                out.append(t.copy())
+        elif op == OP_CONV or op == OP_CONV_TRANSPOSE:
+            var pads = node.attr_ints("pads")
+            var dil = node.attr_ints("dilations")
+            var strides = node.attr_ints("strides")
+            var bi = self._in(k, 2)
+            if node.attr_s("auto_pad").byte_length() > 0 and node.attr_s("auto_pad") != "NOTSET":
+                raise Error("Conv: auto_pad is not supported")
+            var p0 = pads[0] if len(pads) > 0 else 0
+            var p1 = pads[1] if len(pads) > 1 else 0
+            var d0 = dil[0] if len(dil) > 0 else 1
+            var s0 = strides[0] if len(strides) > 0 else 1
+            if op == OP_CONV and x.rank() == 4:
+                # [N, C, H, W] with a 1 x k (along W) or k x 1 (along H) kernel as a 1-D Conv
+                ref w4 = self.values[node.inputs[1]]
+                var along_w = w4.shape[2] == 1
+                var ax = 1 if along_w else 0
+                var q0 = pads[ax] if len(pads) == 4 else 0
+                var q1 = pads[ax + 2] if len(pads) == 4 else 0
+                var dq = dil[ax] if len(dil) == 2 else 1
+                var sq = strides[ax] if len(strides) == 2 else 1
+                var other_pad = (pads[1 - ax] + pads[3 - ax]) if len(pads) == 4 else 0
+                var other_stride = strides[1 - ax] if len(strides) == 2 else 1
+                if other_pad != 0 or other_stride != 1:
+                    raise Error("Conv: 2-D kernels with a unit axis need stride 1 and no padding on that axis")
+                var w3 = w4.reshaped([w4.shape[0], w4.shape[1], w4.shape[3] if along_w else w4.shape[2]])
+                var rows = conv_rows_in(x, along_w)
+                var y: Tensor
+                if self.gpu and self.static_value[node.inputs[1]] and rows.numel() >= PAR_MIN:
+                    y = conv1d_gpu_batched(self.gpu.value(), self.pool, rows, w3, self.values[bi if bi >= 0 else node.inputs[0]],
+                                   bi >= 0, q0, q1, dq, sq, node.attr_i("group", 1), node.inputs[1])
+                else:
+                    y = conv1d_par(self.pool, rows, w3, self.values[bi if bi >= 0 else node.inputs[0]], bi >= 0,
+                                   q0, q1, dq, sq, node.attr_i("group", 1))
+                out.append(conv_rows_out(y, x.shape[0], along_w))
+            elif op == OP_CONV and self.gpu and self.static_value[node.inputs[1]] and x.numel() >= PAR_MIN and x.shape[0] > 1:
+                # batched input: one device product for the whole batch (`ops_more`)
+                out.append(conv1d_gpu_batched(self.gpu.value(), self.pool, x, self.values[node.inputs[1]],
+                                              self.values[bi if bi >= 0 else node.inputs[0]], bi >= 0, p0, p1, d0, s0,
+                                              node.attr_i("group", 1), node.inputs[1]))
+            elif op == OP_CONV and self.gpu and self.static_value[node.inputs[1]] and x.numel() >= PAR_MIN:
+                out.append(conv1d_gpu(self.gpu.value(), self.pool, x, self.values[node.inputs[1]],
+                                      self.values[bi if bi >= 0 else node.inputs[0]], bi >= 0, p0, p1, d0, s0,
+                                      node.attr_i("group", 1), node.inputs[1]))
+            elif op == OP_CONV:
+                out.append(conv1d_par(self.pool, x, self.values[node.inputs[1]], self.values[bi if bi >= 0 else node.inputs[0]],
+                                      bi >= 0, p0, p1, d0, s0, node.attr_i("group", 1)))
+            else:
+                if len(node.attr_ints("output_shape")) > 0:
+                    raise Error("ConvTranspose: output_shape is not supported")
+                var opd = node.attr_ints("output_padding")
+                out.append(conv_transpose1d(self.pool, x, self.values[node.inputs[1]],
+                                            self.values[bi if bi >= 0 else node.inputs[0]], bi >= 0, p0, p1, d0, s0,
+                                            opd[0] if len(opd) > 0 else 0, node.attr_i("group", 1)))
+        elif op == OP_CONV2D:
+            var bi = self._in(k, 2)
+            if self.gpu and self.static_value[node.inputs[1]] and x.numel() >= PAR_MIN:
+                out.append(conv2d_nchw_gpu(self.gpu.value(), self.pool, x, self.values[node.inputs[1]],
+                                           self.values[bi if bi >= 0 else node.inputs[0]], bi >= 0,
+                                           node.attr_ints("pads"), node.attr_ints("strides"),
+                                           node.attr_ints("dilations"), node.attr_i("group", 1), node.inputs[1]))
+            else:
+                out.append(conv2d_nchw(self.pool, x, self.values[node.inputs[1]],
+                                       self.values[bi if bi >= 0 else node.inputs[0]], bi >= 0,
+                                       node.attr_ints("pads"), node.attr_ints("strides"),
+                                       node.attr_ints("dilations"), node.attr_i("group", 1)))
+        elif op >= OP_PAR_LEAKY and op <= OP_PAD2D:
+            out.append(self._exec_image_op(k))
+        elif op == OP_PAD:
+            var vi = self._in(k, 2)
+            var ai = self._in(k, 3)
+            var axes = List[Int]()
+            if ai >= 0:
+                axes = self.values[ai].int_list()
+            var value = 0.0
+            if vi >= 0 and self.values[vi].numel() > 0:
+                value = self.values[vi].get(0)
+            out.append(pad(x, self.values[node.inputs[1]].int_list(), axes, node.attr_s("mode"), value))
+        elif op == OP_ROUND:
+            out.append(round_even(x))
+        elif op == OP_GREATER_EQ:
+            out.append(unary(U_NOT, binary(B_LT, x, self.values[node.inputs[1]])))
+        elif op == OP_LESS_EQ:
+            out.append(unary(U_NOT, binary(B_GT, x, self.values[node.inputs[1]])))
+        elif op == OP_STFT:
+            var wi = self._in(k, 2)
+            var li = self._in(k, 3)
+            out.append(stft(x, self.values[node.inputs[1]].int_at(0), self.values[wi if wi >= 0 else node.inputs[0]],
+                            wi >= 0, self.values[li].int_at(0) if li >= 0 else 0, node.attr_i("onesided", 1) != 0))
+        elif op == OP_NONZERO:
+            out.append(nonzero(x))
+        elif op == OP_GATHER_ND:
+            out.append(gather_nd(x, self.values[node.inputs[1]], node.attr_i("batch_dims", 0)))
+        elif op == OP_INSTANCE_NORM:
+            out.append(par_instance_norm(self.pool, x, self.values[node.inputs[1]], self.values[node.inputs[2]], node.attr_f("epsilon", 1e-5)))
+        elif op == OP_REDUCE_MIN or op == OP_REDUCE_MAX:
+            var axes = node.attr_ints("axes")
+            var ai = self._in(k, 1)
+            if ai >= 0:
+                axes = self.values[ai].int_list()
+            if len(axes) == 0 and node.attr_i("noop_with_empty_axes", 0) != 0:
+                out.append(x.reshaped(x.shape.copy()))
+            else:
+                out.append(reduce_min_max(x, axes, node.attr_i("keepdims", 1) != 0, op == OP_REDUCE_MAX))
+        elif op == OP_GRU:
+            if self._in(k, 4) >= 0:
+                raise Error("GRU: sequence_lens is not supported")
+            if node.find("activations") >= 0 or node.find("clip") >= 0:
+                raise Error("GRU: only the default activations are supported")
+            var bi = self._in(k, 3)
+            var hi = self._in(k, 5)
+            var dirn = node.attr_s("direction")
+            var res = gru(self.pool, x, self.values[node.inputs[1]], self.values[node.inputs[2]],
+                          self.values[bi if bi >= 0 else node.inputs[0]], bi >= 0,
+                          self.values[hi if hi >= 0 else node.inputs[0]], hi >= 0,
+                          node.attr_i("hidden_size", 0), dirn if dirn.byte_length() > 0 else "forward",
+                          node.attr_i("linear_before_reset", 0) != 0, node.attr_i("layout", 0))
+            for t in res:
+                out.append(t.copy())
+        elif op == OP_SOFTPLUS:
+            out.append(softplus(x))
+        elif op == OP_CEIL:
+            out.append(ceil_op(x))
+        elif op == OP_BINARY + B_POW:
+            out.append(par_sin_cos_square(self.pool, -1, x))
+        elif op >= OP_BINARY and not row_binary_applies(op - OP_BINARY, x, self.values[node.inputs[1]]):
+            out.append(par_chan_binary(self.pool, op - OP_BINARY, x, self.values[node.inputs[1]]))
+        elif op >= OP_BINARY:
+            out.append(par_row_binary(self.pool, op - OP_BINARY, x, self.values[node.inputs[1]]))
+        elif op == OP_UNARY + U_SIN or op == OP_UNARY + U_COS:
+            out.append(par_sin_cos_square(self.pool, op - OP_UNARY, x))
+        elif op == OP_RESIZE:
+            var cm = node.attr_s("coordinate_transformation_mode")
+            if cm == "tf_crop_and_resize":
+                raise Error("Resize: tf_crop_and_resize is not supported")
+            var s = List[Int]()
+            var sc = List[Float64]()
+            var zi = self._in(k, 3)
+            var si = self._in(k, 2)
+            if zi >= 0 and self.values[zi].numel() > 0:
+                s = self.values[zi].int_list()
+                for _ in range(x.rank()):
+                    sc.append(0.0)
+            elif si >= 0 and self.values[si].numel() > 0:
+                for d in range(x.rank()):
+                    var f = self.values[si].get(d)
+                    sc.append(f)
+                    s.append(Int(floor(Float64(x.shape[d]) * f)))
+            else:
+                raise Error("Resize needs scales or sizes")
+            out.append(resize_linear(x, s, sc, cm if cm.byte_length() > 0 else "half_pixel"))
+        else:
+            raise Error("operator not implemented")
+        return out^
+
+    def _axes_attr_to_input(mut self):
+        """Opset <= 12 Unsqueeze / Squeeze carry `axes` as an attribute: move it to the opset-13
+        second input (a static int64 value) so one code path runs both."""
+        for k in range(len(self.nodes)):
+            var op = self.nodes[k].op
+            if (op != OP_UNSQUEEZE and op != OP_SQUEEZE) or len(self.nodes[k].inputs) != 1:
+                continue
+            if self.nodes[k].find("axes") < 0:
+                continue
+            var axes = self.nodes[k].attr_ints("axes")
+            var v = self._id("__axes_" + String(k) + "_" + self.nodes[k].name)
+            var n = len(axes)
+            self.values[v] = Tensor.ints(DT_I64, [n], axes^)
+            self.static_value[v] = True
+            self.nodes[k].inputs.append(v)
+
+    def lower_conv2d(mut self, all_kernels: Bool):
+        """Run rank-4 `Conv` nodes with a static 4-D weight through `ops_conv2d` (`OP_CONV2D`):
+        k x k kernels always (load does this), 1 x 1 and 1 x k ones too when `all_kernels`."""
+        for k in range(len(self.nodes)):
+            if self.nodes[k].op != OP_CONV or len(self.nodes[k].inputs) < 2:
+                continue
+            var wi = self.nodes[k].inputs[1]
+            if wi < 0 or not self.static_value[wi] or self.values[wi].rank() != 4:
+                continue
+            if self.nodes[k].attr_s("auto_pad").byte_length() > 0 and self.nodes[k].attr_s("auto_pad") != "NOTSET":
+                continue
+            ref ws = self.values[wi].shape
+            if all_kernels or (ws[2] > 1 and ws[3] > 1):
+                self.nodes[k].op = OP_CONV2D
+
+    def lower_image_ops(mut self):
+        """Route LeakyRelu / Clip / Resize / Pad through the parallel `ops_image` kernels (same
+        results; nodes they do not cover fall back to the generic operators at run time)."""
+        for k in range(len(self.nodes)):
+            var op = self.nodes[k].op
+            if op == OP_UNARY + U_LEAKY:
+                self.nodes[k].op = OP_PAR_LEAKY
+            elif op == OP_CLIP:
+                self.nodes[k].op = OP_PAR_CLIP
+            elif op == OP_RESIZE:
+                self.nodes[k].op = OP_RESIZE2D
+            elif op == OP_PAD:
+                self.nodes[k].op = OP_PAD2D
+
+    def _exec_image_op(mut self, k: Int) raises -> Tensor:
+        ref node = self.nodes[k]
+        var op = node.op
+        ref x = self.values[node.inputs[0]]
+        if op == OP_PAR_LEAKY:
+            if x.is_float() and x.numel() >= PAR_MIN:
+                return par_leaky_relu(self.pool, x, node.attr_f("alpha", 0.01))
+            return unary(U_LEAKY, x, node.attr_f("alpha", 0.01))
+        if op == OP_PAR_CLIP:
+            var lo = -3.4e38
+            var hi = 3.4e38
+            var a = self._in(k, 1)
+            if a >= 0:
+                lo = self.values[a].get(0)
+            var b = self._in(k, 2)
+            if b >= 0:
+                hi = self.values[b].get(0)
+            if x.is_float() and x.numel() >= PAR_MIN:
+                return par_clip(self.pool, x, Float32(lo), Float32(hi))
+            return clip(x, lo, hi)
+        if op == OP_PAD2D:
+            var vi = self._in(k, 2)
+            var ai = self._in(k, 3)
+            var axes = List[Int]()
+            if ai >= 0:
+                axes = self.values[ai].int_list()
+            var value = 0.0
+            if vi >= 0 and self.values[vi].numel() > 0:
+                value = self.values[vi].get(0)
+            var pads = self.values[node.inputs[1]].int_list()
+            var mode = node.attr_s("mode")
+            var plain = (mode.byte_length() == 0 or mode == "constant") and x.rank() == 4 and x.is_float() \
+                and len(axes) == 0 and len(pads) == 8 and pads[0] == 0 and pads[1] == 0 and pads[4] == 0 \
+                and pads[5] == 0
+            if plain:
+                return pad2d_constant(self.pool, x, pads[2], pads[3], pads[6], pads[7], Float32(value))
+            return pad(x, pads, axes, mode, value)
+        # Resize
+        var mode = node.attr_s("mode")
+        var cm = node.attr_s("coordinate_transformation_mode")
+        var linear = mode == "linear"
+        var nearest = mode.byte_length() == 0 or mode == "nearest"
+        var s = List[Int]()
+        var sc = List[Float64]()
+        var zi = self._in(k, 3)
+        var si = self._in(k, 2)
+        if zi >= 0 and self.values[zi].numel() > 0:
+            s = self.values[zi].int_list()
+            for _ in range(x.rank()):
+                sc.append(0.0)
+        elif si >= 0 and self.values[si].numel() > 0:
+            for d in range(x.rank()):
+                var f = self.values[si].get(d)
+                sc.append(f)
+                s.append(Int(floor(Float64(x.shape[d]) * f)))
+        else:
+            raise Error("Resize needs scales or sizes")
+        var fast = x.rank() == 4 and x.is_float() and len(s) == 4 and s[0] == x.shape[0] and s[1] == x.shape[1]
+        if nearest:
+            if node.attr_s("coordinate_transformation_mode") != "asymmetric" or node.attr_s("nearest_mode") != "floor":
+                raise Error("Resize: only nearest/floor/asymmetric is supported")
+            if fast:
+                return resize2d(self.pool, x, s[2], s[3], False, "asymmetric", 0.0, 0.0)
+            return resize_nearest(x, s)
+        if not linear:
+            raise Error("Resize: mode " + mode + " is not supported")
+        if cm == "tf_crop_and_resize":
+            raise Error("Resize: tf_crop_and_resize is not supported")
+        var cmode = cm if cm.byte_length() > 0 else String("half_pixel")
+        if fast and sc[0] <= 1.0 and sc[1] <= 1.0:
+            return resize2d(self.pool, x, s[2], s[3], True, cmode, sc[2], sc[3])
+        return resize_linear(x, s, sc, cmode)
+
+    def keep_value(mut self, name: String) raises:
+        """Keep an intermediate value alive after `run()` so `output(name)` can read it."""
+        var found = self.ids.get(name)
+        if not found:
+            raise Error("ONNX: no value named " + name)
+        var v = found.value()
+        self.last_use[v] = len(self.nodes)
+        self.output_ids.append(v)
 
 
 def _attention_equations(e1: String, e2: String) -> Bool:

@@ -954,6 +954,7 @@ def _run_studio() raises -> Int:
                     studio.asset_browser_scanned = False
                 _sync_mcp_gate_from_bus(mcp, studio)
                 _run_mcp_replays(mcp, studio, assets, mcp_pool, renderer.gpu_slot[0])
+                mcp.poll_jobs(studio)
                 _ = mcp_sock.poll_once_with_renderer(mcp, studio, assets, mcp_pool, renderer.gpu_slot[0])
                 _drain_mcp_events_to_studio(mcp, studio)
                 studio.code_drawer.mirror_problem_store(mcp.diagnostics_store)
@@ -1128,6 +1129,7 @@ def _run_studio() raises -> Int:
         if r_mcp and r_mcp.value()[unsafe_offset=0].uses_vulkan():
             _sync_mcp_gate_from_bus(mcp, studio)
             _run_mcp_replays(mcp, studio, assets, mcp_pool, r_mcp.value()[unsafe_offset=0].gpu_slot[0])
+            mcp.poll_jobs(studio)
             _ = mcp_sock.poll_once_with_renderer(mcp, studio, assets, mcp_pool, r_mcp.value()[unsafe_offset=0].gpu_slot[0])
             _drain_mcp_events_to_studio(mcp, studio)
             # Read-only: MCP `code.build_hot_reload` diagnostics show up in the drawer's Problems.
@@ -1185,6 +1187,7 @@ def _run_studio() raises -> Int:
     if studio.creative.active_id:
         studio.creative.request = "cancel"
         tick_creative(mcp, studio, assets, mcp_pool)
+    mcp.shutdown_jobs()
     mcp_sock.close()
     mcp_pool.stop()
     var r_end = studio.app.resources.get_ptr_mut[ScalableRenderer]()

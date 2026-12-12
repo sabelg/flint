@@ -1546,6 +1546,11 @@ def mcp_tool_is_mutating(tool_name: String) -> Bool:
         or tool_name == "studio.expert_prompt"
         or tool_name == "pbr.atlas_search"
         or tool_name == "mesh.benchmark_compare"
+        or tool_name == "assets.semantic_search"
+        or tool_name == "anim.inspect_rig"
+        or tool_name == "anim.list_sockets"
+        or tool_name == "anim.job_status"
+        or tool_name == "gen.job_status"
     ):
         return False
     return True

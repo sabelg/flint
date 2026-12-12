@@ -5044,6 +5044,43 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pending_skin_copies.append((AAA_SKIN_PREV_MORPH_WEIGHTS_BASE + m_first, pw_words^))
         self._enqueue_pending_skin_update(skin_entry)
 
+    def update_skinned_mesh_weights(mut self, skin_entry: AaaSkinnedMeshEntry, mesh: NativeMesh) -> Int:
+        """Rewrites the 4 joint indices + weights of every vertex of an uploaded skinned mesh from
+        `mesh.joints` / `mesh.weights` and queues the inline GPU re-skin. Returns vertices written."""
+        if not self.active or skin_entry.vertex_count <= 0:
+            return 0
+        var v_cnt = skin_entry.vertex_count
+        if len(mesh.joints) < v_cnt * 4 or len(mesh.weights) < v_cnt * 4:
+            return 0
+        var first_v = skin_entry.mesh_entry.first_vertex
+        if first_v < 0 or (first_v + v_cnt) * 12 > len(self.geom.vertex_words):
+            return 0
+        var bind_verts_words = List[UInt32](length=v_cnt * AAA_SKIN_BIND_STRIDE_WORDS, fill=0)
+        for v in range(v_cnt):
+            var src_vw = (first_v + v) * 12
+            var dst_sw = v * AAA_SKIN_BIND_STRIDE_WORDS
+            for k in range(12):
+                bind_verts_words[dst_sw + k] = self.geom.vertex_words[src_vw + k]
+            var ns = normalize_and_sort_skin_weights_4(
+                Int(mesh.joints[v * 4 + 0]) & 0xFF,
+                Int(mesh.joints[v * 4 + 1]) & 0xFF,
+                Int(mesh.joints[v * 4 + 2]) & 0xFF,
+                Int(mesh.joints[v * 4 + 3]) & 0xFF,
+                max(Float32(0.0), mesh.weights[v * 4 + 0]),
+                max(Float32(0.0), mesh.weights[v * 4 + 1]),
+                max(Float32(0.0), mesh.weights[v * 4 + 2]),
+                max(Float32(0.0), mesh.weights[v * 4 + 3]),
+            )
+            bind_verts_words[dst_sw + 12] = ns[0]
+            bind_verts_words[dst_sw + 13] = bitcast[DType.uint32](ns[1])
+            bind_verts_words[dst_sw + 14] = bitcast[DType.uint32](ns[2])
+            bind_verts_words[dst_sw + 15] = bitcast[DType.uint32](ns[3])
+        self.pending_skin_copies.append(
+            (AAA_SKIN_BIND_VERTS_BASE + skin_entry.skin_bind_first_slot * AAA_SKIN_BIND_STRIDE_WORDS, bind_verts_words^)
+        )
+        self._enqueue_pending_skin_update(skin_entry)
+        return v_cnt
+
     def update_skinned_mesh_smear(
         mut self,
         skin_entry: AaaSkinnedMeshEntry,
@@ -11142,6 +11179,10 @@ struct FlintAaaVulkanRenderer(Movable):
         self.frame_instances = kept^
         self.gpu_robust.removals.push(mesh_id, fence, blas^)
         self.vsm.invalidate_all()
+
+    def free_mesh(mut self, mesh_id: Int) -> Bool:
+        """v5 compatibility alias for `remove_mesh`."""
+        return self.remove_mesh(mesh_id)
 
     def remove_mesh(mut self, mesh_id: Int) -> Bool:
         """Unloads a mesh added with `add_mesh`: it stops drawing at once, and its vertex/index/meshlet ranges

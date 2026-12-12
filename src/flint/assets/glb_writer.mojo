@@ -177,6 +177,31 @@ def _morph_mesh_properties(source: NativeMesh, model: NativeModel) -> String:
     return properties^
 
 
+comptime TEXTURE_ROLE_UNUSED: Int = 0
+comptime TEXTURE_ROLE_BASE_COLOR: Int = 1
+comptime TEXTURE_ROLE_DATA: Int = 2
+
+
+def texture_roles(model: NativeModel) -> List[Int]:
+    """How each texture is used: base colour only, data (normal/ORM), or unused."""
+    var role = List[Int](length=len(model.textures), fill=TEXTURE_ROLE_UNUSED)
+    for ref m in model.meshes:
+        if m.texture >= 0 and m.texture < len(role) and role[m.texture] == TEXTURE_ROLE_UNUSED:
+            role[m.texture] = TEXTURE_ROLE_BASE_COLOR
+        if m.normal_orm_texture >= 0 and m.normal_orm_texture < len(role):
+            role[m.normal_orm_texture] = TEXTURE_ROLE_DATA
+        if m.orm_texture >= 0 and m.orm_texture < len(role):
+            role[m.orm_texture] = TEXTURE_ROLE_DATA
+    return role^
+
+
+def _opaque(pixels: List[UInt32], n: Int) -> Bool:
+    for i in range(n):
+        if (pixels[i] >> 24) != 255:
+            return False
+    return True
+
+
 def encode_native_glb(
     mut model: NativeModel,
     jpeg_texture_mask: UInt64 = 0,
@@ -193,6 +218,7 @@ def encode_native_glb(
     var accessors = List[String]()
     var images_json = List[String]()
     var textures_json = List[String]()
+    var samplers_json = List[String]()
     var materials_json = List[String]()
     var extensions_used = Dict[String, Bool]()
     var extensions_required = Dict[String, Bool]()
@@ -231,18 +257,31 @@ def encode_native_glb(
         else:
             can_quantize_pos = False
 
-    # 1. Embed textures as lossless RGBA PNG or baseline YCbCr JPEG bufferViews
+    # 1. Embed textures (passthrough undecoded bytes, JPEG only for opaque base-color under mask, lossless PNG otherwise)
+    var tex_roles = texture_roles(model)
     for tex_idx in range(len(model.textures)):
-        var w = model.textures[tex_idx].width
-        var h = model.textures[tex_idx].height
-        var pixels = model.textures[tex_idx].pixels.copy()
-        if w <= 0 or h <= 0 or len(pixels) < w * h:
-            w = 4
-            h = 4
-            pixels = List[UInt32](length=16, fill=0xFFFFFFFF)
-        var as_jpeg = tex_idx < 64 and ((jpeg_texture_mask >> UInt64(tex_idx)) & 1) != 0
-        var img_bytes = encode_jpeg_baseline(pixels, w, h, 94) if as_jpeg else encode_png(pixels, w, h, "", True)
-        var mime_str = "image/jpeg" if as_jpeg else "image/png"
+        ref tex = model.textures[tex_idx]
+        var img_bytes: List[UInt8]
+        var mime_str: String
+        if len(tex.pixels) == 0 and len(tex.encoded) > 0:
+            img_bytes = tex.encoded.copy()
+            mime_str = tex.mime if tex.mime.byte_length() > 0 else String("application/octet-stream")
+        else:
+            var w = tex.width
+            var h = tex.height
+            var pixels = tex.pixels.copy()
+            if w <= 0 or h <= 0 or len(pixels) < w * h:
+                w = 4
+                h = 4
+                pixels = List[UInt32](length=16, fill=0xFFFFFFFF)
+            var as_jpeg = (
+                tex_idx < 64
+                and ((jpeg_texture_mask >> UInt64(tex_idx)) & 1) != 0
+                and tex_roles[tex_idx] == TEXTURE_ROLE_BASE_COLOR
+                and _opaque(pixels, w * h)
+            )
+            img_bytes = encode_jpeg_baseline(pixels, w, h, 94) if as_jpeg else encode_png(pixels, w, h, "", True)
+            mime_str = "image/jpeg" if as_jpeg else "image/png"
         pad4(bin_data, 0)
         var offset = len(bin_data)
         for b in img_bytes:
@@ -255,7 +294,25 @@ def encode_native_glb(
         )
         var img_idx = len(images_json)
         images_json.append('{"bufferView": ' + String(bv_idx) + ', "mimeType": "' + mime_str + '"}')
-        textures_json.append('{"source": ' + String(img_idx) + "}")
+        var sampler_suffix = String("")
+        if tex.has_sampler():
+            var s_idx = len(samplers_json)
+            var sp = List[String]()
+            if tex.mag_filter >= 0:
+                sp.append('"magFilter": ' + String(tex.mag_filter))
+            if tex.min_filter >= 0:
+                sp.append('"minFilter": ' + String(tex.min_filter))
+            if tex.wrap_s >= 0:
+                sp.append('"wrapS": ' + String(tex.wrap_s))
+            if tex.wrap_t >= 0:
+                sp.append('"wrapT": ' + String(tex.wrap_t))
+            samplers_json.append("{" + ", ".join(sp) + "}")
+            sampler_suffix = ', "sampler": ' + String(s_idx)
+        if mime_str == "image/webp":
+            extensions_used["EXT_texture_webp"] = True
+            textures_json.append('{"extensions": {"EXT_texture_webp": {"source": ' + String(img_idx) + "}}" + sampler_suffix + "}")
+        else:
+            textures_json.append('{"source": ' + String(img_idx) + sampler_suffix + "}")
 
     # 2. Serialize each NativeMesh's vertex attributes, indices, and PBR material
     var prim_exports = List[String]()
@@ -792,11 +849,12 @@ def encode_native_glb(
                     child_list.append(dq_idx)
                 else:
                     n_str += ', "mesh": ' + String(gltf_mesh_id)
-                    if node.skin >= 0:
-                        if node.skin >= len(model.skins):
+                    var node_skin = node.skin if node.skin >= 0 else model.meshes[first_primitive].skin
+                    if node_skin >= 0:
+                        if node_skin >= len(model.skins):
                             print("[Flint GLB] Missing skin on node", n_idx)
                             return List[UInt8]()
-                        n_str += ',"skin":' + String(node.skin)
+                        n_str += ',"skin":' + String(node_skin)
                     var weights = node.base_morph_weights.copy()
                     if node.morph_weights and (model.active_animation < 0 or not weights):
                         weights = node.morph_weights.copy()
@@ -838,6 +896,8 @@ def encode_native_glb(
                 return List[UInt8]()
             joints.append(String(joint))
         var details = '{"joints":[' + ",".join(joints) + "]"
+        if skin.name.byte_length() > 0:
+            details += ',"name":' + json_quote(skin.name)
         if skin.inverse_bind:
             details += ',"inverseBindMatrices":' + String(_append_accessor(
                 bin_data, buffer_views, accessors, 0, 0, skin.inverse_bind, len(skin.joints), "MAT4"))
@@ -880,6 +940,8 @@ def encode_native_glb(
                 json += ", "
             json += textures_json[i]
         json += "]"
+    if len(samplers_json) > 0:
+        json += ', "samplers": [' + ", ".join(samplers_json) + "]"
     if materials_json:
         json += ', "materials": [' + ",".join(materials_json) + "]"
     if gltf_meshes_json:

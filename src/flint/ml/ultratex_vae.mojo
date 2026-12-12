@@ -222,11 +222,12 @@ struct UltraTexVAE(Movable):
     var mean: Tensor
     var scale: Tensor
 
-    def __init__(out self, base_path: String, decoder_path: String) raises:
+    def __init__(out self, base_path: String, decoder_path: String, use_gpu: Bool = False) raises:
+        """`use_gpu` (or FLINT_ULTRATEX_GPU=1) runs the convolutions and attention on an NVIDIA GPU."""
         self = Self(
             SafeTensorWeights(base_path, 1 << 30),
             SafeTensorWeights(decoder_path, 1 << 30),
-            env_now("FLINT_ULTRATEX_GPU") == "1",
+            use_gpu or env_now("FLINT_ULTRATEX_GPU") == "1",
         )
 
     def __init__(

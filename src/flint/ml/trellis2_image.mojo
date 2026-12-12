@@ -14,27 +14,40 @@ def _lanczos3(x: Float64) -> Float64:
     return sin(a) * sin(a / 3) / (a * a / 3)
 
 
+def _bicubic(x: Float64) -> Float64:
+    """PIL's BICUBIC kernel (a = -0.5), the resampler CLIP's image processor uses."""
+    var a = Float64(-0.5)
+    var t = abs(x)
+    if t < 1:
+        return ((a + 2) * t - (a + 3)) * t * t + 1
+    if t < 2:
+        return (((t - 5) * t + 8) * t - 4) * a
+    return 0
+
+
 struct _Filter(Movable):
     var start: List[Int]
     var offsets: List[Int]
     var weights: List[Int]
 
-    def __init__(out self, size: Int, target: Int):
+    def __init__(out self, size: Int, target: Int, cubic: Bool = False):
         self.start = List[Int](capacity=target)
         self.offsets = List[Int](capacity=target + 1)
         self.weights = List[Int]()
         var ratio = Float64(size) / Float64(target)
         var scale = max(Float64(1), ratio)
+        var support = Float64(2) if cubic else Float64(3)
         for out in range(target):
             var center = (Float64(out) + 0.5) * ratio
-            var low = max(0, Int(center - 3 * scale + 0.5))
-            var high = min(size, Int(center + 3 * scale + 0.5))
+            var low = max(0, Int(center - support * scale + 0.5))
+            var high = min(size, Int(center + support * scale + 0.5))
             self.start.append(low)
             self.offsets.append(len(self.weights))
             var taps = List[Float64](capacity=high - low)
             var total = Float64(0)
             for src in range(low, high):
-                var tap = _lanczos3((Float64(src) + 0.5 - center) / scale)
+                var u = (Float64(src) + 0.5 - center) / scale
+                var tap = _bicubic(u) if cubic else _lanczos3(u)
                 taps.append(tap)
                 total += tap
             for value in taps:
@@ -43,8 +56,10 @@ struct _Filter(Movable):
         self.offsets.append(len(self.weights))
 
 
-def _resample_axis(pixels: List[UInt32], width: Int, height: Int, target: Int, vertical: Bool) -> List[UInt32]:
-    var filter = _Filter(height if vertical else width, target)
+def _resample_axis(
+    pixels: List[UInt32], width: Int, height: Int, target: Int, vertical: Bool, cubic: Bool = False
+) -> List[UInt32]:
+    var filter = _Filter(height if vertical else width, target, cubic)
     var out_w = width if vertical else target
     var out_h = target if vertical else height
     var result = List[UInt32](length=out_w * out_h, fill=0)
@@ -66,11 +81,13 @@ def _resample_axis(pixels: List[UInt32], width: Int, height: Int, target: Int, v
     return result^
 
 
-def _resize(var pixels: List[UInt32], w: Int, h: Int, nw: Int, nh: Int) -> List[UInt32]:
+def _resize(var pixels: List[UInt32], w: Int, h: Int, nw: Int, nh: Int, cubic: Bool = False) -> List[UInt32]:
+    """PIL-style separable resize (horizontal, then vertical, 8-bit between passes) with the
+    Lanczos-3 kernel, or PIL's bicubic one when `cubic`."""
     if w != nw:
-        pixels = _resample_axis(pixels, w, h, nw, False)
+        pixels = _resample_axis(pixels, w, h, nw, False, cubic)
     if h != nh:
-        pixels = _resample_axis(pixels, nw, h, nh, True)
+        pixels = _resample_axis(pixels, nw, h, nh, True, cubic)
     return pixels^
 
 

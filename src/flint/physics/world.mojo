@@ -1516,8 +1516,15 @@ struct PhysicsWorld(Resource, Movable):
         """Deactivates `slot` in O(1); `find_slot_by_id` returns `-1` while `find_slot_by_id_any` resolves the resident slot until `swap_remove_body`."""
         if slot < 0 or slot >= len(self.bodies):
             return
+        var bid = self.bodies[slot].id
         self.bodies[slot].active = False
         self.bodies[slot].awake = False
+        for ji in range(len(self.joints)):
+            if self.joints[ji].body_a == bid or self.joints[ji].body_b == bid:
+                self.joints[ji].broken = True
+        for si in range(len(self.six_dof_joints)):
+            if self.six_dof_joints[si].body_a == bid or self.six_dof_joints[si].body_b == bid:
+                self.six_dof_joints[si].broken = True
         self.islands.drop(slot)
         self._island_index_dirty = True
         self._bp_topology_dirty = True

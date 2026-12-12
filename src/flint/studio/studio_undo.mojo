@@ -53,6 +53,7 @@ comptime TX_DESPAWN_ENTITY: Int = 2
 comptime TX_PATCH_ENTITY: Int = 3
 comptime TX_REPARENT_ENTITY: Int = 4
 comptime TX_BATCH_EDIT: Int = 5
+comptime TX_FILE_EDIT: Int = 6
 
 comptime MAX_UNDO_STACK: Int = 512
 comptime MAX_UNDO_BLOB_BYTES: Int = 64 * 1024 * 1024
@@ -107,6 +108,11 @@ struct EditorTransaction(Copyable, Movable):
     var coop_entity_id: UInt64
     var before_edlt_v2_op: List[UInt8]
     var after_edlt_v2_op: List[UInt8]
+    # File edit transaction (shared by Rig panel & anim.*/gen.* MCP tools)
+    var file_path: String
+    var file_before: List[UInt8]
+    var file_after: List[UInt8]
+    var file_existed: Bool
 
     def __init__(out self, op: Int = TX_PATCH_ENTITY, entity_id: Int = 0, label: String = "Edit"):
         self.op = op
@@ -149,6 +155,10 @@ struct EditorTransaction(Copyable, Movable):
         self.coop_entity_id = UInt64(0)
         self.before_edlt_v2_op = List[UInt8]()
         self.after_edlt_v2_op = List[UInt8]()
+        self.file_path = String()
+        self.file_before = List[UInt8]()
+        self.file_after = List[UInt8]()
+        self.file_existed = False
 
     def __init__(out self, *, copy: Self):
         self.op = copy.op
@@ -191,6 +201,10 @@ struct EditorTransaction(Copyable, Movable):
         self.coop_entity_id = copy.coop_entity_id
         self.before_edlt_v2_op = copy.before_edlt_v2_op.copy()
         self.after_edlt_v2_op = copy.after_edlt_v2_op.copy()
+        self.file_path = copy.file_path
+        self.file_before = copy.file_before.copy()
+        self.file_after = copy.file_after.copy()
+        self.file_existed = copy.file_existed
 
     def approx_bytes(self) -> Int:
         return (
@@ -200,6 +214,8 @@ struct EditorTransaction(Copyable, Movable):
             + len(self.after_delta_blob)
             + len(self.before_edlt_v2_op)
             + len(self.after_edlt_v2_op)
+            + len(self.file_before)
+            + len(self.file_after)
             + 128
         )
 

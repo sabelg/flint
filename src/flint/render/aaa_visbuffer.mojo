@@ -200,6 +200,44 @@ def emit_mat4_mul_point(
     return (rx, ry, rz, rw)
 
 
+comptime AAA_GLOBALS_WIND_WORD: Int = 610
+comptime AAA_INSTANCE_WIND_SHIFT: Int = 24
+
+
+def emit_instance_point(
+    mut s: AaaSpirvModule,
+    b_instances: UInt32,
+    b_globals: UInt32,
+    b_verts: UInt32,
+    inst_base: UInt32,
+    v_base: UInt32,
+    px: UInt32,
+    py: UInt32,
+    pz: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
+    """A vertex in world space: the instance's matrix, then wind sway."""
+    var wp = emit_mat4_mul_point(s, b_instances, inst_base, px, py, pz)
+    var w8 = s.bit_and(s.shr(s.load_word(b_instances, s.iadd(inst_base, s.uint(34))), s.uint(UInt32(AAA_INSTANCE_WIND_SHIFT))), s.uint(0xFF))
+    var weight = s.nclamp(s.load_float(b_verts, s.iadd(v_base, s.uint(10))), s.float(0.0), s.float(1.0))
+    var k = s.fmul(s.fmul(s.float_from_uint(w8), s.float(1.0 / 255.0)), weight)
+    var g = UInt32(AAA_GLOBALS_WIND_WORD)
+    var t = s.load_float(b_globals, s.uint(g))
+    var dx = s.load_float(b_globals, s.uint(g + 1))
+    var dz = s.load_float(b_globals, s.uint(g + 2))
+    var amp = s.load_float(b_globals, s.uint(g + 3))
+    var hz = s.load_float(b_globals, s.uint(g + 4))
+    var gust = s.load_float(b_globals, s.uint(g + 5))
+    var along = s.fma(wp[0], dx, s.fmul(wp[2], dz))
+    var ph = s.fsub(s.fmul(t, s.fmul(hz, s.float(6.2831853))), s.fmul(along, s.float(0.35)))
+    var wave = s.fma(s.fsin(ph), s.float(0.55), s.fmul(s.fsin(s.fadd(s.fmul(ph, s.float(2.37)), s.fmul(wp[0], s.float(0.9)))), s.float(0.2)))
+    var gust_w = s.fmul(gust, s.fma(s.fsin(s.fsub(s.fmul(t, s.float(0.7)), s.fmul(along, s.float(0.05)))), s.float(0.5), s.float(0.5)))
+    var off = s.fmul(s.fmul(amp, k), s.fadd(s.fadd(wave, s.float(0.35)), gust_w))
+    var nx = s.fma(dx, off, wp[0])
+    var nz = s.fma(dz, off, wp[2])
+    var ny = s.fsub(wp[1], s.fmul(s.fmul(off, off), s.fmul(k, s.float(0.3))))
+    return (nx, ny, nz, wp[3])
+
+
 def emit_mat4_mul_dir(
     mut s: AaaSpirvModule,
     buf: UInt32,
