@@ -118,6 +118,8 @@ from flint.platform.vulkan import (
 from flint.render.font import SdfFont
 from flint.ui.draw_list import UiDrawList, GpuUiPrim
 from flint.render.ui_overlay import (
+    aaa_ui_glass_kawase_direct_shader,
+    aaa_ui_glass_kawase_shader,
     aaa_ui_overlay_direct_shader,
     aaa_ui_overlay_shader,
     aaa_ui_present_fragment_shader,
@@ -161,11 +163,8 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_VIS_TEX,
     BIND_AAA_VSM_TABLE,
     BIND_AAA_VSM_TEX,
-    BIND_AAA_WORKLIST,
     compute_hiz_mip_levels,
-    hiz_depth_downsample_shader,
     make_reverse_z_perspective,
-    meshlet_cull_shader,
     visbuffer_alphamask_vertex_shader,
     visbuffer_fragment_shader,
     visbuffer_vertex_shader,
@@ -236,7 +235,19 @@ from flint.render.sota_ml_denoise import (
     SOTA_ML_SCRATCH_WORDS_PER_PIXEL,
     SotaMlDenoiser,
 )
-from flint.render.sota_geometry_cull import SotaGeometryGpu
+from flint.render.sota_geometry_cull import (
+    SOTA_BIND_DEPTH,
+    SOTA_BIND_DRAW_PAIRS,
+    SOTA_BIND_INSTANCES,
+    SOTA_BIND_MESHLETS,
+    SOTA_PUSH_WORDS,
+    SotaGeometryGpu,
+)
+from flint.render.sota_e_gpu_driven import (
+    SOTA_E_INSTANCE_OUTLINE_BIT,
+    SOTA_E_ROUTE_MAX_DRAWS,
+    SotaEGpuDriven,
+)
 from flint.render.sota_geometry_cluster_dag import ClusterDag, dag_emit_order, dag_pack_records
 from flint.render.octa_impostor import (
     impostor_visbuffer_fragment_shader,
@@ -551,6 +562,7 @@ from flint.render.aaa_3dgs import (
     GS3D_CLOUD_WORDS,
     GS3D_DEFAULT_MAX_COUNT,
     GS3D_GPU_WORDS,
+    GS3D_META_INDIRECT_DISPATCH_WORD,
     GS3D_META_WORDS,
     GS3D_PROJ_WORDS,
     GS3D_RADIX_BUCKETS,
@@ -622,6 +634,8 @@ from flint.render.aaa_2dgs import (
     SURFEL_META_WORDS,
     SURFEL_RADIX_BLOCK,
     SURFEL_RADIX_BUCKETS,
+    SURFEL_TILE_MAX_KEYS_MULT,
+    SURFEL_TILE_MAX_TILES,
     SurfelGpu,
     pack_surfels_flat,
     surfel_2dgs_num_radix_blocks,
@@ -630,6 +644,7 @@ from flint.render.aaa_2dgs import (
     surfel_2dgs_radix_scan_shader,
     surfel_2dgs_radix_scatter_shader,
     surfel_2dgs_raster_shader,
+    surfel_2dgs_tile_ranges_shader,
 )
 from flint.render.aaa_caustics_rt import (
     CausticsRtConfig,
@@ -685,7 +700,6 @@ from flint.render.aaa_pass_vsm import (
     build_terrain_clipmap_ring_mesh,
     pack_alphamask_visbuffer_commands,
     pack_outline_visbuffer_commands,
-    pack_vsm_indirect_commands,
     vsm_alphamask_fragment_shader_16bit,
     vsm_alphamask_vertex_shader_16bit,
 )
@@ -695,7 +709,6 @@ from flint.render.aaa_pass_graph import (
     create_hiz_mip_views,
     destroy_image_mip_views,
     material_asset_to_aaa_16bit,
-    record_hiz_downsample_pass,
 )
 from flint.render.aaa_pass_lighting import (
     record_froxel_volumetrics_pass,
@@ -709,10 +722,12 @@ from flint.render.aaa_pass_lighting import (
 )
 from flint.render.aaa_pass_effects import (
     record_froxel_march_pass,
+    record_glass_hzb_ssr_pass,
     record_gpu_particles_pass,
     record_npr_cel_pass,
     record_oit_volumetrics_pass,
     record_rt_glass_pass,
+    record_water_hzb_underwater_pass,
     record_water_refract_pass,
 )
 from flint.render.aaa_pass_post import (
@@ -746,12 +761,13 @@ from flint.render.sketch_effects import (
 from flint.render.aaa_pass_present import (
     record_display_tonemap_and_ui_pass,
     record_scrgb_pack_pass,
+    record_tsr_v4_image_resolve_pass,
     record_ui_stage_and_upload,
 )
 from flint.render.aaa_pass_visbuffer import (
     record_tile_classify_pass,
-    record_vsm_tile_raster_pass,
 )
+from flint.ui.draw_list import PRIM_GLASS_LENS
 
 comptime AAA_DISPLAY_SCRGB_FP16: UInt32 = 3  # Extended Linear scRGB (`VK_FORMAT_R16G16B16A16_SFLOAT`, `1.0 = 80 nits`, `8` bytes/px)
 comptime _AAA_ACCESS_COLOR_ATTACHMENT_READ: UInt32 = 0x80  # VK_ACCESS_COLOR_ATTACHMENT_READ_BIT (for LOAD_OP_LOAD on color attachments)
@@ -765,6 +781,10 @@ struct _RecoveryTextureRecord(Copyable, Movable):
     var rgba8: List[UInt8]
     var srgb: Bool
     var color_attachment: Bool
+    var vk_format: UInt32
+    var mip_offsets: List[Int]
+    var mip_widths: List[Int]
+    var mip_heights: List[Int]
 
 
 @fieldwise_init
@@ -814,13 +834,12 @@ struct FlintAaaVulkanRenderer(Movable):
     var ring_outline_indirect: List[GpuBuffer]
     var ring_clusters: List[GpuBuffer]
     var ring_surfcache: List[GpuBuffer]
-    var ring_vsm_table: List[GpuBuffer]
     var ring_oit_staging: List[GpuBuffer]
-    var ring_meshlet_worklist: List[GpuBuffer]
     var ring_draw_pairs: List[GpuBuffer]
+    var ring_draw_pairs_alpha: List[GpuBuffer]
+    var ring_draw_pairs_outline: List[GpuBuffer]
     var draw_pairs_cap: Int
     var staging_ring: LinearStagingRing
-    var meshlet_worklist_cap: Int
     var last_instanced_vis_draws: Int
     var last_instanced_vis_instances: Int
     var last_worklist_meshlets: Int
@@ -831,8 +850,8 @@ struct FlintAaaVulkanRenderer(Movable):
     var ring_tlas: List[VulkanAccelStruct]
     var ring_tlas_cap: List[Int]  # instance capacity each slot's TLAS + shared scratch were sized for
     var desc_sets: List[Int]
-    var desc_sets_cull_p1: List[Int]
-    var desc_sets_cull_p2: List[Int]
+    var desc_sets_alpha: List[Int]
+    var desc_sets_outline: List[Int]
     var frame_fences: List[UInt64]
     var slot_prof_pairs: List[List[Tuple[String, Int]]]
     var slot_frame_q: List[Int]
@@ -867,6 +886,8 @@ struct FlintAaaVulkanRenderer(Movable):
 
     # UI Overlay Pass (Feature 15)
     var pipe_ui_overlay: Int
+    var pipe_ui_glass_kawase: Int
+    var pipe_ui_glass_kawase_direct: Int
     var pipe_scrgb_pack: Int
     var ui_draw_list: UiDrawList
     var ui_font: SdfFont
@@ -881,8 +902,6 @@ struct FlintAaaVulkanRenderer(Movable):
     var pipe_layout: Int
     var desc_pool: Int
     var desc_set: Int
-    var pipe_meshlet_cull: Int
-    var pipe_hiz_downsample: Int
     var pipe_visbuffer_gfx: Int
     var pipe_visbuffer_alphamask_gfx: Int
     var pipe_vsm_mark: Int
@@ -984,7 +1003,6 @@ struct FlintAaaVulkanRenderer(Movable):
     var hiz_valid: Bool
     var pso_cache_path: String
     var push_scratch: List[UInt32]
-    var scratch_worklist: List[UInt32]
     var scratch_sc_tri_counts: List[Int]
     var scratch_instanced_draws: List[_InstancedVisDraw]
     var scratch_vsm_tbl: List[UInt32]
@@ -1006,7 +1024,6 @@ struct FlintAaaVulkanRenderer(Movable):
     var buf_globals: GpuBuffer
     var buf_hdr_out: GpuBuffer
     var buf_history: GpuBuffer
-    var buf_vsm_table: GpuBuffer
     var buf_surfcache: GpuBuffer
     var buf_oit_nodes: GpuBuffer
     var buf_clusters: GpuBuffer
@@ -1020,7 +1037,6 @@ struct FlintAaaVulkanRenderer(Movable):
     var buf_as_instances: GpuBuffer
     var dynamic_blas_scratch_bytes: Int
     var buf_as_scratch: GpuBuffer
-    var buf_vsm_indirect: GpuBuffer
     var buf_ldr_readback: GpuBuffer
     var buf_indirect_phase2: GpuBuffer
     var buf_alphamask_indirect: GpuBuffer
@@ -1142,6 +1158,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var layout_2dgs_meta: Int
     var layout_2dgs_bhist: Int
     var layout_2dgs_boff: Int
+    var layout_2dgs_ranges: Int
     var layout_caustics_a: Int
     var layout_caustics_b: Int
     var layout_weather_a: Int
@@ -1150,6 +1167,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var pipe_2dgs_radix_hist: Int
     var pipe_2dgs_radix_scan: Int
     var pipe_2dgs_radix_scatter: Int
+    var pipe_2dgs_tile_ranges: Int
     var pipe_2dgs_raster: Int
     var pipe_caustics_splat: Int
     var pipe_caustics_blur: Int
@@ -1260,12 +1278,14 @@ struct FlintAaaVulkanRenderer(Movable):
     var vsm: VsmPageManager
     var sota_shadow: SotaShadowState
     var sota_shadow_gpu: SotaShadowGpu
-    var sota_shadow_caster_hash: UInt64
+    var sota_shadow_sun_hash: UInt64
+    var sota_shadow_prev_casters: List[Tuple[Int, Vec3, Float32]]
     var sota_atmo: SotaAtmosphere
     var layout_sota_atmo: Int
     var sota_ml: SotaMlDenoiser
     var layout_sota_ml: Int
     var sota_geom: SotaGeometryGpu
+    var sota_e: SotaEGpuDriven
     var layout_kbuf_oit: Int
     var frame_translucent_tris: List[TranslucentTriangleDesc]
     var water_volume: AaaWaterVolumeDesc
@@ -1469,8 +1489,6 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pipe_layout = 0
         self.desc_pool = 0
         self.desc_set = 0
-        self.pipe_meshlet_cull = 0
-        self.pipe_hiz_downsample = 0
         self.pipe_visbuffer_gfx = 0
         self.pipe_visbuffer_alphamask_gfx = 0
         self.pipe_vsm_mark = 0
@@ -1573,7 +1591,6 @@ struct FlintAaaVulkanRenderer(Movable):
         self.hiz_valid = False
         self.pso_cache_path = resolve_pso_cache_path()
         self.push_scratch = List[UInt32](length=AAA_PUSH_WORDS, fill=0)
-        self.scratch_worklist = List[UInt32]()
         self.scratch_sc_tri_counts = List[Int]()
         self.scratch_instanced_draws = List[_InstancedVisDraw]()
         self.scratch_vsm_tbl = List[UInt32](length=VSM_TABLE_WORDS, fill=0)
@@ -1594,7 +1611,6 @@ struct FlintAaaVulkanRenderer(Movable):
         self.buf_globals = GpuBuffer()
         self.buf_hdr_out = GpuBuffer()
         self.buf_history = GpuBuffer()
-        self.buf_vsm_table = GpuBuffer()
         self.buf_surfcache = GpuBuffer()
         self.buf_oit_nodes = GpuBuffer()
         self.buf_clusters = GpuBuffer()
@@ -1615,13 +1631,12 @@ struct FlintAaaVulkanRenderer(Movable):
         self.ring_clusters = List[GpuBuffer]()
         self.raster_fallbacks = AaaRasterFallbacks()
         self.ring_surfcache = List[GpuBuffer]()
-        self.ring_vsm_table = List[GpuBuffer]()
         self.ring_oit_staging = List[GpuBuffer]()
-        self.ring_meshlet_worklist = List[GpuBuffer]()
         self.ring_draw_pairs = List[GpuBuffer]()
+        self.ring_draw_pairs_alpha = List[GpuBuffer]()
+        self.ring_draw_pairs_outline = List[GpuBuffer]()
         self.draw_pairs_cap = max(16384, self.max_draws) * 5
         self.staging_ring = LinearStagingRing()
-        self.meshlet_worklist_cap = max(self.max_draws * 2, 262144)
         self.last_instanced_vis_draws = 0
         self.last_instanced_vis_instances = 0
         self.last_worklist_meshlets = 0
@@ -1632,8 +1647,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.ring_tlas = List[VulkanAccelStruct]()
         self.ring_tlas_cap = List[Int]()
         self.desc_sets = List[Int]()
-        self.desc_sets_cull_p1 = List[Int]()
-        self.desc_sets_cull_p2 = List[Int]()
+        self.desc_sets_alpha = List[Int]()
+        self.desc_sets_outline = List[Int]()
         self.frame_fences = List[UInt64]()
         self.slot_prof_pairs = List[List[Tuple[String, Int]]]()
         self.slot_frame_q = List[Int]()
@@ -1662,6 +1677,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pending_n_inst = 0
 
         self.pipe_ui_overlay = 0
+        self.pipe_ui_glass_kawase = 0
+        self.pipe_ui_glass_kawase_direct = 0
         self.pipe_scrgb_pack = 0
         self.ui_draw_list = UiDrawList()
         self.ui_font = SdfFont()
@@ -1676,7 +1693,6 @@ struct FlintAaaVulkanRenderer(Movable):
         self.buf_as_instances = GpuBuffer()
         self.dynamic_blas_scratch_bytes = 0
         self.buf_as_scratch = GpuBuffer()
-        self.buf_vsm_indirect = GpuBuffer()
         self.buf_ldr_readback = GpuBuffer()
         self.pending_skin_updates = List[AaaSkinnedMeshEntry]()
         self.pending_skin_copies = List[Tuple[Int, List[UInt32]]]()
@@ -1718,7 +1734,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.sota_shadow.toroidal = True
         self.sota_shadow.gpu_pages = True
         self.sota_shadow_gpu = SotaShadowGpu()
-        self.sota_shadow_caster_hash = UInt64(0)
+        self.sota_shadow_sun_hash = UInt64(0)
+        self.sota_shadow_prev_casters = List[Tuple[Int, Vec3, Float32]]()
         self.sota_atmo = SotaAtmosphere()
         self.sota_atmo.enabled = True
         self.sota_atmo.drive_renderer_light = False
@@ -1728,6 +1745,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.sota_ml.mode = SOTA_ML_MODE_ANALYTIC
         self.layout_sota_ml = 0
         self.sota_geom = SotaGeometryGpu()
+        self.sota_e = SotaEGpuDriven()
         self.layout_kbuf_oit = 0
         self.frame_translucent_tris = List[TranslucentTriangleDesc]()
         self.water_volume = AaaWaterVolumeDesc(
@@ -1915,6 +1933,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.layout_2dgs_meta = 0
         self.layout_2dgs_bhist = 0
         self.layout_2dgs_boff = 0
+        self.layout_2dgs_ranges = 0
         self.layout_caustics_a = 0
         self.layout_caustics_b = 0
         self.layout_weather_a = 0
@@ -1923,6 +1942,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pipe_2dgs_radix_hist = 0
         self.pipe_2dgs_radix_scan = 0
         self.pipe_2dgs_radix_scatter = 0
+        self.pipe_2dgs_tile_ranges = 0
         self.pipe_2dgs_raster = 0
         self.pipe_caustics_splat = 0
         self.pipe_caustics_blur = 0
@@ -2185,10 +2205,10 @@ struct FlintAaaVulkanRenderer(Movable):
             0,
             cmd_slot=cmd_slot,
         )
-        var rec = self.vk.make_command_recorder(cmd_slot)
+        var rec = self.vk.pooled_recorder_for_frame(cmd_slot)
         var cmp_fam = self.vk.side_family if self.vk.has_side_queue() else self.vk.family
         return self.render_graph.emit_pass_barriers_to_recorder(
-            rec, pass_index, self.vk.family, cmp_fam, include_images=include_images
+            rec[], pass_index, self.vk.family, cmp_fam, include_images=include_images
         )
 
     def set_hdr_calibration(mut self, peak_luminance_nits: Float32, paper_white_nits: Float32):
@@ -2436,8 +2456,8 @@ struct FlintAaaVulkanRenderer(Movable):
     def _bind_render_graph_persistent_buffers(mut self, slot: Int):
         if slot < len(self.ring_indirect):
             self.render_graph.bind_resource_buffer(self.rg_res_indirect, self.ring_indirect[slot].vk_buffer, 0, self.ring_indirect[slot].size)
-        if slot < len(self.ring_vsm_table):
-            self.render_graph.bind_resource_buffer(self.rg_res_vsm_req, self.ring_vsm_table[slot].vk_buffer, 0, self.ring_vsm_table[slot].size)
+        if self.sota_shadow_gpu.buf.vk_buffer != 0:
+            self.render_graph.bind_resource_buffer(self.rg_res_vsm_req, self.sota_shadow_gpu.buf.vk_buffer, 0, self.sota_shadow_gpu.buf.size)
         if self.buf_oit_nodes.vk_buffer != 0:
             self.render_graph.bind_resource_buffer(self.rg_res_oit, self.buf_oit_nodes.vk_buffer, 0, self.buf_oit_nodes.size)
         if self.buf_post_scratch.vk_buffer != 0:
@@ -2590,10 +2610,10 @@ struct FlintAaaVulkanRenderer(Movable):
         for slot in range(len(self.desc_sets)):
             self.vk.write_descriptor(self.desc_sets[slot], binding, new_buf)
             if update_cull_sets:
-                if slot < len(self.desc_sets_cull_p1):
-                    self.vk.write_descriptor(self.desc_sets_cull_p1[slot], binding, new_buf)
-                if slot < len(self.desc_sets_cull_p2):
-                    self.vk.write_descriptor(self.desc_sets_cull_p2[slot], binding, new_buf)
+                if slot < len(self.desc_sets_alpha):
+                    self.vk.write_descriptor(self.desc_sets_alpha[slot], binding, new_buf)
+                if slot < len(self.desc_sets_outline):
+                    self.vk.write_descriptor(self.desc_sets_outline[slot], binding, new_buf)
         if binding == BIND_AAA_VERTICES:
             self.buf_vertices = new_buf^
         elif binding == BIND_AAA_INDICES:
@@ -2603,6 +2623,10 @@ struct FlintAaaVulkanRenderer(Movable):
             if self.sota_geom.active:
                 var ml_cap = max(1024, self.buf_meshlets.size // (AAA_MESHLET_WORDS * 4))
                 _ = self.sota_geom.rebind_meshlets(self.vk, self.buf_meshlets, ml_cap)
+            if self.sota_e.active:
+                for slot in range(len(self.sota_e.sets_alpha)):
+                    self.vk.write_descriptor(self.sota_e.sets_alpha[slot], SOTA_BIND_MESHLETS, self.buf_meshlets)
+                    self.vk.write_descriptor(self.sota_e.sets_outline[slot], SOTA_BIND_MESHLETS, self.buf_meshlets)
         elif binding == BIND_AAA_HISTORY:
             self.buf_history = new_buf^
         elif binding == BIND_AAA_MATERIALS:
@@ -2653,12 +2677,12 @@ struct FlintAaaVulkanRenderer(Movable):
         if len(all_sets) < FRAMES_IN_FLIGHT * 3:
             return False
         self.desc_sets = List[Int]()
-        self.desc_sets_cull_p1 = List[Int]()
-        self.desc_sets_cull_p2 = List[Int]()
+        self.desc_sets_alpha = List[Int]()
+        self.desc_sets_outline = List[Int]()
         for i in range(FRAMES_IN_FLIGHT):
             self.desc_sets.append(all_sets[i])
-            self.desc_sets_cull_p1.append(all_sets[FRAMES_IN_FLIGHT + i])
-            self.desc_sets_cull_p2.append(all_sets[FRAMES_IN_FLIGHT * 2 + i])
+            self.desc_sets_alpha.append(all_sets[FRAMES_IN_FLIGHT + i])
+            self.desc_sets_outline.append(all_sets[FRAMES_IN_FLIGHT * 2 + i])
         self.desc_set = self.desc_sets[0]
 
         self.pso_cache_path = resolve_pso_cache_path(self.pso_cache_path)
@@ -2666,7 +2690,6 @@ struct FlintAaaVulkanRenderer(Movable):
 
         # Compile core hardware Graphics & Compute SPIR-V 1.5 Pipelines eagerly;
         # optional feature pipelines & specialized shade classes compile lazily on first use.
-        self.pipe_meshlet_cull = self.vk.create_aaa_compute_pipeline(self.pipe_layout, meshlet_cull_shader())
         self.pipe_visbuffer_gfx = self.vk.create_graphics_pipeline(
             self.pipe_layout,
             visbuffer_vertex_shader(),
@@ -2703,8 +2726,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pipe_ui_overlay = self.vk.create_aaa_compute_pipeline(self.pipe_layout, aaa_ui_overlay_shader())
 
         if (
-            self.pipe_meshlet_cull == 0
-            or self.pipe_visbuffer_gfx == 0
+            self.pipe_visbuffer_gfx == 0
             or self.pipe_vsm_mark == 0
             or self.pipe_vsm_gfx == 0
             or self.pipe_tile_classify == 0
@@ -2796,7 +2818,6 @@ struct FlintAaaVulkanRenderer(Movable):
         self.buf_indices = self.vk.create_buffer_device_local(2 * 1024 * 1024, usage=BUFFER_USAGE | BUFFER_USAGE_INDEX | BUFFER_USAGE_AS_BUILD_INPUT_KHR, bda=True)
         self.buf_meshlets = self.vk.create_buffer_device_local(1 * 1024 * 1024)
         self.buf_materials = self.vk.create_buffer_device_local(256 * AAA_MATERIAL_WORDS * 4)
-        self.buf_vsm_indirect = self.vk.create_buffer_device_local(64 + self.max_draws * 16)
         self.image_history_valid = False
         if not self._build_buffer_layouts(max_pix, False):
             return False
@@ -2809,6 +2830,12 @@ struct FlintAaaVulkanRenderer(Movable):
         self.buf_globals = self.vk.create_buffer(4096, local=False)
         if self.buf_globals.cpu_address != 0:
             _ = external_call["memset", Int](self.buf_globals.cpu_address, Int32(0), self.buf_globals.size)
+
+        # Single-path GPU VSM page table + indirect slab buffer (`SotaShadowGpu`, replaces legacy `ring_vsm_table`)
+        if not self.sota_shadow_gpu.init(self.vk, self.pipe_layout):
+            self.sota_shadow.gpu_pages = False
+            self.sota_shadow.toroidal = False
+        _ = self.sota_shadow_gpu.ensure_buffer(self.vk, 64, 1, 1)
 
         # Ring-Buffered CPU-to-GPU Dynamic Buffers (DEVICE_LOCAL, staged through LinearStagingRing)
         var oit_stage_bytes = (
@@ -2823,18 +2850,16 @@ struct FlintAaaVulkanRenderer(Movable):
             var b_glob = self.vk.create_buffer_device_local(AAA_GLOBALS_TOTAL_WORDS * 4, concurrent=vsm_conc)
             var b_inst = self.vk.create_buffer_device_local(self.max_instances * AAA_INSTANCE_WORDS * 4)
             var b_ind = self.vk.create_buffer_device_local(64 + self.max_draws * 20)
-            var b_am_ind = self.vk.create_buffer_device_local(64 + 16384 * 20)
-            var b_out_ind = self.vk.create_buffer_device_local(64 + 16384 * 20)
+            var b_am_ind = self.vk.create_buffer_device_local(64 + SOTA_E_ROUTE_MAX_DRAWS * 20)
+            var b_out_ind = self.vk.create_buffer_device_local(64 + SOTA_E_ROUTE_MAX_DRAWS * 20)
             var b_clust = self.vk.create_buffer_device_local(AAA_CLUSTER_BUFFER_WORDS * 4)
             var b_sc = self.vk.create_buffer_device_local((AAA_SURFCACHE_MAX_INSTANCES + self.max_surfcache_tris) * 16)
-            var b_vsm = self.vk.create_buffer(VSM_TABLE_WORDS * 4, local=False, cpu_reads=True, concurrent=vsm_conc)
-            if b_vsm.cpu_address != 0:
-                _ = external_call["memset", Int](b_vsm.cpu_address, Int32(0), b_vsm.size)
             var b_oit_st = self.vk.create_buffer(oit_stage_bytes, local=False)
             if b_oit_st.cpu_address != 0:
                 _ = external_call["memset", Int](b_oit_st.cpu_address, Int32(0), b_oit_st.size)
-            var b_wl = self.vk.create_buffer_device_local(self.meshlet_worklist_cap * 8)
             var b_dp = self.vk.create_buffer_device_local(self.draw_pairs_cap * 8)
+            var b_dp_a = self.vk.create_buffer_device_local(SOTA_E_ROUTE_MAX_DRAWS * 8)
+            var b_dp_o = self.vk.create_buffer_device_local(SOTA_E_ROUTE_MAX_DRAWS * 8)
             self.ring_globals.append(b_glob^)
             self.ring_instances.append(b_inst^)
             self.ring_indirect.append(b_ind^)
@@ -2842,10 +2867,10 @@ struct FlintAaaVulkanRenderer(Movable):
             self.ring_outline_indirect.append(b_out_ind^)
             self.ring_clusters.append(b_clust^)
             self.ring_surfcache.append(b_sc^)
-            self.ring_vsm_table.append(b_vsm^)
             self.ring_oit_staging.append(b_oit_st^)
-            self.ring_meshlet_worklist.append(b_wl^)
             self.ring_draw_pairs.append(b_dp^)
+            self.ring_draw_pairs_alpha.append(b_dp_a^)
+            self.ring_draw_pairs_outline.append(b_dp_o^)
             if self.vk.has_ray_query:
                 var b_as = self.vk.create_buffer_device_local(self.max_instances * 64, usage=BUFFER_USAGE | bda_flags, bda=True)
                 var tlas = VulkanAccelStruct()
@@ -2864,14 +2889,13 @@ struct FlintAaaVulkanRenderer(Movable):
         self.buf_outline_indirect = GpuBuffer(0, self.ring_outline_indirect[0].size, 0, 0)
         self.buf_clusters = GpuBuffer(0, self.ring_clusters[0].size, 0, 0)
         self.buf_surfcache = GpuBuffer(0, self.ring_surfcache[0].size, 0, 0)
-        self.buf_vsm_table = GpuBuffer(0, self.ring_vsm_table[0].size, 0, 0)
         if self.vk.has_ray_query and len(self.ring_tlas) > 0:
             self.frame_tlas.handle = self.ring_tlas[0].handle
 
         if self.buf_ldr_readback.cpu_address != 0:
             _ = external_call["memset", Int](self.buf_ldr_readback.cpu_address, Int32(0), self.buf_ldr_readback.size)
 
-        # Bind Storage Buffers and Samplers across all descriptor sets
+        # Bind Storage Buffers and Samplers across all descriptor sets (`desc_sets`, `desc_sets_alpha`, `desc_sets_outline`)
         for slot in range(FRAMES_IN_FLIGHT):
             var ds = self.desc_sets[slot]
             self.vk.write_descriptor(ds, BIND_AAA_VERTICES, self.buf_vertices)
@@ -2883,7 +2907,8 @@ struct FlintAaaVulkanRenderer(Movable):
             self.vk.write_descriptor(ds, BIND_AAA_GLOBALS, self.ring_globals[slot])
             self.vk.write_descriptor(ds, BIND_AAA_HDR_OUT, self.buf_hdr_out)
             self.vk.write_descriptor(ds, BIND_AAA_HISTORY, self.buf_history)
-            self.vk.write_descriptor(ds, BIND_AAA_VSM_TABLE, self.ring_vsm_table[slot])
+            if self.sota_shadow_gpu.buf.size > 0:
+                self.vk.write_descriptor(ds, BIND_AAA_VSM_TABLE, self.sota_shadow_gpu.buf)
             self.vk.write_descriptor(ds, BIND_AAA_SURFCACHE, self.ring_surfcache[slot])
             self.vk.write_descriptor(ds, BIND_AAA_OIT_NODES, self.buf_oit_nodes)
             self.vk.write_descriptor(ds, BIND_AAA_CLUSTERS, self.ring_clusters[slot])
@@ -2898,31 +2923,27 @@ struct FlintAaaVulkanRenderer(Movable):
             self.vk.write_aaa_texture(ds, BIND_AAA_BRDF_LUT, 0, self.samp_linear_clamp, self.brdf_lut_img.view)
             self.vk.write_aaa_texture(ds, BIND_AAA_LTC_LUT, 0, self.samp_linear_clamp, self.ltc_lut_img.view)
 
-            var ds_p1 = self.desc_sets_cull_p1[slot]
-            self.vk.write_descriptor(ds_p1, BIND_AAA_VERTICES, self.buf_vertices)
-            self.vk.write_descriptor(ds_p1, BIND_AAA_INDICES, self.buf_indices)
-            self.vk.write_descriptor(ds_p1, BIND_AAA_MESHLETS, self.buf_meshlets)
-            self.vk.write_descriptor(ds_p1, BIND_AAA_INSTANCES, self.ring_instances[slot])
-            self.vk.write_descriptor(ds_p1, BIND_AAA_MATERIALS, self.buf_materials)
-            self.vk.write_descriptor(ds_p1, BIND_AAA_INDIRECT, self.ring_indirect[slot])
-            self.vk.write_descriptor(ds_p1, BIND_AAA_GLOBALS, self.ring_globals[slot])
-            self.vk.write_descriptor(ds_p1, BIND_AAA_WORKLIST, self.ring_meshlet_worklist[slot])
-            self.vk.write_descriptor(ds_p1, BIND_AAA_CANDIDATES, self.buf_occluded_candidates)
-            self.vk.write_descriptor(ds_p1, BIND_AAA_DRAW_PAIRS, self.ring_draw_pairs[slot])
-            self.vk.write_aaa_texture(ds_p1, BIND_AAA_DEPTH_TEX, 0, self.samp_nearest, self.hiz_img.view)
+            var ds_a = self.desc_sets_alpha[slot]
+            self.vk.write_descriptor(ds_a, BIND_AAA_VERTICES, self.buf_vertices)
+            self.vk.write_descriptor(ds_a, BIND_AAA_INDICES, self.buf_indices)
+            self.vk.write_descriptor(ds_a, BIND_AAA_MESHLETS, self.buf_meshlets)
+            self.vk.write_descriptor(ds_a, BIND_AAA_INSTANCES, self.ring_instances[slot])
+            self.vk.write_descriptor(ds_a, BIND_AAA_MATERIALS, self.buf_materials)
+            self.vk.write_descriptor(ds_a, BIND_AAA_INDIRECT, self.ring_alphamask_indirect[slot])
+            self.vk.write_descriptor(ds_a, BIND_AAA_GLOBALS, self.ring_globals[slot])
+            self.vk.write_descriptor(ds_a, BIND_AAA_SKINNING, self.buf_skinning)
+            self.vk.write_descriptor(ds_a, BIND_AAA_DRAW_PAIRS, self.ring_draw_pairs_alpha[slot])
 
-            var ds_p2 = self.desc_sets_cull_p2[slot]
-            self.vk.write_descriptor(ds_p2, BIND_AAA_VERTICES, self.buf_vertices)
-            self.vk.write_descriptor(ds_p2, BIND_AAA_INDICES, self.buf_indices)
-            self.vk.write_descriptor(ds_p2, BIND_AAA_MESHLETS, self.buf_meshlets)
-            self.vk.write_descriptor(ds_p2, BIND_AAA_INSTANCES, self.ring_instances[slot])
-            self.vk.write_descriptor(ds_p2, BIND_AAA_MATERIALS, self.buf_materials)
-            self.vk.write_descriptor(ds_p2, BIND_AAA_INDIRECT, self.buf_indirect_phase2)
-            self.vk.write_descriptor(ds_p2, BIND_AAA_GLOBALS, self.ring_globals[slot])
-            self.vk.write_descriptor(ds_p2, BIND_AAA_WORKLIST, self.ring_meshlet_worklist[slot])
-            self.vk.write_descriptor(ds_p2, BIND_AAA_CANDIDATES, self.buf_occluded_candidates)
-            self.vk.write_descriptor(ds_p2, BIND_AAA_DRAW_PAIRS, self.ring_draw_pairs[slot])
-            self.vk.write_aaa_texture(ds_p2, BIND_AAA_DEPTH_TEX, 0, self.samp_nearest, self.hiz_img.view)
+            var ds_o = self.desc_sets_outline[slot]
+            self.vk.write_descriptor(ds_o, BIND_AAA_VERTICES, self.buf_vertices)
+            self.vk.write_descriptor(ds_o, BIND_AAA_INDICES, self.buf_indices)
+            self.vk.write_descriptor(ds_o, BIND_AAA_MESHLETS, self.buf_meshlets)
+            self.vk.write_descriptor(ds_o, BIND_AAA_INSTANCES, self.ring_instances[slot])
+            self.vk.write_descriptor(ds_o, BIND_AAA_MATERIALS, self.buf_materials)
+            self.vk.write_descriptor(ds_o, BIND_AAA_INDIRECT, self.ring_outline_indirect[slot])
+            self.vk.write_descriptor(ds_o, BIND_AAA_GLOBALS, self.ring_globals[slot])
+            self.vk.write_descriptor(ds_o, BIND_AAA_SKINNING, self.buf_skinning)
+            self.vk.write_descriptor(ds_o, BIND_AAA_DRAW_PAIRS, self.ring_draw_pairs_outline[slot])
         self.vk.write_aaa_texture(self.desc_set, BIND_AAA_ENV_CUBE, 0, self.samp_linear_clamp, self.env_cube_img.view)
         self.vk.write_aaa_texture(self.desc_set, BIND_AAA_BRDF_LUT, 0, self.samp_linear_clamp, self.brdf_lut_img.view)
         self.vk.write_aaa_texture(self.desc_set, BIND_AAA_LTC_LUT, 0, self.samp_linear_clamp, self.ltc_lut_img.view)
@@ -3052,12 +3073,10 @@ struct FlintAaaVulkanRenderer(Movable):
             for s_idx in range(len(self.bindless_images), prefill_end):
                 for ds_i in range(len(self.desc_sets)):
                     self.vk.write_aaa_texture(self.desc_sets[ds_i], BIND_AAA_BINDLESS_TEX, s_idx, self.samp_aniso16, fallback_view)
+                    if ds_i < len(self.desc_sets_alpha):
+                        self.vk.write_aaa_texture(self.desc_sets_alpha[ds_i], BIND_AAA_BINDLESS_TEX, s_idx, self.samp_aniso16, fallback_view)
 
-        # Flint v7 live SOTA GPU subsystems: GPU VSM page allocator, GPU SotaAtmosphere, SotaGeometryGpu
-        if self.sota_shadow.gpu_pages:
-            if not self.sota_shadow_gpu.init(self.vk, self.pipe_layout):
-                self.sota_shadow.gpu_pages = False
-                self.sota_shadow.toroidal = False
+        # Flint v9 single-path SOTA GPU subsystems: GPU SotaAtmosphere, SotaGeometryGpu, SotaEGpuDriven
         _ = self.sota_atmo.create_pipelines(self.vk, self.pipe_layout)
         var init_ml_cap = max(1024, self.buf_meshlets.size // (AAA_MESHLET_WORDS * 4))
         _ = self.sota_geom.init(
@@ -3076,6 +3095,22 @@ struct FlintAaaVulkanRenderer(Movable):
             self.depth_img.view,
             self.samp_nearest,
         )
+        if self.sota_e.init(
+            self.vk,
+            self.sota_geom,
+            FRAMES_IN_FLIGHT,
+            self.buf_meshlets,
+            self.ring_instances,
+            self.ring_alphamask_indirect,
+            self.ring_outline_indirect,
+            self.ring_globals,
+            self.buf_occluded_candidates,
+            self.depth_img.view,
+            self.samp_nearest,
+        ):
+            for f in range(FRAMES_IN_FLIGHT):
+                self.vk.write_descriptor(self.sota_e.sets_alpha[f], SOTA_BIND_DRAW_PAIRS, self.ring_draw_pairs_alpha[f])
+                self.vk.write_descriptor(self.sota_e.sets_outline[f], SOTA_BIND_DRAW_PAIRS, self.ring_draw_pairs_outline[f])
 
         self._bind_render_graph_persistent_buffers(0)
         return True
@@ -3178,11 +3213,6 @@ struct FlintAaaVulkanRenderer(Movable):
             self.vk.write_descriptor(ds, BIND_AAA_POST_SCRATCH, self.buf_post_scratch)
             self.vk.write_aaa_texture(ds, BIND_AAA_VIS_TEX, 0, self.samp_nearest, self.vis_img.view)
             self.vk.write_aaa_texture(ds, BIND_AAA_DEPTH_TEX, 0, self.samp_linear_clamp, self.depth_img.view)
-            self.vk.write_descriptor(self.desc_sets_cull_p1[slot], BIND_AAA_CANDIDATES, self.buf_occluded_candidates)
-            self.vk.write_descriptor(self.desc_sets_cull_p2[slot], BIND_AAA_INDIRECT, self.buf_indirect_phase2)
-            self.vk.write_descriptor(self.desc_sets_cull_p2[slot], BIND_AAA_CANDIDATES, self.buf_occluded_candidates)
-            self.vk.write_aaa_texture(self.desc_sets_cull_p1[slot], BIND_AAA_DEPTH_TEX, 0, self.samp_nearest, self.hiz_img.view)
-            self.vk.write_aaa_texture(self.desc_sets_cull_p2[slot], BIND_AAA_DEPTH_TEX, 0, self.samp_nearest, self.hiz_img.view)
             if slot < len(self.nrc_desc_sets):
                 self._sync_nrc_desc_set(slot)
         bind_hiz_mip_views_to_sets(self.vk, self.desc_sets, self.hiz_mip_views, self.hiz_mip_binding_base)
@@ -3232,27 +3262,13 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.depth_img.view,
                 self.samp_nearest,
             )
+            if self.sota_e.active:
+                for slot in range(len(self.sota_e.sets_alpha)):
+                    self.vk.write_aaa_texture(self.sota_e.sets_alpha[slot], SOTA_BIND_DEPTH, 0, self.samp_nearest, self.depth_img.view)
+                    self.vk.write_aaa_texture(self.sota_e.sets_outline[slot], SOTA_BIND_DEPTH, 0, self.samp_nearest, self.depth_img.view)
         self.swapchain_out_of_date = False
         self._bind_render_graph_persistent_buffers(0)
         return True
-
-    def _record_hiz_downsample(mut self, cur_slot: Int):
-        """Builds the multi-mip conservative Reverse-Z min-reduction Hi-Z pyramid directly into
-        per-mip `R32_SFLOAT` storage-image views (zero buffer-to-image copies)."""
-        _ = self._ensure_hiz_pipeline()
-        if record_hiz_downsample_pass(
-            self.vk,
-            cur_slot,
-            self.pipe_hiz_downsample,
-            self.pipe_layout,
-            self.desc_set,
-            self.hiz_img,
-            self.hiz_mip_levels,
-            self.render_w,
-            self.render_h,
-            self.push_scratch,
-        ):
-            self.hiz_valid = True
 
     # ========================================================================
     # Asset Registration: Bindless BC7 / BC5 / BC6H Textures, Meshes & BLAS
@@ -3346,6 +3362,8 @@ struct FlintAaaVulkanRenderer(Movable):
                 var w = self.pending_bindless_desc_writes[slot][wi]
                 if w[1] != 0 and w[2] != 0:
                     self.vk.write_aaa_texture(self.desc_sets[slot], BIND_AAA_BINDLESS_TEX, w[0], w[1], w[2])
+                    if slot < len(self.desc_sets_alpha):
+                        self.vk.write_aaa_texture(self.desc_sets_alpha[slot], BIND_AAA_BINDLESS_TEX, w[0], w[1], w[2])
             self.pending_bindless_desc_writes[slot].clear()
         if slot < len(self.deferred_destroy_images):
             for di in range(len(self.deferred_destroy_images[slot])):
@@ -3377,6 +3395,8 @@ struct FlintAaaVulkanRenderer(Movable):
                                 self.pending_bindless_desc_writes[ds_i][wi] = last
                         wi -= 1
                 self.vk.write_aaa_texture(self.desc_sets[ds_i], BIND_AAA_BINDLESS_TEX, bindless_slot, sampler, view)
+                if ds_i < len(self.desc_sets_alpha):
+                    self.vk.write_aaa_texture(self.desc_sets_alpha[ds_i], BIND_AAA_BINDLESS_TEX, bindless_slot, sampler, view)
 
     def allocate_bindless_texture_slot(
         mut self,
@@ -3704,7 +3724,26 @@ struct FlintAaaVulkanRenderer(Movable):
             self.vk.destroy_image(img)
             return -1
 
-        return self._acquire_bindless_slot(img^, self.samp_aniso16, max_slot=max_slot)
+        var out_slot = self._acquire_bindless_slot(img^, self.samp_aniso16, max_slot=max_slot)
+        if out_slot >= 0:
+            for ri in range(len(self.recovery_textures) - 1, -1, -1):
+                if self.recovery_textures[ri].slot == out_slot:
+                    _ = self.recovery_textures.pop(ri)
+            self.recovery_textures.append(
+                _RecoveryTextureRecord(
+                    out_slot,
+                    chain.width,
+                    chain.height,
+                    chain.data.copy(),
+                    srgb,
+                    False,
+                    fmt,
+                    chain.offsets.copy(),
+                    chain.widths.copy(),
+                    chain.heights.copy(),
+                )
+            )
+        return out_slot
 
     def upload_gpu_mip_chain(
         mut self,
@@ -3782,7 +3821,32 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.gpu_robust.uploads.submit(self.vk, cmd, retire^) == 0:
             self.vk.destroy_image(img)
             return -1
-        return self._acquire_bindless_slot(img^, self.samp_aniso16, max_slot=max_slot)
+        var out_slot = self._acquire_bindless_slot(img^, self.samp_aniso16, max_slot=max_slot)
+        if out_slot >= 0:
+            for ri in range(len(self.recovery_textures) - 1, -1, -1):
+                if self.recovery_textures[ri].slot == out_slot:
+                    _ = self.recovery_textures.pop(ri)
+            var packed_mips = List[UInt8](length=total_bytes, fill=0)
+            for m in range(mips):
+                var sz = len(tex.gpu_mips[m])
+                _ = external_call["memcpy", Int](
+                    Int(packed_mips.unsafe_ptr()) + offsets[m], Int(tex.gpu_mips[m].unsafe_ptr()), sz
+                )
+            self.recovery_textures.append(
+                _RecoveryTextureRecord(
+                    out_slot,
+                    tex.width,
+                    tex.height,
+                    packed_mips^,
+                    srgb,
+                    False,
+                    fmt,
+                    offsets^,
+                    widths^,
+                    heights^,
+                )
+            )
+        return out_slot
 
     def upload_bc5_normal_texture(
         mut self,
@@ -4031,7 +4095,18 @@ struct FlintAaaVulkanRenderer(Movable):
             for bi in range(need_u8):
                 saved_px.append(rgba8[bi])
             self.recovery_textures.append(
-                _RecoveryTextureRecord(out_slot, width, height, saved_px^, srgb, color_attachment)
+                _RecoveryTextureRecord(
+                    out_slot,
+                    width,
+                    height,
+                    saved_px^,
+                    srgb,
+                    color_attachment,
+                    UInt32(0),
+                    List[Int](),
+                    List[Int](),
+                    List[Int](),
+                )
             )
         return out_slot
 
@@ -5537,10 +5612,28 @@ struct FlintAaaVulkanRenderer(Movable):
             var i_addr = self.vk.buffer_device_address(self.buf_indices) + UInt64(me.first_index * 4)
             var max_v = max(0, me.first_vertex + me.vertex_count - 1)
             var refit_req = max(65536, me.triangle_count * 128)
-            var refit_off = self.bvh_mgr.allocate_refit_scratch_slice(refit_req)
-            if refit_off + refit_req > self.buf_as_scratch.size:
-                self.bvh_mgr.reset_refit_scratch_cursor()
-                refit_off = 0
+            if refit_req > self.buf_as_scratch.size:
+                var grow_sz = max(refit_req * 2, self.buf_as_scratch.size * 2)
+                var bigger_sc = self.vk.create_buffer_device_local(
+                    grow_sz, usage=BUFFER_USAGE | BUFFER_USAGE_DEVICE_ADDRESS, bda=True
+                )
+                if bigger_sc.vk_buffer != 0:
+                    if self.buf_as_scratch.vk_buffer != 0:
+                        self.vk.wait_idle()
+                        self.vk.destroy_buffer(self.buf_as_scratch)
+                    self.buf_as_scratch = bigger_sc^
+                    self.bvh_mgr.reset_refit_scratch_cursor()
+            var slice_res = self.bvh_mgr.allocate_refit_scratch_slice_checked(refit_req, self.buf_as_scratch.size)
+            var refit_off = slice_res[0]
+            if slice_res[1]:
+                # Scratch cursor wrapped to 0: synchronize prior concurrent BLAS refits before reusing offset 0!
+                self.vk.memory_barrier2(
+                    frame,
+                    PIPELINE_AS_BUILD_KHR,
+                    Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR),
+                    PIPELINE_AS_BUILD_KHR,
+                    Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR),
+                )
             self.vk.refit_blas_triangles(
                 frame,
                 self.mesh_blas[me.mesh_id],
@@ -6365,12 +6458,20 @@ struct FlintAaaVulkanRenderer(Movable):
             )
         return self.pipe_terrain_clipmap_eval
 
-    def _ensure_hiz_pipeline(mut self) -> Int:
-        if self.pipe_hiz_downsample == 0:
-            self.pipe_hiz_downsample = self.vk.create_aaa_compute_pipeline(
-                self.pipe_layout, hiz_depth_downsample_shader(self.hiz_mip_binding_base)
+    def _ensure_ui_glass_kawase_pipelines(mut self):
+        if self.pipe_ui_glass_kawase == 0:
+            self.pipe_ui_glass_kawase = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, aaa_ui_glass_kawase_shader(False)
             )
-        return self.pipe_hiz_downsample
+        if (
+            self.pipe_ui_glass_kawase_direct == 0
+            and self.vk.swapchain_has_storage
+            and self.vk.has_storage_write_without_format
+            and self.swapchain_img_binding > 0
+        ):
+            self.pipe_ui_glass_kawase_direct = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, aaa_ui_glass_kawase_direct_shader(self.swapchain_img_binding)
+            )
 
     def _ensure_visbuffer_alphamask_pipeline(mut self) -> Int:
         if self.pipe_visbuffer_alphamask_gfx == 0:
@@ -6762,15 +6863,17 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.layout_fft_c0_surf = hi.reserve("fft_c0_surface", fn2 * 4)
                 self.layout_fft_c1_surf = hi.reserve("fft_c1_surface", fn2 * 4)
                 var s_cap = max(64, max(self.surfel_2dgs_max_count, self.surfel_2dgs_count))
-                var s_blk = surfel_2dgs_num_radix_blocks(s_cap)
+                var s_keys = s_cap * SURFEL_TILE_MAX_KEYS_MULT
+                var s_blk = surfel_2dgs_num_radix_blocks(s_keys)
                 self.layout_2dgs_surfels = hi.reserve("2dgs_surfels", s_cap * SURFEL_GPU_WORDS)
-                self.layout_2dgs_keys_a = hi.reserve("2dgs_keys_a", s_cap)
-                self.layout_2dgs_vals_a = hi.reserve("2dgs_vals_a", s_cap)
-                self.layout_2dgs_keys_b = hi.reserve("2dgs_keys_b", s_cap)
-                self.layout_2dgs_vals_b = hi.reserve("2dgs_vals_b", s_cap)
+                self.layout_2dgs_keys_a = hi.reserve("2dgs_keys_a", s_keys)
+                self.layout_2dgs_vals_a = hi.reserve("2dgs_vals_a", s_keys)
+                self.layout_2dgs_keys_b = hi.reserve("2dgs_keys_b", s_keys)
+                self.layout_2dgs_vals_b = hi.reserve("2dgs_vals_b", s_keys)
                 self.layout_2dgs_meta = hi.reserve("2dgs_meta", SURFEL_META_WORDS)
                 self.layout_2dgs_bhist = hi.reserve("2dgs_bhist", s_blk * SURFEL_RADIX_BUCKETS)
                 self.layout_2dgs_boff = hi.reserve("2dgs_boff", s_blk * SURFEL_RADIX_BUCKETS)
+                self.layout_2dgs_ranges = hi.reserve("2dgs_ranges", SURFEL_TILE_MAX_TILES * 2)
                 var c_dim = max(16, self.caustics_cfg.map_dim)
                 self.layout_caustics_a = hi.reserve("caustics_map_a", c_dim * c_dim * 4)
                 self.layout_caustics_b = hi.reserve("caustics_map_b", c_dim * c_dim * 4)
@@ -6800,6 +6903,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.layout_2dgs_meta = 0
                 self.layout_2dgs_bhist = 0
                 self.layout_2dgs_boff = 0
+                self.layout_2dgs_ranges = 0
                 self.layout_caustics_a = 0
                 self.layout_caustics_b = 0
                 self.layout_weather_a = 0
@@ -7174,6 +7278,10 @@ struct FlintAaaVulkanRenderer(Movable):
             self.pipe_2dgs_radix_scatter = self.vk.create_aaa_compute_pipeline(
                 self.pipe_layout, surfel_2dgs_radix_scatter_shader()
             )
+        if self.pipe_2dgs_tile_ranges == 0:
+            self.pipe_2dgs_tile_ranges = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, surfel_2dgs_tile_ranges_shader()
+            )
         if self.pipe_2dgs_raster == 0:
             self.pipe_2dgs_raster = self.vk.create_aaa_compute_pipeline(
                 self.pipe_layout, surfel_2dgs_raster_shader()
@@ -7183,6 +7291,7 @@ struct FlintAaaVulkanRenderer(Movable):
             and self.pipe_2dgs_radix_hist != 0
             and self.pipe_2dgs_radix_scan != 0
             and self.pipe_2dgs_radix_scatter != 0
+            and self.pipe_2dgs_tile_ranges != 0
             and self.pipe_2dgs_raster != 0
         )
 
@@ -7248,21 +7357,37 @@ struct FlintAaaVulkanRenderer(Movable):
             cmd_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
         )
 
-        # 2. Project & frustum-cull surfels -> `(depth_key, surfel_idx)`
+        # 2. Project, frustum-cull & expand surfels -> 16x16 screen-tile `(tile_id << 16 | depth16)` keys
         var n_blk = surfel_2dgs_num_radix_blocks(n_sf)
+        var s_cap = max(64, max(self.surfel_2dgs_max_count, self.surfel_2dgs_count))
+        var max_keys = s_cap * SURFEL_TILE_MAX_KEYS_MULT
+        var n_kblk = surfel_2dgs_num_radix_blocks(max_keys)
+        var tiles_x = (self.render_w + 15) // 16
+        var tiles_y = (self.render_h + 15) // 16
+        var num_tiles = min(SURFEL_TILE_MAX_TILES, max(1, tiles_x * tiles_y))
+        var use_tiled_2dgs = self.layout_2dgs_ranges > 0 and self.pipe_2dgs_tile_ranges != 0 and tiles_x * tiles_y <= SURFEL_TILE_MAX_TILES
+
         zero_push_scratch(self.push_scratch)
         self.push_scratch[0] = UInt32(n_sf)
         self.push_scratch[1] = UInt32(self.layout_2dgs_surfels)
         self.push_scratch[2] = UInt32(self.layout_2dgs_keys_a)
         self.push_scratch[3] = UInt32(self.layout_2dgs_vals_a)
         self.push_scratch[4] = UInt32(self.layout_2dgs_meta)
+        if use_tiled_2dgs:
+            self.push_scratch[5] = UInt32(self.render_w)
+            self.push_scratch[6] = UInt32(self.render_h)
+            self.push_scratch[7] = UInt32(tiles_x)
+            self.push_scratch[8] = UInt32(max_keys)
         self.vk.dispatch_aaa(cmd_slot, self.pipe_2dgs_project, self.pipe_layout, self.desc_set, self.push_scratch, n_blk, 1)
         self.vk.memory_barrier2(
             cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
         )
 
-        # 3. 4-pass stable GPU subgroup 4-bit radix sort (16-bit depth keys; output lands back in A!)
-        for pass_i in range(4):
+        # 3. Stable GPU subgroup 4-bit radix sort (8-pass 32-bit `(tile_id<<16|depth16)` or 4-pass 16-bit; lands in A!)
+        var num_radix_passes = 8 if use_tiled_2dgs else 4
+        var sort_blocks = n_kblk if use_tiled_2dgs else n_blk
+        var sort_max_keys = max_keys if use_tiled_2dgs else n_sf
+        for pass_i in range(num_radix_passes):
             var shift = UInt32(pass_i * 4)
             var k_in = UInt32(self.layout_2dgs_keys_a if (pass_i % 2 == 0) else self.layout_2dgs_keys_b)
             var v_in = UInt32(self.layout_2dgs_vals_a if (pass_i % 2 == 0) else self.layout_2dgs_vals_b)
@@ -7274,7 +7399,8 @@ struct FlintAaaVulkanRenderer(Movable):
             self.push_scratch[1] = UInt32(self.layout_2dgs_meta)
             self.push_scratch[2] = UInt32(self.layout_2dgs_bhist)
             self.push_scratch[3] = shift
-            self.vk.dispatch_aaa(cmd_slot, self.pipe_2dgs_radix_hist, self.pipe_layout, self.desc_set, self.push_scratch, n_blk, 1)
+            self.push_scratch[4] = UInt32(sort_max_keys)
+            self.vk.dispatch_aaa(cmd_slot, self.pipe_2dgs_radix_hist, self.pipe_layout, self.desc_set, self.push_scratch, sort_blocks, 1)
             self.vk.memory_barrier2(
                 cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
             )
@@ -7283,7 +7409,7 @@ struct FlintAaaVulkanRenderer(Movable):
             self.push_scratch[0] = UInt32(self.layout_2dgs_meta)
             self.push_scratch[1] = UInt32(self.layout_2dgs_bhist)
             self.push_scratch[2] = UInt32(self.layout_2dgs_boff)
-            self.push_scratch[3] = UInt32(n_blk)
+            self.push_scratch[3] = UInt32(sort_blocks)
             self.vk.dispatch_aaa(cmd_slot, self.pipe_2dgs_radix_scan, self.pipe_layout, self.desc_set, self.push_scratch, 1, 1)
             self.vk.memory_barrier2(
                 cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
@@ -7297,7 +7423,33 @@ struct FlintAaaVulkanRenderer(Movable):
             self.push_scratch[4] = UInt32(self.layout_2dgs_meta)
             self.push_scratch[5] = UInt32(self.layout_2dgs_boff)
             self.push_scratch[6] = shift
-            self.vk.dispatch_aaa(cmd_slot, self.pipe_2dgs_radix_scatter, self.pipe_layout, self.desc_set, self.push_scratch, n_blk, 1)
+            self.push_scratch[7] = UInt32(sort_max_keys)
+            self.vk.dispatch_aaa(cmd_slot, self.pipe_2dgs_radix_scatter, self.pipe_layout, self.desc_set, self.push_scratch, sort_blocks, 1)
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+            )
+
+        # 3b. Extract per-16x16-tile `[start, end)` ranges via `gpu_tile_sort` convention
+        if use_tiled_2dgs:
+            self.vk.fill_buffer(cmd_slot, self.buf_history, self.layout_2dgs_ranges * 4, num_tiles * 8, 0)
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+            )
+            zero_push_scratch(self.push_scratch)
+            self.push_scratch[0] = UInt32(self.layout_2dgs_keys_a)
+            self.push_scratch[1] = UInt32(self.layout_2dgs_meta)
+            self.push_scratch[2] = UInt32(num_tiles)
+            self.push_scratch[3] = UInt32(self.layout_2dgs_ranges)
+            self.push_scratch[4] = UInt32(max_keys)
+            self.vk.dispatch_aaa(
+                cmd_slot,
+                self.pipe_2dgs_tile_ranges,
+                self.pipe_layout,
+                self.desc_set,
+                self.push_scratch,
+                max(1, (max_keys + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE),
+                1,
+            )
             self.vk.memory_barrier2(
                 cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
             )
@@ -7309,6 +7461,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.push_scratch[2] = UInt32(self.layout_2dgs_surfels)
         self.push_scratch[3] = UInt32(self.layout_2dgs_vals_a)
         self.push_scratch[4] = UInt32(self.layout_2dgs_meta)
+        if use_tiled_2dgs:
+            self.push_scratch[5] = UInt32(tiles_x)
+            self.push_scratch[6] = UInt32(self.layout_2dgs_ranges)
         self.vk.dispatch_aaa(
             cmd_slot, self.pipe_2dgs_raster, self.pipe_layout, self.desc_set, self.push_scratch,
             (self.render_w + 7) // 8, (self.render_h + 7) // 8,
@@ -7515,12 +7670,15 @@ struct FlintAaaVulkanRenderer(Movable):
             var n_kblk = max(1, (keys_cap + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
             var s_blk = max(256, (grown + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
             var h_blk = max(256, (n_kblk * 16 + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
+            # Recursive Blelloch block-sum scratch (supports arbitrary >65K splat/key counts!)
+            var s_scratch = s_blk + (s_blk + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE + 32
+            var h_scratch = h_blk + (h_blk + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE + 32
             var tile_meta_words = (
                 GS3D_META_WORDS
                 + grown * 2
-                + s_blk
+                + s_scratch
                 + n_kblk * 16 * 2
-                + h_blk
+                + h_scratch
                 + 65536 * 2
             )
             var legacy_meta_words = GS3D_META_WORDS + n_blk * GS3D_RADIX_BUCKETS * 2
@@ -7560,6 +7718,33 @@ struct FlintAaaVulkanRenderer(Movable):
 
         self._sync_3dgs_descriptors()
         return True
+
+    def _record_3dgs_blelloch_scan(
+        mut self, cmd_slot: Int, ds: Int, n_elems: Int, src_off: Int, dst_off: Int, scratch_off: Int
+    ):
+        """Recursive multi-level Blelloch exclusive prefix scan in `buf_3dgs_meta` (lifts 65K cap!)."""
+        if n_elems <= 0:
+            return
+        var n_blk = max(1, (n_elems + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
+        zero_push_scratch(self.push_scratch)
+        self.push_scratch[0] = UInt32(n_elems)
+        self.push_scratch[1] = UInt32(src_off)
+        self.push_scratch[2] = UInt32(dst_off)
+        self.push_scratch[3] = UInt32(scratch_off)
+        self.vk.dispatch_aaa(cmd_slot, self.pipe_3dgs_tile_scan, self.gs3d_pipe_layout, ds, self.push_scratch, n_blk, 1)
+        self.vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+        if n_blk > 1:
+            self._record_3dgs_blelloch_scan(cmd_slot, ds, n_blk, scratch_off, scratch_off, scratch_off + n_blk)
+            zero_push_scratch(self.push_scratch)
+            self.push_scratch[0] = UInt32(n_elems)
+            self.push_scratch[1] = UInt32(dst_off)
+            self.push_scratch[2] = UInt32(scratch_off)
+            self.vk.dispatch_aaa(cmd_slot, self.pipe_3dgs_tile_add, self.gs3d_pipe_layout, ds, self.push_scratch, n_blk, 1)
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+            )
 
     def _record_3dgs_pass(mut self, cmd_slot: Int, cur_slot: Int):
         """Run GPU per-cloud projection, 32-bit 8-pass subgroup radix sort & 16x16 tile raster."""
@@ -7630,7 +7815,6 @@ struct FlintAaaVulkanRenderer(Movable):
         var max_keys = min(self.gs3d_keys_cap, n_sp * 4)
         var n_sblk = max(1, (n_sp + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
         var n_kblk = max(1, (max_keys + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
-        var n_hblk = max(1, (n_kblk * 16 + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
         var use_tile_binned = (
             self.pipe_3dgs_tile_count != 0
             and self.pipe_3dgs_tile_scan != 0
@@ -7640,8 +7824,6 @@ struct FlintAaaVulkanRenderer(Movable):
             and self.pipe_3dgs_tile_scatter != 0
             and self.pipe_3dgs_tile_ranges != 0
             and self.pipe_3dgs_tile_raster != 0
-            and n_sblk <= TILE_SORT_BLOCK_SIZE
-            and n_hblk <= TILE_SORT_BLOCK_SIZE
             and num_tiles <= 65535
             and max_keys > 0
         )
@@ -7650,13 +7832,15 @@ struct FlintAaaVulkanRenderer(Movable):
             var cap_sblk = max(256, (grown + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
             var cap_kblk = max(1, (self.gs3d_keys_cap + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
             var cap_hblk = max(256, (cap_kblk * 16 + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
+            var cap_s_scratch = cap_sblk + (cap_sblk + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE + 32
+            var cap_h_scratch = cap_hblk + (cap_hblk + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE + 32
             var off_counts = GS3D_META_WORDS
             var off_offsets = off_counts + grown
             var off_s_sums = off_offsets + grown
-            var off_hist = off_s_sums + cap_sblk
+            var off_hist = off_s_sums + cap_s_scratch
             var off_h_scan = off_hist + cap_kblk * 16
             var off_h_sums = off_h_scan + cap_kblk * 16
-            var off_ranges = off_h_sums + cap_hblk
+            var off_ranges = off_h_sums + cap_h_scratch
 
             # Sentinel-fill keys_a (`0xFFFFFFFF` -> tile 65535 ignored by range extract) & clear ranges
             self.vk.fill_buffer(cmd_slot, self.buf_3dgs_keys_a, 0, max_keys * 4, 0xFFFFFFFF)
@@ -7665,38 +7849,16 @@ struct FlintAaaVulkanRenderer(Movable):
                 cmd_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
             )
 
-            # 2a. Per-splat tile touch count -> Blelloch exclusive prefix scan
+            # 2a. Per-splat tile touch count -> Recursive multi-level Blelloch exclusive prefix scan (arbitrary >65K splats!)
             zero_push_scratch(self.push_scratch)
             self.push_scratch[0] = UInt32(n_sp)
             self.push_scratch[1] = UInt32(off_counts)
             self.vk.dispatch_aaa(cmd_slot, self.pipe_3dgs_tile_count, self.gs3d_pipe_layout, ds, self.push_scratch, n_sblk, 1)
             self.vk.memory_barrier2(cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
 
-            zero_push_scratch(self.push_scratch)
-            self.push_scratch[0] = UInt32(n_sp)
-            self.push_scratch[1] = UInt32(off_counts)
-            self.push_scratch[2] = UInt32(off_offsets)
-            self.push_scratch[3] = UInt32(off_s_sums)
-            self.vk.dispatch_aaa(cmd_slot, self.pipe_3dgs_tile_scan, self.gs3d_pipe_layout, ds, self.push_scratch, n_sblk, 1)
-            self.vk.memory_barrier2(cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+            self._record_3dgs_blelloch_scan(cmd_slot, ds, n_sp, off_counts, off_offsets, off_s_sums)
 
-            if n_sblk > 1:
-                zero_push_scratch(self.push_scratch)
-                self.push_scratch[0] = UInt32(n_sblk)
-                self.push_scratch[1] = UInt32(off_s_sums)
-                self.push_scratch[2] = UInt32(off_s_sums)
-                self.push_scratch[3] = UInt32(off_h_sums)
-                self.vk.dispatch_aaa(cmd_slot, self.pipe_3dgs_tile_scan, self.gs3d_pipe_layout, ds, self.push_scratch, 1, 1)
-                self.vk.memory_barrier2(cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
-
-                zero_push_scratch(self.push_scratch)
-                self.push_scratch[0] = UInt32(n_sp)
-                self.push_scratch[1] = UInt32(off_offsets)
-                self.push_scratch[2] = UInt32(off_s_sums)
-                self.vk.dispatch_aaa(cmd_slot, self.pipe_3dgs_tile_add, self.gs3d_pipe_layout, ds, self.push_scratch, n_sblk, 1)
-                self.vk.memory_barrier2(cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
-
-            # 2b. Expand splats into `(tile_id << 16 | depth16)` keys in `KEYS_A` / `VALS_A`
+            # 2b. Expand splats into `(tile_id << 16 | depth16)` keys in `KEYS_A` / `VALS_A` + indirect dispatch count
             zero_push_scratch(self.push_scratch)
             self.push_scratch[0] = UInt32(n_sp)
             self.push_scratch[1] = UInt32(tiles_x)
@@ -7721,29 +7883,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.vk.dispatch_aaa(cmd_slot, self.pipe_3dgs_tile_hist, self.gs3d_pipe_layout, ds, self.push_scratch, n_kblk, 1)
                 self.vk.memory_barrier2(cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
 
-                zero_push_scratch(self.push_scratch)
-                self.push_scratch[0] = UInt32(hist_n)
-                self.push_scratch[1] = UInt32(off_hist)
-                self.push_scratch[2] = UInt32(off_h_scan)
-                self.push_scratch[3] = UInt32(off_h_sums)
-                self.vk.dispatch_aaa(cmd_slot, self.pipe_3dgs_tile_scan, self.gs3d_pipe_layout, ds, self.push_scratch, n_hblk, 1)
-                self.vk.memory_barrier2(cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
-
-                if n_hblk > 1:
-                    zero_push_scratch(self.push_scratch)
-                    self.push_scratch[0] = UInt32(n_hblk)
-                    self.push_scratch[1] = UInt32(off_h_sums)
-                    self.push_scratch[2] = UInt32(off_h_sums)
-                    self.push_scratch[3] = UInt32(off_s_sums)
-                    self.vk.dispatch_aaa(cmd_slot, self.pipe_3dgs_tile_scan, self.gs3d_pipe_layout, ds, self.push_scratch, 1, 1)
-                    self.vk.memory_barrier2(cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
-
-                    zero_push_scratch(self.push_scratch)
-                    self.push_scratch[0] = UInt32(hist_n)
-                    self.push_scratch[1] = UInt32(off_h_scan)
-                    self.push_scratch[2] = UInt32(off_h_sums)
-                    self.vk.dispatch_aaa(cmd_slot, self.pipe_3dgs_tile_add, self.gs3d_pipe_layout, ds, self.push_scratch, n_hblk, 1)
-                    self.vk.memory_barrier2(cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+                self._record_3dgs_blelloch_scan(cmd_slot, ds, hist_n, off_hist, off_h_scan, off_h_sums)
 
                 zero_push_scratch(self.push_scratch)
                 self.push_scratch[0] = UInt32(max_keys)
@@ -7752,14 +7892,28 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.push_scratch[3] = UInt32(off_h_scan)
                 self.push_scratch[4] = swap_ab
                 self.vk.dispatch_aaa(cmd_slot, self.pipe_3dgs_tile_scatter, self.gs3d_pipe_layout, ds, self.push_scratch, n_kblk, 1)
-                self.vk.memory_barrier2(cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+                self.vk.memory_barrier2(
+                    cmd_slot,
+                    PIPELINE_COMPUTE,
+                    Int(ACCESS_SHADER_WRITE),
+                    PIPELINE_COMPUTE | PIPELINE_DRAW_INDIRECT,
+                    Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE | ACCESS_INDIRECT_READ),
+                )
 
-            # 2d. Extract per-tile `[start, end)` ranges & rasterize each 16x16 tile in O(tile_splats)
+            # 2d. Extract per-tile `[start, end)` ranges via GPU indirect dispatch & rasterize each 16x16 tile in O(tile_splats)
             zero_push_scratch(self.push_scratch)
             self.push_scratch[0] = UInt32(max_keys)
             self.push_scratch[1] = UInt32(num_tiles)
             self.push_scratch[2] = UInt32(off_ranges)
-            self.vk.dispatch_aaa(cmd_slot, self.pipe_3dgs_tile_ranges, self.gs3d_pipe_layout, ds, self.push_scratch, n_kblk, 1)
+            self.vk.dispatch_indirect_aaa(
+                cmd_slot,
+                self.pipe_3dgs_tile_ranges,
+                self.gs3d_pipe_layout,
+                ds,
+                self.push_scratch,
+                self.buf_3dgs_meta,
+                GS3D_META_INDIRECT_DISPATCH_WORD * 4,
+            )
             self.vk.memory_barrier2(cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
 
             zero_push_scratch(self.push_scratch)
@@ -7977,8 +8131,14 @@ struct FlintAaaVulkanRenderer(Movable):
         self._wait_all_in_flight()
         for slot in range(FRAMES_IN_FLIGHT):
             self.vk.write_descriptor(self.desc_sets[slot], BIND_AAA_INSTANCES, buf.vk_buffer)
-            self.vk.write_descriptor(self.desc_sets_cull_p1[slot], BIND_AAA_INSTANCES, buf.vk_buffer)
-            self.vk.write_descriptor(self.desc_sets_cull_p2[slot], BIND_AAA_INSTANCES, buf.vk_buffer)
+            if slot < len(self.desc_sets_alpha):
+                self.vk.write_descriptor(self.desc_sets_alpha[slot], BIND_AAA_INSTANCES, buf.vk_buffer)
+            if slot < len(self.desc_sets_outline):
+                self.vk.write_descriptor(self.desc_sets_outline[slot], BIND_AAA_INSTANCES, buf.vk_buffer)
+            if slot < len(self.sota_e.sets_alpha):
+                self.vk.write_descriptor(self.sota_e.sets_alpha[slot], SOTA_BIND_INSTANCES, buf.vk_buffer)
+            if slot < len(self.sota_e.sets_outline):
+                self.vk.write_descriptor(self.sota_e.sets_outline[slot], SOTA_BIND_INSTANCES, buf.vk_buffer)
         self.ext_instances_vk_buffer = Int(buf.vk_buffer.gpu_address) if buf.vk_buffer.gpu_address != 0 else (
             Int(buf.vk_buffer.handle) if buf.vk_buffer.handle != 0 else 1
         )
@@ -7996,8 +8156,14 @@ struct FlintAaaVulkanRenderer(Movable):
         self._wait_all_in_flight()
         for slot in range(FRAMES_IN_FLIGHT):
             self.vk.write_descriptor(self.desc_sets[slot], BIND_AAA_INSTANCES, self.ring_instances[slot])
-            self.vk.write_descriptor(self.desc_sets_cull_p1[slot], BIND_AAA_INSTANCES, self.ring_instances[slot])
-            self.vk.write_descriptor(self.desc_sets_cull_p2[slot], BIND_AAA_INSTANCES, self.ring_instances[slot])
+            if slot < len(self.desc_sets_alpha):
+                self.vk.write_descriptor(self.desc_sets_alpha[slot], BIND_AAA_INSTANCES, self.ring_instances[slot])
+            if slot < len(self.desc_sets_outline):
+                self.vk.write_descriptor(self.desc_sets_outline[slot], BIND_AAA_INSTANCES, self.ring_instances[slot])
+            if slot < len(self.sota_e.sets_alpha):
+                self.vk.write_descriptor(self.sota_e.sets_alpha[slot], SOTA_BIND_INSTANCES, self.ring_instances[slot])
+            if slot < len(self.sota_e.sets_outline):
+                self.vk.write_descriptor(self.sota_e.sets_outline[slot], SOTA_BIND_INSTANCES, self.ring_instances[slot])
         self.ext_instances_vk_buffer = 0
         self.ext_instances_size = 0
         self.ext_instances_count = 0
@@ -8115,8 +8281,8 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.vk.write_descriptor(ds, BIND_FOLIAGE_GLOBALS, self.ring_globals[s])
             if self.buf_hdr_out.size > 0:
                 self.vk.write_descriptor(ds, BIND_FOLIAGE_HDR_OUT, self.buf_hdr_out)
-            if s < len(self.ring_vsm_table) and self.ring_vsm_table[s].size > 0:
-                self.vk.write_descriptor(ds, BIND_FOLIAGE_VSM_TABLE, self.ring_vsm_table[s])
+            if self.sota_shadow_gpu.buf.size > 0:
+                self.vk.write_descriptor(ds, BIND_FOLIAGE_VSM_TABLE, self.sota_shadow_gpu.buf)
             if self.vsm_img.view != 0 and self.samp_linear_clamp != 0:
                 self.vk.write_aaa_texture(ds, BIND_FOLIAGE_VSM_ATLAS, 0, self.samp_linear_clamp, self.vsm_img.view)
 
@@ -8812,31 +8978,6 @@ struct FlintAaaVulkanRenderer(Movable):
             self.cel_materials,
         )
 
-    def _pack_vsm_indirect_commands(
-        mut self,
-        cur_slot: Int,
-        n_inst: Int,
-        light_vp: List[Float32],
-        vsm_allocs: List[Tuple[Int, Int, Int, Int]],
-    ) -> Tuple[Int, List[Int], List[Int], List[Int], List[Int], StagingSlice, StagingSlice]:
-        return pack_vsm_indirect_commands(
-            self.vk,
-            self.staging_ring,
-            cur_slot,
-            n_inst,
-            self.max_draws,
-            self.enable_vsm_clipmap_cascades,
-            self.vsm_ortho_half_extent,
-            self.vsm_cascade_matrices,
-            light_vp,
-            vsm_allocs,
-            self.frame_instances,
-            self.geom,
-            self.glass_materials,
-            self.mesh_alpha_masked_flags,
-            self.materials,
-        )
-
     def ui_prims_word_offset(self, slot: Int) -> Int:
         """Where a frame slot's GPU UI prims live in `buf_post_scratch`: past every per-pixel post
         region (RT shade, water and motion blur stage 8 floats per pixel from word 1024, bloom and
@@ -9223,7 +9364,7 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.vk.has_ray_query and n_inst > 0:
             sl_as = self.staging_ring.alloc(self.vk, cur_slot, n_inst * 64)
 
-        self.scratch_worklist.clear()
+        self.sota_e.begin_frame()
         var worklist_count = 0
         self.scratch_instanced_draws.clear()
         if use_ext_instances:
@@ -9247,6 +9388,17 @@ struct FlintAaaVulkanRenderer(Movable):
             var is_am_inst = self._is_instance_alpha_masked(di, mat_final)
             var is_sk_rf = di.mesh_id < len(self.skinned_mesh_flags) and self.skinned_mesh_flags[di.mesh_id]
             var is_blend_inst = not is_am_inst and not is_sk_rf and self.raster_fallbacks.is_alpha_blend_material(mat_final)
+            var is_outline_inst = (
+                not self.furnace_white_dome
+                and not is_am_inst
+                and not is_blend_inst
+                and len(self.cel_materials) > 0
+                and self.is_cel_outlined_material(mat_final)
+            )
+            if is_am_inst:
+                self.sota_e.frame_alpha_instances += 1
+            if is_outline_inst:
+                self.sota_e.frame_outline_instances += 1
             if is_blend_inst:
                 self.raster_fallbacks.add_blend_draw(i, me.first_index, me.triangle_count, mat_final, di.world_mat, rf_cam)
             elif not is_sk_rf:
@@ -9255,13 +9407,24 @@ struct FlintAaaVulkanRenderer(Movable):
             if is_glass_inst:
                 frame_has_glass = True
             var is_ds = (di.mesh_id < len(self.mesh_double_sided_flags) and self.mesh_double_sided_flags[di.mesh_id]) or is_am_inst
+            var opaque = not is_am_inst and not is_blend_inst and i <= Int(AAA_MAX_PACKED_INSTANCES)
+            var is_batched_inst = (
+                opaque
+                and di.batched
+                and me.lod_count == 1
+                and me.meshlet_count > 0
+                and me.first_meshlet + me.meshlet_count - 1 <= Int(AAA_MAX_PACKED_MESHLET_ID)
+            )
+            # Zero GPU-cull meshlet_count (word 33) for batched/blended instances so single-path `SotaGeometryGpu`
+            # skips them cleanly without double-drawing!
+            var gpu_cull_ml_count = 0 if (is_batched_inst or is_blend_inst) else me.meshlet_count
             if sl_inst.cpu_address != 0:
                 var dst = sl_inst.cpu_address + i * AAA_INSTANCE_WORDS * 4
                 for k in range(16):
                     put_float(dst + k * 4, di.world_mat.values[k])
                     put_float(dst + (16 + k) * 4, di.prev_world_mat.values[k])
                 put32(dst + 32 * 4, UInt32(me.first_meshlet))
-                put32(dst + 33 * 4, UInt32(me.meshlet_count))
+                put32(dst + 33 * 4, UInt32(gpu_cull_ml_count))
                 var is_sk = di.mesh_id < len(self.skinned_mesh_flags) and self.skinned_mesh_flags[di.mesh_id]
                 var inst_fl = UInt32(0x00010000) if is_sk else UInt32(0)
                 var mat_ov = UInt32(0xFFFF) if di.material_override < 0 else UInt32(di.material_override & 0xFFFF)
@@ -9276,18 +9439,17 @@ struct FlintAaaVulkanRenderer(Movable):
                 if mat_final >= 0 and mat_final < len(self.materials):
                     cutoff = self.materials[mat_final].alpha_cutoff
                     opacity = self.materials[mat_final].opacity
+                var cutoff_bits = (pack_instance_alpha_cutoff(cutoff, opacity) & ~SOTA_E_INSTANCE_OUTLINE_BIT) if is_am_inst else UInt32(0)
                 put32(
                     dst + 39 * 4,
                     UInt32(mat_final & 0xFFFF)
                     | ((UInt32(1) if is_ds else UInt32(0)) << 16)
                     | ((UInt32(1) if is_am_inst else UInt32(0)) << 17)
                     | (AAA_INSTANCE_GLASS_BIT if is_glass_inst else UInt32(0))
-                    | pack_instance_alpha_cutoff(cutoff, opacity),
+                    | (SOTA_E_INSTANCE_OUTLINE_BIT if is_outline_inst else UInt32(0))
+                    | cutoff_bits,
                 )
-            # Compact opaque `(inst_idx, ml_id)` pairs into flat 2-word 1D meshlet cull worklist
-            var opaque = not is_am_inst and not is_blend_inst and i <= Int(AAA_MAX_PACKED_INSTANCES)
-            if (opaque and di.batched and me.lod_count == 1 and me.meshlet_count > 0
-                and me.first_meshlet + me.meshlet_count - 1 <= Int(AAA_MAX_PACKED_MESHLET_ID)):
+            if is_batched_inst:
                 # Hardware clips and depth-tests the fixed-resolution meshlets. Palette changes
                 # stay in the instance buffer; only a break in mesh or instance IDs splits a draw.
                 var append_run = True
@@ -9298,16 +9460,8 @@ struct FlintAaaVulkanRenderer(Movable):
                         append_run = False
                 if append_run:
                     self.scratch_instanced_draws.append(_InstancedVisDraw(i, 1, me.first_meshlet, me.meshlet_count))
-            elif opaque:
-                var first_ml = me.first_meshlet
-                var ml_cnt = me.meshlet_count
-                for m_loc in range(ml_cnt):
-                    var ml_id = first_ml + m_loc
-                    if ml_id > Int(AAA_MAX_PACKED_MESHLET_ID):
-                        break
-                    self.scratch_worklist.append(UInt32(i))
-                    self.scratch_worklist.append(UInt32(ml_id))
-                    worklist_count += 1
+            elif opaque and me.meshlet_count > 0:
+                worklist_count += me.meshlet_count
             var my_sc_base = 0xFFFFFF
             if i < AAA_SURFCACHE_MAX_INSTANCES:
                 var sc_tris = min(me.triangle_count, AAA_SURFCACHE_MAX_MESH_TRIS)
@@ -9346,26 +9500,6 @@ struct FlintAaaVulkanRenderer(Movable):
                     alpha_masked=is_am_inst,
                     glass=is_glass_inst,
                 )
-        var sl_worklist = StagingSlice()
-        if worklist_count > 0:
-            var wl_bytes = len(self.scratch_worklist) * 4
-            if wl_bytes > self.ring_meshlet_worklist[cur_slot].size:
-                self.vk.wait_idle()
-                for fi in range(len(self.frame_fences)):
-                    self.frame_fences[fi] = 0
-                    self._flush_slot_retirements(fi)
-                self.prev_submitted_fence = 0
-                var new_wl_cap = max(self.ring_meshlet_worklist[cur_slot].size * 2, (wl_bytes + 65535) & ~65535)
-                var new_wl = self.vk.create_buffer_device_local(new_wl_cap)
-                if new_wl.vk_buffer != 0:
-                    self.vk.destroy_buffer(self.ring_meshlet_worklist[cur_slot])
-                    self.ring_meshlet_worklist[cur_slot] = new_wl^
-                    self.vk.write_descriptor(self.desc_sets[cur_slot], BIND_AAA_WORKLIST, self.ring_meshlet_worklist[cur_slot])
-                    self.vk.write_descriptor(self.desc_sets_cull_p1[cur_slot], BIND_AAA_WORKLIST, self.ring_meshlet_worklist[cur_slot])
-                    self.vk.write_descriptor(self.desc_sets_cull_p2[cur_slot], BIND_AAA_WORKLIST, self.ring_meshlet_worklist[cur_slot])
-                    self.meshlet_worklist_cap = max(self.meshlet_worklist_cap, new_wl_cap // 8)
-            worklist_count = min(worklist_count, self.ring_meshlet_worklist[cur_slot].size // 8)
-            sl_worklist = self.staging_ring.stage_bytes(self.vk, cur_slot, Int(self.scratch_worklist.unsafe_ptr()), worklist_count * 8)
 
         # Stage 6-Way OIT Volumetric Plumes into per-frame staging buffer (copied on GPU timeline to avoid CPU-GPU race!)
         var oit_plume_copy_bytes = 0
@@ -9926,11 +10060,10 @@ struct FlintAaaVulkanRenderer(Movable):
             and self.solid_background.x < Float32(0.0)
         )
         if run_sota_atmo:
-            # Gate off legacy Nubis cloud coverage (`b_globals[156]`) and legacy single-extinction aerial
-            # perspective (`AAA_FLAG_AERIAL_PERSPECTIVE`) so `SotaAtmosphere` is the single live sky/atmo path!
+            # Gate off legacy single-extinction aerial perspective (`AAA_FLAG_AERIAL_PERSPECTIVE`) while
+            # keeping live cloud coverage in `b_globals[156]` so `cloud_shadow_map_compute_shader` stays live!
             r_flags &= ~AAA_FLAG_AERIAL_PERSPECTIVE
             put32(g_addr + 99 * 4, r_flags)
-            put_float(g_addr + 156 * 4, Float32(0.0))
             if not self.sota_atmo.use_time_of_day:
                 self.sota_atmo.sun_dir = self.sun_dir
             if self.cloud_coverage > Float32(0.01):
@@ -9939,6 +10072,8 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.sota_atmo.clouds.wind_mps = self.cloud_wind_velocity
             else:
                 self.sota_atmo.clouds.enabled = False
+            if self.sota_atmo.clouds.enabled:
+                put_float(g_addr + 156 * 4, max(self.cloud_coverage, self.sota_atmo.clouds.params.coverage))
             self.sota_atmo.update_lights()
             if self.sota_atmo.drive_renderer_light:
                 var pl_atmo = self.sota_atmo.primary_light(self.cam_pos.y)
@@ -10099,10 +10234,11 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.buf_globals.cpu_address, g_addr, min(4096, sl_glob.size)
             )
 
-        # Pack Bucket 2 alpha-masked VisBuffer draws & hardware `CULL_MODE_FRONT` clip-space outline draws
-        var am_res = self._pack_alphamask_visbuffer_commands(cur_slot, n_inst, tan_x, tan_y)
+        # GPU-driven Bucket 2 alpha-masked & cel-outline packing via `SotaEGpuDriven` (CPU fallback only if disabled)
+        var use_sota_e = self.sota_e.use(self.sota_geom)
+        var am_res = (0, StagingSlice(), StagingSlice()) if use_sota_e else self._pack_alphamask_visbuffer_commands(cur_slot, n_inst, tan_x, tan_y)
         var am_vis_draws = am_res[0]
-        var out_res = (0, StagingSlice(), StagingSlice()) if self.furnace_white_dome else self._pack_outline_visbuffer_commands(cur_slot, n_inst, tan_x, tan_y)
+        var out_res = (0, StagingSlice(), StagingSlice()) if (self.furnace_white_dome or use_sota_e) else self._pack_outline_visbuffer_commands(cur_slot, n_inst, tan_x, tan_y)
         var outline_vis_draws = out_res[0]
 
         # Stage deferred skinning uniforms/morphs before recording
@@ -10170,22 +10306,13 @@ struct FlintAaaVulkanRenderer(Movable):
                 if (want_restir_gi_live or want_neural_nrc_live) and cur_slot < len(self.nrc_desc_sets):
                     self.vk.write_aaa_tlas(self.nrc_desc_sets[cur_slot], BIND_AAA_TLAS, self.ring_tlas[cur_slot].handle)
 
-        # Single-Command-Buffer Mode: asynchronous single-pass execution without CPU stalls in steady-state,
-        # with automatic Frame-0 / camera-teleport warmup so multi-cascade VSM shadows are crisp on the very first frame!
+        # Single-path GPU-driven Virtual Shadow Maps (`SotaShadowGpu`, per-moved-instance AABB invalidation!)
         var vsm_active = (r_flags & AAA_FLAG_VSM) != 0 and n_inst > 0
         var cam_teleported = self.has_prev_cam and (self.cam_pos - self.prev_cam_pos).length() > Float32(4.0)
         var single_cmd_buf = True
 
         var t_vsm0 = get_time()
         self.last_cpu_pack_ms = (t_vsm0 - t_pack0) * 1000.0
-        var vsm_allocs = List[Tuple[Int, Int, Int, Int]]()
-        var vsm_page_offsets = List[Int]()
-        var vsm_page_counts = List[Int]()
-        var vsm_page_am_offsets = List[Int]()
-        var vsm_page_am_counts = List[Int]()
-        var vsm_draws = 0
-        var sl_vsm_ind = StagingSlice()
-        var sl_vsm_pairs = StagingSlice()
         var use_sota_shadow_gpu = (
             vsm_active and self.sota_shadow.gpu_pages and self.sota_shadow_gpu.ready and not run_pathtrace
         )
@@ -10196,11 +10323,13 @@ struct FlintAaaVulkanRenderer(Movable):
             var s_items = List[UInt32]()
             var op_ml_cnt = 0
             var al_ml_cnt = 0
-            var caster_h = Self._pt_mix_u64(UInt64(0x5A0D0001), UInt64(n_inst))
-            caster_h = Self._pt_mix_f32(caster_h, self.sun_dir.x)
-            caster_h = Self._pt_mix_f32(caster_h, self.sun_dir.y)
-            caster_h = Self._pt_mix_f32(caster_h, self.sun_dir.z)
-            caster_h = Self._pt_mix_f32(caster_h, base_vsm_ext)
+            var sun_h = Self._pt_mix_f32(UInt64(0x5A0D0001), self.sun_dir.x)
+            sun_h = Self._pt_mix_f32(sun_h, self.sun_dir.y)
+            sun_h = Self._pt_mix_f32(sun_h, self.sun_dir.z)
+            sun_h = Self._pt_mix_f32(sun_h, base_vsm_ext)
+            var sun_changed = self.sota_shadow_sun_hash != UInt64(0) and sun_h != self.sota_shadow_sun_hash
+            self.sota_shadow_sun_hash = sun_h
+            var cur_casters = List[Tuple[Int, Vec3, Float32]](capacity=n_inst)
             for i in range(n_inst):
                 ref di = self.frame_instances[i]
                 if di.mesh_id < 0 or di.mesh_id >= len(self.geom.meshes):
@@ -10226,11 +10355,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 )
                 var sc_m = max(sx, max(sy, sz))
                 var wr = max(Float32(0.5), me.bounds_radius * sc_m)
-                caster_h = Self._pt_mix_u64(caster_h, UInt64(di.mesh_id))
-                caster_h = Self._pt_mix_f32(caster_h, wc.x)
-                caster_h = Self._pt_mix_f32(caster_h, wc.y)
-                caster_h = Self._pt_mix_f32(caster_h, wc.z)
-                caster_h = Self._pt_mix_f32(caster_h, wr)
+                cur_casters.append((di.mesh_id, wc, wr))
                 var added_ml = sota_shadow_append_items(
                     s_items, inst_word, me.lods[0], me.first_meshlet, me.lod0_meshlet_count, 0xF, wc, wr
                 )
@@ -10238,9 +10363,37 @@ struct FlintAaaVulkanRenderer(Movable):
                     al_ml_cnt += added_ml
                 else:
                     op_ml_cnt += added_ml
-            if self.sota_shadow_caster_hash != UInt64(0) and caster_h != self.sota_shadow_caster_hash:
+            if sun_changed:
                 self.vsm.invalidate_all()
-            self.sota_shadow_caster_hash = caster_h
+            elif len(self.sota_shadow_prev_casters) > 0:
+                var n_prev_c = len(self.sota_shadow_prev_casters)
+                var n_cur_c = len(cur_casters)
+                var n_common = min(n_prev_c, n_cur_c)
+                var vsm_mats = self.vsm_cascade_matrices.copy()
+                if len(vsm_mats) == 0:
+                    vsm_mats.append(light_vp.copy())
+                for ci in range(n_common):
+                    var prev_c = self.sota_shadow_prev_casters[ci]
+                    var cur_c = cur_casters[ci]
+                    var moved = (
+                        prev_c[0] != cur_c[0]
+                        or (prev_c[1] - cur_c[1]).length() > Float32(1e-3)
+                        or abs(prev_c[2] - cur_c[2]) > Float32(1e-3)
+                    )
+                    if moved:
+                        var pr = Vec3(prev_c[2], prev_c[2], prev_c[2])
+                        var cr = Vec3(cur_c[2], cur_c[2], cur_c[2])
+                        _ = self.vsm.invalidate_world_aabb(prev_c[1] - pr, prev_c[1] + pr, vsm_mats, use_vsm_casc_frame)
+                        _ = self.vsm.invalidate_world_aabb(cur_c[1] - cr, cur_c[1] + cr, vsm_mats, use_vsm_casc_frame)
+                for ci in range(n_common, n_cur_c):
+                    var cur_c = cur_casters[ci]
+                    var cr = Vec3(cur_c[2], cur_c[2], cur_c[2])
+                    _ = self.vsm.invalidate_world_aabb(cur_c[1] - cr, cur_c[1] + cr, vsm_mats, use_vsm_casc_frame)
+                for ci in range(n_common, n_prev_c):
+                    var prev_c = self.sota_shadow_prev_casters[ci]
+                    var pr = Vec3(prev_c[2], prev_c[2], prev_c[2])
+                    _ = self.vsm.invalidate_world_aabb(prev_c[1] - pr, prev_c[1] + pr, vsm_mats, use_vsm_casc_frame)
+            self.sota_shadow_prev_casters = cur_casters^
             self.sota_shadow_gpu.meshlets_opaque_last = op_ml_cnt
             self.sota_shadow_gpu.meshlets_alpha_last = al_ml_cnt
             var item_need = max(64, len(s_items) // SOTA_SHADOW_ITEM_WORDS)
@@ -10250,55 +10403,12 @@ struct FlintAaaVulkanRenderer(Movable):
                 if buf_changed or not self.sota_shadow.gpu_was_active:
                     for ds_i in range(len(self.desc_sets)):
                         self.vk.write_descriptor(self.desc_sets[ds_i], BIND_AAA_VSM_TABLE, self.sota_shadow_gpu.buf)
+                    if self.foliage_desc_pool != 0:
+                        self._sync_foliage_descriptors()
                 self.sota_shadow_gpu.upload(cur_slot, s_items, self.vsm.virtual_valid)
                 self.sota_shadow.gpu_active = True
                 self.sota_shadow.gpu_was_active = True
                 self.vsm_warmed_up = True
-                single_cmd_buf = True
-        elif self.sota_shadow.gpu_was_active:
-            for ds_i in range(len(self.desc_sets)):
-                self.vk.write_descriptor(self.desc_sets[ds_i], BIND_AAA_VSM_TABLE, self.ring_vsm_table[ds_i])
-            self.sota_shadow.gpu_was_active = False
-
-        if vsm_active and not self.sota_shadow.gpu_active:
-            # Ring-buffered 1-frame-latency async readback fallback when GPU VSM is unavailable:
-            var prev_slot = (cur_slot + FRAMES_IN_FLIGHT - 1) % FRAMES_IN_FLIGHT
-            var vsm_read_slot = cur_slot
-            if self.frame_index > 0 and prev_slot < len(self.frame_fences) and self.frame_fences[prev_slot] == 0:
-                vsm_read_slot = prev_slot
-
-            _ = external_call["memcpy", Int](
-                Int(self.scratch_vsm_tbl.unsafe_ptr()), self.ring_vsm_table[vsm_read_slot].cpu_address, VSM_TABLE_WORDS * 4
-            )
-            var has_gpu_reqs = False
-            for r_i in range(16384, VSM_TABLE_WORDS):
-                if self.scratch_vsm_tbl[r_i] != 0:
-                    has_gpu_reqs = True
-                    break
-            var need_sync_vsm_warmup = capture_readback and not self.vsm_warmed_up and not has_gpu_reqs
-            single_cmd_buf = not need_sync_vsm_warmup
-            if single_cmd_buf:
-                var t_vsm_req0 = get_time()
-                var pages = self.vsm.process_requests(self.scratch_vsm_tbl)
-                var t_vsm_req1 = get_time()
-                _ = external_call["memcpy", Int](
-                    self.ring_vsm_table[cur_slot].cpu_address, Int(self.scratch_vsm_tbl.unsafe_ptr()), VSM_TABLE_WORDS * 4
-                )
-                if has_gpu_reqs:
-                    self.vsm_warmed_up = True
-                self.last_cpu_vsm_requests_ms = (t_vsm_req1 - t_vsm_req0) * 1000.0
-                self.last_cpu_vsm_table_ms = (get_time() - t_vsm0) * 1000.0 - self.last_cpu_vsm_requests_ms
-                for pg in pages:
-                    vsm_allocs.append((pg.vx, pg.vy, pg.px, pg.py))
-                if len(vsm_allocs) > 0:
-                    var packed_vsm = self._pack_vsm_indirect_commands(cur_slot, n_inst, light_vp, vsm_allocs)
-                    vsm_draws = packed_vsm[0]
-                    vsm_page_offsets = packed_vsm[1].copy()
-                    vsm_page_counts = packed_vsm[2].copy()
-                    vsm_page_am_offsets = packed_vsm[3].copy()
-                    vsm_page_am_counts = packed_vsm[4].copy()
-                    sl_vsm_ind = packed_vsm[5]
-                    sl_vsm_pairs = packed_vsm[6]
 
         # ====================================================================
         # PASS GROUP A: Deferred Skinning + Inline TLAS + GPU Meshlet Cull + VisBuffer + VSM
@@ -10350,8 +10460,6 @@ struct FlintAaaVulkanRenderer(Movable):
             self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, sl_sc, self.ring_surfcache[cur_slot], 0)
         if self.vk.has_ray_query and sl_as.size > 0 and cur_slot < len(self.ring_as_instances):
             self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, sl_as, self.ring_as_instances[cur_slot], 0)
-        if sl_worklist.size > 0:
-            self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, sl_worklist, self.ring_meshlet_worklist[cur_slot], 0)
         self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, sl_glob, self.ring_globals[cur_slot], 0)
         if sl_sw_grid.size > 0 and self.layout_shallow_water > 0:
             self.staging_ring.record_copy(
@@ -10361,15 +10469,18 @@ struct FlintAaaVulkanRenderer(Movable):
             self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, sl_clust, self.ring_clusters[cur_slot], 0)
         else:
             self.vk.fill_buffer(vis_slot, self.ring_clusters[cur_slot], 0, 16, 0)
-        if am_vis_draws > 0:
-            self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, am_res[1], self.ring_alphamask_indirect[cur_slot], 0)
-            self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, am_res[2], self.ring_draw_pairs[cur_slot], (2 * self.max_draws) * 8)
-        if outline_vis_draws > 0:
-            self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, out_res[1], self.ring_outline_indirect[cur_slot], 0)
-            self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, out_res[2], self.ring_draw_pairs[cur_slot], (3 * self.max_draws) * 8)
-        if vsm_draws > 0:
-            self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, sl_vsm_ind, self.buf_vsm_indirect, 0)
-            self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, sl_vsm_pairs, self.ring_draw_pairs[cur_slot], (4 * self.max_draws) * 8)
+        if use_sota_e:
+            if self.sota_e.frame_alpha_instances > 0:
+                self.vk.fill_buffer(vis_slot, self.ring_alphamask_indirect[cur_slot], 0, 16, 0)
+            if self.sota_e.frame_outline_instances > 0:
+                self.vk.fill_buffer(vis_slot, self.ring_outline_indirect[cur_slot], 0, 16, 0)
+        else:
+            if am_vis_draws > 0:
+                self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, am_res[1], self.ring_alphamask_indirect[cur_slot], 0)
+                self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, am_res[2], self.ring_draw_pairs[cur_slot], (2 * self.max_draws) * 8)
+            if outline_vis_draws > 0:
+                self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, out_res[1], self.ring_outline_indirect[cur_slot], 0)
+                self.staging_ring.record_copy(self.vk, vis_slot, cur_slot, out_res[2], self.ring_draw_pairs[cur_slot], (3 * self.max_draws) * 8)
         for sc_i in range(len(skin_stage_copies)):
             self.staging_ring.record_copy(
                 self.vk, vis_slot, cur_slot, skin_stage_copies[sc_i][1], self.buf_skinning, skin_stage_copies[sc_i][0]
@@ -10494,10 +10605,15 @@ struct FlintAaaVulkanRenderer(Movable):
                         var i_addr = self.vk.buffer_device_address(self.buf_indices) + UInt64(me.first_index * 4)
                         var max_v = max(0, me.first_vertex + me.vertex_count - 1)
                         var r_req = max(65536, me.triangle_count * 128)
-                        var r_off = self.bvh_mgr.allocate_refit_scratch_slice(r_req)
-                        if r_off + r_req > self.buf_as_scratch.size:
-                            self.bvh_mgr.reset_refit_scratch_cursor()
-                            r_off = 0
+                        var r_sl = self.bvh_mgr.allocate_refit_scratch_slice_checked(r_req, self.buf_as_scratch.size)
+                        if r_sl[1]:
+                            self.vk.memory_barrier2(
+                                vis_slot,
+                                PIPELINE_AS_BUILD_KHR,
+                                Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR),
+                                PIPELINE_AS_BUILD_KHR,
+                                Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR),
+                            )
                         self.vk.refit_blas_triangles(
                             vis_slot,
                             self.mesh_blas[mid],
@@ -10507,7 +10623,7 @@ struct FlintAaaVulkanRenderer(Movable):
                             i_addr,
                             me.triangle_count,
                             self.buf_as_scratch,
-                            scratch_offset=r_off,
+                            scratch_offset=r_sl[0],
                         )
                         any_refit = True
                 for tr_i in range(len(terrain_eval_rings)):
@@ -10517,10 +10633,15 @@ struct FlintAaaVulkanRenderer(Movable):
                         var i_addr = self.vk.buffer_device_address(self.buf_indices) + UInt64(me.first_index * 4)
                         var max_v = max(0, me.first_vertex + me.vertex_count - 1)
                         var r_req = max(65536, me.triangle_count * 128)
-                        var r_off = self.bvh_mgr.allocate_refit_scratch_slice(r_req)
-                        if r_off + r_req > self.buf_as_scratch.size:
-                            self.bvh_mgr.reset_refit_scratch_cursor()
-                            r_off = 0
+                        var r_sl = self.bvh_mgr.allocate_refit_scratch_slice_checked(r_req, self.buf_as_scratch.size)
+                        if r_sl[1]:
+                            self.vk.memory_barrier2(
+                                vis_slot,
+                                PIPELINE_AS_BUILD_KHR,
+                                Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR),
+                                PIPELINE_AS_BUILD_KHR,
+                                Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR),
+                            )
                         self.vk.refit_blas_triangles(
                             vis_slot,
                             self.mesh_blas[mid],
@@ -10530,7 +10651,7 @@ struct FlintAaaVulkanRenderer(Movable):
                             i_addr,
                             me.triangle_count,
                             self.buf_as_scratch,
-                            scratch_offset=r_off,
+                            scratch_offset=r_sl[0],
                         )
                         any_refit = True
                 if any_refit:
@@ -10686,9 +10807,16 @@ struct FlintAaaVulkanRenderer(Movable):
                 and worklist_count > 0
                 and n_inst > 0
                 and max_ml_per_inst > 0
-                and len(self.scratch_instanced_draws) == 0
             )
-            if worklist_count > 0:
+            var do_sota_e_alpha = use_sota_e and self.sota_e.frame_alpha_instances > 0 and n_inst > 0 and max_ml_per_inst > 0
+            var do_sota_e_outline = (
+                use_sota_e
+                and not self.furnace_white_dome
+                and self.sota_e.frame_outline_instances > 0
+                and n_inst > 0
+                and max_ml_per_inst > 0
+            )
+            if use_sota_cull or do_sota_e_alpha or do_sota_e_outline:
                 var q_mc = next_q
                 if use_prof:
                     self.vk.write_timestamp(vis_slot, q_mc, PIPELINE_TOP)
@@ -10711,27 +10839,39 @@ struct FlintAaaVulkanRenderer(Movable):
                         rt_active=use_rt_frame,
                         ring_slot=cur_slot,
                     )
-                else:
-                    zero_push_scratch(self.push_scratch)
-                    self.push_scratch[0] = UInt32(worklist_count)
-                    self.push_scratch[1] = UInt32(self.max_draws)
-                    self.push_scratch[2] = UInt32(1) if self.enable_cone_cull else UInt32(0)
-                    self.push_scratch[3] = UInt32(1) if (self.enable_hiz_cull and self.hiz_valid and self.frame_index > 0 and not cam_teleported) else UInt32(0)
-                    self.push_scratch[4] = UInt32(self.render_w)
-                    self.push_scratch[5] = UInt32(self.render_h)
-                    self.push_scratch[6] = bitcast[DType.uint32](self.max_lod_error_px)
-                    self.push_scratch[7] = 0  # Phase 1: cull_phase = 0
-                    self.push_scratch[8] = UInt32(self.hiz_mip_levels)
-                    self.push_scratch[9] = UInt32(0)  # draw_pairs_base = 0
-                    self.vk.dispatch_aaa(
-                        vis_slot,
-                        self.pipe_meshlet_cull,
-                        self.pipe_layout,
-                        self.desc_sets_cull_p1[cur_slot],
-                        self.push_scratch,
-                        (worklist_count + 63) // 64,
-                        1,
-                    )
+                if do_sota_e_alpha or do_sota_e_outline:
+                    var route_cap = min(self.max_draws, SOTA_E_ROUTE_MAX_DRAWS)
+                    if vis_slot == cur_slot:
+                        self.sota_e.record(
+                            self.vk,
+                            self.sota_geom,
+                            cur_slot,
+                            n_inst,
+                            max_ml_per_inst,
+                            self.render_w,
+                            self.render_h,
+                            self.max_lod_error_px,
+                            do_sota_e_alpha,
+                            do_sota_e_outline,
+                            max_draws=route_cap,
+                        )
+                    else:
+                        var e_push = List[UInt32](length=SOTA_PUSH_WORDS, fill=0)
+                        e_push[0] = UInt32(n_inst)
+                        e_push[1] = UInt32(route_cap)
+                        e_push[4] = UInt32(self.render_w)
+                        e_push[5] = UInt32(self.render_h)
+                        e_push[6] = bitcast[DType.uint32](self.max_lod_error_px)
+                        var egx = (n_inst + 7) // 8
+                        var egy = (max_ml_per_inst + 7) // 8
+                        if do_sota_e_alpha:
+                            self.vk.dispatch_aaa(
+                                vis_slot, self.sota_e.pipe_alpha, self.sota_geom.layout, self.sota_e.sets_alpha[cur_slot], e_push, egx, egy
+                            )
+                        if do_sota_e_outline:
+                            self.vk.dispatch_aaa(
+                                vis_slot, self.sota_e.pipe_outline, self.sota_geom.layout, self.sota_e.sets_outline[cur_slot], e_push, egx, egy
+                            )
                 if use_prof:
                     self.vk.write_timestamp(vis_slot, q_mc + 1, PIPELINE_BOTTOM)
                 _ = self.emit_ssa_pass_barriers_via_recorder(vis_slot, rg_p_vis_p1, "VisBufferRaster", include_images=False)
@@ -10742,11 +10882,16 @@ struct FlintAaaVulkanRenderer(Movable):
                     PIPELINE_TRANSFER | PIPELINE_DRAW_INDIRECT | PIPELINE_VERTEX_SHADER,
                     Int(ACCESS_TRANSFER_READ | ACCESS_INDIRECT_READ | ACCESS_SHADER_READ),
                 )
-                if rb_slot <= 0 or rb_slot - 1 >= len(self.readback_extra):
-                    self.vk.copy_buffer(vis_slot, self.ring_indirect[cur_slot], 0, self.buf_ldr_readback, 0, 4)
+                if use_sota_cull:
+                    if rb_slot <= 0 or rb_slot - 1 >= len(self.readback_extra):
+                        self.vk.copy_buffer(vis_slot, self.ring_indirect[cur_slot], 0, self.buf_ldr_readback, 0, 4)
+                    else:
+                        self.vk.copy_buffer(vis_slot, self.ring_indirect[cur_slot], 0, self.readback_extra[rb_slot - 1], 0, 4)
                 else:
-                    self.vk.copy_buffer(vis_slot, self.ring_indirect[cur_slot], 0, self.readback_extra[rb_slot - 1], 0, 4)
-
+                    if rb_slot <= 0 or rb_slot - 1 >= len(self.readback_extra):
+                        self.vk.fill_buffer(vis_slot, self.buf_ldr_readback, 0, 4, 0)
+                    else:
+                        self.vk.fill_buffer(vis_slot, self.readback_extra[rb_slot - 1], 0, 4, 0)
             else:
                 if rb_slot <= 0 or rb_slot - 1 >= len(self.readback_extra):
                     self.vk.fill_buffer(vis_slot, self.buf_ldr_readback, 0, 4, 0)
@@ -10775,17 +10920,20 @@ struct FlintAaaVulkanRenderer(Movable):
                     ACCESS_DEPTH_ATTACHMENT_READ | ACCESS_DEPTH_ATTACHMENT_WRITE,
                 )
             var run_phase2_hiz = (
-                worklist_count > 0 and self.enable_hiz_cull and self.hiz_valid and self.frame_index > 0 and not cam_teleported
+                use_sota_cull and self.enable_hiz_cull and self.hiz_valid and self.frame_index > 0 and not cam_teleported
             )
-            var want_am_draw = am_vis_draws > 0 and self._ensure_visbuffer_alphamask_pipeline() != 0
-            var want_outline_draw = outline_vis_draws > 0 and self._ensure_npr_outline_pipeline() != 0
+            var want_am_draw = (do_sota_e_alpha or am_vis_draws > 0) and self._ensure_visbuffer_alphamask_pipeline() != 0
+            var want_outline_draw = (do_sota_e_outline or outline_vis_draws > 0) and self._ensure_npr_outline_pipeline() != 0
             var want_impostor_draw = len(self.frame_impostor_draws) > 0 and self._ensure_impostor_visbuffer_pipeline() != 0
+            var ds_alpha = self.desc_sets_alpha[cur_slot] if (do_sota_e_alpha and cur_slot < len(self.desc_sets_alpha)) else self.desc_set
+            var ds_outline = self.desc_sets_outline[cur_slot] if (do_sota_e_outline and cur_slot < len(self.desc_sets_outline)) else self.desc_set
+            var sota_e_max_draws = min(self.max_draws, SOTA_E_ROUTE_MAX_DRAWS)
 
             self.vk.begin_rendering(
                 vis_slot, 0, 0, self.render_w, self.render_h, True, self.vis_img.view, True, 0, 0, True, self.depth_img.view, True, 0.0
             )
             self.vk.set_viewport_and_scissor(vis_slot, 0, 0, self.render_w, self.render_h, flip_y=True)
-            if worklist_count > 0:
+            if use_sota_cull:
                 zero_push_scratch(self.push_scratch)
                 self.push_scratch[0] = 0
                 self.push_scratch[1] = bitcast[DType.uint32](jx_clip)
@@ -10830,11 +10978,22 @@ struct FlintAaaVulkanRenderer(Movable):
                     self.push_scratch[0] = 0
                     self.push_scratch[1] = bitcast[DType.uint32](jx_clip)
                     self.push_scratch[2] = bitcast[DType.uint32](jy_clip)
-                    self.vk.bind_graphics_pipeline(vis_slot, self.pipe_visbuffer_alphamask_gfx, self.pipe_layout, self.desc_set, self.push_scratch)
+                    self.vk.bind_graphics_pipeline(vis_slot, self.pipe_visbuffer_alphamask_gfx, self.pipe_layout, ds_alpha, self.push_scratch)
                     self.vk.bind_index_buffer(vis_slot, self.buf_indices, 0, INDEX_TYPE_UINT32)
-                    self.vk.draw_indexed_indirect(
-                        vis_slot, self.ring_alphamask_indirect[cur_slot], 16, am_vis_draws, stride=20
-                    )
+                    if do_sota_e_alpha:
+                        self.vk.draw_indexed_indirect_count(
+                            vis_slot,
+                            self.ring_alphamask_indirect[cur_slot],
+                            16,
+                            self.ring_alphamask_indirect[cur_slot],
+                            0,
+                            sota_e_max_draws,
+                            stride=20,
+                        )
+                    else:
+                        self.vk.draw_indexed_indirect(
+                            vis_slot, self.ring_alphamask_indirect[cur_slot], 16, am_vis_draws, stride=20
+                        )
                 if want_outline_draw:
                     zero_push_scratch(self.push_scratch)
                     self.push_scratch[0] = 0
@@ -10842,11 +11001,22 @@ struct FlintAaaVulkanRenderer(Movable):
                     self.push_scratch[2] = bitcast[DType.uint32](jy_clip)
                     self.push_scratch[3] = UInt32(self.render_w)
                     self.push_scratch[4] = UInt32(self.render_h)
-                    self.vk.bind_graphics_pipeline(vis_slot, self.pipe_npr_outline_gfx, self.pipe_layout, self.desc_set, self.push_scratch)
+                    self.vk.bind_graphics_pipeline(vis_slot, self.pipe_npr_outline_gfx, self.pipe_layout, ds_outline, self.push_scratch)
                     self.vk.bind_index_buffer(vis_slot, self.buf_indices, 0, INDEX_TYPE_UINT32)
-                    self.vk.draw_indexed_indirect(
-                        vis_slot, self.ring_outline_indirect[cur_slot], 16, outline_vis_draws, stride=20
-                    )
+                    if do_sota_e_outline:
+                        self.vk.draw_indexed_indirect_count(
+                            vis_slot,
+                            self.ring_outline_indirect[cur_slot],
+                            16,
+                            self.ring_outline_indirect[cur_slot],
+                            0,
+                            sota_e_max_draws,
+                            stride=20,
+                        )
+                    else:
+                        self.vk.draw_indexed_indirect(
+                            vis_slot, self.ring_outline_indirect[cur_slot], 16, outline_vis_draws, stride=20
+                        )
                 if want_impostor_draw:
                     for imp in self.frame_impostor_draws:
                         zero_push_scratch(self.push_scratch)
@@ -10859,8 +11029,7 @@ struct FlintAaaVulkanRenderer(Movable):
                         self.vk.draw(vis_slot, 6, imp.instance_count, 0, 0)
             self.vk.end_rendering(vis_slot)
 
-            # Phase 2: Test occluded candidates against fresh current-frame multi-mip Hi-Z pyramid via `vkCmdDispatchIndirect`
-            # (eliminates duplicate `_record_hiz_downsample` when `sota_geom.record_hiz_build` runs!)
+            # Phase 2: Single-path `SotaGeometryGpu` Hi-Z build + `vkCmdDispatchIndirect` candidate re-test
             if run_phase2_hiz:
                 self.vk.transition_image(
                     vis_slot,
@@ -10871,60 +11040,30 @@ struct FlintAaaVulkanRenderer(Movable):
                     PIPELINE_COMPUTE,
                     ACCESS_SHADER_READ,
                 )
-                if use_sota_cull:
-                    self.sota_geom.record_hiz_build(self.vk, vis_slot, ring_slot=cur_slot)
-                    self.hiz_valid = self.sota_geom.hiz_valid
-                    self.vk.memory_barrier2(
-                        vis_slot,
-                        PIPELINE_COMPUTE,
-                        Int(ACCESS_SHADER_WRITE),
-                        PIPELINE_DRAW_INDIRECT | PIPELINE_COMPUTE,
-                        Int(ACCESS_INDIRECT_READ | ACCESS_SHADER_READ),
-                    )
-                    self.sota_geom.record_cull(
-                        self.vk,
-                        vis_slot,
-                        1,
-                        n_inst,
-                        self.max_draws,
-                        max_ml_per_inst,
-                        self.enable_cone_cull,
-                        True,
-                        self.render_w,
-                        self.render_h,
-                        self.max_lod_error_px,
-                        rt_active=use_rt_frame,
-                        ring_slot=cur_slot,
-                    )
-                else:
-                    self._record_hiz_downsample(vis_slot)
-                    self.vk.memory_barrier2(
-                        vis_slot,
-                        PIPELINE_COMPUTE,
-                        Int(ACCESS_SHADER_WRITE),
-                        PIPELINE_DRAW_INDIRECT | PIPELINE_COMPUTE,
-                        Int(ACCESS_INDIRECT_READ | ACCESS_SHADER_READ),
-                    )
-                    zero_push_scratch(self.push_scratch)
-                    self.push_scratch[0] = UInt32(n_inst)
-                    self.push_scratch[1] = UInt32(self.max_draws)
-                    self.push_scratch[2] = UInt32(1) if self.enable_cone_cull else UInt32(0)
-                    self.push_scratch[3] = UInt32(1)
-                    self.push_scratch[4] = UInt32(self.render_w)
-                    self.push_scratch[5] = UInt32(self.render_h)
-                    self.push_scratch[6] = bitcast[DType.uint32](self.max_lod_error_px)
-                    self.push_scratch[7] = 1  # Phase 2: cull_phase = 1
-                    self.push_scratch[8] = UInt32(self.hiz_mip_levels)
-                    self.push_scratch[9] = UInt32(self.max_draws)  # draw_pairs_base = max_draws
-                    self.vk.dispatch_indirect_aaa(
-                        vis_slot,
-                        self.pipe_meshlet_cull,
-                        self.pipe_layout,
-                        self.desc_sets_cull_p2[cur_slot],
-                        self.push_scratch,
-                        self.buf_occluded_candidates,
-                        offset=4,
-                    )
+                self.sota_geom.record_hiz_build(self.vk, vis_slot, ring_slot=cur_slot)
+                self.hiz_valid = self.sota_geom.hiz_valid
+                self.vk.memory_barrier2(
+                    vis_slot,
+                    PIPELINE_COMPUTE,
+                    Int(ACCESS_SHADER_WRITE),
+                    PIPELINE_DRAW_INDIRECT | PIPELINE_COMPUTE,
+                    Int(ACCESS_INDIRECT_READ | ACCESS_SHADER_READ),
+                )
+                self.sota_geom.record_cull(
+                    self.vk,
+                    vis_slot,
+                    1,
+                    n_inst,
+                    self.max_draws,
+                    max_ml_per_inst,
+                    self.enable_cone_cull,
+                    True,
+                    self.render_w,
+                    self.render_h,
+                    self.max_lod_error_px,
+                    rt_active=use_rt_frame,
+                    ring_slot=cur_slot,
+                )
                 self.vk.memory_barrier2(
                     vis_slot,
                     PIPELINE_COMPUTE,
@@ -10974,11 +11113,22 @@ struct FlintAaaVulkanRenderer(Movable):
                     self.push_scratch[0] = 0
                     self.push_scratch[1] = bitcast[DType.uint32](jx_clip)
                     self.push_scratch[2] = bitcast[DType.uint32](jy_clip)
-                    self.vk.bind_graphics_pipeline(vis_slot, self.pipe_visbuffer_alphamask_gfx, self.pipe_layout, self.desc_set, self.push_scratch)
+                    self.vk.bind_graphics_pipeline(vis_slot, self.pipe_visbuffer_alphamask_gfx, self.pipe_layout, ds_alpha, self.push_scratch)
                     self.vk.bind_index_buffer(vis_slot, self.buf_indices, 0, INDEX_TYPE_UINT32)
-                    self.vk.draw_indexed_indirect(
-                        vis_slot, self.ring_alphamask_indirect[cur_slot], 16, am_vis_draws, stride=20
-                    )
+                    if do_sota_e_alpha:
+                        self.vk.draw_indexed_indirect_count(
+                            vis_slot,
+                            self.ring_alphamask_indirect[cur_slot],
+                            16,
+                            self.ring_alphamask_indirect[cur_slot],
+                            0,
+                            sota_e_max_draws,
+                            stride=20,
+                        )
+                    else:
+                        self.vk.draw_indexed_indirect(
+                            vis_slot, self.ring_alphamask_indirect[cur_slot], 16, am_vis_draws, stride=20
+                        )
                 if want_outline_draw:
                     zero_push_scratch(self.push_scratch)
                     self.push_scratch[0] = 0
@@ -10986,11 +11136,22 @@ struct FlintAaaVulkanRenderer(Movable):
                     self.push_scratch[2] = bitcast[DType.uint32](jy_clip)
                     self.push_scratch[3] = UInt32(self.render_w)
                     self.push_scratch[4] = UInt32(self.render_h)
-                    self.vk.bind_graphics_pipeline(vis_slot, self.pipe_npr_outline_gfx, self.pipe_layout, self.desc_set, self.push_scratch)
+                    self.vk.bind_graphics_pipeline(vis_slot, self.pipe_npr_outline_gfx, self.pipe_layout, ds_outline, self.push_scratch)
                     self.vk.bind_index_buffer(vis_slot, self.buf_indices, 0, INDEX_TYPE_UINT32)
-                    self.vk.draw_indexed_indirect(
-                        vis_slot, self.ring_outline_indirect[cur_slot], 16, outline_vis_draws, stride=20
-                    )
+                    if do_sota_e_outline:
+                        self.vk.draw_indexed_indirect_count(
+                            vis_slot,
+                            self.ring_outline_indirect[cur_slot],
+                            16,
+                            self.ring_outline_indirect[cur_slot],
+                            0,
+                            sota_e_max_draws,
+                            stride=20,
+                        )
+                    else:
+                        self.vk.draw_indexed_indirect(
+                            vis_slot, self.ring_outline_indirect[cur_slot], 16, outline_vis_draws, stride=20
+                        )
                 if want_impostor_draw:
                     for imp in self.frame_impostor_draws:
                         zero_push_scratch(self.push_scratch)
@@ -11024,11 +11185,22 @@ struct FlintAaaVulkanRenderer(Movable):
                     self.push_scratch[0] = 0
                     self.push_scratch[1] = bitcast[DType.uint32](jx_clip)
                     self.push_scratch[2] = bitcast[DType.uint32](jy_clip)
-                    self.vk.bind_graphics_pipeline(vis_slot, self.pipe_visbuffer_alphamask_gfx, self.pipe_layout, self.desc_set, self.push_scratch)
+                    self.vk.bind_graphics_pipeline(vis_slot, self.pipe_visbuffer_alphamask_gfx, self.pipe_layout, ds_alpha, self.push_scratch)
                     self.vk.bind_index_buffer(vis_slot, self.buf_indices, 0, INDEX_TYPE_UINT32)
-                    self.vk.draw_indexed_indirect(
-                        vis_slot, self.ring_alphamask_indirect[cur_slot], 16, am_vis_draws, stride=20
-                    )
+                    if do_sota_e_alpha:
+                        self.vk.draw_indexed_indirect_count(
+                            vis_slot,
+                            self.ring_alphamask_indirect[cur_slot],
+                            16,
+                            self.ring_alphamask_indirect[cur_slot],
+                            0,
+                            sota_e_max_draws,
+                            stride=20,
+                        )
+                    else:
+                        self.vk.draw_indexed_indirect(
+                            vis_slot, self.ring_alphamask_indirect[cur_slot], 16, am_vis_draws, stride=20
+                        )
                 if want_outline_draw:
                     zero_push_scratch(self.push_scratch)
                     self.push_scratch[0] = 0
@@ -11036,11 +11208,22 @@ struct FlintAaaVulkanRenderer(Movable):
                     self.push_scratch[2] = bitcast[DType.uint32](jy_clip)
                     self.push_scratch[3] = UInt32(self.render_w)
                     self.push_scratch[4] = UInt32(self.render_h)
-                    self.vk.bind_graphics_pipeline(vis_slot, self.pipe_npr_outline_gfx, self.pipe_layout, self.desc_set, self.push_scratch)
+                    self.vk.bind_graphics_pipeline(vis_slot, self.pipe_npr_outline_gfx, self.pipe_layout, ds_outline, self.push_scratch)
                     self.vk.bind_index_buffer(vis_slot, self.buf_indices, 0, INDEX_TYPE_UINT32)
-                    self.vk.draw_indexed_indirect(
-                        vis_slot, self.ring_outline_indirect[cur_slot], 16, outline_vis_draws, stride=20
-                    )
+                    if do_sota_e_outline:
+                        self.vk.draw_indexed_indirect_count(
+                            vis_slot,
+                            self.ring_outline_indirect[cur_slot],
+                            16,
+                            self.ring_outline_indirect[cur_slot],
+                            0,
+                            sota_e_max_draws,
+                            stride=20,
+                        )
+                    else:
+                        self.vk.draw_indexed_indirect(
+                            vis_slot, self.ring_outline_indirect[cur_slot], 16, outline_vis_draws, stride=20
+                        )
                 if want_impostor_draw:
                     for imp in self.frame_impostor_draws:
                         zero_push_scratch(self.push_scratch)
@@ -11069,21 +11252,16 @@ struct FlintAaaVulkanRenderer(Movable):
                     PIPELINE_COMPUTE,
                     ACCESS_SHADER_READ,
                 )
-            # Refresh multi-mip Hi-Z pyramid once (no duplicate `_record_hiz_downsample` when `sota_geom.record_hiz_build` runs!)
-            if n_inst > 0 and self.enable_hiz_cull:
-                if self.sota_geom.use_cull():
-                    self.sota_geom.record_hiz_build(self.vk, vis_slot, ring_slot=cur_slot)
-                    self.hiz_valid = self.sota_geom.hiz_valid
-                else:
-                    self._record_hiz_downsample(vis_slot)
+            # Single-path `SotaGeometryGpu` multi-mip Hi-Z pyramid refresh
+            if n_inst > 0 and self.enable_hiz_cull and self.sota_geom.use_cull():
+                self.sota_geom.record_hiz_build(self.vk, vis_slot, ring_slot=cur_slot)
+                self.hiz_valid = self.sota_geom.hiz_valid
             if use_prof:
                 self.vk.write_timestamp(vis_slot, q_vb + 1, PIPELINE_BOTTOM)
 
             # VSM Mark Visible Virtual Shadow Pages (16k x 16k): Async Compute (`submit_side`) when available, else inline!
             f_side = 0
             if use_async_vsm:
-                if not single_cmd_buf:
-                    self.vk.memory_barrier2(vis_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
                 var f_vis = self.vk.submit_with_wait(vis_slot, self.vk.timeline, self.prev_submitted_fence, PIPELINE_TOP)
                 if f_vis == 0:
                     return False
@@ -11104,13 +11282,8 @@ struct FlintAaaVulkanRenderer(Movable):
                     return False
                 self.last_async_compute_submits += 1
 
-                if not single_cmd_buf:
-                    if not self.vk.wait(f_vis) or not self.vk.wait_side(f_side):
-                        return False
-                    f_side = 0
-                else:
-                    if not self.vk.begin_commands(cur_slot):
-                        return False
+                if not self.vk.begin_commands(cur_slot):
+                    return False
             elif vsm_active:
                 var q_vm = next_q
                 if use_prof:
@@ -11125,56 +11298,10 @@ struct FlintAaaVulkanRenderer(Movable):
                 )
                 if use_prof:
                     self.vk.write_timestamp(cur_slot, q_vm + 1, PIPELINE_BOTTOM)
-                self.vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
-
-            # Synchronous Frame-0 / Camera-Teleport VSM Page Readback (skipped in warmed-up single-command-buffer gameplay!)
-            if not single_cmd_buf:
-                if not use_async_vsm:
-                    self.vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
-                    var f_group_a = self.vk.submit_with_wait(cur_slot, self.vk.timeline, self.prev_submitted_fence, PIPELINE_TOP)
-                    self.prev_submitted_fence = 0
-                    if f_group_a == 0 or not self.vk.wait(f_group_a):
-                        return False
-                self.last_culled_meshlet_draws = Int(get32(self.buf_ldr_readback.cpu_address)) if self.buf_ldr_readback.cpu_address != 0 else 0
-                self.vsm_warmed_up = True
-
-                _ = external_call["memcpy", Int](Int(self.scratch_vsm_tbl.unsafe_ptr()), self.ring_vsm_table[cur_slot].cpu_address, VSM_TABLE_WORDS * 4)
-                var saved_reqs = List[Int]()
-                for v_i in range(16384):
-                    if self.scratch_vsm_tbl[16384 + v_i] != 0:
-                        saved_reqs.append(v_i)
-                var pages = self.vsm.process_requests(self.scratch_vsm_tbl)
-                # Preserve GPU-marked request flags in `ring_vsm_table` so the next static frame runs `single_cmd_buf = True` and hits cache!
-                for v_i in saved_reqs:
-                    self.scratch_vsm_tbl[16384 + v_i] = 1
-                _ = external_call["memcpy", Int](self.ring_vsm_table[cur_slot].cpu_address, Int(self.scratch_vsm_tbl.unsafe_ptr()), VSM_TABLE_WORDS * 4)
-                for pg in pages:
-                    vsm_allocs.append((pg.vx, pg.vy, pg.px, pg.py))
-                if len(vsm_allocs) > 0 and (self.last_culled_meshlet_draws > 0 or am_vis_draws > 0 or self.scratch_instanced_draws):
-                    var packed_vsm = self._pack_vsm_indirect_commands(cur_slot, n_inst, light_vp, vsm_allocs)
-                    vsm_draws = packed_vsm[0]
-                    vsm_page_offsets = packed_vsm[1].copy()
-                    vsm_page_counts = packed_vsm[2].copy()
-                    vsm_page_am_offsets = packed_vsm[3].copy()
-                    vsm_page_am_counts = packed_vsm[4].copy()
-                    sl_vsm_ind = packed_vsm[5]
-                    sl_vsm_pairs = packed_vsm[6]
-
-                if not self.vk.begin_commands(cur_slot):
-                    return False
-                if vsm_draws > 0:
-                    self.staging_ring.record_copy(self.vk, cur_slot, cur_slot, sl_vsm_ind, self.buf_vsm_indirect, 0)
-                    self.staging_ring.record_copy(self.vk, cur_slot, cur_slot, sl_vsm_pairs, self.ring_draw_pairs[cur_slot], (4 * self.max_draws) * 8)
-                    self.vk.memory_barrier2(
-                        cur_slot,
-                        PIPELINE_TRANSFER,
-                        Int(ACCESS_TRANSFER_WRITE),
-                        PIPELINE_DRAW_INDIRECT | PIPELINE_VERTEX_SHADER | PIPELINE_FRAGMENT_SHADER,
-                        Int(ACCESS_INDIRECT_READ | ACCESS_SHADER_READ),
-                    )
+                self.vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
 
             # ====================================================================
-            # PASS GROUP B: VSM Indirect Tile Raster + 2-Tier Lumen Surface-Cache +
+            # PASS GROUP B: Single-Path GPU VSM (`SotaShadowGpu`) + 2-Tier Lumen Surface-Cache +
             #               Deferred Multi-Lobe RT Shade + SVGF + OIT + Post + TSR v4!
             # ====================================================================
             if self.sota_shadow.gpu_active:
@@ -11183,35 +11310,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 )
                 self.last_vsm_dirty_pages = self.sota_shadow_gpu.dirty_last
             else:
-                self.last_vsm_dirty_pages = len(vsm_allocs)
-                if len(vsm_allocs) > 0:
-                    var any_vsm_am = False
-                    for am_c in vsm_page_am_counts:
-                        if am_c > 0:
-                            any_vsm_am = True
-                            break
-                    var pipe_vsm_am = self._ensure_vsm_alphamask_pipeline() if any_vsm_am else 0
-                    record_vsm_tile_raster_pass(
-                        self.vk,
-                        cur_slot,
-                        self.pipe_vsm_gfx,
-                        pipe_vsm_am,
-                        self.pipe_layout,
-                        self.desc_set,
-                        self.vsm_img,
-                        self.buf_vsm_indirect,
-                        use_vsm_casc_frame,
-                        vsm_allocs,
-                        vsm_page_offsets,
-                        vsm_page_counts,
-                        vsm_page_am_offsets,
-                        vsm_page_am_counts,
-                        self.push_scratch,
-                        use_prof,
-                        next_q,
-                        q_limit,
-                        prof_pairs,
-                    )
+                self.last_vsm_dirty_pages = 0
 
             # Live GPU `SotaAtmosphere` LUTs + Cloud-Attenuated GPU IBL (`#12`) BEFORE Deferred Shading!
             if run_sota_atmo:
@@ -11731,26 +11830,18 @@ struct FlintAaaVulkanRenderer(Movable):
                         prof_pairs,
                     )
                 elif self._ensure_glass_hzb_ssr_pipeline() != 0:
-                    zero_push_scratch(self.push_scratch)
-                    self.push_scratch[0] = UInt32(self.render_w)
-                    self.push_scratch[1] = UInt32(self.render_h)
-                    self.push_scratch[2] = bitcast[DType.uint32](Float32(24.0))
-                    self.push_scratch[3] = UInt32(0xFFFFFFFF)  # Live VisBuffer glass mode
-                    self.vk.dispatch_aaa(
+                    record_glass_hzb_ssr_pass(
+                        self.vk,
                         cmd_b,
                         self.pipe_glass_hzb_ssr,
                         self.pipe_layout,
                         self.desc_set,
+                        self.buf_hdr_out,
+                        self.buf_post_scratch,
+                        self.render_w,
+                        self.render_h,
+                        Float32(24.0),
                         self.push_scratch,
-                        (self.render_w + 7) // 8,
-                        (self.render_h + 7) // 8,
-                    )
-                    self.vk.memory_barrier2(
-                        cmd_b,
-                        PIPELINE_COMPUTE,
-                        Int(ACCESS_SHADER_WRITE),
-                        PIPELINE_COMPUTE,
-                        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
                     )
 
             var run_water = self.enable_water_plane and not self.furnace_white_dome
@@ -11832,30 +11923,21 @@ struct FlintAaaVulkanRenderer(Movable):
                     var sn_y = max(Float32(0.1), sn.y)
                     var slope_x = -sn.x / sn_y
                     var slope_z = -sn.z / sn_y
-                    zero_push_scratch(self.push_scratch)
-                    self.push_scratch[0] = UInt32(self.render_w)
-                    self.push_scratch[1] = UInt32(self.render_h)
-                    self.push_scratch[2] = bitcast[DType.uint32](Float32(1.0))
-                    self.push_scratch[3] = bitcast[DType.uint32](slope_x)
-                    self.push_scratch[4] = bitcast[DType.uint32](slope_z)
-                    self.push_scratch[5] = bitcast[DType.uint32](self.water_volume.scatter_rgb.x)
-                    self.push_scratch[6] = bitcast[DType.uint32](self.water_volume.scatter_rgb.y)
-                    self.push_scratch[7] = bitcast[DType.uint32](self.water_volume.scatter_rgb.z)
-                    self.vk.dispatch_aaa(
+                    record_water_hzb_underwater_pass(
+                        self.vk,
                         cmd_b,
                         self.pipe_water_hzb_underwater,
                         self.pipe_layout,
                         self.desc_set,
+                        self.buf_hdr_out,
+                        self.buf_post_scratch,
+                        self.render_w,
+                        self.render_h,
+                        Float32(1.0),
+                        slope_x,
+                        slope_z,
+                        self.water_volume.scatter_rgb,
                         self.push_scratch,
-                        (self.render_w + 7) // 8,
-                        (self.render_h + 7) // 8,
-                    )
-                    self.vk.memory_barrier2(
-                        cmd_b,
-                        PIPELINE_COMPUTE,
-                        Int(ACCESS_SHADER_WRITE),
-                        PIPELINE_COMPUTE,
-                        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
                     )
 
             # Opt-in Toroidal Rain-Puddle Ripples & Snow Accumulation Weather Surface (`aaa_weather_surface.mojo`)
@@ -12176,42 +12258,29 @@ struct FlintAaaVulkanRenderer(Movable):
                         self.vk.transition_image(cmd_b, self.tsr4_lock_a, LAYOUT_GENERAL, PIPELINE_COMPUTE, ACCESS_SHADER_READ, PIPELINE_COMPUTE, ACCESS_SHADER_WRITE)
                     var reset_tsr4 = camera_cut or not self.tsr4_history_valid or self.tsr_history_weight <= Float32(0.01) or self.furnace_white_dome
                     var alpha_tsr4 = Float32(1.0) if reset_tsr4 else max(Float32(0.04), Float32(1.0) - self.tsr_history_weight)
-                    var q_tsr4 = next_q
-                    if use_prof and q_tsr4 + 1 < q_limit:
-                        self.vk.write_timestamp(cmd_b, q_tsr4, PIPELINE_TOP)
-                        next_q += 2
-                        prof_pairs.append((String("FlintTsrV4ImageResolve"), q_tsr4))
-                    zero_push_scratch(self.push_scratch)
-                    self.push_scratch[0] = UInt32(self.render_w)
-                    self.push_scratch[1] = UInt32(self.render_h)
-                    self.push_scratch[2] = UInt32(self.output_w)
-                    self.push_scratch[3] = UInt32(self.output_h)
-                    self.push_scratch[4] = UInt32(1) if reset_tsr4 else UInt32(0)
-                    self.push_scratch[5] = bitcast[DType.uint32](alpha_tsr4)
-                    self.push_scratch[6] = bitcast[DType.uint32](Float32(0.05))
-                    self.push_scratch[7] = bitcast[DType.uint32](jx_px_cur)
-                    self.push_scratch[8] = bitcast[DType.uint32](jy_px_cur)
-                    self.push_scratch[9] = bitcast[DType.uint32](Float32(1.25))
-                    self.push_scratch[10] = bitcast[DType.uint32](
-                        Float32(0.0) if self.furnace_white_dome else max(Float32(0.0), min(Float32(1.0), self.tsr_sharpness))
-                    )
-                    self.vk.dispatch_aaa(
+                    var rcas_val = Float32(0.0) if self.furnace_white_dome else max(Float32(0.0), min(Float32(1.0), self.tsr_sharpness))
+                    record_tsr_v4_image_resolve_pass(
+                        self.vk,
                         cmd_b,
                         self.pipe_tsr4_resolve,
                         self.tsr4_pipe_layout,
                         self.tsr4_desc_sets[1 + par],
+                        self.render_w,
+                        self.render_h,
+                        self.output_w,
+                        self.output_h,
+                        reset_tsr4,
+                        alpha_tsr4,
+                        Float32(0.05),
+                        jx_px_cur,
+                        jy_px_cur,
+                        Float32(1.25),
+                        rcas_val,
                         self.push_scratch,
-                        (self.output_w + 7) // 8,
-                        (self.output_h + 7) // 8,
-                    )
-                    if use_prof and q_tsr4 + 1 < q_limit:
-                        self.vk.write_timestamp(cmd_b, q_tsr4 + 1, PIPELINE_BOTTOM)
-                    self.vk.memory_barrier2(
-                        cmd_b,
-                        PIPELINE_COMPUTE,
-                        Int(ACCESS_SHADER_WRITE),
-                        PIPELINE_COMPUTE,
-                        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+                        use_prof,
+                        next_q,
+                        q_limit,
+                        prof_pairs,
                     )
                     self.tsr4_parity = 1 - par
                     self.tsr4_history_valid = (
@@ -12432,6 +12501,13 @@ struct FlintAaaVulkanRenderer(Movable):
             if need_gfx_fallback:
                 has_direct_gfx = self._ensure_direct_present_pipelines(self.vk.swapchain_format)
         _ = self.emit_ssa_pass_barriers_via_recorder(cmd_b, 7, "DisplayTonemapUi")
+        var has_ui_glass = False
+        for ui_i in range(len(self.ui_draw_list.prims)):
+            if (self.ui_draw_list.prims[ui_i].header & UInt32(0xF)) == UInt32(PRIM_GLASS_LENS):
+                has_ui_glass = True
+                break
+        if has_ui_glass:
+            self._ensure_ui_glass_kawase_pipelines()
         var is_srgb_sw = (self.vk.swapchain_format == 50) or (self.vk.swapchain_format == 43)
         var direct_live = record_display_tonemap_and_ui_pass(
             self.vk,
@@ -12473,6 +12549,9 @@ struct FlintAaaVulkanRenderer(Movable):
             prof_pairs,
             self.hdr_peak_luminance_nits,
             self.hdr_paper_white_nits,
+            self.pipe_ui_glass_kawase,
+            self.pipe_ui_glass_kawase_direct,
+            has_ui_glass,
         )
 
         # Extended Linear scRGB `R16G16B16A16_SFLOAT` (`8` bytes/pixel `RGBA16F`, `1.0 = 80 nits`) Output Pack
@@ -13483,20 +13562,25 @@ struct FlintAaaVulkanRenderer(Movable):
             var rehydrated = False
             if rec_idx >= 0:
                 ref tr = saved_tex_recs[rec_idx]
-                var need_u8 = tr.width * tr.height * 4
+                var is_compressed = tr.vk_format != 0 and len(tr.mip_offsets) > 0 and len(tr.rgba8) > 0
+                var need_u8 = len(tr.rgba8) if is_compressed else (tr.width * tr.height * 4)
                 var usage = IMAGE_USAGE_TRANSFER_TARGET | IMAGE_USAGE_SAMPLED
-                if tr.color_attachment:
+                if tr.color_attachment and not is_compressed:
                     usage |= IMAGE_USAGE_COLOR_ATTACHMENT
-                var rimg = fresh.vk.create_image_2d(
-                    tr.width, tr.height, FORMAT_R8G8B8A8_SRGB if tr.srgb else FORMAT_R8G8B8A8_UNORM, usage, mip_levels=1
-                )
-                if rimg.image != 0 and len(tr.rgba8) >= need_u8:
+                var fmt_rec = tr.vk_format if is_compressed else (FORMAT_R8G8B8A8_SRGB if tr.srgb else FORMAT_R8G8B8A8_UNORM)
+                var mips_rec = len(tr.mip_offsets) if is_compressed else 1
+                var rimg = fresh.vk.create_image_2d(tr.width, tr.height, fmt_rec, usage, mip_levels=mips_rec)
+                if rimg.image != 0 and len(tr.rgba8) >= need_u8 and need_u8 > 0:
                     fresh._wait_cmd_slot0()
                     fresh.ensure_staging_capacity(need_u8)
                     if fresh.buf_staging.cpu_address != 0 and fresh.buf_staging.size >= need_u8 and fresh.vk.begin_commands(0):
                         _ = external_call["memcpy", Int](fresh.buf_staging.cpu_address, Int(tr.rgba8.unsafe_ptr()), need_u8)
                         fresh.vk.transition_image(0, rimg, LAYOUT_TRANSFER_TARGET, PIPELINE_TOP, 0, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE)
-                        fresh.vk.upload_image_mip(0, rimg, fresh.buf_staging, 0, 0, tr.width, tr.height)
+                        if is_compressed:
+                            for rm in range(mips_rec):
+                                fresh.vk.upload_image_mip(0, rimg, fresh.buf_staging, tr.mip_offsets[rm], rm, tr.mip_widths[rm], tr.mip_heights[rm])
+                        else:
+                            fresh.vk.upload_image_mip(0, rimg, fresh.buf_staging, 0, 0, tr.width, tr.height)
                         fresh.vk.transition_image(
                             0,
                             rimg,
@@ -13515,7 +13599,8 @@ struct FlintAaaVulkanRenderer(Movable):
                             fresh.bindless_vram_bytes[slot] = max(need_u8, rmem)
                             fresh.bindless_layouts_init[slot] = True
                             fresh.bindless_slot_generations[slot] = fresh._alloc_next_bindless_gen()
-                            fresh._write_or_queue_bindless(slot, fresh.samp_linear_clamp, rview)
+                            var samp_rec = fresh.samp_aniso16 if is_compressed else fresh.samp_linear_clamp
+                            fresh._write_or_queue_bindless(slot, samp_rec, rview)
                             rehydrated = True
                         else:
                             fresh.vk.destroy_image(rimg)
@@ -14027,12 +14112,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.cloud_altitude_km = Float32(1.65)
         self.cloud_thickness_km = Float32(2.50)
 
-        if self.pipe_meshlet_cull != 0:
-            self.vk.destroy_pipeline(self.pipe_meshlet_cull)
-            self.pipe_meshlet_cull = 0
-        if self.pipe_hiz_downsample != 0:
-            self.vk.destroy_pipeline(self.pipe_hiz_downsample)
-            self.pipe_hiz_downsample = 0
+        self.sota_e.shutdown(self.vk)
         if self.pipe_visbuffer_gfx != 0:
             self.vk.destroy_pipeline(self.pipe_visbuffer_gfx)
             self.pipe_visbuffer_gfx = 0
@@ -14167,6 +14247,12 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_ui_overlay_direct != 0:
             self.vk.destroy_pipeline(self.pipe_ui_overlay_direct)
             self.pipe_ui_overlay_direct = 0
+        if self.pipe_ui_glass_kawase != 0:
+            self.vk.destroy_pipeline(self.pipe_ui_glass_kawase)
+            self.pipe_ui_glass_kawase = 0
+        if self.pipe_ui_glass_kawase_direct != 0:
+            self.vk.destroy_pipeline(self.pipe_ui_glass_kawase_direct)
+            self.pipe_ui_glass_kawase_direct = 0
         if self.pipe_display_present_gfx != 0:
             self.vk.destroy_pipeline(self.pipe_display_present_gfx)
             self.pipe_display_present_gfx = 0
@@ -14234,6 +14320,9 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_2dgs_radix_scatter != 0:
             self.vk.destroy_pipeline(self.pipe_2dgs_radix_scatter)
             self.pipe_2dgs_radix_scatter = 0
+        if self.pipe_2dgs_tile_ranges != 0:
+            self.vk.destroy_pipeline(self.pipe_2dgs_tile_ranges)
+            self.pipe_2dgs_tile_ranges = 0
         if self.pipe_2dgs_raster != 0:
             self.vk.destroy_pipeline(self.pipe_2dgs_raster)
             self.pipe_2dgs_raster = 0
@@ -14408,26 +14497,23 @@ struct FlintAaaVulkanRenderer(Movable):
         self.ring_surfcache.clear()
         self.buf_surfcache = GpuBuffer()
 
-        for i in range(len(self.ring_vsm_table)):
-            if self.ring_vsm_table[i].size > 0:
-                self.vk.destroy_buffer(self.ring_vsm_table[i])
-        self.ring_vsm_table.clear()
-        self.buf_vsm_table = GpuBuffer()
-
         for i in range(len(self.ring_oit_staging)):
             if self.ring_oit_staging[i].size > 0:
                 self.vk.destroy_buffer(self.ring_oit_staging[i])
         self.ring_oit_staging.clear()
 
-        for i in range(len(self.ring_meshlet_worklist)):
-            if self.ring_meshlet_worklist[i].size > 0:
-                self.vk.destroy_buffer(self.ring_meshlet_worklist[i])
-        self.ring_meshlet_worklist.clear()
-
         for i in range(len(self.ring_draw_pairs)):
             if self.ring_draw_pairs[i].size > 0:
                 self.vk.destroy_buffer(self.ring_draw_pairs[i])
         self.ring_draw_pairs.clear()
+        for i in range(len(self.ring_draw_pairs_alpha)):
+            if self.ring_draw_pairs_alpha[i].size > 0:
+                self.vk.destroy_buffer(self.ring_draw_pairs_alpha[i])
+        self.ring_draw_pairs_alpha.clear()
+        for i in range(len(self.ring_draw_pairs_outline)):
+            if self.ring_draw_pairs_outline[i].size > 0:
+                self.vk.destroy_buffer(self.ring_draw_pairs_outline[i])
+        self.ring_draw_pairs_outline.clear()
 
         self.staging_ring.shutdown(self.vk)
 
@@ -14439,7 +14525,6 @@ struct FlintAaaVulkanRenderer(Movable):
         self.vk.destroy_buffer(self.buf_indices)
         self.vk.destroy_buffer(self.buf_meshlets)
         self.vk.destroy_buffer(self.buf_materials)
-        self.vk.destroy_buffer(self.buf_vsm_indirect)
         self.vk.destroy_buffer(self.buf_globals)
         self.vk.destroy_buffer(self.buf_history)
         self.vk.destroy_buffer(self.buf_oit_nodes)

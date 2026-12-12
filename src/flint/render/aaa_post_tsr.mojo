@@ -2515,7 +2515,7 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
          (5 HW bilinear taps instead of 80 SSBO loads + writes directly to `img_out` & `b_hdr`).
       2. Karis-tonemapped temporal accumulation (`c / (1 + luma(c))` -> blend -> inverse Karis).
       3. Persistent per-pixel sample-confidence & true 2-component octahedral normal lock (`b_hdr[6..7]`).
-      4. Reactive mask modulation, exact `visbuffer_vertex_shader`-matched Halton unjitter sign (`+jit_y`),
+      4. Reactive mask modulation, exact `visbuffer_vertex_shader`-matched Halton unjitter sign (`+jit_x`, `-jit_y`),
          and 3x3 neighborhood YCoCg variance clipping.
 
     Bindings (`BIND_TSR4_*`, compatible with `vk.create_aaa_layouts(2, 4, 0, False, 64, 2)`):
@@ -2570,9 +2570,9 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var u = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), inv_ow)
     var v = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), inv_oh)
 
-    # Halton sub-pixel unjittered coordinate aligned with `visbuffer_vertex_shader` (`+jx`, `+jy`)
+    # Halton sub-pixel unjittered coordinate aligned with `visbuffer_vertex_shader` (`+jx`, `-jy`)
     var u_cur = s.nclamp(s.fma(jit_x_px, inv_rw, u), s.float(0.0), s.float(1.0))
-    var v_cur = s.nclamp(s.fma(jit_y_px, inv_rh, v), s.float(0.0), s.float(1.0))
+    var v_cur = s.nclamp(s.fma(s.fneg(jit_y_px), inv_rh, v), s.float(0.0), s.float(1.0))
     var uv_cur = s.vec2(u_cur, v_cur)
 
     # Full 3x3 neighborhood sampling around unjittered current pixel for Blackman-Harris + YCoCg variance clipping
@@ -2768,14 +2768,13 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var coord = s.uvec2(dx, dy)
     s.image_write(img_out, coord, s.vec4(fin_r, fin_g, fin_b, eff_conf))
     s.image_write(img_lock, coord, s.vec4(eff_conf, cur_nx, cur_ny, cur_z))
-    # Direct writeback to `b_hdr` (zero `vk.copy_buffer` round-trip!) so Bloom/Exposure/Tonemap consume TSR v4 directly
+    # Direct writeback to `b_hdr` (zero `vk.copy_buffer` round-trip!) so Bloom/Exposure/Tonemap consume TSR v4 directly.
+    # Avoid overwriting `b_hdr[+6..+7]` during sub-native upscale so cross-workgroup reads of render-res `oct_nx/ny` stay race-free.
     var out_hb = s.imul(s.iadd(s.imul(dy, out_w), dx), s.uint(8))
     s.store_float(b_hdr, out_hb, fin_r)
     s.store_float(b_hdr, s.iadd(out_hb, s.uint(1)), fin_g)
     s.store_float(b_hdr, s.iadd(out_hb, s.uint(2)), fin_b)
     s.store_float(b_hdr, s.iadd(out_hb, s.uint(3)), cur_z)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(6)), cur_nx)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(7)), cur_ny)
     return s.finish()
 
 

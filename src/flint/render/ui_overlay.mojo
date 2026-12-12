@@ -483,6 +483,44 @@ def _emit_nine_slice_axis(
     return s.nclamp(s.load_f(out_uv), s.float(0.0), s.float(1.0))
 
 
+def _emit_sample_kawase_bilinear(
+    mut s: AaaSpirvModule,
+    b_post: UInt32,
+    mip_off: UInt32,
+    mip_w: UInt32,
+    mip_h: UInt32,
+    fx: UInt32,
+    fy: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Bilinear sample from a 4-float/pixel Dual-Kawase mip in `b_post` at half-res coords `(fx, fy)`."""
+    var max_x = s.isub(mip_w, s.uint(1))
+    var max_y = s.isub(mip_h, s.uint(1))
+    var cx = s.nclamp(fx, s.float(0.0), s.float_from_uint(max_x))
+    var cy = s.nclamp(fy, s.float(0.0), s.float_from_uint(max_y))
+    var x0 = s.saturate_uint(s.ffloor(cx))
+    var y0 = s.saturate_uint(s.ffloor(cy))
+    var x1 = s.umin(max_x, s.iadd(x0, s.uint(1)))
+    var y1 = s.umin(max_y, s.iadd(y0, s.uint(1)))
+    var tx = s.fsub(cx, s.float_from_uint(x0))
+    var ty = s.fsub(cy, s.float_from_uint(y0))
+    var omx = s.fsub(s.float(1.0), tx)
+    var omy = s.fsub(s.float(1.0), ty)
+    var w00 = s.fmul(omx, omy)
+    var w10 = s.fmul(tx, omy)
+    var w01 = s.fmul(omx, ty)
+    var w11 = s.fmul(tx, ty)
+
+    var p00 = s.iadd(mip_off, s.imul(s.iadd(s.imul(y0, mip_w), x0), s.uint(4)))
+    var p10 = s.iadd(mip_off, s.imul(s.iadd(s.imul(y0, mip_w), x1), s.uint(4)))
+    var p01 = s.iadd(mip_off, s.imul(s.iadd(s.imul(y1, mip_w), x0), s.uint(4)))
+    var p11 = s.iadd(mip_off, s.imul(s.iadd(s.imul(y1, mip_w), x1), s.uint(4)))
+
+    var r = s.fma(s.load_float(b_post, p00), w00, s.fma(s.load_float(b_post, p10), w10, s.fma(s.load_float(b_post, p01), w01, s.fmul(s.load_float(b_post, p11), w11))))
+    var g = s.fma(s.load_float(b_post, s.iadd(p00, s.uint(1))), w00, s.fma(s.load_float(b_post, s.iadd(p10, s.uint(1))), w10, s.fma(s.load_float(b_post, s.iadd(p01, s.uint(1))), w01, s.fmul(s.load_float(b_post, s.iadd(p11, s.uint(1))), w11))))
+    var b = s.fma(s.load_float(b_post, s.iadd(p00, s.uint(2))), w00, s.fma(s.load_float(b_post, s.iadd(p10, s.uint(2))), w10, s.fma(s.load_float(b_post, s.iadd(p01, s.uint(2))), w01, s.fmul(s.load_float(b_post, s.iadd(p11, s.uint(2))), w11))))
+    return (r, g, b)
+
+
 def aaa_ui_overlay_shader(
     direct_swapchain: Bool = False,
     swapchain_binding: Int = BIND_AAA_SWAPCHAIN_IMG,
@@ -491,7 +529,8 @@ def aaa_ui_overlay_shader(
     Push[0] = out_w, Push[1] = out_h, Push[2] = prim_count,
     Push[3] = prims_word_offset (in BIND_AAA_POST_SCRATCH),
     Push[4] = out_ldr_off (in BIND_AAA_HISTORY),
-    Push[5] = display_mode (0=AgX BGRA8 sRGB, 1=HDR10 ST.2084 PQ A2B10G10R10 @ 203 nits, 2=Linear->sRGB BGRA8).
+    Push[5] = display_mode (0=AgX BGRA8 sRGB, 1=HDR10 ST.2084 PQ A2B10G10R10 @ 203 nits, 2=Linear->sRGB BGRA8),
+    Push[9] = glass_kawase_mip_off (word offset in BIND_AAA_POST_SCRATCH of 2-mip Dual-Kawase half-res backdrop, or 0).
     """
     var s = AaaSpirvModule(
         MODEL_GL_COMPUTE,
@@ -519,6 +558,7 @@ def aaa_ui_overlay_shader(
     var disp_mode = s.push_word(5)
     var ui_time_sec = s.push_float(6)
     var ui_global_flags = s.push_word(8)
+    var glass_mip_off = s.push_word(9)
     var raw_pw_nits = s.push_float(12)
     var pw_nits = s.select_f(s.fgt(raw_pw_nits, s.float(1.0)), raw_pw_nits, s.float(203.0))
 
@@ -1562,13 +1602,39 @@ def aaa_ui_overlay_shader(
     var gl_disp_m = s.nmax(s.float(0.5), s.fsub(s.float(1.0), gl_disp))
     var gl_rblur = s.umin(s.uint(4), s.umax(s.uint(1), s.saturate_uint(s.fadd(s.fmul(u1, s.float(0.5)), s.float(0.5)))))
 
-    var rx_c = s.saturate_uint(s.nclamp(s.fsub(gl_gxf, s.fmul(gl_dx_g, gl_disp_p)), s.float(0.0), gl_max_gxf))
-    var ry_c = s.saturate_uint(s.nclamp(s.fsub(gl_gyf, s.fmul(gl_dy_g, gl_disp_p)), s.float(0.0), gl_max_gyf))
-    var gx_c = s.saturate_uint(s.nclamp(s.fsub(gl_gxf, gl_dx_g), s.float(0.0), gl_max_gxf))
-    var gy_c = s.saturate_uint(s.nclamp(s.fsub(gl_gyf, gl_dy_g), s.float(0.0), gl_max_gyf))
-    var bx_c = s.saturate_uint(s.nclamp(s.fsub(gl_gxf, s.fmul(gl_dx_g, gl_disp_m)), s.float(0.0), gl_max_gxf))
-    var by_c = s.saturate_uint(s.nclamp(s.fsub(gl_gyf, s.fmul(gl_dy_g, gl_disp_m)), s.float(0.0), gl_max_gyf))
+    var rx_f = s.nclamp(s.fsub(gl_gxf, s.fmul(gl_dx_g, gl_disp_p)), s.float(0.0), gl_max_gxf)
+    var ry_f = s.nclamp(s.fsub(gl_gyf, s.fmul(gl_dy_g, gl_disp_p)), s.float(0.0), gl_max_gyf)
+    var gx_f = s.nclamp(s.fsub(gl_gxf, gl_dx_g), s.float(0.0), gl_max_gxf)
+    var gy_f = s.nclamp(s.fsub(gl_gyf, gl_dy_g), s.float(0.0), gl_max_gyf)
+    var bx_f = s.nclamp(s.fsub(gl_gxf, s.fmul(gl_dx_g, gl_disp_m)), s.float(0.0), gl_max_gxf)
+    var by_f = s.nclamp(s.fsub(gl_gyf, s.fmul(gl_dy_g, gl_disp_m)), s.float(0.0), gl_max_gyf)
 
+    var rx_c = s.saturate_uint(rx_f)
+    var ry_c = s.saturate_uint(ry_f)
+    var gx_c = s.saturate_uint(gx_f)
+    var gy_c = s.saturate_uint(gy_f)
+    var bx_c = s.saturate_uint(bx_f)
+    var by_c = s.saturate_uint(by_f)
+
+    var gl_ref_r_v = s.fvar(s.float(0.0))
+    var gl_ref_g_v = s.fvar(s.float(0.0))
+    var gl_ref_b_v = s.fvar(s.float(0.0))
+    s.begin_if(s.ine(glass_mip_off, s.uint(0)))
+    # Fast 2-mip half/quarter-res Dual-Kawase frosted backdrop (bilinear chroma-dispersed lookup + sharp blend)
+    var kw_w = s.umax(s.uint(1), s.shr(out_w, s.uint(1)))
+    var kw_h = s.umax(s.uint(1), s.shr(out_h, s.uint(1)))
+    var kw_r = _emit_sample_kawase_bilinear(s, b_post, glass_mip_off, kw_w, kw_h, s.fmul(rx_f, s.float(0.5)), s.fmul(ry_f, s.float(0.5)))[0]
+    var kw_g = _emit_sample_kawase_bilinear(s, b_post, glass_mip_off, kw_w, kw_h, s.fmul(gx_f, s.float(0.5)), s.fmul(gy_f, s.float(0.5)))[1]
+    var kw_b = _emit_sample_kawase_bilinear(s, b_post, glass_mip_off, kw_w, kw_h, s.fmul(bx_f, s.float(0.5)), s.fmul(by_f, s.float(0.5)))[2]
+    var sharp_r = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, rx_c, ry_c)[0]
+    var sharp_g = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, gx_c, gy_c)[1]
+    var sharp_b = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, bx_c, by_c)[2]
+    var kw_t = s.nclamp(s.fmul(u1, s.float(1.0 / 6.0)), s.float(0.0), s.float(1.0))
+    var om_kw = s.fsub(s.float(1.0), kw_t)
+    s.store(gl_ref_r_v, s.fma(kw_r, kw_t, s.fmul(sharp_r, om_kw)))
+    s.store(gl_ref_g_v, s.fma(kw_g, kw_t, s.fmul(sharp_g, om_kw)))
+    s.store(gl_ref_b_v, s.fma(kw_b, kw_t, s.fmul(sharp_b, om_kw)))
+    s.begin_else()
     var rx_lo = s.select_u(s.uge(rx_c, gl_rblur), s.isub(rx_c, gl_rblur), s.uint(0))
     var rx_hi = s.umin(gl_max_gx, s.iadd(rx_c, gl_rblur))
     var ry_lo = s.select_u(s.uge(ry_c, gl_rblur), s.isub(ry_c, gl_rblur), s.uint(0))
@@ -1578,7 +1644,7 @@ def aaa_ui_overlay_shader(
     var lr2 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, rx_hi, ry_lo)[0]
     var lr3 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, rx_lo, ry_hi)[0]
     var lr4 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, rx_hi, ry_hi)[0]
-    var gl_ref_r = s.fma(lr0, s.float(0.32), s.fmul(s.fadd(s.fadd(lr1, lr2), s.fadd(lr3, lr4)), s.float(0.17)))
+    s.store(gl_ref_r_v, s.fma(lr0, s.float(0.32), s.fmul(s.fadd(s.fadd(lr1, lr2), s.fadd(lr3, lr4)), s.float(0.17))))
 
     var gx_lo = s.select_u(s.uge(gx_c, gl_rblur), s.isub(gx_c, gl_rblur), s.uint(0))
     var gx_hi = s.umin(gl_max_gx, s.iadd(gx_c, gl_rblur))
@@ -1589,7 +1655,7 @@ def aaa_ui_overlay_shader(
     var lg2 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, gx_hi, gy_lo)[1]
     var lg3 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, gx_lo, gy_hi)[1]
     var lg4 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, gx_hi, gy_hi)[1]
-    var gl_ref_g = s.fma(lg0, s.float(0.32), s.fmul(s.fadd(s.fadd(lg1, lg2), s.fadd(lg3, lg4)), s.float(0.17)))
+    s.store(gl_ref_g_v, s.fma(lg0, s.float(0.32), s.fmul(s.fadd(s.fadd(lg1, lg2), s.fadd(lg3, lg4)), s.float(0.17))))
 
     var bx_lo = s.select_u(s.uge(bx_c, gl_rblur), s.isub(bx_c, gl_rblur), s.uint(0))
     var bx_hi = s.umin(gl_max_gx, s.iadd(bx_c, gl_rblur))
@@ -1600,8 +1666,9 @@ def aaa_ui_overlay_shader(
     var lb2 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, bx_hi, by_lo)[2]
     var lb3 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, bx_lo, by_hi)[2]
     var lb4 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, bx_hi, by_hi)[2]
-    var gl_ref_b = s.fma(lb0, s.float(0.32), s.fmul(s.fadd(s.fadd(lb1, lb2), s.fadd(lb3, lb4)), s.float(0.17)))
-    _emit_blend_over(s, accum_r, accum_g, accum_b, gl_ref_r, gl_ref_g, gl_ref_b, cov_gl)
+    s.store(gl_ref_b_v, s.fma(lb0, s.float(0.32), s.fmul(s.fadd(s.fadd(lb1, lb2), s.fadd(lb3, lb4)), s.float(0.17))))
+    s.end_if()
+    _emit_blend_over(s, accum_r, accum_g, accum_b, s.load_f(gl_ref_r_v), s.load_f(gl_ref_g_v), s.load_f(gl_ref_b_v), cov_gl)
     s.end_if()
 
     # Glass body tint (already linearized + paper-white scaled for both HDR10 & scRGB by `_emit_ui_srgb_to_working`)
@@ -1698,9 +1765,12 @@ def aaa_ui_overlay_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAIN_IMG
 
 
 def aaa_ui_present_fragment_shader() -> List[UInt32]:
-    """Fullscreen `VK_KHR_dynamic_rendering` alpha-blended UI SDF fragment pass for non-storage swapchains."""
+    """Fullscreen `VK_KHR_dynamic_rendering` alpha-blended UI SDF fragment pass for non-storage swapchains.
+    When `is_hdr10_rt` and `Push[9] != 0`, decodes the tonemapped scene from `BIND_AAA_HISTORY[Push[4]]`,
+    blends UI in LINEAR Rec.2020 100-nit space, and PQ-encodes once (`alpha=1.0`) to eliminate PQ-space halos."""
     var s = AaaSpirvModule(MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS, enable_bindless=True, early_depth=False)
     var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
     var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
     var out_col = s.add_stage_io(STORAGE_OUTPUT, s.type_vec4, location=0, flat=False)
 
@@ -1709,10 +1779,13 @@ def aaa_ui_present_fragment_shader() -> List[UInt32]:
     var fgy = s.extract_f(fc, 1)
     var gx = s.saturate_uint(s.ffloor(fgx))
     var gy = s.saturate_uint(s.ffloor(fgy))
+    var out_w_f = s.push_word(0)
     var prim_cnt = s.push_word(2)
     var prims_off = s.push_word(3)
+    var out_ldr_off_f = s.push_word(4)
     var disp_mode_f = s.push_word(5)
     var ui_time_sec = s.push_float(6)
+    var has_hdr10_bg = s.ine(s.push_word(9), s.uint(0))
     var is_srgb_rt = s.ine(s.push_word(10), s.uint(0))
     var is_hdr10_rt = s.ieq(disp_mode_f, s.uint(1))
     var is_scrgb_rt = s.ieq(disp_mode_f, s.uint(3))
@@ -2036,14 +2109,38 @@ def aaa_ui_present_fragment_shader() -> List[UInt32]:
     var fr_v = s.fvar(lr_o)
     var fg_v = s.fvar(lg_o)
     var fb_v = s.fvar(lb_o)
+    var fa_v = s.fvar(fa)
     s.begin_if(is_hdr10_rt)
     var pw100_f = s.fdiv(pw_nits_f, s.float(100.0))
+    s.begin_if(s.logical_and(has_hdr10_bg, s.fgt(fa, s.float(1e-5))))
+    # Blend HDR10 UI in LINEAR Rec.2020 100-nit space over decoded scene BEFORE ST.2084 PQ encoding!
+    var bg_raw = s.load_word(b_hist, s.iadd(out_ldr_off_f, s.iadd(s.imul(gy, out_w_f), gx)))
+    var inv1023_f = s.float(1.0 / 1023.0)
+    var bg_pqr = s.fmul(s.float_from_uint(s.bit_and(bg_raw, s.uint(0x3FF))), inv1023_f)
+    var bg_pqg = s.fmul(s.float_from_uint(s.bit_and(s.shr(bg_raw, s.uint(10)), s.uint(0x3FF))), inv1023_f)
+    var bg_pqb = s.fmul(s.float_from_uint(s.bit_and(s.shr(bg_raw, s.uint(20)), s.uint(0x3FF))), inv1023_f)
+    var bg_r2020 = _emit_pq_eotf_100nits(s, bg_pqr)
+    var bg_g2020 = _emit_pq_eotf_100nits(s, bg_pqg)
+    var bg_b2020 = _emit_pq_eotf_100nits(s, bg_pqb)
+    var ar_p = s.load_f(acc_r)
+    var ag_p = s.load_f(acc_g)
+    var ab_p = s.load_f(acc_b)
+    var ui_r2020 = s.fmul(pw100_f, s.fma(ar_p, s.float(0.627404), s.fma(ag_p, s.float(0.329283), s.fmul(ab_p, s.float(0.043313)))))
+    var ui_g2020 = s.fmul(pw100_f, s.fma(ar_p, s.float(0.069097), s.fma(ag_p, s.float(0.919540), s.fmul(ab_p, s.float(0.011362)))))
+    var ui_b2020 = s.fmul(pw100_f, s.fma(ar_p, s.float(0.016391), s.fma(ag_p, s.float(0.088013), s.fmul(ab_p, s.float(0.895595)))))
+    var om_fa = s.fsub(s.float(1.0), fa)
+    s.store(fr_v, _emit_pq_oetf_100nits(s, s.fma(bg_r2020, om_fa, ui_r2020)))
+    s.store(fg_v, _emit_pq_oetf_100nits(s, s.fma(bg_g2020, om_fa, ui_g2020)))
+    s.store(fb_v, _emit_pq_oetf_100nits(s, s.fma(bg_b2020, om_fa, ui_b2020)))
+    s.store(fa_v, s.float(1.0))
+    s.begin_else()
     var r2020_f = s.fmul(pw100_f, s.fma(lr_o, s.float(0.627404), s.fma(lg_o, s.float(0.329283), s.fmul(lb_o, s.float(0.043313)))))
     var g2020_f = s.fmul(pw100_f, s.fma(lr_o, s.float(0.069097), s.fma(lg_o, s.float(0.919540), s.fmul(lb_o, s.float(0.011362)))))
     var b2020_f = s.fmul(pw100_f, s.fma(lr_o, s.float(0.016391), s.fma(lg_o, s.float(0.088013), s.fmul(lb_o, s.float(0.895595)))))
     s.store(fr_v, _emit_pq_oetf_100nits(s, r2020_f))
     s.store(fg_v, _emit_pq_oetf_100nits(s, g2020_f))
     s.store(fb_v, _emit_pq_oetf_100nits(s, b2020_f))
+    s.end_if()
     s.begin_else()
     s.begin_if(is_scrgb_rt)
     var scrgb_pw_f = s.fdiv(pw_nits_f, s.float(80.0))
@@ -2058,5 +2155,197 @@ def aaa_ui_present_fragment_shader() -> List[UInt32]:
     s.end_if()
     s.end_if()
     s.end_if()
-    emit(s.code, OP_STORE, out_col[1], s.vec4(s.load_f(fr_v), s.load_f(fg_v), s.load_f(fb_v), fa))
+    emit(s.code, OP_STORE, out_col[1], s.vec4(s.load_f(fr_v), s.load_f(fg_v), s.load_f(fb_v), s.load_f(fa_v)))
     return s.finish()
+
+
+def _emit_kawase_fetch_full_pixel(
+    mut s: AaaSpirvModule,
+    direct_swapchain: Bool,
+    swap_img: Tuple[UInt32, UInt32],
+    b_hist: UInt32,
+    src_off: UInt32,
+    src_w: UInt32,
+    is_hdr10: UInt32,
+    px: UInt32,
+    py: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Decode one full-res tonemapped backdrop pixel into UI overlay working space."""
+    var rr = s.fvar(s.float(0.0))
+    var rg = s.fvar(s.float(0.0))
+    var rb = s.fvar(s.float(0.0))
+    if direct_swapchain:
+        var v4 = s.image_read(swap_img, s.uvec2(px, py))
+        var vx = s.extract_f(v4, 0)
+        var vy = s.extract_f(v4, 1)
+        var vz = s.extract_f(v4, 2)
+        s.begin_if(is_hdr10)
+        s.store(rr, _emit_pq_eotf_100nits(s, vx))
+        s.store(rg, _emit_pq_eotf_100nits(s, vy))
+        s.store(rb, _emit_pq_eotf_100nits(s, vz))
+        s.begin_else()
+        s.store(rr, vx)
+        s.store(rg, vy)
+        s.store(rb, vz)
+        s.end_if()
+    else:
+        var raw = s.load_word(b_hist, s.iadd(src_off, s.iadd(s.imul(py, src_w), px)))
+        s.begin_if(is_hdr10)
+        var inv1023 = s.float(1.0 / 1023.0)
+        s.store(rr, _emit_pq_eotf_100nits(s, s.fmul(s.float_from_uint(s.bit_and(raw, s.uint(0x3FF))), inv1023)))
+        s.store(rg, _emit_pq_eotf_100nits(s, s.fmul(s.float_from_uint(s.bit_and(s.shr(raw, s.uint(10)), s.uint(0x3FF))), inv1023)))
+        s.store(rb, _emit_pq_eotf_100nits(s, s.fmul(s.float_from_uint(s.bit_and(s.shr(raw, s.uint(20)), s.uint(0x3FF))), inv1023)))
+        s.begin_else()
+        var inv255 = s.float(1.0 / 255.0)
+        s.store(rr, s.fmul(s.float_from_uint(s.bit_and(s.shr(raw, s.uint(16)), s.uint(0xFF))), inv255))
+        s.store(rg, s.fmul(s.float_from_uint(s.bit_and(s.shr(raw, s.uint(8)), s.uint(0xFF))), inv255))
+        s.store(rb, s.fmul(s.float_from_uint(s.bit_and(raw, s.uint(0xFF))), inv255))
+        s.end_if()
+    return (s.load_f(rr), s.load_f(rg), s.load_f(rb))
+
+
+def _emit_kawase_fetch_mip_pixel(
+    mut s: AaaSpirvModule,
+    b_post: UInt32,
+    src_off: UInt32,
+    src_w: UInt32,
+    px: UInt32,
+    py: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    var base = s.iadd(src_off, s.imul(s.iadd(s.imul(py, src_w), px), s.uint(4)))
+    return (
+        s.load_float(b_post, base),
+        s.load_float(b_post, s.iadd(base, s.uint(1))),
+        s.load_float(b_post, s.iadd(base, s.uint(2))),
+    )
+
+
+def aaa_ui_glass_kawase_shader(
+    direct_swapchain: Bool = False,
+    swapchain_binding: Int = BIND_AAA_SWAPCHAIN_IMG,
+) -> List[UInt32]:
+    """2-Mip Half/Quarter-Res Dual-Kawase Compute Liquid Glass Backdrop Filter (`group = 8 x 8`).
+
+    Push[0]=dst_w, Push[1]=dst_h, Push[2]=src_w, Push[3]=src_h,
+    Push[4]=src_off (full-res `b_hist` word offset for stage 0, or `b_post` mip offset for stages 1/2),
+    Push[5]=dst_off (`b_post` RGBA32F mip word offset),
+    Push[6]=stage (0=full->half Dual-Kawase downsample, 1=half->quarter downsample, 2=quarter->half Dual-Kawase 8-tap upsample),
+    Push[7]=disp_mode (1=HDR10 ST.2084 PQ decoded to linear Rec.2020 100-nit space before filtering).
+    """
+    var s = AaaSpirvModule(
+        MODEL_GL_COMPUTE,
+        group_width=8,
+        group_height=8,
+        push_words=AAA_PUSH_WORDS,
+        enable_storage_image_without_format=direct_swapchain,
+    )
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
+    var swap_img = (UInt32(0), UInt32(0))
+    if direct_swapchain:
+        swap_img = s.storage_image_2d(swapchain_binding, format=IMAGE_FORMAT_UNKNOWN)
+
+    var gx = s.invocation_axis(0)
+    var gy = s.invocation_axis(1)
+    var dst_w = s.push_word(0)
+    var dst_h = s.push_word(1)
+    var src_w = s.umax(s.uint(1), s.push_word(2))
+    var src_h = s.umax(s.uint(1), s.push_word(3))
+    var src_off = s.push_word(4)
+    var dst_off = s.push_word(5)
+    var stage = s.push_word(6)
+    var disp_mode = s.push_word(7)
+    s.return_if(s.logical_or(s.uge(gx, dst_w), s.uge(gy, dst_h)))
+
+    var is_hdr10 = s.ieq(disp_mode, s.uint(1))
+    var max_sx = s.isub(src_w, s.uint(1))
+    var max_sy = s.isub(src_h, s.uint(1))
+    var out_r = s.fvar(s.float(0.0))
+    var out_g = s.fvar(s.float(0.0))
+    var out_b = s.fvar(s.float(0.0))
+
+    s.begin_if(s.ieq(stage, s.uint(0)))
+    # Stage 0: Full -> Half-Res 5-tap Dual-Kawase downsample (center 0.5 + 4 diagonal corners 0.125)
+    var cx0 = s.umin(max_sx, s.shl(gx, s.uint(1)))
+    var cy0 = s.umin(max_sy, s.shl(gy, s.uint(1)))
+    var lx0 = s.select_u(s.ine(cx0, s.uint(0)), s.isub(cx0, s.uint(1)), s.uint(0))
+    var rx0 = s.umin(max_sx, s.iadd(cx0, s.uint(1)))
+    var ty0 = s.select_u(s.ine(cy0, s.uint(0)), s.isub(cy0, s.uint(1)), s.uint(0))
+    var by0 = s.umin(max_sy, s.iadd(cy0, s.uint(1)))
+    var c0 = _emit_kawase_fetch_full_pixel(s, direct_swapchain, swap_img, b_hist, src_off, src_w, is_hdr10, cx0, cy0)
+    var c1 = _emit_kawase_fetch_full_pixel(s, direct_swapchain, swap_img, b_hist, src_off, src_w, is_hdr10, lx0, ty0)
+    var c2 = _emit_kawase_fetch_full_pixel(s, direct_swapchain, swap_img, b_hist, src_off, src_w, is_hdr10, rx0, ty0)
+    var c3 = _emit_kawase_fetch_full_pixel(s, direct_swapchain, swap_img, b_hist, src_off, src_w, is_hdr10, lx0, by0)
+    var c4 = _emit_kawase_fetch_full_pixel(s, direct_swapchain, swap_img, b_hist, src_off, src_w, is_hdr10, rx0, by0)
+    s.store(out_r, s.fma(c0[0], s.float(0.5), s.fmul(s.fadd(s.fadd(c1[0], c2[0]), s.fadd(c3[0], c4[0])), s.float(0.125))))
+    s.store(out_g, s.fma(c0[1], s.float(0.5), s.fmul(s.fadd(s.fadd(c1[1], c2[1]), s.fadd(c3[1], c4[1])), s.float(0.125))))
+    s.store(out_b, s.fma(c0[2], s.float(0.5), s.fmul(s.fadd(s.fadd(c1[2], c2[2]), s.fadd(c3[2], c4[2])), s.float(0.125))))
+    s.begin_else()
+    s.begin_if(s.ieq(stage, s.uint(1)))
+    # Stage 1: Half -> Quarter-Res 5-tap Dual-Kawase downsample
+    var cx1 = s.umin(max_sx, s.shl(gx, s.uint(1)))
+    var cy1 = s.umin(max_sy, s.shl(gy, s.uint(1)))
+    var lx1 = s.select_u(s.ine(cx1, s.uint(0)), s.isub(cx1, s.uint(1)), s.uint(0))
+    var rx1 = s.umin(max_sx, s.iadd(cx1, s.uint(1)))
+    var ty1 = s.select_u(s.ine(cy1, s.uint(0)), s.isub(cy1, s.uint(1)), s.uint(0))
+    var by1 = s.umin(max_sy, s.iadd(cy1, s.uint(1)))
+    var d0 = _emit_kawase_fetch_mip_pixel(s, b_post, src_off, src_w, cx1, cy1)
+    var d1 = _emit_kawase_fetch_mip_pixel(s, b_post, src_off, src_w, lx1, ty1)
+    var d2 = _emit_kawase_fetch_mip_pixel(s, b_post, src_off, src_w, rx1, ty1)
+    var d3 = _emit_kawase_fetch_mip_pixel(s, b_post, src_off, src_w, lx1, by1)
+    var d4 = _emit_kawase_fetch_mip_pixel(s, b_post, src_off, src_w, rx1, by1)
+    s.store(out_r, s.fma(d0[0], s.float(0.5), s.fmul(s.fadd(s.fadd(d1[0], d2[0]), s.fadd(d3[0], d4[0])), s.float(0.125))))
+    s.store(out_g, s.fma(d0[1], s.float(0.5), s.fmul(s.fadd(s.fadd(d1[1], d2[1]), s.fadd(d3[1], d4[1])), s.float(0.125))))
+    s.store(out_b, s.fma(d0[2], s.float(0.5), s.fmul(s.fadd(s.fadd(d1[2], d2[2]), s.fadd(d3[2], d4[2])), s.float(0.125))))
+    s.begin_else()
+    # Stage 2: Quarter -> Half-Res 8-tap Dual-Kawase tent upsample (4 cardinal * 1/6 + 4 diagonal * 1/12)
+    var ux = s.fmul(s.fadd(s.float_from_uint(gx), s.float(0.5)), s.float(0.5))
+    var uy = s.fmul(s.fadd(s.float_from_uint(gy), s.float(0.5)), s.float(0.5))
+    var u_l = _emit_sample_kawase_bilinear(s, b_post, src_off, src_w, src_h, s.fsub(ux, s.float(1.0)), uy)
+    var u_r = _emit_sample_kawase_bilinear(s, b_post, src_off, src_w, src_h, s.fadd(ux, s.float(1.0)), uy)
+    var u_t = _emit_sample_kawase_bilinear(s, b_post, src_off, src_w, src_h, ux, s.fsub(uy, s.float(1.0)))
+    var u_b = _emit_sample_kawase_bilinear(s, b_post, src_off, src_w, src_h, ux, s.fadd(uy, s.float(1.0)))
+    var u_tl = _emit_sample_kawase_bilinear(s, b_post, src_off, src_w, src_h, s.fsub(ux, s.float(0.5)), s.fsub(uy, s.float(0.5)))
+    var u_tr = _emit_sample_kawase_bilinear(s, b_post, src_off, src_w, src_h, s.fadd(ux, s.float(0.5)), s.fsub(uy, s.float(0.5)))
+    var u_bl = _emit_sample_kawase_bilinear(s, b_post, src_off, src_w, src_h, s.fsub(ux, s.float(0.5)), s.fadd(uy, s.float(0.5)))
+    var u_br = _emit_sample_kawase_bilinear(s, b_post, src_off, src_w, src_h, s.fadd(ux, s.float(0.5)), s.fadd(uy, s.float(0.5)))
+    var w_card = s.float(1.0 / 6.0)
+    var w_diag = s.float(1.0 / 12.0)
+    s.store(
+        out_r,
+        s.fma(
+            s.fadd(s.fadd(u_l[0], u_r[0]), s.fadd(u_t[0], u_b[0])),
+            w_card,
+            s.fmul(s.fadd(s.fadd(u_tl[0], u_tr[0]), s.fadd(u_bl[0], u_br[0])), w_diag),
+        ),
+    )
+    s.store(
+        out_g,
+        s.fma(
+            s.fadd(s.fadd(u_l[1], u_r[1]), s.fadd(u_t[1], u_b[1])),
+            w_card,
+            s.fmul(s.fadd(s.fadd(u_tl[1], u_tr[1]), s.fadd(u_bl[1], u_br[1])), w_diag),
+        ),
+    )
+    s.store(
+        out_b,
+        s.fma(
+            s.fadd(s.fadd(u_l[2], u_r[2]), s.fadd(u_t[2], u_b[2])),
+            w_card,
+            s.fmul(s.fadd(s.fadd(u_tl[2], u_tr[2]), s.fadd(u_bl[2], u_br[2])), w_diag),
+        ),
+    )
+    s.end_if()
+    s.end_if()
+
+    var dst_base = s.iadd(dst_off, s.imul(s.iadd(s.imul(gy, dst_w), gx), s.uint(4)))
+    s.store_float(b_post, dst_base, s.load_f(out_r))
+    s.store_float(b_post, s.iadd(dst_base, s.uint(1)), s.load_f(out_g))
+    s.store_float(b_post, s.iadd(dst_base, s.uint(2)), s.load_f(out_b))
+    s.store_float(b_post, s.iadd(dst_base, s.uint(3)), s.float(1.0))
+    return s.finish()
+
+
+def aaa_ui_glass_kawase_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAIN_IMG) -> List[UInt32]:
+    """Direct-to-Swapchain 2-Mip Dual-Kawase Liquid Glass Backdrop Filter (`storage image2D`)."""
+    return aaa_ui_glass_kawase_shader(direct_swapchain=True, swapchain_binding=swapchain_binding)

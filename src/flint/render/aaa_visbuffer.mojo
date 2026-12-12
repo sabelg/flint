@@ -1002,3 +1002,260 @@ def hiz_depth_downsample_shader(hiz_mip_binding_base: Int = BIND_AAA_SWAPCHAIN_I
     s.end_if()
 
     return s.finish()
+
+
+# ============================================================================
+# 5. SPIR-V Vertex-Pull Unpacking for `PackedMeshletBuffer` (12 B/vert + 3 B/tri)
+# ============================================================================
+
+def emit_unpack_packed_meshlet_vertex(
+    mut s: AaaSpirvModule,
+    b_packed_meta: UInt32,
+    b_packed_verts: UInt32,
+    b_packed_micro_idx: UInt32,
+    meshlet_id: UInt32,
+    local_corner_idx: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]:
+    """Unpacks one quantized vertex from `PackedMeshletBuffer` GPU streams (`12 B/vert` + `3 B/tri`
+    uint8 micro-indices) returning `(pos_x, pos_y, pos_z, uv_u, uv_v)`.
+    - `b_packed_meta` (8 words/meshlet): `[0..2] aabb_min.xyz`, `[3..5] aabb_ext.xyz`,
+      `[6] vertex_offset`, `[7] (micro_index_byte_offset << 8) | tri_count`.
+    - `b_packed_verts` (3 words/vert = 12 B): `[0] (qy<<16)|qx`, `[1] (oct_ny<<24)|(oct_nx<<16)|qz`, `[2] f16_uv`."""
+    var m_base = s.imul(meshlet_id, s.uint(8))
+    var min_x = s.load_float(b_packed_meta, m_base)
+    var min_y = s.load_float(b_packed_meta, s.iadd(m_base, s.uint(1)))
+    var min_z = s.load_float(b_packed_meta, s.iadd(m_base, s.uint(2)))
+    var ext_x = s.load_float(b_packed_meta, s.iadd(m_base, s.uint(3)))
+    var ext_y = s.load_float(b_packed_meta, s.iadd(m_base, s.uint(4)))
+    var ext_z = s.load_float(b_packed_meta, s.iadd(m_base, s.uint(5)))
+    var vtx_off = s.load_word(b_packed_meta, s.iadd(m_base, s.uint(6)))
+    var mi_pack = s.load_word(b_packed_meta, s.iadd(m_base, s.uint(7)))
+    var mi_byte_off = s.shr(mi_pack, s.uint(8))
+
+    # Byte-unpack `UInt8` micro-index from packed 32-bit word stream
+    var byte_pos = s.iadd(mi_byte_off, local_corner_idx)
+    var idx_word = s.load_word(b_packed_micro_idx, s.shr(byte_pos, s.uint(2)))
+    var byte_shift = s.shl(s.bit_and(byte_pos, s.uint(3)), s.uint(3))
+    var local_v = s.bit_and(s.shr(idx_word, byte_shift), s.uint(0xFF))
+
+    var v_word_base = s.imul(s.iadd(vtx_off, local_v), s.uint(3))
+    var w0 = s.load_word(b_packed_verts, v_word_base)
+    var w1 = s.load_word(b_packed_verts, s.iadd(v_word_base, s.uint(1)))
+    var w2 = s.load_word(b_packed_verts, s.iadd(v_word_base, s.uint(2)))
+
+    var inv_u16 = s.float(1.0 / 65535.0)
+    var qx = s.float_from_uint(s.bit_and(w0, s.uint(0xFFFF)))
+    var qy = s.float_from_uint(s.shr(w0, s.uint(16)))
+    var qz = s.float_from_uint(s.bit_and(w1, s.uint(0xFFFF)))
+    var px = s.fma(s.fmul(qx, inv_u16), ext_x, min_x)
+    var py = s.fma(s.fmul(qy, inv_u16), ext_y, min_y)
+    var pz = s.fma(s.fmul(qz, inv_u16), ext_z, min_z)
+    var uv = s.unpack_f16x2(w2)
+    return (px, py, pz, uv[0], uv[1])
+
+
+def visbuffer_packed_meshlet_vertex_shader() -> List[UInt32]:
+    """Vertex-Pull VisBuffer64 Vertex Shader reading `PackedMeshletBuffer` (`12 B/vert` + `3 B/tri`
+    uint8 micro-indices) directly without unpacking to 48 B/vert + 12 B/tri on CPU."""
+    var s = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+    var b_packed_verts = s.buffer(BIND_AAA_VERTICES)
+    var b_packed_micro = s.buffer(BIND_AAA_INDICES)
+    var b_packed_meta = s.buffer(BIND_AAA_MESHLETS)
+    var b_instances = s.buffer(BIND_AAA_INSTANCES)
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_draw_pairs = s.buffer(BIND_AAA_DRAW_PAIRS)
+    var out_vis = s.add_stage_io(STORAGE_OUTPUT, s.type_uvec2, location=0, flat=True)
+
+    var corner_idx = s.vertex_index()
+    var draw_slot = s.instance_index()
+    var dp_off = s.imul(draw_slot, s.uint(2))
+    var inst_id = s.load_word(b_draw_pairs, dp_off)
+    var ml_id = s.load_word(b_draw_pairs, s.iadd(dp_off, s.uint(1)))
+
+    var inst_base = s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS)))
+    var mat_override = s.load_word(b_instances, s.iadd(inst_base, s.uint(34)))
+    var final_mat = s.bit_and(mat_override, s.uint(0xFFFF))
+
+    var unpacked = emit_unpack_packed_meshlet_vertex(
+        s, b_packed_meta, b_packed_verts, b_packed_micro, ml_id, corner_idx
+    )
+    var wp = emit_mat4_mul_point(s, b_instances, inst_base, unpacked[0], unpacked[1], unpacked[2])
+    var vp_off = s.push_word(0)
+    var clip = emit_mat4_mul_point(s, b_globals, vp_off, wp[0], wp[1], wp[2])
+
+    var jx = s.push_float(1)
+    var jy = s.push_float(2)
+    s.write_clip_position(s.fma(jx, clip[3], clip[0]), s.fma(jy, clip[3], clip[1]), clip[2], clip[3])
+
+    var pay0 = s.bit_or(
+        s.shl(s.bit_and(inst_id, s.uint(0x3FF)), s.uint(22)),
+        s.umin(s.iadd(ml_id, s.uint(1)), s.uint(0x3FFFFF)),
+    )
+    var pay1_base = s.bit_or(
+        s.shl(final_mat, s.uint(16)),
+        s.shl(s.bit_and(s.shr(inst_id, s.uint(10)), s.uint(0xFF)), s.uint(8)),
+    )
+    emit(s.code, OP_STORE, out_vis[1], s.uvec2(pay0, pay1_base))
+    return s.finish()
+
+
+# ============================================================================
+# 6. Compute Sub-Pixel Micro-Triangle `atomicMax` Software Rasterizer (Nanite SW)
+# ============================================================================
+
+def visbuffer_sw_micro_tri_raster_shader() -> List[UInt32]:
+    """Compute sub-pixel micro-triangle `atomicMax` VisBuffer64 rasterizer for sub-pixel clusters.
+    Dispatch `(cluster_count, 1, 1)` with workgroup `(128, 1, 1)` (1 thread per triangle <= 124).
+    Push constants:
+      [0] = render_w, [1] = render_h, [2] = cluster_count, [3] = draw_pairs_base,
+      [4] = jx_clip (f32), [5] = jy_clip (f32), [6] = vp_off (word offset in b_globals, 0=main).
+    Output SSBO (`BIND_AAA_POST_SCRATCH`): stride 3 UInt32 words per pixel `[depth_u32, pay0, pay1]`
+    updated atomically via Reverse-Z `OpAtomicUMax` on `depth_u32` (nearer = larger Reverse-Z!)."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=128, group_height=1, push_words=AAA_PUSH_WORDS)
+    var b_verts = s.buffer(BIND_AAA_VERTICES)
+    var b_indices = s.buffer(BIND_AAA_INDICES)
+    var b_meshlets = s.buffer(BIND_AAA_MESHLETS)
+    var b_instances = s.buffer(BIND_AAA_INSTANCES)
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_draw_pairs = s.buffer(BIND_AAA_DRAW_PAIRS)
+    var b_sw_vis = s.buffer(BIND_AAA_POST_SCRATCH)
+
+    var cluster_idx = s.workgroup_axis(0)
+    var tri_local = s.local_axis(0)
+    var render_w = s.push_word(0)
+    var render_h = s.push_word(1)
+    var cluster_cnt = s.push_word(2)
+    var dp_base = s.push_word(3)
+    var jx_clip = s.push_float(4)
+    var jy_clip = s.push_float(5)
+    var vp_off = s.push_word(6)
+
+    s.return_if(s.uge(cluster_idx, cluster_cnt))
+
+    var dp_off = s.imul(s.iadd(dp_base, cluster_idx), s.uint(2))
+    var inst_id = s.load_word(b_draw_pairs, dp_off)
+    var ml_id = s.load_word(b_draw_pairs, s.iadd(dp_off, s.uint(1)))
+
+    var ml_base = s.imul(ml_id, s.uint(12))
+    var first_tri = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(8)))
+    var tri_count = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(9)))
+    var ml_mat = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(11)))
+    s.return_if(s.uge(tri_local, tri_count))
+
+    var inst_base = s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS)))
+    var mat_override = s.load_word(b_instances, s.iadd(inst_base, s.uint(34)))
+    var mat_ov16 = s.bit_and(mat_override, s.uint(0xFFFF))
+    var final_mat = s.select_u(s.ieq(mat_ov16, s.uint(0xFFFF)), ml_mat, mat_ov16)
+
+    var tri_idx_base = s.imul(s.iadd(first_tri, tri_local), s.uint(3))
+    var i0 = s.load_word(b_indices, tri_idx_base)
+    var i1 = s.load_word(b_indices, s.iadd(tri_idx_base, s.uint(1)))
+    var i2 = s.load_word(b_indices, s.iadd(tri_idx_base, s.uint(2)))
+
+    var v0b = s.imul(i0, s.uint(12))
+    var v1b = s.imul(i1, s.uint(12))
+    var v2b = s.imul(i2, s.uint(12))
+
+    var w0 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_float(b_verts, v0b), s.load_float(b_verts, s.iadd(v0b, s.uint(1))), s.load_float(b_verts, s.iadd(v0b, s.uint(2))))
+    var w1 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_float(b_verts, v1b), s.load_float(b_verts, s.iadd(v1b, s.uint(1))), s.load_float(b_verts, s.iadd(v1b, s.uint(2))))
+    var w2 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_float(b_verts, v2b), s.load_float(b_verts, s.iadd(v2b, s.uint(1))), s.load_float(b_verts, s.iadd(v2b, s.uint(2))))
+
+    var c0 = emit_mat4_mul_point(s, b_globals, vp_off, w0[0], w0[1], w0[2])
+    var c1 = emit_mat4_mul_point(s, b_globals, vp_off, w1[0], w1[1], w1[2])
+    var c2 = emit_mat4_mul_point(s, b_globals, vp_off, w2[0], w2[1], w2[2])
+
+    # Reject triangles touching or behind the near plane (w <= 1e-4)
+    var eps_w = s.float(1e-4)
+    var behind = s.logical_or(s.fle(c0[3], eps_w), s.logical_or(s.fle(c1[3], eps_w), s.fle(c2[3], eps_w)))
+    s.return_if(behind)
+
+    var wf = s.float_from_uint(render_w)
+    var hf = s.float_from_uint(render_h)
+    var half_f = s.float(0.5)
+    var one_f = s.float(1.0)
+    var zero_f = s.float(0.0)
+
+    var iw0 = s.fdiv(one_f, c0[3])
+    var iw1 = s.fdiv(one_f, c1[3])
+    var iw2 = s.fdiv(one_f, c2[3])
+    var sx0 = s.fmul(s.fma(s.fmul(s.fma(jx_clip, c0[3], c0[0]), iw0), half_f, half_f), wf)
+    var sy0 = s.fmul(s.fsub(half_f, s.fmul(s.fmul(s.fma(jy_clip, c0[3], c0[1]), iw0), half_f)), hf)
+    var sz0 = s.fmul(c0[2], iw0)
+
+    var sx1 = s.fmul(s.fma(s.fmul(s.fma(jx_clip, c1[3], c1[0]), iw1), half_f, half_f), wf)
+    var sy1 = s.fmul(s.fsub(half_f, s.fmul(s.fmul(s.fma(jy_clip, c1[3], c1[1]), iw1), half_f)), hf)
+    var sz1 = s.fmul(c1[2], iw1)
+
+    var sx2 = s.fmul(s.fma(s.fmul(s.fma(jx_clip, c2[3], c2[0]), iw2), half_f, half_f), wf)
+    var sy2 = s.fmul(s.fsub(half_f, s.fmul(s.fmul(s.fma(jy_clip, c2[3], c2[1]), iw2), half_f)), hf)
+    var sz2 = s.fmul(c2[2], iw2)
+
+    # Signed 2x triangle area (screen-space CCW); reject degenerate / back-facing micro-tris
+    var e1x = s.fsub(sx1, sx0); var e1y = s.fsub(sy1, sy0)
+    var e2x = s.fsub(sx2, sx0); var e2y = s.fsub(sy2, sy0)
+    var area2 = s.fsub(s.fmul(e1x, e2y), s.fmul(e1y, e2x))
+    s.return_if(s.fle(s.fabs(area2), s.float(1e-6)))
+    var inv_area = s.fdiv(one_f, area2)
+
+    # Tight clamped integer pixel bounding box (sub-pixel micro-triangle fast path <= 16x16 px)
+    var max_wf = s.fsub(wf, one_f)
+    var max_hf = s.fsub(hf, one_f)
+    var bx0_f = s.nclamp(s.ffloor(s.nmin(sx0, s.nmin(sx1, sx2))), zero_f, max_wf)
+    var by0_f = s.nclamp(s.ffloor(s.nmin(sy0, s.nmin(sy1, sy2))), zero_f, max_hf)
+    var bx1_f = s.nclamp(s.ffloor(s.nmax(sx0, s.nmax(sx1, sx2))), zero_f, max_wf)
+    var by1_f = s.nclamp(s.ffloor(s.nmax(sy0, s.nmax(sy1, sy2))), zero_f, max_hf)
+
+    var min_x = s.uint_from_float(bx0_f)
+    var min_y = s.uint_from_float(by0_f)
+    var max_x = s.umin(s.uint_from_float(bx1_f), s.iadd(min_x, s.uint(15)))
+    var max_y = s.umin(s.uint_from_float(by1_f), s.iadd(min_y, s.uint(15)))
+
+    var pay0 = s.bit_or(
+        s.shl(s.bit_and(inst_id, s.uint(0x3FF)), s.uint(22)),
+        s.umin(s.iadd(ml_id, s.uint(1)), s.uint(0x3FFFFF)),
+    )
+    var pay1 = s.bit_or(
+        s.shl(final_mat, s.uint(16)),
+        s.bit_or(
+            s.shl(s.bit_and(s.shr(inst_id, s.uint(10)), s.uint(0xFF)), s.uint(8)),
+            s.bit_and(tri_local, s.uint(0xFF)),
+        ),
+    )
+
+    var py_var = s.uvar(min_y)
+    s.begin_loop()
+    var py = s.load_u(py_var)
+    s.break_if(s.ult(max_y, py))
+    var py_c = s.fadd(s.float_from_uint(py), half_f)
+
+    var px_var = s.uvar(min_x)
+    s.begin_loop()
+    var px = s.load_u(px_var)
+    s.break_if(s.ult(max_x, px))
+    var px_c = s.fadd(s.float_from_uint(px), half_f)
+
+    # Edge barycentric weights for pixel center `(px + 0.5, py + 0.5)`
+    var w0_e = s.fmul(s.fsub(s.fmul(s.fsub(sx2, sx1), s.fsub(py_c, sy1)), s.fmul(s.fsub(sy2, sy1), s.fsub(px_c, sx1))), inv_area)
+    var w1_e = s.fmul(s.fsub(s.fmul(s.fsub(sx0, sx2), s.fsub(py_c, sy2)), s.fmul(s.fsub(sy0, sy2), s.fsub(px_c, sx2))), inv_area)
+    var w2_e = s.fsub(one_f, s.fadd(w0_e, w1_e))
+    var inside = s.logical_and(
+        s.fge(w0_e, zero_f),
+        s.logical_and(s.fge(w1_e, zero_f), s.fge(w2_e, zero_f)),
+    )
+    s.begin_if(inside)
+    var z_interp = s.nclamp(s.fma(w0_e, sz0, s.fma(w1_e, sz1, s.fmul(w2_e, sz2))), zero_f, one_f)
+    var z_u32 = s.bitcast_uint(z_interp)
+    var pix_base = s.imul(s.iadd(s.imul(py, render_w), px), s.uint(3))
+    var prev_z = s.atomic_umax_word(b_sw_vis, pix_base, z_u32)
+    s.begin_if(s.ult(prev_z, z_u32))
+    s.store_word(b_sw_vis, s.iadd(pix_base, s.uint(1)), pay0)
+    s.store_word(b_sw_vis, s.iadd(pix_base, s.uint(2)), pay1)
+    s.end_if()
+    s.end_if()
+
+    s.store(px_var, s.iadd(px, s.uint(1)))
+    s.end_loop()
+
+    s.store(py_var, s.iadd(py, s.uint(1)))
+    s.end_loop()
+    return s.finish()

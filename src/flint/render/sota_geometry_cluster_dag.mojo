@@ -29,7 +29,13 @@ from flint.core.math import Vec3
 from flint.core.detsort import stable_order
 from flint.render.sota_perf_sort import sota_stable_order  # --- sota:perf hook --- radix sort, same order as stable_order
 from flint.assets.model import NativeMesh
-from flint.assets.meshlet import AaaGeometryPool, CookedMeshEntry, MeshLodSlice
+from flint.assets.meshlet import (
+    AaaGeometryPool,
+    CookedMeshEntry,
+    MeshLodSlice,
+    clusterize_triangles,
+    weld_positions,
+)
 from flint.core.jobs import JobPool
 from flint.core.ecs import run_parallel_ctx
 
@@ -162,168 +168,13 @@ def _tri_bounds(mesh: NativeMesh, tris: List[Int]) -> Tuple[Vec3, Float32]:
     return (c, sqrt(r2) * Float32(1.000001) + Float32(1e-7))
 
 
-def weld_positions(mesh: NativeMesh) -> Tuple[List[Int], Int]:
-    """Topology id per wedge: wedges with bit-identical positions share an id."""
-    var n = mesh.vertex_count()
-    var keys = List[Int](capacity=n)
-    for v in range(n):
-        var bx = Int(bitcast[DType.uint32](mesh.positions[v * 3]))
-        var by = Int(bitcast[DType.uint32](mesh.positions[v * 3 + 1]))
-        var bz = Int(bitcast[DType.uint32](mesh.positions[v * 3 + 2]))
-        var h = (bx * 73856093) ^ (by * 19349663) ^ (bz * 83492791)
-        keys.append(h & 0x3FFFFFFFFFFFFFFF)
-    var order = sota_stable_order(keys)
-    var pid = List[Int](length=n, fill=-1)
-    var next_id = 0
-    var i = 0
-    while i < n:
-        var j = i
-        while j < n and keys[order[j]] == keys[order[i]]:
-            j += 1
-        # exact compare inside the hash run
-        for a in range(i, j):
-            var va = order[a]
-            if pid[va] >= 0:
-                continue
-            pid[va] = next_id
-            for b in range(a + 1, j):
-                var vb = order[b]
-                if pid[vb] < 0 and mesh.positions[va * 3] == mesh.positions[vb * 3] and mesh.positions[va * 3 + 1] == mesh.positions[vb * 3 + 1] and mesh.positions[va * 3 + 2] == mesh.positions[vb * 3 + 2]:
-                    pid[vb] = next_id
-            next_id += 1
-        i = j
-    return (pid^, next_id)
-
-
 def _edge_key(a: Int, b: Int, n: Int) -> Int:
     return (min(a, b) * n + max(a, b))
 
 
-# ---------------------------------------------------------------------------------------------
-# Clusterization: adjacency region growing, <= 64 verts / <= 124 tris
-# ---------------------------------------------------------------------------------------------
-def clusterize_triangles(
-    mesh: NativeMesh, pid: List[Int], n_pid: Int, tris: List[Int], mut vstamp: List[Int], mut stamp_base: Int
-) -> List[List[Int]]:
-    """Splits a wedge-triplet list into clusters (each a wedge-triplet list). `vstamp` is a scratch array
-    sized to the wedge count; `stamp_base` is advanced so stamps never collide between calls."""
-    var out = List[List[Int]]()
-    var nt = len(tris) // 3
-    if nt == 0:
-        return out^
-    # triangle adjacency through shared pid edges
-    var ekeys = List[Int](capacity=nt * 3)
-    for t in range(nt):
-        for k in range(3):
-            var a = pid[tris[t * 3 + k]]
-            var b = pid[tris[t * 3 + (k + 1) % 3]]
-            ekeys.append(_edge_key(a, b, n_pid))
-    var eorder = sota_stable_order(ekeys)
-    var adj_cnt = List[Int](length=nt + 1, fill=0)
-    var i = 0
-    var ne = len(ekeys)
-    while i < ne:
-        var j = i
-        while j < ne and ekeys[eorder[j]] == ekeys[eorder[i]]:
-            j += 1
-        if j - i >= 2:
-            for a in range(i, j):
-                adj_cnt[eorder[a] // 3] += j - i - 1
-        i = j
-    var adj_off = List[Int](length=nt + 1, fill=0)
-    for t in range(nt):
-        adj_off[t + 1] = adj_off[t] + adj_cnt[t]
-    var adj = List[Int](length=adj_off[nt], fill=0)
-    var fillp = adj_off.copy()
-    i = 0
-    while i < ne:
-        var j = i
-        while j < ne and ekeys[eorder[j]] == ekeys[eorder[i]]:
-            j += 1
-        if j - i >= 2:
-            for a in range(i, j):
-                var ta = eorder[a] // 3
-                for b in range(i, j):
-                    if a != b:
-                        adj[fillp[ta]] = eorder[b] // 3
-                        fillp[ta] += 1
-        i = j
-
-    var cents = List[Vec3](capacity=nt)
-    for t in range(nt):
-        cents.append((_pos(mesh, tris[t * 3]) + _pos(mesh, tris[t * 3 + 1]) + _pos(mesh, tris[t * 3 + 2])) * Float32(1.0 / 3.0))
-    var morder = sota_stable_order(_morton_keys(cents))
-    var assigned = List[Bool](length=nt, fill=False)
-    var cursor = 0
-    var frontier = List[Int]()
-    while True:
-        while cursor < nt and assigned[morder[cursor]]:
-            cursor += 1
-        if cursor >= nt:
-            break
-        stamp_base += 1
-        var cid = stamp_base
-        var ctris = List[Int]()
-        var nverts = 0
-        var csum = Vec3()
-        frontier.clear()
-        var seed = morder[cursor]
-        frontier.append(seed)
-        while len(ctris) // 3 < SOTA_DAG_MAX_TRIS:
-            # pick best frontier triangle: fewest new vertices, then nearest to the cluster centroid
-            var best = -1
-            var best_new = 4
-            var best_d = Float32(1e30)
-            var cc = csum * (Float32(1.0) / Float32(max(1, len(ctris) // 3)))
-            var w = 0
-            for fi in range(len(frontier)):
-                var t = frontier[fi]
-                if assigned[t]:
-                    continue
-                frontier[w] = t
-                w += 1
-                var nn = 0
-                for k in range(3):
-                    var v = tris[t * 3 + k]
-                    if vstamp[v] != cid:
-                        nn += 1
-                # duplicates inside the tri (degenerate wedges) are rare; over-count is conservative
-                var d = (cents[t] - cc).length_squared() if len(ctris) > 0 else Float32(0.0)
-                if nn < best_new or (nn == best_new and d < best_d):
-                    best = t
-                    best_new = nn
-                    best_d = d
-            while len(frontier) > w:
-                _ = frontier.pop()
-            if best < 0:
-                # disconnected: continue with the next unassigned triangle in Morton order (spatially close)
-                if len(ctris) // 3 >= SOTA_DAG_MAX_TRIS // 2:
-                    break
-                var c2 = cursor
-                while c2 < nt and assigned[morder[c2]]:
-                    c2 += 1
-                if c2 >= nt:
-                    break
-                best = morder[c2]
-                best_new = 0
-                for k in range(3):
-                    if vstamp[tris[best * 3 + k]] != cid:
-                        best_new += 1
-            if nverts + best_new > SOTA_DAG_MAX_VERTS:
-                break
-            assigned[best] = True
-            for k in range(3):
-                var v = tris[best * 3 + k]
-                if vstamp[v] != cid:
-                    vstamp[v] = cid
-                    nverts += 1
-                ctris.append(v)
-            csum = csum + cents[best]
-            for a in range(adj_off[best], adj_off[best + 1]):
-                if not assigned[adj[a]]:
-                    frontier.append(adj[a])
-        out.append(ctris^)
-    return out^
+# Canonical `weld_positions` & `clusterize_triangles` are unified in `flint.assets.meshlet`
+# and re-exported above so `AaaGeometryPool`, `PackedMeshletBuffer`, `virtual_mesh_pack`,
+# and `ClusterDag` all share a single <=64v/124t clusterization implementation.
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1126,9 +977,9 @@ def dag_emit_order(dag: ClusterDag) -> List[Int]:
 def cook_cluster_dag_into_pool(
     mut pool: AaaGeometryPool, mesh: NativeMesh, material_id: Int, dag: ClusterDag
 ) -> Tuple[CookedMeshEntry, List[UInt32]]:
-    """Appends `mesh`'s vertices + every DAG cluster as a meshlet (LOD0 first). Legacy LOD words: LOD0 clusters
-    `[0, inf)`, coarser clusters `[inf, inf)` so the legacy culler draws exactly LOD0. Returns the entry and the
-    DAG records for meshlets `[entry.first_meshlet, entry.first_meshlet + entry.meshlet_count)`."""
+    """Appends `mesh`'s vertices + every DAG cluster as a meshlet (LOD0 first) plus canonical
+    `PackedMeshletBuffer` (`12 B/vert + 3 B/tri`) payloads. Returns the entry and the GPU DAG
+    records for meshlets `[entry.first_meshlet, entry.first_meshlet + entry.meshlet_count)`."""
     var entry = CookedMeshEntry()
     var records = List[UInt32]()
     if len(dag.clusters) == 0:
@@ -1137,23 +988,18 @@ def cook_cluster_dag_into_pool(
     var slot_v = pool.total_vertices()
     var slot_i = len(pool.index_words)
     var slot_m = len(pool.meshlets)
-    var empty_splat = List[UInt32]()
-    var s0 = pool._append_single_lod_geometry_ex(mesh, mesh_id, material_id, 0, Float32(0.0), Float32(65504.0), False, empty_splat)
-    # keep the packed vertices, drop the legacy meshlets/indices
-    while len(pool.index_words) > slot_i:
-        _ = pool.index_words.pop()
-    while len(pool.meshlets) > slot_m:
-        _ = pool.meshlets.pop()
-    while len(pool.meshlet_words) > slot_m * 12:
-        _ = pool.meshlet_words.pop()
+    var v_info = pool.append_vertices_only(mesh)
     var order = dag_emit_order(dag)
     var all_tris = List[Int]()
     var ranges = List[Int]()
+    var ordered_clusters = List[List[Int]](capacity=len(order))
     for ci in order:
         ranges.append(len(all_tris) // 3)
+        ordered_clusters.append(dag.clusters[ci].tris.copy())
         for v in dag.clusters[ci].tris:
             all_tris.append(v)
     ranges.append(len(all_tris) // 3)
+    pool.append_packed_clusters(mesh, ordered_clusters)
     var lod0_tris = 0
     for oi in range(len(order)):
         ref c = dag.clusters[order[oi]]
@@ -1161,13 +1007,13 @@ def cook_cluster_dag_into_pool(
         for t in range(ranges[oi], ranges[oi + 1]):
             tl.append(t)
         var se = Float32(0.0) if c.level == 0 else Float32(65504.0)
-        pool._emit_meshlet(mesh, all_tris, s0[0], mesh_id, material_id, mesh.double_sided, min(c.level, 3), se, Float32(65504.0), tl)
+        pool._emit_meshlet(mesh, all_tris, v_info[0], mesh_id, material_id, mesh.double_sided, min(c.level, 3), se, Float32(65504.0), tl)
         if c.level == 0:
             lod0_tris += c.tri_count()
     entry.mesh_id = mesh_id
     entry.material_id = material_id
-    entry.first_vertex = s0[0]
-    entry.vertex_count = s0[1]
+    entry.first_vertex = v_info[0]
+    entry.vertex_count = v_info[1]
     entry.first_index = slot_i
     entry.triangle_count = lod0_tris
     entry.first_meshlet = slot_m
@@ -1175,8 +1021,8 @@ def cook_cluster_dag_into_pool(
     entry.lod0_meshlet_count = dag.lod0_clusters
     entry.lod_count = 1
     entry.lods[0] = MeshLodSlice(slot_m, dag.lod0_clusters, lod0_tris, Float32(0.0))
-    entry.bounds_center = s0[6]
-    entry.bounds_radius = s0[7]
+    entry.bounds_center = v_info[2]
+    entry.bounds_radius = v_info[3]
     pool.meshes.append(entry.copy())
     pool._record_slot(slot_v, slot_i, slot_m)
     records = dag_pack_records(dag, order)

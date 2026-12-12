@@ -23,8 +23,9 @@ from flint.assets.meshlet import (
     AaaGeometryPool,
     CookedMeshEntry,
     MeshLodSlice,
-    _spatial_sort_triangles_sah,
+    clusterize_triangles,
     simplify_mesh_qem,
+    weld_positions,
 )
 from flint.assets.bc_compress import downsample_argb_2x, downsample_normals_2x, encode_bc5_normals, encode_bc7_rgba
 from flint.platform.os import env_now, get_time
@@ -178,7 +179,10 @@ def _cap_argb(tx: NativeTexture, cap_dim: Int) -> Tuple[List[UInt32], Int, Int]:
 
 
 def sota_prepare_texture(tx: NativeTexture, role: Int, cap_dim: Int) -> SotaPreparedTexture:
-    """Exactly the per-role pre-processing of `upload_native_model`, then the encode chain."""
+    """Exactly the per-role pre-processing of `upload_native_model`, then the encode chain.
+    Short-circuits immediately when `tx.has_gpu_mips()` is True (pre-compressed KTX2/BCn payload)."""
+    if tx.has_gpu_mips():
+        return SotaPreparedTexture()
     if tx.width <= 0 or tx.height <= 0 or len(tx.pixels) < tx.width * tx.height:
         return SotaPreparedTexture()
     var c = _cap_argb(tx, cap_dim)
@@ -321,6 +325,21 @@ struct _PrepCtx(Movable):
         self.mt_mesh = -1
 
 
+def _clusterize_indices_flat(mesh: NativeMesh) -> List[Int]:
+    var vc = mesh.vertex_count()
+    if vc <= 0 or len(mesh.indices) < 3:
+        return List[Int]()
+    var welded = weld_positions(mesh)
+    var vstamp = List[Int](length=vc, fill=0)
+    var stamp_base = 0
+    var clusters = clusterize_triangles(mesh, welded[0], welded[1], mesh.indices, vstamp, stamp_base)
+    var flat = List[Int](capacity=len(mesh.indices))
+    for ci in range(len(clusters)):
+        for v in clusters[ci]:
+            flat.append(v)
+    return flat^
+
+
 def _prep_worker(ctx_addr: Int, job: Int):
     var c = Pointer[_PrepCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
     var model = Pointer[NativeModel, ImmutAnyOrigin](unsafe_from_address=c[].model)
@@ -347,7 +366,7 @@ def _prep_worker(ctx_addr: Int, job: Int):
         hits[][job] = st.hits
         return
     if k == SOTA_PREP_SORT:
-        prep[].sorted[i] = _spatial_sort_triangles_sah(model[].meshes[i], model[].meshes[i].indices)
+        prep[].sorted[i] = _clusterize_indices_flat(model[].meshes[i])
         prep[].sorted_ready[i] = True
         return
     if k == SOTA_PREP_LODS:
@@ -363,14 +382,14 @@ def _prep_worker(ctx_addr: Int, job: Int):
 
 
 def _prep_lod_chain(mesh: NativeMesh, mut prep: SotaPreparedModel, i: Int):
-    """The LOD chain of `AaaGeometryPool._append_mesh_internal` (non-splat, build_lods, >= 32 tris), plus the
-    spatial sort `_append_single_lod_geometry_ex` would do on every level."""
+    """The LOD chain of `AaaGeometryPool._append_mesh_internal` (non-splat, build_lods, >= 32 tris), using
+    canonical `clusterize_triangles` order on every level."""
     var raw_tris = len(mesh.indices) // 3
     var levels = List[NativeMesh]()
     var errs = List[Float32]()
     var sorts = List[List[Int]]()
     errs.append(Float32(0.0))
-    sorts.append(_spatial_sort_triangles_sah(mesh, mesh.indices))
+    sorts.append(_clusterize_indices_flat(mesh))
     var cur_m = mesh.copy()
     var prev_err = Float32(0.0)
     for lvl in range(1, AAA_MAX_MESH_LODS):
@@ -383,7 +402,7 @@ def _prep_lod_chain(mesh: NativeMesh, mut prep: SotaPreparedModel, i: Int):
             break
         var mono_err = max(prev_err * Float32(1.65) + Float32(0.002), prev_err + simp[1])
         cur_m = simp[0].copy()
-        sorts.append(_spatial_sort_triangles_sah(simp[0], simp[0].indices))
+        sorts.append(_clusterize_indices_flat(simp[0]))
         levels.append(simp[0].copy())
         errs.append(mono_err)
         prev_err = mono_err
@@ -396,8 +415,7 @@ def _prep_lod_chain(mesh: NativeMesh, mut prep: SotaPreparedModel, i: Int):
 def sota_append_mesh_prepared(
     mut pool: AaaGeometryPool, mesh: NativeMesh, material_id: Int, mut prep: SotaPreparedModel, m: Int
 ) -> CookedMeshEntry:
-    """`pool.append_mesh(mesh, material_id, build_lods=True)` from a prepared LOD chain: the same emission
-    loop as `_append_mesh_internal`, with each level's sort handed over through `sota_next_sorted`."""
+    """`pool.append_mesh(mesh, material_id, build_lods=True)` from a prepared LOD chain."""
     prep.lods_ready[m] = False
     var entry = CookedMeshEntry()
     var mesh_id = len(pool.meshes)
@@ -410,8 +428,6 @@ def sota_append_mesh_prepared(
     for lvl in range(n_lods):
         var s_err = prep.lod_errs[m][lvl]
         var p_err = prep.lod_errs[m][lvl + 1] if (lvl + 1 < n_lods) else Float32(65504.0)
-        pool.sota_next_sorted = prep.lod_sorts[m][lvl].copy()
-        pool.sota_next_sorted_valid = True
         var sl: Tuple[Int, Int, Int, Int, Int, Int, Vec3, Float32]
         if lvl == 0:
             sl = pool._append_single_lod_geometry_ex(mesh, mesh_id, material_id, lvl, s_err, p_err, False, empty)
@@ -426,7 +442,6 @@ def sota_append_mesh_prepared(
             entry.lod0_meshlet_count = sl[5]
             entry.bounds_center = sl[6]
             entry.bounds_radius = sl[7]
-    pool.sota_next_sorted_valid = False
     entry.mesh_id = mesh_id
     entry.material_id = material_id
     entry.first_meshlet = first_ml_all

@@ -34,20 +34,25 @@ from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.shader_dsl import (
     BindlessTex2D,
     BufferRef,
-    GpuBool,
     GpuF32,
     GpuU32,
     GpuVec2,
     GpuVec3,
     ShaderDsl,
+    ShaderIrGraph,
+    ShaderIrOutput,
     abs_f,
     clamp_f,
+    floor_f,
     fma_f,
+    lower_ir_to_spirv,
     max_f,
+    min_u,
     mix_vec3,
     normalize,
     sin_f,
     sqrt_f,
+    validate_ir,
 )
 from flint.render.aaa_visbuffer import (
     AAA_MAX_BINDLESS,
@@ -659,7 +664,7 @@ struct StandardPbrMaterialNode(SurfaceMaterialNode):
 
         # 1. GPU Parallax Occlusion Mapping (4-step steep parallax raymarch via `height_slot`)
         dsl.if_then(hgt_slot.lt(UInt32(0xFFFF)))
-        var h_idx = GpuU32(dsl.mod_addr, dsl.raw_module()[].umin(hgt_slot.id, max_b.id))
+        var h_idx = min_u(hgt_slot, max_b)
         var vz_safe = max_f(abs_f(inputs.view_dir.z()), Float32(0.20))
         var du_step = (inputs.view_dir.x() / vz_safe) * dsl.f32(0.010)
         var dv_step = (inputs.view_dir.y() / vz_safe) * dsl.f32(0.010)
@@ -678,7 +683,7 @@ struct StandardPbrMaterialNode(SurfaceMaterialNode):
 
         dsl.if_then(alb_slot.lt(UInt32(0xFFFF)))
         var s_alb = bindless.sample_lod(
-            GpuU32(dsl.mod_addr, dsl.raw_module()[].umin(alb_slot.id, max_b.id)),
+            min_u(alb_slot, max_b),
             pom_uv,
             dsl.f32(0.0),
         )
@@ -688,7 +693,7 @@ struct StandardPbrMaterialNode(SurfaceMaterialNode):
 
         dsl.if_then(nrm_slot.lt(UInt32(0xFFFF)))
         var s_nrm = bindless.sample_lod(
-            GpuU32(dsl.mod_addr, dsl.raw_module()[].umin(nrm_slot.id, max_b.id)),
+            min_u(nrm_slot, max_b),
             pom_uv,
             dsl.f32(0.0),
         )
@@ -700,7 +705,7 @@ struct StandardPbrMaterialNode(SurfaceMaterialNode):
 
         dsl.if_then(orm_slot.lt(UInt32(0xFFFF)))
         var s_orm = bindless.sample_lod(
-            GpuU32(dsl.mod_addr, dsl.raw_module()[].umin(orm_slot.id, max_b.id)),
+            min_u(orm_slot, max_b),
             pom_uv,
             dsl.f32(0.0),
         )
@@ -711,7 +716,7 @@ struct StandardPbrMaterialNode(SurfaceMaterialNode):
         # 2. Bent-Normal Specular Micro-Occlusion (Lagarde cone-overlap via `bent_normal_slot`)
         dsl.if_then(bn_slot.lt(UInt32(0xFFFF)))
         var s_bn = bindless.sample_lod(
-            GpuU32(dsl.mod_addr, dsl.raw_module()[].umin(bn_slot.id, max_b.id)),
+            min_u(bn_slot, max_b),
             pom_uv,
             dsl.f32(0.0),
         )
@@ -729,7 +734,7 @@ struct StandardPbrMaterialNode(SurfaceMaterialNode):
         # 3. Auxiliary Channel (`aux_slot`: R=cavity AO, G=clearcoat mask)
         dsl.if_then(aux_slot.lt(UInt32(0xFFFF)))
         var s_aux = bindless.sample_lod(
-            GpuU32(dsl.mod_addr, dsl.raw_module()[].umin(aux_slot.id, max_b.id)),
+            min_u(aux_slot, max_b),
             pom_uv,
             dsl.f32(0.0),
         )
@@ -785,8 +790,8 @@ struct TriplanarWeatherMaterialNode(SurfaceMaterialNode):
         var wz = inputs.world_pos.z() * dsl.f32(0.25)
         var hx = wx * dsl.f32(1.1547005)
         var hz = wz - wx * dsl.f32(0.5773503)
-        var ix = GpuF32(dsl.mod_addr, dsl.raw_module()[].ffloor(hx.id))
-        var iz = GpuF32(dsl.mod_addr, dsl.raw_module()[].ffloor(hz.id))
+        var ix = floor_f(hx)
+        var iz = floor_f(hz)
         var fx = hx - ix
         var fz = hz - iz
         var h_off0_u = sin_f(ix * dsl.f32(12.9898) + iz * dsl.f32(78.233)) * dsl.f32(0.5)
@@ -806,7 +811,7 @@ struct TriplanarWeatherMaterialNode(SurfaceMaterialNode):
         )
         var wet_w = dsl.var_f32(dsl.f32(0.0))
         dsl.if_then(wm_slot.lt(UInt32(0xFFFF)))
-        var wm_idx = GpuU32(dsl.mod_addr, dsl.raw_module()[].umin(wm_slot.id, max_b.id))
+        var wm_idx = min_u(wm_slot, max_b)
         var wm_a = bindless.sample_lod(wm_idx, dsl.vec2(anti_u, anti_v), dsl.f32(0.0))
         var wm_b = bindless.sample_lod(wm_idx, dsl.vec2(anti_u + dsl.f32(0.37), anti_v + fz * dsl.f32(0.25)), dsl.f32(0.0))
         var wm_snow = clamp_f(fma_f(wm_b.x() - wm_a.x(), w_hex, wm_a.x()), 0.0, 1.0)
@@ -834,8 +839,8 @@ struct TriplanarWeatherMaterialNode(SurfaceMaterialNode):
         )
 
 
-def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> List[UInt32]:
-    """Compiles any `SurfaceMaterialNode` graph into a validated SPIR-V 1.5 compute evaluation kernel
+def compile_surface_material_ir[NodeT: SurfaceMaterialNode](node: NodeT, optimize: Bool = True) -> ShaderIrGraph:
+    """Lowers any `SurfaceMaterialNode` graph directly into a validated `ShaderIrGraph` via `ShaderIrBuilder`
     with `OpSpecConstant` (`SpecId 0 = enable_clearcoat`, `SpecId 1 = domain_override`)."""
     var dsl = ShaderDsl(
         MODEL_GL_COMPUTE,
@@ -843,11 +848,10 @@ def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> 
         group_height=8,
         push_words=AAA_PUSH_WORDS,
         enable_bindless=True,
+        ir_only=True,
     )
-    var spec_cc_id = dsl.raw_module()[].spec_constant_bool(0, True)
-    var spec_mode_id = dsl.raw_module()[].spec_constant_u32(1, 0)
-    var spec_cc = GpuBool(dsl.mod_addr, spec_cc_id)
-    var spec_mode = GpuU32(dsl.mod_addr, spec_mode_id)
+    var spec_cc = dsl.spec_constant_bool(0, True)
+    var spec_mode = dsl.spec_constant_u32(1, 0)
 
     var b_mats = dsl.buffer[MATERIAL_ASSET_WORDS](BIND_AAA_MATERIALS)
     var b_out = dsl.buffer[1](BIND_AAA_POST_SCRATCH)
@@ -908,7 +912,22 @@ def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> 
     b_out.store_f32(out_idx + UInt32(5), cc_out.get())
     b_out.store_f32(out_idx + UInt32(6), res.opacity)
     b_out.store_f32(out_idx + UInt32(7), abs_f(res.normal_ts.z()))
-    return dsl.finish()
+
+    var empty_outs = List[ShaderIrOutput]()
+    var ir = dsl.build_ir("surface_material_node", empty_outs)
+    if optimize:
+        _ = ir.optimize_ir()
+    return ir^
+
+
+def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> List[UInt32]:
+    """Compiles any `SurfaceMaterialNode` graph through `ShaderIrGraph` (`ShaderIrBuilder`) into a
+    validated SPIR-V 1.5 compute evaluation kernel with `OpSpecConstant` specialization."""
+    var ir = compile_surface_material_ir(node, optimize=True)
+    var vrep = validate_ir(ir)
+    if not vrep.valid:
+        return List[UInt32]()
+    return lower_ir_to_spirv(ir)
 
 
 def surface_material_spec_constants(

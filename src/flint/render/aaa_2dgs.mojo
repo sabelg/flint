@@ -37,12 +37,20 @@ from flint.render.shader_dsl import (
     clamp_f,
     dot,
     exp2_f,
+    floor_f,
     max_f,
     min_f,
     normalize,
     select_f,
     select_u,
     sqrt_f,
+)
+from flint.render.gpu_tile_sort import (
+    TILE_SORT_BLOCK_SIZE,
+    TILE_SORT_TILE_SIZE,
+    pack_tile_depth_key,
+    quantize_depth_u16,
+    tile_binned_radix_sort_cpu,
 )
 from flint.render.aaa_visbuffer import (
     AAA_ORTHO_HEIGHT_WORD,
@@ -73,6 +81,8 @@ comptime SURFEL_RADIX_BLOCK: Int = 64
 comptime SURFEL_RADIX_BUCKETS: Int = 16
 comptime SURFEL_DEFAULT_MAX_COUNT: Int = 4096
 comptime SURFEL_META_WORDS: Int = 64  # [0]=vis_count, [1..16]=global_hist, [17..32]=global_prefix
+comptime SURFEL_TILE_MAX_KEYS_MULT: Int = 4
+comptime SURFEL_TILE_MAX_TILES: Int = 32768  # Covers up to 4K (240x135 = 32,400) 16x16 tiles
 
 # Free reserved globals slot in `BIND_AAA_GLOBALS` ([3016..3783] is free)
 comptime AAA_GLOBALS_2DGS_WORD: Int = 3016  # 8 words: [0]=enabled, [1]=count, [2]=surfel_off, [3..7]=sort/meta offs
@@ -168,12 +178,13 @@ def surfel_2dgs_num_radix_blocks(max_surfels: Int) -> Int:
     return max(1, (max(1, max_surfels) + SURFEL_RADIX_BLOCK - 1) // SURFEL_RADIX_BLOCK)
 
 
-def surfel_2dgs_history_words(max_surfels: Int) -> Int:
-    """Total `UInt32`/`Float32` words needed in `BIND_AAA_HISTORY` for 2DGS buffers + radix sort scratch."""
+def surfel_2dgs_history_words(max_surfels: Int, max_tiles: Int = SURFEL_TILE_MAX_TILES) -> Int:
+    """Total `UInt32`/`Float32` words needed in `BIND_AAA_HISTORY` for 2DGS buffers + tile-binned radix sort scratch."""
     var cap = max(64, max_surfels)
-    var n_blk = surfel_2dgs_num_radix_blocks(cap)
-    # surfels (cap*16) + keys_a (cap) + vals_a (cap) + keys_b (cap) + vals_b (cap) + meta (64) + block_hist (n_blk*16) + block_off (n_blk*16)
-    return cap * (SURFEL_GPU_WORDS + 4) + SURFEL_META_WORDS + n_blk * SURFEL_RADIX_BUCKETS * 2
+    var key_cap = cap * SURFEL_TILE_MAX_KEYS_MULT
+    var n_blk = surfel_2dgs_num_radix_blocks(key_cap)
+    # surfels (cap*16) + keys_a/vals_a/keys_b/vals_b (key_cap*4) + meta (64) + block_hist/off (n_blk*32) + tile_ranges (max_tiles*2)
+    return cap * SURFEL_GPU_WORDS + key_cap * 4 + SURFEL_META_WORDS + n_blk * SURFEL_RADIX_BUCKETS * 2 + max(1, max_tiles) * 2
 
 
 def pack_surfels_flat(surfels: List[SurfelGpu]) -> List[Float32]:
@@ -363,9 +374,11 @@ def _emit_quat_basis(
 
 def surfel_2dgs_project_shader() -> List[UInt32]:
     """GPU Compute Shader (`group=64x1`, subgroups): frustum-cull 2DGS surfels and emit
-    sortable 32-bit front-to-back depth keys `(depth_key_u32, surfel_idx_u32)` into `BIND_AAA_HISTORY`.
+    sortable 32-bit front-to-back `(tile_id << 16 | depth16, surfel_idx)` pairs into `BIND_AAA_HISTORY`
+    when `Push[5] > 0` (`gpu_tile_sort` mode), or global 16-bit depth keys when `Push[5] == 0`.
 
-    Push[0]=surfel_count, Push[1]=surfel_off, Push[2]=keys_a_off, Push[3]=vals_a_off, Push[4]=meta_off.
+    Push[0]=surfel_count, Push[1]=surfel_off, Push[2]=keys_a_off, Push[3]=vals_a_off, Push[4]=meta_off,
+    Push[5]=render_w (0=legacy global sort), Push[6]=render_h, Push[7]=tiles_x, Push[8]=max_keys.
     """
     var dsl = ShaderDsl(
         MODEL_GL_COMPUTE,
@@ -382,6 +395,10 @@ def surfel_2dgs_project_shader() -> List[UInt32]:
     var keys_a_off = dsl.push_u32(2)
     var vals_a_off = dsl.push_u32(3)
     var meta_off = dsl.push_u32(4)
+    var render_w = dsl.push_u32(5)
+    var render_h = dsl.push_u32(6)
+    var tiles_x = dsl.push_u32(7)
+    var max_keys = dsl.push_u32(8)
 
     var gid = dsl.global_id_x()
     dsl.return_if(gid.ge(surfel_count))
@@ -438,14 +455,93 @@ def surfel_2dgs_project_shader() -> List[UInt32]:
     )
 
     dsl.if_then(visible)
-    var slot = b_hist.atomic_add(meta_off, dsl.u32(1))
     # Map depth `[0.05 .. 1024.0]` m -> sortable 16-bit depth key in `[0 .. 65535]` (front-to-back!)
     var z_scaled = clamp_f(z_lin * dsl.f32(64.0), Float32(0.0), Float32(65535.0))
-    var key_u = GpuU32(dsl.mod_addr, dsl.raw_module()[].uint_from_float(z_scaled.id))
-    b_hist.store_u32(keys_a_off + slot, key_u)
+    var d16_u = GpuU32(dsl.mod_addr, dsl.raw_module()[].uint_from_float(z_scaled.id)) & UInt32(0xFFFF)
+
+    dsl.if_then(render_w.ne(UInt32(0)) & render_h.ne(UInt32(0)) & tiles_x.ne(UInt32(0)))
+    # `gpu_tile_sort` 16x16 screen-tile expansion: emit `(tile_id << 16 | depth16, surfel_idx)` per covered tile
+    var wf = render_w.to_f32()
+    var hf = render_h.to_f32()
+    var inv_zx = dsl.f32(1.0) / max_f(z_scale * tan_hx, Float32(1.0e-4))
+    var inv_zy = dsl.f32(1.0) / max_f(z_scale * tan_hy, Float32(1.0e-4))
+    var ndc_cx = x_cam * inv_zx
+    var ndc_cy = y_cam * inv_zy
+    var rad_nx = r_bound * sec_x * inv_zx
+    var rad_ny = r_bound * sec_y * inv_zy
+    var px0_f = clamp_f((ndc_cx - rad_nx + dsl.f32(1.0)) * dsl.f32(0.5) * wf, dsl.f32(0.0), wf - dsl.f32(1.0))
+    var px1_f = clamp_f((ndc_cx + rad_nx + dsl.f32(1.0)) * dsl.f32(0.5) * wf, dsl.f32(0.0), wf - dsl.f32(1.0))
+    var py0_f = clamp_f((dsl.f32(1.0) - (ndc_cy + rad_ny)) * dsl.f32(0.5) * hf, dsl.f32(0.0), hf - dsl.f32(1.0))
+    var py1_f = clamp_f((dsl.f32(1.0) - (ndc_cy - rad_ny)) * dsl.f32(0.5) * hf, dsl.f32(0.0), hf - dsl.f32(1.0))
+    var mod = dsl.raw_module()
+    var min_tx = GpuU32(dsl.mod_addr, mod[].uint_from_float(floor_f(px0_f).id)) >> UInt32(4)
+    var max_tx = GpuU32(dsl.mod_addr, mod[].uint_from_float(floor_f(px1_f).id)) >> UInt32(4)
+    var min_ty = GpuU32(dsl.mod_addr, mod[].uint_from_float(floor_f(py0_f).id)) >> UInt32(4)
+    var max_ty = GpuU32(dsl.mod_addr, mod[].uint_from_float(floor_f(py1_f).id)) >> UInt32(4)
+
+    var ty_v = dsl.var_u32(min_ty)
+    dsl.begin_loop()
+    var ty_c = ty_v.get()
+    dsl.break_if(max_ty.lt(ty_c))
+    var tx_v = dsl.var_u32(min_tx)
+    dsl.begin_loop()
+    var tx_c = tx_v.get()
+    dsl.break_if(max_tx.lt(tx_c))
+    var t_slot = b_hist.atomic_add(meta_off, dsl.u32(1))
+    dsl.if_then(t_slot.lt(max_keys))
+    var tid = ty_c * tiles_x + tx_c
+    var tkey = ((tid & UInt32(0xFFFF)) << UInt32(16)) | d16_u
+    b_hist.store_u32(keys_a_off + t_slot, tkey)
+    b_hist.store_u32(vals_a_off + t_slot, gid)
+    dsl.end_if()
+    tx_v.set(tx_c + UInt32(1))
+    dsl.end_loop()
+    ty_v.set(ty_c + UInt32(1))
+    dsl.end_loop()
+    dsl.else_branch()
+    var slot = b_hist.atomic_add(meta_off, dsl.u32(1))
+    b_hist.store_u32(keys_a_off + slot, d16_u)
     b_hist.store_u32(vals_a_off + slot, gid)
     dsl.end_if()
+    dsl.end_if()
 
+    return dsl.finish()
+
+
+def surfel_2dgs_tile_ranges_shader() -> List[UInt32]:
+    """`gpu_tile_sort`-compatible 16x16 per-tile `[start, end)` range extractor in `BIND_AAA_HISTORY`.
+    Push[0]=keys_off, Push[1]=meta_off, Push[2]=num_tiles, Push[3]=ranges_off, Push[4]=max_keys."""
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=AAA_PUSH_WORDS)
+    var b_hist = dsl.buffer(BIND_AAA_HISTORY)
+    var keys_off = dsl.push_u32(0)
+    var meta_off = dsl.push_u32(1)
+    var num_tiles = dsl.push_u32(2)
+    var ranges_off = dsl.push_u32(3)
+    var max_keys = dsl.push_u32(4)
+
+    var gid = dsl.global_id_x()
+    var raw_n = b_hist.load_u32(meta_off)
+    var n = select_u(raw_n.lt(max_keys), raw_n, max_keys)
+    dsl.return_if(gid.ge(n))
+
+    var cur_tile = b_hist.load_u32(keys_off + gid) >> UInt32(16)
+    dsl.return_if(cur_tile.ge(num_tiles))
+
+    dsl.if_then(gid.eq(UInt32(0)))
+    b_hist.store_u32(ranges_off + cur_tile * UInt32(2), dsl.u32(0))
+    dsl.else_branch()
+    var prev_tile = b_hist.load_u32(keys_off + (gid - UInt32(1))) >> UInt32(16)
+    dsl.if_then(prev_tile.ne(cur_tile))
+    b_hist.store_u32(ranges_off + cur_tile * UInt32(2), gid)
+    dsl.if_then(prev_tile.lt(num_tiles))
+    b_hist.store_u32(ranges_off + prev_tile * UInt32(2) + UInt32(1), gid)
+    dsl.end_if()
+    dsl.end_if()
+    dsl.end_if()
+
+    dsl.if_then((gid + UInt32(1)).eq(n))
+    b_hist.store_u32(ranges_off + cur_tile * UInt32(2) + UInt32(1), n)
+    dsl.end_if()
     return dsl.finish()
 
 
@@ -468,6 +564,7 @@ def surfel_2dgs_radix_hist_shader() -> List[UInt32]:
     var meta_off = dsl.push_u32(1)
     var block_hist_off = dsl.push_u32(2)
     var bit_shift = dsl.push_u32(3)
+    var max_keys_h = dsl.push_u32(4)
 
     var m = dsl.raw_module()
     var gid = dsl.global_id_x()
@@ -480,7 +577,8 @@ def surfel_2dgs_radix_hist_shader() -> List[UInt32]:
     dsl.end_if()
     dsl.workgroup_barrier()
 
-    var vis_n = b_hist.load_u32(meta_off)
+    var raw_vis_n = b_hist.load_u32(meta_off)
+    var vis_n = select_u(max_keys_h.ne(UInt32(0)) & max_keys_h.lt(raw_vis_n), max_keys_h, raw_vis_n)
     var active = gid.lt(vis_n)
     var key = select_u(active, b_hist.load_u32(keys_in_off + select_u(active, gid, dsl.u32(0))), dsl.u32(0))
     var digit = (key >> bit_shift) & UInt32(0xF)
@@ -600,6 +698,7 @@ def surfel_2dgs_radix_scatter_shader() -> List[UInt32]:
     var meta_off = dsl.push_u32(4)
     var block_off_base = dsl.push_u32(5)
     var bit_shift = dsl.push_u32(6)
+    var max_keys_s = dsl.push_u32(7)
 
     var m = dsl.raw_module()
     var gid = dsl.global_id_x()
@@ -607,7 +706,8 @@ def surfel_2dgs_radix_scatter_shader() -> List[UInt32]:
     var wgid = GpuU32(dsl.mod_addr, m[].workgroup_axis(0))
 
     var sh_digits = dsl.shared_array_u32[SURFEL_RADIX_BLOCK]()
-    var vis_n = b_hist.load_u32(meta_off)
+    var raw_vis_n = b_hist.load_u32(meta_off)
+    var vis_n = select_u(max_keys_s.ne(UInt32(0)) & max_keys_s.lt(raw_vis_n), max_keys_s, raw_vis_n)
     var active = gid.lt(vis_n)
     var safe_gid = select_u(active, gid, dsl.u32(0))
     var key = select_u(active, b_hist.load_u32(keys_in + safe_gid), dsl.u32(0))
@@ -661,6 +761,8 @@ def surfel_2dgs_raster_shader() -> List[UInt32]:
     var surfel_off = dsl.push_u32(2)
     var vals_off = dsl.push_u32(3)
     var meta_off = dsl.push_u32(4)
+    var tiles_x = dsl.push_u32(5)
+    var ranges_off = dsl.push_u32(6)
 
     var gx = dsl.global_id_x()
     var gy = dsl.global_id_y()
@@ -668,6 +770,17 @@ def surfel_2dgs_raster_shader() -> List[UInt32]:
 
     var vis_n = b_hist.load_u32(meta_off)
     dsl.return_if(vis_n.eq(UInt32(0)))
+
+    var r_start_v = dsl.var_u32(dsl.u32(0))
+    var r_end_v = dsl.var_u32(vis_n)
+    dsl.if_then(tiles_x.ne(UInt32(0)) & ranges_off.ne(UInt32(0)))
+    var tid = (gy >> UInt32(4)) * tiles_x + (gx >> UInt32(4))
+    r_start_v.set(b_hist.load_u32(ranges_off + tid * UInt32(2)))
+    r_end_v.set(b_hist.load_u32(ranges_off + tid * UInt32(2) + UInt32(1)))
+    dsl.end_if()
+    var r_start = r_start_v.get()
+    var r_end = r_end_v.get()
+    dsl.return_if(r_start.ge(r_end))
 
     var pix = gy * w + gx
     var hdr_base = pix * UInt32(8)
@@ -740,11 +853,11 @@ def surfel_2dgs_raster_shader() -> List[UInt32]:
     var acc_nz = dsl.var_f32_const(0.0)
     var acc_z = dsl.var_f32_const(0.0)
 
-    var idx = dsl.var_u32(dsl.u32(0))
+    var idx = dsl.var_u32(r_start)
     dsl.begin_loop()
     var icur = idx.get()
     var t_cur = trans.get()
-    dsl.break_if(icur.ge(vis_n) | t_cur.lt(Float32(0.01)))
+    dsl.break_if(icur.ge(r_end) | t_cur.lt(Float32(0.01)))
 
     var sid = b_hist.load_u32(vals_off + icur)
     var sbase = surfel_off + sid * UInt32(SURFEL_GPU_WORDS)

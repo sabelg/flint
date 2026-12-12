@@ -40,6 +40,7 @@ from flint.render.shader_dsl import (
     IR_OP_FCLAMP,
     IR_OP_FDIV,
     IR_OP_FGE,
+    IR_OP_FLE,
     IR_OP_FGT,
     IR_OP_FLOOR,
     IR_OP_FLT,
@@ -559,6 +560,8 @@ def _emit_wgsl_inst(
         rhs = "(" + _ssa(ins.a) + " > " + _ssa(ins.b) + ")"
     elif op == IR_OP_FGE:
         rhs = "(" + _ssa(ins.a) + " >= " + _ssa(ins.b) + ")"
+    elif op == IR_OP_FLE:
+        rhs = "(" + _ssa(ins.a) + " <= " + _ssa(ins.b) + ")"
     elif op == IR_OP_LOGICAL_AND:
         rhs = "(" + _ssa(ins.a) + " && " + _ssa(ins.b) + ")"
     elif op == IR_OP_LOGICAL_OR:
@@ -1031,6 +1034,8 @@ def _emit_glsl_inst(
         rhs = "(" + _ssa(ins.a) + " > " + _ssa(ins.b) + ")"
     elif op == IR_OP_FGE:
         rhs = "(" + _ssa(ins.a) + " >= " + _ssa(ins.b) + ")"
+    elif op == IR_OP_FLE:
+        rhs = "(" + _ssa(ins.a) + " <= " + _ssa(ins.b) + ")"
     elif op == IR_OP_LOGICAL_AND:
         rhs = "(" + _ssa(ins.a) + " && " + _ssa(ins.b) + ")"
     elif op == IR_OP_LOGICAL_OR:
@@ -1794,7 +1799,7 @@ def emit_surface_wpo_wgsl(ir: ShaderIrGraph) -> String:
         s += "struct FlintAudioTelemetry {\n"
         s += "    data: array<vec4<f32>, 4>,\n"
         s += "};\n"
-        s += "@group(1) @binding(6) var<uniform> flint_audio: FlintAudioTelemetry;\n"
+        s += "@group(1) @binding(3) var<uniform> flint_audio: FlintAudioTelemetry;\n"
     s += "\nstruct FlintSurfaceIn {\n"
     s += "    world_pos: vec3<f32>,\n"
     s += "    local_pos: vec3<f32>,\n"

@@ -2161,15 +2161,15 @@ def test_render_features_glass_water_particles():
             blue_seen = c.z
         _assert(red_seen > blue_seen * 2.0, "the red wall shows through clear glass (r=" + String(red_seen) + " b=" + String(blue_seen) + ")")
         glass_note = "glass r=" + String(red_seen) + " b=" + String(blue_seen)
-    # Verify Phase 0+2 ring-buffering, multi-mip Hi-Z pyramid, async VSM boundary crossing, and live resize()
+    # Verify Phase 0+2 ring-buffering, single-path GPU VSM (`sota_shadow_gpu`), multi-mip Hi-Z pyramid, async VSM boundary crossing, and live resize()
     _assert(
         len(ren.ring_surfcache) == 2
-        and len(ren.ring_vsm_table) == 2
+        and ren.sota_shadow_gpu.buf.vk_buffer != 0
+        and ren.sota_shadow_gpu.buf.size > 0
         and len(ren.ring_oit_staging) == 2
         and ren.ring_surfcache[0].vk_buffer != ren.ring_surfcache[1].vk_buffer
-        and ren.ring_vsm_table[0].vk_buffer != ren.ring_vsm_table[1].vk_buffer
         and ren.ring_oit_staging[0].vk_buffer != ren.ring_oit_staging[1].vk_buffer,
-        "Per-slot ring-buffered surfcache, vsm_table, and oit_staging buffers are distinct",
+        "Per-slot ring-buffered surfcache, single-path GPU sota_shadow_gpu buffer, and oit_staging buffers are live",
     )
     _assert(
         ren.hiz_img.image != 0 and ren.hiz_mip_levels == compute_hiz_mip_levels(W, H) and ren.hiz_valid,
@@ -2461,9 +2461,9 @@ def test_f15_f16_f19_staging_aliasing_growth_and_direct_present(mut ren: FlintAa
     )
     _assert(
         ren.buf_globals.cpu_address != 0
-        and ren.ring_vsm_table[0].cpu_address != 0
+        and ren.sota_shadow_gpu.buf.cpu_address != 0
         and ren.buf_ldr_readback.cpu_address != 0,
-        "F15: Studio picking globals mirror + HOST_CACHED VSM & readback buffers remain mapped",
+        "F15: Studio picking globals mirror + single-path GPU VSM & readback buffers remain mapped",
     )
 
     # F16 checks: Aliased heaps + disjoint metrics + resize + async compute submit_side

@@ -48,6 +48,7 @@ from flint.render.shader_dsl import (
     IR_STAGE_VERTEX,
     IR_TYPE_F32,
     IR_TYPE_VEC3,
+    ShaderIrOutput,
     IR_TYPE_VEC4,
     SHADER_PARAM_MAX_FLOATS,
     GpuF32,
@@ -769,6 +770,104 @@ def test_v7_direct_shader_ir_v2_spine() raises:
     assert_false(bad_ty_rep.valid, "validate_ir must reject mismatched mat4_mul_vec4 operand types")
 
 
+def test_v9_single_path_ir_wgsl_bindings_and_lifo_validation() raises:
+    # 1. Verify ShaderDsl records directly into ShaderIrGraph (`build_ir()`) without reverse-lifting
+    var dsl = ShaderDsl(UInt32(5), group_width=8, group_height=8, push_words=4, ir_only=True)
+    var b_out = dsl.buffer(0)
+    var x = dsl.global_id_x()
+    var gain = dsl.push_f32(0)
+    var v = x.to_f32() * gain + Float32(1.0)
+    b_out.store_f32(x, v)
+    var direct_ir = dsl.build_ir("v9_direct_compute", List[ShaderIrOutput]())
+    assert_true(validate_ir(direct_ir).valid, "v9: direct ShaderDsl.build_ir() must validate")
+    assert_true(len(direct_ir.insts) >= 3, "v9: direct ShaderDsl.build_ir() must record IR ops directly")
+
+    # 2. Verify WGSL WPO emission has zero `@group(1) @binding(6)` collision (`flint_audio` vs `flint_orm_tex`)
+    var sh = SurfaceShader("v9_wpo_wgsl_bindings", _eval_v2_full_shader)
+    var wpo_wgsl = sh.compile_wpo_wgsl()
+    var first_b6 = wpo_wgsl.find("@group(1) @binding(6)")
+    if first_b6 >= 0:
+        var second_b6 = wpo_wgsl.find("@group(1) @binding(6)", first_b6 + 1)
+        assert_equal(second_b6, -1, "v9: emit_surface_wpo_wgsl must not duplicate @group(1) @binding(6)")
+    assert_true(validate_wgsl_source(wpo_wgsl).valid, "v9: WPO WGSL with non-colliding bindings must validate")
+
+    # 3. Verify SurfaceShader upgraded SPIR-V WPO vertex & forward-alpha fragment shaders validate
+    var wpo_spv = sh.compile_spirv_wpo_vertex()
+    assert_true(validate_spirv_module(wpo_spv).valid, "v9: upgraded WPO vertex SPIR-V must validate")
+    var alpha_spv = sh.compile_spirv_forward_alpha()
+    assert_true(validate_spirv_module(alpha_spv).valid, "v9: upgraded forward-alpha SPIR-V must validate")
+
+    # 4. Verify spirv_validate rejects non-LIFO / un-dominated merge blocks!
+    var bad_spv = List[UInt32]()
+    bad_spv.append(UInt32(0x07230203))  # magic
+    bad_spv.append(UInt32(0x00010500))  # v1.5
+    bad_spv.append(UInt32(0))
+    bad_spv.append(UInt32(16))          # bound
+    bad_spv.append(UInt32(0))
+    bad_spv.append((UInt32(2) << 16) | UInt32(17))  # OpCapability Shader
+    bad_spv.append(UInt32(1))
+    bad_spv.append((UInt32(3) << 16) | UInt32(14))  # OpMemoryModel Logical GLSL450
+    bad_spv.append(UInt32(0))
+    bad_spv.append(UInt32(1))
+    bad_spv.append((UInt32(5) << 16) | UInt32(15))  # OpEntryPoint GLCompute %4 "m"
+    bad_spv.append(UInt32(5))
+    bad_spv.append(UInt32(4))
+    bad_spv.append(UInt32(0x0000006D))
+    bad_spv.append(UInt32(0))
+    bad_spv.append((UInt32(2) << 16) | UInt32(19))  # %1 = OpTypeVoid
+    bad_spv.append(UInt32(1))
+    bad_spv.append((UInt32(3) << 16) | UInt32(33))  # %2 = OpTypeFunction %1
+    bad_spv.append(UInt32(2))
+    bad_spv.append(UInt32(1))
+    bad_spv.append((UInt32(2) << 16) | UInt32(20))  # %3 = OpTypeBool
+    bad_spv.append(UInt32(3))
+    bad_spv.append((UInt32(3) << 16) | UInt32(41))  # %10 = OpConstantTrue %3
+    bad_spv.append(UInt32(3))
+    bad_spv.append(UInt32(10))
+    bad_spv.append((UInt32(5) << 16) | UInt32(54))  # %4 = OpFunction %1 None %2
+    bad_spv.append(UInt32(1))
+    bad_spv.append(UInt32(4))
+    bad_spv.append(UInt32(0))
+    bad_spv.append(UInt32(2))
+    # Entry %5: outer OpSelectionMerge %8 -> BranchConditional %10 %6 %7
+    bad_spv.append((UInt32(2) << 16) | UInt32(248))  # OpLabel %5
+    bad_spv.append(UInt32(5))
+    bad_spv.append((UInt32(3) << 16) | UInt32(247))  # OpSelectionMerge %8 None
+    bad_spv.append(UInt32(8))
+    bad_spv.append(UInt32(0))
+    bad_spv.append((UInt32(4) << 16) | UInt32(250))  # OpBranchConditional %10 %6 %7
+    bad_spv.append(UInt32(10))
+    bad_spv.append(UInt32(6))
+    bad_spv.append(UInt32(7))
+    # Block %6: inner OpSelectionMerge %9 -> BranchConditional %10 %7 %8 (cross-nested: reaches %8 before %9!)
+    bad_spv.append((UInt32(2) << 16) | UInt32(248))  # OpLabel %6
+    bad_spv.append(UInt32(6))
+    bad_spv.append((UInt32(3) << 16) | UInt32(247))  # OpSelectionMerge %9 None
+    bad_spv.append(UInt32(9))
+    bad_spv.append(UInt32(0))
+    bad_spv.append((UInt32(4) << 16) | UInt32(250))  # OpBranchConditional %10 %7 %8
+    bad_spv.append(UInt32(10))
+    bad_spv.append(UInt32(7))
+    bad_spv.append(UInt32(8))
+    # Block %7 -> %8
+    bad_spv.append((UInt32(2) << 16) | UInt32(248))  # OpLabel %7
+    bad_spv.append(UInt32(7))
+    bad_spv.append((UInt32(2) << 16) | UInt32(249))  # OpBranch %8
+    bad_spv.append(UInt32(8))
+    # Block %8 (outer merge reached before inner merge %9!) -> %9
+    bad_spv.append((UInt32(2) << 16) | UInt32(248))  # OpLabel %8
+    bad_spv.append(UInt32(8))
+    bad_spv.append((UInt32(2) << 16) | UInt32(249))  # OpBranch %9
+    bad_spv.append(UInt32(9))
+    # Block %9: OpReturn (not dominated by inner header %6!)
+    bad_spv.append((UInt32(2) << 16) | UInt32(248))  # OpLabel %9
+    bad_spv.append(UInt32(9))
+    bad_spv.append((UInt32(1) << 16) | UInt32(253))  # OpReturn
+    bad_spv.append((UInt32(1) << 16) | UInt32(56))   # OpFunctionEnd
+    var lifo_rep = validate_spirv_module(bad_spv)
+    assert_false(lifo_rep.valid, "v9: spirv_validate must reject cross-nested / un-dominated merge blocks")
+
+
 def main() raises:
     print("[Flint v5] ShaderDsl v2 Multi-Target & Stylized Lookdev Suite")
     test_bindless_16bit_and_sample_grad_spirv()
@@ -785,4 +884,6 @@ def main() raises:
     print("  [PASS] (6) IR-first validation, i32/vec/stage dispatch & dead-output WPO slicing")
     test_v7_direct_shader_ir_v2_spine()
     print("  [PASS] (7) v7 Direct ShaderIrGraph v2 spine (mat4, storage images, stage I/O, mem2reg+CSE, CFG/type validation, WPO+alpha SPIR-V)")
+    test_v9_single_path_ir_wgsl_bindings_and_lifo_validation()
+    print("  [PASS] (8) v9 Single-path ShaderDsl->IR, zero WGSL binding-6 collision, WPO/alpha SPIR-V & LIFO/dominance validator")
     print("[Flint v5] ALL ShaderDsl v2 tests PASSED!")

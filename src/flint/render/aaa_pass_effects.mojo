@@ -142,6 +142,127 @@ def record_rt_glass_pass(
         vk.write_timestamp(cur_slot, q_gl + 1, PIPELINE_BOTTOM)
 
 
+def record_glass_hzb_ssr_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_glass_hzb_ssr: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    buf_hdr_out: GpuBuffer,
+    buf_post_scratch: GpuBuffer,
+    render_w: Int,
+    render_h: Int,
+    refract_px_scale: Float32,
+    mut push_scratch: List[UInt32],
+):
+    """Copies `buf_hdr_out` to `buf_post_scratch[AAA_POST_BLOOM_BASE]` and dispatches
+    race-free HZB SSR + Snell screen-space refractive glass."""
+    vk.memory_barrier2(
+        cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ)
+    )
+    vk.copy_buffer(
+        cur_slot,
+        buf_hdr_out,
+        0,
+        buf_post_scratch,
+        AAA_POST_BLOOM_BASE * 4,
+        render_w * render_h * 8 * 4,
+    )
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_TRANSFER,
+        Int(ACCESS_TRANSFER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(render_w)
+    push_scratch[1] = UInt32(render_h)
+    push_scratch[2] = bitcast[DType.uint32](refract_px_scale)
+    push_scratch[3] = UInt32(0xFFFFFFFF)  # Live VisBuffer glass mode
+    push_scratch[4] = UInt32(AAA_POST_BLOOM_BASE)
+    vk.dispatch_aaa(
+        cur_slot,
+        pipe_glass_hzb_ssr,
+        pipe_layout,
+        desc_set,
+        push_scratch,
+        (render_w + 7) // 8,
+        (render_h + 7) // 8,
+    )
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+
+
+def record_water_hzb_underwater_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_water_hzb_underwater: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    buf_hdr_out: GpuBuffer,
+    buf_post_scratch: GpuBuffer,
+    render_w: Int,
+    render_h: Int,
+    absorb_scale: Float32,
+    slope_x: Float32,
+    slope_z: Float32,
+    scatter_rgb: Vec3,
+    mut push_scratch: List[UInt32],
+):
+    """Copies `buf_hdr_out` to `buf_post_scratch[AAA_POST_BLOOM_BASE]` and dispatches
+    race-free sloped HZB water refraction + SSR + static motion vectors + underwater volume pass."""
+    vk.memory_barrier2(
+        cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ)
+    )
+    vk.copy_buffer(
+        cur_slot,
+        buf_hdr_out,
+        0,
+        buf_post_scratch,
+        AAA_POST_BLOOM_BASE * 4,
+        render_w * render_h * 8 * 4,
+    )
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_TRANSFER,
+        Int(ACCESS_TRANSFER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(render_w)
+    push_scratch[1] = UInt32(render_h)
+    push_scratch[2] = bitcast[DType.uint32](absorb_scale)
+    push_scratch[3] = bitcast[DType.uint32](slope_x)
+    push_scratch[4] = bitcast[DType.uint32](slope_z)
+    push_scratch[5] = bitcast[DType.uint32](scatter_rgb.x)
+    push_scratch[6] = bitcast[DType.uint32](scatter_rgb.y)
+    push_scratch[7] = bitcast[DType.uint32](scatter_rgb.z)
+    push_scratch[8] = UInt32(AAA_POST_BLOOM_BASE)
+    vk.dispatch_aaa(
+        cur_slot,
+        pipe_water_hzb_underwater,
+        pipe_layout,
+        desc_set,
+        push_scratch,
+        (render_w + 7) // 8,
+        (render_h + 7) // 8,
+    )
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+
+
 def record_water_refract_pass(
     mut vk: VulkanGpu,
     cur_slot: Int,

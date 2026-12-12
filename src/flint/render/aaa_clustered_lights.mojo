@@ -20,14 +20,17 @@ from flint.render.aaa_raytracing import emit_rt_shadow_query
 from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
 from flint.render.aaa_visbuffer import (
     AAA_PUSH_WORDS,
+    AAA_VIS_MATERIAL_WORDS,
     BIND_AAA_BRDF_LUT,
     BIND_AAA_CLUSTERS,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
     BIND_AAA_HISTORY,
     BIND_AAA_LTC_LUT,
+    BIND_AAA_MATERIALS,
     BIND_AAA_POST_SCRATCH,
     BIND_AAA_TLAS,
+    BIND_AAA_VIS_TEX,
     emit_camera_ray,
     emit_vec3_dot,
 )
@@ -1800,6 +1803,30 @@ def restir_di_spatial_pairwise_mis_cpu(
     return out
 
 
+def _emit_restir_load_mat_rm(
+    mut s: AaaSpirvModule,
+    vis_samp: Tuple[UInt32, UInt32],
+    b_materials: UInt32,
+    px: UInt32,
+    py: UInt32,
+) -> Tuple[UInt32, UInt32]:
+    """Fetch per-pixel `(roughness, metallic)` from `BIND_AAA_VIS_TEX` + `BIND_AAA_MATERIALS`."""
+    var vis_uv4 = s.texel_fetch_u2d(vis_samp, s.uvec2(px, py), s.uint(0))
+    var vis0 = s.extract_u(vis_uv4, 0)
+    var vis1 = s.extract_u(vis_uv4, 1)
+    var out_r = s.fvar(s.float(0.45))
+    var out_m = s.fvar(s.float(0.0))
+    s.begin_if(s.ine(vis0, s.uint(0)))
+    var mat_id = s.shr(vis1, s.uint(16))
+    var m_base = s.imul(mat_id, s.uint(UInt32(AAA_VIS_MATERIAL_WORDS)))
+    var r_raw = s.load_float(b_materials, s.iadd(m_base, s.uint(4)))
+    var m_raw = s.load_float(b_materials, s.iadd(m_base, s.uint(5)))
+    s.store(out_r, s.nclamp(r_raw, s.float(0.04), s.float(0.99)))
+    s.store(out_m, s.nclamp(m_raw, s.float(0.0), s.float(1.0)))
+    s.end_if()
+    return (s.load_f(out_r), s.load_f(out_m))
+
+
 def _emit_restir_eval_p_hat_spv(
     mut s: AaaSpirvModule,
     b_clusters: UInt32,
@@ -1814,10 +1841,11 @@ def _emit_restir_eval_p_hat_spv(
     vy: UInt32 = 0,
     vz: UInt32 = 0,
     rough: UInt32 = 0,
+    metallic: UInt32 = 0,
 ) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
     """Emit ReSTIR DI target PDF `p_hat` and light world position `(p_hat, lx, ly, lz)`.
     Handles Point, Spot (smooth cone falloff), Heitz LTC Rect & Tube Area lights (solid-angle +
-    front-facing culling), and GGX specular microfacet importance weighting."""
+    front-facing culling), and metallic-aware GGX specular microfacet importance weighting."""
     var l_off = s.iadd(s.uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)), s.imul(light_id, s.uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))))
     var lx = s.load_float(b_clusters, l_off)
     var ly = s.load_float(b_clusters, s.iadd(l_off, s.uint(1)))
@@ -1879,7 +1907,9 @@ def _emit_restir_eval_p_hat_spv(
     var spot_w = s.nclamp(s.fmul(s.fsub(cos_cone, p0_f), p1_f), s.float(0.0), s.float(1.0))
     s.store(atten, s.fmul(s.load_f(atten), s.fmul(spot_w, spot_w)))
     s.end_if()
-    var brdf_w = s.fvar(s.float(0.318309886))
+    var met_eff = s.nclamp(metallic, s.float(0.0), s.float(1.0)) if metallic != 0 else s.float(0.0)
+    var diff_w = s.fmul(s.fsub(s.float(1.0), met_eff), s.float(0.318309886))
+    var brdf_w = s.fvar(diff_w)
     if vx != 0 and vy != 0 and vz != 0:
         var hx = s.fadd(vx, ldx)
         var hy = s.fadd(vy, ldy)
@@ -1891,8 +1921,10 @@ def _emit_restir_eval_p_hat_spv(
         var a2 = s.fmul(alpha, alpha)
         var d_den = s.fma(s.fmul(ndoth, ndoth), s.fsub(a2, s.float(1.0)), s.float(1.0))
         var d_ggx = s.fdiv(a2, s.nmax(s.float(1e-5), s.fmul(s.float(3.14159265), s.fmul(d_den, d_den))))
-        # Add bounded GGX specular lobe into target PDF so glossy highlights prioritize specular-aligned lights
-        s.store(brdf_w, s.fma(s.nmin(d_ggx, s.float(16.0)), s.float(0.08), s.float(0.318309886)))
+        # Metallic-weighted bounded GGX specular lobe so metals & glossy surfaces sample specular-aligned lights
+        var f0_luma = s.fma(met_eff, s.float(0.96), s.float(0.04))
+        var spec_w = s.fmul(s.nmin(d_ggx, s.float(16.0)), s.fmul(f0_luma, s.float(0.25)))
+        s.store(brdf_w, s.fadd(diff_w, spec_w))
     s.store(p_val, s.fmul(s.fmul(luma, s.load_f(atten)), s.fmul(ndotl, s.load_f(brdf_w))))
     s.end_if()
     return (s.load_f(p_val), lx, ly, lz)
@@ -1912,9 +1944,11 @@ def restir_di_initial_ris_shader(enable_ray_query: Bool = True) -> List[UInt32]:
         enable_ray_query=enable_ray_query,
     )
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_materials = s.buffer(BIND_AAA_MATERIALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
     var b_hist = s.buffer(BIND_AAA_HISTORY)
+    var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
     var tlas_var: UInt32 = 0
     if enable_ray_query:
         tlas_var = s.acceleration_structure(BIND_AAA_TLAS)
@@ -1951,12 +1985,18 @@ def restir_di_initial_ris_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var nx = n_dec[0]
     var ny = n_dec[1]
     var nz = n_dec[2]
+    var rm_c = _emit_restir_load_mat_rm(s, vis_samp, b_materials, px, py)
+    var rough_c = rm_c[0]
+    var metal_c = rm_c[1]
 
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
     var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
     var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh), s.float(2.0)))
     var ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var vx = s.fneg(ray.direction[0])
+    var vy = s.fneg(ray.direction[1])
+    var vz = s.fneg(ray.direction[2])
     var fwd_x = s.load_float(b_globals, s.uint(36))
     var fwd_y = s.load_float(b_globals, s.uint(37))
     var fwd_z = s.load_float(b_globals, s.uint(38))
@@ -1995,7 +2035,9 @@ def restir_di_initial_ris_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     s.store(rng_v, h1[0])
     var pick = s.umod(h0[0], c_cnt)
     var cand_lid = s.load_word(b_clusters, s.iadd(list_base, pick))
-    var pe = _emit_restir_eval_p_hat_spv(s, b_clusters, cand_lid, wx, wy, wz, nx, ny, nz)
+    var pe = _emit_restir_eval_p_hat_spv(
+        s, b_clusters, cand_lid, wx, wy, wz, nx, ny, nz, vx, vy, vz, rough_c, metal_c
+    )
     var sw = s.fmul(pe[0], s.float_from_uint(c_cnt))
     var new_ws = s.fadd(s.load_f(res_wsum), sw)
     s.store(res_wsum, new_ws)
@@ -2048,9 +2090,11 @@ def restir_di_temporal_reuse_shader() -> List[UInt32]:
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_materials = s.buffer(BIND_AAA_MATERIALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
     var b_hist = s.buffer(BIND_AAA_HISTORY)
+    var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
@@ -2119,10 +2163,16 @@ def restir_di_temporal_reuse_shader() -> List[UInt32]:
         s.logical_and(s.ine(plid, s.uint(RESTIR_DI_EMPTY_LIGHT)), s.ine(pm_raw, s.uint(0))),
     )
     s.begin_if(disocc_ok)
+    var rm_c = _emit_restir_load_mat_rm(s, vis_samp, b_materials, px, py)
+    var rough_c = rm_c[0]
+    var metal_c = rm_c[1]
     var pm = s.umin(pm_raw, s.uint(RESTIR_MAX_M_TEMPORAL))
     var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
     var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh), s.float(2.0)))
     var ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var vx = s.fneg(ray.direction[0])
+    var vy = s.fneg(ray.direction[1])
+    var vz = s.fneg(ray.direction[2])
     var fwd_x = s.load_float(b_globals, s.uint(36))
     var fwd_y = s.load_float(b_globals, s.uint(37))
     var fwd_z = s.load_float(b_globals, s.uint(38))
@@ -2132,7 +2182,9 @@ def restir_di_temporal_reuse_shader() -> List[UInt32]:
     var wy = s.fma(ray.direction[1], t_hit, ray.origin[1])
     var wz = s.fma(ray.direction[2], t_hit, ray.origin[2])
 
-    var p_prev = _emit_restir_eval_p_hat_spv(s, b_clusters, plid, wx, wy, wz, nx, ny, nz)[0]
+    var p_prev = _emit_restir_eval_p_hat_spv(
+        s, b_clusters, plid, wx, wy, wz, nx, ny, nz, vx, vy, vz, rough_c, metal_c
+    )[0]
     var w_prev = s.fmul(s.fmul(p_prev, pucw), s.float_from_uint(pm))
     var new_ws = s.fadd(s.load_f(out_ws), w_prev)
     var new_m = s.iadd(s.load_u(out_m), pm)
@@ -2145,7 +2197,12 @@ def restir_di_temporal_reuse_shader() -> List[UInt32]:
     s.store(out_lid, plid)
     s.begin_else()
     s.begin_if(s.ine(s.load_u(out_lid), s.uint(RESTIR_DI_EMPTY_LIGHT)))
-    s.store(fin_pdf, _emit_restir_eval_p_hat_spv(s, b_clusters, s.load_u(out_lid), wx, wy, wz, nx, ny, nz)[0])
+    s.store(
+        fin_pdf,
+        _emit_restir_eval_p_hat_spv(
+            s, b_clusters, s.load_u(out_lid), wx, wy, wz, nx, ny, nz, vx, vy, vz, rough_c, metal_c
+        )[0],
+    )
     s.end_if()
     s.end_if()
     var den = s.fmul(s.float_from_uint(new_m), s.load_f(fin_pdf))
@@ -2169,10 +2226,12 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_materials = s.buffer(BIND_AAA_MATERIALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_hist = s.buffer(BIND_AAA_HISTORY)
     var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
     var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
     var brdf_lut = s.sampled_image_2d(BIND_AAA_BRDF_LUT)
     var ltc_lut = s.sampled_image_2d(BIND_AAA_LTC_LUT)
 
@@ -2209,11 +2268,17 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
     var nx = n_dec[0]
     var ny = n_dec[1]
     var nz = n_dec[2]
+    var rm_c = _emit_restir_load_mat_rm(s, vis_samp, b_materials, px, py)
+    var rough_c = rm_c[0]
+    var metal_c = rm_c[1]
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
     var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
     var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh), s.float(2.0)))
     var ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var vx_c = s.fneg(ray.direction[0])
+    var vy_c = s.fneg(ray.direction[1])
+    var vz_c = s.fneg(ray.direction[2])
     var fwd_x = s.load_float(b_globals, s.uint(36))
     var fwd_y = s.load_float(b_globals, s.uint(37))
     var fwd_z = s.load_float(b_globals, s.uint(38))
@@ -2228,7 +2293,12 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
     var center_ucw = s.load_f(out_ucw)
     var p_c_yc = s.fvar(s.float(0.0))
     s.begin_if(s.ine(center_lid, s.uint(RESTIR_DI_EMPTY_LIGHT)))
-    s.store(p_c_yc, _emit_restir_eval_p_hat_spv(s, b_clusters, center_lid, wx, wy, wz, nx, ny, nz)[0])
+    s.store(
+        p_c_yc,
+        _emit_restir_eval_p_hat_spv(
+            s, b_clusters, center_lid, wx, wy, wz, nx, ny, nz, vx_c, vy_c, vz_c, rough_c, metal_c
+        )[0],
+    )
     s.end_if()
 
     # Bitterli/Wyman Pairwise-MIS spatial reuse matching `restir_di_spatial_pairwise_mis_cpu`:
@@ -2273,10 +2343,16 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
             s.logical_and(s.ine(nlid, s.uint(RESTIR_DI_EMPTY_LIGHT)), s.ine(nm, s.uint(0))),
         )
         s.begin_if(tap_ok)
-        # Reconstruct neighbor world position `(nwx, nwy, nwz)` for exact Pairwise-MIS target PDFs
+        # Reconstruct neighbor world position `(nwx, nwy, nwz)` + material `(rough, metallic)` for exact Pairwise-MIS target PDFs
+        var rm_n = _emit_restir_load_mat_rm(s, vis_samp, b_materials, npx, npy)
+        var rough_n = rm_n[0]
+        var metal_n = rm_n[1]
         var n_ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(npx), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
         var n_ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(npy), s.float(0.5)), fh), s.float(2.0)))
         var n_ray = emit_camera_ray(s, b_globals, n_ndc_x, n_ndc_y)
+        var nvx = s.fneg(n_ray.direction[0])
+        var nvy = s.fneg(n_ray.direction[1])
+        var nvz = s.fneg(n_ray.direction[2])
         var n_cos_f = s.nmax(s.float(0.05), emit_vec3_dot(s, n_ray.direction[0], n_ray.direction[1], n_ray.direction[2], fwd_x, fwd_y, fwd_z))
         var n_t = s.fdiv(nz_l, n_cos_f)
         var nwx = s.fma(n_ray.direction[0], n_t, n_ray.origin[0])
@@ -2284,8 +2360,12 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
         var nwz = s.fma(n_ray.direction[2], n_t, n_ray.origin[2])
 
         var m_n_f = s.float_from_uint(nm)
-        var p_c_yn = _emit_restir_eval_p_hat_spv(s, b_clusters, nlid, wx, wy, wz, nx, ny, nz)[0]
-        var p_n_yn = _emit_restir_eval_p_hat_spv(s, b_clusters, nlid, nwx, nwy, nwz, nnx, nny, nnz)[0]
+        var p_c_yn = _emit_restir_eval_p_hat_spv(
+            s, b_clusters, nlid, wx, wy, wz, nx, ny, nz, vx_c, vy_c, vz_c, rough_c, metal_c
+        )[0]
+        var p_n_yn = _emit_restir_eval_p_hat_spv(
+            s, b_clusters, nlid, nwx, nwy, nwz, nnx, nny, nnz, nvx, nvy, nvz, rough_n, metal_n
+        )[0]
         var denom_n = s.nmax(s.float(1e-7), s.fma(p_c_yn, m_c_f, s.fmul(s.fmul(p_n_yn, m_n_f), k_f)))
         var mis_n = s.fdiv(s.fmul(p_n_yn, m_n_f), denom_n)
         var w_nb = s.fmul(s.fmul(mis_n, p_c_yn), nucw)
@@ -2299,7 +2379,12 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
 
         var p_n_yc = s.fvar(s.float(0.0))
         s.begin_if(s.ine(center_lid, s.uint(RESTIR_DI_EMPTY_LIGHT)))
-        s.store(p_n_yc, _emit_restir_eval_p_hat_spv(s, b_clusters, center_lid, nwx, nwy, nwz, nnx, nny, nnz)[0])
+        s.store(
+            p_n_yc,
+            _emit_restir_eval_p_hat_spv(
+                s, b_clusters, center_lid, nwx, nwy, nwz, nnx, nny, nnz, nvx, nvy, nvz, rough_n, metal_n
+            )[0],
+        )
         s.end_if()
         var denom_c = s.nmax(s.float(1e-7), s.fma(p_c_yc_v, m_c_f, s.fmul(s.fmul(s.load_f(p_n_yc), m_n_f), k_f)))
         var mis_c_i = s.fdiv(s.fmul(p_c_yc_v, m_c_f), denom_c)
@@ -2352,9 +2437,11 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
     var alb_r = s.select_f(is_demod, s.load_float(b_post, s.iadd(p_base, s.uint(3))), s.float(0.5))
     var alb_g = s.select_f(is_demod, s.load_float(b_post, s.iadd(p_base, s.uint(4))), s.float(0.5))
     var alb_b = s.select_f(is_demod, s.load_float(b_post, s.iadd(p_base, s.uint(5))), s.float(0.5))
-    var raw_rgh = s.load_float(b_hdr, s.iadd(h_base, s.uint(5)))
-    var rough_r = s.select_f(s.fgt(raw_rgh, s.float(0.01)), s.nclamp(raw_rgh, s.float(0.05), s.float(0.99)), s.float(0.45))
-    var metal_r = s.float(0.0)
+    var rough_r = rough_c
+    var metal_r = metal_c
+    var f0_r = s.fma(s.fsub(alb_r, s.float(0.04)), metal_r, s.float(0.04))
+    var f0_g = s.fma(s.fsub(alb_g, s.float(0.04)), metal_r, s.float(0.04))
+    var f0_b = s.fma(s.fsub(alb_b, s.float(0.04)), metal_r, s.float(0.04))
     var brdf_s = s.sample_2d_lod(brdf_lut, s.vec2(ndotv_r, rough_r), s.float(0.0))
     var lut_a = s.extract_f(brdf_s, 0)
     var lut_b = s.extract_f(brdf_s, 1)
@@ -2362,7 +2449,7 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
     var eval_c = emit_eval_single_cluster_light(
         s, b_clusters, ltc_lut, fin_lid, wx, wy, wz, nx, ny, nz, vx_r, vy_r, vz_r, ndotv_r,
         alb_r, alb_g, alb_b,
-        s.float(0.04), s.float(0.04), s.float(0.04), s.float(1.0),
+        f0_r, f0_g, f0_b, s.float(1.0),
         lut_a, lut_b, rough_r, metal_r,
     )
     var clamped_ucw = s.nmin(fin_ucw, s.float(32.0))

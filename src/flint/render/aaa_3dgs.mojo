@@ -68,7 +68,10 @@ comptime GS3D_CLOUD_WORDS: Int = 20      # 80 B/cloud: mat4(16)+visible(1)+max_s
 comptime GS3D_PROJ_WORDS: Int = 16       # 64 B/projected splat
 comptime GS3D_RADIX_BLOCK: Int = 128
 comptime GS3D_RADIX_BUCKETS: Int = 16
-comptime GS3D_META_WORDS: Int = 64       # [0] = visible_count
+comptime GS3D_META_WORDS: Int = 64       # [0] = visible_count, [1] = expanded_keys, [2..4] = VkDispatchIndirectCommand
+comptime GS3D_META_EXPANDED_KEYS_WORD: Int = 1
+comptime GS3D_META_INDIRECT_DISPATCH_WORD: Int = 2
+comptime GS3D_FLAG_SH16_PACKED: UInt32 = 2
 comptime GS3D_DEFAULT_MAX_COUNT: Int = 4096
 comptime GS3D_TILE_SIZE: Int = 16
 comptime GS3D_TILE_BATCH: Int = 128
@@ -1127,13 +1130,37 @@ def _emit_srgb_to_linear_ch(mut dsl: ShaderDsl, c: GpuF32) -> GpuF32:
     return select_f(clamped.le(Float32(0.04045)), low, high)
 
 
+def _emit_unpack_sh_q16_lane(mut dsl: ShaderDsl, packed: GpuU32, hi_lane: Bool) -> GpuF32:
+    """Decode signed 16-bit fixed-point SH/quat coefficient in `[-GS3D_SH16_RANGE, +GS3D_SH16_RANGE]`."""
+    var bits = (packed >> UInt32(16)) if hi_lane else (packed & UInt32(0xFFFF))
+    var raw_f = bits.to_f32()
+    var signed_f = select_f(bits.ge(UInt32(32768)), raw_f - dsl.f32(65536.0), raw_f)
+    return signed_f * dsl.f32(GS3D_SH16_RANGE / Float32(32767.0))
+
+
+def _emit_load_splat_sh_rest(
+    mut dsl: ShaderDsl,
+    b_splats: BufferRef[1],
+    sbase: GpuU32,
+    is_sh16: GpuBool,
+    rest_idx: Int,
+) -> GpuF32:
+    """Load `sh_rest[rest_idx]` from either uncompressed `GS3D_GPU_WORDS` (60) or packed `GS3D_SH16_GPU_WORDS` (36)."""
+    var packed_w = b_splats.load_u32(sbase + UInt32(13 + (rest_idx // 2)))
+    var sh16_val = _emit_unpack_sh_q16_lane(dsl, packed_w, (rest_idx & 1) != 0)
+    var fp32_val = b_splats.load_f32(sbase + UInt32(15 + rest_idx))
+    return select_f(is_sh16, sh16_val, fp32_val)
+
+
 def gs3d_project_shader() -> List[UInt32]:
     """GPU Compute Shader (`group=128x1`, subgroups): transforms splats by per-cloud Mat4,
     computes 3D covariance, EWA 2D Jacobian + conic inverse + 3-sigma pixel AABB, evaluates
-    SH degree 0..3, and emits 32-bit back-to-front depth sort keys into `BIND_3DGS_KEYS_A`/`_VALS_A`.
+    SH degree 0..3 (supporting both 60-word FP32 and 36-word `GS3D_SH16_GPU_WORDS` packed splats),
+    and emits 32-bit back-to-front depth sort keys into `BIND_3DGS_KEYS_A`/`_VALS_A`.
 
     Push[0]=splat_count, [1]=render_w, [2]=render_h, [3]=max_sh_degree,
-    [4]=flags (bit0: srgb_to_linear), [5]=cloud_count, [6]=near_z_bits (F32).
+    [4]=flags (bit0: srgb_to_linear, bit1: `GS3D_FLAG_SH16_PACKED` 36-word SH16),
+    [5]=cloud_count, [6]=near_z_bits (F32).
     """
     var dsl = ShaderDsl(
         MODEL_GL_COMPUTE,
@@ -1161,8 +1188,9 @@ def gs3d_project_shader() -> List[UInt32]:
     var gid = dsl.global_id_x()
     dsl.return_if(gid.ge(splat_count))
 
-    var sbase = gid * UInt32(GS3D_GPU_WORDS)
-    var meta_u = b_splats.load_u32(sbase + UInt32(11))
+    var is_sh16 = (flags & UInt32(GS3D_FLAG_SH16_PACKED)).ne(UInt32(0))
+    var sbase = select_u(is_sh16, gid * UInt32(GS3D_SH16_GPU_WORDS), gid * UInt32(GS3D_GPU_WORDS))
+    var meta_u = select_u(is_sh16, b_splats.load_u32(sbase + UInt32(9)), b_splats.load_u32(sbase + UInt32(11)))
     var cid = meta_u >> UInt32(8)
     var splat_sh_deg = meta_u & UInt32(3)
     dsl.return_if(cid.ge(cloud_count))
@@ -1217,13 +1245,15 @@ def gs3d_project_shader() -> List[UInt32]:
     dsl.return_if(vz.le(min_z))
 
     # 3D covariance columns: M_world = mat3(world) * R(q) * diag(scale) -> M_cam = W * M_world
-    var qx = b_splats.load_f32(sbase + UInt32(4))
-    var qy = b_splats.load_f32(sbase + UInt32(5))
-    var qz = b_splats.load_f32(sbase + UInt32(6))
-    var qw = b_splats.load_f32(sbase + UInt32(7))
-    var sx = max_f(b_splats.load_f32(sbase + UInt32(8)), Float32(1.0e-5))
-    var sy = max_f(b_splats.load_f32(sbase + UInt32(9)), Float32(1.0e-5))
-    var sz = max_f(b_splats.load_f32(sbase + UInt32(10)), Float32(1.0e-5))
+    var rot_w4 = b_splats.load_u32(sbase + UInt32(4))
+    var rot_w5 = b_splats.load_u32(sbase + UInt32(5))
+    var qx = select_f(is_sh16, _emit_unpack_sh_q16_lane(dsl, rot_w4, False), b_splats.load_f32(sbase + UInt32(4)))
+    var qy = select_f(is_sh16, _emit_unpack_sh_q16_lane(dsl, rot_w4, True), b_splats.load_f32(sbase + UInt32(5)))
+    var qz = select_f(is_sh16, _emit_unpack_sh_q16_lane(dsl, rot_w5, False), b_splats.load_f32(sbase + UInt32(6)))
+    var qw = select_f(is_sh16, _emit_unpack_sh_q16_lane(dsl, rot_w5, True), b_splats.load_f32(sbase + UInt32(7)))
+    var sx = max_f(select_f(is_sh16, b_splats.load_f32(sbase + UInt32(6)), b_splats.load_f32(sbase + UInt32(8))), Float32(1.0e-5))
+    var sy = max_f(select_f(is_sh16, b_splats.load_f32(sbase + UInt32(7)), b_splats.load_f32(sbase + UInt32(9))), Float32(1.0e-5))
+    var sz = max_f(select_f(is_sh16, b_splats.load_f32(sbase + UInt32(8)), b_splats.load_f32(sbase + UInt32(10))), Float32(1.0e-5))
 
     var basis = _emit_quat_basis(dsl, qx, qy, qz, qw)
     var l0 = basis[0] * sx
@@ -1307,9 +1337,9 @@ def gs3d_project_shader() -> List[UInt32]:
     var tmp_deg = select_u(splat_sh_deg.lt(push_sh_deg), splat_sh_deg, push_sh_deg)
     var eff_deg = select_u(tmp_deg.lt(cloud_sh_deg), tmp_deg, cloud_sh_deg)
 
-    var dc_r = b_splats.load_f32(sbase + UInt32(12))
-    var dc_g = b_splats.load_f32(sbase + UInt32(13))
-    var dc_b = b_splats.load_f32(sbase + UInt32(14))
+    var dc_r = select_f(is_sh16, b_splats.load_f32(sbase + UInt32(10)), b_splats.load_f32(sbase + UInt32(12)))
+    var dc_g = select_f(is_sh16, b_splats.load_f32(sbase + UInt32(11)), b_splats.load_f32(sbase + UInt32(13)))
+    var dc_b = select_f(is_sh16, b_splats.load_f32(sbase + UInt32(12)), b_splats.load_f32(sbase + UInt32(14)))
     var acc_r = dsl.var_f32(dsl.f32(0.5) + dsl.f32(SH_C0) * dc_r)
     var acc_g = dsl.var_f32(dsl.f32(0.5) + dsl.f32(SH_C0) * dc_g)
     var acc_b = dsl.var_f32(dsl.f32(0.5) + dsl.f32(SH_C0) * dc_b)
@@ -1323,21 +1353,21 @@ def gs3d_project_shader() -> List[UInt32]:
     var c1 = dsl.f32(SH_C1)
     acc_r.set(
         acc_r.get()
-        - c1 * dy * b_splats.load_f32(sbase + UInt32(15))
-        + c1 * dz * b_splats.load_f32(sbase + UInt32(18))
-        - c1 * dx * b_splats.load_f32(sbase + UInt32(21))
+        - c1 * dy * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 0)
+        + c1 * dz * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 3)
+        - c1 * dx * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 6)
     )
     acc_g.set(
         acc_g.get()
-        - c1 * dy * b_splats.load_f32(sbase + UInt32(16))
-        + c1 * dz * b_splats.load_f32(sbase + UInt32(19))
-        - c1 * dx * b_splats.load_f32(sbase + UInt32(22))
+        - c1 * dy * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 1)
+        + c1 * dz * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 4)
+        - c1 * dx * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 7)
     )
     acc_b.set(
         acc_b.get()
-        - c1 * dy * b_splats.load_f32(sbase + UInt32(17))
-        + c1 * dz * b_splats.load_f32(sbase + UInt32(20))
-        - c1 * dx * b_splats.load_f32(sbase + UInt32(23))
+        - c1 * dy * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 2)
+        + c1 * dz * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 5)
+        - c1 * dx * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 8)
     )
     dsl.if_then(eff_deg.ge(UInt32(2)))
     var xx = dx * dx
@@ -1353,27 +1383,27 @@ def gs3d_project_shader() -> List[UInt32]:
     var b24 = dsl.f32(SH_C2_4) * (xx - yy)
     acc_r.set(
         acc_r.get()
-        + b20 * b_splats.load_f32(sbase + UInt32(24))
-        + b21 * b_splats.load_f32(sbase + UInt32(27))
-        + b22 * b_splats.load_f32(sbase + UInt32(30))
-        + b23 * b_splats.load_f32(sbase + UInt32(33))
-        + b24 * b_splats.load_f32(sbase + UInt32(36))
+        + b20 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 9)
+        + b21 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 12)
+        + b22 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 15)
+        + b23 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 18)
+        + b24 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 21)
     )
     acc_g.set(
         acc_g.get()
-        + b20 * b_splats.load_f32(sbase + UInt32(25))
-        + b21 * b_splats.load_f32(sbase + UInt32(28))
-        + b22 * b_splats.load_f32(sbase + UInt32(31))
-        + b23 * b_splats.load_f32(sbase + UInt32(34))
-        + b24 * b_splats.load_f32(sbase + UInt32(37))
+        + b20 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 10)
+        + b21 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 13)
+        + b22 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 16)
+        + b23 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 19)
+        + b24 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 22)
     )
     acc_b.set(
         acc_b.get()
-        + b20 * b_splats.load_f32(sbase + UInt32(26))
-        + b21 * b_splats.load_f32(sbase + UInt32(29))
-        + b22 * b_splats.load_f32(sbase + UInt32(32))
-        + b23 * b_splats.load_f32(sbase + UInt32(35))
-        + b24 * b_splats.load_f32(sbase + UInt32(38))
+        + b20 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 11)
+        + b21 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 14)
+        + b22 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 17)
+        + b23 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 20)
+        + b24 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 23)
     )
     dsl.if_then(eff_deg.ge(UInt32(3)))
     var w30 = dsl.f32(SH_C3_0) * dy * (dsl.f32(3.0) * xx - yy)
@@ -1385,33 +1415,33 @@ def gs3d_project_shader() -> List[UInt32]:
     var w36 = dsl.f32(SH_C3_6) * dx * (xx - dsl.f32(3.0) * yy)
     acc_r.set(
         acc_r.get()
-        + w30 * b_splats.load_f32(sbase + UInt32(39))
-        + w31 * b_splats.load_f32(sbase + UInt32(42))
-        + w32 * b_splats.load_f32(sbase + UInt32(45))
-        + w33 * b_splats.load_f32(sbase + UInt32(48))
-        + w34 * b_splats.load_f32(sbase + UInt32(51))
-        + w35 * b_splats.load_f32(sbase + UInt32(54))
-        + w36 * b_splats.load_f32(sbase + UInt32(57))
+        + w30 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 24)
+        + w31 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 27)
+        + w32 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 30)
+        + w33 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 33)
+        + w34 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 36)
+        + w35 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 39)
+        + w36 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 42)
     )
     acc_g.set(
         acc_g.get()
-        + w30 * b_splats.load_f32(sbase + UInt32(40))
-        + w31 * b_splats.load_f32(sbase + UInt32(43))
-        + w32 * b_splats.load_f32(sbase + UInt32(46))
-        + w33 * b_splats.load_f32(sbase + UInt32(49))
-        + w34 * b_splats.load_f32(sbase + UInt32(52))
-        + w35 * b_splats.load_f32(sbase + UInt32(55))
-        + w36 * b_splats.load_f32(sbase + UInt32(58))
+        + w30 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 25)
+        + w31 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 28)
+        + w32 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 31)
+        + w33 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 34)
+        + w34 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 37)
+        + w35 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 40)
+        + w36 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 43)
     )
     acc_b.set(
         acc_b.get()
-        + w30 * b_splats.load_f32(sbase + UInt32(41))
-        + w31 * b_splats.load_f32(sbase + UInt32(44))
-        + w32 * b_splats.load_f32(sbase + UInt32(47))
-        + w33 * b_splats.load_f32(sbase + UInt32(50))
-        + w34 * b_splats.load_f32(sbase + UInt32(53))
-        + w35 * b_splats.load_f32(sbase + UInt32(56))
-        + w36 * b_splats.load_f32(sbase + UInt32(59))
+        + w30 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 26)
+        + w31 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 29)
+        + w32 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 32)
+        + w33 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 35)
+        + w34 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 38)
+        + w35 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 41)
+        + w36 * _emit_load_splat_sh_rest(dsl, b_splats, sbase, is_sh16, 44)
     )
     dsl.end_if()
     dsl.end_if()
@@ -1865,12 +1895,12 @@ def unpack_sh_q16_pair(word: UInt32) -> Tuple[Float32, Float32]:
     return (Float32(lo) * scale, Float32(hi) * scale)
 
 
-def pack_splat_sh16(splat: GaussianSplat3D) -> List[UInt32]:
+def pack_splat_sh16(splat: GaussianSplat3D, cloud_id: Int = 0) -> List[UInt32]:
     """Packs a `GaussianSplat3D` into `GS3D_SH16_GPU_WORDS = 36` words (144 B vs 240 B uncompressed).
     Layout:
       [0..2]: pos.xyz (f32), [3]: opacity (f32),
       [4..5]: rot.xy & rot.zw (q16x2 in [-1, 1] scaled by 1/4 range),
-      [6..8]: scale.xyz (f32), [9]: sh_degree (u32),
+      [6..8]: scale.xyz (f32), [9]: `sh_degree | (cloud_id << 8)` (u32),
       [10..12]: sh_dc.rgb (f32),
       [13..35]: 45 SH rest floats packed into 23 `q16x2` words.
     """
@@ -1884,7 +1914,7 @@ def pack_splat_sh16(splat: GaussianSplat3D) -> List[UInt32]:
     out.append(bitcast[DType.uint32](splat.scale.x))
     out.append(bitcast[DType.uint32](splat.scale.y))
     out.append(bitcast[DType.uint32](splat.scale.z))
-    out.append(UInt32(max(0, min(3, splat.sh_degree))))
+    out.append(UInt32(max(0, min(3, splat.sh_degree))) | (UInt32(max(0, cloud_id)) << UInt32(8)))
     out.append(bitcast[DType.uint32](splat.sh_dc.x))
     out.append(bitcast[DType.uint32](splat.sh_dc.y))
     out.append(bitcast[DType.uint32](splat.sh_dc.z))
@@ -1929,13 +1959,14 @@ def unpack_splat_sh16(words: List[UInt32], offset: Int = 0) -> GaussianSplat3D:
             bitcast[DType.float32](words[offset + 12]),
         ),
         sh_rest=sh_r,
-        sh_degree=Int(words[offset + 9]),
+        sh_degree=Int(words[offset + 9] & UInt32(3)),
     )
 
 
 def gs3d_tile_touch_count_shader() -> List[UInt32]:
     """SPIR-V 1.5 compute shader on 10-binding `gs3d_pipe_layout`: writes per-splat 16x16 screen-tile
-    touch count `(max_tx - min_tx + 1) * (max_ty - min_ty + 1)` into `BIND_3DGS_META[counts_off + gid]`.
+    touch count `(max_tx - min_tx + 1) * (max_ty - min_ty + 1)` into `BIND_3DGS_META[counts_off + gid]`,
+    and initializes indirect key sizing dispatch args in `b_meta[1..4]`.
     Bindings: `BIND_3DGS_PROJ (2)`, `BIND_3DGS_META (7)`.
     Push[0]=max_vis_n, Push[1]=counts_off."""
     var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=256, group_height=1, push_words=AAA_PUSH_WORDS)
@@ -1946,6 +1977,12 @@ def gs3d_tile_touch_count_shader() -> List[UInt32]:
     var max_n = dsl.push_u32(0)
     var counts_off = dsl.push_u32(1)
     dsl.return_if(gid.ge(max_n))
+    dsl.if_then(gid.eq(UInt32(0)))
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_META_EXPANDED_KEYS_WORD)), dsl.u32(0))
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_META_INDIRECT_DISPATCH_WORD)), dsl.u32(1))
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_META_INDIRECT_DISPATCH_WORD + 1)), dsl.u32(1))
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_META_INDIRECT_DISPATCH_WORD + 2)), dsl.u32(1))
+    dsl.end_if()
     var cnt = dsl.var_u32(dsl.u32(0))
     dsl.if_then(gid.lt(vis_n))
     var pb = gid * UInt32(GS3D_PROJ_WORDS)
@@ -1963,12 +2000,13 @@ def gs3d_tile_touch_count_shader() -> List[UInt32]:
 
 def gs3d_tile_count_and_expand_shader() -> List[UInt32]:
     """SPIR-V 1.5 compute shader on 10-binding `gs3d_pipe_layout`: emits per-splat `(tile_id, front_to_back_depth16)`
-    keys using Blelloch-scanned `BIND_3DGS_META[offsets_off + gid]` so `100K+` splats scatter in `O(1)` per tile touch.
+    keys using Blelloch-scanned `BIND_3DGS_META[offsets_off + gid]` so `100K+` splats scatter in `O(1)` per tile touch,
+    and writes exact indirect key sizing (`total_keys` + `VkDispatchIndirectCommand`) into `b_meta[1..4]`.
     Bindings (`GS3D_STORAGE_COUNT = 10` parity):
       `BIND_3DGS_PROJ (2)`   = proj (`GS3D_PROJ_WORDS` per visible splat; `[9]=z_view, [10..13]=min_tx..max_ty`)
       `BIND_3DGS_KEYS_A (3)` = keys_out (`u32[]` packed `(tile_id << 16) | depth16`)
       `BIND_3DGS_VALS_A (4)` = vals_out (`u32[]` visible splat index)
-      `BIND_3DGS_META (7)`   = `[0]=vis_n`, `[offsets_off + gid]=exclusive prefix sum`
+      `BIND_3DGS_META (7)`   = `[0]=vis_n`, `[1]=expanded_keys`, `[2..4]=dispatch_indirect`, `[offsets_off + gid]=exclusive prefix sum`
     Push[0]=max_vis_n, Push[1]=tiles_x, Push[2]=max_expanded_keys, Push[3]=z_far_bits, Push[4]=offsets_off.
     """
     var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=256, group_height=1, push_words=AAA_PUSH_WORDS)
@@ -2019,12 +2057,27 @@ def gs3d_tile_count_and_expand_shader() -> List[UInt32]:
     dsl.end_loop()
     ty.set(ty_c + UInt32(1))
     dsl.end_loop()
+
+    # Final visible splat records exact indirect key count + dispatch group count `(total_keys + 255) / 256`
+    dsl.if_then((gid + UInt32(1)).eq(eff_vis))
+    var end_c = cursor.get()
+    var clamped_tot = select_u(end_c.lt(max_keys), end_c, max_keys)
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_META_EXPANDED_KEYS_WORD)), clamped_tot)
+    var disp_x = select_u(
+        clamped_tot.ne(UInt32(0)),
+        (clamped_tot + UInt32(255)) >> UInt32(8),
+        dsl.u32(1),
+    )
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_META_INDIRECT_DISPATCH_WORD)), disp_x)
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_META_INDIRECT_DISPATCH_WORD + 1)), dsl.u32(1))
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_META_INDIRECT_DISPATCH_WORD + 2)), dsl.u32(1))
+    dsl.end_if()
     return dsl.finish()
 
 
 def gs3d_tile_binned_raster_shader() -> List[UInt32]:
     """Flint v7 tile-binned 16x16 3DGS compute rasterizer (`O(tile_splats)` per tile, NOT `O(vis_n)`!)
-    with full 10-binding `gs3d_pipe_layout` parity (`BIND_3DGS_*`).
+    with full 10-binding `gs3d_pipe_layout` parity (`BIND_3DGS_*`) and `b_hdr[+3]` depth writeback.
     Streams ONLY the splats in `BIND_3DGS_META[ranges_off + tile_id * 2 .. +1]` front-to-back with early
     transmittance termination (`T < 0.004`), depth-interleaved against the opaque scene Z.
     Bindings (`GS3D_STORAGE_COUNT = 10` parity):
@@ -2066,6 +2119,8 @@ def gs3d_tile_binned_raster_shader() -> List[UInt32]:
     var acc_r = dsl.var_f32(dsl.f32(0.0))
     var acc_g = dsl.var_f32(dsl.f32(0.0))
     var acc_b = dsl.var_f32(dsl.f32(0.0))
+    var z_acc = dsl.var_f32(dsl.f32(0.0))
+    var w_acc = dsl.var_f32(dsl.f32(0.0))
     var T = dsl.var_f32(dsl.f32(1.0))
 
     var idx = dsl.var_u32(r_start)
@@ -2100,6 +2155,8 @@ def gs3d_tile_binned_raster_shader() -> List[UInt32]:
     acc_r.set(acc_r.get() + wt * sr)
     acc_g.set(acc_g.get() + wt * sg)
     acc_b.set(acc_b.get() + wt * sb)
+    z_acc.set(z_acc.get() + wt * z_splat)
+    w_acc.set(w_acc.get() + wt)
     T.set(t_val * (dsl.f32(1.0) - alpha))
     dsl.end_if()
     dsl.end_if()
@@ -2111,6 +2168,11 @@ def gs3d_tile_binned_raster_shader() -> List[UInt32]:
     b_hdr.store_f32(hdr_base + UInt32(0), acc_r.get() + t_final * bg_r)
     b_hdr.store_f32(hdr_base + UInt32(1), acc_g.get() + t_final * bg_g)
     b_hdr.store_f32(hdr_base + UInt32(2), acc_b.get() + t_final * bg_b)
+    var eff_w = w_acc.get()
+    dsl.if_then(eff_w.gt(Float32(0.05)))
+    var z_gs = z_acc.get() / eff_w
+    b_hdr.store_f32(hdr_base + UInt32(3), select_f(has_z, min_f(z_scene, z_gs), z_gs))
+    dsl.end_if()
     return dsl.finish()
 
 

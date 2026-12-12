@@ -12,7 +12,12 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import abs, floor, max, min, sqrt
 from std.memory import bitcast
-from flint.assets.meshlet import PackedMeshletBuffer, build_packed_meshlets
+from flint.assets.meshlet import (
+    PackedMeshletBuffer,
+    clusterize_triangles,
+    pack_clusterized_meshlets,
+    weld_positions,
+)
 from flint.assets.model import NativeMesh
 from flint.assets.virtual_mesh_dag import VirtualCluster, VirtualMeshDag
 from flint.core.lz4 import lz4_pack, lz4_unpack
@@ -622,9 +627,17 @@ struct FlvmPackedMeshletArchive(Copyable, Movable):
 
 
 def pack_flvm_meshlets_compressed(mesh: NativeMesh) -> FlvmPackedMeshletArchive:
-    """Build adjacency-seeded `<=64v/124t` packed meshlets and delta+LZ4 compress them."""
+    """Clusterize via canonical `clusterize_triangles` into `<=64v/124t` `PackedMeshletBuffer`
+    (`12 B/vert` + `3 B/tri` uint8 micro-indices) and delta+LZ4 compress as `FLMP`."""
     var res = FlvmPackedMeshletArchive()
-    var packed = build_packed_meshlets(mesh)
+    var vc = mesh.vertex_count()
+    if vc == 0 or len(mesh.indices) < 3:
+        return res^
+    var welded = weld_positions(mesh)
+    var vstamp = List[Int](length=vc, fill=0)
+    var stamp_base = 0
+    var clusters = clusterize_triangles(mesh, welded[0], welded[1], mesh.indices, vstamp, stamp_base)
+    var packed = pack_clusterized_meshlets(mesh, clusters)
     res.meshlet_count = len(packed.meshlets)
     if res.meshlet_count == 0:
         return res^

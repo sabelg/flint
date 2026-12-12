@@ -97,6 +97,8 @@ from flint.render.aaa_visbuffer import (
     emit_instance_point,
     emit_mat4_mul_point,
 )
+from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS
+from flint.render.aaa_pass_vsm import vsm_alphamask_fragment_shader_16bit
 from flint.render.aaa_vsm import (
     SOTA_SHADOW_GLOBALS_FLAGS_WORD,
     SOTA_SHADOW_GLOBALS_TOROIDAL_OFFSETS_WORD,
@@ -107,7 +109,6 @@ from flint.render.aaa_vsm import (
     VSM_PHYS_TILE_COUNT,
     VSM_TABLE_WORDS,
     VSM_VIRTUAL_PAGE_COUNT,
-    vsm_alphamask_fragment_shader,
 )
 
 comptime PIPELINE_ALL_COMMANDS: Int = 0x10000
@@ -722,11 +723,13 @@ def sota_shadow_raster_vertex_shader(alpha: Bool) -> List[UInt32]:
         var ml_mat = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(11)))
         var mat_ov = s.bit_and(s.load_word(b_instances, s.iadd(inst_base, s.uint(34))), s.uint(0xFFFF))
         var final_mat = s.select_u(s.ieq(mat_ov, s.uint(0xFFFF)), ml_mat, mat_ov)
-        var tex_pk = s.load_word(b_materials, s.iadd(s.imul(final_mat, s.uint(24)), s.uint(23)))
+        var tex_pk = s.load_word(b_materials, s.iadd(s.imul(final_mat, _u(s, AAA_MATERIAL_WORDS)), s.uint(24)))
+        var t_alb = s.bit_and(tex_pk, s.uint(0xFFFF))
+        var inst_flags = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
         var uv_u = s.load_float(b_verts, s.iadd(v_base, s.uint(9)))
         var uv_v = s.load_float(b_verts, s.iadd(v_base, s.uint(10)))
         emit(s.code, OP_STORE, out_uv[1], s.vec2(uv_u, uv_v))
-        emit(s.code, OP_STORE, out_talb[1], s.bit_and(tex_pk, s.uint(0xFF)))
+        emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(inst_flags, s.uint(0xFFF80000))))
     return s.finish()
 
 
@@ -852,7 +855,7 @@ struct SotaShadowGpu(Movable):
             cull_mode=CULL_MODE_BACK, front_face=FRONT_FACE_CW,
         )
         self.pipe_alpha = vk.create_graphics_pipeline(
-            pipe_layout, sota_shadow_raster_vertex_shader(True), vsm_alphamask_fragment_shader(), has_color=False,
+            pipe_layout, sota_shadow_raster_vertex_shader(True), vsm_alphamask_fragment_shader_16bit(), has_color=False,
             color_format=0, depth_format=FORMAT_D32_SFLOAT, depth_test=True, depth_write=True,
             depth_compare=COMPARE_LESS_OR_EQUAL, cull_mode=CULL_MODE_NONE, front_face=FRONT_FACE_CW,
         )

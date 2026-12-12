@@ -545,6 +545,21 @@ struct BvhLifecycleManager(Movable):
             self.refit_scratch_peak = self.refit_scratch_cursor
         return off
 
+    def allocate_refit_scratch_slice_checked(mut self, byte_size: Int, capacity_bytes: Int) -> Tuple[Int, Bool]:
+        """Allocates a 256B-aligned scratch slice within `capacity_bytes`.
+        Returns `(offset, wrapped_or_needs_barrier)` — when `wrapped` is True, the caller MUST emit
+        a `PIPELINE_AS_BUILD_KHR` -> `PIPELINE_AS_BUILD_KHR` barrier before issuing the next refit."""
+        var aligned_sz = max(256, (byte_size + 255) & ~255)
+        var off = (self.refit_scratch_cursor + 255) & ~255
+        var wrapped = False
+        if off + aligned_sz > capacity_bytes:
+            wrapped = off > 0
+            off = 0
+        self.refit_scratch_cursor = off + aligned_sz
+        if self.refit_scratch_cursor > self.refit_scratch_peak:
+            self.refit_scratch_peak = self.refit_scratch_cursor
+        return (off, wrapped)
+
     def required_refit_scratch_bytes(self) -> Int:
         return max(4096, self.refit_scratch_cursor + 256)
 

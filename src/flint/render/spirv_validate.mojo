@@ -615,6 +615,126 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                             _ = dfs_node.pop()
                             _ = dfs_edge.pop()
 
+                    # Structured Control Flow Validation:
+                    # 1. Header-dominance (SPIR-V §2.11):
+                    #    - Each reachable merge block has a unique structured header that strictly dominates it.
+                    #    - Each loop header dominates its continue target (and continue != merge) and all back-edges.
+                    # 2. LIFO merge-nesting:
+                    #    - For every inner structured header `h2` nested inside `(h1, m1)`, `h2`'s merge `m2`
+                    #      must remain nested inside `(h1, m1)` (dominated by `h1`, not dominated by `m1`, and
+                    #      not cross-nested where `m1` reaches `m2` without re-entering `h1`).
+                    var merge_owner = List[Int](length=num_b, fill=-1)
+                    var hdr_merge_blk = List[Int](length=num_b, fill=-1)
+                    var active_hdrs = List[Int]()
+                    for h in range(num_b):
+                        if not reachable[h] or block_merge_kind[h] == 0:
+                            continue
+                        active_hdrs.append(h)
+                        var m_opt = label_to_block.get(block_merge_target[h])
+                        if m_opt:
+                            var mb = m_opt.value()
+                            hdr_merge_blk[h] = mb
+                            if merge_owner[mb] != -1 and merge_owner[mb] != h:
+                                rep.fail(
+                                    "merge block " + String(mb) + " targeted by multiple structured headers ("
+                                    + String(merge_owner[mb]) + " and " + String(h) + ")"
+                                )
+                            else:
+                                merge_owner[mb] = h
+                            if reachable[mb]:
+                                var h_dom_m = (h != mb) and (tin[h] < tin[mb]) and (tout[mb] <= tout[h])
+                                if not h_dom_m:
+                                    rep.fail(
+                                        "structured header block " + String(h)
+                                        + " does not dominate merge block " + String(mb)
+                                    )
+                        if block_merge_kind[h] == 2:
+                            var c_opt = label_to_block.get(block_cont_target[h])
+                            if c_opt:
+                                var cb = c_opt.value()
+                                if cb == hdr_merge_blk[h]:
+                                    rep.fail("loop header block " + String(h) + " continue target equals merge block")
+                                if reachable[cb]:
+                                    var h_dom_c = (tin[h] <= tin[cb]) and (tout[cb] <= tout[h])
+                                    if not h_dom_c:
+                                        rep.fail(
+                                            "loop header block " + String(h)
+                                            + " does not dominate continue block " + String(cb)
+                                        )
+                            # Every back-edge `p -> h` (rpo_pos[p] >= rpo_pos[h]) must be dominated by `h`
+                            for p in preds[h]:
+                                if reachable[p] and rpo_pos[p] >= rpo_pos[h]:
+                                    var h_dom_p = (tin[h] <= tin[p]) and (tout[p] <= tout[h])
+                                    if not h_dom_p:
+                                        rep.fail(
+                                            "irreducible loop back-edge " + String(p) + " -> " + String(h)
+                                            + " not dominated by loop header"
+                                        )
+
+                    # Pairwise LIFO construct-nesting validation over all reachable structured headers
+                    for i1 in range(len(active_hdrs)):
+                        var h1 = active_hdrs[i1]
+                        var m1 = hdr_merge_blk[h1]
+                        var m1_reach = m1 >= 0 and reachable[m1]
+                        for i2 in range(len(active_hdrs)):
+                            if i1 == i2:
+                                continue
+                            var h2 = active_hdrs[i2]
+                            # Is `h2` strictly nested inside `h1`'s construct?
+                            var h1_sdom_h2 = (tin[h1] < tin[h2]) and (tout[h2] <= tout[h1])
+                            if not h1_sdom_h2:
+                                continue
+                            var m1_dom_h2 = m1_reach and (tin[m1] <= tin[h2]) and (tout[h2] <= tout[m1])
+                            if m1_dom_h2:
+                                continue
+                            var m2 = hdr_merge_blk[h2]
+                            if m2 < 0 or not reachable[m2]:
+                                continue
+                            var h1_sdom_m2 = (tin[h1] < tin[m2]) and (tout[m2] <= tout[h1])
+                            var m1_dom_m2 = m1_reach and (tin[m1] <= tin[m2]) and (tout[m2] <= tout[m1])
+                            if (not h1_sdom_m2) or m1_dom_m2:
+                                rep.fail(
+                                    "non-LIFO cross-nested merge: header " + String(h2)
+                                    + " (merge " + String(m2) + ") inside header " + String(h1)
+                                    + " (merge " + String(m1) + ")"
+                                )
+
+                    # LIFO merge-stack check in block order for reachable structured constructs
+                    var lifo_hdrs = List[Int]()
+                    var lifo_merges = List[Int]()
+                    for bi in range(num_b):
+                        if not reachable[bi]:
+                            continue
+                        if merge_owner[bi] != -1:
+                            # If `bi` is an active merge target on the stack, it MUST be at the top (LIFO)!
+                            var found_idx = -1
+                            for si in range(len(lifo_merges) - 1, -1, -1):
+                                if lifo_merges[si] == bi:
+                                    found_idx = si
+                                    break
+                            if found_idx >= 0:
+                                if found_idx != len(lifo_merges) - 1:
+                                    rep.fail(
+                                        "LIFO merge-nesting violation: merge block " + String(bi)
+                                        + " closed before inner merge block "
+                                        + String(lifo_merges[len(lifo_merges) - 1])
+                                    )
+                                    # Pop down to found_idx to avoid cascading duplicate errors
+                                    while len(lifo_merges) > found_idx:
+                                        _ = lifo_merges.pop()
+                                        _ = lifo_hdrs.pop()
+                                else:
+                                    _ = lifo_merges.pop()
+                                    _ = lifo_hdrs.pop()
+                        if block_merge_kind[bi] != 0 and hdr_merge_blk[bi] >= 0 and reachable[hdr_merge_blk[bi]]:
+                            lifo_hdrs.append(bi)
+                            lifo_merges.append(hdr_merge_blk[bi])
+                    if len(lifo_merges) > 0:
+                        rep.fail(
+                            "unclosed structured merge block " + String(lifo_merges[len(lifo_merges) - 1])
+                            + " opened by header " + String(lifo_hdrs[len(lifo_hdrs) - 1])
+                        )
+
                     # Verify SSA Dominance for every instruction operand inside the function!
                     for u_chk in fn_uses:
                         var uid = u_chk.used_id

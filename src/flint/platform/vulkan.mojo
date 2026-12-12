@@ -128,6 +128,7 @@ comptime TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: UInt32 = 1000207003
 comptime TYPE_SEMAPHORE_WAIT_INFO: UInt32 = 1000207004
 comptime TYPE_SEMAPHORE_SIGNAL_INFO: UInt32 = 1000207005
 comptime TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: UInt32 = 1000072000
+comptime TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: UInt32 = 1000072001
 comptime TYPE_EXPORT_MEMORY_ALLOCATE_INFO: UInt32 = 1000072002
 comptime TYPE_MEMORY_GET_FD_INFO: UInt32 = 1000074002
 comptime TYPE_EXPORT_SEMAPHORE_CREATE_INFO: UInt32 = 1000077000
@@ -1282,6 +1283,10 @@ struct CommandRecorder(Movable):
     var fn_pipeline_barrier: Int
     var fn_pipeline_barrier2: Int
     var fn_copy_buffer: Int
+    var fn_cmd_fill_buffer: Int
+    var fn_begin_rendering: Int
+    var fn_end_rendering: Int
+    var fn_draw_indexed_indirect: Int
     var batch: VkBarrierBatch
     var recorded_commands: Int
     var barrier_batches_flushed: Int
@@ -1311,6 +1316,10 @@ struct CommandRecorder(Movable):
         self.fn_pipeline_barrier = 0
         self.fn_pipeline_barrier2 = 0
         self.fn_copy_buffer = 0
+        self.fn_cmd_fill_buffer = 0
+        self.fn_begin_rendering = 0
+        self.fn_end_rendering = 0
+        self.fn_draw_indexed_indirect = 0
         self.batch = VkBarrierBatch()
         self.recorded_commands = 0
         self.barrier_batches_flushed = 0
@@ -1334,6 +1343,10 @@ struct CommandRecorder(Movable):
         self.fn_pipeline_barrier = existing.fn_pipeline_barrier
         self.fn_pipeline_barrier2 = existing.fn_pipeline_barrier2
         self.fn_copy_buffer = existing.fn_copy_buffer
+        self.fn_cmd_fill_buffer = existing.fn_cmd_fill_buffer
+        self.fn_begin_rendering = existing.fn_begin_rendering
+        self.fn_end_rendering = existing.fn_end_rendering
+        self.fn_draw_indexed_indirect = existing.fn_draw_indexed_indirect
         self.batch = existing.batch^
         self.recorded_commands = existing.recorded_commands
         self.barrier_batches_flushed = existing.barrier_batches_flushed
@@ -1342,6 +1355,13 @@ struct CommandRecorder(Movable):
         existing.arena_capacity = 0
         existing.arena_used = 0
         existing.cmd_buffer = 0
+
+    def rebind(mut self, cmd_buffer: Int, queue_family: UInt32 = 0):
+        """Reuses this pooled `CommandRecorder`'s scratch arena on another command buffer (zero calloc/free)."""
+        self.cmd_buffer = cmd_buffer
+        self.queue_family = queue_family
+        self.arena_used = 0
+        self.batch.clear()
 
     def __deinit__(deinit self):
         if self.arena != 0:
@@ -1479,6 +1499,129 @@ struct CommandRecorder(Movable):
                 _ = call8(self.fn_bind_descriptor_sets, self.cmd_buffer, BIND_POINT_COMPUTE, layout, 0, 1, ds_ptr, 0, 0)
             if self.fn_dispatch != 0:
                 _ = call4(self.fn_dispatch, self.cmd_buffer, max(1, groups_x), max(1, groups_y), max(1, groups_z))
+        self.recorded_commands += 1
+
+    def copy_buffer(
+        mut self,
+        src: GpuBuffer,
+        src_offset: Int,
+        dst: GpuBuffer,
+        dst_offset: Int,
+        byte_count: Int,
+    ):
+        """Records `vkCmdCopyBuffer` through this recorder's isolated scratch arena."""
+        if byte_count <= 0:
+            return
+        if self.batch.total_count() > 0:
+            _ = self.flush_barriers()
+        if self.cmd_buffer != 0 and self.fn_copy_buffer != 0 and src.vk_buffer != 0 and dst.vk_buffer != 0:
+            self.rewind()
+            var region = self.scratch(24)
+            put64(region, src_offset)
+            put64(region + 8, dst_offset)
+            put64(region + 16, byte_count)
+            _ = call5(self.fn_copy_buffer, self.cmd_buffer, src.vk_buffer, dst.vk_buffer, 1, region)
+        self.recorded_commands += 1
+
+    def push_constants(
+        mut self,
+        layout: Int,
+        stage_flags: UInt32,
+        offset: Int,
+        words: List[UInt32],
+    ):
+        """Records `vkCmdPushConstants` through this recorder's isolated scratch arena."""
+        var n_bytes = len(words) * 4
+        if n_bytes <= 0:
+            return
+        if self.cmd_buffer != 0 and self.fn_push_constants != 0 and layout != 0:
+            self.rewind()
+            var buf = self.scratch(n_bytes)
+            for i in range(len(words)):
+                put32(buf + i * 4, words[i])
+            _ = call6(self.fn_push_constants, self.cmd_buffer, layout, Int(stage_flags), offset, n_bytes, buf)
+        self.recorded_commands += 1
+
+    def begin_rendering(
+        mut self,
+        rx: Int,
+        ry: Int,
+        rw: Int,
+        rh: Int,
+        has_color: Bool,
+        color_view: Int,
+        clear_color: Bool,
+        clear_u0: UInt32,
+        clear_u1: UInt32,
+        has_depth: Bool,
+        depth_view: Int,
+        clear_depth: Bool,
+        depth_clear_val: Float32 = 0.0,
+        clear_u2: UInt32 = 0,
+        clear_u3: UInt32 = 0,
+    ):
+        """Records `vkCmdBeginRendering` through this recorder's isolated scratch arena."""
+        if self.batch.total_count() > 0:
+            _ = self.flush_barriers()
+        if self.cmd_buffer != 0 and self.fn_begin_rendering != 0:
+            self.rewind()
+            var color_att = self.scratch(72)
+            if has_color:
+                put32(color_att, TYPE_RENDERING_ATTACHMENT_INFO)
+                put64(color_att + 16, color_view)
+                put32(color_att + 24, LAYOUT_COLOR_ATTACHMENT)
+                put32(color_att + 44, LOAD_OP_CLEAR if clear_color else LOAD_OP_LOAD)
+                put32(color_att + 48, STORE_OP_STORE)
+                put32(color_att + 52, clear_u0)
+                put32(color_att + 56, clear_u1)
+                put32(color_att + 60, clear_u2)
+                put32(color_att + 64, clear_u3)
+            var depth_att = self.scratch(72)
+            if has_depth:
+                put32(depth_att, TYPE_RENDERING_ATTACHMENT_INFO)
+                put64(depth_att + 16, depth_view)
+                put32(depth_att + 24, LAYOUT_DEPTH_ATTACHMENT)
+                put32(depth_att + 44, LOAD_OP_CLEAR if clear_depth else LOAD_OP_LOAD)
+                put32(depth_att + 48, STORE_OP_STORE)
+                put_float(depth_att + 52, depth_clear_val)
+            var r_info = self.scratch(72)
+            put32(r_info, TYPE_RENDERING_INFO)
+            put32(r_info + 20, UInt32(rx))
+            put32(r_info + 24, UInt32(ry))
+            put32(r_info + 28, UInt32(rw))
+            put32(r_info + 32, UInt32(rh))
+            put32(r_info + 36, 1)
+            put32(r_info + 44, UInt32(1) if has_color else UInt32(0))
+            put64(r_info + 48, color_att if has_color else 0)
+            put64(r_info + 56, depth_att if has_depth else 0)
+            _ = call2(self.fn_begin_rendering, self.cmd_buffer, r_info)
+        self.recorded_commands += 1
+
+    def end_rendering(mut self):
+        """Records `vkCmdEndRendering`."""
+        if self.cmd_buffer != 0 and self.fn_end_rendering != 0:
+            _ = call1(self.fn_end_rendering, self.cmd_buffer)
+        self.recorded_commands += 1
+
+    def draw_indexed_indirect(
+        mut self,
+        indirect_buf: GpuBuffer,
+        offset: Int,
+        draw_count: Int,
+        stride: Int = 20,
+    ):
+        """Records `vkCmdDrawIndexedIndirect`."""
+        if draw_count <= 0:
+            return
+        if self.cmd_buffer != 0 and self.fn_draw_indexed_indirect != 0 and indirect_buf.vk_buffer != 0:
+            _ = call5(
+                self.fn_draw_indexed_indirect,
+                self.cmd_buffer,
+                indirect_buf.vk_buffer,
+                offset,
+                draw_count,
+                stride,
+            )
         self.recorded_commands += 1
 
 
@@ -1623,6 +1766,10 @@ struct VulkanGpu(Movable):
     var fn_dispatch: Int
     var fn_dispatch_indirect: Int
     var fn_copy_buffer: Int
+    var fn_cmd_fill_buffer: Int
+    var fn_begin_rendering: Int
+    var fn_end_rendering: Int
+    var fn_draw_indexed_indirect: Int
     var fn_pipeline_barrier: Int
     var fn_write_timestamp: Int
     var fn_reset_query_pool: Int
@@ -1639,6 +1786,9 @@ struct VulkanGpu(Movable):
     var batched_barriers_flushed: Int
     var hdr_metadata: VkHdrMasteringMetadata
     var barrier_batch: VkBarrierBatch
+    var worker_cmd_pools: List[Int]
+    var worker_cmd_buffers: List[Int]
+    var recorder_pool: List[CommandRecorder]
     # Per-device cache of `vkGetDeviceProcAddr` results (filled lazily by `device_call`; reset when the device closes).
     var device_call_cache: Dict[String, Int]
     var device_call_cache_device: Int
@@ -1781,6 +1931,10 @@ struct VulkanGpu(Movable):
         self.fn_dispatch = 0
         self.fn_dispatch_indirect = 0
         self.fn_copy_buffer = 0
+        self.fn_cmd_fill_buffer = 0
+        self.fn_begin_rendering = 0
+        self.fn_end_rendering = 0
+        self.fn_draw_indexed_indirect = 0
         self.fn_pipeline_barrier = 0
         self.fn_write_timestamp = 0
         self.fn_reset_query_pool = 0
@@ -1797,6 +1951,9 @@ struct VulkanGpu(Movable):
         self.batched_barriers_flushed = 0
         self.hdr_metadata = VkHdrMasteringMetadata.bt2020_hdr10()
         self.barrier_batch = VkBarrierBatch()
+        self.worker_cmd_pools = List[Int]()
+        self.worker_cmd_buffers = List[Int]()
+        self.recorder_pool = List[CommandRecorder]()
 
     def __moveinit__(out self, deinit existing: Self):
         self.library = existing.library
@@ -1904,6 +2061,10 @@ struct VulkanGpu(Movable):
         self.fn_dispatch = existing.fn_dispatch
         self.fn_dispatch_indirect = existing.fn_dispatch_indirect
         self.fn_copy_buffer = existing.fn_copy_buffer
+        self.fn_cmd_fill_buffer = existing.fn_cmd_fill_buffer
+        self.fn_begin_rendering = existing.fn_begin_rendering
+        self.fn_end_rendering = existing.fn_end_rendering
+        self.fn_draw_indexed_indirect = existing.fn_draw_indexed_indirect
         self.fn_pipeline_barrier = existing.fn_pipeline_barrier
         self.fn_write_timestamp = existing.fn_write_timestamp
         self.fn_reset_query_pool = existing.fn_reset_query_pool
@@ -1920,6 +2081,9 @@ struct VulkanGpu(Movable):
         self.batched_barriers_flushed = existing.batched_barriers_flushed
         self.hdr_metadata = existing.hdr_metadata
         self.barrier_batch = existing.barrier_batch^
+        self.worker_cmd_pools = existing.worker_cmd_pools^
+        self.worker_cmd_buffers = existing.worker_cmd_buffers^
+        self.recorder_pool = existing.recorder_pool^
         self.device_call_cache_device = existing.device_call_cache_device
         self.ctrl_ptr = existing.ctrl_ptr
 
@@ -2106,11 +2270,82 @@ struct VulkanGpu(Movable):
         rec.fn_pipeline_barrier = self.fn_pipeline_barrier
         rec.fn_pipeline_barrier2 = self.fn_pipeline_barrier2
         rec.fn_copy_buffer = self.fn_copy_buffer
+        rec.fn_cmd_fill_buffer = self.fn_cmd_fill_buffer
+        rec.fn_begin_rendering = self.fn_begin_rendering
+        rec.fn_end_rendering = self.fn_end_rendering
+        rec.fn_draw_indexed_indirect = self.fn_draw_indexed_indirect
         return rec^
 
     def make_command_recorder(self, frame: Int, arena_bytes: Int = 65536) -> CommandRecorder:
         var cb = self.command_buffers[frame] if (frame >= 0 and frame < len(self.command_buffers)) else 0
         return self.make_command_recorder_raw(cb, self.family, arena_bytes)
+
+    def ensure_worker_command_pools(mut self, worker_count: Int, arena_bytes: Int = 65536) -> Bool:
+        """Allocates persistent per-worker `VkCommandPool`s + reusable `CommandRecorder`s once
+        (zero per-pass `calloc`/`free` and zero per-frame pool creation)."""
+        var target = max(1, worker_count)
+        while len(self.recorder_pool) < target:
+            var idx = len(self.recorder_pool)
+            var cb = 0
+            if self.device != 0:
+                self.rewind()
+                var pinfo = self.scratch(24)
+                put32(pinfo, TYPE_COMMAND_POOL_CREATE_INFO)
+                put32(pinfo + 16, UInt32(2))  # VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+                put32(pinfo + 20, self.family)
+                var pslot = self.scratch(8)
+                if call4(self.device_call("vkCreateCommandPool"), self.device, pinfo, 0, pslot) == SUCCESS:
+                    var pool = get64(pslot)
+                    self.worker_cmd_pools.append(pool)
+                    var ainfo = self.scratch(32)
+                    put32(ainfo, TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+                    put64(ainfo + 16, pool)
+                    put32(ainfo + 24, 0)  # VK_COMMAND_BUFFER_LEVEL_PRIMARY
+                    put32(ainfo + 28, 1)
+                    var cslot = self.scratch(8)
+                    if call3(self.device_call("vkAllocateCommandBuffers"), self.device, ainfo, cslot) == SUCCESS:
+                        cb = get64(cslot)
+                    self.worker_cmd_buffers.append(cb)
+                else:
+                    self.worker_cmd_pools.append(0)
+                    self.worker_cmd_buffers.append(0)
+            else:
+                self.worker_cmd_pools.append(0)
+                self.worker_cmd_buffers.append(0)
+            var rec = self.make_command_recorder_raw(cb, self.family, arena_bytes)
+            self.recorder_pool.append(rec^)
+            _ = idx
+        return len(self.recorder_pool) >= target
+
+    def reset_worker_command_pools(mut self):
+        """Resets all persistent per-worker `VkCommandPool`s and rewinds their `CommandRecorder`s."""
+        if self.device != 0:
+            var fn_reset_pool = self.device_call("vkResetCommandPool")
+            if fn_reset_pool != 0:
+                for i in range(len(self.worker_cmd_pools)):
+                    if self.worker_cmd_pools[i] != 0:
+                        _ = call3(fn_reset_pool, self.device, self.worker_cmd_pools[i], 0)
+        for i in range(len(self.recorder_pool)):
+            self.recorder_pool[i].rewind()
+            self.recorder_pool[i].batch.clear()
+
+    def pooled_recorder_for_frame(mut self, frame: Int, worker_slot: Int = 0) -> Pointer[CommandRecorder, MutAnyOrigin]:
+        """Returns a reusable pooled `CommandRecorder` rebound to `self.command_buffers[frame]` (zero calloc/free!)."""
+        var need = max(1, worker_slot + 1)
+        if len(self.recorder_pool) < need:
+            _ = self.ensure_worker_command_pools(need)
+        var cb = self.command_buffers[frame] if (frame >= 0 and frame < len(self.command_buffers)) else 0
+        self.recorder_pool[worker_slot].rebind(cb, self.family)
+        self.recorder_pool[worker_slot].has_sync2 = self.has_sync2
+        self.recorder_pool[worker_slot].fn_pipeline_barrier2 = self.fn_pipeline_barrier2
+        self.recorder_pool[worker_slot].fn_copy_buffer = self.fn_copy_buffer
+        self.recorder_pool[worker_slot].fn_cmd_fill_buffer = self.fn_cmd_fill_buffer
+        self.recorder_pool[worker_slot].fn_begin_rendering = self.fn_begin_rendering
+        self.recorder_pool[worker_slot].fn_end_rendering = self.fn_end_rendering
+        self.recorder_pool[worker_slot].fn_draw_indexed_indirect = self.fn_draw_indexed_indirect
+        return Pointer[CommandRecorder, MutAnyOrigin](
+            unsafe_from_address=Int(self.recorder_pool.unsafe_ptr().unsafe_offset(worker_slot))
+        )
 
     # Robustness: device loss, out-of-memory and VRAM budgets (state in `vk_robust.mojo`).
 
@@ -2868,6 +3103,14 @@ struct VulkanGpu(Movable):
         self.fn_dispatch = self.device_call("vkCmdDispatch")
         self.fn_dispatch_indirect = self.device_call("vkCmdDispatchIndirect")
         self.fn_copy_buffer = self.device_call("vkCmdCopyBuffer")
+        self.fn_cmd_fill_buffer = self.device_call("vkCmdFillBuffer")
+        self.fn_begin_rendering = self.device_call("vkCmdBeginRendering")
+        if self.fn_begin_rendering == 0:
+            self.fn_begin_rendering = self.device_call("vkCmdBeginRenderingKHR")
+        self.fn_end_rendering = self.device_call("vkCmdEndRendering")
+        if self.fn_end_rendering == 0:
+            self.fn_end_rendering = self.device_call("vkCmdEndRenderingKHR")
+        self.fn_draw_indexed_indirect = self.device_call("vkCmdDrawIndexedIndirect")
         self.fn_pipeline_barrier = self.device_call("vkCmdPipelineBarrier")
         self.fn_write_timestamp = self.device_call("vkCmdWriteTimestamp")
         self.fn_reset_query_pool = self.device_call("vkCmdResetQueryPool")
@@ -3949,6 +4192,134 @@ struct VulkanGpu(Movable):
         put32(info, TYPE_MEMORY_GET_FD_INFO)
         put64(info + 8, 0)
         put64(info + 16, buffer.vk_memory)
+        put32(info + 24, HANDLE_OPAQUE_FD)
+        var slot = self.scratch(8)
+        var rc = call3(self.fn_get_memory_fd, self.device, info, slot)
+        var fd = Int(Int32(get32(slot))) if rc == SUCCESS else -1
+        self.reset_to(saved)
+        return fd
+
+    def create_image_exportable_opaque_fd(
+        mut self,
+        width: Int,
+        height: Int,
+        format: UInt32,
+        usage: UInt32,
+        mip_levels: Int = 1,
+        cube: Bool = False,
+        concurrent: Bool = False,
+    ) -> VulkanImage:
+        """Creates a dedicated optimal-tiled 2D `VkImage` exportable via
+        `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT` for zero-copy cross-process/IPC sharing."""
+        var out = VulkanImage()
+        if not self.has_external_memory_fd or self.device == 0 or width <= 0 or height <= 0:
+            return out^
+        self.rewind()
+        var layers = 6 if cube else 1
+        var ext_img = self.scratch(24)
+        put32(ext_img, TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO)
+        put64(ext_img + 8, 0)
+        put32(ext_img + 16, HANDLE_OPAQUE_FD)
+
+        var info = self.scratch(88)
+        put32(info, TYPE_IMAGE_CREATE_INFO)
+        put64(info + 8, ext_img)
+        if cube:
+            put32(info + 16, IMAGE_CREATE_CUBE_COMPATIBLE)
+        put32(info + 20, 1)  # VK_IMAGE_TYPE_2D
+        put32(info + 24, format)
+        put32(info + 28, UInt32(width))
+        put32(info + 32, UInt32(height))
+        put32(info + 36, 1)
+        put32(info + 40, UInt32(max(1, mip_levels)))
+        put32(info + 44, UInt32(layers))
+        put32(info + 48, SAMPLE_COUNT_1)
+        put32(info + 52, 0)  # VK_IMAGE_TILING_OPTIMAL
+        put32(info + 56, usage)
+        self._populate_queue_sharing(info, 60, 64, 72, concurrent)
+        put32(info + 80, LAYOUT_UNDEFINED)
+
+        var slot = self.scratch(8)
+        if not self.check(call4(self.device_call("vkCreateImage"), self.device, info, 0, slot), "vkCreateImage(OPAQUE_FD)"):
+            return out^
+        var img = get64(slot)
+        var req = self.scratch(24)
+        _ = call3(self.device_call("vkGetImageMemoryRequirements"), self.device, img, req)
+        var needed = get64(req)
+        var allowed = get32(req + 16)
+        var mt = self.memory_type(allowed, MEMORY_DEVICE_LOCAL, 0)
+        if mt < 0:
+            mt = self.memory_type(allowed, 0, 0)
+        if mt < 0:
+            _ = call3(self.device_call("vkDestroyImage"), self.device, img, 0)
+            _ = self.fail("no compatible memory type for OPAQUE_FD image")
+            return out^
+
+        var dedicated_info = self.scratch(32)
+        put32(dedicated_info, TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
+        put64(dedicated_info + 8, 0)
+        put64(dedicated_info + 16, img)
+        put64(dedicated_info + 24, 0)
+
+        var export_info = self.scratch(24)
+        put32(export_info, TYPE_EXPORT_MEMORY_ALLOCATE_INFO)
+        put64(export_info + 8, dedicated_info)
+        put32(export_info + 16, HANDLE_OPAQUE_FD)
+
+        var mem = self.allocation(needed, mt, export_info)
+        if mem == 0:
+            put64(export_info + 8, 0)
+            mem = self.allocation(needed, mt, export_info)
+        if mem == 0 or call4(self.device_call("vkBindImageMemory"), self.device, img, mem, 0) != SUCCESS:
+            _ = call3(self.device_call("vkDestroyImage"), self.device, img, 0)
+            if mem != 0:
+                _ = call3(self.fn_free_memory, self.device, mem, 0)
+            _ = self.fail("vkAllocateMemory/vkBindImageMemory (OPAQUE_FD image) failed")
+            return out^
+
+        var aspect = ASPECT_DEPTH if format == FORMAT_D32_SFLOAT else ASPECT_COLOR
+        var view_info = self.scratch(80)
+        put32(view_info, TYPE_IMAGE_VIEW_CREATE_INFO)
+        put64(view_info + 24, img)
+        put32(view_info + 32, IMAGE_VIEW_TYPE_CUBE if cube else IMAGE_VIEW_TYPE_2D)
+        put32(view_info + 36, format)
+        put32(view_info + 56, aspect)
+        put32(view_info + 60, 0)
+        put32(view_info + 64, UInt32(max(1, mip_levels)))
+        put32(view_info + 68, 0)
+        put32(view_info + 72, UInt32(layers))
+        if not self.check(call4(self.device_call("vkCreateImageView"), self.device, view_info, 0, slot), "vkCreateImageView(OPAQUE_FD)"):
+            _ = call3(self.device_call("vkDestroyImage"), self.device, img, 0)
+            _ = call3(self.fn_free_memory, self.device, mem, 0)
+            return out^
+
+        out.image = img
+        out.view = get64(slot)
+        out.memory = mem
+        out.memory_offset = 0
+        out.suballoc_block = -1
+        out.suballoc_meta = OA_UNUSED
+        out.format = format
+        out.width = width
+        out.height = height
+        out.mip_levels = max(1, mip_levels)
+        out.layers = layers
+        out.layout = LAYOUT_UNDEFINED
+        out.memory_bytes = needed
+        if self.ctrl_ptr != 0:
+            _vk_ctrl_ptr(self.ctrl_ptr)[unsafe_offset=0].ref_count += 1
+            out.ctrl_ptr = self.ctrl_ptr
+        return out^
+
+    def export_image_opaque_fd(mut self, image: VulkanImage) -> Int:
+        """Export an OPAQUE_FD `VulkanImage` as a POSIX file descriptor (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT`)."""
+        if not self.has_external_memory_fd or self.fn_get_memory_fd == 0 or image.memory == 0:
+            return -1
+        var saved = self.mark()
+        var info = self.scratch(32)
+        put32(info, TYPE_MEMORY_GET_FD_INFO)
+        put64(info + 8, 0)
+        put64(info + 16, image.memory)
         put32(info + 24, HANDLE_OPAQUE_FD)
         var slot = self.scratch(8)
         var rc = call3(self.fn_get_memory_fd, self.device, info, slot)
@@ -5308,6 +5679,13 @@ struct VulkanGpu(Movable):
             self.side_timeline = 0
             if self.command_pool != 0:
                 _ = call3(self.device_call("vkDestroyCommandPool"), self.device, self.command_pool, 0)
+            var fn_destroy_pool = self.device_call("vkDestroyCommandPool")
+            for wp in self.worker_cmd_pools:
+                if wp != 0 and fn_destroy_pool != 0:
+                    _ = call3(fn_destroy_pool, self.device, wp, 0)
+            self.worker_cmd_pools.clear()
+            self.worker_cmd_buffers.clear()
+            self.recorder_pool.clear()
             if self.timeline != 0:
                 _ = call3(self.device_call("vkDestroySemaphore"), self.device, self.timeline, 0)
             for h_idx in range(len(self.aliased_heaps)):
@@ -6675,11 +7053,13 @@ struct VulkanGpu(Movable):
         put32(r_info + 44, UInt32(1) if has_color else UInt32(0))
         put64(r_info + 48, color_att if has_color else 0)
         put64(r_info + 56, depth_att if has_depth else 0)
-        _ = call2(self.device_call("vkCmdBeginRendering"), self.command_buffers[frame], r_info)
+        var fn_br = self.fn_begin_rendering if self.fn_begin_rendering != 0 else self.device_call("vkCmdBeginRendering")
+        _ = call2(fn_br, self.command_buffers[frame], r_info)
 
     def end_rendering(mut self, frame: Int):
         self.rewind()
-        _ = call1(self.device_call("vkCmdEndRendering"), self.command_buffers[frame])
+        var fn_er = self.fn_end_rendering if self.fn_end_rendering != 0 else self.device_call("vkCmdEndRendering")
+        _ = call1(fn_er, self.command_buffers[frame])
 
     def set_viewport_and_scissor(mut self, frame: Int, x: Int, y: Int, w: Int, h: Int, flip_y: Bool = True):
         self.rewind()
@@ -6834,8 +7214,9 @@ struct VulkanGpu(Movable):
         if draw_count <= 0:
             return
         self.rewind()
+        var fn_dii = self.fn_draw_indexed_indirect if self.fn_draw_indexed_indirect != 0 else self.device_call("vkCmdDrawIndexedIndirect")
         _ = call5(
-            self.device_call("vkCmdDrawIndexedIndirect"),
+            fn_dii,
             self.command_buffers[frame],
             indirect_buf.vk_buffer,
             indirect_offset,
@@ -6892,8 +7273,9 @@ struct VulkanGpu(Movable):
         put64(region + 0, src_offset)
         put64(region + 8, dst_offset)
         put64(region + 16, byte_count)
+        var fn_cb = self.fn_copy_buffer if self.fn_copy_buffer != 0 else self.device_call("vkCmdCopyBuffer")
         _ = call5(
-            self.device_call("vkCmdCopyBuffer"),
+            fn_cb,
             self.command_buffers[frame],
             src.vk_buffer,
             dst.vk_buffer,
@@ -6909,12 +7291,13 @@ struct VulkanGpu(Movable):
         byte_count: Int,
         data: UInt32 = 0,
     ):
-        """Fills `dst[dst_offset .. +byte_count]` on the GPU via `vkCmdFillBuffer` (4-byte aligned)."""
+        """Fills `dst[dst_offset .. +byte_count]` on the GPU via cached `vkCmdFillBuffer` (4-byte aligned)."""
         if byte_count <= 0 or dst.vk_buffer == 0:
             return
         self.rewind()
+        var fn_fb = self.fn_cmd_fill_buffer if self.fn_cmd_fill_buffer != 0 else self.device_call("vkCmdFillBuffer")
         _ = call5(
-            self.device_call("vkCmdFillBuffer"),
+            fn_fb,
             self.command_buffers[frame],
             dst.vk_buffer,
             dst_offset,

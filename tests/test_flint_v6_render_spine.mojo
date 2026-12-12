@@ -58,7 +58,25 @@ from flint.render.aaa_3dgs import (
     pack_splat_sh16,
     unpack_splat_sh16,
 )
-from flint.render.aaa_caustics_rt import caustics_blur_shader, caustics_photon_splat_shader
+from flint.assets.mesh_builder import MeshBuilder
+from flint.assets.meshlet import (
+    PackedMeshletBuffer,
+    clusterize_triangles,
+    export_packed_meshlet_buffer_gpu_words,
+    pack_clusterized_meshlets,
+    unpack_packed_meshlet_positions,
+    weld_positions,
+)
+from flint.assets.virtual_mesh_pack import pack_flvm_meshlets_compressed, unpack_flvm_meshlets_compressed
+from flint.render.aaa_2dgs import (
+    surfel_2dgs_project_shader,
+    surfel_2dgs_radix_hist_shader,
+    surfel_2dgs_radix_scatter_shader,
+    surfel_2dgs_raster_shader,
+    surfel_2dgs_tile_ranges_shader,
+)
+from flint.render.aaa_caustics_rt import caustics_blur_shader, caustics_composite_shader, caustics_photon_splat_shader
+from flint.render.aaa_visbuffer import visbuffer_packed_meshlet_vertex_shader, visbuffer_sw_micro_tri_raster_shader
 from flint.render.aaa_clustered_lights import restir_di_initial_ris_shader, restir_di_spatial_reuse_shader
 from flint.render.aaa_foliage_field import (
     FoliageFieldSystem,
@@ -155,6 +173,7 @@ from flint.render.material_graph import (
     MaterialAsset,
     StandardPbrMaterialNode,
     TriplanarWeatherMaterialNode,
+    compile_surface_material_ir,
     compile_surface_material_shader,
 )
 from flint.render.octa_impostor import (
@@ -168,6 +187,8 @@ from flint.render.sota_geometry_cull import sota_cluster_cull_shader
 from flint.render.sota_geometry_visid import sota_draw_pack, sota_draw_pair_words, sota_vis_decode, sota_vis_encode
 from flint.render.ui_cpu_raster import rasterize_ui_draw_list_cpu
 from flint.render.ui_overlay import (
+    aaa_ui_glass_kawase_direct_shader,
+    aaa_ui_glass_kawase_shader,
     aaa_ui_overlay_direct_shader,
     aaa_ui_overlay_shader,
     aaa_ui_present_fragment_shader,
@@ -200,6 +221,7 @@ from flint.render.shader_dsl import (
     ShaderDsl,
     ShaderIrBuilder,
     lower_ir_to_spirv,
+    validate_ir,
 )
 from flint.render.shader_transpile import (
     emit_compute_glsl,
@@ -1040,6 +1062,73 @@ def test_pillar8_v8_one_path_cutover() raises:
     print("  [PASS] Pillar 8: v8-A One-Path Production Cutover (RG masks, BVH lifecycle, ReSTIR GI+ReBLUR, Impostor VisBuf, Extended PBR, Multi-species Foliage, Wind/Water)")
 
 
+def test_pillar9_v9_single_path_production_cutover() raises:
+    # 1. SurfaceMaterialNode -> ShaderIrGraph direct lowering & validation
+    var mat_ir = compile_surface_material_ir(StandardPbrMaterialNode())
+    assert_true(validate_ir(mat_ir).valid, "v9: StandardPbrMaterialNode ShaderIrGraph must validate")
+    _assert_spv_valid(compile_surface_material_shader(StandardPbrMaterialNode()), "v9: StandardPbrMaterialNode IR->SPIR-V")
+
+    # 2. SW micro-triangle atomicMax VisBuffer + PackedMeshletBuffer vertex-pull shader + unified clusterizer
+    _assert_spv_valid(visbuffer_sw_micro_tri_raster_shader(), "v9: visbuffer_sw_micro_tri_raster_shader")
+    _assert_spv_valid(visbuffer_packed_meshlet_vertex_shader(), "v9: visbuffer_packed_meshlet_vertex_shader")
+    var mb = MeshBuilder()
+    mb.add_cylinder(Vec3(0.0, -0.5, 0.0), Vec3(0.0, 0.5, 0.0), 0.5, 0.5, segments=24)
+    var mesh = mb^.finish()
+    var welded = weld_positions(mesh)
+    var vstamp = List[Int](length=mesh.vertex_count(), fill=0)
+    var sbase = 0
+    var clusters = clusterize_triangles(mesh, welded[0], welded[1], mesh.indices, vstamp, sbase)
+    assert_true(len(clusters) >= 1, "v9: canonical clusterize_triangles produced clusters")
+    var packed: PackedMeshletBuffer = pack_clusterized_meshlets(mesh, clusters)
+    assert_equal(len(packed.meshlets), len(clusters), "v9: PackedMeshletBuffer matches cluster count")
+    var gpu_w = export_packed_meshlet_buffer_gpu_words(packed)
+    assert_true(len(gpu_w[0]) > 0 and len(gpu_w[1]) > 0 and len(gpu_w[2]) > 0, "v9: GPU packed meshlet words populated")
+    var unpacked_pos = unpack_packed_meshlet_positions(packed, 0)
+    assert_true(len(unpacked_pos) > 0, "v9: unpack_packed_meshlet_positions decodes quantized vertices")
+    var flvm_arc = pack_flvm_meshlets_compressed(mesh)
+    assert_true(len(flvm_arc.compressed_bytes) > 0 and flvm_arc.meshlet_count == len(clusters), "v9: pack_flvm_meshlets_compressed uses unified PackedMeshletBuffer")
+    var flvm_rt = unpack_flvm_meshlets_compressed(flvm_arc.compressed_bytes)
+    assert_true(flvm_rt[0] and flvm_rt[1] == len(packed.meshlets), "v9: FLMP delta+LZ4 roundtrip preserves meshlets")
+
+    # 3. Dual-Kawase 2-mip Liquid Glass backdrop shaders + HDR10 linear UI blending
+    _assert_spv_valid(aaa_ui_glass_kawase_shader(False), "v9: aaa_ui_glass_kawase_shader(buf)")
+    _assert_spv_valid(aaa_ui_glass_kawase_direct_shader(24), "v9: aaa_ui_glass_kawase_direct_shader")
+    _assert_spv_valid(aaa_ui_overlay_shader(), "v9: aaa_ui_overlay_shader(kawase)")
+    _assert_spv_valid(aaa_ui_present_fragment_shader(), "v9: aaa_ui_present_fragment_shader(hdr10_linear)")
+
+    # 4. Race-free Glass/Water HZB SSR + sloped water + Caustics glass-normal & VSM gating
+    _assert_spv_valid(aaa_glass_hzb_ssr_refract_shader(), "v9: aaa_glass_hzb_ssr_refract_shader(race_free_ssr)")
+    _assert_spv_valid(aaa_water_hzb_refract_and_underwater_shader(), "v9: aaa_water_hzb_refract_and_underwater_shader(sloped_ssr_mv)")
+    _assert_spv_valid(caustics_photon_splat_shader(True), "v9: caustics_photon_splat_shader(glass_normal_rq)")
+    _assert_spv_valid(caustics_composite_shader(), "v9: caustics_composite_shader(vsm_gated)")
+
+    # 5. 3DGS SH16 + depth writeback + indirect sizing & 2DGS tile-binned sorting
+    _assert_spv_valid(gs3d_project_shader(), "v9: gs3d_project_shader(sh16)")
+    _assert_spv_valid(gs3d_tile_count_and_expand_shader(), "v9: gs3d_tile_count_and_expand_shader(indirect)")
+    _assert_spv_valid(gs3d_tile_binned_raster_shader(), "v9: gs3d_tile_binned_raster_shader(depth_wb)")
+    var sp = GaussianSplat3D(Vec3(1.0, 2.0, 3.0), Vec3(0.2, 0.2, 0.2), Quat(), Float32(0.8), Vec3(0.5, 0.4, 0.3), ShRest45(fill=Float32(0.0)), 1)
+    var sh16_w = pack_splat_sh16(sp, cloud_id=5)
+    assert_equal(len(sh16_w), GS3D_SH16_GPU_WORDS, "v9: pack_splat_sh16 writes GS3D_SH16_GPU_WORDS")
+    _assert_spv_valid(surfel_2dgs_project_shader(), "v9: surfel_2dgs_project_shader(tiled)")
+    _assert_spv_valid(surfel_2dgs_radix_hist_shader(), "v9: surfel_2dgs_radix_hist_shader(clamped)")
+    _assert_spv_valid(surfel_2dgs_radix_scatter_shader(), "v9: surfel_2dgs_radix_scatter_shader(clamped)")
+    _assert_spv_valid(surfel_2dgs_tile_ranges_shader(), "v9: surfel_2dgs_tile_ranges_shader")
+    _assert_spv_valid(surfel_2dgs_raster_shader(), "v9: surfel_2dgs_raster_shader(tiled)")
+
+    # 6. BvhLifecycleManager refit scratch wrap check
+    var bvh = BvhLifecycleManager()
+    var s0 = bvh.allocate_refit_scratch_slice_checked(65536, 131072)
+    assert_equal(s0[0], 0)
+    assert_false(s0[1])
+    var s1 = bvh.allocate_refit_scratch_slice_checked(65536, 131072)
+    assert_equal(s1[0], 65536)
+    assert_false(s1[1])
+    var s2 = bvh.allocate_refit_scratch_slice_checked(65536, 131072)
+    assert_equal(s2[0], 0)
+    assert_true(s2[1], "v9: refit scratch wrap must signal barrier requirement")
+    print("  [PASS] Pillar 9: v9-A Single-Path Production Cutover (IR MatGraph, SW MicroTri, FLMP, Kawase Glass, Sloped Water/Caustics, 3DGS SH16/2DGS TileSort, BVH Scratch Guard)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -1050,4 +1139,5 @@ def main() raises:
     test_pillar6_round2_render_vfx_cutover()
     test_pillar7_v7_one_path_production_cutover()
     test_pillar8_v8_one_path_cutover()
-    print("=== ALL 8 Flint v6/v7/v8 Render Spine Pillars PASSED ===")
+    test_pillar9_v9_single_path_production_cutover()
+    print("=== ALL 9 Flint v6/v7/v8/v9 Render Spine Pillars PASSED ===")

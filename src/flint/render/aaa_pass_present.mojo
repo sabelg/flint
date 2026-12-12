@@ -123,6 +123,135 @@ def record_ui_stage_and_upload(
     return prim_cnt
 
 
+def record_tsr_v4_image_resolve_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_tsr_v4: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    render_w: Int,
+    render_h: Int,
+    output_w: Int,
+    output_h: Int,
+    reset_history: Bool,
+    base_blend_alpha: Float32,
+    normal_lock_thresh: Float32,
+    jitter_x_px: Float32,
+    jitter_y_px: Float32,
+    ycocg_gamma: Float32,
+    rcas_sharpness: Float32,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+):
+    """Records image-backed `FlintTSR v4` resolve with `[output_w, output_h, render_w, render_h]`
+    push constants, `-jit_y_px` Halton unjittering, 3x3 YCoCg variance clipping, and `Push[10]` RCAS."""
+    var q_tsr4 = next_q
+    if use_prof and q_tsr4 + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_tsr4, PIPELINE_TOP)
+        next_q += 2
+        prof_pairs.append((String("FlintTsrV4ImageResolve"), q_tsr4))
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(output_w)
+    push_scratch[1] = UInt32(output_h)
+    push_scratch[2] = UInt32(render_w)
+    push_scratch[3] = UInt32(render_h)
+    push_scratch[4] = UInt32(1) if reset_history else UInt32(0)
+    push_scratch[5] = bitcast[DType.uint32](base_blend_alpha)
+    push_scratch[6] = bitcast[DType.uint32](normal_lock_thresh)
+    push_scratch[7] = bitcast[DType.uint32](jitter_x_px)
+    push_scratch[8] = bitcast[DType.uint32](jitter_y_px)
+    push_scratch[9] = bitcast[DType.uint32](ycocg_gamma)
+    push_scratch[10] = bitcast[DType.uint32](max(Float32(0.0), min(Float32(1.0), rcas_sharpness)))
+    vk.dispatch_aaa(
+        cur_slot,
+        pipe_tsr_v4,
+        pipe_layout,
+        desc_set,
+        push_scratch,
+        (output_w + 7) // 8,
+        (output_h + 7) // 8,
+    )
+    if use_prof and q_tsr4 + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_tsr4 + 1, PIPELINE_BOTTOM)
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+
+
+def record_ui_glass_kawase_backdrop_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_kawase: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    full_w: Int,
+    full_h: Int,
+    out_ldr_off: Int,
+    disp_tonemap_mode: UInt32,
+    mut push_scratch: List[UInt32],
+) -> Int:
+    """Runs 2-mip half/quarter-res Dual-Kawase Liquid Glass backdrop blur into `buf_post_scratch`.
+    Returns the word offset of the blurred half-res backdrop (`up_off`), or `0` if skipped."""
+    if pipe_kawase == 0 or full_w <= 0 or full_h <= 0:
+        return 0
+    var hw = max(1, full_w // 2)
+    var hh = max(1, full_h // 2)
+    var qw = max(1, hw // 2)
+    var qh = max(1, hh // 2)
+    var mip1_off = AAA_POST_BLOOM_BASE
+    var mip2_off = mip1_off + hw * hh * 4
+    var up_off = mip2_off + qw * qh * 4
+
+    # Stage 0: Full -> Half-Res Dual-Kawase downsample
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(hw)
+    push_scratch[1] = UInt32(hh)
+    push_scratch[2] = UInt32(full_w)
+    push_scratch[3] = UInt32(full_h)
+    push_scratch[4] = UInt32(out_ldr_off)
+    push_scratch[5] = UInt32(mip1_off)
+    push_scratch[6] = UInt32(0)
+    push_scratch[7] = disp_tonemap_mode
+    vk.dispatch_aaa(cur_slot, pipe_kawase, pipe_layout, desc_set, push_scratch, (hw + 7) // 8, (hh + 7) // 8)
+    vk.memory_barrier2(
+        cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+    )
+
+    # Stage 1: Half -> Quarter-Res Dual-Kawase downsample
+    push_scratch[0] = UInt32(qw)
+    push_scratch[1] = UInt32(qh)
+    push_scratch[2] = UInt32(hw)
+    push_scratch[3] = UInt32(hh)
+    push_scratch[4] = UInt32(mip1_off)
+    push_scratch[5] = UInt32(mip2_off)
+    push_scratch[6] = UInt32(1)
+    vk.dispatch_aaa(cur_slot, pipe_kawase, pipe_layout, desc_set, push_scratch, (qw + 7) // 8, (qh + 7) // 8)
+    vk.memory_barrier2(
+        cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+    )
+
+    # Stage 2: Quarter -> Half-Res 8-tap Dual-Kawase tent upsample
+    push_scratch[0] = UInt32(hw)
+    push_scratch[1] = UInt32(hh)
+    push_scratch[2] = UInt32(qw)
+    push_scratch[3] = UInt32(qh)
+    push_scratch[4] = UInt32(mip2_off)
+    push_scratch[5] = UInt32(up_off)
+    push_scratch[6] = UInt32(2)
+    vk.dispatch_aaa(cur_slot, pipe_kawase, pipe_layout, desc_set, push_scratch, (hw + 7) // 8, (hh + 7) // 8)
+    vk.memory_barrier2(
+        cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+    )
+    return up_off
+
+
 def record_display_tonemap_and_ui_pass(
     mut vk: VulkanGpu,
     cur_slot: Int,
@@ -163,9 +292,13 @@ def record_display_tonemap_and_ui_pass(
     mut prof_pairs: List[Tuple[String, Int]],
     hdr_peak_nits: Float32 = 1000.0,
     hdr_paper_white_nits: Float32 = 203.0,
+    pipe_ui_glass_kawase: Int = 0,
+    pipe_ui_glass_kawase_direct: Int = 0,
+    has_ui_glass: Bool = False,
 ) -> Bool:
-    """Records Display Tonemap (direct storage-image, direct graphics, or headless compute) and
-    the tile-binned GPU SDF UI overlay pass. Returns final `direct_live` flag."""
+    """Records Display Tonemap (direct storage-image, direct graphics, or headless compute),
+    optional 2-mip Dual-Kawase Liquid Glass backdrop blur, and the tile-binned GPU SDF UI overlay pass
+    (with linear-space HDR10 UI blending prior to ST.2084 PQ encoding). Returns final `direct_live` flag."""
     var direct_live = direct_live_in
     var q_dt = next_q
     if use_prof and q_dt + 1 < q_limit:
@@ -190,6 +323,7 @@ def record_display_tonemap_and_ui_pass(
 
     var direct_used_storage = False
     var direct_used_gfx = False
+    var hdr10_gfx_linear_bg = False
     if direct_live and img_idx != NO_IMAGE:
         var use_storage_direct = (
             vk.swapchain_has_storage
@@ -219,6 +353,25 @@ def record_display_tonemap_and_ui_pass(
             and pipe_display_present_gfx != 0
         ):
             direct_used_gfx = True
+            if ui_count > 0 and disp_tonemap_mode == UInt32(1) and pipe_display_tonemap != 0:
+                # Populate `b_hist[out_ldr_off]` so `pipe_ui_present_gfx` can blend HDR10 UI in linear Rec.2020 space BEFORE PQ encoding!
+                vk.dispatch_aaa(
+                    cur_slot,
+                    pipe_display_tonemap,
+                    pipe_layout,
+                    desc_set,
+                    push_scratch,
+                    (copy_w + 7) // 8,
+                    (copy_h + 7) // 8,
+                )
+                vk.memory_barrier2(
+                    cur_slot,
+                    PIPELINE_COMPUTE,
+                    Int(ACCESS_SHADER_WRITE),
+                    PIPELINE_FRAGMENT_SHADER,
+                    Int(ACCESS_SHADER_READ),
+                )
+                hdr10_gfx_linear_bg = True
             vk.transition_swapchain_image(
                 cur_slot,
                 img_idx,
@@ -268,9 +421,35 @@ def record_display_tonemap_and_ui_pass(
             next_q += 2
             prof_pairs.append((String("UiSdfOverlay"), q_ui))
 
+        var ui_w = copy_w if direct_live else output_w
+        var ui_h = copy_h if direct_live else output_h
+        var glass_mip_off = 0
+        if has_ui_glass and not direct_used_gfx:
+            var kawase_pipe = pipe_ui_glass_kawase_direct if (direct_used_storage and pipe_ui_overlay_direct != 0) else pipe_ui_glass_kawase
+            if kawase_pipe != 0:
+                vk.memory_barrier2(
+                    cur_slot,
+                    PIPELINE_COMPUTE,
+                    Int(ACCESS_SHADER_WRITE),
+                    PIPELINE_COMPUTE,
+                    Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+                )
+                glass_mip_off = record_ui_glass_kawase_backdrop_pass(
+                    vk,
+                    cur_slot,
+                    kawase_pipe,
+                    pipe_layout,
+                    desc_set,
+                    ui_w,
+                    ui_h,
+                    out_ldr_off,
+                    disp_tonemap_mode,
+                    push_scratch,
+                )
+
         zero_push_scratch(push_scratch)
-        push_scratch[0] = UInt32(copy_w if direct_live else output_w)
-        push_scratch[1] = UInt32(copy_h if direct_live else output_h)
+        push_scratch[0] = UInt32(ui_w)
+        push_scratch[1] = UInt32(ui_h)
         push_scratch[2] = UInt32(prim_cnt)
         push_scratch[3] = UInt32(prims_word_offset)
         push_scratch[4] = UInt32(out_ldr_off)
@@ -278,6 +457,7 @@ def record_display_tonemap_and_ui_pass(
         push_scratch[6] = bitcast[DType.uint32](ui_time_sec)
         push_scratch[7] = bitcast[DType.uint32](ui_dpi_scale)
         push_scratch[8] = ui_global_flags
+        push_scratch[9] = UInt32(1) if hdr10_gfx_linear_bg else UInt32(glass_mip_off)
         push_scratch[10] = UInt32(1) if is_srgb_sw else UInt32(0)
         push_scratch[11] = bitcast[DType.uint32](hdr_peak_nits)
         push_scratch[12] = bitcast[DType.uint32](hdr_paper_white_nits)

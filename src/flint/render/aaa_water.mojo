@@ -1448,20 +1448,24 @@ def eval_water_underwater_and_sloped_cpu(
 
 
 def aaa_water_hzb_refract_and_underwater_shader() -> List[UInt32]:
-    """SPIR-V 1.5 compute shader: unified non-RT HZB mip-pyramid screen-space water refraction AND
-    sloped `AaaWaterVolumeDesc` underwater Beer-Lambert extinction / volumetric scatter / Snell's window
-    on unified `BIND_AAA_*` / `AAA_PUSH_WORDS` descriptor layout.
+    """SPIR-V 1.5 compute shader: unified non-RT HZB mip-pyramid screen-space water refraction,
+    HZB SSR reflections, static motion vectors, exact sloped ray-plane intersection, and signed
+    perpendicular underwater `d_perp` Beer-Lambert extinction / scatter / Snell's window.
     Bindings:
-      `BIND_AAA_HDR_OUT`   = HDR+depth+oct_normal (`8` f32 words/pixel)
-      `BIND_AAA_GLOBALS`   = camera basis (`[32..46]`), `water_y` (`[140]`), bounds (`[144..147]`)
-      `BIND_AAA_DEPTH_TEX` = Reverse-Z Hi-Z mip pyramid (`sampler2D`)
+      `BIND_AAA_HDR_OUT`      = HDR+depth+vel+oct_normal output (`8` f32 words/pixel)
+      `BIND_AAA_POST_SCRATCH` = race-free scene HDR copy at `Push[8]` (`8` f32 words/pixel)
+      `BIND_AAA_GLOBALS`      = ViewProj (`[0..15]`), PrevViewProj (`[16..31]`), camera (`[32..46]`), `water_y` (`[140]`), bounds (`[144..147]`)
+      `BIND_AAA_DEPTH_TEX`    = Reverse-Z Hi-Z mip pyramid (`sampler2D`)
+      `BIND_AAA_ENV_CUBE`     = Environment cubemap fallback for SSR miss (`samplerCube`)
     Push[0]=width, Push[1]=height, Push[2]=absorb_scale_bits, Push[3]=slope_x_bits, Push[4]=slope_z_bits,
-    Push[5]=scatter_r_bits, Push[6]=scatter_g_bits, Push[7]=scatter_b_bits.
+    Push[5]=scatter_r_bits, Push[6]=scatter_g_bits, Push[7]=scatter_b_bits, Push[8]=scene_copy_word_off.
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var hiz_tex = s.sampled_image_2d(BIND_AAA_DEPTH_TEX)
+    var env_cube = s.sampled_image_2d(BIND_AAA_ENV_CUBE, is_cube=True)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
@@ -1473,6 +1477,8 @@ def aaa_water_hzb_refract_and_underwater_shader() -> List[UInt32]:
     var raw_sr = s.push_float(5)
     var raw_sg = s.push_float(6)
     var raw_sb = s.push_float(7)
+    var scene_copy_off = s.push_word(8)
+    var use_scene_copy = s.ine(scene_copy_off, s.uint(0))
     var has_sc = s.fgt(s.fadd(raw_sr, s.fadd(raw_sg, raw_sb)), s.float(1e-4))
     var sc_r = s.select_f(has_sc, raw_sr, s.float(0.03))
     var sc_g = s.select_f(has_sc, raw_sg, s.float(0.14))
@@ -1489,8 +1495,21 @@ def aaa_water_hzb_refract_and_underwater_shader() -> List[UInt32]:
     var bmax_z = s.load_float(b_globals, s.uint(147))
     var ctr_x = s.fmul(s.fadd(bmin_x, bmax_x), s.float(0.5))
     var ctr_z = s.fmul(s.fadd(bmin_z, bmax_z), s.float(0.5))
-    # Sloped river / tilted `AaaWaterVolumeDesc` surface height at camera XZ
-    var sloped_water_y = s.fma(slope_x, s.fsub(cam_x, ctr_x), s.fma(slope_z, s.fsub(cam_z, ctr_z), base_water_y))
+
+    # Unit sloped water plane normal `N_p = normalize(-slope_x, 1, -slope_z)` and signed perpendicular distance `d_perp`
+    var np_n = emit_vec3_normalize(s, s.fneg(slope_x), s.float(1.0), s.fneg(slope_z))
+    var npx = np_n[0]
+    var npy = np_n[1]
+    var npz = np_n[2]
+    var d_perp = emit_vec3_dot(
+        s,
+        s.fsub(cam_x, ctr_x),
+        s.fsub(cam_y, base_water_y),
+        s.fsub(cam_z, ctr_z),
+        npx,
+        npy,
+        npz,
+    )
 
     var fw = s.float_from_uint(w)
     var fh = s.float_from_uint(h)
@@ -1500,20 +1519,37 @@ def aaa_water_hzb_refract_and_underwater_shader() -> List[UInt32]:
     var ndc_y = s.fsub(s.float(1.0), s.fmul(v0, s.float(2.0)))
     var cam_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
     var rd = cam_ray.direction
+    var ray_ndot = emit_vec3_dot(s, rd[0], rd[1], rd[2], npx, npy, npz)
 
     var pix = s.iadd(s.imul(py, w), px)
     var hb = s.imul(pix, s.uint(8))
-    var z_d = s.nmax(s.float(0.0), s.nmin(s.float(120.0), s.load_float(b_hdr, s.iadd(hb, s.uint(3)))))
-    var r0 = s.load_float(b_hdr, hb)
-    var g0 = s.load_float(b_hdr, s.iadd(hb, s.uint(1)))
-    var b0 = s.load_float(b_hdr, s.iadd(hb, s.uint(2)))
+    var src_hb = s.iadd(scene_copy_off, hb)
+    var z_d_v = s.fvar(s.float(0.0))
+    var r0_v = s.fvar(s.float(0.0))
+    var g0_v = s.fvar(s.float(0.0))
+    var b0_v = s.fvar(s.float(0.0))
+    s.begin_if(use_scene_copy)
+    s.store(z_d_v, s.nmax(s.float(0.0), s.nmin(s.float(120.0), s.load_float(b_post, s.iadd(src_hb, s.uint(3))))))
+    s.store(r0_v, s.load_float(b_post, src_hb))
+    s.store(g0_v, s.load_float(b_post, s.iadd(src_hb, s.uint(1))))
+    s.store(b0_v, s.load_float(b_post, s.iadd(src_hb, s.uint(2))))
+    s.begin_else()
+    s.store(z_d_v, s.nmax(s.float(0.0), s.nmin(s.float(120.0), s.load_float(b_hdr, s.iadd(hb, s.uint(3))))))
+    s.store(r0_v, s.load_float(b_hdr, hb))
+    s.store(g0_v, s.load_float(b_hdr, s.iadd(hb, s.uint(1))))
+    s.store(b0_v, s.load_float(b_hdr, s.iadd(hb, s.uint(2))))
+    s.end_if()
+    var z_d = s.load_f(z_d_v)
+    var r0 = s.load_f(r0_v)
+    var g0 = s.load_f(g0_v)
+    var b0 = s.load_f(b0_v)
 
-    var underwater = s.fle(cam_y, sloped_water_y)
+    var underwater = s.fle(d_perp, s.float(0.0))
     s.begin_if(underwater)
-    # Underwater sloped volume Beer-Lambert extinction + in-scatter + upward Snell's window cone
+    # Exact signed underwater distance `d_perp <= 0`: ray exits sloped surface at `t_surf = -d_perp / dot(rd, N_p)`
     var t_surf = s.select_f(
-        s.fgt(rd[1], s.float(1e-4)),
-        s.fdiv(s.fsub(sloped_water_y, cam_y), rd[1]),
+        s.fgt(ray_ndot, s.float(1e-4)),
+        s.fdiv(s.fneg(d_perp), ray_ndot),
         s.float(120.0),
     )
     var path_len = s.nmin(z_d, s.nmax(s.float(0.0), t_surf))
@@ -1521,17 +1557,18 @@ def aaa_water_hzb_refract_and_underwater_shader() -> List[UInt32]:
     var tr_r = s.exp2(s.fmul(k, s.float(-0.606)))
     var tr_g = s.exp2(s.fmul(k, s.float(-0.202)))
     var tr_b = s.exp2(s.fmul(k, s.float(-0.086)))
-    # Snell's window transmission brightening looking upward inside critical cone (`cos_theta > 0.661` for IOR=1.333)
-    var snell_w = s.nclamp(s.fmul(s.fsub(rd[1], s.float(0.661)), s.float(3.2)), s.float(0.0), s.float(1.0))
+    # Snell's window cone relative to true sloped plane normal (`cos_theta = dot(rd, N_p) > 0.661` for IOR=1.333)
+    var snell_w = s.nclamp(s.fmul(s.fsub(ray_ndot, s.float(0.661)), s.float(3.2)), s.float(0.0), s.float(1.0))
     var snell_boost = s.fma(snell_w, s.float(0.35), s.float(1.0))
     s.store_float(b_hdr, hb, s.fmul(s.fma(r0, tr_r, s.fmul(sc_r, s.fsub(s.float(1.0), tr_r))), snell_boost))
     s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fmul(s.fma(g0, tr_g, s.fmul(sc_g, s.fsub(s.float(1.0), tr_g))), snell_boost))
     s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fmul(s.fma(b0, tr_b, s.fmul(sc_b, s.fsub(s.float(1.0), tr_b))), snell_boost))
     s.begin_else()
-    # Above-water HZB mip-pyramid screen-space refraction for sloped/non-RT water planes
-    s.begin_if(s.flt(rd[1], s.float(-1e-4)))
-    var t_hit = s.fdiv(s.fsub(sloped_water_y, cam_y), rd[1])
+    # Above-water exact ray-plane intersection: `t_hit = -d_perp / dot(rd, N_p)` when `dot(rd, N_p) < -1e-4`
+    s.begin_if(s.flt(ray_ndot, s.float(-1e-4)))
+    var t_hit = s.fdiv(s.fneg(d_perp), ray_ndot)
     var hx = s.fma(rd[0], t_hit, cam_x)
+    var hy = s.fma(rd[1], t_hit, cam_y)
     var hz = s.fma(rd[2], t_hit, cam_z)
     var in_vol = s.logical_and(
         s.logical_and(s.fgt(t_hit, s.float(0.05)), s.flt(t_hit, z_d)),
@@ -1566,18 +1603,109 @@ def aaa_water_hzb_refract_and_underwater_shader() -> List[UInt32]:
     var sx = s.umin(s.isub(w, s.uint(1)), s.uint_from_float(s.fmul(s.load_f(best_u), fw)))
     var sy = s.umin(s.isub(h, s.uint(1)), s.uint_from_float(s.fmul(s.load_f(best_v), fh)))
     var shb = s.imul(s.iadd(s.imul(sy, w), sx), s.uint(8))
-    var z_bed_s = s.load_float(b_hdr, s.iadd(shb, s.uint(3)))
-    var depth_w = s.nmax(s.float(0.05), s.fsub(z_bed_s, t_hit))
+    var z_bed_v = s.fvar(z_d)
+    var sr_v = s.fvar(r0)
+    var sg_v = s.fvar(g0)
+    var sb_v = s.fvar(b0)
+    s.begin_if(use_scene_copy)
+    var c_shb = s.iadd(scene_copy_off, shb)
+    s.store(z_bed_v, s.load_float(b_post, s.iadd(c_shb, s.uint(3))))
+    s.store(sr_v, s.load_float(b_post, c_shb))
+    s.store(sg_v, s.load_float(b_post, s.iadd(c_shb, s.uint(1))))
+    s.store(sb_v, s.load_float(b_post, s.iadd(c_shb, s.uint(2))))
+    s.begin_else()
+    s.store(z_bed_v, s.load_float(b_hdr, s.iadd(shb, s.uint(3))))
+    s.store(sr_v, s.load_float(b_hdr, shb))
+    s.store(sg_v, s.load_float(b_hdr, s.iadd(shb, s.uint(1))))
+    s.store(sb_v, s.load_float(b_hdr, s.iadd(shb, s.uint(2))))
+    s.end_if()
+    var depth_w = s.nmax(s.float(0.05), s.fsub(s.load_f(z_bed_v), t_hit))
     var kw = s.fmul(depth_w, abs_scale)
     var wr_t = s.exp2(s.fmul(kw, s.float(-0.606)))
     var wg_t = s.exp2(s.fmul(kw, s.float(-0.202)))
     var wb_t = s.exp2(s.fmul(kw, s.float(-0.086)))
-    var sr_c = s.load_float(b_hdr, shb)
-    var sg_c = s.load_float(b_hdr, s.iadd(shb, s.uint(1)))
-    var sb_c = s.load_float(b_hdr, s.iadd(shb, s.uint(2)))
-    s.store_float(b_hdr, hb, s.fma(sr_c, wr_t, s.fmul(sc_r, s.fsub(s.float(1.0), wr_t))))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fma(sg_c, wg_t, s.fmul(sc_g, s.fsub(s.float(1.0), wg_t))))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fma(sb_c, wb_t, s.fmul(sc_b, s.fsub(s.float(1.0), wb_t))))
+    var refr_r = s.fma(s.load_f(sr_v), wr_t, s.fmul(sc_r, s.fsub(s.float(1.0), wr_t)))
+    var refr_g = s.fma(s.load_f(sg_v), wg_t, s.fmul(sc_g, s.fsub(s.float(1.0), wg_t)))
+    var refr_b = s.fma(s.load_f(sb_v), wb_t, s.fmul(sc_b, s.fsub(s.float(1.0), wb_t)))
+
+    # HZB Screen-Space Reflections (SSR) along mirror-reflected ray `R = rd - 2*dot(rd, N_p)*N_p` with env-cube fallback
+    var two_dn = s.fmul(s.float(2.0), ray_ndot)
+    var rdx = s.fsub(rd[0], s.fmul(two_dn, npx))
+    var rdy = s.fsub(rd[1], s.fmul(two_dn, npy))
+    var rdz = s.fsub(rd[2], s.fmul(two_dn, npz))
+    var env_s = s.sample_cube_lod(env_cube, s.vec3(rdx, rdy, rdz), s.float(0.0))
+    var refl_r = s.fvar(s.extract_f(env_s, 0))
+    var refl_g = s.fvar(s.extract_f(env_s, 1))
+    var refl_b = s.fvar(s.extract_f(env_s, 2))
+
+    var ssr_hit = s.uvar(s.uint(0))
+    var ssr_k = s.uvar(s.uint(1))
+    s.begin_loop()
+    var sk = s.load_u(ssr_k)
+    s.break_if(s.uge(sk, s.uint(7)))
+    s.begin_if(s.ieq(s.load_u(ssr_hit), s.uint(0)))
+    var step_m = s.fmul(s.float_from_uint(sk), s.float(1.75))
+    var spx = s.fma(rdx, step_m, hx)
+    var spy = s.fma(rdy, step_m, hy)
+    var spz = s.fma(rdz, step_m, hz)
+    var rclip = emit_mat4_mul_point(s, b_globals, s.uint(0), spx, spy, spz)
+    s.begin_if(s.fgt(rclip[3], s.float(0.05)))
+    var inv_rw = s.fdiv(s.float(1.0), rclip[3])
+    var ru = s.fma(s.fmul(rclip[0], inv_rw), s.float(0.5), s.float(0.5))
+    var rv = s.fma(s.fneg(s.fmul(rclip[1], inv_rw)), s.float(0.5), s.float(0.5))
+    var rz_rev = s.fmul(rclip[2], inv_rw)
+    var r_in = s.logical_and(
+        s.logical_and(s.fgt(ru, s.float(0.005)), s.flt(ru, s.float(0.995))),
+        s.logical_and(s.fgt(rv, s.float(0.005)), s.flt(rv, s.float(0.995))),
+    )
+    s.begin_if(r_in)
+    var hiz_r = s.extract_f(s.sample_2d_lod(hiz_tex, s.vec2(ru, rv), s.float(1.0)), 0)
+    # Reverse-Z hit: scene surface is closer to camera than reflected ray point (`hiz_r >= rz_rev`)
+    s.begin_if(s.logical_and(s.fgt(hiz_r, s.float(1e-5)), s.fge(hiz_r, rz_rev)))
+    var rx_i = s.umin(s.isub(w, s.uint(1)), s.uint_from_float(s.fmul(ru, fw)))
+    var ry_i = s.umin(s.isub(h, s.uint(1)), s.uint_from_float(s.fmul(rv, fh)))
+    var r_hb = s.imul(s.iadd(s.imul(ry_i, w), rx_i), s.uint(8))
+    var r_off = s.select_u(use_scene_copy, s.iadd(scene_copy_off, r_hb), r_hb)
+    var edge_f = s.nclamp(
+        s.fmul(s.nmin(s.nmin(ru, s.fsub(s.float(1.0), ru)), s.nmin(rv, s.fsub(s.float(1.0), rv))), s.float(8.0)),
+        s.float(0.0),
+        s.float(1.0),
+    )
+    var om_ef = s.fsub(s.float(1.0), edge_f)
+    s.begin_if(use_scene_copy)
+    s.store(refl_r, s.fma(s.load_float(b_post, r_off), edge_f, s.fmul(s.load_f(refl_r), om_ef)))
+    s.store(refl_g, s.fma(s.load_float(b_post, s.iadd(r_off, s.uint(1))), edge_f, s.fmul(s.load_f(refl_g), om_ef)))
+    s.store(refl_b, s.fma(s.load_float(b_post, s.iadd(r_off, s.uint(2))), edge_f, s.fmul(s.load_f(refl_b), om_ef)))
+    s.begin_else()
+    s.store(refl_r, s.fma(s.load_float(b_hdr, r_off), edge_f, s.fmul(s.load_f(refl_r), om_ef)))
+    s.store(refl_g, s.fma(s.load_float(b_hdr, s.iadd(r_off, s.uint(1))), edge_f, s.fmul(s.load_f(refl_g), om_ef)))
+    s.store(refl_b, s.fma(s.load_float(b_hdr, s.iadd(r_off, s.uint(2))), edge_f, s.fmul(s.load_f(refl_b), om_ef)))
+    s.end_if()
+    s.store(ssr_hit, s.uint(1))
+    s.end_if()
+    s.end_if()
+    s.end_if()
+    s.end_if()
+    s.store(ssr_k, s.iadd(sk, s.uint(1)))
+    s.end_loop()
+
+    # Schlick Fresnel dielectric water blend (`F0 = 0.02`, `cos_v = clamp(-dot(rd, N_p), 0, 1)`)
+    var om_v = s.nclamp(s.fadd(s.float(1.0), ray_ndot), s.float(0.0), s.float(1.0))
+    var om2_v = s.fmul(om_v, om_v)
+    var fres = s.fma(s.float(0.98), s.fmul(s.fmul(om2_v, om2_v), om_v), s.float(0.02))
+    var om_fres = s.fsub(s.float(1.0), fres)
+    s.store_float(b_hdr, hb, s.fma(s.load_f(refl_r), fres, s.fmul(refr_r, om_fres)))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fma(s.load_f(refl_g), fres, s.fmul(refr_g, om_fres)))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fma(s.load_f(refl_b), fres, s.fmul(refr_b, om_fres)))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(3)), t_hit)
+
+    # Static water-surface motion vectors via `prev_view_proj` (`b_globals[16..31]`) for artifact-free TSR4
+    var pclip = emit_mat4_mul_point(s, b_globals, s.uint(16), hx, hy, hz)
+    var inv_pw = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), pclip[3]))
+    var prev_u = s.fma(s.fmul(pclip[0], inv_pw), s.float(0.5), s.float(0.5))
+    var prev_v = s.fma(s.fneg(s.fmul(pclip[1], inv_pw)), s.float(0.5), s.float(0.5))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(4)), s.fsub(u0, prev_u))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(5)), s.fsub(v0, prev_v))
     s.end_if()
     s.end_if()
     s.end_if()

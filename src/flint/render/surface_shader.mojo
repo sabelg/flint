@@ -27,7 +27,13 @@ from flint.render.aaa_bsdf import (
     AAA_MAT_MAX_TEX_ID,
     emit_decode_material_tex_ids,
 )
-from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS, AAA_PUSH_WORDS
+from flint.render.aaa_visbuffer import (
+    AAA_MAX_BINDLESS,
+    AAA_PUSH_WORDS,
+    BIND_AAA_CLUSTERS,
+    BIND_AAA_GLOBALS,
+    BIND_AAA_MATERIALS,
+)
 from flint.render.aaa_visbuffer_shade import (
     AAA_SHADE_CLASS_CUSTOM,
     emit_visbuffer_shade_lighting_and_output,
@@ -36,12 +42,15 @@ from flint.render.aaa_visbuffer_shade import (
 from flint.render.material_graph import SurfaceMaterialOutputs
 from flint.render.shader_dsl import (
     AAA_GLOBALS_AUDIO_TELEMETRY_WORD,
+    AAA_GLOBALS_SHADER_PARAMS_MASK_WORD,
+    AAA_GLOBALS_SHADER_PARAMS_WORD,
     BINDLESS_MAX_SLOTS,
     BINDLESS_TEX_NONE_U16,
     IR_OP_PARAM_F32,
     IR_STAGE_SURFACE,
     IR_TYPE_F32,
     SHADER_PARAM_MAX_FLOATS,
+    SHADER_PARAM_MAX_SLOTS,
     BindlessTex2D,
     GpuBool,
     GpuF32,
@@ -679,6 +688,7 @@ struct SurfaceShader(Copyable, Movable):
             group_height=8,
             push_words=0,
             enable_bindless=True,
+            ir_only=True,
         )
         dsl.configure_ir_param_capture(self.params)
         var bindless = dsl.bindless_tex2d(0, AAA_MAX_BINDLESS)
@@ -833,13 +843,15 @@ struct SurfaceShader(Copyable, Movable):
 
     def compile_spirv_wpo_vertex(self) -> List[UInt32]:
         """Lowers the dead-output-sliced `slice_wpo()` graph directly into a valid `MODEL_VERTEX`
-        SPIR-V 1.5 shader that displaces vertex world positions by `world_pos_offset`."""
+        SPIR-V 1.5 shader reading `view_proj` from `b_globals` (`BIND_AAA_GLOBALS[0..15]`) + live
+        `ShaderParamBlock` buffers (`AAA_GLOBALS_SHADER_PARAMS_WORD`) and displacing world positions."""
         var wpo_ir = self.compile_ir(optimize=True).slice_wpo()
         var vrep = validate_ir(wpo_ir)
         if not vrep.valid:
             return List[UInt32]()
 
-        var m = AaaSpirvModule(MODEL_VERTEX, push_words=4)
+        var m = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+        var b_globals = m.buffer(BIND_AAA_GLOBALS)
         var in_pos_io = m.add_stage_io(STORAGE_INPUT, m.type_vec3, 0)
         var in_nrm_io = m.add_stage_io(STORAGE_INPUT, m.type_vec3, 1)
         var in_uv_io = m.add_stage_io(STORAGE_INPUT, m.type_vec2, 2)
@@ -854,6 +866,11 @@ struct SurfaceShader(Copyable, Movable):
         var uv_v = m.fresh()
         emit(m.code, OP_LOAD, m.type_vec2, uv_v, in_uv_io[1])
         var time_f = m.push_float(0)
+        var shader_slot_id = m.push_word(9)
+
+        var cam_x = m.load_float(b_globals, m.uint(32))
+        var cam_y = m.load_float(b_globals, m.uint(33))
+        var cam_z = m.load_float(b_globals, m.uint(34))
 
         var px = m.extract_f(pos_v, 0)
         var py = m.extract_f(pos_v, 1)
@@ -870,18 +887,35 @@ struct SurfaceShader(Copyable, Movable):
         input_map["normal.z"] = m.extract_f(nrm_v, 2)
         input_map["uv.x"] = m.extract_f(uv_v, 0)
         input_map["uv.y"] = m.extract_f(uv_v, 1)
+        input_map["camera_pos.x"] = cam_x
+        input_map["camera_pos.y"] = cam_y
+        input_map["camera_pos.z"] = cam_z
         input_map["time"] = time_f
         input_map["instance_id"] = m.instance_index()
+        for ai in range(16):
+            input_map["u_audio_" + String(ai)] = m.load_float(
+                b_globals, m.uint(UInt32(AAA_GLOBALS_AUDIO_TELEMETRY_WORD + ai))
+            )
 
+        # Read live `ShaderParamBlock` words from `b_globals` with static default fallback
+        var slot_masked = m.bit_and(shader_slot_id, m.uint(UInt32(SHADER_PARAM_MAX_SLOTS - 1)))
+        var mask_word = m.load_word(b_globals, m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_MASK_WORD)))
+        var live_cond = m.ine(m.bit_and(mask_word, m.shl(m.uint(1), slot_masked)), m.uint(0))
+        var param_base = m.iadd(
+            m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_WORD)),
+            m.imul(slot_masked, m.uint(UInt32(SHADER_PARAM_MAX_FLOATS))),
+        )
         var param_map = Dict[Int, UInt32]()
         for pi in range(SHADER_PARAM_MAX_FLOATS):
-            param_map[pi] = m.float(self.params.values[pi])
+            var live_p = m.load_float(b_globals, m.iadd(param_base, m.uint(UInt32(pi))))
+            param_map[pi] = m.select_f(live_cond, live_p, m.float(self.params.values[pi]))
 
-        var empty_bufs = Dict[Int, UInt32]()
+        var buf_map = Dict[Int, UInt32]()
+        buf_map[BIND_AAA_GLOBALS] = b_globals
         var empty_lds_p = Dict[Int, UInt32]()
         var empty_lds_v = Dict[Int, UInt32]()
         var out_map = lower_ir_body_into_spirv(
-            wpo_ir, m, input_map, param_map, empty_bufs, empty_lds_p, empty_lds_v
+            wpo_ir, m, input_map, param_map, buf_map, empty_lds_p, empty_lds_v
         )
         var dx = out_map.get("world_pos_offset.x").or_else(m.float(0.0))
         var dy = out_map.get("world_pos_offset.y").or_else(m.float(0.0))
@@ -893,18 +927,46 @@ struct SurfaceShader(Copyable, Movable):
         emit(m.code, OP_STORE, out_world_io[1], displaced)
         emit(m.code, OP_STORE, out_nrm_io[1], nrm_v)
         emit(m.code, OP_STORE, out_uv_io[1], uv_v)
-        m.write_clip_position(wx, wy, wz, m.float(1.0))
+
+        # Transform displaced world position by column-major `view_proj` from `b_globals[0..15]`
+        var vp_off = m.push_word(1)
+        var m0 = m.load_float(b_globals, vp_off)
+        var m1 = m.load_float(b_globals, m.iadd(vp_off, m.uint(1)))
+        var m2 = m.load_float(b_globals, m.iadd(vp_off, m.uint(2)))
+        var m3 = m.load_float(b_globals, m.iadd(vp_off, m.uint(3)))
+        var m4 = m.load_float(b_globals, m.iadd(vp_off, m.uint(4)))
+        var m5 = m.load_float(b_globals, m.iadd(vp_off, m.uint(5)))
+        var m6 = m.load_float(b_globals, m.iadd(vp_off, m.uint(6)))
+        var m7 = m.load_float(b_globals, m.iadd(vp_off, m.uint(7)))
+        var m8 = m.load_float(b_globals, m.iadd(vp_off, m.uint(8)))
+        var m9 = m.load_float(b_globals, m.iadd(vp_off, m.uint(9)))
+        var m10 = m.load_float(b_globals, m.iadd(vp_off, m.uint(10)))
+        var m11 = m.load_float(b_globals, m.iadd(vp_off, m.uint(11)))
+        var m12 = m.load_float(b_globals, m.iadd(vp_off, m.uint(12)))
+        var m13 = m.load_float(b_globals, m.iadd(vp_off, m.uint(13)))
+        var m14 = m.load_float(b_globals, m.iadd(vp_off, m.uint(14)))
+        var m15 = m.load_float(b_globals, m.iadd(vp_off, m.uint(15)))
+        var cx = m.fma(m0, wx, m.fma(m4, wy, m.fma(m8, wz, m12)))
+        var cy = m.fma(m1, wx, m.fma(m5, wy, m.fma(m9, wz, m13)))
+        var cz = m.fma(m2, wx, m.fma(m6, wy, m.fma(m10, wz, m14)))
+        var cw = m.fma(m3, wx, m.fma(m7, wy, m.fma(m11, wz, m15)))
+        m.write_clip_position(cx, cy, cz, cw)
         return m.finish()
 
     def compile_spirv_forward_alpha(self) -> List[UInt32]:
         """Lowers this `SurfaceShader`'s optimized `ShaderIrGraph` directly into a valid
-        `MODEL_FRAGMENT` forward-alpha SPIR-V 1.5 shader outputting lit `(rgb, opacity)`."""
+        `MODEL_FRAGMENT` forward-alpha SPIR-V 1.5 shader binding camera (`BIND_AAA_GLOBALS`),
+        material (`BIND_AAA_MATERIALS`), and clustered-light (`BIND_AAA_CLUSTERS`) SSBOs."""
         var ir = self.compile_ir(optimize=True)
         var vrep = validate_ir(ir)
         if not vrep.valid:
             return List[UInt32]()
 
-        var m = AaaSpirvModule(MODEL_FRAGMENT, push_words=4, enable_bindless=ir.uses_texture)
+        var m = AaaSpirvModule(MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS, enable_bindless=ir.uses_texture)
+        var b_materials = m.buffer(BIND_AAA_MATERIALS)
+        var b_globals = m.buffer(BIND_AAA_GLOBALS)
+        var b_clusters = m.buffer(BIND_AAA_CLUSTERS)
+
         var in_world_io = m.add_stage_io(STORAGE_INPUT, m.type_vec3, 0)
         var in_nrm_io = m.add_stage_io(STORAGE_INPUT, m.type_vec3, 1)
         var in_uv_io = m.add_stage_io(STORAGE_INPUT, m.type_vec2, 2)
@@ -917,37 +979,84 @@ struct SurfaceShader(Copyable, Movable):
         var uv_v = m.fresh()
         emit(m.code, OP_LOAD, m.type_vec2, uv_v, in_uv_io[1])
         var time_f = m.push_float(0)
+        var mat_id_u = m.push_word(2)
+        var shader_slot_id = m.push_word(9)
 
-        var nx = m.extract_f(nrm_v, 0)
-        var ny = m.extract_f(nrm_v, 1)
-        var nz = m.extract_f(nrm_v, 2)
+        var wx = m.extract_f(wpos_v, 0)
+        var wy = m.extract_f(wpos_v, 1)
+        var wz = m.extract_f(wpos_v, 2)
+        var nx_r = m.extract_f(nrm_v, 0)
+        var ny_r = m.extract_f(nrm_v, 1)
+        var nz_r = m.extract_f(nrm_v, 2)
+        var n_inv = m.inverse_sqrt(m.nmax(m.fma(nx_r, nx_r, m.fma(ny_r, ny_r, m.fmul(nz_r, nz_r))), m.float(1e-12)))
+        var nx = m.fmul(nx_r, n_inv)
+        var ny = m.fmul(ny_r, n_inv)
+        var nz = m.fmul(nz_r, n_inv)
+
+        # Camera position & view direction from `BIND_AAA_GLOBALS[32..34]`
+        var cam_x = m.load_float(b_globals, m.uint(32))
+        var cam_y = m.load_float(b_globals, m.uint(33))
+        var cam_z = m.load_float(b_globals, m.uint(34))
+        var vdx = m.fsub(cam_x, wx)
+        var vdy = m.fsub(cam_y, wy)
+        var vdz = m.fsub(cam_z, wz)
+        var v_inv = m.inverse_sqrt(m.nmax(m.fma(vdx, vdx, m.fma(vdy, vdy, m.fmul(vdz, vdz))), m.float(1e-12)))
+        var vx = m.fmul(vdx, v_inv)
+        var vy = m.fmul(vdy, v_inv)
+        var vz = m.fmul(vdz, v_inv)
+
+        # Material SSBO base albedo/roughness/metallic/AO from `BIND_AAA_MATERIALS`
+        var mat_base = m.imul(mat_id_u, m.uint(UInt32(AAA_MATERIAL_WORDS)))
+        var mat_r = m.load_float(b_materials, mat_base)
+        var mat_g = m.load_float(b_materials, m.iadd(mat_base, m.uint(1)))
+        var mat_b = m.load_float(b_materials, m.iadd(mat_base, m.uint(2)))
+        var mat_rgh = m.load_float(b_materials, m.iadd(mat_base, m.uint(4)))
+        var mat_met = m.load_float(b_materials, m.iadd(mat_base, m.uint(5)))
+
         var input_map = Dict[String, UInt32]()
-        input_map["world_pos.x"] = m.extract_f(wpos_v, 0)
-        input_map["world_pos.y"] = m.extract_f(wpos_v, 1)
-        input_map["world_pos.z"] = m.extract_f(wpos_v, 2)
-        input_map["local_pos.x"] = m.extract_f(wpos_v, 0)
-        input_map["local_pos.y"] = m.extract_f(wpos_v, 1)
-        input_map["local_pos.z"] = m.extract_f(wpos_v, 2)
+        input_map["world_pos.x"] = wx
+        input_map["world_pos.y"] = wy
+        input_map["world_pos.z"] = wz
+        input_map["local_pos.x"] = wx
+        input_map["local_pos.y"] = wy
+        input_map["local_pos.z"] = wz
         input_map["normal.x"] = nx
         input_map["normal.y"] = ny
         input_map["normal.z"] = nz
         input_map["uv.x"] = m.extract_f(uv_v, 0)
         input_map["uv.y"] = m.extract_f(uv_v, 1)
-        input_map["view_dir.x"] = m.float(0.0)
-        input_map["view_dir.y"] = m.float(0.0)
-        input_map["view_dir.z"] = m.float(1.0)
+        input_map["view_dir.x"] = vx
+        input_map["view_dir.y"] = vy
+        input_map["view_dir.z"] = vz
+        input_map["camera_pos.x"] = cam_x
+        input_map["camera_pos.y"] = cam_y
+        input_map["camera_pos.z"] = cam_z
         input_map["time"] = time_f
-        input_map["color.x"] = m.float(1.0)
-        input_map["color.y"] = m.float(1.0)
-        input_map["color.z"] = m.float(1.0)
-        input_map["values.x"] = m.float(0.5)
-        input_map["values.y"] = m.float(0.0)
+        input_map["color.x"] = mat_r
+        input_map["color.y"] = mat_g
+        input_map["color.z"] = mat_b
+        input_map["values.x"] = mat_rgh
+        input_map["values.y"] = mat_met
         input_map["values.z"] = m.float(1.0)
         input_map["vertex_ao"] = m.float(1.0)
+        input_map["material_id"] = mat_id_u
+        for ai in range(16):
+            input_map["u_audio_" + String(ai)] = m.load_float(
+                b_globals, m.uint(UInt32(AAA_GLOBALS_AUDIO_TELEMETRY_WORD + ai))
+            )
 
+        # Live `ShaderParamBlock` reads from `b_globals` with static default fallback
+        var slot_masked = m.bit_and(shader_slot_id, m.uint(UInt32(SHADER_PARAM_MAX_SLOTS - 1)))
+        var mask_word = m.load_word(b_globals, m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_MASK_WORD)))
+        var live_cond = m.ine(m.bit_and(mask_word, m.shl(m.uint(1), slot_masked)), m.uint(0))
+        var param_base = m.iadd(
+            m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_WORD)),
+            m.imul(slot_masked, m.uint(UInt32(SHADER_PARAM_MAX_FLOATS))),
+        )
         var param_map = Dict[Int, UInt32]()
         for pi in range(SHADER_PARAM_MAX_FLOATS):
-            param_map[pi] = m.float(self.params.values[pi])
+            var live_p = m.load_float(b_globals, m.iadd(param_base, m.uint(UInt32(pi))))
+            param_map[pi] = m.select_f(live_cond, live_p, m.float(self.params.values[pi]))
 
         var bindless_var = UInt32(0)
         var bindless_ptr_type = UInt32(0)
@@ -956,30 +1065,92 @@ struct SurfaceShader(Copyable, Movable):
             bindless_var = bp[0]
             bindless_ptr_type = bp[1]
 
-        var empty_bufs = Dict[Int, UInt32]()
+        var buf_map = Dict[Int, UInt32]()
+        buf_map[BIND_AAA_MATERIALS] = b_materials
+        buf_map[BIND_AAA_GLOBALS] = b_globals
+        buf_map[BIND_AAA_CLUSTERS] = b_clusters
         var empty_lds_p = Dict[Int, UInt32]()
         var empty_lds_v = Dict[Int, UInt32]()
         var out_map = lower_ir_body_into_spirv(
-            ir, m, input_map, param_map, empty_bufs, empty_lds_p, empty_lds_v, bindless_var, bindless_ptr_type
+            ir, m, input_map, param_map, buf_map, empty_lds_p, empty_lds_v, bindless_var, bindless_ptr_type
         )
 
-        var bc_r = out_map.get("base_color.x").or_else(m.float(0.8))
-        var bc_g = out_map.get("base_color.y").or_else(m.float(0.8))
-        var bc_b = out_map.get("base_color.z").or_else(m.float(0.8))
+        var bc_r = out_map.get("base_color.x").or_else(mat_r)
+        var bc_g = out_map.get("base_color.y").or_else(mat_g)
+        var bc_b = out_map.get("base_color.z").or_else(mat_b)
+        var rgh = m.nclamp(out_map.get("roughness").or_else(mat_rgh), m.float(0.045), m.float(1.0))
+        var met = m.nclamp(out_map.get("metallic").or_else(mat_met), m.float(0.0), m.float(1.0))
         var em_r = out_map.get("emissive.x").or_else(m.float(0.0))
         var em_g = out_map.get("emissive.y").or_else(m.float(0.0))
         var em_b = out_map.get("emissive.z").or_else(m.float(0.0))
         var op_a = m.nclamp(out_map.get("opacity").or_else(m.float(1.0)), m.float(0.0), m.float(1.0))
 
-        # Analytic directional key + hemisphere ambient shading for forward-alpha pass
-        var ndl = m.nmax(
-            m.fma(nx, m.float(0.35), m.fma(ny, m.float(0.85), m.fmul(nz, m.float(0.39)))),
-            m.float(0.0),
-        )
-        var shade = m.fma(ndl, m.float(0.75), m.float(0.25))
-        var out_r = m.fma(bc_r, shade, em_r)
-        var out_g = m.fma(bc_g, shade, em_g)
-        var out_b = m.fma(bc_b, shade, em_b)
-        var frag_rgba = m.vec4(out_r, out_g, out_b, op_a)
+        # Sun directional + SH0 ambient from `BIND_AAA_GLOBALS`
+        var sun_x = m.load_float(b_globals, m.uint(48))
+        var sun_y = m.load_float(b_globals, m.uint(49))
+        var sun_z = m.load_float(b_globals, m.uint(50))
+        var sun_r = m.load_float(b_globals, m.uint(52))
+        var sun_g = m.load_float(b_globals, m.uint(53))
+        var sun_b = m.load_float(b_globals, m.uint(54))
+        var ibl_i = m.nmax(m.load_float(b_globals, m.uint(55)), m.float(0.15))
+        var sh0_r = m.nmax(m.load_float(b_globals, m.uint(72)), m.float(0.18))
+        var sh0_g = m.nmax(m.load_float(b_globals, m.uint(73)), m.float(0.20))
+        var sh0_b = m.nmax(m.load_float(b_globals, m.uint(74)), m.float(0.24))
+
+        var one_f = m.float(1.0)
+        var zero_f = m.float(0.0)
+        var inv_pi = m.float(0.318309886)
+        var diff_k = m.fmul(m.fsub(one_f, met), inv_pi)
+        var spec_f0_r = m.fma(m.fsub(bc_r, m.float(0.04)), met, m.float(0.04))
+        var spec_f0_g = m.fma(m.fsub(bc_g, m.float(0.04)), met, m.float(0.04))
+        var spec_f0_b = m.fma(m.fsub(bc_b, m.float(0.04)), met, m.float(0.04))
+        var alpha_r = m.fmul(rgh, rgh)
+        var a2 = m.fmul(alpha_r, alpha_r)
+
+        var ndl_sun = m.nmax(m.fma(nx, sun_x, m.fma(ny, sun_y, m.fmul(nz, sun_z))), zero_f)
+        var hx_s = m.fadd(sun_x, vx)
+        var hy_s = m.fadd(sun_y, vy)
+        var hz_s = m.fadd(sun_z, vz)
+        var h_inv_s = m.inverse_sqrt(m.nmax(m.fma(hx_s, hx_s, m.fma(hy_s, hy_s, m.fmul(hz_s, hz_s))), m.float(1e-8)))
+        var ndh_s = m.nmax(m.fmul(m.fma(nx, hx_s, m.fma(ny, hy_s, m.fmul(nz, hz_s))), h_inv_s), zero_f)
+        var d_den_s = m.fma(m.fmul(ndh_s, ndh_s), m.fsub(a2, one_f), one_f)
+        var ggx_s = m.fdiv(a2, m.nmax(m.fmul(m.float(3.14159265), m.fmul(d_den_s, d_den_s)), m.float(1e-5)))
+        var spec_s = m.fmul(ggx_s, m.float(0.25))
+
+        var acc_r = m.fvar(m.fma(m.fmul(bc_r, sh0_r), ibl_i, m.fma(m.fma(m.fmul(bc_r, diff_k), one_f, m.fmul(spec_f0_r, spec_s)), m.fmul(sun_r, ndl_sun), em_r)))
+        var acc_g = m.fvar(m.fma(m.fmul(bc_g, sh0_g), ibl_i, m.fma(m.fma(m.fmul(bc_g, diff_k), one_f, m.fmul(spec_f0_g, spec_s)), m.fmul(sun_g, ndl_sun), em_g)))
+        var acc_b = m.fvar(m.fma(m.fmul(bc_b, sh0_b), ibl_i, m.fma(m.fma(m.fmul(bc_b, diff_k), one_f, m.fmul(spec_f0_b, spec_s)), m.fmul(sun_b, ndl_sun), em_b)))
+
+        # Clustered punctual light accumulation from `BIND_AAA_CLUSTERS`
+        var l_count = m.umin(m.load_word(b_clusters, m.uint(0)), m.uint(64))
+        var li_var = m.uvar(m.uint(0))
+        m.begin_loop()
+        var li = m.load_u(li_var)
+        m.break_if(m.uge(li, l_count))
+        var lb = m.iadd(m.uint(16), m.imul(li, m.uint(16)))
+        var lpx = m.fsub(m.load_float(b_clusters, lb), wx)
+        var lpy = m.fsub(m.load_float(b_clusters, m.iadd(lb, m.uint(1))), wy)
+        var lpz = m.fsub(m.load_float(b_clusters, m.iadd(lb, m.uint(2))), wz)
+        var lrad = m.nmax(m.load_float(b_clusters, m.iadd(lb, m.uint(3))), m.float(0.01))
+        var lcr = m.load_float(b_clusters, m.iadd(lb, m.uint(4)))
+        var lcg = m.load_float(b_clusters, m.iadd(lb, m.uint(5)))
+        var lcb = m.load_float(b_clusters, m.iadd(lb, m.uint(6)))
+        var d2 = m.fma(lpx, lpx, m.fma(lpy, lpy, m.fmul(lpz, lpz)))
+        var inv_d = m.inverse_sqrt(m.nmax(d2, m.float(1e-4)))
+        var ldx = m.fmul(lpx, inv_d)
+        var ldy = m.fmul(lpy, inv_d)
+        var ldz = m.fmul(lpz, inv_d)
+        var ndl_l = m.nmax(m.fma(nx, ldx, m.fma(ny, ldy, m.fmul(nz, ldz))), zero_f)
+        var r2 = m.fmul(lrad, lrad)
+        var w_att = m.nmax(m.fsub(one_f, m.fdiv(d2, r2)), zero_f)
+        var att = m.fmul(m.fmul(w_att, w_att), m.fdiv(one_f, m.fadd(d2, m.float(0.25))))
+        var l_fac = m.fmul(ndl_l, att)
+        m.store(acc_r, m.fma(m.fmul(bc_r, diff_k), m.fmul(lcr, l_fac), m.load_f(acc_r)))
+        m.store(acc_g, m.fma(m.fmul(bc_g, diff_k), m.fmul(lcg, l_fac), m.load_f(acc_g)))
+        m.store(acc_b, m.fma(m.fmul(bc_b, diff_k), m.fmul(lcb, l_fac), m.load_f(acc_b)))
+        m.store(li_var, m.iadd(li, m.uint(1)))
+        m.end_loop()
+
+        var frag_rgba = m.vec4(m.load_f(acc_r), m.load_f(acc_g), m.load_f(acc_b), op_a)
         emit(m.code, OP_STORE, out_rgba_io[1], frag_rgba)
         return m.finish()

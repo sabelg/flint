@@ -39,18 +39,28 @@ from flint.render.shader_dsl import (
     sqrt_f,
 )
 from flint.render.aaa_visbuffer import (
+    AAA_INSTANCE_WORDS,
     AAA_PUSH_WORDS,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
     BIND_AAA_HISTORY,
+    BIND_AAA_INDICES,
+    BIND_AAA_INSTANCES,
     BIND_AAA_TLAS,
+    BIND_AAA_VERTICES,
+    BIND_AAA_VSM_TABLE,
+    BIND_AAA_VSM_TEX,
     emit_camera_ray,
+    emit_mat4_mul_dir,
+    emit_vec3_dot,
+    emit_vec3_normalize,
 )
 from flint.render.aaa_raytracing import (
     AAA_RT_MASK_GLASS,
     RAY_FLAG_OPAQUE_KHR,
 )
 from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
+from flint.render.aaa_vsm import emit_vsm_pcss_shadow
 
 # ---------------------------------------------------------------------------
 # Configuration & Layout Constants (`BIND_AAA_GLOBALS[3024..3031]`)
@@ -163,9 +173,16 @@ def caustics_photon_splat_shader(enable_ray_query: Bool = False) -> List[UInt32]
     )
     var b_globals = dsl.buffer(BIND_AAA_GLOBALS)
     var b_hist = dsl.buffer(BIND_AAA_HISTORY)
+    var b_verts: UInt32 = 0
+    var b_indices: UInt32 = 0
+    var b_instances: UInt32 = 0
     var tlas_var: UInt32 = 0
     if enable_ray_query:
-        tlas_var = dsl.raw_module()[].acceleration_structure(BIND_AAA_TLAS)
+        var mr = dsl.raw_module()
+        b_verts = mr[].buffer(BIND_AAA_VERTICES)
+        b_indices = mr[].buffer(BIND_AAA_INDICES)
+        b_instances = mr[].buffer(BIND_AAA_INSTANCES)
+        tlas_var = mr[].acceleration_structure(BIND_AAA_TLAS)
 
     var dim = dsl.push_u32(0)
     var dst_off = dsl.push_u32(1)
@@ -197,8 +214,11 @@ def caustics_photon_splat_shader(enable_ray_query: Bool = False) -> List[UInt32]
         )
     )
     var inc = GpuVec3(-sun_dir.x(), -sun_dir.y(), -sun_dir.z())
+    var inc_x_v = dsl.var_f32(inc.x())
+    var inc_y_v = dsl.var_f32(inc.y())
+    var inc_z_v = dsl.var_f32(inc.z())
 
-    # Optional hardware SPV_KHR_ray_query through glass TLAS (`AAA_RT_MASK_GLASS`)
+    # Optional hardware SPV_KHR_ray_query through glass TLAS (`AAA_RT_MASK_GLASS`) with real glass-normal refraction
     var glass_boost = dsl.var_f32_const(1.0)
     var glass_disp_extra = dsl.var_f32_const(0.0)
     if enable_ray_query:
@@ -224,12 +244,42 @@ def caustics_photon_splat_shader(enable_ray_query: Bool = False) -> List[UInt32]
         var hit_glass = ctype.ne(UInt32(0))
         dsl.if_then(hit_glass)
         var hit_t = GpuF32(dsl.mod_addr, m[].ray_query_committed_t(rq))
+        # Fetch hit glass triangle's barycentric world-space normal and Snell-refract the photon ray through it!
+        var h_inst = m[].ray_query_committed_instance_id(rq)
+        var h_prim = m[].ray_query_committed_prim_index(rq)
+        var h_bary = m[].ray_query_committed_barycentrics(rq)
+        var hb1 = m[].extract_f(h_bary, 0)
+        var hb2 = m[].extract_f(h_bary, 1)
+        var hb0 = m[].fsub(m[].fsub(m[].float(1.0), hb1), hb2)
+        var h_ibase = m[].imul(h_inst, m[].uint(UInt32(AAA_INSTANCE_WORDS)))
+        var h_ioff = m[].iadd(m[].load_word(b_instances, m[].iadd(h_ibase, m[].uint(38))), m[].imul(h_prim, m[].uint(3)))
+        var hv0 = m[].imul(m[].load_word(b_indices, h_ioff), m[].uint(12))
+        var hv1 = m[].imul(m[].load_word(b_indices, m[].iadd(h_ioff, m[].uint(1))), m[].uint(12))
+        var hv2 = m[].imul(m[].load_word(b_indices, m[].iadd(h_ioff, m[].uint(2))), m[].uint(12))
+        var hlx = m[].fma(m[].load_float(b_verts, m[].iadd(hv0, m[].uint(3))), hb0, m[].fma(m[].load_float(b_verts, m[].iadd(hv1, m[].uint(3))), hb1, m[].fmul(m[].load_float(b_verts, m[].iadd(hv2, m[].uint(3))), hb2)))
+        var hly = m[].fma(m[].load_float(b_verts, m[].iadd(hv0, m[].uint(4))), hb0, m[].fma(m[].load_float(b_verts, m[].iadd(hv1, m[].uint(4))), hb1, m[].fmul(m[].load_float(b_verts, m[].iadd(hv2, m[].uint(4))), hb2)))
+        var hlz = m[].fma(m[].load_float(b_verts, m[].iadd(hv0, m[].uint(5))), hb0, m[].fma(m[].load_float(b_verts, m[].iadd(hv1, m[].uint(5))), hb1, m[].fmul(m[].load_float(b_verts, m[].iadd(hv2, m[].uint(5))), hb2)))
+        var hn_raw = emit_mat4_mul_dir(m[], b_instances, h_ibase, hlx, hly, hlz)
+        var hn = emit_vec3_normalize(m[], hn_raw[0], hn_raw[1], hn_raw[2])
+        # Orient glass normal to oppose incoming photon ray (`dot(gn, inc) <= 0`)
+        var hdot = emit_vec3_dot(m[], hn[0], hn[1], hn[2], inc.x().id, inc.y().id, inc.z().id)
+        var hflip = m[].select_f(m[].fgt(hdot, m[].float(0.0)), m[].float(-1.0), m[].float(1.0))
+        var gn = GpuVec3(
+            GpuF32(dsl.mod_addr, m[].fmul(hn[0], hflip)),
+            GpuF32(dsl.mod_addr, m[].fmul(hn[1], hflip)),
+            GpuF32(dsl.mod_addr, m[].fmul(hn[2], hflip)),
+        )
+        var g_ref = _emit_snell_refract_dsl(dsl, inc, gn, dsl.f32(1.0) / base_ior)
+        inc_x_v.set(g_ref.x())
+        inc_y_v.set(g_ref.y())
+        inc_z_v.set(g_ref.z())
         # Convergent glass prism boosts chromatic dispersion & spectral caustic intensity
         var prism_focus = clamp_f(dsl.f32(1.0) + dsl.f32(1.35) / (dsl.f32(1.0) + hit_t * dsl.f32(0.15)), Float32(1.0), Float32(2.6))
         glass_boost.set(prism_focus)
         glass_disp_extra.set(dsl.f32(0.045))
         dsl.end_if()
 
+    var eff_inc = GpuVec3(inc_x_v.get(), inc_y_v.get(), inc_z_v.get())
     var eff_disp = dispersion + glass_disp_extra.get()
     # Evaluate 3 Cauchy dispersion wavelengths: Red (650nm), Green (532nm), Blue (460nm)
     var ior_r = max_f(base_ior - eff_disp, Float32(1.02))
@@ -240,9 +290,9 @@ def caustics_photon_splat_shader(enable_ray_query: Bool = False) -> List[UInt32]
     var sl0 = _emit_water_wave_slope_dsl(dsl, wx, wz, t_sec, wave_freq, wave_amp)
     var n0 = normalize(GpuVec3(-sl0[0], dsl.f32(1.0), -sl0[1]))
 
-    var ref_r = _emit_snell_refract_dsl(dsl, inc, n0, dsl.f32(1.0) / ior_r)
-    var ref_g = _emit_snell_refract_dsl(dsl, inc, n0, dsl.f32(1.0) / ior_g)
-    var ref_b = _emit_snell_refract_dsl(dsl, inc, n0, dsl.f32(1.0) / ior_b)
+    var ref_r = _emit_snell_refract_dsl(dsl, eff_inc, n0, dsl.f32(1.0) / ior_r)
+    var ref_g = _emit_snell_refract_dsl(dsl, eff_inc, n0, dsl.f32(1.0) / ior_g)
+    var ref_b = _emit_snell_refract_dsl(dsl, eff_inc, n0, dsl.f32(1.0) / ior_b)
 
     # Project refracted rays along depth_drop and measure inverse Jacobian focusing per channel!
     var tr = depth_drop / max_f(abs_f(ref_r.y()), Float32(0.25))
@@ -387,6 +437,8 @@ def caustics_composite_shader() -> List[UInt32]:
     var b_globals = dsl.buffer(BIND_AAA_GLOBALS)
     var b_hdr = dsl.buffer(BIND_AAA_HDR_OUT)
     var b_hist = dsl.buffer(BIND_AAA_HISTORY)
+    var b_vsm = dsl.raw_module()[].buffer(BIND_AAA_VSM_TABLE)
+    var vsm_samp = dsl.raw_module()[].sampled_image_2d(BIND_AAA_VSM_TEX)
 
     var w = dsl.push_u32(0)
     var h = dsl.push_u32(1)
@@ -475,11 +527,27 @@ def caustics_composite_shader() -> List[UInt32]:
         + b_hist.load_f32(b11 + UInt32(2)) * w11
     )
 
-    # Edge fade near clipmap boundary
+    # Edge fade near clipmap boundary + VSM sun visibility gating (prevents caustics in deep shadows)
     var ex = min_f(u, dsl.f32(1.0) - u)
     var ez = min_f(v, dsl.f32(1.0) - v)
     var edge_fade = clamp_f(min_f(ex, ez) * dsl.f32(8.0), Float32(0.0), Float32(1.0))
-    var gain = up_weight * edge_fade
+    var sun_vis = GpuF32(
+        dsl.mod_addr,
+        emit_vsm_pcss_shadow(
+            m[],
+            b_globals.buf_id,
+            b_vsm,
+            vsm_samp,
+            wp.x().id,
+            wp.y().id,
+            wp.z().id,
+            dec_n[0],
+            dec_n[1],
+            dec_n[2],
+            m[].float(0.004),
+        ),
+    )
+    var gain = up_weight * edge_fade * clamp_f(sun_vis, Float32(0.0), Float32(1.0))
 
     b_hdr.store_f32(hb + UInt32(0), b_hdr.load_f32(hb + UInt32(0)) + cr * gain)
     b_hdr.store_f32(hb + UInt32(1), b_hdr.load_f32(hb + UInt32(1)) + cg * gain)
