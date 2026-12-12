@@ -16,6 +16,13 @@ from flint.assets.draco import (
     decode_draco_raw,
 )
 from flint.assets.jpeg import decode_image_auto
+from flint.assets.ktx2 import (
+    KTX2_TARGET_BC7,
+    VK_FORMAT_R8G8B8A8_SRGB,
+    VK_FORMAT_R8G8B8A8_UNORM,
+    decode_ktx2_gpu,
+    is_ktx2_magic,
+)
 from flint.assets.image import linear_to_srgb_u8
 from flint.assets.manifest import ClipEvent
 from flint.anim.skinning import compute_cor
@@ -191,8 +198,32 @@ def component_count(kind: String) -> Int:
     return 0
 
 
-def load_accessor(document: JsonDocument, index: Int, binary_size: Int) -> NativeAccessor:
-    """Read an accessor including core glTF 2.0 `accessor.sparse` overlays and bufferView-less accessors."""
+def _resolved_view_span(
+    document: JsonDocument,
+    views: Int,
+    view_index: Int,
+    view_offsets: List[Int],
+    view_lengths: List[Int],
+) -> Tuple[Bool, Int, Int, Int]:
+    var view = document.at(views, view_index)
+    if view < 0:
+        return (False, 0, 0, -1)
+    if view_index >= 0 and view_index < len(view_offsets) and view_offsets[view_index] >= 0:
+        return (True, view_offsets[view_index], view_lengths[view_index], view)
+    var off = document.integer(document.object_get(view, "byteOffset"), 0)
+    var ln = document.integer(document.object_get(view, "byteLength"), 0)
+    return (True, off, ln, view)
+
+
+def load_accessor(
+    document: JsonDocument,
+    index: Int,
+    binary_size: Int,
+    view_offsets: List[Int] = List[Int](),
+    view_lengths: List[Int] = List[Int](),
+) -> NativeAccessor:
+    """Read an accessor including core glTF 2.0 `accessor.sparse` overlays, bufferView-less
+    accessors, and materialized `EXT_meshopt_compression` bufferViews."""
     var accessor = NativeAccessor()
     var accessors = document.object_get(document.root, "accessors")
     var views = document.object_get(document.root, "bufferViews")
@@ -220,11 +251,12 @@ def load_accessor(document: JsonDocument, index: Int, binary_size: Int) -> Nativ
 
     var view_index = document.integer(document.object_get(node, "bufferView"), -1)
     if view_index >= 0:
-        var view = document.at(views, view_index)
-        if view < 0 or accessor.count > binary_size:
+        var vspan = _resolved_view_span(document, views, view_index, view_offsets, view_lengths)
+        if not vspan[0] or accessor.count > binary_size:
             return accessor^
-        var view_offset = document.integer(document.object_get(view, "byteOffset"), 0)
-        var view_length = document.integer(document.object_get(view, "byteLength"), 0)
+        var view_offset = vspan[1]
+        var view_length = vspan[2]
+        var view = vspan[3]
         if view_offset < 0 or view_length < 0 or view_offset > binary_size or view_length > binary_size - view_offset:
             return accessor^
         var local_offset = document.integer(document.object_get(node, "byteOffset"), 0)
@@ -255,23 +287,24 @@ def load_accessor(document: JsonDocument, index: Int, binary_size: Int) -> Nativ
         if sp_idx < 0 or sp_val < 0:
             return accessor^
         var idx_bv_i = document.integer(document.object_get(sp_idx, "bufferView"), -1)
-        var idx_bv = document.at(views, idx_bv_i)
+        var idx_vspan = _resolved_view_span(document, views, idx_bv_i, view_offsets, view_lengths)
         var idx_ct = document.integer(document.object_get(sp_idx, "componentType"), 0)
-        if idx_bv < 0 or (idx_ct != 5121 and idx_ct != 5123 and idx_ct != 5125):
+        if not idx_vspan[0] or (idx_ct != 5121 and idx_ct != 5123 and idx_ct != 5125):
             return accessor^
         var idx_isz = 1 if idx_ct == 5121 else (2 if idx_ct == 5123 else 4)
-        var idx_bv_off = document.integer(document.object_get(idx_bv, "byteOffset"), 0)
-        var idx_bv_len = document.integer(document.object_get(idx_bv, "byteLength"), 0)
+        var idx_bv_off = idx_vspan[1]
+        var idx_bv_len = idx_vspan[2]
         var idx_loc = document.integer(document.object_get(sp_idx, "byteOffset"), 0)
         if idx_bv_off < 0 or idx_loc < 0 or idx_loc + sp_count * idx_isz > idx_bv_len or idx_bv_off + idx_bv_len > binary_size:
             return accessor^
 
         var val_bv_i = document.integer(document.object_get(sp_val, "bufferView"), -1)
-        var val_bv = document.at(views, val_bv_i)
-        if val_bv < 0:
+        var val_vspan = _resolved_view_span(document, views, val_bv_i, view_offsets, view_lengths)
+        if not val_vspan[0]:
             return accessor^
-        var val_bv_off = document.integer(document.object_get(val_bv, "byteOffset"), 0)
-        var val_bv_len = document.integer(document.object_get(val_bv, "byteLength"), 0)
+        var val_bv_off = val_vspan[1]
+        var val_bv_len = val_vspan[2]
+        var val_bv = val_vspan[3]
         var val_loc = document.integer(document.object_get(sp_val, "byteOffset"), 0)
         var val_stride = document.integer(document.object_get(val_bv, "byteStride"), element)
         if val_bv_off < 0 or val_loc < 0 or val_stride < element or val_bv_off + val_bv_len > binary_size:
@@ -482,8 +515,16 @@ def extract_glb_cesium_rtc(file: List[UInt8]) -> Tuple[Bool, Float64, Float64, F
     return _extract_doc_cesium_rtc(document)
 
 
-def _read_skin_attributes(document: JsonDocument, attributes: Int, vertices: Int,
-                          binary: List[UInt8], mut mesh: NativeMesh, mut max_influences: Int) -> Bool:
+def _read_skin_attributes(
+    document: JsonDocument,
+    attributes: Int,
+    vertices: Int,
+    binary: List[UInt8],
+    mut mesh: NativeMesh,
+    mut max_influences: Int,
+    view_offsets: List[Int] = List[Int](),
+    view_lengths: List[Int] = List[Int](),
+) -> Bool:
     # glTF numbers joint/weight sets consecutively from zero. Count both kinds so
     # a missing partner or skipped set cannot silently discard part of the rig.
     var field_count = 0
@@ -498,8 +539,12 @@ def _read_skin_attributes(document: JsonDocument, attributes: Int, vertices: Int
     var weight_sets = List[NativeAccessor]()
     for i in range(field_count // 2):
         var suffix = String(i)
-        var joints = load_accessor(document, document.integer(document.object_get(attributes, "JOINTS_" + suffix)), len(binary))
-        var weights = load_accessor(document, document.integer(document.object_get(attributes, "WEIGHTS_" + suffix)), len(binary))
+        var joints = load_accessor(
+            document, document.integer(document.object_get(attributes, "JOINTS_" + suffix)), len(binary), view_offsets, view_lengths
+        )
+        var weights = load_accessor(
+            document, document.integer(document.object_get(attributes, "WEIGHTS_" + suffix)), len(binary), view_offsets, view_lengths
+        )
         if not joints.valid or not weights.valid or joints.components != 4 or weights.components != 4:
             return False
         if joints.count != vertices or weights.count != vertices:
@@ -793,6 +838,35 @@ def _decode_glb_image_node(
             if mime.byte_length() == 0:
                 mime = _data_uri_mime(uri)
     if len(bytes) > 0:
+        if is_ktx2_magic(bytes):
+            var gpu = decode_ktx2_gpu(bytes, KTX2_TARGET_BC7)
+            if gpu.valid and len(gpu.mips) > 0:
+                texture.width = gpu.width
+                texture.height = gpu.height
+                texture.gpu_vk_format = gpu.vk_format
+                texture.gpu_passthrough = gpu.passthrough
+                texture.gpu_mips = List[List[UInt8]](capacity=len(gpu.mips))
+                for m in range(len(gpu.mips)):
+                    texture.gpu_mips.append(gpu.mips[m].data.copy())
+                texture.encoded = bytes^
+                texture.mime = mime if mime.byte_length() > 0 else String("image/ktx2")
+                # Populate CPU ARGB pixels directly without re-decoding when mip 0 is RGBA8.
+                if (
+                    (gpu.vk_format == VK_FORMAT_R8G8B8A8_UNORM or gpu.vk_format == VK_FORMAT_R8G8B8A8_SRGB)
+                    and len(gpu.mips[0].data) >= gpu.width * gpu.height * 4
+                ):
+                    var npix = gpu.width * gpu.height
+                    texture.pixels = List[UInt32](capacity=npix)
+                    ref raw0 = gpu.mips[0].data
+                    for pi in range(npix):
+                        var o = pi * 4
+                        texture.pixels.append(
+                            (UInt32(raw0[o + 3]) << UInt32(24))
+                            | (UInt32(raw0[o]) << UInt32(16))
+                            | (UInt32(raw0[o + 1]) << UInt32(8))
+                            | UInt32(raw0[o + 2])
+                        )
+                return texture^
         var decoded = decode_image_auto(bytes, 4096)
         if decoded.valid:
             texture.width = decoded.width
@@ -878,6 +952,40 @@ def _parse_native_glb_impl(
     elif document.array_size(views) > 0:
         return model^
 
+    # Materialize any `EXT_meshopt_compression` / `KHR_meshopt_compression` bufferViews directly into `binary`.
+    var view_offsets = List[Int]()
+    var view_lengths = List[Int]()
+    var num_views = document.array_size(views)
+    if num_views > 0:
+        var has_meshopt = False
+        for vi in range(num_views):
+            var vnode = document.at(views, vi)
+            var vext = document.object_get(vnode, "extensions")
+            if vext >= 0 and (
+                document.object_get(vext, "EXT_meshopt_compression") >= 0
+                or document.object_get(vext, "KHR_meshopt_compression") >= 0
+            ):
+                has_meshopt = True
+                break
+        if has_meshopt:
+            view_offsets = List[Int](length=num_views, fill=-1)
+            view_lengths = List[Int](length=num_views, fill=-1)
+            for vi in range(num_views):
+                var vnode = document.at(views, vi)
+                var vext = document.object_get(vnode, "extensions")
+                if vext >= 0 and (
+                    document.object_get(vext, "EXT_meshopt_compression") >= 0
+                    or document.object_get(vext, "KHR_meshopt_compression") >= 0
+                ):
+                    var mdec = decode_meshopt_buffer_view(document, vi, binary)
+                    if not mdec[0]:
+                        return NativeModel()
+                    while len(binary) % 4 != 0:
+                        binary.append(UInt8(0))
+                    view_offsets[vi] = len(binary)
+                    view_lengths[vi] = len(mdec[1])
+                    binary.extend(mdec[1].copy())
+
     var images = document.object_get(document.root, "images")
     var textures = document.object_get(document.root, "textures")
     var samplers = document.object_get(document.root, "samplers")
@@ -924,7 +1032,8 @@ def _parse_native_glb_impl(
             model.morph_names.append(document.text(document.at(target_names, index)))
         for primitive_index in range(document.array_size(primitives)):
             var primitive = document.at(primitives, primitive_index)
-            if document.integer(document.object_get(primitive, "mode"), 4) != 4:
+            var prim_mode = document.integer(document.object_get(primitive, "mode"), 4)
+            if prim_mode != 4 and prim_mode != 5 and prim_mode != 6:
                 continue
             var attributes = document.object_get(primitive, "attributes")
             var mesh = NativeMesh()
@@ -1217,8 +1326,8 @@ def _parse_native_glb_impl(
                     var target = document.at(targets, target_index)
                     var position_key = document.object_get(target, "POSITION")
                     var normal_key = document.object_get(target, "NORMAL")
-                    var delta = load_accessor(document, document.integer(position_key, -1), len(binary))
-                    var normal = load_accessor(document, document.integer(normal_key, -1), len(binary))
+                    var delta = load_accessor(document, document.integer(position_key, -1), len(binary), view_offsets, view_lengths)
+                    var normal = load_accessor(document, document.integer(normal_key, -1), len(binary), view_offsets, view_lengths)
                     if not delta.valid and not normal.valid:
                         return NativeModel()
                     if position_key >= 0 and (not delta.valid or delta.count != vertex_count or delta.components != 3):
@@ -1246,15 +1355,15 @@ def _parse_native_glb_impl(
                     for c in range(vertex_count):
                         mesh.indices.append(c)
             else:
-                var positions = load_accessor(document, document.integer(document.object_get(attributes, "POSITION"), -1), len(binary))
+                var positions = load_accessor(document, document.integer(document.object_get(attributes, "POSITION"), -1), len(binary), view_offsets, view_lengths)
                 if not positions.valid or positions.components != 3:
                     return NativeModel()
-                var normals = load_accessor(document, document.integer(document.object_get(attributes, "NORMAL"), -1), len(binary))
-                var tangents = load_accessor(document, document.integer(document.object_get(attributes, "TANGENT"), -1), len(binary))
-                var uv = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_0"), -1), len(binary))
-                var uv1 = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_1"), -1), len(binary))
-                var colors = load_accessor(document, document.integer(document.object_get(attributes, "COLOR_0"), -1), len(binary))
-                if not _read_skin_attributes(document, attributes, positions.count, binary, mesh, model.max_influences):
+                var normals = load_accessor(document, document.integer(document.object_get(attributes, "NORMAL"), -1), len(binary), view_offsets, view_lengths)
+                var tangents = load_accessor(document, document.integer(document.object_get(attributes, "TANGENT"), -1), len(binary), view_offsets, view_lengths)
+                var uv = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_0"), -1), len(binary), view_offsets, view_lengths)
+                var uv1 = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_1"), -1), len(binary), view_offsets, view_lengths)
+                var colors = load_accessor(document, document.integer(document.object_get(attributes, "COLOR_0"), -1), len(binary), view_offsets, view_lengths)
+                if not _read_skin_attributes(document, attributes, positions.count, binary, mesh, model.max_influences, view_offsets, view_lengths):
                     return NativeModel()
                 has_normals = normals.valid and normals.components == 3 and normals.count >= positions.count
                 has_tangents = tangents.valid and tangents.components == 4 and tangents.count >= positions.count
@@ -1321,8 +1430,8 @@ def _parse_native_glb_impl(
                     var target = document.at(targets, target_index)
                     var position_key = document.object_get(target, "POSITION")
                     var normal_key = document.object_get(target, "NORMAL")
-                    var delta = load_accessor(document, document.integer(position_key, -1), len(binary))
-                    var normal = load_accessor(document, document.integer(normal_key, -1), len(binary))
+                    var delta = load_accessor(document, document.integer(position_key, -1), len(binary), view_offsets, view_lengths)
+                    var normal = load_accessor(document, document.integer(normal_key, -1), len(binary), view_offsets, view_lengths)
                     if not delta.valid and not normal.valid:
                         return NativeModel()
                     if position_key >= 0 and (not delta.valid or delta.count != positions.count or delta.components != 3):
@@ -1334,22 +1443,45 @@ def _parse_native_glb_impl(
                         mesh.morph_normals.append(normal.float_value(binary, index // 3, index % 3) if normal.valid else 0)
                     mesh.morph_count += 1
                 var indices_node = document.object_get(primitive, "indices")
-                var indices = load_accessor(document, document.integer(indices_node, -1), len(binary))
+                var indices = load_accessor(document, document.integer(indices_node, -1), len(binary), view_offsets, view_lengths)
+                var raw_indices = List[Int]()
                 if indices.valid:
                     if indices.component_type != 5121 and indices.component_type != 5123 and indices.component_type != 5125:
                         return NativeModel()
-                    mesh.indices.reserve(indices.count)
+                    raw_indices.reserve(indices.count)
                     for index in range(indices.count):
                         var vi = indices.unsigned_value(binary, index)
                         if vi < 0 or vi >= positions.count:
                             return NativeModel()
-                        mesh.indices.append(vi)
+                        raw_indices.append(vi)
                 elif indices_node >= 0:
                     return NativeModel()
                 else:
-                    mesh.indices.reserve(positions.count)
+                    raw_indices.reserve(positions.count)
                     for index in range(positions.count):
-                        mesh.indices.append(index)
+                        raw_indices.append(index)
+                if prim_mode == 5:  # TRIANGLE_STRIP -> TRIANGLES
+                    for si in range(2, len(raw_indices)):
+                        var a = raw_indices[si - 2]
+                        var b = raw_indices[si - 1]
+                        var c = raw_indices[si]
+                        if a == b or b == c or a == c:
+                            continue
+                        if (si & 1) == 0:
+                            mesh.indices.append(a); mesh.indices.append(b); mesh.indices.append(c)
+                        else:
+                            mesh.indices.append(b); mesh.indices.append(a); mesh.indices.append(c)
+                elif prim_mode == 6:  # TRIANGLE_FAN -> TRIANGLES
+                    if len(raw_indices) >= 3:
+                        var hub = raw_indices[0]
+                        for fi in range(2, len(raw_indices)):
+                            var b = raw_indices[fi - 1]
+                            var c = raw_indices[fi]
+                            if hub == b or b == c or hub == c:
+                                continue
+                            mesh.indices.append(hub); mesh.indices.append(b); mesh.indices.append(c)
+                else:
+                    mesh.indices = raw_indices^
             if not has_normals:
                 _compute_flat_normals(mesh)
             var material = document.at(materials, document.integer(document.object_get(primitive, "material"), -1))
@@ -1553,7 +1685,7 @@ def _parse_native_glb_impl(
         var joints = document.object_get(source, "joints")
         for index in range(document.array_size(joints)):
             skin.joints.append(document.integer(document.at(joints, index), -1))
-        var inverse_bind = load_accessor(document, document.integer(document.object_get(source, "inverseBindMatrices"), -1), len(binary))
+        var inverse_bind = load_accessor(document, document.integer(document.object_get(source, "inverseBindMatrices"), -1), len(binary), view_offsets, view_lengths)
         if inverse_bind.valid and inverse_bind.components == 16 and inverse_bind.count == len(skin.joints):
             for index in range(inverse_bind.count * 16):
                 skin.inverse_bind.append(inverse_bind.float_value(binary, index // 16, index % 16))
@@ -1584,8 +1716,8 @@ def _parse_native_glb_impl(
                 channel.interp_mode = 2
             else:
                 channel.interp_mode = 0
-            var input = load_accessor(document, document.integer(document.object_get(sampler, "input"), -1), len(binary))
-            var output = load_accessor(document, document.integer(document.object_get(sampler, "output"), -1), len(binary))
+            var input = load_accessor(document, document.integer(document.object_get(sampler, "input"), -1), len(binary), view_offsets, view_lengths)
+            var output = load_accessor(document, document.integer(document.object_get(sampler, "output"), -1), len(binary), view_offsets, view_lengths)
             if not input.valid or not output.valid or input.components != 1:
                 continue
             var blocks = 3 if channel.interp_mode == 2 else 1
@@ -2057,25 +2189,117 @@ def meshopt_decode_index_buffer(encoded: List[UInt8], index_count: Int) -> Tuple
 
 
 def meshopt_decode_filter_octahedral(mut data: List[UInt8], count: Int, stride: Int):
-    """Apply meshopt `OCTAHEDRAL` post-filter in-place on 4-byte (`snorm8x4`) attributes."""
-    if stride != 4 or len(data) < count * 4:
+    """Apply meshopt `OCTAHEDRAL` post-filter in-place on 4-byte (`snorm8x4`) or 8-byte (`snorm16x4`) attributes."""
+    if stride == 4 and len(data) >= count * 4:
+        for i in range(count):
+            var o = i * 4
+            var x = Float32(bitcast[DType.int8](data[o]))
+            var y = Float32(bitcast[DType.int8](data[o + 1]))
+            var one = Float32(bitcast[DType.int8](data[o + 2]))
+            if one == Float32(0.0):
+                one = Float32(127.0)
+            var z = one - abs(x) - abs(y)
+            var t = max(Float32(0.0), -z)
+            x += t if x < Float32(0.0) else -t
+            y += t if y < Float32(0.0) else -t
+            var ln = sqrt(x * x + y * y + z * z)
+            var scale = Float32(127.0) / max(Float32(1.0e-6), ln)
+            data[o] = UInt8(max(-127, min(127, Int(x * scale))) & 0xFF)
+            data[o + 1] = UInt8(max(-127, min(127, Int(y * scale))) & 0xFF)
+            data[o + 2] = UInt8(max(-127, min(127, Int(z * scale))) & 0xFF)
+    elif stride == 8 and len(data) >= count * 8:
+        for i in range(count):
+            var o = i * 8
+            var x = Float32(bitcast[DType.int16](UInt16(data[o]) | (UInt16(data[o + 1]) << 8)))
+            var y = Float32(bitcast[DType.int16](UInt16(data[o + 2]) | (UInt16(data[o + 3]) << 8)))
+            var one = Float32(bitcast[DType.int16](UInt16(data[o + 4]) | (UInt16(data[o + 5]) << 8)))
+            if one == Float32(0.0):
+                one = Float32(32767.0)
+            var z = one - abs(x) - abs(y)
+            var t = max(Float32(0.0), -z)
+            x += t if x < Float32(0.0) else -t
+            y += t if y < Float32(0.0) else -t
+            var ln = sqrt(x * x + y * y + z * z)
+            var scale = Float32(32767.0) / max(Float32(1.0e-6), ln)
+            var ix = UInt16(max(-32767, min(32767, Int(x * scale))) & 0xFFFF)
+            var iy = UInt16(max(-32767, min(32767, Int(y * scale))) & 0xFFFF)
+            var iz = UInt16(max(-32767, min(32767, Int(z * scale))) & 0xFFFF)
+            data[o] = UInt8(ix & 0xFF); data[o + 1] = UInt8((ix >> 8) & 0xFF)
+            data[o + 2] = UInt8(iy & 0xFF); data[o + 3] = UInt8((iy >> 8) & 0xFF)
+            data[o + 4] = UInt8(iz & 0xFF); data[o + 5] = UInt8((iz >> 8) & 0xFF)
+
+
+def meshopt_decode_filter_quaternion(mut data: List[UInt8], count: Int, stride: Int):
+    """Apply meshopt `QUATERNION` post-filter in-place on 8-byte (`snorm16x4`) attributes."""
+    if stride != 8 or len(data) < count * 8:
         return
+    comptime _INV_SQRT2: Float32 = Float32(0.7071067811865475)
     for i in range(count):
-        var o = i * 4
-        var x = Float32(bitcast[DType.int8](data[o]))
-        var y = Float32(bitcast[DType.int8](data[o + 1]))
-        var one = Float32(bitcast[DType.int8](data[o + 2]))
-        if one == Float32(0.0):
-            one = Float32(127.0)
-        var z = one - abs(x) - abs(y)
-        var t = max(Float32(0.0), -z)
-        x += t if x < Float32(0.0) else -t
-        y += t if y < Float32(0.0) else -t
-        var ln = sqrt(x * x + y * y + z * z)
-        var scale = Float32(127.0) / max(Float32(1.0e-6), ln)
-        data[o] = UInt8(max(-127, min(127, Int(x * scale))) & 0xFF)
-        data[o + 1] = UInt8(max(-127, min(127, Int(y * scale))) & 0xFF)
-        data[o + 2] = UInt8(max(-127, min(127, Int(z * scale))) & 0xFF)
+        var o = i * 8
+        var i0 = Int(bitcast[DType.int16](UInt16(data[o]) | (UInt16(data[o + 1]) << 8)))
+        var i1 = Int(bitcast[DType.int16](UInt16(data[o + 2]) | (UInt16(data[o + 3]) << 8)))
+        var i2 = Int(bitcast[DType.int16](UInt16(data[o + 4]) | (UInt16(data[o + 5]) << 8)))
+        var i3 = Int(bitcast[DType.int16](UInt16(data[o + 6]) | (UInt16(data[o + 7]) << 8)))
+        var qc = i3 & 3
+        var bits = (i3 >> 2) + 4
+        var denom = Float32(max(1, (1 << (bits - 1)) - 1))
+        var scale = _INV_SQRT2 / denom
+        var a = Float32(i0) * scale
+        var b = Float32(i1) * scale
+        var c = Float32(i2) * scale
+        var w = sqrt(max(Float32(0.0), Float32(1.0) - a * a - b * b - c * c))
+        var qx: Float32; var qy: Float32; var qz: Float32; var qw: Float32
+        if qc == 0:
+            qx = w; qy = a; qz = b; qw = c
+        elif qc == 1:
+            qx = a; qy = w; qz = b; qw = c
+        elif qc == 2:
+            qx = a; qy = b; qz = w; qw = c
+        else:
+            qx = a; qy = b; qz = c; qw = w
+        var sx = UInt16(max(-32767, min(32767, Int(qx * Float32(32767.0)))) & 0xFFFF)
+        var sy = UInt16(max(-32767, min(32767, Int(qy * Float32(32767.0)))) & 0xFFFF)
+        var sz = UInt16(max(-32767, min(32767, Int(qz * Float32(32767.0)))) & 0xFFFF)
+        var sw = UInt16(max(-32767, min(32767, Int(qw * Float32(32767.0)))) & 0xFFFF)
+        data[o] = UInt8(sx & 0xFF); data[o + 1] = UInt8((sx >> 8) & 0xFF)
+        data[o + 2] = UInt8(sy & 0xFF); data[o + 3] = UInt8((sy >> 8) & 0xFF)
+        data[o + 4] = UInt8(sz & 0xFF); data[o + 5] = UInt8((sz >> 8) & 0xFF)
+        data[o + 6] = UInt8(sw & 0xFF); data[o + 7] = UInt8((sw >> 8) & 0xFF)
+
+
+def meshopt_decode_filter_exponential(mut data: List[UInt8], count: Int, stride: Int):
+    """Apply meshopt `EXPONENTIAL` post-filter in-place on 4-byte-aligned float32 attributes."""
+    if stride <= 0 or (stride % 4) != 0 or len(data) < count * stride:
+        return
+    var words = count * (stride // 4)
+    for wi in range(words):
+        var o = wi * 4
+        var v = (
+            UInt32(data[o])
+            | (UInt32(data[o + 1]) << 8)
+            | (UInt32(data[o + 2]) << 16)
+            | (UInt32(data[o + 3]) << 24)
+        )
+        var exp_s = Int(bitcast[DType.int8](UInt8((v >> 24) & 0xFF)))
+        var mant = Int(v & 0xFFFFFF)
+        if (mant & 0x800000) != 0:
+            mant -= 0x1000000
+        var fval = Float32(mant)
+        if exp_s > 0:
+            var k = 0
+            while k < exp_s and k < 64:
+                fval *= Float32(2.0)
+                k += 1
+        elif exp_s < 0:
+            var k = 0
+            while k < -exp_s and k < 64:
+                fval *= Float32(0.5)
+                k += 1
+        var fbits = bitcast[DType.uint32](fval)
+        data[o] = UInt8(fbits & 0xFF)
+        data[o + 1] = UInt8((fbits >> 8) & 0xFF)
+        data[o + 2] = UInt8((fbits >> 16) & 0xFF)
+        data[o + 3] = UInt8((fbits >> 24) & 0xFF)
 
 
 def decode_meshopt_buffer_view(
@@ -2117,6 +2341,10 @@ def decode_meshopt_buffer_view(
         var out = dec[1].copy()
         if filt == "OCTAHEDRAL":
             meshopt_decode_filter_octahedral(out, count, stride)
+        elif filt == "QUATERNION":
+            meshopt_decode_filter_quaternion(out, count, stride)
+        elif filt == "EXPONENTIAL":
+            meshopt_decode_filter_exponential(out, count, stride)
         return (True, out^)
     if mode == "TRIANGLES":
         var dec = meshopt_decode_index_buffer(slice, count)

@@ -8,11 +8,12 @@
     (`Objects/Geometry/Vertices/PolygonVertexIndex`, `LayerElementNormal`, `LayerElementUV`,
     `Deformer` skeleton joints, `Model` camera, `Material` PBR).
 """
-from std.collections import List
-from std.math import max, min
+from std.collections import Dict, List
+from std.math import abs, max, min
 from std.memory import bitcast
 from flint.assets.flmat import FlmatAsset
-from flint.assets.model import NativeMesh, NativeModel
+from flint.assets.image import inflate_zlib
+from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeSkin
 from flint.core.math import Vec3
 
 
@@ -764,7 +765,62 @@ def import_usdz(data: List[UInt8]) -> UsdScene:
 
 # ---------------------------------------------------------------------------
 # 3. Binary FBX 7.x (`Kaydara FBX Binary  \x00\x1a\x00`) Exporter & Importer
+#    Supports FBX 7.4 (32-bit offsets) & 7.5 (64-bit offsets), Pure-Mojo
+#    RFC-1950/RFC-1951 zlib array decoding (`encoding=1`), `Properties70`
+#    PBR materials, `LayerElementNormal`/`LayerElementUV`, and `Cluster`
+#    skinning (`Indexes`/`Weights`/`TransformLink` + `Connections`).
 # ---------------------------------------------------------------------------
+
+
+def _adler32(data: List[UInt8]) -> UInt32:
+    var s1 = UInt32(1)
+    var s2 = UInt32(0)
+    comptime MOD_ADLER: UInt32 = 65521
+    for i in range(len(data)):
+        s1 = (s1 + UInt32(data[i])) % MOD_ADLER
+        s2 = (s2 + s1) % MOD_ADLER
+    return (s2 << UInt32(16)) | s1
+
+
+def fbx_deflate_zlib_stored(raw: List[UInt8]) -> List[UInt8]:
+    """Encode raw bytes into a valid RFC-1950/RFC-1951 zlib stream (stored blocks + Adler-32)."""
+    var out = List[UInt8](capacity=len(raw) + 16)
+    # RFC-1950 header: CMF=0x78 (DEFLATE, 32K window), FLG=0x01 ((0x78*256+0x01)%31 == 0)
+    out.append(UInt8(0x78))
+    out.append(UInt8(0x01))
+    var total = len(raw)
+    if total == 0:
+        out.append(UInt8(0x01))  # BFINAL=1, BTYPE=00 (stored)
+        out.append(UInt8(0x00)); out.append(UInt8(0x00))
+        out.append(UInt8(0xFF)); out.append(UInt8(0xFF))
+    else:
+        var off = 0
+        while off < total:
+            var chunk = min(65535, total - off)
+            var is_final = off + chunk >= total
+            out.append(UInt8(1 if is_final else 0))
+            var clen = UInt16(chunk)
+            var nlen = clen ^ UInt16(0xFFFF)
+            out.append(UInt8(clen & UInt16(0xFF)))
+            out.append(UInt8((clen >> UInt16(8)) & UInt16(0xFF)))
+            out.append(UInt8(nlen & UInt16(0xFF)))
+            out.append(UInt8((nlen >> UInt16(8)) & UInt16(0xFF)))
+            for i in range(chunk):
+                out.append(raw[off + i])
+            off += chunk
+    var adler = _adler32(raw)
+    out.append(UInt8((adler >> UInt32(24)) & UInt32(0xFF)))
+    out.append(UInt8((adler >> UInt32(16)) & UInt32(0xFF)))
+    out.append(UInt8((adler >> UInt32(8)) & UInt32(0xFF)))
+    out.append(UInt8(adler & UInt32(0xFF)))
+    return out^
+
+
+def fbx_inflate_zlib(data: List[UInt8], start: Int, compressed_len: Int, expected_bytes: Int) -> List[UInt8]:
+    """Decode an RFC-1950/RFC-1951 zlib-compressed FBX property array (`encoding=1`)."""
+    if start < 0 or compressed_len <= 0 or start + compressed_len > len(data):
+        return List[UInt8]()
+    return inflate_zlib(data, start, expected_bytes, compressed_len)
 
 
 def _fbx_begin_node(mut out: List[UInt8], name: String, num_props: Int, prop_list_len: Int) -> Int:
@@ -798,22 +854,47 @@ def _fbx_prop_str(mut buf: List[UInt8], s: String):
         buf.append(b)
 
 
-def _fbx_prop_f64_array(mut buf: List[UInt8], vals: List[Float64]):
+def _fbx_prop_i64(mut buf: List[UInt8], v: Int64):
+    buf.append(UInt8(76))  # 'L'
+    _w_u64(buf, bitcast[DType.uint64](v))
+
+
+def _fbx_prop_f64_array(mut buf: List[UInt8], vals: List[Float64], compress: Bool = False):
     buf.append(UInt8(100))  # 'd'
     _w_u32(buf, UInt32(len(vals)))
-    _w_u32(buf, UInt32(0))  # encoding = 0 (uncompressed)
-    _w_u32(buf, UInt32(len(vals) * 8))
-    for i in range(len(vals)):
-        _w_f64(buf, vals[i])
+    if not compress:
+        _w_u32(buf, UInt32(0))  # encoding = 0 (uncompressed)
+        _w_u32(buf, UInt32(len(vals) * 8))
+        for i in range(len(vals)):
+            _w_f64(buf, vals[i])
+    else:
+        var raw = List[UInt8](capacity=len(vals) * 8)
+        for i in range(len(vals)):
+            _w_f64(raw, vals[i])
+        var z = fbx_deflate_zlib_stored(raw)
+        _w_u32(buf, UInt32(1))  # encoding = 1 (RFC-1950/RFC-1951 zlib)
+        _w_u32(buf, UInt32(len(z)))
+        for b in z:
+            buf.append(b)
 
 
-def _fbx_prop_i32_array(mut buf: List[UInt8], vals: List[Int32]):
+def _fbx_prop_i32_array(mut buf: List[UInt8], vals: List[Int32], compress: Bool = False):
     buf.append(UInt8(105))  # 'i'
     _w_u32(buf, UInt32(len(vals)))
-    _w_u32(buf, UInt32(0))  # encoding = 0 (uncompressed)
-    _w_u32(buf, UInt32(len(vals) * 4))
-    for i in range(len(vals)):
-        _w_i32(buf, vals[i])
+    if not compress:
+        _w_u32(buf, UInt32(0))  # encoding = 0 (uncompressed)
+        _w_u32(buf, UInt32(len(vals) * 4))
+        for i in range(len(vals)):
+            _w_i32(buf, vals[i])
+    else:
+        var raw = List[UInt8](capacity=len(vals) * 4)
+        for i in range(len(vals)):
+            _w_i32(raw, vals[i])
+        var z = fbx_deflate_zlib_stored(raw)
+        _w_u32(buf, UInt32(1))  # encoding = 1 (RFC-1950/RFC-1951 zlib)
+        _w_u32(buf, UInt32(len(z)))
+        for b in z:
+            buf.append(b)
 
 
 def _fbx_prop_f64(mut buf: List[UInt8], v: Float64):
@@ -833,6 +914,7 @@ def export_fbx_binary(
     cameras: List[UsdCamera] = List[UsdCamera](),
     materials: List[FlmatAsset] = List[FlmatAsset](),
     skeletons: List[UsdSkeletonData] = List[UsdSkeletonData](),
+    compress_arrays: Bool = False,
 ) -> List[UInt8]:
     """Export `NativeModel` + cameras + materials + skeletons to Binary FBX 7.4 (`Kaydara FBX Binary`)."""
     var out = List[UInt8]()
@@ -855,7 +937,7 @@ def export_fbx_binary(
         for i in range(len(m.positions)):
             verts.append(Float64(m.positions[i]))
         var vp = List[UInt8]()
-        _fbx_prop_f64_array(vp, verts)
+        _fbx_prop_f64_array(vp, verts, compress_arrays)
         _fbx_emit_leaf(out, "Vertices", 1, vp)
 
         # FBX PolygonVertexIndex encodes last vertex of each polygon as `-(idx + 1)` (~idx)
@@ -866,7 +948,7 @@ def export_fbx_binary(
             pvi.append(Int32(m.indices[f * 3 + 1]))
             pvi.append(Int32(-(m.indices[f * 3 + 2] + 1)))
         var ip = List[UInt8]()
-        _fbx_prop_i32_array(ip, pvi)
+        _fbx_prop_i32_array(ip, pvi, compress_arrays)
         _fbx_emit_leaf(out, "PolygonVertexIndex", 1, ip)
 
         if len(m.normals) >= m.vertex_count() * 3:
@@ -874,7 +956,7 @@ def export_fbx_binary(
             for i in range(len(m.normals)):
                 nrms.append(Float64(m.normals[i]))
             var np = List[UInt8]()
-            _fbx_prop_f64_array(np, nrms)
+            _fbx_prop_f64_array(np, nrms, compress_arrays)
             _fbx_emit_leaf(out, "Normals", 1, np)
 
         if len(m.texcoords) >= m.vertex_count() * 2:
@@ -882,7 +964,7 @@ def export_fbx_binary(
             for i in range(len(m.texcoords)):
                 uvs.append(Float64(m.texcoords[i]))
             var up = List[UInt8]()
-            _fbx_prop_f64_array(up, uvs)
+            _fbx_prop_f64_array(up, uvs, compress_arrays)
             _fbx_emit_leaf(out, "UV", 1, up)
 
         _fbx_end_node(out, gst, True)
@@ -935,6 +1017,49 @@ def export_fbx_binary(
     return out^
 
 
+def _fbx_clean_name(raw: String) -> String:
+    """Strip Autodesk FBX `\\x00\\x01Class` namespace suffix from object names."""
+    var n = raw.byte_length()
+    var b = raw.as_bytes()
+    for i in range(n):
+        if b[i] == UInt8(0):
+            return String(raw[byte=0:i])
+    return raw
+
+
+def _fbx_read_node_header(
+    data: List[UInt8], pos: Int, is_75: Bool
+) -> Tuple[Bool, Int, Int, Int, String, Int]:
+    """Read an FBX 7.4 (13-byte) or 7.5 (25-byte) node header.
+
+    Returns `(is_valid_non_null, end_off, num_props, prop_len, node_name, props_pos)`.
+    """
+    var hdr_len = 25 if is_75 else 13
+    if pos + hdr_len > len(data):
+        return (False, 0, 0, 0, String(), pos)
+    var end_off: Int
+    var num_props: Int
+    var prop_len: Int
+    var name_len: Int
+    if is_75:
+        end_off = Int(_r_u64(data, pos))
+        num_props = Int(_r_u64(data, pos + 8))
+        prop_len = Int(_r_u64(data, pos + 16))
+        name_len = Int(data[pos + 24])
+    else:
+        end_off = Int(_r_u32(data, pos))
+        num_props = Int(_r_u32(data, pos + 4))
+        prop_len = Int(_r_u32(data, pos + 8))
+        name_len = Int(data[pos + 12])
+    if end_off == 0 and num_props == 0 and prop_len == 0 and name_len == 0:
+        return (False, 0, 0, 0, String(), pos)
+    var props_pos = pos + hdr_len + name_len
+    if end_off <= pos or end_off > len(data) or props_pos + prop_len > end_off:
+        return (False, 0, 0, 0, String(), pos)
+    var node_name = _r_str(data, pos + hdr_len, name_len)
+    return (True, end_off, num_props, prop_len, node_name^, props_pos)
+
+
 def _fbx_read_str_prop(data: List[UInt8], mut pos: Int) -> Tuple[Bool, String]:
     if pos + 5 > len(data) or data[pos] != UInt8(83):
         return (False, String())
@@ -947,103 +1072,371 @@ def _fbx_read_str_prop(data: List[UInt8], mut pos: Int) -> Tuple[Bool, String]:
     return (True, s^)
 
 
+def _fbx_read_i64_prop(data: List[UInt8], mut pos: Int) -> Tuple[Bool, Int64]:
+    if pos >= len(data):
+        return (False, Int64(0))
+    var t = data[pos]
+    if t == UInt8(76) and pos + 9 <= len(data):  # 'L' Int64
+        var v = bitcast[DType.int64](_r_u64(data, pos + 1))
+        pos += 9
+        return (True, v)
+    if t == UInt8(73) and pos + 5 <= len(data):  # 'I' Int32
+        var v = Int64(_r_i32(data, pos + 1))
+        pos += 5
+        return (True, v)
+    if t == UInt8(89) and pos + 3 <= len(data):  # 'Y' Int16
+        var raw_u16 = UInt16(_r_u16(data, pos + 1))
+        var v = Int64(bitcast[DType.int16](raw_u16))
+        pos += 3
+        return (True, v)
+    return (False, Int64(0))
+
+
 def _fbx_read_f64_prop(data: List[UInt8], mut pos: Int) -> Tuple[Bool, Float64]:
-    if pos + 9 > len(data) or data[pos] != UInt8(68):
+    if pos >= len(data):
         return (False, 0.0)
-    var v = _r_f64(data, pos + 1)
-    pos += 9
-    return (True, v)
+    var t = data[pos]
+    if t == UInt8(68) and pos + 9 <= len(data):  # 'D' Float64
+        var v = _r_f64(data, pos + 1)
+        pos += 9
+        return (True, v)
+    if t == UInt8(70) and pos + 5 <= len(data):  # 'F' Float32
+        var v = Float64(_r_f32(data, pos + 1))
+        pos += 5
+        return (True, v)
+    if t == UInt8(73) and pos + 5 <= len(data):  # 'I' Int32
+        var v = Float64(_r_i32(data, pos + 1))
+        pos += 5
+        return (True, v)
+    if t == UInt8(76) and pos + 9 <= len(data):  # 'L' Int64
+        var v = Float64(bitcast[DType.int64](_r_u64(data, pos + 1)))
+        pos += 9
+        return (True, v)
+    if t == UInt8(89) and pos + 3 <= len(data):  # 'Y' Int16
+        var raw_u16 = UInt16(_r_u16(data, pos + 1))
+        var v = Float64(bitcast[DType.int16](raw_u16))
+        pos += 3
+        return (True, v)
+    return (False, 0.0)
+
+
+def _fbx_skip_prop(data: List[UInt8], mut pos: Int) -> Bool:
+    if pos >= len(data):
+        return False
+    var t = data[pos]
+    if t == UInt8(67):  # 'C' Bool (1B)
+        if pos + 2 > len(data):
+            return False
+        pos += 2
+        return True
+    if t == UInt8(89):  # 'Y' Int16 (2B)
+        if pos + 3 > len(data):
+            return False
+        pos += 3
+        return True
+    if t == UInt8(73) or t == UInt8(70):  # 'I' / 'F' (4B)
+        if pos + 5 > len(data):
+            return False
+        pos += 5
+        return True
+    if t == UInt8(76) or t == UInt8(68):  # 'L' / 'D' (8B)
+        if pos + 9 > len(data):
+            return False
+        pos += 9
+        return True
+    if t == UInt8(83) or t == UInt8(82):  # 'S' String / 'R' Raw
+        if pos + 5 > len(data):
+            return False
+        var slen = Int(_r_u32(data, pos + 1))
+        if pos + 5 + slen > len(data):
+            return False
+        pos += 5 + slen
+        return True
+    # Array types: 'f'(102), 'd'(100), 'l'(108), 'i'(105), 'b'(98)
+    if t == UInt8(102) or t == UInt8(100) or t == UInt8(108) or t == UInt8(105) or t == UInt8(98):
+        if pos + 13 > len(data):
+            return False
+        var blen = Int(_r_u32(data, pos + 9))
+        if pos + 13 + blen > len(data):
+            return False
+        pos += 13 + blen
+        return True
+    return False
 
 
 def _fbx_read_f64_arr_prop(data: List[UInt8], mut pos: Int) -> Tuple[Bool, List[Float32]]:
     var out = List[Float32]()
-    if pos + 13 > len(data) or data[pos] != UInt8(100):
+    if pos + 13 > len(data):
         return (False, out^)
+    var tag = data[pos]
+    if tag != UInt8(100) and tag != UInt8(102):  # 'd' (f64) or 'f' (f32)
+        return (False, out^)
+    var elem_size = 8 if tag == UInt8(100) else 4
     var cnt = Int(_r_u32(data, pos + 1))
     var enc = Int(_r_u32(data, pos + 5))
     var blen = Int(_r_u32(data, pos + 9))
     pos += 13
-    if enc != 0 or pos + blen > len(data) or blen < cnt * 8:
+    if cnt < 0 or blen < 0 or pos + blen > len(data):
         return (False, out^)
-    out = List[Float32](capacity=cnt)
-    for i in range(cnt):
-        out.append(Float32(_r_f64(data, pos + i * 8)))
-    pos += blen
-    return (True, out^)
+    var expected = cnt * elem_size
+    if enc == 0:
+        if blen < expected:
+            return (False, out^)
+        out = List[Float32](capacity=cnt)
+        if elem_size == 8:
+            for i in range(cnt):
+                out.append(Float32(_r_f64(data, pos + i * 8)))
+        else:
+            for i in range(cnt):
+                out.append(_r_f32(data, pos + i * 4))
+        pos += blen
+        return (True, out^)
+    if enc == 1:
+        var raw = fbx_inflate_zlib(data, pos, blen, expected)
+        pos += blen
+        if len(raw) < expected:
+            return (False, out^)
+        out = List[Float32](capacity=cnt)
+        if elem_size == 8:
+            for i in range(cnt):
+                out.append(Float32(_r_f64(raw, i * 8)))
+        else:
+            for i in range(cnt):
+                out.append(_r_f32(raw, i * 4))
+        return (True, out^)
+    return (False, out^)
 
 
 def _fbx_read_i32_arr_prop(data: List[UInt8], mut pos: Int) -> Tuple[Bool, List[Int]]:
     var out = List[Int]()
-    if pos + 13 > len(data) or data[pos] != UInt8(105):
+    if pos + 13 > len(data) or data[pos] != UInt8(105):  # 'i'
         return (False, out^)
     var cnt = Int(_r_u32(data, pos + 1))
     var enc = Int(_r_u32(data, pos + 5))
     var blen = Int(_r_u32(data, pos + 9))
     pos += 13
-    if enc != 0 or pos + blen > len(data) or blen < cnt * 4:
+    if cnt < 0 or blen < 0 or pos + blen > len(data):
         return (False, out^)
-    out = List[Int](capacity=cnt)
-    for i in range(cnt):
-        out.append(Int(_r_i32(data, pos + i * 4)))
-    pos += blen
-    return (True, out^)
+    var expected = cnt * 4
+    if enc == 0:
+        if blen < expected:
+            return (False, out^)
+        out = List[Int](capacity=cnt)
+        for i in range(cnt):
+            out.append(Int(_r_i32(data, pos + i * 4)))
+        pos += blen
+        return (True, out^)
+    if enc == 1:
+        var raw = fbx_inflate_zlib(data, pos, blen, expected)
+        pos += blen
+        if len(raw) < expected:
+            return (False, out^)
+        out = List[Int](capacity=cnt)
+        for i in range(cnt):
+            out.append(Int(_r_i32(raw, i * 4)))
+        return (True, out^)
+    return (False, out^)
+
+
+struct _FbxClusterData(Copyable, Movable):
+    var uid: Int64
+    var name: String
+    var parent_skin_uid: Int64
+    var indices: List[Int]
+    var weights: List[Float32]
+    var transform_link: List[Float32]
+
+    def __init__(out self, uid: Int64 = 0, name: String = "Cluster", parent_skin_uid: Int64 = 0):
+        self.uid = uid
+        self.name = name
+        self.parent_skin_uid = parent_skin_uid
+        self.indices = List[Int]()
+        self.weights = List[Float32]()
+        self.transform_link = List[Float32]()
+
+
+def _fbx_invert_4x4(m: List[Float32]) -> List[Float32]:
+    """Invert a column-major 4x4 matrix (Gauss-Jordan), falling back to identity if singular."""
+    var ident = List[Float32](length=16, fill=Float32(0.0))
+    ident[0] = Float32(1.0); ident[5] = Float32(1.0); ident[10] = Float32(1.0); ident[15] = Float32(1.0)
+    if len(m) < 16:
+        return ident^
+    # Build 4x8 augmented row-major matrix from column-major `m[col*4 + row]`
+    var aug = List[Float64](length=32, fill=0.0)
+    for r in range(4):
+        for c in range(4):
+            aug[r * 8 + c] = Float64(m[c * 4 + r])
+        aug[r * 8 + 4 + r] = 1.0
+    for col in range(4):
+        var pivot_row = col
+        var best = abs(aug[col * 8 + col])
+        for r in range(col + 1, 4):
+            var v = abs(aug[r * 8 + col])
+            if v > best:
+                best = v
+                pivot_row = r
+        if best < 1e-12:
+            return ident^
+        if pivot_row != col:
+            for k in range(8):
+                var tmp = aug[col * 8 + k]
+                aug[col * 8 + k] = aug[pivot_row * 8 + k]
+                aug[pivot_row * 8 + k] = tmp
+        var inv_p = 1.0 / aug[col * 8 + col]
+        for k in range(8):
+            aug[col * 8 + k] *= inv_p
+        for r in range(4):
+            if r != col:
+                var factor = aug[r * 8 + col]
+                if factor != 0.0:
+                    for k in range(8):
+                        aug[r * 8 + k] -= factor * aug[col * 8 + k]
+    var inv = List[Float32](length=16, fill=Float32(0.0))
+    for r in range(4):
+        for c in range(4):
+            inv[c * 4 + r] = Float32(aug[r * 8 + 4 + c])
+    return inv^
+
+
+def _fbx_parse_cluster_children(
+    data: List[UInt8],
+    sub_cur: Int,
+    c_end: Int,
+    is_75: Bool,
+    mut cl: _FbxClusterData,
+):
+    var sc = sub_cur
+    while sc < c_end:
+        var sh = _fbx_read_node_header(data, sc, is_75)
+        if not sh[0] or sh[1] > c_end:
+            break
+        var sname = sh[4]
+        var sp = sh[5]
+        if sname == "Indexes":
+            var arr = _fbx_read_i32_arr_prop(data, sp)
+            if arr[0]:
+                cl.indices = arr[1].copy()
+        elif sname == "Weights":
+            var arr = _fbx_read_f64_arr_prop(data, sp)
+            if arr[0]:
+                cl.weights = arr[1].copy()
+        elif sname == "TransformLink" or (sname == "Transform" and len(cl.transform_link) == 0):
+            var arr = _fbx_read_f64_arr_prop(data, sp)
+            if arr[0] and len(arr[1]) >= 16:
+                cl.transform_link = arr[1].copy()
+        sc = sh[1]
+
+
+def _fbx_parse_material_props70(
+    data: List[UInt8], sub_cur: Int, c_end: Int, is_75: Bool, mut mat: FlmatAsset
+) -> Bool:
+    """Parse Autodesk FBX `Properties70` child records (`P`) into `FlmatAsset`."""
+    var found_any = False
+    var sc = sub_cur
+    while sc < c_end:
+        var sh = _fbx_read_node_header(data, sc, is_75)
+        if not sh[0] or sh[1] > c_end:
+            break
+        if sh[4] == "Properties70":
+            var pc = sh[5] + sh[3]
+            while pc < sh[1]:
+                var ph = _fbx_read_node_header(data, pc, is_75)
+                if not ph[0] or ph[1] > sh[1]:
+                    break
+                if ph[4] == "P" and ph[2] >= 5:
+                    var pp = ph[5]
+                    var pname = _fbx_read_str_prop(data, pp)
+                    if pname[0]:
+                        # Skip type1, type2, flags strings (3 properties)
+                        var ok_skip = _fbx_skip_prop(data, pp) and _fbx_skip_prop(data, pp) and _fbx_skip_prop(data, pp)
+                        if ok_skip:
+                            var key = pname[1]
+                            if key == "DiffuseColor" or key == "BaseColor" or key == "Diffuse":
+                                var r = _fbx_read_f64_prop(data, pp)
+                                var g = _fbx_read_f64_prop(data, pp)
+                                var b = _fbx_read_f64_prop(data, pp)
+                                if r[0] and g[0] and b[0]:
+                                    mat.base_color = Vec3(Float32(r[1]), Float32(g[1]), Float32(b[1]))
+                                    found_any = True
+                            elif key == "EmissiveColor" or key == "Emissive":
+                                var r = _fbx_read_f64_prop(data, pp)
+                                var g = _fbx_read_f64_prop(data, pp)
+                                var b = _fbx_read_f64_prop(data, pp)
+                                if r[0] and g[0] and b[0]:
+                                    mat.emissive = Vec3(Float32(r[1]), Float32(g[1]), Float32(b[1]))
+                                    found_any = True
+                            elif key == "RoughnessFactor" or key == "Roughness":
+                                var rv = _fbx_read_f64_prop(data, pp)
+                                if rv[0]:
+                                    mat.roughness = Float32(max(0.0, min(1.0, rv[1])))
+                                    found_any = True
+                            elif key == "Metalness" or key == "Metallic" or key == "MetalnessFactor":
+                                var mv = _fbx_read_f64_prop(data, pp)
+                                if mv[0]:
+                                    mat.metallic = Float32(max(0.0, min(1.0, mv[1])))
+                                    found_any = True
+                pc = ph[1]
+        sc = sh[1]
+    return found_any
 
 
 def import_fbx_binary(data: List[UInt8]) -> UsdScene:
-    """Import a Binary FBX 7.x (`Kaydara FBX Binary`) file into `UsdScene`."""
+    """Import a Binary FBX 7.4/7.5 (`Kaydara FBX Binary`) file into `UsdScene`."""
     var scene = UsdScene()
     if len(data) < 27 or _r_str(data, 0, 20) != "Kaydara FBX Binary  ":
         return scene^
     var version = Int(_r_u32(data, 23))
     if version < 7000 or version > 7900:
         return scene^
+    var is_75 = version >= 7500
     scene.valid = True
     scene.format_tag = "fbx"
 
+    var geom_uid_to_mesh = Dict[Int64, Int]()
+    var skin_uid_to_name = Dict[Int64, String]()
+    var clusters = List[_FbxClusterData]()
+    var conn_child_to_parent = Dict[Int64, Int64]()
+
     var pos = 27
-    while pos + 13 <= len(data):
-        var end_off = Int(_r_u32(data, pos))
-        var num_props = Int(_r_u32(data, pos + 4))
-        var prop_len = Int(_r_u32(data, pos + 8))
-        var name_len = Int(data[pos + 12])
-        if end_off == 0 and num_props == 0 and prop_len == 0 and name_len == 0:
+    while pos < len(data):
+        var h = _fbx_read_node_header(data, pos, is_75)
+        if not h[0]:
             break
-        if end_off <= pos or end_off > len(data) or pos + 13 + name_len + prop_len > end_off:
-            break
-        var node_name = _r_str(data, pos + 13, name_len)
-        var child_pos = pos + 13 + name_len + prop_len
+        var end_off = h[1]
+        var prop_len = h[3]
+        var node_name = h[4]
+        var child_pos = h[5] + prop_len
+
         if node_name == "Objects":
             var c = child_pos
-            while c + 13 <= end_off:
-                var c_end = Int(_r_u32(data, c))
-                var c_np = Int(_r_u32(data, c + 4))
-                var c_pl = Int(_r_u32(data, c + 8))
-                var c_nl = Int(data[c + 12])
-                if c_end == 0 and c_np == 0 and c_pl == 0 and c_nl == 0:
+            while c < end_off:
+                var ch = _fbx_read_node_header(data, c, is_75)
+                if not ch[0] or ch[1] > end_off:
                     break
-                if c_end <= c or c_end > end_off:
-                    break
-                var cname = _r_str(data, c + 13, c_nl)
-                var pcur = c + 13 + c_nl
+                var c_end = ch[1]
+                var c_np = ch[2]
+                var c_pl = ch[3]
+                var cname = ch[4]
+                var pcur = ch[5]
                 var sub_cur = pcur + c_pl
 
                 if cname == "Geometry":
                     var mesh = NativeMesh()
+                    var geom_uid = Int64(0)
+                    var u0 = _fbx_read_i64_prop(data, pcur)
+                    if u0[0]:
+                        geom_uid = u0[1]
                     var nm = _fbx_read_str_prop(data, pcur)
                     if nm[0]:
-                        mesh.name = nm[1]
+                        mesh.name = _fbx_clean_name(nm[1])
                     var sc = sub_cur
-                    while sc + 13 <= c_end:
-                        var s_end = Int(_r_u32(data, sc))
-                        var s_np = Int(_r_u32(data, sc + 4))
-                        var s_pl = Int(_r_u32(data, sc + 8))
-                        var s_nl = Int(data[sc + 12])
-                        if s_end == 0 and s_np == 0 and s_pl == 0 and s_nl == 0:
+                    while sc < c_end:
+                        var sh = _fbx_read_node_header(data, sc, is_75)
+                        if not sh[0] or sh[1] > c_end:
                             break
-                        if s_end <= sc or s_end > c_end:
-                            break
-                        var sname = _r_str(data, sc + 13, s_nl)
-                        var sp = sc + 13 + s_nl
+                        var sname = sh[4]
+                        var sp = sh[5]
+                        var s_sub = sp + sh[3]
                         if sname == "Vertices":
                             var arr = _fbx_read_f64_arr_prop(data, sp)
                             if arr[0]:
@@ -1071,19 +1464,52 @@ def import_fbx_binary(data: List[UInt8]) -> UsdScene:
                             var arr = _fbx_read_f64_arr_prop(data, sp)
                             if arr[0]:
                                 mesh.texcoords = arr[1].copy()
-                        sc = s_end
+                        elif sname == "LayerElementNormal":
+                            var lc = s_sub
+                            while lc < sh[1]:
+                                var lh = _fbx_read_node_header(data, lc, is_75)
+                                if not lh[0] or lh[1] > sh[1]:
+                                    break
+                                if lh[4] == "Normals":
+                                    var lp = lh[5]
+                                    var arr = _fbx_read_f64_arr_prop(data, lp)
+                                    if arr[0]:
+                                        mesh.normals = arr[1].copy()
+                                lc = lh[1]
+                        elif sname == "LayerElementUV":
+                            var lc = s_sub
+                            while lc < sh[1]:
+                                var lh = _fbx_read_node_header(data, lc, is_75)
+                                if not lh[0] or lh[1] > sh[1]:
+                                    break
+                                if lh[4] == "UV":
+                                    var lp = lh[5]
+                                    var arr = _fbx_read_f64_arr_prop(data, lp)
+                                    if arr[0]:
+                                        mesh.texcoords = arr[1].copy()
+                                lc = lh[1]
+                        sc = sh[1]
+                    var mesh_idx = len(scene.model.meshes)
+                    if geom_uid != Int64(0):
+                        geom_uid_to_mesh[geom_uid] = mesh_idx
                     scene.model.meshes.append(mesh^)
-                elif cname == "Material" and c_np >= 6:
-                    var m_nm = _fbx_read_str_prop(data, pcur)
-                    var r = _fbx_read_f64_prop(data, pcur)
-                    var g = _fbx_read_f64_prop(data, pcur)
-                    var b = _fbx_read_f64_prop(data, pcur)
-                    var rough = _fbx_read_f64_prop(data, pcur)
-                    var metal = _fbx_read_f64_prop(data, pcur)
-                    var mat = FlmatAsset(m_nm[1])
-                    mat.base_color = Vec3(Float32(r[1]), Float32(g[1]), Float32(b[1]))
-                    mat.roughness = Float32(rough[1])
-                    mat.metallic = Float32(metal[1])
+                elif cname == "Material":
+                    var p0 = pcur
+                    var u0 = _fbx_read_i64_prop(data, p0)
+                    var m_nm = _fbx_read_str_prop(data, p0)
+                    var mat = FlmatAsset(_fbx_clean_name(m_nm[1]) if m_nm[0] else "Material")
+                    var parsed_p70 = False
+                    if sub_cur < c_end:
+                        parsed_p70 = _fbx_parse_material_props70(data, sub_cur, c_end, is_75, mat)
+                    if not parsed_p70 and not u0[0] and c_np >= 6:
+                        var r = _fbx_read_f64_prop(data, p0)
+                        var g = _fbx_read_f64_prop(data, p0)
+                        var b = _fbx_read_f64_prop(data, p0)
+                        var rough = _fbx_read_f64_prop(data, p0)
+                        var metal = _fbx_read_f64_prop(data, p0)
+                        mat.base_color = Vec3(Float32(r[1]), Float32(g[1]), Float32(b[1]))
+                        mat.roughness = Float32(rough[1])
+                        mat.metallic = Float32(metal[1])
                     scene.materials.append(mat^)
                 elif cname == "Camera" and c_np >= 5:
                     var c_nm = _fbx_read_str_prop(data, pcur)
@@ -1091,31 +1517,156 @@ def import_fbx_binary(data: List[UInt8]) -> UsdScene:
                     var cy = _fbx_read_f64_prop(data, pcur)
                     var cz = _fbx_read_f64_prop(data, pcur)
                     var fl = _fbx_read_f64_prop(data, pcur)
-                    scene.cameras.append(UsdCamera(c_nm[1], Vec3(Float32(cx[1]), Float32(cy[1]), Float32(cz[1])), Float32(fl[1])))
+                    scene.cameras.append(
+                        UsdCamera(
+                            _fbx_clean_name(c_nm[1]),
+                            Vec3(Float32(cx[1]), Float32(cy[1]), Float32(cz[1])),
+                            Float32(fl[1]),
+                        )
+                    )
                 elif cname == "Deformer":
+                    var d_uid = Int64(0)
+                    var du = _fbx_read_i64_prop(data, pcur)
+                    if du[0]:
+                        d_uid = du[1]
                     var d_nm = _fbx_read_str_prop(data, pcur)
-                    var skel = UsdSkeletonData(d_nm[1])
-                    var sc = sub_cur
-                    while sc + 13 <= c_end:
-                        var s_end = Int(_r_u32(data, sc))
-                        var s_np = Int(_r_u32(data, sc + 4))
-                        var s_pl = Int(_r_u32(data, sc + 8))
-                        var s_nl = Int(data[sc + 12])
-                        if s_end == 0 and s_np == 0 and s_pl == 0 and s_nl == 0:
-                            break
-                        if s_end <= sc or s_end > c_end:
-                            break
-                        var sname = _r_str(data, sc + 13, s_nl)
-                        var sp = sc + 13 + s_nl
-                        if sname == "SubDeformer" and s_np >= 4:
-                            var jnm = _fbx_read_str_prop(data, sp)
-                            var jx = _fbx_read_f64_prop(data, sp)
-                            var jy = _fbx_read_f64_prop(data, sp)
-                            var jz = _fbx_read_f64_prop(data, sp)
-                            skel.joints.append(jnm[1])
-                            skel.bind_translations.append(Vec3(Float32(jx[1]), Float32(jy[1]), Float32(jz[1])))
-                        sc = s_end
-                    scene.skeletons.append(skel^)
+                    var d_cls = _fbx_read_str_prop(data, pcur)
+                    var clean_dname = _fbx_clean_name(d_nm[1]) if d_nm[0] else "Deformer"
+                    var cls_tag = d_cls[1] if d_cls[0] else ""
+                    if cls_tag == "Cluster":
+                        var cl = _FbxClusterData(d_uid, clean_dname, Int64(0))
+                        _fbx_parse_cluster_children(data, sub_cur, c_end, is_75, cl)
+                        clusters.append(cl^)
+                    else:
+                        if d_uid != Int64(0):
+                            skin_uid_to_name[d_uid] = clean_dname
+                        var skel = UsdSkeletonData(clean_dname)
+                        var sc = sub_cur
+                        while sc < c_end:
+                            var sh = _fbx_read_node_header(data, sc, is_75)
+                            if not sh[0] or sh[1] > c_end:
+                                break
+                            var sname = sh[4]
+                            var sp = sh[5]
+                            var s_sub = sp + sh[3]
+                            if sname == "SubDeformer" and sh[2] >= 4:
+                                var jnm = _fbx_read_str_prop(data, sp)
+                                var jx = _fbx_read_f64_prop(data, sp)
+                                var jy = _fbx_read_f64_prop(data, sp)
+                                var jz = _fbx_read_f64_prop(data, sp)
+                                skel.joints.append(_fbx_clean_name(jnm[1]))
+                                skel.bind_translations.append(
+                                    Vec3(Float32(jx[1]), Float32(jy[1]), Float32(jz[1]))
+                                )
+                            elif sname == "Cluster":
+                                var cu = _fbx_read_i64_prop(data, sp)
+                                var cnm = _fbx_read_str_prop(data, sp)
+                                var cl = _FbxClusterData(
+                                    cu[1] if cu[0] else Int64(0),
+                                    _fbx_clean_name(cnm[1]) if cnm[0] else "Cluster",
+                                    d_uid,
+                                )
+                                _fbx_parse_cluster_children(data, s_sub, sh[1], is_75, cl)
+                                clusters.append(cl^)
+                            sc = sh[1]
+                        if len(skel.joints) > 0:
+                            scene.skeletons.append(skel^)
                 c = c_end
+        elif node_name == "Connections":
+            var c = child_pos
+            while c < end_off:
+                var ch = _fbx_read_node_header(data, c, is_75)
+                if not ch[0] or ch[1] > end_off:
+                    break
+                if ch[4] == "C" and ch[2] >= 3:
+                    var cp = ch[5]
+                    var ctype = _fbx_read_str_prop(data, cp)
+                    var child_u = _fbx_read_i64_prop(data, cp)
+                    var parent_u = _fbx_read_i64_prop(data, cp)
+                    if ctype[0] and child_u[0] and parent_u[0]:
+                        conn_child_to_parent[child_u[1]] = parent_u[1]
+                c = ch[1]
         pos = end_off
+
+    # Materialize FBX Cluster skinning into NativeModel (`nodes`, `skins`, `mesh.joints`, `mesh.weights`)
+    if len(clusters) > 0:
+        var skin = NativeSkin()
+        skin.name = "FBXSkin"
+        var skel_data = UsdSkeletonData("FBXSkin")
+        # Determine target mesh index via Cluster -> Skin -> Geometry Connections (fallback to mesh 0)
+        var target_mesh_idx = 0
+        for ci in range(len(clusters)):
+            var p_skin = clusters[ci].parent_skin_uid
+            if p_skin == Int64(0) and clusters[ci].uid != Int64(0):
+                p_skin = conn_child_to_parent.get(clusters[ci].uid, Int64(0))
+            if p_skin != Int64(0):
+                if p_skin in skin_uid_to_name:
+                    skin.name = skin_uid_to_name.get(p_skin, "FBXSkin")
+                    skel_data.name = skin.name
+                var p_geom = conn_child_to_parent.get(p_skin, Int64(0))
+                if p_geom != Int64(0) and p_geom in geom_uid_to_mesh:
+                    target_mesh_idx = geom_uid_to_mesh.get(p_geom, 0)
+                    break
+
+        var has_target_mesh = target_mesh_idx >= 0 and target_mesh_idx < len(scene.model.meshes)
+        var vcount = scene.model.meshes[target_mesh_idx].vertex_count() if has_target_mesh else 0
+        var v_joints = List[UInt16](length=vcount * 4, fill=UInt16(0))
+        var v_weights = List[Float32](length=vcount * 4, fill=Float32(0.0))
+
+        for ci in range(len(clusters)):
+            ref cl = clusters[ci]
+            var node = NativeNode()
+            node.name = cl.name
+            var inv_bind = _fbx_invert_4x4(cl.transform_link)
+            if len(cl.transform_link) >= 16:
+                node.translation = Vec3(cl.transform_link[12], cl.transform_link[13], cl.transform_link[14])
+                node.base_translation = node.translation
+            var node_idx = len(scene.model.nodes)
+            scene.model.nodes.append(node^)
+            skin.joints.append(node_idx)
+            for k in range(16):
+                skin.inverse_bind.append(inv_bind[k])
+            skel_data.joints.append(cl.name)
+            skel_data.bind_translations.append(
+                Vec3(cl.transform_link[12], cl.transform_link[13], cl.transform_link[14])
+                if len(cl.transform_link) >= 16
+                else Vec3()
+            )
+
+            # Accumulate top-4 joint influences per vertex
+            if has_target_mesh and vcount > 0:
+                var n_inf = min(len(cl.indices), len(cl.weights))
+                for k in range(n_inf):
+                    var vi = cl.indices[k]
+                    var w = cl.weights[k]
+                    if vi < 0 or vi >= vcount or w <= Float32(0.0):
+                        continue
+                    var base = vi * 4
+                    var min_slot = 0
+                    var min_w = v_weights[base]
+                    for s in range(1, 4):
+                        if v_weights[base + s] < min_w:
+                            min_w = v_weights[base + s]
+                            min_slot = s
+                    if w > min_w:
+                        v_joints[base + min_slot] = UInt16(ci)
+                        v_weights[base + min_slot] = w
+
+        # Normalize per-vertex skin weights
+        if has_target_mesh and vcount > 0:
+            for vi in range(vcount):
+                var base = vi * 4
+                var sum_w = v_weights[base] + v_weights[base + 1] + v_weights[base + 2] + v_weights[base + 3]
+                if sum_w > Float32(1e-6):
+                    var inv_s = Float32(1.0) / sum_w
+                    for s in range(4):
+                        v_weights[base + s] *= inv_s
+                else:
+                    v_weights[base] = Float32(1.0)
+            scene.model.meshes[target_mesh_idx].joints = v_joints^
+            scene.model.meshes[target_mesh_idx].weights = v_weights^
+
+        scene.model.skins.append(skin^)
+        scene.skeletons.append(skel_data^)
+
     return scene^

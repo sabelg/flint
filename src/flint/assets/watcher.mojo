@@ -8,8 +8,12 @@ from std.ffi import external_call
 from flint.platform.os import close_fd, get_time, list_directory
 
 comptime IN_CLOSE_WRITE: UInt32 = 0x00000008
+comptime IN_MOVED_FROM: UInt32 = 0x00000040
 comptime IN_MOVED_TO: UInt32 = 0x00000080
 comptime IN_CREATE: UInt32 = 0x00000100
+comptime IN_DELETE: UInt32 = 0x00000200
+comptime IN_DELETE_SELF: UInt32 = 0x00000400
+comptime IN_MOVE_SELF: UInt32 = 0x00000800
 comptime IN_Q_OVERFLOW: UInt32 = 0x00004000
 comptime IN_IGNORED: UInt32 = 0x00008000
 comptime IN_ISDIR: UInt32 = 0x40000000
@@ -59,8 +63,11 @@ struct AssetWatcher(Movable):
     var watch_roots: List[String]
     var extensions: List[String]
     var pending_paths: List[String]
+    var pending_deletes: List[String]
     var first_event_at: Float64
     var last_event_at: Float64
+    var overflow_count: Int
+    var needs_full_resync: Bool
     var enabled: Bool
 
     def __init__(out self, enabled: Bool = True):
@@ -75,8 +82,11 @@ struct AssetWatcher(Movable):
         self.watch_roots = List[String]()
         self.extensions = List[String]()
         self.pending_paths = List[String]()
+        self.pending_deletes = List[String]()
         self.first_event_at = 0.0
         self.last_event_at = 0.0
+        self.overflow_count = 0
+        self.needs_full_resync = False
 
     def __init__(out self, root_dir: String, enabled: Bool = True):
         self.enabled = enabled
@@ -90,8 +100,11 @@ struct AssetWatcher(Movable):
         self.watch_roots = List[String]()
         self.extensions = List[String]()
         self.pending_paths = List[String]()
+        self.pending_deletes = List[String]()
         self.first_event_at = 0.0
         self.last_event_at = 0.0
+        self.overflow_count = 0
+        self.needs_full_resync = False
         if enabled and root_dir.byte_length() > 0:
             _ = self.watch_recursive(root_dir)
 
@@ -102,8 +115,11 @@ struct AssetWatcher(Movable):
         self.watch_roots = move.watch_roots^
         self.extensions = move.extensions^
         self.pending_paths = move.pending_paths^
+        self.pending_deletes = move.pending_deletes^
         self.first_event_at = move.first_event_at
         self.last_event_at = move.last_event_at
+        self.overflow_count = move.overflow_count
+        self.needs_full_resync = move.needs_full_resync
         self.enabled = move.enabled
 
     def __deinit__(deinit self):
@@ -126,7 +142,7 @@ struct AssetWatcher(Movable):
         var wd = external_call["inotify_add_watch", Int32](
             self.fd,
             path_copy.as_c_string_span(),
-            IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE,
+            IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_DELETE_SELF | IN_MOVE_SELF,
         )
         if wd < 0:
             return -1
@@ -203,17 +219,82 @@ struct AssetWatcher(Movable):
                     return (sub + "/" + fname) if sub.byte_length() > 0 else fname
         return (dir_prefix + "/" + fname) if dir_prefix.byte_length() > 0 else fname
 
+    @staticmethod
+    def _remove_from_list(mut lst: List[String], value: String):
+        var i = len(lst) - 1
+        while i >= 0:
+            if lst[i] == value:
+                _ = lst.pop(i)
+            i -= 1
+
     def _enqueue_pending(mut self, rel_or_full: String, t: Float64):
+        Self._remove_from_list(self.pending_deletes, rel_or_full)
         var seen = False
         for existing in self.pending_paths:
             if existing == rel_or_full:
                 seen = True
                 break
         if not seen:
-            if len(self.pending_paths) == 0:
+            if len(self.pending_paths) == 0 and len(self.pending_deletes) == 0:
                 self.first_event_at = t
             self.pending_paths.append(rel_or_full)
         self.last_event_at = t
+
+    def _enqueue_deleted(mut self, rel_or_full: String, t: Float64):
+        Self._remove_from_list(self.pending_paths, rel_or_full)
+        var seen = False
+        for existing in self.pending_deletes:
+            if existing == rel_or_full:
+                seen = True
+                break
+        if not seen:
+            if len(self.pending_paths) == 0 and len(self.pending_deletes) == 0:
+                self.first_event_at = t
+            self.pending_deletes.append(rel_or_full)
+        self.last_event_at = t
+
+    def _prune_watch_descriptor(mut self, wd: Int32):
+        var i = len(self.watch_descriptors) - 1
+        while i >= 0:
+            if self.watch_descriptors[i] == wd:
+                _ = self.watch_descriptors.pop(i)
+                _ = self.watch_folders.pop(i)
+                _ = self.watch_roots.pop(i)
+            i -= 1
+
+    def _prune_watch_subtree(mut self, dir_prefix: String):
+        var slash_prefix = dir_prefix + "/"
+        var i = len(self.watch_folders) - 1
+        while i >= 0:
+            var f = self.watch_folders[i]
+            if f == dir_prefix or f.startswith(slash_prefix):
+                if self.fd >= 0 and self.watch_descriptors[i] >= 0:
+                    _ = external_call["inotify_rm_watch", Int32](self.fd, self.watch_descriptors[i])
+                _ = self.watch_descriptors.pop(i)
+                _ = self.watch_folders.pop(i)
+                _ = self.watch_roots.pop(i)
+            i -= 1
+
+    def _resync_all_roots(mut self, t: Float64):
+        """Re-walks watched roots after `IN_Q_OVERFLOW` to re-register any missed directories and
+        re-queue files so hot-reload never silently drops events."""
+        var roots = List[String]()
+        for i in range(len(self.watch_roots)):
+            var r = self.watch_roots[i] if self.watch_roots[i].byte_length() > 0 else self.watch_folders[i]
+            if r.byte_length() == 0:
+                continue
+            var dup = False
+            for er in roots:
+                if er == r:
+                    dup = True
+                    break
+            if not dup:
+                roots.append(r)
+        for ri in range(len(roots)):
+            var r = roots[ri]
+            if _is_directory_path(r):
+                _ = self._watch_recursive_under(r, r)
+                self._scan_existing_files_in_new_dir(r, r, t)
 
     def _scan_existing_files_in_new_dir(mut self, dir_path: String, root_prefix: String, t: Float64, depth: Int = 0):
         if depth >= MAX_WATCH_DEPTH:
@@ -230,8 +311,9 @@ struct AssetWatcher(Movable):
                 self._enqueue_pending(formatted, t)
 
     def process_inotify_buffer(mut self, buf: List[UInt8], n: Int, t: Float64) -> Int:
-        """Parses a raw `inotify` event buffer (`n` bytes), skipping zero-length control events
-        (`IN_Q_OVERFLOW`, `IN_IGNORED`) without dropping subsequent file events."""
+        """Parses a raw `inotify` event buffer (`n` bytes), handling `IN_CLOSE_WRITE`, `IN_MOVED_TO`,
+        `IN_CREATE`, `IN_DELETE`, `IN_MOVED_FROM`, `IN_DELETE_SELF`, `IN_MOVE_SELF`, `IN_IGNORED`,
+        and triggering a full-tree resync on `IN_Q_OVERFLOW`."""
         var parsed = 0
         var offset = 0
         while offset + EVENT_HEADER_BYTES <= n:
@@ -258,8 +340,17 @@ struct AssetWatcher(Movable):
             if name_len < 0 or offset > n:
                 break
             parsed += 1
+            if (mask & IN_Q_OVERFLOW) != 0:
+                self.overflow_count += 1
+                self.needs_full_resync = True
+                self._resync_all_roots(t)
+                continue
+            if (mask & IN_IGNORED) != 0 or (mask & (IN_DELETE_SELF | IN_MOVE_SELF)) != 0:
+                if wd >= 0:
+                    self._prune_watch_descriptor(wd)
+                if name_len == 0:
+                    continue
             if name_len == 0:
-                # Zero-length control events (`IN_Q_OVERFLOW`, `IN_IGNORED`, etc.): advance to next event!
                 continue
             var end_idx = name_start
             while end_idx < name_start + name_len and buf[end_idx] != 0:
@@ -278,18 +369,23 @@ struct AssetWatcher(Movable):
                         if not _is_symlink(new_sub):
                             _ = self._watch_recursive_under(new_sub, root_prefix)
                             self._scan_existing_files_in_new_dir(new_sub, root_prefix, t)
+                elif is_dir_ev and ((mask & (IN_DELETE | IN_MOVED_FROM)) != 0):
+                    if dir_prefix.byte_length() > 0:
+                        var old_sub = (dir_prefix + "/" + fname) if dir_prefix != "/" else ("/" + fname)
+                        self._prune_watch_subtree(old_sub)
                 elif (not is_dir_ev) and ((mask & (IN_CLOSE_WRITE | IN_MOVED_TO)) != 0):
                     if self._matches_ext(fname):
                         var out_path = self._format_event_path(dir_prefix, root_prefix, fname)
                         self._enqueue_pending(out_path, t)
+                elif (not is_dir_ev) and ((mask & (IN_DELETE | IN_MOVED_FROM)) != 0):
+                    if self._matches_ext(fname):
+                        var out_path = self._format_event_path(dir_prefix, root_prefix, fname)
+                        self._enqueue_deleted(out_path, t)
         return parsed
 
-    def poll_ready(mut self, now: Float64 = -1.0) -> List[String]:
-        """Returns coalesced modified file paths ready for hot-reload."""
-        var ready = List[String]()
+    def _drain_fd(mut self, t: Float64):
         if not self.enabled or self.fd < 0:
-            return ready^
-        var t = get_time() if now < 0.0 else now
+            return
         var buf = List[UInt8](length=4096, fill=0)
         while True:
             var n = Int(external_call["read", Int64](self.fd, buf.unsafe_ptr(), Int64(4096)))
@@ -297,9 +393,38 @@ struct AssetWatcher(Movable):
                 break
             _ = self.process_inotify_buffer(buf, n, t)
 
+    def poll_ready(mut self, now: Float64 = -1.0) -> List[String]:
+        """Returns coalesced modified file paths ready for hot-reload."""
+        var ready = List[String]()
+        if not self.enabled or self.fd < 0:
+            return ready^
+        var t = get_time() if now < 0.0 else now
+        self._drain_fd(t)
+
         if len(self.pending_paths) > 0:
             if (t - self.last_event_at) >= QUIET_SECONDS or (t - self.first_event_at) >= MAX_COALESCE_SECONDS:
                 for p in self.pending_paths:
                     ready.append(p)
                 self.pending_paths.clear()
         return ready^
+
+    def poll_deleted(mut self, now: Float64 = -1.0) -> List[String]:
+        """Returns coalesced deleted or moved-away file paths."""
+        var deleted = List[String]()
+        if not self.enabled:
+            return deleted^
+        var t = get_time() if now < 0.0 else now
+        if self.fd >= 0:
+            self._drain_fd(t)
+        if len(self.pending_deletes) > 0:
+            if (t - self.last_event_at) >= QUIET_SECONDS or (t - self.first_event_at) >= MAX_COALESCE_SECONDS:
+                for p in self.pending_deletes:
+                    deleted.append(p)
+                self.pending_deletes.clear()
+        return deleted^
+
+    def consume_overflow_resync(mut self) -> Bool:
+        """Returns `True` once if an `IN_Q_OVERFLOW` triggered a full-tree resync since last check."""
+        var flag = self.needs_full_resync
+        self.needs_full_resync = False
+        return flag

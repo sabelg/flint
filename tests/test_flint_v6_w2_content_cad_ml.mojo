@@ -23,7 +23,16 @@ from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.assets.bc_compress import encode_bc7_rgba
+from flint.assets.cooker_v2 import (
+    AssetDepGraph,
+    AssetMeta,
+    TEX_FMT_BC7_SRGB,
+    TEX_FMT_BC7_UNORM,
+    cook_png_texture_bundle,
+)
+from flint.assets.flpk_v3 import decode_texture_tail_slab
 from flint.assets.flmat import FlmatAsset
+from flint.assets.geometry_kit import KitOptions, process_model
 from flint.assets.glb_native import (
     decode_meshopt_buffer_view,
     load_accessor,
@@ -34,8 +43,11 @@ from flint.assets.glb_native import (
     meshopt_encode_index_sequence,
     meshopt_encode_vertex_buffer,
     parse_gltf_samplers,
+    parse_native_glb,
     resolve_texture_samplers,
 )
+from flint.assets.server import AssetServer
+from flint.assets.watcher import AssetWatcher
 from flint.assets.gltf_resources import unsupported_required_extension
 from flint.assets.json import parse_json
 from flint.assets.ktx2 import (
@@ -81,12 +93,14 @@ from flint.assets.usd_io import (
     export_usda,
     export_usdc,
     export_usdz,
+    fbx_deflate_zlib_stored,
+    fbx_inflate_zlib,
     import_fbx_binary,
     import_usda,
     import_usdc,
     import_usdz,
 )
-from flint.assets.uv_unwrap import UvUnwrapConfig, unwrap_mesh_uvs
+from flint.assets.uv_unwrap import UvUnwrapConfig, unwrap_mesh_uvs, uv_unwrap
 from flint.assets.virtual_mesh_pack import (
     pack_flvm_meshlets_compressed,
     unpack_flvm_meshlets_compressed,
@@ -110,7 +124,7 @@ from flint.ml.ultratex_gpu import (
     ResidentBlockSpec,
     run_blocks_resident_cpu,
 )
-from flint.platform.os import read_bytes, remove_file
+from flint.platform.os import make_dirs, read_bytes, remove_file, write_file_durable
 from flint.procedural.brep import (
     BRepSolid,
     SURFACE_CONE,
@@ -839,6 +853,433 @@ def test_pillar5_cad_dxf_mating_and_gpu_sdf() raises:
     print("  [PASS] Pillar 5: Float64 analytic CAD/STEP + DXF + BVH/GJK-EPA mating + persistent GpuSdfVolume")
 
 
+# ============================================================================
+# Pillar 6: Round 2 Asset Pipeline Live Wiring, DepGraph & FBX Zlib/Cluster
+#           (#64, #66, #68, #69, #71)
+# ============================================================================
+
+
+def _r2_push_u32(mut out: List[UInt8], v: UInt32):
+    out.append(UInt8(v & UInt32(0xFF)))
+    out.append(UInt8((v >> UInt32(8)) & UInt32(0xFF)))
+    out.append(UInt8((v >> UInt32(16)) & UInt32(0xFF)))
+    out.append(UInt8((v >> UInt32(24)) & UInt32(0xFF)))
+
+
+def _r2_push_u64(mut out: List[UInt8], v: UInt64):
+    for s in range(8):
+        out.append(UInt8((v >> UInt64(s * 8)) & UInt64(0xFF)))
+
+
+def _r2_push_f32(mut out: List[UInt8], v: Float32):
+    _r2_push_u32(out, bitcast[DType.uint32](v))
+
+
+def _r2_push_f64(mut out: List[UInt8], v: Float64):
+    _r2_push_u64(out, bitcast[DType.uint64](v))
+
+
+def _r2_build_glb(json_str: String, bin_chunk: List[UInt8]) -> List[UInt8]:
+    var jbytes = List[UInt8](json_str.as_bytes())
+    while (len(jbytes) & 3) != 0:
+        jbytes.append(UInt8(0x20))
+    var bbytes = bin_chunk.copy()
+    while (len(bbytes) & 3) != 0:
+        bbytes.append(UInt8(0))
+    var total_len = 12 + 8 + len(jbytes) + 8 + len(bbytes)
+    var out = List[UInt8](capacity=total_len)
+    _r2_push_u32(out, UInt32(0x46546C67))  # "glTF"
+    _r2_push_u32(out, UInt32(2))
+    _r2_push_u32(out, UInt32(total_len))
+    _r2_push_u32(out, UInt32(len(jbytes)))
+    _r2_push_u32(out, UInt32(0x4E4F534A))  # "JSON"
+    for b in jbytes:
+        out.append(b)
+    _r2_push_u32(out, UInt32(len(bbytes)))
+    _r2_push_u32(out, UInt32(0x004E4942))  # "BIN\0"
+    for b in bbytes:
+        out.append(b)
+    return out^
+
+
+def _r2_fbx_begin(mut out: List[UInt8], name: String, num_props: Int, prop_len: Int) -> Int:
+    var st = len(out)
+    _r2_push_u32(out, UInt32(0))
+    _r2_push_u32(out, UInt32(num_props))
+    _r2_push_u32(out, UInt32(prop_len))
+    var nb = List[UInt8](name.as_bytes())
+    out.append(UInt8(len(nb)))
+    for b in nb:
+        out.append(b)
+    return st
+
+
+def _r2_fbx_end(mut out: List[UInt8], st: Int, has_children: Bool):
+    if has_children:
+        for _ in range(13):
+            out.append(UInt8(0))
+    var end_off = UInt32(len(out))
+    out[st] = UInt8(end_off & UInt32(0xFF))
+    out[st + 1] = UInt8((end_off >> UInt32(8)) & UInt32(0xFF))
+    out[st + 2] = UInt8((end_off >> UInt32(16)) & UInt32(0xFF))
+    out[st + 3] = UInt8((end_off >> UInt32(24)) & UInt32(0xFF))
+
+
+def _r2_fbx_str(mut buf: List[UInt8], s: String):
+    buf.append(UInt8(83))  # 'S'
+    var sb = List[UInt8](s.as_bytes())
+    _r2_push_u32(buf, UInt32(len(sb)))
+    for b in sb:
+        buf.append(b)
+
+
+def _r2_fbx_i64(mut buf: List[UInt8], v: Int64):
+    buf.append(UInt8(76))  # 'L'
+    _r2_push_u64(buf, bitcast[DType.uint64](v))
+
+
+def _r2_fbx_f64(mut buf: List[UInt8], v: Float64):
+    buf.append(UInt8(68))  # 'D'
+    _r2_push_f64(buf, v)
+
+
+def _r2_fbx_zlib_f64_arr(mut buf: List[UInt8], vals: List[Float64]):
+    var raw = List[UInt8](capacity=len(vals) * 8)
+    for i in range(len(vals)):
+        _r2_push_f64(raw, vals[i])
+    var z = fbx_deflate_zlib_stored(raw)
+    buf.append(UInt8(100))  # 'd'
+    _r2_push_u32(buf, UInt32(len(vals)))
+    _r2_push_u32(buf, UInt32(1))  # encoding = 1 (zlib)
+    _r2_push_u32(buf, UInt32(len(z)))
+    for b in z:
+        buf.append(b)
+
+
+def _r2_fbx_zlib_i32_arr(mut buf: List[UInt8], vals: List[Int32]):
+    var raw = List[UInt8](capacity=len(vals) * 4)
+    for i in range(len(vals)):
+        _r2_push_u32(raw, bitcast[DType.uint32](vals[i]))
+    var z = fbx_deflate_zlib_stored(raw)
+    buf.append(UInt8(105))  # 'i'
+    _r2_push_u32(buf, UInt32(len(vals)))
+    _r2_push_u32(buf, UInt32(1))  # encoding = 1 (zlib)
+    _r2_push_u32(buf, UInt32(len(z)))
+    for b in z:
+        buf.append(b)
+
+
+def _r2_fbx_leaf(mut out: List[UInt8], name: String, nprops: Int, props: List[UInt8]):
+    var st = _r2_fbx_begin(out, name, nprops, len(props))
+    for b in props:
+        out.append(b)
+    _r2_fbx_end(out, st, False)
+
+
+def _r2_build_autodesk_skinned_fbx() -> List[UInt8]:
+    """Builds a real FBX 7.4 binary with zlib-compressed Geometry, Properties70 Material,
+    Skin + 2 Cluster Deformers (zlib Indexes/Weights + TransformLink), and Connections."""
+    var out = List[UInt8]()
+    for b in "Kaydara FBX Binary  ".as_bytes():
+        out.append(b)
+    out.append(UInt8(0x00)); out.append(UInt8(0x1A)); out.append(UInt8(0x00))
+    _r2_push_u32(out, UInt32(7400))
+
+    var objs_st = _r2_fbx_begin(out, "Objects", 0, 0)
+
+    # Geometry (UID 100) with encoding=1 zlib Vertices & PolygonVertexIndex (4 verts, 2 tris)
+    var gp = List[UInt8]()
+    _r2_fbx_i64(gp, Int64(100))
+    _r2_fbx_str(gp, "SkinnedQuad")
+    _r2_fbx_str(gp, "Mesh")
+    var gst = _r2_fbx_begin(out, "Geometry", 3, len(gp))
+    for b in gp: out.append(b)
+    var vp = List[UInt8]()
+    var vvals: List[Float64] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 2.0, 0.0]
+    _r2_fbx_zlib_f64_arr(vp, vvals)
+    _r2_fbx_leaf(out, "Vertices", 1, vp)
+    var ip = List[UInt8]()
+    var pvi: List[Int32] = [0, 1, -3, 0, 2, -4]
+    _r2_fbx_zlib_i32_arr(ip, pvi)
+    _r2_fbx_leaf(out, "PolygonVertexIndex", 1, ip)
+    _r2_fbx_end(out, gst, True)
+
+    # Material (UID 200) with Properties70
+    var mp = List[UInt8]()
+    _r2_fbx_i64(mp, Int64(200))
+    _r2_fbx_str(mp, "ArmorMat")
+    _r2_fbx_str(mp, "")
+    var mst = _r2_fbx_begin(out, "Material", 3, len(mp))
+    for b in mp: out.append(b)
+    var p70 = _r2_fbx_begin(out, "Properties70", 0, 0)
+    var p_diff = List[UInt8]()
+    _r2_fbx_str(p_diff, "DiffuseColor"); _r2_fbx_str(p_diff, "Color"); _r2_fbx_str(p_diff, ""); _r2_fbx_str(p_diff, "A")
+    _r2_fbx_f64(p_diff, 0.2); _r2_fbx_f64(p_diff, 0.6); _r2_fbx_f64(p_diff, 0.9)
+    _r2_fbx_leaf(out, "P", 7, p_diff)
+    var p_rough = List[UInt8]()
+    _r2_fbx_str(p_rough, "RoughnessFactor"); _r2_fbx_str(p_rough, "Number"); _r2_fbx_str(p_rough, ""); _r2_fbx_str(p_rough, "A")
+    _r2_fbx_f64(p_rough, 0.35)
+    _r2_fbx_leaf(out, "P", 5, p_rough)
+    var p_metal = List[UInt8]()
+    _r2_fbx_str(p_metal, "Metalness"); _r2_fbx_str(p_metal, "Number"); _r2_fbx_str(p_metal, ""); _r2_fbx_str(p_metal, "A")
+    _r2_fbx_f64(p_metal, 0.85)
+    _r2_fbx_leaf(out, "P", 5, p_metal)
+    _r2_fbx_end(out, p70, True)
+    _r2_fbx_end(out, mst, True)
+
+    # Skin Deformer (UID 300)
+    var skp = List[UInt8]()
+    _r2_fbx_i64(skp, Int64(300)); _r2_fbx_str(skp, "BodySkin"); _r2_fbx_str(skp, "Skin")
+    _r2_fbx_leaf(out, "Deformer", 3, skp)
+
+    # Cluster 0 (UID 301) — Root bone affecting verts 0,1,2,3
+    var c0p = List[UInt8]()
+    _r2_fbx_i64(c0p, Int64(301)); _r2_fbx_str(c0p, "RootBone"); _r2_fbx_str(c0p, "Cluster")
+    var c0st = _r2_fbx_begin(out, "Deformer", 3, len(c0p))
+    for b in c0p: out.append(b)
+    var c0i = List[UInt8]()
+    var c0_idx: List[Int32] = [0, 1, 2, 3]
+    _r2_fbx_zlib_i32_arr(c0i, c0_idx)
+    _r2_fbx_leaf(out, "Indexes", 1, c0i)
+    var c0w = List[UInt8]()
+    var c0_wt: List[Float64] = [1.0, 1.0, 0.25, 0.25]
+    _r2_fbx_zlib_f64_arr(c0w, c0_wt)
+    _r2_fbx_leaf(out, "Weights", 1, c0w)
+    var c0t = List[UInt8]()
+    var id4: List[Float64] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    _r2_fbx_zlib_f64_arr(c0t, id4)
+    _r2_fbx_leaf(out, "TransformLink", 1, c0t)
+    _r2_fbx_end(out, c0st, True)
+
+    # Cluster 1 (UID 302) — Upper bone translated +1Y affecting verts 2,3
+    var c1p = List[UInt8]()
+    _r2_fbx_i64(c1p, Int64(302)); _r2_fbx_str(c1p, "UpperBone"); _r2_fbx_str(c1p, "Cluster")
+    var c1st = _r2_fbx_begin(out, "Deformer", 3, len(c1p))
+    for b in c1p: out.append(b)
+    var c1i = List[UInt8]()
+    var c1_idx: List[Int32] = [2, 3]
+    _r2_fbx_zlib_i32_arr(c1i, c1_idx)
+    _r2_fbx_leaf(out, "Indexes", 1, c1i)
+    var c1w = List[UInt8]()
+    var c1_wt: List[Float64] = [0.75, 0.75]
+    _r2_fbx_zlib_f64_arr(c1w, c1_wt)
+    _r2_fbx_leaf(out, "Weights", 1, c1w)
+    var c1t = List[UInt8]()
+    var t1_mat: List[Float64] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1.0, 0, 1]
+    _r2_fbx_zlib_f64_arr(c1t, t1_mat)
+    _r2_fbx_leaf(out, "TransformLink", 1, c1t)
+    _r2_fbx_end(out, c1st, True)
+
+    _r2_fbx_end(out, objs_st, True)
+
+    # Connections: 301 -> 300, 302 -> 300, 300 -> 100
+    var conn_st = _r2_fbx_begin(out, "Connections", 0, 0)
+    var conns: List[Tuple[Int64, Int64]] = [(Int64(301), Int64(300)), (Int64(302), Int64(300)), (Int64(300), Int64(100))]
+    for ci in range(len(conns)):
+        var cp = List[UInt8]()
+        _r2_fbx_str(cp, "OO"); _r2_fbx_i64(cp, conns[ci][0]); _r2_fbx_i64(cp, conns[ci][1])
+        _r2_fbx_leaf(out, "C", 3, cp)
+    _r2_fbx_end(out, conn_st, True)
+
+    for _ in range(13):
+        out.append(UInt8(0))
+    return out^
+
+
+def test_pillar6_r2_asset_wiring_depgraph_and_fbx_zlib() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#64 & #66) Live parse_native_glb decoding BOTH EXT_meshopt_compression AND KTX2 BC7 GPU passthrough!
+    var raw_pos_f32: List[Float32] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 1.0, 0.0]
+    var raw_pos_bytes = List[UInt8](capacity=36)
+    for i in range(len(raw_pos_f32)):
+        _r2_push_f32(raw_pos_bytes, raw_pos_f32[i])
+    var mopt_v = meshopt_encode_vertex_buffer(raw_pos_bytes, 3, 12)
+    var raw_idx: List[UInt32] = [0, 1, 2]
+    var mopt_i = meshopt_encode_index_buffer(raw_idx)
+
+    var bc7_mips = List[List[UInt8]]()
+    bc7_mips.append(List[UInt8](length=16, fill=UInt8(0xC3)))
+    var ktx2_bc7 = encode_ktx2_gpu(VK_FORMAT_BC7_UNORM, 4, 4, bc7_mips)
+
+    var bin = List[UInt8]()
+    var off_v = len(bin)
+    for b in mopt_v: bin.append(b)
+    while (len(bin) & 3) != 0: bin.append(UInt8(0))
+    var off_i = len(bin)
+    for b in mopt_i: bin.append(b)
+    while (len(bin) & 3) != 0: bin.append(UInt8(0))
+    var off_k = len(bin)
+    for b in ktx2_bc7: bin.append(b)
+
+    var glb_json = (
+        '{"asset":{"version":"2.0"},'
+        + '"extensionsUsed":["EXT_meshopt_compression","KHR_texture_basisu"],'
+        + '"extensionsRequired":["EXT_meshopt_compression"],'
+        + '"buffers":[{"byteLength":' + String(len(bin)) + '}],'
+        + '"bufferViews":['
+        + '{"buffer":0,"byteOffset":0,"byteLength":36,"extensions":{"EXT_meshopt_compression":{"buffer":0,"byteOffset":'
+        + String(off_v) + ',"byteLength":' + String(len(mopt_v)) + ',"byteStride":12,"count":3,"mode":"ATTRIBUTES"}}},'
+        + '{"buffer":0,"byteOffset":0,"byteLength":12,"extensions":{"EXT_meshopt_compression":{"buffer":0,"byteOffset":'
+        + String(off_i) + ',"byteLength":' + String(len(mopt_i)) + ',"byteStride":4,"count":3,"mode":"TRIANGLES"}}},'
+        + '{"buffer":0,"byteOffset":' + String(off_k) + ',"byteLength":' + String(len(ktx2_bc7)) + '}],'
+        + '"accessors":['
+        + '{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},'
+        + '{"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}],'
+        + '"images":[{"bufferView":2,"mimeType":"image/ktx2"}],'
+        + '"textures":[{"extensions":{"KHR_texture_basisu":{"source":0}}}],'
+        + '"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],'
+        + '"meshes":[{"name":"MoptTri","primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0}]}],'
+        + '"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}'
+    )
+    var glb_bytes = _r2_build_glb(glb_json, bin)
+    var glb_mdl = parse_native_glb(glb_bytes, "r2_mopt_ktx2.glb")
+    assert_equal(len(glb_mdl.meshes), 1)
+    assert_equal(glb_mdl.meshes[0].vertex_count(), 3)
+    assert_equal(len(glb_mdl.meshes[0].indices), 3)
+    assert_true(abs(glb_mdl.meshes[0].positions[3] - Float32(1.0)) < Float32(1e-4))
+    assert_true(abs(glb_mdl.meshes[0].positions[7] - Float32(1.0)) < Float32(1e-4))
+    assert_equal(len(glb_mdl.textures), 1)
+    assert_true(glb_mdl.textures[0].has_gpu_mips())
+    assert_true(glb_mdl.textures[0].gpu_passthrough)
+    assert_equal(glb_mdl.textures[0].gpu_vk_format, VK_FORMAT_BC7_UNORM)
+    assert_equal(len(glb_mdl.textures[0].pixels), 0)
+
+    # (#66) cook_png_texture_bundle zero-round-trip KTX2 BC7 cook path
+    var kmeta = AssetMeta()
+    var kbundle = cook_png_texture_bundle(ktx2_bc7, kmeta, "textures/test_bc7.ktx2")
+    assert_true(kbundle.valid and len(kbundle.chunks) >= 1)
+    var khdr = decode_texture_tail_slab(kbundle.chunks[0].raw_payload)
+    assert_true(khdr[0])
+    assert_true(khdr[1].tex_format == TEX_FMT_BC7_SRGB or khdr[1].tex_format == TEX_FMT_BC7_UNORM)
+    assert_equal(khdr[1].width, 4)
+    assert_equal(khdr[1].height, 4)
+
+    # 2. (#69) Consolidated uv_unwrap (tangents populated) + geometry_kit.process_model("retopo"/"bake")
+    var box_u = _make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    var u_core = uv_unwrap(box_u)
+    assert_equal(len(u_core.mesh.texcoords), u_core.mesh.vertex_count() * 2)
+    assert_equal(len(u_core.mesh.tangents), u_core.mesh.vertex_count() * 4)
+
+    var kit_mdl = NativeModel()
+    kit_mdl.meshes.append(u_core.mesh.copy())
+    var retopo_opts = KitOptions("retopo")
+    retopo_opts.ratio = Float32(0.75)
+    var retopo_json = process_model(kit_mdl, retopo_opts)
+    assert_true("retopo" in retopo_json)
+    assert_true(len(kit_mdl.meshes[0].indices) > 0)
+    var bake_opts = KitOptions("bake")
+    bake_opts.resolution = 32
+    var bake_json = process_model(kit_mdl, bake_opts)
+    assert_true("bake" in bake_json)
+
+    # 3. (#68) Persistent AssetDepGraph (`dep_graph.bin`) + .flcook DDC hit in AssetServer + AssetWatcher IN_DELETE/IN_Q_OVERFLOW
+    var tmp_dir = "/tmp/flint_v6_r2_assets_" + String(pid)
+    var ddc_dir = tmp_dir + "/ddc"
+    _ = make_dirs(tmp_dir)
+    _ = make_dirs(ddc_dir)
+    var tex_rel = "albedo.ktx2"
+    var mat_rel = "armor.flmat"
+    var gltf_rel = "prop.gltf"
+    var tex_abs = tmp_dir + "/" + tex_rel
+    var mat_abs = tmp_dir + "/" + mat_rel
+    var gltf_abs = tmp_dir + "/" + gltf_rel
+    assert_true(write_file_durable(tex_abs, ktx2_bc7, sync=False))
+    var mat_bytes = List[UInt8](('{"base_color_texture":"' + tex_rel + '"}').as_bytes())
+    assert_true(write_file_durable(mat_abs, mat_bytes, sync=False))
+    var gltf_bytes = List[UInt8](('{"images":[{"uri":"' + tex_rel + '"}]}').as_bytes())
+    assert_true(write_file_durable(gltf_abs, gltf_bytes, sync=False))
+
+    var dg = AssetDepGraph()
+    dg.scan_asset_dependencies(mat_abs, mat_rel)
+    dg.scan_asset_dependencies(gltf_abs, gltf_rel)
+    var dg_path = ddc_dir + "/dep_graph.bin"
+    assert_true(dg.save_bin(dg_path))
+    var dg2 = AssetDepGraph.load_bin(dg_path)
+    var deps = dg2.dependents_of(tex_rel)
+    assert_true(len(deps) >= 2)
+
+    # AssetServer .flcook DDC lookup: miss on first load -> cache hit on fresh AssetServer!
+    var srv1 = AssetServer()
+    _ = srv1.watch_loose_directory(tmp_dir)
+    srv1.set_cook_cache_dir(ddc_dir)
+    _ = srv1.load_texture(tex_rel, progressive=False)
+    assert_equal(srv1.ddc_misses, 1)
+    var srv2 = AssetServer()
+    _ = srv2.watch_loose_directory(tmp_dir)
+    srv2.set_cook_cache_dir(ddc_dir)
+    _ = srv2.load_texture(tex_rel, progressive=False)
+    assert_equal(srv2.ddc_hits, 1)
+
+    # AssetWatcher IN_DELETE + IN_Q_OVERFLOW handling
+    var watcher = AssetWatcher()
+    _ = watcher.watch_recursive(tmp_dir)
+    var del_file = tmp_dir + "/ephemeral_r2.flmat"
+    var del_bytes = List[UInt8]("x".as_bytes())
+    assert_true(write_file_durable(del_file, del_bytes, sync=False))
+    _ = remove_file(del_file)
+    _ = watcher.poll_ready()
+    var del_list = watcher.poll_deleted(1e12)
+    var saw_del = False
+    for i in range(len(del_list)):
+        if del_list[i] == "ephemeral_r2.flmat" or del_list[i] == del_file:
+            saw_del = True
+    assert_true(saw_del)
+    var ov_ev = List[UInt8](length=16, fill=UInt8(0))
+    # Linux struct inotify_event: wd=-1 (4B), mask=IN_Q_OVERFLOW=0x4000 (4B), cookie=0 (4B), len=0 (4B)
+    ov_ev[0] = 0xFF; ov_ev[1] = 0xFF; ov_ev[2] = 0xFF; ov_ev[3] = 0xFF
+    ov_ev[4] = 0x00; ov_ev[5] = 0x40; ov_ev[6] = 0x00; ov_ev[7] = 0x00
+    assert_equal(watcher.process_inotify_buffer(ov_ev, 16, 1.0), 1)
+    assert_true(watcher.overflow_count >= 1)
+    assert_true(watcher.consume_overflow_resync())
+    assert_false(watcher.consume_overflow_resync())
+    _ = remove_file(tex_abs); _ = remove_file(mat_abs); _ = remove_file(gltf_abs); _ = remove_file(dg_path)
+
+    # 4. (#71) Pure-Mojo RFC-1951 zlib inflate + FBX encoding=1 roundtrip + Properties70 + Cluster skinning
+    var z_src = List[UInt8]("Flint pure-Mojo RFC-1951 zlib roundtrip payload 0123456789".as_bytes())
+    var z_enc = fbx_deflate_zlib_stored(z_src)
+    var z_dec = fbx_inflate_zlib(z_enc, 0, len(z_enc), len(z_src))
+    assert_equal(len(z_dec), len(z_src))
+    for i in range(len(z_src)):
+        assert_equal(z_dec[i], z_src[i])
+
+    # Export/import Flint FBX with encoding=1 zlib-compressed arrays
+    var z_mdl = NativeModel()
+    z_mdl.meshes.append(_make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0))
+    var z_fbx = export_fbx_binary(z_mdl, compress_arrays=True)
+    var z_imp = import_fbx_binary(z_fbx)
+    assert_true(z_imp.valid and len(z_imp.model.meshes) == 1)
+    assert_equal(len(z_imp.model.meshes[0].indices), len(z_mdl.meshes[0].indices))
+
+    # Autodesk-style FBX: encoding=1 Geometry + Properties70 Material + Skin/Cluster Deformers + Connections
+    var skin_fbx = _r2_build_autodesk_skinned_fbx()
+    var s_skin = import_fbx_binary(skin_fbx)
+    assert_true(s_skin.valid)
+    assert_equal(len(s_skin.model.meshes), 1)
+    assert_equal(s_skin.model.meshes[0].vertex_count(), 4)
+    assert_equal(len(s_skin.model.meshes[0].indices), 6)
+    assert_equal(len(s_skin.materials), 1)
+    assert_true(abs(s_skin.materials[0].base_color.z - Float32(0.9)) < Float32(1e-3))
+    assert_true(abs(s_skin.materials[0].roughness - Float32(0.35)) < Float32(1e-3))
+    assert_true(abs(s_skin.materials[0].metallic - Float32(0.85)) < Float32(1e-3))
+    assert_equal(len(s_skin.model.skins), 1)
+    assert_equal(len(s_skin.model.skins[0].joints), 2)
+    assert_equal(len(s_skin.model.skins[0].inverse_bind), 32)
+    # Inverse of UpperBone translation (0,+1,0) must have ty == -1.0 at index 16 + 13
+    assert_true(abs(s_skin.model.skins[0].inverse_bind[29] - Float32(-1.0)) < Float32(1e-3))
+    assert_equal(len(s_skin.model.meshes[0].joints), 16)
+    assert_equal(len(s_skin.model.meshes[0].weights), 16)
+    # Vertex 2 has 0.25 from RootBone (0) and 0.75 from UpperBone (1) -> sum == 1.0
+    var v2_wsum = (
+        s_skin.model.meshes[0].weights[8]
+        + s_skin.model.meshes[0].weights[9]
+        + s_skin.model.meshes[0].weights[10]
+        + s_skin.model.meshes[0].weights[11]
+    )
+    assert_true(abs(v2_wsum - Float32(1.0)) < Float32(1e-4))
+    print("  [PASS] Pillar 6: Round 2 live GLB meshopt/KTX2, cooker KTX2, uv_unwrap/retopo_bake, DepGraph/DDC/watcher & FBX zlib/Cluster")
+
+
 def main() raises:
     print("=== Flint v6 Wave 2 — Initiative #6 Content/CAD/ML Suite ===")
     test_pillar1_ml_compact_and_resident()
@@ -846,4 +1287,5 @@ def main() raises:
     test_pillar3_uv_retopo_ktx2_meshopt_meshlets_qa()
     test_pillar4_usd_fbx_colmap_and_h264_mp4()
     test_pillar5_cad_dxf_mating_and_gpu_sdf()
-    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (5/5) ===")
+    test_pillar6_r2_asset_wiring_depgraph_and_fbx_zlib()
+    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (6/6) ===")

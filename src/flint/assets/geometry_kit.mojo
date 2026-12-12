@@ -20,6 +20,13 @@ from flint.assets.model import NativeModel
 from flint.assets.mesh_kit import hausdorff_distance, mesh_bounds, mesh_topology, surface_area
 from flint.assets.meshlet import simplify_mesh_qem
 from flint.assets.mesh_lod import build_meshlets, validate_meshlets
+from flint.assets.retopo_bake import (
+    BakeConfig,
+    RetopoConfig,
+    bake_curvature_orm_thickness_bvh,
+    bake_maps,
+    retopo_mesh,
+)
 from flint.assets.uv_unwrap import UnwrapConfig, unwrap_mesh, uv_report
 from flint.procedural.remesh import RemeshConfig, isotropic_remesh, pair_quads, triangle_quality
 
@@ -51,7 +58,15 @@ def _f(x: Float32) -> String:
 
 def process_model(mut model: NativeModel, opts: KitOptions) raises -> String:
     var op = opts.op
-    if op != "stats" and op != "lod" and op != "meshlets" and op != "unwrap" and op != "remesh":
+    if (
+        op != "stats"
+        and op != "lod"
+        and op != "meshlets"
+        and op != "unwrap"
+        and op != "remesh"
+        and op != "retopo"
+        and op != "bake"
+    ):
         raise Error("unknown geometry-kit op: " + op)
     var total_area: Float64 = 0
     var lo = Vec3(3.0e38, 3.0e38, 3.0e38)
@@ -88,6 +103,11 @@ def process_model(mut model: NativeModel, opts: KitOptions) raises -> String:
     var ang_out: Float64 = 0
     var v6_in: Float64 = 0
     var v6_out: Float64 = 0
+    var retopo_collapses = 0
+    var retopo_max_err: Float32 = 0
+    var baked_texels = 0
+    var baked_extra_texels = 0
+    var bake_res = max(16, min(512, opts.resolution))
     for m in range(len(model.meshes)):
         if model.meshes[m].triangle_count() == 0:
             continue
@@ -138,12 +158,33 @@ def process_model(mut model: NativeModel, opts: KitOptions) raises -> String:
             meshlet_refs += Float64(len(ms.vertices))
             if not validate_meshlets(src, ms):
                 all_valid = False
+        elif op == "retopo":
+            var target = max(8, Int(Float32(src.triangle_count()) * opts.ratio))
+            var bw = Float32(1000.0) if opts.lock_boundaries else Float32(8.0)
+            var rcfg = RetopoConfig(target_faces=target, boundary_weight=bw)
+            var ret = retopo_mesh(src, rcfg)
+            retopo_collapses += ret.collapses_performed
+            retopo_max_err = max(retopo_max_err, Float32(ret.max_collapse_error))
+            model.meshes[m] = ret.mesh.copy()
+        elif op == "bake":
+            var low = src.copy()
+            if len(low.texcoords) < low.vertex_count() * 2:
+                var ucfg = UnwrapConfig()
+                ucfg.resolution = bake_res
+                ucfg.padding = opts.padding
+                low = unwrap_mesh(src, ucfg).mesh.copy()
+            var bcfg = BakeConfig(size=bake_res)
+            var bmaps = bake_maps(src, low, bcfg)
+            baked_texels += bmaps.covered_texels
+            var bextras = bake_curvature_orm_thickness_bvh(low, bake_res, Float32(2.5))
+            baked_extra_texels += bextras.texels_baked
+            model.meshes[m] = low^
         var t_out = mesh_topology(model.meshes[m])
         tris_out += t_out.triangles
         verts_out += t_out.vertices
         if t_out.watertight():
             watertight_out += 1
-        if opts.measure and (op == "lod" or op == "remesh"):
+        if opts.measure and (op == "lod" or op == "remesh" or op == "retopo"):
             var h = hausdorff_distance(src, model.meshes[m], 4000)
             worst_h = max(worst_h, h.max_error())
             worst_mesh_rel = max(worst_mesh_rel, h.relative())
@@ -151,6 +192,10 @@ def process_model(mut model: NativeModel, opts: KitOptions) raises -> String:
         extra = ',"meshlets":' + String(meshlets) + ',"vertex_refs_per_triangle":' + String(Float32(meshlet_refs / Float64(max(1, tris_in)))) + ',"valid":' + ("true" if all_valid else "false")
     elif op == "unwrap":
         extra = ',"charts":' + String(charts) + ',"uv_overlap_pairs":' + String(overlaps) + ',"texel_overlaps":' + String(texel_overlaps) + ',"max_chart_l2_stretch":' + _f(worst_l2)
+    elif op == "retopo":
+        extra = ',"collapses_performed":' + String(retopo_collapses) + ',"max_quadric_error":' + _f(retopo_max_err)
+    elif op == "bake":
+        extra = ',"bake_resolution":' + String(bake_res) + ',"texels_baked":' + String(baked_texels) + ',"extra_texels_baked":' + String(baked_extra_texels)
     elif op == "remesh":
         var ti = Float64(max(1, tris_in))
         var to = Float64(max(1, tris_out))
@@ -158,7 +203,7 @@ def process_model(mut model: NativeModel, opts: KitOptions) raises -> String:
                  + ',"edge_cv_in":' + _f(Float32(cv_in / ti)) + ',"edge_cv_out":' + _f(Float32(cv_out / to))
                  + ',"mean_min_angle_in":' + _f(Float32(ang_in / ti)) + ',"mean_min_angle_out":' + _f(Float32(ang_out / to))
                  + ',"valence6_in":' + _f(Float32(v6_in / ti)) + ',"valence6_out":' + _f(Float32(v6_out / to)))
-    if opts.measure and (op == "lod" or op == "remesh"):
+    if opts.measure and (op == "lod" or op == "remesh" or op == "retopo"):
         extra += (',"hausdorff":' + _f(worst_h) + ',"hausdorff_relative":' + _f(worst_h / diag)
                   + ',"hausdorff_worst_part_relative":' + _f(worst_mesh_rel))
     return ('{"ok":true,"op":"' + op + '","meshes":' + String(meshes) + ',"triangles_in":' + String(tris_in)

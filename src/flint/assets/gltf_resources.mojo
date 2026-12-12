@@ -131,7 +131,18 @@ def embed_gltf(source: List[UInt8], path: String, mut files: List[String]) raise
     for i in range(doc.array_size(buffers)):
         var node = doc.at(buffers, i)
         var n = doc.integer(doc.object_get(node, "byteLength"), -1)
-        var bytes = _resource(doc.text(doc.object_get(node, "uri")), base, files)
+        var uri = doc.text(doc.object_get(node, "uri"))
+        if uri.byte_length() == 0:
+            # EXT_meshopt_compression / KHR_meshopt_compression allows URI-less fallback buffers.
+            var bext = doc.object_get(node, "extensions")
+            var mext = doc.object_get(bext, "EXT_meshopt_compression") if bext >= 0 else -1
+            if mext < 0 and bext >= 0:
+                mext = doc.object_get(bext, "KHR_meshopt_compression")
+            if mext >= 0 and doc.boolean(doc.object_get(mext, "fallback"), False):
+                offsets.append(-1)
+                lengths.append(max(0, n))
+                continue
+        var bytes = _resource(uri, base, files)
         if n <= 0 or len(bytes) != n:
             raise Error("glTF buffer byteLength mismatch at index " + String(i))
         pad4(binary)
@@ -146,20 +157,23 @@ def embed_gltf(source: List[UInt8], path: String, mut files: List[String]) raise
         var index = doc.integer(doc.object_get(node, "buffer"), -1)
         var off = doc.integer(doc.object_get(node, "byteOffset"), 0)
         var n = doc.integer(doc.object_get(node, "byteLength"), -1)
-        if (
-            index < 0
-            or index >= len(offsets)
-            or off < 0
-            or n <= 0
-            or n > lengths[index]
-            or off > lengths[index] - n
-        ):
-            raise Error("Invalid glTF buffer view at index " + String(i))
+        var is_fallback_buf = index >= 0 and index < len(offsets) and offsets[index] < 0
+        if not is_fallback_buf:
+            if (
+                index < 0
+                or index >= len(offsets)
+                or off < 0
+                or n <= 0
+                or n > lengths[index]
+                or off > lengths[index] - n
+            ):
+                raise Error("Invalid glTF buffer view at index " + String(i))
         if i:
             views += ","
+        var resolved_off = 0 if is_fallback_buf else (offsets[index] + off)
         views += (
             '{"buffer":0,"byteOffset":'
-            + String(offsets[index] + off)
+            + String(resolved_off)
             + _other_fields(doc, node, "buffer", "byteOffset")
             + "}"
         )

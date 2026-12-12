@@ -28,7 +28,7 @@ from flint.core.detmath import (
     quiet_nan,
     quiet_nan_f64,
 )
-from flint.core.serial import fnv64
+from flint.assets.cooker_v2 import sha256_bytes
 from flint.devtools.mcp_auth import ct_equal_hex, hmac_sha256_hex
 from flint.ecs.world import Entity, NULL_ENTITY, STORAGE_SPARSE, World
 
@@ -97,6 +97,7 @@ comptime TRAP_STACK_OVERFLOW: Int = 7
 comptime TRAP_UNREACHABLE: Int = 8
 comptime TRAP_INVALID_MODULE: Int = 9
 comptime TRAP_SIGNATURE_INVALID: Int = 10
+comptime TRAP_INT_OVERFLOW: Int = 11
 
 # Legacy host function IDs
 comptime HOST_FN_GET_TIME: Int = 0      # requires MOD_CAP_ECS_READ
@@ -202,10 +203,24 @@ struct ModManifest(Copyable, Movable):
         self.signature_hex = copy.signature_hex
 
 
+def _mod_hex_nibble(v: UInt8) -> UInt8:
+    return UInt8(48) + v if v < 10 else UInt8(87) + v
+
+
+def _sha256_hex_bytes(data: List[UInt8]) -> String:
+    var words = sha256_bytes(data)
+    var out = List[UInt8](capacity=64)
+    for i in range(8):
+        var w = words[i]
+        for s in range(7, -1, -1):
+            out.append(_mod_hex_nibble(UInt8((w >> UInt32(s * 4)) & 0xF)))
+    return String(unsafe_from_utf8=out)
+
+
 def _flmod_signing_payload(manifest: ModManifest, wasm_bytes: List[UInt8]) -> String:
-    var wasm_hash = fnv64(wasm_bytes)
+    var wasm_sha256 = _sha256_hex_bytes(wasm_bytes)
     return (
-        "flmod.v1|"
+        "flmod.v2|"
         + manifest.mod_id
         + "|"
         + manifest.version
@@ -214,11 +229,15 @@ def _flmod_signing_payload(manifest: ModManifest, wasm_bytes: List[UInt8]) -> St
         + "|"
         + String(manifest.fuel_limit)
         + "|"
+        + String(manifest.max_events)
+        + "|"
+        + String(manifest.max_spawns)
+        + "|"
         + String(manifest.max_memory_pages)
         + "|"
         + String(len(wasm_bytes))
         + "|"
-        + String(wasm_hash)
+        + wasm_sha256
     )
 
 
@@ -227,7 +246,10 @@ def sign_flmod_manifest(
     wasm_bytes: List[UInt8],
     secret_key: String,
 ) -> String:
-    """Computes a FIPS 198-1 HMAC-SHA256 hex signature binding `manifest` and `wasm_bytes`."""
+    """Computes a FIPS 198-1 HMAC-SHA256 hex signature binding `manifest` (all quota/capability
+    fields) and SHA-256(`wasm_bytes`). Returns empty string if `secret_key` is empty."""
+    if secret_key.byte_length() == 0:
+        return ""
     var key_raw = secret_key.as_bytes()
     var key_list = List[UInt8](capacity=len(key_raw))
     for i in range(len(key_raw)):
@@ -241,9 +263,11 @@ def verify_flmod_manifest(
     secret_key: String,
 ) -> Bool:
     """Constant-time verification of a signed `.flmod` manifest against `wasm_bytes`."""
-    if manifest.signature_hex.byte_length() == 0 or secret_key.byte_length() == 0:
+    if manifest.signature_hex.byte_length() != 64 or secret_key.byte_length() == 0:
         return False
     var expected = sign_flmod_manifest(manifest, wasm_bytes, secret_key)
+    if expected.byte_length() != 64:
+        return False
     return ct_equal_hex(manifest.signature_hex, expected)
 
 
@@ -1073,11 +1097,26 @@ struct ModSandboxVm(Copyable, Movable):
         self.last_results = copy.last_results.copy()
         self._entity_handles = copy._entity_handles.copy()
 
-    def load_wasm(mut self, wasm_bytes: List[UInt8], secret_key: String = "") raises:
-        """Validates optional `.flmod` HMAC-SHA256 signature, parses Wasm32 binary, and initializes linear memory."""
+    def load_wasm(
+        mut self,
+        wasm_bytes: List[UInt8],
+        secret_key: String = "",
+        allow_unsigned: Bool = False,
+    ) raises:
+        """Validates `.flmod` HMAC-SHA256 signature (rejecting empty keys unless `allow_unsigned=True`
+        is explicitly requested for local testing), parses Wasm32 binary, and initializes linear memory."""
         self.last_trap = TRAP_NONE
         self.last_trap_msg = ""
-        if secret_key.byte_length() > 0:
+        if not allow_unsigned:
+            if secret_key.byte_length() == 0:
+                self.last_trap = TRAP_SIGNATURE_INVALID
+                self.last_trap_msg = "empty .flmod verification key rejected"
+                raise Error(self.last_trap_msg)
+            if not verify_flmod_manifest(self.manifest, wasm_bytes, secret_key):
+                self.last_trap = TRAP_SIGNATURE_INVALID
+                self.last_trap_msg = "invalid .flmod HMAC-SHA256 manifest signature"
+                raise Error(self.last_trap_msg)
+        elif secret_key.byte_length() > 0:
             if not verify_flmod_manifest(self.manifest, wasm_bytes, secret_key):
                 self.last_trap = TRAP_SIGNATURE_INVALID
                 self.last_trap_msg = "invalid .flmod HMAC-SHA256 manifest signature"
@@ -1489,6 +1528,10 @@ struct ModSandboxVm(Copyable, Movable):
             elif op == 0x01:  # nop
                 continue
             elif op == 0x02 or op == 0x03:  # block / loop
+                if pc >= len(code):
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "truncated block/loop immediate"
+                    return self.last_trap
                 var btype = code[pc]
                 pc += 1
                 frames[top_fi].pc = pc
@@ -1496,10 +1539,15 @@ struct ModSandboxVm(Copyable, Movable):
                 var end_pc = Int(fb.jump_end[op_pc])
                 frames[top_fi].labels.append(_WasmLabel(op, pc, end_pc, len(stack), arity))
             elif op == 0x04:  # if
+                if pc >= len(code):
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "truncated if immediate"
+                    return self.last_trap
                 var btype = code[pc]
                 pc += 1
                 if len(stack) < 1:
                     self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
                     return self.last_trap
                 var cond = stack.pop().as_i32()
                 var arity = 0 if btype == WASM_BLOCK_VOID else 1
@@ -1788,13 +1836,16 @@ struct ModSandboxVm(Copyable, Movable):
                         self.last_trap = TRAP_INVALID_OP
                         return self.last_trap
             elif op == 0x3F:  # memory.size
+                if pc >= len(code):
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
                 frames[top_fi].pc = pc + 1
                 stack.append(WasmVal.i32(Int32(self.mem_pages)))
             elif op == 0x40:  # memory.grow
-                frames[top_fi].pc = pc + 1
-                if len(stack) < 1:
+                if pc >= len(code) or len(stack) < 1:
                     self.last_trap = TRAP_BOUNDS
                     return self.last_trap
+                frames[top_fi].pc = pc + 1
                 var delta = Int(stack.pop().as_u32())
                 var cap_pages = min(self.module.max_mem_pages, self.manifest.max_memory_pages)
                 if delta < 0 or self.mem_pages + delta > cap_pages:
@@ -1817,6 +1868,10 @@ struct ModSandboxVm(Copyable, Movable):
                 frames[top_fi].pc = pc
                 stack.append(WasmVal.i64(v))
             elif op == 0x43:  # f32.const
+                if pc + 4 > len(code):
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "truncated f32.const immediate"
+                    return self.last_trap
                 var bits = (
                     UInt32(code[pc])
                     | (UInt32(code[pc + 1]) << 8)
@@ -1826,17 +1881,29 @@ struct ModSandboxVm(Copyable, Movable):
                 frames[top_fi].pc = pc + 4
                 stack.append(WasmVal.f32(f32_from_bits(bits)))
             elif op == 0x44:  # f64.const
+                if pc + 8 > len(code):
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "truncated f64.const immediate"
+                    return self.last_trap
                 var bits: UInt64 = 0
                 for k in range(8):
                     bits |= UInt64(code[pc + k]) << UInt64(k * 8)
                 frames[top_fi].pc = pc + 8
                 stack.append(WasmVal.f64(f64_from_bits(bits)))
 
-            # ---- Comparisons ----
+            # ---- Comparisons (bounds-checked operand pops) ----
             elif op == 0x45:  # i32.eqz
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
                 var a = stack.pop().as_i32()
                 stack.append(WasmVal.i32(Int32(1) if a == 0 else Int32(0)))
             elif op >= 0x46 and op <= 0x4F:  # i32 relops
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
                 var b = stack.pop()
                 var a = stack.pop()
                 var res = False
@@ -1852,9 +1919,17 @@ struct ModSandboxVm(Copyable, Movable):
                 elif op == 0x4F: res = a.as_u32() >= b.as_u32()
                 stack.append(WasmVal.i32(Int32(1) if res else Int32(0)))
             elif op == 0x50:  # i64.eqz
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
                 var a = stack.pop().as_i64()
                 stack.append(WasmVal.i32(Int32(1) if a == 0 else Int32(0)))
             elif op >= 0x51 and op <= 0x5A:  # i64 relops
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
                 var b = stack.pop()
                 var a = stack.pop()
                 var res = False
@@ -1870,6 +1945,10 @@ struct ModSandboxVm(Copyable, Movable):
                 elif op == 0x5A: res = a.bits >= b.bits
                 stack.append(WasmVal.i32(Int32(1) if res else Int32(0)))
             elif op >= 0x5B and op <= 0x60:  # f32 relops
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
                 var b = stack.pop().as_f32()
                 var a = stack.pop().as_f32()
                 var res = False
@@ -1881,6 +1960,10 @@ struct ModSandboxVm(Copyable, Movable):
                 elif op == 0x60: res = a >= b
                 stack.append(WasmVal.i32(Int32(1) if res else Int32(0)))
             elif op >= 0x61 and op <= 0x66:  # f64 relops
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
                 var b = stack.pop().as_f64()
                 var a = stack.pop().as_f64()
                 var res = False
@@ -1892,8 +1975,12 @@ struct ModSandboxVm(Copyable, Movable):
                 elif op == 0x66: res = a >= b
                 stack.append(WasmVal.i32(Int32(1) if res else Int32(0)))
 
-            # ---- i32 numeric ops ----
+            # ---- i32 numeric ops (bounds-checked + truncating div_s/rem_s + INT32_MIN/-1 trap) ----
             elif op >= 0x6A and op <= 0x78:
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
                 var b = stack.pop()
                 var a = stack.pop()
                 var ai = a.as_i32()
@@ -1903,25 +1990,42 @@ struct ModSandboxVm(Copyable, Movable):
                 if op == 0x6A: stack.append(WasmVal.i32(Int32(au + bu)))
                 elif op == 0x6B: stack.append(WasmVal.i32(Int32(au - bu)))
                 elif op == 0x6C: stack.append(WasmVal.i32(Int32(au * bu)))
-                elif op == 0x6D:  # div_s
+                elif op == 0x6D:  # div_s (truncating toward zero; traps on /0 and INT32_MIN / -1)
                     if bi == 0:
                         self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i32.div_s divide by zero"
                         return self.last_trap
-                    stack.append(WasmVal.i32(Int32(Int64(ai) // Int64(bi))))
+                    if ai == Int32(-2147483648) and bi == Int32(-1):
+                        self.last_trap = TRAP_INT_OVERFLOW
+                        self.last_trap_msg = "wasm i32.div_s integer overflow (INT32_MIN / -1)"
+                        return self.last_trap
+                    var neg = (ai < 0) != (bi < 0)
+                    var ua = UInt64(-Int64(ai)) if ai < 0 else UInt64(Int64(ai))
+                    var ub = UInt64(-Int64(bi)) if bi < 0 else UInt64(Int64(bi))
+                    var q = Int64(ua // ub)
+                    stack.append(WasmVal.i32(Int32(-q if neg else q)))
                 elif op == 0x6E:  # div_u
                     if bu == 0:
                         self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i32.div_u divide by zero"
                         return self.last_trap
                     stack.append(WasmVal.i32(Int32(au // bu)))
-                elif op == 0x6F:  # rem_s
+                elif op == 0x6F:  # rem_s (truncating toward zero; INT32_MIN % -1 == 0 per Wasm spec)
                     if bi == 0:
                         self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i32.rem_s divide by zero"
                         return self.last_trap
-                    var q = Int64(ai) // Int64(bi)
-                    stack.append(WasmVal.i32(Int32(Int64(ai) - q * Int64(bi))))
+                    if ai == Int32(-2147483648) and bi == Int32(-1):
+                        stack.append(WasmVal.i32(Int32(0)))
+                    else:
+                        var ua = UInt64(-Int64(ai)) if ai < 0 else UInt64(Int64(ai))
+                        var ub = UInt64(-Int64(bi)) if bi < 0 else UInt64(Int64(bi))
+                        var r = Int64(ua % ub)
+                        stack.append(WasmVal.i32(Int32(-r if ai < 0 else r)))
                 elif op == 0x70:  # rem_u
                     if bu == 0:
                         self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i32.rem_u divide by zero"
                         return self.last_trap
                     stack.append(WasmVal.i32(Int32(au % bu)))
                 elif op == 0x71: stack.append(WasmVal.i32(Int32(au & bu)))
@@ -1937,8 +2041,12 @@ struct ModSandboxVm(Copyable, Movable):
                     var s = bu & 31
                     stack.append(WasmVal.i32(Int32((au >> s) | (au << ((32 - s) & 31)))))
 
-            # ---- i64 numeric ops ----
+            # ---- i64 numeric ops (bounds-checked + truncating div_s/rem_s + INT64_MIN/-1 trap) ----
             elif op >= 0x7C and op <= 0x88:
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
                 var b = stack.pop()
                 var a = stack.pop()
                 var ai = a.as_i64()
@@ -1948,25 +2056,42 @@ struct ModSandboxVm(Copyable, Movable):
                 if op == 0x7C: stack.append(WasmVal.i64(Int64(au + bu)))
                 elif op == 0x7D: stack.append(WasmVal.i64(Int64(au - bu)))
                 elif op == 0x7E: stack.append(WasmVal.i64(Int64(au * bu)))
-                elif op == 0x7F:
+                elif op == 0x7F:  # i64.div_s
                     if bi == 0:
                         self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i64.div_s divide by zero"
                         return self.last_trap
-                    stack.append(WasmVal.i64(ai // bi))
+                    if au == UInt64(0x8000000000000000) and bi == Int64(-1):
+                        self.last_trap = TRAP_INT_OVERFLOW
+                        self.last_trap_msg = "wasm i64.div_s integer overflow (INT64_MIN / -1)"
+                        return self.last_trap
+                    var neg = (ai < 0) != (bi < 0)
+                    var ua = (UInt64(0) - au) if ai < 0 else au
+                    var ub = (UInt64(0) - bu) if bi < 0 else bu
+                    var q = ua // ub
+                    stack.append(WasmVal.i64(Int64(UInt64(0) - q) if neg else Int64(q)))
                 elif op == 0x80:
                     if bu == 0:
                         self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i64.div_u divide by zero"
                         return self.last_trap
                     stack.append(WasmVal.i64(Int64(au // bu)))
-                elif op == 0x81:
+                elif op == 0x81:  # i64.rem_s
                     if bi == 0:
                         self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i64.rem_s divide by zero"
                         return self.last_trap
-                    var q = ai // bi
-                    stack.append(WasmVal.i64(ai - q * bi))
+                    if au == UInt64(0x8000000000000000) and bi == Int64(-1):
+                        stack.append(WasmVal.i64(Int64(0)))
+                    else:
+                        var ua = (UInt64(0) - au) if ai < 0 else au
+                        var ub = (UInt64(0) - bu) if bi < 0 else bu
+                        var r = ua % ub
+                        stack.append(WasmVal.i64(Int64(UInt64(0) - r) if ai < 0 else Int64(r)))
                 elif op == 0x82:
                     if bu == 0:
                         self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i64.rem_u divide by zero"
                         return self.last_trap
                     stack.append(WasmVal.i64(Int64(au % bu)))
                 elif op == 0x83: stack.append(WasmVal.i64(Int64(au & bu)))
@@ -1978,6 +2103,10 @@ struct ModSandboxVm(Copyable, Movable):
 
             # ---- f32 numeric ops ----
             elif op >= 0x8B and op <= 0x91:
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
                 var a = stack.pop().as_f32()
                 if op == 0x8B: stack.append(WasmVal.f32(abs(a)))
                 elif op == 0x8C: stack.append(WasmVal.f32(-a))
@@ -1987,6 +2116,10 @@ struct ModSandboxVm(Copyable, Movable):
                 elif op == 0x90: stack.append(WasmVal.f32(floor(a + Float32(0.5))))
                 elif op == 0x91: stack.append(WasmVal.f32(quiet_nan() if a < Float32(0.0) else sqrt(a)))
             elif op >= 0x92 and op <= 0x98:
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
                 var b = stack.pop().as_f32()
                 var a = stack.pop().as_f32()
                 if op == 0x92: stack.append(WasmVal.f32(a + b))
@@ -2002,6 +2135,10 @@ struct ModSandboxVm(Copyable, Movable):
 
             # ---- f64 numeric ops ----
             elif op >= 0x99 and op <= 0x9F:
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
                 var a = stack.pop().as_f64()
                 if op == 0x99: stack.append(WasmVal.f64(abs(a)))
                 elif op == 0x9A: stack.append(WasmVal.f64(-a))
@@ -2011,6 +2148,10 @@ struct ModSandboxVm(Copyable, Movable):
                 elif op == 0x9E: stack.append(WasmVal.f64(floor(a + 0.5)))
                 elif op == 0x9F: stack.append(WasmVal.f64(quiet_nan_f64() if a < 0.0 else sqrt(a)))
             elif op >= 0xA0 and op <= 0xA6:
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
                 var b = stack.pop().as_f64()
                 var a = stack.pop().as_f64()
                 if op == 0xA0: stack.append(WasmVal.f64(a + b))
@@ -2024,41 +2165,50 @@ struct ModSandboxVm(Copyable, Movable):
                     var sb = f64_bits(b) & 0x8000000000000000
                     stack.append(WasmVal.f64(f64_from_bits(ab | sb)))
 
-            # ---- Conversions ----
-            elif op == 0xA7:  # i32.wrap_i64
-                stack.append(WasmVal.i32(Int32(UInt32(stack.pop().bits & 0xFFFFFFFF))))
-            elif op == 0xA8:  # i32.trunc_f32_s
-                stack.append(WasmVal.i32(Int32(trunc(stack.pop().as_f32()))))
-            elif op == 0xA9:  # i32.trunc_f32_u
-                stack.append(WasmVal.i32(Int32(UInt32(trunc(stack.pop().as_f32())))))
-            elif op == 0xAA:  # i32.trunc_f64_s
-                stack.append(WasmVal.i32(Int32(trunc(stack.pop().as_f64()))))
-            elif op == 0xAB:  # i32.trunc_f64_u
-                stack.append(WasmVal.i32(Int32(UInt32(trunc(stack.pop().as_f64())))))
-            elif op == 0xAC:  # i64.extend_i32_s
-                stack.append(WasmVal.i64(Int64(stack.pop().as_i32())))
-            elif op == 0xAD:  # i64.extend_i32_u
-                stack.append(WasmVal.i64(Int64(UInt64(stack.pop().as_u32()))))
-            elif op == 0xB2:  # f32.convert_i32_s
-                stack.append(WasmVal.f32(Float32(stack.pop().as_i32())))
-            elif op == 0xB3:  # f32.convert_i32_u
-                stack.append(WasmVal.f32(Float32(stack.pop().as_u32())))
-            elif op == 0xB6:  # f32.demote_f64
-                stack.append(WasmVal.f32(Float32(stack.pop().as_f64())))
-            elif op == 0xB7:  # f64.convert_i32_s
-                stack.append(WasmVal.f64(Float64(stack.pop().as_i32())))
-            elif op == 0xB8:  # f64.convert_i32_u
-                stack.append(WasmVal.f64(Float64(stack.pop().as_u32())))
-            elif op == 0xBB:  # f64.promote_f32
-                stack.append(WasmVal.f64(Float64(stack.pop().as_f32())))
-            elif op == 0xBC:  # i32.reinterpret_f32
-                stack.append(WasmVal.i32(stack.pop().as_i32()))
-            elif op == 0xBE:  # f32.reinterpret_i32
-                stack.append(WasmVal.f32(stack.pop().as_f32()))
-            elif op == 0xBD:  # i64.reinterpret_f64
-                stack.append(WasmVal.i64(stack.pop().as_i64()))
-            elif op == 0xBF:  # f64.reinterpret_i64
-                stack.append(WasmVal.f64(stack.pop().as_f64()))
+            # ---- Conversions (bounds-checked operand pop) ----
+            elif op >= 0xA7 and op <= 0xBF:
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                if op == 0xA7:  # i32.wrap_i64
+                    stack.append(WasmVal.i32(Int32(UInt32(stack.pop().bits & 0xFFFFFFFF))))
+                elif op == 0xA8:  # i32.trunc_f32_s
+                    stack.append(WasmVal.i32(Int32(trunc(stack.pop().as_f32()))))
+                elif op == 0xA9:  # i32.trunc_f32_u
+                    stack.append(WasmVal.i32(Int32(UInt32(trunc(stack.pop().as_f32())))))
+                elif op == 0xAA:  # i32.trunc_f64_s
+                    stack.append(WasmVal.i32(Int32(trunc(stack.pop().as_f64()))))
+                elif op == 0xAB:  # i32.trunc_f64_u
+                    stack.append(WasmVal.i32(Int32(UInt32(trunc(stack.pop().as_f64())))))
+                elif op == 0xAC:  # i64.extend_i32_s
+                    stack.append(WasmVal.i64(Int64(stack.pop().as_i32())))
+                elif op == 0xAD:  # i64.extend_i32_u
+                    stack.append(WasmVal.i64(Int64(UInt64(stack.pop().as_u32()))))
+                elif op == 0xB2:  # f32.convert_i32_s
+                    stack.append(WasmVal.f32(Float32(stack.pop().as_i32())))
+                elif op == 0xB3:  # f32.convert_i32_u
+                    stack.append(WasmVal.f32(Float32(stack.pop().as_u32())))
+                elif op == 0xB6:  # f32.demote_f64
+                    stack.append(WasmVal.f32(Float32(stack.pop().as_f64())))
+                elif op == 0xB7:  # f64.convert_i32_s
+                    stack.append(WasmVal.f64(Float64(stack.pop().as_i32())))
+                elif op == 0xB8:  # f64.convert_i32_u
+                    stack.append(WasmVal.f64(Float64(stack.pop().as_u32())))
+                elif op == 0xBB:  # f64.promote_f32
+                    stack.append(WasmVal.f64(Float64(stack.pop().as_f32())))
+                elif op == 0xBC:  # i32.reinterpret_f32
+                    stack.append(WasmVal.i32(stack.pop().as_i32()))
+                elif op == 0xBE:  # f32.reinterpret_i32
+                    stack.append(WasmVal.f32(stack.pop().as_f32()))
+                elif op == 0xBD:  # i64.reinterpret_f64
+                    stack.append(WasmVal.i64(stack.pop().as_i64()))
+                elif op == 0xBF:  # f64.reinterpret_i64
+                    stack.append(WasmVal.f64(stack.pop().as_f64()))
+                else:
+                    self.last_trap = TRAP_INVALID_OP
+                    self.last_trap_msg = "unsupported wasm opcode 0x" + String(Int(op))
+                    return self.last_trap
             else:
                 self.last_trap = TRAP_INVALID_OP
                 self.last_trap_msg = "unsupported wasm opcode 0x" + String(Int(op))

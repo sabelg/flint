@@ -19,10 +19,14 @@ from flint.core.jobs import JobPool, NO_JOB
 from flint.ecs.world import comp_hash64
 from flint.assets.asset_ref import AssetRef, normalize_asset_rel_path
 from flint.assets.cooker_v2 import (
+    AssetDepGraph,
+    DEFAULT_COOK_CACHE_DIR,
+    DEFAULT_DEP_GRAPH_FILE,
     cook_hdr_texture_bundle,
     cook_png_texture_bundle,
     cook_single_source_bytes,
     cook_ttf_font_bundle,
+    lookup_or_cook_ddc,
 )
 from flint.assets.flpk_v3 import (
     ASSET_KIND_AUDIO,
@@ -844,12 +848,17 @@ struct AssetServer(Resource, Movable):
     var pending_texture_loads: List[_AsyncJobSlot]
     var async_pool_addr: Int
     var texture_roles: Dict[String, Int]
+    var cook_cache_dir: String
+    var dep_graph: AssetDepGraph
+    var ddc_hits: Int
+    var ddc_misses: Int
 
     def __init__(
         out self,
         stream_budget_bytes_per_tick: Int = 256 * 1024,
         lru_max_bytes: Int = 512 * 1024 * 1024,
         enable_watcher: Bool = True,
+        cook_cache_dir: String = DEFAULT_COOK_CACHE_DIR,
     ):
         self.mounts = List[FlpkV3MappedArchive]()
         self.loose_root = String()
@@ -874,6 +883,14 @@ struct AssetServer(Resource, Movable):
         self.pending_texture_loads = List[_AsyncJobSlot]()
         self.async_pool_addr = 0
         self.texture_roles = Dict[String, Int]()
+        self.cook_cache_dir = cook_cache_dir
+        self.dep_graph = (
+            AssetDepGraph.load_bin(cook_cache_dir + "/" + DEFAULT_DEP_GRAPH_FILE)
+            if cook_cache_dir.byte_length() > 0
+            else AssetDepGraph()
+        )
+        self.ddc_hits = 0
+        self.ddc_misses = 0
 
     def __init__(out self, *, deinit move: Self):
         self.mounts = move.mounts^
@@ -897,8 +914,18 @@ struct AssetServer(Resource, Movable):
         self.pending_texture_loads = move.pending_texture_loads^
         self.async_pool_addr = move.async_pool_addr
         self.texture_roles = move.texture_roles^
+        self.cook_cache_dir = move.cook_cache_dir^
+        self.dep_graph = move.dep_graph^
+        self.ddc_hits = move.ddc_hits
+        self.ddc_misses = move.ddc_misses
         if self.textures.evict_cb:
             self.textures.evict_ctx = Int(Pointer(to=self))
+
+    def set_cook_cache_dir(mut self, cache_dir: String):
+        """Sets the shared `.flcook` DDC directory and loads any persisted `dep_graph.bin`."""
+        self.cook_cache_dir = cache_dir
+        if cache_dir.byte_length() > 0:
+            self.dep_graph = AssetDepGraph.load_bin(cache_dir + "/" + DEFAULT_DEP_GRAPH_FILE)
 
     def __deinit__(deinit self):
         self.close()
@@ -1216,7 +1243,13 @@ struct AssetServer(Resource, Movable):
             var raw = read_bytes(full)
             if len(raw) > 0:
                 var meta = load_or_init_flmeta(full, clean_rel, ASSET_KIND_MESH)
-                var b = cook_single_source_bytes(raw, meta, clean_rel, full)
+                self.dep_graph.scan_asset_dependencies(full, clean_rel)
+                var ddc = lookup_or_cook_ddc(raw, meta, clean_rel, full, self.cook_cache_dir)
+                if ddc[1]:
+                    self.ddc_hits += 1
+                else:
+                    self.ddc_misses += 1
+                ref b = ddc[0]
                 if b.valid and len(b.chunks) > 0:
                     var asset = CookedMeshAsset()
                     var dec = decode_cooked_mesh_slab_into(b.chunks[0].raw_payload, asset.geom)
@@ -1626,7 +1659,15 @@ struct AssetServer(Resource, Movable):
                 var meta = load_or_init_flmeta(full, clean_rel, ASSET_KIND_TEXTURE)
                 if not has_flmeta and (role == 1 or role == 2):
                     meta.srgb = False
-                var cooked = cook_png_texture_bundle(raw, meta, clean_rel, force_normal=(not has_flmeta and role == 1))
+                self.dep_graph.scan_asset_dependencies(full, clean_rel)
+                var ddc = lookup_or_cook_ddc(
+                    raw, meta, clean_rel, full, self.cook_cache_dir, force_normal=(not has_flmeta and role == 1)
+                )
+                if ddc[1]:
+                    self.ddc_hits += 1
+                else:
+                    self.ddc_misses += 1
+                ref cooked = ddc[0]
                 if cooked.valid and len(cooked.chunks) > 0:
                     var dec = decode_texture_tail_slab(cooked.chunks[0].raw_payload)
                     if dec[0]:
@@ -1748,7 +1789,13 @@ struct AssetServer(Resource, Movable):
             var raw = read_bytes(full)
             if len(raw) > 0:
                 var meta = load_or_init_flmeta(full, clean_rel, ASSET_KIND_HDR)
-                var cooked = cook_hdr_texture_bundle(raw, meta, clean_rel)
+                self.dep_graph.scan_asset_dependencies(full, clean_rel)
+                var ddc = lookup_or_cook_ddc(raw, meta, clean_rel, full, self.cook_cache_dir)
+                if ddc[1]:
+                    self.ddc_hits += 1
+                else:
+                    self.ddc_misses += 1
+                ref cooked = ddc[0]
                 if cooked.valid and len(cooked.chunks) > 0:
                     var dec = decode_texture_tail_slab(cooked.chunks[0].raw_payload)
                     if dec[0]:
@@ -1802,7 +1849,13 @@ struct AssetServer(Resource, Movable):
                 if fa.font.load_bytes(raw):
                     fa.dsf_data = raw.copy()
                     return self.fonts.insert(fa^, meta.uuid, clean_rel, self.current_tick)
-                var cooked = cook_ttf_font_bundle(raw, meta, clean_rel)
+                self.dep_graph.scan_asset_dependencies(full, clean_rel)
+                var ddc = lookup_or_cook_ddc(raw, meta, clean_rel, full, self.cook_cache_dir)
+                if ddc[1]:
+                    self.ddc_hits += 1
+                else:
+                    self.ddc_misses += 1
+                ref cooked = ddc[0]
                 if cooked.valid and len(cooked.chunks) > 0:
                     fa.dsf_data = cooked.chunks[0].raw_payload.copy()
                     if fa.font.load_bytes(fa.dsf_data) and fa.font.attach_source_bytes(raw.copy()):
@@ -2199,6 +2252,8 @@ struct AssetServer(Resource, Movable):
                 if asset_rel.byte_length() > 0:
                     var key = TypedAssetStorage[CookedMeshAsset]._uuid_key(parsed[1].uuid)
                     self.loose_uuid_to_rel[key] = asset_rel
+                    # Immediately invalidate & reload the parent asset whose .flmeta changed.
+                    _ = self._hot_reload_path(asset_rel)
                     return True
             return False
 
@@ -2443,11 +2498,30 @@ struct AssetServer(Resource, Movable):
                             self.streamer.resident_min_mip[u.target_id] = u.sub_level
                         work_done += 1
 
-        # 2. Poll recursive `inotify` AssetWatcher for live hot-reload
+        # 2. Poll recursive `inotify` AssetWatcher for live hot-reload + transitive dep invalidation + deletions
         var changed = self.watcher.poll_ready(now)
+        var reloaded_set = Dict[String, Bool]()
         for rel_p in changed:
-            if self._hot_reload_path(rel_p):
-                work_done += 1
+            if not reloaded_set.get(rel_p, False):
+                reloaded_set[rel_p] = True
+                if self._hot_reload_path(rel_p):
+                    work_done += 1
+            var dependents = self.dep_graph.dependents_of(rel_p)
+            for di in range(len(dependents)):
+                var dep_rel = dependents[di]
+                if not reloaded_set.get(dep_rel, False):
+                    reloaded_set[dep_rel] = True
+                    if self._hot_reload_path(dep_rel):
+                        work_done += 1
+        var deleted = self.watcher.poll_deleted(now)
+        for del_p in deleted:
+            var del_keys = List[String]()
+            for item in self.loose_uuid_to_rel.items():
+                if item.value == del_p:
+                    del_keys.append(item.key)
+            for dk in del_keys:
+                _ = self.loose_uuid_to_rel.pop(dk, String())
+        _ = self.watcher.consume_overflow_resync()
 
         # 3. Enforce global cross-pool LRU memory ceiling across all 6 pools
         _ = self.enforce_lru_budget()

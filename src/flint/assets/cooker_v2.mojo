@@ -9,6 +9,7 @@ import settings + cooker version) and packs them into zero-parse `.flpk` v3 arch
   - Streamable `BC7` / `BC5` / `BC6H` mip sub-chunks (`sub_id = 0` tail + `sub_id = 1..15` high-res mips)
   - SDF TrueType `.dsf` font atlases & seekable RIFF/WAVE PCM slabs with per-page CRCs.
 """
+from std.collections import Dict, List
 from std.ffi import external_call
 from flint.assets.image import srgb_u8_to_linear as _srgb_u8_to_linear, linear_to_srgb_u8 as _linear_to_srgb_u8
 from std.memory import bitcast
@@ -16,7 +17,17 @@ from flint.core.ecs import run_parallel_ctx
 from flint.core.jobs import JobPool
 from flint.core.lz4 import hash_list
 from flint.core.math import Vec3
-from flint.core.serial import BlobReader, BlobWriter
+from flint.core.serial import BlobReader, BlobWriter, fourcc
+from flint.assets.json import JsonDocument, parse_json
+from flint.assets.ktx2 import (
+    KTX2_TARGET_BC7,
+    VK_FORMAT_BC5_UNORM,
+    VK_FORMAT_BC6H_UFLOAT_BLOCK,
+    VK_FORMAT_BC7_SRGB,
+    VK_FORMAT_BC7_UNORM,
+    decode_ktx2_gpu,
+    is_ktx2_magic,
+)
 from flint.assets.bc_compress import (
     downsample_argb_2x,
     downsample_normals_2x,
@@ -87,10 +98,13 @@ from flint.platform.os import (
 from flint.text.sdf_bake import bake_font, default_charset, dsf_bytes
 from flint.text.ttf import TrueTypeFont
 
-comptime COOKER_V2_VERSION: UInt32 = 5008
+comptime COOKER_V2_VERSION: UInt32 = 5009
 comptime DEFAULT_COOK_CACHE_DIR = "build/cook_cache"
+comptime DEFAULT_DEP_GRAPH_FILE = "dep_graph.bin"
 comptime _COOK_BUNDLE_TAG: UInt32 = 0x324B4346  # "FCK2"
 comptime _COOK_INDEX_TAG: UInt32 = 0x32584943   # "CIX2"
+comptime _DEP_GRAPH_TAG: UInt32 = 0x50454446    # "FDEP"
+comptime _DEP_GRAPH_VERSION: Int = 1
 
 
 # ============================================================================
@@ -437,11 +451,50 @@ def cook_png_texture_bundle(
     rel_path: String,
     force_normal: Bool = False,
 ) -> CookedAssetBundle:
-    """Cooks a `.png` / `.jpg` / `.jpeg` into streamable `BC7` (or `BC5` normal) mip sub-chunks (`sub_id = 0` tail + `1..15` high-res mips)."""
+    """Cooks a `.png` / `.jpg` / `.jpeg` / `.ktx2` into streamable `BC7` / `BC5` / `BC6H` mip
+    sub-chunks (`sub_id = 0` tail + `1..15` high-res mips). Native GPU KTX2 containers bypass
+    RGBA8 CPU round-tripping via `decode_ktx2_gpu`."""
     var bundle = CookedAssetBundle()
     bundle.uuid = meta.uuid
     bundle.rel_path = rel_path
     bundle.asset_kind = ASSET_KIND_TEXTURE
+    var comp_mode = CHUNK_COMP_LZ4 if meta.compress_lz4 else CHUNK_COMP_NONE
+
+    # Fast zero-round-trip KTX2 GPU mip-chain cook path (`decode_ktx2_gpu`).
+    if is_ktx2_magic(png_bytes):
+        var gpu = decode_ktx2_gpu(png_bytes, KTX2_TARGET_BC7)
+        if gpu.valid and len(gpu.mips) > 0:
+            var cooked_fmt = UInt8(0)
+            var direct_gpu = False
+            if gpu.vk_format == VK_FORMAT_BC7_SRGB:
+                cooked_fmt = TEX_FMT_BC7_SRGB
+                direct_gpu = True
+            elif gpu.vk_format == VK_FORMAT_BC7_UNORM:
+                cooked_fmt = TEX_FMT_BC7_SRGB if meta.srgb else TEX_FMT_BC7_UNORM
+                direct_gpu = True
+            elif gpu.vk_format == VK_FORMAT_BC5_UNORM:
+                cooked_fmt = TEX_FMT_BC5_UNORM
+                direct_gpu = True
+            elif gpu.vk_format == VK_FORMAT_BC6H_UFLOAT_BLOCK:
+                cooked_fmt = TEX_FMT_BC6H_UFLOAT
+                direct_gpu = True
+            if direct_gpu:
+                var mips_k = List[List[UInt8]](capacity=min(15, len(gpu.mips)))
+                var n_m = min(15, len(gpu.mips))
+                for mi in range(n_m):
+                    mips_k.append(gpu.mips[mi].data.copy())
+                var tf = min(max(0, len(mips_k) - 1), meta.tail_first_mip)
+                var tail_slab = encode_texture_tail_slab(gpu.width, gpu.height, cooked_fmt, tf, mips_k)
+                bundle.chunks.append(
+                    FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_PRIMARY_OR_TAIL, ASSET_KIND_TEXTURE, tail_slab^, comp_mode)
+                )
+                for m in range(tf):
+                    var mcopy = mips_k[m].copy()
+                    bundle.chunks.append(
+                        FlpkBuildChunk(meta.uuid, rel_path, mip_to_sub_id(m), ASSET_KIND_TEXTURE, mcopy^, comp_mode)
+                    )
+                bundle.valid = True
+                return bundle^
 
     var img = decode_image_auto(png_bytes, max(256, meta.max_tex_dim))
     if not img.valid or img.width <= 0 or img.height <= 0:
@@ -460,7 +513,6 @@ def cook_png_texture_bundle(
     var mips = List[List[UInt8]]()
     var cw = img.width
     var ch = img.height
-    var comp_mode = CHUNK_COMP_LZ4 if meta.compress_lz4 else CHUNK_COMP_NONE
 
     if is_normal:
         var cur_n = List[Vec3](capacity=cw * ch)
@@ -659,6 +711,7 @@ def cook_single_source_bytes(
         or rel_path.endswith(".png")
         or rel_path.endswith(".jpg")
         or rel_path.endswith(".jpeg")
+        or rel_path.endswith(".ktx2")
     ):
         return cook_png_texture_bundle(source_bytes, meta, rel_path)
     if meta.asset_kind == ASSET_KIND_HDR or rel_path.endswith(".hdr") or rel_path.endswith(".exr"):
@@ -881,7 +934,7 @@ def _classify_asset_ext(name: String) -> Tuple[Bool, UInt8]:
         return (False, ASSET_KIND_RAW)
     if name.endswith(".glb") or name.endswith(".gltf") or name.endswith(".flmodel"):
         return (True, ASSET_KIND_MESH)
-    if name.endswith(".png") or name.endswith(".jpg") or name.endswith(".jpeg"):
+    if name.endswith(".png") or name.endswith(".jpg") or name.endswith(".jpeg") or name.endswith(".ktx2"):
         return (True, ASSET_KIND_TEXTURE)
     if name.endswith(".hdr") or name.endswith(".exr"):
         return (True, ASSET_KIND_HDR)
@@ -903,7 +956,6 @@ def _classify_asset_ext(name: String) -> Tuple[Bool, UInt8]:
         or name.endswith(".fldlg")
         or name.endswith(".flquest")
         or name.endswith(".flitems")
-        or name.endswith(".ktx2")
         or name.endswith(".json")
         or name.endswith(".qoa")
     ):
@@ -1323,5 +1375,288 @@ def cook_workspace(
         iw.end()
         _ = write_file_durable(index_path, iw.data, sync=False)
 
+    # Persist transitive asset dependency graph (`dep_graph.bin`) for incremental cooker & live hot-reload.
+    if rep.ok and source_dir.byte_length() > 0:
+        var dep_path = cache_dir + "/" + DEFAULT_DEP_GRAPH_FILE
+        var dep_graph = AssetDepGraph.load_bin(dep_path)
+        for i in range(len(full_paths)):
+            dep_graph.scan_asset_dependencies(full_paths[i], rel_paths[i])
+        _ = dep_graph.save_bin(dep_path)
+
     rep.elapsed_ms = (get_time() - t0) * 1000.0
     return rep^
+
+
+# ============================================================================
+# 4. Persistent Asset Dependency Graph (`dep_graph.bin`) & Shared `.flcook` DDC
+# ============================================================================
+
+
+def _dep_join_rel(base_rel: String, target_ref: String) -> String:
+    """Resolves a relative reference inside `base_rel`'s directory into a clean normalized path."""
+    if target_ref.byte_length() == 0 or target_ref.startswith("data:") or target_ref.startswith("http"):
+        return String()
+    var clean = target_ref
+    if clean.startswith("./"):
+        var stripped = String(clean[byte=2 : clean.byte_length()])
+        clean = stripped^
+    if clean.startswith("/"):
+        var stripped = String(clean[byte=1 : clean.byte_length()])
+        return stripped^
+    var slash = -1
+    var b = base_rel.as_bytes()
+    for i in range(len(b) - 1, -1, -1):
+        if b[i] == 47:
+            slash = i
+            break
+    if slash < 0:
+        return clean^
+    return String(base_rel[byte=0 : slash + 1]) + clean
+
+
+def _looks_like_asset_ref(s: String) -> Bool:
+    if s.byte_length() < 4 or s.startswith("data:") or s.startswith("http"):
+        return False
+    return (
+        s.endswith(".png")
+        or s.endswith(".jpg")
+        or s.endswith(".jpeg")
+        or s.endswith(".webp")
+        or s.endswith(".ktx2")
+        or s.endswith(".hdr")
+        or s.endswith(".exr")
+        or s.endswith(".glb")
+        or s.endswith(".gltf")
+        or s.endswith(".bin")
+        or s.endswith(".flmat")
+        or s.endswith(".flprefab")
+        or s.endswith(".flscn")
+        or s.endswith(".flscnb")
+        or s.endswith(".flanim")
+        or s.endswith(".flclip")
+        or s.endswith(".flrig")
+        or s.endswith(".flmodel")
+        or s.endswith(".wav")
+        or s.endswith(".qoa")
+        or s.endswith(".ttf")
+        or s.endswith(".flmeta")
+    )
+
+
+def _collect_json_asset_refs(doc: JsonDocument, node: Int, mut out: List[String], depth: Int = 0):
+    if node < 0 or node >= len(doc.nodes) or depth > 16:
+        return
+    var kind = doc.nodes[node].kind
+    if kind == 3:  # JSON_STRING
+        var txt = doc.text(node)
+        if _looks_like_asset_ref(txt):
+            out.append(txt)
+    elif kind == 4 or kind == 5:  # JSON_ARRAY / JSON_OBJECT
+        for i in range(len(doc.nodes[node].children)):
+            _collect_json_asset_refs(doc, doc.nodes[node].children[i], out, depth + 1)
+
+
+struct AssetDepGraph(Copyable, Movable):
+    """Persistent directed asset dependency graph (`dep_graph.bin`) tracking `.flmeta`, `.gltf`,
+    `.flmat`, `.flprefab`, `.flscn`, and `.flanim` edges with transitive reverse invalidation."""
+    var edges: Dict[String, List[String]]
+    var reverse_edges: Dict[String, List[String]]
+
+    def __init__(out self):
+        self.edges = Dict[String, List[String]]()
+        self.reverse_edges = Dict[String, List[String]]()
+
+    def __init__(out self, *, copy: Self):
+        self.edges = copy.edges.copy()
+        self.reverse_edges = copy.reverse_edges.copy()
+
+    @staticmethod
+    def _append_unique(mut lst: List[String], item: String):
+        for i in range(len(lst)):
+            if lst[i] == item:
+                return
+        lst.append(item)
+
+    def add_edge(mut self, asset_rel: String, dep_rel: String):
+        """Records that `asset_rel` depends on `dep_rel`."""
+        if asset_rel.byte_length() == 0 or dep_rel.byte_length() == 0 or asset_rel == dep_rel:
+            return
+        var fwd = self.edges.get(asset_rel)
+        var flist = fwd.value().copy() if fwd else List[String]()
+        Self._append_unique(flist, dep_rel)
+        self.edges[asset_rel] = flist^
+
+        var rev = self.reverse_edges.get(dep_rel)
+        var rlist = rev.value().copy() if rev else List[String]()
+        Self._append_unique(rlist, asset_rel)
+        self.reverse_edges[dep_rel] = rlist^
+
+    def clear_asset(mut self, asset_rel: String):
+        """Removes all outgoing dependency edges for `asset_rel` (keeping reverse edges consistent)."""
+        var old_opt = self.edges.get(asset_rel)
+        if not old_opt:
+            return
+        var old_deps = old_opt.value().copy()
+        for di in range(len(old_deps)):
+            var dep = old_deps[di]
+            var rev_opt = self.reverse_edges.get(dep)
+            if rev_opt:
+                var rl = rev_opt.value().copy()
+                var i = len(rl) - 1
+                while i >= 0:
+                    if rl[i] == asset_rel:
+                        _ = rl.pop(i)
+                    i -= 1
+                self.reverse_edges[dep] = rl^
+        self.edges[asset_rel] = List[String]()
+
+    def dependencies_of(self, asset_rel: String) -> List[String]:
+        var hit = self.edges.get(asset_rel)
+        return hit.value().copy() if hit else List[String]()
+
+    def dependents_of(self, dep_rel: String) -> List[String]:
+        """BFS transitive closure of all assets affected when `dep_rel` changes."""
+        var visited = Dict[String, Bool]()
+        var queue = List[String]()
+        var out = List[String]()
+        visited[dep_rel] = True
+        queue.append(dep_rel)
+        var head = 0
+        while head < len(queue):
+            var cur = queue[head]
+            head += 1
+            var rev = self.reverse_edges.get(cur)
+            if not rev:
+                continue
+            ref rlist = rev.value()
+            for i in range(len(rlist)):
+                var nxt = rlist[i]
+                if not visited.get(nxt, False):
+                    visited[nxt] = True
+                    out.append(nxt)
+                    queue.append(nxt)
+        return out^
+
+    def scan_asset_dependencies(mut self, full_path: String, rel_path: String):
+        """Extracts and updates direct dependency edges for `rel_path` (`.flmeta`, `.gltf`,
+        `.flmat`, `.flprefab`, `.flscn`, `.flanim`)."""
+        self.clear_asset(rel_path)
+        if not rel_path.endswith(".flmeta"):
+            self.add_edge(rel_path, rel_path + ".flmeta")
+        if full_path.byte_length() == 0:
+            return
+        if (
+            rel_path.endswith(".gltf")
+            or rel_path.endswith(".flmat")
+            or rel_path.endswith(".flprefab")
+            or rel_path.endswith(".flscn")
+            or rel_path.endswith(".flanim")
+            or rel_path.endswith(".flmodel")
+        ):
+            var raw = read_bytes(full_path)
+            if len(raw) == 0:
+                return
+            var doc = parse_json(raw)
+            if not doc.valid:
+                return
+            if rel_path.endswith(".gltf"):
+                var buffers = doc.object_get(doc.root, "buffers")
+                for i in range(doc.array_size(buffers)):
+                    var uri = doc.text(doc.object_get(doc.at(buffers, i), "uri"))
+                    var resolved = _dep_join_rel(rel_path, uri)
+                    if resolved.byte_length() > 0:
+                        self.add_edge(rel_path, resolved)
+                var images = doc.object_get(doc.root, "images")
+                for i in range(doc.array_size(images)):
+                    var uri = doc.text(doc.object_get(doc.at(images, i), "uri"))
+                    var resolved = _dep_join_rel(rel_path, uri)
+                    if resolved.byte_length() > 0:
+                        self.add_edge(rel_path, resolved)
+            else:
+                var refs = List[String]()
+                _collect_json_asset_refs(doc, doc.root, refs)
+                for i in range(len(refs)):
+                    var resolved = _dep_join_rel(rel_path, refs[i])
+                    if resolved.byte_length() > 0:
+                        self.add_edge(rel_path, resolved)
+
+    def edge_count(self) -> Int:
+        var total = 0
+        for e in self.edges.items():
+            total += len(e.value)
+        return total
+
+    def save_bin(self, path: String) -> Bool:
+        """Atomically persists this dependency graph to `path` (`dep_graph.bin`)."""
+        var parent = parent_directory(path)
+        if parent.byte_length() > 0 and parent != ".":
+            _ = make_dirs(parent)
+        var w = BlobWriter()
+        w.begin(_DEP_GRAPH_TAG, _DEP_GRAPH_VERSION)
+        w.u32(UInt32(len(self.edges)))
+        for item in self.edges.items():
+            w.text(item.key)
+            w.u32(UInt32(len(item.value)))
+            for di in range(len(item.value)):
+                w.text(item.value[di])
+        w.end()
+        return write_file_durable(path, w.data, sync=False)
+
+    @staticmethod
+    def load_bin(path: String) -> AssetDepGraph:
+        """Loads a persisted `dep_graph.bin` (returns an empty graph if missing or corrupted)."""
+        var g = AssetDepGraph()
+        var raw = read_bytes(path)
+        if len(raw) < 12:
+            return g^
+        try:
+            var r = BlobReader(raw^)
+            if r.enter(_DEP_GRAPH_TAG, _DEP_GRAPH_VERSION) != _DEP_GRAPH_VERSION:
+                return AssetDepGraph()
+            var n_assets = Int(r.u32())
+            if r.failed or n_assets < 0 or n_assets > 1 << 20:
+                return AssetDepGraph()
+            for _ in range(n_assets):
+                var asset_rel = r.text()
+                var n_deps = Int(r.u32())
+                if r.failed or n_deps < 0 or n_deps > 65536:
+                    return AssetDepGraph()
+                for _ in range(n_deps):
+                    var dep_rel = r.text()
+                    if r.failed:
+                        return AssetDepGraph()
+                    g.add_edge(asset_rel, dep_rel)
+            r.leave()
+            if r.failed:
+                return AssetDepGraph()
+        except:
+            return AssetDepGraph()
+        return g^
+
+
+def lookup_or_cook_ddc(
+    source_bytes: List[UInt8],
+    meta: AssetMeta,
+    rel_path: String,
+    full_path: String = "",
+    cache_dir: String = DEFAULT_COOK_CACHE_DIR,
+    force_normal: Bool = False,
+) -> Tuple[CookedAssetBundle, Bool]:
+    """Shared `.flcook` Derived Data Cache (DDC) lookup/store for both `cook_workspace` and
+    `AssetServer` loose-loading. Returns `(bundle, was_cache_hit)`."""
+    var key = compute_cook_cache_key(source_bytes, meta)
+    var effective_key = (key + "_nrm") if force_normal else key
+    var cache_file = (cache_dir + "/" + effective_key + ".flcook") if cache_dir.byte_length() > 0 else String()
+    if cache_file.byte_length() > 0:
+        var cached = _load_bundle_from_cache(cache_file, rel_path)
+        if cached.valid:
+            return (cached^, True)
+    var cooked: CookedAssetBundle
+    if force_normal:
+        cooked = cook_png_texture_bundle(source_bytes, meta, rel_path, force_normal=True)
+    else:
+        cooked = cook_single_source_bytes(source_bytes, meta, rel_path, full_path, cache_dir)
+    if cooked.valid and cache_file.byte_length() > 0:
+        _ = make_dirs(cache_dir)
+        _ = _save_bundle_to_cache(cache_file, cooked)
+    return (cooked^, False)

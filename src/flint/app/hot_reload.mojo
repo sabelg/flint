@@ -8,12 +8,14 @@ Provides:
 - `HotReloadHost`: loads, steps, hot-swaps, and unloads `.so` plugins via `dl_open` / `dl_sym` /
   `dl_close` while keeping `World` and `Resources` 100% intact across reloads.
 """
+from std.atomic import Atomic, Ordering
 from std.collections import List
-from std.ffi import external_call
+from std.ffi import external_call, _Global
 from std.math import isfinite, max
 from std.sys import size_of
 from std.sys.info import CompilationTarget
 from flint.core.crash import elf_build_id
+from flint.core.memory import _mmap_anon, _OS_PAGE_BYTES
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.core.jobs import JobPool
 from flint.ecs.world import (
@@ -775,6 +777,89 @@ def _copy_file_fast(src_path: String, dst_path: String, mut build_id: String) ->
     return ok
 
 
+# ---------------------------------------------------------------------------
+# Move-Safe, Generation-Validated Schedule Dispatch Table for HotReloadHost
+# ---------------------------------------------------------------------------
+# Each slot (4 x Int64 = 32 bytes): [lib_handle, fn_on_step, active_api_addr, generation_and_inuse]
+# Packed ctx token: (slot_idx << 32) | gen (gen >= 1). Immune to HotReloadHost moves and UAF!
+comptime _HR_DISPATCH_MAX_SLOTS: Int = 128
+comptime _HR_SLOT_STRIDE_WORDS: Int = 4
+comptime _HR_W_LIB: Int = 0
+comptime _HR_W_STEP: Int = 1
+comptime _HR_W_API: Int = 2
+comptime _HR_W_GEN: Int = 3
+
+
+def _init_hr_dispatch_table() -> Int:
+    return _mmap_anon(_OS_PAGE_BYTES)  # 4096B = 128 * 32B
+
+
+comptime _HR_DISPATCH_TABLE_GLOBAL = _Global["FLINT_HR_DISPATCH_TABLE_V6", _init_hr_dispatch_table]
+
+
+@always_inline
+def _hr_dispatch_base() -> Int:
+    try:
+        return _HR_DISPATCH_TABLE_GLOBAL.get_or_create_ptr()[unsafe_offset=0]
+    except:
+        return 0
+
+
+@always_inline
+def _hr_slot_word(base: Int, slot: Int, field: Int) -> Pointer[Atomic[Int64], MutAnyOrigin]:
+    return Pointer[Atomic[Int64], MutAnyOrigin](
+        unsafe_from_address=base + (slot * _HR_SLOT_STRIDE_WORDS + field) * 8
+    )
+
+
+def _hr_alloc_dispatch_slot() -> Tuple[Int, Int64]:
+    var base = _hr_dispatch_base()
+    if base == 0:
+        return (-1, Int64(0))
+    for slot in range(_HR_DISPATCH_MAX_SLOTS):
+        var gw = _hr_slot_word(base, slot, _HR_W_GEN)
+        var cur = gw[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        # Even gen = free; odd gen = in-use (gen >= 1)
+        if (cur & 1) == 0:
+            var next_gen = cur + 1
+            if gw[unsafe_offset=0].compare_exchange[
+                failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+            ](cur, next_gen):
+                _hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+                _hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+                _hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+                return (slot, next_gen)
+    return (-1, Int64(0))
+
+
+def _hr_update_dispatch_slot(slot: Int, gen: Int64, lib_handle: Int, fn_on_step: Int, api_addr: Int):
+    if slot < 0 or slot >= _HR_DISPATCH_MAX_SLOTS or gen <= 0:
+        return
+    var base = _hr_dispatch_base()
+    if base == 0:
+        return
+    if _hr_slot_word(base, slot, _HR_W_GEN)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != gen:
+        return
+    _hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(api_addr))
+    _hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(fn_on_step))
+    _hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(lib_handle))
+
+
+def _hr_release_dispatch_slot(slot: Int, gen: Int64):
+    if slot < 0 or slot >= _HR_DISPATCH_MAX_SLOTS or gen <= 0:
+        return
+    var base = _hr_dispatch_base()
+    if base == 0:
+        return
+    var gw = _hr_slot_word(base, slot, _HR_W_GEN)
+    if gw[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() == gen:
+        _hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+        _hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+        _hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+        # Advance to next even generation so any stale Schedule token fails generation check cleanly.
+        gw[unsafe_offset=0].store[ordering=Ordering.RELEASE](gen + 1)
+
+
 struct HotReloadHost(Movable):
     """Manages `<300 ms` dynamic `.so` gameplay plugin loading, stepping, and state-preserving hot-swap."""
     var api_v1_box: List[FlintPluginApiV1]
@@ -794,6 +879,8 @@ struct HotReloadHost(Movable):
     var stage_prefix: String
     var rollback_count: Int
     var stage_counter: Int
+    var _dispatch_slot: Int
+    var _dispatch_gen: Int64
 
     def __init__(
         out self,
@@ -819,12 +906,26 @@ struct HotReloadHost(Movable):
         self.stage_prefix = stage_prefix
         self.rollback_count = 0
         self.stage_counter = 0
+        self._dispatch_slot = -1
+        self._dispatch_gen = 0
 
     def __deinit__(deinit self):
+        if self._dispatch_slot >= 0:
+            _hr_release_dispatch_slot(self._dispatch_slot, self._dispatch_gen)
         if self.lib_handle != 0:
             _ = dl_close(self.lib_handle)
         if self.active_temp_path.byte_length() > 0:
             _ = remove_file(self.active_temp_path)
+
+    def _sync_dispatch_slot(self):
+        if self._dispatch_slot >= 0:
+            _hr_update_dispatch_slot(
+                self._dispatch_slot,
+                self._dispatch_gen,
+                self.lib_handle,
+                self.fn_on_step,
+                self._active_api_addr(),
+            )
 
     @always_inline
     def is_loaded(self) -> Bool:
@@ -854,6 +955,7 @@ struct HotReloadHost(Movable):
         self.fn_on_step = 0
         self.fn_on_unload = 0
         self.active_api_version = FLINT_PLUGIN_API_VERSION
+        self._sync_dispatch_slot()
         if self.active_temp_path.byte_length() > 0:
             _ = remove_file(self.active_temp_path)
             self.active_temp_path = ""
@@ -1030,6 +1132,7 @@ struct HotReloadHost(Movable):
                     restored = False
                     failure += "; restoring the previous plugin also failed (on_load code " + String(rcode) + ")"
             if restored:
+                self._sync_dispatch_slot()
                 self.last_error = "hot-reload of " + so_path + " rolled back to the previous plugin: " + failure
             else:
                 _ = self.unload(world, resources, is_reload=False)
@@ -1056,6 +1159,7 @@ struct HotReloadHost(Movable):
         self.reload_generation = next_gen
         self.active_api_version = found_ver
         self.last_error = close_err
+        self._sync_dispatch_slot()
 
         self.last_reload_ms = (get_time() - t0) * 1000.0
         return True
@@ -1092,8 +1196,16 @@ struct HotReloadHost(Movable):
         writes: ComponentBitSet = ComponentBitSet(),
         exclusive: Bool = False,
     ) -> Int:
-        """Wires or hot-replaces this native plugin inside `schedule`'s parallel conflict DAG."""
-        var host_addr = Int(Pointer(to=self))
+        """Wires or hot-replaces this native plugin inside `schedule`'s parallel conflict DAG using
+        a move-safe, generation-validated dispatch slot token (never capturing raw `Pointer(to=self)`)."""
+        if self._dispatch_slot < 0:
+            var alloc = _hr_alloc_dispatch_slot()
+            if alloc[0] < 0:
+                return -1
+            self._dispatch_slot = alloc[0]
+            self._dispatch_gen = alloc[1]
+        self._sync_dispatch_slot()
+        var token = (self._dispatch_slot << 32) | (Int(self._dispatch_gen) & 0xFFFFFFFF)
         if schedule.has_system(stage, system_name):
             return schedule.replace_system(
                 stage,
@@ -1102,7 +1214,7 @@ struct HotReloadHost(Movable):
                 reads=reads,
                 writes=writes,
                 exclusive=exclusive,
-                user_ctx=host_addr,
+                user_ctx=token,
                 plugin_tag=plugin_tag,
             )
         return schedule.add_system(
@@ -1112,7 +1224,7 @@ struct HotReloadHost(Movable):
             reads=reads,
             writes=writes,
             exclusive=exclusive,
-            user_ctx=host_addr,
+            user_ctx=token,
             plugin_tag=plugin_tag,
         )
 
@@ -1126,15 +1238,28 @@ def _sys_hot_reload_host_step(
     res_ptr: Pointer[Resources, MutAnyOrigin],
     _pool_ptr: Pointer[JobPool, MutAnyOrigin],
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
-    host_addr: Int,
+    dispatch_token: Int,
 ):
-    if host_addr == 0:
+    if dispatch_token == 0:
         return
-    ref host = Pointer[HotReloadHost, MutAnyOrigin](unsafe_from_address=host_addr)[unsafe_offset=0]
-    ref world = world_ptr[unsafe_offset=0]
+    var slot = (dispatch_token >> 32) & 0xFFFFFFFF
+    var expected_gen = Int64(dispatch_token & 0xFFFFFFFF)
+    if slot < 0 or slot >= _HR_DISPATCH_MAX_SLOTS or (expected_gen & 1) == 0:
+        return
+    var base = _hr_dispatch_base()
+    if base == 0:
+        return
+    if _hr_slot_word(base, slot, _HR_W_GEN)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != expected_gen:
+        return
+    var lib_handle = Int(_hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    var fn_on_step = Int(_hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    var api_addr = Int(_hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    if lib_handle == 0 or fn_on_step == 0 or api_addr == 0:
+        return
     ref resources = res_ptr[unsafe_offset=0]
     var dt = Float32(1.0 / 60.0)
     var ft_opt = resources.get_ptr[FrameTime]()
     if ft_opt:
         dt = ft_opt.value()[unsafe_offset=0].delta_seconds
-    _ = host.step(world, resources, dt)
+    var sfn = _sym_to_fn[GuestOnStepFn](fn_on_step)
+    _ = sfn(api_addr, Int(world_ptr), Int(res_ptr), dt)

@@ -101,6 +101,7 @@ comptime FRAME_WORD: Int = 32
 comptime TICK_RATE_WORD: Int = 33
 comptime ACTIVE_RINGS_WORD: Int = 40
 comptime GPU_RING_LOCK_WORD: Int = 48
+comptime OVERFLOW_RING_LOCK_WORD: Int = 56
 comptime RINGS_BASE_WORD: Int = 64
 
 comptime EVENT_WORDS: Int = 4
@@ -114,6 +115,7 @@ comptime MAX_RING_SLOTS: Int = 40
 comptime MAIN_RING_SLOT: Int = 0
 comptime GPU_RING_SLOT: Int = 1
 comptime FIRST_WORKER_RING_SLOT: Int = 2
+comptime OVERFLOW_RING_SLOT: Int = MAX_RING_SLOTS - 1
 comptime PER_THREAD_RING_CAP: Int = 4096
 comptime PER_THREAD_RING_MASK: Int = PER_THREAD_RING_CAP - 1
 comptime RING_HDR_WORDS: Int = 16  # 2 cache lines: [head, tid, ...] + [tail, ...]
@@ -377,9 +379,12 @@ struct Profiler(Copyable, Movable):
             return cached
         var active = self.word(ACTIVE_RINGS_WORD)
         var slot = Int(active[unsafe_offset=0].fetch_add(1))
-        if slot >= MAX_RING_SLOTS:
-            # Overflow threads share the last worker ring slot safely (never OOB).
-            slot = MAX_RING_SLOTS - 1
+        if slot >= OVERFLOW_RING_SLOT:
+            # Overflow threads beyond dedicated SPSC worker slots share OVERFLOW_RING_SLOT under
+            # OVERFLOW_RING_LOCK_WORD (MPSC-safe, never racing on SPSC head/tail or RING_TID_OFF).
+            slot = OVERFLOW_RING_SLOT
+            tls_bind_profiler_ring(self.address, slot)
+            return slot
         self.ring_word(slot, RING_TID_OFF)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(thread))
         tls_bind_profiler_ring(self.address, slot)
         return slot
@@ -403,6 +408,35 @@ struct Profiler(Copyable, Movable):
         head_w[unsafe_offset=0].store[ordering=Ordering.RELEASE](pos + 1)
 
     @always_inline
+    def _publish_locked_ring(
+        self,
+        lock_word_idx: Int,
+        ring_slot: Int,
+        zone: Int,
+        started: UInt64,
+        ended: UInt64,
+        thread: UInt64,
+    ):
+        """MPSC-safe serialized append for shared GPU or overflow rings."""
+        var lck = self.word(lock_word_idx)
+        while True:
+            var exp = Int64(0)
+            if lck[unsafe_offset=0].compare_exchange[
+                failure_ordering=Ordering.RELAXED, success_ordering=Ordering.ACQUIRE
+            ](exp, Int64(1)):
+                break
+            _ = external_call["sched_yield", Int32]()
+        self._publish_to_ring(ring_slot, zone, started, ended, thread)
+        lck[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+
+    @always_inline
+    def _publish_cpu_ring(self, ring_slot: Int, zone: Int, started: UInt64, ended: UInt64, thread: UInt64):
+        if ring_slot == OVERFLOW_RING_SLOT:
+            self._publish_locked_ring(OVERFLOW_RING_LOCK_WORD, OVERFLOW_RING_SLOT, zone, started, ended, thread)
+        else:
+            self._publish_to_ring(ring_slot, zone, started, ended, thread)
+
+    @always_inline
     def zone(self, zone: Int) -> ProfileScope:
         return ProfileScope(self.address, zone)
 
@@ -416,24 +450,15 @@ struct Profiler(Copyable, Movable):
         if self.address != 0:
             var tid = UInt64(external_call["pthread_self", Int]())
             var slot = self._resolve_ring_slot(tid)
-            self._publish_to_ring(slot, zone, started, ended, tid)
+            self._publish_cpu_ring(slot, zone, started, ended, tid)
 
     def publish(self, zone: Int, started: UInt64, ended: UInt64, thread: UInt64):
-        """Publishes a span into the appropriate lock-free SPSC ring (GPU or per-thread CPU)."""
+        """Publishes a span into the appropriate lock-free SPSC ring (or MPSC-locked GPU/overflow ring)."""
         if (thread & GPU_THREAD_TAG) != 0:
-            var lck = self.word(GPU_RING_LOCK_WORD)
-            while True:
-                var exp = Int64(0)
-                if lck[unsafe_offset=0].compare_exchange[
-                    failure_ordering=Ordering.RELAXED, success_ordering=Ordering.ACQUIRE
-                ](exp, Int64(1)):
-                    break
-                _ = external_call["sched_yield", Int32]()
-            self._publish_to_ring(GPU_RING_SLOT, zone, started, ended, thread)
-            lck[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+            self._publish_locked_ring(GPU_RING_LOCK_WORD, GPU_RING_SLOT, zone, started, ended, thread)
             return
         var slot = self._resolve_ring_slot(thread)
-        self._publish_to_ring(slot, zone, started, ended, thread)
+        self._publish_cpu_ring(slot, zone, started, ended, thread)
 
     def record_gpu(self, zone: Int, frame: Int, started: UInt64, ended: UInt64):
         """A GPU span for frame number `frame`, in CPU ticks."""
@@ -468,7 +493,7 @@ struct Profiler(Copyable, Movable):
             var ts = profile_ticks()
             var tid = UInt64(external_call["pthread_self", Int]())
             var slot = self._resolve_ring_slot(tid)
-            self._publish_to_ring(slot, zone, ts, UInt64(value), COUNTER_THREAD_TAG)
+            self._publish_cpu_ring(slot, zone, ts, UInt64(value), COUNTER_THREAD_TAG)
 
     def ticks_per_second(self) -> Float64:
         return Float64(Int(self.word(TICK_RATE_WORD)[unsafe_offset=0].load())) if self.address != 0 else 0

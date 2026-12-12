@@ -46,6 +46,7 @@ from flint.ecs.world import (
 from flint.scene.transform_hierarchy import (
     SerializableComponent,
     LocalTransform,
+    Children,
     GlobalTransform,
     PrevGlobalTransform,
     Parent,
@@ -1899,10 +1900,11 @@ struct Scene(Movable):
         registry: ComponentRegistry,
         data: List[UInt8],
         clear_existing: Bool = True,
+        resolve_slots: Bool = True,
     ) raises -> List[Entity]:
-        """Parses `.flscn` JSON and populates `world`, running `self.migrations` when `version < SCENE_SCHEMA_VERSION`."""
+        """Parses `.flscn` JSON in a single pass and populates `world`, running `self.migrations` when `version < SCENE_SCHEMA_VERSION`."""
         var mig = self.migrations.copy()
-        return self._load_flscn_bytes_impl(world, registry, data, clear_existing, mig)
+        return self._load_flscn_bytes_impl(world, registry, data, clear_existing, mig, resolve_slots)
 
     def load_flscn_bytes_with_migrations(
         mut self,
@@ -1911,9 +1913,10 @@ struct Scene(Movable):
         data: List[UInt8],
         migrations: SceneMigrationRegistry,
         clear_existing: Bool = True,
+        resolve_slots: Bool = True,
     ) raises -> List[Entity]:
-        """Parses `.flscn` JSON using an explicit `SceneMigrationRegistry`."""
-        return self._load_flscn_bytes_impl(world, registry, data, clear_existing, migrations)
+        """Parses `.flscn` JSON in a single pass using an explicit `SceneMigrationRegistry`."""
+        return self._load_flscn_bytes_impl(world, registry, data, clear_existing, migrations, resolve_slots)
 
     def _load_flscn_bytes_impl(
         mut self,
@@ -1922,6 +1925,7 @@ struct Scene(Movable):
         data: List[UInt8],
         clear_existing: Bool,
         migrations: SceneMigrationRegistry,
+        resolve_slots: Bool = True,
     ) raises -> List[Entity]:
         """Parses `.flscn` JSON and populates `world`, reconstructing components and hierarchy."""
         var doc = parse_json(data)
@@ -2003,53 +2007,36 @@ struct Scene(Movable):
                 if not set_parent(staging, spawned[i], spawned[p]):
                     raise Error("cycle or invalid parent in .flscn scene")
 
-        for ci in range(len(registry.entries)):
-            if registry.entries[ci].has_slot_hooks:
-                for i in range(count):
-                    if registry.has_on_entity(ci, staging, spawned[i]):
-                        registry.resolve_entity_slots(ci, staging, spawned[i], spawned)
-
         registry.ensure_registered_in_world(world)
         if clear_existing:
+            if resolve_slots:
+                for ci in range(len(registry.entries)):
+                    if registry.entries[ci].has_slot_hooks:
+                        for i in range(count):
+                            if registry.has_on_entity(ci, staging, spawned[i]):
+                                registry.resolve_entity_slots(ci, staging, spawned[i], spawned)
             var snap = staging.snapshot_blob()
             world.restore_blob(snap)
             self.name = new_name
             return spawned^
 
-        var live_spawned = List[Entity](capacity=count)
-        for _ in range(count):
-            live_spawned.append(world.spawn_empty())
+        # Single-pass merge from validated staging World into live `world` (zero JSON re-decoding).
+        var live_spawned = world.merge_from_staged(staging, spawned)
         for i in range(count):
-            var enode = doc.at(ents_arr, i)
-            var comps_obj = doc.object_get(enode, "components")
-            if comps_obj >= 0 and doc.nodes[comps_obj].kind == 5:
-                var num_keys = len(doc.nodes[comps_obj].keys)
-                for k in range(num_keys):
-                    var sname = doc.nodes[comps_obj].keys[k]
-                    var cnode = doc.nodes[comps_obj].children[k]
-                    if sname == String(_SCENE_UNKNOWN_BIN_KEY):
-                        _parse_unknown_bin_json(doc, cnode, world, live_spawned[i])
-                        continue
-                    var cidx = registry.find_by_name(sname)
-                    if cidx >= 0:
-                        _ = registry.read_entity_json(cidx, world, live_spawned[i], doc, cnode)
-                    else:
-                        var unk_ptr = world.get_ptr_mut[UnknownComponentsComponent](live_spawned[i])
-                        if unk_ptr:
-                            unk_ptr.value()[unsafe_offset=0].add_json(sname, json_text(doc, cnode))
-                        else:
-                            var unk = UnknownComponentsComponent()
-                            unk.add_json(sname, json_text(doc, cnode))
-                            _ = world.insert[UnknownComponentsComponent](live_spawned[i], unk^)
+            if world.has[Parent](live_spawned[i]):
+                _ = world.remove[Parent](live_spawned[i])
+            if world.has[Children](live_spawned[i]):
+                _ = world.remove[Children](live_spawned[i])
         for i in range(count):
             var p = parent_slots[i]
             if p >= 0 and p < count:
                 _ = set_parent(world, live_spawned[i], live_spawned[p])
-        for ci in range(len(registry.entries)):
-            if registry.entries[ci].has_slot_hooks:
-                for i in range(count):
-                    if registry.has_on_entity(ci, world, live_spawned[i]):
-                        registry.resolve_entity_slots(ci, world, live_spawned[i], live_spawned)
+        if resolve_slots:
+            for ci in range(len(registry.entries)):
+                if registry.entries[ci].has_slot_hooks:
+                    for i in range(count):
+                        if registry.has_on_entity(ci, world, live_spawned[i]):
+                            registry.resolve_entity_slots(ci, world, live_spawned[i], live_spawned)
         self.name = new_name
         return live_spawned^
 
@@ -2158,14 +2145,12 @@ struct Scene(Movable):
         registry: ComponentRegistry,
         packed: List[UInt8],
         clear_existing: Bool = True,
+        resolve_slots: Bool = True,
     ) raises -> List[Entity]:
-        """Decompresses and validates `.flscnb` LZ4 binary scene into `world`."""
+        """Decompresses and validates `.flscnb` LZ4 binary scene in a single pass into `world`."""
         var raw = lz4_unpack(packed)
         if len(raw) == 0:
             raise Error("corrupted or invalid LZ4 frame in .flscnb")
-        var raw_backup = List[UInt8]()
-        if not clear_existing:
-            raw_backup = raw.copy()
         var reader = BlobReader(raw^)
         var version = reader.enter(SCENE_BIN_MAGIC, SCENE_SCHEMA_VERSION)
         # v1 (pre unknown-component blobs) wrote entity references as raw handles, not scene slots;
@@ -2257,67 +2242,36 @@ struct Scene(Movable):
                 if not set_parent(staging, spawned[slot], spawned[p]):
                     raise Error("cycle or invalid parent in .flscnb")
 
-        for ci in range(len(registry.entries)):
-            if registry.entries[ci].has_slot_hooks and not legacy_v1:  # v1 refs are raw handles
-                for slot in range(count):
-                    if registry.has_on_entity(ci, staging, spawned[slot]):
-                        registry.resolve_entity_slots(ci, staging, spawned[slot], spawned)
-
         registry.ensure_registered_in_world(world)
         if clear_existing:
+            if resolve_slots and not legacy_v1:
+                for ci in range(len(registry.entries)):
+                    if registry.entries[ci].has_slot_hooks:
+                        for slot in range(count):
+                            if registry.has_on_entity(ci, staging, spawned[slot]):
+                                registry.resolve_entity_slots(ci, staging, spawned[slot], spawned)
             var snap = staging.snapshot_blob()
             world.restore_blob(snap)
             self.name = new_name
             return spawned^
 
-        var reader2 = BlobReader(raw_backup^)
-        _ = reader2.enter(SCENE_BIN_MAGIC, SCENE_SCHEMA_VERSION)
-        _ = reader2.text()
-        _ = reader2.integer()
-        var live_spawned = List[Entity](capacity=count)
-        for _ in range(count):
-            live_spawned.append(world.spawn_empty())
+        # Single-pass merge from validated staging World into live `world` (zero BlobReader re-decoding).
+        var live_spawned = world.merge_from_staged(staging, spawned)
         for slot in range(count):
-            _ = reader2.integer()
-            var num_comps = reader2.integer()
-            for _ in range(num_comps):
-                var tag = reader2.peek_tag()
-                var cidx = registry.find_by_fourcc(tag)
-                if cidx >= 0:
-                    _ = registry.read_entity_bin(cidx, world, live_spawned[slot], reader2)
-                elif tag == SCENE_UNKNOWN_JSON_FOURCC:
-                    _ = reader2.enter(SCENE_UNKNOWN_JSON_FOURCC, 1)
-                    var nj = Int(reader2.u32())
-                    for _ in range(nj):
-                        var jn = reader2.text()
-                        var jp = reader2.text()
-                        var unk_ptr = world.get_ptr_mut[UnknownComponentsComponent](live_spawned[slot])
-                        if unk_ptr:
-                            unk_ptr.value()[unsafe_offset=0].add_json(jn, jp)
-                        else:
-                            var unk = UnknownComponentsComponent()
-                            unk.add_json(jn, jp)
-                            _ = world.insert[UnknownComponentsComponent](live_spawned[slot], unk^)
-                    reader2.leave()
-                else:
-                    var raw_blob = reader2.read_raw_blob()
-                    var unk_ptr = world.get_ptr_mut[UnknownComponentsComponent](live_spawned[slot])
-                    if unk_ptr:
-                        unk_ptr.value()[unsafe_offset=0].add_bin(raw_blob[0], raw_blob[1], raw_blob[2].copy())
-                    else:
-                        var unk = UnknownComponentsComponent()
-                        unk.add_bin(raw_blob[0], raw_blob[1], raw_blob[2].copy())
-                        _ = world.insert[UnknownComponentsComponent](live_spawned[slot], unk^)
-        reader2.leave()
+            if world.has[Parent](live_spawned[slot]):
+                _ = world.remove[Parent](live_spawned[slot])
+            if world.has[Children](live_spawned[slot]):
+                _ = world.remove[Children](live_spawned[slot])
         for slot in range(count):
             var p = parent_slots[slot]
             if p >= 0 and p < count:
                 _ = set_parent(world, live_spawned[slot], live_spawned[p])
-        for ci in range(len(registry.entries)):
-            if registry.entries[ci].has_slot_hooks and not legacy_v1:  # v1 refs are raw handles
-                for slot in range(count):
-                    if registry.has_on_entity(ci, world, live_spawned[slot]):
-                        registry.resolve_entity_slots(ci, world, live_spawned[slot], live_spawned)
+        if resolve_slots and not legacy_v1:
+            for ci in range(len(registry.entries)):
+                if registry.entries[ci].has_slot_hooks:
+                    for slot in range(count):
+                        if registry.has_on_entity(ci, world, live_spawned[slot]):
+                            registry.resolve_entity_slots(ci, world, live_spawned[slot], live_spawned)
         self.name = new_name
         return live_spawned^
 

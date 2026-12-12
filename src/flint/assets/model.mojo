@@ -18,6 +18,9 @@ struct NativeTexture(Copyable, Movable):
     var min_filter: Int
     var wrap_s: Int
     var wrap_t: Int
+    var gpu_vk_format: Int
+    var gpu_mips: List[List[UInt8]]
+    var gpu_passthrough: Bool
 
     def __init__(out self):
         self.width = 0
@@ -29,9 +32,15 @@ struct NativeTexture(Copyable, Movable):
         self.min_filter = -1
         self.wrap_s = -1
         self.wrap_t = -1
+        self.gpu_vk_format = 0
+        self.gpu_mips = List[List[UInt8]]()
+        self.gpu_passthrough = False
 
     def has_sampler(self) -> Bool:
         return self.mag_filter >= 0 or self.min_filter >= 0 or self.wrap_s >= 0 or self.wrap_t >= 0
+
+    def has_gpu_mips(self) -> Bool:
+        return self.gpu_vk_format != 0 and len(self.gpu_mips) > 0
 
 
 struct NativeNode(Copyable, Movable):

@@ -1606,12 +1606,13 @@ struct EngineApp(Movable):
         exposed_comp_tids: List[Int] = List[Int](),
         secret_key: String = "",
         exclusive: Bool = False,
+        allow_unsigned: Bool = False,
     ) raises -> Int:
         """Loads a sandboxed Wasm32 mod and schedules it inside `Schedule`'s parallel conflict DAG."""
         if not self.resources.has[ModSandboxRegistryResource]():
             self.resources.insert[ModSandboxRegistryResource](ModSandboxRegistryResource())
         var vm = ModSandboxVm(manifest^)
-        vm.load_wasm(wasm_bytes, secret_key)
+        vm.load_wasm(wasm_bytes, secret_key, allow_unsigned=allow_unsigned)
         ref reg = self.resources.get_ptr_mut[ModSandboxRegistryResource]().value()[unsafe_offset=0]
         var sys_name = "mod." + mod_id + "." + entry_export
         var ptag = "mod:" + mod_id
@@ -1670,6 +1671,7 @@ struct EngineApp(Movable):
         wasm_bytes: List[UInt8],
         entry_export: String = "on_step",
         secret_key: String = "",
+        allow_unsigned: Bool = False,
     ) raises -> Bool:
         """Atomically validates & hot-swaps a live sandboxed Wasm32 mod via `Schedule.replace_system`."""
         var reg_opt = self.resources.get_ptr_mut[ModSandboxRegistryResource]()
@@ -1681,7 +1683,7 @@ struct EngineApp(Movable):
             return False
         # Validate signature & Wasm32 module BEFORE mutating live registry/schedule.
         var next_vm = ModSandboxVm(manifest^)
-        next_vm.load_wasm(wasm_bytes, secret_key)
+        next_vm.load_wasm(wasm_bytes, secret_key, allow_unsigned=allow_unsigned)
         var stage = reg.entries[idx].stage
         var sys_name = reg.entries[idx].system_name
         var ptag = reg.entries[idx].plugin_tag
@@ -1870,8 +1872,9 @@ struct EngineApp(Movable):
 
         self._observe_tick_sync()
 
-        # Rotate per-frame bump arena & check memory budgets every frame
+        # Rotate per-frame bump arena, reset worker TLS scratch arenas at frame barrier, & check memory budgets
         self.frame_arenas.begin(self.frame_arenas.next_slot())
+        _ = self.pool.barrier_reset_scratch()
         self.last_budget_breaches = memory_check_budgets()
         for si in range(NUM_SCHEDULE_STAGES):
             self.last_stage_ms[si] = Float32(0.0)

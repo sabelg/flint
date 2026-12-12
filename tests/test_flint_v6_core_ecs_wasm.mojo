@@ -29,6 +29,7 @@ from flint.app.engine_app import (
     STAGE_UPDATE,
     Schedule,
 )
+from flint.app.hot_reload import HotReloadHost
 from flint.app.mod_sandbox import (
     MOD_CAP_ALL,
     MOD_CAP_ECS_READ,
@@ -38,7 +39,9 @@ from flint.app.mod_sandbox import (
     MOD_CAP_UI,
     ModManifest,
     ModSandboxVm,
+    TRAP_BOUNDS,
     TRAP_CAPABILITY_DENIED,
+    TRAP_INT_OVERFLOW,
     TRAP_MEMORY_OOB,
     TRAP_NONE,
     TRAP_OUT_OF_FUEL,
@@ -102,9 +105,12 @@ from flint.core.memory import (
     tls_scratch_alloc,
     tls_scratch_blocks,
     tls_scratch_reset,
+    tls_scratch_resets,
     tls_scratch_used,
 )
 from flint.core.profiler import (
+    ACTIVE_RINGS_WORD,
+    MAX_RING_SLOTS,
     ProfileTimeline,
     Profiler,
     ZONE_GPU_FRAME,
@@ -113,21 +119,37 @@ from flint.core.profiler import (
     ZONE_SIM,
     profile_ticks,
 )
-from flint.ecs.world import (
+from flint.core.serial import BlobReader, BlobWriter, fourcc
+from flint.ecs import (
     ChunkView,
     Component,
     ComponentBitSet,
     Entity,
+    NULL_ENTITY,
     ParallelCommands,
     QueryState,
+    STORAGE_SPARSE,
     STORAGE_TABLE,
     World,
     comp_hash64,
+    for_each_chunk,
+    par_for_each_chunk,
 )
 from flint.core.math import Vec3
+from flint.assets.json import JsonDocument
 from flint.platform.os import make_dirs, read_bytes, remove_file, write_file_durable
-from flint.scene.scene import ComponentRegistry, Scene
-from flint.scene.transform_hierarchy import LocalTransform, Parent, set_parent
+from flint.scene.scene import ComponentRegistry, Scene, SerializableComponent
+from flint.scene.transform_hierarchy import (
+    GlobalTransform,
+    LocalTransform,
+    Parent,
+    PrevGlobalTransform,
+    TransformPropagationCache,
+    propagate_transforms_parallel_cached,
+    register_transform_components,
+    set_parent,
+    snapshot_prev_global_transforms,
+)
 from flint.scene.world_stream import CellActor, WorldCell, WorldCellStreamer
 
 
@@ -1183,14 +1205,14 @@ def test_pillar6_wasm32_sandbox_and_engine_app() raises:
     # 1. Fuel exhaustion trap on infinite Wasm32 loop
     var spin_wasm = _build_wasm_infinite_loop()
     var spin_vm = ModSandboxVm(ModManifest("spin-mod", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=250))
-    spin_vm.load_wasm(spin_wasm)
+    spin_vm.load_wasm(spin_wasm, allow_unsigned=True)
     assert_equal(spin_vm.call_export("spin"), TRAP_OUT_OF_FUEL)
     assert_equal(spin_vm.last_fuel_used, 250)
 
     # 2. Bounds-checked linear memory OOB trap
     var oob_wasm = _build_wasm_oob_memory()
     var oob_vm = ModSandboxVm(ModManifest("oob-mod", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=1000, max_memory_pages=1))
-    oob_vm.load_wasm(oob_wasm)
+    oob_vm.load_wasm(oob_wasm, allow_unsigned=True)
     assert_equal(oob_vm.call_export("oob"), TRAP_MEMORY_OOB)
 
     # 3. Signed .flmod package verification & tamper rejection
@@ -1221,7 +1243,7 @@ def test_pillar6_wasm32_sandbox_and_engine_app() raises:
     var e_cap = world_cap.spawn_empty()
     _ = world_cap.insert[ModHealth](e_cap, ModHealth(Float32(50.0), 0))
     var ro_vm = ModSandboxVm(ModManifest("ro-mod", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=50000))
-    ro_vm.load_wasm(v1_wasm)
+    ro_vm.load_wasm(v1_wasm, allow_unsigned=True)
     var exposed_cap: List[Int] = [hp_tid_cap]
     assert_equal(ro_vm.call_export_with_world("on_step", world_cap, exposed_cap), TRAP_CAPABILITY_DENIED)
     assert_true(abs(world_cap.get_ptr[ModHealth](e_cap).value()[unsafe_offset=0].hp - Float32(50.0)) < Float32(1e-4))
@@ -1287,6 +1309,477 @@ def test_pillar6_wasm32_sandbox_and_engine_app() raises:
     print("  [PASS] (6) Wasm32 ModSandboxVm (fuel/OOB/cap/HMAC/.flmod) + live ECS mutation & hot-swap")
 
 
+# ============================================================================
+# Pillar 7: Round 2 Hardening (#19, #20, #22, #24, #25)
+# ============================================================================
+
+@fieldwise_init
+struct R2SparseTag(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v6.r2.R2SparseTag")
+    comptime STORAGE_MODE: Int = STORAGE_SPARSE
+    var flag: Int32
+
+
+@fieldwise_init
+struct R2SparseBoost(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v6.r2.R2SparseBoost")
+    comptime STORAGE_MODE: Int = STORAGE_SPARSE
+    var mult: Float32
+
+
+@fieldwise_init
+struct R2TargetLink(SerializableComponent, Copyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v6.r2.R2TargetLink")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "R2TargetLink"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("R2TL")
+    comptime SCHEMA_VERSION: Int = 1
+
+    var target: Entity
+    var target_slot: Int
+
+    def __init__(out self):
+        self.target = NULL_ENTITY
+        self.target_slot = -1
+
+    def write_bin(self, mut w: BlobWriter):
+        w.integer(self.target_slot)
+
+    @staticmethod
+    def read_bin(mut r: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var slot = r.integer()
+        return R2TargetLink(NULL_ENTITY, slot)
+
+    def write_json(self) -> String:
+        return "{\"target_slot\": " + String(self.target_slot) + "}"
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var sn = doc.object_get(node, "target_slot")
+        var slot = doc.integer(sn, -1) if sn >= 0 else -1
+        return R2TargetLink(NULL_ENTITY, slot)
+
+
+def _r2_link_write_bin_slots(
+    world_addr: Int, entity: Entity, ent_to_slot_addr: Int, blob_out_addr: Int
+) -> Bool:
+    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=blob_out_addr)[unsafe_offset=0]
+    var ptr_opt = world.get_ptr[R2TargetLink](entity)
+    if not ptr_opt:
+        return False
+    ref tl = ptr_opt.value()[unsafe_offset=0]
+    var slot = tl.target_slot
+    if world.is_alive(tl.target) and Int(tl.target.index) < len(ent_to_slot):
+        slot = ent_to_slot[Int(tl.target.index)]
+    var tmp = R2TargetLink(NULL_ENTITY, slot)
+    out.begin(R2TargetLink.SCHEMA_FOURCC, R2TargetLink.SCHEMA_VERSION)
+    tmp.write_bin(out)
+    out.end()
+    return True
+
+
+def _r2_link_write_json_slots(
+    world_addr: Int, entity: Entity, ent_to_slot_addr: Int, str_out_addr: Int
+) -> Bool:
+    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref s_out = Pointer[String, MutAnyOrigin](unsafe_from_address=str_out_addr)[unsafe_offset=0]
+    var ptr_opt = world.get_ptr[R2TargetLink](entity)
+    if not ptr_opt:
+        return False
+    ref tl = ptr_opt.value()[unsafe_offset=0]
+    var slot = tl.target_slot
+    if world.is_alive(tl.target) and Int(tl.target.index) < len(ent_to_slot):
+        slot = ent_to_slot[Int(tl.target.index)]
+    s_out = "{\"target_slot\": " + String(slot) + "}"
+    return True
+
+
+def _r2_link_resolve_slots(world_addr: Int, entity: Entity, spawned_addr: Int):
+    ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref spawned = Pointer[List[Entity], ImmutAnyOrigin](unsafe_from_address=spawned_addr)[unsafe_offset=0]
+    var tl_opt = world.get_ptr_mut[R2TargetLink](entity)
+    if not tl_opt:
+        return
+    ref tl = tl_opt.value()[unsafe_offset=0]
+    if tl.target_slot >= 0 and tl.target_slot < len(spawned):
+        tl.target = spawned[tl.target_slot]
+        tl.target_slot = -1
+
+
+def _r2_sparse_chunk_kernel(chunk: ChunkView, worker_id: Int, _ctx: Int):
+    _ = worker_id
+    for row in range(chunk.len()):
+        var pa = chunk.cell_ptr[CompA](0, row)
+        var pb = chunk.cell_ptr[R2SparseBoost](1, row)
+        pa[unsafe_offset=0].v = pa[unsafe_offset=0].v * pb[unsafe_offset=0].mult
+
+
+def _r2_par1_kernel(_w: Int, _r: Int, _e: Entity, pa: Pointer[CompA, MutAnyOrigin], _ctx: Int):
+    pa[unsafe_offset=0].v += Float32(1.0)
+
+
+def _r2_par2_kernel(
+    _w: Int,
+    _r: Int,
+    _e: Entity,
+    pa: Pointer[CompA, MutAnyOrigin],
+    pb: Pointer[CompB, MutAnyOrigin],
+    _ctx: Int,
+):
+    pa[unsafe_offset=0].v += pb[unsafe_offset=0].v
+
+
+def _r2_par3_kernel(
+    _w: Int,
+    _r: Int,
+    _e: Entity,
+    pa: Pointer[CompA, MutAnyOrigin],
+    pb: Pointer[CompB, MutAnyOrigin],
+    pc: Pointer[CompC, MutAnyOrigin],
+    _ctx: Int,
+):
+    pa[unsafe_offset=0].v += pb[unsafe_offset=0].v + pc[unsafe_offset=0].v
+
+
+def _r2_register_move_and_destroy_host(
+    mut sched: Schedule,
+    mut world: World,
+    mut res: Resources,
+    mut pool: JobPool,
+    mut cmds: ParallelCommands,
+) -> Int:
+    var host1 = HotReloadHost()
+    var sid = host1.register_in_schedule(sched, STAGE_UPDATE, "r2_hr_sys", "r2_hr_tag")
+    var host2 = host1^
+    sched.run_stage(STAGE_UPDATE, world, res, pool, cmds)
+    _ = host2.reload_generation
+    return sid
+
+
+def _r2_barrier_scratch_job(ctx: Int, i: Int):
+    _ = i
+    var seen_zero = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=ctx)
+    if tls_scratch_used() == 0:
+        _ = seen_zero[unsafe_offset=0].fetch_add[ordering=Ordering.RELAXED](1)
+    var p = tls_scratch_alloc(128, 16)
+    if p != 0:
+        Pointer[UInt8, MutAnyOrigin](unsafe_from_address=p)[unsafe_offset=0] = UInt8(0x5A)
+
+
+def _r2_overflow_profiler_job(ctx_addr: Int, i: Int):
+    var prof_addr = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var prof = Profiler(prof_addr)
+    var t0 = prof.now()
+    var acc = i * 3 + 1
+    _ = acc
+    var t1 = prof.now()
+    prof.record(ZONE_SIM, t0, t1)
+
+
+def _build_wasm_stack_underflow() -> List[UInt8]:
+    """(module (func (export "bad") (i32.add) (drop))) — empty stack underflow."""
+    var w = _wasm_header()
+    var sec_type: List[UInt8] = [1, 0x60, 0, 0]
+    _push_section(w, 1, sec_type)
+    var sec_func: List[UInt8] = [1, 0]
+    _push_section(w, 3, sec_func)
+    var sec_exp = List[UInt8]()
+    _push_uleb(sec_exp, 1)
+    _push_str_wasm(sec_exp, "bad")
+    sec_exp.append(0x00); _push_uleb(sec_exp, 0)
+    _push_section(w, 7, sec_exp)
+    var fn_body: List[UInt8] = [0x00, 0x6A, 0x1A, 0x0B]  # i32.add on empty stack!
+    var sec_code = List[UInt8]()
+    _push_uleb(sec_code, 1)
+    _push_uleb(sec_code, len(fn_body))
+    for b in fn_body:
+        sec_code.append(b)
+    _push_section(w, 10, sec_code)
+    return w^
+
+
+def _build_wasm_i32_binop_export(op: UInt8, lhs: Int, rhs: Int, out_mem_addr: Int) -> List[UInt8]:
+    """(module (memory 1) (func (export "run") (i32.store (i32.const out_mem_addr) (op (i32.const lhs) (i32.const rhs)))))"""
+    var w = _wasm_header()
+    var sec_type: List[UInt8] = [1, 0x60, 0, 0]
+    _push_section(w, 1, sec_type)
+    var sec_func: List[UInt8] = [1, 0]
+    _push_section(w, 3, sec_func)
+    var sec_mem: List[UInt8] = [1, 0x00, 1]
+    _push_section(w, 5, sec_mem)
+    var sec_exp = List[UInt8]()
+    _push_uleb(sec_exp, 1)
+    _push_str_wasm(sec_exp, "run")
+    sec_exp.append(0x00); _push_uleb(sec_exp, 0)
+    _push_section(w, 7, sec_exp)
+    var fn_body = List[UInt8]()
+    fn_body.append(0x00)  # 0 locals
+    fn_body.append(0x41); _push_sleb(fn_body, out_mem_addr)
+    fn_body.append(0x41); _push_sleb(fn_body, lhs)
+    fn_body.append(0x41); _push_sleb(fn_body, rhs)
+    fn_body.append(op)
+    fn_body.append(0x36); fn_body.append(0x02); fn_body.append(0x00)  # i32.store align=2 offset=0
+    fn_body.append(0x0B)
+    var sec_code = List[UInt8]()
+    _push_uleb(sec_code, 1)
+    _push_uleb(sec_code, len(fn_body))
+    for b in fn_body:
+        sec_code.append(b)
+    _push_section(w, 10, sec_code)
+    return w^
+
+
+def test_pillar7_r2_core_ecs_scene_profiler_wasm_hardening() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#22) WorldCellStreamer non-Parent Entity remap (`resolve_entity_slots`) + Scene single-pass merge
+    var reg = ComponentRegistry.with_builtins()
+    reg.register[CellActor]()
+    reg.register[R2TargetLink]()
+    reg.set_slot_hooks[R2TargetLink](
+        _r2_link_write_bin_slots,
+        _r2_link_write_json_slots,
+        _r2_link_resolve_slots,
+    )
+    var src_world = World()
+    reg.ensure_registered_in_world(src_world)
+    var src_anchor = src_world.spawn_empty()
+    var src_follower = src_world.spawn_empty()
+    _ = src_world.insert[CellActor](src_anchor, CellActor("anchor", ""))
+    _ = src_world.insert[CellActor](src_follower, CellActor("follower", ""))
+    _ = src_world.insert[LocalTransform](src_anchor, LocalTransform(Vec3(11.0, 0.0, 0.0)))
+    _ = src_world.insert[LocalTransform](src_follower, LocalTransform(Vec3(12.0, 0.0, 0.0)))
+    _ = src_world.insert[R2TargetLink](src_follower, R2TargetLink(src_anchor, -1))
+    var sc_r2 = Scene("r2_scene")
+    var flscn_txt = sc_r2.save_flscn_bytes(src_world, reg)
+    var flscnb_bin = sc_r2.save_flscnb_bytes(src_world, reg)
+
+    # Single-pass merge (clear_existing=False) into a non-empty live World (shifts entity indices by +3)
+    var merge_world = World()
+    reg.ensure_registered_in_world(merge_world)
+    var pre0 = merge_world.spawn_empty()
+    var pre1 = merge_world.spawn_empty()
+    var pre2 = merge_world.spawn_empty()
+    _ = merge_world.insert[LocalTransform](pre0, LocalTransform(Vec3(1.0, 0.0, 0.0)))
+    _ = merge_world.insert[LocalTransform](pre1, LocalTransform(Vec3(2.0, 0.0, 0.0)))
+    _ = merge_world.insert[LocalTransform](pre2, LocalTransform(Vec3(3.0, 0.0, 0.0)))
+    var spawned_txt = sc_r2.load_flscn_bytes(merge_world, reg, flscn_txt, clear_existing=False)
+    assert_equal(len(spawned_txt), 2)
+    assert_true(merge_world.is_alive(pre0) and merge_world.is_alive(pre2))
+    var f_txt_link = merge_world.get_ptr[R2TargetLink](spawned_txt[1])
+    assert_true(Bool(f_txt_link))
+    assert_equal(f_txt_link.value()[unsafe_offset=0].target.index, spawned_txt[0].index)
+    assert_true(spawned_txt[0].index >= UInt32(3))
+
+    var spawned_bin = sc_r2.load_flscnb_bytes(merge_world, reg, flscnb_bin, clear_existing=False)
+    assert_equal(len(spawned_bin), 2)
+    var f_bin_link = merge_world.get_ptr[R2TargetLink](spawned_bin[1])
+    assert_true(Bool(f_bin_link))
+    assert_equal(f_bin_link.value()[unsafe_offset=0].target.index, spawned_bin[0].index)
+    assert_true(spawned_bin[0].index >= UInt32(5))
+
+    # WorldCellStreamer async commit: staging entity indices 0,1 must remap to live indices >= 3!
+    var cell_dir = "/tmp/flint_v6_r2_cell_" + String(pid)
+    var cell_save_dir = cell_dir + "/saves"
+    var cell_path = cell_dir + "/cell_r2.flscnb"
+    _ = make_dirs(cell_dir)
+    _ = make_dirs(cell_save_dir)
+    assert_true(write_file_durable(cell_path, flscnb_bin, sync=False))
+    var stream_world = World()
+    reg.ensure_registered_in_world(stream_world)
+    for _ in range(3):
+        var dummy = stream_world.spawn_empty()
+        _ = stream_world.insert[LocalTransform](dummy, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+    var r2_assets = AssetServer()
+    _ = r2_assets.watch_loose_directory(cell_dir)
+    var streamer = WorldCellStreamer(cell_size=32.0, radius=0, save_directory=cell_save_dir)
+    streamer.define_cell(WorldCell("r2_cell", 0, 0, "cell_r2.flscnb"))
+    var stream_pool = JobPool()
+    assert_true(stream_pool.start(2))
+    var committed_cell = streamer.update_async(
+        stream_world, reg, r2_assets, stream_pool, Vec3(1.0, 0.0, 1.0), load_budget=2, wait_for_loads=True
+    )
+    assert_true(committed_cell)
+    var live_anchor = streamer.resolve(stream_world, "r2_cell/anchor")
+    var live_follower = streamer.resolve(stream_world, "r2_cell/follower")
+    assert_true(live_anchor.valid() and live_follower.valid())
+    assert_true(live_anchor.index >= UInt32(3))
+    var slink_opt = stream_world.get_ptr[R2TargetLink](live_follower)
+    assert_true(Bool(slink_opt))
+    assert_equal(slink_opt.value()[unsafe_offset=0].target.index, live_anchor.index)
+    assert_equal(slink_opt.value()[unsafe_offset=0].target.generation, live_anchor.generation)
+    assert_true(stream_world.is_alive(slink_opt.value()[unsafe_offset=0].target))
+    stream_pool.stop()
+    _ = remove_file(cell_path)
+
+    # 2. (#19) ECS QueryState STORAGE_SPARSE + top-level flint.ecs exports + par_for_each1/2/3 + transform_hierarchy
+    var w = World()
+    register_transform_components(w)
+    var tid_a = w.register_component[CompA]()
+    var tid_b = w.register_component[CompB]()
+    var tid_c = w.register_component[CompC]()
+    var tid_stag = w.register_component[R2SparseTag]()
+    var tid_sboost = w.register_component[R2SparseBoost]()
+    var ents = List[Entity]()
+    for i in range(64):
+        var e = w.spawn_empty()
+        _ = w.insert[CompA](e, CompA(Float32(i + 1)))
+        _ = w.insert[CompB](e, CompB(Float32(2.0)))
+        _ = w.insert[CompC](e, CompC(Float32(3.0)))
+        _ = w.insert[LocalTransform](e, LocalTransform(Vec3(Float32(i), 0.0, 0.0)))
+        if (i & 1) == 0:
+            _ = w.insert[R2SparseBoost](e, R2SparseBoost(Float32(2.0)))
+        if (i % 4) == 0:
+            _ = w.insert[R2SparseTag](e, R2SparseTag(Int32(1)))
+        ents.append(e)
+
+    # Required STORAGE_SPARSE (R2SparseBoost) AND excluded STORAGE_SPARSE (R2SparseTag):
+    # Matches indices where i % 2 == 0 and i % 4 != 0 (i.e. i = 2, 6, 10, ..., 62 -> 16 entities)
+    var sp_req: List[Int] = [tid_a, tid_sboost]
+    var sp_ex = ComponentBitSet().with_bit(tid_stag)
+    var sp_q = QueryState(sp_req, sp_ex)
+    var q_pool = JobPool()
+    assert_true(q_pool.start(2))
+    var matched_par = par_for_each_chunk[_r2_sparse_chunk_kernel](w, sp_q, q_pool)
+    assert_equal(matched_par, 16)
+    assert_true(abs(w.get_ptr[CompA](ents[2]).value()[unsafe_offset=0].v - Float32(6.0)) < Float32(1e-4))
+    assert_true(abs(w.get_ptr[CompA](ents[0]).value()[unsafe_offset=0].v - Float32(1.0)) < Float32(1e-4))  # excluded!
+    assert_true(abs(w.get_ptr[CompA](ents[1]).value()[unsafe_offset=0].v - Float32(2.0)) < Float32(1e-4))  # missing boost!
+
+    # Migrated par_for_each1/2/3 on top of QueryState + par_for_each_chunk
+    w.par_for_each1[CompA](q_pool, _r2_par1_kernel)
+    w.par_for_each2[CompA, CompB](q_pool, _r2_par2_kernel)
+    w.par_for_each3[CompA, CompB, CompC](q_pool, _r2_par3_kernel)
+    # ents[1] started at 2.0 -> +1 +2 +5 = 10.0
+    assert_true(abs(w.get_ptr[CompA](ents[1]).value()[unsafe_offset=0].v - Float32(10.0)) < Float32(1e-4))
+
+    # TransformPropagationCache + snapshot_prev_global_transforms using cached QueryStates
+    _ = w.insert[PrevGlobalTransform](ents[5], PrevGlobalTransform())
+    var tcache = TransformPropagationCache()
+    propagate_transforms_parallel_cached(w, q_pool, tcache)
+    var gt_e5 = w.get_ptr[GlobalTransform](ents[5])
+    assert_true(Bool(gt_e5))
+    assert_true(abs(gt_e5.value()[unsafe_offset=0].translation.x - Float32(5.0)) < Float32(1e-4))
+    snapshot_prev_global_transforms(w, q_pool)
+    var pgt_e5 = w.get_ptr[PrevGlobalTransform](ents[5])
+    assert_true(Bool(pgt_e5))
+    assert_true(abs(pgt_e5.value()[unsafe_offset=0].value.translation.x - Float32(5.0)) < Float32(1e-4))
+
+    # 3. (#20) SlabPageAllocator TLS tcache magazines, medium-block (>4 KiB) pool tier & JobPool barrier_reset_scratch
+    var slab = SlabPageAllocator()
+    var sm_ptrs = List[Int]()
+    for _ in range(32):
+        sm_ptrs.append(slab.alloc(64))
+    for i in range(len(sm_ptrs)):
+        _ = slab.free(sm_ptrs[i])
+    # Reallocate from hot TLS tcache magazine
+    var hit_ptrs = List[Int]()
+    for _ in range(16):
+        hit_ptrs.append(slab.alloc(64))
+    assert_true(slab.tcache_hits() >= 16)
+    for i in range(len(hit_ptrs)):
+        _ = slab.free(hit_ptrs[i])
+    # Medium-block slab tier (8 KiB .. 256 KiB, not raw mmap!)
+    var m1 = slab.alloc(12 * 1024)
+    var m2 = slab.alloc(64 * 1024)
+    var m3 = slab.alloc(200 * 1024)
+    assert_true(m1 != 0 and m2 != 0 and m3 != 0)
+    assert_true(slab.medium_allocations() >= 3)
+    _ = slab.free(m1)
+    _ = slab.free(m2)
+    _ = slab.free(m3)
+    assert_equal(slab.live_allocations(), 0)
+
+    var resets_before = tls_scratch_resets()
+    var zero_counter = Atomic[Int64](0)
+    run_parallel_ctx(q_pool, 8, zero_counter, _r2_barrier_scratch_job)
+    _ = q_pool.barrier_reset_scratch()
+    assert_equal(q_pool.scratch_epoch(), Int64(1))
+    zero_counter.store[ordering=Ordering.SEQUENTIAL](0)
+    run_parallel_ctx(q_pool, 8, zero_counter, _r2_barrier_scratch_job)
+    assert_true(zero_counter.load[ordering=Ordering.SEQUENTIAL]() >= 1)
+    assert_true(tls_scratch_resets() > resets_before)
+    q_pool.stop()
+
+    # 4. (#24) Profiler overflow-slot mutex guard beyond MAX_RING_SLOTS - 1
+    var ov_tl = ProfileTimeline()
+    assert_true(ov_tl.start("", overlay=False, async_flush=False))
+    # Saturate active ring counter so fresh workers land on OVERFLOW_RING_SLOT simultaneously
+    ov_tl.handle.word(ACTIVE_RINGS_WORD)[unsafe_offset=0].store[ordering=Ordering.SEQUENTIAL](
+        Int64(MAX_RING_SLOTS)
+    )
+    var ov_pool = JobPool()
+    assert_true(ov_pool.start(4))
+    var ov_ctx = ov_tl.handle.address
+    run_parallel_ctx(ov_pool, 64, ov_ctx, _r2_overflow_profiler_job)
+    ov_pool.stop()
+    ov_tl.end_frame()
+    assert_true(ov_tl.events_total >= 64)
+    ov_tl.finish()
+
+    # 5. (#25) Wasm32 sandbox hardening (empty key rejection, manifest binding, stack underflow, INT_MIN / -1) + HotReloadHost move safety
+    var good_wasm = _build_wasm_infinite_loop()
+    var m_empty = ModManifest("unsigned-mod", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=100)
+    assert_equal(sign_flmod_manifest(m_empty, good_wasm, ""), "")
+    assert_false(verify_flmod_manifest(m_empty, good_wasm, ""))
+    var rejected_empty_key = False
+    var vm_empty = ModSandboxVm(m_empty.copy())
+    try:
+        vm_empty.load_wasm(good_wasm, "")
+    except:
+        rejected_empty_key = True
+    assert_true(rejected_empty_key)
+    assert_equal(vm_empty.last_trap, TRAP_SIGNATURE_INVALID)
+
+    # Tampering max_events / max_spawns must invalidate signature
+    var m_bound = ModManifest("bound-mod", "1.0.0", MOD_CAP_ALL, fuel_limit=1000, max_events=8, max_spawns=4)
+    m_bound.signature_hex = sign_flmod_manifest(m_bound, good_wasm, "r2-secret")
+    assert_true(verify_flmod_manifest(m_bound, good_wasm, "r2-secret"))
+    var m_tampered_ev = m_bound.copy()
+    m_tampered_ev.max_events = 9999
+    assert_false(verify_flmod_manifest(m_tampered_ev, good_wasm, "r2-secret"))
+
+    # Malformed Wasm operand stack underflow traps with TRAP_BOUNDS (no panic/OOB)
+    var uf_vm = ModSandboxVm(ModManifest("uf", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=1000))
+    uf_vm.load_wasm(_build_wasm_stack_underflow(), allow_unsigned=True)
+    assert_equal(uf_vm.call_export("bad"), TRAP_BOUNDS)
+
+    # i32.div_s(INT32_MIN, -1) -> TRAP_INT_OVERFLOW; i32.rem_s(INT32_MIN, -1) == 0; -7 / 2 == -3
+    var div_ov_vm = ModSandboxVm(ModManifest("divov", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=1000))
+    div_ov_vm.load_wasm(_build_wasm_i32_binop_export(0x6D, -2147483648, -1, 0), allow_unsigned=True)
+    assert_equal(div_ov_vm.call_export("run"), TRAP_INT_OVERFLOW)
+
+    var rem_ov_vm = ModSandboxVm(ModManifest("remov", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=1000))
+    rem_ov_vm.load_wasm(_build_wasm_i32_binop_export(0x6F, -2147483648, -1, 0), allow_unsigned=True)
+    assert_equal(rem_ov_vm.call_export("run"), TRAP_NONE)
+    var rem_r = rem_ov_vm.mem_read_i32(0)
+    assert_true(rem_r[0])
+    assert_equal(rem_r[1], Int32(0))
+
+    var trunc_vm = ModSandboxVm(ModManifest("trunc", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=1000))
+    trunc_vm.load_wasm(_build_wasm_i32_binop_export(0x6D, -7, 2, 0), allow_unsigned=True)
+    assert_equal(trunc_vm.call_export("run"), TRAP_NONE)
+    var trunc_r = trunc_vm.mem_read_i32(0)
+    assert_true(trunc_r[0])
+    assert_equal(trunc_r[1], Int32(-3))
+
+    # HotReloadHost move + destruction safety after register_in_schedule (no dangling Pointer(to=self))
+    var hr_sched = Schedule()
+    var hr_world = World()
+    var hr_res = Resources()
+    var hr_pool = JobPool()
+    var hr_cmds = ParallelCommands()
+    var hr_slot_id = _r2_register_move_and_destroy_host(hr_sched, hr_world, hr_res, hr_pool, hr_cmds)
+    assert_true(hr_slot_id >= 0)
+    # host2 is now destroyed (generation bumped); running the schedule again MUST be a safe no-op!
+    hr_sched.run_stage(STAGE_UPDATE, hr_world, hr_res, hr_pool, hr_cmds)
+    print("  [PASS] (7) Round 2 hardening: WorldCellStreamer remap, SPARSE QueryState, TLS tcache/barrier, Profiler overflow, Wasm/HotReload")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -1295,4 +1788,5 @@ def main() raises:
     test_pillar4_detmath_hardening()
     test_pillar5_vfs_manifest_and_checkpoint_v2()
     test_pillar6_wasm32_sandbox_and_engine_app()
+    test_pillar7_r2_core_ecs_scene_profiler_wasm_hardening()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

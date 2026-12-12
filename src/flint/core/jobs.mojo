@@ -34,8 +34,12 @@ from flint.core.memory import (
     MEM_FRAME,
     SlabAllocatorView,
     SlabPageAllocator,
+    _mmap_anon,
+    _munmap_anon,
     tls_bind_worker_slot,
     tls_get_worker_slot,
+    tls_scratch_reset,
+    tls_scratch_sync_epoch,
 )
 from flint.core.profiler import Profiler, ZONE_NONE
 
@@ -61,7 +65,8 @@ comptime DEP_SLAB_CTRL_WORD: Int = STOP_WORD + 6
 comptime WAIT_PARKS_WORD: Int = STOP_WORD + 7
 comptime COMPLETED_WORD: Int = CACHE_LINE_WORDS * 4
 comptime HELPED_WORD: Int = CACHE_LINE_WORDS * 5
-comptime THREADS_WORD: Int = CACHE_LINE_WORDS * 6
+comptime SCRATCH_EPOCH_WORD: Int = CACHE_LINE_WORDS * 6
+comptime THREADS_WORD: Int = CACHE_LINE_WORDS * 7
 comptime MAX_WORKERS: Int = 32
 comptime WORKER_BOOT_WORDS: Int = 2
 comptime WORKER_BOOT_WORD: Int = THREADS_WORD + MAX_WORKERS
@@ -468,6 +473,9 @@ struct _JobPoolRef(Copyable, Movable):
         if job == NO_JOB:
             return False
         set_sim_float_mode()
+        var scratch_ep = self.word(SCRATCH_EPOCH_WORD)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        if scratch_ep > 0:
+            _ = tls_scratch_sync_epoch(scratch_ep)
         var chunk = self.claim(job)
         if chunk < 0:
             return False
@@ -607,11 +615,11 @@ struct JobPool(Movable):
         """Make the shared memory. Safe to repeat; a pool with no workers still runs jobs."""
         if self.address != 0:
             return True
-        var memory = external_call["calloc", Int](Int(1), POOL_WORDS * 8 + 64)
+        var memory = _mmap_anon(POOL_WORDS * 8)
         if memory == 0:
             return False
         self.block = memory
-        self.address = (memory + 63) & ~63
+        self.address = memory
         if self.dep_slab.ctrl_addr == 0:
             self.dep_slab = SlabPageAllocator(MEM_FRAME)
         self.word(DEP_SLAB_CTRL_WORD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(self.dep_slab.ctrl_addr))
@@ -676,10 +684,26 @@ struct JobPool(Movable):
             self.slot_word(slot, SLOT_DEP_OVERFLOW_TAIL)[unsafe_offset=0].store(0)
         self.dep_slab.release()
         if self.block != 0:
-            external_call["free", NoneType](self.block)
+            _munmap_anon(self.block, POOL_WORDS * 8)
         self.address = 0
         self.block = 0
         self.workers = 0
+
+    def barrier_reset_scratch(self) -> Int64:
+        """Advances the `JobPool` scratch barrier epoch and resets the calling thread's TLS
+        `ScratchArena`. Workers observe the new epoch and auto-reset their TLS `ScratchArena`
+        before executing their next job."""
+        if self.address == 0:
+            tls_scratch_reset()
+            return 0
+        var next_ep = self.word(SCRATCH_EPOCH_WORD)[unsafe_offset=0].fetch_add(1) + 1
+        _ = tls_scratch_sync_epoch(next_ep)
+        return next_ep
+
+    def scratch_epoch(self) -> Int64:
+        if self.address == 0:
+            return 0
+        return self.word(SCRATCH_EPOCH_WORD)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
 
     def stopping(self) -> Bool:
         if self.address == 0:

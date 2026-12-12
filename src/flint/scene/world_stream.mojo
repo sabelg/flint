@@ -227,11 +227,11 @@ def _world_cell_load_worker(ctx_addr: Int, _chunk: Int):
         var scene = Scene(ctx.cell_id)
         if ctx.is_binary:
             ctx.staged_entities = scene.load_flscnb_bytes(
-                ctx.staged_world, registry, ctx.raw_bytes, clear_existing=True
+                ctx.staged_world, registry, ctx.raw_bytes, clear_existing=True, resolve_slots=False
             )
         else:
             ctx.staged_entities = scene.load_flscn_bytes(
-                ctx.staged_world, registry, ctx.raw_bytes, clear_existing=True
+                ctx.staged_world, registry, ctx.raw_bytes, clear_existing=True, resolve_slots=False
             )
         # Snapshot local parent-slot indices so main-thread commit remaps hierarchy links in O(N).
         var n_ents = len(ctx.staged_entities)
@@ -247,7 +247,12 @@ def _world_cell_load_worker(ctx_addr: Int, _chunk: Int):
                 var hit = idx_map.get((UInt64(pe.index) << 32) | UInt64(pe.generation))
                 if hit:
                     ctx.parent_slots[slot] = hit.value()
-        if ctx.compute_baseline:
+        var has_slot_hooks = False
+        for ci in range(len(registry.entries)):
+            if registry.entries[ci].has_slot_hooks:
+                has_slot_hooks = True
+                break
+        if ctx.compute_baseline and not has_slot_hooks:
             scene.name = ctx.cell_id
             ctx.baseline = fnv64(scene.save_flscnb_entities(ctx.staged_world, registry, ctx.staged_entities))
         ctx.raw_bytes.clear()
@@ -609,6 +614,18 @@ struct WorldCellStreamer(Movable):
             var p = ctx.parent_slots[slot] if slot < len(ctx.parent_slots) else -1
             if p >= 0 and p < n_members:
                 _ = set_parent(world, members[slot], members[p])
+        # Remap all non-Parent slot-hooked Entity handles (e.g. BoneSocketComponent) onto live `members`.
+        var has_slot_hooks = False
+        for ci in range(len(registry.entries)):
+            if registry.entries[ci].has_slot_hooks:
+                has_slot_hooks = True
+                for slot in range(n_members):
+                    if registry.has_on_entity(ci, world, members[slot]):
+                        registry.resolve_entity_slots(ci, world, members[slot], members)
+        var baseline = ctx.baseline
+        if ctx.compute_baseline and has_slot_hooks:
+            var bscene = Scene(self.cells[ctx.cell_idx].id)
+            baseline = fnv64(bscene.save_flscnb_entities(world, registry, members))
         # Register CellActors and rollback cleanly on duplicate actor ID.
         var ids = List[String]()
         for entity in members:
@@ -623,7 +640,7 @@ struct WorldCellStreamer(Movable):
                     raise Error("duplicate live world actor: " + id)
                 self._actors[id] = entity
                 ids.append(id)
-        self._resident.append(_ResidentCell(ctx.cell_idx, members^, ids^, ctx.baseline))
+        self._resident.append(_ResidentCell(ctx.cell_idx, members^, ids^, baseline))
         self.loads += 1
 
     def update_async(

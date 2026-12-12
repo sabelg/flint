@@ -2171,7 +2171,7 @@ comptime _INITIAL_ARCH_HASH_CAP: Int = 64
 
 @fieldwise_init
 struct ChunkView(Copyable, Movable):
-    """Contiguous column-slice view over one `ArchetypeChunk` (supports arity 1..16 with zero heap allocs)."""
+    """Contiguous column-slice view over one `ArchetypeChunk` run (arity 1..16, table + sparse)."""
     var archetype_id: Int
     var chunk_idx: Int
     var count: Int
@@ -2180,6 +2180,9 @@ struct ChunkView(Copyable, Movable):
     var num_cols: Int
     var col_ptrs: Array[Int, MAX_CHUNK_QUERY_COLS]
     var col_strides: Array[Int, MAX_CHUNK_QUERY_COLS]
+    var world_addr: Int
+    var col_is_sparse: Array[UInt8, MAX_CHUNK_QUERY_COLS]
+    var col_sparse_sidx: Array[Int32, MAX_CHUNK_QUERY_COLS]
 
     @always_inline
     def len(self) -> Int:
@@ -2196,6 +2199,12 @@ struct ChunkView(Copyable, Movable):
         return self.col_ptrs[col]
 
     @always_inline
+    def is_sparse_col(self, col: Int) -> Bool:
+        if col < 0 or col >= self.num_cols:
+            return False
+        return self.col_is_sparse[col] != 0
+
+    @always_inline
     def col_ptr[C: Component](self, col: Int) -> Pointer[C, MutAnyOrigin]:
         return Pointer[C, MutAnyOrigin](unsafe_from_address=self.col_ptrs[col])
 
@@ -2205,21 +2214,36 @@ struct ChunkView(Copyable, Movable):
 
     @always_inline
     def cell_ptr[C: Component](self, col: Int, row: Int) -> Pointer[C, MutAnyOrigin]:
-        return Pointer[C, MutAnyOrigin](
-            unsafe_from_address=self.col_ptrs[col] + row * self.col_strides[col]
-        )
+        if self.col_is_sparse[col] != 0:
+            var e = self.entity(row)
+            ref w = Pointer[World, MutAnyOrigin](unsafe_from_address=self.world_addr)[unsafe_offset=0]
+            var addr = w._sparse_value_ptr_by_sidx(Int(self.col_sparse_sidx[col]), e.index)
+            if addr == 0 and self.col_strides[col] == 0:
+                addr = self.entities_ptr
+            return Pointer[C, MutAnyOrigin](unsafe_from_address=addr)
+        var base = self.col_ptrs[col]
+        if base == 0 and self.col_strides[col] == 0:
+            return Pointer[C, MutAnyOrigin](unsafe_from_address=self.entities_ptr)
+        return Pointer[C, MutAnyOrigin](unsafe_from_address=base + row * self.col_strides[col])
 
 
 struct QueryState(Copyable, Movable):
     """Generation-validated ECS query cache backed by `World.comp_to_archetypes` inverted index.
 
-    Caches matched archetype IDs, pre-resolved column indices, and reusable `ChunkView` scratch
-    storage across frames so steady-state `for_each_chunk` and `par_for_each_chunk` dispatches
-    perform O(1) cache validation and zero per-dispatch heap allocations.
+    Supports both `STORAGE_TABLE` and `STORAGE_SPARSE` required/excluded components. Caches
+    matched archetype IDs, pre-resolved column indices, sparse descriptors, and reusable
+    `ChunkView` scratch storage across frames so steady-state `for_each_chunk` and
+    `par_for_each_chunk` dispatches perform O(1) cache validation and zero per-dispatch heap allocs.
     """
     var required_tids: List[Int]
     var required_mask: ComponentBitSet
     var excluded_mask: ComponentBitSet
+    var req_sparse_mask: ComponentBitSet
+    var ex_sparse_mask: ComponentBitSet
+    var has_sparse_filter: Bool
+    var col_is_sparse: Array[UInt8, MAX_CHUNK_QUERY_COLS]
+    var col_sparse_sidx: Array[Int32, MAX_CHUNK_QUERY_COLS]
+    var col_elem_sizes: Array[Int32, MAX_CHUNK_QUERY_COLS]
     var cached_generation: UInt64
     var matched_archetypes: List[Int]
     var matched_col_indices: List[Array[Int32, MAX_CHUNK_QUERY_COLS]]
@@ -2229,7 +2253,7 @@ struct QueryState(Copyable, Movable):
 
     def __init__(
         out self,
-        required_tids: List[Int],
+        required_tids: List[Int] = List[Int](),
         excluded_mask: ComponentBitSet = ComponentBitSet(),
     ):
         self.required_tids = required_tids.copy()
@@ -2239,6 +2263,12 @@ struct QueryState(Copyable, Movable):
                 req.set(required_tids[i])
         self.required_mask = req^
         self.excluded_mask = excluded_mask.copy()
+        self.req_sparse_mask = ComponentBitSet()
+        self.ex_sparse_mask = ComponentBitSet()
+        self.has_sparse_filter = False
+        self.col_is_sparse = Array[UInt8, MAX_CHUNK_QUERY_COLS](fill=UInt8(0))
+        self.col_sparse_sidx = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=Int32(-1))
+        self.col_elem_sizes = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=Int32(0))
         self.cached_generation = 0
         self.matched_archetypes = List[Int]()
         self.matched_col_indices = List[Array[Int32, MAX_CHUNK_QUERY_COLS]]()
@@ -2250,6 +2280,12 @@ struct QueryState(Copyable, Movable):
         self.required_tids = copy.required_tids.copy()
         self.required_mask = copy.required_mask.copy()
         self.excluded_mask = copy.excluded_mask.copy()
+        self.req_sparse_mask = copy.req_sparse_mask.copy()
+        self.ex_sparse_mask = copy.ex_sparse_mask.copy()
+        self.has_sparse_filter = copy.has_sparse_filter
+        self.col_is_sparse = copy.col_is_sparse.copy()
+        self.col_sparse_sidx = copy.col_sparse_sidx.copy()
+        self.col_elem_sizes = copy.col_elem_sizes.copy()
         self.cached_generation = copy.cached_generation
         self.matched_archetypes = copy.matched_archetypes.copy()
         self.matched_col_indices = copy.matched_col_indices.copy()
@@ -2266,8 +2302,8 @@ struct QueryState(Copyable, Movable):
         return len(self.matched_archetypes)
 
     def sync(mut self, world: World) -> Bool:
-        """Synchronizes matched archetypes against `world.archetype_generation`.
-        Returns `False` on O(1) cache hit, `True` when rebuilt via inverted index."""
+        """Synchronizes matched archetypes and `STORAGE_SPARSE` descriptors against
+        `world.archetype_generation`. Returns `False` on O(1) cache hit, `True` when rebuilt."""
         if self.cached_generation == world.archetype_generation and self.cached_generation != 0:
             self.cache_hits += 1
             return False
@@ -2279,7 +2315,22 @@ struct QueryState(Copyable, Movable):
 
         var req_table = self.required_mask.intersection(world.table_comp_mask)
         var ex_table = self.excluded_mask.intersection(world.table_comp_mask)
+        self.req_sparse_mask = self.required_mask.intersection(world.sparse_comp_mask)
+        self.ex_sparse_mask = self.excluded_mask.intersection(world.sparse_comp_mask)
+        self.has_sparse_filter = (
+            (not self.req_sparse_mask.is_empty()) or (not self.ex_sparse_mask.is_empty())
+        )
         var n_cols = min(len(self.required_tids), MAX_CHUNK_QUERY_COLS)
+        self.col_is_sparse = Array[UInt8, MAX_CHUNK_QUERY_COLS](fill=UInt8(0))
+        self.col_sparse_sidx = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=Int32(-1))
+        self.col_elem_sizes = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=Int32(0))
+        for k in range(n_cols):
+            var tid = self.required_tids[k]
+            if tid >= 0 and tid < len(world.components):
+                self.col_elem_sizes[k] = Int32(world.components[tid].byte_size)
+                if world.sparse_comp_mask.test(tid):
+                    self.col_is_sparse[k] = UInt8(1)
+                    self.col_sparse_sidx[k] = Int32(world.comp_to_sparse[tid])
 
         # Pick the required table component with the smallest inverted archetype list.
         var best_tid = -1
@@ -2303,7 +2354,8 @@ struct QueryState(Copyable, Movable):
                     continue
                 var cols = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=-1)
                 for k in range(n_cols):
-                    cols[k] = Int32(arch.col_index(self.required_tids[k]))
+                    if self.col_is_sparse[k] == 0:
+                        cols[k] = Int32(arch.col_index(self.required_tids[k]))
                 self.matched_archetypes.append(a)
                 self.matched_col_indices.append(cols^)
         else:
@@ -2315,7 +2367,8 @@ struct QueryState(Copyable, Movable):
                     continue
                 var cols = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=-1)
                 for k in range(n_cols):
-                    cols[k] = Int32(arch.col_index(self.required_tids[k]))
+                    if self.col_is_sparse[k] == 0:
+                        cols[k] = Int32(arch.col_index(self.required_tids[k]))
                 self.matched_archetypes.append(a)
                 self.matched_col_indices.append(cols^)
         return True
@@ -2326,17 +2379,96 @@ struct _ParChunkDispatch(Copyable, ImplicitlyCopyable, Movable):
     var pool_addr: Int
     var slices_ptr: Int
     var user_ctx: Int
+    var rt_base: Int
 
 
 def _par_chunk_worker[
     body: def(ChunkView, Int, Int) thin -> None
 ](ctx_addr: Int, slice_idx: Int):
-    """Zero-indirect-call, zero-per-row-atomic parallel chunk worker."""
+    """Zero-indirect-call, chunk-level-ordered parallel chunk worker (zero per-row atomics)."""
     var disp = Pointer[_ParChunkDispatch, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    ref pool = Pointer[JobPool, ImmutAnyOrigin](unsafe_from_address=disp.pool_addr)[unsafe_offset=0]
-    var worker_id = pool.current_thread_index()
+    var worker_id = 0
+    if disp.pool_addr != 0:
+        ref pool = Pointer[JobPool, ImmutAnyOrigin](unsafe_from_address=disp.pool_addr)[unsafe_offset=0]
+        worker_id = pool.current_thread_index()
     ref view = Pointer[ChunkView, ImmutAnyOrigin](unsafe_from_address=disp.slices_ptr)[unsafe_offset=slice_idx]
+    var prev_imp = UInt64(0)
+    if disp.rt_base != 0:
+        var slot = _lane_order_slot_from_base(disp.rt_base, worker_id)
+        prev_imp = UInt64(slot[unsafe_offset=0].load())
+        slot[unsafe_offset=0].store(Int64(UInt64(view.global_offset) + 1))
     body(view, worker_id, disp.user_ctx)
+    if disp.rt_base != 0:
+        _lane_order_slot_from_base(disp.rt_base, worker_id)[unsafe_offset=0].store(Int64(prev_imp))
+
+
+@fieldwise_init
+struct _ParAdapterCtx1[C0: Component](Copyable, ImplicitlyCopyable, Movable):
+    var kernel: def(Int, Int, Entity, Pointer[Self.C0, MutAnyOrigin], Int) thin -> None
+    var user_ctx: Int
+
+
+def _par_adapter_chunk1[C0: Component](view: ChunkView, lane: Int, ctx_addr: Int):
+    var ctx = Pointer[_ParAdapterCtx1[C0], ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var kfn = ctx.kernel
+    var n = view.len()
+    for r in range(n):
+        kfn(lane, view.global_offset + r, view.entity(r), view.cell_ptr[C0](0, r), ctx.user_ctx)
+
+
+@fieldwise_init
+struct _ParAdapterCtx2[C0: Component, C1: Component](Copyable, ImplicitlyCopyable, Movable):
+    var kernel: def(
+        Int, Int, Entity, Pointer[Self.C0, MutAnyOrigin], Pointer[Self.C1, MutAnyOrigin], Int
+    ) thin -> None
+    var user_ctx: Int
+
+
+def _par_adapter_chunk2[C0: Component, C1: Component](view: ChunkView, lane: Int, ctx_addr: Int):
+    var ctx = Pointer[_ParAdapterCtx2[C0, C1], ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var kfn = ctx.kernel
+    var n = view.len()
+    for r in range(n):
+        kfn(
+            lane,
+            view.global_offset + r,
+            view.entity(r),
+            view.cell_ptr[C0](0, r),
+            view.cell_ptr[C1](1, r),
+            ctx.user_ctx,
+        )
+
+
+@fieldwise_init
+struct _ParAdapterCtx3[C0: Component, C1: Component, C2: Component](Copyable, ImplicitlyCopyable, Movable):
+    var kernel: def(
+        Int,
+        Int,
+        Entity,
+        Pointer[Self.C0, MutAnyOrigin],
+        Pointer[Self.C1, MutAnyOrigin],
+        Pointer[Self.C2, MutAnyOrigin],
+        Int,
+    ) thin -> None
+    var user_ctx: Int
+
+
+def _par_adapter_chunk3[C0: Component, C1: Component, C2: Component](
+    view: ChunkView, lane: Int, ctx_addr: Int
+):
+    var ctx = Pointer[_ParAdapterCtx3[C0, C1, C2], ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var kfn = ctx.kernel
+    var n = view.len()
+    for r in range(n):
+        kfn(
+            lane,
+            view.global_offset + r,
+            view.entity(r),
+            view.cell_ptr[C0](0, r),
+            view.cell_ptr[C1](1, r),
+            view.cell_ptr[C2](2, r),
+            ctx.user_ctx,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -3638,96 +3770,20 @@ struct World(Movable):
         read_only: Bool = False,
         changed_since: UInt32 = 0,
     ):
-        """Lifetime-safe parallel iteration over all entities with `C0` across `JobPool`.
-        Set `read_only=True` to avoid dirtying `changed_ticks`; set `changed_since > 0`
-        to skip unchanged chunks/SIMD groups."""
+        """Lifetime-safe parallel iteration over all entities with `C0` across `JobPool`,
+        backed by `QueryState` + `comp_to_archetypes` + chunk-level `par_for_each_chunk`."""
         var tid0 = self.find_component_by_hash(C0.COMPONENT_ID)
         if tid0 < 0:
             return
-        var rt_base = _ecs_runtime_base() if _ecs_runtime_ensure() else 0
-        var req_mask = ComponentBitSet().with_bit(tid0)
-        var req_table = req_mask.intersection(self.table_comp_mask)
-        var ex_table = without_mask.intersection(self.table_comp_mask)
-        var ex_sparse = without_mask.intersection(self.sparse_comp_mask)
-        var has_ex_table = not ex_table.is_empty()
-        var has_ex_sparse = not ex_sparse.is_empty()
-        var is_sp0 = (C0.STORAGE_MODE == STORAGE_SPARSE)
-        var esz0 = self.components[tid0].byte_size
-
-        var slices = List[_ParSlice1]()
-        var global_base = 0
-        if is_sp0:
-            var sidx0 = self.comp_to_sparse[tid0]
-            var n_dense = len(self.sparse_sets[sidx0].dense_entities)
-            if n_dense == 0:
-                return
-            var ents_ptr = Int(self.sparse_sets[sidx0].dense_entities.unsafe_ptr())
-            var off = 0
-            while off < n_dense:
-                var rc = min(DEFAULT_CHUNK_ROWS, n_dense - off)
-                slices.append(_ParSlice1(ents_ptr, 0, esz0, off, rc, global_base, True, True))
-                global_base += rc
-                off += rc
-        else:
-            for a in range(len(self.archetypes)):
-                if not self.archetypes[a].table_mask.contains_all(req_table):
-                    continue
-                if self.archetypes[a].table_mask.intersects(ex_table):
-                    continue
-                var col0 = self.archetypes[a].col_index(tid0)
-                for ch in range(len(self.archetypes[a].chunks)):
-                    var cnt = self.archetypes[a].chunks[ch].count
-                    if cnt <= 0:
-                        continue
-                    if changed_since > 0:
-                        if not self.archetypes[a].chunks[ch].any_group_changed_since(col0, changed_since):
-                            continue
-                        var ents_ptr = Int(self.archetypes[a].chunks[ch].entities.unsafe_ptr())
-                        var c0_ptr = self.archetypes[a].chunks[ch].column_ptr(col0)
-                        var active_groups = (cnt + (SIMD_LANES - 1)) >> 3
-                        for g in range(active_groups):
-                            if self.archetypes[a].chunks[ch].group_changed_tick(col0, g) <= changed_since:
-                                continue
-                            var rs = g << 3
-                            var rc = min(cnt - rs, SIMD_LANES)
-                            if not read_only:
-                                self.archetypes[a].chunks[ch].mark_changed(col0, rs, self.current_tick)
-                            slices.append(_ParSlice1(ents_ptr, c0_ptr, esz0, rs, rc, global_base, False, False))
-                            global_base += rc
-                    else:
-                        if not read_only:
-                            self.archetypes[a].chunks[ch].mark_all_groups_changed(col0, self.current_tick)
-                        var ents_ptr = Int(self.archetypes[a].chunks[ch].entities.unsafe_ptr())
-                        var c0_ptr = self.archetypes[a].chunks[ch].column_ptr(col0)
-                        slices.append(_ParSlice1(ents_ptr, c0_ptr, esz0, 0, cnt, global_base, False, False))
-                        global_base += cnt
-
-        if len(slices) > 0:
-            var disp = _ParDispatch1[C0](
-                Int(Pointer(to=self)),
-                Int(Pointer(to=pool)),
-                Int(slices.unsafe_ptr()),
-                kernel,
-                user_ctx,
-                tid0,
-                ex_sparse^,
-                has_ex_sparse,
-                ex_table^,
-                has_ex_table,
-                rt_base,
-                changed_since,
-                read_only,
-                self.current_tick,
-            )
-            run_parallel_ctx(pool, len(slices), disp, _par_worker1[C0])
-        for a in range(len(self.archetypes)):
-            for ch in range(len(self.archetypes[a].chunks)):
-                self.archetypes[a].chunks[ch].keep_alive()
-        for s in range(len(self.sparse_sets)):
-            self.sparse_sets[s].keep_alive()
-        self.keep_alive()
-        var anchor_slices = len(slices)
-        _ = anchor_slices
+        var req = List[Int](capacity=1)
+        req.append(tid0)
+        var qs = QueryState(req, without_mask)
+        var wmask = ComponentBitSet() if read_only else ComponentBitSet().with_bit(tid0)
+        var adapter = _ParAdapterCtx1[C0](kernel, user_ctx)
+        _ = self.par_for_each_chunk[_par_adapter_chunk1[C0]](
+            qs, pool, Int(Pointer(to=adapter)), wmask, changed_since
+        )
+        _ = adapter.user_ctx
 
     def par_for_each2[C0: Component, C1: Component](
         mut self,
@@ -3738,211 +3794,22 @@ struct World(Movable):
         read_only: Bool = False,
         changed_since: UInt32 = 0,
     ):
-        """Lifetime-safe parallel iteration over all entities with `(C0, C1)` across `JobPool`.
-        Set `read_only=True` to avoid dirtying `changed_ticks`; set `changed_since > 0`
-        to skip unchanged chunks/SIMD groups."""
+        """Lifetime-safe parallel iteration over all entities with `(C0, C1)` across `JobPool`,
+        backed by `QueryState` + `comp_to_archetypes` + chunk-level `par_for_each_chunk`."""
         var tid0 = self.find_component_by_hash(C0.COMPONENT_ID)
         var tid1 = self.find_component_by_hash(C1.COMPONENT_ID)
         if tid0 < 0 or tid1 < 0:
             return
-        var rt_base = _ecs_runtime_base() if _ecs_runtime_ensure() else 0
-        var req_mask = ComponentBitSet().with_bit(tid0).with_bit(tid1)
-        var req_table = req_mask.intersection(self.table_comp_mask)
-        var req_sparse = req_mask.intersection(self.sparse_comp_mask)
-        var ex_table = without_mask.intersection(self.table_comp_mask)
-        var ex_sparse = without_mask.intersection(self.sparse_comp_mask)
-        var has_ex_table = not ex_table.is_empty()
-        var has_ex_sparse = not ex_sparse.is_empty()
-        var is_sp0 = (C0.STORAGE_MODE == STORAGE_SPARSE)
-        var is_sp1 = (C1.STORAGE_MODE == STORAGE_SPARSE)
-        var esz0 = self.components[tid0].byte_size
-        var esz1 = self.components[tid1].byte_size
-
-        var slices = List[_ParSlice2]()
-        var matched_ents = List[Entity]()
-        var global_base = 0
-        var use_sparse_drv = False
-        var drv_sidx = -1
-        if not req_sparse.is_empty():
-            var drv = self._smallest_sparse_driver(req_sparse)
-            if drv[0] >= 0:
-                if drv[1] == 0:
-                    return
-                if req_table.is_empty() or drv[1] < self._matching_archetype_entity_count(req_table, ex_table):
-                    use_sparse_drv = True
-                    drv_sidx = drv[0]
-
-        if use_sparse_drv and req_table.is_empty():
-            var n_dense = len(self.sparse_sets[drv_sidx].dense_entities)
-            var ents_ptr = Int(self.sparse_sets[drv_sidx].dense_entities.unsafe_ptr())
-            var off = 0
-            while off < n_dense:
-                var rc = min(DEFAULT_CHUNK_ROWS, n_dense - off)
-                slices.append(
-                    _ParSlice2(ents_ptr, 0, esz0, 0, esz1, off, rc, global_base, is_sp0, is_sp1, 0, -1, -1, True, False)
-                )
-                global_base += rc
-                off += rc
-        elif use_sparse_drv:
-            var n_dense = len(self.sparse_sets[drv_sidx].dense_entities)
-            for i in range(n_dense):
-                var e = self.sparse_sets[drv_sidx].dense_entities[i]
-                if not self.is_alive(e):
-                    continue
-                var idx = Int(e.index)
-                if has_ex_sparse and self.entities[idx].sparse_mask.intersects(ex_sparse):
-                    continue
-                if not self.entities[idx].sparse_mask.contains_all(req_sparse):
-                    continue
-                var arch_id = Int(self.entities[idx].archetype_id)
-                if not self.archetypes[arch_id].table_mask.contains_all(req_table):
-                    continue
-                if has_ex_table and self.archetypes[arch_id].table_mask.intersects(ex_table):
-                    continue
-                var ch = Int(self.entities[idx].chunk_idx)
-                var row = Int(self.entities[idx].row_in_chunk)
-                var col0 = -1 if is_sp0 else self.archetypes[arch_id].col_index(tid0)
-                var col1 = -1 if is_sp1 else self.archetypes[arch_id].col_index(tid1)
-                var d0 = self.sparse_sets[self.comp_to_sparse[tid0]].dense_index_of(e.index) if is_sp0 else -1
-                var d1 = self.sparse_sets[self.comp_to_sparse[tid1]].dense_index_of(e.index) if is_sp1 else -1
-                if (is_sp0 and d0 < 0) or (is_sp1 and d1 < 0):
-                    continue
-                if changed_since > 0:
-                    var c0 = (
-                        self.sparse_sets[self.comp_to_sparse[tid0]].changed_ticks[d0] > changed_since
-                        if is_sp0
-                        else self.archetypes[arch_id].chunks[ch].row_changed_since(col0, row, changed_since)
-                    )
-                    var c1 = (
-                        self.sparse_sets[self.comp_to_sparse[tid1]].changed_ticks[d1] > changed_since
-                        if is_sp1
-                        else self.archetypes[arch_id].chunks[ch].row_changed_since(col1, row, changed_since)
-                    )
-                    if not c0 and not c1:
-                        continue
-                if not read_only:
-                    if is_sp0:
-                        self.sparse_sets[self.comp_to_sparse[tid0]].changed_ticks[d0] = self.current_tick
-                    else:
-                        self.archetypes[arch_id].chunks[ch].mark_changed(col0, row, self.current_tick)
-                    if is_sp1:
-                        self.sparse_sets[self.comp_to_sparse[tid1]].changed_ticks[d1] = self.current_tick
-                    else:
-                        self.archetypes[arch_id].chunks[ch].mark_changed(col1, row, self.current_tick)
-                matched_ents.append(e)
-            var n_matched = len(matched_ents)
-            if n_matched > 0:
-                var ents_ptr = Int(matched_ents.unsafe_ptr())
-                var off = 0
-                while off < n_matched:
-                    var rc = min(DEFAULT_CHUNK_ROWS, n_matched - off)
-                    slices.append(
-                        _ParSlice2(ents_ptr, 0, esz0, 0, esz1, off, rc, global_base, is_sp0, is_sp1, 0, -1, -1, True, True)
-                    )
-                    global_base += rc
-                    off += rc
-        else:
-            for a in range(len(self.archetypes)):
-                if not self.archetypes[a].table_mask.contains_all(req_table):
-                    continue
-                if self.archetypes[a].table_mask.intersects(ex_table):
-                    continue
-                var col0 = -1 if is_sp0 else self.archetypes[a].col_index(tid0)
-                var col1 = -1 if is_sp1 else self.archetypes[a].col_index(tid1)
-                for ch in range(len(self.archetypes[a].chunks)):
-                    var cnt = self.archetypes[a].chunks[ch].count
-                    if cnt <= 0:
-                        continue
-                    if changed_since > 0 and not is_sp0 and not is_sp1:
-                        var c0_chg = self.archetypes[a].chunks[ch].any_group_changed_since(col0, changed_since)
-                        var c1_chg = self.archetypes[a].chunks[ch].any_group_changed_since(col1, changed_since)
-                        if not c0_chg and not c1_chg:
-                            continue
-                        var ents_ptr = Int(self.archetypes[a].chunks[ch].entities.unsafe_ptr())
-                        var c0_ptr = self.archetypes[a].chunks[ch].column_ptr(col0)
-                        var c1_ptr = self.archetypes[a].chunks[ch].column_ptr(col1)
-                        var active_groups = (cnt + (SIMD_LANES - 1)) >> 3
-                        for g in range(active_groups):
-                            if (
-                                self.archetypes[a].chunks[ch].group_changed_tick(col0, g) <= changed_since
-                                and self.archetypes[a].chunks[ch].group_changed_tick(col1, g) <= changed_since
-                            ):
-                                continue
-                            var rs = g << 3
-                            var rc = min(cnt - rs, SIMD_LANES)
-                            if not read_only:
-                                self.archetypes[a].chunks[ch].mark_changed(col0, rs, self.current_tick)
-                                self.archetypes[a].chunks[ch].mark_changed(col1, rs, self.current_tick)
-                            slices.append(
-                                _ParSlice2(
-                                    ents_ptr, c0_ptr, esz0, c1_ptr, esz1, rs, rc, global_base, False, False, 0, col0, col1, False, False
-                                )
-                            )
-                            global_base += rc
-                    else:
-                        if changed_since == 0:
-                            if not is_sp0 and not read_only:
-                                self.archetypes[a].chunks[ch].mark_all_groups_changed(col0, self.current_tick)
-                            if not is_sp1 and not read_only:
-                                self.archetypes[a].chunks[ch].mark_all_groups_changed(col1, self.current_tick)
-                            if (is_sp0 or is_sp1) and not read_only:
-                                for r in range(cnt):
-                                    var e = self.archetypes[a].chunks[ch].entities[r]
-                                    ref sm = self.entities[Int(e.index)].sparse_mask
-                                    if has_ex_sparse and sm.intersects(ex_sparse):
-                                        continue
-                                    if (is_sp0 and not sm.test(tid0)) or (is_sp1 and not sm.test(tid1)):
-                                        continue
-                                    if is_sp0:
-                                        var sidx0 = self.comp_to_sparse[tid0]
-                                        var di0 = self.sparse_sets[sidx0].dense_index_of(e.index)
-                                        if di0 >= 0:
-                                            self.sparse_sets[sidx0].changed_ticks[di0] = self.current_tick
-                                    if is_sp1:
-                                        var sidx1 = self.comp_to_sparse[tid1]
-                                        var di1 = self.sparse_sets[sidx1].dense_index_of(e.index)
-                                        if di1 >= 0:
-                                            self.sparse_sets[sidx1].changed_ticks[di1] = self.current_tick
-                        var ents_ptr = Int(self.archetypes[a].chunks[ch].entities.unsafe_ptr())
-                        var c0_ptr = 0 if is_sp0 else self.archetypes[a].chunks[ch].column_ptr(col0)
-                        var c1_ptr = 0 if is_sp1 else self.archetypes[a].chunks[ch].column_ptr(col1)
-                        var chunk_addr = Int(Pointer(to=self.archetypes[a].chunks[ch]))
-                        slices.append(
-                            _ParSlice2(
-                                ents_ptr, c0_ptr, esz0, c1_ptr, esz1, 0, cnt, global_base, is_sp0, is_sp1, chunk_addr, col0, col1, False, False
-                            )
-                        )
-                        global_base += cnt
-
-        if len(slices) > 0:
-            var disp = _ParDispatch2[C0, C1](
-                Int(Pointer(to=self)),
-                Int(Pointer(to=pool)),
-                Int(slices.unsafe_ptr()),
-                kernel,
-                user_ctx,
-                tid0,
-                tid1,
-                ex_sparse^,
-                has_ex_sparse,
-                ex_table^,
-                has_ex_table,
-                rt_base,
-                changed_since,
-                read_only,
-                self.current_tick,
-            )
-            run_parallel_ctx(pool, len(slices), disp, _par_worker2[C0, C1])
-        for a in range(len(self.archetypes)):
-            for ch in range(len(self.archetypes[a].chunks)):
-                self.archetypes[a].chunks[ch].keep_alive()
-        for s in range(len(self.sparse_sets)):
-            self.sparse_sets[s].keep_alive()
-        self.keep_alive()
-        var anchor_matched = len(matched_ents)
-        var anchor_slices = len(slices)
-        _ = anchor_matched
-        _ = anchor_slices
+        var req = List[Int](capacity=2)
+        req.append(tid0)
+        req.append(tid1)
+        var qs = QueryState(req, without_mask)
+        var wmask = ComponentBitSet() if read_only else ComponentBitSet().with_bit(tid0).with_bit(tid1)
+        var adapter = _ParAdapterCtx2[C0, C1](kernel, user_ctx)
+        _ = self.par_for_each_chunk[_par_adapter_chunk2[C0, C1]](
+            qs, pool, Int(Pointer(to=adapter)), wmask, changed_since
+        )
+        _ = adapter.user_ctx
 
     def par_for_each3[C0: Component, C1: Component, C2: Component](
         mut self,
@@ -3961,249 +3828,28 @@ struct World(Movable):
         read_only: Bool = False,
         changed_since: UInt32 = 0,
     ):
-        """Lifetime-safe parallel iteration over all entities with `(C0, C1, C2)` across `JobPool`.
-        Set `read_only=True` to avoid dirtying `changed_ticks`; set `changed_since > 0`
-        to skip unchanged chunks/SIMD groups."""
+        """Lifetime-safe parallel iteration over all entities with `(C0, C1, C2)` across `JobPool`,
+        backed by `QueryState` + `comp_to_archetypes` + chunk-level `par_for_each_chunk`."""
         var tid0 = self.find_component_by_hash(C0.COMPONENT_ID)
         var tid1 = self.find_component_by_hash(C1.COMPONENT_ID)
         var tid2 = self.find_component_by_hash(C2.COMPONENT_ID)
         if tid0 < 0 or tid1 < 0 or tid2 < 0:
             return
-        var rt_base = _ecs_runtime_base() if _ecs_runtime_ensure() else 0
-        var req_mask = ComponentBitSet().with_bit(tid0).with_bit(tid1).with_bit(tid2)
-        var req_table = req_mask.intersection(self.table_comp_mask)
-        var req_sparse = req_mask.intersection(self.sparse_comp_mask)
-        var ex_table = without_mask.intersection(self.table_comp_mask)
-        var ex_sparse = without_mask.intersection(self.sparse_comp_mask)
-        var has_ex_table = not ex_table.is_empty()
-        var has_ex_sparse = not ex_sparse.is_empty()
-        var is_sp0 = (C0.STORAGE_MODE == STORAGE_SPARSE)
-        var is_sp1 = (C1.STORAGE_MODE == STORAGE_SPARSE)
-        var is_sp2 = (C2.STORAGE_MODE == STORAGE_SPARSE)
-        var esz0 = self.components[tid0].byte_size
-        var esz1 = self.components[tid1].byte_size
-        var esz2 = self.components[tid2].byte_size
-
-        var slices = List[_ParSlice3]()
-        var matched_ents = List[Entity]()
-        var global_base = 0
-        var use_sparse_drv = False
-        var drv_sidx = -1
-        if not req_sparse.is_empty():
-            var drv = self._smallest_sparse_driver(req_sparse)
-            if drv[0] >= 0:
-                if drv[1] == 0:
-                    return
-                if req_table.is_empty() or drv[1] < self._matching_archetype_entity_count(req_table, ex_table):
-                    use_sparse_drv = True
-                    drv_sidx = drv[0]
-
-        if use_sparse_drv and req_table.is_empty():
-            var n_dense = len(self.sparse_sets[drv_sidx].dense_entities)
-            var ents_ptr = Int(self.sparse_sets[drv_sidx].dense_entities.unsafe_ptr())
-            var off = 0
-            while off < n_dense:
-                var rc = min(DEFAULT_CHUNK_ROWS, n_dense - off)
-                slices.append(
-                    _ParSlice3(
-                        ents_ptr, 0, esz0, 0, esz1, 0, esz2, off, rc, global_base, is_sp0, is_sp1, is_sp2, 0, -1, -1, -1, True, False
-                    )
-                )
-                global_base += rc
-                off += rc
-        elif use_sparse_drv:
-            var n_dense = len(self.sparse_sets[drv_sidx].dense_entities)
-            for i in range(n_dense):
-                var e = self.sparse_sets[drv_sidx].dense_entities[i]
-                if not self.is_alive(e):
-                    continue
-                var idx = Int(e.index)
-                if has_ex_sparse and self.entities[idx].sparse_mask.intersects(ex_sparse):
-                    continue
-                if not self.entities[idx].sparse_mask.contains_all(req_sparse):
-                    continue
-                var arch_id = Int(self.entities[idx].archetype_id)
-                if not self.archetypes[arch_id].table_mask.contains_all(req_table):
-                    continue
-                if has_ex_table and self.archetypes[arch_id].table_mask.intersects(ex_table):
-                    continue
-                var ch = Int(self.entities[idx].chunk_idx)
-                var row = Int(self.entities[idx].row_in_chunk)
-                var col0 = -1 if is_sp0 else self.archetypes[arch_id].col_index(tid0)
-                var col1 = -1 if is_sp1 else self.archetypes[arch_id].col_index(tid1)
-                var col2 = -1 if is_sp2 else self.archetypes[arch_id].col_index(tid2)
-                var d0 = self.sparse_sets[self.comp_to_sparse[tid0]].dense_index_of(e.index) if is_sp0 else -1
-                var d1 = self.sparse_sets[self.comp_to_sparse[tid1]].dense_index_of(e.index) if is_sp1 else -1
-                var d2 = self.sparse_sets[self.comp_to_sparse[tid2]].dense_index_of(e.index) if is_sp2 else -1
-                if (is_sp0 and d0 < 0) or (is_sp1 and d1 < 0) or (is_sp2 and d2 < 0):
-                    continue
-                if changed_since > 0:
-                    var c0 = (
-                        self.sparse_sets[self.comp_to_sparse[tid0]].changed_ticks[d0] > changed_since
-                        if is_sp0
-                        else self.archetypes[arch_id].chunks[ch].row_changed_since(col0, row, changed_since)
-                    )
-                    var c1 = (
-                        self.sparse_sets[self.comp_to_sparse[tid1]].changed_ticks[d1] > changed_since
-                        if is_sp1
-                        else self.archetypes[arch_id].chunks[ch].row_changed_since(col1, row, changed_since)
-                    )
-                    var c2 = (
-                        self.sparse_sets[self.comp_to_sparse[tid2]].changed_ticks[d2] > changed_since
-                        if is_sp2
-                        else self.archetypes[arch_id].chunks[ch].row_changed_since(col2, row, changed_since)
-                    )
-                    if not c0 and not c1 and not c2:
-                        continue
-                if not read_only:
-                    if is_sp0:
-                        self.sparse_sets[self.comp_to_sparse[tid0]].changed_ticks[d0] = self.current_tick
-                    else:
-                        self.archetypes[arch_id].chunks[ch].mark_changed(col0, row, self.current_tick)
-                    if is_sp1:
-                        self.sparse_sets[self.comp_to_sparse[tid1]].changed_ticks[d1] = self.current_tick
-                    else:
-                        self.archetypes[arch_id].chunks[ch].mark_changed(col1, row, self.current_tick)
-                    if is_sp2:
-                        self.sparse_sets[self.comp_to_sparse[tid2]].changed_ticks[d2] = self.current_tick
-                    else:
-                        self.archetypes[arch_id].chunks[ch].mark_changed(col2, row, self.current_tick)
-                matched_ents.append(e)
-            var n_matched = len(matched_ents)
-            if n_matched > 0:
-                var ents_ptr = Int(matched_ents.unsafe_ptr())
-                var off = 0
-                while off < n_matched:
-                    var rc = min(DEFAULT_CHUNK_ROWS, n_matched - off)
-                    slices.append(
-                        _ParSlice3(
-                            ents_ptr, 0, esz0, 0, esz1, 0, esz2, off, rc, global_base, is_sp0, is_sp1, is_sp2, 0, -1, -1, -1, True, True
-                        )
-                    )
-                    global_base += rc
-                    off += rc
-        else:
-            for a in range(len(self.archetypes)):
-                if not self.archetypes[a].table_mask.contains_all(req_table):
-                    continue
-                if self.archetypes[a].table_mask.intersects(ex_table):
-                    continue
-                var col0 = -1 if is_sp0 else self.archetypes[a].col_index(tid0)
-                var col1 = -1 if is_sp1 else self.archetypes[a].col_index(tid1)
-                var col2 = -1 if is_sp2 else self.archetypes[a].col_index(tid2)
-                for ch in range(len(self.archetypes[a].chunks)):
-                    var cnt = self.archetypes[a].chunks[ch].count
-                    if cnt <= 0:
-                        continue
-                    if changed_since > 0 and not is_sp0 and not is_sp1 and not is_sp2:
-                        var any_chg = (
-                            self.archetypes[a].chunks[ch].any_group_changed_since(col0, changed_since)
-                            or self.archetypes[a].chunks[ch].any_group_changed_since(col1, changed_since)
-                            or self.archetypes[a].chunks[ch].any_group_changed_since(col2, changed_since)
-                        )
-                        if not any_chg:
-                            continue
-                        var ents_ptr = Int(self.archetypes[a].chunks[ch].entities.unsafe_ptr())
-                        var c0_ptr = self.archetypes[a].chunks[ch].column_ptr(col0)
-                        var c1_ptr = self.archetypes[a].chunks[ch].column_ptr(col1)
-                        var c2_ptr = self.archetypes[a].chunks[ch].column_ptr(col2)
-                        var active_groups = (cnt + (SIMD_LANES - 1)) >> 3
-                        for g in range(active_groups):
-                            if (
-                                self.archetypes[a].chunks[ch].group_changed_tick(col0, g) <= changed_since
-                                and self.archetypes[a].chunks[ch].group_changed_tick(col1, g) <= changed_since
-                                and self.archetypes[a].chunks[ch].group_changed_tick(col2, g) <= changed_since
-                            ):
-                                continue
-                            var rs = g << 3
-                            var rc = min(cnt - rs, SIMD_LANES)
-                            if not read_only:
-                                self.archetypes[a].chunks[ch].mark_changed(col0, rs, self.current_tick)
-                                self.archetypes[a].chunks[ch].mark_changed(col1, rs, self.current_tick)
-                                self.archetypes[a].chunks[ch].mark_changed(col2, rs, self.current_tick)
-                            slices.append(
-                                _ParSlice3(
-                                    ents_ptr, c0_ptr, esz0, c1_ptr, esz1, c2_ptr, esz2, rs, rc, global_base, False, False, False, 0, col0, col1, col2, False, False
-                                )
-                            )
-                            global_base += rc
-                    else:
-                        if changed_since == 0:
-                            if not is_sp0 and not read_only:
-                                self.archetypes[a].chunks[ch].mark_all_groups_changed(col0, self.current_tick)
-                            if not is_sp1 and not read_only:
-                                self.archetypes[a].chunks[ch].mark_all_groups_changed(col1, self.current_tick)
-                            if not is_sp2 and not read_only:
-                                self.archetypes[a].chunks[ch].mark_all_groups_changed(col2, self.current_tick)
-                            if (is_sp0 or is_sp1 or is_sp2) and not read_only:
-                                for r in range(cnt):
-                                    var e = self.archetypes[a].chunks[ch].entities[r]
-                                    ref sm = self.entities[Int(e.index)].sparse_mask
-                                    if has_ex_sparse and sm.intersects(ex_sparse):
-                                        continue
-                                    if (
-                                        (is_sp0 and not sm.test(tid0))
-                                        or (is_sp1 and not sm.test(tid1))
-                                        or (is_sp2 and not sm.test(tid2))
-                                    ):
-                                        continue
-                                    if is_sp0:
-                                        var sidx0 = self.comp_to_sparse[tid0]
-                                        var di0 = self.sparse_sets[sidx0].dense_index_of(e.index)
-                                        if di0 >= 0:
-                                            self.sparse_sets[sidx0].changed_ticks[di0] = self.current_tick
-                                    if is_sp1:
-                                        var sidx1 = self.comp_to_sparse[tid1]
-                                        var di1 = self.sparse_sets[sidx1].dense_index_of(e.index)
-                                        if di1 >= 0:
-                                            self.sparse_sets[sidx1].changed_ticks[di1] = self.current_tick
-                                    if is_sp2:
-                                        var sidx2 = self.comp_to_sparse[tid2]
-                                        var di2 = self.sparse_sets[sidx2].dense_index_of(e.index)
-                                        if di2 >= 0:
-                                            self.sparse_sets[sidx2].changed_ticks[di2] = self.current_tick
-                        var ents_ptr = Int(self.archetypes[a].chunks[ch].entities.unsafe_ptr())
-                        var c0_ptr = 0 if is_sp0 else self.archetypes[a].chunks[ch].column_ptr(col0)
-                        var c1_ptr = 0 if is_sp1 else self.archetypes[a].chunks[ch].column_ptr(col1)
-                        var c2_ptr = 0 if is_sp2 else self.archetypes[a].chunks[ch].column_ptr(col2)
-                        var chunk_addr = Int(Pointer(to=self.archetypes[a].chunks[ch]))
-                        slices.append(
-                            _ParSlice3(
-                                ents_ptr, c0_ptr, esz0, c1_ptr, esz1, c2_ptr, esz2, 0, cnt, global_base, is_sp0, is_sp1, is_sp2, chunk_addr, col0, col1, col2, False, False
-                            )
-                        )
-                        global_base += cnt
-
-        if len(slices) > 0:
-            var disp = _ParDispatch3[C0, C1, C2](
-                Int(Pointer(to=self)),
-                Int(Pointer(to=pool)),
-                Int(slices.unsafe_ptr()),
-                kernel,
-                user_ctx,
-                tid0,
-                tid1,
-                tid2,
-                ex_sparse^,
-                has_ex_sparse,
-                ex_table^,
-                has_ex_table,
-                rt_base,
-                changed_since,
-                read_only,
-                self.current_tick,
-            )
-            run_parallel_ctx(pool, len(slices), disp, _par_worker3[C0, C1, C2])
-        for a in range(len(self.archetypes)):
-            for ch in range(len(self.archetypes[a].chunks)):
-                self.archetypes[a].chunks[ch].keep_alive()
-        for s in range(len(self.sparse_sets)):
-            self.sparse_sets[s].keep_alive()
-        self.keep_alive()
-        var anchor_matched = len(matched_ents)
-        var anchor_slices = len(slices)
-        _ = anchor_matched
-        _ = anchor_slices
+        var req = List[Int](capacity=3)
+        req.append(tid0)
+        req.append(tid1)
+        req.append(tid2)
+        var qs = QueryState(req, without_mask)
+        var wmask = (
+            ComponentBitSet()
+            if read_only
+            else ComponentBitSet().with_bit(tid0).with_bit(tid1).with_bit(tid2)
+        )
+        var adapter = _ParAdapterCtx3[C0, C1, C2](kernel, user_ctx)
+        _ = self.par_for_each_chunk[_par_adapter_chunk3[C0, C1, C2]](
+            qs, pool, Int(Pointer(to=adapter)), wmask, changed_since
+        )
+        _ = adapter.user_ctx
 
     # ---- Deterministic Command Playback ----
 
@@ -4987,6 +4633,15 @@ struct World(Movable):
 
     # ---- Flint v6 Cached QueryState & Zero-Indirect-Call Arbitrary-Arity Chunk Iteration ----
 
+    @always_inline
+    def _sparse_value_ptr_by_sidx(self, sidx: Int, entity_index: UInt32) -> Int:
+        if sidx < 0 or sidx >= len(self.sparse_sets):
+            return 0
+        var di = self.sparse_sets[sidx].dense_index_of(entity_index)
+        if di < 0:
+            return 0
+        return self.sparse_sets[sidx].value_ptr(di)
+
     def query_state(
         self,
         required_tids: List[Int],
@@ -4996,6 +4651,247 @@ struct World(Movable):
         var qs = QueryState(required_tids, excluded_mask)
         _ = qs.sync(self)
         return qs^
+
+    def _build_query_chunk_views(
+        mut self,
+        mut query: QueryState,
+        write_mask: ComponentBitSet,
+        changed_since: UInt32,
+    ) -> Int:
+        """Populates `query._chunk_scratch` with contiguous matching `ChunkView` runs across
+        both `STORAGE_TABLE` and `STORAGE_SPARSE` components, handling `changed_since` and `write_mask`."""
+        _ = query.sync(self)
+        query._chunk_scratch.clear()
+        var n_cols = min(len(query.required_tids), MAX_CHUNK_QUERY_COLS)
+        var has_writes = not write_mask.is_empty()
+        var total_visited = 0
+        var tick = self.current_tick
+        var w_addr = Int(Pointer(to=self))
+        var ent_stride = size_of[Entity]()
+
+        # Early-out if any required STORAGE_SPARSE set is empty.
+        if not query.req_sparse_mask.is_empty():
+            var wc = query.req_sparse_mask.trimmed_word_count()
+            for wi in range(wc):
+                var w = query.req_sparse_mask.word_at(wi)
+                while w != 0:
+                    var tid = wi * 64 + _ctz64(w)
+                    w &= w - 1
+                    var sidx = self.comp_to_sparse[tid]
+                    if sidx < 0 or len(self.sparse_sets[sidx].dense_entities) == 0:
+                        return 0
+
+        for mi in range(len(query.matched_archetypes)):
+            var a = query.matched_archetypes[mi]
+            ref cols = query.matched_col_indices[mi]
+            var n_chunks = len(self.archetypes[a].chunks)
+            for ch in range(n_chunks):
+                var cnt = self.archetypes[a].chunks[ch].count
+                if cnt <= 0:
+                    continue
+                var base_ents_ptr = Int(self.archetypes[a].chunks[ch].entities.unsafe_ptr())
+                var base_col_ptrs = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
+                var col_strides = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
+                for k in range(n_cols):
+                    col_strides[k] = Int(query.col_elem_sizes[k])
+                    if query.col_is_sparse[k] == 0:
+                        var ci = Int(cols[k])
+                        if ci >= 0:
+                            base_col_ptrs[k] = self.archetypes[a].chunks[ch].column_ptr(ci)
+                            col_strides[k] = self.archetypes[a].chunks[ch].col_elem_sizes[ci]
+
+                if not query.has_sparse_filter:
+                    if changed_since == 0:
+                        if has_writes:
+                            for k in range(n_cols):
+                                var ci = Int(cols[k])
+                                if ci >= 0 and write_mask.test(query.required_tids[k]):
+                                    self.archetypes[a].chunks[ch].mark_all_groups_changed(ci, tick)
+                        query._chunk_scratch.append(
+                            ChunkView(
+                                a,
+                                ch,
+                                cnt,
+                                base_ents_ptr,
+                                total_visited,
+                                n_cols,
+                                base_col_ptrs^,
+                                col_strides^,
+                                w_addr,
+                                query.col_is_sparse.copy(),
+                                query.col_sparse_sidx.copy(),
+                            )
+                        )
+                        total_visited += cnt
+                    else:
+                        var any_changed = False
+                        for k in range(n_cols):
+                            var ci = Int(cols[k])
+                            if ci >= 0 and self.archetypes[a].chunks[ch].any_group_changed_since(ci, changed_since):
+                                any_changed = True
+                                break
+                        if not any_changed:
+                            continue
+                        var active_groups = (cnt + (SIMD_LANES - 1)) >> 3
+                        var run_start = -1
+                        var run_end = 0
+                        for g in range(active_groups):
+                            var g_chg = False
+                            for k in range(n_cols):
+                                var ci = Int(cols[k])
+                                if ci >= 0 and self.archetypes[a].chunks[ch].group_changed_tick(ci, g) > changed_since:
+                                    g_chg = True
+                                    break
+                            var rs = g << 3
+                            var re = min(cnt, rs + SIMD_LANES)
+                            if g_chg:
+                                if has_writes:
+                                    for k in range(n_cols):
+                                        var ci = Int(cols[k])
+                                        if ci >= 0 and write_mask.test(query.required_tids[k]):
+                                            self.archetypes[a].chunks[ch].mark_changed(ci, rs, tick)
+                                if run_start < 0:
+                                    run_start = rs
+                                run_end = re
+                            elif run_start >= 0:
+                                var rc = run_end - run_start
+                                var run_ptrs = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
+                                for k in range(n_cols):
+                                    if base_col_ptrs[k] != 0:
+                                        run_ptrs[k] = base_col_ptrs[k] + run_start * col_strides[k]
+                                query._chunk_scratch.append(
+                                    ChunkView(
+                                        a,
+                                        ch,
+                                        rc,
+                                        base_ents_ptr + run_start * ent_stride,
+                                        total_visited,
+                                        n_cols,
+                                        run_ptrs^,
+                                        col_strides.copy(),
+                                        w_addr,
+                                        query.col_is_sparse.copy(),
+                                        query.col_sparse_sidx.copy(),
+                                    )
+                                )
+                                total_visited += rc
+                                run_start = -1
+                        if run_start >= 0:
+                            var rc = run_end - run_start
+                            var run_ptrs = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
+                            for k in range(n_cols):
+                                if base_col_ptrs[k] != 0:
+                                    run_ptrs[k] = base_col_ptrs[k] + run_start * col_strides[k]
+                            query._chunk_scratch.append(
+                                ChunkView(
+                                    a,
+                                    ch,
+                                    rc,
+                                    base_ents_ptr + run_start * ent_stride,
+                                    total_visited,
+                                    n_cols,
+                                    run_ptrs^,
+                                    col_strides.copy(),
+                                    w_addr,
+                                    query.col_is_sparse.copy(),
+                                    query.col_sparse_sidx.copy(),
+                                )
+                            )
+                            total_visited += rc
+                else:
+                    # Sparse-filtered chunk: coalesce matching contiguous row runs into ChunkViews.
+                    var has_req_sp = not query.req_sparse_mask.is_empty()
+                    var has_ex_sp = not query.ex_sparse_mask.is_empty()
+                    var run_start = -1
+                    var run_end = 0
+                    for r in range(cnt):
+                        var e = self.archetypes[a].chunks[ch].entities[r]
+                        ref sm = self.entities[Int(e.index)].sparse_mask
+                        var ok = True
+                        if has_req_sp and not sm.contains_all(query.req_sparse_mask):
+                            ok = False
+                        if ok and has_ex_sp and sm.intersects(query.ex_sparse_mask):
+                            ok = False
+                        if ok and changed_since > 0:
+                            var row_chg = False
+                            for k in range(n_cols):
+                                if query.col_is_sparse[k] != 0:
+                                    var sidx = Int(query.col_sparse_sidx[k])
+                                    if sidx >= 0:
+                                        var di = self.sparse_sets[sidx].dense_index_of(e.index)
+                                        if di >= 0 and self.sparse_sets[sidx].changed_ticks[di] > changed_since:
+                                            row_chg = True
+                                            break
+                                else:
+                                    var ci = Int(cols[k])
+                                    if ci >= 0 and self.archetypes[a].chunks[ch].row_changed_since(ci, r, changed_since):
+                                        row_chg = True
+                                        break
+                            if not row_chg:
+                                ok = False
+                        if ok:
+                            if has_writes:
+                                for k in range(n_cols):
+                                    if write_mask.test(query.required_tids[k]):
+                                        if query.col_is_sparse[k] != 0:
+                                            var sidx = Int(query.col_sparse_sidx[k])
+                                            if sidx >= 0:
+                                                var di = self.sparse_sets[sidx].dense_index_of(e.index)
+                                                if di >= 0:
+                                                    self.sparse_sets[sidx].changed_ticks[di] = tick
+                                        else:
+                                            var ci = Int(cols[k])
+                                            if ci >= 0:
+                                                self.archetypes[a].chunks[ch].mark_changed(ci, r, tick)
+                            if run_start < 0:
+                                run_start = r
+                            run_end = r + 1
+                        elif run_start >= 0:
+                            var rc = run_end - run_start
+                            var run_ptrs = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
+                            for k in range(n_cols):
+                                if query.col_is_sparse[k] == 0 and base_col_ptrs[k] != 0:
+                                    run_ptrs[k] = base_col_ptrs[k] + run_start * col_strides[k]
+                            query._chunk_scratch.append(
+                                ChunkView(
+                                    a,
+                                    ch,
+                                    rc,
+                                    base_ents_ptr + run_start * ent_stride,
+                                    total_visited,
+                                    n_cols,
+                                    run_ptrs^,
+                                    col_strides.copy(),
+                                    w_addr,
+                                    query.col_is_sparse.copy(),
+                                    query.col_sparse_sidx.copy(),
+                                )
+                            )
+                            total_visited += rc
+                            run_start = -1
+                    if run_start >= 0:
+                        var rc = run_end - run_start
+                        var run_ptrs = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
+                        for k in range(n_cols):
+                            if query.col_is_sparse[k] == 0 and base_col_ptrs[k] != 0:
+                                run_ptrs[k] = base_col_ptrs[k] + run_start * col_strides[k]
+                        query._chunk_scratch.append(
+                            ChunkView(
+                                a,
+                                ch,
+                                rc,
+                                base_ents_ptr + run_start * ent_stride,
+                                total_visited,
+                                n_cols,
+                                run_ptrs^,
+                                col_strides.copy(),
+                                w_addr,
+                                query.col_is_sparse.copy(),
+                                query.col_sparse_sidx.copy(),
+                            )
+                        )
+                        total_visited += rc
+        return total_visited
 
     def for_each_chunk[
         body: def(ChunkView) capturing -> None
@@ -5007,55 +4903,13 @@ struct World(Movable):
     ) -> Int:
         """Zero-indirect-call, zero-allocation cached chunk-slice iteration over arbitrary arity (1..16).
 
-        `body` is a compile-time closure/function parameter, allowing Mojo to inline the chunk loop
-        and vectorize directly across 64-byte aligned `ArchetypeChunk` columns. Returns total entities visited.
+        Supports both `STORAGE_TABLE` and `STORAGE_SPARSE` required/excluded components.
+        Returns total entities visited.
         """
-        _ = query.sync(self)
-        var n_cols = min(len(query.required_tids), MAX_CHUNK_QUERY_COLS)
-        var has_writes = not write_mask.is_empty()
-        var total_visited = 0
-        var tick = self.current_tick
-
-        for mi in range(len(query.matched_archetypes)):
-            var a = query.matched_archetypes[mi]
-            ref cols = query.matched_col_indices[mi]
-            ref arch = self.archetypes[a]
-            var n_chunks = len(arch.chunks)
-            for ch in range(n_chunks):
-                ref chunk = arch.chunks[ch]
-                var cnt = chunk.count
-                if cnt <= 0:
-                    continue
-                if changed_since > 0:
-                    var any_changed = False
-                    for k in range(n_cols):
-                        var ci = Int(cols[k])
-                        if ci >= 0 and chunk.any_group_changed_since(ci, changed_since):
-                            any_changed = True
-                            break
-                    if not any_changed:
-                        continue
-                var col_ptrs = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
-                var col_strides = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
-                for k in range(n_cols):
-                    var ci = Int(cols[k])
-                    if ci >= 0:
-                        col_ptrs[k] = chunk.column_ptr(ci)
-                        col_strides[k] = chunk.col_elem_sizes[ci]
-                        if has_writes and write_mask.test(query.required_tids[k]):
-                            chunk.mark_all_groups_changed(ci, tick)
-                var view = ChunkView(
-                    a,
-                    ch,
-                    cnt,
-                    Int(chunk.entities.unsafe_ptr()),
-                    total_visited,
-                    n_cols,
-                    col_ptrs^,
-                    col_strides^,
-                )
-                body(view)
-                total_visited += cnt
+        var total_visited = self._build_query_chunk_views(query, write_mask, changed_since)
+        var n_slices = len(query._chunk_scratch)
+        for si in range(n_slices):
+            body(query._chunk_scratch[si])
         return total_visited
 
     def par_for_each_chunk[
@@ -5070,67 +4924,27 @@ struct World(Movable):
     ) -> Int:
         """Zero-indirect-call, zero-per-row-atomic parallel chunk-slice iteration over `JobPool`.
 
-        Supports arbitrary component arity (1..16), reuses `query._chunk_scratch` to avoid
-        per-dispatch heap allocations, and dispatches one `JobPool` task per contiguous chunk.
+        Supports arbitrary component arity (1..16) across both `STORAGE_TABLE` and `STORAGE_SPARSE`,
+        reuses `query._chunk_scratch` for zero per-dispatch heap allocations, sets chunk-level
+        implicit `ParallelCommands` ordering, and dispatches one `JobPool` task per contiguous run.
         Returns total entities scheduled across chunks.
         """
-        _ = query.sync(self)
-        query._chunk_scratch.clear()
-        var n_cols = min(len(query.required_tids), MAX_CHUNK_QUERY_COLS)
-        var has_writes = not write_mask.is_empty()
-        var total_visited = 0
-        var tick = self.current_tick
-
-        for mi in range(len(query.matched_archetypes)):
-            var a = query.matched_archetypes[mi]
-            ref cols = query.matched_col_indices[mi]
-            ref arch = self.archetypes[a]
-            var n_chunks = len(arch.chunks)
-            for ch in range(n_chunks):
-                ref chunk = arch.chunks[ch]
-                var cnt = chunk.count
-                if cnt <= 0:
-                    continue
-                if changed_since > 0:
-                    var any_changed = False
-                    for k in range(n_cols):
-                        var ci = Int(cols[k])
-                        if ci >= 0 and chunk.any_group_changed_since(ci, changed_since):
-                            any_changed = True
-                            break
-                    if not any_changed:
-                        continue
-                var col_ptrs = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
-                var col_strides = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
-                for k in range(n_cols):
-                    var ci = Int(cols[k])
-                    if ci >= 0:
-                        col_ptrs[k] = chunk.column_ptr(ci)
-                        col_strides[k] = chunk.col_elem_sizes[ci]
-                        if has_writes and write_mask.test(query.required_tids[k]):
-                            chunk.mark_all_groups_changed(ci, tick)
-                query._chunk_scratch.append(
-                    ChunkView(
-                        a,
-                        ch,
-                        cnt,
-                        Int(chunk.entities.unsafe_ptr()),
-                        total_visited,
-                        n_cols,
-                        col_ptrs^,
-                        col_strides^,
-                    )
-                )
-                total_visited += cnt
-
+        var total_visited = self._build_query_chunk_views(query, write_mask, changed_since)
         var n_slices = len(query._chunk_scratch)
         if n_slices > 0:
+            var rt_base = _ecs_runtime_base() if _ecs_runtime_ensure() else 0
             var disp = _ParChunkDispatch(
                 Int(Pointer(to=pool)),
                 Int(query._chunk_scratch.unsafe_ptr()),
                 user_ctx,
+                rt_base,
             )
             run_parallel_ctx(pool, n_slices, disp, _par_chunk_worker[body])
+        for a in range(len(self.archetypes)):
+            for ch in range(len(self.archetypes[a].chunks)):
+                self.archetypes[a].chunks[ch].keep_alive()
+        for s in range(len(self.sparse_sets)):
+            self.sparse_sets[s].keep_alive()
         self.keep_alive()
         var keep_scratch = len(query._chunk_scratch)
         _ = keep_scratch
@@ -5235,3 +5049,29 @@ struct World(Movable):
                     self.entities[Int(dst_e.index)].sparse_mask.set(dtid)
                     self._fire_on_add(dst_e, dtid)
         return out^
+
+
+def for_each_chunk[
+    body: def(ChunkView) capturing -> None
+](
+    mut world: World,
+    mut query: QueryState,
+    write_mask: ComponentBitSet = ComponentBitSet(),
+    changed_since: UInt32 = 0,
+) -> Int:
+    """Module-level helper forwarding to `world.for_each_chunk[body](query, ...)`."""
+    return world.for_each_chunk[body](query, write_mask, changed_since)
+
+
+def par_for_each_chunk[
+    body: def(ChunkView, Int, Int) thin -> None
+](
+    mut world: World,
+    mut query: QueryState,
+    mut pool: JobPool,
+    user_ctx: Int = 0,
+    write_mask: ComponentBitSet = ComponentBitSet(),
+    changed_since: UInt32 = 0,
+) -> Int:
+    """Module-level helper forwarding to `world.par_for_each_chunk[body](query, pool, ...)`."""
+    return world.par_for_each_chunk[body](query, pool, user_ctx, write_mask, changed_since)
