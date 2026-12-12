@@ -23,9 +23,10 @@ The console is always given back. The VT is put in KD_GRAPHICS so the text
 console stops drawing over the frames; on `close()`, at process exit
 (`atexit`), on SIGINT/SIGTERM/SIGHUP/SIGQUIT and on a crash (SIGSEGV, SIGABRT,
 ...) the previous CRTC is restored, DRM master is dropped and the VT keyboard
-mode, termios and KD_TEXT mode are put back. Mojo has no globals and a signal
-handler gets no pointer, so that state lives in one page at a fixed address,
-`KMS_RESCUE`, like the crash anchor (core/anchor.mojo).
+mode, termios and KD_TEXT mode are put back. Mojo has no global variables and
+a signal handler gets no pointer, so that state lives in a dynamically mapped
+anonymous page published through a lock-free `FLINT_KMS_RESCUE_CTRL` global
+control block, like the crash anchor (`core/anchor.mojo`).
 
 Ctrl+C quits (the TTY no longer turns it into SIGINT); so does a SIGINT or
 SIGTERM sent from elsewhere, through `close_requested`. A second signal
@@ -40,15 +41,33 @@ connector for a swapchain (`VulkanGpu.attach_surface(drm_fd=..., drm_connector=.
 VK_EXT_acquire_drm_display). `present()` then does nothing; `start_cpu_present()`
 falls back to the CPU path when Vulkan cannot have the display.
 """
-from std.ffi import external_call
+from std.ffi import external_call, _Global
+from std.atomic import Atomic, Ordering
 from flint.platform.input import InputState
-from flint.platform.traits import WindowBackend
+from flint.platform.traits import (
+    WindowBackend,
+    LifecycleEvent,
+    LIFECYCLE_NONE,
+    LIFECYCLE_PAUSE,
+    LIFECYCLE_RESUME,
+    LIFECYCLE_SURFACE_LOST,
+    LIFECYCLE_SURFACE_RESTORED,
+)
 from flint.input.evdev import EvdevHub
 from flint.platform.os import set_signal_action, open_path_fd, env_value, env_flag, close_fd, get_time, list_directory, last_errno
 from flint.platform.wayland import evdev_key
-from flint.platform.logind import LogindSession, device_numbers
+from flint.platform.logind import (
+    LogindSession,
+    LogindDeviceEvent,
+    LOGIND_EVENT_NONE,
+    LOGIND_EVENT_PAUSE_DEVICE,
+    LOGIND_EVENT_RESUME_DEVICE,
+    DRM_MAJOR_DEFAULT,
+    device_numbers,
+    drm_device_numbers,
+)
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
-from flint.core.anchor import sys, IS_X86, SYS_GETPID, SYS_MSYNC
+from flint.core.anchor import sys, IS_X86, SYS_GETPID
 
 comptime SYS_IOCTL: Int = 16 if IS_X86 else 29
 
@@ -376,6 +395,25 @@ def fit_rect(source_width: Int, source_height: Int, target_width: Int, target_he
     return ((target_width - w) // 2, (target_height - h) // 2, w, h)
 
 
+def kms_pointer_axis(pos: Float32, delta: Float32, extent: Int) -> Float32:
+    """One pointer axis after a relative evdev motion: framebuffer pixels (one count is one pixel,
+    like an unaccelerated compositor pointer), clamped to `[0, extent - 1]`."""
+    var hi = Float32(max(0, extent - 1))
+    var p = pos + delta if (delta == delta) else pos  # NaN guard
+    return max(Float32(0.0), min(hi, p))
+
+
+def kms_pointer_rescale(pos: Float32, old_extent: Int, new_extent: Int) -> Float32:
+    """Keeps the pointer at the same place on screen when the framebuffer changes size
+    (a Vulkan swapchain taking the display at another mode, or giving it back)."""
+    if new_extent <= 0:
+        return Float32(0.0)
+    if old_extent <= 0:
+        return Float32(new_extent) * Float32(0.5)
+    var p = pos * Float32(new_extent) / Float32(old_extent)
+    return max(Float32(0.0), min(Float32(new_extent - 1), p))
+
+
 def possible_crtc_ids(possible_mask: Int, crtc_ids: List[Int]) -> List[Int]:
     """An encoder's `possible_crtcs` bitmask indexes the resources' CRTC list."""
     var result = List[Int]()
@@ -453,13 +491,9 @@ def bit_set(bits: List[UInt8], index: Int) -> Bool:
 # The rescue page: what a signal handler or atexit needs to give the console back
 # ---------------------------------------------------------------------------
 
-# 38-bit ARM64-safe candidate slots (< 2^38 = 256 GiB, valid on both 39-bit ARM64 VA and 48-bit x86-64 VA).
-comptime KMS_RESCUE_SLOT0: Int = 0x0000003D5A000000
-comptime KMS_RESCUE_SLOT1: Int = 0x0000002D5A000000
-comptime KMS_RESCUE_SLOT2: Int = 0x0000001D5A000000
-comptime KMS_RESCUE: Int = KMS_RESCUE_SLOT0
 comptime KMS_RESCUE_BYTES: Int = 4096
 comptime KMS_MAGIC: Int = 0x31534D4B544C46  # "FLTKMS1"
+comptime _KMS_RESCUE_CTRL_KEY: StaticString = "FLINT_KMS_RESCUE_CTRL"
 comptime R_MAGIC: Int = 0
 comptime R_PID: Int = 8
 comptime R_TTY_FD: Int = 16
@@ -484,24 +518,62 @@ comptime KmsSignalHandler = def(Int32, Int, Int) abi("C") thin -> None
 comptime KmsExitHandler = def() abi("C") thin -> None
 
 
-def _rescue_slot_addr(index: Int) -> Int:
-    if index == 0:
-        return KMS_RESCUE_SLOT0
-    if index == 1:
-        return KMS_RESCUE_SLOT1
-    return KMS_RESCUE_SLOT2
+# Control block layout (64B aligned, process-immortal so signal handlers and
+# atexit teardown can never hit a use-after-free):
+#   slot 0 (offset 0): base address of dynamically mapped rescue page (0 = unmapped)
+def _init_kms_rescue_ctrl() -> Int:
+    var ctrl = external_call["aligned_alloc", Int](Int(64), Int(64))
+    if ctrl == 0:
+        return 0
+    var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=ctrl)
+    for i in range(8):
+        p[unsafe_offset=i] = 0
+    return ctrl
+
+
+comptime _KMS_RESCUE_GLOBAL = _Global["FLINT_KMS_RESCUE_CTRL", _init_kms_rescue_ctrl]
+
+
+@always_inline
+def _kms_rescue_ctrl_addr() -> Int:
+    var slot = external_call["KGEN_CompilerRT_GetGlobalOrNull", Int](
+        Int(_KMS_RESCUE_CTRL_KEY.unsafe_ptr()), _KMS_RESCUE_CTRL_KEY.byte_length()
+    )
+    if slot == 0:
+        return 0
+    return Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=slot)[unsafe_offset=0]
+
+
+@always_inline
+def _kms_rescue_ctrl_addr_or_create() -> Int:
+    try:
+        return _KMS_RESCUE_GLOBAL.get_or_create_ptr()[unsafe_offset=0]
+    except:
+        return 0
+
+
+@always_inline
+def _rescue_base_raw() -> Int:
+    """Async-signal-safe, zero-alloc base address of the rescue page, or 0 if uninstalled."""
+    var ctrl = _kms_rescue_ctrl_addr()
+    if ctrl == 0:
+        return 0
+    return Int(
+        Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)[
+            unsafe_offset=0
+        ].load[ordering=Ordering.ACQUIRE]()
+    )
 
 
 def _rescue_base() -> Int:
-    """Async-signal-safe lookup of the active rescue page among 38-bit ARM64-safe slots."""
-    var pid = Int(sys(SYS_GETPID))
-    for i in range(3):
-        var addr = _rescue_slot_addr(i)
-        if sys(SYS_MSYNC, addr, KMS_RESCUE_BYTES, 1) == 0:
-            var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=addr + R_MAGIC)[unsafe_offset=0]
-            var owner = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=addr + R_PID)[unsafe_offset=0]
-            if magic == KMS_MAGIC and owner == pid:
-                return addr
+    """Async-signal-safe lookup of the active rescue page for this process."""
+    var addr = _rescue_base_raw()
+    if addr == 0:
+        return 0
+    var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=addr + R_MAGIC)[unsafe_offset=0]
+    var owner = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=addr + R_PID)[unsafe_offset=0]
+    if magic == KMS_MAGIC and owner == Int(sys(SYS_GETPID)):
+        return addr
     return 0
 
 
@@ -569,34 +641,38 @@ def rescue_ready() -> Bool:
 
 
 def install_rescue() -> Bool:
+    """Map the console rescue page dynamically for this process. Safe to repeat and to race."""
     if rescue_ready():
         return True
+    var ctrl = _kms_rescue_ctrl_addr_or_create()
+    if ctrl == 0:
+        return False
     var pid = Int(sys(SYS_GETPID))
-    var chosen = 0
-    for i in range(3):
-        var candidate = _rescue_slot_addr(i)
-        # MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE (38-bit ARM64-safe)
-        var mapped = external_call["mmap", Int](candidate, KMS_RESCUE_BYTES, Int32(3), Int32(0x22 | 0x100000), Int32(-1), Int(0))
-        if mapped == candidate:
-            chosen = candidate
-            break
-        # Handle fork of a process that already mapped this slot with KMS_MAGIC
-        if sys(SYS_MSYNC, candidate, KMS_RESCUE_BYTES, 1) == 0:
-            var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=candidate + R_MAGIC)[unsafe_offset=0]
-            if magic == KMS_MAGIC:
-                chosen = candidate
-                break
-    if chosen == 0:
+    var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
+    var existing = Int(base_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    if existing != 0:
+        var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=existing + R_MAGIC)[unsafe_offset=0]
+        var owner = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=existing + R_PID)[unsafe_offset=0]
+        if magic == KMS_MAGIC and owner == pid:
+            return True
+    # Dynamic OS anonymous mmap (no fixed virtual address)
+    var mapped = external_call["mmap", Int](Int(0), KMS_RESCUE_BYTES, Int32(3), Int32(0x22), Int32(-1), Int(0))
+    if mapped == 0 or mapped == -1:
         return False
     for offset in range(0, KMS_RESCUE_BYTES, 8):
-        Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + offset)[unsafe_offset=0] = 0
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_TTY_FD)[unsafe_offset=0] = -1
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_DRM_FD)[unsafe_offset=0] = -1
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_OLD_KD_MODE)[unsafe_offset=0] = -1
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_OLD_KB_MODE)[unsafe_offset=0] = -1
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_PID)[unsafe_offset=0] = pid
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_MAGIC)[unsafe_offset=0] = KMS_MAGIC
-    return True
+        Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + offset)[unsafe_offset=0] = 0
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_TTY_FD)[unsafe_offset=0] = -1
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_DRM_FD)[unsafe_offset=0] = -1
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_OLD_KD_MODE)[unsafe_offset=0] = -1
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_OLD_KB_MODE)[unsafe_offset=0] = -1
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_PID)[unsafe_offset=0] = pid
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_MAGIC)[unsafe_offset=0] = KMS_MAGIC
+    var expected = Int64(existing)
+    if not base_ptr[unsafe_offset=0].compare_exchange[
+        failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+    ](expected, Int64(mapped)):
+        _ = external_call["munmap", Int32](mapped, Int(KMS_RESCUE_BYTES))
+    return rescue_ready()
 
 
 def kms_restore_console():
@@ -742,12 +818,24 @@ struct KmsWindow(WindowBackend):
     var input_is_keyboard: List[Bool]
     var logind: LogindSession
     var using_logind: Bool
+    var drm_via_logind: Bool
+    var drm_major: Int
+    var drm_minor: Int
+    var session_paused: Bool
+    var vt_switch_count: Int
+    var input_majors: List[Int]
+    var input_minors: List[Int]
+    var evdev_majors: List[Int]
+    var evdev_minors: List[Int]
+    var evdev_paused: Bool
+    var lifecycle_queue: List[LifecycleEvent]
     var input_note: String
     var cursor_x: Float32
     var cursor_y: Float32
     var pending_rel_x: Float32
     var pending_rel_y: Float32
     var pending_moved: Bool
+    var pointer_rebased: Bool  # the framebuffer changed size: report the position without a delta
     var pending_wheel: Float32
     var pending_keys: List[Int]
     var pending_key_down: List[Bool]
@@ -795,12 +883,24 @@ struct KmsWindow(WindowBackend):
         self.input_is_keyboard = List[Bool]()
         self.logind = LogindSession()
         self.using_logind = False
+        self.drm_via_logind = False
+        self.drm_major = -1
+        self.drm_minor = -1
+        self.session_paused = False
+        self.vt_switch_count = 0
+        self.input_majors = List[Int]()
+        self.input_minors = List[Int]()
+        self.evdev_majors = List[Int]()
+        self.evdev_minors = List[Int]()
+        self.evdev_paused = False
+        self.lifecycle_queue = List[LifecycleEvent]()
         self.input_note = ""
         self.cursor_x = 0
         self.cursor_y = 0
         self.pending_rel_x = 0
         self.pending_rel_y = 0
         self.pending_moved = False
+        self.pointer_rebased = False
         self.pending_wheel = 0
         self.pending_keys = List[Int]()
         self.pending_key_down = List[Bool]()
@@ -812,64 +912,70 @@ struct KmsWindow(WindowBackend):
         self.clipboard_text = ""
         self.evdev = EvdevHub(enable_hotplug=False)
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.drm_fd = existing.drm_fd
-        self.tty_fd = existing.tty_fd
-        self.card_path = existing.card_path^
-        self.connector_id = existing.connector_id
-        self.encoder_id = existing.encoder_id
-        self.crtc_id = existing.crtc_id
-        self.mode = existing.mode^
-        self.width = existing.width
-        self.height = existing.height
-        self.logical_width = existing.logical_width
-        self.logical_height = existing.logical_height
-        self.close_requested = existing.close_requested
-        self.focused = existing.focused
-        self.fullscreen = existing.fullscreen
-        self.pointer_locked = existing.pointer_locked
-        self.cursor_visible = existing.cursor_visible
-        self.handles = existing.handles^
-        self.fb_ids = existing.fb_ids^
-        self.maps = existing.maps^
-        self.pitch = existing.pitch
-        self.buffer_size = existing.buffer_size
-        self.front = existing.front
-        self.flip_pending = existing.flip_pending
-        self.flips = existing.flips
-        self.last_flip_at = existing.last_flip_at
-        self.uncapped = existing.uncapped
-        self.x_map = existing.x_map^
-        self.x_map_source = existing.x_map_source
-        self.x_map_target = existing.x_map_target
-        self.keyboard_from_tty = existing.keyboard_from_tty
-        self.decoder = existing.decoder^
-        self.input_fds = existing.input_fds^
-        self.input_is_keyboard = existing.input_is_keyboard^
-        self.logind = existing.logind^
-        self.using_logind = existing.using_logind
-        self.input_note = existing.input_note^
-        self.cursor_x = existing.cursor_x
-        self.cursor_y = existing.cursor_y
-        self.pending_rel_x = existing.pending_rel_x
-        self.pending_rel_y = existing.pending_rel_y
-        self.pending_moved = existing.pending_moved
-        self.pending_wheel = existing.pending_wheel
-        self.pending_keys = existing.pending_keys^
-        self.pending_key_down = existing.pending_key_down^
-        self.pending_buttons = existing.pending_buttons^
-        self.pending_button_down = existing.pending_button_down^
-        self.ctrl_down = existing.ctrl_down
-        self.for_vulkan = existing.for_vulkan
-        self.last_error = existing.last_error^
-        self.clipboard_text = existing.clipboard_text^
-        self.evdev = existing.evdev^
-        existing.drm_fd = -1
-        existing.tty_fd = -1
-        existing.using_logind = False
-        existing.flip_pending = False
-        existing.buffer_size = 0
-        existing.for_vulkan = False
+    def __init__(out self, *, deinit move: Self):
+        self.drm_fd = move.drm_fd
+        self.tty_fd = move.tty_fd
+        self.card_path = move.card_path^
+        self.connector_id = move.connector_id
+        self.encoder_id = move.encoder_id
+        self.crtc_id = move.crtc_id
+        self.mode = move.mode^
+        self.width = move.width
+        self.height = move.height
+        self.logical_width = move.logical_width
+        self.logical_height = move.logical_height
+        self.close_requested = move.close_requested
+        self.focused = move.focused
+        self.fullscreen = move.fullscreen
+        self.pointer_locked = move.pointer_locked
+        self.cursor_visible = move.cursor_visible
+        self.handles = move.handles^
+        self.fb_ids = move.fb_ids^
+        self.maps = move.maps^
+        self.pitch = move.pitch
+        self.buffer_size = move.buffer_size
+        self.front = move.front
+        self.flip_pending = move.flip_pending
+        self.flips = move.flips
+        self.last_flip_at = move.last_flip_at
+        self.uncapped = move.uncapped
+        self.x_map = move.x_map^
+        self.x_map_source = move.x_map_source
+        self.x_map_target = move.x_map_target
+        self.keyboard_from_tty = move.keyboard_from_tty
+        self.decoder = move.decoder^
+        self.input_fds = move.input_fds^
+        self.input_is_keyboard = move.input_is_keyboard^
+        self.logind = move.logind^
+        self.using_logind = move.using_logind
+        self.drm_via_logind = move.drm_via_logind
+        self.drm_major = move.drm_major
+        self.drm_minor = move.drm_minor
+        self.session_paused = move.session_paused
+        self.vt_switch_count = move.vt_switch_count
+        self.input_majors = move.input_majors^
+        self.input_minors = move.input_minors^
+        self.evdev_majors = move.evdev_majors^
+        self.evdev_minors = move.evdev_minors^
+        self.evdev_paused = move.evdev_paused
+        self.lifecycle_queue = move.lifecycle_queue^
+        self.input_note = move.input_note^
+        self.cursor_x = move.cursor_x
+        self.cursor_y = move.cursor_y
+        self.pending_rel_x = move.pending_rel_x
+        self.pending_rel_y = move.pending_rel_y
+        self.pending_moved = move.pending_moved
+        self.pointer_rebased = move.pointer_rebased
+        self.pending_wheel = move.pending_wheel
+        self.pending_keys = move.pending_keys^
+        self.pending_key_down = move.pending_key_down^
+        self.pending_buttons = move.pending_buttons^
+        self.pending_button_down = move.pending_button_down^
+        self.ctrl_down = move.ctrl_down
+        self.for_vulkan = move.for_vulkan
+        self.last_error = move.last_error^
+        self.clipboard_text = move.clipboard_text^
+        self.evdev = move.evdev^
 
     def __deinit__(deinit self):
         self.close()
@@ -938,8 +1044,7 @@ struct KmsWindow(WindowBackend):
         self.destroy_buffers()
         self.for_vulkan = True
         self.flip_pending = False
-        self.width = sc.width
-        self.height = sc.height
+        self.resize_pointer_space(sc.width, sc.height)
         return sc^
 
     def detach_vulkan(mut self, mut vk: VulkanGpu) -> Bool:
@@ -952,10 +1057,26 @@ struct KmsWindow(WindowBackend):
             return False
         if len(self.fb_ids) == 2:
             return True
-        self.width = self.mode.hdisplay
-        self.height = self.mode.vdisplay
+        self.resize_pointer_space(self.mode.hdisplay, self.mode.vdisplay)
         self.for_vulkan = True  # start_cpu_present: make the buffers and set our mode
         return self.start_cpu_present()
+
+    def resize_pointer_space(mut self, width: Int, height: Int):
+        """The framebuffer becomes `width x height`: the pointer keeps its place on screen."""
+        self.cursor_x = kms_pointer_rescale(self.cursor_x, self.width, width)
+        self.cursor_y = kms_pointer_rescale(self.cursor_y, self.height, height)
+        self.width = width
+        self.height = height
+        self.pointer_rebased = True
+
+    def apply_relative_motion(mut self, dx: Float32, dy: Float32):
+        """Relative evdev motion: accumulated for a locked pointer's delta, and moves the
+        framebuffer-pixel cursor (clamped to the framebuffer) for an unlocked one."""
+        self.pending_rel_x += dx
+        self.pending_rel_y += dy
+        self.cursor_x = kms_pointer_axis(self.cursor_x, dx, self.width)
+        self.cursor_y = kms_pointer_axis(self.cursor_y, dy, self.height)
+        self.pending_moved = True
 
     def set_title(mut self, title: String):
         """No window title on a bare display."""
@@ -1302,7 +1423,7 @@ struct KmsWindow(WindowBackend):
             if len(denied) > 0:
                 self.input_note = "no access to " + String(len(denied)) + " input devices (FLINT_KMS_NO_LOGIND is set)"
             return
-        if not self.logind.take_control():
+        if not self.logind.controlled and not self.logind.take_control():
             self.input_note = "mouse unavailable: /dev/input is not readable and logind refused (" + self.logind.last_error + "); run from the text console you logged in on, or join the input group"
             self.logind.close()
             return
@@ -1314,10 +1435,94 @@ struct KmsWindow(WindowBackend):
                 continue
             var fd = self.logind.take_device(numbers[0], numbers[1])
             if fd >= 0 and self.keep_input_device(fd):
+                self.input_majors.append(numbers[0])
+                self.input_minors.append(numbers[1])
                 kept += 1
+            elif fd >= 0 and self.evdev.adopt_fd(fd, "/dev/input/" + name, numbers[0], numbers[1]):
+                self.evdev_majors.append(numbers[0])
+                self.evdev_minors.append(numbers[1])
+                kept += 1
+            elif fd >= 0:
+                close_fd(fd)
+                _ = self.logind.release_device(numbers[0], numbers[1])
         self.input_note = "input via logind: " + String(kept) + " devices"
 
     # -- lifecycle --------------------------------------------------------------
+
+    def _push_lifecycle(mut self, kind: Int, w: Int = 0, h: Int = 0, reason: Int = 0):
+        self.lifecycle_queue.append(LifecycleEvent(kind, 0, w, h, reason))
+
+    def handle_logind_event(mut self, ev: LogindDeviceEvent):
+        """Arbitrates `PauseDevice`/`ResumeDevice` VT-switch events from `LogindSession`."""
+        if ev.kind == LOGIND_EVENT_PAUSE_DEVICE:
+            var is_drm = (
+                (self.drm_major >= 0 and ev.major == self.drm_major and ev.minor == self.drm_minor)
+                or ev.major == DRM_MAJOR_DEFAULT
+            )
+            if is_drm:
+                if self.drm_fd >= 0:
+                    _ = ioctl_value(self.drm_fd, DRM_IOCTL_DROP_MASTER, 0)
+                if not self.session_paused:
+                    self.vt_switch_count += 1
+                self.session_paused = True
+                self.focused = False
+                self.flip_pending = False
+                if not self.evdev_paused:
+                    if len(self.evdev_majors) == 0:
+                        self.evdev.close()
+                    else:
+                        for i in range(min(len(self.evdev_majors), len(self.evdev_minors))):
+                            _ = self.evdev.pause_device(self.evdev_majors[i], self.evdev_minors[i])
+                    self.evdev_paused = True
+                self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, ev.major)
+                self._push_lifecycle(LIFECYCLE_SURFACE_LOST, 0, 0, ev.minor)
+            else:
+                for i in range(min(len(self.input_majors), len(self.input_fds))):
+                    if self.input_majors[i] == ev.major and self.input_minors[i] == ev.minor:
+                        if self.input_fds[i] >= 0:
+                            close_fd(self.input_fds[i])
+                            self.input_fds[i] = -1
+                        break
+                _ = self.evdev.pause_device(ev.major, ev.minor)
+        elif ev.kind == LOGIND_EVENT_RESUME_DEVICE:
+            var is_drm = (
+                (self.drm_major >= 0 and ev.major == self.drm_major and ev.minor == self.drm_minor)
+                or ev.major == DRM_MAJOR_DEFAULT
+            )
+            if is_drm:
+                if ev.fd >= 0 and ev.fd != self.drm_fd:
+                    if self.drm_fd >= 0:
+                        close_fd(self.drm_fd)
+                    self.drm_fd = ev.fd
+                    if rescue_ready():
+                        rstore(R_DRM_FD, self.drm_fd)
+                if self.drm_fd >= 0:
+                    _ = ioctl_value(self.drm_fd, DRM_IOCTL_SET_MASTER, 0)
+                self.session_paused = False
+                self.focused = True
+                if self.evdev_paused:
+                    self.evdev_paused = False
+                    if len(self.evdev_majors) == 0 and not self.using_logind:
+                        _ = self.evdev.discover_initial()
+                if not self.for_vulkan and len(self.fb_ids) == 2 and self.drm_fd >= 0:
+                    _ = self.set_crtc(self.front)
+                self._push_lifecycle(LIFECYCLE_RESUME, self.width, self.height, ev.major)
+                self._push_lifecycle(LIFECYCLE_SURFACE_RESTORED, self.width, self.height, ev.minor)
+            elif ev.fd >= 0:
+                # Re-adopt resumed evdev input or gamepad device fd if we track this major:minor
+                var matched = False
+                for i in range(min(len(self.input_majors), len(self.input_fds))):
+                    if self.input_majors[i] == ev.major and self.input_minors[i] == ev.minor:
+                        if self.input_fds[i] != ev.fd:
+                            if self.input_fds[i] >= 0:
+                                close_fd(self.input_fds[i])
+                            self.input_fds[i] = ev.fd
+                        matched = True
+                        break
+                if not matched:
+                    matched = self.evdev.resume_device(ev.major, ev.minor, ev.fd)
+                if not matched:
+                    close_fd(ev.fd)
 
     def initialize(mut self, width: Int, height: Int) -> Bool:
         if env_flag("FLINT_HEADLESS"):
@@ -1330,11 +1535,26 @@ struct KmsWindow(WindowBackend):
         if not install_rescue():
             self.last_error = "could not map the console rescue page"
             return False
+        # Attempt systemd-logind session control before opening `/dev/dri/card*` so unprivileged
+        # seats acquire DRM master via `TakeDevice(226, minor)` with clean rootless/non-logind fallback.
+        if not env_flag("FLINT_KMS_NO_LOGIND"):
+            if self.logind.take_control():
+                self.using_logind = True
+            else:
+                self.logind.close()
         var opened = False
         var errors = String("")
         for candidate in self.card_candidates():
             var path = candidate
-            var fd = open_path_fd(path, Int32(O_RDWR_CLOEXEC))
+            var nums = drm_device_numbers(path)
+            var fd = -1
+            var via_logind = False
+            if self.using_logind and nums[0] >= 0:
+                fd = self.logind.take_device(nums[0], nums[1])
+                if fd >= 0:
+                    via_logind = True
+            if fd < 0:
+                fd = open_path_fd(path, Int32(O_RDWR_CLOEXEC))
             if fd < 0:
                 errors += path + ": cannot open (errno " + String(Int(last_errno())) + "); "
                 continue
@@ -1343,19 +1563,29 @@ struct KmsWindow(WindowBackend):
             if not drm_ioctl(fd, drm_ioctl_get_cap(), cap) or kget64(cap, 8) == 0:
                 errors += path + ": no dumb buffers; "
                 close_fd(fd)
+                if via_logind:
+                    _ = self.logind.release_device(nums[0], nums[1])
                 continue
             if not self.choose_output(fd):
                 errors += path + ": " + self.last_error + "; "
                 close_fd(fd)
+                if via_logind:
+                    _ = self.logind.release_device(nums[0], nums[1])
                 continue
-            # The first opener of a card is its master already; this checks it.
-            if not ioctl_value(fd, DRM_IOCTL_SET_MASTER, 0):
+            # logind's TakeDevice already grants DRM master; direct open verifies SET_MASTER.
+            if not via_logind and not ioctl_value(fd, DRM_IOCTL_SET_MASTER, 0):
                 errors += path + ": DRM master is held by another client (a display server on this GPU?); "
                 close_fd(fd)
                 continue
             self.drm_fd = fd
             self.card_path = path
+            self.drm_via_logind = via_logind
+            self.drm_major = nums[0]
+            self.drm_minor = nums[1]
             opened = True
+            # The pointer lives in framebuffer pixels (the mode), centred to start.
+            self.cursor_x = Float32(max(1, self.width)) * 0.5
+            self.cursor_y = Float32(max(1, self.height)) * 0.5
             break
         if not opened:
             self.last_error = "KMS unavailable: " + errors
@@ -1399,8 +1629,24 @@ struct KmsWindow(WindowBackend):
             close_fd(fd)
         self.input_fds.clear()
         self.input_is_keyboard.clear()
+        if self.using_logind:
+            for i in range(min(len(self.input_majors), len(self.input_minors))):
+                _ = self.logind.release_device(self.input_majors[i], self.input_minors[i])
+            for i in range(min(len(self.evdev_majors), len(self.evdev_minors))):
+                _ = self.logind.release_device(self.evdev_majors[i], self.evdev_minors[i])
+            if self.drm_via_logind and self.drm_major >= 0 and self.drm_minor >= 0:
+                _ = self.logind.release_device(self.drm_major, self.drm_minor)
+        self.input_majors.clear()
+        self.input_minors.clear()
+        self.evdev_majors.clear()
+        self.evdev_minors.clear()
+        self.evdev_paused = False
         self.logind.close()  # logind also puts the VT back when control is released
         self.using_logind = False
+        self.drm_via_logind = False
+        self.drm_major = -1
+        self.drm_minor = -1
+        self.session_paused = False
         close_fd(self.drm_fd)
         self.drm_fd = -1
         close_fd(self.tty_fd)
@@ -1492,8 +1738,9 @@ struct KmsWindow(WindowBackend):
         if not has_mouse:
             return
         var rect = fit_rect(source_width, source_height, self.width, self.height)
-        var px = rect[0] + Int(self.cursor_x * Float32(rect[2]) / Float32(max(1, self.logical_width)))
-        var py = rect[1] + Int(self.cursor_y * Float32(rect[3]) / Float32(max(1, self.logical_height)))
+        # The pointer is in framebuffer pixels (`framebuffer_size()`, the mode's), so it is a screen pixel.
+        var px = Int(self.cursor_x)
+        var py = Int(self.cursor_y)
         var base = self.maps[buffer]
         var size = max(12, self.height // 60)
         for dy in range(size):
@@ -1507,6 +1754,8 @@ struct KmsWindow(WindowBackend):
                 Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=base + y * self.pitch + x * 4)[unsafe_offset=0] = UInt32(0x101010) if edge else UInt32(0xF2F5F8)
 
     def present(mut self, mut pixels: List[UInt32], source_width: Int, source_height: Int):
+        if self.session_paused:
+            return
         if len(self.fb_ids) != 2:
             if kms_stop_requested():
                 self.close_requested = True
@@ -1574,8 +1823,9 @@ struct KmsWindow(WindowBackend):
 
     def read_evdev(mut self):
         var buf = List[UInt8](length=INPUT_EVENT_BYTES * 64, fill=0)
-        var mouse_scale_x = Float32(self.logical_width) / Float32(max(1, fit_rect(self.logical_width, self.logical_height, self.width, self.height)[2]))
         for device in range(len(self.input_fds)):
+            if self.input_fds[device] < 0:
+                continue
             while True:
                 var count = Int(external_call["read", Int64](Int32(self.input_fds[device]), buf.unsafe_ptr(), Int64(len(buf))))
                 if count <= 0:
@@ -1587,13 +1837,9 @@ struct KmsWindow(WindowBackend):
                     var value = events[index + 2]
                     if kind == EV_REL:
                         if code == REL_X:
-                            self.pending_rel_x += Float32(value)
-                            self.cursor_x = max(Float32(0), min(Float32(self.logical_width - 1), self.cursor_x + Float32(value) * mouse_scale_x))
-                            self.pending_moved = True
+                            self.apply_relative_motion(Float32(value), Float32(0.0))
                         elif code == REL_Y:
-                            self.pending_rel_y += Float32(value)
-                            self.cursor_y = max(Float32(0), min(Float32(self.logical_height - 1), self.cursor_y + Float32(value) * mouse_scale_x))
-                            self.pending_moved = True
+                            self.apply_relative_motion(Float32(0.0), Float32(value))
                         elif code == REL_WHEEL:
                             self.pending_wheel += Float32(value)
                     elif kind == EV_KEY and value != 2:
@@ -1604,6 +1850,15 @@ struct KmsWindow(WindowBackend):
                             self.queue_key(code, value != 0)
 
     def poll(mut self, mut input: InputState):
+        if self.using_logind:
+            self.logind.drain()
+            while True:
+                var ev = self.logind.pop_device_event()
+                if ev.kind == LOGIND_EVENT_NONE:
+                    break
+                self.handle_logind_event(ev)
+        if self.session_paused:
+            return
         self.evdev.poll(input)
         if not self.active():
             return
@@ -1613,8 +1868,9 @@ struct KmsWindow(WindowBackend):
             self.read_drm_events()
         self.read_tty()
         self.read_evdev()
-        if self.using_logind:
-            self.logind.drain()
+        if self.pointer_rebased and not self.pointer_locked:
+            input.pointer_entered(self.cursor_x, self.cursor_y)
+        self.pointer_rebased = False
         if self.pending_moved:
             if self.pointer_locked:
                 input.add_mouse_delta(self.pending_rel_x, self.pending_rel_y)
@@ -1672,6 +1928,16 @@ struct KmsWindow(WindowBackend):
 
     def clipboard_set(mut self, text: String):
         self.clipboard_text = text
+
+    def poll_lifecycle_event(mut self) -> LifecycleEvent:
+        if len(self.lifecycle_queue) == 0:
+            return LifecycleEvent()
+        var ev = self.lifecycle_queue[0]
+        var rest = List[LifecycleEvent](capacity=max(0, len(self.lifecycle_queue) - 1))
+        for i in range(1, len(self.lifecycle_queue)):
+            rest.append(self.lifecycle_queue[i])
+        self.lifecycle_queue = rest^
+        return ev
 
     def shutdown(mut self):
         self.close()

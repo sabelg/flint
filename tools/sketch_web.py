@@ -1,0 +1,540 @@
+"""Publish the native mesh take as one offline-capable HTML file."""
+import argparse
+import base64
+import html
+import json
+import os
+import re
+import shutil
+import tempfile
+import zlib
+from pathlib import Path
+
+CORE_RUNTIME_FILES = (
+    "sketch_lights.js",
+    "sketch_geometry.js",
+    "sketch_textures.js",
+    "vendor/meshopt_reference.js",
+    "sketch_glb.js",
+    "sketch_models.js",
+    "sketch_groups.js",
+    "sketch_shadows.js",
+    "sketch_camera.js",
+    "sketch_pick.js",
+    "sketch_ray_queries.js",
+    "sketch_draws.js",
+    "sketch_walk.js",
+    "sketch_edits.js",
+    "sketch_embed_bridge.js",
+    "sketch_contacts.js",
+    "sketch_audio_worklet.js",
+    "sketch_webgpu.js",
+    "sketch_webgpu_compute.js",
+)
+
+PUBLIC_RUNTIME_SYMBOLS = (
+    "createFlintScene",
+    "makeFlintGeometry",
+    "createFlintCamera",
+    "evaluateFlintCameraSpline",
+    "createFlintPicker",
+    "createFlintTextures",
+    "createFlintModels",
+    "createFlintShadows",
+    "createFlintRayQueries",
+    "createFlintDrawPlanner",
+    "flintSceneryDetail",
+    "flintAdaptiveResolution",
+    "flintClipPlanes",
+    "attachFlintViewer",
+    "mountFlintContactReview",
+    "createFlintWalkControls",
+    "createFlintSpatialAudio",
+    "createFlintAudioWorklet",
+    "createFlintWebGPURenderer",
+    "probeWebGPUBackend",
+    "buildWebGPUSurfaceModule",
+    "parseCubeLut3D",
+    "unpackWasmTransformSlab",
+    "flintAudioCamera",
+    "createFlintLights",
+    "loadFlintRuntime",
+    "loadFlintWorldRuntime",
+    "createFlintClips",
+    "FlintSceneEdits",
+)
+
+COMPAT_WINDOW_SYMBOLS = (
+    "createFlintSpatialAudio",
+    "createFlintAudioWorklet",
+    "createFlintWebGPURenderer",
+    "probeWebGPUBackend",
+    "buildWebGPUSurfaceModule",
+    "parseCubeLut3D",
+    "createFlintWalkControls",
+    "loadFlintWorldRuntime",
+    "flintAudioCamera",
+    "FlintSceneEdits",
+)
+
+
+def wrap_scoped_runtime(body: str, *, include_compat: bool = True) -> str:
+    """Wrap concatenated runtime scripts in a strict IIFE exposing `window.FlintWebRuntime`."""
+    export_lines = "\n".join(
+        f'  if (typeof {name} === "function") exported.{name} = {name};'
+        for name in PUBLIC_RUNTIME_SYMBOLS
+    )
+    compat_lines = (
+        "\n".join(
+            f'  if (typeof {name} === "function") globalThis.{name} = {name};'
+            for name in COMPAT_WINDOW_SYMBOLS
+        )
+        if include_compat
+        else ""
+    )
+    parts = [
+        '"use strict";',
+        "(() => {",
+        body,
+        "  const exported = Object.assign({}, globalThis.FlintWebRuntime || {});",
+        export_lines,
+        "  globalThis.FlintWebRuntime = Object.freeze(exported);",
+    ]
+    if compat_lines:
+        parts.append(compat_lines)
+    parts.append("})();")
+    return "\n".join(parts)
+
+
+def _safe_script_json(payload) -> str:
+    return json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+
+
+def _load_meta(source: Path) -> dict:
+    meta_path = Path(str(source) + ".meta.json")
+    default_meta = {
+        "version": 1,
+        "handedness": "right",
+        "lookdev": {},
+        "supported_catalog": [
+            "iridescence",
+            "subsurface",
+            "custom-shader",
+            "detail-normal",
+            "glass",
+            "toon",
+            "water",
+            "particles",
+            "fog",
+            "bloom",
+            "camera-texture",
+        ],
+        "downgrades": [],
+        "gaussian_splats": [],
+        "gaussian_splats_count": 0,
+        "tweaks": {"version": 1, "controls": []},
+    }
+    if not meta_path.is_file():
+        return default_meta
+    try:
+        parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            merged = dict(default_meta)
+            merged.update(parsed)
+            return merged
+    except Exception as error:
+        print(f"[Flint Sketch Web] Warning: could not parse metadata manifest {meta_path}: {error}")
+    return default_meta
+
+
+def _has_custom_glsl_es300(meta: dict) -> bool:
+    """Returns True when metadata carries at least one non-empty GLSL ES 3.00 snippet."""
+    direct = meta.get("custom_shader_glsl")
+    if isinstance(direct, str) and direct.strip():
+        return True
+    shaders = meta.get("custom_shaders")
+    if isinstance(shaders, list):
+        for entry in shaders:
+            if isinstance(entry, dict):
+                code = entry.get("glsl_es300") or entry.get("glsl") or ""
+                if isinstance(code, str) and code.strip():
+                    return True
+    elif isinstance(shaders, dict):
+        for entry in shaders.values():
+            if isinstance(entry, str) and entry.strip():
+                return True
+            if isinstance(entry, dict):
+                code = entry.get("glsl_es300") or entry.get("glsl") or ""
+                if isinstance(code, str) and code.strip():
+                    return True
+    return False
+
+
+def _is_custom_shader_downgrade(item) -> bool:
+    if isinstance(item, str):
+        return item.strip().upper() == "DOWNGRADE_CUSTOM_SHADER" or item.strip().lower() == "custom-shader"
+    if isinstance(item, dict):
+        code = str(item.get("code", "")).strip().upper()
+        feat = str(item.get("feature", "")).strip().lower()
+        return code == "DOWNGRADE_CUSTOM_SHADER" or feat in ("custom-shader", "custom_shader", "downgrade_custom_shader")
+    return False
+
+
+def _has_custom_wgsl(meta: dict) -> bool:
+    """Returns True when metadata carries at least one non-empty WGSL snippet (from `emit_wgsl()`)."""
+    direct = meta.get("custom_shader_wgsl")
+    if isinstance(direct, str) and direct.strip():
+        return True
+    shaders = meta.get("custom_shaders")
+    if isinstance(shaders, list):
+        for entry in shaders:
+            if isinstance(entry, dict):
+                code = entry.get("wgsl") or ""
+                if isinstance(code, str) and code.strip():
+                    return True
+    elif isinstance(shaders, dict):
+        for entry in shaders.values():
+            if isinstance(entry, dict):
+                code = entry.get("wgsl") or ""
+                if isinstance(code, str) and code.strip():
+                    return True
+    return False
+
+
+def resolve_custom_shaders(
+    meta: dict,
+    custom_shader_path: Path | None = None,
+    custom_wgsl_path: Path | None = None,
+) -> dict:
+    """Injects optional GLSL ES 3.00 and WGSL custom shaders and updates native parity flags."""
+    updated = dict(meta)
+    if custom_shader_path is not None:
+        glsl_src = custom_shader_path.read_text(encoding="utf-8").strip()
+        if glsl_src:
+            shaders = list(updated.get("custom_shaders") or [])
+            shaders.append({"id": 0, "name": custom_shader_path.stem, "glsl_es300": glsl_src})
+            updated["custom_shaders"] = shaders
+            if not updated.get("custom_shader_glsl"):
+                updated["custom_shader_glsl"] = glsl_src
+    if custom_wgsl_path is not None:
+        wgsl_src = custom_wgsl_path.read_text(encoding="utf-8").strip()
+        if wgsl_src:
+            shaders = list(updated.get("custom_shaders") or [])
+            if shaders and isinstance(shaders[-1], dict) and not shaders[-1].get("wgsl"):
+                shaders[-1] = dict(shaders[-1], wgsl=wgsl_src)
+            else:
+                shaders.append({"id": len(shaders), "name": custom_wgsl_path.stem, "wgsl": wgsl_src})
+            updated["custom_shaders"] = shaders
+            if not updated.get("custom_shader_wgsl"):
+                updated["custom_shader_wgsl"] = wgsl_src
+    if _has_custom_glsl_es300(updated):
+        downgrades = updated.get("downgrades") or []
+        updated["downgrades"] = [item for item in downgrades if not _is_custom_shader_downgrade(item)]
+        updated["custom_shader_native_webgl2"] = True
+    if _has_custom_wgsl(updated):
+        updated["custom_shader_native_webgpu"] = True
+    return updated
+
+
+def build_opengraph_tags(
+    title: str,
+    description: str = "",
+    og_image: str = "",
+    og_url: str = "",
+) -> str:
+    """Builds escaped OpenGraph and Twitter Card meta tags for social preview cards."""
+    safe_title = html.escape(title, quote=True)
+    desc_text = description.strip() or f"{title} — Interactive 3D WebGL2 + WASM experience built with Flint Engine v5."
+    safe_desc = html.escape(desc_text, quote=True)
+    lines = [
+        '    <meta property="og:type" content="website" />',
+        f'    <meta property="og:title" content="{safe_title}" />',
+        f'    <meta property="og:description" content="{safe_desc}" />',
+    ]
+    if og_url.strip():
+        lines.append(f'    <meta property="og:url" content="{html.escape(og_url.strip(), quote=True)}" />')
+    if og_image.strip():
+        safe_img = html.escape(og_image.strip(), quote=True)
+        lines.append(f'    <meta property="og:image" content="{safe_img}" />')
+        lines.append('    <meta name="twitter:card" content="summary_large_image" />')
+        lines.append(f'    <meta name="twitter:image" content="{safe_img}" />')
+    else:
+        lines.append('    <meta name="twitter:card" content="summary" />')
+    lines.append(f'    <meta name="twitter:title" content="{safe_title}" />')
+    lines.append(f'    <meta name="twitter:description" content="{safe_desc}" />')
+    return "\n".join(lines)
+
+
+def _prepare_og_image(og_image_arg: str | None, destination: Path) -> str:
+    """Resolves `--og-image` URL or copies a local image alongside `destination`."""
+    if not og_image_arg:
+        return ""
+    raw = og_image_arg.strip()
+    if not raw:
+        return ""
+    if raw.startswith(("http://", "https://", "data:")):
+        return raw
+    candidate = Path(raw)
+    if candidate.is_file():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        target_name = candidate.name
+        target_path = destination.parent / target_name
+        if candidate.resolve() != target_path.resolve():
+            shutil.copy2(candidate, target_path)
+        return target_name
+    return raw
+
+
+def _print_downgrade_manifest(meta: dict) -> None:
+    downgrades = meta.get("downgrades") or []
+    tweaks = (meta.get("tweaks") or {}).get("controls") or []
+    handedness = meta.get("handedness", "right")
+    custom_note = ", custom_glsl_es300=native" if meta.get("custom_shader_native_webgl2") else ""
+    if not downgrades:
+        print(
+            f"[Flint Sketch Web] Feature manifest: handedness={handedness}, "
+            f"tweaks={len(tweaks)}{custom_note}, downgrades=0 (full WebGL2 parity)."
+        )
+        return
+    print(
+        f"[Flint Sketch Web] Feature manifest: handedness={handedness}, "
+        f"tweaks={len(tweaks)}{custom_note}, downgrades={len(downgrades)}:"
+    )
+    for item in downgrades:
+        if isinstance(item, dict):
+            feat = item.get("feature", "unknown")
+            tier = item.get("tier", "fallback")
+            reason = item.get("reason", "")
+            print(f"  - {feat} ({tier}): {reason}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("source", "destination", "entry"):
+        parser.add_argument(key, type=Path)
+    parser.add_argument("runtime", type=Path, nargs="?")
+    parser.add_argument("--ui", type=Path)
+    parser.add_argument("--hosted", action="store_true")
+    parser.add_argument("--og-image", default="", help="OpenGraph/Twitter preview image path or URL.")
+    parser.add_argument("--og-description", default="", help="OpenGraph/Twitter card description.")
+    parser.add_argument("--og-url", default="", help="Canonical OpenGraph URL.")
+    parser.add_argument("--embed-origins", default="*", help="Comma-separated allowed parent origins for <flint-stage> RPC.")
+    parser.add_argument("--custom-shader", type=Path, default=None, help="Optional GLSL ES 3.00 custom surface shader snippet file.")
+    parser.add_argument("--custom-wgsl", type=Path, default=None, help="Optional WGSL custom surface shader snippet file (from emit_wgsl()).")
+    parser.add_argument("--audio-wasm", type=Path, default=None, help="Optional compiled wasm32 AudioWorklet .wasm module to embed.")
+    parser.add_argument("--world-wasm", type=Path, default=None, help="Optional compiled wasm32 6-DOF WorldRuntime .wasm module to embed.")
+    parser.add_argument("--pcg-wasm", type=Path, default=None, help="Optional compiled wasm32 Procedural World PCG .wasm module to embed.")
+    parser.add_argument("--worker", action="store_true", help="Enable unified Web Worker bootstrap manifest for embedded WASM modules.")
+    parser.add_argument("--simd128", action="store_true", help="Record +simd128 feature capability in the embedded WASM manifest.")
+    parser.add_argument("--room", default="", help="Optional 6-char multiplayer room code for <flint-stage room=...>.")
+    parser.add_argument("--relay", default="", help="Optional WebSocket relay URL for crossplay rooms.")
+    parser.add_argument("--write-manifest", action="store_true", help="Write sidecar <stem>.publish.json metadata.")
+    args = parser.parse_args(argv)
+    source, destination, entry = args.source, args.destination, args.entry
+    name = entry.parent.name if entry.stem == "main" else entry.stem
+    raw_title = name.replace("_", " ").replace("-", " ").title()
+    title = html.escape(raw_title)
+    template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
+    take = source.read_bytes()
+    meta = resolve_custom_shaders(_load_meta(source), args.custom_shader, args.custom_wgsl)
+    assets = []
+    wasm = args.runtime.read_bytes() if args.runtime else b""
+    # A guest can synchronously clone original texels on its first frame.
+    # Preserve original resolution for that ABI even in a hosted package.
+    if args.hosted and b"flint_clone_albedo_texture" not in wasm:
+        from sketch_hosted import MOBILE_DEFAULT_TEXTURE_CAP, has_wasm_imports, split_assets
+        # Clip skinning, morph weights and pointer hits depend on authored vertex
+        # and triangle IDs. These guests can still refine their textures.
+        try:
+            mobile_cap = int(os.environ.get("FLINT_MOBILE_TEXTURE_CAP", MOBILE_DEFAULT_TEXTURE_CAP))
+        except ValueError:
+            parser.error("FLINT_MOBILE_TEXTURE_CAP must be a nonnegative integer")
+        if mobile_cap < 0:
+            parser.error("FLINT_MOBILE_TEXTURE_CAP must be a nonnegative integer")
+        take, assets = split_assets(
+            take, destination, not has_wasm_imports(wasm), mobile_cap=mobile_cap,
+            planar_textures=os.environ.get("FLINT_PLANAR_TEXTURES") == "1",
+        )
+    og_image_resolved = _prepare_og_image(args.og_image or meta.get("og_image", ""), destination)
+    og_desc = args.og_description or str(meta.get("og_description", ""))
+    og_url = args.og_url or str(meta.get("og_url", ""))
+    og_tags = build_opengraph_tags(raw_title, og_desc, og_image_resolved, og_url)
+    embed_origins = html.escape((args.embed_origins or "*").strip() or "*", quote=True)
+
+    page = template.replace("@FLINT_SCENE@", base64.b64encode(zlib.compress(take)).decode("ascii"))
+    page = page.replace("@FLINT_STREAMED_ASSETS@", json.dumps(assets, separators=(",", ":")))
+    page = page.replace("@FLINT_META@", _safe_script_json(meta))
+    page = page.replace("@FLINT_TWEAKS@", _safe_script_json(meta.get("tweaks") or {"version": 1, "controls": []}))
+    page = page.replace("@FLINT_TITLE@", title)
+    page = page.replace("@FLINT_OG_META@", og_tags)
+    page = page.replace("@FLINT_EMBED_ORIGINS@", embed_origins)
+    if b"flint_crossfade_clip" in wasm:
+        clips_path = Path(str(source) + ".clips")
+        if clips_path.is_file():
+            clips = clips_path.read_bytes()
+            encoded = base64.b64encode(zlib.compress(clips)).decode("ascii")
+            player = wrap_scoped_runtime(Path(__file__).with_name("sketch_clips.js").read_text(), include_compat=False)
+            page = page.replace(
+                "<!-- FLINT_WASM_RUNTIME -->",
+                f'<script id="flint-clips" type="application/octet-stream">{encoded}</script>\n'
+                f"<script>{player}</script>\n<!-- FLINT_WASM_RUNTIME -->",
+            )
+        else:
+            print(
+                f"[Flint Sketch Web] Warning: runtime references flint_crossfade_clip but "
+                f"sidecar {clips_path} was not found; skipping embedded clip bundle."
+            )
+    audio_wasm_path = args.audio_wasm
+    if audio_wasm_path is None:
+        env_audio = os.environ.get("FLINT_AUDIO_WASM", "").strip()
+        if env_audio:
+            audio_wasm_path = Path(env_audio)
+    if audio_wasm_path and audio_wasm_path.is_file():
+        audio_b64 = base64.b64encode(audio_wasm_path.read_bytes()).decode("ascii")
+        page = page.replace(
+            "<!-- FLINT_WASM_RUNTIME -->",
+            f'<script id="flint-audio-wasm" type="application/octet-stream">{audio_b64}</script>\n<!-- FLINT_WASM_RUNTIME -->',
+        )
+    world_wasm_path = args.world_wasm
+    if world_wasm_path is None:
+        env_world = os.environ.get("FLINT_WORLD_WASM", "").strip()
+        if env_world:
+            world_wasm_path = Path(env_world)
+    has_world_wasm = bool(world_wasm_path and world_wasm_path.is_file())
+    if has_world_wasm:
+        world_b64 = base64.b64encode(world_wasm_path.read_bytes()).decode("ascii")
+        page = page.replace(
+            "<!-- FLINT_WASM_RUNTIME -->",
+            f'<script id="flint-world-wasm" type="application/octet-stream">{world_b64}</script>\n<!-- FLINT_WASM_RUNTIME -->',
+        )
+    pcg_wasm_path = args.pcg_wasm
+    if pcg_wasm_path is None:
+        env_pcg = os.environ.get("FLINT_PCG_WASM", "").strip()
+        if env_pcg:
+            pcg_wasm_path = Path(env_pcg)
+    has_pcg_wasm = bool(pcg_wasm_path and pcg_wasm_path.is_file())
+    if has_pcg_wasm:
+        pcg_b64 = base64.b64encode(pcg_wasm_path.read_bytes()).decode("ascii")
+        compute_js_path = Path(__file__).with_name("sketch_webgpu_compute.js")
+        compute_tag = ""
+        if compute_js_path.is_file():
+            compute_tag = f"<script>{compute_js_path.read_text(encoding='utf-8')}</script>\n"
+        page = page.replace(
+            "<!-- FLINT_WASM_RUNTIME -->",
+            f'<script id="flint-pcg-wasm" type="application/octet-stream">{pcg_b64}</script>\n'
+            f"{compute_tag}<!-- FLINT_WASM_RUNTIME -->",
+        )
+    if args.worker or args.simd128 or has_pcg_wasm or has_world_wasm or args.runtime:
+        from sketch_wasm import build_worker_manifest, generate_worker_bootstrap_js
+
+        wasm_modules = {}
+        if args.runtime:
+            wasm_modules["sketch"] = "flint-wasm"
+        if has_world_wasm:
+            wasm_modules["world"] = "flint-world-wasm"
+        if has_pcg_wasm:
+            wasm_modules["pcg"] = "flint-pcg-wasm"
+        if audio_wasm_path and audio_wasm_path.is_file():
+            wasm_modules["audio"] = "flint-audio-wasm"
+        manifest = build_worker_manifest(
+            wasm_modules,
+            simd128=bool(args.simd128),
+            worker=bool(args.worker),
+        )
+        manifest_script = (
+            f'<script id="flint-wasm-manifest" type="application/json">{_safe_script_json(manifest)}</script>\n'
+            f"<script>{generate_worker_bootstrap_js(manifest)}</script>\n"
+        )
+        page = page.replace(
+            "<!-- FLINT_WASM_RUNTIME -->",
+            f"{manifest_script}<!-- FLINT_WASM_RUNTIME -->",
+        )
+    if args.runtime or has_world_wasm or has_pcg_wasm:
+        adapter = wrap_scoped_runtime(
+            "\n".join(
+                Path(__file__).with_name(script_name).read_text()
+                for script_name in ("sketch_runtime.js",)
+            ),
+            include_compat=False,
+        )
+        if args.runtime:
+            module = base64.b64encode(wasm).decode("ascii")
+            page = page.replace(
+                "<!-- FLINT_WASM_RUNTIME -->",
+                f'<script id="flint-wasm" type="application/octet-stream">{module}</script>\n'
+                f"<script>{adapter}</script>",
+            )
+        else:
+            page = page.replace(
+                "<!-- FLINT_WASM_RUNTIME -->",
+                f"<script>{adapter}</script>",
+            )
+    ui = args.ui or entry.with_suffix(".web.html")
+    fragment = ui.read_text() if args.ui or ui.is_file() else ""
+    ui_root = ui.parent.resolve()
+
+    def embed_audio(match):
+        samples = json.loads(match.group(2))
+        if not isinstance(samples, dict):
+            raise ValueError("flint-audio-bank must be a JSON object")
+        bank = {}
+        for key, path in samples.items():
+            if not isinstance(path, str) or not path:
+                raise ValueError(f"Invalid audio bank path for {key!r}")
+            rel = Path(path)
+            resolved = (ui_root / rel).resolve()
+            if rel.is_absolute() or not resolved.is_relative_to(ui_root):
+                raise ValueError(f"Audio bank path escapes UI directory: {path!r}")
+            bank[key] = base64.b64encode(resolved.read_bytes()).decode("ascii")
+        return match.group(1) + json.dumps(bank, separators=(",", ":")) + "</script>"
+
+    fragment = re.sub(
+        r'(<script type="application/json" id="flint-audio-bank">)(.*?)</script>',
+        embed_audio,
+        fragment,
+        flags=re.DOTALL,
+    )
+    groups_raw = "\n".join((Path(__file__).parent / script_name).read_text() for script_name in CORE_RUNTIME_FILES)
+    if "createFlintSpatialAudio(" in fragment:
+        groups_raw += "\n" + Path(__file__).with_name("sketch_spatial_audio.js").read_text()
+    groups = wrap_scoped_runtime(groups_raw, include_compat=True)
+    page = page.replace("<!-- FLINT_PRESENTATION -->", f"<script>{groups}</script>\n{fragment}", 1)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=destination.parent, delete=False) as out:
+            temp = Path(out.name)
+            out.write(page)
+        temp.chmod(0o644)
+        os.replace(temp, destination)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+    _print_downgrade_manifest(meta)
+    if args.write_manifest:
+        from sketch_hosted import build_embed_snippet, write_hosted_manifest
+        if args.hosted:
+            viewer_src = Path(__file__).with_name("flint-viewer.mjs")
+            viewer_dst = destination.parent / "flint-viewer.mjs"
+            if viewer_src.is_file() and (not viewer_dst.exists() or viewer_src.resolve() != viewer_dst.resolve()):
+                shutil.copy2(viewer_src, viewer_dst)
+        snippet = build_embed_snippet(
+            destination.name,
+            poster=og_image_resolved or None,
+            title=raw_title,
+            room=args.room or None,
+            relay=args.relay or None,
+        )
+        write_hosted_manifest(
+            destination,
+            assets=assets,
+            meta=meta,
+            title=raw_title,
+            og_image=og_image_resolved or None,
+            embed_snippet=snippet,
+        )
+    print(f"[Flint Sketch] Browser preview written to {destination}")
+
+
+if __name__ == "__main__":
+    main()

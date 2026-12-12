@@ -80,11 +80,13 @@ from flint.core.serial import BlobReader, BlobWriter
 from flint.ecs.world import Entity, Events, ParallelCommands, World, comp_hash64
 from flint.physics.character import CharacterController, CharacterControllerConfig
 from flint.physics.filter import CAT_ALL, CAT_DEBRIS, CAT_PROP_PIECE, CAT_SENSOR, CollisionFilter
+from flint.devtools.tweaks import TWEAK_KEY_TOGGLE
 from flint.physics.plugin import (
     CharacterControllerComponent,
     ColliderComponent,
     PhysicsPlugin,
     PhysicsSyncStateResource,
+    RigidBodyComponent,
     TriggerEventsResource,
     register_physics_codecs,
 )
@@ -115,6 +117,7 @@ from flint.render.plugin import (
     SpotLightComponent,
     register_render_codecs,
 )
+from flint.render.font import SdfFont
 from flint.render.render_world import (
     RENDER_TIER_0_HEADLESS_SIMD,
     RENDER_TIER_1_FORWARD_CLUSTERED,
@@ -124,6 +127,9 @@ from flint.render.render_world import (
     RenderWorld,
     ScalableRenderer,
 )
+from flint.render.simd_canvas import SimdCanvas
+from flint.render.ui_cpu_raster import rasterize_ui_draw_list_cpu
+from flint.ui.animator import UI_ANIM_INSTANT
 from flint.ui.draw_list import UiDrawList
 from flint.scene.scene import ComponentRegistry, PrefabInstanceComponent, Scene, UnknownComponentsComponent
 from flint.scene.transform_hierarchy import (
@@ -133,6 +139,8 @@ from flint.scene.transform_hierarchy import (
     TransformPlugin,
 )
 from flint.studio.gizmo import GIZMO_MODE_ROTATE, GIZMO_MODE_SCALE, GIZMO_MODE_TRANSLATE
+from flint.studio.palette_registry import PAL_CMD_PIE_TWEAKS
+from flint.studio.viewport_hud import VHUD_ACT_PIE_TWEAKS
 from flint.studio.studio_app import (
     FieldVisitor,
     FlintStudioState,
@@ -2437,7 +2445,7 @@ def test_inspector_sections_and_frame_selection() raises:
     input.begin_frame()
     input.set_mouse(0, False)
     studio.render_editor_frame(1280, 720, input=input)
-    var position = studio.ui_ctx.cached_rects[hash_ui_id(scroll, "prow:Position")]
+    var position = studio.ui_ctx.cached_rects[hash_ui_id(scroll, "prow:tr_pos")]
     assert_true(position.h > 24)
     var z_x = (position.right() - 12) * ui_scale
     var z_y = (position.bottom() - 10) * ui_scale
@@ -5354,6 +5362,696 @@ def test_t5_inspector_drag_coalesce_skinned_preview_off_and_text_focus() raises:
         _m3b_rm_rf(tmp)
 
 
+def test_menu_rows_hit_where_drawn() raises:
+    """The menu strip is laid out once for drawing and hit-testing: hovering a dropdown row where it
+    is drawn highlights that row, not the one below it."""
+    var s = FlintStudioState(headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=1280, height=720, worker_threads=0)
+    var inp = InputState()
+    inp.begin_frame()
+    s.render_editor_frame(1280, 720, input=inp)
+    s.menu.bar.open(0)
+    inp.begin_frame()
+    s.render_editor_frame(1280, 720, input=inp)
+    var drawn_y = s.menu.bar.y
+    var px = s.menu.bar.popup_x()
+    var py = s.menu.bar.popup_y()
+    var ui_s = s.effective_ui_scale()
+    for k in range(3):
+        inp.begin_frame()
+        inp.move_mouse(Float32(px + 40) * ui_s, Float32(py + k * 32 + 16) * ui_s)
+        _ = s.handle_command_menu(inp, 1280, 720)
+        assert_equal(s.menu.bar.group, 0)
+        assert_equal(s.menu.bar.y, drawn_y)
+        assert_equal(s.menu.bar.row, k)
+
+
+def _verify_pie_tweaks_fractional_vp_clip(
+    mut studio: FlintStudioState,
+    ui_scale: Float32,
+    left_ratio: Float32,
+    right_ratio: Float32,
+) raises:
+    studio.set_ui_scale(ui_scale)
+    studio.set_anim_mode(UI_ANIM_INSTANT)
+    var split_idx = 0
+    for i in range(len(studio.dock.nodes)):
+        if studio.dock.nodes[i].kind == DOCK_SPLIT_H:
+            if split_idx == 0:
+                studio.dock.nodes[i].ratio = left_ratio
+            elif split_idx == 1:
+                studio.dock.nodes[i].ratio = right_ratio
+            split_idx += 1
+    assert_true(split_idx >= 2)
+
+    var font_copy = studio.ui_ctx.font.copy()
+    var fonts = List[SdfFont]()
+    var rend_opt = studio.app.resources.get_ptr[ScalableRenderer]()
+    if rend_opt:
+        fonts = rend_opt.value()[unsafe_offset=0].cpu_ui_fonts.copy()
+
+    var inp = InputState()
+    inp.begin_frame()
+
+    # Warm up two frames so DockSpace, scroll views, and cached widget rects settle at ui_scale.
+    studio.pie_tweaks.visible = False
+    for _ in range(2):
+        var ui_warm = UiDrawList()
+        emit_studio_ui_draw_list(ui_warm, studio, studio.editor_font_slot, font_copy, 1280, 720, input=inp, dt=Float32(1.0 / 60.0))
+
+    var ui_off = UiDrawList()
+    emit_studio_ui_draw_list(ui_off, studio, studio.editor_font_slot, font_copy, 1280, 720, input=inp, dt=Float32(1.0 / 60.0))
+    assert_equal(len(studio.ui_ctx.draw_list.clip_stack), 0)
+    assert_equal(len(ui_off.clip_stack), 0)
+
+    studio.pie_tweaks.visible = True
+    var ui_on = UiDrawList()
+    emit_studio_ui_draw_list(ui_on, studio, studio.editor_font_slot, font_copy, 1280, 720, input=inp, dt=Float32(1.0 / 60.0))
+    assert_equal(len(studio.ui_ctx.draw_list.clip_stack), 0)
+    assert_equal(len(ui_on.clip_stack), 0)
+
+    var c_off = SimdCanvas(1280, 720)
+    var c_on = SimdCanvas(1280, 720)
+    rasterize_ui_draw_list_cpu(c_off, ui_off, fonts)
+    rasterize_ui_draw_list_cpu(c_on, ui_on, fonts)
+
+    var vp = studio.dock.find_panel("SceneViewport")[3]
+    var sc = studio.effective_ui_scale()
+    assert_true(abs(vp.x - Float32(Int(vp.x))) > Float32(0.05), "test requires fractional vp.x")
+
+    var vx0 = vp.x * sc
+    var vy0 = vp.y * sc
+    var vx1 = vp.right() * sc
+    var vy1 = vp.bottom() * sc
+    var diff_inside = 0
+    var diff_outside = 0
+    var first_out_x = -1
+    var first_out_y = -1
+    for py in range(720):
+        for px in range(1280):
+            var idx = py * 1280 + px
+            if c_on.pixels[idx] != c_off.pixels[idx]:
+                var fx = Float32(px)
+                var fy = Float32(py)
+                if fx >= vx0 and fx < vx1 and fy >= vy0 and fy < vy1:
+                    diff_inside += 1
+                else:
+                    if diff_outside == 0:
+                        first_out_x = px
+                        first_out_y = py
+                    diff_outside += 1
+    assert_true(diff_inside > 0, "pie_tweaks must render visible pixels inside SceneViewport")
+    assert_equal(
+        diff_outside,
+        0,
+        "pie_tweaks leaked outside vp=("
+        + String(vx0)
+        + ","
+        + String(vy0)
+        + ","
+        + String(vx1)
+        + ","
+        + String(vy1)
+        + ") first=("
+        + String(first_out_x)
+        + ","
+        + String(first_out_y)
+        + ")",
+    )
+
+
+def test_f3_pie_tweak_panel_and_f6_resolution() raises:
+    var pid = Int(external_call["getpid", Int32]())
+    var tmp = "/tmp/flint_f3_pie_tweaks_" + String(pid)
+    _m3b_rm_rf(tmp)
+    _ = make_dirs(tmp)
+    var state_dir = tmp + "/state"
+    var prev_state_dir = env_value("FLINT_STATE_DIR")
+    var env_k = String("FLINT_STATE_DIR")
+    _ = external_call["setenv", Int32](env_k.as_c_string_span(), state_dir.as_c_string_span(), Int32(1))
+    try:
+        var studio = FlintStudioState(
+            headless=True,
+            render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+            width=1280,
+            height=720,
+            worker_threads=0,
+            project_root=tmp,
+        )
+        # Dynamic body + active camera + enabled environment
+        var dyn_eid = studio.spawn_entity("DynBox", record_undo=False)
+        var dyn_e = studio.resolve_entity(dyn_eid)
+        studio.app.world.get_ptr_mut[LocalTransform](dyn_e).value()[unsafe_offset=0].translation = Vec3(0.0, 10.0, 0.0)
+        _ = studio.app.world.insert[ColliderComponent](dyn_e, ColliderComponent.box(Vec3(0.5, 0.5, 0.5)))
+        _ = studio.app.world.insert[RigidBodyComponent](dyn_e, RigidBodyComponent())
+
+        var cam_eid = studio.spawn_entity("GameCam", record_undo=False)
+        var cam_e = studio.resolve_entity(cam_eid)
+        _ = studio.app.world.insert[CameraComponent](
+            cam_e, CameraComponent(fov_y_deg=Float32(55.0), near_z=Float32(0.1), far_z=Float32(500.0), active=True)
+        )
+
+        var env_eid = studio.spawn_entity("GameEnv", record_undo=False)
+        var env_e = studio.resolve_entity(env_eid)
+        _ = studio.app.world.insert[EnvironmentComponent](env_e, EnvironmentComponent(exposure=Float32(1.0), enabled=True))
+
+        # 1. Edit-mode F6 isolation: bare F6 must NOT open pie_tweaks or pause/start PIE.
+        var inp = InputState()
+        inp.begin_frame()
+        inp.set_key(TWEAK_KEY_TOGGLE, True)
+        _ = studio.process_editor_input(inp, Float32(1.0 / 60.0))
+        inp.set_key(TWEAK_KEY_TOGGLE, False)
+        assert_false(studio.pie_tweaks.visible)
+        assert_equal(studio.pie.mode, PIE_STOPPED)
+
+        # 2. pie_play() seeding & checkpoint hash parity
+        assert_true(studio.pie_play())
+        assert_equal(studio.pie_tweaks.path, tmp + "/tweaks.cfg")
+        assert_true(studio.pie_tweaks.find("time.scale") >= 0)
+        assert_true(studio.pie_tweaks.find("physics.gravity_y") >= 0)
+        assert_true(studio.pie_tweaks.find("camera.fov") >= 0)
+        assert_true(studio.pie_tweaks.find("lighting.exposure") >= 0)
+        assert_false(studio.pie_tweaks.visible)
+        assert_equal(studio.pie.pre_play_hash, studio.state_hash())
+
+        # 3. F6 vs Shift+F6 collision resolution
+        inp.begin_frame()
+        inp.set_key(TWEAK_KEY_TOGGLE, True)
+        _ = studio.process_editor_input(inp, Float32(1.0 / 60.0))
+        inp.set_key(TWEAK_KEY_TOGGLE, False)
+        assert_true(studio.pie_tweaks.visible)
+        assert_equal(studio.pie.mode, PIE_PLAYING)
+
+        # Shift+F6 pauses without hiding pie_tweaks
+        inp.begin_frame()
+        inp.set_key(340, True)
+        inp.set_key(TWEAK_KEY_TOGGLE, True)
+        _ = studio.process_editor_input(inp, Float32(1.0 / 60.0))
+        inp.set_key(TWEAK_KEY_TOGGLE, False)
+        inp.set_key(340, False)
+        assert_equal(studio.pie.mode, PIE_PAUSED)
+        assert_true(studio.pie_tweaks.visible)
+
+        # Release frame so InputMap clears prev_down before second Shift+F6 press
+        inp.begin_frame()
+        _ = studio.process_editor_input(inp, Float32(1.0 / 60.0))
+
+        # Shift+F6 resumes
+        inp.begin_frame()
+        inp.set_key(340, True)
+        inp.set_key(TWEAK_KEY_TOGGLE, True)
+        _ = studio.process_editor_input(inp, Float32(1.0 / 60.0))
+        inp.set_key(TWEAK_KEY_TOGGLE, False)
+        inp.set_key(340, False)
+        assert_equal(studio.pie.mode, PIE_PLAYING)
+        assert_true(studio.pie_tweaks.visible)
+
+        # Palette command toggles pie_tweaks cleanly
+        assert_true(studio.execute_palette_command(PAL_CMD_PIE_TWEAKS))
+        assert_false(studio.pie_tweaks.visible)
+        assert_true(studio.execute_palette_command(PAL_CMD_PIE_TWEAKS))
+        assert_true(studio.pie_tweaks.visible)
+
+        # 4. Viewport anchoring, HiDPI wants_mouse_at, pointer_blocked & slider drag
+        studio.set_ui_scale(Float32(1.5))
+        var inp_idle = InputState()
+        inp_idle.begin_frame()
+        studio.render_editor_frame(1280, 720, input=inp_idle, dt=Float32(1.0 / 60.0))
+        inp_idle.begin_frame()
+        studio.render_editor_frame(1280, 720, input=inp_idle, dt=Float32(1.0 / 60.0))
+
+        var vp = studio.dock.find_panel("SceneViewport")[3]
+        assert_true(studio.pie_tweaks.panel_x() >= Int(vp.x))
+        assert_true(studio.pie_tweaks.panel_y() >= Int(vp.y + studio.viewport_hud.reserved_top_px))
+        assert_true(studio.pie_tweaks.panel_x() + studio.pie_tweaks.panel_width() <= Int(vp.right()))
+        assert_true(studio.pie_tweaks.panel_y() + studio.pie_tweaks.panel_height() <= Int(vp.bottom()))
+
+        var sc = studio.effective_ui_scale()
+        var cx_phys = Float32(studio.pie_tweaks.panel_x() + studio.pie_tweaks.panel_width() // 2) * sc
+        var cy_phys = Float32(studio.pie_tweaks.panel_y() + studio.pie_tweaks.panel_height() // 2) * sc
+        assert_true(studio.wants_mouse_at(cx_phys, cy_phys))
+        assert_false(studio.wants_mouse_at((vp.x + Float32(20.0)) * sc, (vp.y + Float32(120.0)) * sc))
+
+        var inp_hover = InputState()
+        inp_hover.begin_frame()
+        inp_hover.move_mouse(cx_phys, cy_phys)
+        studio.render_editor_frame(1280, 720, input=inp_hover, dt=Float32(1.0 / 60.0))
+        assert_true(studio.ui_ctx.pointer_blocked)
+
+        # Slider drag on time.scale
+        var ts_idx = studio.pie_tweaks.find("time.scale")
+        var ts_row_y = -1
+        var rows = studio.pie_tweaks._rows_on_screen()
+        for r in range(len(rows)):
+            if rows[r].kind == 3 and rows[r].index == ts_idx:
+                ts_row_y = rows[r].y + studio.pie_tweaks.row_height() // 2
+                break
+        assert_true(ts_row_y > 0)
+        var track = studio.pie_tweaks._slider_track()
+        var drag_inp = InputState()
+        drag_inp.begin_frame()
+        drag_inp.move_mouse(Float32(track[0] + 2) * sc, Float32(ts_row_y) * sc)
+        drag_inp.set_mouse(0, True)
+        assert_true(studio.process_editor_input(drag_inp, Float32(1.0 / 60.0)))
+        assert_true(studio.pie_tweaks.get("time.scale") < Float32(0.5))
+        drag_inp.begin_frame()
+        drag_inp.set_mouse(0, False)
+        _ = studio.process_editor_input(drag_inp, Float32(1.0 / 60.0))
+
+        # Right-click in PIE_PAUSED resets row and does NOT start _rmb_fly_active
+        assert_true(studio.pie_pause())
+        var rmb_inp = InputState()
+        rmb_inp.begin_frame()
+        rmb_inp.move_mouse(Float32(track[0] + 2) * sc, Float32(ts_row_y) * sc)
+        rmb_inp.set_mouse(1, True)
+        assert_true(studio.process_editor_input(rmb_inp, Float32(1.0 / 60.0)))
+        assert_equal(studio.pie_tweaks.get("time.scale"), Float32(1.0))
+        assert_false(studio._rmb_fly_active)
+        rmb_inp.begin_frame()
+        rmb_inp.set_mouse(1, False)
+        _ = studio.process_editor_input(rmb_inp, Float32(1.0 / 60.0))
+
+        # 5. Functional simulation effects: time.scale, camera.fov, lighting.exposure, physics.gravity_y
+        assert_true(studio.pie_play())
+        assert_true(studio.pie_tweaks.set("time.scale", Float32(0.5)))
+        _ = studio.step_pie_frame(Float32(1.0 / 60.0))
+        var ft_opt = studio.app.resources.get_ptr[FrameTime]()
+        assert_true(Bool(ft_opt))
+        assert_true(abs(ft_opt.value()[unsafe_offset=0].delta_seconds - Float32(1.0 / 120.0)) < Float32(1.0e-4))
+
+        assert_true(studio.pie_tweaks.set("camera.fov", Float32(78.0)))
+        assert_true(studio.pie_tweaks.set("lighting.exposure", Float32(2.2)))
+        studio.render_editor_frame(1280, 720)
+        var rw_opt = studio.app.resources.get_ptr[RenderWorld]()
+        assert_true(Bool(rw_opt))
+        assert_equal(rw_opt.value()[unsafe_offset=0].camera.fov_y_deg, Float32(78.0))
+        assert_equal(rw_opt.value()[unsafe_offset=0].camera.exposure, Float32(2.2))
+
+        # Gravity comparison: -2.0 vs -9.81
+        assert_true(studio.pie_tweaks.set("time.scale", Float32(1.0)))
+        assert_true(studio.pie_tweaks.set("physics.gravity_y", Float32(-2.0)))
+        var y_start_low = studio.app.world.get_ptr[LocalTransform](dyn_e).value()[unsafe_offset=0].translation.y
+        for _ in range(10):
+            _ = studio.step_pie_frame(Float32(1.0 / 60.0))
+        var drop_low = y_start_low - studio.app.world.get_ptr[LocalTransform](dyn_e).value()[unsafe_offset=0].translation.y
+        assert_true(drop_low > Float32(0.0))
+
+        # 6. pie_stop() restores pre-PIE hash, gravity, and hides pie_tweaks
+        var pre_h = studio.pie.pre_play_hash
+        assert_true(pre_h != UInt64(0))
+        assert_true(studio.pie_stop())
+        assert_false(studio.pie_tweaks.visible)
+        assert_equal(studio.pie_tweaks.dragging, -1)
+        assert_true(studio.pie.last_restore_verified)
+        assert_equal(studio.state_hash(), pre_h)
+        assert_equal(studio.gravity.y, Float32(-9.81))
+        var phys_rst = studio.app.resources.get_ptr[PhysicsWorld]()
+        assert_true(Bool(phys_rst))
+        assert_equal(phys_rst.value()[unsafe_offset=0].gravity, Float32(9.81))
+
+        # Second Play run with default -9.81 gravity drops farther than -2.0
+        assert_true(studio.pie_play())
+        assert_true(studio.pie_tweaks.set("physics.gravity_y", Float32(-9.81)))
+        var dyn_e2 = studio.resolve_entity(dyn_eid)
+        var y_start_hi = studio.app.world.get_ptr[LocalTransform](dyn_e2).value()[unsafe_offset=0].translation.y
+        for _ in range(10):
+            _ = studio.step_pie_frame(Float32(1.0 / 60.0))
+        var drop_hi = y_start_hi - studio.app.world.get_ptr[LocalTransform](dyn_e2).value()[unsafe_offset=0].translation.y
+        assert_true(drop_hi > drop_low)
+
+        # Save tweaks.cfg into isolated tmp and verify fresh FlintStudioState loads it on pie_play()
+        assert_true(studio.pie_tweaks.set("time.scale", Float32(0.75)))
+        assert_true(studio.pie_tweaks.save())
+        assert_true(studio.pie_stop())
+        studio.shutdown()
+
+        var studio2 = FlintStudioState(
+            headless=True,
+            render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+            width=1280,
+            height=720,
+            worker_threads=0,
+            project_root=tmp,
+        )
+        assert_true(studio2.pie_play())
+        assert_equal(studio2.pie_tweaks.get("time.scale"), Float32(0.75))
+        studio2.pie_tweaks.visible = True
+        studio2.pie_tweaks.dragging = 0
+        studio2._abort_pie_session()
+        assert_false(studio2.pie_tweaks.visible)
+        assert_equal(studio2.pie_tweaks.dragging, -1)
+
+        # 7. 2x HiDPI (1280x720, ui_scale=2.0): pie_tweaks overlaps ViewportHud.giz_box and must win input
+        studio2.set_ui_scale(Float32(2.0))
+        assert_true(studio2.pie_play())
+        _ = studio2.pie_tweaks.set("time.scale", Float32(1.0))
+        studio2.pie_tweaks.visible = True
+        var hidpi_idle = InputState()
+        hidpi_idle.begin_frame()
+        # Hover left dock panel on frame 1 so ui_ctx.hovered_id != 0 (tests wants_mouse_at)
+        hidpi_idle.move_mouse(Float32(40.0), Float32(200.0))
+        studio2.render_editor_frame(1280, 720, input=hidpi_idle, dt=Float32(1.0 / 60.0))
+        hidpi_idle.begin_frame()
+        hidpi_idle.move_mouse(Float32(40.0), Float32(200.0))
+        studio2.render_editor_frame(1280, 720, input=hidpi_idle, dt=Float32(1.0 / 60.0))
+
+        var ts_idx2 = studio2.pie_tweaks.find("time.scale")
+        var ts_row_y2 = -1
+        var rows2 = studio2.pie_tweaks._rows_on_screen()
+        for r in range(len(rows2)):
+            if rows2[r].kind == 3 and rows2[r].index == ts_idx2:
+                ts_row_y2 = rows2[r].y + studio2.pie_tweaks.row_height() // 2
+                break
+        assert_true(ts_row_y2 > 0)
+        var track2 = studio2.pie_tweaks._slider_track()
+        var ov_lx = Float32(track2[0] + track2[1] - 10)
+        var ov_ly = Float32(ts_row_y2)
+        assert_true(studio2.pie_tweaks.contains(Int(ov_lx), Int(ov_ly)))
+        assert_true(studio2.viewport_hud.contains_point(ov_lx, ov_ly))
+
+        var ortho_before = studio2.cam_ortho
+        var fwd_before = studio2.cam_fwd
+        var perf_before = studio2.viewport_hud.perf_expanded
+        var ov_inp = InputState()
+        ov_inp.begin_frame()
+        ov_inp.move_mouse(ov_lx * Float32(2.0), ov_ly * Float32(2.0))
+        ov_inp.set_mouse(0, True)
+        assert_true(studio2.process_editor_input(ov_inp, Float32(1.0 / 60.0)))
+        assert_equal(studio2.pie_tweaks.dragging, ts_idx2)
+        assert_true(studio2.pie_tweaks.get("time.scale") > Float32(1.5))
+        studio2.render_editor_frame(1280, 720, input=ov_inp, dt=Float32(1.0 / 60.0))
+        assert_true(studio2.ui_ctx.pointer_blocked)
+        assert_equal(studio2.cam_ortho, ortho_before)
+        assert_equal(studio2.cam_fwd.x, fwd_before.x)
+        assert_equal(studio2.cam_fwd.y, fwd_before.y)
+        assert_equal(studio2.cam_fwd.z, fwd_before.z)
+        assert_equal(studio2.viewport_hud.perf_expanded, perf_before)
+
+        ov_inp.begin_frame()
+        ov_inp.set_mouse(0, False)
+        _ = studio2.process_editor_input(ov_inp, Float32(1.0 / 60.0))
+        assert_equal(studio2.pie_tweaks.dragging, -1)
+
+        # 8. Modal / command palette / menu interrupts active pie_tweaks drag cleanly
+        var drag_start = InputState()
+        drag_start.begin_frame()
+        drag_start.move_mouse(ov_lx * Float32(2.0), ov_ly * Float32(2.0))
+        drag_start.set_mouse(0, True)
+        assert_true(studio2.process_editor_input(drag_start, Float32(1.0 / 60.0)))
+        assert_equal(studio2.pie_tweaks.dragging, ts_idx2)
+        studio2.confirm_modal_open = True
+        drag_start.begin_frame()
+        _ = studio2.process_editor_input(drag_start, Float32(1.0 / 60.0))
+        assert_equal(studio2.pie_tweaks.dragging, -1)
+        studio2.confirm_modal_open = False
+
+        studio2.pie_tweaks.dragging = ts_idx2
+        studio2.menu.bar.open(0)
+        drag_start.begin_frame()
+        _ = studio2.process_editor_input(drag_start, Float32(1.0 / 60.0))
+        assert_equal(studio2.pie_tweaks.dragging, -1)
+        studio2.menu.bar.group = -1
+
+        studio2.pie_tweaks.dragging = ts_idx2
+        var pal_inp = InputState()
+        pal_inp.begin_frame()
+        pal_inp.set_key(341, True)
+        pal_inp.set_key(75, True)
+        assert_true(studio2.process_editor_input(pal_inp, Float32(1.0 / 60.0)))
+        assert_true(studio2.command_palette.is_open)
+        assert_equal(studio2.pie_tweaks.dragging, -1)
+        studio2.command_palette.close()
+
+        # Hover hot_row/hot_button cleared on modal/palette even when dragging == -1
+        var h_inp = InputState()
+        h_inp.begin_frame()
+        h_inp.move_mouse(ov_lx * Float32(2.0), ov_ly * Float32(2.0))
+        _ = studio2.process_editor_input(h_inp, Float32(1.0 / 60.0))
+        assert_equal(studio2.pie_tweaks.dragging, -1)
+        assert_true(studio2.pie_tweaks.hot_row >= 0)
+        studio2.confirm_modal_open = True
+        h_inp.begin_frame()
+        _ = studio2.process_editor_input(h_inp, Float32(1.0 / 60.0))
+        assert_equal(studio2.pie_tweaks.hot_row, -1)
+        assert_equal(studio2.pie_tweaks.hot_button, -1)
+        studio2.confirm_modal_open = False
+
+        h_inp.begin_frame()
+        h_inp.move_mouse(ov_lx * Float32(2.0), ov_ly * Float32(2.0))
+        _ = studio2.process_editor_input(h_inp, Float32(1.0 / 60.0))
+        assert_true(studio2.pie_tweaks.hot_row >= 0)
+        studio2.open_command_palette()
+        assert_equal(studio2.pie_tweaks.hot_row, -1)
+        assert_equal(studio2.pie_tweaks.hot_button, -1)
+        studio2.command_palette.close()
+
+        # 9. Fractional vp.x + narrow SceneViewport pixel clipping (1.0x and 1.5x HiDPI)
+        _verify_pie_tweaks_fractional_vp_clip(studio2, Float32(1.0), Float32(0.22), Float32(0.22))
+        _verify_pie_tweaks_fractional_vp_clip(studio2, Float32(1.5), Float32(0.23), Float32(0.25))
+        _verify_pie_tweaks_fractional_vp_clip(studio2, Float32(1.0), Float32(0.48), Float32(0.06))
+
+        assert_true(studio2.pie_stop())
+
+        # 10. pie_step() applies pie_tweaks; new_scene() resets _pie_tweaks_seeded for new scene defaults.
+        assert_true(studio2.pie_play())
+        assert_true(studio2.pie_pause())
+        assert_true(studio2.pie_tweaks.set("physics.gravity_y", Float32(-2.0)))
+        assert_true(studio2.pie_tweaks.set("time.scale", Float32(0.5)))
+        _ = studio2.pie_step(1, Float32(1.0 / 60.0))
+        assert_equal(studio2.gravity.y, Float32(-2.0))
+        assert_equal(studio2.app.resources.get_ptr[PhysicsWorld]().value()[unsafe_offset=0].gravity, Float32(2.0))
+
+        assert_true(studio2.pie_tweaks.set("camera.fov", Float32(85.0)))
+        assert_true(studio2.pie_stop())
+        _ = remove_file(tmp + "/tweaks.cfg")
+        assert_true(studio2.new_scene(force=True))
+        assert_false(studio2._pie_tweaks_seeded)
+        var nc_eid = studio2.spawn_entity("NewCam", record_undo=False)
+        var nc_e = studio2.resolve_entity(nc_eid)
+        _ = studio2.app.world.insert[CameraComponent](
+            nc_e, CameraComponent(fov_y_deg=Float32(45.0), near_z=Float32(0.1), far_z=Float32(500.0), active=True)
+        )
+        assert_true(studio2.pie_play())
+        assert_equal(studio2.pie_tweaks.tweaks[studio2.pie_tweaks.find("camera.fov")].default, Float32(45.0))
+        _ = studio2.step_pie_frame(Float32(1.0 / 60.0))
+        assert_equal(
+            studio2.app.world.get_ptr[CameraComponent](studio2.resolve_entity(nc_eid)).value()[unsafe_offset=0].fov_y_deg,
+            Float32(45.0),
+        )
+        assert_true(studio2.pie_stop())
+
+        # 11. Gap R2-1: Edit-mode FOV/exposure/gravity edits between two PIE runs in same scene
+        #     refresh untouched pie_tweaks defaults, while explicit overrides still apply.
+        var env2_eid = studio2.spawn_entity("NewEnv", record_undo=False)
+        var env2_e = studio2.resolve_entity(env2_eid)
+        _ = studio2.app.world.insert[EnvironmentComponent](
+            env2_e, EnvironmentComponent(exposure=Float32(1.25), enabled=True)
+        )
+        assert_true(studio2.pie_play())
+        _ = studio2.step_pie_frame(Float32(1.0 / 60.0))
+        assert_true(studio2.pie_stop())
+
+        studio2.app.world.get_ptr_mut[CameraComponent](studio2.resolve_entity(nc_eid)).value()[
+            unsafe_offset=0
+        ].fov_y_deg = Float32(77.0)
+        studio2.app.world.get_ptr_mut[EnvironmentComponent](studio2.resolve_entity(env2_eid)).value()[
+            unsafe_offset=0
+        ].exposure = Float32(2.35)
+        studio2.gravity.y = Float32(-4.5)
+
+        assert_true(studio2.pie_play())
+        assert_equal(studio2.pie_tweaks.get("camera.fov"), Float32(77.0))
+        assert_equal(studio2.pie_tweaks.tweaks[studio2.pie_tweaks.find("camera.fov")].default, Float32(77.0))
+        assert_equal(studio2.pie_tweaks.get("lighting.exposure"), Float32(2.35))
+        assert_equal(studio2.pie_tweaks.tweaks[studio2.pie_tweaks.find("lighting.exposure")].default, Float32(2.35))
+        assert_equal(studio2.pie_tweaks.get("physics.gravity_y"), Float32(-4.5))
+        assert_equal(studio2.pie_tweaks.tweaks[studio2.pie_tweaks.find("physics.gravity_y")].default, Float32(-4.5))
+        _ = studio2.step_pie_frame(Float32(1.0 / 60.0))
+        assert_equal(
+            studio2.app.world.get_ptr[CameraComponent](studio2.resolve_entity(nc_eid)).value()[unsafe_offset=0].fov_y_deg,
+            Float32(77.0),
+        )
+        assert_equal(
+            studio2.app.world.get_ptr[EnvironmentComponent](studio2.resolve_entity(env2_eid))
+            .value()[unsafe_offset=0]
+            .exposure,
+            Float32(2.35),
+        )
+        assert_equal(studio2.gravity.y, Float32(-4.5))
+        assert_equal(studio2.app.resources.get_ptr[PhysicsWorld]().value()[unsafe_offset=0].gravity, Float32(4.5))
+
+        # Explicit pie_tweaks override (camera.fov=92.0) persists while untouched lighting.exposure refreshes (1.6).
+        assert_true(studio2.pie_tweaks.set("camera.fov", Float32(92.0)))
+        assert_true(studio2.pie_stop())
+        studio2.app.world.get_ptr_mut[CameraComponent](studio2.resolve_entity(nc_eid)).value()[
+            unsafe_offset=0
+        ].fov_y_deg = Float32(63.0)
+        studio2.app.world.get_ptr_mut[EnvironmentComponent](studio2.resolve_entity(env2_eid)).value()[
+            unsafe_offset=0
+        ].exposure = Float32(1.6)
+        assert_true(studio2.pie_play())
+        _ = studio2.step_pie_frame(Float32(1.0 / 60.0))
+        assert_equal(
+            studio2.app.world.get_ptr[CameraComponent](studio2.resolve_entity(nc_eid)).value()[unsafe_offset=0].fov_y_deg,
+            Float32(92.0),
+        )
+        assert_equal(
+            studio2.app.world.get_ptr[EnvironmentComponent](studio2.resolve_entity(env2_eid))
+            .value()[unsafe_offset=0]
+            .exposure,
+            Float32(1.6),
+        )
+        # Gap R3-2: reset_all() after explicit override + Edit-mode change resets to current scene (63.0), not stale 45.0/77.0.
+        studio2.pie_tweaks.reset_all()
+        assert_equal(studio2.pie_tweaks.get("camera.fov"), Float32(63.0))
+        assert_equal(studio2.pie_tweaks.tweaks[studio2.pie_tweaks.find("camera.fov")].default, Float32(63.0))
+        assert_equal(studio2.pie_tweaks.changed_count(), 0)
+        _ = studio2.step_pie_frame(Float32(1.0 / 60.0))
+        assert_equal(
+            studio2.app.world.get_ptr[CameraComponent](studio2.resolve_entity(nc_eid)).value()[unsafe_offset=0].fov_y_deg,
+            Float32(63.0),
+        )
+        assert_true(studio2.pie_stop())
+
+        # Gap R3-1: pie_tweaks.reset_all() on unaligned physics.gravity_y = -9.81 keeps changed_count() == 0
+        # so subsequent Edit-mode gravity.y = -4.5 refreshes physics.gravity_y on next pie_play().
+        studio2.gravity.y = Float32(-9.81)
+        assert_true(studio2.new_scene(force=True))
+        assert_true(studio2.pie_play())
+        assert_equal(studio2.pie_tweaks.get("physics.gravity_y"), Float32(-9.81))
+        assert_true(studio2.pie_tweaks.set("physics.gravity_y", Float32(-5.0)))
+        assert_equal(studio2.pie_tweaks.changed_count(), 1)
+        studio2.pie_tweaks.reset_all()
+        assert_equal(studio2.pie_tweaks.get("physics.gravity_y"), Float32(-9.81))
+        assert_equal(studio2.pie_tweaks.changed_count(), 0)
+        assert_true(studio2.pie_stop())
+        studio2.gravity.y = Float32(-4.5)
+        assert_true(studio2.pie_play())
+        assert_equal(studio2.pie_tweaks.get("physics.gravity_y"), Float32(-4.5))
+        assert_equal(studio2.pie_tweaks.tweaks[studio2.pie_tweaks.find("physics.gravity_y")].default, Float32(-4.5))
+        assert_true(studio2.pie_stop())
+
+        # 12. Gap R2-2: undo()/redo() of scene-switching transactions resets _pie_tweaks_seeded.
+        studio2.gravity.y = Float32(-9.81)
+        assert_true(studio2.new_scene(force=True))
+        var s2_cam_eid = studio2.spawn_entity("Scene2Cam", record_undo=False)
+        _ = studio2.app.world.insert[CameraComponent](
+            studio2.resolve_entity(s2_cam_eid),
+            CameraComponent(fov_y_deg=Float32(42.0), near_z=Float32(0.1), far_z=Float32(500.0), active=True),
+        )
+        assert_true(studio2.save_scene_file(tmp + "/r2_scene2.flscn"))
+
+        assert_true(studio2.new_scene(force=True))
+        var s1_cam_eid = studio2.spawn_entity("Scene1Cam", record_undo=False)
+        _ = studio2.app.world.insert[CameraComponent](
+            studio2.resolve_entity(s1_cam_eid),
+            CameraComponent(fov_y_deg=Float32(60.0), near_z=Float32(0.1), far_z=Float32(500.0), active=True),
+        )
+        assert_true(studio2.load_scene_file(tmp + "/r2_scene2.flscn"))
+        assert_true(studio2.pie_play())
+        assert_equal(studio2.pie_tweaks.get("camera.fov"), Float32(42.0))
+        assert_true(studio2.pie_tweaks.set("camera.fov", Float32(48.0)))
+        _ = studio2.step_pie_frame(Float32(1.0 / 60.0))
+        assert_true(studio2.pie_stop())
+
+        assert_true(studio2.undo())
+        assert_false(studio2._pie_tweaks_seeded)
+        assert_true(studio2.pie_play())
+        assert_equal(studio2.pie_tweaks.get("camera.fov"), Float32(60.0))
+        _ = studio2.step_pie_frame(Float32(1.0 / 60.0))
+        var undo_cam_mask = studio2.app.world.bit_for[CameraComponent]()
+        var undo_cams = studio2.app.world.query_entities(undo_cam_mask)
+        assert_equal(len(undo_cams), 1)
+        assert_equal(
+            studio2.app.world.get_ptr[CameraComponent](undo_cams[0]).value()[unsafe_offset=0].fov_y_deg,
+            Float32(60.0),
+        )
+        assert_true(studio2.pie_stop())
+
+        assert_true(studio2.redo())
+        assert_false(studio2._pie_tweaks_seeded)
+        assert_true(studio2.pie_play())
+        assert_equal(studio2.pie_tweaks.get("camera.fov"), Float32(42.0))
+        _ = studio2.step_pie_frame(Float32(1.0 / 60.0))
+        var redo_cam_mask = studio2.app.world.bit_for[CameraComponent]()
+        var redo_cams = studio2.app.world.query_entities(redo_cam_mask)
+        assert_equal(len(redo_cams), 1)
+        assert_equal(
+            studio2.app.world.get_ptr[CameraComponent](redo_cams[0]).value()[unsafe_offset=0].fov_y_deg,
+            Float32(42.0),
+        )
+        assert_true(studio2.pie_stop())
+
+        studio2.shutdown()
+        _ = VHUD_ACT_PIE_TWEAKS
+    finally:
+        if prev_state_dir.byte_length() > 0:
+            _ = external_call["setenv", Int32](env_k.as_c_string_span(), prev_state_dir.as_c_string_span(), Int32(1))
+        else:
+            _ = external_call["unsetenv", Int32](env_k.as_c_string_span())
+        _m3b_rm_rf(tmp)
+
+
+def test_wave3_pie_cloned_world_and_physics_isolation() raises:
+    """Cloned-World + Cloned-PhysicsWorld PIE isolation: dynamic rigid bodies fall and mutate
+    runtime World + PhysicsWorld while parked authoring World + PhysicsWorld stay bit-identical,
+    and `pie_stop()` swaps the untouched authoring instances back cleanly."""
+    var studio = FlintStudioState(headless=True, width=160, height=120, worker_threads=0)
+    var eid = studio.spawn_entity("FallingBox", Vec3(0.0, 8.0, 0.0))
+    var e = studio.resolve_entity(eid)
+    assert_true(e.valid())
+    var rb = RigidBodyComponent()
+    rb.mass = Float32(2.0)
+    _ = studio.app.world.insert[RigidBodyComponent](e, rb^)
+    _ = studio.app.world.insert[ColliderComponent](e, ColliderComponent.box(Vec3(0.5, 0.5, 0.5)))
+    studio._sync_ecs_and_physics()
+
+    var pre_hash = studio.state_hash()
+    var pre_phys_tick = studio.app.resources.get_ptr[PhysicsWorld]().value()[unsafe_offset=0].tick
+    assert_false(studio.has_isolated_pie_world())
+    assert_equal(studio.authoring_world_hash(), pre_hash)
+
+    # Enter PIE -> isolated runtime World + isolated PhysicsWorld
+    assert_true(studio.pie_play())
+    assert_true(studio.has_isolated_pie_world())
+    assert_true(Bool(studio.pie_authoring_physics))
+    assert_equal(studio.authoring_world_hash(), pre_hash)
+
+    # Step 20 ticks: box falls under gravity in runtime World + PhysicsWorld
+    assert_equal(studio.pie_step(20), 20)
+    assert_true(studio.pie_pause())
+    assert_true(studio.has_isolated_pie_world())
+    assert_true(studio.pie_play())  # resume from pause preserves isolated authoring world
+    assert_true(studio.has_isolated_pie_world())
+    assert_equal(studio.pie_step(10), 10)
+
+    var rt_y = studio.app.world.get_ptr[LocalTransform](e).value()[unsafe_offset=0].translation.y
+    var auth_y = studio.pie_authoring_world.value().get_ptr[LocalTransform](e).value()[unsafe_offset=0].translation.y
+    assert_true(rt_y < Float32(7.5), "dynamic rigid body must fall in runtime PIE world")
+    assert_true(abs(auth_y - Float32(8.0)) < Float32(1.0e-4), "authoring World transform must remain untouched")
+    assert_true(studio.state_hash() != pre_hash)
+    assert_equal(studio.authoring_world_hash(), pre_hash)
+
+    var rt_phys_tick = studio.app.resources.get_ptr[PhysicsWorld]().value()[unsafe_offset=0].tick
+    var auth_phys_tick = studio.pie_authoring_physics.value().tick
+    assert_true(rt_phys_tick > pre_phys_tick, "runtime PhysicsWorld tick must advance")
+    assert_equal(auth_phys_tick, pre_phys_tick, "parked authoring PhysicsWorld tick must remain untouched")
+
+    # Stop PIE -> untouched authoring World + PhysicsWorld swapped back cleanly
+    assert_true(studio.pie_stop())
+    assert_false(studio.has_isolated_pie_world())
+    assert_false(Bool(studio.pie_authoring_physics))
+    assert_true(studio.pie.last_restore_verified)
+    assert_equal(studio.state_hash(), pre_hash)
+    assert_equal(studio.authoring_world_hash(), pre_hash)
+    var restored_y = studio.app.world.get_ptr[LocalTransform](e).value()[unsafe_offset=0].translation.y
+    assert_true(abs(restored_y - Float32(8.0)) < Float32(1.0e-4))
+    assert_equal(
+        studio.app.resources.get_ptr[PhysicsWorld]().value()[unsafe_offset=0].tick,
+        pre_phys_tick,
+    )
+    studio.shutdown()
+
+
 def main() raises:
     test_bug1_edit_vs_pie_scheduling()
     print("[PASS] test_bug1_edit_vs_pie_scheduling")
@@ -5423,4 +6121,10 @@ def main() raises:
     print("[PASS] test_m5b_iter2_pie_step_so_coalesce_and_pod_int_keyboard")
     test_t5_inspector_drag_coalesce_skinned_preview_off_and_text_focus()
     print("[PASS] test_t5_inspector_drag_coalesce_skinned_preview_off_and_text_focus")
-    print("[ALL PASS] M2+M3a+M3b+M4a+M4b+M5b+Tier5 Studio Core Bugs Regression Suite (33/33)")
+    test_menu_rows_hit_where_drawn()
+    print("[PASS] test_menu_rows_hit_where_drawn")
+    test_f3_pie_tweak_panel_and_f6_resolution()
+    print("[PASS] test_f3_pie_tweak_panel_and_f6_resolution")
+    test_wave3_pie_cloned_world_and_physics_isolation()
+    print("[PASS] test_wave3_pie_cloned_world_and_physics_isolation")
+    print("[ALL PASS] M2+M3a+M3b+M4a+M4b+M5b+Tier5 Studio Core Bugs Regression Suite (36/36)")

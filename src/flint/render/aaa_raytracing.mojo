@@ -39,14 +39,21 @@ from flint.platform.vulkan import (
 )
 from flint.render.spirv import AaaSpirvModule
 from flint.render.aaa_visbuffer import (
-    emit_alpha_cutoff,
     AAA_INSTANCE_WORDS,
+    AAA_MAX_BINDLESS,
+    emit_alpha_cutoff,
     emit_mat4_mul_dir,
     emit_mat4_mul_point,
+    emit_vec3_cross,
     emit_vec3_dot,
     emit_vec3_normalize,
 )
-from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS, AAA_MAT_DET_NONE, AAA_MAT_INTERIOR_PARALLAX
+from flint.render.aaa_bsdf import (
+    AAA_MATERIAL_WORDS,
+    AAA_MAT_DET_NONE,
+    AAA_MAT_INTERIOR_PARALLAX,
+    emit_decode_material_tex_ids,
+)
 from flint.render.aaa_vsm import emit_sample_vsm_depth
 from flint.render.aaa_ibl import emit_eval_sh9_irradiance
 
@@ -101,7 +108,7 @@ def write_vk_as_instance_64b(
     put_float(dst_addr + 44, world_mat.values[14])
 
     var custom24 = UInt32(surfcache_base_tri & 0xFFFFFF)
-    var mask8 = (UInt32(AAA_RT_MASK_GLASS) if glass else UInt32(0xFF)) << 24
+    var mask8 = (AAA_RT_MASK_GLASS if glass else AAA_RT_MASK_OPAQUE) << 24
     put32(dst_addr + 48, custom24 | mask8)
 
     var cull_bit = UInt32(1) if (cull_disable or alpha_masked) else UInt32(0)
@@ -445,7 +452,7 @@ def emit_window_suite_prng_spv(
     return (suite_occ, suite_kelvin, pane_h0, pane_h1, sh0)
 
 
-def _emit_rt_candidate_alpha_loop(
+def emit_rt_candidate_alpha_loop(
     mut s: AaaSpirvModule,
     rq: UInt32,
     b_verts: UInt32 = 0,
@@ -476,13 +483,13 @@ def _emit_rt_candidate_alpha_loop(
         var c_mat = s.bit_and(c_w39, s.uint(0xFFFF))
         var c_mbase = s.imul(c_mat, s.uint(UInt32(AAA_MATERIAL_WORDS)))
         var c_raw_sf = s.load_float(b_materials, s.iadd(c_mbase, s.uint(3)))
-        var c_tex_pk = s.load_word(b_materials, s.iadd(c_mbase, s.uint(23)))
-        var c_talb = s.bit_and(c_tex_pk, s.uint(0xFF))
+        var c_tex_ids = emit_decode_material_tex_ids(s, b_materials, c_mbase)
+        var c_talb = c_tex_ids[0]
 
         var threshold = emit_alpha_cutoff(s, c_w39)
         var fully_cut = s.logical_and(s.flt(c_raw_sf, s.float(0.0)), s.fgt(threshold, s.float(1.0)))
         var pass_alpha = s.uvar(s.select_u(fully_cut, s.uint(0), s.uint(1)))
-        s.begin_if(s.logical_and(s.flt(c_raw_sf, s.float(0.0)), s.ult(c_talb, s.uint(0xFF))))
+        s.begin_if(s.logical_and(s.flt(c_raw_sf, s.float(0.0)), s.ult(c_talb, s.uint(UInt32(AAA_MAX_BINDLESS)))))
         var c_ioff = s.iadd(c_fidx, s.imul(c_prim, s.uint(3)))
         var c_v0 = s.imul(s.load_word(b_indices, c_ioff), s.uint(12))
         var c_v1 = s.imul(s.load_word(b_indices, s.iadd(c_ioff, s.uint(1))), s.uint(12))
@@ -507,6 +514,18 @@ def _emit_rt_candidate_alpha_loop(
     else:
         s.ray_query_confirm_intersection(rq)
     s.end_loop()
+
+
+def _emit_rt_candidate_alpha_loop(
+    mut s: AaaSpirvModule,
+    rq: UInt32,
+    b_verts: UInt32 = 0,
+    b_indices: UInt32 = 0,
+    b_instances: UInt32 = 0,
+    b_materials: UInt32 = 0,
+    bindless_arr: Tuple[UInt32, UInt32] = (0, 0),
+):
+    emit_rt_candidate_alpha_loop(s, rq, b_verts, b_indices, b_instances, b_materials, bindless_arr)
 
 
 def emit_rt_shadow_query(
@@ -1039,9 +1058,10 @@ def emit_rt_textured_hit_shade(
     var hit_ao_v = s.fvar(s.float(1.0))
 
     var tex_pk = s.load_word(b_materials, s.iadd(m_base, s.uint(23)))
-    var t_alb = s.bit_and(tex_pk, s.uint(0xFF))
-    var t_orm = s.bit_and(s.shr(tex_pk, s.uint(16)), s.uint(0xFF))
-    var t_det = s.bit_and(s.shr(tex_pk, s.uint(24)), s.uint(AAA_MAT_DET_NONE))
+    var tex_ids = emit_decode_material_tex_ids(s, b_materials, m_base)
+    var t_alb = tex_ids[0]
+    var t_orm = tex_ids[2]
+    var t_det = tex_ids[3]
     var has_int_para = s.ine(s.bit_and(tex_pk, s.uint(AAA_MAT_INTERIOR_PARALLAX)), s.uint(0))
     var hit_uv_v2 = s.vec2(hit_u, hit_v)
 
@@ -1053,7 +1073,7 @@ def emit_rt_textured_hit_shade(
     var meta2 = s.load_word(b_verts, s.iadd(v2_off, s.uint(11)))
     var is_splat = s.ine(s.bit_and(meta0, s.uint(2)), s.uint(0))
 
-    s.begin_if(s.logical_and(is_splat, s.ult(t_alb, s.uint(250))))
+    s.begin_if(s.logical_and(is_splat, s.ult(t_alb, s.uint(UInt32(AAA_MAX_BINDLESS - 6)))))
     var inv255 = s.float(1.0 / 255.0)
     var ws = s.fmul(s.fma(s.float_from_uint(s.bit_and(s.shr(meta0, s.uint(8)), s.uint(0xFF))), b0, s.fma(s.float_from_uint(s.bit_and(s.shr(meta1, s.uint(8)), s.uint(0xFF))), b1, s.fmul(s.float_from_uint(s.bit_and(s.shr(meta2, s.uint(8)), s.uint(0xFF))), b2))), inv255)
     var wr = s.fmul(s.fma(s.float_from_uint(s.bit_and(s.shr(meta0, s.uint(16)), s.uint(0xFF))), b0, s.fma(s.float_from_uint(s.bit_and(s.shr(meta1, s.uint(16)), s.uint(0xFF))), b1, s.fmul(s.float_from_uint(s.bit_and(s.shr(meta2, s.uint(16)), s.uint(0xFF))), b2))), inv255)
@@ -1086,7 +1106,7 @@ def emit_rt_textured_hit_shade(
     s.store(em_g_v, s.fmul(s.load_f(em_g_v), vc_g))
     s.store(em_b_v, s.fmul(s.load_f(em_b_v), vc_b))
 
-    s.begin_if(s.ult(t_alb, s.uint(0xFF)))
+    s.begin_if(s.ult(t_alb, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var s_alb = s.sample_bindless_lod(bindless_arr, t_alb, hit_uv_v2, hit_lod)
     var tx_r = s.extract_f(s_alb, 0)
     var tx_g = s.extract_f(s_alb, 1)
@@ -1100,7 +1120,7 @@ def emit_rt_textured_hit_shade(
     s.end_if()
     s.end_if()
 
-    s.begin_if(s.ult(t_orm, s.uint(0xFF)))
+    s.begin_if(s.ult(t_orm, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var s_orm = s.sample_bindless_lod(bindless_arr, t_orm, hit_uv_v2, hit_lod)
     s.store(hit_ao_v, s.extract_f(s_orm, 0))
     s.store(hit_rough_v, s.nclamp(s.fmul(s.load_f(hit_rough_v), s.extract_f(s_orm, 1)), s.float(0.04), s.float(1.0)))
@@ -1117,7 +1137,7 @@ def emit_rt_textured_hit_shade(
     var kb = s.fma(s.float(0.52), warm_t, s.float(0.48))
     var room_int_r = s.fma(wsuite[3], s.float(1.4), s.float(1.1))
     var room_str = s.fvar(room_int_r)
-    s.begin_if(s.ult(t_det, s.uint(AAA_MAT_DET_NONE)))
+    s.begin_if(s.ult(t_det, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var acol = s.float_from_uint(s.bit_and(wsuite[4], s.uint(3)))
     var arow = s.float_from_uint(s.bit_and(s.shr(wsuite[4], s.uint(2)), s.uint(3)))
     var au = s.fmul(s.fadd(acol, s.nclamp(s.fract(hit_u), s.float(0.05), s.float(0.95))), s.float(0.25))
@@ -1246,7 +1266,7 @@ def emit_rt_textured_hit_shade(
     var scg = s.load_float(b_surfcache, s.iadd(sc_w, s.uint(1)))
     var scb = s.load_float(b_surfcache, s.iadd(sc_w, s.uint(2)))
     # Preserve multi-bounce indirect bleeding while keeping crisp per-pixel BC7 textures on mirrors
-    var b_weight = s.select_f(s.ult(t_alb, s.uint(0xFF)), s.float(0.25), s.float(1.0))
+    var b_weight = s.select_f(s.ult(t_alb, s.uint(UInt32(AAA_MAX_BINDLESS))), s.float(0.25), s.float(1.0))
     var exc_r = s.nmax(s.float(0.0), s.fsub(s.fsub(scr, em_r), s.load_f(tot_diff_r)))
     var exc_g = s.nmax(s.float(0.0), s.fsub(s.fsub(scg, em_g), s.load_f(tot_diff_g)))
     var exc_b = s.nmax(s.float(0.0), s.fsub(s.fsub(scb, em_b), s.load_f(tot_diff_b)))
@@ -1281,4 +1301,347 @@ def emit_rt_textured_hit_shade(
         s.load_f(out_b),
         s.load_u(out_hit),
         s.load_f(out_t),
+    )
+
+
+@fieldwise_init
+struct RtGbufferHit(Copyable, Movable):
+    """Unpacked SPIR-V SSA handles returned by `emit_rt_trace_and_unpack_gbuffer_hit`."""
+    var hit: UInt32
+    var t_hit: UInt32
+    var px: UInt32
+    var py: UInt32
+    var pz: UInt32
+    var nx: UInt32
+    var ny: UInt32
+    var nz: UInt32
+    var gnx: UInt32
+    var gny: UInt32
+    var gnz: UInt32
+    var front_face: UInt32
+    var inst_id: UInt32
+    var inst_w39: UInt32
+    var mat_id: UInt32
+    var alb_r: UInt32
+    var alb_g: UInt32
+    var alb_b: UInt32
+    var rough: UInt32
+    var metal: UInt32
+    var em_r: UInt32
+    var em_g: UInt32
+    var em_b: UInt32
+    var clearcoat: UInt32
+    var clearcoat_rough: UInt32
+    var sheen_r: UInt32
+    var sheen_g: UInt32
+    var sheen_b: UInt32
+    var sheen_rough: UInt32
+    var sss_r: UInt32
+    var sss_g: UInt32
+    var sss_b: UInt32
+    var is_unlit: UInt32
+    var is_two_sided: UInt32
+    var ao: UInt32
+
+
+def emit_rt_trace_and_unpack_gbuffer_hit(
+    mut s: AaaSpirvModule,
+    tlas_var: UInt32,
+    b_verts: UInt32,
+    b_indices: UInt32,
+    b_instances: UInt32,
+    b_materials: UInt32,
+    b_globals: UInt32,
+    bindless_arr: Tuple[UInt32, UInt32],
+    ox: UInt32,
+    oy: UInt32,
+    oz: UInt32,
+    dx: UInt32,
+    dy: UInt32,
+    dz: UInt32,
+    t_min: UInt32,
+    t_max: UInt32,
+    d_cam: UInt32,
+    ray_rough_alpha: UInt32,
+    cull_mask: UInt32 = 0xFF,
+) -> RtGbufferHit:
+    """Traces a closest-hit hardware `SPV_KHR_ray_query` ray (including alpha-masked candidate loop)
+    and unpacks world position, shading & geometric normals, instance/material IDs, bindless textures,
+    vertex colors, PBR roughness/metallic/clearcoat/sheen/SSS, emissive, and unlit/two-sided flags."""
+    var rq = s.ray_query_var()
+    s.ray_query_init(
+        rq,
+        tlas_var,
+        s.uint(RAY_FLAG_NONE_KHR),
+        s.uint(cull_mask),
+        s.vec3(ox, oy, oz),
+        t_min,
+        s.vec3(dx, dy, dz),
+        t_max,
+    )
+    emit_rt_candidate_alpha_loop(s, rq, b_verts, b_indices, b_instances, b_materials, bindless_arr)
+
+    var out_hit = s.uvar(s.uint(0))
+    var out_t = s.fvar(t_max)
+    var out_px = s.fvar(s.float(0.0)); var out_py = s.fvar(s.float(0.0)); var out_pz = s.fvar(s.float(0.0))
+    var out_nx = s.fvar(s.float(0.0)); var out_ny = s.fvar(s.float(1.0)); var out_nz = s.fvar(s.float(0.0))
+    var out_gnx = s.fvar(s.float(0.0)); var out_gny = s.fvar(s.float(1.0)); var out_gnz = s.fvar(s.float(0.0))
+    var out_ff = s.uvar(s.uint(1))
+    var out_inst = s.uvar(s.uint(0))
+    var out_w39 = s.uvar(s.uint(0))
+    var out_mat = s.uvar(s.uint(0))
+    var out_alb_r = s.fvar(s.float(0.0)); var out_alb_g = s.fvar(s.float(0.0)); var out_alb_b = s.fvar(s.float(0.0))
+    var out_rough = s.fvar(s.float(0.5))
+    var out_metal = s.fvar(s.float(0.0))
+    var out_em_r = s.fvar(s.float(0.0)); var out_em_g = s.fvar(s.float(0.0)); var out_em_b = s.fvar(s.float(0.0))
+    var out_cc = s.fvar(s.float(0.0))
+    var out_ccr = s.fvar(s.float(0.08))
+    var out_sh_r = s.fvar(s.float(0.0)); var out_sh_g = s.fvar(s.float(0.0)); var out_sh_b = s.fvar(s.float(0.0))
+    var out_shr = s.fvar(s.float(0.5))
+    var out_sss_r = s.fvar(s.float(0.0)); var out_sss_g = s.fvar(s.float(0.0)); var out_sss_b = s.fvar(s.float(0.0))
+    var out_unlit = s.uvar(s.uint(0))
+    var out_ts = s.uvar(s.uint(0))
+    var out_ao = s.fvar(s.float(1.0))
+
+    var hit_kind = s.ray_query_committed_type(rq)
+    s.begin_if(s.ine(hit_kind, s.uint(0)))
+    var t_hit = s.ray_query_committed_t(rq)
+    var inst_id = s.ray_query_committed_instance_id(rq)
+    var prim_id = s.ray_query_committed_prim_index(rq)
+    var bary_v2 = s.ray_query_committed_barycentrics(rq)
+    var is_ff = s.ray_query_committed_front_face(rq)
+
+    var b1 = s.extract_f(bary_v2, 0)
+    var b2 = s.extract_f(bary_v2, 1)
+    var b0 = s.fsub(s.fsub(s.float(1.0), b1), b2)
+
+    var hx = s.fma(dx, t_hit, ox)
+    var hy = s.fma(dy, t_hit, oy)
+    var hz = s.fma(dz, t_hit, oz)
+
+    var inst_base = s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS)))
+    var uscale = s.nmax(s.float(0.01), s.load_float(b_instances, s.iadd(inst_base, s.uint(35))))
+    var first_idx = s.load_word(b_instances, s.iadd(inst_base, s.uint(38)))
+    var w39 = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
+    var mat_id = s.bit_and(w39, s.uint(0xFFFF))
+    var inst_ds = s.ine(s.bit_and(s.shr(w39, s.uint(16)), s.uint(3)), s.uint(0))
+
+    var idx_off = s.iadd(first_idx, s.imul(prim_id, s.uint(3)))
+    var vi0 = s.load_word(b_indices, idx_off)
+    var vi1 = s.load_word(b_indices, s.iadd(idx_off, s.uint(1)))
+    var vi2 = s.load_word(b_indices, s.iadd(idx_off, s.uint(2)))
+    var v0_off = s.imul(vi0, s.uint(12))
+    var v1_off = s.imul(vi1, s.uint(12))
+    var v2_off = s.imul(vi2, s.uint(12))
+
+    var p0x = s.load_float(b_verts, v0_off); var p0y = s.load_float(b_verts, s.iadd(v0_off, s.uint(1))); var p0z = s.load_float(b_verts, s.iadd(v0_off, s.uint(2)))
+    var p1x = s.load_float(b_verts, v1_off); var p1y = s.load_float(b_verts, s.iadd(v1_off, s.uint(1))); var p1z = s.load_float(b_verts, s.iadd(v1_off, s.uint(2)))
+    var p2x = s.load_float(b_verts, v2_off); var p2y = s.load_float(b_verts, s.iadd(v2_off, s.uint(1))); var p2z = s.load_float(b_verts, s.iadd(v2_off, s.uint(2)))
+
+    var e1x = s.fsub(p1x, p0x); var e1y = s.fsub(p1y, p0y); var e1z = s.fsub(p1z, p0z)
+    var e2x = s.fsub(p2x, p0x); var e2y = s.fsub(p2y, p0y); var e2z = s.fsub(p2z, p0z)
+    var lg_raw = emit_vec3_cross(s, e1x, e1y, e1z, e2x, e2y, e2z)
+    var wg_raw = emit_mat4_mul_dir(s, b_instances, inst_base, lg_raw[0], lg_raw[1], lg_raw[2])
+    var wg_u = emit_vec3_normalize(s, wg_raw[0], wg_raw[1], wg_raw[2])
+    var g_dot_d = emit_vec3_dot(s, wg_u[0], wg_u[1], wg_u[2], dx, dy, dz)
+    var g_flip = s.select_f(s.fgt(g_dot_d, s.float(0.0)), s.float(-1.0), s.float(1.0))
+    var gnx = s.fmul(wg_u[0], g_flip)
+    var gny = s.fmul(wg_u[1], g_flip)
+    var gnz = s.fmul(wg_u[2], g_flip)
+
+    var n0x = s.load_float(b_verts, s.iadd(v0_off, s.uint(3))); var n0y = s.load_float(b_verts, s.iadd(v0_off, s.uint(4))); var n0z = s.load_float(b_verts, s.iadd(v0_off, s.uint(5)))
+    var n1x = s.load_float(b_verts, s.iadd(v1_off, s.uint(3))); var n1y = s.load_float(b_verts, s.iadd(v1_off, s.uint(4))); var n1z = s.load_float(b_verts, s.iadd(v1_off, s.uint(5)))
+    var n2x = s.load_float(b_verts, s.iadd(v2_off, s.uint(3))); var n2y = s.load_float(b_verts, s.iadd(v2_off, s.uint(4))); var n2z = s.load_float(b_verts, s.iadd(v2_off, s.uint(5)))
+    var lnx = s.fma(n0x, b0, s.fma(n1x, b1, s.fmul(n2x, b2)))
+    var lny = s.fma(n0y, b0, s.fma(n1y, b1, s.fmul(n2y, b2)))
+    var lnz = s.fma(n0z, b0, s.fma(n1z, b1, s.fmul(n2z, b2)))
+    var wn_raw = emit_mat4_mul_dir(s, b_instances, inst_base, lnx, lny, lnz)
+    var wn_u = emit_vec3_normalize(s, wn_raw[0], wn_raw[1], wn_raw[2])
+    var n_dot_d = emit_vec3_dot(s, wn_u[0], wn_u[1], wn_u[2], dx, dy, dz)
+    var n_flip = s.select_f(s.fgt(n_dot_d, s.float(0.0)), s.float(-1.0), s.float(1.0))
+    var hnx = s.fmul(wn_u[0], n_flip)
+    var hny = s.fmul(wn_u[1], n_flip)
+    var hnz = s.fmul(wn_u[2], n_flip)
+
+    var u0 = s.load_float(b_verts, s.iadd(v0_off, s.uint(9))); var v0 = s.load_float(b_verts, s.iadd(v0_off, s.uint(10)))
+    var u1 = s.load_float(b_verts, s.iadd(v1_off, s.uint(9))); var v1 = s.load_float(b_verts, s.iadd(v1_off, s.uint(10)))
+    var u2 = s.load_float(b_verts, s.iadd(v2_off, s.uint(9))); var v2 = s.load_float(b_verts, s.iadd(v2_off, s.uint(10)))
+    var hit_u = s.fma(u0, b0, s.fma(u1, b1, s.fmul(u2, b2)))
+    var hit_v = s.fma(v0, b0, s.fma(v1, b1, s.fmul(v2, b2)))
+
+    var world_e = s.nmax(s.float(0.04), s.fmul(uscale, s.fsqrt(s.nmax(s.float(1e-8), emit_vec3_dot(s, e1x, e1y, e1z, e1x, e1y, e1z)))))
+    var du_e = s.fsub(u1, u0); var dv_e = s.fsub(v1, v0)
+    var uv_e = s.fsqrt(s.nmax(s.float(1e-8), s.fma(du_e, du_e, s.fmul(dv_e, dv_e))))
+    var s_uv = s.nclamp(s.fdiv(uv_e, world_e), s.float(0.04), s.float(8.0))
+    var tan_y_g = s.load_float(b_globals, s.uint(43))
+    var theta_px = s.nmax(s.float(0.0005), s.fmul(tan_y_g, s.float(0.0028)))
+    var cone_w = s.fma(s.fadd(d_cam, t_hit), theta_px, s.fmul(s.float(2.0), s.fmul(ray_rough_alpha, t_hit)))
+    var hit_lod = s.nclamp(s.log2(s.nmax(s.float(1.0), s.fmul(s.fmul(cone_w, s_uv), s.float(256.0)))), s.float(0.0), s.float(6.0))
+
+    var m_base = s.imul(mat_id, s.uint(UInt32(AAA_MATERIAL_WORDS)))
+    var alb_r_v = s.fvar(s.load_float(b_materials, m_base))
+    var alb_g_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(1))))
+    var alb_b_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(2))))
+    var hit_rough_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(4))))
+    var hit_metal_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(5))))
+    var hit_cc = s.load_float(b_materials, s.iadd(m_base, s.uint(6)))
+    var raw_ccr = s.load_float(b_materials, s.iadd(m_base, s.uint(7)))
+    var em_r_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(8))))
+    var em_g_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(9))))
+    var em_b_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(10))))
+    var sh_r = s.load_float(b_materials, s.iadd(m_base, s.uint(16)))
+    var sh_g = s.load_float(b_materials, s.iadd(m_base, s.uint(17)))
+    var sh_b = s.load_float(b_materials, s.iadd(m_base, s.uint(18)))
+    var raw_shr = s.load_float(b_materials, s.iadd(m_base, s.uint(19)))
+    var sss_r = s.load_float(b_materials, s.iadd(m_base, s.uint(20)))
+    var sss_g = s.load_float(b_materials, s.iadd(m_base, s.uint(21)))
+    var sss_b = s.load_float(b_materials, s.iadd(m_base, s.uint(22)))
+    var hit_ao_v = s.fvar(s.float(1.0))
+
+    var tex_pk = s.load_word(b_materials, s.iadd(m_base, s.uint(23)))
+    var tex_ids = emit_decode_material_tex_ids(s, b_materials, m_base)
+    var t_alb = tex_ids[0]
+    var t_orm = tex_ids[2]
+    var t_det = tex_ids[3]
+    var has_int_para = s.ine(s.bit_and(tex_pk, s.uint(AAA_MAT_INTERIOR_PARALLAX)), s.uint(0))
+    var hit_uv_v2 = s.vec2(hit_u, hit_v)
+
+    var r_flags = s.load_word(b_globals, s.uint(99))
+    var is_furnace = s.ine(s.bit_and(r_flags, s.uint(16)), s.uint(0))
+
+    var meta0 = s.load_word(b_verts, s.iadd(v0_off, s.uint(11)))
+    var meta1 = s.load_word(b_verts, s.iadd(v1_off, s.uint(11)))
+    var meta2 = s.load_word(b_verts, s.iadd(v2_off, s.uint(11)))
+    var is_splat = s.ine(s.bit_and(meta0, s.uint(2)), s.uint(0))
+
+    s.begin_if(s.logical_and(is_splat, s.ult(t_alb, s.uint(UInt32(AAA_MAX_BINDLESS - 6)))))
+    var inv255 = s.float(1.0 / 255.0)
+    var ws = s.fmul(s.fma(s.float_from_uint(s.bit_and(s.shr(meta0, s.uint(8)), s.uint(0xFF))), b0, s.fma(s.float_from_uint(s.bit_and(s.shr(meta1, s.uint(8)), s.uint(0xFF))), b1, s.fmul(s.float_from_uint(s.bit_and(s.shr(meta2, s.uint(8)), s.uint(0xFF))), b2))), inv255)
+    var wr = s.fmul(s.fma(s.float_from_uint(s.bit_and(s.shr(meta0, s.uint(16)), s.uint(0xFF))), b0, s.fma(s.float_from_uint(s.bit_and(s.shr(meta1, s.uint(16)), s.uint(0xFF))), b1, s.fmul(s.float_from_uint(s.bit_and(s.shr(meta2, s.uint(16)), s.uint(0xFF))), b2))), inv255)
+    var wc = s.fmul(s.fma(s.float_from_uint(s.shr(meta0, s.uint(24))), b0, s.fma(s.float_from_uint(s.shr(meta1, s.uint(24))), b1, s.fmul(s.float_from_uint(s.shr(meta2, s.uint(24))), b2))), inv255)
+    var wg = s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fadd(ws, s.fadd(wr, wc))))
+    var s0_tx = s.sample_bindless_lod(bindless_arr, t_alb, hit_uv_v2, hit_lod)
+    var s1_tx = s.sample_bindless_lod(bindless_arr, s.iadd(t_alb, s.uint(2)), hit_uv_v2, hit_lod)
+    var s2_tx = s.sample_bindless_lod(bindless_arr, s.iadd(t_alb, s.uint(4)), hit_uv_v2, hit_lod)
+    var s3_tx = s.sample_bindless_lod(bindless_arr, s.iadd(t_alb, s.uint(6)), hit_uv_v2, hit_lod)
+    var w_sum_sp = s.nmax(s.float(1e-4), s.fadd(s.fadd(wg, ws), s.fadd(wr, wc)))
+    var inv_wsp = s.fdiv(s.float(1.0), w_sum_sp)
+    var sp_r = s.fmul(s.fma(s.extract_f(s0_tx, 0), wg, s.fma(s.extract_f(s1_tx, 0), ws, s.fma(s.extract_f(s2_tx, 0), wr, s.fmul(s.extract_f(s3_tx, 0), wc)))), inv_wsp)
+    var sp_g = s.fmul(s.fma(s.extract_f(s0_tx, 1), wg, s.fma(s.extract_f(s1_tx, 1), ws, s.fma(s.extract_f(s2_tx, 1), wr, s.fmul(s.extract_f(s3_tx, 1), wc)))), inv_wsp)
+    var sp_b = s.fmul(s.fma(s.extract_f(s0_tx, 2), wg, s.fma(s.extract_f(s1_tx, 2), ws, s.fma(s.extract_f(s2_tx, 2), wr, s.fmul(s.extract_f(s3_tx, 2), wc)))), inv_wsp)
+    s.store(alb_r_v, s.fmul(s.load_f(alb_r_v), sp_r))
+    s.store(alb_g_v, s.fmul(s.load_f(alb_g_v), sp_g))
+    s.store(alb_b_v, s.fmul(s.load_f(alb_b_v), sp_b))
+    s.begin_else()
+    var vc0 = emit_decode_vertex_color_rgb_spv(s, meta0, is_furnace)
+    var vc1 = emit_decode_vertex_color_rgb_spv(s, meta1, is_furnace)
+    var vc2 = emit_decode_vertex_color_rgb_spv(s, meta2, is_furnace)
+    var vc_r = s.fma(vc0[0], b0, s.fma(vc1[0], b1, s.fmul(vc2[0], b2)))
+    var vc_g = s.fma(vc0[1], b0, s.fma(vc1[1], b1, s.fmul(vc2[1], b2)))
+    var vc_b = s.fma(vc0[2], b0, s.fma(vc1[2], b1, s.fmul(vc2[2], b2)))
+    s.store(alb_r_v, s.fmul(s.load_f(alb_r_v), vc_r))
+    s.store(alb_g_v, s.fmul(s.load_f(alb_g_v), vc_g))
+    s.store(alb_b_v, s.fmul(s.load_f(alb_b_v), vc_b))
+    s.store(em_r_v, s.fmul(s.load_f(em_r_v), vc_r))
+    s.store(em_g_v, s.fmul(s.load_f(em_g_v), vc_g))
+    s.store(em_b_v, s.fmul(s.load_f(em_b_v), vc_b))
+
+    s.begin_if(s.ult(t_alb, s.uint(UInt32(AAA_MAX_BINDLESS))))
+    var s_alb = s.sample_bindless_lod(bindless_arr, t_alb, hit_uv_v2, hit_lod)
+    var tx_r = s.extract_f(s_alb, 0)
+    var tx_g = s.extract_f(s_alb, 1)
+    var tx_b = s.extract_f(s_alb, 2)
+    s.store(alb_r_v, s.fmul(s.load_f(alb_r_v), tx_r))
+    s.store(alb_g_v, s.fmul(s.load_f(alb_g_v), tx_g))
+    s.store(alb_b_v, s.fmul(s.load_f(alb_b_v), tx_b))
+    s.store(em_r_v, s.fmul(s.load_f(em_r_v), tx_r))
+    s.store(em_g_v, s.fmul(s.load_f(em_g_v), tx_g))
+    s.store(em_b_v, s.fmul(s.load_f(em_b_v), tx_b))
+    s.end_if()
+    s.end_if()
+
+    s.begin_if(s.ult(t_orm, s.uint(UInt32(AAA_MAX_BINDLESS))))
+    var s_orm = s.sample_bindless_lod(bindless_arr, t_orm, hit_uv_v2, hit_lod)
+    s.store(hit_ao_v, s.extract_f(s_orm, 0))
+    s.store(hit_rough_v, s.nclamp(s.fmul(s.load_f(hit_rough_v), s.extract_f(s_orm, 1)), s.float(0.04), s.float(1.0)))
+    s.store(hit_metal_v, s.nclamp(s.fmul(s.load_f(hit_metal_v), s.extract_f(s_orm, 2)), s.float(0.0), s.float(1.0)))
+    s.end_if()
+
+    s.begin_if(s.logical_and(s.logical_and(has_int_para, s.logical_not(is_furnace)), s.flt(s.load_f(hit_metal_v), s.float(0.45))))
+    var wsuite = emit_window_suite_prng_spv(s, inst_id, hit_u, hit_v)
+    s.begin_if(s.flt(wsuite[0], s.float(0.70)))
+    var warm_t = wsuite[1]
+    var kr = s.fma(s.float(-0.22), warm_t, s.float(1.02))
+    var kg = s.fma(s.float(0.14), warm_t, s.float(0.78))
+    var kb = s.fma(s.float(0.52), warm_t, s.float(0.48))
+    var room_int_r = s.fma(wsuite[3], s.float(1.4), s.float(1.1))
+    var room_str = s.fvar(room_int_r)
+    s.begin_if(s.ult(t_det, s.uint(UInt32(AAA_MAX_BINDLESS))))
+    var acol = s.float_from_uint(s.bit_and(wsuite[4], s.uint(3)))
+    var arow = s.float_from_uint(s.bit_and(s.shr(wsuite[4], s.uint(2)), s.uint(3)))
+    var au = s.fmul(s.fadd(acol, s.nclamp(s.fract(hit_u), s.float(0.05), s.float(0.95))), s.float(0.25))
+    var av = s.fmul(s.fadd(arow, s.nclamp(s.fract(hit_v), s.float(0.05), s.float(0.95))), s.float(0.25))
+    var s_rm = s.sample_bindless_lod(bindless_arr, t_det, s.vec2(au, av), s.float(2.0))
+    var r_sc = s.fmul(room_int_r, s.float(1.35))
+    s.store(em_r_v, s.fma(s.extract_f(s_rm, 0), s.fmul(kr, r_sc), s.load_f(em_r_v)))
+    s.store(em_g_v, s.fma(s.extract_f(s_rm, 1), s.fmul(kg, r_sc), s.load_f(em_g_v)))
+    s.store(em_b_v, s.fma(s.extract_f(s_rm, 2), s.fmul(kb, r_sc), s.load_f(em_b_v)))
+    s.store(room_str, s.float(0.0))
+    s.end_if()
+    var rs = s.load_f(room_str)
+    s.store(em_r_v, s.fma(kr, rs, s.load_f(em_r_v)))
+    s.store(em_g_v, s.fma(kg, rs, s.load_f(em_g_v)))
+    s.store(em_b_v, s.fma(kb, rs, s.load_f(em_b_v)))
+    s.end_if()
+    s.end_if()
+
+    s.store(out_hit, s.uint(1))
+    s.store(out_t, t_hit)
+    s.store(out_px, hx); s.store(out_py, hy); s.store(out_pz, hz)
+    s.store(out_nx, hnx); s.store(out_ny, hny); s.store(out_nz, hnz)
+    s.store(out_gnx, gnx); s.store(out_gny, gny); s.store(out_gnz, gnz)
+    s.store(out_ff, s.select_u(is_ff, s.uint(1), s.uint(0)))
+    s.store(out_inst, inst_id)
+    s.store(out_w39, w39)
+    s.store(out_mat, mat_id)
+    s.store(out_alb_r, s.load_f(alb_r_v))
+    s.store(out_alb_g, s.load_f(alb_g_v))
+    s.store(out_alb_b, s.load_f(alb_b_v))
+    s.store(out_rough, s.nclamp(s.load_f(hit_rough_v), s.float(0.04), s.float(1.0)))
+    s.store(out_metal, s.nclamp(s.load_f(hit_metal_v), s.float(0.0), s.float(1.0)))
+    s.store(out_em_r, s.load_f(em_r_v))
+    s.store(out_em_g, s.load_f(em_g_v))
+    s.store(out_em_b, s.load_f(em_b_v))
+    s.store(out_cc, hit_cc)
+    s.store(out_ccr, s.nclamp(s.fabs(raw_ccr), s.float(0.04), s.float(1.0)))
+    s.store(out_sh_r, sh_r); s.store(out_sh_g, sh_g); s.store(out_sh_b, sh_b)
+    s.store(out_shr, s.nmax(s.float(0.05), s.fabs(raw_shr)))
+    s.store(out_sss_r, sss_r); s.store(out_sss_g, sss_g); s.store(out_sss_b, sss_b)
+    s.store(out_unlit, s.select_u(s.flt(raw_shr, s.float(0.0)), s.uint(1), s.uint(0)))
+    s.store(out_ts, s.select_u(s.logical_or(inst_ds, s.flt(raw_ccr, s.float(0.0))), s.uint(1), s.uint(0)))
+    s.store(out_ao, s.load_f(hit_ao_v))
+    s.end_if()
+
+    return RtGbufferHit(
+        s.load_u(out_hit),
+        s.load_f(out_t),
+        s.load_f(out_px), s.load_f(out_py), s.load_f(out_pz),
+        s.load_f(out_nx), s.load_f(out_ny), s.load_f(out_nz),
+        s.load_f(out_gnx), s.load_f(out_gny), s.load_f(out_gnz),
+        s.load_u(out_ff),
+        s.load_u(out_inst),
+        s.load_u(out_w39),
+        s.load_u(out_mat),
+        s.load_f(out_alb_r), s.load_f(out_alb_g), s.load_f(out_alb_b),
+        s.load_f(out_rough),
+        s.load_f(out_metal),
+        s.load_f(out_em_r), s.load_f(out_em_g), s.load_f(out_em_b),
+        s.load_f(out_cc),
+        s.load_f(out_ccr),
+        s.load_f(out_sh_r), s.load_f(out_sh_g), s.load_f(out_sh_b),
+        s.load_f(out_shr),
+        s.load_f(out_sss_r), s.load_f(out_sss_g), s.load_f(out_sss_b),
+        s.load_u(out_unlit),
+        s.load_u(out_ts),
+        s.load_f(out_ao),
     )

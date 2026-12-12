@@ -21,6 +21,7 @@ behaves like a letter.
 """
 from std.collections import Dict
 from std.math import isfinite
+from flint.input.input_map import InputMap
 from flint.render.font import SdfFont
 from flint.text.utf8 import decode_utf8, encode_utf8
 from flint.text.line_break import TextLine, break_items
@@ -31,8 +32,24 @@ from flint.text.bidi import (
     bidi_mirror,
     compute_arabic_forms,
 )
-from flint.text.shaper import ShapedGlyph, TextShaper, FontFallbackChain
-from flint.ui.button_glyphs import ACTION_NONE, action_id, glyph_shape, glyph_label, glyph_width, SHAPE_KEYCAP
+from flint.text.shaper import ShapedGlyph, ShapedRun, TextShaper, FontFallbackChain
+from flint.ui.button_glyphs import (
+    ACTION_NONE,
+    PAD_LAYOUT_SONY,
+    PAD_LAYOUT_SWITCH,
+    PAD_LAYOUT_XBOX,
+    ResolvedButtonGlyph,
+    SHAPE_KEYCAP,
+    action_id,
+    action_names,
+    glyph_from_input_map,
+    glyph_label,
+    glyph_label_for_layout,
+    glyph_shape,
+    glyph_width,
+    pad_button,
+    resolve_button_glyph_from_input_map,
+)
 
 comptime SPAN_TEXT: Int = 0
 comptime SPAN_BUTTON: Int = 1
@@ -41,7 +58,6 @@ comptime BUTTON_HEIGHT: Float32 = 1.15   # em
 comptime BUTTON_LABEL: Float32 = 0.74    # label size, em of the line: 9 px capitals at 1280x800 (package 3.12 legibility rule)
 
 
-@fieldwise_init
 struct RichSpan(Copyable, ImplicitlyCopyable, Movable):
     var kind: Int
     var text: String
@@ -49,6 +65,31 @@ struct RichSpan(Copyable, ImplicitlyCopyable, Movable):
     var face: Int       # -1 the line's face, 0 UI, 1 display
     var scale: Int      # percent of the line's size
     var action: Int     # for SPAN_BUTTON
+    var button_shape: Int
+    var button_id: Int
+    var button_color: UInt32
+
+    def __init__(
+        out self,
+        kind: Int,
+        text: String,
+        color: Int,
+        face: Int,
+        scale: Int,
+        action: Int,
+        button_shape: Int = -1,
+        button_id: Int = -1,
+        button_color: UInt32 = UInt32(0),
+    ):
+        self.kind = kind
+        self.text = text
+        self.color = color
+        self.face = face
+        self.scale = scale
+        self.action = action
+        self.button_shape = button_shape
+        self.button_id = button_id
+        self.button_color = button_color
 
 
 struct PlacedRun(Copyable, ImplicitlyCopyable, Movable):
@@ -63,6 +104,9 @@ struct PlacedRun(Copyable, ImplicitlyCopyable, Movable):
     var face: Int           # resolved: 0 UI, 1 display
     var action: Int
     var button_label: String
+    var button_shape: Int
+    var button_id: Int
+    var button_color: UInt32
     var level: Int
     var rtl: Bool
 
@@ -81,6 +125,9 @@ struct PlacedRun(Copyable, ImplicitlyCopyable, Movable):
         level: Int = 0,
         rtl: Bool = False,
         button_label: String = "",
+        button_shape: Int = -1,
+        button_id: Int = -1,
+        button_color: UInt32 = UInt32(0),
     ):
         self.kind = kind
         self.text = text
@@ -93,6 +140,9 @@ struct PlacedRun(Copyable, ImplicitlyCopyable, Movable):
         self.face = face
         self.action = action
         self.button_label = button_label
+        self.button_shape = button_shape
+        self.button_id = button_id
+        self.button_color = button_color
         self.level = level
         self.rtl = rtl
 
@@ -194,7 +244,12 @@ struct RichParser(Movable):
         self.spans.append(RichSpan(SPAN_TEXT, String(unsafe_from_utf8=self.pending), self.color(), self.face(), self.scale(), ACTION_NONE))
         self.pending = List[UInt8]()
 
-    def apply(mut self, tag: List[UInt8], prompts: Dict[String, String]) -> Bool:
+    def apply(
+        mut self,
+        tag: List[UInt8],
+        prompts: Dict[String, String],
+        glyphs: Dict[String, ResolvedButtonGlyph] = Dict[String, ResolvedButtonGlyph](),
+    ) -> Bool:
         """Apply one tag's body (between the brackets); False if it is not a tag."""
         if starts_with(tag, "c="):
             var value = hex_value(tail(tag, 2))
@@ -235,6 +290,24 @@ struct RichParser(Movable):
         if starts_with(tag, "btn="):
             var name = String(unsafe_from_utf8=tail(tag, 4))
             var action = action_id(name)
+            var g_opt = glyphs.get(name)
+            if g_opt:
+                var g = g_opt.value().copy()
+                self.flush()
+                self.spans.append(
+                    RichSpan(
+                        SPAN_BUTTON,
+                        g.label,
+                        self.color(),
+                        self.face(),
+                        self.scale(),
+                        action,
+                        g.shape,
+                        g.button_id,
+                        g.color_rgb,
+                    )
+                )
+                return True
             var prompt = prompts.get(name)
             if action == ACTION_NONE and not prompt:
                 return False
@@ -244,7 +317,11 @@ struct RichParser(Movable):
         return False
 
 
-def parse_rich(text: String, prompts: Dict[String, String] = Dict[String, String]()) -> List[RichSpan]:
+def parse_rich(
+    text: String,
+    prompts: Dict[String, String] = Dict[String, String](),
+    glyphs: Dict[String, ResolvedButtonGlyph] = Dict[String, ResolvedButtonGlyph](),
+) -> List[RichSpan]:
     """Spans of a tagged string (see the module notes)."""
     var parser = RichParser()
     var bytes = text.as_bytes()
@@ -274,7 +351,7 @@ def parse_rich(text: String, prompts: Dict[String, String] = Dict[String, String
         var body = List[UInt8]()
         for k in range(index + 1, close):
             body.append(bytes[k])
-        if parser.apply(body, prompts):
+        if parser.apply(body, prompts, glyphs):
             index = close + 1
         else:
             parser.pending.append(byte)
@@ -282,6 +359,36 @@ def parse_rich(text: String, prompts: Dict[String, String] = Dict[String, String
     parser.flush()
     var spans = parser.spans.copy()
     return spans^
+
+
+def action_prompts_from_input_map(input_map: InputMap) -> Dict[String, String]:
+    """Builds a live `[btn=...]` prompt table routed dynamically through `glyph_from_input_map`."""
+    var prompts = Dict[String, String]()
+    for i in range(len(input_map.actions)):
+        var name = input_map.actions[i].name
+        var g = glyph_from_input_map(input_map, name)
+        prompts[name] = g[1]
+    return prompts^
+
+
+def action_glyphs_from_input_map(
+    input_map: InputMap, pad_layout: Int = -1
+) -> Dict[String, ResolvedButtonGlyph]:
+    """Builds a typed `[btn=...]` glyph table preserving shape, button ID, label & RGB accent."""
+    var glyphs = Dict[String, ResolvedButtonGlyph]()
+    for i in range(len(input_map.actions)):
+        var name = input_map.actions[i].name
+        glyphs[name] = resolve_button_glyph_from_input_map(input_map, name, pad_layout)
+    return glyphs^
+
+
+def parse_rich_from_input_map(
+    text: String, input_map: InputMap, pad_layout: Int = -1
+) -> List[RichSpan]:
+    """Parses rich text markup, routing all `[btn=...]` prompts dynamically via typed `ResolvedButtonGlyph`."""
+    var prompts = action_prompts_from_input_map(input_map)
+    var glyphs = action_glyphs_from_input_map(input_map, pad_layout)
+    return parse_rich(text, prompts, glyphs)
 
 
 def plain_text(spans: List[RichSpan]) -> String:
@@ -343,6 +450,7 @@ def layout_rich(
     spans: List[RichSpan], ui: SdfFont, display: SdfFont, px: Float32, base_face: Int,
     max_width: Float32, align: Int, pad: Bool, sony: Bool, keys: List[String] = List[String](),
     base_dir: Int = BIDI_AUTO,
+    pad_layout: Int = -1,
 ) -> RichLayout:
     """Place `spans` on lines no wider than `max_width` (<= 0: no limit) at
     `px` per em. align 0 left, 1 centre, 2 right inside the widest line (or
@@ -351,6 +459,7 @@ def layout_rich(
     var owner = List[Int]()
     var advance = List[Float32]()
     var kern_before = List[Float32]()
+    var eff_layout = pad_layout if pad_layout >= 0 else (PAD_LAYOUT_SONY if sony else PAD_LAYOUT_XBOX)
     for s in range(len(spans)):
         var span = spans[s]
         var face = span.face if span.face >= 0 else base_face
@@ -359,12 +468,13 @@ def layout_rich(
             var h = span_px * BUTTON_HEIGHT
             if not isfinite(h):
                 h = Float32(0.0)
-            var label = span.text if span.text.byte_length() else glyph_label(span.action, pad, sony, keys)
+            var eff_shape = span.button_shape if span.button_shape >= 0 else (SHAPE_KEYCAP if span.text.byte_length() else glyph_shape(span.action, pad))
+            var label = span.text if span.text.byte_length() else glyph_label_for_layout(span.action, pad, eff_layout, keys)
             var label_px = span_px * BUTTON_LABEL
             if not isfinite(label_px):
                 label_px = Float32(0.0)
             var label_width = run_width_text(ui, label, label_px)
-            var adv = glyph_width(SHAPE_KEYCAP if span.text.byte_length() else glyph_shape(span.action, pad), label_width, h)
+            var adv = glyph_width(eff_shape, label_width, h)
             if not isfinite(adv):
                 adv = Float32(0.0)
             codes.append(OBJECT_CODE)
@@ -468,7 +578,9 @@ def layout_rich(
                 var face = span.face if span.face >= 0 else base_face
                 var span_px = _safe_span_px(px, span.scale)
                 if span.kind == SPAN_BUTTON:
-                    layout.runs.append(PlacedRun(SPAN_BUTTON, String(), x, l, baseline, advance[rs], span_px, span.color, face, span.action, br.level, rtl, span.text))
+                    var resolved_lbl = span.text if span.text.byte_length() else glyph_label_for_layout(span.action, pad, eff_layout, keys)
+                    var resolved_shape = span.button_shape if span.button_shape >= 0 else (SHAPE_KEYCAP if span.text.byte_length() else glyph_shape(span.action, pad))
+                    layout.runs.append(PlacedRun(SPAN_BUTTON, String(), x, l, baseline, advance[rs], span_px, span.color, face, span.action, br.level, rtl, resolved_lbl, resolved_shape, span.button_id, span.button_color))
                     x = _safe_add_f32(x, advance[rs])
                     continue
                 var vis_end = re
@@ -512,6 +624,9 @@ struct PlacedShapedRun(Copyable, Movable):
     var face: Int
     var action: Int
     var button_label: String
+    var button_shape: Int
+    var button_id: Int
+    var button_color: UInt32
     var level: Int
     var rtl: Bool
 
@@ -530,6 +645,9 @@ struct PlacedShapedRun(Copyable, Movable):
         level: Int = 0,
         rtl: Bool = False,
         button_label: String = "",
+        button_shape: Int = -1,
+        button_id: Int = -1,
+        button_color: UInt32 = UInt32(0),
     ):
         self.kind = kind
         self.glyphs = glyphs^
@@ -542,6 +660,9 @@ struct PlacedShapedRun(Copyable, Movable):
         self.face = face
         self.action = action
         self.button_label = button_label
+        self.button_shape = button_shape
+        self.button_id = button_id
+        self.button_color = button_color
         self.level = level
         self.rtl = rtl
 
@@ -573,6 +694,7 @@ def layout_rich_shaped(
     sony: Bool,
     keys: List[String] = List[String](),
     base_dir: Int = BIDI_AUTO,
+    pad_layout: Int = -1,
 ) -> RichShapedLayout:
     """Full GSUB + BiDi + fallback-chain shaped rich text layout without
     double-reversing RTL text."""
@@ -580,11 +702,19 @@ def layout_rich_shaped(
     var owner = List[Int]()
     var advance = List[Float32]()
     var kern_before = List[Float32]()
-    var ui_chain = ui.fallback_chain()
-    var disp_chain = display.fallback_chain() if (display.valid or display.has_source or len(display.fallbacks) > 0) else ui.fallback_chain()
-    var ui_shaper = TextShaper(ui_chain^)
-    var disp_shaper = TextShaper(disp_chain^)
+    # Borrow each font's cached shaper when it is current; build a private one only if not.
+    var disp_uses_ui = not (display.valid or display.has_source or len(display.fallbacks) > 0)
+    var ui_cached = ui.shaper_current()
+    var disp_cached = ui_cached if disp_uses_ui else display.shaper_current()
+    var ui_shaper = TextShaper() if ui_cached else TextShaper(ui.fallback_chain())
+    var disp_shaper = TextShaper()
+    if not disp_cached:
+        if disp_uses_ui:
+            disp_shaper = TextShaper(ui.fallback_chain())
+        else:
+            disp_shaper = TextShaper(display.fallback_chain())
 
+    var eff_layout = pad_layout if pad_layout >= 0 else (PAD_LAYOUT_SONY if sony else PAD_LAYOUT_XBOX)
     for s in range(len(spans)):
         var span = spans[s]
         var face = span.face if span.face >= 0 else base_face
@@ -593,12 +723,13 @@ def layout_rich_shaped(
             var h = span_px * BUTTON_HEIGHT
             if not isfinite(h):
                 h = Float32(0.0)
-            var label = span.text if span.text.byte_length() else glyph_label(span.action, pad, sony, keys)
+            var eff_shape = span.button_shape if span.button_shape >= 0 else (SHAPE_KEYCAP if span.text.byte_length() else glyph_shape(span.action, pad))
+            var label = span.text if span.text.byte_length() else glyph_label_for_layout(span.action, pad, eff_layout, keys)
             var label_px = span_px * BUTTON_LABEL
             if not isfinite(label_px):
                 label_px = Float32(0.0)
             var label_width = run_width_text(ui, label, label_px)
-            var adv = glyph_width(SHAPE_KEYCAP if span.text.byte_length() else glyph_shape(span.action, pad), label_width, h)
+            var adv = glyph_width(eff_shape, label_width, h)
             if not isfinite(adv):
                 adv = Float32(0.0)
             codes.append(OBJECT_CODE)
@@ -703,7 +834,9 @@ def layout_rich_shaped(
                 var face = span.face if span.face >= 0 else base_face
                 var span_px = _safe_span_px(px, span.scale)
                 if span.kind == SPAN_BUTTON:
-                    layout.runs.append(PlacedShapedRun(SPAN_BUTTON, List[ShapedGlyph](), x, l, baseline, advance[rs], span_px, span.color, face, span.action, br.level, rtl, span.text))
+                    var resolved_lbl = span.text if span.text.byte_length() else glyph_label_for_layout(span.action, pad, eff_layout, keys)
+                    var resolved_shape = span.button_shape if span.button_shape >= 0 else (SHAPE_KEYCAP if span.text.byte_length() else glyph_shape(span.action, pad))
+                    layout.runs.append(PlacedShapedRun(SPAN_BUTTON, List[ShapedGlyph](), x, l, baseline, advance[rs], span_px, span.color, face, span.action, br.level, rtl, resolved_lbl, resolved_shape, span.button_id, span.button_color))
                     x = _safe_add_f32(x, advance[rs])
                     continue
                 var vis_end = re
@@ -712,7 +845,18 @@ def layout_rich_shaped(
                 var sglyphs = List[ShapedGlyph]()
                 var shaped_w: Float32 = 0.0
                 if vis_end > rs:
-                    var sruns = disp_shaper.shape_run_slice(codes, arabic_forms, rs, vis_end, br.level, span_px) if face == 1 else ui_shaper.shape_run_slice(codes, arabic_forms, rs, vis_end, br.level, span_px)
+                    var sruns: List[ShapedRun]
+                    if face == 1:
+                        if not disp_cached:
+                            sruns = disp_shaper.shape_run_slice(codes, arabic_forms, rs, vis_end, br.level, span_px)
+                        elif disp_uses_ui:
+                            sruns = ui._shaper.shape_run_slice(codes, arabic_forms, rs, vis_end, br.level, span_px)
+                        else:
+                            sruns = display._shaper.shape_run_slice(codes, arabic_forms, rs, vis_end, br.level, span_px)
+                    elif ui_cached:
+                        sruns = ui._shaper.shape_run_slice(codes, arabic_forms, rs, vis_end, br.level, span_px)
+                    else:
+                        sruns = ui_shaper.shape_run_slice(codes, arabic_forms, rs, vis_end, br.level, span_px)
                     for sr in sruns:
                         for g in sr.glyphs:
                             sglyphs.append(g)
@@ -737,3 +881,22 @@ def layout_rich_shaped(
 
 def run_width_text(font: SdfFont, text: String, px: Float32) -> Float32:
     return font.measure(text, px)
+
+
+def resolve_rich_button_prompt(
+    input_map: InputMap,
+    action: Int,
+    fallback_text: String = "",
+    pad: Bool = False,
+    layout: Int = PAD_LAYOUT_XBOX,
+) -> Tuple[Int, String, UInt32]:
+    """Resolves a `[btn=...]` rich-text prompt via `InputMap` (`resolve_button_glyph_from_input_map`),
+    falling back to `glyph_label_for_layout` (Xbox / PlayStation / Switch / Right-Stick)."""
+    var names = action_names()
+    if action >= 0 and action < len(names):
+        var g = resolve_button_glyph_from_input_map(input_map, names[action], layout)
+        if g.label.byte_length() > 0 and g.label != "?":
+            return (g.shape, g.label, g.color_rgb)
+    var shape = glyph_shape(action, pad)
+    var lbl = fallback_text if fallback_text.byte_length() > 0 else glyph_label_for_layout(action, pad, layout)
+    return (shape, lbl, UInt32(0xE2E8F0))

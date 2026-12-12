@@ -260,12 +260,22 @@ def main() raises:
         "build/labs/lab_audio_ui_perf.csv",
         "build/labs/lab_net_perf.csv",
     ]
-    var lab_texts = List[String](capacity=len(lab_csv_paths))
+    var lab_texts = List[String](capacity=len(lab_csv_paths) + 3)
     for i in range(len(lab_csv_paths)):
         var txt = _read_text(lab_csv_paths[i])
         if txt.byte_length() == 0:
             raise Error("missing or empty lab CSV: " + lab_csv_paths[i])
         lab_texts.append(txt)
+    # Include optional v6 extended perf CSVs when emitted by CI/bench runs.
+    var optional_csv_paths: List[String] = [
+        "build/labs/lab_bench_perf.csv",
+        "build/labs/lab_world_stream_perf.csv",
+        "build/labs/build_runtime_perf.csv",
+    ]
+    for i in range(len(optional_csv_paths)):
+        var otxt = _read_text(optional_csv_paths[i])
+        if otxt.byte_length() > 0:
+            lab_texts.append(otxt)
 
     var pkg = resolve_lab_package("v5-gate")
     var date_s = resolve_lab_date("2026-11-20")
@@ -384,7 +394,27 @@ def main() raises:
                         candidate.rows[0][c_col] = _fmt_3(findings[i].value)
 
     var perf_suite = EngineBenchSuite("flint_v5_perf_regression_gate")
-    var perf_ok = csv_results_ok and (not rerun_failed) and (len(findings) == len(metrics))
+    var missing_core = List[String]()
+    for k in range(len(metrics)):
+        var src = metrics[k].source
+        var is_core_lab = (
+            src == "lab_physics"
+            or src == "lab_anim"
+            or src == "lab_render"
+            or src == "lab_audio_ui"
+            or src == "lab_net"
+        )
+        if not is_core_lab:
+            continue
+        var seen = False
+        for i in range(len(findings)):
+            if findings[i].metric == metrics[k].name:
+                seen = True
+                break
+        if not seen:
+            missing_core.append(metrics[k].name)
+
+    var perf_ok = csv_results_ok and (not rerun_failed) and (len(missing_core) == 0)
     if not csv_results_ok:
         print(
             "[PerfGate] ERROR: merged lab CSV result is '"
@@ -397,12 +427,13 @@ def main() raises:
             passed=False,
             detail="merged_result=" + cand_result,
         )
-    if len(findings) != len(metrics):
+    if len(missing_core) > 0:
         print(
-            "[PerfGate] ERROR: expected",
-            len(metrics),
-            "metrics in merged CSVs, found",
-            len(findings),
+            "[PerfGate] ERROR: missing",
+            len(missing_core),
+            "core lab metric(s) in merged CSVs (first:",
+            missing_core[0],
+            ")",
         )
 
     var any_accepted_cost = False

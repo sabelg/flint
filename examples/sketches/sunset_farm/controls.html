@@ -1,0 +1,284 @@
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#f9f6e8;background:#a6bec4;font:15px/1.45 "DM Sans",system-ui,sans-serif}
+body>h1,body>footer{display:none}body>canvas{position:fixed;inset:0;width:100%;height:100dvh;touch-action:none;background:linear-gradient(#8aafb9 0%,#dce1cd 65%)!important}
+#farm-ui{position:fixed;inset:0;pointer-events:none;--ink:#26342b;--paper:#faf8ed;--border:#cbcbbd;--accent:#dce89e;color:var(--ink)}
+#farm-ui button,#farm-ui select,#farm-ui input{font:inherit;color:inherit}
+#farm-ui button,#farm-ui select{cursor:pointer}
+#farm-ui header,#farm-ui aside,#farm-ui .mapbox,#farm-ui .help,#pad{pointer-events:auto}
+#farm-ui header{position:absolute;left:16px;top:16px;background:var(--paper);padding:13px 17px;border-radius:6px;box-shadow:0 3px 22px #19241928}
+#farm-ui h2{font:500 34px/1.06 Georgia,serif;letter-spacing:-1.6px;margin:0 0 4px}
+#farm-ui header small{color:#546452;font-size:13px}#farm-ui .top{display:flex;gap:22px;align-items:center}
+#farm-ui .tabs{display:flex;gap:4px}#farm-ui button,#farm-ui select,#farm-ui input{background:#fffef7;border:1px solid var(--border);border-radius:4px;padding:7px 10px}
+#farm-ui button[aria-pressed=true],#farm-ui .primary{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+#farm-ui :focus-visible{outline:3px solid #88a239;outline-offset:2px}
+#farm-ui aside{position:absolute;right:16px;top:16px;width:268px;max-height:calc(100dvh - 32px);overflow:auto;background:var(--paper);padding:18px;border-radius:6px}
+#farm-ui h3{font:24px/1.1 Georgia,serif;margin:0 0 12px;letter-spacing:-.5px}
+#farm-ui aside label{display:block;font-size:12px;margin:8px 0 2px;color:#4c5d4f}
+#farm-ui aside select,#farm-ui aside input[type=search]{width:100%}
+#farm-ui .pair{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+#farm-ui .pair input{width:100%}#farm-ui .buttons{display:flex;gap:5px;flex-wrap:wrap;margin-top:10px}
+#farm-ui p{font-size:13px;margin:8px 0;color:#4c5d4f}
+#farm-ui .mapbox{position:absolute;left:16px;bottom:16px;background:var(--paper);padding:6px 6px 3px;border-radius:4px}
+#farm-ui .mapbox canvas{display:block;width:128px;height:128px;cursor:crosshair;border-radius:2px;touch-action:manipulation}
+#farm-ui .mapbox small{font-size:10px}#farm-ui .help{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);background:#26342be8;color:#faf8ed;padding:7px 13px;border-radius:4px;font-size:12px;text-align:center}
+#pad{display:none;position:absolute;bottom:22px;left:18px;width:96px;height:96px;border-radius:50%;background:#26342b88;border:1px solid #fff8;touch-action:none;align-items:center;justify-content:center}
+#pad b{display:block;background:#fff9;width:34px;height:34px;border-radius:50%}
+#farm-ui[hidden],#farm-ui [hidden]{display:none!important}
+@media(pointer:coarse){#pad{display:flex}#farm-ui .help{bottom:8px;left:auto;right:8px;transform:none;max-width:180px}#farm-ui .mapbox{left:auto;right:12px;bottom:56px}#farm-ui .mapbox canvas{width:82px;height:82px}}
+@media(max-width:700px){#farm-ui header{top:8px;left:8px;right:8px;padding:9px 11px}#farm-ui h2{font-size:24px}#farm-ui .top{justify-content:space-between;gap:4px}#farm-ui .tabs button{font-size:12px;padding:7px}#farm-ui header small{font-size:11px}#farm-ui aside{top:80px;right:8px;max-height:calc(100dvh - 96px);width:min(275px,88vw)}#farm-ui:has(aside:not([hidden])) .mapbox{display:none}}
+#farm-ui:has(#move-map:checked):has(aside:not([hidden])) .mapbox{display:block;z-index:1;left:12px;right:auto;bottom:12px}#farm-ui:has(#move-map:checked) #locator{touch-action:none}
+#farm-ui.planning:has(aside:not([hidden])) .mapbox{display:block;z-index:2;left:8px;right:auto;bottom:8px}#farm-ui.planning .mapbox canvas{width:min(42vw,256px);height:auto}
+</style>
+<div id="farm-ui"><header><div class="top"><div><h2 id="farm-title"></h2><small id="farm-location"></small></div><div class="tabs"><button id="walk" aria-pressed="true">Walk</button><button id="map" aria-pressed="false">Map</button><button id="edit" aria-pressed="false">Edit</button></div></div></header>
+<aside id="editor" hidden><h3>Field editor</h3><details id="plan-panel"><summary>Compare field plans</summary><label>Layout <select id="plan-slot"><option>A</option><option>B</option></select></label><label>Tap the aerial map to place <select id="plan-tool"><option value="gate">Gate</option><option value="tank">Water tank</option><option value="route">Walking route point</option><option value="fence">Fence point</option></select></label><button id="listen-pump" type="button" disabled aria-pressed="false">Listen to pump</button><button id="plan-undo">Undo last placement</button><p id="plan-summary"></p><small>Proposed placements. Lengths are horizontal map estimates. Parcel and elevation sources are under Ground &amp; sources.</small><output id="plan-save"></output></details><details><summary>Preview a scanned object</summary><button id="farm-shelf">Choose from asset shelf</button><label>GLB file <input id="farm-scan" type="file" accept=".glb,model/gltf-binary"></label><button id="place-scan" disabled>Place in front of me</button><button id="clear-scan" disabled>Remove preview</button><output id="scan-size" aria-live="polite"></output></details><label for="search">Find an object</label><input id="search" type="search" placeholder="Tree, bed, building…"><label for="object">Object</label><select id="object"></select>
+<p id="basis"></p><p id="object-ground"></p><div class="pair"><label>East offset (m)<input id="east" type="number" min="-350" max="350" step=".5"></label><label>South offset (m)<input id="south" type="number" min="-350" max="350" step=".5"></label><label>Rotation (°)<input id="angle" type="number" min="-360" max="360"></label><label>Scale<input id="scale" type="number" min=".1" max="6" step=".1"></label></div>
+<label><input type="checkbox" id="move-map"> Place object on locator map</label>
+<label>Tint <input id="tint" type="color" value="#ffffff"></label>
+<div class="buttons"><button id="apply" class="primary">Apply</button><button id="locate">Find in view</button><button id="hide">Hide</button><button id="restore">Restore object</button><button id="undo">Undo</button><button id="redo">Redo</button><button id="download-edits">Export edits</button><button id="load-edits">Import edits</button><input id="edit-file" type="file" accept=".json,application/json" hidden></div><p id="notice" role="status"></p></aside>
+<div class="mapbox"><canvas id="locator" width="256" height="256" aria-label="Aerial locator map, tap to walk to a location"></canvas><small>N ↑<span id="parcel-label"></span></small><details style="max-width:200px;font-size:12px"><summary>Ground &amp; sources</summary><p id="ground-info"></p><label><input type="checkbox" id="soil-layer"> Show soil units</label><p id="boundary-note"></p><p id="survey-source"></p></details></div><div id="pad" role="group" aria-label="Walk joystick"><b></b></div><div class="help" id="hint"></div></div>
+<script>
+/* SURVEY_DATA */
+window.flintPresentation={
+ inspectParts:true,retainFrame:true,maxPixelRatio:matchMedia("(pointer:coarse)").matches?1.1:1.6,
+ mount({canvas,inspection,scene,setView}){
+  const el=id=>document.getElementById(id), records=farmData.objects, clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+  const g=farmData.grid, span=(g.side-1)*g.step, xMin=g.westAxisMin, zMin=g.southAxisMin;
+  const xMax=xMin+span, zMax=zMin+span, clampX=x=>clamp(x,xMin+1,xMax-1), clampZ=z=>clamp(z,zMin+1,zMax-1);
+  for(const [field,id] of [["title","farm-title"],["location","farm-location"],["sources","survey-source"],["boundaryNote","boundary-note"]])el(id).textContent=farmData[field]||"";
+  document.title=farmData.title;el("parcel-label").textContent=farmData.parcel.length?" · address parcel":"";
+  const raw=Uint8Array.from(atob(farmData.heights),c=>c.charCodeAt(0)), dv=new DataView(raw.buffer);
+  function height(x,z){
+   const gx=clamp((x-xMin)/g.step,0,g.side-1.000001),gz=clamp((z-zMin)/g.step,0,g.side-1.000001),i=Math.floor(gx),j=Math.floor(gz),u=gx-i,v=gz-j;
+   const at=(a,b)=>dv.getUint16(2*(a+b*g.side),true)*.01;
+   return u+v<=1?at(i,j)*(1-u-v)+at(i+1,j)*u+at(i,j+1)*v:at(i+1,j+1)*(u+v-1)+at(i+1,j)*(1-v)+at(i,j+1)*(1-u);
+  }
+  let pos=[...farmData.start], yaw=Math.PI*.92, tilt=-.055, mode="walk",selected=Math.min(1,records.length-1),dirty=true,last=0,stick=[0,0];
+  const keys=new Set(), handles=new Map(), byId=new Map(records.map(r=>[r.id,r]));
+  const terrain=scene.find("Terrain"), walkSurface=scene.find("Walking surface");
+  records.forEach((r,i)=>{const handle=scene.find(r.id);if(handle>=0)handles.set(handle,i)});
+  const defaults=()=>({east:0,south:0,angle:0,scale:1,tint:"#ffffff",hidden:false});
+  function valid(e){return e&&["east","south","angle","scale"].every(k=>Number.isFinite(e[k]))&&Math.abs(e.east)<=350&&Math.abs(e.south)<=350&&Math.abs(e.angle)<=360&&e.scale>=.1&&e.scale<=6&&/^#[a-f0-9]{6}$/i.test(e.tint)&&typeof e.hidden==="boolean"}
+  const edits=new FlintSceneEdits(farmData.id,byId.keys(),(edit,id)=>{
+   if(!valid(edit))return false;
+   const r=byId.get(id), x=r.x-edit.east, z=r.z+edit.south;
+   return clampX(x)===x && clampZ(z)===z;
+  });
+  if(!edits.saved && farmData.id==="sunset-farm-amherst"){
+   try{
+    const old=JSON.parse(localStorage.getItem("flint-sunset-farm-v1")||"null");
+    if(old){
+     for(const r of records){const e=old[r.legacyIndex];if(e&&edits.validate(e,r.id))edits.values.set(r.id,e)}
+     edits.save();
+    }
+   }catch{}
+  }
+  const state=i=>edits.values.get(records[i]?.id)||defaults();
+  function anchor(i){const r=records[i],e=state(i);return [r.x-e.east,r.z+e.south]}
+  function inside(p,poly){let inside=false;for(let i=0,j=poly.length-1;i<poly.length;j=i++){const a=poly[i],b=poly[j];if((a[1]>p[1])!==(b[1]>p[1])&&p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0])inside=!inside}return inside}
+  function unitAt(p){return farmData.soils.find(unit=>unit.rings.reduce((yes,ring)=>inside(p,ring)!==yes,false))}
+  function groundText(p){const unit=unitAt(p);return Math.round((height(...p)+(farmData.verticalOffset||0))*10)/10+" m elevation · "+(unit?unit.name+" (USDA "+unit.symbol+")":"Soil unit unavailable")}
+  function blocked(p){return records.some((r,i)=>{
+   if(r.kind!==1||state(i).hidden)return false;
+   const [x,z]=anchor(i),e=state(i),a=e.angle*Math.PI/180,c=Math.cos(a),s=Math.sin(a),dx=p[0]-x,dz=p[1]-z;
+   return inside([r.x+(dx*c-dz*s)/e.scale,r.z+(dx*s+dz*c)/e.scale],r.footprint);
+  })}
+  const img=new Image();img.src=farmData.photo;img.onload=mini;
+  const blankPlan=()=>({gate:null,tank:null,route:[],fence:[]});
+  const planKey='flint-field-plans-v1/'+farmData.id;
+  let plans={A:blankPlan(),B:blankPlan()},plan=plans.A,planning=false;
+  function validPoint(p){return Array.isArray(p)&&p.length===2&&Number.isFinite(p[0])&&Number.isFinite(p[1])&&p[0]>=xMin&&p[0]<=xMax&&p[1]>=zMin&&p[1]<=zMax}
+  function validPlan(p){return p&&['tank','gate'].every(k=>p[k]===null||validPoint(p[k]))&&['fence','route'].every(k=>Array.isArray(p[k])&&p[k].length<=512&&p[k].every(validPoint))}
+  try{const stored=JSON.parse(localStorage.getItem(planKey));if(validPlan(stored?.A)&&validPlan(stored?.B)){plans=stored;plan=plans.A}}catch{}
+  const planHandles=new Map([[scene.find('Proposed gate'),'gate'],[scene.find('Proposed tank'),'tank']]);
+  const planUndo=[];
+  function distance(points){return points.slice(1).reduce((sum,p,i)=>sum+Math.hypot(p[0]-points[i][0],p[1]-points[i][1]),0)}
+  const pumpAudio=createFlintSpatialAudio(),pumpButton=el('listen-pump');
+  let pump=null;
+  function updatePump(){
+    pumpButton.disabled=!plan.tank;
+    if(plan.tank)pump?.setPosition(plan.tank[0],height(...plan.tank)+.65,plan.tank[1]);
+    else if(pump){pump.stop();pump=null}
+    pumpButton.textContent=pump?'Stop pump sound':'Listen to pump';
+    pumpButton.setAttribute('aria-pressed',String(Boolean(pump)));
+  }
+  pumpButton.onclick=()=>{
+    if(pump){pump.stop();pump=null}
+    else if(plan.tank){pumpAudio.wake();pump=pumpAudio.motor(plan.tank[0],height(...plan.tank)+.65,plan.tank[1],{frequency:59,gain:.1})}
+    updatePump();
+  };
+  function measure(){
+    updatePump();
+    el('plan-summary').textContent=['A','B'].map(k=>k+' · fence '+distance(plans[k].fence).toFixed(1)+' m · walk '+distance(plans[k].route).toFixed(1)+' m').join(' | ');
+    dirty=true;
+  }
+  function savePlan(){
+    let saved=true;
+    try{localStorage.setItem(planKey,JSON.stringify(plans));el('plan-save').textContent=''}
+    catch{saved=false;el('plan-save').textContent='Changes last for this visit.'}
+    measure();mini();return saved;
+  }
+  function planPoint(p){
+    const tool=el('plan-tool').value;
+    if((tool==='route'||tool==='fence')&&plan[tool].length>=512)return;
+    planUndo.push(JSON.stringify(plan));if(planUndo.length>30)planUndo.shift();
+    if(tool==='gate'||tool==='tank')plan[tool]=p;else plan[tool].push(p);
+    savePlan();
+  }
+  el('plan-panel').ontoggle=()=>{planning=el('plan-panel').open;el('farm-ui').classList.toggle('planning',planning);if(planning)el('move-map').checked=false;measure();mini()};
+  el('plan-slot').onchange=()=>{plan=plans[el('plan-slot').value];planUndo.length=0;measure();mini()};
+  el('plan-undo').onclick=()=>{if(planUndo.length){plan=JSON.parse(planUndo.pop());plans[el('plan-slot').value]=plan;savePlan()}};
+  function paintPlan(ctx,px,py){
+    for(const [k,color] of [['fence','#ffe17f'],['route','#4fdff1']]){
+      ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=2;
+      plan[k].forEach(([x,z],i)=>i?ctx.lineTo(px(x),py(z)):ctx.moveTo(px(x),py(z)));ctx.stroke();
+      for(const [x,z] of plan[k]){ctx.fillStyle=color;ctx.fillRect(px(x)-2,py(z)-2,4,4)}
+    }
+    for(const [k,symbol] of [['gate','G'],['tank','T']])if(plan[k]){
+      const [x,z]=plan[k];ctx.fillStyle='#143929';ctx.fillRect(px(x)-7,py(z)-8,14,16);ctx.fillStyle='white';ctx.font='13px system-ui';ctx.fillText(symbol,px(x)-5,py(z)+5);
+    }
+  }
+
+  let placement=null;
+  function mini(){
+   const ctx=el("locator").getContext("2d"),px=x=>(xMax-x)*256/span,py=z=>(z-zMin)*256/span;
+   if(img.complete&&img.naturalWidth)ctx.drawImage(img,0,0,256,256);
+   if(el("soil-layer").checked){
+    const colors=["#82cbb4","#e6c266","#d38178","#a9c96b","#a1abdf","#e9a875"];
+    farmData.soils.forEach((unit,i)=>{ctx.beginPath();unit.rings.forEach(ring=>{ring.forEach(([x,z],j)=>j?ctx.lineTo(px(x),py(z)):ctx.moveTo(px(x),py(z)));ctx.closePath()});ctx.fillStyle=colors[i%colors.length]+"95";ctx.fill("evenodd");ctx.strokeStyle="#fcf6d4";ctx.lineWidth=.6;ctx.stroke()});
+   }
+   ctx.beginPath();farmData.parcel.forEach(([x,z],i)=>i?ctx.lineTo(px(x),py(z)):ctx.moveTo(px(x),py(z)));ctx.closePath();ctx.strokeStyle="#f3e595";ctx.lineWidth=1.5;ctx.stroke();
+   if(records[selected]&&!el("editor").hidden){
+    const [x,z]=placement?.point||anchor(selected);ctx.beginPath();ctx.arc(px(x),py(z),5,0,Math.PI*2);ctx.fillStyle="#ed9428";ctx.fill();ctx.strokeStyle="#fff";ctx.lineWidth=2;ctx.stroke();
+   }
+   paintPlan(ctx,px,py);
+   ctx.save();ctx.translate(px(pos[0]),py(pos[1]));ctx.rotate(Math.PI+yaw);ctx.beginPath();ctx.moveTo(0,-9);ctx.lineTo(5,5);ctx.lineTo(0,3);ctx.lineTo(-5,5);ctx.closePath();ctx.fillStyle="white";ctx.strokeStyle="#254332";ctx.lineWidth=2;ctx.fill();ctx.stroke();ctx.restore();
+  }
+  el("soil-layer").onchange=mini;
+  el("ground-info").parentElement.ontoggle=()=>{el("ground-info").textContent=groundText(pos)};
+  function view(){
+   if(mode==="walk"){const y=height(...pos)+1.68,cp=Math.cos(tilt);setView([pos[0],y,pos[1]],[pos[0]+Math.sin(yaw)*cp,y+Math.sin(tilt),pos[1]+Math.cos(yaw)*cp]);}
+   else {const cx=xMin+span/2,cz=zMin+span/2,y=height(cx,cz),d=span*.97*Math.max(1,canvas.clientHeight/canvas.clientWidth);setView([cx,y+d,cz+.02],[cx,y,cz],{minDistance:d,maxDistance:d})}
+   dirty=true;mini();if(el("ground-info").parentElement.open)el("ground-info").textContent=groundText(pos);
+  }
+  let scanPreview=null, scanRequest=0;
+  function placeScan(){
+    if(!scanPreview)return;
+    const x=clampX(pos[0]+2*Math.sin(yaw)),z=clampZ(pos[1]+2*Math.cos(yaw));
+    scanPreview.setPosition(x,height(x,z)+scanPreview.sourceSize[1]/2,z);
+    tilt=-.42;setMode("walk");
+  }
+  el("place-scan").onclick=placeScan;
+  el("clear-scan").onclick=()=>{
+    ++scanRequest;scanPreview?.remove();scanPreview=null;el("farm-scan").value="";
+    el("clear-scan").disabled=el("place-scan").disabled=true;el("scan-size").textContent="";
+  };
+  el("farm-shelf").onclick=async()=>{
+    try{const {chooseAsset}=await import('./scan/asset-shelf.mjs');const selected=await chooseAsset();if(selected)await openFarmModel(selected.file)}
+    catch(error){el("scan-size").textContent=error.message}
+  };
+  el("farm-scan").onchange=()=>openFarmModel(el("farm-scan").files[0]);
+  async function openFarmModel(file){
+    if(!file)return;
+    const ticket=++scanRequest,output=el("scan-size");output.textContent="Loading scan…";
+    try{
+      const next=await window.flintViewer.loadModel(file,{fitSize:1});
+      if(scanRequest!==ticket){next.remove();return}
+      next.setScale(Math.max(...next.sourceSize));scanPreview?.remove();scanPreview=next;
+      el("clear-scan").disabled=el("place-scan").disabled=false;
+      output.textContent=next.sourceSize.map(v=>v.toFixed(3)).join(" × ")+" m · GLB dimensions";
+      placeScan();
+    }catch(error){if(scanRequest===ticket)output.textContent=error.message}
+  };
+  function setMode(m){walkControls.reset();mode=m;if(m==="walk")canvas.focus({preventScroll:true});el("walk").setAttribute("aria-pressed",m==="walk");el("map").setAttribute("aria-pressed",m==="map");el("pad").hidden=m!=="walk";el("hint").textContent=m==="map"?"Tap the locator to walk there · Tap an object to edit":matchMedia("(pointer:coarse)").matches?"Joystick to walk · Drag to look":"WASD to walk · Drag to look · Click an object to edit";view()}
+  el("walk").onclick=()=>setMode("walk");el("map").onclick=()=>setMode("map");
+  function panel(show){el("editor").hidden=!show;el("edit").setAttribute("aria-pressed",String(show));if(show)fill();mini()}
+  el("edit").onclick=()=>panel(el("editor").hidden);
+  function options(){const q=el("search").value.toLowerCase();const items=records.flatMap((r,i)=>r.name.toLowerCase().includes(q)?[new Option(r.name,i)]:[]);el("object").replaceChildren(...items);if(items.length){if(!items.some(o=>+o.value===selected))selected=+items[0].value;el("object").value=String(selected)}}
+  function fill(){
+   const e=state(selected);for(const k of ["east","south","angle","scale","tint"])el(k).value=e[k];el("hide").textContent=e.hidden?"Show":"Hide";
+   el("basis").textContent=records[selected]?.source||["","Mapped footprint. Roof, siding and openings are estimated.","Field traced from imagery. Planting and spacing are illustrative.","Canopy belt traced from imagery. Stem and crown are illustrative."][records[selected]?.kind]||"";
+   mini();el("object-ground").textContent=records[selected]?groundText(anchor(selected)):"";
+   el("undo").disabled=!edits.past.length;el("redo").disabled=!edits.future.length;
+   for(const k of ["apply","hide","restore","locate"])el(k).disabled=!el("object").options.length;
+  }
+  function select(i){selected=i;el("search").value="";options();panel(true);el("notice").textContent="";dirty=true}
+  el("search").oninput=()=>{options();fill()};el("object").onchange=()=>{selected=+el("object").value;fill();el("notice").textContent="";dirty=true};
+  function refresh(){fill();dirty=true;mini()}
+  function change(e){
+   try{edits.change(records[selected].id,e);el("notice").textContent=edits.saved?"Saved on this device.":"Edited for this visit."}
+   catch(error){el("notice").textContent=error.message}
+   refresh();
+  }
+  el("load-edits").onclick=()=>el("edit-file").click();
+  edits.bindFiles(el("download-edits"),el("edit-file"),el("notice"),refresh,{
+    serialize(){
+      return JSON.stringify({...JSON.parse(edits.serialize()),fieldPlans:{version:1,active:el('plan-slot').value,A:plans.A,B:plans.B}},null,2);
+    },
+    restore(contents){
+      const overrides=edits.decode(contents); // Includes the property ID and every object override.
+      const incoming=JSON.parse(contents).fieldPlans;
+      if(incoming!==undefined && (incoming?.version!==1 || !['A','B'].includes(incoming.active) ||
+          !validPlan(incoming.A) || !validPlan(incoming.B)))throw Error('Invalid field layouts. Choose a valid farm edits file.');
+      edits.replace(overrides);
+      if(incoming===undefined)return edits.saved;
+      plans={A:incoming.A,B:incoming.B};plan=plans[incoming.active];el('plan-slot').value=incoming.active;
+      planUndo.length=0;return savePlan() && edits.saved;
+    }
+  });
+  el("apply").onclick=()=>{const e={...state(selected),tint:el("tint").value};for(const k of ["east","south","angle","scale"])e[k]=el(k).valueAsNumber;if(!valid(e)){el("notice").textContent="Enter a value within each control’s range.";return}change(e)};
+  el("hide").onclick=()=>change({...state(selected),hidden:!state(selected).hidden});el("restore").onclick=()=>change(null);
+  for(const action of ["undo","redo"])el(action).onclick=()=>{edits[action]();el("notice").textContent="";refresh()};
+  function walkTo(p){if(blocked(p))return false;pos=p;setMode("walk");return true}
+  el("locate").onclick=()=>{const [x,z]=anchor(selected);for(const d of [9,16,27,44])for(let j=0;j<8;j++){const a=j*Math.PI/4,p=[clampX(x+d*Math.sin(a)),clampZ(z+d*Math.cos(a))];if(walkTo(p)){yaw=Math.atan2(x-p[0],z-p[1]);tilt=.03;view();return}}};
+  const locator=el("locator"), editingMap=()=>!el("editor").hidden&&el("move-map").checked&&records[selected];
+  function pointOnLocator(e){
+   const rect=locator.getBoundingClientRect();
+   return [clampX(xMax-(e.clientX-rect.left)/rect.width*span),clampZ(zMin+(e.clientY-rect.top)/rect.height*span)];
+  }
+  locator.onclick=e=>{if(planning&&!el("editor").hidden)planPoint(pointOnLocator(e));else if(!editingMap())walkTo(pointOnLocator(e))};
+  locator.onpointerdown=e=>{
+   if(planning||!editingMap()||e.button!==0||placement)return;
+   locator.setPointerCapture(e.pointerId);placement={id:e.pointerId,point:pointOnLocator(e)};mini();
+  };
+  locator.onpointermove=e=>{if(placement?.id===e.pointerId){placement.point=pointOnLocator(e);mini()}};
+  locator.onpointerup=e=>{
+   if(placement?.id!==e.pointerId)return;
+   placement=null;
+   const [x,z]=pointOnLocator(e),r=records[selected];change({...state(selected),east:r.x-x,south:z-r.z});
+  };
+  locator.onlostpointercapture=locator.onpointercancel=()=>{placement=null;mini()};
+  const walkControls=createFlintWalkControls({
+   surface:canvas,pad:el("pad"),
+   onLook(dx,dy){if(mode==="walk"){yaw+=dx*.004;tilt=clamp(tilt-dy*.004,-1.35,1.35);view()}},
+   onTap(x,y){const b=canvas.getBoundingClientRect(),handle=inspection?.pickAt((x-b.left)/b.width,(y-b.top)/b.height);if(handles.has(handle))select(handles.get(handle))},
+   onStick(x,y){stick=[x,y];el("pad").firstChild.style.transform=x||y?"translate("+x*26+"px,"+-y*26+"px)":""},
+   onReset(){keys.clear()}
+  });
+  const movement=new Set(["KeyW","KeyA","KeyS","KeyD","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","ShiftLeft","ShiftRight"]);
+  window.addEventListener("keydown",e=>{if(mode==="walk"&&movement.has(e.code)&&!e.target.closest?.("input,select,textarea,button")){keys.add(e.code);e.preventDefault();e.stopPropagation()}},{capture:true});
+  window.addEventListener("keyup",e=>keys.delete(e.code));
+  function tick(t){const dt=Math.min(.08,(t-last)/1000);last=t;
+   let f=stick[1]+Number(keys.has("KeyW")||keys.has("ArrowUp"))-Number(keys.has("KeyS")||keys.has("ArrowDown")),r=stick[0]+Number(keys.has("KeyD")||keys.has("ArrowRight"))-Number(keys.has("KeyA")||keys.has("ArrowLeft"));
+   if(mode==="walk"&&(f||r)){const d=dt*(keys.has("ShiftLeft")||keys.has("ShiftRight")?8:3.4)/Math.max(1,Math.hypot(f,r)),x=clampX(pos[0]+d*(f*Math.sin(yaw)+r*Math.cos(yaw))),z=clampZ(pos[1]+d*(f*Math.cos(yaw)-r*Math.sin(yaw)));
+    if(!blocked([x,pos[1]]))pos[0]=x;if(!blocked([pos[0],z]))pos[1]=z;view()}
+   requestAnimationFrame(tick);
+  }
+  options();setMode("walk");new ResizeObserver(view).observe(canvas);requestAnimationFrame(tick);
+  return {needsRender:()=>dirty,update(){dirty=false},draw(draw,handle){
+   if(planHandles.has(handle)){
+     const point=plan[planHandles.get(handle)];if(!point)return null;
+     const [x,z]=point;return {...draw,matrix:FlintSceneEdits.transform(draw.matrix,0,1,[x,height(x,z)+100,z])};
+   }
+   if(handle===terrain)return mode==="map"?draw:null;
+   if(handle===walkSurface)return mode==="walk"?draw:null;
+   const i=handles.get(handle);
+   if(i===undefined)return draw;
+   const r=records[i],e=edits.values.get(r.id);
+   if(!e||e.hidden)return e?null:draw;
+   const [x,z]=anchor(i),matrix=FlintSceneEdits.transform(draw.matrix,e.angle*Math.PI/180,e.scale,[-e.east,height(x,z)-height(r.x,r.z),e.south]);
+   return {...draw,matrix,color:[1,3,5].map((k,j)=>draw.color[j]*(parseInt(e.tint.slice(k,k+2),16)/255)**2.2)};
+  }};
+ }
+};
+</script>

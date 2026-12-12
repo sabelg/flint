@@ -233,6 +233,9 @@ struct EvdevGamepad(Movable):
     var released_first: Array[Bool, PAD_CONTROLS]
     var events_processed: UInt64
     var device_gen: UInt64
+    var dev_major: Int
+    var dev_minor: Int
+    var paused: Bool
 
     def __init__(out self):
         self.fd = -1
@@ -255,6 +258,9 @@ struct EvdevGamepad(Movable):
         self.released_first = Array[Bool, PAD_CONTROLS](fill=False)
         self.events_processed = 0
         self.device_gen = 0
+        self.dev_major = -1
+        self.dev_minor = -1
+        self.paused = False
 
     def __moveinit__(out self, deinit existing: Self):
         self.fd = existing.fd
@@ -277,11 +283,17 @@ struct EvdevGamepad(Movable):
         self.released_first = existing.released_first^
         self.events_processed = existing.events_processed
         self.device_gen = existing.device_gen
+        self.dev_major = existing.dev_major
+        self.dev_minor = existing.dev_minor
+        self.paused = existing.paused
         existing.fd = -1
         existing.writable = False
         existing.connected = False
         existing.ff_effect_id = -1
         existing.device_gen = 0
+        existing.dev_major = -1
+        existing.dev_minor = -1
+        existing.paused = False
 
     def __deinit__(deinit self):
         self.close()
@@ -477,6 +489,80 @@ struct EvdevGamepad(Movable):
         self.feed_raw_evdev_event(ev_type, ev_code, ev_val)
         return True
 
+    def adopt_fd(
+        mut self,
+        fd: Int,
+        dev_path: String,
+        is_rw: Bool = True,
+        major: Int = -1,
+        minor: Int = -1,
+    ) -> Bool:
+        """Adopts an already-open `/dev/input/eventN` fd (e.g., from `LogindSession.take_device`).
+        On False return, the caller retains ownership of `fd`."""
+        if fd < 0:
+            return False
+        # Check EV_KEY + EV_ABS capability bits and BTN_GAMEPAD (0x130) bit
+        var ev_bits = List[UInt8](length=8, fill=0)
+        var key_bits = List[UInt8](length=96, fill=0)
+        var abs_bits = List[UInt8](length=8, fill=0)
+        if external_call["ioctl", Int32](Int32(fd), EVIOCGBIT_EV_8, ev_bits.unsafe_ptr()) < 0:
+            return False
+        var has_key = (Int(ev_bits[0]) & (1 << Int(EV_KEY))) != 0
+        var has_abs = (Int(ev_bits[0]) & (1 << Int(EV_ABS))) != 0
+        if not has_key or not has_abs:
+            return False
+
+        _ = external_call["ioctl", Int32](Int32(fd), EVIOCGBIT_KEY_96, key_bits.unsafe_ptr())
+        _ = external_call["ioctl", Int32](Int32(fd), EVIOCGBIT_ABS_8, abs_bits.unsafe_ptr())
+        var btn_south_byte = BTN_SOUTH >> 3
+        var btn_south_mask = 1 << (BTN_SOUTH & 7)
+        if btn_south_byte >= len(key_bits) or (Int(key_bits[btn_south_byte]) & btn_south_mask) == 0:
+            return False
+
+        # Read device name and filter out IMU/Motion Sensor & Touchpad sub-nodes
+        var name_buf = List[UInt8](length=128, fill=0)
+        _ = external_call["ioctl", Int32](Int32(fd), EVIOCGNAME_128, name_buf.unsafe_ptr())
+        var name_bytes = List[UInt8]()
+        for b in name_buf:
+            if b == 0:
+                break
+            name_bytes.append(b)
+        var dev_name = String(unsafe_from_utf8=name_bytes)
+        if "Motion Sensors" in dev_name or "Touchpad" in dev_name:
+            return False
+
+        # Read EVIOCGID (8 bytes: bustype, vendor, product, version)
+        var id_buf = List[UInt8](length=8, fill=0)
+        _ = external_call["ioctl", Int32](Int32(fd), EVIOCGID, id_buf.unsafe_ptr())
+        self.close()
+        self.bustype = _read_u16_le(id_buf, 0)
+        var vid = _read_u16_le(id_buf, 2)
+        var pid = _read_u16_le(id_buf, 4)
+        self.version = _read_u16_le(id_buf, 6)
+
+        self.fd = fd
+        self.writable = is_rw
+        self.path = dev_path
+        self.dev_major = major
+        self.dev_minor = minor
+        self.paused = False
+        self.set_vendor_product(vid, pid, dev_name)
+
+        # Query EVIOCGABS (24 bytes: value, min, max, fuzz, flat, resolution) for all supported ABS axes
+        var abs_buf = List[UInt8](length=24, fill=0)
+        for ax in range(EVDEV_ABS_SLOTS):
+            var ax_byte = ax >> 3
+            var ax_mask = 1 << (ax & 7)
+            if ax_byte < len(abs_bits) and (Int(abs_bits[ax_byte]) & ax_mask) != 0:
+                if external_call["ioctl", Int32](Int32(fd), EVIOCGABS_BASE + UInt64(ax), abs_buf.unsafe_ptr()) == 0:
+                    var cur_v = Int(_read_i32_le(abs_buf, 0))
+                    var mn_v = Int(_read_i32_le(abs_buf, 4))
+                    var mx_v = Int(_read_i32_le(abs_buf, 8))
+                    var fz_v = Int(_read_i32_le(abs_buf, 12))
+                    var fl_v = Int(_read_i32_le(abs_buf, 16))
+                    self.configure_abs_axis(ax, mn_v, mx_v, fz_v, fl_v, cur_v)
+        return True
+
     def open_device(mut self, dev_path: String) -> Bool:
         """Opens `/dev/input/eventN` (`O_RDWR | O_NONBLOCK`, fallback `O_RDONLY | O_NONBLOCK`),
         verifies gamepad capability bits (`BTN_SOUTH` + `EV_ABS`), and reads `EVIOCGID` + `EVIOCGABS`."""
@@ -489,68 +575,9 @@ struct EvdevGamepad(Movable):
             is_rw = False
         if fd_rw < 0:
             return False
-
-        # Check EV_KEY + EV_ABS capability bits and BTN_GAMEPAD (0x130) bit
-        var ev_bits = List[UInt8](length=8, fill=0)
-        var key_bits = List[UInt8](length=96, fill=0)
-        var abs_bits = List[UInt8](length=8, fill=0)
-        if external_call["ioctl", Int32](Int32(fd_rw), EVIOCGBIT_EV_8, ev_bits.unsafe_ptr()) < 0:
+        if not self.adopt_fd(fd_rw, dev_path, is_rw=is_rw):
             close_fd(fd_rw)
             return False
-        var has_key = (Int(ev_bits[0]) & (1 << Int(EV_KEY))) != 0
-        var has_abs = (Int(ev_bits[0]) & (1 << Int(EV_ABS))) != 0
-        if not has_key or not has_abs:
-            close_fd(fd_rw)
-            return False
-
-        _ = external_call["ioctl", Int32](Int32(fd_rw), EVIOCGBIT_KEY_96, key_bits.unsafe_ptr())
-        _ = external_call["ioctl", Int32](Int32(fd_rw), EVIOCGBIT_ABS_8, abs_bits.unsafe_ptr())
-        var btn_south_byte = BTN_SOUTH >> 3
-        var btn_south_mask = 1 << (BTN_SOUTH & 7)
-        if btn_south_byte >= len(key_bits) or (Int(key_bits[btn_south_byte]) & btn_south_mask) == 0:
-            close_fd(fd_rw)
-            return False
-
-        # Read device name and filter out IMU/Motion Sensor & Touchpad sub-nodes
-        var name_buf = List[UInt8](length=128, fill=0)
-        _ = external_call["ioctl", Int32](Int32(fd_rw), EVIOCGNAME_128, name_buf.unsafe_ptr())
-        var name_bytes = List[UInt8]()
-        for b in name_buf:
-            if b == 0:
-                break
-            name_bytes.append(b)
-        var dev_name = String(unsafe_from_utf8=name_bytes)
-        if "Motion Sensors" in dev_name or "Touchpad" in dev_name:
-            close_fd(fd_rw)
-            return False
-
-        # Read EVIOCGID (8 bytes: bustype, vendor, product, version)
-        var id_buf = List[UInt8](length=8, fill=0)
-        _ = external_call["ioctl", Int32](Int32(fd_rw), EVIOCGID, id_buf.unsafe_ptr())
-        self.bustype = _read_u16_le(id_buf, 0)
-        var vid = _read_u16_le(id_buf, 2)
-        var pid = _read_u16_le(id_buf, 4)
-        self.version = _read_u16_le(id_buf, 6)
-
-        self.fd = fd_rw
-        self.writable = is_rw
-        self.path = dev_path
-        self.set_vendor_product(vid, pid, dev_name)
-
-        # Query EVIOCGABS (24 bytes: value, min, max, fuzz, flat, resolution) for all supported ABS axes
-        var abs_buf = List[UInt8](length=24, fill=0)
-        for ax in range(EVDEV_ABS_SLOTS):
-            var ax_byte = ax >> 3
-            var ax_mask = 1 << (ax & 7)
-            if ax_byte < len(abs_bits) and (Int(abs_bits[ax_byte]) & ax_mask) != 0:
-                if external_call["ioctl", Int32](Int32(fd_rw), EVIOCGABS_BASE + UInt64(ax), abs_buf.unsafe_ptr()) == 0:
-                    var cur_v = Int(_read_i32_le(abs_buf, 0))
-                    var mn_v = Int(_read_i32_le(abs_buf, 4))
-                    var mx_v = Int(_read_i32_le(abs_buf, 8))
-                    var fz_v = Int(_read_i32_le(abs_buf, 12))
-                    var fl_v = Int(_read_i32_le(abs_buf, 16))
-                    self.configure_abs_axis(ax, mn_v, mx_v, fz_v, fl_v, cur_v)
-
         return True
 
     def close(mut self):
@@ -564,6 +591,9 @@ struct EvdevGamepad(Movable):
         self.writable = False
         self.path = ""
         self.ff_effect_id = -1
+        self.dev_major = -1
+        self.dev_minor = -1
+        self.paused = False
         for i in range(8):
             self.axes[i] = 0.0
         for i in range(PAD_CONTROLS):
@@ -775,6 +805,48 @@ struct EvdevHub(Movable):
 
     def discover_initial(mut self) -> Int:
         return self.scan_devices()
+
+    def adopt_fd(
+        mut self,
+        fd: Int,
+        dev_path: String,
+        major: Int = -1,
+        minor: Int = -1,
+        is_rw: Bool = True,
+    ) -> Bool:
+        """Adopts a logind-arbitrated `/dev/input/eventN` gamepad fd into the first free slot."""
+        if fd < 0 or self._is_path_open(dev_path):
+            return False
+        for s in range(len(self.pads)):
+            if not self.pads[s].connected:
+                return self.pads[s].adopt_fd(fd, dev_path, is_rw=is_rw, major=major, minor=minor)
+        return False
+
+    def pause_device(mut self, major: Int, minor: Int) -> Bool:
+        """Pauses a logind-owned gamepad on VT switch, closing its revoked fd while retaining slot metadata."""
+        if major < 0 or minor < 0:
+            return False
+        for s in range(len(self.pads)):
+            if self.pads[s].dev_major == major and self.pads[s].dev_minor == minor:
+                if self.pads[s].fd >= 0:
+                    close_fd(self.pads[s].fd)
+                    self.pads[s].fd = -1
+                self.pads[s].paused = True
+                return True
+        return False
+
+    def resume_device(mut self, major: Int, minor: Int, new_fd: Int) -> Bool:
+        """Re-adopts a resumed logind fd for a paused gamepad slot on VT return."""
+        if major < 0 or minor < 0 or new_fd < 0:
+            return False
+        for s in range(len(self.pads)):
+            if self.pads[s].dev_major == major and self.pads[s].dev_minor == minor:
+                if self.pads[s].fd >= 0 and self.pads[s].fd != new_fd:
+                    close_fd(self.pads[s].fd)
+                self.pads[s].fd = new_fd
+                self.pads[s].paused = False
+                return True
+        return False
 
     def connected_count(self) -> Int:
         var count = 0

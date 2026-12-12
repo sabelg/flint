@@ -8,24 +8,39 @@ Provides:
 - `HotReloadHost`: loads, steps, hot-swaps, and unloads `.so` plugins via `dl_open` / `dl_sym` /
   `dl_close` while keeping `World` and `Resources` 100% intact across reloads.
 """
+from std.atomic import Atomic, Ordering
 from std.collections import List
-from std.ffi import external_call
+from std.ffi import external_call, _Global
 from std.math import isfinite, max
 from std.sys import size_of
+from std.sys.info import CompilationTarget
 from flint.core.crash import elf_build_id
+from flint.core.memory import _mmap_anon, _OS_PAGE_BYTES
 from flint.core.serial import BlobReader, BlobWriter, fourcc
+from flint.core.jobs import JobPool
 from flint.ecs.world import (
     BitSet256,
+    ComponentBitSet,
     Entity,
+    ParallelCommands,
     STORAGE_SPARSE,
     STORAGE_TABLE,
     World,
     comp_hash64,
     comp_hash64_str,
 )
-from flint.app.engine_app import Resource, Resources
+from flint.app.engine_app import FrameTime, Resource, Resources, Schedule
 from flint.platform.dynlib import dl_open, dl_sym, dl_close, dl_error, RTLD_NOW, RTLD_LOCAL
-from flint.platform.os import close_fd, file_size, get_time, open_path_fd, open_read, remove_file, rename_file
+from flint.platform.os import (
+    close_fd,
+    env_now,
+    file_size,
+    get_time,
+    open_path_fd,
+    open_read,
+    remove_file,
+    rename_file,
+)
 
 comptime FLINT_PLUGIN_API_VERSION: UInt32 = 2
 comptime FLINT_PLUGIN_API_V2_MAGIC: UInt32 = 0x32415046  # "FPA2"
@@ -270,12 +285,16 @@ struct PodSchemaRegistryResource(Resource, Movable):
     var epoch: UInt64
     var refusal_count: Int
     var last_refusal: String
+    var migration_count: Int
+    var last_migrated_entities: Int
 
     def __init__(out self):
         self.schemas = List[PodComponentSchema]()
         self.epoch = 0
         self.refusal_count = 0
         self.last_refusal = ""
+        self.migration_count = 0
+        self.last_migrated_entities = 0
 
     def _refuse(mut self, reason: String) -> Bool:
         self.refusal_count += 1
@@ -287,6 +306,78 @@ struct PodSchemaRegistryResource(Resource, Movable):
             if self.schemas[i].name == name:
                 return i
         return -1
+
+    def migrate_schema_in_world(
+        mut self, mut world: World, schema: PodComponentSchema
+    ) -> Int:
+        """Registers `schema` or live-migrates an existing POD schema by field name, kind, and size
+        across all live entities in `world`. Returns the component `type_id`, or `-1` on refusal."""
+        if not schema.validate():
+            _ = self._refuse("invalid POD schema '" + schema.name + "'")
+            return -1
+        var idx = self.find_schema(schema.name)
+        if idx >= 0:
+            ref old = self.schemas[idx]
+            if old.matches_layout(schema):
+                return world.register_pod_component(
+                    schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
+                )
+            if old.storage_mode != schema.storage_mode:
+                _ = self._refuse(
+                    "POD schema '" + schema.name + "' changed storage mode (table <-> sparse)"
+                )
+                return -1
+            var tid = world.find_component_by_hash(schema.component_hash)
+            if tid < 0:
+                tid = world.register_pod_component(
+                    schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
+                )
+                if tid < 0:
+                    _ = self._refuse("failed to register migrated POD schema '" + schema.name + "'")
+                    return -1
+            else:
+                var src_offs = List[Int]()
+                var dst_offs = List[Int]()
+                var f_sizes = List[Int]()
+                for ni in range(len(schema.fields)):
+                    ref nf = schema.fields[ni]
+                    for oi in range(len(old.fields)):
+                        ref of = old.fields[oi]
+                        if of.name == nf.name and of.kind == nf.kind and of.size == nf.size:
+                            src_offs.append(of.offset)
+                            dst_offs.append(nf.offset)
+                            f_sizes.append(nf.size)
+                            break
+                var moved = world.migrate_pod_component(
+                    tid, schema.byte_size, schema.alignment, src_offs, dst_offs, f_sizes
+                )
+                if moved < 0:
+                    _ = self._refuse("live POD migration failed for '" + schema.name + "'")
+                    return -1
+                self.migration_count += 1
+                self.last_migrated_entities = moved
+            self.schemas[idx] = schema.copy()
+            self.epoch += 1
+            return tid
+
+        for i in range(len(self.schemas)):
+            if (
+                self.schemas[i].component_hash == schema.component_hash
+                or self.schemas[i].schema_fourcc == schema.schema_fourcc
+            ):
+                _ = self._refuse(
+                    "POD schema '" + schema.name + "' collides with '" + self.schemas[i].name + "'"
+                )
+                return -1
+        var tid = world.register_pod_component(
+            schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
+        )
+        if tid < 0:
+            _ = self._refuse("POD component '" + schema.name + "' conflicted with World component table")
+            return -1
+        self.schemas.append(schema.copy())
+        self.epoch += 1
+        return tid
 
     def register_schema(mut self, schema: PodComponentSchema) -> Bool:
         """Registers `schema`; refusals bump `refusal_count` and set `last_refusal` so the hot-reload
@@ -412,20 +503,6 @@ def _host_register_pod_schema(
     try:
         var schema = PodComponentSchema.decode_bytes(buf^)
         ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-        var tid = world.register_pod_component(
-            schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
-        )
-        if tid < 0:
-            if res_addr != 0:
-                ref res_r = Pointer[Resources, MutAnyOrigin](unsafe_from_address=res_addr)[unsafe_offset=0]
-                if not res_r.has[PodSchemaRegistryResource]():
-                    res_r.insert[PodSchemaRegistryResource](PodSchemaRegistryResource())
-                var reg_r = res_r.get_ptr_mut[PodSchemaRegistryResource]()
-                if reg_r:
-                    _ = reg_r.value()[unsafe_offset=0]._refuse(
-                        "POD component '" + schema.name + "' changed byte size or storage mode"
-                    )
-            return -1
         if res_addr != 0:
             ref res = Pointer[Resources, MutAnyOrigin](unsafe_from_address=res_addr)[unsafe_offset=0]
             if not res.has[PodSchemaRegistryResource]():
@@ -433,9 +510,10 @@ def _host_register_pod_schema(
             var reg_ptr = res.get_ptr_mut[PodSchemaRegistryResource]()
             if not reg_ptr:
                 return -1
-            if not reg_ptr.value()[unsafe_offset=0].register_schema(schema):
-                return -1
-        return tid
+            return reg_ptr.value()[unsafe_offset=0].migrate_schema_in_world(world, schema)
+        return world.register_pod_component(
+            schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
+        )
     except:
         return -1
 
@@ -540,11 +618,127 @@ struct FlintPluginApiV2(Copyable, ImplicitlyCopyable, Movable):
         return tid
 
 
+comptime _HR_O_WRONLY: Int32 = 1
+comptime _HR_O_CREAT: Int32 = 0o100
+comptime _HR_O_EXCL: Int32 = 0o200
+comptime _HR_O_CLOEXEC: Int32 = 0o2000000
+comptime _HR_O_NOFOLLOW: Int32 = 0o400000 if CompilationTarget.is_x86() else 0o100000
+comptime _HR_STAT_MODE_OFF: Int = 24 if CompilationTarget.is_x86() else 16
+comptime _HR_STAT_UID_OFF: Int = 28 if CompilationTarget.is_x86() else 24
+comptime _HR_S_IFMT: UInt32 = 0o170000
+comptime _HR_S_IFDIR: UInt32 = 0o040000
+
+
+def _lstat_mode_uid(path: String) -> Tuple[Bool, UInt32, UInt32]:
+    if path.byte_length() == 0:
+        return (False, UInt32(0), UInt32(0))
+    var owned = path
+    var buf = List[UInt8](length=256, fill=0)
+    if external_call["lstat", Int32](owned.as_c_string_span(), buf.unsafe_ptr()) != 0:
+        _ = len(buf)
+        return (False, UInt32(0), UInt32(0))
+    var base = Int(buf.unsafe_ptr())
+    var mode = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=base + _HR_STAT_MODE_OFF)[unsafe_offset=0]
+    var uid = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=base + _HR_STAT_UID_OFF)[unsafe_offset=0]
+    _ = len(buf)
+    return (True, mode, uid)
+
+
+def _is_private_dir(path: String, my_uid: UInt32) -> Bool:
+    var st = _lstat_mode_uid(path)
+    if not st[0]:
+        return False
+    return (st[1] & _HR_S_IFMT) == _HR_S_IFDIR and st[2] == my_uid and (st[1] & UInt32(0o077)) == UInt32(0)
+
+
+def _mkdir_dir_if_missing(path: String, mode: Int32) -> Bool:
+    var owned = path
+    var rc = external_call["mkdirat", Int32](Int32(-100), owned.as_c_string_span(), mode)
+    if rc == 0:
+        return True
+    var err_ptr = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()
+    return Int(err_ptr[unsafe_offset=0]) == 17  # EEXIST
+
+
+def _ensure_private_dir(path: String, my_uid: UInt32) -> Bool:
+    if not _mkdir_dir_if_missing(path, Int32(0o700)):
+        return False
+    var st = _lstat_mode_uid(path)
+    if not st[0] or (st[1] & _HR_S_IFMT) != _HR_S_IFDIR or st[2] != my_uid:
+        return False
+    if (st[1] & UInt32(0o077)) != UInt32(0) or (st[1] & UInt32(0o700)) != UInt32(0o700):
+        var owned = path
+        if external_call["chmod", Int32](owned.as_c_string_span(), UInt32(0o700)) != 0:
+            return False
+    return _is_private_dir(path, my_uid)
+
+
+def _strip_trailing_slash(path: String) -> String:
+    var cur = path
+    while cur.byte_length() > 1 and cur.endswith("/"):
+        var trimmed = String(cur[byte=0 : cur.byte_length() - 1])
+        cur = trimmed^
+    return cur^
+
+
+def _ensure_private_hotreload_dir() -> String:
+    """Returns a verified `0700` user-private staging directory (`$XDG_RUNTIME_DIR/flint-<uid>/hotreload`
+    or `$HOME/.cache/flint/hotreload`, never world-writable `/tmp`)."""
+    var my_uid = external_call["getuid", UInt32]()
+    var xdg = _strip_trailing_slash(env_now("XDG_RUNTIME_DIR"))
+    if xdg.byte_length() > 1 and xdg.startswith("/") and xdg != "/tmp" and not xdg.startswith("/tmp/"):
+        var xst = _lstat_mode_uid(xdg)
+        if xst[0] and (xst[1] & _HR_S_IFMT) == _HR_S_IFDIR:
+            var parent = xdg + "/flint-" + String(Int(my_uid))
+            var leaf = parent + "/hotreload"
+            if _ensure_private_dir(parent, my_uid) and _ensure_private_dir(leaf, my_uid):
+                return leaf^
+    var home = _strip_trailing_slash(env_now("HOME"))
+    if home.byte_length() > 1 and home.startswith("/") and home != "/tmp" and not home.startswith("/tmp/"):
+        var hst = _lstat_mode_uid(home)
+        if hst[0] and (hst[1] & _HR_S_IFMT) == _HR_S_IFDIR:
+            var cache = home + "/.cache"
+            if _mkdir_dir_if_missing(cache, Int32(0o700)):
+                var cst = _lstat_mode_uid(cache)
+                if cst[0] and (cst[1] & _HR_S_IFMT) == _HR_S_IFDIR:
+                    var parent = cache + "/flint"
+                    var leaf = parent + "/hotreload"
+                    if _ensure_private_dir(parent, my_uid) and _ensure_private_dir(leaf, my_uid):
+                        return leaf^
+    return String("")
+
+
+def _sanitize_stage_basename(raw_prefix: String) -> String:
+    var slash = raw_prefix.rfind("/")
+    var name = String(raw_prefix[byte=slash + 1 : raw_prefix.byte_length()]) if slash >= 0 else raw_prefix
+    if name.byte_length() == 0 or name == "." or name == ".." or name.find("..") >= 0:
+        return String("flint-hotreload-gen")
+    return name^
+
+
+def _resolve_safe_stage_prefix(raw_prefix: String) -> String:
+    var my_uid = external_call["getuid", UInt32]()
+    if raw_prefix.byte_length() > 0 and raw_prefix != "/tmp" and not raw_prefix.startswith("/tmp/"):
+        var slash = raw_prefix.rfind("/")
+        if slash > 0:
+            var parent = String(raw_prefix[byte=0:slash])
+            if _is_private_dir(parent, my_uid):
+                return raw_prefix
+    var priv_dir = _ensure_private_hotreload_dir()
+    if priv_dir.byte_length() == 0:
+        return String("")
+    return priv_dir + "/" + _sanitize_stage_basename(raw_prefix)
+
+
 def _copy_file_fast(src_path: String, dst_path: String, mut build_id: String) -> Bool:
     var rfd = open_read(src_path)
     if rfd < 0:
         return False
-    var wfd = open_path_fd(dst_path, Int32(1 | 64 | 512), Int32(493))
+    var wfd = open_path_fd(
+        dst_path,
+        _HR_O_WRONLY | _HR_O_CREAT | _HR_O_EXCL | _HR_O_NOFOLLOW | _HR_O_CLOEXEC,
+        Int32(0o700),
+    )
     if wfd < 0:
         close_fd(rfd)
         return False
@@ -574,10 +768,96 @@ def _copy_file_fast(src_path: String, dst_path: String, mut build_id: String) ->
             off += w
         if not ok:
             break
+    if ok:
+        if external_call["fchmod", Int32](Int32(wfd), UInt32(0o700)) != 0:
+            ok = False
     buf.clear()
     close_fd(wfd)
     close_fd(rfd)
     return ok
+
+
+# ---------------------------------------------------------------------------
+# Move-Safe, Generation-Validated Schedule Dispatch Table for HotReloadHost
+# ---------------------------------------------------------------------------
+# Each slot (4 x Int64 = 32 bytes): [lib_handle, fn_on_step, active_api_addr, generation_and_inuse]
+# Packed ctx token: (slot_idx << 32) | gen (gen >= 1). Immune to HotReloadHost moves and UAF!
+comptime _HR_DISPATCH_MAX_SLOTS: Int = 128
+comptime _HR_SLOT_STRIDE_WORDS: Int = 4
+comptime _HR_W_LIB: Int = 0
+comptime _HR_W_STEP: Int = 1
+comptime _HR_W_API: Int = 2
+comptime _HR_W_GEN: Int = 3
+
+
+def _init_hr_dispatch_table() -> Int:
+    return _mmap_anon(_OS_PAGE_BYTES)  # 4096B = 128 * 32B
+
+
+comptime _HR_DISPATCH_TABLE_GLOBAL = _Global["FLINT_HR_DISPATCH_TABLE_V6", _init_hr_dispatch_table]
+
+
+@always_inline
+def _hr_dispatch_base() -> Int:
+    try:
+        return _HR_DISPATCH_TABLE_GLOBAL.get_or_create_ptr()[unsafe_offset=0]
+    except:
+        return 0
+
+
+@always_inline
+def _hr_slot_word(base: Int, slot: Int, field: Int) -> Pointer[Atomic[Int64], MutAnyOrigin]:
+    return Pointer[Atomic[Int64], MutAnyOrigin](
+        unsafe_from_address=base + (slot * _HR_SLOT_STRIDE_WORDS + field) * 8
+    )
+
+
+def _hr_alloc_dispatch_slot() -> Tuple[Int, Int64]:
+    var base = _hr_dispatch_base()
+    if base == 0:
+        return (-1, Int64(0))
+    for slot in range(_HR_DISPATCH_MAX_SLOTS):
+        var gw = _hr_slot_word(base, slot, _HR_W_GEN)
+        var cur = gw[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        # Even gen = free; odd gen = in-use (gen >= 1)
+        if (cur & 1) == 0:
+            var next_gen = cur + 1
+            if gw[unsafe_offset=0].compare_exchange[
+                failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+            ](cur, next_gen):
+                _hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+                _hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+                _hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+                return (slot, next_gen)
+    return (-1, Int64(0))
+
+
+def _hr_update_dispatch_slot(slot: Int, gen: Int64, lib_handle: Int, fn_on_step: Int, api_addr: Int):
+    if slot < 0 or slot >= _HR_DISPATCH_MAX_SLOTS or gen <= 0:
+        return
+    var base = _hr_dispatch_base()
+    if base == 0:
+        return
+    if _hr_slot_word(base, slot, _HR_W_GEN)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != gen:
+        return
+    _hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(api_addr))
+    _hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(fn_on_step))
+    _hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(lib_handle))
+
+
+def _hr_release_dispatch_slot(slot: Int, gen: Int64):
+    if slot < 0 or slot >= _HR_DISPATCH_MAX_SLOTS or gen <= 0:
+        return
+    var base = _hr_dispatch_base()
+    if base == 0:
+        return
+    var gw = _hr_slot_word(base, slot, _HR_W_GEN)
+    if gw[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() == gen:
+        _hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+        _hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+        _hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+        # Advance to next even generation so any stale Schedule token fails generation check cleanly.
+        gw[unsafe_offset=0].store[ordering=Ordering.RELEASE](gen + 1)
 
 
 struct HotReloadHost(Movable):
@@ -599,10 +879,12 @@ struct HotReloadHost(Movable):
     var stage_prefix: String
     var rollback_count: Int
     var stage_counter: Int
+    var _dispatch_slot: Int
+    var _dispatch_gen: Int64
 
     def __init__(
         out self,
-        stage_prefix: String = "/tmp/flint-hotreload-gen",
+        stage_prefix: String = "",
         allow_v1: Bool = False,
     ):
         self.api_v1_box = List[FlintPluginApiV1](capacity=1)
@@ -624,12 +906,26 @@ struct HotReloadHost(Movable):
         self.stage_prefix = stage_prefix
         self.rollback_count = 0
         self.stage_counter = 0
+        self._dispatch_slot = -1
+        self._dispatch_gen = 0
 
     def __deinit__(deinit self):
+        if self._dispatch_slot >= 0:
+            _hr_release_dispatch_slot(self._dispatch_slot, self._dispatch_gen)
         if self.lib_handle != 0:
             _ = dl_close(self.lib_handle)
         if self.active_temp_path.byte_length() > 0:
             _ = remove_file(self.active_temp_path)
+
+    def _sync_dispatch_slot(self):
+        if self._dispatch_slot >= 0:
+            _hr_update_dispatch_slot(
+                self._dispatch_slot,
+                self._dispatch_gen,
+                self.lib_handle,
+                self.fn_on_step,
+                self._active_api_addr(),
+            )
 
     @always_inline
     def is_loaded(self) -> Bool:
@@ -659,6 +955,7 @@ struct HotReloadHost(Movable):
         self.fn_on_step = 0
         self.fn_on_unload = 0
         self.active_api_version = FLINT_PLUGIN_API_VERSION
+        self._sync_dispatch_slot()
         if self.active_temp_path.byte_length() > 0:
             _ = remove_file(self.active_temp_path)
             self.active_temp_path = ""
@@ -678,8 +975,12 @@ struct HotReloadHost(Movable):
         var pid = Int(external_call["getpid", Int32]())
         # Unique staged path per attempt: a failed attempt's path may still be cached by the dynamic
         # loader (libraries that cannot really unload), so a retry must never reuse it.
+        var safe_prefix = _resolve_safe_stage_prefix(self.stage_prefix)
+        if safe_prefix.byte_length() == 0:
+            self.last_error = "failed to prepare 0700 user-private hot-reload staging directory"
+            return False
         self.stage_counter += 1
-        var staged = self.stage_prefix + "-" + String(pid) + "-" + String(self.stage_counter) + ".so"
+        var staged = safe_prefix + "-" + String(pid) + "-" + String(self.stage_counter) + ".so"
         var build_id = String()
         if not _copy_file_fast(so_path, staged, build_id):
             self.last_error = "failed to stage shared library from " + so_path
@@ -831,6 +1132,7 @@ struct HotReloadHost(Movable):
                     restored = False
                     failure += "; restoring the previous plugin also failed (on_load code " + String(rcode) + ")"
             if restored:
+                self._sync_dispatch_slot()
                 self.last_error = "hot-reload of " + so_path + " rolled back to the previous plugin: " + failure
             else:
                 _ = self.unload(world, resources, is_reload=False)
@@ -857,6 +1159,7 @@ struct HotReloadHost(Movable):
         self.reload_generation = next_gen
         self.active_api_version = found_ver
         self.last_error = close_err
+        self._sync_dispatch_slot()
 
         self.last_reload_ms = (get_time() - t0) * 1000.0
         return True
@@ -882,3 +1185,81 @@ struct HotReloadHost(Movable):
             Int(Pointer(to=resources)),
             dt,
         )
+
+    def register_in_schedule(
+        mut self,
+        mut schedule: Schedule,
+        stage: Int,
+        system_name: String,
+        plugin_tag: String,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+    ) -> Int:
+        """Wires or hot-replaces this native plugin inside `schedule`'s parallel conflict DAG using
+        a move-safe, generation-validated dispatch slot token (never capturing raw `Pointer(to=self)`)."""
+        if self._dispatch_slot < 0:
+            var alloc = _hr_alloc_dispatch_slot()
+            if alloc[0] < 0:
+                return -1
+            self._dispatch_slot = alloc[0]
+            self._dispatch_gen = alloc[1]
+        self._sync_dispatch_slot()
+        var token = (self._dispatch_slot << 32) | (Int(self._dispatch_gen) & 0xFFFFFFFF)
+        if schedule.has_system(stage, system_name):
+            return schedule.replace_system(
+                stage,
+                system_name,
+                _sys_hot_reload_host_step,
+                reads=reads,
+                writes=writes,
+                exclusive=exclusive,
+                user_ctx=token,
+                plugin_tag=plugin_tag,
+            )
+        return schedule.add_system(
+            stage,
+            system_name,
+            _sys_hot_reload_host_step,
+            reads=reads,
+            writes=writes,
+            exclusive=exclusive,
+            user_ctx=token,
+            plugin_tag=plugin_tag,
+        )
+
+    def unregister_from_schedule(self, mut schedule: Schedule, plugin_tag: String) -> Int:
+        """Removes all systems owned by `plugin_tag` from `schedule`."""
+        return schedule.remove_plugin_systems(plugin_tag)
+
+
+def _sys_hot_reload_host_step(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    dispatch_token: Int,
+):
+    if dispatch_token == 0:
+        return
+    var slot = (dispatch_token >> 32) & 0xFFFFFFFF
+    var expected_gen = Int64(dispatch_token & 0xFFFFFFFF)
+    if slot < 0 or slot >= _HR_DISPATCH_MAX_SLOTS or (expected_gen & 1) == 0:
+        return
+    var base = _hr_dispatch_base()
+    if base == 0:
+        return
+    if _hr_slot_word(base, slot, _HR_W_GEN)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != expected_gen:
+        return
+    var lib_handle = Int(_hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    var fn_on_step = Int(_hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    var api_addr = Int(_hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    if lib_handle == 0 or fn_on_step == 0 or api_addr == 0:
+        return
+    ref resources = res_ptr[unsafe_offset=0]
+    var dt = Float32(1.0 / 60.0)
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt:
+        dt = ft_opt.value()[unsafe_offset=0].delta_seconds
+    var sfn = _sym_to_fn[GuestOnStepFn](fn_on_step)
+    _ = sfn(api_addr, Int(world_ptr), Int(res_ptr), dt)

@@ -620,3 +620,158 @@ struct SolverBodies(Movable):
             st(self.ixy, at, has_ib.select(ex.x * ex.y * inv_x + ey.x * ey.y * inv_y + ez.x * ez.y * inv_z, ld(self.ixy, at)))
             st(self.ixz, at, has_ib.select(ex.x * ex.z * inv_x + ey.x * ey.z * inv_y + ez.x * ez.z * inv_z, ld(self.ixz, at)))
             st(self.iyz, at, has_ib.select(ex.y * ex.z * inv_x + ey.y * ey.z * inv_y + ez.y * ez.z * inv_z, ld(self.iyz, at)))
+
+    def integrate_velocity_single(mut self, i: Int, h: Float32, max_speed: Float32, max_turn: Float32):
+        """Race-free single-body velocity integration for lock-free island-parallel workers."""
+        if i < 0 or i >= self.count or self.inv_mass[i] <= Float32(0.0):
+            return
+        var vx = self.vx[i]
+        var vy = self.vy[i] - self.gravity[i] * h
+        var vz = self.vz[i]
+        var wx = self.wx[i]
+        var wy = self.wy[i]
+        var wz = self.wz[i]
+        if self.field[i] > Float32(0.0):
+            var keep = max(Float32(0.0), Float32(1.0) - self.rate[i] * h)
+            var fvx = vx + self.ax[i] * h
+            var fvy = vy + self.ay[i] * h
+            var fvz = vz + self.az[i] * h
+            vx = self.tvx[i] + (fvx - self.tvx[i]) * keep
+            vy = self.tvy[i] + (fvy - self.tvy[i]) * keep
+            vz = self.tvz[i] + (fvz - self.tvz[i]) * keep
+            var akeep = max(Float32(0.0), Float32(1.0) - self.arate[i] * h)
+            wx = (wx + self.aax[i] * h) * akeep
+            wy = (wy + self.aay[i] * h) * akeep
+            wz = (wz + self.aaz[i] * h) * akeep
+        var ldamp = max(Float32(0.0), Float32(1.0) - self.lin_damp[i] * h)
+        var adamp = max(Float32(0.0), Float32(1.0) - self.ang_damp[i] * h)
+        vx *= ldamp
+        vy *= ldamp
+        vz *= ldamp
+        wx *= adamp
+        wy *= adamp
+        wz *= adamp
+        # 1-step implicit Newton-Raphson gyroscopic torque in body frame
+        var ibx = self.ib_x[i]
+        var iby = self.ib_y[i]
+        var ibz = self.ib_z[i]
+        if ibx > Float32(0.0) and iby > Float32(0.0) and ibz > Float32(0.0) and (wx * wx + wy * wy + wz * wz) > Float32(1.0e-10):
+            var q = Quat(self.qx[i], self.qy[i], self.qz[i], self.qw[i])
+            var qinv = Quat(-q.x, -q.y, -q.z, q.w)
+            var wb = rotate_vec(qinv, Vec3(wx, wy, wz))
+            var fx = h * (ibz - iby) * wb.y * wb.z
+            var fy = h * (ibx - ibz) * wb.z * wb.x
+            var fz = h * (iby - ibx) * wb.x * wb.y
+            var j00 = ibx
+            var j01 = h * (ibz - iby) * wb.z
+            var j02 = h * (ibz - iby) * wb.y
+            var j10 = h * (ibx - ibz) * wb.z
+            var j11 = iby
+            var j12 = h * (ibx - ibz) * wb.x
+            var j20 = h * (iby - ibx) * wb.y
+            var j21 = h * (iby - ibx) * wb.x
+            var j22 = ibz
+            var c00 = j11 * j22 - j12 * j21
+            var c01 = j12 * j20 - j10 * j22
+            var c02 = j10 * j21 - j11 * j20
+            var det = j00 * c00 + j01 * c01 + j02 * c02
+            if det > Float32(1.0e-18):
+                var inv_det = Float32(1.0) / det
+                var c10 = j02 * j21 - j01 * j22
+                var c11 = j00 * j22 - j02 * j20
+                var c12 = j01 * j20 - j00 * j21
+                var c20 = j01 * j12 - j02 * j11
+                var c21 = j02 * j10 - j00 * j12
+                var c22 = j00 * j11 - j01 * j10
+                var wb_next = Vec3(
+                    wb.x - (c00 * fx + c10 * fy + c20 * fz) * inv_det,
+                    wb.y - (c01 * fx + c11 * fy + c21 * fz) * inv_det,
+                    wb.z - (c02 * fx + c12 * fy + c22 * fz) * inv_det,
+                )
+                var wg = rotate_vec(q, wb_next)
+                wx = wg.x
+                wy = wg.y
+                wz = wg.z
+        var sp2 = vx * vx + vy * vy + vz * vz
+        if sp2 > max_speed * max_speed:
+            var sc = max_speed / sqrt(max(sp2, Float32(1.0e-12)))
+            vx *= sc
+            vy *= sc
+            vz *= sc
+        var turn = max_turn / h
+        var w2 = wx * wx + wy * wy + wz * wz
+        if w2 > turn * turn:
+            var sc = turn / sqrt(max(w2, Float32(1.0e-12)))
+            wx *= sc
+            wy *= sc
+            wz *= sc
+        self.vx[i] = vx
+        self.vy[i] = vy
+        self.vz[i] = vz
+        self.wx[i] = wx
+        self.wy[i] = wy
+        self.wz[i] = wz
+
+    def integrate_position_single(mut self, i: Int, h: Float32, pos_scale: Float32 = Float32(1.0)):
+        """Race-free single-body position, delta-quat, and world-inertia integration for island-parallel workers."""
+        if i < 0 or i >= self.count or self.inv_mass[i] <= Float32(0.0):
+            return
+        var hs = h * max(Float32(0.0), min(Float32(1.0), pos_scale))
+        self.dpx[i] += self.vx[i] * hs
+        self.dpy[i] += self.vy[i] * hs
+        self.dpz[i] += self.vz[i] * hs
+        var sx = self.wx[i] * hs * Float32(0.5)
+        var sy = self.wy[i] * hs * Float32(0.5)
+        var sz = self.wz[i] * hs * Float32(0.5)
+        var dx = self.dqx[i]
+        var dy = self.dqy[i]
+        var dz = self.dqz[i]
+        var dw = self.dqw[i]
+        var ndx = dx + (sx * dw + sy * dz - sz * dy)
+        var ndy = dy + (-sx * dz + sy * dw + sz * dx)
+        var ndz = dz + (sx * dy - sy * dx + sz * dw)
+        var ndw = dw + (-sx * dx - sy * dy - sz * dz)
+        var dsize = sqrt(ndx * ndx + ndy * ndy + ndz * ndz + ndw * ndw)
+        if dsize > Float32(1.0e-6):
+            var inv_d = Float32(1.0) / dsize
+            self.dqx[i] = ndx * inv_d
+            self.dqy[i] = ndy * inv_d
+            self.dqz[i] = ndz * inv_d
+            self.dqw[i] = ndw * inv_d
+        else:
+            self.dqx[i] = Float32(0.0)
+            self.dqy[i] = Float32(0.0)
+            self.dqz[i] = Float32(0.0)
+            self.dqw[i] = Float32(1.0)
+        var qx = self.qx[i]
+        var qy = self.qy[i]
+        var qz = self.qz[i]
+        var qw = self.qw[i]
+        var nqx = qx + (sx * qw + sy * qz - sz * qy)
+        var nqy = qy + (-sx * qz + sy * qw + sz * qx)
+        var nqz = qz + (sx * qy - sy * qx + sz * qw)
+        var nqw = qw + (-sx * qx - sy * qy - sz * qz)
+        var qsize = sqrt(nqx * nqx + nqy * nqy + nqz * nqz + nqw * nqw)
+        if qsize > Float32(1.0e-6):
+            var inv_q = Float32(1.0) / qsize
+            self.qx[i] = nqx * inv_q
+            self.qy[i] = nqy * inv_q
+            self.qz[i] = nqz * inv_q
+            self.qw[i] = nqw * inv_q
+        else:
+            self.qx[i] = Float32(0.0)
+            self.qy[i] = Float32(0.0)
+            self.qz[i] = Float32(0.0)
+            self.qw[i] = Float32(1.0)
+        var ibx = self.ib_x[i]
+        var iby = self.ib_y[i]
+        var ibz = self.ib_z[i]
+        if ibx > Float32(0.0) and iby > Float32(0.0) and ibz > Float32(0.0):
+            var inv_local = Vec3(Float32(1.0) / ibx, Float32(1.0) / iby, Float32(1.0) / ibz)
+            var wi = world_inverse_inertia(Quat(self.qx[i], self.qy[i], self.qz[i], self.qw[i]), inv_local)
+            self.ixx[i] = wi.xx
+            self.iyy[i] = wi.yy
+            self.izz[i] = wi.zz
+            self.ixy[i] = wi.xy
+            self.ixz[i] = wi.xz
+            self.iyz[i] = wi.yz

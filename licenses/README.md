@@ -20,6 +20,10 @@ The offline RTMPose converter rewrites a user-supplied ONNX graph. The MotionBER
 
 The preparation tools import the upstream Hunyuan model definitions and read locally obtained Lite, Qwen3-8B and CLIP-L weights. The generated inference graphs, packed text weights and prompt cache live outside the repository. Review each project's terms for the intended use. [Tencent HY-Motion source and license](https://github.com/Tencent-Hunyuan/HY-Motion-1.0) · [HY-Motion weights](https://huggingface.co/tencent/HY-Motion-1.0) · [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) · [CLIP-L](https://huggingface.co/openai/clip-vit-large-patch14)
 
+## TRELLIS.2
+
+Flint's structure decoder and flow sampler implement the published Microsoft TRELLIS.2 algorithms. The Microsoft MIT notice is in [trellis2-LICENSE.txt](trellis2-LICENSE.txt). The decoder reads the original, separately distributed [TRELLIS-image-large structure checkpoint](https://huggingface.co/microsoft/TRELLIS-image-large). Tests include a latent and an occupancy mask for a synthetic hollow cube. The native DINOv3 encoder loads a separately supplied [Meta ViT-L/16 checkpoint under the DINOv3 license](https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m). The repository ships no TRELLIS or DINOv3 model weights.
+
 ## GEM-X & SOMA-X
 
 - `src/flint/ml/gemx.mojo` ports the inference path of NVIDIA GEM-X
@@ -41,3 +45,41 @@ The preparation tools import the upstream Hunyuan model definitions and read loc
 - GEM-X's YOLOX person detector is not ported and must not be added: its weights are trained on
   the Human-Art dataset, which is licensed for non-commercial use only. Person boxes come from
   the caller's detector or from `Gemx.track` (keypoint tracking from a first-frame box).
+
+## Hi3D v1.0
+
+Flint ports the 512³ inference pipeline from [Hi3D v1.0, revision 13657ad](https://github.com/hi3d-official/Hi3Dv1.0/tree/13657ad09afaa92e350b461a1cd66399e44a59c4) to Mojo. The sparse operators, vision encoders, flow solver, decoder and mesh extraction were adapted for Flint’s CPU runtime. The original [license](hi3d/LICENSE), [notice](hi3d/NOTICE), [author credits](hi3d/AUTHORS), [third-party notices](hi3d/THIRD_PARTY_LICENSES.md) and [FlexiCubes license](hi3d/FlexiCubes-LICENSE.txt) accompany the port. Users supply model weights separately.
+
+## UltraTex
+
+The FLUX.2 multi-view inference port follows UltraTex revision a726678f3f3631fe2c5e3d1fb4597114784c7a8b. The port adapts the SLA team's block-sparse attention and Black Forest Labs' FLUX.2 architecture. [UltraTex source and MIT notice](ultratex/LICENSE) · [SLA Apache-2.0 license](ultratex/SLA-LICENSE.txt) · [FLUX.2 source license](ultratex/FLUX2-LICENSE.md)
+
+Model weights are obtained separately. The Klein Base 9B checkpoint is subject to Black Forest Labs' FLUX non-commercial license. The regression fixtures contain synthetic test weights. [Klein Base 9B model card and license](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9B) · [UltraTex adapters and decoder](https://www.modelscope.ai/models/Yibo-Zhang/UltraTex) · [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B)
+
+## Direct3D-V3
+
+`src/flint/ml/direct3d_v3.mojo`, `src/flint/ml/direct3d_v3_dit.mojo`, and `src/flint/ml/direct3d_v3_sparse.mojo` are pure-Mojo ports of the Direct3D-V3 latent-free sparse voxel diffusion pipeline (`SparseDiT`, `PixelAttentionDecoder`, shifted-window sparse attention, and x0-prediction sampler; [wushuang98/Direct3D-V3](https://github.com/wushuang98/Direct3D-V3)), licensed under the **MIT License**. Flint does not bundle Direct3D-V3 model weights; users obtain external `.safetensors` checkpoints separately and tests use deterministic synthetic weights.
+
+## VecShape
+
+`src/flint/ml/vecshape.mojo` is a pure-Mojo port of the VecShape single-image coarse 3D mesh generator (`VecSetDiT`, Euler velocity-prediction sampler, Fourier embedder, and `GeoDecoder`; [DreamTechAI/VecShape](https://github.com/DreamTechAI/VecShape)), licensed under the **MIT License**. Flint ships no VecShape pretrained weights; users supply `.safetensors` checkpoints externally and tests initialize synthetic weights.
+
+## MIKU
+
+`src/flint/ml/miku.mojo` is a pure-Mojo port of MIKU's surface UV and PBR texturing algorithms (`MaxRects` UV chart `AutoPack`, multi-view depth/grazing-angle `ViewSamplingPlan` baking, and 3D seam-aware UV inpainting; [DreamTechAI/MIKU](https://github.com/DreamTechAI/MIKU)), licensed under the **Apache-2.0 License**. No C++/CUDA/OpenCV/pybind11 wrappers or external weights are bundled.
+
+## BLIP-3D
+
+`src/flint/ml/blip3d_cond.mojo` implements a clean-room pure-Mojo unified text, single-image, and unposed multi-view conditioning connector following the BLIP-3D architecture (`arXiv:2612.04855`). **Important licensing notice**: external BLIP-3D pretrained checkpoints are licensed under **CC-BY-NC-4.0 (non-commercial use only)** (`BLIP3D_CHECKPOINT_LICENSE = "CC-BY-NC-4.0"`, `BLIP3D_COMMERCIAL_SAFE = False`). No external BLIP-3D weights are bundled with Flint; verify compliance with CC-BY-NC-4.0 before loading external checkpoints.
+
+## webgpu-virtual-mesh
+
+`src/flint/assets/virtual_mesh_dag.mojo`, `src/flint/assets/virtual_mesh_pack.mojo`, and `src/flint/render/virtual_mesh_stream.mojo` are 100% pure-Mojo clean-room adaptations of the Nanite-style virtual-mesh pipeline from [ericflo/webgpu-virtual-mesh](https://github.com/ericflo/webgpu-virtual-mesh) (Apache-2.0 License): alternating-boundary cluster-group DAG construction with 3-point degree-2 FEM $L^2$ normal projection, Skilling 3D-Hilbert cluster packing into 4 KB-aligned `.flvm` byte-range containers with 14-bit quantized positions and octahedral `snorm8x2` normals, and bounded 4 KB LRU streaming with 2-bit ghost-bypass 1-pixel cut evaluation. No JavaScript/WebGPU/Rust/C++ dependencies are bundled.
+
+## open-3d-skills
+
+`src/flint/studio/render_reel.mojo`, `src/flint/studio/exploded_view.mojo`, `src/flint/studio/motion_prep.mojo`, and `.agents/skills/flint-3d-reel/SKILL.md` are 100% pure-Mojo clean-room adaptations of workflows and techniques from [Moh4696/open-3d-skills](https://github.com/Moh4696/open-3d-skills) (MIT License): 4-pass 3D product render reels and reference beat-sheet analysis, staged exploded-view mechanical explainers with x-ray shells, section cuts and non-overlapping side-margin leader-line callouts, edge-unmixing chroma-plate alpha keying with Safari-compatible stacked-alpha packing, and pairwise loop-point seam detection. No Node/Three.js/OpenCV/Playwright/FFmpeg dependencies are bundled.
+
+## SmartImposter
+
+`src/flint/render/octa_impostor.mojo`, `src/flint/procedural/fluvial_erosion.mojo`, and `src/flint/procedural/forest_succession.mojo` are 100% pure-Mojo clean-room adaptations of algorithms from [SamG-Coder/SmartImposter](https://github.com/SamG-Coder/SmartImposter) (MIT License): hemi-octahedral parallax impostor baking (albedo+AO, normal+spread, depth+coverage) with finite-shell ray-marching and coherent stochastic LOD dissolve, Braun & Willett (2013) / Cordonnier et al. (2016) priority-flood tectonic uplift & implicit stream-power fluvial erosion with Chaikin river extraction, and 8-biome seed-dispersal forest succession. No Rust, C++, or NVIDIA NGX/DLSS SDK dependencies are bundled.

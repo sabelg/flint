@@ -10,7 +10,8 @@ After the opaque frame is shaded and denoised, `aaa_glass_refract_shader` runs o
   1. refract the camera ray into the surface (Snell, `IOR`),
   2. trace it against glass only (`SPV_KHR_ray_query`, mask `0x80`) to find where it leaves the body
      (no hit = a thin sheet: the ray goes straight through),
-  3. refract out through the exit surface's interpolated normal (total internal reflection mirrors it),
+  3. shade an opaque inclusion before that exit, or refract out through the exit surface's
+     interpolated normal (total internal reflection mirrors it),
   4. shade what it reaches with `emit_rt_textured_hit_shade` (or the sky cube on a miss),
   5. absorb along the path (Beer-Lambert from `tint` and `density`) and add
      `(1 - F) * (1 - opacity) * transmittance * background` to the pixel; `F` is Schlick's Fresnel.
@@ -21,15 +22,18 @@ Without ray tracing (no hardware ray queries, or no RT feature enabled this fram
 and glass shows only its surface: reflections over a body of color `tint * opacity`.
 Glass seen through glass shows only the nearer surface's refraction (the background ray skips glass).
 """
-from std.math import exp, log, max, min, sqrt
+from std.math import exp, isfinite, log, max, min, sqrt
 from std.memory import bitcast
 from flint.core.math import Vec3
+from flint.render.gpu_tile_sort import KBUF_LAYER_GLASS, KBUF_LAYER_WATER, KBuffer4Pixel, KBufferNode
+from flint.render.aaa_bsdf import AaaMaterial
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
     AAA_INSTANCE_WORDS,
     AAA_MAX_BINDLESS,
     AAA_PUSH_WORDS,
     BIND_AAA_BINDLESS_TEX,
+    BIND_AAA_BRDF_LUT,
     BIND_AAA_CLUSTERS,
     BIND_AAA_ENV_CUBE,
     BIND_AAA_GLOBALS,
@@ -38,6 +42,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_INSTANCES,
     BIND_AAA_MATERIALS,
     BIND_AAA_MESHLETS,
+    BIND_AAA_POST_SCRATCH,
     BIND_AAA_SURFCACHE,
     BIND_AAA_TLAS,
     BIND_AAA_VERTICES,
@@ -49,13 +54,19 @@ from flint.render.aaa_visbuffer import (
     emit_vec3_dot,
     emit_vec3_normalize,
 )
+from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
 from flint.render.aaa_raytracing import (
     AAA_RT_MASK_GLASS,
     AAA_RT_MASK_OPAQUE,
+    RAY_FLAG_NONE_KHR,
     RAY_FLAG_OPAQUE_KHR,
+    _emit_rt_candidate_alpha_loop,
+    emit_rt_shadow_query,
     emit_rt_textured_hit_shade,
 )
+from flint.render.aaa_ibl import AAA_GLOBALS_HDRI_WORD, AAA_HDRI_FLAG_ACTIVE
 from flint.render.aaa_rt_shadow import emit_pixel_camera_ray, emit_visbuffer_surface
+from flint.render.aaa_sky_atmosphere import emit_eval_sky_and_clouds_for_ray_spv
 
 comptime AAA_MAX_GLASS_MATERIALS: Int = 32
 comptime AAA_INSTANCE_GLASS_BIT: UInt32 = 0x00040000  # instance word 39, bit 18
@@ -89,15 +100,31 @@ struct AaaGlassParams(Copyable, Movable):
         roughness: Float32 = 0.04,
     ):
         self.material_id = material_id
-        self.ior = max(Float32(1.0), min(Float32(3.0), ior))
+        var safe_ior = ior if isfinite(ior) else Float32(1.5)
+        var safe_tx = tint.x if isfinite(tint.x) else Float32(1.0)
+        var safe_ty = tint.y if isfinite(tint.y) else Float32(1.0)
+        var safe_tz = tint.z if isfinite(tint.z) else Float32(1.0)
+        var safe_op = opacity if isfinite(opacity) else Float32(0.0)
+        var safe_den = density if isfinite(density) else Float32(1.0)
+        var safe_rgh = roughness if isfinite(roughness) else Float32(0.04)
+        self.ior = max(Float32(1.0), min(Float32(3.0), safe_ior))
         self.tint = Vec3(
-            max(Float32(0.0), min(Float32(1.0), tint.x)),
-            max(Float32(0.0), min(Float32(1.0), tint.y)),
-            max(Float32(0.0), min(Float32(1.0), tint.z)),
+            max(Float32(0.0), min(Float32(1.0), safe_tx)),
+            max(Float32(0.0), min(Float32(1.0), safe_ty)),
+            max(Float32(0.0), min(Float32(1.0), safe_tz)),
         )
-        self.opacity = max(Float32(0.0), min(Float32(1.0), opacity))
-        self.density = max(Float32(0.0), density)
-        self.roughness = max(Float32(0.02), min(Float32(1.0), roughness))
+        self.opacity = max(Float32(0.0), min(Float32(1.0), safe_op))
+        self.density = max(Float32(0.0), safe_den)
+        self.roughness = max(Float32(0.02), min(Float32(1.0), safe_rgh))
+
+    def surface_material(self, var mat: AaaMaterial) -> AaaMaterial:
+        """Apply the dielectric interface while preserving painted surface detail and emission."""
+        mat.base_color = self.tint * self.opacity
+        mat.roughness = self.roughness
+        mat.metallic = 0
+        mat.specular_factor = 1
+        mat.opacity = 1  # the refraction pass applies glass opacity
+        return mat^
 
     def append_words(self, mut out: List[UInt32]):
         out.append(UInt32(self.material_id & 0xFFFF))
@@ -196,6 +223,7 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
     var vsm_samp = s.sampled_image_2d(BIND_AAA_VSM_TEX)
     var env_cube = s.sampled_image_2d(BIND_AAA_ENV_CUBE, is_cube=True)
+    var brdf_lut = s.sampled_image_2d(BIND_AAA_BRDF_LUT)
     var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
     var tlas_var = s.acceleration_structure(BIND_AAA_TLAS)
 
@@ -275,6 +303,7 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     var t2y = s.fvar(dy)
     var t2z = s.fvar(dz)
     var path_l = s.fvar(s.float(0.0))
+    var exit_distance = s.fvar(s.float(0.0))
     var rq = s.ray_query_var()
     s.ray_query_init(rq, tlas_var, s.uint(RAY_FLAG_OPAQUE_KHR), s.uint(AAA_RT_MASK_GLASS), s.vec3(s.load_f(ex), s.load_f(ey), s.load_f(ez)), s.float(0.0005), s.vec3(t1[0], t1[1], t1[2]), s.float(50.0))
     s.begin_loop()
@@ -282,6 +311,21 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     s.end_loop()
     s.begin_if(s.ine(s.ray_query_committed_type(rq), s.uint(0)))
     var t_hit = s.ray_query_committed_t(rq)
+    # An inclusion can interrupt the refracted ray before it reaches the back
+    # surface. Honor alpha cutouts with the same candidate test as final shading.
+    var interior = s.ray_query_var()
+    s.ray_query_init(
+        interior, tlas_var, s.uint(RAY_FLAG_NONE_KHR), s.uint(AAA_RT_MASK_OPAQUE),
+        s.vec3(s.load_f(ex), s.load_f(ey), s.load_f(ez)), s.float(0.0005),
+        s.vec3(t1[0], t1[1], t1[2]), t_hit,
+    )
+    _emit_rt_candidate_alpha_loop(s, interior, b_verts, b_indices, b_instances, b_materials, bindless_arr)
+    s.begin_if(s.ine(s.ray_query_committed_type(interior), s.uint(0)))
+    s.store(t2x, t1[0])
+    s.store(t2y, t1[1])
+    s.store(t2z, t1[2])
+    s.store(path_l, s.ray_query_committed_t(interior))
+    s.begin_else()
     var h_inst = s.ray_query_committed_instance_id(rq)
     var h_prim = s.ray_query_committed_prim_index(rq)
     var h_bary = s.ray_query_committed_barycentrics(rq)
@@ -316,6 +360,8 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     s.store(t2y, t2[1])
     s.store(t2z, t2[2])
     s.store(path_l, t_hit)
+    s.store(exit_distance, t_hit)
+    s.end_if()
     s.end_if()
 
     # 3. What the light that leaves the glass sees: RT-shaded scene, or the sky
@@ -325,6 +371,9 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     var ibl_int = s.load_float(b_globals, s.uint(55))
     var max_env_mip = s.load_float(b_globals, s.uint(103))
     var env = s.sample_cube_lod(env_cube, s.vec3(bx, by, bz), s.fmul(s.nclamp(rough, s.float(0.0), s.float(1.0)), max_env_mip))
+    var pref_bg_r = s.fmul(s.extract_f(env, 0), ibl_int)
+    var pref_bg_g = s.fmul(s.extract_f(env, 1), ibl_int)
+    var pref_bg_b = s.fmul(s.extract_f(env, 2), ibl_int)
     var bg = emit_rt_textured_hit_shade(
         s,
         tlas_var,
@@ -341,12 +390,32 @@ def aaa_glass_refract_shader() -> List[UInt32]:
         bindless_arr,
         s.load_f(ex), s.load_f(ey), s.load_f(ez),
         bx, by, bz,
-        s.float(0.001), s.float(300.0),
-        s.fadd(cam_d, s.load_f(path_l)), s.fmul(rough, rough),
-        s.fmul(s.extract_f(env, 0), ibl_int), s.fmul(s.extract_f(env, 1), ibl_int), s.fmul(s.extract_f(env, 2), ibl_int),
+        s.float(0.0005), s.float(300.0),
+        s.fadd(cam_d, s.load_f(exit_distance)), s.fmul(rough, rough),
+        pref_bg_r, pref_bg_g, pref_bg_b,
         cull_mask=AAA_RT_MASK_OPAQUE,
         prefer_rt_sun_shadow=True,
     )
+    var bg_r = s.fvar(bg[0])
+    var bg_g = s.fvar(bg[1])
+    var bg_b = s.fvar(bg[2])
+    s.begin_if(s.ieq(bg[3], s.uint(0)))
+    var bg_sky = emit_eval_sky_and_clouds_for_ray_spv(
+        s,
+        b_globals,
+        env_cube,
+        bindless_arr,
+        s.load_f(ex), s.load_f(ey), s.load_f(ez),
+        bx, by, bz,
+        fh,
+        pref_bg_r, pref_bg_g, pref_bg_b,
+        rough,
+        cloud_steps=8,
+    )
+    s.store(bg_r, bg_sky[0])
+    s.store(bg_g, bg_sky[1])
+    s.store(bg_b, bg_sky[2])
+    s.end_if()
 
     # 4. Beer-Lambert absorption along the inside path (a thin sheet tints once)
     var thick = s.fmul(s.load_f(path_l), density)
@@ -358,9 +427,86 @@ def aaa_glass_refract_shader() -> List[UInt32]:
 
     var pix = s.iadd(s.imul(py, w_u), px)
     var o = s.imul(pix, s.uint(8))
-    s.store_float(b_hdr, o, s.fma(s.fmul(bg[0], tr_r), k_t, s.load_float(b_hdr, o)))
-    s.store_float(b_hdr, s.iadd(o, s.uint(1)), s.fma(s.fmul(bg[1], tr_g), k_t, s.load_float(b_hdr, s.iadd(o, s.uint(1)))))
-    s.store_float(b_hdr, s.iadd(o, s.uint(2)), s.fma(s.fmul(bg[2], tr_b), k_t, s.load_float(b_hdr, s.iadd(o, s.uint(2)))))
+    var hdr_r = s.fvar(s.load_float(b_hdr, o))
+    var hdr_g = s.fvar(s.load_float(b_hdr, s.iadd(o, s.uint(1))))
+    var hdr_b = s.fvar(s.load_float(b_hdr, s.iadd(o, s.uint(2))))
+
+    # 4b. Front-face Fresnel reflection miss upgrade: replace `env_cube * ibl_int` with live 3D clouds + HDRI
+    var coverage = s.load_float(b_globals, s.uint(156))
+    var hdri_flags_g = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_HDRI_WORD)))
+    var hdri_active_g = s.ine(s.bit_and(hdri_flags_g, s.uint(AAA_HDRI_FLAG_ACTIVE)), s.uint(0))
+    var vx = s.fneg(dx)
+    var vy = s.fneg(dy)
+    var vz = s.fneg(dz)
+    var ndotv = s.nmax(s.float(1e-3), emit_vec3_dot(s, nx, ny, nz, vx, vy, vz))
+    var two_nv = s.fmul(s.float(2.0), ndotv)
+    var r_refl = emit_vec3_normalize(
+        s,
+        s.fsub(s.fmul(nx, two_nv), vx),
+        s.fsub(s.fmul(ny, two_nv), vy),
+        s.fsub(s.fmul(nz, two_nv), vz),
+    )
+    var want_front_refl = s.logical_and(
+        s.logical_and(
+            s.logical_or(s.fgt(coverage, s.float(0.01)), hdri_active_g),
+            s.flt(rough, s.float(0.35)),
+        ),
+        s.logical_or(s.fgt(r_refl[1], s.float(0.005)), hdri_active_g),
+    )
+    s.begin_if(want_front_refl)
+    var vis_refl = emit_rt_shadow_query(
+        s,
+        tlas_var,
+        wx, wy, wz,
+        nx, ny, nz,
+        r_refl[0], r_refl[1], r_refl[2],
+        s.float(260.0),
+        b_verts, b_indices, b_instances, b_materials, bindless_arr,
+    )
+    s.begin_if(s.fgt(vis_refl, s.float(0.5)))
+    var env_front = s.sample_cube_lod(
+        env_cube,
+        s.vec3(r_refl[0], r_refl[1], r_refl[2]),
+        s.fmul(s.nclamp(rough, s.float(0.0), s.float(1.0)), max_env_mip),
+    )
+    var pref_fr_r = s.fmul(s.extract_f(env_front, 0), ibl_int)
+    var pref_fr_g = s.fmul(s.extract_f(env_front, 1), ibl_int)
+    var pref_fr_b = s.fmul(s.extract_f(env_front, 2), ibl_int)
+    var live_refl = emit_eval_sky_and_clouds_for_ray_spv(
+        s,
+        b_globals,
+        env_cube,
+        bindless_arr,
+        wx, wy, wz,
+        r_refl[0], r_refl[1], r_refl[2],
+        fh,
+        pref_fr_r, pref_fr_g, pref_fr_b,
+        rough,
+        cloud_steps=6,
+    )
+    var lut_uv = s.vec2(s.nclamp(ndotv, s.float(0.01), s.float(0.99)), s.nclamp(rough, s.float(0.01), s.float(0.99)))
+    var lut_s = s.sample_2d_lod(brdf_lut, lut_uv, s.float(0.0))
+    var lut_a = s.extract_f(lut_s, 0)
+    var lut_b = s.extract_f(lut_s, 1)
+    var e_ss = s.nclamp(s.fadd(lut_a, lut_b), s.float(0.02), s.float(1.0))
+    var om_ess = s.fsub(s.float(1.0), e_ss)
+    var f0_g = s.float(0.04)
+    var fss = s.fma(f0_g, lut_a, lut_b)
+    var favg = s.float(0.04 + (1.0 - 0.04) / 21.0)
+    var spec_weight = s.fma(
+        s.fdiv(s.fmul(fss, favg), s.nmax(s.float(1e-4), s.fsub(s.float(1.0), s.fmul(favg, om_ess)))),
+        om_ess,
+        fss,
+    )
+    s.store(hdr_r, s.nmax(s.float(0.0), s.fma(spec_weight, s.fsub(live_refl[0], pref_fr_r), s.load_f(hdr_r))))
+    s.store(hdr_g, s.nmax(s.float(0.0), s.fma(spec_weight, s.fsub(live_refl[1], pref_fr_g), s.load_f(hdr_g))))
+    s.store(hdr_b, s.nmax(s.float(0.0), s.fma(spec_weight, s.fsub(live_refl[2], pref_fr_b), s.load_f(hdr_b))))
+    s.end_if()
+    s.end_if()
+
+    s.store_float(b_hdr, o, s.fma(s.fmul(s.load_f(bg_r), tr_r), k_t, s.load_f(hdr_r)))
+    s.store_float(b_hdr, s.iadd(o, s.uint(1)), s.fma(s.fmul(s.load_f(bg_g), tr_g), k_t, s.load_f(hdr_g)))
+    s.store_float(b_hdr, s.iadd(o, s.uint(2)), s.fma(s.fmul(s.load_f(bg_b), tr_b), k_t, s.load_f(hdr_b)))
 
     # 5. Static-world motion vector: TSR reprojects the refracted background, not the (spinning) surface
     var jit_x = s.load_float(b_globals, s.uint(101))
@@ -371,4 +517,111 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     var inv_pw = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), p_clip[3]))
     s.store_float(b_hdr, s.iadd(o, s.uint(4)), s.fsub(cur_u, s.fma(s.fmul(p_clip[0], inv_pw), s.float(0.5), s.float(0.5))))
     s.store_float(b_hdr, s.iadd(o, s.uint(5)), s.fsub(cur_v, s.fma(s.fneg(s.fmul(p_clip[1], inv_pw)), s.float(0.5), s.float(0.5))))
+    return s.finish()
+
+
+# ============================================================================
+# Flint v6: HZB Screen-Space Refraction Fallback (Non-RT) & Multi-Layer Glass/Water
+# ============================================================================
+
+@fieldwise_init
+struct AaaGlassLayerSample(Copyable, ImplicitlyCopyable, Movable):
+    """One optical interface (glass or water) for multi-layer K-buffer refraction & absorption."""
+    var depth: Float32
+    var ior: Float32
+    var tint: Vec3
+    var reflection_rgb: Vec3
+    var opacity: Float32
+    var thickness: Float32
+    var density: Float32
+    var is_water: Bool
+
+
+def compose_multi_layer_glass_water_cpu(
+    layers: List[AaaGlassLayerSample],
+    bg_rgb: Vec3,
+    cos_theta: Float32 = 0.7,
+) -> Tuple[Vec3, Float32]:
+    """Composites arbitrary stacked glass/water layers (glass behind glass, glass over water)
+    using Beer-Lambert optical absorption, Schlick Fresnel, and `KBuffer4Pixel` depth sorting."""
+    var kb = KBuffer4Pixel()
+    var c = max(Float32(0.0), min(Float32(1.0), cos_theta))
+    var omc = Float32(1.0) - c
+    var f_pow = omc * omc * omc * omc * omc
+    for i in range(len(layers)):
+        ref ly = layers[i]
+        var f0_num = (ly.ior - Float32(1.0)) / max(Float32(1.0), ly.ior + Float32(1.0))
+        var f0 = f0_num * f0_num
+        var fresnel = f0 + (Float32(1.0) - f0) * f_pow
+        var absorb = exp(-ly.density * max(Float32(0.0), ly.thickness))
+        var eff_alpha = max(Float32(0.02), min(Float32(0.98), fresnel + (Float32(1.0) - fresnel) * (Float32(1.0) - absorb * (Float32(1.0) - ly.opacity))))
+        var layer_r = ly.reflection_rgb.x * fresnel + ly.tint.x * (Float32(1.0) - fresnel) * (Float32(1.0) - absorb * Float32(0.5))
+        var layer_g = ly.reflection_rgb.y * fresnel + ly.tint.y * (Float32(1.0) - fresnel) * (Float32(1.0) - absorb * Float32(0.5))
+        var layer_b = ly.reflection_rgb.z * fresnel + ly.tint.z * (Float32(1.0) - fresnel) * (Float32(1.0) - absorb * Float32(0.5))
+        var kind = KBUF_LAYER_WATER if ly.is_water else KBUF_LAYER_GLASS
+        kb.insert(KBufferNode(ly.depth, layer_r, layer_g, layer_b, eff_alpha, ly.ior, kind))
+    var comp = kb.composite_over_opaque(bg_rgb.x, bg_rgb.y, bg_rgb.z)
+    return (Vec3(comp[0], comp[1], comp[2]), comp[3])
+
+
+def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
+    """Non-RT fallback shader: HZB screen-space refraction for glass when `SPV_KHR_ray_query`
+    is unavailable, migrated onto unified `BIND_AAA_*` / `AAA_PUSH_WORDS` descriptor layout.
+    Decodes octahedral surface normals via `emit_oct_decode_normal_spv` and displaces screen UV by
+    decoded normal * `(1 - 1/IOR)` scaled by depth-thickness clamp against the opaque depth buffer.
+    Bindings:
+      `BIND_AAA_HDR_OUT`      = hdr_in_out (`8` f32 words/pixel: `[0..2]=rgb, [3]=z_depth, [6..7]=oct_normal`)
+      `BIND_AAA_POST_SCRATCH` = glass_mask at `push[3]` (`4` f32 words/pixel: `[0]=ior, [1]=opacity, [2]=tint, [3]=thickness`)
+    Push[0] = width, Push[1] = height, Push[2] = refract_px_scale_bits, Push[3] = mask_word_off.
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_mask = s.buffer(BIND_AAA_POST_SCRATCH)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w = s.push_word(0)
+    var h = s.push_word(1)
+    var px_scale = s.nmax(s.float(2.0), s.push_float(2))
+    var mask_off = s.push_word(3)
+    s.return_if(s.logical_or(s.uge(px, w), s.uge(py, h)))
+
+    var pix = s.iadd(s.imul(py, w), px)
+    var mb = s.iadd(mask_off, s.imul(pix, s.uint(4)))
+    var ior = s.load_float(b_mask, mb)
+    s.return_if(s.flt(ior, s.float(1.01)))
+
+    var opacity = s.nclamp(s.load_float(b_mask, s.iadd(mb, s.uint(1))), s.float(0.0), s.float(1.0))
+    var thick = s.nmax(s.float(0.05), s.load_float(b_mask, s.iadd(mb, s.uint(3))))
+    var hb = s.imul(pix, s.uint(8))
+    var z_glass = s.load_float(b_hdr, s.iadd(hb, s.uint(3)))
+    var oct_x = s.load_float(b_hdr, s.iadd(hb, s.uint(6)))
+    var oct_y = s.load_float(b_hdr, s.iadd(hb, s.uint(7)))
+    var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+    var nx = n_dec[0]
+    var ny = n_dec[1]
+
+    var bend = s.fmul(s.fsub(s.float(1.0), s.fdiv(s.float(1.0), ior)), s.fmul(px_scale, thick))
+    var sx_f = s.nclamp(s.fma(nx, bend, s.float_from_uint(px)), s.float(0.0), s.fsub(s.float_from_uint(w), s.float(1.0)))
+    var sy_f = s.nclamp(s.fma(ny, bend, s.float_from_uint(py)), s.float(0.0), s.fsub(s.float_from_uint(h), s.float(1.0)))
+    var sx = s.uint_from_float(sx_f)
+    var sy = s.uint_from_float(sy_f)
+    var spix = s.iadd(s.imul(sy, w), sx)
+    var shb = s.imul(spix, s.uint(8))
+    var z_sample = s.load_float(b_hdr, s.iadd(shb, s.uint(3)))
+
+    # HZB foreground rejection: only accept refracted sample behind or equal to glass depth
+    var use_refract = s.fge(z_sample, z_glass)
+    var src_base = s.select_u(use_refract, shb, hb)
+    var bg_r = s.load_float(b_hdr, src_base)
+    var bg_g = s.load_float(b_hdr, s.iadd(src_base, s.uint(1)))
+    var bg_b = s.load_float(b_hdr, s.iadd(src_base, s.uint(2)))
+
+    var cur_r = s.load_float(b_hdr, hb)
+    var cur_g = s.load_float(b_hdr, s.iadd(hb, s.uint(1)))
+    var cur_b = s.load_float(b_hdr, s.iadd(hb, s.uint(2)))
+    var tr = s.fsub(s.float(1.0), opacity)
+    s.store_float(b_hdr, hb, s.fma(bg_r, tr, cur_r))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fma(bg_g, tr, cur_g))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fma(bg_b, tr, cur_b))
     return s.finish()

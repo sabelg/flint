@@ -15,6 +15,9 @@ comptime COOKIE_BYTES: Int = 256
 comptime COMMAND_ERROR: UInt32 = 0
 comptime COMMAND_REPLY: UInt32 = 2
 comptime COMMAND_CREATE_PLAYBACK_STREAM: UInt32 = 3
+comptime COMMAND_DELETE_PLAYBACK_STREAM: UInt32 = 4
+comptime COMMAND_CREATE_RECORD_STREAM: UInt32 = 5
+comptime COMMAND_DELETE_RECORD_STREAM: UInt32 = 6
 comptime COMMAND_AUTH: UInt32 = 8
 comptime COMMAND_SET_CLIENT_NAME: UInt32 = 9
 comptime COMMAND_GET_SINK_INFO_LIST: UInt32 = 22
@@ -23,6 +26,7 @@ comptime COMMAND_UNDERFLOW: UInt32 = 63
 comptime COMMAND_STREAM_KILLED: UInt32 = 64
 
 comptime SAMPLE_S16LE: UInt8 = 3
+comptime CHANNEL_MONO: UInt8 = 0
 comptime CHANNEL_LEFT: UInt8 = 1
 comptime CHANNEL_RIGHT: UInt8 = 2
 comptime VOLUME_NORMAL: UInt32 = 0x10000
@@ -33,6 +37,20 @@ comptime MSG_NOSIGNAL: Int32 = 0x4000
 comptime EAGAIN: Int32 = 11
 comptime POLLIN_MASK: UInt8 = 0x01
 comptime POLLOUT_MASK: UInt8 = 0x04
+comptime POLLERR_MASK: Int = 0x08
+comptime POLLHUP_MASK: Int = 0x10
+comptime POLLNVAL_MASK: Int = 0x20
+comptime SEND_ALL_MAX_EAGAIN_RETRIES: Int = 200
+comptime SEND_ALL_POLL_TIMEOUT_MS: Int32 = 5
+comptime SEND_ALL_BACKOFF_NS: Int = 250_000
+
+
+def _pulse_sleep_ns(ns: Int):
+    var ts = Array[Int64, 2](fill=0)
+    ts[0] = Int64(ns // 1_000_000_000)
+    ts[1] = Int64(ns % 1_000_000_000)
+    _ = external_call["nanosleep", Int32](Pointer(to=ts), Int(0))
+    _ = ts[1]
 
 
 def put_be32(mut data: List[UInt8], value: UInt32):
@@ -294,6 +312,16 @@ def parse_sink_list(reply: List[UInt8]) -> List[SinkInfo]:
     return sinks^
 
 
+comptime PULSE_INCOMING_CAP: Int = 65536
+comptime PULSE_FRAME_PAYLOAD_CAP: Int = 8192
+comptime PULSE_PENDING_OUT_CAP: Int = 65536
+
+comptime PULSE_ERR_NONE: Int32 = 0
+comptime PULSE_ERR_DISCONNECTED: Int32 = 1
+comptime PULSE_ERR_WRITE_FAILED: Int32 = 2
+comptime PULSE_ERR_STREAM_KILLED: Int32 = 3
+
+
 struct PulseClient(Movable):
     var fd: Int
     var channel: UInt32
@@ -301,12 +329,16 @@ struct PulseClient(Movable):
     var next_tag: UInt32
     var incoming: List[UInt8]
     var incoming_head: Int
+    var incoming_len: Int
     var recv_buf: List[UInt8]
     var frame_payload: List[UInt8]
+    var frame_payload_len: Int
     var pending_out: List[UInt8]
     var pending_out_head: Int
+    var pending_out_len: Int
     var poll_fd_buf: List[UInt8]
     var underflows: Int
+    var rt_error_code: Int32
     var error: String
 
     def __init__(out self):
@@ -314,14 +346,18 @@ struct PulseClient(Movable):
         self.channel = 0
         self.requested_bytes = 0
         self.next_tag = 0
-        self.incoming = List[UInt8](capacity=8192)
+        self.incoming = List[UInt8](length=PULSE_INCOMING_CAP, fill=0)
         self.incoming_head = 0
+        self.incoming_len = 0
         self.recv_buf = List[UInt8](length=4096, fill=0)
-        self.frame_payload = List[UInt8](capacity=512)
-        self.pending_out = List[UInt8](capacity=16384)
+        self.frame_payload = List[UInt8](length=PULSE_FRAME_PAYLOAD_CAP, fill=0)
+        self.frame_payload_len = 0
+        self.pending_out = List[UInt8](length=PULSE_PENDING_OUT_CAP, fill=0)
         self.pending_out_head = 0
+        self.pending_out_len = 0
         self.poll_fd_buf = List[UInt8](length=8, fill=0)
         self.underflows = 0
+        self.rt_error_code = PULSE_ERR_NONE
         self.error = ""
 
     def __moveinit__(out self, deinit existing: Self):
@@ -331,12 +367,16 @@ struct PulseClient(Movable):
         self.next_tag = existing.next_tag
         self.incoming = existing.incoming^
         self.incoming_head = existing.incoming_head
+        self.incoming_len = existing.incoming_len
         self.recv_buf = existing.recv_buf^
         self.frame_payload = existing.frame_payload^
+        self.frame_payload_len = existing.frame_payload_len
         self.pending_out = existing.pending_out^
         self.pending_out_head = existing.pending_out_head
+        self.pending_out_len = existing.pending_out_len
         self.poll_fd_buf = existing.poll_fd_buf^
         self.underflows = existing.underflows
+        self.rt_error_code = existing.rt_error_code
         self.error = existing.error^
         existing.fd = -1
         existing.channel = 0
@@ -350,13 +390,32 @@ struct PulseClient(Movable):
         self.close()
         return False
 
+    def fail_rt(mut self, code: Int32) -> Bool:
+        """RT-safe failure path: records numeric error code and closes fd with ZERO String/List allocations."""
+        self.rt_error_code = code
+        self.close()
+        return False
+
+    def last_error(self) -> String:
+        """Control-thread error text combining setup `error` and RT-safe `rt_error_code`."""
+        if self.error.byte_length() > 0:
+            return self.error
+        if self.rt_error_code == PULSE_ERR_DISCONNECTED:
+            return "sound server disconnected"
+        if self.rt_error_code == PULSE_ERR_WRITE_FAILED:
+            return "sound server write failed"
+        if self.rt_error_code == PULSE_ERR_STREAM_KILLED:
+            return "sound server closed the stream"
+        return ""
+
     def close(mut self):
         close_fd(self.fd)
         self.fd = -1
-        self.incoming.clear()
         self.incoming_head = 0
-        self.pending_out.clear()
+        self.incoming_len = 0
+        self.frame_payload_len = 0
         self.pending_out_head = 0
+        self.pending_out_len = 0
 
     def connected(self) -> Bool:
         return self.fd >= 0
@@ -396,20 +455,54 @@ struct PulseClient(Movable):
 
     def send_all(mut self, data: List[UInt8], first_flags: Int32) -> Int:
         """Returns bytes sent, 0 if the socket is full, or -1 on failure."""
+        if self.fd < 0:
+            return -1
         var sent = 0
         var flags = first_flags
+        var eagain_retries = 0
+        var pfd = Array[UInt8, 8](fill=0)
+        var fd32 = UInt32(self.fd)
+        pfd[0] = UInt8(fd32 & 0xFF)
+        pfd[1] = UInt8((fd32 >> 8) & 0xFF)
+        pfd[2] = UInt8((fd32 >> 16) & 0xFF)
+        pfd[3] = UInt8((fd32 >> 24) & 0xFF)
         while sent < len(data):
             var count = Int(external_call["send", Int64](Int32(self.fd), data.unsafe_ptr().unsafe_offset(sent), Int64(len(data) - sent), flags))
-            if count <= 0:
-                var error = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
-                if error == EINTR:
-                    continue
-                if error == EAGAIN and sent == 0:
-                    return 0
-                if error != EAGAIN:
-                    return -1
-            else:
+            if count > 0:
                 sent += count
+                eagain_retries = 0
+                # Finish a started frame, or the stream would lose its framing.
+                flags = MSG_NOSIGNAL
+                continue
+            if count == 0:
+                return -1
+            var error = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+            if error == EINTR:
+                continue
+            if error == EAGAIN and sent == 0:
+                return 0
+            if error != EAGAIN:
+                return -1
+            # Partial frame already on the wire: avoid tight CPU spin while waiting for POLLOUT.
+            eagain_retries += 1
+            if eagain_retries > SEND_ALL_MAX_EAGAIN_RETRIES:
+                return -1
+            pfd[4] = POLLOUT_MASK
+            pfd[5] = 0
+            pfd[6] = 0
+            pfd[7] = 0
+            var pr = external_call["poll", Int32](Pointer(to=pfd), UInt64(1), SEND_ALL_POLL_TIMEOUT_MS)
+            var revents = Int(pfd[6]) | (Int(pfd[7]) << 8)
+            if pr > 0:
+                if (revents & (POLLERR_MASK | POLLHUP_MASK | POLLNVAL_MASK)) != 0:
+                    return -1
+                if eagain_retries >= 2:
+                    _pulse_sleep_ns(SEND_ALL_BACKOFF_NS)
+            elif pr < 0:
+                var poll_err = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+                if poll_err != EINTR:
+                    return -1
+                _pulse_sleep_ns(SEND_ALL_BACKOFF_NS)
             # Finish a started frame, or the stream would lose its framing.
             flags = MSG_NOSIGNAL
         return sent
@@ -420,22 +513,42 @@ struct PulseClient(Movable):
         return self.send_all(frame, MSG_NOSIGNAL) == len(frame)
 
     def receive(mut self):
+        """Drains available bytes from the socket into pre-allocated `incoming` with ZERO heap allocations."""
         while self.fd >= 0:
-            var count = Int(external_call["recv", Int64](Int32(self.fd), self.recv_buf.unsafe_ptr(), Int64(len(self.recv_buf)), MSG_DONTWAIT))
+            var cap = len(self.incoming)
+            if self.incoming_head > 0 and self.incoming_len >= cap - len(self.recv_buf):
+                var rem = self.incoming_len - self.incoming_head
+                if rem > 0:
+                    _ = external_call["memmove", Int](
+                        Int(self.incoming.unsafe_ptr()),
+                        Int(self.incoming.unsafe_ptr().unsafe_offset(self.incoming_head)),
+                        rem,
+                    )
+                self.incoming_len = rem
+                self.incoming_head = 0
+            var space = cap - self.incoming_len
+            if space <= 0:
+                return
+            var want = len(self.recv_buf) if space >= len(self.recv_buf) else space
+            var count = Int(external_call["recv", Int64](Int32(self.fd), self.recv_buf.unsafe_ptr(), Int64(want), MSG_DONTWAIT))
             if count == 0:
-                _ = self.fail("sound server disconnected")
+                _ = self.fail_rt(PULSE_ERR_DISCONNECTED)
                 return
             if count < 0:
                 var error = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
                 if error == EINTR:
                     continue
                 return
-            for index in range(count):
-                self.incoming.append(self.recv_buf[index])
+            _ = external_call["memcpy", Int](
+                Int(self.incoming.unsafe_ptr().unsafe_offset(self.incoming_len)),
+                Int(self.recv_buf.unsafe_ptr()),
+                count,
+            )
+            self.incoming_len += count
 
     def next_frame(mut self, mut channel: UInt32, mut payload: List[UInt8]) -> Bool:
         """Remove one complete frame from the received bytes without per-frame heap churn."""
-        var avail = len(self.incoming) - self.incoming_head
+        var avail = self.incoming_len - self.incoming_head
         if avail < DESCRIPTOR_BYTES:
             return False
         var length = Int(get_be32(self.incoming, self.incoming_head))
@@ -451,17 +564,17 @@ struct PulseClient(Movable):
                 length,
             )
         self.incoming_head += DESCRIPTOR_BYTES + length
-        if self.incoming_head >= len(self.incoming):
-            self.incoming.clear()
+        if self.incoming_head >= self.incoming_len:
+            self.incoming_len = 0
             self.incoming_head = 0
         elif self.incoming_head >= 4096:
-            var rem = len(self.incoming) - self.incoming_head
+            var rem = self.incoming_len - self.incoming_head
             _ = external_call["memmove", Int](
                 Int(self.incoming.unsafe_ptr()),
                 Int(self.incoming.unsafe_ptr().unsafe_offset(self.incoming_head)),
                 rem,
             )
-            self.incoming.resize(rem, 0)
+            self.incoming_len = rem
             self.incoming_head = 0
         return True
 
@@ -581,47 +694,47 @@ struct PulseClient(Movable):
         return self.request(body^, tag, reply)
 
     def _next_frame_scratch(mut self, mut channel: UInt32) -> Bool:
-        """Removes one complete frame into `self.frame_payload` with zero per-frame heap alloc."""
-        var avail = len(self.incoming) - self.incoming_head
+        """Removes one complete frame into pre-allocated `self.frame_payload` with ZERO heap allocations."""
+        var avail = self.incoming_len - self.incoming_head
         if avail < DESCRIPTOR_BYTES:
             return False
         var length = Int(get_be32(self.incoming, self.incoming_head))
         if avail < DESCRIPTOR_BYTES + length:
             return False
         channel = get_be32(self.incoming, self.incoming_head + 4)
-        self.frame_payload.clear()
-        self.frame_payload.resize(length, 0)
-        if length > 0:
+        var copy_len = length if length <= len(self.frame_payload) else len(self.frame_payload)
+        self.frame_payload_len = copy_len
+        if copy_len > 0:
             _ = external_call["memcpy", Int](
                 Int(self.frame_payload.unsafe_ptr()),
                 Int(self.incoming.unsafe_ptr().unsafe_offset(self.incoming_head + DESCRIPTOR_BYTES)),
-                length,
+                copy_len,
             )
         self.incoming_head += DESCRIPTOR_BYTES + length
-        if self.incoming_head >= len(self.incoming):
-            self.incoming.clear()
+        if self.incoming_head >= self.incoming_len:
+            self.incoming_len = 0
             self.incoming_head = 0
         elif self.incoming_head >= 4096:
-            var rem = len(self.incoming) - self.incoming_head
+            var rem = self.incoming_len - self.incoming_head
             _ = external_call["memmove", Int](
                 Int(self.incoming.unsafe_ptr()),
                 Int(self.incoming.unsafe_ptr().unsafe_offset(self.incoming_head)),
                 rem,
             )
-            self.incoming.resize(rem, 0)
+            self.incoming_len = rem
             self.incoming_head = 0
         return True
 
     def _handle_event_scratch(mut self):
-        if len(self.frame_payload) < 10:
+        if self.frame_payload_len < 10:
             return
         var command = get_be32(self.frame_payload, 1)
-        if command == COMMAND_REQUEST and len(self.frame_payload) >= 20 and get_be32(self.frame_payload, 11) == self.channel:
+        if command == COMMAND_REQUEST and self.frame_payload_len >= 20 and get_be32(self.frame_payload, 11) == self.channel:
             self.requested_bytes += Int(get_be32(self.frame_payload, 16))
         elif command == COMMAND_UNDERFLOW:
             self.underflows += 1
         elif command == COMMAND_STREAM_KILLED:
-            _ = self.fail("sound server closed the stream")
+            _ = self.fail_rt(PULSE_ERR_STREAM_KILLED)
 
     def pump(mut self):
         """Collect buffer requests from the sound server."""
@@ -632,14 +745,14 @@ struct PulseClient(Movable):
                 self._handle_event_scratch()
 
     def has_pending_write(self) -> Bool:
-        return self.pending_out_head < len(self.pending_out)
+        return self.pending_out_head < self.pending_out_len
 
     def flush_pending(mut self) -> Bool:
-        """Flushes any buffered partial PCM frame without blocking. Returns False on fatal socket error."""
+        """Flushes any buffered partial PCM frame without blocking or heap alloc. Returns False on fatal error."""
         if self.fd < 0:
             return False
-        while self.pending_out_head < len(self.pending_out):
-            var rem = len(self.pending_out) - self.pending_out_head
+        while self.pending_out_head < self.pending_out_len:
+            var rem = self.pending_out_len - self.pending_out_head
             var count = Int(external_call["send", Int64](
                 Int32(self.fd),
                 self.pending_out.unsafe_ptr().unsafe_offset(self.pending_out_head),
@@ -654,9 +767,9 @@ struct PulseClient(Movable):
                     continue
                 if error == EAGAIN:
                     break
-                return self.fail("sound server write failed")
-        if self.pending_out_head >= len(self.pending_out):
-            self.pending_out.clear()
+                return self.fail_rt(PULSE_ERR_WRITE_FAILED)
+        if self.pending_out_head >= self.pending_out_len:
+            self.pending_out_len = 0
             self.pending_out_head = 0
         return True
 
@@ -676,16 +789,15 @@ struct PulseClient(Movable):
         return external_call["poll", Int32](self.poll_fd_buf.unsafe_ptr(), UInt64(1), timeout_ms) > 0
 
     def write_samples(mut self, samples: List[Int16]) -> Bool:
-        """Queues and flushes one PCM block using pre-allocated buffers. Partial writes on EAGAIN
-        remain buffered in `pending_out` and are drained by `flush_pending()`."""
+        """Queues and flushes one PCM block using fixed pre-allocated `pending_out` (ZERO RT heap alloc)."""
         if not self.flush_pending():
             return False
         if self.has_pending_write():
             return False
         var bytes = len(samples) * 2
         var total = DESCRIPTOR_BYTES + bytes
-        self.pending_out.clear()
-        self.pending_out.resize(total, 0)
+        if total > len(self.pending_out):
+            return False
         var len_u32 = UInt32(bytes)
         self.pending_out[0] = UInt8((len_u32 >> 24) & 0xFF)
         self.pending_out[1] = UInt8((len_u32 >> 16) & 0xFF)
@@ -695,7 +807,8 @@ struct PulseClient(Movable):
         self.pending_out[5] = UInt8((self.channel >> 16) & 0xFF)
         self.pending_out[6] = UInt8((self.channel >> 8) & 0xFF)
         self.pending_out[7] = UInt8(self.channel & 0xFF)
-        # Bytes 8..19 are offset (0) and flags (0), already zeroed by resize.
+        for zi in range(8, DESCRIPTOR_BYTES):
+            self.pending_out[zi] = UInt8(0)
         if bytes > 0:
             _ = external_call["memcpy", Int](
                 Int(self.pending_out.unsafe_ptr().unsafe_offset(DESCRIPTOR_BYTES)),
@@ -703,5 +816,152 @@ struct PulseClient(Movable):
                 bytes,
             )
         self.pending_out_head = 0
+        self.pending_out_len = total
         self.requested_bytes -= bytes
         return self.flush_pending()
+
+
+# ==============================================================================
+# Direct PulseAudio/PipeWire Native Protocol Capture Stream (Microphone Input)
+# ==============================================================================
+
+def tag_sample_spec_ch(mut data: List[UInt8], rate: UInt32, channels: UInt8):
+    data.append(UInt8(ord("a")))
+    data.append(SAMPLE_S16LE)
+    data.append(channels)
+    put_be32(data, rate)
+
+
+def tag_channel_map_ch(mut data: List[UInt8], channels: UInt8):
+    data.append(UInt8(ord("m")))
+    data.append(channels)
+    if channels == 1:
+        data.append(CHANNEL_MONO)
+    else:
+        data.append(CHANNEL_LEFT)
+        data.append(CHANNEL_RIGHT)
+        for _ in range(2, Int(channels)):
+            data.append(CHANNEL_MONO)
+
+
+def create_record_stream_body(
+    tag: UInt32,
+    rate: UInt32,
+    channels: UInt8,
+    fragsize_bytes: UInt32,
+    source: String = "",
+) -> List[UInt8]:
+    """PulseAudio native protocol v13 `PA_COMMAND_CREATE_RECORD_STREAM` request."""
+    var body = List[UInt8]()
+    tag_u32(body, COMMAND_CREATE_RECORD_STREAM)
+    tag_u32(body, tag)
+    tag_sample_spec_ch(body, rate, channels)
+    tag_channel_map_ch(body, channels)
+    tag_u32(body, NO_INDEX)  # source index: chosen by name or default
+    if source.byte_length() > 0:
+        tag_string(body, source)
+    else:
+        tag_null_string(body)
+    tag_u32(body, 0xFFFFFFFF)  # maxlength: server default
+    tag_bool(body, False)      # corked = false
+    tag_u32(body, fragsize_bytes)
+    for _ in range(7):         # no_remap through variable_rate
+        tag_bool(body, False)
+    tag_bool(body, False)      # peak_detect = false
+    tag_bool(body, True)       # adjust_latency = true
+    tag_proplist(body, "media.name", "Flint VOIP Mic")
+    return body^
+
+
+comptime PULSE_CAPTURE_RING_SAMPLES: Int = 32768
+
+
+struct PulseCaptureClient(Movable):
+    """Pure-Mojo PulseAudio/PipeWire native protocol microphone capture client (zero libpulse)."""
+
+    var client: PulseClient
+    var rate: Int
+    var channels: Int
+    var ring: List[Int16]
+    var ring_read: Int
+    var ring_write: Int
+    var ring_count: Int
+
+    def __init__(out self):
+        self.client = PulseClient()
+        self.rate = 16000
+        self.channels = 1
+        self.ring = List[Int16](length=PULSE_CAPTURE_RING_SAMPLES, fill=Int16(0))
+        self.ring_read = 0
+        self.ring_write = 0
+        self.ring_count = 0
+
+    def connected(self) -> Bool:
+        return self.client.connected()
+
+    def close(mut self):
+        self.client.close()
+        self.ring_read = 0
+        self.ring_write = 0
+        self.ring_count = 0
+
+    def connect(mut self, rate: Int = 16000, channels: Int = 1, frag_frames: Int = 320, source: String = "") -> Bool:
+        """Opens a non-blocking PulseAudio/PipeWire record stream (`S16_LE`)."""
+        var ch = max(1, min(2, channels))
+        var sr = max(8000, min(96000, rate))
+        var ff = max(64, min(4096, frag_frames))
+        if not self.client.handshake():
+            return False
+        var reply = List[UInt8]()
+        var tag = self.client.new_tag()
+        var frag_bytes = UInt32(ff * ch * 2)
+        var body = create_record_stream_body(tag, UInt32(sr), UInt8(ch), frag_bytes, source)
+        if not self.client.request(body^, tag, reply):
+            return False
+        if len(reply) < 15:
+            return self.client.fail("sound server sent a short record stream reply")
+        self.client.channel = get_be32(reply, 11)
+        self.rate = sr
+        self.channels = ch
+        self.ring_read = 0
+        self.ring_write = 0
+        self.ring_count = 0
+        return True
+
+    def pump(mut self):
+        """Drains captured PCM frames from the PulseAudio Unix socket into the pre-allocated ring."""
+        if not self.client.connected():
+            return
+        self.client.receive()
+        var ch_id = UInt32(0)
+        while self.client.fd >= 0 and self.client._next_frame_scratch(ch_id):
+            if ch_id == COMMAND_CHANNEL:
+                self.client._handle_event_scratch()
+            elif ch_id == self.client.channel:
+                var n_bytes = self.client.frame_payload_len
+                var n_samp = n_bytes // 2
+                for i in range(n_samp):
+                    var lo = Int(self.client.frame_payload[i * 2])
+                    var hi = Int(self.client.frame_payload[i * 2 + 1])
+                    var u = lo | (hi << 8)
+                    var s = Int16(u - 65536 if u >= 32768 else u)
+                    self.ring[self.ring_write] = s
+                    self.ring_write = (self.ring_write + 1) % PULSE_CAPTURE_RING_SAMPLES
+                    if self.ring_count < PULSE_CAPTURE_RING_SAMPLES:
+                        self.ring_count += 1
+                    else:
+                        self.ring_read = (self.ring_read + 1) % PULSE_CAPTURE_RING_SAMPLES
+
+    def available_samples(self) -> Int:
+        return self.ring_count
+
+    def read_samples(mut self, mut out_pcm: List[Int16], count: Int) -> Int:
+        """Reads up to `count` captured `Int16` samples into `out_pcm` (zero heap allocation)."""
+        self.pump()
+        out_pcm.clear()
+        var take = min(max(0, count), self.ring_count)
+        for _ in range(take):
+            out_pcm.append(self.ring[self.ring_read])
+            self.ring_read = (self.ring_read + 1) % PULSE_CAPTURE_RING_SAMPLES
+        self.ring_count -= take
+        return take

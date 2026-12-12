@@ -287,6 +287,22 @@ struct ConsoleVars(Copyable, Movable):
                 return index
         return -1
 
+    def get_by_name(self, name: String, default: Float32 = 0.0) -> Float32:
+        var idx = self.find(name)
+        if idx < 0:
+            return default
+        return self.get(idx)
+
+    def set_by_name(mut self, name: String, value: Float32) -> Bool:
+        var idx = self.find(name)
+        if idx < 0:
+            return False
+        self.set(idx, value)
+        return True
+
+    def is_dynamic(self, index: Int) -> Bool:
+        return index >= CVAR_COUNT and index < len(self.values)
+
     def describe(self, index: Int) -> String:
         if index < 0 or index >= len(self.values):
             return ""

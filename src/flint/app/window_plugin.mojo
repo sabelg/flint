@@ -8,6 +8,7 @@ Provides:
   polling window events into `InputStateResource` in `STAGE_FIRST` (before
   `InputPlugin` consumes `InputState`), and tearing down cleanly in `STAGE_SHUTDOWN`.
 """
+from std.sys.info import CompilationTarget
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
@@ -20,7 +21,19 @@ from flint.app.engine_app import (
 from flint.core.jobs import JobPool
 from flint.ecs.world import ParallelCommands, World, comp_hash64
 from flint.input.plugin import InputStateResource, ensure_headless_input_swap_hook
+from flint.platform.macos_window import CocoaWindow
 from flint.platform.wayland import WaylandWindow
+from flint.platform.win32_window import Win32Window
+
+
+def active_window_backend_name() -> String:
+    """Returns the native windowing backend selected for the active `CompilationTarget`."""
+    comptime if CompilationTarget.is_macos():
+        return "macos_cocoa"
+    elif CompilationTarget.is_linux():
+        return "linux_wayland_x11_kms"
+    else:
+        return "win32"
 
 
 struct WindowStateResource(Resource, Movable):
@@ -37,6 +50,12 @@ struct WindowStateResource(Resource, Movable):
     var focused: Bool
     var initialized: Bool
     var windows: List[WaylandWindow]
+    var macos_windows: List[CocoaWindow]
+    var win32_windows: List[Win32Window]
+    # IME request from the app's UI: a text field has keyboard focus, with its caret rectangle in
+    # framebuffer pixels. Sent to the backend (`WaylandWindow.set_text_input`) on every poll.
+    var text_input_wanted: Bool
+    var text_input_rect: Tuple[Float32, Float32, Float32, Float32]
 
     def __init__(
         out self,
@@ -57,6 +76,16 @@ struct WindowStateResource(Resource, Movable):
         self.focused = True
         self.initialized = False
         self.windows = List[WaylandWindow]()
+        self.macos_windows = List[CocoaWindow]()
+        self.win32_windows = List[Win32Window]()
+        self.text_input_wanted = False
+        self.text_input_rect = (Float32(0.0), Float32(0.0), Float32(1.0), Float32(1.0))
+
+    def set_text_input(mut self, wanted: Bool, x: Float32 = 0.0, y: Float32 = 0.0, w: Float32 = 1.0, h: Float32 = 1.0):
+        """Asks for the platform IME while a text field has keyboard focus (caret in framebuffer px)."""
+        self.text_input_wanted = wanted
+        if wanted:
+            self.text_input_rect = (x, y, w, h)
 
     def request_close(mut self):
         self.close_requested = True
@@ -68,6 +97,12 @@ struct WindowStateResource(Resource, Movable):
         for i in range(len(self.windows)):
             self.windows[i].shutdown()
         self.windows.clear()
+        for i in range(len(self.macos_windows)):
+            self.macos_windows[i].shutdown()
+        self.macos_windows.clear()
+        for i in range(len(self.win32_windows)):
+            self.win32_windows[i].shutdown()
+        self.win32_windows.clear()
         self.initialized = False
 
     def __deinit__(deinit self):
@@ -88,22 +123,53 @@ def _sys_window_startup(
     ref win_res = win_opt.value()[unsafe_offset=0]
     if win_res.headless or win_res.initialized:
         return
-    var win = WaylandWindow()
-    win.window_title = win_res.title
-    if win_res.gpu_surface:
-        win.enable_vulkan_bridge()
-    if win.initialize(win_res.width, win_res.height):
-        var fb = win.framebuffer_size()
-        if fb[0] > 0 and fb[1] > 0:
-            win_res.width = fb[0]
-            win_res.height = fb[1]
-        win_res.content_scale = win.content_scale()
-        win_res.focused = win.focused
-        win_res.windows.append(win^)
-        win_res.initialized = True
-        var in_opt = resources.get_ptr_mut[InputStateResource]()
-        if in_opt:
-            in_opt.value()[unsafe_offset=0].has_os_window = True
+    comptime if CompilationTarget.is_macos():
+        var win = CocoaWindow()
+        win.window_title = win_res.title
+        if win.initialize(win_res.width, win_res.height, win_res.title):
+            var fb = win.framebuffer_size()
+            if fb[0] > 0 and fb[1] > 0:
+                win_res.width = fb[0]
+                win_res.height = fb[1]
+            win_res.content_scale = win.content_scale()
+            win_res.focused = win.focused
+            win_res.macos_windows.append(win^)
+            win_res.initialized = True
+            var in_opt = resources.get_ptr_mut[InputStateResource]()
+            if in_opt:
+                in_opt.value()[unsafe_offset=0].has_os_window = True
+    elif CompilationTarget.is_linux():
+        var win = WaylandWindow()
+        win.window_title = win_res.title
+        if win_res.gpu_surface:
+            win.enable_vulkan_bridge()
+        if win.initialize(win_res.width, win_res.height):
+            var fb = win.framebuffer_size()
+            if fb[0] > 0 and fb[1] > 0:
+                win_res.width = fb[0]
+                win_res.height = fb[1]
+            win_res.content_scale = win.content_scale()
+            win_res.focused = win.focused
+            win_res.windows.append(win^)
+            win_res.initialized = True
+            var in_opt = resources.get_ptr_mut[InputStateResource]()
+            if in_opt:
+                in_opt.value()[unsafe_offset=0].has_os_window = True
+    else:
+        var win = Win32Window()
+        win.window_title = win_res.title
+        if win.initialize(win_res.width, win_res.height, win_res.title):
+            var fb = win.framebuffer_size()
+            if fb[0] > 0 and fb[1] > 0:
+                win_res.width = fb[0]
+                win_res.height = fb[1]
+            win_res.content_scale = win.content_scale()
+            win_res.focused = win.focused
+            win_res.win32_windows.append(win^)
+            win_res.initialized = True
+            var in_opt = resources.get_ptr_mut[InputStateResource]()
+            if in_opt:
+                in_opt.value()[unsafe_offset=0].has_os_window = True
 
 
 def _sys_window_poll(
@@ -120,25 +186,73 @@ def _sys_window_poll(
         return
     ref win_res = win_opt.value()[unsafe_offset=0]
     win_res.resized = False
-    if len(win_res.windows) == 0:
+    comptime if CompilationTarget.is_macos():
+        if len(win_res.macos_windows) == 0:
+            if in_opt:
+                in_opt.value()[unsafe_offset=0].has_os_window = False
+            return
+        ref win = win_res.macos_windows[0]
         if in_opt:
-            in_opt.value()[unsafe_offset=0].has_os_window = False
-        return
-    ref win = win_res.windows[0]
-    if in_opt:
-        in_opt.value()[unsafe_offset=0].has_os_window = True
-        ref input_state = in_opt.value()[unsafe_offset=0].input
-        input_state.begin_frame()
-        win.poll_events(input_state)
-    var fb = win.framebuffer_size()
-    if fb[0] > 0 and fb[1] > 0 and (fb[0] != win_res.width or fb[1] != win_res.height):
-        win_res.width = fb[0]
-        win_res.height = fb[1]
-        win_res.resized = True
-    win_res.content_scale = win.content_scale()
-    win_res.focused = win.focused
-    if win.should_close():
-        win_res.close_requested = True
+            in_opt.value()[unsafe_offset=0].has_os_window = True
+            ref input_state = in_opt.value()[unsafe_offset=0].input
+            input_state.begin_frame()
+            win.poll_events(input_state)
+        var fb = win.framebuffer_size()
+        if fb[0] > 0 and fb[1] > 0 and (fb[0] != win_res.width or fb[1] != win_res.height):
+            win_res.width = fb[0]
+            win_res.height = fb[1]
+            win_res.resized = True
+        win_res.content_scale = win.content_scale()
+        win_res.focused = win.focused
+        if win.should_close():
+            win_res.close_requested = True
+    elif CompilationTarget.is_linux():
+        if len(win_res.windows) == 0:
+            if in_opt:
+                in_opt.value()[unsafe_offset=0].has_os_window = False
+            return
+        ref win = win_res.windows[0]
+        if in_opt:
+            in_opt.value()[unsafe_offset=0].has_os_window = True
+            ref input_state = in_opt.value()[unsafe_offset=0].input
+            input_state.begin_frame()
+            win.set_text_input(
+                win_res.text_input_wanted,
+                win_res.text_input_rect[0],
+                win_res.text_input_rect[1],
+                win_res.text_input_rect[2],
+                win_res.text_input_rect[3],
+            )
+            win.poll_events(input_state)
+        var fb = win.framebuffer_size()
+        if fb[0] > 0 and fb[1] > 0 and (fb[0] != win_res.width or fb[1] != win_res.height):
+            win_res.width = fb[0]
+            win_res.height = fb[1]
+            win_res.resized = True
+        win_res.content_scale = win.content_scale()
+        win_res.focused = win.focused
+        if win.should_close():
+            win_res.close_requested = True
+    else:
+        if len(win_res.win32_windows) == 0:
+            if in_opt:
+                in_opt.value()[unsafe_offset=0].has_os_window = False
+            return
+        ref win = win_res.win32_windows[0]
+        if in_opt:
+            in_opt.value()[unsafe_offset=0].has_os_window = True
+            ref input_state = in_opt.value()[unsafe_offset=0].input
+            input_state.begin_frame()
+            win.poll_events(input_state)
+        var fb = win.framebuffer_size()
+        if fb[0] > 0 and fb[1] > 0 and (fb[0] != win_res.width or fb[1] != win_res.height):
+            win_res.width = fb[0]
+            win_res.height = fb[1]
+            win_res.resized = True
+        win_res.content_scale = win.content_scale()
+        win_res.focused = win.focused
+        if win.should_close():
+            win_res.close_requested = True
 
 
 def _sys_window_shutdown(

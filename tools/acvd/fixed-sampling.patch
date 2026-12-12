@@ -1,0 +1,12 @@
+--- a/Common/vtkUniformClustering.h
++++ b/Common/vtkUniformClustering.h
+@@ -1230,7 +1230,8 @@
+ 				FirstItem++;
+ 		}
+ 
+-		if ( !Found ) continue;
++		// Flint adaptation, December 2026. Exhausted samples must enter the region-splitting fallback.
++		if ( !Found ) break;
+ 		while( IQueue.size() ) IQueue.pop();
+ 		IQueue.push( item );
+ 		SWeights=0;

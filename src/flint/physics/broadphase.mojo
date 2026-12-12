@@ -50,6 +50,13 @@ struct BroadphaseInput(Movable):
         self.awake.append(awake)
         self.filters.append(filter)
 
+    def clear(mut self):
+        self.lo.clear()
+        self.hi.clear()
+        self.live.clear()
+        self.awake.clear()
+        self.filters.clear()
+
     def rows(self) -> Int:
         return len(self.lo)
 
@@ -532,13 +539,59 @@ def find_pairs(input: BroadphaseInput, jobs: Int = 0) -> PairResult:
     return find_pairs_into_bvh8(input, nodes8, jobs)
 
 
+def refit_bvh8_from_input(
+    input: BroadphaseInput,
+    mut nodes8: List[BroadphaseNode8],
+    expected_live: Int,
+) -> Bool:
+    """O(N) bottom-up refit of an existing 8-wide BVH directly from `input`'s swept bounds.
+    Returns `False` if leaf count or validity diverges from `expected_live` (caller falls back to rebuild)."""
+    var n_nodes = len(nodes8)
+    if n_nodes == 0:
+        return False
+    var rows = input.rows()
+    var leaf_seen = 0
+    for ni in range(n_nodes - 1, -1, -1):
+        var node = nodes8[ni]
+        comptime for c in range(_BP_LANES):
+            var ch = Int(node.child[c])
+            if ch < 0:
+                var slot = -ch - 1
+                if slot < 0 or slot >= rows or not input.live[slot]:
+                    return False
+                var blo = input.lo[slot]
+                var bhi = input.hi[slot]
+                if not (blo.x <= bhi.x and blo.y <= bhi.y and blo.z <= bhi.z):
+                    return False
+                node.min_x[c] = blo.x
+                node.min_y[c] = blo.y
+                node.min_z[c] = blo.z
+                node.max_x[c] = bhi.x
+                node.max_y[c] = bhi.y
+                node.max_z[c] = bhi.z
+                leaf_seen += 1
+            elif ch > 0:
+                if ch >= n_nodes:
+                    return False
+                ref cn = nodes8[ch]
+                node.min_x[c] = cn.min_x.reduce_min()
+                node.min_y[c] = cn.min_y.reduce_min()
+                node.min_z[c] = cn.min_z.reduce_min()
+                node.max_x[c] = cn.max_x.reduce_max()
+                node.max_y[c] = cn.max_y.reduce_max()
+                node.max_z[c] = cn.max_z.reduce_max()
+        nodes8[ni] = node
+    return leaf_seen == expected_live
+
+
 def find_pairs_into_bvh8(
     input: BroadphaseInput,
     mut out_nodes8: List[BroadphaseNode8],
     jobs: Int = 0,
+    allow_refit: Bool = False,
 ) -> PairResult:
-    """Same as `find_pairs`, but writes the built 8-wide SAH BVH into `out_nodes8`
-    so the caller can retain and refit it without rebuilding a second BVH8 per tick."""
+    """Same as `find_pairs`, but writes (or refits when `allow_refit=True` and topology is unchanged)
+    the 8-wide SAH BVH in `out_nodes8` so the caller can retain and refit it across ticks."""
     var result = PairResult()
     var rows = input.rows()
     if rows < 2:
@@ -569,12 +622,16 @@ def find_pairs_into_bvh8(
     if live_count < 2 or awake_count == 0:
         return result^
 
-    var bin_nodes = List[_BpBinNode](capacity=2 * live_count)
-    var bin_root = _build_bp_bvh2(input, live_rows, cx, cy, cz, 0, live_count, bin_nodes)
-    out_nodes8.clear()
-    out_nodes8.reserve((live_count + _BP_LANES - 1) // _BP_LANES + 4)
-    _ = _collapse_bp_bvh8(bin_nodes, bin_root, out_nodes8)
-    _ = bin_nodes^
+    var did_refit = False
+    if allow_refit and len(out_nodes8) > 0:
+        did_refit = refit_bvh8_from_input(input, out_nodes8, live_count)
+    if not did_refit:
+        var bin_nodes = List[_BpBinNode](capacity=2 * live_count)
+        var bin_root = _build_bp_bvh2(input, live_rows, cx, cy, cz, 0, live_count, bin_nodes)
+        out_nodes8.clear()
+        out_nodes8.reserve((live_count + _BP_LANES - 1) // _BP_LANES + 4)
+        _ = _collapse_bp_bvh8(bin_nodes, bin_root, out_nodes8)
+        _ = bin_nodes^
 
     var job_count = (awake_count + ROWS_PER_JOB - 1) // ROWS_PER_JOB
     if jobs == 0 or job_count <= 1:
@@ -619,3 +676,299 @@ def find_pairs_into_bvh8(
     result.wide = 0
     result.jobs = job_count
     return result^
+
+
+struct SplitBroadphaseBvh8(Copyable, Movable):
+    """Two-layer 8-wide SAH BVH broadphase splitting static geometry (`static_nodes8`,
+    rebuilt lazily only on static insert/remove) from dynamic bodies (`dynamic_nodes8`,
+    O(N)-refitted when dynamic count is unchanged), with per-slot `CollisionFilter`
+    masking and `JobPool`-parallel awake queries."""
+    var static_nodes8: List[BroadphaseNode8]
+    var dynamic_nodes8: List[BroadphaseNode8]
+    var is_static: List[Bool]
+    var live: List[Bool]
+    var awake: List[Bool]
+    var lo: List[Vec3]
+    var hi: List[Vec3]
+    var filters: List[CollisionFilter]
+    var static_dirty: Bool
+    var dynamic_dirty: Bool
+    var static_rebuilds: Int
+    var dynamic_refits: Int
+    var dynamic_rebuilds: Int
+    var static_count: Int
+    var dynamic_count: Int
+
+    def __init__(out self):
+        self.static_nodes8 = List[BroadphaseNode8]()
+        self.dynamic_nodes8 = List[BroadphaseNode8]()
+        self.is_static = List[Bool]()
+        self.live = List[Bool]()
+        self.awake = List[Bool]()
+        self.lo = List[Vec3]()
+        self.hi = List[Vec3]()
+        self.filters = List[CollisionFilter]()
+        self.static_dirty = True
+        self.dynamic_dirty = True
+        self.static_rebuilds = 0
+        self.dynamic_refits = 0
+        self.dynamic_rebuilds = 0
+        self.static_count = 0
+        self.dynamic_count = 0
+
+    def _ensure_slot(mut self, slot: Int):
+        while len(self.live) <= slot:
+            self.live.append(False)
+            self.is_static.append(False)
+            self.awake.append(False)
+            self.lo.append(Vec3())
+            self.hi.append(Vec3())
+            self.filters.append(CollisionFilter())
+
+    def insert_static(
+        mut self, slot: Int, blo: Vec3, bhi: Vec3, filt: CollisionFilter = CollisionFilter()
+    ):
+        self._ensure_slot(slot)
+        if not self.live[slot]:
+            self.static_count += 1
+        elif not self.is_static[slot]:
+            self.dynamic_count -= 1
+            self.static_count += 1
+            self.dynamic_dirty = True
+        self.live[slot] = True
+        self.is_static[slot] = True
+        self.awake[slot] = False
+        self.lo[slot] = blo
+        self.hi[slot] = bhi
+        self.filters[slot] = filt
+        self.static_dirty = True
+
+    def remove_static(mut self, slot: Int):
+        if slot >= 0 and slot < len(self.live) and self.live[slot] and self.is_static[slot]:
+            self.live[slot] = False
+            self.static_count -= 1
+            self.static_dirty = True
+
+    def insert_dynamic(
+        mut self,
+        slot: Int,
+        blo: Vec3,
+        bhi: Vec3,
+        is_awake: Bool = True,
+        filt: CollisionFilter = CollisionFilter(),
+    ):
+        self._ensure_slot(slot)
+        var topology_changed = False
+        if not self.live[slot]:
+            self.dynamic_count += 1
+            topology_changed = True
+        elif self.is_static[slot]:
+            self.static_count -= 1
+            self.dynamic_count += 1
+            self.static_dirty = True
+            topology_changed = True
+        self.live[slot] = True
+        self.is_static[slot] = False
+        self.awake[slot] = is_awake
+        self.lo[slot] = blo
+        self.hi[slot] = bhi
+        self.filters[slot] = filt
+        if topology_changed:
+            self.dynamic_dirty = True
+
+    def update_dynamic(
+        mut self,
+        slot: Int,
+        blo: Vec3,
+        bhi: Vec3,
+        is_awake: Bool = True,
+        filt: CollisionFilter = CollisionFilter(),
+    ):
+        if slot >= 0 and slot < len(self.live) and self.live[slot] and not self.is_static[slot]:
+            self.lo[slot] = blo
+            self.hi[slot] = bhi
+            self.awake[slot] = is_awake
+            self.filters[slot] = filt
+        else:
+            self.insert_dynamic(slot, blo, bhi, is_awake, filt)
+
+    def remove_dynamic(mut self, slot: Int):
+        if slot >= 0 and slot < len(self.live) and self.live[slot] and not self.is_static[slot]:
+            self.live[slot] = False
+            self.awake[slot] = False
+            self.dynamic_count -= 1
+            self.dynamic_dirty = True
+
+    def sync_from_input(mut self, input: BroadphaseInput, static_flags: List[Bool]):
+        """Synchronizes static and dynamic layers from a `BroadphaseInput` + `static_flags`,
+        marking the static BVH8 dirty ONLY when a static body is added, removed, or moved."""
+        var rows = input.rows()
+        if rows > 0:
+            self._ensure_slot(rows - 1)
+        for r in range(rows):
+            var want_live = input.live[r]
+            var want_static = static_flags[r] if r < len(static_flags) else (not input.awake[r])
+            if not want_live:
+                if self.live[r]:
+                    if self.is_static[r]:
+                        self.remove_static(r)
+                    else:
+                        self.remove_dynamic(r)
+                continue
+            var filt = input.filters[r]
+            if want_static:
+                var changed = (
+                    not self.live[r]
+                    or not self.is_static[r]
+                    or (self.lo[r] - input.lo[r]).length_squared() > Float32(1.0e-10)
+                    or (self.hi[r] - input.hi[r]).length_squared() > Float32(1.0e-10)
+                    or self.filters[r].category != filt.category
+                    or self.filters[r].mask != filt.mask
+                    or self.filters[r].group != filt.group
+                )
+                if changed:
+                    self.insert_static(r, input.lo[r], input.hi[r], filt)
+            else:
+                self.update_dynamic(r, input.lo[r], input.hi[r], input.awake[r], filt)
+        for r in range(rows, len(self.live)):
+            if self.live[r]:
+                if self.is_static[r]:
+                    self.remove_static(r)
+                else:
+                    self.remove_dynamic(r)
+
+    def _build_layer_bvh8(
+        self,
+        want_static: Bool,
+    ) -> List[BroadphaseNode8]:
+        var rows = len(self.live)
+        var layer_rows = List[Int]()
+        var bp_in = BroadphaseInput()
+        var cx = List[Float32](length=rows, fill=0.0)
+        var cy = List[Float32](length=rows, fill=0.0)
+        var cz = List[Float32](length=rows, fill=0.0)
+        for r in range(rows):
+            var blo = self.lo[r]
+            var bhi = self.hi[r]
+            var active_in_layer = (
+                self.live[r]
+                and self.is_static[r] == want_static
+                and blo.x <= bhi.x and blo.y <= bhi.y and blo.z <= bhi.z
+            )
+            bp_in.add(blo, bhi, active_in_layer, self.awake[r], self.filters[r])
+            if active_in_layer:
+                layer_rows.append(r)
+                cx[r] = (blo.x + bhi.x) * Float32(0.5)
+                cy[r] = (blo.y + bhi.y) * Float32(0.5)
+                cz[r] = (blo.z + bhi.z) * Float32(0.5)
+        var out_nodes = List[BroadphaseNode8]()
+        if len(layer_rows) == 0:
+            return out_nodes^
+        var bin_nodes = List[_BpBinNode](capacity=2 * len(layer_rows))
+        var bin_root = _build_bp_bvh2(bp_in, layer_rows, cx, cy, cz, 0, len(layer_rows), bin_nodes)
+        out_nodes.reserve((len(layer_rows) + _BP_LANES - 1) // _BP_LANES + 4)
+        _ = _collapse_bp_bvh8(bin_nodes, bin_root, out_nodes)
+        return out_nodes^
+
+    def query_pairs(mut self, jobs: Int = 0) -> PairResult:
+        """Updates dynamic BVH8 (refitting O(N) when topology is unchanged) and lazily rebuilds
+        static BVH8 only when `static_dirty`, then returns sorted, deduplicated `(a, b)` pairs
+        covering dynamic-vs-dynamic AND dynamic-vs-static overlaps (zero static-vs-static work),
+        respecting per-body `CollisionFilter` and accelerating awake queries via `JobPool`."""
+        var result = PairResult()
+        var rows = len(self.live)
+        if rows < 2:
+            return result^
+
+        if self.static_dirty:
+            self.static_nodes8 = self._build_layer_bvh8(True)
+            self.static_dirty = False
+            self.static_rebuilds += 1
+
+        var dyn_in = BroadphaseInput()
+        var awake_dyn = List[Int]()
+        var dyn_live = 0
+        for r in range(rows):
+            var blo = self.lo[r]
+            var bhi = self.hi[r]
+            var is_dyn = (
+                self.live[r]
+                and not self.is_static[r]
+                and blo.x <= bhi.x and blo.y <= bhi.y and blo.z <= bhi.z
+            )
+            dyn_in.add(blo, bhi, is_dyn, self.awake[r], self.filters[r])
+            if is_dyn:
+                dyn_live += 1
+                if self.awake[r]:
+                    awake_dyn.append(r)
+
+        var awake_count = len(awake_dyn)
+        if awake_count == 0:
+            return result^
+
+        var did_refit = False
+        if not self.dynamic_dirty and len(self.dynamic_nodes8) > 0 and dyn_live > 0:
+            did_refit = refit_bvh8_from_input(dyn_in, self.dynamic_nodes8, dyn_live)
+        if did_refit:
+            self.dynamic_refits += 1
+        else:
+            self.dynamic_nodes8 = self._build_layer_bvh8(False)
+            self.dynamic_dirty = False
+            self.dynamic_rebuilds += 1
+
+        # Build unified filter-aware input for query bounds & CollisionFilter checks
+        var all_in = BroadphaseInput()
+        for r in range(rows):
+            all_in.add(self.lo[r], self.hi[r], self.live[r], self.awake[r], self.filters[r])
+
+        var job_count = (awake_count + ROWS_PER_JOB - 1) // ROWS_PER_JOB
+        if jobs != 0 and job_count > 1:
+            ref pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=jobs)[unsafe_offset=0]
+            if len(self.dynamic_nodes8) > 0:
+                var out_dyn = List[List[Int]](capacity=job_count)
+                for _ in range(job_count):
+                    out_dyn.append(List[Int]())
+                var sh_dyn = _BpQueryShared(
+                    Int(Pointer(to=all_in)),
+                    Int(Pointer(to=self.dynamic_nodes8)),
+                    Int(Pointer(to=awake_dyn)),
+                    Int(Pointer(to=out_dyn)),
+                    rows,
+                    awake_count,
+                )
+                run_parallel_ctx(pool, job_count, sh_dyn, _run_bp_query_job)
+                _ = sh_dyn.rows
+                for j in range(job_count):
+                    ref sub = out_dyn[j]
+                    for k in range(len(sub)):
+                        result.pairs.append(sub[k])
+            if len(self.static_nodes8) > 0:
+                var out_sta = List[List[Int]](capacity=job_count)
+                for _ in range(job_count):
+                    out_sta.append(List[Int]())
+                var sh_sta = _BpQueryShared(
+                    Int(Pointer(to=all_in)),
+                    Int(Pointer(to=self.static_nodes8)),
+                    Int(Pointer(to=awake_dyn)),
+                    Int(Pointer(to=out_sta)),
+                    rows,
+                    awake_count,
+                )
+                run_parallel_ctx(pool, job_count, sh_sta, _run_bp_query_job)
+                _ = sh_sta.rows
+                for j in range(job_count):
+                    ref sub = out_sta[j]
+                    for k in range(len(sub)):
+                        result.pairs.append(sub[k])
+            _ = len(awake_dyn)
+            _ = all_in.rows()
+            result.jobs = job_count
+        else:
+            if len(self.dynamic_nodes8) > 0:
+                _query_awake_chunk(all_in, self.dynamic_nodes8, awake_dyn, 0, awake_count, rows, result.pairs)
+            if len(self.static_nodes8) > 0:
+                _query_awake_chunk(all_in, self.static_nodes8, awake_dyn, 0, awake_count, rows, result.pairs)
+            result.jobs = 1
+        _sort_and_dedup_pairs(result.pairs)
+        result.cells = len(self.static_nodes8) + len(self.dynamic_nodes8)
+        return result^

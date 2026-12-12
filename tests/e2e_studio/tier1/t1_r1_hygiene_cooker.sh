@@ -157,7 +157,9 @@ test_f02_sync_verify_and_gate() {
     done
 
     # Ensure cmd_gate invokes cmd_sync --verify
-    if ! sed -n '/^cmd_gate()/,/^}/p' "${ROOT}/tools/flint.sh" | grep -q "cmd_sync --verify"; then
+    local cmd_gate_body
+    cmd_gate_body="$(sed -n '/^cmd_gate()/,/^}/p' "${ROOT}/tools/flint.sh")"
+    if ! grep -Fq "cmd_sync --verify" <<<"$cmd_gate_body"; then
         fail_test "t1_r1_f02_sync_verify_and_gate_leak_check" "tools/flint.sh cmd_gate does not invoke cmd_sync --verify"
         return
     fi
@@ -317,7 +319,7 @@ def main() raises:
     _ = flush_log()
     external_call["abort", NoneType]()
 MOJO
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
         fail_test "t1_r1_f03_new_logs_and_crash_handler" "failed to compile EngineApp crash probe"
         return
     fi
@@ -543,7 +545,12 @@ test_r1_pack_cli_raw_inspect_help() {
         fail_test "t1_r1_pack_cli_raw_inspect_help" "raw flpk validation failed"
         return
     fi
-    if ! "$pack_bin" --inspect "$raw_flpk" | grep -Fq "sample.json"; then
+    local raw_inspect
+    if ! raw_inspect="$("$pack_bin" --inspect "$raw_flpk" 2>&1)"; then
+        fail_test "t1_r1_pack_cli_raw_inspect_help" "flint-pack --inspect failed: $raw_inspect"
+        return
+    fi
+    if ! grep -Fq "sample.json" <<<"$raw_inspect"; then
         fail_test "t1_r1_pack_cli_raw_inspect_help" "--inspect missing sample.json"
         return
     fi

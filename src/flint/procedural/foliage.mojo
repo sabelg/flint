@@ -21,6 +21,13 @@ from std.math import cos, floor, isfinite, max, min, sin, sqrt
 from flint.core.math import Vec3
 from flint.assets.model import NativeMesh
 from flint.assets.mesh_builder import MeshBuilder
+from flint.procedural.botany import (
+    BotanySpeciesProfile,
+    SPECIES_FOLIAGE_CONIFER,
+    SPECIES_FOLIAGE_PALM,
+    SPECIES_FOLIAGE_SHRUB,
+    generate_species_tree,
+)
 
 comptime _PI_FOL: Float32 = 3.14159265
 comptime _TAU_FOL: Float32 = 6.28318530
@@ -1230,3 +1237,104 @@ def build_flowering_bush(seed: Int, radius: Float32 = 0.85) -> NativeMesh:
     var out = mb^.finish()
     out.ensure_bounds()
     return out^
+
+
+# ============================================================================
+# 4. Data-Driven Species Phenotype Tree Synthesis (`BotanySpeciesProfile` -> Sprigs)
+# ============================================================================
+
+
+def _vec3_to_argb_fol(c: Vec3) -> UInt32:
+    var r = max(0, min(255, Int(max(Float32(0.0), min(Float32(1.0), c.x)) * Float32(255.0))))
+    var g = max(0, min(255, Int(max(Float32(0.0), min(Float32(1.0), c.y)) * Float32(255.0))))
+    var b = max(0, min(255, Int(max(Float32(0.0), min(Float32(1.0), c.z)) * Float32(255.0))))
+    return _pack_argb_fol(255, r, g, b)
+
+
+def build_species_foliage_tree(
+    profile: BotanySpeciesProfile,
+    age_years: Float32 = Float32(55.0),
+    seed: Int = 42,
+    light_exposure: Float32 = Float32(1.0),
+) -> Tuple[NativeMesh, NativeMesh]:
+    """Synthesizes `(trunk_mesh, leaf_sprig_mesh)` for any `BotanySpeciesProfile` & age.
+
+    Couples `flint.procedural.botany`'s light-attenuated space-colonization skeleton
+    (with Pivot-Painter wind weights) with `foliage.mojo`'s curved cross-foil sprig cards
+    and spherical-lobe normal transfer across all 8 biomes.
+    """
+    var bot = generate_species_tree(
+        profile,
+        age_years=age_years,
+        root_pos=Vec3(0.0, 0.0, 0.0),
+        seed=UInt32(max(1, seed)),
+        light_exposure=light_exposure,
+    )
+    var trunk_m = bot.mesh.copy()
+    trunk_m.ensure_bounds()
+
+    var mb_leaves = MeshBuilder(
+        base_color=0xFFFFFFFF,
+        roughness=0.52,
+        metallic=0.0,
+        alpha_mode=1,
+        double_sided=True,
+    )
+    var crown_center = Vec3(
+        Float32(0.0),
+        profile.trunk_height_m + profile.crown_height_m * Float32(0.45),
+        Float32(0.0),
+    )
+    var crown_r = max(Float32(0.5), profile.crown_radius_at_age(age_years, light_exposure))
+    var inner_col = _vec3_to_argb_fol(profile.leaf_inner_color)
+    var outer_col = _vec3_to_argb_fol(profile.leaf_outer_color)
+
+    var card_len_mul = Float32(1.35)
+    var card_wid_mul = Float32(1.05)
+    var card_droop = Float32(0.14)
+    if profile.foliage_style == SPECIES_FOLIAGE_CONIFER:
+        card_len_mul = Float32(1.25)
+        card_wid_mul = Float32(0.85)
+        card_droop = Float32(0.18)
+    elif profile.foliage_style == SPECIES_FOLIAGE_PALM:
+        card_len_mul = Float32(2.1)
+        card_wid_mul = Float32(0.75)
+        card_droop = Float32(0.32)
+    elif profile.foliage_style == SPECIES_FOLIAGE_SHRUB:
+        card_len_mul = Float32(0.95)
+        card_wid_mul = Float32(0.85)
+        card_droop = Float32(0.10)
+
+    var n_anchors = len(bot.anchors)
+    for ai in range(n_anchors):
+        var a = bot.anchors[ai]
+        var roll = Float32(ai) * _GOLDEN_ANGLE + _rand01_fol(seed, 700 + ai) * Float32(0.5)
+        var card_l = max(Float32(0.28), a.scale * card_len_mul)
+        var card_w = max(Float32(0.22), a.scale * card_wid_mul)
+        _add_curved_crossfoil_sprig_pair(
+            mb_leaves,
+            a.pos,
+            a.normal,
+            card_l,
+            card_w,
+            card_l * card_droop,
+            a.pos,
+            crown_center,
+            crown_r,
+            roll,
+            normal_transfer=Float32(0.70),
+            inner_col=inner_col,
+            outer_col=outer_col,
+        )
+
+    var leaf_m = mb_leaves^.finish()
+    # Encode per-vertex wind weight into vertex color alpha channel for GPU Pivot-Painter sway
+    var lvc = leaf_m.vertex_count()
+    var inv_h = Float32(1.0) / max(Float32(1.0), profile.trunk_height_m + profile.crown_height_m)
+    for vi in range(lvc):
+        var vy = leaf_m.positions[vi * 3 + 1]
+        var w_wind = max(Float32(0.15), min(Float32(1.0), vy * inv_h))
+        leaf_m.colors[vi * 4 + 3] = UInt8(max(38, min(255, Int(w_wind * Float32(255.0)))))
+    leaf_m.ensure_bounds()
+    return (trunk_m^, leaf_m^)
+

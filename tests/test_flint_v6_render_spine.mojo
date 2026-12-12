@@ -1,0 +1,830 @@
+"""Flint v6 Initiative #2 Render Spine Comprehensive Regression Suite (`test_flint_v6_render_spine.mojo`).
+
+Verifies all 5 pillars in 100% Pure Mojo 1.2 under `-O3 --fp-mode contract=off --Werror`:
+  1. Vulkan 1.3 Sync2 (`vkQueueSubmit2`), batched `VkDependencyInfo`, queue-family ownership
+     transfers, per-thread `CommandRecorder`, and `VK_EXT_device_fault` / GPU breadcrumbs.
+  2. Authoritative SSA `AaaRenderGraph` DAG compiler: `ResourceVersion` edges, topological sort,
+     cycle detection, dead-pass culling, dynamic-rendering merging, `LAYOUT_UNDEFINED` transient
+     image aliasing, batched Sync2 barrier plans, and `RG_QUEUE_ASYNC_COMPUTE` timeline splits.
+  3. IR-first `ShaderIrGraph` v2 (`ShaderIrBuilder`, `IrBlock`, const-folding, CSE, DCE) lowering
+     to SPIR-V 1.5 (validated via `validate_spirv_module`), WGSL, and GLSL ES 3.00/3.10 + WPO +
+     `SurfaceShader` dead-input/param bloat elimination.
+  4. Unified GPU Tile-Binned Sorting (`gpu_tile_sort`), hierarchical multi-block Blelloch scan,
+     100K+ tile-binned 3DGS + `SH16` compression + front-to-back early-out, rasterized 4-node
+     K-buffer OIT + HZB SSR glass/water/underwater fallback, and multi-carrier `.flvfx`
+     (`VFX_CARRIER_STRIP`, `VFX_CARRIER_MESH`, flipbooks, `VFX_REL_EMITS`/`VFX_REL_SPAWNS`).
+  5. Image-backed `FlintTSR v4` (`RGBA16F` hardware-bilinear resolve, Karis accumulation, dynamic
+     `log2(tsr_scale)` mip bias, FXAA fallback) & closed-loop HDR10 PQ / scRGB FP16 + EDID /
+     `VK_EXT_hdr_metadata` + paper-white UI compositing.
+"""
+from std.collections import List
+from std.ffi import external_call
+from std.math import abs
+from std.testing import assert_equal, assert_false, assert_true
+
+from flint.core.math import Quat, Vec3
+from flint.platform.vk_robust import (
+    DEVICE_FAULT_ADDRESS_INFO_BYTES,
+    DEVICE_FAULT_VENDOR_INFO_BYTES,
+    VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT,
+    VkRobustState,
+)
+from flint.platform.vulkan import (
+    ACCESS_SHADER_READ,
+    ACCESS_SHADER_WRITE,
+    ASPECT_COLOR,
+    CommandRecorder,
+    LAYOUT_GENERAL,
+    LAYOUT_SHADER_READ_ONLY,
+    LAYOUT_UNDEFINED,
+    PIPELINE_COMPUTE,
+    VK_QUEUE_FAMILY_IGNORED,
+    VkBarrierBatch,
+    VulkanGpu,
+    put32,
+    put64,
+)
+from flint.render.aaa_3dgs import (
+    GS3D_GPU_WORDS,
+    GS3D_SH16_GPU_WORDS,
+    GaussianSplat3D,
+    ShRest45,
+    gs3d_project_shader,
+    gs3d_raster_shader,
+    gs3d_tile_bin_and_sort_cpu,
+    gs3d_tile_binned_raster_shader,
+    gs3d_tile_count_and_expand_shader,
+    pack_splat_sh16,
+    unpack_splat_sh16,
+)
+from flint.render.aaa_clustered_lights import restir_di_spatial_reuse_shader
+from flint.render.aaa_foliage_field import (
+    foliage_forward_fragment_shader,
+    foliage_forward_vertex_shader,
+)
+from flint.render.aaa_gi_svgf import svgf_temporal_reproject_shader
+from flint.render.aaa_glass import (
+    AaaGlassLayerSample,
+    aaa_glass_hzb_ssr_refract_shader,
+    compose_multi_layer_glass_water_cpu,
+)
+from flint.render.aaa_gpu_particles import (
+    AAA_EMITTER_WORDS,
+    AaaParticleEmitter,
+    GpuMeshParticleInstance,
+    GpuRibbonStripDesc,
+    GpuSubEmitterRing,
+    GpuSubEmitterTrigger,
+    PARTICLE_FLAG_ADDITIVE,
+    PARTICLE_FLAG_DEPTH_SORTED,
+    PARTICLE_FLAG_FLIPBOOK,
+    PARTICLE_FLAG_SUB_EMITTER,
+    PARTICLE_GENERIC,
+    VFX_GPU_CARRIER_MESH,
+    VFX_GPU_CARRIER_STRIP,
+    eval_flipbook_sub_uv_cpu,
+    gpu_particle_sim_and_bin_shader,
+    gpu_particle_tile_composite_shader,
+    gpu_particle_tile_sorted_flipbook_shader,
+    gpu_vfx_mesh_instance_sim_shader,
+    gpu_vfx_ribbon_strip_build_shader,
+    pack_vfx_emitter_v6_word,
+    sort_tile_particles_depth16_cpu,
+    unpack_vfx_emitter_v6_word,
+)
+from flint.render.aaa_oit_volumetrics import (
+    TranslucentTriangleDesc,
+    eval_translucent_tri_kbuffer4_cpu,
+    kbuffer_translucent_tri_raster_shader,
+    kbuffer_translucent_tri_resolve_shader,
+)
+from flint.render.aaa_pass_effects import lower_vfx_carriers_to_emitters
+from flint.render.aaa_pass_graph import build_v6_ssa_aaa_render_graph
+from flint.render.aaa_pass_post import compute_live_tsr_mip_bias
+from flint.render.aaa_pass_staging import AsyncStagingRingTracker
+from flint.render.aaa_post_tsr import (
+    AAA_DISPLAY_EXTENDED_SCRGB_FP16,
+    AAA_DISPLAY_HDR10_PQ,
+    HdrDisplayConfig,
+    aaa_display_present_fragment_shader,
+    aaa_display_tonemap_direct_shader,
+    aaa_display_tonemap_shader,
+    aaa_fxaa_spatial_fallback_shader,
+    aaa_tsr_v4_image_resolve_shader,
+    hdr_composite_ui_paper_white_cpu,
+    hdr_display_encode_cpu,
+    tsr_v4_mip_bias,
+)
+from flint.render.aaa_render_graph import (
+    AaaRenderGraph,
+    RG_QUEUE_ASYNC_COMPUTE,
+    RG_QUEUE_GRAPHICS,
+    RG_USAGE_COLOR_ATT_WRITE,
+    RG_USAGE_COMPUTE_READ,
+    RG_USAGE_COMPUTE_WRITE,
+    RgResourceAccess,
+)
+from flint.render.aaa_renderer import FlintAaaVulkanRenderer
+from flint.render.aaa_spec_reblur import spec_reblur_temporal_shader
+from flint.render.aaa_vsm import vsm_mark_pages_shader
+from flint.render.aaa_water import (
+    AaaWaterVolumeDesc,
+    aaa_water_hzb_refract_and_underwater_shader,
+    eval_water_underwater_and_sloped_cpu,
+)
+from flint.render.material_graph import (
+    StandardPbrMaterialNode,
+    compile_surface_material_shader,
+)
+from flint.render.plugin import RenderPluginStateResource
+from flint.render.simd_canvas import SimdCanvas
+from flint.render.sota_geometry_visid import sota_vis_decode, sota_vis_encode
+from flint.render.ui_cpu_raster import rasterize_ui_draw_list_cpu
+from flint.render.ui_overlay import (
+    aaa_ui_overlay_direct_shader,
+    aaa_ui_overlay_shader,
+    aaa_ui_present_fragment_shader,
+)
+from flint.render.font import SdfFont
+from flint.ui.draw_list import UiDrawList
+from flint.vfx.plugin import VfxRenderQueueResource
+from flint.render.gpu_tile_sort import (
+    KBUF_LAYER_GLASS,
+    KBUF_LAYER_TRANSLUCENT,
+    KBUF_LAYER_WATER,
+    KBuffer4Pixel,
+    KBufferNode,
+    blelloch_block_add_shader,
+    blelloch_block_scan_shader,
+    blelloch_prefix_scan_cpu,
+    kbuffer4_tile_resolve_shader,
+    pack_tile_depth_key,
+    quantize_depth_u16,
+    tile_binned_radix_sort_cpu,
+    tile_radix_histogram_shader,
+    tile_radix_scatter_shader,
+    tile_range_extract_shader,
+    unpack_tile_depth_key,
+)
+from flint.render.shader_dsl import (
+    IR_STAGE_COMPUTE,
+    IR_TYPE_F32,
+    IR_TYPE_U32,
+    ShaderDsl,
+    ShaderIrBuilder,
+    lower_ir_to_spirv,
+)
+from flint.render.shader_transpile import (
+    emit_compute_glsl,
+    emit_compute_wgsl,
+    emit_surface_glsl_es300,
+    emit_surface_wgsl,
+    emit_surface_wpo_glsl_es300,
+    emit_surface_wpo_wgsl,
+    validate_glsl_es300_source,
+    validate_wgsl_source,
+)
+from flint.render.spirv_validate import validate_spirv_module
+from flint.render.surface_shader import (
+    SURFACE_SHADING_PBR_MULTILOBE,
+    SurfaceShader,
+    SurfaceShaderInputs,
+    SurfaceShaderOutputs,
+)
+from flint.render.swapchain_surface import (
+    DISPLAY_EXTENDED_SCRGB_FP16,
+    DISPLAY_HDR10_PQ,
+    SwapchainSurface,
+    build_synthetic_cta861_hdr_edid,
+    parse_edid_cta861_hdr_metadata,
+)
+from flint.vfx.effect_tree import (
+    EffectTree,
+    VFX_CARRIER_BILLBOARD,
+    VFX_CARRIER_MESH,
+    VFX_CARRIER_STRIP,
+    VFX_KIND_PARTICLE_STRIP,
+    VFX_REL_EMITS,
+    VFX_REL_SPAWNS,
+    VFX_SPAWN_TORUS,
+    VfxElement,
+    VfxEnvelope,
+    VfxRelation,
+)
+from flint.vfx.executor import execute_effect_tree
+
+
+def _assert_spv_valid(words: List[UInt32], label: String) raises:
+    var rep = validate_spirv_module(words)
+    if not rep.valid:
+        var err = label + " failed SPIR-V validation:"
+        for i in range(len(rep.errors)):
+            err += " [" + rep.errors[i] + "]"
+        raise Error(err)
+    assert_true(rep.instruction_count > 10)
+
+
+def test_pillar1_sync2_recorder_and_device_fault() raises:
+    # 1. Batched VkBarrierBatch + Queue Family Ownership Transfer normalization
+    var batch = VkBarrierBatch()
+    batch.add_memory(PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ))
+    batch.add_buffer(0x1000, 0, 4096, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ), UInt32(0), UInt32(2))
+    batch.add_image(0x2000, LAYOUT_UNDEFINED, LAYOUT_GENERAL, PIPELINE_COMPUTE, 0, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), ASPECT_COLOR, 0, 1, 0, 1, UInt32(1), UInt32(1))
+    assert_equal(batch.total_count(), 3)
+    assert_true(batch.has_queue_ownership_transfer())
+    assert_equal(batch.buffer_barriers[0].src_queue_family, UInt32(0))
+    assert_equal(batch.buffer_barriers[0].dst_queue_family, UInt32(2))
+    # Same queue family (1 -> 1) normalizes to VK_QUEUE_FAMILY_IGNORED
+    assert_equal(batch.image_barriers[0].src_queue_family, VK_QUEUE_FAMILY_IGNORED)
+    assert_equal(batch.image_barriers[0].dst_queue_family, VK_QUEUE_FAMILY_IGNORED)
+
+    # 2. Isolated per-thread CommandRecorders with independent scratch arenas
+    var rec_a = CommandRecorder(cmd_buffer=0, queue_family=0, has_sync2=True, arena_bytes=16384)
+    var rec_b = CommandRecorder(cmd_buffer=0, queue_family=1, has_sync2=True, arena_bytes=16384)
+    assert_true(rec_a.arena != 0 and rec_b.arena != 0 and rec_a.arena != rec_b.arena)
+    assert_true(rec_a.begin())
+    assert_true(rec_b.begin())
+    rec_a.add_memory_barrier2(PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ))
+    rec_a.add_buffer_barrier2(0x4000, 0, 1024, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ), 0, 1)
+    rec_a.add_image_barrier2(0x5000, LAYOUT_GENERAL, LAYOUT_SHADER_READ_ONLY, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ))
+    var flushed = rec_a.flush_barriers()
+    assert_equal(flushed, 3)
+    assert_equal(rec_a.barrier_batches_flushed, 1)
+    assert_equal(rec_a.total_barriers_flushed, 3)
+    rec_b.dispatch(0, 0, 0, 4, 4, 1)
+    assert_equal(rec_b.recorded_commands, 1)
+    assert_true(rec_a.end())
+    assert_true(rec_b.end())
+
+    # 3. VK_EXT_device_fault raw buffer extraction + GPU pass breadcrumbs
+    var rob = VkRobustState()
+    rob.record_breadcrumb(0, "MeshletCull", UInt32(0xA001), PIPELINE_COMPUTE)
+    rob.record_breadcrumb(1, "VisBufferHwRaster", UInt32(0xA002), PIPELINE_COMPUTE)
+    rob.record_breadcrumb(2, "DeferredShade", UInt32(0xA003), PIPELINE_COMPUTE)
+
+    var desc_mem = external_call["calloc", Int](Int(1), 256)
+    var addr_mem = external_call["calloc", Int](Int(1), DEVICE_FAULT_ADDRESS_INFO_BYTES)
+    var ven_mem = external_call["calloc", Int](Int(1), DEVICE_FAULT_VENDOR_INFO_BYTES)
+    var msg = String("GPU page fault in DeferredShade")
+    var mb = msg.as_bytes()
+    for i in range(len(mb)):
+        Pointer[UInt8, MutAnyOrigin](unsafe_from_address=desc_mem + i)[unsafe_offset=0] = mb[i]
+    put32(addr_mem, VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT)
+    put64(addr_mem + 8, 0x00007F00CAFE0000)
+    put64(addr_mem + 16, 4096)
+    put64(ven_mem + 256, 0xDEAD)
+    put64(ven_mem + 264, 0xBEEF)
+
+    var rep = rob.parse_device_fault_buffers(desc_mem, 1, addr_mem, 1, ven_mem, UInt64(128))
+    external_call["free", NoneType](desc_mem)
+    external_call["free", NoneType](addr_mem)
+    external_call["free", NoneType](ven_mem)
+
+    assert_true(rep.has_fault_info)
+    assert_equal(rep.description, "GPU page fault in DeferredShade")
+    assert_equal(len(rep.address_infos), 1)
+    assert_equal(rep.address_infos[0].address_type, VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT)
+    assert_equal(rep.address_infos[0].reported_address, UInt64(0x00007F00CAFE0000))
+    assert_equal(len(rep.vendor_infos), 1)
+    assert_equal(rep.vendor_infos[0].fault_code, UInt64(0xDEAD))
+    assert_equal(len(rep.breadcrumbs), 3)
+    var summary = rob.extract_fault_summary()
+    assert_true(summary.find("WRITE_INVALID") >= 0)
+    assert_true(summary.find("DeferredShade") >= 0)
+
+    # 4. Live Vulkan 1.3 vkQueueSubmit2 smoke test (if Vulkan ICD is present)
+    var vk = VulkanGpu()
+    if vk.initialize(validate=False, need_discrete=False):
+        if vk.has_sync2 and vk.fn_queue_submit2 != 0 and vk.allocate_command_buffers(1):
+            vk.write_gpu_breadcrumb(0, "Sync2Smoke", UInt32(1))
+            assert_true(vk.begin_commands(0))
+            vk.begin_barrier_batch()
+            vk.barrier_batch.add_memory(PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ))
+            _ = vk.flush_barrier_batch(0)
+            var f = vk.submit(0)
+            assert_true(f != 0)
+            assert_true(vk.wait(f))
+            assert_true(vk.sync2_submits_count >= 1)
+            assert_true(vk.batched_barriers_flushed >= 1)
+        vk.close()
+    print("  [PASS] Pillar 1: Vulkan 1.3 Sync2, batched VkDependencyInfo, CommandRecorder & VK_EXT_device_fault")
+
+
+def test_pillar2_ssa_render_graph_compiler() raises:
+    # 1. Out-of-order SSA pass declaration -> automatic topological sort + dead-pass culling
+    var rg = AaaRenderGraph()
+    var r_a = rg.add_resource("TransientImgA", 1024 * 1024, transient=True, is_image=True)
+    var r_b = rg.add_resource("TransientImgB", 1024 * 1024, transient=True, is_image=True)
+    var r_out = rg.add_resource("PresentOut", 1024 * 1024, transient=False, is_image=True, exported=True)
+    var r_dead = rg.add_resource("DeadScratch", 512 * 1024, transient=True, is_image=False)
+
+    var w_a = rg.ssa_write(r_a, RG_USAGE_COMPUTE_WRITE)
+    var w_b = rg.ssa_write(r_b, RG_USAGE_COMPUTE_WRITE)
+    var w_out = rg.ssa_write(r_out, RG_USAGE_COMPUTE_WRITE)
+    var w_dead = rg.ssa_write(r_dead, RG_USAGE_COMPUTE_WRITE)
+
+    # Register CONSUMER (Pass 0: Present) BEFORE intermediate (Pass 1: Async) BEFORE producer (Pass 2: GenA)!
+    var acc_present = List[RgResourceAccess]()
+    acc_present.append(rg.ssa_read(w_b[1], RG_USAGE_COMPUTE_READ))
+    acc_present.append(w_out[0].copy())
+    var pid_present = rg.add_pass_ssa("PresentResolve", acc_present, RG_QUEUE_GRAPHICS)
+
+    var acc_dead = List[RgResourceAccess]()
+    acc_dead.append(rg.ssa_read(w_a[1], RG_USAGE_COMPUTE_READ))
+    acc_dead.append(w_dead[0].copy())
+    var pid_dead = rg.add_pass_ssa("DeadDebugPass", acc_dead, RG_QUEUE_GRAPHICS)
+
+    var acc_mid = List[RgResourceAccess]()
+    acc_mid.append(rg.ssa_read(w_a[1], RG_USAGE_COMPUTE_READ))
+    acc_mid.append(w_b[0].copy())
+    var pid_mid = rg.add_pass_ssa("AsyncComputeFilter", acc_mid, RG_QUEUE_ASYNC_COMPUTE)
+
+    var acc_gen = List[RgResourceAccess]()
+    acc_gen.append(w_a[0].copy())
+    var pid_gen = rg.add_pass_ssa("GenerateImgA", acc_gen, RG_QUEUE_GRAPHICS)
+
+    assert_true(rg.compile(cull_dead_passes=True))
+    assert_equal(rg.culled_pass_count, 1)
+    assert_true(rg.passes[pid_dead].culled)
+    assert_equal(len(rg.compiled_pass_order), 3)
+    # Exact topological order: GenerateImgA -> AsyncComputeFilter -> PresentResolve
+    assert_equal(rg.compiled_pass_order[0], pid_gen)
+    assert_equal(rg.compiled_pass_order[1], pid_mid)
+    assert_equal(rg.compiled_pass_order[2], pid_present)
+
+    # Verify real RG_QUEUE_ASYNC_COMPUTE timeline semaphore batch splits (3 batches: GFX -> ASYNC -> GFX)
+    assert_equal(len(rg.command_batches), 3)
+    assert_equal(rg.command_batches[0].queue_kind, RG_QUEUE_GRAPHICS)
+    assert_equal(rg.command_batches[1].queue_kind, RG_QUEUE_ASYNC_COMPUTE)
+    assert_equal(rg.command_batches[2].queue_kind, RG_QUEUE_GRAPHICS)
+    assert_equal(rg.command_batches[0].signal_timeline_step, 1)
+    assert_equal(rg.command_batches[1].wait_timeline_step, 1)
+    assert_equal(rg.command_batches[1].signal_timeline_step, 2)
+    assert_equal(rg.command_batches[2].wait_timeline_step, 2)
+    assert_true(rg.async_compute_handoff_count >= 2)
+
+    # Verify batched barrier plan includes real queue-family ownership transfers (family 0 -> 1)
+    var b_mid = rg.build_pass_barrier_batch(pid_mid, graphics_family=0, compute_family=1, include_images=True)
+    assert_true(b_mid.total_count() >= 1)
+
+    # 2. Transient image aliasing with proper LAYOUT_UNDEFINED initialization barrier
+    var rg_alias = AaaRenderGraph()
+    var t1 = rg_alias.add_resource("ImgEarly", 1024 * 1024, transient=True, is_image=True)
+    var t2 = rg_alias.add_resource("ImgLate", 1024 * 1024, transient=True, is_image=True)
+    var sink = rg_alias.add_resource("Sink", 1024 * 1024, transient=False, is_image=False, exported=True)
+    var wt1 = rg_alias.ssa_write(t1, RG_USAGE_COLOR_ATT_WRITE)
+    var p_e = List[RgResourceAccess](); p_e.append(wt1[0].copy())
+    _ = rg_alias.add_pass_ssa("Early", p_e, RG_QUEUE_GRAPHICS)
+    var ws1 = rg_alias.ssa_write(sink, RG_USAGE_COMPUTE_WRITE)
+    var p_c = List[RgResourceAccess](); p_c.append(rg_alias.ssa_read(wt1[1], RG_USAGE_COMPUTE_READ)); p_c.append(ws1[0].copy())
+    _ = rg_alias.add_pass_ssa("ConsumeEarly", p_c, RG_QUEUE_GRAPHICS)
+    var wt2 = rg_alias.ssa_write(t2, RG_USAGE_COLOR_ATT_WRITE)
+    var p_l = List[RgResourceAccess](); p_l.append(wt2[0].copy())
+    _ = rg_alias.add_pass_ssa("Late", p_l, RG_QUEUE_GRAPHICS)
+    var ws2 = rg_alias.ssa_write(sink, RG_USAGE_COMPUTE_WRITE)
+    var p_f = List[RgResourceAccess](); p_f.append(rg_alias.ssa_read(wt2[1], RG_USAGE_COMPUTE_READ)); p_f.append(ws2[0].copy())
+    _ = rg_alias.add_pass_ssa("Final", p_f, RG_QUEUE_GRAPHICS)
+    assert_true(rg_alias.compile(cull_dead_passes=True))
+    assert_true(rg_alias.aliased_peak_bytes < rg_alias.unaliased_transient_bytes)
+    var found_undef_img_alias = False
+    for b in rg_alias.barriers:
+        if b.is_aliasing_barrier and b.is_image_barrier and b.old_layout == LAYOUT_UNDEFINED and b.new_layout != LAYOUT_UNDEFINED:
+            found_undef_img_alias = True
+            break
+    assert_true(found_undef_img_alias)
+
+    # 3. Full Flint v6 SSA graph with dynamic-rendering pass merging + dead-pass culling
+    var rg_v6 = AaaRenderGraph()
+    var ids = build_v6_ssa_aaa_render_graph(rg_v6, 640, 360, 1280, 720, 64, include_debug_dead_pass=True)
+    assert_true(ids.tsr >= 0)
+    assert_equal(rg_v6.culled_pass_count, 1)
+    assert_true(len(rg_v6.merge_groups) >= 1)
+    assert_true(len(rg_v6.merge_groups[0].pass_indices) >= 2)
+    assert_true(len(rg_v6.command_batches) >= 3)
+
+    # 4. Cycle detection
+    var rg_cyc = AaaRenderGraph()
+    var rc0 = rg_cyc.add_resource("C0", 4096)
+    var rc1 = rg_cyc.add_resource("C1", 4096)
+    var wc0 = rg_cyc.ssa_write(rc0, RG_USAGE_COMPUTE_WRITE)
+    var wc1 = rg_cyc.ssa_write(rc1, RG_USAGE_COMPUTE_WRITE)
+    var pc0 = List[RgResourceAccess](); pc0.append(rg_cyc.ssa_read(wc1[1], RG_USAGE_COMPUTE_READ)); pc0.append(wc0[0].copy())
+    var pc1 = List[RgResourceAccess](); pc1.append(rg_cyc.ssa_read(wc0[1], RG_USAGE_COMPUTE_READ)); pc1.append(wc1[0].copy())
+    _ = rg_cyc.add_pass_ssa("P0", pc0)
+    _ = rg_cyc.add_pass_ssa("P1", pc1)
+    assert_false(rg_cyc.compile())
+
+    # 5. Non-blocking timeline staging tracker
+    var trk = AsyncStagingRingTracker()
+    trk.enqueue(0, UInt64(10), 4096)
+    trk.enqueue(1, UInt64(20), 8192)
+    assert_equal(trk.retire_up_to(UInt64(15)), 1)
+    assert_equal(trk.completed_bytes, 4096)
+    assert_equal(trk.active_bytes, 8192)
+    print("  [PASS] Pillar 2: SSA AaaRenderGraph topo-sort, dead-pass cull, DR merge, LAYOUT_UNDEFINED alias & async compute")
+
+
+def _sample_surface_eval(mut s: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var gain = s.param_float("gain", 1.5, 0.0, 4.0)
+    var c = inp.uv.x() * gain + Float32(0.25)
+    return SurfaceShaderOutputs(
+        base_color=s.vec3(c, c * Float32(0.5), s.f32(0.1)),
+        world_pos_offset=s.vec3(s.f32(0.0), inp.uv.y() * Float32(0.1), s.f32(0.0)),
+    )
+
+
+def test_pillar3_shader_ir_v2_and_transpiler() raises:
+    # 1. IR-first compute shader with storage buffers, workgroup LDS, barrier, const-fold, CSE, and DCE
+    var b = ShaderIrBuilder("v6_lds_reduce", IR_STAGE_COMPUTE, workgroup_x=64, workgroup_y=1, workgroup_z=1, push_words=2)
+    var buf_in = b.add_storage_buffer(0, "src", IR_TYPE_F32, read_only=True)
+    var buf_out = b.add_storage_buffer(1, "dst", IR_TYPE_F32, read_only=False)
+    var lds = b.add_lds_array("tile_cache", IR_TYPE_F32, 64)
+
+    var gid = b.global_id_x()
+    var lid = b.local_id_x()
+    var n = b.push_u32(0)
+    var scale = b.push_f32(1)
+    b.return_if(b.uge(gid, n))
+
+    # Deliberate constant-foldable, CSE-duplicate, and dead instructions!
+    var c2 = b.const_f32(2.0)
+    var c3 = b.const_f32(3.0)
+    var c5 = b.fadd(c2, c3)             # folds to const 5.0
+    var dead_v = b.fmul(c5, c3)         # unused -> DCE removes
+    _ = dead_v
+
+    var x = b.storage_load_f32(buf_in, gid)
+    var mul1 = b.fmul(x, scale)
+    var mul2 = b.fmul(scale, x)         # commutative duplicate of mul1 -> CSE eliminates!
+    var sum_v = b.fadd(b.fadd(mul1, mul2), c5)
+    b.lds_store_f32(lds, lid, sum_v)
+    b.workgroup_barrier()
+    var loaded = b.lds_load_f32(lds, lid)
+    b.storage_store_f32(buf_out, gid, loaded)
+
+    var ir = b.build(optimize=True)
+    assert_true(ir.opt_stats.const_folded >= 1)
+    assert_true(ir.opt_stats.cse_eliminated >= 1)
+    assert_true(ir.opt_stats.dce_removed >= 1)
+    assert_true(len(ir.blocks) >= 1)
+
+    # Lower single optimized ShaderIrGraph v2 -> SPIR-V 1.5, WGSL, and GLSL ES 3.10!
+    var spv = lower_ir_to_spirv(ir)
+    _assert_spv_valid(spv, "ShaderIrGraph v2 compute SPIR-V")
+
+    var wgsl = emit_compute_wgsl(ir)
+    var vw = validate_wgsl_source(wgsl)
+    assert_true(vw.valid)
+    assert_true(wgsl.find("@compute @workgroup_size(64, 1, 1)") >= 0)
+    assert_true(wgsl.find("var<workgroup>") >= 0)
+    assert_true(wgsl.find("workgroupBarrier()") >= 0)
+
+    var glsl = emit_compute_glsl(ir)
+    var vg = validate_glsl_es300_source(glsl)
+    assert_true(vg.valid)
+    assert_true(glsl.find("layout(local_size_x = 64") >= 0)
+    assert_true(glsl.find("shared float flint_lds_") >= 0)
+    assert_true(glsl.find("barrier();") >= 0)
+
+    # 2. SurfaceShader dead 39-input/16-param bloat elimination + WPO + shading_model propagation
+    var surf = SurfaceShader("v6_trimmed", _sample_surface_eval, shading_model=SURFACE_SHADING_PBR_MULTILOBE)
+    var sir = surf.compile_ir(optimize=True)
+    assert_equal(sir.stage_meta.shading_model, SURFACE_SHADING_PBR_MULTILOBE)
+    assert_true(sir.uses_wpo)
+    assert_true(sir.opt_stats.dead_inputs_removed >= 30)
+    assert_true(sir.opt_stats.dead_params_removed >= 14)
+    assert_true(len(sir.inputs) <= 6)
+    assert_equal(len(sir.params.specs), 1)  # TweakPanel reflection preserved!
+
+    var swgsl = emit_surface_wpo_wgsl(sir)
+    assert_true(validate_wgsl_source(swgsl).valid)
+    assert_true(swgsl.find("fn flint_eval_wpo(") >= 0)
+    var sglsl = emit_surface_wpo_glsl_es300(sir)
+    assert_true(validate_glsl_es300_source(sglsl).valid)
+    assert_true(sglsl.find("vec3 flint_eval_wpo(") >= 0)
+    _ = emit_surface_wgsl(sir)
+    _ = emit_surface_glsl_es300(sir)
+    print("  [PASS] Pillar 3: IR-first ShaderIrGraph v2 (const-fold/CSE/DCE -> SPIR-V/WGSL/GLSL + SurfaceShader bloat DCE)")
+
+
+def test_pillar4_tile_sort_3dgs_oit_glass_water_vfx() raises:
+    # 1. Hierarchical multi-block Blelloch exclusive prefix scan (4097 elements = 17 blocks!)
+    var vals = List[UInt32](capacity=4097)
+    var expected_sum = UInt32(0)
+    for i in range(4097):
+        var v = UInt32((i * 7 + 3) % 13)
+        vals.append(v)
+        expected_sum += v
+    var scanned = blelloch_prefix_scan_cpu(vals)
+    assert_equal(scanned[1], expected_sum)
+    var run = UInt32(0)
+    for i in range(4097):
+        assert_equal(scanned[0][i], run)
+        run += vals[i]
+
+    # Validate all GPU tile-sort & K-buffer SPIR-V shaders
+    _assert_spv_valid(blelloch_block_scan_shader(), "blelloch_block_scan_shader")
+    _assert_spv_valid(blelloch_block_add_shader(), "blelloch_block_add_shader")
+    _assert_spv_valid(tile_radix_histogram_shader(), "tile_radix_histogram_shader")
+    _assert_spv_valid(tile_radix_scatter_shader(), "tile_radix_scatter_shader")
+    _assert_spv_valid(tile_range_extract_shader(), "tile_range_extract_shader")
+    _assert_spv_valid(kbuffer4_tile_resolve_shader(), "kbuffer4_tile_resolve_shader")
+
+    # 2. 100K+ Tile-Binned 3DGS sort + compressed SH16 packing (40% smaller than 240B) + front-to-back early-out
+    assert_true(GS3D_SH16_GPU_WORDS < GS3D_GPU_WORDS)
+    var sh_r = ShRest45(Float32(0.0))
+    sh_r[0] = Float32(0.45)
+    sh_r[17] = Float32(-1.25)
+    sh_r[44] = Float32(2.10)
+    var sp = GaussianSplat3D(
+        pos=Vec3(1.5, 2.5, -3.5),
+        scale=Vec3(0.1, 0.2, 0.3),
+        rot=Quat(0.1, 0.2, 0.3, 0.9).normalized(),
+        opacity=0.85,
+        sh_dc=Vec3(0.7, 0.5, 0.3),
+        sh_rest=sh_r,
+        sh_degree=3,
+    )
+    var packed = pack_splat_sh16(sp)
+    assert_equal(len(packed), GS3D_SH16_GPU_WORDS)
+    var unpacked = unpack_splat_sh16(packed)
+    assert_true(abs(unpacked.sh_rest[0] - Float32(0.45)) < Float32(0.001))
+    assert_true(abs(unpacked.sh_rest[17] - Float32(-1.25)) < Float32(0.001))
+    assert_true(abs(unpacked.sh_rest[44] - Float32(2.10)) < Float32(0.001))
+
+    var n_splats = 102400  # > 100K splats!
+    var num_tiles = 2048
+    var s_tiles = List[UInt32](capacity=n_splats)
+    var s_depths = List[Float32](capacity=n_splats)
+    for i in range(n_splats):
+        s_tiles.append(UInt32((i * 37) % num_tiles))
+        s_depths.append(Float32(0.5) + Float32((i * 19) % 500) * Float32(0.1))
+    var gs_res = gs3d_tile_bin_and_sort_cpu(s_tiles, s_depths, num_tiles, z_far=100.0)
+    assert_equal(gs_res.splat_count, n_splats)
+    assert_true(gs_res.sorted_monotonic)
+    assert_true(gs_res.non_empty_tiles == num_tiles)
+    assert_true(gs_res.early_out_steps <= 10)  # Early-out at T < 0.004!
+    _assert_spv_valid(gs3d_tile_count_and_expand_shader(), "gs3d_tile_count_and_expand_shader")
+    _assert_spv_valid(gs3d_tile_binned_raster_shader(), "gs3d_tile_binned_raster_shader")
+
+    # 3. 4-Node K-Buffer Translucent Triangles + Multi-Layer Glass/Water + Underwater + HZB SSR Fallback
+    var tris_a = List[TranslucentTriangleDesc]()
+    tris_a.append(TranslucentTriangleDesc(Vec3(0.0, 0.0, 5.0), Vec3(10.0, 0.0, 5.0), Vec3(0.0, 10.0, 5.0), Vec3(0.0, 0.0, 1.0), 0.5, 1.5, KBUF_LAYER_GLASS))
+    tris_a.append(TranslucentTriangleDesc(Vec3(0.0, 0.0, 2.0), Vec3(10.0, 0.0, 2.0), Vec3(0.0, 10.0, 2.0), Vec3(1.0, 0.0, 0.0), 0.5, 1.33, KBUF_LAYER_WATER))
+    var tris_b = List[TranslucentTriangleDesc]()
+    tris_b.append(tris_a[1])
+    tris_b.append(tris_a[0])
+    var res_a = eval_translucent_tri_kbuffer4_cpu(2.0, 2.0, 20.0, Vec3(0.1, 0.1, 0.1), tris_a)
+    var res_b = eval_translucent_tri_kbuffer4_cpu(2.0, 2.0, 20.0, Vec3(0.1, 0.1, 0.1), tris_b)
+    # Exact order independence regardless of triangle submission order!
+    assert_equal(res_a[2], 2)
+    assert_true(abs(res_a[0].x - res_b[0].x) < Float32(1e-5))
+    assert_true(abs(res_a[0].z - res_b[0].z) < Float32(1e-5))
+    # Front red layer dominates back blue layer
+    assert_true(res_a[0].x > res_a[0].z)
+
+    var gl_layers = List[AaaGlassLayerSample]()
+    gl_layers.append(AaaGlassLayerSample(1.5, 1.5, Vec3(0.8, 0.95, 1.0), Vec3(0.9, 0.9, 1.0), 0.15, 0.2, 0.6, False))
+    gl_layers.append(AaaGlassLayerSample(3.0, 1.333, Vec3(0.1, 0.5, 0.7), Vec3(0.2, 0.4, 0.6), 0.2, 1.0, 0.4, True))
+    var ml = compose_multi_layer_glass_water_cpu(gl_layers, Vec3(0.5, 0.5, 0.5), 0.7)
+    assert_true(ml[1] < Float32(0.9) and ml[1] > Float32(0.0))
+
+    var river = AaaWaterVolumeDesc.river(Vec3(0.0, 10.0, 0.0), Vec3(0.0, 1.0, 0.1))
+    var uw = eval_water_underwater_and_sloped_cpu(Vec3(0.0, 8.0, 0.0), Vec3(0.0, 8.0, 6.0), Vec3(1.0, 1.0, 1.0), river)
+    assert_true(uw[1])
+    assert_true(uw[0].z > uw[0].x)  # Underwater red attenuates faster than blue!
+
+    _assert_spv_valid(kbuffer_translucent_tri_raster_shader(), "kbuffer_translucent_tri_raster_shader")
+    _assert_spv_valid(kbuffer_translucent_tri_resolve_shader(), "kbuffer_translucent_tri_resolve_shader")
+    _assert_spv_valid(aaa_glass_hzb_ssr_refract_shader(), "aaa_glass_hzb_ssr_refract_shader")
+    _assert_spv_valid(aaa_water_hzb_refract_and_underwater_shader(), "aaa_water_hzb_refract_and_underwater_shader")
+
+    # 4. Multi-carrier .flvfx: STRIP, MESH, Flipbook, Depth-Sort & GPU Sub-Emitter Ring (EMITS / SPAWNS)
+    var tree = EffectTree("v6_multi_carrier_slash")
+    var e_strip = VfxElement("blade_ribbon", VFX_KIND_PARTICLE_STRIP)
+    e_strip.asset_ref = "bank:slash_arc"
+    e_strip.carrier = VFX_CARRIER_STRIP
+    e_strip.envelope = VfxEnvelope(0.0, 0.05, 0.4, 0.15)
+    e_strip.spawn_count = 16
+    e_strip.appearance_techniques.append("flipbook")
+    tree.elements.append(e_strip^)
+
+    var e_mesh = VfxElement("rock_shards")
+    e_mesh.asset_ref = "bank:shockwave_ring"
+    e_mesh.carrier = VFX_CARRIER_MESH
+    e_mesh.envelope = VfxEnvelope(0.0, 0.05, 0.4, 0.15)
+    e_mesh.spawn_topology = VFX_SPAWN_TORUS
+    e_mesh.spawn_count = 12
+    tree.elements.append(e_mesh^)
+
+    var e_sub = VfxElement("impact_sparks")
+    e_sub.asset_ref = "bank:spark_streak"
+    e_sub.carrier = VFX_CARRIER_BILLBOARD
+    e_sub.envelope = VfxEnvelope(0.0, 0.05, 0.4, 0.15)
+    e_sub.spawn_count = 24
+    tree.elements.append(e_sub^)
+
+    tree.relations.append(VfxRelation("blade_ribbon", "impact_sparks", VFX_REL_EMITS))
+    tree.relations.append(VfxRelation("rock_shards", "impact_sparks", VFX_REL_SPAWNS))
+
+    var vfx_fr = execute_effect_tree(tree, Float32(0.15))
+    assert_true(vfx_fr.report.executable)
+    assert_equal(len(vfx_fr.report.degradations), 0)  # Zero degradation for STRIP and MESH!
+    assert_equal(len(vfx_fr.ribbon_strips), 1)
+    assert_equal(len(vfx_fr.mesh_instances), 1)
+    assert_equal(vfx_fr.sub_emitter_ring.count(), 2)
+    assert_equal(vfx_fr.emitters[0].carrier_kind, VFX_GPU_CARRIER_STRIP)
+    assert_true((vfx_fr.emitters[0].flags & PARTICLE_FLAG_FLIPBOOK) != 0)
+    assert_true((vfx_fr.emitters[0].flags & PARTICLE_FLAG_DEPTH_SORTED) != 0)
+    assert_true((vfx_fr.emitters[0].flags & PARTICLE_FLAG_SUB_EMITTER) != 0)
+    assert_equal(vfx_fr.emitters[1].carrier_kind, VFX_GPU_CARRIER_MESH)
+    assert_equal(vfx_fr.emitters[1].spawn_topology, UInt32(VFX_SPAWN_TORUS))
+
+    var fb = eval_flipbook_sub_uv_cpu(0.55, 4, 4, 0.5, 0.5)
+    assert_equal(fb[2], 8)
+    var p_tiles = List[UInt32](); p_tiles.append(UInt32(3)); p_tiles.append(UInt32(3)); p_tiles.append(UInt32(1))
+    var p_deps = List[Float32](); p_deps.append(Float32(12.0)); p_deps.append(Float32(4.0)); p_deps.append(Float32(8.0))
+    var psort = sort_tile_particles_depth16_cpu(p_tiles, p_deps, 8)
+    assert_equal(psort[1][0], UInt32(2))  # tile 1 first
+    assert_equal(psort[1][1], UInt32(1))  # tile 3 closer depth (4.0) before farther (12.0)
+    assert_equal(psort[1][2], UInt32(0))
+
+    _assert_spv_valid(gpu_vfx_ribbon_strip_build_shader(), "gpu_vfx_ribbon_strip_build_shader")
+    _assert_spv_valid(gpu_vfx_mesh_instance_sim_shader(), "gpu_vfx_mesh_instance_sim_shader")
+    _assert_spv_valid(gpu_particle_tile_sorted_flipbook_shader(), "gpu_particle_tile_sorted_flipbook_shader")
+    _ = KBuffer4Pixel
+    _ = KBufferNode
+    _ = KBUF_LAYER_TRANSLUCENT
+    _ = pack_tile_depth_key
+    _ = unpack_tile_depth_key
+    _ = quantize_depth_u16
+    _ = tile_binned_radix_sort_cpu
+    print("  [PASS] Pillar 4: Blelloch scan, 100K+ 3DGS + SH16, 4-node K-buffer OIT, HZB SSR glass/water & multi-carrier VFX")
+
+
+def test_pillar5_tsr_v4_and_hdr10_scrgb() raises:
+    # 1. Dynamic log2(tsr_scale) mip bias
+    assert_true(abs(tsr_v4_mip_bias(Float32(0.5)) - Float32(-1.0)) < Float32(1e-4))
+    assert_true(abs(tsr_v4_mip_bias(Float32(1.0)) - Float32(0.0)) < Float32(1e-4))
+    var bias_q = tsr_v4_mip_bias(Float32(0.67))
+    assert_true(bias_q < Float32(-0.55) and bias_q > Float32(-0.62))
+
+    # 2. Validate FlintTSR v4 image-backed resolve, FXAA fallback & closed-loop HDR display SPIR-V shaders
+    _assert_spv_valid(aaa_tsr_v4_image_resolve_shader(), "aaa_tsr_v4_image_resolve_shader")
+    _assert_spv_valid(aaa_fxaa_spatial_fallback_shader(), "aaa_fxaa_spatial_fallback_shader")
+    _assert_spv_valid(aaa_display_tonemap_shader(), "aaa_display_tonemap_shader")
+    _assert_spv_valid(aaa_display_tonemap_direct_shader(), "aaa_display_tonemap_direct_shader")
+    _assert_spv_valid(aaa_display_present_fragment_shader(), "aaa_display_present_fragment_shader")
+
+    # 3. CTA-861.3 EDID HDR static metadata parser + SwapchainSurface negotiation
+    var edid = build_synthetic_cta861_hdr_edid(max_cv=138, fall_cv=96, min_cv=1, eotf_mask=0x0D)
+    var caps = parse_edid_cta861_hdr_metadata(edid)
+    assert_true(caps.valid)
+    assert_true(caps.supports_hdr10_pq)
+    assert_true(caps.supports_hlg)
+    assert_true(caps.max_luminance_nits > Float32(950.0) and caps.max_luminance_nits < Float32(1050.0))
+    assert_true(caps.max_fall_nits > Float32(380.0) and caps.max_fall_nits < Float32(420.0))
+
+    var vk = VulkanGpu()
+    var surf_hdr10 = SwapchainSurface()
+    assert_true(surf_hdr10.initialize_headless(1280, 720, DISPLAY_HDR10_PQ))
+    var md_pq = surf_hdr10.negotiate_hdr_metadata(vk, edid, Float32(203.0))
+    assert_true(abs(md_pq.red_x - Float32(0.708)) < Float32(1e-3))  # BT.2020 red primary
+    assert_true(md_pq.max_luminance > Float32(950.0))
+
+    var surf_sc = SwapchainSurface()
+    assert_true(surf_sc.initialize_headless(1280, 720, DISPLAY_EXTENDED_SCRGB_FP16))
+    var md_sc = surf_sc.negotiate_hdr_metadata(vk, edid, Float32(203.0))
+    assert_true(abs(md_sc.red_x - Float32(0.640)) < Float32(1e-3))  # Rec.709 red primary
+    assert_true(abs(surf_sc.scrgb_paper_white_scale() - Float32(203.0 / 80.0)) < Float32(1e-4))
+
+    # 4. Closed-loop HDR10 PQ & scRGB FP16 tonemap + grading + paper-white UI compositing
+    var cfg_pq = HdrDisplayConfig.hdr10(1000.0, 203.0)
+    var cfg_sc = HdrDisplayConfig.scrgb(1000.0, 203.0)
+    var mid_pq = hdr_display_encode_cpu(Vec3(1.0, 1.0, 1.0), cfg_pq)
+    var hi_pq = hdr_display_encode_cpu(Vec3(8.0, 8.0, 8.0), cfg_pq)
+    assert_true(hi_pq.x > mid_pq.x and hi_pq.x <= Float32(1.0))  # HDR headroom preserved cleanly
+    var mid_sc = hdr_display_encode_cpu(Vec3(1.0, 1.0, 1.0), cfg_sc)
+    var hi_sc = hdr_display_encode_cpu(Vec3(8.0, 8.0, 8.0), cfg_sc)
+    assert_true(hi_sc.x > mid_sc.x and hi_sc.x > Float32(2.5))  # Above scRGB paper white!
+
+    var ui_sc = hdr_composite_ui_paper_white_cpu(hi_sc, Vec3(1.0, 1.0, 1.0), Float32(1.0), cfg_sc)
+    assert_true(abs(ui_sc.x - Float32(203.0 / 80.0)) < Float32(1e-3))  # White UI lands exactly at paper white!
+    var ui_pq = hdr_composite_ui_paper_white_cpu(hi_pq, Vec3(1.0, 1.0, 1.0), Float32(1.0), cfg_pq)
+    assert_true(ui_pq.x > Float32(0.55) and ui_pq.x < Float32(0.62))  # 203 nits in ST.2084 PQ (~0.58)
+    _ = AAA_DISPLAY_HDR10_PQ
+    _ = AAA_DISPLAY_EXTENDED_SCRGB_FP16
+    print("  [PASS] Pillar 5: Image-backed FlintTSR v4, dynamic mip bias, FXAA, CTA-861 EDID & HDR10/scRGB color pipeline")
+
+
+def test_pillar6_round2_render_vfx_cutover() raises:
+    # 1. Liquid Glass `PRIM_GLASS_LENS` (`kind == 9`) GPU SPIR-V + scRGB UI & Tier-0 CPU rasterizer
+    _assert_spv_valid(aaa_ui_overlay_shader(), "aaa_ui_overlay_shader(PRIM_GLASS_LENS+scRGB)")
+    _assert_spv_valid(aaa_ui_overlay_direct_shader(), "aaa_ui_overlay_direct_shader(PRIM_GLASS_LENS+scRGB)")
+    _assert_spv_valid(aaa_ui_present_fragment_shader(), "aaa_ui_present_fragment_shader(PRIM_GLASS_LENS+scRGB)")
+
+    var canvas = SimdCanvas(64, 64)
+    for y in range(64):
+        for x in range(64):
+            canvas.pixels[y * 64 + x] = UInt32(0xFF204080) if ((x // 8 + y // 8) & 1) == 0 else UInt32(0xFF80C0E0)
+    var before_center = canvas.pixels[32 * 64 + 32]
+    var ui = UiDrawList()
+    ui.add_glass_lens(12.0, 12.0, 40.0, 40.0, UInt32(0x40A0D0FF), UInt32(0xCCF0F8FF), 10.0, 1.5, 0.05, 4.0)
+    var fonts = List[SdfFont]()
+    rasterize_ui_draw_list_cpu(canvas, ui, fonts)
+    assert_true(canvas.pixels[32 * 64 + 32] != before_center)
+
+    # 2. VFX Multi-Carrier packing (`append_words` word 23) + `& 0x3F` flags + carrier lowering + ECS resources
+    var em = AaaParticleEmitter(
+        origin=Vec3(1.0, 2.0, 3.0),
+        spawn_count=16,
+        archetype=PARTICLE_GENERIC,
+        flags=PARTICLE_FLAG_ADDITIVE | PARTICLE_FLAG_FLIPBOOK | PARTICLE_FLAG_DEPTH_SORTED | PARTICLE_FLAG_SUB_EMITTER,
+        carrier_kind=VFX_GPU_CARRIER_STRIP,
+        spawn_topology=UInt32(3),
+        flipbook_tex_slot=UInt32(42),
+        flipbook_cols=UInt32(4),
+        flipbook_rows=UInt32(8),
+        mesh_asset_id=7,
+        sub_emitter_target=2,
+    )
+    var words = List[UInt32]()
+    em.append_words(words, 128)
+    assert_equal(len(words), AAA_EMITTER_WORDS)
+    assert_equal(words[22], em.flags)
+    var unp = unpack_vfx_emitter_v6_word(words[23])
+    assert_equal(unp[0], VFX_GPU_CARRIER_STRIP)
+    assert_equal(unp[1], UInt32(3))
+    assert_equal(unp[2], UInt32(4))
+    assert_equal(unp[3], UInt32(8))
+    assert_equal(unp[4], UInt32(42))
+    assert_true(unp[5])
+    assert_true(unp[6])
+    _ = pack_vfx_emitter_v6_word
+
+    var base_em = List[AaaParticleEmitter]()
+    base_em.append(em.copy())
+    var strips = List[GpuRibbonStripDesc]()
+    strips.append(GpuRibbonStripDesc("trail", Vec3(0.0, 1.0, 0.0), Vec3(0.0, 2.0, 0.0), 0.2, 0.05, 8, Vec3(1.0, 0.6, 0.2), Vec3(0.2, 0.1, 0.0), 0.9, 12, 2, 2, True))
+    var meshes = List[GpuMeshParticleInstance]()
+    meshes.append(GpuMeshParticleInstance("shards", Vec3(0.0, 0.5, 0.0), Vec3(1.0, 3.0, 0.0), 0.15, 0.05, 6, "shard", 1, Vec3(0.8, 0.8, 0.9), 1.5, 0.6))
+    var ring = GpuSubEmitterRing()
+    ring.push(GpuSubEmitterTrigger("a", "b", 0, Vec3(0.0, 0.0, 0.0), Vec3(0.0, 4.0, 0.0), 8, 0.5))
+    var lowered = lower_vfx_carriers_to_emitters(base_em, strips, meshes, ring)
+    assert_equal(len(lowered), 4)
+    _ = VfxRenderQueueResource()
+    _ = RenderPluginStateResource()
+
+    _assert_spv_valid(gpu_particle_sim_and_bin_shader(), "gpu_particle_sim_and_bin_shader")
+    _assert_spv_valid(gpu_particle_tile_composite_shader(), "gpu_particle_tile_composite_shader(v6_flags)")
+
+    # 3. Sync2 `CommandRecorder.fn_copy_buffer` + `sota_submit_waiting` `_submit_blocked()` guard
+    var vk = VulkanGpu()
+    vk.fn_copy_buffer = 0x12345
+    var rec = vk.make_command_recorder_raw(0x7001, 0)
+    assert_equal(rec.fn_copy_buffer, 0x12345)
+    vk.mark_device_lost("injected_test_fault")
+    assert_equal(vk.sota_submit_waiting(0, False, 0, 0, PIPELINE_COMPUTE), UInt64(0))
+
+    # 4. Unified 22-bit meshlet / 18-bit instance VisBuffer encoding in `sota_geometry_visid`
+    var v_enc = sota_vis_encode(195000, 3_500_000, 412, 117)
+    var v_dec = sota_vis_decode(v_enc[0], v_enc[1])
+    assert_equal(v_dec[0], 195000)
+    assert_equal(v_dec[1], 3_500_000)
+    assert_equal(v_dec[2], 412)
+    assert_equal(v_dec[3], 117)
+
+    # 5. Live TSR v4 mip bias + VSM toroidal + ReSTIR Pairwise-MIS + 3DGS + GI/ReBLUR + Foliage + MaterialGraph SPIR-V
+    assert_true(compute_live_tsr_mip_bias(640, 1280) < Float32(-1.4))
+    _assert_spv_valid(vsm_mark_pages_shader(), "vsm_mark_pages_shader(toroidal)")
+    _assert_spv_valid(restir_di_spatial_reuse_shader(), "restir_di_spatial_reuse_shader(pairwise_mis)")
+    _assert_spv_valid(gs3d_project_shader(), "gs3d_project_shader(b_proj_10_13)")
+    _assert_spv_valid(gs3d_raster_shader(), "gs3d_raster_shader(b_proj_14_15)")
+    _assert_spv_valid(svgf_temporal_reproject_shader(), "svgf_temporal_reproject_shader(2x2_oct)")
+    _assert_spv_valid(spec_reblur_temporal_shader(), "spec_reblur_temporal_shader(2x2_rough)")
+    _assert_spv_valid(foliage_forward_vertex_shader(), "foliage_forward_vertex_shader(species)")
+    _assert_spv_valid(foliage_forward_fragment_shader(), "foliage_forward_fragment_shader(vsm+species)")
+    _assert_spv_valid(compile_surface_material_shader(StandardPbrMaterialNode()), "StandardPbrMaterialNode(16bit_bindless)")
+
+    # 6. `FlintAaaVulkanRenderer` headless structural verification (SSA graph + HDR nits + VFX carriers)
+    var ren = FlintAaaVulkanRenderer()
+    assert_true(abs(ren.hdr_peak_luminance_nits - Float32(1000.0)) < Float32(1e-3))
+    assert_true(abs(ren.hdr_paper_white_nits - Float32(203.0)) < Float32(1e-3))
+    ren.add_vfx_ribbon_strip(strips[0])
+    ren.add_vfx_mesh_particle(meshes[0])
+    ren.add_vfx_sub_emitter_trigger(ring.items[0])
+    assert_equal(len(ren.frame_vfx_ribbon_strips), 1)
+    assert_equal(len(ren.frame_vfx_mesh_particles), 1)
+    assert_equal(ren.frame_vfx_sub_emitter_ring.count(), 1)
+    print("  [PASS] Pillar 6: Round 2 Render & VFX Cutover (scRGB, PRIM_GLASS_LENS, multi-carrier VFX, TSR v4, Sync2, VSM/ReSTIR/3DGS/GI/Foliage/OIT)")
+
+
+def main() raises:
+    print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
+    test_pillar1_sync2_recorder_and_device_fault()
+    test_pillar2_ssa_render_graph_compiler()
+    test_pillar3_shader_ir_v2_and_transpiler()
+    test_pillar4_tile_sort_3dgs_oit_glass_water_vfx()
+    test_pillar5_tsr_v4_and_hdr10_scrgb()
+    test_pillar6_round2_render_vfx_cutover()
+    print("=== ALL 6 Flint v6 Render Spine Pillars PASSED ===")

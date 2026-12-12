@@ -15,7 +15,7 @@ Covers previously untested modules + Tier 5 adversarial regression boundaries:
 """
 from std.collections import Dict
 from std.ffi import external_call
-from std.math import abs, isfinite, isinf, isnan
+from std.math import abs, asin, isfinite, isinf, isnan
 from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 from std.time import perf_counter_ns
@@ -231,7 +231,7 @@ from flint.ml.ops import (
     transpose,
 )
 from flint.ml.tensor import DT_F32, DT_I32, DT_I64, Tensor, f32_from_bits, numel_of
-from flint.nav.navmesh import NavMesh, NavMeshConfig, NavPoly, NavTile
+from flint.nav.navmesh import NAV_MAX_GRID_DIM, NavMesh, NavMeshConfig, NavPoly, NavTile
 from flint.nav.orca import CrowdSimulator
 from flint.net.bitpack import BitReader as NetBitReader, BitWriter as NetBitWriter, pack_quat_smallest_three
 from flint.net.channel import NetChannel
@@ -419,6 +419,57 @@ from flint.render.spirv import (
     SPIRV_MAGIC,
 )
 from flint.render.spirv_validate import validate_spirv_module
+from flint.render.shader_dsl import (
+    ShaderDsl,
+    cosine_palette,
+    fbm as dsl_fbm,
+    fresnel,
+    noise3d,
+    smoothstep,
+    triplanar,
+    voronoi as dsl_voronoi,
+)
+from flint.render.stage_material import StageMaterial
+from flint.render.surface_shader import (
+    SurfaceShader,
+    SurfaceShaderInputs,
+    SurfaceShaderOutputs,
+)
+from flint.procedural.noise import simplex2d as proc_simplex2d, simplex3d as proc_simplex3d, voronoi2d as proc_voronoi2d, worley2d as proc_worley2d
+from flint.procedural.shapes import (
+    bend as proc_bend,
+    box as proc_box,
+    capsule as proc_capsule,
+    displace as proc_displace,
+    extrude as proc_extrude,
+    grid as proc_grid,
+    lathe as proc_lathe,
+    recompute_normals as proc_recompute_normals,
+    sphere as proc_sphere,
+    subdivide as proc_subdivide,
+    taper as proc_taper,
+    torus as proc_torus,
+    tube_var as proc_tube_var,
+    twist as proc_twist,
+)
+from flint.sketch._bridge import GuestMaterialDesc, GuestMeshSpan
+from flint.sketch.host import (
+    SketchHostContext,
+    _c_add,
+    _c_begin_stage,
+    _c_finish_run,
+    _c_hotswap_surface_shader,
+    _c_register_material,
+    _c_scatter,
+    _c_set_camera,
+    _c_sun,
+    _c_tweak_choice,
+    _c_tweak_number,
+    _c_tweak_option,
+    _c_upload_procedural_texture,
+)
+from flint.sketch._scatter_sampler import sample_surface_scatter as proc_scatter
+from flint.sketch.stage import Stage3D
 from flint.scene.scene import ComponentRegistry, SCENE_BIN_MAGIC, SCENE_SCHEMA_VERSION, Scene
 from flint.scene.transform_hierarchy import (
     GlobalTransform,
@@ -449,8 +500,29 @@ from flint.studio.gizmo import (
 )
 from flint.studio.ide_pty import IdePty
 from flint.studio.ide_view import raster_ui, toolbar_label
-from flint.studio.motion_editor import FollowCamera, frame, next_clip, point, relative_to, timing_click
-from flint.studio.motion_tools import MotionTools, CONTACT, TIMING, draw_dust, frame_joint, nearest_frame, shake_offset
+from flint.studio.motion_editor import (
+    FollowCamera,
+    clip_index,
+    contact_self_check,
+    frame,
+    next_clip,
+    point,
+    relative_to,
+    timing_click,
+)
+from flint.studio.motion_tools import (
+    MotionHistory,
+    MotionTools,
+    QuitGuard,
+    CONTACT,
+    TIMING,
+    draw_dust,
+    frame_joint,
+    last_frame,
+    nearest_frame,
+    same_motion,
+    shake_offset,
+)
 from flint.studio.profile_compare import Capture
 from flint.studio.scene_menu import SceneMenu
 from flint.studio.studio_app import FlintStudioState, _fmt_f32_2dp
@@ -591,6 +663,54 @@ def test_anim_choreography_and_combat_timing(tmp_dir: String) raises:
     assert_equal(len(seq.events), n_events_before + 1)
     seq.save(saved_motion)
 
+    # Full save -> reload round trip: every field, and the events in order with their kinds.
+    seq.set_event(20, 3)
+    seq.set_event(2, 2)
+    seq.set_event(10, 0)  # same frame as (10, Cloth): kept after it, not merged
+    seq.set_event(0, 0)
+    seq.sound = "hit.wav"
+    seq.support = "hand_l"
+    seq.markers.append("hips")
+    seq.yaw = Float32(15.0)
+    seq.cue = Float32(0.375)
+    seq.scale = Float32(1.25)
+    seq.start = Vec3(0.5, -1.25, -1.0)
+    seq.ledge = Vec3(1.0, 2.5, -0.75)
+    seq.eye_a = Vec3(2.0, 2.25, -3.0)
+    seq.eye_b = Vec3(2.5, 2.5, -1.0)
+    seq.aim = Vec3(0.0, 1.5, 0.25)
+    seq.save(saved_motion)
+    var rt = MotionSequence(saved_motion)
+    assert_equal(rt.model_path, "hero.glb")
+    assert_equal(rt.first, "jump")
+    assert_equal(rt.second, "grab")
+    assert_equal(rt.contact, "hand_r")
+    assert_equal(rt.support, "hand_l")
+    assert_equal(rt.sound, "hit.wav")
+    assert_equal(len(rt.markers), 2)
+    assert_equal(rt.markers[0], "hand_r")
+    assert_equal(rt.markers[1], "hips")
+    assert_equal(rt.overlap, Float32(0.25))
+    assert_equal(rt.scale, Float32(1.25))
+    assert_equal(rt.cue, Float32(0.375))
+    assert_equal(rt.yaw, Float32(15.0))
+    var want_vecs = [seq.start, seq.ledge, seq.eye_a, seq.eye_b, seq.aim]
+    var got_vecs = [rt.start, rt.ledge, rt.eye_a, rt.eye_b, rt.aim]
+    for i in range(len(want_vecs)):
+        assert_true(
+            got_vecs[i].x == want_vecs[i].x and got_vecs[i].y == want_vecs[i].y and got_vecs[i].z == want_vecs[i].z,
+            "vector field " + String(i) + " changed across save/load",
+        )
+    var want_frames = [0, 2, 10, 10, 20]
+    var want_kinds = [0, 2, 1, 0, 3]
+    assert_equal(len(rt.events), len(want_frames))
+    for i in range(len(want_frames)):
+        assert_equal(rt.events[i].frame, want_frames[i])
+        assert_equal(rt.events[i].kind, want_kinds[i])
+    assert_true(same_motion(seq, rt), "reloaded preset must equal the saved one field for field")
+    rt.events[2].kind = 3
+    assert_false(same_motion(seq, rt), "same_motion must notice a changed event kind")
+
     # 2. CombatTiming & [Low/Med-12] OOB marker(-1)/marker(99) -> -1 sentinel
     var combat_path = tmp_dir + "/slash.combat.json"
     _write_text(
@@ -651,6 +771,90 @@ def test_studio_editors_compare_and_room(tmp_dir: String) raises:
     assert_true(valid_tl.changed)
     assert_equal(ct.impact, 6)
     inp.set_mouse(0, False)
+    inp.begin_frame()
+    assert_equal(valid_tl.input(ct, inp, 160, 40), -1)
+    assert_equal(valid_tl.dragging, -1)
+
+    # Lane 1 (close): press, then keep dragging past the chain marker -> clamped to chain.
+    inp.begin_frame()
+    inp.set_mouse(0, True)
+    assert_equal(valid_tl.input(ct, inp, 220, 60), 12)
+    assert_equal(valid_tl.selected, 1)
+    assert_equal(ct.close, 12)
+    inp.begin_frame()  # still held: pointer capture keeps lane 1 even off the lane
+    assert_equal(valid_tl.input(ct, inp, 300, 5), 15)
+    assert_equal(ct.close, 15)
+    assert_true(valid_tl.changed)
+    inp.begin_frame()
+    assert_equal(valid_tl.input(ct, inp, 300, 5), 15)
+    assert_false(valid_tl.changed, "dragging onto the clamp again is not a change")
+    inp.set_mouse(0, False)
+    inp.begin_frame()
+    assert_equal(valid_tl.input(ct, inp, 300, 5), -1)
+
+    # Lane 2 (chain): clamped to end - 1.
+    inp.begin_frame()
+    inp.set_mouse(0, True)
+    assert_equal(valid_tl.input(ct, inp, 306, 80), 19)
+    assert_equal(valid_tl.selected, 2)
+    assert_equal(ct.chain, 19)
+    inp.set_mouse(0, False)
+    inp.begin_frame()
+    _ = valid_tl.input(ct, inp, 0, 0)
+
+    # Lane 3 (preview scrub): returns the frame, moves no marker, keeps the selection.
+    inp.begin_frame()
+    inp.set_mouse(0, True)
+    assert_equal(valid_tl.input(ct, inp, 150, 100), 5)
+    assert_equal(valid_tl.dragging, 3)
+    assert_equal(valid_tl.selected, 2)
+    assert_equal(ct.impact, 6)
+    assert_equal(ct.close, 15)
+    assert_equal(ct.chain, 19)
+    inp.set_mouse(0, False)
+    inp.begin_frame()
+    _ = valid_tl.input(ct, inp, 0, 0)
+
+    # Tab cycles the selected marker 2 -> 0 -> 1 -> 2 -> 0.
+    var tab_order = [0, 1, 2, 0]
+    for i in range(len(tab_order)):
+        inp.begin_frame()
+        inp.set_key(258, True)
+        _ = valid_tl.input(ct, inp, 0, 0)
+        inp.set_key(258, False)
+        assert_equal(valid_tl.selected, tab_order[i])
+
+    # Arrow nudges move the selected marker one frame and clamp at its neighbours.
+    inp.begin_frame()
+    inp.set_key(262, True)
+    assert_equal(valid_tl.input(ct, inp, 0, 0), 7)
+    inp.set_key(262, False)
+    assert_equal(ct.impact, 7)
+    assert_true(valid_tl.changed)
+    ct.move_marker(0, 0)
+    inp.begin_frame()
+    inp.set_key(263, True)
+    assert_equal(valid_tl.input(ct, inp, 0, 0), 0)
+    inp.set_key(263, False)
+    assert_equal(ct.impact, 0)
+    assert_false(valid_tl.changed, "nudging impact below frame 0 must clamp")
+    inp.begin_frame()
+    inp.set_key(258, True)
+    _ = valid_tl.input(ct, inp, 0, 0)
+    inp.set_key(258, False)
+    assert_equal(valid_tl.selected, 1)
+    ct.move_marker(1, 19)
+    assert_equal(ct.close, 19)
+    inp.begin_frame()
+    inp.set_key(262, True)
+    assert_equal(valid_tl.input(ct, inp, 0, 0), 19)
+    inp.set_key(262, False)
+    assert_false(valid_tl.changed, "nudging close past chain must clamp")
+    inp.begin_frame()
+    inp.set_key(263, True)
+    assert_equal(valid_tl.input(ct, inp, 0, 0), 18)
+    inp.set_key(263, False)
+    assert_true(valid_tl.changed)
 
     # 2. profile_compare.Capture [MEDIUM-1] valid, missing traceEvents, OOB at(), incomplete error
     var cap_path = tmp_dir + "/trace.json"
@@ -717,7 +921,17 @@ def test_studio_editors_compare_and_room(tmp_dir: String) raises:
     var player = MotionPlayer(model, seq)
     var cam = FollowCamera.view(Placement(Vec3(0.0, 0.0, 0.0)), Float32(0.5))
     var pt = point(SimdCanvas(960, 640), cam, Vec3(0.0, 1.0, 0.0))
-    assert_true(pt[0] >= 0)
+    var proj = cam.project(Vec3(0.0, 1.0, 0.0))
+    assert_true(proj[3])
+    assert_equal(pt[0], Int(proj[0]))
+    assert_equal(pt[1], Int(proj[1]))
+    assert_true(pt[2], "a point in front of the follow camera, above the timeline bar, is visible")
+    assert_true(pt[0] > 0 and pt[0] < 960 and pt[1] > 0 and pt[1] < 482)
+    # Behind the camera (the eye sits at z = -4.3) and below the timeline bar are both hidden.
+    assert_false(point(SimdCanvas(960, 640), cam, Vec3(0.0, 1.0, -9.0))[2])
+    var low = cam.project(Vec3(0.0, -3.0, 0.0))
+    assert_true(low[3] and low[1] >= Float32(482))
+    assert_false(point(SimdCanvas(960, 640), cam, Vec3(0.0, -3.0, 0.0))[2])
     var canvas = SimdCanvas(960, 640)
     frame[FollowCamera](canvas, model, seq, player, Float32(0.5), False, "TEST", True)
     var non_bg = 0
@@ -725,6 +939,82 @@ def test_studio_editors_compare_and_room(tmp_dir: String) raises:
         if px != canvas.pixels[0]:
             non_bg += 1
     assert_true(non_bg > 100)
+
+    # 4b. Contact Inspector self-check. A known-slipping fixture (contact pins the hand to the
+    # ledge as the blend rises, so the frame-0 anchor drifts) must report a slip frame > 0 that
+    # matches the brute-force scan; a motionless fixture must report exactly -1.
+    var slip = contact_self_check(model, seq, player)
+    assert_true(slip > 0, "moving contact fixture must slip, got " + String(slip))
+    var still_model = _make_test_model(Float32(1.0), Float32(0.8))
+    still_model.animations[0].channels[0].values = [Float32(0.0), 1.0, 0.0, 0.0, 1.0, 0.0]
+    still_model.animations[1].channels[0].values = [Float32(0.0), 1.0, 0.0, 0.0, 1.0, 0.0]
+    var still_path = tmp_dir + "/still.motion.json"
+    _write_text(
+        still_path,
+        '{"version":1,"model":"hero.glb","first":"jump","second":"grab","contact":"",'
+        '"markers":["hand_r"],"support":"","overlap":0.25,"scale":1.0,"start":[0,0,-1],"ledge":[0,2,0],'
+        '"yaw":0,"cameraStart":[2,2,-3],"cameraEnd":[2,2.5,-1],"cameraAim":[0,1.5,0],"cue":0.5,"sound":""}\n',
+    )
+    var still_seq = MotionSequence(still_path)
+    var still_player = MotionPlayer(still_model, still_seq)
+    assert_equal(contact_self_check(still_model, still_seq, still_player), -1)
+    var still_tools = MotionTools()
+    still_tools.pin(still_model, still_seq, still_player, 0, frame_joint(still_player, still_model, still_seq, 0, 0))
+    assert_true(still_tools.pinned)
+    assert_equal(still_tools.first_slip, -1)
+
+    # 4c. One last-frame definition for the timing track.
+    assert_equal(last_frame(Float32(1.6)), 48)
+    assert_equal(last_frame(Float32(1.0)), 30)
+    assert_equal(last_frame(Float32(1.0) / Float32(30.0)), 1)
+    assert_equal(last_frame(Float32(0.049)), 1)
+    assert_equal(last_frame(Float32(0.0)), 0)
+    assert_equal(last_frame(Float32(-2.0)), 0)
+    assert_equal(clip_index(model, "grab", -1), 1)
+    assert_equal(clip_index(model, "missing", 7), 7)
+
+    # 4d. Motion editor undo/redo + unsaved-changes guard.
+    var hist = MotionHistory(seq)
+    assert_false(hist.dirty(seq))
+    assert_false(hist.can_undo())
+    var edit = seq.copy()
+    edit.overlap = Float32(0.5)
+    assert_true(hist.track(edit))
+    assert_false(hist.track(edit), "an unchanged sequence is not a new step")
+    assert_true(hist.dirty(edit))
+    edit.set_event(4, 1)
+    assert_false(hist.track(edit, busy=True), "a drag in progress is held back")
+    edit.set_event(6, 2)
+    assert_true(hist.track(edit))  # the whole drag becomes one step
+    assert_true(hist.undo(edit))
+    assert_equal(len(edit.events), 0)
+    assert_equal(edit.overlap, Float32(0.5))
+    assert_true(hist.undo(edit))
+    assert_true(same_motion(edit, seq))
+    assert_false(hist.dirty(edit), "undoing back to the saved state clears dirty")
+    assert_false(hist.undo(edit))
+    assert_true(hist.redo(edit))
+    assert_equal(edit.overlap, Float32(0.5))
+    assert_true(hist.redo(edit))
+    assert_equal(len(edit.events), 2)
+    assert_false(hist.redo(edit))
+    assert_true(hist.undo(edit))
+    edit.yaw = Float32(45.0)  # a new edit after undo drops the redo branch
+    assert_true(hist.track(edit))
+    assert_false(hist.can_redo())
+    hist.mark_saved(edit)
+    assert_false(hist.dirty(edit))
+    assert_true(hist.undo(edit))
+    assert_true(hist.dirty(edit), "undo past the save point is unsaved again")
+    var guard = QuitGuard()
+    assert_true(guard.request(False), "clean editor quits at once")
+    assert_false(guard.request(True), "first Esc with unsaved changes asks")
+    assert_true(guard.armed)
+    assert_true(guard.request(True), "second Esc discards and quits")
+    var guard2 = QuitGuard()
+    assert_false(guard2.request(True))
+    guard2.cancel()
+    assert_false(guard2.request(True), "cancelling re-arms the question")
 
     # 5. IdePty move & stop guards
     var p1 = IdePty()
@@ -858,11 +1148,35 @@ def test_studio_motion_tools_and_scene_menu(tmp_dir: String) raises:
     _ = frame_joint(player_empty, model, seq_empty, 0, 0)
     _ = frame_joint(player_empty, model, seq_empty, 0, -1)
     var canvas = SimdCanvas(960, 640)
+    canvas.clear()
     mt.hud(canvas, model, seq_empty, player_empty, 0, 480, "OK")
-    mt.tab = TIMING
-    mt.hud(canvas, model, seq_empty, player_empty, 0, 480, "OK")
+    # Tab bar: the active tab (Contact Inspector, the third of four) is highlighted.
+    assert_equal(canvas.pixels[2 * 960 + 2 * 960 // 4 + 2], UInt32(0xFF365064))
+    assert_equal(canvas.pixels[2 * 960 + 2], UInt32(0xFF1C2938))
+    # The tool panel below the bar is painted.
+    assert_equal(canvas.pixels[(480 + 25) * 960 + 900], UInt32(0xFF15202E))
     seq_empty.set_event(3, 3)
-    assert_true(shake_offset(seq_empty, Float32(3) / Float32(30) + Float32(0.02)).length() >= Float32(0.0))
+    mt.tab = TIMING
+    canvas.clear()
+    mt.hud(canvas, model, seq_empty, player_empty, 3, 480, "OK")
+    assert_equal(canvas.pixels[2 * 960 + 3 * 960 // 4 + 2], UInt32(0xFF365064))
+    # The Shake event at F3 sits in lane 3 at x = 140 + (W - 157) * 3 // last_frame(duration).
+    var hud_last = max(1, last_frame(player_empty.duration(model, seq_empty)))
+    assert_equal(hud_last, 48)
+    var ev_x = 140 + (960 - 157) * 3 // hud_last
+    assert_equal(canvas.pixels[(480 + 29 + 3 * 18 + 6) * 960 + ev_x + 2], UInt32(0xFFFFC455))
+    # No event in lane 0 at that frame: the lane shows its selected-lane fill instead.
+    assert_equal(canvas.pixels[(480 + 29 + 6) * 960 + ev_x + 2], UInt32(0xFF385365))
+    # The playhead (1 px wide, drawn over the lanes) sits on F3 too.
+    assert_equal(canvas.pixels[(480 + 40) * 960 + ev_x], UInt32(0xFFB7E9E0))
+
+    # Shake cue at F3 (0.1 s): camera shake only during [0.1, 0.35) s.
+    var shake_at = Float32(3) / Float32(30)
+    assert_true(shake_offset(seq_empty, shake_at - Float32(0.01)).length() == Float32(0.0), "no shake before the cue")
+    assert_true(shake_offset(seq_empty, shake_at + Float32(0.02)).length() > Float32(0.001), "shake right after the cue")
+    assert_true(shake_offset(seq_empty, shake_at + Float32(0.2)).length() > Float32(0.0), "shake within 0.25 s")
+    assert_true(shake_offset(seq_empty, shake_at + Float32(0.26)).length() == Float32(0.0), "shake ends after 0.25 s")
+    assert_true(shake_offset(seq_empty, Float32(5.0)).length() == Float32(0.0))
     var cam = Camera3D()
     cam.eye = Vec3(0.0, 1.0, -5.0)
     cam.basis_f = Vec3(0.0, 0.0, 1.0)
@@ -873,7 +1187,16 @@ def test_studio_motion_tools_and_scene_menu(tmp_dir: String) raises:
     cam.screen_h = 640
     mt.view = cam
     mt.shown_joint = Vec3(0.0, 1.0, 0.0)
-    _ = mt.clicked_point(480, 320)
+    # The click lands on the screen-facing plane through the inspected joint: eye + f * depth.
+    var depth = (mt.shown_joint - cam.eye).dot(cam.basis_f)
+    assert_equal(depth, Float32(5.0))
+    var centre = mt.clicked_point(480, 320)
+    var expect_c = cam.eye + cam.basis_f * depth
+    assert_true(centre.distance_to(expect_c) < Float32(1.0e-5), "centre click must hit eye + f * depth")
+    assert_true(centre.distance_to(mt.shown_joint) < Float32(1.0e-5))
+    var off = mt.clicked_point(580, 220)  # 100 px right, 100 px up at focal 500 -> 0.2 * depth each
+    var expect_o = cam.eye + (cam.basis_f + cam.basis_r * Float32(0.2) + cam.basis_u * Float32(0.2)) * depth
+    assert_true(off.distance_to(expect_o) < Float32(1.0e-5), "off-centre click must stay on the joint plane")
     draw_dust(canvas, cam, Vec3(0.0, 1.0, 0.0), Float32(0.1))
 
     # 2. [R2-A3] SceneMenu.open_library child PID cleanup on drop, move & FlintStudioState.shutdown()
@@ -2218,7 +2541,7 @@ def test_r5_partition_a_fixes(tmp_dir: String) raises:
     var pool = JobPool()
     var mcp = McpServerV2(workspace_root=tmp_dir)
     _ = mcp.handle_jsonrpc(
-        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"t5"}}}',
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"t5"}}}',
         studio, assets, pool,
     )
     var r_cap_w = mcp.handle_jsonrpc(
@@ -5915,7 +6238,8 @@ def test_r15_partition_ab_fixes(tmp_dir: String) raises:
         '{"ph":"C","name":"gpu_ms","args":{"frame":0,"pass_a":1.25}}]',
     )
     var cap_ok = Capture(ok_trace)
-    assert_equal(cap_ok.at("pass_a", 0), Float64(1.25))
+    assert_equal(cap_ok.at("gpu:pass_a", 0), Float64(1.25))
+    assert_equal(cap_ok.at("pass_a", 0), Float64(-1.0))  # GPU keys live under gpu:, never as CPU scope names
     _ = remove_file(ok_trace)
 
     # 2. format_float2, _fmt_f32_2dp & glb_native float-to-UInt8 color clamping
@@ -5970,7 +6294,7 @@ def test_r15_partition_ab_fixes(tmp_dir: String) raises:
     assert_true(parsed_col.loaded())
     assert_equal(len(parsed_col.meshes), 1)
     assert_equal(parsed_col.meshes[0].colors[0], UInt8(0))
-    assert_equal(parsed_col.meshes[0].colors[1], UInt8(255))
+    assert_equal(parsed_col.meshes[0].colors[1], UInt8(0))
     assert_equal(parsed_col.meshes[0].colors[2], UInt8(0))
     assert_equal(parsed_col.meshes[0].colors[3], UInt8(127))
     assert_equal(parsed_col.meshes[0].base_color, UInt32(0xFFFF00BC))
@@ -6735,7 +7059,8 @@ def test_r17_partition_ab_fixes(tmp_dir: String) raises:
         [Vec3(Float32(1.0e30), 0.0, 0.0)],
         [Vec3(0.0, 0.0, 10.0)],
     )
-    assert_equal(nav_huge.chf.width, 1024)
+    assert_true(nav_huge.chf.width >= NAV_MAX_GRID_DIM - 4 and nav_huge.chf.width <= NAV_MAX_GRID_DIM)
+    assert_true(Float64(nav_huge.chf.width) * Float64(nav_huge.cfg.cell_size) >= Float64(Float32(1.0e30)))
     var nav_nan = NavMesh.build_from_triangle_lists(
         [Vec3(nan_f32, 0.0, 0.0)],
         [Vec3(1.0, 0.0, 0.0)],
@@ -8296,7 +8621,7 @@ def test_r23_partition_ab_fixes(tmp_dir: String) raises:
     aaa_m.emissive = Vec3(nan_f32, inf_f32, ninf_f32)
     var aaa_words = List[UInt32]()
     aaa_m.append_words(aaa_words)
-    assert_equal(len(aaa_words), 24)
+    assert_equal(len(aaa_words), 28)
     for wi in range(23):
         assert_true(isfinite(bitcast[DType.float32](aaa_words[wi])))
     var mat_g = MaterialAsset(Vec3(nan_f32, 0.4, 0.5), roughness=nan_f32, metallic=nan_f32)
@@ -8526,6 +8851,287 @@ def test_r24_partition_ab_fixes(tmp_dir: String) raises:
     assert_true(isfinite(kcc.vertical_vel) and isfinite(kcc.velocity.x))
 
 
+def _r25_adv_shader_eval(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var nan_v = dsl.f32(bitcast[DType.float32](UInt32(0x7FC00000)))
+    var inf_v = dsl.f32(bitcast[DType.float32](UInt32(0x7F800000)))
+    var zero_v = dsl.f32(Float32(0.0))
+    var nzero_v = dsl.f32(Float32(-0.0))
+    var huge_v = dsl.f32(Float32(1.0e20))
+
+    var p_mix = inp.world_pos + dsl.vec3(nan_v, inf_v, huge_v)
+    var n_val = noise3d(p_mix)
+    var f_val = dsl_fbm(inp.local_pos + dsl.vec3(zero_v, nzero_v, huge_v), octaves=3)
+    var v_val = dsl_voronoi(inp.world_pos)
+    var fr_val = fresnel(inp.normal, inp.view_dir, power=nan_v)
+    var sm_val = smoothstep(zero_v, zero_v, inp.uv.x())
+    var tp_val = triplanar(inp.world_pos, dsl.vec3_const(0.0, 0.0, 0.0), scale=Float32(1.0))
+    var pal = cosine_palette(
+        n_val * Float32(0.25) + f_val * Float32(0.25) + v_val * Float32(0.25) + tp_val * Float32(0.25),
+        dsl.vec3_const(0.5, 0.5, 0.5),
+        dsl.vec3_const(0.5, 0.5, 0.5),
+        dsl.vec3_const(1.0, 1.0, 1.0),
+        dsl.vec3_const(0.0, 0.33, 0.67),
+    )
+    return SurfaceShaderOutputs(
+        base_color=pal,
+        roughness=sm_val,
+        metallic=fr_val,
+    )
+
+
+def _r25_adv_shader_alt(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var t = smoothstep(Float32(0.0), Float32(1.0), inp.uv.y())
+    return SurfaceShaderOutputs(
+        base_color=dsl.vec3(t, Float32(1.0) - t, dsl.f32(0.4)),
+        roughness=dsl.f32(0.25),
+    )
+
+
+def _r25_disp_nan(_pos: Vec3, _nrm: Vec3) -> Vec3:
+    var nan_v = bitcast[DType.float32](UInt32(0x7FC00000))
+    return Vec3(nan_v, nan_v, nan_v)
+
+
+def _r25_huge_r(_t: Float32) -> Float32:
+    return Float32(2e38)
+
+
+def test_r25_creative_3d_adversarial_hardening() raises:
+    var nan32 = bitcast[DType.float32](UInt32(0x7FC00000))
+    var inf32 = bitcast[DType.float32](UInt32(0x7F800000))
+
+    # A. SurfaceShader & shader_dsl edge constants (NaN/Inf/0/-0/1e20), invalid SPIR-V, Tier 0 fallback, multi-shader hotswap
+    var sh_adv = SurfaceShader("r25_adv", _r25_adv_shader_eval)
+    var spv = sh_adv.compile_spirv(enable_ray_query=False, use_tile_list=True)
+    assert_true(len(spv) > 200)
+    var v_res = validate_spirv_module(spv)
+    assert_true(v_res.valid, "adversarial SurfaceShader SPIR-V must validate")
+
+    var t0_ren = ScalableRenderer(tier=RENDER_TIER_0_HEADLESS_SIMD, width=64, height=64)
+    var t0_pair = t0_ren.register_surface_shader_material_spirv("r25_adv", spv, List[UInt32](), MaterialAsset())
+    assert_true(t0_pair[0] >= 0 and t0_pair[1] >= 0)
+    assert_false(t0_ren.hotswap_surface_shader_spirv(t0_pair[1], List[UInt32]()))
+    var bad_spv = List[UInt32](length=8, fill=UInt32(0xDEADBEEF))
+    assert_false(t0_ren.hotswap_surface_shader_spirv(t0_pair[1], bad_spv))
+    var sh_alt = SurfaceShader("r25_adv", _r25_adv_shader_alt)
+    assert_true(t0_ren.hotswap_surface_shader(t0_pair[1], sh_alt))
+
+    # Multi-shader targeted hotswap on Stage3D (Tier 0 / Tier 2)
+    var st_sh = Stage3D("R25 Shader", width=64, height=64, headless=True)
+    var sm_a = StageMaterial.surface_shader(SurfaceShader("sh_a", _r25_adv_shader_eval))
+    var sm_b = StageMaterial.surface_shader(SurfaceShader("sh_b", _r25_adv_shader_alt))
+    var mid_a = st_sh.register_material(sm_a)
+    var mid_b = st_sh.register_material(sm_b)
+    assert_true(mid_a >= 0 and mid_b >= 0 and mid_a != mid_b)
+    assert_true(st_sh.hotswap_surface_shader("sh_a", SurfaceShader("sh_a", _r25_adv_shader_alt)))
+    assert_false(st_sh.hotswap_surface_shader("nonexistent_shader", SurfaceShader("sh_a", _r25_adv_shader_alt)))
+    st_sh.app.shutdown()
+
+    # B. HotReloadHost C-ABI null-context, null-pointer, empty-mesh, and degenerate tweak bounds safety
+    var zero_word = Int(0)
+    var zw_addr = Int(Pointer(to=zero_word))
+    var null_u8 = Pointer[Pointer[UInt8, ImmutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
+    var null_u8_mut = Pointer[Pointer[UInt8, MutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
+    var null_u32 = Pointer[Pointer[UInt32, ImmutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
+    var null_mesh = Pointer[Pointer[GuestMeshSpan, MutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
+    var null_mat = Pointer[Pointer[GuestMaterialDesc, MutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
+
+    assert_equal(_c_begin_stage(0, null_u8, 0, 128, 128, null_u8, 0, Int32(1), Int32(0)), Int32(-1))
+    _c_finish_run(0)
+    assert_equal(_c_add(0, null_mesh, null_mat, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, -1, Int32(1)), -1)
+    assert_equal(_c_register_material(0, null_mat), -1)
+    assert_equal(_c_hotswap_surface_shader(0, null_u8, 0, -1, null_u32, 0, null_u32, 0), Int32(0))
+    assert_equal(_c_upload_procedural_texture(0, null_u32, 0, 0, 0, 0, Int32(1), Int32(1)), -1)
+    assert_equal(_c_tweak_number(0, null_u8, 0, 0.5, 0.0, 1.0, 0.1), -1)
+    assert_equal(_c_tweak_choice(0, null_u8, 0, null_u8, 0, 0), -1)
+    assert_equal(_c_tweak_option(0, null_u8, 0, null_u8_mut, 0), 0)
+    _c_sun(0, nan32, inf32, nan32, 1.0, 1.0, nan32)
+    _c_set_camera(0, nan32, 1.0, 2.0, 0.0, nan32, 0.0, nan32)
+
+    var host = SketchHostContext(width=64, height=64, headless=True)
+    var hctx = Int(Pointer(to=host))
+    assert_equal(_c_add(hctx, null_mesh, null_mat, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, -1, Int32(1)) >= -1, True)
+    var empty_span = GuestMeshSpan()
+    var empty_mat = GuestMaterialDesc()
+    var span_ptr = Pointer[GuestMeshSpan, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=empty_span)))
+    var mat_ptr = Pointer[GuestMaterialDesc, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=empty_mat)))
+    _ = _c_add(
+        hctx,
+        span_ptr,
+        mat_ptr,
+        nan32, inf32, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, -1, Int32(1),
+    )
+    var scatter_out = List[Int](length=4, fill=-1)
+    var sc_out_ptr = Pointer[Int, MutAnyOrigin](unsafe_from_address=Int(scatter_out.unsafe_ptr()))
+    var sc_cnt = _c_scatter(
+        hctx,
+        span_ptr,
+        mat_ptr,
+        span_ptr,
+        8, 1.0, 1, 180.0, 0.8, 1.2, 0.0, 0.0, Int32(1), -1, Int32(1),
+        sc_out_ptr, 4,
+    )
+    assert_equal(sc_cnt, 0)
+    var tw_name = String("deg_tw")
+    var tw_name_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(tw_name.as_bytes().unsafe_ptr()))
+    var tw_idx = _c_tweak_number(
+        hctx,
+        tw_name_ptr,
+        tw_name.byte_length(),
+        nan32,
+        Float32(10.0),
+        Float32(-5.0),
+        nan32,
+    )
+    assert_true(tw_idx >= 0)
+    var ch_name = String("empty_ch")
+    var ch_name_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(ch_name.as_bytes().unsafe_ptr()))
+    var ch_idx = _c_tweak_choice(
+        hctx,
+        ch_name_ptr,
+        ch_name.byte_length(),
+        null_u8,
+        0,
+        99,
+    )
+    assert_true(ch_idx >= 0)
+    _c_sun(hctx, nan32, inf32, nan32, 1.0, 1.0, nan32)
+    _c_set_camera(hctx, nan32, 1.0, 5.0, 0.0, nan32, 0.0, nan32)
+    assert_true(isfinite(host.stage.camera_eye().x) and isfinite(host.stage.camera_target().y))
+    host.stage.app.shutdown()
+
+    # C. shapes.bend 1e38 + sculpting NaN sanitization sanity check in Tier 5
+    var huge_b = proc_box(Float32(1e38), Float32(1.0), Float32(1.0))
+    var bent_huge = proc_bend(huge_b, Float32(1e-4))
+    assert_true(isfinite(bent_huge.bounds_radius))
+    for i in range(len(bent_huge.positions)):
+        assert_true(isfinite(bent_huge.positions[i]))
+    var corrupt = proc_box(Float32(1.0), Float32(1.0), Float32(1.0))
+    corrupt.positions[0] = nan32
+    corrupt.positions[1] = inf32
+    for m_check in [
+        proc_displace(corrupt, _r25_disp_nan),
+        proc_twist(corrupt, Float32(0.5)),
+        proc_taper(corrupt, Float32(0.4)),
+        proc_recompute_normals(corrupt, Float32(60.0)),
+        proc_subdivide(corrupt, levels=1),
+    ]:
+        assert_true(isfinite(m_check.bounds_radius))
+        for p in m_check.positions:
+            assert_true(isfinite(p))
+
+    # D. P13-G1..G6 & P45-G1/N1/N2 Tier 5 remediation checks
+    # D1. Stage3D transforms, particles, _mesh_local_aabb NaN v0, and 2e38 frame_all
+    var st_r25b = Stage3D("R25b Stage", width=64, height=64, headless=True)
+    var g_r25b = st_r25b.group("g", pos=Vec3(nan32, 0.0, 0.0), rot_deg=Vec3(inf32, 0.0, 0.0), scale=Vec3(nan32, 1.0, 1.0))
+    var h_r25b = st_r25b.add(
+        proc_box(1.0, 1.0, 1.0),
+        StageMaterial.pbr(),
+        pos=Vec3(nan32, 0.0, 0.0),
+        rot_deg=Vec3(0.0, nan32, 0.0),
+        scale=Vec3(inf32, Float32(1e38), 1.0),
+        parent=g_r25b,
+    )
+    st_r25b.set_pos(h_r25b, Vec3(nan32, 1.0, 0.0))
+    st_r25b.set_rot(h_r25b, Vec3(inf32, 0.0, 0.0))
+    st_r25b.set_scale(h_r25b, Vec3(nan32, 1.0, 1.0))
+    _ = st_r25b.particles("sparks", pos=Vec3(nan32, 0.0, 0.0), rate=Float32(1e38), scale=Float32(1e38))
+    assert_true(st_r25b.step(Float32(1.0 / 60.0)))
+    ref rw_r25b = st_r25b.app.resources.get_ptr[RenderWorld]().value()[unsafe_offset=0]
+    for mv in rw_r25b.instances[0].world_mat.values:
+        assert_true(isfinite(mv))
+    ref em_r25b = rw_r25b.particle_emitters[0]
+    assert_true(isfinite(em_r25b.origin.x) and isfinite(em_r25b.velocity.y) and isfinite(em_r25b.velocity_spread))
+    st_r25b.app.shutdown()
+
+    var st_huge_r25b = Stage3D("R25b Huge", width=64, height=64, headless=True)
+    _ = st_huge_r25b.add(proc_box(Float32(1e38), Float32(1.0), Float32(1.0)), StageMaterial.pbr(), pos=Vec3(Float32(2e38), 0.0, 0.0))
+    st_huge_r25b.frame_all()
+    assert_true(isfinite(st_huge_r25b.camera_target().x) and isfinite(st_huge_r25b.camera_eye().x))
+    st_huge_r25b.app.shutdown()
+
+    # D2. shapes 2e38 bounds_radius + capsule/lathe UVs + early-return normal sanitization + zero-radius lathe + scatter min_dist=1e-35
+    var lathe_1e38: List[Vec2] = [Vec2(Float32(1e38), Float32(0.0)), Vec2(Float32(1e38), Float32(1e38))]
+    for m_ext in [
+        proc_box(Float32(2e38), Float32(2e38), Float32(2e38)),
+        proc_sphere(Float32(2e38), segs=10),
+        proc_capsule(Float32(2e38), Float32(2e38), segs=10),
+        proc_lathe(lathe_1e38, segs=8),
+        proc_extrude([Vec2(Float32(-1e38), Float32(-1e38)), Vec2(Float32(1e38), Float32(-1e38)), Vec2(Float32(1e38), Float32(1e38)), Vec2(Float32(-1e38), Float32(1e38))], depth=Float32(2e38)),
+    ]:
+        assert_true(isfinite(m_ext.bounds_radius) and m_ext.bounds_radius > Float32(0.0))
+        for uv in m_ext.texcoords:
+            assert_true(isfinite(uv))
+    corrupt.normals[0] = nan32
+    corrupt.normals[1] = inf32
+    for m_nrm in [proc_subdivide(corrupt, levels=0), proc_twist(corrupt, Float32(0.0)), proc_bend(corrupt, Float32(0.0)), proc_taper(corrupt, Float32(0.0))]:
+        for nv in m_nrm.normals:
+            assert_true(isfinite(nv))
+    assert_equal(len(proc_lathe([Vec2(0.0, 0.0), Vec2(0.0, 1.0)], segs=8).positions), 0)
+    var sc_tiny = proc_scatter(proc_grid(100.0, 100.0, 4, 4), count=8, min_dist=Float32(1e-35), seed=7)
+    assert_equal(len(sc_tiny), 8)
+
+    # D3. Art MCP preset="pbr" & render.set_atmosphere 89.5 / sun_color preservation
+    var st_mcp = FlintStudioState(headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=64, height=64, worker_threads=0)
+    var as_mcp = AssetServer()
+    var jp_mcp = JobPool()
+    var srv_mcp = McpServerV2()
+    _ = srv_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"r25b","version":"1.0"}}}', st_mcp, as_mcp, jp_mcp)
+    var pbr_resp = srv_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"material.create_procedural","arguments":{"name":"R25bPbr","preset":"pbr","color":[0.9,0.9,0.9],"roughness":0.15,"metallic":1.0,"clearcoat":0.7,"opacity":0.6}}}', st_mcp, as_mcp, jp_mcp)
+    assert_true(pbr_resp.find('"ok":true') >= 0)
+    var pbr_mat = st_mcp.proc_materials.get("R25bPbr").value().stage_mat.asset.copy()
+    assert_true(abs(pbr_mat.metallic - Float32(1.0)) < Float32(1e-4))
+    assert_true(abs(pbr_mat.specular_factor - Float32(1.0)) < Float32(1e-4))
+    assert_true(abs(pbr_mat.clearcoat - Float32(0.7)) < Float32(1e-4))
+    assert_true(abs(pbr_mat.opacity - Float32(0.6)) < Float32(1e-4))
+    _ = srv_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"render.set_atmosphere","arguments":{"sun_azimuth":45.0,"sun_elevation":89.5,"sun_intensity":10.0}}}', st_mcp, as_mcp, jp_mcp)
+    _ = srv_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"render.set_atmosphere","arguments":{"sun_azimuth":120.0,"sun_color":[1.0,0.5,0.25]}}}', st_mcp, as_mcp, jp_mcp)
+    assert_true(abs(asin(st_mcp.art_env.sun_dir.y) * Float32(57.2957795) - Float32(89.5)) < Float32(0.15))
+    assert_true(abs(st_mcp.art_env.sun_radiance.x - Float32(10.0)) < Float32(1e-3))
+
+    # E. T5-G1..T5-G4 Tier 5 remediation checks
+    # E1. T5-G1: noise.mojo 1e20 / 1e38 no fptosi UB / SIGSEGV
+    var s2_huge = proc_simplex2d(Float32(1e20), Float32(1e20))
+    var s3_huge = proc_simplex3d(Float32(1e20), Float32(-1e20), Float32(1e38))
+    var v2_huge = proc_voronoi2d(Float32(1e20), Float32(1e20))
+    var w2_huge = proc_worley2d(Float32(1e20), Float32(1e20))
+    assert_true(isfinite(s2_huge) and isfinite(s3_huge) and isfinite(v2_huge) and isfinite(w2_huge))
+    assert_true(abs(proc_voronoi2d(Float32(1e20), Float32(2e20)) - proc_voronoi2d(Float32(2e20), Float32(1e20))) > Float32(1e-4))
+
+    # E2. T5-G2 & T5-G3: torus(2e38, 1.9e38) & tube_var zig-zag / cap 2e38
+    var tor_huge = proc_torus(Float32(2e38), Float32(1.9e38), segs=16, sides=8, smooth=True)
+    assert_true(isfinite(tor_huge.bounds_radius) and tor_huge.bounds_radius > Float32(0.0))
+    for p in tor_huge.positions:
+        assert_true(isfinite(p))
+    var zz: List[Vec3] = [
+        Vec3(Float32(-2e38), 0.0, 0.0), Vec3(Float32(2e38), 0.0, 0.0),
+        Vec3(Float32(-2e38), Float32(1e37), 0.0), Vec3(Float32(2e38), Float32(1e37), 0.0),
+    ]
+    var tv_zz = proc_tube_var(zz, _r25_huge_r, segs=3, sides=6, smooth=True)
+    for uv in tv_zz.texcoords:
+        assert_true(isfinite(uv))
+    var cap_p: List[Vec3] = [Vec3(Float32(2e38), 0.0, 0.0), Vec3(Float32(2e38), Float32(1e38), 0.0)]
+    var tv_cap = proc_tube_var(cap_p, _r25_huge_r, segs=4, sides=6, smooth=True)
+    for p in tv_cap.positions:
+        assert_true(isfinite(p))
+
+    # E3. T5-G4: Stage3D.scatter scale clamp + hierarchy 1e6*1e35 + step(2e38)
+    var st_t5 = Stage3D("T5G4 Cov", width=64, height=64, headless=True)
+    var g_t5 = st_t5.group("big", scale=Vec3(Float32(1e6), Float32(1e6), Float32(1e6)))
+    _ = st_t5.add(proc_box(), StageMaterial.pbr(), pos=Vec3(Float32(1e35), 0.0, 0.0), parent=g_t5)
+    _ = st_t5.scatter(proc_box(1.0, 1.0, 1.0), StageMaterial.pbr(), proc_grid(10.0, 10.0, 2, 2), count=4, scale_min=Float32(2e38), scale_max=Float32(2e38))
+    assert_true(st_t5.step(Float32(2e38)))
+    assert_true(st_t5.step(Float32(2e38)))
+    assert_true(isfinite(st_t5.time_sec))
+    ref rw_t5 = st_t5.app.resources.get_ptr[RenderWorld]().value()[unsafe_offset=0]
+    assert_true(isfinite(rw_t5.scene_time_sec))
+    for inst in rw_t5.instances:
+        assert_true(isfinite(inst.uniform_scale))
+        for mv in inst.world_mat.values:
+            assert_true(isfinite(mv))
+    st_t5.app.shutdown()
+
+
 def main() raises:
     var pid = Int(external_call["getpid", Int32]())
     var tmp_dir = "/tmp/flint_t5_cov_" + String(pid)
@@ -8604,6 +9210,8 @@ def main() raises:
     print("[PASS] (30) Round 23 Partition A+B: replay neg-offset, flexbox_dock NaN/Inf/ratio, ui/context NaN/Inf, text/shaper & line_break px, sdf_bake NaN/Inf, mcp_v2 cap, cycles synth NaN/1e30, sky _bilerp_lut 1e20, audio hrtf NaN, aaa_bsdf/material_graph NaN, net/channel RTT NaN, physics NaN mass")
     test_r24_partition_ab_fixes(tmp_dir)
     print("[PASS] (31) Round 24 Partition A+B: sdf_bake bake_font/fixed64/1e20 EdgeSegment, flexbox_dock shrink-ovf/pad_l, ui slider/scroll/dock_panel/gizmo NaN, profiler percentile_of, serial BlobReader neg-offset, offset_allocator OOB, bc_compress downsample 0, input identity_map, cycles Clip.at, xpbd place, orca OOB, restir NaN, kcc cfg NaN")
+    test_r25_creative_3d_adversarial_hardening()
+    print("[PASS] (32) Round 25 Creative 3D Tier 5 Hardening: SurfaceShader/shader_dsl NaN/Inf/1e20 + multi-shader hotswap, HotReloadHost C-ABI null/tweak bounds, Stage3D/shapes bend & NaN guards")
 
     _rm_dir_shallow(tmp_dir)
     print("=== ALL TIER 5 COVERAGE & REGRESSION TESTS PASSED ===")

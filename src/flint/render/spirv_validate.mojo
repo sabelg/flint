@@ -246,6 +246,8 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
     var type_kind = List[Int](length=bound, fill=_KIND_NONE)
     var ptr_pointee = List[Int](length=bound, fill=0)
     var val_type = List[Int](length=bound, fill=0)
+    var const_u32_valid = List[Bool](length=bound, fill=False)
+    var const_u32_val = List[UInt32](length=bound, fill=0)
 
     var forward_refs = List[Int]()
     var has_cap_shader = False
@@ -475,6 +477,9 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                             id_is_global[rid] = True
                             if rtype_ok:
                                 val_type[rid] = rtype
+                                if op == OP_CONSTANT and wc == 4 and type_kind[rtype] == _KIND_INT:
+                                    const_u32_valid[rid] = True
+                                    const_u32_val[rid] = words[pos + 3]
                         if op == OP_VARIABLE and wc >= 4 and words[pos + 3] == STORAGE_FUNCTION:
                             rep.fail("Function storage-class OpVariable cannot appear at module scope")
         else:
@@ -815,6 +820,34 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                 elif op == OP_CONTROL_BARRIER or op == OP_MEMORY_BARRIER:
                     for arg_i in range(1, wc):
                         fn_uses.append(_UseCheck(Int(words[pos + arg_i]), cur_block, cur_inst_ord))
+                    if has_cap_shader:
+                        var mem_scope_id = (
+                            Int(words[pos + 2])
+                            if (op == OP_CONTROL_BARRIER and wc >= 4)
+                            else (Int(words[pos + 1]) if (op == OP_MEMORY_BARRIER and wc >= 3) else 0)
+                        )
+                        var sem_id = (
+                            Int(words[pos + 3])
+                            if (op == OP_CONTROL_BARRIER and wc >= 4)
+                            else (Int(words[pos + 2]) if (op == OP_MEMORY_BARRIER and wc >= 3) else 0)
+                        )
+                        if sem_id > 0 and sem_id < bound and const_u32_valid[sem_id]:
+                            var sem_val = const_u32_val[sem_id]
+                            if (sem_val & 0x200) != 0:
+                                var is_wg = (
+                                    mem_scope_id > 0
+                                    and mem_scope_id < bound
+                                    and const_u32_valid[mem_scope_id]
+                                    and const_u32_val[mem_scope_id] == 2
+                                )
+                                if is_wg:
+                                    rep.fail(
+                                        "Workgroup-scoped barrier cannot set CrossWorkgroupMemory (0x200) in Vulkan Shader module"
+                                    )
+                                else:
+                                    rep.fail(
+                                        "barrier cannot set CrossWorkgroupMemory (0x200) in Vulkan Shader module"
+                                    )
                 else:
                     # Value-producing instructions: word[1] = Result Type, word[2] = Result <id>
                     if wc >= 3:

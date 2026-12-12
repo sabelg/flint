@@ -26,6 +26,7 @@ from flint.physics.narrowphase import (
     collide_sphere_box,
     collide_capsule_box,
     collide_convex_convex,
+    gjk_distance_convex_convex,
     get_box_axes,
     closest_points_segments,
 )
@@ -1370,6 +1371,7 @@ struct HeightfieldCollider(Copyable, Movable):
         return m^
 
     def collide_box(self, b_pos: Vec3, b_rot: Quat, b_half: Vec3) -> ContactManifold:
+        """Zero-hull-allocation direct local SAT + clipping for oriented box vs heightfield triangles."""
         var m = ContactManifold()
         var axes = get_box_axes(b_rot)
         var wx = abs(axes[0].x) * b_half.x + abs(axes[1].x) * b_half.y + abs(axes[2].x) * b_half.z
@@ -1382,20 +1384,51 @@ struct HeightfieldCollider(Copyable, Movable):
         if len(tris) == 0:
             return m^
 
-        var box_verts = List[Vec3](capacity=8)
-        for sx in [-1, 1]:
-            for sy in [-1, 1]:
-                for sz in [-1, 1]:
-                    box_verts.append(Vec3(Float32(sx) * b_half.x, Float32(sy) * b_half.y, Float32(sz) * b_half.z))
-        var box_hull = ConvexHull(box_verts)
+        var inv_q = b_rot.conjugate()
         var cands = List[ContactPoint]()
-
         for i in range(len(tris)):
             ref tri = tris[i]
-            var tv = List[Vec3](capacity=3)
-            tv.append(tri.v0); tv.append(tri.v1); tv.append(tri.v2)
+            var lv0 = inv_q.rotate(tri.v0 - b_pos)
+            var lv1 = inv_q.rotate(tri.v1 - b_pos)
+            var lv2 = inv_q.rotate(tri.v2 - b_pos)
+            var ln = inv_q.rotate(tri.normal)
+            Bvh8MeshCollider._collide_local_box_tri(
+                b_half, lv0, lv1, lv2, ln, tri.active_edges, b_pos, b_rot, tids[i], cands
+            )
+        reduce_manifold_candidates(m, cands)
+        return m^
+
+    def collide_convex(
+        self, hull: ConvexHull, h_pos: Vec3, h_rot: Quat, speculative_dist: Float32 = 0.0
+    ) -> ContactManifold:
+        """Direct discrete + speculative ConvexHull vs heightfield collision manifold."""
+        var m = ContactManifold()
+        if len(hull.vertices) == 0:
+            return m^
+        var spec = max(Float32(0.0), speculative_dist)
+        var wmin = Vec3(1.0e30, 1.0e30, 1.0e30)
+        var wmax = Vec3(-1.0e30, -1.0e30, -1.0e30)
+        for i in range(len(hull.vertices)):
+            var wp = h_pos + h_rot.rotate(hull.vertices[i])
+            if wp.x < wmin.x: wmin.x = wp.x
+            if wp.y < wmin.y: wmin.y = wp.y
+            if wp.z < wmin.z: wmin.z = wp.z
+            if wp.x > wmax.x: wmax.x = wp.x
+            if wp.y > wmax.y: wmax.y = wp.y
+            if wp.z > wmax.z: wmax.z = wp.z
+        var pad = Vec3(spec, spec, spec)
+        var tris = List[MeshTriangle]()
+        var tids = List[Int]()
+        self._query_aabb_triangles(wmin - pad, wmax + pad, tris, tids)
+        if len(tris) == 0:
+            return m^
+        var cands = List[ContactPoint]()
+        var tv = List[Vec3](length=3, fill=Vec3())
+        for i in range(len(tris)):
+            ref tri = tris[i]
+            tv[0] = tri.v0; tv[1] = tri.v1; tv[2] = tri.v2
             var thull = ConvexHull(tv)
-            var tm = collide_convex_convex(box_hull, b_pos, b_rot, thull, Vec3(), Quat())
+            var tm = collide_convex_convex(hull, h_pos, h_rot, thull, Vec3(), Quat())
             if tm.has_collision:
                 for pi in range(tm.count):
                     var cp = tm.get_point(pi)
@@ -1405,6 +1438,16 @@ struct HeightfieldCollider(Copyable, Movable):
                     elif n_out.y < Float32(0.0):
                         n_out = -n_out
                     cands.append(ContactPoint(cp.point, n_out, cp.depth, UInt32(tids[i] * 8 + pi)))
+            elif spec > Float32(0.0):
+                var gjk = gjk_distance_convex_convex(hull, h_pos, h_rot, thull, Vec3(), Quat())
+                if not gjk.overlapping and gjk.distance < spec:
+                    var n_out = -gjk.normal_a_to_b
+                    if abs(n_out.dot(tri.normal)) > Float32(0.45):
+                        n_out = tri.normal
+                    elif n_out.y < Float32(0.0):
+                        n_out = -n_out
+                    var cp_w = (gjk.point_a + gjk.point_b) * Float32(0.5)
+                    cands.append(ContactPoint(cp_w, n_out, -gjk.distance, UInt32(tids[i] * 8)))
         reduce_manifold_candidates(m, cands)
         return m^
 

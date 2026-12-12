@@ -1,0 +1,645 @@
+"""Pure-Mojo AI Practice Policies & Headless Arena (`flint.ai.arena`).
+
+100% Pure Mojo 1.2 adaptation of *HKUDS/Game-Anything* / AGX AI Practice (MIT License):
+  - `TabularQPolicy`: online epsilon-greedy tabular Q-learning trained directly on any `AgentEnv`.
+  - `select_rollout_action`: Monte-Carlo Lookahead / Expectimax planner using value-cloned `AgentEnv`s.
+  - `run_arena_benchmark`: head-to-head headless tournament comparing `random`, `q_learning`,
+    `mc_lookahead`, and `heuristic` policies across deterministic seeds in milliseconds.
+"""
+from std.collections import List
+from std.math import abs, exp, log, max, min, sqrt
+
+from flint.core.jobs import JobPool, run_parallel_ctx
+from flint.ai.agent_env import (
+    AgentEnv,
+    EnvStepResult,
+    MultiAgentEnv,
+    MultiAgentStepResult,
+    env_rand_f32,
+    env_rand_int,
+)
+
+
+struct PolicyStats(Copyable, Movable):
+    var policy_name: String
+    var episodes: Int
+    var win_rate: Float32
+    var mean_reward: Float32
+    var mean_steps: Float32
+    var mean_score: Float32
+
+    def __init__(out self, policy_name: String = "policy"):
+        self.policy_name = policy_name
+        self.episodes = 0
+        self.win_rate = Float32(0.0)
+        self.mean_reward = Float32(0.0)
+        self.mean_steps = Float32(0.0)
+        self.mean_score = Float32(0.0)
+
+    def __init__(out self, *, copy: Self):
+        self.policy_name = copy.policy_name
+        self.episodes = copy.episodes
+        self.win_rate = copy.win_rate
+        self.mean_reward = copy.mean_reward
+        self.mean_steps = copy.mean_steps
+        self.mean_score = copy.mean_score
+
+
+struct ArenaReport(Copyable, Movable):
+    var env_id: String
+    var policies: List[PolicyStats]
+
+    def __init__(out self, env_id: String = ""):
+        self.env_id = env_id
+        self.policies = List[PolicyStats]()
+
+    def __init__(out self, *, copy: Self):
+        self.env_id = copy.env_id
+        self.policies = copy.policies.copy()
+
+
+def _action_is_allowed(action: Int, action_mask: List[Bool]) -> Bool:
+    if len(action_mask) == 0:
+        return True
+    if action < 0 or action >= len(action_mask):
+        return False
+    return action_mask[action]
+
+
+def sample_masked_action(mut rng: UInt64, action_mask: List[Bool], n_actions: Int) -> Int:
+    """Uniformly samples a legal action permitted by `action_mask` (falls back to `[0, n_actions)` if empty)."""
+    var valid = List[Int](capacity=max(1, n_actions))
+    for a in range(max(1, n_actions)):
+        if _action_is_allowed(a, action_mask):
+            valid.append(a)
+    if len(valid) > 0:
+        return valid[env_rand_int(rng, 0, len(valid))]
+    return env_rand_int(rng, 0, max(1, n_actions))
+
+
+def _first_valid_action(action_mask: List[Bool], n_actions: Int) -> Int:
+    for a in range(max(1, n_actions)):
+        if _action_is_allowed(a, action_mask):
+            return a
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 1. Tabular Q-Learning Policy
+# ---------------------------------------------------------------------------
+
+struct TabularQPolicy(Copyable, Movable):
+    var num_buckets: Int
+    var num_actions: Int
+    var alpha: Float32
+    var gamma: Float32
+    var q_table: List[Float32]
+
+    def __init__(
+        out self,
+        num_buckets: Int = 36,
+        num_actions: Int = 4,
+        alpha: Float32 = 0.25,
+        gamma: Float32 = 0.92,
+    ):
+        self.num_buckets = max(1, num_buckets)
+        self.num_actions = max(1, num_actions)
+        self.alpha = alpha
+        self.gamma = gamma
+        self.q_table = List[Float32](length=self.num_buckets * self.num_actions, fill=Float32(0.0))
+
+    def __init__(out self, *, copy: Self):
+        self.num_buckets = copy.num_buckets
+        self.num_actions = copy.num_actions
+        self.alpha = copy.alpha
+        self.gamma = copy.gamma
+        self.q_table = copy.q_table.copy()
+
+    def _idx(self, bucket: Int, action: Int) -> Int:
+        var b = max(0, min(self.num_buckets - 1, bucket))
+        var a = max(0, min(self.num_actions - 1, action))
+        return b * self.num_actions + a
+
+    def best_action(self, bucket: Int, action_mask: List[Bool] = List[Bool]()) -> Int:
+        var best_a = -1
+        var best_q = Float32(-1e30)
+        for a in range(self.num_actions):
+            if not _action_is_allowed(a, action_mask):
+                continue
+            var q = self.q_table[self._idx(bucket, a)]
+            if best_a < 0 or q > best_q:
+                best_q = q
+                best_a = a
+        if best_a < 0:
+            return 0
+        return best_a
+
+    def max_q(self, bucket: Int, action_mask: List[Bool] = List[Bool]()) -> Float32:
+        return self.q_table[self._idx(bucket, self.best_action(bucket, action_mask))]
+
+    def train[E: AgentEnv](mut self, mut env: E, episodes: Int = 200, base_seed: UInt64 = 100):
+        var rng = UInt64(0x91E10DA5C79E7B1D) ^ base_seed
+        for ep in range(episodes):
+            var eps = Float32(0.05) + Float32(0.45) * (Float32(episodes - ep) / Float32(max(1, episodes)))
+            var st = env.replay(base_seed + UInt64(ep * 19 + 7))
+            for _ in range(120):
+                if st.is_done():
+                    break
+                var s_b = env.state_bucket()
+                var act: Int
+                if env_rand_f32(rng) < eps:
+                    act = sample_masked_action(rng, st.action_mask, self.num_actions)
+                else:
+                    act = self.best_action(s_b, st.action_mask)
+                st = env.step(act)
+                var next_q = Float32(0.0) if st.is_done() else self.max_q(env.state_bucket(), st.action_mask)
+                var idx = self._idx(s_b, act)
+                var td = st.reward + self.gamma * next_q - self.q_table[idx]
+                self.q_table[idx] += self.alpha * td
+
+
+# ---------------------------------------------------------------------------
+# 2. Monte-Carlo Lookahead / Expectimax Search Policy
+# ---------------------------------------------------------------------------
+
+def select_rollout_action[E: AgentEnv](
+    env: E,
+    horizon: Int = 4,
+    rollouts_per_action: Int = 4,
+    seed: UInt64 = 1,
+    action_mask: List[Bool] = List[Bool](),
+) -> Int:
+    """Clones `env` per legal candidate action and selects the action with highest average return."""
+    var m = env.meta()
+    var n_act = m.action_count
+    var best_act = _first_valid_action(action_mask, n_act)
+    var best_val = Float32(-1e30)
+    var rng = seed ^ UInt64(0x55AA55AA11223344)
+
+    for a in range(n_act):
+        if not _action_is_allowed(a, action_mask):
+            continue
+        var sum_ret = Float32(0.0)
+        for _ in range(max(1, rollouts_per_action)):
+            var sim = env.copy()
+            var r = sim.step(a)
+            var ret = r.reward
+            var gamma = Float32(0.95)
+            for _ in range(max(0, horizon - 1)):
+                if r.is_done():
+                    break
+                var next_a = sample_masked_action(rng, r.action_mask, n_act)
+                r = sim.step(next_a)
+                ret += gamma * r.reward
+                gamma *= Float32(0.95)
+            sum_ret += ret
+        var mean_ret = sum_ret / Float32(max(1, rollouts_per_action))
+        if mean_ret > best_val:
+            best_val = mean_ret
+            best_act = a
+    return best_act
+
+
+# ---------------------------------------------------------------------------
+# 3. Head-to-Head Multi-Policy Arena Benchmark
+# ---------------------------------------------------------------------------
+
+def run_arena_benchmark[E: AgentEnv](
+    mut env: E,
+    eval_episodes: Int = 20,
+    q_train_episodes: Int = 200,
+) -> ArenaReport:
+    """Trains Tabular Q-learning and benchmarks `random`, `q_learning`, `mc_lookahead`, and `heuristic`."""
+    var m = env.meta()
+    var rep = ArenaReport(m.id)
+    var n_ep = max(4, eval_episodes)
+
+    # Train Tabular Q policy on disjoint training seeds
+    var q_pol = TabularQPolicy(env.num_state_buckets(), m.action_count)
+    q_pol.train(env, episodes=max(20, q_train_episodes), base_seed=UInt64(50000))
+
+    var names = ["random", "q_learning", "mc_lookahead", "heuristic"]
+    for pi in range(4):
+        var st_out = PolicyStats(names[pi])
+        st_out.episodes = n_ep
+        var wins = 0
+        var rew_sum = Float32(0.0)
+        var step_sum = 0
+        var score_sum = Float32(0.0)
+        var rng = UInt64(0xBEEF0001 + pi * 997)
+
+        for ei in range(n_ep):
+            var seed_u = UInt64(9000 + ei * 41)
+            var res = env.replay(seed_u)
+            var ep_rew = Float32(0.0)
+            var steps = 0
+            for _ in range(120):
+                if res.is_done():
+                    break
+                var act: Int
+                if pi == 0:
+                    act = sample_masked_action(rng, res.action_mask, m.action_count)
+                elif pi == 1:
+                    act = q_pol.best_action(env.state_bucket(), res.action_mask)
+                elif pi == 2:
+                    act = select_rollout_action(
+                        env,
+                        horizon=3,
+                        rollouts_per_action=3,
+                        seed=seed_u + UInt64(steps),
+                        action_mask=res.action_mask,
+                    )
+                else:
+                    act = env.heuristic_action()
+                    if not _action_is_allowed(act, res.action_mask):
+                        act = _first_valid_action(res.action_mask, m.action_count)
+                res = env.step(act)
+                ep_rew += res.reward
+                steps += 1
+            if res.won:
+                wins += 1
+            rew_sum += ep_rew
+            step_sum += steps
+            score_sum += res.score
+
+        st_out.win_rate = Float32(wins) / Float32(n_ep)
+        st_out.mean_reward = rew_sum / Float32(n_ep)
+        st_out.mean_steps = Float32(step_sum) / Float32(n_ep)
+        st_out.mean_score = score_sum / Float32(n_ep)
+        rep.policies.append(st_out^)
+
+    return rep^
+
+
+# ---------------------------------------------------------------------------
+# 4. UCT-Guided Masked Rollout Planner
+# ---------------------------------------------------------------------------
+
+def select_uct_rollout_action[E: AgentEnv](
+    env: E,
+    budget_rollouts: Int = 24,
+    horizon: Int = 5,
+    exploration_c: Float32 = 1.414,
+    seed: UInt64 = 1,
+    action_mask: List[Bool] = List[Bool](),
+) -> Int:
+    """Upper-Confidence-Bound (UCT) tree-bandit rollout planner strictly enforcing `action_mask`."""
+    var m = env.meta()
+    var n_act = max(1, m.action_count)
+    var visits = List[Int](length=n_act, fill=0)
+    var val_sum = List[Float32](length=n_act, fill=Float32(0.0))
+    var rng = seed ^ UInt64(0xC0FFEE123456789A)
+    var total_visits = 0
+    var budget = max(n_act, budget_rollouts)
+
+    for _ in range(budget):
+        var chosen = -1
+        var best_ucb = Float32(-1.0e30)
+        for a in range(n_act):
+            if not _action_is_allowed(a, action_mask):
+                continue
+            if visits[a] == 0:
+                chosen = a
+                break
+            var mean_v = val_sum[a] / Float32(visits[a])
+            var bonus = exploration_c * sqrt(log(Float32(max(1, total_visits))) / Float32(visits[a]))
+            var ucb = mean_v + bonus
+            if ucb > best_ucb:
+                best_ucb = ucb
+                chosen = a
+        if chosen < 0:
+            break
+        var sim = env.copy()
+        var r = sim.step(chosen)
+        var ret = r.reward
+        var gamma = Float32(0.95)
+        for _ in range(max(0, horizon - 1)):
+            if r.is_done():
+                break
+            var na = sample_masked_action(rng, r.action_mask, n_act)
+            r = sim.step(na)
+            ret += gamma * r.reward
+            gamma *= Float32(0.95)
+        visits[chosen] += 1
+        val_sum[chosen] += ret
+        total_visits += 1
+
+    var best_a = _first_valid_action(action_mask, n_act)
+    var best_mean = Float32(-1.0e30)
+    for a in range(n_act):
+        if visits[a] > 0:
+            var mean_v = val_sum[a] / Float32(visits[a])
+            if mean_v > best_mean:
+                best_mean = mean_v
+                best_a = a
+    return best_a
+
+
+# ---------------------------------------------------------------------------
+# 5. JobPool-Vectorized Parallel Rollout Runner (`VecAgentEnv`)
+# ---------------------------------------------------------------------------
+
+struct VecRolloutBatch(Copyable, Movable):
+    """Flat batched rollout output from `VecAgentEnv.step_batch`."""
+    var num_envs: Int
+    var obs_dim: Int
+    var obs: List[Float32]      # [num_envs * obs_dim]
+    var rewards: List[Float32]  # [num_envs]
+    var dones: List[Bool]       # [num_envs]
+    var wins: List[Bool]        # [num_envs]
+    var masks: List[List[Bool]] # per-env legal action mask
+
+    def __init__(out self, num_envs: Int = 0, obs_dim: Int = 0):
+        self.num_envs = max(0, num_envs)
+        self.obs_dim = max(0, obs_dim)
+        self.obs = List[Float32](length=self.num_envs * self.obs_dim, fill=Float32(0.0))
+        self.rewards = List[Float32](length=self.num_envs, fill=Float32(0.0))
+        self.dones = List[Bool](length=self.num_envs, fill=False)
+        self.wins = List[Bool](length=self.num_envs, fill=False)
+        self.masks = List[List[Bool]](capacity=self.num_envs)
+        for _ in range(self.num_envs):
+            self.masks.append(List[Bool]())
+
+
+@fieldwise_init
+struct _VecStepCtx[E: AgentEnv](Movable):
+    var envs_ptr: Int
+    var actions_ptr: Int
+    var results_ptr: Int
+    var seeds_ptr: Int
+    var auto_reset: Bool
+
+
+def _vec_step_worker[E: AgentEnv](ctx_addr: Int, env_idx: Int):
+    ref ctx = Pointer[_VecStepCtx[E], origin=MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref envs = Pointer[List[E], origin=MutAnyOrigin](unsafe_from_address=ctx.envs_ptr)[unsafe_offset=0]
+    ref actions = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.actions_ptr)[unsafe_offset=0]
+    ref results = Pointer[List[EnvStepResult], origin=MutAnyOrigin](unsafe_from_address=ctx.results_ptr)[unsafe_offset=0]
+    ref seeds = Pointer[List[UInt64], origin=MutAnyOrigin](unsafe_from_address=ctx.seeds_ptr)[unsafe_offset=0]
+    var act = actions[env_idx]
+    var res = envs[env_idx].step(act)
+    if ctx.auto_reset and res.is_done():
+        seeds[env_idx] += UInt64(1315423911)
+        var reset_r = envs[env_idx].replay(seeds[env_idx])
+        # Keep terminal reward/done/win while exposing fresh reset observation & mask
+        res.observation = reset_r.observation.copy()
+        res.action_mask = reset_r.action_mask.copy()
+    results[env_idx] = res^
+
+
+struct VecAgentEnv[E: AgentEnv](Copyable, Movable):
+    """`JobPool`-vectorized parallel rollout runner stepping `N` independent `AgentEnv`
+    instances concurrently across CPU worker threads."""
+    var envs: List[Self.E]
+    var seeds: List[UInt64]
+    var obs_dim: Int
+    var action_count: Int
+    var total_steps: Int
+
+    def __init__(out self, template_env: Self.E, num_envs: Int = 8, base_seed: UInt64 = 1000):
+        var n = max(1, num_envs)
+        var m = template_env.meta()
+        self.obs_dim = max(1, m.obs_dim)
+        self.action_count = max(1, m.action_count)
+        self.envs = List[Self.E](capacity=n)
+        self.seeds = List[UInt64](capacity=n)
+        for i in range(n):
+            var e = template_env.copy()
+            var s = base_seed + UInt64(i * 97 + 13)
+            _ = e.replay(s)
+            self.envs.append(e^)
+            self.seeds.append(s)
+        self.total_steps = 0
+
+    def num_envs(self) -> Int:
+        return len(self.envs)
+
+    def reset_all(mut self, base_seed: UInt64) -> VecRolloutBatch:
+        var n = len(self.envs)
+        var batch = VecRolloutBatch(n, self.obs_dim)
+        for i in range(n):
+            self.seeds[i] = base_seed + UInt64(i * 97 + 13)
+            var r = self.envs[i].replay(self.seeds[i])
+            for d in range(min(self.obs_dim, len(r.observation))):
+                batch.obs[i * self.obs_dim + d] = r.observation[d]
+            batch.masks[i] = r.action_mask.copy()
+        return batch^
+
+    def step_batch(
+        mut self,
+        actions: List[Int],
+        pool_address: Int = 0,
+        auto_reset: Bool = True,
+    ) -> VecRolloutBatch:
+        """Steps all `N` environments (in parallel via `JobPool` when `pool_address != 0`)
+        and packs observations, rewards, dones, wins, and legal masks into `VecRolloutBatch`."""
+        var n = len(self.envs)
+        var safe_acts = List[Int](capacity=n)
+        for i in range(n):
+            safe_acts.append(actions[i] if i < len(actions) else 0)
+        var step_res = List[EnvStepResult](capacity=n)
+        for _ in range(n):
+            step_res.append(EnvStepResult())
+
+        var ctx = _VecStepCtx[Self.E](
+            Int(Pointer(to=self.envs)),
+            Int(Pointer(to=safe_acts)),
+            Int(Pointer(to=step_res)),
+            Int(Pointer(to=self.seeds)),
+            auto_reset,
+        )
+        if pool_address != 0 and n >= 2:
+            ref pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+            run_parallel_ctx(pool, n, ctx, _vec_step_worker[Self.E])
+        else:
+            for i in range(n):
+                _vec_step_worker[Self.E](Int(Pointer(to=ctx)), i)
+        _ = len(safe_acts)
+
+        var batch = VecRolloutBatch(n, self.obs_dim)
+        for i in range(n):
+            ref r = step_res[i]
+            for d in range(min(self.obs_dim, len(r.observation))):
+                batch.obs[i * self.obs_dim + d] = r.observation[d]
+            batch.rewards[i] = r.reward
+            batch.dones[i] = r.is_done()
+            batch.wins[i] = r.won
+            batch.masks[i] = r.action_mask.copy()
+        self.total_steps += n
+        return batch^
+
+
+# ---------------------------------------------------------------------------
+# 6. Elo / Glicko Self-Play League & Matchmaking
+# ---------------------------------------------------------------------------
+
+@fieldwise_init
+struct LeaguePlayer(Copyable, Movable):
+    var name: String
+    var strategy_id: Int
+    var elo: Float64
+    var glicko_rating: Float64
+    var glicko_rd: Float64
+    var wins: Int
+    var losses: Int
+    var draws: Int
+
+    def __init__(out self, name: String = "agent", strategy_id: Int = 0, elo: Float64 = 1200.0):
+        self.name = name
+        self.strategy_id = strategy_id
+        self.elo = elo
+        self.glicko_rating = elo
+        self.glicko_rd = 350.0
+        self.wins = 0
+        self.losses = 0
+        self.draws = 0
+
+
+def elo_expected_score(rating_a: Float64, rating_b: Float64) -> Float64:
+    var diff = (rating_b - rating_a) / 400.0
+    # 10^diff = exp(diff * ln(10))
+    return 1.0 / (1.0 + exp(diff * 2.302585092994046))
+
+
+def update_elo_glicko(
+    mut a: LeaguePlayer,
+    mut b: LeaguePlayer,
+    score_a: Float64,
+    k_factor: Float64 = 32.0,
+):
+    """Updates both Elo and Glicko-1 (rating + RD uncertainty reduction) for a match outcome
+    `score_a in {1.0 (A wins), 0.5 (draw), 0.0 (B wins)}`."""
+    var ea = elo_expected_score(a.elo, b.elo)
+    var eb = 1.0 - ea
+    var score_b = 1.0 - score_a
+    a.elo += k_factor * (score_a - ea)
+    b.elo += k_factor * (score_b - eb)
+
+    # Glicko-1 update: q = ln(10) / 400
+    comptime _GLICKO_Q: Float64 = 0.005756462732485114
+    comptime _PI2: Float64 = 9.869604401089358
+    var g_b = 1.0 / sqrt(1.0 + 3.0 * _GLICKO_Q * _GLICKO_Q * b.glicko_rd * b.glicko_rd / _PI2)
+    var g_a = 1.0 / sqrt(1.0 + 3.0 * _GLICKO_Q * _GLICKO_Q * a.glicko_rd * a.glicko_rd / _PI2)
+    var e_ga = 1.0 / (1.0 + exp(-g_b * (a.glicko_rating - b.glicko_rating) * _GLICKO_Q))
+    var e_gb = 1.0 / (1.0 + exp(-g_a * (b.glicko_rating - a.glicko_rating) * _GLICKO_Q))
+    var d2_a_inv = _GLICKO_Q * _GLICKO_Q * g_b * g_b * e_ga * (1.0 - e_ga)
+    var d2_b_inv = _GLICKO_Q * _GLICKO_Q * g_a * g_a * e_gb * (1.0 - e_gb)
+    var inv_rd2_a = (1.0 / max(100.0, a.glicko_rd * a.glicko_rd)) + d2_a_inv
+    var inv_rd2_b = (1.0 / max(100.0, b.glicko_rd * b.glicko_rd)) + d2_b_inv
+    a.glicko_rating += (_GLICKO_Q / inv_rd2_a) * g_b * (score_a - e_ga)
+    b.glicko_rating += (_GLICKO_Q / inv_rd2_b) * g_a * (score_b - e_gb)
+    a.glicko_rd = max(30.0, sqrt(1.0 / inv_rd2_a))
+    b.glicko_rd = max(30.0, sqrt(1.0 / inv_rd2_b))
+
+    if score_a > 0.75:
+        a.wins += 1
+        b.losses += 1
+    elif score_a < 0.25:
+        b.wins += 1
+        a.losses += 1
+    else:
+        a.draws += 1
+        b.draws += 1
+
+
+struct SelfPlayLeague(Copyable, Movable):
+    """Self-play matchmaking & Elo/Glicko league manager for multi-agent opponent pools."""
+    var players: List[LeaguePlayer]
+    var matches_played: Int
+    var rng: UInt64
+
+    def __init__(out self, seed: UInt64 = 2026):
+        self.players = List[LeaguePlayer]()
+        self.matches_played = 0
+        self.rng = seed ^ UInt64(0x1EA60E2026)
+
+    def register_player(mut self, name: String, strategy_id: Int, initial_elo: Float64 = 1200.0) -> Int:
+        var idx = len(self.players)
+        self.players.append(LeaguePlayer(name, strategy_id, initial_elo))
+        return idx
+
+    def select_matchmaking_pair(mut self, focal_idx: Int) -> Tuple[Int, Int]:
+        """Prioritized fictitious self-play (PFSP) matchmaking selecting the closest-rated
+        opponent to `focal_idx` with light exploration jitter."""
+        var n = len(self.players)
+        if n < 2:
+            return (0, 0)
+        var a = max(0, min(n - 1, focal_idx))
+        var best_b = (a + 1) % n
+        var best_score = Float64(1.0e30)
+        for b in range(n):
+            if b == a:
+                continue
+            var gap = abs(self.players[a].elo - self.players[b].elo)
+            var jitter = Float64(env_rand_f32(self.rng)) * 40.0
+            var sc = gap + jitter
+            if sc < best_score:
+                best_score = sc
+                best_b = b
+        return (a, best_b)
+
+    def record_match(mut self, idx_a: Int, idx_b: Int, score_a: Float64, k_factor: Float64 = 32.0):
+        var n = len(self.players)
+        if idx_a < 0 or idx_a >= n or idx_b < 0 or idx_b >= n or idx_a == idx_b:
+            return
+        var pa = self.players[idx_a].copy()
+        var pb = self.players[idx_b].copy()
+        update_elo_glicko(pa, pb, score_a, k_factor)
+        self.players[idx_a] = pa^
+        self.players[idx_b] = pb^
+        self.matches_played += 1
+
+    def leader_index(self) -> Int:
+        var best = 0
+        for i in range(1, len(self.players)):
+            if self.players[i].elo > self.players[best].elo:
+                best = i
+        return best
+
+    def run_duel_tournament[M: MultiAgentEnv](
+        mut self,
+        mut env: M,
+        rounds: Int = 12,
+        base_seed: UInt64 = 7000,
+    ):
+        """Runs a self-play league tournament over `MultiAgentEnv` using built-in strategy IDs:
+        0=random_masked, 1=aggressive_striker (advance + heavy/light), 2=passive_retreat."""
+        var n = len(self.players)
+        if n < 2:
+            return
+        for r_i in range(max(1, rounds)):
+            var pair = self.select_matchmaking_pair(r_i % n)
+            var ia = pair[0]
+            var ib = pair[1]
+            var st = env.reset_multi(base_seed + UInt64(r_i * 53 + 7))
+            var strat_a = self.players[ia].strategy_id
+            var strat_b = self.players[ib].strategy_id
+            for _ in range(60):
+                if st.all_done():
+                    break
+                var acts = List[Int](capacity=2)
+                for p in range(2):
+                    var sid = strat_a if p == 0 else strat_b
+                    ref mask = st.action_masks[p]
+                    var act: Int
+                    if sid == 1:
+                        # Aggressive striker: close distance, prefer heavy strike when unmasked, else light
+                        var rel_d = abs(st.observations[p][3]) if len(st.observations[p]) >= 4 else Float32(1.0)
+                        if rel_d > Float32(0.45):
+                            act = 0
+                        elif len(mask) > 3 and mask[3]:
+                            act = 3
+                        else:
+                            act = 2
+                    elif sid == 2:
+                        act = 1
+                    else:
+                        act = sample_masked_action(self.rng, mask, max(1, len(mask)))
+                    acts.append(act)
+                st = env.step_joint(acts)
+            var sc_a = 0.5
+            if st.winner == 0:
+                sc_a = 1.0
+            elif st.winner == 1:
+                sc_a = 0.0
+            self.record_match(ia, ib, sc_a)

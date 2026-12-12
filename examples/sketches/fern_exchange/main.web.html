@@ -1,0 +1,260 @@
+<!-- Surveyor portrait, derived from Microsoft Rocketbox Wood_Male_01.
+MIT License
+
+Copyright (c) 2020 Microsoft
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<style>
+body{margin:0;background:#233230;color:#f7ecd2;font-family:"Instrument Sans",system-ui,sans-serif}body>h1,body>footer{display:none}body>canvas{position:fixed;inset:0;width:100%;height:100dvh;max-width:none;max-height:none;touch-action:none}
+#exchange{position:fixed;inset:0;pointer-events:none;background:linear-gradient(180deg,#0b171a78,transparent 23%,transparent 76%,#08171894);color:#f5ead1}
+#exchange *{box-sizing:border-box}#exchange a,#exchange button{pointer-events:auto}#exchange header{position:absolute;left:max(24px,env(safe-area-inset-left));top:max(19px,env(safe-area-inset-top));text-shadow:0 2px 8px #132121}
+#exchange a{color:inherit;font-size:.87rem;text-underline-offset:4px}#exchange h2,#exchange h3{font:400 clamp(1.55rem,2.8vw,2.75rem)/1 'Baskervville',Georgia,serif;letter-spacing:-.04em;margin:.18em 0}
+#exchange .commands{position:absolute;bottom:max(17px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);text-align:center;width:min(94%,34rem)}
+#exchange button{font-weight:500;line-height:1.25;font-family:inherit;font-size:1rem;min-height:44px;padding:.67rem 1.2rem;color:#f9ecd0;background:#193530f5;border:1px solid #bda57c;border-radius:4px;cursor:pointer;box-shadow:0 2px 15px #08171355}
+#exchange button:focus-visible,#exchange a:focus-visible{outline:3px solid #f6c976;outline-offset:2px}
+#exchange .hint{margin:.45rem auto 0;text-shadow:0 1px 5px #041312,0 0 4px #041312;font-size:.9rem}#exchange .touch{display:none}
+#exchange #inspection{position:absolute;bottom:max(24px,env(safe-area-inset-bottom));right:max(24px,env(safe-area-inset-right));width:min(22rem,calc(100% - 32px));padding:1.1rem 1.3rem;background:#18302bf5;border:1px solid #aa946b;border-radius:4px;pointer-events:auto}
+#exchange h3{font-size:2.15rem;margin:.1rem 0 .45rem}#inspection p{font-size:1rem;line-height:1.48;margin:.35rem 0 1rem}#exchange [hidden]{display:none}
+@media(pointer:coarse){#exchange .keyboard{display:none}#exchange .touch{display:inline}}
+@media(max-width:600px){#exchange header{left:16px;top:max(14px,env(safe-area-inset-top))}#exchange #inspection{bottom:max(14px,env(safe-area-inset-bottom));right:16px}}
+@media(max-height:480px){#exchange h2{font-size:1.7rem}#exchange header{top:8px}#exchange #inspection{bottom:8px;right:8px;width:17rem}}
+#exchange nav{display:flex;flex-wrap:wrap;justify-content:center;gap:.4rem}#exchange nav button{font-size:.92rem;padding:.55rem .85rem}#exchange .commands{width:min(96%,44rem)}
+#exchange #watch-job{display:block;margin-top:.5rem;padding:.42rem .85rem;font-size:.9rem}
+#exchange #job-panel{position:absolute;bottom:max(14px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:max-content;max-width:calc(100% - 26px);display:flex;align-items:center;gap:1rem;padding:.72rem .85rem;background:#132722f2;border:1px solid #8c8068;border-radius:4px;pointer-events:auto}
+#exchange #job-panel p{margin:0;max-width:26rem;font-size:.89rem;line-height:1.3}#job-panel strong{display:block;font:normal 1.25rem Georgia,serif;margin-bottom:.2rem}#exchange #job-panel button{font-size:.88rem;padding:.5rem .8rem;flex:none}
+#exchange #watch-job[hidden],#exchange #job-panel[hidden]{display:none}
+@media(max-width:520px){#exchange #job-panel{width:calc(100% - 26px);gap:.6rem}#exchange #job-panel p{font-size:.82rem}#job-panel strong{font-size:1.1rem}}
+</style>
+<section id="exchange" aria-label="Robot city walk">
+<header><a href="./">Flint Art Gallery</a><h2 id="room-title" aria-live="polite">The Fern Exchange</h2><button id="watch-job" type="button" hidden>Watch robot</button></header>
+<div class="commands"><nav aria-label="Walking destinations"><button id="prev-room" type="button" hidden></button><button type="button" id="keeper" disabled>Opening the glasshouse…</button><button id="next-room" type="button" hidden></button><button id="stop-walk" type="button" hidden>Stop walking</button></nav><p class="hint"><span class="keyboard">WASD or arrow keys to walk</span><span class="touch">Tap the path to walk</span></p></div>
+<div id="job-panel" role="region" aria-labelledby="job-title" hidden><p><strong id="job-title"></strong><span id="job-action"></span></p><button id="end-job" type="button">Back to walk</button></div>
+<div id="inspection" role="dialog" aria-labelledby="keeper-name" hidden><h3 id="keeper-name">Nursery Keeper</h3><p>Four caster feet carry a cutting tray and a copper pump. The pressure dial on the flank tells the nursery crew when the roots need water.</p><button id="leave" type="button">Back to the aisle</button></div>
+</section>
+<script>
+const icon=document.createElement('link');icon.rel='icon';icon.href='data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"%3E%3Crect width="32" height="32" rx="7" fill="%232d5148"/%3E%3Ccircle cx="10" cy="16" r="5" fill="%23d9c99c"/%3E%3Ccircle cx="22" cy="16" r="5" fill="%23d9c99c"/%3E%3C/svg%3E';document.head.append(icon);
+document.title='The Fern Exchange · Flint Art Gallery';
+window.flintPresentation={
+  preferredBackend:'webgl2',disableAutoTweaks:true,maxPixelRatio:1.45,retainFrame:true,atmosphere:{color:[.71,.70,.60],density:.002},
+  mount({scene,canvas,control,read,rayAt,project,setView,resume}){
+    if(new URLSearchParams(location.search).get('flint-contact')==='1'){
+      document.querySelector('#exchange').hidden=true;
+      for(const name of ['Fern Exchange','Copper Bazaar','Condensate Works','Spillway','Wheel Garden','Lantern Arcade'])scene.group(name).visible=false;
+      setView([2.44,2.96,-145.86],[4.94,1.62,-149.12],{minDistance:.3,maxDistance:14});
+      const levels=[['junction-probe','Lower socket','16-32'],['junction-middle','Middle socket','76-92, 196-212'],['junction-high','Upper socket','136-152']];
+      return {orbitPrimary:true,needsRender:()=>false,contactReview:{
+        fps:24,frames:240,pose:seconds=>control(14,seconds),
+        offset:{label:'Move test bus along Z (mm)',apply:mm=>control(15,mm/1000)},
+        presets:levels.map(([id,label,intervals],i)=>({id,label,intervals,
+          a:{name:'Tester contact probe',point:[0,0,-.225]},
+          b:{name:'Induction test bus',point:[0,1.03+.36*i,-1.223]}}))
+      }};
+    }
+    const keeper=document.querySelector('#keeper'),panel=document.querySelector('#inspection');
+    const commands=document.querySelector('#exchange .commands'),leave=document.querySelector('#leave');
+    const keys=new Set(),walkKeys=['w','a','s','d','arrowup','arrowleft','arrowdown','arrowright'];
+    const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+    const names=['Fern Exchange','Copper Bazaar','Condensate Works','Spillway','Wheel Garden','Lantern Arcade','Violet Junction'];
+    // A workbench camera frames the machine and its workpiece from the aisle.
+    const workstations=[null,
+      {name:'Winding porter',task:'Watch the pulley pay out cable and the scale settle under the copper spool.',at:[4.12,1.05,-.35],eye:[-2.364,1.374,3.084],lookY:1.330,exposure:0.951},
+      {name:'Water sampler',task:'The vial fills in the clarifier. The sampler lifts it into the assay jaws.',at:[4.56,1.55,1.30],eye:[-4.774,2.766,2.176],lookY:1.575,exposure:1.302},
+      {name:'Valve tender',portraitEye:[-3.04,1.45,2.93],task:'The tender braces the drive, turns the handwheel and watches the pressure gauge.',at:[3.77,1.29,-.47],eye:[-3.213,1.333,-2.724],lookY:1.320,exposure:1.177},
+      {name:'Millrace irrigator',task:'Follow the piston stroke and the beads of water landing in the planting bed.',at:[-4.91,1.18,-3.42],eye:[1.199,2.070,3.039],lookY:1.047,exposure:1.173},
+      {name:'Projectionist',portraitEye:[-2.68,1.82,4.10],task:'The film advances as the projectionist checks the swan and adjusts focus.',at:[4.43,1.15,-1.55],eye:[-4.792,1.935,1.054],lookY:1.091,exposure:1.247},
+      {name:'Contact tester',task:'The lift stops at each terminal. The guard seats, the spring compresses and the meter settles.',at:[4.94,1.63,1.77],eye:[-3.186,1.379,2.054],lookY:1.451,exposure:1.524}
+    ];
+    const watchButton=document.querySelector('#watch-job'),jobPanel=document.querySelector('#job-panel'),endJob=document.querySelector('#end-job');
+    let watching=false,lastShadow=0;
+    const title=document.querySelector('#room-title'),prev=document.querySelector('#prev-room'),next=document.querySelector('#next-room'),stop=document.querySelector('#stop-walk');
+    let room=-1,destination=-2,lastDraw=0;
+    function updateRoute(){
+      const where=read(10),guide=read(12);
+      if(where===room&&destination===guide)return;
+      room=where;destination=guide;
+      names.forEach((name,i)=>scene.group(name).visible=Math.abs(i-room)<=1);
+      title.textContent=(room===0?'The ':'')+names[room];
+      document.title=title.textContent+' · Flint Art Gallery';
+      canvas.setAttribute('aria-label',names[room]+'. Tap the path to walk.');
+      watchButton.hidden=where===0||guide>=0||watching;
+      prev.hidden=room===0||guide>=0;next.hidden=room===names.length-1||guide>=0;
+      keeper.hidden=room!==0||guide>=0;stop.hidden=guide<0;
+      if(room>0)prev.textContent='Back to '+names[room-1];
+      if(room<names.length-1)next.textContent='Walk to '+names[room+1];
+      if(guide>=0)stop.setAttribute('aria-label','Stop walking to '+names[guide]);
+    }
+    function travel(to){keys.clear();axes();approaching=false;control(10,to);updateRoute();resume()}
+    function halt(){keys.clear();axes();approaching=false;control(11,0);updateRoute();resume()}
+    prev.onclick=()=>travel(room-1);next.onclick=()=>travel(room+1);stop.onclick=halt;
+    function motion(){control(12,reduced.matches?0:1);resume()}
+    reduced.addEventListener('change',motion);
+    const KX=.25,KZ=-1.85;
+    const walkEye=[-5.773,7.955,12.472];
+    // Eye offset, horizontal framing, look-ahead, exposure, sun and aerial haze.
+    const shots=[
+      [-5.773,7.955,12.472,-0.303,-1.45,1.0,1.0,0.002],
+      [-8,8.2,9.3,0.8,-0.4,0.68,0.344,0.0061],
+      [-7.5,8.3,8.8,0.8,-1.9,0.68,1.159,0.0108],
+      [-8.017,5.6,13.95,-1.7,-2.4,1.165,1.104,0.0032],
+      [-5.8,9,12.6,-1.1,-0.6,0.68,1.276,0.0056],
+      [-8.8,6.8,5.2,1.7,-2,1.25,0.13,0.0053],
+      [-4.719,6.949,12.432,-1.373,-0.277,0.68,0.296,0.0128]
+    ];
+    // World-space landmarks relative to each district's centre. A tall screen
+    // needs the subject and the surveyor framed together as they draw level.
+    const landmarks=[null,[5.39,1.7,.98],[5.07,1.7,0],[6.9,1.5,3.86],
+      [-6.45,1.28,1.45],[6.65,2.4,-5.83],[4.94,1.68,1.77]];
+    const airColors=[[.71,.70,.60],[.31,.23,.19],[.35,.41,.37],[.29,.37,.41],[.45,.40,.32],[.32,.36,.34],[.22,.20,.30]];
+    function framing(z){
+      let section=0,weight=0;
+      for(let i=1;i<shots.length;i++){
+        const seam=i===1?-18.77:-42-24*(i-2);
+        if(z>seam+4)break;
+        section=i;
+        weight=Math.min(1,(seam+4-z)/8);weight=weight*weight*(3-2*weight);
+      }
+      const previous=Math.max(0,section-1);
+      const mix=(a,b)=>a+(b-a)*weight;
+      const air=window.flintPresentation.atmosphere;
+      air.color=airColors[previous].map((value,k)=>mix(value,airColors[section][k]));
+      return shots[previous].map((value,k)=>mix(value,shots[section][k]));
+    }
+    function setLook(name,value){
+      const tweaks=window.flintTweaks,rounded=Math.round(value*1000)/1000;
+      if(tweaks.get(name)!==rounded)tweaks.set(name,rounded);
+    }
+    let shadowX=NaN,shadowZ=NaN,settleUntil=performance.now()+1200;
+    let inspected=false,approaching=false,near=false,lastTime=0,camera=null;
+    canvas.setAttribute('aria-label','Conservatory with a brass nursery robot. Tap the aisle to walk.');
+    function axes(){
+      const left=keys.has('a')||keys.has('arrowleft'),right=keys.has('d')||keys.has('arrowright');
+      const up=keys.has('w')||keys.has('arrowup'),down=keys.has('s')||keys.has('arrowdown');
+      const h=Number(right)-Number(left),v=Number(down)-Number(up);
+      const yaw=camera?Math.atan2(camera[0]-camera[3],camera[2]-camera[5]):Math.atan2(walkEye[0],walkEye[2]),sn=Math.sin(yaw),cs=Math.cos(yaw);
+      control(4,-cs*h+sn*v);control(5,sn*h+cs*v);
+    }
+    function action(){if(inspected||room!==0)return;keys.clear();axes();control(9,1);approaching=true;resume()}
+    function back(){control(8,0);approaching=false;keeper.focus({preventScroll:true});resume()}
+    function watchJob(){
+      if(watching||room===0||destination>=0||inspected)return;
+      halt();watching=true;control(13,1);
+      document.querySelector('#job-title').textContent=workstations[room].name;
+      document.querySelector('#job-action').textContent=workstations[room].task;
+      watchButton.hidden=true;commands.hidden=true;jobPanel.hidden=false;
+      endJob.focus({preventScroll:true});settleUntil=performance.now()+1400;resume();
+    }
+    function leaveJob(){
+      watching=false;control(13,0);jobPanel.hidden=true;commands.hidden=false;watchButton.hidden=false;
+      watchButton.focus({preventScroll:true});settleUntil=performance.now()+1400;resume();
+    }
+    watchButton.addEventListener('click',watchJob);endJob.addEventListener('click',leaveJob);
+    keeper.addEventListener('click',action);leave.addEventListener('click',back);
+    window.addEventListener('keydown',e=>{
+      if(e.altKey||e.ctrlKey||e.metaKey)return;
+      const key=e.key.toLowerCase();
+      if(watching){if(key==='escape')leaveJob();return}
+      if(key==='escape'&&inspected){back();return}
+      if(inspected)return;
+      if(key==='escape'){halt();return}
+      if(key==='e'){if(!e.repeat){if(room===0)action();else watchJob()}return}
+      if(walkKeys.includes(key)){e.preventDefault();keys.add(key);approaching=false;axes();resume()}
+    });
+    window.addEventListener('keyup',e=>{if(keys.delete(e.key.toLowerCase()))axes()});
+    window.addEventListener('blur',()=>{keys.clear();axes()});
+    canvas.addEventListener('pointerup',e=>{
+      if(inspected||watching||e.button!==0)return;
+      const rect=canvas.getBoundingClientRect(),u=(e.clientX-rect.left)/rect.width,v=(e.clientY-rect.top)/rect.height;
+      const at=project(KX,.77,KZ),head=project(KX,1.60,KZ);
+      if(room===0&&at&&head&&Math.hypot((u-at[0])*rect.width,(v-at[1])*rect.height)<Math.max(24,Math.abs(at[1]-head[1])*rect.height*1.22)){action();return}
+      if(room>0&&destination<0){
+        const [x,y,z]=workstations[room].at,worldZ=-30-24*(room-1)+z;
+        const point=project(x,y,worldZ),top=project(x,y+.75,worldZ);
+        if(point&&top&&Math.hypot((point[0]-u)*rect.width,(point[1]-v)*rect.height)<Math.max(20,Math.abs(point[1]-top[1])*rect.height)){watchJob();return}
+      }
+      const ray=rayAt(u,v);
+      if(!ray||ray[4]>=-.001)return;
+      const t=(read(11)-ray[1])/ray[4],x=ray[0]+t*ray[3],z=ray[2]+t*ray[5];
+      if(t<0)return;
+      if(room===0&&Math.hypot(x-KX,z-KZ)<1.2){action();return}
+      keys.clear();axes();control(2,x);control(3,z);approaching=false;resume();
+    });
+    function updateCamera(now){
+      const ratio=canvas.clientWidth/Math.max(1,canvas.clientHeight);
+      const narrow=ratio<.87;
+      const x=read(0),z=read(1);
+      const shot=framing(z);
+      const exposure=watching?workstations[room].exposure:shot[5];
+      setLook('lighting.exposure',exposure);setLook('lighting.sun_strength',shot[6]);
+      window.flintPresentation.atmosphere.density=shot[7];
+      const follow=Math.min(1,Math.max(0,(-z-1)/7));
+      const aim=inspected?[KX,.84,KZ]:[x*(.27+(narrow ? .52 : .40)*follow)+shot[3]*(narrow?1-.55*follow:1),.35+read(11)+.55*follow,(1-follow)*(z*.38-2.723)+follow*(z+shot[4])];
+      const offset=inspected?(narrow?[3.43,2.05,2.49]:[2.83,1.53,2.24]):shot.slice(0,3).map((n,i)=>n*(narrow?(i===1?1.19:1.10):1));
+      if(narrow&&!inspected&&room>0){
+        const center=-30-24*(room-1),landmark=landmarks[room];
+        const proximity=Math.max(0,1-((z-center)/10.5)**2);
+        const weight=proximity*proximity*Math.max(0,Math.min(1,(.87-ratio)/.30));
+        const middle=[(x+landmark[0])*.5,(.9+landmark[1])*.5,(z+center+landmark[2])*.5];
+        for(let i=0;i<3;i++){
+          aim[i]+=(middle[i]-aim[i])*weight;
+          offset[i]*=1+.29*weight;
+        }
+      }
+      if(inspected&&narrow)aim[1]=.65;
+      if(watching){
+        const rig=workstations[room],center=-30-24*(room-1);
+        aim[0]=rig.at[0];aim[1]=rig.lookY-(narrow?.03:.14);aim[2]=center+rig.at[2];
+        const eye=narrow&&rig.portraitEye?rig.portraitEye:rig.eye;
+        const distance=narrow?Math.min(2.55,.98/ratio):1.15;
+        for(let i=0;i<3;i++)offset[i]=eye[i]*distance;
+      }
+      const next=[...aim.map((n,i)=>n+offset[i]),...aim];
+      const blend=!camera||reduced.matches?1:1-Math.exp(-Math.min(140,now-lastTime)*.008);
+      camera=next.map((value,i)=>{
+        if(!camera||Math.abs(value-camera[i])<.0005)return value;
+        return camera[i]+(value-camera[i])*blend;
+      });
+      lastTime=now;setView(camera.slice(0,3),camera.slice(3),{minDistance:1,maxDistance:70});
+    }
+    keeper.disabled=false;keeper.textContent='Approach keeper';updateRoute();motion();resume();updateCamera(performance.now());
+    return {needsRender(){
+      return performance.now()<settleUntil||keys.size>0||read(7)>0||destination>=0||(room>0&&(watching||!reduced.matches)&&performance.now()-lastDraw>(watching?30:43))||inspected!==(read(6)>.5)||
+        Math.abs(read(0)-read(2))>.025||Math.abs(read(1)-read(3))>.025;
+    },update(now){
+      lastDraw=now;updateRoute();approaching=read(7)>.5;
+      const was=inspected;inspected=read(6)>.5;near=read(9)>.5;
+      if(inspected!==was){
+        settleUntil=now+1400;
+        panel.hidden=!inspected;commands.hidden=inspected;
+        if(inspected){keys.clear();approaching=false;leave.focus({preventScroll:true})}
+        else keeper.focus({preventScroll:true});
+      }
+      const label=approaching?'Walking to keeper…':near?'Inspect keeper':'Approach keeper';
+      if(keeper.textContent!==label)keeper.textContent=label;
+      updateCamera(now);
+      const x=read(0),z=read(1),moved=x!==shadowX||z!==shadowZ;
+      if(moved)settleUntil=now+1000;
+      shadowX=x;shadowZ=z;
+      const workShadow=room>0&&(watching||!reduced.matches)&&now-lastShadow>(watching?75:125);
+      if(workShadow)lastShadow=now;
+      return {shadowChanged:moved||workShadow};
+    }};
+  }
+};
+</script>

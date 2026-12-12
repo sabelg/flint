@@ -2,7 +2,7 @@
 
 Three methods, one definition, used by the CPU path (the reference, the CPU
 backend, and whatever the GPU pass has not skinned yet) and mirrored step by
-step by the GPU kernel in render/gpu_skinning.mojo:
+step by the GPU compute kernel in render/aaa_skinning_rt.mojo:
 
     SKIN_LBS   linear blend: the weighted sum of the joints' matrices. Cheap,
                and what the engine did before 3.4; a twisted joint collapses
@@ -70,11 +70,11 @@ bought nothing: with weights this smooth almost every term matters.
 
 Presentation only: nothing here is read by the simulation.
 """
-from std.ffi import external_call
 from std.math import sqrt, exp
-from std.sys import size_of
 from flint.core.math import Vec3
 from flint.core.transform import Quat, Mat4
+from flint.core.jobs import JobPool, default_worker_count
+from flint.core.ecs import run_parallel_ctx
 from flint.assets.model import NativeModel, NativeSkin
 
 comptime SKIN_LBS: Int = 0
@@ -93,6 +93,7 @@ comptime SKIN_SIDE_SHARPNESS: Float32 = 4.0  # a quaternion within 1/4 of a righ
 comptime SKIN_AGREE_FULL: Float32 = 0.66     # at least this share of the weight agrees: the blended rotation is used
 comptime SKIN_AGREE_NONE: Float32 = 0.52     # this little: linear blend
 comptime SKIN_MAX_MORPHS: Int = 8   # targets moving one vertex (assets/asset_check.mojo)
+comptime SKIN_MAX_INFLUENCES: Int = 8  # up to 8 bone influences per vertex (CPU + Vulkan compute)
 
 
 def skin_method_name(method: Int) -> String:
@@ -168,10 +169,16 @@ def write_palette_entry(address: Int, joint: Int, m: Mat4) -> Bool:
     return matrix_rigid(m)
 
 
-def fill_palette(address: Int, skin: NativeSkin, transforms: List[Mat4]) -> Bool:
+def fill_palette(
+    address: Int,
+    skin: NativeSkin,
+    transforms: List[Mat4],
+    mesh_inverse: Optional[Mat4] = None,
+) -> Bool:
     """The palette of a skin in the pose of `transforms` (the model's global
-    node transforms), at `address`: PALETTE_FLOATS floats a joint. True if
-    every joint is rigid."""
+    node transforms), at `address`: PALETTE_FLOATS floats a joint. Applies glTF 2.0
+    `inverse(globalTransformOfMeshNode)` when `mesh_inverse` is provided.
+    Returns True if every joint is rigid."""
     var rigid = True
     for joint_index in range(len(skin.joints)):
         var joint = skin.joints[joint_index]
@@ -183,6 +190,8 @@ def fill_palette(address: Int, skin: NativeSkin, transforms: List[Mat4]) -> Bool
                 if offset < len(skin.inverse_bind):
                     inverse.values[component] = skin.inverse_bind[offset]
             matrix = transforms[joint].multiply(inverse)
+            if mesh_inverse:
+                matrix = mesh_inverse.value().multiply(matrix)
         rigid = write_palette_entry(address, joint_index, matrix) and rigid
     return rigid
 
@@ -252,15 +261,36 @@ def _cofactor_transform_normal(palette: Pointer[Float32, origin=MutAnyOrigin], m
 
 
 def skin_vertex(draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, joints_at: Int, weights_at: Int) -> Tuple[Vec3, Vec3]:
-    """A bind-space position and normal in model space, in the draw's pose.
+    """A bind-space position and normal in model space, in the draw's pose (4 influences)."""
+    return skin_vertex_n(draw, position, normal, center, joints_at, weights_at, 4)
+
+
+def skin_vertex_8(
+    draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, joints_at: Int, weights_at: Int
+) -> Tuple[Vec3, Vec3]:
+    """Up to 8-influence skeletal skinning (`SKIN_LBS`, `SKIN_DQS`, `SKIN_COR`) matching Vulkan compute."""
+    return skin_vertex_n(draw, position, normal, center, joints_at, weights_at, SKIN_MAX_INFLUENCES)
+
+
+def skin_vertex_n(
+    draw: SkinDraw,
+    position: Vec3,
+    normal: Vec3,
+    center: Vec3,
+    joints_at: Int,
+    weights_at: Int,
+    influence_count: Int,
+) -> Tuple[Vec3, Vec3]:
+    """A bind-space position and normal in model space for `1..8` bone influences.
     Transforms normals via the 3x3 cofactor matrix `cof(M_j)` and normalizes."""
+    var n_inf = max(1, min(SKIN_MAX_INFLUENCES, influence_count))
     var joints = Pointer[UInt16, origin=MutAnyOrigin](unsafe_from_address=joints_at)
     var weights = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=weights_at)
     var palette = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=draw.palette)
-    var w = Array[Float32, 4](fill=0)
-    var j = Array[Int, 4](fill=0)
+    var w = Array[Float32, SKIN_MAX_INFLUENCES](fill=0)
+    var j = Array[Int, SKIN_MAX_INFLUENCES](fill=0)
     var total = Float32(0)
-    for i in range(4):
+    for i in range(n_inf):
         var weight = weights[unsafe_offset=i]
         var joint = Int(joints[unsafe_offset=i])
         if weight > 0 and joint < draw.joint_count:
@@ -273,7 +303,7 @@ def skin_vertex(draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, join
     if draw.method == SKIN_LBS:
         var sp = Vec3()
         var sn = Vec3()
-        for i in range(4):
+        for i in range(n_inf):
             if w[i] <= 0:
                 continue
             var m = j[i] * PALETTE_FLOATS
@@ -293,7 +323,7 @@ def skin_vertex(draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, join
     var linear = Vec3()
     var linear_normal = Vec3()
     var moved = Vec3()
-    for i in range(4):
+    for i in range(n_inf):
         if w[i] <= 0:
             continue
         var m = j[i] * PALETTE_FLOATS
@@ -319,7 +349,7 @@ def skin_vertex(draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, join
     # sum w (q . b)^2, by power iteration from the heaviest influence's
     # quaternion. It does not depend on any quaternion's sign.
     var pivot = 0
-    for i in range(1, 4):
+    for i in range(1, n_inf):
         if w[i] > w[pivot]:
             pivot = i
     var pq = j[pivot] * PALETTE_FLOATS + PALETTE_QUAT
@@ -333,7 +363,7 @@ def skin_vertex(draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, join
         var ny = Float32(0)
         var nz = Float32(0)
         var nw = Float32(0)
-        for i in range(4):
+        for i in range(n_inf):
             if w[i] <= 0:
                 continue
             var q = j[i] * PALETTE_FLOATS + PALETTE_QUAT
@@ -364,7 +394,7 @@ def skin_vertex(draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, join
     var ry = Float32(0)
     var rz = Float32(0)
     var rw = Float32(0)
-    for i in range(4):
+    for i in range(n_inf):
         if w[i] <= 0:
             continue
         var q = j[i] * PALETTE_FLOATS + PALETTE_QUAT
@@ -444,7 +474,11 @@ def skin_vertex(draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, join
             r10 * position.x + r11 * position.y + r12 * position.z + ty,
             r20 * position.x + r21 * position.y + r22 * position.z + tz,
         )
-    return (out + (linear - out) * fade, turned_normal + (linear_normal - turned_normal) * fade)
+    var blended_normal = turned_normal + (linear_normal - turned_normal) * fade
+    var bn_len = blended_normal.length()
+    if bn_len > Float32(1.0e-6):
+        blended_normal = blended_normal * (Float32(1.0) / bn_len)
+    return (out + (linear - out) * fade, blended_normal)
 
 
 def morphed(position: Vec3, normal: Vec3, vertex: Int, vertex_count: Int, morph_positions: List[Float32], morph_normals: List[Float32], draw: SkinDraw) -> Tuple[Vec3, Vec3]:
@@ -554,14 +588,19 @@ def cor_vertices(work: CorWork, first: Int):
             centers[unsafe_offset=v * 3 + 2] = Float32(sz / sum)
 
 
-def cor_thread(argument: Int) abi("C") -> Int:
-    ref slice = Pointer[CorSlice, origin=MutAnyOrigin](unsafe_from_address=argument)[unsafe_offset=0]
-    cor_vertices(Pointer[CorWork, origin=MutAnyOrigin](unsafe_from_address=slice.work)[unsafe_offset=0], slice.first)
-    return 0
+def _cor_job_entry(context: Int, job_idx: Int):
+    ref work = Pointer[CorWork, origin=MutAnyOrigin](unsafe_from_address=context)[unsafe_offset=0]
+    cor_vertices(work, job_idx)
 
 
 @no_inline
-def compute_cor(positions: List[Float32], indices: List[Int], joints: List[UInt16], weights: List[Float32]) -> List[Float32]:
+def compute_cor(
+    positions: List[Float32],
+    indices: List[Int],
+    joints: List[UInt16],
+    weights: List[Float32],
+    pool_address: Int = 0,
+) -> List[Float32]:
     """Every vertex's center of rotation, three floats each, in bind space."""
     var count = len(positions) // 3
     var centers = positions.copy()
@@ -683,27 +722,31 @@ def compute_cor(positions: List[Float32], indices: List[Int], joints: List[UInt1
     work.centroid = Int(centroid.unsafe_ptr())
     work.centers = Int(centers.unsafe_ptr())
     # A big mesh is millions of (vertex, triangle) terms: spread the vertices
-    # over a few threads. Each writes only its own vertices' centers, so the
-    # result does not depend on how many there are.
+    # over `JobPool` workers. Each writes only its own vertices' centers, so the
+    # result does not depend on how many workers run.
     var threads = 1
     if count * (entries // max(joint_count, 1) + 1) > COR_THREAD_WORK:
-        threads = max(1, min(COR_MAX_THREADS, Int(external_call["sysconf", Int64](Int32(84))) // 2))
-    work.step = threads
-    var slices = List[CorSlice]()
-    for index in range(threads):
-        slices.append(CorSlice(Int(Pointer(to=work)), index))
-    var handles = List[UInt64]()
-    for index in range(1, threads):
-        var handle = UInt64(0)
-        if external_call["pthread_create", Int32](Pointer(to=handle), Int(0), cor_thread, Int(slices.unsafe_ptr()) + index * size_of[CorSlice]()) == 0:
-            handles.append(handle)
+        if pool_address != 0:
+            ref ext_pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+            threads = max(1, min(COR_MAX_THREADS, ext_pool.workers + 1))
         else:
-            cor_vertices(work, index)
-    cor_vertices(work, 0)
-    for handle in handles:
-        _ = external_call["pthread_join", Int32](handle, Int(0))
-    # The lists the threads read stay alive until here.
-    _ = len(vj) + len(vw) + len(vn) + len(pair_start) + len(entry_triangle) + len(entry_low) + len(entry_high) + len(area) + len(centroid) + len(slices)
+            threads = max(1, min(COR_MAX_THREADS, default_worker_count()))
+    work.step = threads
+    if threads <= 1:
+        cor_vertices(work, 0)
+    elif pool_address != 0:
+        ref ext_pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+        run_parallel_ctx(ext_pool, threads, work, _cor_job_entry)
+    else:
+        var pool = JobPool()
+        if pool.allocate() and pool.start(threads - 1):
+            run_parallel_ctx(pool, threads, work, _cor_job_entry)
+            pool.stop()
+        else:
+            for idx in range(threads):
+                cor_vertices(work, idx)
+    # The lists the workers read stay alive until here.
+    _ = len(vj) + len(vw) + len(vn) + len(pair_start) + len(entry_triangle) + len(entry_low) + len(entry_high) + len(area) + len(centroid)
     return centers^
 
 

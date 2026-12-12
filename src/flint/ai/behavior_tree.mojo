@@ -40,6 +40,14 @@ comptime BT_NODE_COOLDOWN: UInt8 = 4
 comptime BT_NODE_BLACKBOARD_CMP: UInt8 = 5
 comptime BT_NODE_UTILITY_SELECT: UInt8 = 6
 comptime BT_NODE_ACTION: UInt8 = 7
+comptime BT_NODE_REPEAT: UInt8 = 8  # decorator: re-runs child `param_f32` times (0 = forever), one iteration per tick
+comptime BT_NODE_TIMEOUT: UInt8 = 9  # decorator: fails a child that stays RUNNING longer than `param_f32` s
+comptime BT_NODE_SUCCEEDER: UInt8 = 10  # decorator: SUCCESS unless child is RUNNING
+comptime BT_NODE_FORCE_FAILURE: UInt8 = 11  # decorator: FAILURE unless child is RUNNING
+comptime BT_NODE_WAIT: UInt8 = 12  # leaf: RUNNING for `param_f32` seconds, then SUCCESS
+comptime BT_NODE_SUBTREE: UInt8 = 13  # pass-through root of an inlined subtree (`action_id` = subtree slot)
+comptime BT_NODE_SERVICE: UInt8 = 14  # decorator: schedules service `action_id` every `param_f32` s while active
+comptime BT_NODE_LAST: UInt8 = 14
 
 comptime BT_ABORT_NONE: UInt8 = 0
 comptime BT_ABORT_SELF: UInt8 = 1
@@ -52,6 +60,11 @@ comptime BT_CMP_GT: UInt8 = 2
 comptime BT_CMP_GE: UInt8 = 3
 comptime BT_CMP_EQ: UInt8 = 4
 comptime BT_CMP_NE: UInt8 = 5
+comptime BT_CMP_IS_TRUE: UInt8 = 6  # Bool key
+comptime BT_CMP_IS_FALSE: UInt8 = 7  # Bool key
+comptime BT_CMP_ENTITY_SET: UInt8 = 8  # entity key != 0
+comptime BT_CMP_ENTITY_UNSET: UInt8 = 9  # entity key == 0
+comptime BT_CMP_LAST: UInt8 = 9
 
 comptime CURVE_LINEAR: UInt8 = 0
 comptime CURVE_POLYNOMIAL: UInt8 = 1
@@ -70,12 +83,16 @@ struct Blackboard(Copyable, Movable):
     var floats: List[Float32]
     var ints: List[Int]
     var vecs: List[Vec3]
+    var entities: List[UInt64]  # entity bits (`Entity.to_bits()`), 0 = none
+    var bools: List[Bool]
 
     def __init__(out self):
         self.names = List[String]()
         self.floats = List[Float32]()
         self.ints = List[Int]()
         self.vecs = List[Vec3]()
+        self.entities = List[UInt64]()
+        self.bools = List[Bool]()
 
     def def_key(mut self, name: String, initial_f32: Float32 = 0.0, initial_int: Int = 0, initial_vec: Vec3 = Vec3()) -> Int:
         for i in range(len(self.names)):
@@ -86,7 +103,50 @@ struct Blackboard(Copyable, Movable):
         self.floats.append(initial_f32)
         self.ints.append(initial_int)
         self.vecs.append(initial_vec)
+        self._sync_ext()
         return idx
+
+    def def_bool_key(mut self, name: String, initial: Bool = False) -> Int:
+        var existed = self.find_key(name) >= 0
+        var k = self.def_key(name)
+        if not existed:
+            self.set_bool(k, initial)
+        return k
+
+    def def_entity_key(mut self, name: String, initial: UInt64 = 0) -> Int:
+        var existed = self.find_key(name) >= 0
+        var k = self.def_key(name)
+        if not existed:
+            self.set_entity(k, initial)
+        return k
+
+    def _sync_ext(mut self):
+        """Keeps `entities` / `bools` as long as `names` (codecs restore only the original columns)."""
+        var n = len(self.names)
+        if len(self.entities) < n:
+            self.entities.resize(n, UInt64(0))
+        if len(self.bools) < n:
+            self.bools.resize(n, False)
+
+    def set_entity(mut self, key: Int, val: UInt64):
+        if key >= 0 and key < len(self.names):
+            self._sync_ext()
+            self.entities[key] = val
+
+    def get_entity(self, key: Int) -> UInt64:
+        if key >= 0 and key < len(self.entities):
+            return self.entities[key]
+        return UInt64(0)
+
+    def set_bool(mut self, key: Int, val: Bool):
+        if key >= 0 and key < len(self.names):
+            self._sync_ext()
+            self.bools[key] = val
+
+    def get_bool(self, key: Int) -> Bool:
+        if key >= 0 and key < len(self.bools):
+            return self.bools[key]
+        return False
 
     def find_key(self, name: String) -> Int:
         for i in range(len(self.names)):
@@ -292,6 +352,10 @@ struct BtNode(Copyable, ImplicitlyCopyable, Movable):
 
     @always_inline
     def eval_condition(self, bb: Blackboard) -> Bool:
+        if self.cmp_op == BT_CMP_IS_TRUE: return bb.get_bool(Int(self.bb_key))
+        if self.cmp_op == BT_CMP_IS_FALSE: return not bb.get_bool(Int(self.bb_key))
+        if self.cmp_op == BT_CMP_ENTITY_SET: return bb.get_entity(Int(self.bb_key)) != 0
+        if self.cmp_op == BT_CMP_ENTITY_UNSET: return bb.get_entity(Int(self.bb_key)) == 0
         var v = bb.get_float(Int(self.bb_key))
         var t = self.param_f32
         if self.cmp_op == BT_CMP_LT: return v < t
@@ -313,6 +377,10 @@ struct BtExecutionState(Copyable, Movable):
     var cooldown_ready_at: List[Float32]
     var action_statuses: List[UInt8]
     var action_exec_counts: List[Int]
+    var node_timer: List[Float32]  # per-node start time (Wait / Timeout), < 0 = inactive
+    var node_counter: List[Int]  # per-node iteration counter (Repeat)
+    var service_next: List[Float32]  # per-node next service time
+    var pending_services: List[Int]  # service ids due this tick (drained by game / task library)
 
     def __init__(out self, max_actions: Int = 32):
         self.time_s = 0.0
@@ -325,6 +393,117 @@ struct BtExecutionState(Copyable, Movable):
         self.cooldown_ready_at = List[Float32]()
         self.action_statuses = List[UInt8](length=max(8, max_actions), fill=BT_SUCCESS)
         self.action_exec_counts = List[Int](length=max(8, max_actions), fill=0)
+        self.node_timer = List[Float32]()
+        self.node_counter = List[Int]()
+        self.service_next = List[Float32]()
+        self.pending_services = List[Int]()
+
+    def _ensure_nodes(mut self, n: Int):
+        if len(self.node_timer) < n:
+            self.node_timer.resize(n, Float32(-1.0))
+        if len(self.node_counter) < n:
+            self.node_counter.resize(n, 0)
+        if len(self.service_next) < n:
+            self.service_next.resize(n, Float32(0.0))
+
+    def take_services(mut self) -> List[Int]:
+        var out = self.pending_services^
+        self.pending_services = List[Int]()
+        return out^
+
+    def write_bin(self, mut out: BlobWriter):
+        """Lossless binary serialization of `BtExecutionState` including timers, counters & services."""
+        out.f32(self.time_s)
+        out.integer(self.running_node)
+        out.u32(UInt32(len(self.node_running)))
+        for i in range(len(self.node_running)):
+            out.boolean(self.node_running[i])
+        out.integer(self.active_action_id)
+        out.integer(self.last_aborted_node)
+        out.integer(self.last_aborted_action_id)
+        out.integer(self.aborts_triggered)
+        out.u32(UInt32(len(self.cooldown_ready_at)))
+        for i in range(len(self.cooldown_ready_at)):
+            out.f32(self.cooldown_ready_at[i])
+        out.u32(UInt32(len(self.action_statuses)))
+        for i in range(len(self.action_statuses)):
+            out.u8(self.action_statuses[i])
+        out.u32(UInt32(len(self.action_exec_counts)))
+        for i in range(len(self.action_exec_counts)):
+            out.integer(self.action_exec_counts[i])
+        out.u32(UInt32(len(self.node_timer)))
+        for i in range(len(self.node_timer)):
+            out.f32(self.node_timer[i])
+        out.u32(UInt32(len(self.node_counter)))
+        for i in range(len(self.node_counter)):
+            out.integer(self.node_counter[i])
+        out.u32(UInt32(len(self.service_next)))
+        for i in range(len(self.service_next)):
+            out.f32(self.service_next[i])
+        out.u32(UInt32(len(self.pending_services)))
+        for i in range(len(self.pending_services)):
+            out.integer(self.pending_services[i])
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader) raises -> BtExecutionState:
+        var st = BtExecutionState()
+        st.time_s = reader.f32()
+        st.running_node = reader.integer()
+        var n_nr = Int(reader.u32())
+        if reader.failed or n_nr < 0 or n_nr > 65536:
+            raise Error("BtExecutionState: invalid node_running count")
+        st.node_running = List[Bool](capacity=n_nr)
+        for _ in range(n_nr):
+            st.node_running.append(reader.boolean())
+        st.active_action_id = reader.integer()
+        st.last_aborted_node = reader.integer()
+        st.last_aborted_action_id = reader.integer()
+        st.aborts_triggered = reader.integer()
+        var n_cd = Int(reader.u32())
+        if reader.failed or n_cd < 0 or n_cd > 65536:
+            raise Error("BtExecutionState: invalid cooldown count")
+        st.cooldown_ready_at = List[Float32](capacity=n_cd)
+        for _ in range(n_cd):
+            st.cooldown_ready_at.append(reader.f32())
+        var n_as = Int(reader.u32())
+        if reader.failed or n_as < 0 or n_as > 65536:
+            raise Error("BtExecutionState: invalid action_statuses count")
+        st.action_statuses = List[UInt8](capacity=n_as)
+        for _ in range(n_as):
+            st.action_statuses.append(reader.u8())
+        var n_ae = Int(reader.u32())
+        if reader.failed or n_ae < 0 or n_ae > 65536:
+            raise Error("BtExecutionState: invalid action_exec_counts count")
+        st.action_exec_counts = List[Int](capacity=n_ae)
+        for _ in range(n_ae):
+            st.action_exec_counts.append(reader.integer())
+        var n_nt = Int(reader.u32())
+        if reader.failed or n_nt < 0 or n_nt > 65536:
+            raise Error("BtExecutionState: invalid node_timer count")
+        st.node_timer = List[Float32](capacity=n_nt)
+        for _ in range(n_nt):
+            st.node_timer.append(reader.f32())
+        var n_nc = Int(reader.u32())
+        if reader.failed or n_nc < 0 or n_nc > 65536:
+            raise Error("BtExecutionState: invalid node_counter count")
+        st.node_counter = List[Int](capacity=n_nc)
+        for _ in range(n_nc):
+            st.node_counter.append(reader.integer())
+        var n_sn = Int(reader.u32())
+        if reader.failed or n_sn < 0 or n_sn > 65536:
+            raise Error("BtExecutionState: invalid service_next count")
+        st.service_next = List[Float32](capacity=n_sn)
+        for _ in range(n_sn):
+            st.service_next.append(reader.f32())
+        var n_ps = Int(reader.u32())
+        if reader.failed or n_ps < 0 or n_ps > 65536:
+            raise Error("BtExecutionState: invalid pending_services count")
+        st.pending_services = List[Int](capacity=n_ps)
+        for _ in range(n_ps):
+            st.pending_services.append(reader.integer())
+        if reader.failed:
+            raise Error("BtExecutionState: truncated blob")
+        return st^
 
     def set_action_status(mut self, action_id: Int, status: UInt8):
         if action_id < 0:
@@ -380,17 +559,88 @@ struct BtExecutionState(Copyable, Movable):
             self._sync_running_node()
 
 
+comptime BtServiceCallback = def(mut Blackboard, Int, Float32) thin -> None
+
+
+@fieldwise_init
+struct BtServiceBinding(Copyable, ImplicitlyCopyable, Movable):
+    var service_id: Int
+    var callback: BtServiceCallback
+
+
+struct BtServiceRegistry(Copyable, Movable):
+    """Typed callback dispatch table for `BT_NODE_SERVICE` decorators."""
+    var bindings: List[BtServiceBinding]
+    var dispatch_count: Int
+
+    def __init__(out self):
+        self.bindings = List[BtServiceBinding]()
+        self.dispatch_count = 0
+
+    def register(mut self, service_id: Int, callback: BtServiceCallback):
+        for i in range(len(self.bindings)):
+            if self.bindings[i].service_id == service_id:
+                self.bindings[i].callback = callback
+                return
+        self.bindings.append(BtServiceBinding(service_id, callback))
+
+    def has_service(self, service_id: Int) -> Bool:
+        for i in range(len(self.bindings)):
+            if self.bindings[i].service_id == service_id:
+                return True
+        return False
+
+    def dispatch_ids(
+        mut self, service_ids: List[Int], mut bb: Blackboard, dt: Float32
+    ) -> Int:
+        var ran = 0
+        for i in range(len(service_ids)):
+            var sid = service_ids[i]
+            for j in range(len(self.bindings)):
+                if self.bindings[j].service_id == sid:
+                    self.bindings[j].callback(bb, sid, dt)
+                    ran += 1
+                    self.dispatch_count += 1
+                    break
+        return ran
+
+    def dispatch_state(
+        mut self, mut state: BtExecutionState, mut bb: Blackboard, dt: Float32
+    ) -> Int:
+        """Dispatches matching `state.pending_services`, leaving unmatched IDs for downstream handlers."""
+        if len(state.pending_services) == 0 or len(self.bindings) == 0:
+            return 0
+        var remaining = List[Int]()
+        var ran = 0
+        for i in range(len(state.pending_services)):
+            var sid = state.pending_services[i]
+            var matched = False
+            for j in range(len(self.bindings)):
+                if self.bindings[j].service_id == sid:
+                    self.bindings[j].callback(bb, sid, dt)
+                    ran += 1
+                    self.dispatch_count += 1
+                    matched = True
+                    break
+            if not matched:
+                remaining.append(sid)
+        state.pending_services = remaining^
+        return ran
+
+
 struct BehaviorTree(Copyable, Movable):
     """Flat contiguous DFS pre-order Behavior Tree with O(1) `subtree_skip` jumps,
     UtilitySelect composites, and reactive `BT_ABORT_LOWER_PRIORITY` / `BT_ABORT_SELF`."""
     var nodes: List[BtNode]
     var open_stack: List[Int]
     var utility_scorers: List[UtilityAiScorer]
+    var subtree_names: List[String]
 
     def __init__(out self):
         self.nodes = List[BtNode]()
         self.open_stack = List[Int]()
         self.utility_scorers = List[UtilityAiScorer]()
+        self.subtree_names = List[String]()
 
     def _current_parent(self) -> Int32:
         return Int32(self.open_stack[len(self.open_stack) - 1]) if len(self.open_stack) > 0 else Int32(-1)
@@ -425,6 +675,62 @@ struct BehaviorTree(Copyable, Movable):
         var s_idx = len(self.utility_scorers)
         self.utility_scorers.append(scorer^)
         return self._begin_composite(BT_NODE_UTILITY_SELECT, Float32(0.0), s_idx)
+
+    def begin_repeat(mut self, count: Int = 0) -> Int:
+        """Repeats its single child `count` times (0 = forever); fails as soon as the child fails."""
+        return self._begin_composite(BT_NODE_REPEAT, Float32(max(0, count)))
+
+    def begin_timeout(mut self, seconds: Float32) -> Int:
+        return self._begin_composite(BT_NODE_TIMEOUT, max(Float32(0.0), seconds))
+
+    def begin_succeeder(mut self) -> Int:
+        return self._begin_composite(BT_NODE_SUCCEEDER)
+
+    def begin_force_failure(mut self) -> Int:
+        return self._begin_composite(BT_NODE_FORCE_FAILURE)
+
+    def begin_service(mut self, service_id: Int, interval_seconds: Float32) -> Int:
+        """Decorator: while its child is being evaluated, pushes `service_id` onto
+        `BtExecutionState.pending_services` every `interval_seconds` (first time on entry)."""
+        var idx = self._begin_composite(BT_NODE_SERVICE, max(Float32(0.0), interval_seconds))
+        self.nodes[idx].action_id = Int32(service_id)
+        return idx
+
+    def add_wait(mut self, seconds: Float32) -> Int:
+        var idx = len(self.nodes)
+        var n = BtNode(BT_NODE_WAIT)
+        n.parent_idx = self._current_parent()
+        n.subtree_skip = Int32(idx + 1)
+        n.param_f32 = max(Float32(0.0), seconds)
+        self.nodes.append(n)
+        return idx
+
+    def add_blackboard_bool(mut self, bb_key: Int, expected: Bool = True, abort_mode: UInt8 = BT_ABORT_NONE) -> Int:
+        return self.add_blackboard_cmp(bb_key, BT_CMP_IS_TRUE if expected else BT_CMP_IS_FALSE, 0.0, abort_mode)
+
+    def add_blackboard_entity_set(mut self, bb_key: Int, is_set: Bool = True, abort_mode: UInt8 = BT_ABORT_NONE) -> Int:
+        return self.add_blackboard_cmp(bb_key, BT_CMP_ENTITY_SET if is_set else BT_CMP_ENTITY_UNSET, 0.0, abort_mode)
+
+    def add_subtree(mut self, sub: BehaviorTree, name: String = "") -> Int:
+        """Inlines `sub` under a `BT_NODE_SUBTREE` node (reusable subtree reference resolved at build
+        time: indices, parents, skips and utility scorers are rebased). Returns the subtree node index."""
+        var slot = len(self.subtree_names)
+        self.subtree_names.append(name)
+        var root = self._begin_composite(BT_NODE_SUBTREE)
+        self.nodes[root].action_id = Int32(slot)
+        var base = len(self.nodes)
+        var scorer_base = len(self.utility_scorers)
+        for i in range(len(sub.utility_scorers)):
+            self.utility_scorers.append(sub.utility_scorers[i].copy())
+        for i in range(len(sub.nodes)):
+            var n = sub.nodes[i]
+            n.subtree_skip = Int32(Int(n.subtree_skip) + base)
+            n.parent_idx = Int32(root) if n.parent_idx < 0 else Int32(Int(n.parent_idx) + base)
+            if n.kind == BT_NODE_UTILITY_SELECT and n.action_id >= 0:
+                n.action_id = Int32(Int(n.action_id) + scorer_base)
+            self.nodes.append(n)
+        self.end_composite()
+        return root
 
     def end_composite(mut self):
         """Stamps exact O(1) `subtree_skip` index on the closing composite/decorator."""
@@ -529,6 +835,76 @@ struct BehaviorTree(Copyable, Movable):
                 state.set_node_running(idx, False)
                 state.active_action_id = aid
             return st
+
+        if nd.kind == BT_NODE_WAIT:
+            if nd.param_f32 <= Float32(0.0):
+                return BT_SUCCESS
+            if not state.is_node_running(idx) or state.node_timer[idx] < Float32(0.0):
+                state.node_timer[idx] = state.time_s
+                state.set_node_running(idx, True)
+                return BT_RUNNING
+            if state.time_s - state.node_timer[idx] >= nd.param_f32 - Float32(1.0e-5):
+                state.node_timer[idx] = Float32(-1.0)
+                state.set_node_running(idx, False)
+                return BT_SUCCESS
+            return BT_RUNNING
+
+        if nd.kind == BT_NODE_SUBTREE:
+            if idx + 1 >= end_sub:
+                return BT_SUCCESS
+            return self._eval_node(idx + 1, bb, state)
+
+        if nd.kind == BT_NODE_SUCCEEDER or nd.kind == BT_NODE_FORCE_FAILURE:
+            if idx + 1 >= end_sub:
+                return BT_SUCCESS if nd.kind == BT_NODE_SUCCEEDER else BT_FAILURE
+            var cs = self._eval_node(idx + 1, bb, state)
+            if cs == BT_RUNNING:
+                return BT_RUNNING
+            return BT_SUCCESS if nd.kind == BT_NODE_SUCCEEDER else BT_FAILURE
+
+        if nd.kind == BT_NODE_SERVICE:
+            if not state.has_running_in_range(idx + 1, end_sub) or state.time_s >= state.service_next[idx]:
+                if Int(nd.action_id) >= 0:
+                    state.pending_services.append(Int(nd.action_id))
+                state.service_next[idx] = state.time_s + nd.param_f32
+            if idx + 1 >= end_sub:
+                return BT_SUCCESS
+            return self._eval_node(idx + 1, bb, state)
+
+        if nd.kind == BT_NODE_TIMEOUT:
+            if idx + 1 >= end_sub:
+                return BT_FAILURE
+            if not state.has_running_in_range(idx + 1, end_sub) or state.node_timer[idx] < Float32(0.0):
+                state.node_timer[idx] = state.time_s
+            var cs = self._eval_node(idx + 1, bb, state)
+            if cs == BT_RUNNING:
+                if state.time_s - state.node_timer[idx] >= nd.param_f32:
+                    state.clear_running_in_range(idx + 1, end_sub)
+                    state.node_timer[idx] = Float32(-1.0)
+                    return BT_FAILURE
+                return BT_RUNNING
+            state.node_timer[idx] = Float32(-1.0)
+            return cs
+
+        if nd.kind == BT_NODE_REPEAT:
+            if idx + 1 >= end_sub:
+                return BT_FAILURE
+            var cs = self._eval_node(idx + 1, bb, state)
+            if cs == BT_RUNNING:
+                state.set_node_running(idx, True)
+                return BT_RUNNING
+            if cs == BT_FAILURE:
+                state.node_counter[idx] = 0
+                state.set_node_running(idx, False)
+                return BT_FAILURE
+            state.node_counter[idx] += 1
+            var limit = Int(nd.param_f32)
+            if limit > 0 and state.node_counter[idx] >= limit:
+                state.node_counter[idx] = 0
+                state.set_node_running(idx, False)
+                return BT_SUCCESS
+            state.set_node_running(idx, True)
+            return BT_RUNNING
 
         if nd.kind == BT_NODE_INVERTER:
             if idx + 1 >= end_sub:
@@ -646,6 +1022,7 @@ struct BehaviorTree(Copyable, Movable):
             state.cooldown_ready_at.resize(len(self.nodes), Float32(0.0))
         if len(state.node_running) < len(self.nodes):
             state.node_running.resize(len(self.nodes), False)
+        state._ensure_nodes(len(self.nodes))
 
         # 1. Reactive observer pass (`BT_ABORT_LOWER_PRIORITY` / `BT_ABORT_SELF`)
         self._check_reactive_aborts(bb, state)
@@ -832,13 +1209,13 @@ def _bt_parse_json_node(
         if k_n < 0 or doc.nodes[k_n].kind != 2:
             return (False, empty_nodes^, empty_scorers^)
         var kind = doc.integer(k_n, -1)
-        if kind < 0 or kind > Int(BT_NODE_ACTION):
+        if kind < 0 or kind > Int(BT_NODE_LAST):
             return (False, empty_nodes^, empty_scorers^)
         var abort_mode = doc.integer(doc.object_get(nd_n, "abort_mode"), Int(BT_ABORT_NONE))
         if abort_mode < 0 or abort_mode > Int(BT_ABORT_BOTH):
             return (False, empty_nodes^, empty_scorers^)
         var cmp_op = doc.integer(doc.object_get(nd_n, "cmp_op"), Int(BT_CMP_EQ))
-        if cmp_op < 0 or cmp_op > Int(BT_CMP_NE):
+        if cmp_op < 0 or cmp_op > Int(BT_CMP_LAST):
             return (False, empty_nodes^, empty_scorers^)
         var subtree_skip = doc.integer(doc.object_get(nd_n, "subtree_skip"), i + 1)
         if subtree_skip <= i or subtree_skip > n_nodes:
@@ -1055,7 +1432,7 @@ struct BehaviorTreeComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "BehaviorTreeComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("AIBT")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 3
 
     var tree: BehaviorTree
     var blackboard: Blackboard
@@ -1136,6 +1513,8 @@ struct BehaviorTreeComponent(SerializableComponent):
             out.f32(self.blackboard.floats[i])
             out.integer(self.blackboard.ints[i])
             out.vec3(self.blackboard.vecs[i])
+            out.boolean(self.blackboard.get_bool(i))
+            out.u64(self.blackboard.get_entity(i))
 
         # 3. BtExecutionState
         out.f32(self.state.time_s)
@@ -1162,10 +1541,25 @@ struct BehaviorTreeComponent(SerializableComponent):
         out.boolean(self.enabled)
         out.f32(self.tick_interval_sec)
         out.f32(self.accum_sec)
+        # 5. v3 extension: timers, repeat counters, service schedule, pending services & subtree names
+        out.u32(UInt32(len(self.state.node_timer)))
+        for i in range(len(self.state.node_timer)):
+            out.f32(self.state.node_timer[i])
+        out.u32(UInt32(len(self.state.node_counter)))
+        for i in range(len(self.state.node_counter)):
+            out.integer(self.state.node_counter[i])
+        out.u32(UInt32(len(self.state.service_next)))
+        for i in range(len(self.state.service_next)):
+            out.f32(self.state.service_next[i])
+        out.u32(UInt32(len(self.state.pending_services)))
+        for i in range(len(self.state.pending_services)):
+            out.integer(self.state.pending_services[i])
+        out.u32(UInt32(len(self.tree.subtree_names)))
+        for i in range(len(self.tree.subtree_names)):
+            out.text(self.tree.subtree_names[i])
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        _ = version
         var out = Self()
         var n_nodes = Int(reader.u32())
         if reader.failed or n_nodes < 0 or n_nodes > 65536 or n_nodes > max(0, reader.limit() - reader.offset) // 16:
@@ -1181,7 +1575,7 @@ struct BehaviorTreeComponent(SerializableComponent):
             var pf = reader.f32()
             if reader.failed:
                 raise Error("BehaviorTreeComponent: truncated node")
-            if kind > BT_NODE_ACTION or abort_mode > BT_ABORT_BOTH or cmp_op > BT_CMP_NE:
+            if kind > BT_NODE_LAST or abort_mode > BT_ABORT_BOTH or cmp_op > BT_CMP_LAST:
                 raise Error("BehaviorTreeComponent: invalid node enum")
             if skip <= i or skip > n_nodes or pidx < -1 or pidx >= i:
                 raise Error("BehaviorTreeComponent: invalid node hierarchy bounds")
@@ -1234,12 +1628,19 @@ struct BehaviorTreeComponent(SerializableComponent):
             var bf = reader.f32()
             var bi = reader.integer()
             var bv = reader.vec3()
+            var bb_flag = False
+            var bb_ent = UInt64(0)
+            if version >= 2:
+                bb_flag = reader.boolean()
+                bb_ent = reader.u64()
             if reader.failed:
                 raise Error("BehaviorTreeComponent: truncated blackboard entry")
             out.blackboard.names.append(bn)
             out.blackboard.floats.append(bf)
             out.blackboard.ints.append(bi)
             out.blackboard.vecs.append(bv)
+            out.blackboard.bools.append(bb_flag)
+            out.blackboard.entities.append(bb_ent)
 
         out.state.time_s = reader.f32()
         out.state.running_node = reader.integer()
@@ -1279,6 +1680,37 @@ struct BehaviorTreeComponent(SerializableComponent):
         out.enabled = reader.boolean()
         out.tick_interval_sec = reader.f32()
         out.accum_sec = reader.f32()
+        if version >= 3:
+            var n_nt = Int(reader.u32())
+            if reader.failed or n_nt < 0 or n_nt > 65536:
+                raise Error("BehaviorTreeComponent: invalid node_timer count")
+            out.state.node_timer = List[Float32](capacity=n_nt)
+            for _ in range(n_nt):
+                out.state.node_timer.append(reader.f32())
+            var n_nc = Int(reader.u32())
+            if reader.failed or n_nc < 0 or n_nc > 65536:
+                raise Error("BehaviorTreeComponent: invalid node_counter count")
+            out.state.node_counter = List[Int](capacity=n_nc)
+            for _ in range(n_nc):
+                out.state.node_counter.append(reader.integer())
+            var n_sn = Int(reader.u32())
+            if reader.failed or n_sn < 0 or n_sn > 65536:
+                raise Error("BehaviorTreeComponent: invalid service_next count")
+            out.state.service_next = List[Float32](capacity=n_sn)
+            for _ in range(n_sn):
+                out.state.service_next.append(reader.f32())
+            var n_ps = Int(reader.u32())
+            if reader.failed or n_ps < 0 or n_ps > 65536:
+                raise Error("BehaviorTreeComponent: invalid pending_services count")
+            out.state.pending_services = List[Int](capacity=n_ps)
+            for _ in range(n_ps):
+                out.state.pending_services.append(reader.integer())
+            var n_st = Int(reader.u32())
+            if reader.failed or n_st < 0 or n_st > 4096:
+                raise Error("BehaviorTreeComponent: invalid subtree_names count")
+            out.tree.subtree_names = List[String](capacity=n_st)
+            for _ in range(n_st):
+                out.tree.subtree_names.append(reader.text())
         if reader.failed:
             raise Error("BehaviorTreeComponent: truncated tail")
         return out^
@@ -1294,6 +1726,8 @@ struct BehaviorTreeComponent(SerializableComponent):
                 + ', "f32": ' + _bt_f32_s(self.blackboard.floats[i])
                 + ', "int": ' + String(self.blackboard.ints[i])
                 + ', "vec3": ' + _bt_vec3_json(self.blackboard.vecs[i])
+                + ', "bool": ' + ("true" if self.blackboard.get_bool(i) else "false")
+                + ', "entity": ' + String(self.blackboard.get_entity(i))
                 + "}"
             )
         out += '], "state": {'
@@ -1362,10 +1796,14 @@ struct BehaviorTreeComponent(SerializableComponent):
                         Float32(doc.number(doc.at(vn, 1), 0.0)),
                         Float32(doc.number(doc.at(vn, 2), 0.0)),
                     )
+                var bbool = doc.boolean(doc.object_get(entry, "bool"), False)
+                var bent = doc.u64(doc.object_get(entry, "entity"), UInt64(0))
                 out.blackboard.names.append(bname)
                 out.blackboard.floats.append(bf if isfinite(bf) else Float32(0.0))
                 out.blackboard.ints.append(bi)
                 out.blackboard.vecs.append(bv)
+                out.blackboard.bools.append(bbool)
+                out.blackboard.entities.append(bent)
 
         var st_n = doc.object_get(node, "state")
         if st_n >= 0 and doc.nodes[st_n].kind == 5:

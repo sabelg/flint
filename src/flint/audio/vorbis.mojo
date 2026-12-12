@@ -18,7 +18,9 @@ aoTuV encoder emits:
 `decode_ogg_vorbis_f32` the raw float output.
 """
 from std.collections import List
-from std.math import sin, cos, exp, log, floor, abs
+from std.ffi import external_call
+from std.math import sin, cos, exp, log, floor, abs, min, max
+from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr, _ptr_u64
 
 comptime _EMPTY: Int32 = -2147483647
 comptime _PI: Float64 = 3.141592653589793
@@ -195,6 +197,17 @@ struct _BitReader(Movable):
         self.pos += 1
         return bit
 
+    @always_inline
+    def peek8(self, data: List[UInt8]) -> Int:
+        """Peeks next 8 LSB-first bits; caller must ensure `self.pos + 8 <= self.end_bits`."""
+        var bi = self.base + (self.pos >> 3)
+        var off = self.pos & 7
+        var lo = Int(data[bi]) >> off
+        if off == 0:
+            return lo & 0xFF
+        var hi = Int(data[bi + 1]) << (8 - off)
+        return (lo | hi) & 0xFF
+
 
 @always_inline
 def _ilog(v: Int) -> Int:
@@ -253,6 +266,8 @@ struct _Codebook(Copyable, Movable):
     var entries: Int
     var lengths: List[UInt8]
     var tree: List[Int32]  # child pairs; >0 internal node, <0 leaf -(entry+1)
+    var lut_entry: List[Int32]  # 256-entry 8-bit fast Huffman lookup table
+    var lut_bits: List[UInt8]   # >0 => fast hit consuming lut_bits[p] bits; 0 => walk tree
     var single_entry: Int
     var lookup_type: Int
     var vq: List[Float32]
@@ -262,6 +277,8 @@ struct _Codebook(Copyable, Movable):
         self.entries = 0
         self.lengths = List[UInt8]()
         self.tree = List[Int32]()
+        self.lut_entry = List[Int32]()
+        self.lut_bits = List[UInt8]()
         self.single_entry = -1
         self.lookup_type = 0
         self.vq = List[Float32]()
@@ -413,6 +430,21 @@ def _build_tree(mut cb: _Codebook) -> Bool:
                     return False  # prefix collision
                 else:
                     node = Int(child)
+    # Build 256-entry 8-bit Huffman fast-lookup table for O(1) decode of <=8-bit symbols
+    cb.lut_entry = List[Int32](length=256, fill=Int32(-1))
+    cb.lut_bits = List[UInt8](length=256, fill=UInt8(0))
+    for pat in range(256):
+        var cur = 0
+        for b in range(8):
+            var bit = (pat >> b) & 1
+            var ch = cb.tree[cur * 2 + bit]
+            if ch == _EMPTY:
+                break
+            if ch < 0:
+                cb.lut_entry[pat] = -ch - 1
+                cb.lut_bits[pat] = UInt8(b + 1)
+                break
+            cur = Int(ch)
     return True
 
 
@@ -423,6 +455,12 @@ def _decode_entry(cb: _Codebook, data: List[UInt8], mut br: _BitReader) -> Int:
         return -1 if br.eop else cb.single_entry
     if len(cb.tree) == 0:
         return -1
+    if len(cb.lut_bits) == 256 and br.pos + 8 <= br.end_bits:
+        var pat = br.peek8(data)
+        var nbits = Int(cb.lut_bits[pat])
+        if nbits > 0:
+            br.pos += nbits
+            return Int(cb.lut_entry[pat])
     var node = 0
     while True:
         var bit = br.read1(data)
@@ -607,6 +645,14 @@ struct VorbisDecoder(Movable):
     var no_resid: List[Bool]
     var cls: List[Int]
     var big: List[Float32]
+    # Reusable pre-allocated per-packet scratch buffers (zero heap allocations during decode_packet)
+    var scratch_final_y: List[Int]
+    var scratch_step2: List[Bool]
+    var scratch_vecs: List[Int]
+    var scratch_dnd: List[Bool]
+    var scratch_chans: List[Int]
+    var loop_start: Int64
+    var loop_length: Int64
 
     def __init__(out self):
         self.channels = 0
@@ -637,6 +683,97 @@ struct VorbisDecoder(Movable):
         self.no_resid = List[Bool]()
         self.cls = List[Int]()
         self.big = List[Float32]()
+        self.scratch_final_y = List[Int](length=65, fill=0)
+        self.scratch_step2 = List[Bool](length=65, fill=False)
+        self.scratch_vecs = List[Int]()
+        self.scratch_dnd = List[Bool]()
+        self.scratch_chans = List[Int]()
+        self.loop_start = -1
+        self.loop_length = -1
+
+    def reset_overlap(mut self):
+        """Resets overlap-add history for clean mid-stream seeking."""
+        for i in range(len(self.prev)):
+            self.prev[i] = Float32(0.0)
+        self.prev_n = 0
+
+    def parse_comment(mut self, data: List[UInt8], start: Int, length: Int) -> Bool:
+        """Validates Vorbis comment header and parses optional `LOOPSTART` / `LOOPLENGTH` tags."""
+        if length < 7 or data[start] != 3 or not _is_vorbis_sig(data, start):
+            return self._fail("vorbis: bad comment header")
+        var pos = start + 7
+        var end = start + length
+        if pos + 4 > end:
+            return True
+        var vendor_len = Int(_le32u(data, pos))
+        pos += 4
+        if vendor_len < 0 or pos + vendor_len + 4 > end:
+            return True
+        pos += vendor_len
+        var ncomments = Int(_le32u(data, pos))
+        pos += 4
+        if ncomments < 0 or ncomments > 4096:
+            return True
+        for _ in range(ncomments):
+            if pos + 4 > end:
+                break
+            var clen = Int(_le32u(data, pos))
+            pos += 4
+            if clen < 0 or pos + clen > end:
+                break
+            if clen > 10:
+                # Match case-insensitive LOOPSTART= / LOOPLENGTH=
+                var eq = -1
+                for k in range(min(clen, 16)):
+                    if data[pos + k] == 61:  # '='
+                        eq = k
+                        break
+                if eq == 9:
+                    var is_ls = True
+                    var ls_key = "LOOPSTART"
+                    for k in range(9):
+                        var ch = Int(data[pos + k])
+                        if ch >= 97 and ch <= 122:
+                            ch -= 32
+                        if ch != Int(ls_key.as_bytes()[k]):
+                            is_ls = False
+                            break
+                    if is_ls:
+                        var val = Int64(0)
+                        var ok_d = False
+                        for k in range(10, clen):
+                            var d = Int(data[pos + k]) - 48
+                            if d >= 0 and d <= 9:
+                                val = val * 10 + Int64(d)
+                                ok_d = True
+                            else:
+                                break
+                        if ok_d:
+                            self.loop_start = val
+                elif eq == 10:
+                    var is_ll = True
+                    var ll_key = "LOOPLENGTH"
+                    for k in range(10):
+                        var ch = Int(data[pos + k])
+                        if ch >= 97 and ch <= 122:
+                            ch -= 32
+                        if ch != Int(ll_key.as_bytes()[k]):
+                            is_ll = False
+                            break
+                    if is_ll:
+                        var val = Int64(0)
+                        var ok_d = False
+                        for k in range(11, clen):
+                            var d = Int(data[pos + k]) - 48
+                            if d >= 0 and d <= 9:
+                                val = val * 10 + Int64(d)
+                                ok_d = True
+                            else:
+                                break
+                        if ok_d:
+                            self.loop_length = val
+            pos += clen
+        return True
 
     def _fail(mut self, msg: String) -> Bool:
         if self.error.byte_length() == 0:
@@ -676,6 +813,9 @@ struct VorbisDecoder(Movable):
         self.nonzero = List[Bool](length=self.channels, fill=False)
         self.no_resid = List[Bool](length=self.channels, fill=False)
         self.big = List[Float32](length=self.channels * (self.bs1 // 2), fill=0.0)
+        self.scratch_vecs = List[Int](length=self.channels, fill=0)
+        self.scratch_dnd = List[Bool](length=self.channels, fill=False)
+        self.scratch_chans = List[Int](length=self.channels, fill=0)
         return True
 
     def parse_setup(mut self, data: List[UInt8], start: Int, length: Int) -> Bool:
@@ -971,47 +1111,51 @@ struct VorbisDecoder(Movable):
             range_v = 64
         var nv = len(self.floors[fi].xlist)
         var ybase = ch * 65
-        var final_y = List[Int](length=nv, fill=0)
-        var step2 = List[Bool](length=nv, fill=False)
-        step2[0] = True
-        step2[1] = True
-        final_y[0] = self.floor_y[ybase]
-        final_y[1] = self.floor_y[ybase + 1]
+        if len(self.scratch_final_y) < nv:
+            self.scratch_final_y.resize(nv, 0)
+            self.scratch_step2.resize(nv, False)
+        for i in range(nv):
+            self.scratch_final_y[i] = 0
+            self.scratch_step2[i] = False
+        self.scratch_step2[0] = True
+        self.scratch_step2[1] = True
+        self.scratch_final_y[0] = self.floor_y[ybase]
+        self.scratch_final_y[1] = self.floor_y[ybase + 1]
         for i in range(2, nv):
             var lo = self.floors[fi].low_n[i]
             var hi = self.floors[fi].high_n[i]
             var predicted = _render_point(
-                self.floors[fi].xlist[lo], final_y[lo], self.floors[fi].xlist[hi], final_y[hi], self.floors[fi].xlist[i]
+                self.floors[fi].xlist[lo], self.scratch_final_y[lo], self.floors[fi].xlist[hi], self.scratch_final_y[hi], self.floors[fi].xlist[i]
             )
             var val = self.floor_y[ybase + i]
             var highroom = range_v - predicted
             var lowroom = predicted
             var room = (highroom if highroom < lowroom else lowroom) * 2
             if val != 0:
-                step2[lo] = True
-                step2[hi] = True
-                step2[i] = True
+                self.scratch_step2[lo] = True
+                self.scratch_step2[hi] = True
+                self.scratch_step2[i] = True
                 if val >= room:
                     if highroom > lowroom:
-                        final_y[i] = val - lowroom + predicted
+                        self.scratch_final_y[i] = val - lowroom + predicted
                     else:
-                        final_y[i] = predicted - val + highroom - 1
+                        self.scratch_final_y[i] = predicted - val + highroom - 1
                 else:
                     if (val & 1) != 0:
-                        final_y[i] = predicted - (val + 1) // 2
+                        self.scratch_final_y[i] = predicted - (val + 1) // 2
                     else:
-                        final_y[i] = predicted + val // 2
+                        self.scratch_final_y[i] = predicted + val // 2
             else:
-                step2[i] = False
-                final_y[i] = predicted
+                self.scratch_step2[i] = False
+                self.scratch_final_y[i] = predicted
         var hx = 0
         var hy = 0
         var lx = 0
-        var ly = final_y[self.floors[fi].sorted_idx[0]] * mult
+        var ly = self.scratch_final_y[self.floors[fi].sorted_idx[0]] * mult
         for k in range(1, nv):
             var j = self.floors[fi].sorted_idx[k]
-            if step2[j]:
-                hy = final_y[j] * mult
+            if self.scratch_step2[j]:
+                hy = self.scratch_final_y[j] * mult
                 hx = self.floors[fi].xlist[j]
                 self._render_line(lx, ly, hx, hy, half)
                 lx = hx
@@ -1049,10 +1193,10 @@ struct VorbisDecoder(Movable):
 
     def _residue_partitions(
         mut self, ri: Int, data: List[UInt8], mut br: _BitReader,
-        vecs: List[Int], dnd: List[Bool], size: Int, use_big: Bool, format0: Bool,
+        nvec: Int, size: Int, use_big: Bool, format0: Bool,
     ):
-        """Decodes partitions of residue `ri` into the vectors at offsets `vecs` (into `resid`,
-        or `big` when `use_big`), each of length `size`."""
+        """Decodes partitions of residue `ri` using pre-allocated `scratch_vecs`/`scratch_dnd`
+        (zero heap allocations per packet)."""
         var begin = min(self.residues[ri].begin, size)
         var end = min(self.residues[ri].end, size)
         var n_to_read = end - begin
@@ -1065,7 +1209,6 @@ struct VorbisDecoder(Movable):
         var classbook = self.residues[ri].classbook
         var cpc = self.books[classbook].dims
         var nclass = self.residues[ri].classifications
-        var nvec = len(vecs)
         var cstride = parts + cpc
         if len(self.cls) < nvec * cstride:
             self.cls.resize(nvec * cstride, 0)
@@ -1074,7 +1217,7 @@ struct VorbisDecoder(Movable):
             while pc < parts:
                 if pass_i == 0:
                     for j in range(nvec):
-                        if dnd[j]:
+                        if self.scratch_dnd[j]:
                             continue
                         var temp = _decode_entry(self.books[classbook], data, br)
                         if temp < 0:
@@ -1085,13 +1228,13 @@ struct VorbisDecoder(Movable):
                 var i2 = 0
                 while i2 < cpc and pc < parts:
                     for j in range(nvec):
-                        if dnd[j]:
+                        if self.scratch_dnd[j]:
                             continue
                         var vqclass = self.cls[j * cstride + pc]
                         var book = self.residues[ri].books[vqclass * 8 + pass_i]
                         if book < 0:
                             continue
-                        var off = vecs[j] + begin + pc * psize
+                        var off = self.scratch_vecs[j] + begin + pc * psize
                         var ok: Bool
                         if format0:
                             ok = self._decode_format0(book, data, br, off, psize, use_big)
@@ -1177,37 +1320,33 @@ struct VorbisDecoder(Movable):
             for i in range(half):
                 self.resid[ch * rstride + i] = 0.0
         for sm in range(self.mappings[mi].submaps):
-            var vecs = List[Int]()
-            var dnd = List[Bool]()
-            var chans = List[Int]()
+            var cnt = 0
             for ch in range(nch):
                 if self.mappings[mi].mux[ch] == sm:
-                    vecs.append(ch * rstride)
-                    dnd.append(self.no_resid[ch])
-                    chans.append(ch)
+                    self.scratch_vecs[cnt] = ch * rstride
+                    self.scratch_dnd[cnt] = self.no_resid[ch]
+                    self.scratch_chans[cnt] = ch
+                    cnt += 1
             var ri = self.mappings[mi].submap_residue[sm]
             var rtype = self.residues[ri].rtype
             if rtype == 2:
                 var any = False
-                for j in range(len(dnd)):
-                    if not dnd[j]:
+                for j in range(cnt):
+                    if not self.scratch_dnd[j]:
                         any = True
                 if not any:
                     continue
-                var cnt = len(chans)
                 var total = half * cnt
                 for i in range(total):
                     self.big[i] = 0.0
-                var bv = List[Int]()
-                bv.append(0)
-                var bd = List[Bool]()
-                bd.append(False)
-                self._residue_partitions(ri, data, br, bv, bd, total, True, False)
+                self.scratch_vecs[0] = 0
+                self.scratch_dnd[0] = False
+                self._residue_partitions(ri, data, br, 1, total, True, False)
                 for i in range(total):
-                    var c = chans[i % cnt]
+                    var c = self.scratch_chans[i % cnt]
                     self.resid[c * rstride + i // cnt] += self.big[i]
             else:
-                self._residue_partitions(ri, data, br, vecs, dnd, half, False, rtype == 0)
+                self._residue_partitions(ri, data, br, cnt, half, False, rtype == 0)
         # 4. inverse coupling
         for s in range(self.mappings[mi].coupling_steps - 1, -1, -1):
             var mb = self.mappings[mi].magnitude[s] * rstride
@@ -1305,6 +1444,175 @@ struct VorbisDecoder(Movable):
         self.prev_n = n
         return produced
 
+    def decode_packet_into(
+        mut self,
+        data: List[UInt8],
+        start: Int,
+        length: Int,
+        mut out_buf: List[Float32],
+        out_frame_offset: Int = 0,
+    ) -> Int:
+        """Zero-allocation packet decode writing interleaved float frames directly into pre-allocated
+        `out_buf` starting at `out_frame_offset * channels`. Returns number of frames produced."""
+        if length <= 0:
+            return 0
+        var br = _BitReader(start, length)
+        if br.read(data, 1) != 0:
+            return 0
+        var mode = br.read(data, _ilog(len(self.modes) - 1))
+        if br.eop or mode >= len(self.modes):
+            return 0
+        var blockflag = self.modes[mode].blockflag
+        var mi = self.modes[mode].mapping
+        var n = self.bs1 if blockflag != 0 else self.bs0
+        var half = n // 2
+        var prev_flag = 0
+        var next_flag = 0
+        if blockflag != 0:
+            prev_flag = br.read(data, 1)
+            next_flag = br.read(data, 1)
+        var nch = self.channels
+        var rstride = self.bs1 // 2
+
+        for ch in range(nch):
+            var sm = self.mappings[mi].mux[ch]
+            var fi = self.mappings[mi].submap_floor[sm]
+            self.nonzero[ch] = self._floor1_read(fi, data, br, ch)
+            self.no_resid[ch] = not self.nonzero[ch]
+        for s in range(self.mappings[mi].coupling_steps):
+            var mg = self.mappings[mi].magnitude[s]
+            var an = self.mappings[mi].angle[s]
+            if not self.no_resid[mg] or not self.no_resid[an]:
+                self.no_resid[mg] = False
+                self.no_resid[an] = False
+        for ch in range(nch):
+            for i in range(half):
+                self.resid[ch * rstride + i] = 0.0
+        for sm in range(self.mappings[mi].submaps):
+            var cnt = 0
+            for ch in range(nch):
+                if self.mappings[mi].mux[ch] == sm:
+                    self.scratch_vecs[cnt] = ch * rstride
+                    self.scratch_dnd[cnt] = self.no_resid[ch]
+                    self.scratch_chans[cnt] = ch
+                    cnt += 1
+            var ri = self.mappings[mi].submap_residue[sm]
+            var rtype = self.residues[ri].rtype
+            if rtype == 2:
+                var any = False
+                for j in range(cnt):
+                    if not self.scratch_dnd[j]:
+                        any = True
+                if not any:
+                    continue
+                var total = half * cnt
+                for i in range(total):
+                    self.big[i] = 0.0
+                self.scratch_vecs[0] = 0
+                self.scratch_dnd[0] = False
+                self._residue_partitions(ri, data, br, 1, total, True, False)
+                for i in range(total):
+                    var c = self.scratch_chans[i % cnt]
+                    self.resid[c * rstride + i // cnt] += self.big[i]
+            else:
+                self._residue_partitions(ri, data, br, cnt, half, False, rtype == 0)
+        for s in range(self.mappings[mi].coupling_steps - 1, -1, -1):
+            var mb = self.mappings[mi].magnitude[s] * rstride
+            var ab = self.mappings[mi].angle[s] * rstride
+            for i in range(half):
+                var m = self.resid[mb + i]
+                var a = self.resid[ab + i]
+                var nm: Float32
+                var na: Float32
+                if m > 0.0:
+                    if a > 0.0:
+                        nm = m; na = m - a
+                    else:
+                        na = m; nm = m + a
+                else:
+                    if a > 0.0:
+                        nm = m; na = m + a
+                    else:
+                        na = m; nm = m - a
+                self.resid[mb + i] = nm
+                self.resid[ab + i] = na
+
+        var left_start: Int
+        var left_end: Int
+        var right_start: Int
+        var right_end: Int
+        var left_long: Bool
+        var right_long: Bool
+        if blockflag != 0 and prev_flag == 0:
+            left_start = n // 4 - self.bs0 // 4
+            left_end = n // 4 + self.bs0 // 4
+            left_long = False
+        else:
+            left_start = 0
+            left_end = half
+            left_long = blockflag != 0
+        if blockflag != 0 and next_flag == 0:
+            right_start = (n * 3) // 4 - self.bs0 // 4
+            right_end = (n * 3) // 4 + self.bs0 // 4
+            right_long = False
+        else:
+            right_start = half
+            right_end = n
+            right_long = blockflag != 0
+        for ch in range(nch):
+            var cb = ch * self.bs1
+            if not self.nonzero[ch]:
+                for i in range(n):
+                    self.cur[cb + i] = 0.0
+                continue
+            var sm = self.mappings[mi].mux[ch]
+            var fi = self.mappings[mi].submap_floor[sm]
+            self._floor1_curve(fi, ch, half)
+            for i in range(half):
+                self.resid[ch * rstride + i] *= self.floor_buf[i]
+            if blockflag != 0:
+                self.imdct1.run(self.resid, ch * rstride, self.cur, cb)
+            else:
+                self.imdct0.run(self.resid, ch * rstride, self.cur, cb)
+            for i in range(n):
+                var w: Float32
+                if i < left_start or i >= right_end:
+                    w = 0.0
+                elif i < left_end:
+                    w = self.win1[i - left_start] if left_long else self.win0[i - left_start]
+                elif i < right_start:
+                    w = 1.0
+                else:
+                    var k = right_end - 1 - i
+                    w = self.win1[k] if right_long else self.win0[k]
+                self.cur[cb + i] *= w
+
+        var produced = 0
+        if self.prev_n > 0:
+            var pn = self.prev_n
+            var count = pn // 4 + n // 4
+            var need = (out_frame_offset + count) * nch
+            if len(out_buf) < need:
+                out_buf.resize(need, Float32(0.0))
+            var dst = out_frame_offset * nch
+            for p in range(count):
+                var pi = p + pn // 2
+                var ci = p - pn // 4 + n // 4
+                for ch in range(nch):
+                    var v = Float32(0.0)
+                    if pi < pn:
+                        v += self.prev[ch * self.bs1 + pi]
+                    if ci >= 0 and ci < n:
+                        v += self.cur[ch * self.bs1 + ci]
+                    out_buf[dst] = v
+                    dst += 1
+            produced = count
+        for ch in range(nch):
+            for i in range(n):
+                self.prev[ch * self.bs1 + i] = self.cur[ch * self.bs1 + i]
+        self.prev_n = n
+        return produced
+
 
 def _is_vorbis_sig(data: List[UInt8], start: Int) -> Bool:
     return (
@@ -1350,8 +1658,8 @@ def decode_ogg_vorbis_f32(src: List[UInt8]) -> VorbisPcmF32:
     if not dec.parse_ident(pk.data, pk.starts[0], pk.lens[0]):
         res.error = dec.error
         return res^
-    if pk.lens[1] < 7 or pk.data[pk.starts[1]] != 3 or not _is_vorbis_sig(pk.data, pk.starts[1]):
-        res.error = "vorbis: bad comment header"
+    if not dec.parse_comment(pk.data, pk.starts[1], pk.lens[1]):
+        res.error = dec.error
         return res^
     if not dec.parse_setup(pk.data, pk.starts[2], pk.lens[2]):
         res.error = dec.error
@@ -1408,3 +1716,490 @@ def decode_ogg_vorbis(src: List[UInt8]) -> VorbisClip:
         clip.samples.append(Int16(r))
     clip.valid = True
     return clip^
+
+
+# ==============================================================================
+# Disk-Streamed Multi-Channel Ogg Vorbis Cursor (Bounded-Memory `pread`)
+# ==============================================================================
+
+comptime _VORBIS_IO_BUF_BYTES: Int = 16384
+
+
+def _vorbis_pread(fd: Int, dst_addr: Int, count: Int, offset: Int) -> Int:
+    var done = 0
+    while done < count:
+        var got = Int(
+            external_call["pread", Int64](
+                Int32(fd), dst_addr + done, Int64(count - done), Int64(offset + done)
+            )
+        )
+        if got < 0:
+            var err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+            if err == 4:
+                continue
+            return done
+        if got == 0:
+            return done
+        done += got
+    return done
+
+
+def _ogg_page_crc(buf: List[UInt8], p: Int, page_len: Int, crc: List[UInt32]) -> UInt32:
+    var c = UInt32(0)
+    for i in range(page_len):
+        var byte = buf[p + i]
+        if i >= 22 and i < 26:
+            byte = 0
+        c = (c << 8) ^ crc[Int(((c >> 24) & 0xFF) ^ UInt32(byte))]
+    return c
+
+
+def _ogg_le64(buf: List[UInt8], o: Int) -> Int64:
+    var g = Int64(0)
+    for i in range(8):
+        g |= Int64(buf[o + i]) << Int64(8 * i)
+    return g
+
+
+struct VorbisStreamCursor(Movable):
+    """Bounded-memory incremental `pread(2)` Ogg Vorbis streaming decoder with granule bisection seek
+    and pre-allocated scratch buffers (supports 1/2/4/6 channels, zero full-file RAM buffering)."""
+    var valid: Bool
+    var fd: Int
+    var region_start: Int
+    var region_end: Int
+    var checksums_offset: Int
+    var cached_page: Int
+    var page_buffer: List[UInt8]
+    var crc_expected: List[UInt8]
+    var crc_error: Bool
+    var audio_start_offset: Int
+    var file_pos: Int
+    var serial: UInt32
+    var channels: Int
+    var sample_rate: Int
+    var total_frames: Int
+    var loop_start: Int
+    var loop_length: Int
+    var cur_frame: Int
+    var eof_reached: Bool
+    var dec: VorbisDecoder
+    var crc: List[UInt32]
+    # Bounded pre-allocated I/O, packet & PCM scratch buffers
+    var io_buf: List[UInt8]
+    var io_len: Int
+    var io_pos: Int
+    var page_nseg: Int
+    var page_seg_idx: Int
+    var page_body_pos: Int
+    var page_granule: Int64
+    var page_eos: Bool
+    var page_cont: Bool
+    var in_packet: Bool
+    var pkt_buf: List[UInt8]
+    var pkt_len: Int
+    var pcm_buf: List[Float32]
+    var pcm_frames: Int
+    var pcm_read_pos: Int
+
+    def __init__(out self):
+        self.valid = False
+        self.fd = -1
+        self.region_start = 0
+        self.region_end = 0
+        self.checksums_offset = -1
+        self.cached_page = -1
+        self.page_buffer = List[UInt8]()
+        self.crc_expected = List[UInt8](length=8, fill=0)
+        self.crc_error = False
+        self.audio_start_offset = 0
+        self.file_pos = 0
+        self.serial = 0
+        self.channels = 0
+        self.sample_rate = 0
+        self.total_frames = 0
+        self.loop_start = -1
+        self.loop_length = -1
+        self.cur_frame = 0
+        self.eof_reached = False
+        self.dec = VorbisDecoder()
+        self.crc = _crc_table()
+        self.io_buf = List[UInt8](length=_VORBIS_IO_BUF_BYTES * 2, fill=0)
+        self.io_len = 0
+        self.io_pos = 0
+        self.page_nseg = 0
+        self.page_seg_idx = 0
+        self.page_body_pos = 0
+        self.page_granule = -1
+        self.page_eos = False
+        self.page_cont = False
+        self.in_packet = False
+        self.pkt_buf = List[UInt8](capacity=8192)
+        self.pkt_len = 0
+        self.pcm_buf = List[Float32]()
+        self.pcm_frames = 0
+        self.pcm_read_pos = 0
+
+    def _read_verified(mut self, dst_addr: Int, count: Int, offset: Int) -> Int:
+        """Reads `[offset, offset + count)` from `self.fd`, enforcing `.flpk` 64 KiB CRC-64-ECMA
+        page checksums whenever `self.checksums_offset >= 0`."""
+        if offset < self.region_start or count <= 0 or offset > self.region_end - count:
+            return 0
+        if self.checksums_offset < 0:
+            return _vorbis_pread(self.fd, dst_addr, count, offset)
+        if len(self.page_buffer) < AUDIO_STREAM_PAGE_BYTES:
+            self.page_buffer.resize(AUDIO_STREAM_PAGE_BYTES, 0)
+        var done = 0
+        while done < count:
+            var rel = offset + done - self.region_start
+            var index = rel // AUDIO_STREAM_PAGE_BYTES
+            var base = self.region_start + index * AUDIO_STREAM_PAGE_BYTES
+            var size = min(AUDIO_STREAM_PAGE_BYTES, self.region_end - base)
+            if self.cached_page != index:
+                self.cached_page = -1
+                var exp_addr = Int(self.crc_expected.unsafe_ptr())
+                var page_addr = Int(self.page_buffer.unsafe_ptr())
+                if (
+                    _vorbis_pread(self.fd, exp_addr, 8, self.checksums_offset + index * 8) != 8
+                    or _vorbis_pread(self.fd, page_addr, size, base) != size
+                    or crc64_ecma_ptr(page_addr, size, 0) != _ptr_u64(exp_addr, 0)
+                ):
+                    self.crc_error = True
+                    return done
+                self.cached_page = index
+            var page_pos = rel % AUDIO_STREAM_PAGE_BYTES
+            var take = min(count - done, size - page_pos)
+            _ = external_call["memcpy", Int](dst_addr + done, Int(self.page_buffer.unsafe_ptr()) + page_pos, take)
+            done += take
+        return done
+
+    def _refill_io(mut self) -> Bool:
+        if self.io_pos > 0:
+            var rem = self.io_len - self.io_pos
+            for i in range(rem):
+                self.io_buf[i] = self.io_buf[self.io_pos + i]
+            self.io_len = rem
+            self.io_pos = 0
+        var space = len(self.io_buf) - self.io_len
+        var avail = self.region_end - self.file_pos
+        var want = min(space, avail)
+        if want <= 0:
+            return self.io_len > 0
+        var got = self._read_verified(Int(self.io_buf.unsafe_ptr()) + self.io_len, want, self.file_pos)
+        self.file_pos += got
+        self.io_len += got
+        return got > 0 or self.io_len > 0
+
+    def _next_page(mut self, match_serial: Bool) -> Bool:
+        """Advances to the next valid CRC-checked Ogg page in `io_buf`."""
+        while True:
+            if self.io_len - self.io_pos < 27:
+                if not self._refill_io() or self.io_len - self.io_pos < 27:
+                    return False
+            # Scan for "OggS"
+            var found = -1
+            var limit = self.io_len - 4
+            for p in range(self.io_pos, limit + 1):
+                if (
+                    self.io_buf[p] == 79 and self.io_buf[p + 1] == 103
+                    and self.io_buf[p + 2] == 103 and self.io_buf[p + 3] == 83
+                ):
+                    found = p
+                    break
+            if found < 0:
+                self.io_pos = max(self.io_pos, self.io_len - 3)
+                if not self._refill_io():
+                    return False
+                continue
+            self.io_pos = found
+            if self.io_len - self.io_pos < 27:
+                if not self._refill_io() or self.io_len - self.io_pos < 27:
+                    return False
+            var nseg = Int(self.io_buf[self.io_pos + 26])
+            if self.io_len - self.io_pos < 27 + nseg:
+                if not self._refill_io() or self.io_len - self.io_pos < 27 + nseg:
+                    return False
+            var body = 0
+            for i in range(nseg):
+                body += Int(self.io_buf[self.io_pos + 27 + i])
+            var page_len = 27 + nseg + body
+            if page_len > len(self.io_buf):
+                self.io_buf.resize(page_len + _VORBIS_IO_BUF_BYTES, 0)
+            while self.io_len - self.io_pos < page_len:
+                var prev_len = self.io_len
+                _ = self._refill_io()
+                if self.io_len == prev_len:
+                    return False
+            var want = _le32u(self.io_buf, self.io_pos + 22)
+            if self.io_buf[self.io_pos + 4] != 0 or _ogg_page_crc(self.io_buf, self.io_pos, page_len, self.crc) != want:
+                self.io_pos += 1
+                continue
+            var sn = _le32u(self.io_buf, self.io_pos + 14)
+            var htype = self.io_buf[self.io_pos + 5]
+            if not match_serial:
+                if (htype & 2) == 0:
+                    self.io_pos += page_len
+                    continue
+                self.serial = sn
+            elif sn != self.serial:
+                self.io_pos += page_len
+                continue
+            self.page_nseg = nseg
+            self.page_seg_idx = 0
+            self.page_body_pos = self.io_pos + 27 + nseg
+            self.page_granule = _ogg_le64(self.io_buf, self.io_pos + 6)
+            self.page_eos = (htype & 4) != 0
+            self.page_cont = (htype & 1) != 0
+            return True
+
+    def _next_packet(mut self, match_serial: Bool) -> Bool:
+        """Reassembles the next complete Ogg packet into reusable `self.pkt_buf[0:self.pkt_len]`."""
+        self.pkt_len = 0
+        self.in_packet = False
+        while True:
+            if self.page_seg_idx >= self.page_nseg:
+                if self.page_eos:
+                    self.eof_reached = True
+                    return False
+                if not self._next_page(match_serial):
+                    self.eof_reached = True
+                    return False
+                if self.page_cont and not self.in_packet:
+                    # Skip orphaned continuation segment
+                    while self.page_seg_idx < self.page_nseg:
+                        var lace = Int(self.io_buf[self.io_pos + 27 + self.page_seg_idx])
+                        self.page_body_pos += lace
+                        self.page_seg_idx += 1
+                        if lace < 255:
+                            break
+                    if self.page_seg_idx >= self.page_nseg:
+                        self.io_pos = self.page_body_pos
+                        continue
+                elif not self.page_cont and self.in_packet:
+                    self.pkt_len = 0
+                    self.in_packet = False
+            while self.page_seg_idx < self.page_nseg:
+                var lace = Int(self.io_buf[self.io_pos + 27 + self.page_seg_idx])
+                self.page_seg_idx += 1
+                self.in_packet = True
+                if self.pkt_len + lace > len(self.pkt_buf):
+                    self.pkt_buf.resize(max(self.pkt_len + lace, len(self.pkt_buf) * 2 + 256), 0)
+                for k in range(lace):
+                    self.pkt_buf[self.pkt_len + k] = self.io_buf[self.page_body_pos + k]
+                self.pkt_len += lace
+                self.page_body_pos += lace
+                if lace < 255:
+                    self.in_packet = False
+                    if self.page_seg_idx >= self.page_nseg:
+                        self.io_pos = self.page_body_pos
+                    return True
+            self.io_pos = self.page_body_pos
+
+    def _scan_last_granule(mut self) -> Int64:
+        """Reads at most the final 64 KiB of the region to find the stream's exact total frame count."""
+        var tail_len = min(65536, self.region_end - self.region_start)
+        if tail_len < 27:
+            return -1
+        var tail_off = self.region_end - tail_len
+        var tail = List[UInt8](length=tail_len, fill=0)
+        var got = self._read_verified(Int(tail.unsafe_ptr()), tail_len, tail_off)
+        var best = Int64(-1)
+        var p = 0
+        while p + 27 <= got:
+            if tail[p] == 79 and tail[p + 1] == 103 and tail[p + 2] == 103 and tail[p + 3] == 83:
+                var nseg = Int(tail[p + 26])
+                if p + 27 + nseg <= got:
+                    var body = 0
+                    for i in range(nseg):
+                        body += Int(tail[p + 27 + i])
+                    var plen = 27 + nseg + body
+                    if p + plen <= got and tail[p + 4] == 0:
+                        var sn = _le32u(tail, p + 14)
+                        if sn == self.serial and _ogg_page_crc(tail, p, plen, self.crc) == _le32u(tail, p + 22):
+                            var g = _ogg_le64(tail, p + 6)
+                            if g >= 0:
+                                best = g
+                            p += plen
+                            continue
+            p += 1
+        return best
+
+    def open_region(
+        mut self, fd: Int, region_start: Int, region_end: Int, checksums_offset: Int = -1
+    ) -> Bool:
+        """Initializes streaming decode from an open `fd` over `[region_start, region_end)`."""
+        self.valid = False
+        self.fd = fd
+        self.region_start = region_start
+        self.region_end = region_end
+        self.checksums_offset = checksums_offset
+        self.cached_page = -1
+        self.crc_error = False
+        if checksums_offset >= 0 and len(self.page_buffer) < AUDIO_STREAM_PAGE_BYTES:
+            self.page_buffer.resize(AUDIO_STREAM_PAGE_BYTES, 0)
+        self.file_pos = region_start
+        self.io_len = 0
+        self.io_pos = 0
+        self.page_nseg = 0
+        self.page_seg_idx = 0
+        self.page_eos = False
+        self.eof_reached = False
+        self.cur_frame = 0
+        self.pcm_frames = 0
+        self.pcm_read_pos = 0
+        self.dec = VorbisDecoder()
+
+        # Packet 0: identification header
+        if not self._next_packet(False):
+            return False
+        if not self.dec.parse_ident(self.pkt_buf, 0, self.pkt_len):
+            return False
+        # Packet 1: comment header
+        if not self._next_packet(True):
+            return False
+        if not self.dec.parse_comment(self.pkt_buf, 0, self.pkt_len):
+            return False
+        # Packet 2: setup header
+        if not self._next_packet(True):
+            return False
+        if not self.dec.parse_setup(self.pkt_buf, 0, self.pkt_len):
+            return False
+
+        self.channels = self.dec.channels
+        self.sample_rate = self.dec.sample_rate
+        self.loop_start = Int(self.dec.loop_start)
+        self.loop_length = Int(self.dec.loop_length)
+        # Byte offset immediately after header pages
+        self.audio_start_offset = self.file_pos - (self.io_len - self.io_pos)
+        var last_g = self._scan_last_granule()
+        self.total_frames = Int(last_g) if last_g > 0 else 0
+        self.pcm_buf = List[Float32](length=self.dec.bs1 * self.channels, fill=Float32(0.0))
+        self.valid = self.channels >= 1 and self.channels <= 8 and self.sample_rate > 0 and not self.crc_error
+        return self.valid
+
+    def seek_frame(mut self, target_frame: Int) -> Bool:
+        """Seeks to `target_frame` via Ogg page granule-position bisection search (O(log N) preads)."""
+        if not self.valid:
+            return False
+        var goal = max(0, target_frame)
+        if self.total_frames > 0 and goal >= self.total_frames:
+            goal = max(0, self.total_frames - 1)
+
+        var lo = self.audio_start_offset
+        var hi = self.region_end
+        var best_off = self.audio_start_offset
+        var best_gran = Int64(0)
+
+        if goal > 0 and hi > lo + 4096:
+            var probe = List[UInt8](length=8192, fill=0)
+            for _ in range(18):
+                if hi - lo <= 4096:
+                    break
+                var mid = lo + (hi - lo) // 2
+                var want = min(8192, self.region_end - mid)
+                var got = self._read_verified(Int(probe.unsafe_ptr()), want, mid)
+                if self.crc_error:
+                    return False
+                var page_off = -1
+                var page_g = Int64(-1)
+                var p = 0
+                while p + 27 <= got:
+                    if probe[p] == 79 and probe[p + 1] == 103 and probe[p + 2] == 103 and probe[p + 3] == 83:
+                        var nseg = Int(probe[p + 26])
+                        if p + 27 + nseg <= got:
+                            var body = 0
+                            for i in range(nseg):
+                                body += Int(probe[p + 27 + i])
+                            var plen = 27 + nseg + body
+                            if p + plen <= got and probe[p + 4] == 0:
+                                if _le32u(probe, p + 14) == self.serial and _ogg_page_crc(probe, p, plen, self.crc) == _le32u(probe, p + 22):
+                                    var g = _ogg_le64(probe, p + 6)
+                                    if g >= 0:
+                                        page_off = mid + p
+                                        page_g = g
+                                        break
+                    p += 1
+                if page_off < 0:
+                    hi = mid
+                    continue
+                if page_g <= Int64(goal):
+                    best_off = page_off
+                    best_gran = page_g
+                    lo = page_off + 1
+                else:
+                    hi = page_off
+
+        self.file_pos = best_off
+        self.io_len = 0
+        self.io_pos = 0
+        self.page_nseg = 0
+        self.page_seg_idx = 0
+        self.page_eos = False
+        self.eof_reached = False
+        self.in_packet = False
+        self.pcm_frames = 0
+        self.pcm_read_pos = 0
+        self.dec.reset_overlap()
+        self.cur_frame = Int(best_gran) if best_off > self.audio_start_offset else 0
+
+        # Decode forward until we reach `goal`
+        var skip = max(0, goal - self.cur_frame)
+        while skip > 0:
+            if self.pcm_read_pos >= self.pcm_frames:
+                if not self._decode_next_chunk():
+                    break
+            var avail = self.pcm_frames - self.pcm_read_pos
+            var take = min(skip, avail)
+            self.pcm_read_pos += take
+            self.cur_frame += take
+            skip -= take
+        return True
+
+    def _decode_next_chunk(mut self) -> Bool:
+        self.pcm_frames = 0
+        self.pcm_read_pos = 0
+        while self.pcm_frames == 0:
+            if not self._next_packet(True):
+                return False
+            self.pcm_frames = self.dec.decode_packet_into(self.pkt_buf, 0, self.pkt_len, self.pcm_buf, 0)
+        if self.total_frames > 0 and self.cur_frame + self.pcm_frames > self.total_frames:
+            self.pcm_frames = max(0, self.total_frames - self.cur_frame)
+        return self.pcm_frames > 0
+
+    def read_frames(mut self, mut dst: List[Float32], max_frames: Int) -> Int:
+        """Decodes up to `max_frames` interleaved multi-channel float frames into `dst` (zero alloc
+        when `len(dst) >= max_frames * channels`). Returns exact frames decoded."""
+        if not self.valid or max_frames <= 0:
+            return 0
+        var nch = self.channels
+        if len(dst) < max_frames * nch:
+            dst.resize(max_frames * nch, Float32(0.0))
+        var done = 0
+        while done < max_frames:
+            if self.pcm_read_pos >= self.pcm_frames:
+                if not self._decode_next_chunk():
+                    break
+            var avail = self.pcm_frames - self.pcm_read_pos
+            var take = min(max_frames - done, avail)
+            var src_off = self.pcm_read_pos * nch
+            var dst_off = done * nch
+            var n_samp = take * nch
+            for i in range(n_samp):
+                dst[dst_off + i] = self.pcm_buf[src_off + i]
+            self.pcm_read_pos += take
+            self.cur_frame += take
+            done += take
+        return done
+
+
+def probe_vorbis_region_fd(
+    fd: Int, region_start: Int, region_end: Int, checksums_offset: Int = -1
+) -> Tuple[Bool, Int, Int, Int, Int, Int]:
+    """Probes an Ogg Vorbis header + final granule from `fd` without decoding audio packets.
+    Returns `(valid, channels, sample_rate, total_frames, loop_start, loop_length)`."""
+    var cur = VorbisStreamCursor()
+    if not cur.open_region(fd, region_start, region_end, checksums_offset):
+        return (False, 0, 0, 0, -1, -1)
+    if cur.crc_error:
+        return (False, 0, 0, 0, -1, -1)
+    return (True, cur.channels, cur.sample_rate, cur.total_frames, cur.loop_start, cur.loop_length)

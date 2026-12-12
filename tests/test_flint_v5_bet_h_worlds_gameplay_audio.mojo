@@ -1,0 +1,817 @@
+"""Bet H Comprehensive Verification Suite.
+
+Covers Living Worlds PCG (`terrain_graph`, `grammar_wfc`, `world_recipe`),
+commercial `flint.gameplay` kit (`combat`, `dialogue_quest`, `inventory_save`),
+parkour traversal (`flint.traversal.parkour`), 3D Voronoi structural destruction
+(`flint.physics.destruction`), and adaptive spatial audio (`ambisonics`,
+`convolution`, `acoustics` portal diffraction, `biome_soundscape`).
+"""
+from std.collections import List
+from std.math import abs, isfinite, sin, sqrt
+from std.testing import assert_equal, assert_false, assert_true
+
+from flint.core.math import Quat, Vec3
+from flint.core.serial import BlobReader, BlobWriter
+from flint.assets.json import parse_json
+from flint.assets.model import NativeMesh
+from flint.devtools.tweaks import TweakPanel
+from flint.scene.scene import ComponentRegistry
+from flint.physics.bvh import Bvh8MeshCollider
+from flint.physics.character import CharacterController
+from flint.physics.vehicle import VehicleChassis
+from flint.physics.world import PhysicsWorld
+from flint.anim.neural_motion import NeuralInbetweenComponent
+
+from flint.procedural.terrain_graph import (
+    HydraulicErosionConfig,
+    SplineNetworkGraph,
+    TerrainField,
+    TerrainSpline,
+    ThermalErosionConfig,
+)
+from flint.procedural.grammar_wfc import (
+    BuildingStyle,
+    FACE_NEG_X,
+    FACE_NEG_Y,
+    FACE_NEG_Z,
+    FACE_POS_X,
+    FACE_POS_Y,
+    FACE_POS_Z,
+    SOCK_GROUND,
+    ScopeBox,
+    WFC_ROLE_HOUSE,
+    WfcGrid3D,
+    WfcTileDef,
+    WfcTileSet,
+    build_wfc_settlement_mesh,
+    synthesize_split_grammar_building,
+)
+from flint.procedural.world_recipe import (
+    RECIPE_OP_BIOME_SCATTER,
+    RECIPE_OP_SDF_PROP,
+    RECIPE_OP_SPLINE_CARVE,
+    RECIPE_OP_TERRAIN,
+    RECIPE_OP_WEATHERING,
+    RECIPE_OP_WFC_SETTLEMENT,
+    WorldRecipeGraph,
+)
+from flint.gameplay import (
+    COND_FLAG_TRUE,
+    COND_HAS_ITEM,
+    CombatStateComponent,
+    DMG_FIRE,
+    DMG_PHYSICAL,
+    DialogueChoice,
+    DialogueGraph,
+    DialogueNode,
+    DialogueRunner,
+    EQUIP_SLOT_WEAPON,
+    GameplayCondition,
+    GameplayEffect,
+    GameplaySaveSnapshot,
+    HitboxComponent,
+    HurtboxComponent,
+    InventoryComponent,
+    ItemCatalog,
+    ItemDef,
+    QUEST_ACTIVE,
+    QUEST_COMPLETED,
+    QUEST_LOCKED,
+    QuestDef,
+    QuestLogComponent,
+    SaveSlotManager,
+    evaluate_combat_hit,
+    register_gameplay_codecs,
+    step_combat_tick,
+)
+from flint.traversal import (
+    PARKOUR_LEDGE_MANTLE,
+    PARKOUR_VAULT,
+    PARKOUR_WALL_RUN_RIGHT,
+    ParkourSolver,
+)
+from flint.physics.destruction import fracture_box_voronoi
+from flint.audio.foley import FOLEY_MAT_STONE, ModalFoleyBank
+from flint.audio.ambisonics import FoaBus, FoaDecoder, FoaRotator
+from flint.audio.convolution import (
+    PartitionedConvolver,
+    StereoPartitionedConvolver,
+    synthesize_procedural_room_ir,
+)
+from flint.audio.acoustics import (
+    AcousticMaterialTable,
+    AcousticPortal,
+    MAT_CONCRETE,
+    evaluate_emitter_acoustics,
+    evaluate_portal_diffraction,
+)
+from flint.audio.biome_soundscape import (
+    BiomeSoundscapeGenerator,
+    BiomeWeatherState,
+    VehicleSoundscapeGenerator,
+)
+
+
+def _append_wall_quad(
+    mut verts: List[Vec3],
+    mut indices: List[Int32],
+    mut mats: List[UInt16],
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    d: Vec3,
+    mat_id: UInt16,
+):
+    var base = Int32(len(verts))
+    verts.append(a)
+    verts.append(b)
+    verts.append(c)
+    verts.append(d)
+    indices.append(base)
+    indices.append(base + 1)
+    indices.append(base + 2)
+    indices.append(base)
+    indices.append(base + 2)
+    indices.append(base + 3)
+    mats.append(mat_id)
+    mats.append(mat_id)
+
+
+def test_terrain_erosion_and_spline_carving() raises:
+    var tf = TerrainField.from_procedural_noise(32, 32, 2.0, 14.0, 0.04, 0.35, 42)
+    var mass0 = tf.total_mass()
+
+    # 1. Hydraulic erosion mass conservation
+    var hcfg = HydraulicErosionConfig()
+    hcfg.num_droplets = 1200
+    hcfg.max_lifetime = 32
+    hcfg.seed = 99
+    var hstats = tf.erode_hydraulic(hcfg)
+    assert_true(hstats.steps_executed > 0)
+    assert_true(hstats.total_eroded > 0.0)
+    assert_true(hstats.total_deposited > 0.0)
+    assert_true(abs(hstats.mass_delta) < 1.0e-2)
+    assert_true(abs(tf.total_mass() - mass0) < 1.0e-2)
+
+    # 2. Thermal talus erosion mass conservation
+    var tcfg = ThermalErosionConfig()
+    tcfg.iterations = 10
+    tcfg.talus_angle_deg = 22.0
+    var tstats = tf.erode_thermal(tcfg)
+    assert_true(tstats.steps_executed == 10)
+    assert_true(abs(tstats.mass_delta) < 1.0e-2)
+    assert_true(abs(tf.total_mass() - mass0) < 2.0e-2)
+
+    # 3. Spline river + crossing road carver + auto-bridge + biome exclusion masks
+    var net = SplineNetworkGraph()
+    var river_pts = List[Vec3]()
+    river_pts.append(Vec3(30.0, 0.0, 4.0))
+    river_pts.append(Vec3(30.0, 0.0, 22.0))
+    river_pts.append(Vec3(32.0, 0.0, 42.0))
+    river_pts.append(Vec3(32.0, 0.0, 58.0))
+    _ = net.add_spline(TerrainSpline.river(1, river_pts^, 3.0, 2.0, 2.5))
+
+    var road_pts = List[Vec3]()
+    road_pts.append(Vec3(6.0, 0.0, 30.0))
+    road_pts.append(Vec3(22.0, 0.0, 30.0))
+    road_pts.append(Vec3(40.0, 0.0, 32.0))
+    road_pts.append(Vec3(56.0, 0.0, 32.0))
+    _ = net.add_spline(TerrainSpline.road(2, road_pts^, 2.4, 2.0, 1.4))
+
+    var carved = net.carve(tf)
+    assert_true(carved.river_water_mesh.triangle_count() > 0)
+    assert_true(carved.road_mesh.triangle_count() > 0)
+    assert_true(carved.bridge_count >= 1)
+    assert_true(carved.bridge_mesh.triangle_count() > 0)
+    assert_true(len(carved.exclusion_zones) > 4)
+    assert_true(carved.heightfield.nx == 32 and carved.heightfield.nz == 32)
+
+    # Verify exclusion zones actually block points right on the crossing
+    var blocked_crossing = False
+    for i in range(len(carved.exclusion_zones)):
+        if carved.exclusion_zones[i].contains(Vec3(31.0, 0.0, 31.0)):
+            blocked_crossing = True
+            break
+    assert_true(blocked_crossing)
+
+    var tmesh = tf.to_native_mesh()
+    assert_equal(tmesh.vertex_count(), 32 * 32)
+    assert_equal(tmesh.triangle_count(), 31 * 31 * 2)
+    print("[PASS] test_terrain_erosion_and_spline_carving")
+
+
+def test_wfc_backtracking_and_split_grammar() raises:
+    # 1. Full 3D settlement preset solve + adjacency validity + mesh/proxy/exclusion emission
+    var ts = WfcTileSet.settlement_preset()
+    var grid = WfcGrid3D(4, 2, 4, ts)
+    var res = grid.solve(2026, 512)
+    assert_true(res.solved)
+    assert_true(grid.verify_adjacency(res))
+    var proxies = grid.to_layout_proxies(res, Vec3(), 6.0, 4.0)
+    var zones = grid.to_exclusion_zones(res, Vec3(), 6.0, 4.0)
+    assert_true(len(proxies) > 0)
+    assert_equal(len(proxies), len(zones))
+    var smesh = build_wfc_settlement_mesh(grid, res, Vec3(), 6.0, 4.0)
+    assert_true(smesh.triangle_count() > 20)
+
+    # 2. Explicit backtracking verification with a 2x2 arc-consistent cycle trap:
+    #    Every high-weight tile has local 1-hop support so initial AC-3 leaves all alive,
+    #    but collapsing T0 forces T1 at (1,0) and T2 at (0,1), which contradict at (1,1).
+    #    The solver MUST backtrack (backtracks >= 1), ban T0, and recover the valid U solution!
+    var bt_ts = WfcTileSet()
+    # 0: U (low weight universal safe tile)
+    bt_ts.add_tile(WfcTileDef.make(0, "U", 0, 0, 0, 0, 0, 0, 0.01, True, False, 0, WFC_ROLE_HOUSE), False)
+    # 1: T0 (+X=1, +Z=2, high weight trap)
+    bt_ts.add_tile(WfcTileDef.make(1, "T0", 1, 9, 0, 0, 2, 9, 100.0, True, False, 0, WFC_ROLE_HOUSE), False)
+    # 2: T1 (-X=1, +Z=3)
+    bt_ts.add_tile(WfcTileDef.make(2, "T1", 9, 1, 0, 0, 3, 9, 100.0, True, False, 0, WFC_ROLE_HOUSE), False)
+    # 3: T2 (+X=4, -Z=2)
+    bt_ts.add_tile(WfcTileDef.make(3, "T2", 4, 9, 0, 0, 9, 2, 100.0, True, False, 0, WFC_ROLE_HOUSE), False)
+    # 4: T3a (-X=5, -Z=3) & 5: T3b (-X=4, -Z=6) -> neither matches both T1(+Z=3) and T2(+X=4)!
+    bt_ts.add_tile(WfcTileDef.make(4, "T3a", 9, 5, 0, 0, 9, 3, 100.0, True, False, 0, WFC_ROLE_HOUSE), False)
+    bt_ts.add_tile(WfcTileDef.make(5, "T3b", 9, 4, 0, 0, 9, 6, 100.0, True, False, 0, WFC_ROLE_HOUSE), False)
+    # 6: T1b (-X=7, +Z=6), 7: T2b (+X=5, -Z=8), 8: T0b (+X=7, +Z=8) complete 1-hop AC-3 support
+    #    for EVERY tile on all 4 edges, while swapped diagonal parity makes all non-U 2x2 cycles UNSAT!
+    bt_ts.add_tile(WfcTileDef.make(6, "T1b", 9, 7, 0, 0, 6, 9, 50.0, True, False, 0, WFC_ROLE_HOUSE), False)
+    bt_ts.add_tile(WfcTileDef.make(7, "T2b", 5, 9, 0, 0, 9, 8, 50.0, True, False, 0, WFC_ROLE_HOUSE), False)
+    bt_ts.add_tile(WfcTileDef.make(8, "T0b", 7, 9, 0, 0, 8, 9, 50.0, True, False, 0, WFC_ROLE_HOUSE), False)
+    var bt_grid = WfcGrid3D(2, 1, 2, bt_ts)
+    var bt_res = bt_grid.solve(7, 128)
+    assert_true(bt_res.solved)
+    assert_true(bt_res.backtracks >= 1)
+    assert_true(bt_grid.verify_adjacency(bt_res))
+
+    # 3. Split-grammar architectural synthesizer
+    var style = BuildingStyle()
+    style.stories = 3
+    style.use_arcade_ground = True
+    style.use_mullion_facade = True
+    style.roof_pitch_height = 2.0
+    var b_out = synthesize_split_grammar_building(ScopeBox(Vec3(10.0, 2.0, -5.0), Vec3(8.0, 10.8, 6.0), 0.35), style, 42)
+    assert_true(b_out.mesh.triangle_count() > 40)
+    assert_equal(len(b_out.weathering_splats), b_out.mesh.vertex_count())
+    assert_true(b_out.exclusion_zone.contains(Vec3(10.0, 4.0, -5.0)))
+    assert_equal(b_out.layout_proxy.entity_id, 42)
+    print("[PASS] test_wfc_backtracking_and_split_grammar")
+
+
+def test_world_recipe_dag_caching_and_tweak_panel() raises:
+    var g = WorldRecipeGraph()
+    var n_terrain = g.add_node("terrain", RECIPE_OP_TERRAIN, 101)
+    _ = g.set_param(n_terrain, "grid_size", 16.0, 8.0, 64.0, 4.0)
+    _ = g.set_param(n_terrain, "height_scale", 8.0, 1.0, 40.0, 0.5)
+    _ = g.set_param(n_terrain, "erosion_droplets", 200.0, 0.0, 2000.0, 50.0)
+    _ = g.set_param(n_terrain, "thermal_iters", 2.0, 0.0, 16.0, 1.0)
+
+    var r_pts = List[Vec3]()
+    r_pts.append(Vec3(14.0, 0.0, 2.0))
+    r_pts.append(Vec3(14.0, 0.0, 28.0))
+    _ = g.splines.add_spline(TerrainSpline.river(1, r_pts^, 2.2, 1.5, 1.8))
+
+    var in_spline = List[Int]()
+    in_spline.append(n_terrain)
+    var n_spline = g.add_node("splines", RECIPE_OP_SPLINE_CARVE, 102, in_spline)
+
+    var n_sdf = g.add_node("arch_prop", RECIPE_OP_SDF_PROP, 103)
+    _ = g.set_param(n_sdf, "resolution", 10.0, 8.0, 24.0, 2.0)
+    _ = g.set_param(n_sdf, "radius", 1.2, 0.5, 4.0, 0.1)
+
+    var n_wfc = g.add_node("village", RECIPE_OP_WFC_SETTLEMENT, 104)
+    _ = g.set_param(n_wfc, "grid_x", 3.0, 2.0, 8.0, 1.0)
+    _ = g.set_param(n_wfc, "grid_y", 2.0, 1.0, 4.0, 1.0)
+    _ = g.set_param(n_wfc, "grid_z", 3.0, 2.0, 8.0, 1.0)
+
+    var in_biome = List[Int]()
+    in_biome.append(n_spline)
+    in_biome.append(n_wfc)
+    var n_biome = g.add_node("forest", RECIPE_OP_BIOME_SCATTER, 105, in_biome)
+    _ = g.set_param(n_biome, "density_scale", 1.0, 0.2, 3.0, 0.1)
+
+    var in_weather = List[Int]()
+    in_weather.append(n_sdf)
+    var n_weather = g.add_node("weathering", RECIPE_OP_WEATHERING, 106, in_weather)
+    _ = g.set_param(n_weather, "moss_strength", 0.7, 0.0, 1.0, 0.05)
+
+    # First cook: all 6 nodes recompute
+    var out1 = g.evaluate()
+    assert_equal(out1.nodes_recomputed, 6)
+    assert_equal(out1.nodes_cached, 0)
+    assert_true(out1.terrain_mesh.triangle_count() > 0)
+    assert_true(out1.sdf_prop_mesh.triangle_count() > 0)
+    assert_true(out1.settlement_mesh.triangle_count() > 0)
+    assert_true(len(out1.weathering_splats) > 0)
+
+    # Second cook with zero edits: 100% cache hit
+    var out2 = g.evaluate()
+    assert_equal(out2.nodes_recomputed, 0)
+    assert_equal(out2.nodes_cached, 6)
+
+    # F6 TweakPanel binding + editing a downstream leaf parameter only recomputes 1 node!
+    var panel = TweakPanel()
+    g.bind_to_tweak_panel(panel, "world.")
+    assert_true(panel.find("world.weathering.moss_strength") >= 0)
+    assert_true(panel.set("world.weathering.moss_strength", Float32(0.25)))
+    var changed = g.sync_from_tweak_panel(panel, "world.")
+    assert_equal(changed, 1)
+
+    var out3 = g.evaluate()
+    assert_equal(out3.nodes_recomputed, 1)
+    assert_equal(out3.nodes_cached, 5)
+
+    # JSON & binary round-trip
+    var js = g.to_json()
+    var g_json = WorldRecipeGraph.from_json(js)
+    assert_equal(len(g_json.nodes), 6)
+    assert_true(abs(g_json.get_param(n_weather, "moss_strength", 0.0) - Float32(0.25)) < Float32(1.0e-4))
+
+    var bw = BlobWriter()
+    g.write_bin(bw)
+    var br = BlobReader(bw.data.copy())
+    var g_bin = WorldRecipeGraph.read_bin(br)
+    assert_equal(len(g_bin.nodes), 6)
+    assert_true(abs(g_bin.get_param(n_terrain, "height_scale", 0.0) - Float32(8.0)) < Float32(1.0e-4))
+    print("[PASS] test_world_recipe_dag_caching_and_tweak_panel")
+
+
+def test_gameplay_combat_dialogue_quest_inventory_save() raises:
+    # 1. ComponentRegistry registration
+    var reg = ComponentRegistry.with_builtins()
+    register_gameplay_codecs(reg)
+    assert_true(reg.find_by_name("CombatStateComponent") >= 0)
+    assert_true(reg.find_by_name("HitboxComponent") >= 0)
+    assert_true(reg.find_by_name("HurtboxComponent") >= 0)
+    assert_true(reg.find_by_name("QuestLogComponent") >= 0)
+    assert_true(reg.find_by_name("InventoryComponent") >= 0)
+
+    # 2. Combat determinism: DamageTable, hit-stop, i-frames, poise stagger, duplicate-swing guard
+    var attacker = CombatStateComponent(100.0, 60.0, 0)
+    attacker.is_attacking = True
+    var defender = CombatStateComponent(100.0, 40.0, 1)
+    defender.damage_table.set_multiplier(DMG_FIRE, 1.5)
+
+    var hb = HitboxComponent()
+    hb.active = True
+    hb.attack_id = UInt64(101)
+    hb.team = 0
+    hb.base_damage = 20.0
+    hb.poise_damage = 45.0
+    hb.damage_type = DMG_FIRE
+    hb.hitstop_ticks = 3
+    hb.iframe_grant_ticks = 5
+
+    var hurt = HurtboxComponent()
+    var hit1 = evaluate_combat_hit(hb, Vec3(0.0, 1.0, 0.0), attacker, hurt, Vec3(0.2, 1.0, 0.0), defender, 1, 2)
+    assert_true(hit1[0])
+    assert_true(abs(hit1[1].final_damage - Float32(30.0)) < Float32(1.0e-3))  # 20 * 1.5 fire weakness
+    assert_true(hit1[1].caused_stagger)
+    assert_true(defender.is_staggered)
+    assert_equal(attacker.hitstop_ticks, 3)
+    assert_equal(defender.iframe_ticks, 5)
+
+    # Same swing or i-frame active must NOT hit again
+    var hit_dup = evaluate_combat_hit(hb, Vec3(0.0, 1.0, 0.0), attacker, hurt, Vec3(0.2, 1.0, 0.0), defender, 1, 2)
+    assert_false(hit_dup[0])
+
+    # Hit-stop freezes attack_tick for 3 ticks, then resumes
+    var atk_before = attacker.attack_tick
+    for _ in range(3):
+        step_combat_tick(attacker, Float32(1.0 / 60.0))
+    assert_equal(attacker.attack_tick, atk_before)
+    step_combat_tick(attacker, Float32(1.0 / 60.0))
+    assert_equal(attacker.attack_tick, atk_before + 1)
+
+    # 3. Dialogue + Quest Graph + Inventory coupling
+    var catalog = ItemCatalog()
+    catalog.register(ItemDef.make(10, "Iron Sword", 1, 1, 3, 4.5, EQUIP_SLOT_WEAPON))
+    catalog.register(ItemDef.make(20, "Healing Herb", 5, 1, 1, 0.4))
+    catalog.register(ItemDef.make(30, "Ancient Key", 1, 2, 1, 0.5))
+
+    var inv = InventoryComponent(4, 4, 25.0)
+    assert_equal(inv.add_item(catalog, 10, 1), 1)
+    assert_equal(inv.add_item(catalog, 20, 7), 7)  # 2 stacks (5 + 2)
+    assert_true(inv.equip_item(catalog, 10))
+    assert_equal(inv.equipped[EQUIP_SLOT_WEAPON], 10)
+
+    var quests = List[QuestDef]()
+    var q1 = QuestDef("q_ruins", "Clear the Ruins")
+    q1.add_objective("slay_3", "Defeat 3 guardians", "guardians_slain", 3)
+    q1.add_reward_effect(GameplayEffect.give_item(30, 1))
+    q1.add_reward_effect(GameplayEffect.set_flag("ruins_cleared"))
+    quests.append(q1^)
+
+    var dlg = DialogueGraph("elder")
+    var n0 = DialogueNode(0, "Elder", "Will you clear the ruins?")
+    var c_accept = DialogueChoice("Yes, I accept.", 1)
+    c_accept.add_effect(GameplayEffect.set_quest_state("q_ruins", QUEST_ACTIVE))
+    n0.add_choice(c_accept^)
+    var c_secret = DialogueChoice("Use ancient key.", -1)
+    c_secret.add_condition(GameplayCondition.has_item(30, 1))
+    n0.add_choice(c_secret^)
+    _ = dlg.add_node(n0^)
+    _ = dlg.add_node(DialogueNode(1, "Elder", "May fortune guide you."))
+
+    var qlog = QuestLogComponent()
+    var runner = DialogueRunner()
+    assert_true(runner.start(dlg, 0, qlog))
+    var avail = runner.available_choice_indices(dlg, qlog, 30, inv.count_item(30))
+    assert_equal(len(avail), 1)  # Secret choice locked until key acquired
+    assert_true(runner.select_choice(dlg, 0, qlog))
+    assert_equal(qlog.get_quest_state("q_ruins"), QUEST_ACTIVE)
+
+    qlog.add_counter("guardians_slain", 3)
+    var done = qlog.advance_quests(quests)
+    assert_equal(len(done), 1)
+    assert_equal(qlog.get_quest_state("q_ruins"), QUEST_COMPLETED)
+    assert_true(qlog.has_flag("ruins_cleared"))
+    inv.apply_quest_item_deltas(catalog, qlog)
+    assert_equal(inv.count_item(30), 1)
+
+    # 4. Versioned BlobWriter / BlobReader Save-Slot Manager round-trip & tamper detection
+    var snap = GameplaySaveSnapshot("chapter_1", 1234)
+    snap.player_pos = Vec3(12.5, 3.25, -7.5)
+    snap.combat = defender.copy()
+    snap.quest_log = qlog.copy()
+    snap.inventory = inv.copy()
+
+    var mgr = SaveSlotManager()
+    assert_true(mgr.save_slot("slot_01", snap))
+    assert_true(mgr.has_slot("slot_01"))
+    var loaded = mgr.load_slot("slot_01")
+    assert_equal(loaded.tick, 1234)
+    assert_true(abs(loaded.player_pos.x - Float32(12.5)) < Float32(1.0e-5))
+    assert_true(abs(loaded.combat.hp - defender.hp) < Float32(1.0e-5))
+    assert_equal(loaded.quest_log.get_quest_state("q_ruins"), QUEST_COMPLETED)
+    assert_equal(loaded.inventory.count_item(30), 1)
+    assert_equal(loaded.inventory.equipped[EQUIP_SLOT_WEAPON], 10)
+
+    # Tampered blob must fail checksum verification
+    var raw_blob = snap.serialize_blob()
+    raw_blob[len(raw_blob) - 1] ^= UInt8(0xFF)
+    var tampered_failed = False
+    try:
+        _ = GameplaySaveSnapshot.deserialize_blob(raw_blob^)
+    except:
+        tampered_failed = True
+    assert_true(tampered_failed)
+
+    # JSON round-trip on SerializableComponent codecs
+    var c_json = defender.write_json()
+    var c_bytes = List[UInt8](capacity=c_json.byte_length())
+    for b in c_json.as_bytes():
+        c_bytes.append(b)
+    var c_doc = parse_json(c_bytes)
+    var c_rt = CombatStateComponent.read_json(c_doc, c_doc.root)
+    assert_true(abs(c_rt.hp - defender.hp) < Float32(1.0e-4))
+    assert_equal(c_rt.is_staggered, defender.is_staggered)
+
+    var inv_json = inv.write_json()
+    var inv_bytes = List[UInt8](capacity=inv_json.byte_length())
+    for b in inv_json.as_bytes():
+        inv_bytes.append(b)
+    var inv_doc = parse_json(inv_bytes)
+    var inv_rt = InventoryComponent.read_json(inv_doc, inv_doc.root)
+    assert_equal(inv_rt.count_item(30), 1)
+    assert_equal(inv_rt.equipped[EQUIP_SLOT_WEAPON], 10)
+    print("[PASS] test_gameplay_combat_dialogue_quest_inventory_save")
+
+
+def test_parkour_vault_mantle_wallrun_and_neural_blend() raises:
+    var phys = PhysicsWorld()
+    # Ground plane
+    _ = phys.add_box(Vec3(0.0, -0.5, 0.0), Vec3(40.0, 0.5, 40.0), 0.0)
+    # 1. Waist-high vault barrier (height 0.9m, depth 0.5m) at z = 1.2
+    _ = phys.add_box(Vec3(0.0, 0.45, 1.2), Vec3(2.0, 0.45, 0.25), 0.0)
+    # 2. Climbable 1.9m ledge platform at x = 10, z = 2.0 (deep platform so not vaultable)
+    _ = phys.add_box(Vec3(10.0, 0.95, 2.5), Vec3(2.5, 0.95, 1.6), 0.0)
+    # 3. Vertical wall for airborne right wall-run at x = 21.0
+    _ = phys.add_box(Vec3(21.0, 2.5, 0.0), Vec3(0.25, 2.5, 8.0), 0.0)
+
+    var solver = ParkourSolver()
+    var neural = NeuralInbetweenComponent()
+
+    # Probe 1: Vault
+    var kcc_v = CharacterController(Vec3(0.0, 0.9, 0.2))
+    kcc_v.grounded = True
+    var p_vault = solver.probe_environment(phys, kcc_v, Vec3(0.0, 0.0, 1.0))
+    assert_true(p_vault.detected)
+    assert_equal(p_vault.action, PARKOUR_VAULT)
+    assert_true(solver.begin_action(p_vault))
+    var mid_sample = solver.step(solver.duration_sec * Float32(0.5), kcc_v)
+    assert_true(mid_sample.active)
+    assert_true(mid_sample.active_pd_blend_weight < Float32(0.6))
+    solver.apply_to_neural_inbetween(mid_sample, neural)
+    assert_true(abs(neural.ragdoll_blend_weight - mid_sample.active_pd_blend_weight) < Float32(1.0e-5))
+    var end_sample = solver.step(solver.duration_sec * Float32(0.6), kcc_v)
+    assert_true(end_sample.progress >= Float32(0.99))
+    assert_true(kcc_v.pos.z > Float32(1.4))  # Cleared past the barrier
+
+    # Probe 2: Ledge Mantle
+    var kcc_m = CharacterController(Vec3(10.0, 0.9, 0.1))
+    kcc_m.grounded = True
+    var p_mantle = solver.probe_environment(phys, kcc_m, Vec3(0.0, 0.0, 1.0))
+    assert_true(p_mantle.detected)
+    assert_equal(p_mantle.action, PARKOUR_LEDGE_MANTLE)
+    assert_true(solver.begin_action(p_mantle))
+    for _ in range(10):
+        _ = solver.step(solver.duration_sec * Float32(0.12), kcc_m)
+    assert_true(kcc_m.foot_position().y > Float32(1.75))
+
+    # Probe 3: Airborne Right Wall-Run (facing -Z in right-handed Y-up, +X wall at x=21.0 is on RIGHT)
+    var kcc_w = CharacterController(Vec3(20.1, 2.2, 0.0))
+    kcc_w.grounded = False
+    kcc_w.velocity = Vec3(0.0, 0.5, -6.0)
+    var p_wr = solver.probe_environment(phys, kcc_w, Vec3(0.0, 0.0, -1.0))
+    assert_true(p_wr.detected)
+    assert_equal(p_wr.action, PARKOUR_WALL_RUN_RIGHT)
+    print("[PASS] test_parkour_vault_mantle_wallrun_and_neural_blend")
+
+
+def test_voronoi_destruction_volume_collapse_and_foley() raises:
+    var density = Float32(2400.0)
+    var cluster = fracture_box_voronoi(
+        Vec3(-1.0, 0.0, -1.0),
+        Vec3(1.0, 4.0, 1.0),
+        num_sites=14,
+        density=density,
+        tensile_strength=80.0,
+        seed=555,
+        foley_material_id=FOLEY_MAT_STONE,
+    )
+    assert_true(len(cluster.shards) >= 10)
+    assert_true(len(cluster.bonds) > 10)
+
+    # Exact watertight volume & mass conservation
+    var expected_vol = Float32(16.0)
+    var vol_err = abs(cluster.total_volume - expected_vol) / expected_vol
+    assert_true(vol_err < Float32(1.0e-3))
+    var expected_mass = expected_vol * density
+    var mass_err = abs(cluster.total_mass - expected_mass) / expected_mass
+    assert_true(mass_err < Float32(1.0e-3))
+
+    # Verify every shard has positive finite volume, mesh triangles, and ConvexHull vertices
+    for i in range(len(cluster.shards)):
+        assert_true(cluster.shards[i].volume > Float32(0.0))
+        assert_true(cluster.shards[i].mesh.triangle_count() >= 4)
+        assert_true(len(cluster.shards[i].hull.vertices) >= 4)
+
+    # Blast the lower base of the pillar -> severs supports -> unsupported upper shards collapse too!
+    var phys = PhysicsWorld()
+    var foley = ModalFoleyBank(48000.0, UInt64(12345))
+    var triggers = cluster.apply_blast_impulse(Vec3(0.0, 0.4, 0.0), 3.0, 900.0, phys, foley)
+    assert_true(len(triggers) >= 4)
+    assert_equal(cluster.detached_count(), len(triggers))
+    assert_equal(len(phys.bodies), len(triggers))
+
+    # Verify modal foley rendered non-zero finite shatter audio
+    var audio_lr = List[Float32]()
+    foley.render_interleaved(audio_lr, 256, False)
+    var peak = Float32(0.0)
+    for i in range(len(audio_lr)):
+        assert_true(isfinite(audio_lr[i]))
+        var a = abs(audio_lr[i])
+        if a > peak:
+            peak = a
+    assert_true(peak > Float32(1.0e-3))
+    print("[PASS] test_voronoi_destruction_volume_collapse_and_foley")
+
+
+def test_foa_ambisonics_energy_and_decoding() raises:
+    var n = 256
+    var mono = List[Float32](capacity=n)
+    for i in range(n):
+        mono.append(sin(Float32(i) * Float32(0.11)) * Float32(0.7))
+
+    var bus = FoaBus(n)
+    # Encode source directly to the left (-X in Flint coords -> +Y in Ambisonics)
+    bus.encode_mono(mono, Vec3(-1.0, 0.15, -0.35), 1.0)
+    var e_before = bus.total_energy()
+    assert_true(e_before > 1.0)
+
+    # 3D yaw/pitch/roll rotation must strictly conserve FOA soundfield energy
+    var rot_euler = FoaRotator.from_euler(0.83, -0.41, 0.62)
+    rot_euler.rotate_bus(bus)
+    var e_after_euler = bus.total_energy()
+    assert_true(abs(e_after_euler - e_before) / e_before < 1.0e-4)
+
+    # Quaternion rotation must also conserve FOA energy
+    var q = Quat(0.2, 0.5, -0.1, 0.84).normalized()
+    var rot_q = FoaRotator.from_quat(q)
+    rot_q.rotate_bus(bus)
+    var e_after_q = bus.total_energy()
+    assert_true(abs(e_after_q - e_before) / e_before < 1.0e-4)
+
+    # Left-panned source decoded to stereo & binaural should be louder in Left channel than Right
+    var left_bus = FoaBus(n)
+    left_bus.encode_mono(mono, Vec3(-1.0, 0.0, 0.0), 1.0)
+    var dec = FoaDecoder(48000.0)
+    var st_lr = List[Float32]()
+    dec.decode_stereo(left_bus, st_lr)
+    var el_st = Float64(0.0)
+    var er_st = Float64(0.0)
+    for i in range(n):
+        assert_true(isfinite(st_lr[i * 2 + 0]) and isfinite(st_lr[i * 2 + 1]))
+        el_st += Float64(st_lr[i * 2 + 0] * st_lr[i * 2 + 0])
+        er_st += Float64(st_lr[i * 2 + 1] * st_lr[i * 2 + 1])
+    assert_true(el_st > er_st * 2.0)
+
+    var bin_lr = List[Float32]()
+    dec.decode_binaural(left_bus, bin_lr)
+    var el_bin = Float64(0.0)
+    var er_bin = Float64(0.0)
+    for i in range(n):
+        assert_true(isfinite(bin_lr[i * 2 + 0]) and isfinite(bin_lr[i * 2 + 1]))
+        el_bin += Float64(bin_lr[i * 2 + 0] * bin_lr[i * 2 + 0])
+        er_bin += Float64(bin_lr[i * 2 + 1] * bin_lr[i * 2 + 1])
+    assert_true(el_bin > er_bin)
+    print("[PASS] test_foa_ambisonics_energy_and_decoding")
+
+
+def test_portal_diffraction_and_partitioned_convolution() raises:
+    # 1. Portal diffraction around a dividing wall with an open doorway at x = +4.0
+    var verts = List[Vec3]()
+    var indices = List[Int32]()
+    var mats = List[UInt16]()
+    # Solid wall segment blocking direct line-of-sight at z = 0, x in [-8, +3]
+    _append_wall_quad(
+        verts, indices, mats,
+        Vec3(-8.0, 0.0, 0.0), Vec3(3.0, 0.0, 0.0), Vec3(3.0, 4.0, 0.0), Vec3(-8.0, 4.0, 0.0),
+        MAT_CONCRETE,
+    )
+    # Wall segment on far side of doorway x in [5, +10]
+    _append_wall_quad(
+        verts, indices, mats,
+        Vec3(5.0, 0.0, 0.0), Vec3(10.0, 0.0, 0.0), Vec3(10.0, 4.0, 0.0), Vec3(5.0, 4.0, 0.0),
+        MAT_CONCRETE,
+    )
+    var bvh = Bvh8MeshCollider.build(verts, indices, mats)
+    var mat_tbl = AcousticMaterialTable()
+
+    var listener = Vec3(0.0, 1.5, -3.0)
+    var emitter = Vec3(0.0, 1.5, 3.0)
+
+    var portals_open = List[AcousticPortal]()
+    portals_open.append(AcousticPortal(Vec3(4.0, 1.5, 0.0), Vec3(0.0, 0.0, 1.0), 0.9, 1.2, 1.0))
+    var res_open = evaluate_portal_diffraction(bvh, mat_tbl, portals_open, listener, emitter)
+    assert_true(res_open.direct_blocked)
+    assert_equal(res_open.portal_index, 0)
+    assert_true(res_open.virtual_source_pos.x > Float32(2.8))  # Pans from the open doorway!
+    assert_true(res_open.bend_angle_rad > Float32(0.5))
+    assert_true(res_open.diffracted_path_dist > res_open.direct_dist)
+
+    var portals_closed = List[AcousticPortal]()
+    portals_closed.append(AcousticPortal(Vec3(4.0, 1.5, 0.0), Vec3(0.0, 0.0, 1.0), 0.9, 1.2, 0.0))
+    var res_closed = evaluate_portal_diffraction(bvh, mat_tbl, portals_closed, listener, emitter)
+    assert_true(res_closed.attenuation_db > res_open.attenuation_db + Float32(5.0))
+    assert_true(res_open.diffraction_gain > res_closed.diffraction_gain)
+
+    # Also verify backward-compatible evaluate_emitter_acoustics populates virtual_source_pos
+    var occ = evaluate_emitter_acoustics(bvh, mat_tbl, listener, emitter)
+    assert_true(occ.direct_blocked)
+    assert_true(isfinite(occ.virtual_source_pos.x))
+
+    # 2. Uniform Partitioned Overlap-Add FFT Convolution exact impulse & linear convolution accuracy
+    var ir = List[Float32]()
+    for i in range(180):  # Spans 3 partitions at block_size = 64
+        ir.append(Float32(0.8) * (Float32(1.0) - Float32(i) / Float32(180.0)) * sin(Float32(i) * Float32(0.23) + Float32(0.4)))
+    ir[0] = Float32(1.0)
+
+    var conv = PartitionedConvolver(64)
+    conv.load_ir(ir)
+    assert_equal(conv.num_partitions, 3)
+
+    # Impulse test: delta -> exact IR recovery
+    var delta = List[Float32](length=192, fill=Float32(0.0))
+    delta[0] = Float32(1.0)
+    var impulse_out = conv.convolve_signal(delta, 192)
+    var max_imp_err = Float32(0.0)
+    for i in range(len(ir)):
+        var e = abs(impulse_out[i] - ir[i])
+        if e > max_imp_err:
+            max_imp_err = e
+    assert_true(max_imp_err < Float32(1.0e-4))
+
+    # Multi-block signal vs direct O(N*M) time-domain convolution reference
+    conv.reset()
+    var sig = List[Float32](capacity=200)
+    for i in range(200):
+        sig.append(sin(Float32(i) * Float32(0.17)) * Float32(0.5) + Float32(0.25) * sin(Float32(i) * Float32(0.53)))
+    var fft_out = conv.convolve_signal(sig, 200 + len(ir) - 1)
+    var max_lin_err = Float32(0.0)
+    for n_i in range(len(fft_out)):
+        var ref_y = Float64(0.0)
+        var k_min = max(0, n_i - len(ir) + 1)
+        var k_max = min(n_i, len(sig) - 1)
+        for k in range(k_min, k_max + 1):
+            ref_y += Float64(sig[k]) * Float64(ir[n_i - k])
+        var err = abs(fft_out[n_i] - Float32(ref_y))
+        if err > max_lin_err:
+            max_lin_err = err
+    assert_true(max_lin_err < Float32(1.0e-3))
+
+    # Procedural room IR + stereo partitioned convolver
+    var room_ir = synthesize_procedural_room_ir(0.9, 10.0, 48000.0, 1024, 42)
+    var st_conv = StereoPartitionedConvolver(128, 0.5)
+    st_conv.load_stereo_ir(room_ir, room_ir)
+    var in_lr = List[Float32](length=256, fill=Float32(0.0))
+    in_lr[0] = Float32(1.0)
+    in_lr[1] = Float32(1.0)
+    var out_lr = List[Float32]()
+    st_conv.process_interleaved_block(in_lr, out_lr)
+    assert_equal(len(out_lr), 256)
+    for i in range(len(out_lr)):
+        assert_true(isfinite(out_lr[i]))
+    print("[PASS] test_portal_diffraction_and_partitioned_convolution")
+
+
+def test_biome_and_vehicle_soundscapes() raises:
+    # 1. Biome weather soundscape (calm vs storm + FOA output + NaN resilience)
+    var bgen = BiomeSoundscapeGenerator(48000.0, UInt64(9876))
+    var calm = BiomeWeatherState()
+    calm.wind_speed_mps = 1.0
+    calm.rain_intensity = 0.0
+    calm.foliage_density = 0.2
+
+    var calm_lr = List[Float32]()
+    bgen.render_stereo(calm, calm_lr, 512)
+    var rms_calm = Float64(0.0)
+    for i in range(len(calm_lr)):
+        assert_true(isfinite(calm_lr[i]))
+        rms_calm += Float64(calm_lr[i] * calm_lr[i])
+    rms_calm = sqrt(rms_calm / Float64(len(calm_lr)))
+
+    var storm = BiomeWeatherState()
+    storm.wind_speed_mps = 22.0
+    storm.gustiness = 0.85
+    storm.rain_intensity = 0.9
+    storm.foliage_density = 0.9
+    storm.wetness = 0.8
+    var storm_lr = List[Float32]()
+    bgen.render_stereo(storm, storm_lr, 512)
+    var rms_storm = Float64(0.0)
+    for i in range(len(storm_lr)):
+        assert_true(isfinite(storm_lr[i]))
+        rms_storm += Float64(storm_lr[i] * storm_lr[i])
+    rms_storm = sqrt(rms_storm / Float64(len(storm_lr)))
+    assert_true(rms_storm > rms_calm)
+
+    var foa_bus = FoaBus(256)
+    bgen.render_foa(storm, foa_bus)
+    assert_true(foa_bus.total_energy() > 0.0)
+    for i in range(len(foa_bus.samples)):
+        assert_true(isfinite(foa_bus.samples[i]))
+
+    # 2. VehicleChassis-coupled soundscape (idle vs high RPM + tire slip)
+    var chassis = VehicleChassis()
+    chassis.setup_four_wheel_car()
+    chassis.engine_rpm = 900.0
+    chassis.throttle_input = 0.05
+    chassis.linear_vel = Vec3(0.0, 0.0, 0.0)
+
+    var vgen = VehicleSoundscapeGenerator(48000.0)
+    var idle_lr = List[Float32]()
+    vgen.render_from_chassis(chassis, idle_lr, 256)
+    var idle_e = Float64(0.0)
+    for i in range(len(idle_lr)):
+        assert_true(isfinite(idle_lr[i]))
+        idle_e += Float64(idle_lr[i] * idle_lr[i])
+    assert_true(idle_e > 0.0)
+
+    chassis.engine_rpm = 6200.0
+    chassis.throttle_input = 1.0
+    chassis.linear_vel = Vec3(0.0, 0.0, 28.0)
+    for w in range(len(chassis.wheel_states)):
+        chassis.wheel_states[w].grounded = True
+        chassis.wheel_states[w].slip_ratio = 0.55
+        chassis.wheel_states[w].slip_angle = 0.35
+    var drift_lr = List[Float32]()
+    vgen.render_from_chassis(chassis, drift_lr, 256)
+    var drift_e = Float64(0.0)
+    for i in range(len(drift_lr)):
+        assert_true(isfinite(drift_lr[i]))
+        drift_e += Float64(drift_lr[i] * drift_lr[i])
+    assert_true(drift_e > idle_e)
+
+    # NaN / extreme input resilience check
+    var nan_val = Float32(0.0) / Float32(0.0)
+    var bad_weather = BiomeWeatherState()
+    bad_weather.wind_speed_mps = nan_val
+    bad_weather.rain_intensity = nan_val
+    bad_weather.gustiness = nan_val
+    var bad_lr = List[Float32]()
+    bgen.render_stereo(bad_weather, bad_lr, 128)
+    for i in range(len(bad_lr)):
+        assert_true(isfinite(bad_lr[i]))
+    print("[PASS] test_biome_and_vehicle_soundscapes")
+
+
+def main() raises:
+    test_terrain_erosion_and_spline_carving()
+    test_wfc_backtracking_and_split_grammar()
+    test_world_recipe_dag_caching_and_tweak_panel()
+    test_gameplay_combat_dialogue_quest_inventory_save()
+    test_parkour_vault_mantle_wallrun_and_neural_blend()
+    test_voronoi_destruction_volume_collapse_and_foley()
+    test_foa_ambisonics_energy_and_decoding()
+    test_portal_diffraction_and_partitioned_convolution()
+    test_biome_and_vehicle_soundscapes()
+    print("ALL BET H WORLDS, GAMEPLAY, PARKOUR, DESTRUCTION & SPATIAL AUDIO TESTS PASSED!")

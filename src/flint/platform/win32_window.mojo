@@ -9,8 +9,43 @@ from std.atomic import Atomic, Ordering
 from std.collections import List
 from std.ffi import external_call
 from std.sys.info import CompilationTarget
-from flint.platform.input import InputState
-from flint.platform.traits import WindowBackend
+from flint.platform.input import (
+    InputState,
+    MAX_PADS,
+    PAD_A,
+    PAD_B,
+    PAD_X,
+    PAD_Y,
+    PAD_LB,
+    PAD_RB,
+    PAD_BACK,
+    PAD_START,
+    PAD_LEFT_STICK,
+    PAD_RIGHT_STICK,
+    PAD_UP,
+    PAD_DOWN,
+    PAD_LEFT,
+    PAD_RIGHT,
+    PAD_AXIS_LEFT_X,
+    PAD_AXIS_LEFT_Y,
+    PAD_AXIS_RIGHT_X,
+    PAD_AXIS_RIGHT_Y,
+    PAD_AXIS_LT,
+    PAD_AXIS_RT,
+)
+from flint.platform.traits import (
+    WindowBackend,
+    LifecycleEvent,
+    LIFECYCLE_NONE,
+    LIFECYCLE_PAUSE,
+    LIFECYCLE_RESUME,
+    LIFECYCLE_SURFACE_LOST,
+    LIFECYCLE_SURFACE_RESTORED,
+    LIFECYCLE_TERMINATE,
+    SafeAreaInsets,
+    ThermalPowerState,
+    VKB_TYPE_TEXT,
+)
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
 from flint.text.utf8 import REPLACEMENT, decode_utf8, encode_codepoint
 
@@ -37,7 +72,11 @@ comptime WM_CHAR: Int = 0x0102
 comptime WM_SYSKEYDOWN: Int = 0x0104
 comptime WM_SYSKEYUP: Int = 0x0105
 comptime WM_UNICHAR: Int = 0x0109
+comptime WM_IME_STARTCOMPOSITION: Int = 0x010D
+comptime WM_IME_ENDCOMPOSITION: Int = 0x010E
 comptime WM_IME_COMPOSITION: Int = 0x010F
+comptime WM_INPUT: Int = 0x00FF
+comptime WM_ACTIVATEAPP: Int = 0x001C
 comptime WM_MOUSEMOVE: Int = 0x0200
 comptime WM_LBUTTONDOWN: Int = 0x0201
 comptime WM_LBUTTONUP: Int = 0x0202
@@ -46,8 +85,54 @@ comptime WM_RBUTTONUP: Int = 0x0205
 comptime WM_MBUTTONDOWN: Int = 0x0207
 comptime WM_MBUTTONUP: Int = 0x0208
 comptime WM_MOUSEWHEEL: Int = 0x020A
+comptime WM_MOUSEHWHEEL: Int = 0x020E
 comptime WM_DROPFILES: Int = 0x0233
 comptime WM_DPICHANGED: Int = 0x02E0
+
+# Raw Input, IME, Monitor, XInput & DXGI ABI constants
+comptime WIN32_RAWINPUTDEVICE_BYTES: Int = 16
+comptime WIN32_RAWINPUT_HEADER_BYTES: Int = 24
+comptime WIN32_RAWINPUT_MOUSE_BYTES: Int = 48
+comptime WIN32_MONITORINFO_BYTES: Int = 40
+comptime WIN32_XINPUT_STATE_BYTES: Int = 16
+comptime WIN32_XINPUT_VIBRATION_BYTES: Int = 4
+comptime WIN32_DXGI_ADAPTER_DESC1_BYTES: Int = 312
+comptime WIN32_DXGI_SWAP_CHAIN_DESC1_BYTES: Int = 48
+
+comptime RIM_TYPEMOUSE: UInt32 = 0
+comptime RID_INPUT: UInt32 = 0x10000003
+comptime RIDEV_REMOVE: UInt32 = 0x00000001
+comptime HID_USAGE_PAGE_GENERIC: UInt16 = 0x01
+comptime HID_USAGE_GENERIC_MOUSE: UInt16 = 0x02
+comptime MOUSE_MOVE_ABSOLUTE: UInt16 = 0x0001
+
+comptime GCS_COMPSTR: UInt32 = 0x0008
+comptime GCS_CURSORPOS: UInt32 = 0x0080
+comptime GCS_RESULTSTR: UInt32 = 0x0800
+
+comptime MONITOR_DEFAULTTONEAREST: UInt32 = 2
+comptime SIZE_MINIMIZED: UInt64 = 1
+
+comptime XINPUT_GAMEPAD_DPAD_UP: UInt16 = 0x0001
+comptime XINPUT_GAMEPAD_DPAD_DOWN: UInt16 = 0x0002
+comptime XINPUT_GAMEPAD_DPAD_LEFT: UInt16 = 0x0004
+comptime XINPUT_GAMEPAD_DPAD_RIGHT: UInt16 = 0x0008
+comptime XINPUT_GAMEPAD_START: UInt16 = 0x0010
+comptime XINPUT_GAMEPAD_BACK: UInt16 = 0x0020
+comptime XINPUT_GAMEPAD_LEFT_THUMB: UInt16 = 0x0040
+comptime XINPUT_GAMEPAD_RIGHT_THUMB: UInt16 = 0x0080
+comptime XINPUT_GAMEPAD_LEFT_SHOULDER: UInt16 = 0x0100
+comptime XINPUT_GAMEPAD_RIGHT_SHOULDER: UInt16 = 0x0200
+comptime XINPUT_GAMEPAD_A: UInt16 = 0x1000
+comptime XINPUT_GAMEPAD_B: UInt16 = 0x2000
+comptime XINPUT_GAMEPAD_X: UInt16 = 0x4000
+comptime XINPUT_GAMEPAD_Y: UInt16 = 0x8000
+
+comptime DXGI_FORMAT_B8G8R8A8_UNORM: UInt32 = 87
+comptime DXGI_FORMAT_R16G16B16A16_FLOAT: UInt32 = 10
+comptime DXGI_USAGE_RENDER_TARGET_OUTPUT: UInt32 = 0x00000020
+comptime DXGI_SWAP_EFFECT_FLIP_DISCARD: UInt32 = 4
+comptime DXGI_ADAPTER_FLAG_SOFTWARE: UInt32 = 2
 
 # Window styles, GDI, Clipboard & DPI constants
 comptime WS_OVERLAPPEDWINDOW: UInt32 = 0x00CF0000
@@ -372,35 +457,329 @@ def _win32_get_module_handle(name: String) -> Int:
         return 0
 
 
+def win32_pack_rawinputdevice(
+    usage_page: UInt16, usage: UInt16, flags: UInt32, hwnd_target: UInt64
+) -> List[UInt8]:
+    """Packs a 16-byte Win64 `RAWINPUTDEVICE` structure for `RegisterRawInputDevices`."""
+    var buf = List[UInt8](length=WIN32_RAWINPUTDEVICE_BYTES, fill=0)
+    _w32_put16(buf, 0, usage_page)
+    _w32_put16(buf, 2, usage)
+    _w32_put32(buf, 4, flags)
+    _w32_put64(buf, 8, hwnd_target)
+    return buf^
+
+
+def win32_parse_raw_mouse_delta(raw_buf: List[UInt8]) -> Tuple[Bool, Int, Int]:
+    """Parses a Win64 `RAWINPUT` (`RAWINPUTHEADER` 24B + `RAWMOUSE` 24B) buffer.
+    Returns `(is_relative_mouse, dx, dy)`."""
+    if len(raw_buf) < WIN32_RAWINPUT_MOUSE_BYTES:
+        return (False, 0, 0)
+    var dw_type = _w32_get32(raw_buf, 0)
+    if dw_type != RIM_TYPEMOUSE:
+        return (False, 0, 0)
+    var us_flags = _w32_get16(raw_buf, 24)
+    if (us_flags & MOUSE_MOVE_ABSOLUTE) != 0:
+        return (False, 0, 0)
+    var dx = Int(Int32(_w32_get32(raw_buf, 36)))
+    var dy = Int(Int32(_w32_get32(raw_buf, 40)))
+    return (True, dx, dy)
+
+
+def win32_pack_monitorinfo() -> List[UInt8]:
+    """Packs an initialized 40-byte Win32 `MONITORINFO` buffer (`cbSize = 40`)."""
+    var buf = List[UInt8](length=WIN32_MONITORINFO_BYTES, fill=0)
+    _w32_put32(buf, 0, UInt32(WIN32_MONITORINFO_BYTES))
+    return buf^
+
+
+def win32_parse_monitorinfo_rect(buf: List[UInt8]) -> Tuple[Int32, Int32, Int32, Int32]:
+    """Extracts `rcMonitor` `(left, top, right, bottom)` from a 40-byte `MONITORINFO`."""
+    if len(buf) < WIN32_MONITORINFO_BYTES:
+        return (Int32(0), Int32(0), Int32(0), Int32(0))
+    return (
+        Int32(_w32_get32(buf, 4)),
+        Int32(_w32_get32(buf, 8)),
+        Int32(_w32_get32(buf, 12)),
+        Int32(_w32_get32(buf, 16)),
+    )
+
+
+def win32_pack_xinput_vibration(weak_motor: Float32, strong_motor: Float32) -> List[UInt8]:
+    """Packs a 4-byte `XINPUT_VIBRATION` (`wLeftMotorSpeed`, `wRightMotorSpeed`)."""
+    var buf = List[UInt8](length=WIN32_XINPUT_VIBRATION_BYTES, fill=0)
+    var strong_u16 = UInt16(min(65535, max(0, Int(max(Float32(0.0), min(Float32(1.0), strong_motor)) * Float32(65535.0)))))
+    var weak_u16 = UInt16(min(65535, max(0, Int(max(Float32(0.0), min(Float32(1.0), weak_motor)) * Float32(65535.0)))))
+    _w32_put16(buf, 0, strong_u16)
+    _w32_put16(buf, 2, weak_u16)
+    return buf^
+
+
+def win32_parse_xinput_state(slot: Int, buf: List[UInt8], mut input: InputState) -> Bool:
+    """Applies a 16-byte `XINPUT_STATE` packet (`dwPacketNumber` + `XINPUT_GAMEPAD`) into `input.pads[slot]`."""
+    if slot < 0 or slot >= MAX_PADS or len(buf) < WIN32_XINPUT_STATE_BYTES:
+        return False
+    input.pads[slot].connected = True
+    input.pads[slot].sony_layout = False
+    var buttons = _w32_get16(buf, 4)
+    var lt = Int(buf[6]) * 128
+    var rt = Int(buf[7]) * 128
+    var lx = Int(Int16(_w32_get16(buf, 8)))
+    var ly = -Int(Int16(_w32_get16(buf, 10)))  # XInput +Y is up; Flint stick +Y is down
+    var rx = Int(Int16(_w32_get16(buf, 12)))
+    var ry = -Int(Int16(_w32_get16(buf, 14)))
+    input.pads[slot].set_mapped(PAD_A, (buttons & XINPUT_GAMEPAD_A) != 0, input.pad_map, input.toggle_pads)
+    input.pads[slot].set_mapped(PAD_B, (buttons & XINPUT_GAMEPAD_B) != 0, input.pad_map, input.toggle_pads)
+    input.pads[slot].set_mapped(PAD_X, (buttons & XINPUT_GAMEPAD_X) != 0, input.pad_map, input.toggle_pads)
+    input.pads[slot].set_mapped(PAD_Y, (buttons & XINPUT_GAMEPAD_Y) != 0, input.pad_map, input.toggle_pads)
+    input.pads[slot].set_mapped(PAD_LB, (buttons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, input.pad_map, input.toggle_pads)
+    input.pads[slot].set_mapped(PAD_RB, (buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, input.pad_map, input.toggle_pads)
+    input.pads[slot].set_mapped(PAD_BACK, (buttons & XINPUT_GAMEPAD_BACK) != 0, input.pad_map, input.toggle_pads)
+    input.pads[slot].set_mapped(PAD_START, (buttons & XINPUT_GAMEPAD_START) != 0, input.pad_map, input.toggle_pads)
+    input.pads[slot].set_mapped(PAD_LEFT_STICK, (buttons & XINPUT_GAMEPAD_LEFT_THUMB) != 0, input.pad_map, input.toggle_pads)
+    input.pads[slot].set_mapped(PAD_RIGHT_STICK, (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0, input.pad_map, input.toggle_pads)
+    input.pads[slot].set_control(PAD_UP, (buttons & XINPUT_GAMEPAD_DPAD_UP) != 0)
+    input.pads[slot].set_control(PAD_DOWN, (buttons & XINPUT_GAMEPAD_DPAD_DOWN) != 0)
+    input.pads[slot].set_control(PAD_LEFT, (buttons & XINPUT_GAMEPAD_DPAD_LEFT) != 0)
+    input.pads[slot].set_control(PAD_RIGHT, (buttons & XINPUT_GAMEPAD_DPAD_RIGHT) != 0)
+    input.pads[slot].apply_event_with(2, PAD_AXIS_LEFT_X, lx, input.pad_map, input.toggle_pads, input.deadzone_left, input.deadzone_right)
+    input.pads[slot].apply_event_with(2, PAD_AXIS_LEFT_Y, ly, input.pad_map, input.toggle_pads, input.deadzone_left, input.deadzone_right)
+    input.pads[slot].apply_event_with(2, PAD_AXIS_RIGHT_X, rx, input.pad_map, input.toggle_pads, input.deadzone_left, input.deadzone_right)
+    input.pads[slot].apply_event_with(2, PAD_AXIS_RIGHT_Y, ry, input.pad_map, input.toggle_pads, input.deadzone_left, input.deadzone_right)
+    input.pads[slot].apply_event_with(2, PAD_AXIS_LT, lt, input.pad_map, input.toggle_pads, input.deadzone_left, input.deadzone_right)
+    input.pads[slot].apply_event_with(2, PAD_AXIS_RT, rt, input.pad_map, input.toggle_pads, input.deadzone_left, input.deadzone_right)
+    return True
+
+
+@fieldwise_init
+struct Win32DxgiAdapterInfo(Copyable, Movable):
+    """Decoded DXGI 1.1 adapter diagnostic descriptor (`DXGI_ADAPTER_DESC1`)."""
+    var description: String
+    var vendor_id: UInt32
+    var device_id: UInt32
+    var dedicated_video_memory: UInt64
+    var shared_system_memory: UInt64
+    var flags: UInt32
+    var is_software: Bool
+
+    def __init__(out self):
+        self.description = ""
+        self.vendor_id = 0
+        self.device_id = 0
+        self.dedicated_video_memory = 0
+        self.shared_system_memory = 0
+        self.flags = 0
+        self.is_software = False
+
+
+def win32_pack_dxgi_swapchain_desc1(
+    width: Int,
+    height: Int,
+    hdr10: Bool = False,
+    buffer_count: UInt32 = 2,
+) -> List[UInt8]:
+    """Packs a 48-byte `DXGI_SWAP_CHAIN_DESC1` for DXGI swapchain diagnostics & HDR10 negotiation."""
+    var buf = List[UInt8](length=WIN32_DXGI_SWAP_CHAIN_DESC1_BYTES, fill=0)
+    _w32_put32(buf, 0, UInt32(max(1, width)))
+    _w32_put32(buf, 4, UInt32(max(1, height)))
+    _w32_put32(buf, 8, DXGI_FORMAT_R16G16B16A16_FLOAT if hdr10 else DXGI_FORMAT_B8G8R8A8_UNORM)
+    _w32_put32(buf, 12, 0)                                # Stereo = FALSE
+    _w32_put32(buf, 16, 1)                                # SampleDesc.Count = 1
+    _w32_put32(buf, 20, 0)                                # SampleDesc.Quality = 0
+    _w32_put32(buf, 24, DXGI_USAGE_RENDER_TARGET_OUTPUT)  # BufferUsage
+    _w32_put32(buf, 28, max(UInt32(2), buffer_count))     # BufferCount
+    _w32_put32(buf, 32, 0)                                # Scaling = DXGI_SCALING_STRETCH
+    _w32_put32(buf, 36, DXGI_SWAP_EFFECT_FLIP_DISCARD)    # SwapEffect
+    _w32_put32(buf, 40, 0)                                # AlphaMode = UNSPECIFIED
+    _w32_put32(buf, 44, 0)                                # Flags
+    return buf^
+
+
+def win32_parse_dxgi_adapter_desc1(buf: List[UInt8]) -> Win32DxgiAdapterInfo:
+    """Decodes a 312-byte Win64 `DXGI_ADAPTER_DESC1` structure."""
+    var info = Win32DxgiAdapterInfo()
+    if len(buf) < WIN32_DXGI_ADAPTER_DESC1_BYTES:
+        return info^
+    var units = List[UInt16](capacity=128)
+    for i in range(128):
+        var u = _w32_get16(buf, i * 2)
+        if u == 0:
+            break
+        units.append(u)
+    info.description = utf16le_to_utf8(units)
+    info.vendor_id = _w32_get32(buf, 256)
+    info.device_id = _w32_get32(buf, 260)
+    info.dedicated_video_memory = _w32_get64(buf, 272)
+    info.shared_system_memory = _w32_get64(buf, 288)
+    info.flags = _w32_get32(buf, 304)
+    info.is_software = (info.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0
+    return info^
+
+
+struct Win32ProcTable(Copyable, Movable):
+    """Cached Win32 DLL function pointers resolved once at `initialize()` (zero hot-loop `GetProcAddress`)."""
+    var resolved_count: Int
+    var fn_peek_message: Int
+    var fn_translate_message: Int
+    var fn_dispatch_message: Int
+    var fn_def_window_proc: Int
+    var fn_post_quit_message: Int
+    var fn_get_window_long_ptr: Int
+    var fn_set_window_long_ptr: Int
+    var fn_set_window_pos: Int
+    var fn_get_window_rect: Int
+    var fn_monitor_from_window: Int
+    var fn_get_monitor_info: Int
+    var fn_register_raw_input_devices: Int
+    var fn_get_raw_input_data: Int
+    var fn_show_cursor: Int
+    var fn_clip_cursor: Int
+    var fn_stretch_dibits: Int
+    var fn_imm_get_context: Int
+    var fn_imm_release_context: Int
+    var fn_imm_get_composition_string: Int
+    var fn_xinput_get_state: Int
+    var fn_xinput_set_state: Int
+    var fn_create_dxgi_factory1: Int
+    var fn_drag_query_file: Int
+    var fn_drag_finish: Int
+
+    def __init__(out self):
+        self.resolved_count = 0
+        self.fn_peek_message = 0
+        self.fn_translate_message = 0
+        self.fn_dispatch_message = 0
+        self.fn_def_window_proc = 0
+        self.fn_post_quit_message = 0
+        self.fn_get_window_long_ptr = 0
+        self.fn_set_window_long_ptr = 0
+        self.fn_set_window_pos = 0
+        self.fn_get_window_rect = 0
+        self.fn_monitor_from_window = 0
+        self.fn_get_monitor_info = 0
+        self.fn_register_raw_input_devices = 0
+        self.fn_get_raw_input_data = 0
+        self.fn_show_cursor = 0
+        self.fn_clip_cursor = 0
+        self.fn_stretch_dibits = 0
+        self.fn_imm_get_context = 0
+        self.fn_imm_release_context = 0
+        self.fn_imm_get_composition_string = 0
+        self.fn_xinput_get_state = 0
+        self.fn_xinput_set_state = 0
+        self.fn_create_dxgi_factory1 = 0
+        self.fn_drag_query_file = 0
+        self.fn_drag_finish = 0
+
+    def resolve(
+        mut self,
+        user32: Int,
+        gdi32: Int,
+        imm32: Int,
+        xinput: Int,
+        dxgi: Int,
+        shell32: Int,
+    ):
+        self.resolved_count = 0
+        if user32 != 0:
+            self.fn_peek_message = _win32_get_proc(user32, "PeekMessageW")
+            self.fn_translate_message = _win32_get_proc(user32, "TranslateMessage")
+            self.fn_dispatch_message = _win32_get_proc(user32, "DispatchMessageW")
+            self.fn_def_window_proc = _win32_get_proc(user32, "DefWindowProcW")
+            self.fn_post_quit_message = _win32_get_proc(user32, "PostQuitMessage")
+            self.fn_get_window_long_ptr = _win32_get_proc(user32, "GetWindowLongPtrW")
+            self.fn_set_window_long_ptr = _win32_get_proc(user32, "SetWindowLongPtrW")
+            self.fn_set_window_pos = _win32_get_proc(user32, "SetWindowPos")
+            self.fn_get_window_rect = _win32_get_proc(user32, "GetWindowRect")
+            self.fn_monitor_from_window = _win32_get_proc(user32, "MonitorFromWindow")
+            self.fn_get_monitor_info = _win32_get_proc(user32, "GetMonitorInfoW")
+            self.fn_register_raw_input_devices = _win32_get_proc(user32, "RegisterRawInputDevices")
+            self.fn_get_raw_input_data = _win32_get_proc(user32, "GetRawInputData")
+            self.fn_show_cursor = _win32_get_proc(user32, "ShowCursor")
+            self.fn_clip_cursor = _win32_get_proc(user32, "ClipCursor")
+        if gdi32 != 0:
+            self.fn_stretch_dibits = _win32_get_proc(gdi32, "StretchDIBits")
+        if imm32 != 0:
+            self.fn_imm_get_context = _win32_get_proc(imm32, "ImmGetContext")
+            self.fn_imm_release_context = _win32_get_proc(imm32, "ImmReleaseContext")
+            self.fn_imm_get_composition_string = _win32_get_proc(imm32, "ImmGetCompositionStringW")
+        if xinput != 0:
+            self.fn_xinput_get_state = _win32_get_proc(xinput, "XInputGetState")
+            self.fn_xinput_set_state = _win32_get_proc(xinput, "XInputSetState")
+        if dxgi != 0:
+            self.fn_create_dxgi_factory1 = _win32_get_proc(dxgi, "CreateDXGIFactory1")
+        if shell32 != 0:
+            self.fn_drag_query_file = _win32_get_proc(shell32, "DragQueryFileW")
+            self.fn_drag_finish = _win32_get_proc(shell32, "DragFinish")
+        for p in [
+            self.fn_peek_message,
+            self.fn_translate_message,
+            self.fn_dispatch_message,
+            self.fn_def_window_proc,
+            self.fn_post_quit_message,
+            self.fn_get_window_long_ptr,
+            self.fn_set_window_long_ptr,
+            self.fn_set_window_pos,
+            self.fn_get_window_rect,
+            self.fn_monitor_from_window,
+            self.fn_get_monitor_info,
+            self.fn_register_raw_input_devices,
+            self.fn_get_raw_input_data,
+            self.fn_show_cursor,
+            self.fn_clip_cursor,
+            self.fn_stretch_dibits,
+            self.fn_imm_get_context,
+            self.fn_imm_release_context,
+            self.fn_imm_get_composition_string,
+            self.fn_xinput_get_state,
+            self.fn_xinput_set_state,
+            self.fn_create_dxgi_factory1,
+            self.fn_drag_query_file,
+            self.fn_drag_finish,
+        ]:
+            if p != 0:
+                self.resolved_count += 1
+
+
 def _win32_wndproc_trampoline(
     hwnd: Int, msg: UInt32, wparam: UInt64, lparam: Int64
 ) abi("C") -> Int64:
-    """Win32 `WNDPROC` callback: records `WM_CLOSE`/`WM_DESTROY` via `GWLP_USERDATA` without leaking DLL refs."""
+    """Win32 `WNDPROC` callback: uses cached proc pointers stored in `GWLP_USERDATA` state block."""
     comptime if IS_WINDOWS:
+        # Layout of 32-byte `wndproc_state_ptr`:
+        # [0..7]: Atomic[Int32] close_flag
+        # [8..15]: fn_def_window_proc (Int)
+        # [16..23]: fn_post_quit_message (Int)
+        # [24..31]: fn_get_window_long_ptr (Int)
         var h_user32 = _win32_get_module_handle("user32.dll")
         if h_user32 == 0:
             return 0
-        if msg == UInt32(WM_CLOSE) or msg == UInt32(WM_DESTROY):
-            var state_addr = 0
-            var fn_get_long = _win32_get_proc(h_user32, "GetWindowLongPtrW")
-            if fn_get_long != 0:
-                comptime GetLongFn = def(Int, Int32) thin abi("C") -> Int64
-                state_addr = Int(
-                    Pointer(to=fn_get_long).unsafe_bitcast[GetLongFn]()[unsafe_offset=0](
-                        hwnd, GWLP_USERDATA
-                    )
+        var fn_get_long = _win32_get_proc(h_user32, "GetWindowLongPtrW")
+        var state_addr = 0
+        if fn_get_long != 0:
+            comptime GetLongFn = def(Int, Int32) thin abi("C") -> Int64
+            state_addr = Int(
+                Pointer(to=fn_get_long).unsafe_bitcast[GetLongFn]()[unsafe_offset=0](
+                    hwnd, GWLP_USERDATA
                 )
+            )
+        if msg == UInt32(WM_CLOSE) or msg == UInt32(WM_DESTROY):
             if state_addr != 0:
                 Pointer[Atomic[Int32], origin=MutAnyOrigin](
                     unsafe_from_address=state_addr
                 )[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(1))
                 if msg == UInt32(WM_DESTROY):
-                    var fn_post_quit = _win32_get_proc(h_user32, "PostQuitMessage")
+                    var fn_post_quit = Pointer[Int, origin=ImmutAnyOrigin](
+                        unsafe_from_address=state_addr + 16
+                    )[unsafe_offset=0]
                     if fn_post_quit != 0:
                         comptime PostQuitFn = def(Int32) thin abi("C") -> None
                         Pointer(to=fn_post_quit).unsafe_bitcast[PostQuitFn]()[unsafe_offset=0](0)
             return 0
-        var def_proc = _win32_get_proc(h_user32, "DefWindowProcW")
+        var def_proc = (
+            Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=state_addr + 8)[unsafe_offset=0]
+            if state_addr != 0
+            else _win32_get_proc(h_user32, "DefWindowProcW")
+        )
         if def_proc != 0:
             comptime DefFn = def(Int, UInt32, UInt64, Int64) thin abi("C") -> Int64
             return Pointer(to=def_proc).unsafe_bitcast[DefFn]()[unsafe_offset=0](
@@ -432,6 +811,17 @@ struct Win32Window(WindowBackend):
     var gdi32_lib: Int
     var kernel32_lib: Int
     var shcore_lib: Int
+    var imm32_lib: Int
+    var xinput_lib: Int
+    var dxgi_lib: Int
+    var shell32_lib: Int
+    var procs: Win32ProcTable
+    var raw_mouse_registered: Bool
+    var dxgi_adapter: Win32DxgiAdapterInfo
+    var lifecycle_queue: List[LifecycleEvent]
+    var vkb_visible: Bool
+    var safe_insets: SafeAreaInsets
+    var thermal_state: ThermalPowerState
     var pending_text_utf8: String
     var pending_dropped_files: List[String]
     var dib_header: List[UInt8]
@@ -460,6 +850,17 @@ struct Win32Window(WindowBackend):
         self.gdi32_lib = 0
         self.kernel32_lib = 0
         self.shcore_lib = 0
+        self.imm32_lib = 0
+        self.xinput_lib = 0
+        self.dxgi_lib = 0
+        self.shell32_lib = 0
+        self.procs = Win32ProcTable()
+        self.raw_mouse_registered = False
+        self.dxgi_adapter = Win32DxgiAdapterInfo()
+        self.lifecycle_queue = List[LifecycleEvent]()
+        self.vkb_visible = False
+        self.safe_insets = SafeAreaInsets()
+        self.thermal_state = ThermalPowerState()
         self.pending_text_utf8 = ""
         self.pending_dropped_files = List[String]()
         self.dib_header = win32_pack_bitmapinfoheader(1280, 720)
@@ -488,6 +889,17 @@ struct Win32Window(WindowBackend):
         self.gdi32_lib = existing.gdi32_lib
         self.kernel32_lib = existing.kernel32_lib
         self.shcore_lib = existing.shcore_lib
+        self.imm32_lib = existing.imm32_lib
+        self.xinput_lib = existing.xinput_lib
+        self.dxgi_lib = existing.dxgi_lib
+        self.shell32_lib = existing.shell32_lib
+        self.procs = existing.procs^
+        self.raw_mouse_registered = existing.raw_mouse_registered
+        self.dxgi_adapter = existing.dxgi_adapter^
+        self.lifecycle_queue = existing.lifecycle_queue^
+        self.vkb_visible = existing.vkb_visible
+        self.safe_insets = existing.safe_insets
+        self.thermal_state = existing.thermal_state
         self.pending_text_utf8 = existing.pending_text_utf8^
         self.pending_dropped_files = existing.pending_dropped_files^
         self.dib_header = existing.dib_header^
@@ -500,6 +912,10 @@ struct Win32Window(WindowBackend):
         existing.gdi32_lib = 0
         existing.kernel32_lib = 0
         existing.shcore_lib = 0
+        existing.imm32_lib = 0
+        existing.xinput_lib = 0
+        existing.dxgi_lib = 0
+        existing.shell32_lib = 0
         existing.gpu_swapchain = 0
         existing.wndproc_state_ptr = 0
         existing.active_flag = False
@@ -525,9 +941,23 @@ struct Win32Window(WindowBackend):
             self.user32_lib = _win32_load_dll("user32.dll")
             self.gdi32_lib = _win32_load_dll("gdi32.dll")
             self.shcore_lib = _win32_load_dll("shcore.dll")
+            self.imm32_lib = _win32_load_dll("imm32.dll")
+            self.xinput_lib = _win32_load_dll("xinput1_4.dll")
+            if self.xinput_lib == 0:
+                self.xinput_lib = _win32_load_dll("xinput9_1_0.dll")
+            self.dxgi_lib = _win32_load_dll("dxgi.dll")
+            self.shell32_lib = _win32_load_dll("shell32.dll")
             if self.user32_lib == 0 or self.gdi32_lib == 0 or self.kernel32_lib == 0:
                 self.shutdown()
                 return False
+            self.procs.resolve(
+                self.user32_lib,
+                self.gdi32_lib,
+                self.imm32_lib,
+                self.xinput_lib,
+                self.dxgi_lib,
+                self.shell32_lib,
+            )
 
             var fn_dpi_ctx = _win32_get_proc(self.user32_lib, "SetProcessDpiAwarenessContext")
             if fn_dpi_ctx != 0:
@@ -606,12 +1036,14 @@ struct Win32Window(WindowBackend):
                 self.shutdown()
                 return False
 
-            self.wndproc_state_ptr = external_call["calloc", Int](Int(1), Int(8))
+            self.wndproc_state_ptr = external_call["calloc", Int](Int(4), Int(8))
             if self.wndproc_state_ptr != 0:
-                var fn_set_long = _win32_get_proc(self.user32_lib, "SetWindowLongPtrW")
-                if fn_set_long != 0:
+                Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=self.wndproc_state_ptr + 8)[unsafe_offset=0] = self.procs.fn_def_window_proc
+                Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=self.wndproc_state_ptr + 16)[unsafe_offset=0] = self.procs.fn_post_quit_message
+                Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=self.wndproc_state_ptr + 24)[unsafe_offset=0] = self.procs.fn_get_window_long_ptr
+                if self.procs.fn_set_window_long_ptr != 0:
                     comptime SetLongPtrFn = def(UInt64, Int32, Int64) thin abi("C") -> Int64
-                    _ = Pointer(to=fn_set_long).unsafe_bitcast[SetLongPtrFn]()[unsafe_offset=0](
+                    _ = Pointer(to=self.procs.fn_set_window_long_ptr).unsafe_bitcast[SetLongPtrFn]()[unsafe_offset=0](
                         self.hwnd, GWLP_USERDATA, Int64(self.wndproc_state_ptr)
                     )
 
@@ -637,19 +1069,177 @@ struct Win32Window(WindowBackend):
         else:
             return False
 
+    def _push_lifecycle(mut self, kind: Int, w: Int = 0, h: Int = 0, reason: Int = 0):
+        self.lifecycle_queue.append(LifecycleEvent(kind, 0, w, h, reason))
+
+    def set_pointer_lock(mut self, locked: Bool):
+        self.pointer_locked = locked
+        comptime if IS_WINDOWS:
+            if not self.active():
+                return
+            if locked and not self.raw_mouse_registered and self.procs.fn_register_raw_input_devices != 0:
+                var rid = win32_pack_rawinputdevice(
+                    HID_USAGE_PAGE_GENERIC, HID_USAGE_GENERIC_MOUSE, 0, self.hwnd
+                )
+                comptime RegRidFn = def(Int, UInt32, UInt32) thin abi("C") -> Int32
+                var fn_r = self.procs.fn_register_raw_input_devices
+                if Pointer(to=fn_r).unsafe_bitcast[RegRidFn]()[unsafe_offset=0](
+                    Int(rid.unsafe_ptr()), 1, UInt32(WIN32_RAWINPUTDEVICE_BYTES)
+                ) != 0:
+                    self.raw_mouse_registered = True
+                _ = len(rid)
+            if self.procs.fn_show_cursor != 0:
+                comptime ShowCurFn = def(Int32) thin abi("C") -> Int32
+                var fn_sc = self.procs.fn_show_cursor
+                _ = Pointer(to=fn_sc).unsafe_bitcast[ShowCurFn]()[unsafe_offset=0](Int32(0) if locked else Int32(1))
+            if self.procs.fn_clip_cursor != 0:
+                comptime ClipFn = def(Int) thin abi("C") -> Int32
+                var fn_cc = self.procs.fn_clip_cursor
+                if locked and self.procs.fn_get_window_rect != 0:
+                    var rect = win32_pack_rect(0, 0, 0, 0)
+                    comptime GetRectFn = def(UInt64, Int) thin abi("C") -> Int32
+                    var fn_gr = self.procs.fn_get_window_rect
+                    if Pointer(to=fn_gr).unsafe_bitcast[GetRectFn]()[unsafe_offset=0](
+                        self.hwnd, Int(rect.unsafe_ptr())
+                    ) != 0:
+                        _ = Pointer(to=fn_cc).unsafe_bitcast[ClipFn]()[unsafe_offset=0](Int(rect.unsafe_ptr()))
+                    _ = len(rect)
+                else:
+                    _ = Pointer(to=fn_cc).unsafe_bitcast[ClipFn]()[unsafe_offset=0](0)
+
+    def apply_raw_mouse_bytes(mut self, raw_buf: List[UInt8], mut input: InputState) -> Bool:
+        """Decodes a `WM_INPUT` `RAWINPUT` payload and feeds relative motion when `pointer_locked`."""
+        var parsed = win32_parse_raw_mouse_delta(raw_buf)
+        if not parsed[0]:
+            return False
+        if self.pointer_locked:
+            input.add_mouse_delta(Float32(parsed[1]), Float32(parsed[2]))
+        return True
+
+    def apply_ime_composition(
+        mut self,
+        preedit_utf16: List[UInt16],
+        result_utf16: List[UInt16],
+        cursor_cp: Int,
+        flags: UInt32,
+        mut input: InputState,
+    ):
+        """Applies decoded `imm32.dll` `WM_IME_COMPOSITION` preedit/commit buffers into `InputState`."""
+        if (flags & GCS_RESULTSTR) != 0 and len(result_utf16) > 0:
+            var committed = utf16le_to_utf8(result_utf16)
+            if committed.byte_length() > 0:
+                input.commit_ime_preedit(committed)
+        if (flags & GCS_COMPSTR) != 0:
+            var pre = utf16le_to_utf8(preedit_utf16)
+            input.set_ime_preedit(pre, cursor_cp, 0)
+
+    def poll_xinput_gamepads(mut self, mut input: InputState):
+        """Polls up to 4 XInput controllers via cached `xinput1_4.dll` function pointers."""
+        comptime if IS_WINDOWS:
+            if self.procs.fn_xinput_get_state == 0:
+                return
+            comptime XInputGetFn = def(UInt32, Int) thin abi("C") -> UInt32
+            comptime XInputSetFn = def(UInt32, Int) thin abi("C") -> UInt32
+            var fn_get = self.procs.fn_xinput_get_state
+            var fn_set = self.procs.fn_xinput_set_state
+            var state_buf = List[UInt8](length=WIN32_XINPUT_STATE_BYTES, fill=0)
+            for slot in range(MAX_PADS):
+                var rc = Pointer(to=fn_get).unsafe_bitcast[XInputGetFn]()[unsafe_offset=0](
+                    UInt32(slot), Int(state_buf.unsafe_ptr())
+                )
+                if rc == 0:
+                    _ = win32_parse_xinput_state(slot, state_buf, input)
+                    if fn_set != 0:
+                        var vib = win32_pack_xinput_vibration(
+                            input.pads[slot].rumble_weak, input.pads[slot].rumble_strong
+                        )
+                        _ = Pointer(to=fn_set).unsafe_bitcast[XInputSetFn]()[unsafe_offset=0](
+                            UInt32(slot), Int(vib.unsafe_ptr())
+                        )
+                        _ = len(vib)
+                else:
+                    input.pads[slot].connected = False
+            _ = len(state_buf)
+        else:
+            _ = input.uses_legacy_jsdev()
+
+    def query_dxgi_diagnostics(mut self) -> Win32DxgiAdapterInfo:
+        """Queries primary DXGI 1.1 adapter metadata via `dxgi.dll` (cached on `self.dxgi_adapter`)."""
+        comptime if IS_WINDOWS:
+            if self.procs.fn_create_dxgi_factory1 != 0:
+                # IID_IDXGIFactory1 = {770AAE78-F26F-4DBA-A829-253C83D1B387}
+                var iid = List[UInt8](length=16, fill=0)
+                _w32_put32(iid, 0, 0x770AAE78)
+                _w32_put16(iid, 4, 0xF26F)
+                _w32_put16(iid, 6, 0x4DBA)
+                iid[8] = 0xA8
+                iid[9] = 0x29
+                iid[10] = 0x25
+                iid[11] = 0x3C
+                iid[12] = 0x83
+                iid[13] = 0xD1
+                iid[14] = 0xB3
+                iid[15] = 0x87
+                var factory = 0
+                comptime CreateFactoryFn = def(Int, Int) thin abi("C") -> Int32
+                var fn_cf = self.procs.fn_create_dxgi_factory1
+                var hr = Pointer(to=fn_cf).unsafe_bitcast[CreateFactoryFn]()[unsafe_offset=0](
+                    Int(iid.unsafe_ptr()), Int(Pointer(to=factory))
+                )
+                _ = len(iid)
+                if hr >= 0 and factory != 0:
+                    var vtbl = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=factory)[unsafe_offset=0]
+                    var fn_enum1 = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=vtbl)[unsafe_offset=12]
+                    var fn_rel = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=vtbl)[unsafe_offset=2]
+                    var adapter = 0
+                    comptime EnumFn = def(Int, UInt32, Int) thin abi("C") -> Int32
+                    comptime RelFn = def(Int) thin abi("C") -> UInt32
+                    if fn_enum1 != 0 and Pointer(to=fn_enum1).unsafe_bitcast[EnumFn]()[unsafe_offset=0](
+                        factory, 0, Int(Pointer(to=adapter))
+                    ) >= 0 and adapter != 0:
+                        var a_vtbl = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=adapter)[unsafe_offset=0]
+                        var fn_desc1 = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=a_vtbl)[unsafe_offset=10]
+                        var fn_arel = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=a_vtbl)[unsafe_offset=2]
+                        var desc_buf = List[UInt8](length=WIN32_DXGI_ADAPTER_DESC1_BYTES, fill=0)
+                        comptime DescFn = def(Int, Int) thin abi("C") -> Int32
+                        if fn_desc1 != 0 and Pointer(to=fn_desc1).unsafe_bitcast[DescFn]()[unsafe_offset=0](
+                            adapter, Int(desc_buf.unsafe_ptr())
+                        ) >= 0:
+                            self.dxgi_adapter = win32_parse_dxgi_adapter_desc1(desc_buf)
+                        _ = len(desc_buf)
+                        if fn_arel != 0:
+                            _ = Pointer(to=fn_arel).unsafe_bitcast[RelFn]()[unsafe_offset=0](adapter)
+                    if fn_rel != 0:
+                        _ = Pointer(to=fn_rel).unsafe_bitcast[RelFn]()[unsafe_offset=0](factory)
+        return self.dxgi_adapter.copy()
+
     def process_win32_message(
         mut self, msg: Int, wparam: UInt64, lparam: Int64, mut input: InputState
     ):
         """Translates a Win32 message (`WM_*`) into `Win32Window` and `InputState` updates."""
         if msg == WM_CLOSE or msg == WM_DESTROY or msg == WM_QUIT:
             self.close_requested = True
+            self._push_lifecycle(LIFECYCLE_TERMINATE, self.width, self.height, msg)
             return
         if msg == WM_SIZE:
             var w = Int(UInt64(lparam) & 0xFFFF)
             var h = Int((UInt64(lparam) >> 16) & 0xFFFF)
+            if wparam == SIZE_MINIMIZED or (w == 0 and h == 0):
+                self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, Int(SIZE_MINIMIZED))
+                self._push_lifecycle(LIFECYCLE_SURFACE_LOST, 0, 0, Int(SIZE_MINIMIZED))
+                return
             self.width = max(1, w)
             self.height = max(1, h)
             self.dib_header = win32_pack_bitmapinfoheader(self.width, self.height)
+            self._push_lifecycle(LIFECYCLE_SURFACE_RESTORED, self.width, self.height, 0)
+            return
+        if msg == WM_ACTIVATEAPP:
+            if wparam == 0:
+                self.focused = False
+                self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, WM_ACTIVATEAPP)
+            else:
+                self.focused = True
+                self._push_lifecycle(LIFECYCLE_RESUME, self.width, self.height, WM_ACTIVATEAPP)
             return
         if msg == WM_DPICHANGED:
             var new_dpi = Int(wparam & 0xFFFF)
@@ -658,10 +1248,96 @@ struct Win32Window(WindowBackend):
             return
         if msg == WM_SETFOCUS:
             self.focused = True
+            self._push_lifecycle(LIFECYCLE_RESUME, self.width, self.height, WM_SETFOCUS)
             return
         if msg == WM_KILLFOCUS:
             self.focused = False
             self.high_surrogate = 0
+            self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, WM_KILLFOCUS)
+            return
+        if msg == WM_IME_STARTCOMPOSITION:
+            input.set_ime_preedit(String(""), 0, 0)
+            return
+        if msg == WM_IME_ENDCOMPOSITION:
+            input.clear_ime_preedit()
+            return
+        if msg == WM_IME_COMPOSITION:
+            comptime if IS_WINDOWS:
+                if (
+                    self.procs.fn_imm_get_context != 0
+                    and self.procs.fn_imm_release_context != 0
+                    and self.procs.fn_imm_get_composition_string != 0
+                ):
+                    comptime ImmGetCtxFn = def(UInt64) thin abi("C") -> UInt64
+                    comptime ImmRelCtxFn = def(UInt64, UInt64) thin abi("C") -> Int32
+                    comptime ImmGetStrFn = def(UInt64, UInt32, Int, UInt32) thin abi("C") -> Int32
+                    var fn_gc = self.procs.fn_imm_get_context
+                    var fn_rc = self.procs.fn_imm_release_context
+                    var fn_gs = self.procs.fn_imm_get_composition_string
+                    var himc = Pointer(to=fn_gc).unsafe_bitcast[ImmGetCtxFn]()[unsafe_offset=0](self.hwnd)
+                    if himc != 0:
+                        var flags = UInt32(UInt64(lparam) & 0xFFFFFFFF)
+                        var res_u16 = List[UInt16]()
+                        var pre_u16 = List[UInt16]()
+                        var cursor_cp = -1
+                        if (flags & GCS_CURSORPOS) != 0:
+                            var cp = Int(Pointer(to=fn_gs).unsafe_bitcast[ImmGetStrFn]()[unsafe_offset=0](himc, GCS_CURSORPOS, 0, 0))
+                            if cp >= 0:
+                                cursor_cp = cp
+                        if (flags & GCS_RESULTSTR) != 0:
+                            var nbytes = Int(Pointer(to=fn_gs).unsafe_bitcast[ImmGetStrFn]()[unsafe_offset=0](himc, GCS_RESULTSTR, 0, 0))
+                            if nbytes > 0 and nbytes < 65536:
+                                res_u16.resize(nbytes // 2, UInt16(0))
+                                _ = Pointer(to=fn_gs).unsafe_bitcast[ImmGetStrFn]()[unsafe_offset=0](
+                                    himc, GCS_RESULTSTR, Int(res_u16.unsafe_ptr()), UInt32(nbytes)
+                                )
+                        if (flags & GCS_COMPSTR) != 0:
+                            var nbytes = Int(Pointer(to=fn_gs).unsafe_bitcast[ImmGetStrFn]()[unsafe_offset=0](himc, GCS_COMPSTR, 0, 0))
+                            if nbytes > 0 and nbytes < 65536:
+                                pre_u16.resize(nbytes // 2, UInt16(0))
+                                _ = Pointer(to=fn_gs).unsafe_bitcast[ImmGetStrFn]()[unsafe_offset=0](
+                                    himc, GCS_COMPSTR, Int(pre_u16.unsafe_ptr()), UInt32(nbytes)
+                                )
+                        self.apply_ime_composition(pre_u16, res_u16, cursor_cp, flags, input)
+                        _ = Pointer(to=fn_rc).unsafe_bitcast[ImmRelCtxFn]()[unsafe_offset=0](self.hwnd, himc)
+            return
+        if msg == WM_INPUT:
+            comptime if IS_WINDOWS:
+                if self.procs.fn_get_raw_input_data != 0:
+                    comptime GetRidFn = def(Int64, UInt32, Int, Int, UInt32) thin abi("C") -> UInt32
+                    var fn_rid = self.procs.fn_get_raw_input_data
+                    var sz: UInt32 = 0
+                    _ = Pointer(to=fn_rid).unsafe_bitcast[GetRidFn]()[unsafe_offset=0](
+                        lparam, RID_INPUT, 0, Int(Pointer(to=sz)), UInt32(WIN32_RAWINPUT_HEADER_BYTES)
+                    )
+                    if sz >= UInt32(WIN32_RAWINPUT_MOUSE_BYTES) and sz <= UInt32(1024):
+                        var rbuf = List[UInt8](length=Int(sz), fill=0)
+                        var got = Pointer(to=fn_rid).unsafe_bitcast[GetRidFn]()[unsafe_offset=0](
+                            lparam, RID_INPUT, Int(rbuf.unsafe_ptr()), Int(Pointer(to=sz)), UInt32(WIN32_RAWINPUT_HEADER_BYTES)
+                        )
+                        if got >= UInt32(WIN32_RAWINPUT_MOUSE_BYTES):
+                            _ = self.apply_raw_mouse_bytes(rbuf, input)
+            return
+        if msg == WM_DROPFILES:
+            comptime if IS_WINDOWS:
+                if self.procs.fn_drag_query_file != 0 and self.procs.fn_drag_finish != 0:
+                    comptime DragQueryFn = def(UInt64, UInt32, Int, UInt32) thin abi("C") -> UInt32
+                    comptime DragFinishFn = def(UInt64) thin abi("C") -> None
+                    var fn_dq = self.procs.fn_drag_query_file
+                    var fn_df = self.procs.fn_drag_finish
+                    var count = Int(Pointer(to=fn_dq).unsafe_bitcast[DragQueryFn]()[unsafe_offset=0](wparam, 0xFFFFFFFF, 0, 0))
+                    for fi in range(min(count, 64)):
+                        var chars = Int(Pointer(to=fn_dq).unsafe_bitcast[DragQueryFn]()[unsafe_offset=0](wparam, UInt32(fi), 0, 0))
+                        if chars > 0 and chars < 32768:
+                            var wbuf = List[UInt16](length=chars + 1, fill=0)
+                            _ = Pointer(to=fn_dq).unsafe_bitcast[DragQueryFn]()[unsafe_offset=0](
+                                wparam, UInt32(fi), Int(wbuf.unsafe_ptr()), UInt32(chars + 1)
+                            )
+                            var path = utf16le_to_utf8(wbuf)
+                            if path.byte_length() > 0:
+                                self.pending_dropped_files.append(path)
+                                input.push_dropped_file(path)
+                    Pointer(to=fn_df).unsafe_bitcast[DragFinishFn]()[unsafe_offset=0](wparam)
             return
         if msg == WM_KEYDOWN or msg == WM_SYSKEYDOWN:
             var fk = win32_resolve_vk(Int(wparam & 0xFFFF), lparam)
@@ -731,6 +1407,10 @@ struct Win32Window(WindowBackend):
             var delta = Int(Int16(UInt16((wparam >> 16) & 0xFFFF)))
             input.wheel += Float32(delta) / Float32(120.0)
             return
+        if msg == WM_MOUSEHWHEEL:
+            var delta = Int(Int16(UInt16((wparam >> 16) & 0xFFFF)))
+            input.wheel_x += Float32(delta) / Float32(120.0)
+            return
 
     def poll_events(mut self, mut input: InputState):
         comptime if IS_WINDOWS:
@@ -742,9 +1422,9 @@ struct Win32Window(WindowBackend):
                 )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
                 if flag != 0:
                     self.close_requested = True
-            var fn_peek = _win32_get_proc(self.user32_lib, "PeekMessageW")
-            var fn_trans = _win32_get_proc(self.user32_lib, "TranslateMessage")
-            var fn_disp = _win32_get_proc(self.user32_lib, "DispatchMessageW")
+            var fn_peek = self.procs.fn_peek_message
+            var fn_trans = self.procs.fn_translate_message
+            var fn_disp = self.procs.fn_dispatch_message
             if fn_peek == 0:
                 return
             comptime PeekFn = def(Int, UInt64, UInt32, UInt32, UInt32) thin abi("C") -> Int32
@@ -767,6 +1447,7 @@ struct Win32Window(WindowBackend):
                 if fn_disp != 0:
                     _ = Pointer(to=fn_disp).unsafe_bitcast[DispFn]()[unsafe_offset=0](msg_ptr)
             _ = len(msg_buf)
+            self.poll_xinput_gamepads(input)
             if self.wndproc_state_ptr != 0:
                 var flag = Pointer[Atomic[Int32], origin=MutAnyOrigin](
                     unsafe_from_address=self.wndproc_state_ptr
@@ -787,7 +1468,7 @@ struct Win32Window(WindowBackend):
                 or len(pixels) < width * height
             ):
                 return
-            var fn_stretch = _win32_get_proc(self.gdi32_lib, "StretchDIBits")
+            var fn_stretch = self.procs.fn_stretch_dibits
             if fn_stretch == 0:
                 return
             var bmi = win32_pack_bitmapinfoheader(width, height)
@@ -818,9 +1499,9 @@ struct Win32Window(WindowBackend):
         comptime if IS_WINDOWS:
             if not self.active() or self.user32_lib == 0:
                 return
-            var fn_get_long = _win32_get_proc(self.user32_lib, "GetWindowLongPtrW")
-            var fn_set_long = _win32_get_proc(self.user32_lib, "SetWindowLongPtrW")
-            var fn_set_pos = _win32_get_proc(self.user32_lib, "SetWindowPos")
+            var fn_get_long = self.procs.fn_get_window_long_ptr
+            var fn_set_long = self.procs.fn_set_window_long_ptr
+            var fn_set_pos = self.procs.fn_set_window_pos
             if fn_get_long == 0 or fn_set_long == 0 or fn_set_pos == 0:
                 return
             comptime GetLongFn = def(UInt64, Int32) thin abi("C") -> Int64
@@ -829,16 +1510,85 @@ struct Win32Window(WindowBackend):
             var style = UInt32(Pointer(to=fn_get_long).unsafe_bitcast[GetLongFn]()[unsafe_offset=0](self.hwnd, GWL_STYLE))
             if self.fullscreen:
                 self.saved_style = style
+                # Save pre-fullscreen window rect so exiting fullscreen restores exact monitor position & size.
+                if self.procs.fn_get_window_rect != 0:
+                    var rbuf = win32_pack_rect(0, 0, 0, 0)
+                    comptime GetRectFn = def(UInt64, Int) thin abi("C") -> Int32
+                    var fn_gr = self.procs.fn_get_window_rect
+                    if Pointer(to=fn_gr).unsafe_bitcast[GetRectFn]()[unsafe_offset=0](
+                        self.hwnd, Int(rbuf.unsafe_ptr())
+                    ) != 0:
+                        self.saved_rect[0] = Int32(_w32_get32(rbuf, 0))
+                        self.saved_rect[1] = Int32(_w32_get32(rbuf, 4))
+                        self.saved_rect[2] = Int32(_w32_get32(rbuf, 8))
+                        self.saved_rect[3] = Int32(_w32_get32(rbuf, 12))
+                    _ = len(rbuf)
+                var mon_x = Int32(0)
+                var mon_y = Int32(0)
+                var mon_w = Int32(self.width)
+                var mon_h = Int32(self.height)
+                if self.procs.fn_monitor_from_window != 0 and self.procs.fn_get_monitor_info != 0:
+                    comptime MonFromWinFn = def(UInt64, UInt32) thin abi("C") -> UInt64
+                    comptime GetMonInfoFn = def(UInt64, Int) thin abi("C") -> Int32
+                    var fn_mfw = self.procs.fn_monitor_from_window
+                    var fn_gmi = self.procs.fn_get_monitor_info
+                    var hmon = Pointer(to=fn_mfw).unsafe_bitcast[MonFromWinFn]()[unsafe_offset=0](
+                        self.hwnd, MONITOR_DEFAULTTONEAREST
+                    )
+                    if hmon != 0:
+                        var mi = win32_pack_monitorinfo()
+                        if Pointer(to=fn_gmi).unsafe_bitcast[GetMonInfoFn]()[unsafe_offset=0](
+                            hmon, Int(mi.unsafe_ptr())
+                        ) != 0:
+                            var mr = win32_parse_monitorinfo_rect(mi)
+                            mon_x = mr[0]
+                            mon_y = mr[1]
+                            mon_w = max(Int32(1), mr[2] - mr[0])
+                            mon_h = max(Int32(1), mr[3] - mr[1])
+                        _ = len(mi)
                 _ = Pointer(to=fn_set_long).unsafe_bitcast[SetLongFn]()[unsafe_offset=0](
                     self.hwnd, GWL_STYLE, Int64((style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP)
+                )
+                _ = Pointer(to=fn_set_pos).unsafe_bitcast[SetPosFn]()[unsafe_offset=0](
+                    self.hwnd, 0, mon_x, mon_y, mon_w, mon_h, SWP_NOOWNERZORDER | SWP_FRAMECHANGED
                 )
             else:
                 _ = Pointer(to=fn_set_long).unsafe_bitcast[SetLongFn]()[unsafe_offset=0](
                     self.hwnd, GWL_STYLE, Int64(self.saved_style | WS_OVERLAPPEDWINDOW)
                 )
-            _ = Pointer(to=fn_set_pos).unsafe_bitcast[SetPosFn]()[unsafe_offset=0](
-                self.hwnd, 0, 0, 0, Int32(self.width), Int32(self.height), SWP_NOOWNERZORDER | SWP_FRAMECHANGED
-            )
+                var rx = self.saved_rect[0]
+                var ry = self.saved_rect[1]
+                var rw = max(Int32(1), self.saved_rect[2] - self.saved_rect[0])
+                var rh = max(Int32(1), self.saved_rect[3] - self.saved_rect[1])
+                if rw <= Int32(1) or rh <= Int32(1):
+                    rw = Int32(self.width)
+                    rh = Int32(self.height)
+                _ = Pointer(to=fn_set_pos).unsafe_bitcast[SetPosFn]()[unsafe_offset=0](
+                    self.hwnd, 0, rx, ry, rw, rh, SWP_NOOWNERZORDER | SWP_FRAMECHANGED
+                )
+
+    def poll_lifecycle_event(mut self) -> LifecycleEvent:
+        if len(self.lifecycle_queue) == 0:
+            return LifecycleEvent()
+        var ev = self.lifecycle_queue[0]
+        var next_q = List[LifecycleEvent](capacity=max(0, len(self.lifecycle_queue) - 1))
+        for i in range(1, len(self.lifecycle_queue)):
+            next_q.append(self.lifecycle_queue[i])
+        self.lifecycle_queue = next_q^
+        return ev
+
+    def safe_area_insets(self) -> SafeAreaInsets:
+        return self.safe_insets
+
+    def thermal_power_state(self) -> ThermalPowerState:
+        return self.thermal_state
+
+    def set_virtual_keyboard(mut self, visible: Bool, input_type: Int = VKB_TYPE_TEXT):
+        _ = input_type
+        self.vkb_visible = visible
+
+    def virtual_keyboard_visible(self) -> Bool:
+        return self.vkb_visible
 
     def should_close(self) -> Bool:
         return self.close_requested
@@ -924,6 +1674,9 @@ struct Win32Window(WindowBackend):
                         return out
         return self.clipboard_text
 
+    def presents_on_gpu(self) -> Bool:
+        return self.gpu_swapchain != 0
+
     def attach_vulkan(
         mut self,
         mut vk: VulkanGpu,
@@ -942,7 +1695,7 @@ struct Win32Window(WindowBackend):
             prefer_mailbox=prefer_mailbox,
             prefer_hdr10=prefer_hdr10,
         )
-        self.gpu_swapchain = sc.vk_swapchain
+        self.gpu_swapchain = UInt64(sc.vk_swapchain)
         return sc^
 
     def shutdown(mut self):
@@ -965,6 +1718,10 @@ struct Win32Window(WindowBackend):
                     _ = Pointer(to=fn_dest).unsafe_bitcast[DestFn]()[unsafe_offset=0](self.hwnd)
             if self.wndproc_state_ptr != 0:
                 external_call["free", NoneType](self.wndproc_state_ptr)
+            _win32_free_dll(self.shell32_lib)
+            _win32_free_dll(self.dxgi_lib)
+            _win32_free_dll(self.xinput_lib)
+            _win32_free_dll(self.imm32_lib)
             _win32_free_dll(self.shcore_lib)
             _win32_free_dll(self.gdi32_lib)
             _win32_free_dll(self.user32_lib)
@@ -976,6 +1733,14 @@ struct Win32Window(WindowBackend):
         self.gdi32_lib = 0
         self.kernel32_lib = 0
         self.shcore_lib = 0
+        self.imm32_lib = 0
+        self.xinput_lib = 0
+        self.dxgi_lib = 0
+        self.shell32_lib = 0
+        self.procs = Win32ProcTable()
+        self.raw_mouse_registered = False
+        self.lifecycle_queue.clear()
+        self.vkb_visible = False
         self.gpu_swapchain = 0
         self.wndproc_state_ptr = 0
         self.active_flag = False

@@ -1,0 +1,90 @@
+{
+  "id": "hartwell-tavern-lincoln",
+  "title": "Hartwell Tavern grounds",
+  "location": "Minute Man National Historical Park, Lincoln, Massachusetts",
+  "origin": [
+    -71.293255,
+    42.453822
+  ],
+  "start": [
+    16,
+    20
+  ],
+  "gridOrigin": [
+    -64,
+    -64
+  ],
+  "step": 4,
+  "dem": "dem.tif",
+  "aerial": "aerial.jpg",
+  "objects": [
+    {
+      "id": "massgis-217001_911536",
+      "name": "Mapped structure 217001_911536",
+      "kind": "building",
+      "footprint": [
+        [
+          -3.31,
+          -46.6
+        ],
+        [
+          0.92,
+          -28.16
+        ],
+        [
+          13.6,
+          -31.09
+        ],
+        [
+          9.37,
+          -49.53
+        ]
+      ],
+      "height": 4,
+      "source": "MassGIS Building Structures 217001_911536. Wall height and flat roof are illustrative."
+    },
+    {
+      "id": "massgis-217008_911498",
+      "name": "Mapped structure 217008_911498",
+      "kind": "building",
+      "footprint": [
+        [
+          -11.99,
+          -3.67
+        ],
+        [
+          -10.28,
+          5.86
+        ],
+        [
+          0.7,
+          3.87
+        ],
+        [
+          0.29,
+          1.61
+        ],
+        [
+          7.91,
+          0.19
+        ],
+        [
+          4.86,
+          -16.79
+        ],
+        [
+          -0.08,
+          -15.85
+        ],
+        [
+          1.67,
+          -6.14
+        ]
+      ],
+      "height": 4,
+      "source": "MassGIS Building Structures 217008_911498. Wall height and flat roof are illustrative."
+    }
+  ],
+  "boundaryNote": "The 128 m square shows an excerpt of the park grounds. Its edges are the study window.",
+  "sources": "USGS 3DEP bare-earth elevations, MassGIS 2025 aerial imagery and two mapped building footprints. Building heights, flat roofs and exterior colors are estimates."
+}

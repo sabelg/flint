@@ -305,7 +305,16 @@ def parse_manifest(data: List[UInt8]) -> AssetManifest:
     manifest.kind = document.text(document.object_get(root, "kind"))
     manifest.folder = document.text(document.object_get(root, "folder"))
     manifest.blender_version = document.text(document.object_get(root, "blender_version"))
-    manifest.engine_format = document.integer(document.object_get(root, "engine_format"), 0)
+    var fmt_node = document.object_get(root, "engine_format")
+    manifest.engine_format = document.integer(fmt_node, 0)
+    if fmt_node < 0 or manifest.engine_format != ENGINE_FORMAT:
+        manifest.error = (
+            "incompatible manifest engine_format: got "
+            + String(manifest.engine_format)
+            + ", expected "
+            + String(ENGINE_FORMAT)
+        )
+        return manifest^
     var skinning = document.text(document.object_get(root, "skinning"))
     manifest.skinning = 0 if skinning == "lbs" else (1 if skinning == "dqs" else (2 if skinning == "cor" else -1))
     var inputs = document.object_get(root, "inputs")

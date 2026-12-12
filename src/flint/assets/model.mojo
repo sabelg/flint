@@ -2,7 +2,7 @@
 from std.math import isfinite, sqrt
 from std.sys import size_of
 from flint.core.math import Vec3
-from flint.core.transform import Quat, Mat4, trs
+from flint.core.transform import Quat, Mat4, trs, transform_normal, inverse_transpose_vector, linear_determinant
 from flint.core.springs import decay_spring
 from flint.core.ik import two_bone_ik, aim_rotation
 from flint.assets.manifest import ClipEvent
@@ -12,15 +12,40 @@ struct NativeTexture(Copyable, Movable):
     var width: Int
     var height: Int
     var pixels: List[UInt32]
+    var encoded: List[UInt8]
+    var mime: String
+    var mag_filter: Int
+    var min_filter: Int
+    var wrap_s: Int
+    var wrap_t: Int
+    var gpu_vk_format: Int
+    var gpu_mips: List[List[UInt8]]
+    var gpu_passthrough: Bool
 
     def __init__(out self):
         self.width = 0
         self.height = 0
         self.pixels = List[UInt32]()
+        self.encoded = List[UInt8]()
+        self.mime = String()
+        self.mag_filter = -1
+        self.min_filter = -1
+        self.wrap_s = -1
+        self.wrap_t = -1
+        self.gpu_vk_format = 0
+        self.gpu_mips = List[List[UInt8]]()
+        self.gpu_passthrough = False
+
+    def has_sampler(self) -> Bool:
+        return self.mag_filter >= 0 or self.min_filter >= 0 or self.wrap_s >= 0 or self.wrap_t >= 0
+
+    def has_gpu_mips(self) -> Bool:
+        return self.gpu_vk_format != 0 and len(self.gpu_mips) > 0
 
 
 struct NativeNode(Copyable, Movable):
     var name: String
+    var display_name: String  # Optional label for an independently keyed placement.
     var mesh: Int
     var skin: Int
     var mesh_indices: List[Int]
@@ -38,6 +63,7 @@ struct NativeNode(Copyable, Movable):
 
     def __init__(out self):
         self.name = ""
+        self.display_name = ""
         self.mesh = -1
         self.skin = -1
         self.mesh_indices = List[Int]()
@@ -62,13 +88,16 @@ struct NativeNode(Copyable, Movable):
 struct NativeSkin(Copyable, Movable):
     var joints: List[Int]
     var inverse_bind: List[Float32]
+    var name: String
 
     def __init__(out self):
         self.joints = List[Int]()
         self.inverse_bind = List[Float32]()
+        self.name = String()
 
 
 struct NativeMesh(Copyable, Movable):
+    var name: String
     var positions: List[Float32]
     var normals: List[Float32]
     var tangents: List[Float32]
@@ -83,10 +112,14 @@ struct NativeMesh(Copyable, Movable):
     var normal_orm_texture: Int
     var orm_texture: Int
     var occlusion_texture: Int
+    var base_texcoord: Int
+    var normal_texcoord: Int
+    var metal_rough_texcoord: Int
     var occlusion_texcoord: Int
     var occlusion_strength: Float32
     var emissive_texture: Int
     var emissive_texcoord: Int
+    var material_name: String
     var base_color: UInt32
     var roughness: Float32
     var metallic: Float32
@@ -106,6 +139,7 @@ struct NativeMesh(Copyable, Movable):
     var double_sided: Bool
     # Morph targets: morph_count blocks of vertex_count() * 3 deltas each.
     var morph_count: Int
+    var morph_names: List[String]
     var morph_positions: List[Float32]
     var morph_normals: List[Float32]
     # Package 3.4: each vertex's center of rotation in bind space (three
@@ -116,6 +150,7 @@ struct NativeMesh(Copyable, Movable):
     var bounds_radius: Float32
 
     def __init__(out self):
+        self.name = ""
         self.positions = List[Float32]()
         self.normals = List[Float32]()
         self.tangents = List[Float32]()
@@ -130,10 +165,14 @@ struct NativeMesh(Copyable, Movable):
         self.normal_orm_texture = -1
         self.orm_texture = -1
         self.occlusion_texture = -1
+        self.base_texcoord = 0
+        self.normal_texcoord = 0
+        self.metal_rough_texcoord = 0
         self.occlusion_texcoord = 0
         self.occlusion_strength = 1.0
         self.emissive_texture = -1
         self.emissive_texcoord = 0
+        self.material_name = ""
         self.base_color = 0xFFFFFFFF
         self.roughness = 0.55
         self.metallic = 0.0
@@ -152,6 +191,7 @@ struct NativeMesh(Copyable, Movable):
         self.alpha_cutoff = 0.5
         self.double_sided = False
         self.morph_count = 0
+        self.morph_names = List[String]()
         self.morph_positions = List[Float32]()
         self.morph_normals = List[Float32]()
         self.centers = List[Float32]()
@@ -400,6 +440,7 @@ struct NativeModel(Copyable, Movable):
             total += (mesh.positions.capacity() + mesh.normals.capacity() + mesh.tangents.capacity() + mesh.texcoords.capacity() + mesh.texcoords1.capacity() + mesh.weights.capacity()) * 4
             total += mesh.colors.capacity() + mesh.ao.capacity() + mesh.indices.capacity() * 8 + mesh.joints.capacity() * 2
             total += (mesh.morph_positions.capacity() + mesh.morph_normals.capacity() + mesh.centers.capacity()) * 4
+            total += mesh.morph_names.capacity() * size_of[String]()
         for texture in self.textures:
             total += texture.pixels.capacity() * 4
         total += self.nodes.capacity() * size_of[NativeNode]()
@@ -976,6 +1017,18 @@ struct NativeModel(Copyable, Movable):
         self.update_cached_transforms()
         return self.cached_transforms.copy()
 
+    def attachment_matrix(mut self, bone: Int, matrix: List[Float32]) -> Mat4:
+        """Model-space transform of a socket on a bone in the current pose."""
+        if bone < 0 or bone >= len(self.nodes):
+            return Mat4()
+        var world = self.global_transforms()[bone].copy()
+        if len(matrix) != 16:
+            return world^
+        var local = Mat4()
+        for i in range(16):
+            local.values[i] = matrix[i]
+        return world.multiply(local)
+
     def mesh_bounds(self, mesh: Int) -> List[Float32]:
         if mesh < 0 or mesh >= len(self.meshes) or self.meshes[mesh].vertex_count() == 0:
             return List[Float32]()
@@ -992,3 +1045,40 @@ struct NativeModel(Copyable, Movable):
                 result[axis] = min(result[axis], value)
                 result[axis + 3] = max(result[axis + 3], value)
         return result^
+
+
+def bake_mesh_instance(m: NativeMesh, xf: Mat4) -> NativeMesh:
+    """A copy of mesh `m` placed by `xf`: positions and morph position deltas through `xf`,
+    normals and morph normal deltas through its inverse transpose, and triangle winding
+    flipped when `xf` mirrors."""
+    var nv = m.vertex_count()
+    var mesh = m.copy()
+    for i in range(nv):
+        var p = xf.transform_point(Vec3(m.positions[i * 3], m.positions[i * 3 + 1], m.positions[i * 3 + 2]))
+        mesh.positions[i * 3] = p.x
+        mesh.positions[i * 3 + 1] = p.y
+        mesh.positions[i * 3 + 2] = p.z
+        if i * 3 + 2 < len(m.normals):
+            var nn = transform_normal(xf, Vec3(m.normals[i * 3], m.normals[i * 3 + 1], m.normals[i * 3 + 2]))
+            mesh.normals[i * 3] = nn.x
+            mesh.normals[i * 3 + 1] = nn.y
+            mesh.normals[i * 3 + 2] = nn.z
+    for d in range(len(mesh.morph_positions) // 3):
+        var dp = xf.transform_vector(Vec3(mesh.morph_positions[d * 3], mesh.morph_positions[d * 3 + 1], mesh.morph_positions[d * 3 + 2]))
+        mesh.morph_positions[d * 3] = dp.x
+        mesh.morph_positions[d * 3 + 1] = dp.y
+        mesh.morph_positions[d * 3 + 2] = dp.z
+    for d in range(len(mesh.morph_normals) // 3):
+        var dn = inverse_transpose_vector(xf, Vec3(mesh.morph_normals[d * 3], mesh.morph_normals[d * 3 + 1], mesh.morph_normals[d * 3 + 2]))
+        mesh.morph_normals[d * 3] = dn.x
+        mesh.morph_normals[d * 3 + 1] = dn.y
+        mesh.morph_normals[d * 3 + 2] = dn.z
+    if len(mesh.indices) == 0:
+        for idx in range(nv - nv % 3):
+            mesh.indices.append(idx)
+    if linear_determinant(xf) < 0:
+        for t in range(len(mesh.indices) // 3):
+            var a = mesh.indices[t * 3 + 1]
+            mesh.indices[t * 3 + 1] = mesh.indices[t * 3 + 2]
+            mesh.indices[t * 3 + 2] = a
+    return mesh^

@@ -1,0 +1,736 @@
+"""Declarative Rig-Pipe DSL & Zero-GPU 8-Frame Contact-Sheet PNG Renderer (`flint.anim.rig_pipe`).
+
+100% Pure Mojo 1.2 adaptation of `BoneDry-Pipe` & zero-GPU contact-sheet verification from
+*wrong-nebula/bonedry* (MIT License):
+  - `rig_pipe_spec()`: concise operator grammar reference for AI agents & developers.
+  - `eval_rig_pipe(script)`: executes compact `|`-separated rigging, IK, quadruped gait,
+    inertialization, mechanical XPBD coupler, and Blow & Binstock inertia pipelines.
+  - `render_rig_contact_sheet_png(script, width, height)`: zero-GPU 4x2 (8-frame) orthographic
+    skeleton + joint + target crosshair software renderer encoded directly via `encode_png`.
+"""
+from std.collections import List
+from std.math import abs, cos, max, min, sin, sqrt
+
+from flint.anim.flrig import (
+    FRIG_IK_TWO_BONE,
+    FrigConstraintDef,
+    FrigIkChainDef,
+    FrigJointDef,
+    FrigRigDef,
+    save_flrig_bytes,
+    save_flrig_file,
+)
+from flint.anim.geodesic_rig import (
+    CONSTRAINT_DISTANCE,
+    CONSTRAINT_GEAR_RATIO,
+    CONSTRAINT_HINGE_LIMIT,
+    RigBoneSegment,
+    RigConstraint,
+    bind_mesh_geodesic_voxel,
+    solve_rig_constraints,
+)
+from flint.anim.inertialize import InertializeScalar
+from flint.anim.jacobian_ik import IkChain, IkJoint, solve_ik_fabrik, solve_ik_sdls, solve_two_bone_positions
+from flint.assets.image import encode_png
+from flint.assets.model import NativeMesh
+from flint.core.math import Quat, Vec3
+from flint.physics.poly_inertia import compute_brep_inertia
+from flint.physics.rca_ccd import (
+    xpbd_gear_couple,
+    xpbd_piston_actuator,
+    xpbd_spatial_tendon,
+)
+from flint.procedural.brep import brep_box, brep_cylinder
+from flint.procedural.brush_level import BrushLevel
+
+comptime _TAU: Float32 = 6.28318530
+
+
+struct RigPipeResult(Copyable, Movable):
+    var ok: Bool
+    var ops_executed: Int
+    var joints: List[Vec3]
+    var edges_a: List[Int]
+    var edges_b: List[Int]
+    var has_target: Bool
+    var target: Vec3
+    var residual: Float32
+    var mass_kg: Float64
+    var principal_inertia: Vec3
+    var scalar_out: Float32
+    var summary: String
+    var errors: List[String]
+    var has_flrig: Bool
+    var rig: FrigRigDef
+    var flrig_bytes: List[UInt8]
+    var has_bound_mesh: Bool
+    var bound_mesh: NativeMesh
+    var bound_vertices: Int
+    var cor_computed: Bool
+    var constraints_solved: Int
+    var voxel_res_used: Int
+    var sparse_voxel_mode: Bool
+
+    def __init__(out self):
+        self.ok = True
+        self.ops_executed = 0
+        self.joints = List[Vec3]()
+        self.edges_a = List[Int]()
+        self.edges_b = List[Int]()
+        self.has_target = False
+        self.target = Vec3()
+        self.residual = Float32(0.0)
+        self.mass_kg = 0.0
+        self.principal_inertia = Vec3()
+        self.scalar_out = Float32(0.0)
+        self.summary = ""
+        self.errors = List[String]()
+        self.has_flrig = False
+        self.rig = FrigRigDef()
+        self.flrig_bytes = List[UInt8]()
+        self.has_bound_mesh = False
+        self.bound_mesh = NativeMesh()
+        self.bound_vertices = 0
+        self.cor_computed = False
+        self.constraints_solved = 0
+        self.voxel_res_used = 0
+        self.sparse_voxel_mode = False
+
+    def __init__(out self, *, copy: Self):
+        self.ok = copy.ok
+        self.ops_executed = copy.ops_executed
+        self.joints = copy.joints.copy()
+        self.edges_a = copy.edges_a.copy()
+        self.edges_b = copy.edges_b.copy()
+        self.has_target = copy.has_target
+        self.target = copy.target
+        self.residual = copy.residual
+        self.mass_kg = copy.mass_kg
+        self.principal_inertia = copy.principal_inertia
+        self.scalar_out = copy.scalar_out
+        self.summary = copy.summary
+        self.errors = copy.errors.copy()
+        self.has_flrig = copy.has_flrig
+        self.rig = copy.rig.copy()
+        self.flrig_bytes = copy.flrig_bytes.copy()
+        self.has_bound_mesh = copy.has_bound_mesh
+        self.bound_mesh = copy.bound_mesh.copy()
+        self.bound_vertices = copy.bound_vertices
+        self.cor_computed = copy.cor_computed
+        self.constraints_solved = copy.constraints_solved
+        self.voxel_res_used = copy.voxel_res_used
+        self.sparse_voxel_mode = copy.sparse_voxel_mode
+
+
+def rig_pipe_spec() -> String:
+    """Compact operator specification for AI agents and CLI users."""
+    return (
+        "Flint Rig-Pipe DSL (operators separated by '|'):\n"
+        "  chain <n> <len>                  Build N-DOF serial arm (alternating Z/Y revolute joints)\n"
+        "  template <humanoid|quadruped|arm> Build template skeleton with DOF limits & IK chains\n"
+        "  mesh_biped                       Generate procedural biped mesh for geodesic auto-binding\n"
+        "  bind_geodesic [res] [p] [smooth] Bind active mesh to skeleton via sparse geodesic voxels + CoR\n"
+        "  constrain <dist|gear|hinge> a b v [min] [max] Add & solve closed-loop RigConstraint\n"
+        "  build_flrig [name]               Compile skeleton + IBMs + DOFs + IK + constraints to .flrig v2\n"
+        "  save_flrig <path>                Serialize compiled .flrig v2 rig binary to disk\n"
+        "  ik_sdls <x> <y> <z>              Solve Buss & Kim SDLS Jacobian IK + SVD null-space posture\n"
+        "  ik_fabrik <x> <y> <z> [cone_deg] Solve swing-cone FABRIK preserving exact bone lengths\n"
+        "  quadruped_gait <trot|gallop> <p> Build 15-link 3D quadruped rig posed at gait phase p in [0,1]\n"
+        "  gear <ratio> <theta_a_deg>       Solve XPBD gear coupler (theta_b = ratio * theta_a)\n"
+        "  piston <target> <min> <max>      Solve XPBD hydraulic telescoping piston actuator\n"
+        "  tendon <max_len>                 Solve XPBD 2-pulley spatial tension-only tendon\n"
+        "  inertialize <x0> <v0> <dur> <t>  Evaluate Bollo quintic zero-overshoot inertializer\n"
+        "  inertia <box|cyl> <w> <h> <d> [rho] Compute Blow & Binstock exact mass + principal inertia\n"
+    )
+
+
+def _split_char(s: String, sep: UInt8) -> List[String]:
+    var out = List[String]()
+    var b = s.as_bytes()
+    var start = 0
+    for i in range(len(b)):
+        if b[i] == sep:
+            out.append(String(s[byte=start:i]))
+            start = i + 1
+    out.append(String(s[byte=start:len(b)]))
+    return out^
+
+
+def _tokenize_ws(s: String) -> List[String]:
+    var out = List[String]()
+    var b = s.as_bytes()
+    var start = -1
+    for i in range(len(b)):
+        var c = b[i]
+        var is_ws = c == 32 or c == 9 or c == 10 or c == 13
+        if not is_ws:
+            if start < 0:
+                start = i
+        elif start >= 0:
+            out.append(String(s[byte=start:i]))
+            start = -1
+    if start >= 0:
+        out.append(String(s[byte=start:len(b)]))
+    return out^
+
+
+def _to_f32(s: String, fallback: Float32) -> Float32:
+    try:
+        return Float32(Float64(s))
+    except:
+        return fallback
+
+
+def _to_int(s: String, fallback: Int) -> Int:
+    try:
+        return Int(s)
+    except:
+        return fallback
+
+
+def _build_quadruped_pose(gait: String, phase: Float32, mut res: RigPipeResult):
+    """Builds a 15-link 3D quadruped skeleton posed with 4-leg analytic 2-bone IK."""
+    res.joints.clear()
+    res.edges_a.clear()
+    res.edges_b.clear()
+    var is_gallop = gait == "gallop"
+    var bob = Float32(0.06) * sin(phase * _TAU * (Float32(1.0) if is_gallop else Float32(2.0)))
+    var pitch = Float32(0.08) * cos(phase * _TAU) if is_gallop else Float32(0.0)
+
+    # Spine nodes: 0=pelvis, 1=spine, 2=chest, 3=neck, 4=head, 5=tail_mid, 6=tail_tip
+    var pelvis = Vec3(-0.45, 0.72 + bob - pitch, 0.0)
+    var spine = Vec3(0.0, 0.75 + bob, 0.0)
+    var chest = Vec3(0.45, 0.74 + bob + pitch, 0.0)
+    var neck = Vec3(0.68, 0.94 + bob + pitch, 0.0)
+    var head = Vec3(0.88, 1.00 + bob + pitch, 0.0)
+    var tail1 = Vec3(-0.70, 0.78 + bob + Float32(0.05) * sin(phase * _TAU), 0.0)
+    var tail2 = Vec3(-0.92, 0.84 + bob + Float32(0.09) * cos(phase * _TAU), 0.0)
+
+    res.joints.append(pelvis); res.joints.append(spine); res.joints.append(chest)
+    res.joints.append(neck); res.joints.append(head); res.joints.append(tail1); res.joints.append(tail2)
+    res.edges_a.append(0); res.edges_b.append(1)
+    res.edges_a.append(1); res.edges_b.append(2)
+    res.edges_a.append(2); res.edges_b.append(3)
+    res.edges_a.append(3); res.edges_b.append(4)
+    res.edges_a.append(0); res.edges_b.append(5)
+    res.edges_a.append(5); res.edges_b.append(6)
+
+    # 4 legs: FL, FR, RL, RR (phase offsets: trot = [0, 0.5, 0.5, 0], rotary gallop = [0, 0.18, 0.52, 0.70])
+    var offsets = [
+        Float32(0.0),
+        Float32(0.18) if is_gallop else Float32(0.50),
+        Float32(0.52) if is_gallop else Float32(0.50),
+        Float32(0.70) if is_gallop else Float32(0.0),
+    ]
+    var roots = [
+        chest + Vec3(0.0, -0.06, 0.16),
+        chest + Vec3(0.0, -0.06, -0.16),
+        pelvis + Vec3(0.0, -0.06, 0.16),
+        pelvis + Vec3(0.0, -0.06, -0.16),
+    ]
+    var root_parent = [2, 2, 0, 0]
+    var upper_l = Float32(0.42)
+    var lower_l = Float32(0.42)
+    var stride = Float32(0.48) if is_gallop else Float32(0.32)
+    var lift_h = Float32(0.20) if is_gallop else Float32(0.12)
+
+    var max_res = Float32(0.0)
+    for li in range(4):
+        var lp = (phase + offsets[li])
+        lp = lp - Float32(Int(lp))
+        var swing_x = cos(lp * _TAU) * (stride * Float32(0.5))
+        var lift_y = max(Float32(0.0), sin(lp * _TAU)) * lift_h
+        var foot_tgt = Vec3(roots[li].x + swing_x, lift_y, roots[li].z)
+        var pole = Vec3(-0.4, 0.0, 0.0) if li < 2 else Vec3(0.4, 0.0, 0.0)
+        var sol = solve_two_bone_positions(roots[li], upper_l, lower_l, foot_tgt, pole)
+        var err = (sol[1] - foot_tgt).length()
+        if err > max_res:
+            max_res = err
+        var idx_hip = len(res.joints)
+        res.joints.append(roots[li])
+        res.joints.append(sol[0])
+        res.joints.append(sol[1])
+        res.edges_a.append(root_parent[li]); res.edges_b.append(idx_hip)
+        res.edges_a.append(idx_hip); res.edges_b.append(idx_hip + 1)
+        res.edges_a.append(idx_hip + 1); res.edges_b.append(idx_hip + 2)
+    res.residual = max_res
+
+
+def _build_template_skeleton(
+    kind: String,
+    mut bones: List[RigBoneSegment],
+    mut rig: FrigRigDef,
+    mut res: RigPipeResult,
+):
+    """Populates a template humanoid/quadruped/arm skeleton with DOF limits & IK chains."""
+    bones.clear()
+    res.joints.clear()
+    res.edges_a.clear()
+    res.edges_b.clear()
+    rig = FrigRigDef()
+    rig.name = kind + "_rig"
+
+    if kind == "arm":
+        bones.append(RigBoneSegment("root", -1, Vec3(0.0, 0.0, 0.0), Vec3(0.35, 0.0, 0.0), Float32(0.06)))
+        bones.append(RigBoneSegment("upper_arm", 0, Vec3(0.35, 0.0, 0.0), Vec3(0.70, 0.0, 0.0), Float32(0.05)))
+        bones.append(RigBoneSegment("forearm", 1, Vec3(0.70, 0.0, 0.0), Vec3(1.05, 0.0, 0.0), Float32(0.045)))
+        bones.append(RigBoneSegment("hand", 2, Vec3(1.05, 0.0, 0.0), Vec3(1.22, 0.0, 0.0), Float32(0.04)))
+        rig.ik_chains.append(
+            FrigIkChainDef("arm_ik", "upper_arm", "forearm", "hand", Vec3(0.0, 0.0, -1.0), FRIG_IK_TWO_BONE)
+        )
+    elif kind == "quadruped":
+        bones.append(RigBoneSegment("pelvis", -1, Vec3(-0.35, 0.72, 0.0), Vec3(0.0, 0.74, 0.0), Float32(0.11)))
+        bones.append(RigBoneSegment("chest", 0, Vec3(0.0, 0.74, 0.0), Vec3(0.35, 0.74, 0.0), Float32(0.11)))
+        bones.append(RigBoneSegment("head", 1, Vec3(0.35, 0.74, 0.0), Vec3(0.62, 0.92, 0.0), Float32(0.09)))
+        bones.append(RigBoneSegment("fl_upper", 1, Vec3(0.30, 0.68, 0.14), Vec3(0.30, 0.36, 0.14), Float32(0.07)))
+        bones.append(RigBoneSegment("fl_lower", 3, Vec3(0.30, 0.36, 0.14), Vec3(0.30, 0.04, 0.14), Float32(0.06)))
+        bones.append(RigBoneSegment("fr_upper", 1, Vec3(0.30, 0.68, -0.14), Vec3(0.30, 0.36, -0.14), Float32(0.07)))
+        bones.append(RigBoneSegment("fr_lower", 5, Vec3(0.30, 0.36, -0.14), Vec3(0.30, 0.04, -0.14), Float32(0.06)))
+        bones.append(RigBoneSegment("rl_upper", 0, Vec3(-0.30, 0.68, 0.14), Vec3(-0.30, 0.36, 0.14), Float32(0.07)))
+        bones.append(RigBoneSegment("rl_lower", 7, Vec3(-0.30, 0.36, 0.14), Vec3(-0.30, 0.04, 0.14), Float32(0.06)))
+        bones.append(RigBoneSegment("rr_upper", 0, Vec3(-0.30, 0.68, -0.14), Vec3(-0.30, 0.36, -0.14), Float32(0.07)))
+        bones.append(RigBoneSegment("rr_lower", 9, Vec3(-0.30, 0.36, -0.14), Vec3(-0.30, 0.04, -0.14), Float32(0.06)))
+        rig.ik_chains.append(FrigIkChainDef("fl_leg", "chest", "fl_upper", "fl_lower", Vec3(-1.0, 0.0, 0.0), FRIG_IK_TWO_BONE))
+        rig.ik_chains.append(FrigIkChainDef("fr_leg", "chest", "fr_upper", "fr_lower", Vec3(-1.0, 0.0, 0.0), FRIG_IK_TWO_BONE))
+        rig.ik_chains.append(FrigIkChainDef("rl_leg", "pelvis", "rl_upper", "rl_lower", Vec3(1.0, 0.0, 0.0), FRIG_IK_TWO_BONE))
+        rig.ik_chains.append(FrigIkChainDef("rr_leg", "pelvis", "rr_upper", "rr_lower", Vec3(1.0, 0.0, 0.0), FRIG_IK_TWO_BONE))
+    else:
+        # Standard humanoid biped matching procedural biped mesh bounds
+        bones.append(RigBoneSegment("pelvis", -1, Vec3(0.0, 0.92, 0.0), Vec3(0.0, 1.14, 0.0), Float32(0.11)))
+        bones.append(RigBoneSegment("spine", 0, Vec3(0.0, 1.14, 0.0), Vec3(0.0, 1.44, 0.0), Float32(0.11)))
+        bones.append(RigBoneSegment("head", 1, Vec3(0.0, 1.44, 0.0), Vec3(0.0, 1.72, 0.0), Float32(0.09)))
+        bones.append(RigBoneSegment("left_upper_leg", 0, Vec3(-0.18, 0.90, 0.0), Vec3(-0.18, 0.48, 0.0), Float32(0.08)))
+        bones.append(RigBoneSegment("left_lower_leg", 3, Vec3(-0.18, 0.48, 0.0), Vec3(-0.18, 0.05, 0.0), Float32(0.07)))
+        bones.append(RigBoneSegment("right_upper_leg", 0, Vec3(0.18, 0.90, 0.0), Vec3(0.18, 0.48, 0.0), Float32(0.08)))
+        bones.append(RigBoneSegment("right_lower_leg", 5, Vec3(0.18, 0.48, 0.0), Vec3(0.18, 0.05, 0.0), Float32(0.07)))
+        bones.append(RigBoneSegment("left_arm", 1, Vec3(-0.22, 1.38, 0.0), Vec3(-0.62, 1.38, 0.0), Float32(0.06)))
+        bones.append(RigBoneSegment("right_arm", 1, Vec3(0.22, 1.38, 0.0), Vec3(0.62, 1.38, 0.0), Float32(0.06)))
+        rig.ik_chains.append(
+            FrigIkChainDef("left_leg", "pelvis", "left_upper_leg", "left_lower_leg", Vec3(0.0, 0.0, 1.0), FRIG_IK_TWO_BONE)
+        )
+        rig.ik_chains.append(
+            FrigIkChainDef("right_leg", "pelvis", "right_upper_leg", "right_lower_leg", Vec3(0.0, 0.0, 1.0), FRIG_IK_TWO_BONE)
+        )
+
+    for bi in range(len(bones)):
+        ref bn = bones[bi]
+        res.joints.append(bn.head)
+        if bn.parent >= 0 and bn.parent < bi:
+            res.edges_a.append(bn.parent)
+            res.edges_b.append(bi)
+        var par_pos = bones[bn.parent].head if (bn.parent >= 0 and bn.parent < len(bones)) else Vec3()
+        var local_t = bn.head - par_pos
+        var axis_local = (bn.tail - bn.head).normalized()
+        if axis_local.length_squared() < Float32(1.0e-6):
+            axis_local = Vec3(0.0, 1.0, 0.0)
+        var jd = FrigJointDef(bn.name, bn.parent, local_t, Quat.identity(), Vec3(1.0, 1.0, 1.0))
+        if bn.parent >= 0:
+            jd.set_dof_limits(Float32(1.35), Float32(1.35), Float32(-0.75), Float32(0.75), axis_local)
+        rig.joints.append(jd^)
+
+
+def _bones_from_res_joints(res: RigPipeResult) -> List[RigBoneSegment]:
+    var bones = List[RigBoneSegment]()
+    var n = len(res.joints)
+    if n < 2:
+        return bones^
+    for i in range(n - 1):
+        bones.append(
+            RigBoneSegment(
+                "bone_" + String(i),
+                i - 1,
+                res.joints[i],
+                res.joints[i + 1],
+                Float32(0.06),
+            )
+        )
+    return bones^
+
+
+def _compile_flrig_from_state(
+    name: String,
+    bones: List[RigBoneSegment],
+    mut rig: FrigRigDef,
+    constraints: List[RigConstraint],
+    res: RigPipeResult,
+):
+    if len(rig.joints) == 0:
+        var use_bones = bones.copy() if len(bones) > 0 else _bones_from_res_joints(res)
+        for bi in range(len(use_bones)):
+            ref bn = use_bones[bi]
+            var par_pos = use_bones[bn.parent].head if (bn.parent >= 0 and bn.parent < len(use_bones)) else Vec3()
+            var axis_local = (bn.tail - bn.head).normalized()
+            if axis_local.length_squared() < Float32(1.0e-6):
+                axis_local = Vec3(0.0, 1.0, 0.0)
+            var jd = FrigJointDef(bn.name, bn.parent, bn.head - par_pos, Quat.identity(), Vec3(1.0, 1.0, 1.0))
+            if bn.parent >= 0:
+                jd.set_dof_limits(Float32(1.35), Float32(1.35), Float32(-0.75), Float32(0.75), axis_local)
+            rig.joints.append(jd^)
+    if name.byte_length() > 0:
+        rig.name = name
+    elif rig.name.byte_length() == 0:
+        rig.name = "compiled_rig"
+    rig.constraints.clear()
+    for ci in range(len(constraints)):
+        ref c = constraints[ci]
+        rig.constraints.append(
+            FrigConstraintDef(
+                c.kind, c.node_a, c.node_b, c.target_value, c.min_limit, c.max_limit, c.stiffness
+            )
+        )
+    rig.compute_inverse_bind_matrices()
+
+
+def eval_rig_pipe(script: String) -> RigPipeResult:
+    """Parses and executes a `|`-separated Rig-Pipe DSL expression."""
+    return eval_rig_pipe_with_mesh(script, NativeMesh())
+
+
+def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResult:
+    """End-to-end mesh-to-`.flrig` v2 Rig-Pipe DSL compiler and kinematic evaluator."""
+    var res = RigPipeResult()
+    var chain = IkChain()
+    var active_mesh = src_mesh.copy()
+    var bones = List[RigBoneSegment]()
+    var rig = FrigRigDef()
+    var constraints = List[RigConstraint]()
+    var stages = _split_char(script, UInt8(124))  # '|'
+
+    for si in range(len(stages)):
+        var toks = _tokenize_ws(stages[si])
+        if len(toks) == 0:
+            continue
+        var op = toks[0]
+        res.ops_executed += 1
+
+        if op == "chain":
+            var n = max(1, min(12, _to_int(toks[1], 4) if len(toks) > 1 else 4))
+            var seg_l = max(Float32(0.05), _to_f32(toks[2], Float32(0.4)) if len(toks) > 2 else Float32(0.4))
+            chain = IkChain(Vec3(0.0, 0.0, 0.0))
+            for i in range(n):
+                var ax = Vec3(0.0, 0.0, 1.0) if (i & 1) == 0 else Vec3(0.0, 1.0, 0.0)
+                chain.joints.append(IkJoint.make(ax, Vec3(seg_l, 0.0, 0.0), Float32(-140.0), Float32(140.0), Float32(10.0)))
+            var fk = chain.forward_kinematics()
+            res.joints = fk[0].copy()
+            res.edges_a.clear(); res.edges_b.clear()
+            for i in range(len(res.joints) - 1):
+                res.edges_a.append(i); res.edges_b.append(i + 1)
+            bones = _bones_from_res_joints(res)
+            rig = FrigRigDef()
+            res.summary = "chain(" + String(n) + ")"
+
+        elif op == "template":
+            var kind = toks[1] if len(toks) > 1 else String("humanoid")
+            _build_template_skeleton(kind, bones, rig, res)
+            res.summary = "template(" + kind + ",joints=" + String(len(bones)) + ")"
+
+        elif op == "mesh_biped":
+            var lvl = BrushLevel()
+            _ = lvl.add_box(Vec3(-0.30, 0.0, -0.10), Vec3(-0.06, 0.94, 0.10))   # Left leg
+            _ = lvl.add_box(Vec3(0.06, 0.0, -0.10), Vec3(0.30, 0.94, 0.10))     # Right leg
+            _ = lvl.add_box(Vec3(-0.30, 0.88, -0.12), Vec3(0.30, 1.48, 0.12))   # Torso
+            _ = lvl.add_box(Vec3(-0.12, 1.46, -0.11), Vec3(0.12, 1.74, 0.11))   # Head
+            _ = lvl.add_box(Vec3(-0.66, 1.28, -0.07), Vec3(-0.26, 1.46, 0.07))  # Left arm
+            _ = lvl.add_box(Vec3(0.26, 1.28, -0.07), Vec3(0.66, 1.46, 0.07))    # Right arm
+            active_mesh = lvl.build_mesh()
+            res.summary = "mesh_biped(verts=" + String(active_mesh.vertex_count()) + ")"
+
+        elif op == "bind_geodesic":
+            var grid_res = _to_int(toks[1], 32) if len(toks) > 1 else 32
+            var falloff = _to_f32(toks[2], Float32(3.5)) if len(toks) > 2 else Float32(3.5)
+            var smooth_it = _to_int(toks[3], 2) if len(toks) > 3 else 2
+            if active_mesh.vertex_count() == 0:
+                var lvl = BrushLevel()
+                _ = lvl.add_box(Vec3(-0.30, 0.0, -0.10), Vec3(-0.06, 0.94, 0.10))
+                _ = lvl.add_box(Vec3(0.06, 0.0, -0.10), Vec3(0.30, 0.94, 0.10))
+                _ = lvl.add_box(Vec3(-0.30, 0.88, -0.12), Vec3(0.30, 1.48, 0.12))
+                active_mesh = lvl.build_mesh()
+            if len(bones) == 0:
+                if len(res.joints) >= 2:
+                    bones = _bones_from_res_joints(res)
+                else:
+                    _build_template_skeleton("humanoid", bones, rig, res)
+            var bound = bind_mesh_geodesic_voxel(
+                active_mesh,
+                bones,
+                grid_resolution=grid_res,
+                falloff_power=falloff,
+                smooth_iterations=smooth_it,
+                compute_cor_pivots=True,
+            )
+            res.bound_mesh = bound.mesh.copy()
+            res.has_bound_mesh = True
+            res.bound_vertices = bound.bound_vertices
+            res.cor_computed = bound.cor_computed
+            res.voxel_res_used = bound.grid_resolution_used
+            res.sparse_voxel_mode = bound.sparse_mode
+            res.summary = (
+                "bind_geodesic(res=" + String(bound.grid_resolution_used)
+                + ",verts=" + String(bound.bound_vertices)
+                + ",cor=" + String(bound.cor_computed) + ")"
+            )
+
+        elif op == "constrain":
+            var kind_s = toks[1] if len(toks) > 1 else String("dist")
+            var na = _to_int(toks[2], 0) if len(toks) > 2 else 0
+            var nb_i = _to_int(toks[3], 1) if len(toks) > 3 else 1
+            var val = _to_f32(toks[4], Float32(1.0)) if len(toks) > 4 else Float32(1.0)
+            var mn = _to_f32(toks[5], Float32(-1.5)) if len(toks) > 5 else Float32(-1.5)
+            var mx = _to_f32(toks[6], Float32(1.5)) if len(toks) > 6 else Float32(1.5)
+            var ck = CONSTRAINT_DISTANCE
+            if kind_s == "gear":
+                ck = CONSTRAINT_GEAR_RATIO
+            elif kind_s == "hinge":
+                ck = CONSTRAINT_HINGE_LIMIT
+            constraints.append(RigConstraint(ck, na, nb_i, val, mn, mx, Float32(1.0)))
+            var nj = max(len(res.joints), max(na, nb_i) + 1)
+            while len(res.joints) < nj:
+                res.joints.append(Vec3(Float32(len(res.joints)) * Float32(0.4), 0.0, 0.0))
+            var angs = List[Float32](length=nj, fill=Float32(0.0))
+            var pins = List[Bool](length=nj, fill=False)
+            pins[0] = True
+            res.residual = solve_rig_constraints(res.joints, angs, pins, constraints, 16)
+            res.constraints_solved = len(constraints)
+            res.summary = "constrain(" + kind_s + ",n=" + String(len(constraints)) + ")"
+
+        elif op == "build_flrig":
+            var rname = toks[1] if len(toks) > 1 else String("")
+            _compile_flrig_from_state(rname, bones, rig, constraints, res)
+            res.rig = rig.copy()
+            res.flrig_bytes = save_flrig_bytes(res.rig)
+            res.has_flrig = len(res.flrig_bytes) >= 16
+            res.summary = (
+                "build_flrig(v2,joints=" + String(len(res.rig.joints))
+                + ",bytes=" + String(len(res.flrig_bytes)) + ")"
+            )
+
+        elif op == "save_flrig":
+            var out_path = toks[1] if len(toks) > 1 else String("out.flrig")
+            if not res.has_flrig:
+                _compile_flrig_from_state("", bones, rig, constraints, res)
+                res.rig = rig.copy()
+                res.flrig_bytes = save_flrig_bytes(res.rig)
+                res.has_flrig = len(res.flrig_bytes) >= 16
+            var wrote = save_flrig_file(out_path, res.rig)
+            if not wrote:
+                res.ok = False
+                res.errors.append("save_flrig_failed:" + out_path)
+            res.summary = "save_flrig(" + out_path + ")"
+
+        elif op == "ik_sdls":
+            var tx = _to_f32(toks[1], Float32(0.8)) if len(toks) > 1 else Float32(0.8)
+            var ty = _to_f32(toks[2], Float32(0.6)) if len(toks) > 2 else Float32(0.6)
+            var tz = _to_f32(toks[3], Float32(0.2)) if len(toks) > 3 else Float32(0.2)
+            if len(chain.joints) == 0:
+                for i in range(4):
+                    var ax = Vec3(0.0, 0.0, 1.0) if (i & 1) == 0 else Vec3(0.0, 1.0, 0.0)
+                    chain.joints.append(IkJoint.make(ax, Vec3(0.4, 0.0, 0.0)))
+            var tgt = Vec3(tx, ty, tz)
+            var sol = solve_ik_sdls(chain, tgt)
+            var fk = chain.forward_kinematics()
+            res.joints = fk[0].copy()
+            res.edges_a.clear(); res.edges_b.clear()
+            for i in range(len(res.joints) - 1):
+                res.edges_a.append(i); res.edges_b.append(i + 1)
+            res.has_target = True
+            res.target = tgt
+            res.residual = sol.residual_m
+            res.summary = "ik_sdls(res=" + String(Float64(sol.residual_m)) + ")"
+
+        elif op == "ik_fabrik":
+            var tx = _to_f32(toks[1], Float32(0.8)) if len(toks) > 1 else Float32(0.8)
+            var ty = _to_f32(toks[2], Float32(0.6)) if len(toks) > 2 else Float32(0.6)
+            var tz = _to_f32(toks[3], Float32(0.2)) if len(toks) > 3 else Float32(0.2)
+            var cone = _to_f32(toks[4], Float32(75.0)) if len(toks) > 4 else Float32(75.0)
+            if len(res.joints) < 2:
+                res.joints.clear()
+                for i in range(5):
+                    res.joints.append(Vec3(Float32(i) * Float32(0.4), 0.0, 0.0))
+            var tgt = Vec3(tx, ty, tz)
+            var sol = solve_ik_fabrik(res.joints, tgt, max_cone_deg=cone)
+            res.edges_a.clear(); res.edges_b.clear()
+            for i in range(len(res.joints) - 1):
+                res.edges_a.append(i); res.edges_b.append(i + 1)
+            res.has_target = True
+            res.target = tgt
+            res.residual = sol.residual_m
+            res.summary = "ik_fabrik(res=" + String(Float64(sol.residual_m)) + ")"
+
+        elif op == "quadruped_gait":
+            var gait = toks[1] if len(toks) > 1 else String("trot")
+            var phase = _to_f32(toks[2], Float32(0.0)) if len(toks) > 2 else Float32(0.0)
+            _build_quadruped_pose(gait, phase, res)
+            res.summary = "quadruped_" + gait
+
+        elif op == "gear":
+            var ratio = _to_f32(toks[1], Float32(2.0)) if len(toks) > 1 else Float32(2.0)
+            var deg = _to_f32(toks[2], Float32(45.0)) if len(toks) > 2 else Float32(45.0)
+            var ta = deg * Float32(3.14159265 / 180.0)
+            var tb = Float32(0.0)
+            res.residual = xpbd_gear_couple(ta, tb, Float32(0.0), Float32(1.0), ratio)
+            res.scalar_out = tb * Float32(180.0 / 3.14159265)
+            res.summary = "gear(ratio=" + String(Float64(ratio)) + ")"
+
+        elif op == "piston":
+            var tgt = _to_f32(toks[1], Float32(0.8)) if len(toks) > 1 else Float32(0.8)
+            var mn = _to_f32(toks[2], Float32(0.4)) if len(toks) > 2 else Float32(0.4)
+            var mx = _to_f32(toks[3], Float32(1.2)) if len(toks) > 3 else Float32(1.2)
+            var pa = Vec3(0.0, 0.0, 0.0)
+            var pb = Vec3(0.3, 0.1, 0.0)
+            res.residual = xpbd_piston_actuator(pa, pb, Float32(0.0), Float32(1.0), Vec3(1.0, 0.0, 0.0), tgt, mn, mx)
+            res.scalar_out = (pb - pa).x
+            res.joints.clear(); res.edges_a.clear(); res.edges_b.clear()
+            res.joints.append(pa); res.joints.append(pb)
+            res.edges_a.append(0); res.edges_b.append(1)
+            res.summary = "piston(ext=" + String(Float64(res.scalar_out)) + ")"
+
+        elif op == "tendon":
+            var max_l = _to_f32(toks[1], Float32(1.4)) if len(toks) > 1 else Float32(1.4)
+            var aa = Vec3(0.0, 0.0, 0.0)
+            var ab = Vec3(1.5, 0.0, 0.0)
+            var pulleys = List[Vec3]()
+            pulleys.append(Vec3(0.5, 0.5, 0.0))
+            pulleys.append(Vec3(1.0, 0.5, 0.0))
+            res.residual = xpbd_spatial_tendon(aa, ab, Float32(0.0), Float32(1.0), pulleys, max_l)
+            res.summary = "tendon(res=" + String(Float64(res.residual)) + ")"
+
+        elif op == "inertialize":
+            var x0 = _to_f32(toks[1], Float32(1.0)) if len(toks) > 1 else Float32(1.0)
+            var v0 = _to_f32(toks[2], Float32(0.0)) if len(toks) > 2 else Float32(0.0)
+            var dur = _to_f32(toks[3], Float32(0.4)) if len(toks) > 3 else Float32(0.4)
+            var t_ev = _to_f32(toks[4], Float32(0.2)) if len(toks) > 4 else Float32(0.2)
+            var iz = InertializeScalar()
+            iz.start(x0, v0, dur)
+            res.scalar_out = iz.evaluate_at(t_ev)
+            res.summary = "inertialize(val=" + String(Float64(res.scalar_out)) + ")"
+
+        elif op == "inertia":
+            var shape = toks[1] if len(toks) > 1 else String("box")
+            var w = _to_f32(toks[2], Float32(1.0)) if len(toks) > 2 else Float32(1.0)
+            var h = _to_f32(toks[3], Float32(1.0)) if len(toks) > 3 else Float32(1.0)
+            var d = _to_f32(toks[4], Float32(1.0)) if len(toks) > 4 else Float32(1.0)
+            var rho = Float64(_to_f32(toks[5], Float32(1000.0))) if len(toks) > 5 else 1000.0
+            var solid = brep_cylinder(w * Float32(0.5), h, 24) if shape == "cyl" else brep_box(w, h, d)
+            var iner = compute_brep_inertia(solid, rho)
+            res.mass_kg = iner.mass
+            res.principal_inertia = iner.principal_moments
+            res.summary = "inertia(mass=" + String(iner.mass) + ")"
+
+        else:
+            res.ok = False
+            res.errors.append("unknown_op:" + op)
+
+    return res^
+
+
+# ---------------------------------------------------------------------------
+# Zero-GPU 8-Frame Software Contact-Sheet PNG Renderer
+# ---------------------------------------------------------------------------
+
+def _put_px(mut pixels: List[UInt32], w: Int, h: Int, x: Int, y: Int, col: UInt32):
+    if x >= 0 and x < w and y >= 0 and y < h:
+        pixels[y * w + x] = col
+
+
+def _draw_line(mut pixels: List[UInt32], w: Int, h: Int, x0_in: Int, y0_in: Int, x1: Int, y1: Int, col: UInt32):
+    var x0 = x0_in
+    var y0 = y0_in
+    var dx = abs(x1 - x0)
+    var sx = 1 if x0 < x1 else -1
+    var dy = -abs(y1 - y0)
+    var sy = 1 if y0 < y1 else -1
+    var err = dx + dy
+    for _ in range(dx - dy + 4):
+        _put_px(pixels, w, h, x0, y0, col)
+        _put_px(pixels, w, h, x0 + 1, y0, col)
+        _put_px(pixels, w, h, x0, y0 + 1, col)
+        if x0 == x1 and y0 == y1:
+            break
+        var e2 = 2 * err
+        if e2 >= dy:
+            err += dy
+            x0 += sx
+        if e2 <= dx:
+            err += dx
+            y0 += sy
+
+
+def _draw_disc(mut pixels: List[UInt32], w: Int, h: Int, cx: Int, cy: Int, r: Int, col: UInt32):
+    var r2 = r * r
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            if dx * dx + dy * dy <= r2:
+                _put_px(pixels, w, h, cx + dx, cy + dy, col)
+
+
+def render_rig_contact_sheet_png(
+    mode: String = "quadruped_gallop",
+    width: Int = 640,
+    height: Int = 320,
+) -> List[UInt8]:
+    """Zero-GPU 4x2 (8-frame) orthographic skeleton + IK contact-sheet PNG renderer."""
+    var w = max(128, width)
+    var h = max(64, height)
+    var bg = UInt32(0xFF161A20)
+    var grid_c = UInt32(0xFF272E39)
+    var bone_c = UInt32(0xFFE86A1F)
+    var joint_c = UInt32(0xFFF2F0E8)
+    var tgt_c = UInt32(0xFF28B5A8)
+    var pixels = List[UInt32](length=w * h, fill=bg)
+
+    var cw = w // 4
+    var ch = h // 2
+
+    # Cell borders
+    for x in range(w):
+        _put_px(pixels, w, h, x, ch, grid_c)
+    for y in range(h):
+        for col in range(1, 4):
+            _put_px(pixels, w, h, col * cw, y, grid_c)
+
+    for fi in range(8):
+        var phase = Float32(fi) / Float32(8.0)
+        var script: String
+        if mode == "ik_sweep":
+            var ang = phase * _TAU
+            var tx = Float32(0.75) + Float32(0.35) * cos(ang)
+            var ty = Float32(0.45) + Float32(0.35) * sin(ang)
+            script = "chain 4 0.42 | ik_sdls " + String(Float64(tx)) + " " + String(Float64(ty)) + " 0.1"
+        elif mode == "quadruped_trot":
+            script = "quadruped_gait trot " + String(Float64(phase))
+        else:
+            script = "quadruped_gait gallop " + String(Float64(phase))
+
+        var rr = eval_rig_pipe(script)
+        var cx = (fi % 4) * cw + cw // 2
+        var cy = (fi // 4) * ch + Int(Float32(ch) * Float32(0.72))
+        var scale = Float32(min(cw, ch)) * Float32(0.34)
+
+        # Ground line
+        _draw_line(pixels, w, h, (fi % 4) * cw + 8, cy, (fi % 4 + 1) * cw - 8, cy, grid_c)
+
+        # Draw bones
+        for ei in range(len(rr.edges_a)):
+            var a = rr.joints[rr.edges_a[ei]]
+            var b = rr.joints[rr.edges_b[ei]]
+            var ax = cx + Int((a.x + a.z * Float32(0.35)) * scale)
+            var ay = cy - Int((a.y - a.z * Float32(0.18)) * scale)
+            var bx = cx + Int((b.x + b.z * Float32(0.35)) * scale)
+            var by = cy - Int((b.y - b.z * Float32(0.18)) * scale)
+            _draw_line(pixels, w, h, ax, ay, bx, by, bone_c)
+
+        # Draw joints
+        for ji in range(len(rr.joints)):
+            var p = rr.joints[ji]
+            var px = cx + Int((p.x + p.z * Float32(0.35)) * scale)
+            var py = cy - Int((p.y - p.z * Float32(0.18)) * scale)
+            _draw_disc(pixels, w, h, px, py, 3, joint_c)
+
+        # Draw IK target crosshair if present
+        if rr.has_target:
+            var tx = cx + Int((rr.target.x + rr.target.z * Float32(0.35)) * scale)
+            var ty = cy - Int((rr.target.y - rr.target.z * Float32(0.18)) * scale)
+            _draw_line(pixels, w, h, tx - 6, ty, tx + 6, ty, tgt_c)
+            _draw_line(pixels, w, h, tx, ty - 6, tx, ty + 6, tgt_c)
+
+    return encode_png(pixels, w, h, software="flint-rig-contact-sheet")

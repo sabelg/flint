@@ -12,7 +12,7 @@ Emits 100% GPU `UiDrawList` vector primitives (`0` CPU pixel loops!):
     `begin_modal` / `end_modal` with `Tab` & Gamepad D-Pad navigation.
 """
 from std.collections import List, Dict
-from std.math import abs, floor, isfinite, isinf, isnan
+from std.math import abs, floor, isfinite, isinf, isnan, sqrt
 from flint.core.math import Vec3
 from flint.platform.input import (
     InputState,
@@ -22,12 +22,24 @@ from flint.platform.input import (
     PAD_DOWN,
     PAD_LEFT,
     PAD_RIGHT,
+    POINTER_OUTSIDE,
 )
 from flint.render.font import SdfFont
 from flint.text.utf8 import decode_utf8, encode_utf8
-from flint.text.bidi import BIDI_AUTO, BIDI_LTR
+from flint.text.bidi import BIDI_AUTO, BIDI_LTR, resolve_bidi, reorder_line
+from flint.text.catalog import MessageCatalog
 from flint.text.shaper import ShapedGlyph
 from flint.text.rich_text import parse_rich, layout_rich, layout_rich_shaped, SPAN_BUTTON
+from flint.ui.liquid_glass import (
+    GlassActionButton,
+    GlassButton,
+    GlassMaterialParams,
+    GlassRangeSlider,
+    GlassSwitch,
+    GlassTabs,
+    draw_glass_surface,
+)
+from flint.ui.motion_kit import DirectionAwareTabs, DynamicIsland, ShiftCard
 from flint.ui.animator import (
     SpringConfig,
     UI_ANIM_INSTANT,
@@ -37,7 +49,19 @@ from flint.ui.animator import (
     lerp_rgba8,
 )
 from flint.input.input_map import InputMap
-from flint.ui.button_glyphs import pad_button, face_color
+from flint.ui.button_glyphs import (
+    PAD_LAYOUT_SONY,
+    PAD_LAYOUT_SWITCH,
+    PAD_LAYOUT_XBOX,
+    ResolvedButtonGlyph,
+    SHAPE_KEYCAP,
+    face_color,
+    face_color_for_layout,
+    glyph_from_input_map,
+    key_label,
+    pad_button,
+    resolve_button_glyph_from_input_map,
+)
 from flint.ui.draw_list import (
     UiDrawList,
     GpuUiPrim,
@@ -54,6 +78,7 @@ from flint.ui.icons import draw_studio_chevron, draw_studio_icon
 from flint.ui.theme import (
     CARD_HEADER_H,
     ICON_CHECK,
+    mix_rgba8,
     INSPECTOR_LABEL_RATIO,
     INSPECTOR_ROW_H,
     RADIUS_MD,
@@ -146,6 +171,19 @@ def format_float2(v: Float32) -> String:
 
 
 @always_inline
+def utf8_drop_last_char(text: String) -> String:
+    """Returns `text` without its last UTF-8 code point (Backspace), never splitting a multibyte sequence."""
+    var n = text.byte_length()
+    if n == 0:
+        return String("")
+    var bytes = text.as_bytes()
+    var cut = n - 1
+    # Step back over continuation bytes (10xxxxxx), at most 3 of them.
+    while cut > 0 and n - cut < 4 and (Int(bytes[cut]) & 0xC0) == 0x80:
+        cut -= 1
+    return String(text[byte=0:cut])
+
+
 def hash_ui_id(parent_seed: UInt64, text: String) -> UInt64:
     """FNV-1a 64-bit hierarchical widget ID hash (non-zero)."""
     var h = parent_seed if parent_seed != 0 else UInt64(0xCBF29CE484222325)
@@ -283,7 +321,39 @@ struct _BoxScope(Copyable, ImplicitlyCopyable, Movable):
     var max_y: Float32
 
 
+comptime UI_DRAG_START_PX: Float32 = 4.0  # pointer travel from the press before a drag begins
+
+
+struct _TextCacheEntry(Copyable, Movable):
+    """One measured/shaped `(text, px)` pair, reused while it keeps being drawn."""
+    var text: String
+    var px: Float32
+    var width: Float32
+    var has_width: Bool
+    var has_glyphs: Bool
+    var glyphs: List[ShapedGlyph]
+    var epoch: UInt64
+
+    def __init__(out self, text: String, px: Float32, epoch: UInt64):
+        self.text = text
+        self.px = px
+        self.width = 0.0
+        self.has_width = False
+        self.has_glyphs = False
+        self.glyphs = List[ShapedGlyph]()
+        self.epoch = epoch
+
+
 @fieldwise_init
+struct _TextVisualSpan(Copyable, ImplicitlyCopyable, Movable):
+    """One visual grapheme/cluster span produced by `TextShaper` / BiDi layout for `text_input`."""
+    var start_cp: Int
+    var end_cp: Int
+    var x0: Float32
+    var x1: Float32
+    var rtl: Bool
+
+
 struct _ScrollScope(Copyable, ImplicitlyCopyable, Movable):
     var id_hash: UInt64
     var flex_idx: Int
@@ -291,6 +361,28 @@ struct _ScrollScope(Copyable, ImplicitlyCopyable, Movable):
     var start_cursor_y: Float32
     var scroll_y: Float32
     var explicit_content_h: Float32
+    var inner_pad: Float32
+    var root_w: Float32
+
+    def __init__(
+        out self,
+        id_hash: UInt64,
+        flex_idx: Int,
+        view_rect: RectF,
+        start_cursor_y: Float32,
+        scroll_y: Float32,
+        explicit_content_h: Float32,
+        inner_pad: Float32 = 4.0,
+        root_w: Float32 = 0.0,
+    ):
+        self.id_hash = id_hash
+        self.flex_idx = flex_idx
+        self.view_rect = view_rect
+        self.start_cursor_y = start_cursor_y
+        self.scroll_y = scroll_y
+        self.explicit_content_h = explicit_content_h
+        self.inner_pad = inner_pad
+        self.root_w = root_w
 
 
 struct UiContext(Movable):
@@ -307,11 +399,16 @@ struct UiContext(Movable):
     # Retain-cached two-pass Flexbox layout
     var flex: FlexTree
     var cached_rects: Dict[UInt64, RectF]
+    var cached_scroll_rects: Dict[UInt64, RectF]
+    var cached_scroll_root_w: Dict[UInt64, Float32]
     var cached_rect_epochs: Dict[UInt64, UInt64]
     var next_frame_ids: List[UInt64]
     var next_frame_flex_idxs: List[Int]
+    var next_frame_scroll_ids: List[UInt64]
     var dock_flex_root_idxs: List[Int]
     var dock_flex_root_rects: List[RectF]
+    var scroll_flex_root_ids: List[UInt64]
+    var scroll_flex_root_origins: List[RectF]  # (view_x, view_y - scroll_y, root_w, solve_h)
     var box_stack: List[_BoxScope]
     var id_stack: List[UInt64]
     var scroll_stack: List[_ScrollScope]
@@ -319,6 +416,7 @@ struct UiContext(Movable):
     var state_map: Dict[UInt64, RetainedWidgetState]
     var state_epochs: Dict[UInt64, UInt64]
     var open_tree_rows: Dict[Int, Bool]  # Fast int-keyed open set for 100k virtualized outliners
+    var open_tree_row_epochs: Dict[Int, UInt64]  # last frame each `open_tree_rows` entry was read (GC)
     var frame_epoch: UInt64
     var gc_stale_frames: UInt64
     # Pointer, keyboard & gamepad frame snapshot
@@ -354,10 +452,14 @@ struct UiContext(Movable):
     var key_x_pressed: Bool
     var pad_nav_next: Bool
     var pad_nav_prev: Bool
+    var pad_nav_dx: Float32
+    var pad_nav_dy: Float32
     var pad_confirm: Bool
     var pad_cancel: Bool
     var pad_sony: Bool
+    var pad_layout: Int
     var action_prompts: Dict[String, String]
+    var action_glyphs: Dict[String, ResolvedButtonGlyph]
     var from_pad: Bool
     # Clipboard, IME & Timing (M4b F26)
     var ui_time_sec: Float32
@@ -387,12 +489,20 @@ struct UiContext(Movable):
     var modal_focusables: List[UInt64]
     var modal_depth: Int
     var had_modal_prev_frame: Bool
+    # Set by the host while an overlay drawn later in the frame (e.g. a command palette) owns the
+    # pointer: widgets outside a modal then ignore hover and clicks, exactly as under a modal scrim.
+    var pointer_blocked: Bool
     var active_modal_id: UInt64
     var drag_drop: DragDropPayload
     var culled_items_this_frame: Int
     # Input capture & deferred popups (M0 F09)
     var _focused_text_id: UInt64
     var _focused_text_seen: Bool
+    # IME `delete_surrounding_text` for this frame (UTF-8 bytes before / after the caret).
+    var ime_delete_before: Int
+    var ime_delete_after: Int
+    # Caret of the focused text field this frame (UI pixels), for the IME candidate window.
+    var text_caret_rect: RectF
     var _text_widget_ids: List[UInt64]
     var hovered_rect: RectF
     var _dock_splitter_active: Bool
@@ -408,9 +518,10 @@ struct UiContext(Movable):
     var _popup_color: Vec3
     var _in_frame: Bool
     var _keyboard_capture: Bool
-    # Studio v2 Design System, Micro-Animation & CSS :focus-visible
+    # Studio v2 Design System, Micro-Animation, Localization & CSS :focus-visible
     var studio_theme: StudioTheme
     var animator: UiAnimator
+    var catalog: MessageCatalog
     var focus_visible: Bool
     var dock_style_v2: Bool
     # Deferred Universal Hover Tooltip Queue & Disabled Scope Stack
@@ -421,6 +532,25 @@ struct UiContext(Movable):
     var _tt_shortcut: String
     var _tt_anchor: RectF
     var _disabled_depth: Int
+    # Text measure/shape cache: `(text, px)` -> width + shaped glyphs, kept while used
+    var _tc_index: Dict[UInt64, Int]
+    var _tc_entries: List[_TextCacheEntry]
+    var _tc_font_key: UInt64
+    var text_cache_hits: Int
+    var text_cache_misses: Int
+    var _ui_theme_synced: Bool
+    # Press bookkeeping: drag sources and popup dismissal
+    var _press_x: Float32
+    var _press_y: Float32
+    var _drag_pending: DragDropPayload
+    var _popup_owner_rect: RectF
+    var _popup_swallowed_press: Bool
+    var _popup_combo_owner: UInt64
+    var _wheel_consumed: Bool
+    var _wheel_target: UInt64
+    var _wheel_target_next: UInt64
+    var _wheel_tentative: UInt64
+    var _wheel_tentative_sy: Float32
 
     def __init__(out self, preset_hud: Bool = False):
         self.draw_list = UiDrawList()
@@ -434,17 +564,23 @@ struct UiContext(Movable):
         self.theme = UiTheme.game_hud() if preset_hud else UiTheme.dark_studio()
         self.flex = FlexTree()
         self.cached_rects = Dict[UInt64, RectF]()
+        self.cached_scroll_rects = Dict[UInt64, RectF]()
+        self.cached_scroll_root_w = Dict[UInt64, Float32]()
         self.cached_rect_epochs = Dict[UInt64, UInt64]()
         self.next_frame_ids = List[UInt64]()
         self.next_frame_flex_idxs = List[Int]()
+        self.next_frame_scroll_ids = List[UInt64]()
         self.dock_flex_root_idxs = List[Int]()
         self.dock_flex_root_rects = List[RectF]()
+        self.scroll_flex_root_ids = List[UInt64]()
+        self.scroll_flex_root_origins = List[RectF]()
         self.box_stack = List[_BoxScope]()
         self.id_stack = List[UInt64]()
         self.scroll_stack = List[_ScrollScope]()
         self.state_map = Dict[UInt64, RetainedWidgetState]()
         self.state_epochs = Dict[UInt64, UInt64]()
         self.open_tree_rows = Dict[Int, Bool]()
+        self.open_tree_row_epochs = Dict[Int, UInt64]()
         self.frame_epoch = 0
         self.gc_stale_frames = 120
         self.screen_w = 1280.0
@@ -479,10 +615,14 @@ struct UiContext(Movable):
         self.key_x_pressed = False
         self.pad_nav_next = False
         self.pad_nav_prev = False
+        self.pad_nav_dx = Float32(0.0)
+        self.pad_nav_dy = Float32(0.0)
         self.pad_confirm = False
         self.pad_cancel = False
         self.pad_sony = False
+        self.pad_layout = -1
         self.action_prompts = Dict[String, String]()
+        self.action_glyphs = Dict[String, ResolvedButtonGlyph]()
         self.from_pad = False
         self.ui_time_sec = 0.0
         self.clipboard_text = ""
@@ -510,11 +650,15 @@ struct UiContext(Movable):
         self.modal_focusables = List[UInt64]()
         self.modal_depth = 0
         self.had_modal_prev_frame = False
+        self.pointer_blocked = False
         self.active_modal_id = 0
         self.drag_drop = DragDropPayload()
         self.culled_items_this_frame = 0
         self._focused_text_id = 0
         self._focused_text_seen = False
+        self.ime_delete_before = 0
+        self.ime_delete_after = 0
+        self.text_caret_rect = RectF()
         self._text_widget_ids = List[UInt64]()
         self.hovered_rect = RectF()
         self._dock_splitter_active = False
@@ -532,6 +676,7 @@ struct UiContext(Movable):
         self._keyboard_capture = False
         self.studio_theme = StudioTheme()
         self.animator = UiAnimator(UI_ANIM_NORMAL)
+        self.catalog = MessageCatalog("en")
         self.focus_visible = False
         self.dock_style_v2 = False
         self._tt_hover_id = 0
@@ -541,6 +686,23 @@ struct UiContext(Movable):
         self._tt_shortcut = ""
         self._tt_anchor = RectF()
         self._disabled_depth = 0
+        self._tc_index = Dict[UInt64, Int]()
+        self._tc_entries = List[_TextCacheEntry]()
+        self._tc_font_key = 0
+        self.text_cache_hits = 0
+        self.text_cache_misses = 0
+        self._ui_theme_synced = False
+        self._press_x = -10000.0
+        self._press_y = -10000.0
+        self._drag_pending = DragDropPayload()
+        self._popup_owner_rect = RectF()
+        self._popup_swallowed_press = False
+        self._popup_combo_owner = 0
+        self._wheel_consumed = False
+        self._wheel_target = 0
+        self._wheel_target_next = 0
+        self._wheel_tentative = 0
+        self._wheel_tentative_sy = 0.0
 
     def set_bold_font(mut self, var face: SdfFont, slot: Int):
         """Registers an optional Bold/SemiBold MSDF/SDF face for section headers, active tabs & primary CTAs."""
@@ -587,26 +749,36 @@ struct UiContext(Movable):
             var lr = self.last_item_rect
             self.queue_tooltip_rect(self.last_item_id, lr, text, shortcut)
 
-    def set_studio_theme(mut self, var st: StudioTheme):
-        """Apply the Studio palette to both shared widgets and editor chrome."""
+    def set_studio_theme(mut self, st: StudioTheme):
+        """Switches the active Studio v2 design-system theme (syncs reduced-motion preference and
+        derives the legacy `UiTheme` colors, so M0 widgets follow the theme). Re-applying the
+        current theme is a cheap comparison, not a copy."""
         if st.reduced_motion and self.animator.mode == UI_ANIM_NORMAL:
             self.animator.set_mode(UI_ANIM_REDUCED)
         elif (not st.reduced_motion) and self.animator.mode == UI_ANIM_REDUCED:
             self.animator.set_mode(UI_ANIM_NORMAL)
+        if self._ui_theme_synced and self.studio_theme.same_tokens(st):
+            return
+        self.studio_theme = st.copy()
+        self.sync_ui_theme_from_studio()
+
+    def sync_ui_theme_from_studio(mut self):
+        """Derives the legacy `UiTheme` colors from `studio_theme` (metrics are left alone)."""
+        ref st = self.studio_theme
         self.theme.bg_window = st.l0_canvas
         self.theme.bg_panel = st.l1_shell
         self.theme.bg_header = st.l2_card
         self.theme.bg_widget = st.l3_raised
         self.theme.bg_widget_hover = st.l3_hover
-        self.theme.bg_widget_active = st.l3_press
+        self.theme.bg_widget_active = mix_rgba8(st.accent_primary, st.l3_hover, 28)
         self.theme.accent = st.accent_primary
-        self.theme.accent_dim = st.accent_soft
-        self.theme.border = st.border_control
+        self.theme.accent_dim = mix_rgba8(st.accent_primary, st.l2_card, 50) if st.is_dark else mix_rgba8(st.accent_primary, st.l3_raised, 26)
+        self.theme.border = st.border_strong
         self.theme.focus_ring = st.focus_ring
         self.theme.text_primary = st.text_primary
-        self.theme.text_muted = st.text_secondary
+        self.theme.text_muted = st.text_muted
         self.theme.modal_backdrop = st.l4_scrim
-        self.studio_theme = st^
+        self._ui_theme_synced = True
 
     def set_anim_mode(mut self, mode: Int):
         """Sets micro-animation mode (`UI_ANIM_NORMAL`, `UI_ANIM_REDUCED`, or `UI_ANIM_INSTANT`)."""
@@ -632,14 +804,55 @@ struct UiContext(Movable):
         dt: Float32 = 1.0 / 60.0,
         input_map: InputMap = InputMap(),
     ):
+        var next_sw = max(Float32(1.0), screen_w if isfinite(screen_w) else Float32(1280.0))
+        var next_sh = max(Float32(1.0), screen_h if isfinite(screen_h) else Float32(720.0))
+        if next_sw != self.screen_w or next_sh != self.screen_h:
+            # Re-solve the previous frame's root FlexTree at the new viewport size before clearing
+            # so root Flexbox items stay resolved with zero 1-frame resize pop, while detached
+            # dock/modal rects (whose bounds depend on DockSpace/centering) re-initialize cleanly.
+            var resolved_root = Dict[UInt64, RectF]()
+            if len(self.flex.nodes) > 0 and len(self.next_frame_ids) > 0:
+                self.flex.nodes[0].style.fixed_w = next_sw
+                self.flex.nodes[0].style.fixed_h = next_sh
+                self.flex.nodes[0].leaf_w = next_sw
+                self.flex.nodes[0].leaf_h = next_sh
+                self.flex.solve(RectF(0.0, 0.0, next_sw, next_sh), 0)
+                for i in range(len(self.next_frame_ids)):
+                    if i < len(self.next_frame_scroll_ids) and self.next_frame_scroll_ids[i] != 0:
+                        continue
+                    var fi = self.next_frame_flex_idxs[i]
+                    if fi >= 0 and fi < len(self.flex.nodes):
+                        # Only keep nodes anchored under root 0 (not detached dock/modal trees).
+                        var cur = fi
+                        var under_root = False
+                        var hops = 0
+                        while cur >= 0 and cur < len(self.flex.nodes) and hops < 128:
+                            if cur == 0:
+                                under_root = True
+                                break
+                            cur = self.flex.nodes[cur].parent
+                            hops += 1
+                        if under_root:
+                            resolved_root[self.next_frame_ids[i]] = self.flex.nodes[fi].rect
+            self.cached_rects.clear()
+            self.cached_scroll_rects.clear()
+            self.cached_scroll_root_w.clear()
+            self.cached_rect_epochs.clear()
+            for item in resolved_root.items():
+                self.cached_rects[item.key] = item.value
+                self.cached_rect_epochs[item.key] = self.frame_epoch
+
         self._in_frame = True
         self.frame_epoch += 1
         self.draw_list.clear()
         self.flex.clear()
         self.next_frame_ids.clear()
         self.next_frame_flex_idxs.clear()
+        self.next_frame_scroll_ids.clear()
         self.dock_flex_root_idxs.clear()
         self.dock_flex_root_rects.clear()
+        self.scroll_flex_root_ids.clear()
+        self.scroll_flex_root_origins.clear()
         self.box_stack.clear()
         self.id_stack.clear()
         self.scroll_stack.clear()
@@ -659,12 +872,13 @@ struct UiContext(Movable):
         self._popup_consumed_rect = RectF()
         self._tt_seen_this_frame = False
         self._disabled_depth = 0
+        self._popup_swallowed_press = False
+        self._wheel_consumed = False
+        self._wheel_target = self._wheel_target_next
+        self._wheel_target_next = 0
+        self._wheel_tentative = 0
+        self._sweep_text_cache()
 
-        var next_sw = max(Float32(1.0), screen_w if isfinite(screen_w) else Float32(1280.0))
-        var next_sh = max(Float32(1.0), screen_h if isfinite(screen_h) else Float32(720.0))
-        if next_sw != self.screen_w or next_sh != self.screen_h:
-            self.cached_rects.clear()
-            self.cached_rect_epochs.clear()
         self.screen_w = next_sw
         self.screen_h = next_sh
         if not isfinite(dt):
@@ -683,14 +897,49 @@ struct UiContext(Movable):
                 self.mouse_x = input.last_mouse_x
             if isfinite(input.last_mouse_y):
                 self.mouse_y = input.last_mouse_y
+        elif input.last_mouse_x <= POINTER_OUTSIDE:
+            # The pointer left the window (`InputState.pointer_left`): nothing stays hovered.
+            self.mouse_x = POINTER_OUTSIDE
+            self.mouse_y = POINTER_OUTSIDE
         var prev_down = self.mouse_down_l
         self.mouse_down_l = input.mouse_down(0)
         self.mouse_pressed_l = input.mouse_pressed(0) or (self.mouse_down_l and not prev_down)
-        self.mouse_released_l = (not self.mouse_down_l) and prev_down
+        # A click whose press and release both land between two frames leaves the button up on
+        # both, so the edge alone would lose it; the input's own release flag keeps it.
+        self.mouse_released_l = ((not self.mouse_down_l) and prev_down) or input.mouse_released(0)
         self.mouse_delta_x = input.mouse_delta_x() if isfinite(input.mouse_delta_x()) else Float32(0.0)
         self.mouse_delta_y = input.mouse_delta_y() if isfinite(input.mouse_delta_y()) else Float32(0.0)
         self.mouse_wheel = input.mouse_wheel() if isfinite(input.mouse_wheel()) else Float32(0.0)
         self.text_utf8 = input.text_input_utf8
+
+        # A press outside an open popup (and outside the widget that owns it) only dismisses the
+        # popup: it is swallowed, so it never also clicks whatever lies underneath.
+        if (
+            self.mouse_pressed_l
+            and self._open_popup_id != 0
+            and not self._popup_rect.contains(self.mouse_x, self.mouse_y)
+            and not self._popup_owner_rect.contains(self.mouse_x, self.mouse_y)
+        ):
+            self._open_popup_id = 0
+            self._popup_kind = 0
+            self.mouse_pressed_l = False
+            self._popup_swallowed_press = True
+
+        # Drags start only from the item the press began on, after `UI_DRAG_START_PX` of travel.
+        if self.mouse_pressed_l:
+            self._press_x = self.mouse_x
+            self._press_y = self.mouse_y
+            self._drag_pending = DragDropPayload()
+        elif not self.mouse_down_l:
+            self._drag_pending = DragDropPayload()
+        elif self._drag_pending.source_id != 0 and not self.drag_drop.active:
+            var ddx = self.mouse_x - self._press_x
+            var ddy = self.mouse_y - self._press_y
+            if isfinite(ddx) and isfinite(ddy) and ddx * ddx + ddy * ddy >= UI_DRAG_START_PX * UI_DRAG_START_PX:
+                self.drag_drop = self._drag_pending
+                self.drag_drop.active = True
+                self.drag_drop.delivered = False
+                self._drag_pending = DragDropPayload()
 
         self.key_shift = input.key_down(UI_KEY_LEFT_SHIFT) or input.key_down(UI_KEY_RIGHT_SHIFT)
         self.key_ctrl = input.key_down(UI_KEY_LEFT_CTRL) or input.key_down(UI_KEY_RIGHT_CTRL)
@@ -698,12 +947,13 @@ struct UiContext(Movable):
         self.key_enter_pressed = input.key_pressed(UI_KEY_ENTER)
         self.key_space_pressed = input.key_pressed(UI_KEY_SPACE)
         self.key_esc_pressed = input.key_pressed(UI_KEY_ESCAPE)
-        self.key_bs_pressed = input.key_pressed(UI_KEY_BACKSPACE)
-        self.key_del_pressed = input.key_pressed(UI_KEY_DELETE)
-        self.key_left_pressed = input.key_pressed(UI_KEY_LEFT)
-        self.key_right_pressed = input.key_pressed(UI_KEY_RIGHT)
-        self.key_up_pressed = input.key_pressed(UI_KEY_UP)
-        self.key_down_pressed = input.key_pressed(UI_KEY_DOWN)
+        # Editing and navigation keys auto-repeat while held (typematic repeat, `key_pressed_or_repeat`).
+        self.key_bs_pressed = input.key_pressed_or_repeat(UI_KEY_BACKSPACE)
+        self.key_del_pressed = input.key_pressed_or_repeat(UI_KEY_DELETE)
+        self.key_left_pressed = input.key_pressed_or_repeat(UI_KEY_LEFT)
+        self.key_right_pressed = input.key_pressed_or_repeat(UI_KEY_RIGHT)
+        self.key_up_pressed = input.key_pressed_or_repeat(UI_KEY_UP)
+        self.key_down_pressed = input.key_pressed_or_repeat(UI_KEY_DOWN)
         self.key_home_pressed = input.key_pressed(UI_KEY_HOME)
         self.key_end_pressed = input.key_pressed(UI_KEY_END)
         self.key_a_pressed = input.key_pressed(UI_KEY_A)
@@ -711,6 +961,8 @@ struct UiContext(Movable):
         self.key_v_pressed = input.key_pressed(UI_KEY_V)
         self.key_x_pressed = input.key_pressed(UI_KEY_X)
 
+        self.ime_delete_before = input.ime_delete_before
+        self.ime_delete_after = input.ime_delete_after
         if input.ime_commit.byte_length() > 0:
             self.ime_commit = input.ime_commit
             self.ime_active = False
@@ -742,20 +994,37 @@ struct UiContext(Movable):
                 self.ime_widget_name = ""
         self._prev_input_ime_active = input.ime_active
 
-        var pd_down = input.gamepad_pressed(0, PAD_DOWN) or input.gamepad_pressed(0, PAD_RIGHT)
-        var pd_up = input.gamepad_pressed(0, PAD_UP) or input.gamepad_pressed(0, PAD_LEFT)
+        var p_up = input.gamepad_pressed(0, PAD_UP)
+        var p_down = input.gamepad_pressed(0, PAD_DOWN)
+        var p_left = input.gamepad_pressed(0, PAD_LEFT)
+        var p_right = input.gamepad_pressed(0, PAD_RIGHT)
+        var pd_down = p_down or p_right
+        var pd_up = p_up or p_left
+        self.pad_nav_dx = (Float32(1.0) if p_right else Float32(0.0)) - (Float32(1.0) if p_left else Float32(0.0))
+        self.pad_nav_dy = (Float32(1.0) if p_down else Float32(0.0)) - (Float32(1.0) if p_up else Float32(0.0))
         self.pad_nav_next = pd_down
         self.pad_nav_prev = pd_up
         self.pad_confirm = input.gamepad_pressed(0, PAD_A)
         self.pad_cancel = input.gamepad_pressed(0, PAD_B)
+        self.pad_sony = input.pad_is_sony()
+        var eff_pad_layout = self.pad_layout if self.pad_layout >= 0 else (PAD_LAYOUT_SONY if self.pad_sony else PAD_LAYOUT_XBOX)
         self.action_prompts.clear()
+        self.action_glyphs.clear()
         for action in input_map.actions:
-            self.action_prompts[action.name] = input_map.prompt_glyph_for(action.name).label
+            var rg = resolve_button_glyph_from_input_map(input_map, action.name, eff_pad_layout)
+            self.action_prompts[action.name] = rg.label
+            self.action_glyphs[action.name] = rg^
             if action.name == "ui_confirm":
                 self.pad_confirm = action.pressed
             elif action.name == "ui_cancel":
                 self.pad_cancel = action.pressed
-        self.pad_sony = input.pad_is_sony()
+        for ci in range(len(input_map.contexts)):
+            for bi in range(len(input_map.contexts[ci].bindings)):
+                var aname = input_map.contexts[ci].bindings[bi].action_name
+                if aname.byte_length() > 0 and not Bool(self.action_glyphs.get(aname)):
+                    var rg_b = resolve_button_glyph_from_input_map(input_map, aname, eff_pad_layout)
+                    self.action_prompts[aname] = rg_b.label
+                    self.action_glyphs[aname] = rg_b^
         if pd_down or pd_up or self.pad_confirm or self.pad_cancel:
             self.from_pad = True
         elif input.any_key_pressed() or self.mouse_pressed_l:
@@ -785,7 +1054,8 @@ struct UiContext(Movable):
         self.id_stack.append(UInt64(0xCBF29CE484222325))
 
     def end_frame(mut self):
-        # Solve full FlexTree (+ detached DockSpace panel roots) and retain-cache all solved RectFs for next frame
+        # Solve full FlexTree (+ detached DockSpace panel roots; scroll roots already solved in
+        # `end_scroll_view` against scroll viewport width + unbounded height) and cache solved RectFs.
         if len(self.flex.nodes) > 0:
             self.flex.solve(RectF(0.0, 0.0, self.screen_w, self.screen_h), 0)
             for d_i in range(len(self.dock_flex_root_idxs)):
@@ -793,11 +1063,25 @@ struct UiContext(Movable):
             for i in range(len(self.next_frame_ids)):
                 var wid = self.next_frame_ids[i]
                 var fi = self.next_frame_flex_idxs[i]
+                var sid = self.next_frame_scroll_ids[i] if i < len(self.next_frame_scroll_ids) else UInt64(0)
                 if fi >= 0 and fi < len(self.flex.nodes):
-                    self.cached_rects[wid] = self.flex.nodes[fi].rect
+                    var solved = self.flex.nodes[fi].rect
+                    if sid != 0:
+                        self.cached_scroll_rects[wid] = solved
+                        # Also store screen-space rect in `cached_rects` for hit/layout inspection.
+                        var sx = Float32(0.0)
+                        var sy = Float32(0.0)
+                        for si in range(len(self.scroll_flex_root_ids)):
+                            if self.scroll_flex_root_ids[si] == sid:
+                                sx = self.scroll_flex_root_origins[si].x
+                                sy = self.scroll_flex_root_origins[si].y
+                                break
+                        self.cached_rects[wid] = RectF(sx + solved.x, sy + solved.y, solved.w, solved.h)
+                    else:
+                        self.cached_rects[wid] = solved
                     self.cached_rect_epochs[wid] = self.frame_epoch
 
-        # Frame-epoch GC for unused `cached_rects` and `state_map` entries
+        # Frame-epoch GC for unused `cached_rects`, `cached_scroll_rects`, and `state_map` entries
         var sweep_stride = max(UInt64(1), min(UInt64(30), self.gc_stale_frames))
         if self.frame_epoch > self.gc_stale_frames and (self.frame_epoch % sweep_stride) == 0:
             var cutoff = self.frame_epoch - self.gc_stale_frames
@@ -808,6 +1092,14 @@ struct UiContext(Movable):
             for k in stale_rects:
                 try:
                     _ = self.cached_rects.pop(k)
+                except:
+                    pass
+                try:
+                    _ = self.cached_scroll_rects.pop(k)
+                except:
+                    pass
+                try:
+                    _ = self.cached_scroll_root_w.pop(k)
                 except:
                     pass
                 try:
@@ -829,6 +1121,20 @@ struct UiContext(Movable):
                 except:
                     pass
 
+            var stale_rows = List[Int]()
+            for item in self.open_tree_row_epochs.items():
+                if item.value < cutoff:
+                    stale_rows.append(item.key)
+            for k in stale_rows:
+                try:
+                    _ = self.open_tree_rows.pop(k)
+                except:
+                    pass
+                try:
+                    _ = self.open_tree_row_epochs.pop(k)
+                except:
+                    pass
+
         # Focus navigation (strictly trapped inside modal_focusables whenever a modal was active this frame!)
         var modal_was_open = len(self.modal_focusables) > 0 or self.active_modal_id != 0
         self.had_modal_prev_frame = modal_was_open
@@ -846,9 +1152,28 @@ struct UiContext(Movable):
         if self.ime_active and self.ime_widget_id != 0 and (not self._ime_widget_seen or self.focused_id != self.ime_widget_id):
             self.cancel_ime()
 
-        var step_next = (self.key_tab_pressed and not self.key_shift) or self.pad_nav_next
-        var step_prev = (self.key_tab_pressed and self.key_shift) or self.pad_nav_prev
-        if (step_next or step_prev) and not self.ime_active:
+        var tab_next = self.key_tab_pressed and not self.key_shift
+        var tab_prev = self.key_tab_pressed and self.key_shift
+        var has_pad_2d = self.pad_nav_dx != Float32(0.0) or self.pad_nav_dy != Float32(0.0)
+        if has_pad_2d and not self.ime_active:
+            var moved_2d = self.focus_move_2d(self.pad_nav_dx, self.pad_nav_dy)
+            if moved_2d == 0:
+                ref ring = self.modal_focusables if modal_was_open else self.bg_focusables
+                var n = len(ring)
+                if n > 0:
+                    var cur_idx = -1
+                    for i in range(n):
+                        if ring[i] == self.focused_id:
+                            cur_idx = i
+                            break
+                    var step_fwd = self.pad_nav_next
+                    if cur_idx < 0:
+                        self.focused_id = ring[0] if step_fwd else ring[n - 1]
+                    elif step_fwd:
+                        self.focused_id = ring[(cur_idx + 1) % n]
+                    else:
+                        self.focused_id = ring[(cur_idx - 1 + n) % n]
+        elif (tab_next or tab_prev) and not self.ime_active:
             ref ring = self.modal_focusables if modal_was_open else self.bg_focusables
             var n = len(ring)
             if n > 0:
@@ -858,8 +1183,8 @@ struct UiContext(Movable):
                         cur_idx = i
                         break
                 if cur_idx < 0:
-                    self.focused_id = ring[0] if step_next else ring[n - 1]
-                elif step_next:
+                    self.focused_id = ring[0] if tab_next else ring[n - 1]
+                elif tab_next:
                     self.focused_id = ring[(cur_idx + 1) % n]
                 else:
                     self.focused_id = ring[(cur_idx - 1 + n) % n]
@@ -924,6 +1249,8 @@ struct UiContext(Movable):
         if self.ime_active and self.ime_widget_id != 0 and self.focused_id != self.ime_widget_id:
             self.cancel_ime()
         self.ime_commit = ""
+        self.ime_delete_before = 0
+        self.ime_delete_after = 0
         self.active_modal_id = 0
         self._in_frame = False
 
@@ -936,6 +1263,11 @@ struct UiContext(Movable):
     @always_inline
     def is_in_frame(self) -> Bool:
         return self._in_frame
+
+    def wants_text_input(self) -> Bool:
+        """An editable text field holds keyboard focus (after `end_frame`): the window should enable
+        the platform IME (`WaylandWindow.set_text_input`) and place it at `text_caret_rect`."""
+        return self._focused_text_id != 0 or self.ime_active
 
     def wants_keyboard(self) -> Bool:
         """Returns `True` when UI captures keyboard input (focused editable text input,
@@ -959,6 +1291,7 @@ struct UiContext(Movable):
             or self.had_modal_prev_frame
             or self.drag_drop.active
             or self._open_popup_id != 0
+            or self._popup_swallowed_press
             or self._dock_splitter_active
         )
 
@@ -970,6 +1303,7 @@ struct UiContext(Movable):
             or self.had_modal_prev_frame
             or self.drag_drop.active
             or self._open_popup_id != 0
+            or self._popup_swallowed_press
             or self._dock_splitter_active
         ):
             return True
@@ -1131,7 +1465,7 @@ struct UiContext(Movable):
 
     @always_inline
     def _blocked_by_modal(self) -> Bool:
-        return self.had_modal_prev_frame and self.modal_depth == 0
+        return (self.had_modal_prev_frame or self.pointer_blocked) and self.modal_depth == 0
 
     @always_inline
     def _pointer_in_scroll_clip(self) -> Bool:
@@ -1181,6 +1515,69 @@ struct UiContext(Movable):
         if allow_auto_focus and self.focused_id == 0 and not self._blocked_by_modal():
             self.focused_id = wid
 
+    def register_focusable_rect(mut self, wid: UInt64, rect: RectF, allow_auto_focus: Bool = True):
+        """Registers a focusable widget ID together with its screen-space rect for 2D gamepad navigation."""
+        self._register_focusable(wid, allow_auto_focus=allow_auto_focus)
+        self.cached_rects[wid] = rect
+        self.cached_rect_epochs[wid] = self.frame_epoch
+
+    def focus_move_2d(mut self, dx: Float32, dy: Float32) -> UInt64:
+        """Moves keyboard/gamepad focus to the best 2D spatial neighbor along `(dx, dy)`.
+
+        Uses a cone-weighted forward + perpendicular score (`proj + 2.5 * |perp|`) over all
+        active focusable rects in the requested half-plane. Returns the newly focused widget ID,
+        or `0` if no spatial candidate exists in that direction.
+        """
+        var mag2 = dx * dx + dy * dy
+        if not isfinite(mag2) or mag2 <= Float32(1.0e-6):
+            return UInt64(0)
+        var inv_mag = Float32(1.0) / sqrt(mag2)
+        var ux = dx * inv_mag
+        var uy = dy * inv_mag
+
+        var modal_open = len(self.modal_focusables) > 0 or self.active_modal_id != 0
+        ref ring = self.modal_focusables if modal_open else self.bg_focusables
+        var n = len(ring)
+        if n == 0:
+            return UInt64(0)
+
+        var cur_opt = self.cached_rects.get(self.focused_id)
+        if not cur_opt:
+            self.focused_id = ring[0]
+            self.focus_visible = True
+            return self.focused_id
+        var cur_r = cur_opt.value()
+        var cx = cur_r.x + cur_r.w * Float32(0.5)
+        var cy = cur_r.y + cur_r.h * Float32(0.5)
+
+        var best_id = UInt64(0)
+        var best_score = Float32(1.0e30)
+        for i in range(n):
+            var cand_id = ring[i]
+            if cand_id == self.focused_id:
+                continue
+            var r_opt = self.cached_rects.get(cand_id)
+            if not r_opt:
+                continue
+            var cr = r_opt.value()
+            var tx = cr.x + cr.w * Float32(0.5)
+            var ty = cr.y + cr.h * Float32(0.5)
+            var vx = tx - cx
+            var vy = ty - cy
+            var proj = vx * ux + vy * uy
+            if proj <= Float32(1.0):
+                continue
+            var perp = abs(vx * (-uy) + vy * ux)
+            var score = proj + perp * Float32(2.5)
+            if score < best_score:
+                best_score = score
+                best_id = cand_id
+
+        if best_id != 0:
+            self._set_focused(best_id)
+            self.focus_visible = True
+        return best_id
+
     def _get_state(mut self, wid: UInt64) -> RetainedWidgetState:
         self.state_epochs[wid] = self.frame_epoch
         var found = self.state_map.get(wid)
@@ -1189,9 +1586,6 @@ struct UiContext(Movable):
         var fresh = RetainedWidgetState()
         self.state_map[wid] = fresh
         return fresh
-
-    def _measure_text(self, text: String, size_px: Float32) -> Float32:
-        return self._measure_text_styled(text, size_px, UI_FONT_REGULAR)
 
     def _measure_text_styled(self, text: String, size_px: Float32, font_style: Int = UI_FONT_REGULAR) -> Float32:
         if font_style == UI_FONT_BOLD and self.font_bold.valid and self.font_bold_slot >= 0:
@@ -1202,8 +1596,107 @@ struct UiContext(Movable):
             if self.font_mono.has_source or len(self.font_mono.fallbacks) > 0:
                 return self.font_mono.measure_shaped(text, size_px)
             return self.font_mono.measure(text, size_px)
+        # Read-only path (no text-cache update): same deterministic width `_measure_text` caches.
         if self.font.valid:
-            if self.font.has_source or len(self.font.fallbacks) > 0:
+            if text.byte_length() == 0:
+                return 0.0
+            if self._uses_shaping():
+                return self.font.measure_shaped(text, size_px)
+            return self.font.measure(text, size_px)
+        return Float32(len(decode_utf8(text))) * size_px * Float32(0.56)
+
+    # ---- Text measure/shape cache ----
+    #
+    # Widgets measure a string and then draw it, many times per frame, and mostly the same
+    # strings every frame. Each `(text, px)` is shaped once and kept while it keeps being used
+    # (entries idle for two frames are swept); a change of font clears the cache. Shaping is
+    # deterministic in `(font, text, px)`, so cached results equal fresh ones.
+
+    @always_inline
+    def _uses_shaping(self) -> Bool:
+        return self.font.valid and (self.font.has_source or len(self.font.fallbacks) > 0)
+
+    def _text_font_key(self) -> UInt64:
+        var h = self.font._shaper_fingerprint()
+        h = (h ^ UInt64(self.font.atlas_width)) * UInt64(0x100000001B3)
+        h = (h ^ UInt64(len(self.font.glyphs) if self.font.baked_count == 0 else self.font.baked_count)) * UInt64(0x100000001B3)
+        if isfinite(self.font.line_height):
+            h = (h ^ UInt64(Int(self.font.line_height * Float32(64.0)))) * UInt64(0x100000001B3)
+        if isfinite(self.font.ascent):
+            h = (h ^ UInt64(Int(self.font.ascent * Float32(64.0)))) * UInt64(0x100000001B3)
+        return h
+
+    def _sync_text_cache(mut self):
+        self.font.sync_shaper()
+        var fk = self._text_font_key()
+        if fk != self._tc_font_key:
+            self._tc_index.clear()
+            self._tc_entries.clear()
+            self._tc_font_key = fk
+
+    def _sweep_text_cache(mut self):
+        """Drops entries unused for two frames (compacting at most every 30 frames)."""
+        if len(self._tc_entries) == 0:
+            return
+        if len(self._tc_entries) < 4096 and (self.frame_epoch % 30) != 0:
+            return
+        var cutoff = self.frame_epoch - min(self.frame_epoch, UInt64(2))
+        var kept = List[_TextCacheEntry](capacity=len(self._tc_entries))
+        var index = Dict[UInt64, Int]()
+        for i in range(len(self._tc_entries)):
+            if self._tc_entries[i].epoch >= cutoff:
+                index[Self._text_key(self._tc_entries[i].text, self._tc_entries[i].px)] = len(kept)
+                kept.append(self._tc_entries[i].copy())
+        self._tc_entries = kept^
+        self._tc_index = index^
+
+    @staticmethod
+    @always_inline
+    def _text_key(text: String, px: Float32) -> UInt64:
+        var pk = UInt64(Int(px * Float32(4096.0))) if isfinite(px) else UInt64(0x7FF)
+        return hash_ui_id(pk * UInt64(0x9E3779B97F4A7C15) + UInt64(0x51ED), text)
+
+    def _text_entry(mut self, text: String, size_px: Float32) -> Int:
+        """Index of the cache entry for `(text, size_px)` with its width (and, for a shaping font,
+        its shaped glyphs) filled in, or -1 on a hash collision (the caller then computes directly)."""
+        self._sync_text_cache()
+        var key = Self._text_key(text, size_px)
+        var idx: Int
+        var found = self._tc_index.get(key)
+        if found:
+            idx = found.value()
+            if idx < 0 or idx >= len(self._tc_entries) or self._tc_entries[idx].px != size_px or self._tc_entries[idx].text != text:
+                return -1
+            self.text_cache_hits += 1
+        else:
+            idx = len(self._tc_entries)
+            self._tc_entries.append(_TextCacheEntry(text, size_px, self.frame_epoch))
+            self._tc_index[key] = idx
+            self.text_cache_misses += 1
+        self._tc_entries[idx].epoch = self.frame_epoch
+        if self._uses_shaping():
+            if not self._tc_entries[idx].has_glyphs:
+                var shaped = self.font.shape_text(text, size_px, BIDI_AUTO)
+                var total: Float32 = 0.0
+                for sg in shaped:
+                    total += sg.x_advance
+                self._tc_entries[idx].glyphs = shaped^
+                self._tc_entries[idx].has_glyphs = True
+                self._tc_entries[idx].width = total
+                self._tc_entries[idx].has_width = True
+        elif not self._tc_entries[idx].has_width:
+            self._tc_entries[idx].width = self.font.measure(text, size_px)
+            self._tc_entries[idx].has_width = True
+        return idx
+
+    def _measure_text(mut self, text: String, size_px: Float32) -> Float32:
+        if self.font.valid:
+            if text.byte_length() == 0:
+                return 0.0
+            var idx = self._text_entry(text, size_px)
+            if idx >= 0:
+                return self._tc_entries[idx].width
+            if self._uses_shaping():
                 return self.font.measure_shaped(text, size_px)
             return self.font.measure(text, size_px)
         return Float32(len(decode_utf8(text))) * size_px * Float32(0.56)
@@ -1293,8 +1786,14 @@ struct UiContext(Movable):
             return
         if self.font.valid:
             if self.font.has_source or len(self.font.fallbacks) > 0:
-                var shaped = self.font.shape_text(text, size_px, BIDI_AUTO)
-                Self._emit_shaped_glyphs(self.draw_list, self.font_slot, self.font, shaped, x, baseline, size_px, color)
+                if text.byte_length() == 0:
+                    return
+                var idx = self._text_entry(text, size_px)
+                if idx >= 0:
+                    Self._emit_shaped_glyphs(self.draw_list, self.font_slot, self.font, self._tc_entries[idx].glyphs, x, baseline, size_px, color)
+                else:
+                    var shaped = self.font.shape_text(text, size_px, BIDI_AUTO)
+                    Self._emit_shaped_glyphs(self.draw_list, self.font_slot, self.font, shaped, x, baseline, size_px, color)
             else:
                 self.draw_list.add_text_mut(self.font_slot, self.font, text, x, baseline, size_px, color)
         else:
@@ -1428,22 +1927,60 @@ struct UiContext(Movable):
         st.grow = safe_grow
         var f_idx = self.flex.add_node(parent_flex, st, safe_pw, safe_ph)
         var in_scroll = len(self.scroll_stack) > 0
-        if wid != 0 and not in_scroll:
+        var scroll_flex = in_scroll and self.scroll_stack[len(self.scroll_stack) - 1].flex_idx >= 0
+        var active_scroll_id = self.scroll_stack[len(self.scroll_stack) - 1].id_hash if scroll_flex else UInt64(0)
+        if wid != 0 and (not in_scroll or scroll_flex):
             self.next_frame_ids.append(wid)
             self.next_frame_flex_idxs.append(f_idx)
+            self.next_frame_scroll_ids.append(active_scroll_id)
 
         var scope = self.box_stack[top_i]
-        var r: RectF
-        var cached = self.cached_rects.get(wid)
-        if wid != 0 and cached and not in_scroll:
-            var cr = cached.value()
-            r = RectF(
-                cr.x if isfinite(cr.x) else Float32(0.0),
-                cr.y if isfinite(cr.y) else Float32(0.0),
-                max(Float32(0.0), cr.w) if isfinite(cr.w) else Float32(0.0),
-                max(Float32(0.0), cr.h) if isfinite(cr.h) else Float32(0.0),
-            )
-        else:
+        var r = RectF()
+        var used_flex = False
+        if wid != 0 and scroll_flex:
+            var sc = self.scroll_stack[len(self.scroll_stack) - 1]
+            var prev_rw = self.cached_scroll_root_w.get(active_scroll_id)
+            var width_ok = Bool(prev_rw) and abs(prev_rw.value() - sc.root_w) <= Float32(0.5)
+            var sc_cached = self.cached_scroll_rects.get(wid)
+            if width_ok and sc_cached:
+                var cr = sc_cached.value()
+                var lx = cr.x if isfinite(cr.x) else Float32(0.0)
+                var ly = cr.y if isfinite(cr.y) else Float32(0.0)
+                var lw = max(Float32(0.0), cr.w) if isfinite(cr.w) else Float32(0.0)
+                var lh = max(Float32(0.0), cr.h) if isfinite(cr.h) else Float32(0.0)
+                var rx = sc.view_rect.x + lx
+                var ry = sc.view_rect.y - sc.scroll_y + ly
+                if scope.direction == FLEX_COL:
+                    var indent_x = max(Float32(0.0), scope.cursor_x - (scope.rect.x + scope.pad_r))
+                    if indent_x > Float32(0.5):
+                        rx += indent_x
+                        lw = max(Float32(0.0), lw - indent_x)
+                r = RectF(rx, ry, lw, lh)
+                used_flex = True
+                if scope.direction == FLEX_ROW:
+                    self.box_stack[top_i].cursor_x = max(self.box_stack[top_i].cursor_x, r.right() + scope.gap)
+                else:
+                    self.box_stack[top_i].cursor_y = max(self.box_stack[top_i].cursor_y, r.bottom() + scope.gap)
+        elif wid != 0 and not in_scroll:
+            var cached = self.cached_rects.get(wid)
+            if cached:
+                var cr = cached.value()
+                var cw = max(Float32(0.0), cr.w) if isfinite(cr.w) else Float32(0.0)
+                var ch = max(Float32(0.0), cr.h) if isfinite(cr.h) else Float32(0.0)
+                var cx_c = cr.x if isfinite(cr.x) else Float32(0.0)
+                var cy_c = cr.y if isfinite(cr.y) else Float32(0.0)
+                var size_matches = (
+                    (safe_pw <= Float32(0.0) or abs(cw - safe_pw) <= Float32(0.5))
+                    and (safe_ph <= Float32(0.0) or abs(ch - safe_ph) <= Float32(0.5))
+                )
+                var in_parent = (
+                    scope.rect.w <= Float32(0.0)
+                    or (cx_c >= scope.rect.x - Float32(1.0) and cx_c + cw <= scope.rect.right() + Float32(1.0))
+                )
+                if size_matches and in_parent:
+                    r = RectF(cx_c, cy_c, cw, ch)
+                    used_flex = True
+        if not used_flex:
             var cx = scope.cursor_x if isfinite(scope.cursor_x) else Float32(0.0)
             var cy = scope.cursor_y if isfinite(scope.cursor_y) else Float32(0.0)
             if scope.direction == FLEX_ROW:
@@ -1461,7 +1998,7 @@ struct UiContext(Movable):
                     w = Float32(0.0)
                 r = RectF(cx, cy, w, safe_ph)
                 self.box_stack[top_i].cursor_y = cy + safe_ph + scope.gap
-        if wid != 0 and in_scroll:
+        if wid != 0 and in_scroll and not scroll_flex:
             self.cached_rects[wid] = r
             self.cached_rect_epochs[wid] = self.frame_epoch
         self.last_item_id = wid
@@ -1497,28 +2034,56 @@ struct UiContext(Movable):
         var pref_h = safe_st.fixed_h if safe_st.fixed_h > Float32(0.0) else Float32(0.0)
         var f_idx = self.flex.add_node(parent_flex, safe_st, pref_w, pref_h)
         var in_scroll = len(self.scroll_stack) > 0
-        if not in_scroll:
+        var scroll_flex = in_scroll and self.scroll_stack[len(self.scroll_stack) - 1].flex_idx >= 0
+        var active_scroll_id = self.scroll_stack[len(self.scroll_stack) - 1].id_hash if scroll_flex else UInt64(0)
+        if not in_scroll or scroll_flex:
             self.next_frame_ids.append(wid)
             self.next_frame_flex_idxs.append(f_idx)
+            self.next_frame_scroll_ids.append(active_scroll_id)
 
         var parent_scope = self.box_stack[top_i]
-        var box_rect: RectF
-        var cached = self.cached_rects.get(wid)
-        if cached and not in_scroll:
-            var cr = cached.value()
-            box_rect = RectF(
-                cr.x if isfinite(cr.x) else Float32(0.0),
-                cr.y if isfinite(cr.y) else Float32(0.0),
-                max(Float32(0.0), cr.w) if isfinite(cr.w) else Float32(0.0),
-                max(Float32(0.0), cr.h) if isfinite(cr.h) else Float32(0.0),
-            )
-        else:
+        var box_rect = RectF()
+        var used_flex = False
+        if scroll_flex:
+            var sc = self.scroll_stack[len(self.scroll_stack) - 1]
+            var prev_rw = self.cached_scroll_root_w.get(active_scroll_id)
+            var width_ok = Bool(prev_rw) and abs(prev_rw.value() - sc.root_w) <= Float32(0.5)
+            var sc_cached = self.cached_scroll_rects.get(wid)
+            if width_ok and sc_cached:
+                var cr = sc_cached.value()
+                var lx = cr.x if isfinite(cr.x) else Float32(0.0)
+                var ly = cr.y if isfinite(cr.y) else Float32(0.0)
+                var lw = max(Float32(0.0), cr.w) if isfinite(cr.w) else Float32(0.0)
+                var lh = max(Float32(0.0), cr.h) if isfinite(cr.h) else Float32(0.0)
+                box_rect = RectF(sc.view_rect.x + lx, sc.view_rect.y - sc.scroll_y + ly, lw, lh)
+                used_flex = True
+        elif not in_scroll:
+            var cached = self.cached_rects.get(wid)
+            if cached:
+                var cr = cached.value()
+                var cw = max(Float32(0.0), cr.w) if isfinite(cr.w) else Float32(0.0)
+                var ch = max(Float32(0.0), cr.h) if isfinite(cr.h) else Float32(0.0)
+                var cx_c = cr.x if isfinite(cr.x) else Float32(0.0)
+                var cy_c = cr.y if isfinite(cr.y) else Float32(0.0)
+                var size_matches = (
+                    (safe_st.fixed_w <= Float32(0.0) or abs(cw - safe_st.fixed_w) <= Float32(0.5))
+                    and (safe_st.fixed_h <= Float32(0.0) or abs(ch - safe_st.fixed_h) <= Float32(0.5))
+                )
+                var in_parent = (
+                    parent_scope.rect.w <= Float32(0.0)
+                    or (cx_c >= parent_scope.rect.x - Float32(1.0) and cx_c + cw <= parent_scope.rect.right() + Float32(1.0))
+                )
+                if size_matches and in_parent:
+                    box_rect = RectF(cx_c, cy_c, cw, ch)
+                    used_flex = True
+        if not used_flex:
             var cx = parent_scope.cursor_x if isfinite(parent_scope.cursor_x) else Float32(0.0)
             var cy = parent_scope.cursor_y if isfinite(parent_scope.cursor_y) else Float32(0.0)
             var w = safe_st.fixed_w if safe_st.fixed_w > Float32(0.0) else max(Float32(0.0), parent_scope.rect.right() - parent_scope.pad_r - cx)
             var h: Float32
             if in_scroll:
-                if cached:
+                var cached = self.cached_rects.get(wid)
+                if cached and not scroll_flex:
                     var cr = cached.value()
                     if safe_st.fixed_w <= Float32(0.0) and isfinite(cr.w) and cr.w > Float32(0.0):
                         w = cr.w
@@ -1528,9 +2093,24 @@ struct UiContext(Movable):
             else:
                 h = safe_st.fixed_h if safe_st.fixed_h > Float32(0.0) else max(Float32(0.0), parent_scope.rect.bottom() - parent_scope.pad_b - cy)
             box_rect = RectF(cx, cy, w if isfinite(w) else Float32(0.0), h if isfinite(h) else Float32(0.0))
-        if in_scroll:
+        if in_scroll and not scroll_flex:
             self.cached_rects[wid] = box_rect
             self.cached_rect_epochs[wid] = self.frame_epoch
+
+        if safe_st.glass_lens and box_rect.w > Float32(0.0) and box_rect.h > Float32(0.0):
+            self.draw_list.add_glass_lens(
+                box_rect.x,
+                box_rect.y,
+                box_rect.w,
+                box_rect.h,
+                safe_st.glass_tint_rgba,
+                UInt32(0x99EBF6FF),
+                safe_st.glass_radius_px,
+                safe_st.glass_ior,
+                safe_st.glass_dispersion,
+                safe_st.glass_blur_px,
+                safe_st.glass_smin_k,
+            )
 
         self.box_stack.append(
             _BoxScope(
@@ -1555,13 +2135,15 @@ struct UiContext(Movable):
         var finished = self.box_stack.pop()
         _ = self.id_stack.pop()
         var top_i = len(self.box_stack) - 1
+        var in_scroll = len(self.scroll_stack) > 0
+        var scroll_flex = in_scroll and self.scroll_stack[len(self.scroll_stack) - 1].flex_idx >= 0
         var fin_right = finished.rect.right()
         var fin_bottom = finished.rect.bottom()
-        if len(self.scroll_stack) > 0 or finished.rect.w <= Float32(0.0):
+        if in_scroll or finished.rect.w <= Float32(0.0):
             fin_right = max(fin_right, finished.max_x + finished.pad_r)
-        if len(self.scroll_stack) > 0 or finished.rect.h <= Float32(0.0):
+        if in_scroll or finished.rect.h <= Float32(0.0):
             fin_bottom = max(fin_bottom, finished.max_y + finished.pad_b)
-        if len(self.scroll_stack) > 0 and finished.id_hash != 0:
+        if in_scroll and not scroll_flex and finished.id_hash != 0:
             self.cached_rects[finished.id_hash] = RectF(
                 finished.rect.x,
                 finished.rect.y,
@@ -1634,10 +2216,10 @@ struct UiContext(Movable):
             var hot = dock.dragging_node == i or dock.hovered_splitter_node == i
             var col = self.theme.accent if hot else self.theme.border
             if k == DOCK_SPLIT_H:
-                var sx = r.x + r.w * dock.nodes[i].ratio
+                var sx = dock.split_seam(i)
                 self.draw_list.add_line(sx, r.y, sx, r.bottom(), Float32(2.0) if hot else Float32(1.0), col)
             elif k == DOCK_SPLIT_V:
-                var sy = r.y + r.h * dock.nodes[i].ratio
+                var sy = dock.split_seam(i)
                 self.draw_list.add_line(r.x, sy, r.right(), sy, Float32(2.0) if hot else Float32(1.0), col)
 
     def _draw_dock_space_v2(mut self, mut dock: DockSpace, dock_ptr_blocked: Bool):
@@ -1697,8 +2279,8 @@ struct UiContext(Movable):
                 var act_x = tx
                 var act_w = Float32(0.0)
                 var tab_font_sz = self.studio_theme.font_section
-                var n_tabs = len(dock.nodes[i].tabs)
-                self.draw_list.push_clip(Int(r.x), Int(r.y), Int(max_tx), Int(r.y + hh + Float32(1.0)))
+                var n_tabs = len(dock.nodes[i].tabs) if max_tx > tx + Float32(24.0) else 0  # a collapsed side strip shows only its chevron
+                self.draw_list.push_clip_f(r.x, r.y, max_tx, r.y + hh + Float32(1.0))
                 for t in range(n_tabs):
                     var rem_w = max_tx - tx
                     if rem_w < Float32(16.0):
@@ -1787,7 +2369,7 @@ struct UiContext(Movable):
             var t_hot = max(sa[0], sa[1])
             var col = lerp_rgba8(self.studio_theme.border_subtle, self.studio_theme.accent_primary, t_hot)
             if k == DOCK_SPLIT_H:
-                var sx = dock.split_seam_pos(i)
+                var sx = dock.split_seam(i)
                 self.draw_list.add_rect(sx - Float32(1.0), r.y, Float32(2.0), r.h, self.studio_theme.l0_canvas)
                 self.draw_list.add_line(sx, r.y, sx, r.bottom(), Float32(1.0) + Float32(1.0) * t_hot, col)
                 if not seam_collapsed:
@@ -1806,7 +2388,7 @@ struct UiContext(Movable):
                     elif r.h >= Float32(60.0):
                         self.draw_list.add_rect(sx - Float32(1.0), r.center_y() - Float32(12.0), Float32(2.0), Float32(24.0), self.studio_theme.border_control, Float32(1.0))
             else:
-                var sy = dock.split_seam_pos(i)
+                var sy = dock.split_seam(i)
                 self.draw_list.add_rect(r.x, sy - Float32(1.0), r.w, Float32(2.0), self.studio_theme.l0_canvas)
                 self.draw_list.add_line(r.x, sy, r.right(), sy, Float32(1.0) + Float32(1.0) * t_hot, col)
                 if not seam_collapsed:
@@ -1859,11 +2441,7 @@ struct UiContext(Movable):
             )
         )
         self.id_stack.append(wid)
-        var cx0 = Int(max(Float32(-1000000.0), min(Float32(1000000.0), content.x)))
-        var cy0 = Int(max(Float32(-1000000.0), min(Float32(1000000.0), content.y)))
-        var cx1 = Int(max(Float32(-1000000.0), min(Float32(1000000.0), content.right())))
-        var cy1 = Int(max(Float32(-1000000.0), min(Float32(1000000.0), content.bottom())))
-        self.draw_list.push_clip(cx0, cy0, cx1, cy1)
+        self.draw_list.push_clip_f(content.x, content.y, content.right(), content.bottom())
         return True
 
     def end_dock_panel(mut self):
@@ -1897,32 +2475,52 @@ struct UiContext(Movable):
             if self.hovered_id == 0:
                 self.hovered_id = wid
                 self.hovered_rect = self._clip_hovered_rect(rect)
-            if self.mouse_wheel != Float32(0.0):
-                var mw = self.mouse_wheel if isfinite(self.mouse_wheel) else Float32(0.0)
-                st.scroll_y = max(Float32(0.0), min(st.scroll_max_y, st.scroll_y - mw * Float32(36.0)))
-                self.state_map[wid] = st
+            # The wheel goes to the innermost hovered scroll view, applied here (before layout) so
+            # this frame's rects already reflect it. A nested view begins after its parent, so the
+            # last hovered view begun is the innermost: last frame's pick (`_wheel_target`) takes
+            # the wheel outright while it is still under the pointer; otherwise each hovered view
+            # takes it tentatively and hands it on (restoring its offset) to a deeper one.
+            self._wheel_target_next = wid
+            if self.mouse_wheel != Float32(0.0) and isfinite(self.mouse_wheel) and not self._wheel_consumed:
+                var definitive = wid == self._wheel_target
+                var wait_for_target = False
+                if not definitive and self._wheel_target != 0:
+                    var tr = self.cached_rects.get(self._wheel_target)
+                    wait_for_target = Bool(tr) and tr.value().contains(self.mouse_x, self.mouse_y)
+                if definitive or not wait_for_target:
+                    if self._wheel_tentative != 0 and self._wheel_tentative != wid:
+                        var prev = self.state_map.get(self._wheel_tentative)
+                        if prev:
+                            var pst = prev.value().copy()
+                            pst.scroll_y = self._wheel_tentative_sy
+                            self.state_map[self._wheel_tentative] = pst^
+                    var sy0 = st.scroll_y if isfinite(st.scroll_y) else Float32(0.0)
+                    st.scroll_y = max(Float32(0.0), min(st.scroll_max_y, sy0 - self.mouse_wheel * Float32(36.0)))
+                    self.state_map[wid] = st.copy()
+                    if definitive:
+                        self._wheel_consumed = True
+                        self._wheel_tentative = 0
+                    else:
+                        self._wheel_tentative = wid
+                        self._wheel_tentative_sy = sy0
 
         if not frameless:
             self.draw_list.add_rect(rect.x, rect.y, rect.w, rect.h, self.theme.bg_window, self.theme.corner_radius, 1.0, self.theme.border)
-        var cx0 = Int(max(Float32(-1000000.0), min(Float32(1000000.0), rect.x)))
-        var cy0 = Int(max(Float32(-1000000.0), min(Float32(1000000.0), rect.y)))
-        var cx1 = Int(max(Float32(-1000000.0), min(Float32(1000000.0), rect.right())))
-        var cy1 = Int(max(Float32(-1000000.0), min(Float32(1000000.0), rect.bottom())))
-        self.draw_list.push_clip(cx0, cy0, cx1, cy1)
+        self.draw_list.push_clip_f(rect.x, rect.y, rect.right(), rect.bottom())
 
         var sb_reserve = (self.studio_theme.scrollbar_width + Float32(4.0)) if self.dock_style_v2 else self.theme.scrollbar_width
         var inner_pad = Float32(2.0) if frameless else Float32(4.0)
-        var inner_w = max(Float32(0.0), rect.w - sb_reserve - inner_pad * Float32(2.0))
+        var root_w = max(Float32(0.0), rect.w - sb_reserve)
         var box_st = FlexStyle.col(gap=2.0, pad=inner_pad)
-        box_st.fixed_w = inner_w + inner_pad * Float32(2.0)
-        var f_idx = self.flex.add_node(-1, box_st, inner_w + inner_pad * Float32(2.0), rect.h)
+        box_st.fixed_w = root_w
+        var f_idx = self.flex.add_node(-1, box_st, root_w, Float32(0.0))
 
         var start_y = rect.y + inner_pad - st.scroll_y
         self.box_stack.append(
             _BoxScope(
                 wid,
                 f_idx,
-                RectF(rect.x + inner_pad, rect.y + inner_pad, inner_w, max(Float32(0.0), rect.h - inner_pad * Float32(2.0))),
+                RectF(rect.x, rect.y, root_w, rect.h),
                 rect.x + inner_pad,
                 start_y,
                 FLEX_COL,
@@ -1934,7 +2532,7 @@ struct UiContext(Movable):
             )
         )
         self.id_stack.append(wid)
-        self.scroll_stack.append(_ScrollScope(wid, f_idx, rect, start_y, st.scroll_y, safe_content_h))
+        self.scroll_stack.append(_ScrollScope(wid, f_idx, rect, start_y, st.scroll_y, safe_content_h, inner_pad, root_w))
 
     def end_scroll_view(mut self):
         if len(self.scroll_stack) == 0 or len(self.box_stack) <= 1:
@@ -1946,24 +2544,50 @@ struct UiContext(Movable):
         var span_y = inner_scope.cursor_y - sc.start_cursor_y
         var auto_h = max(Float32(0.0), span_y) if isfinite(span_y) else Float32(0.0)
         var sb_reserve = (self.studio_theme.scrollbar_width + Float32(4.0)) if self.dock_style_v2 else self.theme.scrollbar_width
-        if sc.flex_idx >= 0:
-            var root_w = max(Float32(8.0), sc.view_rect.w - sb_reserve)
-            var root_h = max(sc.view_rect.h, auto_h + Float32(8.0))
-            self.dock_flex_root_idxs.append(sc.flex_idx)
-            self.dock_flex_root_rects.append(RectF(sc.view_rect.x, sc.start_cursor_y - Float32(4.0), root_w, root_h))
+        var flex_content_h = Float32(0.0)
+        if sc.flex_idx >= 0 and sc.flex_idx < len(self.flex.nodes):
+            var root_w = sc.root_w if sc.root_w > Float32(0.0) else max(Float32(8.0), sc.view_rect.w - sb_reserve)
+            # Pass 1: measure against scroll viewport width + unbounded height (no vertical squashing)
+            self.flex.solve(RectF(Float32(0.0), Float32(0.0), root_w, Float32(1.0e6)), sc.flex_idx)
+            var intrinsic_h = self.flex.nodes[sc.flex_idx].measured_h
+            if not isfinite(intrinsic_h) or intrinsic_h < Float32(0.0):
+                intrinsic_h = Float32(0.0)
+            flex_content_h = max(Float32(0.0), intrinsic_h - sc.inner_pad * Float32(2.0))
+            var solve_h = max(sc.view_rect.h, intrinsic_h)
+            # Pass 2: final content-local Flexbox solve so children get exact rects at (0, 0)
+            self.flex.solve(RectF(Float32(0.0), Float32(0.0), root_w, solve_h), sc.flex_idx)
+            self.cached_scroll_root_w[sc.id_hash] = root_w
+            self.scroll_flex_root_ids.append(sc.id_hash)
+            self.scroll_flex_root_origins.append(
+                RectF(sc.view_rect.x, sc.view_rect.y - sc.scroll_y, root_w, solve_h)
+            )
+        auto_h = max(auto_h, flex_content_h)
+        # An explicit height is a hint, never a cap: rows laid out past it (gaps, wrapped
+        # lines) must stay reachable, so the larger of the two wins.
         var measured_h = (
-            sc.explicit_content_h
+            max(sc.explicit_content_h, auto_h)
             if (isfinite(sc.explicit_content_h) and sc.explicit_content_h >= Float32(0.0))
             else auto_h
         )
         var view_h = sc.view_rect.h if isfinite(sc.view_rect.h) else Float32(0.0)
-        var inner_view_h = max(Float32(0.0), view_h - Float32(8.0))
+        var inner_view_h = max(Float32(0.0), view_h - sc.inner_pad * Float32(2.0))
         var max_scroll = max(Float32(0.0), measured_h - inner_view_h)
         if measured_h <= Float32(0.0) or view_h <= Float32(8.0) or not isfinite(max_scroll):
             max_scroll = Float32(0.0)
         var st = self._get_state(sc.id_hash)
         st.scroll_max_y = max_scroll
         var cur_sy = st.scroll_y if isfinite(st.scroll_y) else Float32(0.0)
+        if (
+            not self._wheel_consumed
+            and self._wheel_tentative == 0
+            and self.mouse_wheel != Float32(0.0)
+            and isfinite(self.mouse_wheel)
+            and not self._blocked_by_modal()
+            and not self._is_pointer_blocked_by_popup(sc.id_hash)
+            and sc.view_rect.contains(self.mouse_x, self.mouse_y)
+        ):
+            self._wheel_consumed = True
+            cur_sy = cur_sy - self.mouse_wheel * Float32(36.0)
         st.scroll_y = max(Float32(0.0), min(max_scroll, cur_sy))
 
         # Scrollbar track & draggable thumb (sleek 4px -> 6px hover thumb with 10px hit zone in v2)
@@ -2060,8 +2684,29 @@ struct UiContext(Movable):
         var r = self._alloc_item_rect(0, w, h)
         self._draw_text(text, r.x + Float32(2.0), r.y + Float32(3.0), self.theme.font_size, col)
 
-    def _draw_prompt(mut self, action: Int, label: String, x: Float32, y: Float32, width: Float32, px: Float32):
-        if label.byte_length():
+    def _draw_prompt(
+        mut self,
+        action: Int,
+        label: String,
+        x: Float32,
+        y: Float32,
+        width: Float32,
+        px: Float32,
+        button_shape: Int = -1,
+        button_id: Int = -1,
+        button_color: UInt32 = UInt32(0),
+    ):
+        var eff_layout = self.pad_layout if self.pad_layout >= 0 else (PAD_LAYOUT_SONY if self.pad_sony else PAD_LAYOUT_XBOX)
+        # Render true controller symbol whenever a typed gamepad shape was preserved
+        if button_shape >= 0 and button_shape != SHAPE_KEYCAP:
+            var btn = button_id if button_id >= 0 else pad_button(action)
+            var rgb = button_color if button_color != UInt32(0) else face_color_for_layout(btn, eff_layout)
+            self.draw_list.add_controller_symbol(btn, x, y, width, px * 1.1, UInt32(0xFF000000) | rgb)
+            return
+        var effective_label = label
+        if effective_label.byte_length() == 0 and not self.from_pad:
+            effective_label = key_label(action)
+        if effective_label.byte_length() and button_shape <= SHAPE_KEYCAP:
             var kh = px * Float32(1.1)
             var rad = min(RADIUS_XS, px * Float32(0.22))
             self.draw_list.add_rect(x, y + Float32(1.0), width, kh, pack_rgba8(0, 0, 0, 120), rad)
@@ -2073,17 +2718,22 @@ struct UiContext(Movable):
             )
             var label_px = px * Float32(0.74)
             var r = RectF(x, y, width, kh)
-            self.draw_text_in_rect(r, label, label_px, self.theme.text_primary, UI_ALIGN_CENTER, UI_FONT_MONO)
+            self.draw_text_in_rect(r, effective_label, label_px, self.theme.text_primary, UI_ALIGN_CENTER, UI_FONT_MONO)
         else:
-            var btn = pad_button(action)
-            self.draw_list.add_controller_symbol(btn, x, y, width, px * 1.1, UInt32(0xFF000000) | face_color(btn, self.pad_sony))
+            var btn = button_id if button_id >= 0 else pad_button(action)
+            self.draw_list.add_controller_symbol(btn, x, y, width, px * 1.1, UInt32(0xFF000000) | face_color_for_layout(btn, eff_layout))
 
     def rich_label(mut self, markup: String, max_width: Float32 = 0.0):
         var safe_max_w = max_width if (isfinite(max_width) and max_width > Float32(0.0)) else Float32(0.0)
-        var spans = parse_rich(markup, self.action_prompts)
-        var df = self.display_font.copy() if self.display_font.valid else self.font.copy()
+        var eff_layout = self.pad_layout if self.pad_layout >= 0 else (PAD_LAYOUT_SONY if self.pad_sony else PAD_LAYOUT_XBOX)
+        var spans = parse_rich(markup, self.action_prompts, self.action_glyphs)
+        # Borrow the fonts (the display face falls back to the UI face) instead of copying an SdfFont.
+        var has_display = self.display_font.valid
         if self.font.valid and (self.font.has_source or len(self.font.fallbacks) > 0):
-            var rls = layout_rich_shaped(spans, self.font, df, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony)
+            self.font.sync_shaper()
+            if has_display:
+                self.display_font.sync_shaper()
+            var rls = layout_rich_shaped(spans, self.font, self.display_font, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony, pad_layout=eff_layout) if has_display else layout_rich_shaped(spans, self.font, self.font, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony, pad_layout=eff_layout)
             var h = max(self.theme.row_height, rls.height + Float32(4.0))
             var w = max(Float32(40.0), rls.width if safe_max_w <= Float32(0.0) else safe_max_w)
             var r = self._alloc_item_rect(0, w, h)
@@ -2092,7 +2742,7 @@ struct UiContext(Movable):
                 var rx = r.x + run.x
                 var ry = r.y + run.baseline - run.px * Float32(0.82)
                 if run.kind == SPAN_BUTTON:
-                    self._draw_prompt(run.action, run.button_label, rx, ry, run.width, run.px)
+                    self._draw_prompt(run.action, run.button_label, rx, ry, run.width, run.px, run.button_shape, run.button_id, run.button_color)
                 else:
                     var col = self.theme.text_primary
                     if run.color >= 0:
@@ -2105,7 +2755,7 @@ struct UiContext(Movable):
                     else:
                         Self._emit_shaped_glyphs(self.draw_list, self.font_slot, self.font, run.glyphs, rx, r.y + run.baseline, run.px, col)
             return
-        var rl = layout_rich(spans, self.font, df, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony)
+        var rl = layout_rich(spans, self.font, self.display_font, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony, pad_layout=eff_layout) if has_display else layout_rich(spans, self.font, self.font, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony, pad_layout=eff_layout)
         var h = max(self.theme.row_height, rl.height + Float32(4.0))
         var w = max(Float32(40.0), rl.width if safe_max_w <= Float32(0.0) else safe_max_w)
         var r = self._alloc_item_rect(0, w, h)
@@ -2114,7 +2764,7 @@ struct UiContext(Movable):
             var rx = r.x + run.x
             var ry = r.y + run.baseline - run.px * Float32(0.82)
             if run.kind == SPAN_BUTTON:
-                self._draw_prompt(run.action, run.button_label, rx, ry, run.width, run.px)
+                self._draw_prompt(run.action, run.button_label, rx, ry, run.width, run.px, run.button_shape, run.button_id, run.button_color)
             else:
                 var col = self.theme.text_primary
                 if run.color >= 0:
@@ -2349,6 +2999,7 @@ struct UiContext(Movable):
 
         for c in range(3):
             var cid = self.widget_id(id + "#" + String(c))
+            self._register_focusable(cid, allow_auto_focus=False)
             var cr = RectF(r.x + Float32(c) * (comp_w + Float32(4.0)), r.y + Float32(2.0), comp_w, r.h - Float32(4.0))
             if not ptr_blocked and cr.contains(self.mouse_x, self.mouse_y):
                 self.hovered_id = cid
@@ -2361,7 +3012,14 @@ struct UiContext(Movable):
                 if isfinite(nv):
                     vals[c] = nv
                     changed = True
-            self.draw_list.add_rect(cr.x, cr.y, cr.w, cr.h, self.theme.bg_widget, 3.0, 1.0, self.theme.border)
+            elif not blocked and self.focused_id == cid and (self.key_left_pressed or self.key_right_pressed):
+                var step64 = sp64 if self.key_right_pressed else -sp64
+                var nv = Float32(max(lo64, min(hi64, Float64(vals[c]) + step64)))
+                if isfinite(nv) and nv != vals[c]:
+                    vals[c] = nv
+                    changed = True
+            var comp_focus = self.show_focus_ring(cid)
+            self.draw_list.add_rect(cr.x, cr.y, cr.w, cr.h, self.theme.bg_widget, 3.0, Float32(2.0) if comp_focus else Float32(1.0), self.theme.focus_ring if comp_focus else self.theme.border)
             self.draw_list.add_rect(cr.x, cr.y, 3.0, cr.h, axis_cols[c], 1.5)
             var txt = format_float2(vals[c])
             self._draw_text(txt, cr.x + Float32(6.0), cr.y + Float32(2.0), self.theme.font_size * Float32(0.88), self.theme.text_primary)
@@ -2589,7 +3247,17 @@ struct UiContext(Movable):
             if self._open_popup_id == wid:
                 self._popup_kind = 1
                 self._popup_rect = drop_r
-                self._popup_combo_items = items.copy()
+                self._popup_owner_rect = box_r
+                # Copy the item list only when it changed, not every frame the popup is open.
+                var same_items = self._popup_combo_owner == wid and len(self._popup_combo_items) == len(items)
+                if same_items:
+                    for ii in range(len(items)):
+                        if self._popup_combo_items[ii] != items[ii]:
+                            same_items = False
+                            break
+                if not same_items:
+                    self._popup_combo_items = items.copy()
+                    self._popup_combo_owner = wid
                 self._popup_combo_sel = selected_idx
                 self._popup_combo_hover = hover_row
 
@@ -2721,6 +3389,8 @@ struct UiContext(Movable):
         var changed = False
         for c in range(3):
             var cid = self.widget_id(id + "#c" + String(c))
+            if not dis:
+                self._register_focusable(cid, allow_auto_focus=False)
             var cr = RectF(field_start + Float32(c % cols) * (comp_w + 4), channel_y + Float32(c // cols) * row_h + 2, comp_w, row_h - 4)
             var c_hov = (not ptr_blocked) and cr.contains(self.mouse_x, self.mouse_y)
             if c_hov:
@@ -2736,9 +3406,16 @@ struct UiContext(Movable):
                 if isfinite(nv) and abs(Float64(nv) - Float64(vals[c])) > 1.0e-7:
                     vals[c] = nv
                     changed = True
+            elif not blocked and self.focused_id == cid and (self.key_left_pressed or self.key_right_pressed):
+                var step64 = span64 * 0.01 if self.key_right_pressed else -span64 * 0.01
+                var nv = Float32(max(lo64, min(hi64, Float64(vals[c]) + step64)))
+                if isfinite(nv) and nv != vals[c]:
+                    vals[c] = nv
+                    changed = True
+            var comp_focus = self.show_focus_ring(cid)
             if self.dock_style_v2:
-                var brd = axis_cols[c] if c_drag else (self.studio_theme.border_strong if c_hov else self.studio_theme.border_control)
-                self.draw_list.add_recessed_well(cr.x, cr.y, cr.w, cr.h, self.studio_theme.l0_canvas, brd, RADIUS_XS, Float32(1.0), c_drag, axis_cols[c])
+                var brd = axis_cols[c] if c_drag else (self.studio_theme.focus_ring if comp_focus else (self.studio_theme.border_strong if c_hov else self.studio_theme.border_control))
+                self.draw_list.add_recessed_well(cr.x, cr.y, cr.w, cr.h, self.studio_theme.l0_canvas, brd, RADIUS_XS, Float32(1.0), c_drag or comp_focus, axis_cols[c] if c_drag else self.studio_theme.focus_ring)
                 self.draw_list.add_rounded_rect_ex(
                     cr.x + Float32(1.0), cr.y + Float32(1.0), Float32(2.5), max(Float32(2.0), cr.h - Float32(2.0)),
                     axis_cols[c], RADIUS_XS - Float32(1.0), Float32(0.0), Float32(0.0), RADIUS_XS - Float32(1.0),
@@ -2746,7 +3423,7 @@ struct UiContext(Movable):
                 var vr = RectF(cr.x + Float32(4.0), cr.y, max(Float32(8.0), cr.w - Float32(8.0)), cr.h)
                 self.draw_text_in_rect(vr, format_float2(vals[c]), numeric_font, self.studio_theme.text_primary, UI_ALIGN_RIGHT, UI_FONT_MONO, Float32(0.0), True)
             else:
-                self.draw_list.add_rect(cr.x, cr.y, cr.w, cr.h, self.theme.bg_widget, 3.0, 1.0, self.theme.border)
+                self.draw_list.add_rect(cr.x, cr.y, cr.w, cr.h, self.theme.bg_widget, 3.0, Float32(2.0) if comp_focus else Float32(1.0), self.theme.focus_ring if comp_focus else self.theme.border)
                 self.draw_list.add_rect(cr.x, cr.y, 3.0, cr.h, axis_cols[c], 1.5)
                 self.draw_text_in_rect(RectF(cr.x + Float32(6.0), cr.y, max(Float32(8.0), cr.w - Float32(8.0)), cr.h), format_float2(vals[c]), numeric_font, self.theme.text_primary)
 
@@ -2785,6 +3462,7 @@ struct UiContext(Movable):
                             changed = True
                 self._popup_kind = 2
                 self._popup_rect = pop_r
+                self._popup_owner_rect = sw_r
                 self._popup_color = Vec3(
                     Float32((Float64(vals[0]) - lo64) / span64),
                     Float32((Float64(vals[1]) - lo64) / span64),
@@ -2915,24 +3593,328 @@ struct UiContext(Movable):
         var prefix = encode_utf8(codes, 0, cp)
         return prefix.byte_length()
 
-    def _hit_test_codepoint_x(self, codes: List[Int], rel_x: Float32, size_px: Float32) -> Int:
-        if rel_x <= Float32(0.0) or len(codes) == 0:
-            return 0
-        var pen: Float32 = 0.0
-        var scale = size_px / (self.font.bake_px if (self.font.valid and self.font.bake_px > 0.0) else Float32(1.0))
+    @staticmethod
+    def _is_grapheme_extend(cp: Int) -> Bool:
+        """Unicode UAX #29 Extend / SpacingMark / Variation Selector / Emoji Modifier classes."""
+        if (
+            (cp >= 0x0300 and cp <= 0x036F)
+            or (cp >= 0x1AB0 and cp <= 0x1AFF)
+            or (cp >= 0x1DC0 and cp <= 0x1DFF)
+            or (cp >= 0x20D0 and cp <= 0x20FF)
+            or (cp >= 0xFE20 and cp <= 0xFE2F)
+            or (cp >= 0xFE00 and cp <= 0xFE0F)
+            or (cp >= 0xE0100 and cp <= 0xE01EF)
+            or (cp >= 0x1F3FB and cp <= 0x1F3FF)
+            or (cp >= 0xE0020 and cp <= 0xE007F)
+            or cp == 0x200C
+        ):
+            return True
+        if (
+            (cp >= 0x0591 and cp <= 0x05BD)
+            or cp == 0x05BF
+            or cp == 0x05C1
+            or cp == 0x05C2
+            or cp == 0x05C4
+            or cp == 0x05C5
+            or cp == 0x05C7
+            or (cp >= 0x0610 and cp <= 0x061A)
+            or (cp >= 0x064B and cp <= 0x065F)
+            or cp == 0x0670
+            or (cp >= 0x06D6 and cp <= 0x06DC)
+            or (cp >= 0x06DF and cp <= 0x06E4)
+            or cp == 0x06E7
+            or cp == 0x06E8
+            or (cp >= 0x06EA and cp <= 0x06ED)
+            or (cp >= 0x0900 and cp <= 0x0903)
+            or (cp >= 0x093A and cp <= 0x094F)
+            or (cp >= 0x0951 and cp <= 0x0957)
+            or cp == 0x0962
+            or cp == 0x0963
+            or cp == 0x0E31
+            or (cp >= 0x0E34 and cp <= 0x0E3A)
+            or (cp >= 0x0E47 and cp <= 0x0E4E)
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _is_regional_indicator(cp: Int) -> Bool:
+        return cp >= 0x1F1E6 and cp <= 0x1F1FF
+
+    @staticmethod
+    def _grapheme_boundaries(codes: List[Int]) -> List[Int]:
+        """Returns sorted codepoint indices `[0, b1, ..., len(codes)]` at extended grapheme boundaries.
+
+        Never splits combining marks, variation selectors, Fitzpatrick modifiers, paired Regional
+        Indicators, CRLF, or ZWJ (`U+200D`) sequences."""
         var n = len(codes)
-        for i in range(n):
-            var adv: Float32
-            if self.font.valid:
-                adv = self.font.advance_of(codes[i]) * scale
-                if i + 1 < n:
-                    adv += self.font.kern(codes[i], codes[i + 1]) * scale
+        var bounds = List[Int](capacity=n + 1)
+        bounds.append(0)
+        if n == 0:
+            return bounds^
+        var ri_run = 1 if Self._is_regional_indicator(codes[0]) else 0
+        for i in range(1, n):
+            var prev = codes[i - 1]
+            var cur = codes[i]
+            var join = False
+            if prev == 13 and cur == 10:
+                join = True
+            elif cur == 0x200D or prev == 0x200D:
+                join = True
+            elif Self._is_grapheme_extend(cur):
+                join = True
+            elif Self._is_regional_indicator(cur) and (ri_run % 2 == 1):
+                join = True
+            if not join:
+                bounds.append(i)
+            if Self._is_regional_indicator(cur):
+                ri_run += 1
             else:
-                adv = size_px * Float32(0.56)
-            if rel_x < pen + adv * Float32(0.5):
-                return i
-            pen += adv
+                ri_run = 0
+        bounds.append(n)
+        return bounds^
+
+    @staticmethod
+    def _prev_grapheme_boundary(codes: List[Int], cp: Int) -> Int:
+        var n = len(codes)
+        var c = max(0, min(n, cp))
+        if c <= 0:
+            return 0
+        var bounds = Self._grapheme_boundaries(codes)
+        var prev = 0
+        for i in range(len(bounds)):
+            if bounds[i] < c:
+                prev = bounds[i]
+            else:
+                break
+        return prev
+
+    @staticmethod
+    def _next_grapheme_boundary(codes: List[Int], cp: Int) -> Int:
+        var n = len(codes)
+        var c = max(0, min(n, cp))
+        if c >= n:
+            return n
+        var bounds = Self._grapheme_boundaries(codes)
+        for i in range(len(bounds)):
+            if bounds[i] > c:
+                return bounds[i]
         return n
+
+    @staticmethod
+    def _snap_to_grapheme_boundary(codes: List[Int], cp: Int) -> Int:
+        var n = len(codes)
+        var c = max(0, min(n, cp))
+        if c == 0 or c == n:
+            return c
+        var bounds = Self._grapheme_boundaries(codes)
+        var snapped = 0
+        for i in range(len(bounds)):
+            if bounds[i] <= c:
+                snapped = bounds[i]
+            else:
+                break
+        return snapped
+
+    @staticmethod
+    def _grapheme_cluster_range(bounds: List[Int], cp: Int, n: Int) -> Tuple[Int, Int]:
+        var c = max(0, min(max(0, n - 1), cp))
+        for i in range(len(bounds) - 1):
+            if c >= bounds[i] and c < bounds[i + 1]:
+                return (bounds[i], bounds[i + 1])
+        return (c, min(n, c + 1))
+
+    def _layout_text_visual_spans(
+        mut self, text: String, codes: List[Int], size_px: Float32
+    ) -> Tuple[List[_TextVisualSpan], Float32, Bool]:
+        """Builds visual left-to-right grapheme/cluster spans using `TextShaper` (or BiDi fallback).
+
+        Returns `(spans_in_visual_order, total_width_px, base_is_rtl)`."""
+        var n = len(codes)
+        var spans = List[_TextVisualSpan]()
+        if n == 0:
+            return (spans^, Float32(0.0), False)
+        var bounds = Self._grapheme_boundaries(codes)
+        var bidi = resolve_bidi(codes, BIDI_AUTO)
+        var base_is_rtl = (bidi.base_level % 2) == 1
+
+        if self.font.valid and self._uses_shaping():
+            var glyphs: List[ShapedGlyph]
+            var idx = self._text_entry(text, size_px)
+            if idx >= 0 and self._tc_entries[idx].has_glyphs:
+                glyphs = self._tc_entries[idx].glyphs.copy()
+            else:
+                glyphs = self.font.shape_text(text, size_px, BIDI_AUTO)
+
+            if len(glyphs) > 0:
+                # Map each glyph's logical cluster into its enclosing grapheme cluster,
+                # merging consecutive glyphs in the same grapheme cluster and sub-dividing
+                # multi-grapheme ligatures (e.g. `fi`) linearly by grapheme count.
+                var g_count = len(glyphs)
+                var pen_x = Float32(0.0)
+                var gi = 0
+                while gi < g_count:
+                    var cl0 = max(0, min(n - 1, glyphs[gi].cluster))
+                    var gr0 = Self._grapheme_cluster_range(bounds, cl0, n)
+                    var span_lo = gr0[0]
+                    var span_hi = gr0[1]
+                    var is_rtl = glyphs[gi].rtl
+                    var adv = glyphs[gi].x_advance if isfinite(glyphs[gi].x_advance) else Float32(0.0)
+                    gi += 1
+                    while gi < g_count:
+                        var cl_next = max(0, min(n - 1, glyphs[gi].cluster))
+                        var gr_next = Self._grapheme_cluster_range(bounds, cl_next, n)
+                        if gr_next[0] == span_lo and gr_next[1] == span_hi and glyphs[gi].rtl == is_rtl:
+                            var a_n = glyphs[gi].x_advance if isfinite(glyphs[gi].x_advance) else Float32(0.0)
+                            adv += a_n
+                            gi += 1
+                        else:
+                            break
+                    # Check if a GSUB ligature consumed following grapheme clusters within the same run.
+                    if not is_rtl:
+                        var next_start = span_hi
+                        if gi < g_count and not glyphs[gi].rtl:
+                            var ncl = max(0, min(n - 1, glyphs[gi].cluster))
+                            var ngr = Self._grapheme_cluster_range(bounds, ncl, n)
+                            if ngr[0] > span_hi:
+                                # Only expand across contiguous LTR clusters if none of them appear later
+                                var appears_later = False
+                                for kk in range(gi, g_count):
+                                    var kcl = glyphs[kk].cluster
+                                    if kcl >= span_hi and kcl < ngr[0]:
+                                        appears_later = True
+                                        break
+                                if not appears_later:
+                                    next_start = ngr[0]
+                        elif gi == g_count and span_hi < n:
+                            next_start = n
+                        if next_start > span_hi and next_start <= n:
+                            var sub_bounds = List[Int]()
+                            for bi in range(len(bounds) - 1):
+                                if bounds[bi] >= span_lo and bounds[bi + 1] <= next_start:
+                                    sub_bounds.append(bi)
+                            if len(sub_bounds) > 1:
+                                var sub_w = max(Float32(0.0), adv) / Float32(len(sub_bounds))
+                                for sbi in range(len(sub_bounds)):
+                                    var bidx = sub_bounds[sbi]
+                                    spans.append(
+                                        _TextVisualSpan(
+                                            bounds[bidx],
+                                            bounds[bidx + 1],
+                                            pen_x + Float32(sbi) * sub_w,
+                                            pen_x + Float32(sbi + 1) * sub_w,
+                                            False,
+                                        )
+                                    )
+                                pen_x += max(Float32(0.0), adv)
+                                continue
+                    var x0 = pen_x
+                    pen_x += max(Float32(0.0), adv)
+                    spans.append(_TextVisualSpan(span_lo, span_hi, x0, pen_x, is_rtl))
+                return (spans^, pen_x, base_is_rtl)
+
+        # Fallback (baked non-shaper font or headless without TTF): UAX #9 BiDi run order + grapheme clusters.
+        var runs = reorder_line(bidi, 0, n)
+        var pen_x = Float32(0.0)
+        var fallback_adv = size_px * Float32(0.56)
+        for ri in range(len(runs)):
+            var run = runs[ri]
+            var is_rtl = (run.level % 2) == 1
+            var run_clusters = List[Tuple[Int, Int]]()
+            for bi in range(len(bounds) - 1):
+                var g0 = bounds[bi]
+                var g1 = bounds[bi + 1]
+                if g0 >= run.start and g0 < run.end:
+                    run_clusters.append((g0, min(n, max(g1, g0 + 1))))
+            var nc = len(run_clusters)
+            for ci in range(nc):
+                var idx_c = (nc - 1 - ci) if is_rtl else ci
+                var g0 = run_clusters[idx_c][0]
+                var g1 = run_clusters[idx_c][1]
+                var cw: Float32
+                if self.font.valid:
+                    cw = self.font.measure(encode_utf8(codes, g0, g1), size_px)
+                else:
+                    cw = fallback_adv
+                if not isfinite(cw) or cw < Float32(0.0):
+                    cw = Float32(0.0)
+                var x0 = pen_x
+                pen_x += cw
+                spans.append(_TextVisualSpan(g0, g1, x0, pen_x, is_rtl))
+        return (spans^, pen_x, base_is_rtl)
+
+    @staticmethod
+    def _caret_x_for_cp(
+        spans: List[_TextVisualSpan],
+        total_w: Float32,
+        base_is_rtl: Bool,
+        cp: Int,
+        n_codes: Int,
+    ) -> Float32:
+        """Visual X offset for logical codepoint caret `cp` across LTR/RTL BiDi runs."""
+        if len(spans) == 0 or n_codes == 0:
+            return Float32(0.0)
+        var c = max(0, min(n_codes, cp))
+        if c == 0:
+            for i in range(len(spans)):
+                if spans[i].start_cp == 0:
+                    return spans[i].x1 if spans[i].rtl else spans[i].x0
+            return total_w if base_is_rtl else Float32(0.0)
+        if c >= n_codes:
+            for i in range(len(spans)):
+                if spans[i].end_cp == n_codes:
+                    return spans[i].x0 if spans[i].rtl else spans[i].x1
+            return Float32(0.0) if base_is_rtl else total_w
+        # Prefer leading edge of the span containing `c`.
+        for i in range(len(spans)):
+            var sp = spans[i]
+            if c >= sp.start_cp and c < sp.end_cp:
+                if c == sp.start_cp:
+                    return sp.x1 if sp.rtl else sp.x0
+                var frac = Float32(c - sp.start_cp) / Float32(max(1, sp.end_cp - sp.start_cp))
+                if sp.rtl:
+                    return sp.x1 - (sp.x1 - sp.x0) * frac
+                return sp.x0 + (sp.x1 - sp.x0) * frac
+        # Fallback: trailing edge of the span ending at `c`.
+        for i in range(len(spans)):
+            var sp = spans[i]
+            if sp.end_cp == c:
+                return sp.x0 if sp.rtl else sp.x1
+        return Float32(0.0) if base_is_rtl else total_w
+
+    @staticmethod
+    def _hit_test_visual_x(
+        spans: List[_TextVisualSpan],
+        total_w: Float32,
+        base_is_rtl: Bool,
+        rel_x: Float32,
+        n_codes: Int,
+    ) -> Int:
+        """Maps a visual X coordinate inside `text_input` to the nearest logical grapheme boundary."""
+        if len(spans) == 0 or n_codes == 0 or not isfinite(rel_x):
+            return 0
+        if rel_x <= spans[0].x0:
+            return spans[0].end_cp if spans[0].rtl else spans[0].start_cp
+        var last = len(spans) - 1
+        if rel_x >= spans[last].x1:
+            return spans[last].start_cp if spans[last].rtl else spans[last].end_cp
+        for i in range(len(spans)):
+            var sp = spans[i]
+            if rel_x <= sp.x1 or i == last:
+                var mid = (sp.x0 + sp.x1) * Float32(0.5)
+                if sp.rtl:
+                    return sp.end_cp if rel_x < mid else sp.start_cp
+                return sp.start_cp if rel_x < mid else sp.end_cp
+        return n_codes if not base_is_rtl else 0
+
+    def _hit_test_codepoint_x(mut self, codes: List[Int], rel_x: Float32, size_px: Float32) -> Int:
+        """Caret grapheme boundary nearest visual `rel_x` using `TextShaper` + BiDi visual cluster spans."""
+        var n = len(codes)
+        if n == 0 or not isfinite(rel_x):
+            return 0
+        var txt = encode_utf8(codes)
+        var laid = self._layout_text_visual_spans(txt, codes, size_px)
+        return Self._hit_test_visual_x(laid[0], laid[1], laid[2], rel_x, n)
 
     @staticmethod
     def _is_word_cp(cp: Int) -> Bool:
@@ -2976,6 +3958,33 @@ struct UiContext(Movable):
         return out^
 
     @staticmethod
+    def _ime_delete_range(codes: List[Int], cursor_cp: Int, before_bytes: Int, after_bytes: Int) -> Tuple[Int, Int]:
+        """Codepoint range `[lo, hi)` around `cursor_cp` covering `before_bytes` / `after_bytes` of UTF-8
+        (IME `delete_surrounding_text`); a partial codepoint counts as whole."""
+        var cur = max(0, min(len(codes), cursor_cp))
+        var lo = cur
+        var left = max(0, before_bytes)
+        while left > 0 and lo > 0:
+            lo -= 1
+            left -= Self._utf8_len(codes[lo])
+        var hi = cur
+        var right = max(0, after_bytes)
+        while right > 0 and hi < len(codes):
+            right -= Self._utf8_len(codes[hi])
+            hi += 1
+        return (lo, hi)
+
+    @staticmethod
+    def _utf8_len(c: Int) -> Int:
+        if c < 0x80:
+            return 1
+        if c < 0x800:
+            return 2
+        if c < 0x10000:
+            return 3
+        return 4
+
+    @staticmethod
     def _filter_single_line_codes(text: String) -> List[Int]:
         var ins_codes = decode_utf8(text)
         var filtered = List[Int]()
@@ -3012,9 +4021,9 @@ struct UiContext(Movable):
 
         var codes = decode_utf8(text)
         var st = self._get_state(wid)
-        st.cursor_cp = max(0, min(len(codes), st.cursor_cp))
+        st.cursor_cp = Self._snap_to_grapheme_boundary(codes, st.cursor_cp)
         if st.select_anchor_cp >= 0:
-            st.select_anchor_cp = max(0, min(len(codes), st.select_anchor_cp))
+            st.select_anchor_cp = Self._snap_to_grapheme_boundary(codes, st.select_anchor_cp)
 
         var pad_x = r.x + Float32(8.0)
         var inner_w = max(Float32(1.0), r.w - Float32(16.0))
@@ -3037,17 +4046,20 @@ struct UiContext(Movable):
                 self.ime_widget_name = id
                 self._ime_widget_seen = True
 
-        # Mouse click, double-click word select, and drag selection
+        # Mouse click, double-click word select, and drag selection (BiDi + grapheme aware)
         if not blocked:
             if hovered and self.mouse_pressed_l:
                 if self.ime_active and self.ime_widget_id == wid:
                     self.cancel_ime()
-                var hit_cp = self._hit_test_codepoint_x(codes, self.mouse_x - (pad_x - st.scroll_x), font_size)
+                var pre_laid = self._layout_text_visual_spans(text, codes, font_size)
+                var hit_cp = Self._hit_test_visual_x(
+                    pre_laid[0], pre_laid[1], pre_laid[2], self.mouse_x - (pad_x - st.scroll_x), len(codes)
+                )
                 if (self.ui_time_sec - st.last_click_time) <= Float32(0.40) and abs(hit_cp - st.last_click_cp) <= 1 and len(codes) > 0:
-                    var probe_cp = hit_cp - 1 if hit_cp >= len(codes) else hit_cp
+                    var probe_cp = Self._prev_grapheme_boundary(codes, hit_cp) if hit_cp >= len(codes) else hit_cp
                     var wb = Self._word_bounds_at(codes, probe_cp)
-                    st.select_anchor_cp = wb[0]
-                    st.cursor_cp = wb[1]
+                    st.select_anchor_cp = Self._snap_to_grapheme_boundary(codes, wb[0])
+                    st.cursor_cp = Self._snap_to_grapheme_boundary(codes, wb[1])
                     st.drag_selecting = False
                     st.last_click_time = Float32(-10.0)
                 else:
@@ -3062,12 +4074,25 @@ struct UiContext(Movable):
                     st.last_click_time = self.ui_time_sec
                     st.last_click_cp = hit_cp
             elif self.active_id == wid and self.mouse_down_l and not self.mouse_pressed_l and st.drag_selecting:
-                var hit_cp = self._hit_test_codepoint_x(codes, self.mouse_x - (pad_x - st.scroll_x), font_size)
+                var pre_laid = self._layout_text_visual_spans(text, codes, font_size)
+                var hit_cp = Self._hit_test_visual_x(
+                    pre_laid[0], pre_laid[1], pre_laid[2], self.mouse_x - (pad_x - st.scroll_x), len(codes)
+                )
                 st.cursor_cp = hit_cp
             if not self.mouse_down_l:
                 st.drag_selecting = False
                 if st.select_anchor_cp == st.cursor_cp:
                     st.select_anchor_cp = -1
+
+        if focused and (self.ime_delete_before > 0 or self.ime_delete_after > 0):
+            var del_r = Self._ime_delete_range(codes, st.cursor_cp, self.ime_delete_before, self.ime_delete_after)
+            if del_r[1] > del_r[0]:
+                codes = Self._insert_codepoints_replacing(codes, del_r[0], del_r[1], List[Int]())
+                st.cursor_cp = del_r[0]
+                st.select_anchor_cp = -1
+                edited = True
+            self.ime_delete_before = 0
+            self.ime_delete_after = 0
 
         if focused:
             if self.ime_commit.byte_length() > 0:
@@ -3154,30 +4179,30 @@ struct UiContext(Movable):
                         st.select_anchor_cp = -1
                         edited = True
 
-                # Navigation along codepoint boundaries
+                # Navigation along extended grapheme-cluster boundaries
                 if self.key_left_pressed:
                     if self.key_shift:
                         if st.select_anchor_cp < 0:
                             st.select_anchor_cp = st.cursor_cp
-                        st.cursor_cp = max(0, st.cursor_cp - 1)
+                        st.cursor_cp = Self._prev_grapheme_boundary(codes, st.cursor_cp)
                     elif st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
                         st.cursor_cp = min(st.cursor_cp, st.select_anchor_cp)
                         st.select_anchor_cp = -1
                     else:
                         st.select_anchor_cp = -1
-                        st.cursor_cp = max(0, st.cursor_cp - 1)
+                        st.cursor_cp = Self._prev_grapheme_boundary(codes, st.cursor_cp)
 
                 if self.key_right_pressed:
                     if self.key_shift:
                         if st.select_anchor_cp < 0:
                             st.select_anchor_cp = st.cursor_cp
-                        st.cursor_cp = min(len(codes), st.cursor_cp + 1)
+                        st.cursor_cp = Self._next_grapheme_boundary(codes, st.cursor_cp)
                     elif st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
                         st.cursor_cp = max(st.cursor_cp, st.select_anchor_cp)
                         st.select_anchor_cp = -1
                     else:
                         st.select_anchor_cp = -1
-                        st.cursor_cp = min(len(codes), st.cursor_cp + 1)
+                        st.cursor_cp = Self._next_grapheme_boundary(codes, st.cursor_cp)
 
                 if self.key_home_pressed:
                     if self.key_shift and st.select_anchor_cp < 0:
@@ -3193,7 +4218,7 @@ struct UiContext(Movable):
                         st.select_anchor_cp = -1
                     st.cursor_cp = len(codes)
 
-                # Backspace (deletes selection or full multi-byte codepoint before cursor)
+                # Backspace (deletes selection or full grapheme cluster before cursor)
                 if self.key_bs_pressed:
                     if st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
                         var lo = min(st.cursor_cp, st.select_anchor_cp)
@@ -3203,12 +4228,12 @@ struct UiContext(Movable):
                         st.select_anchor_cp = -1
                         edited = True
                     elif st.cursor_cp > 0:
-                        var del_at = st.cursor_cp - 1
-                        _ = codes.pop(del_at)
-                        st.cursor_cp = del_at
+                        var prev_b = Self._prev_grapheme_boundary(codes, st.cursor_cp)
+                        codes = Self._delete_codepoint_range(codes, prev_b, st.cursor_cp)
+                        st.cursor_cp = prev_b
                         edited = True
 
-                # Forward Delete (deletes selection or full multi-byte codepoint at cursor)
+                # Forward Delete (deletes selection or full grapheme cluster at cursor)
                 if self.key_del_pressed:
                     if st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
                         var lo = min(st.cursor_cp, st.select_anchor_cp)
@@ -3218,7 +4243,8 @@ struct UiContext(Movable):
                         st.select_anchor_cp = -1
                         edited = True
                     elif st.cursor_cp < len(codes):
-                        _ = codes.pop(st.cursor_cp)
+                        var next_b = Self._next_grapheme_boundary(codes, st.cursor_cp)
+                        codes = Self._delete_codepoint_range(codes, st.cursor_cp, next_b)
                         edited = True
 
                 # Insert UTF-8 text from `input.text_input_utf8`
@@ -3243,21 +4269,30 @@ struct UiContext(Movable):
         if edited:
             text = encode_utf8(codes)
 
-        # Horizontal scroll tracking to keep caret visible
+        # Visual BiDi/Shaper cluster layout & horizontal scroll tracking to keep caret visible
         var show_ime = focused and self.ime_active and self.ime_preedit.byte_length() > 0
         var ime_codes = decode_utf8(self.ime_preedit) if show_ime else List[Int]()
         var ime_cur_cp = max(0, min(len(ime_codes), self.ime_cursor_cp)) if show_ime else 0
+        var laid = self._layout_text_visual_spans(text, codes, font_size)
+        var vis_spans = laid[0].copy()
+        var text_total_w = laid[1]
+        var base_is_rtl = laid[2]
         var prefix_str = encode_utf8(codes, 0, st.cursor_cp)
-        var prefix_w = self._measure_text(prefix_str, font_size)
+        var caret_base_px = Self._caret_x_for_cp(vis_spans, text_total_w, base_is_rtl, st.cursor_cp, len(codes))
+        var prefix_w = self._measure_text(prefix_str, font_size) if show_ime else caret_base_px
         var ime_pre_cur_w = self._measure_text(encode_utf8(ime_codes, 0, ime_cur_cp), font_size) if show_ime else Float32(0.0)
-        var caret_px = prefix_w + ime_pre_cur_w
+        var caret_px = (prefix_w + ime_pre_cur_w) if show_ime else caret_base_px
         if caret_px < st.scroll_x:
             st.scroll_x = caret_px
         elif caret_px > st.scroll_x + inner_w:
             st.scroll_x = caret_px - inner_w
-        var total_render_w = self._measure_text(text, font_size) + (self._measure_text(self.ime_preedit, font_size) if show_ime else Float32(0.0))
+        var total_render_w = text_total_w + (self._measure_text(String(self.ime_preedit), font_size) if show_ime else Float32(0.0))
         var max_scroll_x = max(Float32(0.0), total_render_w - inner_w)
         st.scroll_x = max(Float32(0.0), min(max_scroll_x, st.scroll_x))
+        if focused:
+            self.text_caret_rect = RectF(
+                pad_x + caret_px - st.scroll_x, r.y + Float32(2.0), Float32(2.0), max(Float32(1.0), r.h - Float32(4.0))
+            )
 
         self.state_map[wid] = st
 
@@ -3280,11 +4315,7 @@ struct UiContext(Movable):
                 Float32(2.0) if focused else Float32(1.0),
                 self.theme.focus_ring if focused else self.theme.border,
             )
-        var cx0 = Int(max(Float32(-1000000.0), min(Float32(1000000.0), r.x + Float32(2.0))))
-        var cy0 = Int(max(Float32(-1000000.0), min(Float32(1000000.0), r.y + Float32(1.0))))
-        var cx1 = Int(max(Float32(-1000000.0), min(Float32(1000000.0), r.right() - Float32(2.0))))
-        var cy1 = Int(max(Float32(-1000000.0), min(Float32(1000000.0), r.bottom() - Float32(1.0))))
-        self.draw_list.push_clip(cx0, cy0, cx1, cy1)
+        self.draw_list.push_clip_f(r.x + Float32(2.0), r.y + Float32(1.0), r.right() - Float32(2.0), r.bottom() - Float32(1.0))
 
         var draw_x = pad_x - st.scroll_x
         if len(codes) == 0 and placeholder.byte_length() > 0 and not focused and not show_ime:
@@ -3312,9 +4343,52 @@ struct UiContext(Movable):
             if focused and st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
                 var lo = min(st.cursor_cp, st.select_anchor_cp)
                 var hi = max(st.cursor_cp, st.select_anchor_cp)
-                var x0 = draw_x + self._measure_text(encode_utf8(codes, 0, lo), font_size)
-                var x1 = draw_x + self._measure_text(encode_utf8(codes, 0, hi), font_size)
-                self.draw_list.add_rect(x0, r.y + Float32(3.0), max(Float32(2.0), x1 - x0), r.h - Float32(6.0), self.theme.accent_dim, 2.0)
+                # Coalesce selected visual spans so mixed BiDi (LTR+RTL) selections highlight every run accurately.
+                var run_active = False
+                var run_x0 = Float32(0.0)
+                var run_x1 = Float32(0.0)
+                for si in range(len(vis_spans)):
+                    var sp = vis_spans[si]
+                    var ov_lo = max(lo, sp.start_cp)
+                    var ov_hi = min(hi, sp.end_cp)
+                    if ov_hi > ov_lo:
+                        var sx0 = sp.x0
+                        var sx1 = sp.x1
+                        var span_len = max(1, sp.end_cp - sp.start_cp)
+                        if ov_lo > sp.start_cp or ov_hi < sp.end_cp:
+                            var f0 = Float32(ov_lo - sp.start_cp) / Float32(span_len)
+                            var f1 = Float32(ov_hi - sp.start_cp) / Float32(span_len)
+                            if sp.rtl:
+                                sx1 = sp.x1 - (sp.x1 - sp.x0) * f0
+                                sx0 = sp.x1 - (sp.x1 - sp.x0) * f1
+                            else:
+                                sx0 = sp.x0 + (sp.x1 - sp.x0) * f0
+                                sx1 = sp.x0 + (sp.x1 - sp.x0) * f1
+                        if run_active and abs(sx0 - run_x1) <= Float32(0.75):
+                            run_x1 = max(run_x1, sx1)
+                        else:
+                            if run_active:
+                                self.draw_list.add_rect(
+                                    draw_x + run_x0, r.y + Float32(3.0),
+                                    max(Float32(2.0), run_x1 - run_x0), r.h - Float32(6.0),
+                                    self.theme.accent_dim, 2.0,
+                                )
+                            run_active = True
+                            run_x0 = sx0
+                            run_x1 = sx1
+                    elif run_active:
+                        self.draw_list.add_rect(
+                            draw_x + run_x0, r.y + Float32(3.0),
+                            max(Float32(2.0), run_x1 - run_x0), r.h - Float32(6.0),
+                            self.theme.accent_dim, 2.0,
+                        )
+                        run_active = False
+                if run_active:
+                    self.draw_list.add_rect(
+                        draw_x + run_x0, r.y + Float32(3.0),
+                        max(Float32(2.0), run_x1 - run_x0), r.h - Float32(6.0),
+                        self.theme.accent_dim, 2.0,
+                    )
 
             if (not focused) and self.dock_style_v2 and total_render_w > inner_w:
                 var ell = self._truncate_text_ellipsis_styled(text, inner_w, font_size, UI_FONT_REGULAR)
@@ -3324,7 +4398,7 @@ struct UiContext(Movable):
             if focused:
                 var show_caret = (self.animator.mode == UI_ANIM_INSTANT) or (Int(self.ui_time_sec * Float32(2.0)) % 2 == 0)
                 if show_caret:
-                    var caret_x = draw_x + prefix_w
+                    var caret_x = draw_x + caret_base_px
                     self.draw_list.add_line(caret_x, r.y + Float32(4.0), caret_x, r.bottom() - Float32(4.0), 1.5, self.theme.focus_ring)
 
         self.draw_list.pop_clip()
@@ -3351,12 +4425,16 @@ struct UiContext(Movable):
                 self.box_stack[top_i].cursor_y = cy + row_h + self.box_stack[top_i].gap
                 self.culled_items_this_frame += 1
                 var cached_open = self.open_tree_rows.get(row_index)
-                return cached_open.value() if cached_open else default_open
+                if cached_open:
+                    self.open_tree_row_epochs[row_index] = self.frame_epoch
+                    return cached_open.value()
+                return default_open
 
         var is_open = default_open
         var found = self.open_tree_rows.get(row_index)
         if found:
             is_open = found.value()
+            self.open_tree_row_epochs[row_index] = self.frame_epoch
 
         var cx = self.box_stack[top_i].cursor_x + Float32(depth) * Float32(16.0)
         var rw = max(Float32(40.0), self.box_stack[top_i].rect.right() - cx)
@@ -3370,6 +4448,7 @@ struct UiContext(Movable):
             if self.mouse_pressed_l:
                 is_open = not is_open
                 self.open_tree_rows[row_index] = is_open
+                self.open_tree_row_epochs[row_index] = self.frame_epoch
 
         var ax = r.x + Float32(8.0)
         var ay = r.center_y()
@@ -3382,6 +4461,11 @@ struct UiContext(Movable):
 
         self._draw_text(String(label_text) + " #" + String(row_index), r.x + Float32(18.0), r.y + Float32(3.0), self.theme.font_size, self.theme.text_primary)
         return is_open
+
+    def clear_tree_rows(mut self):
+        """Forgets every `tree_node_indexed` open/closed state (call when the indexed list changes)."""
+        self.open_tree_rows.clear()
+        self.open_tree_row_epochs.clear()
 
     def tree_node(mut self, id: String, label_text: String, default_open: Bool = False) -> Bool:
         """Collapsible hierarchical tree node; culls offscreen rows automatically inside `begin_scroll_view`."""
@@ -3529,18 +4613,26 @@ struct UiContext(Movable):
 
     def begin_drag_source(mut self, payload_kind: String, int_val: Int = 0, str_val: String = "") -> Bool:
         """Starts a drag operation from the immediately preceding widget when dragged."""
-        if self._blocked_by_modal() or self._is_pointer_blocked_by_popup() or self.last_item_id == 0:
+        if self.last_item_id == 0:
             return False
-        if not self.drag_drop.active and self.mouse_down_l and self.last_item_rect.contains(self.mouse_x, self.mouse_y):
-            if abs(self.mouse_delta_x) + abs(self.mouse_delta_y) > Float32(0.5) or self.mouse_pressed_l:
-                self.drag_drop.active = True
-                self.drag_drop.kind = payload_kind
-                self.drag_drop.int_value = int_val
-                self.drag_drop.str_value = str_val
-                self.drag_drop.source_id = self.last_item_id
-                self.drag_drop.delivered = False
+        if self.drag_drop.active:
+            return self.drag_drop.source_id == self.last_item_id
+        if self._blocked_by_modal() or self._is_pointer_blocked_by_popup():
+            return False
+        # Arm on the press, over this item only. `begin_frame` starts the drag once the pointer has
+        # travelled `UI_DRAG_START_PX` with the button held, so a plain click (or a press that
+        # began elsewhere and slid over the item) never drags.
+        if self.mouse_pressed_l and self.last_item_rect.contains(self.mouse_x, self.mouse_y):
+            self._drag_pending = DragDropPayload(False, payload_kind, int_val, str_val, self.last_item_id, False)
+            return False
+        if self.mouse_down_l and self._drag_pending.source_id == self.last_item_id:
+            var ddx = self.mouse_x - self._press_x
+            var ddy = self.mouse_y - self._press_y
+            if isfinite(ddx) and isfinite(ddy) and ddx * ddx + ddy * ddy >= UI_DRAG_START_PX * UI_DRAG_START_PX:
+                self.drag_drop = DragDropPayload(True, payload_kind, int_val, str_val, self.last_item_id, False)
+                self._drag_pending = DragDropPayload()
                 return True
-        return self.drag_drop.active and self.drag_drop.source_id == self.last_item_id
+        return False
 
     def accept_drag_target_rect(mut self, payload_kind: String, r: RectF) -> Tuple[Bool, Int, String]:
         """Highlights `r` when hovered with matching `payload_kind` and delivers on mouse release."""
@@ -3626,7 +4718,7 @@ struct UiContext(Movable):
     # Studio v2 Tactile Widgets (`StudioTheme` + `UiAnimator` + `:focus-visible`)
     # =========================================================================
 
-    def _truncate_text_ellipsis(self, text: String, max_w: Float32, size_px: Float32) -> String:
+    def _truncate_text_ellipsis(mut self, text: String, max_w: Float32, size_px: Float32) -> String:
         """Truncates UTF-8 text cleanly on codepoint boundaries with `'...'` to fit `max_w`."""
         return self._truncate_text_ellipsis_styled(text, max_w, size_px, UI_FONT_REGULAR)
 
@@ -3976,10 +5068,12 @@ struct UiContext(Movable):
         label_text: String,
         w: Float32 = 0.0,
         label_ratio: Float32 = INSPECTOR_LABEL_RATIO,
+        id: String = "",
     ) -> Tuple[RectF, RectF]:
         """Allocates a Studio v2 left-label / right-control Inspector row with clean ellipsis truncation.
-        Returns `(full_row_rect, right_control_rect)`."""
-        var wid = self.widget_id("prow:" + label_text)
+        Returns `(full_row_rect, right_control_rect)`. Pass the control's `id`: two rows that share
+        a label (\"Position\" in two components) would otherwise share one retained row rect."""
+        var wid = self.widget_id("prow:" + (id if id.byte_length() > 0 else label_text))
         var top_i = len(self.box_stack) - 1
         var avail_w = max(Float32(100.0), self.box_stack[top_i].rect.w - self.box_stack[top_i].pad_r)
         var rw = w if (isfinite(w) and w > Float32(0.0)) else avail_w
@@ -4030,12 +5124,12 @@ struct UiContext(Movable):
         if stacked:
             tag_w = max(Float32(13.5), self.studio_theme.font_caption * Float32(1.25))
             var title_h = self.studio_theme.font_body + Float32(4.0)
-            var row = self._alloc_item_rect(self.widget_id("prow:" + label_text), eff_w, title_h + INSPECTOR_ROW_H * Float32(3 // cols))
+            var row = self._alloc_item_rect(self.widget_id("prow:" + (id if id.byte_length() > 0 else label_text)), eff_w, title_h + INSPECTOR_ROW_H * Float32(3 // cols))
             var cap_r = RectF(row.x + Float32(2.0), row.y, max(Float32(10.0), row.w - Float32(4.0)), title_h)
             self.draw_text_in_rect(cap_r, label_text, self.studio_theme.font_body, self.studio_theme.text_secondary, UI_ALIGN_LEFT, UI_FONT_REGULAR, Float32(0.0), True)
             ctrl = RectF(row.x, row.y + title_h, row.w, INSPECTOR_ROW_H)
         else:
-            ctrl = self.property_row_label(label_text, w, label_ratio=lbl_ratio)[1]
+            ctrl = self.property_row_label(label_text, w, label_ratio=lbl_ratio, id=id)[1]
         var dis = self.is_disabled()
         var blocked = self._blocked_by_modal() or dis
         var ptr_blocked = blocked or self._is_pointer_blocked_by_popup()
@@ -4152,7 +5246,7 @@ struct UiContext(Movable):
     ) -> Bool:
         """Left-label Studio v2 slider with sleek 4.5px recessed track, drop-shadowed thumb, Shift fine-drag & flush-right mono readout."""
         var wid = self.widget_id(id)
-        var row_pair = self.property_row_label(label_text, w)
+        var row_pair = self.property_row_label(label_text, w, id=id)
         var ctrl = row_pair[1]
         var dis = self.is_disabled()
         if not dis:
@@ -4276,7 +5370,7 @@ struct UiContext(Movable):
         var ratio = INSPECTOR_LABEL_RATIO
         if fit_label and w > 0:
             ratio = max(ratio, (self._measure_text(label_text, self.studio_theme.font_body) + 6) / w)
-        var row_pair = self.property_row_label(label_text, w, ratio)
+        var row_pair = self.property_row_label(label_text, w, ratio, id=id)
         var ctrl = row_pair[1]
         var dis = self.is_disabled()
         if not dis:
@@ -4498,3 +5592,194 @@ struct UiContext(Movable):
             prev_x = cx
             prev_y = cy
         self.draw_list.add_circle(prev_x, prev_y, 2.2, line_color)
+
+    # ========================================================================
+    # Fluent/ICU Localization & GPU Liquid-Glass / MotionKit FlexTree Widgets
+    # ========================================================================
+
+    def set_locale(mut self, locale: String):
+        """Sets the active locale on `self.catalog`."""
+        self.catalog.set_locale(locale)
+
+    def tr(self, key: String, default_text: String = "") -> String:
+        """Resolves a localized UI string from `self.catalog`."""
+        if default_text.byte_length() > 0:
+            return self.catalog.message_or(key, default_text)
+        return self.catalog.message(key)
+
+    def tr_format(self, key: String, args: Dict[String, String]) -> String:
+        """Resolves & interpolates named `{var}` placeholders and inline ICU plurals."""
+        return self.catalog.format(key, args)
+
+    def tr_plural(
+        self,
+        key: String,
+        count: Int,
+        args: Dict[String, String] = Dict[String, String](),
+    ) -> String:
+        """Resolves a CLDR-pluralized UI string from `self.catalog`."""
+        return self.catalog.format_plural(key, count, args)
+
+    def begin_glass_box(
+        mut self,
+        id: String,
+        style: FlexStyle = FlexStyle.col(8.0, 12.0),
+        mat: GlassMaterialParams = GlassMaterialParams.frosted(),
+        corner_radius: Float32 = 14.0,
+        smin_k: Float32 = 0.0,
+    ):
+        """Opens a FlexTree-layouted container backed by a GPU `PRIM_GLASS_LENS` surface."""
+        var gst = style.with_glass(
+            mat.tint_rgba,
+            corner_radius,
+            mat.ior,
+            mat.dispersion,
+            Float32(max(2, mat.blur_radius_px * 2)),
+            smin_k,
+        )
+        self.begin_box(id, gst)
+
+    def glass_button(
+        mut self,
+        id: String,
+        mut btn: GlassButton,
+        width: Float32 = 132.0,
+        height: Float32 = 34.0,
+    ) -> Bool:
+        """Lays out a `GlassButton` inside the active `FlexTree` box and emits GPU `PRIM_GLASS_LENS`."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        var hovered = (not self.pointer_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        var pressed = hovered and self.mouse_down_l
+        var clicked = hovered and self.mouse_released_l
+        btn.set_pointer(hovered, pressed)
+        btn.step(self.dt, self.animator.mode)
+        btn.render_rect(self.draw_list, self.studio_theme, r)
+        var lbl = btn.label
+        if lbl.byte_length() > 0:
+            var tw = self._measure_text(lbl, self.theme.font_size)
+            self._draw_text(
+                lbl,
+                r.x + (r.w - tw) * Float32(0.5),
+                r.y + (r.h - self.theme.font_size) * Float32(0.5),
+                self.theme.font_size,
+                self.studio_theme.text_primary,
+            )
+        return clicked
+
+    def glass_action_button(
+        mut self,
+        id: String,
+        mut btn: GlassActionButton,
+        width: Float32 = 148.0,
+        height: Float32 = 36.0,
+    ) -> Bool:
+        """Lays out a merging-droplet `GlassActionButton` in `FlexTree` and emits GPU `PRIM_GLASS_LENS`."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        var hovered = (not self.pointer_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        var clicked = hovered and self.mouse_released_l
+        if clicked:
+            btn.trigger()
+        btn.step(self.dt, self.animator.mode)
+        btn.render_rect(self.draw_list, self.studio_theme, r)
+        return clicked
+
+    def glass_tabs(
+        mut self,
+        id: String,
+        mut tabs: GlassTabs,
+        width: Float32 = 240.0,
+        height: Float32 = 32.0,
+    ) -> Int:
+        """Lays out a velocity-stretching `GlassTabs` bar in `FlexTree` and emits GPU `PRIM_GLASS_LENS`."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        if (not self.pointer_blocked) and self.mouse_pressed_l and r.contains(self.mouse_x, self.mouse_y):
+            var rel = (self.mouse_x - r.x) / max(Float32(1.0), r.w)
+            tabs.select(Int(rel * Float32(tabs.tab_count)))
+        tabs.step(self.dt, self.animator.mode)
+        tabs.render_rect(self.draw_list, self.studio_theme, r)
+        return tabs.active_idx
+
+    def glass_switch(
+        mut self,
+        id: String,
+        mut sw: GlassSwitch,
+        width: Float32 = 52.0,
+        height: Float32 = 28.0,
+    ) -> Bool:
+        """Lays out a `GlassSwitch` in `FlexTree` and emits GPU `PRIM_GLASS_LENS`."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        var toggled = False
+        if (not self.pointer_blocked) and self.mouse_released_l and r.contains(self.mouse_x, self.mouse_y):
+            sw.toggle()
+            toggled = True
+        sw.step(self.dt, self.animator.mode)
+        sw.render_rect(self.draw_list, self.studio_theme, r)
+        return toggled
+
+    def glass_range_slider(
+        mut self,
+        id: String,
+        mut slider: GlassRangeSlider,
+        width: Float32 = 200.0,
+        height: Float32 = 28.0,
+    ) -> Float32:
+        """Lays out a `GlassRangeSlider` in `FlexTree` and emits GPU `PRIM_GLASS_LENS`."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        var hit = (not self.pointer_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        if hit and self.mouse_down_l:
+            slider.set_holding(True)
+            slider.set_value((self.mouse_x - r.x) / max(Float32(1.0), r.w))
+        elif not self.mouse_down_l:
+            slider.set_holding(False)
+        slider.step(self.dt, self.animator.mode)
+        slider.render_rect(self.draw_list, self.studio_theme, r)
+        return slider.value_01
+
+    def motion_dynamic_island(
+        mut self,
+        id: String,
+        mut island: DynamicIsland,
+        width: Float32 = 260.0,
+        height: Float32 = 42.0,
+    ) -> RectF:
+        """Lays out a `DynamicIsland` inside `FlexTree` and renders via GPU `PRIM_GLASS_LENS`."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        island.step(self.dt, self.animator.mode)
+        island.render_rect(self.draw_list, self.studio_theme, r)
+        return r
+
+    def motion_shift_card(
+        mut self,
+        id: String,
+        mut card: ShiftCard,
+        width: Float32 = 240.0,
+        height: Float32 = 120.0,
+    ) -> Bool:
+        """Lays out a `ShiftCard` inside `FlexTree` with hover spring response."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        var hov = (not self.pointer_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        card.set_hovered(hov)
+        card.step(self.dt, self.animator.mode)
+        card.render_rect(self.draw_list, self.studio_theme, r)
+        return hov and self.mouse_released_l

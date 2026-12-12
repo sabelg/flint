@@ -17,6 +17,7 @@ from flint.ecs.world import (
     WORLD_BLOB_TAG,
     WORLD_BLOB_VERSION,
     REMOVAL_EVENT_SOFT_CAP,
+    MAX_CHUNK_QUERY_COLS,
     DespawnHookFn,
     NULL_ENTITY,
     comp_hash64,
@@ -35,5 +36,9 @@ from flint.ecs.world import (
     ParallelCommands,
     Events,
     EntityRecord,
+    ChunkView,
+    QueryState,
     World,
+    for_each_chunk,
+    par_for_each_chunk,
 )

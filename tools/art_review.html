@@ -1,0 +1,752 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Shot review · Flint Studio</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font:
+          15px/1.4 Inter,
+          system-ui,
+          sans-serif;
+        background: #141716;
+        color: #f0f2ec;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+      }
+      header,
+      main {
+        max-width: 1560px;
+        margin: auto;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 18px;
+        padding: 18px 3vw;
+        border-bottom: 1px solid #343b37;
+      }
+      header strong {
+        font-size: 18px;
+      }
+      header span {
+        color: #afb9b1;
+      }
+      header button {
+        margin-left: auto;
+      }
+      main {
+        padding: 24px 3vw;
+      }
+      h1 {
+        font-size: clamp(24px, 3vw, 41px);
+        line-height: 1.15;
+        margin: 10px 0 24px;
+        font-weight: 600;
+        letter-spacing: -0.035em;
+      }
+      nav,
+      .buttons,
+      .line {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      nav {
+        margin-bottom: 18px;
+      }
+      button,
+      .link {
+        border: 1px solid #4d554f;
+        border-radius: 5px;
+        padding: 8px 12px;
+        background: #242a26;
+        color: inherit;
+        cursor: pointer;
+        font: inherit;
+      }
+      button[aria-pressed="true"] {
+        border-color: #c2cbb1;
+        background: #394331;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      .primary {
+        background: #d4e6a7;
+        color: #222c14;
+        border-color: #d4e6a7;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(270px, 325px);
+        gap: 20px;
+      }
+      .viewer {
+        min-width: 0;
+      }
+      .frame {
+        aspect-ratio: 16/9;
+        position: relative;
+        background: #0b0e0d;
+        overflow: hidden;
+        border: 1px solid #353d38;
+      }
+      .frame img {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+      }
+      .frame img:not([src]) {
+        display: none;
+      }
+      #strip {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        width: 2px;
+        background: white;
+        pointer-events: none;
+      }
+      #empty {
+        position: absolute;
+        inset: 0;
+        display: grid;
+        place-content: center;
+        padding: 24px;
+        text-align: center;
+        color: #abb6ad;
+      }
+      #empty[hidden],
+      [hidden] {
+        display: none !important;
+      }
+      figcaption {
+        display: flex;
+        justify-content: space-between;
+        color: #c1c7c0;
+        padding: 9px 0;
+        font-size: 13px;
+      }
+      figure {
+        margin: 0;
+      }
+      .panel {
+        padding: 16px;
+        background: #202521;
+        border: 1px solid #3b433c;
+        border-radius: 7px;
+      }
+      label {
+        display: block;
+        margin: 0 0 12px;
+        color: #c5cdc4;
+        font-size: 13px;
+      }
+      input,
+      select {
+        display: block;
+        width: 100%;
+        font: inherit;
+        background: #141915;
+        color: #f4f6f1;
+        border: 1px solid #515b51;
+        border-radius: 4px;
+        padding: 7px;
+        margin-top: 4px;
+      }
+      input[type="range"] {
+        padding: 0;
+        accent-color: #c4d89d;
+      }
+      input[type="checkbox"] {
+        width: auto;
+        display: inline;
+        vertical-align: middle;
+        margin-right: 6px;
+      }
+      h2 {
+        font-size: 17px;
+        margin: 0 0 16px;
+      }
+      .line label {
+        flex: 1;
+      }
+      .buttons {
+        margin: 12px 0;
+      }
+      #status {
+        min-height: 24px;
+        color: #d8e9b8;
+        overflow-wrap: anywhere;
+      }
+      details {
+        margin: 16px 0;
+      }
+      summary {
+        cursor: pointer;
+      }
+      .ticks {
+        margin-bottom: 14px;
+        font-size: 12px;
+        color: #afb9b1;
+      }
+      a {
+        color: #deedb9;
+      }
+      .link {
+        text-decoration: none;
+      }
+      @media (max-width: 780px) {
+        main {
+          padding: 14px;
+        }
+        .grid {
+          grid-template-columns: 1fr;
+        }
+        header {
+          padding: 10px 14px;
+        }
+        header span {
+          display: none;
+        }
+        h1 {
+          margin: 8px 0 16px;
+        }
+        button,
+        .link {
+          min-height: 42px;
+        }
+        .panel {
+          padding: 14px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong>Flint Studio</strong><span>Timeline</span
+      ><button id="close">Close desk</button>
+    </header>
+    <main>
+      <h1>Shot review</h1>
+      <nav aria-label="Art tools">
+        <button data-view="shot" aria-pressed="true">Compare shot</button
+        ><button data-view="land">Terrain &amp; materials</button
+        ><button data-view="contact">Animated contact</button>
+      </nav>
+      <div id="status" role="status" aria-live="polite"></div>
+      <div class="grid">
+        <section class="viewer">
+          <figure>
+            <div class="frame">
+              <div id="empty">
+                Pin a shot and render its checkpoints to compare the frames.
+              </div>
+              <img id="base" alt="Flint frame" /><img
+                id="ref"
+                alt="Pinned reference frame"
+              /><i id="strip" hidden></i>
+            </div>
+            <figcaption>
+              <span id="left">Reference</span><span id="right">Flint</span>
+            </figcaption>
+          </figure>
+          <div id="scrub">
+            <label
+              >Frame <output id="number">—</output
+              ><input
+                id="timeline"
+                type="range"
+                min="0"
+                max="0"
+                value="0"
+                disabled
+            /></label>
+            <label id="compareLabel" hidden
+              >Compare Flint against<select id="compare">
+                <option value="reference">Pinned reference</option>
+                <option value="previous">Previous approved proof</option>
+              </select></label
+            ><label
+              >Comparison wipe<input
+                id="wipe"
+                type="range"
+                min="0"
+                max="100"
+                value="50"
+            /></label>
+            <div class="buttons">
+              <button id="checkpoints">Checkpoints</button
+              ><button id="full" disabled>Full take</button
+              ><a id="movie" class="link" hidden>Open film</a>
+            </div>
+          </div>
+        </section>
+        <aside class="panel">
+          <section id="shot">
+            <h2>Shot settings</h2>
+            <label
+              >Project render job<input
+                id="job"
+                placeholder="shots/descent.json"
+            /></label>
+            <label
+              >Reference movie or image<input
+                id="reference"
+                placeholder="Path on this computer"
+            /></label>
+            <div class="line">
+              <label>Finish<select id="look"></select></label
+              ><label
+                >Checkpoint frames<input
+                  id="points"
+                  placeholder="Start, middle, end"
+              /></label>
+            </div>
+            <label
+              ><input type="checkbox" id="repin" />Replace camera and reference
+              pins</label
+            >
+            <details>
+              <summary>Animated contact preflight</summary>
+              <label
+                >Optional attachment-point JSON<textarea
+                  id="contactSpec"
+                  rows="5"
+                  style="width: 100%"
+                  placeholder='{"a":{"node":"tip","point":[0,0,0]},"b":{"node":"socket","point":[0,0,0]},"intervals":[[16,32]],"tolerance_mm":1}'
+                ></textarea>
+              </label>
+            </details>
+            <button id="pin">Save shot settings</button>
+            <div class="buttons">
+              <button class="primary" id="proof">Render checkpoints</button>
+            </div>
+            <div class="buttons">
+              <button id="approve" disabled>Approve proof</button
+              ><button id="render" disabled>Render full take</button>
+            </div>
+            <small id="approval"></small>
+          </section>
+          <section id="land" hidden>
+            <h2>Terrain &amp; materials</h2>
+            <label
+              >Asset<select id="asset">
+                <option value="alder">Alder Pass</option>
+                <option value="fern">Fern Exchange copper</option>
+              </select></label
+            >
+            <label
+              >Saved variation<select id="saved">
+                <option value="">Current controls</option>
+              </select></label
+            >
+            <div id="controls"></div>
+            <div class="line">
+              <label>Layer<select id="solo"></select></label
+              ><label id="frameLabel"
+                >Shot frame<input
+                  id="landFrame"
+                  type="number"
+                  min="0"
+                  max="217"
+                  value="106"
+              /></label>
+            </div>
+            <div class="buttons">
+              <button id="preview" class="primary">Preview variation</button
+              ><button id="apply">Use in pinned shot</button>
+            </div>
+            <small id="recipePath"></small>
+          </section>
+          <section id="contact" hidden>
+            <h2>Check animated contact</h2>
+            <label
+              >Interactive scene export<input
+                id="scene"
+                placeholder="build/scene.html"
+            /></label>
+            <label
+              >Saved contact preset (optional)<input
+                id="preset"
+                placeholder="Preset name"
+            /></label>
+            <button id="openContact" class="primary">
+              Open contact viewer
+            </button>
+            <p>
+              <a id="contactLink" target="_blank" rel="noopener" hidden
+                >Open exported scene</a
+              >
+            </p>
+          </section>
+        </aside>
+      </div>
+    </main>
+    <script>
+      "use strict";
+      const $ = (id) => document.getElementById(id),
+        [token, initialView] = location.hash.slice(1).split("&");
+      let state = {},
+        data = {},
+        take = "proof",
+        view = "shot",
+        pending = false,
+        request = 0;
+      async function api(body) {
+        const res = await fetch("/action", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Flint-Token": token,
+          },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) throw Error("Desk unavailable (" + res.status + ")");
+        const obj = await res.json();
+        if (obj.error) throw Error(obj.error);
+        return obj;
+      }
+      const media = (path, args) =>
+        path + "?" + new URLSearchParams({ token, ...args });
+      async function work(message, action) {
+        if (pending) return;
+        pending = true;
+        document.querySelector("aside").inert = true;
+        $("status").textContent = message;
+        try {
+          await action();
+        } catch (e) {
+          $("status").textContent = e.message;
+        } finally {
+          pending = false;
+          document.querySelector("aside").inert = false;
+        }
+      }
+      function viewTab(mode) {
+        view = mode;
+        for (const k of ["shot", "land", "contact"]) $(k).hidden = k !== mode;
+        document
+          .querySelectorAll("[data-view]")
+          .forEach((b) =>
+            b.setAttribute("aria-pressed", b.dataset.view === mode),
+          );
+        $("scrub").hidden = mode !== "shot";
+        if (mode === "shot") {
+          showFrame();
+        } else {
+          clearImages();
+          $("empty").textContent =
+            mode === "land"
+              ? "Preview a variation to inspect the selected layer."
+              : "Open the exported scene to pick and measure contact points.";
+        }
+      }
+      function clearImages() {
+        request++;
+        for (const id of ["base", "ref"]) $(id).removeAttribute("src");
+        $("strip").hidden = true;
+        $("empty").hidden = false;
+        $("left").textContent = "";
+        $("right").textContent = "";
+      }
+      function wipe() {
+        const pos = $("wipe").value;
+        $("ref").style.clipPath = "inset(0 " + (100 - pos) + "% 0 0)";
+        $("strip").style.left = pos + "%";
+      }
+      function showFrame() {
+        const result = state[take];
+        if (!result) {
+          clearImages();
+          $("empty").textContent =
+            "Pin a shot and render its checkpoints to compare the frames.";
+          return;
+        }
+        const i =
+            result.frames[Number($("timeline").value)] ?? result.frames[0],
+          version = ++request;
+        const prior =
+          $("compare").value === "previous" &&
+          state.previous?.frames.includes(i);
+        const load = (side, source = take) =>
+          new Promise((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve(img.src);
+            img.onerror = () => reject(Error("Could not load frame " + i));
+            img.src = media("/frame", {
+              frame: i,
+              side,
+              take: source,
+              id: state[source].id,
+            });
+          });
+        Promise.all([
+          load("finished"),
+          prior ? load("finished", "previous") : load("reference"),
+        ])
+          .then(([a, b]) => {
+            if (version !== request) return;
+            $("base").src = a;
+            $("ref").src = b;
+            $("strip").hidden = false;
+            $("empty").hidden = true;
+            $("number").value = i;
+            $("left").textContent = prior
+              ? "Previous approved proof"
+              : "Reference";
+            $("right").textContent = "Flint · frame " + i;
+            wipe();
+          })
+          .catch((e) => {
+            if (version === request) $("status").textContent = e.message;
+          });
+      }
+      function selectTake(name) {
+        take = name;
+        const r = state[name];
+        $("timeline").max = Math.max(0, (r?.frames.length || 0) - 1);
+        $("timeline").value = 0;
+        $("timeline").disabled = !r;
+        $("checkpoints").setAttribute("aria-pressed", name === "proof");
+        $("full").setAttribute("aria-pressed", name === "master");
+        if (view === "shot") showFrame();
+      }
+      function update(s) {
+        state = s;
+        $("compareLabel").hidden = !s.previous;
+        if (!s.previous) $("compare").value = "reference";
+        const c = s.config;
+        if (c) {
+          if (c.pins.village) {
+            $("landFrame").max = c.count - 1;
+            $("landFrame").value = Math.min(
+              Number($("landFrame").value),
+              c.count - 1,
+            );
+          }
+          $("job").value = c.job;
+          $("reference").value = c.reference;
+          $("look").value = c.look;
+          $("points").value = c.points.join(", ");
+        }
+        $("approve").disabled = !s.proof || s.approved === s.proof.id;
+        $("render").disabled = !s.approved;
+        $("proof").disabled = !c;
+        $("full").disabled = !s.master;
+        $("contactSpec").value = c?.contact ? JSON.stringify(c.contact) : "";
+        $("approval").textContent = s.approved
+          ? "Checkpoints approved."
+          : s.proof
+            ? "Awaiting approval."
+            : "";
+        if (s.proof?.checks?.trail)
+          $("approval").textContent +=
+            " Trail clearance passed (" +
+            s.proof.checks.trail.samples +
+            " samples).";
+        if (s.proof?.checks?.contact)
+          $("approval").textContent += " Animated contact passed.";
+        $("movie").hidden = !s.master;
+        $("movie").href = media("/film", {});
+        selectTake(s.master ? "master" : "proof");
+      }
+      function controls(restore = true) {
+        const fern = $("asset").value === "fern",
+          schema = fern ? data.patina : data.controls;
+        $("controls").replaceChildren();
+        for (const [key, def] of Object.entries(schema)) {
+          const label = document.createElement("label"),
+            input = document.createElement("input");
+          label.textContent = def.label + " (" + def.unit + ")";
+          Object.assign(input, {
+            type: "number",
+            min: def.min,
+            max: def.max,
+            step: def.step,
+            value: def.default,
+          });
+          input.dataset.field = key;
+          label.append(input);
+          $("controls").append(label);
+        }
+        $("solo").replaceChildren(
+          ...(fern
+            ? ["beauty", "mask"]
+            : ["beauty", "ridge", "canopy", "mist", "moss"]
+          ).map((v) => new Option(v, v)),
+        );
+        $("frameLabel").hidden = fern;
+        $("apply").hidden = fern;
+        const choices = (data.saved || []).filter(
+          (v) => v.asset === $("asset").value,
+        );
+        $("saved").replaceChildren(
+          new Option("Current controls", ""),
+          ...choices.map(
+            (v) =>
+              new Option(
+                v.solo +
+                  " · frame " +
+                  v.frame +
+                  " · " +
+                  v.variation.slice(0, 7),
+                v.variation,
+              ),
+          ),
+        );
+        if (restore) {
+          try {
+            const saved = JSON.parse(
+              localStorage.getItem("flint-art-" + $("asset").value) || "null",
+            );
+            if (saved)
+              document.querySelectorAll("[data-field]").forEach((el) => {
+                if (el.dataset.field in saved)
+                  el.value = saved[el.dataset.field];
+              });
+          } catch {}
+        }
+      }
+      async function variation(apply) {
+        const recipe = {};
+        document.querySelectorAll("[data-field]").forEach((el) => {
+          if (!el.reportValidity() || el.value === "")
+            throw Error("Check " + el.dataset.field);
+          recipe[el.dataset.field] = Number(el.value);
+        });
+        const obj = await api({
+          action: apply ? "apply" : "variation",
+          recipe,
+          asset: $("asset").value,
+          solo: $("solo").value,
+          frame: Number($("landFrame").value),
+        });
+        localStorage.setItem(
+          "flint-art-" + $("asset").value,
+          JSON.stringify(recipe),
+        );
+        if (apply) {
+          update(obj);
+          viewTab("shot");
+          $("status").textContent =
+            "Variation applied. Render fresh checkpoints.";
+        } else {
+          data.saved = [
+            obj,
+            ...(data.saved || []).filter((v) => v.variation !== obj.variation),
+          ];
+          controls(false);
+          restoreVariation(obj);
+          $("status").textContent = "Variation ready.";
+        }
+      }
+      function restoreVariation(v) {
+        $("saved").value = v.variation;
+        for (const el of document.querySelectorAll("[data-field]"))
+          el.value = v.recipe[el.dataset.field];
+        $("solo").value = v.solo;
+        $("landFrame").value = v.frame;
+        clearImages();
+        $("base").src = media("/variation.png", { id: v.variation });
+        $("empty").hidden = true;
+        $("left").textContent = $("asset").selectedOptions[0].text;
+        $("right").textContent = v.solo;
+        $("recipePath").textContent = "Saved in " + v.path;
+      }
+      $("saved").onchange = () => {
+        const obj = data.saved.find((v) => v.variation === $("saved").value);
+        if (obj) restoreVariation(obj);
+      };
+      document
+        .querySelectorAll("[data-view]")
+        .forEach((b) => (b.onclick = () => viewTab(b.dataset.view)));
+      $("compare").onchange = showFrame;
+      $("timeline").oninput = showFrame;
+      $("wipe").oninput = wipe;
+      $("full").onclick = () => selectTake("master");
+      $("checkpoints").onclick = () => selectTake("proof");
+      $("pin").onclick = () =>
+        work("Checking camera and reference…", async () => {
+          const raw = $("points").value.trim();
+          const frames = raw ? raw.split(/[,\s]+/).map(Number) : null;
+          update(
+            await api({
+              action: "pin",
+              job: $("job").value,
+              reference: $("reference").value,
+              look: $("look").value,
+              frames,
+              contact: $("contactSpec").value.trim()
+                ? JSON.parse($("contactSpec").value)
+                : null,
+              reset: $("repin").checked,
+              mist:
+                state.config?.job === $("job").value &&
+                $("look").value === "natural"
+                  ? state.config.mist
+                  : 0,
+            }),
+          );
+          $("repin").checked = false;
+          $("status").textContent = "Shot pinned.";
+        });
+      for (const [id, msg, done] of [
+        ["proof", "Rendering finished checkpoints…", "Checkpoints ready."],
+        ["approve", "Verifying the proof…", "Proof approved."],
+        ["render", "Rendering the full take in sequence…", "Full take ready."],
+      ])
+        $(id).onclick = () =>
+          work(msg, async () => {
+            update(await api({ action: id, id: state.proof?.id }));
+            $("status").textContent = done;
+          });
+      $("asset").onchange = controls;
+      $("preview").onclick = () =>
+        work("Rendering variation…", () => variation(false));
+      $("apply").onclick = () =>
+        work("Applying landscape to the pinned shot…", () => variation(true));
+      $("openContact").onclick = () =>
+        work("Opening contact viewer…", async () => {
+          const obj = await api({
+            action: "contact",
+            file: $("scene").value,
+            preset: $("preset").value,
+          });
+          $("contactLink").href = obj.url;
+          $("contactLink").hidden = false;
+          $("contactLink").click();
+          $("status").textContent = "Contact viewer ready.";
+        });
+      $("close").onclick = () =>
+        work("Closing…", async () => {
+          await api({ action: "close" });
+          document.querySelector("main").inert = true;
+          $("status").textContent = "Desk closed. You can close this tab.";
+        });
+      (async () => {
+        data = await api({ action: "status" });
+        $("look").replaceChildren(...data.looks.map((v) => new Option(v, v)));
+        $("job").value = data.example;
+        $("scene").value = data.fern;
+        if (data.fern) $("preset").value = "junction-probe";
+        update(data.state);
+        controls();
+        viewTab(initialView === "contact" ? "contact" : "shot");
+      })().catch((e) => {
+        $("status").textContent = e.message;
+      });
+    </script>
+  </body>
+</html>

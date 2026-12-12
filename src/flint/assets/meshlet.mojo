@@ -1332,6 +1332,9 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
     out_mesh.normal_orm_texture = mesh.normal_orm_texture
     out_mesh.orm_texture = mesh.orm_texture
     out_mesh.occlusion_texture = mesh.occlusion_texture
+    out_mesh.base_texcoord = mesh.base_texcoord
+    out_mesh.normal_texcoord = mesh.normal_texcoord
+    out_mesh.metal_rough_texcoord = mesh.metal_rough_texcoord
     out_mesh.occlusion_texcoord = mesh.occlusion_texcoord
     out_mesh.occlusion_strength = mesh.occlusion_strength
     out_mesh.emissive_texture = mesh.emissive_texture
@@ -2164,3 +2167,252 @@ def cull_meshlet_cpu_reference(
     if vy - ml.radius * sec_y > max(Float32(0.0), vz) * tan_half_fov_y:
         return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# Adjacency-Seeded <=64v/124t Packed GPU Meshlets (3 B/tri uint8 micro-indices + 12 B/vert quantized)
+# ---------------------------------------------------------------------------
+
+comptime PACKED_MESHLET_MAX_VERTS: Int = 64
+comptime PACKED_MESHLET_MAX_TRIS: Int = 124
+comptime PACKED_VERTEX_BYTES: Int = 12  # 6B quant16 pos + 2B oct snorm8 normal + 4B f16 UV
+
+
+struct PackedMeshlet(Copyable, Movable):
+    """Nanite/meshoptimizer-parity compact GPU meshlet (`<=64v / <=124t`)."""
+
+    var vertex_offset: Int
+    var vertex_count: Int
+    var micro_index_offset: Int
+    var tri_count: Int
+    var aabb_min: Vec3
+    var aabb_max: Vec3
+    var center: Vec3
+    var radius: Float32
+    var cone_axis: Vec3
+    var cone_sin: Float32
+
+    def __init__(out self):
+        self.vertex_offset = 0
+        self.vertex_count = 0
+        self.micro_index_offset = 0
+        self.tri_count = 0
+        self.aabb_min = Vec3()
+        self.aabb_max = Vec3()
+        self.center = Vec3()
+        self.radius = Float32(0.0)
+        self.cone_axis = Vec3(0.0, 0.0, 1.0)
+        self.cone_sin = Float32(2.0)
+
+
+struct PackedMeshletBuffer(Copyable, Movable):
+    """Packed GPU meshlet payload: `uint32` remap + `uint8` micro-indices (`3 B/tri`) + `12 B/vert` attrs."""
+
+    var meshlets: List[PackedMeshlet]
+    var local_vertex_remap: List[UInt32]
+    var micro_indices: List[UInt8]
+    var quantized_vertices: List[UInt8]
+
+    def __init__(out self):
+        self.meshlets = List[PackedMeshlet]()
+        self.local_vertex_remap = List[UInt32]()
+        self.micro_indices = List[UInt8]()
+        self.quantized_vertices = List[UInt8]()
+
+    def total_payload_bytes(self) -> Int:
+        return len(self.micro_indices) + len(self.quantized_vertices)
+
+
+@always_inline
+def _pack_oct_snorm8(n_in: Vec3) -> Tuple[UInt8, UInt8]:
+    var ln = sqrt(n_in.x * n_in.x + n_in.y * n_in.y + n_in.z * n_in.z)
+    var nx = n_in.x / ln if ln > Float32(1.0e-7) else Float32(0.0)
+    var ny = n_in.y / ln if ln > Float32(1.0e-7) else Float32(1.0)
+    var nz = n_in.z / ln if ln > Float32(1.0e-7) else Float32(0.0)
+    var inv_l1 = Float32(1.0) / max(Float32(1.0e-7), abs(nx) + abs(ny) + abs(nz))
+    var ox = nx * inv_l1
+    var oy = ny * inv_l1
+    if nz < Float32(0.0):
+        var tx = (Float32(1.0) - abs(oy)) * (Float32(1.0) if ox >= Float32(0.0) else Float32(-1.0))
+        var ty = (Float32(1.0) - abs(ox)) * (Float32(1.0) if oy >= Float32(0.0) else Float32(-1.0))
+        ox = tx; oy = ty
+    var qx = max(-127, min(127, Int(ox * Float32(127.0))))
+    var qy = max(-127, min(127, Int(oy * Float32(127.0))))
+    return (UInt8(qx & 0xFF), UInt8(qy & 0xFF))
+
+
+def _pack_f16_le(v: Float32) -> Tuple[UInt8, UInt8]:
+    var h = Float16(v)
+    var bits = bitcast[DType.uint16, 1](SIMD[DType.float16, 1](h))[0]
+    return (UInt8(bits & UInt16(0xFF)), UInt8((bits >> UInt16(8)) & UInt16(0xFF)))
+
+
+def build_packed_meshlets(
+    mesh: NativeMesh,
+    max_verts: Int = PACKED_MESHLET_MAX_VERTS,
+    max_tris: Int = PACKED_MESHLET_MAX_TRIS,
+) -> PackedMeshletBuffer:
+    """Adjacency-seeded `<=64v/124t` meshlet builder emitting `3 B/tri` uint8 micro-indices
+    and `12 B/vert` quantized attributes (4x smaller than 48 B/vert + 12 B/tri)."""
+    var out = PackedMeshletBuffer()
+    var vc = mesh.vertex_count()
+    var fc = len(mesh.indices) // 3
+    if vc == 0 or fc == 0:
+        return out^
+
+    var mv = max(3, min(64, max_verts))
+    var mt = max(1, min(124, max_tris))
+    var has_n = len(mesh.normals) >= vc * 3
+    var has_uv = len(mesh.texcoords) >= vc * 2
+
+    # Build vertex -> incident triangle adjacency for greedy connected cluster growth
+    var v_tris = List[List[Int]](capacity=vc)
+    for _ in range(vc):
+        v_tris.append(List[Int]())
+    for f in range(fc):
+        v_tris[mesh.indices[f * 3]].append(f)
+        v_tris[mesh.indices[f * 3 + 1]].append(f)
+        v_tris[mesh.indices[f * 3 + 2]].append(f)
+
+    var emitted = List[Bool](length=fc, fill=False)
+    var vert_in_cur = List[Int](length=vc, fill=-1)
+    var seed_cursor = 0
+
+    while seed_cursor < fc:
+        while seed_cursor < fc and emitted[seed_cursor]:
+            seed_cursor += 1
+        if seed_cursor >= fc:
+            break
+
+        var cur_verts = List[Int](capacity=mv)
+        var cur_tris = List[Int](capacity=mt)
+        var frontier = List[Int]()
+        frontier.append(seed_cursor)
+
+        while len(cur_tris) < mt:
+            # Pick candidate triangle from frontier maximizing shared vertices in `cur_verts`
+            var best_f = -1
+            var best_score = -1000
+            for fi in range(len(frontier)):
+                var cand = frontier[fi]
+                if emitted[cand]:
+                    continue
+                var new_v = 0
+                var shared = 0
+                for k in range(3):
+                    var gv = mesh.indices[cand * 3 + k]
+                    if vert_in_cur[gv] >= 0:
+                        shared += 1
+                    else:
+                        new_v += 1
+                if len(cur_verts) + new_v > mv:
+                    continue
+                var score = shared * 10 - new_v * 3
+                if score > best_score:
+                    best_score = score
+                    best_f = cand
+            if best_f < 0:
+                break
+            emitted[best_f] = True
+            cur_tris.append(best_f)
+            for k in range(3):
+                var gv = mesh.indices[best_f * 3 + k]
+                if vert_in_cur[gv] < 0:
+                    var lv = len(cur_verts)
+                    vert_in_cur[gv] = lv
+                    cur_verts.append(gv)
+                    for ni in range(len(v_tris[gv])):
+                        var nf = v_tris[gv][ni]
+                        if not emitted[nf]:
+                            frontier.append(nf)
+
+        # Emit packed meshlet metadata + uint8 micro-indices + quantized 12 B/vert payload
+        var ml = PackedMeshlet()
+        ml.vertex_offset = len(out.local_vertex_remap)
+        ml.vertex_count = len(cur_verts)
+        ml.micro_index_offset = len(out.micro_indices)
+        ml.tri_count = len(cur_tris)
+
+        var bmin = Vec3(1.0e9, 1.0e9, 1.0e9)
+        var bmax = Vec3(-1.0e9, -1.0e9, -1.0e9)
+        for li in range(len(cur_verts)):
+            var gv = cur_verts[li]
+            var p = Vec3(mesh.positions[gv * 3], mesh.positions[gv * 3 + 1], mesh.positions[gv * 3 + 2])
+            bmin = Vec3(min(bmin.x, p.x), min(bmin.y, p.y), min(bmin.z, p.z))
+            bmax = Vec3(max(bmax.x, p.x), max(bmax.y, p.y), max(bmax.z, p.z))
+            out.local_vertex_remap.append(UInt32(gv))
+        ml.aabb_min = bmin
+        ml.aabb_max = bmax
+        ml.center = (bmin + bmax) * Float32(0.5)
+        ml.radius = max(Float32(1.0e-5), (bmax - bmin).length() * Float32(0.5))
+
+        var ext = bmax - bmin
+        var inv_x = Float32(65535.0) / max(Float32(1.0e-6), ext.x)
+        var inv_y = Float32(65535.0) / max(Float32(1.0e-6), ext.y)
+        var inv_z = Float32(65535.0) / max(Float32(1.0e-6), ext.z)
+
+        for li in range(len(cur_verts)):
+            var gv = cur_verts[li]
+            var p = Vec3(mesh.positions[gv * 3], mesh.positions[gv * 3 + 1], mesh.positions[gv * 3 + 2])
+            var qx = UInt16(max(0, min(65535, Int((p.x - bmin.x) * inv_x + Float32(0.5)))))
+            var qy = UInt16(max(0, min(65535, Int((p.y - bmin.y) * inv_y + Float32(0.5)))))
+            var qz = UInt16(max(0, min(65535, Int((p.z - bmin.z) * inv_z + Float32(0.5)))))
+            out.quantized_vertices.append(UInt8(qx & UInt16(0xFF)))
+            out.quantized_vertices.append(UInt8((qx >> UInt16(8)) & UInt16(0xFF)))
+            out.quantized_vertices.append(UInt8(qy & UInt16(0xFF)))
+            out.quantized_vertices.append(UInt8((qy >> UInt16(8)) & UInt16(0xFF)))
+            out.quantized_vertices.append(UInt8(qz & UInt16(0xFF)))
+            out.quantized_vertices.append(UInt8((qz >> UInt16(8)) & UInt16(0xFF)))
+            var nrm = Vec3(mesh.normals[gv * 3], mesh.normals[gv * 3 + 1], mesh.normals[gv * 3 + 2]) if has_n else Vec3(0.0, 1.0, 0.0)
+            var oct = _pack_oct_snorm8(nrm)
+            out.quantized_vertices.append(oct[0])
+            out.quantized_vertices.append(oct[1])
+            var u = mesh.texcoords[gv * 2] if has_uv else Float32(0.0)
+            var v = mesh.texcoords[gv * 2 + 1] if has_uv else Float32(0.0)
+            var hu = _pack_f16_le(u)
+            var hv = _pack_f16_le(v)
+            out.quantized_vertices.append(hu[0]); out.quantized_vertices.append(hu[1])
+            out.quantized_vertices.append(hv[0]); out.quantized_vertices.append(hv[1])
+
+        var n_sum = Vec3(0.0, 0.0, 0.0)
+        for ti in range(len(cur_tris)):
+            var f = cur_tris[ti]
+            var i0 = mesh.indices[f * 3]; var i1 = mesh.indices[f * 3 + 1]; var i2 = mesh.indices[f * 3 + 2]
+            out.micro_indices.append(UInt8(vert_in_cur[i0]))
+            out.micro_indices.append(UInt8(vert_in_cur[i1]))
+            out.micro_indices.append(UInt8(vert_in_cur[i2]))
+            var p0 = Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2])
+            var p1 = Vec3(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2])
+            var p2 = Vec3(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2])
+            var cr = (p1 - p0).cross(p2 - p0)
+            if cr.length_squared() > Float32(1.0e-12):
+                n_sum = n_sum + cr.normalized()
+        if n_sum.length_squared() > Float32(1.0e-6):
+            ml.cone_axis = n_sum.normalized()
+            ml.cone_sin = Float32(1.0)
+        out.meshlets.append(ml^)
+
+        for li in range(len(cur_verts)):
+            vert_in_cur[cur_verts[li]] = -1
+
+    return out^
+
+
+def unpack_packed_meshlet_positions(buf: PackedMeshletBuffer, meshlet_idx: Int) -> List[Vec3]:
+    """Dequantize local vertex positions of one `PackedMeshlet` for verification."""
+    var out = List[Vec3]()
+    if meshlet_idx < 0 or meshlet_idx >= len(buf.meshlets):
+        return out^
+    ref ml = buf.meshlets[meshlet_idx]
+    var ext = ml.aabb_max - ml.aabb_min
+    var sx = ext.x / Float32(65535.0)
+    var sy = ext.y / Float32(65535.0)
+    var sz = ext.z / Float32(65535.0)
+    var base = ml.vertex_offset * PACKED_VERTEX_BYTES
+    for i in range(ml.vertex_count):
+        var o = base + i * PACKED_VERTEX_BYTES
+        var qx = Int(buf.quantized_vertices[o]) | (Int(buf.quantized_vertices[o + 1]) << 8)
+        var qy = Int(buf.quantized_vertices[o + 2]) | (Int(buf.quantized_vertices[o + 3]) << 8)
+        var qz = Int(buf.quantized_vertices[o + 4]) | (Int(buf.quantized_vertices[o + 5]) << 8)
+        out.append(Vec3(ml.aabb_min.x + Float32(qx) * sx, ml.aabb_min.y + Float32(qy) * sy, ml.aabb_min.z + Float32(qz) * sz))
+    return out^

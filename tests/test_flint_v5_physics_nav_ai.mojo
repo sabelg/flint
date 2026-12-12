@@ -2644,7 +2644,8 @@ def test_o_v4_anim_8_articulated_ragdoll_pd_zerog_limits_and_rerooting() raises:
     assert_true(chest_stagger_vel < -1.0)
 
     var max_stagger_pitch = Float32(0.0)
-    for _ in range(45):
+    # Check motor recovery while the feet can still support the initial hit.
+    for _ in range(30):
         rag.step(dt_h, 4)
         var knee_angle = rag.joint_hinge_angle(5)
         assert_true(knee_angle >= -0.001 and knee_angle <= 2.36)
@@ -2659,6 +2660,17 @@ def test_o_v4_anim_8_articulated_ragdoll_pd_zerog_limits_and_rerooting() raises:
     ).length()
     assert_true(recovered_chest_err < max_stagger_pitch * 0.45)
     assert_true(rag.pelvis_world_position().y > 0.55)
+    # The full impulse carries the capture point outside the support polygon.
+    # The physical balance controller must allow the body to fall.
+    var lost_support = False
+    var stagger_height = rag.pelvis_world_position().y
+    for _ in range(15):
+        rag.step(dt_h, 4)
+        lost_support = lost_support or rag.balance_lost
+        var knee_angle = rag.joint_hinge_angle(5)
+        assert_true(knee_angle >= -0.001 and knee_angle <= 2.36)
+    assert_true(lost_support)
+    assert_true(rag.pelvis_world_position().y < stagger_height - 0.2)
     rag.clear_obb_colliders()
 
     var rag_zg = _v4_configure_battloid_ragdoll(model)
@@ -3191,6 +3203,113 @@ def test_t5_kcc_local_transform_sync_no_teleport() raises:
     app.shutdown()
 
 
+def test_v_wave1_1d_physics_hardening() raises:
+    var dt = Float32(1.0 / 60.0)
+
+    # 1. Unique static_other(slot) for two separate static Bvh8MeshColliders (zero OTHER_TERRAIN aliasing)
+    var w_mesh = PhysicsWorld(gravity=9.81)
+    var mv_a: List[Vec3] = [
+        Vec3(-4.0, 0.0, -4.0), Vec3(4.0, 0.0, -4.0), Vec3(4.0, 0.0, 4.0), Vec3(-4.0, 0.0, 4.0)
+    ]
+    var mv_b: List[Vec3] = [
+        Vec3(-4.0, 2.0, -4.0), Vec3(4.0, 2.0, -4.0), Vec3(4.0, 2.0, 4.0), Vec3(-4.0, 2.0, 4.0)
+    ]
+    var mt: List[Int32] = [Int32(0), Int32(2), Int32(1), Int32(0), Int32(3), Int32(2)]
+    var mesh_a = w_mesh.add_static_mesh(Bvh8MeshCollider.build(mv_a, mt))
+    var mesh_b = w_mesh.add_static_mesh(Bvh8MeshCollider.build(mv_b, mt))
+    assert_true(mesh_a != mesh_b)
+    var box_a = w_mesh.add_box(Vec3(0.0, 0.6, 0.0), Vec3(0.4, 0.4, 0.4), mass=1.0)
+    var box_b = w_mesh.add_box(Vec3(0.0, 2.6, 0.0), Vec3(0.4, 0.4, 0.4), mass=1.0)
+    w_mesh.rebuild_broadphase()
+    for _ in range(45):
+        w_mesh.step(dt)
+    assert_true(w_mesh.bodies[box_a].pos.y > Float32(0.3) and w_mesh.bodies[box_a].pos.y < Float32(0.6))
+    assert_true(w_mesh.bodies[box_b].pos.y > Float32(2.3) and w_mesh.bodies[box_b].pos.y < Float32(2.6))
+    # Verify cached contacts carry distinct negative static_other(slot) IDs (not aliased to 0)
+    var id_a = w_mesh.body_id(box_a)
+    var id_b = w_mesh.body_id(box_b)
+    var saw_a = False
+    var saw_b = False
+    for ci in range(len(w_mesh.cache.entries)):
+        ref e = w_mesh.cache.entries[ci]
+        if (e.a == id_a and e.b == -(mesh_a + 1)) or (e.b == id_a and e.a == -(mesh_a + 1)):
+            saw_a = True
+        if (e.a == id_b and e.b == -(mesh_b + 1)) or (e.b == id_b and e.a == -(mesh_b + 1)):
+            saw_b = True
+    assert_true(saw_a and saw_b, "two static meshes must map to distinct negative static_other(slot) IDs")
+
+    # 2. Post-gravity CCD: high-gravity sphere starting from v=0 catches thin floor on tick 1 without tunneling
+    var w_g = PhysicsWorld(gravity=5000.0)
+    _ = w_g.add_box(Vec3(0.0, -0.02, 0.0), Vec3(10.0, 0.02, 10.0), mass=0.0)
+    var fall_s = w_g.add_sphere(Vec3(0.0, 0.5, 0.0), Float32(0.1), mass=1.0)
+    w_g.bodies[fall_s].enable_ccd = True
+    w_g.rebuild_broadphase()
+    w_g.step(dt)
+    assert_true(w_g.bodies[fall_s].pos.y > Float32(0.0), "post-gravity CCD must catch body falling from v=0")
+
+    # 3. Angular CCD against a static Bvh8MeshCollider wall
+    var w_ang = PhysicsWorld(gravity=0.0)
+    var wall_v: List[Vec3] = [
+        Vec3(0.8, -4.0, -4.0), Vec3(0.8, 4.0, -4.0), Vec3(0.8, 4.0, 4.0), Vec3(0.8, -4.0, 4.0)
+    ]
+    var wall_t: List[Int32] = [Int32(0), Int32(2), Int32(1), Int32(0), Int32(3), Int32(2)]
+    _ = w_ang.add_static_mesh(Bvh8MeshCollider.build(wall_v, wall_t))
+    var bar = w_ang.add_box(Vec3(0.0, 0.0, 0.0), Vec3(0.1, 2.0, 0.1), mass=2.0)
+    w_ang.bodies[bar].enable_ccd = True
+    w_ang.bodies[bar].angular_vel = Vec3(0.0, 0.0, -45.0)
+    w_ang.rebuild_broadphase()
+    w_ang.step(dt)
+    # Tip rotated toward +X wall at x=0.8 must be clamped/deflected instead of freely sweeping through
+    assert_true(w_ang.bodies[bar].angular_vel.z > Float32(-30.0), "angular CCD vs static mesh should deflect spin")
+
+    # 4. O(island) wake() wakes only the target island and leaves other sleeping islands asleep
+    var w_wake = PhysicsWorld(gravity=9.81)
+    _ = w_wake.add_box(Vec3(0.0, -0.5, 0.0), Vec3(40.0, 0.5, 40.0), mass=0.0)
+    var ia0 = w_wake.add_box(Vec3(-6.0, 0.5, 0.0), Vec3(0.5, 0.5, 0.5), mass=1.0)
+    var ia1 = w_wake.add_box(Vec3(-6.0, 1.5, 0.0), Vec3(0.5, 0.5, 0.5), mass=1.0)
+    var ib0 = w_wake.add_box(Vec3(6.0, 0.5, 0.0), Vec3(0.5, 0.5, 0.5), mass=1.0)
+    var ib1 = w_wake.add_box(Vec3(6.0, 1.5, 0.0), Vec3(0.5, 0.5, 0.5), mass=1.0)
+    w_wake.rebuild_broadphase()
+    for _ in range(180):
+        w_wake.step(dt)
+    assert_true(
+        w_wake.bodies[ia0].sleep_ticks >= w_wake.sleep_threshold_ticks
+        and w_wake.bodies[ia1].sleep_ticks >= w_wake.sleep_threshold_ticks
+    )
+    assert_true(
+        w_wake.bodies[ib0].sleep_ticks >= w_wake.sleep_threshold_ticks
+        and w_wake.bodies[ib1].sleep_ticks >= w_wake.sleep_threshold_ticks
+    )
+    w_wake.wake(ia0)
+    assert_true(
+        w_wake.bodies[ia0].sleep_ticks == 0 and w_wake.bodies[ia1].sleep_ticks == 0,
+        "target island wakes",
+    )
+    assert_true(
+        w_wake.bodies[ib0].sleep_ticks >= w_wake.sleep_threshold_ticks
+        and w_wake.bodies[ib1].sleep_ticks >= w_wake.sleep_threshold_ticks,
+        "unrelated island stays asleep",
+    )
+
+    # 5. KCC non-Y-up shortest-arc _capsule_rot() & dynamic-body depenetration
+    var kcc_cfg = CharacterControllerConfig()
+    kcc_cfg.up = Vec3(1.0, 0.0, 0.0)
+    var kcc_side = CharacterController(Vec3(0.0, 0.0, 0.0), kcc_cfg)
+    var rotated_up = kcc_side._capsule_rot().rotate(Vec3(0.0, 1.0, 0.0))
+    assert_true((rotated_up - Vec3(1.0, 0.0, 0.0)).length() < Float32(1.0e-4), "shortest-arc _capsule_rot aligns +Y to cfg.up")
+
+    var w_kcc = PhysicsWorld(gravity=0.0)
+    _ = w_kcc.add_box(Vec3(0.0, -0.5, 0.0), Vec3(10.0, 0.5, 10.0), mass=0.0)
+    var dyn_box = w_kcc.add_box(Vec3(0.70, 0.9, 0.0), Vec3(0.5, 0.5, 0.5), mass=5.0)
+    w_kcc.rebuild_broadphase()
+    var kcc_dep = CharacterController(Vec3(0.0, 0.9, 0.0))
+    _ = kcc_dep.move_and_slide(w_kcc, Vec3(0.0, 0.0, 0.0), dt)
+    assert_true(
+        kcc_dep.pos.x < Float32(-0.05) and w_kcc.bodies[dyn_box].linear_vel.x > Float32(0.01),
+        "KCC depenetrates overlapping dynamic body",
+    )
+
+
 def main() raises:
     var t0 = monotonic()
     test_a_snapshot_determinism_queries_triggers_ccd()
@@ -3235,5 +3354,7 @@ def main() raises:
     print("[PASS] (t) v4 phys 5: Aero6DOF ISA/GE/transonic, Cobra, GERWALK hover, 200km LEO RCS & 8-lane MissileBatch8")
     test_t5_kcc_local_transform_sync_no_teleport()
     print("[PASS] (u) Tier 5 PhysicsPlugin KCC LocalTransform Registration & External Sync (No Teleport)")
+    test_v_wave1_1d_physics_hardening()
+    print("[PASS] (v) Wave 1 1D Physics hardening: unique static_other, post-gravity & angular mesh CCD, O(island) wake, KCC rot & dynamic depen")
     var ms = Float64(monotonic() - t0) / 1.0e6
     print("ALL FLINT V5 PHYSICS / KCC / NAVMESH / ORCA / AI / CAMERA / FLANIM_ECS TESTS PASSED in", ms, "ms!")

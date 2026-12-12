@@ -18,6 +18,8 @@ from flint.physics.plugin import CharacterControllerComponent, PhysicsPlugin
 from flint.physics.world import PhysicsWorld
 from flint.render.plugin import MeshRendererComponent
 from flint.scene import GlobalTransform, LocalTransform, TransformPlugin
+from flint.traversal.parkour import ParkourProbeResult, ParkourSolver
+from flint.traversal.plugin import TraversalPlugin
 from performer import physical_performer
 
 comptime DT = Float32(1.0 / 60.0)
@@ -70,6 +72,7 @@ struct Course(Movable):
         self.app.add_plugin(AssetPlugin(loose_root=ASSETS))
         self.app.add_plugin(PhysicsPlugin())
         self.app.add_plugin(AnimPlugin())
+        self.app.add_plugin(TraversalPlugin())
         _ = self.app.register_component[MeshRendererComponent]()
         self.app.startup()
         self.actor = self.app.world.spawn()
@@ -91,6 +94,7 @@ struct Course(Movable):
         _ = self.app.world.insert[LocalTransform](self.actor, LocalTransform(start))
         _ = self.app.world.insert[GlobalTransform](self.actor, GlobalTransform())
         _ = self.app.world.insert[CharacterControllerComponent](self.actor, CharacterControllerComponent(start, config))
+        _ = self.app.world.insert[ParkourSolver](self.actor, ParkourSolver())
         var mesh = AssetRef.from_path("performer.glb", ASSET_KIND_MESH)
         _ = self.app.world.insert[MeshRendererComponent](self.actor, MeshRendererComponent(-1, mesh_ref=mesh^))
         _ = self.app.world.insert[SkeletonComponent](self.actor, SkeletonComponent())
@@ -238,3 +242,15 @@ struct Course(Movable):
             if result.clip_of_state() == clip and result.clip_time >= result.clips[clip].duration - Float32(1e-6):
                 self.pivot_active = False
         self.tick += 1
+
+    def try_parkour(mut self) -> ParkourProbeResult:
+        """Probes the course `wall`/`deck` obstacles ahead of the actor and triggers a vault/mantle if detected."""
+        ref world = self.app.resources.get_ptr[PhysicsWorld]().value()[]
+        ref kc = self.app.world.get_ptr[CharacterControllerComponent](self.actor).value()[]
+        ref lt = self.app.world.get_ptr[LocalTransform](self.actor).value()[]
+        ref ps = self.app.world.get_ptr_mut[ParkourSolver](self.actor).value()[]
+        var fwd = lt.rotation.rotate(Vec3(0.0, 0.0, 1.0))
+        var probe = ps.probe_environment(world, kc.controller, fwd)
+        if probe.detected:
+            _ = ps.begin_action(probe)
+        return probe

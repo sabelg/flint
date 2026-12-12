@@ -1,0 +1,83 @@
+<style>
+body{margin:0;font:16px/1.35 "Work Sans",system-ui,sans-serif;color:var(--paper);background:var(--ground)}body>h1,body>footer{display:none}body>canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none;background:var(--ground)!important}#error:not(:empty){z-index:20}
+:root{--paper:#fff3d9;--ink:#2e4651;--accent:#fd8c65;--ground:#a7d2cb;--shadow:#826f5370;--radius:8px;--title:italic 750 clamp(29px,3.4vw,46px)/.98 Georgia,serif}
+#game{position:fixed;inset:0;pointer-events:none;user-select:none;color:var(--ink)}
+#game *{box-sizing:border-box}#game [hidden]{display:none!important}#game button,#game a{pointer-events:auto}#game button{cursor:pointer;touch-action:none;font:inherit;color:var(--paper);background:var(--ink);border:1px solid var(--ink);border-radius:var(--radius);padding:.6rem .9rem;font-weight:700}#game button:focus-visible,#game a:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+#badge,#orders,#chart{position:absolute;background:var(--paper);border:1px solid var(--ink);border-radius:var(--radius);box-shadow:3px 4px 0 var(--shadow)}#badge{left:max(15px,env(safe-area-inset-left));top:max(15px,env(safe-area-inset-top));padding:13px 18px;max-width:calc(100% - 138px)}#badge a{display:block;font:650 12px/1.2 ui-monospace,monospace;color:var(--ink);text-decoration:underline;text-underline-offset:2px}#badge h2{font:var(--title);letter-spacing:-.045em;margin:5px 0 0}#badge #count{font:650 13px/1.2 ui-monospace,monospace;margin-top:4px}
+#chart{top:max(15px,env(safe-area-inset-top));right:max(15px,env(safe-area-inset-right));width:138px;height:105px;padding:7px}#chart canvas{width:100%;height:100%}
+#orders{left:max(15px,env(safe-area-inset-left));bottom:max(15px,env(safe-area-inset-bottom));padding:13px 16px;max-width:min(440px,60vw)}
+#orders strong{font:720 17px/1.2 system-ui,sans-serif}#hint{margin:4px 0 0;font-size:14px}
+#actions{position:absolute;right:max(15px,env(safe-area-inset-right));bottom:max(15px,env(safe-area-inset-bottom));display:flex;gap:8px;flex-wrap:wrap;justify-content:end;max-width:40%}#action{min-width:5.6rem}
+#pad{display:none;position:absolute;left:max(15px,env(safe-area-inset-left));bottom:max(16px,env(safe-area-inset-bottom));grid-template-columns:repeat(3,44px);grid-template-rows:repeat(2,42px);gap:3px}#pad button{padding:0;background:var(--paper);color:var(--ink);font:700 20px system-ui;border:1px solid var(--ink)}#pad button.pressed{background:var(--accent)}#pad button:first-child{grid-column:2}#pad button:nth-child(2){grid-column:1}
+@media(pointer:coarse),(max-width:680px){#pad{display:grid}#badge{padding:9px 12px;top:10px;left:10px}#badge h2{font-size:27px}#badge #count{font-size:12px}#chart{top:10px;right:10px;width:100px;height:80px}#orders{left:10px;bottom:calc(max(16px,env(safe-area-inset-bottom)) + 99px);max-width:min(92vw,350px);padding:8px 12px}#orders strong{font-size:15px}#hint{font-size:13px;margin:2px 0 0}#actions{bottom:max(18px,env(safe-area-inset-bottom));right:max(10px,env(safe-area-inset-right));max-width:47%;gap:4px}#actions button{padding:9px;min-height:44px}}
+@media(max-height:480px) and (pointer:coarse){#orders{top:10px;left:32%;bottom:auto;max-width:43%}#chart{width:83px;height:65px}#badge{max-width:30%}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}}
+
+/* The three overlays belong to the same printed postal stationery set. */
+#game { --paper:#fff7dc; --ink:#203e49; --accent:#df6651; --radius:3px; }
+#badge, #orders, #chart {
+  border-color:#53656a; border-radius:3px;
+  background:linear-gradient(115deg,#fff9e9,#f2e4be); box-shadow:0 4px 12px #283e4633;
+}
+#badge {border-left:5px solid transparent; background:linear-gradient(115deg,#fff9e9,#f2e4be) padding-box,
+  repeating-linear-gradient(145deg,#c95743 0 9px,#fff1cc 9px 16px,#477689 16px 25px,#fff1cc 25px 32px) border-box;}
+#badge #count {border-top:1px dashed #b9ac8e;padding-top:5px;letter-spacing:.025em}
+#orders {border-left:4px solid #c95743}
+#chart {outline:1px dashed #9c9985;outline-offset:-5px}
+#actions button {background:#234955;box-shadow:inset 0 -3px #152e37,0 2px 5px #142e362b}
+#pad button {border-radius:5px;background:#fff6df;box-shadow:inset 0 -2px #c3b99b}
+#pad button.pressed {background:#efb78c}
+
+</style>
+<section id="game" aria-label="Pocket Post">
+<header id="badge"><a href="./">Flint Art Gallery</a><h2>Pocket Post</h2><div id="count">0 of 3 letters delivered</div></header>
+<div id="chart"><canvas width="288" height="208" aria-label="Village map with the active mailbox and your van"></canvas></div>
+<div id="orders" aria-live="polite"><strong id="objective">Rose Lane</strong><p id="hint">Follow the envelope to the first mailbox.</p></div>
+<div id="actions"><button id="action" type="button">Deliver · E</button><button id="restart" type="button" hidden>Play again</button></div>
+<div id="pad" aria-label="Movement"><button data-dir="up" aria-label="Move up">▲</button><button data-dir="left" aria-label="Move left">◀</button><button data-dir="down" aria-label="Move down">▼</button><button data-dir="right" aria-label="Move right">▶</button></div>
+</section>
+<script>
+window.flintPresentation={maxPixelRatio:1.45,retainFrame:true,mount({canvas,control,read,setView,resume}){
+  const byId=id=>document.getElementById(id),chart=byId('chart').querySelector('canvas'),map=chart.getContext('2d');
+  canvas.setAttribute('aria-label','Miniature seaside village with a coral postal van');
+  const press=new Set(),touches=new Map(),buttons=Array.from(byId('pad').querySelectorAll('button'));
+  const dir={ArrowUp:'up',KeyW:'up',ArrowDown:'down',KeyS:'down',ArrowLeft:'left',KeyA:'left',ArrowRight:'right',KeyD:'right'};
+  function send(){const held=new Set([...press].map(key=>dir[key]).concat([...touches.values()]));
+    control(1,Number(held.has('left'))-Number(held.has('right')));control(2,Number(held.has('down'))-Number(held.has('up')));
+    for(const b of buttons)b.classList.toggle('pressed',held.has(b.dataset.dir));}
+  function clear(){press.clear();touches.clear();send()}
+  function use(){control(3,1);resume()}
+  byId('action').onclick=use;
+  byId('restart').onclick=()=>{clear();control(0,1);resume()};
+  window.addEventListener('keydown',e=>{if(e.metaKey||e.ctrlKey||e.altKey)return;
+    if(dir[e.code]){e.preventDefault();press.add(e.code);send();resume()}
+    if(e.code==='KeyE'&&!e.repeat){e.preventDefault();use()} 
+  });
+  window.addEventListener('keyup',e=>{if(dir[e.code]){e.preventDefault();press.delete(e.code);send()}});
+  for(const button of buttons){button.onpointerdown=e=>{e.preventDefault();button.setPointerCapture(e.pointerId);touches.set(e.pointerId,button.dataset.dir);send();resume()};
+    button.onlostpointercapture=button.onpointercancel=button.onpointerup=e=>{touches.delete(e.pointerId);send()};}
+  window.addEventListener('blur',clear);document.addEventListener('visibilitychange',()=>{if(document.hidden)clear()});
+    const stops=[[-8.98,-1,'Rose Lane','coral'],[8.95,-4.9,'Harbour Market','blue'],[6.15,7.37,'Honey Hill','gold']];
+  const paint=['#ca5144','#33718a','#d1992a'];
+  function pos(x,z){return [(13.4-x)*10.65,(z+10)*10.4]}
+  function draw(x,z,n){
+    map.fillStyle='#ccdbab';map.fillRect(0,0,288,208);map.strokeStyle='#edd7b6';map.lineWidth=18;
+    for(const rx of [-8,0,8]){const [cx]=pos(rx,0);map.beginPath();map.moveTo(cx,0);map.lineTo(cx,208);map.stroke()}
+    for(const rz of [-6.4,0,6.4]){const [,cz]=pos(0,rz);map.beginPath();map.moveTo(0,cz);map.lineTo(288,cz);map.stroke()}
+    for(let i=0;i<3;i++){const [px,pz]=pos(...stops[i]);map.fillStyle=paint[i];map.fillRect(px-7,pz-7,14,14);
+      if(i===n){map.strokeStyle='#243d45';map.lineWidth=3;map.strokeRect(px-11,pz-11,22,22)}}
+    const [px,pz]=pos(x,z);map.beginPath();map.arc(px,pz,7,0,Math.PI*2);map.fillStyle='#213e4c';map.fill();map.lineWidth=3;map.strokeStyle='#fff7db';map.stroke();
+  }
+  let last='',nextMap=0;
+  return {needsRender:()=>true,update(now){
+    const n=read(8)|0,x=read(1),z=read(2),mobile=innerWidth<690;
+    setView([x*.83+4.7, mobile?13.6:9.95,z*.85+(mobile?14.1:11.5)],[x*.83,.33,z*.85]);
+    const dist=n<3?Math.hypot(x-stops[n][0],z-stops[n][1]):0,notice=read(10)>0;
+    const key=[n,dist<2.65,notice].join('/');if(key!==last){last=key;byId('count').textContent=n+' of 3 letters delivered';
+      byId('objective').textContent=n===3?'Route complete':stops[n][2]+' · '+stops[n][3]+' mailbox';
+      byId('hint').textContent=n===3?'All three neighbours have their mail.':dist<2.65?'You’re at the mailbox. Deliver the letter.':notice?'Pull up beside the marked mailbox first.':'Drive with WASD or the arrows. Follow the envelope on the map.';
+      byId('action').hidden=n===3;byId('restart').hidden=n!==3;}
+    if(now>=nextMap){draw(x,z,n);nextMap=now+80}
+  }};
+}};
+</script>

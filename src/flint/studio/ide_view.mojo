@@ -2,7 +2,8 @@
 from std.math import isfinite
 from flint.render.font import SdfFont
 from flint.ui.draw_list import UiDrawList, PRIM_GLYPH
-from flint.studio.ide_grid import IdeGrid, DEFAULT_BG
+from flint.studio.ide_grid import IdeGrid, DEFAULT_BG, WIDE_CONTINUATION
+from flint.studio.ide_pty import IdePty
 
 comptime HEADER = 40
 comptime CW = 9
@@ -150,22 +151,24 @@ def draw_workspace(
         var x = 0
         var top = Float32(HEADER + y * CH)
         while x < grid.cols:
-            var bg = grid.cells[y * grid.cols + x].bg
+            var bg = grid.cell(y, x).bg
             var start = x
             x += 1
-            while x < grid.cols and grid.cells[y * grid.cols + x].bg == bg:
+            while x < grid.cols and grid.cell(y, x).bg == bg:
                 x += 1
             if bg != DEFAULT_BG:
                 has_content = True
                 ui.add_rect(Float32(start * CW), top, Float32((x - start) * CW), CH, ui_color(bg))
         for col in range(grid.cols):
-            var cell = grid.cells[y * grid.cols + col]
+            var cell = grid.cell(y, col)
             var i = y * grid.cols + col
-            if cell.code > 32 or (i < len(marks) and marks[i]):
+            var tail = grid.mark(y, col)
+            if i < len(marks):
+                tail += marks[i]
+            # `WIDE_CONTINUATION` (code 0) is the right half of a wide glyph: nothing to draw.
+            if cell.code > 32 or (cell.code != WIDE_CONTINUATION and tail):
                 has_content = True
-                var cluster = String(chr(cell.code))
-                if i < len(marks):
-                    cluster += marks[i]
+                var cluster = String(chr(cell.code)) + tail
                 ui.add_text(
                     slot,
                     font,
@@ -199,6 +202,70 @@ def draw_workspace(
         )
 
 
+def draw_dockable_terminal_ui(
+    mut ui: UiDrawList,
+    font_slot: Int,
+    font: SdfFont,
+    pty: IdePty,
+    x: Float32,
+    y: Float32,
+    w: Float32,
+    h: Float32,
+    status: String = "",
+    focused: Bool = False,
+):
+    """Non-blocking GPU SDF `UiDrawList` dockable terminal driven by `IdePty.visible_scrollback_lines`."""
+    if w < Float32(64.0) or h < Float32(40.0):
+        return
+    comptime OBS_L0: UInt32 = 0x0D1014
+    comptime OBS_L1: UInt32 = 0x161A20
+    comptime OBS_BORDER: UInt32 = 0x2C3440
+    comptime OBS_EMBER: UInt32 = 0xF59B4C
+    comptime OBS_TXT_PRI: UInt32 = 0xEEF2F7
+    comptime OBS_TXT_SEC: UInt32 = 0xA9B4C4
+    ui.push_clip(Int(x), Int(y), Int(x + w), Int(y + h))
+    var hdr_h = Float32(22.0)
+    ui.add_rect(x, y, w, h, ui_color(OBS_L0))
+    ui.add_rect(x, y, w, hdr_h, ui_color(OBS_L1))
+    ui.add_rect(x, y + hdr_h - Float32(1.0), w, Float32(1.0), ui_color(OBS_EMBER if focused else OBS_BORDER))
+
+    var title = String("Terminal PTY")
+    if status.byte_length() > 0:
+        title += " · " + status
+    elif pty.fd >= 0:
+        title += " · active (" + String(pty.scrollback_count()) + " lines)"
+    else:
+        title += " · idle"
+    if font.valid:
+        ui.add_text(font_slot, font, title, x + Float32(8.0), y + Float32(15.0), Float32(11.0), ui_color(OBS_TXT_PRI))
+    else:
+        ui.add_rect(x + Float32(8.0), y + Float32(6.0), min(w - Float32(16.0), Float32(92.0)), Float32(8.0), ui_color(OBS_TXT_SEC))
+
+    var body_y = y + hdr_h + Float32(4.0)
+    var body_h = max(Float32(16.0), h - hdr_h - Float32(8.0))
+    var line_h = Float32(16.0)
+    var vis_rows = max(1, Int(body_h / line_h))
+    var lines = pty.visible_scrollback_lines(vis_rows)
+    if len(lines) == 0:
+        var empty_msg = status if status.byte_length() > 0 else String("Dockable PTY ready (start_shell).")
+        if font.valid:
+            ui.add_text(font_slot, font, empty_msg, x + Float32(8.0), body_y + Float32(12.0), Float32(11.0), ui_color(OBS_TXT_SEC))
+        else:
+            ui.add_rect(x + Float32(8.0), body_y + Float32(4.0), min(w - Float32(16.0), Float32(110.0)), Float32(7.0), ui_color(OBS_TXT_SEC))
+    else:
+        for i in range(len(lines)):
+            var ly = body_y + Float32(i) * line_h
+            if font.valid:
+                ui.add_text(font_slot, font, lines[i], x + Float32(8.0), ly + Float32(12.0), Float32(11.5), ui_color(OBS_TXT_PRI))
+            else:
+                var rw = min(w - Float32(16.0), Float32(max(4, lines[i].byte_length())) * Float32(6.0))
+                ui.add_rect(x + Float32(8.0), ly + Float32(4.0), rw, Float32(7.0), ui_color(OBS_TXT_PRI))
+    if focused:
+        var caret_y = body_y + Float32(min(max(0, len(lines)), vis_rows - 1)) * line_h
+        ui.add_rect(x + Float32(8.0), caret_y + Float32(2.0), Float32(7.0), Float32(12.0), ui_color(OBS_EMBER))
+    ui.pop_clip()
+
+
 def raster_workspace(
     mut pixels: List[UInt32],
     mut font: SdfFont,
@@ -222,6 +289,9 @@ def raster_workspace(
         if c.code > 126:
             _ = font.ensure(c.code)
     for text in marks:
+        if text:
+            font.ensure_text(text)
+    for text in grid.marks:
         if text:
             font.ensure_text(text)
     for tab in tabs:

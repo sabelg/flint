@@ -28,7 +28,7 @@ Upgrades in Flint v4:
 from std.math import sqrt, floor, isfinite
 from flint.core.detmath import det_exp, det_atan2, det_sin, det_cos, PI
 from flint.core.math import Vec3
-from flint.core.transform import Quat
+from flint.core.transform import Quat, trs
 from flint.core.serial import BlobWriter, BlobReader, fourcc
 from flint.core.ik import cross, dot, safe_normalized, angle_axis
 from flint.assets.model import NativeModel
@@ -51,7 +51,7 @@ comptime RAGDOLL_STEP: Float32 = 1.0 / 120.0
 comptime RAGDOLL_MAX_STEPS: Int = 12
 comptime RAGDOLL_SUBSTEPS: Int = 2
 comptime RAGDOLL_BLOB_TAG: UInt32 = fourcc("RAGD")
-comptime RAGDOLL_BLOB_VERSION: Int = 1
+comptime RAGDOLL_BLOB_VERSION: Int = 2
 
 comptime RAGDOLL_ANIMATED: Int = 0
 comptime RAGDOLL_REACTING: Int = 1
@@ -201,6 +201,7 @@ struct GetupChoice(Copyable, ImplicitlyCopyable, Movable):
 struct Ragdoll(Copyable, Movable):
     var handle: Int
     var nodes: List[Int]       # the model node of each particle (-1: missing)
+    var first_child: List[Int] # pre-indexed first mapped child joint per joint (-1: leaf)
     var mesh: ParticleMesh
     var particle: List[Int]    # each joint's particle in the mesh (-1: missing)
     var weight: List[Float32]  # per joint: how far its bone follows the ragdoll
@@ -229,6 +230,7 @@ struct Ragdoll(Copyable, Movable):
     def __init__(out self):
         self.handle = -1
         self.nodes = List[Int]()
+        self.first_child = List[Int]()
         self.mesh = ParticleMesh()
         self.particle = List[Int]()
         self.weight = List[Float32]()
@@ -256,22 +258,40 @@ struct Ragdoll(Copyable, Movable):
     def bound(self) -> Bool:
         return len(self.nodes) > 0 and self.nodes[0] >= 0
 
+    def _rebuild_first_child(mut self):
+        """Pre-indexes each joint's first mapped child joint for O(1) lookup in `drive`."""
+        var parents = ragdoll_parents()
+        var n = len(self.nodes)
+        var fc = List[Int](length=n, fill=-1)
+        for j in range(min(len(parents), n)):
+            var p = parents[j]
+            if p >= 0 and p < n and self.nodes[j] >= 0 and fc[p] < 0:
+                fc[p] = j
+        self.first_child = fc^
+
     def bind(mut self, mut model: NativeModel, handle: Int):
         """The joints of this model (another model of the same rig keeps the state)."""
         if handle == self.handle:
             return
         self.handle = handle
+        var name_to_node = Dict[String, Int]()
+        for idx in range(len(model.nodes)):
+            if model.nodes[idx].name not in name_to_node:
+                name_to_node[model.nodes[idx].name] = idx
         var names = ragdoll_joints()
-        var nodes = List[Int]()
+        var nodes = List[Int](capacity=len(names))
         for name in names:
-            nodes.append(model.find_node(name))
+            var found = name_to_node.get(name)
+            nodes.append(found.value() if found else -1)
         var same = len(nodes) == len(self.nodes)
         if same:
             for i in range(len(nodes)):
                 if nodes[i] != self.nodes[i]:
                     same = False
         self.nodes = nodes^
-        self.root = model.find_node("Root")
+        var root_found = name_to_node.get(String("Root"))
+        self.root = root_found.value() if root_found else -1
+        self._rebuild_first_child()
         model.ensure_parents()
         if not same:
             self.ready = False
@@ -467,7 +487,8 @@ struct Ragdoll(Copyable, Movable):
 
     def drive(mut self, mut model: NativeModel, placement: Placement):
         """The bones toward the particles, parents first, each by its weight."""
-        var parents = ragdoll_parents()
+        if len(self.first_child) != len(self.nodes):
+            self._rebuild_first_child()
         # Pelvis: its place, then its frame from the spine and the hips.
         var w0 = self.weight[0]
         if w0 > 0 and self.particle[0] >= 0:
@@ -481,12 +502,8 @@ struct Ragdoll(Copyable, Movable):
             if i == 3:
                 self.turn_frame(model, placement, 3, 4, 6, 9, self.weight[3])
                 continue
-            # The bone at joint i points at its first child joint.
-            var child = -1
-            for j in range(len(parents)):
-                if parents[j] == i and self.nodes[j] >= 0:
-                    child = j
-                    break
+            # The bone at joint i points at its first child joint (O(1) pre-indexed).
+            var child = self.first_child[i]
             if child < 0:
                 continue
             var head = model.global_position(self.nodes[i])
@@ -915,6 +932,9 @@ struct ArticulatedRagdoll(Copyable, Movable):
     var obb_colliders: List[RagdollObbCollider]
     var skel_parents: List[Int]
     var skel_topo_order: List[Int]
+    var bone_to_limb: Dict[Int, Int]
+    var node_to_limb: List[Int]
+    var write_bone_to_limb: List[Int]
     var rest_pose: Pose
     var pelvis_rest_global_rot: Quat
     # Environment & solver settings
@@ -928,16 +948,38 @@ struct ArticulatedRagdoll(Copyable, Movable):
     var scale: Float32
     var solver_iterations: Int
     var joint_compliance: Float32
-    # Active-PD motor & root attitude controls
+    # Active-PD motor & physical root-attitude balance controls
     var motor_scale: Float32
     var root_attitude_stiffness: Float32
     var root_attitude_damping: Float32
     var root_attitude_max_torque: Float32
     var target_root_world_rot: Quat
+    var use_physical_balance: Bool
+    var enable_gravity_comp: Bool
+    var balance_fall_radius: Float32
+    var balance_lost: Bool
+    var last_capture_point_err: Float32
+    var enable_self_collision: Bool
+    var self_collision_masks: List[UInt32]
+    var self_collision_contacts: Int
     var is_limp: Bool
     var is_active: Bool
     var still_seconds: Float32
     var steps_taken: Int
+    var drive_on: Bool
+    var drive_from_pos: List[Vec3]
+    var drive_to_pos: List[Vec3]
+    var drive_from_rot: List[Quat]
+    var drive_to_rot: List[Quat]
+    var drive_vel: List[Vec3]
+    var drive_omega: List[Vec3]
+    var drive_strength: List[Float32]
+    var limb_motor: List[Float32]
+    var drive_linear_hz: Float32
+    var drive_angular_hz: Float32
+    var drive_damping_ratio: Float32
+    var drive_max_accel: Float32
+    var drive_max_ang_accel: Float32
 
     def __init__(out self):
         self.limbs = List[ArticulatedLimbDef]()
@@ -945,6 +987,9 @@ struct ArticulatedRagdoll(Copyable, Movable):
         self.obb_colliders = List[RagdollObbCollider]()
         self.skel_parents = List[Int]()
         self.skel_topo_order = List[Int]()
+        self.bone_to_limb = Dict[Int, Int]()
+        self.node_to_limb = List[Int]()
+        self.write_bone_to_limb = List[Int]()
         self.rest_pose = Pose()
         self.pelvis_rest_global_rot = Quat()
         self.gravity = Vec3(0.0, -9.81, 0.0)
@@ -962,13 +1007,98 @@ struct ArticulatedRagdoll(Copyable, Movable):
         self.root_attitude_damping = Float32(32.0)
         self.root_attitude_max_torque = Float32(550.0)
         self.target_root_world_rot = Quat()
+        self.use_physical_balance = True
+        self.enable_gravity_comp = True
+        self.balance_fall_radius = Float32(0.55)
+        self.balance_lost = False
+        self.last_capture_point_err = Float32(0.0)
+        self.enable_self_collision = False
+        self.self_collision_masks = List[UInt32]()
+        self.self_collision_contacts = 0
         self.is_limp = False
         self.is_active = False
         self.still_seconds = Float32(0.0)
         self.steps_taken = 0
+        self.drive_on = False
+        self.drive_from_pos = List[Vec3]()
+        self.drive_to_pos = List[Vec3]()
+        self.drive_from_rot = List[Quat]()
+        self.drive_to_rot = List[Quat]()
+        self.drive_vel = List[Vec3]()
+        self.drive_omega = List[Vec3]()
+        self.drive_strength = List[Float32]()
+        self.limb_motor = List[Float32]()
+        self.drive_linear_hz = Float32(5.0)
+        self.drive_angular_hz = Float32(7.0)
+        self.drive_damping_ratio = Float32(1.0)
+        self.drive_max_accel = Float32(150.0)
+        self.drive_max_ang_accel = Float32(1200.0)
 
     def limb_count(self) -> Int:
         return len(self.limbs)
+
+    def _rebuild_bone_limb_map(mut self):
+        """Rebuilds O(1) bone-node -> limb lookup tables (`bone_to_limb`, `node_to_limb`, `write_bone_to_limb`)."""
+        self.bone_to_limb.clear()
+        var max_bn = -1
+        for i in range(len(self.limbs)):
+            var bn = self.limbs[i].bone_node
+            if bn >= 0:
+                if bn not in self.bone_to_limb:
+                    self.bone_to_limb[bn] = i
+                if bn < 65536 and bn > max_bn:
+                    max_bn = bn
+
+        var n_par = len(self.skel_parents)
+        var w_len = max(n_par, max_bn + 1)
+        if w_len > 65536:
+            w_len = 65536
+        self.write_bone_to_limb = List[Int](length=w_len, fill=-1)
+        for i in range(len(self.limbs)):
+            var bn = self.limbs[i].bone_node
+            if bn >= 0 and bn < w_len:
+                self.write_bone_to_limb[bn] = i
+
+        self.node_to_limb = List[Int](length=n_par, fill=-1)
+        if n_par == 0 or len(self.bone_to_limb) == 0:
+            return
+        var computed = List[Bool](length=n_par, fill=False)
+        if len(self.skel_topo_order) == n_par:
+            for idx in range(n_par):
+                var u = self.skel_topo_order[idx]
+                if u < 0 or u >= n_par:
+                    continue
+                var direct = self.bone_to_limb.get(u)
+                if direct:
+                    self.node_to_limb[u] = direct.value()
+                    computed[u] = True
+                else:
+                    var p = self.skel_parents[u]
+                    if p >= 0 and p < n_par and computed[p]:
+                        self.node_to_limb[u] = self.node_to_limb[p]
+                        computed[u] = True
+                    else:
+                        var cur = p
+                        var guard = 1
+                        while cur >= 0 and cur < n_par and guard < 128:
+                            var anc = self.bone_to_limb.get(cur)
+                            if anc:
+                                self.node_to_limb[u] = anc.value()
+                                break
+                            cur = self.skel_parents[cur]
+                            guard += 1
+                        computed[u] = True
+        else:
+            for u in range(n_par):
+                var cur = u
+                var guard = 0
+                while cur >= 0 and cur < n_par and guard < 128:
+                    var anc = self.bone_to_limb.get(cur)
+                    if anc:
+                        self.node_to_limb[u] = anc.value()
+                        break
+                    cur = self.skel_parents[cur]
+                    guard += 1
 
     def bind_skeleton(mut self, model: NativeModel):
         """Caches the skeleton's topological hierarchy and rest pose for re-rooting & IK."""
@@ -977,6 +1107,7 @@ struct ArticulatedRagdoll(Copyable, Movable):
         self.skel_parents = skel.parents.copy()
         self.skel_topo_order = skel.topo_order.copy()
         self.rest_pose.rest(model)
+        self._rebuild_bone_limb_map()
 
     def add_limb(mut self, limb_def: ArticulatedLimbDef) -> Int:
         """Appends a configured `ArticulatedLimbDef` (root limb first, parents before children)."""
@@ -991,6 +1122,7 @@ struct ArticulatedRagdoll(Copyable, Movable):
         self.states.append(st)
         if idx == 0 and limb_def.bone_node >= 0 and limb_def.bone_node < self.rest_pose.count():
             self.pelvis_rest_global_rot = _pose_global_rot(self.rest_pose, self.skel_parents, limb_def.bone_node)
+        self._rebuild_bone_limb_map()
         return idx
 
     def add_limb_from_model(
@@ -1106,19 +1238,13 @@ struct ArticulatedRagdoll(Copyable, Movable):
         self.still_seconds = Float32(0.0)
 
     def limb_for_bone(self, bone_node: Int) -> Int:
-        """Finds the limb index mapped to `bone_node` (or nearest mapped ancestor bone)."""
-        var cur = bone_node
-        var guard = 0
-        while cur >= 0 and guard < 128:
-            for i in range(len(self.limbs)):
-                if self.limbs[i].bone_node == cur:
-                    return i
-            if cur < len(self.skel_parents):
-                cur = self.skel_parents[cur]
-            else:
-                break
-            guard += 1
-        return -1
+        """Finds the limb index mapped to `bone_node` (or nearest mapped ancestor bone) in O(1)."""
+        if bone_node < 0:
+            return -1
+        if bone_node < len(self.node_to_limb):
+            return self.node_to_limb[bone_node]
+        var direct = self.bone_to_limb.get(bone_node)
+        return direct.value() if direct else -1
 
     def _refresh_inertias(mut self):
         for i in range(len(self.limbs)):
@@ -1131,6 +1257,30 @@ struct ArticulatedRagdoll(Copyable, Movable):
     def set_target_pose(mut self, anim_pose: Pose, root_world_yaw_rad: Float32 = 0.0):
         """Updates every limb's desired Active-PD target joint rotation from `anim_pose`."""
         var q_world_yaw = angle_axis(root_world_yaw_rad, Vec3(0.0, 1.0, 0.0))
+        var n_pose = anim_pose.count()
+        if n_pose > 0 and len(self.skel_topo_order) == n_pose and len(self.skel_parents) == n_pose:
+            var global_rots = List[Quat](length=n_pose, fill=Quat())
+            for idx in range(n_pose):
+                var u = self.skel_topo_order[idx]
+                if u < 0 or u >= n_pose:
+                    continue
+                var p_node = self.skel_parents[u]
+                if p_node >= 0 and p_node < n_pose:
+                    global_rots[u] = global_rots[p_node].multiply(anim_pose.r[u]).normalized()
+                else:
+                    global_rots[u] = anim_pose.r[u].normalized()
+            for i in range(len(self.limbs)):
+                var def_i = self.limbs[i]
+                var u = def_i.bone_node
+                var q_u = global_rots[u] if (u >= 0 and u < n_pose) else Quat()
+                if def_i.parent_limb < 0:
+                    self.target_root_world_rot = q_world_yaw.multiply(q_u).normalized()
+                    self.states[i].target_local_rot = q_u
+                else:
+                    var p_node = self.limbs[def_i.parent_limb].bone_node
+                    var q_p = global_rots[p_node] if (p_node >= 0 and p_node < n_pose) else Quat()
+                    self.states[i].target_local_rot = q_p.conjugate().multiply(q_u).normalized()
+            return
         for i in range(len(self.limbs)):
             var def_i = self.limbs[i]
             var q_u = _pose_global_rot(anim_pose, self.skel_parents, def_i.bone_node)
@@ -1324,37 +1474,209 @@ struct ArticulatedRagdoll(Copyable, Movable):
         )
         self.apply_impulse_at_bone(bone_node, world_impulse, hit_pt)
 
+    def total_com_velocity(self) -> Vec3:
+        var sum_v = Vec3()
+        var sum_m = Float32(0.0)
+        for i in range(len(self.limbs)):
+            var m = self.limbs[i].mass
+            sum_v = sum_v + self.states[i].linear_vel * m
+            sum_m += m
+        if sum_m > Float32(1.0e-5):
+            return sum_v * (Float32(1.0) / sum_m)
+        return Vec3()
+
+    def enable_non_adjacent_self_collisions(mut self):
+        """Enables capsule-vs-capsule self-collision for all non-adjacent limb pairs
+        (excluding self, direct parent/child, and sibling limbs sharing the same parent)."""
+        var n = min(32, len(self.limbs))
+        self.self_collision_masks = List[UInt32](length=len(self.limbs), fill=UInt32(0))
+        for i in range(n):
+            var mask = UInt32(0)
+            var pi = self.limbs[i].parent_limb
+            for j in range(n):
+                if i == j:
+                    continue
+                var pj = self.limbs[j].parent_limb
+                if pi == j or pj == i or (pi >= 0 and pi == pj):
+                    continue
+                mask |= UInt32(1) << UInt32(j)
+            self.self_collision_masks[i] = mask
+        self.enable_self_collision = True
+
+    def set_self_collision_pair(mut self, limb_a: Int, limb_b: Int, enabled: Bool):
+        """Configures whether two limbs (`limb_a`, `limb_b` in `0..31`) collide."""
+        var n = len(self.limbs)
+        if limb_a < 0 or limb_a >= min(32, n) or limb_b < 0 or limb_b >= min(32, n) or limb_a == limb_b:
+            return
+        if len(self.self_collision_masks) != n:
+            self.self_collision_masks = List[UInt32](length=n, fill=UInt32(0))
+        var bit_a = UInt32(1) << UInt32(limb_a)
+        var bit_b = UInt32(1) << UInt32(limb_b)
+        if enabled:
+            self.self_collision_masks[limb_a] |= bit_b
+            self.self_collision_masks[limb_b] |= bit_a
+            self.enable_self_collision = True
+        else:
+            self.self_collision_masks[limb_a] &= ~bit_b
+            self.self_collision_masks[limb_b] &= ~bit_a
+
+    def evaluate_balance_state(mut self) -> Bool:
+        """Evaluates Capture-Point balance against current floor contact support polygon,
+        updating `self.balance_lost` and `self.last_capture_point_err`. Returns `self.balance_lost`."""
+        if not self.use_physical_balance:
+            self.balance_lost = False
+            self.last_capture_point_err = Float32(0.0)
+            return False
+        var n_limbs = len(self.limbs)
+        if n_limbs == 0 or not self.has_floor:
+            self.balance_lost = True
+            self.last_capture_point_err = Float32(1.0e3)
+            return True
+        var n_f = self.floor_normal
+        var grounded_count = 0
+        var support_sum = Vec3()
+        for i in range(n_limbs):
+            var is_g = self.states[i].on_surface
+            if not is_g:
+                var half_s = self.states[i].rotation.rotate(
+                    self.limbs[i].local_axis * (Float32(0.5) * self.limbs[i].length * self.scale)
+                )
+                var r_c = self.limbs[i].radius * self.scale
+                var da = (dot(n_f, self.states[i].com_pos - half_s) - self.floor_offset) - r_c
+                var db = (dot(n_f, self.states[i].com_pos + half_s) - self.floor_offset) - r_c
+                if min(da, db) <= Float32(0.06) * self.scale:
+                    is_g = True
+            if is_g:
+                grounded_count += 1
+                support_sum = support_sum + self.states[i].com_pos
+        if grounded_count == 0:
+            self.balance_lost = True
+            self.last_capture_point_err = Float32(1.0e3)
+            return True
+        var sup_c = support_sum * (Float32(1.0) / Float32(grounded_count))
+        var com = self.total_center_of_mass()
+        var com_v = self.total_com_velocity()
+        var g_mag = max(Float32(0.5), self.gravity.length())
+        var h_com = max(Float32(0.15), dot(com - sup_c, n_f))
+        var omega_inv = sqrt(h_com / g_mag)
+        var cp = com + com_v * omega_inv
+        var d_cp = cp - sup_c
+        var d_cp_horiz = d_cp - n_f * dot(d_cp, n_f)
+        self.last_capture_point_err = d_cp_horiz.length()
+        self.balance_lost = self.last_capture_point_err > self.balance_fall_radius * self.scale
+        return self.balance_lost
+
     def _apply_active_pd_motors(mut self, h: Float32):
         if self.is_limp or self.motor_scale <= Float32(1.0e-5):
             return
 
-        # Optional root attitude gyro/balance PD controller when standing/active
-        if len(self.limbs) > 0 and self.root_attitude_stiffness > Float32(0.0):
-            var kp_r = self.root_attitude_stiffness * self.motor_scale
-            var kd_r = self.root_attitude_damping * self.motor_scale
-            var max_tau_r = self.root_attitude_max_torque * self.motor_scale
-            var err_r = det_quat_to_scaled_angle(
-                self.target_root_world_rot.multiply(self.states[0].rotation.conjugate())
-            )
-            var w_r = self.states[0].angular_vel
-            var denom_r = Float32(1.0) + h * self.states[0].inv_inertia_trans * (kd_r + h * kp_r)
-            var tau_r = (err_r * kp_r - w_r * (kd_r + h * kp_r)) * (Float32(1.0) / denom_r)
-            var tau_r_len = tau_r.length()
-            if tau_r_len > max_tau_r and tau_r_len > Float32(1.0e-6):
-                tau_r = tau_r * (max_tau_r / tau_r_len)
-            self.states[0].angular_vel = self.states[0].angular_vel + self.states[0].apply_world_inv_inertia(
-                tau_r * h, self.limbs[0].local_axis
-            )
+        var n_limbs = len(self.limbs)
+        # 1. Physical ground-reaction root-attitude & COM/Capture-Point balance controller
+        if n_limbs > 0 and self.root_attitude_stiffness > Float32(0.0):
+            var grounded = List[Int]()
+            var support_sum = Vec3()
+            if self.has_floor:
+                var n_f = self.floor_normal
+                for i in range(n_limbs):
+                    var is_g = self.states[i].on_surface
+                    if not is_g:
+                        var half_s = self.states[i].rotation.rotate(
+                            self.limbs[i].local_axis * (Float32(0.5) * self.limbs[i].length * self.scale)
+                        )
+                        var r_c = self.limbs[i].radius * self.scale
+                        var da = (dot(n_f, self.states[i].com_pos - half_s) - self.floor_offset) - r_c
+                        var db = (dot(n_f, self.states[i].com_pos + half_s) - self.floor_offset) - r_c
+                        if min(da, db) <= Float32(0.06) * self.scale:
+                            is_g = True
+                    if is_g:
+                        grounded.append(i)
+                        support_sum = support_sum + self.states[i].com_pos
 
-        # Internal joint PD torque motors (strictly equal-and-opposite action-reaction!)
-        for i in range(len(self.limbs)):
+            var apply_bal = not self.use_physical_balance
+            var cp_lean_corr = Vec3()
+            if self.use_physical_balance:
+                if len(grounded) > 0:
+                    var inv_g = Float32(1.0) / Float32(len(grounded))
+                    var sup_c = support_sum * inv_g
+                    var com = self.total_center_of_mass()
+                    var com_v = self.total_com_velocity()
+                    var g_mag = max(Float32(0.5), self.gravity.length())
+                    var h_com = max(Float32(0.15), dot(com - sup_c, self.floor_normal))
+                    var omega_inv = sqrt(h_com / g_mag)
+                    var cp = com + com_v * omega_inv
+                    var d_cp = cp - sup_c
+                    var d_cp_horiz = d_cp - self.floor_normal * dot(d_cp, self.floor_normal)
+                    self.last_capture_point_err = d_cp_horiz.length()
+                    if self.last_capture_point_err <= self.balance_fall_radius * self.scale:
+                        self.balance_lost = False
+                        apply_bal = True
+                        # Corrective lean torque opposing COM/capture-point drift over support polygon
+                        cp_lean_corr = self.floor_normal.cross(d_cp_horiz) * Float32(-1.2)
+                    else:
+                        self.balance_lost = True
+                else:
+                    self.balance_lost = True
+                    self.last_capture_point_err = Float32(1.0e3)
+
+            if apply_bal:
+                var kp_r = self.root_attitude_stiffness * self.motor_scale
+                var kd_r = self.root_attitude_damping * self.motor_scale
+                var max_tau_r = self.root_attitude_max_torque * self.motor_scale
+                var err_r = det_quat_to_scaled_angle(
+                    self.target_root_world_rot.multiply(self.states[0].rotation.conjugate())
+                ) + cp_lean_corr
+                var w_r = self.states[0].angular_vel
+                var denom_r = Float32(1.0) + h * self.states[0].inv_inertia_trans * (kd_r + h * kp_r)
+                var tau_r = (err_r * kp_r - w_r * (kd_r + h * kp_r)) * (Float32(1.0) / denom_r)
+                var tau_r_len = tau_r.length()
+                if tau_r_len > max_tau_r and tau_r_len > Float32(1.0e-6):
+                    tau_r = tau_r * (max_tau_r / tau_r_len)
+                var j_root = tau_r * h
+                self.states[0].angular_vel = self.states[0].angular_vel + self.states[0].apply_world_inv_inertia(
+                    j_root, self.limbs[0].local_axis
+                )
+                # Equal-and-opposite reaction through grounded support limbs (physical coupling!)
+                if self.use_physical_balance and len(grounded) > 0:
+                    var react_count = 0
+                    for gi in range(len(grounded)):
+                        if grounded[gi] != 0:
+                            react_count += 1
+                    if react_count > 0:
+                        var j_react = j_root * (Float32(-1.0) / Float32(react_count))
+                        for gi in range(len(grounded)):
+                            var g_idx = grounded[gi]
+                            if g_idx != 0:
+                                self.states[g_idx].angular_vel = self.states[g_idx].angular_vel + self.states[g_idx].apply_world_inv_inertia(
+                                    j_react, self.limbs[g_idx].local_axis
+                                )
+
+        # 2. Optional RNEA bottom-up subtree mass/COM for gravity-compensation feedforward
+        var sub_mass = List[Float32](length=n_limbs, fill=Float32(0.0))
+        var sub_mpos = List[Vec3](length=n_limbs, fill=Vec3())
+        if self.enable_gravity_comp and self.gravity.length_squared() > Float32(1.0e-6):
+            for i in range(n_limbs):
+                sub_mass[i] = self.limbs[i].mass
+                sub_mpos[i] = self.states[i].com_pos * self.limbs[i].mass
+            var rev = n_limbs - 1
+            while rev >= 0:
+                var p = self.limbs[rev].parent_limb
+                if p >= 0 and p < n_limbs:
+                    sub_mass[p] += sub_mass[rev]
+                    sub_mpos[p] = sub_mpos[p] + sub_mpos[rev]
+                rev -= 1
+
+        # 3. Internal joint PD torque motors + gravity feedforward (equal-and-opposite action-reaction!)
+        for i in range(n_limbs):
             var def_i = self.limbs[i]
             var p = def_i.parent_limb
-            if p < 0 or p >= len(self.limbs):
+            if p < 0 or p >= n_limbs:
                 continue
-            var kp = def_i.active_stiffness * self.motor_scale
-            var kd = def_i.active_damping * self.motor_scale
-            var max_tau = def_i.max_torque * self.motor_scale
+            var lm = self.motor_scale
+            if i < len(self.limb_motor):
+                lm *= self.limb_motor[i]
+            var kp = def_i.active_stiffness * lm
+            var kd = def_i.active_damping * lm
+            var max_tau = def_i.max_torque * lm
             if (kp <= Float32(0.0) and kd <= Float32(0.0)) or max_tau <= Float32(0.0):
                 continue
 
@@ -1364,6 +1686,11 @@ struct ArticulatedRagdoll(Copyable, Movable):
             var inv_i_eff = self.states[i].inv_inertia_trans + self.states[p].inv_inertia_trans
             var denom = Float32(1.0) + h * inv_i_eff * (kd + h * kp)
             var tau_w = (err_w * kp - w_rel * (kd + h * kp)) * (Float32(1.0) / denom)
+            if self.enable_gravity_comp and sub_mass[i] > Float32(1.0e-5):
+                var pivot_w = self.states[i].com_pos - self.states[i].rotation.rotate(def_i.local_com_offset * self.scale)
+                var com_sub = sub_mpos[i] * (Float32(1.0) / sub_mass[i])
+                var tau_grav = (com_sub - pivot_w).cross(self.gravity * (-sub_mass[i]))
+                tau_w = tau_w + tau_grav * min(Float32(1.0), self.motor_scale)
             var tau_len = tau_w.length()
             if tau_len > max_tau and tau_len > Float32(1.0e-6):
                 tau_w = tau_w * (max_tau / tau_len)
@@ -1457,6 +1784,84 @@ struct ArticulatedRagdoll(Copyable, Movable):
                         var n_w = obb.rotation.rotate(n_loc)
                         self._push_capsule_point_contact(i, sample_w, n_w, face_pen)
 
+        # 3. Configurable limb-vs-limb capsule self-collision resolution
+        if self.enable_self_collision and len(self.self_collision_masks) == len(self.limbs):
+            self._solve_self_collisions()
+
+    def _solve_self_collisions(mut self):
+        var n = min(32, len(self.limbs))
+        for i in range(n):
+            var mask_i = self.self_collision_masks[i]
+            if mask_i == UInt32(0):
+                continue
+            var def_i = self.limbs[i]
+            var half_i = self.states[i].rotation.rotate(def_i.local_axis * (Float32(0.5) * def_i.length * self.scale))
+            var a0 = self.states[i].com_pos - half_i
+            var a1 = self.states[i].com_pos + half_i
+            var ri = def_i.radius * self.scale
+
+            for j in range(i + 1, n):
+                if (mask_i & (UInt32(1) << UInt32(j))) == UInt32(0):
+                    continue
+                var def_j = self.limbs[j]
+                var half_j = self.states[j].rotation.rotate(def_j.local_axis * (Float32(0.5) * def_j.length * self.scale))
+                var b0 = self.states[j].com_pos - half_j
+                var b1 = self.states[j].com_pos + half_j
+                var rj = def_j.radius * self.scale
+                var r_sum = ri + rj
+
+                # Closest points between segments [a0, a1] and [b0, b1]
+                var d1 = a1 - a0
+                var d2 = b1 - b0
+                var r = a0 - b0
+                var a = d1.dot(d1)
+                var e = d2.dot(d2)
+                var f = d2.dot(r)
+                var s: Float32 = Float32(0.0)
+                var t: Float32 = Float32(0.0)
+                if a <= Float32(1.0e-8) and e <= Float32(1.0e-8):
+                    s = Float32(0.0)
+                    t = Float32(0.0)
+                elif a <= Float32(1.0e-8):
+                    t = max(Float32(0.0), min(Float32(1.0), f / e))
+                else:
+                    var c = d1.dot(r)
+                    if e <= Float32(1.0e-8):
+                        s = max(Float32(0.0), min(Float32(1.0), -c / a))
+                    else:
+                        var b = d1.dot(d2)
+                        var denom = a * e - b * b
+                        if denom > Float32(1.0e-8):
+                            s = max(Float32(0.0), min(Float32(1.0), (b * f - c * e) / denom))
+                        var t_nom = b * s + f
+                        if t_nom < Float32(0.0):
+                            t = Float32(0.0)
+                            s = max(Float32(0.0), min(Float32(1.0), -c / a))
+                        elif t_nom > e:
+                            t = Float32(1.0)
+                            s = max(Float32(0.0), min(Float32(1.0), (b - c) / a))
+                        else:
+                            t = t_nom / e
+                var cp_i = a0 + d1 * s
+                var cp_j = b0 + d2 * t
+                var diff = cp_i - cp_j
+                var dist = diff.length()
+                if dist < r_sum:
+                    var normal = (
+                        diff * (Float32(1.0) / dist)
+                        if dist > Float32(1.0e-6)
+                        else Vec3(Float32(1.0), Float32(0.0), Float32(0.0))
+                    )
+                    var pen = r_sum - dist
+                    var wi = self.states[i].inv_mass
+                    var wj = self.states[j].inv_mass
+                    var w_tot = wi + wj
+                    if w_tot > Float32(1.0e-9):
+                        var corr = normal * (pen / w_tot)
+                        self.states[i].com_pos = self.states[i].com_pos + corr * wi
+                        self.states[j].com_pos = self.states[j].com_pos - corr * wj
+                        self.self_collision_contacts += 1
+
     def _solve_joint_constraints(mut self, h: Float32):
         var alpha_h = self.joint_compliance / max(Float32(1.0e-8), h * h)
         for i in range(len(self.limbs)):
@@ -1530,6 +1935,75 @@ struct ArticulatedRagdoll(Copyable, Movable):
         for i in range(len(self.limbs)):
             self.states[i].com_pos = self.states[i].com_pos + com_shift
 
+    def set_world_targets(mut self, pos: List[Vec3], rot: List[Quat], dt: Float32, reset: Bool = False):
+        """Sets each limb's animated world target (CoM `pos[i]`, rotation `rot[i]`) for the next `step(dt)`."""
+        var n = len(self.limbs)
+        if len(pos) < n or len(rot) < n:
+            return
+        if reset or len(self.drive_to_pos) != n:
+            self.drive_from_pos = List[Vec3](length=n, fill=Vec3())
+            self.drive_to_pos = List[Vec3](length=n, fill=Vec3())
+            self.drive_from_rot = List[Quat](length=n, fill=Quat())
+            self.drive_to_rot = List[Quat](length=n, fill=Quat())
+            self.drive_vel = List[Vec3](length=n, fill=Vec3())
+            self.drive_omega = List[Vec3](length=n, fill=Vec3())
+            if len(self.drive_strength) != n:
+                self.drive_strength = List[Float32](length=n, fill=Float32(1.0))
+                self.limb_motor = List[Float32](length=n, fill=Float32(1.0))
+            for i in range(n):
+                self.drive_from_pos[i] = pos[i]
+                self.drive_to_pos[i] = pos[i]
+                self.drive_from_rot[i] = rot[i]
+                self.drive_to_rot[i] = rot[i]
+        else:
+            var inv_dt = Float32(1.0) / dt if dt > Float32(1.0e-6) else Float32(0.0)
+            for i in range(n):
+                self.drive_from_pos[i] = self.drive_to_pos[i]
+                self.drive_from_rot[i] = self.drive_to_rot[i]
+                self.drive_to_pos[i] = pos[i]
+                self.drive_to_rot[i] = rot[i]
+                self.drive_vel[i] = (pos[i] - self.drive_from_pos[i]) * inv_dt
+                var dq = rot[i].multiply(self.drive_from_rot[i].conjugate()).normalized()
+                self.drive_omega[i] = det_quat_to_scaled_angle(dq) * inv_dt
+        self.drive_on = True
+
+    def clear_world_targets(mut self):
+        self.drive_on = False
+
+    def _apply_world_drives(mut self, h: Float32, alpha: Float32):
+        """Implicit mass-normalised PD toward the targets interpolated at `alpha` of the frame."""
+        if not self.drive_on or self.is_limp or len(self.drive_to_pos) != len(self.limbs):
+            return
+        comptime TAU_F32: Float32 = 6.28318530717958647692
+        var wl = TAU_F32 * self.drive_linear_hz
+        var wa = TAU_F32 * self.drive_angular_hz
+        for i in range(len(self.limbs)):
+            var st = self.drive_strength[i] if i < len(self.drive_strength) else Float32(1.0)
+            if st <= Float32(1.0e-4):
+                continue
+            var kl = wl * wl * st
+            var dl = Float32(2.0) * self.drive_damping_ratio * wl * st
+            var ka = wa * wa * st
+            var da = Float32(2.0) * self.drive_damping_ratio * wa * st
+            var tp = self.drive_from_pos[i] + (self.drive_to_pos[i] - self.drive_from_pos[i]) * alpha
+            var tr = self.drive_from_rot[i].nlerp(self.drive_to_rot[i], alpha)
+            var e = tp - self.states[i].com_pos
+            var ev = self.drive_vel[i] - self.states[i].linear_vel
+            var dv = (e * (h * kl) + ev * (h * (dl + h * kl))) * (Float32(1.0) / (Float32(1.0) + h * dl + h * h * kl))
+            var cap = self.drive_max_accel * h
+            var dv_len = dv.length()
+            if dv_len > cap and dv_len > Float32(1.0e-9):
+                dv = dv * (cap / dv_len)
+            self.states[i].linear_vel = self.states[i].linear_vel + dv - self.gravity * (h * min(Float32(1.0), st))
+            var ea = det_quat_to_scaled_angle(tr.multiply(self.states[i].rotation.conjugate()))
+            var ew = self.drive_omega[i] - self.states[i].angular_vel
+            var dw = (ea * (h * ka) + ew * (h * (da + h * ka))) * (Float32(1.0) / (Float32(1.0) + h * da + h * h * ka))
+            var cap_w = self.drive_max_ang_accel * h
+            var dw_len = dw.length()
+            if dw_len > cap_w and dw_len > Float32(1.0e-9):
+                dw = dw * (cap_w / dw_len)
+            self.states[i].angular_vel = self.states[i].angular_vel + dw
+
     def step(mut self, dt: Float32, substeps: Int = 4):
         """Advances 6-DOF articulated rigid-capsule physics by `dt` in `substeps` steps."""
         if not isfinite(dt) or dt <= Float32(0.0) or len(self.limbs) == 0:
@@ -1546,8 +2020,9 @@ struct ArticulatedRagdoll(Copyable, Movable):
         var h = step_dt / Float32(n_sub)
         var inv_h = Float32(1.0) / h
 
-        for _ in range(n_sub):
+        for sub in range(n_sub):
             self._apply_active_pd_motors(h)
+            self._apply_world_drives(h, Float32(sub + 1) / Float32(n_sub))
 
             var lin_keep = max(Float32(0.0), Float32(1.0) - self.linear_damping * h)
             var ang_keep = max(Float32(0.0), Float32(1.0) - self.angular_damping * h)
@@ -1695,34 +2170,61 @@ struct ArticulatedRagdoll(Copyable, Movable):
         model: NativeModel,
         placement: Placement,
     ):
-        """Writes all simulated 6-DOF limb transforms back into `skel.pose` & `world_matrices`."""
+        """Writes all simulated 6-DOF limb transforms back into `skel.pose` & `world_matrices`
+        in a single O(N) topological pass with O(1) pre-indexed bone->limb lookup."""
         skel.ensure_topology(model)
-        if len(self.limbs) == 0:
+        if len(self.limbs) == 0 or skel.node_count == 0:
             return
+        if skel.pose.count() != skel.node_count:
+            skel.pose.resize(skel.node_count)
         var q_place = angle_axis(placement.yaw * DEG, Vec3(0.0, 1.0, 0.0))
         var q_place_inv = q_place.conjugate()
 
-        for i in range(len(self.limbs)):
-            var def_i = self.limbs[i]
-            var u = def_i.bone_node
-            if u < 0 or u >= skel.node_count:
+        var n = skel.node_count
+        var w_len = len(self.write_bone_to_limb)
+        var global_rots = List[Quat](length=n, fill=Quat())
+        for idx in range(n):
+            var u = skel.topo_order[idx]
+            if u < 0 or u >= n:
                 continue
-            var pivot_w = self.states[i].joint_pivot_world(def_i.local_com_offset, self.scale)
-            var pivot_m = placement.to_model(pivot_w)
-            var rot_m = q_place_inv.multiply(self.states[i].rotation).normalized()
-
             var p_node = skel.parents[u]
-            if p_node < 0:
-                if def_i.parent_limb < 0:
-                    skel.pose.t[u] = pivot_m
-                skel.pose.r[u] = rot_m
+            var limb_idx = self.write_bone_to_limb[u] if u < w_len else -1
+            if limb_idx < 0 and u >= w_len:
+                var overflow = self.bone_to_limb.get(u)
+                if overflow:
+                    limb_idx = overflow.value()
+            if limb_idx >= 0 and limb_idx < len(self.limbs):
+                var def_i = self.limbs[limb_idx]
+                var pivot_w = self.states[limb_idx].joint_pivot_world(def_i.local_com_offset, self.scale)
+                var pivot_m = placement.to_model(pivot_w)
+                var rot_m = q_place_inv.multiply(self.states[limb_idx].rotation).normalized()
+                if p_node < 0 or p_node >= n:
+                    if def_i.parent_limb < 0:
+                        skel.pose.t[u] = pivot_m
+                    skel.pose.r[u] = rot_m
+                    global_rots[u] = rot_m
+                else:
+                    var gp_rot = global_rots[p_node]
+                    if def_i.parent_limb < 0:
+                        var gp_pos = Vec3(
+                            skel.world_matrices[p_node].at(0, 3),
+                            skel.world_matrices[p_node].at(1, 3),
+                            skel.world_matrices[p_node].at(2, 3),
+                        )
+                        skel.pose.t[u] = gp_rot.conjugate().rotate(pivot_m - gp_pos)
+                    skel.pose.r[u] = gp_rot.conjugate().multiply(rot_m).normalized()
+                    global_rots[u] = gp_rot.multiply(skel.pose.r[u]).normalized()
             else:
-                var gp_rot = skel.global_rotation(p_node)
-                var gp_pos = skel.global_position(p_node)
-                if def_i.parent_limb < 0:
-                    skel.pose.t[u] = gp_rot.conjugate().rotate(pivot_m - gp_pos)
-                skel.pose.r[u] = gp_rot.conjugate().multiply(rot_m).normalized()
-            skel.update_matrices(model)
+                if p_node < 0 or p_node >= n:
+                    global_rots[u] = skel.pose.r[u].normalized()
+                else:
+                    global_rots[u] = global_rots[p_node].multiply(skel.pose.r[u]).normalized()
+
+            var local = trs(skel.pose.t[u], skel.pose.r[u], skel.pose.s[u])
+            if p_node >= 0 and p_node < n:
+                skel.world_matrices[u] = skel.world_matrices[p_node].multiply(local)
+            else:
+                skel.world_matrices[u] = local^
 
     def pose_in_frame(self, root_pos: Vec3, root_yaw: Float32, base_pose: Pose) -> Pose:
         """Reconstructs a full `Pose` matching the current world ragdoll state when
@@ -1736,6 +2238,42 @@ struct ArticulatedRagdoll(Copyable, Movable):
         var q_root = angle_axis(root_yaw, Vec3(0.0, 1.0, 0.0))
         var q_root_inv = q_root.conjugate()
         var inv_scale = Float32(1.0) / max(Float32(0.01), self.scale)
+
+        if len(self.skel_topo_order) == count and len(self.skel_parents) == count:
+            var w_len = len(self.write_bone_to_limb)
+            var global_rots = List[Quat](length=count, fill=Quat())
+            var global_pos = List[Vec3](length=count, fill=Vec3())
+            for idx in range(count):
+                var u = self.skel_topo_order[idx]
+                if u < 0 or u >= count:
+                    continue
+                var p_node = self.skel_parents[u]
+                var limb_idx = self.write_bone_to_limb[u] if u < w_len else -1
+                if limb_idx < 0 and u >= w_len:
+                    var overflow = self.bone_to_limb.get(u)
+                    if overflow:
+                        limb_idx = overflow.value()
+                if limb_idx >= 0 and limb_idx < len(self.limbs):
+                    var def_i = self.limbs[limb_idx]
+                    var pivot_w = self.states[limb_idx].joint_pivot_world(def_i.local_com_offset, self.scale)
+                    var pivot_m = q_root_inv.rotate(pivot_w - root_pos) * inv_scale
+                    var rot_m = q_root_inv.multiply(self.states[limb_idx].rotation).normalized()
+                    if p_node < 0 or p_node >= count:
+                        if def_i.parent_limb < 0:
+                            out.t[u] = pivot_m
+                        out.r[u] = rot_m
+                    else:
+                        var gp_rot = global_rots[p_node]
+                        if def_i.parent_limb < 0:
+                            out.t[u] = gp_rot.conjugate().rotate(pivot_m - global_pos[p_node])
+                        out.r[u] = gp_rot.conjugate().multiply(rot_m).normalized()
+                if p_node < 0 or p_node >= count:
+                    global_rots[u] = out.r[u].normalized()
+                    global_pos[u] = out.t[u]
+                else:
+                    global_rots[u] = global_rots[p_node].multiply(out.r[u]).normalized()
+                    global_pos[u] = global_pos[p_node] + global_rots[p_node].rotate(out.t[u])
+            return out^
 
         for i in range(len(self.limbs)):
             var def_i = self.limbs[i]
@@ -1753,8 +2291,8 @@ struct ArticulatedRagdoll(Copyable, Movable):
                 out.r[u] = rot_m
             else:
                 var gp_rot = _pose_global_rot(out, self.skel_parents, p_node)
-                var gp_pos = pose_position(out, self.skel_parents, p_node)
                 if def_i.parent_limb < 0:
+                    var gp_pos = pose_position(out, self.skel_parents, p_node)
                     out.t[u] = gp_rot.conjugate().rotate(pivot_m - gp_pos)
                 out.r[u] = gp_rot.conjugate().multiply(rot_m).normalized()
         return out^
@@ -1863,6 +2401,7 @@ struct ArticulatedRagdoll(Copyable, Movable):
         inertial.has_pose = True
         inertial.is_settled = False
         inertial.has_prev_settled = False
+        inertial.quintic_active = False
         self.is_limp = False
         self.is_active = False
 
@@ -1951,11 +2490,22 @@ struct ArticulatedRagdoll(Copyable, Movable):
         w.boolean(self.is_active)
         w.f32(self.still_seconds)
         w.integer(self.steps_taken)
+        # v2: balance, gravity-compensation & self-collision state
+        w.boolean(self.use_physical_balance)
+        w.boolean(self.enable_gravity_comp)
+        w.f32(self.balance_fall_radius)
+        w.boolean(self.balance_lost)
+        w.f32(self.last_capture_point_err)
+        w.boolean(self.enable_self_collision)
+        w.integer(len(self.self_collision_masks))
+        for i in range(len(self.self_collision_masks)):
+            w.u32(self.self_collision_masks[i])
+        w.integer(self.self_collision_contacts)
         w.end()
 
     def deserialize(mut self, mut r: BlobReader) raises:
-        """Restores `ArticulatedRagdoll` from a binary snapshot."""
-        _ = r.enter(RAGDOLL_BLOB_TAG, RAGDOLL_BLOB_VERSION)
+        """Restores `ArticulatedRagdoll` from a binary snapshot (v1 or v2)."""
+        var ver = r.enter(RAGDOLL_BLOB_TAG, RAGDOLL_BLOB_VERSION)
         var n_limbs = r.integer()
         if r.failed or n_limbs < 0 or n_limbs > 4096 or n_limbs > max(0, r.limit() - r.offset) // 125:
             raise Error("ragdoll blob: invalid limb count")
@@ -2063,6 +2613,29 @@ struct ArticulatedRagdoll(Copyable, Movable):
         self.is_active = r.boolean()
         self.still_seconds = r.f32()
         self.steps_taken = r.integer()
+        if ver >= 2:
+            self.use_physical_balance = r.boolean()
+            self.enable_gravity_comp = r.boolean()
+            self.balance_fall_radius = r.f32()
+            self.balance_lost = r.boolean()
+            self.last_capture_point_err = r.f32()
+            self.enable_self_collision = r.boolean()
+            var n_masks = r.integer()
+            if r.failed or n_masks < 0 or n_masks > 4096 or n_masks > max(0, r.limit() - r.offset) // 4:
+                raise Error("ragdoll blob: invalid self_collision_masks count")
+            self.self_collision_masks.clear()
+            for _ in range(n_masks):
+                self.self_collision_masks.append(r.u32())
+            self.self_collision_contacts = r.integer()
+        else:
+            self.use_physical_balance = True
+            self.enable_gravity_comp = True
+            self.balance_fall_radius = Float32(0.55)
+            self.balance_lost = False
+            self.last_capture_point_err = Float32(0.0)
+            self.enable_self_collision = False
+            self.self_collision_masks.clear()
+            self.self_collision_contacts = 0
         r.leave()
 
         for i in range(n_par):
@@ -2092,3 +2665,4 @@ struct ArticulatedRagdoll(Copyable, Movable):
                     raise Error("ragdoll blob: bone_node index out of range")
             elif bn < -1:
                 raise Error("ragdoll blob: negative bone_node index")
+        self._rebuild_bone_limb_map()

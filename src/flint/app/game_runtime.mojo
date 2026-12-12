@@ -14,7 +14,9 @@ that wires a real game:
   read-back + `WaylandWindow.present` otherwise). It also registers the built-in primitive meshes
   scene files refer to (`mesh_id` 0 = unit cube, 1 = unit sphere) when the game has registered none.
 """
+from std.sys.info import CompilationTarget
 from flint.ai.behavior_tree import AiPlugin, register_ai_codecs
+from flint.ai.perception_plugin import PerceptionPlugin
 from flint.anim.plugin import AnimPlugin, register_anim_codecs
 from flint.app.engine_app import (
     EngineApp,
@@ -28,17 +30,24 @@ from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.assets.asset_plugin import AssetPlugin
 from flint.assets.mesh_builder import MeshBuilder
 from flint.audio.plugin import AudioPlugin, register_audio_codecs
+from flint.camera.plugin import CameraPlugin, register_camera_codecs
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.ecs.world import ParallelCommands, World, comp_hash64
+from flint.gameplay.inventory_save import register_gameplay_codecs
+from flint.gameplay.plugin import GameplayPlugin
 from flint.input.plugin import InputPlugin
 from flint.nav.plugin import NavPlugin, register_nav_codecs
+from flint.net.plugin import NetPlugin, register_net_codecs
 from flint.physics.plugin import PhysicsPlugin, register_physics_codecs
+from flint.platform.traits import LIFECYCLE_SURFACE_LOST, LIFECYCLE_SURFACE_RESTORED
+from flint.platform.x11 import X11Window
 from flint.render.material_graph import MaterialAsset
 from flint.render.plugin import RenderPlugin, register_render_codecs
 from flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT, ScalableRenderer
 from flint.render.swapchain_surface import PRESENT_FIFO, PRESENT_MAILBOX
 from flint.scene import ComponentRegistry, TransformPlugin
+from flint.traversal.plugin import TraversalPlugin, register_traversal_codecs
 
 comptime GAME_MESH_CUBE: Int = 0
 """Built-in unit cube (1 m, centred) registered when a game registers no meshes of its own."""
@@ -57,6 +66,9 @@ struct GameRuntimeConfig(Copyable, Movable):
     """Loose asset folder (`assets` by default); mounted packs are read before it."""
     var hot_reload_assets: Bool
     var vsync: Bool
+    var enable_perception: Bool
+    var enable_net: Bool
+    var net_max_clients: Int
 
     def __init__(
         out self,
@@ -69,6 +81,9 @@ struct GameRuntimeConfig(Copyable, Movable):
         asset_root: String = "assets",
         hot_reload_assets: Bool = False,
         vsync: Bool = True,
+        enable_perception: Bool = True,
+        enable_net: Bool = False,
+        net_max_clients: Int = 16,
     ):
         self.title = title
         self.width = width
@@ -79,6 +94,9 @@ struct GameRuntimeConfig(Copyable, Movable):
         self.asset_root = asset_root
         self.hot_reload_assets = hot_reload_assets
         self.vsync = vsync
+        self.enable_perception = enable_perception
+        self.enable_net = enable_net
+        self.net_max_clients = max(1, net_max_clients)
 
 
 def add_game_plugins(mut app: EngineApp, cfg: GameRuntimeConfig):
@@ -90,8 +108,15 @@ def add_game_plugins(mut app: EngineApp, cfg: GameRuntimeConfig):
     app.add_plugin(PhysicsPlugin(gravity=cfg.gravity))
     app.add_plugin(NavPlugin(draw_debug=False))
     app.add_plugin(AiPlugin())
+    if cfg.enable_perception:
+        app.add_plugin(PerceptionPlugin())
     app.add_plugin(AudioPlugin(headless=cfg.headless))
     app.add_plugin(AnimPlugin())
+    app.add_plugin(TraversalPlugin())
+    app.add_plugin(GameplayPlugin())
+    app.add_plugin(CameraPlugin())
+    if cfg.enable_net:
+        app.add_plugin(NetPlugin(max_clients=cfg.net_max_clients))
     app.add_plugin(RenderPlugin(tier=cfg.render_tier, width=cfg.width, height=cfg.height))
     app.add_plugin(GamePresentPlugin(vsync=cfg.vsync))
 
@@ -104,6 +129,10 @@ def register_game_codecs(mut reg: ComponentRegistry):
     register_ai_codecs(reg)
     register_audio_codecs(reg)
     register_anim_codecs(reg)
+    register_gameplay_codecs(reg)
+    register_traversal_codecs(reg)
+    register_camera_codecs(reg)
+    register_net_codecs(reg)
 
 
 struct GamePresentStateResource(Resource, Movable):
@@ -146,6 +175,38 @@ def register_builtin_primitives(mut renderer: ScalableRenderer) -> Bool:
     return True
 
 
+def game_present_backend_for_target() -> String:
+    """Returns the native presentation surface backend selected for the active `CompilationTarget`."""
+    comptime if CompilationTarget.is_macos():
+        return "macos_cocoa_metal"
+    elif CompilationTarget.is_linux():
+        return "linux_wayland_x11_kms"
+    else:
+        return "win32_vulkan_gdi"
+
+
+def attach_x11_window_surface(
+    mut x11: X11Window,
+    mut renderer: ScalableRenderer,
+    width: Int,
+    height: Int,
+    vsync: Bool = True,
+) -> Bool:
+    """Attaches a Vulkan XCB/Xlib swapchain surface to an `X11Window` (fallback to readback if unavailable)."""
+    if not renderer.uses_vulkan():
+        return True
+    var sc = x11.attach_vulkan(
+        renderer.gpu_slot[0].vk,
+        width=width,
+        height=height,
+        prefer_mailbox=not vsync,
+    )
+    if sc.vk_swapchain != 0:
+        return True
+    renderer.gpu_slot[0].deferred_readback = True
+    return False
+
+
 def _sys_game_present(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -181,25 +242,103 @@ def _sys_game_present(
                 st.requested_render_scale = want
                 if gpu.set_render_scale(want):
                     st.applied_render_scale = want
-    if win_res.headless or not win_res.initialized or len(win_res.windows) == 0:
+    if win_res.headless or not win_res.initialized:
         return
-    if not st.attached and not st.attach_failed:
-        var mode = PRESENT_FIFO if st.vsync else PRESENT_MAILBOX
-        if renderer.attach_window_surface(win_res.windows[0], present_mode=mode):
+
+    comptime if CompilationTarget.is_macos():
+        if len(win_res.macos_windows) == 0:
+            return
+        ref mac_win = win_res.macos_windows[0]
+        if not st.attached and not st.attach_failed:
+            if renderer.uses_vulkan():
+                var sc = mac_win.attach_vulkan(
+                    renderer.gpu_slot[0].vk,
+                    width=win_res.width,
+                    height=win_res.height,
+                    prefer_mailbox=not st.vsync,
+                )
+                if sc.vk_swapchain == 0:
+                    renderer.gpu_slot[0].deferred_readback = True
             st.attached = True
-            if renderer.uses_vulkan() and renderer.gpu_slot[0].vk.swapchain == 0:
-                renderer.gpu_slot[0].deferred_readback = True  # no swapchain: present through read-back
-        else:
-            st.attach_failed = True
-    if win_res.resized and win_res.width >= 64 and win_res.height >= 64:
-        _ = renderer.resize(win_res.width, win_res.height)
-    # `RenderPlugin` has drawn this frame by now (this system runs after it). With a zero-copy
-    # swapchain the frame is already on screen; otherwise copy it into the window.
-    if not renderer.surface.is_zero_copy_gpu() and not win_res.windows[0].presents_on_gpu():
-        var px = renderer.readback_pixels()
-        if len(px) >= renderer.width * renderer.height and renderer.width > 0:
-            win_res.windows[0].present(px, renderer.width, renderer.height)
-    st.frames_presented += 1
+        if win_res.resized and win_res.width >= 64 and win_res.height >= 64:
+            _ = renderer.resize(win_res.width, win_res.height)
+            if renderer.uses_vulkan() and mac_win.presents_on_gpu():
+                _ = mac_win.attach_vulkan(
+                    renderer.gpu_slot[0].vk,
+                    width=win_res.width,
+                    height=win_res.height,
+                    prefer_mailbox=not st.vsync,
+                )
+        if not mac_win.presents_on_gpu():
+            var px = renderer.readback_pixels()
+            if len(px) >= renderer.width * renderer.height and renderer.width > 0:
+                mac_win.present_argb(px, renderer.width, renderer.height)
+        st.frames_presented += 1
+    elif CompilationTarget.is_linux():
+        if len(win_res.windows) == 0:
+            return
+        ref lin_win = win_res.windows[0]
+        # Consume display lifecycle events (e.g. KMS VT switch surface loss/restoration).
+        var lc = lin_win.poll_lifecycle_event()
+        while lc.kind != 0:
+            if lc.kind == LIFECYCLE_SURFACE_LOST:
+                st.attached = False
+                st.attach_failed = False
+            elif lc.kind == LIFECYCLE_SURFACE_RESTORED:
+                st.attached = False
+                st.attach_failed = False
+            lc = lin_win.poll_lifecycle_event()
+        if not st.attached and not st.attach_failed:
+            var mode = PRESENT_FIFO if st.vsync else PRESENT_MAILBOX
+            if renderer.attach_window_surface(lin_win, present_mode=mode):
+                st.attached = True
+                if renderer.uses_vulkan() and renderer.gpu_slot[0].vk.swapchain == 0:
+                    if lin_win.using_x11:
+                        _ = attach_x11_window_surface(
+                            lin_win.x11, renderer, win_res.width, win_res.height, vsync=st.vsync
+                        )
+                    if renderer.gpu_slot[0].vk.swapchain == 0:
+                        renderer.gpu_slot[0].deferred_readback = True  # no swapchain: present through read-back
+            else:
+                st.attach_failed = True
+        if win_res.resized and win_res.width >= 64 and win_res.height >= 64:
+            _ = renderer.resize(win_res.width, win_res.height)
+        # `RenderPlugin` has drawn this frame by now (this system runs after it). With a zero-copy
+        # swapchain the frame is already on screen; otherwise copy it into the window.
+        if not renderer.surface.is_zero_copy_gpu() and not lin_win.presents_on_gpu():
+            var px = renderer.readback_pixels()
+            if len(px) >= renderer.width * renderer.height and renderer.width > 0:
+                lin_win.present(px, renderer.width, renderer.height)
+        st.frames_presented += 1
+    else:
+        if len(win_res.win32_windows) == 0:
+            return
+        ref win32_win = win_res.win32_windows[0]
+        if not st.attached and not st.attach_failed:
+            if renderer.uses_vulkan():
+                var sc = win32_win.attach_vulkan(
+                    renderer.gpu_slot[0].vk,
+                    width=win_res.width,
+                    height=win_res.height,
+                    prefer_mailbox=not st.vsync,
+                )
+                if sc.vk_swapchain == 0:
+                    renderer.gpu_slot[0].deferred_readback = True
+            st.attached = True
+        if win_res.resized and win_res.width >= 64 and win_res.height >= 64:
+            _ = renderer.resize(win_res.width, win_res.height)
+            if renderer.uses_vulkan() and win32_win.presents_on_gpu():
+                _ = win32_win.attach_vulkan(
+                    renderer.gpu_slot[0].vk,
+                    width=win_res.width,
+                    height=win_res.height,
+                    prefer_mailbox=not st.vsync,
+                )
+        if not win32_win.presents_on_gpu():
+            var px = renderer.readback_pixels()
+            if len(px) >= renderer.width * renderer.height and renderer.width > 0:
+                win32_win.present_argb(px, renderer.width, renderer.height)
+        st.frames_presented += 1
 
 
 def _find_system_id(app: EngineApp, stage: Int, name: String) -> Int:

@@ -11,6 +11,7 @@ code/build, entity, asset, and Visual Agent Studio catalog from `studio_app.mojo
     follow-up hints for `Space`, `W/E/R`, `Ctrl+K`, `F5..F10`, and `Alt+A`.
 """
 from std.collections import List
+from flint.platform.input import InputState
 from flint.studio.palette import (
     KeyChordEntry,
     KeyChordHud,
@@ -102,6 +103,7 @@ comptime PAL_CMD_PIE_PAUSE: Int = 201
 comptime PAL_CMD_PIE_STEP: Int = 202
 comptime PAL_CMD_PIE_STOP: Int = 203
 comptime PAL_CMD_PIE_EJECT_CAMERA: Int = 204
+comptime PAL_CMD_PIE_TWEAKS: Int = 205
 
 # Workspace Presets (250..259)
 comptime PAL_CMD_WORKSPACE_EDIT: Int = 250
@@ -134,6 +136,7 @@ comptime PAL_CMD_SNAP_VIEW_FRONT: Int = 316
 comptime PAL_CMD_SNAP_VIEW_RIGHT: Int = 317
 comptime PAL_CMD_SNAP_VIEW_TOP: Int = 318
 comptime PAL_CMD_RESCAN_ASSETS: Int = 319
+comptime PAL_CMD_OPEN_SOURCE_EDITOR: Int = 320
 
 # Quick-Spawn Primitives & Objects (400..429)
 comptime PAL_CMD_SPAWN_EMPTY: Int = 400
@@ -163,11 +166,23 @@ comptime PAL_CMD_AGENT_REJECT_STEP: Int = 509
 comptime PAL_CMD_AGENT_PAUSE_RESUME: Int = 510
 comptime PAL_CMD_AGENT_REVERT_LAST_STEP: Int = 511
 comptime PAL_CMD_AGENT_EXIT_TIME_TRAVEL: Int = 512
+comptime PAL_CMD_AGENT_TRUST_WORKSPACE: Int = 513
 
 # RGBMocap Studio (530..539)
 comptime PAL_CMD_MOCAP_OPEN: Int = 530
 comptime PAL_CMD_MOCAP_LOAD_DEMO: Int = 531
 comptime PAL_CMD_MOCAP_EXPORT_BVH: Int = 532
+
+# Bet B/C/D Share, Lookdev, Procedural SDF/Biome & AI Supertools (540..569)
+comptime PAL_CMD_SHARE_HUB: Int = 540
+comptime PAL_CMD_CAPTURE_TURNTABLE_GIF: Int = 541
+comptime PAL_CMD_PUBLISH_WEB: Int = 542
+comptime PAL_CMD_LOOKDEV_STYLIZED_PRESET: Int = 543
+comptime PAL_CMD_SPAWN_SDF_SCULPT: Int = 544
+comptime PAL_CMD_BIOME_SCATTER: Int = 545
+comptime PAL_CMD_FIT_MATERIAL_PHOTO: Int = 546
+comptime PAL_CMD_SCENE_SEMANTIC_AUDIT: Int = 547
+comptime PAL_CMD_OPEN_HERO_LIBRARY: Int = 548
 
 # Chord-only utility actions
 comptime PAL_CMD_OPEN_PALETTE: Int = 600
@@ -255,10 +270,10 @@ def populate_studio_palette(
 
     # ---- File & Scene ----
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_SAVE_SCENE, "Save Scene", "File", "Ctrl+S", ICON_SCENE, "cmd:save", True, True, "Save Scene File Ctrl+S"))
-    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_LOAD_SCENE, "Load Saved Scene", "File", "Ctrl+O", ICON_SCENE, "cmd:load", True, True, "Load Open Scene File"))
-    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_RECOVER_AUTOSAVE, "Recover Autosave", "File", "", ICON_SCENE, "cmd:recover-autosave", True, True, "Restore Interrupted Scene"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_LOAD_SCENE, "Open Scene...", "File", "Ctrl+O", ICON_SCENE, "cmd:load", True, True, "Open Load Saved Scene File Dialog Browse"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_NEW_SCENE, "New Scene", "File", "Ctrl+N", ICON_PLUS, "cmd:new", True, True, "New Empty Scene File"))
-    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_RELOAD_SCENE, "Reload Scene from Disk", "File", "", ICON_REFRESH, "cmd:reload_scene", True, True, "Reload Revert Scene Disk"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_RELOAD_SCENE, "Revert Scene to Saved", "File", "", ICON_REFRESH, "cmd:reload_scene", True, True, "Revert Reload Load Saved Scene Disk"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_RECOVER_AUTOSAVE, "Recover Autosave", "File", "", ICON_REFRESH, "cmd:recover_autosave", True, True, "Recover Autosave Crash Restore Backup"))
 
     # ---- Edit & Hierarchy ----
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_UNDO, "Undo", "Edit", "Ctrl+Z", ICON_REVERT, "cmd:undo", True, can_undo, "Undo Edit Transaction"))
@@ -287,10 +302,11 @@ def populate_studio_palette(
 
     # ---- Play-In-Editor (PIE) ----
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_PLAY, "Play / Resume Scene (PIE)", "Play", "F5", ICON_PLAY, "cmd:pie_play", False, True, "Play Start Resume PIE Simulation F5"))
-    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_PAUSE, "Pause Simulation (PIE)", "Play", "F6", ICON_PAUSE, "cmd:pie_pause", False, pie_active, "Pause PIE Simulation F6"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_PAUSE, "Pause Simulation (PIE)", "Play", "Shift+F6", ICON_PAUSE, "cmd:pie_pause", False, pie_active, "Pause PIE Simulation Shift+F6"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_STEP, "Step Single Frame (PIE)", "Play", "F7", ICON_STEP, "cmd:pie_step", False, True, "Step Frame PIE Simulation F7"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_STOP, "Stop Simulation & Restore", "Play", "Shift+F5", ICON_STOP, "cmd:pie_stop", False, pie_active, "Stop Restore PIE Simulation"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_EJECT_CAMERA, "Eject / Possess Game Camera", "Play", "Shift+F1", ICON_CAMERA, "cmd:pie_eject", False, pie_active, "Eject Possess PIE Camera"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_TWEAKS, "Toggle PIE Tweaks Panel", "Play", "F6", ICON_SNAP, "cmd:pie_tweaks", False, pie_active, "Toggle PIE Tweaks Panel F6"))
 
     # ---- Workspace Presets (All 5) ----
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_WORKSPACE_EDIT, "Workspace: Edit", "Layout", "Ctrl+1", ICON_SCENE, "cmd:ws_edit", False, True, "Workspace Preset Edit Layout"))
@@ -307,7 +323,8 @@ def populate_studio_palette(
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_THEME_CYCLE, "Cycle Studio Theme", "Appearance", "", ICON_SUN, "cmd:theme_cycle", False, True, "Theme Switch Toggle Cycle"))
 
     # ---- Code, Build, NavMesh & View Overlays ----
-    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_TOGGLE_CODE_DRAWER, "Toggle Code & Diff Drawer", "Code", "F8", ICON_CODE, "cmd:code_drawer", False, True, "Code Drawer Editor Source Diff F8"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_TOGGLE_CODE_DRAWER, "Toggle Code & Diff Drawer", "Code", "", ICON_CODE, "cmd:code_drawer", False, True, "Code Drawer Diff Panel Toggle"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_OPEN_SOURCE_EDITOR, "Open Source Editor", "Code", "F8", ICON_CODE, "cmd:source_editor", False, True, "Source Editor Full Screen Code F8"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_BUILD_HOT_RELOAD, "Build & Hot-Reload Plugin", "Build", "Ctrl+B", ICON_REFRESH, "cmd:build_reload", False, has_project, "Build Compile Hot Reload SO Plugin"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_SHOW_DIAGNOSTICS, "Show Compiler Diagnostics", "Code", "", ICON_WARN, "cmd:diagnostics", False, True, "Problems Errors Warnings Diagnostics"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_BAKE_NAVMESH, "Bake NavMesh", "Navigation", "", ICON_GRID, "cmd:bake_nav", True, True, "Bake NavMesh Recast Pathfinding"))
@@ -316,7 +333,7 @@ def populate_studio_palette(
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_TOGGLE_NAVMESH_OVERLAY, "Hide NavMesh Overlay" if show_navmesh else "Show NavMesh Overlay", "View", "", ICON_GRID, "cmd:nav_ov", False, True, "Toggle NavMesh Debug Overlay"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_TOGGLE_COLLIDER_OVERLAY, "Hide Collider Overlay" if show_colliders else "Show Collider Overlay", "View", "", ICON_COLLIDER, "cmd:col_ov", False, True, "Toggle Physics Collider Overlay"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_TOGGLE_GRID_OVERLAY, "Toggle Reference Grid", "View", "", ICON_GRID, "cmd:grid_ov", False, True, "Toggle Viewport Reference Grid"))
-    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_TOGGLE_ORTHO_CAMERA, "Toggle Perspective / Orthographic", "Camera", "5", ICON_CAMERA, "cmd:cam_ortho", False, True, "Toggle Perspective Orthographic Projection"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_TOGGLE_ORTHO_CAMERA, "Toggle Perspective / Orthographic", "Camera", "", ICON_CAMERA, "cmd:cam_ortho", False, True, "Toggle Perspective Orthographic Projection"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_TOGGLE_PERF_SPARKLINE, "Toggle GPU Performance Details", "View", "", ICON_CLOCK, "cmd:perf", False, True, "GPU Perf FPS Sparkline Stats"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_RESET_CAMERA, "Reset Viewport Camera", "Camera", "", ICON_CAMERA, "cmd:cam_reset", False, True, "Reset Orbit Camera Default"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_SNAP_VIEW_FRONT, "Snap Camera: Front View", "Camera", "", ICON_FOCUS_CAM, "cmd:view_front", False, True, "Camera Snap Front View Z"))
@@ -336,7 +353,7 @@ def populate_studio_palette(
     pal.add_item(PaletteItem(PALETTE_ITEM_SPAWN, PAL_CMD_SPAWN_AUDIO, "Spawn Audio Emitter", "Quick Spawn", "", ICON_AUDIO, "spawn:audio", True, True, "Spawn Create Audio Sound Emitter"))
     pal.add_item(PaletteItem(PALETTE_ITEM_SPAWN, PAL_CMD_SPAWN_PHYSICS_BOX, "Spawn Physics RigidBody Box", "Quick Spawn", "", ICON_COLLIDER, "spawn:phys_box", True, True, "Spawn Create Dynamic Physics RigidBody Box"))
     pal.add_item(PaletteItem(PALETTE_ITEM_SPAWN, PAL_CMD_SPAWN_TRIGGER, "Spawn Trigger Volume", "Quick Spawn", "", ICON_COLLIDER, "spawn:trigger", True, True, "Spawn Create Trigger Sensor Volume"))
-    pal.add_item(PaletteItem(PALETTE_ITEM_SPAWN, PAL_CMD_SPAWN_PREFAB, "Spawn Prefab Instance", "Quick Spawn", "", ICON_PREFAB, "spawn:prefab", True, True, "Spawn Instantiate Prefab"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_SPAWN, PAL_CMD_SPAWN_PREFAB, "Spawn Prefab Instance", "Quick Spawn", "", ICON_PREFAB, "spawn:prefab", True, True, "Spawn Instantiate Prefab Last Used Pick flprefab"))
 
     # ---- Visual Agent Studio & Theatre ----
     pal.add_item(PaletteItem(PALETTE_ITEM_AGENT, PAL_CMD_AGENT_SCENE_BUILDER, "Agent: Launch Scene Builder", "Agent Studio", "", ICON_AGENT_SPARK, "agent:scene_builder", False, True, "AI Agent Launch Scene Builder Level Layout"))
@@ -352,6 +369,18 @@ def populate_studio_palette(
     pal.add_item(PaletteItem(PALETTE_ITEM_AGENT, PAL_CMD_AGENT_PAUSE_RESUME, "Agent: Pause / Resume Run", "Agent Studio", "", ICON_PAUSE, "agent:pause", False, True, "AI Agent Pause Resume Execution"))
     pal.add_item(PaletteItem(PALETTE_ITEM_AGENT, PAL_CMD_AGENT_REVERT_LAST_STEP, "Agent: Revert Last Step", "Agent Studio", "", ICON_REVERT, "agent:revert", True, True, "AI Agent Undo Revert Last Step Checkpoint"))
     pal.add_item(PaletteItem(PALETTE_ITEM_AGENT, PAL_CMD_AGENT_EXIT_TIME_TRAVEL, "Agent: Return to Live Tip", "Agent Studio", "", ICON_CLOCK, "agent:live", False, True, "AI Agent Exit Time Travel Scrubber Live"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_AGENT, PAL_CMD_AGENT_TRUST_WORKSPACE, "Agent: Trust Workspace flint.toml Agent", "Agent Studio", "", ICON_CHECK, "agent:trust_workspace", False, True, "AI Agent Trust Workspace flint.toml Custom Command Security"))
+
+    # ---- Share, Lookdev & Procedural Supertools (Bet B/C/D) ----
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_SHARE_HUB, "Share: Open Web & Turntable GIF Hub", "Share", "", ICON_WORLD, "cmd:share_hub", False, True, "Share Hub Publish Web flint-stage Turntable GIF Export"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_CAPTURE_TURNTABLE_GIF, "Share: Capture Turntable GIF", "Share", "", ICON_CAMERA, "cmd:turntable_gif", False, True, "Share Capture Animated Turntable GIF89a Showcase"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PUBLISH_WEB, "Share: Publish <flint-stage> Web Build", "Share", "", ICON_WORLD, "cmd:publish_web", False, True, "Share Publish Single File WebGL2 WASM flint-stage Remix"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_LOOKDEV_STYLIZED_PRESET, "Lookdev: Cycle Stylized Post / 3D LUT Preset", "Lookdev", "", ICON_MATERIAL, "cmd:stylized_post", False, True, "Lookdev Stylized Post Process LUT Ghibli Moebius Comic Kuwahara Crease Ink"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_SPAWN, PAL_CMD_SPAWN_SDF_SCULPT, "Procedural: Spawn SDF CSG Sculpt", "Procedural", "", ICON_CUBE, "spawn:sdf_sculpt", True, True, "Procedural SDF CSG Dual Contouring Sculpt Weathered Mesh"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_BIOME_SCATTER, "Procedural: Run Biome Scatter Pass", "Procedural", "", ICON_FOLIAGE, "cmd:biome_scatter", True, True, "Procedural Biome Scatter Foliage Rocks Trees Poisson Disk"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_FIT_MATERIAL_PHOTO, "Material: Fit Procedural PBR from Swatch / Photo", "Lookdev", "", ICON_MATERIAL, "cmd:fit_material", True, has_selection, "Material Fit Differentiable PBR Recipe Photo Image Swatch"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_AGENT, PAL_CMD_SCENE_SEMANTIC_AUDIT, "AI: Run Semantic Scene Health Audit", "Agent Studio", "", ICON_EYE, "agent:semantic_audit", False, True, "AI Semantic Scene Health Audit Floating Penetrations Grounding"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_OPEN_HERO_LIBRARY, "Assets: Open CC0 Hero Prop, Foliage & Material Library", "Assets", "", ICON_FOLIAGE, "cmd:hero_library", False, True, "CC0 Hero Library Props Foliage Materials ArchKit SubD Botany PBR"))
 
     # ---- RGBMocap Studio ----
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_MOCAP_OPEN, "MoCap: Open RGBMocap Studio", "MoCap", "", ICON_CAMERA, "mocap:open", False, True, "MoCap RGBMocap Video Motion Capture GEM-X SOMA Skeleton Panel"))
@@ -452,9 +481,10 @@ def studio_chord_spec(
 
     if key == "f5" or key == "f6" or key == "f7" or key == "f8" or key == "f9" or key == "f10":
         out.append(KeyChordEntry("F5", "Play / Stop PIE", PAL_CMD_PIE_PLAY))
-        out.append(KeyChordEntry("F6", "Pause / Resume PIE", PAL_CMD_PIE_PAUSE))
+        out.append(KeyChordEntry("S-F6", "Pause / Resume PIE", PAL_CMD_PIE_PAUSE))
+        out.append(KeyChordEntry("F6", "Toggle PIE Tweaks", PAL_CMD_PIE_TWEAKS))
         out.append(KeyChordEntry("F7", "Step Frame", PAL_CMD_PIE_STEP))
-        out.append(KeyChordEntry("F8", "Code & Diff Drawer", PAL_CMD_TOGGLE_CODE_DRAWER))
+        out.append(KeyChordEntry("F8", "Source Editor", PAL_CMD_OPEN_SOURCE_EDITOR))
         out.append(KeyChordEntry("S-F1", "Eject Camera", PAL_CMD_PIE_EJECT_CAMERA))
         out.append(KeyChordEntry("C-B", "Build & Hot-Reload", PAL_CMD_BUILD_HOT_RELOAD))
         return out^
@@ -496,3 +526,26 @@ def begin_studio_chord(
         return False
     hud.begin_chord(trigger_key, entries^)
     return True
+
+
+def studio_chord_key_label(input: InputState) -> String:
+    """Names the first non-modifier key pressed this frame the way `KeyChordEntry.second_key` spells it
+    (`"1"`, `"F"`, `"F8"`, `"Esc"`); any other key is `"?"` (it cancels the chord). Empty when no key was pressed."""
+    var other = False
+    for k in range(512):
+        if not input.key_pressed(k):
+            continue
+        if k >= 340 and k <= 347:  # Shift / Ctrl / Alt / Super never complete a chord
+            continue
+        if k >= 48 and k <= 57:
+            return String(k - 48)
+        if k >= 320 and k <= 329:  # keypad digits
+            return String(k - 320)
+        if k >= 65 and k <= 90:
+            return chr(k)
+        if k >= 290 and k <= 301:
+            return "F" + String(k - 289)
+        if k == 256:
+            return "Esc"
+        other = True
+    return String("?") if other else String("")

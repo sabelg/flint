@@ -19,14 +19,20 @@ Scheduler safety rules:
   participates in the conflict check exactly like component bits.
 - Every system runs inside its own profiler zone (named after the system) when the app profiler is on.
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.ffi import external_call
 from std.math import isfinite, min, max
 from std.sys import size_of
 from std.time import monotonic
+from flint.app.mod_sandbox import (
+    ModManifest,
+    ModSandboxVm,
+    TRAP_NONE,
+    WasmVal,
+)
 from flint.core.crash import install_crash_handler
-from flint.core.ecs import run_parallel_ctx
-from flint.core.jobs import JobPool, MAX_DEPENDENTS, NO_JOB, default_worker_count
+from flint.core.jobs import JobPool, NO_JOB, default_worker_count, run_parallel_ctx
+from flint.core.memory import FrameArenas, memory_check_budgets
 from flint.core.profiler import ProfileTimeline, Profiler, ZONE_NONE, profile_ticks
 from flint.core.rng import DetRng
 from flint.ecs.world import (
@@ -106,7 +112,7 @@ struct Resources(Movable):
         self.index_vals = List[Int]()
 
     def __deinit__(deinit self):
-        for i in range(len(self.slots)):
+        for i in range(len(self.slots) - 1, -1, -1):
             self.slots[i].drop_value()
             if self.slots[i].ptr != 0:
                 external_call["free", NoneType](self.slots[i].ptr)
@@ -230,12 +236,38 @@ struct Resources(Movable):
             var idx = self.find_index(before.resource_id)
             if idx >= 0:
                 ref now = self.slots[idx]
-                if now.byte_size == before.byte_size and now.ptr != 0:
-                    _ = external_call["memcpy", Int](now.ptr, before.ptr, before.byte_size)
+                if not now.is_pod or now.has_drop:
+                    now.drop_value()
+                    now.has_drop = False
+                    now.is_pod = True
+                    now.drop_fn = _noop_res_drop
+                if (
+                    now.byte_size == before.byte_size
+                    and now.ptr != 0
+                    and (before.byte_size == 0 or before.ptr != 0)
+                ):
+                    if before.byte_size > 0:
+                        _ = external_call["memcpy", Int](now.ptr, before.ptr, before.byte_size)
                 else:
                     # Reuse the owned checkpoint allocation even under memory pressure.
                     swap(now.ptr, before.ptr)
                     swap(now.byte_size, before.byte_size)
+            else:
+                # Re-insert a POD resource that was removed during the failed transition.
+                var new_idx = len(self.slots)
+                self.slots.append(
+                    _ResourceSlot(
+                        before.resource_id,
+                        before.ptr,
+                        before.byte_size,
+                        False,
+                        True,
+                        _noop_res_drop,
+                    )
+                )
+                before.ptr = 0
+                before.byte_size = 0
+                self._index_insert(before.resource_id, new_idx)
 
     def byte_size_of(self, res_id: UInt64) -> Int:
         var idx = self.find_index(res_id)
@@ -473,10 +505,13 @@ struct SystemDescriptor(Copyable, Movable):
     var exclusive: Bool
     var user_ctx: Int
     var explicit_after: List[Int]
+    var explicit_after_names: List[String]
+    var explicit_before_names: List[String]
     var res_reads: List[UInt64]
     var res_writes: List[UInt64]
     var run_when_paused: Bool
     var profile_zone: Int
+    var plugin_tag: String
 
 
 struct _CompiledNode(Copyable, Movable):
@@ -493,17 +528,96 @@ struct _CompiledNode(Copyable, Movable):
         self.dependents = copy.dependents.copy()
 
 
+@always_inline
+def _min_heap_push(mut heap: List[Int], val: Int):
+    heap.append(val)
+    var i = len(heap) - 1
+    while i > 0:
+        var p = (i - 1) >> 1
+        if heap[p] <= heap[i]:
+            break
+        var tmp = heap[p]
+        heap[p] = heap[i]
+        heap[i] = tmp
+        i = p
+
+
+@always_inline
+def _min_heap_pop(mut heap: List[Int]) -> Int:
+    var top = heap[0]
+    var last = heap.pop()
+    var n = len(heap)
+    if n > 0:
+        heap[0] = last
+        var i = 0
+        while True:
+            var l = (i << 1) + 1
+            var r = l + 1
+            var sm = i
+            if l < n and heap[l] < heap[sm]:
+                sm = l
+            if r < n and heap[r] < heap[sm]:
+                sm = r
+            if sm == i:
+                break
+            var tmp = heap[i]
+            heap[i] = heap[sm]
+            heap[sm] = tmp
+            i = sm
+    return top
+
+
+@always_inline
+def _bm_test(bm: List[UInt64], row: Int, col: Int, words: Int) -> Bool:
+    return (bm[row * words + (col >> 6)] & (UInt64(1) << UInt64(col & 63))) != 0
+
+
+@always_inline
+def _bm_set(mut bm: List[UInt64], row: Int, col: Int, words: Int):
+    bm[row * words + (col >> 6)] |= UInt64(1) << UInt64(col & 63)
+
+
+@always_inline
+def _bm_or_row(mut bm: List[UInt64], dst_row: Int, src_row: Int, words: Int):
+    var d_off = dst_row * words
+    var s_off = src_row * words
+    for w in range(words):
+        bm[d_off + w] |= bm[s_off + w]
+
+
+def _kahn_topo_order(n: Int, adj: List[List[Int]], indeg_in: List[Int]) -> List[Int]:
+    var indeg = indeg_in.copy()
+    var heap = List[Int](capacity=n)
+    for i in range(n):
+        if indeg[i] == 0:
+            _min_heap_push(heap, i)
+    var order = List[Int](capacity=n)
+    while len(heap) > 0:
+        var u = _min_heap_pop(heap)
+        order.append(u)
+        for e in range(len(adj[u])):
+            var v = adj[u][e]
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                _min_heap_push(heap, v)
+    return order^
+
+
 struct _StageGraph(Movable):
     var systems: List[SystemDescriptor]
     var compiled_nodes: List[_CompiledNode]
     var dirty: Bool
     var relay_count: Int
+    var has_cycle: Bool
+    var compile_error: String
 
     def __init__(out self):
         self.systems = List[SystemDescriptor]()
         self.compiled_nodes = List[_CompiledNode]()
         self.dirty = True
         self.relay_count = 0
+        self.has_cycle = False
+        self.compile_error = String()
 
     @staticmethod
     def _conflicts(a: SystemDescriptor, b: SystemDescriptor) -> Bool:
@@ -523,124 +637,178 @@ struct _StageGraph(Movable):
             return True
         return False
 
+    def _record_cycle_error(mut self, order: List[Int]):
+        var n = len(self.systems)
+        var placed = List[Bool](length=n, fill=False)
+        for i in range(len(order)):
+            placed[order[i]] = True
+        var msg = String("Schedule cycle detected involving systems: ")
+        var first = True
+        for i in range(n):
+            if not placed[i]:
+                if not first:
+                    msg += ", "
+                msg += self.systems[i].name
+                first = False
+        self.has_cycle = True
+        self.compile_error = msg^
+        self.compiled_nodes.clear()
+        self.dirty = False
+        print("[Flint Schedule] ERROR:", self.compile_error)
+
+    def compile_checked(mut self) raises:
+        self.compile()
+        if self.has_cycle:
+            raise Error(self.compile_error)
+
     def compile(mut self):
         if not self.dirty:
             return
         self.compiled_nodes.clear()
         self.relay_count = 0
+        self.has_cycle = False
+        self.compile_error = String()
         var n = len(self.systems)
         if n == 0:
             self.dirty = False
             return
 
-        # Step 1: Build combined dependency graph over 0..n-1 with explicit dependencies taking
-        # precedence and registration-order R/W & W/W conflict edges included before topological sort.
-        var explicit_adj = List[List[Int]](capacity=n)
-        var indegree = List[Int](length=n, fill=0)
-        var step1_reach = List[Bool](length=n * n, fill=False)
+        var words = (n + 63) >> 6
+        var id_to_idx = Dict[Int, Int]()
         for i in range(n):
-            explicit_adj.append(List[Int]())
+            id_to_idx[self.systems[i].id] = i
+
+        # Step 1: Build explicit dependency graph and verify acyclicity via Kahn's algorithm.
+        var exp_adj = List[List[Int]](capacity=n)
+        var exp_indeg = List[Int](length=n, fill=0)
+        var exp_edges = List[UInt64](length=n * words, fill=0)
+        for i in range(n):
+            exp_adj.append(List[Int]())
             self.compiled_nodes.append(_CompiledNode(i))
 
         for j in range(n):
             for k in range(len(self.systems[j].explicit_after)):
                 var target_id = self.systems[j].explicit_after[k]
+                var hit = id_to_idx.get(target_id)
+                if not hit:
+                    continue
+                var i = hit.value()
+                if i == j:
+                    self._record_cycle_error(List[Int]())
+                    return
+                if not _bm_test(exp_edges, i, j, words):
+                    _bm_set(exp_edges, i, j, words)
+                    exp_adj[i].append(j)
+                    exp_indeg[j] += 1
+            for k in range(len(self.systems[j].explicit_after_names)):
+                ref target_name = self.systems[j].explicit_after_names[k]
                 for i in range(n):
-                    if i != j and self.systems[i].id == target_id:
-                        var dup = False
-                        for e in range(len(explicit_adj[i])):
-                            if explicit_adj[i][e] == j:
-                                dup = True
-                                break
-                        if not dup:
-                            explicit_adj[i].append(j)
-                            indegree[j] += 1
-                            step1_reach[i * n + j] = True
-                        break
+                    if self.systems[i].name != target_name:
+                        continue
+                    if i == j:
+                        self._record_cycle_error(List[Int]())
+                        return
+                    if not _bm_test(exp_edges, i, j, words):
+                        _bm_set(exp_edges, i, j, words)
+                        exp_adj[i].append(j)
+                        exp_indeg[j] += 1
+            for k in range(len(self.systems[j].explicit_before_names)):
+                ref target_name = self.systems[j].explicit_before_names[k]
+                for i in range(n):
+                    if self.systems[i].name != target_name:
+                        continue
+                    if i == j:
+                        self._record_cycle_error(List[Int]())
+                        return
+                    if not _bm_test(exp_edges, j, i, words):
+                        _bm_set(exp_edges, j, i, words)
+                        exp_adj[j].append(i)
+                        exp_indeg[i] += 1
 
-        # Transitive closure of explicit edges so conflict edges never reverse or cycle against them.
-        for mid in range(n):
-            for u in range(n):
-                if step1_reach[u * n + mid]:
-                    for v in range(n):
-                        if step1_reach[mid * n + v]:
-                            step1_reach[u * n + v] = True
+        var exp_order = _kahn_topo_order(n, exp_adj, exp_indeg)
+        if len(exp_order) < n:
+            self._record_cycle_error(exp_order)
+            return
 
-        # Add registration-order conflict edges (i < j) unless j is already ordered before i.
+        # Step 2: Bit-parallel explicit reachability in reverse topological order (O(E * N/64)).
+        var exp_desc = List[UInt64](length=n * words, fill=0)
+        for idx in range(n - 1, -1, -1):
+            var u = exp_order[idx]
+            for e in range(len(exp_adj[u])):
+                var v = exp_adj[u][e]
+                _bm_set(exp_desc, u, v, words)
+                _bm_or_row(exp_desc, u, v, words)
+
+        # Step 3: Combine explicit edges with registration-order conflict edges (i < j) that do
+        # not contradict explicit precedence, then sort via Kahn's algorithm.
+        var comb_adj = List[List[Int]](capacity=n)
+        var comb_indeg = exp_indeg.copy()
+        for i in range(n):
+            comb_adj.append(exp_adj[i].copy())
         for i in range(n):
             for j in range(i + 1, n):
                 if Self._conflicts(self.systems[i], self.systems[j]):
-                    if not step1_reach[j * n + i] and not step1_reach[i * n + j]:
-                        explicit_adj[i].append(j)
-                        indegree[j] += 1
-                        for u in range(n):
-                            if u == i or step1_reach[u * n + i]:
-                                for v in range(n):
-                                    if v == j or step1_reach[j * n + v]:
-                                        step1_reach[u * n + v] = True
+                    if not _bm_test(exp_desc, j, i, words) and not _bm_test(exp_desc, i, j, words):
+                        comb_adj[i].append(j)
+                        comb_indeg[j] += 1
 
-        var order = List[Int](capacity=n)
-        var placed = List[Bool](length=n, fill=False)
-        for _ in range(n):
-            var picked = -1
-            for cand in range(n):
-                if not placed[cand] and indegree[cand] == 0:
-                    picked = cand
-                    break
-            if picked < 0:
-                break
-            placed[picked] = True
-            order.append(picked)
-            for e in range(len(explicit_adj[picked])):
-                var nxt = explicit_adj[picked][e]
-                indegree[nxt] -= 1
+        var order = _kahn_topo_order(n, comb_adj, comb_indeg)
         if len(order) < n:
-            for cand in range(n):
-                if not placed[cand]:
-                    order.append(cand)
+            # Rare diamond interaction between registration-order conflicts and explicit chains:
+            # add conflict edges incrementally with bit-parallel reachability to break any
+            # registration-order reversal cleanly while keeping all explicit edges intact.
+            var dyn_adj = List[List[Int]](capacity=n)
+            var dyn_indeg = exp_indeg.copy()
+            for i in range(n):
+                dyn_adj.append(exp_adj[i].copy())
+            var desc = exp_desc.copy()
+            var anc = List[UInt64](length=n * words, fill=0)
+            for idx in range(n):
+                var u = exp_order[idx]
+                for e in range(len(exp_adj[u])):
+                    var v = exp_adj[u][e]
+                    _bm_set(anc, v, u, words)
+                    _bm_or_row(anc, v, u, words)
+            for i in range(n):
+                for j in range(i + 1, n):
+                    if Self._conflicts(self.systems[i], self.systems[j]):
+                        if not _bm_test(desc, j, i, words) and not _bm_test(desc, i, j, words):
+                            dyn_adj[i].append(j)
+                            dyn_indeg[j] += 1
+                            _bm_set(desc, i, j, words)
+                            _bm_or_row(desc, i, j, words)
+                            _bm_set(anc, j, i, words)
+                            _bm_or_row(anc, j, i, words)
+                            for u in range(n):
+                                if _bm_test(anc, i, u, words):
+                                    _bm_set(desc, u, j, words)
+                                    _bm_or_row(desc, u, j, words)
+                            for v in range(n):
+                                if _bm_test(desc, j, v, words):
+                                    _bm_set(anc, v, i, words)
+                                    _bm_or_row(anc, v, i, words)
+            order = _kahn_topo_order(n, dyn_adj, dyn_indeg)
+            if len(order) < n:
+                self._record_cycle_error(order)
+                return
 
-        # Step 2: Reachability bitmatrix (n x n booleans) in topological order to prune redundant
-        # transitive edges while respecting explicit dependencies and R/W & W/W conflicts.
-        var reach = List[Bool](length=n * n, fill=False)
+        # Step 4: Bit-parallel transitive reduction in topological order (`reach[oj]` holds all
+        # ancestors of `oj` in topological coordinates). JobPool supports dynamic dependent
+        # overflow blocks natively, so no synthetic relay nodes are needed.
+        var reach = List[UInt64](length=n * words, fill=0)
         for oj in range(n):
             var j = order[oj]
             var oi = oj - 1
             while oi >= 0:
                 var i = order[oi]
-                var must_order = Self._conflicts(self.systems[i], self.systems[j])
-                if not must_order:
-                    for k in range(len(self.systems[j].explicit_after)):
-                        if self.systems[j].explicit_after[k] == self.systems[i].id:
-                            must_order = True
-                            break
-                if must_order and not reach[oi * n + oj]:
+                var must_order = _bm_test(exp_edges, i, j, words) or Self._conflicts(
+                    self.systems[i], self.systems[j]
+                )
+                if must_order and not _bm_test(reach, oj, oi, words):
                     self.compiled_nodes[i].dependents.append(j)
-                    reach[oi * n + oj] = True
-                    for o_anc in range(oi):
-                        if reach[o_anc * n + oi]:
-                            reach[o_anc * n + oj] = True
+                    _bm_set(reach, oj, oi, words)
+                    _bm_or_row(reach, oj, oi, words)
                 oi -= 1
-
-        # Automatic JobPool MAX_DEPENDENTS = 16 zero-chunk relay node splitting:
-        # Whenever any node u has > MAX_DEPENDENTS (16) outgoing dependents, keep the first
-        # (MAX_DEPENDENTS - 1) = 15 dependents on u, create a zero-chunk relay node r,
-        # attach u -> r (total 16), and move the remaining dependents onto r (iteratively!).
-        var cursor = 0
-        while cursor < len(self.compiled_nodes):
-            var deg = len(self.compiled_nodes[cursor].dependents)
-            if deg > MAX_DEPENDENTS:
-                var keep = MAX_DEPENDENTS - 1
-                var overflow = List[Int](capacity=deg - keep)
-                for idx in range(keep, deg):
-                    overflow.append(self.compiled_nodes[cursor].dependents[idx])
-                self.compiled_nodes[cursor].dependents.resize(keep, 0)
-                var relay_idx = len(self.compiled_nodes)
-                var relay = _CompiledNode(-1)
-                relay.dependents = overflow^
-                self.compiled_nodes.append(relay^)
-                self.compiled_nodes[cursor].dependents.append(relay_idx)
-                self.relay_count += 1
-            cursor += 1
 
         self.dirty = False
 
@@ -718,6 +886,7 @@ struct Schedule(Movable):
         parallel: Bool = False,
         run_when_paused: Bool = False,
         profile_zone: Int = ZONE_NONE,
+        plugin_tag: String = "",
     ) -> Int:
         """Adds a system. A system declaring no component and no resource access is exclusive
         unless `parallel=True` explicitly opts it into concurrent execution."""
@@ -742,14 +911,100 @@ struct Schedule(Movable):
                 is_exclusive,
                 user_ctx,
                 after^,
+                List[String](),
+                List[String](),
                 res_reads.copy(),
                 res_writes.copy(),
                 run_when_paused,
                 profile_zone,
+                plugin_tag,
             )
         )
         self.stages[stage].dirty = True
         return sid
+
+    def replace_system(
+        mut self,
+        stage: Int,
+        name: String,
+        fn_ptr: SystemFn,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+        user_ctx: Int = 0,
+        res_reads: List[UInt64] = List[UInt64](),
+        res_writes: List[UInt64] = List[UInt64](),
+        parallel: Bool = False,
+        run_when_paused: Bool = False,
+        profile_zone: Int = ZONE_NONE,
+        plugin_tag: String = "",
+        preserve_access: Bool = False,
+    ) -> Int:
+        """Replaces an existing system in-place inside `stage`'s conflict DAG while preserving its
+        system ID and explicit ordering edges. Returns the system ID, or `-1` if not found."""
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
+            return -1
+        ref sys = self.stages[stage].systems
+        for i in range(len(sys)):
+            if sys[i].name == name:
+                sys[i].fn_ptr = fn_ptr
+                sys[i].user_ctx = user_ctx
+                sys[i].run_when_paused = run_when_paused
+                if not preserve_access:
+                    var undeclared = (
+                        reads.is_empty()
+                        and writes.is_empty()
+                        and len(res_reads) == 0
+                        and len(res_writes) == 0
+                    )
+                    sys[i].reads = reads.copy()
+                    sys[i].writes = writes.copy()
+                    sys[i].res_reads = res_reads.copy()
+                    sys[i].res_writes = res_writes.copy()
+                    sys[i].exclusive = exclusive or (undeclared and not parallel)
+                if profile_zone != ZONE_NONE:
+                    sys[i].profile_zone = profile_zone
+                if plugin_tag.byte_length() > 0:
+                    sys[i].plugin_tag = plugin_tag
+                self.stages[stage].dirty = True
+                return sys[i].id
+        return -1
+
+    def remove_system(mut self, stage: Int, name: String) -> Bool:
+        """Removes the first system matching `name` in `stage` and marks the DAG dirty."""
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
+            return False
+        ref sys = self.stages[stage].systems
+        for i in range(len(sys)):
+            if sys[i].name == name:
+                _ = sys.pop(i)
+                self.stages[stage].dirty = True
+                return True
+        return False
+
+    def remove_plugin_systems(mut self, plugin_tag: String) -> Int:
+        """Removes all systems owned by `plugin_tag` across all stages and recompiles affected DAGs."""
+        if plugin_tag.byte_length() == 0:
+            return 0
+        var removed = 0
+        for s in range(NUM_SCHEDULE_STAGES):
+            ref sys = self.stages[s].systems
+            var i = len(sys) - 1
+            var changed = False
+            while i >= 0:
+                if sys[i].plugin_tag == plugin_tag:
+                    _ = sys.pop(i)
+                    removed += 1
+                    changed = True
+                i -= 1
+            if changed:
+                self.stages[s].dirty = True
+        return removed
+
+    def system_count(self, stage: Int) -> Int:
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
+            return 0
+        return len(self.stages[stage].systems)
 
     def add_dependency(mut self, stage: Int, system_id: Int, after_system_id: Int):
         if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
@@ -760,9 +1015,139 @@ struct Schedule(Movable):
                 self.stages[stage].dirty = True
                 return
 
+    def has_system(self, stage: Int, name: String) -> Bool:
+        """Returns True if a system with `name` is registered in `stage`."""
+        return self.find_system_id(stage, name) >= 0
+
+    def find_system_id(self, stage: Int, name: String) -> Int:
+        """Returns the ID of the first system matching `name` in `stage`, or `-1`."""
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
+            return -1
+        ref sys = self.stages[stage].systems
+        for i in range(len(sys)):
+            if sys[i].name == name:
+                return sys[i].id
+        return -1
+
+    def order_before_name(mut self, stage: Int, system_id: Int, target_name: String):
+        """Declares that `system_id` must execute before any system named `target_name` in `stage`
+        regardless of plugin or system registration order."""
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES or target_name.byte_length() == 0:
+            return
+        for i in range(len(self.stages[stage].systems)):
+            if self.stages[stage].systems[i].id == system_id:
+                self.stages[stage].systems[i].explicit_before_names.append(target_name)
+                self.stages[stage].dirty = True
+                return
+
+    def order_after_name(mut self, stage: Int, system_id: Int, target_name: String):
+        """Declares that `system_id` must execute after any system named `target_name` in `stage`
+        regardless of plugin or system registration order."""
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES or target_name.byte_length() == 0:
+            return
+        for i in range(len(self.stages[stage].systems)):
+            if self.stages[stage].systems[i].id == system_id:
+                self.stages[stage].systems[i].explicit_after_names.append(target_name)
+                self.stages[stage].dirty = True
+                return
+
+    def add_system_before_name(
+        mut self,
+        stage: Int,
+        name: String,
+        before_name: String,
+        fn_ptr: SystemFn,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+        user_ctx: Int = 0,
+        after_system_id: Int = -1,
+        res_reads: List[UInt64] = List[UInt64](),
+        res_writes: List[UInt64] = List[UInt64](),
+        parallel: Bool = False,
+        run_when_paused: Bool = False,
+        profile_zone: Int = ZONE_NONE,
+        plugin_tag: String = "",
+    ) -> Int:
+        """Adds a system ordered before any system named `before_name` in `stage`."""
+        var sid = self.add_system(
+            stage,
+            name,
+            fn_ptr,
+            reads,
+            writes,
+            exclusive,
+            user_ctx,
+            after_system_id,
+            res_reads,
+            res_writes,
+            parallel,
+            run_when_paused,
+            profile_zone,
+            plugin_tag,
+        )
+        if sid >= 0 and before_name.byte_length() > 0:
+            self.order_before_name(stage, sid, before_name)
+        return sid
+
+    def add_system_after_name(
+        mut self,
+        stage: Int,
+        name: String,
+        after_name: String,
+        fn_ptr: SystemFn,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+        user_ctx: Int = 0,
+        after_system_id: Int = -1,
+        res_reads: List[UInt64] = List[UInt64](),
+        res_writes: List[UInt64] = List[UInt64](),
+        parallel: Bool = False,
+        run_when_paused: Bool = False,
+        profile_zone: Int = ZONE_NONE,
+        plugin_tag: String = "",
+    ) -> Int:
+        """Adds a system ordered after any system named `after_name` in `stage`."""
+        var sid = self.add_system(
+            stage,
+            name,
+            fn_ptr,
+            reads,
+            writes,
+            exclusive,
+            user_ctx,
+            after_system_id,
+            res_reads,
+            res_writes,
+            parallel,
+            run_when_paused,
+            profile_zone,
+            plugin_tag,
+        )
+        if sid >= 0 and after_name.byte_length() > 0:
+            self.order_after_name(stage, sid, after_name)
+        return sid
+
     def compile_all(mut self):
         for s in range(NUM_SCHEDULE_STAGES):
             self.stages[s].compile()
+
+    def compile_all_checked(mut self) raises:
+        for s in range(NUM_SCHEDULE_STAGES):
+            self.stages[s].compile_checked()
+
+    def stage_has_cycle(mut self, stage: Int) -> Bool:
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
+            return False
+        self.stages[stage].compile()
+        return self.stages[stage].has_cycle
+
+    def stage_error(mut self, stage: Int) -> String:
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
+            return String()
+        self.stages[stage].compile()
+        return self.stages[stage].compile_error
 
     def compiled_relay_count(mut self, stage: Int) -> Int:
         if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
@@ -845,33 +1230,66 @@ struct Schedule(Movable):
             return
 
         var handles = List[Int](length=total_nodes, fill=NO_JOB)
+        var alloc_failed = False
         for u in range(total_nodes):
             var sidx = self.stages[stage].compiled_nodes[u].sys_idx
+            var h: Int
             if sidx >= 0:
-                handles[u] = pool.create(
+                h = pool.create(
                     _exec_system_job,
                     ctx_base + sidx * size_of[_SysJobCtx](),
                     chunks=1,
                 )
             else:
                 # Zero-chunk relay node: completes automatically in JobPool.release()
-                handles[u] = pool.create(_noop_relay_job, 0, chunks=0)
+                h = pool.create(_noop_relay_job, 0, chunks=0)
+            if h == NO_JOB:
+                alloc_failed = True
+                break
+            handles[u] = h
 
-        var sink = pool.create(_noop_relay_job, 0, chunks=0)
+        var sink = NO_JOB
+        if not alloc_failed:
+            sink = pool.create(_noop_relay_job, 0, chunks=0)
+            if sink == NO_JOB:
+                alloc_failed = True
 
-        for u in range(total_nodes):
-            var deg = len(self.stages[stage].compiled_nodes[u].dependents)
-            if deg == 0:
-                pool.depend(sink, handles[u])
-            else:
-                for d in range(deg):
-                    var v = self.stages[stage].compiled_nodes[u].dependents[d]
-                    pool.depend(handles[v], handles[u])
+        if alloc_failed:
+            # Release any already-reserved unsubmitted slots back to STATE_FREE without
+            # executing them, then run the compiled stage deterministically in topological order.
+            for u in range(total_nodes):
+                if handles[u] != NO_JOB:
+                    pool.complete(handles[u])
+            var fb_indeg = List[Int](length=total_nodes, fill=0)
+            var fb_adj = List[List[Int]](capacity=total_nodes)
+            for u in range(total_nodes):
+                ref deps = self.stages[stage].compiled_nodes[u].dependents
+                fb_adj.append(deps.copy())
+                for d in range(len(deps)):
+                    var v = deps[d]
+                    if v >= 0 and v < total_nodes:
+                        fb_indeg[v] += 1
+            var topo = _kahn_topo_order(total_nodes, fb_adj, fb_indeg)
+            for idx in range(len(topo)):
+                var u = topo[idx]
+                var sidx = self.stages[stage].compiled_nodes[u].sys_idx
+                if sidx >= 0:
+                    _exec_system_job(ctx_base + sidx * size_of[_SysJobCtx](), 0)
+        else:
+            for u in range(total_nodes):
+                var deg = len(self.stages[stage].compiled_nodes[u].dependents)
+                if deg == 0:
+                    pool.depend(sink, handles[u])
+                else:
+                    for d in range(deg):
+                        var v = self.stages[stage].compiled_nodes[u].dependents[d]
+                        if v >= 0 and v < total_nodes:
+                            pool.depend(handles[v], handles[u])
 
-        for u in range(total_nodes):
-            pool.submit(handles[u])
-        pool.submit(sink)
-        pool.wait(sink)
+            for u in range(total_nodes):
+                pool.submit(handles[u])
+            pool.submit(sink)
+            pool.wait(sink)
 
         # Lifetime anchors past the JobPool barrier
         world.keep_alive()
@@ -883,6 +1301,101 @@ struct Schedule(Movable):
         _ = anchor_handles
         _ = anchor_r
         _ = anchor_c
+
+
+# ---------------------------------------------------------------------------
+# Flint v6 Sandboxed Wasm32 Mod Registry & Schedule Integration
+# ---------------------------------------------------------------------------
+
+struct SandboxedModEntry(Copyable, Movable):
+    var mod_id: String
+    var stage: Int
+    var system_name: String
+    var plugin_tag: String
+    var entry_export: String
+    var vm: ModSandboxVm
+    var exposed_comp_tids: List[Int]
+    var active: Bool
+    var steps_executed: Int
+    var last_trap: Int
+    var swap_count: Int
+
+    def __init__(
+        out self,
+        mod_id: String,
+        stage: Int,
+        system_name: String,
+        plugin_tag: String,
+        entry_export: String,
+        var vm: ModSandboxVm,
+        exposed_comp_tids: List[Int],
+    ):
+        self.mod_id = mod_id
+        self.stage = stage
+        self.system_name = system_name
+        self.plugin_tag = plugin_tag
+        self.entry_export = entry_export
+        self.vm = vm^
+        self.exposed_comp_tids = exposed_comp_tids.copy()
+        self.active = True
+        self.steps_executed = 0
+        self.last_trap = TRAP_NONE
+        self.swap_count = 0
+
+    def __init__(out self, *, copy: Self):
+        self.mod_id = copy.mod_id
+        self.stage = copy.stage
+        self.system_name = copy.system_name
+        self.plugin_tag = copy.plugin_tag
+        self.entry_export = copy.entry_export
+        self.vm = copy.vm.copy()
+        self.exposed_comp_tids = copy.exposed_comp_tids.copy()
+        self.active = copy.active
+        self.steps_executed = copy.steps_executed
+        self.last_trap = copy.last_trap
+        self.swap_count = copy.swap_count
+
+
+struct ModSandboxRegistryResource(Resource, Movable):
+    """Engine resource hosting live sandboxed Wasm32 mod VMs scheduled inside `Schedule`."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.ModSandboxRegistryResource")
+    var entries: List[SandboxedModEntry]
+
+    def __init__(out self):
+        self.entries = List[SandboxedModEntry]()
+
+    def find_index(self, mod_id: String) -> Int:
+        for i in range(len(self.entries)):
+            if self.entries[i].mod_id == mod_id:
+                return i
+        return -1
+
+
+def _sys_run_sandboxed_mod(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    mod_idx: Int,
+):
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var reg_opt = resources.get_ptr_mut[ModSandboxRegistryResource]()
+    if not reg_opt:
+        return
+    ref reg = reg_opt.value()[unsafe_offset=0]
+    if mod_idx < 0 or mod_idx >= len(reg.entries):
+        return
+    ref entry = reg.entries[mod_idx]
+    if not entry.active or not entry.vm.wasm_loaded:
+        return
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt:
+        entry.vm.host_time_sec = ft_opt.value()[unsafe_offset=0].elapsed_seconds
+    entry.last_trap = entry.vm.call_export_with_world(
+        entry.entry_export, world, entry.exposed_comp_tids
+    )
+    entry.steps_executed += 1
 
 
 # ---------------------------------------------------------------------------
@@ -952,6 +1465,9 @@ struct EngineApp(Movable):
     var commands: ParallelCommands
     var event_swap_hooks: List[EventSwapFn]
     var profiler: ProfileTimeline
+    var frame_arenas: FrameArenas
+    var last_budget_breaches: List[Int]
+    var last_stage_ms: Array[Float32, NUM_SCHEDULE_STAGES]
     var crash_handler_installed: Bool
     var started: Bool
     var shut_down: Bool
@@ -968,6 +1484,9 @@ struct EngineApp(Movable):
         self.commands = ParallelCommands()
         self.event_swap_hooks = List[EventSwapFn]()
         self.profiler = ProfileTimeline()
+        self.frame_arenas = FrameArenas(2)
+        self.last_budget_breaches = List[Int]()
+        self.last_stage_ms = Array[Float32, NUM_SCHEDULE_STAGES](fill=Float32(0.0))
         self.crash_handler_installed = False
         self.started = False
         self.shut_down = False
@@ -1013,12 +1532,271 @@ struct EngineApp(Movable):
         res_writes: List[UInt64] = List[UInt64](),
         parallel: Bool = False,
         run_when_paused: Bool = False,
+        plugin_tag: String = "",
     ) -> Int:
         """Adds a system (see `Schedule.add_system`); it gets a profiler zone named after it."""
         var zone = self.profiler.register_zone(name)
         return self.schedule.add_system(
             stage,
             name,
+            fn_ptr,
+            reads,
+            writes,
+            exclusive,
+            user_ctx,
+            after_system_id,
+            res_reads,
+            res_writes,
+            parallel,
+            run_when_paused,
+            zone,
+            plugin_tag,
+        )
+
+    def replace_system(
+        mut self,
+        stage: Int,
+        name: String,
+        fn_ptr: SystemFn,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+        user_ctx: Int = 0,
+        res_reads: List[UInt64] = List[UInt64](),
+        res_writes: List[UInt64] = List[UInt64](),
+        parallel: Bool = False,
+        run_when_paused: Bool = False,
+        plugin_tag: String = "",
+        preserve_access: Bool = False,
+    ) -> Int:
+        """Replaces an existing system in-place in `Schedule` without disrupting ordering edges."""
+        var zone = self.profiler.register_zone(name)
+        return self.schedule.replace_system(
+            stage,
+            name,
+            fn_ptr,
+            reads,
+            writes,
+            exclusive,
+            user_ctx,
+            res_reads,
+            res_writes,
+            parallel,
+            run_when_paused,
+            zone,
+            plugin_tag,
+            preserve_access,
+        )
+
+    def remove_system(mut self, stage: Int, name: String) -> Bool:
+        return self.schedule.remove_system(stage, name)
+
+    def remove_plugin_systems(mut self, plugin_tag: String) -> Int:
+        return self.schedule.remove_plugin_systems(plugin_tag)
+
+    def register_sandboxed_mod(
+        mut self,
+        mod_id: String,
+        stage: Int,
+        var manifest: ModManifest,
+        wasm_bytes: List[UInt8],
+        entry_export: String = "on_step",
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exposed_comp_tids: List[Int] = List[Int](),
+        secret_key: String = "",
+        exclusive: Bool = False,
+        allow_unsigned: Bool = False,
+    ) raises -> Int:
+        """Loads a sandboxed Wasm32 mod and schedules it inside `Schedule`'s parallel conflict DAG."""
+        if not self.resources.has[ModSandboxRegistryResource]():
+            self.resources.insert[ModSandboxRegistryResource](ModSandboxRegistryResource())
+        var vm = ModSandboxVm(manifest^)
+        vm.load_wasm(wasm_bytes, secret_key, allow_unsigned=allow_unsigned)
+        ref reg = self.resources.get_ptr_mut[ModSandboxRegistryResource]().value()[unsafe_offset=0]
+        var sys_name = "mod." + mod_id + "." + entry_export
+        var ptag = "mod:" + mod_id
+        var existing = reg.find_index(mod_id)
+        var mod_idx: Int
+        if existing >= 0:
+            mod_idx = existing
+            reg.entries[mod_idx].vm = vm^
+            reg.entries[mod_idx].stage = stage
+            reg.entries[mod_idx].system_name = sys_name
+            reg.entries[mod_idx].entry_export = entry_export
+            reg.entries[mod_idx].exposed_comp_tids = exposed_comp_tids.copy()
+            reg.entries[mod_idx].active = True
+            reg.entries[mod_idx].last_trap = TRAP_NONE
+        else:
+            mod_idx = len(reg.entries)
+            reg.entries.append(
+                SandboxedModEntry(
+                    mod_id, stage, sys_name, ptag, entry_export, vm^, exposed_comp_tids
+                )
+            )
+        var res_w = List[UInt64]()
+        res_w.append(ModSandboxRegistryResource.RESOURCE_ID)
+        var res_r = List[UInt64]()
+        res_r.append(FrameTime.RESOURCE_ID)
+        if self.schedule.has_system(stage, sys_name):
+            return self.replace_system(
+                stage,
+                sys_name,
+                _sys_run_sandboxed_mod,
+                reads=reads,
+                writes=writes,
+                exclusive=exclusive,
+                user_ctx=mod_idx,
+                res_reads=res_r,
+                res_writes=res_w,
+                plugin_tag=ptag,
+            )
+        return self.add_system(
+            stage,
+            sys_name,
+            _sys_run_sandboxed_mod,
+            reads=reads,
+            writes=writes,
+            exclusive=exclusive,
+            user_ctx=mod_idx,
+            res_reads=res_r,
+            res_writes=res_w,
+            plugin_tag=ptag,
+        )
+
+    def hot_swap_mod(
+        mut self,
+        mod_id: String,
+        var manifest: ModManifest,
+        wasm_bytes: List[UInt8],
+        entry_export: String = "on_step",
+        secret_key: String = "",
+        allow_unsigned: Bool = False,
+    ) raises -> Bool:
+        """Atomically validates & hot-swaps a live sandboxed Wasm32 mod via `Schedule.replace_system`."""
+        var reg_opt = self.resources.get_ptr_mut[ModSandboxRegistryResource]()
+        if not reg_opt:
+            return False
+        ref reg = reg_opt.value()[unsafe_offset=0]
+        var idx = reg.find_index(mod_id)
+        if idx < 0:
+            return False
+        # Validate signature & Wasm32 module BEFORE mutating live registry/schedule.
+        var next_vm = ModSandboxVm(manifest^)
+        next_vm.load_wasm(wasm_bytes, secret_key, allow_unsigned=allow_unsigned)
+        var stage = reg.entries[idx].stage
+        var sys_name = reg.entries[idx].system_name
+        var ptag = reg.entries[idx].plugin_tag
+        reg.entries[idx].vm = next_vm^
+        reg.entries[idx].entry_export = entry_export
+        reg.entries[idx].active = True
+        reg.entries[idx].last_trap = TRAP_NONE
+        reg.entries[idx].swap_count += 1
+        var sid = self.replace_system(
+            stage,
+            sys_name,
+            _sys_run_sandboxed_mod,
+            user_ctx=idx,
+            plugin_tag=ptag,
+            preserve_access=True,
+        )
+        return sid >= 0
+
+    def unload_sandboxed_mod(mut self, mod_id: String) -> Int:
+        """Removes all scheduled systems for `mod_id` via `Schedule.remove_plugin_systems`."""
+        var reg_opt = self.resources.get_ptr_mut[ModSandboxRegistryResource]()
+        if reg_opt:
+            ref reg = reg_opt.value()[unsafe_offset=0]
+            var idx = reg.find_index(mod_id)
+            if idx >= 0:
+                reg.entries[idx].active = False
+        return self.remove_plugin_systems("mod:" + mod_id)
+
+    def get_sandboxed_mod_entry(self, mod_id: String) -> Optional[Pointer[SandboxedModEntry, ImmutAnyOrigin]]:
+        var reg_opt = self.resources.get_ptr[ModSandboxRegistryResource]()
+        if not reg_opt:
+            return None
+        ref reg = reg_opt.value()[unsafe_offset=0]
+        var idx = reg.find_index(mod_id)
+        if idx < 0:
+            return None
+        return Pointer[SandboxedModEntry, ImmutAnyOrigin](
+            unsafe_from_address=Int(Pointer(to=reg.entries[idx]))
+        )
+
+    def has_system(self, stage: Int, name: String) -> Bool:
+        """Returns True if a system named `name` is registered in `stage`."""
+        return self.schedule.has_system(stage, name)
+
+    def find_system_id(self, stage: Int, name: String) -> Int:
+        """Returns the ID of the first system matching `name` in `stage`, or `-1`."""
+        return self.schedule.find_system_id(stage, name)
+
+    def order_before_name(mut self, stage: Int, system_id: Int, target_name: String):
+        """Declares that `system_id` runs before any system named `target_name` in `stage`."""
+        self.schedule.order_before_name(stage, system_id, target_name)
+
+    def order_after_name(mut self, stage: Int, system_id: Int, target_name: String):
+        """Declares that `system_id` runs after any system named `target_name` in `stage`."""
+        self.schedule.order_after_name(stage, system_id, target_name)
+
+    def add_system_before_name(
+        mut self,
+        stage: Int,
+        name: String,
+        before_name: String,
+        fn_ptr: SystemFn,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+        user_ctx: Int = 0,
+        after_system_id: Int = -1,
+        res_reads: List[UInt64] = List[UInt64](),
+        res_writes: List[UInt64] = List[UInt64](),
+        parallel: Bool = False,
+        run_when_paused: Bool = False,
+    ) -> Int:
+        """Adds a system ordered before any system named `before_name` in `stage`."""
+        var zone = self.profiler.register_zone(name)
+        return self.schedule.add_system_before_name(
+            stage,
+            name,
+            before_name,
+            fn_ptr,
+            reads,
+            writes,
+            exclusive,
+            user_ctx,
+            after_system_id,
+            res_reads,
+            res_writes,
+            parallel,
+            run_when_paused,
+            zone,
+        )
+
+    def add_system_after_name(
+        mut self,
+        stage: Int,
+        name: String,
+        after_name: String,
+        fn_ptr: SystemFn,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+        user_ctx: Int = 0,
+        after_system_id: Int = -1,
+        res_reads: List[UInt64] = List[UInt64](),
+        res_writes: List[UInt64] = List[UInt64](),
+        parallel: Bool = False,
+        run_when_paused: Bool = False,
+    ) -> Int:
+        """Adds a system ordered after any system named `after_name` in `stage`."""
+        var zone = self.profiler.register_zone(name)
+        return self.schedule.add_system_after_name(
+            stage,
+            name,
+            after_name,
             fn_ptr,
             reads,
             writes,
@@ -1094,6 +1872,13 @@ struct EngineApp(Movable):
 
         self._observe_tick_sync()
 
+        # Rotate per-frame bump arena, reset worker TLS scratch arenas at frame barrier, & check memory budgets
+        self.frame_arenas.begin(self.frame_arenas.next_slot())
+        _ = self.pool.barrier_reset_scratch()
+        self.last_budget_breaches = memory_check_budgets()
+        for si in range(NUM_SCHEDULE_STAGES):
+            self.last_stage_ms[si] = Float32(0.0)
+
         if self.profiler.active:
             self.profiler.begin_frame()
         var paddr = self._profiler_addr()
@@ -1137,13 +1922,18 @@ struct EngineApp(Movable):
             ft_ptr[unsafe_offset=0].elapsed_seconds += Float64(game_dt)
             ft_ptr[unsafe_offset=0].frame_index += 1
 
+        var t_s0 = monotonic()
         self.schedule.run_stage(STAGE_FIRST, self.world, self.resources, self.pool, self.commands, paddr)
         self.world.flush_commands(self.commands)
         self._observe_tick_sync()
+        var t_s1 = monotonic()
+        self.last_stage_ms[STAGE_FIRST] = Float32(Float64(t_s1 - t_s0) * 1.0e-6)
 
         self.schedule.run_stage(STAGE_PRE_UPDATE, self.world, self.resources, self.pool, self.commands, paddr)
         self.world.flush_commands(self.commands)
         self._observe_tick_sync()
+        var t_s2 = monotonic()
+        self.last_stage_ms[STAGE_PRE_UPDATE] = Float32(Float64(t_s2 - t_s1) * 1.0e-6)
 
         var due_steps = 0
         var fix_opt = self.resources.get_ptr_mut[FixedTime]()
@@ -1161,15 +1951,21 @@ struct EngineApp(Movable):
             var fp2 = self.resources.get_ptr_mut[FixedTime]()
             if fp2:
                 fp2.value()[unsafe_offset=0].tick_count += 1
+        var t_s3 = monotonic()
+        self.last_stage_ms[STAGE_FIXED_UPDATE] = Float32(Float64(t_s3 - t_s2) * 1.0e-6)
 
         self.schedule.run_stage(
             STAGE_UPDATE, self.world, self.resources, self.pool, self.commands, paddr, update_paused
         )
         self.world.flush_commands(self.commands)
         self._observe_tick_sync()
+        var t_s4 = monotonic()
+        self.last_stage_ms[STAGE_UPDATE] = Float32(Float64(t_s4 - t_s3) * 1.0e-6)
 
         self.schedule.run_stage(STAGE_POST_UPDATE, self.world, self.resources, self.pool, self.commands, paddr)
         self.world.flush_commands(self.commands)
+        var t_s5 = monotonic()
+        self.last_stage_ms[STAGE_POST_UPDATE] = Float32(Float64(t_s5 - t_s4) * 1.0e-6)
 
         var post_update_tick = self.world.current_tick
         var sync_rst = self.resources.get_ptr_mut[WorldTickSyncResource]()
@@ -1178,6 +1974,8 @@ struct EngineApp(Movable):
 
         self.schedule.run_stage(STAGE_LAST, self.world, self.resources, self.pool, self.commands, paddr)
         self.world.flush_commands(self.commands)
+        var t_s6 = monotonic()
+        self.last_stage_ms[STAGE_LAST] = Float32(Float64(t_s6 - t_s5) * 1.0e-6)
         if self.world.current_tick < post_update_tick:
             self._observe_tick_sync()
 

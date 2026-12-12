@@ -1,0 +1,476 @@
+"""TRELLIS Text XL's two flow transformers and their guided Euler sampler.
+
+The sparse-structure flow denoises an 8-channel 16^3 grid (4096 tokens). The
+structured-latent (SLat) flow denoises 8 features per occupied 64^3 voxel: sparse
+ResBlocks halve the grid to 32^3, 28 cross-attention blocks run over the remaining
+voxels, and ResBlocks with skip connections bring it back. Both transformers are
+1280 wide with 16 heads of 80 and cross-attend to CLIP's 77 x 768 text states.
+"""
+from std.math import cos, exp, log, sin, sqrt, tanh
+from flint.core.jobs import JobPool, default_worker_count
+from flint.ml.hi3d_sparse import SparseGrid
+from flint.ml.ops import layer_norm, MAX_RANGE_ELEMS
+from flint.ml.safetensors import SafeTensorWeights
+from flint.ml.tensor import DT_I32, Tensor
+from flint.ml.trellis_gpu import ACT_GELU, ACT_SILU, Rows, TrellisGpu, half
+from flint.ml.vision_ops import weighted_linear
+
+comptime WIDTH: Int = 1280
+comptime HEADS: Int = 16
+comptime DIM: Int = 80
+comptime BLOCKS: Int = 28
+comptime _CTX: Int = 768
+
+
+trait TrellisVelocity:
+    def velocity(mut self, mut gpu: TrellisGpu, x: Tensor, model_time: Float32, conditional: Bool) raises -> Tensor:
+        """Predicted flow velocity for `x` at time `model_time` (0..1000)."""
+        ...
+
+
+# ---------------------------------------------------------------- shared pieces
+
+
+def _norm(x: Tensor, gain: Tensor, bias: Tensor, affine: Bool, eps: Float32) raises -> Tensor:
+    """Row LayerNorm in float32, chunked to stay under the op size limit."""
+    if x.numel() <= MAX_RANGE_ELEMS:
+        if affine:
+            return layer_norm(x, gain, bias, True, eps)
+        var ones = Tensor.floats([x.shape[1]], List[Float32](length=x.shape[1], fill=1))
+        return layer_norm(x, ones, Tensor(), False, eps)
+    var out = Tensor.zeros(x.shape.copy())
+    var width = x.shape[1]
+    var batch = MAX_RANGE_ELEMS // width
+    for first in range(0, x.shape[0], batch):
+        var n = min(batch, x.shape[0] - first)
+        var view = Tensor.borrowed([n, width], x.fptr() + 4 * first * width)
+        var chunk = _norm(view, gain, bias, affine, eps)
+        for i in range(n * width):
+            out.f[first * width + i] = chunk.f[i]
+    _ = x.fptr()
+    return out^
+
+
+def _round_half(mut x: Tensor):
+    for i in range(len(x.f)):
+        x.f[i] = half(x.f[i])
+
+
+def _silu_half(x: Tensor) -> Tensor:
+    var y = Tensor.zeros(x.shape.copy())
+    for i in range(len(x.f)):
+        var v = x.f[i]
+        y.f[i] = half(v / (1 + exp(-v)))
+    return y^
+
+
+def timestep_embedding(weights: SafeTensorWeights, mut pool: JobPool, model_time: Float32) raises -> Tensor:
+    """TimestepEmbedder: [cos | sin] of 128 frequencies, then a float32 SiLU MLP."""
+    var te = Tensor.zeros([1, 256])
+    for j in range(128):
+        var freq = exp(-log(Float32(10000)) * Float32(j) / 128)
+        var arg = model_time * freq
+        te.f[j] = cos(arg)
+        te.f[j + 128] = sin(arg)
+    te = weighted_linear(weights, pool, te, "t_embedder.mlp.0", WIDTH)
+    for i in range(len(te.f)):
+        te.f[i] = te.f[i] / (1 + exp(-te.f[i]))
+    te = weighted_linear(weights, pool, te, "t_embedder.mlp.2", WIDTH)
+    _round_half(te)
+    return te^
+
+
+def absolute_position(coords: Tensor, width: Int = WIDTH, rounded: Bool = True) raises -> Tensor:
+    """AbsolutePositionEmbedder(width, 3) of [N, 4] batch/xyz coordinates: per axis, sines then
+    cosines of width // 6 frequencies, zero-padded to `width`; fp16-rounded when `rounded`."""
+    var n = coords.shape[0]
+    var freq = width // 3 // 2
+    var out = Tensor.zeros([n, width])
+    var freqs = List[Float32](capacity=freq)
+    for j in range(freq):
+        freqs.append(1 / Float32(10000) ** (Float32(j) / Float32(freq)))
+    for r in range(n):
+        for axis in range(3):
+            var p = Float32(coords.i[r * 4 + 1 + axis])
+            var base = r * width + axis * 2 * freq
+            for j in range(freq):
+                var a = sin(p * freqs[j])
+                var b = cos(p * freqs[j])
+                out.f[base + j] = half(a) if rounded else a
+                out.f[base + freq + j] = half(b) if rounded else b
+    return out^
+
+
+def cross_blocks(
+    mut gpu: TrellisGpu,
+    weights: SafeTensorWeights,
+    mut x: Rows,
+    temb: Tensor,
+    context: Rows,
+    cross_rms: Bool,
+    segments: Int,
+    context_segments: Int,
+) raises:
+    """The 28 ModulatedTransformerCrossBlocks, full self-attention over all rows of `x`.
+    `segments` / `context_segments` (full key ranges) serve the float32 attention kernel when
+    `gpu.tensor_core_attention` is off."""
+    var act = gpu.upload(_silu_half(temb))
+    for block in range(BLOCKS):
+        var key = "blocks." + String(block) + "."
+        # Device buffers free when their owners die, so every intermediate keeps its own
+        # name and the block ends with a sync before any of them goes out of scope.
+        var mod = gpu.linear(weights, act, key + "adaLN_modulation.1", 6 * WIDTH)
+        var m = mod.address()
+        var n1 = gpu.norm(x, 1e-6, mod=m, shift=0, scale=1)
+        var qkv = gpu.linear(weights, n1, key + "self_attn.to_qkv", 3 * WIDTH)
+        gpu.rms_heads(qkv, 0, gpu.vector(weights, key + "self_attn.q_rms_norm.gamma", [HEADS, DIM]), HEADS, DIM)
+        gpu.rms_heads(qkv, WIDTH, gpu.vector(weights, key + "self_attn.k_rms_norm.gamma", [HEADS, DIM]), HEADS, DIM)
+        var sa = gpu.full_attention(qkv, 0, qkv, WIDTH, 2 * WIDTH, HEADS, DIM) if gpu.tensor_core_attention else gpu.attention(
+            qkv, 0, qkv, WIDTH, 2 * WIDTH, HEADS, DIM, segments
+        )
+        var so = gpu.linear(weights, sa, key + "self_attn.to_out", WIDTH)
+        gpu.add(x, so, m, 2)
+
+        var n2 = gpu.norm(
+            x,
+            1e-6,
+            gain=gpu.vector(weights, key + "norm2.weight", [WIDTH]),
+            bias=gpu.vector(weights, key + "norm2.bias", [WIDTH]),
+        )
+        var q = gpu.linear(weights, n2, key + "cross_attn.to_q", WIDTH)
+        var kv = gpu.linear(weights, context, key + "cross_attn.to_kv", 2 * WIDTH)
+        if cross_rms:
+            gpu.rms_heads(q, 0, gpu.vector(weights, key + "cross_attn.q_rms_norm.gamma", [HEADS, DIM]), HEADS, DIM)
+            gpu.rms_heads(kv, 0, gpu.vector(weights, key + "cross_attn.k_rms_norm.gamma", [HEADS, DIM]), HEADS, DIM)
+        var ca = gpu.full_attention(q, 0, kv, 0, WIDTH, HEADS, DIM) if gpu.tensor_core_attention else gpu.attention(
+            q, 0, kv, 0, WIDTH, HEADS, DIM, context_segments
+        )
+        var co = gpu.linear(weights, ca, key + "cross_attn.to_out", WIDTH)
+        gpu.add(x, co)
+
+        var n3 = gpu.norm(x, 1e-6, mod=m, shift=3, scale=4)
+        var up = gpu.linear(weights, n3, key + "mlp.mlp.0", 4 * WIDTH)
+        gpu.activate(up, ACT_GELU)
+        var down = gpu.linear(weights, up, key + "mlp.mlp.2", WIDTH)
+        gpu.add(x, down, m, 5)
+        gpu.flush()
+        _ = mod.count() + n1.count() + qkv.count() + sa.count() + so.count() + n2.count()
+        _ = q.count() + kv.count() + ca.count() + co.count() + n3.count() + up.count() + down.count()
+    _ = act.count()
+
+
+def _half_copy(x: Tensor) -> Tensor:
+    var y = Tensor.zeros(x.shape.copy())
+    for i in range(len(x.f)):
+        y.f[i] = half(x.fget(i))
+    return y^
+
+
+# ---------------------------------------------------------------- sparse structure flow
+
+
+struct TrellisStructureFlow(Movable, TrellisVelocity):
+    """SparseStructureFlowModel: velocity of an [8,16,16,16] structure latent."""
+
+    var weights: SafeTensorWeights
+    var pool: JobPool
+    var cond: Rows
+    var neg: Rows
+    var pos: Tensor
+    var segments: Int
+    var context_segments: Int
+
+    def __init__(out self, mut gpu: TrellisGpu, path: String, cond: Tensor, neg: Tensor) raises:
+        if cond.shape != [77, _CTX] or neg.shape != [77, _CTX]:
+            raise Error("Expected [77, 768] CLIP conditioning")
+        self.weights = SafeTensorWeights(path, 4 << 30)
+        self.pool = JobPool()
+        _ = self.pool.start(default_worker_count())
+        self.cond = gpu.upload(_half_copy(cond))
+        self.neg = gpu.upload(_half_copy(neg))
+        self.pos = self.weights.tensor("pos_emb", [4096, WIDTH])
+        self.segments = gpu.full_segments(4096, 4096)
+        self.context_segments = gpu.full_segments(4096, 77)
+
+    def velocity(mut self, mut gpu: TrellisGpu, x: Tensor, model_time: Float32, conditional: Bool) raises -> Tensor:
+        if x.shape != [8, 16, 16, 16]:
+            raise Error("Expected an [8,16,16,16] structure latent")
+        var rows = Tensor.zeros([4096, 8])
+        for r in range(4096):
+            for c in range(8):
+                rows.f[r * 8 + c] = x.fget(c * 4096 + r)
+        var h = weighted_linear(self.weights, self.pool, rows, "input_layer", WIDTH)
+        for i in range(len(h.f)):
+            h.f[i] = half(h.f[i] + self.pos.f[i])
+        var temb = timestep_embedding(self.weights, self.pool, model_time)
+        var d = gpu.upload(h)
+        if conditional:
+            cross_blocks(gpu, self.weights, d, temb, self.cond, True, self.segments, self.context_segments)
+        else:
+            cross_blocks(gpu, self.weights, d, temb, self.neg, True, self.segments, self.context_segments)
+        h = _norm(gpu.download(d), Tensor(), Tensor(), False, 1e-5)
+        var out = weighted_linear(self.weights, self.pool, h, "out_layer", 8)
+        var v = Tensor.zeros([8, 16, 16, 16])
+        for r in range(4096):
+            for c in range(8):
+                v.f[c * 4096 + r] = out.f[r * 8 + c]
+        return v^
+
+
+# ---------------------------------------------------------------- structured latent flow
+
+
+def neighbor_table(coords: Tensor, edge: Int) raises -> List[Int32]:
+    """[N, 27] rows of neighbouring sites (-1 when empty) for [N,4] batch/xyz coordinates."""
+    var n = coords.shape[0]
+    var xyz = List[Int](capacity=3 * n)
+    for r in range(n):
+        for j in range(3):
+            xyz.append(coords.i[r * 4 + 1 + j])
+    var grid = SparseGrid(Tensor.ints(DT_I32, [n, 3], xyz^), edge)
+    var table = List[Int32](capacity=27 * n)
+    for r in range(n):
+        for tap in range(27):
+            table.append(
+                Int32(
+                    grid.get(
+                        grid.xyz.i[3 * r] + tap // 9 - 1,
+                        grid.xyz.i[3 * r + 1] + tap // 3 % 3 - 1,
+                        grid.xyz.i[3 * r + 2] + tap % 3 - 1,
+                    )
+                )
+            )
+    return table^
+
+
+def downsample_coords(coords: Tensor) raises -> Tuple[Tensor, List[Int]]:
+    """SparseDownsample(2): sorted unique halved coordinates and each input row's parent."""
+    var n = coords.shape[0]
+    var top = List[Int](length=3, fill=0)
+    for r in range(n):
+        for a in range(3):
+            top[a] = max(top[a], coords.i[r * 4 + 1 + a] // 2 + 1)
+    var codes = List[Int](capacity=n)
+    var lut = List[Int](length=top[0] * top[1] * top[2], fill=-1)
+    for r in range(n):
+        var code = ((coords.i[r * 4 + 1] // 2) * top[1] + coords.i[r * 4 + 2] // 2) * top[2] + coords.i[r * 4 + 3] // 2
+        codes.append(code)
+        lut[code] = 0
+    var rows = List[Int]()
+    var count = 0
+    for code in range(len(lut)):
+        if lut[code] == 0:
+            lut[code] = count
+            count += 1
+            rows.extend([0, code // (top[1] * top[2]), code // top[2] % top[1], code % top[2]])
+    var parent = List[Int](capacity=n)
+    for r in range(n):
+        parent.append(lut[codes[r]])
+    return (Tensor.ints(DT_I32, [count, 4], rows^), parent^)
+
+
+struct TrellisLatentFlow(Movable, TrellisVelocity):
+    """SLatFlowModel: velocity of [N, 8] structured-latent features on fixed voxels."""
+
+    var weights: SafeTensorWeights
+    var pool: JobPool
+    var cond: Rows
+    var neg: Rows
+    var rows: Int
+    var coarse_rows: Int
+    var parent: Int
+    var first: Int
+    var child: Int
+    var fine_map: Int
+    var coarse_map: Int
+    var segments: Int
+    var context_segments: Int
+    var ape: Rows
+
+    def __init__(out self, mut gpu: TrellisGpu, path: String, cond: Tensor, neg: Tensor, coords: Tensor) raises:
+        if cond.shape != [77, _CTX] or neg.shape != [77, _CTX]:
+            raise Error("Expected [77, 768] CLIP conditioning")
+        if coords.dtype != DT_I32 or coords.rank() != 2 or coords.shape[1] != 4 or coords.shape[0] < 1:
+            raise Error("Expected [N,4] int32 voxel coordinates")
+        self.weights = SafeTensorWeights(path, 4 << 30)
+        self.pool = JobPool()
+        _ = self.pool.start(default_worker_count())
+        self.cond = gpu.upload(_half_copy(cond))
+        self.neg = gpu.upload(_half_copy(neg))
+        self.rows = coords.shape[0]
+        var down = downsample_coords(coords)
+        var coarse = down[0].copy()
+        self.coarse_rows = coarse.shape[0]
+        var parent = List[Int32](capacity=self.rows)
+        var counts = List[Int](length=self.coarse_rows + 1, fill=0)
+        for p in down[1]:
+            parent.append(Int32(p))
+            counts[p + 1] += 1
+        for i in range(self.coarse_rows):
+            counts[i + 1] += counts[i]
+        var first = List[Int32](capacity=self.coarse_rows + 1)
+        for c in counts:
+            first.append(Int32(c))
+        var fill = counts.copy()
+        var child = List[Int32](length=self.rows, fill=0)
+        for r in range(self.rows):
+            var p = down[1][r]
+            child[fill[p]] = Int32(r)
+            fill[p] += 1
+        self.parent = gpu.table(parent)
+        self.first = gpu.table(first)
+        self.child = gpu.table(child)
+        self.fine_map = gpu.table(neighbor_table(coords, 64))
+        self.coarse_map = gpu.table(neighbor_table(coarse, 32))
+        self.segments = gpu.full_segments(self.coarse_rows, self.coarse_rows)
+        self.context_segments = gpu.full_segments(self.coarse_rows, 77)
+        self.ape = gpu.upload(absolute_position(coarse))
+
+    def _res(mut self, mut gpu: TrellisGpu, x: Rows, key: String, co: Int, map: Int, act: Rows) raises -> Rows:
+        """SparseResBlock3d on already up/downsampled input `x`."""
+        var ci = x.cols
+        var emb = gpu.linear(self.weights, act, key + "emb_layers.1", 2 * co)
+        var n1 = gpu.norm(
+            x,
+            1e-6,
+            gain=gpu.vector(self.weights, key + "norm1.weight", [ci]),
+            bias=gpu.vector(self.weights, key + "norm1.bias", [ci]),
+            act=ACT_SILU,
+        )
+        var c1 = gpu.conv(self.weights, n1, key + "conv1.conv", co, map)
+        # emb = [scale | shift]
+        var n2 = gpu.norm(c1, 1e-6, mod=emb.address(), shift=1, scale=0, act=ACT_SILU)
+        var h = gpu.conv(self.weights, n2, key + "conv2.conv", co, map)
+        if ci == co:
+            gpu.add(h, x)
+            gpu.flush()
+        else:
+            var skip = gpu.linear(self.weights, x, key + "skip_connection", co)
+            gpu.add(h, skip)
+            gpu.flush()
+            _ = skip.count()
+        _ = emb.count() + n1.count() + c1.count() + n2.count()
+        return h^
+
+    def velocity(mut self, mut gpu: TrellisGpu, x: Tensor, model_time: Float32, conditional: Bool) raises -> Tensor:
+        if x.shape != [self.rows, 8]:
+            raise Error("Expected [N, 8] structured latent features")
+        var h0 = weighted_linear(self.weights, self.pool, x, "input_layer", 256)
+        _round_half(h0)
+        var temb = timestep_embedding(self.weights, self.pool, model_time)
+        var act = gpu.upload(_silu_half(temb))
+        var h = gpu.upload(h0)
+        var skip0 = self._res(gpu, h, "input_blocks.0.", 256, self.fine_map, act)
+        var skip1 = self._res(gpu, skip0, "input_blocks.1.", 256, self.fine_map, act)
+        var pooled = gpu.mean_children(skip1, self.first, self.child, self.coarse_rows)
+        var skip2 = self._res(gpu, pooled, "input_blocks.2.", WIDTH, self.coarse_map, act)
+        var t = gpu.concat(skip2, gpu.empty(self.coarse_rows, 0))
+        gpu.add(t, self.ape)
+        if conditional:
+            cross_blocks(gpu, self.weights, t, temb, self.cond, False, self.segments, self.context_segments)
+        else:
+            cross_blocks(gpu, self.weights, t, temb, self.neg, False, self.segments, self.context_segments)
+        var joined = gpu.concat(t, skip2)
+        var fine = gpu.gather(joined, self.parent, self.rows)
+        var o0 = self._res(gpu, fine, "out_blocks.0.", 256, self.fine_map, act)
+        var j1 = gpu.concat(o0, skip1)
+        var o1 = self._res(gpu, j1, "out_blocks.1.", 256, self.fine_map, act)
+        var j2 = gpu.concat(o1, skip0)
+        var o2 = self._res(gpu, j2, "out_blocks.2.", 256, self.fine_map, act)
+        var normed = gpu.norm(o2, 1e-5)
+        var out = gpu.download(normed)
+        _ = h.count() + pooled.count() + joined.count() + fine.count() + j1.count() + j2.count() + act.count()
+        return weighted_linear(self.weights, self.pool, out, "out_layer", 8)
+
+
+# ---------------------------------------------------------------- sampler
+
+
+def trellis_time(step: Int, steps: Int) -> Float64:
+    """linspace(1, 0, steps + 1) rescaled with rescale_t = 3."""
+    var t = Float64(steps - step) / Float64(steps)
+    return 3 * t / (1 + 2 * t)
+
+
+def sample_trellis_flow[M: TrellisVelocity](
+    mut model: M, mut gpu: TrellisGpu, var x: Tensor, steps: Int, verbose: Bool = False
+) raises -> Tensor:
+    """FlowEulerGuidanceIntervalSampler: CFG 7.5 for t in [0.5, 0.95], plain Euler elsewhere."""
+    if steps < 1:
+        raise Error("Need at least one sampling step")
+    if x.ext != 0:
+        x = Tensor.floats(x.shape.copy(), x.owned_floats())
+    for i in range(steps):
+        var t = trellis_time(i, steps)
+        var dt = Float32(t - trellis_time(i + 1, steps))
+        var mt = Float32(1000 * t)
+        var v = model.velocity(gpu, x, mt, True)
+        if t >= 0.5 and t <= 0.95:
+            var neg = model.velocity(gpu, x, mt, False)
+            for p in range(len(x.f)):
+                x.f[p] -= dt * (Float32(8.5) * v.f[p] - Float32(7.5) * neg.f[p])
+        else:
+            for p in range(len(x.f)):
+                x.f[p] -= dt * v.f[p]
+        if verbose:
+            print("  step", i + 1, "of", steps)
+    return x^
+
+
+# ---------------------------------------------------------------- noise
+
+
+struct TorchCpuRandom(Movable):
+    """torch.manual_seed / torch.randn on the CPU generator (MT19937, float32 Box-Muller)."""
+
+    var state: List[UInt32]
+    var index: Int
+
+    def __init__(out self, seed: UInt32):
+        self.state = List[UInt32](length=624, fill=0)
+        self.state[0] = seed
+        for i in range(1, 624):
+            self.state[i] = UInt32(1812433253) * (self.state[i - 1] ^ (self.state[i - 1] >> 30)) + UInt32(i)
+        self.index = 624
+
+    def _next(mut self) -> UInt32:
+        if self.index == 624:
+            for i in range(624):
+                var y = (self.state[i] & 0x80000000) | (self.state[(i + 1) % 624] & 0x7FFFFFFF)
+                self.state[i] = self.state[(i + 397) % 624] ^ (y >> 1) ^ ((UInt32(0) - (y & 1)) & 0x9908B0DF)
+            self.index = 0
+        var y = self.state[self.index]
+        self.index += 1
+        y ^= y >> 11
+        y ^= (y << 7) & 0x9D2C5680
+        y ^= (y << 15) & 0xEFC60000
+        y ^= y >> 18
+        return y
+
+    def _uniform(mut self) -> Float32:
+        return Float32(self._next() & 0xFFFFFF) / 16777216
+
+    def randn(mut self, count: Int) raises -> List[Float32]:
+        if count < 16:
+            raise Error("TorchCpuRandom.randn needs at least 16 values")
+        var data = List[Float32](capacity=count)
+        for _ in range(count):
+            data.append(self._uniform())
+        for first in range(0, count - 15, 16):
+            _fill16(data, first)
+        if count % 16 != 0:
+            var first = count - 16
+            for j in range(16):
+                data[first + j] = self._uniform()
+            _fill16(data, first)
+        return data^
+
+
+def _fill16(mut data: List[Float32], first: Int):
+    for j in range(8):
+        var u1 = 1 - data[first + j]
+        var u2 = data[first + 8 + j]
+        var radius = sqrt(-2 * log(u1))
+        var theta = Float32(6.283185307179586 * Float64(u2))
+        data[first + j] = radius * cos(theta)
+        data[first + 8 + j] = radius * sin(theta)

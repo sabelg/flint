@@ -1,0 +1,143 @@
+<style>
+body>h1,body>footer{display:none}
+body{--accent:#a7fff0;--ink:#131c29;--paper:#edf4fc;--panel:#111b30eb;--edge:#a8b8cb68}
+body[data-course="rally"]{--accent:#ffdd95;--ink:#282b22;--paper:#f8f1dd;--panel:#2d3026ee;--edge:#e9e3cb78}
+body[data-course="ion"]>canvas{background:linear-gradient(180deg,#282546 4%,#6a517a 30%,#c89095 55%,#ffd5a0 72%,#ac8da4 100%)!important}
+body[data-course="rally"]>canvas{background:linear-gradient(180deg,#8aaeba 5%,#c4d4ce 38%,#f5ddac 70%,#d7c99f)!important}
+.race-ui{position:fixed;inset:0;pointer-events:none;color:var(--paper);font:500 16px/1.35 "Barlow","Arial",sans-serif;user-select:none}
+.race-ui *{box-sizing:border-box}.race-ui [hidden]{display:none!important}
+.race-ui button,.race-ui a{touch-action:manipulation;pointer-events:auto;font-weight:700;line-height:1.1;font-family:inherit;font-size:15px;color:var(--paper);background:var(--panel);border:1px solid var(--edge);border-radius:4px;padding:11px 15px;text-decoration:none;cursor:pointer}
+.race-ui button:focus-visible,.race-ui a:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+.race-ui header{position:absolute;top:max(14px,env(safe-area-inset-top));left:max(16px,env(safe-area-inset-left));right:max(16px,env(safe-area-inset-right));display:flex;align-items:center;justify-content:space-between}
+.race-ui .telemetry{display:flex;align-items:center;gap:9px}
+.race-ui .lapclock{font:600 clamp(18px,3.3vw,34px)/1 monospace;letter-spacing:-.055em;text-shadow:0 1px 5px #191c20}
+.race-ui .brief{position:absolute;left:clamp(16px,4.3vw,75px);bottom:clamp(18px,6.2vh,70px);width:min(390px,calc(100vw - 32px));background:var(--panel);padding:clamp(17px,2.4vw,28px);border-top:3px solid var(--accent);box-shadow:0 15px 45px #11151d3b}
+.race-ui .route{font:650 13px/1.15 monospace;color:var(--accent);text-transform:uppercase;letter-spacing:.08em}.race-ui h2{font:bold italic clamp(39px,5vw,65px)/.94 "Barlow Condensed","Arial Narrow",Arial,sans-serif;letter-spacing:-.064em;margin:.14em 0 .18em}
+body[data-course="rally"] .race-ui h2{font-family:Georgia,serif;font-style:normal;letter-spacing:-.055em}.race-ui p{margin:0 0 13px;font-size:16px;max-width:39ch}.race-ui .legend{font:500 13px/1.4 monospace;opacity:.86}
+.race-ui .primary,.race-ui .pads .active{color:var(--ink);background:var(--accent);border-color:var(--accent);font-weight:760}
+.race-ui .map-panel{position:absolute;top:72px;right:16px;background:var(--panel);padding:8px 10px;border-radius:4px}
+.race-ui .map-panel canvas{width:122px;height:100px;display:block}
+.race-ui .speed-panel{position:absolute;bottom:22px;left:16px;min-width:187px;padding:12px 16px;border-left:3px solid var(--accent);background:var(--panel)}
+.race-ui .speed-panel b{font:700 29px/1 monospace;letter-spacing:-.06em}.race-ui .speed-panel small{margin-left:4px;font-size:13px}
+.race-ui .metric{display:block;margin-top:6px;font:600 14px/1.15 monospace;color:var(--accent)}.race-ui .notice{position:absolute;bottom:26px;right:16px;padding:8px 12px;background:var(--panel);color:var(--accent);font-weight:700;border-radius:4px}.race-ui .notice:empty{display:none}
+.race-ui .pads{display:none;position:absolute;bottom:max(12px,env(safe-area-inset-bottom));left:12px;right:12px;justify-content:space-between;gap:8px}
+.race-ui .pads div{display:flex;gap:5px}.race-ui .pads button{touch-action:none;min-height:49px;min-width:50px;padding:0 12px}
+@media(pointer:coarse),(max-width:680px){.race-ui[data-running="yes"] .pads{display:flex}.race-ui .speed-panel,.race-ui .notice{bottom:77px}.race-ui .legend{display:none}.race-ui .map-panel canvas{width:86px;height:73px}.race-ui .speed-panel{min-width:130px;padding:9px 12px}.race-ui .speed-panel b{font-size:24px}.race-ui .brief{padding:17px}.race-ui header{left:12px;right:12px}.race-ui .telemetry{gap:5px}}
+@media(max-height:480px){.race-ui .brief{bottom:12px;padding:13px 17px}.race-ui h2{font-size:34px}.race-ui p{margin-bottom:8px}.race-ui .map-panel{display:none}.race-ui .notice{bottom:68px}.race-ui .speed-panel{min-width:105px;padding:6px 9px}}
+
+/* Ion's flight instruments and the rally navigator's paper roadbook share inputs. */
+body[data-course="ion"] .brief,body[data-course="ion"] .speed-panel {
+  border:1px solid #81e8e790;border-left:4px solid #75eee1;
+  background:linear-gradient(118deg,#111c34f5,#203752ed);border-radius:2px 19px 2px 2px;
+}
+body[data-course="ion"] .route {color:#aefff1;letter-spacing:.14em}
+body[data-course="ion"] .primary {background:#a0ffee;color:#142437;border:0;border-radius:2px 10px 2px 2px}
+body[data-course="rally"] .brief,body[data-course="rally"] .speed-panel,body[data-course="rally"] .map-panel {
+  background:#f4ebce; color:#2b332e;border:1px solid #6b6c5d;border-radius:2px;box-shadow:3px 3px 0 #3e413581;
+}
+body[data-course="rally"] .brief {border-top:6px solid #ad5136}
+body[data-course="rally"] .route,body[data-course="rally"] .metric {color:#764025}
+body[data-course="rally"] .brief .primary {background:#31483d;color:#fff8df;border-color:#31483d}
+body[data-course="rally"] .brief h2 {font-weight:700;font-style:italic}
+.race-ui .speed-meter {height:4px;width:100%;display:block;margin-top:7px;background:#73898766}
+.race-ui .speed-meter i {display:block;height:100%;width:100%;transform:scaleX(0);transform-origin:left;background:#66ecdb}
+body[data-course="rally"] .speed-meter i {background:#b05d37}
+
+</style>
+<section class="race-ui" aria-label="Race controls">
+  <header><a href="./">Gallery</a><div class="telemetry"><time class="lapclock" hidden>0:00.00</time><button class="recover" hidden>Recover +3s</button><button class="pause" hidden>Pause</button></div></header>
+  <section class="brief"><div class="route"></div><h2>Loading course</h2><p class="desc"></p><p class="legend"></p><button class="primary" disabled>Loading</button> <button class="restart" hidden>Restart</button></section>
+  <div class="map-panel" hidden><canvas width="200" height="164" aria-label="Circuit map"></canvas></div>
+  <div class="speed-panel" hidden><b>0</b><small>km/h</small><span class="metric"></span><span class="speed-meter" aria-hidden="true"><i></i></span></div>
+  <div class="notice" role="status"></div>
+  <div class="pads"><div><button data-key="left" aria-label="Steer left">◀</button><button data-key="right" aria-label="Steer right">▶</button></div><div><button data-key="brake">Brake</button><button data-key="action"></button></div></div>
+</section>
+<script>
+window.flintPresentation={maxPixelRatio:1.4,retainFrame:true,atmosphere:{color:[.49,.60,.59],density:0},mount({canvas,read,control,setView,resume}){
+  const ui=document.querySelector('.race-ui'),q=s=>ui.querySelector(s);
+  const ion=read(60)===1, title=ion?'Ion Ribbon':'Dust Run';
+  const itinerary=ion?'Pelagos Observatory':'Coldwater Ridge';
+  const action=ion?'Thrust':'Handbrake';
+  const objective=ion?'Fly two laps above the observatory. Thread the turquoise gates to recharge your thrusters.':'Drive through twelve pairs of flags in order. Use the handbrake to slide through the forest hairpins.';
+  const recordKey=ion?'flint.ion-ribbon.time.v1':'flint.dust-run.coldwater.time.v1';
+  document.body.dataset.course=ion?'ion':'rally';
+  window.flintPresentation.atmosphere=ion?{color:[.47,.36,.53],density:.0009}:{color:[.65,.71,.68],density:.0023};
+  canvas.setAttribute('aria-label',title+' driving game');
+  q('[data-key="action"]').textContent=action;
+  q('.legend').textContent='A / D steer · S brake · Space '+action.toLowerCase();
+  const buttons=[...ui.querySelectorAll('button[data-key]')], keys=new Map(), fingers=new Map();
+  const start=q('.primary'), pause=q('.pause'), recover=q('.recover'), clock=q('time');
+  const map=q('.map-panel canvas').getContext('2d'), route=Array.from({length:64},(_,i)=>[read(64+2*i),read(65+2*i)]);
+  let best=0;
+  try{best=Number(localStorage.getItem(recordKey))||0}catch{}
+  let phase=-1,dirty=true,last=-100,openingFrames=24;
+  const stamp=s=>{const cs=Math.floor(s*100+.001);return Math.floor(cs/6000)+':'+String(Math.floor(cs/100)%60).padStart(2,'0')+'.'+String(cs%100).padStart(2,'0')};
+  const active=key=>[...keys.values(),...fingers.values()].includes(key);
+  function inputs(){
+    control(1,Number(active('right'))-Number(active('left')));
+    control(2,Number(active('brake')));control(3,Number(active('action')));
+    for(const b of buttons)b.classList.toggle('active',active(b.dataset.key));
+  }
+  function release(){fingers.clear();keys.clear();inputs()}
+  function launch(){release();control(0,1);resume();dirty=true;canvas.focus({preventScroll:true})}
+  function togglePause(){const p=read(0);if(p!==1&&p!==3)return;release();control(4,1);resume();dirty=true}
+  start.onclick=()=>read(0)===3?togglePause():launch();start.disabled=false;
+  q('.restart').onclick=launch;pause.onclick=togglePause;
+  recover.onclick=()=>{if(!ion&&read(0)===1)control(5,1);canvas.focus({preventScroll:true})};
+  for(const b of buttons){
+    b.onpointerdown=e=>{e.preventDefault();b.setPointerCapture(e.pointerId);fingers.set(e.pointerId,b.dataset.key);inputs()};
+    b.onpointerup=b.onpointercancel=b.onlostpointercapture=e=>{fingers.delete(e.pointerId);inputs()};
+  }
+  const bindings={ArrowLeft:'left',KeyA:'left',ArrowRight:'right',KeyD:'right',ArrowDown:'brake',KeyS:'brake',Space:'action'};
+  window.addEventListener('keydown',e=>{
+    if(e.repeat)return;
+    if(e.code==='Escape'||e.code==='KeyP'){togglePause();return}
+    if(e.code==='Enter'&&read(0)!==1&&e.target.tagName!=='BUTTON'&&e.target.tagName!=='A'){e.preventDefault();start.click();return}
+    if(read(0)!==1)return;
+    if(e.code==='KeyR'&&!ion){recover.click();return}
+    if(bindings[e.code]){e.preventDefault();keys.set(e.code,bindings[e.code]);inputs()}
+  });
+  window.addEventListener('keyup',e=>{if(keys.delete(e.code)){e.preventDefault();inputs()}});
+  function suspend(){release();if(read(0)===1)togglePause()}
+  window.addEventListener('blur',suspend);document.addEventListener('visibilitychange',()=>{if(document.hidden)suspend()});
+  function drawMap(){
+    map.clearRect(0,0,200,164);
+    map.fillStyle=ion?'#14263a':'#f4ebce'; map.fillRect(0,0,200,164);
+    map.strokeStyle=ion?'#345069':'#d1c8a8'; map.lineWidth=.65; map.beginPath();
+    for(let i=10;i<200;i+=20){map.moveTo(i,0);map.lineTo(i,164)}
+    for(let j=12;j<164;j+=20){map.moveTo(0,j);map.lineTo(200,j)}
+    map.stroke();
+    const point=([x,z])=>[100+x*.78,82-z*.7];
+    map.strokeStyle=ion?'#9baec3':'#546850';map.lineWidth=3;map.lineJoin='round';map.beginPath();
+    route.forEach((p,i)=>{const [x,y]=point(p);i?map.lineTo(x,y):map.moveTo(x,y)});map.closePath();map.stroke();
+    const mark=(p,r,col)=>{const [x,y]=point(p);map.fillStyle=col;map.beginPath();map.arc(x,y,r,0,Math.PI*2);map.fill()};
+    if(!ion)mark(route[Math.round((Math.floor(read(5))+1)*64/12)%64],5,'#995419');
+    const t=read(2)*2*64, i=Math.floor(t)%64, n=(i+1)%64, u=t-Math.floor(t);
+    const player=ion?route[i].map((v,j)=>v+(route[n][j]-v)*u):[read(30),read(31)];
+    mark(player,4.7,ion?'#a7fff0':'#bc4326');
+  }
+  return {needsRender:()=>openingFrames>0||dirty||read(0)!==phase||phase===1,update(now){
+    const p=read(0),running=p===1,changed=p!==phase;
+    setView([read(20),read(21),read(22)],[read(23),read(24),read(25)]);
+    if(changed){
+      phase=p;ui.dataset.running=running?'yes':'no';q('.brief').hidden=running;
+      for(const el of [pause,clock,q('.map-panel'),q('.speed-panel')])el.hidden=!running;
+      recover.hidden=ion||!running;q('.restart').hidden=p!==3;q('.legend').hidden=p!==0;
+      q('.route').textContent=itinerary;
+      q('h2').textContent=p===3?'Paused':p===2?(ion?'Flight complete':'Stage complete'):title;
+      if(p===2){const t=read(1);if(!best||t<best){best=t;try{localStorage.setItem(recordKey,String(t))}catch{}}}
+      q('.desc').textContent=p===2?'Time '+stamp(read(1))+' · Best '+stamp(best)+(ion?' · '+Math.round(read(5))+' / 16 gates':''):
+        p===3?'Time '+stamp(read(1))+' · '+(ion?'Lap '+Math.min(2,Math.floor(read(2)*2)+1):Math.round(read(5))+' / 12 controls'):
+        objective+(best?' Best '+stamp(best)+'.':'');
+      start.textContent=p===3?'Resume':p===2?'Race again':ion?'Launch flight':'Start stage';
+    }
+    openingFrames=Math.max(0,openingFrames-1);dirty=false;
+    if(!changed&&now-last<65)return;last=now;
+    q('.speed-meter i').style.transform='scaleX('+Math.max(0,Math.min(1,read(3)/(ion?49:29)))+')';
+    clock.textContent=stamp(read(1));q('.speed-panel b').textContent=Math.round(read(3)*3.6);
+    q('.metric').textContent=ion?'Lap '+Math.min(2,Math.floor(read(2)*2)+1)+'/2 · '+Math.round(read(4)*100)+'% thrust':'Control '+Math.min(12,Math.floor(read(5))+1)+'/12';
+    q('.notice').textContent=!running?'':read(14)>0?(ion?'Rail contact':'Recovery +3s'):read(10)>.01?(ion?'Gate charged':'Control cleared'):ion&&read(15)>.5?'Thrusters on':!ion&&read(15)>.01?'Roadside contact':!ion&&read(4)>6.5?'Grass · low grip':'';
+    if(running)drawMap();
+  }};
+}};
+</script>

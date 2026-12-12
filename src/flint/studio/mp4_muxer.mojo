@@ -1,0 +1,3217 @@
+"""Pure-Mojo 1.2 Native Compressed `.mp4` (MJPEG ISO BMFF) Encoder & Muxer (`flint.studio.mp4_muxer`).
+
+100% Pure Mojo 1.2 (zero C/C++ wrapper libraries, zero external binaries):
+  - Self-contained 4:2:0 Baseline Sequential JPEG (`SOF0`) frame encoder with:
+      * ITU-T.81 Table K.1 (Luminance) and Table K.2 (Chrominance) quantization tables
+      * ITU-T.81 Annex K.3 (Luminance) and Annex K.4 (Chrominance) Huffman tables
+      * BT.601 full-range YCbCr conversion with 2x2 chroma box-averaging
+      * Precomputed `Jpeg420EncoderContext` with SIMD8 separable 2D FDCT
+      * MSB-first entropy bit writer with `0xFF -> 0xFF 0x00` byte stuffing
+  - Big-endian ISO BMFF `.mp4` container muxer (`ftyp` + `moov` + `mdat`, `mp4v` / `esds` OTI `0x6C`)
+    with even-dimension enforcement (`w = width & (~1), h = height & (~1)`) and exact `stco` patching.
+  - Pure-Mojo ISO BMFF inspection (`inspect_mp4_bytes`) and sample extraction (`extract_mp4_sample`).
+"""
+from std.collections import List
+from std.math import abs, cos, max, min, sqrt
+
+from flint.platform.os import make_dirs, parent_directory, write_file_durable
+from flint.studio.video_canvas import FrameCanvas, rasterize_frame_argb
+
+
+@always_inline
+def _zigzag_idx(index: Int) -> Int:
+    comptime _ZIGZAG = SIMD[DType.uint8, 64](
+        0, 1, 8, 16, 9, 2, 3, 10,
+        17, 24, 32, 25, 18, 11, 4, 5,
+        12, 19, 26, 33, 40, 48, 41, 34,
+        27, 20, 13, 6, 7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36,
+        29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46,
+        53, 60, 61, 54, 47, 55, 62, 63,
+    )
+    return Int(_ZIGZAG[index])
+
+
+@always_inline
+def _bit_category(v: Int) -> Tuple[Int, Int]:
+    if v == 0:
+        return (0, 0)
+    var av = abs(v)
+    var cat = 0
+    var tmp = av
+    while tmp > 0:
+        cat += 1
+        tmp >>= 1
+    var mag = v if v > 0 else (v + (1 << cat) - 1)
+    return (cat, mag)
+
+
+def _build_huff_enc_codes[
+    N_SYMS: Int
+](counts: Array[Int, 16], syms: Array[Int, N_SYMS]) -> Tuple[List[Int], List[Int]]:
+    var codes = List[Int](length=256, fill=0)
+    var lens = List[Int](length=256, fill=0)
+    var code = 0
+    var idx = 0
+    for length in range(1, 17):
+        var c = counts[length - 1]
+        for _ in range(c):
+            var sym = syms[idx]
+            codes[sym] = code
+            lens[sym] = length
+            code += 1
+            idx += 1
+        code <<= 1
+    return (codes^, lens^)
+
+
+struct _JpegBitSink(Movable):
+    var out: List[UInt8]
+    var buf: UInt32
+    var count: Int
+
+    def __init__(out self, var initial: List[UInt8]):
+        self.out = initial^
+        self.buf = 0
+        self.count = 0
+
+    @always_inline
+    def write_bits(mut self, code: Int, nbits: Int):
+        self.buf = (self.buf << UInt32(nbits)) | UInt32(code & ((1 << nbits) - 1))
+        self.count += nbits
+        while self.count >= 8:
+            self.count -= 8
+            var b = UInt8((self.buf >> UInt32(self.count)) & 0xFF)
+            self.out.append(b)
+            if b == 0xFF:
+                self.out.append(0x00)
+
+    def finish(deinit self) -> List[UInt8]:
+        return self.out^
+
+
+struct Jpeg420EncoderContext(Copyable, Movable):
+    """Precomputed 4:2:0 Baseline Sequential JPEG encoder state (tables, FDCT basis & Huffman LUTs)."""
+
+    var quality: Int
+    var lum_qtbl_zz: List[UInt8]
+    var chr_qtbl_zz: List[UInt8]
+    var inv_q_lum_rows: List[SIMD[DType.float32, 8]]
+    var inv_q_chr_rows: List[SIMD[DType.float32, 8]]
+    var cos_col_vecs: List[SIMD[DType.float32, 8]]
+    var cos_scalar: List[Float32]
+    var dc0_codes: List[Int]
+    var dc0_lens: List[Int]
+    var ac0_codes: List[Int]
+    var ac0_lens: List[Int]
+    var dc1_codes: List[Int]
+    var dc1_lens: List[Int]
+    var ac1_codes: List[Int]
+    var ac1_lens: List[Int]
+    var dht_bytes: List[UInt8]
+
+    def __init__(out self, quality: Int = 80):
+        var q_clamped = max(10, min(100, quality))
+        self.quality = q_clamped
+        var q_scale = (5000 // q_clamped) if q_clamped < 50 else (200 - 2 * q_clamped)
+
+        # ITU-T.81 Table K.1 Luminance & Table K.2 Chrominance quantization matrices
+        var std_lum_q: Array[Int, 64] = [
+            16, 11, 10, 16, 24, 40, 51, 61,
+            12, 12, 14, 19, 26, 58, 60, 55,
+            14, 13, 16, 24, 40, 57, 69, 56,
+            14, 17, 22, 29, 51, 87, 80, 62,
+            18, 22, 37, 56, 68, 109, 103, 77,
+            24, 35, 55, 64, 81, 104, 113, 92,
+            49, 64, 78, 87, 103, 121, 120, 101,
+            72, 92, 95, 98, 112, 100, 103, 99,
+        ]
+        var std_chr_q: Array[Int, 64] = [
+            17, 18, 24, 47, 99, 99, 99, 99,
+            18, 21, 26, 66, 99, 99, 99, 99,
+            24, 26, 56, 99, 99, 99, 99, 99,
+            47, 66, 99, 99, 99, 99, 99, 99,
+            99, 99, 99, 99, 99, 99, 99, 99,
+            99, 99, 99, 99, 99, 99, 99, 99,
+            99, 99, 99, 99, 99, 99, 99, 99,
+            99, 99, 99, 99, 99, 99, 99, 99,
+        ]
+
+        var lum_spatial = List[Float32](length=64, fill=Float32(1.0))
+        var chr_spatial = List[Float32](length=64, fill=Float32(1.0))
+        self.lum_qtbl_zz = List[UInt8](length=64, fill=1)
+        self.chr_qtbl_zz = List[UInt8](length=64, fill=1)
+
+        for k in range(64):
+            var sp = _zigzag_idx(k)
+            var ql = max(1, min(255, (std_lum_q[sp] * q_scale + 50) // 100))
+            var qc = max(1, min(255, (std_chr_q[sp] * q_scale + 50) // 100))
+            lum_spatial[sp] = Float32(1.0) / Float32(ql)
+            chr_spatial[sp] = Float32(1.0) / Float32(qc)
+            self.lum_qtbl_zz[k] = UInt8(ql)
+            self.chr_qtbl_zz[k] = UInt8(qc)
+
+        self.inv_q_lum_rows = List[SIMD[DType.float32, 8]](capacity=8)
+        self.inv_q_chr_rows = List[SIMD[DType.float32, 8]](capacity=8)
+        for v in range(8):
+            var rl = SIMD[DType.float32, 8](0.0)
+            var rc = SIMD[DType.float32, 8](0.0)
+            for u in range(8):
+                rl[u] = lum_spatial[v * 8 + u]
+                rc[u] = chr_spatial[v * 8 + u]
+            self.inv_q_lum_rows.append(rl)
+            self.inv_q_chr_rows.append(rc)
+
+        # Separable FDCT cosine table `C[u * 8 + x]` and transposed vectors `cos_col_vecs[x][u] = C[u, x]`
+        self.cos_scalar = List[Float32](length=64, fill=Float32(0.0))
+        self.cos_col_vecs = List[SIMD[DType.float32, 8]](length=8, fill=SIMD[DType.float32, 8](0.0))
+        var inv_sqrt2 = Float32(1.0) / sqrt(Float32(2.0))
+        for u in range(8):
+            var cu = inv_sqrt2 if u == 0 else Float32(1.0)
+            for x in range(8):
+                var c = Float32(0.5) * cu * cos((Float32(2 * x + 1) * Float32(u) * Float32(3.1415926535)) / Float32(16.0))
+                self.cos_scalar[u * 8 + x] = c
+                self.cos_col_vecs[x][u] = c
+
+        # ITU-T.81 Annex K.3 Luminance DC & AC Huffman tables
+        var dc0_counts: Array[Int, 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+        var dc0_syms: Array[Int, 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        var ac0_counts: Array[Int, 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125]
+        var ac0_syms: Array[Int, 162] = [
+            0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+            0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0,
+            0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28,
+            0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+            0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+            0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+            0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+            0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5,
+            0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2,
+            0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+            0xF9, 0xFA,
+        ]
+
+        # ITU-T.81 Annex K.4 Chrominance DC & AC Huffman tables
+        var dc1_counts: Array[Int, 16] = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+        var dc1_syms: Array[Int, 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        var ac1_counts: Array[Int, 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119]
+        var ac1_syms: Array[Int, 162] = [
+            0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+            0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52, 0xF0,
+            0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26,
+            0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+            0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+            0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+            0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5,
+            0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3,
+            0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA,
+            0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+            0xF9, 0xFA,
+        ]
+
+        var dc0 = _build_huff_enc_codes(dc0_counts, dc0_syms)
+        self.dc0_codes = dc0[0].copy()
+        self.dc0_lens = dc0[1].copy()
+        var ac0 = _build_huff_enc_codes(ac0_counts, ac0_syms)
+        self.ac0_codes = ac0[0].copy()
+        self.ac0_lens = ac0[1].copy()
+
+        var dc1 = _build_huff_enc_codes(dc1_counts, dc1_syms)
+        self.dc1_codes = dc1[0].copy()
+        self.dc1_lens = dc1[1].copy()
+        var ac1 = _build_huff_enc_codes(ac1_counts, ac1_syms)
+        self.ac1_codes = ac1[0].copy()
+        self.ac1_lens = ac1[1].copy()
+
+        self.dht_bytes = List[UInt8](capacity=436)
+        _append_dht(self.dht_bytes, 0x00, dc0_counts, dc0_syms)
+        _append_dht(self.dht_bytes, 0x10, ac0_counts, ac0_syms)
+        _append_dht(self.dht_bytes, 0x01, dc1_counts, dc1_syms)
+        _append_dht(self.dht_bytes, 0x11, ac1_counts, ac1_syms)
+
+    @always_inline
+    def _encode_block(
+        self,
+        mut bw: _JpegBitSink,
+        blk_rows: Array[SIMD[DType.float32, 8], 8],
+        ref inv_q_rows: List[SIMD[DType.float32, 8]],
+        ref dc_codes: List[Int],
+        ref dc_lens: List[Int],
+        ref ac_codes: List[Int],
+        ref ac_lens: List[Int],
+        mut prev_dc: Int,
+        mut q_sp: List[Int],
+        mut zz_q: List[Int],
+    ):
+        var tmp_rows = Array[SIMD[DType.float32, 8], 8](fill=SIMD[DType.float32, 8](0.0))
+        for r in range(8):
+            var acc = SIMD[DType.float32, 8](0.0)
+            var row = blk_rows[r]
+            for x in range(8):
+                acc += self.cos_col_vecs[x] * row[x]
+            tmp_rows[r] = acc
+
+        for v in range(8):
+            var acc = SIMD[DType.float32, 8](0.0)
+            var v_off = v * 8
+            for y in range(8):
+                acc += tmp_rows[y] * self.cos_scalar[v_off + y]
+            var qf = acc * inv_q_rows[v]
+            for u in range(8):
+                var val = qf[u]
+                var qi = Int(val + Float32(0.5)) if val >= Float32(0.0) else -Int(-val + Float32(0.5))
+                q_sp[v_off + u] = max(-1023, min(1023, qi))
+
+        for k in range(64):
+            zz_q[k] = q_sp[_zigzag_idx(k)]
+
+        # DC differential coding
+        var diff = zz_q[0] - prev_dc
+        prev_dc = zz_q[0]
+        var dc_cm = _bit_category(diff)
+        bw.write_bits(dc_codes[dc_cm[0]], dc_lens[dc_cm[0]])
+        if dc_cm[0] > 0:
+            bw.write_bits(dc_cm[1], dc_cm[0])
+
+        # AC run-length coding
+        var last_nz = 0
+        for k in range(1, 64):
+            if zz_q[k] != 0:
+                last_nz = k
+        var run = 0
+        for k in range(1, last_nz + 1):
+            var val = zz_q[k]
+            if val == 0:
+                run += 1
+            else:
+                while run >= 16:
+                    bw.write_bits(ac_codes[0xF0], ac_lens[0xF0])
+                    run -= 16
+                var ac_cm = _bit_category(val)
+                var rs = (run << 4) | ac_cm[0]
+                bw.write_bits(ac_codes[rs], ac_lens[rs])
+                bw.write_bits(ac_cm[1], ac_cm[0])
+                run = 0
+        if last_nz < 63:
+            bw.write_bits(ac_codes[0x00], ac_lens[0x00])
+
+    def encode_frame(
+        self,
+        pixels: List[UInt32],
+        width: Int,
+        height: Int,
+        src_stride: Int = -1,
+    ) -> List[UInt8]:
+        """Encodes an `0xAARRGGBB` pixel buffer into a 4:2:0 Baseline Sequential JPEG (`SOF0`) byte stream."""
+        var empty = List[UInt8]()
+        var w = width & (~1)
+        var h = height & (~1)
+        var stride = src_stride if src_stride > 0 else width
+        if w < 2 or h < 2 or w > 65535 or h > 65535 or stride < w:
+            return empty^
+        if stride > Int.MAX // h or len(pixels) < (h - 1) * stride + w:
+            return empty^
+
+        var hdr = List[UInt8](capacity=max(1024, (w * h) // 16 + 768))
+
+        # 1. SOI + JFIF APP0
+        hdr.append(0xFF); hdr.append(0xD8)
+        var app0: Array[Int, 18] = [
+            0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00,
+            0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        ]
+        for b in app0:
+            hdr.append(UInt8(b))
+
+        # 2. DQT (table 0 = Lum K.1, table 1 = Chr K.2)
+        hdr.append(0xFF); hdr.append(0xDB); hdr.append(0x00); hdr.append(67); hdr.append(0x00)
+        for k in range(64):
+            hdr.append(self.lum_qtbl_zz[k])
+        hdr.append(0xFF); hdr.append(0xDB); hdr.append(0x00); hdr.append(67); hdr.append(0x01)
+        for k in range(64):
+            hdr.append(self.chr_qtbl_zz[k])
+
+        # 3. SOF0 (Baseline 8-bit 4:2:0 3-component YCbCr)
+        hdr.append(0xFF); hdr.append(0xC0); hdr.append(0x00); hdr.append(17); hdr.append(8)
+        hdr.append(UInt8((h >> 8) & 0xFF)); hdr.append(UInt8(h & 0xFF))
+        hdr.append(UInt8((w >> 8) & 0xFF)); hdr.append(UInt8(w & 0xFF))
+        hdr.append(3)
+        hdr.append(1); hdr.append(0x22); hdr.append(0)  # Y:  H=2, V=2, DQT=0
+        hdr.append(2); hdr.append(0x11); hdr.append(1)  # Cb: H=1, V=1, DQT=1
+        hdr.append(3); hdr.append(0x11); hdr.append(1)  # Cr: H=1, V=1, DQT=1
+
+        # 4. DHT (DC0, AC0, DC1, AC1 prebuilt from Annex K.3/K.4)
+        for i in range(len(self.dht_bytes)):
+            hdr.append(self.dht_bytes[i])
+
+        # 5. SOS (Y->DC0/AC0, Cb->DC1/AC1, Cr->DC1/AC1)
+        var sos: Array[Int, 14] = [0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]
+        for b in sos:
+            hdr.append(UInt8(b))
+
+        var bw = _JpegBitSink(hdr^)
+        var prev_y = 0
+        var prev_cb = 0
+        var prev_cr = 0
+        var q_sp = List[Int](length=64, fill=0)
+        var zz_q = List[Int](length=64, fill=0)
+
+        var mcu_w = (w + 15) // 16
+        var mcu_h = (h + 15) // 16
+
+        var y00 = Array[SIMD[DType.float32, 8], 8](fill=SIMD[DType.float32, 8](0.0))
+        var y10 = Array[SIMD[DType.float32, 8], 8](fill=SIMD[DType.float32, 8](0.0))
+        var y01 = Array[SIMD[DType.float32, 8], 8](fill=SIMD[DType.float32, 8](0.0))
+        var y11 = Array[SIMD[DType.float32, 8], 8](fill=SIMD[DType.float32, 8](0.0))
+        var cb_blk = Array[SIMD[DType.float32, 8], 8](fill=SIMD[DType.float32, 8](0.0))
+        var cr_blk = Array[SIMD[DType.float32, 8], 8](fill=SIMD[DType.float32, 8](0.0))
+
+        for my in range(mcu_h):
+            var base_y = my * 16
+            for mx in range(mcu_w):
+                var base_x = mx * 16
+                # Sample 16x16 MCU into 4 luma 8x8 blocks and 2x2 box-averaged Cb/Cr 8x8 blocks
+                for cy in range(8):
+                    var sy0 = min(h - 1, base_y + cy * 2)
+                    var sy1 = min(h - 1, base_y + cy * 2 + 1)
+                    var row0 = sy0 * stride
+                    var row1 = sy1 * stride
+                    var cb_row = SIMD[DType.float32, 8](0.0)
+                    var cr_row = SIMD[DType.float32, 8](0.0)
+                    for cx in range(8):
+                        var sx0 = min(w - 1, base_x + cx * 2)
+                        var sx1 = min(w - 1, base_x + cx * 2 + 1)
+
+                        var p00 = pixels[row0 + sx0]
+                        var p10 = pixels[row0 + sx1]
+                        var p01 = pixels[row1 + sx0]
+                        var p11 = pixels[row1 + sx1]
+
+                        var r00 = Float32((p00 >> UInt32(16)) & UInt32(0xFF))
+                        var g00 = Float32((p00 >> UInt32(8)) & UInt32(0xFF))
+                        var b00 = Float32(p00 & UInt32(0xFF))
+
+                        var r10 = Float32((p10 >> UInt32(16)) & UInt32(0xFF))
+                        var g10 = Float32((p10 >> UInt32(8)) & UInt32(0xFF))
+                        var b10 = Float32(p10 & UInt32(0xFF))
+
+                        var r01 = Float32((p01 >> UInt32(16)) & UInt32(0xFF))
+                        var g01 = Float32((p01 >> UInt32(8)) & UInt32(0xFF))
+                        var b01 = Float32(p01 & UInt32(0xFF))
+
+                        var r11 = Float32((p11 >> UInt32(16)) & UInt32(0xFF))
+                        var g11 = Float32((p11 >> UInt32(8)) & UInt32(0xFF))
+                        var b11 = Float32(p11 & UInt32(0xFF))
+
+                        var l00 = Float32(0.299) * r00 + Float32(0.587) * g00 + Float32(0.114) * b00 - Float32(128.0)
+                        var l10 = Float32(0.299) * r10 + Float32(0.587) * g10 + Float32(0.114) * b10 - Float32(128.0)
+                        var l01 = Float32(0.299) * r01 + Float32(0.587) * g01 + Float32(0.114) * b01 - Float32(128.0)
+                        var l11 = Float32(0.299) * r11 + Float32(0.587) * g11 + Float32(0.114) * b11 - Float32(128.0)
+
+                        if cy < 4:
+                            var yr0 = cy * 2
+                            var yr1 = yr0 + 1
+                            if cx < 4:
+                                var xc0 = cx * 2
+                                var xc1 = xc0 + 1
+                                y00[yr0][xc0] = l00; y00[yr0][xc1] = l10
+                                y00[yr1][xc0] = l01; y00[yr1][xc1] = l11
+                            else:
+                                var xc0 = (cx - 4) * 2
+                                var xc1 = xc0 + 1
+                                y10[yr0][xc0] = l00; y10[yr0][xc1] = l10
+                                y10[yr1][xc0] = l01; y10[yr1][xc1] = l11
+                        else:
+                            var yr0 = (cy - 4) * 2
+                            var yr1 = yr0 + 1
+                            if cx < 4:
+                                var xc0 = cx * 2
+                                var xc1 = xc0 + 1
+                                y01[yr0][xc0] = l00; y01[yr0][xc1] = l10
+                                y01[yr1][xc0] = l01; y01[yr1][xc1] = l11
+                            else:
+                                var xc0 = (cx - 4) * 2
+                                var xc1 = xc0 + 1
+                                y11[yr0][xc0] = l00; y11[yr0][xc1] = l10
+                                y11[yr1][xc0] = l01; y11[yr1][xc1] = l11
+
+                        var avg_r = (r00 + r10 + r01 + r11) * Float32(0.25)
+                        var avg_g = (g00 + g10 + g01 + g11) * Float32(0.25)
+                        var avg_b = (b00 + b10 + b01 + b11) * Float32(0.25)
+                        cb_row[cx] = Float32(-0.168736) * avg_r - Float32(0.331264) * avg_g + Float32(0.5) * avg_b
+                        cr_row[cx] = Float32(0.5) * avg_r - Float32(0.418688) * avg_g - Float32(0.081312) * avg_b
+
+                    cb_blk[cy] = cb_row
+                    cr_blk[cy] = cr_row
+
+                # Interleaved MCU order: Y(0,0), Y(1,0), Y(0,1), Y(1,1), Cb, Cr
+                self._encode_block(bw, y00, self.inv_q_lum_rows, self.dc0_codes, self.dc0_lens, self.ac0_codes, self.ac0_lens, prev_y, q_sp, zz_q)
+                self._encode_block(bw, y10, self.inv_q_lum_rows, self.dc0_codes, self.dc0_lens, self.ac0_codes, self.ac0_lens, prev_y, q_sp, zz_q)
+                self._encode_block(bw, y01, self.inv_q_lum_rows, self.dc0_codes, self.dc0_lens, self.ac0_codes, self.ac0_lens, prev_y, q_sp, zz_q)
+                self._encode_block(bw, y11, self.inv_q_lum_rows, self.dc0_codes, self.dc0_lens, self.ac0_codes, self.ac0_lens, prev_y, q_sp, zz_q)
+                self._encode_block(bw, cb_blk, self.inv_q_chr_rows, self.dc1_codes, self.dc1_lens, self.ac1_codes, self.ac1_lens, prev_cb, q_sp, zz_q)
+                self._encode_block(bw, cr_blk, self.inv_q_chr_rows, self.dc1_codes, self.dc1_lens, self.ac1_codes, self.ac1_lens, prev_cr, q_sp, zz_q)
+
+        if bw.count > 0:
+            var pad = 8 - bw.count
+            bw.write_bits((1 << pad) - 1, pad)
+        bw.out.append(0xFF)
+        bw.out.append(0xD9)
+        return bw^.finish()
+
+
+def _append_dht[
+    N_SYMS: Int
+](mut out: List[UInt8], tc_th: Int, counts: Array[Int, 16], syms: Array[Int, N_SYMS]):
+    var seg_len = 2 + 1 + 16 + len(syms)
+    out.append(0xFF)
+    out.append(0xC4)
+    out.append(UInt8((seg_len >> 8) & 0xFF))
+    out.append(UInt8(seg_len & 0xFF))
+    out.append(UInt8(tc_th & 0xFF))
+    for i in range(16):
+        out.append(UInt8(counts[i] & 0xFF))
+    for i in range(len(syms)):
+        out.append(UInt8(syms[i] & 0xFF))
+
+
+def encode_jpeg_420_frame(
+    pixels: List[UInt32],
+    width: Int,
+    height: Int,
+    quality: Int = 80,
+    src_stride: Int = -1,
+) -> List[UInt8]:
+    """Convenience single-frame 4:2:0 Baseline JPEG encoder."""
+    var ctx = Jpeg420EncoderContext(quality)
+    return ctx.encode_frame(pixels, width, height, src_stride)
+
+
+# ---------------------------------------------------------------------------
+# Big-Endian ISO BMFF `.mp4` Muxer (`ftyp` + `moov` + `mdat`, `mp4v` OTI 0x6C)
+# ---------------------------------------------------------------------------
+
+
+@always_inline
+def _append_be16(mut out: List[UInt8], v: Int):
+    out.append(UInt8((v >> 8) & 0xFF))
+    out.append(UInt8(v & 0xFF))
+
+
+@always_inline
+def _append_be24(mut out: List[UInt8], v: Int):
+    out.append(UInt8((v >> 16) & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+    out.append(UInt8(v & 0xFF))
+
+
+@always_inline
+def _append_be32(mut out: List[UInt8], v: Int):
+    out.append(UInt8((v >> 24) & 0xFF))
+    out.append(UInt8((v >> 16) & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+    out.append(UInt8(v & 0xFF))
+
+
+@always_inline
+def _append_be32_u64(mut out: List[UInt8], v: UInt64):
+    out.append(UInt8((v >> UInt64(24)) & UInt64(0xFF)))
+    out.append(UInt8((v >> UInt64(16)) & UInt64(0xFF)))
+    out.append(UInt8((v >> UInt64(8)) & UInt64(0xFF)))
+    out.append(UInt8(v & UInt64(0xFF)))
+
+
+@always_inline
+def _patch_be32(mut out: List[UInt8], offset: Int, v: Int):
+    out[offset] = UInt8((v >> 24) & 0xFF)
+    out[offset + 1] = UInt8((v >> 16) & 0xFF)
+    out[offset + 2] = UInt8((v >> 8) & 0xFF)
+    out[offset + 3] = UInt8(v & 0xFF)
+
+
+def _append_tag(mut out: List[UInt8], tag: String):
+    var b = tag.as_bytes()
+    for i in range(min(4, len(b))):
+        out.append(b[i])
+
+
+def _append_zeros(mut out: List[UInt8], count: Int):
+    for _ in range(count):
+        out.append(0)
+
+
+def _begin_box(mut out: List[UInt8], tag: String) -> Int:
+    var start = len(out)
+    _append_be32(out, 0)
+    _append_tag(out, tag)
+    return start
+
+
+def _begin_full_box(mut out: List[UInt8], tag: String, version: Int, flags: Int) -> Int:
+    var start = _begin_box(out, tag)
+    out.append(UInt8(version & 0xFF))
+    _append_be24(out, flags)
+    return start
+
+
+def _end_box(mut out: List[UInt8], start: Int):
+    _patch_be32(out, start, len(out) - start)
+
+
+def _append_identity_matrix(mut out: List[UInt8]):
+    _append_be32(out, 0x00010000); _append_be32(out, 0); _append_be32(out, 0)
+    _append_be32(out, 0); _append_be32(out, 0x00010000); _append_be32(out, 0)
+    _append_be32(out, 0); _append_be32(out, 0); _append_be32(out, 0x40000000)
+
+
+def mux_mp4_mjpeg_frames(
+    encoded_frames: List[List[UInt8]],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+) -> List[UInt8]:
+    """Muxes pre-encoded JPEG frames into a standard ISO BMFF `.mp4` (`ftyp` + `moov` + `mdat`)."""
+    var empty = List[UInt8]()
+    var w = width & (~1)
+    var h = height & (~1)
+    var n_frames = len(encoded_frames)
+    if n_frames == 0 or w < 2 or h < 2 or w > 65535 or h > 65535:
+        return empty^
+
+    var total_payload = 0
+    var max_frame_bytes = 0
+    for i in range(n_frames):
+        var sz = len(encoded_frames[i])
+        if sz <= 0:
+            return empty^
+        if sz > max_frame_bytes:
+            max_frame_bytes = sz
+        total_payload += sz
+
+    var safe_fps = max(1, min(1000000, fps))
+    var timescale = safe_fps * 1000
+    var duration = n_frames * 1000
+
+    # Reserve exact header (28 + 602 + 4*N + 8) + total_payload
+    var out = List[UInt8](capacity=640 + 4 * n_frames + total_payload)
+
+    # 1. `ftyp` (28 bytes)
+    var ftyp_start = _begin_box(out, "ftyp")
+    _append_tag(out, "isom")
+    _append_be32(out, 0x00000200)
+    _append_tag(out, "isom")
+    _append_tag(out, "iso2")
+    _append_tag(out, "mp41")
+    _end_box(out, ftyp_start)
+
+    # 2. `moov`
+    var moov_start = _begin_box(out, "moov")
+
+    # `mvhd` (108 bytes)
+    var mvhd_start = _begin_full_box(out, "mvhd", 0, 0)
+    _append_be32(out, 0)            # creation_time
+    _append_be32(out, 0)            # modification_time
+    _append_be32(out, timescale)
+    _append_be32(out, duration)
+    _append_be32(out, 0x00010000)   # rate = 1.0
+    _append_be16(out, 0x0100)       # volume = 1.0
+    _append_zeros(out, 10)          # reserved
+    _append_identity_matrix(out)
+    _append_zeros(out, 24)          # pre_defined[6]
+    _append_be32(out, 2)            # next_track_ID
+    _end_box(out, mvhd_start)
+
+    # `trak`
+    var trak_start = _begin_box(out, "trak")
+
+    # `tkhd` (92 bytes, flags = enabled | in_movie = 0x000003)
+    var tkhd_start = _begin_full_box(out, "tkhd", 0, 0x000003)
+    _append_be32(out, 0)            # creation_time
+    _append_be32(out, 0)            # modification_time
+    _append_be32(out, 1)            # track_ID
+    _append_be32(out, 0)            # reserved
+    _append_be32(out, duration)
+    _append_zeros(out, 8)           # reserved[2]
+    _append_be16(out, 0)            # layer
+    _append_be16(out, 0)            # alternate_group
+    _append_be16(out, 0)            # volume (0 for video)
+    _append_be16(out, 0)            # reserved
+    _append_identity_matrix(out)
+    _append_be32(out, w << 16)      # 16.16 fixed-point width
+    _append_be32(out, h << 16)      # 16.16 fixed-point height
+    _end_box(out, tkhd_start)
+
+    # `mdia`
+    var mdia_start = _begin_box(out, "mdia")
+
+    # `mdhd` (32 bytes)
+    var mdhd_start = _begin_full_box(out, "mdhd", 0, 0)
+    _append_be32(out, 0)
+    _append_be32(out, 0)
+    _append_be32(out, timescale)
+    _append_be32(out, duration)
+    _append_be16(out, 0x55C4)       # language = "und"
+    _append_be16(out, 0)
+    _end_box(out, mdhd_start)
+
+    # `hdlr` (45 bytes)
+    var hdlr_start = _begin_full_box(out, "hdlr", 0, 0)
+    _append_be32(out, 0)
+    _append_tag(out, "vide")
+    _append_zeros(out, 12)
+    var handler_name = String("VideoHandler")
+    var hnb = handler_name.as_bytes()
+    for i in range(len(hnb)):
+        out.append(hnb[i])
+    out.append(0)
+    _end_box(out, hdlr_start)
+
+    # `minf`
+    var minf_start = _begin_box(out, "minf")
+
+    # `vmhd` (20 bytes, flags must be 1)
+    var vmhd_start = _begin_full_box(out, "vmhd", 0, 0x000001)
+    _append_be16(out, 0)
+    _append_be16(out, 0)
+    _append_be16(out, 0)
+    _append_be16(out, 0)
+    _end_box(out, vmhd_start)
+
+    # `dinf` -> `dref` -> `url `
+    var dinf_start = _begin_box(out, "dinf")
+    var dref_start = _begin_full_box(out, "dref", 0, 0)
+    _append_be32(out, 1)            # entry_count
+    var url_start = _begin_full_box(out, "url ", 0, 0x000001)  # self-contained
+    _end_box(out, url_start)
+    _end_box(out, dref_start)
+    _end_box(out, dinf_start)
+
+    # `stbl`
+    var stbl_start = _begin_box(out, "stbl")
+
+    # `stsd` -> `mp4v` -> `esds` (OTI = 0x6C JPEG)
+    var stsd_start = _begin_full_box(out, "stsd", 0, 0)
+    _append_be32(out, 1)            # entry_count
+    var mp4v_start = _begin_box(out, "mp4v")
+    _append_zeros(out, 6)           # reserved
+    _append_be16(out, 1)            # data_reference_index
+    _append_zeros(out, 16)          # pre_defined + reserved + pre_defined[3]
+    _append_be16(out, w)
+    _append_be16(out, h)
+    _append_be32(out, 0x00480000)   # horizresolution = 72 dpi
+    _append_be32(out, 0x00480000)   # vertresolution = 72 dpi
+    _append_be32(out, 0)            # reserved
+    _append_be16(out, 1)            # frame_count
+    # 32-byte Pascal compressorname: len=11 + "Flint MJPEG" + 20 zero pad
+    var comp_name = String("Flint MJPEG")
+    var cnb = comp_name.as_bytes()
+    out.append(UInt8(len(cnb)))
+    for i in range(len(cnb)):
+        out.append(cnb[i])
+    _append_zeros(out, 31 - len(cnb))
+    _append_be16(out, 0x0018)       # depth = 24
+    _append_be16(out, 0xFFFF)       # pre_defined = -1
+
+    var esds_start = _begin_full_box(out, "esds", 0, 0)
+    var max_br_u64 = UInt64(max_frame_bytes) * UInt64(safe_fps) * UInt64(8)
+    var avg_br_u64 = (UInt64(total_payload) * UInt64(safe_fps) * UInt64(8)) // UInt64(max(1, n_frames))
+    var cap_u32 = UInt64(0xFFFFFFFF)
+    if max_br_u64 > cap_u32:
+        max_br_u64 = cap_u32
+    if avg_br_u64 > cap_u32:
+        avg_br_u64 = cap_u32
+    var buf_db = min(0xFFFFFF, max_frame_bytes)
+
+    out.append(0x03); out.append(0x15)  # ES_DescrTag, len=21
+    _append_be16(out, 1)                # ES_ID = 1
+    out.append(0x00)                    # flags
+    out.append(0x04); out.append(0x0D)  # DecoderConfigDescrTag, len=13
+    out.append(0x6C)                    # OTI = 0x6C (JPEG)
+    out.append(0x11)                    # streamType = 0x04 (Visual) << 2 | 1
+    _append_be24(out, buf_db)
+    _append_be32_u64(out, max_br_u64)
+    _append_be32_u64(out, avg_br_u64)
+    out.append(0x06); out.append(0x01); out.append(0x02)  # SLConfigDescrTag
+    _end_box(out, esds_start)
+    _end_box(out, mp4v_start)
+    _end_box(out, stsd_start)
+
+    # `stts` (24 bytes)
+    var stts_start = _begin_full_box(out, "stts", 0, 0)
+    _append_be32(out, 1)            # entry_count
+    _append_be32(out, n_frames)     # sample_count
+    _append_be32(out, 1000)         # sample_delta
+    _end_box(out, stts_start)
+
+    # `stsc` (28 bytes)
+    var stsc_start = _begin_full_box(out, "stsc", 0, 0)
+    _append_be32(out, 1)            # entry_count
+    _append_be32(out, 1)            # first_chunk
+    _append_be32(out, n_frames)     # samples_per_chunk
+    _append_be32(out, 1)            # sample_description_index
+    _end_box(out, stsc_start)
+
+    # `stsz` (20 + 4*N bytes)
+    var stsz_start = _begin_full_box(out, "stsz", 0, 0)
+    _append_be32(out, 0)            # sample_size = 0 (variable)
+    _append_be32(out, n_frames)
+    for i in range(n_frames):
+        _append_be32(out, len(encoded_frames[i]))
+    _end_box(out, stsz_start)
+
+    # `stco` (20 bytes)
+    var stco_start = _begin_full_box(out, "stco", 0, 0)
+    _append_be32(out, 1)            # entry_count
+    var stco_patch_pos = len(out)
+    _append_be32(out, 0)            # patched below to mdat payload start
+    _end_box(out, stco_start)
+
+    _end_box(out, stbl_start)
+    _end_box(out, minf_start)
+    _end_box(out, mdia_start)
+    _end_box(out, trak_start)
+    _end_box(out, moov_start)
+
+    # Patch `stco[0]` to exact `mdat` payload start (`len(out) + 8`)
+    var mdat_payload_start = len(out) + 8
+    _patch_be32(out, stco_patch_pos, mdat_payload_start)
+
+    # 3. `mdat`
+    var mdat_start = _begin_box(out, "mdat")
+    for i in range(n_frames):
+        ref f = encoded_frames[i]
+        for j in range(len(f)):
+            out.append(f[j])
+    _end_box(out, mdat_start)
+
+    return out^
+
+
+def encode_mp4_video_argb(
+    frames: List[List[UInt32]],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    quality: Int = 80,
+) -> List[UInt8]:
+    """Encodes pre-rasterized `0xAARRGGBB` frames into an ISO BMFF `.mp4` byte buffer."""
+    var empty = List[UInt8]()
+    var n_frames = len(frames)
+    if n_frames == 0 or width <= 0 or height <= 0:
+        return empty^
+    var w = width & (~1)
+    var h = height & (~1)
+    if w < 2 or h < 2 or w > 65535 or h > 65535 or width > Int.MAX // height:
+        return empty^
+    var expected_px = width * height
+    for fi in range(n_frames):
+        if len(frames[fi]) < expected_px:
+            return empty^
+
+    var ctx = Jpeg420EncoderContext(quality)
+    var encoded = List[List[UInt8]](capacity=n_frames)
+    for fi in range(n_frames):
+        var sample = ctx.encode_frame(frames[fi], w, h, width)
+        if len(sample) == 0:
+            return empty^
+        encoded.append(sample^)
+    return mux_mp4_mjpeg_frames(encoded, w, h, fps)
+
+
+def encode_mp4_video(
+    frames: List[FrameCanvas],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    quality: Int = 80,
+) -> List[UInt8]:
+    """Rasterizes and encodes `FrameCanvas` frames one at a time into an ISO BMFF `.mp4` byte buffer."""
+    var empty = List[UInt8]()
+    var n_frames = len(frames)
+    if n_frames == 0 or width <= 0 or height <= 0:
+        return empty^
+    var w = width & (~1)
+    var h = height & (~1)
+    if w < 2 or h < 2 or w > 65535 or h > 65535:
+        return empty^
+
+    var ctx = Jpeg420EncoderContext(quality)
+    var encoded = List[List[UInt8]](capacity=n_frames)
+    for fi in range(n_frames):
+        if frames[fi].width < w or frames[fi].height < h:
+            return empty^
+        var px = rasterize_frame_argb(frames[fi])
+        var sample = ctx.encode_frame(px, w, h, frames[fi].width)
+        if len(sample) == 0:
+            return empty^
+        encoded.append(sample^)
+    return mux_mp4_mjpeg_frames(encoded, w, h, fps)
+
+
+def write_mp4_bytes_durable(path: String, mut mp4_bytes: List[UInt8]) -> Tuple[Bool, Int]:
+    """Creates parent directories if needed and writes `.mp4` bytes atomically via `write_file_durable`."""
+    if path.byte_length() == 0 or len(mp4_bytes) == 0:
+        return (False, 0)
+    var par = parent_directory(path)
+    if par.byte_length() > 0 and par != "." and par != "/":
+        _ = make_dirs(par)
+    if not write_file_durable(path, mp4_bytes):
+        return (False, 0)
+    return (True, len(mp4_bytes))
+
+
+def write_mp4_video_argb(
+    path: String,
+    frames: List[List[UInt32]],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    quality: Int = 80,
+) -> Tuple[Bool, Int]:
+    """Encodes ARGB frames and writes a Pure-Mojo ISO BMFF `.mp4` file. Returns `(ok, bytes_written)`."""
+    if path.byte_length() == 0:
+        return (False, 0)
+    var mp4_bytes = encode_mp4_video_argb(frames, width, height, fps, quality)
+    return write_mp4_bytes_durable(path, mp4_bytes)
+
+
+def write_mp4_video(
+    path: String,
+    frames: List[FrameCanvas],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    quality: Int = 80,
+) -> Tuple[Bool, Int]:
+    """Streams `FrameCanvas` rasterization + 4:2:0 JPEG encoding into an `.mp4` file. Returns `(ok, bytes_written)`."""
+    if path.byte_length() == 0:
+        return (False, 0)
+    var mp4_bytes = encode_mp4_video(frames, width, height, fps, quality)
+    return write_mp4_bytes_durable(path, mp4_bytes)
+
+
+# ---------------------------------------------------------------------------
+# Pure-Mojo ISO BMFF Inspection & Sample Extraction
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct Mp4ValidationInfo(Copyable, Movable):
+    var valid: Bool
+    var major_brand: String
+    var width: Int
+    var height: Int
+    var timescale: Int
+    var duration: Int
+    var sample_count: Int
+    var chunk_offset_0: Int
+    var mdat_offset: Int
+    var mdat_payload_offset: Int
+    var mdat_payload_size: Int
+    var sample_sizes: List[Int]
+    var error: String
+    var codec_tag: String
+    var has_avcc: Bool
+    var has_colr_bt709: Bool
+    var has_stss: Bool
+    var sync_sample_count: Int
+    var has_co64: Bool
+    var has_audio_track: Bool
+    var audio_codec_tag: String
+
+    def __init__(out self):
+        self.valid = False
+        self.major_brand = ""
+        self.width = 0
+        self.height = 0
+        self.timescale = 0
+        self.duration = 0
+        self.sample_count = 0
+        self.chunk_offset_0 = 0
+        self.mdat_offset = 0
+        self.mdat_payload_offset = 0
+        self.mdat_payload_size = 0
+        self.sample_sizes = List[Int]()
+        self.error = ""
+        self.codec_tag = ""
+        self.has_avcc = False
+        self.has_colr_bt709 = False
+        self.has_stss = False
+        self.sync_sample_count = 0
+        self.has_co64 = False
+        self.has_audio_track = False
+        self.audio_codec_tag = ""
+
+
+@always_inline
+def _read_be16(data: List[UInt8], offset: Int) -> Int:
+    return (Int(data[offset]) << 8) | Int(data[offset + 1])
+
+
+@always_inline
+def _read_be32_int(data: List[UInt8], offset: Int) -> Int:
+    return (
+        (Int(data[offset]) << 24)
+        | (Int(data[offset + 1]) << 16)
+        | (Int(data[offset + 2]) << 8)
+        | Int(data[offset + 3])
+    )
+
+
+def _read_fourcc(data: List[UInt8], offset: Int) -> String:
+    var buf = List[UInt8](capacity=4)
+    for i in range(4):
+        buf.append(data[offset + i])
+    return String(unsafe_from_utf8=buf)
+
+
+def _find_child_box(data: List[UInt8], start: Int, end: Int, target: String) -> Tuple[Bool, Int, Int, Int]:
+    """Scans `[start, end)` for child box `target`. Returns `(found, box_start, payload_start, box_end)`."""
+    var off = start
+    while off + 8 <= end:
+        var sz = _read_be32_int(data, off)
+        var hdr = 8
+        if sz == 1:
+            if off + 16 > end:
+                return (False, 0, 0, 0)
+            # 64-bit size (upper 32 must fit in Int)
+            var hi = _read_be32_int(data, off + 8)
+            var lo = _read_be32_int(data, off + 12)
+            if hi != 0 or lo < 16:
+                return (False, 0, 0, 0)
+            sz = lo
+            hdr = 16
+        elif sz == 0:
+            sz = end - off
+        if sz < hdr or off + sz > end:
+            return (False, 0, 0, 0)
+        var tag = _read_fourcc(data, off + 4)
+        if tag == target:
+            return (True, off, off + hdr, off + sz)
+        off += sz
+    return (False, 0, 0, 0)
+
+
+def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
+    """Validates an ISO BMFF `.mp4` byte stream (MJPEG `mp4v` or H.264 `avc1` + optional `soun` audio)."""
+    var info = Mp4ValidationInfo()
+    var n = len(data)
+    if n < 28:
+        info.error = "file too small for ISO BMFF"
+        return info^
+
+    # Verify top-level box chaining covers exact byte length
+    var off = 0
+    var box_idx = 0
+    var moov_start = 0
+    var moov_end = 0
+    var found_ftyp = False
+    var found_moov = False
+    var found_mdat = False
+    while off + 8 <= n:
+        var sz = _read_be32_int(data, off)
+        var hdr = 8
+        if sz == 1:
+            if off + 16 > n:
+                info.error = "truncated extended box"
+                return info^
+            var hi = _read_be32_int(data, off + 8)
+            var lo = _read_be32_int(data, off + 12)
+            if hi != 0 or lo < 16:
+                info.error = "invalid 64-bit box size"
+                return info^
+            sz = lo
+            hdr = 16
+        elif sz == 0:
+            sz = n - off
+        if sz < hdr or off + sz > n:
+            info.error = "invalid top-level box size"
+            return info^
+        var tag = _read_fourcc(data, off + 4)
+        if box_idx == 0 and tag != "ftyp":
+            info.error = "first box is not ftyp"
+            return info^
+        if tag == "ftyp":
+            if sz < 16:
+                info.error = "ftyp too small"
+                return info^
+            found_ftyp = True
+            info.major_brand = _read_fourcc(data, off + 8)
+        elif tag == "moov":
+            found_moov = True
+            moov_start = off + hdr
+            moov_end = off + sz
+        elif tag == "mdat":
+            found_mdat = True
+            info.mdat_offset = off
+            info.mdat_payload_offset = off + hdr
+            info.mdat_payload_size = sz - hdr
+        off += sz
+        box_idx += 1
+
+    if off != n:
+        info.error = "trailing bytes after top-level boxes"
+        return info^
+    if not found_ftyp or not found_moov or not found_mdat:
+        info.error = "missing required top-level box (ftyp/moov/mdat)"
+        return info^
+    if info.mdat_payload_size <= 0:
+        info.error = "empty mdat payload"
+        return info^
+
+    var mvhd = _find_child_box(data, moov_start, moov_end, "mvhd")
+    if not mvhd[0] or mvhd[3] - mvhd[2] < 24:
+        info.error = "missing or invalid mvhd"
+        return info^
+    var mvhd_ver = Int(data[mvhd[2]])
+    if mvhd_ver == 0:
+        info.timescale = _read_be32_int(data, mvhd[2] + 12)
+        info.duration = _read_be32_int(data, mvhd[2] + 16)
+        if info.timescale <= 0 or info.duration <= 0:
+            info.error = "invalid mvhd timescale or duration"
+            return info^
+    elif mvhd_ver == 1:
+        if mvhd[3] - mvhd[2] < 32:
+            info.error = "truncated mvhd v1"
+            return info^
+        info.timescale = _read_be32_int(data, mvhd[2] + 20)
+        var dur_hi = _read_be32_int(data, mvhd[2] + 24)
+        var dur_lo = _read_be32_int(data, mvhd[2] + 28)
+        info.duration = dur_lo
+        if info.timescale <= 0 or (dur_hi <= 0 and dur_lo <= 0):
+            info.error = "invalid mvhd timescale or duration"
+            return info^
+    else:
+        info.error = "unsupported mvhd version"
+        return info^
+
+    var trak = _find_child_box(data, moov_start, moov_end, "trak")
+    if not trak[0]:
+        info.error = "missing trak"
+        return info^
+    var tkhd = _find_child_box(data, trak[2], trak[3], "tkhd")
+    if not tkhd[0] or tkhd[3] - tkhd[2] < 84:
+        info.error = "missing or invalid tkhd"
+        return info^
+    var tkhd_ver = Int(data[tkhd[2]])
+    if tkhd_ver == 0:
+        info.width = _read_be32_int(data, tkhd[2] + 76) >> 16
+        info.height = _read_be32_int(data, tkhd[2] + 80) >> 16
+    elif tkhd_ver == 1:
+        if tkhd[3] - tkhd[2] < 96:
+            info.error = "truncated tkhd v1"
+            return info^
+        info.width = _read_be32_int(data, tkhd[2] + 88) >> 16
+        info.height = _read_be32_int(data, tkhd[2] + 92) >> 16
+    else:
+        info.error = "unsupported tkhd version"
+        return info^
+    if info.width <= 0 or info.height <= 0:
+        info.error = "invalid tkhd dimensions"
+        return info^
+
+    var mdia = _find_child_box(data, trak[2], trak[3], "mdia")
+    if not mdia[0]:
+        info.error = "missing mdia"
+        return info^
+    var mdhd = _find_child_box(data, mdia[2], mdia[3], "mdhd")
+    if mdhd[0]:
+        if mdhd[3] - mdhd[2] < 20:
+            info.error = "invalid mdhd"
+            return info^
+        var mdhd_ver = Int(data[mdhd[2]])
+        if mdhd_ver == 0:
+            var md_ts = _read_be32_int(data, mdhd[2] + 12)
+            var md_dur = _read_be32_int(data, mdhd[2] + 16)
+            if md_ts <= 0 or md_dur <= 0:
+                info.error = "invalid mdhd timescale or duration"
+                return info^
+        elif mdhd_ver == 1:
+            if mdhd[3] - mdhd[2] < 32:
+                info.error = "truncated mdhd v1"
+                return info^
+            var md_ts = _read_be32_int(data, mdhd[2] + 20)
+            var md_dur_hi = _read_be32_int(data, mdhd[2] + 24)
+            var md_dur_lo = _read_be32_int(data, mdhd[2] + 28)
+            if md_ts <= 0 or (md_dur_hi <= 0 and md_dur_lo <= 0):
+                info.error = "invalid mdhd timescale or duration"
+                return info^
+        else:
+            info.error = "unsupported mdhd version"
+            return info^
+    var hdlr = _find_child_box(data, mdia[2], mdia[3], "hdlr")
+    if not hdlr[0] or hdlr[3] - hdlr[2] < 12 or _read_fourcc(data, hdlr[2] + 8) != "vide":
+        info.error = "missing or non-vide hdlr"
+        return info^
+    var minf = _find_child_box(data, mdia[2], mdia[3], "minf")
+    if not minf[0]:
+        info.error = "missing minf"
+        return info^
+    var vmhd = _find_child_box(data, minf[2], minf[3], "vmhd")
+    if not vmhd[0] or vmhd[3] - vmhd[2] < 12:
+        info.error = "missing or invalid vmhd"
+        return info^
+    var dinf = _find_child_box(data, minf[2], minf[3], "dinf")
+    if not dinf[0]:
+        info.error = "missing dinf"
+        return info^
+    var stbl = _find_child_box(data, minf[2], minf[3], "stbl")
+    if not stbl[0]:
+        info.error = "missing stbl"
+        return info^
+
+    var stsd = _find_child_box(data, stbl[2], stbl[3], "stsd")
+    if not stsd[0] or stsd[3] - stsd[2] < 8:
+        info.error = "missing or invalid stsd"
+        return info^
+    var stsd_entries = _read_be32_int(data, stsd[2] + 4)
+    if stsd_entries < 1:
+        info.error = "empty stsd"
+        return info^
+    var entry_start = stsd[2] + 8
+    if entry_start + 86 > stsd[3]:
+        info.error = "truncated stsd sample entry"
+        return info^
+    var entry_sz = _read_be32_int(data, entry_start)
+    if entry_sz < 86 or entry_start + entry_sz > stsd[3]:
+        info.error = "invalid stsd sample entry bounds"
+        return info^
+    var entry_tag = _read_fourcc(data, entry_start + 4)
+    if entry_tag != "mp4v" and entry_tag != "avc1":
+        info.error = "unsupported stsd codec tag"
+        return info^
+    info.codec_tag = entry_tag
+    if entry_tag == "avc1" and entry_start + 86 < entry_start + entry_sz:
+        var avcc = _find_child_box(data, entry_start + 86, entry_start + entry_sz, "avcC")
+        info.has_avcc = avcc[0] and (avcc[3] - avcc[2] >= 7)
+        var colr = _find_child_box(data, entry_start + 86, entry_start + entry_sz, "colr")
+        if colr[0] and colr[3] - colr[2] >= 11:
+            if (
+                _read_fourcc(data, colr[2]) == "nclx"
+                and _read_be16(data, colr[2] + 4) == 1
+                and _read_be16(data, colr[2] + 6) == 1
+                and _read_be16(data, colr[2] + 8) == 1
+            ):
+                info.has_colr_bt709 = True
+    var ew = _read_be16(data, entry_start + 32)
+    var eh = _read_be16(data, entry_start + 34)
+    if ew <= 0 or eh <= 0:
+        info.error = "invalid stsd dimensions"
+        return info^
+    if ew != info.width or eh != info.height:
+        info.error = "stsd dimensions mismatch tkhd"
+        return info^
+
+    var stts = _find_child_box(data, stbl[2], stbl[3], "stts")
+    if not stts[0] or stts[3] - stts[2] < 8:
+        info.error = "missing stts"
+        return info^
+    var stts_count = _read_be32_int(data, stts[2] + 4)
+    if stts_count < 1 or stts_count > (stts[3] - stts[2] - 8) // 8:
+        info.error = "invalid or empty stts"
+        return info^
+
+    var stss = _find_child_box(data, stbl[2], stbl[3], "stss")
+    if stss[0] and stss[3] - stss[2] >= 8:
+        info.has_stss = True
+        info.sync_sample_count = _read_be32_int(data, stss[2] + 4)
+
+    var stsc = _find_child_box(data, stbl[2], stbl[3], "stsc")
+    if not stsc[0] or stsc[3] - stsc[2] < 8:
+        info.error = "missing stsc"
+        return info^
+    var stsc_count = _read_be32_int(data, stsc[2] + 4)
+    if stsc_count < 1 or stsc_count > (stsc[3] - stsc[2] - 8) // 12:
+        info.error = "invalid or empty stsc"
+        return info^
+
+    var stsz = _find_child_box(data, stbl[2], stbl[3], "stsz")
+    if not stsz[0] or stsz[3] - stsz[2] < 12:
+        info.error = "missing stsz"
+        return info^
+    var const_sz = _read_be32_int(data, stsz[2] + 4)
+    var s_count = _read_be32_int(data, stsz[2] + 8)
+    if const_sz < 0 or s_count <= 0:
+        info.error = "invalid sample_count"
+        return info^
+
+    var stco = _find_child_box(data, stbl[2], stbl[3], "stco")
+    var co64 = _find_child_box(data, stbl[2], stbl[3], "co64")
+    if stco[0] and stco[3] - stco[2] >= 12 and _read_be32_int(data, stco[2] + 4) >= 1:
+        info.chunk_offset_0 = _read_be32_int(data, stco[2] + 8)
+    elif co64[0] and co64[3] - co64[2] >= 16 and _read_be32_int(data, co64[2] + 4) >= 1:
+        var hi64 = _read_be32_int(data, co64[2] + 8)
+        var lo64 = _read_be32_int(data, co64[2] + 12)
+        info.chunk_offset_0 = (hi64 << 32) | lo64
+        info.has_co64 = True
+    else:
+        info.error = "missing stco/co64"
+        return info^
+    var mdat_end = info.mdat_payload_offset + info.mdat_payload_size
+    if info.chunk_offset_0 < info.mdat_payload_offset or info.chunk_offset_0 > mdat_end:
+        info.error = "samples exceed mdat bounds"
+        return info^
+
+    info.sample_count = s_count
+    if const_sz > 0:
+        if const_sz > info.mdat_payload_size or s_count > info.mdat_payload_size // const_sz:
+            info.error = "samples exceed mdat bounds"
+            return info^
+        var total_sz = s_count * const_sz
+        if info.chunk_offset_0 + total_sz > mdat_end:
+            info.error = "samples exceed mdat bounds"
+            return info^
+        info.sample_sizes = List[Int](capacity=s_count)
+        for _ in range(s_count):
+            info.sample_sizes.append(const_sz)
+    else:
+        var avail_stsz = stsz[3] - stsz[2] - 12
+        if s_count > avail_stsz // 4:
+            info.error = "truncated stsz table"
+            return info^
+        info.sample_sizes = List[Int](capacity=s_count)
+        var sum_sz = 0
+        var max_mdat_span = mdat_end - info.chunk_offset_0
+        for i in range(s_count):
+            var s = _read_be32_int(data, stsz[2] + 12 + 4 * i)
+            if s <= 0:
+                info.sample_sizes.clear()
+                info.error = "zero/negative sample size"
+                return info^
+            if s > max_mdat_span - sum_sz:
+                info.sample_sizes.clear()
+                info.error = "samples exceed mdat bounds"
+                return info^
+            sum_sz += s
+            info.sample_sizes.append(s)
+
+    # Scan any secondary `trak` boxes inside `moov` for a `"soun"` audio track
+    var scan_off = moov_start
+    while scan_off + 8 <= moov_end:
+        var bsz = _read_be32_int(data, scan_off)
+        if bsz < 8 or scan_off + bsz > moov_end:
+            break
+        if _read_fourcc(data, scan_off + 4) == "trak":
+            var amdia = _find_child_box(data, scan_off + 8, scan_off + bsz, "mdia")
+            if amdia[0]:
+                var ahdlr = _find_child_box(data, amdia[2], amdia[3], "hdlr")
+                if ahdlr[0] and ahdlr[3] - ahdlr[2] >= 12 and _read_fourcc(data, ahdlr[2] + 8) == "soun":
+                    info.has_audio_track = True
+                    var aminf = _find_child_box(data, amdia[2], amdia[3], "minf")
+                    if aminf[0]:
+                        var astbl = _find_child_box(data, aminf[2], aminf[3], "stbl")
+                        if astbl[0]:
+                            var astsd = _find_child_box(data, astbl[2], astbl[3], "stsd")
+                            if astsd[0] and astsd[3] - astsd[2] >= 16:
+                                info.audio_codec_tag = _read_fourcc(data, astsd[2] + 12)
+        scan_off += bsz
+
+    info.valid = True
+    return info^
+
+
+def extract_mp4_sample(
+    data: List[UInt8],
+    info: Mp4ValidationInfo,
+    sample_idx: Int,
+) -> List[UInt8]:
+    """Extracts the raw compressed frame bytes for `sample_idx` from a validated `.mp4` buffer."""
+    var out = List[UInt8]()
+    if not info.valid or sample_idx < 0 or sample_idx >= len(info.sample_sizes):
+        return out^
+    var off = info.chunk_offset_0
+    for i in range(sample_idx):
+        off += info.sample_sizes[i]
+    var sz = info.sample_sizes[sample_idx]
+    if off < 0 or sz <= 0 or off + sz > len(data):
+        return out^
+    out = List[UInt8](capacity=sz)
+    for j in range(sz):
+        out.append(data[off + j])
+    return out^
+
+
+# ---------------------------------------------------------------------------
+# Pure-Mojo Constrained-Baseline H.264/AVC (`avc1`/`avcC`) + `soun` BT.709 MP4
+# ---------------------------------------------------------------------------
+
+
+struct _H264BitWriter(Movable):
+    """MSB-first H.264 RBSP bit writer with Exp-Golomb (`ue`/`se`) and emulation prevention."""
+
+    var raw: List[UInt8]
+    var cur: UInt8
+    var nbits: Int
+
+    def __init__(out self, cap: Int = 256):
+        self.raw = List[UInt8](capacity=cap)
+        self.cur = UInt8(0)
+        self.nbits = 0
+
+    def write_bit(mut self, b: Int):
+        self.cur = (self.cur << UInt8(1)) | UInt8(b & 1)
+        self.nbits += 1
+        if self.nbits == 8:
+            self.raw.append(self.cur)
+            self.cur = UInt8(0)
+            self.nbits = 0
+
+    def write_bits(mut self, val: Int, count: Int):
+        var i = count - 1
+        while i >= 0:
+            self.write_bit((val >> i) & 1)
+            i -= 1
+
+    def write_ue(mut self, val: Int):
+        """Unsigned Exp-Golomb code `ue(v)`."""
+        var code_num = max(0, val) + 1
+        var bits = 0
+        var tmp = code_num
+        while tmp > 1:
+            tmp >>= 1
+            bits += 1
+        for _ in range(bits):
+            self.write_bit(0)
+        self.write_bits(code_num, bits + 1)
+
+    def write_se(mut self, val: Int):
+        """Signed Exp-Golomb code `se(v)`."""
+        var mapped = (2 * val - 1) if val > 0 else (-2 * val)
+        self.write_ue(mapped)
+
+    def align_zero(mut self):
+        while self.nbits != 0:
+            self.write_bit(0)
+
+    def write_raw_byte_aligned(mut self, b: UInt8):
+        self.raw.append(b)
+
+    def finish_rbsp(mut self):
+        self.write_bit(1)
+        self.align_zero()
+
+    def to_nalu(self, nal_header: UInt8) -> List[UInt8]:
+        """Wrap RBSP with NAL header byte and ISO/IEC 14496-10 emulation-prevention `0x03` bytes."""
+        var out = List[UInt8](capacity=len(self.raw) + 16)
+        out.append(nal_header)
+        var zeros = 0
+        for i in range(len(self.raw)):
+            var b = self.raw[i]
+            if zeros == 2 and b <= UInt8(3):
+                out.append(UInt8(0x03))
+                zeros = 0
+            out.append(b)
+            if b == UInt8(0):
+                zeros += 1
+            else:
+                zeros = 0
+        return out^
+
+
+def encode_h264_sps(width: Int, height: Int) -> List[UInt8]:
+    """Encode Constrained-Baseline H.264 SPS NALU (`profile_idc=66`, 8-bit `frame_num`, BT.709 VUI)."""
+    var w = max(2, width & (~1))
+    var h = max(2, height & (~1))
+    var mb_w = (w + 15) // 16
+    var mb_h = (h + 15) // 16
+    var crop_r = (mb_w * 16 - w) // 2
+    var crop_b = (mb_h * 16 - h) // 2
+    var bw = _H264BitWriter(64)
+    bw.write_bits(66, 8)     # profile_idc = Constrained Baseline
+    bw.write_bits(0xC0, 8)   # constraint_set0=1, constraint_set1=1
+    bw.write_bits(31, 8)     # level_idc = 3.1
+    bw.write_ue(0)           # seq_parameter_set_id
+    bw.write_ue(4)           # log2_max_frame_num_minus4 = 4 -> 8-bit frame_num (MaxFrameNum = 256, no mod-16 wrap under gop=30!)
+    bw.write_ue(2)           # pic_order_cnt_type = 2
+    bw.write_ue(1)           # max_num_ref_frames = 1
+    bw.write_bit(0)          # gaps_in_frame_num_value_allowed_flag
+    bw.write_ue(mb_w - 1)
+    bw.write_ue(mb_h - 1)
+    bw.write_bit(1)          # frame_mbs_only_flag
+    bw.write_bit(1)          # direct_8x8_inference_flag
+    if crop_r > 0 or crop_b > 0:
+        bw.write_bit(1)      # frame_cropping_flag
+        bw.write_ue(0)       # crop_left
+        bw.write_ue(crop_r)
+        bw.write_ue(0)       # crop_top
+        bw.write_ue(crop_b)
+    else:
+        bw.write_bit(0)
+    # VUI parameters signaling BT.709 (1/1/1)
+    bw.write_bit(1)          # vui_parameters_present_flag
+    bw.write_bit(0)          # aspect_ratio_info_present_flag
+    bw.write_bit(0)          # overscan_info_present_flag
+    bw.write_bit(1)          # video_signal_type_present_flag
+    bw.write_bits(5, 3)      # video_format = unspecified
+    bw.write_bit(0)          # video_full_range_flag = limited (studio swing)
+    bw.write_bit(1)          # colour_description_present_flag
+    bw.write_bits(1, 8)      # colour_primaries = BT.709
+    bw.write_bits(1, 8)      # transfer_characteristics = BT.709
+    bw.write_bits(1, 8)      # matrix_coefficients = BT.709
+    bw.write_bit(0)          # chroma_loc_info_present_flag
+    bw.write_bit(0)          # timing_info_present_flag
+    bw.write_bit(0)          # nal_hrd_parameters_present_flag
+    bw.write_bit(0)          # vcl_hrd_parameters_present_flag
+    bw.write_bit(0)          # pic_struct_present_flag
+    bw.write_bit(0)          # bitstream_restriction_flag
+    bw.finish_rbsp()
+    return bw.to_nalu(UInt8(0x67))
+
+
+def encode_h264_pps() -> List[UInt8]:
+    """Encode Constrained-Baseline CAVLC H.264 PPS NALU (`nal_unit_type=8`)."""
+    var bw = _H264BitWriter(32)
+    bw.write_ue(0)   # pic_parameter_set_id
+    bw.write_ue(0)   # seq_parameter_set_id
+    bw.write_bit(0)  # entropy_coding_mode_flag = 0 (CAVLC)
+    bw.write_bit(0)  # bottom_field_pic_order_in_frame_present_flag
+    bw.write_ue(0)   # num_slice_groups_minus1
+    bw.write_ue(0)   # num_ref_idx_l0_default_active_minus1
+    bw.write_ue(0)   # num_ref_idx_l1_default_active_minus1
+    bw.write_bit(0)  # weighted_pred_flag
+    bw.write_bits(0, 2)  # weighted_bipred_idc
+    bw.write_se(0)   # pic_init_qp_minus26
+    bw.write_se(0)   # pic_init_qs_minus26
+    bw.write_se(0)   # chroma_qp_index_offset
+    bw.write_bit(0)  # deblocking_filter_control_present_flag
+    bw.write_bit(0)  # constrained_intra_pred_flag
+    bw.write_bit(0)  # redundant_pic_cnt_present_flag
+    bw.finish_rbsp()
+    return bw.to_nalu(UInt8(0x68))
+
+
+def _argb_to_bt709_yuv420(
+    pixels: List[UInt32], width: Int, height: Int
+) -> Tuple[List[UInt8], List[UInt8], List[UInt8]]:
+    """Convert ARGB frame to BT.709 limited-range 4:2:0 macroblock-padded planes (Y, Cb, Cr)."""
+    var w = max(2, width & (~1))
+    var h = max(2, height & (~1))
+    var mb_w = (w + 15) // 16
+    var mb_h = (h + 15) // 16
+    var pw = mb_w * 16
+    var ph = mb_h * 16
+    var cw = pw // 2
+    var ch = ph // 2
+    var y_plane = List[UInt8](length=pw * ph, fill=UInt8(16))
+    var cb_plane = List[UInt8](length=cw * ch, fill=UInt8(128))
+    var cr_plane = List[UInt8](length=cw * ch, fill=UInt8(128))
+
+    for y in range(ph):
+        var sy = min(height - 1, y)
+        for x in range(pw):
+            var sx = min(width - 1, x)
+            var p = pixels[sy * width + sx]
+            var r = Float32(Int((p >> UInt32(16)) & UInt32(0xFF)))
+            var g = Float32(Int((p >> UInt32(8)) & UInt32(0xFF)))
+            var b = Float32(Int(p & UInt32(0xFF)))
+            # BT.709 studio-range Y in [16..235]
+            var yv = Float32(16.0) + Float32(0.182586) * r + Float32(0.614231) * g + Float32(0.062007) * b
+            y_plane[y * pw + x] = UInt8(max(16, min(235, Int(yv + Float32(0.5)))))
+
+    for cy in range(ch):
+        var sy = min(height - 1, cy * 2)
+        for cx in range(cw):
+            var sx = min(width - 1, cx * 2)
+            var r_s = Float32(0.0); var g_s = Float32(0.0); var b_s = Float32(0.0)
+            for dy in range(2):
+                var py = min(height - 1, sy + dy)
+                for dx in range(2):
+                    var px = min(width - 1, sx + dx)
+                    var p = pixels[py * width + px]
+                    r_s += Float32(Int((p >> UInt32(16)) & UInt32(0xFF)))
+                    g_s += Float32(Int((p >> UInt32(8)) & UInt32(0xFF)))
+                    b_s += Float32(Int(p & UInt32(0xFF)))
+            var r = r_s * Float32(0.25); var g = g_s * Float32(0.25); var b = b_s * Float32(0.25)
+            var cb = Float32(128.0) - Float32(0.100644) * r - Float32(0.338572) * g + Float32(0.439216) * b
+            var cr = Float32(128.0) + Float32(0.439216) * r - Float32(0.398942) * g - Float32(0.040274) * b
+            cb_plane[cy * cw + cx] = UInt8(max(16, min(240, Int(cb + Float32(0.5)))))
+            cr_plane[cy * cw + cx] = UInt8(max(16, min(240, Int(cr + Float32(0.5)))))
+    return (y_plane^, cb_plane^, cr_plane^)
+
+
+@always_inline
+def _clip_u8(v: Int) -> UInt8:
+    if v < 0:
+        return UInt8(0)
+    if v > 255:
+        return UInt8(255)
+    return UInt8(v)
+
+
+@always_inline
+def _h264_mf(qp_rem: Int, pos_type: Int) -> Int:
+    """ISO/IEC 14496-10 forward quantization multiplier `MF[qp % 6][pos_type]`."""
+    if qp_rem == 0:
+        return 13107 if pos_type == 0 else (5243 if pos_type == 1 else 8066)
+    if qp_rem == 1:
+        return 11916 if pos_type == 0 else (4660 if pos_type == 1 else 7490)
+    if qp_rem == 2:
+        return 10082 if pos_type == 0 else (4194 if pos_type == 1 else 6554)
+    if qp_rem == 3:
+        return 9362 if pos_type == 0 else (3647 if pos_type == 1 else 5825)
+    if qp_rem == 4:
+        return 8192 if pos_type == 0 else (3355 if pos_type == 1 else 5243)
+    return 7282 if pos_type == 0 else (2893 if pos_type == 1 else 4559)
+
+
+@always_inline
+def _h264_vscale(qp_rem: Int, pos_type: Int) -> Int:
+    """ISO/IEC 14496-10 Table 8-14 `LevelScale4x4` dequantization factor `V[qp % 6][pos_type]`."""
+    if qp_rem == 0:
+        return 10 if pos_type == 0 else (16 if pos_type == 1 else 13)
+    if qp_rem == 1:
+        return 11 if pos_type == 0 else (18 if pos_type == 1 else 14)
+    if qp_rem == 2:
+        return 13 if pos_type == 0 else (20 if pos_type == 1 else 16)
+    if qp_rem == 3:
+        return 14 if pos_type == 0 else (23 if pos_type == 1 else 18)
+    if qp_rem == 4:
+        return 16 if pos_type == 0 else (25 if pos_type == 1 else 20)
+    return 18 if pos_type == 0 else (29 if pos_type == 1 else 23)
+
+
+@always_inline
+def _h264_chroma_qp(qp: Int) -> Int:
+    """ISO/IEC 14496-10 Table 8-15 `QP_C` mapping from luma `QP`."""
+    var c = max(0, min(51, qp))
+    if c <= 29:
+        return c
+    if c == 30: return 29
+    if c == 31: return 30
+    if c == 32: return 31
+    if c == 33 or c == 34: return 32
+    if c == 35: return 33
+    if c == 36 or c == 37: return 34
+    if c == 38 or c == 39: return 35
+    if c == 40 or c == 41: return 36
+    if c == 42 or c == 43 or c == 44: return 37
+    if c == 45 or c == 46 or c == 47: return 38
+    return 39
+
+
+@always_inline
+def _h264_pos_type(idx: Int) -> Int:
+    var r = idx >> 2
+    var c = idx & 3
+    var re = (r & 1) == 0
+    var ce = (c & 1) == 0
+    if re and ce:
+        return 0
+    if (not re) and (not ce):
+        return 1
+    return 2
+
+
+def _h264_fdct4x4(res: Array[Int, 16]) -> Array[Int, 16]:
+    """ISO/IEC 14496-10 4x4 forward integer DCT (`Cf * X * Cf^T`)."""
+    var t = Array[Int, 16](fill=0)
+    var out = Array[Int, 16](fill=0)
+    for r in range(4):
+        var b = r * 4
+        var s0 = res[b + 0] + res[b + 3]
+        var s1 = res[b + 1] + res[b + 2]
+        var d0 = res[b + 0] - res[b + 3]
+        var d1 = res[b + 1] - res[b + 2]
+        t[b + 0] = s0 + s1
+        t[b + 1] = 2 * d0 + d1
+        t[b + 2] = s0 - s1
+        t[b + 3] = d0 - 2 * d1
+    for c in range(4):
+        var s0 = t[0 + c] + t[12 + c]
+        var s1 = t[4 + c] + t[8 + c]
+        var d0 = t[0 + c] - t[12 + c]
+        var d1 = t[4 + c] - t[8 + c]
+        out[0 + c] = s0 + s1
+        out[4 + c] = 2 * d0 + d1
+        out[8 + c] = s0 - s1
+        out[12 + c] = d0 - 2 * d1
+    return out^
+
+
+def _h264_idct4x4(d: Array[Int, 16]) -> Array[Int, 16]:
+    """ISO/IEC 14496-10 4x4 inverse integer DCT with exact `(+32) >> 6` scaling."""
+    var t = Array[Int, 16](fill=0)
+    var out = Array[Int, 16](fill=0)
+    for r in range(4):
+        var b = r * 4
+        var e0 = d[b + 0] + d[b + 2]
+        var e1 = d[b + 0] - d[b + 2]
+        var e2 = (d[b + 1] >> 1) - d[b + 3]
+        var e3 = d[b + 1] + (d[b + 3] >> 1)
+        t[b + 0] = e0 + e3
+        t[b + 1] = e1 + e2
+        t[b + 2] = e1 - e2
+        t[b + 3] = e0 - e3
+    for c in range(4):
+        var e0 = t[0 + c] + t[8 + c]
+        var e1 = t[0 + c] - t[8 + c]
+        var e2 = (t[4 + c] >> 1) - t[12 + c]
+        var e3 = t[4 + c] + (t[12 + c] >> 1)
+        out[0 + c] = (e0 + e3 + 32) >> 6
+        out[4 + c] = (e1 + e2 + 32) >> 6
+        out[8 + c] = (e1 - e2 + 32) >> 6
+        out[12 + c] = (e0 - e3 + 32) >> 6
+    return out^
+
+
+def _h264_hadamard4x4(inp: Array[Int, 16], forward: Bool) -> Array[Int, 16]:
+    """4x4 Walsh-Hadamard transform for Intra_16x16 Luma DC."""
+    var t = Array[Int, 16](fill=0)
+    var out = Array[Int, 16](fill=0)
+    for r in range(4):
+        var b = r * 4
+        var s0 = inp[b + 0] + inp[b + 3]
+        var s1 = inp[b + 1] + inp[b + 2]
+        var d0 = inp[b + 0] - inp[b + 3]
+        var d1 = inp[b + 1] - inp[b + 2]
+        t[b + 0] = s0 + s1
+        t[b + 1] = d0 + d1
+        t[b + 2] = s0 - s1
+        t[b + 3] = d0 - d1
+    for c in range(4):
+        var s0 = t[0 + c] + t[12 + c]
+        var s1 = t[4 + c] + t[8 + c]
+        var d0 = t[0 + c] - t[12 + c]
+        var d1 = t[4 + c] - t[8 + c]
+        if forward:
+            out[0 + c] = (s0 + s1) >> 1
+            out[4 + c] = (d0 + d1) >> 1
+            out[8 + c] = (s0 - s1) >> 1
+            out[12 + c] = (d0 - d1) >> 1
+        else:
+            out[0 + c] = s0 + s1
+            out[4 + c] = d0 + d1
+            out[8 + c] = s0 - s1
+            out[12 + c] = d0 - d1
+    return out^
+
+
+def _h264_hadamard2x2(inp: Array[Int, 4]) -> Array[Int, 4]:
+    """2x2 Walsh-Hadamard transform for 4:2:0 Chroma DC."""
+    var out = Array[Int, 4](fill=0)
+    out[0] = inp[0] + inp[1] + inp[2] + inp[3]
+    out[1] = inp[0] - inp[1] + inp[2] - inp[3]
+    out[2] = inp[0] + inp[1] - inp[2] - inp[3]
+    out[3] = inp[0] - inp[1] - inp[2] + inp[3]
+    return out^
+
+
+@always_inline
+def _h264_quant_coeff(val: Int, mf: Int, qbits: Int, f: Int) -> Int:
+    var av = -val if val < 0 else val
+    var q = (av * mf + f) >> qbits
+    if q > 2047:
+        q = 2047
+    return -q if val < 0 else q
+
+
+# ---- ISO/IEC 14496-10 Section 9.2 CAVLC Tables & Bitstream Writer ----
+
+def _cavlc_coeff_token_chroma_dc(tc: Int, t1: Int) -> Tuple[Int, Int]:
+    if tc == 0: return (1, 2)
+    if tc == 1: return (7, 6) if t1 == 0 else (1, 1)
+    if tc == 2: return (4, 6) if t1 == 0 else ((6, 6) if t1 == 1 else (1, 3))
+    if tc == 3:
+        if t1 == 0: return (3, 6)
+        if t1 == 1: return (3, 7)
+        if t1 == 2: return (2, 7)
+        return (5, 6)
+    if t1 == 0: return (2, 6)
+    if t1 == 1: return (3, 8)
+    if t1 == 2: return (2, 8)
+    return (0, 7)
+
+
+def _cavlc_coeff_token_vlc0(tc: Int, t1: Int) -> Tuple[Int, Int]:
+    if tc == 0: return (1, 1)
+    if tc == 1: return (5, 6) if t1 == 0 else (1, 2)
+    if tc == 2: return (7, 8) if t1 == 0 else ((4, 6) if t1 == 1 else (1, 3))
+    if tc == 3: return (7, 9) if t1 == 0 else ((6, 8) if t1 == 1 else ((5, 7) if t1 == 2 else (3, 5)))
+    if tc == 4: return (7, 10) if t1 == 0 else ((6, 9) if t1 == 1 else ((5, 8) if t1 == 2 else (3, 6)))
+    if tc == 5: return (7, 11) if t1 == 0 else ((6, 10) if t1 == 1 else ((5, 9) if t1 == 2 else (4, 7)))
+    if tc == 6: return (15, 13) if t1 == 0 else ((6, 11) if t1 == 1 else ((5, 10) if t1 == 2 else (4, 8)))
+    if tc == 7: return (11, 13) if t1 == 0 else ((14, 13) if t1 == 1 else ((5, 11) if t1 == 2 else (4, 9)))
+    if tc == 8: return (8, 13) if t1 == 0 else ((10, 13) if t1 == 1 else ((13, 13) if t1 == 2 else (4, 10)))
+    if tc == 9: return (15, 14) if t1 == 0 else ((14, 14) if t1 == 1 else ((9, 13) if t1 == 2 else (4, 11)))
+    if tc == 10: return (11, 14) if t1 == 0 else ((10, 14) if t1 == 1 else ((13, 14) if t1 == 2 else (12, 13)))
+    if tc == 11: return (15, 15) if t1 == 0 else ((14, 15) if t1 == 1 else ((9, 14) if t1 == 2 else (12, 14)))
+    if tc == 12: return (11, 15) if t1 == 0 else ((10, 15) if t1 == 1 else ((13, 15) if t1 == 2 else (8, 14)))
+    if tc == 13: return (15, 16) if t1 == 0 else ((1, 15) if t1 == 1 else ((9, 15) if t1 == 2 else (12, 15)))
+    if tc == 14: return (11, 16) if t1 == 0 else ((14, 16) if t1 == 1 else ((13, 16) if t1 == 2 else (8, 15)))
+    if tc == 15: return (7, 16) if t1 == 0 else ((10, 16) if t1 == 1 else ((9, 16) if t1 == 2 else (12, 16)))
+    return (4, 16) if t1 == 0 else ((6, 16) if t1 == 1 else ((5, 16) if t1 == 2 else (8, 16)))
+
+
+def _cavlc_coeff_token_vlc1(tc: Int, t1: Int) -> Tuple[Int, Int]:
+    if tc == 0: return (3, 2)
+    if tc == 1: return (11, 6) if t1 == 0 else (2, 2)
+    if tc == 2: return (7, 6) if t1 == 0 else ((7, 5) if t1 == 1 else (3, 3))
+    if tc == 3: return (7, 7) if t1 == 0 else ((10, 6) if t1 == 1 else ((9, 6) if t1 == 2 else (5, 4)))
+    if tc == 4: return (7, 8) if t1 == 0 else ((6, 6) if t1 == 1 else ((5, 6) if t1 == 2 else (4, 4)))
+    if tc == 5: return (4, 8) if t1 == 0 else ((6, 7) if t1 == 1 else ((5, 7) if t1 == 2 else (6, 5)))
+    if tc == 6: return (7, 9) if t1 == 0 else ((6, 8) if t1 == 1 else ((5, 8) if t1 == 2 else (8, 6)))
+    if tc == 7: return (15, 11) if t1 == 0 else ((6, 9) if t1 == 1 else ((5, 9) if t1 == 2 else (4, 6)))
+    if tc == 8: return (11, 11) if t1 == 0 else ((14, 11) if t1 == 1 else ((13, 11) if t1 == 2 else (4, 7)))
+    if tc == 9: return (15, 12) if t1 == 0 else ((10, 11) if t1 == 1 else ((9, 11) if t1 == 2 else (4, 9)))
+    if tc == 10: return (11, 12) if t1 == 0 else ((14, 12) if t1 == 1 else ((13, 12) if t1 == 2 else (12, 11)))
+    if tc == 11: return (8, 12) if t1 == 0 else ((10, 12) if t1 == 1 else ((9, 12) if t1 == 2 else (8, 11)))
+    if tc == 12: return (15, 13) if t1 == 0 else ((14, 13) if t1 == 1 else ((13, 13) if t1 == 2 else (12, 12)))
+    if tc == 13: return (11, 13) if t1 == 0 else ((10, 13) if t1 == 1 else ((9, 13) if t1 == 2 else (12, 13)))
+    if tc == 14: return (7, 13) if t1 == 0 else ((11, 14) if t1 == 1 else ((6, 13) if t1 == 2 else (8, 13)))
+    if tc == 15: return (9, 14) if t1 == 0 else ((8, 14) if t1 == 1 else ((10, 14) if t1 == 2 else (1, 13)))
+    return (7, 14) if t1 == 0 else ((6, 14) if t1 == 1 else ((5, 14) if t1 == 2 else (4, 14)))
+
+
+def _cavlc_coeff_token_vlc2(tc: Int, t1: Int) -> Tuple[Int, Int]:
+    if tc == 0: return (15, 4)
+    if tc == 1: return (15, 6) if t1 == 0 else (14, 4)
+    if tc == 2: return (11, 6) if t1 == 0 else ((15, 5) if t1 == 1 else (13, 4))
+    if tc == 3: return (8, 6) if t1 == 0 else ((12, 5) if t1 == 1 else ((14, 5) if t1 == 2 else (12, 4)))
+    if tc == 4: return (15, 7) if t1 == 0 else ((10, 5) if t1 == 1 else ((11, 5) if t1 == 2 else (11, 4)))
+    if tc == 5: return (11, 7) if t1 == 0 else ((8, 5) if t1 == 1 else ((9, 5) if t1 == 2 else (10, 4)))
+    if tc == 6: return (9, 7) if t1 == 0 else ((14, 6) if t1 == 1 else ((13, 6) if t1 == 2 else (9, 4)))
+    if tc == 7: return (8, 7) if t1 == 0 else ((10, 6) if t1 == 1 else ((9, 6) if t1 == 2 else (8, 4)))
+    if tc == 8: return (15, 8) if t1 == 0 else ((14, 7) if t1 == 1 else ((13, 7) if t1 == 2 else (13, 5)))
+    if tc == 9: return (11, 8) if t1 == 0 else ((14, 8) if t1 == 1 else ((10, 7) if t1 == 2 else (12, 6)))
+    if tc == 10: return (15, 9) if t1 == 0 else ((10, 8) if t1 == 1 else ((13, 8) if t1 == 2 else (12, 7)))
+    if tc == 11: return (11, 9) if t1 == 0 else ((14, 9) if t1 == 1 else ((9, 8) if t1 == 2 else (12, 8)))
+    if tc == 12: return (15, 10) if t1 == 0 else ((10, 9) if t1 == 1 else ((13, 9) if t1 == 2 else (8, 8)))
+    if tc == 13: return (11, 10) if t1 == 0 else ((14, 10) if t1 == 1 else ((9, 9) if t1 == 2 else (12, 9)))
+    if tc == 14: return (7, 10) if t1 == 0 else ((10, 10) if t1 == 1 else ((13, 10) if t1 == 2 else (8, 9)))
+    if tc == 15: return (4, 10) if t1 == 0 else ((6, 10) if t1 == 1 else ((9, 10) if t1 == 2 else (12, 10)))
+    return (1, 10) if t1 == 0 else ((2, 10) if t1 == 1 else ((5, 10) if t1 == 2 else (8, 10)))
+
+
+def _cavlc_write_coeff_token(mut bw: _H264BitWriter, n_c: Int, tc: Int, t1: Int):
+    if n_c < 0:
+        var p = _cavlc_coeff_token_chroma_dc(tc, t1)
+        bw.write_bits(p[0], p[1])
+    elif n_c >= 8:
+        if tc == 0:
+            bw.write_bits(3, 6)
+        else:
+            bw.write_bits(((tc - 1) << 2) | t1, 6)
+    elif n_c < 2:
+        var p = _cavlc_coeff_token_vlc0(tc, t1)
+        bw.write_bits(p[0], p[1])
+    elif n_c < 4:
+        var p = _cavlc_coeff_token_vlc1(tc, t1)
+        bw.write_bits(p[0], p[1])
+    else:
+        var p = _cavlc_coeff_token_vlc2(tc, t1)
+        bw.write_bits(p[0], p[1])
+
+
+def _cavlc_write_total_zeros_chroma_dc(mut bw: _H264BitWriter, tc: Int, tz: Int):
+    if tc == 1:
+        if tz == 0: bw.write_bits(1, 1)
+        elif tz == 1: bw.write_bits(1, 2)
+        elif tz == 2: bw.write_bits(1, 3)
+        else: bw.write_bits(0, 3)
+    elif tc == 2:
+        if tz == 0: bw.write_bits(1, 1)
+        elif tz == 1: bw.write_bits(1, 2)
+        else: bw.write_bits(0, 2)
+    else:
+        if tz == 0: bw.write_bits(1, 1)
+        else: bw.write_bits(0, 1)
+
+
+def _cavlc_write_total_zeros_4x4(mut bw: _H264BitWriter, tc: Int, tz: Int):
+    var code: Int
+    var bits: Int
+    if tc == 1:
+        if tz == 0: code = 1; bits = 1
+        elif tz == 1: code = 3; bits = 3
+        elif tz == 2: code = 2; bits = 3
+        elif tz == 3: code = 3; bits = 4
+        elif tz == 4: code = 2; bits = 4
+        elif tz == 5: code = 3; bits = 5
+        elif tz == 6: code = 2; bits = 5
+        elif tz == 7: code = 3; bits = 6
+        elif tz == 8: code = 2; bits = 6
+        elif tz == 9: code = 3; bits = 7
+        elif tz == 10: code = 2; bits = 7
+        elif tz == 11: code = 3; bits = 8
+        elif tz == 12: code = 2; bits = 8
+        elif tz == 13: code = 3; bits = 9
+        elif tz == 14: code = 2; bits = 9
+        else: code = 1; bits = 9
+    elif tc == 2:
+        if tz == 0: code = 7; bits = 3
+        elif tz == 1: code = 6; bits = 3
+        elif tz == 2: code = 5; bits = 3
+        elif tz == 3: code = 4; bits = 3
+        elif tz == 4: code = 3; bits = 3
+        elif tz == 5: code = 5; bits = 4
+        elif tz == 6: code = 4; bits = 4
+        elif tz == 7: code = 3; bits = 4
+        elif tz == 8: code = 2; bits = 4
+        elif tz == 9: code = 3; bits = 5
+        elif tz == 10: code = 2; bits = 5
+        elif tz == 11: code = 3; bits = 6
+        elif tz == 12: code = 2; bits = 6
+        elif tz == 13: code = 1; bits = 6
+        else: code = 0; bits = 6
+    elif tc == 3:
+        if tz == 0: code = 5; bits = 4
+        elif tz == 1: code = 7; bits = 3
+        elif tz == 2: code = 6; bits = 3
+        elif tz == 3: code = 5; bits = 3
+        elif tz == 4: code = 4; bits = 4
+        elif tz == 5: code = 3; bits = 4
+        elif tz == 6: code = 4; bits = 3
+        elif tz == 7: code = 3; bits = 3
+        elif tz == 8: code = 2; bits = 4
+        elif tz == 9: code = 3; bits = 5
+        elif tz == 10: code = 2; bits = 5
+        elif tz == 11: code = 1; bits = 6
+        elif tz == 12: code = 1; bits = 5
+        else: code = 0; bits = 6
+    elif tc == 4:
+        if tz == 0: code = 3; bits = 5
+        elif tz == 1: code = 7; bits = 3
+        elif tz == 2: code = 5; bits = 4
+        elif tz == 3: code = 4; bits = 4
+        elif tz == 4: code = 6; bits = 3
+        elif tz == 5: code = 5; bits = 3
+        elif tz == 6: code = 4; bits = 3
+        elif tz == 7: code = 3; bits = 4
+        elif tz == 8: code = 3; bits = 3
+        elif tz == 9: code = 2; bits = 4
+        elif tz == 10: code = 2; bits = 5
+        elif tz == 11: code = 1; bits = 5
+        else: code = 0; bits = 5
+    elif tc == 5:
+        if tz == 0: code = 5; bits = 4
+        elif tz == 1: code = 4; bits = 4
+        elif tz == 2: code = 3; bits = 4
+        elif tz == 3: code = 7; bits = 3
+        elif tz == 4: code = 6; bits = 3
+        elif tz == 5: code = 5; bits = 3
+        elif tz == 6: code = 4; bits = 3
+        elif tz == 7: code = 3; bits = 3
+        elif tz == 8: code = 2; bits = 4
+        elif tz == 9: code = 1; bits = 5
+        elif tz == 10: code = 1; bits = 4
+        else: code = 0; bits = 5
+    elif tc == 6:
+        if tz == 0: code = 1; bits = 6
+        elif tz == 1: code = 1; bits = 5
+        elif tz == 2: code = 7; bits = 3
+        elif tz == 3: code = 6; bits = 3
+        elif tz == 4: code = 5; bits = 3
+        elif tz == 5: code = 4; bits = 3
+        elif tz == 6: code = 3; bits = 3
+        elif tz == 7: code = 2; bits = 3
+        elif tz == 8: code = 1; bits = 4
+        elif tz == 9: code = 1; bits = 3
+        else: code = 0; bits = 6
+    elif tc == 7:
+        if tz == 0: code = 1; bits = 6
+        elif tz == 1: code = 1; bits = 5
+        elif tz == 2: code = 5; bits = 3
+        elif tz == 3: code = 4; bits = 3
+        elif tz == 4: code = 3; bits = 3
+        elif tz == 5: code = 3; bits = 2
+        elif tz == 6: code = 2; bits = 3
+        elif tz == 7: code = 1; bits = 4
+        elif tz == 8: code = 1; bits = 3
+        else: code = 0; bits = 6
+    elif tc == 8:
+        if tz == 0: code = 1; bits = 6
+        elif tz == 1: code = 1; bits = 4
+        elif tz == 2: code = 1; bits = 5
+        elif tz == 3: code = 3; bits = 3
+        elif tz == 4: code = 3; bits = 2
+        elif tz == 5: code = 2; bits = 2
+        elif tz == 6: code = 2; bits = 3
+        elif tz == 7: code = 1; bits = 3
+        else: code = 0; bits = 6
+    elif tc == 9:
+        if tz == 0: code = 1; bits = 6
+        elif tz == 1: code = 0; bits = 6
+        elif tz == 2: code = 1; bits = 4
+        elif tz == 3: code = 3; bits = 2
+        elif tz == 4: code = 2; bits = 2
+        elif tz == 5: code = 1; bits = 3
+        elif tz == 6: code = 1; bits = 2
+        else: code = 1; bits = 5
+    elif tc == 10:
+        if tz == 0: code = 1; bits = 5
+        elif tz == 1: code = 0; bits = 5
+        elif tz == 2: code = 1; bits = 3
+        elif tz == 3: code = 3; bits = 2
+        elif tz == 4: code = 2; bits = 2
+        elif tz == 5: code = 1; bits = 2
+        else: code = 1; bits = 4
+    elif tc == 11:
+        if tz == 0: code = 0; bits = 4
+        elif tz == 1: code = 1; bits = 4
+        elif tz == 2: code = 1; bits = 3
+        elif tz == 3: code = 2; bits = 3
+        elif tz == 4: code = 1; bits = 1
+        else: code = 3; bits = 3
+    elif tc == 12:
+        if tz == 0: code = 0; bits = 4
+        elif tz == 1: code = 1; bits = 4
+        elif tz == 2: code = 1; bits = 2
+        elif tz == 3: code = 1; bits = 1
+        else: code = 1; bits = 3
+    elif tc == 13:
+        if tz == 0: code = 0; bits = 3
+        elif tz == 1: code = 1; bits = 3
+        elif tz == 2: code = 1; bits = 1
+        else: code = 1; bits = 2
+    elif tc == 14:
+        if tz == 0: code = 0; bits = 2
+        elif tz == 1: code = 1; bits = 2
+        else: code = 1; bits = 1
+    else:
+        code = 0 if tz == 0 else 1
+        bits = 1
+    bw.write_bits(code, bits)
+
+
+def _cavlc_write_run_before(mut bw: _H264BitWriter, zeros_left: Int, run: Int):
+    if zeros_left == 1:
+        bw.write_bit(1 if run == 0 else 0)
+    elif zeros_left == 2:
+        if run == 0: bw.write_bits(1, 1)
+        elif run == 1: bw.write_bits(1, 2)
+        else: bw.write_bits(0, 2)
+    elif zeros_left == 3:
+        bw.write_bits(3 - run, 2)
+    elif zeros_left == 4:
+        if run == 0: bw.write_bits(3, 2)
+        elif run == 1: bw.write_bits(2, 2)
+        elif run == 2: bw.write_bits(1, 2)
+        elif run == 3: bw.write_bits(1, 3)
+        else: bw.write_bits(0, 3)
+    elif zeros_left == 5:
+        if run == 0: bw.write_bits(3, 2)
+        elif run == 1: bw.write_bits(2, 2)
+        elif run == 2: bw.write_bits(3, 3)
+        elif run == 3: bw.write_bits(2, 3)
+        elif run == 4: bw.write_bits(1, 3)
+        else: bw.write_bits(0, 3)
+    elif zeros_left == 6:
+        if run == 0: bw.write_bits(3, 2)
+        elif run == 1: bw.write_bits(0, 3)
+        elif run == 2: bw.write_bits(1, 3)
+        elif run == 3: bw.write_bits(3, 3)
+        elif run == 4: bw.write_bits(2, 3)
+        elif run == 5: bw.write_bits(5, 3)
+        else: bw.write_bits(4, 3)
+    else:
+        if run < 7:
+            bw.write_bits(7 - run, 3)
+        else:
+            bw.write_bits(1, run - 3)
+
+
+def _cavlc_encode_block(
+    mut bw: _H264BitWriter,
+    coeffs: Array[Int, 16],
+    max_num_coeff: Int,
+    n_c: Int,
+) -> Int:
+    """ISO/IEC 14496-10 Section 9.2 CAVLC residual block encoder. Returns `TotalCoeff`."""
+    var nz_vals = Array[Int, 16](fill=0)
+    var nz_pos = Array[Int, 16](fill=0)
+    var tc = 0
+    for i in range(max_num_coeff):
+        var v = coeffs[i]
+        if v != 0:
+            nz_vals[tc] = v
+            nz_pos[tc] = i
+            tc += 1
+
+    if tc == 0:
+        _cavlc_write_coeff_token(bw, n_c, 0, 0)
+        return 0
+
+    var t1 = 0
+    var idx = tc - 1
+    while idx >= 0 and t1 < 3:
+        var v = nz_vals[idx]
+        if v == 1 or v == -1:
+            t1 += 1
+            idx -= 1
+        else:
+            break
+
+    _cavlc_write_coeff_token(bw, n_c, tc, t1)
+
+    # Trailing ones sign flags (reverse scan order: 0 for +1, 1 for -1)
+    for k in range(t1):
+        var v = nz_vals[tc - 1 - k]
+        bw.write_bit(1 if v < 0 else 0)
+
+    # Remaining non-zero levels (reverse scan order)
+    var suffix_len = 1 if (tc > 10 and t1 < 3) else 0
+    for k in range(t1, tc):
+        var v = nz_vals[tc - 1 - k]
+        var lc = (2 * v - 2) if v > 0 else (-2 * v - 1)
+        if k == t1 and t1 < 3:
+            lc -= 2
+        if suffix_len == 0:
+            if lc < 14:
+                bw.write_bits(1, lc + 1)
+            elif lc < 30:
+                bw.write_bits(1, 15)
+                bw.write_bits(lc - 14, 4)
+            else:
+                bw.write_bits(1, 16)
+                bw.write_bits(lc - 30, 12)
+        else:
+            var prefix = lc >> suffix_len
+            if prefix < 15:
+                bw.write_bits(1, prefix + 1)
+                bw.write_bits(lc & ((1 << suffix_len) - 1), suffix_len)
+            else:
+                bw.write_bits(1, 16)
+                bw.write_bits(lc - (15 << suffix_len), 12)
+        var av = -v if v < 0 else v
+        if suffix_len == 0:
+            suffix_len = 1
+        if av > (3 << (suffix_len - 1)) and suffix_len < 6:
+            suffix_len += 1
+
+    # total_zeros
+    var last_pos = nz_pos[tc - 1]
+    var total_zeros = last_pos + 1 - tc
+    if tc < max_num_coeff:
+        if max_num_coeff == 4:
+            _cavlc_write_total_zeros_chroma_dc(bw, tc, total_zeros)
+        else:
+            _cavlc_write_total_zeros_4x4(bw, tc, total_zeros)
+
+    # run_before (reverse scan order)
+    var zeros_left = total_zeros
+    for k in range(tc - 1):
+        if zeros_left <= 0:
+            break
+        var cur_p = nz_pos[tc - 1 - k]
+        var prev_p = nz_pos[tc - 2 - k]
+        var run = cur_p - prev_p - 1
+        _cavlc_write_run_before(bw, zeros_left, run)
+        zeros_left -= run
+
+    return tc
+
+
+def _h264_predict_luma16(
+    mbx: Int,
+    mby: Int,
+    pw: Int,
+    recon_y: List[UInt8],
+    src_y: List[UInt8],
+) -> Tuple[Int, Array[Int, 256]]:
+    """Evaluates Intra_16x16 DC, Vertical, Horizontal, and Plane prediction from reconstructed neighbors."""
+    var x0 = mbx * 16
+    var y0 = mby * 16
+    var has_top = mby > 0
+    var has_left = mbx > 0
+    var cand = Array[Int, 256](fill=128)
+
+    # Mode 2: DC (always available)
+    var dc = 128
+    if has_top and has_left:
+        var s = 16
+        for i in range(16):
+            s += Int(recon_y[(y0 - 1) * pw + x0 + i]) + Int(recon_y[(y0 + i) * pw + x0 - 1])
+        dc = s >> 5
+    elif has_top:
+        var s = 8
+        for i in range(16):
+            s += Int(recon_y[(y0 - 1) * pw + x0 + i])
+        dc = s >> 4
+    elif has_left:
+        var s = 8
+        for i in range(16):
+            s += Int(recon_y[(y0 + i) * pw + x0 - 1])
+        dc = s >> 4
+    var sad = 0
+    for r in range(16):
+        var row = (y0 + r) * pw + x0
+        for c in range(16):
+            cand[r * 16 + c] = dc
+            var d = Int(src_y[row + c]) - dc
+            sad += d if d >= 0 else -d
+    var best_sad = sad
+    var best_mode = 2
+    var best_pred = cand.copy()
+
+    # Mode 0: Vertical (top available)
+    if has_top:
+        sad = 0
+        for r in range(16):
+            var row = (y0 + r) * pw + x0
+            for c in range(16):
+                var pv = Int(recon_y[(y0 - 1) * pw + x0 + c])
+                cand[r * 16 + c] = pv
+                var d = Int(src_y[row + c]) - pv
+                sad += d if d >= 0 else -d
+        if sad < best_sad:
+            best_sad = sad
+            best_mode = 0
+            best_pred = cand.copy()
+
+    # Mode 1: Horizontal (left available)
+    if has_left:
+        sad = 0
+        for r in range(16):
+            var row = (y0 + r) * pw + x0
+            var pv = Int(recon_y[(y0 + r) * pw + x0 - 1])
+            for c in range(16):
+                cand[r * 16 + c] = pv
+                var d = Int(src_y[row + c]) - pv
+                sad += d if d >= 0 else -d
+        if sad < best_sad:
+            best_sad = sad
+            best_mode = 1
+            best_pred = cand.copy()
+
+    # Mode 3: Plane (top and left available)
+    if has_top and has_left:
+        var H = 0
+        var V = 0
+        for x in range(8):
+            var t_hi = Int(recon_y[(y0 - 1) * pw + x0 + 8 + x])
+            var t_lo = Int(recon_y[(y0 - 1) * pw + x0 + 6 - x]) if x < 7 else Int(recon_y[(y0 - 1) * pw + x0 - 1])
+            H += (x + 1) * (t_hi - t_lo)
+        for y in range(8):
+            var l_hi = Int(recon_y[(y0 + 8 + y) * pw + x0 - 1])
+            var l_lo = Int(recon_y[(y0 + 6 - y) * pw + x0 - 1]) if y < 7 else Int(recon_y[(y0 - 1) * pw + x0 - 1])
+            V += (y + 1) * (l_hi - l_lo)
+        var a_p = 16 * (Int(recon_y[(y0 - 1) * pw + x0 + 15]) + Int(recon_y[(y0 + 15) * pw + x0 - 1]))
+        var b_p = (5 * H + 32) >> 6
+        var c_p = (5 * V + 32) >> 6
+        sad = 0
+        for r in range(16):
+            var row = (y0 + r) * pw + x0
+            for c in range(16):
+                var pv = Int(_clip_u8((a_p + b_p * (c - 7) + c_p * (r - 7) + 16) >> 5))
+                cand[r * 16 + c] = pv
+                var d = Int(src_y[row + c]) - pv
+                sad += d if d >= 0 else -d
+        if sad < best_sad:
+            best_mode = 3
+            best_pred = cand.copy()
+
+    return (best_mode, best_pred^)
+
+
+def _h264_predict_chroma8_mode(
+    mode: Int,
+    mbx: Int,
+    mby: Int,
+    cw: Int,
+    recon_c: List[UInt8],
+) -> Array[Int, 64]:
+    """ISO/IEC 14496-10 Section 8.3.4 Intra_Chroma 8x8 prediction (0=DC, 1=Horiz, 2=Vert, 3=Plane)."""
+    var x0 = mbx * 8
+    var y0 = mby * 8
+    var has_top = mby > 0
+    var has_left = mbx > 0
+    var pred = Array[Int, 64](fill=128)
+    if mode == 0:
+        var t0 = 0; var t1 = 0; var l0 = 0; var l1 = 0
+        if has_top:
+            for i in range(4):
+                t0 += Int(recon_c[(y0 - 1) * cw + x0 + i])
+                t1 += Int(recon_c[(y0 - 1) * cw + x0 + 4 + i])
+        if has_left:
+            for i in range(4):
+                l0 += Int(recon_c[(y0 + i) * cw + x0 - 1])
+                l1 += Int(recon_c[(y0 + 4 + i) * cw + x0 - 1])
+        var dc00 = ((t0 + l0 + 4) >> 3) if (has_top and has_left) else (((t0 + 2) >> 2) if has_top else (((l0 + 2) >> 2) if has_left else 128))
+        var dc10 = ((t1 + 2) >> 2) if has_top else (((l0 + 2) >> 2) if has_left else 128)
+        var dc01 = ((l1 + 2) >> 2) if has_left else (((t0 + 2) >> 2) if has_top else 128)
+        var dc11 = ((t1 + l1 + 4) >> 3) if (has_top and has_left) else (((l1 + 2) >> 2) if has_left else (((t1 + 2) >> 2) if has_top else 128))
+        for r in range(8):
+            for c in range(8):
+                pred[r * 8 + c] = dc00 if (r < 4 and c < 4) else (dc10 if (r < 4 and c >= 4) else (dc01 if (r >= 4 and c < 4) else dc11))
+    elif mode == 1:
+        for r in range(8):
+            var pv = Int(recon_c[(y0 + r) * cw + x0 - 1])
+            for c in range(8):
+                pred[r * 8 + c] = pv
+    elif mode == 2:
+        for r in range(8):
+            for c in range(8):
+                pred[r * 8 + c] = Int(recon_c[(y0 - 1) * cw + x0 + c])
+    else:
+        var H = 0; var V = 0
+        for x in range(4):
+            var t_hi = Int(recon_c[(y0 - 1) * cw + x0 + 4 + x])
+            var t_lo = Int(recon_c[(y0 - 1) * cw + x0 + 2 - x]) if x < 3 else Int(recon_c[(y0 - 1) * cw + x0 - 1])
+            H += (x + 1) * (t_hi - t_lo)
+        for y in range(4):
+            var l_hi = Int(recon_c[(y0 + 4 + y) * cw + x0 - 1])
+            var l_lo = Int(recon_c[(y0 + 2 - y) * cw + x0 - 1]) if y < 3 else Int(recon_c[(y0 - 1) * cw + x0 - 1])
+            V += (y + 1) * (l_hi - l_lo)
+        var a_p = 16 * (Int(recon_c[(y0 - 1) * cw + x0 + 7]) + Int(recon_c[(y0 + 7) * cw + x0 - 1]))
+        var b_p = (34 * H + 32) >> 6
+        var c_p = (34 * V + 32) >> 6
+        for r in range(8):
+            for c in range(8):
+                pred[r * 8 + c] = Int(_clip_u8((a_p + b_p * (c - 3) + c_p * (r - 3) + 16) >> 5))
+    return pred^
+
+
+def _h264_select_chroma_pred(
+    mbx: Int,
+    mby: Int,
+    cw: Int,
+    recon_cb: List[UInt8],
+    recon_cr: List[UInt8],
+    src_cb: List[UInt8],
+    src_cr: List[UInt8],
+) -> Tuple[Int, Array[Int, 64], Array[Int, 64]]:
+    var x0 = mbx * 8
+    var y0 = mby * 8
+    var best_mode = 0
+    var best_sad = 1 << 30
+    var best_cb = _h264_predict_chroma8_mode(0, mbx, mby, cw, recon_cb)
+    var best_cr = _h264_predict_chroma8_mode(0, mbx, mby, cw, recon_cr)
+    for m in range(4):
+        if m == 1 and mbx == 0: continue
+        if m == 2 and mby == 0: continue
+        if m == 3 and (mbx == 0 or mby == 0): continue
+        var pcb = _h264_predict_chroma8_mode(m, mbx, mby, cw, recon_cb)
+        var pcr = _h264_predict_chroma8_mode(m, mbx, mby, cw, recon_cr)
+        var sad = 0
+        for r in range(8):
+            var row = (y0 + r) * cw + x0
+            for c in range(8):
+                var d0 = Int(src_cb[row + c]) - pcb[r * 8 + c]
+                var d1 = Int(src_cr[row + c]) - pcr[r * 8 + c]
+                sad += (d0 if d0 >= 0 else -d0) + (d1 if d1 >= 0 else -d1)
+        if sad < best_sad:
+            best_sad = sad
+            best_mode = m
+            best_cb = pcb.copy()
+            best_cr = pcr.copy()
+    return (best_mode, best_cb^, best_cr^)
+
+
+def _h264_zz_idx(i: Int) -> Int:
+    """ISO/IEC 14496-10 Table 8-13 4x4 zig-zag scan index."""
+    if i == 0: return 0
+    if i == 1: return 1
+    if i == 2: return 4
+    if i == 3: return 8
+    if i == 4: return 5
+    if i == 5: return 2
+    if i == 6: return 3
+    if i == 7: return 6
+    if i == 8: return 9
+    if i == 9: return 12
+    if i == 10: return 13
+    if i == 11: return 10
+    if i == 12: return 7
+    if i == 13: return 11
+    if i == 14: return 14
+    return 15
+
+
+def _h264_luma_blk_xy(bi: Int) -> Tuple[Int, Int]:
+    """H.264 8x8 quadrant Z-order for the 16 4x4 luma sub-blocks inside a 16x16 MB."""
+    var qx = (bi >> 2) & 1
+    var qy = (bi >> 3) & 1
+    var sx = bi & 1
+    var sy = (bi >> 1) & 1
+    return (qx * 2 + sx, qy * 2 + sy)
+
+
+def _h264_nc_neighbor(
+    nnz_grid: List[Int],
+    grid_w: Int,
+    bx: Int,
+    by: Int,
+) -> Int:
+    var has_l = bx > 0
+    var has_t = by > 0
+    if has_l and has_t:
+        return (nnz_grid[by * grid_w + bx - 1] + nnz_grid[(by - 1) * grid_w + bx] + 1) >> 1
+    if has_l:
+        return nnz_grid[by * grid_w + bx - 1]
+    if has_t:
+        return nnz_grid[(by - 1) * grid_w + bx]
+    return 0
+
+
+def _emit_intra16x16_cavlc_macroblock(
+    mut bw: _H264BitWriter,
+    mbx: Int,
+    mby: Int,
+    mb_w: Int,
+    pw: Int,
+    cw: Int,
+    qp: Int,
+    is_p_slice: Bool,
+    src_y: List[UInt8],
+    src_cb: List[UInt8],
+    src_cr: List[UInt8],
+    mut recon_y: List[UInt8],
+    mut recon_cb: List[UInt8],
+    mut recon_cr: List[UInt8],
+    mut nnz_y: List[Int],
+    mut nnz_cb: List[Int],
+    mut nnz_cr: List[Int],
+):
+    """Encodes one compressed `I_16x16` macroblock via 4x4 DCT/Hadamard + Quant + CAVLC + closed-loop reconstruction."""
+    var y_pred_pair = _h264_predict_luma16(mbx, mby, pw, recon_y, src_y)
+    var y_mode = y_pred_pair[0]
+    ref y_pred = y_pred_pair[1]
+
+    var c_pred_tup = _h264_select_chroma_pred(mbx, mby, cw, recon_cb, recon_cr, src_cb, src_cr)
+    var c_mode = c_pred_tup[0]
+    ref cb_pred = c_pred_tup[1]
+    ref cr_pred = c_pred_tup[2]
+
+    var qp_c = max(0, min(51, qp))
+    var qp_per = qp_c // 6
+    var qp_rem = qp_c % 6
+    var qbits_ac = 15 + qp_per
+    var f_ac = (1 << qbits_ac) // 3
+    var qbits_dc = 16 + qp_per
+    var f_dc = (1 << qbits_dc) // 3
+
+    var cqp = _h264_chroma_qp(qp_c)
+    var cqp_per = cqp // 6
+    var cqp_rem = cqp % 6
+    var cqbits_ac = 15 + cqp_per
+    var cf_ac = (1 << cqbits_ac) // 3
+    var cqbits_dc = 16 + cqp_per
+    var cf_dc = (1 << cqbits_dc) // 3
+
+    var x0 = mbx * 16
+    var y0 = mby * 16
+
+    # 1. Forward 4x4 DCT on all 16 luma sub-blocks -> extract 4x4 DC + quantized AC
+    var luma_dc_raw = Array[Int, 16](fill=0)
+    var luma_ac_q = List[Array[Int, 16]](capacity=16)
+    var has_luma_ac = False
+
+    for bi in range(16):
+        var xy = _h264_luma_blk_xy(bi)
+        var sx = xy[0]
+        var sy = xy[1]
+        var res = Array[Int, 16](fill=0)
+        for r in range(4):
+            var py = y0 + sy * 4 + r
+            var px = x0 + sx * 4
+            for c in range(4):
+                res[r * 4 + c] = Int(src_y[py * pw + px + c]) - y_pred[(sy * 4 + r) * 16 + sx * 4 + c]
+        var dct = _h264_fdct4x4(res)
+        luma_dc_raw[sy * 4 + sx] = dct[0]
+        var qac = Array[Int, 16](fill=0)
+        for k in range(1, 16):
+            var zi = _h264_zz_idx(k)
+            var ql = _h264_quant_coeff(dct[zi], _h264_mf(qp_rem, _h264_pos_type(zi)), qbits_ac, f_ac)
+            qac[k - 1] = ql
+            if ql != 0:
+                has_luma_ac = True
+        luma_ac_q.append(qac^)
+
+    # Luma 4x4 Hadamard DC quantization
+    var luma_dc_had = _h264_hadamard4x4(luma_dc_raw, True)
+    var luma_dc_q = Array[Int, 16](fill=0)
+    var luma_dc_zz = Array[Int, 16](fill=0)
+    var mf_dc = _h264_mf(qp_rem, 0)
+    for k in range(16):
+        var zi = _h264_zz_idx(k)
+        var ql = _h264_quant_coeff(luma_dc_had[zi], mf_dc, qbits_dc, f_dc)
+        luma_dc_q[zi] = ql
+        luma_dc_zz[k] = ql
+
+    # 2. Forward 4x4 DCT on Cb (4 blocks) and Cr (4 blocks) -> 2x2 DC Hadamard + quantized AC
+    var cx0 = mbx * 8
+    var cy0 = mby * 8
+    var cb_dc_raw = Array[Int, 4](fill=0)
+    var cr_dc_raw = Array[Int, 4](fill=0)
+    var cb_ac_q = List[Array[Int, 16]](capacity=4)
+    var cr_ac_q = List[Array[Int, 16]](capacity=4)
+    var has_chroma_ac = False
+
+    for ci in range(4):
+        var sx = ci & 1
+        var sy = ci >> 1
+        var res_cb = Array[Int, 16](fill=0)
+        var res_cr = Array[Int, 16](fill=0)
+        for r in range(4):
+            var py = cy0 + sy * 4 + r
+            var px = cx0 + sx * 4
+            for c in range(4):
+                res_cb[r * 4 + c] = Int(src_cb[py * cw + px + c]) - cb_pred[(sy * 4 + r) * 8 + sx * 4 + c]
+                res_cr[r * 4 + c] = Int(src_cr[py * cw + px + c]) - cr_pred[(sy * 4 + r) * 8 + sx * 4 + c]
+        var dcb = _h264_fdct4x4(res_cb)
+        var dcr = _h264_fdct4x4(res_cr)
+        cb_dc_raw[ci] = dcb[0]
+        cr_dc_raw[ci] = dcr[0]
+        var qcb = Array[Int, 16](fill=0)
+        var qcr = Array[Int, 16](fill=0)
+        for k in range(1, 16):
+            var zi = _h264_zz_idx(k)
+            var mfa = _h264_mf(cqp_rem, _h264_pos_type(zi))
+            var lb = _h264_quant_coeff(dcb[zi], mfa, cqbits_ac, cf_ac)
+            var lr = _h264_quant_coeff(dcr[zi], mfa, cqbits_ac, cf_ac)
+            qcb[k - 1] = lb
+            qcr[k - 1] = lr
+            if lb != 0 or lr != 0:
+                has_chroma_ac = True
+        cb_ac_q.append(qcb^)
+        cr_ac_q.append(qcr^)
+
+    var cb_dc_had = _h264_hadamard2x2(cb_dc_raw)
+    var cr_dc_had = _h264_hadamard2x2(cr_dc_raw)
+    var cb_dc_q = Array[Int, 16](fill=0)
+    var cr_dc_q = Array[Int, 16](fill=0)
+    var cmf_dc = _h264_mf(cqp_rem, 0)
+    var has_chroma_dc = False
+    for k in range(4):
+        var lb = _h264_quant_coeff(cb_dc_had[k], cmf_dc, cqbits_dc, cf_dc)
+        var lr = _h264_quant_coeff(cr_dc_had[k], cmf_dc, cqbits_dc, cf_dc)
+        cb_dc_q[k] = lb
+        cr_dc_q[k] = lr
+        if lb != 0 or lr != 0:
+            has_chroma_dc = True
+
+    var cbp_chroma = 2 if has_chroma_ac else (1 if has_chroma_dc else 0)
+    var cbp_luma = 15 if has_luma_ac else 0
+    var i_mb_type = 1 + y_mode + 4 * cbp_chroma + (12 if cbp_luma != 0 else 0)
+    bw.write_ue(i_mb_type + (5 if is_p_slice else 0))
+    bw.write_ue(c_mode)   # intra_chroma_pred_mode
+    bw.write_se(0)        # mb_qp_delta
+
+    # 3. CAVLC bit emission
+    var y_grid_w = mb_w * 4
+    var c_grid_w = mb_w * 2
+    var dc_nc = _h264_nc_neighbor(nnz_y, y_grid_w, mbx * 4, mby * 4)
+    _ = _cavlc_encode_block(bw, luma_dc_zz, 16, dc_nc)
+
+    if cbp_luma != 0:
+        for bi in range(16):
+            var xy = _h264_luma_blk_xy(bi)
+            var gx = mbx * 4 + xy[0]
+            var gy = mby * 4 + xy[1]
+            var nc = _h264_nc_neighbor(nnz_y, y_grid_w, gx, gy)
+            nnz_y[gy * y_grid_w + gx] = _cavlc_encode_block(bw, luma_ac_q[bi], 15, nc)
+    else:
+        for sy in range(4):
+            for sx in range(4):
+                nnz_y[(mby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 0
+
+    if cbp_chroma >= 1:
+        _ = _cavlc_encode_block(bw, cb_dc_q, 4, -1)
+        _ = _cavlc_encode_block(bw, cr_dc_q, 4, -1)
+    if cbp_chroma == 2:
+        for ci in range(4):
+            var gx = mbx * 2 + (ci & 1)
+            var gy = mby * 2 + (ci >> 1)
+            var nc = _h264_nc_neighbor(nnz_cb, c_grid_w, gx, gy)
+            nnz_cb[gy * c_grid_w + gx] = _cavlc_encode_block(bw, cb_ac_q[ci], 15, nc)
+        for ci in range(4):
+            var gx = mbx * 2 + (ci & 1)
+            var gy = mby * 2 + (ci >> 1)
+            var nc = _h264_nc_neighbor(nnz_cr, c_grid_w, gx, gy)
+            nnz_cr[gy * c_grid_w + gx] = _cavlc_encode_block(bw, cr_ac_q[ci], 15, nc)
+    else:
+        for sy in range(2):
+            for sx in range(2):
+                nnz_cb[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+                nnz_cr[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+
+    # 4. Closed-loop inverse quant + inverse Hadamard + inverse 4x4 DCT reconstruction
+    # ISO/IEC 14496-10 Section 8.5.10: LevelScale4x4 = V * 16
+    var luma_dc_inv = _h264_hadamard4x4(luma_dc_q, False)
+    var v_dc_ls = _h264_vscale(qp_rem, 0) * 16
+    var luma_dc_deq = Array[Int, 16](fill=0)
+    for k in range(16):
+        if qp_per >= 6:
+            luma_dc_deq[k] = (luma_dc_inv[k] * v_dc_ls) << (qp_per - 6)
+        else:
+            luma_dc_deq[k] = (luma_dc_inv[k] * v_dc_ls + (1 << (5 - qp_per))) >> (6 - qp_per)
+
+    for bi in range(16):
+        var xy = _h264_luma_blk_xy(bi)
+        var sx = xy[0]
+        var sy = xy[1]
+        var deq = Array[Int, 16](fill=0)
+        deq[0] = luma_dc_deq[sy * 4 + sx]
+        if cbp_luma != 0:
+            for k in range(1, 16):
+                var zi = _h264_zz_idx(k)
+                var ql = luma_ac_q[bi][k - 1]
+                if ql != 0:
+                    deq[zi] = (ql * _h264_vscale(qp_rem, _h264_pos_type(zi))) << qp_per
+        var rec_res = _h264_idct4x4(deq)
+        for r in range(4):
+            var py = y0 + sy * 4 + r
+            var px = x0 + sx * 4
+            for c in range(4):
+                recon_y[py * pw + px + c] = _clip_u8(y_pred[(sy * 4 + r) * 16 + sx * 4 + c] + rec_res[r * 4 + c])
+
+    var cb_dc_4 = Array[Int, 4](fill=0)
+    var cr_dc_4 = Array[Int, 4](fill=0)
+    for k in range(4):
+        cb_dc_4[k] = cb_dc_q[k]
+        cr_dc_4[k] = cr_dc_q[k]
+    var cb_dc_inv = _h264_hadamard2x2(cb_dc_4)
+    var cr_dc_inv = _h264_hadamard2x2(cr_dc_4)
+    var cv_dc_ls = _h264_vscale(cqp_rem, 0) * 16
+    for ci in range(4):
+        var sx = ci & 1
+        var sy = ci >> 1
+        var dcb = Array[Int, 16](fill=0)
+        var dcr = Array[Int, 16](fill=0)
+        dcb[0] = ((cb_dc_inv[ci] * cv_dc_ls) << cqp_per) >> 5
+        dcr[0] = ((cr_dc_inv[ci] * cv_dc_ls) << cqp_per) >> 5
+        if cbp_chroma == 2:
+            for k in range(1, 16):
+                var zi = _h264_zz_idx(k)
+                var vs = _h264_vscale(cqp_rem, _h264_pos_type(zi))
+                if cb_ac_q[ci][k - 1] != 0:
+                    dcb[zi] = (cb_ac_q[ci][k - 1] * vs) << cqp_per
+                if cr_ac_q[ci][k - 1] != 0:
+                    dcr[zi] = (cr_ac_q[ci][k - 1] * vs) << cqp_per
+        var rcb = _h264_idct4x4(dcb)
+        var rcr = _h264_idct4x4(dcr)
+        for r in range(4):
+            var py = cy0 + sy * 4 + r
+            var px = cx0 + sx * 4
+            for c in range(4):
+                recon_cb[py * cw + px + c] = _clip_u8(cb_pred[(sy * 4 + r) * 8 + sx * 4 + c] + rcb[r * 4 + c])
+                recon_cr[py * cw + px + c] = _clip_u8(cr_pred[(sy * 4 + r) * 8 + sx * 4 + c] + rcr[r * 4 + c])
+
+
+def _encode_h264_sei_encoder_info(width: Int, height: Int, qp: Int) -> List[UInt8]:
+    """Emits ISO/IEC 14496-10 SEI `user_data_unregistered` (NAL type 6, payloadType=5) encoder header."""
+    var msg = (
+        "Flint H.264/AVC Constrained Baseline CAVLC 4x4-DCT/Hadamard Intra16x16+PSkip "
+        + String(width) + "x" + String(height) + " QP=" + String(qp) + " BT.709"
+    )
+    var mb = msg.as_bytes()
+    var payload_len = 16 + len(mb)
+    var bw = _H264BitWriter(payload_len + 16)
+    bw.write_bits(5, 8)  # payloadType = user_data_unregistered
+    var rem = payload_len
+    while rem >= 255:
+        bw.write_bits(255, 8)
+        rem -= 255
+    bw.write_bits(rem, 8)
+    # 16-byte fixed UUID for Flint AVC encoder
+    var uuid: Array[UInt8, 16] = [
+        0x46, 0x4C, 0x4E, 0x54, 0x41, 0x56, 0x43, 0x31,
+        0x14, 0x49, 0x61, 0x00, 0x20, 0x26, 0x05, 0x01,
+    ]
+    for i in range(16):
+        bw.write_bits(Int(uuid[i]), 8)
+    for i in range(len(mb)):
+        bw.write_bits(Int(mb[i]), 8)
+    bw.finish_rbsp()
+    return bw.to_nalu(UInt8(0x06))
+
+
+def _encode_h264_idr_frame_recon(
+    y_plane: List[UInt8],
+    cb_plane: List[UInt8],
+    cr_plane: List[UInt8],
+    width: Int,
+    height: Int,
+    idr_pic_id: Int,
+    qp: Int,
+) -> Tuple[List[UInt8], List[UInt8], List[UInt8], List[UInt8]]:
+    """Encodes a compressed H.264 IDR I-slice (`I_16x16` + 4x4 DCT/Hadamard + CAVLC) and returns reconstructed YUV."""
+    var w = max(2, width & (~1))
+    var h = max(2, height & (~1))
+    var mb_w = (w + 15) // 16
+    var mb_h = (h + 15) // 16
+    var pw = mb_w * 16
+    var ph = mb_h * 16
+    var cw = pw // 2
+    var ch = ph // 2
+    var qp_c = max(0, min(51, qp))
+
+    var recon_y = List[UInt8](length=pw * ph, fill=UInt8(128))
+    var recon_cb = List[UInt8](length=cw * ch, fill=UInt8(128))
+    var recon_cr = List[UInt8](length=cw * ch, fill=UInt8(128))
+    var nnz_y = List[Int](length=mb_w * 4 * mb_h * 4, fill=0)
+    var nnz_cb = List[Int](length=mb_w * 2 * mb_h * 2, fill=0)
+    var nnz_cr = List[Int](length=mb_w * 2 * mb_h * 2, fill=0)
+
+    var bw = _H264BitWriter(mb_w * mb_h * 64 + 64)
+    bw.write_ue(0)                 # first_mb_in_slice
+    bw.write_ue(7)                 # slice_type = 7 (All-I)
+    bw.write_ue(0)                 # pic_parameter_set_id
+    bw.write_bits(0, 8)            # 8-bit frame_num = 0 for IDR (matches log2_max_frame_num_minus4=4)
+    bw.write_ue(idr_pic_id & 255)  # idr_pic_id
+    bw.write_bit(0)                # no_output_of_prior_pics_flag
+    bw.write_bit(0)                # long_term_reference_flag
+    bw.write_se(qp_c - 26)         # slice_qp_delta (PPS pic_init_qp = 26)
+
+    for mby in range(mb_h):
+        for mbx in range(mb_w):
+            _emit_intra16x16_cavlc_macroblock(
+                bw, mbx, mby, mb_w, pw, cw, qp_c, False,
+                y_plane, cb_plane, cr_plane,
+                recon_y, recon_cb, recon_cr,
+                nnz_y, nnz_cb, nnz_cr,
+            )
+    bw.finish_rbsp()
+    var nalu = bw.to_nalu(UInt8(0x65))
+    var sample = List[UInt8](capacity=160 + len(nalu))
+    if idr_pic_id == 0:
+        var sei = _encode_h264_sei_encoder_info(w, h, qp_c)
+        _append_be32(sample, len(sei))
+        for i in range(len(sei)):
+            sample.append(sei[i])
+    _append_be32(sample, len(nalu))
+    for i in range(len(nalu)):
+        sample.append(nalu[i])
+    return (sample^, recon_y^, recon_cb^, recon_cr^)
+
+
+def encode_h264_idr_frame(
+    y_plane: List[UInt8],
+    cb_plane: List[UInt8],
+    cr_plane: List[UInt8],
+    width: Int,
+    height: Int,
+    idr_pic_id: Int = 0,
+    qp: Int = 26,
+) -> List[UInt8]:
+    """Encode a compressed IDR I-slice (`nal_unit_type=5`, `I_16x16` 4x4 DCT/Hadamard + CAVLC) with 4-byte AVCC length prefix."""
+    var res = _encode_h264_idr_frame_recon(y_plane, cb_plane, cr_plane, width, height, idr_pic_id, qp)
+    return res[0].copy()
+
+
+def _encode_h264_p_frame_recon(
+    y_plane: List[UInt8],
+    cb_plane: List[UInt8],
+    cr_plane: List[UInt8],
+    prev_y: List[UInt8],
+    prev_cb: List[UInt8],
+    prev_cr: List[UInt8],
+    width: Int,
+    height: Int,
+    frame_num: Int,
+    skip_sad_thresh: Int = 96,
+    qp: Int = 26,
+) -> Tuple[List[UInt8], List[UInt8], List[UInt8], List[UInt8]]:
+    """Encodes a compressed P-slice (`P_Skip` for static MBs, `I_16x16` CAVLC for changed MBs) with closed-loop ref update."""
+    var w = max(2, width & (~1))
+    var h = max(2, height & (~1))
+    var mb_w = (w + 15) // 16
+    var mb_h = (h + 15) // 16
+    var pw = mb_w * 16
+    var ph = mb_h * 16
+    var cw = pw // 2
+    var ch = ph // 2
+    var qp_c = max(0, min(51, qp))
+
+    var recon_y = prev_y.copy() if len(prev_y) == pw * ph else List[UInt8](length=pw * ph, fill=UInt8(128))
+    var recon_cb = prev_cb.copy() if len(prev_cb) == cw * ch else List[UInt8](length=cw * ch, fill=UInt8(128))
+    var recon_cr = prev_cr.copy() if len(prev_cr) == cw * ch else List[UInt8](length=cw * ch, fill=UInt8(128))
+    var nnz_y = List[Int](length=mb_w * 4 * mb_h * 4, fill=0)
+    var nnz_cb = List[Int](length=mb_w * 2 * mb_h * 2, fill=0)
+    var nnz_cr = List[Int](length=mb_w * 2 * mb_h * 2, fill=0)
+
+    var bw = _H264BitWriter(mb_w * mb_h * 48 + 32)
+    bw.write_ue(0)                    # first_mb_in_slice
+    bw.write_ue(5)                    # slice_type = 5 (All-P)
+    bw.write_ue(0)                    # pic_parameter_set_id
+    bw.write_bits(frame_num & 255, 8) # 8-bit frame_num (matches log2_max_frame_num_minus4=4)
+    bw.write_bit(0)                   # num_ref_idx_active_override_flag
+    bw.write_bit(0)                   # ref_pic_list_modification_flag_l0
+    bw.write_bit(0)                   # adaptive_ref_pic_marking_mode_flag
+    bw.write_se(qp_c - 26)            # slice_qp_delta
+
+    var skip_run = 0
+    for mby in range(mb_h):
+        for mbx in range(mb_w):
+            var sad = 0
+            var y0 = mby * 16
+            var x0 = mbx * 16
+            for r in range(16):
+                var row = (y0 + r) * pw + x0
+                for c in range(16):
+                    var d = Int(y_plane[row + c]) - Int(recon_y[row + c])
+                    sad += d if d >= 0 else -d
+            if sad <= skip_sad_thresh:
+                skip_run += 1
+            else:
+                bw.write_ue(skip_run)
+                skip_run = 0
+                _emit_intra16x16_cavlc_macroblock(
+                    bw, mbx, mby, mb_w, pw, cw, qp_c, True,
+                    y_plane, cb_plane, cr_plane,
+                    recon_y, recon_cb, recon_cr,
+                    nnz_y, nnz_cb, nnz_cr,
+                )
+    if skip_run > 0:
+        bw.write_ue(skip_run)
+    bw.finish_rbsp()
+    var nalu = bw.to_nalu(UInt8(0x41))
+    var sample = List[UInt8](capacity=4 + len(nalu))
+    _append_be32(sample, len(nalu))
+    for i in range(len(nalu)):
+        sample.append(nalu[i])
+    return (sample^, recon_y^, recon_cb^, recon_cr^)
+
+
+def encode_h264_p_frame(
+    y_plane: List[UInt8],
+    cb_plane: List[UInt8],
+    cr_plane: List[UInt8],
+    prev_y: List[UInt8],
+    width: Int,
+    height: Int,
+    frame_num: Int,
+    skip_sad_thresh: Int = 96,
+    qp: Int = 26,
+) -> List[UInt8]:
+    """Encode a compressed Inter P-slice (`nal_unit_type=1`) using `P_Skip` and `I_16x16` CAVLC macroblocks."""
+    var res = _encode_h264_p_frame_recon(
+        y_plane, cb_plane, cr_plane, prev_y, cb_plane, cr_plane, width, height, frame_num, skip_sad_thresh, qp
+    )
+    return res[0].copy()
+
+
+def _encode_alac_uncompressed_frame(pcm_i16: List[Int16], offset: Int, count: Int) -> List[UInt8]:
+    """Encode one Apple Lossless (`alac`) uncompressed mono 16-bit PCM frame (valid ALAC escape mode)."""
+    # ALAC SCE (Single Channel Element): 3-bit tag=0, 4-bit elem_inst=0, 12-bit unused=0,
+    # 1-bit has_size=1, 2-bit unused_bytes=0, 1-bit is_uncompressed=1, 32-bit sample_count,
+    # followed by big-endian 16-bit PCM samples + 3-bit END tag (7).
+    var bw = _H264BitWriter(count * 2 + 16)
+    bw.write_bits(0, 3)      # ID_SCE (mono)
+    bw.write_bits(0, 4)      # element_instance_tag
+    bw.write_bits(0, 12)     # unused
+    bw.write_bit(1)          # has_size = 1
+    bw.write_bits(0, 2)      # wasted_bytes = 0
+    bw.write_bit(1)          # is_not_compressed = 1
+    bw.write_bits(count, 32)
+    for i in range(count):
+        var s = Int(pcm_i16[offset + i]) if offset + i < len(pcm_i16) else 0
+        bw.write_bits(s & 0xFFFF, 16)
+    bw.write_bits(7, 3)      # ID_END
+    bw.align_zero()
+    return bw.raw.copy()
+
+
+def _append_be64(mut out: List[UInt8], v: Int):
+    var u = UInt64(v)
+    for s in range(7, -1, -1):
+        out.append(UInt8((u >> UInt64(s * 8)) & UInt64(0xFF)))
+
+
+def _patch_be64(mut out: List[UInt8], offset: Int, v: Int):
+    var u = UInt64(v)
+    for s in range(8):
+        out[offset + s] = UInt8((u >> UInt64((7 - s) * 8)) & UInt64(0xFF))
+
+
+def mux_mp4_avc1_frames(
+    frames_argb: List[List[UInt8]],
+    sync_samples: List[Int],
+    sps: List[UInt8],
+    pps: List[UInt8],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    audio_pcm_i16: List[Int16] = List[Int16](),
+    audio_sample_rate: Int = 44100,
+    use_co64: Bool = False,
+) -> List[UInt8]:
+    """Mux pre-encoded H.264/AVC AVCC samples into an ISO BMFF `.mp4` with `avc1`/`avcC`,
+    `colr` BT.709, `stss`, optional `co64`, and optional `soun` ALAC audio track."""
+    var empty = List[UInt8]()
+    var w = width & (~1)
+    var h = height & (~1)
+    var n_frames = len(frames_argb)
+    if n_frames == 0 or w < 2 or h < 2 or len(sps) == 0 or len(pps) == 0:
+        return empty^
+
+    var safe_fps = max(1, min(1000000, fps))
+    var timescale = safe_fps * 1000
+    var duration = n_frames * 1000
+
+    # Prepare optional ALAC audio packets (1024 samples per packet)
+    var has_audio = len(audio_pcm_i16) > 0 and audio_sample_rate > 0
+    var audio_packets = List[List[UInt8]]()
+    var audio_sample_counts = List[Int]()
+    var audio_total_samples = 0
+    if has_audio:
+        var pkt_sz = 1024
+        var off = 0
+        while off < len(audio_pcm_i16):
+            var cnt = min(pkt_sz, len(audio_pcm_i16) - off)
+            audio_packets.append(_encode_alac_uncompressed_frame(audio_pcm_i16, off, cnt))
+            audio_sample_counts.append(cnt)
+            audio_total_samples += cnt
+            off += cnt
+
+    var out = List[UInt8]()
+
+    # 1. `ftyp` with `avc1` compatible brand
+    var ftyp = _begin_box(out, "ftyp")
+    _append_tag(out, "isom")
+    _append_be32(out, 0x00000200)
+    _append_tag(out, "isom")
+    _append_tag(out, "iso2")
+    _append_tag(out, "avc1")
+    _append_tag(out, "mp41")
+    _end_box(out, ftyp)
+
+    # 2. `moov`
+    var moov = _begin_box(out, "moov")
+
+    var mvhd = _begin_full_box(out, "mvhd", 0, 0)
+    _append_be32(out, 0); _append_be32(out, 0)
+    _append_be32(out, timescale)
+    _append_be32(out, duration)
+    _append_be32(out, 0x00010000)
+    _append_be16(out, 0x0100)
+    _append_zeros(out, 10)
+    _append_identity_matrix(out)
+    _append_zeros(out, 24)
+    _append_be32(out, 3 if has_audio else 2)  # next_track_ID
+    _end_box(out, mvhd)
+
+    # Video `trak` (`avc1` + `avcC` + `colr` BT.709 + `stss` + `stco`/`co64`)
+    var vtrak = _begin_box(out, "trak")
+    var vtkhd = _begin_full_box(out, "tkhd", 0, 3)
+    _append_be32(out, 0); _append_be32(out, 0)
+    _append_be32(out, 1)  # track_id = 1
+    _append_be32(out, 0)
+    _append_be32(out, duration)
+    _append_zeros(out, 8)
+    _append_be16(out, 0); _append_be16(out, 0); _append_be16(out, 0); _append_be16(out, 0)
+    _append_identity_matrix(out)
+    _append_be32(out, w << 16)
+    _append_be32(out, h << 16)
+    _end_box(out, vtkhd)
+
+    var vmdia = _begin_box(out, "mdia")
+    var vmdhd = _begin_full_box(out, "mdhd", 0, 0)
+    _append_be32(out, 0); _append_be32(out, 0)
+    _append_be32(out, timescale)
+    _append_be32(out, duration)
+    _append_be16(out, 0x55C4); _append_be16(out, 0)
+    _end_box(out, vmdhd)
+
+    var vhdlr = _begin_full_box(out, "hdlr", 0, 0)
+    _append_be32(out, 0)
+    _append_tag(out, "vide")
+    _append_zeros(out, 12)
+    _append_tag(out, "Flnt"); out.append(UInt8(0))
+    _end_box(out, vhdlr)
+
+    var vminf = _begin_box(out, "minf")
+    var vmhd = _begin_full_box(out, "vmhd", 0, 1)
+    _append_be16(out, 0); _append_be16(out, 0); _append_be16(out, 0); _append_be16(out, 0)
+    _end_box(out, vmhd)
+
+    var vdinf = _begin_box(out, "dinf")
+    var vdref = _begin_full_box(out, "dref", 0, 0)
+    _append_be32(out, 1)
+    var vurl = _begin_full_box(out, "url ", 0, 1)
+    _end_box(out, vurl)
+    _end_box(out, vdref)
+    _end_box(out, vdinf)
+
+    var vstbl = _begin_box(out, "stbl")
+    var vstsd = _begin_full_box(out, "stsd", 0, 0)
+    _append_be32(out, 1)
+    var avc1 = _begin_box(out, "avc1")
+    _append_zeros(out, 6)
+    _append_be16(out, 1)  # data_reference_index
+    _append_zeros(out, 16)
+    _append_be16(out, w)
+    _append_be16(out, h)
+    _append_be32(out, 0x00480000)  # horiz 72 dpi
+    _append_be32(out, 0x00480000)  # vert 72 dpi
+    _append_be32(out, 0)
+    _append_be16(out, 1)           # frame_count
+    _append_zeros(out, 32)         # compressorname
+    _append_be16(out, 0x0018)      # depth = 24
+    _append_be16(out, 0xFFFF)      # pre_defined = -1
+
+    # `avcC` decoder configuration record
+    var avcc = _begin_box(out, "avcC")
+    out.append(UInt8(1))           # configurationVersion
+    out.append(sps[1] if len(sps) > 1 else UInt8(66))
+    out.append(sps[2] if len(sps) > 2 else UInt8(0xC0))
+    out.append(sps[3] if len(sps) > 3 else UInt8(31))
+    out.append(UInt8(0xFF))        # lengthSizeMinusOne = 3 (4-byte NAL lengths)
+    out.append(UInt8(0xE1))        # numOfSequenceParameterSets = 1
+    _append_be16(out, len(sps))
+    for i in range(len(sps)):
+        out.append(sps[i])
+    out.append(UInt8(1))           # numOfPictureParameterSets = 1
+    _append_be16(out, len(pps))
+    for i in range(len(pps)):
+        out.append(pps[i])
+    _end_box(out, avcc)
+
+    # `colr` BT.709 color signaling (`nclx`, primaries=1, transfer=1, matrix=1, full_range=0)
+    var colr = _begin_box(out, "colr")
+    _append_tag(out, "nclx")
+    _append_be16(out, 1)
+    _append_be16(out, 1)
+    _append_be16(out, 1)
+    out.append(UInt8(0))
+    _end_box(out, colr)
+
+    _end_box(out, avc1)
+    _end_box(out, vstsd)
+
+    var vstts = _begin_full_box(out, "stts", 0, 0)
+    _append_be32(out, 1)
+    _append_be32(out, n_frames)
+    _append_be32(out, 1000)
+    _end_box(out, vstts)
+
+    # `stss` sync sample table (1-based IDR frame indices)
+    var vstss = _begin_full_box(out, "stss", 0, 0)
+    var n_sync = len(sync_samples) if len(sync_samples) > 0 else 1
+    _append_be32(out, n_sync)
+    if len(sync_samples) > 0:
+        for i in range(len(sync_samples)):
+            _append_be32(out, sync_samples[i])
+    else:
+        _append_be32(out, 1)
+    _end_box(out, vstss)
+
+    var vstsc = _begin_full_box(out, "stsc", 0, 0)
+    _append_be32(out, 1)
+    _append_be32(out, 1)
+    _append_be32(out, n_frames)
+    _append_be32(out, 1)
+    _end_box(out, vstsc)
+
+    var vstsz = _begin_full_box(out, "stsz", 0, 0)
+    _append_be32(out, 0)
+    _append_be32(out, n_frames)
+    for i in range(n_frames):
+        _append_be32(out, len(frames_argb[i]))
+    _end_box(out, vstsz)
+
+    var v_chunk_patch_pos: Int
+    if use_co64:
+        var vco64 = _begin_full_box(out, "co64", 0, 0)
+        _append_be32(out, 1)
+        v_chunk_patch_pos = len(out)
+        _append_be64(out, 0)
+        _end_box(out, vco64)
+    else:
+        var vstco = _begin_full_box(out, "stco", 0, 0)
+        _append_be32(out, 1)
+        v_chunk_patch_pos = len(out)
+        _append_be32(out, 0)
+        _end_box(out, vstco)
+
+    _end_box(out, vstbl)
+    _end_box(out, vminf)
+    _end_box(out, vmdia)
+    _end_box(out, vtrak)
+
+    # Optional `soun` Audio Track (ALAC lossless PCM)
+    var a_chunk_patch_pos = -1
+    if has_audio:
+        var atrak = _begin_box(out, "trak")
+        var atkhd = _begin_full_box(out, "tkhd", 0, 3)
+        _append_be32(out, 0); _append_be32(out, 0)
+        _append_be32(out, 2)  # track_id = 2
+        _append_be32(out, 0)
+        _append_be32(out, duration)
+        _append_zeros(out, 8)
+        _append_be16(out, 0); _append_be16(out, 1); _append_be16(out, 0x0100); _append_be16(out, 0)
+        _append_identity_matrix(out)
+        _append_be32(out, 0); _append_be32(out, 0)
+        _end_box(out, atkhd)
+
+        var amdia = _begin_box(out, "mdia")
+        var amdhd = _begin_full_box(out, "mdhd", 0, 0)
+        _append_be32(out, 0); _append_be32(out, 0)
+        _append_be32(out, audio_sample_rate)
+        _append_be32(out, audio_total_samples)
+        _append_be16(out, 0x55C4); _append_be16(out, 0)
+        _end_box(out, amdhd)
+
+        var ahdlr = _begin_full_box(out, "hdlr", 0, 0)
+        _append_be32(out, 0)
+        _append_tag(out, "soun")
+        _append_zeros(out, 12)
+        _append_tag(out, "Snd "); out.append(UInt8(0))
+        _end_box(out, ahdlr)
+
+        var aminf = _begin_box(out, "minf")
+        var smhd = _begin_full_box(out, "smhd", 0, 0)
+        _append_be16(out, 0); _append_be16(out, 0)
+        _end_box(out, smhd)
+
+        var adinf = _begin_box(out, "dinf")
+        var adref = _begin_full_box(out, "dref", 0, 0)
+        _append_be32(out, 1)
+        var aurl = _begin_full_box(out, "url ", 0, 1)
+        _end_box(out, aurl)
+        _end_box(out, adref)
+        _end_box(out, adinf)
+
+        var astbl = _begin_box(out, "stbl")
+        var astsd = _begin_full_box(out, "stsd", 0, 0)
+        _append_be32(out, 1)
+        var alac_entry = _begin_box(out, "alac")
+        _append_zeros(out, 6)
+        _append_be16(out, 1)
+        _append_zeros(out, 8)
+        _append_be16(out, 1)                   # channelcount = 1 (mono)
+        _append_be16(out, 16)                  # samplesize = 16
+        _append_be16(out, 0); _append_be16(out, 0)
+        _append_be32(out, audio_sample_rate << 16)
+        # ALACSpecificConfig box (`alac`, 36 bytes total)
+        var alac_cfg = _begin_full_box(out, "alac", 0, 0)
+        _append_be32(out, 1024)                # frameLength
+        out.append(UInt8(0))                   # compatibleVersion
+        out.append(UInt8(16))                  # bitDepth
+        out.append(UInt8(40)); out.append(UInt8(10)); out.append(UInt8(14))  # pb, mb, kb
+        out.append(UInt8(1))                   # numChannels
+        _append_be16(out, 255)                 # maxRun
+        _append_be32(out, 4096)                # maxFrameBytes
+        _append_be32(out, audio_sample_rate * 16)  # avgBitRate
+        _append_be32(out, audio_sample_rate)   # sampleRate
+        _end_box(out, alac_cfg)
+        _end_box(out, alac_entry)
+        _end_box(out, astsd)
+
+        var astts = _begin_full_box(out, "stts", 0, 0)
+        _append_be32(out, len(audio_sample_counts))
+        for i in range(len(audio_sample_counts)):
+            _append_be32(out, 1)
+            _append_be32(out, audio_sample_counts[i])
+        _end_box(out, astts)
+
+        var astsc = _begin_full_box(out, "stsc", 0, 0)
+        _append_be32(out, 1)
+        _append_be32(out, 1)
+        _append_be32(out, len(audio_packets))
+        _append_be32(out, 1)
+        _end_box(out, astsc)
+
+        var astsz = _begin_full_box(out, "stsz", 0, 0)
+        _append_be32(out, 0)
+        _append_be32(out, len(audio_packets))
+        for i in range(len(audio_packets)):
+            _append_be32(out, len(audio_packets[i]))
+        _end_box(out, astsz)
+
+        if use_co64:
+            var aco64 = _begin_full_box(out, "co64", 0, 0)
+            _append_be32(out, 1)
+            a_chunk_patch_pos = len(out)
+            _append_be64(out, 0)
+            _end_box(out, aco64)
+        else:
+            var astco = _begin_full_box(out, "stco", 0, 0)
+            _append_be32(out, 1)
+            a_chunk_patch_pos = len(out)
+            _append_be32(out, 0)
+            _end_box(out, astco)
+
+        _end_box(out, astbl)
+        _end_box(out, aminf)
+        _end_box(out, amdia)
+        _end_box(out, atrak)
+
+    _end_box(out, moov)
+
+    # 3. `mdat` containing video chunk followed by optional audio chunk
+    var mdat = _begin_box(out, "mdat")
+    var v_data_off = len(out)
+    if use_co64:
+        _patch_be64(out, v_chunk_patch_pos, v_data_off)
+    else:
+        _patch_be32(out, v_chunk_patch_pos, v_data_off)
+    for fi in range(n_frames):
+        for j in range(len(frames_argb[fi])):
+            out.append(frames_argb[fi][j])
+    if has_audio and a_chunk_patch_pos >= 0:
+        var a_data_off = len(out)
+        if use_co64:
+            _patch_be64(out, a_chunk_patch_pos, a_data_off)
+        else:
+            _patch_be32(out, a_chunk_patch_pos, a_data_off)
+        for pi in range(len(audio_packets)):
+            for j in range(len(audio_packets[pi])):
+                out.append(audio_packets[pi][j])
+    _end_box(out, mdat)
+    return out^
+
+
+def encode_mp4_avc1_bytes(
+    frames: List[List[UInt32]],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    keyframe_interval: Int = 30,
+    audio_pcm_i16: List[Int16] = List[Int16](),
+    audio_sample_rate: Int = 44100,
+    use_co64: Bool = False,
+    qp: Int = 26,
+) -> List[UInt8]:
+    """Encode ARGB frames into a compressed Constrained-Baseline H.264/AVC (`avc1`/`avcC`, CAVLC 4x4 DCT) BT.709 A/V `.mp4`."""
+    var n = len(frames)
+    if n == 0 or width < 2 or height < 2:
+        return List[UInt8]()
+    var sps = encode_h264_sps(width, height)
+    var pps = encode_h264_pps()
+    var samples = List[List[UInt8]](capacity=n)
+    var syncs = List[Int]()
+    var prev_y = List[UInt8]()
+    var prev_cb = List[UInt8]()
+    var prev_cr = List[UInt8]()
+    var gop = max(1, min(255, keyframe_interval))
+    var idr_cnt = 0
+
+    for fi in range(n):
+        var yuv = _argb_to_bt709_yuv420(frames[fi], width, height)
+        var is_idr = (fi == 0) or ((fi % gop) == 0)
+        if is_idr:
+            var enc = _encode_h264_idr_frame_recon(yuv[0], yuv[1], yuv[2], width, height, idr_cnt, qp)
+            samples.append(enc[0].copy())
+            prev_y = enc[1].copy()
+            prev_cb = enc[2].copy()
+            prev_cr = enc[3].copy()
+            syncs.append(fi + 1)
+            idr_cnt += 1
+        else:
+            var enc = _encode_h264_p_frame_recon(
+                yuv[0], yuv[1], yuv[2], prev_y, prev_cb, prev_cr, width, height, fi % gop, 96, qp
+            )
+            samples.append(enc[0].copy())
+            prev_y = enc[1].copy()
+            prev_cb = enc[2].copy()
+            prev_cr = enc[3].copy()
+
+    return mux_mp4_avc1_frames(samples, syncs, sps, pps, width, height, fps, audio_pcm_i16, audio_sample_rate, use_co64)
+
+
+def write_mp4_avc1_video(
+    path: String,
+    frames: List[List[UInt32]],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    audio_pcm_i16: List[Int16] = List[Int16](),
+    audio_sample_rate: Int = 44100,
+    use_co64: Bool = False,
+    qp: Int = 26,
+) -> Tuple[Bool, Int]:
+    """Encode and durably write a compressed browser-universal H.264/AVC (`avc1`, CAVLC 4x4 DCT) A/V `.mp4`."""
+    var buf = encode_mp4_avc1_bytes(frames, width, height, fps, 30, audio_pcm_i16, audio_sample_rate, use_co64, qp)
+    return write_mp4_bytes_durable(path, buf)

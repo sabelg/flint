@@ -27,7 +27,7 @@ colour map (`flip_heat_image`). The default ppd is the paper's: a 0.7 m wide
 This is presentation code (a test tool): it may use the standard library's
 `pow`, `exp` and `sqrt`; nothing here feeds the simulation.
 """
-from std.math import exp, sqrt, cbrt, ceil
+from std.math import exp, log2, sqrt, cbrt, ceil
 
 comptime FLIP_PPD: Float32 = 67.02064
 comptime PI32: Float32 = 3.14159265358979
@@ -365,3 +365,171 @@ def flip_heat_image(error_map: List[Float32]) -> List[UInt32]:
     for value in error_map:
         out.append(magma(value))
     return out^
+
+
+# ---------------------------------------------------------------------------
+# Linear Float32 HDR-FLIP (Exposure-Pyramid Perceptual Evaluator)
+# ---------------------------------------------------------------------------
+
+
+@always_inline
+def linear_to_srgb(c: Float32) -> Float32:
+    var v = min(Float32(1.0), max(Float32(0.0), c))
+    if v <= Float32(0.0031308):
+        return v * Float32(12.92)
+    return Float32(1.055) * (v ** Float32(1.0 / 2.4)) - Float32(0.055)
+
+
+@always_inline
+def _aces_tonemap_channel(x: Float32) -> Float32:
+    """Narkowicz ACES filmic tone curve for HDR-FLIP exposure slices."""
+    var v = max(Float32(0.0), x)
+    var num = v * (Float32(2.51) * v + Float32(0.03))
+    var den = v * (Float32(2.43) * v + Float32(0.59)) + Float32(0.14)
+    return min(Float32(1.0), max(Float32(0.0), num / max(Float32(1.0e-6), den)))
+
+
+def _tonemap_hdr_rgb_to_argb(
+    hdr_rgb: List[Float32], count: Int, exposure_scale: Float32
+) -> List[UInt32]:
+    """Expose linear Float32 RGB (`count * 3`), ACES-tonemap, and encode sRGB `0xAARRGGBB`."""
+    var out = List[UInt32](length=count, fill=UInt32(0xFF000000))
+    for i in range(count):
+        var b = i * 3
+        var r = linear_to_srgb(_aces_tonemap_channel(hdr_rgb[b] * exposure_scale))
+        var g = linear_to_srgb(_aces_tonemap_channel(hdr_rgb[b + 1] * exposure_scale))
+        var bl = linear_to_srgb(_aces_tonemap_channel(hdr_rgb[b + 2] * exposure_scale))
+        var ri = UInt32(Int(r * Float32(255.0) + Float32(0.5))) & UInt32(0xFF)
+        var gi = UInt32(Int(g * Float32(255.0) + Float32(0.5))) & UInt32(0xFF)
+        var bi = UInt32(Int(bl * Float32(255.0) + Float32(0.5))) & UInt32(0xFF)
+        out[i] = UInt32(0xFF000000) | (ri << 16) | (gi << 8) | bi
+    return out^
+
+
+struct HdrFlipResult(Copyable, Movable):
+    """Per-pixel and aggregate linear Float32 HDR-FLIP exposure-pyramid result."""
+
+    var error_map: List[Float32]
+    var mean_error: Float32
+    var max_error: Float32
+    var start_exposure: Float32
+    var stop_exposure: Float32
+    var num_exposures: Int
+
+    def __init__(out self):
+        self.error_map = List[Float32]()
+        self.mean_error = Float32(0.0)
+        self.max_error = Float32(0.0)
+        self.start_exposure = Float32(0.0)
+        self.stop_exposure = Float32(0.0)
+        self.num_exposures = 0
+
+
+def _compute_hdr_exposure_range(
+    reference_hdr_rgb: List[Float32], test_hdr_rgb: List[Float32], count: Int
+) -> Tuple[Float32, Float32]:
+    """Compute automatic `[start_exp, stop_exp]` stops covering the joint HDR dynamic range."""
+    var min_lum = Float32(1.0e12)
+    var max_lum = Float32(0.0)
+    var pos_cnt = 0
+    for i in range(count):
+        var b = i * 3
+        var r0 = max(Float32(0.0), reference_hdr_rgb[b])
+        var g0 = max(Float32(0.0), reference_hdr_rgb[b + 1])
+        var b0 = max(Float32(0.0), reference_hdr_rgb[b + 2])
+        var l0 = Float32(0.2126) * r0 + Float32(0.7152) * g0 + Float32(0.0722) * b0
+        var r1 = max(Float32(0.0), test_hdr_rgb[b])
+        var g1 = max(Float32(0.0), test_hdr_rgb[b + 1])
+        var b1 = max(Float32(0.0), test_hdr_rgb[b + 2])
+        var l1 = Float32(0.2126) * r1 + Float32(0.7152) * g1 + Float32(0.0722) * b1
+        if l0 > Float32(1.0e-5):
+            if l0 < min_lum:
+                min_lum = l0
+            if l0 > max_lum:
+                max_lum = l0
+            pos_cnt += 1
+        if l1 > Float32(1.0e-5):
+            if l1 < min_lum:
+                min_lum = l1
+            if l1 > max_lum:
+                max_lum = l1
+            pos_cnt += 1
+    if pos_cnt == 0 or max_lum <= Float32(1.0e-5):
+        return (Float32(0.0), Float32(0.0))
+    # Expose brightest highlights near 0.85 and darkest non-zero pixels near 0.85 (min 2-stop bracket)
+    var start_e = max(Float32(-12.0), min(Float32(12.0), log2(Float32(0.85) / max_lum)))
+    var stop_e = max(start_e + Float32(2.0), min(Float32(12.0), log2(Float32(0.85) / max(Float32(1.0e-4), min_lum))))
+    return (start_e, stop_e)
+
+
+def hdr_flip_error_map(
+    reference_hdr_rgb: List[Float32],
+    test_hdr_rgb: List[Float32],
+    width: Int,
+    height: Int,
+    ppd: Float32 = FLIP_PPD,
+    num_exposures: Int = 5,
+    start_exposure: Float32 = Float32(1.0e9),
+    stop_exposure: Float32 = Float32(-1.0e9),
+) -> HdrFlipResult:
+    """Linear Float32 exposure-pyramid HDR-FLIP evaluator (interleaved RGB, 3 floats/pixel).
+
+    Unlike 8-bit clamped LDR-FLIP, HDR-FLIP sweeps exposures across the linear dynamic range
+    (detecting differences in super-white speculars > 1.0 as well as dark shadow detail)
+    and takes the per-pixel worst-case FLIP error across all exposure stops.
+    """
+    var res = HdrFlipResult()
+    if width <= 0 or height <= 0 or width > 0x7FFFFFFF // height:
+        return res^
+    var count = width * height
+    if len(reference_hdr_rgb) < count * 3 or len(test_hdr_rgb) < count * 3:
+        return res^
+
+    var s_exp = start_exposure
+    var e_exp = stop_exposure
+    if s_exp > e_exp:
+        var auto_r = _compute_hdr_exposure_range(reference_hdr_rgb, test_hdr_rgb, count)
+        s_exp = auto_r[0]
+        e_exp = auto_r[1]
+    var n_exp = max(1, min(16, num_exposures))
+    if abs(e_exp - s_exp) < Float32(1.0e-3):
+        n_exp = 1
+    res.start_exposure = s_exp
+    res.stop_exposure = e_exp
+    res.num_exposures = n_exp
+    res.error_map = List[Float32](length=count, fill=Float32(0.0))
+
+    var ppd_s = _sanitize_ppd(ppd)
+    for step in range(n_exp):
+        var t = Float32(step) / Float32(max(1, n_exp - 1)) if n_exp > 1 else Float32(0.0)
+        var ev = s_exp + (e_exp - s_exp) * t
+        var scale = exp(ev * Float32(0.69314718))
+        var ref_ldr = _tonemap_hdr_rgb_to_argb(reference_hdr_rgb, count, scale)
+        var test_ldr = _tonemap_hdr_rgb_to_argb(test_hdr_rgb, count, scale)
+        var slice_err = flip_error_map(ref_ldr, test_ldr, width, height, ppd_s)
+        for i in range(count):
+            if slice_err[i] > res.error_map[i]:
+                res.error_map[i] = slice_err[i]
+
+    var total = Float64(0.0)
+    var peak = Float32(0.0)
+    for i in range(count):
+        var v = res.error_map[i]
+        total += Float64(v)
+        if v > peak:
+            peak = v
+    res.mean_error = Float32(total / Float64(count))
+    res.max_error = peak
+    return res^
+
+
+def hdr_flip_error(
+    reference_hdr_rgb: List[Float32],
+    test_hdr_rgb: List[Float32],
+    width: Int,
+    height: Int,
+    ppd: Float32 = FLIP_PPD,
+    num_exposures: Int = 5,
+) -> Float32:
+    """Scalar mean linear Float32 HDR-FLIP error in `[0, 1]`."""
+    return hdr_flip_error_map(reference_hdr_rgb, test_hdr_rgb, width, height, ppd, num_exposures).mean_error

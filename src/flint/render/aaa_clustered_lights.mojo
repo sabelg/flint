@@ -17,11 +17,24 @@ from flint.core.math import Vec3
 from flint.assets.bc_compress import f32_to_uf16_bits
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_raytracing import emit_rt_shadow_query
+from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
+from flint.render.aaa_visbuffer import (
+    AAA_PUSH_WORDS,
+    BIND_AAA_CLUSTERS,
+    BIND_AAA_GLOBALS,
+    BIND_AAA_HDR_OUT,
+    BIND_AAA_HISTORY,
+    BIND_AAA_POST_SCRATCH,
+    BIND_AAA_TLAS,
+    emit_camera_ray,
+    emit_vec3_dot,
+)
 from flint.render.shader_dsl import (
     ShaderDsl,
     clamp_f,
     dot,
     exp2_f,
+    select_f,
     fma_f,
     max_f,
     min_f,
@@ -43,7 +56,17 @@ comptime AAA_CLUSTER_LIGHT_WORDS: Int = 16
 comptime AAA_CLUSTER_LIGHTS_BASE: Int = 16
 comptime AAA_CLUSTER_COUNTS_BASE: Int = 16 + AAA_MAX_CLUSTERED_LIGHTS * AAA_CLUSTER_LIGHT_WORDS  # 16400
 comptime AAA_CLUSTER_INDICES_BASE: Int = AAA_CLUSTER_COUNTS_BASE + AAA_TOTAL_CLUSTERS             # 19856
-comptime AAA_CLUSTER_BUFFER_WORDS: Int = AAA_CLUSTER_INDICES_BASE + AAA_TOTAL_CLUSTERS * AAA_MAX_LIGHTS_PER_CLUSTER  # 241040
+comptime AAA_CLUSTER_LIGHT_LIST_END: Int = AAA_CLUSTER_INDICES_BASE + AAA_TOTAL_CLUSTERS * AAA_MAX_LIGHTS_PER_CLUSTER  # 241040
+# Raster local-light shadow maps (`aaa_raster_fallbacks.mojo`): a region table, then a D32 depth atlas of
+# `AAA_LOCAL_SHADOW_TILE^2` tiles stacked vertically (6 cube faces per point light, 1 frustum per spot light).
+# A light's packed word 7 bits 16..31 hold its region (`0xFFFF` = unshadowed).
+comptime AAA_LOCAL_SHADOW_MAX_REGIONS: Int = 8
+comptime AAA_LOCAL_SHADOW_REGION_WORDS: Int = 12  # first_tile, is_point, near, far, inv_tan, A xyz, T xyz, pad
+comptime AAA_LOCAL_SHADOW_TILE: Int = 256
+comptime AAA_LOCAL_SHADOW_MAX_TILES: Int = 24
+comptime AAA_LOCAL_SHADOW_TABLE_BASE: Int = AAA_CLUSTER_LIGHT_LIST_END
+comptime AAA_LOCAL_SHADOW_ATLAS_BASE: Int = AAA_LOCAL_SHADOW_TABLE_BASE + AAA_LOCAL_SHADOW_MAX_REGIONS * AAA_LOCAL_SHADOW_REGION_WORDS
+comptime AAA_CLUSTER_BUFFER_WORDS: Int = AAA_LOCAL_SHADOW_ATLAS_BASE + AAA_LOCAL_SHADOW_MAX_TILES * AAA_LOCAL_SHADOW_TILE * AAA_LOCAL_SHADOW_TILE
 
 comptime AAA_LIGHT_POINT: UInt32 = 0
 comptime AAA_LIGHT_SPOT: UInt32 = 1
@@ -283,6 +306,174 @@ def allocate_local_light_vsm_regions(mut lights: List[AaaClusterLight], max_shad
     return assigned
 
 
+def local_shadow_point_face_basis(face: Int) -> Tuple[Vec3, Vec3]:
+    """Forward axis `A` and right axis `T` of point-light cube face `face` (`+X, -X, +Y, -Y, +Z, -Z`); the
+    shadow lookup in `emit_local_shadow_visibility` picks the face by the major axis of `surface - light`."""
+    if face == 0:
+        return (Vec3(1.0, 0.0, 0.0), Vec3(0.0, 0.0, -1.0))
+    if face == 1:
+        return (Vec3(-1.0, 0.0, 0.0), Vec3(0.0, 0.0, 1.0))
+    if face == 2:
+        return (Vec3(0.0, 1.0, 0.0), Vec3(1.0, 0.0, 0.0))
+    if face == 3:
+        return (Vec3(0.0, -1.0, 0.0), Vec3(1.0, 0.0, 0.0))
+    if face == 4:
+        return (Vec3(0.0, 0.0, 1.0), Vec3(1.0, 0.0, 0.0))
+    return (Vec3(0.0, 0.0, -1.0), Vec3(-1.0, 0.0, 0.0))
+
+
+def local_shadow_spot_basis(axis: Vec3) -> Tuple[Vec3, Vec3]:
+    """Forward axis `A` (the spot direction) and a right axis `T` perpendicular to it."""
+    var a = axis.normalized() if axis.length() > Float32(1e-6) else Vec3(0.0, -1.0, 0.0)
+    var up_ref = Vec3(1.0, 0.0, 0.0) if abs(a.y) > Float32(0.95) else Vec3(0.0, 1.0, 0.0)
+    var t = up_ref.cross(a).normalized()
+    return (a, t)
+
+
+def local_shadow_light_score(light: AaaClusterLight, cam_pos: Vec3) -> Float32:
+    """Importance of a point/spot light for a shadow map: luminance x radius^2 over the squared distance from the
+    camera to its sphere of influence (`0` for area lights)."""
+    if light.kind != AAA_LIGHT_POINT and light.kind != AAA_LIGHT_SPOT:
+        return Float32(0.0)
+    var lum = light.radiance.x * Float32(0.2126) + light.radiance.y * Float32(0.7152) + light.radiance.z * Float32(0.0722)
+    var d = max(Float32(0.0), (light.position - cam_pos).length() - light.radius) + Float32(1.0)
+    return lum * light.radius * light.radius / (d * d)
+
+
+def select_local_shadow_lights(lights: List[AaaClusterLight], cam_pos: Vec3, max_lights: Int, max_tiles: Int) -> List[Int]:
+    """Indices of the most important point/spot lights that fit `max_lights` regions and `max_tiles` atlas tiles
+    (6 per point light, 1 per spot light), best first; ties keep the lower index."""
+    var out = List[Int]()
+    var tiles = 0
+    var taken = List[Bool](length=len(lights), fill=False)
+    while len(out) < max_lights:
+        var best_i = -1
+        var best_score = Float32(0.0)
+        for i in range(len(lights)):
+            if taken[i]:
+                continue
+            var need = 6 if lights[i].kind == AAA_LIGHT_POINT else 1
+            if tiles + need > max_tiles:
+                continue
+            var sc = local_shadow_light_score(lights[i], cam_pos)
+            if sc > best_score:
+                best_score = sc
+                best_i = i
+        if best_i < 0:
+            break
+        taken[best_i] = True
+        tiles += 6 if lights[best_i].kind == AAA_LIGHT_POINT else 1
+        out.append(best_i)
+    return out^
+
+
+def emit_local_shadow_visibility(
+    mut s: AaaSpirvModule,
+    b_clusters: UInt32,
+    region: UInt32,
+    lpx: UInt32,
+    lpy: UInt32,
+    lpz: UInt32,
+    wx: UInt32,
+    wy: UInt32,
+    wz: UInt32,
+    nx: UInt32,
+    ny: UInt32,
+    nz: UInt32,
+) -> UInt32:
+    """2x2 bilinear PCF visibility of world point `w` in the raster shadow map of local-light region `region`
+    (`1.0` outside the map). Depths are compared as linear distance along the face/spot axis."""
+    var t_base = s.iadd(s.uint(UInt32(AAA_LOCAL_SHADOW_TABLE_BASE)), s.imul(region, s.uint(UInt32(AAA_LOCAL_SHADOW_REGION_WORDS))))
+    var first_tile = s.load_word(b_clusters, t_base)
+    var is_point = s.ine(s.load_word(b_clusters, s.iadd(t_base, s.uint(1))), s.uint(0))
+    var near = s.load_float(b_clusters, s.iadd(t_base, s.uint(2)))
+    var far = s.load_float(b_clusters, s.iadd(t_base, s.uint(3)))
+    var inv_tan = s.load_float(b_clusters, s.iadd(t_base, s.uint(4)))
+    var sax = s.load_float(b_clusters, s.iadd(t_base, s.uint(5)))
+    var say = s.load_float(b_clusters, s.iadd(t_base, s.uint(6)))
+    var saz = s.load_float(b_clusters, s.iadd(t_base, s.uint(7)))
+    var stx = s.load_float(b_clusters, s.iadd(t_base, s.uint(8)))
+    var sty = s.load_float(b_clusters, s.iadd(t_base, s.uint(9)))
+    var stz = s.load_float(b_clusters, s.iadd(t_base, s.uint(10)))
+    var tile_f = s.float(Float32(AAA_LOCAL_SHADOW_TILE))
+
+    # Normal offset of about 1.5 shadow texels at the surface distance
+    var r0x = s.fsub(wx, lpx)
+    var r0y = s.fsub(wy, lpy)
+    var r0z = s.fsub(wz, lpz)
+    var dist = s.fsqrt(s.nmax(s.float(1e-8), s.fma(r0x, r0x, s.fma(r0y, r0y, s.fmul(r0z, r0z)))))
+    var off = s.fdiv(s.fmul(s.float(3.0), dist), s.fmul(s.nmax(inv_tan, s.float(0.1)), tile_f))
+    var rx = s.fma(nx, off, r0x)
+    var ry = s.fma(ny, off, r0y)
+    var rz = s.fma(nz, off, r0z)
+
+    # Point light: cube face by the major axis (bases match `local_shadow_point_face_basis`)
+    var ax = s.fabs(rx)
+    var ay = s.fabs(ry)
+    var az = s.fabs(rz)
+    var x_major = s.logical_and(s.fge(ax, ay), s.fge(ax, az))
+    var y_major = s.logical_and(s.logical_not(x_major), s.fge(ay, az))
+    var sx = s.select_f(s.flt(rx, s.float(0.0)), s.float(-1.0), s.float(1.0))
+    var sy = s.select_f(s.flt(ry, s.float(0.0)), s.float(-1.0), s.float(1.0))
+    var sz = s.select_f(s.flt(rz, s.float(0.0)), s.float(-1.0), s.float(1.0))
+    var pt_u = s.select_f(x_major, s.fneg(s.fmul(sx, rz)), s.select_f(y_major, rx, s.fmul(sz, rx)))
+    var pt_v = s.select_f(x_major, ry, s.select_f(y_major, s.fneg(s.fmul(sy, rz)), ry))
+    var pt_w = s.select_f(x_major, ax, s.select_f(y_major, ay, az))
+    var face = s.select_u(
+        x_major,
+        s.select_u(s.flt(rx, s.float(0.0)), s.uint(1), s.uint(0)),
+        s.select_u(y_major, s.select_u(s.flt(ry, s.float(0.0)), s.uint(3), s.uint(2)), s.select_u(s.flt(rz, s.float(0.0)), s.uint(5), s.uint(4))),
+    )
+    # Spot light: its own frustum
+    var sbx = s.fsub(s.fmul(say, stz), s.fmul(saz, sty))
+    var sby = s.fsub(s.fmul(saz, stx), s.fmul(sax, stz))
+    var sbz = s.fsub(s.fmul(sax, sty), s.fmul(say, stx))
+    var sp_u = s.fma(rx, stx, s.fma(ry, sty, s.fmul(rz, stz)))
+    var sp_v = s.fma(rx, sbx, s.fma(ry, sby, s.fmul(rz, sbz)))
+    var sp_w = s.fma(rx, sax, s.fma(ry, say, s.fmul(rz, saz)))
+
+    var u = s.select_f(is_point, pt_u, sp_u)
+    var v = s.select_f(is_point, pt_v, sp_v)
+    var w = s.select_f(is_point, pt_w, sp_w)
+    var tile = s.iadd(first_tile, s.select_u(is_point, face, s.uint(0)))
+    var vis = s.fvar(s.float(1.0))
+    var inv_w = s.fdiv(s.float(1.0), s.nmax(w, s.float(1e-5)))
+    var ndc_x = s.fmul(s.fmul(u, inv_tan), inv_w)
+    var ndc_y = s.fmul(s.fmul(v, inv_tan), inv_w)
+    var inside = s.logical_and(
+        s.logical_and(s.fgt(w, near), s.flt(w, far)),
+        s.logical_and(s.fle(s.fabs(ndc_x), s.float(1.0)), s.fle(s.fabs(ndc_y), s.float(1.0))),
+    )
+    s.begin_if(inside)
+    var tx = s.fsub(s.fmul(s.fma(ndc_x, s.float(0.5), s.float(0.5)), tile_f), s.float(0.5))
+    var ty = s.fsub(s.fmul(s.fma(ndc_y, s.float(0.5), s.float(0.5)), tile_f), s.float(0.5))
+    var fx0 = s.ffloor(tx)
+    var fy0 = s.ffloor(ty)
+    var frx = s.fsub(tx, fx0)
+    var fry = s.fsub(ty, fy0)
+    var lim = s.float(Float32(AAA_LOCAL_SHADOW_TILE - 1))
+    var x0 = s.saturate_uint(s.nclamp(fx0, s.float(0.0), lim))
+    var x1 = s.saturate_uint(s.nclamp(s.fadd(fx0, s.float(1.0)), s.float(0.0), lim))
+    var y0 = s.saturate_uint(s.nclamp(fy0, s.float(0.0), lim))
+    var y1 = s.saturate_uint(s.nclamp(s.fadd(fy0, s.float(1.0)), s.float(0.0), lim))
+    var row_base = s.iadd(s.uint(UInt32(AAA_LOCAL_SHADOW_ATLAS_BASE)), s.imul(tile, s.uint(UInt32(AAA_LOCAL_SHADOW_TILE * AAA_LOCAL_SHADOW_TILE))))
+    var k = s.fdiv(s.fsub(far, near), s.nmax(far, s.float(1e-4)))
+    var w_test = s.fsub(w, s.fma(w, s.float(0.015), s.float(0.03)))
+    var lit = List[UInt32]()
+    for j in range(2):
+        for i in range(2):
+            var xi = x0 if i == 0 else x1
+            var yi = y0 if j == 0 else y1
+            var d = s.load_float(b_clusters, s.iadd(row_base, s.iadd(s.imul(yi, s.uint(UInt32(AAA_LOCAL_SHADOW_TILE))), xi)))
+            var w_occ = s.fdiv(near, s.nmax(s.float(1e-6), s.fsub(s.float(1.0), s.fmul(d, k))))
+            lit.append(s.select_f(s.fle(w_test, w_occ), s.float(1.0), s.float(0.0)))
+    var top = s.fma(s.fsub(lit[1], lit[0]), frx, lit[0])
+    var bot = s.fma(s.fsub(lit[3], lit[2]), frx, lit[2])
+    s.store(vis, s.fma(s.fsub(bot, top), fry, top))
+    s.end_if()
+    return s.load_f(vis)
+
+
 # ============================================================================
 # 1. Pure-Mojo Heitz `LTC` `64x64 RG16F` Inverse-Matrix LUT Baker & Reference
 # ============================================================================
@@ -466,10 +657,13 @@ def aaa_cluster_cull_shader(bind_clusters: Int, bind_globals: Int) -> List[UInt3
     var ny_top = dsl.f32(1.0) - cy.to_f32() * Float32(2.0 / 9.0)
     var ny_bot = dsl.f32(1.0) - (cy + UInt32(1)).to_f32() * Float32(2.0 / 9.0)
 
-    var x0_near = nx0 * tan_x * z_min; var x0_far = nx0 * tan_x * z_max
-    var x1_near = nx1 * tan_x * z_min; var x1_far = nx1 * tan_x * z_max
-    var y0_near = ny_bot * tan_y * z_min; var y0_far = ny_bot * tan_y * z_max
-    var y1_near = ny_top * tan_y * z_min; var y1_far = ny_top * tan_y * z_max
+    var ortho = b_clusters.load_f32(dsl.u32(6)).gt(Float32(0.0))
+    var near_scale = select_f(ortho, dsl.f32(1.0), z_min)
+    var far_scale = select_f(ortho, dsl.f32(1.0), z_max)
+    var x0_near = nx0 * tan_x * near_scale; var x0_far = nx0 * tan_x * far_scale
+    var x1_near = nx1 * tan_x * near_scale; var x1_far = nx1 * tan_x * far_scale
+    var y0_near = ny_bot * tan_y * near_scale; var y0_far = ny_bot * tan_y * far_scale
+    var y1_near = ny_top * tan_y * near_scale; var y1_far = ny_top * tan_y * far_scale
 
     var aabb_min_x = min_f(x0_near, x0_far)
     var aabb_max_x = max_f(x1_near, x1_far)
@@ -988,6 +1182,13 @@ def emit_eval_clustered_and_ltc_lights(
     s.store(atten, s.fmul(s.load_f(atten), s.fmul(spot_w, spot_w)))
     s.end_if()
 
+    # Raster local-light shadow map (region in word 7 bits 16..31, `0xFFFF` = none)
+    var sh_region = s.shr(s.load_word(b_clusters, s.iadd(l_off, s.uint(7))), s.uint(16))
+    s.begin_if(s.logical_and(s.ult(sh_region, s.uint(UInt32(AAA_LOCAL_SHADOW_MAX_REGIONS))), s.fgt(s.load_f(atten), s.float(0.0))))
+    var sh_vis = emit_local_shadow_visibility(s, b_clusters, sh_region, lpx, lpy, lpz, wx, wy, wz, nx, ny, nz)
+    s.store(atten, s.fmul(s.load_f(atten), sh_vis))
+    s.end_if()
+
     var hx = s.fadd(vx, lx); var hy = s.fadd(vy, ly); var hz = s.fadd(vz, lz)
     var inv_h = s.inverse_sqrt(s.nmax(s.float(1e-8), s.fma(hx, hx, s.fma(hy, hy, s.fmul(hz, hz)))))
     var ndoth = s.nmax(s.float(0.0), s.fmul(s.fma(nx, hx, s.fma(ny, hy, s.fmul(nz, hz))), inv_h))
@@ -1368,4 +1569,746 @@ def emit_eval_single_cluster_light(
     s.end_if()
 
     return (s.load_f(out_r), s.load_f(out_g), s.load_f(out_b))
+
+
+# ============================================================================
+# Full Spatio-Temporal ReSTIR DI (M=32 Initial RIS + Temporal + Pairwise-MIS Spatial)
+# ============================================================================
+
+comptime RESTIR_DI_INITIAL_CANDIDATES: Int = 32
+comptime RESTIR_DI_SPATIAL_TAPS: Int = 5
+comptime RESTIR_DI_EMPTY_LIGHT: UInt32 = 0xFFFFFFFF
+comptime _AAA_FLAG_RESTIR_DI_BIT: UInt32 = 128
+comptime AAA_GLOBALS_RESTIR_WORD: Int = 624  # +0: restir_di_live_u32, +1: restir_gi_live_u32
+comptime _RESTIR_POST_DEMOD_BASE: Int = 1024  # Matches AAA_POST_BLOOM_BASE for SVGF demodulated c_fin/d_fin
+
+
+@always_inline
+def restir_di_reservoir_ping_offset(max_pix: Int, base_offset: Int = 0) -> Int:
+    """Word offset inside `BIND_AAA_HISTORY` for ReSTIR DI ping reservoir buffer (never in `POST_SCRATCH`)."""
+    if base_offset > 0:
+        return base_offset
+    return ((max_pix * 64 + 63) // 64) * 64
+
+
+@always_inline
+def restir_di_reservoir_pong_offset(max_pix: Int, base_offset: Int = 0) -> Int:
+    """Word offset inside `BIND_AAA_HISTORY` for ReSTIR DI pong reservoir buffer (never in `POST_SCRATCH`)."""
+    return restir_di_reservoir_ping_offset(max_pix, base_offset) + max_pix * RESTIR_RESERVOIR_WORDS
+
+
+@fieldwise_init
+struct RestirDiReservoir(Copyable, ImplicitlyCopyable, Movable):
+    """16-byte per-pixel ReSTIR DI reservoir `(light_id, w_sum, M, W_ucw)`."""
+    var light_id: UInt32
+    var w_sum: Float32
+    var m: UInt32
+    var w_ucw: Float32
+
+    @staticmethod
+    def empty() -> Self:
+        return Self(RESTIR_DI_EMPTY_LIGHT, Float32(0.0), UInt32(0), Float32(0.0))
+
+    def is_valid(self) -> Bool:
+        return self.light_id != RESTIR_DI_EMPTY_LIGHT and self.m > UInt32(0)
+
+    def update(mut self, cand_light: UInt32, sample_weight: Float32, rand01: Float32) -> Bool:
+        var w = max(Float32(0.0), sample_weight) if isfinite(sample_weight) else Float32(0.0)
+        self.w_sum += w
+        self.m += UInt32(1)
+        if w > Float32(0.0) and rand01 * self.w_sum < w:
+            self.light_id = cand_light
+            return True
+        return False
+
+    def finalize(mut self, target_pdf: Float32):
+        var denom = Float32(max(UInt32(1), self.m)) * target_pdf
+        if self.light_id == RESTIR_DI_EMPTY_LIGHT or denom <= Float32(1.0e-7) or not isfinite(self.w_sum):
+            self.w_ucw = Float32(0.0)
+        else:
+            self.w_ucw = self.w_sum / denom
+
+    def clamp_m(mut self, max_m: UInt32 = RESTIR_MAX_M_TEMPORAL):
+        if self.m > max_m and self.m > UInt32(0):
+            self.w_sum *= Float32(max_m) / Float32(self.m)
+            self.m = max_m
+
+    def combine(
+        mut self,
+        other: RestirDiReservoir,
+        target_pdf_at_cur: Float32,
+        mis_weight: Float32,
+        rand01: Float32,
+    ) -> Bool:
+        """Merge `other` reservoir into `self` with MIS weight `mis_weight` (unbiased pairwise/canonical MIS)."""
+        if other.m == UInt32(0):
+            return False
+        var w = max(Float32(0.0), mis_weight * target_pdf_at_cur * other.w_ucw * Float32(other.m))
+        if not isfinite(w):
+            w = Float32(0.0)
+        self.w_sum += w
+        self.m += other.m
+        if w > Float32(0.0) and other.light_id != RESTIR_DI_EMPTY_LIGHT and rand01 * self.w_sum < w:
+            self.light_id = other.light_id
+            return True
+        return False
+
+
+@always_inline
+def _pcg_cpu_f01(mut state: UInt32) -> Float32:
+    state = state * UInt32(747796405) + UInt32(2891336453)
+    var wd = ((state >> ((state >> UInt32(28)) + UInt32(4))) ^ state) * UInt32(277803737)
+    var res = (wd >> UInt32(22)) ^ wd
+    return Float32(res & UInt32(0x00FFFFFF)) / Float32(16777216.0)
+
+
+@always_inline
+def restir_di_eval_target_pdf_cpu(
+    surface_pos: Vec3,
+    surface_n: Vec3,
+    light_pos: Vec3,
+    light_radius: Float32,
+    light_rgb: Vec3,
+) -> Float32:
+    """Evaluates ReSTIR DI unshadowed target PDF `p_hat = luma(L) * atten * max(0, N dot L)`."""
+    var to_l = light_pos - surface_pos
+    var d2 = to_l.x * to_l.x + to_l.y * to_l.y + to_l.z * to_l.z
+    var inv_d = Float32(1.0) / sqrt(max(Float32(1.0e-6), d2))
+    var ndotl = max(Float32(0.0), (surface_n.x * to_l.x + surface_n.y * to_l.y + surface_n.z * to_l.z) * inv_d)
+    var r2 = max(Float32(1.0e-4), light_radius * light_radius)
+    var att_win = max(Float32(0.0), min(Float32(1.0), Float32(1.0) - d2 / r2))
+    var atten = (att_win * att_win) / (d2 + Float32(0.25))
+    var luma = Float32(0.2126) * light_rgb.x + Float32(0.7152) * light_rgb.y + Float32(0.0722) * light_rgb.z
+    return max(Float32(0.0), luma * atten * ndotl)
+
+
+def restir_di_initial_ris_cpu(
+    surface_pos: Vec3,
+    surface_n: Vec3,
+    light_positions: List[Vec3],
+    light_radii: List[Float32],
+    light_rgbs: List[Vec3],
+    light_vis: List[Float32],
+    mut seed: UInt32,
+    num_candidates: Int = RESTIR_DI_INITIAL_CANDIDATES,
+) -> RestirDiReservoir:
+    """CPU reference for M-candidate Initial RIS + visibility verification for ReSTIR DI."""
+    var r = RestirDiReservoir.empty()
+    var n_lights = len(light_positions)
+    if n_lights <= 0:
+        return r
+    var best_pdf: Float32 = 0.0
+    for _ in range(max(1, num_candidates)):
+        var u_pick = _pcg_cpu_f01(seed)
+        var lid = min(n_lights - 1, Int(u_pick * Float32(n_lights)))
+        var p_hat = restir_di_eval_target_pdf_cpu(
+            surface_pos, surface_n, light_positions[lid], light_radii[lid], light_rgbs[lid]
+        )
+        var w = p_hat * Float32(n_lights)
+        if r.update(UInt32(lid), w, _pcg_cpu_f01(seed)):
+            best_pdf = p_hat
+    r.finalize(best_pdf)
+    if r.is_valid() and Int(r.light_id) < len(light_vis):
+        if light_vis[Int(r.light_id)] <= Float32(0.5):
+            r.w_ucw = Float32(0.0)
+            r.w_sum = Float32(0.0)
+    return r
+
+
+def restir_di_temporal_reuse_cpu(
+    cur: RestirDiReservoir,
+    prev: RestirDiReservoir,
+    cur_depth: Float32,
+    prev_depth: Float32,
+    normal_dot: Float32,
+    cur_pdf_of_cur: Float32,
+    cur_pdf_of_prev: Float32,
+    mut seed: UInt32,
+    max_m: UInt32 = RESTIR_MAX_M_TEMPORAL,
+) -> RestirDiReservoir:
+    """CPU reference for unbiased ReSTIR DI temporal reuse with depth/normal disocclusion & M clamping."""
+    var out = RestirDiReservoir.empty()
+    var rel_dz = abs(cur_depth - prev_depth) / max(Float32(0.05), cur_depth)
+    var valid_prev = prev.is_valid() and rel_dz < Float32(0.10) and normal_dot > Float32(0.90)
+    if not valid_prev:
+        return cur
+    var prev_c = prev
+    prev_c.clamp_m(max_m)
+    # Constant-M temporal combine: w_i = p_hat * W_i * M_i, then finalize divides by (M_cur + M_prev) * p_hat.
+    var picked_pdf = cur_pdf_of_cur
+    if out.combine(cur, cur_pdf_of_cur, Float32(1.0), _pcg_cpu_f01(seed)):
+        picked_pdf = cur_pdf_of_cur
+    if out.combine(prev_c, cur_pdf_of_prev, Float32(1.0), _pcg_cpu_f01(seed)):
+        picked_pdf = cur_pdf_of_prev
+    out.finalize(picked_pdf)
+    return out
+
+
+def restir_di_spatial_pairwise_mis_cpu(
+    center: RestirDiReservoir,
+    center_pdf_of_center: Float32,
+    neighbors: List[RestirDiReservoir],
+    center_pdf_of_neighbor: List[Float32],
+    neighbor_pdf_of_center: List[Float32],
+    neighbor_pdf_of_self: List[Float32],
+    mut seed: UInt32,
+) -> RestirDiReservoir:
+    """CPU reference for unbiased Bitterli/Wyman Pairwise-MIS ReSTIR DI spatial reuse."""
+    var out = RestirDiReservoir.empty()
+    var k_n = len(neighbors)
+    if k_n == 0:
+        return center
+    var m_c = Float32(max(UInt32(1), center.m))
+    var canonical_w: Float32 = 0.0
+    var picked_pdf: Float32 = center_pdf_of_center
+    var inv_k = Float32(1.0) / Float32(k_n)
+
+    for i in range(k_n):
+        var nb = neighbors[i]
+        if not nb.is_valid():
+            canonical_w += inv_k
+            continue
+        var m_n = Float32(nb.m)
+        var p_c_yn = max(Float32(0.0), center_pdf_of_neighbor[i])
+        var p_n_yn = max(Float32(0.0), neighbor_pdf_of_self[i])
+        var denom_n = p_c_yn * m_c + p_n_yn * m_n * Float32(k_n)
+        var mis_n = (p_n_yn * m_n) / max(Float32(1.0e-7), denom_n)
+        var w_n = mis_n * p_c_yn * nb.w_ucw
+        if isfinite(w_n) and w_n > Float32(0.0):
+            out.w_sum += w_n
+            if _pcg_cpu_f01(seed) * out.w_sum < w_n:
+                out.light_id = nb.light_id
+                picked_pdf = p_c_yn
+        out.m += nb.m
+
+        var p_n_yc = max(Float32(0.0), neighbor_pdf_of_center[i])
+        var denom_c = center_pdf_of_center * m_c + p_n_yc * m_n * Float32(k_n)
+        var mis_c_i = (center_pdf_of_center * m_c) / max(Float32(1.0e-7), denom_c)
+        canonical_w += inv_k * mis_c_i
+
+    var w_c = canonical_w * center_pdf_of_center * center.w_ucw
+    if isfinite(w_c) and w_c > Float32(0.0):
+        out.w_sum += w_c
+        if _pcg_cpu_f01(seed) * out.w_sum < w_c:
+            out.light_id = center.light_id
+            picked_pdf = center_pdf_of_center
+    out.m += center.m
+    # Pairwise-MIS weights sum to 1 (not M), so W_ucw = w_sum / picked_pdf!
+    out.w_ucw = (out.w_sum / picked_pdf) if picked_pdf > Float32(1.0e-7) else Float32(0.0)
+    return out
+
+
+def _emit_restir_eval_p_hat_spv(
+    mut s: AaaSpirvModule,
+    b_clusters: UInt32,
+    light_id: UInt32,
+    wx: UInt32,
+    wy: UInt32,
+    wz: UInt32,
+    nx: UInt32,
+    ny: UInt32,
+    nz: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
+    """Emit ReSTIR DI target PDF `p_hat` and light world position `(p_hat, lx, ly, lz)`."""
+    var l_off = s.iadd(s.uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)), s.imul(light_id, s.uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))))
+    var lx = s.load_float(b_clusters, l_off)
+    var ly = s.load_float(b_clusters, s.iadd(l_off, s.uint(1)))
+    var lz = s.load_float(b_clusters, s.iadd(l_off, s.uint(2)))
+    var lrad = s.load_float(b_clusters, s.iadd(l_off, s.uint(3)))
+    var lrr = s.load_float(b_clusters, s.iadd(l_off, s.uint(4)))
+    var lrg = s.load_float(b_clusters, s.iadd(l_off, s.uint(5)))
+    var lrb = s.load_float(b_clusters, s.iadd(l_off, s.uint(6)))
+    var dx = s.fsub(lx, wx)
+    var dy = s.fsub(ly, wy)
+    var dz = s.fsub(lz, wz)
+    var d2 = s.fma(dx, dx, s.fma(dy, dy, s.fmul(dz, dz)))
+    var inv_d = s.inverse_sqrt(s.nmax(s.float(1e-6), d2))
+    var ndotl = s.nmax(s.float(0.0), s.fmul(s.fma(nx, dx, s.fma(ny, dy, s.fmul(nz, dz))), inv_d))
+    var r2 = s.nmax(s.float(1e-4), s.fmul(lrad, lrad))
+    var att_w = s.nclamp(s.fsub(s.float(1.0), s.fdiv(d2, r2)), s.float(0.0), s.float(1.0))
+    var atten = s.fdiv(s.fmul(att_w, att_w), s.fadd(d2, s.float(0.25)))
+    var luma = s.fma(lrr, s.float(0.2126), s.fma(lrg, s.float(0.7152), s.fmul(lrb, s.float(0.0722))))
+    return (s.fmul(s.fmul(luma, atten), ndotl), lx, ly, lz)
+
+
+def restir_di_initial_ris_shader(enable_ray_query: Bool = True) -> List[UInt32]:
+    """Spatio-Temporal ReSTIR DI Pass 1: M=32 Initial RIS + Optional 1-Ray RT Visibility Verification.
+
+    Early-outs untouched when `(BIND_AAA_GLOBALS[99] & AAA_FLAG_RESTIR_DI) == 0`.
+    Push[0]=w, Push[1]=h, Push[2]=dst_reservoir_off, Push[3]=frame_idx, Push[4]=num_candidates (default 32).
+    """
+    var s = AaaSpirvModule(
+        MODEL_GL_COMPUTE,
+        group_width=8,
+        group_height=8,
+        push_words=AAA_PUSH_WORDS,
+        enable_ray_query=enable_ray_query,
+    )
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
+    var tlas_var: UInt32 = 0
+    if enable_ray_query:
+        tlas_var = s.acceleration_structure(BIND_AAA_TLAS)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w_u = s.push_word(0)
+    var h_u = s.push_word(1)
+    var dst_off = s.push_word(2)
+    var frame_idx = s.push_word(3)
+    var cand_cnt_raw = s.push_word(4)
+    var r_flags = s.load_word(b_globals, s.uint(99))
+    s.return_if(
+        s.logical_or(
+            s.ieq(s.bit_and(r_flags, s.uint(_AAA_FLAG_RESTIR_DI_BIT)), s.uint(0)),
+            s.logical_or(s.uge(px, w_u), s.uge(py, h_u)),
+        )
+    )
+
+    var pix = s.iadd(s.imul(py, w_u), px)
+    var h_base = s.imul(pix, s.uint(8))
+    var z_lin = s.load_float(b_hdr, s.iadd(h_base, s.uint(3)))
+    var r_base = s.iadd(dst_off, s.imul(pix, s.uint(UInt32(RESTIR_RESERVOIR_WORDS))))
+
+    var res_lid = s.uvar(s.uint(RESTIR_DI_EMPTY_LIGHT))
+    var res_wsum = s.fvar(s.float(0.0))
+    var res_m = s.uvar(s.uint(0))
+    var res_wucw = s.fvar(s.float(0.0))
+
+    s.begin_if(s.flt(z_lin, s.float(1e5)))
+    var oct_x = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
+    var oct_y = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
+    var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+    var nx = n_dec[0]
+    var ny = n_dec[1]
+    var nz = n_dec[2]
+
+    var fw = s.float_from_uint(w_u)
+    var fh = s.float_from_uint(h_u)
+    var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
+    var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh), s.float(2.0)))
+    var ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var fwd_x = s.load_float(b_globals, s.uint(36))
+    var fwd_y = s.load_float(b_globals, s.uint(37))
+    var fwd_z = s.load_float(b_globals, s.uint(38))
+    var cos_fwd = s.nmax(s.float(0.05), emit_vec3_dot(s, ray.direction[0], ray.direction[1], ray.direction[2], fwd_x, fwd_y, fwd_z))
+    var t_hit = s.fdiv(z_lin, cos_fwd)
+    var wx = s.fma(ray.direction[0], t_hit, ray.origin[0])
+    var wy = s.fma(ray.direction[1], t_hit, ray.origin[1])
+    var wz = s.fma(ray.direction[2], t_hit, ray.origin[2])
+
+    var near_z = s.load_float(b_clusters, s.uint(1))
+    var log_ratio = s.load_float(b_clusters, s.uint(3))
+    var cx = s.umin(s.uint(UInt32(AAA_CLUSTER_X - 1)), s.udiv(s.imul(px, s.uint(UInt32(AAA_CLUSTER_X))), w_u))
+    var cy = s.umin(s.uint(UInt32(AAA_CLUSTER_Y - 1)), s.udiv(s.imul(py, s.uint(UInt32(AAA_CLUSTER_Y))), h_u))
+    var z_norm = s.nclamp(
+        s.fdiv(s.log2(s.nmax(s.float(1.0), s.fdiv(z_lin, near_z))), s.nmax(s.float(1e-4), log_ratio)),
+        s.float(0.0), s.float(0.9999),
+    )
+    var cz = s.umin(s.uint(UInt32(AAA_CLUSTER_Z - 1)), s.saturate_uint(s.fmul(z_norm, s.float(Float32(AAA_CLUSTER_Z)))))
+    var cluster_id = s.iadd(s.imul(cz, s.uint(UInt32(AAA_CLUSTER_X * AAA_CLUSTER_Y))), s.iadd(s.imul(cy, s.uint(UInt32(AAA_CLUSTER_X))), cx))
+    var c_cnt = s.load_word(b_clusters, s.iadd(s.uint(UInt32(AAA_CLUSTER_COUNTS_BASE)), cluster_id))
+    var list_base = s.iadd(s.uint(UInt32(AAA_CLUSTER_INDICES_BASE)), s.imul(cluster_id, s.uint(UInt32(AAA_MAX_LIGHTS_PER_CLUSTER))))
+
+    s.begin_if(s.ine(c_cnt, s.uint(0)))
+    var num_cands = s.select_u(s.ine(cand_cnt_raw, s.uint(0)), cand_cnt_raw, s.uint(UInt32(RESTIR_DI_INITIAL_CANDIDATES)))
+    var rng_v = s.uvar(s.iadd(s.imul(pix, s.uint(1973)), s.iadd(s.imul(frame_idx, s.uint(9277)), s.uint(26699))))
+    var best_pdf = s.fvar(s.float(0.0))
+    var best_lx = s.fvar(s.float(0.0))
+    var best_ly = s.fvar(s.float(0.0))
+    var best_lz = s.fvar(s.float(0.0))
+    var ci_v = s.uvar(s.uint(0))
+    s.begin_loop()
+    var ci = s.load_u(ci_v)
+    s.break_if(s.uge(ci, num_cands))
+    var h0 = _emit_pcg_hash_f01(s, s.load_u(rng_v))
+    var h1 = _emit_pcg_hash_f01(s, h0[0])
+    s.store(rng_v, h1[0])
+    var pick = s.umod(h0[0], c_cnt)
+    var cand_lid = s.load_word(b_clusters, s.iadd(list_base, pick))
+    var pe = _emit_restir_eval_p_hat_spv(s, b_clusters, cand_lid, wx, wy, wz, nx, ny, nz)
+    var sw = s.fmul(pe[0], s.float_from_uint(c_cnt))
+    var new_ws = s.fadd(s.load_f(res_wsum), sw)
+    s.store(res_wsum, new_ws)
+    s.store(res_m, s.iadd(s.load_u(res_m), s.uint(1)))
+    s.begin_if(s.flt(s.fmul(h1[1], new_ws), sw))
+    s.store(res_lid, cand_lid)
+    s.store(best_pdf, pe[0])
+    s.store(best_lx, pe[1])
+    s.store(best_ly, pe[2])
+    s.store(best_lz, pe[3])
+    s.end_if()
+    s.store(ci_v, s.iadd(ci, s.uint(1)))
+    s.end_loop()
+
+    var den = s.fmul(s.float_from_uint(s.load_u(res_m)), s.load_f(best_pdf))
+    var ucw = s.select_f(s.fgt(den, s.float(1e-7)), s.fdiv(s.load_f(res_wsum), den), s.float(0.0))
+    s.store(res_wucw, ucw)
+
+    # Trace 1 hardware visibility ray for the winning RIS candidate
+    if enable_ray_query:
+        s.begin_if(s.logical_and(s.ine(s.load_u(res_lid), s.uint(RESTIR_DI_EMPTY_LIGHT)), s.fgt(s.load_f(res_wucw), s.float(0.0))))
+        var vdx = s.fsub(s.load_f(best_lx), wx)
+        var vdy = s.fsub(s.load_f(best_ly), wy)
+        var vdz = s.fsub(s.load_f(best_lz), wz)
+        var vdist = s.fsqrt(s.nmax(s.float(1e-6), s.fma(vdx, vdx, s.fma(vdy, vdy, s.fmul(vdz, vdz)))))
+        var inv_vd = s.fdiv(s.float(1.0), vdist)
+        var vis = emit_rt_shadow_query(
+            s, tlas_var, wx, wy, wz, nx, ny, nz,
+            s.fmul(vdx, inv_vd), s.fmul(vdy, inv_vd), s.fmul(vdz, inv_vd),
+            s.nmax(s.float(0.05), s.fsub(vdist, s.float(0.15))),
+        )
+        s.store(res_wucw, s.fmul(s.load_f(res_wucw), vis))
+        s.store(res_wsum, s.fmul(s.load_f(res_wsum), vis))
+        s.end_if()
+    s.end_if()
+    s.end_if()
+
+    s.store_word(b_hist, r_base, s.load_u(res_lid))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(1)), s.load_f(res_wsum))
+    s.store_word(b_hist, s.iadd(r_base, s.uint(2)), s.load_u(res_m))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(3)), s.load_f(res_wucw))
+    return s.finish()
+
+
+def restir_di_temporal_reuse_shader() -> List[UInt32]:
+    """Spatio-Temporal ReSTIR DI Pass 2: Motion-Vector Temporal Reuse + Disocclusion Rejection + M<=20 Clamp.
+
+    Push[0]=w, Push[1]=h, Push[2]=cur_res_off, Push[3]=prev_res_off, Push[4]=dst_res_off, Push[5]=frame_idx.
+    All reservoirs live in persistent `BIND_AAA_HISTORY` (zero `POST_SCRATCH` collision).
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w_u = s.push_word(0)
+    var h_u = s.push_word(1)
+    var cur_off = s.push_word(2)
+    var prev_off = s.push_word(3)
+    var dst_off = s.push_word(4)
+    var frame_idx = s.push_word(5)
+    var r_flags = s.load_word(b_globals, s.uint(99))
+    s.return_if(
+        s.logical_or(
+            s.ieq(s.bit_and(r_flags, s.uint(_AAA_FLAG_RESTIR_DI_BIT)), s.uint(0)),
+            s.logical_or(s.uge(px, w_u), s.uge(py, h_u)),
+        )
+    )
+
+    var pix = s.iadd(s.imul(py, w_u), px)
+    var c_base = s.iadd(cur_off, s.imul(pix, s.uint(UInt32(RESTIR_RESERVOIR_WORDS))))
+    var out_lid = s.uvar(s.load_word(b_hist, c_base))
+    var out_ws = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(1))))
+    var out_m = s.uvar(s.load_word(b_hist, s.iadd(c_base, s.uint(2))))
+    var out_ucw = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(3))))
+
+    var h_base = s.imul(pix, s.uint(8))
+    var cz = s.load_float(b_hdr, s.iadd(h_base, s.uint(3)))
+    var vel_u = s.load_float(b_hdr, s.iadd(h_base, s.uint(4)))
+    var vel_v = s.load_float(b_hdr, s.iadd(h_base, s.uint(5)))
+    var oct_x = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
+    var oct_y = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
+    var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+    var nx = n_dec[0]
+    var ny = n_dec[1]
+    var nz = n_dec[2]
+
+    var fw = s.float_from_uint(w_u)
+    var fh = s.float_from_uint(h_u)
+    var pu = s.fsub(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), vel_u)
+    var pv = s.fsub(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh), vel_v)
+    var in_bounds = s.logical_and(
+        s.logical_and(s.fge(pu, s.float(0.0)), s.flt(pu, s.float(1.0))),
+        s.logical_and(s.fge(pv, s.float(0.0)), s.flt(pv, s.float(1.0))),
+    )
+
+    s.begin_if(s.logical_and(s.logical_and(in_bounds, s.ine(frame_idx, s.uint(0))), s.flt(cz, s.float(1e5))))
+    var ppx = s.umin(s.isub(w_u, s.uint(1)), s.saturate_uint(s.fmul(pu, fw)))
+    var ppy = s.umin(s.isub(h_u, s.uint(1)), s.saturate_uint(s.fmul(pv, fh)))
+    var ppix = s.iadd(s.imul(ppy, w_u), ppx)
+    var ph_base = s.imul(ppix, s.uint(8))
+    var pz = s.load_float(b_hdr, s.iadd(ph_base, s.uint(3)))
+    var poct_x = s.load_float(b_hdr, s.iadd(ph_base, s.uint(6)))
+    var poct_y = s.load_float(b_hdr, s.iadd(ph_base, s.uint(7)))
+    var pn_dec = emit_oct_decode_normal_spv(s, poct_x, poct_y)
+    var pnx = pn_dec[0]
+    var pny = pn_dec[1]
+    var pnz = pn_dec[2]
+    var rel_dz = s.fdiv(s.fabs(s.fsub(cz, pz)), s.nmax(s.float(0.05), cz))
+    var ndot = emit_vec3_dot(s, nx, ny, nz, pnx, pny, pnz)
+
+    var p_base = s.iadd(prev_off, s.imul(ppix, s.uint(UInt32(RESTIR_RESERVOIR_WORDS))))
+    var plid = s.load_word(b_hist, p_base)
+    var pm_raw = s.load_word(b_hist, s.iadd(p_base, s.uint(2)))
+    var pucw = s.load_float(b_hist, s.iadd(p_base, s.uint(3)))
+    var disocc_ok = s.logical_and(
+        s.logical_and(s.flt(rel_dz, s.float(0.10)), s.fgt(ndot, s.float(0.90))),
+        s.logical_and(s.ine(plid, s.uint(RESTIR_DI_EMPTY_LIGHT)), s.ine(pm_raw, s.uint(0))),
+    )
+    s.begin_if(disocc_ok)
+    var pm = s.umin(pm_raw, s.uint(RESTIR_MAX_M_TEMPORAL))
+    var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
+    var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh), s.float(2.0)))
+    var ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var fwd_x = s.load_float(b_globals, s.uint(36))
+    var fwd_y = s.load_float(b_globals, s.uint(37))
+    var fwd_z = s.load_float(b_globals, s.uint(38))
+    var cos_fwd = s.nmax(s.float(0.05), emit_vec3_dot(s, ray.direction[0], ray.direction[1], ray.direction[2], fwd_x, fwd_y, fwd_z))
+    var t_hit = s.fdiv(cz, cos_fwd)
+    var wx = s.fma(ray.direction[0], t_hit, ray.origin[0])
+    var wy = s.fma(ray.direction[1], t_hit, ray.origin[1])
+    var wz = s.fma(ray.direction[2], t_hit, ray.origin[2])
+
+    var p_prev = _emit_restir_eval_p_hat_spv(s, b_clusters, plid, wx, wy, wz, nx, ny, nz)[0]
+    var w_prev = s.fmul(s.fmul(p_prev, pucw), s.float_from_uint(pm))
+    var new_ws = s.fadd(s.load_f(out_ws), w_prev)
+    var new_m = s.iadd(s.load_u(out_m), pm)
+    var hr = _emit_pcg_hash_f01(s, s.iadd(s.imul(pix, s.uint(4919)), s.imul(frame_idx, s.uint(7919))))
+    var pick_prev = s.flt(s.fmul(hr[1], new_ws), w_prev)
+    s.store(out_ws, new_ws)
+    s.store(out_m, new_m)
+    var fin_pdf = s.fvar(p_prev)
+    s.begin_if(pick_prev)
+    s.store(out_lid, plid)
+    s.begin_else()
+    s.begin_if(s.ine(s.load_u(out_lid), s.uint(RESTIR_DI_EMPTY_LIGHT)))
+    s.store(fin_pdf, _emit_restir_eval_p_hat_spv(s, b_clusters, s.load_u(out_lid), wx, wy, wz, nx, ny, nz)[0])
+    s.end_if()
+    s.end_if()
+    var den = s.fmul(s.float_from_uint(new_m), s.load_f(fin_pdf))
+    s.store(out_ucw, s.select_f(s.fgt(den, s.float(1e-7)), s.fdiv(new_ws, den), s.float(0.0)))
+    s.end_if()
+    s.end_if()
+
+    var d_base = s.iadd(dst_off, s.imul(pix, s.uint(UInt32(RESTIR_RESERVOIR_WORDS))))
+    s.store_word(b_hist, d_base, s.load_u(out_lid))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(1)), s.load_f(out_ws))
+    s.store_word(b_hist, s.iadd(d_base, s.uint(2)), s.load_u(out_m))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(3)), s.load_f(out_ucw))
+    return s.finish()
+
+
+def restir_di_spatial_reuse_shader() -> List[UInt32]:
+    """Spatio-Temporal ReSTIR DI Pass 3: 5-Tap Low-Discrepancy Disk Pairwise-MIS Spatial Reuse & Live Shading.
+
+    Push[0]=w, Push[1]=h, Push[2]=src_res_off, Push[3]=dst_res_off (in `BIND_AAA_HISTORY`),
+    Push[4]=frame_idx, Push[5]=radius_px, Push[6]=shade_mode (0=reservoir only, 1=add to b_hdr, 2=add to b_post c_fin).
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
+    var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w_u = s.push_word(0)
+    var h_u = s.push_word(1)
+    var src_off = s.push_word(2)
+    var dst_off = s.push_word(3)
+    var frame_idx = s.push_word(4)
+    var rad_px = s.nmax(s.float(2.0), s.push_float(5))
+    var shade_mode = s.push_word(6)
+    var r_flags = s.load_word(b_globals, s.uint(99))
+    s.return_if(
+        s.logical_or(
+            s.ieq(s.bit_and(r_flags, s.uint(_AAA_FLAG_RESTIR_DI_BIT)), s.uint(0)),
+            s.logical_or(s.uge(px, w_u), s.uge(py, h_u)),
+        )
+    )
+
+    var pix = s.iadd(s.imul(py, w_u), px)
+    var s_base = s.iadd(src_off, s.imul(pix, s.uint(UInt32(RESTIR_RESERVOIR_WORDS))))
+    var out_lid = s.uvar(s.load_word(b_hist, s_base))
+    var out_ws = s.fvar(s.load_float(b_hist, s.iadd(s_base, s.uint(1))))
+    var out_m = s.uvar(s.load_word(b_hist, s.iadd(s_base, s.uint(2))))
+    var out_ucw = s.fvar(s.load_float(b_hist, s.iadd(s_base, s.uint(3))))
+
+    var h_base = s.imul(pix, s.uint(8))
+    var cz = s.load_float(b_hdr, s.iadd(h_base, s.uint(3)))
+    s.begin_if(s.flt(cz, s.float(1e5)))
+    var oct_x = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
+    var oct_y = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
+    var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+    var nx = n_dec[0]
+    var ny = n_dec[1]
+    var nz = n_dec[2]
+    var fw = s.float_from_uint(w_u)
+    var fh = s.float_from_uint(h_u)
+    var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
+    var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh), s.float(2.0)))
+    var ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var fwd_x = s.load_float(b_globals, s.uint(36))
+    var fwd_y = s.load_float(b_globals, s.uint(37))
+    var fwd_z = s.load_float(b_globals, s.uint(38))
+    var cos_fwd = s.nmax(s.float(0.05), emit_vec3_dot(s, ray.direction[0], ray.direction[1], ray.direction[2], fwd_x, fwd_y, fwd_z))
+    var t_hit = s.fdiv(cz, cos_fwd)
+    var wx = s.fma(ray.direction[0], t_hit, ray.origin[0])
+    var wy = s.fma(ray.direction[1], t_hit, ray.origin[1])
+    var wz = s.fma(ray.direction[2], t_hit, ray.origin[2])
+
+    var center_lid = s.load_u(out_lid)
+    var center_m = s.load_u(out_m)
+    var center_ucw = s.load_f(out_ucw)
+    var p_c_yc = s.fvar(s.float(0.0))
+    s.begin_if(s.ine(center_lid, s.uint(RESTIR_DI_EMPTY_LIGHT)))
+    s.store(p_c_yc, _emit_restir_eval_p_hat_spv(s, b_clusters, center_lid, wx, wy, wz, nx, ny, nz)[0])
+    s.end_if()
+
+    # Bitterli/Wyman Pairwise-MIS spatial reuse matching `restir_di_spatial_pairwise_mis_cpu`:
+    var k_f = s.float(Float32(RESTIR_DI_SPATIAL_TAPS))
+    var inv_k = s.float(Float32(1.0) / Float32(RESTIR_DI_SPATIAL_TAPS))
+    var m_c_f = s.float_from_uint(s.umax(s.uint(1), center_m))
+    var p_c_yc_v = s.load_f(p_c_yc)
+    var canon_w = s.fvar(s.float(0.0))
+    var best_pdf = s.fvar(p_c_yc_v)
+    s.store(out_lid, s.uint(RESTIR_DI_EMPTY_LIGHT))
+    s.store(out_ws, s.float(0.0))
+    s.store(out_m, s.uint(0))
+
+    var rng_v = s.uvar(s.iadd(s.imul(pix, s.uint(6151)), s.iadd(s.imul(frame_idx, s.uint(12289)), s.uint(97))))
+    var ox_arr = [Float32(0.85), Float32(-0.72), Float32(0.31), Float32(-0.45), Float32(0.12)]
+    var oy_arr = [Float32(0.35), Float32(0.58), Float32(-0.88), Float32(-0.52), Float32(0.95)]
+
+    for tap in range(RESTIR_DI_SPATIAL_TAPS):
+        var h0 = _emit_pcg_hash_f01(s, s.load_u(rng_v))
+        s.store(rng_v, h0[0])
+        var nxf = s.nclamp(s.fma(s.float(ox_arr[tap]), rad_px, s.float_from_uint(px)), s.float(0.0), s.fsub(fw, s.float(1.0)))
+        var nyf = s.nclamp(s.fma(s.float(oy_arr[tap]), rad_px, s.float_from_uint(py)), s.float(0.0), s.fsub(fh, s.float(1.0)))
+        var npx = s.saturate_uint(nxf)
+        var npy = s.saturate_uint(nyf)
+        var npix = s.iadd(s.imul(npy, w_u), npx)
+        var nh_base = s.imul(npix, s.uint(8))
+        var nz_l = s.load_float(b_hdr, s.iadd(nh_base, s.uint(3)))
+        var noct_x = s.load_float(b_hdr, s.iadd(nh_base, s.uint(6)))
+        var noct_y = s.load_float(b_hdr, s.iadd(nh_base, s.uint(7)))
+        var nn_dec = emit_oct_decode_normal_spv(s, noct_x, noct_y)
+        var nnx = nn_dec[0]
+        var nny = nn_dec[1]
+        var nnz = nn_dec[2]
+        var rel_dz = s.fdiv(s.fabs(s.fsub(cz, nz_l)), s.nmax(s.float(0.05), cz))
+        var ndot = emit_vec3_dot(s, nx, ny, nz, nnx, nny, nnz)
+        var nb_base = s.iadd(src_off, s.imul(npix, s.uint(UInt32(RESTIR_RESERVOIR_WORDS))))
+        var nlid = s.load_word(b_hist, nb_base)
+        var nm = s.umin(s.load_word(b_hist, s.iadd(nb_base, s.uint(2))), s.uint(RESTIR_MAX_M_TEMPORAL))
+        var nucw = s.load_float(b_hist, s.iadd(nb_base, s.uint(3)))
+        var tap_ok = s.logical_and(
+            s.logical_and(s.flt(rel_dz, s.float(0.10)), s.fgt(ndot, s.float(0.90))),
+            s.logical_and(s.ine(nlid, s.uint(RESTIR_DI_EMPTY_LIGHT)), s.ine(nm, s.uint(0))),
+        )
+        s.begin_if(tap_ok)
+        # Reconstruct neighbor world position `(nwx, nwy, nwz)` for exact Pairwise-MIS target PDFs
+        var n_ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(npx), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
+        var n_ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(npy), s.float(0.5)), fh), s.float(2.0)))
+        var n_ray = emit_camera_ray(s, b_globals, n_ndc_x, n_ndc_y)
+        var n_cos_f = s.nmax(s.float(0.05), emit_vec3_dot(s, n_ray.direction[0], n_ray.direction[1], n_ray.direction[2], fwd_x, fwd_y, fwd_z))
+        var n_t = s.fdiv(nz_l, n_cos_f)
+        var nwx = s.fma(n_ray.direction[0], n_t, n_ray.origin[0])
+        var nwy = s.fma(n_ray.direction[1], n_t, n_ray.origin[1])
+        var nwz = s.fma(n_ray.direction[2], n_t, n_ray.origin[2])
+
+        var m_n_f = s.float_from_uint(nm)
+        var p_c_yn = _emit_restir_eval_p_hat_spv(s, b_clusters, nlid, wx, wy, wz, nx, ny, nz)[0]
+        var p_n_yn = _emit_restir_eval_p_hat_spv(s, b_clusters, nlid, nwx, nwy, nwz, nnx, nny, nnz)[0]
+        var denom_n = s.nmax(s.float(1e-7), s.fma(p_c_yn, m_c_f, s.fmul(s.fmul(p_n_yn, m_n_f), k_f)))
+        var mis_n = s.fdiv(s.fmul(p_n_yn, m_n_f), denom_n)
+        var w_nb = s.fmul(s.fmul(mis_n, p_c_yn), nucw)
+        var new_ws = s.fadd(s.load_f(out_ws), w_nb)
+        s.store(out_ws, new_ws)
+        s.store(out_m, s.iadd(s.load_u(out_m), nm))
+        s.begin_if(s.flt(s.fmul(h0[1], new_ws), w_nb))
+        s.store(out_lid, nlid)
+        s.store(best_pdf, p_c_yn)
+        s.end_if()
+
+        var p_n_yc = s.fvar(s.float(0.0))
+        s.begin_if(s.ine(center_lid, s.uint(RESTIR_DI_EMPTY_LIGHT)))
+        s.store(p_n_yc, _emit_restir_eval_p_hat_spv(s, b_clusters, center_lid, nwx, nwy, nwz, nnx, nny, nnz)[0])
+        s.end_if()
+        var denom_c = s.nmax(s.float(1e-7), s.fma(p_c_yc_v, m_c_f, s.fmul(s.fmul(s.load_f(p_n_yc), m_n_f), k_f)))
+        var mis_c_i = s.fdiv(s.fmul(p_c_yc_v, m_c_f), denom_c)
+        s.store(canon_w, s.fma(inv_k, mis_c_i, s.load_f(canon_w)))
+        s.begin_else()
+        s.store(canon_w, s.fadd(s.load_f(canon_w), inv_k))
+        s.end_if()
+
+    # Merge canonical center reservoir with accumulated Pairwise-MIS weight
+    var hc = _emit_pcg_hash_f01(s, s.load_u(rng_v))
+    s.store(rng_v, hc[0])
+    var w_c = s.fmul(s.fmul(s.load_f(canon_w), p_c_yc_v), center_ucw)
+    s.begin_if(s.logical_and(s.ine(center_lid, s.uint(RESTIR_DI_EMPTY_LIGHT)), s.fgt(w_c, s.float(0.0))))
+    var ws_fin = s.fadd(s.load_f(out_ws), w_c)
+    s.store(out_ws, ws_fin)
+    s.begin_if(s.flt(s.fmul(hc[1], ws_fin), w_c))
+    s.store(out_lid, center_lid)
+    s.store(best_pdf, p_c_yc_v)
+    s.end_if()
+    s.end_if()
+    s.store(out_m, s.iadd(s.load_u(out_m), center_m))
+
+    # Pairwise-MIS weights sum to 1 (not M), so `W_ucw = w_sum / best_pdf`!
+    var bpdf = s.load_f(best_pdf)
+    var fin_ucw = s.select_f(s.fgt(bpdf, s.float(1e-7)), s.fdiv(s.load_f(out_ws), bpdf), s.float(0.0))
+    s.store(out_ucw, fin_ucw)
+
+    # Evaluate finalized spatial reservoir directly into live HDR / demodulated direct buffer!
+    var fin_lid = s.load_u(out_lid)
+    s.begin_if(
+        s.logical_and(
+            s.ine(shade_mode, s.uint(0)),
+            s.logical_and(s.ine(fin_lid, s.uint(RESTIR_DI_EMPTY_LIGHT)), s.fgt(fin_ucw, s.float(1e-6))),
+        )
+    )
+    var l_off = s.iadd(s.uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)), s.imul(fin_lid, s.uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))))
+    var lx = s.load_float(b_clusters, l_off)
+    var ly = s.load_float(b_clusters, s.iadd(l_off, s.uint(1)))
+    var lz = s.load_float(b_clusters, s.iadd(l_off, s.uint(2)))
+    var lrad = s.load_float(b_clusters, s.iadd(l_off, s.uint(3)))
+    var lrr = s.load_float(b_clusters, s.iadd(l_off, s.uint(4)))
+    var lrg = s.load_float(b_clusters, s.iadd(l_off, s.uint(5)))
+    var lrb = s.load_float(b_clusters, s.iadd(l_off, s.uint(6)))
+    var dx = s.fsub(lx, wx)
+    var dy = s.fsub(ly, wy)
+    var dz = s.fsub(lz, wz)
+    var d2 = s.fma(dx, dx, s.fma(dy, dy, s.fmul(dz, dz)))
+    var inv_d = s.inverse_sqrt(s.nmax(s.float(1e-6), d2))
+    var ndotl = s.nmax(s.float(0.0), s.fmul(s.fma(nx, dx, s.fma(ny, dy, s.fmul(nz, dz))), inv_d))
+    var r2 = s.nmax(s.float(1e-4), s.fmul(lrad, lrad))
+    var att_w = s.nclamp(s.fsub(s.float(1.0), s.fdiv(d2, r2)), s.float(0.0), s.float(1.0))
+    var atten = s.fdiv(s.fmul(att_w, att_w), s.fadd(d2, s.float(0.25)))
+    var clamped_ucw = s.nmin(fin_ucw, s.float(32.0))
+    var irr_s = s.fmul(s.fmul(atten, ndotl), s.fmul(clamped_ucw, s.float(1.0 / 3.14159265)))
+    var add_r = s.fmul(lrr, irr_s)
+    var add_g = s.fmul(lrg, irr_s)
+    var add_b = s.fmul(lrb, irr_s)
+
+    s.begin_if(s.ieq(shade_mode, s.uint(2)))
+    var p_base = s.iadd(s.uint(UInt32(_RESTIR_POST_DEMOD_BASE)), s.imul(pix, s.uint(8)))
+    var alb_r = s.load_float(b_post, s.iadd(p_base, s.uint(3)))
+    var alb_g = s.load_float(b_post, s.iadd(p_base, s.uint(4)))
+    var alb_b = s.load_float(b_post, s.iadd(p_base, s.uint(5)))
+    s.store_float(b_post, p_base, s.fma(add_r, alb_r, s.load_float(b_post, p_base)))
+    s.store_float(b_post, s.iadd(p_base, s.uint(1)), s.fma(add_g, alb_g, s.load_float(b_post, s.iadd(p_base, s.uint(1)))))
+    s.store_float(b_post, s.iadd(p_base, s.uint(2)), s.fma(add_b, alb_b, s.load_float(b_post, s.iadd(p_base, s.uint(2)))))
+    s.begin_else()
+    s.store_float(b_hdr, h_base, s.fma(add_r, s.float(0.5), s.load_float(b_hdr, h_base)))
+    s.store_float(b_hdr, s.iadd(h_base, s.uint(1)), s.fma(add_g, s.float(0.5), s.load_float(b_hdr, s.iadd(h_base, s.uint(1)))))
+    s.store_float(b_hdr, s.iadd(h_base, s.uint(2)), s.fma(add_b, s.float(0.5), s.load_float(b_hdr, s.iadd(h_base, s.uint(2)))))
+    s.end_if()
+    s.end_if()
+    s.end_if()
+
+    var d_base = s.iadd(dst_off, s.imul(pix, s.uint(UInt32(RESTIR_RESERVOIR_WORDS))))
+    s.store_word(b_hist, d_base, s.load_u(out_lid))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(1)), s.load_f(out_ws))
+    s.store_word(b_hist, s.iadd(d_base, s.uint(2)), s.load_u(out_m))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(3)), s.load_f(out_ucw))
+    return s.finish()
 

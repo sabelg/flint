@@ -11,7 +11,7 @@ Rebased onto the unified Engine v5 spine:
   - Interactive window (`WASD`/Arrows orbit, `~` Console, `F2` Profiler, `F3` Memory, `Esc` quit)
     plus `--shots` headless PNG capture (`build/shots/flint_spark.png`).
 """
-from std.math import cos, max, min, sin
+from std.math import cos, max, min, pi, sin
 from std.sys import argv
 from flint.app import (
     AppConfig,
@@ -32,6 +32,7 @@ from flint.audio.server import AudioServer, BUS_AMBIENCE
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.devtools.overlays import FlintDevOverlays
+from flint.devtools.tweaks import TweakPanel
 from flint.ecs import (
     Component,
     Entity,
@@ -98,11 +99,16 @@ struct SparkAppState(Resource, Movable):
     var camera_entity: Entity
     var crystal_entity: Entity
     var shot_written: Bool
-    var last_sim_us: Int
-    var last_render_us: Int
+    var sample_tick_us: Int
+    var sample_render_us: Int
     var overlays: FlintDevOverlays
+    var tweaks: TweakPanel
+    var burst_left: Float32
 
-    def __init__(out self, headless_shots: Bool, shot_out_path: String = "build/shots/flint_spark.png"):
+    def __init__(
+        out self, headless_shots: Bool, shot_out_path: String = "build/shots/flint_spark.png",
+        sample_tick_us: Int = -1, sample_render_us: Int = -1,
+    ):
         self.headless_shots = headless_shots
         self.shot_out_path = shot_out_path
         self.sim_time = Float32(0.0)
@@ -112,12 +118,28 @@ struct SparkAppState(Resource, Movable):
         self.camera_entity = Entity()
         self.crystal_entity = Entity()
         self.shot_written = False
-        self.last_sim_us = 1
-        self.last_render_us = 1
+        self.sample_tick_us = sample_tick_us
+        self.sample_render_us = sample_render_us
         self.overlays = FlintDevOverlays()
         self.overlays.active_backend_name = "TIER0-SIMD"
         self.overlays.show_profiler = True
         self.overlays.show_memory = True
+        self.burst_left = Float32(0.0)
+        # F6: the live tweak panel. Headless shots never read it, so they stay golden.
+        self.tweaks = TweakPanel(path="build/minimal_spark_tweaks.cfg")
+        _ = self.tweaks.number("camera.distance", 10.5, 4.0, 30.0, 0.25)
+        _ = self.tweaks.toggle("camera.auto_orbit", False)
+        _ = self.tweaks.number("camera.orbit_speed", 0.4, -2.0, 2.0, 0.05)
+        _ = self.tweaks.action("camera.reset_view")
+        _ = self.tweaks.number("sparks.speed", 1.0, 0.0, 4.0, 0.05)
+        _ = self.tweaks.toggle("sparks.paused", False)
+        _ = self.tweaks.action("sparks.burst")
+        _ = self.tweaks.number("crystal.bob", 0.18, 0.0, 1.0, 0.01)
+        _ = self.tweaks.number("crystal.spin", 0.85, 0.0, 6.0, 0.05)
+        _ = self.tweaks.number("lighting.sun_heading", 42.5, 0.0, 360.0, 1.0)
+        _ = self.tweaks.number("lighting.sun_height", 49.5, 5.0, 90.0, 0.5)
+        if not headless_shots:
+            _ = self.tweaks.load()
 
 
 def _srgb_hex_to_linear_vec3(rgb_hex: UInt32) -> Vec3:
@@ -272,7 +294,11 @@ def _sys_spark_update(
                 if win_opt:
                     win_opt.value()[unsafe_offset=0].request_close()
                 return
-            if not state.overlays.handle_input(input_state):
+            var pointer_scale = Float32(1.0)
+            if win_opt and win_opt.value()[unsafe_offset=0].width > 0:
+                pointer_scale = Float32(state.tweaks.canvas_w) / Float32(win_opt.value()[unsafe_offset=0].width)
+            var panel_used = state.tweaks.handle_input(input_state, pointer_scale)
+            if not panel_used and not state.overlays.handle_input(input_state):
                 if imap.is_down("orbit_left"):
                     state.yaw -= Float32(1.4) * dt
                 if imap.is_down("orbit_right"):
@@ -283,11 +309,30 @@ def _sys_spark_update(
                     state.pitch = max(Float32(-0.2), state.pitch - Float32(1.0) * dt)
 
     var step_dt = dt
+    var bob = Float32(0.18)
+    var spin = Float32(0.85)
     if state.headless_shots:
         state.sim_time = Float32(1.35)
         step_dt = Float32(0.75)
     else:
-        state.sim_time += dt
+        if state.tweaks.fired("camera.reset_view"):
+            state.yaw = Float32(0.68)
+            state.pitch = Float32(0.36)
+        if state.tweaks.fired("sparks.burst"):
+            state.burst_left = Float32(1.2)
+        if state.tweaks.on("camera.auto_orbit"):
+            state.yaw += state.tweaks.get("camera.orbit_speed") * dt
+        state.dist = state.tweaks.get("camera.distance")
+        bob = state.tweaks.get("crystal.bob")
+        spin = state.tweaks.get("crystal.spin")
+        var speed = state.tweaks.get("sparks.speed")
+        if state.burst_left > 0:
+            state.burst_left -= dt
+            speed *= Float32(4.0)
+        if state.tweaks.on("sparks.paused"):
+            speed = Float32(0.0)
+        step_dt = dt * speed
+        state.sim_time += step_dt
 
     var t0 = get_time()
     var sim_ctx = SparkSimCtx(state.sim_time, step_dt)
@@ -297,8 +342,8 @@ def _sys_spark_update(
 
     var cry_lt_opt = world.get_ptr_mut[LocalTransform](state.crystal_entity)
     if cry_lt_opt:
-        var bob_y = Float32(0.65) + Float32(0.18) * sin(state.sim_time * Float32(2.1))
-        var spin_a = state.sim_time * Float32(0.85)
+        var bob_y = Float32(0.65) + bob * sin(state.sim_time * Float32(2.1))
+        var spin_a = state.sim_time * spin
         ref cry_lt = cry_lt_opt.value()[unsafe_offset=0]
         cry_lt.translation = Vec3(0.0, bob_y, 0.0)
         cry_lt.rotation = Quat(0.0, -sin(spin_a * Float32(0.5)), 0.0, cos(spin_a * Float32(0.5)))
@@ -340,10 +385,19 @@ def _sys_spark_update(
 
     var rw_opt = resources.get_ptr_mut[RenderWorld]()
     if rw_opt:
-        rw_opt.value()[unsafe_offset=0].sun_dir = Vec3(0.48, 0.76, 0.44).normalized()
+        if state.headless_shots:
+            rw_opt.value()[unsafe_offset=0].sun_dir = Vec3(0.48, 0.76, 0.44).normalized()
+        else:
+            var heading = state.tweaks.get("lighting.sun_heading") * Float32(pi / 180.0)
+            var height = state.tweaks.get("lighting.sun_height") * Float32(pi / 180.0)
+            rw_opt.value()[unsafe_offset=0].sun_dir = Vec3(
+                cos(heading) * cos(height), sin(height), sin(heading) * cos(height)
+            ).normalized()
 
-    state.last_sim_us = max(1, Int((get_time() - t0) * 1_000_000.0))
-    state.overlays.tick_us = state.last_sim_us
+    state.overlays.tick_us = (
+        state.sample_tick_us if state.sample_tick_us >= 0
+        else max(1, Int((get_time() - t0) * 1_000_000.0))
+    )
     state.overlays.fps = max(1, Int(Float32(1.0) / max(Float32(0.001), dt)))
 
 
@@ -375,17 +429,22 @@ def _sys_spark_present_or_shot(
             2,
         )
     else:
-        renderer.cpu_canvas.draw_panel(14, 8, 864, 30, 0x101824, 0xF49E38)
+        renderer.cpu_canvas.draw_panel(14, 8, 1000, 30, 0x101824, 0xF49E38)
         renderer.cpu_canvas.draw_text(
             24,
             15,
-            "FLINT ENGINE  |  WASD ORBIT  |  [~] CONSOLE  [F2] PROFILER  [F3] MEMORY",
+            "FLINT ENGINE  |  WASD ORBIT  |  [~] CONSOLE  [F2] PROFILER  [F3] MEMORY  [F6] TWEAKS",
             0xFFE082,
             2,
         )
 
-    state.overlays.render_us = max(1, Int((get_time() - t_ren) * 1_000_000.0) + 120)
+    state.overlays.render_us = (
+        state.sample_render_us if state.sample_render_us >= 0
+        else max(1, Int((get_time() - t_ren) * 1_000_000.0) + 120)
+    )
     state.overlays.render(renderer.cpu_canvas)
+    if not state.headless_shots:
+        state.tweaks.render(renderer.cpu_canvas)
 
     if state.headless_shots:
         if not state.shot_written:
@@ -580,10 +639,12 @@ def _populate_spark_scene(mut app: EngineApp, headless_shots: Bool):
     )
 
 
-def main():
+def main() raises:
     var headless_shots = False
     var headless_smoke = False
     var out_png = String("")
+    var sample_tick_us = -1
+    var sample_render_us = -1
     var args = argv()
     var ai = 1
     while ai < len(args):
@@ -592,12 +653,22 @@ def main():
             headless_shots = True
         elif a == "--headless-smoke":
             headless_smoke = True
+        elif a == "--profiler-sample-us":
+            if ai + 2 >= len(args):
+                raise Error("--profiler-sample-us needs tick and render microseconds")
+            sample_tick_us = Int(String(args[ai + 1]))
+            sample_render_us = Int(String(args[ai + 2]))
+            if min(sample_tick_us, sample_render_us) < 0 or max(sample_tick_us, sample_render_us) > 2147483647:
+                raise Error("profiler samples must be nonnegative 32-bit microseconds")
+            ai += 2
         elif a == "--out" and ai + 1 < len(args):
             out_png = String(args[ai + 1])
             ai += 1
         ai += 1
 
     var is_headless_run = headless_shots or headless_smoke
+    if sample_tick_us >= 0 and not is_headless_run:
+        raise Error("--profiler-sample-us requires a headless capture")
     var target_png = out_png
     if target_png.byte_length() == 0:
         target_png = "/tmp/flint_spark_smoke.png" if (headless_smoke and not headless_shots) else "build/shots/flint_spark.png"
@@ -627,7 +698,9 @@ def main():
 
     _ = app.register_component[SparkOrbitComponent]()
     _ = app.register_component[CrystalSatComponent]()
-    app.insert_resource[SparkAppState](SparkAppState(is_headless_run, target_png))
+    app.insert_resource[SparkAppState](
+        SparkAppState(is_headless_run, target_png, sample_tick_us, sample_render_us)
+    )
 
     _ = app.add_system(STAGE_PRE_UPDATE, "spark.pre_resize", _sys_spark_pre_resize, exclusive=True)
     _ = app.add_system(STAGE_UPDATE, "spark.update", _sys_spark_update, exclusive=True)

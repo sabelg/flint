@@ -17,6 +17,8 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import abs, max, min, sqrt
 from std.time import monotonic
+from flint.assets.flrp_ghost import GhostTrack, MAX_GHOST_URL_BYTES
+from flint.assets.replay_stream import FlintReplayStream
 from flint.core.detmath import (
     det_cos,
     det_exp,
@@ -24,11 +26,25 @@ from flint.core.detmath import (
     f32_bits,
     f32_from_bits,
 )
+from flint.core.detsort import mix64
 from flint.core.lz4 import address_of, hash_list
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
 from flint.net.bitpack import BitReader, BitWriter
 from flint.net.channel import seq_gt
+from flint.net.crypto import (
+    AEAD_TAG_BYTES,
+    AeadKey,
+    ReplayWindow64,
+    aead_open_raw,
+    aead_seal_raw,
+)
+from flint.net.kex import (
+    fill_secure_random,
+    hkdf_sha256,
+    is_all_zero,
+    secure_random_bytes,
+)
 from flint.net.relay import (
     NAT_DIRECT_IDLE_FALLBACK_MS,
     NAT_PUNCH_DEFAULT_TIMEOUT_MS,
@@ -60,7 +76,65 @@ comptime _INPUT_RING_MASK: Int = 255
 comptime _CHECKSUM_RING_CAP: Int = 256
 comptime _CHECKSUM_RING_MASK: Int = 255
 comptime _RB_WIRE_MAGIC: UInt32 = 0x50474746  # "FGGP"
+comptime _RB_AEAD_HEADER_BYTES: Int = 21  # magic(4) + session_token(8) + sender_id(1) + nonce(8)
+comptime _RB_AEAD_OVERHEAD_BYTES: Int = _RB_AEAD_HEADER_BYTES + AEAD_TAG_BYTES  # 37 bytes
+comptime _RB_MAX_REMOTE_TICK_DRIFT: Int = 256
 comptime DEFAULT_ROLLBACK_SESSION_TOKEN: UInt64 = 0x464C4E545F524235  # "FLNT_RB5"
+
+
+@always_inline
+def _rb_append_u32_le(mut buf: List[UInt8], v: UInt32):
+    buf.append(UInt8(v & 0xFF))
+    buf.append(UInt8((v >> 8) & 0xFF))
+    buf.append(UInt8((v >> 16) & 0xFF))
+    buf.append(UInt8((v >> 24) & 0xFF))
+
+
+@always_inline
+def _rb_append_u64_le(mut buf: List[UInt8], v: UInt64):
+    for i in range(8):
+        buf.append(UInt8((v >> UInt64(8 * i)) & 0xFF))
+
+
+def _rb_derive_token_from_secret(secret: List[UInt8]) -> UInt64:
+    var info_s = String("flint.net.v5 rollback token")
+    var info = List[UInt8](capacity=info_s.byte_length())
+    for i in range(info_s.byte_length()):
+        info.append(info_s.as_bytes()[i])
+    var okm = hkdf_sha256(List[UInt8](), secret, info, 8)
+    var tok = UInt64(0)
+    for i in range(8):
+        tok |= UInt64(okm[i]) << UInt64(8 * i)
+    if tok == UInt64(0):
+        tok = UInt64(1)
+    return tok
+
+
+def _rb_derive_pair_key(
+    secret: List[UInt8],
+    session_token: UInt64,
+    num_peers: Int,
+    src_peer: Int,
+    dst_peer: Int,
+) -> AeadKey:
+    """Derives a distinct ChaCha20-Poly1305 AEAD key for directed pair `(src_peer -> dst_peer)`."""
+    var salt = List[UInt8](capacity=12)
+    _rb_append_u64_le(salt, session_token)
+    _rb_append_u32_le(salt, UInt32(num_peers))
+    var ikm: List[UInt8]
+    if len(secret) > 0:
+        ikm = secret.copy()
+    else:
+        ikm = List[UInt8](capacity=16)
+        _rb_append_u64_le(ikm, session_token)
+        _rb_append_u64_le(ikm, session_token ^ UInt64(0x9E3779B97F4A7C15))
+    var info_s = String("flint.net.v5 rollback aead")
+    var info = List[UInt8](capacity=info_s.byte_length() + 2)
+    for i in range(info_s.byte_length()):
+        info.append(info_s.as_bytes()[i])
+    info.append(UInt8(src_peer & 0xFF))
+    info.append(UInt8(dst_peer & 0xFF))
+    return AeadKey.from_bytes(hkdf_sha256(salt, ikm, info, 32))
 
 
 trait RollbackInput(Deinitable, Copyable, ImplicitlyCopyable, Movable, Defaultable):
@@ -196,11 +270,13 @@ struct VisualSmoother(Copyable, ImplicitlyCopyable, Movable):
     var pos_offset: Vec3
     var rot_offset: Quat
     var half_life_rate: Float32
+    var corrections_recorded: Int
 
     def __init__(out self, decay_rate: Float32 = 18.0):
         self.pos_offset = Vec3(0.0, 0.0, 0.0)
         self.rot_offset = Quat.identity()
         self.half_life_rate = max(Float32(0.5), decay_rate)
+        self.corrections_recorded = 0
 
     def snap_if_exceeds(mut self, max_dist: Float32) -> Bool:
         """Clears residual visual offset immediately when a correction exceeds `max_dist` (teleport)."""
@@ -245,7 +321,20 @@ struct VisualSmoother(Copyable, ImplicitlyCopyable, Movable):
             self.pos_offset = Vec3(0.0, 0.0, 0.0)
             self.rot_offset = Quat.identity()
             return
-        self.pos_offset = prev_visual_pos - new_auth_pos
+        var pos_err = prev_visual_pos - new_auth_pos
+        var rot_dot = abs(
+            prev_visual_rot.x * new_auth_rot.x
+            + prev_visual_rot.y * new_auth_rot.y
+            + prev_visual_rot.z * new_auth_rot.z
+            + prev_visual_rot.w * new_auth_rot.w
+        )
+        # Zero-error ACK: do not clobber any in-flight smooth offset or trigger a spurious snap.
+        if (
+            pos_err.length_squared() <= Float32(1.0e-10)
+            and rot_dot >= Float32(0.999999)
+        ):
+            return
+        self.pos_offset = pos_err
         self.rot_offset = (
             prev_visual_rot * new_auth_rot.conjugate()
         ).normalized()
@@ -255,6 +344,7 @@ struct VisualSmoother(Copyable, ImplicitlyCopyable, Movable):
             self.pos_offset = Vec3(0.0, 0.0, 0.0)
             self.rot_offset = Quat.identity()
             return
+        self.corrections_recorded += 1
         if snap_threshold >= Float32(0.0):
             _ = self.snap_if_exceeds(snap_threshold)
 
@@ -352,8 +442,9 @@ struct RollbackSession[InputT: RollbackInput](Movable):
     var confirmed_hash: UInt64
     var local_scheduled_tick: Int
 
-    # 64-slot O(1) snapshot ring (`tick & 63`)
+    # 64-slot O(1) snapshot ring (`tick & 63`) + zero-alloc flat ECS rollback arena
     var snapshots: List[SnapshotRingSlot]
+    var ecs_arena: EcsRollbackArena
 
     # Per-peer confirmed & predicted input rings (`num_peers * 256`)
     var auth_inputs: List[Self.InputT]
@@ -387,11 +478,26 @@ struct RollbackSession[InputT: RollbackInput](Movable):
     var desync_detected: Bool
     var desync_tick: Int
     var desync_peer: Int
+    var resyncs_applied: Int
 
     # Reusable zero-alloc scratch buffers
     var tx_bit_writer: BitWriter
     var canon_writer: BitWriter
     var rx_views: List[DatagramView]
+
+    # Per-match ChaCha20-Poly1305 AEAD keys & anti-replay windows
+    var session_secret: List[UInt8]
+    var has_explicit_secret: Bool
+    var require_explicit_secret: Bool
+    var _crypto_ready: Bool
+    var peer_tx_keys: List[AeadKey]
+    var peer_rx_keys: List[AeadKey]
+    var peer_tx_nonce: List[UInt64]
+    var peer_rx_replay: List[ReplayWindow64]
+    var _tx_aead_scratch: List[UInt8]
+    var _rx_decrypt_scratch: List[UInt8]
+    var crypto_auth_failures: Int
+    var crypto_replay_drops: Int
 
     # Telemetry
     var rollback_count: Int
@@ -422,6 +528,18 @@ struct RollbackSession[InputT: RollbackInput](Movable):
     var punch_upgrades: Int
     var punch_fallbacks: Int
 
+    # Unified `.flrp` V4 replay & ghost recording
+    var replay_enabled: Bool
+    var replay_keyframe_interval: Int
+    var replay_last_recorded_tick: Int
+    var replay_stream: FlintReplayStream
+    var _replay_input_writer: BitWriter
+
+    @staticmethod
+    def generate_session_secret() raises -> List[UInt8]:
+        """Generates a fresh 32-byte per-match CSPRNG secret (`getrandom(2)`)."""
+        return secure_random_bytes(32)
+
     def __init__(
         out self,
         local_peer_id: Int,
@@ -432,15 +550,51 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         checksum_interval: Int = 8,
         record_full_hash_history: Bool = True,
         session_token: UInt64 = DEFAULT_ROLLBACK_SESSION_TOKEN,
+        session_secret: List[UInt8] = List[UInt8](),
+        require_secret: Bool = False,
     ):
         self.local_peer_id = local_peer_id
         self.num_peers = max(1, len(peer_endpoints))
         self.peer_endpoints = peer_endpoints.copy()
-        self.session_token = (
-            session_token
-            if session_token != UInt64(0)
-            else DEFAULT_ROLLBACK_SESSION_TOKEN
-        )
+        self.session_secret = List[UInt8]()
+        self.has_explicit_secret = False
+        self.require_explicit_secret = require_secret
+        self._crypto_ready = True
+        if len(session_secret) > 0:
+            # Explicit per-match secret supplied: enforce >= 16 non-zero bytes (fail closed).
+            if len(session_secret) < 16 or is_all_zero(session_secret):
+                self.session_token = UInt64(0)
+                self._crypto_ready = False
+            else:
+                self.session_secret = session_secret.copy()
+                self.has_explicit_secret = True
+                if (
+                    session_token == UInt64(0)
+                    or session_token == DEFAULT_ROLLBACK_SESSION_TOKEN
+                ):
+                    self.session_token = _rb_derive_token_from_secret(
+                        self.session_secret
+                    )
+                else:
+                    self.session_token = session_token
+        elif session_token == UInt64(0):
+            # Never fall back to hardcoded cleartext token when session_token == 0: sample CSPRNG secret.
+            var rand_secret = List[UInt8]()
+            if fill_secure_random(rand_secret, 32):
+                self.session_secret = rand_secret^
+                self.has_explicit_secret = True
+                self.session_token = _rb_derive_token_from_secret(
+                    self.session_secret
+                )
+            else:
+                self.session_token = UInt64(0)
+                self._crypto_ready = False
+        else:
+            # Legacy compatibility mode when caller supplies only a token (e.g. local tests).
+            # When `require_secret=True`, fail closed until `set_session_secret(...)` is called.
+            self.session_token = session_token
+            if require_secret:
+                self._crypto_ready = False
 
         self.input_delay_ticks = max(0, min(8, input_delay_ticks))
         self.max_rollback_ticks = max(
@@ -459,6 +613,7 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         )
         for _ in range(ROLLBACK_SNAPSHOT_RING):
             self.snapshots.append(SnapshotRingSlot())
+        self.ecs_arena = EcsRollbackArena(ring_capacity=ROLLBACK_SNAPSHOT_RING)
 
         var total_in_slots = self.num_peers * _INPUT_RING_CAP
         self.auth_inputs = List[Self.InputT](
@@ -508,10 +663,24 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self.desync_detected = False
         self.desync_tick = -1
         self.desync_peer = -1
+        self.resyncs_applied = 0
 
         self.tx_bit_writer = BitWriter(256)
         self.canon_writer = BitWriter(64)
         self.rx_views = List[DatagramView](capacity=64)
+
+        self.peer_tx_keys = List[AeadKey](length=self.num_peers, fill=AeadKey())
+        self.peer_rx_keys = List[AeadKey](length=self.num_peers, fill=AeadKey())
+        self.peer_tx_nonce = List[UInt64](length=self.num_peers, fill=UInt64(1))
+        self.peer_rx_replay = List[ReplayWindow64](
+            length=self.num_peers, fill=ReplayWindow64()
+        )
+        self._tx_aead_scratch = List[UInt8](capacity=ROLLBACK_PACKET_MTU_BYTES)
+        self._rx_decrypt_scratch = List[UInt8](
+            capacity=ROLLBACK_PACKET_MTU_BYTES
+        )
+        self.crypto_auth_failures = 0
+        self.crypto_replay_drops = 0
 
         self.rollback_count = 0
         self.resimulated_ticks = 0
@@ -540,11 +709,65 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self.punch_upgrades = 0
         self.punch_fallbacks = 0
 
+        self.replay_enabled = False
+        self.replay_keyframe_interval = 60
+        self.replay_last_recorded_tick = -1
+        self.replay_stream = FlintReplayStream()
+        self._replay_input_writer = BitWriter(64)
+
         # Pre-seed deterministic neutral inputs for initial delay ticks `[0 .. input_delay_ticks - 1]`
         var neutral_canon = self._canonicalize_input(Self.InputT())
         for p in range(self.num_peers):
             for t in range(self.input_delay_ticks):
                 self._store_auth_input(p, t, neutral_canon)
+        if self._crypto_ready:
+            self._derive_all_peer_keys()
+
+    def _derive_all_peer_keys(mut self):
+        for p in range(self.num_peers):
+            self.peer_tx_keys[p] = _rb_derive_pair_key(
+                self.session_secret,
+                self.session_token,
+                self.num_peers,
+                self.local_peer_id,
+                p,
+            )
+            self.peer_rx_keys[p] = _rb_derive_pair_key(
+                self.session_secret,
+                self.session_token,
+                self.num_peers,
+                p,
+                self.local_peer_id,
+            )
+            self.peer_tx_nonce[p] = UInt64(1)
+            self.peer_rx_replay[p].reset()
+
+    def set_require_secret(mut self, require: Bool = True):
+        """Enforces fail-closed AEAD: refuses TX/RX until a valid `>= 16`-byte per-match
+        secret has been configured via `__init__(..., session_secret=...)` or `set_session_secret`."""
+        self.require_explicit_secret = require
+        if require and not self.has_explicit_secret:
+            self._crypto_ready = False
+
+    def is_crypto_authenticated(self) -> Bool:
+        """Returns `True` iff AEAD keys are backed by an explicit or CSPRNG per-match secret
+        (rather than the legacy cleartext-token fallback)."""
+        return self._crypto_ready and self.has_explicit_secret
+
+    def set_session_secret(mut self, secret: List[UInt8]) -> Bool:
+        """Configures a per-match secret (>= 16 non-zero bytes) and re-derives per-direction AEAD keys."""
+        if len(secret) < 16 or is_all_zero(secret):
+            return False
+        self.session_secret = secret.copy()
+        self.has_explicit_secret = True
+        if (
+            self.session_token == UInt64(0)
+            or self.session_token == DEFAULT_ROLLBACK_SESSION_TOKEN
+        ):
+            self.session_token = _rb_derive_token_from_secret(self.session_secret)
+        self._crypto_ready = True
+        self._derive_all_peer_keys()
+        return True
 
     def enable_relay(
         mut self,
@@ -740,6 +963,90 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                     p, tick, h, self.remote_checksum_hash[r_idx]
                 )
 
+        if self.replay_enabled and tick > self.replay_last_recorded_tick:
+            self._record_confirmed_tick_to_replay(tick)
+
+    def _record_confirmed_tick_to_replay(mut self, tick: Int):
+        """Appends canonical confirmed per-peer inputs and periodic keyframes into `.flrp` V4."""
+        self._replay_input_writer.clear()
+        for p in range(self.num_peers):
+            var inp = self._predict_or_auth_input(p, tick)
+            inp.encode_bits(self._replay_input_writer)
+        self._replay_input_writer.flush_align()
+        var dt_sec = Float32(self.tick_dt_ms / 1000.0)
+        self.replay_stream.record_tick(dt_sec, self._replay_input_writer.data)
+        if (
+            self.replay_keyframe_interval > 0
+            and tick > 0
+            and (tick % self.replay_keyframe_interval) == 0
+        ):
+            var after_slot = (tick + 1) & ROLLBACK_SNAPSHOT_MASK
+            if self.snapshots[after_slot].tick == tick + 1:
+                self.replay_stream.add_keyframe(
+                    tick + 1, self.snapshots[after_slot].writer
+                )
+        self.replay_last_recorded_tick = tick
+
+    def begin_replay_recording[
+        WorldT: RollbackWorld
+    ](
+        mut self,
+        app_name: String,
+        world: WorldT,
+        keyframe_interval: Int = 60,
+        ghost_fps: Int = 10,
+        seed: UInt32 = 0,
+    ):
+        """Starts recording confirmed rollback ticks, keyframes, and per-peer ghost tracks into `.flrp` V4."""
+        var init_writer = BlobWriter()
+        world.save_snapshot(init_writer)
+        self.replay_stream.begin_recording(app_name, init_writer)
+        for p in range(self.num_peers):
+            _ = self.replay_stream.add_ghost_track(
+                GhostTrack("peer_" + String(p), ghost_fps, seed)
+            )
+        self.replay_keyframe_interval = max(0, keyframe_interval)
+        self.replay_last_recorded_tick = -1
+        self.replay_enabled = True
+
+    def record_replay_ghost_pose(
+        mut self, peer_id: Int, pos: Vec3, yaw: Float32
+    ):
+        """Records a player pose sample into peer `peer_id`'s `.flrp` V4 ghost track."""
+        if not self.replay_enabled:
+            return
+        if peer_id < 0 or peer_id >= self.replay_stream.ghost_track_count():
+            return
+        var t_sec = Float32(
+            Float64(self.current_tick) * (self.tick_dt_ms / 1000.0)
+        )
+        self.replay_stream.record_ghost_pose(peer_id, t_sec, pos, yaw)
+
+    def finish_replay_recording[
+        WorldT: RollbackWorld
+    ](mut self, world: WorldT) -> UInt64:
+        """Finalizes the `.flrp` V4 stream with the authoritative final state checksum."""
+        var final_writer = BlobWriter()
+        world.save_snapshot(final_writer)
+        var h = self.replay_stream.finish_recording(final_writer)
+        self.replay_enabled = False
+        return h
+
+    def export_replay_bytes(self) -> List[UInt8]:
+        """Returns LZ4-packed `.flrp` V4 binary bytes for storage or replay verification."""
+        return self.replay_stream.pack_bytes()
+
+    def export_ghost_hash(
+        self,
+        peer_id: Int = 0,
+        max_bytes: Int = MAX_GHOST_URL_BYTES,
+        quantized: Bool = True,
+    ) raises -> String:
+        """Exports a `<16 KB` shareable browser `#ghost=` hash (`peer_id < 0` exports all peers as V4)."""
+        return self.replay_stream.export_ghost_hash(
+            peer_id, max_bytes=max_bytes, quantized=quantized
+        )
+
     def _advance_confirmed_ticks(mut self):
         var min_peer = self.current_tick - 1
         for p in range(self.num_peers):
@@ -796,7 +1103,11 @@ struct RollbackSession[InputT: RollbackInput](Movable):
     def _broadcast_packet[TransT: NetTransport](
         mut self, mut transport: TransT, now_ms: Float64
     ):
-        if self.num_peers <= 1 or self.local_scheduled_tick < 0:
+        if (
+            self.num_peers <= 1
+            or self.local_scheduled_tick < 0
+            or not self._crypto_ready
+        ):
             return
 
         var head_t = self.local_scheduled_tick
@@ -848,8 +1159,10 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                     use_relay = True
                 self.peer_using_relay[dst_p] = use_relay
 
-            var eff_mtu = ROLLBACK_PACKET_MTU_BYTES - (
-                RELAY_HEADER_BYTES if use_relay else 0
+            var eff_pt_mtu = (
+                ROLLBACK_PACKET_MTU_BYTES
+                - _RB_AEAD_OVERHEAD_BYTES
+                - (RELAY_HEADER_BYTES if use_relay else 0)
             )
 
             # ACK-driven retransmission: start from peer's acked tick + 1 (or at least K redundant ticks)
@@ -867,16 +1180,14 @@ struct RollbackSession[InputT: RollbackInput](Movable):
             )
             var peer_next_needed = max(0, self.peer_confirmed_tick[dst_p] + 1)
 
+            # Encode plaintext body (authenticated & encrypted with ChaCha20-Poly1305 AEAD)
             self.tx_bit_writer.clear()
-            self.tx_bit_writer.write_u32(_RB_WIRE_MAGIC)
-            self.tx_bit_writer.write_u64(self.session_token)
-            self.tx_bit_writer.write_u8(UInt8(self.local_peer_id & 0xFF))
             self.tx_bit_writer.write_u16(pkt_seq)
             self.tx_bit_writer.write_u16(self.peer_last_seq[dst_p])
             self.tx_bit_writer.write_u32(UInt32(self.current_tick))
             self.tx_bit_writer.write_u32(UInt32(first_t))
             self.tx_bit_writer.write_u32(UInt32(peer_next_needed))
-            self.tx_bit_writer.write_u8(0)  # byte 29: patched with actual_count
+            self.tx_bit_writer.write_u8(0)  # byte 16: patched with actual_count
             self.tx_bit_writer.write_bool(self.peer_has_seq[dst_p])
             var has_ck = send_ck_tick >= 0 and send_ck_hash != 0
             self.tx_bit_writer.write_bool(has_ck)
@@ -889,15 +1200,41 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                 var saved_mark = self.tx_bit_writer.mark()
                 var inp = self._get_auth_input(self.local_peer_id, first_t + k)
                 inp.encode_bits(self.tx_bit_writer)
-                if k > 0 and self.tx_bit_writer.byte_length() > eff_mtu:
+                if k > 0 and self.tx_bit_writer.byte_length() > eff_pt_mtu:
                     self.tx_bit_writer.restore(saved_mark)
                     break
                 actual_count += 1
 
             self.tx_bit_writer.flush_align()
-            self.tx_bit_writer.data[29] = UInt8(actual_count & 0xFF)
+            self.tx_bit_writer.data[16] = UInt8(actual_count & 0xFF)
+
+            # Build AEAD packet: [magic(4) | token(8) | sender_id(1) | nonce(8)] (AAD) || ct || tag(16)
+            var nonce = self.peer_tx_nonce[dst_p]
+            self.peer_tx_nonce[dst_p] = nonce + 1
+            var pt_len = len(self.tx_bit_writer.data)
+            self._tx_aead_scratch.clear()
+            self._tx_aead_scratch.reserve(_RB_AEAD_OVERHEAD_BYTES + pt_len)
+            _rb_append_u32_le(self._tx_aead_scratch, _RB_WIRE_MAGIC)
+            _rb_append_u64_le(self._tx_aead_scratch, self.session_token)
+            self._tx_aead_scratch.append(UInt8(self.local_peer_id & 0xFF))
+            _rb_append_u64_le(self._tx_aead_scratch, nonce)
+            var n1 = UInt32(nonce & 0xFFFFFFFF)
+            var n2 = UInt32(nonce >> 32)
+            aead_seal_raw(
+                self.peer_tx_keys[dst_p],
+                UInt32(0),
+                n1,
+                n2,
+                Int(self._tx_aead_scratch.unsafe_ptr()),
+                _RB_AEAD_HEADER_BYTES,
+                Int(self.tx_bit_writer.data.unsafe_ptr()),
+                pt_len,
+                self._tx_aead_scratch,
+            )
+            _ = len(self.tx_bit_writer.data)
+            var inner_len = len(self._tx_aead_scratch)
+
             if use_relay:
-                var inner_len = len(self.tx_bit_writer.data)
                 self.relay_tx_scratch.resize(
                     unsafe_uninit_length=RELAY_HEADER_BYTES + inner_len
                 )
@@ -913,7 +1250,7 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                 _ = external_call["memcpy", Int](
                     Int(self.relay_tx_scratch.unsafe_ptr())
                     + RELAY_HEADER_BYTES,
-                    Int(self.tx_bit_writer.data.unsafe_ptr()),
+                    Int(self._tx_aead_scratch.unsafe_ptr()),
                     Int64(inner_len),
                 )
                 if transport.queue_send_raw(
@@ -926,19 +1263,20 @@ struct RollbackSession[InputT: RollbackInput](Movable):
             else:
                 if transport.queue_send_raw(
                     self.peer_endpoints[dst_p],
-                    Int(self.tx_bit_writer.data.unsafe_ptr()),
-                    len(self.tx_bit_writer.data),
+                    Int(self._tx_aead_scratch.unsafe_ptr()),
+                    inner_len,
                 ):
                     self.packets_sent += 1
                     self.direct_packets_sent += 1
+            _ = len(self._tx_aead_scratch)
 
         _ = transport.flush_sends()
 
     def poll_network[
         WorldT: RollbackWorld, TransT: NetTransport
     ](mut self, mut world: WorldT, mut transport: TransT, now_ms: Float64):
-        """Drains incoming UDP packets, triggers rollback re-simulation on mispredictions,
-        and advances confirmed tick checksums."""
+        """Drains incoming UDP packets, verifies ChaCha20-Poly1305 AEAD & replay window,
+        triggers rollback re-simulation on mispredictions, and advances confirmed tick checksums."""
         var earliest_mispredict = self.current_tick
 
         while True:
@@ -995,8 +1333,9 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                     continue
 
                 var is_relayed_rx = False
-                var pkt_token: UInt64
-                var sender_id: Int
+                var pkt_ptr = view.data_ptr
+                var pkt_len = view.length
+                var expected_src_peer = -1
 
                 if magic == RELAY_WIRE_MAGIC:
                     var parsed = RelayForwardHeader.parse_from_ptr(
@@ -1066,59 +1405,97 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                     ):
                         self.spoofed_packets_dropped += 1
                         continue
-                    reader = BitReader.from_raw_ptr(
-                        view.data_ptr + RELAY_HEADER_BYTES,
-                        view.length - RELAY_HEADER_BYTES,
-                    )
-                    var inner_magic = reader.read_u32()
-                    if reader.overflowed or inner_magic != _RB_WIRE_MAGIC:
-                        continue
-                    pkt_token = reader.read_u64()
-                    sender_id = Int(reader.read_u8())
-                    if reader.overflowed:
-                        continue
-                    if (
-                        pkt_token != self.session_token
-                        or sender_id != hdr.src_peer
-                    ):
-                        self.spoofed_packets_dropped += 1
-                        continue
+                    pkt_ptr = view.data_ptr + RELAY_HEADER_BYTES
+                    pkt_len = view.length - RELAY_HEADER_BYTES
+                    expected_src_peer = hdr.src_peer
                     is_relayed_rx = True
-                elif magic == _RB_WIRE_MAGIC:
-                    pkt_token = reader.read_u64()
-                    sender_id = Int(reader.read_u8())
-                    if reader.overflowed:
-                        continue
-                    if (
-                        pkt_token != self.session_token
-                        or sender_id < 0
-                        or sender_id >= self.num_peers
-                        or sender_id == self.local_peer_id
-                        or view.sender != self.peer_endpoints[sender_id]
-                    ):
-                        self.spoofed_packets_dropped += 1
-                        continue
-                else:
+                elif magic != _RB_WIRE_MAGIC:
                     continue
 
-                var pkt_seq = reader.read_u16()
-                var echo_seq = reader.read_u16()
-                var remote_sim_tick = Int(reader.read_u32())
-                var first_t = Int(reader.read_u32())
-                var peer_next_needed = Int(reader.read_u32())
-                var count = Int(reader.read_u8())
-                var has_echo = reader.read_bool()
-                var has_ck = reader.read_bool()
+                if not self._crypto_ready or pkt_len < _RB_AEAD_OVERHEAD_BYTES:
+                    self.spoofed_packets_dropped += 1
+                    continue
+
+                var hdr_r = BitReader.from_raw_ptr(
+                    pkt_ptr, _RB_AEAD_HEADER_BYTES
+                )
+                var inner_magic = hdr_r.read_u32()
+                var pkt_token = hdr_r.read_u64()
+                var sender_id = Int(hdr_r.read_u8())
+                var pkt_nonce = hdr_r.read_u64()
+                if hdr_r.overflowed or inner_magic != _RB_WIRE_MAGIC:
+                    self.spoofed_packets_dropped += 1
+                    continue
+
+                if (
+                    pkt_token != self.session_token
+                    or sender_id < 0
+                    or sender_id >= self.num_peers
+                    or sender_id == self.local_peer_id
+                    or (is_relayed_rx and sender_id != expected_src_peer)
+                    or (
+                        not is_relayed_rx
+                        and view.sender != self.peer_endpoints[sender_id]
+                    )
+                ):
+                    self.spoofed_packets_dropped += 1
+                    continue
+
+                if not self.peer_rx_replay[sender_id].would_accept(pkt_nonce):
+                    self.spoofed_packets_dropped += 1
+                    self.crypto_replay_drops += 1
+                    continue
+
+                var ct_len = pkt_len - _RB_AEAD_OVERHEAD_BYTES
+                var ct_ptr = pkt_ptr + _RB_AEAD_HEADER_BYTES
+                var tag_ptr = ct_ptr + ct_len
+                var n1 = UInt32(pkt_nonce & 0xFFFFFFFF)
+                var n2 = UInt32(pkt_nonce >> 32)
+                if not aead_open_raw(
+                    self.peer_rx_keys[sender_id],
+                    UInt32(0),
+                    n1,
+                    n2,
+                    pkt_ptr,
+                    _RB_AEAD_HEADER_BYTES,
+                    ct_ptr,
+                    ct_len,
+                    tag_ptr,
+                    self._rx_decrypt_scratch,
+                ):
+                    self.spoofed_packets_dropped += 1
+                    self.crypto_auth_failures += 1
+                    continue
+                self.peer_rx_replay[sender_id].record(pkt_nonce)
+
+                var pt_r = BitReader.from_raw_ptr(
+                    Int(self._rx_decrypt_scratch.unsafe_ptr()),
+                    len(self._rx_decrypt_scratch),
+                )
+                var pkt_seq = pt_r.read_u16()
+                var echo_seq = pt_r.read_u16()
+                var remote_sim_tick = Int(pt_r.read_u32())
+                var first_t = Int(pt_r.read_u32())
+                var peer_next_needed = Int(pt_r.read_u32())
+                var count = Int(pt_r.read_u8())
+                var has_echo = pt_r.read_bool()
+                var has_ck = pt_r.read_bool()
                 var ck_tick = -1
                 var ck_hash = UInt64(0)
                 if has_ck:
-                    ck_tick = Int(reader.read_u32())
-                    ck_hash = reader.read_u64()
+                    ck_tick = Int(pt_r.read_u32())
+                    ck_hash = pt_r.read_u64()
                 if (
-                    reader.overflowed
+                    pt_r.overflowed
                     or count < 1
                     or count > ROLLBACK_MAX_INPUTS_PER_PACKET
+                    or peer_next_needed < 0
+                    or peer_next_needed > self.local_scheduled_tick + 1
+                    or remote_sim_tick < self.current_tick - _RB_MAX_REMOTE_TICK_DRIFT
+                    or remote_sim_tick > self.current_tick + _RB_MAX_REMOTE_TICK_DRIFT
                 ):
+                    self.spoofed_packets_dropped += 1
+                    _ = len(self._rx_decrypt_scratch)
                     continue
 
                 self.packets_received += 1
@@ -1168,8 +1545,8 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                 for k in range(count):
                     var t = first_t + k
                     var decoded = Self.InputT()
-                    decoded.decode_bits(reader)
-                    if reader.overflowed:
+                    decoded.decode_bits(pt_r)
+                    if pt_r.overflowed:
                         break
                     if t <= self.peer_confirmed_tick[sender_id]:
                         continue
@@ -1189,6 +1566,8 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                             ):
                                 if t < earliest_mispredict:
                                     earliest_mispredict = t
+
+                _ = len(self._rx_decrypt_scratch)
 
                 while self._has_auth_input(
                     sender_id, self.peer_confirmed_tick[sender_id] + 1
@@ -1289,6 +1668,121 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self._advance_confirmed_ticks()
         return True
 
+    def export_resync_snapshot[
+        WorldT: RollbackWorld
+    ](self, world: WorldT, tick: Int = -1) -> ResyncSnapshot:
+        """Builds an authoritative `ResyncSnapshot` for desync recovery at `tick` (default `current_tick`)."""
+        var target_tick = self.current_tick if tick < 0 else tick
+        var slot = target_tick & ROLLBACK_SNAPSHOT_MASK
+        var snap = ResyncSnapshot(tick=target_tick)
+        if self.snapshots[slot].tick == target_tick and len(
+            self.snapshots[slot].writer.data
+        ) > 0:
+            snap.raw_payload = self.snapshots[slot].writer.data.copy()
+            snap.state_hash = hash_list(snap.raw_payload)
+        else:
+            var w = BlobWriter()
+            world.save_snapshot(w)
+            snap.raw_payload = w.data.copy()
+            snap.state_hash = hash_list(snap.raw_payload)
+        if snap.state_hash == 0:
+            snap.state_hash = 1
+        return snap^
+
+    def apply_resync_snapshot[
+        WorldT: RollbackWorld
+    ](mut self, snap: ResyncSnapshot, mut world: WorldT) -> Bool:
+        """Applies an authoritative `ResyncSnapshot`, restores `world`, clears `desync_detected`, and aligns ticks."""
+        if len(snap.raw_payload) == 0 or snap.tick < 0:
+            return False
+        var computed = hash_list(snap.raw_payload)
+        if computed == 0:
+            computed = 1
+        if snap.state_hash != 0 and snap.state_hash != computed:
+            return False
+        world.load_snapshot(
+            Int(snap.raw_payload.unsafe_ptr()), len(snap.raw_payload)
+        )
+        self.current_tick = snap.tick
+        self.confirmed_tick = max(self.confirmed_tick, snap.tick - 1)
+        self.confirmed_hash = computed
+        var slot = snap.tick & ROLLBACK_SNAPSHOT_MASK
+        self.snapshots[slot].writer.clear()
+        self.snapshots[slot].writer.data.reserve(len(snap.raw_payload))
+        for i in range(len(snap.raw_payload)):
+            self.snapshots[slot].writer.data.append(snap.raw_payload[i])
+        self.snapshots[slot].tick = snap.tick
+        self.snapshots[slot].state_hash = computed
+        var c_slot = max(0, snap.tick - 1) & _CHECKSUM_RING_MASK
+        self.local_checksum_tick[c_slot] = max(0, snap.tick - 1)
+        self.local_checksum_hash[c_slot] = computed
+        self.desync_detected = False
+        self.desync_tick = -1
+        self.desync_peer = -1
+        self.resyncs_applied += 1
+        return True
+
+    def capture_ecs_frame(
+        mut self,
+        tick: Int,
+        entities: List[EcsRollbackEntitySlot],
+        raw_src_addr: Int = 0,
+        raw_len: Int = 0,
+    ) -> UInt64:
+        """Captures flat ECS state into `self.ecs_arena` (zero heap allocs) and records tick checksum."""
+        var h = self.ecs_arena.capture_tick(tick, entities, raw_src_addr, raw_len)
+        var c_slot = max(0, tick) & _CHECKSUM_RING_MASK
+        self.local_checksum_tick[c_slot] = tick
+        self.local_checksum_hash[c_slot] = h
+        return h
+
+    def restore_ecs_frame(
+        mut self,
+        tick: Int,
+        mut out_entities: List[EcsRollbackEntitySlot],
+        raw_dst_addr: Int = 0,
+        raw_dst_cap: Int = 0,
+    ) -> Bool:
+        """Restores flat ECS state at `tick` from `self.ecs_arena` without heap allocation."""
+        return self.ecs_arena.restore_tick(tick, out_entities, raw_dst_addr, raw_dst_cap)
+
+    def verify_remote_ecs_checksum(mut self, tick: Int, remote_hash: UInt64) -> Bool:
+        """Verifies remote ECS checksum against `self.ecs_arena`, propagating desync flags to the session."""
+        var ok = self.ecs_arena.verify_checksum(tick, remote_hash)
+        if not ok:
+            self.desync_detected = True
+            if self.desync_tick < 0 or tick < self.desync_tick:
+                self.desync_tick = tick
+        return ok
+
+    def export_ecs_resync_bytes(self, tick: Int) -> List[UInt8]:
+        """Exports an authoritative `ResyncSnapshot` from `self.ecs_arena` encoded for wire transfer."""
+        return self.ecs_arena.build_resync_snapshot(tick).encode_bytes()
+
+    def ingest_ecs_resync_bytes(
+        mut self,
+        data: List[UInt8],
+        mut out_entities: List[EcsRollbackEntitySlot],
+        raw_dst_addr: Int = 0,
+        raw_dst_cap: Int = 0,
+    ) -> Bool:
+        """Decodes and applies an authoritative `ResyncSnapshot` directly into `self.ecs_arena` and clears desync."""
+        var dec = ResyncSnapshot.decode_bytes(data)
+        if not dec[0]:
+            return False
+        var ok = self.ecs_arena.apply_resync_snapshot(
+            dec[1], out_entities, raw_dst_addr, raw_dst_cap
+        )
+        if ok:
+            self.current_tick = dec[1].tick
+            self.confirmed_tick = max(self.confirmed_tick, dec[1].tick - 1)
+            self.confirmed_hash = dec[1].state_hash
+            self.desync_detected = False
+            self.desync_tick = -1
+            self.desync_peer = -1
+            self.resyncs_applied += 1
+        return ok
+
 
 # ============================================================================
 # Concrete `PhysicsWorld` -> `RollbackWorld` Conformance (`PhysicsRollbackAdapter`)
@@ -1366,7 +1860,7 @@ struct PhysicsRollbackAdapter(RollbackWorld):
     ) -> PhysicsRollbackAdapter:
         """Builds a walled rigid-body arena populated with player spheres and shared
         colliding dynamic boxes & spheres for deterministic multi-peer rollback."""
-        var pw = PhysicsWorld(gravity=Float32(-9.81))
+        var pw = PhysicsWorld(gravity=Float32(9.81))
         pw.settings.force_serial = True
 
         # Static arena floor + 4 containment walls
@@ -1510,3 +2004,383 @@ struct PhysicsRollbackAdapter(RollbackWorld):
                 )
 
         self.world.step(self.fixed_dt)
+
+
+# ============================================================================
+# v6 Zero-Alloc `EcsRollbackArena`, `ResyncSnapshot` & `ClockPacer`
+# ============================================================================
+
+comptime RESYNC_SNAPSHOT_MAGIC: UInt32 = 0x53524C46  # "FLRS"
+comptime RESYNC_SNAPSHOT_VERSION: UInt32 = 1
+
+
+@fieldwise_init
+struct EcsRollbackEntitySlot(Copyable, ImplicitlyCopyable, Movable):
+    """Flat POD per-entity ECS transform + physics + combat rollback snapshot slot."""
+    var entity_id: Int
+    var pos: Vec3
+    var vel: Vec3
+    var rot: Quat
+    var ang_vel: Vec3
+    var hp: Float32
+    var poise: Float32
+    var team: Int
+    var state_flags: UInt32
+    var active: Bool
+
+    def __init__(out self):
+        self.entity_id = -1
+        self.pos = Vec3()
+        self.vel = Vec3()
+        self.rot = Quat.identity()
+        self.ang_vel = Vec3()
+        self.hp = Float32(100.0)
+        self.poise = Float32(50.0)
+        self.team = 0
+        self.state_flags = 0
+        self.active = False
+
+    def hash64(self) -> UInt64:
+        var h = mix64(UInt64(self.entity_id) ^ (UInt64(1 if self.active else 0) << 63))
+        h = mix64(h ^ (UInt64(f32_bits(self.pos.x)) | (UInt64(f32_bits(self.pos.y)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.pos.z)) | (UInt64(f32_bits(self.vel.x)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.vel.y)) | (UInt64(f32_bits(self.vel.z)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.rot.x)) | (UInt64(f32_bits(self.rot.y)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.rot.z)) | (UInt64(f32_bits(self.rot.w)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.ang_vel.x)) | (UInt64(f32_bits(self.ang_vel.y)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.ang_vel.z)) | (UInt64(f32_bits(self.hp)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.poise)) | (UInt64(self.state_flags) << 32)))
+        return mix64(h ^ UInt64(self.team))
+
+
+struct ResyncSnapshot(Copyable, Movable):
+    """Authoritative full-state snapshot transmitted to recover from a rollback checksum desync."""
+    var tick: Int
+    var state_hash: UInt64
+    var entities: List[EcsRollbackEntitySlot]
+    var raw_payload: List[UInt8]
+
+    def __init__(out self, tick: Int = -1, state_hash: UInt64 = 0):
+        self.tick = tick
+        self.state_hash = state_hash
+        self.entities = List[EcsRollbackEntitySlot]()
+        self.raw_payload = List[UInt8]()
+
+    def encode_bytes(self) -> List[UInt8]:
+        var w = BlobWriter()
+        w.u32(RESYNC_SNAPSHOT_MAGIC)
+        w.u32(RESYNC_SNAPSHOT_VERSION)
+        w.u64(UInt64(self.tick))
+        w.u64(self.state_hash)
+        w.u32(UInt32(len(self.entities)))
+        for i in range(len(self.entities)):
+            var e = self.entities[i]
+            w.u64(UInt64(e.entity_id))
+            w.f32(e.pos.x)
+            w.f32(e.pos.y)
+            w.f32(e.pos.z)
+            w.f32(e.vel.x)
+            w.f32(e.vel.y)
+            w.f32(e.vel.z)
+            w.f32(e.rot.x)
+            w.f32(e.rot.y)
+            w.f32(e.rot.z)
+            w.f32(e.rot.w)
+            w.f32(e.ang_vel.x)
+            w.f32(e.ang_vel.y)
+            w.f32(e.ang_vel.z)
+            w.f32(e.hp)
+            w.f32(e.poise)
+            w.u32(UInt32(e.team))
+            w.u32(e.state_flags)
+            w.u8(UInt8(1 if e.active else 0))
+        w.u32(UInt32(len(self.raw_payload)))
+        for i in range(len(self.raw_payload)):
+            w.u8(self.raw_payload[i])
+        return w.data.copy()
+
+    @staticmethod
+    def decode_bytes(data: List[UInt8]) -> Tuple[Bool, Self]:
+        var out = Self()
+        if len(data) < 32:
+            return (False, out^)
+        var r = SnapshotReader(Int(data.unsafe_ptr()), len(data))
+        var magic = r.u32()
+        var ver = r.u32()
+        if magic != RESYNC_SNAPSHOT_MAGIC or ver != RESYNC_SNAPSHOT_VERSION:
+            return (False, out^)
+        out.tick = r.integer()
+        out.state_hash = r.u64()
+        var ent_n = Int(r.u32())
+        if r.failed or ent_n < 0 or ent_n > 65536:
+            return (False, out^)
+        out.entities.reserve(ent_n)
+        for _ in range(ent_n):
+            var e = EcsRollbackEntitySlot()
+            e.entity_id = r.integer()
+            e.pos = r.vec3()
+            e.vel = r.vec3()
+            e.rot = r.quat()
+            e.ang_vel = r.vec3()
+            e.hp = r.f32()
+            e.poise = r.f32()
+            e.team = Int(r.u32())
+            e.state_flags = r.u32()
+            e.active = r.boolean()
+            if r.failed:
+                return (False, out^)
+            out.entities.append(e)
+        var raw_n = Int(r.u32())
+        if r.failed or raw_n < 0 or r.offset + raw_n > r.length:
+            return (False, out^)
+        out.raw_payload.reserve(raw_n)
+        for _ in range(raw_n):
+            out.raw_payload.append(r.u8())
+        _ = len(data)
+        return (not r.failed, out^)
+
+
+struct EcsRollbackArena(Movable):
+    """Pre-allocated zero-heap-allocation-per-tick ring of flat ECS transform/physics/combat snapshots
+    with automatic checksum verification and authoritative `ResyncSnapshot` recovery."""
+    var ring_capacity: Int
+    var max_entities: Int
+    var raw_slot_capacity: Int
+    var slot_ticks: List[Int]
+    var slot_entity_counts: List[Int]
+    var slot_raw_lengths: List[Int]
+    var slot_hashes: List[UInt64]
+    var entities_flat: List[EcsRollbackEntitySlot]
+    var raw_flat: List[UInt8]
+    var heap_allocs_per_tick: Int
+    var captures_performed: Int
+    var restores_performed: Int
+    var desync_detected: Bool
+    var desync_tick: Int
+    var desync_count: Int
+    var resyncs_applied: Int
+
+    def __init__(
+        out self,
+        ring_capacity: Int = ROLLBACK_SNAPSHOT_RING,
+        max_entities: Int = 128,
+        raw_slot_capacity: Int = 4096,
+    ):
+        self.ring_capacity = max(2, ring_capacity)
+        self.max_entities = max(1, max_entities)
+        self.raw_slot_capacity = max(64, raw_slot_capacity)
+        self.slot_ticks = List[Int](length=self.ring_capacity, fill=-1)
+        self.slot_entity_counts = List[Int](length=self.ring_capacity, fill=0)
+        self.slot_raw_lengths = List[Int](length=self.ring_capacity, fill=0)
+        self.slot_hashes = List[UInt64](length=self.ring_capacity, fill=UInt64(0))
+        self.entities_flat = List[EcsRollbackEntitySlot](
+            length=self.ring_capacity * self.max_entities,
+            fill=EcsRollbackEntitySlot(),
+        )
+        self.raw_flat = List[UInt8](
+            length=self.ring_capacity * self.raw_slot_capacity,
+            fill=UInt8(0),
+        )
+        self.heap_allocs_per_tick = 0
+        self.captures_performed = 0
+        self.restores_performed = 0
+        self.desync_detected = False
+        self.desync_tick = -1
+        self.desync_count = 0
+        self.resyncs_applied = 0
+
+    @always_inline
+    def _slot_index(self, tick: Int) -> Int:
+        var m = tick % self.ring_capacity
+        return m if m >= 0 else (m + self.ring_capacity)
+
+    def capture_tick(
+        mut self,
+        tick: Int,
+        entities: List[EcsRollbackEntitySlot],
+        raw_src_addr: Int = 0,
+        raw_len: Int = 0,
+    ) -> UInt64:
+        """Captures flat ECS entity & optional raw column bytes into the pre-allocated ring with zero heap allocation."""
+        var slot = self._slot_index(tick)
+        var base = slot * self.max_entities
+        var n = min(len(entities), self.max_entities)
+        var h = mix64(UInt64(tick) ^ UInt64(n))
+        for i in range(n):
+            var e = entities[i]
+            self.entities_flat[base + i] = e
+            h = mix64(h ^ e.hash64())
+        self.slot_entity_counts[slot] = n
+
+        var clamped_raw = 0
+        if raw_src_addr != 0 and raw_len > 0:
+            clamped_raw = min(raw_len, self.raw_slot_capacity)
+            var raw_base = slot * self.raw_slot_capacity
+            _ = external_call["memcpy", Int](
+                Int(self.raw_flat.unsafe_ptr()) + raw_base,
+                raw_src_addr,
+                clamped_raw,
+            )
+            for b in range(clamped_raw):
+                h = mix64(h ^ (UInt64(self.raw_flat[raw_base + b]) + UInt64(b)))
+        self.slot_raw_lengths[slot] = clamped_raw
+        if h == 0:
+            h = 1
+        self.slot_ticks[slot] = tick
+        self.slot_hashes[slot] = h
+        self.captures_performed += 1
+        return h
+
+    def restore_tick(
+        mut self,
+        tick: Int,
+        mut out_entities: List[EcsRollbackEntitySlot],
+        raw_dst_addr: Int = 0,
+        raw_dst_cap: Int = 0,
+    ) -> Bool:
+        """Restores flat ECS entity state from `tick` in-place (zero allocation when `out_entities` has capacity >= count)."""
+        var slot = self._slot_index(tick)
+        if self.slot_ticks[slot] != tick:
+            return False
+        var n = self.slot_entity_counts[slot]
+        var base = slot * self.max_entities
+        out_entities.clear()
+        for i in range(n):
+            out_entities.append(self.entities_flat[base + i])
+        var rlen = self.slot_raw_lengths[slot]
+        if raw_dst_addr != 0 and rlen > 0 and raw_dst_cap >= rlen:
+            var raw_base = slot * self.raw_slot_capacity
+            _ = external_call["memcpy", Int](
+                raw_dst_addr,
+                Int(self.raw_flat.unsafe_ptr()) + raw_base,
+                rlen,
+            )
+        self.restores_performed += 1
+        return True
+
+    def tick_checksum(self, tick: Int) -> UInt64:
+        var slot = self._slot_index(tick)
+        if self.slot_ticks[slot] != tick:
+            return UInt64(0)
+        return self.slot_hashes[slot]
+
+    def verify_checksum(mut self, tick: Int, remote_hash: UInt64) -> Bool:
+        """Compares local ring checksum at `tick` against `remote_hash`, flagging `desync_detected` on mismatch."""
+        var local_h = self.tick_checksum(tick)
+        if local_h == 0 or remote_hash == 0:
+            return True
+        if local_h != remote_hash:
+            self.desync_detected = True
+            if self.desync_tick < 0 or tick < self.desync_tick:
+                self.desync_tick = tick
+            self.desync_count += 1
+            return False
+        return True
+
+    def build_resync_snapshot(self, tick: Int) -> ResyncSnapshot:
+        """Exports a serializable `ResyncSnapshot` from the authoritative ring slot at `tick`."""
+        var snap = ResyncSnapshot(tick=tick)
+        var slot = self._slot_index(tick)
+        if self.slot_ticks[slot] != tick:
+            return snap^
+        snap.state_hash = self.slot_hashes[slot]
+        var n = self.slot_entity_counts[slot]
+        var base = slot * self.max_entities
+        snap.entities.reserve(n)
+        for i in range(n):
+            snap.entities.append(self.entities_flat[base + i])
+        var rlen = self.slot_raw_lengths[slot]
+        var raw_base = slot * self.raw_slot_capacity
+        snap.raw_payload.reserve(rlen)
+        for b in range(rlen):
+            snap.raw_payload.append(self.raw_flat[raw_base + b])
+        return snap^
+
+    def apply_resync_snapshot(
+        mut self,
+        snap: ResyncSnapshot,
+        mut out_entities: List[EcsRollbackEntitySlot],
+        raw_dst_addr: Int = 0,
+        raw_dst_cap: Int = 0,
+    ) -> Bool:
+        """Applies an authoritative `ResyncSnapshot` to the arena and `out_entities`, clearing `desync_detected`."""
+        if snap.tick < 0:
+            return False
+        var raw_addr = (
+            Int(snap.raw_payload.unsafe_ptr()) if len(snap.raw_payload) > 0 else 0
+        )
+        var computed = self.capture_tick(
+            snap.tick, snap.entities, raw_addr, len(snap.raw_payload)
+        )
+        _ = len(snap.raw_payload)
+        if snap.state_hash != 0 and snap.state_hash != computed:
+            return False
+        var ok = self.restore_tick(snap.tick, out_entities, raw_dst_addr, raw_dst_cap)
+        if ok:
+            self.desync_detected = False
+            self.desync_tick = -1
+            self.resyncs_applied += 1
+        return ok
+
+
+struct ClockPacer(Copyable, ImplicitlyCopyable, Movable):
+    """Adaptive client-server input-clock drift pacer keeping client inputs within target server buffer."""
+    var target_buffer_ticks: Float32
+    var ema_drift_ticks: Float32
+    var ema_alpha: Float32
+    var max_scale_delta: Float32
+    var stall_threshold_ticks: Float32
+    var catchup_threshold_ticks: Float32
+    var time_scale: Float32
+    var samples: Int
+
+    def __init__(
+        out self,
+        target_buffer_ticks: Float32 = 2.0,
+        ema_alpha: Float32 = 0.15,
+        max_scale_delta: Float32 = 0.05,
+        stall_threshold_ticks: Float32 = 3.0,
+        catchup_threshold_ticks: Float32 = -2.0,
+    ):
+        self.target_buffer_ticks = max(Float32(0.0), target_buffer_ticks)
+        self.ema_drift_ticks = Float32(0.0)
+        self.ema_alpha = max(Float32(0.01), min(Float32(1.0), ema_alpha))
+        self.max_scale_delta = max(Float32(0.005), min(Float32(0.25), max_scale_delta))
+        self.stall_threshold_ticks = max(Float32(0.5), stall_threshold_ticks)
+        self.catchup_threshold_ticks = min(Float32(-0.5), catchup_threshold_ticks)
+        self.time_scale = Float32(1.0)
+        self.samples = 0
+
+    def observe_server_tick(
+        mut self,
+        local_tick: Int,
+        server_tick: Int,
+        rtt_ms: Float64,
+        tick_dt_ms: Float64 = 16.6666667,
+    ) -> Float32:
+        """Updates smoothed drift error `(local_lead - desired_lead)` and returns recommended `time_scale`."""
+        var safe_dt = max(1.0, tick_dt_ms)
+        var one_way_ticks = Float32(max(0.0, rtt_ms) * 0.5 / safe_dt)
+        var desired_local = Float32(server_tick) + one_way_ticks + self.target_buffer_ticks
+        var drift = Float32(local_tick) - desired_local
+        if self.samples == 0:
+            self.ema_drift_ticks = drift
+        else:
+            self.ema_drift_ticks = (
+                self.ema_drift_ticks * (Float32(1.0) - self.ema_alpha)
+                + drift * self.ema_alpha
+            )
+        self.samples += 1
+        # Positive drift = client too far ahead -> slow down (< 1.0). Negative = behind -> speed up (> 1.0).
+        var raw_adj = -self.ema_drift_ticks * Float32(0.02)
+        var clamped = max(-self.max_scale_delta, min(self.max_scale_delta, raw_adj))
+        self.time_scale = Float32(1.0) + clamped
+        return self.time_scale
+
+    def recommended_step_delta(self) -> Int:
+        """Returns `-1` (skip/stall 1 tick), `0` (normal), or `+1` (run 1 catch-up tick)."""
+        if self.ema_drift_ticks >= self.stall_threshold_ticks:
+            return -1
+        if self.ema_drift_ticks <= self.catchup_threshold_ticks:
+            return 1
+        return 0

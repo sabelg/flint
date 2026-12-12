@@ -17,11 +17,19 @@ Architecture:
 """
 from flint.render.spirv import (
     AaaSpirvModule,
+    DECORATION_BINDING,
+    DECORATION_DESCRIPTOR_SET,
+    DIM_2D,
     MODEL_GL_COMPUTE,
     MODEL_VERTEX,
     MODEL_FRAGMENT,
+    OP_DECORATE,
+    OP_TYPE_IMAGE,
+    OP_TYPE_POINTER,
+    OP_VARIABLE,
     STORAGE_INPUT,
     STORAGE_OUTPUT,
+    STORAGE_UNIFORM_CONSTANT,
     OP_LOAD,
     OP_STORE,
     emit,
@@ -32,7 +40,9 @@ comptime BIND_AAA_VERTICES: Int = 0      # AAA_VERTEX_WORDS (12) per vertex
 comptime BIND_AAA_INDICES: Int = 1       # 3 UInt32s per triangle
 comptime BIND_AAA_MESHLETS: Int = 2      # AAA_MESHLET_WORDS (12) per meshlet
 comptime BIND_AAA_INSTANCES: Int = 3     # AAA_INSTANCE_WORDS (40) per instance (cur Mat4 + prev Mat4 + meshlet/skin range)
-comptime BIND_AAA_MATERIALS: Int = 4     # AAA_MATERIAL_WORDS (24) per enterprise BSDF material
+comptime BIND_AAA_MATERIALS: Int = 4     # AAA_MATERIAL_WORDS (28) per enterprise BSDF material
+comptime AAA_VIS_MATERIAL_WORDS: Int = 28
+comptime IMAGE_FORMAT_R32F: UInt32 = 3   # SPIR-V Image Format R32f (mandatory core Vulkan storage image format)
 comptime BIND_AAA_INDIRECT: Int = 5      # Word 0 = atomic draw count; Word 4+ = VkDrawIndirectCommand[N] (4 words each)
 comptime BIND_AAA_GLOBALS: Int = 6       # Camera basis, ViewProj, Light, VSM matrix, SH9 irradiance, flags
 comptime BIND_AAA_HDR_OUT: Int = 7       # Linear RGBA32F (4 floats/pixel) HDR resolve buffer + moments
@@ -190,6 +200,44 @@ def emit_mat4_mul_point(
     return (rx, ry, rz, rw)
 
 
+comptime AAA_GLOBALS_WIND_WORD: Int = 610
+comptime AAA_INSTANCE_WIND_SHIFT: Int = 24
+
+
+def emit_instance_point(
+    mut s: AaaSpirvModule,
+    b_instances: UInt32,
+    b_globals: UInt32,
+    b_verts: UInt32,
+    inst_base: UInt32,
+    v_base: UInt32,
+    px: UInt32,
+    py: UInt32,
+    pz: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
+    """A vertex in world space: the instance's matrix, then wind sway."""
+    var wp = emit_mat4_mul_point(s, b_instances, inst_base, px, py, pz)
+    var w8 = s.bit_and(s.shr(s.load_word(b_instances, s.iadd(inst_base, s.uint(34))), s.uint(UInt32(AAA_INSTANCE_WIND_SHIFT))), s.uint(0xFF))
+    var weight = s.nclamp(s.load_float(b_verts, s.iadd(v_base, s.uint(10))), s.float(0.0), s.float(1.0))
+    var k = s.fmul(s.fmul(s.float_from_uint(w8), s.float(1.0 / 255.0)), weight)
+    var g = UInt32(AAA_GLOBALS_WIND_WORD)
+    var t = s.load_float(b_globals, s.uint(g))
+    var dx = s.load_float(b_globals, s.uint(g + 1))
+    var dz = s.load_float(b_globals, s.uint(g + 2))
+    var amp = s.load_float(b_globals, s.uint(g + 3))
+    var hz = s.load_float(b_globals, s.uint(g + 4))
+    var gust = s.load_float(b_globals, s.uint(g + 5))
+    var along = s.fma(wp[0], dx, s.fmul(wp[2], dz))
+    var ph = s.fsub(s.fmul(t, s.fmul(hz, s.float(6.2831853))), s.fmul(along, s.float(0.35)))
+    var wave = s.fma(s.fsin(ph), s.float(0.55), s.fmul(s.fsin(s.fadd(s.fmul(ph, s.float(2.37)), s.fmul(wp[0], s.float(0.9)))), s.float(0.2)))
+    var gust_w = s.fmul(gust, s.fma(s.fsin(s.fsub(s.fmul(t, s.float(0.7)), s.fmul(along, s.float(0.05)))), s.float(0.5), s.float(0.5)))
+    var off = s.fmul(s.fmul(amp, k), s.fadd(s.fadd(wave, s.float(0.35)), gust_w))
+    var nx = s.fma(dx, off, wp[0])
+    var nz = s.fma(dz, off, wp[2])
+    var ny = s.fsub(wp[1], s.fmul(s.fmul(off, off), s.fmul(k, s.float(0.3))))
+    return (nx, ny, nz, wp[3])
+
+
 def emit_mat4_mul_dir(
     mut s: AaaSpirvModule,
     buf: UInt32,
@@ -296,6 +344,9 @@ def meshlet_cull_shader() -> List[UInt32]:
     # Skip alpha-masked instances (`bit 17` of `w39`); they draw in the dedicated Two-Bucket alpha-cutout pass!
     var inst_w39 = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
     s.return_if(s.ine(s.bit_and(inst_w39, s.uint(0x00020000)), s.uint(0)))
+    # Check `bit 16` of `w34` (`is_skinned`): skeletal deformation can move vertices outside bind-pose bounds & normal cones!
+    var inst_w34 = s.load_word(b_instances, s.iadd(inst_base, s.uint(34)))
+    var is_skinned = s.ine(s.bit_and(inst_w34, s.uint(0x00010000)), s.uint(0))
     var ml_base = s.imul(ml_id, s.uint(12))
     var lcx = s.load_float(b_meshlets, ml_base)
     var lcy = s.load_float(b_meshlets, s.iadd(ml_base, s.uint(1)))
@@ -311,7 +362,9 @@ def meshlet_cull_shader() -> List[UInt32]:
 
     var uscale = s.load_float(b_instances, s.iadd(inst_base, s.uint(35)))
     var wc = emit_mat4_mul_point(s, b_instances, inst_base, lcx, lcy, lcz)
-    var wrad = s.fmul(lrad, uscale)
+    var wrad_base = s.fmul(lrad, uscale)
+    # Conservatively inflate skinned meshlet bounding spheres so animated limbs never pop at frustum/Hi-Z edges
+    var wrad = s.select_f(is_skinned, s.nmax(s.fmul(wrad_base, s.float(2.5)), s.fmul(uscale, s.float(1.5))), wrad_base)
 
     var cam_x = s.load_float(b_globals, s.uint(32))
     var cam_y = s.load_float(b_globals, s.uint(33))
@@ -335,20 +388,21 @@ def meshlet_cull_shader() -> List[UInt32]:
     var dist = s.fsqrt(s.nmax(s.float(1e-8), emit_vec3_dot(s, rx, ry, rz, rx, ry, rz)))
     var vz = emit_vec3_dot(s, rx, ry, rz, fwd_x, fwd_y, fwd_z)
 
+    var ortho = s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0))
+
     # 0. Continuous QEM Meshlet Hierarchy Cut & Cone/Frustum tests (Phase 1 only)
     s.begin_if(is_p1)
     var h_self = s.bit_and(lod_err_pack, s.uint(0xFFFF))
     var h_parent = s.shr(lod_err_pack, s.uint(16))
     var self_err = _emit_uf16_to_f32(s, h_self)
     var parent_err = _emit_uf16_to_f32(s, h_parent)
-    var inst_ox = s.load_float(b_instances, s.iadd(inst_base, s.uint(12)))
-    var inst_oy = s.load_float(b_instances, s.iadd(inst_base, s.uint(13)))
-    var inst_oz = s.load_float(b_instances, s.iadd(inst_base, s.uint(14)))
-    var io_dx = s.fsub(inst_ox, cam_x)
-    var io_dy = s.fsub(inst_oy, cam_y)
-    var io_dz = s.fsub(inst_oz, cam_z)
-    var d_inst = s.nmax(near_z, s.fsqrt(s.nmax(s.float(1e-8), emit_vec3_dot(s, io_dx, io_dy, io_dz, io_dx, io_dy, io_dz))))
-    var px_per_m = s.fdiv(s.fmul(uscale, scr_h), s.nmax(s.float(1e-5), s.fmul(s.float(2.0), s.fmul(d_inst, tan_y))))
+    var safe_near = s.nmax(near_z, s.float(1e-4))
+    var d_meshlet = s.nmax(safe_near, s.fsub(dist, wrad))
+    var safe_uscale = s.nmax(s.float(1e-5), s.fabs(uscale))
+    var px_per_m = s.fdiv(
+        s.fmul(safe_uscale, scr_h),
+        s.nmax(s.float(1e-5), s.fmul(s.float(2.0), s.fmul(s.select_f(ortho, s.float(1.0), d_meshlet), tan_y))),
+    )
     var e_max = s.select_f(
         s.fgt(max_lod_px, s.float(0.0)),
         s.fdiv(max_lod_px, s.nmax(s.float(1e-5), px_per_m)),
@@ -358,8 +412,13 @@ def meshlet_cull_shader() -> List[UInt32]:
     var too_fine = s.logical_and(s.flt(parent_err, s.float(65000.0)), s.fge(e_max, parent_err))
     s.return_if(s.logical_or(too_coarse, too_fine))
 
-    # 1. Backface normal-cone cull
-    s.begin_if(s.logical_and(s.ine(enable_cone, s.uint(0)), s.flt(cone_sin, s.float(1.5))))
+    # 1. Backface normal-cone cull (bypassed for skinned instances whose triangles rotate away from bind-pose cones)
+    s.begin_if(
+        s.logical_and(
+            s.logical_and(s.logical_not(ortho), s.logical_not(is_skinned)),
+            s.logical_and(s.ine(enable_cone, s.uint(0)), s.flt(cone_sin, s.float(1.5))),
+        )
+    )
     var waxis_raw = emit_mat4_mul_dir(s, b_instances, inst_base, lax, lay, laz)
     var waxis = emit_vec3_normalize(s, waxis_raw[0], waxis_raw[1], waxis_raw[2])
     var cdot = emit_vec3_dot(s, rx, ry, rz, waxis[0], waxis[1], waxis[2])
@@ -374,21 +433,22 @@ def meshlet_cull_shader() -> List[UInt32]:
     var vy = s.fabs(emit_vec3_dot(s, rx, ry, rz, up_x, up_y, up_z))
     var sec_x = s.fsqrt(s.fma(tan_x, tan_x, s.float(1.0)))
     var sec_y = s.fsqrt(s.fma(tan_y, tan_y, s.float(1.0)))
-    var vz_pos = s.nmax(s.float(0.0), vz)
+    var vz_pos = s.select_f(ortho, s.float(1.0), s.nmax(s.float(0.0), vz))
     s.return_if(s.fgt(s.fsub(vx, s.fmul(wrad, sec_x)), s.fmul(vz_pos, tan_x)))
     s.return_if(s.fgt(s.fsub(vy, s.fmul(wrad, sec_y)), s.fmul(vz_pos, tan_y)))
     s.end_if()
 
-    # 3. Reverse-Z 5-Tap Depth Occlusion Test (Phase 1 vs prev depth, Phase 2 vs fresh depth)
-    s.begin_if(s.logical_and(s.ine(enable_hiz, s.uint(0)), s.fgt(s.fsub(vz, wrad), near_z)))
+    # 3. Reverse-Z 5-Tap Depth Occlusion Test (Phase 1 vs prev depth using prev_view_proj, Phase 2 vs fresh depth)
+    s.begin_if(s.logical_and(s.logical_not(ortho), s.ine(enable_hiz, s.uint(0))))
     var prev_wc = emit_mat4_mul_point(s, b_instances, s.iadd(inst_base, s.uint(16)), lcx, lcy, lcz)
     var clip_mat_offset = s.select_u(is_p1, s.uint(16), s.uint(0))
     var target_pt_x = s.select_f(is_p1, prev_wc[0], wc[0])
     var target_pt_y = s.select_f(is_p1, prev_wc[1], wc[1])
     var target_pt_z = s.select_f(is_p1, prev_wc[2], wc[2])
     var clip = emit_mat4_mul_point(s, b_globals, clip_mat_offset, target_pt_x, target_pt_y, target_pt_z)
-    s.begin_if(s.fgt(clip[3], near_z))
-    var inv_w = s.fdiv(s.float(1.0), clip[3])
+    var proj_z = clip[3]
+    s.begin_if(s.fgt(s.fsub(proj_z, wrad), near_z))
+    var inv_w = s.fdiv(s.float(1.0), proj_z)
     var ndc_x = s.fmul(clip[0], inv_w)
     var ndc_y = s.fmul(clip[1], inv_w)
     var u_c = s.fma(ndc_x, s.float(0.5), s.float(0.5))
@@ -398,10 +458,10 @@ def meshlet_cull_shader() -> List[UInt32]:
         s.logical_and(s.fgt(v_c, s.float(0.02)), s.flt(v_c, s.float(0.98))),
     )
     s.begin_if(in_uv)
-    var front_z = s.nmax(near_z, s.fsub(vz, wrad))
-    var sphere_rev_z = s.fdiv(near_z, front_z)
-    var uv_r_x = s.fdiv(wrad, s.nmax(s.float(0.001), s.fmul(vz, tan_x)))
-    var uv_r_y = s.fdiv(wrad, s.nmax(s.float(0.001), s.fmul(vz, tan_y)))
+    var front_z = s.nmax(near_z, s.fsub(proj_z, wrad))
+    var sphere_rev_z = s.fdiv(clip[2], front_z)
+    var uv_r_x = s.fdiv(wrad, s.nmax(s.float(0.001), s.fmul(proj_z, tan_x)))
+    var uv_r_y = s.fdiv(wrad, s.nmax(s.float(0.001), s.fmul(proj_z, tan_y)))
     var footprint_px = s.fmul(s.nmax(s.fmul(uv_r_x, scr_w), s.fmul(uv_r_y, scr_h)), s.float(2.0))
     var hiz_mips_u = s.push_word(8)
     var max_hiz_lod = s.select_f(
@@ -419,12 +479,20 @@ def meshlet_cull_shader() -> List[UInt32]:
     var min_occ_z = s.nmin(d0, s.nmin(s.nmin(d1, d2), s.nmin(d3, d4)))
     var is_occluded = s.fgt(min_occ_z, s.fadd(sphere_rev_z, s.float(0.0005)))
     # In Phase 1: append 2-word occluded candidate pair `(inst_idx, ml_id)` into b_candidates
+    # and maintain `VkDispatchIndirectCommand` at words `[1..3]` (`byte offset 4`) for Phase 2!
     s.begin_if(s.logical_and(is_occluded, is_p1))
     var cand_slot = s.atomic_add_word(b_candidates, s.uint(0), s.uint(1))
     s.begin_if(s.ult(cand_slot, max_draws))
     var c_dst = s.iadd(s.uint(4), s.imul(cand_slot, s.uint(2)))
     s.store_word(b_candidates, c_dst, inst_idx)
     s.store_word(b_candidates, s.iadd(c_dst, s.uint(1)), ml_id)
+    s.begin_if(s.ieq(s.bit_and(cand_slot, s.uint(63)), s.uint(0)))
+    _ = s.atomic_add_word(b_candidates, s.uint(1), s.uint(1))
+    s.end_if()
+    s.begin_if(s.ieq(cand_slot, s.uint(0)))
+    s.store_word(b_candidates, s.uint(2), s.uint(1))
+    s.store_word(b_candidates, s.uint(3), s.uint(1))
+    s.end_if()
     s.end_if()
     s.end_if()
     s.return_if(is_occluded)
@@ -469,9 +537,20 @@ def visbuffer_vertex_shader() -> List[UInt32]:
 
     var real_vtx = s.vertex_index()
     var draw_slot = s.instance_index()
+    # Direct hardware instancing indexes the same physical instance SSBO used
+    # by lighting and RT. Indirect meshlet draws use their compact draw-pair table.
+    var inst_var = s.uvar(draw_slot)
+    var ml_var = s.uvar(s.uint(0))
+    var direct_meshlet = s.push_word(3)
+    s.begin_if(s.ine(direct_meshlet, s.uint(0)))
+    s.store(ml_var, s.isub(direct_meshlet, s.uint(1)))
+    s.begin_else()
     var dp_off = s.imul(draw_slot, s.uint(2))
-    var inst_id = s.load_word(b_draw_pairs, dp_off)
-    var ml_id = s.load_word(b_draw_pairs, s.iadd(dp_off, s.uint(1)))
+    s.store(inst_var, s.load_word(b_draw_pairs, dp_off))
+    s.store(ml_var, s.load_word(b_draw_pairs, s.iadd(dp_off, s.uint(1))))
+    s.end_if()
+    var inst_id = s.load_u(inst_var)
+    var ml_id = s.load_u(ml_var)
 
     var ml_base = s.imul(ml_id, s.uint(12))
     var ml_mat = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(11)))
@@ -561,9 +640,9 @@ def visbuffer_alphamask_vertex_shader() -> List[UInt32]:
     var mat_ov16 = s.bit_and(mat_override, s.uint(0xFFFF))
     var final_mat = s.select_u(s.ieq(mat_ov16, s.uint(0xFFFF)), ml_mat, mat_ov16)
 
-    var m_base = s.imul(final_mat, s.uint(24))
-    var tex_pk = s.load_word(b_materials, s.iadd(m_base, s.uint(23)))
-    var t_alb = s.bit_and(tex_pk, s.uint(0xFF))
+    var m_base = s.imul(final_mat, s.uint(UInt32(AAA_VIS_MATERIAL_WORDS)))
+    var tex_pk_u16 = s.load_word(b_materials, s.iadd(m_base, s.uint(24)))
+    var t_alb = s.bit_and(tex_pk_u16, s.uint(0xFFFF))
 
     var v_base = s.imul(real_vtx, s.uint(12))
     var lpx = s.load_float(b_verts, v_base)
@@ -631,9 +710,9 @@ def visbuffer_alphamask_fragment_shader() -> List[UInt32]:
 
     var packed = s.fresh()
     emit(s.code, OP_LOAD, s.type_uint, packed, in_talb[1])
-    var t_alb = s.bit_and(packed, s.uint(0xFF))
+    var t_alb = s.bit_and(packed, s.uint(0xFFFF))
     var alpha_v = s.fvar(s.float(1.0))
-    s.begin_if(s.ult(t_alb, s.uint(0xFF)))
+    s.begin_if(s.ult(t_alb, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var rgba = s.sample_bindless_grad(
         bindless_arr,
         t_alb,
@@ -654,6 +733,62 @@ def visbuffer_alphamask_fragment_shader() -> List[UInt32]:
     var w1 = s.bit_or(w1_base, s.bit_and(prim_id, s.uint(0xFF)))
     emit(s.code, OP_STORE, out_col[1], s.uvec4(w0, w1, s.uint(0), s.uint(1)))
     return s.finish()
+
+
+# Global SSBO words between the glass count and its aligned table.
+comptime AAA_ORTHO_HEIGHT_WORD: Int = 259
+comptime AAA_BACKGROUND_WORD: Int = 260
+comptime AAA_CAMERA_FAR_WORD: Int = 263
+
+
+def emit_background_color(
+    mut s: AaaSpirvModule,
+    globals: UInt32,
+    sky: Tuple[UInt32, UInt32, UInt32],
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """A zero word selects the sky. A solid background stores red as -(1 + red)."""
+    var red = s.load_float(globals, s.uint(UInt32(AAA_BACKGROUND_WORD)))
+    var solid = s.flt(red, s.float(0.0))
+    return (
+        s.select_f(solid, s.fsub(s.fneg(red), s.float(1.0)), sky[0]),
+        s.select_f(solid, s.load_float(globals, s.uint(UInt32(AAA_BACKGROUND_WORD + 1))), sky[1]),
+        s.select_f(solid, s.load_float(globals, s.uint(UInt32(AAA_BACKGROUND_WORD + 2))), sky[2]),
+    )
+
+
+def emit_projection_scale(mut s: AaaSpirvModule, globals: UInt32, depth: UInt32) -> UInt32:
+    """XY extent grows with depth only for perspective cameras."""
+    var ortho = s.fgt(s.load_float(globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0))
+    return s.select_f(ortho, s.float(1.0), depth)
+
+
+@fieldwise_init
+struct ShaderCameraRay(Copyable, ImplicitlyCopyable):
+    var origin: Tuple[UInt32, UInt32, UInt32]
+    var direction: Tuple[UInt32, UInt32, UInt32]
+
+
+def emit_camera_ray(
+    mut s: AaaSpirvModule, globals: UInt32, ndc_x: UInt32, ndc_y: UInt32
+) -> ShaderCameraRay:
+    """Globals 39/43 hold tangent half-angles in perspective, world half-extents in ortho."""
+    var ortho = s.fgt(s.load_float(globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0))
+    var x = s.fmul(ndc_x, s.load_float(globals, s.uint(39)))
+    var y = s.fmul(ndc_y, s.load_float(globals, s.uint(43)))
+    var origin = Array[UInt32, 3](fill=0)
+    var direction = Array[UInt32, 3](fill=0)
+    for axis in range(3):
+        var eye = s.load_float(globals, s.uint(UInt32(32 + axis)))
+        var forward = s.load_float(globals, s.uint(UInt32(36 + axis)))
+        var right = s.load_float(globals, s.uint(UInt32(40 + axis)))
+        var up = s.load_float(globals, s.uint(UInt32(44 + axis)))
+        var offset = s.fma(right, x, s.fmul(up, y))
+        origin[axis] = s.select_f(ortho, s.fadd(eye, offset), eye)
+        direction[axis] = s.select_f(ortho, forward, s.fma(right, x, s.fma(up, y, forward)))
+    return ShaderCameraRay(
+        (origin[0], origin[1], origin[2]),
+        emit_vec3_normalize(s, direction[0], direction[1], direction[2]),
+    )
 
 
 def emit_ray_barycentrics(
@@ -679,6 +814,8 @@ def emit_ray_barycentrics(
     p2x: UInt32,
     p2y: UInt32,
     p2z: UInt32,
+    origin_dx: Tuple[UInt32, UInt32, UInt32] = (0, 0, 0),
+    origin_dy: Tuple[UInt32, UInt32, UInt32] = (0, 0, 0),
 ) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32, UInt32]:
     """Analytic 3-Ray Möller-Trumbore Differential Solver!
     Returns `(b1, b2, b1_dx, b2_dx, b1_dy, b2_dy)` for exact perspective-correct
@@ -716,8 +853,12 @@ def emit_ray_barycentrics(
         s.nmin(det_x, s.float(-1e-12)),
     )
     var inv_det_x = s.fdiv(s.float(1.0), safe_det_x)
-    var b1_dx = s.fmul(emit_vec3_dot(s, tx, ty, tz, pvec_x[0], pvec_x[1], pvec_x[2]), inv_det_x)
-    var b2_dx = s.fmul(emit_vec3_dot(s, dx_rx, dx_ry, dx_rz, qvec[0], qvec[1], qvec[2]), inv_det_x)
+    var t_x = (tx, ty, tz)
+    if origin_dx[0] != 0:
+        t_x = (s.fsub(origin_dx[0], p0x), s.fsub(origin_dx[1], p0y), s.fsub(origin_dx[2], p0z))
+    var q_x = emit_vec3_cross(s, t_x[0], t_x[1], t_x[2], e1x, e1y, e1z)
+    var b1_dx = s.fmul(emit_vec3_dot(s, t_x[0], t_x[1], t_x[2], pvec_x[0], pvec_x[1], pvec_x[2]), inv_det_x)
+    var b2_dx = s.fmul(emit_vec3_dot(s, dx_rx, dx_ry, dx_rz, q_x[0], q_x[1], q_x[2]), inv_det_x)
 
     # Neighbor `+Y` ray `D_dy`
     var pvec_y = emit_vec3_cross(s, dy_rx, dy_ry, dy_rz, e2x, e2y, e2z)
@@ -728,8 +869,12 @@ def emit_ray_barycentrics(
         s.nmin(det_y, s.float(-1e-12)),
     )
     var inv_det_y = s.fdiv(s.float(1.0), safe_det_y)
-    var b1_dy = s.fmul(emit_vec3_dot(s, tx, ty, tz, pvec_y[0], pvec_y[1], pvec_y[2]), inv_det_y)
-    var b2_dy = s.fmul(emit_vec3_dot(s, dy_rx, dy_ry, dy_rz, qvec[0], qvec[1], qvec[2]), inv_det_y)
+    var t_y = (tx, ty, tz)
+    if origin_dy[0] != 0:
+        t_y = (s.fsub(origin_dy[0], p0x), s.fsub(origin_dy[1], p0y), s.fsub(origin_dy[2], p0z))
+    var q_y = emit_vec3_cross(s, t_y[0], t_y[1], t_y[2], e1x, e1y, e1z)
+    var b1_dy = s.fmul(emit_vec3_dot(s, t_y[0], t_y[1], t_y[2], pvec_y[0], pvec_y[1], pvec_y[2]), inv_det_y)
+    var b2_dy = s.fmul(emit_vec3_dot(s, dy_rx, dy_ry, dy_rz, q_y[0], q_y[1], q_y[2]), inv_det_y)
 
     return (b1, b2, b1_dx, b2_dx, b1_dy, b2_dy)
 
@@ -760,23 +905,43 @@ def compute_hiz_mip_levels(width: Int, height: Int) -> Int:
     return mips
 
 
-def hiz_depth_downsample_shader() -> List[UInt32]:
-    """Compute Shader (`8x8x1`) building a conservative Reverse-Z min-reduction Hi-Z pyramid (`R32_SFLOAT`).
+def _declare_r32f_storage_mip_views(
+    mut s: AaaSpirvModule,
+    base_binding: Int,
+    count: Int,
+) -> List[Tuple[UInt32, UInt32]]:
+    """Declares `count` mandatory core-Vulkan `R32f` (`IMAGE_FORMAT_R32F = 3`) 2D storage-image bindings."""
+    var img_t = s.fresh()
+    emit(s.globals, OP_TYPE_IMAGE, img_t, s.type_float, DIM_2D, 0, 0, 0, 2, IMAGE_FORMAT_R32F)
+    var ptr_t = s.fresh()
+    emit(s.globals, OP_TYPE_POINTER, ptr_t, STORAGE_UNIFORM_CONSTANT, img_t)
+    var out = List[Tuple[UInt32, UInt32]](capacity=count)
+    for m in range(count):
+        var var_id = s.fresh()
+        emit(s.globals, OP_VARIABLE, ptr_t, var_id, STORAGE_UNIFORM_CONSTANT)
+        emit(s.decorations, OP_DECORATE, var_id, DECORATION_DESCRIPTOR_SET, UInt32(0))
+        emit(s.decorations, OP_DECORATE, var_id, DECORATION_BINDING, UInt32(base_binding + m))
+        s.interface_vars.append(var_id)
+        out.append((img_t, var_id))
+    return out^
+
+
+def hiz_depth_downsample_shader(hiz_mip_binding_base: Int = BIND_AAA_SWAPCHAIN_IMG + 1) -> List[UInt32]:
+    """Compute Shader (`8x8x1`) building a conservative Reverse-Z min-reduction Hi-Z pyramid (`R32_SFLOAT`)
+    directly into per-mip `R32f` storage-image views (`hiz_mip_binding_base + 0..11`, zero buffer-to-image copies!).
     Uses the unified AAA descriptor set:
       - `BIND_AAA_DEPTH_TEX` (`D32_SFLOAT` depth buffer) for `mip_level == 0`
-      - `BIND_AAA_POST_SCRATCH` (contiguous `R32_SFLOAT` mip chain starting at `dst_off`)
+      - `hiz_mip_binding_base + m` (`image2D r32f` per-mip views of `hiz_img` in `LAYOUT_GENERAL`)
     Push constants:
       - `push[0]`: `dst_w`
       - `push[1]`: `dst_h`
       - `push[2]`: `src_w`
       - `push[3]`: `src_h`
-      - `push[4]`: `src_word_offset` (unused when `mip_level == 0`)
-      - `push[5]`: `dst_word_offset`
-      - `push[6]`: `mip_level` (`0` = copy/sample depth -> mip 0; `> 0` = 2x2 conservative min-reduction)
+      - `push[6]`: `mip_level` (`0` = sample depth -> mip 0 storage view; `> 0` = 2x2 conservative min-reduction)
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
     var depth_samp = s.sampled_image_2d(BIND_AAA_DEPTH_TEX)
+    var hiz_mips = _declare_r32f_storage_mip_views(s, hiz_mip_binding_base, AAA_HIZ_MAX_MIPS)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
@@ -784,18 +949,18 @@ def hiz_depth_downsample_shader() -> List[UInt32]:
     var dst_h = s.push_word(1)
     var src_w = s.push_word(2)
     var src_h = s.push_word(3)
-    var src_off = s.push_word(4)
-    var dst_off = s.push_word(5)
     var mip_level = s.push_word(6)
 
     s.return_if(s.logical_or(s.uge(px, dst_w), s.uge(py, dst_h)))
-    var dst_idx = s.iadd(dst_off, s.iadd(s.imul(py, dst_w), px))
+    var dst_coord = s.uvec2(px, py)
+    var zero_f = s.float(0.0)
+    var one_f = s.float(1.0)
 
     s.begin_if(s.ieq(mip_level, s.uint(0)))
     var u = s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), s.float_from_uint(dst_w))
     var v = s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), s.float_from_uint(dst_h))
-    var d0 = s.extract_f(s.sample_2d_lod(depth_samp, s.vec2(u, v), s.float(0.0)), 0)
-    s.store_float(b_post, dst_idx, d0)
+    var d0 = s.extract_f(s.sample_2d_lod(depth_samp, s.vec2(u, v), zero_f), 0)
+    s.image_write(hiz_mips[0], dst_coord, s.vec4(d0, zero_f, zero_f, one_f))
     s.begin_else()
     var max_sx = s.isub(src_w, s.uint(1))
     var max_sy = s.isub(src_h, s.uint(1))
@@ -803,35 +968,37 @@ def hiz_depth_downsample_shader() -> List[UInt32]:
     var sy0 = s.imul(py, s.uint(2))
     var sx1 = s.umin(s.iadd(sx0, s.uint(1)), max_sx)
     var sy1 = s.umin(s.iadd(sy0, s.uint(1)), max_sy)
-
-    var row0 = s.iadd(src_off, s.imul(sy0, src_w))
-    var row1 = s.iadd(src_off, s.imul(sy1, src_w))
-    var t00 = s.load_float(b_post, s.iadd(row0, sx0))
-    var t10 = s.load_float(b_post, s.iadd(row0, sx1))
-    var t01 = s.load_float(b_post, s.iadd(row1, sx0))
-    var t11 = s.load_float(b_post, s.iadd(row1, sx1))
-    var min_d = s.fvar(s.nmin(s.nmin(t00, t10), s.nmin(t01, t11)))
-
-    # Conservative odd-width / odd-height edge reduction for non-power-of-two resolutions
     var odd_w = s.logical_and(s.ine(s.bit_and(src_w, s.uint(1)), s.uint(0)), s.ieq(px, s.isub(dst_w, s.uint(1))))
     var odd_h = s.logical_and(s.ine(s.bit_and(src_h, s.uint(1)), s.uint(0)), s.ieq(py, s.isub(dst_h, s.uint(1))))
-    s.begin_if(odd_w)
-    var t20 = s.load_float(b_post, s.iadd(row0, max_sx))
-    var t21 = s.load_float(b_post, s.iadd(row1, max_sx))
-    s.store(min_d, s.nmin(s.load_f(min_d), s.nmin(t20, t21)))
-    s.end_if()
-    s.begin_if(odd_h)
-    var row2 = s.iadd(src_off, s.imul(max_sy, src_w))
-    var t02 = s.load_float(b_post, s.iadd(row2, sx0))
-    var t12 = s.load_float(b_post, s.iadd(row2, sx1))
-    s.store(min_d, s.nmin(s.load_f(min_d), s.nmin(t02, t12)))
-    s.begin_if(odd_w)
-    var t22 = s.load_float(b_post, s.iadd(row2, max_sx))
-    s.store(min_d, s.nmin(s.load_f(min_d), t22))
-    s.end_if()
-    s.end_if()
 
-    s.store_float(b_post, dst_idx, s.load_f(min_d))
+    for m in range(1, AAA_HIZ_MAX_MIPS):
+        s.begin_if(s.ieq(mip_level, s.uint(UInt32(m))))
+        var src_img = hiz_mips[m - 1]
+        var dst_img = hiz_mips[m]
+        var t00 = s.extract_f(s.image_read(src_img, s.uvec2(sx0, sy0)), 0)
+        var t10 = s.extract_f(s.image_read(src_img, s.uvec2(sx1, sy0)), 0)
+        var t01 = s.extract_f(s.image_read(src_img, s.uvec2(sx0, sy1)), 0)
+        var t11 = s.extract_f(s.image_read(src_img, s.uvec2(sx1, sy1)), 0)
+        var min_d = s.fvar(s.nmin(s.nmin(t00, t10), s.nmin(t01, t11)))
+
+        # Conservative odd-width / odd-height edge reduction for non-power-of-two resolutions
+        s.begin_if(odd_w)
+        var t20 = s.extract_f(s.image_read(src_img, s.uvec2(max_sx, sy0)), 0)
+        var t21 = s.extract_f(s.image_read(src_img, s.uvec2(max_sx, sy1)), 0)
+        s.store(min_d, s.nmin(s.load_f(min_d), s.nmin(t20, t21)))
+        s.end_if()
+        s.begin_if(odd_h)
+        var t02 = s.extract_f(s.image_read(src_img, s.uvec2(sx0, max_sy)), 0)
+        var t12 = s.extract_f(s.image_read(src_img, s.uvec2(sx1, max_sy)), 0)
+        s.store(min_d, s.nmin(s.load_f(min_d), s.nmin(t02, t12)))
+        s.begin_if(odd_w)
+        var t22 = s.extract_f(s.image_read(src_img, s.uvec2(max_sx, max_sy)), 0)
+        s.store(min_d, s.nmin(s.load_f(min_d), t22))
+        s.end_if()
+        s.end_if()
+
+        s.image_write(dst_img, dst_coord, s.vec4(s.load_f(min_d), zero_f, zero_f, one_f))
+        s.end_if()
     s.end_if()
 
     return s.finish()

@@ -39,6 +39,13 @@ comptime WARP_GRAB: Int = 1     # hands to the piece being torn up
 comptime WARP_MANTLE: Int = 2   # hands to the ledge's lip
 comptime WARP_HUG: Int = 3      # arms round a target (3.8's bear hug)
 
+comptime BLEND_NODE_CLIP: Int = 0
+comptime BLEND_NODE_1D: Int = 1
+comptime BLEND_NODE_2D: Int = 2
+comptime BLEND_NODE_ADDITIVE: Int = 3
+comptime BLEND_NODE_LAYERED_MASK: Int = 4
+comptime BLEND_NODE_LERP: Int = 5
+
 comptime ANIM_GRAPH_PATH = "assets/anim/default.json"
 
 
@@ -277,11 +284,140 @@ struct BlendSpaceDef(Copyable, Movable):
         return out^
 
 
+struct BlendNodeDef(Copyable, Movable):
+    """Composable pose-tree node in `.flanim` v3 (`ClipNode`, `Blend1D`, `Blend2D`,
+    `AdditiveNode`, `LayeredMaskNode`, `LerpNode`), stored in `AnimGraphDef.blend_nodes`."""
+    var name: String
+    var kind: Int
+    var clip: Int           # BLEND_NODE_CLIP
+    var blend_1d: Int       # BLEND_NODE_1D index into graph.blend_spaces
+    var blend_2d: Int       # BLEND_NODE_2D index into graph.blend_spaces_2d
+    var child_a: Int        # base node index for ADDITIVE / LAYERED_MASK / LERP
+    var child_b: Int        # overlay/add/b node index for ADDITIVE / LAYERED_MASK / LERP
+    var mask: Int           # optional bone mask index (-1 = all bones)
+    var weight: Float32     # constant weight multiplier
+    var weight_param: Int   # optional param index scaling weight (-1 = none)
+    var rate: Float32       # clip playback speed multiplier
+    var time_param: Int     # optional normalized [0,1] clip time param (-1 = clock)
+    var reference_time: Float32  # additive reference pose time in child_b clip
+    var loop: Bool
+
+    def __init__(out self):
+        self.name = ""
+        self.kind = BLEND_NODE_CLIP
+        self.clip = -1
+        self.blend_1d = -1
+        self.blend_2d = -1
+        self.child_a = -1
+        self.child_b = -1
+        self.mask = -1
+        self.weight = Float32(1.0)
+        self.weight_param = -1
+        self.rate = Float32(1.0)
+        self.time_param = -1
+        self.reference_time = Float32(0.0)
+        self.loop = True
+
+    @staticmethod
+    def clip_node(
+        clip: Int,
+        rate: Float32 = Float32(1.0),
+        loop: Bool = True,
+        time_param: Int = -1,
+        name: String = "",
+    ) -> Self:
+        var n = Self()
+        n.name = name
+        n.kind = BLEND_NODE_CLIP
+        n.clip = clip
+        n.rate = rate
+        n.loop = loop
+        n.time_param = time_param
+        return n^
+
+    @staticmethod
+    def blend1d_node(blend_1d: Int, name: String = "") -> Self:
+        var n = Self()
+        n.name = name
+        n.kind = BLEND_NODE_1D
+        n.blend_1d = blend_1d
+        return n^
+
+    @staticmethod
+    def blend2d_node(blend_2d: Int, name: String = "") -> Self:
+        var n = Self()
+        n.name = name
+        n.kind = BLEND_NODE_2D
+        n.blend_2d = blend_2d
+        return n^
+
+    @staticmethod
+    def additive_node(
+        base_node: Int,
+        add_node: Int,
+        weight: Float32 = Float32(1.0),
+        weight_param: Int = -1,
+        mask: Int = -1,
+        reference_time: Float32 = Float32(0.0),
+        name: String = "",
+    ) -> Self:
+        var n = Self()
+        n.name = name
+        n.kind = BLEND_NODE_ADDITIVE
+        n.child_a = base_node
+        n.child_b = add_node
+        n.weight = weight
+        n.weight_param = weight_param
+        n.mask = mask
+        n.reference_time = reference_time
+        return n^
+
+    @staticmethod
+    def layered_mask_node(
+        base_node: Int,
+        overlay_node: Int,
+        mask: Int,
+        weight: Float32 = Float32(1.0),
+        weight_param: Int = -1,
+        name: String = "",
+    ) -> Self:
+        var n = Self()
+        n.name = name
+        n.kind = BLEND_NODE_LAYERED_MASK
+        n.child_a = base_node
+        n.child_b = overlay_node
+        n.mask = mask
+        n.weight = weight
+        n.weight_param = weight_param
+        return n^
+
+    @staticmethod
+    def lerp_node(
+        a_node: Int,
+        b_node: Int,
+        weight: Float32 = Float32(0.5),
+        weight_param: Int = -1,
+        name: String = "",
+    ) -> Self:
+        var n = Self()
+        n.name = name
+        n.kind = BLEND_NODE_LERP
+        n.child_a = a_node
+        n.child_b = b_node
+        n.weight = weight
+        n.weight_param = weight_param
+        return n^
+
+
 struct StateDef(Copyable, Movable):
     var name: String
-    var clip: Int          # -1 for a blend-space state
+    var clip: Int          # -1 for a blend-space, blend-node, or composite state
     var blend: Int         # 1D blend space index, or -1
     var blend_2d: Int      # 2D blend space index, or -1
+    var blend_node: Int    # .flanim v3 composable BlendNodeDef root index, or -1
+    var parent_state: Int  # .flanim v3 HSM parent state index (-1 = top-level root)
+    var initial_substate: Int  # .flanim v3 HSM child entry state index (-1 = leaf)
+    var is_composite: Bool     # .flanim v3 HSM composite super-state flag
     var rate: Float32
     var time_param: Int    # -1: clock; else a param in [0, 1] is the clip's normalised time
     var rate_param: Int    # -1: none; else the clock runs at `rate` times this param (0 holds the pose, below 0 runs it backwards: package 3.7)
@@ -298,6 +434,10 @@ struct StateDef(Copyable, Movable):
         self.clip = -1
         self.blend = -1
         self.blend_2d = -1
+        self.blend_node = -1
+        self.parent_state = -1
+        self.initial_substate = -1
+        self.is_composite = False
         self.rate = 1
         self.time_param = -1
         self.rate_param = -1
@@ -314,6 +454,7 @@ struct LayerDef(Copyable, Movable):
     """An override (masked) or additive layer over the base state."""
     var name: String
     var clip: Int
+    var blend_node: Int    # .flanim v3 optional BlendNodeDef root index (-1 = use `clip`)
     var mask: Int          # mask index, -1: every node
     var additive: Bool
     var reference_time: Float32
@@ -324,10 +465,12 @@ struct LayerDef(Copyable, Movable):
     var weight_param: Int  # -1, or a param in [0, 1] that scales the weight
     var rate: Float32
     var loop: Bool
+    var inertialize_on_toggle: Bool  # .flanim v3: trigger Bollo inertializer on activation/deactivation
 
     def __init__(out self):
         self.name = ""
         self.clip = -1
+        self.blend_node = -1
         self.mask = -1
         self.additive = False
         self.reference_time = 0
@@ -338,17 +481,43 @@ struct LayerDef(Copyable, Movable):
         self.weight_param = -1
         self.rate = 1
         self.loop = True
+        self.inertialize_on_toggle = False
 
 
-struct TransitionDef(Copyable, ImplicitlyCopyable, Movable):
+struct TransitionDef(Copyable, Movable):
     var source: Int  # -1: any
     var target: Int  # -1: any
     var blend: Float32
+    var conditions: List[Condition]
+    var has_exit_time: Bool
+    var exit_time: Float32       # normalized [0, 1] clip progress required before edge fires
+    var can_interrupt: Bool      # whether this edge may fire during active inertialization / before exit
+    var priority: Int            # higher priority edges win among outgoing edges
+    var is_directed: Bool        # True: active HSM edge; False: legacy blend-time override entry
+    var duration: Float32        # optional explicit Bollo quintic duration (<= 0 derives from `blend`)
 
-    def __init__(out self, source: Int, target: Int, blend: Float32):
+    def __init__(
+        out self,
+        source: Int,
+        target: Int,
+        blend: Float32,
+        is_directed: Bool = False,
+        has_exit_time: Bool = False,
+        exit_time: Float32 = Float32(0.0),
+        can_interrupt: Bool = True,
+        priority: Int = 0,
+        duration: Float32 = Float32(0.0),
+    ):
         self.source = source
         self.target = target
         self.blend = blend
+        self.conditions = List[Condition]()
+        self.has_exit_time = has_exit_time
+        self.exit_time = exit_time
+        self.can_interrupt = can_interrupt
+        self.priority = priority
+        self.is_directed = is_directed
+        self.duration = duration
 
 
 struct FormOffsetDef(Copyable, Movable):
@@ -390,10 +559,12 @@ struct AnimGraphDef(Copyable, Movable):
     var masks: List[MaskDef]
     var blend_spaces: List[BlendSpaceDef]
     var blend_spaces_2d: List[BlendSpace2DDef]
+    var blend_nodes: List[BlendNodeDef]
     var states: List[StateDef]
     var layers: List[LayerDef]
     var transitions: List[TransitionDef]
     var default_blend: Float32
+    var inertialize_morphs: Bool
     var setting_names: List[String]
     var setting_values: List[Float32]
     var forms: List[FormOffsetDef]
@@ -405,16 +576,76 @@ struct AnimGraphDef(Copyable, Movable):
         self.masks = List[MaskDef]()
         self.blend_spaces = List[BlendSpaceDef]()
         self.blend_spaces_2d = List[BlendSpace2DDef]()
+        self.blend_nodes = List[BlendNodeDef]()
         self.states = List[StateDef]()
         self.layers = List[LayerDef]()
         self.transitions = List[TransitionDef]()
         self.default_blend = 0.08
+        self.inertialize_morphs = False
         self.setting_names = List[String]()
         self.setting_values = List[Float32]()
         self.forms = List[FormOffsetDef]()
 
     def valid(self) -> Bool:
         return len(self.states) > 0
+
+    def add_blend_node(mut self, var node: BlendNodeDef) -> Int:
+        var idx = len(self.blend_nodes)
+        self.blend_nodes.append(node^)
+        return idx
+
+    def blend_node(self, name: String) -> Int:
+        for index in range(len(self.blend_nodes)):
+            if self.blend_nodes[index].name == name:
+                return index
+        return -1
+
+    def has_directed_transitions(self) -> Bool:
+        for index in range(len(self.transitions)):
+            if self.transitions[index].is_directed:
+                return True
+        return False
+
+    def add_directed_transition(
+        mut self,
+        source: Int,
+        target: Int,
+        blend: Float32,
+        var conditions: List[Condition] = List[Condition](),
+        has_exit_time: Bool = False,
+        exit_time: Float32 = Float32(0.0),
+        can_interrupt: Bool = True,
+        priority: Int = 0,
+        duration: Float32 = Float32(0.0),
+    ) -> Int:
+        var tr = TransitionDef(
+            source,
+            target,
+            blend,
+            is_directed=True,
+            has_exit_time=has_exit_time,
+            exit_time=exit_time,
+            can_interrupt=can_interrupt,
+            priority=priority,
+            duration=duration,
+        )
+        tr.conditions = conditions^
+        var idx = len(self.transitions)
+        self.transitions.append(tr^)
+        return idx
+
+    def resolve_entry_state(self, state_idx: Int) -> Int:
+        """Descends composite HSM parent states to their `initial_substate` leaf."""
+        var cur = state_idx
+        var guard = 0
+        while cur >= 0 and cur < len(self.states) and guard < 16:
+            ref st = self.states[cur]
+            if st.is_composite and st.initial_substate >= 0 and st.initial_substate < len(self.states):
+                cur = st.initial_substate
+                guard += 1
+            else:
+                break
+        return cur
 
     def blend_space_2d(self, name: String) -> Int:
         for index in range(len(self.blend_spaces_2d)):
@@ -453,7 +684,8 @@ struct AnimGraphDef(Copyable, Movable):
         return fallback
 
     def blend_time(self, source: Int, target: Int) -> Float32:
-        for transition in self.transitions:
+        for i in range(len(self.transitions)):
+            ref transition = self.transitions[i]
             if (transition.source < 0 or transition.source == source) and (transition.target < 0 or transition.target == target):
                 return transition.blend
         return self.default_blend
@@ -644,6 +876,51 @@ def parse_anim_graph(document: JsonDocument, clips: List[String]) raises -> Anim
             if len(space2d.samples) == 0:
                 raise Error(where2d + ": no samples")
             graph.blend_spaces_2d.append(space2d^)
+    var bnodes = document.object_get(root, "blend_nodes")
+    if bnodes >= 0:
+        for index in range(document.array_size(bnodes)):
+            var body = document.at(bnodes, index)
+            var bn = BlendNodeDef()
+            bn.name = document.text(document.object_get(body, "name"))
+            var kind_s = document.text(document.object_get(body, "kind"), "clip")
+            if kind_s == "clip":
+                bn.kind = BLEND_NODE_CLIP
+                var cn = document.text(document.object_get(body, "clip"))
+                if cn.byte_length() > 0:
+                    bn.clip = need_clip(clips, cn, "blend_node " + bn.name)
+            elif kind_s == "blend_1d":
+                bn.kind = BLEND_NODE_1D
+                var bs_name = document.text(document.object_get(body, "blend"))
+                for s in range(len(graph.blend_spaces)):
+                    if graph.blend_spaces[s].name == bs_name:
+                        bn.blend_1d = s
+            elif kind_s == "blend_2d":
+                bn.kind = BLEND_NODE_2D
+                bn.blend_2d = graph.blend_space_2d(document.text(document.object_get(body, "blend_2d")))
+            elif kind_s == "additive":
+                bn.kind = BLEND_NODE_ADDITIVE
+            elif kind_s == "layered_mask":
+                bn.kind = BLEND_NODE_LAYERED_MASK
+            elif kind_s == "lerp":
+                bn.kind = BLEND_NODE_LERP
+            bn.child_a = document.integer(document.object_get(body, "child_a"), -1)
+            bn.child_b = document.integer(document.object_get(body, "child_b"), -1)
+            var m_name = document.text(document.object_get(body, "mask"))
+            if m_name.byte_length() > 0:
+                for m in range(len(graph.masks)):
+                    if graph.masks[m].name == m_name:
+                        bn.mask = m
+            bn.weight = Float32(document.number(document.object_get(body, "weight"), 1.0))
+            var wp_name = document.text(document.object_get(body, "weight_param"))
+            if wp_name.byte_length() > 0:
+                bn.weight_param = graph.param(wp_name)
+            bn.rate = Float32(document.number(document.object_get(body, "rate"), 1.0))
+            var tp_name = document.text(document.object_get(body, "time_param"))
+            if tp_name.byte_length() > 0:
+                bn.time_param = graph.param(tp_name)
+            bn.reference_time = Float32(document.number(document.object_get(body, "reference_time"), 0.0))
+            bn.loop = document.boolean(document.object_get(body, "loop"), True)
+            graph.blend_nodes.append(bn^)
     var states = document.object_get(root, "states")
     # Names first, so layers and transitions can name any state.
     for index in range(document.array_size(states)):
@@ -655,10 +932,31 @@ def parse_anim_graph(document: JsonDocument, clips: List[String]) raises -> Anim
     for index in range(document.array_size(states)):
         var body = document.at(states, index)
         var where = "state " + graph.states[index].name
+        var parent_name = document.text(document.object_get(body, "parent"))
+        if parent_name.byte_length() > 0:
+            var pidx = graph.state(parent_name)
+            if pidx < 0:
+                raise Error(where + ": unknown parent state " + parent_name)
+            graph.states[index].parent_state = pidx
+        var init_sub = document.text(document.object_get(body, "initial_substate"))
+        if init_sub.byte_length() > 0:
+            var sidx = graph.state(init_sub)
+            if sidx < 0:
+                raise Error(where + ": unknown initial_substate " + init_sub)
+            graph.states[index].initial_substate = sidx
+            graph.states[index].is_composite = True
+        if document.boolean(document.object_get(body, "composite"), False):
+            graph.states[index].is_composite = True
         var clip_name = document.text(document.object_get(body, "clip"))
         var space_name = document.text(document.object_get(body, "blend"))
         var space2d_name = document.text(document.object_get(body, "blend_2d"))
-        if clip_name.byte_length() > 0:
+        var bnode_name = document.text(document.object_get(body, "blend_node"))
+        if bnode_name.byte_length() > 0:
+            var bn_idx = graph.blend_node(bnode_name)
+            if bn_idx < 0:
+                raise Error(where + ": unknown blend_node " + bnode_name)
+            graph.states[index].blend_node = bn_idx
+        elif clip_name.byte_length() > 0:
             graph.states[index].clip = need_clip(clips, clip_name, where)
         elif space2d_name.byte_length() > 0:
             graph.states[index].blend_2d = graph.blend_space_2d(space2d_name)
@@ -672,8 +970,8 @@ def parse_anim_graph(document: JsonDocument, clips: List[String]) raises -> Anim
                 graph.states[index].blend_2d = graph.blend_space_2d(space_name)
             if graph.states[index].blend < 0 and graph.states[index].blend_2d < 0:
                 raise Error(where + ": unknown blend space " + space_name)
-        else:
-            raise Error(where + ": needs a clip or a blend space")
+        elif not graph.states[index].is_composite:
+            raise Error(where + ": needs a clip, blend space, blend_node, or composite substate")
         graph.states[index].rate = Float32(document.number(document.object_get(body, "rate"), 1))
         var time_param = document.text(document.object_get(body, "time_param"))
         if time_param.byte_length() > 0:
@@ -712,15 +1010,19 @@ def parse_anim_graph(document: JsonDocument, clips: List[String]) raises -> Anim
         graph.states[index].reset_time = document.boolean(document.object_get(body, "restart"), True)
     if len(graph.states) == 0:
         raise Error("animation graph: no states")
-    if len(graph.states[len(graph.states) - 1].when) > 0:
-        raise Error("animation graph: the last state is the fallback and has no conditions")
     var layers = document.object_get(root, "layers")
     for index in range(document.array_size(layers)):
         var body = document.at(layers, index)
         var layer = LayerDef()
         layer.name = document.text(document.object_get(body, "name"))
         var where = "layer " + layer.name
-        layer.clip = need_clip(clips, document.text(document.object_get(body, "clip")), where)
+        var l_bnode = document.text(document.object_get(body, "blend_node"))
+        if l_bnode.byte_length() > 0:
+            layer.blend_node = graph.blend_node(l_bnode)
+            if layer.blend_node < 0:
+                raise Error(where + ": unknown blend_node " + l_bnode)
+        else:
+            layer.clip = need_clip(clips, document.text(document.object_get(body, "clip")), where)
         var mask_name = document.text(document.object_get(body, "mask"))
         if mask_name.byte_length() > 0:
             for m in range(len(graph.masks)):
@@ -746,6 +1048,7 @@ def parse_anim_graph(document: JsonDocument, clips: List[String]) raises -> Anim
                 raise Error(where + ": unknown param " + weight_param)
         layer.rate = Float32(document.number(document.object_get(body, "rate"), 1))
         layer.loop = document.boolean(document.object_get(body, "loop"), True)
+        layer.inertialize_on_toggle = document.boolean(document.object_get(body, "inertialize_on_toggle"), False)
         graph.layers.append(layer^)
     var transitions = document.object_get(root, "transitions")
     for index in range(document.array_size(transitions)):
@@ -756,7 +1059,29 @@ def parse_anim_graph(document: JsonDocument, clips: List[String]) raises -> Anim
         var target = -1 if target_name == "*" else graph.state(target_name)
         if (source_name != "*" and source < 0) or (target_name != "*" and target < 0):
             raise Error("transition " + source_name + " -> " + target_name + ": unknown state")
-        graph.transitions.append(TransitionDef(source, target, Float32(document.number(document.object_get(body, "blend"), Float64(graph.default_blend)))))
+        var tr_when_node = document.object_get(body, "when")
+        var has_exit = document.boolean(document.object_get(body, "has_exit_time"), False)
+        var exit_t = Float32(document.number(document.object_get(body, "exit_time"), 0.0))
+        var can_int = document.boolean(document.object_get(body, "can_interrupt"), True)
+        var prio = document.integer(document.object_get(body, "priority"), 0)
+        var dur = Float32(document.number(document.object_get(body, "duration"), 0.0))
+        var conds = read_conditions(document, tr_when_node, graph, clips, "transition " + source_name + " -> " + target_name)
+        var directed = document.boolean(document.object_get(body, "directed"), len(conds) > 0 or has_exit)
+        var tr = TransitionDef(
+            source,
+            target,
+            Float32(document.number(document.object_get(body, "blend"), Float64(graph.default_blend))),
+            is_directed=directed,
+            has_exit_time=has_exit,
+            exit_time=exit_t,
+            can_interrupt=can_int,
+            priority=prio,
+            duration=dur,
+        )
+        tr.conditions = conds^
+        graph.transitions.append(tr^)
+    if not graph.has_directed_transitions() and len(graph.states[len(graph.states) - 1].when) > 0:
+        raise Error("animation graph: the last state is the fallback and has no conditions")
     return graph^
 
 

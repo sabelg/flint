@@ -1,27 +1,126 @@
-"""Binary `.flrig` (`FRIG` FourCC) Rig, Ragdoll Chain & Socket Definition Codec (`flint.anim.flrig`)."""
+"""Binary `.flrig` v2 (`FRIG` FourCC) Rig, Inverse-Bind, DOF Cone Limit, IK Chain, Constraint, Ragdoll & Socket Codec (`flint.anim.flrig`)."""
+from flint.anim.pose import invert_affine_mat4
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
-from flint.core.transform import Quat
+from flint.core.transform import Mat4, Quat, trs
 from flint.platform.os import read_bytes, write_bytes
 
 comptime FRIG_FOURCC: UInt32 = fourcc("FRIG")
-comptime FRIG_VERSION: Int = 1
+comptime FRIG_VERSION: Int = 2
+
+comptime FRIG_IK_TWO_BONE: Int = 0
+comptime FRIG_IK_FABRIK: Int = 1
+comptime FRIG_IK_SDLS: Int = 2
+comptime FRIG_IK_FULL_BODY: Int = 3
 
 
-@fieldwise_init
 struct FrigJointDef(Copyable, Movable):
     var name: String
     var parent_index: Int
     var translation: Vec3
     var rotation: Quat
     var scale: Vec3
+    # .flrig v2: inverse-bind matrix & per-joint DOF swing-twist cone limits
+    var inverse_bind: Mat4
+    var has_inverse_bind: Bool
+    var has_dof_limits: Bool
+    var twist_axis: Vec3
+    var swing_x_rad: Float32
+    var swing_z_rad: Float32
+    var twist_min_rad: Float32
+    var twist_max_rad: Float32
+
+    def __init__(
+        out self,
+        name: String = "",
+        parent_index: Int = -1,
+        translation: Vec3 = Vec3(),
+        rotation: Quat = Quat.identity(),
+        scale: Vec3 = Vec3(1.0, 1.0, 1.0),
+    ):
+        self.name = name
+        self.parent_index = parent_index
+        self.translation = translation
+        self.rotation = rotation
+        self.scale = scale
+        self.inverse_bind = Mat4()
+        self.has_inverse_bind = False
+        self.has_dof_limits = False
+        self.twist_axis = Vec3(0.0, 1.0, 0.0)
+        self.swing_x_rad = Float32(1.134464)
+        self.swing_z_rad = Float32(1.134464)
+        self.twist_min_rad = Float32(-0.785398)
+        self.twist_max_rad = Float32(0.785398)
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.parent_index = copy.parent_index
+        self.translation = copy.translation
+        self.rotation = copy.rotation
+        self.scale = copy.scale
+        self.inverse_bind = copy.inverse_bind.copy()
+        self.has_inverse_bind = copy.has_inverse_bind
+        self.has_dof_limits = copy.has_dof_limits
+        self.twist_axis = copy.twist_axis
+        self.swing_x_rad = copy.swing_x_rad
+        self.swing_z_rad = copy.swing_z_rad
+        self.twist_min_rad = copy.twist_min_rad
+        self.twist_max_rad = copy.twist_max_rad
+
+    def set_dof_limits(
+        mut self,
+        swing_x_rad: Float32,
+        swing_z_rad: Float32,
+        twist_min_rad: Float32,
+        twist_max_rad: Float32,
+        twist_axis: Vec3 = Vec3(0.0, 1.0, 0.0),
+    ):
+        self.has_dof_limits = True
+        self.swing_x_rad = swing_x_rad
+        self.swing_z_rad = swing_z_rad
+        self.twist_min_rad = twist_min_rad
+        self.twist_max_rad = twist_max_rad
+        self.twist_axis = twist_axis.normalized()
+
+
+@fieldwise_init
+struct FrigIkChainDef(Copyable, Movable):
+    """Serialized IK chain definition in `.flrig` v2 (`two_bone`, `fabrik`, `sdls`, `full_body`)."""
+    var name: String
+    var root_joint: String
+    var mid_joint: String
+    var end_joint: String
+    var pole_local: Vec3
+    var chain_kind: Int
 
     def __init__(out self):
         self.name = String()
-        self.parent_index = -1
-        self.translation = Vec3()
-        self.rotation = Quat.identity()
-        self.scale = Vec3(1.0, 1.0, 1.0)
+        self.root_joint = String()
+        self.mid_joint = String()
+        self.end_joint = String()
+        self.pole_local = Vec3(0.0, 0.0, 1.0)
+        self.chain_kind = FRIG_IK_TWO_BONE
+
+
+@fieldwise_init
+struct FrigConstraintDef(Copyable, ImplicitlyCopyable, Movable):
+    """Serialized closed-loop rig constraint payload in `.flrig` v2 (mirrors `RigConstraint`)."""
+    var kind: Int
+    var node_a: Int
+    var node_b: Int
+    var target_value: Float32
+    var min_limit: Float32
+    var max_limit: Float32
+    var stiffness: Float32
+
+    def __init__(out self):
+        self.kind = 0
+        self.node_a = -1
+        self.node_b = -1
+        self.target_value = Float32(1.0)
+        self.min_limit = Float32(-3.14159)
+        self.max_limit = Float32(3.14159)
+        self.stiffness = Float32(1.0)
 
 
 @fieldwise_init
@@ -72,24 +171,69 @@ struct FrigRigDef(Copyable, Movable):
     var joints: List[FrigJointDef]
     var ragdoll_chains: List[RagdollChain]
     var sockets: List[FrigSocketDef]
+    var ik_chains: List[FrigIkChainDef]
+    var constraints: List[FrigConstraintDef]
+    var source_version: Int
 
     def __init__(out self, name: String = ""):
         self.name = name
         self.joints = List[FrigJointDef]()
         self.ragdoll_chains = List[RagdollChain]()
         self.sockets = List[FrigSocketDef]()
+        self.ik_chains = List[FrigIkChainDef]()
+        self.constraints = List[FrigConstraintDef]()
+        self.source_version = 0
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
         self.joints = copy.joints.copy()
         self.ragdoll_chains = copy.ragdoll_chains.copy()
         self.sockets = copy.sockets.copy()
+        self.ik_chains = copy.ik_chains.copy()
+        self.constraints = copy.constraints.copy()
+        self.source_version = copy.source_version
+
+    def has_v2_extensions(self) -> Bool:
+        if len(self.ik_chains) > 0 or len(self.constraints) > 0:
+            return True
+        for i in range(len(self.joints)):
+            if self.joints[i].has_inverse_bind or self.joints[i].has_dof_limits:
+                return True
+        return False
 
     def find_joint(self, name: String) -> Int:
         for i in range(len(self.joints)):
             if self.joints[i].name == name:
                 return i
         return -1
+
+    def compute_inverse_bind_matrices(mut self):
+        """Computes exact rest-pose inverse-bind matrices `IBM[i] = inv(W_rest[i])` for all joints."""
+        var nj = len(self.joints)
+        if nj == 0:
+            return
+        var world = List[Mat4](length=nj, fill=Mat4())
+        var done = List[Bool](length=nj, fill=False)
+        for _ in range(nj):
+            var progressed = False
+            for i in range(nj):
+                if done[i]:
+                    continue
+                var p = self.joints[i].parent_index
+                if p < 0 or p >= nj:
+                    world[i] = trs(self.joints[i].translation, self.joints[i].rotation, self.joints[i].scale)
+                    done[i] = True
+                    progressed = True
+                elif done[p]:
+                    var loc = trs(self.joints[i].translation, self.joints[i].rotation, self.joints[i].scale)
+                    world[i] = world[p].multiply(loc)
+                    done[i] = True
+                    progressed = True
+            if not progressed:
+                break
+        for i in range(nj):
+            self.joints[i].inverse_bind = invert_affine_mat4(world[i])
+            self.joints[i].has_inverse_bind = True
 
 
 def validate_rig_bindings(rig: FrigRigDef) raises:
@@ -121,8 +265,10 @@ def validate_rig_bindings(rig: FrigRigDef) raises:
 
 
 def save_flrig_bytes(rig: FrigRigDef) -> List[UInt8]:
+    var emit_v1 = (rig.source_version == 1) and (not rig.has_v2_extensions())
+    var out_ver = 1 if emit_v1 else FRIG_VERSION
     var w = BlobWriter()
-    w.begin(FRIG_FOURCC, FRIG_VERSION)
+    w.begin(FRIG_FOURCC, out_ver)
     w.text(rig.name)
 
     w.u32(UInt32(len(rig.joints)))
@@ -155,6 +301,42 @@ def save_flrig_bytes(rig: FrigRigDef) -> List[UInt8]:
         w.quat(s.rotation)
         w.vec3(s.scale)
 
+    # .flrig v2 payload: per-joint inverse-bind matrices + DOF swing-twist cone limits,
+    # IK chains, and serialized RigConstraint definitions.
+    if not emit_v1:
+        for i in range(len(rig.joints)):
+            ref j = rig.joints[i]
+            w.boolean(j.has_inverse_bind)
+            for m in range(16):
+                w.f32(j.inverse_bind.values[m])
+            w.boolean(j.has_dof_limits)
+            w.vec3(j.twist_axis)
+            w.f32(j.swing_x_rad)
+            w.f32(j.swing_z_rad)
+            w.f32(j.twist_min_rad)
+            w.f32(j.twist_max_rad)
+
+        w.u32(UInt32(len(rig.ik_chains)))
+        for ci in range(len(rig.ik_chains)):
+            ref ik = rig.ik_chains[ci]
+            w.text(ik.name)
+            w.text(ik.root_joint)
+            w.text(ik.mid_joint)
+            w.text(ik.end_joint)
+            w.vec3(ik.pole_local)
+            w.integer(ik.chain_kind)
+
+        w.u32(UInt32(len(rig.constraints)))
+        for ci in range(len(rig.constraints)):
+            ref c = rig.constraints[ci]
+            w.integer(c.kind)
+            w.integer(c.node_a)
+            w.integer(c.node_b)
+            w.f32(c.target_value)
+            w.f32(c.min_limit)
+            w.f32(c.max_limit)
+            w.f32(c.stiffness)
+
     w.end()
     return w.data.copy()
 
@@ -168,8 +350,9 @@ def load_flrig_bytes(data: List[UInt8]) raises -> FrigRigDef:
     if len(data) < 12:
         raise Error("invalid or empty .flrig buffer")
     var r = BlobReader(data.copy())
-    _ = r.enter(FRIG_FOURCC, FRIG_VERSION)
+    var version = r.enter(FRIG_FOURCC, FRIG_VERSION)
     var out = FrigRigDef(r.text())
+    out.source_version = version
     if r.failed:
         raise Error("corrupted .flrig header")
 
@@ -216,6 +399,49 @@ def load_flrig_bytes(data: List[UInt8]) raises -> FrigRigDef:
         if r.failed:
             raise Error("truncated .flrig socket entry")
         out.sockets.append(FrigSocketDef(sn, bn, tr, rt, sc))
+
+    if version >= 2:
+        for i in range(nj):
+            out.joints[i].has_inverse_bind = r.boolean()
+            for m in range(16):
+                out.joints[i].inverse_bind.values[m] = r.f32()
+            out.joints[i].has_dof_limits = r.boolean()
+            out.joints[i].twist_axis = r.vec3()
+            out.joints[i].swing_x_rad = r.f32()
+            out.joints[i].swing_z_rad = r.f32()
+            out.joints[i].twist_min_rad = r.f32()
+            out.joints[i].twist_max_rad = r.f32()
+            if r.failed:
+                raise Error("truncated .flrig v2 joint IBM/DOF entry")
+
+        var n_ik = Int(r.u32())
+        if r.failed or n_ik < 0 or n_ik > 4096:
+            raise Error("corrupted .flrig v2 ik_chain count")
+        for _ in range(n_ik):
+            var ik_name = r.text()
+            var rj = r.text()
+            var mj = r.text()
+            var ej = r.text()
+            var pl = r.vec3()
+            var ck = r.integer()
+            if r.failed:
+                raise Error("truncated .flrig v2 ik_chain entry")
+            out.ik_chains.append(FrigIkChainDef(ik_name, rj, mj, ej, pl, ck))
+
+        var n_con = Int(r.u32())
+        if r.failed or n_con < 0 or n_con > 16384:
+            raise Error("corrupted .flrig v2 constraint count")
+        for _ in range(n_con):
+            var k = r.integer()
+            var a = r.integer()
+            var b = r.integer()
+            var tv = r.f32()
+            var mn = r.f32()
+            var mx = r.f32()
+            var st = r.f32()
+            if r.failed:
+                raise Error("truncated .flrig v2 constraint entry")
+            out.constraints.append(FrigConstraintDef(k, a, b, tv, mn, mx, st))
 
     r.leave()
     if r.failed:

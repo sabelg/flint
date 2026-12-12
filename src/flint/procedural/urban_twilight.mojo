@@ -1,0 +1,566 @@
+"""Procedural Twilight Urban Facades, Emissive Windows, Aviation Beacons & Waterfront Landmarks (`flint.procedural.urban_twilight`).
+
+100% Pure Mojo 1.2:
+  - Procedural skyscraper curtain-wall & warm/cool interior-lit window atlas generator
+    (`bake_twilight_facade_atlas`).
+  - GIS `CityDataset` -> 3D extruded architectural mesh builder (`extrude_city_buildings_mesh`)
+    with stepped-tower setbacks, crescent sail-roof tapering, story-scaled facade UVs, and
+    automatic rooftop red aviation beacon placement (`height >= 60 m`).
+  - Procedural illuminated Ferris wheel landmark generator (`build_ferris_wheel_mesh`).
+"""
+from std.collections import List
+from std.math import cos, max, min, sin, sqrt
+
+from flint.assets.city_gis import (
+    ROOF_SAIL_CURVE,
+    ROOF_STEPPED_TOWER,
+    CityDataset,
+)
+from flint.assets.image import encode_png
+from flint.assets.mesh_builder import MeshBuilder
+from flint.assets.model import NativeMesh
+from flint.core.math import Vec2, Vec3
+from flint.procedural.grammar_wfc import (
+    BuildingStyle,
+    CgaBuildingWithInterior,
+    ScopeBox,
+    eval_cga_building_facades,
+)
+from flint.procedural.shapes import box, merge
+
+
+@fieldwise_init
+struct TwilightFacadeConfig(Copyable, ImplicitlyCopyable, Movable):
+    var cols: Int
+    var rows: Int
+    var lit_probability: Float32
+    var warm_ratio: Float32
+    var seed: UInt32
+
+    @staticmethod
+    def default_cfg() -> Self:
+        return Self(16, 24, Float32(0.46), Float32(0.62), UInt32(2026))
+
+
+@always_inline
+def _pack_argb(a: Int, r: Int, g: Int, b: Int) -> UInt32:
+    return (
+        (UInt32(max(0, min(255, a))) << 24)
+        | (UInt32(max(0, min(255, r))) << 16)
+        | (UInt32(max(0, min(255, g))) << 8)
+        | UInt32(max(0, min(255, b)))
+    )
+
+
+@always_inline
+def _hash01(a: Int, b: Int, seed: UInt32) -> Float32:
+    var h = (UInt32(a) * UInt32(0x9E3779B1)) ^ (UInt32(b) * UInt32(0x85EBCA77)) ^ (seed * UInt32(0xC2B2AE3D))
+    h ^= h >> 15
+    h *= UInt32(0x27D4EB2D)
+    h ^= h >> 13
+    return Float32(h & UInt32(0x00FFFFFF)) / Float32(16777215.0)
+
+
+def bake_twilight_facade_atlas(
+    width: Int = 256,
+    height: Int = 256,
+    cfg: TwilightFacadeConfig = TwilightFacadeConfig.default_cfg(),
+) -> Tuple[List[UInt32], List[UInt32]]:
+    """Bakes paired `(albedo_glass, emissive_windows)` twilight skyscraper facade textures."""
+    var w = max(32, width)
+    var h = max(32, height)
+    var n = w * h
+    var albedo = List[UInt32](length=n, fill=_pack_argb(255, 42, 48, 60))
+    var emissive = List[UInt32](length=n, fill=_pack_argb(255, 0, 0, 0))
+
+    var cols = max(4, cfg.cols)
+    var rows = max(4, cfg.rows)
+
+    for y in range(h):
+        var fy = Float32(y) / Float32(h) * Float32(rows)
+        var row = min(rows - 1, Int(fy))
+        var ly = fy - Float32(row)
+        # Mechanical / darkened floor bands every 12 floors
+        var is_mech_floor = (row % 12 == 0)
+        for x in range(w):
+            var fx = Float32(x) / Float32(w) * Float32(cols)
+            var col = min(cols - 1, Int(fx))
+            var lx = fx - Float32(col)
+            var idx = y * w + x
+
+            # Curtain-wall mullion frame vs window pane
+            var in_pane = (lx > Float32(0.14) and lx < Float32(0.86) and ly > Float32(0.22) and ly < Float32(0.86))
+            if not in_pane or is_mech_floor:
+                albedo[idx] = _pack_argb(255, 36, 40, 48)
+                continue
+
+            # Dark reflective dusk curtain glass
+            albedo[idx] = _pack_argb(255, 58, 72, 96)
+
+            # Per-office-room randomized illumination + partial venetian blind gradient
+            var r_lit = _hash01(col, row, cfg.seed)
+            var r_warm = _hash01(col + 31, row + 17, cfg.seed + 7)
+            var r_int = Float32(0.55) + Float32(0.45) * _hash01(col + 73, row + 41, cfg.seed + 19)
+            if r_lit < cfg.lit_probability:
+                var blind = Float32(0.65) + Float32(0.35) * ly
+                var intensity = r_int * blind
+                if r_warm < cfg.warm_ratio:
+                    # Warm tungsten / amber interior (2700K-3200K)
+                    emissive[idx] = _pack_argb(
+                        255,
+                        Int(Float32(255.0) * intensity),
+                        Int(Float32(204.0) * intensity),
+                        Int(Float32(130.0) * intensity),
+                    )
+                else:
+                    # Cool modern office fluorescent/LED (5600K)
+                    emissive[idx] = _pack_argb(
+                        255,
+                        Int(Float32(198.0) * intensity),
+                        Int(Float32(226.0) * intensity),
+                        Int(Float32(255.0) * intensity),
+                    )
+
+    return (albedo^, emissive^)
+
+
+def export_twilight_facade_pngs(
+    width: Int = 256,
+    height: Int = 256,
+    cfg: TwilightFacadeConfig = TwilightFacadeConfig.default_cfg(),
+) -> Tuple[List[UInt8], List[UInt8]]:
+    var maps = bake_twilight_facade_atlas(width, height, cfg)
+    var alb = maps[0].copy()
+    var emi = maps[1].copy()
+    var p_alb = encode_png(alb, width, height, "Flint TwilightFacade Albedo", alpha=False)
+    var p_emi = encode_png(emi, width, height, "Flint TwilightFacade Emissive", alpha=False)
+    return (p_alb^, p_emi^)
+
+
+def _append_extruded_ring(
+    mut mb: MeshBuilder,
+    ring: List[Vec2],
+    y0: Float32,
+    y1: Float32,
+    taper_top: Float32 = Float32(1.0),
+):
+    var n = len(ring)
+    if n < 3 or y1 <= y0:
+        return
+    var cx = Float32(0.0)
+    var cz = Float32(0.0)
+    for i in range(n):
+        cx += ring[i].x
+        cz += ring[i].y
+    cx /= Float32(n)
+    cz /= Float32(n)
+
+    var top_ring = List[Vec2](capacity=n)
+    for i in range(n):
+        top_ring.append(Vec2(cx + (ring[i].x - cx) * taper_top, cz + (ring[i].y - cz) * taper_top))
+
+    var h = y1 - y0
+    var u_acc = Float32(0.0)
+    for i in range(n):
+        var j = (i + 1) % n
+        var p0 = Vec3(ring[i].x, y0, ring[i].y)
+        var p1 = Vec3(ring[j].x, y0, ring[j].y)
+        var p2 = Vec3(top_ring[j].x, y1, top_ring[j].y)
+        var p3 = Vec3(top_ring[i].x, y1, top_ring[i].y)
+        var ex = p1.x - p0.x
+        var ez = p1.z - p0.z
+        var elen = max(Float32(1e-4), sqrt(ex * ex + ez * ez))
+        var nrm = Vec3(ez / elen, Float32(0.0), -ex / elen)
+        var u1 = u_acc + elen / Float32(18.0)
+        var v1 = h / Float32(36.0)
+        var v0 = mb.add_vertex(p0, nrm, u_acc, Float32(0.0))
+        var v1_i = mb.add_vertex(p1, nrm, u1, Float32(0.0))
+        var v2 = mb.add_vertex(p2, nrm, u1, v1)
+        var v3 = mb.add_vertex(p3, nrm, u_acc, v1)
+        mb.add_quad(v0, v1_i, v2, v3)
+        u_acc = u1
+
+    # Roof cap via 2D ear-clipping triangulation (handles arbitrary concave L/U/T footprints cleanly!)
+    var r_nrm = Vec3(0.0, 1.0, 0.0)
+    var cap_ids = List[Int](capacity=n)
+    for i in range(n):
+        cap_ids.append(
+            mb.add_vertex(
+                Vec3(top_ring[i].x, y1, top_ring[i].y),
+                r_nrm,
+                top_ring[i].x * Float32(0.05),
+                top_ring[i].y * Float32(0.05),
+            )
+        )
+    var tris = _triangulate_polygon_earclip(top_ring)
+    var nt = len(tris) // 3
+    for ti in range(nt):
+        mb.add_tri(cap_ids[tris[ti * 3]], cap_ids[tris[ti * 3 + 1]], cap_ids[tris[ti * 3 + 2]])
+
+
+def _cross2d(a: Vec2, b: Vec2, c: Vec2) -> Float32:
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+
+
+def _pt_in_tri2d(p: Vec2, a: Vec2, b: Vec2, c: Vec2, ccw: Bool) -> Bool:
+    var c1 = _cross2d(a, b, p)
+    var c2 = _cross2d(b, c, p)
+    var c3 = _cross2d(c, a, p)
+    if ccw:
+        return c1 >= Float32(-1.0e-5) and c2 >= Float32(-1.0e-5) and c3 >= Float32(-1.0e-5)
+    return c1 <= Float32(1.0e-5) and c2 <= Float32(1.0e-5) and c3 <= Float32(1.0e-5)
+
+
+def _triangulate_polygon_earclip(ring: List[Vec2]) -> List[Int]:
+    """Ear-clipping 2D triangulation returning flat index triples for simple convex or concave rings."""
+    var n = len(ring)
+    var out = List[Int]()
+    if n < 3:
+        return out^
+    var area2 = Float32(0.0)
+    for i in range(n):
+        var j = (i + 1) % n
+        area2 += ring[i].x * ring[j].y - ring[j].x * ring[i].y
+    var ccw = area2 >= Float32(0.0)
+
+    var poly = List[Int](capacity=n)
+    for i in range(n):
+        poly.append(i)
+
+    var guard = n * n + 8
+    while len(poly) > 3 and guard > 0:
+        guard -= 1
+        var m = len(poly)
+        var clipped = False
+        for i in range(m):
+            var i_prev = poly[(i + m - 1) % m]
+            var i_curr = poly[i]
+            var i_next = poly[(i + 1) % m]
+            var a = ring[i_prev]
+            var b = ring[i_curr]
+            var c = ring[i_next]
+            var cr = _cross2d(a, b, c)
+            var is_convex = (cr > Float32(1.0e-6)) if ccw else (cr < Float32(-1.0e-6))
+            if not is_convex:
+                continue
+            var has_inside = False
+            for k in range(m):
+                var ik = poly[k]
+                if ik == i_prev or ik == i_curr or ik == i_next:
+                    continue
+                if _pt_in_tri2d(ring[ik], a, b, c, ccw):
+                    has_inside = True
+                    break
+            if not has_inside:
+                if ccw:
+                    out.append(i_prev); out.append(i_curr); out.append(i_next)
+                else:
+                    out.append(i_prev); out.append(i_next); out.append(i_curr)
+                _ = poly.pop(i)
+                clipped = True
+                break
+        if not clipped:
+            break
+
+    if len(poly) == 3:
+        if ccw:
+            out.append(poly[0]); out.append(poly[1]); out.append(poly[2])
+        else:
+            out.append(poly[0]); out.append(poly[2]); out.append(poly[1])
+    elif len(poly) > 3:
+        for i in range(1, len(poly) - 1):
+            out.append(poly[0]); out.append(poly[i]); out.append(poly[i + 1])
+    return out^
+
+
+def _scale_ring(ring: List[Vec2], factor: Float32) -> List[Vec2]:
+    var n = len(ring)
+    var out = List[Vec2](capacity=n)
+    if n == 0:
+        return out^
+    var cx = Float32(0.0)
+    var cz = Float32(0.0)
+    for i in range(n):
+        cx += ring[i].x
+        cz += ring[i].y
+    cx /= Float32(n)
+    cz /= Float32(n)
+    for i in range(n):
+        out.append(Vec2(cx + (ring[i].x - cx) * factor, cz + (ring[i].y - cz) * factor))
+    return out^
+
+
+def extrude_city_buildings_mesh(
+    dataset: CityDataset,
+    max_buildings: Int = 512,
+) -> Tuple[NativeMesh, List[Vec3]]:
+    """Extrudes GIS buildings into a unified 3D skyline mesh + returns rooftop red aviation beacons."""
+    var mb = MeshBuilder()
+    var beacons = List[Vec3]()
+    var limit = min(len(dataset.buildings), max(1, max_buildings))
+
+    for bi in range(limit):
+        ref b = dataset.buildings[bi]
+        if len(b.footprint_xz) < 3:
+            continue
+        var y0 = b.base_y_m
+        var h = b.height_m
+        if b.roof_style == ROOF_STEPPED_TOWER and h > Float32(80.0):
+            # Cleanly chained 3-tier tapered skyscraper setback (Landmark / Queen's Square silhouette)
+            var r1 = _scale_ring(b.footprint_xz, Float32(0.90))
+            var r2 = _scale_ring(b.footprint_xz, Float32(0.76))
+            _append_extruded_ring(mb, b.footprint_xz, y0, y0 + h * Float32(0.68), Float32(0.90))
+            _append_extruded_ring(mb, r1, y0 + h * Float32(0.68), y0 + h * Float32(0.90), Float32(0.84))
+            _append_extruded_ring(mb, r2, y0 + h * Float32(0.90), y0 + h, Float32(0.82))
+        elif b.roof_style == ROOF_SAIL_CURVE and h > Float32(50.0):
+            # Smoothly chained crescent/sail waterfront tower tapering cleanly toward apex
+            var r1 = _scale_ring(b.footprint_xz, Float32(0.82))
+            var r2 = _scale_ring(b.footprint_xz, Float32(0.54))
+            _append_extruded_ring(mb, b.footprint_xz, y0, y0 + h * Float32(0.45), Float32(0.82))
+            _append_extruded_ring(mb, r1, y0 + h * Float32(0.45), y0 + h * Float32(0.80), Float32(0.66))
+            _append_extruded_ring(mb, r2, y0 + h * Float32(0.80), y0 + h, Float32(0.35))
+        else:
+            _append_extruded_ring(mb, b.footprint_xz, y0, y0 + h, Float32(1.0))
+
+        if b.has_beacon:
+            var cx = Float32(0.0)
+            var cz = Float32(0.0)
+            for k in range(len(b.footprint_xz)):
+                cx += b.footprint_xz[k].x
+                cz += b.footprint_xz[k].y
+            cx /= Float32(len(b.footprint_xz))
+            cz /= Float32(len(b.footprint_xz))
+            beacons.append(Vec3(cx, y0 + h + Float32(2.5), cz))
+
+    return (mb^.finish(), beacons^)
+
+
+def build_ferris_wheel_mesh(
+    center: Vec3 = Vec3(86.0, 58.0, -135.0),
+    radius_m: Float32 = Float32(50.0),
+    spokes: Int = 24,
+) -> NativeMesh:
+    """Builds a procedural waterfront Ferris wheel landmark (rim truss, radial spokes & A-frame legs)."""
+    var mb = MeshBuilder()
+    var ns = max(8, spokes)
+    var tau = Float32(6.28318530)
+    var rim_t = Float32(2.4)
+    var half_d = Float32(3.0)
+
+    # Outer rim segments
+    for i in range(ns):
+        var a0 = Float32(i) / Float32(ns) * tau
+        var a1 = Float32((i + 1) % ns) / Float32(ns) * tau
+        var c0 = cos(a0); var s0 = sin(a0)
+        var c1 = cos(a1); var s1 = sin(a1)
+        var p00 = Vec3(center.x + c0 * radius_m, center.y + s0 * radius_m, center.z - half_d)
+        var p01 = Vec3(center.x + c1 * radius_m, center.y + s1 * radius_m, center.z - half_d)
+        var p10 = Vec3(center.x + c0 * (radius_m - rim_t), center.y + s0 * (radius_m - rim_t), center.z + half_d)
+        var p11 = Vec3(center.x + c1 * (radius_m - rim_t), center.y + s1 * (radius_m - rim_t), center.z + half_d)
+        var nrm = Vec3(0.0, 0.0, 1.0)
+        var v0 = mb.add_vertex(p00, nrm, Float32(0.0), Float32(0.0))
+        var v1 = mb.add_vertex(p01, nrm, Float32(1.0), Float32(0.0))
+        var v2 = mb.add_vertex(p11, nrm, Float32(1.0), Float32(1.0))
+        var v3 = mb.add_vertex(p10, nrm, Float32(0.0), Float32(1.0))
+        mb.add_quad(v0, v1, v2, v3)
+
+        # Radial spoke ribbon from hub to rim
+        var sw = Float32(0.65)
+        var rx = -s0 * sw
+        var ry = c0 * sw
+        var s0_i = mb.add_vertex(Vec3(center.x - rx, center.y - ry, center.z), nrm, Float32(0.0), Float32(0.0))
+        var s1_i = mb.add_vertex(Vec3(center.x + rx, center.y + ry, center.z), nrm, Float32(1.0), Float32(0.0))
+        var s2_i = mb.add_vertex(Vec3(center.x + c0 * radius_m + rx, center.y + s0 * radius_m + ry, center.z), nrm, Float32(1.0), Float32(1.0))
+        var s3_i = mb.add_vertex(Vec3(center.x + c0 * radius_m - rx, center.y + s0 * radius_m - ry, center.z), nrm, Float32(0.0), Float32(1.0))
+        mb.add_quad(s0_i, s1_i, s2_i, s3_i)
+
+    # A-frame support legs down to ground Y = 0
+    var leg_spread = radius_m * Float32(0.55)
+    var n_leg = Vec3(0.0, 0.0, 1.0)
+    for side in range(-1, 2, 2):
+        var sx = Float32(side) * leg_spread
+        var l0 = mb.add_vertex(Vec3(center.x - Float32(2.0), center.y, center.z), n_leg, Float32(0.0), Float32(0.0))
+        var l1 = mb.add_vertex(Vec3(center.x + Float32(2.0), center.y, center.z), n_leg, Float32(1.0), Float32(0.0))
+        var l2 = mb.add_vertex(Vec3(center.x + sx + Float32(2.5), Float32(0.0), center.z), n_leg, Float32(1.0), Float32(1.0))
+        var l3 = mb.add_vertex(Vec3(center.x + sx - Float32(2.5), Float32(0.0), center.z), n_leg, Float32(0.0), Float32(1.0))
+        mb.add_quad(l0, l1, l2, l3)
+
+    return mb^.finish()
+
+
+def build_waterfront_props_mesh() -> NativeMesh:
+    """Builds Yokohama waterfront dressing: quay piers, moored boats, roller coaster loop & expressway."""
+    var mb = MeshBuilder()
+    var n_up = Vec3(0.0, 1.0, 0.0)
+
+    # 1. Waterfront quay promenade deck & Red Brick pier aprons (Y = 0..2.2m)
+    var quay = List[Vec2]()
+    quay.append(Vec2(-540.0, -72.0))
+    quay.append(Vec2(540.0, -72.0))
+    quay.append(Vec2(540.0, -820.0))
+    quay.append(Vec2(-540.0, -820.0))
+    _append_extruded_ring(mb, quay, Float32(-1.5), Float32(2.2), Float32(1.0))
+
+    # Three finger piers extending into the bay (Z = -72 .. +18m)
+    for pi in range(3):
+        var px = Float32(-150.0) + Float32(pi) * Float32(140.0)
+        var pier = List[Vec2]()
+        pier.append(Vec2(px - Float32(14.0), Float32(18.0)))
+        pier.append(Vec2(px + Float32(14.0), Float32(18.0)))
+        pier.append(Vec2(px + Float32(14.0), Float32(-72.0)))
+        pier.append(Vec2(px - Float32(14.0), Float32(-72.0)))
+        _append_extruded_ring(mb, pier, Float32(-1.0), Float32(1.8), Float32(1.0))
+
+    # 2. Six moored excursion boats/yachts along the waterfront piers
+    for bi in range(6):
+        var bx = Float32(-175.0) + Float32(bi) * Float32(58.0)
+        var bz = Float32(-18.0) + Float32((bi % 3) * 14)
+        var hull = List[Vec2]()
+        hull.append(Vec2(bx - Float32(3.5), bz - Float32(9.0)))
+        hull.append(Vec2(bx + Float32(3.5), bz - Float32(9.0)))
+        hull.append(Vec2(bx + Float32(4.2), bz + Float32(5.0)))
+        hull.append(Vec2(bx, bz + Float32(11.0)))  # pointed bow
+        hull.append(Vec2(bx - Float32(4.2), bz + Float32(5.0)))
+        _append_extruded_ring(mb, hull, Float32(-0.4), Float32(2.4), Float32(0.88))
+        var cabin = List[Vec2]()
+        cabin.append(Vec2(bx - Float32(2.4), bz - Float32(5.0)))
+        cabin.append(Vec2(bx + Float32(2.4), bz - Float32(5.0)))
+        cabin.append(Vec2(bx + Float32(2.4), bz + Float32(3.0)))
+        cabin.append(Vec2(bx - Float32(2.4), bz + Float32(3.0)))
+        _append_extruded_ring(mb, cabin, Float32(2.4), Float32(5.2), Float32(0.82))
+
+    # 3. Elevated coastal expressway viaduct spanning behind the waterfront (Y = 12..14.5m)
+    var hwy = List[Vec2]()
+    hwy.append(Vec2(-520.0, -118.0))
+    hwy.append(Vec2(520.0, -118.0))
+    hwy.append(Vec2(520.0, -132.0))
+    hwy.append(Vec2(-520.0, -132.0))
+    _append_extruded_ring(mb, hwy, Float32(11.5), Float32(14.0), Float32(1.0))
+
+    # 4. Looping waterfront roller coaster track beside the Ferris wheel (X = 35..140, Z = -98)
+    var track_segs = 32
+    var tau = Float32(6.28318530)
+    for si in range(track_segs):
+        var t0 = Float32(si) / Float32(track_segs)
+        var t1 = Float32(si + 1) / Float32(track_segs)
+        var x0 = Float32(32.0) + t0 * Float32(105.0)
+        var x1 = Float32(32.0) + t1 * Float32(105.0)
+        var y0 = Float32(14.0) + Float32(18.0) * sin(t0 * tau * Float32(1.5)) * sin(t0 * tau * Float32(1.5))
+        var y1 = Float32(14.0) + Float32(18.0) * sin(t1 * tau * Float32(1.5)) * sin(t1 * tau * Float32(1.5))
+        var z0 = Float32(-96.0) + Float32(10.0) * cos(t0 * tau)
+        var z1 = Float32(-96.0) + Float32(10.0) * cos(t1 * tau)
+        var v0 = mb.add_vertex(Vec3(x0, y0, z0 - Float32(1.4)), n_up, Float32(0.0), Float32(0.0))
+        var v1 = mb.add_vertex(Vec3(x1, y1, z1 - Float32(1.4)), n_up, Float32(1.0), Float32(0.0))
+        var v2 = mb.add_vertex(Vec3(x1, y1, z1 + Float32(1.4)), n_up, Float32(1.0), Float32(1.0))
+        var v3 = mb.add_vertex(Vec3(x0, y0, z0 + Float32(1.4)), n_up, Float32(0.0), Float32(1.0))
+        mb.add_quad(v0, v1, v2, v3)
+
+    return mb^.finish()
+
+
+@fieldwise_init
+struct UrbanParcel(Copyable, ImplicitlyCopyable, Movable):
+    """Single subdivided urban building lot within a street block."""
+
+    var origin: Vec3
+    var width_m: Float32
+    var depth_m: Float32
+    var yaw_rad: Float32
+    var stories: Int
+    var seed: Int
+
+
+struct UrbanBlockOutput(Copyable, Movable):
+    """Synthesized street block combining subdivided parcels, 4-sided CGA facades & door-carved interiors."""
+
+    var parcels: List[UrbanParcel]
+    var buildings: List[CgaBuildingWithInterior]
+    var combined_mesh: NativeMesh
+
+    def __init__(out self):
+        self.parcels = List[UrbanParcel]()
+        self.buildings = List[CgaBuildingWithInterior]()
+        self.combined_mesh = NativeMesh()
+
+
+def subdivide_urban_block_parcels(
+    block_origin: Vec3 = Vec3(),
+    block_width_m: Float32 = Float32(48.0),
+    block_depth_m: Float32 = Float32(36.0),
+    sidewalk_margin_m: Float32 = Float32(3.0),
+    target_parcel_w_m: Float32 = Float32(14.0),
+    stories_min: Int = 2,
+    stories_max: Int = 5,
+    seed: Int = 2026,
+) -> List[UrbanParcel]:
+    """Subdivides a city street block into dual-facing buildable architectural parcels."""
+    var out = List[UrbanParcel]()
+    var usable_w = max(Float32(8.0), block_width_m - sidewalk_margin_m * Float32(2.0))
+    var usable_d = max(Float32(8.0), block_depth_m - sidewalk_margin_m * Float32(2.0))
+    var cols = max(1, min(12, Int(usable_w / max(Float32(6.0), target_parcel_w_m))))
+    var rows = 2 if usable_d >= Float32(16.0) else 1
+    var lot_w = usable_w / Float32(cols)
+    var lot_d = usable_d / Float32(rows)
+    var gap = Float32(1.4)
+    var s_lo = max(1, stories_min)
+    var s_hi = max(s_lo, stories_max)
+
+    var idx = 0
+    for r in range(rows):
+        var cz = block_origin.z - usable_d * Float32(0.5) + (Float32(r) + Float32(0.5)) * lot_d
+        var yaw = Float32(0.0) if (r == rows - 1) else Float32(3.14159265)
+        for c in range(cols):
+            var cx = block_origin.x - usable_w * Float32(0.5) + (Float32(c) + Float32(0.5)) * lot_w
+            var h_rnd = _hash01(idx, 11, UInt32(max(1, seed)))
+            var st = s_lo + Int(h_rnd * Float32(s_hi - s_lo + 1))
+            st = min(s_hi, max(s_lo, st))
+            out.append(
+                UrbanParcel(
+                    Vec3(cx, block_origin.y, cz),
+                    max(Float32(6.0), lot_w - gap),
+                    max(Float32(6.0), lot_d - gap),
+                    yaw,
+                    st,
+                    seed + idx * 101,
+                )
+            )
+            idx += 1
+    return out^
+
+
+def build_cga_urban_block(
+    block_origin: Vec3 = Vec3(),
+    block_width_m: Float32 = Float32(48.0),
+    block_depth_m: Float32 = Float32(36.0),
+    include_interiors: Bool = True,
+    seed: Int = 2026,
+) -> UrbanBlockOutput:
+    """Synthesizes a complete street block: sidewalk plinth + subdivided parcels + 4-sided CGA facades & interiors."""
+    var out = UrbanBlockOutput()
+    out.parcels = subdivide_urban_block_parcels(
+        block_origin, block_width_m, block_depth_m, Float32(3.0), Float32(14.0), 2, 4, seed
+    )
+    var parts = List[NativeMesh]()
+    # Street-level sidewalk slab
+    var curb = box(block_width_m, Float32(0.24), block_depth_m)
+    var cvc = curb.vertex_count()
+    for vi in range(cvc):
+        curb.positions[vi * 3] += block_origin.x
+        curb.positions[vi * 3 + 1] += block_origin.y - Float32(0.12)
+        curb.positions[vi * 3 + 2] += block_origin.z
+    parts.append(curb^)
+
+    for pi in range(len(out.parcels)):
+        var p = out.parcels[pi]
+        var style = BuildingStyle()
+        style.stories = p.stories
+        style.story_height = Float32(3.4)
+        var sc = ScopeBox(p.origin, Vec3(p.width_m, Float32(p.stories) * style.story_height, p.depth_m), p.yaw_rad)
+        var bldg = eval_cga_building_facades(sc, style, include_interiors, 4, p.seed, pi + 1)
+        parts.append(bldg.combined_mesh.copy())
+        out.buildings.append(bldg^)
+
+    out.combined_mesh = merge(parts)
+    out.combined_mesh.ensure_bounds()
+    return out^
+

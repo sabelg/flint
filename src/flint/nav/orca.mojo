@@ -15,13 +15,52 @@ from std.collections import List
 from std.math import sqrt, abs, min, max, floor, isfinite
 from flint.core.math import Vec3
 from flint.core.detsort import mix64
+from flint.core.jobs import JobPool
+from flint.core.ecs import run_parallel_ctx
 from flint.physics.solver_bodies import F8, LANES
-from flint.nav.navmesh import NavMesh, NavPath
+from flint.nav.navmesh import NavMesh, NavPath, NavQueryFilter
 
 comptime _ORCA_HASH_BUCKETS: Int = 512
 comptime _ORCA_WALL_BUCKETS: Int = 512
 comptime _ORCA_WALL_CELL_SIZE: Float32 = 4.0
 comptime _ORCA_EPS: Float32 = 1.0e-5
+comptime _ORCA_AGENTS_PER_JOB: Int = 16
+comptime _ORCA_PARALLEL_MIN_AGENTS: Int = 32
+
+
+@fieldwise_init
+struct _OrcaSolveShared(Copyable, ImplicitlyCopyable, Movable):
+    var sim_addr: Int
+    var head_addr: Int
+    var next_addr: Int
+    var cx_addr: Int
+    var cz_addr: Int
+    var nvx_addr: Int
+    var nvz_addr: Int
+    var count: Int
+    var has_walls: Bool
+    var inv_tau: Float32
+    var inv_tau_obst: Float32
+    var inv_dt: Float32
+    var nb_dist2: Float32
+
+
+def _run_orca_chunk_job(context: Int, chunk: Int):
+    ref sh = Pointer[_OrcaSolveShared, MutAnyOrigin](unsafe_from_address=context)[unsafe_offset=0]
+    ref sim = Pointer[CrowdSimulator, MutAnyOrigin](unsafe_from_address=sh.sim_addr)[unsafe_offset=0]
+    ref head = Pointer[List[Int], MutAnyOrigin](unsafe_from_address=sh.head_addr)[unsafe_offset=0]
+    ref next_agent = Pointer[List[Int], MutAnyOrigin](unsafe_from_address=sh.next_addr)[unsafe_offset=0]
+    ref agent_cx = Pointer[List[Int], MutAnyOrigin](unsafe_from_address=sh.cx_addr)[unsafe_offset=0]
+    ref agent_cz = Pointer[List[Int], MutAnyOrigin](unsafe_from_address=sh.cz_addr)[unsafe_offset=0]
+    ref new_vx = Pointer[List[Float32], MutAnyOrigin](unsafe_from_address=sh.nvx_addr)[unsafe_offset=0]
+    ref new_vz = Pointer[List[Float32], MutAnyOrigin](unsafe_from_address=sh.nvz_addr)[unsafe_offset=0]
+    var first = chunk * _ORCA_AGENTS_PER_JOB
+    var end = min(sh.count, first + _ORCA_AGENTS_PER_JOB)
+    sim._solve_orca_chunk(
+        first, end, head, next_agent, agent_cx, agent_cz,
+        sh.has_walls, sh.inv_tau, sh.inv_tau_obst, sh.inv_dt, sh.nb_dist2,
+        new_vx, new_vz,
+    )
 
 
 @always_inline
@@ -903,137 +942,32 @@ struct CrowdSimulator(Copyable, Movable):
                         self.pz[i] = cp[1] + nwz * ri
         return changed
 
-    def step_orca_simd8(mut self, dt: Float32):
-        """Executes one full crowd steering tick using SoA 8-wide `F8` SIMD preferred velocity,
-        8-wide `F8` SIMD ORCA half-plane generation, 2D/3D LP solve, `F8` position update,
-        and spatial-grid hard-constraint depenetration."""
-        if self.count == 0 or not isfinite(dt) or dt <= Float32(1.0e-7):
-            return
-        var safe_dt = min(dt, Float32(1.0))
-        for i in range(self.count):
-            if not self.active[i]:
-                continue
-            if not isfinite(self.px[i]):
-                self.px[i] = Float32(0.0)
-            if not isfinite(self.py[i]):
-                self.py[i] = Float32(0.0)
-            if not isfinite(self.pz[i]):
-                self.pz[i] = Float32(0.0)
-            if not isfinite(self.vx[i]):
-                self.vx[i] = Float32(0.0)
-            if not isfinite(self.vy[i]):
-                self.vy[i] = Float32(0.0)
-            if not isfinite(self.vz[i]):
-                self.vz[i] = Float32(0.0)
-            if not isfinite(self.pref_vx[i]):
-                self.pref_vx[i] = Float32(0.0)
-            if not isfinite(self.pref_vz[i]):
-                self.pref_vz[i] = Float32(0.0)
-            if not isfinite(self.max_speed[i]) or self.max_speed[i] < Float32(0.0):
-                self.max_speed[i] = Float32(0.0)
-            if not isfinite(self.radius[i]) or self.radius[i] < Float32(0.01):
-                self.radius[i] = Float32(0.01)
-            if self.has_goal[i] and (not isfinite(self.goal_x[i]) or not isfinite(self.goal_z[i])):
-                self.has_goal[i] = False
-                self.goal_x[i] = self.px[i]
-                self.goal_z[i] = self.pz[i]
-                self.pref_vx[i] = Float32(0.0)
-                self.pref_vz[i] = Float32(0.0)
-        self._pad_columns()
-        var n_batches = self.padded // LANES
-        var p_ptr = self.px.unsafe_ptr()
-        var pz_ptr = self.pz.unsafe_ptr()
-        var ms_ptr = self.max_speed.unsafe_ptr()
-
-        # Effective local steering targets (direct goal or wall-endpoint doorway detour)
-        var steer_x = List[Float32](length=self.padded, fill=Float32(1.0e6))
-        var steer_z = List[Float32](length=self.padded, fill=Float32(1.0e6))
-        var has_walls = len(self.walls) > 0
-        if has_walls:
-            self._ensure_wall_grid()
-        var wall_cands = List[Int]()
-        var wall_stamp = List[Int](length=len(self.walls), fill=0)
-        var cur_wall_stamp = 0
-        for i in range(self.count):
-            if self.active[i] and self.has_goal[i]:
-                if has_walls:
-                    var tgt = self._steer_target_around_walls(
-                        self.px[i], self.pz[i], self.goal_x[i], self.goal_z[i], self.radius[i],
-                        wall_cands, wall_stamp, cur_wall_stamp,
-                    )
-                    steer_x[i] = tgt[0]
-                    steer_z[i] = tgt[1]
-                else:
-                    steer_x[i] = self.goal_x[i]
-                    steer_z[i] = self.goal_z[i]
-
-        var sx_ptr = steer_x.unsafe_ptr()
-        var sz_ptr = steer_z.unsafe_ptr()
-
-        # 1. 8-wide SIMD preferred velocity update toward steering target (with subtle right-hand lane bias)
-        for b in range(n_batches):
-            var at = b * LANES
-            var cur_x = p_ptr.unsafe_load[width=LANES](at)
-            var cur_z = pz_ptr.unsafe_load[width=LANES](at)
-            var tgt_x = sx_ptr.unsafe_load[width=LANES](at)
-            var tgt_z = sz_ptr.unsafe_load[width=LANES](at)
-            var mspd = ms_ptr.unsafe_load[width=LANES](at)
-
-            var dx = tgt_x - cur_x
-            var dz = tgt_z - cur_z
-            var d2 = dx * dx + dz * dz
-            var d = sqrt(max(d2, F8(1.0e-12)))
-            var desired_spd = min(mspd, d * F8(3.0))
-            var scale = d2.gt(F8(1.0e-8)).select(desired_spd / d, F8(0.0))
-            var want_x = dx * scale
-            var want_z = dz * scale
-
-            comptime for lane in range(LANES):
-                var idx = at + lane
-                if idx < self.count and self.active[idx] and self.has_goal[idx]:
-                    # Subtle right-hand traffic bias (~1.4 deg when far, 0 near goal) organizes opposing flows into lanes
-                    var dist_l = d[lane]
-                    var rh_bias = Float32(0.025) if dist_l > Float32(1.5) else Float32(0.0)
-                    var jitter = Float32(((idx * 73) & 15) - 8) * Float32(2.0e-4)
-                    var b_ang = rh_bias + jitter
-                    # In XZ: right-hand perpendicular of (vx, vz) is (-vz, +vx)
-                    self.pref_vx[idx] = want_x[lane] - want_z[lane] * b_ang
-                    self.pref_vz[idx] = want_z[lane] + want_x[lane] * b_ang
-
-        # 2. Build O(N) spatial hash grid for neighbor queries
-        var cell_sz = max(Float32(1.0), self.neighbor_dist)
-        var inv_cs = Float32(1.0) / cell_sz
-        var head = List[Int](length=_ORCA_HASH_BUCKETS, fill=-1)
-        var next_agent = List[Int](length=self.count, fill=-1)
-        var agent_cx = List[Int](length=self.count, fill=0)
-        var agent_cz = List[Int](length=self.count, fill=0)
-        var max_r = Float32(0.05)
-
-        for i in range(self.count):
-            if not self.active[i]:
-                continue
-            if self.radius[i] > max_r:
-                max_r = self.radius[i]
-            var cx = _safe_cell_coord(self.px[i], inv_cs)
-            var cz = _safe_cell_coord(self.pz[i], inv_cs)
-            agent_cx[i] = cx
-            agent_cz[i] = cz
-            var bkt = Self._cell_bucket(cx, cz)
-            next_agent[i] = head[bkt]
-            head[bkt] = i
-
-        # 3. Per-agent ORCA constraint construction (8 neighbors per F8 SIMD vector!) + 2D/3D LP solve
-        var new_vx = List[Float32](length=self.padded, fill=0.0)
-        var new_vz = List[Float32](length=self.padded, fill=0.0)
-        var inv_tau = Float32(1.0) / self.time_horizon
-        var inv_tau_obst = Float32(1.0) / self.time_horizon_obst
-        var inv_dt = Float32(1.0) / safe_dt
-        var nb_dist2 = self.neighbor_dist * self.neighbor_dist
-
+    def _solve_orca_chunk(
+        self,
+        first: Int,
+        end: Int,
+        head: List[Int],
+        next_agent: List[Int],
+        agent_cx: List[Int],
+        agent_cz: List[Int],
+        has_walls: Bool,
+        inv_tau: Float32,
+        inv_tau_obst: Float32,
+        inv_dt: Float32,
+        nb_dist2: Float32,
+        mut new_vx: List[Float32],
+        mut new_vz: List[Float32],
+    ):
+        """Solves ORCA velocity constraints for agents `[first, end)` using thread-local scratch.
+        Reads immutable agent state and writes exclusively to `new_vx[i], new_vz[i]`."""
         var nb_indices = List[Int](capacity=self.max_neighbors + 8)
         var nb_d2 = List[Float32](capacity=self.max_neighbors + 8)
+        var lines = List[OrcaLine](capacity=self.max_neighbors + 8)
+        var wall_cands = List[Int]()
+        var wall_stamp = List[Int](length=len(self.walls) if has_walls else 0, fill=0)
+        var cur_wall_stamp = 0
 
-        for i in range(self.count):
+        for i in range(first, end):
             if not self.active[i]:
                 continue
             var aix = self.px[i]
@@ -1043,7 +977,7 @@ struct CrowdSimulator(Copyable, Movable):
             var ri = self.radius[i]
             var mspd_i = self.max_speed[i]
 
-            var lines = List[OrcaLine](capacity=self.max_neighbors + 8)
+            lines.clear()
             if has_walls:
                 var wall_hdist = ri + Float32(0.025) + mspd_i * self.time_horizon_obst + Float32(0.25)
                 cur_wall_stamp += 1
@@ -1209,6 +1143,162 @@ struct CrowdSimulator(Copyable, Movable):
             new_vx[i] = rvx_sol
             new_vz[i] = rvz_sol
 
+    def step_orca_simd8(mut self, dt: Float32, pool_address: Int = 0):
+        """Executes one full crowd steering tick using SoA 8-wide `F8` SIMD preferred velocity,
+        8-wide `F8` SIMD ORCA half-plane generation, 2D/3D LP solve, `F8` position update,
+        and spatial-grid hard-constraint depenetration."""
+        if self.count == 0 or not isfinite(dt) or dt <= Float32(1.0e-7):
+            return
+        var safe_dt = min(dt, Float32(1.0))
+        for i in range(self.count):
+            if not self.active[i]:
+                continue
+            if not isfinite(self.px[i]):
+                self.px[i] = Float32(0.0)
+            if not isfinite(self.py[i]):
+                self.py[i] = Float32(0.0)
+            if not isfinite(self.pz[i]):
+                self.pz[i] = Float32(0.0)
+            if not isfinite(self.vx[i]):
+                self.vx[i] = Float32(0.0)
+            if not isfinite(self.vy[i]):
+                self.vy[i] = Float32(0.0)
+            if not isfinite(self.vz[i]):
+                self.vz[i] = Float32(0.0)
+            if not isfinite(self.pref_vx[i]):
+                self.pref_vx[i] = Float32(0.0)
+            if not isfinite(self.pref_vz[i]):
+                self.pref_vz[i] = Float32(0.0)
+            if not isfinite(self.max_speed[i]) or self.max_speed[i] < Float32(0.0):
+                self.max_speed[i] = Float32(0.0)
+            if not isfinite(self.radius[i]) or self.radius[i] < Float32(0.01):
+                self.radius[i] = Float32(0.01)
+            if self.has_goal[i] and (not isfinite(self.goal_x[i]) or not isfinite(self.goal_z[i])):
+                self.has_goal[i] = False
+                self.goal_x[i] = self.px[i]
+                self.goal_z[i] = self.pz[i]
+                self.pref_vx[i] = Float32(0.0)
+                self.pref_vz[i] = Float32(0.0)
+        self._pad_columns()
+        var n_batches = self.padded // LANES
+        var p_ptr = self.px.unsafe_ptr()
+        var pz_ptr = self.pz.unsafe_ptr()
+        var ms_ptr = self.max_speed.unsafe_ptr()
+
+        # Effective local steering targets (direct goal or wall-endpoint doorway detour)
+        var steer_x = List[Float32](length=self.padded, fill=Float32(1.0e6))
+        var steer_z = List[Float32](length=self.padded, fill=Float32(1.0e6))
+        var has_walls = len(self.walls) > 0
+        if has_walls:
+            self._ensure_wall_grid()
+        var wall_cands = List[Int]()
+        var wall_stamp = List[Int](length=len(self.walls), fill=0)
+        var cur_wall_stamp = 0
+        for i in range(self.count):
+            if self.active[i] and self.has_goal[i]:
+                if has_walls:
+                    var tgt = self._steer_target_around_walls(
+                        self.px[i], self.pz[i], self.goal_x[i], self.goal_z[i], self.radius[i],
+                        wall_cands, wall_stamp, cur_wall_stamp,
+                    )
+                    steer_x[i] = tgt[0]
+                    steer_z[i] = tgt[1]
+                else:
+                    steer_x[i] = self.goal_x[i]
+                    steer_z[i] = self.goal_z[i]
+
+        var sx_ptr = steer_x.unsafe_ptr()
+        var sz_ptr = steer_z.unsafe_ptr()
+
+        # 1. 8-wide SIMD preferred velocity update toward steering target (with subtle right-hand lane bias)
+        for b in range(n_batches):
+            var at = b * LANES
+            var cur_x = p_ptr.unsafe_load[width=LANES](at)
+            var cur_z = pz_ptr.unsafe_load[width=LANES](at)
+            var tgt_x = sx_ptr.unsafe_load[width=LANES](at)
+            var tgt_z = sz_ptr.unsafe_load[width=LANES](at)
+            var mspd = ms_ptr.unsafe_load[width=LANES](at)
+
+            var dx = tgt_x - cur_x
+            var dz = tgt_z - cur_z
+            var d2 = dx * dx + dz * dz
+            var d = sqrt(max(d2, F8(1.0e-12)))
+            var desired_spd = min(mspd, d * F8(3.0))
+            var scale = d2.gt(F8(1.0e-8)).select(desired_spd / d, F8(0.0))
+            var want_x = dx * scale
+            var want_z = dz * scale
+
+            comptime for lane in range(LANES):
+                var idx = at + lane
+                if idx < self.count and self.active[idx] and self.has_goal[idx]:
+                    # Subtle right-hand traffic bias (~2.3 deg when far, 0 near goal) organizes opposing flows into lanes
+                    var dist_l = d[lane]
+                    var rh_bias = Float32(0.04) if dist_l > Float32(1.5) else Float32(0.0)
+                    var jitter = Float32(((idx * 73) & 15) - 8) * Float32(2.0e-4)
+                    var b_ang = rh_bias + jitter
+                    # In XZ: right-hand perpendicular of (vx, vz) is (-vz, +vx)
+                    self.pref_vx[idx] = want_x[lane] - want_z[lane] * b_ang
+                    self.pref_vz[idx] = want_z[lane] + want_x[lane] * b_ang
+
+        # 2. Build O(N) spatial hash grid for neighbor queries
+        var cell_sz = max(Float32(1.0), self.neighbor_dist)
+        var inv_cs = Float32(1.0) / cell_sz
+        var head = List[Int](length=_ORCA_HASH_BUCKETS, fill=-1)
+        var next_agent = List[Int](length=self.count, fill=-1)
+        var agent_cx = List[Int](length=self.count, fill=0)
+        var agent_cz = List[Int](length=self.count, fill=0)
+        var max_r = Float32(0.05)
+
+        for i in range(self.count):
+            if not self.active[i]:
+                continue
+            if self.radius[i] > max_r:
+                max_r = self.radius[i]
+            var cx = _safe_cell_coord(self.px[i], inv_cs)
+            var cz = _safe_cell_coord(self.pz[i], inv_cs)
+            agent_cx[i] = cx
+            agent_cz[i] = cz
+            var bkt = Self._cell_bucket(cx, cz)
+            next_agent[i] = head[bkt]
+            head[bkt] = i
+
+        # 3. Per-agent ORCA constraint construction (8 neighbors per F8 SIMD vector!) + 2D/3D LP solve
+        #    Parallelized deterministically over `JobPool` when `pool_address != 0` and `count >= 32`.
+        var new_vx = List[Float32](length=self.padded, fill=0.0)
+        var new_vz = List[Float32](length=self.padded, fill=0.0)
+        var inv_tau = Float32(1.0) / self.time_horizon
+        var inv_tau_obst = Float32(1.0) / self.time_horizon_obst
+        var inv_dt = Float32(1.0) / safe_dt
+        var nb_dist2 = self.neighbor_dist * self.neighbor_dist
+
+        if pool_address != 0 and self.count >= _ORCA_PARALLEL_MIN_AGENTS:
+            var job_count = (self.count + _ORCA_AGENTS_PER_JOB - 1) // _ORCA_AGENTS_PER_JOB
+            var sh = _OrcaSolveShared(
+                Int(Pointer(to=self)),
+                Int(Pointer(to=head)),
+                Int(Pointer(to=next_agent)),
+                Int(Pointer(to=agent_cx)),
+                Int(Pointer(to=agent_cz)),
+                Int(Pointer(to=new_vx)),
+                Int(Pointer(to=new_vz)),
+                self.count,
+                has_walls,
+                inv_tau,
+                inv_tau_obst,
+                inv_dt,
+                nb_dist2,
+            )
+            ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+            run_parallel_ctx(pool, job_count, sh, _run_orca_chunk_job)
+            _ = sh.count
+            _ = len(head) + len(next_agent) + len(agent_cx) + len(agent_cz) + len(new_vx) + len(new_vz)
+        else:
+            self._solve_orca_chunk(
+                0, self.count, head, next_agent, agent_cx, agent_cz,
+                has_walls, inv_tau, inv_tau_obst, inv_dt, nb_dist2,
+                new_vx, new_vz,
+            )
+
         # Save pre-integration positions for swept wall checks & effective velocity sync
         var prev_px = List[Float32](length=self.count, fill=0.0)
         var prev_pz = List[Float32](length=self.count, fill=0.0)
@@ -1250,7 +1340,7 @@ struct CrowdSimulator(Copyable, Movable):
         var dep_next = List[Int](length=self.count, fill=-1)
         var moved_by_proj = List[Bool](length=self.count, fill=False)
 
-        comptime MAX_DEP_ITERS: Int = 40
+        comptime MAX_DEP_ITERS: Int = 128
         for dep_it in range(MAX_DEP_ITERS):
             var any_wall_fix = False
             if has_walls:
@@ -1274,7 +1364,7 @@ struct CrowdSimulator(Copyable, Movable):
                 dep_head[bkt] = i
 
             var any_pair_fix = False
-            var relax = Float32(0.80) if dep_it < 30 else Float32(0.52)
+            var relax = Float32(0.45)
             # Alternate sweep direction to eliminate directional drift in dense clusters
             var rev = (dep_it & 1) == 1
             for step_i in range(self.count):
@@ -1372,14 +1462,38 @@ struct NavCrowdAgent(Copyable, Movable):
 
 
 struct CrowdNavBridge(Copyable, Movable):
-    """Connects `NavMesh` A*/SSFA paths directly to `CrowdSimulator` preferred velocities
-    and projects agent elevation `py` onto the walkable navmesh surface each tick."""
+    """Connects `NavMesh` A*/SSFA paths directly to `CrowdSimulator` preferred velocities,
+    injects local `NavMesh` non-portal cliff/wall edges into ORCA, enforces post-ORCA
+    `move_along_surface` XZ+Y polygon clamping (preventing cliff push-offs), and budgets
+    dirty-epoch repathing across frames."""
     var agents: List[NavCrowdAgent]
+    var agent_poly: List[Int]
     var _released: List[Int]
+    var nav_epoch: Int
+    var query_filter: NavQueryFilter
+    var max_repaths_per_frame: Int   # 0 => unlimited; > 0 => round-robin frame budget
+    var repath_cursor: Int
+    var repaths_this_tick: Int
+    var clamp_to_navmesh: Bool
+    var feed_nav_boundary_walls: Bool
+    var _injected_nav_walls: Int
+    var nav_walls_injected: Int
+    var cliff_clamps_applied: Int
 
     def __init__(out self):
         self.agents = List[NavCrowdAgent]()
+        self.agent_poly = List[Int]()
         self._released = List[Int]()
+        self.nav_epoch = -1
+        self.query_filter = NavQueryFilter()
+        self.max_repaths_per_frame = 32
+        self.repath_cursor = 0
+        self.repaths_this_tick = 0
+        self.clamp_to_navmesh = True
+        self.feed_nav_boundary_walls = False
+        self._injected_nav_walls = 0
+        self.nav_walls_injected = 0
+        self.cliff_clamps_applied = 0
 
     def add_agent(
         mut self,
@@ -1394,17 +1508,20 @@ struct CrowdNavBridge(Copyable, Movable):
     ) -> Int:
         var snap_start = nav.find_nearest_poly(start, Float32(4.0))
         var pos0 = snap_start[1] if snap_start[0] >= 0 else start
+        var poly0 = snap_start[0]
         var aid = crowd.add_agent(pos0, radius, max_speed)
         var ag = NavCrowdAgent(aid, goal, arrival_radius, waypoint_radius)
-        ag.path = nav.find_path(pos0, goal)
+        ag.path = nav.find_path_filtered(pos0, goal, self.query_filter)
         ag.waypoint_idx = 1 if len(ag.path.waypoints) > 1 else 0
         ag.repath_needed = not ag.path.found
         if len(self._released) > 0:
             var reclaimed = self._released.pop()
             self.agents[reclaimed] = ag^
+            self.agent_poly[reclaimed] = poly0
             return reclaimed
         var b_idx = len(self.agents)
         self.agents.append(ag^)
+        self.agent_poly.append(poly0)
         return b_idx
 
     def remove_agent(mut self, bridge_idx: Int, mut crowd: CrowdSimulator):
@@ -1412,6 +1529,8 @@ struct CrowdNavBridge(Copyable, Movable):
             return
         crowd.remove_agent(self.agents[bridge_idx].agent_id)
         self.agents[bridge_idx] = NavCrowdAgent()
+        if bridge_idx < len(self.agent_poly):
+            self.agent_poly[bridge_idx] = -1
         self._released.append(bridge_idx)
 
     def set_goal(mut self, bridge_idx: Int, crowd: CrowdSimulator, nav: NavMesh, goal: Vec3):
@@ -1422,14 +1541,21 @@ struct CrowdNavBridge(Copyable, Movable):
             return
         ag.goal = goal
         var pos = crowd.agent_position(ag.agent_id)
-        ag.path = nav.find_path(pos, goal)
+        ag.path = nav.find_path_filtered(pos, goal, self.query_filter)
         ag.waypoint_idx = 1 if len(ag.path.waypoints) > 1 else 0
         ag.repath_needed = not ag.path.found
 
     def mark_all_repath(mut self):
-        """Triggers path recomputation on next update (e.g. after dynamic `NavObstacle` carve)."""
+        """Flags all agents for budgeted round-robin repathing after a `NavMesh` rebuild/carve."""
         for i in range(len(self.agents)):
             self.agents[i].repath_needed = True
+
+    def pending_repath_count(self) -> Int:
+        var cnt = 0
+        for i in range(len(self.agents)):
+            if self.agents[i].agent_id >= 0 and self.agents[i].repath_needed:
+                cnt += 1
+        return cnt
 
     def is_arrived(self, bridge_idx: Int, crowd: CrowdSimulator) -> Bool:
         if bridge_idx < 0 or bridge_idx >= len(self.agents):
@@ -1443,24 +1569,47 @@ struct CrowdNavBridge(Copyable, Movable):
         return dx * dx + dz * dz <= ag.arrival_radius * ag.arrival_radius
 
     def update_preferred_velocities(mut self, mut crowd: CrowdSimulator, nav: NavMesh):
-        """Computes per-agent ORCA preferred velocities along each agent's `NavMesh` corridor."""
-        for i in range(len(self.agents)):
+        """Computes per-agent ORCA preferred velocities along each agent's `NavMesh` corridor
+        with frame-budgeted dirty-epoch repathing (`max_repaths_per_frame`)."""
+        if nav.epoch != self.nav_epoch:
+            if self.nav_epoch >= 0:
+                self.mark_all_repath()
+            self.nav_epoch = nav.epoch
+        self.repaths_this_tick = 0
+        var n_ag = len(self.agents)
+        if n_ag == 0:
+            return
+
+        # 1. Budgeted round-robin repathing so nav.epoch changes never spike a single frame
+        var budget = self.max_repaths_per_frame if self.max_repaths_per_frame > 0 else n_ag
+        var start_c = self.repath_cursor % n_ag
+        for step_k in range(n_ag):
+            if self.repaths_this_tick >= budget:
+                break
+            var i = (start_c + step_k) % n_ag
+            ref ag = self.agents[i]
+            var aid = ag.agent_id
+            if aid < 0 or aid >= crowd.count or not crowd.active[aid] or not ag.repath_needed:
+                continue
+            var pos = crowd.agent_position(aid)
+            ag.path = nav.find_path_filtered(pos, ag.goal, self.query_filter)
+            ag.waypoint_idx = 1 if len(ag.path.waypoints) > 1 else 0
+            ag.repath_needed = False
+            self.repaths_this_tick += 1
+            self.repath_cursor = (i + 1) % n_ag
+
+        # 2. Compute preferred velocities along current corridors
+        for i in range(n_ag):
             ref ag = self.agents[i]
             var aid = ag.agent_id
             if aid < 0 or aid >= crowd.count or not crowd.active[aid]:
                 continue
             var pos = crowd.agent_position(aid)
-            if ag.repath_needed:
-                ag.path = nav.find_path(pos, ag.goal)
-                ag.waypoint_idx = 1 if len(ag.path.waypoints) > 1 else 0
-                ag.repath_needed = False
-
             var n_wp = len(ag.path.waypoints)
             if not ag.path.found or n_wp == 0:
                 crowd.set_preferred_velocity(aid, Vec3())
                 continue
 
-            # Advance through reached intermediate waypoints
             var wp_r2 = ag.waypoint_radius * ag.waypoint_radius
             while ag.waypoint_idx < n_wp - 1:
                 var wp = ag.path.waypoints[ag.waypoint_idx]
@@ -1485,16 +1634,108 @@ struct CrowdNavBridge(Copyable, Movable):
             var spd = min(mspd, d * Float32(3.0)) if at_final else mspd
             crowd.set_preferred_velocity(aid, Vec3((dx / d) * spd, Float32(0.0), (dz / d) * spd))
 
-    def update_and_step(mut self, mut crowd: CrowdSimulator, nav: NavMesh, dt: Float32):
-        """Updates preferred velocities from `NavMesh` corridors, steps ORCA SIMD8,
-        and snaps agent elevations `py` to the walkable navmesh surface."""
-        self.update_preferred_velocities(crowd, nav)
-        crowd.step_orca_simd8(dt)
+    def _sync_nav_boundary_walls(mut self, mut crowd: CrowdSimulator, nav: NavMesh):
+        """Replaces previously auto-injected NavMesh cliff/boundary wall segments in `crowd.walls`
+        while preserving any caller-authored wall segments."""
+        if self._injected_nav_walls > 0:
+            var keep = max(0, len(crowd.walls) - self._injected_nav_walls)
+            while len(crowd.walls) > keep:
+                _ = crowd.walls.pop()
+            self._injected_nav_walls = 0
+            crowd._wall_grid_dirty = True
+        self.nav_walls_injected = 0
+        if not self.feed_nav_boundary_walls or len(nav.polys) == 0:
+            return
+        var seen_polys = List[Int]()
         for i in range(len(self.agents)):
             var aid = self.agents[i].agent_id
             if aid < 0 or aid >= crowd.count or not crowd.active[aid]:
                 continue
+            var poly_i = self.agent_poly[i] if i < len(self.agent_poly) else -1
+            if poly_i < 0 or poly_i >= len(nav.polys):
+                var near = nav.find_nearest_poly(crowd.agent_position(aid), Float32(3.0))
+                poly_i = near[0]
+                if i < len(self.agent_poly):
+                    self.agent_poly[i] = poly_i
+            if poly_i < 0:
+                continue
+            var dup = False
+            for k in range(len(seen_polys)):
+                if seen_polys[k] == poly_i:
+                    dup = True
+                    break
+            if dup:
+                continue
+            seen_polys.append(poly_i)
+            var edges = nav.extract_boundary_edges(poly_i, 1)
+            for ei in range(len(edges)):
+                if self._injected_nav_walls >= 128:
+                    break
+                var ea = edges[ei][0]
+                var eb = edges[ei][1]
+                crowd.walls.append(CrowdWallSegment(ea.x, ea.z, eb.x, eb.z))
+                self._injected_nav_walls += 1
+        if self._injected_nav_walls > 0:
+            crowd._wall_grid_dirty = True
+        self.nav_walls_injected = self._injected_nav_walls
+
+    def update_and_step(
+        mut self,
+        mut crowd: CrowdSimulator,
+        nav: NavMesh,
+        dt: Float32,
+        pool_address: Int = 0,
+    ):
+        """Updates preferred velocities with budgeted repathing, feeds local `NavMesh`
+        boundary edges into ORCA, steps SIMD8 ORCA, and strictly clamps every agent's
+        `(px, py, pz)` onto walkable `NavMesh` polygons via `move_along_surface`."""
+        var n_ag = len(self.agents)
+        var prev_pos = List[Vec3](capacity=n_ag)
+        for i in range(n_ag):
+            var aid = self.agents[i].agent_id
+            if aid >= 0 and aid < crowd.count and crowd.active[aid]:
+                prev_pos.append(crowd.agent_position(aid))
+            else:
+                prev_pos.append(Vec3())
+
+        self.update_preferred_velocities(crowd, nav)
+        self._sync_nav_boundary_walls(crowd, nav)
+        crowd.step_orca_simd8(dt, pool_address)
+
+        var safe_dt = max(Float32(1.0e-4), dt)
+        for i in range(n_ag):
+            var aid = self.agents[i].agent_id
+            if aid < 0 or aid >= crowd.count or not crowd.active[aid]:
+                continue
             var pos = crowd.agent_position(aid)
-            var near = nav.find_nearest_poly(pos, Float32(2.0))
-            if near[0] >= 0:
-                crowd.py[aid] = near[1].y
+            # Do not clamp agents while they are actively traversing an OffMeshLink jump/gap!
+            var on_offmesh_link = False
+            ref ag_path = self.agents[i].path
+            var wp_i = self.agents[i].waypoint_idx
+            for li in range(len(ag_path.link_waypoint_idx)):
+                if wp_i == ag_path.link_waypoint_idx[li] + 1:
+                    on_offmesh_link = True
+                    break
+            if self.clamp_to_navmesh and not on_offmesh_link and len(nav.polys) > 0:
+                var p_cur = self.agent_poly[i] if i < len(self.agent_poly) else -1
+                var moved = nav.move_along_surface(p_cur, prev_pos[i], pos)
+                if moved[0] >= 0:
+                    if i < len(self.agent_poly):
+                        self.agent_poly[i] = moved[0]
+                    var clamped = moved[1]
+                    var dx = clamped.x - pos.x
+                    var dz = clamped.z - pos.z
+                    if dx * dx + dz * dz > Float32(1.0e-6):
+                        self.cliff_clamps_applied += 1
+                        # Re-project velocity to match clamped displacement along boundary
+                        crowd.vx[aid] = (clamped.x - prev_pos[i].x) / safe_dt
+                        crowd.vz[aid] = (clamped.z - prev_pos[i].z) / safe_dt
+                    crowd.px[aid] = clamped.x
+                    crowd.py[aid] = clamped.y
+                    crowd.pz[aid] = clamped.z
+            else:
+                var near = nav.find_nearest_poly(pos, Float32(2.0))
+                if near[0] >= 0:
+                    if i < len(self.agent_poly):
+                        self.agent_poly[i] = near[0]
+                    crowd.py[aid] = near[1].y

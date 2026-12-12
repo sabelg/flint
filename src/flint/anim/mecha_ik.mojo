@@ -19,6 +19,14 @@ from flint.core.ik import (
     shortest_arc_quat,
 )
 from flint.assets.model import NativeModel
+from flint.anim.jacobian_ik import (
+    FullBodyIkResult,
+    FullBodyIkSolver,
+    IkEffectorTarget,
+    JointConeLimit,
+    clamp_swing_twist_cone,
+    solve_two_hand_grip_skeleton,
+)
 from flint.anim.pose import SkeletonInstance
 from flint.anim.procedural import Placement, FootPlantLeg, FootPlantSolver, _clamped_surface_tilt
 from flint.core.springs import SpringFloat, decay_spring

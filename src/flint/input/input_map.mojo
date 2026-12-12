@@ -221,16 +221,25 @@ struct InputBinding(Copyable, ImplicitlyCopyable, Movable):
 
 
 struct InputContext(Copyable, Movable):
-    """Named input mapping layer with stack priority and optional lower-context blocking."""
+    """Named input mapping layer with stack priority and optional lower-context blocking.
+
+    `strict_modifiers`: an unmodified key binding (`MOD_NONE`) only fires while Ctrl and Alt are
+    up, so `Ctrl+X` never also triggers a plain `X` action (editor-style hotkeys). Shift stays
+    tolerated. Off by default: games commonly hold Ctrl (crouch) or Alt while pressing movement keys.
+    """
     var name: String
     var priority: Int
     var blocks_lower_all: Bool
+    var strict_modifiers: Bool
     var bindings: List[InputBinding]
 
-    def __init__(out self, name: String, priority: Int = 0, blocks_lower_all: Bool = False):
+    def __init__(
+        out self, name: String, priority: Int = 0, blocks_lower_all: Bool = False, strict_modifiers: Bool = False
+    ):
         self.name = name
         self.priority = priority
         self.blocks_lower_all = blocks_lower_all
+        self.strict_modifiers = strict_modifiers
         self.bindings = List[InputBinding]()
 
     def bind_key(
@@ -485,6 +494,7 @@ struct InputMap(Resource, Copyable, Movable):
 
         # Snapshot previous Bool states & clear frame accumulators
         var prev_down = List[Bool](length=len(self.actions), fill=False)
+        var mash_repressed = List[Bool](length=len(self.actions), fill=False)
         var unbounded_axis = List[Bool](length=len(self.actions), fill=False)
         for i in range(len(self.actions)):
             prev_down[i] = self.actions[i].down
@@ -562,8 +572,19 @@ struct InputMap(Resource, Copyable, Movable):
                         # unmodified bindings still work unless the key itself was consumed by a chord!
                         if b.modifiers != MOD_NONE and (cur_mods & b.modifiers) != b.modifiers:
                             continue
+                        # Strict contexts: a plain-key binding never fires under Ctrl/Alt (modifier keys
+                        # bound as actions themselves are exempt).
+                        if (
+                            ctx.strict_modifiers
+                            and b.modifiers == MOD_NONE
+                            and (cur_mods & (MOD_CTRL | MOD_ALT)) != 0
+                            and (k < _KEY_LSHIFT or k > 347)  # 340..347 = Shift/Ctrl/Alt/Super
+                        ):
+                            continue
                         if input.key_down(k):
                             self.actions[ai].down = True
+                            if k < len(input.mash_keys) and input.mash_keys[k] and input.key_pressed(k):
+                                mash_repressed[ai] = True
                             self.actions[ai].value_x += b.scale_x
                             self.actions[ai].value_y += b.scale_y
                             if b.consume_input:
@@ -602,6 +623,8 @@ struct InputMap(Resource, Copyable, Movable):
                         var pb = b.code
                         if pb >= 0 and pb < PAD_CONTROLS and not consumed_pad_btns[pb] and input.gamepad_down(self.pad_slot, pb):
                             self.actions[ai].down = True
+                            if pb < len(input.mash_pads) and input.mash_pads[pb] and input.gamepad_pressed(self.pad_slot, pb):
+                                mash_repressed[ai] = True
                             self.actions[ai].value_x += b.scale_x
                             self.actions[ai].value_y += b.scale_y
                             if b.consume_input:
@@ -649,7 +672,7 @@ struct InputMap(Resource, Copyable, Movable):
             if k == ACTION_BOOL:
                 var now_d = self.actions[i].down
                 var was_d = prev_down[i]
-                if now_d and not was_d:
+                if (now_d and not was_d) or mash_repressed[i]:
                     self.actions[i].pressed = True
                     self.actions[i].last_pressed_time = self.elapsed_time
                     self.actions[i].has_unconsumed_press = True
@@ -894,6 +917,7 @@ struct InputMap(Resource, Copyable, Movable):
             out += '{"name": ' + json_quote(c.name)
             out += ', "priority": ' + String(c.priority)
             out += ', "blocks_lower_all": ' + ("true" if c.blocks_lower_all else "false")
+            out += ', "strict_modifiers": ' + ("true" if c.strict_modifiers else "false")
             out += ', "bindings": ['
             for bi in range(len(c.bindings)):
                 if bi > 0:
@@ -946,7 +970,8 @@ struct InputMap(Resource, Copyable, Movable):
             var c_name = doc.text(doc.object_get(co, "name"), "")
             var c_pri = doc.integer(doc.object_get(co, "priority"), 0)
             var c_blk = doc.boolean(doc.object_get(co, "blocks_lower_all"), False)
-            var ctx = InputContext(c_name, c_pri, c_blk)
+            var c_strict = doc.boolean(doc.object_get(co, "strict_modifiers"), False)
+            var ctx = InputContext(c_name, c_pri, c_blk, c_strict)
             var b_arr = doc.object_get(co, "bindings")
             if b_arr >= 0:
                 for bi in range(doc.array_size(b_arr)):

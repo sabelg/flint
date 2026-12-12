@@ -1,0 +1,32 @@
+<style>
+#workbench{position:fixed;z-index:2;left:1rem;bottom:3.5rem;color:#eee7da;background:#222a30ed;padding:.8rem 1rem;font:15px system-ui;display:grid;gap:.5rem;border-radius:.4rem}
+#workbench input{vertical-align:middle}#workbench input[type=range]{width:8rem}
+</style>
+<div id="workbench">
+  <label>Work light <input type="range" min="-3.2" max="3.2" step=".1" value="-2.9"></label>
+  <label><input type="checkbox" checked> Cast shadows</label>
+</div>
+<script>
+window.flintPresentation = {
+  mount({control, resume}) {
+    const [position, shadows] = document.querySelectorAll("#workbench input");
+    let changed = true;
+    function edit(key, value) {
+      resume();
+      control(key, value);
+      changed = true;
+    }
+    position.oninput = () => edit(2, Number(position.value));
+    shadows.onchange = () => edit(1, Number(shadows.checked));
+    return {
+      orbitPrimary: true,
+      needsRender: () => changed,
+      update() {
+        const shadowChanged = changed;
+        changed = false;
+        return {shadowChanged};
+      }
+    };
+  }
+};
+</script>

@@ -1,34 +1,316 @@
-"""Flint v5 Gameplay HUD Overlay Helpers (`flint.ui.hud`).
+"""Flint v6 Accessible, Localized Gameplay HUD Overlay Helpers (`flint.ui.hud`).
 
-Provides AAA minimal frosted-glass screen-space HUD primitives (`game_hud`, `hud_bar`)
-that emit directly into `UiContext.draw_list` and work safely both inside and outside
-an active `UiContext.begin_frame` / `end_frame` scope (preserving existing
-`draw_list.prims` and never indexing an empty `box_stack`).
+Provides AAA minimal frosted-glass screen-space HUD primitives (`game_hud`, `hud_bar`,
+`hud_subtitles`) that emit directly into `UiContext.draw_list` and work safely both inside
+and outside an active `UiContext.begin_frame` / `end_frame` scope.
+
+Supports:
+  - `HudAccessibilityConfig`: `text_scale`, `hud_scale`, `high_contrast`, and colorblind-safe
+    palettes (`COLORBLIND_NONE`, `COLORBLIND_DEUTAN`, `COLORBLIND_PROTAN`, `COLORBLIND_TRITAN`).
+  - `HudSubtitleQueue` & `hud_subtitles`: speaker-caption queue and scaled overlay.
+  - Full `MessageCatalog` localization (`hud.hp`, `hud.score`, `hud.pause`, `hud.eject`)
+    and locale-aware integer formatting via `ctx.catalog`.
 """
 from std.collections import List
 from std.math import isfinite, max, min
+from flint.input.input_map import InputMap
+from flint.text.catalog import format_locale_int
+from flint.text.rich_text import resolve_rich_button_prompt
+from flint.ui.button_glyphs import (
+    PAD_LAYOUT_SONY,
+    PAD_LAYOUT_SWITCH,
+    PAD_LAYOUT_XBOX,
+    ResolvedButtonGlyph,
+    SHAPE_KEYCAP,
+    action_id,
+    glyph_from_input_map,
+    pad_button,
+    resolve_button_glyph_from_input_map,
+)
 from flint.ui.context import UiContext
 from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL
 from flint.ui.theme import rgba8, rgba8_with_alpha
 
+comptime COLORBLIND_NONE: Int = 0
+comptime COLORBLIND_DEUTAN: Int = 1
+comptime COLORBLIND_PROTAN: Int = 2
+comptime COLORBLIND_TRITAN: Int = 3
 
-def _format_hud_int(val: Int) -> String:
-    """Formats an integer with thousands separators (`1250` -> `1,250`)."""
-    var neg = val < 0
-    var mag = -val if neg else val
-    var raw = String(mag)
-    var n = raw.byte_length()
-    if n <= 3:
-        return ("-" + raw) if neg else raw
-    var bytes = raw.as_bytes()
-    var out = List[UInt8](capacity=n + (n - 1) // 3 + (1 if neg else 0))
-    if neg:
-        out.append(UInt8(45))  # '-'
+
+struct HudAccessibilityConfig(Copyable, ImplicitlyCopyable, Movable):
+    """Player-facing HUD accessibility settings (scale, high contrast, colorblind palettes, subtitles)."""
+    var text_scale: Float32
+    var hud_scale: Float32
+    var high_contrast: Bool
+    var colorblind_mode: Int
+    var subtitles_enabled: Bool
+
+    def __init__(
+        out self,
+        text_scale: Float32 = 1.0,
+        hud_scale: Float32 = 1.0,
+        high_contrast: Bool = False,
+        colorblind_mode: Int = COLORBLIND_NONE,
+        subtitles_enabled: Bool = True,
+    ):
+        self.text_scale = max(Float32(0.75), min(Float32(2.0), text_scale)) if isfinite(text_scale) else Float32(1.0)
+        self.hud_scale = max(Float32(0.75), min(Float32(1.75), hud_scale)) if isfinite(hud_scale) else Float32(1.0)
+        self.high_contrast = high_contrast
+        self.colorblind_mode = colorblind_mode
+        self.subtitles_enabled = subtitles_enabled
+
+    def effective_text_scale(self) -> Float32:
+        var ts = max(Float32(0.75), min(Float32(2.0), self.text_scale)) if isfinite(self.text_scale) else Float32(1.0)
+        var hs = max(Float32(0.75), min(Float32(1.75), self.hud_scale)) if isfinite(self.hud_scale) else Float32(1.0)
+        return ts * hs
+
+    def effective_hud_scale(self) -> Float32:
+        return max(Float32(0.75), min(Float32(1.75), self.hud_scale)) if isfinite(self.hud_scale) else Float32(1.0)
+
+    def hp_color(self, ratio: Float32) -> UInt32:
+        """Returns colorblind-safe semantic HP color (high / mid / low) for the active palette."""
+        if self.colorblind_mode == COLORBLIND_DEUTAN or self.colorblind_mode == COLORBLIND_PROTAN:
+            # Okabe-Ito red-green colorblind-safe palette (Sky Blue -> Yellow -> Vermilion)
+            if ratio <= Float32(0.25):
+                return UInt32(0xFFD55E00)
+            if ratio <= Float32(0.55):
+                return UInt32(0xFFF0E442)
+            return UInt32(0xFF56B4E9)
+        if self.colorblind_mode == COLORBLIND_TRITAN:
+            # Tritanopia-safe palette (Teal -> Magenta/Pink -> Vermilion)
+            if ratio <= Float32(0.25):
+                return UInt32(0xFFD55E00)
+            if ratio <= Float32(0.55):
+                return UInt32(0xFFCC79A7)
+            return UInt32(0xFF009E73)
+        # Default Flint Obsidian palette (Emerald -> Amber -> Crimson)
+        if ratio <= Float32(0.25):
+            return UInt32(0xFFF06A72)
+        if ratio <= Float32(0.55):
+            return UInt32(0xFFF5B74F)
+        return UInt32(0xFF2DD4BF)
+
+    def panel_bg(self) -> UInt32:
+        return rgba8(6, 8, 12, 246) if self.high_contrast else rgba8(18, 22, 29, 204)
+
+    def panel_border(self) -> UInt32:
+        return rgba8(255, 255, 255, 220) if self.high_contrast else rgba8(255, 255, 255, 42)
+
+    def text_primary(self) -> UInt32:
+        return rgba8(255, 255, 255, 255) if self.high_contrast else rgba8(238, 242, 247, 255)
+
+    def text_muted(self) -> UInt32:
+        return rgba8(226, 232, 240, 255) if self.high_contrast else rgba8(132, 145, 163, 255)
+
+
+struct HudSubtitleEntry(Copyable, Movable):
+    """Single timed speaker-caption entry in `HudSubtitleQueue`."""
+    var speaker: String
+    var text: String
+    var remaining_sec: Float32
+    var duration_sec: Float32
+    var speaker_color_rgba: UInt32
+
+    def __init__(
+        out self,
+        speaker: String = "",
+        text: String = "",
+        duration_sec: Float32 = 4.0,
+        speaker_color_rgba: UInt32 = 0xFFF5B74F,
+    ):
+        var d = max(Float32(0.25), duration_sec) if isfinite(duration_sec) else Float32(4.0)
+        self.speaker = speaker
+        self.text = text
+        self.remaining_sec = d
+        self.duration_sec = d
+        self.speaker_color_rgba = speaker_color_rgba
+
+
+struct HudSubtitleQueue(Copyable, Movable):
+    """Bounded speaker-caption queue driving `hud_subtitles` overlay."""
+    var entries: List[HudSubtitleEntry]
+    var max_visible: Int
+
+    def __init__(out self, max_visible: Int = 3):
+        self.entries = List[HudSubtitleEntry]()
+        self.max_visible = max(1, max_visible)
+
+    def __init__(out self, *, copy: Self):
+        self.entries = copy.entries.copy()
+        self.max_visible = copy.max_visible
+
+    def push(
+        mut self,
+        speaker: String,
+        text: String,
+        duration_sec: Float32 = 4.0,
+        speaker_color_rgba: UInt32 = 0xFFF5B74F,
+    ):
+        if text.byte_length() == 0:
+            return
+        self.entries.append(HudSubtitleEntry(speaker, text, duration_sec, speaker_color_rgba))
+        while len(self.entries) > self.max_visible:
+            _ = self.entries.pop(0)
+
+    def tick(mut self, dt: Float32):
+        if not isfinite(dt) or dt <= Float32(0.0):
+            return
+        var kept = List[HudSubtitleEntry](capacity=len(self.entries))
+        for i in range(len(self.entries)):
+            var e = self.entries[i].copy()
+            e.remaining_sec -= dt
+            if e.remaining_sec > Float32(0.0):
+                kept.append(e^)
+        self.entries = kept^
+
+    def clear(mut self):
+        self.entries.clear()
+
+    def active_count(self) -> Int:
+        return len(self.entries)
+
+
+def _wrap_subtitle_words(mut ctx: UiContext, text: String, font_px: Float32, max_line_w: Float32) -> List[String]:
+    """Wraps subtitle text into lines no wider than `max_line_w` (word-boundary first, safe char fallback)."""
+    var out = List[String]()
+    if text.byte_length() == 0:
+        return out^
+    var lim = max(Float32(48.0), max_line_w)
+    if ctx._measure_text(text, font_px) <= lim:
+        out.append(text)
+        return out^
+    var bytes = text.as_bytes()
+    var n = len(bytes)
+    var words = List[String]()
+    var cur = List[UInt8]()
     for i in range(n):
-        if i > 0 and ((n - i) % 3) == 0:
-            out.append(UInt8(44))  # ','
-        out.append(bytes[i])
-    return String(unsafe_from_utf8=out)
+        var b = bytes[i]
+        if b == UInt8(32) or b == UInt8(9) or b == UInt8(10):
+            if len(cur) > 0:
+                words.append(String(unsafe_from_utf8=cur))
+                cur.clear()
+            if b == UInt8(10):
+                words.append(String("\n"))
+        else:
+            cur.append(b)
+    if len(cur) > 0:
+        words.append(String(unsafe_from_utf8=cur))
+    var line = String("")
+    for wi in range(len(words)):
+        var w = words[wi]
+        if w == "\n":
+            out.append(line)
+            line = String("")
+            continue
+        var cand = (line + " " + w) if line.byte_length() > 0 else w
+        if line.byte_length() > 0 and ctx._measure_text(cand, font_px) > lim:
+            out.append(line)
+            line = w
+        else:
+            line = cand
+    if line.byte_length() > 0:
+        out.append(line)
+    if len(out) == 0:
+        out.append(text)
+    return out^
+
+
+def hud_subtitles(
+    mut ctx: UiContext,
+    queue: HudSubtitleQueue,
+    a11y: HudAccessibilityConfig = HudAccessibilityConfig(),
+    vp_x: Float32 = 0.0,
+    vp_y: Float32 = 0.0,
+    vp_w: Float32 = 0.0,
+    vp_h: Float32 = 0.0,
+) -> Int:
+    """Emits an accessible, scaled, word-wrapped speaker-caption subtitle overlay at bottom-center."""
+    if not a11y.subtitles_enabled or len(queue.entries) == 0:
+        return 0
+    var base_w = ctx.screen_w if (isfinite(ctx.screen_w) and ctx.screen_w > Float32(0.0)) else Float32(1280.0)
+    var base_h = ctx.screen_h if (isfinite(ctx.screen_h) and ctx.screen_h > Float32(0.0)) else Float32(720.0)
+    var use_vp = isfinite(vp_w) and isfinite(vp_h) and vp_w > Float32(0.0) and vp_h > Float32(0.0)
+    var ox = (vp_x if isfinite(vp_x) else Float32(0.0)) if use_vp else Float32(0.0)
+    var oy = (vp_y if isfinite(vp_y) else Float32(0.0)) if use_vp else Float32(0.0)
+    var sw = vp_w if use_vp else base_w
+    var sh = vp_h if use_vp else base_h
+
+    var start_prims = len(ctx.draw_list.prims)
+    var tscale = a11y.effective_text_scale()
+    var font_px = Float32(13.0) * tscale
+    var line_h = font_px + Float32(8.0)
+    var pad_x = Float32(14.0) * a11y.effective_hud_scale()
+    var pad_y = Float32(8.0) * a11y.effective_hud_scale()
+    var max_text_w = max(Float32(120.0), sw - Float32(32.0) - pad_x * Float32(2.0))
+
+    var wrapped_lines = List[String]()
+    var wrapped_speakers = List[String]()
+    var wrapped_colors = List[UInt32]()
+    var max_w = Float32(120.0)
+    for i in range(len(queue.entries)):
+        ref e = queue.entries[i]
+        var sp_tag = (e.speaker + ": ") if e.speaker.byte_length() > 0 else String("")
+        var sp_w = ctx._measure_text(sp_tag, font_px) if sp_tag.byte_length() > 0 else Float32(0.0)
+        var first_w = max(Float32(64.0), max_text_w - sp_w)
+        var lines = _wrap_subtitle_words(ctx, e.text, font_px, first_w)
+        for li in range(len(lines)):
+            var sp_this = sp_tag if li == 0 else String("")
+            var line_w = (sp_w if li == 0 else Float32(0.0)) + ctx._measure_text(lines[li], font_px)
+            if line_w > max_w:
+                max_w = line_w
+            wrapped_lines.append(lines[li])
+            wrapped_speakers.append(sp_this)
+            wrapped_colors.append(e.speaker_color_rgba)
+
+    var box_w = min(sw - Float32(32.0), max_w + pad_x * Float32(2.0))
+    var box_h = Float32(max(1, len(wrapped_lines))) * line_h + pad_y * Float32(2.0)
+    var bx = ox + (sw - box_w) * Float32(0.5)
+    var by = oy + sh - box_h - Float32(44.0) * a11y.effective_hud_scale()
+
+    ctx.draw_list.add_glass_lens(
+        bx,
+        by,
+        box_w,
+        box_h,
+        a11y.panel_bg(),
+        a11y.panel_border(),
+        Float32(8.0),
+        Float32(1.45),
+        Float32(0.02),
+        Float32(8.0),
+        Float32(0.0),
+    )
+
+    var cy = by + pad_y
+    for i in range(len(wrapped_lines)):
+        var tx = bx + pad_x
+        if wrapped_speakers[i].byte_length() > 0:
+            ctx._draw_text(wrapped_speakers[i], tx, cy, font_px, wrapped_colors[i])
+            tx += ctx._measure_text(wrapped_speakers[i], font_px)
+        ctx._draw_text(wrapped_lines[i], tx, cy, font_px, a11y.text_primary())
+        cy += line_h
+
+    return len(ctx.draw_list.prims) - start_prims
+
+
+def resolve_hud_prompt(
+    input_map: InputMap,
+    action_name: String,
+    fallback_label: String,
+    pad_layout: Int = -1,
+) -> Tuple[Int, String, UInt32]:
+    """Resolves a HUD `[btn=...]` prompt dynamically via `resolve_rich_button_prompt` / `resolve_button_glyph_from_input_map`."""
+    var rg = resolve_button_glyph_from_input_map(input_map, action_name, pad_layout)
+    if rg.shape != SHAPE_KEYCAP or (rg.label.byte_length() > 0 and rg.label != "?"):
+        return (rg.shape, rg.label, rg.color_rgb)
+    var aid = action_id(action_name)
+    var eff_layout = pad_layout if pad_layout >= 0 else PAD_LAYOUT_XBOX
+    return resolve_rich_button_prompt(input_map, aid, fallback_label, False, eff_layout)
+
+
+def _format_hud_int(val: Int, locale: String = "en") -> String:
+    """Formats an integer with locale-appropriate thousands separators (`1,250`, `1.250`, `1 250`)."""
+    return format_locale_int(locale, val)
 
 
 def hud_bar(
@@ -129,19 +411,20 @@ def _draw_hud_keycap(
     x: Float32,
     cy: Float32,
     size_px: Float32,
+    high_contrast: Bool = False,
 ) -> Float32:
     """Draws a compact translucent keycap micro-badge and returns its total width."""
     var tw = ctx._measure_text(key_txt, size_px)
     var kw = max(Float32(20.0), tw + Float32(10.0))
-    var kh = Float32(15.0)
+    var kh = max(Float32(15.0), size_px + Float32(5.5))
     var ky = cy - kh * Float32(0.5)
     ctx.draw_list.add_rect_styled(
         x,
         ky,
         kw,
         kh,
-        rgba8(30, 36, 46, 210),
-        rgba8(255, 255, 255, 42),
+        rgba8(14, 18, 24, 245) if high_contrast else rgba8(30, 36, 46, 210),
+        rgba8(255, 255, 255, 220) if high_contrast else rgba8(255, 255, 255, 42),
         Float32(3.5),
         Float32(1.0),
         Float32(1.0),
@@ -153,7 +436,7 @@ def _draw_hud_keycap(
         x + (kw - tw) * Float32(0.5),
         base_y - size_px * Float32(0.82),
         size_px,
-        rgba8(226, 232, 240, 230),
+        rgba8(255, 255, 255, 255) if high_contrast else rgba8(226, 232, 240, 230),
     )
     return kw
 
@@ -168,13 +451,13 @@ def game_hud(
     vp_w: Float32 = 0.0,
     vp_h: Float32 = 0.0,
     show_controls_hint: Bool = False,
+    pause_key: String = "ESC",
+    eject_key: String = "F8",
+    a11y: HudAccessibilityConfig = HudAccessibilityConfig(),
 ) -> Int:
-    """Emits an AAA minimal frosted-glass gameplay HUD overlay (HP telemetry + right-aligned Score +
-    refined segmented bar + optional Playtest controls micro-hint) and returns added primitive count.
-
-    Safe to call both inside an active `UiContext` frame and post-`end_frame` / headless
-    without clearing existing `ctx.draw_list.prims`.
-    """
+    """Emits an AAA minimal frosted-glass gameplay HUD overlay (localized HP telemetry +
+    locale-formatted right-aligned Score + colorblind-safe segmented bar + optional Playtest
+    controls micro-hint) honoring `HudAccessibilityConfig` and `ctx.catalog`."""
     var base_w = ctx.screen_w if (isfinite(ctx.screen_w) and ctx.screen_w > Float32(0.0)) else Float32(1280.0)
     var base_h = ctx.screen_h if (isfinite(ctx.screen_h) and ctx.screen_h > Float32(0.0)) else Float32(720.0)
     var use_vp = isfinite(vp_w) and isfinite(vp_h) and vp_w > Float32(0.0) and vp_h > Float32(0.0)
@@ -183,146 +466,250 @@ def game_hud(
     var sw = vp_w if use_vp else base_w
     var sh = vp_h if use_vp else base_h
 
+    var hs = a11y.effective_hud_scale()
+    var ts = a11y.effective_text_scale()
     var safe_max = max(1, max_hp)
     var safe_hp = max(0, min(safe_max, hp))
     var ratio = Float32(safe_hp) / Float32(safe_max)
-
-    # Smooth semantic ramp matching Flint Obsidian tokens (emerald -> amber -> crimson)
-    var bar_color = UInt32(0xFF2DD4BF)
-    if ratio <= Float32(0.25):
-        bar_color = UInt32(0xFFF06A72)
-    elif ratio <= Float32(0.55):
-        bar_color = UInt32(0xFFF5B74F)
+    var bar_color = a11y.hp_color(ratio)
 
     var start_prims = len(ctx.draw_list.prims)
 
-    var pad = Float32(14.0)
-    var panel_w = min(Float32(236.0), max(Float32(168.0), sw - Float32(2.0) * pad))
-    var panel_h = Float32(52.0)
+    var pad = Float32(14.0) * hs
+    var panel_w = min(Float32(236.0) * hs, max(Float32(168.0) * hs, sw - Float32(2.0) * pad))
+    var panel_h = Float32(52.0) * hs
     var px = ox + pad
     var py = oy + pad
 
-    # Soft ambient shadow + smoky frosted obsidian glass + neutral hairline + 2.5px left semantic bar
     ctx.draw_list.add_ambient_shadow(
         px,
         py,
         panel_w,
         panel_h,
-        Float32(8.0),
+        Float32(8.0) * hs,
         Float32(12.0),
         120,
         Float32(2.0),
     )
-    ctx.draw_list.add_glass_panel(
+    ctx.draw_list.add_glass_lens(
         px,
         py,
         panel_w,
         panel_h,
-        rgba8(18, 22, 29, 204),
-        Float32(8.0),
-        Float32(4.0),
-        Float32(1.0),
-        rgba8(255, 255, 255, 42),
-        True,
-        False,
+        a11y.panel_bg(),
+        a11y.panel_border(),
+        Float32(8.0) * hs,
+        Float32(1.48),
+        Float32(0.03),
+        Float32(6.0),
+        Float32(0.0),
     )
     ctx.draw_list.add_accent_bar(
-        px + Float32(3.5),
-        py + Float32(9.0),
-        Float32(2.5),
-        panel_h - Float32(18.0),
+        px + Float32(3.5) * hs,
+        py + Float32(9.0) * hs,
+        Float32(2.5) * hs,
+        panel_h - Float32(18.0) * hs,
         bar_color,
         True,
     )
 
-    # Shared typographic baseline for top telemetry row
-    var base_y = py + Float32(24.0)
-    var lbl_sz = Float32(9.5)
-    var val_sz = Float32(15.5)
-    var max_sz = Float32(10.5)
-    var score_sz = Float32(13.5)
+    var base_y = py + Float32(24.0) * hs
+    var lbl_sz = Float32(9.5) * ts
+    var val_sz = Float32(15.5) * ts
+    var max_sz = Float32(10.5) * ts
+    var score_sz = Float32(13.5) * ts
 
-    var col_primary = rgba8(238, 242, 247, 255)
-    var col_secondary = rgba8(169, 180, 196, 255)
-    var col_muted = rgba8(132, 145, 163, 255)
-    var col_ember = rgba8(245, 155, 76, 255)
+    var col_primary = a11y.text_primary()
+    var col_secondary = rgba8(230, 236, 245, 255) if a11y.high_contrast else rgba8(169, 180, 196, 255)
+    var col_muted = a11y.text_muted()
+    var col_ember = rgba8(255, 210, 96, 255) if a11y.high_contrast else rgba8(245, 155, 76, 255)
 
-    # Left: HP micro-label + prominent numeric readout + muted denominator
-    var lx = px + Float32(13.0)
-    var hp_tag = String("HP")
+    # Left: Localized HP label + numeric readout + denominator
+    var lx = px + Float32(13.0) * hs
+    var hp_tag = ctx.catalog.message_or("hud.hp", "HP")
     ctx._draw_text(hp_tag, lx, base_y - lbl_sz * Float32(0.82), lbl_sz, col_muted)
-    lx += ctx._measure_text(hp_tag, lbl_sz) + Float32(5.0)
+    lx += ctx._measure_text(hp_tag, lbl_sz) + Float32(5.0) * hs
 
-    var hp_val = String(safe_hp)
+    var hp_val = ctx.catalog.format_int(safe_hp)
     ctx._draw_text(hp_val, lx, base_y - val_sz * Float32(0.82), val_sz, col_primary)
-    lx += ctx._measure_text(hp_val, val_sz) + Float32(4.0)
+    lx += ctx._measure_text(hp_val, val_sz) + Float32(4.0) * hs
 
-    var hp_den = "/" + String(safe_max)
+    var hp_den = "/" + ctx.catalog.format_int(safe_max)
     ctx._draw_text(hp_den, lx, base_y - max_sz * Float32(0.82), max_sz, col_secondary)
 
-    # Right: flush right-aligned SCORE micro-label + Flint Ember formatted readout
-    var score_val = _format_hud_int(score)
+    # Right: flush right-aligned localized SCORE label + locale-formatted readout
+    var score_val = ctx.catalog.format_int(score)
     var score_val_w = ctx._measure_text(score_val, score_sz)
-    var score_tag = String("SCORE")
+    var score_tag = ctx.catalog.message_or("hud.score", "SCORE")
     var score_tag_w = ctx._measure_text(score_tag, lbl_sz)
-    var rx = px + panel_w - Float32(12.0) - score_val_w
+    var rx = px + panel_w - Float32(12.0) * hs - score_val_w
     ctx._draw_text(score_val, rx, base_y - score_sz * Float32(0.82), score_sz, col_ember)
-    var tag_x = rx - score_tag_w - Float32(5.0)
+    var tag_x = rx - score_tag_w - Float32(5.0) * hs
     if tag_x > lx + Float32(6.0):
         ctx._draw_text(score_tag, tag_x, base_y - lbl_sz * Float32(0.82), lbl_sz, col_muted)
 
-    # Refined 9px segmented HP bar
+    # Refined segmented HP bar
     hud_bar(
         ctx,
-        px + Float32(13.0),
-        py + Float32(33.0),
-        panel_w - Float32(25.0),
-        Float32(9.0),
+        px + Float32(13.0) * hs,
+        py + Float32(33.0) * hs,
+        panel_w - Float32(25.0) * hs,
+        Float32(9.0) * hs,
         safe_hp,
         safe_max,
         bar_color,
     )
 
-    # Optional ultra-subtle bottom-center Playtest controls micro-hint pill
+    # Optional bottom-center Playtest controls micro-hint pill
     if show_controls_hint and sw >= Float32(360.0) and sh >= Float32(150.0):
-        var k_sz = Float32(9.5)
-        var t_sz = Float32(10.0)
-        var lbl1 = String("Pause")
+        var k_sz = Float32(9.5) * ts
+        var t_sz = Float32(10.0) * ts
+        var lbl1 = ctx.catalog.message_or("hud.pause", "Pause")
         var sep = String("·")
-        var lbl2 = String("Eject")
-        var k1_w = max(Float32(20.0), ctx._measure_text("ESC", k_sz) + Float32(10.0))
+        var lbl2 = ctx.catalog.message_or("hud.eject", "Eject")
+        var k1_txt = pause_key if pause_key.byte_length() > 0 else String("ESC")
+        var k2_txt = eject_key if eject_key.byte_length() > 0 else String("F8")
+        var k1_w = max(Float32(20.0), ctx._measure_text(k1_txt, k_sz) + Float32(10.0))
         var t1_w = ctx._measure_text(lbl1, t_sz)
         var sep_w = ctx._measure_text(sep, t_sz)
-        var k2_w = max(Float32(20.0), ctx._measure_text("F8", k_sz) + Float32(10.0))
+        var k2_w = max(Float32(20.0), ctx._measure_text(k2_txt, k_sz) + Float32(10.0))
         var t2_w = ctx._measure_text(lbl2, t_sz)
         var hint_w = Float32(16.0) + k1_w + Float32(5.0) + t1_w + Float32(9.0) + sep_w + Float32(9.0) + k2_w + Float32(5.0) + t2_w
-        var hint_h = Float32(23.0)
+        var hint_h = Float32(23.0) * hs
         var hx = ox + (sw - hint_w) * Float32(0.5)
-        var hy = oy + sh - hint_h - Float32(12.0)
+        var hy = oy + sh - hint_h - Float32(12.0) * hs
         var hcy = hy + hint_h * Float32(0.5)
 
-        ctx.draw_list.add_ambient_shadow(hx, hy, hint_w, hint_h, Float32(11.5), Float32(8.0), 85, Float32(1.5))
-        ctx.draw_list.add_glass_panel(
+        ctx.draw_list.add_ambient_shadow(hx, hy, hint_w, hint_h, hint_h * Float32(0.5), Float32(8.0), 85, Float32(1.5))
+        ctx.draw_list.add_glass_lens(
             hx,
             hy,
             hint_w,
             hint_h,
-            rgba8(18, 22, 29, 180),
-            Float32(11.5),
-            Float32(3.5),
-            Float32(1.0),
-            rgba8(255, 255, 255, 32),
-            True,
-            False,
+            a11y.panel_bg(),
+            a11y.panel_border(),
+            hint_h * Float32(0.5),
+            Float32(1.45),
+            Float32(0.02),
+            Float32(4.0),
+            Float32(0.0),
         )
         var cx = hx + Float32(8.0)
-        cx += _draw_hud_keycap(ctx, "ESC", cx, hcy, k_sz) + Float32(5.0)
+        cx += _draw_hud_keycap(ctx, k1_txt, cx, hcy, k_sz, a11y.high_contrast) + Float32(5.0)
         var t_base = hcy + t_sz * Float32(0.34)
-        ctx._draw_text(lbl1, cx, t_base - t_sz * Float32(0.82), t_sz, rgba8(169, 180, 196, 215))
+        ctx._draw_text(lbl1, cx, t_base - t_sz * Float32(0.82), t_sz, col_secondary)
         cx += t1_w + Float32(9.0)
-        ctx._draw_text(sep, cx, t_base - t_sz * Float32(0.82), t_sz, rgba8(132, 145, 163, 180))
+        ctx._draw_text(sep, cx, t_base - t_sz * Float32(0.82), t_sz, col_muted)
         cx += sep_w + Float32(9.0)
-        cx += _draw_hud_keycap(ctx, "F8", cx, hcy, k_sz) + Float32(5.0)
-        ctx._draw_text(lbl2, cx, t_base - t_sz * Float32(0.82), t_sz, rgba8(169, 180, 196, 215))
+        cx += _draw_hud_keycap(ctx, k2_txt, cx, hcy, k_sz, a11y.high_contrast) + Float32(5.0)
+        ctx._draw_text(lbl2, cx, t_base - t_sz * Float32(0.82), t_sz, col_secondary)
 
     return len(ctx.draw_list.prims) - start_prims
+
+
+def _draw_hud_prompt_badge(
+    mut ctx: UiContext,
+    glyph: ResolvedButtonGlyph,
+    x: Float32,
+    cy: Float32,
+    font_px: Float32,
+    high_contrast: Bool,
+) -> Float32:
+    """Draws a controller symbol (`add_controller_symbol`) for gamepad bindings or keycap for KBM."""
+    if glyph.shape != SHAPE_KEYCAP and glyph.button_id >= 0:
+        var sz = font_px * Float32(1.6)
+        ctx.draw_list.add_controller_symbol(
+            glyph.button_id,
+            x,
+            cy - sz * Float32(0.5),
+            sz,
+            sz,
+            UInt32(0xFF000000) | glyph.color_rgb,
+        )
+        return sz
+    return _draw_hud_keycap(ctx, glyph.label, x, cy, font_px, high_contrast)
+
+
+def game_hud_with_input_map(
+    mut ctx: UiContext,
+    hp: Int,
+    max_hp: Int,
+    score: Int,
+    input_map: InputMap,
+    vp_x: Float32 = 0.0,
+    vp_y: Float32 = 0.0,
+    vp_w: Float32 = 0.0,
+    vp_h: Float32 = 0.0,
+    show_controls_hint: Bool = True,
+    pause_action: String = "pause",
+    eject_action: String = "eject",
+    a11y: HudAccessibilityConfig = HudAccessibilityConfig(),
+) -> Int:
+    """Emits `game_hud` with control prompts resolved dynamically via typed `ResolvedButtonGlyph`
+    (rendering true controller symbols on gamepad bindings and keycaps on KBM)."""
+    var eff_layout = ctx.pad_layout if ctx.pad_layout >= 0 else (PAD_LAYOUT_SONY if ctx.pad_sony else PAD_LAYOUT_XBOX)
+    var p_rg = resolve_button_glyph_from_input_map(input_map, pause_action, eff_layout)
+    var e_rg = resolve_button_glyph_from_input_map(input_map, eject_action, eff_layout)
+    if p_rg.shape == SHAPE_KEYCAP and (p_rg.label.byte_length() == 0 or p_rg.label == "?"):
+        var fp = resolve_rich_button_prompt(input_map, action_id(pause_action), "ESC", ctx.from_pad, eff_layout)
+        p_rg = ResolvedButtonGlyph(fp[0], pad_button(action_id(pause_action)) if fp[0] != SHAPE_KEYCAP else -1, fp[1], fp[2])
+    if e_rg.shape == SHAPE_KEYCAP and (e_rg.label.byte_length() == 0 or e_rg.label == "?"):
+        var fe = resolve_rich_button_prompt(input_map, action_id(eject_action), "F8", ctx.from_pad, eff_layout)
+        e_rg = ResolvedButtonGlyph(fe[0], pad_button(action_id(eject_action)) if fe[0] != SHAPE_KEYCAP else -1, fe[1], fe[2])
+
+    var has_pad_glyph = (p_rg.shape != SHAPE_KEYCAP and p_rg.button_id >= 0) or (e_rg.shape != SHAPE_KEYCAP and e_rg.button_id >= 0)
+    var prims = game_hud(
+        ctx,
+        hp,
+        max_hp,
+        score=score,
+        vp_x=vp_x,
+        vp_y=vp_y,
+        vp_w=vp_w,
+        vp_h=vp_h,
+        show_controls_hint=show_controls_hint and not has_pad_glyph,
+        pause_key=p_rg.label,
+        eject_key=e_rg.label,
+        a11y=a11y,
+    )
+    if show_controls_hint and has_pad_glyph:
+        var start_p = len(ctx.draw_list.prims)
+        var base_w = ctx.screen_w if (isfinite(ctx.screen_w) and ctx.screen_w > Float32(0.0)) else Float32(1280.0)
+        var base_h = ctx.screen_h if (isfinite(ctx.screen_h) and ctx.screen_h > Float32(0.0)) else Float32(720.0)
+        var use_vp = isfinite(vp_w) and isfinite(vp_h) and vp_w > Float32(0.0) and vp_h > Float32(0.0)
+        var ox = (vp_x if isfinite(vp_x) else Float32(0.0)) if use_vp else Float32(0.0)
+        var oy = (vp_y if isfinite(vp_y) else Float32(0.0)) if use_vp else Float32(0.0)
+        var sw = vp_w if use_vp else base_w
+        var sh = vp_h if use_vp else base_h
+        if sw >= Float32(360.0) and sh >= Float32(150.0):
+            var hs = a11y.effective_hud_scale()
+            var ts = a11y.effective_text_scale()
+            var k_sz = Float32(9.5) * ts
+            var t_sz = Float32(10.0) * ts
+            var lbl1 = ctx.catalog.message_or("hud.pause", "Pause")
+            var sep = String("·")
+            var lbl2 = ctx.catalog.message_or("hud.eject", "Eject")
+            var k1_w = k_sz * Float32(1.6) if (p_rg.shape != SHAPE_KEYCAP and p_rg.button_id >= 0) else max(Float32(20.0), ctx._measure_text(p_rg.label, k_sz) + Float32(10.0))
+            var k2_w = k_sz * Float32(1.6) if (e_rg.shape != SHAPE_KEYCAP and e_rg.button_id >= 0) else max(Float32(20.0), ctx._measure_text(e_rg.label, k_sz) + Float32(10.0))
+            var t1_w = ctx._measure_text(lbl1, t_sz)
+            var sep_w = ctx._measure_text(sep, t_sz)
+            var t2_w = ctx._measure_text(lbl2, t_sz)
+            var hint_w = Float32(16.0) + k1_w + Float32(5.0) + t1_w + Float32(9.0) + sep_w + Float32(9.0) + k2_w + Float32(5.0) + t2_w
+            var hint_h = Float32(23.0) * hs
+            var hx = ox + (sw - hint_w) * Float32(0.5)
+            var hy = oy + sh - hint_h - Float32(12.0) * hs
+            var hcy = hy + hint_h * Float32(0.5)
+            var col_secondary = a11y.text_primary() if a11y.high_contrast else rgba8(204, 212, 224, 240)
+            var col_muted = rgba8(210, 218, 232, 235) if a11y.high_contrast else rgba8(152, 162, 178, 220)
+            ctx.draw_list.add_glass_lens(hx, hy, hint_w, hint_h, a11y.panel_bg(), a11y.panel_border(), hint_h * Float32(0.5), Float32(1.45), Float32(0.02), Float32(4.0), Float32(0.0))
+            var cx = hx + Float32(8.0)
+            cx += _draw_hud_prompt_badge(ctx, p_rg, cx, hcy, k_sz, a11y.high_contrast) + Float32(5.0)
+            var t_base = hcy + t_sz * Float32(0.34)
+            ctx._draw_text(lbl1, cx, t_base - t_sz * Float32(0.82), t_sz, col_secondary)
+            cx += t1_w + Float32(9.0)
+            ctx._draw_text(sep, cx, t_base - t_sz * Float32(0.82), t_sz, col_muted)
+            cx += sep_w + Float32(9.0)
+            cx += _draw_hud_prompt_badge(ctx, e_rg, cx, hcy, k_sz, a11y.high_contrast) + Float32(5.0)
+            ctx._draw_text(lbl2, cx, t_base - t_sz * Float32(0.82), t_sz, col_secondary)
+        prims += len(ctx.draw_list.prims) - start_p
+    return prims

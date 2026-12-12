@@ -1,4 +1,4 @@
-"""Pure-Mojo RFC 8439 ChaCha20-Poly1305 AEAD, 64-Bit Replay Window & Stateless Cookie Auth (`flint.net.crypto`).
+"""Pure-Mojo RFC 8439 ChaCha20-Poly1305 AEAD, SHA-256 / HMAC-SHA256, 64-Bit Replay Window & Stateless Cookie Auth (`flint.net.crypto`).
 
 Implements:
 - `AeadKey`: 256-bit symmetric key (8 x `UInt32` little-endian words, zero heap allocations).
@@ -6,10 +6,13 @@ Implements:
 - `poly1305_mac` & `poly1305_verify_tag`: RFC 8439 Section 2.5 130-bit MAC using 5x26-bit limbs
   and constant-time tag comparison.
 - `aead_seal` & `aead_open`: RFC 8439 Section 2.8 AEAD with 16-byte authentication tag.
+- `Sha256` / `sha256` / `hmac_sha256` / `constant_time_eq`: FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256.
 - `ReplayWindow64`: 65-packet sliding anti-replay window for 64-bit packet nonces.
-- `StatelessCookieAuth`: Zero-state server handshake cookie generator/verifier using Poly1305 MAC
-  over `(peer_endpoint, time_bucket)` to defeat IP-spoofed slot-exhaustion DoS.
+- `StatelessCookieAuth`: Zero-state server handshake cookie generator/verifier using truncated
+  HMAC-SHA256 over `("COOK" || bucket || peer_endpoint [|| nonce])` to defeat IP-spoofed
+  slot-exhaustion DoS without Poly1305 one-time key reuse.
 """
+from std.atomic import Atomic
 from std.collections import List
 from std.math import isfinite
 from flint.net.socket_udp import NetEndpoint
@@ -18,6 +21,7 @@ comptime AEAD_KEY_BYTES: Int = 32
 comptime AEAD_NONCE_BYTES: Int = 8
 comptime AEAD_TAG_BYTES: Int = 16
 comptime AEAD_OVERHEAD_BYTES: Int = AEAD_NONCE_BYTES + AEAD_TAG_BYTES  # 24 bytes
+comptime SHA256_BYTES: Int = 32
 
 
 @always_inline
@@ -96,6 +100,26 @@ struct AeadKey(Copyable, ImplicitlyCopyable, Movable):
             UInt32(k3 & 0xFFFFFFFF),
             UInt32(k3 >> 32),
         )
+
+    def to_bytes(self) -> List[UInt8]:
+        """Serializes the 256-bit key into 32 little-endian bytes."""
+        var out = List[UInt8](capacity=32)
+        var words = Array[UInt32, 8](fill=UInt32(0))
+        words[0] = self.w0
+        words[1] = self.w1
+        words[2] = self.w2
+        words[3] = self.w3
+        words[4] = self.w4
+        words[5] = self.w5
+        words[6] = self.w6
+        words[7] = self.w7
+        for i in range(8):
+            var w = words[i]
+            out.append(UInt8(w & 0xFF))
+            out.append(UInt8((w >> 8) & 0xFF))
+            out.append(UInt8((w >> 16) & 0xFF))
+            out.append(UInt8((w >> 24) & 0xFF))
+        return out^
 
 
 @always_inline
@@ -712,8 +736,255 @@ struct ReplayWindow64(Copyable, ImplicitlyCopyable, Movable):
                 self.bitmap |= UInt64(1) << (age - 1)
 
 
+# ---------------------------------------------------------------------------
+# SHA-256 & HMAC-SHA256 (FIPS 180-4 / RFC 2104)
+# ---------------------------------------------------------------------------
+
+def _sha256_k() -> Array[UInt32, 64]:
+    var k = Array[UInt32, 64](fill=UInt32(0))
+    k[0] = 0x428A2F98
+    k[1] = 0x71374491
+    k[2] = 0xB5C0FBCF
+    k[3] = 0xE9B5DBA5
+    k[4] = 0x3956C25B
+    k[5] = 0x59F111F1
+    k[6] = 0x923F82A4
+    k[7] = 0xAB1C5ED5
+    k[8] = 0xD807AA98
+    k[9] = 0x12835B01
+    k[10] = 0x243185BE
+    k[11] = 0x550C7DC3
+    k[12] = 0x72BE5D74
+    k[13] = 0x80DEB1FE
+    k[14] = 0x9BDC06A7
+    k[15] = 0xC19BF174
+    k[16] = 0xE49B69C1
+    k[17] = 0xEFBE4786
+    k[18] = 0x0FC19DC6
+    k[19] = 0x240CA1CC
+    k[20] = 0x2DE92C6F
+    k[21] = 0x4A7484AA
+    k[22] = 0x5CB0A9DC
+    k[23] = 0x76F988DA
+    k[24] = 0x983E5152
+    k[25] = 0xA831C66D
+    k[26] = 0xB00327C8
+    k[27] = 0xBF597FC7
+    k[28] = 0xC6E00BF3
+    k[29] = 0xD5A79147
+    k[30] = 0x06CA6351
+    k[31] = 0x14292967
+    k[32] = 0x27B70A85
+    k[33] = 0x2E1B2138
+    k[34] = 0x4D2C6DFC
+    k[35] = 0x53380D13
+    k[36] = 0x650A7354
+    k[37] = 0x766A0ABB
+    k[38] = 0x81C2C92E
+    k[39] = 0x92722C85
+    k[40] = 0xA2BFE8A1
+    k[41] = 0xA81A664B
+    k[42] = 0xC24B8B70
+    k[43] = 0xC76C51A3
+    k[44] = 0xD192E819
+    k[45] = 0xD6990624
+    k[46] = 0xF40E3585
+    k[47] = 0x106AA070
+    k[48] = 0x19A4C116
+    k[49] = 0x1E376C08
+    k[50] = 0x2748774C
+    k[51] = 0x34B0BCB5
+    k[52] = 0x391C0CB3
+    k[53] = 0x4ED8AA4A
+    k[54] = 0x5B9CCA4F
+    k[55] = 0x682E6FF3
+    k[56] = 0x748F82EE
+    k[57] = 0x78A5636F
+    k[58] = 0x84C87814
+    k[59] = 0x8CC70208
+    k[60] = 0x90BEFFFA
+    k[61] = 0xA4506CEB
+    k[62] = 0xBEF9A3F7
+    k[63] = 0xC67178F2
+    return k^
+
+
+@always_inline
+def _rotr32(x: UInt32, n: UInt32) -> UInt32:
+    return (x >> n) | (x << (UInt32(32) - n))
+
+
+struct Sha256(Copyable, Movable):
+    """Streaming FIPS 180-4 SHA-256."""
+    var h: Array[UInt32, 8]
+    var k: Array[UInt32, 64]
+    var buf: Array[UInt8, 64]
+    var buf_len: Int
+    var total_len: UInt64
+
+    def __init__(out self):
+        self.h = Array[UInt32, 8](fill=UInt32(0))
+        self.h[0] = 0x6A09E667
+        self.h[1] = 0xBB67AE85
+        self.h[2] = 0x3C6EF372
+        self.h[3] = 0xA54FF53A
+        self.h[4] = 0x510E527F
+        self.h[5] = 0x9B05688C
+        self.h[6] = 0x1F83D9AB
+        self.h[7] = 0x5BE0CD19
+        self.k = _sha256_k()
+        self.buf = Array[UInt8, 64](fill=UInt8(0))
+        self.buf_len = 0
+        self.total_len = 0
+
+    def _compress(mut self):
+        var w = Array[UInt32, 64](fill=UInt32(0))
+        for i in range(16):
+            w[i] = (
+                (UInt32(self.buf[i * 4]) << 24)
+                | (UInt32(self.buf[i * 4 + 1]) << 16)
+                | (UInt32(self.buf[i * 4 + 2]) << 8)
+                | UInt32(self.buf[i * 4 + 3])
+            )
+        for i in range(16, 64):
+            var w15 = w[i - 15]
+            var w2 = w[i - 2]
+            var s0 = _rotr32(w15, 7) ^ _rotr32(w15, 18) ^ (w15 >> 3)
+            var s1 = _rotr32(w2, 17) ^ _rotr32(w2, 19) ^ (w2 >> 10)
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        var a = self.h[0]
+        var b = self.h[1]
+        var c = self.h[2]
+        var d = self.h[3]
+        var e = self.h[4]
+        var f = self.h[5]
+        var g = self.h[6]
+        var hh = self.h[7]
+        for i in range(64):
+            var s1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)
+            var ch = (e & f) ^ ((~e) & g)
+            var t1 = hh + s1 + ch + self.k[i] + w[i]
+            var s0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)
+            var maj = (a & b) ^ (a & c) ^ (b & c)
+            var t2 = s0 + maj
+            hh = g
+            g = f
+            f = e
+            e = d + t1
+            d = c
+            c = b
+            b = a
+            a = t1 + t2
+        self.h[0] += a
+        self.h[1] += b
+        self.h[2] += c
+        self.h[3] += d
+        self.h[4] += e
+        self.h[5] += f
+        self.h[6] += g
+        self.h[7] += hh
+
+    @always_inline
+    def update_byte(mut self, v: UInt8):
+        self.buf[self.buf_len] = v
+        self.buf_len += 1
+        self.total_len += 1
+        if self.buf_len == 64:
+            self._compress()
+            self.buf_len = 0
+
+    def update(mut self, data: List[UInt8]):
+        for i in range(len(data)):
+            self.update_byte(data[i])
+
+    def finish(mut self) -> List[UInt8]:
+        var bit_len = self.total_len * 8
+        self.buf[self.buf_len] = 0x80
+        self.buf_len += 1
+        if self.buf_len > 56:
+            while self.buf_len < 64:
+                self.buf[self.buf_len] = 0
+                self.buf_len += 1
+            self._compress()
+            self.buf_len = 0
+        while self.buf_len < 56:
+            self.buf[self.buf_len] = 0
+            self.buf_len += 1
+        for i in range(8):
+            self.buf[56 + i] = UInt8((bit_len >> UInt64(56 - 8 * i)) & 0xFF)
+        self._compress()
+        self.buf_len = 0
+        var out = List[UInt8](capacity=32)
+        for i in range(8):
+            var v = self.h[i]
+            out.append(UInt8((v >> 24) & 0xFF))
+            out.append(UInt8((v >> 16) & 0xFF))
+            out.append(UInt8((v >> 8) & 0xFF))
+            out.append(UInt8(v & 0xFF))
+        return out^
+
+
+def sha256(data: List[UInt8]) -> List[UInt8]:
+    """One-shot SHA-256 digest (32 bytes)."""
+    var s = Sha256()
+    s.update(data)
+    return s.finish()
+
+
+def hmac_sha256(key: List[UInt8], msg: List[UInt8]) -> List[UInt8]:
+    """RFC 2104 HMAC-SHA256 (32-byte tag)."""
+    var k0 = List[UInt8](length=64, fill=UInt8(0))
+    if len(key) > 64:
+        var hk = sha256(key)
+        for i in range(32):
+            k0[i] = hk[i]
+    else:
+        for i in range(len(key)):
+            k0[i] = key[i]
+    var inner = Sha256()
+    for i in range(64):
+        inner.update_byte(k0[i] ^ 0x36)
+    inner.update(msg)
+    var ih = inner.finish()
+    var outer = Sha256()
+    for i in range(64):
+        outer.update_byte(k0[i] ^ 0x5C)
+    outer.update(ih)
+    return outer.finish()
+
+
+def constant_time_eq(a: List[UInt8], b: List[UInt8]) -> Bool:
+    """Length-checked constant-time byte comparison."""
+    if len(a) != len(b):
+        return False
+    var diff = UInt8(0)
+    for i in range(len(a)):
+        diff |= a[i] ^ b[i]
+    return diff == 0
+
+
+@always_inline
+def _append_u16_le(mut buf: List[UInt8], v: UInt16):
+    buf.append(UInt8(v & 0xFF))
+    buf.append(UInt8((v >> 8) & 0xFF))
+
+
+@always_inline
+def _append_u32_le(mut buf: List[UInt8], v: UInt32):
+    buf.append(UInt8(v & 0xFF))
+    buf.append(UInt8((v >> 8) & 0xFF))
+    buf.append(UInt8((v >> 16) & 0xFF))
+    buf.append(UInt8((v >> 24) & 0xFF))
+
+
+@always_inline
+def _append_u64_le(mut buf: List[UInt8], v: UInt64):
+    for i in range(8):
+        buf.append(UInt8((v >> UInt64(8 * i)) & 0xFF))
+
+
 struct StatelessCookieAuth(Copyable, ImplicitlyCopyable, Movable):
-    """Stateless HMAC/Poly1305 handshake cookie generator & verifier (zero per-client server state)."""
+    """Stateless HMAC-SHA256 handshake cookie generator & verifier (zero per-client server state)."""
     var secret: AeadKey
     var bucket_ms: Float64
 
@@ -726,21 +997,29 @@ struct StatelessCookieAuth(Copyable, ImplicitlyCopyable, Movable):
         self.bucket_ms = max(100.0, bucket_ms)
 
     def _cookie_for_bucket(
-        self, ep: NetEndpoint, bucket: UInt64
+        self,
+        ep: NetEndpoint,
+        bucket: UInt64,
+        extra_nonce: List[UInt8] = List[UInt8](),
     ) -> Array[UInt8, 16]:
-        var otk = chacha20_block(
-            self.secret,
-            0,
-            UInt32(0x434F4F4B),  # "COOK"
-            UInt32(bucket & 0xFFFFFFFF),
-            UInt32(bucket >> 32),
-        )
-        var mac = _Poly1305State(otk)
-        mac.update_u64_le(ep.addr_hi)
-        mac.update_u64_le(ep.addr_lo)
-        mac.update_u64_le(UInt64(ep.port) | (UInt64(ep.scope_id) << 16))
-        mac.update_u64_le(bucket)
-        return mac.finish()
+        var msg = List[UInt8](capacity=34 + len(extra_nonce))
+        # Domain tag "COOK" || bucket || ep.addr_hi || ep.addr_lo || ep.port || ep.scope_id [|| nonce]
+        msg.append(UInt8(0x43))
+        msg.append(UInt8(0x4F))
+        msg.append(UInt8(0x4F))
+        msg.append(UInt8(0x4B))
+        _append_u64_le(msg, bucket)
+        _append_u64_le(msg, ep.addr_hi)
+        _append_u64_le(msg, ep.addr_lo)
+        _append_u16_le(msg, ep.port)
+        _append_u32_le(msg, ep.scope_id)
+        for i in range(len(extra_nonce)):
+            msg.append(extra_nonce[i])
+        var full_tag = hmac_sha256(self.secret.to_bytes(), msg)
+        var out = Array[UInt8, 16](fill=UInt8(0))
+        for i in range(16):
+            out[i] = full_tag[i]
+        return out^
 
     def _time_bucket(self, now_ms: Float64) -> UInt64:
         if not isfinite(now_ms) or now_ms <= 0.0:
@@ -758,6 +1037,12 @@ struct StatelessCookieAuth(Copyable, ImplicitlyCopyable, Movable):
         var bucket = self._time_bucket(now_ms)
         return self._cookie_for_bucket(ep, bucket)
 
+    def issue_cookie_with_nonce(
+        self, ep: NetEndpoint, now_ms: Float64, extra_nonce: List[UInt8]
+    ) -> Array[UInt8, 16]:
+        var bucket = self._time_bucket(now_ms)
+        return self._cookie_for_bucket(ep, bucket, extra_nonce)
+
     def verify_cookie(
         self, ep: NetEndpoint, cookie_ptr: Int, now_ms: Float64
     ) -> Bool:
@@ -772,3 +1057,200 @@ struct StatelessCookieAuth(Copyable, ImplicitlyCopyable, Movable):
             if poly1305_verify_tag(prev, cookie_ptr):
                 return True
         return False
+
+    def verify_cookie_with_nonce(
+        self,
+        ep: NetEndpoint,
+        cookie_ptr: Int,
+        now_ms: Float64,
+        extra_nonce: List[UInt8],
+    ) -> Bool:
+        if cookie_ptr == 0:
+            return False
+        var bucket = self._time_bucket(now_ms)
+        var cur = self._cookie_for_bucket(ep, bucket, extra_nonce)
+        if poly1305_verify_tag(cur, cookie_ptr):
+            return True
+        if bucket > 0:
+            var prev = self._cookie_for_bucket(ep, bucket - 1, extra_nonce)
+            if poly1305_verify_tag(prev, cookie_ptr):
+                return True
+        return False
+
+
+# ============================================================================
+# Secret Zeroization & FIPS 180-4 SHA-512 (for RFC 8032 Ed25519)
+# ============================================================================
+
+comptime SHA512_BYTES: Int = 64
+
+
+def zeroize_bytes(mut buf: List[UInt8]):
+    """Overwrites secret byte buffer in-place using atomic stores immune to `-O3` dead-store elimination."""
+    var n = len(buf)
+    if n > 0:
+        var base = Int(buf.unsafe_ptr())
+        for i in range(n):
+            var p = Pointer[Atomic[UInt8], MutAnyOrigin](unsafe_from_address=base + i)
+            p[unsafe_offset=0].store(UInt8(0))
+        _ = len(buf)
+    buf.clear()
+
+
+def zeroize_key(mut key: AeadKey):
+    """Wipes an `AeadKey`'s 8 secret words to zero via atomic stores immune to dead-store elimination."""
+    var base = Int(Pointer(to=key))
+    for i in range(8):
+        var p = Pointer[Atomic[UInt32], MutAnyOrigin](unsafe_from_address=base + i * 4)
+        p[unsafe_offset=0].store(UInt32(0))
+    _ = key.w0
+
+
+@always_inline
+def _rotr64(v: UInt64, n: UInt64) -> UInt64:
+    return (v >> n) | (v << (UInt64(64) - n))
+
+
+@always_inline
+def _sha512_k(i: Int) -> UInt64:
+    var K: Array[UInt64, 80] = [
+        0x428A2F98D728AE22, 0x7137449123EF65CD, 0xB5C0FBCFEC4D3B2F, 0xE9B5DBA58189DBBC,
+        0x3956C25BF348B538, 0x59F111F1B605D019, 0x923F82A4AF194F9B, 0xAB1C5ED5DA6D8118,
+        0xD807AA98A3030242, 0x12835B0145706FBE, 0x243185BE4EE4B28C, 0x550C7DC3D5FFB4E2,
+        0x72BE5D74F27B896F, 0x80DEB1FE3B1696B1, 0x9BDC06A725C71235, 0xC19BF174CF692694,
+        0xE49B69C19EF14AD2, 0xEFBE4786384F25E3, 0x0FC19DC68B8CD5B5, 0x240CA1CC77AC9C65,
+        0x2DE92C6F592B0275, 0x4A7484AA6EA6E483, 0x5CB0A9DCBD41FBD4, 0x76F988DA831153B5,
+        0x983E5152EE66DFAB, 0xA831C66D2DB43210, 0xB00327C898FB213F, 0xBF597FC7BEEF0EE4,
+        0xC6E00BF33DA88FC2, 0xD5A79147930AA725, 0x06CA6351E003826F, 0x142929670A0E6E70,
+        0x27B70A8546D22FFC, 0x2E1B21385C26C926, 0x4D2C6DFC5AC42AED, 0x53380D139D95B3DF,
+        0x650A73548BAF63DE, 0x766A0ABB3C77B2A8, 0x81C2C92E47EDAEE6, 0x92722C851482353B,
+        0xA2BFE8A14CF10364, 0xA81A664BBC423001, 0xC24B8B70D0F89791, 0xC76C51A30654BE30,
+        0xD192E819D6EF5218, 0xD69906245565A910, 0xF40E35855771202A, 0x106AA07032BBD1B8,
+        0x19A4C116B8D2D0C8, 0x1E376C085141AB53, 0x2748774CDF8EEB99, 0x34B0BCB5E19B48A8,
+        0x391C0CB3C5C95A63, 0x4ED8AA4AE3418ACB, 0x5B9CCA4F7763E373, 0x682E6FF3D6B2B8A3,
+        0x748F82EE5DEFB2FC, 0x78A5636F43172F60, 0x84C87814A1F0AB72, 0x8CC702081A6439EC,
+        0x90BEFFFA23631E28, 0xA4506CEBDE82BDE9, 0xBEF9A3F7B2C67915, 0xC67178F2E372532B,
+        0xCA273ECEEA26619C, 0xD186B8C721C0C207, 0xEADA7DD6CDE0EB1E, 0xF57D4F7FEE6ED178,
+        0x06F067AA72176FBA, 0x0A637DC5A2C898A6, 0x113F9804BEF90DAE, 0x1B710B35131C471B,
+        0x28DB77F523047D84, 0x32CAAB7B40C72493, 0x3C9EBE0A15C9BEBC, 0x431D67C49C100D4C,
+        0x4CC5D4BECB3E42B6, 0x597F299CFC657E2A, 0x5FCB6FAB3AD6FAEC, 0x6C44198C4A475817,
+    ]
+    return K[i]
+
+
+struct Sha512(Copyable, Movable):
+    """Pure-Mojo FIPS 180-4 SHA-512 incremental hasher."""
+    var h: Array[UInt64, 8]
+    var buf: Array[UInt8, 128]
+    var buf_len: Int
+    var total_len: UInt64
+
+    def __init__(out self):
+        self.h = Array[UInt64, 8](fill=UInt64(0))
+        self.h[0] = 0x6A09E667F3BCC908
+        self.h[1] = 0xBB67AE8584CAA73B
+        self.h[2] = 0x3C6EF372FE94F82B
+        self.h[3] = 0xA54FF53A5F1D36F1
+        self.h[4] = 0x510E527FADE682D1
+        self.h[5] = 0x9B05688C2B3E6C1F
+        self.h[6] = 0x1F83D9ABFB41BD6B
+        self.h[7] = 0x5BE0CD19137E2179
+        self.buf = Array[UInt8, 128](fill=UInt8(0))
+        self.buf_len = 0
+        self.total_len = 0
+
+    def _compress_block(mut self):
+        var w = Array[UInt64, 80](fill=UInt64(0))
+        for i in range(16):
+            var o = i * 8
+            w[i] = (
+                (UInt64(self.buf[o]) << 56)
+                | (UInt64(self.buf[o + 1]) << 48)
+                | (UInt64(self.buf[o + 2]) << 40)
+                | (UInt64(self.buf[o + 3]) << 32)
+                | (UInt64(self.buf[o + 4]) << 24)
+                | (UInt64(self.buf[o + 5]) << 16)
+                | (UInt64(self.buf[o + 6]) << 8)
+                | UInt64(self.buf[o + 7])
+            )
+        for i in range(16, 80):
+            var s0 = _rotr64(w[i - 15], 1) ^ _rotr64(w[i - 15], 8) ^ (w[i - 15] >> 7)
+            var s1 = _rotr64(w[i - 2], 19) ^ _rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6)
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+
+        var a = self.h[0]
+        var b = self.h[1]
+        var c = self.h[2]
+        var d = self.h[3]
+        var e = self.h[4]
+        var f = self.h[5]
+        var g = self.h[6]
+        var hh = self.h[7]
+
+        for i in range(80):
+            var S1 = _rotr64(e, 14) ^ _rotr64(e, 18) ^ _rotr64(e, 41)
+            var ch = (e & f) ^ ((~e) & g)
+            var temp1 = hh + S1 + ch + _sha512_k(i) + w[i]
+            var S0 = _rotr64(a, 28) ^ _rotr64(a, 34) ^ _rotr64(a, 39)
+            var maj = (a & b) ^ (a & c) ^ (b & c)
+            var temp2 = S0 + maj
+            hh = g
+            g = f
+            f = e
+            e = d + temp1
+            d = c
+            c = b
+            b = a
+            a = temp1 + temp2
+
+        self.h[0] += a
+        self.h[1] += b
+        self.h[2] += c
+        self.h[3] += d
+        self.h[4] += e
+        self.h[5] += f
+        self.h[6] += g
+        self.h[7] += hh
+
+    def update(mut self, data: List[UInt8]):
+        for i in range(len(data)):
+            self.buf[self.buf_len] = data[i]
+            self.buf_len += 1
+            self.total_len += 1
+            if self.buf_len == 128:
+                self._compress_block()
+                self.buf_len = 0
+
+    def finalize(mut self) -> List[UInt8]:
+        var bit_len = self.total_len * UInt64(8)
+        self.buf[self.buf_len] = UInt8(0x80)
+        self.buf_len += 1
+        if self.buf_len > 112:
+            while self.buf_len < 128:
+                self.buf[self.buf_len] = UInt8(0)
+                self.buf_len += 1
+            self._compress_block()
+            self.buf_len = 0
+        while self.buf_len < 112:
+            self.buf[self.buf_len] = UInt8(0)
+            self.buf_len += 1
+        # 128-bit big-endian bit length (upper 64 bits = 0)
+        for i in range(8):
+            self.buf[112 + i] = UInt8(0)
+        for i in range(8):
+            self.buf[120 + i] = UInt8((bit_len >> UInt64(56 - i * 8)) & UInt64(0xFF))
+        self._compress_block()
+
+        var out = List[UInt8](capacity=64)
+        for i in range(8):
+            var v = self.h[i]
+            for s in range(8):
+                out.append(UInt8((v >> UInt64(56 - s * 8)) & UInt64(0xFF)))
+        return out^
+
+
+def sha512(data: List[UInt8]) -> List[UInt8]:
+    """One-shot FIPS 180-4 SHA-512 hash returning 64 bytes."""
+    var st = Sha512()
+    st.update(data)
+    return st.finalize()

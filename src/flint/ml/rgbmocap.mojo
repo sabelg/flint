@@ -17,76 +17,63 @@ motion cleanup filters, and BVH/NativeAnimation exporters work immediately with 
 from std.math import sqrt, abs, min, max
 from flint.core.math import Vec3, Quat
 from flint.core.detmath import det_sin, det_cos
-from flint.platform.os import env_value, file_size, is_directory, make_dirs, parent_directory
-from flint.assets.model import NativeAnimation
-from flint.ml.motionbricks import MbSkeleton, MbClip, MbXform, MbVec3, MbQuat, world_pose
+from flint.platform.os import env_value, file_size, is_directory, make_dirs, parent_directory, write_file_durable
+from flint.assets.glb_writer import encode_native_glb
+from flint.assets.model import NativeAnimation, NativeModel, NativeNode
+from flint.anim.mocap_types import (
+    GX_JOINTS,
+    MOCAP_BACKEND_GEMX,
+    MOCAP_BACKEND_RTMPOSE_MBERT,
+    MbClip,
+    MbQuat,
+    MbSkeleton,
+    MbVec3,
+    MbXform,
+    MocapBBox,
+    MocapBackendInfo,
+    MocapCameraPose,
+    MocapFrame,
+    MocapTake,
+    MocapTrack,
+    SOMA77_CHEST,
+    SOMA77_HEAD,
+    SOMA77_HIPS,
+    SOMA77_LEFT_ARM,
+    SOMA77_LEFT_FOOT,
+    SOMA77_LEFT_FOREARM,
+    SOMA77_LEFT_HAND,
+    SOMA77_LEFT_LEG,
+    SOMA77_LEFT_SHIN,
+    SOMA77_LEFT_SHOULDER,
+    SOMA77_LEFT_TOE_BASE,
+    SOMA77_NECK1,
+    SOMA77_NECK2,
+    SOMA77_RIGHT_ARM,
+    SOMA77_RIGHT_FOOT,
+    SOMA77_RIGHT_FOREARM,
+    SOMA77_RIGHT_HAND,
+    SOMA77_RIGHT_LEG,
+    SOMA77_RIGHT_SHIN,
+    SOMA77_RIGHT_SHOULDER,
+    SOMA77_RIGHT_TOE_BASE,
+    SOMA77_SPINE1,
+    SOMA77_SPINE2,
+    soma77_skeleton,
+    soma78_parents,
+    soma78_t_pose_orient,
+    world_pose,
+)
 from flint.ml.gemx import (
     GxFrame,
     Gemx,
     GemxMotion,
-    GX_JOINTS,
-    soma77_skeleton,
-    soma78_parents,
-    soma78_t_pose_orient,
     gemx_clip,
     write_bvh,
     clip_to_native_animation,
 )
 
-# ---------------------------------------------------------------- backend ids & SOMA-77 indices
-
-comptime MOCAP_BACKEND_GEMX: Int = 0
-comptime MOCAP_BACKEND_RTMPOSE_MBERT: Int = 1
-
-comptime SOMA77_HIPS: Int = 0
-comptime SOMA77_SPINE1: Int = 1
-comptime SOMA77_SPINE2: Int = 2
-comptime SOMA77_CHEST: Int = 3
-comptime SOMA77_NECK1: Int = 4
-comptime SOMA77_NECK2: Int = 5
-comptime SOMA77_HEAD: Int = 6
-comptime SOMA77_LEFT_SHOULDER: Int = 11
-comptime SOMA77_LEFT_ARM: Int = 12
-comptime SOMA77_LEFT_FOREARM: Int = 13
-comptime SOMA77_LEFT_HAND: Int = 14
-comptime SOMA77_RIGHT_SHOULDER: Int = 39
-comptime SOMA77_RIGHT_ARM: Int = 40
-comptime SOMA77_RIGHT_FOREARM: Int = 41
-comptime SOMA77_RIGHT_HAND: Int = 42
-comptime SOMA77_LEFT_LEG: Int = 67
-comptime SOMA77_LEFT_SHIN: Int = 68
-comptime SOMA77_LEFT_FOOT: Int = 69
-comptime SOMA77_LEFT_TOE_BASE: Int = 70
-comptime SOMA77_RIGHT_LEG: Int = 72
-comptime SOMA77_RIGHT_SHIN: Int = 73
-comptime SOMA77_RIGHT_FOOT: Int = 74
-comptime SOMA77_RIGHT_TOE_BASE: Int = 75
-
 
 # ---------------------------------------------------------------- backend discovery
-
-
-@fieldwise_init
-struct MocapBackendInfo(Copyable, Movable):
-    """Metadata and local weight availability for a commercial-safe RGBMocap backend."""
-    var id: Int
-    var name: String
-    var license_summary: String
-    var commercial_safe: Bool
-    var cache_subdir: String
-    var required_files: List[String]
-    var weights_present: Bool
-    var status_detail: String
-
-    def __init__(out self):
-        self.id = MOCAP_BACKEND_GEMX
-        self.name = String()
-        self.license_summary = String()
-        self.commercial_safe = True
-        self.cache_subdir = String()
-        self.required_files = List[String]()
-        self.weights_present = False
-        self.status_detail = String()
 
 
 def _join_path(base: String, sub: String) -> String:
@@ -146,6 +133,34 @@ def _probe_candidate_dirs(
     )
 
 
+def find_gemx_model_dir(cache_root: String = "") -> String:
+    """Returns the first directory holding all 3 GEM-X ONNX checkpoints, or ""."""
+    var env_cache = env_value("FLINT_MODEL_CACHE")
+    var home = env_value("HOME")
+    var gemx_dir_env = env_value("GEMX_DIR")
+    var gemx_files: List[String] = [
+        "gemx_vitpose.onnx",
+        "gemx_pose.onnx",
+        "gemx_motion.onnx",
+    ]
+    var dirs = List[String]()
+    if cache_root.byte_length() > 0:
+        dirs.append(_join_path(cache_root, "gemx"))
+        dirs.append(cache_root)
+    else:
+        if env_cache.byte_length() > 0:
+            dirs.append(_join_path(env_cache, "gemx"))
+        if home.byte_length() > 0:
+            dirs.append(_join_path(home, ".cache/flint/models/gemx"))
+            dirs.append(_join_path(home, ".cache/gemx"))
+        if gemx_dir_env.byte_length() > 0:
+            dirs.append(gemx_dir_env)
+    for i in range(len(dirs)):
+        if _count_present_files(dirs[i], gemx_files) == len(gemx_files):
+            return dirs[i]
+    return String()
+
+
 def probe_mocap_backends(cache_root: String = "") -> List[MocapBackendInfo]:
     """Probe local model caches for commercial-safe RGBMocap backends without throwing.
 
@@ -199,9 +214,10 @@ def probe_mocap_backends(cache_root: String = "") -> List[MocapBackendInfo]:
         gemx_files^,
         gemx_probe[0],
         gemx_probe[1],
+        True,
     )
 
-    # Backend 1: RTMPose + MotionBERT
+    # Backend 1: RTMPose + MotionBERT (experimental — ONNX inference runner not yet implemented)
     var rtm_files: List[String] = [
         "rtmpose_body.onnx",
         "motionbert_dstformer.onnx",
@@ -220,17 +236,19 @@ def probe_mocap_backends(cache_root: String = "") -> List[MocapBackendInfo]:
         rtm_dirs,
         rtm_files,
         rtm_default,
-        "place ONNX weights in cache or preview Demo",
+        "experimental (ONNX runner unavailable; use GEM-X or Demo)",
     )
+    var rtm_detail = rtm_probe[1] + " [experimental: ONNX runner unavailable]"
     var rtm_info = MocapBackendInfo(
         MOCAP_BACKEND_RTMPOSE_MBERT,
-        "RTMPose + MotionBERT",
+        "RTMPose + MotionBERT (Experimental)",
         "Apache-2.0 / MIT",
         True,
         "rtmpose_mbert",
         rtm_files^,
         rtm_probe[0],
-        rtm_probe[1],
+        rtm_detail,
+        False,
     )
 
     var out = List[MocapBackendInfo](capacity=2)
@@ -240,61 +258,6 @@ def probe_mocap_backends(cache_root: String = "") -> List[MocapBackendInfo]:
 
 
 # ---------------------------------------------------------------- multi-person tracking
-
-
-@fieldwise_init
-struct MocapBBox(Copyable, ImplicitlyCopyable, Movable):
-    """Axis-aligned 2D person bounding box in image pixel coordinates."""
-    var x0: Float32
-    var y0: Float32
-    var x1: Float32
-    var y1: Float32
-    var confidence: Float32
-
-    def __init__(out self):
-        self.x0 = 0.0
-        self.y0 = 0.0
-        self.x1 = 0.0
-        self.y1 = 0.0
-        self.confidence = 0.0
-
-    def width(self) -> Float32:
-        return max(Float32(0.0), self.x1 - self.x0)
-
-    def height(self) -> Float32:
-        return max(Float32(0.0), self.y1 - self.y0)
-
-    def area(self) -> Float32:
-        return self.width() * self.height()
-
-    def center_x(self) -> Float32:
-        return (self.x0 + self.x1) * Float32(0.5)
-
-    def center_y(self) -> Float32:
-        return (self.y0 + self.y1) * Float32(0.5)
-
-
-@fieldwise_init
-struct MocapTrack(Copyable, Movable):
-    """A tracked person identity across video frames."""
-    var track_id: Int
-    var frames: List[Int]
-    var boxes: List[MocapBBox]
-    var mean_confidence: Float32
-    var active: Bool
-
-    def __init__(out self, track_id: Int = 1):
-        self.track_id = track_id
-        self.frames = List[Int]()
-        self.boxes = List[MocapBBox]()
-        self.mean_confidence = 0.0
-        self.active = False
-
-    def length(self) -> Int:
-        return len(self.frames)
-
-    def label(self) -> String:
-        return "Person #" + String(self.track_id)
 
 
 def bbox_iou(a: MocapBBox, b: MocapBBox) -> Float32:
@@ -396,103 +359,6 @@ def track_person_boxes(
     if primary_idx >= 0:
         tracks[primary_idx].active = True
     return tracks^
-
-
-# ---------------------------------------------------------------- take data model
-
-
-@fieldwise_init
-struct MocapCameraPose(Copyable, ImplicitlyCopyable, Movable):
-    """Per-frame world-space camera pose and intrinsics for 3D frustum visualization."""
-    var pos: Vec3
-    var forward: Vec3
-    var up: Vec3
-    var fov_y_deg: Float32
-    var aspect: Float32
-
-    def __init__(out self):
-        self.pos = Vec3(0.0, 1.45, 3.6)
-        self.forward = Vec3(0.0, -0.08, -1.0).normalized()
-        self.up = Vec3(0.0, 1.0, 0.0)
-        self.fov_y_deg = 45.0
-        self.aspect = Float32(16.0) / Float32(9.0)
-
-
-@fieldwise_init
-struct MocapFrame(Copyable, Movable):
-    """One captured 3D skeleton frame (world positions + local joint rotations + contacts)."""
-    var frame_idx: Int
-    var timestamp_sec: Float32
-    var root_pos: Vec3
-    var joint_positions: List[Vec3]
-    var joint_rotations: List[Quat]
-    var joint_confidences: List[Float32]
-    var mean_confidence: Float32
-    var left_foot_contact: Bool
-    var right_foot_contact: Bool
-    var left_palm_contact: Bool
-    var right_palm_contact: Bool
-    var camera: MocapCameraPose
-
-    def __init__(out self, frame_idx: Int = 0, timestamp_sec: Float32 = 0.0):
-        self.frame_idx = frame_idx
-        self.timestamp_sec = timestamp_sec
-        self.root_pos = Vec3()
-        self.joint_positions = List[Vec3]()
-        self.joint_rotations = List[Quat]()
-        self.joint_confidences = List[Float32]()
-        self.mean_confidence = 1.0
-        self.left_foot_contact = False
-        self.right_foot_contact = False
-        self.left_palm_contact = False
-        self.right_palm_contact = False
-        self.camera = MocapCameraPose()
-
-
-@fieldwise_init
-struct MocapTake(Copyable, Movable):
-    """Complete monocular RGB motion capture take ready for cleanup, preview, and export."""
-    var name: String
-    var backend_id: Int
-    var fps: Float32
-    var source_path: String
-    var joint_names: List[String]
-    var parent_indices: List[Int]
-    var frames: List[MocapFrame]
-    var tracks: List[MocapTrack]
-    var selected_track_id: Int
-    var foot_slide_before_cm: Float32
-    var foot_slide_after_cm: Float32
-
-    def __init__(out self):
-        self.name = String()
-        self.backend_id = MOCAP_BACKEND_GEMX
-        self.fps = 30.0
-        self.source_path = String()
-        self.joint_names = List[String]()
-        self.parent_indices = List[Int]()
-        self.frames = List[MocapFrame]()
-        self.tracks = List[MocapTrack]()
-        self.selected_track_id = 1
-        self.foot_slide_before_cm = 0.0
-        self.foot_slide_after_cm = 0.0
-
-    def num_frames(self) -> Int:
-        return len(self.frames)
-
-    def num_joints(self) -> Int:
-        return len(self.joint_names)
-
-    def duration_sec(self) -> Float32:
-        if len(self.frames) <= 1 or self.fps <= Float32(0.0):
-            return Float32(0.0)
-        return Float32(len(self.frames) - 1) / self.fps
-
-    def find_joint(self, name: String) -> Int:
-        for i in range(len(self.joint_names)):
-            if self.joint_names[i] == name:
-                return i
-        return -1
 
 
 # ---------------------------------------------------------------- conversion helpers
@@ -686,7 +552,12 @@ def mocap_take_to_mb_clip(take: MocapTake) -> MbClip:
     var clip = MbClip()
     clip.skeleton = skel.copy()
     clip.sample_rate = take.fps if take.fps > Float32(0.0) else Float32(30.0)
-    for f in range(len(take.frames)):
+    var nf = len(take.frames)
+    clip.left_foot_contacts = List[Bool](capacity=nf)
+    clip.right_foot_contacts = List[Bool](capacity=nf)
+    clip.left_hand_contacts = List[Bool](capacity=nf)
+    clip.right_hand_contacts = List[Bool](capacity=nf)
+    for f in range(nf):
         var pose = List[MbXform](capacity=nj)
         for j in range(nj):
             var x = skel.reference[j]
@@ -696,6 +567,10 @@ def mocap_take_to_mb_clip(take: MocapTake) -> MbClip:
                 x.q = _quat_to_mb(take.frames[f].joint_rotations[j]).normalized()
             pose.append(x)
         clip.frames.append(pose^)
+        clip.left_foot_contacts.append(take.frames[f].left_foot_contact)
+        clip.right_foot_contacts.append(take.frames[f].right_foot_contact)
+        clip.left_hand_contacts.append(take.frames[f].left_palm_contact)
+        clip.right_hand_contacts.append(take.frames[f].right_palm_contact)
     return clip^
 
 
@@ -725,6 +600,53 @@ def mocap_take_to_native_animation(
             mapping.append(j)
     var anim_name = name if name.byte_length() > 0 else (take.name if take.name.byte_length() > 0 else String("rgbmocap"))
     return clip_to_native_animation(clip, mapping, anim_name)
+
+
+def mocap_take_to_native_model(take: MocapTake, name: String = "") -> NativeModel:
+    """Builds a skeleton-only glTF 2.0 `NativeModel` carrying the full SOMA hierarchy and `NativeAnimation`."""
+    var clip = mocap_take_to_mb_clip(take)
+    var nj = clip.skeleton.num_joints()
+    var model = NativeModel()
+    model.nodes = List[NativeNode](capacity=nj)
+    for j in range(nj):
+        var nd = NativeNode()
+        nd.name = clip.skeleton.names[j]
+        var ref_xf = clip.skeleton.reference[j] if j < len(clip.skeleton.reference) else MbXform.identity()
+        nd.translation = _mb_to_vec3(ref_xf.p)
+        nd.rotation = _mb_to_quat(ref_xf.q).normalized()
+        nd.scale = Vec3(Float32(1.0), Float32(1.0), Float32(1.0))
+        nd.base_translation = nd.translation
+        nd.base_rotation = nd.rotation
+        nd.base_scale = nd.scale
+        model.nodes.append(nd^)
+    for j in range(nj):
+        var par = clip.skeleton.parents[j] if j < len(clip.skeleton.parents) else -1
+        if par >= 0 and par < nj:
+            model.nodes[par].children.append(j)
+        else:
+            model.roots.append(j)
+    var anim_name = name if name.byte_length() > 0 else (take.name if take.name.byte_length() > 0 else String("rgbmocap"))
+    var mapping = List[Int](capacity=nj)
+    for j in range(nj):
+        mapping.append(j)
+    var anim = clip_to_native_animation(clip, mapping, anim_name)
+    model.animations.append(anim^)
+    return model^
+
+
+def export_mocap_take_glb(take: MocapTake, out_path: String) raises:
+    """Exports `take` as a real glTF 2.0 binary `.glb` containing the SOMA skeleton hierarchy and animation channels."""
+    if take.num_frames() == 0 or take.num_joints() == 0:
+        raise Error("rgbmocap: cannot export empty MocapTake to GLB")
+    var parent = parent_directory(out_path)
+    if parent.byte_length() > 0 and parent != ".":
+        _ = make_dirs(parent)
+    var model = mocap_take_to_native_model(take)
+    var glb_bytes = encode_native_glb(model)
+    if len(glb_bytes) < 12:
+        raise Error("rgbmocap: failed to encode glTF 2.0 GLB payload")
+    if not write_file_durable(out_path, glb_bytes):
+        raise Error("rgbmocap: cannot write GLB " + out_path)
 
 
 # ---------------------------------------------------------------- synthetic demo take

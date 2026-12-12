@@ -10,7 +10,7 @@ Implements:
   `VisualSmoother` error absorption.
 """
 from std.collections import List
-from std.math import abs, max, min
+from std.math import abs, max, min, sqrt
 from flint.core.detmath import f32_bits
 from flint.core.detsort import mix64
 from flint.core.math import Quat, Vec3
@@ -19,12 +19,18 @@ from flint.net.rollback import RollbackInput, VisualSmoother
 
 
 struct PredictedState(Copyable, ImplicitlyCopyable, Movable):
-    """Client-predicted entity/player kinematic state."""
+    """Client-predicted entity/player kinematic + combat/stance state."""
     var pos: Vec3
     var vel: Vec3
     var rot: Quat
     var state_flags: UInt32
     var state_hash: UInt64
+    var hp: Float32
+    var max_hp: Float32
+    var poise: Float32
+    var team: Int
+    var stance_flags: UInt32
+    var hitstop_ticks: Int
 
     def __init__(
         out self,
@@ -33,12 +39,24 @@ struct PredictedState(Copyable, ImplicitlyCopyable, Movable):
         rot: Quat = Quat.identity(),
         state_flags: UInt32 = 0,
         state_hash: UInt64 = 0,
+        hp: Float32 = Float32(100.0),
+        max_hp: Float32 = Float32(100.0),
+        poise: Float32 = Float32(50.0),
+        team: Int = 0,
+        stance_flags: UInt32 = 0,
+        hitstop_ticks: Int = 0,
     ):
         self.pos = pos
         self.vel = vel
         self.rot = rot.normalized()
         self.state_flags = state_flags
         self.state_hash = state_hash
+        self.hp = hp
+        self.max_hp = max_hp
+        self.poise = poise
+        self.team = team
+        self.stance_flags = stance_flags
+        self.hitstop_ticks = hitstop_ticks
 
     def compute_hash(self) -> UInt64:
         var h = mix64(
@@ -72,7 +90,21 @@ struct PredictedState(Copyable, ImplicitlyCopyable, Movable):
                 | (UInt64(f32_bits(self.rot.w)) << 32)
             )
         )
-        return mix64(h ^ UInt64(self.state_flags))
+        h = mix64(
+            h
+            ^ (
+                UInt64(f32_bits(self.hp))
+                | (UInt64(f32_bits(self.poise)) << 32)
+            )
+        )
+        h = mix64(
+            h
+            ^ (
+                UInt64(self.state_flags)
+                | (UInt64(self.stance_flags) << 32)
+            )
+        )
+        return mix64(h ^ (UInt64(self.team) ^ (UInt64(self.hitstop_ticks) << 32)))
 
 
 @fieldwise_init
@@ -146,6 +178,9 @@ def _pred_state_finite(s: PredictedState) -> Bool:
         _pred_vec3_finite(s.pos)
         and _pred_vec3_finite(s.vel)
         and _pred_quat_finite(s.rot)
+        and _pred_is_finite32(s.hp)
+        and _pred_is_finite32(s.max_hp)
+        and _pred_is_finite32(s.poise)
     )
 
 
@@ -289,6 +324,12 @@ struct ClientPredictionBuffer[InputT: RollbackInput](Movable):
         if not (ang <= self.rot_epsilon_deg):
             return False
         if a.state_flags != b.state_flags:
+            return False
+        if a.stance_flags != b.stance_flags:
+            return False
+        if a.team != b.team or a.hitstop_ticks != b.hitstop_ticks:
+            return False
+        if abs(a.hp - b.hp) > Float32(0.05) or abs(a.poise - b.poise) > Float32(0.05):
             return False
         return True
 
@@ -624,3 +665,289 @@ struct ClientPredictionBuffer[InputT: RollbackInput](Movable):
 
 
 comptime PredictionBuffer = ClientPredictionBuffer
+
+
+# ============================================================================
+# Collision-Aware Swept AABB/Capsule Prediction World (`PredictionCollisionWorld`)
+# ============================================================================
+
+
+@fieldwise_init
+struct StaticCollisionBox(Copyable, ImplicitlyCopyable, Movable):
+    """Axis-aligned static wall/floor collider used during client prediction & replay."""
+    var min_p: Vec3
+    var max_p: Vec3
+
+    def __init__(out self):
+        self.min_p = Vec3()
+        self.max_p = Vec3()
+
+
+@fieldwise_init
+struct StaticCollisionCapsule(Copyable, ImplicitlyCopyable, Movable):
+    """Static pillar/post capsule collider used during client prediction & replay."""
+    var a: Vec3
+    var b: Vec3
+    var radius: Float32
+
+    def __init__(out self):
+        self.a = Vec3()
+        self.b = Vec3(0.0, 1.0, 0.0)
+        self.radius = Float32(0.5)
+
+
+struct PredictionCollisionWorld(Copyable, Movable):
+    """Deterministic static collision world for live client prediction & reconciliation replay."""
+    var boxes: List[StaticCollisionBox]
+    var capsules: List[StaticCollisionCapsule]
+
+    def __init__(out self):
+        self.boxes = List[StaticCollisionBox]()
+        self.capsules = List[StaticCollisionCapsule]()
+
+    def clear(mut self):
+        self.boxes.clear()
+        self.capsules.clear()
+
+    def add_box(mut self, min_p: Vec3, max_p: Vec3):
+        var lo = Vec3(
+            min(min_p.x, max_p.x),
+            min(min_p.y, max_p.y),
+            min(min_p.z, max_p.z),
+        )
+        var hi = Vec3(
+            max(min_p.x, max_p.x),
+            max(min_p.y, max_p.y),
+            max(min_p.z, max_p.z),
+        )
+        self.boxes.append(StaticCollisionBox(lo, hi))
+
+    def add_capsule(mut self, a: Vec3, b: Vec3, radius: Float32):
+        self.capsules.append(
+            StaticCollisionCapsule(a, b, max(Float32(0.01), abs(radius)))
+        )
+
+    @always_inline
+    def is_empty(self) -> Bool:
+        return len(self.boxes) == 0 and len(self.capsules) == 0
+
+
+def _ray_aabb_slab(
+    orig: Vec3,
+    delta: Vec3,
+    lo: Vec3,
+    hi: Vec3,
+) -> Tuple[Bool, Float32, Vec3]:
+    """Sweeps segment `orig + t * delta` (`t in [0, 1]`) against AABB `[lo, hi]`."""
+    var tmin = Float32(0.0)
+    var tmax = Float32(1.0)
+    var hit_axis = -1
+    var hit_sign = Float32(1.0)
+
+    # X
+    if abs(delta.x) < Float32(1.0e-8):
+        if orig.x < lo.x or orig.x > hi.x:
+            return (False, Float32(1.0), Vec3(0.0, 1.0, 0.0))
+    else:
+        var inv = Float32(1.0) / delta.x
+        var t1 = (lo.x - orig.x) * inv
+        var t2 = (hi.x - orig.x) * inv
+        var s = Float32(-1.0)
+        if t1 > t2:
+            var tmp = t1
+            t1 = t2
+            t2 = tmp
+            s = Float32(1.0)
+        if t1 > tmin:
+            tmin = t1
+            hit_axis = 0
+            hit_sign = s
+        if t2 < tmax:
+            tmax = t2
+        if tmin > tmax:
+            return (False, Float32(1.0), Vec3(0.0, 1.0, 0.0))
+
+    # Y
+    if abs(delta.y) < Float32(1.0e-8):
+        if orig.y < lo.y or orig.y > hi.y:
+            return (False, Float32(1.0), Vec3(0.0, 1.0, 0.0))
+    else:
+        var inv = Float32(1.0) / delta.y
+        var t1 = (lo.y - orig.y) * inv
+        var t2 = (hi.y - orig.y) * inv
+        var s = Float32(-1.0)
+        if t1 > t2:
+            var tmp = t1
+            t1 = t2
+            t2 = tmp
+            s = Float32(1.0)
+        if t1 > tmin:
+            tmin = t1
+            hit_axis = 1
+            hit_sign = s
+        if t2 < tmax:
+            tmax = t2
+        if tmin > tmax:
+            return (False, Float32(1.0), Vec3(0.0, 1.0, 0.0))
+
+    # Z
+    if abs(delta.z) < Float32(1.0e-8):
+        if orig.z < lo.z or orig.z > hi.z:
+            return (False, Float32(1.0), Vec3(0.0, 1.0, 0.0))
+    else:
+        var inv = Float32(1.0) / delta.z
+        var t1 = (lo.z - orig.z) * inv
+        var t2 = (hi.z - orig.z) * inv
+        var s = Float32(-1.0)
+        if t1 > t2:
+            var tmp = t1
+            t1 = t2
+            t2 = tmp
+            s = Float32(1.0)
+        if t1 > tmin:
+            tmin = t1
+            hit_axis = 2
+            hit_sign = s
+        if t2 < tmax:
+            tmax = t2
+        if tmin > tmax:
+            return (False, Float32(1.0), Vec3(0.0, 1.0, 0.0))
+
+    if tmin < Float32(0.0) or tmin > Float32(1.0):
+        return (False, Float32(1.0), Vec3(0.0, 1.0, 0.0))
+
+    var n: Vec3
+    if hit_axis == 0:
+        n = Vec3(hit_sign, 0.0, 0.0)
+    elif hit_axis == 1:
+        n = Vec3(0.0, hit_sign, 0.0)
+    elif hit_axis == 2:
+        n = Vec3(0.0, 0.0, hit_sign)
+    else:
+        # Already overlapping: push out along smallest penetration axis
+        var dx_l = abs(orig.x - lo.x)
+        var dx_h = abs(hi.x - orig.x)
+        var dy_l = abs(orig.y - lo.y)
+        var dy_h = abs(hi.y - orig.y)
+        var dz_l = abs(orig.z - lo.z)
+        var dz_h = abs(hi.z - orig.z)
+        var best_d = dx_l
+        n = Vec3(-1.0, 0.0, 0.0)
+        if dx_h < best_d:
+            best_d = dx_h
+            n = Vec3(1.0, 0.0, 0.0)
+        if dy_l < best_d:
+            best_d = dy_l
+            n = Vec3(0.0, -1.0, 0.0)
+        if dy_h < best_d:
+            best_d = dy_h
+            n = Vec3(0.0, 1.0, 0.0)
+        if dz_l < best_d:
+            best_d = dz_l
+            n = Vec3(0.0, 0.0, -1.0)
+        if dz_h < best_d:
+            n = Vec3(0.0, 0.0, 1.0)
+    return (True, tmin, n)
+
+
+def sweep_capsule_world(
+    world: PredictionCollisionWorld,
+    start_pos: Vec3,
+    delta: Vec3,
+    radius: Float32 = Float32(0.4),
+    half_height: Float32 = Float32(0.9),
+) -> Tuple[Vec3, Vec3, Bool]:
+    """Sweeps a vertical player capsule (`radius`, `half_height`) across `world` using Minkowski-inflated
+    AABB sweeps + static capsule depenetration and slide projection. Returns `(final_pos, last_normal, collided)`."""
+    if world.is_empty():
+        return (start_pos + delta, Vec3(0.0, 1.0, 0.0), False)
+
+    var r = max(Float32(0.05), radius)
+    var hh = max(Float32(0.0), half_height)
+    var inflate = Vec3(r, hh + r, r)
+    var cur_pos = start_pos
+    var rem = delta
+    var collided = False
+    var last_n = Vec3(0.0, 1.0, 0.0)
+    comptime SKIN: Float32 = Float32(1.0e-3)
+
+    # Up to 3 slide iterations for corners/walls
+    for _ in range(3):
+        if rem.length_squared() <= Float32(1.0e-10):
+            break
+        var best_t = Float32(1.0)
+        var best_n = Vec3(0.0, 1.0, 0.0)
+        var hit_any = False
+
+        for i in range(len(world.boxes)):
+            ref b = world.boxes[i]
+            var lo = b.min_p - inflate
+            var hi = b.max_p + inflate
+            var res = _ray_aabb_slab(cur_pos, rem, lo, hi)
+            if res[0] and res[1] < best_t:
+                best_t = res[1]
+                best_n = res[2]
+                hit_any = True
+
+        if not hit_any:
+            cur_pos = cur_pos + rem
+            break
+
+        collided = True
+        last_n = best_n
+        var safe_t = max(Float32(0.0), best_t - SKIN)
+        cur_pos = cur_pos + rem * safe_t + best_n * SKIN
+        var left = rem * (Float32(1.0) - safe_t)
+        var vn = left.dot(best_n)
+        if vn < Float32(0.0):
+            rem = left - best_n * vn
+        else:
+            rem = left
+
+    # Depenetrate against static capsules (horizontal pillar / pole collisions)
+    for i in range(len(world.capsules)):
+        ref cap = world.capsules[i]
+        var ab = cap.b - cap.a
+        var ab_len2 = ab.length_squared()
+        var u = Float32(0.0)
+        if ab_len2 > Float32(1.0e-8):
+            u = max(Float32(0.0), min(Float32(1.0), (cur_pos - cap.a).dot(ab) / ab_len2))
+        var closest = cap.a + ab * u
+        var diff = Vec3(cur_pos.x - closest.x, Float32(0.0), cur_pos.z - closest.z)
+        var d2 = diff.length_squared()
+        var sum_r = r + cap.radius
+        if d2 < sum_r * sum_r:
+            collided = True
+            var d = sqrt(d2)
+            var n = (
+                diff * (Float32(1.0) / d)
+                if d > Float32(1.0e-6)
+                else Vec3(1.0, 0.0, 0.0)
+            )
+            cur_pos = cur_pos + n * (sum_r - d + SKIN)
+            last_n = n
+
+    return (cur_pos, last_n, collided)
+
+
+def step_kinematic_colliding(
+    mut state: PredictedState,
+    desired_vel: Vec3,
+    dt: Float32,
+    world: PredictionCollisionWorld,
+    radius: Float32 = Float32(0.4),
+    half_height: Float32 = Float32(0.9),
+) -> Bool:
+    """Integrates `state` with swept AABB/capsule collision resolution and slides velocity along hit normals."""
+    var safe_dt = max(Float32(0.0001), min(Float32(0.1), dt))
+    state.vel = desired_vel
+    var sw = sweep_capsule_world(
+        world, state.pos, desired_vel * safe_dt, radius=radius, half_height=half_height
+    )
+    state.pos = sw[0]
+    if sw[2]:
+        var vn = state.vel.dot(sw[1])
+        if vn < Float32(0.0):
+            state.vel = state.vel - sw[1] * vn
+    state.state_hash = state.compute_hash()
+    return sw[2]

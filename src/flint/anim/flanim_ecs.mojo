@@ -28,6 +28,7 @@ from flint.anim.graph import (
     BlendSample2DDef,
     BlendSpaceDef,
     BlendSpace2DDef,
+    BlendNodeDef,
     StateDef,
     LayerDef,
     TransitionDef,
@@ -62,7 +63,7 @@ from flint.physics.shapes_v5 import (
 )
 
 comptime FLANIM_FOURCC: UInt32 = fourcc("FLAN")
-comptime FLANIM_VERSION: Int = 2
+comptime FLANIM_VERSION: Int = 3
 
 comptime RAGDOLL_SM_ANIMATED: Int = 0
 comptime RAGDOLL_SM_ACTIVE_PD: Int = 1
@@ -236,6 +237,46 @@ def serialize_flanim(graph: AnimGraphDef, mut w: BlobWriter):
     w.u32(UInt32(len(graph.clip_names)))
     for name in graph.clip_names:
         w.text(name)
+
+    # .flanim v3 payload: HSM state metadata, layer blend_node/inertialize,
+    # directed transition metadata/conditions, and composable BlendNodeDef arena.
+    w.boolean(graph.inertialize_morphs)
+    for i in range(len(graph.states)):
+        ref st = graph.states[i]
+        w.integer(st.blend_node)
+        w.integer(st.parent_state)
+        w.integer(st.initial_substate)
+        w.boolean(st.is_composite)
+    for i in range(len(graph.layers)):
+        ref ly = graph.layers[i]
+        w.integer(ly.blend_node)
+        w.boolean(ly.inertialize_on_toggle)
+    for i in range(len(graph.transitions)):
+        ref tr = graph.transitions[i]
+        w.boolean(tr.is_directed)
+        w.boolean(tr.has_exit_time)
+        w.f32(tr.exit_time)
+        w.boolean(tr.can_interrupt)
+        w.integer(tr.priority)
+        w.f32(tr.duration)
+        _write_conditions(tr.conditions, w)
+    w.u32(UInt32(len(graph.blend_nodes)))
+    for i in range(len(graph.blend_nodes)):
+        ref bn = graph.blend_nodes[i]
+        w.text(bn.name)
+        w.integer(bn.kind)
+        w.integer(bn.clip)
+        w.integer(bn.blend_1d)
+        w.integer(bn.blend_2d)
+        w.integer(bn.child_a)
+        w.integer(bn.child_b)
+        w.integer(bn.mask)
+        w.f32(bn.weight)
+        w.integer(bn.weight_param)
+        w.f32(bn.rate)
+        w.integer(bn.time_param)
+        w.f32(bn.reference_time)
+        w.boolean(bn.loop)
     w.end()
 
 
@@ -398,6 +439,52 @@ def deserialize_flanim(mut r: BlobReader) raises -> AnimGraphDef:
         var count = _checked_flanim_count(r, 4, "clip name")
         for _ in range(count):
             out.clip_names.append(r.text())
+    if version >= 3:
+        out.inertialize_morphs = r.boolean()
+        if r.failed:
+            raise Error("corrupted .flanim v3 header payload")
+        for i in range(len(out.states)):
+            out.states[i].blend_node = r.integer()
+            out.states[i].parent_state = r.integer()
+            out.states[i].initial_substate = r.integer()
+            out.states[i].is_composite = r.boolean()
+            if r.failed:
+                raise Error("corrupted .flanim v3 state hsm payload")
+        for i in range(len(out.layers)):
+            out.layers[i].blend_node = r.integer()
+            out.layers[i].inertialize_on_toggle = r.boolean()
+            if r.failed:
+                raise Error("corrupted .flanim v3 layer payload")
+        for i in range(len(out.transitions)):
+            out.transitions[i].is_directed = r.boolean()
+            out.transitions[i].has_exit_time = r.boolean()
+            out.transitions[i].exit_time = r.f32()
+            out.transitions[i].can_interrupt = r.boolean()
+            out.transitions[i].priority = r.integer()
+            out.transitions[i].duration = r.f32()
+            if r.failed:
+                raise Error("corrupted .flanim v3 transition payload")
+            out.transitions[i].conditions = _read_conditions(r, version)
+        var n_bn = _checked_flanim_count(r, 48, "blend_node")
+        for _ in range(n_bn):
+            var bn = BlendNodeDef()
+            bn.name = r.text()
+            bn.kind = r.integer()
+            bn.clip = r.integer()
+            bn.blend_1d = r.integer()
+            bn.blend_2d = r.integer()
+            bn.child_a = r.integer()
+            bn.child_b = r.integer()
+            bn.mask = r.integer()
+            bn.weight = r.f32()
+            bn.weight_param = r.integer()
+            bn.rate = r.f32()
+            bn.time_param = r.integer()
+            bn.reference_time = r.f32()
+            bn.loop = r.boolean()
+            if r.failed:
+                raise Error("corrupted .flanim v3 blend_node payload")
+            out.blend_nodes.append(bn^)
     r.leave()
     if r.failed:
         raise Error("corrupted .flanim payload")
@@ -651,6 +738,8 @@ struct RagdollStateMachine(Copyable, Movable):
     var recovery_count: Int
     var world_ragdoll_slot: Int
     var _world_dirty: Bool
+    var balance_collapse_delay: Float32
+    var balance_lost_timer: Float32
     var scratch_pose: Pose
     var scratch_ahead: Pose
 
@@ -676,6 +765,8 @@ struct RagdollStateMachine(Copyable, Movable):
         self.recovery_count = 0
         self.world_ragdoll_slot = -1
         self._world_dirty = False
+        self.balance_collapse_delay = Float32(0.15)
+        self.balance_lost_timer = Float32(0.0)
         self.scratch_pose = Pose()
         self.scratch_ahead = Pose()
 
@@ -911,11 +1002,23 @@ struct RagdollStateMachine(Copyable, Movable):
 
         if self.state == RAGDOLL_SM_ACTIVE_PD:
             self.sync_physics_environment(world)
+            if self.ragdoll.enable_self_collision and len(self.ragdoll.self_collision_masks) != len(self.ragdoll.limbs):
+                self.ragdoll.enable_non_adjacent_self_collisions()
             if anim_pose.count() == len(model.nodes):
                 self.ragdoll.set_target_pose(anim_pose, placement.yaw * DEG)
             self.ragdoll.step(dt, substeps)
             self.ragdoll.write_to_skeleton(skel, model, placement)
             self.active_pd_timer += max(Float32(0.0), dt)
+            if self.ragdoll.use_physical_balance and self.ragdoll.balance_lost:
+                self.balance_lost_timer += max(Float32(0.0), dt)
+                if self.balance_lost_timer >= self.balance_collapse_delay:
+                    self.ragdoll.go_limp()
+                    self.state = RAGDOLL_SM_LIMP
+                    self.limp_timer = Float32(0.0)
+                    self.balance_lost_timer = Float32(0.0)
+                    return
+            else:
+                self.balance_lost_timer = Float32(0.0)
             if auto_recover and self.active_pd_timer >= self.active_pd_duration:
                 # Re-root smoothly from Active-PD pose back onto `anim_pose` via Inertializer
                 if anim_pose.count() == len(model.nodes):
@@ -1070,11 +1173,31 @@ struct RagdollStateMachine(Copyable, Movable):
             if step_world:
                 world.step(dt)
 
-            self.ragdoll = world.ragdoll_state(self.world_ragdoll_slot)
+            world.sync_ragdoll_states_into(self.world_ragdoll_slot, self.ragdoll)
             self.ragdoll.write_to_skeleton(skel, model, placement)
 
             if self.state == RAGDOLL_SM_ACTIVE_PD:
                 self.active_pd_timer += max(Float32(0.0), dt)
+                if self.ragdoll.use_physical_balance:
+                    self._sync_floor_plane_from_world(world)
+                    if self.ragdoll.evaluate_balance_state():
+                        self.balance_lost_timer += max(Float32(0.0), dt)
+                        if self.balance_lost_timer >= self.balance_collapse_delay:
+                            self.ragdoll.go_limp()
+                            var empty_t = List[Quat]()
+                            world.set_ragdoll_targets(
+                                self.world_ragdoll_slot,
+                                empty_t,
+                                self.ragdoll.target_root_world_rot,
+                                Float32(0.0),
+                                True,
+                            )
+                            self.state = RAGDOLL_SM_LIMP
+                            self.limp_timer = Float32(0.0)
+                            self.balance_lost_timer = Float32(0.0)
+                            return
+                    else:
+                        self.balance_lost_timer = Float32(0.0)
                 if auto_recover and self.active_pd_timer >= self.active_pd_duration:
                     world.set_ragdoll_active(self.world_ragdoll_slot, False)
                     self._sync_floor_plane_from_world(world)

@@ -19,6 +19,68 @@ permissions:
   contents: read
 
 jobs:
+  pr-fast-gate:
+    name: PR Fast Honest Gate (<15m, ci-plan + fuzz + FLIP + parity)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      FLINT_CI_JOBS: "4"
+      FLINT_USE_MOJOPKG: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache incremental Flint build artifacts & .mojoc layers
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            build/pkgs
+            build/fuzz_tool
+            build/flint-v6-build-dx-ci-test
+            build/flint-v6-build-dx-ci-test.opt
+            build/flint-v6-build-dx-ci-test.deps.sha256
+            build/graphics-qualification/flint-flip-check
+          key: flint-v6-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/core/perf_history.mojo', 'tools/fuzz_tool.mojo') }}
+          restore-keys: |
+            flint-v6-cache-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain
+        run: pixi install
+
+      - name: Install lavapipe (software Vulkan) & chrpath
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 chrpath binutils
+
+      - name: Run <15m PR Fast Gate (ci-plan, bridge parity, fuzz, FLIP, impacted tests)
+        run: |
+          BASE_REF="HEAD~1"
+          if [ -n "${GITHUB_BASE_REF:-}" ] && git rev-parse --verify "origin/${GITHUB_BASE_REF}" >/dev/null 2>&1; then
+            BASE_REF="origin/${GITHUB_BASE_REF}"
+          fi
+          bash tools/ci.sh --pr-fast --base "$BASE_REF"
+
+      - name: Upload PR-fast CI logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-logs-pr-fast
+          path: build/ci-logs/
+          if-no-files-found: ignore
+
   cpu:
     name: CPU subset (tools/ci.sh)
     runs-on: ubuntu-24.04
@@ -26,21 +88,19 @@ jobs:
     env:
       FLINT_CI_JOBS: "4"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      # pixi.lock is not committed, so cache the environment by pixi.toml instead of letting
-      # setup-pixi key its cache on the lock file.
-      - uses: prefix-dev/setup-pixi@v0.8.1
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
         with:
           run-install: false
 
       - name: Cache pixi environment
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
             .pixi
             ~/.cache/rattler
-          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml') }}
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
@@ -53,15 +113,217 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
 
       - name: Run CPU-only CI subset
-        run: bash tools/ci.sh
+        run: bash tools/ci.sh --no-studio
 
       - name: Upload suite logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ci-logs
           path: build/ci-logs/
           if-no-files-found: ignore
+
+  studio:
+    name: Studio suites (tools/ci.sh --studio)
+    # The Studio editor-model suites (-O1, headless, including test_studio_agent_hardening)
+    # and the profile-compare CLI test. Each suite imports the whole editor, so they build in
+    # parallel with the CPU job.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain
+        run: pixi install
+
+      - name: Run Studio suites (headless, -O1)
+        run: bash tools/ci.sh --studio
+
+      - name: Upload suite logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-logs-studio
+          path: build/ci-logs/
+          if-no-files-found: ignore
+
+  e2e-studio:
+    name: Studio e2e tiers 1-4 (flint.sh test e2e-studio)
+    # Runs Tier 1 first (matching the gate) followed by extended Tiers 2-4 (boundary,
+    # cross-feature, scenario) so every PR exercises Studio E2E end-to-end.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      FLINT_STUDIO_E2E_JOBS: "4"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain
+        run: pixi install
+
+      - name: Install lavapipe (software Vulkan)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+
+      - name: Run Studio e2e tier 1
+        run: bash tools/flint.sh test e2e-studio --tier 1 --opt -O1 --jobs 4
+
+      - name: Run Studio e2e tiers 2-4
+        run: bash tools/flint.sh test e2e-studio --extended
+
+  e2e-creative-3d:
+    name: Creative 3D e2e tier 1 (flint.sh test e2e-creative-3d)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      FLINT_CREATIVE_E2E_JOBS: "4"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain
+        run: pixi install
+
+      - name: Install lavapipe (software Vulkan)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+
+      - name: Run Creative 3D e2e tier 1
+        run: bash tools/flint.sh test e2e-creative-3d --tier 1 --opt -O1 --jobs 4
+
+      - name: Run Model Workshop & Render Sequence tool tests (Lavapipe Vulkan)
+        run: |
+          for c in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.x86_64.json /usr/share/vulkan/icd.d/lvp_icd.aarch64.json /etc/vulkan/icd.d/lvp_icd.json; do
+            if [ -f "$c" ]; then
+              export VK_ICD_FILENAMES="$c" VK_DRIVER_FILES="$c"
+              break
+            fi
+          done
+          export FLINT_HEADLESS=1
+          if [ -f tools/test_model_workshop.py ]; then
+            bash tools/flint.sh build model
+            python3 tools/test_model_workshop.py
+          fi
+          if [ -f tools/test_render_sequence.py ]; then
+            pixi run mojo build tools/render_sequence.mojo -o build/flint-render-sequence \
+              -I src -O3 --fp-mode contract=off --Werror
+            python3 tools/test_render_sequence.py
+          fi
+
+  tools-web-cli:
+    name: Tools, WebGPU & CLI Publish (Python + JS lint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Run WebGPU, Publish, Bridge Parity & CLI Python suites
+        run: |
+          python3 tools/gen_sketch_bridge.py --check
+          python3 tools/test_flint_v6_cli_ci.py
+          python3 tools/test_bet_g_webgpu.py
+          python3 tools/test_web_dx_publish.py
+          python3 tools/test_flint_pkg.py
+          python3 tools/test_flint_bench.py
+
+      - name: Validate WebGPU & AudioWorklet JavaScript syntax
+        run: |
+          for js in tools/sketch_webgpu.js tools/sketch_webgpu_compute.js tools/sketch_audio_worklet.js tools/flint_forge/forge.js; do
+            if [ -f "$js" ]; then
+              node --check "$js"
+            fi
+          done
+
+  macos-smoke:
+    name: macOS 14 (arm64) Cross-Platform Smoke
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Verify CLI, bridge parity, templates & import graph on macOS
+        run: |
+          python3 tools/gen_sketch_bridge.py --check
+          python3 tools/flint_cli.py version
+          python3 tools/flint_cli.py ci-plan --changed src/flint/platform/macos_window.mojo --json
+          python3 tools/flint_cli.py new /tmp/flint-macos-smoke --template plugin-kit --json
+          python3 tools/flint_cli.py test --project /tmp/flint-macos-smoke --dry-run --json
+
+      - name: Optional native Mojo macOS platform smoke compile
+        run: |
+          if command -v mojo >/dev/null 2>&1; then
+            mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_macos_smoke
+            ./build/test_macos_smoke
+          else
+            echo "[macOS Smoke] Native Mojo toolchain not installed on runner; skipped Mojo compile step."
+          fi
+
+  windows-smoke:
+    name: Windows (x64) Cross-Platform Smoke
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Verify CLI, bridge parity, templates & import graph on Windows
+        shell: pwsh
+        run: |
+          python tools/gen_sketch_bridge.py --check
+          python tools/flint_cli.py version
+          python tools/flint_cli.py ci-plan --changed src/flint/platform/win32_window.mojo --json
+          $smokeDir = Join-Path $env:RUNNER_TEMP "flint-win-smoke"
+          python tools/flint_cli.py new $smokeDir --template plugin-kit --json
+          python tools/flint_cli.py test --project $smokeDir --dry-run --json
+
+      - name: Optional native Mojo Windows platform smoke compile
+        shell: pwsh
+        run: |
+          if (Get-Command mojo -ErrorAction SilentlyContinue) {
+            New-Item -ItemType Directory -Force -Path build | Out-Null
+            mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_windows_smoke.exe
+            & ./build/test_windows_smoke.exe
+          } else {
+            Write-Host "[Windows Smoke] Native Mojo toolchain not installed on runner; skipped Mojo compile step."
+          }
 
   gate:
     name: Full gate (self-hosted GPU)
@@ -70,7 +332,7 @@ jobs:
     runs-on: [self-hosted, linux, gpu]
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install Mojo 1.2 toolchain
         run: pixi install
@@ -83,7 +345,7 @@ jobs:
 
       - name: Upload shots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gate-shots
           path: build/shots/

@@ -293,13 +293,35 @@ def _parse_int_decimal(s: String) -> Int:
     var sb = s.as_bytes()
     for i in range(len(sb)):
         var b = Int(sb[i])
-        if b >= 48 and b <= 57:
-            var d = b - 48
-            if v > (0x7FFFFFFFFFFFFFFF - d) // 10:
-                return -1
-            v = v * 10 + d
-            has_d = True
+        if b < 48 or b > 57:
+            return -1
+        var d = b - 48
+        if v > (0x7FFFFFFFFFFFFFFF - d) // 10:
+            return -1
+        v = v * 10 + d
+        has_d = True
     return v if has_d else -1
+
+
+def _parse_f64_ascii(s: String) -> Tuple[Bool, Float64]:
+    try:
+        var v = Float64(s)
+        if not isfinite(v):
+            return (False, 0.0)
+        return (True, v)
+    except:
+        return (False, 0.0)
+
+
+def _strip_ascii_ws(s: String) -> String:
+    var sb = s.as_bytes()
+    var lo = 0
+    var hi = len(sb)
+    while lo < hi and (sb[lo] == 32 or sb[lo] == 9 or sb[lo] == 13):
+        lo += 1
+    while hi > lo and (sb[hi - 1] == 32 or sb[hi - 1] == 9 or sb[hi - 1] == 13):
+        hi -= 1
+    return String(s[byte=lo:hi])
 
 
 def decode_radiance_hdr(data: List[UInt8]) -> HdrImage:
@@ -309,7 +331,7 @@ def decode_radiance_hdr(data: List[UInt8]) -> HdrImage:
     if n < 16 or data[0] != 35 or data[1] != 63:  # "#?"
         return img^
 
-    # 1. Advance to empty line `\n\n` ending text header
+    # 1. Advance to empty line `\n\n` ending text header, parsing EXPOSURE=
     var pos = 0
     var found_blank = False
     while pos + 1 < n:
@@ -324,6 +346,18 @@ def decode_radiance_hdr(data: List[UInt8]) -> HdrImage:
         pos += 1
     if not found_blank or pos >= n:
         return img^
+
+    var header_str = String(unsafe_from_utf8=data[0:pos])
+    var exposure = Float64(1.0)
+    var hlines = header_str.split("\n")
+    for hi in range(len(hlines)):
+        var line = _strip_ascii_ws(String(hlines[hi]))
+        if line.upper().startswith("EXPOSURE="):
+            var val_s = _strip_ascii_ws(String(line[byte=9:]))
+            var parsed_exp = _parse_f64_ascii(val_s)
+            if parsed_exp[0] and parsed_exp[1] > 0.0:
+                exposure *= parsed_exp[1]
+    var inv_exposure = Float32(1.0 / exposure) if (isfinite(exposure) and exposure > 0.0) else Float32(1.0)
 
     # 2. Parse resolution line (`-Y <H> +X <W>\n`)
     var res_bytes = List[UInt8]()
@@ -347,19 +381,37 @@ def decode_radiance_hdr(data: List[UInt8]) -> HdrImage:
     if len(cur_tok) > 0:
         tokens.append(String(unsafe_from_utf8=cur_tok))
 
-    if len(tokens) < 4:
+    if len(tokens) != 4:
         return img^
     var width = 0
     var height = 0
+    var saw_x = False
+    var saw_y = False
+    var flip_y = False
+    var flip_x = False
     for k in range(0, 3, 2):
         var axis_tok = tokens[k]
         var val = _parse_int_decimal(tokens[k + 1])
+        if val <= 0:
+            return img^
         var ab = axis_tok.as_bytes()
-        if len(ab) >= 2 and (ab[1] == 89 or ab[1] == 121):  # 'Y' / 'y'
+        if len(ab) != 2 or (ab[0] != 43 and ab[0] != 45):  # '+' or '-'
+            return img^
+        if ab[1] == 89 or ab[1] == 121:  # 'Y' / 'y'
+            if saw_y:
+                return img^
+            saw_y = True
             height = val
-        elif len(ab) >= 2 and (ab[1] == 88 or ab[1] == 120):  # 'X' / 'x'
+            flip_y = ab[0] == 43  # '+Y' is bottom-up
+        elif ab[1] == 88 or ab[1] == 120:  # 'X' / 'x'
+            if saw_x:
+                return img^
+            saw_x = True
             width = val
-    if width <= 0 or height <= 0 or width > 33_554_432 or height > 33_554_432 or width > 33_554_432 // height:
+            flip_x = ab[0] == 45  # '-X' is right-to-left
+        else:
+            return img^
+    if not saw_x or not saw_y or width <= 0 or height <= 0 or width > 33_554_432 or height > 33_554_432 or width > 33_554_432 // height:
         return img^
     var rem_bytes = n - pos
     var min_scan_bytes = (4 + 8 * ((width + 126) // 127)) if (width >= 8 and width <= 0x7FFF) else (width * 4)
@@ -373,6 +425,7 @@ def decode_radiance_hdr(data: List[UInt8]) -> HdrImage:
     var scan_ch = List[UInt8](length=width * 4, fill=0)
 
     for y in range(height):
+        var dst_y = (height - 1 - y) if flip_y else y
         if pos + 4 > n:
             return HdrImage()
         var b0 = Int(data[pos])
@@ -405,18 +458,30 @@ def decode_radiance_hdr(data: List[UInt8]) -> HdrImage:
                             pos += 1
                             x += 1
             for x in range(width):
-                img.pixels[y * width + x] = _rgbe_to_float3(
+                var dst_x = (width - 1 - x) if flip_x else x
+                var px = _rgbe_to_float3(
                     scan_ch[x],
                     scan_ch[width + x],
                     scan_ch[2 * width + x],
                     scan_ch[3 * width + x],
+                ) * inv_exposure
+                img.pixels[dst_y * width + dst_x] = Vec3(
+                    px.x if isfinite(px.x) else Float32(0.0),
+                    px.y if isfinite(px.y) else Float32(0.0),
+                    px.z if isfinite(px.z) else Float32(0.0),
                 )
         else:
             if pos + width * 4 > n:
                 return HdrImage()
             for x in range(width):
-                img.pixels[y * width + x] = _rgbe_to_float3(
+                var dst_x = (width - 1 - x) if flip_x else x
+                var px = _rgbe_to_float3(
                     data[pos], data[pos + 1], data[pos + 2], data[pos + 3]
+                ) * inv_exposure
+                img.pixels[dst_y * width + dst_x] = Vec3(
+                    px.x if isfinite(px.x) else Float32(0.0),
+                    px.y if isfinite(px.y) else Float32(0.0),
+                    px.z if isfinite(px.z) else Float32(0.0),
                 )
                 pos += 4
 
@@ -1665,7 +1730,7 @@ def decode_exr_fp16(data: List[UInt8]) -> HdrImage:
                 var ptype = _le_i32(data, cp)
                 var xs = _le_i32(data, cp + 8)
                 var ys = _le_i32(data, cp + 12)
-                if ptype < 0 or ptype > 2 or xs <= 0 or ys <= 0:
+                if (ptype != EXR_PIXEL_HALF and ptype != EXR_PIXEL_FLOAT) or xs != 1 or ys != 1:
                     return img^
                 ch_names.append(cn[0])
                 ch_types.append(ptype)
@@ -1703,22 +1768,58 @@ def decode_exr_fp16(data: List[UInt8]) -> HdrImage:
 
     var ch_byte_sizes = List[Int](capacity=len(ch_types))
     var ch_rgb_role = List[Int](capacity=len(ch_names))  # 0=R, 1=G, 2=B, 3=Y, -1=other
-    var has_rgb = False
+    var has_exact_rgb = False
+    var has_exact_y = False
+    var first_rgb_prefix = String()
+    var has_layer_rgb = False
+    var first_y_prefix = String()
+    var has_layer_y = False
     for ci in range(len(ch_names)):
-        if ch_names[ci] == "R" or ch_names[ci] == "G" or ch_names[ci] == "B":
-            has_rgb = True
-            break
+        ref nm = ch_names[ci]
+        if nm == "R" or nm == "G" or nm == "B":
+            has_exact_rgb = True
+        elif nm == "Y":
+            has_exact_y = True
+        elif _exr_suffix_match(nm, "R", False) or _exr_suffix_match(nm, "G", False) or _exr_suffix_match(nm, "B", False):
+            var pfx = _exr_channel_layer_prefix(nm)
+            if not has_layer_rgb:
+                first_rgb_prefix = pfx
+                has_layer_rgb = True
+            elif pfx == "beauty" or pfx == "rgba" or pfx == "RGBA":
+                first_rgb_prefix = pfx
+        elif _exr_suffix_match(nm, "Y", False):
+            if not has_layer_y:
+                first_y_prefix = _exr_channel_layer_prefix(nm)
+                has_layer_y = True
+
     for ci in range(len(ch_names)):
         var bsz = 2 if ch_types[ci] == EXR_PIXEL_HALF else 4
         ch_byte_sizes.append(bsz)
-        if ch_names[ci] == "R":
-            ch_rgb_role.append(0)
-        elif ch_names[ci] == "G":
-            ch_rgb_role.append(1)
-        elif ch_names[ci] == "B":
-            ch_rgb_role.append(2)
-        elif ch_names[ci] == "Y" and not has_rgb:
-            ch_rgb_role.append(3)
+        ref nm = ch_names[ci]
+        if has_exact_rgb:
+            if nm == "R":
+                ch_rgb_role.append(0)
+            elif nm == "G":
+                ch_rgb_role.append(1)
+            elif nm == "B":
+                ch_rgb_role.append(2)
+            else:
+                ch_rgb_role.append(-1)
+        elif has_layer_rgb:
+            var pfx = _exr_channel_layer_prefix(nm)
+            if pfx == first_rgb_prefix and _exr_suffix_match(nm, "R", False):
+                ch_rgb_role.append(0)
+            elif pfx == first_rgb_prefix and _exr_suffix_match(nm, "G", False):
+                ch_rgb_role.append(1)
+            elif pfx == first_rgb_prefix and _exr_suffix_match(nm, "B", False):
+                ch_rgb_role.append(2)
+            else:
+                ch_rgb_role.append(-1)
+        elif has_exact_y:
+            ch_rgb_role.append(3 if nm == "Y" else -1)
+        elif has_layer_y:
+            var pfx = _exr_channel_layer_prefix(nm)
+            ch_rgb_role.append(3 if (pfx == first_y_prefix and _exr_suffix_match(nm, "Y", False)) else -1)
         else:
             ch_rgb_role.append(-1)
 

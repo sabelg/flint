@@ -87,7 +87,7 @@ from flint.render.plugin import (
 from flint.render.simd_canvas import Camera3D, SimdCanvas, pack_argb
 from flint.scene import GlobalTransform, LocalTransform, Parent, UnknownComponentsComponent
 from flint.ui.context import UiContext
-from flint.ui.draw_list import PRIM_SHAPE, UI_FLAG_BORDER
+from flint.ui.draw_list import PRIM_GLASS_LENS, PRIM_SHAPE, UI_FLAG_BORDER
 from flint.ui.hud import game_hud
 from gameplay_shared import (
     HARNESS_ATTACK_DAMAGE,
@@ -985,7 +985,7 @@ def render_harness_scene_simd(
     for pi in range(len(state.ui_ctx.draw_list.prims)):
         ref p = state.ui_ctx.draw_list.prims[pi]
         var kind = p.header & UInt32(0xF)
-        if kind == PRIM_SHAPE:
+        if kind == PRIM_SHAPE or kind == PRIM_GLASS_LENS:
             var rx = Int(p.x0)
             var ry = Int(p.y0)
             var rw = max(1, Int(p.x1 - p.x0))
@@ -997,7 +997,9 @@ def render_harness_scene_simd(
                 state.canvas.draw_rect(rx, ry, rw, rh, p.fill_rgba8)
             var flags = (p.header >> UInt32(16)) & UInt32(0xFFFF)
             if (flags & UI_FLAG_BORDER) != 0 and p.param1 > Float32(0.0):
-                var bw = max(1, Int(p.param1))
+                # A glass lens stores its optical bevel in param1. Draw its rim
+                # as a single pixel on the software canvas.
+                var bw = 1 if kind == PRIM_GLASS_LENS else max(1, Int(p.param1))
                 state.canvas.draw_rect(rx, ry, rw, bw, p.secondary_rgba8)
                 state.canvas.draw_rect(rx, ry + rh - bw, rw, bw, p.secondary_rgba8)
                 state.canvas.draw_rect(rx, ry, bw, rh, p.secondary_rgba8)

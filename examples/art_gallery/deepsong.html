@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#14271f"><title>DeepSong · Flint Art Gallery</title>
+<link rel="stylesheet" href="./deepsong-assets/game.css"></head><body>
+<canvas id="world" aria-label="DeepSong game world"></canvas>
+<header><a href="./">Flint Gallery</a><div><button id="sound" aria-label="Enable sound" aria-pressed="false">Sound off</button><button id="pause" hidden>Pause</button></div></header>
+<main id="menu"><section><p class="eyebrow">The gallery edition</p><h1>DeepSong</h1><p id="story">Deep under the mountain, something has stolen the hum. Follow Maroon from his den to the Silver Queen mine.</p><button class="gold" id="play" disabled>Opening the caverns…</button><button id="restart" hidden>New journey</button><details id="help"><summary>Controls</summary><p>WASD to move, arrows or drag to turn. Space jumps, J smashes, K digs down, E uses carvings and portals. Use 0–4 to change form. R returns to safe ground. On touchscreens, use the stick and action buttons.</p><a href="./deepsong-assets/CREDITS.txt">Game credits</a></details></section></main>
+<aside id="hud" hidden><strong id="layer"></strong><span id="objective"></span><span id="inventory"></span><button id="form">Maroon</button><button id="recover">Recover</button></aside>
+<div id="waypoint" hidden></div><output id="hint" aria-live="polite"></output>
+<div id="touch" hidden><div id="stick" aria-label="Movement joystick"><i></i></div><div id="actions"><button data-action="use">Use</button><button data-action="dig">Dig</button><button data-action="jump">Jump</button><button data-action="hit">Smash</button></div></div>
+<script type="module" src="./deepsong-assets/play.mjs"></script></body></html>

@@ -20,6 +20,11 @@ comptime _TAU: Float32 = 6.28318530
 
 
 @always_inline
+def _dot2d(a: Vec2, b: Vec2) -> Float32:
+    return a.x * b.x + a.y * b.y
+
+
+@always_inline
 def _norm2d(v: Vec2) -> Vec2:
     var l = v.length()
     if l < Float32(1e-6):
@@ -28,42 +33,204 @@ def _norm2d(v: Vec2) -> Vec2:
 
 
 @always_inline
-def _signed_area_2d(poly: List[Vec2]) -> Float32:
+def _signed_area_2d_f64(poly: List[Vec2]) -> Float64:
     var n = len(poly)
-    var area2 = Float32(0.0)
+    var area2 = 0.0
     for i in range(n):
         var a = poly[i]
         var b = poly[(i + 1) % n]
-        area2 += a.x * b.y - b.x * a.y
-    return area2 * Float32(0.5)
+        area2 += Float64(a.x) * Float64(b.y) - Float64(b.x) * Float64(a.y)
+    return area2 * 0.5
+
+
+@always_inline
+def _signed_area_2d(poly: List[Vec2]) -> Float32:
+    return Float32(_signed_area_2d_f64(poly))
+
+
+def dedup_polygon_2d(poly_in: List[Vec2], eps_sq: Float32 = Float32(1e-10)) -> List[Vec2]:
+    """Removes consecutive coincident vertices (including wrap-around `poly[-1] == poly[0]`)."""
+    var n_raw = len(poly_in)
+    var out = List[Vec2](capacity=n_raw)
+    if n_raw < 3:
+        return out^
+    for i in range(n_raw):
+        var p = poly_in[i]
+        if not (isfinite(p.x) and isfinite(p.y)):
+            return List[Vec2]()
+        if len(out) == 0 or (p - out[len(out) - 1]).length_squared() > eps_sq:
+            out.append(p)
+    var trimmed_len = len(out)
+    while trimmed_len >= 2 and (out[trimmed_len - 1] - out[0]).length_squared() <= eps_sq:
+        trimmed_len -= 1
+    if trimmed_len < 3:
+        return List[Vec2]()
+    if trimmed_len == len(out):
+        return out^
+    var trimmed = List[Vec2](capacity=trimmed_len)
+    for i in range(trimmed_len):
+        trimmed.append(out[i])
+    return trimmed^
+
+
+@always_inline
+def _orient2d_f64(a: Vec2, b: Vec2, c: Vec2) -> Float64:
+    return (Float64(b.x) - Float64(a.x)) * (Float64(c.y) - Float64(a.y)) - (
+        Float64(b.y) - Float64(a.y)
+    ) * (Float64(c.x) - Float64(a.x))
+
+
+def _point_in_tri_2d_f64(p: Vec2, a: Vec2, b: Vec2, c: Vec2, tol: Float64 = -1.0e-9) -> Bool:
+    var c1 = _orient2d_f64(a, b, p)
+    var c2 = _orient2d_f64(b, c, p)
+    var c3 = _orient2d_f64(c, a, p)
+    var area2 = abs(_orient2d_f64(a, b, c))
+    var eps = tol * max(1.0, area2)
+    return c1 >= eps and c2 >= eps and c3 >= eps
+
+
+def _on_segment_f64(p: Vec2, a: Vec2, b: Vec2, eps: Float64 = 1.0e-9) -> Bool:
+    var min_x = Float64(min(a.x, b.x)) - eps
+    var max_x = Float64(max(a.x, b.x)) + eps
+    var min_y = Float64(min(a.y, b.y)) - eps
+    var max_y = Float64(max(a.y, b.y)) + eps
+    var px = Float64(p.x)
+    var py = Float64(p.y)
+    return px >= min_x and px <= max_x and py >= min_y and py <= max_y
+
+
+def _segments_intersect_2d(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Bool:
+    if max(a.x, b.x) < min(c.x, d.x) - Float32(1e-6) or max(c.x, d.x) < min(a.x, b.x) - Float32(1e-6):
+        return False
+    if max(a.y, b.y) < min(c.y, d.y) - Float32(1e-6) or max(c.y, d.y) < min(a.y, b.y) - Float32(1e-6):
+        return False
+    var o1 = _orient2d_f64(a, b, c)
+    var o2 = _orient2d_f64(a, b, d)
+    var o3 = _orient2d_f64(c, d, a)
+    var o4 = _orient2d_f64(c, d, b)
+    if ((o1 > 1.0e-10 and o2 < -1.0e-10) or (o1 < -1.0e-10 and o2 > 1.0e-10)) and (
+        (o3 > 1.0e-10 and o4 < -1.0e-10) or (o3 < -1.0e-10 and o4 > 1.0e-10)
+    ):
+        return True
+    if abs(o1) <= 1.0e-10 and _on_segment_f64(c, a, b):
+        return True
+    if abs(o2) <= 1.0e-10 and _on_segment_f64(d, a, b):
+        return True
+    if abs(o3) <= 1.0e-10 and _on_segment_f64(a, c, d):
+        return True
+    if abs(o4) <= 1.0e-10 and _on_segment_f64(b, c, d):
+        return True
+    return False
+
+
+def _has_self_intersection_2d(poly: List[Vec2]) -> Bool:
+    var m = len(poly)
+    if m < 4:
+        return False
+    for i in range(m):
+        var a = poly[i]
+        var b = poly[(i + 1) % m]
+        for j in range(i + 2, m):
+            if i == 0 and j == m - 1:
+                continue
+            var c = poly[j]
+            var d = poly[(j + 1) % m]
+            if _segments_intersect_2d(a, b, c, d):
+                return True
+    return False
+
+
+def triangulate_ccw_polygon_2d(pts: List[Vec2]) -> List[Int]:
+    """2D ear-clipping triangulation for simple CCW polygons (handles convex, concave & collinear midpoints)."""
+    var n = len(pts)
+    var out = List[Int]()
+    if n < 3:
+        return out^
+    var avail = List[Int](capacity=n)
+    for i in range(n):
+        avail.append(i)
+
+    var guard = 0
+    while len(avail) > 3 and guard < n * n + 8:
+        var m = len(avail)
+        var clipped = False
+        for pass_idx in range(2):
+            var min_cross = 1.0e-9 if pass_idx == 0 else 0.0
+            var tol = -1.0e-9 if pass_idx == 0 else -1.0e-12
+            for k in range(m):
+                var ip = avail[(k + m - 1) % m]
+                var ic = avail[k]
+                var inx = avail[(k + 1) % m]
+                var a = pts[ip]
+                var b = pts[ic]
+                var c = pts[inx]
+                var cross = _orient2d_f64(a, b, c)
+                if cross <= min_cross:
+                    continue
+                var has_inside = False
+                for j in range(m):
+                    var vj = avail[j]
+                    if vj == ip or vj == ic or vj == inx:
+                        continue
+                    if _point_in_tri_2d_f64(pts[vj], a, b, c, tol):
+                        has_inside = True
+                        break
+                if not has_inside:
+                    out.append(ip)
+                    out.append(ic)
+                    out.append(inx)
+                    var next_avail = List[Int](capacity=m - 1)
+                    for j in range(m):
+                        if j != k:
+                            next_avail.append(avail[j])
+                    avail = next_avail^
+                    clipped = True
+                    break
+            if clipped:
+                break
+        if not clipped:
+            break
+        guard += 1
+
+    if len(avail) == 3:
+        out.append(avail[0])
+        out.append(avail[1])
+        out.append(avail[2])
+    elif len(avail) > 3:
+        for k in range(1, len(avail) - 1):
+            out.append(avail[0])
+            out.append(avail[k])
+            out.append(avail[k + 1])
+    return out^
 
 
 def _fillet_polygon_2d(poly_in: List[Vec2], radius_in: Float32, steps: Int) -> Tuple[List[Vec2], List[Vec2]]:
     """Rounds polygon corners in 2D and returns `(filleted_points_ccw, outward_2d_normals)`."""
-    var n_raw = len(poly_in)
     var pts = List[Vec2]()
     var nrms = List[Vec2]()
-    if n_raw < 3:
+    var cleaned = dedup_polygon_2d(poly_in)
+    var n = len(cleaned)
+    if n < 3:
         return (pts^, nrms^)
-    for i in range(n_raw):
-        if not (isfinite(poly_in[i].x) and isfinite(poly_in[i].y)):
-            return (pts^, nrms^)
+    var area = _signed_area_2d_f64(cleaned)
+    if abs(area) < 1.0e-8:
+        return (pts^, nrms^)
     var radius = radius_in if isfinite(radius_in) else Float32(0.0)
 
     # Ensure CCW winding in `(x, y)` so outward 2D normal of edge `d = (dx, dy)` is `(dy, -dx)`
-    var poly = List[Vec2](capacity=n_raw)
-    if _signed_area_2d(poly_in) >= Float32(0.0):
-        for i in range(n_raw):
-            poly.append(poly_in[i])
+    var poly = List[Vec2](capacity=n)
+    if area >= 0.0:
+        for i in range(n):
+            poly.append(cleaned[i])
     else:
-        for i in range(n_raw):
-            poly.append(poly_in[n_raw - 1 - i])
+        for i in range(n):
+            poly.append(cleaned[n - 1 - i])
 
     var arc_steps = max(1, min(8, steps))
-    for i in range(n_raw):
-        var p_prev = poly[(i + n_raw - 1) % n_raw]
+    for i in range(n):
+        var p_prev = poly[(i + n - 1) % n]
         var p_cur = poly[i]
-        var p_next = poly[(i + 1) % n_raw]
+        var p_next = poly[(i + 1) % n]
 
         var e_in = p_cur - p_prev
         var e_out = p_next - p_cur
@@ -78,25 +245,39 @@ def _fillet_polygon_2d(poly_in: List[Vec2], radius_in: Float32, steps: Int) -> T
         var n_out = Vec2(d_out.y, -d_out.x)
 
         if radius <= Float32(1e-5):
-            pts.append(p_cur)
-            nrms.append(_norm2d(n_in + n_out))
+            if len(pts) == 0 or (p_cur - pts[len(pts) - 1]).length_squared() > Float32(1e-10):
+                pts.append(p_cur)
+                nrms.append(_norm2d(n_in + n_out))
             continue
 
         # Clamp tangent trim distance so adjacent fillets never overlap
         var u_prev = Vec2(-d_in.x, -d_in.y)
         var u_next = d_out
-        var dot_u = max(Float32(-0.995), min(Float32(0.995), u_prev.x * u_next.x + u_prev.y * u_next.y))
-        var half_ang = acos(dot_u) * Float32(0.5)
+        var dot_raw = max(Float32(-1.0), min(Float32(1.0), u_prev.x * u_next.x + u_prev.y * u_next.y))
+        if dot_raw > Float32(0.995) or dot_raw < Float32(-0.995):
+            if len(pts) == 0 or (p_cur - pts[len(pts) - 1]).length_squared() > Float32(1e-10):
+                pts.append(p_cur)
+                nrms.append(_norm2d(n_in + n_out))
+            continue
+
+        var half_ang = acos(dot_raw) * Float32(0.5)
         var sin_h = sin(half_ang)
         var cos_h = cos(half_ang)
-        if sin_h < Float32(0.05) or cos_h < Float32(0.02):
-            pts.append(p_cur)
-            nrms.append(_norm2d(n_in + n_out))
+        if sin_h < Float32(0.05) or cos_h < Float32(0.05):
+            if len(pts) == 0 or (p_cur - pts[len(pts) - 1]).length_squared() > Float32(1e-10):
+                pts.append(p_cur)
+                nrms.append(_norm2d(n_in + n_out))
             continue
 
         var max_trim = min(len_in, len_out) * Float32(0.38)
         var want_trim = radius * (cos_h / sin_h)
         var trim = min(max_trim, want_trim)
+        if trim < Float32(1e-4):
+            if len(pts) == 0 or (p_cur - pts[len(pts) - 1]).length_squared() > Float32(1e-10):
+                pts.append(p_cur)
+                nrms.append(_norm2d(n_in + n_out))
+            continue
+
         var a_start = p_cur + u_prev * trim
         var a_end = p_cur + u_next * trim
 
@@ -107,9 +288,26 @@ def _fillet_polygon_2d(poly_in: List[Vec2], radius_in: Float32, steps: Int) -> T
             # Rational-like circular weight keeps arc bulged nicely around corner
             var p_arc = a_start * (omt * omt) + p_cur * (Float32(2.0) * omt * t) + a_end * (t * t)
             var n_arc = _norm2d(n_in * omt + n_out * t)
-            pts.append(p_arc)
-            nrms.append(n_arc)
+            if len(pts) == 0 or (p_arc - pts[len(pts) - 1]).length_squared() > Float32(1e-10):
+                pts.append(p_arc)
+                nrms.append(n_arc)
 
+    var out_len = len(pts)
+    while out_len >= 2 and (pts[out_len - 1] - pts[0]).length_squared() <= Float32(1e-10):
+        out_len -= 1
+    if out_len < 3:
+        return (List[Vec2](), List[Vec2]())
+    if out_len < len(pts):
+        var pts_trim = List[Vec2](capacity=out_len)
+        var nrms_trim = List[Vec2](capacity=out_len)
+        for i in range(out_len):
+            pts_trim.append(pts[i])
+            nrms_trim.append(nrms[i])
+        if _signed_area_2d_f64(pts_trim) <= 1.0e-8:
+            return (List[Vec2](), List[Vec2]())
+        return (pts_trim^, nrms_trim^)
+    if _signed_area_2d_f64(pts) <= 1.0e-8:
+        return (List[Vec2](), List[Vec2]())
     return (pts^, nrms^)
 
 
@@ -140,60 +338,107 @@ def extrude_profile_beveled(
     var m = len(prof)
     if m < 3:
         return NativeMesh()
+    var orig_area = _signed_area_2d_f64(prof)
+    if orig_area <= 1.0e-8:
+        return NativeMesh()
 
-    # Compute centroid & conservative max inward inset sochamfer never inverts thin profiles
-    var cen = Vec2(0.0, 0.0)
+    # Compute bounds & conservative max inward inset so chamfer never inverts thin concave legs
     var min_x = prof[0].x; var max_x = prof[0].x
     var min_z = prof[0].y; var max_z = prof[0].y
     for i in range(m):
-        cen = cen + prof[i]
         if prof[i].x < min_x: min_x = prof[i].x
         if prof[i].x > max_x: max_x = prof[i].x
         if prof[i].y < min_z: min_z = prof[i].y
         if prof[i].y > max_z: max_z = prof[i].y
-    cen = cen * (Float32(1.0) / Float32(m))
-    var min_span = max(Float32(0.002), min(max_x - min_x, max_z - min_z))
-    var ch = max(Float32(0.0), min(safe_chamfer, min(height * Float32(0.32), min_span * Float32(0.22))))
+    var span_x = max_x - min_x
+    var span_z = max_z - min_z
+    var raw_span = span_x if span_x < span_z else span_z
+    var min_span = raw_span if raw_span > Float32(0.002) else Float32(0.002)
+    var ch = safe_chamfer
+    if height * Float32(0.32) < ch:
+        ch = height * Float32(0.32)
+    if min_span * Float32(0.22) < ch:
+        ch = min_span * Float32(0.22)
+    if ch < Float32(0.0):
+        ch = Float32(0.0)
 
-    # 6 vertical stations for 2-step specular cap chamfers:
-    # 0: bottom cap rim (`y = 0, inset = ch`)
-    # 1: bottom chamfer mid (`y = 0.35*ch, inset = 0.35*ch`)
-    # 2: bottom wall (`y = ch, inset = 0`)
-    # 3: top wall (`y = height - ch, inset = 0`)
-    # 4: top chamfer mid (`y = height - 0.35*ch, inset = 0.35*ch`)
-    # 5: top cap rim (`y = height, inset = ch`)
-    var y_levels: List[Float32] = [
-        Float32(0.0),
-        ch * Float32(0.35),
-        ch,
-        height - ch,
-        height - ch * Float32(0.35),
-        height,
-    ]
-    var insets: List[Float32] = [
-        ch,
-        ch * Float32(0.35),
-        Float32(0.0),
-        Float32(0.0),
-        ch * Float32(0.35),
-        ch,
-    ]
-    var ny_tilt: List[Float32] = [
-        Float32(-0.86),
-        Float32(-0.55),
-        Float32(-0.08),
-        Float32(0.08),
-        Float32(0.55),
-        Float32(0.86),
-    ]
-    var ao_ring: List[UInt8] = [
-        UInt8(125),
-        UInt8(165),
-        UInt8(205),
-        UInt8(245),
-        UInt8(252),
-        UInt8(255),
-    ]
+    if ch > Float32(1e-5):
+        # 1) Prevent adjacent-edge collapse along each edge direction
+        for i in range(m):
+            var nxt = (i + 1) % m
+            var e = prof[nxt] - prof[i]
+            var elen = e.length()
+            if elen < Float32(1e-6):
+                ch = Float32(0.0)
+                break
+            var d = e * (Float32(1.0) / elen)
+            var shrink_rate = _dot2d(nrm2[nxt] - nrm2[i], d)
+            if shrink_rate > Float32(1e-5):
+                ch = min(ch, (elen / shrink_rate) * Float32(0.45))
+
+        # 2) Prevent thin concave legs / narrow features from inverting across non-adjacent edges
+        if ch > Float32(1e-5):
+            for i in range(m):
+                var p = prof[i]
+                var ni = nrm2[i]
+                for j in range(m):
+                    var jn = (j + 1) % m
+                    if j == i or jn == i:
+                        continue
+                    var a = prof[j]
+                    var b = prof[jn]
+                    var ab = b - a
+                    var ab_l2 = ab.length_squared()
+                    if ab_l2 < Float32(1e-10):
+                        continue
+                    var t_proj = max(Float32(0.0), min(Float32(1.0), _dot2d(p - a, ab) / ab_l2))
+                    var q = a + ab * t_proj
+                    var diff = p - q
+                    var dist = diff.length()
+                    if dist < Float32(1e-6):
+                        continue
+                    var dir_pq = diff * (Float32(1.0) / dist)
+                    var d_ab = ab * (Float32(1.0) / sqrt(ab_l2))
+                    var n_ab = Vec2(d_ab.y, -d_ab.x)
+                    var n_q = n_ab
+                    if t_proj <= Float32(1e-4):
+                        n_q = nrm2[j]
+                    elif t_proj >= Float32(1.0 - 1e-4):
+                        n_q = nrm2[jn]
+                    # Only interior-facing pairs (`diff` points inward from `ab`) can collide under inward inset
+                    var inward_dot = _dot2d(diff, Vec2(-n_ab.x, -n_ab.y))
+                    if inward_dot <= Float32(1e-5):
+                        inward_dot = _dot2d(diff, Vec2(-n_q.x, -n_q.y))
+                    if inward_dot > Float32(1e-5):
+                        var v_close = _dot2d(ni - n_q, dir_pq)
+                        if v_close > Float32(1e-5):
+                            ch = min(ch, (dist / v_close) * Float32(0.75))
+
+    var cap_pts = List[Vec2](capacity=m)
+    for _attempt in range(9):
+        cap_pts.clear()
+        for i in range(m):
+            cap_pts.append(prof[i] - nrm2[i] * ch)
+        if ch <= Float32(1e-5):
+            ch = Float32(0.0)
+            cap_pts.clear()
+            for i in range(m):
+                cap_pts.append(prof[i])
+            break
+        var cap_area = _signed_area_2d_f64(cap_pts)
+        if cap_area > orig_area * 0.02 and cap_area > 1.0e-8 and not _has_self_intersection_2d(cap_pts):
+            break
+        if _attempt == 8:
+            ch = Float32(0.0)
+            cap_pts.clear()
+            for i in range(m):
+                cap_pts.append(prof[i])
+        else:
+            ch *= Float32(0.5)
+
+    var cap_tris = triangulate_ccw_polygon_2d(cap_pts)
+    if len(cap_tris) < 3:
+        return NativeMesh()
 
     var perimeter = Float32(0.0)
     var arc_u = List[Float32](capacity=m + 1)
@@ -208,42 +453,101 @@ def extrude_profile_beveled(
     var stride = m + 1
     var ring_base = mb.mesh.vertex_count()
 
-    for r in range(6):
-        var yl = y_levels[r]
-        var ins = insets[r]
-        var nyt = ny_tilt[r]
-        var h_rad = sqrt(max(Float32(0.04), Float32(1.0) - nyt * nyt))
-        var tv = yl / max(Float32(1e-4), height)
-        var ao_b = ao_ring[r]
-
-        for i in range(stride):
-            var pi = i % m
-            var p2 = prof[pi] - nrm2[pi] * ins
-            var n3 = Vec3(nrm2[pi].x * h_rad, nyt, nrm2[pi].y * h_rad).normalized()
-            # Note: in `(X, Y, Z)` right-handed coords, polygon in `(X, Z)` with CCW `(x, z)` has `X x Z = -Y`,
-            # so let's rely on `MeshBuilder.add_tri` which auto-orients triangles to match `n3`!
-            _ = mb.add_vertex(Vec3(p2.x, yl, p2.y), n3, arc_u[i] * inv_perim, tv, ao=ao_b)
-
-    for r in range(5):
+    if ch <= Float32(0.0):
+        # Zero-chamfer fallback: clean 2-ring vertical wall without degenerate zero-height rings
+        for r in range(2):
+            var yl = Float32(0.0) if r == 0 else height
+            var tv = Float32(0.0) if r == 0 else Float32(1.0)
+            var ao_b = UInt8(165) if r == 0 else UInt8(255)
+            for i in range(stride):
+                var pi = i % m
+                var p2 = prof[pi]
+                var n3 = Vec3(nrm2[pi].x, Float32(0.0), nrm2[pi].y).normalized()
+                _ = mb.add_vertex(Vec3(p2.x, yl, p2.y), n3, arc_u[i] * inv_perim, tv, ao=ao_b)
         for i in range(m):
-            var i0 = ring_base + r * stride + i
+            var i0 = ring_base + i
             var i1 = i0 + 1
             var i2 = i0 + stride + 1
             var i3 = i0 + stride
-            mb.add_quad(i0, i1, i2, i3)
+            mb.mesh.indices.append(i0)
+            mb.mesh.indices.append(i2)
+            mb.mesh.indices.append(i1)
+            mb.mesh.indices.append(i0)
+            mb.mesh.indices.append(i3)
+            mb.mesh.indices.append(i2)
+    else:
+        # 6 vertical stations for 2-step specular cap chamfers:
+        # 0: bottom cap rim (`y = 0, inset = ch`)
+        # 1: bottom chamfer mid (`y = 0.35*ch, inset = 0.35*ch`)
+        # 2: bottom wall (`y = ch, inset = 0`)
+        # 3: top wall (`y = height - ch, inset = 0`)
+        # 4: top chamfer mid (`y = height - 0.35*ch, inset = 0.35*ch`)
+        # 5: top cap rim (`y = height, inset = ch`)
+        var y_levels: List[Float32] = [
+            Float32(0.0),
+            ch * Float32(0.35),
+            ch,
+            height - ch,
+            height - ch * Float32(0.35),
+            height,
+        ]
+        var insets: List[Float32] = [
+            ch,
+            ch * Float32(0.35),
+            Float32(0.0),
+            Float32(0.0),
+            ch * Float32(0.35),
+            ch,
+        ]
+        var ny_tilt: List[Float32] = [
+            Float32(-0.86),
+            Float32(-0.55),
+            Float32(-0.08),
+            Float32(0.08),
+            Float32(0.55),
+            Float32(0.86),
+        ]
+        var ao_ring: List[UInt8] = [
+            UInt8(125),
+            UInt8(165),
+            UInt8(205),
+            UInt8(245),
+            UInt8(252),
+            UInt8(255),
+        ]
 
-    # Flat specular-isolated bottom cap (`y = 0`) & top cap (`y = height`)
+        for r in range(6):
+            var yl = y_levels[r]
+            var ins = insets[r]
+            var nyt = ny_tilt[r]
+            var h_rad = sqrt(max(Float32(0.04), Float32(1.0) - nyt * nyt))
+            var tv = yl / max(Float32(1e-4), height)
+            var ao_b = ao_ring[r]
+
+            for i in range(stride):
+                var pi = i % m
+                var p2 = prof[pi] - nrm2[pi] * ins
+                var n3 = Vec3(nrm2[pi].x * h_rad, nyt, nrm2[pi].y * h_rad).normalized()
+                _ = mb.add_vertex(Vec3(p2.x, yl, p2.y), n3, arc_u[i] * inv_perim, tv, ao=ao_b)
+
+        for r in range(5):
+            for i in range(m):
+                var i0 = ring_base + r * stride + i
+                var i1 = i0 + 1
+                var i2 = i0 + stride + 1
+                var i3 = i0 + stride
+                mb.mesh.indices.append(i0)
+                mb.mesh.indices.append(i2)
+                mb.mesh.indices.append(i1)
+                mb.mesh.indices.append(i0)
+                mb.mesh.indices.append(i3)
+                mb.mesh.indices.append(i2)
+
+    # Flat specular-isolated bottom cap (`y = 0`) & top cap (`y = height`) via 2D ear-clipping
     var inv_span = Float32(1.0) / max(Float32(1e-4), max(max_x - min_x, max_z - min_z))
-    var bot_c = mb.add_vertex(
-        Vec3(cen.x, 0.0, cen.y),
-        Vec3(0.0, -1.0, 0.0),
-        (cen.x - min_x) * inv_span,
-        (cen.y - min_z) * inv_span,
-        ao=UInt8(105),
-    )
     var bot_ring = List[Int](capacity=m)
     for i in range(m):
-        var p2 = prof[i] - nrm2[i] * ch
+        var p2 = cap_pts[i]
         bot_ring.append(
             mb.add_vertex(
                 Vec3(p2.x, 0.0, p2.y),
@@ -253,19 +557,10 @@ def extrude_profile_beveled(
                 ao=UInt8(120),
             )
         )
-    for i in range(m):
-        mb.add_tri(bot_c, bot_ring[(i + 1) % m], bot_ring[i])
 
-    var top_c = mb.add_vertex(
-        Vec3(cen.x, height, cen.y),
-        Vec3(0.0, 1.0, 0.0),
-        (cen.x - min_x) * inv_span,
-        (cen.y - min_z) * inv_span,
-        ao=UInt8(255),
-    )
     var top_ring = List[Int](capacity=m)
     for i in range(m):
-        var p2 = prof[i] - nrm2[i] * ch
+        var p2 = cap_pts[i]
         top_ring.append(
             mb.add_vertex(
                 Vec3(p2.x, height, p2.y),
@@ -275,8 +570,19 @@ def extrude_profile_beveled(
                 ao=UInt8(255),
             )
         )
-    for i in range(m):
-        mb.add_tri(top_c, top_ring[i], top_ring[(i + 1) % m])
+
+    var cap_tc = len(cap_tris) // 3
+    for ti in range(cap_tc):
+        var ia = cap_tris[ti * 3]
+        var ib = cap_tris[ti * 3 + 1]
+        var ic = cap_tris[ti * 3 + 2]
+        # CCW `(x, z)` has `(b-a) x (c-a) = -Y` (outward bottom cap) and reversed = `+Y` (outward top cap)
+        mb.mesh.indices.append(bot_ring[ia])
+        mb.mesh.indices.append(bot_ring[ib])
+        mb.mesh.indices.append(bot_ring[ic])
+        mb.mesh.indices.append(top_ring[ia])
+        mb.mesh.indices.append(top_ring[ic])
+        mb.mesh.indices.append(top_ring[ib])
 
     var out = mb^.finish()
     out.ensure_bounds()

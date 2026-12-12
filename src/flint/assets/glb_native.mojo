@@ -1,15 +1,33 @@
 """Complete native GLB 2.0 runtime for Flint Engine (`flint.*`)."""
 from std.ffi import external_call
-from std.math import isfinite, isnan
+from std.math import isfinite, isnan, sqrt
 from std.memory import bitcast
 from flint.platform.os import read_bytes
 from flint.core.math import Vec3
-from flint.core.transform import Quat
+from flint.core.transform import Quat, Mat4
 from flint.assets.json import JsonDocument, parse_json
+from flint.assets.draco import (
+    DRACO_DT_INT8,
+    DRACO_DT_INT16,
+    DRACO_DT_UINT8,
+    DRACO_DT_UINT16,
+    DracoAttributeData,
+    DracoDecodedMesh,
+    decode_draco_raw,
+)
 from flint.assets.jpeg import decode_image_auto
+from flint.assets.ktx2 import (
+    KTX2_TARGET_BC7,
+    VK_FORMAT_R8G8B8A8_SRGB,
+    VK_FORMAT_R8G8B8A8_UNORM,
+    decode_ktx2_gpu,
+    is_ktx2_magic,
+)
 from flint.assets.image import linear_to_srgb_u8
 from flint.assets.manifest import ClipEvent
 from flint.anim.skinning import compute_cor
+from flint.assets.gltf_uv import bake_texture_transforms
+from flint.assets.gltf_resources import embed_gltf, unsupported_required_extension
 from flint.assets.model import NativeModel, NativeNode, NativeMesh, NativeTexture, NativeSkin, NativeAnimation, NativeChannel
 
 
@@ -48,21 +66,33 @@ def _clamp_f32_range(v: Float64, lo: Float32, hi: Float32, fallback: Float32) ->
 
 struct NativeAccessor(Copyable, Movable):
     var valid: Bool
+    var has_base: Bool
     var offset: Int
     var stride: Int
     var count: Int
     var component_type: Int
     var components: Int
     var normalized: Bool
+    var sparse_count: Int
+    var sparse_idx_offset: Int
+    var sparse_idx_comp_type: Int
+    var sparse_val_offset: Int
+    var sparse_val_stride: Int
 
     def __init__(out self):
         self.valid = False
+        self.has_base = False
         self.offset = 0
         self.stride = 0
         self.count = 0
         self.component_type = 0
         self.components = 0
         self.normalized = False
+        self.sparse_count = 0
+        self.sparse_idx_offset = 0
+        self.sparse_idx_comp_type = 0
+        self.sparse_val_offset = 0
+        self.sparse_val_stride = 0
 
     def component_size(self) -> Int:
         if self.component_type == 5120 or self.component_type == 5121:
@@ -71,11 +101,49 @@ struct NativeAccessor(Copyable, Movable):
             return 2
         return 4
 
+    def _sparse_index_at(self, binary: List[UInt8], slot: Int) -> Int:
+        var isz = 1 if self.sparse_idx_comp_type == 5121 else (2 if self.sparse_idx_comp_type == 5123 else 4)
+        var off = self.sparse_idx_offset + slot * isz
+        if off < 0 or off + isz > len(binary):
+            return -1
+        if isz == 1:
+            return Int(binary[off])
+        if isz == 2:
+            return Int(binary[off]) | (Int(binary[off + 1]) << 8)
+        return little_u32(binary, off)
+
+    def _find_sparse_slot(self, binary: List[UInt8], element: Int) -> Int:
+        if self.sparse_count <= 0:
+            return -1
+        var lo = 0
+        var hi = self.sparse_count - 1
+        while lo <= hi:
+            var mid = (lo + hi) // 2
+            var idx = self._sparse_index_at(binary, mid)
+            if idx == element:
+                return mid
+            if idx < element:
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return -1
+
+    def _element_byte_offset(self, binary: List[UInt8], element: Int, component: Int) -> Int:
+        var csz = self.component_size()
+        if self.sparse_count > 0:
+            var slot = self._find_sparse_slot(binary, element)
+            if slot >= 0:
+                return self.sparse_val_offset + slot * self.sparse_val_stride + component * csz
+        if not self.has_base:
+            return -1
+        return self.offset + element * self.stride + component * csz
+
     def unsigned_value(self, binary: List[UInt8], element: Int, component: Int = 0) -> Int:
         if not self.valid or element < 0 or element >= self.count or component < 0 or component >= self.components:
             return 0
-        var offset = self.offset + element * self.stride + component * self.component_size()
-        if offset < 0 or offset + self.component_size() > len(binary):
+        var csz = self.component_size()
+        var offset = self._element_byte_offset(binary, element, component)
+        if offset < 0 or csz > len(binary) or offset > len(binary) - csz:
             return 0
         if self.component_type == 5121:
             return Int(binary[offset])
@@ -88,12 +156,14 @@ struct NativeAccessor(Copyable, Movable):
     def float_value(self, binary: List[UInt8], element: Int, component: Int = 0) -> Float32:
         if not self.valid or element < 0 or element >= self.count or component < 0 or component >= self.components:
             return 0
-        var offset = self.offset + element * self.stride + component * self.component_size()
-        if offset < 0 or offset + self.component_size() > len(binary):
+        var csz = self.component_size()
+        var offset = self._element_byte_offset(binary, element, component)
+        if offset < 0 or csz > len(binary) or offset > len(binary) - csz:
             return 0
         if self.component_type == 5126:
             var u = little_u32(binary, offset)
-            return bitcast[DType.float32](UInt32(u))
+            var v = bitcast[DType.float32](UInt32(u))
+            return v if isfinite(v) else Float32(0.0)
         if self.component_type == 5121:
             var value = Float32(binary[offset])
             return value / 255.0 if self.normalized else value
@@ -128,8 +198,32 @@ def component_count(kind: String) -> Int:
     return 0
 
 
-def load_accessor(document: JsonDocument, index: Int, binary_size: Int) -> NativeAccessor:
-    """Read an accessor. It is valid only if all its elements lie inside its buffer view."""
+def _resolved_view_span(
+    document: JsonDocument,
+    views: Int,
+    view_index: Int,
+    view_offsets: List[Int],
+    view_lengths: List[Int],
+) -> Tuple[Bool, Int, Int, Int]:
+    var view = document.at(views, view_index)
+    if view < 0:
+        return (False, 0, 0, -1)
+    if view_index >= 0 and view_index < len(view_offsets) and view_offsets[view_index] >= 0:
+        return (True, view_offsets[view_index], view_lengths[view_index], view)
+    var off = document.integer(document.object_get(view, "byteOffset"), 0)
+    var ln = document.integer(document.object_get(view, "byteLength"), 0)
+    return (True, off, ln, view)
+
+
+def load_accessor(
+    document: JsonDocument,
+    index: Int,
+    binary_size: Int,
+    view_offsets: List[Int] = List[Int](),
+    view_lengths: List[Int] = List[Int](),
+) -> NativeAccessor:
+    """Read an accessor including core glTF 2.0 `accessor.sparse` overlays, bufferView-less
+    accessors, and materialized `EXT_meshopt_compression` bufferViews."""
     var accessor = NativeAccessor()
     var accessors = document.object_get(document.root, "accessors")
     var views = document.object_get(document.root, "bufferViews")
@@ -138,28 +232,368 @@ def load_accessor(document: JsonDocument, index: Int, binary_size: Int) -> Nativ
         return accessor^
     accessor.count = document.integer(document.object_get(node, "count"), 0)
     accessor.component_type = document.integer(document.object_get(node, "componentType"), 0)
+    if (
+        accessor.component_type != 5120
+        and accessor.component_type != 5121
+        and accessor.component_type != 5122
+        and accessor.component_type != 5123
+        and accessor.component_type != 5125
+        and accessor.component_type != 5126
+    ):
+        return accessor^
     accessor.components = component_count(document.text(document.object_get(node, "type")))
     accessor.normalized = document.boolean(document.object_get(node, "normalized"), False)
-    var view_index = document.integer(document.object_get(node, "bufferView"), -1)
-    var view = document.at(views, view_index)
-    if view < 0 or accessor.count <= 0 or accessor.components <= 0 or accessor.count > binary_size:
+    if accessor.count <= 0 or accessor.components <= 0:
         return accessor^
-    var view_offset = document.integer(document.object_get(view, "byteOffset"), 0)
-    var local_offset = document.integer(document.object_get(node, "byteOffset"), 0)
-    accessor.offset = view_offset + local_offset
-    accessor.stride = document.integer(document.object_get(view, "byteStride"), accessor.components * accessor.component_size())
     var element = accessor.components * accessor.component_size()
-    if accessor.stride < element or accessor.stride > binary_size:
+    if element <= 0:
         return accessor^
-    var view_length = document.integer(document.object_get(view, "byteLength"), 0)
-    if view_offset < 0 or view_length < 0 or view_offset > binary_size or view_length > binary_size - view_offset:
+
+    var view_index = document.integer(document.object_get(node, "bufferView"), -1)
+    if view_index >= 0:
+        var vspan = _resolved_view_span(document, views, view_index, view_offsets, view_lengths)
+        if not vspan[0] or accessor.count > binary_size:
+            return accessor^
+        var view_offset = vspan[1]
+        var view_length = vspan[2]
+        var view = vspan[3]
+        if view_offset < 0 or view_length < 0 or view_offset > binary_size or view_length > binary_size - view_offset:
+            return accessor^
+        var local_offset = document.integer(document.object_get(node, "byteOffset"), 0)
+        if local_offset < 0 or local_offset > view_length:
+            return accessor^
+        accessor.stride = document.integer(document.object_get(view, "byteStride"), element)
+        if accessor.stride < element or accessor.stride > binary_size:
+            return accessor^
+        var avail = view_length - local_offset
+        if element > avail:
+            return accessor^
+        if accessor.count > 1 and (accessor.count - 1) > (avail - element) // accessor.stride:
+            return accessor^
+        accessor.offset = view_offset + local_offset
+        accessor.has_base = True
+    else:
+        # Core glTF 2.0: accessor without bufferView is zero-initialized (commonly paired with `sparse`).
+        accessor.stride = element
+        accessor.has_base = False
+
+    var sparse = document.object_get(node, "sparse")
+    if sparse >= 0:
+        var sp_count = document.integer(document.object_get(sparse, "count"), 0)
+        if sp_count <= 0 or sp_count > accessor.count:
+            return accessor^
+        var sp_idx = document.object_get(sparse, "indices")
+        var sp_val = document.object_get(sparse, "values")
+        if sp_idx < 0 or sp_val < 0:
+            return accessor^
+        var idx_bv_i = document.integer(document.object_get(sp_idx, "bufferView"), -1)
+        var idx_vspan = _resolved_view_span(document, views, idx_bv_i, view_offsets, view_lengths)
+        var idx_ct = document.integer(document.object_get(sp_idx, "componentType"), 0)
+        if not idx_vspan[0] or (idx_ct != 5121 and idx_ct != 5123 and idx_ct != 5125):
+            return accessor^
+        var idx_isz = 1 if idx_ct == 5121 else (2 if idx_ct == 5123 else 4)
+        var idx_bv_off = idx_vspan[1]
+        var idx_bv_len = idx_vspan[2]
+        var idx_loc = document.integer(document.object_get(sp_idx, "byteOffset"), 0)
+        if idx_bv_off < 0 or idx_loc < 0 or idx_loc + sp_count * idx_isz > idx_bv_len or idx_bv_off + idx_bv_len > binary_size:
+            return accessor^
+
+        var val_bv_i = document.integer(document.object_get(sp_val, "bufferView"), -1)
+        var val_vspan = _resolved_view_span(document, views, val_bv_i, view_offsets, view_lengths)
+        if not val_vspan[0]:
+            return accessor^
+        var val_bv_off = val_vspan[1]
+        var val_bv_len = val_vspan[2]
+        var val_bv = val_vspan[3]
+        var val_loc = document.integer(document.object_get(sp_val, "byteOffset"), 0)
+        var val_stride = document.integer(document.object_get(val_bv, "byteStride"), element)
+        if val_bv_off < 0 or val_loc < 0 or val_stride < element or val_bv_off + val_bv_len > binary_size:
+            return accessor^
+        if val_loc + (sp_count - 1) * val_stride + element > val_bv_len:
+            return accessor^
+
+        accessor.sparse_count = sp_count
+        accessor.sparse_idx_offset = idx_bv_off + idx_loc
+        accessor.sparse_idx_comp_type = idx_ct
+        accessor.sparse_val_offset = val_bv_off + val_loc
+        accessor.sparse_val_stride = val_stride
+    elif not accessor.has_base:
+        # Reject bufferView-less accessor when no `sparse` overlay is provided
         return accessor^
-    if local_offset < 0 or local_offset > view_length:
+
+    accessor.valid = True
+    return accessor^
+
+
+def _load_accessor_meta(document: JsonDocument, index: Int) -> NativeAccessor:
+    """Read accessor metadata for Draco-compressed attributes without requiring a bufferView."""
+    var accessor = NativeAccessor()
+    var accessors = document.object_get(document.root, "accessors")
+    var node = document.at(accessors, index)
+    if node < 0:
         return accessor^
-    if local_offset + (accessor.count - 1) * accessor.stride + element > view_length:
+    accessor.count = document.integer(document.object_get(node, "count"), 0)
+    accessor.component_type = document.integer(document.object_get(node, "componentType"), 0)
+    if (
+        accessor.component_type != 5120
+        and accessor.component_type != 5121
+        and accessor.component_type != 5122
+        and accessor.component_type != 5123
+        and accessor.component_type != 5125
+        and accessor.component_type != 5126
+    ):
+        return accessor^
+    accessor.components = component_count(document.text(document.object_get(node, "type")))
+    accessor.normalized = document.boolean(document.object_get(node, "normalized"), False)
+    if accessor.count <= 0 or accessor.components <= 0:
         return accessor^
     accessor.valid = True
     return accessor^
+
+
+def _draco_attr_float(
+    ref attr: DracoAttributeData,
+    entry: Int,
+    comp: Int,
+    ref meta: NativeAccessor,
+) -> Float32:
+    if entry < 0 or entry >= attr.num_entries or comp < 0 or comp >= attr.num_components:
+        return Float32(0.0)
+    var idx = entry * attr.num_components + comp
+    if idx < len(attr.float_values):
+        var v = attr.float_values[idx]
+        return v if isfinite(v) else Float32(0.0)
+    if idx < len(attr.int_values):
+        var iv = attr.int_values[idx]
+        if meta.valid and meta.normalized and not attr.normalized:
+            var ct = meta.component_type
+            if ct == 5120:
+                return max(Float32(-1.0), Float32(iv) / Float32(127.0))
+            if ct == 5121:
+                return max(Float32(0.0), min(Float32(1.0), Float32(iv) / Float32(255.0)))
+            if ct == 5122:
+                return max(Float32(-1.0), Float32(iv) / Float32(32767.0))
+            if ct == 5123:
+                return max(Float32(0.0), min(Float32(1.0), Float32(iv) / Float32(65535.0)))
+            if attr.data_type == DRACO_DT_INT8:
+                return max(Float32(-1.0), Float32(iv) / Float32(127.0))
+            if attr.data_type == DRACO_DT_UINT8:
+                return max(Float32(0.0), min(Float32(1.0), Float32(iv) / Float32(255.0)))
+            if attr.data_type == DRACO_DT_INT16:
+                return max(Float32(-1.0), Float32(iv) / Float32(32767.0))
+            if attr.data_type == DRACO_DT_UINT16:
+                return max(Float32(0.0), min(Float32(1.0), Float32(iv) / Float32(65535.0)))
+        return Float32(iv)
+    return Float32(0.0)
+
+
+def _draco_attr_u8(
+    ref attr: DracoAttributeData,
+    entry: Int,
+    comp: Int,
+    ref meta: NativeAccessor,
+) -> UInt8:
+    if entry < 0 or entry >= attr.num_entries or comp < 0 or comp >= attr.num_components:
+        return UInt8(255)
+    var idx = entry * attr.num_components + comp
+    if idx < len(attr.float_values):
+        return _float_to_u8(Float64(attr.float_values[idx]))
+    if idx < len(attr.int_values):
+        var iv = Int(attr.int_values[idx])
+        var ct = meta.component_type if meta.valid else 0
+        if ct == 5123:
+            return UInt8(max(0, min(255, iv >> 8)))
+        if ct == 5122:
+            return UInt8(max(0, min(255, (iv * 255) // 32767)))
+        if ct == 5120:
+            return UInt8(max(0, min(255, (iv * 255) // 127)))
+        if ct == 5121:
+            return UInt8(max(0, min(255, iv)))
+        if attr.data_type == DRACO_DT_UINT16:
+            return UInt8(max(0, min(255, iv >> 8)))
+        if attr.data_type == DRACO_DT_INT16:
+            return UInt8(max(0, min(255, (iv * 255) // 32767)))
+        if attr.data_type == DRACO_DT_INT8:
+            return UInt8(max(0, min(255, (iv * 255) // 127)))
+        return UInt8(max(0, min(255, iv)))
+    return UInt8(255)
+
+
+def _draco_attr_u16(ref attr: DracoAttributeData, entry: Int, comp: Int) -> UInt16:
+    if entry < 0 or entry >= attr.num_entries or comp < 0 or comp >= attr.num_components:
+        return UInt16(0)
+    var idx = entry * attr.num_components + comp
+    if idx < len(attr.int_values):
+        return UInt16(max(0, min(65535, Int(attr.int_values[idx]))))
+    if idx < len(attr.float_values):
+        var fv = attr.float_values[idx]
+        if not isfinite(fv):
+            return UInt16(0)
+        return UInt16(max(0, min(65535, Int(fv))))
+    return UInt16(0)
+
+
+def _find_draco_attr(
+    document: JsonDocument,
+    ref draco: DracoDecodedMesh,
+    attributes: Int,
+    draco_attrs: Int,
+    name: String,
+) -> Tuple[Int, NativeAccessor]:
+    var uid = document.integer(document.object_get(draco_attrs, name), -1)
+    if uid < 0:
+        return (-1, NativeAccessor())
+    var d_idx = draco.find_by_unique_id(uid)
+    if d_idx < 0:
+        return (-2, NativeAccessor())
+    var acc_idx = document.integer(document.object_get(attributes, name), -1)
+    var meta = _load_accessor_meta(document, acc_idx) if acc_idx >= 0 else NativeAccessor()
+    return (d_idx, meta^)
+
+
+def _draco_meta_valid(
+    ref meta: NativeAccessor,
+    expected_comp1: Int,
+    expected_comp2: Int,
+    ref pos_meta: NativeAccessor,
+    attr_entries: Int,
+    vertex_count: Int,
+    has_seams: Bool,
+) -> Bool:
+    if not meta.valid:
+        return True
+    if meta.components != expected_comp1 and meta.components != expected_comp2:
+        return False
+    if pos_meta.valid and meta.count == pos_meta.count:
+        return True
+    if meta.count == attr_entries:
+        return True
+    if has_seams and meta.count == vertex_count:
+        return True
+    return False
+
+
+def _extract_doc_cesium_rtc(document: JsonDocument) -> Tuple[Bool, Float64, Float64, Float64]:
+    var root_ext = document.object_get(document.root, "extensions")
+    if root_ext < 0:
+        return (False, 0.0, 0.0, 0.0)
+    var rtc = document.object_get(root_ext, "CESIUM_RTC")
+    if rtc < 0:
+        return (False, 0.0, 0.0, 0.0)
+    var center = document.object_get(rtc, "center")
+    if document.array_size(center) != 3:
+        return (False, 0.0, 0.0, 0.0)
+    var n0 = document.at(center, 0)
+    var n1 = document.at(center, 1)
+    var n2 = document.at(center, 2)
+    if (
+        n0 < 0 or document.nodes[n0].kind != 2
+        or n1 < 0 or document.nodes[n1].kind != 2
+        or n2 < 0 or document.nodes[n2].kind != 2
+    ):
+        return (False, 0.0, 0.0, 0.0)
+    var x = document.number(n0, 0.0)
+    var y = document.number(n1, 0.0)
+    var z = document.number(n2, 0.0)
+    if not isfinite(x) or not isfinite(y) or not isfinite(z):
+        return (False, 0.0, 0.0, 0.0)
+    return (True, x, y, z)
+
+
+def extract_glb_cesium_rtc(file: List[UInt8]) -> Tuple[Bool, Float64, Float64, Float64]:
+    """Extracts `extensions.CESIUM_RTC.center` in `Float64` from a GLB 2.0 byte buffer."""
+    if len(file) < 20 or little_u32(file, 0) != 0x46546C67 or little_u32(file, 4) != 2 or little_u32(file, 8) != len(file):
+        return (False, 0.0, 0.0, 0.0)
+    var json_length = little_u32(file, 12)
+    if json_length <= 0 or little_u32(file, 16) != 0x4E4F534A or json_length > len(file) - 20:
+        return (False, 0.0, 0.0, 0.0)
+    var json_bytes = List[UInt8](length=json_length, fill=0)
+    _ = external_call["memcpy", Int](Int(json_bytes.unsafe_ptr()), Int(file.unsafe_ptr()) + 20, json_length)
+    var document = parse_json(json_bytes)
+    if not document.valid:
+        return (False, 0.0, 0.0, 0.0)
+    return _extract_doc_cesium_rtc(document)
+
+
+def _read_skin_attributes(
+    document: JsonDocument,
+    attributes: Int,
+    vertices: Int,
+    binary: List[UInt8],
+    mut mesh: NativeMesh,
+    mut max_influences: Int,
+    view_offsets: List[Int] = List[Int](),
+    view_lengths: List[Int] = List[Int](),
+) -> Bool:
+    # glTF numbers joint/weight sets consecutively from zero. Count both kinds so
+    # a missing partner or skipped set cannot silently discard part of the rig.
+    var field_count = 0
+    for key in document.nodes[attributes].keys:
+        if key.startswith("JOINTS_") or key.startswith("WEIGHTS_"):
+            field_count += 1
+    if field_count == 0:
+        return True
+    if field_count % 2:
+        return False
+    var joint_sets = List[NativeAccessor]()
+    var weight_sets = List[NativeAccessor]()
+    for i in range(field_count // 2):
+        var suffix = String(i)
+        var joints = load_accessor(
+            document, document.integer(document.object_get(attributes, "JOINTS_" + suffix)), len(binary), view_offsets, view_lengths
+        )
+        var weights = load_accessor(
+            document, document.integer(document.object_get(attributes, "WEIGHTS_" + suffix)), len(binary), view_offsets, view_lengths
+        )
+        if not joints.valid or not weights.valid or joints.components != 4 or weights.components != 4:
+            return False
+        if joints.count != vertices or weights.count != vertices:
+            return False
+        joint_sets.append(joints^)
+        weight_sets.append(weights^)
+
+    mesh.weights.reserve(4 * vertices)
+    mesh.joints.reserve(4 * vertices)
+    for vertex in range(vertices):
+        var offset = 4 * vertex
+        var active = 0
+        for lane in range(4):
+            var w0 = weight_sets[0].float_value(binary, vertex, lane)
+            if not isfinite(w0) or w0 < Float32(0.0):
+                w0 = Float32(0.0)
+            mesh.joints.append(UInt16(joint_sets[0].unsigned_value(binary, vertex, lane)))
+            mesh.weights.append(w0)
+            if w0 > Float32(0.0):
+                active += 1
+        if len(weight_sets) > 1:
+            for i in range(1, len(weight_sets)):
+                for lane in range(4):
+                    var weight = weight_sets[i].float_value(binary, vertex, lane)
+                    if not isfinite(weight) or weight <= Float32(0.0):
+                        continue
+                    active += 1
+                    # Keep the top-4 largest influences (preferring empty 0-weight lanes first).
+                    var min_lane = 0
+                    var min_w = mesh.weights[offset]
+                    for k in range(1, 4):
+                        if mesh.weights[offset + k] < min_w:
+                            min_w = mesh.weights[offset + k]
+                            min_lane = k
+                    if weight > min_w:
+                        mesh.weights[offset + min_lane] = weight
+                        mesh.joints[offset + min_lane] = UInt16(joint_sets[i].unsigned_value(binary, vertex, lane))
+        var w_sum = (
+            mesh.weights[offset]
+            + mesh.weights[offset + 1]
+            + mesh.weights[offset + 2]
+            + mesh.weights[offset + 3]
+        )
+        if w_sum > Float32(1.0e-6) and (active > 4 or abs(w_sum - Float32(1.0)) > Float32(1.0e-5)):
+            var inv_sum = Float32(1.0) / w_sum
+            for lane in range(4):
+                mesh.weights[offset + lane] *= inv_sum
+        max_influences = max(max_influences, active)
+    return True
 
 
 @always_inline
@@ -210,8 +644,169 @@ def read_quat(document: JsonDocument, node: Int) -> Quat:
     return q.normalized()
 
 
+def _decompose_node_matrix(m: Mat4) -> Tuple[Vec3, Quat, Vec3]:
+    """Decomposes a 4x4 column-major glTF node matrix into `(translation, rotation, scale)`."""
+    var t = Vec3(m.at(0, 3), m.at(1, 3), m.at(2, 3))
+    var c0 = Vec3(m.at(0, 0), m.at(1, 0), m.at(2, 0))
+    var c1 = Vec3(m.at(0, 1), m.at(1, 1), m.at(2, 1))
+    var c2 = Vec3(m.at(0, 2), m.at(1, 2), m.at(2, 2))
+    var sx = c0.length()
+    var sy = c1.length()
+    var sz = c2.length()
+    if sx < Float32(1.0e-6) or sy < Float32(1.0e-6) or sz < Float32(1.0e-6):
+        return (t, Quat(), Vec3(sx, sy, sz))
+    if c0.dot(c1.cross(c2)) < Float32(0.0):
+        sx = -sx
+    var r0 = c0 * (Float32(1.0) / sx)
+    var r1 = c1 * (Float32(1.0) / sy)
+    var r2 = c2 * (Float32(1.0) / sz)
+    var trace = r0.x + r1.y + r2.z
+    var q: Quat
+    if trace > Float32(0.0):
+        var s = sqrt(trace + Float32(1.0)) * Float32(2.0)
+        q = Quat((r1.z - r2.y) / s, (r2.x - r0.z) / s, (r0.y - r1.x) / s, Float32(0.25) * s).normalized()
+    elif r0.x > r1.y and r0.x > r2.z:
+        var s = sqrt(max(Float32(1.0e-6), Float32(1.0) + r0.x - r1.y - r2.z)) * Float32(2.0)
+        q = Quat(Float32(0.25) * s, (r0.y + r1.x) / s, (r2.x + r0.z) / s, (r1.z - r2.y) / s).normalized()
+    elif r1.y > r2.z:
+        var s = sqrt(max(Float32(1.0e-6), Float32(1.0) + r1.y - r0.x - r2.z)) * Float32(2.0)
+        q = Quat((r0.y + r1.x) / s, Float32(0.25) * s, (r1.z + r2.y) / s, (r2.x - r0.z) / s).normalized()
+    else:
+        var s = sqrt(max(Float32(1.0e-6), Float32(1.0) + r2.z - r0.x - r1.y)) * Float32(2.0)
+        q = Quat((r2.x + r0.z) / s, (r1.z + r2.y) / s, Float32(0.25) * s, (r0.y - r1.x) / s).normalized()
+    var l2 = q.length_squared()
+    if not isfinite(l2) or l2 < Float32(1.0e-12):
+        q = Quat()
+    return (t, q, Vec3(sx, sy, sz))
+
+
+def _compute_flat_normals(mut mesh: NativeMesh):
+    """Computes flat geometric triangle normals when a glTF primitive omits `NORMAL`."""
+    var vc = len(mesh.positions) // 3
+    mesh.normals = List[Float32](length=vc * 3, fill=Float32(0.0))
+    var tri_count = len(mesh.indices) // 3
+    for tri in range(tri_count):
+        var base = tri * 3
+        var i0 = mesh.indices[base]
+        var i1 = mesh.indices[base + 1]
+        var i2 = mesh.indices[base + 2]
+        if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vc or i1 >= vc or i2 >= vc:
+            continue
+        var p0 = Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2])
+        var p1 = Vec3(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2])
+        var p2 = Vec3(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2])
+        var face_n = (p1 - p0).cross(p2 - p0)
+        mesh.normals[i0 * 3] += face_n.x
+        mesh.normals[i0 * 3 + 1] += face_n.y
+        mesh.normals[i0 * 3 + 2] += face_n.z
+        mesh.normals[i1 * 3] += face_n.x
+        mesh.normals[i1 * 3 + 1] += face_n.y
+        mesh.normals[i1 * 3 + 2] += face_n.z
+        mesh.normals[i2 * 3] += face_n.x
+        mesh.normals[i2 * 3 + 1] += face_n.y
+        mesh.normals[i2 * 3 + 2] += face_n.z
+    for v in range(vc):
+        var n = Vec3(mesh.normals[v * 3], mesh.normals[v * 3 + 1], mesh.normals[v * 3 + 2])
+        var len_sq = n.length_squared()
+        if len_sq > Float32(1.0e-20) and isfinite(len_sq):
+            var inv_len = Float32(1.0) / sqrt(len_sq)
+            n = n * inv_len
+        else:
+            n = Vec3(Float32(0.0), Float32(1.0), Float32(0.0))
+        mesh.normals[v * 3] = n.x
+        mesh.normals[v * 3 + 1] = n.y
+        mesh.normals[v * 3 + 2] = n.z
+
+
+def load_native_glb(path: String, mut dependencies: List[String]) -> NativeModel:
+    var source = read_bytes(path)
+    if path.endswith(".gltf"):
+        try:
+            source = embed_gltf(source, path, dependencies)
+        except err:
+            print("[Flint glTF]", path, err)
+            return NativeModel()
+    return parse_native_glb(source, path)
+
+
 def load_native_glb(path: String) -> NativeModel:
-    return parse_native_glb(read_bytes(path))
+    var dependencies = List[String]()
+    return load_native_glb(path, dependencies)
+
+
+def load_native_gltf(path: String) -> NativeModel:
+    """Loads a `.gltf` (external `.bin` / images) or `.glb` file into a `NativeModel`."""
+    return load_native_glb(path)
+
+
+def load_native_model_file(path: String) -> NativeModel:
+    """Loads either a `.glb` or `.gltf` asset from disk."""
+    return load_native_glb(path)
+
+
+def sniff_image_mime(data: List[UInt8]) -> String:
+    """The image type of encoded bytes from their magic number."""
+    if len(data) >= 3 and data[0] == 0xFF and data[1] == 0xD8:
+        return "image/jpeg"
+    if len(data) >= 4 and data[0] == 0x89 and data[1] == 0x50 and data[2] == 0x4E and data[3] == 0x47:
+        return "image/png"
+    if len(data) >= 12 and data[0] == 0x52 and data[1] == 0x49 and data[8] == 0x57 and data[9] == 0x45:
+        return "image/webp"
+    if len(data) >= 12 and data[0] == 0xAB and data[1] == 0x4B and data[2] == 0x54 and data[3] == 0x58:
+        return "image/ktx2"
+    if len(data) >= 4 and data[0] == 0x44 and data[1] == 0x44 and data[2] == 0x53:
+        return "image/vnd-ms.dds"
+    return ""
+
+
+def _data_uri_mime(uri: String) -> String:
+    var end = -1
+    for i in range(5, uri.byte_length()):
+        if uri[byte=i] == ";" or uri[byte=i] == ",":
+            end = i
+            break
+    if end <= 5:
+        return ""
+    return String(uri[byte=5:end])
+
+
+def _data_uri_bytes(uri: String) -> List[UInt8]:
+    var out = List[UInt8]()
+    var start = -1
+    for i in range(uri.byte_length()):
+        if uri[byte=i] == ",":
+            start = i + 1
+            break
+    if start < 0:
+        return out^
+    var head = String(uri[byte=0:start])
+    if not head.endswith(";base64,"):
+        return out^
+    var bits = 0
+    var acc = 0
+    var p = uri.unsafe_ptr()
+    for i in range(start, uri.byte_length()):
+        var c = Int(p[unsafe_offset=i])
+        var v = -1
+        if c >= 65 and c <= 90:
+            v = c - 65
+        elif c >= 97 and c <= 122:
+            v = c - 71
+        elif c >= 48 and c <= 57:
+            v = c + 4
+        elif c == 43 or c == 45:
+            v = 62
+        elif c == 47 or c == 95:
+            v = 63
+        elif c == 61:
+            break
+        if v >= 0:
+            acc = (acc << 6) | v
+            bits += 6
+            if bits >= 8:
+                bits -= 8
+                out.append(UInt8((acc >> bits) & 0xFF))
+    return out^
 
 
 def _decode_glb_image_node(
@@ -227,58 +822,203 @@ def _decode_glb_image_node(
     var image_node = document.at(images, img_idx)
     if image_node < 0:
         return texture^
+    var bytes = List[UInt8]()
+    var mime = document.text(document.object_get(image_node, "mimeType"))
     var view = document.at(views, document.integer(document.object_get(image_node, "bufferView"), -1))
     if view >= 0:
         var offset = document.integer(document.object_get(view, "byteOffset"), 0)
         var length = document.integer(document.object_get(view, "byteLength"), 0)
-        if offset >= 0 and length > 0 and length <= len(binary) - offset:
-            var bytes = List[UInt8](length=length, fill=0)
+        if offset >= 0 and length > 0 and offset <= len(binary) and length <= len(binary) - offset:
+            bytes = List[UInt8](length=length, fill=0)
             _ = external_call["memcpy", Int](Int(bytes.unsafe_ptr()), Int(binary.unsafe_ptr()) + offset, length)
-            var decoded = decode_image_auto(bytes, 4096)
-            if decoded.valid:
-                texture.width = decoded.width
-                texture.height = decoded.height
-                swap(texture.pixels, decoded.pixels)
+    else:
+        var uri = document.text(document.object_get(image_node, "uri"))
+        if uri.startswith("data:"):
+            bytes = _data_uri_bytes(uri)
+            if mime.byte_length() == 0:
+                mime = _data_uri_mime(uri)
+    if len(bytes) > 0:
+        if is_ktx2_magic(bytes):
+            var gpu = decode_ktx2_gpu(bytes, KTX2_TARGET_BC7)
+            if gpu.valid and len(gpu.mips) > 0:
+                texture.width = gpu.width
+                texture.height = gpu.height
+                texture.gpu_vk_format = gpu.vk_format
+                texture.gpu_passthrough = gpu.passthrough
+                texture.gpu_mips = List[List[UInt8]](capacity=len(gpu.mips))
+                for m in range(len(gpu.mips)):
+                    texture.gpu_mips.append(gpu.mips[m].data.copy())
+                texture.encoded = bytes^
+                texture.mime = mime if mime.byte_length() > 0 else String("image/ktx2")
+                # Populate CPU ARGB pixels directly without re-decoding when mip 0 is RGBA8.
+                if (
+                    (gpu.vk_format == VK_FORMAT_R8G8B8A8_UNORM or gpu.vk_format == VK_FORMAT_R8G8B8A8_SRGB)
+                    and len(gpu.mips[0].data) >= gpu.width * gpu.height * 4
+                ):
+                    var npix = gpu.width * gpu.height
+                    texture.pixels = List[UInt32](capacity=npix)
+                    ref raw0 = gpu.mips[0].data
+                    for pi in range(npix):
+                        var o = pi * 4
+                        texture.pixels.append(
+                            (UInt32(raw0[o + 3]) << UInt32(24))
+                            | (UInt32(raw0[o]) << UInt32(16))
+                            | (UInt32(raw0[o + 1]) << UInt32(8))
+                            | UInt32(raw0[o + 2])
+                        )
+                return texture^
+        var decoded = decode_image_auto(bytes, 4096)
+        if decoded.valid:
+            texture.width = decoded.width
+            texture.height = decoded.height
+            swap(texture.pixels, decoded.pixels)
+        else:
+            if mime.byte_length() == 0:
+                mime = sniff_image_mime(bytes)
+            texture.encoded = bytes^
+            texture.mime = mime
     return texture^
 
 
-def parse_native_glb(file: List[UInt8]) -> NativeModel:
+def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel:
+    var has_rtc = False
+    var rtc_x = 0.0
+    var rtc_y = 0.0
+    var rtc_z = 0.0
+    return _parse_native_glb_impl(file, source_path, has_rtc, rtc_x, rtc_y, rtc_z)
+
+
+def parse_native_glb_with_rtc(
+    file: List[UInt8], source_path: String = ""
+) -> Tuple[NativeModel, Bool, Float64, Float64, Float64]:
+    """Parses a GLB 2.0 byte buffer and also extracts `extensions.CESIUM_RTC.center` in `Float64`."""
+    var has_rtc = False
+    var rtc_x = 0.0
+    var rtc_y = 0.0
+    var rtc_z = 0.0
+    var model = _parse_native_glb_impl(file, source_path, has_rtc, rtc_x, rtc_y, rtc_z)
+    return (model^, has_rtc, rtc_x, rtc_y, rtc_z)
+
+
+def _parse_native_glb_impl(
+    file: List[UInt8],
+    source_path: String,
+    mut out_has_rtc: Bool,
+    mut out_rtc_x: Float64,
+    mut out_rtc_y: Float64,
+    mut out_rtc_z: Float64,
+) -> NativeModel:
+    out_has_rtc = False
+    out_rtc_x = 0.0
+    out_rtc_y = 0.0
+    out_rtc_z = 0.0
     var model = NativeModel()
-    if len(file) < 28 or little_u32(file, 0) != 0x46546C67 or little_u32(file, 4) != 2 or little_u32(file, 8) != len(file):
+    if len(file) < 20 or little_u32(file, 0) != 0x46546C67 or little_u32(file, 4) != 2 or little_u32(file, 8) != len(file):
         return model^
     var json_length = little_u32(file, 12)
-    if json_length <= 0 or little_u32(file, 16) != 0x4E4F534A or 20 + json_length + 8 > len(file):
+    if json_length <= 0 or little_u32(file, 16) != 0x4E4F534A or json_length > len(file) - 20:
         return model^
     var json_bytes = List[UInt8](length=json_length, fill=0)
     _ = external_call["memcpy", Int](Int(json_bytes.unsafe_ptr()), Int(file.unsafe_ptr()) + 20, json_length)
     var document = parse_json(json_bytes)
     if not document.valid:
         return model^
-    var binary_header = 20 + json_length
-    var binary_length = little_u32(file, binary_header)
-    if binary_length < 0 or little_u32(file, binary_header + 4) != 0x004E4942 or binary_header + 8 + binary_length > len(file):
+    var unsupported = unsupported_required_extension(document)
+    if unsupported:
+        print("[Flint glTF]", source_path, "Unsupported required extension:", unsupported)
         return model^
-    var binary = List[UInt8](length=binary_length, fill=0)
-    if binary_length > 0:
-        _ = external_call["memcpy", Int](Int(binary.unsafe_ptr()), Int(file.unsafe_ptr()) + binary_header + 8, binary_length)
+    var doc_rtc = _extract_doc_cesium_rtc(document)
+    out_has_rtc = doc_rtc[0]
+    out_rtc_x = doc_rtc[1]
+    out_rtc_y = doc_rtc[2]
+    out_rtc_z = doc_rtc[3]
+    var transform_required = False
+    var required = document.object_get(document.root, "extensionsRequired")
+    for ext_index in range(document.array_size(required)):
+        if document.text(document.at(required, ext_index)) == "KHR_texture_transform":
+            transform_required = True
+    var binary_header = 20 + json_length
+    var binary = List[UInt8]()
+    var views = document.object_get(document.root, "bufferViews")
+    if binary_header < len(file):
+        if binary_header > len(file) - 8:
+            return model^
+        var binary_length = little_u32(file, binary_header)
+        if binary_length < 0 or little_u32(file, binary_header + 4) != 0x004E4942 or binary_length > len(file) - binary_header - 8:
+            return model^
+        if binary_length > 0:
+            binary = List[UInt8](length=binary_length, fill=0)
+            _ = external_call["memcpy", Int](Int(binary.unsafe_ptr()), Int(file.unsafe_ptr()) + binary_header + 8, binary_length)
+    elif document.array_size(views) > 0:
+        return model^
+
+    # Materialize any `EXT_meshopt_compression` / `KHR_meshopt_compression` bufferViews directly into `binary`.
+    var view_offsets = List[Int]()
+    var view_lengths = List[Int]()
+    var num_views = document.array_size(views)
+    if num_views > 0:
+        var has_meshopt = False
+        for vi in range(num_views):
+            var vnode = document.at(views, vi)
+            var vext = document.object_get(vnode, "extensions")
+            if vext >= 0 and (
+                document.object_get(vext, "EXT_meshopt_compression") >= 0
+                or document.object_get(vext, "KHR_meshopt_compression") >= 0
+            ):
+                has_meshopt = True
+                break
+        if has_meshopt:
+            view_offsets = List[Int](length=num_views, fill=-1)
+            view_lengths = List[Int](length=num_views, fill=-1)
+            for vi in range(num_views):
+                var vnode = document.at(views, vi)
+                var vext = document.object_get(vnode, "extensions")
+                if vext >= 0 and (
+                    document.object_get(vext, "EXT_meshopt_compression") >= 0
+                    or document.object_get(vext, "KHR_meshopt_compression") >= 0
+                ):
+                    var mdec = decode_meshopt_buffer_view(document, vi, binary)
+                    if not mdec[0]:
+                        return NativeModel()
+                    while len(binary) % 4 != 0:
+                        binary.append(UInt8(0))
+                    view_offsets[vi] = len(binary)
+                    view_lengths[vi] = len(mdec[1])
+                    binary.extend(mdec[1].copy())
 
     var images = document.object_get(document.root, "images")
     var textures = document.object_get(document.root, "textures")
-    var views = document.object_get(document.root, "bufferViews")
+    var samplers = document.object_get(document.root, "samplers")
     for texture_index in range(document.array_size(textures)):
         var texture_node = document.at(textures, texture_index)
         var std_source = document.integer(document.object_get(texture_node, "source"), -1)
         var tex_ext = document.object_get(texture_node, "extensions")
         var basisu_source = -1
+        var webp_source = -1
         if tex_ext != -1:
             var basisu_ext = document.object_get(tex_ext, "KHR_texture_basisu")
             if basisu_ext != -1:
                 basisu_source = document.integer(document.object_get(basisu_ext, "source"), -1)
+            var webp_ext = document.object_get(tex_ext, "EXT_texture_webp")
+            if webp_ext != -1:
+                webp_source = document.integer(document.object_get(webp_ext, "source"), -1)
         var texture = NativeTexture()
         if basisu_source >= 0:
             texture = _decode_glb_image_node(document, images, views, binary, basisu_source)
-        if texture.width <= 0 and std_source >= 0 and std_source != basisu_source:
+        if texture.width <= 0 and len(texture.encoded) == 0 and webp_source >= 0 and webp_source != basisu_source:
+            texture = _decode_glb_image_node(document, images, views, binary, webp_source)
+        if texture.width <= 0 and len(texture.encoded) == 0 and std_source >= 0 and std_source != basisu_source and std_source != webp_source:
             texture = _decode_glb_image_node(document, images, views, binary, std_source)
+        var samp_idx = document.integer(document.object_get(texture_node, "sampler"), -1)
+        var samp_node = document.at(samplers, samp_idx) if samp_idx >= 0 else -1
+        if samp_node >= 0:
+            texture.mag_filter = document.integer(document.object_get(samp_node, "magFilter"), -1)
+            texture.min_filter = document.integer(document.object_get(samp_node, "minFilter"), -1)
+            texture.wrap_s = document.integer(document.object_get(samp_node, "wrapS"), -1)
+            texture.wrap_t = document.integer(document.object_get(samp_node, "wrapT"), -1)
+        if texture.width <= 0 and len(texture.encoded) == 0 and source_path.endswith(".gltf"):
+            print("[Flint glTF]", source_path, "Could not decode image for texture", texture_index)
+            return NativeModel()
         model.textures.append(texture^)
 
     var materials = document.object_get(document.root, "materials")
@@ -286,117 +1026,470 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
     var primitive_counts = List[Int]()
     for mesh_index in range(document.array_size(meshes)):
         var primitives = document.object_get(document.at(meshes, mesh_index), "primitives")
-        primitive_counts.append(document.array_size(primitives))
+        var accepted_primitives = 0
         var target_names = document.object_get(document.object_get(document.at(meshes, mesh_index), "extras"), "targetNames")
         for index in range(document.array_size(target_names)):
             model.morph_names.append(document.text(document.at(target_names, index)))
         for primitive_index in range(document.array_size(primitives)):
             var primitive = document.at(primitives, primitive_index)
-            if document.integer(document.object_get(primitive, "mode"), 4) != 4:
-                return NativeModel()
+            var prim_mode = document.integer(document.object_get(primitive, "mode"), 4)
+            if prim_mode != 4 and prim_mode != 5 and prim_mode != 6:
+                continue
             var attributes = document.object_get(primitive, "attributes")
             var mesh = NativeMesh()
-            var positions = load_accessor(document, document.integer(document.object_get(attributes, "POSITION"), -1), len(binary))
-            if not positions.valid or positions.components != 3:
-                return NativeModel()
-            var normals = load_accessor(document, document.integer(document.object_get(attributes, "NORMAL"), -1), len(binary))
-            var tangents = load_accessor(document, document.integer(document.object_get(attributes, "TANGENT"), -1), len(binary))
-            var uv = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_0"), -1), len(binary))
-            var uv1 = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_1"), -1), len(binary))
-            var colors = load_accessor(document, document.integer(document.object_get(attributes, "COLOR_0"), -1), len(binary))
-            var joints = load_accessor(document, document.integer(document.object_get(attributes, "JOINTS_0"), -1), len(binary))
-            var weights = load_accessor(document, document.integer(document.object_get(attributes, "WEIGHTS_0"), -1), len(binary))
-            var weights_extra = load_accessor(document, document.integer(document.object_get(attributes, "WEIGHTS_1"), -1), len(binary))
-            var has_tangents = tangents.valid and tangents.components == 4 and tangents.count >= positions.count
-            var has_uv1 = uv1.valid and uv1.components >= 2 and uv1.count >= positions.count
-            mesh.positions.reserve(positions.count * 3)
-            mesh.normals.reserve(positions.count * 3)
-            if has_tangents:
-                mesh.tangents.reserve(positions.count * 4)
-            mesh.texcoords.reserve(positions.count * 2)
-            if has_uv1:
-                mesh.texcoords1.reserve(positions.count * 2)
-            mesh.colors.reserve(positions.count * 4)
-            for vertex in range(positions.count):
-                for axis in range(3):
-                    mesh.positions.append(positions.float_value(binary, vertex, axis))
-                    mesh.normals.append(normals.float_value(binary, vertex, axis) if normals.valid else (Float32(1) if axis == 1 else Float32(0)))
-                if has_tangents:
-                    var tx = tangents.float_value(binary, vertex, 0)
-                    var ty = tangents.float_value(binary, vertex, 1)
-                    var tz = tangents.float_value(binary, vertex, 2)
-                    var tw_raw = tangents.float_value(binary, vertex, 3)
-                    var t_vec = Vec3(tx, ty, tz)
-                    if t_vec.length_squared() > Float32(1e-12):
-                        t_vec = t_vec.normalized()
-                    else:
-                        t_vec = Vec3(1.0, 0.0, 0.0)
-                    mesh.tangents.append(t_vec.x)
-                    mesh.tangents.append(t_vec.y)
-                    mesh.tangents.append(t_vec.z)
-                    mesh.tangents.append(Float32(-1.0) if tw_raw < Float32(0.0) else Float32(1.0))
-                mesh.texcoords.append(uv.float_value(binary, vertex, 0) if uv.valid else 0.0)
-                mesh.texcoords.append(uv.float_value(binary, vertex, 1) if uv.valid else 0.0)
-                if has_uv1:
-                    mesh.texcoords1.append(uv1.float_value(binary, vertex, 0))
-                    mesh.texcoords1.append(uv1.float_value(binary, vertex, 1))
-                if colors.valid:
-                    mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 0))))
-                    mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 1))))
-                    mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 2))))
-                    mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 3))) if colors.components > 3 else 255)
-                else:
-                    mesh.colors.append(255)
-                    mesh.colors.append(255)
-                    mesh.colors.append(255)
-                    mesh.colors.append(255)
-                if joints.valid and weights.valid:
-                    for axis in range(4):
-                        mesh.joints.append(UInt16(joints.unsigned_value(binary, vertex, axis)))
-                        mesh.weights.append(weights.float_value(binary, vertex, axis))
-                    if weights_extra.valid:
-                        # A second joint set means more than 4 influences. The
-                        # renderer has no slots for them; the import check refuses.
-                        var influences = 0
-                        for axis in range(4):
-                            if weights.float_value(binary, vertex, axis) > 0:
-                                influences += 1
-                            if weights_extra.float_value(binary, vertex, axis) > 0:
-                                influences += 1
-                        model.max_influences = max(model.max_influences, influences)
-            var targets = document.object_get(primitive, "targets")
-            for target_index in range(document.array_size(targets)):
-                var target = document.at(targets, target_index)
-                var delta = load_accessor(document, document.integer(document.object_get(target, "POSITION"), -1), len(binary))
-                var normal = load_accessor(document, document.integer(document.object_get(target, "NORMAL"), -1), len(binary))
-                if not delta.valid or delta.count != positions.count:
+            mesh.name = document.text(document.object_get(document.at(meshes, mesh_index), "name"))
+            for i in range(document.array_size(target_names)):
+                mesh.morph_names.append(document.text(document.at(target_names, i)))
+            var has_normals: Bool
+            var has_tangents: Bool
+            var uv_valid: Bool
+            var has_uv1: Bool
+            var prim_ext = document.object_get(primitive, "extensions")
+            var draco_ext = document.object_get(prim_ext, "KHR_draco_mesh_compression") if prim_ext != -1 else -1
+            if draco_ext != -1:
+                var draco_bv_idx = document.integer(document.object_get(draco_ext, "bufferView"), -1)
+                var draco_view = document.at(views, draco_bv_idx)
+                if draco_view < 0:
                     return NativeModel()
-                for index in range(delta.count * 3):
-                    mesh.morph_positions.append(delta.float_value(binary, index // 3, index % 3))
-                    mesh.morph_normals.append(normal.float_value(binary, index // 3, index % 3) if normal.valid else 0)
-                mesh.morph_count += 1
-            var indices_node = document.object_get(primitive, "indices")
-            var indices = load_accessor(document, document.integer(indices_node, -1), len(binary))
-            if indices.valid:
-                if indices.component_type != 5121 and indices.component_type != 5123 and indices.component_type != 5125:
+                var draco_off = document.integer(document.object_get(draco_view, "byteOffset"), 0)
+                var draco_len = document.integer(document.object_get(draco_view, "byteLength"), 0)
+                if draco_off < 0 or draco_len <= 0 or draco_off > len(binary) or draco_len > len(binary) - draco_off:
                     return NativeModel()
-                mesh.indices.reserve(indices.count)
-                for index in range(indices.count):
-                    var vi = indices.unsigned_value(binary, index)
-                    if vi < 0 or vi >= positions.count:
+                var draco_bytes = List[UInt8](length=draco_len, fill=0)
+                _ = external_call["memcpy", Int](
+                    Int(draco_bytes.unsafe_ptr()), Int(binary.unsafe_ptr()) + draco_off, draco_len
+                )
+                var draco_res = decode_draco_raw(draco_bytes)
+                if not draco_res[0]:
+                    return NativeModel()
+                ref draco = draco_res[1]
+                var draco_attrs = document.object_get(draco_ext, "attributes")
+                if draco_attrs < 0:
+                    return NativeModel()
+
+                var pos_found = _find_draco_attr(document, draco, attributes, draco_attrs, "POSITION")
+                var nrm_found = _find_draco_attr(document, draco, attributes, draco_attrs, "NORMAL")
+                var tan_found = _find_draco_attr(document, draco, attributes, draco_attrs, "TANGENT")
+                var uv0_found = _find_draco_attr(document, draco, attributes, draco_attrs, "TEXCOORD_0")
+                var uv1_found = _find_draco_attr(document, draco, attributes, draco_attrs, "TEXCOORD_1")
+                var col_found = _find_draco_attr(document, draco, attributes, draco_attrs, "COLOR_0")
+                var batch_found = _find_draco_attr(document, draco, attributes, draco_attrs, "_BATCHID")
+                var jnt0_found = _find_draco_attr(document, draco, attributes, draco_attrs, "JOINTS_0")
+                var wgt0_found = _find_draco_attr(document, draco, attributes, draco_attrs, "WEIGHTS_0")
+
+                var pos_d = pos_found[0]
+                ref pos_meta = pos_found[1]
+                if pos_d < 0 or not pos_meta.valid or pos_meta.components != 3:
+                    return NativeModel()
+                ref pos_attr = draco.attributes[pos_d]
+                if pos_attr.num_components != 3 or pos_attr.num_entries <= 0:
+                    return NativeModel()
+
+                var nrm_d = nrm_found[0]
+                var tan_d = tan_found[0]
+                var uv0_d = uv0_found[0]
+                var uv1_d = uv1_found[0]
+                var col_d = col_found[0]
+                var batch_d = batch_found[0]
+                var jnt0_d = jnt0_found[0]
+                var wgt0_d = wgt0_found[0]
+                if (
+                    nrm_d == -2 or tan_d == -2 or uv0_d == -2 or uv1_d == -2
+                    or col_d == -2 or batch_d == -2 or jnt0_d == -2 or wgt0_d == -2
+                ):
+                    return NativeModel()
+                if (jnt0_d >= 0) != (wgt0_d >= 0):
+                    return NativeModel()
+                if batch_d >= 0 and draco.attributes[batch_d].num_entries <= 0:
+                    return NativeModel()
+
+                has_normals = nrm_d >= 0 and draco.attributes[nrm_d].num_components >= 3
+                has_tangents = tan_d >= 0 and draco.attributes[tan_d].num_components >= 4
+                uv_valid = uv0_d >= 0 and draco.attributes[uv0_d].num_components >= 2
+                has_uv1 = uv1_d >= 0 and draco.attributes[uv1_d].num_components >= 2
+                var has_colors = col_d >= 0 and draco.attributes[col_d].num_components >= 3
+                var has_draco_skin = (
+                    jnt0_d >= 0
+                    and wgt0_d >= 0
+                    and draco.attributes[jnt0_d].num_components == 4
+                    and draco.attributes[wgt0_d].num_components == 4
+                )
+
+                var nc = len(draco.indices)
+                var has_seams = False
+                if nc > 0:
+                    if len(pos_attr.corner_to_value) == nc:
+                        has_seams = True
+                    elif nrm_d >= 0 and len(draco.attributes[nrm_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif tan_d >= 0 and len(draco.attributes[tan_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif uv0_d >= 0 and len(draco.attributes[uv0_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif uv1_d >= 0 and len(draco.attributes[uv1_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif col_d >= 0 and len(draco.attributes[col_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif batch_d >= 0 and len(draco.attributes[batch_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif jnt0_d >= 0 and len(draco.attributes[jnt0_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif wgt0_d >= 0 and len(draco.attributes[wgt0_d].corner_to_value) == nc:
+                        has_seams = True
+
+                var targets = document.object_get(primitive, "targets")
+                if document.array_size(targets) > 0 and has_seams:
+                    return NativeModel()
+
+                var vertex_count = nc if has_seams else pos_attr.num_entries
+                if vertex_count <= 0:
+                    return NativeModel()
+                if pos_meta.valid and pos_meta.count != pos_attr.num_entries and (not has_seams or pos_meta.count != vertex_count):
+                    return NativeModel()
+                var draco_idx_acc = document.integer(document.object_get(primitive, "indices"), -1)
+                if draco_idx_acc >= 0:
+                    var idx_meta = _load_accessor_meta(document, draco_idx_acc)
+                    if idx_meta.valid and (idx_meta.components != 1 or idx_meta.count != nc):
                         return NativeModel()
-                    mesh.indices.append(vi)
-            elif indices_node >= 0:
-                return NativeModel()
+                if nrm_d >= 0 and not _draco_meta_valid(nrm_found[1], 3, 3, pos_meta, draco.attributes[nrm_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if tan_d >= 0 and not _draco_meta_valid(tan_found[1], 4, 4, pos_meta, draco.attributes[tan_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if uv0_d >= 0 and not _draco_meta_valid(uv0_found[1], 2, 2, pos_meta, draco.attributes[uv0_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if uv1_d >= 0 and not _draco_meta_valid(uv1_found[1], 2, 2, pos_meta, draco.attributes[uv1_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if col_d >= 0 and not _draco_meta_valid(col_found[1], 3, 4, pos_meta, draco.attributes[col_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if batch_d >= 0 and not _draco_meta_valid(batch_found[1], 1, 1, pos_meta, draco.attributes[batch_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if jnt0_d >= 0 and not _draco_meta_valid(jnt0_found[1], 4, 4, pos_meta, draco.attributes[jnt0_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if wgt0_d >= 0 and not _draco_meta_valid(wgt0_found[1], 4, 4, pos_meta, draco.attributes[wgt0_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if not has_draco_skin:
+                    if has_seams:
+                        for key in document.nodes[attributes].keys:
+                            if key.startswith("JOINTS_") or key.startswith("WEIGHTS_"):
+                                return NativeModel()
+                    elif not _read_skin_attributes(document, attributes, vertex_count, binary, mesh, model.max_influences):
+                        return NativeModel()
+
+                mesh.positions.reserve(vertex_count * 3)
+                if has_normals:
+                    mesh.normals.reserve(vertex_count * 3)
+                if has_tangents:
+                    mesh.tangents.reserve(vertex_count * 4)
+                mesh.texcoords.reserve(vertex_count * 2)
+                if has_uv1:
+                    mesh.texcoords1.reserve(vertex_count * 2)
+                mesh.colors.reserve(vertex_count * 4)
+                if has_draco_skin:
+                    mesh.joints.reserve(vertex_count * 4)
+                    mesh.weights.reserve(vertex_count * 4)
+
+                for idx_v in range(vertex_count):
+                    var base_v = draco.indices[idx_v] if has_seams else idx_v
+                    var pv = (
+                        pos_attr.corner_to_value[idx_v]
+                        if (has_seams and len(pos_attr.corner_to_value) == nc)
+                        else base_v
+                    )
+                    if pv < 0 or pv >= pos_attr.num_entries:
+                        return NativeModel()
+                    mesh.positions.append(_draco_attr_float(pos_attr, pv, 0, pos_meta))
+                    mesh.positions.append(_draco_attr_float(pos_attr, pv, 1, pos_meta))
+                    mesh.positions.append(_draco_attr_float(pos_attr, pv, 2, pos_meta))
+
+                    if has_normals:
+                        ref n_attr = draco.attributes[nrm_d]
+                        var nv_i = (
+                            n_attr.corner_to_value[idx_v]
+                            if (has_seams and len(n_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        var nx = _draco_attr_float(n_attr, nv_i, 0, nrm_found[1])
+                        var ny = _draco_attr_float(n_attr, nv_i, 1, nrm_found[1])
+                        var nz = _draco_attr_float(n_attr, nv_i, 2, nrm_found[1])
+                        var n_vec = Vec3(nx, ny, nz)
+                        var n_len2 = n_vec.length_squared()
+                        if isfinite(n_len2) and n_len2 > Float32(1.0e-12):
+                            n_vec = n_vec.normalized()
+                        else:
+                            n_vec = Vec3(Float32(0.0), Float32(1.0), Float32(0.0))
+                        mesh.normals.append(n_vec.x)
+                        mesh.normals.append(n_vec.y)
+                        mesh.normals.append(n_vec.z)
+
+                    if has_tangents:
+                        ref t_attr = draco.attributes[tan_d]
+                        var tv_i = (
+                            t_attr.corner_to_value[idx_v]
+                            if (has_seams and len(t_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        var tx = _draco_attr_float(t_attr, tv_i, 0, tan_found[1])
+                        var ty = _draco_attr_float(t_attr, tv_i, 1, tan_found[1])
+                        var tz = _draco_attr_float(t_attr, tv_i, 2, tan_found[1])
+                        var tw_raw = _draco_attr_float(t_attr, tv_i, 3, tan_found[1])
+                        var t_vec = Vec3(tx, ty, tz)
+                        var t_len2 = t_vec.length_squared()
+                        if isfinite(t_len2) and t_len2 > Float32(1.0e-12):
+                            t_vec = t_vec.normalized()
+                        else:
+                            t_vec = Vec3(Float32(1.0), Float32(0.0), Float32(0.0))
+                        mesh.tangents.append(t_vec.x)
+                        mesh.tangents.append(t_vec.y)
+                        mesh.tangents.append(t_vec.z)
+                        mesh.tangents.append(Float32(-1.0) if tw_raw < Float32(0.0) else Float32(1.0))
+
+                    if uv_valid:
+                        ref uv_attr = draco.attributes[uv0_d]
+                        var uv_i = (
+                            uv_attr.corner_to_value[idx_v]
+                            if (has_seams and len(uv_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        mesh.texcoords.append(_draco_attr_float(uv_attr, uv_i, 0, uv0_found[1]))
+                        mesh.texcoords.append(_draco_attr_float(uv_attr, uv_i, 1, uv0_found[1]))
+                    else:
+                        mesh.texcoords.append(Float32(0.0))
+                        mesh.texcoords.append(Float32(0.0))
+
+                    if has_uv1:
+                        ref uv1_attr = draco.attributes[uv1_d]
+                        var uv1_i = (
+                            uv1_attr.corner_to_value[idx_v]
+                            if (has_seams and len(uv1_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        mesh.texcoords1.append(_draco_attr_float(uv1_attr, uv1_i, 0, uv1_found[1]))
+                        mesh.texcoords1.append(_draco_attr_float(uv1_attr, uv1_i, 1, uv1_found[1]))
+
+                    if has_colors:
+                        ref col_attr = draco.attributes[col_d]
+                        var col_i = (
+                            col_attr.corner_to_value[idx_v]
+                            if (has_seams and len(col_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        mesh.colors.append(_draco_attr_u8(col_attr, col_i, 0, col_found[1]))
+                        mesh.colors.append(_draco_attr_u8(col_attr, col_i, 1, col_found[1]))
+                        mesh.colors.append(_draco_attr_u8(col_attr, col_i, 2, col_found[1]))
+                        mesh.colors.append(
+                            _draco_attr_u8(col_attr, col_i, 3, col_found[1])
+                            if col_attr.num_components > 3
+                            else UInt8(255)
+                        )
+                    else:
+                        mesh.colors.append(UInt8(255))
+                        mesh.colors.append(UInt8(255))
+                        mesh.colors.append(UInt8(255))
+                        mesh.colors.append(UInt8(255))
+
+                    if has_draco_skin:
+                        ref j_attr = draco.attributes[jnt0_d]
+                        ref w_attr = draco.attributes[wgt0_d]
+                        var j_i = (
+                            j_attr.corner_to_value[idx_v]
+                            if (has_seams and len(j_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        var w_i = (
+                            w_attr.corner_to_value[idx_v]
+                            if (has_seams and len(w_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        var w_off = len(mesh.weights)
+                        var active = 0
+                        for lane in range(4):
+                            var wv = _draco_attr_float(w_attr, w_i, lane, wgt0_found[1])
+                            if not isfinite(wv) or wv < Float32(0.0):
+                                wv = Float32(0.0)
+                            mesh.joints.append(_draco_attr_u16(j_attr, j_i, lane))
+                            mesh.weights.append(wv)
+                            if wv > Float32(0.0):
+                                active += 1
+                        var w_sum = (
+                            mesh.weights[w_off]
+                            + mesh.weights[w_off + 1]
+                            + mesh.weights[w_off + 2]
+                            + mesh.weights[w_off + 3]
+                        )
+                        if w_sum > Float32(1.0e-6) and abs(w_sum - Float32(1.0)) > Float32(1.0e-5):
+                            var inv_sum = Float32(1.0) / w_sum
+                            for lane in range(4):
+                                mesh.weights[w_off + lane] *= inv_sum
+                        model.max_influences = max(model.max_influences, active)
+
+                for target_index in range(document.array_size(targets)):
+                    var target = document.at(targets, target_index)
+                    var position_key = document.object_get(target, "POSITION")
+                    var normal_key = document.object_get(target, "NORMAL")
+                    var delta = load_accessor(document, document.integer(position_key, -1), len(binary), view_offsets, view_lengths)
+                    var normal = load_accessor(document, document.integer(normal_key, -1), len(binary), view_offsets, view_lengths)
+                    if not delta.valid and not normal.valid:
+                        return NativeModel()
+                    if position_key >= 0 and (not delta.valid or delta.count != vertex_count or delta.components != 3):
+                        return NativeModel()
+                    if normal_key >= 0 and (not normal.valid or normal.count != vertex_count or normal.components != 3):
+                        return NativeModel()
+                    for index in range(vertex_count * 3):
+                        mesh.morph_positions.append(delta.float_value(binary, index // 3, index % 3) if delta.valid else 0)
+                        mesh.morph_normals.append(normal.float_value(binary, index // 3, index % 3) if normal.valid else 0)
+                    mesh.morph_count += 1
+
+                if has_seams:
+                    mesh.indices.reserve(nc)
+                    for c in range(nc):
+                        mesh.indices.append(c)
+                elif nc > 0:
+                    mesh.indices.reserve(nc)
+                    for c in range(nc):
+                        var vi = draco.indices[c]
+                        if vi < 0 or vi >= vertex_count:
+                            return NativeModel()
+                        mesh.indices.append(vi)
+                else:
+                    mesh.indices.reserve(vertex_count)
+                    for c in range(vertex_count):
+                        mesh.indices.append(c)
             else:
-                mesh.indices.reserve(positions.count)
-                for index in range(positions.count):
-                    mesh.indices.append(index)
+                var positions = load_accessor(document, document.integer(document.object_get(attributes, "POSITION"), -1), len(binary), view_offsets, view_lengths)
+                if not positions.valid or positions.components != 3:
+                    return NativeModel()
+                var normals = load_accessor(document, document.integer(document.object_get(attributes, "NORMAL"), -1), len(binary), view_offsets, view_lengths)
+                var tangents = load_accessor(document, document.integer(document.object_get(attributes, "TANGENT"), -1), len(binary), view_offsets, view_lengths)
+                var uv = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_0"), -1), len(binary), view_offsets, view_lengths)
+                var uv1 = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_1"), -1), len(binary), view_offsets, view_lengths)
+                var colors = load_accessor(document, document.integer(document.object_get(attributes, "COLOR_0"), -1), len(binary), view_offsets, view_lengths)
+                if not _read_skin_attributes(document, attributes, positions.count, binary, mesh, model.max_influences, view_offsets, view_lengths):
+                    return NativeModel()
+                has_normals = normals.valid and normals.components == 3 and normals.count >= positions.count
+                has_tangents = tangents.valid and tangents.components == 4 and tangents.count >= positions.count
+                uv_valid = uv.valid
+                has_uv1 = uv1.valid and uv1.components >= 2 and uv1.count >= positions.count
+                mesh.positions.reserve(positions.count * 3)
+                if has_normals:
+                    mesh.normals.reserve(positions.count * 3)
+                if has_tangents:
+                    mesh.tangents.reserve(positions.count * 4)
+                mesh.texcoords.reserve(positions.count * 2)
+                if has_uv1:
+                    mesh.texcoords1.reserve(positions.count * 2)
+                mesh.colors.reserve(positions.count * 4)
+                for vertex in range(positions.count):
+                    for axis in range(3):
+                        mesh.positions.append(positions.float_value(binary, vertex, axis))
+                    if has_normals:
+                        var n_vec = Vec3(
+                            normals.float_value(binary, vertex, 0),
+                            normals.float_value(binary, vertex, 1),
+                            normals.float_value(binary, vertex, 2),
+                        )
+                        var n_len2 = n_vec.length_squared()
+                        if isfinite(n_len2) and n_len2 > Float32(1.0e-12):
+                            n_vec = n_vec.normalized()
+                        else:
+                            n_vec = Vec3(Float32(0.0), Float32(1.0), Float32(0.0))
+                        mesh.normals.append(n_vec.x)
+                        mesh.normals.append(n_vec.y)
+                        mesh.normals.append(n_vec.z)
+                    if has_tangents:
+                        var tx = tangents.float_value(binary, vertex, 0)
+                        var ty = tangents.float_value(binary, vertex, 1)
+                        var tz = tangents.float_value(binary, vertex, 2)
+                        var tw_raw = tangents.float_value(binary, vertex, 3)
+                        var t_vec = Vec3(tx, ty, tz)
+                        var t_len2 = t_vec.length_squared()
+                        if isfinite(t_len2) and t_len2 > Float32(1.0e-12):
+                            t_vec = t_vec.normalized()
+                        else:
+                            t_vec = Vec3(Float32(1.0), Float32(0.0), Float32(0.0))
+                        mesh.tangents.append(t_vec.x)
+                        mesh.tangents.append(t_vec.y)
+                        mesh.tangents.append(t_vec.z)
+                        mesh.tangents.append(Float32(-1.0) if tw_raw < Float32(0.0) else Float32(1.0))
+                    mesh.texcoords.append(uv.float_value(binary, vertex, 0) if uv.valid else 0.0)
+                    mesh.texcoords.append(uv.float_value(binary, vertex, 1) if uv.valid else 0.0)
+                    if has_uv1:
+                        mesh.texcoords1.append(uv1.float_value(binary, vertex, 0))
+                        mesh.texcoords1.append(uv1.float_value(binary, vertex, 1))
+                    if colors.valid:
+                        mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 0))))
+                        mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 1))))
+                        mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 2))))
+                        mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 3))) if colors.components > 3 else 255)
+                    else:
+                        mesh.colors.append(255)
+                        mesh.colors.append(255)
+                        mesh.colors.append(255)
+                        mesh.colors.append(255)
+                var targets = document.object_get(primitive, "targets")
+                for target_index in range(document.array_size(targets)):
+                    var target = document.at(targets, target_index)
+                    var position_key = document.object_get(target, "POSITION")
+                    var normal_key = document.object_get(target, "NORMAL")
+                    var delta = load_accessor(document, document.integer(position_key, -1), len(binary), view_offsets, view_lengths)
+                    var normal = load_accessor(document, document.integer(normal_key, -1), len(binary), view_offsets, view_lengths)
+                    if not delta.valid and not normal.valid:
+                        return NativeModel()
+                    if position_key >= 0 and (not delta.valid or delta.count != positions.count or delta.components != 3):
+                        return NativeModel()
+                    if normal_key >= 0 and (not normal.valid or normal.count != positions.count or normal.components != 3):
+                        return NativeModel()
+                    for index in range(positions.count * 3):
+                        mesh.morph_positions.append(delta.float_value(binary, index // 3, index % 3) if delta.valid else 0)
+                        mesh.morph_normals.append(normal.float_value(binary, index // 3, index % 3) if normal.valid else 0)
+                    mesh.morph_count += 1
+                var indices_node = document.object_get(primitive, "indices")
+                var indices = load_accessor(document, document.integer(indices_node, -1), len(binary), view_offsets, view_lengths)
+                var raw_indices = List[Int]()
+                if indices.valid:
+                    if indices.component_type != 5121 and indices.component_type != 5123 and indices.component_type != 5125:
+                        return NativeModel()
+                    raw_indices.reserve(indices.count)
+                    for index in range(indices.count):
+                        var vi = indices.unsigned_value(binary, index)
+                        if vi < 0 or vi >= positions.count:
+                            return NativeModel()
+                        raw_indices.append(vi)
+                elif indices_node >= 0:
+                    return NativeModel()
+                else:
+                    raw_indices.reserve(positions.count)
+                    for index in range(positions.count):
+                        raw_indices.append(index)
+                if prim_mode == 5:  # TRIANGLE_STRIP -> TRIANGLES
+                    for si in range(2, len(raw_indices)):
+                        var a = raw_indices[si - 2]
+                        var b = raw_indices[si - 1]
+                        var c = raw_indices[si]
+                        if a == b or b == c or a == c:
+                            continue
+                        if (si & 1) == 0:
+                            mesh.indices.append(a); mesh.indices.append(b); mesh.indices.append(c)
+                        else:
+                            mesh.indices.append(b); mesh.indices.append(a); mesh.indices.append(c)
+                elif prim_mode == 6:  # TRIANGLE_FAN -> TRIANGLES
+                    if len(raw_indices) >= 3:
+                        var hub = raw_indices[0]
+                        for fi in range(2, len(raw_indices)):
+                            var b = raw_indices[fi - 1]
+                            var c = raw_indices[fi]
+                            if hub == b or b == c or hub == c:
+                                continue
+                            mesh.indices.append(hub); mesh.indices.append(b); mesh.indices.append(c)
+                else:
+                    mesh.indices = raw_indices^
+            if not has_normals:
+                _compute_flat_normals(mesh)
             var material = document.at(materials, document.integer(document.object_get(primitive, "material"), -1))
             # glTF's implicit material and omitted PBR factors are fully metallic and rough.
             mesh.roughness = 1
             mesh.metallic = 1
             if material >= 0:
+                mesh.material_name = document.text(document.object_get(material, "name"))
                 var pbr = document.object_get(material, "pbrMetallicRoughness")
                 var factor = document.object_get(pbr, "baseColorFactor")
                 if document.array_size(factor) == 4:
@@ -407,10 +1500,13 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
                     mesh.base_color = UInt32(alpha) << 24 | UInt32(red) << 16 | UInt32(green) << 8 | UInt32(blue)
                 var base_texture = document.object_get(pbr, "baseColorTexture")
                 mesh.texture = document.integer(document.object_get(base_texture, "index"), -1)
+                mesh.base_texcoord = document.integer(document.object_get(base_texture, "texCoord"), 0)
                 var mr_texture = document.object_get(pbr, "metallicRoughnessTexture")
                 mesh.orm_texture = document.integer(document.object_get(mr_texture, "index"), -1)
+                mesh.metal_rough_texcoord = document.integer(document.object_get(mr_texture, "texCoord"), 0)
                 var norm_texture = document.object_get(material, "normalTexture")
                 mesh.normal_orm_texture = document.integer(document.object_get(norm_texture, "index"), -1)
+                mesh.normal_texcoord = document.integer(document.object_get(norm_texture, "texCoord"), 0)
                 var occ_texture = document.object_get(material, "occlusionTexture")
                 if occ_texture != -1:
                     mesh.occlusion_texture = document.integer(document.object_get(occ_texture, "index"), -1)
@@ -477,16 +1573,50 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
                                 _clamp_f32_range(document.number(document.at(sc, 2), 0.0), Float32(0.0), Float32(1.0), Float32(0.0)),
                             )
                         mesh.sheen_roughness = _clamp_f32_range(document.number(document.object_get(sheen_ext, "sheenRoughnessFactor"), 0.0), Float32(0.0), Float32(1.0), Float32(0.0))
+                var infos: Array[Int, 5] = [base_texture, norm_texture, mr_texture, em_texture, occ_texture]
+                try:
+                    bake_texture_transforms(document, infos, mesh, uv_valid, has_uv1)
+                except err:
+                    print("[Flint glTF]", source_path, "KHR_texture_transform on mesh", mesh_index,
+                          "primitive", primitive_index, err)
+                    if transform_required:
+                        return NativeModel()
+                    print("[Flint glTF] Using original UVs for the optional extension.")
+            if source_path.endswith(".gltf"):
+                var texture_indices: Array[Int, 5] = [mesh.texture, mesh.normal_orm_texture, mesh.orm_texture,
+                                                      mesh.emissive_texture, mesh.occlusion_texture]
+                var coordinates: Array[Int, 5] = [mesh.base_texcoord, mesh.normal_texcoord, mesh.metal_rough_texcoord,
+                                                  mesh.emissive_texcoord, mesh.occlusion_texcoord]
+                for slot in range(5):
+                    if texture_indices[slot] < 0:
+                        continue
+                    if texture_indices[slot] >= len(model.textures):
+                        print("[Flint glTF]", source_path, "Missing texture", texture_indices[slot], "on mesh", mesh_index, "primitive", primitive_index)
+                        return NativeModel()
+                    var coord = coordinates[slot]
+                    var vc_uv = mesh.vertex_count()
+                    if not ((coord == 0 and len(mesh.texcoords) == vc_uv * 2) or
+                            (coord == 1 and len(mesh.texcoords1) == vc_uv * 2)):
+                        print("[Flint glTF]", source_path, "Unsupported or missing TEXCOORD_" + String(coord),
+                              "on mesh", mesh_index, "primitive", primitive_index)
+                        return NativeModel()
             if len(mesh.weights) == mesh.vertex_count() * 4 and len(mesh.weights) > 0:
                 # Package 3.4: the centers of rotation, once, where the model is read.
                 mesh.centers = compute_cor(mesh.positions, mesh.indices, mesh.joints, mesh.weights)
             model.meshes.append(mesh^)
+            accepted_primitives += 1
+        primitive_counts.append(accepted_primitives)
 
     var nodes = document.object_get(document.root, "nodes")
     for node_index in range(document.array_size(nodes)):
         var source = document.at(nodes, node_index)
         var node = NativeNode()
         node.name = document.text(document.object_get(source, "name"))
+        var extras = document.object_get(source, "extras")
+        var placement_id = document.text(document.object_get(extras, "flintPlacementId"))
+        if placement_id:
+            node.display_name = node.name^
+            node.name = placement_id^
         node.translation = read_vec3(document, document.object_get(source, "translation"), Vec3())
         node.rotation = read_quat(document, document.object_get(source, "rotation"))
         node.scale = read_vec3(document, document.object_get(source, "scale"), Vec3(1, 1, 1))
@@ -502,6 +1632,13 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
                     def_m,
                 )
             node.has_matrix = True
+            var trs_dec = _decompose_node_matrix(node.matrix)
+            node.translation = trs_dec[0]
+            node.rotation = trs_dec[1]
+            node.scale = trs_dec[2]
+            node.base_translation = node.translation
+            node.base_rotation = node.rotation
+            node.base_scale = node.scale
         var children = document.object_get(source, "children")
         for index in range(document.array_size(children)):
             node.children.append(document.integer(document.at(children, index), -1))
@@ -544,11 +1681,12 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
     for skin_index in range(document.array_size(skins)):
         var source = document.at(skins, skin_index)
         var skin = NativeSkin()
+        skin.name = document.text(document.object_get(source, "name"))
         var joints = document.object_get(source, "joints")
         for index in range(document.array_size(joints)):
             skin.joints.append(document.integer(document.at(joints, index), -1))
-        var inverse_bind = load_accessor(document, document.integer(document.object_get(source, "inverseBindMatrices"), -1), len(binary))
-        if inverse_bind.valid and inverse_bind.components == 16:
+        var inverse_bind = load_accessor(document, document.integer(document.object_get(source, "inverseBindMatrices"), -1), len(binary), view_offsets, view_lengths)
+        if inverse_bind.valid and inverse_bind.components == 16 and inverse_bind.count == len(skin.joints):
             for index in range(inverse_bind.count * 16):
                 skin.inverse_bind.append(inverse_bind.float_value(binary, index // 16, index % 16))
         model.skins.append(skin^)
@@ -578,24 +1716,34 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
                 channel.interp_mode = 2
             else:
                 channel.interp_mode = 0
-            var input = load_accessor(document, document.integer(document.object_get(sampler, "input"), -1), len(binary))
-            var output = load_accessor(document, document.integer(document.object_get(sampler, "output"), -1), len(binary))
-            if not input.valid or not output.valid:
+            var input = load_accessor(document, document.integer(document.object_get(sampler, "input"), -1), len(binary), view_offsets, view_lengths)
+            var output = load_accessor(document, document.integer(document.object_get(sampler, "output"), -1), len(binary), view_offsets, view_lengths)
+            if not input.valid or not output.valid or input.components != 1:
                 continue
+            var blocks = 3 if channel.interp_mode == 2 else 1
             if channel.path == 3:
                 if channel.node < 0 or channel.node >= len(model.nodes):
                     continue
                 var width = len(model.nodes[channel.node].base_morph_weights)
-                var blocks = 3 if channel.interp_mode == 2 else 1
                 if width <= 0 or output.components != 1 or output.count != input.count * blocks * width:
                     continue
+            else:
+                var expected_comp = 4 if channel.path == 1 else 3
+                if output.components != expected_comp or output.count != input.count * blocks:
+                    continue
             for index in range(input.count):
-                channel.times.append(input.float_value(binary, index))
-                animation.duration = max(animation.duration, input.float_value(binary, index))
+                var t = input.float_value(binary, index)
+                if not isfinite(t) or t < Float32(0.0):
+                    t = Float32(0.0)
+                channel.times.append(t)
+                animation.duration = max(animation.duration, t)
             for index in range(output.count * output.components):
                 channel.values.append(output.float_value(binary, index // output.components, index % output.components))
             animation.channels.append(channel^)
         var extras = document.object_get(source, "extras")
+        var duration = Float32(document.number(document.object_get(extras, "duration"), 0))
+        if isfinite(duration):
+            animation.duration = max(animation.duration, duration)
         animation.loop = document.boolean(document.object_get(extras, "loop"), True)
         var speed = Float32(document.number(document.object_get(extras, "speed"), 1))
         if isfinite(speed) and speed >= 0:
@@ -610,3 +1758,620 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
                 animation.events.append(ClipEvent(kind, arg, time))
         model.animations.append(animation^)
     return model^
+
+
+# ---------------------------------------------------------------------------
+# Pure-Mojo `EXT_meshopt_compression` Codec (`ATTRIBUTES` / `TRIANGLES` / `INDICES`)
+# & glTF `samplers[]` Preservation
+# ---------------------------------------------------------------------------
+
+
+struct GltfSampler(Copyable, Movable):
+    """glTF 2.0 texture sampler state (`samplers[]`) preserved on import/export."""
+
+    var name: String
+    var wrap_s: Int
+    var wrap_t: Int
+    var min_filter: Int
+    var mag_filter: Int
+
+    def __init__(
+        out self,
+        name: String = "",
+        wrap_s: Int = 10497,
+        wrap_t: Int = 10497,
+        min_filter: Int = 9987,
+        mag_filter: Int = 9729,
+    ):
+        self.name = name
+        self.wrap_s = wrap_s
+        self.wrap_t = wrap_t
+        self.min_filter = min_filter
+        self.mag_filter = mag_filter
+
+
+def parse_gltf_samplers(document: JsonDocument) -> List[GltfSampler]:
+    """Parse glTF `samplers[]` preserving `wrapS`/`wrapT`/`minFilter`/`magFilter`."""
+    var out = List[GltfSampler]()
+    var samplers = document.object_get(document.root, "samplers")
+    for i in range(document.array_size(samplers)):
+        var s = document.at(samplers, i)
+        out.append(
+            GltfSampler(
+                document.text(document.object_get(s, "name")),
+                document.integer(document.object_get(s, "wrapS"), 10497),
+                document.integer(document.object_get(s, "wrapT"), 10497),
+                document.integer(document.object_get(s, "minFilter"), 9987),
+                document.integer(document.object_get(s, "magFilter"), 9729),
+            )
+        )
+    return out^
+
+
+def resolve_texture_samplers(document: JsonDocument) -> List[GltfSampler]:
+    """Resolve one `GltfSampler` per entry in glTF `textures[]` (defaulting to REPEAT/LINEAR)."""
+    var samplers = parse_gltf_samplers(document)
+    var out = List[GltfSampler]()
+    var textures = document.object_get(document.root, "textures")
+    for i in range(document.array_size(textures)):
+        var t = document.at(textures, i)
+        var si = document.integer(document.object_get(t, "sampler"), -1)
+        if si >= 0 and si < len(samplers):
+            out.append(samplers[si].copy())
+        else:
+            out.append(GltfSampler())
+    return out^
+
+
+@always_inline
+def _unzigzag8(v: UInt8) -> UInt8:
+    var b = Int(v)
+    return UInt8(((b >> 1) ^ (-(b & 1))) & 0xFF)
+
+
+@always_inline
+def _zigzag8(v: UInt8) -> UInt8:
+    var s = Int(v) - 256 if Int(v) >= 128 else Int(v)
+    return UInt8(((s << 1) ^ (s >> 7)) & 0xFF)
+
+
+@always_inline
+def _unzigzag32(v: UInt32) -> Int32:
+    return Int32((v >> UInt32(1)) ^ (~(v & UInt32(1)) + UInt32(1)))
+
+
+@always_inline
+def _zigzag32(v: Int32) -> UInt32:
+    var u = bitcast[DType.uint32](v)
+    return (u << UInt32(1)) ^ bitcast[DType.uint32](v >> Int32(31))
+
+
+def _meshopt_read_vbyte(buf: List[UInt8], mut pos: Int) -> Tuple[Bool, UInt32]:
+    var acc = UInt32(0)
+    var shift = UInt32(0)
+    for _ in range(5):
+        if pos >= len(buf):
+            return (False, UInt32(0))
+        var b = UInt32(buf[pos])
+        pos += 1
+        acc |= (b & UInt32(0x7F)) << shift
+        if (b & UInt32(0x80)) == UInt32(0):
+            return (True, acc)
+        shift += UInt32(7)
+    return (False, UInt32(0))
+
+
+def _meshopt_write_vbyte(mut out: List[UInt8], v_in: UInt32):
+    var v = v_in
+    while True:
+        var b = v & UInt32(0x7F)
+        v >>= UInt32(7)
+        if v != UInt32(0):
+            out.append(UInt8(b | UInt32(0x80)))
+        else:
+            out.append(UInt8(b))
+            break
+
+
+def _meshopt_decode_bytes_group(
+    src: List[UInt8], mut pos: Int, bitslog2: Int, mut dst: List[UInt8], dst_off: Int
+) -> Bool:
+    if bitslog2 == 0:
+        for i in range(16):
+            dst[dst_off + i] = UInt8(0)
+        return True
+    if bitslog2 == 1:
+        if pos + 4 > len(src):
+            return False
+        for i in range(4):
+            var b = src[pos + i]
+            dst[dst_off + i * 4 + 0] = (b >> 6) & UInt8(3)
+            dst[dst_off + i * 4 + 1] = (b >> 4) & UInt8(3)
+            dst[dst_off + i * 4 + 2] = (b >> 2) & UInt8(3)
+            dst[dst_off + i * 4 + 3] = b & UInt8(3)
+        pos += 4
+        return True
+    if bitslog2 == 2:
+        if pos + 8 > len(src):
+            return False
+        for i in range(8):
+            var b = src[pos + i]
+            dst[dst_off + i * 2 + 0] = (b >> 4) & UInt8(15)
+            dst[dst_off + i * 2 + 1] = b & UInt8(15)
+        pos += 8
+        return True
+    if bitslog2 == 3:
+        if pos + 16 > len(src):
+            return False
+        for i in range(16):
+            dst[dst_off + i] = src[pos + i]
+        pos += 16
+        return True
+    return False
+
+
+def meshopt_encode_vertex_buffer(data: List[UInt8], vertex_count: Int, vertex_size: Int) -> List[UInt8]:
+    """Encode a vertex attribute stream in meshopt `ATTRIBUTES` v0 format (header `0xA0`)."""
+    var out = List[UInt8]()
+    if vertex_count <= 0 or vertex_size <= 0 or vertex_size > 256 or (vertex_size % 4) != 0:
+        return out^
+    if len(data) < vertex_count * vertex_size:
+        return out^
+    out.append(UInt8(0xA0))  # meshopt vertex header v0
+    var max_block = (8192 // vertex_size) & ~15
+    var block_cap = max(16, min(256, max_block))
+    var last = List[UInt8](length=vertex_size, fill=UInt8(0))
+    var vi = 0
+    while vi < vertex_count:
+        var cnt = min(block_cap, vertex_count - vi)
+        var aligned = (cnt + 15) & ~15
+        var groups = aligned // 16
+        var hdr_bytes = (groups + 3) // 4
+        for comp in range(vertex_size):
+            var deltas = List[UInt8](length=aligned, fill=UInt8(0))
+            var prev = last[comp]
+            for j in range(cnt):
+                var cur = data[(vi + j) * vertex_size + comp]
+                var d = UInt8((Int(cur) - Int(prev)) & 0xFF)
+                deltas[j] = _zigzag8(d)
+                prev = cur
+            last[comp] = prev
+            var hdr_start = len(out)
+            for _ in range(hdr_bytes):
+                out.append(UInt8(0))
+            for g in range(groups):
+                var max_v = UInt8(0)
+                for j in range(16):
+                    var dv = deltas[g * 16 + j]
+                    if dv > max_v:
+                        max_v = dv
+                var bl2: Int
+                if max_v == UInt8(0):
+                    bl2 = 0
+                elif max_v <= UInt8(3):
+                    bl2 = 1
+                elif max_v <= UInt8(15):
+                    bl2 = 2
+                else:
+                    bl2 = 3
+                var hi = hdr_start + (g // 4)
+                var sh = (g % 4) * 2
+                out[hi] |= UInt8(bl2 << sh)
+                if bl2 == 1:
+                    for k in range(4):
+                        var b = (
+                            (deltas[g * 16 + k * 4 + 0] << 6)
+                            | (deltas[g * 16 + k * 4 + 1] << 4)
+                            | (deltas[g * 16 + k * 4 + 2] << 2)
+                            | deltas[g * 16 + k * 4 + 3]
+                        )
+                        out.append(b)
+                elif bl2 == 2:
+                    for k in range(8):
+                        out.append((deltas[g * 16 + k * 2 + 0] << 4) | deltas[g * 16 + k * 2 + 1])
+                elif bl2 == 3:
+                    for k in range(16):
+                        out.append(deltas[g * 16 + k])
+        vi += cnt
+    # Tail: initial zero reference vertex (vertex_size bytes)
+    for _ in range(vertex_size):
+        out.append(UInt8(0))
+    return out^
+
+
+def meshopt_decode_vertex_buffer(
+    encoded: List[UInt8], vertex_count: Int, vertex_size: Int
+) -> Tuple[Bool, List[UInt8]]:
+    """Decode a meshopt `EXT_meshopt_compression` `ATTRIBUTES` vertex buffer (v0/v1)."""
+    var out = List[UInt8]()
+    if vertex_count <= 0 or vertex_size <= 0 or vertex_size > 256 or (vertex_size % 4) != 0:
+        return (False, out^)
+    if len(encoded) < 1 + vertex_size:
+        return (False, out^)
+    var header = encoded[0]
+    if (header & UInt8(0xF0)) != UInt8(0xA0):
+        return (False, out^)
+    var version = Int(header & UInt8(0x0F))
+    if version > 1:
+        return (False, out^)
+
+    out = List[UInt8](length=vertex_count * vertex_size, fill=UInt8(0))
+    var last = List[UInt8](length=vertex_size, fill=UInt8(0))
+    var tail_off = len(encoded) - vertex_size
+    for c in range(vertex_size):
+        last[c] = encoded[tail_off + c]
+
+    var max_block = (8192 // vertex_size) & ~15
+    var block_cap = max(16, min(256, max_block))
+    var pos = 1
+    var vi = 0
+    while vi < vertex_count:
+        var cnt = min(block_cap, vertex_count - vi)
+        var aligned = (cnt + 15) & ~15
+        var groups = aligned // 16
+        var hdr_bytes = (groups + 3) // 4
+        var comp_buf = List[UInt8](length=aligned, fill=UInt8(0))
+        for comp in range(vertex_size):
+            if pos + hdr_bytes > tail_off:
+                return (False, List[UInt8]())
+            var hdr_pos = pos
+            pos += hdr_bytes
+            for g in range(groups):
+                var bl2 = Int((encoded[hdr_pos + (g // 4)] >> UInt8((g % 4) * 2)) & UInt8(3))
+                if not _meshopt_decode_bytes_group(encoded, pos, bl2, comp_buf, g * 16):
+                    return (False, List[UInt8]())
+            var prev = last[comp]
+            for j in range(cnt):
+                var delta = _unzigzag8(comp_buf[j])
+                prev = UInt8((Int(prev) + Int(delta)) & 0xFF)
+                out[(vi + j) * vertex_size + comp] = prev
+            last[comp] = prev
+        vi += cnt
+    return (True, out^)
+
+
+def meshopt_encode_index_sequence(indices: List[UInt32]) -> List[UInt8]:
+    """Encode an index sequence in meshopt `INDICES` format (header `0xD1`)."""
+    var out = List[UInt8]()
+    out.append(UInt8(0xD1))
+    var last0 = UInt32(0)
+    var last1 = UInt32(0)
+    for i in range(len(indices)):
+        var idx = indices[i]
+        var use_second = (i & 1) != 0
+        var base = last1 if use_second else last0
+        var diff = Int32(Int(idx) - Int(base))
+        var zz = _zigzag32(diff)
+        var code = (zz << UInt32(1)) | UInt32(1 if use_second else 0)
+        _meshopt_write_vbyte(out, code)
+        if use_second:
+            last1 = idx
+        else:
+            last0 = idx
+    # 4-byte trailer
+    for _ in range(4):
+        out.append(UInt8(0))
+    return out^
+
+
+def meshopt_decode_index_sequence(encoded: List[UInt8], index_count: Int) -> Tuple[Bool, List[UInt32]]:
+    """Decode a meshopt `EXT_meshopt_compression` `INDICES` sequence stream."""
+    var out = List[UInt32]()
+    if index_count < 0 or len(encoded) < 5:
+        return (False, out^)
+    if (encoded[0] & UInt8(0xF0)) != UInt8(0xD0):
+        return (False, out^)
+    var last = [UInt32(0), UInt32(0)]
+    var pos = 1
+    out = List[UInt32](capacity=index_count)
+    for _ in range(index_count):
+        var vr = _meshopt_read_vbyte(encoded, pos)
+        if not vr[0]:
+            return (False, List[UInt32]())
+        var code = vr[1]
+        var slot = Int(code & UInt32(1))
+        var delta = _unzigzag32(code >> UInt32(1))
+        var val = UInt32(Int(last[slot]) + Int(delta))
+        last[slot] = val
+        out.append(val)
+    return (True, out^)
+
+
+def meshopt_encode_index_buffer(indices: List[UInt32]) -> List[UInt8]:
+    """Encode triangle indices in meshopt `TRIANGLES` v1 format (header `0xE1`)."""
+    var out = List[UInt8]()
+    var n = len(indices)
+    if (n % 3) != 0:
+        return out^
+    out.append(UInt8(0xE1))
+    # Emit each triangle with code byte `0xF0` (fresh triple) + vbyte deltas into data stream.
+    var data = List[UInt8]()
+    var last = UInt32(0)
+    var n_tris = n // 3
+    for t in range(n_tris):
+        out.append(UInt8(0xFE))  # explicit 3-vertex delta triple
+        for k in range(3):
+            var v = indices[t * 3 + k]
+            var delta = Int32(Int(v) - Int(last))
+            _meshopt_write_vbyte(data, _zigzag32(delta))
+            last = v
+    for i in range(len(data)):
+        out.append(data[i])
+    # 16-byte codeaux table trailer
+    for _ in range(16):
+        out.append(UInt8(0))
+    return out^
+
+
+def meshopt_decode_index_buffer(encoded: List[UInt8], index_count: Int) -> Tuple[Bool, List[UInt32]]:
+    """Decode a meshopt `EXT_meshopt_compression` `TRIANGLES` index stream."""
+    var out = List[UInt32]()
+    if index_count < 0 or (index_count % 3) != 0 or len(encoded) < 17:
+        return (False, out^)
+    if (encoded[0] & UInt8(0xF0)) != UInt8(0xE0):
+        return (False, out^)
+    var n_tris = index_count // 3
+    var code_start = 1
+    var data_pos = code_start + n_tris
+    var table_start = len(encoded) - 16
+    if data_pos > table_start:
+        return (False, out^)
+
+    out = List[UInt32](capacity=index_count)
+    var edge_fifo_a = List[UInt32](length=16, fill=UInt32(0))
+    var edge_fifo_b = List[UInt32](length=16, fill=UInt32(0))
+    var edge_pos = 0
+    var vert_fifo = List[UInt32](length=16, fill=UInt32(0))
+    var vert_pos = 0
+    var next_v = UInt32(0)
+    var last_v = UInt32(0)
+
+    for t in range(n_tris):
+        var code = Int(encoded[code_start + t])
+        if code < 0xF0:
+            var fe = code >> 4
+            var a = edge_fifo_a[(edge_pos - 1 - fe) & 15]
+            var b = edge_fifo_b[(edge_pos - 1 - fe) & 15]
+            var fec = code & 15
+            var c: UInt32
+            if fec == 0:
+                c = next_v
+                next_v += UInt32(1)
+            elif fec < 15:
+                c = vert_fifo[(vert_pos - 1 - fec) & 15]
+            else:
+                var vr = _meshopt_read_vbyte(encoded, data_pos)
+                if not vr[0]:
+                    return (False, List[UInt32]())
+                c = UInt32(Int(last_v) + Int(_unzigzag32(vr[1])))
+                last_v = c
+                vert_fifo[vert_pos & 15] = c
+                vert_pos += 1
+            out.append(a); out.append(b); out.append(c)
+            edge_fifo_a[edge_pos & 15] = c; edge_fifo_b[edge_pos & 15] = b; edge_pos += 1
+            edge_fifo_a[edge_pos & 15] = a; edge_fifo_b[edge_pos & 15] = c; edge_pos += 1
+        elif code == 0xFE:
+            # Explicit 3-vertex delta triple
+            var tri = [UInt32(0), UInt32(0), UInt32(0)]
+            for k in range(3):
+                var vr = _meshopt_read_vbyte(encoded, data_pos)
+                if not vr[0]:
+                    return (False, List[UInt32]())
+                var v = UInt32(Int(last_v) + Int(_unzigzag32(vr[1])))
+                last_v = v
+                tri[k] = v
+                vert_fifo[vert_pos & 15] = v
+                vert_pos += 1
+            out.append(tri[0]); out.append(tri[1]); out.append(tri[2])
+            edge_fifo_a[edge_pos & 15] = tri[2]; edge_fifo_b[edge_pos & 15] = tri[1]; edge_pos += 1
+            edge_fifo_a[edge_pos & 15] = tri[0]; edge_fifo_b[edge_pos & 15] = tri[2]; edge_pos += 1
+        else:
+            # Codeaux table entry (0xF0..0xFD, 0xFF)
+            var aux = Int(encoded[table_start + (code & 15)]) if code < 0xFF else 0
+            var tri = [UInt32(0), UInt32(0), UInt32(0)]
+            for k in range(3):
+                var sel = (aux >> 4) if k == 1 else ((aux & 15) if k == 2 else 0)
+                if k == 0 or sel == 0:
+                    var vr = _meshopt_read_vbyte(encoded, data_pos)
+                    if not vr[0]:
+                        return (False, List[UInt32]())
+                    var v = UInt32(Int(last_v) + Int(_unzigzag32(vr[1])))
+                    last_v = v
+                    tri[k] = v
+                else:
+                    tri[k] = vert_fifo[(vert_pos - 1 - sel) & 15]
+                vert_fifo[vert_pos & 15] = tri[k]
+                vert_pos += 1
+            out.append(tri[0]); out.append(tri[1]); out.append(tri[2])
+            edge_fifo_a[edge_pos & 15] = tri[2]; edge_fifo_b[edge_pos & 15] = tri[1]; edge_pos += 1
+            edge_fifo_a[edge_pos & 15] = tri[0]; edge_fifo_b[edge_pos & 15] = tri[2]; edge_pos += 1
+    return (True, out^)
+
+
+def meshopt_decode_filter_octahedral(mut data: List[UInt8], count: Int, stride: Int):
+    """Apply meshopt `OCTAHEDRAL` post-filter in-place on 4-byte (`snorm8x4`) or 8-byte (`snorm16x4`) attributes."""
+    if stride == 4 and len(data) >= count * 4:
+        for i in range(count):
+            var o = i * 4
+            var x = Float32(bitcast[DType.int8](data[o]))
+            var y = Float32(bitcast[DType.int8](data[o + 1]))
+            var one = Float32(bitcast[DType.int8](data[o + 2]))
+            if one == Float32(0.0):
+                one = Float32(127.0)
+            var z = one - abs(x) - abs(y)
+            var t = max(Float32(0.0), -z)
+            x += t if x < Float32(0.0) else -t
+            y += t if y < Float32(0.0) else -t
+            var ln = sqrt(x * x + y * y + z * z)
+            var scale = Float32(127.0) / max(Float32(1.0e-6), ln)
+            data[o] = UInt8(max(-127, min(127, Int(x * scale))) & 0xFF)
+            data[o + 1] = UInt8(max(-127, min(127, Int(y * scale))) & 0xFF)
+            data[o + 2] = UInt8(max(-127, min(127, Int(z * scale))) & 0xFF)
+    elif stride == 8 and len(data) >= count * 8:
+        for i in range(count):
+            var o = i * 8
+            var x = Float32(bitcast[DType.int16](UInt16(data[o]) | (UInt16(data[o + 1]) << 8)))
+            var y = Float32(bitcast[DType.int16](UInt16(data[o + 2]) | (UInt16(data[o + 3]) << 8)))
+            var one = Float32(bitcast[DType.int16](UInt16(data[o + 4]) | (UInt16(data[o + 5]) << 8)))
+            if one == Float32(0.0):
+                one = Float32(32767.0)
+            var z = one - abs(x) - abs(y)
+            var t = max(Float32(0.0), -z)
+            x += t if x < Float32(0.0) else -t
+            y += t if y < Float32(0.0) else -t
+            var ln = sqrt(x * x + y * y + z * z)
+            var scale = Float32(32767.0) / max(Float32(1.0e-6), ln)
+            var ix = UInt16(max(-32767, min(32767, Int(x * scale))) & 0xFFFF)
+            var iy = UInt16(max(-32767, min(32767, Int(y * scale))) & 0xFFFF)
+            var iz = UInt16(max(-32767, min(32767, Int(z * scale))) & 0xFFFF)
+            data[o] = UInt8(ix & 0xFF); data[o + 1] = UInt8((ix >> 8) & 0xFF)
+            data[o + 2] = UInt8(iy & 0xFF); data[o + 3] = UInt8((iy >> 8) & 0xFF)
+            data[o + 4] = UInt8(iz & 0xFF); data[o + 5] = UInt8((iz >> 8) & 0xFF)
+
+
+def meshopt_decode_filter_quaternion(mut data: List[UInt8], count: Int, stride: Int):
+    """Apply meshopt `QUATERNION` post-filter in-place on 8-byte (`snorm16x4`) attributes."""
+    if stride != 8 or len(data) < count * 8:
+        return
+    comptime _INV_SQRT2: Float32 = Float32(0.7071067811865475)
+    for i in range(count):
+        var o = i * 8
+        var i0 = Int(bitcast[DType.int16](UInt16(data[o]) | (UInt16(data[o + 1]) << 8)))
+        var i1 = Int(bitcast[DType.int16](UInt16(data[o + 2]) | (UInt16(data[o + 3]) << 8)))
+        var i2 = Int(bitcast[DType.int16](UInt16(data[o + 4]) | (UInt16(data[o + 5]) << 8)))
+        var i3 = Int(bitcast[DType.int16](UInt16(data[o + 6]) | (UInt16(data[o + 7]) << 8)))
+        var qc = i3 & 3
+        var bits = (i3 >> 2) + 4
+        var denom = Float32(max(1, (1 << (bits - 1)) - 1))
+        var scale = _INV_SQRT2 / denom
+        var a = Float32(i0) * scale
+        var b = Float32(i1) * scale
+        var c = Float32(i2) * scale
+        var w = sqrt(max(Float32(0.0), Float32(1.0) - a * a - b * b - c * c))
+        var qx: Float32; var qy: Float32; var qz: Float32; var qw: Float32
+        if qc == 0:
+            qx = w; qy = a; qz = b; qw = c
+        elif qc == 1:
+            qx = a; qy = w; qz = b; qw = c
+        elif qc == 2:
+            qx = a; qy = b; qz = w; qw = c
+        else:
+            qx = a; qy = b; qz = c; qw = w
+        var sx = UInt16(max(-32767, min(32767, Int(qx * Float32(32767.0)))) & 0xFFFF)
+        var sy = UInt16(max(-32767, min(32767, Int(qy * Float32(32767.0)))) & 0xFFFF)
+        var sz = UInt16(max(-32767, min(32767, Int(qz * Float32(32767.0)))) & 0xFFFF)
+        var sw = UInt16(max(-32767, min(32767, Int(qw * Float32(32767.0)))) & 0xFFFF)
+        data[o] = UInt8(sx & 0xFF); data[o + 1] = UInt8((sx >> 8) & 0xFF)
+        data[o + 2] = UInt8(sy & 0xFF); data[o + 3] = UInt8((sy >> 8) & 0xFF)
+        data[o + 4] = UInt8(sz & 0xFF); data[o + 5] = UInt8((sz >> 8) & 0xFF)
+        data[o + 6] = UInt8(sw & 0xFF); data[o + 7] = UInt8((sw >> 8) & 0xFF)
+
+
+def meshopt_decode_filter_exponential(mut data: List[UInt8], count: Int, stride: Int):
+    """Apply meshopt `EXPONENTIAL` post-filter in-place on 4-byte-aligned float32 attributes."""
+    if stride <= 0 or (stride % 4) != 0 or len(data) < count * stride:
+        return
+    var words = count * (stride // 4)
+    for wi in range(words):
+        var o = wi * 4
+        var v = (
+            UInt32(data[o])
+            | (UInt32(data[o + 1]) << 8)
+            | (UInt32(data[o + 2]) << 16)
+            | (UInt32(data[o + 3]) << 24)
+        )
+        var exp_s = Int(bitcast[DType.int8](UInt8((v >> 24) & 0xFF)))
+        var mant = Int(v & 0xFFFFFF)
+        if (mant & 0x800000) != 0:
+            mant -= 0x1000000
+        var fval = Float32(mant)
+        if exp_s > 0:
+            var k = 0
+            while k < exp_s and k < 64:
+                fval *= Float32(2.0)
+                k += 1
+        elif exp_s < 0:
+            var k = 0
+            while k < -exp_s and k < 64:
+                fval *= Float32(0.5)
+                k += 1
+        var fbits = bitcast[DType.uint32](fval)
+        data[o] = UInt8(fbits & 0xFF)
+        data[o + 1] = UInt8((fbits >> 8) & 0xFF)
+        data[o + 2] = UInt8((fbits >> 16) & 0xFF)
+        data[o + 3] = UInt8((fbits >> 24) & 0xFF)
+
+
+def decode_meshopt_buffer_view(
+    document: JsonDocument,
+    view_index: Int,
+    binary: List[UInt8],
+) -> Tuple[Bool, List[UInt8]]:
+    """Decode a glTF bufferView carrying `EXT_meshopt_compression` (or `KHR_meshopt_compression`)."""
+    var views = document.object_get(document.root, "bufferViews")
+    var view = document.at(views, view_index)
+    if view < 0:
+        return (False, List[UInt8]())
+    var exts = document.object_get(view, "extensions")
+    if exts < 0:
+        return (False, List[UInt8]())
+    var mext = document.object_get(exts, "EXT_meshopt_compression")
+    if mext < 0:
+        mext = document.object_get(exts, "KHR_meshopt_compression")
+    if mext < 0:
+        return (False, List[UInt8]())
+
+    var off = document.integer(document.object_get(mext, "byteOffset"), 0)
+    var blen = document.integer(document.object_get(mext, "byteLength"), 0)
+    var stride = document.integer(document.object_get(mext, "byteStride"), 0)
+    var count = document.integer(document.object_get(mext, "count"), 0)
+    var mode = document.text(document.object_get(mext, "mode"))
+    var filt = document.text(document.object_get(mext, "filter"))
+    if off < 0 or blen <= 0 or off + blen > len(binary) or count <= 0:
+        return (False, List[UInt8]())
+
+    var slice = List[UInt8](capacity=blen)
+    for i in range(blen):
+        slice.append(binary[off + i])
+
+    if mode == "ATTRIBUTES":
+        var dec = meshopt_decode_vertex_buffer(slice, count, stride)
+        if not dec[0]:
+            return (False, List[UInt8]())
+        var out = dec[1].copy()
+        if filt == "OCTAHEDRAL":
+            meshopt_decode_filter_octahedral(out, count, stride)
+        elif filt == "QUATERNION":
+            meshopt_decode_filter_quaternion(out, count, stride)
+        elif filt == "EXPONENTIAL":
+            meshopt_decode_filter_exponential(out, count, stride)
+        return (True, out^)
+    if mode == "TRIANGLES":
+        var dec = meshopt_decode_index_buffer(slice, count)
+        if not dec[0]:
+            return (False, List[UInt8]())
+        var isz = 2 if stride == 2 else 4
+        var out = List[UInt8](capacity=count * isz)
+        for i in range(count):
+            var v = dec[1][i]
+            out.append(UInt8(v & UInt32(0xFF)))
+            out.append(UInt8((v >> UInt32(8)) & UInt32(0xFF)))
+            if isz == 4:
+                out.append(UInt8((v >> UInt32(16)) & UInt32(0xFF)))
+                out.append(UInt8((v >> UInt32(24)) & UInt32(0xFF)))
+        return (True, out^)
+    if mode == "INDICES":
+        var dec = meshopt_decode_index_sequence(slice, count)
+        if not dec[0]:
+            return (False, List[UInt8]())
+        var isz = 2 if stride == 2 else 4
+        var out = List[UInt8](capacity=count * isz)
+        for i in range(count):
+            var v = dec[1][i]
+            out.append(UInt8(v & UInt32(0xFF)))
+            out.append(UInt8((v >> UInt32(8)) & UInt32(0xFF)))
+            if isz == 4:
+                out.append(UInt8((v >> UInt32(16)) & UInt32(0xFF)))
+                out.append(UInt8((v >> UInt32(24)) & UInt32(0xFF)))
+        return (True, out^)
+    return (False, List[UInt8]())

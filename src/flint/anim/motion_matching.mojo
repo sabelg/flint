@@ -13,12 +13,15 @@ Upgrades in Flint v4 (100% backward-compatible with `NeonDrift` & v3 callers):
 4. `bake_clip_features` automatic indexer extracting local-frame trajectory, foot,
    and root/hip linear & angular velocity features from `NativeModel` animations.
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import sqrt, min, max, abs, floor, isfinite
 from flint.core.detmath import det_sin, det_cos, det_atan2, PI
 from flint.core.math import Vec3
 from flint.assets.model import NativeModel
+from flint.anim.animator import Animator
+from flint.anim.inertialize import spring_damper_exact_f32, spring_damper_exact_vec3
 from flint.anim.pose import Pose, SkeletonInstance, sample_pose, det_quat_to_scaled_angle
+from flint.ecs.world import Component, STORAGE_TABLE, comp_hash64
 
 comptime STANCE_ANY: Int = -1
 comptime STANCE_GROUND: Int = 0
@@ -141,6 +144,15 @@ struct MotionFrame(Copyable, ImplicitlyCopyable, Movable):
         self.feature = feature
 
 
+@fieldwise_init
+struct _ClipFrameSpan(Copyable, ImplicitlyCopyable, Movable):
+    var start_idx: Int
+    var count: Int
+    var first_time: Float32
+    var inv_dt: Float32
+    var uniform: Bool
+
+
 struct MotionDatabase(Copyable, Movable):
     var frames: List[MotionFrame]
     var weight_pos: Float32
@@ -162,6 +174,8 @@ struct MotionDatabase(Copyable, Movable):
     var chunk_starts: List[Int]
     var chunk_ends: List[Int]
     var chunk_stance_masks: List[UInt32]
+    # O(1) indexed clip-time continuation lookup (clip_index -> frame span)
+    var clip_spans: Dict[Int, _ClipFrameSpan]
 
     def __init__(out self):
         self.frames = List[MotionFrame]()
@@ -182,6 +196,7 @@ struct MotionDatabase(Copyable, Movable):
         self.chunk_starts = List[Int]()
         self.chunk_ends = List[Int]()
         self.chunk_stance_masks = List[UInt32]()
+        self.clip_spans = Dict[Int, _ClipFrameSpan]()
 
     def add_frame(mut self, clip: Int, frame: Int, time_s: Float32, feature: MotionFeature):
         var clean = feature
@@ -353,6 +368,40 @@ struct MotionDatabase(Copyable, Movable):
                     if val > self.chunk_maxs[c_base + d]:
                         self.chunk_maxs[c_base + d] = val
             self.chunk_stance_masks[c] = mask
+
+        # Build O(1) indexed clip-time continuation table for contiguous clips
+        self.clip_spans.clear()
+        var i_span = 0
+        while i_span < n:
+            var c_id = self.frames[i_span].clip_index
+            var start_i = i_span
+            while i_span < n and self.frames[i_span].clip_index == c_id:
+                i_span += 1
+            var cnt = i_span - start_i
+            if c_id in self.clip_spans:
+                # Non-contiguous clip segments: mark non-uniform so binary/fallback handles it
+                try:
+                    var prev_sp = self.clip_spans[c_id]
+                    prev_sp.uniform = False
+                    self.clip_spans[c_id] = prev_sp
+                except:
+                    pass
+            else:
+                var t0 = self.frames[start_i].time_seconds
+                var inv_dt = Float32(0.0)
+                var is_unif = cnt >= 2
+                if cnt >= 2:
+                    var dt0 = self.frames[start_i + 1].time_seconds - t0
+                    if dt0 > Float32(1.0e-5):
+                        inv_dt = Float32(1.0) / dt0
+                        for k in range(start_i + 1, start_i + cnt):
+                            var expected = t0 + Float32(k - start_i) * dt0
+                            if abs(self.frames[k].time_seconds - expected) > dt0 * Float32(0.25):
+                                is_unif = False
+                                break
+                    else:
+                        is_unif = False
+                self.clip_spans[c_id] = _ClipFrameSpan(start_i, cnt, t0, inv_dt, is_unif)
 
         self.is_finalized = True
 
@@ -528,15 +577,36 @@ struct MotionDatabase(Copyable, Movable):
         return (best_clip, best_time, best_cost)
 
     def continuation_frame(self, cur_clip: Int, cur_time: Float32, exclude_window: Float32) -> Int:
+        """O(1) indexed clip-time continuation lookup when finalized (with O(log N)/fallback)."""
+        if cur_clip < 0 or len(self.frames) == 0:
+            return -1
+        var nearest_dt = max(Float32(0.05), exclude_window)
+        if self.is_finalized and cur_clip in self.clip_spans:
+            try:
+                var sp = self.clip_spans[cur_clip]
+                if sp.uniform and sp.count > 0 and sp.inv_dt > Float32(0.0):
+                    var est = Int(floor((cur_time - sp.first_time) * sp.inv_dt + Float32(0.5)))
+                    var clamped = max(0, min(sp.count - 1, est))
+                    var best_idx = -1
+                    var best_dt = nearest_dt
+                    var lo = max(0, clamped - 2)
+                    var hi = min(sp.count - 1, clamped + 2)
+                    for offset in range(lo, hi + 1):
+                        var idx = sp.start_idx + offset
+                        var d_abs = abs(self.frames[idx].time_seconds - cur_time)
+                        if d_abs <= best_dt:
+                            best_dt = d_abs
+                            best_idx = idx
+                    return best_idx
+            except:
+                pass
         var cont_idx = -1
-        if cur_clip >= 0:
-            var nearest_dt = max(Float32(0.05), exclude_window)
-            for i in range(len(self.frames)):
-                if self.frames[i].clip_index == cur_clip:
-                    var dt_abs = abs(self.frames[i].time_seconds - cur_time)
-                    if dt_abs <= nearest_dt:
-                        nearest_dt = dt_abs
-                        cont_idx = i
+        for i in range(len(self.frames)):
+            if self.frames[i].clip_index == cur_clip:
+                var dt_abs = abs(self.frames[i].time_seconds - cur_time)
+                if dt_abs <= nearest_dt:
+                    nearest_dt = dt_abs
+                    cont_idx = i
         return cont_idx
 
     def excludes_frame(self, idx: Int, cur_clip: Int, cur_time: Float32, cont_idx: Int, window: Float32) -> Bool:
@@ -766,3 +836,391 @@ struct MotionDatabase(Copyable, Movable):
                     feat.traj_facing_800 = rel_yaw
 
             self.add_frame(clip_index, k, t0, feat)
+
+
+# =========================================================================
+# Live Runtime `MotionMatchingController` & ECS Component
+# =========================================================================
+
+@fieldwise_init
+struct MotionMatchFootLock(Copyable, ImplicitlyCopyable, Movable):
+    var hip_node: Int
+    var knee_node: Int
+    var ankle_node: Int
+    var locked: Bool
+    var locked_pos_model: Vec3
+    var lock_weight: Float32
+    var prev_pos_model: Vec3
+    var has_prev: Bool
+
+    @staticmethod
+    def make(hip: Int, knee: Int, ankle: Int) -> Self:
+        return Self(
+            hip_node=hip,
+            knee_node=knee,
+            ankle_node=ankle,
+            locked=False,
+            locked_pos_model=Vec3(),
+            lock_weight=Float32(0.0),
+            prev_pos_model=Vec3(),
+            has_prev=False,
+        )
+
+
+struct MotionMatchingController(Copyable, Movable):
+    """Live runtime Motion Matching locomotion controller:
+    - Critically-damped spring trajectory predictor synthesizing `+200/+400/+800ms`
+      local positions and facing angles from desired velocity & heading.
+    - Live `SkeletonInstance` pose-feature extractor (foot positions/velocities,
+      hip linear & angular velocity).
+    - Configurable search cadence, cost weights, direct clip-hopping with Bollo
+      quintic inertialization, and two-bone foot-contact locking."""
+    var hip_node: Int
+    var left_foot_node: Int
+    var right_foot_node: Int
+    var left_leg: MotionMatchFootLock
+    var right_leg: MotionMatchFootLock
+    var enable_foot_lock: Bool
+    var foot_lock_speed_thresh: Float32
+    var foot_lock_max_height: Float32
+    var search_interval_s: Float32
+    var search_timer: Float32
+    var continuing_bias: Float32
+    var exclude_window: Float32
+    var inertial_halflife: Float32
+    var vel_halflife: Float32
+    var rot_halflife: Float32
+    var stance_tag: Int
+    var current_vel_world: Vec3
+    var current_acc_world: Vec3
+    var current_facing_rad: Float32
+    var current_ang_vel_y: Float32
+    var current_clip: Int
+    var current_time: Float32
+    var last_matched_frame: Int
+    var last_query: MotionFeature
+    var hops_count: Int
+    var searches_count: Int
+    var _prev_hip_pos: Vec3
+    var _prev_hip_yaw: Float32
+    var _has_prev_pose: Bool
+
+    def __init__(
+        out self,
+        hip_node: Int = 0,
+        left_foot_node: Int = -1,
+        right_foot_node: Int = -1,
+    ):
+        self.hip_node = hip_node
+        self.left_foot_node = left_foot_node
+        self.right_foot_node = right_foot_node
+        self.left_leg = MotionMatchFootLock.make(-1, -1, left_foot_node)
+        self.right_leg = MotionMatchFootLock.make(-1, -1, right_foot_node)
+        self.enable_foot_lock = True
+        self.foot_lock_speed_thresh = Float32(0.35)
+        self.foot_lock_max_height = Float32(0.16)
+        self.search_interval_s = Float32(0.08)
+        self.search_timer = Float32(1.0)
+        self.continuing_bias = Float32(0.08)
+        self.exclude_window = Float32(0.12)
+        self.inertial_halflife = Float32(0.08)
+        self.vel_halflife = Float32(0.20)
+        self.rot_halflife = Float32(0.16)
+        self.stance_tag = STANCE_GROUND
+        self.current_vel_world = Vec3()
+        self.current_acc_world = Vec3()
+        self.current_facing_rad = Float32(0.0)
+        self.current_ang_vel_y = Float32(0.0)
+        self.current_clip = -1
+        self.current_time = Float32(0.0)
+        self.last_matched_frame = -1
+        self.last_query = MotionFeature()
+        self.hops_count = 0
+        self.searches_count = 0
+        self._prev_hip_pos = Vec3()
+        self._prev_hip_yaw = Float32(0.0)
+        self._has_prev_pose = False
+
+    def configure_legs(
+        mut self,
+        l_hip: Int,
+        l_knee: Int,
+        l_ankle: Int,
+        r_hip: Int,
+        r_knee: Int,
+        r_ankle: Int,
+    ):
+        self.left_foot_node = l_ankle
+        self.right_foot_node = r_ankle
+        self.left_leg = MotionMatchFootLock.make(l_hip, l_knee, l_ankle)
+        self.right_leg = MotionMatchFootLock.make(r_hip, r_knee, r_ankle)
+
+    def predict_trajectory(
+        self,
+        desired_vel_world: Vec3,
+        desired_facing_rad: Float32,
+        mut out_feature: MotionFeature,
+    ):
+        """Synthesizes `+200/+400/+800ms` root-local trajectory positions & facing angles
+        by integrating critically damped springs (`spring_damper_exact_*`)."""
+        var cur_yaw = self.current_facing_rad
+        var cy = det_cos(-cur_yaw)
+        var sy = det_sin(-cur_yaw)
+
+        var sim_pos = Vec3()
+        var sim_vel = self.current_vel_world
+        var sim_acc = self.current_acc_world
+        var sim_yaw = Float32(0.0)
+        var sim_ang_v = self.current_ang_vel_y
+        var target_rel_yaw = _wrap_signed_angle(desired_facing_rad - cur_yaw)
+
+        # Integrate in 50ms substeps up to 800ms (16 steps)
+        comptime SUB_DT: Float32 = 0.05
+        for step_i in range(1, 17):
+            var sv = spring_damper_exact_vec3(sim_vel, sim_acc, desired_vel_world, self.vel_halflife, SUB_DT)
+            sim_vel = sv[0]
+            sim_acc = sv[1]
+            sim_pos = sim_pos + sim_vel * SUB_DT
+
+            var sr = spring_damper_exact_f32(sim_yaw, sim_ang_v, target_rel_yaw, self.rot_halflife, SUB_DT)
+            sim_yaw = sr[0]
+            sim_ang_v = sr[1]
+
+            if step_i == 4 or step_i == 8 or step_i == 16:
+                var lp = Vec3(
+                    sim_pos.x * cy + sim_pos.z * sy,
+                    sim_pos.y,
+                    -sim_pos.x * sy + sim_pos.z * cy,
+                )
+                var ry = _wrap_signed_angle(sim_yaw)
+                if step_i == 4:
+                    out_feature.traj_pos_200 = lp
+                    out_feature.traj_facing_200 = ry
+                elif step_i == 8:
+                    out_feature.traj_pos_400 = lp
+                    out_feature.traj_facing_400 = ry
+                else:
+                    out_feature.traj_pos_800 = lp
+                    out_feature.traj_facing_800 = ry
+
+    def extract_live_feature(
+        mut self,
+        skel: SkeletonInstance,
+        dt: Float32,
+        mut out_feature: MotionFeature,
+    ):
+        """Extracts root-heading-local foot positions/velocities and hip linear/angular
+        velocity directly from the live `SkeletonInstance`."""
+        out_feature.stance_tag = self.stance_tag
+        if skel.node_count == 0:
+            return
+        var hip = self.hip_node if (self.hip_node >= 0 and self.hip_node < skel.node_count) else 0
+        var p_hip = skel.global_position(hip)
+        var q_hip = skel.global_rotation(hip)
+        var fwd = q_hip.rotate(Vec3(0.0, 0.0, 1.0))
+        var yaw = det_atan2(fwd.x, fwd.z) if (fwd.x * fwd.x + fwd.z * fwd.z > Float32(1.0e-8)) else Float32(0.0)
+        var cy = det_cos(-yaw)
+        var sy = det_sin(-yaw)
+        var inv_dt = Float32(1.0) / max(Float32(1.0e-4), dt)
+
+        if self.left_foot_node >= 0 and self.left_foot_node < skel.node_count:
+            var pl = skel.global_position(self.left_foot_node) - p_hip
+            var l_local = Vec3(pl.x * cy + pl.z * sy, pl.y, -pl.x * sy + pl.z * cy)
+            if self.left_leg.has_prev:
+                out_feature.left_foot_vel = (l_local - self.left_leg.prev_pos_model) * inv_dt
+            else:
+                out_feature.left_foot_vel = Vec3()
+            out_feature.left_foot_pos = l_local
+
+        if self.right_foot_node >= 0 and self.right_foot_node < skel.node_count:
+            var pr = skel.global_position(self.right_foot_node) - p_hip
+            var r_local = Vec3(pr.x * cy + pr.z * sy, pr.y, -pr.x * sy + pr.z * cy)
+            if self.right_leg.has_prev:
+                out_feature.right_foot_vel = (r_local - self.right_leg.prev_pos_model) * inv_dt
+            else:
+                out_feature.right_foot_vel = Vec3()
+            out_feature.right_foot_pos = r_local
+
+        var ctrl_vel_local = Vec3(
+            self.current_vel_world.x * cy + self.current_vel_world.z * sy,
+            self.current_vel_world.y,
+            -self.current_vel_world.x * sy + self.current_vel_world.z * cy,
+        )
+        if self._has_prev_pose:
+            var vh_w = (p_hip - self._prev_hip_pos) * inv_dt
+            var vh_local = Vec3(vh_w.x * cy + vh_w.z * sy, vh_w.y, -vh_w.x * sy + vh_w.z * cy)
+            out_feature.hip_vel = Vec3(
+                ctrl_vel_local.x + vh_local.x,
+                vh_local.y if abs(vh_local.y) > Float32(1.0e-4) else ctrl_vel_local.y,
+                ctrl_vel_local.z + vh_local.z,
+            )
+            var dyaw = _wrap_signed_angle(yaw - self._prev_hip_yaw) * inv_dt
+            out_feature.ang_vel = Vec3(Float32(0.0), self.current_ang_vel_y + dyaw, Float32(0.0))
+        else:
+            out_feature.hip_vel = ctrl_vel_local
+            out_feature.ang_vel = Vec3(Float32(0.0), self.current_ang_vel_y, Float32(0.0))
+
+        self._prev_hip_pos = p_hip
+        self._prev_hip_yaw = yaw
+        self._has_prev_pose = True
+
+    @staticmethod
+    def _apply_foot_lock(
+        mut leg: MotionMatchFootLock,
+        speed_thresh: Float32,
+        max_height: Float32,
+        mut skel: SkeletonInstance,
+        model: NativeModel,
+        dt: Float32,
+        ground_y_model: Float32,
+    ):
+        if leg.ankle_node < 0 or leg.ankle_node >= skel.node_count:
+            return
+        var ankle_pos = skel.global_position(leg.ankle_node)
+        var speed = Float32(0.0)
+        if leg.has_prev and dt > Float32(1.0e-5):
+            speed = (ankle_pos - leg.prev_pos_model).length() / dt
+        var near_ground = ankle_pos.y <= ground_y_model + max_height
+        var want_lock = near_ground and speed <= speed_thresh
+        if want_lock and not leg.locked:
+            leg.locked = True
+            leg.locked_pos_model = Vec3(ankle_pos.x, max(ground_y_model, ankle_pos.y), ankle_pos.z)
+        elif not want_lock:
+            leg.locked = False
+
+        var target_w = Float32(1.0) if leg.locked else Float32(0.0)
+        var step_w = min(Float32(1.0), dt / Float32(0.06))
+        if leg.lock_weight < target_w:
+            leg.lock_weight = min(target_w, leg.lock_weight + step_w)
+        else:
+            leg.lock_weight = max(target_w, leg.lock_weight - step_w)
+
+        if leg.lock_weight > Float32(0.01) and leg.hip_node >= 0 and leg.knee_node >= 0:
+            var pole = skel.global_position(leg.knee_node) + Vec3(Float32(0.0), Float32(0.0), Float32(0.25))
+            skel.solve_two_bone(
+                leg.hip_node,
+                leg.knee_node,
+                leg.ankle_node,
+                leg.locked_pos_model,
+                pole,
+                model,
+                leg.lock_weight,
+            )
+        leg.prev_pos_model = skel.global_position(leg.ankle_node)
+        leg.has_prev = True
+
+    def update(
+        mut self,
+        db: MotionDatabase,
+        mut animator: Animator,
+        mut skel: SkeletonInstance,
+        model: NativeModel,
+        handle: Int,
+        desired_vel_world: Vec3,
+        desired_facing_rad: Float32,
+        dt: Float32,
+        ground_y_model: Float32 = Float32(0.0),
+        force_search: Bool = False,
+    ) -> Bool:
+        """Runs one live Motion Matching tick:
+        1. Advances velocity/facing springs and search timer.
+        2. Predicts future trajectory + extracts live skeleton pose features.
+        3. Queries `MotionDatabase.query_inertial` and triggers direct clip-hopping
+           with Bollo quintic inertialization inside `Animator`.
+        4. Evaluates `Animator` into `skel` and applies two-bone foot-contact locking.
+        Returns `True` if a clip/time hop occurred on this tick."""
+        var safe_dt = max(Float32(1.0e-5), dt)
+        var sv = spring_damper_exact_vec3(
+            self.current_vel_world, self.current_acc_world, desired_vel_world, self.vel_halflife, safe_dt
+        )
+        self.current_vel_world = sv[0]
+        self.current_acc_world = sv[1]
+
+        var rel_target = _wrap_signed_angle(desired_facing_rad - self.current_facing_rad)
+        var sr = spring_damper_exact_f32(Float32(0.0), self.current_ang_vel_y, rel_target, self.rot_halflife, safe_dt)
+        self.current_facing_rad = _wrap_signed_angle(self.current_facing_rad + sr[0])
+        self.current_ang_vel_y = sr[1]
+
+        self.search_timer += safe_dt
+        var hopped = False
+
+        if db.count() > 0 and (force_search or self.current_clip < 0 or self.search_timer >= self.search_interval_s):
+            self.search_timer = Float32(0.0)
+            var query = MotionFeature()
+            self.extract_live_feature(skel, safe_dt, query)
+            self.predict_trajectory(desired_vel_world, desired_facing_rad, query)
+            self.last_query = query
+
+            var cont_idx = db.continuation_frame(self.current_clip, self.current_time, self.exclude_window)
+            var best_idx = db.query_inertial(
+                query,
+                self.current_clip,
+                self.current_time,
+                self.continuing_bias,
+                self.exclude_window,
+            )
+            self.searches_count += 1
+            if best_idx >= 0 and best_idx < db.count():
+                ref chosen = db.frames[best_idx]
+                self.last_matched_frame = best_idx
+                var is_hop = (
+                    self.current_clip < 0
+                    or best_idx != cont_idx
+                    and (chosen.clip_index != self.current_clip or abs(chosen.time_seconds - self.current_time) > self.exclude_window)
+                )
+                if is_hop:
+                    self.current_clip = chosen.clip_index
+                    self.current_time = chosen.time_seconds
+                    animator.request_direct_clip_hop(
+                        chosen.clip_index, chosen.time_seconds, self.inertial_halflife
+                    )
+                    self.hops_count += 1
+                    hopped = True
+
+        animator.update(model, handle, safe_dt)
+        if animator.override_active:
+            self.current_clip = animator.override_clip
+            self.current_time = animator.clip_time
+        else:
+            self.current_clip = animator.clip_of_state()
+            self.current_time = animator.clip_time
+
+        animator.apply_to_skeleton(skel, model)
+        if self.enable_foot_lock:
+            Self._apply_foot_lock(
+                self.left_leg, self.foot_lock_speed_thresh, self.foot_lock_max_height, skel, model, safe_dt, ground_y_model
+            )
+            Self._apply_foot_lock(
+                self.right_leg, self.foot_lock_speed_thresh, self.foot_lock_max_height, skel, model, safe_dt, ground_y_model
+            )
+        return hopped
+
+
+struct MotionMatchingComponent(Component, Copyable, Movable):
+    """ECS component attaching a live `MotionMatchingController` + `MotionDatabase`
+    to an animated character entity."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.MotionMatchingComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var controller: MotionMatchingController
+    var database: MotionDatabase
+    var desired_vel_world: Vec3
+    var desired_facing_rad: Float32
+    var ground_y_model: Float32
+    var enabled: Bool
+
+    def __init__(out self):
+        self.controller = MotionMatchingController()
+        self.database = MotionDatabase()
+        self.desired_vel_world = Vec3()
+        self.desired_facing_rad = Float32(0.0)
+        self.ground_y_model = Float32(0.0)
+        self.enabled = True
+
+    def __init__(out self, *, copy: Self):
+        self.controller = copy.controller.copy()
+        self.database = copy.database.copy()
+        self.desired_vel_world = copy.desired_vel_world
+        self.desired_facing_rad = copy.desired_facing_rad
+        self.ground_y_model = copy.ground_y_model
+        self.enabled = copy.enabled

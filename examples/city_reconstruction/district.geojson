@@ -1,0 +1,8 @@
+{"type":"FeatureCollection","source":"Authored Flint test block in local east/south metres","features":[
+{"type":"Feature","id":"exchange","properties":{"name":"Exchange Hall","usage":"mercantile","levels":2,"height":7.4},"geometry":{"type":"Polygon","coordinates":[[[0,0],[12,0],[12,7],[8,7],[8,10],[0,10],[0,0]]]}},
+{"type":"Feature","id":"copper","properties":{"name":"Copper Works","usage":"mercantile","levels":3,"height":10.8},"geometry":{"type":"Polygon","coordinates":[[[16,1],[27,0],[28,9],[17,9],[16,1]]]}},
+{"type":"Feature","id":"garden","properties":{"name":"Garden Court","usage":"residential","levels":2,"height":7},"geometry":{"type":"Polygon","coordinates":[[[4,17],[22,17],[22,29],[4,29],[4,17]],[[11,21],[11,25],[15,25],[15,21],[11,21]]]}},
+{"type":"Feature","id":"passage","properties":{"highway":"pedestrian","width":4},"geometry":{"type":"LineString","coordinates":[[-3,13],[17,13],[30,12]]}},
+{"type":"Feature","id":"light","properties":{"highway":"street_lamp"},"geometry":{"type":"Point","coordinates":[13,15.5]}},
+{"type":"Feature","id":"seat","properties":{"amenity":"bench"},"geometry":{"type":"Point","coordinates":[16,15.6]}}
+]}

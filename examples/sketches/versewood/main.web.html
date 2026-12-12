@@ -1,0 +1,571 @@
+<style>
+  body {
+    margin: 0;
+    background: #84947b;
+  }
+  body > canvas {
+    touch-action: none !important;
+    background: linear-gradient(#f3dcbd, #c5ccc3 46%, #9caf9c) !important;
+    filter: brightness(1.1) saturate(1.12);
+  }
+  body > h1,
+  body > footer {
+    display: none;
+  }
+  #versewood {
+    --paper: #fff6dc;
+    --ink: #28392f;
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    color: var(--paper);
+    font:
+      16px/1.4 system-ui,
+      sans-serif;
+    background: linear-gradient(
+      180deg,
+      #142b3175 0%,
+      transparent 24%,
+      transparent 70%,
+      #182b2699 100%
+    );
+  }
+  #versewood * {
+    box-sizing: border-box;
+  }
+  #versewood [hidden] {
+    display: none !important;
+  }
+  #versewood a,
+  #versewood button {
+    pointer-events: auto;
+  }
+  #versewood header {
+    position: absolute;
+    left: clamp(18px, 4vw, 65px);
+    right: clamp(18px, 4vw, 65px);
+    top: max(18px, env(safe-area-inset-top));
+    display: flex;
+    justify-content: space-between;
+    align-items: start;
+  }
+  #versewood a {
+    font-size: 14px;
+    color: #fff7df;
+    text-decoration: none;
+    letter-spacing: 0.03em;
+    border-bottom: 1px solid #fff7df88;
+  }
+  #versewood h2 {
+    font:
+      italic normal clamp(36px, 5vw, 76px) / 1.08 Georgia,
+      serif;
+    letter-spacing: -0.065em;
+    margin: 0.12em 0 0;
+    text-shadow: 0 2px 13px #1d362755;
+  }
+  #versewood button {
+    padding: 0.7rem 1rem;
+    border: 1px solid #d8dbc2a1;
+    border-radius: 2px;
+    color: var(--paper);
+    background: #223e38dc;
+    font:
+      500 14px/1.25 system-ui,
+      sans-serif;
+  }
+  #versewood button:hover,
+  #versewood button:focus-visible {
+    background: #38544a;
+  }
+  #versewood button:focus-visible,
+  #versewood a:focus-visible {
+    outline: 3px solid #ffd898;
+    outline-offset: 3px;
+  }
+  #versewood #walkcue {
+    position: absolute;
+    left: clamp(18px, 4vw, 65px);
+    bottom: max(23px, env(safe-area-inset-bottom));
+    max-width: min(85vw, 600px);
+    text-shadow:
+      0 1px 3px #20382e,
+      0 2px 12px #1b3525;
+  }
+  #versewood #bearing {
+    display: flex;
+    align-items: center;
+    gap: 0.62rem;
+    font:
+      normal clamp(20px, 2.3vw, 32px) / 1.15 Georgia,
+      serif;
+  }
+  #versewood #compass {
+    font:
+      24px/1 system-ui,
+      sans-serif;
+    display: inline-block;
+    color: #ffe3a0;
+    width: 1em;
+    text-align: center;
+  }
+  #versewood #instructions {
+    display: block;
+    margin-top: 7px;
+    font-size: 14px;
+    color: #f7f3de;
+  }
+  #versewood #line {
+    position: absolute;
+    bottom: 19%;
+    left: 50%;
+    transform: translateX(-50%);
+    text-align: center;
+    width: max-content;
+    max-width: 85%;
+    padding: 7px 18px;
+    color: #fff6de;
+    background: #213932cd;
+    font:
+      italic 21px/1.4 Georgia,
+      serif;
+    border-radius: 2px;
+    opacity: 0;
+    transition: opacity 0.35s;
+  }
+  #versewood #seed {
+    position: absolute;
+    color: #fff9dd;
+    text-shadow:
+      0 1px 4px #344638,
+      0 1px 8px #344638;
+    font:
+      italic 18px/1 Georgia,
+      serif;
+    transform: translate(-50%, -100%);
+    white-space: nowrap;
+  }
+  #versewood #stick {
+    position: fixed;
+    width: 75px;
+    height: 75px;
+    transform: translate(-50%, -50%);
+    border: 1px solid #f1edccbd;
+    border-radius: 50%;
+    background: #253c3373;
+  }
+  #versewood #stick i {
+    position: absolute;
+    left: 24px;
+    top: 24px;
+    width: 25px;
+    height: 25px;
+    border-radius: 50%;
+    background: #fff0cb;
+  }
+  #versewood #book {
+    position: absolute;
+    inset: 0;
+    pointer-events: auto;
+    display: grid;
+    place-items: center;
+    padding: 20px;
+    background: #192c2c8a;
+  }
+  #versewood article {
+    max-height: 90dvh;
+    overflow: auto;
+    width: min(430px, 100%);
+    background: #f8efda;
+    color: #34473c;
+    padding: clamp(24px, 5vw, 44px);
+    border-top: 4px solid #b77455;
+    box-shadow: 0 12px 70px #172b3070;
+  }
+  #versewood h3 {
+    font:
+      italic normal clamp(39px, 7vw, 58px) / 1 Georgia,
+      serif;
+    letter-spacing: -0.055em;
+    margin: 0 0 22px;
+  }
+  #versewood ol {
+    padding: 0;
+    list-style: none;
+    margin: 0 0 24px;
+    white-space: normal;
+    font:
+      normal 20px/1.5 Georgia,
+      serif;
+  }
+  #versewood ol li + li {
+    margin-top: 9px;
+  }
+  #versewood #book button {
+    background: #31483b;
+  }
+  #versewood #book .buttons {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  @media (max-width: 540px) {
+    #versewood {
+      background: linear-gradient(
+        180deg,
+        #142b3180,
+        transparent 25%,
+        transparent 72%,
+        #182b26b8
+      );
+    }
+    #versewood #line {
+      font-size: 18px;
+      bottom: 22%;
+    }
+    #versewood #bearing {
+      font-size: 22px;
+    }
+    #versewood h2 {
+      font-size: 46px;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #versewood #line {
+      transition: none;
+    }
+  }
+
+#versewood {--paper:#fff5d8}
+#versewood header > div {border-left:2px solid #efcf82;padding-left:12px}
+#versewood h2 {letter-spacing:-.055em}
+#versewood #walkcue {border-left:2px solid #ebcc85;padding:5px 12px;background:linear-gradient(90deg,#1a342eca,transparent)}
+#versewood #notebook,#versewood #book button {border-radius:15px 2px 15px 2px;border-color:#dbbd7a;background:#203c33;color:#fff1cb}
+#versewood #book article {color:#253b33;background:repeating-linear-gradient(0deg,#eadfba08 0 2px,#fff6dc22 2px 4px),#eee5c6;border:1px solid #bba982;border-radius:3px 21px 3px 3px;box-shadow:inset 6px 0 #a49b73,inset 9px 0 #f6efda,0 13px 35px #16332d65}
+#versewood #line {border-bottom:1px solid #d3b87b}
+
+</style>
+<section id="versewood" aria-label="Versewood">
+  <header>
+    <div>
+      <a href="./">Flint Art Gallery</a>
+      <h2>Versewood</h2>
+    </div>
+    <button id="notebook" disabled>Field notes</button>
+  </header>
+  <span id="seed" hidden></span>
+  <div id="walkcue">
+    <div id="bearing">
+      <span id="compass" aria-hidden="true">↑</span
+      ><span id="trail">Entering the grove…</span>
+    </div>
+    <span id="instructions"></span>
+  </div>
+  <p id="line" aria-live="polite"></p>
+  <div id="stick" hidden><i></i></div>
+  <section
+    id="book"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="poemTitle"
+    hidden
+  >
+    <article>
+      <h3 id="poemTitle">Field notes</h3>
+      <ol id="verses"></ol>
+      <div class="buttons">
+        <button id="closeNotes">Back to the grove</button
+        ><button id="replay" hidden>Walk again</button>
+      </div>
+    </article>
+  </section>
+</section>
+<script>
+  window.flintPresentation = {
+    retainFrame: true,
+    maxPixelRatio: 1.4,
+    atmosphere: { color: [0.68, 0.76, 0.69], density: 0.013 },
+    mount({ canvas, control, read, setView, project, resume }) {
+      const ui = document.getElementById("versewood"),
+        el = (id) => ui.querySelector("#" + id);
+      const groves = [
+        {
+          x: -4.4,
+          z: 2.2,
+          word: "Ember",
+          line: "An ember sleeps in the poppy’s cup.",
+        },
+        {
+          x: 2.4,
+          z: -5.8,
+          word: "Hush",
+          line: "Hush gathers gold in the forks of the birch.",
+        },
+        {
+          x: 8,
+          z: 1.5,
+          word: "Drift",
+          line: "One wing drifts across the sleeping pool.",
+        },
+      ];
+      const keyboard = new Set(),
+        moves = new Set([
+          "ArrowLeft",
+          "KeyA",
+          "ArrowRight",
+          "KeyD",
+          "ArrowUp",
+          "KeyW",
+          "ArrowDown",
+          "KeyS",
+        ]);
+      const touch = matchMedia("(pointer:coarse)").matches;
+      let drag = null,
+        jx = 0,
+        jz = 0,
+        open = false,
+        done = false,
+        bits = 0,
+        order = [],
+        viewX = 0,
+        viewZ = 7.2,
+        nowBefore = performance.now(),
+        fadeAt = 0,
+        finishAt = 0,
+        audio;
+      const instructions = touch
+        ? "Drag anywhere to walk. Follow the arrow to a word."
+        : "WASD or arrow keys to walk. Follow the arrow to a word.";
+      el("instructions").textContent = instructions;
+      el("notebook").disabled = false;
+      canvas.setAttribute("aria-label", "Walk the fox through Versewood");
+      resume();
+      function soundContext() {
+        try {
+          if (!audio) audio = new AudioContext();
+          if (audio.state === "suspended") audio.resume().catch(() => {});
+        } catch {}
+      }
+      function chime(i) {
+        if (!audio || audio.state !== "running") return;
+        const pitch = [261.63, 329.63, 392][i];
+        for (const [mul, offset] of [
+          [1, 0],
+          [1.5, 0.15],
+          [2, 0.34],
+        ]) {
+          const tone = audio.createOscillator(),
+            gain = audio.createGain(),
+            at = audio.currentTime + offset;
+          tone.frequency.value = pitch * mul;
+          tone.type = "sine";
+          gain.gain.setValueAtTime(0.0001, at);
+          gain.gain.exponentialRampToValueAtTime(0.045, at + 0.035);
+          gain.gain.exponentialRampToValueAtTime(0.0001, at + 1.5);
+          tone.connect(gain);
+          gain.connect(audio.destination);
+          tone.start(at);
+          tone.stop(at + 1.55);
+        }
+      }
+      function movement() {
+        const right =
+          Number(keyboard.has("ArrowRight") || keyboard.has("KeyD")) -
+          Number(keyboard.has("ArrowLeft") || keyboard.has("KeyA"));
+        const down =
+          Number(keyboard.has("ArrowDown") || keyboard.has("KeyS")) -
+          Number(keyboard.has("ArrowUp") || keyboard.has("KeyW"));
+        control(1, open ? 0 : Math.max(-1, Math.min(1, -right - jx)));
+        control(2, open ? 0 : Math.max(-1, Math.min(1, down + jz)));
+      }
+      function release() {
+        drag = null;
+        jx = jz = 0;
+        el("stick").hidden = true;
+        movement();
+      }
+      function stop() {
+        keyboard.clear();
+        release();
+      }
+      function journal(show) {
+        open = show;
+        stop();
+        el("book").hidden = !show;
+        el("poemTitle").textContent =
+          bits === 7 ? "The waking grove" : "Field notes";
+        el("verses").replaceChildren(
+          ...(order.length
+            ? order.map((i) => groves[i].line)
+            : [
+                "Three words have slipped from a poem. Find the floating seeds to bring the lines back.",
+              ]
+          ).map((line) => {
+            const li = document.createElement("li");
+            li.textContent = line;
+            return li;
+          }),
+        );
+        el("replay").hidden = bits !== 7;
+        if (show) el("closeNotes").focus();
+        else canvas.focus({ preventScroll: true });
+      }
+      el("notebook").onclick = () => {
+        soundContext();
+        journal(true);
+      };
+      el("closeNotes").onclick = () => journal(false);
+      el("replay").onclick = () => {
+        bits = 0;
+        order = [];
+        done = false;
+        finishAt = 0;
+        control(0, 1);
+        viewX = 0;
+        viewZ = 7.2;
+        fadeAt = 0;
+        el("line").style.opacity = "0";
+        journal(false);
+        el("instructions").textContent = instructions;
+      };
+      window.addEventListener("keydown", (e) => {
+        if (open && e.code === "Tab") {
+          const buttons = [el("closeNotes"), el("replay")].filter(
+            (b) => !b.hidden,
+          );
+          if (
+            buttons.length === 1 ||
+            (e.shiftKey && document.activeElement === buttons[0]) ||
+            (!e.shiftKey &&
+              document.activeElement === buttons[buttons.length - 1])
+          ) {
+            e.preventDefault();
+            buttons[e.shiftKey ? buttons.length - 1 : 0].focus();
+          }
+          return;
+        }
+        if (e.code === "Escape" && open) {
+          e.preventDefault();
+          journal(false);
+          return;
+        }
+        if (open || !moves.has(e.code)) return;
+        e.preventDefault();
+        if (!keyboard.has(e.code)) soundContext();
+        keyboard.add(e.code);
+        movement();
+      });
+      window.addEventListener("keyup", (e) => {
+        if (keyboard.delete(e.code)) movement();
+      });
+      window.addEventListener("blur", stop);
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) stop();
+      });
+      canvas.addEventListener("pointerdown", (e) => {
+        if (open || drag || e.button !== 0) return;
+        soundContext();
+        drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
+        canvas.setPointerCapture(e.pointerId);
+        const stick = el("stick");
+        stick.style.left = e.clientX + "px";
+        stick.style.top = e.clientY + "px";
+        stick.firstElementChild.style.transform = "";
+        stick.hidden = false;
+      });
+      canvas.addEventListener("pointermove", (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const dx = (e.clientX - drag.x) / 38,
+          dy = (e.clientY - drag.y) / 38,
+          m = Math.max(1, Math.hypot(dx, dy));
+        jx = dx / m;
+        jz = dy / m;
+        el("stick").firstElementChild.style.transform =
+          "translate(" + jx * 24 + "px," + jz * 24 + "px)";
+        movement();
+      });
+      for (const name of ["pointerup", "pointercancel", "lostpointercapture"])
+        canvas.addEventListener(name, (e) => {
+          if (e.pointerId === drag?.id) release();
+        });
+      return {
+        update() {
+          const now = performance.now(),
+            dt = Math.min(0.1, (now - nowBefore) / 1000);
+          nowBefore = now;
+          const x = read(1),
+            z = read(2);
+          const h =
+            0.32 * Math.sin(x * 0.22 + z * 0.08) +
+            0.18 * Math.cos(z * 0.35) +
+            0.11 * Math.sin(x * 0.52 - z * 0.23);
+          viewX += (x - viewX) * (1 - Math.exp(-dt * 7));
+          viewZ += (z - viewZ) * (1 - Math.exp(-dt * 7));
+          const mobile = innerWidth < innerHeight;
+          setView(
+            [viewX, (mobile ? 8.1 : 6.1) + h, viewZ + (mobile ? 10.4 : 8.9)],
+            [viewX, 1.24 + h, viewZ - 1.85],
+          );
+          const mask = read(5);
+          if (mask !== bits) {
+            for (let i = 0; i < 3; i++)
+              if (mask & (1 << i) && !(bits & (1 << i))) {
+                order.push(i);
+                el("line").textContent = groves[i].line;
+                el("line").style.opacity = "1";
+                fadeAt = now + 3500;
+                chime(i);
+              }
+            bits = mask;
+            el("instructions").textContent = order.length + " of 3 words found";
+            if (mask === 7) finishAt = now + 2300;
+          }
+          if (fadeAt && now >= fadeAt) {
+            el("line").style.opacity = "0";
+            fadeAt = 0;
+          }
+          if (mask === 7) {
+            el("trail").textContent = "The grove is awake";
+            el("compass").hidden = el("seed").hidden = true;
+            if (!done && finishAt && now >= finishAt) {
+              done = true;
+              journal(true);
+            }
+            return;
+          }
+          let nearest = null,
+            distance = Infinity;
+          for (let i = 0; i < 3; i++) {
+            if (mask & (1 << i)) continue;
+            const g = groves[i],
+              d = Math.hypot(g.x - x, g.z - z);
+            if (d < distance) {
+              nearest = g;
+              distance = d;
+            }
+          }
+          if (!nearest) return;
+          const g = nearest;
+          el("trail").textContent = "Find " + g.word.toLowerCase();
+          el("compass").hidden = false;
+          el("compass").style.transform =
+            "rotate(" + Math.atan2(x - g.x, z - g.z) + "rad)";
+          const elevation =
+            0.32 * Math.sin(g.x * 0.22 + g.z * 0.08) +
+            0.18 * Math.cos(g.z * 0.35) +
+            0.11 * Math.sin(g.x * 0.52 - g.z * 0.23);
+          const uv = project(g.x, elevation + 1.92, g.z);
+          const visible =
+            uv && uv[0] > 0.07 && uv[0] < 0.93 && uv[1] > 0.22 && uv[1] < 0.83;
+          const seed = el("seed");
+          seed.hidden = !visible;
+          if (visible) {
+            seed.style.left = uv[0] * 100 + "%";
+            seed.style.top = uv[1] * 100 + "%";
+            seed.textContent = g.word;
+          }
+        },
+      };
+    },
+  };
+</script>

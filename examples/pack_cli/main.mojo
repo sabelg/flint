@@ -86,7 +86,7 @@ def _has_cookable_sources(dir_path: String, depth: Int = 0) -> Bool:
 
 
 def _default_kind_for_path(path: String) -> UInt8:
-    if path.endswith(".glb"):
+    if path.endswith(".glb") or path.endswith(".gltf"):
         return ASSET_KIND_MESH
     if path.endswith(".png") or path.endswith(".jpg") or path.endswith(".jpeg"):
         return ASSET_KIND_TEXTURE

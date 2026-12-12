@@ -1,0 +1,804 @@
+"""ARKit-52 Facial Blendshape & Viseme Lip-Sync Runtime (`flint.anim.facial`).
+
+Provides a 100% Pure-Mojo facial animation stack ready to drive `AaaRenderer` morph targets:
+  - Canonical 52 ARKit blendshape indices + bidirectional name table.
+  - 15 Oculus/MPEG-4 speech visemes mapped to ARKit-52 jaw/mouth/cheek targets.
+  - Real-time audio-spectrum (`rms`, `low`, `mid`, `high`) & viseme-cue lip-sync solvers.
+  - Autonomous natural eye-blink & subtle eye-saccade micro-animation.
+  - ECS `FacialRigComponent` + `FacialPlugin` (`STAGE_UPDATE`, `exclusive=False`).
+"""
+from std.collections import List
+from std.math import abs, isfinite, max, min, sqrt
+from flint.anim.pose import SkeletonInstance
+from flint.app.engine_app import (
+    EngineApp,
+    EnginePlugin,
+    FrameTime,
+    Resources,
+    STAGE_UPDATE,
+)
+from flint.assets.json import JsonDocument
+from flint.assets.model import NativeModel
+from flint.audio.server import AudioServer
+from flint.core.detmath import PI, det_cos, det_exp, det_sin
+from flint.core.ik import angle_axis
+from flint.core.jobs import JobPool
+from flint.core.math import Vec3
+from flint.core.serial import BlobReader, BlobWriter, fourcc
+from flint.ecs.world import (
+    Component,
+    ParallelCommands,
+    STORAGE_TABLE,
+    World,
+    comp_hash64,
+)
+from flint.scene.transform_hierarchy import SerializableComponent
+
+comptime ARKIT_BLENDSHAPE_COUNT: Int = 52
+
+# Canonical ARKit-52 blendshape channel indices
+comptime ARKIT_BROW_DOWN_LEFT: Int = 0
+comptime ARKIT_BROW_DOWN_RIGHT: Int = 1
+comptime ARKIT_BROW_INNER_UP: Int = 2
+comptime ARKIT_BROW_OUTER_UP_LEFT: Int = 3
+comptime ARKIT_BROW_OUTER_UP_RIGHT: Int = 4
+comptime ARKIT_CHEEK_PUFF: Int = 5
+comptime ARKIT_CHEEK_SQUINT_LEFT: Int = 6
+comptime ARKIT_CHEEK_SQUINT_RIGHT: Int = 7
+comptime ARKIT_EYE_BLINK_LEFT: Int = 8
+comptime ARKIT_EYE_BLINK_RIGHT: Int = 9
+comptime ARKIT_EYE_LOOK_DOWN_LEFT: Int = 10
+comptime ARKIT_EYE_LOOK_DOWN_RIGHT: Int = 11
+comptime ARKIT_EYE_LOOK_IN_LEFT: Int = 12
+comptime ARKIT_EYE_LOOK_IN_RIGHT: Int = 13
+comptime ARKIT_EYE_LOOK_OUT_LEFT: Int = 14
+comptime ARKIT_EYE_LOOK_OUT_RIGHT: Int = 15
+comptime ARKIT_EYE_LOOK_UP_LEFT: Int = 16
+comptime ARKIT_EYE_LOOK_UP_RIGHT: Int = 17
+comptime ARKIT_EYE_SQUINT_LEFT: Int = 18
+comptime ARKIT_EYE_SQUINT_RIGHT: Int = 19
+comptime ARKIT_EYE_WIDE_LEFT: Int = 20
+comptime ARKIT_EYE_WIDE_RIGHT: Int = 21
+comptime ARKIT_JAW_FORWARD: Int = 22
+comptime ARKIT_JAW_LEFT: Int = 23
+comptime ARKIT_JAW_OPEN: Int = 24
+comptime ARKIT_JAW_RIGHT: Int = 25
+comptime ARKIT_MOUTH_CLOSE: Int = 26
+comptime ARKIT_MOUTH_DIMPLE_LEFT: Int = 27
+comptime ARKIT_MOUTH_DIMPLE_RIGHT: Int = 28
+comptime ARKIT_MOUTH_FROWN_LEFT: Int = 29
+comptime ARKIT_MOUTH_FROWN_RIGHT: Int = 30
+comptime ARKIT_MOUTH_FUNNEL: Int = 31
+comptime ARKIT_MOUTH_LEFT: Int = 32
+comptime ARKIT_MOUTH_LOWER_DOWN_LEFT: Int = 33
+comptime ARKIT_MOUTH_LOWER_DOWN_RIGHT: Int = 34
+comptime ARKIT_MOUTH_PRESS_LEFT: Int = 35
+comptime ARKIT_MOUTH_PRESS_RIGHT: Int = 36
+comptime ARKIT_MOUTH_PUCKER: Int = 37
+comptime ARKIT_MOUTH_RIGHT: Int = 38
+comptime ARKIT_MOUTH_ROLL_LOWER: Int = 39
+comptime ARKIT_MOUTH_ROLL_UPPER: Int = 40
+comptime ARKIT_MOUTH_SHRUG_LOWER: Int = 41
+comptime ARKIT_MOUTH_SHRUG_UPPER: Int = 42
+comptime ARKIT_MOUTH_SMILE_LEFT: Int = 43
+comptime ARKIT_MOUTH_SMILE_RIGHT: Int = 44
+comptime ARKIT_MOUTH_STRETCH_LEFT: Int = 45
+comptime ARKIT_MOUTH_STRETCH_RIGHT: Int = 46
+comptime ARKIT_MOUTH_UPPER_UP_LEFT: Int = 47
+comptime ARKIT_MOUTH_UPPER_UP_RIGHT: Int = 48
+comptime ARKIT_NOSE_SNEER_LEFT: Int = 49
+comptime ARKIT_NOSE_SNEER_RIGHT: Int = 50
+comptime ARKIT_TONGUE_OUT: Int = 51
+
+# 15 Oculus / MPEG-4 Speech Visemes
+comptime VISEME_SIL: Int = 0
+comptime VISEME_PP: Int = 1   # p, b, m
+comptime VISEME_FF: Int = 2   # f, v
+comptime VISEME_TH: Int = 3   # th
+comptime VISEME_DD: Int = 4   # t, d
+comptime VISEME_KK: Int = 5   # k, g
+comptime VISEME_CH: Int = 6   # ch, j, sh
+comptime VISEME_SS: Int = 7   # s, z
+comptime VISEME_NN: Int = 8   # n, l
+comptime VISEME_RR: Int = 9   # r
+comptime VISEME_AA: Int = 10  # a (father)
+comptime VISEME_EE: Int = 11  # e (bed)
+comptime VISEME_IH: Int = 12  # i (sit)
+comptime VISEME_OH: Int = 13  # o (go)
+comptime VISEME_OU: Int = 14  # u (boot)
+comptime VISEME_COUNT: Int = 15
+
+
+def arkit_blendshape_names() -> List[String]:
+    """Returns all 52 canonical ARKit blendshape names in index order."""
+    return [
+        String("browDownLeft"), String("browDownRight"), String("browInnerUp"),
+        String("browOuterUpLeft"), String("browOuterUpRight"), String("cheekPuff"),
+        String("cheekSquintLeft"), String("cheekSquintRight"), String("eyeBlinkLeft"),
+        String("eyeBlinkRight"), String("eyeLookDownLeft"), String("eyeLookDownRight"),
+        String("eyeLookInLeft"), String("eyeLookInRight"), String("eyeLookOutLeft"),
+        String("eyeLookOutRight"), String("eyeLookUpLeft"), String("eyeLookUpRight"),
+        String("eyeSquintLeft"), String("eyeSquintRight"), String("eyeWideLeft"),
+        String("eyeWideRight"), String("jawForward"), String("jawLeft"),
+        String("jawOpen"), String("jawRight"), String("mouthClose"),
+        String("mouthDimpleLeft"), String("mouthDimpleRight"), String("mouthFrownLeft"),
+        String("mouthFrownRight"), String("mouthFunnel"), String("mouthLeft"),
+        String("mouthLowerDownLeft"), String("mouthLowerDownRight"), String("mouthPressLeft"),
+        String("mouthPressRight"), String("mouthPucker"), String("mouthRight"),
+        String("mouthRollLower"), String("mouthRollUpper"), String("mouthShrugLower"),
+        String("mouthShrugUpper"), String("mouthSmileLeft"), String("mouthSmileRight"),
+        String("mouthStretchLeft"), String("mouthStretchRight"), String("mouthUpperUpLeft"),
+        String("mouthUpperUpRight"), String("noseSneerLeft"), String("noseSneerRight"),
+        String("tongueOut"),
+    ]
+
+
+def arkit_blendshape_index(name: String) -> Int:
+    """Finds canonical ARKit-52 channel index for `name`, or `-1` if unknown."""
+    var names = arkit_blendshape_names()
+    for i in range(len(names)):
+        if names[i] == name:
+            return i
+    return -1
+
+
+@always_inline
+def _f_clamp01(v: Float32) -> Float32:
+    if not isfinite(v):
+        return Float32(0.0)
+    return max(Float32(0.0), min(Float32(1.0), v))
+
+
+@fieldwise_init
+struct VisemeCue(Copyable, ImplicitlyCopyable, Movable):
+    """Timed phoneme/viseme cue with anticipatory/carryover coarticulation window."""
+    var viseme_id: Int
+    var start_sec: Float32
+    var duration_sec: Float32
+    var strength: Float32
+    var lead_in_sec: Float32
+    var trail_out_sec: Float32
+
+    @staticmethod
+    def make(
+        viseme_id: Int,
+        start_sec: Float32,
+        duration_sec: Float32 = 0.12,
+        strength: Float32 = 1.0,
+        coarticulation_sec: Float32 = 0.045,
+    ) -> Self:
+        return Self(
+            viseme_id=max(0, min(VISEME_COUNT - 1, viseme_id)),
+            start_sec=max(Float32(0.0), start_sec),
+            duration_sec=max(Float32(0.02), duration_sec),
+            strength=_f_clamp01(strength),
+            lead_in_sec=max(Float32(0.005), coarticulation_sec),
+            trail_out_sec=max(Float32(0.005), coarticulation_sec),
+        )
+
+    def weight_at(self, t: Float32) -> Float32:
+        """Smooth C^1 raised-cosine coarticulation envelope over `[start - lead_in, start + dur + trail_out]`."""
+        var t0 = self.start_sec - self.lead_in_sec
+        var t1 = self.start_sec
+        var t2 = self.start_sec + self.duration_sec
+        var t3 = t2 + self.trail_out_sec
+        if t <= t0 or t >= t3:
+            return Float32(0.0)
+        if t < t1:
+            var u = (t - t0) / max(Float32(1.0e-4), self.lead_in_sec)
+            return self.strength * Float32(0.5) * (Float32(1.0) - det_cos(PI * u))
+        if t <= t2:
+            return self.strength
+        var u = (t - t2) / max(Float32(1.0e-4), self.trail_out_sec)
+        return self.strength * Float32(0.5) * (Float32(1.0) + det_cos(PI * u))
+
+
+def _accumulate_viseme_to_arkit(
+    viseme_id: Int, strength: Float32, mut out_weights: Array[Float32, ARKIT_BLENDSHAPE_COUNT]
+):
+    """Accumulates one MPEG-4/Oculus viseme (all 15 distinct shapes) into ARKit-52 channels."""
+    var s = _f_clamp01(strength)
+    if s <= Float32(1.0e-4) or viseme_id == VISEME_SIL:
+        return
+    var v = viseme_id
+    if v == VISEME_PP:
+        out_weights[ARKIT_MOUTH_CLOSE] = max(out_weights[ARKIT_MOUTH_CLOSE], s * Float32(0.88))
+        out_weights[ARKIT_MOUTH_PRESS_LEFT] = max(out_weights[ARKIT_MOUTH_PRESS_LEFT], s * Float32(0.74))
+        out_weights[ARKIT_MOUTH_PRESS_RIGHT] = max(out_weights[ARKIT_MOUTH_PRESS_RIGHT], s * Float32(0.74))
+    elif v == VISEME_FF:
+        out_weights[ARKIT_MOUTH_ROLL_LOWER] = max(out_weights[ARKIT_MOUTH_ROLL_LOWER], s * Float32(0.68))
+        out_weights[ARKIT_MOUTH_UPPER_UP_LEFT] = max(out_weights[ARKIT_MOUTH_UPPER_UP_LEFT], s * Float32(0.38))
+        out_weights[ARKIT_MOUTH_UPPER_UP_RIGHT] = max(out_weights[ARKIT_MOUTH_UPPER_UP_RIGHT], s * Float32(0.38))
+    elif v == VISEME_TH:
+        out_weights[ARKIT_JAW_OPEN] = max(out_weights[ARKIT_JAW_OPEN], s * Float32(0.25))
+        out_weights[ARKIT_TONGUE_OUT] = max(out_weights[ARKIT_TONGUE_OUT], s * Float32(0.50))
+    elif v == VISEME_DD:
+        out_weights[ARKIT_JAW_OPEN] = max(out_weights[ARKIT_JAW_OPEN], s * Float32(0.32))
+        out_weights[ARKIT_MOUTH_LOWER_DOWN_LEFT] = max(out_weights[ARKIT_MOUTH_LOWER_DOWN_LEFT], s * Float32(0.28))
+        out_weights[ARKIT_MOUTH_LOWER_DOWN_RIGHT] = max(out_weights[ARKIT_MOUTH_LOWER_DOWN_RIGHT], s * Float32(0.28))
+    elif v == VISEME_KK:
+        out_weights[ARKIT_JAW_OPEN] = max(out_weights[ARKIT_JAW_OPEN], s * Float32(0.42))
+        out_weights[ARKIT_MOUTH_STRETCH_LEFT] = max(out_weights[ARKIT_MOUTH_STRETCH_LEFT], s * Float32(0.22))
+        out_weights[ARKIT_MOUTH_STRETCH_RIGHT] = max(out_weights[ARKIT_MOUTH_STRETCH_RIGHT], s * Float32(0.22))
+    elif v == VISEME_CH:
+        out_weights[ARKIT_JAW_OPEN] = max(out_weights[ARKIT_JAW_OPEN], s * Float32(0.24))
+        out_weights[ARKIT_MOUTH_FUNNEL] = max(out_weights[ARKIT_MOUTH_FUNNEL], s * Float32(0.68))
+        out_weights[ARKIT_MOUTH_PUCKER] = max(out_weights[ARKIT_MOUTH_PUCKER], s * Float32(0.32))
+    elif v == VISEME_SS:
+        out_weights[ARKIT_JAW_OPEN] = max(out_weights[ARKIT_JAW_OPEN], s * Float32(0.15))
+        out_weights[ARKIT_MOUTH_STRETCH_LEFT] = max(out_weights[ARKIT_MOUTH_STRETCH_LEFT], s * Float32(0.58))
+        out_weights[ARKIT_MOUTH_STRETCH_RIGHT] = max(out_weights[ARKIT_MOUTH_STRETCH_RIGHT], s * Float32(0.58))
+    elif v == VISEME_NN:
+        out_weights[ARKIT_JAW_OPEN] = max(out_weights[ARKIT_JAW_OPEN], s * Float32(0.20))
+        out_weights[ARKIT_MOUTH_CLOSE] = max(out_weights[ARKIT_MOUTH_CLOSE], s * Float32(0.28))
+        out_weights[ARKIT_MOUTH_DIMPLE_LEFT] = max(out_weights[ARKIT_MOUTH_DIMPLE_LEFT], s * Float32(0.30))
+        out_weights[ARKIT_MOUTH_DIMPLE_RIGHT] = max(out_weights[ARKIT_MOUTH_DIMPLE_RIGHT], s * Float32(0.30))
+    elif v == VISEME_RR:
+        out_weights[ARKIT_JAW_OPEN] = max(out_weights[ARKIT_JAW_OPEN], s * Float32(0.26))
+        out_weights[ARKIT_MOUTH_FUNNEL] = max(out_weights[ARKIT_MOUTH_FUNNEL], s * Float32(0.52))
+        out_weights[ARKIT_MOUTH_SHRUG_LOWER] = max(out_weights[ARKIT_MOUTH_SHRUG_LOWER], s * Float32(0.30))
+    elif v == VISEME_AA:
+        out_weights[ARKIT_JAW_OPEN] = max(out_weights[ARKIT_JAW_OPEN], s * Float32(0.84))
+        out_weights[ARKIT_MOUTH_LOWER_DOWN_LEFT] = max(out_weights[ARKIT_MOUTH_LOWER_DOWN_LEFT], s * Float32(0.45))
+        out_weights[ARKIT_MOUTH_LOWER_DOWN_RIGHT] = max(out_weights[ARKIT_MOUTH_LOWER_DOWN_RIGHT], s * Float32(0.45))
+    elif v == VISEME_EE:
+        out_weights[ARKIT_JAW_OPEN] = max(out_weights[ARKIT_JAW_OPEN], s * Float32(0.30))
+        out_weights[ARKIT_MOUTH_SMILE_LEFT] = max(out_weights[ARKIT_MOUTH_SMILE_LEFT], s * Float32(0.60))
+        out_weights[ARKIT_MOUTH_SMILE_RIGHT] = max(out_weights[ARKIT_MOUTH_SMILE_RIGHT], s * Float32(0.60))
+    elif v == VISEME_IH:
+        out_weights[ARKIT_JAW_OPEN] = max(out_weights[ARKIT_JAW_OPEN], s * Float32(0.22))
+        out_weights[ARKIT_MOUTH_SMILE_LEFT] = max(out_weights[ARKIT_MOUTH_SMILE_LEFT], s * Float32(0.35))
+        out_weights[ARKIT_MOUTH_SMILE_RIGHT] = max(out_weights[ARKIT_MOUTH_SMILE_RIGHT], s * Float32(0.35))
+        out_weights[ARKIT_MOUTH_STRETCH_LEFT] = max(out_weights[ARKIT_MOUTH_STRETCH_LEFT], s * Float32(0.28))
+        out_weights[ARKIT_MOUTH_STRETCH_RIGHT] = max(out_weights[ARKIT_MOUTH_STRETCH_RIGHT], s * Float32(0.28))
+    elif v == VISEME_OH:
+        out_weights[ARKIT_JAW_OPEN] = max(out_weights[ARKIT_JAW_OPEN], s * Float32(0.55))
+        out_weights[ARKIT_MOUTH_FUNNEL] = max(out_weights[ARKIT_MOUTH_FUNNEL], s * Float32(0.80))
+    elif v == VISEME_OU:
+        out_weights[ARKIT_JAW_OPEN] = max(out_weights[ARKIT_JAW_OPEN], s * Float32(0.20))
+        out_weights[ARKIT_MOUTH_PUCKER] = max(out_weights[ARKIT_MOUTH_PUCKER], s * Float32(0.92))
+
+
+struct FacialRigComponent(SerializableComponent):
+    """ARKit-52 coarticulated facial blendshape + hybrid jaw/eye bone controller with
+    15-viseme spectral/PCM audio lip-sync, lookahead coarticulation, expression-conflict
+    clamping, and `NativeNode.morph_weights` / `SkeletonInstance` runtime sync."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.FacialRigComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "FacialRigComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("AFAC")
+    comptime SCHEMA_VERSION: Int = 1
+
+    var weights: Array[Float32, ARKIT_BLENDSHAPE_COUNT]
+    var expression_targets: Array[Float32, ARKIT_BLENDSHAPE_COUNT]
+    var lip_sync_weights: Array[Float32, ARKIT_BLENDSHAPE_COUNT]
+    var viseme_cues: List[VisemeCue]
+    var cue_clock: Float32
+    var active_viseme: Int
+    var viseme_strength: Float32
+    var smoothing_hz: Float32
+    var auto_blink: Bool
+    var blink_interval_sec: Float32
+    var blink_timer: Float32
+    var blink_phase: Float32  # > 0 while currently blinking (0..0.18s)
+    var auto_saccades: Bool
+    var saccade_time: Float32
+    var audio_bus_drive: Bool
+    var audio_prev_rms: Float32
+    # Hybrid skeleton bone & morph-node bindings
+    var target_morph_node: Int
+    var jaw_bone_node: Int
+    var left_eye_bone_node: Int
+    var right_eye_bone_node: Int
+    var jaw_max_open_rad: Float32
+    var eye_max_yaw_rad: Float32
+    var eye_max_pitch_rad: Float32
+    var mesh_to_arkit_map: List[Int]
+
+    def __init__(out self):
+        self.weights = Array[Float32, ARKIT_BLENDSHAPE_COUNT](fill=Float32(0.0))
+        self.expression_targets = Array[Float32, ARKIT_BLENDSHAPE_COUNT](fill=Float32(0.0))
+        self.lip_sync_weights = Array[Float32, ARKIT_BLENDSHAPE_COUNT](fill=Float32(0.0))
+        self.viseme_cues = List[VisemeCue]()
+        self.cue_clock = Float32(0.0)
+        self.active_viseme = VISEME_SIL
+        self.viseme_strength = Float32(0.0)
+        self.smoothing_hz = Float32(18.0)
+        self.auto_blink = True
+        self.blink_interval_sec = Float32(3.4)
+        self.blink_timer = Float32(0.0)
+        self.blink_phase = Float32(-1.0)
+        self.auto_saccades = True
+        self.saccade_time = Float32(0.0)
+        self.audio_bus_drive = False
+        self.audio_prev_rms = Float32(0.0)
+        self.target_morph_node = 0
+        self.jaw_bone_node = -1
+        self.left_eye_bone_node = -1
+        self.right_eye_bone_node = -1
+        self.jaw_max_open_rad = Float32(0.38)
+        self.eye_max_yaw_rad = Float32(0.35)
+        self.eye_max_pitch_rad = Float32(0.25)
+        self.mesh_to_arkit_map = List[Int]()
+
+    def __init__(out self, *, copy: Self):
+        self.weights = copy.weights.copy()
+        self.expression_targets = copy.expression_targets.copy()
+        self.lip_sync_weights = copy.lip_sync_weights.copy()
+        self.viseme_cues = copy.viseme_cues.copy()
+        self.cue_clock = copy.cue_clock
+        self.active_viseme = copy.active_viseme
+        self.viseme_strength = copy.viseme_strength
+        self.smoothing_hz = copy.smoothing_hz
+        self.auto_blink = copy.auto_blink
+        self.blink_interval_sec = copy.blink_interval_sec
+        self.blink_timer = copy.blink_timer
+        self.blink_phase = copy.blink_phase
+        self.auto_saccades = copy.auto_saccades
+        self.saccade_time = copy.saccade_time
+        self.audio_bus_drive = copy.audio_bus_drive
+        self.audio_prev_rms = copy.audio_prev_rms
+        self.target_morph_node = copy.target_morph_node
+        self.jaw_bone_node = copy.jaw_bone_node
+        self.left_eye_bone_node = copy.left_eye_bone_node
+        self.right_eye_bone_node = copy.right_eye_bone_node
+        self.jaw_max_open_rad = copy.jaw_max_open_rad
+        self.eye_max_yaw_rad = copy.eye_max_yaw_rad
+        self.eye_max_pitch_rad = copy.eye_max_pitch_rad
+        self.mesh_to_arkit_map = copy.mesh_to_arkit_map.copy()
+
+    def write_bin(self, mut out: BlobWriter):
+        out.integer(self.active_viseme)
+        out.f32(self.viseme_strength)
+        out.f32(self.smoothing_hz)
+        out.boolean(self.auto_blink)
+        out.f32(self.blink_interval_sec)
+        out.boolean(self.auto_saccades)
+        out.boolean(self.audio_bus_drive)
+        out.integer(self.target_morph_node)
+        out.integer(self.jaw_bone_node)
+        out.integer(self.left_eye_bone_node)
+        out.integer(self.right_eye_bone_node)
+        out.f32(self.jaw_max_open_rad)
+        out.f32(self.eye_max_yaw_rad)
+        out.f32(self.eye_max_pitch_rad)
+        for i in range(ARKIT_BLENDSHAPE_COUNT):
+            out.f32(self.expression_targets[i])
+        out.u32(UInt32(len(self.mesh_to_arkit_map)))
+        for i in range(len(self.mesh_to_arkit_map)):
+            out.integer(self.mesh_to_arkit_map[i])
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var out = Self()
+        out.active_viseme = reader.integer()
+        out.viseme_strength = reader.f32()
+        out.smoothing_hz = reader.f32()
+        out.auto_blink = reader.boolean()
+        out.blink_interval_sec = reader.f32()
+        out.auto_saccades = reader.boolean()
+        out.audio_bus_drive = reader.boolean()
+        out.target_morph_node = reader.integer()
+        out.jaw_bone_node = reader.integer()
+        out.left_eye_bone_node = reader.integer()
+        out.right_eye_bone_node = reader.integer()
+        out.jaw_max_open_rad = reader.f32()
+        out.eye_max_yaw_rad = reader.f32()
+        out.eye_max_pitch_rad = reader.f32()
+        for i in range(ARKIT_BLENDSHAPE_COUNT):
+            out.expression_targets[i] = reader.f32()
+        var n_map = Int(reader.u32())
+        if reader.failed or n_map < 0 or n_map > 1024:
+            raise Error("FacialRigComponent: invalid mesh_to_arkit_map length")
+        for _ in range(n_map):
+            out.mesh_to_arkit_map.append(reader.integer())
+        if reader.failed:
+            raise Error("FacialRigComponent: truncated binary blob")
+        out._rebuild_viseme_targets()
+        return out^
+
+    def write_json(self) -> String:
+        return (
+            "{\"active_viseme\": " + String(self.active_viseme)
+            + ", \"viseme_strength\": " + String(Float64(self.viseme_strength))
+            + ", \"smoothing_hz\": " + String(Float64(self.smoothing_hz))
+            + ", \"auto_blink\": " + ("true" if self.auto_blink else "false")
+            + ", \"auto_saccades\": " + ("true" if self.auto_saccades else "false")
+            + ", \"audio_bus_drive\": " + ("true" if self.audio_bus_drive else "false")
+            + ", \"target_morph_node\": " + String(self.target_morph_node)
+            + ", \"jaw_bone_node\": " + String(self.jaw_bone_node)
+            + ", \"left_eye_bone_node\": " + String(self.left_eye_bone_node)
+            + ", \"right_eye_bone_node\": " + String(self.right_eye_bone_node)
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var out = Self()
+        out.active_viseme = doc.integer(doc.object_get(node, "active_viseme"), VISEME_SIL)
+        out.viseme_strength = Float32(doc.number(doc.object_get(node, "viseme_strength"), 0.0))
+        out.smoothing_hz = Float32(doc.number(doc.object_get(node, "smoothing_hz"), 18.0))
+        out.auto_blink = doc.boolean(doc.object_get(node, "auto_blink"), True)
+        out.auto_saccades = doc.boolean(doc.object_get(node, "auto_saccades"), True)
+        out.audio_bus_drive = doc.boolean(doc.object_get(node, "audio_bus_drive"), False)
+        out.target_morph_node = doc.integer(doc.object_get(node, "target_morph_node"), 0)
+        out.jaw_bone_node = doc.integer(doc.object_get(node, "jaw_bone_node"), -1)
+        out.left_eye_bone_node = doc.integer(doc.object_get(node, "left_eye_bone_node"), -1)
+        out.right_eye_bone_node = doc.integer(doc.object_get(node, "right_eye_bone_node"), -1)
+        out._rebuild_viseme_targets()
+        return out^
+
+    def bind_model_morph_map(mut self, model: NativeModel):
+        """Auto-maps `model.morph_names` onto canonical ARKit-52 indices."""
+        self.mesh_to_arkit_map.clear()
+        for i in range(len(model.morph_names)):
+            self.mesh_to_arkit_map.append(arkit_blendshape_index(model.morph_names[i]))
+
+    def set_expression(mut self, channel: Int, weight: Float32):
+        if channel >= 0 and channel < ARKIT_BLENDSHAPE_COUNT:
+            self.expression_targets[channel] = _f_clamp01(weight)
+
+    def set_viseme(mut self, viseme_id: Int, strength: Float32 = 1.0):
+        self.active_viseme = max(0, min(VISEME_COUNT - 1, viseme_id))
+        self.viseme_strength = _f_clamp01(strength)
+        self._rebuild_viseme_targets()
+
+    def enqueue_viseme_cue(mut self, cue: VisemeCue):
+        self.viseme_cues.append(cue)
+
+    def clear_viseme_cues(mut self):
+        self.viseme_cues.clear()
+        self.cue_clock = Float32(0.0)
+
+    def drive_lip_sync_from_spectrum(
+        mut self,
+        rms: Float32,
+        low_band: Float32,
+        mid_low_band: Float32,
+        mid_high_band: Float32,
+        high_band: Float32,
+        zero_crossing_rate: Float32 = 0.15,
+        onset_flux: Float32 = 0.0,
+    ):
+        """Full 15-viseme spectral/formant/ZCR/flux lip-sync classifier covering all 15 MPEG-4 visemes."""
+        var energy = _f_clamp01(rms * Float32(2.8))
+        var flux = max(Float32(0.0), onset_flux if onset_flux > Float32(0.0) else (rms - self.audio_prev_rms))
+        self.audio_prev_rms = rms
+        if energy < Float32(0.035):
+            self.set_viseme(VISEME_SIL, Float32(0.0))
+            return
+
+        var total_b = max(Float32(1.0e-5), low_band + mid_low_band + mid_high_band + high_band)
+        var r_lo = low_band / total_b
+        var r_ml = mid_low_band / total_b
+        var r_mh = mid_high_band / total_b
+        var r_hi = high_band / total_b
+
+        # Plosives & stops (sharp transient onset flux)
+        if flux > Float32(0.18):
+            if r_lo >= r_mh and r_lo >= r_hi:
+                self.set_viseme(VISEME_PP, energy)
+            elif r_hi > r_ml:
+                self.set_viseme(VISEME_DD, energy)
+            else:
+                self.set_viseme(VISEME_KK, energy)
+            return
+
+        # Fricatives & sibilants (high ZCR / high spectral centroid)
+        if zero_crossing_rate > Float32(0.45) or r_hi > Float32(0.42):
+            if r_hi > Float32(0.58) and zero_crossing_rate > Float32(0.55):
+                self.set_viseme(VISEME_SS, energy)
+            elif r_mh > r_ml:
+                self.set_viseme(VISEME_CH, energy)
+            elif zero_crossing_rate > Float32(0.48):
+                self.set_viseme(VISEME_FF, energy)
+            else:
+                self.set_viseme(VISEME_TH, energy)
+            return
+
+        # Nasals & liquids (low-energy smooth mid-low / low resonance)
+        if energy < Float32(0.28) and zero_crossing_rate < Float32(0.12):
+            if r_lo > Float32(0.48):
+                self.set_viseme(VISEME_NN, energy)
+            else:
+                self.set_viseme(VISEME_RR, energy)
+            return
+
+        # Vowels (F1/F2 formant ratios across low / mid_low / mid_high)
+        if r_lo > Float32(0.50):
+            if r_ml < Float32(0.22):
+                self.set_viseme(VISEME_OU, energy)
+            else:
+                self.set_viseme(VISEME_OH, energy)
+        elif r_mh > Float32(0.38):
+            if r_lo < Float32(0.20):
+                self.set_viseme(VISEME_IH, energy)
+            else:
+                self.set_viseme(VISEME_EE, energy)
+        else:
+            self.set_viseme(VISEME_AA, energy)
+
+    def drive_lip_sync_from_audio(
+        mut self, rms: Float32, low_band: Float32, mid_band: Float32, high_band: Float32
+    ):
+        """Maps real-time 3-band voice energy (`rms`, `low`, `mid`, `high` in `0..1`) onto speech visemes."""
+        var energy = _f_clamp01(rms * Float32(2.8))
+        if energy < Float32(0.04):
+            self.set_viseme(VISEME_SIL, Float32(0.0))
+            return
+        var zcr = min(Float32(0.8), high_band / max(Float32(0.05), low_band + mid_band + high_band))
+        self.drive_lip_sync_from_spectrum(
+            rms,
+            low_band,
+            mid_band * Float32(0.55),
+            mid_band * Float32(0.45),
+            high_band,
+            zcr,
+            Float32(0.0),
+        )
+
+    def drive_lip_sync_from_pcm(mut self, samples: List[Float32], sample_rate_hz: Float32 = 48000.0):
+        """Computes RMS, 4-band spectral energy (Goertzel formants), zero-crossing rate,
+        and onset flux directly from raw PCM audio samples."""
+        var n = len(samples)
+        if n == 0:
+            self.set_viseme(VISEME_SIL, Float32(0.0))
+            return
+        var sum_sq = Float32(0.0)
+        var zc = 0
+        # 4 Goertzel bins: 300 Hz (low/F1), 900 Hz (mid-low), 2200 Hz (mid-high/F2), 5200 Hz (high/fricative)
+        var freqs: Array[Float32, 4] = [Float32(300.0), Float32(900.0), Float32(2200.0), Float32(5200.0)]
+        var coeffs = Array[Float32, 4](fill=Float32(0.0))
+        var s1 = Array[Float32, 4](fill=Float32(0.0))
+        var s2 = Array[Float32, 4](fill=Float32(0.0))
+        var inv_sr = Float32(1.0) / max(Float32(8000.0), sample_rate_hz)
+        for b in range(4):
+            coeffs[b] = Float32(2.0) * det_cos(Float32(2.0) * PI * freqs[b] * inv_sr)
+        for i in range(n):
+            var x = samples[i]
+            sum_sq += x * x
+            if i > 0 and ((x >= Float32(0.0)) != (samples[i - 1] >= Float32(0.0))):
+                zc += 1
+            for b in range(4):
+                var s0 = x + coeffs[b] * s1[b] - s2[b]
+                s2[b] = s1[b]
+                s1[b] = s0
+        var rms = sqrt(sum_sq / Float32(n))
+        var zcr = Float32(zc) / Float32(max(1, n - 1))
+        var bands = Array[Float32, 4](fill=Float32(0.0))
+        var inv_n = Float32(1.0) / Float32(n)
+        for b in range(4):
+            var p = s1[b] * s1[b] + s2[b] * s2[b] - coeffs[b] * s1[b] * s2[b]
+            bands[b] = sqrt(max(Float32(0.0), p)) * inv_n
+        self.drive_lip_sync_from_spectrum(rms, bands[0], bands[1], bands[2], bands[3], zcr)
+
+    def _rebuild_viseme_targets(mut self):
+        for i in range(ARKIT_BLENDSHAPE_COUNT):
+            self.lip_sync_weights[i] = Float32(0.0)
+        _accumulate_viseme_to_arkit(self.active_viseme, self.viseme_strength, self.lip_sync_weights)
+
+    def _apply_coarticulated_cues(mut self, safe_dt: Float32):
+        if len(self.viseme_cues) == 0:
+            return
+        self.cue_clock += safe_dt
+        for i in range(ARKIT_BLENDSHAPE_COUNT):
+            self.lip_sync_weights[i] = Float32(0.0)
+        var dom_v = VISEME_SIL
+        var dom_w = Float32(0.0)
+        var any_future = False
+        for ci in range(len(self.viseme_cues)):
+            ref cue = self.viseme_cues[ci]
+            var w = cue.weight_at(self.cue_clock)
+            if w > Float32(1.0e-4):
+                _accumulate_viseme_to_arkit(cue.viseme_id, w, self.lip_sync_weights)
+                if w > dom_w:
+                    dom_w = w
+                    dom_v = cue.viseme_id
+            if self.cue_clock < cue.start_sec + cue.duration_sec + cue.trail_out_sec:
+                any_future = True
+        self.active_viseme = dom_v
+        self.viseme_strength = dom_w
+        if not any_future:
+            self.viseme_cues.clear()
+            self.cue_clock = Float32(0.0)
+
+    def step(mut self, dt: Float32):
+        """Advances coarticulated visemes, autonomous blinking, eye micro-saccades,
+        expression-conflict clamping, and exponential weight smoothing."""
+        if not isfinite(dt) or dt <= Float32(0.0):
+            return
+        var safe_dt = min(Float32(0.1), dt)
+        var alpha = Float32(1.0) - det_exp(-max(Float32(1.0), self.smoothing_hz) * safe_dt)
+
+        self._apply_coarticulated_cues(safe_dt)
+
+        var blink_w = Float32(0.0)
+        if self.auto_blink:
+            if self.blink_phase >= Float32(0.0):
+                self.blink_phase += safe_dt
+                if self.blink_phase < Float32(0.06):
+                    blink_w = self.blink_phase / Float32(0.06)
+                elif self.blink_phase < Float32(0.18):
+                    blink_w = Float32(1.0) - (self.blink_phase - Float32(0.06)) / Float32(0.12)
+                else:
+                    self.blink_phase = Float32(-1.0)
+                    self.blink_timer = Float32(0.0)
+            else:
+                self.blink_timer += safe_dt
+                if self.blink_timer >= max(Float32(0.5), self.blink_interval_sec):
+                    self.blink_phase = Float32(0.0)
+
+        var sac_x = Float32(0.0)
+        var sac_y = Float32(0.0)
+        if self.auto_saccades:
+            self.saccade_time += safe_dt
+            sac_x = det_sin(self.saccade_time * Float32(1.37)) * Float32(0.08)
+            sac_y = det_sin(self.saccade_time * Float32(0.83) + Float32(1.1)) * Float32(0.05)
+
+        # Expression-conflict clamping (bilabial closure suppresses jaw open; blink suppresses eye wide)
+        var close_supp = _f_clamp01(self.lip_sync_weights[ARKIT_MOUTH_CLOSE])
+        for i in range(ARKIT_BLENDSHAPE_COUNT):
+            var expr = self.expression_targets[i]
+            var lip = self.lip_sync_weights[i]
+            if i == ARKIT_JAW_OPEN:
+                expr *= Float32(1.0) - close_supp * Float32(0.85)
+                lip *= Float32(1.0) - close_supp * Float32(0.85)
+            elif i == ARKIT_EYE_WIDE_LEFT or i == ARKIT_EYE_WIDE_RIGHT:
+                expr *= Float32(1.0) - blink_w
+            var tgt = _f_clamp01(expr + lip)
+            if i == ARKIT_EYE_BLINK_LEFT or i == ARKIT_EYE_BLINK_RIGHT:
+                tgt = max(tgt, blink_w)
+            elif i == ARKIT_EYE_LOOK_OUT_LEFT or i == ARKIT_EYE_LOOK_IN_RIGHT:
+                tgt = max(tgt, max(Float32(0.0), sac_x))
+            elif i == ARKIT_EYE_LOOK_IN_LEFT or i == ARKIT_EYE_LOOK_OUT_RIGHT:
+                tgt = max(tgt, max(Float32(0.0), -sac_x))
+            elif i == ARKIT_EYE_LOOK_UP_LEFT or i == ARKIT_EYE_LOOK_UP_RIGHT:
+                tgt = max(tgt, max(Float32(0.0), sac_y))
+            elif i == ARKIT_EYE_LOOK_DOWN_LEFT or i == ARKIT_EYE_LOOK_DOWN_RIGHT:
+                tgt = max(tgt, max(Float32(0.0), -sac_y))
+            self.weights[i] = self.weights[i] + (tgt - self.weights[i]) * alpha
+
+    def write_morph_weights(self, mut out_weights: List[Float32], mesh_to_arkit_map: List[Int]):
+        """Maps ARKit-52 weights into a mesh's morph target array (pass empty map for direct 0..N mapping)."""
+        if len(mesh_to_arkit_map) == 0:
+            var n = min(len(out_weights), ARKIT_BLENDSHAPE_COUNT)
+            for i in range(n):
+                out_weights[i] = self.weights[i]
+            return
+        var n = min(len(out_weights), len(mesh_to_arkit_map))
+        for i in range(n):
+            var ch = mesh_to_arkit_map[i]
+            out_weights[i] = self.weights[ch] if (ch >= 0 and ch < ARKIT_BLENDSHAPE_COUNT) else Float32(0.0)
+
+    def apply_to_skeleton(
+        self, mut skel: SkeletonInstance, model: NativeModel, additive: Bool = True
+    ):
+        """Syncs ARKit-52 morphs into `skel.pose.morphs[target_morph_node]` (blending additively
+        by default so post-IK corrective morphs are preserved) AND drives hybrid jaw / left-eye /
+        right-eye bone rotations when configured."""
+        skel.ensure_topology(model)
+        var wrote_bones = False
+        if self.jaw_bone_node >= 0 and self.jaw_bone_node < skel.pose.count():
+            var jaw_ang = self.weights[ARKIT_JAW_OPEN] * self.jaw_max_open_rad
+            var q_jaw = angle_axis(jaw_ang, Vec3(1.0, 0.0, 0.0))
+            var base_r = model.nodes[self.jaw_bone_node].base_rotation if self.jaw_bone_node < len(model.nodes) else skel.pose.r[self.jaw_bone_node]
+            skel.pose.r[self.jaw_bone_node] = (base_r * q_jaw).normalized()
+            wrote_bones = True
+
+        var eye_l_yaw = (self.weights[ARKIT_EYE_LOOK_IN_LEFT] - self.weights[ARKIT_EYE_LOOK_OUT_LEFT]) * self.eye_max_yaw_rad
+        var eye_l_pitch = (self.weights[ARKIT_EYE_LOOK_DOWN_LEFT] - self.weights[ARKIT_EYE_LOOK_UP_LEFT]) * self.eye_max_pitch_rad
+        if self.left_eye_bone_node >= 0 and self.left_eye_bone_node < skel.pose.count():
+            var q_el = (angle_axis(eye_l_yaw, Vec3(0.0, 1.0, 0.0)) * angle_axis(eye_l_pitch, Vec3(1.0, 0.0, 0.0))).normalized()
+            var base_el = model.nodes[self.left_eye_bone_node].base_rotation if self.left_eye_bone_node < len(model.nodes) else skel.pose.r[self.left_eye_bone_node]
+            skel.pose.r[self.left_eye_bone_node] = (base_el * q_el).normalized()
+            wrote_bones = True
+
+        var eye_r_yaw = (self.weights[ARKIT_EYE_LOOK_OUT_RIGHT] - self.weights[ARKIT_EYE_LOOK_IN_RIGHT]) * self.eye_max_yaw_rad
+        var eye_r_pitch = (self.weights[ARKIT_EYE_LOOK_DOWN_RIGHT] - self.weights[ARKIT_EYE_LOOK_UP_RIGHT]) * self.eye_max_pitch_rad
+        if self.right_eye_bone_node >= 0 and self.right_eye_bone_node < skel.pose.count():
+            var q_er = (angle_axis(eye_r_yaw, Vec3(0.0, 1.0, 0.0)) * angle_axis(eye_r_pitch, Vec3(1.0, 0.0, 0.0))).normalized()
+            var base_er = model.nodes[self.right_eye_bone_node].base_rotation if self.right_eye_bone_node < len(model.nodes) else skel.pose.r[self.right_eye_bone_node]
+            skel.pose.r[self.right_eye_bone_node] = (base_er * q_er).normalized()
+            wrote_bones = True
+
+        if wrote_bones:
+            skel.update_matrices(model)
+
+        var m_node = self.target_morph_node
+        if m_node >= 0 and m_node < skel.node_count:
+            var existing_opt = skel.pose.morphs.get(m_node)
+            var existing_len = len(existing_opt.value()) if existing_opt else 0
+            var n_morphs = len(model.morph_names)
+            if m_node < len(model.nodes):
+                n_morphs = max(n_morphs, len(model.nodes[m_node].base_morph_weights))
+            n_morphs = max(n_morphs, existing_len)
+            if n_morphs == 0:
+                n_morphs = ARKIT_BLENDSHAPE_COUNT
+            var fac_w = List[Float32](length=n_morphs, fill=Float32(0.0))
+            self.write_morph_weights(fac_w, self.mesh_to_arkit_map)
+            if additive and existing_opt:
+                var merged = existing_opt.value().copy()
+                if len(merged) < n_morphs:
+                    merged.resize(n_morphs, Float32(0.0))
+                for k in range(n_morphs):
+                    merged[k] = _f_clamp01(merged[k] + fac_w[k])
+                skel.pose.morphs[m_node] = merged^
+            else:
+                skel.pose.morphs[m_node] = fac_w^
+
+    def apply_to_model(self, mut model: NativeModel):
+        """Writes ARKit-52 weights directly into `model.nodes[target_morph_node].morph_weights`."""
+        var m_node = self.target_morph_node
+        if m_node < 0 or m_node >= len(model.nodes):
+            return
+        var n_morphs = max(len(model.morph_names), len(model.nodes[m_node].base_morph_weights))
+        if n_morphs == 0:
+            n_morphs = ARKIT_BLENDSHAPE_COUNT
+        if len(model.nodes[m_node].morph_weights) < n_morphs:
+            model.nodes[m_node].morph_weights.resize(n_morphs, Float32(0.0))
+        self.write_morph_weights(model.nodes[m_node].morph_weights, self.mesh_to_arkit_map)
+
+
+def _sys_facial_rig_update(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var dt = Float32(1.0 / 60.0)
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt:
+        dt = ft_opt.value()[unsafe_offset=0].delta_seconds
+    var audio_opt = resources.get_ptr[AudioServer]()
+    var mask = world.bit_for[FacialRigComponent]()
+    var ents = world.query_entities(mask)
+    for i in range(len(ents)):
+        var fp = world.get_ptr_mut[FacialRigComponent](ents[i])
+        if fp:
+            ref fac = fp.value()[unsafe_offset=0]
+            if fac.audio_bus_drive and audio_opt:
+                ref srv = audio_opt.value()[unsafe_offset=0]
+                var telem = srv.reactive_telemetry()
+                var flux = max(Float32(0.0), telem.peak_level - telem.rms_level)
+                var zcr = min(
+                    Float32(0.8),
+                    telem.high_band / max(Float32(0.05), telem.sub_band + telem.mid_band + telem.high_band),
+                )
+                fac.drive_lip_sync_from_spectrum(
+                    telem.rms_level,
+                    telem.sub_band,
+                    telem.mid_band * Float32(0.55),
+                    telem.mid_band * Float32(0.45),
+                    telem.high_band,
+                    zcr,
+                    flux,
+                )
+            fac.step(dt)
+
+
+struct FacialPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
+    """Registers `FacialRigComponent` and parallel-safe `flint.anim.facial` in `STAGE_UPDATE`."""
+
+    def __init__(out self):
+        pass
+
+    def build(self, mut app: EngineApp):
+        _ = app.world.register_component[FacialRigComponent]()
+        if app.has_system(STAGE_UPDATE, "flint.anim.facial"):
+            return
+        var b_fac = app.world.bit_for[FacialRigComponent]()
+        var r_reads = List[UInt64]()
+        r_reads.append(FrameTime.RESOURCE_ID)
+        _ = app.add_system(
+            STAGE_UPDATE,
+            "flint.anim.facial",
+            _sys_facial_rig_update,
+            reads=b_fac,
+            writes=b_fac,
+            exclusive=False,
+            res_reads=r_reads,
+        )

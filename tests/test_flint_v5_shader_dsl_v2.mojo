@@ -1,0 +1,629 @@
+"""Flint v5 Bet B (Part 1) Test Suite: `ShaderDsl` v2 Multi-Target Compiler
+(SPIR-V + Direct WGSL & GLSL ES 3.00), Typed 16-Float `ShaderParamBlock`,
+Structured SSA IR, `.cube` `32^3` 3D LUT Suite & Stylized Lookdev Post-FX.
+"""
+from std.math import abs
+from std.memory import bitcast
+from std.testing import assert_equal, assert_false, assert_true
+from flint.core.math import Vec3
+from flint.devtools.tweaks import TweakPanel
+from flint.render.aaa_bsdf import (
+    AAA_MAT_MAX_TEX_ID,
+    AaaMaterial,
+    decode_material_tex_ids_cpu,
+)
+from flint.render.aaa_post_tsr import (
+    LUT3D_ATLAS_HEIGHT,
+    LUT3D_ATLAS_WIDTH,
+    LUT3D_DEFAULT_SIZE,
+    aaa_display_tonemap_direct_shader,
+    aaa_display_tonemap_shader,
+    aaa_lut3d_grade_shader,
+    eval_agx_tonemap_cpu,
+    eval_display_grade_cpu,
+    make_lut3d_anime_pastel,
+    make_lut3d_cinematic_teal_orange,
+    make_lut3d_identity,
+    make_lut3d_preset,
+    make_lut3d_warm_filmic,
+    parse_cube_lut_3d,
+    serialize_cube_lut_3d,
+)
+from flint.render.shader_dsl import (
+    BINDLESS_MAX_SLOTS,
+    BINDLESS_TEX_NONE_U16,
+    IR_OP_IF_BEGIN,
+    IR_OP_LOOP_BEGIN,
+    IR_OP_PARAM_F32,
+    IR_OP_SAMPLE_GRAD,
+    IR_OP_SAMPLE_LOD,
+    IR_STAGE_COMPUTE,
+    IR_STAGE_FRAGMENT,
+    IR_STAGE_VERTEX,
+    SHADER_PARAM_MAX_FLOATS,
+    GpuF32,
+    GpuVec2,
+    GpuVec3,
+    ShaderDsl,
+    ShaderIrBuilder,
+    ShaderParamBlock,
+    clamp_f,
+    cosine_palette,
+    fbm,
+    fresnel,
+    lower_ir_to_spirv,
+    mix_vec3,
+    noise3d,
+    sample_grad,
+    select_f,
+    sin_f,
+    smoothstep,
+    triplanar,
+    validate_ir,
+    voronoi,
+)
+from flint.render.shader_transpile import (
+    emit_glsl_es300,
+    emit_wgsl,
+    validate_glsl_es300_source,
+    validate_wgsl_source,
+)
+from flint.render.sketch_effects import (
+    STYLIZED_FX_CREASE_INK,
+    STYLIZED_FX_CROSS_HATCH,
+    STYLIZED_FX_HALFTONE,
+    STYLIZED_FX_KUWAHARA,
+    STYLIZED_FX_LUT3D,
+    STYLIZED_FX_NONE,
+    PostPassInputs,
+    StylizedLookdevConfig,
+    camera_raster_fragment_shader,
+    compile_post_pass,
+    stylized_crease_ink_shader,
+    stylized_hatch_halftone_shader,
+    stylized_kuwahara_painterly_shader,
+)
+from flint.render.spirv import IMAGE_OPERANDS_GRAD, OP_IMAGE_SAMPLE_EXPLICIT_LOD
+from flint.render.spirv_validate import validate_spirv_module
+from flint.render.surface_shader import (
+    SURFACE_SHADING_PBR_MULTILOBE,
+    SURFACE_SHADING_PBR_STANDARD,
+    SURFACE_SHADING_UNLIT,
+    SurfaceShader,
+    SurfaceShaderInputs,
+    SurfaceShaderOutputs,
+)
+
+
+def _spv_contains_sample_grad(words: List[UInt32]) -> Bool:
+    var i = 5
+    while i < len(words):
+        var h = words[i]
+        var wc = Int(h >> UInt32(16))
+        var op = h & UInt32(0xFFFF)
+        if wc <= 0 or i + wc > len(words):
+            break
+        if op == OP_IMAGE_SAMPLE_EXPLICIT_LOD and wc >= 8 and words[i + 5] == IMAGE_OPERANDS_GRAD:
+            return True
+        i += wc
+    return False
+
+
+# ============================================================================
+# Test Shaders
+# ============================================================================
+
+def _eval_v2_full_shader(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var speed = dsl.param_float("wave.speed", Float32(1.5), Float32(0.0), Float32(5.0), Float32(0.05))
+    var tint = dsl.param_color("wave.tint", Vec3(0.20, 0.75, 0.95))
+    var drift = dsl.param_vec3("wave.drift", Vec3(0.5, 0.0, -0.25), Float32(-2.0), Float32(2.0))
+
+    var p = inp.world_pos + drift * inp.time
+    var n = noise3d(p * Float32(1.2))
+    var f = fbm(p * Float32(0.7), octaves=3)
+    var v = voronoi(inp.uv * Float32(4.0))
+    var fr = fresnel(inp.normal, inp.view_dir, Float32(3.5))
+    var tri = triplanar(inp.world_pos, inp.normal, scale=Float32(0.5))
+    var sm = smoothstep(Float32(0.15), Float32(0.85), (n + f + tri) * Float32(0.33) + v * Float32(0.2))
+
+    # Exercise both automatic ray-differential sample_grad and explicit 16-bit slot sampling.
+    var tex_g = inp.sample_grad(inp.uv)
+    var tex_l = inp.sample_texture(inp.uv, dsl.f32(0.0))
+    var nrm_s = inp.sample_slot_grad(inp.normal_tex, inp.uv)
+    var orm_s = inp.sample_slot_lod(inp.orm_tex, inp.uv, dsl.f32(1.0))
+
+    # Exercise structured control flow (if/else + bounded loop + mutable vars).
+    var acc = dsl.var_f32_const(0.0)
+    var idx = dsl.var_u32(dsl.u32(0))
+    dsl.begin_loop()
+    var cur = idx.get()
+    dsl.break_if(cur.ge(UInt32(3)))
+    acc.set(acc.get() + sin_f(inp.time * speed + cur.to_f32()) * Float32(0.1))
+    idx.set(cur + UInt32(1))
+    dsl.end_loop()
+
+    var boost = dsl.var_f32_const(0.5)
+    dsl.if_then(sm.gt(Float32(0.5)))
+    boost.set(Float32(1.0) + acc.get())
+    dsl.else_branch()
+    boost.set(Float32(0.25) + acc.get() * Float32(0.5))
+    dsl.end_if()
+
+    var pal = cosine_palette(
+        sm + boost.get() * Float32(0.2),
+        dsl.vec3_const(0.5, 0.5, 0.5),
+        dsl.vec3_const(0.5, 0.5, 0.5),
+        dsl.vec3_const(1.0, 1.0, 1.0),
+        dsl.vec3_const(0.0, 0.33, 0.67),
+    )
+    var base = mix_vec3(tex_g, tex_l, dsl.f32(0.25)) * pal * tint
+    var em = tint * (fr * boost.get() + nrm_s.x() * Float32(0.05))
+    var rgh = clamp_f(Float32(0.25) + orm_s.y() * Float32(0.5), Float32(0.05), Float32(0.95))
+    return SurfaceShaderOutputs(
+        base_color=base,
+        roughness=rgh,
+        metallic=dsl.f32(0.15),
+        emissive=em,
+        clearcoat=fr,
+        world_pos_offset=dsl.vec3(dsl.f32(0.0), acc.get() * Float32(0.05), dsl.f32(0.0)),
+    )
+
+
+def _eval_golden_minimal(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var gain = dsl.param_float("gain", Float32(0.75), Float32(0.0), Float32(2.0))
+    var tint = dsl.param_color("tint", Vec3(0.4, 0.6, 0.8))
+    var tex = inp.sample_grad(inp.uv)
+    var mask = select_f(inp.uv.x().gt(Float32(0.5)), gain, dsl.f32(0.25))
+    var col = tex * tint * mask
+    return SurfaceShaderOutputs(base_color=col, roughness=dsl.f32(0.35), metallic=dsl.f32(0.1))
+
+
+def _custom_post_edge_tint(mut d: ShaderDsl, inp: PostPassInputs) -> GpuVec3:
+    var c_r = inp.sample_color_offset(1, 0)
+    var d_r = inp.sample_depth_offset(1, 0)
+    var n_r = inp.sample_normal_offset(1, 0)
+    var oid_r = inp.sample_object_id_offset(1, 0)
+    var mid_r = inp.sample_material_id_offset(1, 0)
+    var edge = select_f(
+        inp.object_id.ne(oid_r) | inp.material_id.ne(mid_r) | (inp.depth - d_r).gt(Float32(0.1)),
+        d.f32(1.0),
+        d.f32(0.0),
+    )
+    var n_blend = clamp_f(n_r.x() * Float32(0.05) + Float32(0.5), Float32(0.0), Float32(1.0))
+    return mix_vec3(mix_vec3(inp.color, c_r, n_blend * Float32(0.1)), d.vec3_const(0.05, 0.05, 0.08), edge)
+
+
+# ============================================================================
+# 1. 16-Bit Bindless Slots, `sample_grad` & Multi-Model `SurfaceShader` SPIR-V
+# ============================================================================
+
+def test_bindless_16bit_and_sample_grad_spirv() raises:
+    # Verify 16-bit bindless slot packing > 255 in AaaMaterial (words 24..25)
+    var mat = AaaMaterial()
+    mat.albedo_tex = 312
+    mat.normal_tex = 517
+    mat.orm_tex = 1029
+    mat.detail_normal_tex = 4095
+    var words = List[UInt32]()
+    mat.append_words(words)
+    var decoded = decode_material_tex_ids_cpu(words)
+    assert_equal(decoded[0], 312)
+    assert_equal(decoded[1], 517)
+    assert_equal(decoded[2], 1029)
+    assert_equal(decoded[3], 4095)
+    assert_equal(BINDLESS_TEX_NONE_U16, UInt32(0xFFFF))
+    assert_equal(Int(BINDLESS_MAX_SLOTS), AAA_MAT_MAX_TEX_ID)
+
+    # Verify SurfaceShader with 16-bit bindless + sample_grad validates in all shading models & RT modes
+    var sh_std = SurfaceShader("v2_full_std", _eval_v2_full_shader, shading_model=SURFACE_SHADING_PBR_STANDARD)
+    var spv_std = sh_std.compile_spirv(enable_ray_query=False, use_tile_list=True)
+    var rep_std = validate_spirv_module(spv_std)
+    assert_true(rep_std.valid, "v2 SurfaceShader PBR standard SPIR-V must be valid")
+    assert_true(_spv_contains_sample_grad(spv_std), "v2 SurfaceShader must emit OpImageSampleExplicitLod Grad")
+
+    var spv_rt = sh_std.compile_spirv(enable_ray_query=True, use_tile_list=True)
+    var rep_rt = validate_spirv_module(spv_rt)
+    assert_true(rep_rt.valid, "v2 SurfaceShader ray-query SPIR-V must be valid")
+
+    var sh_multi = SurfaceShader("v2_full_multi", _eval_v2_full_shader, shading_model=SURFACE_SHADING_PBR_MULTILOBE)
+    var rep_multi = validate_spirv_module(sh_multi.compile_spirv(enable_ray_query=False, use_tile_list=True))
+    assert_true(rep_multi.valid, "v2 SurfaceShader PBR multi-lobe SPIR-V must be valid")
+
+    var sh_unlit = SurfaceShader("v2_full_unlit", _eval_v2_full_shader, shading_model=SURFACE_SHADING_UNLIT)
+    var rep_unlit = validate_spirv_module(sh_unlit.compile_spirv(enable_ray_query=False, use_tile_list=True))
+    assert_true(rep_unlit.valid, "v2 SurfaceShader Unlit SPIR-V must be valid")
+
+    # Verify standalone free `sample_grad` helper on BindlessTex2D validates in SPIR-V
+    var dsl = ShaderDsl(push_words=4, enable_bindless=True)
+    var b_tex = dsl.bindless_tex2d(0, 4096)
+    var b_out = dsl.buffer[4](1)
+    var gid = dsl.global_id_x()
+    var uv = dsl.vec2_const(0.25, 0.75)
+    var ddx = dsl.vec2_const(0.01, 0.0)
+    var ddy = dsl.vec2_const(0.0, 0.01)
+    var s4 = sample_grad(dsl, b_tex, dsl.u32(350), uv, ddx, ddy)
+    b_out.store_vec4(b_out.base_word(gid), s4)
+    var spv_free = dsl.finish()
+    var rep_free = validate_spirv_module(spv_free)
+    assert_true(rep_free.valid, "standalone sample_grad(dsl, bindless, 350, ...) SPIR-V must be valid")
+    assert_true(_spv_contains_sample_grad(spv_free), "standalone sample_grad must emit Grad operand")
+
+    # Verify upgraded 16-bit camera_raster_fragment_shader validates cleanly
+    var cam_rep = validate_spirv_module(camera_raster_fragment_shader())
+    assert_true(cam_rep.valid, "camera_raster_fragment_shader 16-bit bindless SPIR-V must be valid")
+
+
+# ============================================================================
+# 2. Typed 16-Float `ShaderParamBlock`, F6 `TweakPanel` & JSON Metadata
+# ============================================================================
+
+def test_shader_param_block_tweak_panel_and_json() raises:
+    var pb = ShaderParamBlock()
+    var s0 = pb.param_float("wave.speed", Float32(1.5), Float32(0.0), Float32(5.0), Float32(0.05))
+    var s1 = pb.param_color("wave.tint", Vec3(0.2, 0.75, 0.95))
+    var s2 = pb.param_vec3("wave.drift", Vec3(0.5, -0.25, 1.0), Float32(-2.0), Float32(2.0))
+    assert_equal(s0, 0)
+    assert_equal(s1, 1)
+    assert_equal(s2, 4)
+    assert_equal(pb.used_floats, 7)
+    # Re-registering returns existing slot without consuming extra floats
+    assert_equal(pb.param_float("wave.speed", Float32(9.0), Float32(0.0), Float32(10.0)), 0)
+    assert_equal(pb.used_floats, 7)
+
+    # Fill remaining 9 floats up to exact 16-float cap
+    for k in range(9):
+        var sk = pb.param_float("extra_" + String(k), Float32(k) * Float32(0.1), Float32(0.0), Float32(2.0))
+        assert_equal(sk, 7 + k)
+    assert_equal(pb.used_floats, SHADER_PARAM_MAX_FLOATS)
+    assert_equal(pb.param_float("overflow_param", Float32(1.0)), -1)
+    assert_equal(pb.param_vec3("overflow_vec3", Vec3(0.0, 0.0, 0.0)), -1)
+
+    # Bind into F6 TweakPanel and round-trip live slider/color/vec3 edits
+    var panel = TweakPanel()
+    var reg_count = pb.register_into_tweak_panel(panel, prefix="shader")
+    assert_equal(reg_count, 12)
+    assert_true(panel.set("wave.speed", Float32(3.25)))
+    assert_true(panel.set_color("wave.tint", Vec3(0.9, 0.3, 0.1)))
+    assert_true(panel.set_vec3("wave.drift", Vec3(-1.5, 0.75, 0.25)))
+
+    assert_true(pb.sync_from_tweak_panel(panel, prefix="shader"))
+    assert_false(pb.sync_from_tweak_panel(panel, prefix="shader"), "second sync without edits must report False")
+    assert_true(abs(pb.get_float("wave.speed") - Float32(3.25)) < Float32(1e-4))
+    var tc = pb.get_color("wave.tint")
+    assert_true(abs(tc.x - Float32(0.9)) < Float32(1e-4) and abs(tc.y - Float32(0.3)) < Float32(1e-4))
+    var td = pb.get_vec3("wave.drift")
+    assert_true(abs(td.x - Float32(-1.5)) < Float32(1e-4) and abs(td.z - Float32(0.25)) < Float32(1e-4))
+
+    # Pack 16 floats to GPU UInt32 words
+    var words = pb.pack_words()
+    assert_equal(len(words), SHADER_PARAM_MAX_FLOATS)
+    assert_true(abs(bitcast[DType.float32](words[0]) - Float32(3.25)) < Float32(1e-5))
+    assert_true(abs(bitcast[DType.float32](words[1]) - Float32(0.9)) < Float32(1e-5))
+
+    # Serialize metadata JSON for Studio/MCP/web
+    var js = pb.to_metadata_json()
+    assert_true(js.find('"used_floats":16') >= 0)
+    assert_true(js.find('"max_floats":16') >= 0)
+    assert_true(js.find('"name":"wave.speed"') >= 0)
+    assert_true(js.find('"kind":"float"') >= 0)
+    assert_true(js.find('"kind":"color"') >= 0)
+    assert_true(js.find('"kind":"vec3"') >= 0)
+
+    # Reset defaults restores initial values cleanly
+    pb.reset_defaults()
+    assert_true(abs(pb.get_float("wave.speed") - Float32(1.5)) < Float32(1e-5))
+
+    # Verify SurfaceShader.extract_params() automatically discovers inline dsl.param_* declarations
+    var sh = SurfaceShader("v2_param_extract", _eval_v2_full_shader)
+    var extracted = sh.extract_params()
+    assert_equal(extracted.used_floats, 7)
+    assert_equal(len(extracted.specs), 3)
+    assert_equal(extracted.specs[0].name, "wave.speed")
+    assert_equal(extracted.specs[1].name, "wave.tint")
+    assert_equal(extracted.specs[2].name, "wave.drift")
+
+
+# ============================================================================
+# 3. Structured SSA IR & Direct WGSL / GLSL ES 3.00 Emission + Golden Tests
+# ============================================================================
+
+def test_ssa_ir_and_wgsl_glsl_es300_transpilation() raises:
+    var sh_full = SurfaceShader("v2_full_transpile", _eval_v2_full_shader)
+    var ir = sh_full.compile_ir()
+    assert_true(ir.is_portable, "pure ShaderDsl surface shader must be web-portable: " + ir.non_portable_reason)
+    assert_true(ir.uses_texture, "IR must record texture usage")
+    assert_true(ir.uses_sample_grad, "IR must record sample_grad usage")
+    assert_true(ir.uses_wpo, "IR must record world_pos_offset usage")
+    assert_true(ir.inst_count() > 80, "full math/noise/triplanar/loop shader must produce rich SSA IR")
+    assert_true(ir.has_op(IR_OP_SAMPLE_GRAD), "IR must contain IR_OP_SAMPLE_GRAD")
+    assert_true(ir.has_op(IR_OP_SAMPLE_LOD), "IR must contain IR_OP_SAMPLE_LOD")
+    assert_true(ir.has_op(IR_OP_PARAM_F32), "IR must contain IR_OP_PARAM_F32")
+    assert_true(ir.has_op(IR_OP_IF_BEGIN), "IR must contain structured if_begin")
+    assert_true(ir.has_op(IR_OP_LOOP_BEGIN), "IR must contain structured loop_begin")
+
+    var ir_dump = ir.dump_text()
+    assert_true(ir_dump.find("shader_ir v2_full_transpile") >= 0)
+    assert_true(ir_dump.find("sample_grad") >= 0)
+    assert_true(ir_dump.find("param_f32") >= 0)
+    assert_true(ir_dump.find("out base_color.x") >= 0)
+
+    # Emit WGSL & GLSL ES 3.00 from SSA IR and verify structural validity
+    var wgsl = emit_wgsl(ir)
+    var glsl = emit_glsl_es300(ir)
+    var v_wgsl = validate_wgsl_source(wgsl)
+    var v_glsl = validate_glsl_es300_source(glsl)
+    assert_true(v_wgsl.valid, "emitted WGSL must validate cleanly: " + v_wgsl.error)
+    assert_true(v_glsl.valid, "emitted GLSL ES 3.00 must validate cleanly: " + v_glsl.error)
+
+    # Check key language features in full WGSL output
+    assert_true(wgsl.find("textureSampleGrad(flint_albedo_tex, flint_sampler,") >= 0)
+    assert_true(wgsl.find("textureSampleLevel(flint_albedo_tex, flint_sampler,") >= 0)
+    assert_true(wgsl.find("flint_params.data[0u].x") >= 0)
+    assert_true(wgsl.find("inverseSqrt(") >= 0)
+    assert_true(wgsl.find("loop {") >= 0)
+    assert_true(wgsl.find("if (") >= 0)
+    assert_true(wgsl.find("} else {") >= 0)
+
+    # Check key language features in full GLSL ES 3.00 output
+    assert_true(glsl.startswith("#version 300 es\n"))
+    assert_true(glsl.find("textureGrad(u_flint_albedo_tex,") >= 0)
+    assert_true(glsl.find("textureLod(u_flint_albedo_tex,") >= 0)
+    assert_true(glsl.find("u_flint_params[0].x") >= 0)
+    assert_true(glsl.find("inversesqrt(") >= 0)
+    assert_true(glsl.find("while (true) {") >= 0)
+    assert_true(glsl.find("fma(") < 0, "GLSL ES 3.00 must never emit ES 3.20 fma()")
+
+    # Determinism check: identical shaders produce byte-identical WGSL & GLSL ES 3.00
+    assert_equal(wgsl, sh_full.compile_wgsl())
+    assert_equal(glsl, sh_full.compile_glsl_es300())
+
+    # Deterministic golden-string verification on minimal parametric + sample_grad + select shader
+    var sh_min = SurfaceShader("golden_min", _eval_golden_minimal)
+    var min_wgsl = sh_min.compile_wgsl()
+    var min_glsl = sh_min.compile_glsl_es300()
+    var min_glsl_splice = sh_min.compile_glsl_es300(include_version_header=False)
+    assert_true(validate_wgsl_source(min_wgsl).valid)
+    assert_true(validate_glsl_es300_source(min_glsl).valid)
+    assert_true(validate_glsl_es300_source(min_glsl_splice, require_version_header=False).valid)
+    assert_true(min_glsl_splice.find("#version 300 es") < 0)
+
+    # Verify exact golden parameter header & uniform mappings
+    assert_true(min_wgsl.find("// Flint Engine v5 ShaderDsl v2 -> WGSL (shader: golden_min)\n") >= 0)
+    assert_true(min_wgsl.find("// param[0] gain (float)\n// param[1] tint (color)\n") >= 0)
+    assert_true(min_wgsl.find("flint_params.data[0u].x; // gain\n") >= 0)
+    assert_true(min_wgsl.find("flint_params.data[0u].y; // tint.r\n") >= 0)
+    assert_true(min_wgsl.find("flint_params.data[0u].z; // tint.g\n") >= 0)
+    assert_true(min_wgsl.find("flint_params.data[0u].w; // tint.b\n") >= 0)
+    # Verify WGSL select(false_val, true_val, cond) vs GLSL (cond ? true_val : false_val)
+    assert_true(min_wgsl.find(" = select(") >= 0)
+    assert_true(min_glsl.find(" ? ") >= 0 and min_glsl.find(" : ") >= 0)
+    assert_true(min_glsl.find("u_flint_params[0].x; // gain\n") >= 0)
+    assert_true(min_glsl.find("u_flint_params[0].y; // tint.r\n") >= 0)
+    assert_true(min_glsl.find("u_flint_params[0].z; // tint.g\n") >= 0)
+    assert_true(min_glsl.find("u_flint_params[0].w; // tint.b\n") >= 0)
+
+
+# ============================================================================
+# 4. Adobe `.cube` 3D LUT Parser, `32^3` Sampler, Upload Desc & Presets
+# ============================================================================
+
+def test_cube_lut_3d_parser_sampler_and_presets() raises:
+    # 1. Exact identity 32^3 LUT
+    var id_lut = make_lut3d_identity(LUT3D_DEFAULT_SIZE)
+    assert_true(id_lut.valid)
+    assert_equal(id_lut.size, 32)
+    assert_equal(len(id_lut.entries), 32 * 32 * 32)
+    var probe = Vec3(0.173, 0.542, 0.889)
+    var tri = id_lut.sample_trilinear(probe)
+    var tet = id_lut.sample_tetrahedral(probe)
+    assert_true(abs(tri.x - probe.x) < Float32(1e-5))
+    assert_true(abs(tri.y - probe.y) < Float32(1e-5))
+    assert_true(abs(tri.z - probe.z) < Float32(1e-5))
+    assert_true(abs(tet.x - probe.x) < Float32(1e-5))
+    assert_true(abs(tet.y - probe.y) < Float32(1e-5))
+    assert_true(abs(tet.z - probe.z) < Float32(1e-5))
+
+    # 2. Parse a custom .cube 3D LUT with comments, TITLE, DOMAIN_MIN/MAX
+    var cube_src = String("# Test 2x2x2 Adobe .cube LUT\n")
+    cube_src += 'TITLE "Warm Swap"\n'
+    cube_src += "LUT_3D_SIZE 2\n"
+    cube_src += "DOMAIN_MIN 0.0 0.0 0.0\n"
+    cube_src += "DOMAIN_MAX 1.0 1.0 1.0\n\n"
+    cube_src += "0.0 0.0 0.0\n"  # (0,0,0)
+    cube_src += "1.0 0.2 0.0\n"  # (1,0,0)
+    cube_src += "0.0 1.0 0.1\n"  # (0,1,0)
+    cube_src += "1.0 1.0 0.2\n"  # (1,1,0)
+    cube_src += "0.0 0.1 1.0\n"  # (0,0,1)
+    cube_src += "1.0 0.3 1.0\n"  # (1,0,1)
+    cube_src += "0.0 1.0 1.0\n"  # (0,1,1)
+    cube_src += "1.0 1.0 1.0\n"  # (1,1,1)
+    var parsed = parse_cube_lut_3d(cube_src)
+    assert_true(parsed.valid, "valid .cube 3D LUT must parse: " + parsed.error)
+    assert_equal(parsed.title, "Warm Swap")
+    assert_equal(parsed.size, 2)
+    var mid = parsed.sample_trilinear(Vec3(1.0, 0.0, 0.0))
+    assert_true(abs(mid.x - Float32(1.0)) < Float32(1e-5) and abs(mid.y - Float32(0.2)) < Float32(1e-5))
+
+    # 3. Round-trip serialize -> parse on resampled 32^3 LUT + upload descriptor
+    var resampled = parsed.resample(32)
+    assert_true(resampled.valid)
+    assert_equal(resampled.size, 32)
+    var serialized = serialize_cube_lut_3d(resampled)
+    var reparsed = parse_cube_lut_3d(serialized)
+    assert_true(reparsed.valid, "serialized 32^3 .cube LUT must re-parse cleanly: " + reparsed.error)
+    var c_orig = resampled.sample_trilinear(Vec3(0.6, 0.3, 0.2))
+    var c_rt = reparsed.sample_trilinear(Vec3(0.6, 0.3, 0.2))
+    assert_true(abs(c_orig.x - c_rt.x) < Float32(1e-4) and abs(c_orig.y - c_rt.y) < Float32(1e-4) and abs(c_orig.z - c_rt.z) < Float32(1e-4))
+
+    var upload = reparsed.build_upload_desc_32()
+    assert_equal(upload.size, 32)
+    assert_equal(upload.atlas_width, LUT3D_ATLAS_WIDTH)
+    assert_equal(upload.atlas_height, LUT3D_ATLAS_HEIGHT)
+    assert_equal(len(upload.rgba8_pixels), LUT3D_ATLAS_WIDTH * LUT3D_ATLAS_HEIGHT * 4)
+    assert_equal(len(upload.rgba32f_pixels), LUT3D_ATLAS_WIDTH * LUT3D_ATLAS_HEIGHT * 4)
+    # Check corner (r=31, g=0, b=0) -> x=31, y=0 matches (1.0, 0.2, 0.0)
+    var off_r1 = (0 * LUT3D_ATLAS_WIDTH + 31) * 4
+    assert_true(abs(upload.rgba32f_pixels[off_r1] - Float32(1.0)) < Float32(1e-3))
+    assert_true(abs(upload.rgba32f_pixels[off_r1 + 1] - Float32(0.2)) < Float32(1e-3))
+
+    # 4. Malformed .cube rejection
+    assert_false(parse_cube_lut_3d("LUT_1D_SIZE 32\n0 0 0\n").valid)
+    assert_false(parse_cube_lut_3d("LUT_3D_SIZE 4\n0 0 0\n").valid)
+    assert_false(parse_cube_lut_3d("TITLE \"Empty\"\n").valid)
+
+    # 5. Built-in zero-asset artistic LUT presets
+    var lut_to = make_lut3d_cinematic_teal_orange()
+    var lut_wf = make_lut3d_warm_filmic()
+    var lut_ap = make_lut3d_anime_pastel()
+    assert_true(lut_to.valid and lut_wf.valid and lut_ap.valid)
+    var dark_grey = Vec3(0.15, 0.15, 0.15)
+    var bright_grey = Vec3(0.80, 0.80, 0.80)
+    var to_dark = lut_to.sample_trilinear(dark_grey)
+    var to_bright = lut_to.sample_trilinear(bright_grey)
+    assert_true(to_dark.z > to_dark.x, "teal-orange shadows should shift cooler (B > R)")
+    assert_true(to_bright.x > to_bright.z, "teal-orange highlights should shift warmer (R > B)")
+    var wf_bright = lut_wf.sample_trilinear(bright_grey)
+    assert_true(wf_bright.x > wf_bright.z, "warm filmic highlights should lean warm (R > B)")
+    var ap_dark = lut_ap.sample_trilinear(dark_grey)
+    assert_true(ap_dark.y > dark_grey.y, "anime pastel should gently lift shadows")
+    assert_equal(make_lut3d_preset("teal_orange").title, lut_to.title)
+    assert_equal(make_lut3d_preset("warm_filmic").title, lut_wf.title)
+    assert_equal(make_lut3d_preset("anime_pastel").title, lut_ap.title)
+
+    # 6. Validate GPU 32^3 3D LUT + ASC-CDL SPIR-V compute pass & untouched default display shaders
+    var lut_spv = aaa_lut3d_grade_shader()
+    assert_true(validate_spirv_module(lut_spv).valid, "aaa_lut3d_grade_shader SPIR-V must be valid")
+    assert_true(validate_spirv_module(aaa_display_tonemap_shader()).valid)
+    assert_true(validate_spirv_module(aaa_display_tonemap_direct_shader()).valid)
+
+
+# ============================================================================
+# 5. Stylized Lookdev Passes & Opt-In Golden Safety (`sketch_effects.mojo`)
+# ============================================================================
+
+def test_stylized_lookdev_passes_and_opt_in_defaults() raises:
+    # Default StylizedLookdevConfig MUST be strictly OFF (flags == 0)
+    var def_cfg = StylizedLookdevConfig()
+    assert_equal(def_cfg.flags, STYLIZED_FX_NONE)
+    assert_false(def_cfg.is_active())
+
+    var ghibli = StylizedLookdevConfig.preset_ghibli_watercolor()
+    assert_true(ghibli.is_active())
+    assert_true(ghibli.has_flag(STYLIZED_FX_KUWAHARA))
+    assert_true(ghibli.has_flag(STYLIZED_FX_CREASE_INK))
+    assert_true(ghibli.has_flag(STYLIZED_FX_LUT3D))
+    assert_false(ghibli.has_flag(STYLIZED_FX_HALFTONE))
+
+    var moebius = StylizedLookdevConfig.preset_moebius_ink()
+    assert_true(moebius.has_flag(STYLIZED_FX_CREASE_INK))
+    assert_true(moebius.has_flag(STYLIZED_FX_CROSS_HATCH))
+
+    var comic = StylizedLookdevConfig.preset_comic_halftone()
+    assert_true(comic.has_flag(STYLIZED_FX_CREASE_INK))
+    assert_true(comic.has_flag(STYLIZED_FX_HALFTONE))
+
+    # TweakPanel binding round-trip for StylizedLookdevConfig
+    var panel = TweakPanel()
+    _ = def_cfg.register_into_tweak_panel(panel, prefix="lookdev")
+    assert_false(panel.on("lookdev.crease_ink"))
+    assert_true(panel.set("lookdev.crease_ink", Float32(1.0)))
+    assert_true(panel.set("lookdev.kuwahara", Float32(1.0)))
+    assert_true(panel.set("lookdev.ink_strength", Float32(0.75)))
+    assert_true(def_cfg.sync_from_tweak_panel(panel, prefix="lookdev"))
+    assert_true(def_cfg.has_flag(STYLIZED_FX_CREASE_INK))
+    assert_true(def_cfg.has_flag(STYLIZED_FX_KUWAHARA))
+    assert_true(abs(def_cfg.ink_strength - Float32(0.75)) < Float32(1e-4))
+
+    # Validate all 3 built-in stylized SPIR-V compute shaders + custom PostPassInputs shader
+    var ink_rep = validate_spirv_module(stylized_crease_ink_shader())
+    assert_true(ink_rep.valid, "stylized_crease_ink_shader SPIR-V must be valid")
+    assert_true(ink_rep.instruction_count > 60)
+
+    var kuw_rep = validate_spirv_module(stylized_kuwahara_painterly_shader())
+    assert_true(kuw_rep.valid, "stylized_kuwahara_painterly_shader SPIR-V must be valid")
+    assert_true(kuw_rep.instruction_count > 120)
+
+    var hatch_rep = validate_spirv_module(stylized_hatch_halftone_shader())
+    assert_true(hatch_rep.valid, "stylized_hatch_halftone_shader SPIR-V must be valid")
+    assert_true(hatch_rep.instruction_count > 60)
+
+    var custom_post_rep = validate_spirv_module(compile_post_pass(_custom_post_edge_tint))
+    assert_true(custom_post_rep.valid, "custom compile_post_pass SPIR-V must be valid")
+
+    # Verify default AgX + display grade CPU references remain exact/unchanged
+    var agx_mid = eval_agx_tonemap_cpu(Vec3(0.18, 0.18, 0.18))
+    assert_true(agx_mid.x > Float32(0.25) and agx_mid.x < Float32(0.65))
+    var id_grade = eval_display_grade_cpu(agx_mid, Float32(1.0), Float32(1.0))
+    assert_true(abs(id_grade.x - agx_mid.x) < Float32(1e-6))
+    assert_true(abs(id_grade.y - agx_mid.y) < Float32(1e-6))
+    assert_true(abs(id_grade.z - agx_mid.z) < Float32(1e-6))
+
+
+def test_ir_first_validation_stage_dispatch_and_wpo_slicing() raises:
+    # 1. Verify SurfaceShader IR-first compile_spirv + compile_wpo_wgsl / compile_wpo_glsl_es300
+    var sh = SurfaceShader("ir_first_wpo_test", _eval_v2_full_shader)
+    var ir = sh.compile_ir(optimize=True)
+    var vrep = validate_ir(ir)
+    assert_true(vrep.valid, "optimized SurfaceShader IR must pass pre-emission validation")
+
+    var wpo_wgsl = sh.compile_wpo_wgsl()
+    var wpo_glsl = sh.compile_wpo_glsl_es300()
+    assert_true(wpo_wgsl.find("fn flint_eval_wpo") >= 0)
+    assert_true(wpo_glsl.find("vec3 flint_eval_wpo") >= 0)
+    assert_true(validate_wgsl_source(wpo_wgsl).valid, "WPO WGSL must validate")
+    assert_true(validate_glsl_es300_source(wpo_glsl).valid, "WPO GLSL ES 3.00 must validate")
+
+    # 2. Verify i32/vector/subgroup IR ops & const folding + stage_kind dispatch across SPIR-V, WGSL, GLSL
+    var b = ShaderIrBuilder("ir_v2_vec_i32_compute", stage_kind=IR_STAGE_COMPUTE, workgroup_x=64, workgroup_y=1, workgroup_z=1)
+    _ = b.add_storage_buffer(0, "out_buf", read_only=False)
+    var gid = b.global_id_x()
+    var ci1 = b.const_i32(7)
+    var ci2 = b.const_i32(-3)
+    var ci_sum = b.sadd(ci1, ci2)  # Folds to 4
+    var f_sum = b.s_to_f(ci_sum)
+    var v1 = b.vec3(f_sum, b.const_f32(1.0), b.const_f32(0.0))
+    var v2 = b.vec3(b.const_f32(0.0), b.const_f32(1.0), b.const_f32(0.0))
+    var cr = b.vec_cross(v1, v2)
+    var dt = b.vec_dot(v1, cr)
+    b.storage_store_f32(UInt32(0), gid, dt)
+    var cg = b.build(optimize=True)
+    assert_true(validate_ir(cg).valid, "compute IR with i32 + vec_dot + vec_cross must validate")
+    var spv_c = lower_ir_to_spirv(cg)
+    assert_true(validate_spirv_module(spv_c).valid, "lowered i32/vec compute SPIR-V must validate")
+    var wgsl_c = emit_wgsl(cg)
+    assert_true(wgsl_c.find("@compute") >= 0 and wgsl_c.find("cross(") >= 0 and wgsl_c.find("dot(") >= 0)
+    var glsl_c = emit_glsl_es300(cg)
+    assert_true(glsl_c.find("cross(") >= 0 and glsl_c.find("dot(") >= 0)
+
+    # 3. Verify vertex stage_kind dispatch across WGSL & GLSL ES 3.00
+    var bv = ShaderIrBuilder("ir_v2_vert_stage", stage_kind=IR_STAGE_VERTEX)
+    var c1 = bv.const_f32(1.0)
+    var v_out = bv.vec3(c1, c1, c1)
+    _ = bv.extract(v_out, UInt32(0))
+    var vg = bv.build(optimize=False)
+    assert_true(emit_wgsl(vg).find("fn flint_eval_wpo") >= 0)
+    assert_true(emit_glsl_es300(vg).find("vec3 flint_eval_wpo") >= 0)
+
+    # 4. Verify negative pre-emission validation rejects undeclared SSA operands & unmatched control flow
+    var bad = ShaderIrBuilder("ir_bad_ssa", stage_kind=IR_STAGE_FRAGMENT)
+    bad.if_begin(UInt32(9999))  # Undeclared SSA id + unclosed if_begin
+    var bad_g = bad.build(optimize=False)
+    var bad_rep = validate_ir(bad_g)
+    assert_false(bad_rep.valid, "invalid IR must fail validate_ir()")
+
+
+def main() raises:
+    print("[Flint v5] ShaderDsl v2 Multi-Target & Stylized Lookdev Suite")
+    test_bindless_16bit_and_sample_grad_spirv()
+    print("  [PASS] (1) 16-bit bindless slots, sample_grad & multi-model SurfaceShader SPIR-V")
+    test_shader_param_block_tweak_panel_and_json()
+    print("  [PASS] (2) Typed 16-float ShaderParamBlock, F6 TweakPanel binding & JSON metadata")
+    test_ssa_ir_and_wgsl_glsl_es300_transpilation()
+    print("  [PASS] (3) Structured SSA IR & direct WGSL / GLSL ES 3.00 emission + golden checks")
+    test_cube_lut_3d_parser_sampler_and_presets()
+    print("  [PASS] (4) Pure-Mojo .cube 3D LUT parser, 32^3 trilinear/tetrahedral sampler & presets")
+    test_stylized_lookdev_passes_and_opt_in_defaults()
+    print("  [PASS] (5) Stylized lookdev passes (ink/Kuwahara/hatch/halftone) & opt-in golden safety")
+    test_ir_first_validation_stage_dispatch_and_wpo_slicing()
+    print("  [PASS] (6) IR-first validation, i32/vec/stage dispatch & dead-output WPO slicing")
+    print("[Flint v5] ALL ShaderDsl v2 tests PASSED!")

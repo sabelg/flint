@@ -287,6 +287,11 @@ struct KimodoTextEncoder(Movable):
     var address: Int
     var pool: JobPool
 
+    def __init__(out self):
+        """Constructs an unloaded `KimodoTextEncoder` (`is_loaded() == False`)."""
+        self.address = 0
+        self.pool = JobPool()
+
     def __init__(out self, path: String) raises:
         self.address = 0
         self.pool = JobPool()
@@ -312,7 +317,14 @@ struct KimodoTextEncoder(Movable):
         if self.address:
             _ = external_call["munmap", Int32](self.address, Int64(_SIZE))
 
-    def encode(mut self, ids: List[Int]) raises -> List[Float32]:
+    def is_loaded(self) -> Bool:
+        return self.address != 0
+
+    def encode_sequence(mut self, ids: List[Int]) raises -> List[Float32]:
+        """Encodes BOS-prefixed LLM2Vec token IDs into unpooled `[(len(ids) - 1) * 4096]`
+        per-token hidden states for multi-token Kimodo conditioning."""
+        if self.address == 0:
+            raise Error("KimodoTextEncoder weights not loaded")
         var n = len(ids)
         if n < 2 or n > 64 or ids[0] != 128000:
             raise Error("Invalid LLM2Vec token sequence")
@@ -358,8 +370,23 @@ struct KimodoTextEncoder(Movable):
             for i in range(len(x)):
                 x[i] += down[i]
         x = _norm(x, self.address + 1048576)
-        var pooled = List[Float32](length=4096, fill=0)
+        var n_out = n - 1
+        var seq = List[Float32](capacity=n_out * 4096)
         for t in range(1, n):
+            var base = t * 4096
             for i in range(4096):
-                pooled[i] += x[t * 4096 + i] / Float32(n - 1)
+                seq.append(x[base + i])
+        return seq^
+
+    def encode(mut self, ids: List[Int]) raises -> List[Float32]:
+        var seq = self.encode_sequence(ids)
+        var n_tok = len(seq) // 4096
+        var pooled = List[Float32](length=4096, fill=0)
+        if n_tok <= 0:
+            return pooled^
+        var inv_n = Float32(1.0) / Float32(n_tok)
+        for t in range(n_tok):
+            var base = t * 4096
+            for i in range(4096):
+                pooled[i] += seq[base + i] * inv_n
         return pooled^

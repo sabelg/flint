@@ -24,6 +24,8 @@ from flint.assets.flmat import (
 )
 from flint.assets.flpk_v3 import SUB_ID_ANIMATED_GLB, decode_cooked_rig_slab
 from flint.assets.glb_native import parse_native_glb
+from flint.assets.glb_writer import encode_native_glb
+from flint.procedural.model_assembly import model_from_recipe_bytes
 from flint.assets.model import NativeMesh, NativeModel
 from flint.assets.server import AssetServer
 from flint.audio.plugin import AudioEmitterComponent
@@ -330,6 +332,17 @@ struct SceneAssetResolver(Resource, Movable):
             return (prev_id.value() if prev_id else -1, False, FlmatAsset())
 
     @staticmethod
+    def _loose_glb_bytes(path: String) -> List[UInt8]:
+        var raw = read_bytes(path)
+        if path.endswith(".flmodel"):
+            try:
+                var model = model_from_recipe_bytes(raw)
+                return encode_native_glb(model)
+            except:
+                return List[UInt8]()
+        return raw^
+
+    @staticmethod
     def _read_glb_bytes_for_ref(server: AssetServer, aref: AssetRef) -> List[UInt8]:
         var norm = normalize_asset_rel_path(aref.rel_path)
         var slot = server.meshes.find_slot_by_uuid(aref.uuid) if not aref.uuid.is_nil() else -1
@@ -344,7 +357,7 @@ struct SceneAssetResolver(Resource, Movable):
         if norm[0] and norm[1].byte_length() > 0:
             var full = server._resolve_loose_disk_path(norm[1])
             if full.byte_length() > 0:
-                var raw = read_bytes(full)
+                var raw = Self._loose_glb_bytes(full)
                 if len(raw) > 0:
                     return raw^
         if not aref.uuid.is_nil():
@@ -352,7 +365,7 @@ struct SceneAssetResolver(Resource, Movable):
             if s >= 0 and s < len(server.meshes.rel_paths):
                 var full = server._resolve_loose_disk_path(server.meshes.rel_paths[s])
                 if full.byte_length() > 0:
-                    var raw = read_bytes(full)
+                    var raw = Self._loose_glb_bytes(full)
                     if len(raw) > 0:
                         return raw^
         if norm[0] and norm[1].byte_length() > 0:

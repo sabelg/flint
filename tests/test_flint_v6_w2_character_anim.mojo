@@ -1,0 +1,1111 @@
+"""Flint v6 Wave 2 — Initiative #8: End-to-End Character Stack Verification Suite.
+
+Covers all 4 pillars (Experts #46–#54) in 100% Pure Mojo 1.2 under `--Werror`:
+  1. Directed HSM `.flanim` v3, composable `BlendNode` trees, and Bollo quintic TRS + Morph inertialization.
+  2. Live `MotionMatchingController` (O(1) continuation, trajectory prediction, clip-hop, foot lock),
+     `MotionWarpTarget`, zero-alloc `detmath` `FullBodyIkSolver`, and physical `ArticulatedRagdoll`.
+  3. Zero-alloc multi-bone `RbfPoseDriver`, wired `HelperJoints -> RbfPoseDriver -> Correctives`,
+     15-viseme coarticulated + hybrid bone `FacialRigComponent` (`AFAC` codec + ECS sync), and
+     Vulkan compute skinning SPIR-V (`SKIN_COR`, 8-weight, wide `UInt16` joints, morph targets).
+  4. `.flrig` v2 (`FRIG_VERSION = 2` IBMs/DOFs/IK/constraints + v1 compat), `128^3` sparse-hash
+     winding-number geodesic voxel binder + CoR export + `rig_pipe` compiler, two-pass
+     contact-preserving `ik_retarget` (fingers + non-unit scale), `KimodoConditioner` (`[3,50,4096]`
+     + spatial masks), and heading-local canonical 3-DOF `AmpSomaBridge`.
+"""
+from std.collections import Dict, List
+from std.math import abs, cos, isfinite, sin, sqrt
+from std.testing import assert_equal, assert_false, assert_true
+
+from flint.anim.animator import Animator
+from flint.anim.choreography import MotionWarpTarget, warp_placement_to_target
+from flint.anim.correctives import Correctives, PostIkDeformationStack, RbfPoseDriver
+from flint.anim.facial import (
+    ARKIT_BLENDSHAPE_COUNT,
+    ARKIT_JAW_OPEN,
+    ARKIT_MOUTH_FROWN_LEFT,
+    ARKIT_MOUTH_SMILE_LEFT,
+    VISEME_AA,
+    VISEME_COUNT,
+    VISEME_OH,
+    FacialRigComponent,
+    VisemeCue,
+    arkit_blendshape_names,
+)
+from flint.anim.flanim_ecs import (
+    FLANIM_VERSION,
+    RAGDOLL_SM_ACTIVE_PD,
+    RAGDOLL_SM_LIMP,
+    RagdollStateMachine,
+    load_flanim_bytes,
+    save_flanim_bytes,
+)
+from flint.anim.flrig import (
+    FRIG_FOURCC,
+    FRIG_IK_TWO_BONE,
+    FRIG_VERSION,
+    FrigConstraintDef,
+    FrigIkChainDef,
+    FrigJointDef,
+    FrigRigDef,
+    load_flrig_bytes,
+    save_flrig_bytes,
+)
+from flint.anim.geodesic_rig import (
+    CONSTRAINT_DISTANCE,
+    RigBoneSegment,
+    bind_mesh_geodesic_voxel,
+    solid_angle_winding_number,
+)
+from flint.anim.graph import (
+    AnimGraphDef,
+    BlendNodeDef,
+    BlendSample2DDef,
+    BlendSpace2DDef,
+    Condition,
+    LayerDef,
+    OP_EQ,
+    OP_GT,
+    OP_LT,
+    StateDef,
+    TransitionDef,
+)
+from flint.anim.helper_joints import HELPER_HALF, HelperJoints
+from flint.anim.inertialize import InertializeScalar, halflife_to_bollo_duration
+from flint.anim.sync import ClipInfo
+from flint.anim.jacobian_ik import (
+    FullBodyIkSolver,
+    IkChain,
+    IkEffectorTarget,
+    IkJoint,
+    IkSdlsScratch,
+    JointConeLimit,
+    clamp_swing_twist_cone,
+    solve_ik_sdls_scratch,
+)
+from flint.anim.mocap_filter import ContactCleanupConfig, apply_mocap_cleanup_to_take
+from flint.anim.mocap_types import (
+    MbQuat,
+    MbVec3,
+    MocapFrame,
+    MocapTake,
+    SOMA77_HIPS,
+    soma77_skeleton,
+)
+from flint.anim.motion_matching import (
+    MotionDatabase,
+    MotionFeature,
+    MotionMatchingController,
+)
+from flint.anim.plugin import (
+    AnimAssetCache,
+    AnimPlugin,
+    FullBodyIkComponent,
+    PostIkDeformationComponent,
+    SkeletonComponent,
+    register_anim_codecs,
+)
+from flint.app.engine_app import AppConfig, EngineApp
+from flint.physics.world import PhysicsWorld
+from flint.scene.transform_hierarchy import LocalTransform
+from flint.anim.pose import Inertializer, Pose, SkeletonInstance
+from flint.anim.procedural import Placement
+from flint.anim.ragdoll import ArticulatedRagdoll
+from flint.anim.rig_pipe import eval_rig_pipe_with_mesh
+from flint.anim.skinning import SKIN_COR, SKIN_MAX_INFLUENCES
+from flint.anim.soma_retarget import IkRetargetConfig, ik_retarget
+from flint.assets.model import (
+    NativeAnimation,
+    NativeChannel,
+    NativeModel,
+    NativeNode,
+    NativeSkin,
+)
+from flint.core.math import Quat, Vec3
+from flint.core.serial import BlobReader, BlobWriter
+from flint.core.transform import Mat4
+from flint.ml.amp_soma_bridge import (
+    GYM_V2_3DOF_OBS_DIM,
+    GYM_V2_OBS_DIM,
+    AmpSomaBridge,
+    _soma15_joint_indices,
+)
+from flint.ml.kimodo import (
+    KIMODO_FEATURES,
+    KIMODO_MAX_TOKENS,
+    KIMODO_TOKEN_DIM,
+    KimodoConditioner,
+)
+from flint.ml.kimodo_text import KimodoTextEncoder
+from flint.ml.rgbmocap import generate_demo_mocap_take, mocap_take_to_mb_clip
+from flint.procedural.brush_level import BrushLevel
+from flint.render.aaa_skinning_rt import (
+    AAA_GPU_SKIN_MODE_COR,
+    AAA_SKIN_COR_CENTERS_BASE,
+    AAA_SKIN_EXTRA4_BASE,
+    AAA_SKIN_WIDE_J03_BASE,
+    DualQuat,
+    aaa_dq_skinning_shader,
+    skin_vertex_cor_8_cpu,
+)
+from flint.scene.scene import ComponentRegistry
+
+
+def _make_simple_clip(
+    name: String,
+    node_idx: Int,
+    y_start: Float32,
+    y_end: Float32,
+    morph_val: Float32 = Float32(0.0),
+    duration: Float32 = Float32(1.0),
+) -> NativeAnimation:
+    var a = NativeAnimation()
+    a.name = name
+    a.duration = duration
+    var ch_t = NativeChannel()
+    ch_t.node = node_idx
+    ch_t.path = 0
+    ch_t.times = [Float32(0.0), duration]
+    ch_t.values = [
+        Float32(0.0), y_start, Float32(0.0),
+        Float32(0.0), y_end, Float32(0.0),
+    ]
+    a.channels.append(ch_t^)
+    if morph_val != Float32(0.0):
+        var ch_m = NativeChannel()
+        ch_m.node = node_idx
+        ch_m.path = 3
+        ch_m.times = [Float32(0.0), duration]
+        ch_m.values = [morph_val, morph_val, morph_val, morph_val]
+        a.channels.append(ch_m^)
+    return a^
+
+
+def _make_test_humanoid_model(
+    scale_factor: Float32 = Float32(1.0),
+    with_fingers: Bool = False,
+) -> NativeModel:
+    """Synthetic Mixamo-named humanoid model with optional non-unit root scale and fingers."""
+    var m = NativeModel()
+    var names: List[String] = [
+        "RootScale",    # 0 (non-skin parent applying root scale)
+        "Hips",         # 1
+        "Spine",        # 2
+        "Spine1",       # 3
+        "Spine2",       # 4
+        "Neck",         # 5
+        "Head",         # 6
+        "LeftShoulder", # 7
+        "LeftArm",      # 8
+        "LeftForeArm",  # 9
+        "LeftHand",     # 10
+        "RightShoulder",# 11
+        "RightArm",     # 12
+        "RightForeArm", # 13
+        "RightHand",    # 14
+        "LeftUpLeg",    # 15
+        "LeftLeg",      # 16
+        "LeftFoot",     # 17
+        "LeftToeBase",  # 18
+        "RightUpLeg",   # 19
+        "RightLeg",     # 20
+        "RightFoot",    # 21
+        "RightToeBase", # 22
+    ]
+    var parents: List[Int] = [
+        -1, 0, 1, 2, 3, 4, 5,
+        4, 7, 8, 9,
+        4, 11, 12, 13,
+        1, 15, 16, 17,
+        1, 19, 20, 21,
+    ]
+    var offsets: List[Vec3] = [
+        Vec3(0.0, 0.0, 0.0),
+        Vec3(0.0, 0.94, 0.0),
+        Vec3(0.0, 0.12, 0.0),
+        Vec3(0.0, 0.14, 0.0),
+        Vec3(0.0, 0.15, 0.0),
+        Vec3(0.0, 0.16, 0.0),
+        Vec3(0.0, 0.12, 0.0),
+        Vec3(0.06, 0.12, 0.0),
+        Vec3(0.14, 0.0, 0.0),
+        Vec3(0.28, 0.0, 0.0),
+        Vec3(0.25, 0.0, 0.0),
+        Vec3(-0.06, 0.12, 0.0),
+        Vec3(-0.14, 0.0, 0.0),
+        Vec3(-0.28, 0.0, 0.0),
+        Vec3(-0.25, 0.0, 0.0),
+        Vec3(0.10, -0.04, 0.0),
+        Vec3(0.0, -0.42, 0.0),
+        Vec3(0.0, -0.40, 0.0),
+        Vec3(0.0, -0.08, 0.14),
+        Vec3(-0.10, -0.04, 0.0),
+        Vec3(0.0, -0.42, 0.0),
+        Vec3(0.0, -0.40, 0.0),
+        Vec3(0.0, -0.08, 0.14),
+    ]
+    if with_fingers:
+        names.extend([
+            String("LeftHandIndex1"), String("LeftHandIndex2"), String("LeftHandIndex3"),
+            String("RightHandIndex1"), String("RightHandIndex2"), String("RightHandIndex3"),
+        ])
+        parents.extend([10, 23, 24, 14, 26, 27])
+        offsets.extend([
+            Vec3(0.06, 0.0, 0.0), Vec3(0.04, 0.0, 0.0), Vec3(0.03, 0.0, 0.0),
+            Vec3(-0.06, 0.0, 0.0), Vec3(-0.04, 0.0, 0.0), Vec3(-0.03, 0.0, 0.0),
+        ])
+
+    for i in range(len(names)):
+        var nd = NativeNode()
+        nd.name = names[i]
+        nd.translation = offsets[i]
+        nd.base_translation = offsets[i]
+        nd.rotation = Quat.identity()
+        nd.base_rotation = Quat.identity()
+        if i == 0:
+            nd.scale = Vec3(scale_factor, scale_factor, scale_factor)
+            nd.base_scale = Vec3(scale_factor, scale_factor, scale_factor)
+        else:
+            nd.scale = Vec3(1.0, 1.0, 1.0)
+            nd.base_scale = Vec3(1.0, 1.0, 1.0)
+        m.nodes.append(nd^)
+
+    for i in range(len(parents)):
+        if parents[i] >= 0:
+            m.nodes[parents[i]].children.append(i)
+        else:
+            m.roots.append(i)
+
+    var skin = NativeSkin()
+    for i in range(1, len(names)):
+        skin.joints.append(i)
+        var id_m = Mat4()
+        for col in range(4):
+            for row in range(4):
+                skin.inverse_bind.append(id_m.at(row, col))
+    m.skins.append(skin^)
+    m.ensure_parents()
+    return m^
+
+
+def _clip_infos_for(model: NativeModel) -> List[ClipInfo]:
+    var out = List[ClipInfo]()
+    for i in range(len(model.animations)):
+        var ci = ClipInfo()
+        ci.name = model.animations[i].name
+        ci.duration = model.animations[i].duration
+        out.append(ci^)
+    return out^
+
+
+# ===========================================================================
+# Pillar 1: Directed HSM `.flanim` v3, Composable BlendNodes & Bollo Morphs
+# ===========================================================================
+
+
+def test_pillar1_hsm_blend_nodes_and_bollo_morphs() raises:
+    print("  [1/4] Pillar 1: Directed HSM .flanim v3, BlendNode trees & Bollo morph inertialization...")
+    assert_equal(FLANIM_VERSION, 3)
+
+    var g = AnimGraphDef()
+    g.name = "hero_hsm_v3"
+    g.inertialize_morphs = True
+    g.params = [String("speed"), String("strafe"), String("attack")]
+    g.clip_names = [String("idle"), String("walk"), String("strafe"), String("add_up")]
+
+    # 2D blend space + composable BlendNodeDef tree: Blend2D -> Additive(add_up)
+    var bs2d = BlendSpace2DDef()
+    bs2d.name = "loco_2d"
+    bs2d.param_x = 0
+    bs2d.param_y = 1
+    bs2d.samples.append(BlendSample2DDef(0, Float32(0.0), Float32(0.0)))
+    bs2d.samples.append(BlendSample2DDef(1, Float32(1.0), Float32(0.0)))
+    bs2d.samples.append(BlendSample2DDef(2, Float32(0.0), Float32(1.0)))
+    g.blend_spaces_2d.append(bs2d^)
+
+    var n_idle = g.add_blend_node(BlendNodeDef.clip_node(0, Float32(1.0), True, -1, "idle_n"))
+    var n_b2d = g.add_blend_node(BlendNodeDef.blend2d_node(0, "loco_2d_n"))
+    var n_add_clip = g.add_blend_node(BlendNodeDef.clip_node(3, Float32(1.0), True, -1, "add_n"))
+    var n_add = g.add_blend_node(BlendNodeDef.additive_node(n_b2d, n_add_clip, Float32(0.5), -1, -1, Float32(0.0), "add_root"))
+
+    # HSM hierarchy:
+    # 0: Locomotion (composite, initial_substate=1 -> Idle)
+    # 1: Idle (parent=0, blend_node=n_idle)
+    # 2: Move (parent=0, blend_node=n_add)
+    # 3: Attack (parent=-1, clip=2)
+    var s_loco = StateDef()
+    s_loco.name = "Locomotion"
+    s_loco.is_composite = True
+    s_loco.initial_substate = 1
+    var s_idle = StateDef()
+    s_idle.name = "Idle"
+    s_idle.clip = 0
+    s_idle.parent_state = 0
+    s_idle.blend_node = n_idle
+    var s_move = StateDef()
+    s_move.name = "Move"
+    s_move.clip = 1
+    s_move.parent_state = 0
+    s_move.blend_node = n_add
+    var s_atk = StateDef()
+    s_atk.name = "Attack"
+    s_atk.clip = 2
+    g.states.append(s_loco^)
+    g.states.append(s_idle^)
+    g.states.append(s_move^)
+    g.states.append(s_atk^)
+
+    # Directed transitions:
+    _ = g.add_directed_transition(1, 2, Float32(0.06), [Condition(0, OP_GT, Float32(0.2))], False, Float32(0.0), True, 1)
+    _ = g.add_directed_transition(2, 1, Float32(0.06), [Condition(0, OP_LT, Float32(0.1))], False, Float32(0.0), True, 1)
+    # Ancestor rule: ANY substate of Locomotion (0) -> Attack (3) when attack == 1
+    _ = g.add_directed_transition(0, 3, Float32(0.05), [Condition(2, OP_EQ, Float32(1.0))], False, Float32(0.0), False, 5)
+    # Exit-time rule: Attack (3) -> Locomotion (0) automatically after normalized_time >= 0.75
+    _ = g.add_directed_transition(3, 0, Float32(0.06), List[Condition](), True, Float32(0.75), False, 2)
+
+    var lyr = LayerDef()
+    lyr.name = "UpperOverlay"
+    lyr.clip = 3
+    lyr.blend_node = n_add_clip
+    lyr.weight = Float32(0.0)
+    lyr.inertialize_on_toggle = True
+    g.layers.append(lyr^)
+
+    # 1. Verify .flanim v3 binary roundtrip
+    var bytes = save_flanim_bytes(g)
+    assert_true(len(bytes) > 64)
+    var g2 = load_flanim_bytes(bytes)
+    assert_equal(g2.name, "hero_hsm_v3")
+    assert_true(g2.inertialize_morphs)
+    assert_equal(len(g2.states), 4)
+    assert_true(g2.states[0].is_composite)
+    assert_equal(g2.states[0].initial_substate, 1)
+    assert_equal(g2.states[2].parent_state, 0)
+    assert_equal(g2.states[2].blend_node, n_add)
+    assert_equal(len(g2.blend_nodes), len(g.blend_nodes))
+    assert_equal(len(g2.transitions), 4)
+    assert_true(g2.transitions[3].has_exit_time)
+    assert_false(g2.transitions[3].can_interrupt)
+    assert_true(g2.layers[0].inertialize_on_toggle)
+
+    # 2. Verify live HSM transitions, ancestor inheritance, composite descent & BlendNode evaluation
+    var model = NativeModel()
+    var nd = NativeNode()
+    nd.name = "Root"
+    nd.base_translation = Vec3(0.0, 0.0, 0.0)
+    nd.base_rotation = Quat.identity()
+    nd.base_scale = Vec3(1.0, 1.0, 1.0)
+    nd.base_morph_weights = [Float32(0.0), Float32(0.0)]
+    nd.morph_weights = [Float32(0.0), Float32(0.0)]
+    model.nodes.append(nd^)
+    model.roots.append(0)
+    model.ensure_parents()
+    model.animations.append(_make_simple_clip("idle", 0, Float32(0.0), Float32(0.0), Float32(0.1)))
+    model.animations.append(_make_simple_clip("walk", 0, Float32(1.0), Float32(1.0), Float32(0.8)))
+    model.animations.append(_make_simple_clip("strafe", 0, Float32(2.0), Float32(2.0), Float32(0.4)))
+    model.animations.append(_make_simple_clip("add_up", 0, Float32(0.0), Float32(0.4), Float32(0.0)))
+
+    var anim = Animator()
+    anim.configure(g2, _clip_infos_for(model))
+    var p_speed = anim.param("speed")
+    var p_attack = anim.param("attack")
+    anim.update(model, 1, Float32(0.05))
+    # Composite descent from Locomotion (0) -> Idle (1)
+    assert_equal(anim.state, 1)
+    assert_equal(len(anim.active_state_path), 2)
+    assert_equal(anim.active_state_path[0], 0)
+    assert_equal(anim.active_state_path[1], 1)
+
+    # Trigger Idle -> Move (Blend2D + Additive)
+    anim.set(p_speed, Float32(1.0))
+    anim.update(model, 1, Float32(0.05))
+    assert_equal(anim.state, 2)
+    for _ in range(10):
+        anim.update(model, 1, Float32(0.05))
+    # Move = Blend2D(walk=1.0) + 0.5 * Additive(0.4 * t) => y > 0.95
+    assert_true(anim.pose.t[0].y >= Float32(0.95) and anim.pose.t[0].y <= Float32(1.30))
+
+    # Ancestor transition: Move (child of Locomotion) inherits Locomotion -> Attack!
+    anim.set(p_attack, Float32(1.0))
+    anim.update(model, 1, Float32(0.05))
+    assert_equal(anim.state, 3)
+    anim.set(p_attack, Float32(0.0))
+    # Before exit_time (0.75), Attack stays active (non-interruptible)
+    anim.update(model, 1, Float32(0.30))
+    assert_equal(anim.state, 3)
+    # After exit_time >= 0.75, Attack exits to Locomotion (0) which descends into Idle (1)
+    anim.set(p_speed, Float32(0.0))
+    anim.update(model, 1, Float32(0.55))  # advances Attack clip_time to 0.85 >= 0.75
+    anim.update(model, 1, Float32(0.05))  # fires exit-time edge Attack -> Locomotion -> Idle
+    assert_equal(anim.state, 1)
+
+    # 3. Verify Bollo quintic TRS + Morph inertialization settles cleanly to exact 0 without overshoot
+    var iz_s = InertializeScalar()
+    iz_s.start(Float32(1.0), Float32(0.0), Float32(0.25))
+    var mid_v = iz_s.evaluate_at(Float32(0.125))
+    assert_true(mid_v > Float32(0.0) and mid_v < Float32(1.0))
+    assert_true(abs(iz_s.evaluate_at(Float32(0.25))) < Float32(1.0e-5))
+    _ = iz_s.step(Float32(0.26))
+    assert_true(iz_s.is_finished())
+    assert_true(halflife_to_bollo_duration(Float32(0.1)) > Float32(0.2))
+
+    var iner = Inertializer()
+    var p_from = Pose(1)
+    p_from.t[0] = Vec3(0.0, 0.0, 0.0)
+    p_from.morphs[0] = [Float32(0.0), Float32(0.0)]
+    var p_to = Pose(1)
+    p_to.t[0] = Vec3(0.0, 2.0, 0.0)
+    p_to.morphs[0] = [Float32(1.0), Float32(0.5)]
+    var p_cur = p_from.copy()
+    iner.apply(p_cur, p_from, False, Float32(0.1), Float32(0.016))
+    var p_work = p_to.copy()
+    iner.apply(p_work, p_to, True, Float32(0.1), Float32(0.05))
+    # Mid-transition morph should smoothly interpolate between 0 and 1 (no pop, no overshoot!)
+    var m0_mid = p_work.morphs[0][0]
+    assert_true(m0_mid > Float32(0.01) and m0_mid < Float32(0.99))
+    for _ in range(15):
+        p_work = p_to.copy()
+        iner.apply(p_work, p_to, False, Float32(0.1), Float32(0.05))
+    assert_true(abs(p_work.morphs[0][0] - Float32(1.0)) < Float32(1.0e-4))
+    assert_true(abs(p_work.t[0].y - Float32(2.0)) < Float32(1.0e-4))
+
+
+# ===========================================================================
+# Pillar 2: Live MotionMatchingController, FullBodyIkSolver & ArticulatedRagdoll
+# ===========================================================================
+
+
+def test_pillar2_motion_matching_full_body_ik_and_ragdoll() raises:
+    print("  [2/4] Pillar 2: Live MotionMatchingController, FullBodyIkSolver & Physical Ragdoll...")
+
+    # 1. MotionDatabase O(1) continuation + live MotionMatchingController + MotionWarpTarget
+    var db = MotionDatabase()
+    for clip_id in range(2):
+        var speed = Float32(1.5) if clip_id == 0 else Float32(3.5)
+        for fi in range(20):
+            var t = Float32(fi) / Float32(30.0)
+            var feat = MotionFeature()
+            feat.traj_pos_200 = Vec3(0.0, 0.0, speed * Float32(0.2))
+            feat.traj_pos_400 = Vec3(0.0, 0.0, speed * Float32(0.4))
+            feat.traj_pos_800 = Vec3(0.0, 0.0, speed * Float32(0.8))
+            feat.left_foot_pos = Vec3(-0.1, 0.02 + Float32(0.06) * abs(sin(t * Float32(6.0))), Float32(0.15) * sin(t * Float32(6.0)))
+            feat.right_foot_pos = Vec3(0.1, 0.02 + Float32(0.06) * abs(cos(t * Float32(6.0))), Float32(-0.15) * sin(t * Float32(6.0)))
+            feat.hip_vel = Vec3(0.0, 0.0, speed)
+            db.add_frame(clip_id, fi, t, feat)
+    db.finalize_and_normalize()
+    assert_equal(len(db.clip_spans), 2)
+    assert_equal(db.continuation_frame(0, Float32(5.0) / Float32(30.0), Float32(0.1)), 5)
+    assert_equal(db.continuation_frame(1, Float32(10.0) / Float32(30.0), Float32(0.1)), 30)
+
+    var model = _make_test_humanoid_model()
+    model.animations.append(_make_simple_clip("walk", 1, Float32(0.94), Float32(0.94)))
+    model.animations.append(_make_simple_clip("run", 1, Float32(0.90), Float32(0.90)))
+    var skel = SkeletonInstance(len(model.nodes))
+    skel.reset_to_rest(model)
+    var g_mm = AnimGraphDef()
+    var s0 = StateDef(); s0.name = "walk"; s0.clip = 0
+    g_mm.states.append(s0^)
+    var anim = Animator()
+    anim.configure(g_mm, _clip_infos_for(model))
+    var mm_ctrl = MotionMatchingController()
+    mm_ctrl.hip_node = 1
+    mm_ctrl.configure_legs(15, 16, 17, 19, 20, 21)
+    mm_ctrl.search_interval_s = Float32(0.05)
+
+    for _ in range(4):
+        _ = mm_ctrl.update(db, anim, skel, model, 1, Vec3(0.0, 0.0, 1.5), Float32(0.0), Float32(0.033))
+    assert_equal(mm_ctrl.current_clip, 0)
+    for _ in range(8):
+        _ = mm_ctrl.update(db, anim, skel, model, 1, Vec3(0.0, 0.0, 3.5), Float32(0.0), Float32(0.033))
+    assert_equal(mm_ctrl.current_clip, 1)
+    assert_true(mm_ctrl.hops_count >= 1)
+
+    # MotionWarpTarget
+    var warp_tgt = MotionWarpTarget.make(Vec3(2.5, 0.0, 1.2), Float32(30.0), Float32(0.0), Float32(1.0))
+    var base_p = Placement(Vec3(1.8, 0.0, 0.8), Vec3(1.0, 1.0, 1.0), Float32(5.0))
+    var warped = warp_placement_to_target(base_p, Vec3(1.8, 0.0, 0.8), Float32(5.0), Float32(1.0), warp_tgt)
+    assert_true((warped.position - Vec3(2.5, 0.0, 1.2)).length() < Float32(1.0e-4))
+    assert_true(abs(warped.yaw - Float32(30.0)) < Float32(1.0e-4))
+
+    # 2. Zero-alloc detmath solve_ik_sdls_scratch & FullBodyIkSolver
+    var arm = IkChain(Vec3(0.0, 0.0, 0.0))
+    for i in range(4):
+        var ax = Vec3(0.0, 0.0, 1.0) if (i & 1) == 0 else Vec3(0.0, 1.0, 0.0)
+        arm.joints.append(IkJoint.make(ax, Vec3(0.35, 0.0, 0.0)))
+    var sdls_scratch = IkSdlsScratch()
+    var sdls_res = solve_ik_sdls_scratch(arm, Vec3(0.85, 0.45, 0.15), sdls_scratch)
+    assert_true(sdls_res.residual_m < Float32(0.03))
+
+    # Swing-twist cone clamping
+    var big_q = Quat.from_euler(Float32(1.5), Float32(1.2), Float32(0.0))
+    var jlim = JointConeLimit.make(16, Float32(30.0), Float32(-20.0), Float32(20.0), Float32(0.1), Vec3(0.0, 1.0, 0.0))
+    var clamped_q = clamp_swing_twist_cone(big_q, jlim)
+    assert_true(abs(clamped_q.length() - Float32(1.0)) < Float32(1.0e-3))
+    var angled_up = clamped_q.rotate(Vec3(0.0, 1.0, 0.0))
+    assert_true(angled_up.y >= cos(Float32(0.58)), "Swing angle clamped inside cone")
+
+    # FullBodyIkSolver on humanoid SkeletonInstance
+    var fb_skel = SkeletonInstance(len(model.nodes))
+    fb_skel.reset_to_rest(model)
+    var fb = FullBodyIkSolver(1)
+    fb.add_joint_limit(JointConeLimit.make(16, Float32(110.0), Float32(-10.0), Float32(10.0), Float32(0.15), Vec3(0.0, -1.0, 0.0)))
+    var hand_start = fb_skel.global_position(14)
+    var hand_goal = hand_start + Vec3(0.08, 0.12, 0.14)
+    var effs = List[IkEffectorTarget]()
+    effs.append(IkEffectorTarget.position_rot(14, hand_goal, Quat.identity(), Float32(1.0), Float32(0.0), 11, False))
+    effs.append(IkEffectorTarget.look_at(6, Vec3(0.5, 1.8, 1.0), Vec3(0.0, 0.0, 1.0), Float32(0.8), 4))
+    var fb_res = fb.solve(fb_skel, model, effs, 18)
+    assert_true(fb_res.converged or fb_res.max_pos_err_m < Float32(0.08))
+    var hand_after = fb_skel.global_position(14)
+    assert_true((hand_after - hand_goal).length() < (hand_start - hand_goal).length())
+
+    # 3. Physical ArticulatedRagdoll: grounded vs airborne zero-skyhook + limb self-collision
+    def _build_rag(m_in: NativeModel) -> ArticulatedRagdoll:
+        var r = ArticulatedRagdoll()
+        r.bind_skeleton(m_in)
+        var l_hips = r.add_limb_from_model(m_in, 1, -1, Float32(16.0), Float32(0.14), Float32(0.24))
+        var l_chest = r.add_limb_from_model(m_in, 4, l_hips, Float32(18.0), Float32(0.15), Float32(0.32))
+        _ = r.add_limb_from_model(m_in, 8, l_chest, Float32(3.5), Float32(0.06), Float32(0.28))
+        _ = r.add_limb_from_model(m_in, 12, l_chest, Float32(3.5), Float32(0.06), Float32(0.28))
+        var l_lleg = r.add_limb_from_model(m_in, 15, l_hips, Float32(8.0), Float32(0.08), Float32(0.42))
+        _ = r.add_limb_from_model(m_in, 16, l_lleg, Float32(5.0), Float32(0.06), Float32(0.40))
+        var l_rleg = r.add_limb_from_model(m_in, 19, l_hips, Float32(8.0), Float32(0.08), Float32(0.42))
+        _ = r.add_limb_from_model(m_in, 20, l_rleg, Float32(5.0), Float32(0.06), Float32(0.40))
+        return r^
+
+    var rag = _build_rag(model)
+    rag.enable_non_adjacent_self_collisions()
+    var rag_skel = SkeletonInstance(len(model.nodes))
+    rag_skel.reset_to_rest(model)
+    rag.handoff_from_skeleton(rag_skel, Placement(Vec3(0.0, 0.0, 0.0)), model, Float32(1.0 / 60.0))
+    rag.step(Float32(1.0 / 60.0), 4)
+    assert_true(len(rag.limbs) >= 6)
+
+    # Airborne ragdoll (y = +5.0m) must lose balance (zero skyhook attitude recovery torque!)
+    var air_rag = _build_rag(model)
+    air_rag.handoff_from_skeleton(rag_skel, Placement(Vec3(0.0, 5.0, 0.0)), model, Float32(1.0 / 60.0))
+    air_rag.step(Float32(1.0 / 60.0), 4)
+    assert_true(air_rag.balance_lost, "Airborne ragdoll must not apply skyhook root torque")
+    assert_true(air_rag.last_capture_point_err > Float32(100.0))
+
+    # Non-adjacent capsule self-collision separates overlapping limbs
+    var sep_rag = _build_rag(model)
+    sep_rag.enable_non_adjacent_self_collisions()
+    sep_rag.handoff_from_skeleton(rag_skel, Placement(Vec3(0.0, 0.5, 0.0)), model, Float32(1.0 / 60.0))
+    if len(sep_rag.limbs) >= 6:
+        # Pick two non-adjacent limbs whose self-collision mask bit is set
+        var la = -1
+        var lb = -1
+        for i in range(len(sep_rag.limbs)):
+            for j in range(i + 1, len(sep_rag.limbs)):
+                if (sep_rag.self_collision_masks[i] & (UInt32(1) << UInt32(j))) != UInt32(0):
+                    la = i
+                    lb = j
+                    break
+            if la >= 0:
+                break
+        assert_true(la >= 0 and lb >= 0, "Non-adjacent self-collision pairs enabled")
+        sep_rag.states[la].com_pos = Vec3(0.0, 1.5, 0.0)
+        sep_rag.states[lb].com_pos = Vec3(0.01, 1.5, 0.0)
+        sep_rag.self_collision_contacts = 0
+        sep_rag._solve_self_collisions()
+        assert_true(sep_rag.self_collision_contacts > 0, "Self-collision detected and resolved overlap")
+        assert_true((sep_rag.states[lb].com_pos - sep_rag.states[la].com_pos).length() > Float32(0.02))
+
+
+# ===========================================================================
+# Pillar 3: Post-IK Deformation, Coarticulated Facial & Vulkan Compute Skinning
+# ===========================================================================
+
+
+def test_pillar3_post_ik_facial_and_compute_skinning() raises:
+    print("  [3/4] Pillar 3: Post-IK Deformation, Coarticulated Facial & Compute SKIN_COR/8w/Morphs...")
+
+    # 1. Zero-alloc multi-bone RbfPoseDriver + HelperJoints -> RbfPoseDriver -> Correctives stack
+    var rbf = RbfPoseDriver(8, True)
+    rbf.driver_nodes = [8, 9]
+    rbf.add_multi_bone_pose(
+        [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)], 0
+    )
+    rbf.add_multi_bone_pose(
+        [Float32(0.0), Float32(1.1), Float32(0.0), Float32(1.0), Float32(0.0), Float32(0.0)], 1
+    )
+    rbf.finalize()
+    rbf.evaluate_multi_into([Float32(0.0), Float32(1.1), Float32(0.0), Float32(1.0), Float32(0.0), Float32(0.0)])
+    assert_equal(len(rbf.weights), 2)
+    assert_true(rbf.weights[1] > Float32(0.85), "Multi-bone RBF activates target pose")
+
+    # Binary roundtrip of RbfPoseDriver
+    var rbf_w = BlobWriter()
+    rbf.write_bin(rbf_w)
+    var rbf_r = BlobReader(rbf_w.data.copy())
+    var rbf_back = RbfPoseDriver.read_bin(rbf_r)
+    assert_equal(len(rbf_back.driver_nodes), 2)
+    assert_equal(len(rbf_back.centers), len(rbf.centers))
+
+    # Full PostIkDeformationStack wired into SkeletonInstance + morph weights
+    var model = _make_test_humanoid_model()
+    model.morph_names = [String("shoulder_rest"), String("shoulder_raise")]
+    model.morph_weights = [Float32(0.0), Float32(0.0)]
+    model.nodes[1].base_morph_weights = [Float32(0.0), Float32(0.0)]
+    model.nodes[1].morph_weights = [Float32(0.0), Float32(0.0)]
+    var skel = SkeletonInstance(len(model.nodes))
+    skel.reset_to_rest(model)
+    skel.pose.r[8] = Quat.from_euler(Float32(0.0), Float32(0.0), Float32(1.1))
+    skel.pose.r[9] = Quat.from_euler(Float32(1.0), Float32(0.0), Float32(0.0))
+    skel.update_matrices(model)
+
+    var stack = PostIkDeformationStack(1)
+    stack.helpers.add_helper(7, 8, HELPER_HALF, Float32(0.5), Vec3(1.0, 0.0, 0.0))
+    stack.rbf_drivers.append(rbf.copy())
+    stack.correctives.add_row(8, 1, Float32(0.0), Float32(1.1))
+    stack.apply_to_skeleton(skel, model)
+    assert_equal(stack.evaluations, 1)
+    assert_true(1 in skel.pose.morphs)
+    assert_true(skel.pose.morphs[1][1] > Float32(0.5), "PostIkDeformationStack drove morph weight 1")
+
+    # 2. Coarticulated 15-viseme + PCM + hybrid bone FacialRigComponent + AFAC codec
+    var fac = FacialRigComponent()
+    assert_equal(VISEME_COUNT, 15)
+    fac.jaw_bone_node = 6
+    fac.target_morph_node = 1
+    fac.set_expression(ARKIT_MOUTH_SMILE_LEFT, Float32(0.9))
+    fac.set_expression(ARKIT_MOUTH_FROWN_LEFT, Float32(0.9))
+    fac.enqueue_viseme_cue(VisemeCue.make(VISEME_AA, Float32(0.0), Float32(0.12), Float32(1.0)))
+    fac.enqueue_viseme_cue(VisemeCue.make(VISEME_OH, Float32(0.10), Float32(0.12), Float32(0.9)))
+    fac.step(Float32(0.05))
+    assert_true(fac.weights[ARKIT_JAW_OPEN] > Float32(0.2), "Coarticulated viseme cue opens jaw")
+    # Conflict resolution prevents simultaneous max smile + max frown
+    assert_true(
+        fac.weights[ARKIT_MOUTH_SMILE_LEFT] + fac.weights[ARKIT_MOUTH_FROWN_LEFT] <= Float32(1.15)
+    )
+    # Test Goertzel PCM lip-sync drives visemes cleanly
+    var pcm = List[Float32](capacity=512)
+    for i in range(512):
+        var t = Float32(i) / Float32(16000.0)
+        pcm.append(Float32(0.6) * sin(Float32(6.2831853) * Float32(720.0) * t))
+    fac.drive_lip_sync_from_pcm(pcm, Float32(16000.0))
+    assert_true(fac.viseme_strength > Float32(0.05), "Goertzel PCM lip-sync drives viseme strength")
+
+    # Hybrid jaw bone + model morph sync
+    model.morph_names = arkit_blendshape_names()
+    model.morph_weights = List[Float32](length=ARKIT_BLENDSHAPE_COUNT, fill=Float32(0.0))
+    model.nodes[1].base_morph_weights = List[Float32](length=ARKIT_BLENDSHAPE_COUNT, fill=Float32(0.0))
+    model.nodes[1].morph_weights = List[Float32](length=ARKIT_BLENDSHAPE_COUNT, fill=Float32(0.0))
+    fac.bind_model_morph_map(model)
+    fac.apply_to_skeleton(skel, model)
+    fac.apply_to_model(model)
+    assert_true(len(model.morph_weights) == ARKIT_BLENDSHAPE_COUNT)
+
+    # Codec registration & AFAC binary roundtrip
+    var reg = ComponentRegistry()
+    register_anim_codecs(reg)
+    var fac_w = BlobWriter()
+    fac.write_bin(fac_w)
+    var fac_r = BlobReader(fac_w.data.copy())
+    var fac2 = FacialRigComponent.read_bin(fac_r, 1)
+    assert_equal(fac2.jaw_bone_node, 6)
+    assert_equal(fac2.target_morph_node, 1)
+
+    # 3. Vulkan Compute Skinning SPIR-V validation + 8-weight SKIN_COR reference
+    var spirv = aaa_dq_skinning_shader(0, 1)
+    assert_true(len(spirv) > 256, "Upgraded SPIR-V compute skinning shader generated")
+    assert_equal(spirv[0], UInt32(0x07230203))  # Valid SPIR-V magic number
+    assert_equal(AAA_GPU_SKIN_MODE_COR, 2)
+    assert_equal(SKIN_COR, 2)
+    assert_equal(SKIN_MAX_INFLUENCES, 8)
+    assert_true(AAA_SKIN_COR_CENTERS_BASE > 0)
+    assert_true(AAA_SKIN_EXTRA4_BASE > AAA_SKIN_COR_CENTERS_BASE)
+    assert_true(AAA_SKIN_WIDE_J03_BASE > AAA_SKIN_EXTRA4_BASE)
+
+    # Verify 8-influence SKIN_COR CPU reference preserves volume on 120-deg forearm twist
+    var bones_dq = List[DualQuat]()
+    for j in range(8):
+        var ang = Float32(j) * Float32(0.30)
+        var q = Quat.from_euler(ang, Float32(0.0), Float32(0.0)).normalized()
+        bones_dq.append(DualQuat(q.x, q.y, q.z, q.w, Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)))
+    var j8 = Array[Int, 8](fill=0)
+    var w8 = Array[Float32, 8](fill=Float32(0.125))
+    for k in range(8):
+        j8[k] = k
+    var cor_res = skin_vertex_cor_8_cpu(
+        bones_dq, j8, w8, Vec3(0.0, 0.1, 0.0), Vec3(0.0, 1.0, 0.0), Vec3(0.0, 0.0, 0.0)
+    )
+    # Radius from twist axis (0.1) MUST be preserved under SKIN_COR (zero candy-wrapper collapse!)
+    assert_true(abs(cor_res[0].length() - Float32(0.1)) < Float32(0.005))
+    assert_true(abs(cor_res[1].length() - Float32(1.0)) < Float32(0.005))
+
+
+# ===========================================================================
+# Pillar 4: .flrig v2, 128^3 Sparse Geodesic, IK Retarget, Kimodo & AMP Bridge
+# ===========================================================================
+
+
+def test_pillar4_flrig_v2_geodesic_ik_retarget_kimodo_amp() raises:
+    print("  [4/4] Pillar 4: .flrig v2, 128^3 Sparse Geodesic, IK Retarget, Kimodo & AMP Bridge...")
+
+    # 1. .flrig v2 (IBMs + DOF limits + IK chains + constraints) + v1 backwards compatibility
+    assert_equal(FRIG_VERSION, 2)
+    var rig = FrigRigDef()
+    rig.name = "mecha_hero"
+    rig.joints.append(FrigJointDef("root", -1, Vec3(0.0, 1.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    var j_thigh = FrigJointDef("thigh", 0, Vec3(0.15, -0.1, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+    j_thigh.set_dof_limits(Float32(1.4), Float32(0.9), Float32(-0.5), Float32(0.5), Vec3(0.0, -1.0, 0.0))
+    rig.joints.append(j_thigh^)
+    rig.joints.append(FrigJointDef("shin", 1, Vec3(0.0, -0.42, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    rig.ik_chains.append(FrigIkChainDef("left_leg", "root", "thigh", "shin", Vec3(0.0, 0.0, 1.0), FRIG_IK_TWO_BONE))
+    rig.constraints.append(
+        FrigConstraintDef(CONSTRAINT_DISTANCE, 0, 2, Float32(0.52), Float32(-3.14), Float32(3.14), Float32(1.0))
+    )
+    rig.compute_inverse_bind_matrices()
+    assert_true(rig.joints[2].has_inverse_bind)
+    var bind_shin_world = Vec3(0.15, 0.48, 0.0)
+    var inv_check = rig.joints[2].inverse_bind.transform_point(bind_shin_world)
+    assert_true(inv_check.length() < Float32(1.0e-4), "IBM inverts global bind transform")
+
+    var rig_bytes = save_flrig_bytes(rig)
+    var rig2 = load_flrig_bytes(rig_bytes)
+    assert_equal(rig2.name, "mecha_hero")
+    assert_equal(len(rig2.joints), 3)
+    assert_true(rig2.joints[1].has_dof_limits)
+    assert_true(abs(rig2.joints[1].swing_x_rad - Float32(1.4)) < Float32(1.0e-5))
+    assert_true(rig2.joints[2].has_inverse_bind)
+    assert_equal(len(rig2.ik_chains), 1)
+    assert_equal(rig2.ik_chains[0].name, "left_leg")
+    assert_equal(len(rig2.constraints), 1)
+
+    # Craft legacy v1 .flrig payload via BlobWriter and verify seamless backwards-compatible decode
+    var wv1 = BlobWriter()
+    wv1.begin(FRIG_FOURCC, 1)
+    wv1.text("legacy_rig_v1")
+    wv1.u32(UInt32(1))
+    wv1.text("hips")
+    wv1.integer(-1)
+    wv1.f32(Float32(0.0)); wv1.f32(Float32(0.9)); wv1.f32(Float32(0.0))
+    wv1.f32(Float32(0.0)); wv1.f32(Float32(0.0)); wv1.f32(Float32(0.0)); wv1.f32(Float32(1.0))
+    wv1.f32(Float32(1.0)); wv1.f32(Float32(1.0)); wv1.f32(Float32(1.0))
+    wv1.u32(UInt32(0))  # chains
+    wv1.u32(UInt32(0))  # sockets
+    wv1.end()
+    var rig_v1 = load_flrig_bytes(wv1.data)
+    assert_equal(rig_v1.name, "legacy_rig_v1")
+    assert_equal(len(rig_v1.joints), 1)
+
+    # 2. 128^3 Sparse-Hash Winding-Number Geodesic Binder + Open-Mesh Winding + Rig-Pipe Compiler
+    var lvl = BrushLevel()
+    _ = lvl.add_box(Vec3(-0.32, 0.0, -0.10), Vec3(-0.08, 0.92, 0.10))
+    _ = lvl.add_box(Vec3(0.08, 0.0, -0.10), Vec3(0.32, 0.92, 0.10))
+    _ = lvl.add_box(Vec3(-0.32, 0.88, -0.10), Vec3(0.32, 1.24, 0.10))
+    var biped = lvl.build_mesh()
+
+    var bones = List[RigBoneSegment]()
+    bones.append(RigBoneSegment("pelvis", -1, Vec3(0.0, 0.94, 0.0), Vec3(0.0, 1.18, 0.0), Float32(0.09)))
+    bones.append(RigBoneSegment("left_leg", 0, Vec3(-0.20, 0.88, 0.0), Vec3(-0.20, 0.05, 0.0), Float32(0.08)))
+    bones.append(RigBoneSegment("right_leg", 0, Vec3(0.20, 0.88, 0.0), Vec3(0.20, 0.05, 0.0), Float32(0.08)))
+
+    var bound128 = bind_mesh_geodesic_voxel(biped, bones, grid_resolution=128, falloff_power=Float32(3.5))
+    assert_true(bound128.sparse_mode, "128^3 uses sparse-hash voxel grid")
+    assert_equal(bound128.grid_resolution_used, 128)
+    assert_true(bound128.occupied_voxels > 1000)
+    assert_equal(bound128.bound_vertices, biped.vertex_count())
+    assert_true(bound128.cor_computed, "Le-Hodgins CoR pivots exported")
+    assert_equal(len(bound128.mesh.centers), biped.vertex_count() * 3)
+
+    # Non-watertight open box (remove one face): winding number still identifies interior!
+    var open_lvl = BrushLevel()
+    _ = open_lvl.add_box(Vec3(-0.2, 0.0, -0.2), Vec3(0.2, 0.4, 0.2))
+    var open_box = open_lvl.build_mesh()
+    var open_idx = List[Int]()
+    for k in range(6, len(open_box.indices)):
+        open_idx.append(open_box.indices[k])
+    open_box.indices = open_idx^
+    var wn_in = solid_angle_winding_number(Vec3(0.0, 0.2, 0.0), open_box.positions, open_box.indices)
+    var wn_out = solid_angle_winding_number(Vec3(1.5, 0.2, 0.0), open_box.positions, open_box.indices)
+    assert_true(abs(wn_in) > Float32(0.5), "Open box interior has high winding number")
+    assert_true(abs(wn_out) < Float32(0.2), "Open box exterior has near-zero winding number")
+
+    # End-to-end mesh-to-.flrig v2 Rig-Pipe compiler
+    var rp = eval_rig_pipe_with_mesh(
+        "template humanoid | bind_geodesic 64 3.5 2 | constrain dist 3 5 0.36 | build_flrig compiled_v2",
+        biped,
+    )
+    assert_true(rp.ok)
+    assert_true(rp.has_bound_mesh)
+    assert_true(rp.sparse_voxel_mode)
+    assert_equal(rp.voxel_res_used, 64)
+    assert_true(rp.cor_computed)
+    assert_equal(rp.constraints_solved, 1)
+    assert_true(rp.has_flrig)
+    var rp_rig = load_flrig_bytes(rp.flrig_bytes)
+    assert_equal(rp_rig.name, "compiled_v2")
+    assert_true(len(rp_rig.joints) >= 7)
+    assert_true(len(rp_rig.ik_chains) >= 2)
+    assert_equal(len(rp_rig.constraints), 1)
+    assert_true(rp_rig.joints[0].has_inverse_bind)
+
+    # 3. Contact-preserving two-pass ik_retarget (non-unit scale + fingers + contact flags preserved)
+    var take = generate_demo_mocap_take(30, Float32(30.0))
+    _ = apply_mocap_cleanup_to_take(take, ContactCleanupConfig())
+    var clip = mocap_take_to_mb_clip(take)
+    assert_true(clip.has_contact_flags(), "mocap_take_to_mb_clip preserves contact flags")
+    assert_equal(len(clip.left_foot_contacts), 30)
+
+    var scaled_model = _make_test_humanoid_model(Float32(1.25), True)
+    var ik_res = ik_retarget(clip, scaled_model, Dict[String, String](), IkRetargetConfig())
+    assert_equal(ik_res.core_bones_mapped, 22)
+    assert_equal(ik_res.fingers_mapped, 6)
+    assert_true(ik_res.foot_contacts_locked > 0)
+    assert_true(
+        ik_res.foot_slide_after_cm <= ik_res.foot_slide_before_cm + Float32(0.25),
+        "Two-pass IK retargeting preserves/reduces foot slide",
+    )
+    assert_equal(len(ik_res.anim.channels), 29)
+
+    # 4. KimodoConditioner: full [3, 50, 4096] multi-token + heading + spatial masks
+    var kcond = KimodoConditioner()
+    kcond.encode_prompt("person walks forward then waves right hand")
+    kcond.set_heading(Float32(0.75))
+    kcond.add_root_waypoint(0, MbVec3(0.0, 0.94, 0.0), Float32(0.75), True)
+    kcond.add_joint_keyframe(15, 19, MbVec3(0.35, 1.55, 0.4), MbQuat.identity(), True)
+    var prefix = List[List[Float32]]()
+    prefix.append(List[Float32](length=KIMODO_FEATURES, fill=Float32(0.1)))
+    kcond.set_prefix_features(prefix)
+
+    var mean = List[Float32](length=KIMODO_FEATURES, fill=Float32(0.0))
+    var scale = List[Float32](length=KIMODO_FEATURES, fill=Float32(1.0))
+    var batch = kcond.build_conditioning_tensors(30, mean, scale)
+    assert_equal(batch.active_tokens, 7)
+    assert_equal(batch.text_embedding.shape[0], 3)
+    assert_equal(batch.text_embedding.shape[1], KIMODO_MAX_TOKENS)
+    assert_equal(batch.text_embedding.shape[2], KIMODO_TOKEN_DIM)
+    for ti in range(7):
+        var tok_sum = Float32(0.0)
+        for d in range(64):
+            tok_sum += abs(batch.text_embedding.fget(ti * KIMODO_TOKEN_DIM + d))
+        assert_true(tok_sum > Float32(0.1), "Prompt token must be non-zero")
+    assert_true(abs(batch.first_heading_angle.fget(0) - Float32(0.75)) < Float32(1.0e-5))
+    assert_true(batch.constrained_entries > 370)
+    var n_feat = 30 * KIMODO_FEATURES
+    assert_equal(batch.constraint_mask.int_at(2 * n_feat), 0)
+    assert_equal(batch.constraint_mask.int_at(0), 1)
+    assert_equal(batch.constraint_mask.int_at(n_feat), 1)
+
+    # 5. AmpSomaBridge: unique 15-limb mapping, heading-local yaw invariance, hemisphere safety, 3-DOF
+    var jmap15 = _soma15_joint_indices()
+    assert_equal(len(jmap15), 15)
+    for a in range(15):
+        for b in range(a + 1, 15):
+            assert_true(jmap15[a] != jmap15[b], "All 15 AMP SOMA joint mappings must be unique")
+
+    var base_take = MocapTake()
+    base_take.name = "yaw_test"
+    base_take.fps = Float32(30.0)
+    var sk77 = soma77_skeleton()
+    base_take.joint_names = sk77.names.copy()
+    base_take.parent_indices = sk77.parents.copy()
+    var rot_take = base_take.copy()
+    var q_yaw90 = Quat.from_euler(Float32(0.0), Float32(1.5707963), Float32(0.0))
+
+    for f in range(5):
+        var mf0 = MocapFrame(f, Float32(f) / Float32(30.0))
+        mf0.root_pos = Vec3(Float32(0.0), Float32(0.95), Float32(f) * Float32(0.05))
+        mf0.left_foot_contact = (f % 2 == 0)
+        mf0.joint_rotations = List[Quat](length=77, fill=Quat.identity())
+        mf0.joint_rotations[SOMA77_HIPS] = Quat.from_euler(Float32(0.05), Float32(0.1) * Float32(f), Float32(0.0))
+        if f == 1:
+            var qf = mf0.joint_rotations[SOMA77_HIPS]
+            mf0.joint_rotations[SOMA77_HIPS] = Quat(-qf.x, -qf.y, -qf.z, -qf.w)
+
+        var mf1 = mf0.copy()
+        mf1.root_pos = q_yaw90.rotate(mf0.root_pos)
+        mf1.joint_rotations[SOMA77_HIPS] = q_yaw90.multiply(mf0.joint_rotations[SOMA77_HIPS]).normalized()
+        base_take.frames.append(mf0^)
+        rot_take.frames.append(mf1^)
+
+    var amp_a = AmpSomaBridge.from_mocap_take(base_take)
+    var amp_b = AmpSomaBridge.from_mocap_take(rot_take)
+    assert_equal(amp_a.obs_dim, GYM_V2_OBS_DIM)
+    assert_equal(amp_a.num_transitions, 3)
+    assert_equal(len(amp_a.transitions), len(amp_b.transitions))
+    for i in range(len(amp_a.transitions)):
+        assert_true(
+            abs(amp_a.transitions[i] - amp_b.transitions[i]) < Float32(1.0e-3),
+            "AMP v2 transitions must be heading-local yaw-invariant & hemisphere-safe",
+        )
+    assert_true(abs(amp_a.transitions[9]) < Float32(1.5), "Hemisphere flip must not cause angular-velocity spike")
+
+    var amp_3dof_a = AmpSomaBridge.from_mocap_take_3dof(base_take)
+    var amp_3dof_b = AmpSomaBridge.from_mocap_take_3dof(rot_take)
+    assert_equal(amp_3dof_a.obs_dim, GYM_V2_3DOF_OBS_DIM)
+    assert_equal(amp_3dof_a.num_transitions, 3)
+    for i in range(len(amp_3dof_a.transitions)):
+        assert_true(
+            abs(amp_3dof_a.transitions[i] - amp_3dof_b.transitions[i]) < Float32(1.0e-3),
+            "AMP 3-DOF transitions must be heading-local yaw-invariant",
+        )
+
+
+def test_round2_anim_runtime_closure() raises:
+    print("  [5/5] Round 2 Cutover: Additive Facial/No-Mutate, FullBodyIkComponent, Ragdoll v2/Collapse, Animator Pool & Kimodo Encoder...")
+
+    # 1. #46/#51 FacialRigComponent blends additively into per-entity SkeletonInstance.pose.morphs
+    #    without clobbering PostIkDeformationComponent morphs or mutating shared AnimAssetCache.models
+    var model = _make_test_humanoid_model()
+    model.morph_names = ["jawOpen", "mouthSmileLeft", "bicepFlex"]
+    model.nodes[0].base_morph_weights = [Float32(0.0), Float32(0.0), Float32(0.0)]
+    model.nodes[0].morph_weights = [Float32(0.0), Float32(0.0), Float32(0.0)]
+
+    var app = EngineApp(AppConfig(worker_threads=0))
+    AnimPlugin().build(app)
+    var mid = UInt64(9001)
+    app.resources.get_ptr_mut[AnimAssetCache]().value()[].register_model(mid, model^)
+
+    var e1 = app.world.spawn()
+    var sk1 = SkeletonComponent(mid)
+    sk1.skeleton.reset_to_rest(app.resources.get_ptr[AnimAssetCache]().value()[].models[0])
+    sk1.skeleton.pose.morphs[0] = [Float32(0.0), Float32(0.0), Float32(0.7)]
+    var fac1 = FacialRigComponent()
+    fac1.target_morph_node = 0
+    fac1.mesh_to_arkit_map = [ARKIT_JAW_OPEN, ARKIT_MOUTH_SMILE_LEFT, -1]
+    fac1.weights[ARKIT_JAW_OPEN] = Float32(0.6)
+    fac1.weights[ARKIT_MOUTH_SMILE_LEFT] = Float32(0.4)
+    fac1.expression_targets[ARKIT_JAW_OPEN] = Float32(0.6)
+    fac1.expression_targets[ARKIT_MOUTH_SMILE_LEFT] = Float32(0.4)
+    fac1.auto_blink = False
+    fac1.auto_saccades = False
+    _ = app.world.insert[LocalTransform](e1, LocalTransform())
+    _ = app.world.insert[SkeletonComponent](e1, sk1^)
+    _ = app.world.insert[FacialRigComponent](e1, fac1^)
+
+    var e2 = app.world.spawn()
+    var sk2 = SkeletonComponent(mid)
+    var fac2 = FacialRigComponent()
+    fac2.target_morph_node = 0
+    fac2.mesh_to_arkit_map = [ARKIT_JAW_OPEN, ARKIT_MOUTH_SMILE_LEFT, -1]
+    fac2.weights[ARKIT_JAW_OPEN] = Float32(0.1)
+    fac2.expression_targets[ARKIT_JAW_OPEN] = Float32(0.1)
+    fac2.auto_blink = False
+    fac2.auto_saccades = False
+    _ = app.world.insert[LocalTransform](e2, LocalTransform())
+    _ = app.world.insert[SkeletonComponent](e2, sk2^)
+    _ = app.world.insert[FacialRigComponent](e2, fac2^)
+
+    # 2. #49 FullBodyIkComponent wired into AnimPlugin STAGE_UPDATE
+    var fbik = FullBodyIkComponent(pelvis_node=1, max_iters=10)
+    fbik.effectors.append(
+        IkEffectorTarget.position_rot(
+            bone_node=10,
+            target_pos=Vec3(0.45, 1.35, 0.35),
+            pos_weight=Float32(1.0),
+        )
+    )
+    _ = app.world.insert[FullBodyIkComponent](e1, fbik^)
+
+    app.step_one_frame(Float32(1.0 / 60.0))
+
+    ref cache = app.resources.get_ptr[AnimAssetCache]().value()[]
+    var cidx = cache.find_model(mid)
+    assert_true(cidx >= 0)
+    assert_true(
+        abs(cache.models[cidx].nodes[0].morph_weights[0]) < Float32(1.0e-5),
+        "Shared AnimAssetCache.models morph_weights must NEVER be mutated by FacialRigComponent",
+    )
+    var m1_opt = app.world.get_ptr[SkeletonComponent](e1).value()[].skeleton.pose.morphs.get(0)
+    var m2_opt = app.world.get_ptr[SkeletonComponent](e2).value()[].skeleton.pose.morphs.get(0)
+    assert_true(Bool(m1_opt) and Bool(m2_opt))
+    assert_true(m1_opt.value()[0] > Float32(0.3), "Entity 1 facial jawOpen must be blended into skeleton pose morphs")
+    assert_true(abs(m1_opt.value()[2] - Float32(0.7)) < Float32(1.0e-4), "Pre-existing post-IK corrective morph must NOT be clobbered")
+    assert_true(m2_opt.value()[0] < Float32(0.25), "Entity 2 must keep independent per-entity facial morphs")
+    assert_true(app.world.get_ptr[FullBodyIkComponent](e1).value()[].solves_executed >= 1, "AnimPlugin must execute FullBodyIkComponent")
+    app.shutdown()
+
+    # 3. #50 ArticulatedRagdoll v2 serialization (balance/gravity-comp/self-collision) + RagdollStateMachine collapse
+    var rag = ArticulatedRagdoll()
+    var rm = _make_test_humanoid_model()
+    rm.animations.append(_make_simple_clip("clip0", 1, Float32(0.94), Float32(1.04)))
+    rm.animations.append(_make_simple_clip("clip1", 1, Float32(0.94), Float32(0.84)))
+    _ = rag.add_limb_from_model(rm, 1, -1, 14.0, 0.14, 0.3)
+    _ = rag.add_limb_from_model(rm, 2, 0, 12.0, 0.14, 0.3)
+    _ = rag.add_limb_from_model(rm, 4, 1, 4.0, 0.08, 0.3)
+    rag.use_physical_balance = True
+    rag.enable_gravity_comp = False
+    rag.balance_fall_radius = Float32(0.42)
+    rag.balance_lost = True
+    rag.last_capture_point_err = Float32(0.77)
+    rag.enable_non_adjacent_self_collisions()
+    var bw = BlobWriter()
+    rag.serialize(bw)
+    var br = BlobReader(bw.data.copy())
+    var rag2 = ArticulatedRagdoll()
+    rag2.deserialize(br)
+    assert_equal(rag2.use_physical_balance, True)
+    assert_equal(rag2.enable_gravity_comp, False)
+    assert_true(abs(rag2.balance_fall_radius - Float32(0.42)) < Float32(1.0e-5))
+    assert_equal(rag2.balance_lost, True)
+    assert_true(abs(rag2.last_capture_point_err - Float32(0.77)) < Float32(1.0e-5))
+    assert_equal(rag2.enable_self_collision, True)
+    assert_equal(len(rag2.self_collision_masks), len(rag.self_collision_masks))
+
+    var rsm = RagdollStateMachine()
+    rsm.ragdoll = rag2^
+    rsm.balance_collapse_delay = Float32(0.05)
+    var rsk = SkeletonInstance()
+    rsk.reset_to_rest(rm)
+    var rpl = Placement(Vec3(0.0, 4.0, 0.0), Vec3(1.0, 1.0, 1.0), Float32(0.0))
+    var rpose = Pose()
+    rpose.rest(rm)
+    var empty_pw = PhysicsWorld()
+    rsm.enter_active_pd(rsk, rpl, rm, Float32(1.0 / 60.0))
+    assert_equal(rsm.state, RAGDOLL_SM_ACTIVE_PD)
+    for _ in range(8):
+        rsm.update(empty_pw, rsk, rpl, rm, rpose, Float32(1.0 / 60.0))
+    assert_equal(rsm.state, RAGDOLL_SM_LIMP)
+
+    # 4. #47 Animator reusable Pose scratch pool & per-node clocks on state + LayerDef.blend_node
+    var g = AnimGraphDef()
+    var bn_a = g.add_blend_node(BlendNodeDef.clip_node(0, rate=Float32(1.0), loop=True))
+    var bn_b = g.add_blend_node(BlendNodeDef.clip_node(1, rate=Float32(2.0), loop=True))
+    var bn_lerp = g.add_blend_node(BlendNodeDef.lerp_node(bn_a, bn_b, Float32(0.5)))
+    var st0 = StateDef()
+    st0.name = "blend_root"
+    st0.clip = -1
+    st0.blend_node = bn_lerp
+    g.states.append(st0^)
+    var ldef = LayerDef()
+    ldef.name = "overlay_bn"
+    ldef.blend_node = bn_b
+    ldef.weight = Float32(1.0)
+    ldef.fade = Float32(0.0)
+    g.layers.append(ldef^)
+    var anim = Animator()
+    var clips = List[ClipInfo]()
+    clips.append(ClipInfo("clip0", Float32(1.0), True, Float32(1.0)))
+    clips.append(ClipInfo("clip1", Float32(1.0), True, Float32(1.0)))
+    anim.configure(g, clips)
+    for _ in range(5):
+        anim.update(rm, 42, Float32(0.05))
+    var scratch_sz_5 = len(anim._blend_scratch)
+    assert_true(scratch_sz_5 > 0, "Animator must populate reusable _blend_scratch Pose pool")
+    assert_equal(len(anim.node_times), 3)
+    assert_true(anim.node_times[bn_b] > anim.node_times[bn_a] * Float32(1.5), "Per-node clocks must advance at independent node rates")
+    for _ in range(5):
+        anim.update(rm, 42, Float32(0.05))
+    assert_equal(len(anim._blend_scratch), scratch_sz_5)
+
+    # 5. #54 KimodoConditioner encoder wiring (unloaded fallback + sequence API)
+    var kenc = KimodoTextEncoder()
+    assert_false(kenc.is_loaded(), "Default KimodoTextEncoder must report unloaded")
+    var kc = KimodoConditioner()
+    var dummy_ids: List[Int] = [128000, 10, 20]
+    kc.encode_prompt_ids_with_encoder(dummy_ids, kenc, "walk forward briskly")
+    assert_false(kc.used_neural_encoder)
+    assert_equal(kc.num_tokens, 3)
+
+
+def main() raises:
+    print("Running Flint v6 Wave 2 — Initiative #8 Character Stack Verification Suite...")
+    test_pillar1_hsm_blend_nodes_and_bollo_morphs()
+    test_pillar2_motion_matching_full_body_ik_and_ragdoll()
+    test_pillar3_post_ik_facial_and_compute_skinning()
+    test_pillar4_flrig_v2_geodesic_ik_retarget_kimodo_amp()
+    test_round2_anim_runtime_closure()
+    print("[PASS] test_flint_v6_w2_character_anim (all 5 suites verified)")

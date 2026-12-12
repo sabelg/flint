@@ -14,9 +14,20 @@ from flint.assets.checkpoint import (
     pack_checkpoint_lz4,
     unpack_checkpoint_lz4,
 )
+from flint.assets.flrp_ghost import (
+    GhostPoseSample,
+    GhostTrack,
+    MAX_GHOST_URL_BYTES,
+    decode_flrp_ghost,
+    decode_ghost_hash,
+    encode_flrp_ghost_v1,
+    encode_flrp_ghost_v4,
+    encode_flrp_json_envelope,
+    encode_ghost_hash,
+)
 
 comptime REPLAY_STREAM_TAG: UInt32 = fourcc("FLRP")
-comptime REPLAY_STREAM_VERSION: Int = 3
+comptime REPLAY_STREAM_VERSION: Int = 4
 
 
 struct CameraPathKnot(Copyable, Movable, ImplicitlyCopyable):
@@ -95,6 +106,7 @@ struct FlintReplayStream(Movable):
     var keyframe_ticks: List[Int]
     var keyframe_blobs: List[List[UInt8]]
     var camera_knots: List[CameraPathKnot]
+    var ghost_tracks: List[GhostTrack]
     var final_hash: UInt64
 
     def __init__(out self):
@@ -105,6 +117,7 @@ struct FlintReplayStream(Movable):
         self.keyframe_ticks = List[Int]()
         self.keyframe_blobs = List[List[UInt8]]()
         self.camera_knots = List[CameraPathKnot]()
+        self.ghost_tracks = List[GhostTrack]()
         self.final_hash = 0
 
     def clear(mut self):
@@ -115,6 +128,7 @@ struct FlintReplayStream(Movable):
         self.keyframe_ticks.clear()
         self.keyframe_blobs.clear()
         self.camera_knots.clear()
+        self.ghost_tracks.clear()
         self.final_hash = 0
 
     def tick_count(self) -> Int:
@@ -125,6 +139,61 @@ struct FlintReplayStream(Movable):
 
     def camera_knot_count(self) -> Int:
         return len(self.camera_knots)
+
+    def ghost_track_count(self) -> Int:
+        return len(self.ghost_tracks)
+
+    def add_ghost_track(mut self, track: GhostTrack) -> Int:
+        self.ghost_tracks.append(track.copy())
+        return len(self.ghost_tracks) - 1
+
+    def ensure_ghost_track(mut self, name: String, fps: Int = 10, seed: UInt32 = 0) -> Int:
+        for i in range(len(self.ghost_tracks)):
+            if self.ghost_tracks[i].name == name:
+                return i
+        self.ghost_tracks.append(GhostTrack(name, fps, seed))
+        return len(self.ghost_tracks) - 1
+
+    def record_ghost_pose(mut self, track_idx: Int, time_sec: Float32, pos: Vec3, yaw: Float32):
+        if track_idx < 0 or track_idx >= len(self.ghost_tracks):
+            return
+        self.ghost_tracks[track_idx].record(time_sec, pos, yaw)
+
+    def export_ghost_v1_bytes(self, track_idx: Int = 0, quantized: Bool = True) raises -> List[UInt8]:
+        if track_idx < 0 or track_idx >= len(self.ghost_tracks):
+            raise Error("Ghost track index out of range")
+        return encode_flrp_ghost_v1(self.ghost_tracks[track_idx], quantized=quantized)
+
+    def export_ghost_v4_bytes(self, quantized: Bool = True) raises -> List[UInt8]:
+        return encode_flrp_ghost_v4(self.ghost_tracks, quantized=quantized)
+
+    def export_ghost_json_envelope(self) -> String:
+        return encode_flrp_json_envelope(self.ghost_tracks)
+
+    def export_ghost_hash(
+        self,
+        track_idx: Int = 0,
+        max_bytes: Int = MAX_GHOST_URL_BYTES,
+        quantized: Bool = True,
+    ) raises -> String:
+        """Projects a shareable `<16 KB` browser `#ghost=` token (`track_idx < 0` exports all tracks as V4)."""
+        if track_idx < 0:
+            var raw_v4 = encode_flrp_ghost_v4(self.ghost_tracks, quantized=quantized, max_bytes=max_bytes)
+            return encode_ghost_hash(raw_v4, max_bytes=max_bytes)
+        if track_idx >= len(self.ghost_tracks):
+            raise Error("Ghost track index out of range")
+        var raw_v1 = encode_flrp_ghost_v1(self.ghost_tracks[track_idx], quantized=quantized, max_bytes=max_bytes)
+        return encode_ghost_hash(raw_v1, max_bytes=max_bytes)
+
+    def import_ghost_hash(mut self, hash_str: String) raises -> Int:
+        """Imports one or more browser `#ghost=` tracks (V1, V4, or JSON envelope) into this replay stream."""
+        var raw = decode_ghost_hash(hash_str)
+        var tracks = decode_flrp_ghost(raw)
+        var added = 0
+        for i in range(len(tracks)):
+            self.ghost_tracks.append(tracks[i].copy())
+            added += 1
+        return added
 
     def clear_camera_knots(mut self):
         self.camera_knots.clear()
@@ -274,6 +343,22 @@ struct FlintReplayStream(Movable):
             w.f32(ck.fov_y)
             w.f32(ck.aperture)
             w.f32(ck.time_scale)
+        var gt_n = len(self.ghost_tracks)
+        w.u32(UInt32(gt_n))
+        for i in range(gt_n):
+            ref gt = self.ghost_tracks[i]
+            w.text(gt.name)
+            w.u32(UInt32(max(1, gt.fps)))
+            w.u32(gt.seed)
+            var sn = len(gt.samples)
+            w.u32(UInt32(sn))
+            for k in range(sn):
+                var sp = gt.samples[k]
+                w.f32(sp.time_sec)
+                w.f32(sp.x)
+                w.f32(sp.y)
+                w.f32(sp.z)
+                w.f32(sp.yaw)
         w.end()
         return w^
 
@@ -335,6 +420,28 @@ struct FlintReplayStream(Movable):
                 var ap = r.f32()
                 var ts = r.f32()
                 out.camera_knots.append(CameraPathKnot(kt, Vec3(ex, ey, ez), Vec3(tx, ty, tz), fv, ap, ts))
+        if ver >= 4:
+            var gt_n = Int(r.u32())
+            if r.failed or gt_n < 0 or gt_n > max(0, r.limit() - r.offset) // 12:
+                raise Error("replay stream blob: invalid ghost track count")
+            out.ghost_tracks.reserve(gt_n)
+            for _ in range(gt_n):
+                var tname = r.text()
+                var tfps = max(1, Int(r.u32()))
+                var tseed = r.u32()
+                var sn = Int(r.u32())
+                if r.failed or sn < 0 or sn > max(0, r.limit() - r.offset) // 20:
+                    raise Error("replay stream blob: invalid ghost sample count")
+                var tr = GhostTrack(tname, tfps, tseed)
+                tr.samples.reserve(sn)
+                for _ in range(sn):
+                    var ts_s = r.f32()
+                    var gx = r.f32()
+                    var gy = r.f32()
+                    var gz = r.f32()
+                    var gyaw = r.f32()
+                    tr.samples.append(GhostPoseSample(ts_s, gx, gy, gz, gyaw))
+                out.ghost_tracks.append(tr^)
         r.leave()
         return out^
 

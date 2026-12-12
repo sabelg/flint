@@ -29,6 +29,20 @@ from flint.platform.os import read_bytes
 
 
 comptime TAG_OTTO: Int = 0x4F54544F
+comptime TAG_TTCF: Int = 0x74746366
+
+
+def ttc_face_count(data: List[UInt8]) -> Int:
+    """Returns the number of font faces in a TrueType Collection (`.ttc` `ttcf`) buffer, or `0` if not a `.ttc`."""
+    if len(data) < 12:
+        return 0
+    var tag = (Int(data[0]) << 24) | (Int(data[1]) << 16) | (Int(data[2]) << 8) | Int(data[3])
+    if tag != TAG_TTCF:
+        return 0
+    var num_fonts = (Int(data[8]) << 24) | (Int(data[9]) << 16) | (Int(data[10]) << 8) | Int(data[11])
+    if num_fonts <= 0 or 12 + num_fonts * 4 > len(data):
+        return 0
+    return num_fonts
 comptime MAX_COMPONENT_DEPTH: Int = 8
 comptime MAX_OUTLINE_CALLS: Int = 4096
 comptime MAX_OUTLINE_POINTS: Int = 65536
@@ -44,7 +58,26 @@ comptime FEAT_RLIG: UInt32 = 1 << 6
 comptime FEAT_LIGA: UInt32 = 1 << 7
 comptime FEAT_CLIG: UInt32 = 1 << 8
 comptime FEAT_CALT: UInt32 = 1 << 9
+comptime FEAT_NUKT: UInt32 = 1 << 10
+comptime FEAT_AKHN: UInt32 = 1 << 11
+comptime FEAT_RPHF: UInt32 = 1 << 12
+comptime FEAT_RKRF: UInt32 = 1 << 13
+comptime FEAT_PREF: UInt32 = 1 << 14
+comptime FEAT_BLWF: UInt32 = 1 << 15
+comptime FEAT_ABVF: UInt32 = 1 << 16
+comptime FEAT_HALF: UInt32 = 1 << 17
+comptime FEAT_PSTF: UInt32 = 1 << 18
+comptime FEAT_VATU: UInt32 = 1 << 19
+comptime FEAT_CJCT: UInt32 = 1 << 20
+comptime FEAT_PRES: UInt32 = 1 << 21
+comptime FEAT_ABVS: UInt32 = 1 << 22
+comptime FEAT_BLWS: UInt32 = 1 << 23
+comptime FEAT_PSTS: UInt32 = 1 << 24
+comptime FEAT_HALN: UInt32 = 1 << 25
 comptime FEAT_DEFAULT: UInt32 = FEAT_LOCL | FEAT_CCMP | FEAT_RLIG | FEAT_LIGA | FEAT_CLIG | FEAT_CALT
+comptime FEAT_INDIC_PRESENTATION: UInt32 = (
+    FEAT_NUKT | FEAT_AKHN | FEAT_RKRF | FEAT_CJCT | FEAT_VATU | FEAT_PRES | FEAT_ABVS | FEAT_BLWS | FEAT_PSTS | FEAT_HALN
+)
 
 # GDEF GlyphClassDef values & LookupFlag bits
 comptime GDEF_CLASS_BASE: Int = 1
@@ -214,7 +247,12 @@ struct TrueTypeFont(Copyable, Movable):
     var cmap_format: Int
     var axes: List[VariationAxis]
     var coords: List[Float32]        # normalized, after avar, rounded to F2Dot14
-    var kern_lookups: List[Int]      # GPOS lookup offsets (absolute) of the kern feature
+    var kern_lookups: List[Int]      # GPOS lookup offsets (absolute) of the kern/dist features
+    var mark_lookups: List[Int]      # GPOS lookup offsets (absolute) of the mark/abvm/blwm features
+    var mkmk_lookups: List[Int]      # GPOS lookup offsets (absolute) of the mkmk feature
+    var single_pos_lookups: List[Int] # GPOS LookupType 1 SinglePos offsets
+    var ttc_face_index: Int
+    var ttc_num_faces: Int
     # CFF / OTF (OTTO) state
     var is_cff: Bool
     var cff_base: Int
@@ -253,6 +291,11 @@ struct TrueTypeFont(Copyable, Movable):
         self.axes = List[VariationAxis]()
         self.coords = List[Float32]()
         self.kern_lookups = List[Int]()
+        self.mark_lookups = List[Int]()
+        self.mkmk_lookups = List[Int]()
+        self.single_pos_lookups = List[Int]()
+        self.ttc_face_index = 0
+        self.ttc_num_faces = 1
         self.is_cff = False
         self.cff_base = -1
         self.cff_end = -1
@@ -310,10 +353,14 @@ struct TrueTypeFont(Copyable, Movable):
 
     # ---- loading ----
 
-    def load(mut self, path: String) -> Bool:
-        return self.load_bytes(read_bytes(path))
+    def load(mut self, path: String, face_index: Int = 0) -> Bool:
+        return self.load_bytes(read_bytes(path), face_index=face_index)
 
-    def load_bytes(mut self, var data: List[UInt8]) -> Bool:
+    def load_ttc_face(mut self, var data: List[UInt8], face_index: Int = 0) -> Bool:
+        """Loads face `face_index` from a TrueType Collection (`.ttc` `ttcf`) byte buffer."""
+        return self.load_bytes(data^, face_index=face_index)
+
+    def load_bytes(mut self, var data: List[UInt8], face_index: Int = 0) -> Bool:
         self.data = data^
         self.valid = False
         self.tables = Dict[Int, Int]()
@@ -321,6 +368,11 @@ struct TrueTypeFont(Copyable, Movable):
         self.cmap_offset = -1
         self.cmap_format = 0
         self.kern_lookups = List[Int]()
+        self.mark_lookups = List[Int]()
+        self.mkmk_lookups = List[Int]()
+        self.single_pos_lookups = List[Int]()
+        self.ttc_face_index = 0
+        self.ttc_num_faces = 1
         self.is_cff = False
         self.cff_base = -1
         self.cff_end = -1
@@ -339,17 +391,33 @@ struct TrueTypeFont(Copyable, Movable):
         if len(self.data) < 12:
             self.error = "not a font file (too short)"
             return False
-        var version = self.u32(0)
+        var sfnt_offset = 0
+        var header_tag = self.u32(0)
+        if header_tag == TAG_TTCF:
+            var num_fonts = self.u32(8)
+            if num_fonts <= 0 or 12 + num_fonts * 4 > len(self.data):
+                self.error = "invalid TrueType Collection (.ttc) header"
+                return False
+            if face_index < 0 or face_index >= num_fonts:
+                self.error = "ttc face_index out of range"
+                return False
+            self.ttc_num_faces = num_fonts
+            self.ttc_face_index = face_index
+            sfnt_offset = self.u32(12 + face_index * 4)
+            if sfnt_offset < 0 or sfnt_offset + 12 > len(self.data):
+                self.error = "ttc face offset out of range"
+                return False
+        var version = self.u32(sfnt_offset)
         if version != TAG_OTTO and version != 0x00010000 and version != tag_value("true"):
             self.error = "not a TrueType/OpenType font (version " + String(version) + ")"
             return False
         self.is_cff = (version == TAG_OTTO)
-        var count = self.u16(4)
-        if 12 + count * 16 > len(self.data):
+        var count = self.u16(sfnt_offset + 4)
+        if sfnt_offset + 12 + count * 16 > len(self.data):
             self.error = "table directory runs past the end of the file"
             return False
         for index in range(count):
-            var record = 12 + index * 16
+            var record = sfnt_offset + 12 + index * 16
             var offset = self.u32(record + 8)
             var length = self.u32(record + 12)
             if offset < 0 or length < 0 or offset > len(self.data) or length > len(self.data) - offset:
@@ -1970,6 +2038,9 @@ struct TrueTypeFont(Copyable, Movable):
 
     def find_kern_lookups(mut self):
         self.kern_lookups = List[Int]()
+        self.mark_lookups = List[Int]()
+        self.mkmk_lookups = List[Int]()
+        self.single_pos_lookups = List[Int]()
         var gpos = self.table("GPOS")
         var gpos_len = self.table_length("GPOS")
         if gpos < 0 or gpos_len < 10 or gpos + gpos_len > len(self.data):
@@ -1982,9 +2053,23 @@ struct TrueTypeFont(Copyable, Movable):
         var feature_count = min(self.u16(features), (gpos_end - features - 2) // 6)
         var wanted = List[Int]()
         var wanted_set = Dict[Int, Bool]()
+        var mark_wanted = List[Int]()
+        var mark_set = Dict[Int, Bool]()
+        var mkmk_wanted = List[Int]()
+        var mkmk_set = Dict[Int, Bool]()
+        var tag_kern = tag_value("kern")
+        var tag_dist = tag_value("dist")
+        var tag_mark = tag_value("mark")
+        var tag_abvm = tag_value("abvm")
+        var tag_blwm = tag_value("blwm")
+        var tag_mkmk = tag_value("mkmk")
         for index in range(feature_count):
             var record = features + 2 + index * 6
-            if self.u32(record) != tag_value("kern"):
+            var ftag = self.u32(record)
+            var is_kern = (ftag == tag_kern or ftag == tag_dist)
+            var is_mark = (ftag == tag_mark or ftag == tag_abvm or ftag == tag_blwm)
+            var is_mkmk = (ftag == tag_mkmk)
+            if not (is_kern or is_mark or is_mkmk):
                 continue
             var feature = features + self.u16(record + 4)
             if feature + 4 > gpos_end:
@@ -1992,18 +2077,49 @@ struct TrueTypeFont(Copyable, Movable):
             var count = min(self.u16(feature + 2), (gpos_end - feature - 4) // 2)
             for k in range(count):
                 var lookup = self.u16(feature + 4 + k * 2)
-                if lookup not in wanted_set:
-                    wanted_set[lookup] = True
-                    wanted.append(lookup)
+                if is_kern:
+                    if lookup not in wanted_set:
+                        wanted_set[lookup] = True
+                        wanted.append(lookup)
+                elif is_mark:
+                    if lookup not in mark_set:
+                        mark_set[lookup] = True
+                        mark_wanted.append(lookup)
+                elif is_mkmk:
+                    if lookup not in mkmk_set:
+                        mkmk_set[lookup] = True
+                        mkmk_wanted.append(lookup)
         sort_ints(wanted)
+        sort_ints(mark_wanted)
+        sort_ints(mkmk_wanted)
         var lookup_count = min(self.u16(lookups), (gpos_end - lookups - 2) // 2)
         var seen_offsets = Dict[Int, Bool]()
+        var seen_single = Dict[Int, Bool]()
         for lookup in wanted:
             if lookup < lookup_count:
                 var l_off = lookups + self.u16(lookups + 2 + lookup * 2)
-                if l_off >= gpos and l_off + 6 <= gpos_end and l_off not in seen_offsets:
-                    seen_offsets[l_off] = True
-                    self.kern_lookups.append(l_off)
+                if l_off >= gpos and l_off + 6 <= gpos_end:
+                    var kind = self.u16(l_off)
+                    if kind == 1 and l_off not in seen_single:
+                        seen_single[l_off] = True
+                        self.single_pos_lookups.append(l_off)
+                    if l_off not in seen_offsets:
+                        seen_offsets[l_off] = True
+                        self.kern_lookups.append(l_off)
+        var seen_mark_offsets = Dict[Int, Bool]()
+        for lookup in mark_wanted:
+            if lookup < lookup_count:
+                var l_off = lookups + self.u16(lookups + 2 + lookup * 2)
+                if l_off >= gpos and l_off + 6 <= gpos_end and l_off not in seen_mark_offsets:
+                    seen_mark_offsets[l_off] = True
+                    self.mark_lookups.append(l_off)
+        var seen_mkmk_offsets = Dict[Int, Bool]()
+        for lookup in mkmk_wanted:
+            if lookup < lookup_count:
+                var l_off = lookups + self.u16(lookups + 2 + lookup * 2)
+                if l_off >= gpos and l_off + 6 <= gpos_end and l_off not in seen_mkmk_offsets:
+                    seen_mkmk_offsets[l_off] = True
+                    self.mkmk_lookups.append(l_off)
 
     def coverage_index(self, coverage: Int, glyph: Int) -> Int:
         var format = self.u16(coverage)
@@ -2241,6 +2357,222 @@ struct TrueTypeFont(Copyable, Movable):
             return total
         return self.old_kern(left, right)
 
+    def _read_anchor(self, anchor_off: Int, gpos: Int, gpos_end: Int) -> Tuple[Bool, Float32, Float32]:
+        if anchor_off < gpos or anchor_off + 6 > gpos_end:
+            return (False, Float32(0.0), Float32(0.0))
+        var fmt = self.u16(anchor_off)
+        if fmt < 1 or fmt > 3:
+            return (False, Float32(0.0), Float32(0.0))
+        var x = Float32(self.i16(anchor_off + 2))
+        var y = Float32(self.i16(anchor_off + 4))
+        return (True, x, y)
+
+    def mark_base_offset(self, base_gid: Int, mark_gid: Int) -> Tuple[Bool, Float32, Float32]:
+        """Evaluates OpenType GPOS Mark-to-Base (`LookupType 4`, Format 1) anchor offset `(dx, dy)` in font units."""
+        if len(self.mark_lookups) == 0:
+            return (False, Float32(0.0), Float32(0.0))
+        var gpos = self.table("GPOS")
+        var gpos_len = self.table_length("GPOS")
+        if gpos < 0 or gpos_len < 10 or gpos + gpos_len > len(self.data):
+            return (False, Float32(0.0), Float32(0.0))
+        var gpos_end = min(len(self.data), gpos + gpos_len)
+        var budget = 16384
+        for lookup in self.mark_lookups:
+            if budget <= 0 or lookup < gpos or lookup + 6 > gpos_end:
+                continue
+            budget -= 1
+            var kind = self.u16(lookup)
+            var count = min(self.u16(lookup + 4), (gpos_end - lookup - 6) // 2)
+            for index in range(count):
+                if budget <= 0:
+                    break
+                budget -= 1
+                var subtable = lookup + self.u16(lookup + 6 + index * 2)
+                if subtable < gpos or subtable + 12 > gpos_end:
+                    continue
+                var sub_kind = kind
+                if kind == 9:
+                    if subtable + 8 > gpos_end or self.u16(subtable) != 1:
+                        continue
+                    sub_kind = self.u16(subtable + 2)
+                    subtable = subtable + self.u32(subtable + 4)
+                    if subtable < gpos or subtable + 12 > gpos_end:
+                        continue
+                if sub_kind != 4 or self.u16(subtable) != 1:
+                    continue
+                var mark_cov = subtable + self.u16(subtable + 2)
+                var base_cov = subtable + self.u16(subtable + 4)
+                var class_count = self.u16(subtable + 6)
+                var mark_arr = subtable + self.u16(subtable + 8)
+                var base_arr = subtable + self.u16(subtable + 10)
+                if class_count == 0 or mark_cov >= gpos_end or base_cov >= gpos_end or mark_arr + 2 > gpos_end or base_arr + 2 > gpos_end:
+                    continue
+                var mark_idx = self.coverage_index(mark_cov, mark_gid)
+                if mark_idx < 0:
+                    continue
+                var base_idx = self.coverage_index(base_cov, base_gid)
+                if base_idx < 0:
+                    continue
+                var mark_count = self.u16(mark_arr)
+                var base_count = self.u16(base_arr)
+                if mark_idx >= mark_count or base_idx >= base_count:
+                    continue
+                var mrec = mark_arr + 2 + mark_idx * 4
+                if mrec + 4 > gpos_end:
+                    continue
+                var mark_class = self.u16(mrec)
+                var mark_anchor_rel = self.u16(mrec + 2)
+                if mark_class >= class_count or mark_anchor_rel == 0:
+                    continue
+                var brec = base_arr + 2 + (base_idx * class_count + mark_class) * 2
+                if brec + 2 > gpos_end:
+                    continue
+                var base_anchor_rel = self.u16(brec)
+                if base_anchor_rel == 0:
+                    continue
+                var ma = self._read_anchor(mark_arr + mark_anchor_rel, gpos, gpos_end)
+                var ba = self._read_anchor(base_arr + base_anchor_rel, gpos, gpos_end)
+                if ma[0] and ba[0]:
+                    return (True, ba[1] - ma[1], ba[2] - ma[2])
+        return (False, Float32(0.0), Float32(0.0))
+
+    def _read_value_record_xy_adv(self, record: Int, value_format: Int) -> Tuple[Float32, Float32, Float32]:
+        """Reads `(x_placement, y_placement, x_advance)` from a GPOS ValueRecord."""
+        var at = record
+        var xp = Float32(0.0)
+        var yp = Float32(0.0)
+        var xa = Float32(0.0)
+        if (value_format & 1) != 0:
+            xp = Float32(self.i16(at))
+            at += 2
+        if (value_format & 2) != 0:
+            yp = Float32(self.i16(at))
+            at += 2
+        if (value_format & 4) != 0:
+            xa = Float32(self.i16(at))
+        return (xp, yp, xa)
+
+    def single_pos_offset(self, gid: Int) -> Tuple[Bool, Float32, Float32, Float32]:
+        """Evaluates OpenType GPOS SinglePos (`LookupType 1`, Formats 1 & 2): `(hit, x_off, y_off, x_adv)`."""
+        if len(self.single_pos_lookups) == 0:
+            return (False, Float32(0.0), Float32(0.0), Float32(0.0))
+        var gpos = self.table("GPOS")
+        var gpos_len = self.table_length("GPOS")
+        if gpos < 0 or gpos_len < 10 or gpos + gpos_len > len(self.data):
+            return (False, Float32(0.0), Float32(0.0), Float32(0.0))
+        var gpos_end = min(len(self.data), gpos + gpos_len)
+        var found = False
+        var tx = Float32(0.0)
+        var ty = Float32(0.0)
+        var ta = Float32(0.0)
+        for lookup in self.single_pos_lookups:
+            if lookup < gpos or lookup + 6 > gpos_end:
+                continue
+            var kind = self.u16(lookup)
+            var count = min(self.u16(lookup + 4), (gpos_end - lookup - 6) // 2)
+            for index in range(count):
+                var subtable = lookup + self.u16(lookup + 6 + index * 2)
+                if subtable < gpos or subtable + 6 > gpos_end:
+                    continue
+                var sub_kind = kind
+                if kind == 9:
+                    if subtable + 8 > gpos_end or self.u16(subtable) != 1:
+                        continue
+                    sub_kind = self.u16(subtable + 2)
+                    subtable = subtable + self.u32(subtable + 4)
+                    if subtable < gpos or subtable + 6 > gpos_end:
+                        continue
+                if sub_kind != 1:
+                    continue
+                var fmt = self.u16(subtable)
+                var cov = subtable + self.u16(subtable + 2)
+                var vfmt = self.u16(subtable + 4)
+                var cov_idx = self.coverage_index(cov, gid)
+                if cov_idx < 0:
+                    continue
+                if fmt == 1:
+                    var v = self._read_value_record_xy_adv(subtable + 6, vfmt)
+                    tx += v[0]; ty += v[1]; ta += v[2]
+                    found = True
+                    break
+                elif fmt == 2 and subtable + 8 <= gpos_end:
+                    var vcnt = self.u16(subtable + 6)
+                    if cov_idx < vcnt:
+                        var rec_bits = 0
+                        for b in range(8):
+                            if (vfmt & (1 << b)) != 0:
+                                rec_bits += 1
+                        var rec_sz = rec_bits * 2
+                        var v = self._read_value_record_xy_adv(subtable + 8 + cov_idx * rec_sz, vfmt)
+                        tx += v[0]; ty += v[1]; ta += v[2]
+                        found = True
+                        break
+        return (found, tx, ty, ta)
+
+    def mark_mark_offset(self, base_mark_gid: Int, mark_gid: Int) -> Tuple[Bool, Float32, Float32]:
+        """Evaluates OpenType GPOS Mark-to-Mark (`LookupType 6`, Format 1) anchor offset `(dx, dy)`."""
+        if len(self.mkmk_lookups) == 0:
+            return (False, Float32(0.0), Float32(0.0))
+        var gpos = self.table("GPOS")
+        var gpos_len = self.table_length("GPOS")
+        if gpos < 0 or gpos_len < 10 or gpos + gpos_len > len(self.data):
+            return (False, Float32(0.0), Float32(0.0))
+        var gpos_end = min(len(self.data), gpos + gpos_len)
+        for lookup in self.mkmk_lookups:
+            if lookup < gpos or lookup + 6 > gpos_end:
+                continue
+            var kind = self.u16(lookup)
+            var count = min(self.u16(lookup + 4), (gpos_end - lookup - 6) // 2)
+            for index in range(count):
+                var subtable = lookup + self.u16(lookup + 6 + index * 2)
+                if subtable < gpos or subtable + 12 > gpos_end:
+                    continue
+                var sub_kind = kind
+                if kind == 9:
+                    if subtable + 8 > gpos_end or self.u16(subtable) != 1:
+                        continue
+                    sub_kind = self.u16(subtable + 2)
+                    subtable = subtable + self.u32(subtable + 4)
+                    if subtable < gpos or subtable + 12 > gpos_end:
+                        continue
+                if sub_kind != 6 or self.u16(subtable) != 1:
+                    continue
+                var mark1_cov = subtable + self.u16(subtable + 2)
+                var mark2_cov = subtable + self.u16(subtable + 4)
+                var class_count = self.u16(subtable + 6)
+                var mark1_arr = subtable + self.u16(subtable + 8)
+                var mark2_arr = subtable + self.u16(subtable + 10)
+                if class_count == 0 or mark1_cov >= gpos_end or mark2_cov >= gpos_end or mark1_arr + 2 > gpos_end or mark2_arr + 2 > gpos_end:
+                    continue
+                var m1_idx = self.coverage_index(mark1_cov, mark_gid)
+                if m1_idx < 0:
+                    continue
+                var m2_idx = self.coverage_index(mark2_cov, base_mark_gid)
+                if m2_idx < 0:
+                    continue
+                var m1_cnt = self.u16(mark1_arr)
+                var m2_cnt = self.u16(mark2_arr)
+                if m1_idx >= m1_cnt or m2_idx >= m2_cnt:
+                    continue
+                var mrec = mark1_arr + 2 + m1_idx * 4
+                if mrec + 4 > gpos_end:
+                    continue
+                var mclass = self.u16(mrec)
+                var m1_anchor_rel = self.u16(mrec + 2)
+                if mclass >= class_count or m1_anchor_rel == 0:
+                    continue
+                var m2rec = mark2_arr + 2 + (m2_idx * class_count + mclass) * 2
+                if m2rec + 2 > gpos_end:
+                    continue
+                var m2_anchor_rel = self.u16(m2rec)
+                if m2_anchor_rel == 0:
+                    continue
+                var ma1 = self._read_anchor(mark1_arr + m1_anchor_rel, gpos, gpos_end)
+                var ma2 = self._read_anchor(mark2_arr + m2_anchor_rel, gpos, gpos_end)
+                if ma1[0] and ma2[0]:
+                    return (True, ma2[1] - ma1[1], ma2[2] - ma1[2])
+        return (False, Float32(0.0), Float32(0.0))
+
     def old_kern(self, left: Int, right: Int) -> Float32:
         var kern = self.table("kern")
         var kern_len = self.table_length("kern")
@@ -2355,19 +2687,137 @@ struct TrueTypeFont(Copyable, Movable):
             return FEAT_CLIG
         if tag_val == tag_value("calt"):
             return FEAT_CALT
+        if tag_val == tag_value("nukt"):
+            return FEAT_NUKT
+        if tag_val == tag_value("akhn"):
+            return FEAT_AKHN
+        if tag_val == tag_value("rphf"):
+            return FEAT_RPHF
+        if tag_val == tag_value("rkrf"):
+            return FEAT_RKRF
+        if tag_val == tag_value("pref"):
+            return FEAT_PREF
+        if tag_val == tag_value("blwf"):
+            return FEAT_BLWF
+        if tag_val == tag_value("abvf"):
+            return FEAT_ABVF
+        if tag_val == tag_value("half"):
+            return FEAT_HALF
+        if tag_val == tag_value("pstf"):
+            return FEAT_PSTF
+        if tag_val == tag_value("vatu"):
+            return FEAT_VATU
+        if tag_val == tag_value("cjct"):
+            return FEAT_CJCT
+        if tag_val == tag_value("pres"):
+            return FEAT_PRES
+        if tag_val == tag_value("abvs"):
+            return FEAT_ABVS
+        if tag_val == tag_value("blws"):
+            return FEAT_BLWS
+        if tag_val == tag_value("psts"):
+            return FEAT_PSTS
+        if tag_val == tag_value("haln"):
+            return FEAT_HALN
         return 0
 
-    def _find_gsub_script(self, script_list: Int, wanted_tag: Int) -> Int:
-        var gsub_len = self.table_length("GSUB")
-        var gsub_end = self.gsub_offset + gsub_len
-        if script_list < 0 or script_list + 2 > gsub_end:
+    def _find_table_script(self, table_end: Int, script_list: Int, wanted_tag: Int) -> Int:
+        if script_list < 0 or script_list + 2 > table_end:
             return -1
-        var count = min(self.u16(script_list), (gsub_end - script_list - 2) // 6)
+        var count = min(self.u16(script_list), (table_end - script_list - 2) // 6)
         for i in range(count):
             var rec = script_list + 2 + i * 6
             if self.u32(rec) == wanted_tag:
                 return script_list + self.u16(rec + 4)
         return -1
+
+    def _resolve_script_offset(self, table_end: Int, script_list: Int, script_tag: String) -> Int:
+        """Resolves OpenType ScriptList entry with Indic/SEA v2->v1 tag fallback and DFLT/latn fallback."""
+        var v2_tag = String("")
+        if script_tag == "deva":
+            v2_tag = "dev2"
+        elif script_tag == "beng":
+            v2_tag = "bng2"
+        elif script_tag == "taml":
+            v2_tag = "tml2"
+        elif script_tag == "mymr":
+            v2_tag = "mym2"
+        var off = -1
+        if v2_tag.byte_length() == 4:
+            off = self._find_table_script(table_end, script_list, tag_value(v2_tag))
+        if off < 0:
+            off = self._find_table_script(table_end, script_list, tag_value(script_tag))
+        if off < 0:
+            off = self._find_table_script(table_end, script_list, tag_value("DFLT"))
+        if off < 0 and (script_tag == "latn" or script_tag == "DFLT"):
+            off = self._find_table_script(table_end, script_list, tag_value("latn"))
+        return off
+
+    def _find_gsub_script(self, script_list: Int, wanted_tag: Int) -> Int:
+        var gsub_len = self.table_length("GSUB")
+        var gsub_end = self.gsub_offset + gsub_len
+        return self._find_table_script(gsub_end, script_list, wanted_tag)
+
+    def find_gpos_lookups(self, script_tag: String, lang_tag: String = "") -> List[Tuple[Int, Int]]:
+        """Resolves GPOS `(lookup_offset, feature_tag)` entries scoped by `ScriptList` and `LangSys`."""
+        var out = List[Tuple[Int, Int]]()
+        var gpos = self.table("GPOS")
+        var gpos_len = self.table_length("GPOS")
+        if gpos < 0 or gpos_len < 10 or gpos + gpos_len > len(self.data):
+            return out^
+        var gpos_end = gpos + gpos_len
+        var script_list = gpos + self.u16(gpos + 4)
+        var feature_list = gpos + self.u16(gpos + 6)
+        var lookup_list = gpos + self.u16(gpos + 8)
+        if script_list + 2 > gpos_end or feature_list + 2 > gpos_end or lookup_list + 2 > gpos_end:
+            return out^
+        var script_off = self._resolve_script_offset(gpos_end, script_list, script_tag)
+        if script_off < 0 or script_off + 4 > gpos_end:
+            return out^
+        var lang_off = -1
+        var lang_count = min(self.u16(script_off + 2), (gpos_end - script_off - 4) // 6)
+        if lang_tag.byte_length() == 4:
+            var want_lang = tag_value(lang_tag)
+            for i in range(lang_count):
+                var lrec = script_off + 4 + i * 6
+                if self.u32(lrec) == want_lang:
+                    lang_off = script_off + self.u16(lrec + 4)
+                    break
+        if lang_off < 0:
+            var def_off = self.u16(script_off)
+            if def_off != 0:
+                lang_off = script_off + def_off
+            elif lang_count > 0:
+                lang_off = script_off + self.u16(script_off + 4 + 4)
+        if lang_off < 0 or lang_off + 6 > gpos_end:
+            return out^
+        var feat_count = min(self.u16(feature_list), (gpos_end - feature_list - 2) // 6)
+        var lookup_count = min(self.u16(lookup_list), (gpos_end - lookup_list - 2) // 2)
+        var f_indices = List[Int]()
+        var req_idx = self.u16(lang_off + 2)
+        if req_idx != 0xFFFF and req_idx < feat_count:
+            f_indices.append(req_idx)
+        var lang_fc = min(self.u16(lang_off + 4), (gpos_end - lang_off - 6) // 2)
+        for i in range(lang_fc):
+            var fi = self.u16(lang_off + 6 + i * 2)
+            if fi < feat_count:
+                f_indices.append(fi)
+        var seen = Dict[Int, Bool]()
+        for fi in f_indices:
+            var frec = feature_list + 2 + fi * 6
+            var ftag = self.u32(frec)
+            var ftab = feature_list + self.u16(frec + 4)
+            if ftab + 4 > gpos_end:
+                continue
+            var lcnt = min(self.u16(ftab + 2), (gpos_end - ftab - 4) // 2)
+            for k in range(lcnt):
+                var li = self.u16(ftab + 4 + k * 2)
+                if li < lookup_count and li not in seen:
+                    seen[li] = True
+                    var l_off = lookup_list + self.u16(lookup_list + 2 + li * 2)
+                    if l_off >= gpos and l_off + 6 <= gpos_end:
+                        out.append((l_off, ftag))
+        return out^
 
     def find_gsub_lookups(self, script_tag: String, lang_tag: String = "") -> List[Tuple[Int, UInt32]]:
         var out = List[Tuple[Int, UInt32]]()
@@ -2381,11 +2831,7 @@ struct TrueTypeFont(Copyable, Movable):
         if script_list + 2 > gsub_end or feature_list + 2 > gsub_end:
             return out^
 
-        var script_off = self._find_gsub_script(script_list, tag_value(script_tag))
-        if script_off < 0:
-            script_off = self._find_gsub_script(script_list, tag_value("DFLT"))
-        if script_off < 0 and (script_tag == "latn" or script_tag == "DFLT"):
-            script_off = self._find_gsub_script(script_list, tag_value("latn"))
+        var script_off = self._resolve_script_offset(gsub_end, script_list, script_tag)
         if script_off < 0 or script_off + 4 > gsub_end:
             return out^
 

@@ -14,10 +14,14 @@ from flint.platform.vulkan import (
     ACCESS_SHADER_READ,
     ACCESS_SHADER_WRITE,
     ACCESS_TRANSFER_WRITE,
+    ASPECT_COLOR,
+    ASPECT_DEPTH,
+    CommandRecorder,
     FORMAT_BC5_UNORM,
     FORMAT_BC6H_UFLOAT,
     FORMAT_BC7_SRGB,
     FORMAT_BC7_UNORM,
+    FORMAT_D32_SFLOAT,
     FORMAT_R16G16B16A16_SFLOAT,
     FORMAT_R8_UNORM,
     FORMAT_R8G8B8A8_UNORM,
@@ -38,6 +42,8 @@ from flint.platform.vulkan import (
     PIPELINE_LATE_FRAGMENT_TESTS,
     PIPELINE_TOP,
     PIPELINE_TRANSFER,
+    VK_QUEUE_FAMILY_IGNORED,
+    VkBarrierBatch,
     VkMemReq,
     VulkanGpu,
     VulkanImage,
@@ -45,6 +51,7 @@ from flint.platform.vulkan import (
 
 comptime RG_QUEUE_GRAPHICS: Int = 0
 comptime RG_QUEUE_ASYNC_COMPUTE: Int = 1
+comptime RG_QUEUE_MAX_COMPUTE: Int = 2  # External MAX GPU Tensor-Core compute queue (`SharedGpuTimeline`)
 
 comptime RG_USAGE_COMPUTE_READ: Int = 0
 comptime RG_USAGE_COMPUTE_WRITE: Int = 1
@@ -52,6 +59,8 @@ comptime RG_USAGE_INDIRECT_ARGS: Int = 2
 comptime RG_USAGE_COLOR_ATT_WRITE: Int = 3
 comptime RG_USAGE_DEPTH_ATT_WRITE: Int = 4
 comptime RG_USAGE_FRAGMENT_READ: Int = 5
+comptime RG_USAGE_MAX_READ: Int = 6
+comptime RG_USAGE_MAX_WRITE: Int = 7
 
 comptime RG_UNIT_BYTES: Int = 256
 
@@ -73,6 +82,37 @@ def _rg_lcm_unit(al_b: Int) -> Int:
     return factor * al_b
 
 
+@fieldwise_init
+struct ResourceVersion(Copyable, ImplicitlyCopyable, Movable):
+    """SSA-versioned handle to a render graph resource `(resource_id, version)`."""
+    var resource_id: Int
+    var version: Int
+
+
+@fieldwise_init
+struct RgSsaEdge(Copyable, ImplicitlyCopyable, Movable):
+    """Directed dependency edge in the compiled SSA render graph DAG."""
+    var producer_pass: Int
+    var consumer_pass: Int
+    var resource_id: Int
+    var version: Int
+    var is_anti_dep: Bool
+
+
+struct RgDynamicRenderingMergeGroup(Copyable, Movable):
+    """Adjacent graphics passes sharing identical color/depth targets eligible for a single dynamic-rendering scope."""
+    var group_id: Int
+    var pass_indices: List[Int]
+    var shared_color_rids: List[Int]
+    var shared_depth_rid: Int
+
+    def __init__(out self, group_id: Int = 0):
+        self.group_id = group_id
+        self.pass_indices = List[Int]()
+        self.shared_color_rids = List[Int]()
+        self.shared_depth_rid = -1
+
+
 struct RgResourceDesc(Copyable, Movable):
     var name: String
     var size_bytes: Int
@@ -80,12 +120,18 @@ struct RgResourceDesc(Copyable, Movable):
     var memory_type_bits: UInt32
     var transient: Bool
     var is_image: Bool
+    var exported: Bool
+    var current_version: Int
     var first_pass: Int
     var last_pass: Int
     var aliased_offset_bytes: Int
     var vk_buffer: Int
     var bind_offset: Int
     var bind_size: Int
+    var vk_image: Int
+    var image_aspect: UInt32
+    var image_mip_levels: UInt32
+    var image_layers: UInt32
 
     def __init__(
         out self,
@@ -95,6 +141,7 @@ struct RgResourceDesc(Copyable, Movable):
         is_image: Bool = False,
         alignment_bytes: Int = RG_UNIT_BYTES,
         memory_type_bits: UInt32 = 0xFFFFFFFF,
+        exported: Bool = False,
     ):
         self.name = name
         self.size_bytes = max(RG_UNIT_BYTES, size_bytes)
@@ -102,12 +149,185 @@ struct RgResourceDesc(Copyable, Movable):
         self.memory_type_bits = memory_type_bits
         self.transient = transient
         self.is_image = is_image
+        self.exported = exported
+        self.current_version = 0
         self.first_pass = 999999
         self.last_pass = -1
         self.aliased_offset_bytes = 0
         self.vk_buffer = 0
         self.bind_offset = 0
         self.bind_size = 0
+        self.vk_image = 0
+        self.image_aspect = ASPECT_COLOR
+        self.image_mip_levels = 1
+        self.image_layers = 1
+
+
+@fieldwise_init
+struct GpuBufferRegion(Copyable, Movable):
+    """Named word-addressed sub-allocation inside a GPU storage buffer (`GpuBufferLayout`)."""
+    var name: String
+    var offset_words: Int
+    var size_words: Int
+
+    def end_words(self) -> Int:
+        return self.offset_words + self.size_words
+
+
+struct GpuBufferLayout(Copyable, Movable):
+    """Centralized bounds-checked GPU storage buffer sub-allocator (32-bit word granularity).
+
+    Eliminates manual `1024 + max_pix * N` magic offsets by tracking every reserved sub-region,
+    enforcing 64-word alignment by default, verifying zero pairwise overlap between regions,
+    and asserting the total footprint fits inside the allocated Vulkan buffer size.
+    """
+    var buffer_name: String
+    var regions: List[GpuBufferRegion]
+    var cursor_words: Int
+
+    def __init__(out self, buffer_name: String = "gpu_ssbo"):
+        self.buffer_name = buffer_name
+        self.regions = List[GpuBufferRegion]()
+        self.cursor_words = 0
+
+    def reset(mut self):
+        self.regions.clear()
+        self.cursor_words = 0
+
+    def reserve(mut self, name: String, size_words: Int, align_words: Int = 64) -> Int:
+        """Reserve `size_words` words after the current cursor aligned up to `align_words`."""
+        var al = max(1, align_words)
+        var sz = max(0, size_words)
+        var off = ((self.cursor_words + al - 1) // al) * al
+        self.regions.append(GpuBufferRegion(name, off, sz))
+        var end_w = off + sz
+        if end_w > self.cursor_words:
+            self.cursor_words = end_w
+        return off
+
+    def reserve_fixed(mut self, name: String, offset_words: Int, size_words: Int) raises -> Int:
+        """Reserve a fixed `[offset_words .. offset_words + size_words)` region with overlap validation."""
+        if offset_words < 0 or size_words < 0:
+            raise Error(
+                "GpuBufferLayout(" + self.buffer_name + "): invalid negative region '" + name + "'"
+            )
+        var end_w = offset_words + size_words
+        for i in range(len(self.regions)):
+            var r = self.regions[i].copy()
+            if r.size_words > 0 and size_words > 0:
+                if offset_words < r.end_words() and end_w > r.offset_words:
+                    raise Error(
+                        "GpuBufferLayout("
+                        + self.buffer_name
+                        + "): region '"
+                        + name
+                        + "' ["
+                        + String(offset_words)
+                        + ".."
+                        + String(end_w)
+                        + ") collides with '"
+                        + r.name
+                        + "' ["
+                        + String(r.offset_words)
+                        + ".."
+                        + String(r.end_words())
+                        + ")"
+                    )
+        self.regions.append(GpuBufferRegion(name, offset_words, size_words))
+        if end_w > self.cursor_words:
+            self.cursor_words = end_w
+        return offset_words
+
+    def find_offset(self, name: String) -> Int:
+        """Look up the word offset of a named region (`-1` if not reserved)."""
+        for i in range(len(self.regions)):
+            if self.regions[i].name == name:
+                return self.regions[i].offset_words
+        return -1
+
+    def total_words(self) -> Int:
+        return self.cursor_words
+
+    def total_bytes(self) -> Int:
+        return self.cursor_words * 4
+
+    def has_overlaps(self) -> Bool:
+        """Returns True if any two non-empty reserved regions overlap."""
+        var n = len(self.regions)
+        for i in range(n):
+            if self.regions[i].size_words <= 0:
+                continue
+            var a0 = self.regions[i].offset_words
+            var a1 = self.regions[i].end_words()
+            for j in range(i + 1, n):
+                if self.regions[j].size_words <= 0:
+                    continue
+                var b0 = self.regions[j].offset_words
+                var b1 = self.regions[j].end_words()
+                if a0 < b1 and a1 > b0:
+                    return True
+        return False
+
+    def assert_no_overlaps(self) raises:
+        """Raise an error if any two reserved regions overlap."""
+        var n = len(self.regions)
+        for i in range(n):
+            if self.regions[i].size_words <= 0:
+                continue
+            var a0 = self.regions[i].offset_words
+            var a1 = self.regions[i].end_words()
+            for j in range(i + 1, n):
+                if self.regions[j].size_words <= 0:
+                    continue
+                var b0 = self.regions[j].offset_words
+                var b1 = self.regions[j].end_words()
+                if a0 < b1 and a1 > b0:
+                    raise Error(
+                        "GpuBufferLayout("
+                        + self.buffer_name
+                        + "): overlap between '"
+                        + self.regions[i].name
+                        + "' ["
+                        + String(a0)
+                        + ".."
+                        + String(a1)
+                        + ") and '"
+                        + self.regions[j].name
+                        + "' ["
+                        + String(b0)
+                        + ".."
+                        + String(b1)
+                        + ")"
+                    )
+
+    def assert_fits(self, allocated_words: Int) raises:
+        """Raise an error if any region overlaps or exceeds `allocated_words`."""
+        self.assert_no_overlaps()
+        if self.cursor_words > allocated_words:
+            raise Error(
+                "GpuBufferLayout("
+                + self.buffer_name
+                + "): overrun — required "
+                + String(self.cursor_words)
+                + " words ("
+                + String(self.cursor_words * 4)
+                + " B) > allocated "
+                + String(allocated_words)
+                + " words ("
+                + String(allocated_words * 4)
+                + " B)"
+            )
+
+
+@fieldwise_init
+struct RgCommandBatch(Copyable, ImplicitlyCopyable, Movable):
+    """Structured execution batch split across Vulkan <-> `RG_QUEUE_MAX_COMPUTE` `SharedGpuTimeline` handoffs."""
+    var batch_index: Int
+    var queue_kind: Int
+    var first_pass: Int
+    var last_pass: Int
+    var wait_timeline_step: Int
+    var signal_timeline_step: Int
 
 
 @fieldwise_init
@@ -124,21 +344,47 @@ struct RgAliasingMetrics(Copyable, ImplicitlyCopyable, Movable):
 struct RgResourceAccess(Copyable, Movable):
     var resource_id: Int
     var usage: Int
+    var read_version: Int
+    var write_version: Int
 
-    def __init__(out self, resource_id: Int, usage: Int):
+    def __init__(
+        out self,
+        resource_id: Int,
+        usage: Int,
+        read_version: Int = -1,
+        write_version: Int = -1,
+    ):
         self.resource_id = resource_id
         self.usage = usage
+        self.read_version = read_version
+        self.write_version = write_version
 
 
 struct RgPassNode(Copyable, Movable):
     var name: String
     var queue_kind: Int
     var accesses: List[RgResourceAccess]
+    var side_effect: Bool
+    var can_merge_dynamic_rendering: Bool
+    var culled: Bool
+    var topo_rank: Int
+    var merged_group_id: Int
 
-    def __init__(out self, name: String, queue_kind: Int = RG_QUEUE_GRAPHICS):
+    def __init__(
+        out self,
+        name: String,
+        queue_kind: Int = RG_QUEUE_GRAPHICS,
+        side_effect: Bool = False,
+        can_merge_dynamic_rendering: Bool = False,
+    ):
         self.name = name
         self.queue_kind = queue_kind
         self.accesses = List[RgResourceAccess]()
+        self.side_effect = side_effect
+        self.can_merge_dynamic_rendering = can_merge_dynamic_rendering
+        self.culled = False
+        self.topo_rank = -1
+        self.merged_group_id = -1
 
 
 struct RgBarrierRecord(Copyable, Movable):
@@ -156,6 +402,8 @@ struct RgBarrierRecord(Copyable, Movable):
     var buffer_handle: Int
     var buffer_offset: Int
     var buffer_size: Int
+    var src_queue_kind: Int
+    var dst_queue_kind: Int
 
     def __init__(
         out self,
@@ -173,6 +421,8 @@ struct RgBarrierRecord(Copyable, Movable):
         buffer_handle: Int = 0,
         buffer_offset: Int = 0,
         buffer_size: Int = 0,
+        src_queue_kind: Int = RG_QUEUE_GRAPHICS,
+        dst_queue_kind: Int = RG_QUEUE_GRAPHICS,
     ):
         self.pass_index = pass_index
         self.resource_id = resource_id
@@ -188,6 +438,8 @@ struct RgBarrierRecord(Copyable, Movable):
         self.buffer_handle = buffer_handle
         self.buffer_offset = buffer_offset
         self.buffer_size = buffer_size
+        self.src_queue_kind = src_queue_kind
+        self.dst_queue_kind = dst_queue_kind
 
 
 struct AaaGpuPassTiming(Copyable, Movable):
@@ -219,6 +471,10 @@ def _usage_to_vk_stage_access(usage: Int) -> Tuple[Int, Int, Bool]:
             Int(ACCESS_DEPTH_ATTACHMENT_READ | ACCESS_DEPTH_ATTACHMENT_WRITE),
             True,
         )
+    if usage == RG_USAGE_MAX_WRITE:
+        return (PIPELINE_ALL_COMMANDS, Int(ACCESS_MEMORY_WRITE), True)
+    if usage == RG_USAGE_MAX_READ:
+        return (PIPELINE_ALL_COMMANDS, Int(ACCESS_MEMORY_READ), False)
     return (PIPELINE_FRAGMENT_SHADER, Int(ACCESS_SHADER_READ), False)
 
 
@@ -240,6 +496,7 @@ struct AaaRenderGraph(Movable):
     var resources: List[RgResourceDesc]
     var passes: List[RgPassNode]
     var barriers: List[RgBarrierRecord]
+    var command_batches: List[RgCommandBatch]
     var pass_timings: List[AaaGpuPassTiming]
     var total_gpu_ms: Float64
     var unaliased_transient_bytes: Int
@@ -249,15 +506,24 @@ struct AaaRenderGraph(Movable):
     var buffer_memory_type_bits: UInt32
     var image_memory_type_bits: UInt32
     var async_compute_pass_count: Int
+    var max_compute_pass_count: Int
+    var max_handoff_count: Int
+    var async_compute_handoff_count: Int
     var barriers_emitted_last_frame: Int
     var buffer_barriers_emitted_last_frame: Int
+    var batched_barrier_calls_last_frame: Int
     var aliasing_barriers_compiled: Int
     var passes_executed_last_frame: Int
+    var compiled_pass_order: List[Int]
+    var ssa_edges: List[RgSsaEdge]
+    var merge_groups: List[RgDynamicRenderingMergeGroup]
+    var culled_pass_count: Int
 
     def __init__(out self):
         self.resources = List[RgResourceDesc]()
         self.passes = List[RgPassNode]()
         self.barriers = List[RgBarrierRecord]()
+        self.command_batches = List[RgCommandBatch]()
         self.pass_timings = List[AaaGpuPassTiming]()
         self.total_gpu_ms = 0.0
         self.unaliased_transient_bytes = 0
@@ -267,14 +533,23 @@ struct AaaRenderGraph(Movable):
         self.buffer_memory_type_bits = 0xFFFFFFFF
         self.image_memory_type_bits = 0xFFFFFFFF
         self.async_compute_pass_count = 0
+        self.max_compute_pass_count = 0
+        self.max_handoff_count = 0
+        self.async_compute_handoff_count = 0
         self.barriers_emitted_last_frame = 0
         self.buffer_barriers_emitted_last_frame = 0
+        self.batched_barrier_calls_last_frame = 0
         self.aliasing_barriers_compiled = 0
         self.passes_executed_last_frame = 0
+        self.compiled_pass_order = List[Int]()
+        self.ssa_edges = List[RgSsaEdge]()
+        self.merge_groups = List[RgDynamicRenderingMergeGroup]()
+        self.culled_pass_count = 0
 
     def begin_frame(mut self):
         self.barriers_emitted_last_frame = 0
         self.buffer_barriers_emitted_last_frame = 0
+        self.batched_barrier_calls_last_frame = 0
         self.passes_executed_last_frame = 0
 
     def add_resource(
@@ -285,10 +560,37 @@ struct AaaRenderGraph(Movable):
         is_image: Bool = False,
         alignment_bytes: Int = RG_UNIT_BYTES,
         memory_type_bits: UInt32 = 0xFFFFFFFF,
+        exported: Bool = False,
     ) -> Int:
         var id = len(self.resources)
-        self.resources.append(RgResourceDesc(name, size_bytes, transient, is_image, alignment_bytes, memory_type_bits))
+        self.resources.append(
+            RgResourceDesc(name, size_bytes, transient, is_image, alignment_bytes, memory_type_bits, exported)
+        )
         return id
+
+    def mark_exported(mut self, rid: Int):
+        """Marks resource `rid` as an external/present sink for SSA dead-pass culling."""
+        if rid >= 0 and rid < len(self.resources):
+            self.resources[rid].exported = True
+
+    def ssa_initial_version(self, rid: Int) -> ResourceVersion:
+        return ResourceVersion(rid, 0)
+
+    def ssa_read(self, ver: ResourceVersion, usage: Int) -> RgResourceAccess:
+        """Creates an explicit SSA read access consuming `ver` (`(resource_id, version)`)."""
+        return RgResourceAccess(ver.resource_id, usage, read_version=ver.version, write_version=-1)
+
+    def ssa_write(mut self, rid: Int, usage: Int) -> Tuple[RgResourceAccess, ResourceVersion]:
+        """Advances SSA version of `rid` and returns `(write_access, new_version)`."""
+        if rid < 0 or rid >= len(self.resources):
+            return (RgResourceAccess(rid, usage, -1, -1), ResourceVersion(rid, 0))
+        var prev_v = self.resources[rid].current_version
+        var next_v = prev_v + 1
+        self.resources[rid].current_version = next_v
+        return (
+            RgResourceAccess(rid, usage, read_version=prev_v, write_version=next_v),
+            ResourceVersion(rid, next_v),
+        )
 
     def set_resource_requirements(mut self, rid: Int, req: VkMemReq):
         if rid < 0 or rid >= len(self.resources):
@@ -305,17 +607,122 @@ struct AaaRenderGraph(Movable):
         self.resources[rid].bind_offset = offset
         self.resources[rid].bind_size = size if size > 0 else self.resources[rid].size_bytes
 
-    def add_pass(mut self, name: String, accesses: List[RgResourceAccess], queue_kind: Int = RG_QUEUE_GRAPHICS) -> Int:
+    def bind_resource_image(mut self, rid: Int, img: VulkanImage):
+        if rid < 0 or rid >= len(self.resources):
+            return
+        self.resources[rid].vk_image = img.image
+        self.resources[rid].image_aspect = ASPECT_DEPTH if img.format == FORMAT_D32_SFLOAT else ASPECT_COLOR
+        self.resources[rid].image_mip_levels = UInt32(max(1, img.mip_levels))
+        self.resources[rid].image_layers = UInt32(max(1, img.layers))
+
+    def add_pass(
+        mut self,
+        name: String,
+        accesses: List[RgResourceAccess],
+        queue_kind: Int = RG_QUEUE_GRAPHICS,
+        side_effect: Bool = False,
+        can_merge_dynamic_rendering: Bool = False,
+    ) -> Int:
         var pid = len(self.passes)
-        var node = RgPassNode(name, queue_kind)
+        var node = RgPassNode(name, queue_kind, side_effect, can_merge_dynamic_rendering)
         node.accesses = accesses.copy()
         self.passes.append(node^)
         return pid
 
-    def compile(mut self, heap_capacity_bytes: Int = 256 * 1024 * 1024) -> Bool:
-        """Computes live intervals, aliases transient memory in `O(1)` via `OffsetAllocator`,
-        and synthesizes minimal `VK_KHR_synchronization2` hazard barriers + async queue syncs!"""
+    def add_pass_ssa(
+        mut self,
+        name: String,
+        accesses: List[RgResourceAccess],
+        queue_kind: Int = RG_QUEUE_GRAPHICS,
+        side_effect: Bool = False,
+        can_merge_dynamic_rendering: Bool = False,
+    ) -> Int:
+        return self.add_pass(name, accesses, queue_kind, side_effect, can_merge_dynamic_rendering)
+
+    def add_max_compute_pass(mut self, name: String, accesses: List[RgResourceAccess]) -> Int:
+        """Schedule a MAX GPU Tensor-Core compute pass (`RG_QUEUE_MAX_COMPUTE`) synchronized via `SharedGpuTimeline`."""
+        return self.add_pass(name, accesses, RG_QUEUE_MAX_COMPUTE)
+
+    def has_max_compute_handoff(self, pass_index: Int) -> Bool:
+        """Returns True if `pass_index` requires a cross-API Vulkan <-> MAX GPU `SharedGpuTimeline` handoff."""
+        for b in self.barriers:
+            if b.pass_index == pass_index and b.cross_queue_handoff:
+                return True
+        return False
+
+    def add_opt_in_neural_lighting_passes(
+        mut self,
+        enable_restir_di: Bool,
+        enable_restir_gi: Bool,
+        enable_neural_nrc: Bool,
+        hdr_rid: Int,
+        surfcache_rid: Int,
+        clusters_rid: Int,
+        nrc_queries_rid: Int,
+        nrc_radiance_rid: Int,
+        nrc_train_rid: Int,
+        restir_di_rid: Int,
+        restir_gi_rid: Int,
+    ) -> Tuple[Int, Int, Int]:
+        """Register opt-in Spatio-Temporal ReSTIR DI/GI & MAX GPU TC-NRC passes into `AaaRenderGraph`.
+
+        Strictly no-op (returns `(-1, -1, -1)`) when all three opt-in flags are False so baseline
+        golden renders incur zero extra passes or barriers.
+        """
+        var p_di = -1
+        var p_gi = -1
+        var p_nrc = -1
+        if enable_restir_di and restir_di_rid >= 0 and clusters_rid >= 0:
+            var acc_di = List[RgResourceAccess]()
+            acc_di.append(RgResourceAccess(clusters_rid, RG_USAGE_COMPUTE_READ))
+            acc_di.append(RgResourceAccess(restir_di_rid, RG_USAGE_COMPUTE_WRITE))
+            if hdr_rid >= 0:
+                acc_di.append(RgResourceAccess(hdr_rid, RG_USAGE_COMPUTE_WRITE))
+            p_di = self.add_pass("ReSTIR_DI_SpatioTemporal", acc_di, RG_QUEUE_GRAPHICS)
+
+        if (enable_restir_gi or enable_neural_nrc) and nrc_queries_rid >= 0:
+            var acc_gen = List[RgResourceAccess]()
+            if surfcache_rid >= 0:
+                acc_gen.append(RgResourceAccess(surfcache_rid, RG_USAGE_COMPUTE_READ))
+            acc_gen.append(RgResourceAccess(nrc_queries_rid, RG_USAGE_COMPUTE_WRITE))
+            if nrc_train_rid >= 0:
+                acc_gen.append(RgResourceAccess(nrc_train_rid, RG_USAGE_COMPUTE_WRITE))
+            if restir_gi_rid >= 0:
+                acc_gen.append(RgResourceAccess(restir_gi_rid, RG_USAGE_COMPUTE_WRITE))
+            p_gi = self.add_pass("ReSTIR_GI_And_NRC_Export", acc_gen, RG_QUEUE_GRAPHICS)
+
+        if enable_neural_nrc and nrc_queries_rid >= 0 and nrc_radiance_rid >= 0:
+            var acc_max = List[RgResourceAccess]()
+            acc_max.append(RgResourceAccess(nrc_queries_rid, RG_USAGE_MAX_READ))
+            if nrc_train_rid >= 0:
+                acc_max.append(RgResourceAccess(nrc_train_rid, RG_USAGE_MAX_READ))
+            acc_max.append(RgResourceAccess(nrc_radiance_rid, RG_USAGE_MAX_WRITE))
+            p_nrc = self.add_max_compute_pass("MAX_TC_NRC_OnlineTrainAndInfer", acc_max)
+
+            if hdr_rid >= 0:
+                var acc_merge = List[RgResourceAccess]()
+                acc_merge.append(RgResourceAccess(nrc_radiance_rid, RG_USAGE_COMPUTE_READ))
+                if restir_gi_rid >= 0:
+                    acc_merge.append(RgResourceAccess(restir_gi_rid, RG_USAGE_COMPUTE_WRITE))
+                acc_merge.append(RgResourceAccess(hdr_rid, RG_USAGE_COMPUTE_WRITE))
+                _ = self.add_pass("ReSTIR_GI_NRC_Merge", acc_merge, RG_QUEUE_GRAPHICS)
+
+        return (p_di, p_gi, p_nrc)
+
+    def compile(
+        mut self,
+        heap_capacity_bytes: Int = 256 * 1024 * 1024,
+        cull_dead_passes: Bool = False,
+    ) -> Bool:
+        """SSA-versioned DAG compiler: topological sort, dead-pass culling, dynamic-rendering
+        pass merging hints, `OffsetAllocator` transient aliasing (with `LAYOUT_UNDEFINED` image
+        transitions), batched Sync2 hazard synthesis, and multi-queue timeline batch splits."""
         self.barriers.clear()
+        self.command_batches.clear()
+        self.compiled_pass_order.clear()
+        self.ssa_edges.clear()
+        self.merge_groups.clear()
+        self.culled_pass_count = 0
         self.unaliased_transient_bytes = 0
         self.aliased_peak_bytes = 0
         self.aliased_buf_peak_bytes = 0
@@ -323,29 +730,288 @@ struct AaaRenderGraph(Movable):
         self.buffer_memory_type_bits = 0xFFFFFFFF
         self.image_memory_type_bits = 0xFFFFFFFF
         self.async_compute_pass_count = 0
+        self.max_compute_pass_count = 0
+        self.max_handoff_count = 0
+        self.async_compute_handoff_count = 0
         self.aliasing_barriers_compiled = 0
 
-        for r in range(len(self.resources)):
+        var n_res = len(self.resources)
+        var n_passes = len(self.passes)
+        for r in range(n_res):
             self.resources[r].first_pass = 999999
             self.resources[r].last_pass = -1
             self.resources[r].aliased_offset_bytes = 0
+        for p in range(n_passes):
+            self.passes[p].culled = False
+            self.passes[p].topo_rank = -1
+            self.passes[p].merged_group_id = -1
 
-        for p_idx in range(len(self.passes)):
-            if self.passes[p_idx].queue_kind == RG_QUEUE_ASYNC_COMPUTE:
-                self.async_compute_pass_count += 1
+        # 0. Validate accesses and detect explicit SSA versioned edges
+        var has_explicit_ssa = False
+        for p_idx in range(n_passes):
             for acc in self.passes[p_idx].accesses:
                 var rid = acc.resource_id
-                if rid < 0 or rid >= len(self.resources):
+                if rid < 0 or rid >= n_res:
                     return False
-                if p_idx < self.resources[rid].first_pass:
-                    self.resources[rid].first_pass = p_idx
-                if p_idx > self.resources[rid].last_pass:
-                    self.resources[rid].last_pass = p_idx
+                if acc.read_version >= 0 or acc.write_version >= 0:
+                    has_explicit_ssa = True
+
+        # Build SSA dependency DAG
+        var indegree = List[Int](length=n_passes, fill=0)
+        var adj = List[List[Int]](capacity=n_passes)
+        for _ in range(n_passes):
+            adj.append(List[Int]())
+
+        if has_explicit_ssa:
+            # Map each (rid, version) produced by a write pass
+            # Find max version referenced
+            var max_ver = 1
+            for p_idx in range(n_passes):
+                for acc in self.passes[p_idx].accesses:
+                    if acc.write_version > max_ver:
+                        max_ver = acc.write_version
+                    if acc.read_version > max_ver:
+                        max_ver = acc.read_version
+            var stride = max_ver + 1
+            var ver_writer = List[Int](length=max(1, n_res * stride), fill=-1)
+            for p_idx in range(n_passes):
+                for acc in self.passes[p_idx].accesses:
+                    var sa = _usage_to_vk_stage_access(acc.usage)
+                    if sa[2] and acc.write_version >= 0:
+                        ver_writer[acc.resource_id * stride + acc.write_version] = p_idx
+            # Connect explicit RAW, WAW, and WAR edges
+            for p_idx in range(n_passes):
+                for acc in self.passes[p_idx].accesses:
+                    var rid = acc.resource_id
+                    var sa = _usage_to_vk_stage_access(acc.usage)
+                    var is_wr = sa[2]
+                    if (not is_wr) and acc.read_version > 0:
+                        var prod = ver_writer[rid * stride + acc.read_version]
+                        if prod >= 0 and prod != p_idx:
+                            var dup = False
+                            for e in adj[prod]:
+                                if e == p_idx:
+                                    dup = True
+                                    break
+                            if not dup:
+                                adj[prod].append(p_idx)
+                                indegree[p_idx] += 1
+                            self.ssa_edges.append(RgSsaEdge(prod, p_idx, rid, acc.read_version, False))
+                    elif is_wr and acc.write_version > 1:
+                        var prev_v = acc.write_version - 1
+                        var prev_prod = ver_writer[rid * stride + prev_v]
+                        if prev_prod >= 0 and prev_prod != p_idx:
+                            var dup = False
+                            for e in adj[prev_prod]:
+                                if e == p_idx:
+                                    dup = True
+                                    break
+                            if not dup:
+                                adj[prev_prod].append(p_idx)
+                                indegree[p_idx] += 1
+                            self.ssa_edges.append(RgSsaEdge(prev_prod, p_idx, rid, prev_v, False))
+                        # Anti-dep (WAR): any reader of prev_v must execute before writer of prev_v + 1
+                        for r_idx in range(n_passes):
+                            if r_idx == p_idx:
+                                continue
+                            for racc in self.passes[r_idx].accesses:
+                                var rsa = _usage_to_vk_stage_access(racc.usage)
+                                if (not rsa[2]) and racc.resource_id == rid and racc.read_version == prev_v:
+                                    var dup2 = False
+                                    for e in adj[r_idx]:
+                                        if e == p_idx:
+                                            dup2 = True
+                                            break
+                                    if not dup2:
+                                        adj[r_idx].append(p_idx)
+                                        indegree[p_idx] += 1
+                                    self.ssa_edges.append(RgSsaEdge(r_idx, p_idx, rid, prev_v, True))
+        else:
+            # Implicit SSA sequential dependency inference (preserves legacy declaration order)
+            var last_writer = List[Int](length=n_res, fill=-1)
+            var cur_ver = List[Int](length=n_res, fill=0)
+            var last_readers = List[List[Int]](capacity=n_res)
+            for _ in range(n_res):
+                last_readers.append(List[Int]())
+            for p_idx in range(n_passes):
+                for acc in self.passes[p_idx].accesses:
+                    var rid = acc.resource_id
+                    var sa = _usage_to_vk_stage_access(acc.usage)
+                    var is_wr = sa[2]
+                    if is_wr:
+                        if len(last_readers[rid]) > 0:
+                            for r_p in last_readers[rid]:
+                                if r_p != p_idx:
+                                    var dup = False
+                                    for e in adj[r_p]:
+                                        if e == p_idx:
+                                            dup = True
+                                            break
+                                    if not dup:
+                                        adj[r_p].append(p_idx)
+                                        indegree[p_idx] += 1
+                                    self.ssa_edges.append(RgSsaEdge(r_p, p_idx, rid, cur_ver[rid], True))
+                            last_readers[rid].clear()
+                        elif last_writer[rid] >= 0 and last_writer[rid] != p_idx:
+                            var w_p = last_writer[rid]
+                            var dup = False
+                            for e in adj[w_p]:
+                                if e == p_idx:
+                                    dup = True
+                                    break
+                            if not dup:
+                                adj[w_p].append(p_idx)
+                                indegree[p_idx] += 1
+                            self.ssa_edges.append(RgSsaEdge(w_p, p_idx, rid, cur_ver[rid], False))
+                        cur_ver[rid] += 1
+                        last_writer[rid] = p_idx
+                    else:
+                        if last_writer[rid] >= 0 and last_writer[rid] != p_idx:
+                            var w_p = last_writer[rid]
+                            var dup = False
+                            for e in adj[w_p]:
+                                if e == p_idx:
+                                    dup = True
+                                    break
+                            if not dup:
+                                adj[w_p].append(p_idx)
+                                indegree[p_idx] += 1
+                            self.ssa_edges.append(RgSsaEdge(w_p, p_idx, rid, cur_ver[rid], False))
+                        last_readers[rid].append(p_idx)
+
+        # Stable Kahn's topological sort (tie-break by lowest original pass index)
+        var topo_order = List[Int](capacity=n_passes)
+        var visited = List[Bool](length=n_passes, fill=False)
+        for _ in range(n_passes):
+            var chosen = -1
+            for p_idx in range(n_passes):
+                if (not visited[p_idx]) and indegree[p_idx] == 0:
+                    chosen = p_idx
+                    break
+            if chosen < 0:
+                return False  # Cycle in render graph DAG!
+            visited[chosen] = True
+            topo_order.append(chosen)
+            for nxt in adj[chosen]:
+                indegree[nxt] -= 1
+
+        # 0.5 Dead-pass culling (when any resource is marked exported or cull_dead_passes=True)
+        var do_cull = cull_dead_passes
+        if not do_cull:
+            for r in range(n_res):
+                if self.resources[r].exported:
+                    do_cull = True
+                    break
+
+        var live_pass = List[Bool](length=n_passes, fill=True)
+        if do_cull and n_passes > 0:
+            for p in range(n_passes):
+                live_pass[p] = False
+            var queue = List[Int]()
+            for p_idx in range(n_passes):
+                var is_sink = self.passes[p_idx].side_effect
+                if not is_sink:
+                    for acc in self.passes[p_idx].accesses:
+                        var sa = _usage_to_vk_stage_access(acc.usage)
+                        if sa[2] and self.resources[acc.resource_id].exported:
+                            is_sink = True
+                            break
+                if is_sink:
+                    live_pass[p_idx] = True
+                    queue.append(p_idx)
+            var head = 0
+            while head < len(queue):
+                var cur_p = queue[head]
+                head += 1
+                for e in self.ssa_edges:
+                    if e.consumer_pass == cur_p and (not e.is_anti_dep):
+                        var prod = e.producer_pass
+                        if prod >= 0 and prod < n_passes and not live_pass[prod]:
+                            live_pass[prod] = True
+                            queue.append(prod)
+            for p_idx in range(n_passes):
+                if not live_pass[p_idx]:
+                    self.passes[p_idx].culled = True
+                    self.culled_pass_count += 1
+
+        for p_idx in topo_order:
+            if live_pass[p_idx]:
+                self.passes[p_idx].topo_rank = len(self.compiled_pass_order)
+                self.compiled_pass_order.append(p_idx)
+
+        var n_live = len(self.compiled_pass_order)
+        for rank in range(n_live):
+            var p_idx = self.compiled_pass_order[rank]
+            if self.passes[p_idx].queue_kind == RG_QUEUE_ASYNC_COMPUTE:
+                self.async_compute_pass_count += 1
+            elif self.passes[p_idx].queue_kind == RG_QUEUE_MAX_COMPUTE:
+                self.max_compute_pass_count += 1
+            for acc in self.passes[p_idx].accesses:
+                var rid = acc.resource_id
+                if rank < self.resources[rid].first_pass:
+                    self.resources[rid].first_pass = rank
+                if rank > self.resources[rid].last_pass:
+                    self.resources[rid].last_pass = rank
+
+        # 0.75 Dynamic-rendering pass merging hints
+        var rank_i = 0
+        while rank_i < n_live:
+            var p0 = self.compiled_pass_order[rank_i]
+            if self.passes[p0].queue_kind != RG_QUEUE_GRAPHICS:
+                rank_i += 1
+                continue
+            var p0_colors = List[Int]()
+            var p0_depth = -1
+            for acc in self.passes[p0].accesses:
+                if acc.usage == RG_USAGE_COLOR_ATT_WRITE:
+                    p0_colors.append(acc.resource_id)
+                elif acc.usage == RG_USAGE_DEPTH_ATT_WRITE:
+                    p0_depth = acc.resource_id
+            if len(p0_colors) == 0 and p0_depth < 0:
+                rank_i += 1
+                continue
+            var grp = RgDynamicRenderingMergeGroup(len(self.merge_groups))
+            grp.pass_indices.append(p0)
+            for c in p0_colors:
+                grp.shared_color_rids.append(c)
+            grp.shared_depth_rid = p0_depth
+            var rank_j = rank_i + 1
+            while rank_j < n_live:
+                var pj = self.compiled_pass_order[rank_j]
+                if self.passes[pj].queue_kind != RG_QUEUE_GRAPHICS:
+                    break
+                var shares_att = False
+                var reads_att_as_sampled = False
+                for acc in self.passes[pj].accesses:
+                    if acc.usage == RG_USAGE_COLOR_ATT_WRITE:
+                        for c in p0_colors:
+                            if c == acc.resource_id:
+                                shares_att = True
+                    elif acc.usage == RG_USAGE_DEPTH_ATT_WRITE and p0_depth >= 0 and acc.resource_id == p0_depth:
+                        shares_att = True
+                    elif acc.usage == RG_USAGE_FRAGMENT_READ or acc.usage == RG_USAGE_COMPUTE_READ:
+                        for c in p0_colors:
+                            if c == acc.resource_id:
+                                reads_att_as_sampled = True
+                        if p0_depth >= 0 and acc.resource_id == p0_depth:
+                            reads_att_as_sampled = True
+                if shares_att and not reads_att_as_sampled:
+                    grp.pass_indices.append(pj)
+                    rank_j += 1
+                else:
+                    break
+            if len(grp.pass_indices) >= 2:
+                var gid = grp.group_id
+                for mp in grp.pass_indices:
+                    self.passes[mp].merged_group_id = gid
+                    self.passes[mp].can_merge_dynamic_rendering = True
+                self.merge_groups.append(grp^)
+            rank_i = rank_j
 
         # 1. Transient VRAM aliasing via separate Buffer & Image OffsetAllocators
         var has_active_transient = False
         var unaliased_total = 0
-        for r in range(len(self.resources)):
+        for r in range(n_res):
             if self.resources[r].transient and self.resources[r].last_pass >= 0:
                 var sz_b = self.resources[r].size_bytes
                 var al_b = self.resources[r].alignment_bytes
@@ -379,15 +1045,18 @@ struct AaaRenderGraph(Movable):
         var oa_img = OffsetAllocator(heap_units, max_allocations=1024)
         var max_buf_end_bytes = 0
         var max_img_end_bytes = 0
-        var live_allocs = List[OffsetAllocation](length=len(self.resources), fill=OffsetAllocation())
+        var live_allocs = List[OffsetAllocation](length=n_res, fill=OffsetAllocation())
         var freed_starts = List[Int]()
         var freed_ends = List[Int]()
         var freed_is_img = List[Bool]()
+        var aliased_img_init = List[Bool](length=n_res, fill=False)
 
-        for p_idx in range(len(self.passes)):
-            # Allocate resources whose lifetime starts on `p_idx`
-            for r in range(len(self.resources)):
-                if self.resources[r].transient and self.resources[r].first_pass == p_idx:
+        for rank in range(n_live):
+            var p_idx = self.compiled_pass_order[rank]
+            var cur_q = self.passes[p_idx].queue_kind
+            # Allocate resources whose lifetime starts on `rank`
+            for r in range(n_res):
+                if self.resources[r].transient and self.resources[r].first_pass == rank:
                     var is_img_r = self.resources[r].is_image
                     var sz_b = self.resources[r].size_bytes
                     var al_b = self.resources[r].alignment_bytes
@@ -431,12 +1100,18 @@ struct AaaRenderGraph(Movable):
                     if aliased_overlap:
                         var dst_st = PIPELINE_ALL_COMMANDS
                         var dst_ac = Int(ACCESS_MEMORY_READ | ACCESS_MEMORY_WRITE)
+                        var dst_layout = LAYOUT_UNDEFINED
                         for acc in self.passes[p_idx].accesses:
                             if acc.resource_id == r:
                                 var sa = _usage_to_vk_stage_access(acc.usage)
                                 dst_st = sa[0]
                                 dst_ac = sa[1]
+                                if is_img_r:
+                                    dst_layout = _usage_to_vk_layout(acc.usage)
                                 break
+                        # Aliased transient images MUST emit a LAYOUT_UNDEFINED -> target layout image barrier
+                        if is_img_r:
+                            aliased_img_init[r] = True
                         self.barriers.append(
                             RgBarrierRecord(
                                 p_idx,
@@ -446,17 +1121,22 @@ struct AaaRenderGraph(Movable):
                                 dst_st,
                                 dst_ac,
                                 False,
-                                False,
+                                is_img_r,
                                 LAYOUT_UNDEFINED,
-                                LAYOUT_UNDEFINED,
+                                dst_layout,
                                 True,
+                                0,
+                                0,
+                                0,
+                                cur_q,
+                                cur_q,
                             )
                         )
                         self.aliasing_barriers_compiled += 1
 
-            # Free resources whose lifetime ends on `p_idx` so downstream passes alias the exact same VRAM!
-            for r in range(len(self.resources)):
-                if self.resources[r].transient and self.resources[r].last_pass == p_idx:
+            # Free resources whose lifetime ends on `rank` so downstream passes alias the exact same VRAM!
+            for r in range(n_res):
+                if self.resources[r].transient and self.resources[r].last_pass == rank:
                     if self.resources[r].is_image:
                         oa_img.free(live_allocs[r])
                     else:
@@ -472,16 +1152,22 @@ struct AaaRenderGraph(Movable):
         self.aliased_peak_bytes = self.aliased_buf_peak_bytes + self.aliased_img_peak_bytes
 
         # 2. Automatic `VK_KHR_synchronization2` RAW / WAR / WAW hazard barrier synthesis
-        var last_write_stage = List[Int](length=len(self.resources), fill=0)
-        var last_write_access = List[Int](length=len(self.resources), fill=0)
-        var last_write_queue = List[Int](length=len(self.resources), fill=RG_QUEUE_GRAPHICS)
-        var synced_stages_q0 = List[Int](length=len(self.resources), fill=0)
-        var synced_stages_q1 = List[Int](length=len(self.resources), fill=0)
-        var read_stages_q0 = List[Int](length=len(self.resources), fill=0)
-        var read_stages_q1 = List[Int](length=len(self.resources), fill=0)
-        var last_layout = List[UInt32](length=len(self.resources), fill=LAYOUT_SHADER_READ_ONLY)
+        var last_write_stage = List[Int](length=n_res, fill=0)
+        var last_write_access = List[Int](length=n_res, fill=0)
+        var last_write_queue = List[Int](length=n_res, fill=RG_QUEUE_GRAPHICS)
+        var synced_stages_q0 = List[Int](length=n_res, fill=0)
+        var synced_stages_q1 = List[Int](length=n_res, fill=0)
+        var synced_stages_q2 = List[Int](length=n_res, fill=0)
+        var read_stages_q0 = List[Int](length=n_res, fill=0)
+        var read_stages_q1 = List[Int](length=n_res, fill=0)
+        var read_stages_q2 = List[Int](length=n_res, fill=0)
+        var last_layout = List[UInt32](length=n_res, fill=LAYOUT_SHADER_READ_ONLY)
+        for r in range(n_res):
+            if self.resources[r].is_image and self.resources[r].transient:
+                last_layout[r] = LAYOUT_UNDEFINED
 
-        for p_idx in range(len(self.passes)):
+        for rank in range(n_live):
+            var p_idx = self.compiled_pass_order[rank]
             var cur_q = self.passes[p_idx].queue_kind
             for acc in self.passes[p_idx].accesses:
                 var rid = acc.resource_id
@@ -497,8 +1183,14 @@ struct AaaRenderGraph(Movable):
                 var r_b_sz = (self.resources[rid].bind_size if self.resources[rid].bind_size > 0 else self.resources[rid].size_bytes) if not is_img else 0
 
                 if is_wr:
-                    if read_stages_q0[rid] != 0 or read_stages_q1[rid] != 0:
+                    if read_stages_q0[rid] != 0 or read_stages_q1[rid] != 0 or read_stages_q2[rid] != 0:
                         if read_stages_q0[rid] != 0:
+                            var xq0 = RG_QUEUE_GRAPHICS != cur_q
+                            if xq0:
+                                if cur_q == RG_QUEUE_MAX_COMPUTE:
+                                    self.max_handoff_count += 1
+                                elif cur_q == RG_QUEUE_ASYNC_COMPUTE:
+                                    self.async_compute_handoff_count += 1
                             self.barriers.append(
                                 RgBarrierRecord(
                                     p_idx,
@@ -507,7 +1199,7 @@ struct AaaRenderGraph(Movable):
                                     0,
                                     dst_st,
                                     dst_ac,
-                                    RG_QUEUE_GRAPHICS != cur_q,
+                                    xq0,
                                     is_img,
                                     prev_layout,
                                     tgt_layout,
@@ -515,9 +1207,17 @@ struct AaaRenderGraph(Movable):
                                     r_vk_buf,
                                     r_b_off,
                                     r_b_sz,
+                                    RG_QUEUE_GRAPHICS,
+                                    cur_q,
                                 )
                             )
                         if read_stages_q1[rid] != 0:
+                            var xq1 = RG_QUEUE_ASYNC_COMPUTE != cur_q
+                            if xq1:
+                                if cur_q == RG_QUEUE_MAX_COMPUTE:
+                                    self.max_handoff_count += 1
+                                else:
+                                    self.async_compute_handoff_count += 1
                             self.barriers.append(
                                 RgBarrierRecord(
                                     p_idx,
@@ -526,7 +1226,7 @@ struct AaaRenderGraph(Movable):
                                     0,
                                     dst_st,
                                     dst_ac,
-                                    RG_QUEUE_ASYNC_COMPUTE != cur_q,
+                                    xq1,
                                     is_img,
                                     prev_layout,
                                     tgt_layout,
@@ -534,9 +1234,42 @@ struct AaaRenderGraph(Movable):
                                     r_vk_buf,
                                     r_b_off,
                                     r_b_sz,
+                                    RG_QUEUE_ASYNC_COMPUTE,
+                                    cur_q,
+                                )
+                            )
+                        if read_stages_q2[rid] != 0:
+                            var xq2 = RG_QUEUE_MAX_COMPUTE != cur_q
+                            if xq2:
+                                self.max_handoff_count += 1
+                            self.barriers.append(
+                                RgBarrierRecord(
+                                    p_idx,
+                                    rid,
+                                    read_stages_q2[rid],
+                                    0,
+                                    dst_st,
+                                    dst_ac,
+                                    xq2,
+                                    is_img,
+                                    prev_layout,
+                                    tgt_layout,
+                                    False,
+                                    r_vk_buf,
+                                    r_b_off,
+                                    r_b_sz,
+                                    RG_QUEUE_MAX_COMPUTE,
+                                    cur_q,
                                 )
                             )
                     elif last_write_stage[rid] != 0:
+                        var src_q = last_write_queue[rid]
+                        var xqw = src_q != cur_q
+                        if xqw:
+                            if src_q == RG_QUEUE_MAX_COMPUTE or cur_q == RG_QUEUE_MAX_COMPUTE:
+                                self.max_handoff_count += 1
+                            else:
+                                self.async_compute_handoff_count += 1
                         self.barriers.append(
                             RgBarrierRecord(
                                 p_idx,
@@ -545,7 +1278,7 @@ struct AaaRenderGraph(Movable):
                                 last_write_access[rid],
                                 dst_st,
                                 dst_ac,
-                                last_write_queue[rid] != cur_q,
+                                xqw,
                                 is_img,
                                 prev_layout,
                                 tgt_layout,
@@ -553,23 +1286,32 @@ struct AaaRenderGraph(Movable):
                                 r_vk_buf,
                                 r_b_off,
                                 r_b_sz,
+                                src_q,
+                                cur_q,
                             )
                         )
-                    elif is_img and prev_layout != tgt_layout:
+                    elif is_img and prev_layout != tgt_layout and not aliased_img_init[rid]:
                         self.barriers.append(
                             RgBarrierRecord(
                                 p_idx,
                                 rid,
-                                PIPELINE_COMPUTE,
-                                Int(ACCESS_SHADER_READ),
+                                PIPELINE_TOP if prev_layout == LAYOUT_UNDEFINED else PIPELINE_COMPUTE,
+                                0 if prev_layout == LAYOUT_UNDEFINED else Int(ACCESS_SHADER_READ),
                                 dst_st,
                                 dst_ac,
                                 False,
                                 True,
                                 prev_layout,
                                 tgt_layout,
+                                False,
+                                0,
+                                0,
+                                0,
+                                cur_q,
+                                cur_q,
                             )
                         )
+                    aliased_img_init[rid] = False
                     last_write_stage[rid] = dst_st
                     last_write_access[rid] = dst_ac
                     last_write_queue[rid] = cur_q
@@ -577,8 +1319,10 @@ struct AaaRenderGraph(Movable):
                         last_layout[rid] = tgt_layout
                     synced_stages_q0[rid] = 0
                     synced_stages_q1[rid] = 0
+                    synced_stages_q2[rid] = 0
                     read_stages_q0[rid] = 0
                     read_stages_q1[rid] = 0
+                    read_stages_q2[rid] = 0
                 else:
                     if last_write_stage[rid] != 0:
                         var need_barrier = False
@@ -586,11 +1330,22 @@ struct AaaRenderGraph(Movable):
                             if (synced_stages_q0[rid] & dst_st) != dst_st:
                                 need_barrier = True
                                 synced_stages_q0[rid] |= dst_st
-                        else:
+                        elif cur_q == RG_QUEUE_ASYNC_COMPUTE:
                             if (synced_stages_q1[rid] & dst_st) != dst_st:
                                 need_barrier = True
                                 synced_stages_q1[rid] |= dst_st
+                        else:
+                            if (synced_stages_q2[rid] & dst_st) != dst_st:
+                                need_barrier = True
+                                synced_stages_q2[rid] |= dst_st
                         if need_barrier:
+                            var src_q = last_write_queue[rid]
+                            var xqr = src_q != cur_q
+                            if xqr:
+                                if src_q == RG_QUEUE_MAX_COMPUTE or cur_q == RG_QUEUE_MAX_COMPUTE:
+                                    self.max_handoff_count += 1
+                                else:
+                                    self.async_compute_handoff_count += 1
                             self.barriers.append(
                                 RgBarrierRecord(
                                     p_idx,
@@ -599,7 +1354,7 @@ struct AaaRenderGraph(Movable):
                                     last_write_access[rid],
                                     dst_st,
                                     dst_ac,
-                                    last_write_queue[rid] != cur_q,
+                                    xqr,
                                     is_img,
                                     prev_layout,
                                     tgt_layout,
@@ -607,39 +1362,140 @@ struct AaaRenderGraph(Movable):
                                     r_vk_buf,
                                     r_b_off,
                                     r_b_sz,
+                                    src_q,
+                                    cur_q,
                                 )
                             )
                     if is_img:
                         last_layout[rid] = tgt_layout
                     if cur_q == RG_QUEUE_GRAPHICS:
                         read_stages_q0[rid] |= dst_st
-                    else:
+                    elif cur_q == RG_QUEUE_ASYNC_COMPUTE:
                         read_stages_q1[rid] |= dst_st
+                    else:
+                        read_stages_q2[rid] |= dst_st
+
+        # 3. Multi-queue `RgCommandBatch` splits across Graphics, Async Compute & MAX GPU timeline semaphores
+        if n_live > 0:
+            var cur_batch_q = self.passes[self.compiled_pass_order[0]].queue_kind
+            var batch_start = 0
+            var next_tl_step = 0
+            var pending_wait = 0
+            for rank in range(1, n_live):
+                var pq = self.passes[self.compiled_pass_order[rank]].queue_kind
+                if pq != cur_batch_q:
+                    next_tl_step += 1
+                    var b_idx = len(self.command_batches)
+                    self.command_batches.append(
+                        RgCommandBatch(b_idx, cur_batch_q, batch_start, rank - 1, pending_wait, next_tl_step)
+                    )
+                    pending_wait = next_tl_step
+                    cur_batch_q = pq
+                    batch_start = rank
+            var last_idx = len(self.command_batches)
+            self.command_batches.append(
+                RgCommandBatch(last_idx, cur_batch_q, batch_start, n_live - 1, pending_wait, 0)
+            )
 
         return True
 
-    def emit_pass_barriers(mut self, mut vk: VulkanGpu, cmd_slot: Int, pass_index: Int):
-        """Emits per-resource `vkCmdPipelineBarrier2` `VkBufferMemoryBarrier2` / aliasing barriers before `pass_index`."""
-        self.passes_executed_last_frame += 1
-        var emitted = 0
+    def _queue_family_for_kind(self, kind: Int, graphics_family: UInt32, compute_family: UInt32) -> UInt32:
+        if kind == RG_QUEUE_ASYNC_COMPUTE:
+            return compute_family
+        if kind == RG_QUEUE_GRAPHICS:
+            return graphics_family
+        return VK_QUEUE_FAMILY_IGNORED
+
+    def build_pass_barrier_batch(
+        self,
+        pass_index: Int,
+        graphics_family: UInt32 = 0,
+        compute_family: UInt32 = 0,
+        include_images: Bool = True,
+    ) -> VkBarrierBatch:
+        """Builds a single coalesced `VkBarrierBatch` (`VkDependencyInfo`) for all barriers before `pass_index`."""
+        var batch = VkBarrierBatch()
         for b in self.barriers:
-            if b.pass_index == pass_index and not b.is_image_barrier:
-                if b.is_aliasing_barrier:
-                    vk.memory_barrier2(cmd_slot, b.src_stage, b.src_access, b.dst_stage, b.dst_access)
+            if b.pass_index != pass_index:
+                continue
+            var sq = VK_QUEUE_FAMILY_IGNORED
+            var dq = VK_QUEUE_FAMILY_IGNORED
+            if b.cross_queue_handoff and b.src_queue_kind != b.dst_queue_kind:
+                sq = self._queue_family_for_kind(b.src_queue_kind, graphics_family, compute_family)
+                dq = self._queue_family_for_kind(b.dst_queue_kind, graphics_family, compute_family)
+                if sq == VK_QUEUE_FAMILY_IGNORED or dq == VK_QUEUE_FAMILY_IGNORED:
+                    sq = VK_QUEUE_FAMILY_IGNORED
+                    dq = VK_QUEUE_FAMILY_IGNORED
+            if b.is_image_barrier:
+                if not include_images:
+                    continue
+                ref res = self.resources[b.resource_id]
+                if res.vk_image != 0:
+                    batch.add_image(
+                        res.vk_image,
+                        b.old_layout,
+                        b.new_layout,
+                        b.src_stage,
+                        b.src_access,
+                        b.dst_stage,
+                        b.dst_access,
+                        res.image_aspect,
+                        0,
+                        res.image_mip_levels,
+                        0,
+                        res.image_layers,
+                        sq,
+                        dq,
+                    )
                 else:
-                    var rid = b.resource_id
-                    var buf_h = b.buffer_handle if b.buffer_handle != 0 else self.resources[rid].vk_buffer
-                    if buf_h != 0:
-                        var b_off = b.buffer_offset if b.buffer_handle != 0 else self.resources[rid].bind_offset
-                        var b_sz = b.buffer_size if b.buffer_handle != 0 else (
-                            self.resources[rid].bind_size if self.resources[rid].bind_size > 0 else self.resources[rid].size_bytes
-                        )
-                        vk.buffer_barrier2_raw(cmd_slot, buf_h, b_off, b_sz, b.src_stage, b.src_access, b.dst_stage, b.dst_access)
-                        self.buffer_barriers_emitted_last_frame += 1
-                    else:
-                        vk.memory_barrier2(cmd_slot, b.src_stage, b.src_access, b.dst_stage, b.dst_access)
-                emitted += 1
-        self.barriers_emitted_last_frame += emitted
+                    batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)
+            elif b.is_aliasing_barrier:
+                batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)
+            else:
+                var rid = b.resource_id
+                var buf_h = b.buffer_handle if b.buffer_handle != 0 else self.resources[rid].vk_buffer
+                if buf_h != 0:
+                    var b_off = b.buffer_offset if b.buffer_handle != 0 else self.resources[rid].bind_offset
+                    var b_sz = b.buffer_size if b.buffer_handle != 0 else (
+                        self.resources[rid].bind_size if self.resources[rid].bind_size > 0 else self.resources[rid].size_bytes
+                    )
+                    batch.add_buffer(buf_h, b_off, b_sz, b.src_stage, b.src_access, b.dst_stage, b.dst_access, sq, dq)
+                else:
+                    batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)
+        return batch^
+
+    def emit_pass_barriers(
+        mut self, mut vk: VulkanGpu, cmd_slot: Int, pass_index: Int, include_images: Bool = True
+    ):
+        """Coalesces all Sync2 memory, buffer, and image barriers before `pass_index` into ONE `vkCmdPipelineBarrier2` call."""
+        self.passes_executed_last_frame += 1
+        var gfx_fam = vk.family
+        var cmp_fam = vk.side_family if vk.has_side_queue() else vk.family
+        var batch = self.build_pass_barrier_batch(pass_index, gfx_fam, cmp_fam, include_images=include_images)
+        var total = batch.total_count()
+        if total > 0:
+            self.buffer_barriers_emitted_last_frame += len(batch.buffer_barriers)
+            _ = vk.cmd_pipeline_barrier2_batch(cmd_slot, batch)
+            self.barriers_emitted_last_frame += total
+            self.batched_barrier_calls_last_frame += 1
+
+    def emit_pass_barriers_to_recorder(
+        mut self,
+        mut rec: CommandRecorder,
+        pass_index: Int,
+        graphics_family: UInt32 = 0,
+        compute_family: UInt32 = 0,
+        include_images: Bool = True,
+    ) -> Int:
+        """Emits a pass's coalesced `VkDependencyInfo` barrier batch into a per-thread `CommandRecorder`."""
+        self.passes_executed_last_frame += 1
+        var batch = self.build_pass_barrier_batch(pass_index, graphics_family, compute_family, include_images)
+        var n = rec.cmd_pipeline_barrier2_batch(batch)
+        if n > 0:
+            self.barriers_emitted_last_frame += n
+            self.buffer_barriers_emitted_last_frame += len(batch.buffer_barriers)
+            self.batched_barrier_calls_last_frame += 1
+        return n
 
     def emit_pass_image_transition(
         mut self,
@@ -649,24 +1505,48 @@ struct AaaRenderGraph(Movable):
         resource_id: Int,
         mut img: VulkanImage,
     ) -> Bool:
-        """Emits a compiled image layout transition barrier for `resource_id` scheduled before `pass_index`."""
+        """Emits all compiled image layout transition / aliasing barriers for `resource_id` before `pass_index`."""
+        var any_emitted = False
+        var gfx_fam = vk.family
+        var cmp_fam = vk.side_family if vk.has_side_queue() else vk.family
+        var batch = VkBarrierBatch()
+        var final_layout = img.layout
+        var aspect = ASPECT_DEPTH if img.format == FORMAT_D32_SFLOAT else ASPECT_COLOR
         for b in self.barriers:
             if b.pass_index == pass_index and b.resource_id == resource_id and b.is_image_barrier:
-                if img.layout != b.new_layout:
-                    vk.transition_image(
-                        cmd_slot,
-                        img,
+                var sq = VK_QUEUE_FAMILY_IGNORED
+                var dq = VK_QUEUE_FAMILY_IGNORED
+                if b.cross_queue_handoff and b.src_queue_kind != b.dst_queue_kind:
+                    sq = self._queue_family_for_kind(b.src_queue_kind, gfx_fam, cmp_fam)
+                    dq = self._queue_family_for_kind(b.dst_queue_kind, gfx_fam, cmp_fam)
+                var old_l = LAYOUT_UNDEFINED if b.is_aliasing_barrier else final_layout
+                if old_l != b.new_layout or b.is_aliasing_barrier or sq != dq:
+                    batch.add_image(
+                        img.image,
+                        old_l,
                         b.new_layout,
                         b.src_stage,
-                        UInt32(b.src_access),
+                        b.src_access,
                         b.dst_stage,
-                        UInt32(b.dst_access),
+                        b.dst_access,
+                        aspect,
+                        0,
+                        UInt32(max(1, img.mip_levels)),
+                        0,
+                        UInt32(max(1, img.layers)),
+                        sq,
+                        dq,
                     )
+                    final_layout = b.new_layout
                 else:
-                    vk.memory_barrier2(cmd_slot, b.src_stage, b.src_access, b.dst_stage, b.dst_access)
-                self.barriers_emitted_last_frame += 1
-                return True
-        return False
+                    batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)
+                any_emitted = True
+        if any_emitted:
+            var n = vk.cmd_pipeline_barrier2_batch(cmd_slot, batch)
+            img.layout = final_layout
+            self.barriers_emitted_last_frame += n
+            self.batched_barrier_calls_last_frame += 1
+        return any_emitted
 
     def aliasing_metrics(self) -> RgAliasingMetrics:
         """Returns a structured snapshot of transient VRAM aliasing savings and compiled barrier counts."""

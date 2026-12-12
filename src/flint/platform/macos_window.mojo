@@ -6,12 +6,26 @@ for macOS (respecting `objc_msgSend_stret` on x86_64 for `NSRect`-returning sele
 while keeping Cocoa geometry, `NSEvent` decoding, and AppKit Y-flip helpers testable
 on Linux.
 """
+from std.atomic import Atomic, Ordering
 from std.collections import List
+from std.ffi import external_call
 from std.memory import bitcast
 from std.sys.info import CompilationTarget
 from flint.platform.dynlib import dl_open, dl_sym, dl_close
 from flint.platform.input import InputState
-from flint.platform.traits import WindowBackend
+from flint.platform.traits import (
+    WindowBackend,
+    LifecycleEvent,
+    LIFECYCLE_NONE,
+    LIFECYCLE_PAUSE,
+    LIFECYCLE_RESUME,
+    LIFECYCLE_SURFACE_LOST,
+    LIFECYCLE_SURFACE_RESTORED,
+    LIFECYCLE_TERMINATE,
+    SafeAreaInsets,
+    ThermalPowerState,
+    VKB_TYPE_TEXT,
+)
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
 from flint.text.utf8 import decode_utf8, encode_codepoint
 
@@ -48,7 +62,184 @@ comptime NS_BACKING_STORE_BUFFERED: UInt64 = 2
 
 comptime COCOA_RECT_BYTES: Int = 32
 comptime COCOA_POINT_BYTES: Int = 16
+comptime COCOA_SIZE_BYTES: Int = 16
 comptime CG_BITMAP_ARGB32_LE: UInt32 = 0x2002  # kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst
+
+# NSWindowDelegate callback event kinds (bitmask / event IDs)
+comptime MACOS_DELEGATE_NONE: Int = 0
+comptime MACOS_DELEGATE_WILL_CLOSE: Int = 1
+comptime MACOS_DELEGATE_DID_RESIZE: Int = 2
+comptime MACOS_DELEGATE_DID_BECOME_KEY: Int = 3
+comptime MACOS_DELEGATE_DID_RESIGN_KEY: Int = 4
+comptime MACOS_DELEGATE_DID_MINIATURIZE: Int = 5
+comptime MACOS_DELEGATE_DID_DEMINIATURIZE: Int = 6
+comptime MACOS_DELEGATE_CHANGE_BACKING: Int = 7
+
+# 32-byte atomic delegate state block:
+# [0..3]:   close_requested (Atomic[Int32])
+# [4..7]:   focused         (Atomic[Int32], 1=focused, 0=unfocused, -1=unchanged)
+# [8..11]:  resized         (Atomic[Int32])
+# [12..15]: miniaturized    (Atomic[Int32], 1=min, 0=restored, -1=unchanged)
+# [16..19]: backing_changed (Atomic[Int32])
+comptime _MACOS_DELEGATE_STATE_BYTES: Int = 32
+comptime _OBJC_ASSOCIATION_ASSIGN: Int = 0
+
+
+@fieldwise_init
+struct CocoaSize(Copyable, ImplicitlyCopyable, Movable):
+    """16-byte ABI-compatible `NSSize` / `CGSize` (`CGFloat width; CGFloat height;`)."""
+    var width: Float64
+    var height: Float64
+
+    def __init__(out self):
+        self.width = 0.0
+        self.height = 0.0
+
+
+def _cocoa_parse_hex_addr(ptr: Int) -> Int:
+    if ptr == 0:
+        return 0
+    var acc = 0
+    var i = 0
+    while i < 32:
+        var b = Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ptr + i)[unsafe_offset=0])
+        if b == 0:
+            break
+        var d: Int
+        if b >= 48 and b <= 57:
+            d = b - 48
+        elif b >= 97 and b <= 102:
+            d = 10 + (b - 97)
+        elif b >= 65 and b <= 70:
+            d = 10 + (b - 65)
+        else:
+            break
+        acc = (acc << 4) | d
+        i += 1
+    return acc
+
+
+def _cocoa_format_hex_addr(val: Int) -> String:
+    var hex = String("0123456789abcdef")
+    var hb = hex.as_bytes()
+    var out = List[UInt8](capacity=16)
+    var started = False
+    for shift in range(60, -1, -4):
+        var nib = (val >> shift) & 0xF
+        if nib != 0 or started or shift == 0:
+            started = True
+            out.append(hb[nib])
+    return String(unsafe_from_utf8=out)
+
+
+def _cocoa_cache_objc_get_assoc(lib_hint: Int = 0) -> Int:
+    """Returns cached `objc_getAssociatedObject` symbol address without per-callback `dl_open`/`dl_close`."""
+    comptime if CompilationTarget.is_macos():
+        var env_key = String("FLINT_COCOA_OBJC_GET_ASSOC")
+        var existing = external_call["getenv", Int](env_key.as_c_string_span())
+        if existing != 0:
+            var cached_fn = _cocoa_parse_hex_addr(existing)
+            if cached_fn != 0:
+                return cached_fn
+        var lib = lib_hint if lib_hint != 0 else dl_open("/usr/lib/libobjc.A.dylib")
+        if lib == 0:
+            return 0
+        var fn_get = dl_sym(lib, "objc_getAssociatedObject")
+        if fn_get != 0:
+            var hex_val = _cocoa_format_hex_addr(fn_get)
+            _ = external_call["setenv", Int32](
+                env_key.as_c_string_span(), hex_val.as_c_string_span(), Int32(1)
+            )
+            _ = hex_val.byte_length()
+        _ = env_key.byte_length()
+        return fn_get
+    else:
+        _ = lib_hint
+        return 0
+
+
+def _cocoa_delegate_state_from_self(self_obj: UInt64) -> Int:
+    """Reads the heap-pinned delegate state pointer stored via `objc_getAssociatedObject` (key = 0x464C4E54)."""
+    comptime if CompilationTarget.is_macos():
+        var fn_get = _cocoa_cache_objc_get_assoc(0)
+        if fn_get == 0:
+            return 0
+        comptime GetAssocFn = def(UInt64, Int) thin abi("C") -> Int
+        return Pointer(to=fn_get).unsafe_bitcast[GetAssocFn]()[unsafe_offset=0](self_obj, 0x464C4E54)
+    else:
+        _ = self_obj
+        return 0
+
+
+def _cocoa_del_should_close(self_obj: UInt64, sel: UInt64, sender: UInt64) abi("C") -> UInt8:
+    _ = sel
+    _ = sender
+    var st = _cocoa_delegate_state_from_self(self_obj)
+    if st != 0:
+        Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 0)[unsafe_offset=0].store[
+            ordering=Ordering.RELEASE
+        ](Int32(1))
+    return 0  # Let CocoaWindow.shutdown() close deterministically
+
+
+def _cocoa_del_did_resize(self_obj: UInt64, sel: UInt64, note: UInt64) abi("C"):
+    _ = sel
+    _ = note
+    var st = _cocoa_delegate_state_from_self(self_obj)
+    if st != 0:
+        Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 8)[unsafe_offset=0].store[
+            ordering=Ordering.RELEASE
+        ](Int32(1))
+
+
+def _cocoa_del_did_become_key(self_obj: UInt64, sel: UInt64, note: UInt64) abi("C"):
+    _ = sel
+    _ = note
+    var st = _cocoa_delegate_state_from_self(self_obj)
+    if st != 0:
+        Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 4)[unsafe_offset=0].store[
+            ordering=Ordering.RELEASE
+        ](Int32(1))
+
+
+def _cocoa_del_did_resign_key(self_obj: UInt64, sel: UInt64, note: UInt64) abi("C"):
+    _ = sel
+    _ = note
+    var st = _cocoa_delegate_state_from_self(self_obj)
+    if st != 0:
+        Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 4)[unsafe_offset=0].store[
+            ordering=Ordering.RELEASE
+        ](Int32(0))
+
+
+def _cocoa_del_did_miniaturize(self_obj: UInt64, sel: UInt64, note: UInt64) abi("C"):
+    _ = sel
+    _ = note
+    var st = _cocoa_delegate_state_from_self(self_obj)
+    if st != 0:
+        Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 12)[unsafe_offset=0].store[
+            ordering=Ordering.RELEASE
+        ](Int32(1))
+
+
+def _cocoa_del_did_deminiaturize(self_obj: UInt64, sel: UInt64, note: UInt64) abi("C"):
+    _ = sel
+    _ = note
+    var st = _cocoa_delegate_state_from_self(self_obj)
+    if st != 0:
+        Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 12)[unsafe_offset=0].store[
+            ordering=Ordering.RELEASE
+        ](Int32(0))
+
+
+def _cocoa_del_change_backing(self_obj: UInt64, sel: UInt64, note: UInt64) abi("C"):
+    _ = sel
+    _ = note
+    var st = _cocoa_delegate_state_from_self(self_obj)
+    if st != 0:
+        Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 16)[unsafe_offset=0].store[
+            ordering=Ordering.RELEASE
+        ](Int32(1))
 
 
 @fieldwise_init
@@ -332,6 +523,18 @@ struct CocoaWindow(WindowBackend):
     var pending_text_utf8: String
     var pending_dropped_files: List[String]
     var active_flag: Bool
+    # v6 Retina CAMetalLayer sync + NSWindowDelegate + Mobile/Desktop lifecycle state
+    var ns_delegate: UInt64
+    var delegate_state_ptr: Int
+    var miniaturized: Bool
+    var metal_contents_scale: Float32
+    var metal_drawable_width: Int
+    var metal_drawable_height: Int
+    var metal_sync_count: Int
+    var lifecycle_queue: List[LifecycleEvent]
+    var vkb_visible: Bool
+    var safe_insets: SafeAreaInsets
+    var thermal_state: ThermalPowerState
 
     def __init__(out self):
         self.ns_app = 0
@@ -361,6 +564,17 @@ struct CocoaWindow(WindowBackend):
         self.pending_text_utf8 = ""
         self.pending_dropped_files = List[String]()
         self.active_flag = False
+        self.ns_delegate = 0
+        self.delegate_state_ptr = 0
+        self.miniaturized = False
+        self.metal_contents_scale = 1.0
+        self.metal_drawable_width = 1280
+        self.metal_drawable_height = 720
+        self.metal_sync_count = 0
+        self.lifecycle_queue = List[LifecycleEvent]()
+        self.vkb_visible = False
+        self.safe_insets = SafeAreaInsets()
+        self.thermal_state = ThermalPowerState()
 
     def __moveinit__(out self, deinit existing: Self):
         self.ns_app = existing.ns_app
@@ -390,6 +604,17 @@ struct CocoaWindow(WindowBackend):
         self.pending_text_utf8 = existing.pending_text_utf8^
         self.pending_dropped_files = existing.pending_dropped_files^
         self.active_flag = existing.active_flag
+        self.ns_delegate = existing.ns_delegate
+        self.delegate_state_ptr = existing.delegate_state_ptr
+        self.miniaturized = existing.miniaturized
+        self.metal_contents_scale = existing.metal_contents_scale
+        self.metal_drawable_width = existing.metal_drawable_width
+        self.metal_drawable_height = existing.metal_drawable_height
+        self.metal_sync_count = existing.metal_sync_count
+        self.lifecycle_queue = existing.lifecycle_queue^
+        self.vkb_visible = existing.vkb_visible
+        self.safe_insets = existing.safe_insets
+        self.thermal_state = existing.thermal_state
         existing.ns_app = 0
         existing.ns_window = 0
         existing.ns_view = 0
@@ -405,6 +630,8 @@ struct CocoaWindow(WindowBackend):
         existing.fn_msg_send = 0
         existing.fn_msg_send_stret = 0
         existing.active_flag = False
+        existing.ns_delegate = 0
+        existing.delegate_state_ptr = 0
 
     def __deinit__(deinit self):
         self.shutdown()
@@ -581,12 +808,189 @@ struct CocoaWindow(WindowBackend):
             var scale = self._msg0_f64(self.ns_window, "backingScaleFactor")
             if scale >= 1.0:
                 self.backing_scale = Float32(scale)
+            _ = self.sync_metal_layer_retina()
+            self._install_window_delegate()
             _ = self._msg1(self.ns_window, "makeKeyAndOrderFront:", 0)
             _ = self._msg1(self.ns_app, "activateIgnoringOtherApps:", 1)
             self.active_flag = True
             return True
         else:
             return False
+
+    def _push_lifecycle(mut self, kind: Int, w: Int = 0, h: Int = 0, reason: Int = 0):
+        self.lifecycle_queue.append(LifecycleEvent(kind, 0, w, h, reason))
+
+    def sync_metal_layer_retina(mut self) -> Tuple[Float32, Int, Int]:
+        """Synchronizes `CAMetalLayer.contentsScale` and `CAMetalLayer.drawableSize` to Retina `backingScaleFactor`."""
+        var s = max(Float32(1.0), self.backing_scale)
+        var dw = max(1, Int(Float32(max(1, self.width)) * s + Float32(0.5)))
+        var dh = max(1, Int(Float32(max(1, self.height)) * s + Float32(0.5)))
+        var changed = (
+            s != self.metal_contents_scale
+            or dw != self.metal_drawable_width
+            or dh != self.metal_drawable_height
+            or self.metal_sync_count == 0
+        )
+        self.metal_contents_scale = s
+        self.metal_drawable_width = dw
+        self.metal_drawable_height = dh
+        if changed:
+            self.metal_sync_count += 1
+        comptime if CompilationTarget.is_macos():
+            if self.ca_metal_layer != 0 and self.fn_msg_send != 0 and changed:
+                var fn_p = self.fn_msg_send
+                var sel_scale = self._objc_sel("setContentsScale:")
+                comptime SetF64Fn = def(UInt64, UInt64, Float64) thin abi("C") -> None
+                Pointer(to=fn_p).unsafe_bitcast[SetF64Fn]()[unsafe_offset=0](
+                    self.ca_metal_layer, sel_scale, Float64(s)
+                )
+                var sel_size = self._objc_sel("setDrawableSize:")
+                var sz = CocoaSize(Float64(dw), Float64(dh))
+                comptime SetSizeFn = def(UInt64, UInt64, CocoaSize) thin abi("C") -> None
+                Pointer(to=fn_p).unsafe_bitcast[SetSizeFn]()[unsafe_offset=0](
+                    self.ca_metal_layer, sel_size, sz
+                )
+        return (s, dw, dh)
+
+    def _install_window_delegate(mut self):
+        """Registers a Pure-Mojo `FlintNSWindowDelegate` ObjC class & attaches it to `self.ns_window`."""
+        comptime if CompilationTarget.is_macos():
+            if self.objc_lib == 0 or self.ns_window == 0:
+                return
+            self.delegate_state_ptr = external_call["calloc", Int](Int(1), Int(_MACOS_DELEGATE_STATE_BYTES))
+            if self.delegate_state_ptr == 0:
+                return
+            Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 4)[unsafe_offset=0].store[
+                ordering=Ordering.RELEASE
+            ](Int32(-1))
+            Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 12)[unsafe_offset=0].store[
+                ordering=Ordering.RELEASE
+            ](Int32(-1))
+            var cls_del = self._objc_cls("FlintNSWindowDelegate")
+            if cls_del == 0:
+                var fn_alloc_cls = dl_sym(self.objc_lib, "objc_allocateClassPair")
+                var fn_add_m = dl_sym(self.objc_lib, "class_addMethod")
+                var fn_reg_cls = dl_sym(self.objc_lib, "objc_registerClassPair")
+                var cls_ns_obj = self._objc_cls("NSObject")
+                if fn_alloc_cls != 0 and fn_add_m != 0 and fn_reg_cls != 0 and cls_ns_obj != 0:
+                    comptime AllocClsFn = def(UInt64, Int, Int) thin abi("C") -> UInt64
+                    comptime AddMethodFn = def(UInt64, UInt64, Int, Int) thin abi("C") -> UInt8
+                    comptime RegClsFn = def(UInt64) thin abi("C") -> None
+                    var cname = String("FlintNSWindowDelegate")
+                    cls_del = Pointer(to=fn_alloc_cls).unsafe_bitcast[AllocClsFn]()[unsafe_offset=0](
+                        cls_ns_obj, Int(cname.as_c_string_span().ptr()), 0
+                    )
+                    _ = cname.byte_length()
+                    if cls_del != 0:
+                        comptime ShouldCloseFn = def(UInt64, UInt64, UInt64) thin abi("C") -> UInt8
+                        comptime NotifyFn = def(UInt64, UInt64, UInt64) thin abi("C") -> None
+                        var f_close: ShouldCloseFn = _cocoa_del_should_close
+                        var f_resize: NotifyFn = _cocoa_del_did_resize
+                        var f_bkey: NotifyFn = _cocoa_del_did_become_key
+                        var f_rkey: NotifyFn = _cocoa_del_did_resign_key
+                        var f_mini: NotifyFn = _cocoa_del_did_miniaturize
+                        var f_demini: NotifyFn = _cocoa_del_did_deminiaturize
+                        var f_backing: NotifyFn = _cocoa_del_change_backing
+                        var sig_bool = String("B@:@")
+                        var sig_void = String("v@:@")
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_del, self._objc_sel("windowShouldClose:"), Pointer(to=f_close).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_bool.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_del, self._objc_sel("windowDidResize:"), Pointer(to=f_resize).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_void.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_del, self._objc_sel("windowDidBecomeKey:"), Pointer(to=f_bkey).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_void.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_del, self._objc_sel("windowDidResignKey:"), Pointer(to=f_rkey).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_void.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_del, self._objc_sel("windowDidMiniaturize:"), Pointer(to=f_mini).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_void.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_del, self._objc_sel("windowDidDeminiaturize:"), Pointer(to=f_demini).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_void.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_del, self._objc_sel("windowDidChangeBackingProperties:"), Pointer(to=f_backing).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_void.as_c_string_span().ptr())
+                        )
+                        _ = sig_bool.byte_length()
+                        _ = sig_void.byte_length()
+                        Pointer(to=fn_reg_cls).unsafe_bitcast[RegClsFn]()[unsafe_offset=0](cls_del)
+            if cls_del != 0:
+                self.ns_delegate = self._msg0(self._msg0(cls_del, "alloc"), "init")
+                if self.ns_delegate != 0:
+                    _ = _cocoa_cache_objc_get_assoc(self.objc_lib)
+                    var fn_set_assoc = dl_sym(self.objc_lib, "objc_setAssociatedObject")
+                    if fn_set_assoc != 0:
+                        comptime SetAssocFn = def(UInt64, Int, Int, Int) thin abi("C") -> None
+                        Pointer(to=fn_set_assoc).unsafe_bitcast[SetAssocFn]()[unsafe_offset=0](
+                            self.ns_delegate, 0x464C4E54, self.delegate_state_ptr, _OBJC_ASSOCIATION_ASSIGN
+                        )
+                    _ = self._msg1(self.ns_window, "setDelegate:", self.ns_delegate)
+
+    def handle_delegate_event(
+        mut self, event_kind: Int, new_w: Int = 0, new_h: Int = 0, new_scale: Float32 = 0.0
+    ):
+        """Processes an `NSWindowDelegate` callback event (resize/focus/close/miniaturize/backing-scale)."""
+        if event_kind == MACOS_DELEGATE_WILL_CLOSE:
+            self.close_requested = True
+            self._push_lifecycle(LIFECYCLE_TERMINATE, self.width, self.height, MACOS_DELEGATE_WILL_CLOSE)
+        elif event_kind == MACOS_DELEGATE_DID_RESIZE:
+            if new_w > 0 and new_h > 0:
+                self.width = new_w
+                self.height = new_h
+            _ = self.sync_metal_layer_retina()
+            self._push_lifecycle(
+                LIFECYCLE_SURFACE_RESTORED,
+                self.metal_drawable_width,
+                self.metal_drawable_height,
+                MACOS_DELEGATE_DID_RESIZE,
+            )
+        elif event_kind == MACOS_DELEGATE_CHANGE_BACKING:
+            if new_scale >= Float32(1.0):
+                self.backing_scale = new_scale
+            _ = self.sync_metal_layer_retina()
+            self._push_lifecycle(
+                LIFECYCLE_SURFACE_RESTORED,
+                self.metal_drawable_width,
+                self.metal_drawable_height,
+                MACOS_DELEGATE_CHANGE_BACKING,
+            )
+        elif event_kind == MACOS_DELEGATE_DID_BECOME_KEY:
+            self.focused = True
+            self._push_lifecycle(LIFECYCLE_RESUME, self.width, self.height, MACOS_DELEGATE_DID_BECOME_KEY)
+        elif event_kind == MACOS_DELEGATE_DID_RESIGN_KEY:
+            self.focused = False
+            self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, MACOS_DELEGATE_DID_RESIGN_KEY)
+        elif event_kind == MACOS_DELEGATE_DID_MINIATURIZE:
+            self.miniaturized = True
+            self.focused = False
+            self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, MACOS_DELEGATE_DID_MINIATURIZE)
+            self._push_lifecycle(LIFECYCLE_SURFACE_LOST, 0, 0, MACOS_DELEGATE_DID_MINIATURIZE)
+        elif event_kind == MACOS_DELEGATE_DID_DEMINIATURIZE:
+            self.miniaturized = False
+            _ = self.sync_metal_layer_retina()
+            self._push_lifecycle(LIFECYCLE_RESUME, self.width, self.height, MACOS_DELEGATE_DID_DEMINIATURIZE)
+            self._push_lifecycle(
+                LIFECYCLE_SURFACE_RESTORED,
+                self.metal_drawable_width,
+                self.metal_drawable_height,
+                MACOS_DELEGATE_DID_DEMINIATURIZE,
+            )
+
+    def set_pointer_lock(mut self, locked: Bool):
+        self.pointer_locked = locked
+        comptime if CompilationTarget.is_macos():
+            if self.coregraphics_lib != 0:
+                var fn_assoc = dl_sym(self.coregraphics_lib, "CGAssociateMouseAndMouseCursorPosition")
+                if fn_assoc != 0:
+                    comptime AssocFn = def(UInt32) thin abi("C") -> Int32
+                    _ = Pointer(to=fn_assoc).unsafe_bitcast[AssocFn]()[unsafe_offset=0](UInt32(0) if locked else UInt32(1))
+                var fn_vis = dl_sym(self.coregraphics_lib, "CGDisplayHideCursor" if locked else "CGDisplayShowCursor")
+                if fn_vis != 0:
+                    comptime CurVisFn = def(UInt32) thin abi("C") -> Int32
+                    _ = Pointer(to=fn_vis).unsafe_bitcast[CurVisFn]()[unsafe_offset=0](0)
 
     def process_cocoa_event(
         mut self,
@@ -658,7 +1062,7 @@ struct CocoaWindow(WindowBackend):
             ) thin abi("C") -> UInt64
             comptime LocFn = def(UInt64, UInt64) thin abi("C") -> CocoaPoint
 
-            # Query current contentView bounds & backingScaleFactor
+            # Query current contentView bounds & backingScaleFactor and sync CAMetalLayer Retina size
             if self.ns_view != 0:
                 var frame = self._msg0_rect(self.ns_view, "bounds")
                 if frame.width >= 1.0 and frame.height >= 1.0:
@@ -667,8 +1071,44 @@ struct CocoaWindow(WindowBackend):
             var scale = self._msg0_f64(self.ns_window, "backingScaleFactor")
             if scale >= 1.0:
                 self.backing_scale = Float32(scale)
-            if self._msg0(self.ns_window, "isVisible") == 0:
-                self.close_requested = True
+            _ = self.sync_metal_layer_retina()
+
+            # Drain NSWindowDelegate atomic callbacks (resize, focus, miniaturize, close, backing scale)
+            if self.delegate_state_ptr != 0:
+                var close_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 0)
+                var close_v = close_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                if close_v != 0:
+                    close_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+                    self.handle_delegate_event(MACOS_DELEGATE_WILL_CLOSE)
+                var focus_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 4)
+                var focus_v = focus_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                if focus_v == 1:
+                    focus_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(-1))
+                    self.handle_delegate_event(MACOS_DELEGATE_DID_BECOME_KEY)
+                elif focus_v == 0:
+                    focus_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(-1))
+                    self.handle_delegate_event(MACOS_DELEGATE_DID_RESIGN_KEY)
+                var resize_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 8)
+                var resize_v = resize_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                if resize_v != 0:
+                    resize_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+                    self.handle_delegate_event(MACOS_DELEGATE_DID_RESIZE, self.width, self.height)
+                var mini_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 12)
+                var mini_v = mini_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                if mini_v == 1:
+                    mini_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(-1))
+                    self.handle_delegate_event(MACOS_DELEGATE_DID_MINIATURIZE)
+                elif mini_v == 0:
+                    mini_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(-1))
+                    self.handle_delegate_event(MACOS_DELEGATE_DID_DEMINIATURIZE)
+                var backing_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 16)
+                var backing_v = backing_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                if backing_v != 0:
+                    backing_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+                    self.handle_delegate_event(MACOS_DELEGATE_CHANGE_BACKING, self.width, self.height, self.backing_scale)
+            # Only treat non-visible as closed if the window is NOT miniaturized in the Dock.
+            if self._msg0(self.ns_window, "isVisible") == 0 and self._msg0(self.ns_window, "isMiniaturized") == 0:
+                self.handle_delegate_event(MACOS_DELEGATE_WILL_CLOSE)
 
             for _ in range(256):
                 var ev = Pointer(to=fn_p).unsafe_bitcast[NextEventFn]()[unsafe_offset=0](
@@ -824,6 +1264,9 @@ struct CocoaWindow(WindowBackend):
                     return out
         return self.clipboard_text
 
+    def presents_on_gpu(self) -> Bool:
+        return self.gpu_swapchain != 0
+
     def attach_vulkan(
         mut self,
         mut vk: VulkanGpu,
@@ -842,22 +1285,52 @@ struct CocoaWindow(WindowBackend):
             prefer_mailbox=prefer_mailbox,
             prefer_hdr10=prefer_hdr10,
         )
-        self.gpu_swapchain = sc.vk_swapchain
+        self.gpu_swapchain = UInt64(sc.vk_swapchain)
         return sc^
+
+    def poll_lifecycle_event(mut self) -> LifecycleEvent:
+        if len(self.lifecycle_queue) == 0:
+            return LifecycleEvent()
+        var ev = self.lifecycle_queue[0]
+        var next_q = List[LifecycleEvent](capacity=max(0, len(self.lifecycle_queue) - 1))
+        for i in range(1, len(self.lifecycle_queue)):
+            next_q.append(self.lifecycle_queue[i])
+        self.lifecycle_queue = next_q^
+        return ev
+
+    def safe_area_insets(self) -> SafeAreaInsets:
+        return self.safe_insets
+
+    def thermal_power_state(self) -> ThermalPowerState:
+        return self.thermal_state
+
+    def set_virtual_keyboard(mut self, visible: Bool, input_type: Int = VKB_TYPE_TEXT):
+        _ = input_type
+        self.vkb_visible = visible
+
+    def virtual_keyboard_visible(self) -> Bool:
+        return self.vkb_visible
 
     def shutdown(mut self):
         comptime if CompilationTarget.is_macos():
             if self.ns_window != 0 and self.fn_msg_send != 0:
+                if self.ns_delegate != 0:
+                    _ = self._msg1(self.ns_window, "setDelegate:", 0)
+                    _ = self._msg0(self.ns_delegate, "release")
                 _ = self._msg0(self.ns_window, "close")
             _ = dl_close(self.corefoundation_lib)
             _ = dl_close(self.coregraphics_lib)
             _ = dl_close(self.quartz_lib)
             _ = dl_close(self.appkit_lib)
             _ = dl_close(self.objc_lib)
+        if self.delegate_state_ptr != 0:
+            external_call["free", NoneType](self.delegate_state_ptr)
+            self.delegate_state_ptr = 0
         self.ns_app = 0
         self.ns_window = 0
         self.ns_view = 0
         self.ca_metal_layer = 0
+        self.ns_delegate = 0
         self.gpu_swapchain = 0
         self.objc_lib = 0
         self.appkit_lib = 0
@@ -871,8 +1344,18 @@ struct CocoaWindow(WindowBackend):
         self.active_flag = False
         self.close_requested = False
         self.backing_scale = 1.0
+        self.metal_contents_scale = 1.0
+        self.metal_drawable_width = 0
+        self.metal_drawable_height = 0
+        self.metal_sync_count = 0
+        self.miniaturized = False
+        self.lifecycle_queue.clear()
+        self.vkb_visible = False
         self.fullscreen = False
         self.focused = True
         self.pointer_locked = False
         self.pending_text_utf8 = ""
         self.pending_dropped_files = List[String]()
+
+
+comptime MacOsWindow = CocoaWindow

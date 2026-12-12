@@ -1,0 +1,4943 @@
+#!/usr/bin/env python3
+"""Flint Engine v5 Unified E2E & Test Orchestration CLI (`tools/flint_cli.py`).
+
+Stdlib-only Python 3.8+ orchestrator unifying all 4 Flint E2E frameworks:
+  1. `e2e`             — Core engine opaque-box E2E (`tests/test_e2e.mojo` + `tests/e2e/tier*`)
+  2. `e2e_opaque`      — Standalone opaque CLI/runtime/gated E2E (`tests/e2e_opaque/`)
+  3. `e2e_creative_3d` — Creative 3D / Stage3D / WebGL2 E2E (`tests/e2e_creative_3d/`)
+  4. `e2e_studio`      — Flint Studio & Game Shipping E2E (`tests/e2e_studio/`)
+
+Provides:
+  - Unified test discovery (`--list`) and anti-orphan verification (`--check-orphans`)
+    across top-level `tests/test_*.mojo` and all 4 E2E frameworks.
+  - Bounded parallel compilation (`--jobs N`, defaulting to `os.cpu_count()`) with
+    incremental freshness checks for `.mojo` targets (`--Werror --fp-mode contract=off`).
+  - Tier selection (`--tier 1|2|3|4|5|all|extended`), substring filtering (`--filter`),
+    per-suite wall-clock timing, clean exit codes, and optional `--json` summary output.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+import zlib
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+ALL_SUITES = ("e2e", "e2e_opaque", "e2e_creative_3d", "e2e_studio")
+
+SUITE_ALIASES: Dict[str, str] = {
+    "e2e": "e2e",
+    "core": "e2e",
+    "e2e_opaque": "e2e_opaque",
+    "e2e-opaque": "e2e_opaque",
+    "opaque": "e2e_opaque",
+    "e2e_creative_3d": "e2e_creative_3d",
+    "e2e-creative-3d": "e2e_creative_3d",
+    "creative": "e2e_creative_3d",
+    "creative3d": "e2e_creative_3d",
+    "e2e_studio": "e2e_studio",
+    "e2e-studio": "e2e_studio",
+    "studio": "e2e_studio",
+}
+
+
+def _default_jobs() -> int:
+    return max(1, os.cpu_count() or 1)
+
+
+def _normalize_suites(raw_suites: Sequence[str]) -> List[str]:
+    if not raw_suites:
+        return list(ALL_SUITES)
+    out: List[str] = []
+    for item in raw_suites:
+        for tok in item.split(","):
+            tok = tok.strip().lower()
+            if not tok:
+                continue
+            if tok == "all":
+                for s in ALL_SUITES:
+                    if s not in out:
+                        out.append(s)
+                continue
+            canonical = SUITE_ALIASES.get(tok)
+            if canonical is None:
+                raise ValueError(
+                    f"Unknown suite '{tok}'. Expected one of: all, {', '.join(ALL_SUITES)}"
+                )
+            if canonical not in out:
+                out.append(canonical)
+    return out if out else list(ALL_SUITES)
+
+
+def _parse_tiers(raw_tier: str) -> Tuple[str, List[int]]:
+    """Returns `(normalized_label, tier_numbers)`."""
+    t = raw_tier.strip().lower()
+    if t == "all":
+        return ("all", [1, 2, 3, 4, 5])
+    if t == "extended":
+        return ("extended", [2, 3, 4])
+    tiers: List[int] = []
+    for tok in t.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if tok not in ("1", "2", "3", "4", "5"):
+            raise ValueError(
+                f"Invalid --tier '{raw_tier}'. Expected 1, 2, 3, 4, 5, all, extended, or comma list."
+            )
+        num = int(tok)
+        if num not in tiers:
+            tiers.append(num)
+    if not tiers:
+        raise ValueError(f"Invalid --tier '{raw_tier}'.")
+    tiers.sort()
+    label = ",".join(str(x) for x in tiers)
+    return (label, tiers)
+
+
+def _resolve_mojo_env(root: Path = ROOT) -> Tuple[str, Dict[str, str]]:
+    """Resolves Mojo 1.2 binary and returns `(mojo_bin, env_dict)`."""
+    env = os.environ.copy()
+
+    def _apply_prefix(prefix: Path) -> Tuple[str, Dict[str, str]]:
+        mojo_path = prefix / "bin" / "mojo"
+        env["MOJO"] = str(mojo_path)
+        env["MOJO_PREFIX"] = str(prefix)
+        env["MODULAR_HOME"] = str(prefix / "share" / "max")
+        lib_dir = str(prefix / "lib")
+        prev_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{lib_dir}:{prev_ld}" if prev_ld else lib_dir
+        prev_path = env.get("PATH", "")
+        bin_dir = str(prefix / "bin")
+        env["PATH"] = f"{bin_dir}:{prev_path}" if prev_path else bin_dir
+        return (str(mojo_path), env)
+
+    explicit = env.get("MOJO", "")
+    if explicit and os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+        p = Path(explicit).resolve()
+        if p.parent.name == "bin" and (p.parent.parent / "lib").is_dir():
+            return _apply_prefix(p.parent.parent)
+        return (str(p), env)
+
+    candidates: List[Path] = [
+        root / ".pixi" / "envs" / "default",
+        root.parent / ".pixi" / "envs" / "default",
+    ]
+    # Also probe git common dir parent for shared worktrees
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            common_dir = Path(res.stdout.strip())
+            if not common_dir.is_absolute():
+                common_dir = (root / common_dir).resolve()
+            candidates.append(common_dir.parent / ".pixi" / "envs" / "default")
+    except OSError:
+        pass
+    candidates.append(Path.home() / ".pixi" / "envs" / "turbomojo")
+
+    for prefix in candidates:
+        mojo_cand = prefix / "bin" / "mojo"
+        if mojo_cand.is_file() and os.access(mojo_cand, os.X_OK):
+            return _apply_prefix(prefix)
+
+    which_mojo = shutil.which("mojo")
+    if which_mojo:
+        env["MOJO"] = which_mojo
+        return (which_mojo, env)
+
+    raise FileNotFoundError(
+        "Mojo 1.2 compiler not found. Run 'pixi install' or set MOJO=/path/to/mojo."
+    )
+
+
+def _ensure_build_stamp(mojo_bin: str, env: Dict[str, str], root: Path = ROOT) -> None:
+    stamp_file = root / "src" / "flint" / "core" / "build_stamp.mojo"
+    if stamp_file.is_file():
+        return
+    commit = "dev"
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            commit = r.stdout.strip()
+    except OSError:
+        pass
+    mojo_ver = "1.2.0"
+    try:
+        r = subprocess.run(
+            [mojo_bin, "--version"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            parts = r.stdout.strip().split()
+            if len(parts) >= 2:
+                mojo_ver = parts[1]
+    except OSError:
+        pass
+    content = (
+        '"""Generated by tools/flint_cli.py — build provenance stamp."""\n'
+        f'comptime BUILD_COMMIT: String = "{commit}"\n'
+        "comptime BUILD_DIRTY: Bool = False\n"
+        f'comptime BUILD_MOJO: String = "{mojo_ver}"\n'
+    )
+    (root / "build").mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".flint-stamp-", dir=str(root / "build"))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, stamp_file)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _compute_opt_tag(opt: str, env: Dict[str, str], root: Path = ROOT) -> str:
+    stamp_file = root / "src" / "flint" / "core" / "build_stamp.mojo"
+    stamp_sig = "missing"
+    if stamp_file.is_file():
+        stamp_sig = hashlib.sha256(stamp_file.read_bytes()).hexdigest()[:16]
+    werror = env.get("FLINT_WERROR", "1")
+    det_fp = env.get("FLINT_DETERMINISTIC_FP", "1")
+    strip = env.get("FLINT_STRIP_SOURCE_PATHS", "0")
+    tag = f"{opt}|relinc_v1|werror={werror}|fp={det_fp}|strip={strip}"
+    if env.get("FLINT_PACKAGE_LINE_TABLES", "0") == "1":
+        tag += "|lines=1"
+    tag += f"|stamp={stamp_sig}"
+    return tag
+
+
+def _newest_mojo_mtime(directory: Path) -> float:
+    newest = 0.0
+    if not directory.is_dir():
+        return newest
+    for dirpath, _dirnames, filenames in os.walk(directory):
+        for fn in filenames:
+            if fn.endswith(".mojo"):
+                try:
+                    mt = os.stat(os.path.join(dirpath, fn)).st_mtime
+                    if mt > newest:
+                        newest = mt
+                except OSError:
+                    pass
+    return newest
+
+
+def _is_binary_fresh(
+    src: Path,
+    out: Path,
+    opt: str,
+    env: Dict[str, str],
+    src_tree_mtime: float,
+    tests_tree_mtime: float,
+    force_build: bool = False,
+    root: Path = ROOT,
+) -> bool:
+    if force_build or env.get("FLINT_FORCE_BUILD", "0") == "1":
+        return False
+    if not (out.is_file() and os.access(out, os.X_OK)):
+        return False
+    opt_file = Path(f"{out}.opt")
+    if not opt_file.is_file():
+        return False
+    try:
+        prev_tag = opt_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    if prev_tag != _compute_opt_tag(opt, env, root):
+        return False
+    try:
+        out_mtime = out.stat().st_mtime
+        if src.stat().st_mtime > out_mtime:
+            return False
+    except OSError:
+        return False
+    if src_tree_mtime > out_mtime:
+        return False
+    try:
+        src.relative_to(root / "tests")
+        if tests_tree_mtime > out_mtime:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
+def _compile_mojo_incremental(
+    mojo_bin: str,
+    src: Path,
+    out: Path,
+    opt: str,
+    env: Dict[str, str],
+    src_tree_mtime: float,
+    tests_tree_mtime: float,
+    force_build: bool = False,
+    root: Path = ROOT,
+) -> Tuple[bool, bool, str, float]:
+    """Incrementally compiles `src` -> `out`.
+
+    Returns `(ok, skipped_cached, stderr_or_stdout, elapsed_sec)`.
+    """
+    t0 = time.monotonic()
+    if _is_binary_fresh(src, out, opt, env, src_tree_mtime, tests_tree_mtime, force_build, root):
+        return (True, True, "", time.monotonic() - t0)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".flint-cli-link-{out.name}-", dir=str(out.parent)))
+    tmp_bin = stage_dir / out.name
+    try:
+        rel_src = str(src.relative_to(root)) if root in src.parents else str(src)
+        cmd = [mojo_bin, "build", rel_src, "-o", str(tmp_bin), "-I", "src", "-I", "tests", opt]
+        if env.get("FLINT_DETERMINISTIC_FP", "1") != "0":
+            cmd.extend(["--fp-mode", "contract=off"])
+        if env.get("FLINT_WERROR", "1") != "0":
+            cmd.append("--Werror")
+        res = subprocess.run(
+            cmd,
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            combined = (res.stdout or "") + (res.stderr or "")
+            return (False, False, combined.strip(), time.monotonic() - t0)
+        os.chmod(tmp_bin, os.stat(tmp_bin).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        opt_tmp = stage_dir / f"{out.name}.opt"
+        opt_tmp.write_text(_compute_opt_tag(opt, env, root) + "\n", encoding="utf-8")
+        os.replace(tmp_bin, out)
+        os.replace(opt_tmp, Path(f"{out}.opt"))
+        return (True, False, "", time.monotonic() - t0)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Unified E2E Discovery
+# ---------------------------------------------------------------------------
+
+def _opaque_tiers_for_name(name: str, gated: bool) -> List[int]:
+    if gated:
+        return [1, 2, 3, 4]
+    if "_t1_t2_" in name:
+        return [1, 2]
+    m = re.search(r"_t([1-5])_", name)
+    if m:
+        return [int(m.group(1))]
+    # Top-level live CLI/copilot tests belong to Tier 1 by default.
+    return [1]
+
+
+def discover_suite_tests(
+    suite: str,
+    tiers: Sequence[int],
+    flt: str = "",
+    include_gated: bool = True,
+    root: Path = ROOT,
+) -> List[Dict[str, Any]]:
+    """Discovers tests for a single E2E framework."""
+    tier_set = set(tiers)
+    items: List[Dict[str, Any]] = []
+
+    if suite == "e2e":
+        e2e_dir = root / "tests" / "e2e"
+        tier_dirs = [
+            (1, "tier1_coverage"),
+            (2, "tier2_boundary"),
+            (3, "tier3_cross_feature"),
+            (4, "tier4_real_world"),
+            (5, "tier5_adversarial"),
+        ]
+        for tnum, dname in tier_dirs:
+            if tnum not in tier_set:
+                continue
+            tdir = e2e_dir / dname
+            if not tdir.is_dir():
+                continue
+            for p in sorted(tdir.glob("*.mojo")):
+                rel = str(p.relative_to(root))
+                if flt and flt not in rel:
+                    continue
+                items.append(
+                    {
+                        "suite": "e2e",
+                        "tier": tnum,
+                        "kind": "mojo_module",
+                        "path": rel,
+                        "gated": False,
+                        "executable": True,
+                    }
+                )
+        return items
+
+    if suite == "e2e_opaque":
+        odir = root / "tests" / "e2e_opaque"
+        if odir.is_dir():
+            live = sorted(list(odir.glob("test_*.mojo")) + list(odir.glob("test_*.sh")))
+            for p in live:
+                rel = str(p.relative_to(root))
+                if flt and flt not in rel:
+                    continue
+                ptiers = _opaque_tiers_for_name(p.name, gated=False)
+                if not any(t in tier_set for t in ptiers):
+                    continue
+                items.append(
+                    {
+                        "suite": "e2e_opaque",
+                        "tier": ptiers[0],
+                        "kind": "mojo" if p.suffix == ".mojo" else "sh",
+                        "path": rel,
+                        "gated": False,
+                        "executable": True if p.suffix == ".mojo" else os.access(p, os.X_OK),
+                    }
+                )
+            gdir = odir / "gated"
+            if include_gated and gdir.is_dir():
+                gated_files = sorted(list(gdir.glob("test_*.mojo")) + list(gdir.glob("test_*.sh")))
+                for p in gated_files:
+                    rel = str(p.relative_to(root))
+                    if flt and flt not in rel:
+                        continue
+                    items.append(
+                        {
+                            "suite": "e2e_opaque",
+                            "tier": 0,
+                            "kind": "mojo" if p.suffix == ".mojo" else "sh",
+                            "path": rel,
+                            "gated": True,
+                            "executable": True if p.suffix == ".mojo" else os.access(p, os.X_OK),
+                        }
+                    )
+        return items
+
+    if suite in ("e2e_creative_3d", "e2e_studio"):
+        base = root / "tests" / suite
+        for tnum in sorted(t for t in tier_set if 1 <= t <= 4):
+            tdir = base / f"tier{tnum}"
+            if not tdir.is_dir():
+                continue
+            found = sorted(
+                list(tdir.glob(f"t{tnum}_*.sh")) + list(tdir.glob(f"t{tnum}_*.mojo"))
+            )
+            for p in found:
+                rel = str(p.relative_to(root))
+                if flt and flt not in rel:
+                    continue
+                items.append(
+                    {
+                        "suite": suite,
+                        "tier": tnum,
+                        "kind": "mojo" if p.suffix == ".mojo" else "sh",
+                        "path": rel,
+                        "gated": False,
+                        "executable": True if p.suffix == ".mojo" else os.access(p, os.X_OK),
+                    }
+                )
+        return items
+
+    raise ValueError(f"Unknown suite '{suite}'")
+
+
+# ---------------------------------------------------------------------------
+# Anti-Orphan Audit across Top-Level + All 4 E2E Frameworks
+# ---------------------------------------------------------------------------
+
+def _parse_bash_array(script_text: str, array_name: str) -> List[str]:
+    pattern = re.compile(rf"^{re.escape(array_name)}=\((.*?)\n\)", re.MULTILINE | re.DOTALL)
+    m = pattern.search(script_text)
+    if not m:
+        return []
+    body = m.group(1)
+    entries: List[str] = []
+    for raw_line in body.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        for tok in line.split():
+            tok = tok.strip().strip('"').strip("'")
+            if tok:
+                entries.append(tok)
+    return entries
+
+
+def check_orphans(root: Path = ROOT, e2e_only: bool = False) -> Dict[str, Any]:
+    """Verifies zero unregistered top-level tests and zero orphaned/unexecutable E2E tests."""
+    top_orphans: List[str] = []
+    e2e_orphans: List[str] = []
+    nonexec_scripts: List[str] = []
+    counts: Dict[str, int] = {}
+
+    if not e2e_only:
+        flint_sh = (root / "tools" / "flint.sh").read_text(encoding="utf-8")
+        registered = set(
+            _parse_bash_array(flint_sh, "CORE_TEST_SUITES")
+            + _parse_bash_array(flint_sh, "STUDIO_TEST_SUITES")
+            + _parse_bash_array(flint_sh, "TEST_RUNNER_ALLOWLIST")
+        )
+        top_files = sorted((root / "tests").glob("test_*.mojo"))
+        counts["top_level_mojo"] = len(top_files)
+        for p in top_files:
+            stem = p.stem
+            if stem.startswith("test_flint_v5_"):
+                continue
+            if stem not in registered:
+                top_orphans.append(str(p.relative_to(root)))
+
+    # 1. tests/e2e/tier*/*.mojo must all be imported in tests/test_e2e.mojo
+    e2e_main = (root / "tests" / "test_e2e.mojo").read_text(encoding="utf-8")
+    e2e_mods = sorted((root / "tests" / "e2e").glob("tier*/*.mojo"))
+    counts["e2e"] = len(e2e_mods)
+    for p in e2e_mods:
+        if p.stem not in e2e_main:
+            e2e_orphans.append(str(p.relative_to(root)))
+
+    # 2. tests/e2e_opaque
+    odir = root / "tests" / "e2e_opaque"
+    opaque_count = 0
+    if odir.is_dir():
+        for p in sorted(odir.iterdir()):
+            if not p.is_file() or p.name == "run_e2e_opaque.sh":
+                continue
+            if p.name.startswith("test_") and p.suffix in (".mojo", ".sh"):
+                opaque_count += 1
+                if p.suffix == ".sh" and not os.access(p, os.X_OK):
+                    nonexec_scripts.append(str(p.relative_to(root)))
+            else:
+                e2e_orphans.append(str(p.relative_to(root)))
+        gdir = odir / "gated"
+        if gdir.is_dir():
+            for p in sorted(gdir.iterdir()):
+                if not p.is_file():
+                    continue
+                if p.name.startswith("test_") and p.suffix in (".mojo", ".sh"):
+                    opaque_count += 1
+                    if p.suffix == ".sh" and not os.access(p, os.X_OK):
+                        nonexec_scripts.append(str(p.relative_to(root)))
+                else:
+                    e2e_orphans.append(str(p.relative_to(root)))
+    counts["e2e_opaque"] = opaque_count
+
+    # 3 & 4. tests/e2e_creative_3d and tests/e2e_studio
+    for suite in ("e2e_creative_3d", "e2e_studio"):
+        sdir = root / "tests" / suite
+        scount = 0
+        for tnum in (1, 2, 3, 4):
+            tdir = sdir / f"tier{tnum}"
+            if not tdir.is_dir():
+                continue
+            for p in sorted(tdir.iterdir()):
+                if not p.is_file():
+                    continue
+                if p.name.startswith(f"t{tnum}_") and p.suffix in (".mojo", ".sh"):
+                    scount += 1
+                    if p.suffix == ".sh" and not os.access(p, os.X_OK):
+                        nonexec_scripts.append(str(p.relative_to(root)))
+                else:
+                    e2e_orphans.append(str(p.relative_to(root)))
+        counts[suite] = scount
+
+    ok = not (top_orphans or e2e_orphans or nonexec_scripts)
+    return {
+        "ok": ok,
+        "counts": counts,
+        "top_level_orphans": top_orphans,
+        "e2e_orphans": e2e_orphans,
+        "non_executable_scripts": nonexec_scripts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Suite Execution
+# ---------------------------------------------------------------------------
+
+def _opaque_timeout_for(path: Path, default_timeout: int, env: Dict[str, str]) -> int:
+    if path.name == "test_gated_m5_m6_cli.sh":
+        cli_t = int(env.get("FLINT_E2E_CLI_TIMEOUT", "1200"))
+        return max(default_timeout, cli_t)
+    if path.name == "test_t4_cli_workflows.sh":
+        return max(default_timeout, 600)
+    if path.name in ("test_r1_r7_t1_smoke.sh", "test_r1_r7_t2_boundary.sh"):
+        return max(default_timeout, 900)
+    if path.name.startswith("test_r1_r7_t"):
+        return max(default_timeout, 600)
+    return default_timeout
+
+
+def _run_suite_e2e(
+    mojo_bin: str,
+    env: Dict[str, str],
+    tiers: Sequence[int],
+    flt: str,
+    opt: str,
+    force_build: bool,
+    src_mtime: float,
+    tests_mtime: float,
+    quiet: bool,
+    root: Path = ROOT,
+) -> Dict[str, Any]:
+    t0 = time.monotonic()
+    discovered = discover_suite_tests("e2e", tiers, flt=flt, root=root)
+    if flt and not discovered:
+        return {
+            "suite": "e2e",
+            "status": "skipped",
+            "exit_code": 0,
+            "discovered": 0,
+            "passed": 0,
+            "failed": 0,
+            "pending": 0,
+            "duration_sec": round(time.monotonic() - t0, 3),
+        }
+
+    src = root / "tests" / "test_e2e.mojo"
+    out = root / "build" / "flint-e2e"
+    ok_build, cached, build_out, build_sec = _compile_mojo_incremental(
+        mojo_bin, src, out, opt, env, src_mtime, tests_mtime, force_build, root
+    )
+    if not ok_build:
+        if not quiet:
+            sys.stderr.write(f"[flint-cli] [FAIL] e2e build failed:\n{build_out}\n")
+        return {
+            "suite": "e2e",
+            "status": "failed",
+            "exit_code": 1,
+            "discovered": len(discovered),
+            "passed": 0,
+            "failed": 1,
+            "pending": 0,
+            "build_cached": cached,
+            "build_sec": round(build_sec, 3),
+            "duration_sec": round(time.monotonic() - t0, 3),
+            "error": build_out[-2000:],
+        }
+
+    if not quiet:
+        tag = "cached" if cached else f"built in {build_sec:.1f}s"
+        print(f"[flint-cli] Running e2e (build/flint-e2e, {tag})...", flush=True)
+
+    run_res = subprocess.run(
+        [str(out)],
+        cwd=str(root),
+        env=env,
+        capture_output=quiet,
+        text=True,
+        check=False,
+    )
+    passed = 1 if run_res.returncode == 0 else 0
+    failed = 0 if run_res.returncode == 0 else 1
+    return {
+        "suite": "e2e",
+        "status": "passed" if run_res.returncode == 0 else "failed",
+        "exit_code": run_res.returncode,
+        "discovered": len(discovered),
+        "passed": passed,
+        "failed": failed,
+        "pending": 0,
+        "build_cached": cached,
+        "build_sec": round(build_sec, 3),
+        "duration_sec": round(time.monotonic() - t0, 3),
+    }
+
+
+def _run_suite_e2e_opaque(
+    mojo_bin: str,
+    env: Dict[str, str],
+    tiers: Sequence[int],
+    flt: str,
+    opt: str,
+    jobs: int,
+    strict: bool,
+    force_build: bool,
+    src_mtime: float,
+    tests_mtime: float,
+    quiet: bool,
+    root: Path = ROOT,
+) -> Dict[str, Any]:
+    t0 = time.monotonic()
+    items = discover_suite_tests("e2e_opaque", tiers, flt=flt, include_gated=True, root=root)
+    if not items:
+        return {
+            "suite": "e2e_opaque",
+            "status": "skipped",
+            "exit_code": 0,
+            "discovered": 0,
+            "passed": 0,
+            "failed": 0,
+            "pending": 0,
+            "duration_sec": round(time.monotonic() - t0, 3),
+        }
+
+    default_timeout = int(env.get("FLINT_E2E_TIMEOUT", "120"))
+    mojo_items = [it for it in items if it["kind"] == "mojo"]
+    compiled: Dict[str, Tuple[bool, bool, str, Path]] = {}
+
+    def _build_one(it: Dict[str, Any]) -> Tuple[str, Tuple[bool, bool, str, Path]]:
+        src = root / it["path"]
+        prefix = "e2e_opaque_gated_" if it["gated"] else "e2e_opaque_"
+        out = root / "build" / f"{prefix}{src.stem}"
+        ok, cached, err, _sec = _compile_mojo_incremental(
+            mojo_bin, src, out, opt, env, src_mtime, tests_mtime, force_build, root
+        )
+        return (it["path"], (ok, cached, err, out))
+
+    if mojo_items:
+        worker_count = max(1, min(jobs, len(mojo_items)))
+        if not quiet:
+            print(
+                f"[flint-cli] [e2e_opaque] Compiling {len(mojo_items)} .mojo test(s) ({opt}, jobs={worker_count})...",
+                flush=True,
+            )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+            for path_key, result in pool.map(_build_one, mojo_items):
+                compiled[path_key] = result
+
+    live_pass = 0
+    live_fail = 0
+    gated_pass = 0
+    gated_pending = 0
+    gated_fail = 0
+    test_results: List[Dict[str, Any]] = []
+
+    for it in items:
+        rel = it["path"]
+        src = root / rel
+        is_gated = bool(it["gated"])
+        tt0 = time.monotonic()
+        if it["kind"] == "mojo":
+            ok_build, cached, build_err, out_bin = compiled[rel]
+            if not ok_build:
+                status = "pending" if (is_gated and not strict) else "failed"
+                if is_gated:
+                    if strict:
+                        gated_fail += 1
+                    else:
+                        gated_pending += 1
+                else:
+                    live_fail += 1
+                if not quiet:
+                    if status == "pending":
+                        print(f"[GATED: PENDING] {rel}", flush=True)
+                    else:
+                        sys.stderr.write(f"[FAIL] {rel} (compile failed):\n{build_err}\n")
+                test_results.append(
+                    {"path": rel, "gated": is_gated, "status": status, "duration_sec": round(time.monotonic() - tt0, 3)}
+                )
+                continue
+            cmd = [str(out_bin)]
+            t_sec = default_timeout
+        else:
+            cmd = ["bash", str(src)]
+            t_sec = _opaque_timeout_for(src, default_timeout, env)
+
+        if not quiet and not is_gated:
+            print(f"[RUN: LIVE] {rel}", flush=True)
+        try:
+            res = subprocess.run(
+                cmd,
+                cwd=str(root),
+                env=env,
+                capture_output=quiet or is_gated,
+                text=True,
+                timeout=t_sec,
+                check=False,
+            )
+            rc = res.returncode
+            out_txt = (res.stdout or "") + (res.stderr or "")
+        except subprocess.TimeoutExpired:
+            rc = 124
+            out_txt = f"Timed out after {t_sec}s"
+
+        if rc == 0:
+            if is_gated:
+                gated_pass += 1
+                if not quiet:
+                    print(f"[GATED: PASS] {rel}", flush=True)
+            else:
+                live_pass += 1
+                if not quiet:
+                    print(f"[PASS: LIVE] {rel}", flush=True)
+            status = "passed"
+        else:
+            if is_gated and not strict:
+                gated_pending += 1
+                status = "pending"
+                if not quiet:
+                    print(f"[GATED: PENDING] {rel}", flush=True)
+            else:
+                if is_gated:
+                    gated_fail += 1
+                else:
+                    live_fail += 1
+                status = "failed"
+                if not quiet:
+                    if is_gated and out_txt:
+                        sys.stderr.write(out_txt + "\n")
+                    tag = "GATED: FAIL" if is_gated else "FAIL: LIVE"
+                    sys.stderr.write(f"[{tag}] {rel} (exit={rc})\n")
+
+        test_results.append(
+            {"path": rel, "gated": is_gated, "status": status, "duration_sec": round(time.monotonic() - tt0, 3)}
+        )
+
+    total_fail = live_fail + (gated_fail if strict else 0)
+    return {
+        "suite": "e2e_opaque",
+        "status": "passed" if total_fail == 0 else "failed",
+        "exit_code": 0 if total_fail == 0 else 1,
+        "discovered": len(items),
+        "passed": live_pass + gated_pass,
+        "failed": total_fail,
+        "pending": gated_pending,
+        "live_passed": live_pass,
+        "live_failed": live_fail,
+        "gated_passed": gated_pass,
+        "gated_pending": gated_pending,
+        "gated_failed": gated_fail,
+        "strict": strict,
+        "duration_sec": round(time.monotonic() - t0, 3),
+        "tests": test_results,
+    }
+
+
+def _run_delegated_tier_runner(
+    suite: str,
+    script_rel: str,
+    env: Dict[str, str],
+    tiers: Sequence[int],
+    flt: str,
+    opt: str,
+    jobs: int,
+    extra_flags: Sequence[str],
+    quiet: bool,
+    root: Path = ROOT,
+) -> Dict[str, Any]:
+    t0 = time.monotonic()
+    valid_tiers = [t for t in tiers if 1 <= t <= 4]
+    items = discover_suite_tests(suite, valid_tiers, flt=flt, root=root)
+    if not items:
+        return {
+            "suite": suite,
+            "status": "skipped",
+            "exit_code": 0,
+            "discovered": 0,
+            "passed": 0,
+            "failed": 0,
+            "pending": 0,
+            "duration_sec": round(time.monotonic() - t0, 3),
+        }
+
+    # Invoke with --tier all if all 4 tiers selected, else once per requested tier
+    tier_args = ["all"] if valid_tiers == [1, 2, 3, 4] else [str(t) for t in valid_tiers]
+    overall_rc = 0
+    for targ in tier_args:
+        cmd = [
+            "bash",
+            str(root / script_rel),
+            "--tier",
+            targ,
+            "--opt",
+            opt,
+            "--jobs",
+            str(max(1, jobs)),
+        ]
+        if flt:
+            cmd.extend(["--filter", flt])
+        cmd.extend(extra_flags)
+        if not quiet:
+            print(
+                f"[flint-cli] Running {suite} (tier={targ}, opt={opt}, jobs={jobs})...",
+                flush=True,
+            )
+        res = subprocess.run(
+            cmd,
+            cwd=str(root),
+            env=env,
+            capture_output=quiet,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            overall_rc = res.returncode
+            break
+
+    return {
+        "suite": suite,
+        "status": "passed" if overall_rc == 0 else "failed",
+        "exit_code": overall_rc,
+        "discovered": len(items),
+        "passed": len(items) if overall_rc == 0 else 0,
+        "failed": 0 if overall_rc == 0 else 1,
+        "pending": 0,
+        "duration_sec": round(time.monotonic() - t0, 3),
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="flint_cli.py",
+        description="Unified incremental E2E & test orchestration CLI for Flint Engine v5.",
+    )
+    p.add_argument(
+        "--suite",
+        "-s",
+        action="append",
+        default=[],
+        help="Suites to select: all, e2e, e2e_opaque, e2e_creative_3d, e2e_studio (repeatable or comma-separated; default: all).",
+    )
+    p.add_argument(
+        "--tier",
+        default="all",
+        help="Tier selection: 1, 2, 3, 4, 5, all, extended (tiers 2-4), or comma list (default: all).",
+    )
+    p.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        default=_default_jobs(),
+        help=f"Bounded parallel build jobs (default: os.cpu_count() = {_default_jobs()}).",
+    )
+    p.add_argument(
+        "--opt",
+        default="-O3",
+        choices=("-O0", "-O1", "-O2", "-O3"),
+        help="Optimization level for compiled Mojo tests (default: -O3).",
+    )
+    p.add_argument(
+        "--filter",
+        default="",
+        help="Substring filter applied to test relative paths.",
+    )
+    p.add_argument(
+        "--strict",
+        action="store_true",
+        help="For e2e_opaque: require gated M1-M6 tests to pass (fail on pending).",
+    )
+    p.add_argument(
+        "--area",
+        default="",
+        help="For e2e_studio: filter by requirement area (r1|m0|m1|m2|m3|all).",
+    )
+    p.add_argument(
+        "--phase",
+        default="",
+        help="For e2e_creative_3d: filter by phase (m1|m2|m3|m4|m5|all).",
+    )
+    p.add_argument(
+        "--keep-tmp",
+        action="store_true",
+        help="Preserve temporary runner directories for e2e_studio / e2e_creative_3d.",
+    )
+    p.add_argument(
+        "--force-build",
+        action="store_true",
+        help="Bypass incremental freshness cache and force recompilation.",
+    )
+    p.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="Stop executing remaining suites after the first failure.",
+    )
+    p.add_argument(
+        "--list",
+        action="store_true",
+        help="List discovered tests across selected E2E frameworks and exit 0.",
+    )
+    p.add_argument(
+        "--check-orphans",
+        action="store_true",
+        help="Verify zero unregistered top-level tests and zero orphaned/non-executable E2E tests.",
+    )
+    p.add_argument(
+        "--e2e-only",
+        action="store_true",
+        help="With --check-orphans, audit only the 4 E2E framework directories.",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary output.",
+    )
+    return p
+
+
+def _normalize_argv(argv: Sequence[str]) -> List[str]:
+    """Converts `--opt -O1` into `--opt=-O1` so argparse does not mistake `-O1` for a flag."""
+    out: List[str] = []
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--opt" and i + 1 < n and argv[i + 1] in ("-O0", "-O1", "-O2", "-O3"):
+            out.append(f"--opt={argv[i + 1]}")
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Zero-Clone Global CLI: `new`, `publish`, `doctor` (Stdlib-Only Python 3.8+)
+# ---------------------------------------------------------------------------
+
+FLINT_CLI_VERSION = "5.0.0"
+DEFAULT_PROJECT_TEMPLATE = "studio-game"
+PROJECT_TEMPLATES = (
+    "sketch",
+    "web-interactive",
+    "studio-game",
+    "multiplayer-sandbox",
+    "plugin-kit",
+)
+PUBLISH_TARGETS = ("web", "pwa", "steamdeck", "appimage", "flatpak", "itch", "windows", "macos", "server")
+CLI_SUBCOMMANDS = ("furnish", "acvd", "picture-world", "new", "run", "test", "pkg", "publish", "ci-plan", "fuzz", "cache-prune", "toml-get", "models", "charpipe", "vfx", "studies", "visualize", "cad", "rig", "game", "meshqa", "pbr", "bench3d", "dxf", "video", "vmesh", "reel", "sfm", "plan", "impostor", "city", "vsix", "relay", "doctor", "sdk-root", "version")
+DELEGATED_FLINT_SH_COMMANDS = (
+    "art-review",
+    "first-art-edit",
+    "sketch",
+    "studio",
+    "mcp",
+    "lab",
+    "gate",
+    "build",
+    "pkg-cache",
+    "clean",
+    "play",
+    "preview",
+    "package",
+    "pack",
+    "cycles",
+    "kms",
+    "kms3d",
+    "shot",
+    "world",
+    "gameplay-so",
+    "character-course",
+    "fern",
+    "model",
+    "sync",
+)
+
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", name.strip().lower()).strip("_")
+    return slug or "flint_app"
+
+
+def _kebabify(name: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", name.strip().lower()).strip("-")
+    return slug or "flint-app"
+
+
+def _titleize(name: str) -> str:
+    parts = [p for p in re.split(r"[^a-zA-Z0-9]+", name.strip()) if p]
+    return " ".join(p.capitalize() for p in parts) if parts else "Flint Project"
+
+
+def _strip_toml_comment(raw: str) -> str:
+    """Strips `#` comments outside single/double-quoted TOML strings."""
+    q = ""
+    esc = False
+    for idx, ch in enumerate(raw):
+        if not q:
+            if ch == "#":
+                return raw[:idx]
+            if ch in ('"', "'"):
+                q = ch
+                esc = False
+        elif q == '"':
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                q = ""
+        elif ch == "'":
+            q = ""
+    return raw
+
+
+def _parse_simple_toml(path: Path) -> Dict[str, Dict[str, str]]:
+    """Minimal stdlib-only TOML section/key parser for `flint.toml`."""
+    sections: Dict[str, Dict[str, str]] = {"": {}}
+    if not path.is_file():
+        return sections
+    cur = ""
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = _strip_toml_comment(raw).strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            cur = line[1:-1].strip()
+            sections.setdefault(cur, {})
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            key = k.strip()
+            val = v.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            sections.setdefault(cur, {})[key] = val
+    return sections
+
+
+def _encode_png_rgba(width: int, height: int, rgba_rows: Sequence[bytes]) -> bytes:
+    """Pure-Python stdlib PNG encoder (zero external deps) for OG cards & icons."""
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    raw = bytearray()
+    for row in rgba_rows:
+        raw.append(0)  # Filter type 0 (None)
+        raw.extend(row)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", idat)
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _generate_card_png(
+    path: Path,
+    width: int = 1200,
+    height: int = 630,
+    top_rgb: Tuple[int, int, int] = (24, 52, 58),
+    bottom_rgb: Tuple[int, int, int] = (8, 20, 22),
+    accent_rgb: Tuple[int, int, int] = (255, 138, 43),
+) -> Path:
+    """Generates a valid deterministic gradient + amber horizon PNG card."""
+    rows: List[bytes] = []
+    band_lo = int(height * 0.72)
+    band_hi = int(height * 0.75)
+    for y in range(height):
+        t = y / max(1, height - 1)
+        if band_lo <= y < band_hi:
+            r, g, b = accent_rgb
+        else:
+            r = int(top_rgb[0] * (1.0 - t) + bottom_rgb[0] * t)
+            g = int(top_rgb[1] * (1.0 - t) + bottom_rgb[1] * t)
+            b = int(top_rgb[2] * (1.0 - t) + bottom_rgb[2] * t)
+        pixel = bytes((r & 0xFF, g & 0xFF, b & 0xFF, 255))
+        rows.append(pixel * width)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(_encode_png_rgba(width, height, rows))
+    return path
+
+
+def _write_text_file(path: Path, content: str, executable: bool = False) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    if executable:
+        os.chmod(path, 0o755)
+    return str(path)
+
+
+_STUDIO_GAME_RUN_SH = '#!/usr/bin/env bash\nset -euo pipefail\nAPP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"\nFLINT_ROOT="${FLINT_ROOT:-}"\nif [[ -z "$FLINT_ROOT" ]]; then\n    for cand in "${APP_ROOT}/../flint" "${HOME}/flint"; do\n        if [[ -d "${cand}/src/flint" ]]; then\n            FLINT_ROOT="$cand"\n            break\n        fi\n    done\nfi\nif [[ -z "$FLINT_ROOT" || ! -d "${FLINT_ROOT}/src/flint" ]]; then\n    echo "[Flint] ERROR: Set FLINT_ROOT=/path/to/flint before running." >&2\n    exit 1\nfi\nmkdir -p "${APP_ROOT}/build"\n\nMOJO_BIN="${MOJO:-}"\nif [[ -z "$MOJO_BIN" ]]; then\n    if [[ -x "${APP_ROOT}/.pixi/envs/default/bin/mojo" ]]; then\n        PFX="${APP_ROOT}/.pixi/envs/default"\n        export MOJO_PREFIX="$PFX"\n        export MODULAR_HOME="${PFX}/share/max"\n        export LD_LIBRARY_PATH="${PFX}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n        MOJO_BIN="${PFX}/bin/mojo"\n    elif [[ -x "${FLINT_ROOT}/.pixi/envs/default/bin/mojo" ]]; then\n        PFX="${FLINT_ROOT}/.pixi/envs/default"\n        export MOJO_PREFIX="$PFX"\n        export MODULAR_HOME="${PFX}/share/max"\n        export LD_LIBRARY_PATH="${PFX}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n        MOJO_BIN="${PFX}/bin/mojo"\n    else\n        MOJO_BIN="mojo"\n    fi\nfi\n\n_read_toml() {\n    local sec="[$1]" k="$2"\n    [[ -f "${APP_ROOT}/flint.toml" ]] || return 1\n    awk -v sec="$sec" -v k="$k" \'\n        function strip_toml_comment(s,    i, n, ch, q, esc, sq) {\n            sq = sprintf("%c", 39)\n            n = length(s)\n            q = ""\n            esc = 0\n            for (i = 1; i <= n; i++) {\n                ch = substr(s, i, 1)\n                if (q == "") {\n                    if (ch == "#") return substr(s, 1, i - 1)\n                    if (ch == "\\"" || ch == sq) { q = ch; esc = 0 }\n                } else if (q == "\\"") {\n                    if (esc) esc = 0\n                    else if (ch == "\\\\") esc = 1\n                    else if (ch == "\\"") q = ""\n                } else if (ch == sq) {\n                    q = ""\n                }\n            }\n            return s\n        }\n        BEGIN { in_sec = 0; found = 0 }\n        { gsub(/\\r$/, "") }\n        /^[[:space:]]*\\[/ {\n            hdr = strip_toml_comment($0); gsub(/^[[:space:]]+|[[:space:]]+$/, "", hdr)\n            in_sec = (hdr == sec); next\n        }\n        in_sec {\n            line = strip_toml_comment($0)\n            eq = index(line, "=")\n            if (eq > 0) {\n                key_part = substr(line, 1, eq - 1)\n                gsub(/^[[:space:]]+|[[:space:]]+$/, "", key_part)\n                if (key_part == k) {\n                    val = substr(line, eq + 1)\n                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)\n                    n = length(val)\n                    q = sprintf("%c", 39)\n                    if (n >= 2 && ((substr(val, 1, 1) == "\\"" && substr(val, n, 1) == "\\"") || (substr(val, 1, 1) == q && substr(val, n, 1) == q))) {\n                        val = substr(val, 2, n - 2)\n                    }\n                    print val; found = 1; exit 0\n                }\n            }\n        }\n        END { if (!found) exit 1 }\n    \' "${APP_ROOT}/flint.toml"\n}\n\nPROJ_NAME="$(_read_toml project name || basename "$APP_ROOT")"\nPROJ_ENTRY="$(_read_toml project entry || echo "src/main.mojo")"\nTOML_FLINT_VER="$(_read_toml engine flint_version || true)"\nTOML_WERROR="$(_read_toml engine werror || echo "true")"\nTOML_DET_FP="$(_read_toml engine deterministic_fp || echo "true")"\n[[ -z "$PROJ_NAME" ]] && PROJ_NAME="$(basename "$APP_ROOT")"\n[[ -z "$PROJ_ENTRY" ]] && PROJ_ENTRY="src/main.mojo"\n\n_check_flint_version() {\n    local pin="$1"\n    pin="${pin#"${pin%%[![:space:]]*}"}"\n    pin="${pin%"${pin##*[![:space:]]}"}"\n    [[ -n "$pin" ]] || return 0\n    local engine_commit="dev"\n    if git -C "$FLINT_ROOT" rev-parse --short HEAD >/dev/null 2>&1; then\n        engine_commit="$(git -C "$FLINT_ROOT" rev-parse --short HEAD)"\n    elif [[ -f "${FLINT_ROOT}/src/flint/core/build_stamp.mojo" ]]; then\n        engine_commit="$(awk -F\'"\' \'/BUILD_COMMIT/{print $2; exit}\' "${FLINT_ROOT}/src/flint/core/build_stamp.mojo" || echo "dev")"\n    fi\n    local op="" rest="$pin"\n    case "$rest" in\n        ">="*|"<="*|"=="*|"~="*) op="${rest:0:2}"; rest="${rest#??}" ;;\n        ">"*|"<"*|"="*|"~"*|"^"*) op="${rest:0:1}"; rest="${rest#?}" ;;\n    esac\n    rest="${rest#"${rest%%[![:space:]]*}"}"\n    if [[ "$rest" == v* || "$rest" == V* ]]; then\n        rest="${rest#?}"\n    fi\n    local ver_part="$rest" commit_part=""\n    if [[ "$rest" == *"+"* ]]; then\n        ver_part="${rest%%+*}"\n        commit_part="${rest#*+}"\n    fi\n    ver_part="${ver_part%%-*}"\n    if [[ ! "$ver_part" =~ ^[0-9]+(\\.[0-9]+){0,2}$ ]]; then\n        echo "[Flint] ERROR: flint_version invalid \'${pin}\'." >&2\n        return 1\n    fi\n    local maj="" min="0" pat="0" extra_ver=""\n    IFS=\'.\' read -r maj min pat extra_ver <<<"$ver_part"\n    min="${min:-0}"\n    pat="${pat:-0}"\n    if [[ -z "$maj" || -n "$extra_ver" || ! "$maj" =~ ^[0-9]+$ || ! "$min" =~ ^[0-9]+$ || ! "$pat" =~ ^[0-9]+$ ]]; then\n        echo "[Flint] ERROR: flint_version invalid \'${pin}\'." >&2\n        return 1\n    fi\n    local eng_maj=5 eng_min=0 eng_pat=0 cmp=0\n    if (( eng_maj != 10#$maj )); then\n        if (( eng_maj > 10#$maj )); then cmp=1; else cmp=-1; fi\n    elif (( eng_min != 10#$min )); then\n        if (( eng_min > 10#$min )); then cmp=1; else cmp=-1; fi\n    elif (( eng_pat != 10#$pat )); then\n        if (( eng_pat > 10#$pat )); then cmp=1; else cmp=-1; fi\n    fi\n    local ver_ok=0\n    case "$op" in\n        ">=") if (( cmp >= 0 )); then ver_ok=1; fi ;;\n        ">")  if (( cmp > 0 )); then ver_ok=1; fi ;;\n        "<=") if (( cmp <= 0 )); then ver_ok=1; fi ;;\n        "<")  if (( cmp < 0 )); then ver_ok=1; fi ;;\n        "^"|"~"|"~=") if (( 10#$maj == eng_maj && cmp >= 0 )); then ver_ok=1; fi ;;\n        *)    if (( cmp == 0 )); then ver_ok=1; fi ;;\n    esac\n    if [[ "$ver_ok" -ne 1 ]]; then\n        echo "[Flint] ERROR: flint_version mismatch: project requires \'${pin}\', incompatible with Flint Engine ${eng_maj}.${eng_min}.${eng_pat}+${engine_commit}." >&2\n        return 1\n    fi\n    commit_part="${commit_part#"${commit_part%%[![:space:]]*}"}"\n    commit_part="${commit_part%"${commit_part##*[![:space:]]}"}"\n    if [[ -n "$commit_part" && "$commit_part" != "dirty" && "$engine_commit" != "dev" && "$commit_part" != "$engine_commit" ]]; then\n        echo "[Flint] ERROR: flint_version commit mismatch: project pins \'${pin}\', engine commit is \'${engine_commit}\'." >&2\n        return 1\n    fi\n    return 0\n}\n_check_flint_version "$TOML_FLINT_VER" || exit 1\n\nBUILD_FLAGS=("-O3")\n[[ "$TOML_DET_FP" != "false" ]] && BUILD_FLAGS+=("--fp-mode" "contract=off")\n[[ "$TOML_WERROR" != "false" && "${FLINT_WERROR:-1}" != "0" ]] && BUILD_FLAGS+=("--Werror")\n\nBIN="${APP_ROOT}/build/${PROJ_NAME}"\n"$MOJO_BIN" build "${APP_ROOT}/${PROJ_ENTRY}" -o "$BIN" \\\n    -I "${FLINT_ROOT}/src" -I "${APP_ROOT}/src" \\\n    "${BUILD_FLAGS[@]}"\ncd "$APP_ROOT"\nexec "$BIN" "$@"\n'
+
+_STUDIO_GAME_MAIN_MOJO = '"""Flint Engine v5 game: __FLINT_APP_NAME__.\n\n`add_game_plugins` installs the full engine (physics, audio, animation, navigation, AI, assets and\nthe Vulkan renderer that Studio uses), so the level you build in Studio is the level you ship.\nGameplay code can live here as ECS systems, or in `src/gameplay.mojo` as a hot-reloadable `.so`\n(`tools/flint.sh gameplay-so`, reloaded live in Studio\'s Play mode).\n"""\nfrom std.ffi import external_call\nfrom std.math import atan2, cos, max, min, sin, sqrt\nfrom std.sys import argv\nfrom flint.app import (\n    AppConfig,\n    EngineApp,\n    FrameTime,\n    GameFlow,\n    Resource,\n    Resources,\n    STAGE_POST_UPDATE,\n    STAGE_UPDATE,\n)\nfrom flint.app.game_runtime import GameRuntimeConfig, add_game_plugins, register_game_codecs\nfrom flint.app.hot_reload import HotReloadHost\nfrom flint.app.settings import GameSettings\nfrom flint.app.window_plugin import WindowStateResource\nfrom flint.assets.image import write_png\nfrom flint.assets.server import AssetServer\nfrom flint.audio.server import AudioServer\nfrom flint.core.build_info import check_flint_version_pin\nfrom flint.core.jobs import JobPool\nfrom flint.core.log import flush_log, start_log\nfrom flint.core.math import Vec3\nfrom flint.devtools.tweaks import TweakPanel\nfrom flint.ecs import ParallelCommands, World, comp_hash64\nfrom flint.input.input_map import ACTION_BOOL, InputContext, InputMap\nfrom flint.input.plugin import InputStateResource\nfrom flint.platform.kms import on_virtual_console\nfrom flint.platform.os import (\n    env_flag,\n    env_value,\n    file_size,\n    get_time,\n    is_directory,\n    make_dirs,\n    parent_directory,\n    read_bytes,\n)\nfrom flint.render.font import SdfFont\nfrom flint.render.plugin import CameraComponent, RenderPluginStateResource\nfrom flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT, ScalableRenderer\nfrom flint.scene import ComponentRegistry, LocalTransform\n\n\nstruct GameConfig(Copyable, Movable):\n    var app_name: String\n    var entry_scene: String\n    var gameplay_output: String\n    var flint_version: String\n    var window_title: String\n    var window_width: Int\n    var window_height: Int\n    var vsync: Bool\n    var fixed_hz: Int\n    var net_tick_hz: Int\n    var net_max_rollback_ticks: Int\n    var net_mtu_bytes: Int\n    var pack_output: String\n\n    def __init__(out self):\n        self.app_name = "__FLINT_APP_NAME__"\n        self.entry_scene = "assets/main.flscn"\n        self.gameplay_output = "build/gameplay.so"\n        self.flint_version = ""\n        self.window_title = "__FLINT_APP_NAME__"\n        self.window_width = 1280\n        self.window_height = 720\n        self.vsync = True\n        self.fixed_hz = 60\n        self.net_tick_hz = 60\n        self.net_max_rollback_ticks = 8\n        self.net_mtu_bytes = 1180\n        self.pack_output = "build/assets.flpk"\n\n\ndef _trim_ascii(bytes: Span[UInt8, _], start: Int, end: Int) -> String:\n    var s = start\n    var e = end\n    while s < e and (bytes[s] == 32 or bytes[s] == 9):\n        s += 1\n    while e > s and (bytes[e - 1] == 32 or bytes[e - 1] == 9 or bytes[e - 1] == 13):\n        e -= 1\n    var out = List[UInt8](capacity=max(0, e - s))\n    for i in range(s, e):\n        out.append(bytes[i])\n    return String(unsafe_from_utf8=out)\n\n\ndef _unquote(text: String) -> String:\n    var b = text.as_bytes()\n    var n = len(b)\n    if n >= 2 and ((b[0] == 34 and b[n - 1] == 34) or (b[0] == 39 and b[n - 1] == 39)):\n        var out = List[UInt8](capacity=n - 2)\n        for i in range(1, n - 1):\n            out.append(b[i])\n        return String(unsafe_from_utf8=out)\n    return text\n\n\ndef _parse_int(text: String, fallback: Int) -> Int:\n    var b = text.as_bytes()\n    var n = len(b)\n    if n == 0:\n        return fallback\n    var i = 0\n    var sign = 1\n    if b[0] == 45:\n        sign = -1\n        i = 1\n    if i >= n:\n        return fallback\n    var val = 0\n    while i < n:\n        if b[i] < 48 or b[i] > 57:\n            return fallback\n        val = val * 10 + Int(b[i] - 48)\n        i += 1\n    return sign * val\n\n\ndef _load_flint_toml() -> GameConfig:\n    var cfg = GameConfig()\n    var raw = read_bytes("flint.toml")\n    if len(raw) == 0:\n        return cfg^\n    var section = String("")\n    var assets_pack_output = String("")\n    var project_pak_path = String("")\n    var assets_pak_path = String("")\n    var line_start = 0\n    var n = len(raw)\n    for idx in range(n + 1):\n        if idx < n and raw[idx] != 10:\n            continue\n        var line_end = idx\n        var quote_char: UInt8 = 0\n        var escaped = False\n        for c in range(line_start, line_end):\n            var ch = raw[c]\n            if quote_char == 0:\n                if ch == 34 or ch == 39:\n                    quote_char = ch\n                    escaped = False\n                elif ch == 35:\n                    line_end = c\n                    break\n            else:\n                if quote_char == 34 and escaped:\n                    escaped = False\n                elif quote_char == 34 and ch == 92:\n                    escaped = True\n                elif ch == quote_char:\n                    quote_char = 0\n        var trimmed = _trim_ascii(raw, line_start, line_end)\n        line_start = idx + 1\n        var tb = trimmed.as_bytes()\n        if len(tb) == 0:\n            continue\n        if len(tb) >= 2 and tb[0] == 91 and tb[len(tb) - 1] == 93:\n            section = _trim_ascii(tb, 1, len(tb) - 1)\n            continue\n        var eq_pos = -1\n        for c in range(len(tb)):\n            if tb[c] == 61:\n                eq_pos = c\n                break\n        if eq_pos <= 0:\n            continue\n        var key = _trim_ascii(tb, 0, eq_pos)\n        var val = _unquote(_trim_ascii(tb, eq_pos + 1, len(tb)))\n        if section == "project":\n            if key == "name" and val.byte_length() > 0:\n                cfg.app_name = val\n            elif key == "entry_scene" and val.byte_length() > 0:\n                cfg.entry_scene = val\n            elif key == "gameplay_output" and val.byte_length() > 0:\n                cfg.gameplay_output = val\n            elif key == "pak_path" and val.byte_length() > 0 and project_pak_path.byte_length() == 0:\n                project_pak_path = val\n        elif section == "engine" and key == "flint_version":\n            cfg.flint_version = val\n        elif section == "window":\n            if key == "title" and val.byte_length() > 0:\n                cfg.window_title = val\n            elif key == "width":\n                cfg.window_width = max(64, _parse_int(val, cfg.window_width))\n            elif key == "height":\n                cfg.window_height = max(64, _parse_int(val, cfg.window_height))\n            elif key == "vsync":\n                cfg.vsync = val == "true"\n        elif section == "physics" and key == "fixed_hz":\n            cfg.fixed_hz = max(1, _parse_int(val, cfg.fixed_hz))\n        elif section == "net":\n            if key == "tick_hz":\n                cfg.net_tick_hz = max(1, _parse_int(val, cfg.net_tick_hz))\n            elif key == "max_rollback_ticks":\n                cfg.net_max_rollback_ticks = max(0, _parse_int(val, cfg.net_max_rollback_ticks))\n            elif key == "mtu_bytes":\n                cfg.net_mtu_bytes = max(256, _parse_int(val, cfg.net_mtu_bytes))\n        elif section == "assets":\n            if key == "pack_output" and val.byte_length() > 0 and assets_pack_output.byte_length() == 0:\n                assets_pack_output = val\n            elif key == "pak_path" and val.byte_length() > 0 and assets_pak_path.byte_length() == 0:\n                assets_pak_path = val\n    if assets_pack_output.byte_length() > 0:\n        cfg.pack_output = assets_pack_output\n    elif project_pak_path.byte_length() > 0:\n        cfg.pack_output = project_pak_path\n    elif assets_pak_path.byte_length() > 0:\n        cfg.pack_output = assets_pak_path\n    return cfg^\n\n\nstruct GameStateResource(Resource, Movable):\n    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.game.GameStateResource")\n    var headless: Bool\n    var cam_yaw: Float32\n    var cam_dist: Float32\n    var cam_height: Float32\n    var cam_init: Bool\n    var init_yaw: Float32\n    var init_dist: Float32\n    var init_height: Float32\n    var last_tweak_rev: Int\n    var ui_font: SdfFont\n    var ui_font_slot: Int\n\n    def __init__(out self, headless: Bool, var ui_font: SdfFont = SdfFont(), ui_font_slot: Int = -1):\n        self.headless = headless\n        self.cam_yaw = Float32(0.785398)\n        self.cam_dist = Float32(8.485281)\n        self.cam_height = Float32(3.6)\n        self.cam_init = False\n        self.init_yaw = Float32(0.785398)\n        self.init_dist = Float32(8.485281)\n        self.init_height = Float32(3.6)\n        self.last_tweak_rev = 0\n        self.ui_font = ui_font^\n        self.ui_font_slot = ui_font_slot\n\n\ndef _init_camera_tweaks(mut app: EngineApp, headless: Bool):\n    var st_opt = app.resources.get_ptr_mut[GameStateResource]()\n    var tw_opt = app.resources.get_ptr_mut[TweakPanel]()\n    if not st_opt or not tw_opt:\n        return\n    ref state = st_opt.value()[unsafe_offset=0]\n    ref tweaks = tw_opt.value()[unsafe_offset=0]\n    var cams = app.world.query_entities(app.world.bit_for[CameraComponent]().union(app.world.bit_for[LocalTransform]()))\n    for i in range(len(cams)):\n        var cc = app.world.get_ptr[CameraComponent](cams[i])\n        var lt = app.world.get_ptr[LocalTransform](cams[i])\n        if not cc or not lt or not cc.value()[unsafe_offset=0].active:\n            continue\n        var p = lt.value()[unsafe_offset=0].translation\n        state.init_dist = max(Float32(1.0), sqrt(p.x * p.x + p.z * p.z))\n        state.init_yaw = atan2(p.z, p.x)\n        state.init_height = p.y\n        state.cam_dist = state.init_dist\n        state.cam_yaw = state.init_yaw\n        state.cam_height = state.init_height\n        state.cam_init = True\n        break\n    _ = tweaks.number("camera.distance", state.init_dist, Float32(2.0), Float32(40.0), Float32(0.25))\n    _ = tweaks.number("camera.height", state.init_height, Float32(0.5), Float32(20.0), Float32(0.25))\n    _ = tweaks.number("camera.orbit_speed", Float32(1.5), Float32(0.1), Float32(6.0), Float32(0.1))\n    _ = tweaks.toggle("camera.auto_orbit", False)\n    _ = tweaks.action("camera.reset_view")\n    if not headless:\n        _ = tweaks.load()\n\n\ndef _sys_game_update(\n    world_ptr: Pointer[World, MutAnyOrigin],\n    res_ptr: Pointer[Resources, MutAnyOrigin],\n    _pool_ptr: Pointer[JobPool, MutAnyOrigin],\n    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],\n    _ctx: Int,\n):\n    """Example gameplay: A/D (or arrows) orbit the scene camera; F6 opens the tweak panel; Esc quits."""\n    ref world = world_ptr[unsafe_offset=0]\n    ref resources = res_ptr[unsafe_offset=0]\n    var st_opt = resources.get_ptr_mut[GameStateResource]()\n    if not st_opt:\n        return\n    ref state = st_opt.value()[unsafe_offset=0]\n    var dt = Float32(1.0 / 60.0)\n    var ft_opt = resources.get_ptr[FrameTime]()\n    if ft_opt and ft_opt.value()[unsafe_offset=0].delta_seconds > Float32(0.0):\n        dt = ft_opt.value()[unsafe_offset=0].delta_seconds\n\n    var tw_opt = resources.get_ptr_mut[TweakPanel]()\n    var panel_used = False\n    var imap_opt = resources.get_ptr[InputMap]()\n    if not state.headless:\n        if imap_opt and imap_opt.value()[unsafe_offset=0].just_pressed("quit"):\n            var win_opt = resources.get_ptr_mut[WindowStateResource]()\n            if win_opt:\n                win_opt.value()[unsafe_offset=0].request_close()\n            return\n        if tw_opt:\n            var in_opt = resources.get_ptr_mut[InputStateResource]()\n            if in_opt:\n                var pointer_scale = Float32(1.0)\n                var win_opt = resources.get_ptr[WindowStateResource]()\n                if win_opt and win_opt.value()[unsafe_offset=0].width > 0:\n                    pointer_scale = Float32(tw_opt.value()[unsafe_offset=0].canvas_w) / Float32(\n                        win_opt.value()[unsafe_offset=0].width\n                    )\n                panel_used = tw_opt.value()[unsafe_offset=0].handle_input(\n                    in_opt.value()[unsafe_offset=0].input, pointer_scale\n                )\n\n    var orbit = Float32(0.0)\n    var orbit_speed = Float32(1.5)\n    var camera_dirty = False\n    if not state.headless and tw_opt:\n        ref tw = tw_opt.value()[unsafe_offset=0]\n        if tw.find("camera.orbit_speed") >= 0:\n            orbit_speed = tw.get("camera.orbit_speed")\n        if tw.fired("camera.reset_view"):\n            state.cam_yaw = state.init_yaw\n            state.cam_dist = state.init_dist\n            state.cam_height = state.init_height\n            _ = tw.set("camera.distance", state.init_dist)\n            _ = tw.set("camera.height", state.init_height)\n            camera_dirty = True\n        if tw.on("camera.auto_orbit"):\n            orbit += orbit_speed * dt\n        if tw.revision != state.last_tweak_rev:\n            state.last_tweak_rev = tw.revision\n            if tw.find("camera.distance") >= 0:\n                state.cam_dist = tw.get("camera.distance")\n            if tw.find("camera.height") >= 0:\n                state.cam_height = tw.get("camera.height")\n            camera_dirty = True\n\n    if not state.headless and not panel_used and imap_opt:\n        ref imap = imap_opt.value()[unsafe_offset=0]\n        if imap.is_down("orbit_left"):\n            orbit -= orbit_speed * dt\n        if imap.is_down("orbit_right"):\n            orbit += orbit_speed * dt\n\n    var cams = world.query_entities(world.bit_for[CameraComponent]().union(world.bit_for[LocalTransform]()))\n    for i in range(len(cams)):\n        var cc = world.get_ptr_mut[CameraComponent](cams[i])\n        var lt = world.get_ptr_mut[LocalTransform](cams[i])\n        if not cc or not lt or not cc.value()[unsafe_offset=0].active:\n            continue\n        if not state.cam_init:\n            var p = lt.value()[unsafe_offset=0].translation\n            state.init_dist = max(Float32(1.0), sqrt(p.x * p.x + p.z * p.z))\n            state.init_yaw = atan2(p.z, p.x)\n            state.init_height = p.y\n            state.cam_dist = state.init_dist\n            state.cam_yaw = state.init_yaw\n            state.cam_height = state.init_height\n            state.cam_init = True\n        if orbit != Float32(0.0) or camera_dirty:\n            state.cam_yaw += orbit\n            var eye = Vec3(cos(state.cam_yaw) * state.cam_dist, state.cam_height, sin(state.cam_yaw) * state.cam_dist)\n            lt.value()[unsafe_offset=0].translation = eye\n            cc.value()[unsafe_offset=0].look_target_offset = Vec3(0.0, 0.8, 0.0) - eye\n        break\n\n\ndef _sys_game_ui(\n    _world_ptr: Pointer[World, MutAnyOrigin],\n    res_ptr: Pointer[Resources, MutAnyOrigin],\n    _pool_ptr: Pointer[JobPool, MutAnyOrigin],\n    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],\n    _ctx: Int,\n):\n    """Emits `TweakPanel` into `RenderPluginStateResource.ui_draw_list` before `STAGE_LAST`."""\n    ref resources = res_ptr[unsafe_offset=0]\n    var st_opt = resources.get_ptr[GameStateResource]()\n    var tw_opt = resources.get_ptr_mut[TweakPanel]()\n    var rps_opt = resources.get_ptr_mut[RenderPluginStateResource]()\n    var rend_opt = resources.get_ptr[ScalableRenderer]()\n    if not st_opt or not tw_opt or not rps_opt or not rend_opt:\n        return\n    ref state = st_opt.value()[unsafe_offset=0]\n    ref renderer = rend_opt.value()[unsafe_offset=0]\n    tw_opt.value()[unsafe_offset=0].render(\n        rps_opt.value()[unsafe_offset=0].ui_draw_list,\n        renderer.width,\n        renderer.height,\n        state.ui_font_slot,\n        state.ui_font,\n    )\n\n\ndef _setup_input(mut app: EngineApp, settings: GameSettings):\n    var imap_opt = app.resources.get_ptr_mut[InputMap]()\n    if not imap_opt:\n        return\n    ref imap = imap_opt.value()[unsafe_offset=0]\n    _ = imap.register_action("orbit_left", ACTION_BOOL)\n    _ = imap.register_action("orbit_right", ACTION_BOOL)\n    _ = imap.register_action("quit", ACTION_BOOL)\n    var ctx = InputContext("gameplay", priority=10)\n    ctx.bind_key("orbit_left", 65)    # A\n    ctx.bind_key("orbit_left", 263)   # Left\n    ctx.bind_key("orbit_right", 68)   # D\n    ctx.bind_key("orbit_right", 262)  # Right\n    ctx.bind_key("quit", 256)         # Esc\n    imap.add_context(ctx^)\n    imap.push_context("gameplay")\n    _ = settings.load_bindings(imap)  # the player\'s saved rebinding, if any\n\n\ndef _shutdown(mut app: EngineApp, mut gameplay: HotReloadHost) -> Int:\n    if gameplay.is_loaded():\n        _ = gameplay.unload(app.world, app.resources)\n    _ = flush_log()\n    app.shutdown()\n    return 0\n\n\ndef _run_game() -> Int:\n    var cfg = _load_flint_toml()\n    var ver_check = check_flint_version_pin(cfg.flint_version)\n    if not ver_check[0]:\n        print("[" + cfg.app_name + "] ERROR: " + ver_check[1])\n        return 1\n\n    _ = start_log(cfg.app_name)\n    var headless_smoke = False\n    var shots_mode = False\n    var out_png = String("")\n    var args = argv()\n    var ai = 1\n    while ai < len(args):\n        var a = String(args[ai])\n        if a == "--smoke" or a == "--headless-smoke":\n            headless_smoke = True\n        elif a == "--shots":\n            shots_mode = True\n        elif a == "--out" and ai + 1 < len(args):\n            out_png = String(args[ai + 1])\n            ai += 1\n        ai += 1\n\n    var no_display = (\n        env_flag("FLINT_HEADLESS")\n        or (\n            env_value("FLINT_BACKEND").byte_length() == 0\n            and env_value("WAYLAND_DISPLAY").byte_length() == 0\n            and env_value("DISPLAY").byte_length() == 0\n            and not on_virtual_console()\n        )\n    )\n    var effective_headless = headless_smoke or shots_mode or no_display\n\n    # Player settings (resolution, volumes, bindings) live in this game\'s own user-data folder.\n    var settings = GameSettings.load(cfg.app_name)\n    if file_size(settings.path()) <= 0:\n        settings.width = cfg.window_width\n        settings.height = cfg.window_height\n        settings.vsync = cfg.vsync\n\n    # Packaged builds read from the .flpk pack first, then loose files under assets/.\n    var assets = AssetServer(enable_watcher=not effective_headless)\n    if file_size(cfg.pack_output) > 0:\n        _ = assets.mount_flpk(cfg.pack_output)\n    elif file_size("assets.flpk") > 0:\n        _ = assets.mount_flpk("assets.flpk")\n    if is_directory("assets", follow_symlinks=True):\n        assets.loose_root = "assets"\n        assets.index_loose_directory()\n\n    var app_cfg = AppConfig(\n        title=cfg.window_title,\n        headless=effective_headless,\n        fixed_hz=Float32(cfg.fixed_hz),\n        enable_crash_handler=True,\n    )\n    var app = EngineApp(app_cfg^)\n    app.insert_resource[AssetServer](assets^)  # AssetPlugin reuses this server and its mounts\n    var w = settings.width if not effective_headless else cfg.window_width\n    var h = settings.height if not effective_headless else cfg.window_height\n    add_game_plugins(\n        app,\n        GameRuntimeConfig(\n            title=cfg.window_title,\n            width=w,\n            height=h,\n            headless=effective_headless,\n            render_tier=RENDER_TIER_2_AAA_VISBUFFER_RT,\n            hot_reload_assets=not effective_headless,\n            vsync=settings.vsync,\n        ),\n    )\n    var ui_font = SdfFont()\n    var ui_font_slot = -1\n    if not effective_headless:\n        var rend_opt = app.resources.get_ptr_mut[ScalableRenderer]()\n        if rend_opt:\n            var loaded_font = (\n                ui_font.load_msdf("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 40, 6)\n                or ui_font.load_msdf("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", 40, 6)\n                or ui_font.load_msdf("/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", 40, 6)\n                or ui_font.load_ttf("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 40, 6)\n            )\n            if loaded_font:\n                ui_font_slot = rend_opt.value()[unsafe_offset=0].register_ui_font(ui_font)\n                if ui_font_slot >= 0:\n                    ui_font.mark_clean()\n                else:\n                    ui_font = SdfFont()\n    app.insert_resource[GameStateResource](GameStateResource(effective_headless, ui_font^, ui_font_slot))\n    app.insert_resource[TweakPanel](TweakPanel())\n    app.insert_resource[GameFlow](GameFlow(game_id=cfg.app_name))\n    app.insert_resource[GameSettings](settings.copy())  # a settings menu edits this; render scale applies live\n    _ = app.add_system(STAGE_UPDATE, "game.update", _sys_game_update, exclusive=True)\n    _ = app.add_system(STAGE_POST_UPDATE, "game.ui", _sys_game_ui, exclusive=True)\n    _setup_input(app, settings)\n\n    var reg = ComponentRegistry.with_builtins()\n    register_game_codecs(reg)\n    reg.ensure_registered_in_world(app.world)\n\n    var loaded = False\n    var srv_opt = app.resources.get_ptr_mut[AssetServer]()\n    var flow_opt = app.resources.get_ptr_mut[GameFlow]()\n    if srv_opt and flow_opt:\n        loaded = flow_opt.value()[unsafe_offset=0].transition_to_scene(\n            app.world, reg, srv_opt.value()[unsafe_offset=0], cfg.entry_scene\n        )\n    if not loaded:\n        print("[" + cfg.app_name + "] ERROR: could not load entry_scene: " + cfg.entry_scene)\n        _ = flush_log()\n        app.shutdown()\n        return 1\n\n    _init_camera_tweaks(app, effective_headless)\n    app.startup()\n    var gameplay = HotReloadHost()\n    var plugin_path = env_value("FLINT_GAMEPLAY_PLUGIN")\n    var plugin_required = plugin_path.byte_length() > 0 or cfg.gameplay_output == "lib/gameplay.so"\n    if plugin_path.byte_length() == 0:\n        plugin_path = cfg.gameplay_output\n    if plugin_required or file_size(plugin_path) > 0:\n        if not gameplay.load_or_reload(plugin_path, app.world, app.resources):\n            print("[" + cfg.app_name + "] ERROR: " + gameplay.last_error)\n            _ = _shutdown(app, gameplay)\n            return 1\n    var au_opt = app.resources.get_ptr[AudioServer]()\n    if au_opt:\n        _ = settings.apply_audio(au_opt.value()[unsafe_offset=0])\n\n    if effective_headless:\n        var steps = 4 if headless_smoke else 2\n        for _ in range(steps):\n            var dt = Float32(1.0) / Float32(max(1, cfg.fixed_hz))\n            if gameplay.is_loaded():\n                _ = gameplay.step(app.world, app.resources, dt)\n            app.step_one_frame(dt)\n        var shot_target = out_png\n        if shots_mode and shot_target.byte_length() == 0:\n            shot_target = "build/shots/" + cfg.app_name + ".png"\n        if shot_target.byte_length() > 0:\n            var pdir = parent_directory(shot_target)\n            if pdir.byte_length() > 0 and pdir != ".":\n                _ = make_dirs(pdir)\n            var r_opt = app.resources.get_ptr[ScalableRenderer]()\n            if r_opt:\n                ref r = r_opt.value()[unsafe_offset=0]\n                var px = r.readback_pixels()\n                if not write_png(shot_target, px, r.width, r.height):\n                    print("[" + cfg.app_name + "] ERROR: could not write screenshot: " + shot_target)\n                    _ = _shutdown(app, gameplay)\n                    return 1\n            else:\n                _ = _shutdown(app, gameplay)\n                return 1\n        print(\n            "[" + cfg.app_name + "] Headless v5 frame loop OK ("\n            + String(cfg.window_width) + "x" + String(cfg.window_height)\n            + ", fixed_hz=" + String(cfg.fixed_hz)\n            + ", entities=" + String(len(app.world.entities)) + ")."\n        )\n        return _shutdown(app, gameplay)\n\n    var win_opt = app.resources.get_ptr_mut[WindowStateResource]()\n    if not win_opt or not win_opt.value()[unsafe_offset=0].is_open():\n        print("[" + cfg.app_name + "] No display available; exiting cleanly. Use \'--headless-smoke\' or \'--shots\'.")\n        return _shutdown(app, gameplay)\n    settings.apply_window(win_opt.value()[unsafe_offset=0])\n\n    var last_t = get_time()\n    while True:\n        var wo = app.resources.get_ptr[WindowStateResource]()\n        if not wo or not wo.value()[unsafe_offset=0].is_open():\n            break\n        var now = get_time()\n        var dt = Float32(min(0.05, max(0.001, now - last_t)))\n        last_t = now\n        if gameplay.is_loaded():\n            _ = gameplay.step(app.world, app.resources, dt)\n        app.step_one_frame(dt)\n\n    var live_opt = app.resources.get_ptr[GameSettings]()\n    if live_opt:\n        settings = live_opt.value()[unsafe_offset=0].copy()\n    var im_opt = app.resources.get_ptr[InputMap]()\n    if im_opt:\n        _ = settings.save_bindings(im_opt.value()[unsafe_offset=0])\n    _ = settings.save()\n    return _shutdown(app, gameplay)\n\n\ndef main():\n    var rc = _run_game()\n    if rc != 0:\n        external_call["exit", NoneType](Int32(rc))\n'
+
+
+def _common_project_files(app_name: str, template: str) -> Dict[str, str]:
+    """Common `pixi.toml` and `.gitignore` emitted for every `flint new` template."""
+    if template == "plugin-kit":
+        tasks_block = (
+            "[tasks]\n"
+            'test = "flint test"\n'
+            'verify = "flint pkg verify"\n'
+        )
+    elif template == "studio-game":
+        tasks_block = (
+            "[tasks]\n"
+            'play = "bash tools/run.sh"\n'
+            'play-fast = "flint run --fast"\n'
+        )
+    elif template in ("sketch", "web-interactive"):
+        tasks_block = (
+            "[tasks]\n"
+            'play = "flint sketch main.mojo"\n'
+        )
+    else:
+        tasks_block = (
+            "[tasks]\n"
+            'play = "flint run"\n'
+            'play-fast = "flint run --fast"\n'
+        )
+    pixi_toml = (
+        "[workspace]\n"
+        f'name = "{app_name}"\n'
+        'version = "0.1.0"\n'
+        'description = "Pure-Mojo 1.2 standalone project powered by Flint Engine v5"\n'
+        'channels = ["https://conda.modular.com/max", "conda-forge"]\n'
+        'platforms = ["linux-64", "linux-aarch64"]\n\n'
+        "[dependencies]\n"
+        'mojo = ">=1.2.0,<1.3"\n\n'
+        + tasks_block
+    )
+    gitignore = (
+        "build/\n"
+        "dist/\n"
+        ".pixi/\n"
+        "*.flpk\n"
+        "*.flcook\n"
+        "*.png\n"
+    )
+    return {
+        "pixi.toml": pixi_toml,
+        ".gitignore": gitignore,
+    }
+
+
+def _resolve_engine_commit(root: Path = ROOT) -> str:
+    proc = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=False)
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    stamp = root / "src" / "flint" / "core" / "build_stamp.mojo"
+    if stamp.is_file():
+        m = re.search(r'BUILD_COMMIT[^"]*"([^"]+)"', stamp.read_text(encoding="utf-8", errors="ignore"))
+        if m:
+            return m.group(1)
+    return "dev"
+
+
+def _template_files(
+    template: str,
+    project_name: str,
+    flint_version: str,
+    *,
+    preserve_raw_name: bool = False,
+) -> Dict[str, str]:
+    slug = _slugify(project_name)
+    kebab = _kebabify(project_name)
+    raw_name = project_name.strip() or kebab
+    pkg_name = raw_name if preserve_raw_name else kebab
+    title = _titleize(project_name)
+    common = _common_project_files(pkg_name, template)
+    base_toml = (
+        f"[project]\n"
+        f'name = "{pkg_name}"\n'
+        f'title = "{title}"\n'
+        f'version = "0.1.0"\n'
+        f'template = "{template}"\n\n'
+        f"[engine]\n"
+        f'flint_version = "{flint_version}"\n'
+        f"deterministic_fp = true\n"
+        f"werror = true\n\n"
+        f"[publish.web]\n"
+        f"hosted = true\n"
+        f'og_title = "{title}"\n'
+        f'og_description = "Interactive 3D experience built with Flint Engine v5."\n\n'
+        f"[publish.steamdeck]\n"
+        f'resolution = "1280x800"\n'
+        f"gamescope = true\n\n"
+        f"[publish.linux]\n"
+        f'app_id = "org.flintengine.{slug}"\n\n'
+        f"[publish.itch]\n"
+        f'channels = ["html5", "linux"]\n'
+    )
+
+    if template == "sketch":
+        sketch_toml = base_toml.replace(
+            f'template = "{template}"\n',
+            f'template = "{template}"\nentry = "main.mojo"\n',
+        )
+        return {
+            **common,
+            "flint.toml": sketch_toml,
+            "main.mojo": (
+                f'"""{title} — Flint v5 Creative 3D Sketch (`sketch` template)."""\n'
+                "from flint.core.math import Vec3\n"
+                "from flint.procedural.shapes import box, sphere\n"
+                "from flint.procedural.textures import mat_pbr\n"
+                "from flint.sketch import Stage3D\n\n\n"
+                "def animate(mut stage: Stage3D, dt: Float32):\n"
+                '    var hero = stage.find("hero")\n'
+                '    var angle = stage.state_get("angle") + dt * stage.tweak_get("spin")\n'
+                '    stage.state_set("angle", angle)\n'
+                "    stage.set_rot(hero, Vec3(0.0, angle, 0.0))\n\n\n"
+                "def main():\n"
+                f'    var stage = Stage3D("{title}", mood="overcast_studio")\n'
+                "    var coral = mat_pbr(Vec3(0.85, 0.28, 0.14), roughness=0.35)\n"
+                "    var floor_mat = mat_pbr(Vec3(0.18, 0.22, 0.26), roughness=0.85)\n"
+                '    _ = stage.add(sphere(0.9), coral, pos=Vec3(0.0, 0.9, 0.0), name="hero")\n'
+                '    _ = stage.add(box(24.0, 0.2, 24.0), floor_mat, pos=Vec3(0.0, -0.1, 0.0), name="ground")\n'
+                '    _ = stage.tweak_number("spin", 35.0, -180.0, 180.0, 1.0)\n'
+                "    stage.set_camera(Vec3(3.2, 2.2, 4.2), Vec3(0.0, 0.7, 0.0))\n"
+                "    stage.on_frame(animate)\n"
+                "    stage.run()\n"
+            ),
+            "README.md": (
+                f"# {title}\n\n"
+                "Created with `flint new --template sketch`.\n\n"
+                "## Quick Start\n"
+                "```bash\n"
+                "flint sketch main.mojo\n"
+                "flint publish web --project .\n"
+                "```\n"
+            ),
+        }
+
+    if template == "web-interactive":
+        web_toml = base_toml.replace(
+            f'template = "{template}"\n',
+            f'template = "{template}"\nentry = "main.mojo"\nbehavior = "behavior.mojo"\n',
+        )
+        return {
+            **common,
+            "flint.toml": web_toml,
+            "behavior.mojo": (
+                f'"""{title} — Target-portable Freestanding WASM32 Sketch Behavior (`--web-runtime`)."""\n'
+                "from flint.sketch.browser import (\n"
+                "    find_draw,\n"
+                "    orbit_controls,\n"
+                "    set_rotation,\n"
+                "    state_get,\n"
+                "    state_get_int,\n"
+                "    state_set,\n"
+                "    state_set_int,\n"
+                ")\n\n\n"
+                '@export("flint_control")\n'
+                'def flint_control(key: Int32, value: Float32) abi("C"):\n'
+                "    if key == 0:\n"
+                "        state_set(1, value)\n\n\n"
+                '@export("flint_read")\n'
+                'def flint_read(key: Int32) abi("C") -> Float32:\n'
+                "    return state_get(Int(key))\n\n\n"
+                '@export("flint_frame")\n'
+                'def flint_frame(dt: Float32, time: Float32) abi("C"):\n'
+                "    _ = time\n"
+                "    if state_get_int(0) == 0:\n"
+                "        orbit_controls()\n"
+                '        state_set_int(2, find_draw("hero"))\n'
+                "        state_set(1, Float32(45.0))\n"
+                "        state_set_int(0, 1)\n"
+                "    var speed = state_get(1)\n"
+                "    var angle = state_get(3) + dt * speed\n"
+                "    state_set(3, angle)\n"
+                "    var hero = state_get_int(2)\n"
+                "    if hero >= 0:\n"
+                "        set_rotation(hero, Float32(0.0), angle, Float32(0.0))\n"
+            ),
+            "main.mojo": (
+                f'"""{title} — Dual-Target Native Vulkan + Browser WebGL2/WASM Interactive Sketch."""\n'
+                "from flint.core.math import Vec3\n"
+                "from flint.procedural.shapes import box, sphere\n"
+                "from flint.procedural.textures import mat_pbr\n"
+                "from flint.sketch import Stage3D\n\n\n"
+                "def animate(mut stage: Stage3D, dt: Float32):\n"
+                '    var hero = stage.find("hero")\n'
+                '    var angle = stage.state_get("angle") + dt * stage.tweak_get("spin")\n'
+                '    stage.state_set("angle", angle)\n'
+                "    stage.set_rot(hero, Vec3(0.0, angle, 0.0))\n\n\n"
+                "def main():\n"
+                f'    var stage = Stage3D("{title}", mood="overcast_studio")\n'
+                "    var orb = mat_pbr(Vec3(0.20, 0.68, 0.88), roughness=0.25, metallic=0.2)\n"
+                "    var floor_mat = mat_pbr(Vec3(0.16, 0.20, 0.24), roughness=0.82)\n"
+                '    _ = stage.add(sphere(0.8), orb, pos=Vec3(0.0, 0.85, 0.0), name="hero")\n'
+                '    _ = stage.add(box(20.0, 0.2, 20.0), floor_mat, pos=Vec3(0.0, -0.1, 0.0), name="ground")\n'
+                '    _ = stage.tweak_number("spin", 45.0, -180.0, 180.0, 1.0)\n'
+                "    stage.set_camera(Vec3(3.0, 2.0, 4.0), Vec3(0.0, 0.7, 0.0))\n"
+                "    stage.on_frame(animate)\n"
+                "    stage.run()\n"
+            ),
+            "README.md": (
+                f"# {title}\n\n"
+                "Created with `flint new --template web-interactive`.\n\n"
+                "Supports zero-npm offline & hosted WebGL2 + freestanding WASM publishing (`flint publish web --project .`).\n"
+            ),
+        }
+
+    if template == "studio-game":
+        studio_toml = (
+            "[project]\n"
+            f'name = "{pkg_name}"\n'
+            f'title = "{title}"\n'
+            'version = "0.1.0"\n'
+            f'template = "{template}"\n'
+            'entry = "src/main.mojo"\n'
+            'entry_scene = "assets/main.flscn"\n'
+            'gameplay_entry = "src/gameplay.mojo"\n'
+            'gameplay_output = "build/gameplay.so"\n\n'
+            "[engine]\n"
+            f'flint_version = "{flint_version}"\n'
+            "deterministic_fp = true\n"
+            "werror = true\n\n"
+            "[window]\n"
+            f'title = "{pkg_name}"\n'
+            "width = 1280\n"
+            "height = 720\n"
+            "vsync = true\n\n"
+            "[physics]\n"
+            "fixed_hz = 60\n\n"
+            "[net]\n"
+            "tick_hz = 60\n"
+            "max_rollback_ticks = 8\n"
+            "mtu_bytes = 1180\n\n"
+            "[assets]\n"
+            'pack_output = "build/assets.flpk"\n\n'
+            "[publish.web]\n"
+            "hosted = true\n"
+            f'og_title = "{title}"\n'
+            'og_description = "Interactive 3D experience built with Flint Engine v5."\n\n'
+            "[publish.steamdeck]\n"
+            'resolution = "1280x800"\n'
+            "gamescope = true\n\n"
+            "[publish.linux]\n"
+            f'app_id = "org.flintengine.{slug}"\n\n'
+            "[publish.itch]\n"
+            'channels = ["html5", "linux"]\n\n'
+            "[agent]\n"
+            "# The AI agent behind Flint Studio's Agents panel: any ACP agent command.\n"
+            '# command = "claude-agent-acp"\n'
+        )
+        scene_json = json.dumps(
+            {
+                "format": "flscn",
+                "version": 2,
+                "name": "main",
+                "entities": [
+                    {
+                        "slot": 0,
+                        "parent": -1,
+                        "components": {
+                            "LocalTransform": {"translation": [0.0, -0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [16.0, 1.0, 16.0]},
+                            "GlobalTransform": {"translation": [0.0, -0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [16.0, 1.0, 16.0]},
+                            "RigidBodyComponent": {"motion_mode": 0, "mass": 0.0, "can_sleep": True},
+                            "ColliderComponent": {"shape": 2, "half_extents": [8.0, 0.5, 8.0], "is_trigger": False},
+                            "MeshRendererComponent": {"mesh_id": 0, "material_id": 0, "cast_shadows": True, "visible": True},
+                            "MaterialOverrideComponent": {"material_id": 0, "base_color": [0.18, 0.24, 0.34], "roughness": 0.82, "metallic": 0.05, "enabled": True},
+                            "StudioEntityMetaComponent": {"name": "Ground", "enabled": True},
+                        },
+                    },
+                    {
+                        "slot": 1,
+                        "parent": -1,
+                        "components": {
+                            "LocalTransform": {"translation": [0.0, 1.2, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.1, 1.1, 1.1]},
+                            "GlobalTransform": {"translation": [0.0, 1.2, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.1, 1.1, 1.1]},
+                            "RigidBodyComponent": {"motion_mode": 2, "mass": 1.0, "can_sleep": True},
+                            "ColliderComponent": {"shape": 2, "half_extents": [0.55, 0.55, 0.55], "is_trigger": False},
+                            "MeshRendererComponent": {"mesh_id": 0, "material_id": 0, "cast_shadows": True, "visible": True},
+                            "MaterialOverrideComponent": {"material_id": 0, "base_color": [0.95, 0.58, 0.16], "roughness": 0.28, "metallic": 0.25, "enabled": True},
+                            "StudioEntityMetaComponent": {"name": "Cube", "enabled": True},
+                        },
+                    },
+                    {
+                        "slot": 2,
+                        "parent": -1,
+                        "components": {
+                            "LocalTransform": {"translation": [6.0, 3.6, 6.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                            "GlobalTransform": {"translation": [6.0, 3.6, 6.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                            "CameraComponent": {"fov_y_deg": 55.0, "near_z": 0.10, "far_z": 250.0, "exposure": 1.0, "active": True, "look_target_offset": [-6.0, -2.6, -6.0]},
+                            "AudioListenerComponent": {"active": True},
+                            "StudioEntityMetaComponent": {"name": "MainCamera", "enabled": True},
+                        },
+                    },
+                    {
+                        "slot": 3,
+                        "parent": -1,
+                        "components": {
+                            "LocalTransform": {"translation": [4.0, 6.0, 4.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                            "GlobalTransform": {"translation": [4.0, 6.0, 4.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                            "PointLightComponent": {"radiance": [12.0, 10.0, 8.0], "radius": 28.0, "enabled": True},
+                            "StudioEntityMetaComponent": {"name": "PointLight", "enabled": True},
+                        },
+                    },
+                    {
+                        "slot": 4,
+                        "parent": -1,
+                        "components": {
+                            "LocalTransform": {"translation": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                            "GlobalTransform": {"translation": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                            "EnvironmentComponent": {"sun_dir": [0.378803, 0.797480, -0.458551], "sun_radiance": [3.2, 3.0, 2.7], "exposure": 1.0, "ibl_intensity": 1.0, "turbidity": 2.5, "enabled": True},
+                            "StudioEntityMetaComponent": {"name": "Environment", "enabled": True},
+                        },
+                    },
+                ],
+            },
+            indent=2,
+        ) + "\n"
+        return {
+            **common,
+            "flint.toml": studio_toml,
+            "assets/main.flscn": scene_json,
+            "tools/run.sh": _STUDIO_GAME_RUN_SH,
+            "src/main.mojo": _STUDIO_GAME_MAIN_MOJO.replace("__FLINT_APP_NAME__", pkg_name),
+            "src/gameplay.mojo": (
+                f'"""{title} — Hot-Reloadable Studio Gameplay Module (`FlintPluginApiV2`)."""\n'
+                "from flint.app.hot_reload import FLINT_PLUGIN_API_VERSION, FlintPluginApiV2\n\n\n"
+                '@export("flint_plugin_api_version")\n'
+                'def flint_plugin_api_version() abi("C") -> UInt32:\n'
+                "    return FLINT_PLUGIN_API_VERSION\n\n\n"
+                '@export("flint_plugin_on_load")\n'
+                'def flint_plugin_on_load(api_ptr: Int, world_ptr: Int, res_ptr: Int, is_reload: Int32) abi("C") -> Int32:\n'
+                "    _ = res_ptr\n"
+                "    _ = is_reload\n"
+                "    if api_ptr == 0 or world_ptr == 0:\n"
+                "        return Int32(-1)\n"
+                "    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+                "    if not api.is_valid():\n"
+                "        return Int32(-2)\n"
+                "    return Int32(0)\n\n\n"
+                '@export("flint_plugin_on_step")\n'
+                'def flint_plugin_on_step(api_ptr: Int, world_ptr: Int, res_ptr: Int, dt: Float32) abi("C") -> Int32:\n'
+                "    _ = res_ptr\n"
+                "    _ = dt\n"
+                "    if api_ptr == 0 or world_ptr == 0:\n"
+                "        return Int32(-1)\n"
+                "    return Int32(1)\n\n\n"
+                '@export("flint_plugin_on_unload")\n'
+                'def flint_plugin_on_unload(_api_ptr: Int, _world_ptr: Int, _res_ptr: Int, _is_reload: Int32) abi("C") -> None:\n'
+                "    pass\n"
+            ),
+            "README.md": (
+                f"# {pkg_name}\n\n"
+                "Standalone Pure-Mojo 1.2 game project powered by **Flint Engine v5** (`studio-game` template).\n\n"
+                "## Quick Start\n"
+                "- Interactive run: `flint run` (or `FLINT_ROOT=/path/to/flint bash tools/run.sh`)\n"
+                "- Headless smoke test: `FLINT_ROOT=/path/to/flint bash tools/run.sh --headless-smoke`\n"
+                "- Open in Flint Studio: `flint studio`\n"
+                "- Build hot-reload gameplay `.so`: `flint gameplay-so`\n"
+                "- Release bundle: `flint package` (or `flint publish steamdeck|appimage|flatpak --project .`)\n"
+            ),
+        }
+
+    if template == "multiplayer-sandbox":
+        mp_toml = base_toml.replace(
+            f'template = "{template}"\n',
+            f'template = "{template}"\nentry = "src/main.mojo"\n',
+        )
+        return {
+            **common,
+            "flint.toml": mp_toml,
+            "src/main.mojo": (
+                f'"""{title} — Deterministic 2-Peer GGPO Rollback Multiplayer Sandbox."""\n'
+                "from flint.net.rollback import (\n"
+                "    PhysicsRollbackAdapter,\n"
+                "    PhysicsRollbackInput,\n"
+                "    RollbackSession,\n"
+                ")\n"
+                "from flint.net.socket_udp import NetEndpoint\n"
+                "from flint.net.virtual_sim import VirtualNetSim\n\n\n"
+                "def main():\n"
+                "    var sim = VirtualNetSim(seed=42)\n"
+                "    var ep0 = sim.create_ipv4_peer(0, 7700)\n"
+                "    var ep1 = sim.create_ipv4_peer(1, 7701)\n"
+                "    var peers = List[NetEndpoint]()\n"
+                "    peers.append(ep0.local_endpoint())\n"
+                "    peers.append(ep1.local_endpoint())\n\n"
+                "    var world0 = PhysicsRollbackAdapter.create_arena(num_peers=2)\n"
+                "    var world1 = PhysicsRollbackAdapter.create_arena(num_peers=2)\n"
+                "    var s0 = RollbackSession[PhysicsRollbackInput](\n"
+                "        local_peer_id=0, peer_endpoints=peers, input_delay_ticks=2, max_rollback_ticks=8\n"
+                "    )\n"
+                "    var s1 = RollbackSession[PhysicsRollbackInput](\n"
+                "        local_peer_id=1, peer_endpoints=peers, input_delay_ticks=2, max_rollback_ticks=8\n"
+                "    )\n"
+                "    s0.enable_rift_pacing = False\n"
+                "    s1.enable_rift_pacing = False\n"
+                "    s0.bind_world(world0)\n"
+                "    s1.bind_world(world1)\n\n"
+                "    var move_in = PhysicsRollbackInput(1.5, 0.0, 0.5, 0.0, 0)\n"
+                "    for _ in range(16):\n"
+                "        var now = sim.now_ms()\n"
+                "        _ = s0.step_frame(move_in, world0, ep0, now)\n"
+                "        _ = s1.step_frame(move_in, world1, ep1, now)\n"
+                "        sim.advance_ms(1000.0 / 60.0)\n"
+                '    print("Flint multiplayer sandbox synced; confirmed_tick=", s0.confirmed_tick, "desync=", s0.desync_detected)\n'
+            ),
+            "README.md": (
+                f"# {title}\n\n"
+                "Created with `flint new --template multiplayer-sandbox`.\n"
+            ),
+        }
+
+    # plugin-kit
+    pkg_toml = (
+        "[package]\n"
+        f'name = "{kebab}"\n'
+        'version = "0.1.0"\n'
+        'license = "Apache-2.0"\n'
+        f'flint_version = "{flint_version}"\n'
+        'targets = ["native", "wasm", "studio"]\n'
+        "zero_c_deps = true\n"
+    )
+    return {
+        **common,
+        "flint-pkg.toml": pkg_toml,
+        "flint.toml": base_toml,
+        f"src/{slug}/__init__.mojo": f'"""Pure-Mojo Flint plugin kit: {title}."""\n',
+        f"src/{slug}/plugin.mojo": (
+            f'"""{title} — Reusable Pure-Mojo Flint Engine Plugin Kit."""\n'
+            "from flint.app.engine_app import EngineApp, EnginePlugin\n\n\n"
+            "@fieldwise_init\n"
+            "struct KitPlugin(Copyable, Movable, EnginePlugin):\n"
+            "    var enabled: Bool\n\n"
+            "    def name(self) -> String:\n"
+            f'        return "{kebab}"\n\n'
+            "    def build(self, mut app: EngineApp):\n"
+            "        if not self.enabled:\n"
+            "            return\n"
+            "        _ = app.config.fixed_hz\n"
+        ),
+        "tests/test_plugin.mojo": (
+            f'"""Smoke test for {kebab} plugin kit."""\n'
+            "from flint.app.engine_app import AppConfig, EngineApp\n"
+            f"from {slug}.plugin import KitPlugin\n"
+            "from std.testing import assert_equal\n\n\n"
+            "def main() raises:\n"
+            "    var p = KitPlugin(True)\n"
+            f'    assert_equal(p.name(), "{kebab}")\n'
+            "    var app = EngineApp(AppConfig(headless=True))\n"
+            "    app.add_plugin(p)\n"
+        ),
+        "README.md": (
+            f"# {title}\n\n"
+            "Pure-Mojo Flint plugin kit (`flint-pkg.toml`, zero C/C++ deps).\n"
+        ),
+    }
+
+
+def _ide_and_mcp_files(project_name: str, template: str, sdk_root: Path, flint_version: str) -> Dict[str, str]:
+    sdk_src = str((sdk_root / "src").resolve())
+    include_paths = ["src", sdk_src, ".flint/packages"]
+    entry_file = "main.mojo" if template in ("sketch", "web-interactive") else "src/main.mojo"
+    if template == "studio-game":
+        entry_file = "src/gameplay.mojo"
+    elif template == "plugin-kit":
+        entry_file = f"src/{_slugify(project_name)}/plugin.mojo"
+
+    vscode_settings = json.dumps(
+        {
+            "mojo.lsp.includePaths": include_paths,
+            "files.associations": {
+                "*.flscn": "json",
+                "*.flmat": "json",
+                "*.flprefab": "json",
+            },
+            "flint.sdkPath": str(sdk_root.resolve()),
+            "flint.mcpCommand": ["flint", "mcp"],
+        },
+        indent=2,
+    ) + "\n"
+
+    if template in ("sketch", "web-interactive"):
+        tasks_list = [
+            {
+                "label": "Flint: Preview Sketch",
+                "type": "shell",
+                "command": f"flint sketch {entry_file}",
+                "group": {"kind": "build", "isDefault": True},
+            },
+            {
+                "label": "Flint: Publish Web",
+                "type": "shell",
+                "command": "flint publish web --project .",
+                "group": "build",
+            },
+            {
+                "label": "Flint: Doctor",
+                "type": "shell",
+                "command": "flint doctor --fix",
+                "group": "test",
+            },
+        ]
+    elif template == "studio-game":
+        tasks_list = [
+            {
+                "label": "Flint: Run Game",
+                "type": "shell",
+                "command": "flint run",
+                "group": {"kind": "build", "isDefault": True},
+            },
+            {
+                "label": "Flint: Build Gameplay .so",
+                "type": "shell",
+                "command": "flint gameplay-so",
+                "group": "build",
+            },
+            {
+                "label": "Flint: Open Studio",
+                "type": "shell",
+                "command": "flint studio",
+                "group": "build",
+            },
+            {
+                "label": "Flint: Package Release",
+                "type": "shell",
+                "command": "flint package",
+                "group": "build",
+            },
+            {
+                "label": "Flint: Doctor",
+                "type": "shell",
+                "command": "flint doctor --fix",
+                "group": "test",
+            },
+        ]
+    elif template == "plugin-kit":
+        tasks_list = [
+            {
+                "label": "Flint: Verify Plugin Kit",
+                "type": "shell",
+                "command": "flint pkg verify .",
+                "group": {"kind": "build", "isDefault": True},
+            },
+            {
+                "label": "Flint: Doctor",
+                "type": "shell",
+                "command": "flint doctor --fix",
+                "group": "test",
+            },
+        ]
+    else:  # multiplayer-sandbox
+        tasks_list = [
+            {
+                "label": "Flint: Run Sandbox",
+                "type": "shell",
+                "command": "flint run",
+                "group": {"kind": "build", "isDefault": True},
+            },
+            {
+                "label": "Flint: Doctor",
+                "type": "shell",
+                "command": "flint doctor --fix",
+                "group": "test",
+            },
+        ]
+
+    vscode_tasks = json.dumps(
+        {
+            "version": "2.0.0",
+            "tasks": tasks_list,
+        },
+        indent=2,
+    ) + "\n"
+
+    zed_settings = json.dumps(
+        {
+            "lsp": {
+                "mojo": {
+                    "initialization_options": {
+                        "include_paths": include_paths,
+                    }
+                }
+            },
+            "context_servers": {
+                "flint": {
+                    "command": {
+                        "path": "flint",
+                        "args": ["mcp"],
+                    }
+                }
+            },
+        },
+        indent=2,
+    ) + "\n"
+
+    turbomojo_toml = (
+        "[project]\n"
+        f'name = "{_kebabify(project_name)}"\n'
+        f'entry = "{entry_file}"\n'
+        f'flint_version = "{flint_version}"\n\n'
+        "[compiler]\n"
+        f'include_paths = {json.dumps(include_paths)}\n'
+        'flags = ["--fp-mode", "contract=off", "--Werror"]\n\n'
+        "[mcp]\n"
+        'command = ["flint", "mcp"]\n'
+    )
+
+    mcp_json = json.dumps(
+        {
+            "mcpServers": {
+                "flint": {
+                    "command": "flint",
+                    "args": ["mcp"],
+                    "env": {
+                        "FLINT_PROJECT_DIR": ".",
+                    },
+                }
+            }
+        },
+        indent=2,
+    ) + "\n"
+
+    return {
+        ".vscode/settings.json": vscode_settings,
+        ".vscode/tasks.json": vscode_tasks,
+        ".zed/settings.json": zed_settings,
+        ".turbomojo.toml": turbomojo_toml,
+        ".mcp.json": mcp_json,
+    }
+
+
+def scaffold_project(
+    target_dir: Path,
+    *,
+    template: str = DEFAULT_PROJECT_TEMPLATE,
+    name: str = "",
+    flint_version: str = "^5.0",
+    sdk_root: Path = ROOT,
+    force: bool = False,
+    pin_commit: bool = False,
+    preserve_raw_name: bool = False,
+) -> Dict[str, Any]:
+    """Scaffolds a new Flint Engine v5 project + IDE/MCP workspace configs."""
+    if template not in PROJECT_TEMPLATES:
+        raise ValueError(f"Unknown template '{template}'. Expected one of: {', '.join(PROJECT_TEMPLATES)}")
+    resolved_dir = target_dir.resolve()
+    if resolved_dir.exists() and not resolved_dir.is_dir():
+        raise FileExistsError(f"Target path exists and is not a directory: {resolved_dir}")
+    for sub_dir in ("src", "assets", "tools"):
+        cand = resolved_dir / sub_dir
+        if cand.is_symlink() or (cand.exists() and not cand.is_dir()):
+            raise FileExistsError(f"Project directory is occupied: {cand}")
+    if resolved_dir.exists() and any(resolved_dir.iterdir()) and not force:
+        raise FileExistsError(f"Directory is not empty: {resolved_dir} (pass --force to overwrite)")
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+    proj_name = name.strip() or resolved_dir.name
+    eff_version = f"5.0.0+{_resolve_engine_commit(sdk_root)}" if pin_commit else flint_version
+
+    files: Dict[str, str] = {}
+    files.update(_template_files(template, proj_name, eff_version, preserve_raw_name=preserve_raw_name))
+    files.update(_ide_and_mcp_files(proj_name, template, sdk_root, eff_version))
+
+    created: List[str] = []
+    for rel_path, content in sorted(files.items()):
+        _write_text_file(resolved_dir / rel_path, content, executable=(rel_path.endswith(".sh")))
+        created.append(rel_path)
+
+    return {
+        "ok": True,
+        "command": "new",
+        "project_dir": str(resolved_dir),
+        "name": proj_name if preserve_raw_name else _kebabify(proj_name),
+        "template": template,
+        "flint_version": eff_version,
+        "created_files": created,
+    }
+
+
+def _cmd_new(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="flint new",
+        description="Scaffold a clean Flint Engine v5 project with VS Code, Zed, TurboMojo, and MCP configs.",
+    )
+    p.add_argument("directory", type=Path, help="Target directory for the new project.")
+    p.add_argument(
+        "--template",
+        "-t",
+        default=DEFAULT_PROJECT_TEMPLATE,
+        choices=PROJECT_TEMPLATES,
+        help=f"Project template (default: {DEFAULT_PROJECT_TEMPLATE}).",
+    )
+    p.add_argument("--name", default="", help="Override project display/package name.")
+    p.add_argument("--flint-version", default="^5.0", help="Flint version constraint for flint.toml.")
+    p.add_argument("--pin-commit", action="store_true", help="Pin flint_version to 5.0.0+<git-short-sha>.")
+    p.add_argument("--preserve-raw-name", action="store_true", help="Preserve directory basename verbatim as project name.")
+    p.add_argument("--sdk-path", type=Path, default=ROOT, help="Flint SDK root path for LSP include paths.")
+    p.add_argument("--force", action="store_true", help="Allow scaffolding into a non-empty directory.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = p.parse_args(argv)
+    try:
+        report = scaffold_project(
+            args.directory,
+            template=args.template,
+            name=args.name,
+            flint_version=args.flint_version,
+            sdk_root=args.sdk_path,
+            force=args.force,
+            pin_commit=args.pin_commit,
+            preserve_raw_name=args.preserve_raw_name,
+        )
+    except (ValueError, FileExistsError, OSError) as exc:
+        sys.stderr.write(f"[flint new] ERROR: {exc}\n")
+        return 1
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"[flint new] Scaffolded '{report['name']}' ({report['template']}) at {report['project_dir']}")
+        for rel in report["created_files"]:
+            print(f"  + {rel}")
+    return 0
+
+
+def _build_steam_input_vdf(app_title: str, slug: str) -> str:
+    return (
+        '"Action Manifest"\n'
+        "{\n"
+        '    "configurations"\n'
+        "    {\n"
+        '        "controller_neptune"\n'
+        "        {\n"
+        '            "0"\n'
+        "            {\n"
+        f'                "path" "steam_input_{slug}.vdf"\n'
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        '    "actions"\n'
+        "    {\n"
+        '        "GameControls"\n'
+        "        {\n"
+        f'            "title" "{app_title} Controls"\n'
+        '            "StickPadGyro"\n'
+        "            {\n"
+        '                "Move"\n'
+        "                {\n"
+        '                    "title" "Move"\n'
+        '                    "input_mode" "joystick_move"\n'
+        "                }\n"
+        '                "Camera"\n'
+        "                {\n"
+        '                    "title" "Camera"\n'
+        '                    "input_mode" "joystick_camera"\n'
+        "                }\n"
+        "            }\n"
+        '            "Button"\n'
+        "            {\n"
+        '                "Jump" "Jump"\n'
+        '                "Interact" "Interact"\n'
+        '                "Pause" "Pause"\n'
+        '                "TweakPanel" "Toggle F6 Tweak Panel"\n'
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
+
+
+def _emit_pwa_bundle(
+    dest: Path,
+    title: str,
+    kebab: str,
+    app_ver: str,
+    entry_html: Path,
+) -> List[str]:
+    """Emits PWA `manifest.webmanifest`, offline `sw.js`, IndexedDB `inventory_save` bridge
+    `flint-idb-save.js`, and mobile icons, wiring them cleanly into `index.html`."""
+    out_files: List[str] = []
+
+    icon192 = dest / "icon-192.png"
+    icon512 = dest / "icon-512.png"
+    _generate_card_png(icon192, 192, 192)
+    _generate_card_png(icon512, 512, 512)
+    out_files.extend([str(icon192), str(icon512)])
+
+    manifest_obj = {
+        "name": title,
+        "short_name": title[:24],
+        "id": f"/{kebab}/",
+        "start_url": "./index.html",
+        "scope": "./",
+        "display": "standalone",
+        "orientation": "landscape",
+        "background_color": "#081416",
+        "theme_color": "#ff8a2b",
+        "description": f"{title} — Flint Engine v5 WebGPU/WASM Offline-Capable PWA",
+        "icons": [
+            {"src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        ],
+    }
+    wm_path = dest / "manifest.webmanifest"
+    _write_text_file(wm_path, json.dumps(manifest_obj, indent=2) + "\n")
+    out_files.append(str(wm_path))
+
+    sw_js = (
+        f'// Flint Engine v5 Offline Service Worker (zero COOP/COEP required)\n'
+        f'const CACHE_NAME = "flint-{kebab}-v{app_ver}";\n'
+        f'const ASSET_CACHE_NAME = "flint-{kebab}-assets-v{app_ver}";\n'
+        'const STREAMED_ASSET_RE = /\\.assets\\/[^/]+\\.deflate$/i;\n'
+        'const CORE_ASSETS = [\n'
+        '  "./",\n'
+        '  "./index.html",\n'
+        '  "./manifest.webmanifest",\n'
+        '  "./flint-idb-save.js",\n'
+        '  "./flint-viewer.mjs",\n'
+        '  "./icon-192.png",\n'
+        '  "./icon-512.png",\n'
+        '  "./og-preview.png"\n'
+        '];\n'
+        'self.addEventListener("install", (event) => {\n'
+        '  event.waitUntil(\n'
+        '    caches.open(CACHE_NAME).then((cache) => cache.addAll(CORE_ASSETS).catch(() => undefined))\n'
+        '  );\n'
+        '  self.skipWaiting();\n'
+        '});\n'
+        'self.addEventListener("activate", (event) => {\n'
+        '  event.waitUntil(\n'
+        '    caches.keys().then((keys) =>\n'
+        '      Promise.all(\n'
+        '        keys\n'
+        '          .filter((k) => k !== CACHE_NAME && k !== ASSET_CACHE_NAME)\n'
+        '          .map((k) => caches.delete(k))\n'
+        '      )\n'
+        '    )\n'
+        '  );\n'
+        '  self.clients.claim();\n'
+        '});\n'
+        'self.addEventListener("fetch", (event) => {\n'
+        '  if (event.request.method !== "GET") return;\n'
+        '  const reqUrl = new URL(event.request.url);\n'
+        '  if (STREAMED_ASSET_RE.test(reqUrl.pathname)) {\n'
+        '    event.respondWith(\n'
+        '      caches.open(ASSET_CACHE_NAME).then((cache) =>\n'
+        '        cache.match(event.request).then((cached) => {\n'
+        '          if (cached) return cached;\n'
+        '          return fetch(event.request).then((resp) => {\n'
+        '            if (resp && resp.status === 200 && (resp.type === "basic" || resp.type === "cors")) {\n'
+        '              const clone = resp.clone();\n'
+        '              const putPromise = cache.put(event.request, clone).catch(() => undefined);\n'
+        '              if (typeof event.waitUntil === "function") event.waitUntil(putPromise);\n'
+        '            }\n'
+        '            return resp;\n'
+        '          });\n'
+        '        })\n'
+        '      )\n'
+        '    );\n'
+        '    return;\n'
+        '  }\n'
+        '  event.respondWith(\n'
+        '    caches.match(event.request).then((cached) => {\n'
+        '      if (cached) return cached;\n'
+        '      return fetch(event.request).then((resp) => {\n'
+        '        if (resp && resp.status === 200 && resp.type === "basic") {\n'
+        '          const clone = resp.clone();\n'
+        '          const putPromise = caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => undefined);\n'
+        '          if (typeof event.waitUntil === "function") event.waitUntil(putPromise);\n'
+        '        }\n'
+        '        return resp;\n'
+        '      });\n'
+        '    })\n'
+        '  );\n'
+        '});\n'
+    )
+    sw_path = dest / "sw.js"
+    _write_text_file(sw_path, sw_js)
+    out_files.append(str(sw_path))
+
+    idb_js = (
+        f'// Flint Engine v5 IndexedDB `inventory_save` Bridge (`SaveSlotManager` parity)\n'
+        '(function (global) {\n'
+        f'  const DB_NAME = "flint_inventory_save_{kebab}";\n'
+        '  const STORE_NAME = "save_slots";\n'
+        '  const DB_VERSION = 1;\n'
+        '  function openDb() {\n'
+        '    return new Promise((resolve, reject) => {\n'
+        '      if (typeof indexedDB === "undefined") {\n'
+        '        reject(new Error("IndexedDB unavailable"));\n'
+        '        return;\n'
+        '      }\n'
+        '      const req = indexedDB.open(DB_NAME, DB_VERSION);\n'
+        '      req.onupgradeneeded = () => {\n'
+        '        const db = req.result;\n'
+        '        if (!db.objectStoreNames.contains(STORE_NAME)) {\n'
+        '          db.createObjectStore(STORE_NAME, { keyPath: "slot" });\n'
+        '        }\n'
+        '      };\n'
+        '      req.onsuccess = () => resolve(req.result);\n'
+        '      req.onerror = () => reject(req.error);\n'
+        '    });\n'
+        '  }\n'
+        '  async function saveSlot(slot, payloadHexOrBytes, meta) {\n'
+        '    const db = await openDb();\n'
+        '    return new Promise((resolve, reject) => {\n'
+        '      const tx = db.transaction(STORE_NAME, "readwrite");\n'
+        '      const record = {\n'
+        '        slot: String(slot),\n'
+        '        payload: payloadHexOrBytes,\n'
+        '        meta: meta || {},\n'
+        '        updatedAt: Date.now()\n'
+        '      };\n'
+        '      tx.objectStore(STORE_NAME).put(record);\n'
+        '      tx.oncomplete = () => resolve(record);\n'
+        '      tx.onerror = () => reject(tx.error);\n'
+        '    });\n'
+        '  }\n'
+        '  async function loadSlot(slot) {\n'
+        '    const db = await openDb();\n'
+        '    return new Promise((resolve, reject) => {\n'
+        '      const tx = db.transaction(STORE_NAME, "readonly");\n'
+        '      const req = tx.objectStore(STORE_NAME).get(String(slot));\n'
+        '      req.onsuccess = () => resolve(req.result || null);\n'
+        '      req.onerror = () => reject(req.error);\n'
+        '    });\n'
+        '  }\n'
+        '  async function listSlots() {\n'
+        '    const db = await openDb();\n'
+        '    return new Promise((resolve, reject) => {\n'
+        '      const tx = db.transaction(STORE_NAME, "readonly");\n'
+        '      const req = tx.objectStore(STORE_NAME).getAllKeys();\n'
+        '      req.onsuccess = () => resolve(req.result || []);\n'
+        '      req.onerror = () => reject(req.error);\n'
+        '    });\n'
+        '  }\n'
+        '  async function deleteSlot(slot) {\n'
+        '    const db = await openDb();\n'
+        '    return new Promise((resolve, reject) => {\n'
+        '      const tx = db.transaction(STORE_NAME, "readwrite");\n'
+        '      tx.objectStore(STORE_NAME).delete(String(slot));\n'
+        '      tx.oncomplete = () => resolve(true);\n'
+        '      tx.onerror = () => reject(tx.error);\n'
+        '    });\n'
+        '  }\n'
+        '  global.FlintInventorySave = { DB_NAME, STORE_NAME, saveSlot, loadSlot, listSlots, deleteSlot };\n'
+        '})(typeof window !== "undefined" ? window : globalThis);\n'
+    )
+    idb_path = dest / "flint-idb-save.js"
+    _write_text_file(idb_path, idb_js)
+    out_files.append(str(idb_path))
+
+    if entry_html.is_file():
+        html = entry_html.read_text(encoding="utf-8", errors="ignore")
+        head_inject = (
+            '<link rel="manifest" href="./manifest.webmanifest">\n'
+            '<meta name="theme-color" content="#ff8a2b">\n'
+            '<meta name="mobile-web-app-capable" content="yes">\n'
+            '<meta name="apple-mobile-web-app-capable" content="yes">\n'
+            '<script src="./flint-idb-save.js"></script>\n'
+            '<script>if ("serviceWorker" in navigator) { window.addEventListener("load", () => { navigator.serviceWorker.register("./sw.js").catch(() => {}); }); }</script>\n'
+        )
+        if "manifest.webmanifest" not in html:
+            if "</head>" in html:
+                html = html.replace("</head>", head_inject + "</head>", 1)
+            else:
+                html = head_inject + html
+            entry_html.write_text(html, encoding="utf-8")
+
+    return out_files
+
+
+def _is_system_shared_lib(lib_name: str) -> bool:
+    """True for core OS / GPU / audio / C-runtime libraries that must NOT be bundled."""
+    system_prefixes = (
+        "linux-vdso",
+        "ld-linux",
+        "libc.so",
+        "libm.so",
+        "libdl.so",
+        "libpthread.so",
+        "librt.so",
+        "libgcc_s.so",
+        "libstdc++.so",
+        "libvulkan.so",
+        "libwayland-",
+        "libX11.so",
+        "libxcb",
+        "libdrm.so",
+        "libasound.so",
+        "libpulse",
+        "libGL",
+        "libEGL",
+    )
+    return lib_name.startswith(system_prefixes)
+
+
+def _bundle_runtime_shared_libs(binary_path: Path, lib_dir: Path) -> List[str]:
+    """Copies non-system Mojo/MAX runtime `.so` dependencies referenced by `binary_path` into `lib_dir`."""
+    bundled: List[str] = []
+    if not binary_path.is_file() or not shutil.which("ldd"):
+        return bundled
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(["ldd", str(binary_path)], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return bundled
+    for line in res.stdout.splitlines():
+        m = re.search(r"^\s*([^\s]+)\s+=>\s+(/[^\s]+)\s+\(", line)
+        if not m:
+            continue
+        soname, resolved = m.group(1), Path(m.group(2))
+        if _is_system_shared_lib(soname):
+            continue
+        if resolved.is_file():
+            dst = lib_dir / soname
+            if not dst.exists():
+                shutil.copy2(resolved, dst)
+            bundled.append(soname)
+    return bundled
+
+
+def _stage_native_release_payload(
+    proj: Path,
+    slug: str,
+    kebab: str,
+    proj_sec: Dict[str, Any],
+    entry_file: Optional[Path],
+    bin_dir: Path,
+    lib_dir: Path,
+    assets_dir: Path,
+    root: Path,
+    dry_run: bool,
+    commands: List[List[str]],
+    executed: List[Dict[str, Any]],
+    symbols_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Routes native Linux release staging through `tools/flint.sh package` so every published
+    bundle receives `chrpath -r '$ORIGIN/../lib'` hardening, `--strip-all` + `--gc-sections`,
+    cooked `.flpk` assets, `lib/gameplay.so` bundling, and optional `--symbols` archiving."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    resolved_entry: Optional[Path] = None
+    if entry_file is not None and entry_file.is_file():
+        resolved_entry = entry_file
+    elif proj_sec.get("entry") and (proj / str(proj_sec["entry"])).is_file():
+        resolved_entry = proj / str(proj_sec["entry"])
+    elif (proj / "src" / "main.mojo").is_file():
+        resolved_entry = proj / "src" / "main.mojo"
+    elif (proj / "main.mojo").is_file():
+        resolved_entry = proj / "main.mojo"
+
+    dst_bin = bin_dir / slug
+    staged_bin = False
+    bundled_libs: List[str] = []
+    flpk_staged = False
+    assets_staged = False
+    gameplay_bundled = False
+    rpath_hardened = False
+
+    flint_sh = root / "tools" / "flint.sh"
+    use_flint_package = flint_sh.is_file() and ((proj / "flint.toml").is_file() or resolved_entry is not None)
+
+    if use_flint_package:
+        stage_out = (proj / "build" / f".flint-publish-stage-{slug}").resolve()
+        pkg_cmd: List[str] = [
+            "bash",
+            str(flint_sh),
+            "package",
+            "--out",
+            str(stage_out),
+            "--name",
+            slug,
+        ]
+        if not (proj / "flint.toml").is_file() and resolved_entry is not None:
+            pkg_cmd.extend(["--target", str(resolved_entry)])
+        if symbols_dir is not None:
+            pkg_cmd.extend(["--symbols", str(symbols_dir.resolve())])
+        commands.append(pkg_cmd)
+
+        if not dry_run:
+            if stage_out.exists():
+                shutil.rmtree(stage_out, ignore_errors=True)
+            res = subprocess.run(pkg_cmd, cwd=str(proj), capture_output=True, text=True, check=False)
+            executed.append({
+                "cmd": pkg_cmd,
+                "returncode": res.returncode,
+                "stderr": res.stderr.strip(),
+            })
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "").strip()
+                raise RuntimeError(
+                    f"flint.sh package failed (exit {res.returncode}): {detail}"
+                    if detail
+                    else f"flint.sh package failed (exit {res.returncode})"
+                )
+            staged_src_bin = stage_out / "bin" / slug
+            if staged_src_bin.is_file():
+                shutil.copy2(staged_src_bin, dst_bin)
+                os.chmod(dst_bin, 0o755)
+                staged_bin = True
+                rpath_hardened = True
+            stage_lib = stage_out / "lib"
+            if stage_lib.is_dir():
+                for lib_f in sorted(stage_lib.iterdir()):
+                    if lib_f.is_file():
+                        shutil.copy2(lib_f, lib_dir / lib_f.name)
+                        bundled_libs.append(lib_f.name)
+                        if lib_f.name == "gameplay.so":
+                            gameplay_bundled = True
+            for flpk_f in sorted(stage_out.glob("*.flpk")):
+                shutil.copy2(flpk_f, assets_dir / flpk_f.name)
+                flpk_staged = True
+            if (stage_out / "flint.toml").is_file():
+                shutil.copy2(stage_out / "flint.toml", assets_dir / "flint.toml")
+            if (stage_out / "MANIFEST.txt").is_file():
+                shutil.copy2(stage_out / "MANIFEST.txt", assets_dir / "MANIFEST.txt")
+            stage_assets = stage_out / "assets"
+            if stage_assets.is_dir() and any(stage_assets.iterdir()):
+                dst_assets = assets_dir / "assets"
+                if dst_assets.exists():
+                    shutil.rmtree(dst_assets)
+                shutil.copytree(stage_assets, dst_assets)
+                assets_staged = True
+            shutil.rmtree(stage_out, ignore_errors=True)
+    else:
+        for cand in (
+            proj / "build" / kebab,
+            proj / "build" / slug,
+            proj / "dist" / kebab / "bin" / kebab,
+            proj / "dist" / kebab / "bin" / slug,
+        ):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                if not dry_run:
+                    shutil.copy2(cand, dst_bin)
+                    os.chmod(dst_bin, 0o755)
+                staged_bin = True
+                break
+        if not dry_run and staged_bin and dst_bin.is_file():
+            bundled_libs = _bundle_runtime_shared_libs(dst_bin, lib_dir)
+
+    if not dry_run and not staged_bin:
+        raise RuntimeError(
+            f"Native release binary failed to stage for '{slug}' (project={proj}); refusing to emit incomplete bundle."
+        )
+
+    return {
+        "binary_staged": staged_bin,
+        "binary_path": str(dst_bin) if staged_bin else "",
+        "libs_bundled": bundled_libs,
+        "gameplay_bundled": gameplay_bundled,
+        "rpath_hardened": rpath_hardened,
+        "flpk_staged": flpk_staged,
+        "assets_staged": assets_staged,
+    }
+
+
+def publish_project(
+    target: str,
+    *,
+    project_dir: Path,
+    out_dir: Optional[Path] = None,
+    name: str = "",
+    app_id: str = "",
+    version: str = "",
+    dry_run: bool = False,
+    hosted: bool = True,
+    pwa: bool = False,
+    scene_bin: Optional[Path] = None,
+    entry_file: Optional[Path] = None,
+    og_image: str = "",
+    og_description: str = "",
+    og_url: str = "",
+    ghost: str = "",
+    audio_wasm: Optional[Path] = None,
+    world_wasm: Optional[Path] = None,
+    custom_wgsl: Optional[Path] = None,
+    room: str = "",
+    relay: str = "",
+    deploy: str = "none",
+    ssh_target: str = "",
+    remote_dir: str = "",
+    resolution: str = "1280x800",
+    itch_user: str = "",
+    itch_game: str = "",
+    itch_channel: str = "both",
+    symbols_dir: Optional[Path] = None,
+    root: Path = ROOT,
+) -> Dict[str, Any]:
+    """Generates validated multi-target publish artifacts & manifests."""
+    if target not in PUBLISH_TARGETS:
+        raise ValueError(f"Unknown publish target '{target}'. Expected one of: {', '.join(PUBLISH_TARGETS)}")
+    proj = project_dir.resolve()
+    toml = _parse_simple_toml(proj / "flint.toml")
+    proj_sec = toml.get("project", {})
+    web_sec = toml.get("publish.web", {})
+    deck_sec = toml.get("publish.steamdeck", {})
+    linux_sec = toml.get("publish.linux", {})
+
+    raw_name = name.strip() or proj_sec.get("name") or proj.name
+    slug = _slugify(raw_name)
+    kebab = _kebabify(raw_name)
+    title = proj_sec.get("title") or _titleize(raw_name)
+    app_ver = version.strip() or proj_sec.get("version") or "0.1.0"
+    resolved_app_id = app_id.strip() or linux_sec.get("app_id") or f"org.flintengine.{slug}"
+    dest = (out_dir if out_dir is not None else (proj / "dist" / target)).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+
+    artifacts: List[str] = []
+    commands: List[List[str]] = []
+    executed: List[Dict[str, Any]] = []
+
+    if target in ("web", "pwa"):
+        enable_pwa = pwa or (target == "pwa")
+        tools_dir = str(root / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from sketch_hosted import build_embed_snippet, encode_ghost_hash
+
+        og_path = dest / "og-preview.png"
+        if og_image and Path(og_image).is_file():
+            shutil.copy2(Path(og_image), og_path)
+            og_ref = "og-preview.png"
+        elif og_image.startswith(("http://", "https://")):
+            og_ref = og_image
+            _generate_card_png(og_path, 1200, 630)
+        else:
+            _generate_card_png(og_path, 1200, 630)
+            og_ref = "og-preview.png"
+        artifacts.append(str(og_path))
+
+        viewer_src = root / "tools" / "flint-viewer.mjs"
+        viewer_dst = dest / "flint-viewer.mjs"
+        if viewer_src.is_file():
+            shutil.copy2(viewer_src, viewer_dst)
+            artifacts.append(str(viewer_dst))
+
+        resolved_ghost = ""
+        if ghost.strip():
+            gp = Path(ghost.strip())
+            if gp.is_file():
+                resolved_ghost = encode_ghost_hash(gp.read_bytes())
+            else:
+                resolved_ghost = ghost.strip().lstrip("#")
+                if resolved_ghost.startswith("ghost="):
+                    resolved_ghost = resolved_ghost[len("ghost="):]
+
+        if entry_file is not None:
+            resolved_entry = entry_file
+        elif proj_sec.get("entry") and (proj / proj_sec["entry"]).is_file():
+            resolved_entry = proj / proj_sec["entry"]
+        elif (proj / "main.mojo").is_file():
+            resolved_entry = proj / "main.mojo"
+        elif (proj / "src" / "main.mojo").is_file():
+            resolved_entry = proj / "src" / "main.mojo"
+        else:
+            resolved_entry = proj / "main.mojo"
+
+        entry_html = dest / "index.html"
+        effective_scene = scene_bin if (scene_bin is not None and scene_bin.is_file()) else None
+        temp_scene_path: Optional[Path] = None
+
+        if effective_scene is None:
+            is_stage_sketch = False
+            if resolved_entry.is_file():
+                try:
+                    is_stage_sketch = "Stage3D" in resolved_entry.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    is_stage_sketch = False
+            flint_sh = root / "tools" / "flint.sh"
+            if is_stage_sketch and flint_sh.is_file():
+                sketch_cmd = [
+                    "bash",
+                    str(flint_sh),
+                    "sketch",
+                    str(resolved_entry),
+                    "--release",
+                    "--web-hosted" if hosted else "--web",
+                    "--out",
+                    str(entry_html),
+                ]
+                beh = resolved_entry.parent / "behavior.mojo"
+                if beh.is_file():
+                    sketch_cmd.extend(["--web-runtime", str(beh)])
+                commands.append(sketch_cmd)
+                if not dry_run:
+                    res = subprocess.run(sketch_cmd, cwd=str(proj), capture_output=True, text=True, check=False)
+                    executed.append({"cmd": sketch_cmd, "returncode": res.returncode})
+                    if res.returncode != 0:
+                        detail = (res.stderr or res.stdout or "").strip()
+                        raise RuntimeError(
+                            f"flint sketch web build failed (exit {res.returncode}): {detail}"
+                            if detail
+                            else f"flint sketch web build failed (exit {res.returncode}): {' '.join(sketch_cmd)}"
+                        )
+                    if not entry_html.is_file():
+                        raise RuntimeError(
+                            f"flint sketch web build succeeded (exit 0) but did not produce {entry_html}"
+                        )
+                    artifacts.append(str(entry_html))
+            elif not entry_html.is_file() and not dry_run:
+                # Non-Stage3D projects without a pre-baked scene.bin get a minimal WebGPU/WebGL2 Scene v7 preview bundle.
+                minimal_v7 = bytearray()
+                minimal_v7.extend(struct.pack("<III", 7, 24, 1))
+                minimal_v7.extend(struct.pack("<8f", 0.0, 2.0, 5.0, 0.0, 0.0, 0.0, 55.0, 0.0))
+                minimal_v7.extend(struct.pack("<III", 0, 0, 0))
+                minimal_v7.extend(struct.pack("<8f4I", -0.5, 0.9, 0.7, 3.0, 3.0, 3.0, 1.0, 1.0, 0x102030, 0x081018, 0, 0))
+                minimal_v7.extend(struct.pack("<I", 0))
+                minimal_v7.extend(struct.pack("<II", 0, 0))
+                temp_scene_path = dest / ".flint-preview-scene.bin"
+                temp_scene_path.write_bytes(bytes(minimal_v7))
+                effective_scene = temp_scene_path
+
+        try:
+            if effective_scene is not None and effective_scene.is_file():
+                web_cmd = [
+                    sys.executable,
+                    str(root / "tools" / "sketch_web.py"),
+                    str(effective_scene),
+                    str(entry_html),
+                    str(resolved_entry),
+                    "--og-image",
+                    og_ref,
+                    "--og-description",
+                    og_description or web_sec.get("og_description", ""),
+                    "--write-manifest",
+                ]
+                if og_url:
+                    web_cmd.extend(["--og-url", og_url])
+                if audio_wasm is not None and audio_wasm.is_file():
+                    web_cmd.extend(["--audio-wasm", str(audio_wasm)])
+                if world_wasm is not None and world_wasm.is_file():
+                    web_cmd.extend(["--world-wasm", str(world_wasm)])
+                if custom_wgsl is not None and custom_wgsl.is_file():
+                    web_cmd.extend(["--custom-wgsl", str(custom_wgsl)])
+                if room.strip():
+                    web_cmd.extend(["--room", room.strip()])
+                if relay.strip():
+                    web_cmd.extend(["--relay", relay.strip()])
+                if hosted:
+                    web_cmd.append("--hosted")
+                commands.append(web_cmd)
+                if not dry_run:
+                    res = subprocess.run(web_cmd, capture_output=True, text=True, check=False)
+                    executed.append({"cmd": web_cmd, "returncode": res.returncode})
+                    if res.returncode != 0:
+                        raise RuntimeError(f"sketch_web.py failed: {res.stderr or res.stdout}")
+                    artifacts.append(str(entry_html))
+        finally:
+            if temp_scene_path is not None:
+                temp_scene_path.unlink(missing_ok=True)
+
+        snippet = build_embed_snippet(
+            "./index.html",
+            viewer_script="./flint-viewer.mjs",
+            poster=og_ref,
+            aspect="16/9",
+            title=title,
+            remix=True,
+            pause_offscreen=True,
+            ghost=resolved_ghost or None,
+        )
+        snippet_path = dest / "embed-snippet.html"
+        _write_text_file(snippet_path, snippet + "\n")
+        artifacts.append(str(snippet_path))
+
+        pwa_files: List[str] = []
+        if enable_pwa:
+            pwa_files = _emit_pwa_bundle(dest, title, kebab, app_ver, entry_html)
+            artifacts.extend(pwa_files)
+
+        if deploy == "gh-pages":
+            commands.append(["gh", "pages", "deploy", str(dest)])
+        elif deploy == "cloudflare":
+            commands.append(["wrangler", "pages", "deploy", str(dest), "--project-name", kebab])
+
+        manifest = {
+            "target": target,
+            "name": kebab,
+            "title": title,
+            "version": app_ver,
+            "hosted": hosted,
+            "pwa": enable_pwa,
+            "pwa_manifest": "manifest.webmanifest" if enable_pwa else "",
+            "service_worker": "sw.js" if enable_pwa else "",
+            "idb_save_bridge": "flint-idb-save.js" if enable_pwa else "",
+            "og_image": og_ref,
+            "og_description": og_description or web_sec.get("og_description", ""),
+            "ghost": resolved_ghost,
+            "audio_wasm": str(audio_wasm) if (audio_wasm is not None and audio_wasm.is_file()) else "",
+            "embed_snippet": snippet,
+            "deploy": deploy,
+            "dry_run": dry_run,
+            "commands": commands,
+            "artifacts": [Path(a).name for a in artifacts],
+        }
+        mpath = dest / "publish-manifest.json"
+        _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
+        artifacts.append(str(mpath))
+        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+
+    if target == "steamdeck":
+        payload = _stage_native_release_payload(
+            proj, slug, kebab, proj_sec, entry_file,
+            dest / "bin", dest / "lib", dest, root, dry_run, commands, executed,
+            symbols_dir=symbols_dir,
+        )
+        res_str = resolution or deck_sec.get("resolution", "1280x800")
+        m_res = re.match(r"^(\d+)x(\d+)$", res_str)
+        res_w, res_h = (m_res.group(1), m_res.group(2)) if m_res else ("1280", "800")
+        launch_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"\n'
+            'export LD_LIBRARY_PATH="$HERE/lib:${LD_LIBRARY_PATH:-}"\n'
+            "export FLINT_STEAMDECK=1\n"
+            f'BIN="$HERE/bin/{slug}"\n'
+            'if command -v gamescope >/dev/null 2>&1; then\n'
+            f'    exec gamescope -w {res_w} -h {res_h} -f -r 60 -- "$BIN" "$@"\n'
+            "else\n"
+            '    exec "$BIN" "$@"\n'
+            "fi\n"
+        )
+        launch_path = dest / "launch-steamdeck.sh"
+        _write_text_file(launch_path, launch_script, executable=True)
+        artifacts.append(str(launch_path))
+
+        vdf_path = dest / f"steam_input_{slug}.vdf"
+        _write_text_file(vdf_path, _build_steam_input_vdf(title, slug))
+        artifacts.append(str(vdf_path))
+
+        dest_remote = remote_dir or f"/home/deck/Games/Flint/{kebab}"
+        if ssh_target:
+            mkdir_cmd = ["ssh", ssh_target, f"mkdir -p {dest_remote}"]
+            rsync_cmd = ["rsync", "-avz", f"{dest}/", f"{ssh_target}:{dest_remote}/"]
+            commands.extend([mkdir_cmd, rsync_cmd])
+            if not dry_run:
+                for c in (mkdir_cmd, rsync_cmd):
+                    res = subprocess.run(c, capture_output=True, text=True, check=False)
+                    executed.append({"cmd": c, "returncode": res.returncode, "stderr": res.stderr.strip()})
+                    if res.returncode != 0:
+                        raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(c)}: {res.stderr.strip()}")
+
+        manifest = {
+            "target": "steamdeck",
+            "name": kebab,
+            "title": title,
+            "version": app_ver,
+            "resolution": f"{res_w}x{res_h}",
+            "launch_script": launch_path.name,
+            "steam_input_vdf": vdf_path.name,
+            "ssh_target": ssh_target,
+            "remote_dir": dest_remote if ssh_target else "",
+            "profile_capture_hint": f"flint studio --capture --ssh {ssh_target}" if ssh_target else "",
+            "binary_staged": payload["binary_staged"],
+            "libs_bundled": payload["libs_bundled"],
+            "flpk_staged": payload["flpk_staged"],
+            "dry_run": dry_run,
+            "commands": commands,
+        }
+        mpath = dest / "steamdeck-manifest.json"
+        _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
+        artifacts.append(str(mpath))
+        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+
+    if target == "appimage":
+        appdir = dest / f"{slug}.AppDir"
+        payload = _stage_native_release_payload(
+            proj, slug, kebab, proj_sec, entry_file,
+            appdir / "usr" / "bin", appdir / "usr" / "lib", appdir / "usr" / "share" / "flint",
+            root, dry_run, commands, executed,
+            symbols_dir=symbols_dir,
+        )
+
+        apprun = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"\n'
+            'export LD_LIBRARY_PATH="$HERE/usr/lib:${LD_LIBRARY_PATH:-}"\n'
+            f'exec "$HERE/usr/bin/{slug}" "$@"\n'
+        )
+        apprun_path = appdir / "AppRun"
+        _write_text_file(apprun_path, apprun, executable=True)
+        artifacts.append(str(apprun_path))
+
+        desktop = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            f"Name={title}\n"
+            f"Exec={slug}\n"
+            f"Icon={slug}\n"
+            "Categories=Game;Graphics;\n"
+            "Terminal=false\n"
+        )
+        desktop_path = appdir / f"{slug}.desktop"
+        _write_text_file(desktop_path, desktop)
+        artifacts.append(str(desktop_path))
+
+        icon_path = appdir / f"{slug}.png"
+        _generate_card_png(icon_path, 256, 256)
+        artifacts.append(str(icon_path))
+
+        out_appimage = dest / f"{kebab}-{app_ver}-x86_64.AppImage"
+        appimage_cmd = ["appimagetool", str(appdir), str(out_appimage)]
+        commands.append(appimage_cmd)
+        if not dry_run and shutil.which("appimagetool"):
+            res = subprocess.run(appimage_cmd, capture_output=True, text=True, check=False)
+            executed.append({"cmd": appimage_cmd, "returncode": res.returncode})
+
+        manifest = {
+            "target": "appimage",
+            "name": kebab,
+            "title": title,
+            "version": app_ver,
+            "appdir": str(appdir),
+            "output_appimage": str(out_appimage),
+            "binary_staged": payload["binary_staged"],
+            "libs_bundled": payload["libs_bundled"],
+            "flpk_staged": payload["flpk_staged"],
+            "dry_run": dry_run,
+            "commands": commands,
+        }
+        mpath = dest / "appimage-manifest.json"
+        _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
+        artifacts.append(str(mpath))
+        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+
+    if target == "flatpak":
+        payload = _stage_native_release_payload(
+            proj, slug, kebab, proj_sec, entry_file,
+            dest / "bin", dest / "lib", dest / "share",
+            root, dry_run, commands, executed,
+            symbols_dir=symbols_dir,
+        )
+        yml_text = (
+            f"app-id: {resolved_app_id}\n"
+            "runtime: org.freedesktop.Platform\n"
+            "runtime-version: '24.08'\n"
+            "sdk: org.freedesktop.Sdk\n"
+            f"command: {slug}\n"
+            "finish-args:\n"
+            "  - --share=ipc\n"
+            "  - --socket=wayland\n"
+            "  - --socket=fallback-x11\n"
+            "  - --device=dri\n"
+            "  - --socket=pulseaudio\n"
+            "  - --device=all\n"
+            "modules:\n"
+            f"  - name: {kebab}\n"
+            "    buildsystem: simple\n"
+            "    build-commands:\n"
+            f"      - install -Dm755 bin/{slug} /app/bin/{slug}\n"
+            "      - if [ -d lib ] && [ \"$(ls -A lib 2>/dev/null)\" ]; then mkdir -p /app/lib && cp -a lib/* /app/lib/; fi\n"
+            "      - if [ -d share ] && [ \"$(ls -A share 2>/dev/null)\" ]; then mkdir -p /app/share/flint && cp -a share/* /app/share/flint/; fi\n"
+            f"      - install -Dm644 {resolved_app_id}.desktop /app/share/applications/{resolved_app_id}.desktop\n"
+            f"      - install -Dm644 {resolved_app_id}.metainfo.xml /app/share/metainfo/{resolved_app_id}.metainfo.xml\n"
+            "    sources:\n"
+            "      - type: dir\n"
+            "        path: .\n"
+        )
+        yml_path = dest / f"{resolved_app_id}.yml"
+        _write_text_file(yml_path, yml_text)
+        artifacts.append(str(yml_path))
+
+        desktop_path = dest / f"{resolved_app_id}.desktop"
+        _write_text_file(
+            desktop_path,
+            (
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                f"Name={title}\n"
+                f"Exec={slug}\n"
+                f"Icon={resolved_app_id}\n"
+                "Categories=Game;Graphics;\n"
+            ),
+        )
+        artifacts.append(str(desktop_path))
+
+        metainfo_path = dest / f"{resolved_app_id}.metainfo.xml"
+        _write_text_file(
+            metainfo_path,
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<component type="desktop-application">\n'
+                f"  <id>{resolved_app_id}</id>\n"
+                f"  <name>{title}</name>\n"
+                "  <summary>Built with Flint Engine v5</summary>\n"
+                "  <metadata_license>CC0-1.0</metadata_license>\n"
+                "  <project_license>Apache-2.0</project_license>\n"
+                "</component>\n"
+            ),
+        )
+        artifacts.append(str(metainfo_path))
+
+        fp_cmd = ["flatpak-builder", "--force-clean", str(dest / "build-dir"), str(yml_path)]
+        commands.append(fp_cmd)
+        if not dry_run and shutil.which("flatpak-builder"):
+            res = subprocess.run(fp_cmd, cwd=str(dest), capture_output=True, text=True, check=False)
+            executed.append({"cmd": fp_cmd, "returncode": res.returncode, "stderr": res.stderr.strip()})
+        manifest = {
+            "target": "flatpak",
+            "app_id": resolved_app_id,
+            "manifest_yml": yml_path.name,
+            "version": app_ver,
+            "binary_staged": payload["binary_staged"],
+            "libs_bundled": payload["libs_bundled"],
+            "flpk_staged": payload["flpk_staged"],
+            "dry_run": dry_run,
+            "commands": commands,
+        }
+        mpath = dest / "flatpak-manifest.json"
+        _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
+        artifacts.append(str(mpath))
+        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+
+    if target == "windows":
+        win_bin_dir = dest / "bin"
+        win_bin_dir.mkdir(parents=True, exist_ok=True)
+        exe_name = f"{slug}.exe"
+        staged_exe = False
+        for cand in (proj / "build" / exe_name, proj / "dist" / "windows" / "bin" / exe_name):
+            if cand.is_file():
+                if not dry_run:
+                    shutil.copy2(cand, win_bin_dir / exe_name)
+                staged_exe = True
+                break
+        if not dry_run and not staged_exe:
+            raise RuntimeError(
+                f"Windows native binary 'build/{exe_name}' was not built or found; "
+                "cross-compilation from Linux is unsupported (pass --dry-run to preview manifests only, "
+                "or stage a compiled Windows .exe first)."
+            )
+        run_bat = f'@echo off\r\nsetlocal\r\n"%~dp0bin\\{exe_name}" %*\r\n'
+        bat_path = dest / "run.bat"
+        _write_text_file(bat_path, run_bat)
+        artifacts.append(str(bat_path))
+        vdf_steam = (
+            '"AppBuild"\n{\n'
+            f'  "Desc" "{title} {app_ver} (Windows)"\n'
+            f'  "ContentRoot" "{dest}"\n'
+            '  "BuildOutput" "./steam_out"\n}\n'
+        )
+        vdf_path = dest / f"steampipe_{slug}_windows.vdf"
+        _write_text_file(vdf_path, vdf_steam)
+        artifacts.append(str(vdf_path))
+        sign_cmd = ["signtool", "sign", "/fd", "SHA256", str(win_bin_dir / exe_name)]
+        commands.append(sign_cmd)
+        manifest = {
+            "target": "windows",
+            "name": kebab,
+            "title": title,
+            "version": app_ver,
+            "executable": f"bin/{exe_name}",
+            "binary_staged": staged_exe,
+            "steampipe_vdf": vdf_path.name,
+            "dry_run": dry_run,
+            "commands": commands,
+        }
+        mpath = dest / "windows-manifest.json"
+        _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
+        artifacts.append(str(mpath))
+        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+
+    if target == "macos":
+        app_bundle = dest / f"{title}.app"
+        contents = app_bundle / "Contents"
+        macos_bin_dir = contents / "MacOS"
+        macos_bin_dir.mkdir(parents=True, exist_ok=True)
+        (contents / "Frameworks").mkdir(parents=True, exist_ok=True)
+        (contents / "Resources").mkdir(parents=True, exist_ok=True)
+        staged_macho = False
+        for cand in (
+            proj / "build" / "macos" / slug,
+            proj / "dist" / "macos" / f"{title}.app" / "Contents" / "MacOS" / slug,
+        ):
+            if cand.is_file():
+                if not dry_run:
+                    shutil.copy2(cand, macos_bin_dir / slug)
+                    os.chmod(macos_bin_dir / slug, 0o755)
+                staged_macho = True
+                break
+        if not dry_run and not staged_macho:
+            raise RuntimeError(
+                f"macOS Mach-O binary 'build/macos/{slug}' was not built or found; "
+                "cross-compilation from Linux is unsupported (pass --dry-run to preview Info.plist/bundle layout only, "
+                "or build on macOS first)."
+            )
+        info_plist = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict>\n'
+            f"  <key>CFBundleName</key><string>{title}</string>\n"
+            f"  <key>CFBundleIdentifier</key><string>{resolved_app_id}</string>\n"
+            f"  <key>CFBundleVersion</key><string>{app_ver}</string>\n"
+            f"  <key>CFBundleExecutable</key><string>{slug}</string>\n"
+            "  <key>CFBundlePackageType</key><string>APPL</string>\n"
+            "  <key>NSHighResolutionCapable</key><true/>\n"
+            "</dict></plist>\n"
+        )
+        plist_path = contents / "Info.plist"
+        _write_text_file(plist_path, info_plist)
+        artifacts.append(str(plist_path))
+        sign_cmd = ["codesign", "--deep", "--force", "--options", "runtime", "--sign", "-", str(app_bundle)]
+        commands.append(sign_cmd)
+        manifest = {
+            "target": "macos",
+            "name": kebab,
+            "title": title,
+            "app_id": resolved_app_id,
+            "version": app_ver,
+            "app_bundle": str(app_bundle),
+            "binary_staged": staged_macho,
+            "dry_run": dry_run,
+            "commands": commands,
+        }
+        mpath = dest / "macos-manifest.json"
+        _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
+        artifacts.append(str(mpath))
+        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+
+    if target == "server":
+        srv_bin_dir = dest / "bin"
+        srv_lib_dir = dest / "lib"
+        srv_bin_dir.mkdir(parents=True, exist_ok=True)
+        srv_lib_dir.mkdir(parents=True, exist_ok=True)
+        payload = _stage_native_release_payload(
+            proj, slug, kebab, proj_sec, entry_file,
+            srv_bin_dir, srv_lib_dir, dest,
+            root, dry_run, commands, executed,
+            symbols_dir=symbols_dir,
+        )
+        server_toml = (
+            "[server]\n"
+            f'name = "{kebab}"\n'
+            f'version = "{app_ver}"\n'
+            "headless = true\n"
+            "udp_port = 7777\n"
+            "max_clients = 64\n"
+            "tick_hz = 60\n"
+            "disable_gpu = true\n"
+            "disable_audio = true\n"
+        )
+        srv_cfg_path = dest / "server.toml"
+        _write_text_file(srv_cfg_path, server_toml)
+        artifacts.append(str(srv_cfg_path))
+        start_sh = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"\n'
+            'export LD_LIBRARY_PATH="$HERE/lib:${LD_LIBRARY_PATH:-}"\n'
+            "export FLINT_HEADLESS=1\n"
+            "export FLINT_NO_GPU=1\n"
+            "export FLINT_NO_AUDIO=1\n"
+            f'exec "$HERE/bin/{slug}" --headless --config "$HERE/server.toml" "$@"\n'
+        )
+        start_sh_path = dest / "start-server.sh"
+        _write_text_file(start_sh_path, start_sh, executable=True)
+        artifacts.append(str(start_sh_path))
+        bin_sha256 = ""
+        staged_bin_path = srv_bin_dir / slug
+        if staged_bin_path.is_file():
+            bin_sha256 = hashlib.sha256(staged_bin_path.read_bytes()).hexdigest()
+        manifest = {
+            "target": "server",
+            "name": kebab,
+            "version": app_ver,
+            "headless": True,
+            "executable": f"bin/{slug}",
+            "binary_staged": payload["binary_staged"],
+            "binary_sha256": bin_sha256,
+            "libs_bundled": len(payload["libs_bundled"]),
+            "flpk_staged": payload["flpk_staged"],
+            "config": srv_cfg_path.name,
+            "launcher": start_sh_path.name,
+            "dry_run": dry_run,
+            "commands": commands,
+        }
+        mpath = dest / "server-manifest.json"
+        _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
+        artifacts.append(str(mpath))
+        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+
+    # itch — builds a complete dual HTML5 (WebGPU+WASM+PWA) + Linux bundle & zips both for itch.io / butler
+    itch_toml = (
+        "[[actions]]\n"
+        f'name = "play"\n'
+        f'path = "run.sh"\n'
+        'platform = "linux"\n\n'
+        "[[actions]]\n"
+        'name = "web"\n'
+        'path = "web/index.html"\n'
+        'scope = "profile:me"\n'
+    )
+    itch_path = dest / ".itch.toml"
+    _write_text_file(itch_path, itch_toml)
+    artifacts.append(str(itch_path))
+
+    butler_target = f"{itch_user}/{itch_game}" if (itch_user and itch_game) else f"<user>/{kebab}"
+    channels = ["html5", "linux"] if itch_channel == "both" else [itch_channel]
+
+    html5_dir = dest / "web"
+    html5_zip = dest / f"{kebab}-{app_ver}-html5.zip"
+    html5_zip_built = False
+    if "html5" in channels:
+        web_rep = publish_project(
+            "web",
+            project_dir=proj,
+            out_dir=html5_dir,
+            name=raw_name,
+            app_id=resolved_app_id,
+            version=app_ver,
+            dry_run=dry_run,
+            hosted=hosted,
+            pwa=True,
+            scene_bin=scene_bin,
+            entry_file=entry_file,
+            og_image=og_image,
+            og_description=og_description,
+            og_url=og_url,
+            ghost=ghost,
+            audio_wasm=audio_wasm,
+            world_wasm=world_wasm,
+            custom_wgsl=custom_wgsl,
+            room=room,
+            relay=relay,
+            root=root,
+        )
+        commands.extend(web_rep.get("commands", []))
+        executed.extend(web_rep.get("executed", []))
+        if not dry_run and (html5_dir / "index.html").is_file():
+            with zipfile.ZipFile(html5_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for file_path in sorted(html5_dir.rglob("*")):
+                    if file_path.is_file():
+                        zf.write(file_path, arcname=file_path.relative_to(html5_dir).as_posix())
+            html5_zip_built = True
+            artifacts.append(str(html5_zip))
+        artifacts.append(str(html5_dir / "index.html"))
+
+    linux_dir = dest / "linux"
+    linux_zip = dest / f"{kebab}-{app_ver}-linux.zip"
+    linux_zip_built = False
+    if "linux" in channels:
+        (linux_dir / "bin").mkdir(parents=True, exist_ok=True)
+        (linux_dir / "lib").mkdir(parents=True, exist_ok=True)
+        linux_itch_toml = (
+            "[[actions]]\n"
+            'name = "play"\n'
+            'path = "run.sh"\n'
+            'platform = "linux"\n'
+        )
+        _write_text_file(linux_dir / ".itch.toml", linux_itch_toml)
+        run_sh = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"\n'
+            'export LD_LIBRARY_PATH="$HERE/lib:${LD_LIBRARY_PATH:-}"\n'
+            f'exec "$HERE/bin/{slug}" "$@"\n'
+        )
+        run_sh_path = linux_dir / "run.sh"
+        _write_text_file(run_sh_path, run_sh, executable=True)
+        payload = _stage_native_release_payload(
+            proj, slug, kebab, proj_sec, entry_file,
+            linux_dir / "bin", linux_dir / "lib", linux_dir,
+            root, dry_run, commands, executed,
+            symbols_dir=symbols_dir,
+        )
+        staged_bin = payload["binary_staged"]
+        linux_manifest_txt = (
+            f"name={kebab}\n"
+            f"version={app_ver}\n"
+            f"platform=linux\n"
+            f"entrypoint=bin/{slug}\n"
+            f"binary_staged={'true' if staged_bin else 'false'}\n"
+            f"libs_bundled={len(payload['libs_bundled'])}\n"
+            f"flpk_staged={'true' if payload['flpk_staged'] else 'false'}\n"
+        )
+        _write_text_file(linux_dir / "MANIFEST.txt", linux_manifest_txt)
+        artifacts.append(str(run_sh_path))
+        if not dry_run:
+            with zipfile.ZipFile(linux_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for file_path in sorted(linux_dir.rglob("*")):
+                    if file_path.is_file():
+                        zf.write(file_path, arcname=file_path.relative_to(linux_dir).as_posix())
+            linux_zip_built = True
+            artifacts.append(str(linux_zip))
+
+    butler_cmds: List[List[str]] = []
+    for ch in channels:
+        if ch == "html5":
+            push_src = str(html5_zip if html5_zip_built else html5_dir)
+        elif ch == "linux":
+            push_src = str(linux_zip if linux_zip_built else linux_dir)
+        else:
+            push_src = str(dest)
+        cmd = ["butler", "push", push_src, f"{butler_target}:{ch}", "--userversion", app_ver]
+        butler_cmds.append(cmd)
+        commands.append(cmd)
+
+    if not dry_run and itch_user and itch_game and shutil.which("butler"):
+        for c in butler_cmds:
+            res = subprocess.run(c, capture_output=True, text=True, check=False)
+            executed.append({"cmd": c, "returncode": res.returncode})
+
+    manifest = {
+        "target": "itch",
+        "name": kebab,
+        "title": title,
+        "version": app_ver,
+        "itch_toml": itch_path.name,
+        "channels": channels,
+        "butler_target": butler_target,
+        "html5_dir": "web" if "html5" in channels else "",
+        "html5_zip": html5_zip.name if html5_zip_built else "",
+        "linux_dir": "linux" if "linux" in channels else "",
+        "linux_zip": linux_zip.name if linux_zip_built else "",
+        "dry_run": dry_run,
+        "commands": commands,
+    }
+    mpath = dest / "itch-manifest.json"
+    _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
+    artifacts.append(str(mpath))
+    return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+
+
+COMMERCIAL_SAFE_LICENSES = frozenset({"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "CC-BY-4.0", "ISC", "Unlicense"})
+
+BUILTIN_MODEL_REGISTRY: List[Dict[str, Any]] = [
+    {
+        "id": "motionbricks-soma-v6",
+        "filename": "mmm_v6_soma_fp32.onnx",
+        "license": "Apache-2.0",
+        "commercial_safe": True,
+        "subsystem": "flint.ml.motionbricks",
+        "sha256": "",
+    },
+    {
+        "id": "rgbmocap-pose-v1",
+        "filename": "rgbmocap_pose.onnx",
+        "license": "MIT",
+        "commercial_safe": True,
+        "subsystem": "flint.ml.rgbmocap",
+        "sha256": "",
+    },
+    {
+        "id": "gemx-monocular-v1",
+        "filename": "gemx_soma.onnx",
+        "license": "Non-Commercial-Research",
+        "commercial_safe": False,
+        "subsystem": "flint.ml.gemx",
+        "sha256": "",
+    },
+]
+
+
+def inspect_models_registry(
+    models_dir: Optional[Path] = None,
+    *,
+    require_commercial: bool = False,
+    root: Path = ROOT,
+) -> Dict[str, Any]:
+    """Lists ML models, computes SHA-256 digests for present weights, and validates commercial licenses."""
+    mdir = (models_dir if models_dir is not None else (root / "models")).resolve()
+    entries: List[Dict[str, Any]] = []
+    violations: List[str] = []
+    seen_files: set[str] = set()
+    for spec in BUILTIN_MODEL_REGISTRY:
+        fpath = mdir / spec["filename"]
+        present = fpath.is_file()
+        digest = hashlib.sha256(fpath.read_bytes()).hexdigest() if present else ""
+        expected = spec.get("sha256", "")
+        sha_ok = (not expected) or (digest == expected)
+        lic = spec["license"]
+        commercial_ok = lic in COMMERCIAL_SAFE_LICENSES
+        if require_commercial and present and not commercial_ok:
+            violations.append(f"{spec['id']} ({lic})")
+        entries.append({
+            "id": spec["id"],
+            "filename": spec["filename"],
+            "present": present,
+            "sha256": digest,
+            "sha256_ok": sha_ok,
+            "license": lic,
+            "commercial_safe": commercial_ok,
+            "subsystem": spec["subsystem"],
+        })
+        seen_files.add(spec["filename"])
+
+    # Also inspect any custom models/*.json manifests in `models_dir`
+    if mdir.is_dir():
+        for mf in sorted(mdir.glob("*.model.json")):
+            try:
+                data = json.loads(mf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            fname = str(data.get("filename", ""))
+            if not fname or fname in seen_files:
+                continue
+            fpath = mdir / fname
+            present = fpath.is_file()
+            digest = hashlib.sha256(fpath.read_bytes()).hexdigest() if present else ""
+            expected = str(data.get("sha256", ""))
+            sha_ok = (not expected) or (digest == expected)
+            lic = str(data.get("license", "UNKNOWN"))
+            commercial_ok = lic in COMMERCIAL_SAFE_LICENSES
+            if require_commercial and (not commercial_ok or not sha_ok):
+                violations.append(f"{data.get('id', fname)} (license={lic}, sha_ok={sha_ok})")
+            entries.append({
+                "id": str(data.get("id", mf.stem)),
+                "filename": fname,
+                "present": present,
+                "sha256": digest,
+                "sha256_ok": sha_ok,
+                "license": lic,
+                "commercial_safe": commercial_ok,
+                "subsystem": str(data.get("subsystem", "custom")),
+            })
+            seen_files.add(fname)
+
+    ok = (len(violations) == 0) and all(e["sha256_ok"] for e in entries)
+    return {
+        "ok": ok,
+        "models_dir": str(mdir),
+        "require_commercial": require_commercial,
+        "models": entries,
+        "violations": violations,
+    }
+
+
+_MOJO_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+(flint(?:\.[A-Za-z0-9_]+)*)", re.MULTILINE)
+_MOJO_REL_IMPORT_RE = re.compile(r"^\s*from\s+(\.+)([A-Za-z0-9_.]*)", re.MULTILINE)
+_MOJO_FROM_IMPORT_RE = re.compile(
+    r"^[ \t]*from[ \t]+(\.+[A-Za-z0-9_.]*|flint(?:\.[A-Za-z0-9_]+)*)[ \t]+import[ \t]+"
+    r"(?:\(([^)]*)\)|([^\n#;]+))",
+    re.MULTILINE,
+)
+
+
+def _extract_imported_names(raw_names: str) -> List[str]:
+    names: List[str] = []
+    cleaned_lines = [line.split("#", 1)[0] for line in raw_names.splitlines()]
+    joined = " ".join(cleaned_lines)
+    for item in joined.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        if " as " in tok:
+            tok = tok.split(" as ", 1)[0].strip()
+        if re.fullmatch(r"[A-Za-z0-9_]+", tok):
+            names.append(tok)
+    return names
+
+
+def _collect_transitive_flint_deps(entry: Path, src_root: Path) -> List[Path]:
+    seen: set[Path] = set()
+    stack: List[Path] = [entry]
+    deps: List[Path] = []
+    while stack:
+        cur = stack.pop()
+        if cur in seen or not cur.is_file():
+            continue
+        seen.add(cur)
+        deps.append(cur)
+        try:
+            txt = cur.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        clean_txt = "\n".join(line.split("#", 1)[0] for line in txt.splitlines())
+        for m in _MOJO_IMPORT_RE.finditer(clean_txt):
+            parts = m.group(1).split(".")
+            cands = [
+                src_root.joinpath(*parts).with_suffix(".mojo"),
+                src_root.joinpath(*parts, "__init__.mojo"),
+            ]
+            if len(parts) > 1:
+                cands.extend([
+                    src_root.joinpath(*parts[:-1]).with_suffix(".mojo"),
+                    src_root.joinpath(*parts[:-1], "__init__.mojo"),
+                ])
+            for cand in cands:
+                if cand.is_file() and cand not in seen:
+                    stack.append(cand)
+        for m in _MOJO_REL_IMPORT_RE.finditer(clean_txt):
+            dots = len(m.group(1))
+            base = cur.parent
+            for _ in range(dots - 1):
+                base = base.parent
+            rel_mod = m.group(2)
+            parts = [p for p in rel_mod.split(".") if p] if rel_mod else []
+            for cand in (
+                base.joinpath(*parts).with_suffix(".mojo") if parts else base / "__init__.mojo",
+                base.joinpath(*parts, "__init__.mojo"),
+            ):
+                if cand.is_file() and cand not in seen:
+                    stack.append(cand)
+        for m in _MOJO_FROM_IMPORT_RE.finditer(clean_txt):
+            mod = m.group(1)
+            raw_names = m.group(2) if m.group(2) is not None else (m.group(3) or "")
+            names = _extract_imported_names(raw_names)
+            if not names:
+                continue
+            if mod.startswith("."):
+                dots = len(mod) - len(mod.lstrip("."))
+                rel_mod = mod[dots:]
+                base = cur.parent
+                for _ in range(dots - 1):
+                    base = base.parent
+                parts = [p for p in rel_mod.split(".") if p] if rel_mod else []
+                pkg_dir = base.joinpath(*parts) if parts else base
+            else:
+                pkg_dir = src_root.joinpath(*mod.split("."))
+            for name in names:
+                for cand in (
+                    pkg_dir / f"{name}.mojo",
+                    pkg_dir / name / "__init__.mojo",
+                ):
+                    if cand.is_file() and cand not in seen:
+                        stack.append(cand)
+    return deps
+
+
+def _run_mojo_tool(
+    argv: Sequence[str],
+    *,
+    name: str,
+    description: str,
+    actions: Sequence[str],
+    tool_src_name: str,
+    bin_name: str,
+    dep_sources: Sequence[Path] = (),
+    require_path: bool = False,
+    path_help: str = "Target input file.",
+) -> int:
+    """Shared incremental builder & runner for Pure-Mojo CLI tools (`charpipe`..`video`)."""
+    p = argparse.ArgumentParser(
+        prog=f"flint {name}",
+        description=description,
+        allow_abbrev=False,
+    )
+    p.add_argument("action", choices=tuple(actions))
+    if require_path:
+        p.add_argument("path", help=path_help)
+    p.add_argument("--dry-run", action="store_true", help="Print build & invocation commands without running.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(argv)
+
+    tool_src = ROOT / "tools" / tool_src_name
+    tool_bin = ROOT / "build" / bin_name
+    mojo_bin, _mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin, "build", str(tool_src), "-o", str(tool_bin),
+        "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+    ]
+    run_args = [args.action, args.path, *extra] if require_path else [args.action, *extra]
+    run_cmd = [str(tool_bin), *run_args]
+    if args.dry_run:
+        payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        print(json.dumps(payload, indent=2) if args.json else f"[flint {name}] dry-run: {' '.join(run_cmd)}")
+        return 0
+    transitive_deps = _collect_transitive_flint_deps(tool_src, ROOT / "src")
+    watched = [tool_src, *dep_sources, *transitive_deps]
+    newest_mtime = max((s.stat().st_mtime for s in watched if s.is_file()), default=0.0)
+    if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
+        tool_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
+        if bres.returncode != 0:
+            return bres.returncode
+    rres = subprocess.run(run_cmd, env=_mojo_env, check=False)
+    return rres.returncode
+
+
+def _cmd_charpipe(argv: Sequence[str]) -> int:
+    """Zero-Blender Pure-Mojo 3D character pipeline CLI (`check`, `align`, `weights`, `socket`, `handle-check`, `repair`)."""
+    if argv and argv[0] == "auto-rig":
+        from asset_authoring.rig import main as auto_rig
+        return auto_rig(argv[1:])
+    return _run_mojo_tool(
+        argv,
+        name="charpipe",
+        description="Character refinement and QA. Use flint charpipe auto-rig --help for UniRig and geodesic weight comparison.",
+        actions=("check", "align", "weights", "socket", "handle-check", "repair"),
+        tool_src_name="charpipe_tool.mojo",
+        bin_name="flint-charpipe",
+        require_path=True,
+        path_help="Target .glb character, weapon, or animation file.",
+    )
+
+
+def _cmd_vfx(argv: Sequence[str]) -> int:
+    """Pure-Mojo executable `.flvfx` Effect-Tree CLI (`presets`, `export`, `validate`, `recombine`, `eval`, `bench`)."""
+    return _run_mojo_tool(
+        argv,
+        name="vfx",
+        description="Pure-Mojo `.flvfx` executable Effect-Tree presets, validation, recombination, compilation & VFX-Bench QA.",
+        actions=("presets", "export", "validate", "recombine", "eval", "bench"),
+        tool_src_name="vfx_tool.mojo",
+        bin_name="flint-vfx",
+        dep_sources=list((ROOT / "src" / "flint" / "vfx").glob("*.mojo")),
+    )
+
+
+def _cmd_studies(argv: Sequence[str]) -> int:
+    """Pure-Mojo procedural graphics studies CLI (`list`, `bake`, `qa`, `wind-check`, `export-glsl`)."""
+    return _run_mojo_tool(
+        argv,
+        name="studies",
+        description="Pure-Mojo microstructure PBR baking, SDF sculpt Lipschitz QA & exact-Jacobian wind checks.",
+        actions=("list", "bake", "qa", "wind-check", "export-glsl"),
+        tool_src_name="studies_tool.mojo",
+        bin_name="flint-studies",
+        dep_sources=(
+            ROOT / "src" / "flint" / "procedural" / "wind_deform.mojo",
+            ROOT / "src" / "flint" / "procedural" / "sdf_sculpt.mojo",
+            ROOT / "src" / "flint" / "procedural" / "sdf_qa.mojo",
+            ROOT / "src" / "flint" / "procedural" / "micro_materials.mojo",
+            ROOT / "src" / "flint" / "procedural" / "sdf.mojo",
+        ),
+    )
+
+
+def _cmd_visualize(argv: Sequence[str]) -> int:
+    """Pure-Mojo interactive 3D CAD cutaway & tactile explainer CLI (`presets`, `route`, `qa`, `export-html`)."""
+    return _run_mojo_tool(
+        argv,
+        name="visualize",
+        description="Pure-Mojo 3D CAD cutaways, Dim & Illuminate Director, QA gate & offline HTML5 explainer exporter.",
+        actions=("presets", "route", "qa", "export-html"),
+        tool_src_name="visualize_tool.mojo",
+        bin_name="flint-visualize",
+        dep_sources=(
+            ROOT / "src" / "flint" / "procedural" / "cad_kit.mojo",
+            ROOT / "src" / "flint" / "studio" / "explainer.mojo",
+            ROOT / "src" / "flint" / "studio" / "explainer_html.mojo",
+            ROOT / "src" / "flint" / "studio" / "explainer_qa.mojo",
+        ),
+    )
+
+
+def _cmd_cad(argv: Sequence[str]) -> int:
+    """Pure-Mojo B-Rep CAD kernel & ISO 10303-21 STEP CLI (`presets`, `measure`, `validate`, `boolean`, `export-step`)."""
+    return _run_mojo_tool(
+        argv,
+        name="cad",
+        description="Pure-Mojo exact B-Rep solids, planar BSP booleans, queries & ISO 10303-21 STEP AP214 export.",
+        actions=("presets", "measure", "validate", "boolean", "export-step"),
+        tool_src_name="cad_tool.mojo",
+        bin_name="flint-cad",
+        dep_sources=(
+            ROOT / "src" / "flint" / "procedural" / "brep.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep_query.mojo",
+            ROOT / "src" / "flint" / "procedural" / "step_export.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep_assembly.mojo",
+        ),
+    )
+
+
+def _cmd_rig(argv: Sequence[str]) -> int:
+    """Pure-Mojo headless rigging, kinematics, exact inertia & 8-frame contact-sheet CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="rig",
+        description="Pure-Mojo Rig-Pipe DSL, SDLS/FABRIK IK, Blow & Binstock inertia & zero-GPU 8-frame contact-sheet PNG renderer.",
+        actions=("spec", "eval", "inertia", "contact-sheet"),
+        tool_src_name="rig_tool.mojo",
+        bin_name="flint-rig",
+        dep_sources=(
+            ROOT / "src" / "flint" / "physics" / "poly_inertia.mojo",
+            ROOT / "src" / "flint" / "physics" / "rca_ccd.mojo",
+            ROOT / "src" / "flint" / "anim" / "inertialize.mojo",
+            ROOT / "src" / "flint" / "anim" / "jacobian_ik.mojo",
+            ROOT / "src" / "flint" / "anim" / "rig_pipe.mojo",
+        ),
+    )
+
+
+def _cmd_game(argv: Sequence[str]) -> int:
+    """Pure-Mojo dual Human/RL AgentEnv verifier & AI Practice Arena CLI (`list`, `verify`, `arena`)."""
+    return _run_mojo_tool(
+        argv,
+        name="game",
+        description="Pure-Mojo Game-Anything harness verifier (`controls`/`determinism`/`solvability`) & AI Practice Arena.",
+        actions=("list", "verify", "arena"),
+        tool_src_name="game_env_tool.mojo",
+        bin_name="flint-game",
+        dep_sources=(
+            ROOT / "src" / "flint" / "ai" / "agent_env.mojo",
+            ROOT / "src" / "flint" / "ai" / "learning_envs.mojo",
+            ROOT / "src" / "flint" / "ai" / "game_verify.mojo",
+            ROOT / "src" / "flint" / "ai" / "arena.mojo",
+        ),
+    )
+
+
+def _cmd_meshqa(argv: Sequence[str]) -> int:
+    """Pure-Mojo Mesh QA, Auto-Repair, 13 Expert 3D Prompts, Real-World Scale & MCP Auth CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="meshqa",
+        description="Pure-Mojo Mesh Quality / 3D-Print Checker, Auto-Repair, Expert 3D Prompts, Scale Registry & HMAC-SHA256 MCP Auth.",
+        actions=("analyze", "repair", "prompts", "scale", "auth-test"),
+        tool_src_name="meshqa_tool.mojo",
+        bin_name="flint-meshqa",
+        dep_sources=(
+            ROOT / "src" / "flint" / "devtools" / "mcp_auth.mojo",
+            ROOT / "src" / "flint" / "procedural" / "mesh_quality.mojo",
+            ROOT / "src" / "flint" / "studio" / "expert_prompts.mojo",
+        ),
+    )
+
+
+def _cmd_pbr(argv: Sequence[str]) -> int:
+    """Pure-Mojo 50-Material Exact-Periodic PBR Atlas, 6-Channel Weathering, HeightLerp Blend & Verifier CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="pbr",
+        description="Pure-Mojo Exact-Periodic PBR Atlas (`list`/`search`/`recommend`/`synth`/`blend`/`verify`/`export-llms`).",
+        actions=("list", "search", "recommend", "synth", "blend", "verify", "export-llms"),
+        tool_src_name="pbr_tool.mojo",
+        bin_name="flint-pbr",
+        dep_sources=(
+            ROOT / "src" / "flint" / "procedural" / "pbr_catalog.mojo",
+            ROOT / "src" / "flint" / "procedural" / "pbr_weather.mojo",
+            ROOT / "src" / "flint" / "procedural" / "pbr_blend.mojo",
+            ROOT / "src" / "flint" / "procedural" / "pbr_atlas.mojo",
+        ),
+    )
+
+
+def _cmd_bench3d(argv: Sequence[str]) -> int:
+    """Pure-Mojo BLIP-3D Reference 3D Benchmark Scorer (`CD`/`F@0.01`/`F@0.05`/`NC`), Unified 3-in-1 Conditioning & Leak Guard CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="bench3d",
+        description="Pure-Mojo 3D Shape Benchmark Scorer (`score`/`cond-demo`/`dedup-check`).",
+        actions=("score", "cond-demo", "dedup-check"),
+        tool_src_name="bench3d_tool.mojo",
+        bin_name="flint-bench3d",
+        dep_sources=(
+            ROOT / "src" / "flint" / "ml" / "blip3d_cond.mojo",
+            ROOT / "src" / "flint" / "procedural" / "mesh_benchmark.mojo",
+            ROOT / "src" / "flint" / "assets" / "asset_card.mojo",
+        ),
+    )
+
+
+def _cmd_dxf(argv: Sequence[str]) -> int:
+    """Pure-Mojo ASCII DXF Inspector, Revision Diff + Revision Clouds, B-Rep Extruder & Offline CAD HTML Viewer."""
+    return _run_mojo_tool(
+        argv,
+        name="dxf",
+        description="Pure-Mojo MLightCAD-style DXF CLI (`inspect`/`export`/`diff`/`extrude`/`viewer`).",
+        actions=("inspect", "export", "diff", "extrude", "viewer"),
+        tool_src_name="dxf_tool.mojo",
+        bin_name="flint-dxf",
+        dep_sources=(
+            ROOT / "src" / "flint" / "procedural" / "dxf.mojo",
+            ROOT / "src" / "flint" / "procedural" / "dxf_diff.mojo",
+            ROOT / "src" / "flint" / "studio" / "dxf_html.mojo",
+        ),
+    )
+
+
+def _cmd_video(argv: Sequence[str]) -> int:
+    """Pure-Mojo Programmatic Video Renderer CLI (`presets`, `render` -> `.gif`/`.y4m`/`.wav`/`.svg`/preview `.html`)."""
+    return _run_mojo_tool(
+        argv,
+        name="video",
+        description="Pure-Mojo FFrames-style programmatic video renderer (`presets`/`render`).",
+        actions=("presets", "render"),
+        tool_src_name="video_tool.mojo",
+        bin_name="flint-video",
+        dep_sources=(
+            ROOT / "src" / "flint" / "studio" / "video_timeline.mojo",
+            ROOT / "src" / "flint" / "studio" / "video_canvas.mojo",
+            ROOT / "src" / "flint" / "studio" / "video_render.mojo",
+            ROOT / "src" / "flint" / "studio" / "mp4_muxer.mojo",
+            ROOT / "src" / "flint" / "sketch" / "stage_capture.mojo",
+            ROOT / "src" / "flint" / "assets" / "json_write.mojo",
+            ROOT / "src" / "flint" / "platform" / "os.mojo",
+        ),
+    )
+
+
+def _cmd_vmesh(argv: Sequence[str]) -> int:
+    """Pure-Mojo Virtual-Mesh Cluster-Group DAG Builder, 3D-Hilbert `.flvm` Packer & Streaming Cut CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="vmesh",
+        description="Pure-Mojo Nanite-style virtual-mesh DAG builder, 3D-Hilbert `.flvm` packer & 1-pixel cut simulator (`build`/`inspect`/`cut`).",
+        actions=("build", "inspect", "cut"),
+        tool_src_name="vmesh_tool.mojo",
+        bin_name="flint-vmesh",
+        dep_sources=(
+            ROOT / "src" / "flint" / "assets" / "virtual_mesh_dag.mojo",
+            ROOT / "src" / "flint" / "assets" / "virtual_mesh_pack.mojo",
+            ROOT / "src" / "flint" / "render" / "virtual_mesh_stream.mojo",
+        ),
+    )
+
+
+def _cmd_reel(argv: Sequence[str]) -> int:
+    """Pure-Mojo 3D Product Render-Reel, Staged Exploded View & Edge-Unmixing Motion Prep CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="reel",
+        description="Pure-Mojo 3D render-reel generator, beat-sheet analyzer, staged exploded view, chroma alpha keyer & loop checker.",
+        actions=("presets", "render", "explode", "analyze-beats", "key-alpha", "loop-check"),
+        tool_src_name="reel_tool.mojo",
+        bin_name="flint-reel",
+        dep_sources=(
+            ROOT / "src" / "flint" / "studio" / "render_reel.mojo",
+            ROOT / "src" / "flint" / "studio" / "exploded_view.mojo",
+            ROOT / "src" / "flint" / "studio" / "motion_prep.mojo",
+        ),
+    )
+
+
+def _cmd_sfm(argv: Sequence[str]) -> int:
+    """Pure-Mojo COLMAP / TUM SfM Trajectory I/O, Keyframe SLERP & Adaptive Loop Refiner CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="sfm",
+        description="Pure-Mojo commercial-safe COLMAP/TUM pose I/O, keyframe SLERP interpolation & adaptive bundle refinement.",
+        actions=("inspect-tum", "inspect-colmap", "interp", "refine-demo"),
+        tool_src_name="sfm_tool.mojo",
+        bin_name="flint-sfm",
+        dep_sources=(
+            ROOT / "src" / "flint" / "assets" / "sfm_io.mojo",
+            ROOT / "src" / "flint" / "procedural" / "loop_bundle.mojo",
+        ),
+    )
+
+
+def _cmd_plan(argv: Sequence[str]) -> int:
+    """Pure-Mojo Parametric Floorplan, 3-Tier Spatial Audit, DXF Readback & 3D Greybox CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="plan",
+        description="Pure-Mojo commercial-safe floorplan area-balance audit, layered DXF readback, SVG/HTML reports & 3D greybox extrusion.",
+        actions=("presets", "validate", "export", "extrude-3d"),
+        tool_src_name="plan_tool.mojo",
+        bin_name="flint-plan",
+        dep_sources=(
+            ROOT / "src" / "flint" / "procedural" / "floorplan.mojo",
+            ROOT / "src" / "flint" / "procedural" / "dxf.mojo",
+        ),
+    )
+
+
+def _cmd_impostor(argv: Sequence[str]) -> int:
+    """Pure-Mojo Hemi-Octahedral Parallax Impostor, Fluvial Erosion & 8-Biome Forest CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="impostor",
+        description="Pure-Mojo hemi-octahedral impostor baker/ray-marcher, Braun-Willett fluvial erosion & 8-biome forest succession.",
+        actions=("bake", "eval", "erode", "grow-forest", "export-glsl"),
+        tool_src_name="impostor_tool.mojo",
+        bin_name="flint-impostor",
+        dep_sources=(
+            ROOT / "src" / "flint" / "render" / "octa_impostor.mojo",
+            ROOT / "src" / "flint" / "procedural" / "fluvial_erosion.mojo",
+            ROOT / "src" / "flint" / "procedural" / "forest_succession.mojo",
+        ),
+    )
+
+
+def _cmd_city(argv: Sequence[str]) -> int:
+    """Pure-Mojo GIS/PLATEAU City World, Twilight Skyline, Spline Flyover & Sunset Clouds CLI."""
+    if argv and argv[0] in ("reconstruct", "evolve", "evaluate", "pack"):
+        from city_reconstruction.runner import main as reconstruct
+        return reconstruct(argv)
+    return _run_mojo_tool(
+        argv,
+        name="city",
+        description="Pure-Mojo GeoJSON/CityGML PLATEAU city importer, twilight facades, drone spline flyover, sunset cloud renderer & WebGL2 web exporter.",
+        actions=("import-gis", "build-demo", "flyover", "facade-atlas", "export-clouds-glsl", "web-export", "reconstruct", "evolve", "evaluate", "pack"),
+        tool_src_name="city_tool.mojo",
+        bin_name="flint-city",
+        dep_sources=(
+            ROOT / "src" / "flint" / "assets" / "city_gis.mojo",
+            ROOT / "src" / "flint" / "assets" / "glb_native.mojo",
+            ROOT / "src" / "flint" / "assets" / "gltf_resources.mojo",
+            ROOT / "src" / "flint" / "assets" / "gltf_uv.mojo",
+            ROOT / "src" / "flint" / "assets" / "draco.mojo",
+            ROOT / "src" / "flint" / "assets" / "webp.mojo",
+            ROOT / "src" / "flint" / "assets" / "jpeg.mojo",
+            ROOT / "src" / "flint" / "assets" / "image.mojo",
+            ROOT / "src" / "flint" / "assets" / "ktx2.mojo",
+            ROOT / "src" / "flint" / "assets" / "glb_writer.mojo",
+            ROOT / "src" / "flint" / "assets" / "json.mojo",
+            ROOT / "src" / "flint" / "assets" / "json_write.mojo",
+            ROOT / "src" / "flint" / "assets" / "mesh_builder.mojo",
+            ROOT / "src" / "flint" / "assets" / "model.mojo",
+            ROOT / "src" / "flint" / "assets" / "manifest.mojo",
+            ROOT / "src" / "flint" / "devtools" / "safe_fs.mojo",
+            ROOT / "src" / "flint" / "platform" / "os.mojo",
+            ROOT / "src" / "flint" / "procedural" / "urban_twilight.mojo",
+            ROOT / "src" / "flint" / "camera" / "spline_sequencer.mojo",
+            ROOT / "src" / "flint" / "render" / "sunset_clouds.mojo",
+            ROOT / "src" / "flint" / "render" / "city_web_export.mojo",
+            ROOT / "src" / "flint" / "sketch" / "stage_capture.mojo",
+            ROOT / "src" / "flint" / "studio" / "video_render.mojo",
+            ROOT / "src" / "flint" / "studio" / "mp4_muxer.mojo",
+        ),
+    )
+
+
+def _cmd_models(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="flint models", description="List, SHA-256 verify, and license-audit Flint ML models.")
+    p.add_argument("action", nargs="?", default="list", choices=("list", "verify", "check-license"))
+    p.add_argument("--models-dir", type=Path, default=None, help="Directory containing model weights & *.model.json manifests.")
+    p.add_argument("--commercial-only", action="store_true", help="Fail if any present model has a non-commercial license.")
+    p.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    args = p.parse_args(argv)
+    req_comm = args.commercial_only or (args.action == "check-license")
+    report = inspect_models_registry(args.models_dir, require_commercial=req_comm, root=ROOT)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"[flint models:{args.action}] dir={report['models_dir']} ok={report['ok']}")
+        for m in report["models"]:
+            st = "PRESENT" if m["present"] else "absent "
+            comm = "commercial-safe" if m["commercial_safe"] else "NON-COMMERCIAL"
+            print(f"  - {m['id']:<24} [{st}] {m['license']:<24} ({comm})")
+        if report["violations"]:
+            print("  VIOLATIONS: " + ", ".join(report["violations"]))
+    return 0 if report["ok"] else 1
+
+
+def _cmd_publish(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="flint publish",
+        description="Multi-target publisher for WebGL2/WASM, Steam Deck, AppImage, Flatpak, and itch.io.",
+    )
+    p.add_argument("target", choices=PUBLISH_TARGETS, help="Target platform to publish.")
+    p.add_argument("--project", "-p", type=Path, default=Path("."), help="Project directory (default: .).")
+    p.add_argument("--out", "-o", type=Path, default=None, help="Output artifact directory.")
+    p.add_argument("--name", default="", help="Override application name.")
+    p.add_argument("--app-id", default="", help="Reverse-DNS application ID (e.g. org.flintengine.myapp).")
+    p.add_argument("--version", default="", help="Override application version.")
+    p.add_argument("--dry-run", action="store_true", help="Emit manifests/scripts and print commands without pushing.")
+    p.add_argument("--single-file", action="store_true", help="For web: single offline HTML instead of hosted streaming.")
+    p.add_argument("--pwa", action="store_true", help="For web: also emit PWA manifest.webmanifest, offline sw.js, and IndexedDB inventory_save bridge.")
+    p.add_argument("--scene", type=Path, default=None, help="For web: pre-baked scene.bin to bundle.")
+    p.add_argument("--entry", type=Path, default=None, help="For web: sketch entry .mojo file.")
+    p.add_argument("--og-image", default="", help="For web: OpenGraph preview PNG path or URL.")
+    p.add_argument("--og-description", default="", help="For web: OpenGraph description.")
+    p.add_argument("--og-url", default="", help="For web: canonical OpenGraph URL.")
+    p.add_argument("--ghost", default="", help="For web: optional .flrp file or #ghost= token for embed snippet.")
+    p.add_argument("--audio-wasm", type=Path, default=None, help="For web: optional compiled wasm32 AudioWorklet .wasm module.")
+    p.add_argument("--world-wasm", type=Path, default=None, help="For web: optional compiled wasm32 6-DOF WorldRuntime .wasm module.")
+    p.add_argument("--custom-wgsl", type=Path, default=None, help="For web: optional WGSL custom surface shader snippet.")
+    p.add_argument("--room", default="", help="For web: optional 6-char crossplay room code.")
+    p.add_argument("--relay", default="", help="For web: optional WebSocket relay URL.")
+    p.add_argument("--deploy", default="none", choices=("none", "gh-pages", "cloudflare"), help="Optional web deploy target.")
+    p.add_argument("--ssh", default="", help="For steamdeck: SSH destination (e.g. deck@steamdeck).")
+    p.add_argument("--remote-dir", default="", help="For steamdeck: remote deployment directory.")
+    p.add_argument("--resolution", default="1280x800", help="For steamdeck: Gamescope resolution (default 1280x800).")
+    p.add_argument("--itch-user", default="", help="For itch: itch.io username.")
+    p.add_argument("--itch-game", default="", help="For itch: itch.io game slug.")
+    p.add_argument("--channel", default="both", choices=("html5", "linux", "both"), help="For itch: publish channel(s).")
+    p.add_argument("--symbols", type=Path, default=None, help="Private symbol archive dir passed to flint.sh package --symbols.")
+    p.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+    args = p.parse_args(argv)
+    try:
+        report = publish_project(
+            args.target,
+            project_dir=args.project,
+            out_dir=args.out,
+            name=args.name,
+            app_id=args.app_id,
+            version=args.version,
+            dry_run=args.dry_run,
+            hosted=not args.single_file,
+            pwa=args.pwa or (args.target == "pwa"),
+            scene_bin=args.scene,
+            entry_file=args.entry,
+            og_image=args.og_image,
+            og_description=args.og_description,
+            og_url=args.og_url,
+            ghost=args.ghost,
+            audio_wasm=args.audio_wasm,
+            world_wasm=args.world_wasm,
+            custom_wgsl=args.custom_wgsl,
+            room=args.room,
+            relay=args.relay,
+            deploy=args.deploy,
+            ssh_target=args.ssh,
+            remote_dir=args.remote_dir,
+            resolution=args.resolution,
+            itch_user=args.itch_user,
+            itch_game=args.itch_game,
+            itch_channel=args.channel,
+            symbols_dir=args.symbols,
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        sys.stderr.write(f"[flint publish] ERROR: {exc}\n")
+        return 1
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"[flint publish:{args.target}] Artifacts written to {report['out_dir']}:")
+        for a in report["artifacts"]:
+            print(f"  + {a}")
+        if report["commands"]:
+            mode = "Planned commands (dry-run)" if args.dry_run else "Commands"
+            print(f"[flint publish:{args.target}] {mode}:")
+            for cmd in report["commands"]:
+                print(f"  $ {' '.join(cmd)}")
+    return 0
+
+
+def _detect_linux_distro() -> str:
+    os_release = Path("/etc/os-release")
+    if not os_release.is_file():
+        return "generic"
+    txt = os_release.read_text(encoding="utf-8", errors="ignore").lower()
+    if any(k in txt for k in ("id=ubuntu", "id=debian", "id_like=debian", "id_like=ubuntu")):
+        return "debian"
+    if any(k in txt for k in ("id=fedora", "id=rhel", "id=centos")):
+        return "fedora"
+    if any(k in txt for k in ("id=arch", "id=steamos", "id=manjaro", "id_like=arch")):
+        return "arch"
+    if "suse" in txt:
+        return "opensuse"
+    return "generic"
+
+
+def _distro_fix_commands(distro: str) -> Dict[str, List[str]]:
+    if distro == "debian":
+        vk = "sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1 vulkan-tools"
+        chrpath_cmd = "sudo apt-get install -y chrpath patchelf"
+    elif distro == "fedora":
+        vk = "sudo dnf install -y mesa-vulkan-drivers vulkan-loader vulkan-tools"
+        chrpath_cmd = "sudo dnf install -y chrpath patchelf"
+    elif distro == "arch":
+        vk = "sudo pacman -S --needed vulkan-icd-loader mesa vulkan-radeon vulkan-intel vulkan-tools"
+        chrpath_cmd = "sudo pacman -S --needed chrpath patchelf"
+    elif distro == "opensuse":
+        vk = "sudo zypper install -y libvulkan1 Mesa-vulkan-device-select vulkan-tools"
+        chrpath_cmd = "sudo zypper install -y chrpath patchelf"
+    else:
+        vk = "Install Mesa Vulkan ICD drivers and libvulkan1 via your system package manager."
+        chrpath_cmd = "Install chrpath (or patchelf) via your system package manager."
+
+    inotify_cmd = (
+        "echo fs.inotify.max_user_watches=524288 | sudo tee /etc/sysctl.d/99-flint-inotify.conf "
+        "&& sudo sysctl -p /etc/sysctl.d/99-flint-inotify.conf"
+    )
+    acp_cmds = [
+        "npm install -g @zed-industries/claude-agent-acp   # Claude ACP agent",
+        "npm install -g @google/gemini-cli                 # Run via: gemini --experimental-acp",
+        "npm install -g @zed-industries/codex-acp          # Codex ACP agent",
+    ]
+    return {
+        "vulkan_icd": [vk],
+        "inotify": [inotify_cmd],
+        "chrpath": [chrpath_cmd],
+        "acp_agents": acp_cmds,
+        "disk_and_cache": [
+            "bash tools/flint.sh clean --cache        # Clear .mojo_cache & crashdb",
+            "bash tools/flint.sh clean --prune-cache  # LRU-prune .mojo_cache to FLINT_MOJO_CACHE_MAX_GB (default 16 GiB)",
+            "bash tools/flint.sh clean --tmp          # Remove stale >24h /tmp/flint-* temp directories",
+        ],
+    }
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for root_dir, _dirs, files in os.walk(path, followlinks=False):
+        for fname in files:
+            fpath = Path(root_dir) / fname
+            try:
+                if not fpath.is_symlink():
+                    total += fpath.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def prune_mojo_cache(
+    root: Path = ROOT,
+    max_gb: float = 16.0,
+    target_ratio: float = 0.75,
+    dry_run: bool = False,
+    clear_all: bool = False,
+    clear_crashdb: bool = True,
+    cache_dir_override: Optional[Path] = None,
+    crashdb_dir_override: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """LRU-prunes or clears `.pixi/envs/default/share/max/cache/.mojo_cache` and `crashdb` dumps."""
+    max_share = root / ".pixi" / "envs" / "default" / "share" / "max"
+    cache_dir = cache_dir_override if cache_dir_override is not None else (max_share / "cache" / ".mojo_cache")
+    crashdb_dir = crashdb_dir_override if crashdb_dir_override is not None else (max_share / "crashdb")
+
+    entries: List[Tuple[float, int, Path]] = []
+    before_bytes = 0
+    if cache_dir.is_dir():
+        for rdir, _dirs, files in os.walk(cache_dir, followlinks=False):
+            for fname in files:
+                fp = Path(rdir) / fname
+                try:
+                    if fp.is_symlink():
+                        continue
+                    st = fp.stat()
+                    before_bytes += st.st_size
+                    entries.append((st.st_mtime, st.st_size, fp))
+                except OSError:
+                    continue
+
+    max_bytes = int(max(0.0, max_gb) * (1024 ** 3))
+    target_bytes = int(max_bytes * max(0.1, min(1.0, target_ratio))) if max_bytes > 0 else 0
+    removed_files = 0
+    reclaimed_bytes = 0
+    pruned = False
+
+    if clear_all and cache_dir.is_dir():
+        pruned = len(entries) > 0
+        for _mtime, sz, fp in entries:
+            reclaimed_bytes += sz
+            removed_files += 1
+            if not dry_run:
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+    elif max_bytes > 0 and before_bytes > max_bytes:
+        pruned = True
+        entries.sort(key=lambda item: item[0])  # oldest mtime first
+        remaining = before_bytes
+        for _mtime, sz, fp in entries:
+            if remaining <= target_bytes:
+                break
+            remaining -= sz
+            reclaimed_bytes += sz
+            removed_files += 1
+            if not dry_run:
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+
+    if not dry_run and pruned and cache_dir.is_dir():
+        for rdir, dirs, _files in os.walk(cache_dir, topdown=False, followlinks=False):
+            for dname in dirs:
+                dp = Path(rdir) / dname
+                try:
+                    dp.rmdir()
+                except OSError:
+                    pass
+
+    crashdb_reclaimed = 0
+    crashdb_removed = 0
+    if clear_crashdb and crashdb_dir.is_dir():
+        for sub in ("completed", "new", "pending", "attachments"):
+            sub_dir = crashdb_dir / sub
+            if not sub_dir.is_dir():
+                continue
+            for rdir, dirs, files in os.walk(sub_dir, topdown=False, followlinks=False):
+                for fname in files:
+                    fp = Path(rdir) / fname
+                    try:
+                        if fp.is_symlink():
+                            continue
+                        sz = fp.stat().st_size
+                        crashdb_reclaimed += sz
+                        crashdb_removed += 1
+                        if not dry_run:
+                            fp.unlink()
+                    except OSError:
+                        continue
+                if not dry_run:
+                    for dname in dirs:
+                        try:
+                            (Path(rdir) / dname).rmdir()
+                        except OSError:
+                            pass
+
+    after_bytes = max(0, before_bytes - reclaimed_bytes)
+    return {
+        "ok": True,
+        "cache_dir": str(cache_dir),
+        "crashdb_dir": str(crashdb_dir),
+        "dry_run": dry_run,
+        "clear_all": clear_all,
+        "max_gb": max_gb,
+        "pruned": pruned or (crashdb_removed > 0),
+        "before_bytes": before_bytes,
+        "after_bytes": after_bytes,
+        "reclaimed_bytes": reclaimed_bytes,
+        "removed_files": removed_files,
+        "crashdb_reclaimed_bytes": crashdb_reclaimed,
+        "crashdb_removed_files": crashdb_removed,
+    }
+
+
+def clean_stale_tmp(
+    max_age_hours: float = 24.0,
+    dry_run: bool = False,
+    tmp_root: Path = Path("/tmp"),
+) -> Dict[str, Any]:
+    """Removes stale `flint-*` / `flint_*` temp entries in `/tmp` owned by the current user."""
+    now = time.time()
+    cutoff = now - max(0.0, max_age_hours) * 3600.0
+    my_uid = os.getuid() if hasattr(os, "getuid") else -1
+    removed_paths: List[str] = []
+    reclaimed_bytes = 0
+    if tmp_root.is_dir():
+        for entry in sorted(tmp_root.iterdir()):
+            name = entry.name
+            if not (name.startswith("flint-") or name.startswith("flint_")):
+                continue
+            try:
+                if entry.is_symlink() or os.path.ismount(entry):
+                    continue
+                st = entry.stat()
+                if my_uid >= 0 and st.st_uid != my_uid:
+                    continue
+                if st.st_mtime > cutoff:
+                    continue
+                sz = _dir_size_bytes(entry) if entry.is_dir() else st.st_size
+                reclaimed_bytes += sz
+                removed_paths.append(str(entry))
+                if not dry_run:
+                    if entry.is_dir():
+                        shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        entry.unlink(missing_ok=True)
+            except OSError:
+                continue
+    return {
+        "ok": True,
+        "tmp_root": str(tmp_root),
+        "dry_run": dry_run,
+        "max_age_hours": max_age_hours,
+        "removed_count": len(removed_paths),
+        "reclaimed_bytes": reclaimed_bytes,
+        "removed_paths": removed_paths,
+    }
+
+
+def _cmd_cache_prune(argv: Sequence[str]) -> int:
+    """Prunes or clears `.mojo_cache`, `crashdb`, and stale `/tmp/flint-*` temporary artifacts."""
+    p = argparse.ArgumentParser(
+        prog="flint cache-prune",
+        description="LRU-prune or clear .mojo_cache, crashdb dumps, and stale /tmp/flint-* directories.",
+    )
+    p.add_argument("--max-gb", type=float, default=float(os.environ.get("FLINT_MOJO_CACHE_MAX_GB", "16")), help="Max .mojo_cache size in GiB before LRU pruning (default: 16; 0 disables auto-prune).")
+    p.add_argument("--clear-all", action="store_true", help="Clear all entries in .mojo_cache and crashdb.")
+    p.add_argument("--tmp", action="store_true", help="Also prune stale /tmp/flint-* directories older than --tmp-age-hours.")
+    p.add_argument("--tmp-only", action="store_true", help="Only prune stale /tmp/flint-* directories.")
+    p.add_argument("--tmp-age-hours", type=float, default=24.0, help="Minimum age in hours for /tmp/flint-* cleanup (default: 24).")
+    p.add_argument("--dry-run", action="store_true", help="Report what would be reclaimed without deleting.")
+    p.add_argument("--quiet", action="store_true", help="Only print when space is actually reclaimed.")
+    p.add_argument("--json", action="store_true", help="Emit JSON summary.")
+    args = p.parse_args(argv)
+
+    result: Dict[str, Any] = {"ok": True}
+    if not args.tmp_only:
+        result["cache"] = prune_mojo_cache(
+            root=ROOT,
+            max_gb=args.max_gb,
+            dry_run=args.dry_run,
+            clear_all=args.clear_all,
+            clear_crashdb=True,
+        )
+    if args.tmp or args.tmp_only:
+        result["tmp"] = clean_stale_tmp(
+            max_age_hours=args.tmp_age_hours,
+            dry_run=args.dry_run,
+        )
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+
+    prefix = "[Flint Cache] (dry-run)" if args.dry_run else "[Flint Cache]"
+    c = result.get("cache")
+    if c is not None:
+        total_rec = c["reclaimed_bytes"] + c["crashdb_reclaimed_bytes"]
+        if total_rec > 0 or not args.quiet:
+            rec_mib = total_rec / (1024 ** 2)
+            after_gib = c["after_bytes"] / (1024 ** 3)
+            action = "Would reclaim" if args.dry_run else "Reclaimed"
+            print(
+                f"{prefix} {action} {rec_mib:.1f} MiB "
+                f"(.mojo_cache files={c['removed_files']}, crashdb files={c['crashdb_removed_files']}, "
+                f"remaining .mojo_cache={after_gib:.2f} GiB)."
+            )
+    t = result.get("tmp")
+    if t is not None:
+        if t["removed_count"] > 0 or not args.quiet:
+            rec_mib = t["reclaimed_bytes"] / (1024 ** 2)
+            action = "Would remove" if args.dry_run else "Removed"
+            print(f"{prefix} {action} {t['removed_count']} stale /tmp/flint-* item(s) ({rec_mib:.1f} MiB).")
+    return 0
+
+
+def run_doctor(root: Path = ROOT, include_fixes: bool = False) -> Dict[str, Any]:
+    """Probes Mojo 1.2, Vulkan ICD, inotify, chrpath, display/audio, and ACP agents."""
+    distro = _detect_linux_distro()
+    checks: Dict[str, Dict[str, Any]] = {}
+
+    # 1. Mojo 1.2
+    try:
+        mojo_bin, _env = _resolve_mojo_env(root)
+        checks["mojo"] = {"ok": True, "detail": mojo_bin}
+    except FileNotFoundError as exc:
+        checks["mojo"] = {"ok": False, "detail": str(exc)}
+
+    # 2. Vulkan ICD
+    icd_files: List[str] = []
+    for d in (Path("/usr/share/vulkan/icd.d"), Path("/etc/vulkan/icd.d")):
+        if d.is_dir():
+            icd_files.extend(sorted(str(p) for p in d.glob("*.json")))
+    checks["vulkan_icd"] = {
+        "ok": len(icd_files) > 0,
+        "detail": f"{len(icd_files)} ICD manifest(s)" if icd_files else "No Vulkan ICD manifests found",
+        "icds": icd_files,
+    }
+
+    # 3. inotify max_user_watches
+    inotify_path = Path("/proc/sys/fs/inotify/max_user_watches")
+    watches = 0
+    if inotify_path.is_file():
+        try:
+            watches = int(inotify_path.read_text(encoding="utf-8").strip())
+        except ValueError:
+            watches = 0
+    checks["inotify"] = {
+        "ok": watches >= 65536,
+        "detail": f"max_user_watches={watches}" if watches else "unavailable",
+        "max_user_watches": watches,
+    }
+
+    # 4. chrpath / patchelf
+    chrpath_bin = shutil.which("chrpath") or shutil.which("patchelf")
+    checks["chrpath"] = {
+        "ok": bool(chrpath_bin),
+        "detail": chrpath_bin or "neither chrpath nor patchelf found on PATH",
+    }
+
+    # 5. ACP agents
+    found_agents: List[str] = []
+    if os.environ.get("FLINT_AGENT"):
+        found_agents.append(f"FLINT_AGENT={os.environ['FLINT_AGENT']}")
+    for binary in ("claude-agent-acp", "gemini", "codex-acp"):
+        hit = shutil.which(binary)
+        if hit:
+            found_agents.append(f"{binary} ({hit})")
+    checks["acp_agents"] = {
+        "ok": len(found_agents) > 0,
+        "detail": ", ".join(found_agents) if found_agents else "none detected on PATH",
+        "detected": found_agents,
+    }
+
+    # 6. Disk headroom & .mojo_cache / crashdb bloat check
+    try:
+        du = shutil.disk_usage(root)
+        free_gib = du.free / (1024 ** 3)
+    except OSError:
+        free_gib = -1.0
+    max_share = root / ".pixi" / "envs" / "default" / "share" / "max"
+    mojo_cache_bytes = _dir_size_bytes(max_share / "cache" / ".mojo_cache")
+    crashdb_bytes = _dir_size_bytes(max_share / "crashdb")
+    mojo_cache_gib = mojo_cache_bytes / (1024 ** 3)
+    crashdb_mib = crashdb_bytes / (1024 ** 2)
+    cache_limit_gb = float(os.environ.get("FLINT_MOJO_CACHE_MAX_GB", "16") or "16")
+    disk_ok = (free_gib < 0 or free_gib >= 15.0) and (cache_limit_gb <= 0 or mojo_cache_gib <= cache_limit_gb)
+    checks["disk_and_cache"] = {
+        "ok": disk_ok,
+        "detail": (
+            f"free={free_gib:.1f} GiB, .mojo_cache={mojo_cache_gib:.2f} GiB (limit {cache_limit_gb:.0f} GiB), "
+            f"crashdb={crashdb_mib:.1f} MiB"
+        ),
+        "free_gib": round(free_gib, 2),
+        "mojo_cache_gib": round(mojo_cache_gib, 3),
+        "crashdb_mib": round(crashdb_mib, 2),
+        "cache_limit_gib": cache_limit_gb,
+    }
+
+    fix_catalog = _distro_fix_commands(distro)
+    recommended_fixes: Dict[str, List[str]] = {}
+    if include_fixes:
+        for key, cmds in fix_catalog.items():
+            recommended_fixes[key] = cmds
+
+    return {
+        "ok": all(checks[k]["ok"] for k in ("mojo", "vulkan_icd")),
+        "distro": distro,
+        "checks": checks,
+        "fixes": recommended_fixes,
+    }
+
+
+def _cmd_relay(argv: Sequence[str]) -> int:
+    """Builds and runs Flint's pure-Mojo UDP RoomDirectoryRelay + optional RFC 6455 WebBridgeGateway."""
+    p = argparse.ArgumentParser(
+        prog="flint relay",
+        description="Run Flint's pure-Mojo multiplayer room relay & browser WebSocket crossplay bridge.",
+    )
+    p.add_argument("--udp-port", type=int, default=7777, help="UDP port for RoomDirectoryRelay (default: 7777).")
+    p.add_argument("--ws-port", type=int, default=7778, help="TCP/WS port for WebBridgeGateway (default: 7778).")
+    p.add_argument("--ws-bridge", action="store_true", help="Enable RFC 6455 WebSocket <-> UDP crossplay bridge.")
+    p.add_argument("--max-ticks", type=int, default=0, help="Stop after N poll ticks (0 = run forever).")
+    p.add_argument("--dry-run", action="store_true", help="Print build/run commands without launching.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output (for --dry-run).")
+    args = p.parse_args(argv)
+
+    relay_src = ROOT / "examples" / "relay" / "main.mojo"
+    relay_bin = ROOT / "build" / "flint-relay"
+    if not relay_src.is_file():
+        sys.stderr.write(f"[flint relay] ERROR: Missing {relay_src}\n")
+        return 1
+
+    mojo_bin, mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin,
+        "build",
+        str(relay_src),
+        "-o",
+        str(relay_bin),
+        "-I",
+        str(ROOT / "src"),
+        "-I",
+        str(ROOT / "tests"),
+        "-O3",
+        "--fp-mode",
+        "contract=off",
+        "--Werror",
+    ]
+    run_cmd = [str(relay_bin), "--udp-port", str(args.udp_port), "--ws-port", str(args.ws_port)]
+    if args.ws_bridge:
+        run_cmd.append("--ws-bridge")
+    if args.max_ticks > 0:
+        run_cmd.extend(["--max-ticks", str(args.max_ticks)])
+
+    if args.dry_run:
+        payload = {"ok": True, "build_cmd": build_cmd, "run_cmd": run_cmd, "ws_bridge": args.ws_bridge}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print("Build:", " ".join(build_cmd))
+            print("Run:  ", " ".join(run_cmd))
+        return 0
+
+    relay_bin.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(build_cmd, env=mojo_env, check=False)
+    if res.returncode != 0:
+        return int(res.returncode)
+    run_res = subprocess.run(run_cmd, env=mojo_env, check=False)
+    return int(run_res.returncode)
+
+
+def _cmd_doctor(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="flint doctor",
+        description="Inspect Flint Engine v5 host prerequisites and print actionable --fix commands.",
+    )
+    p.add_argument("--fix", action="store_true", help="Print exact copy-pasteable distro install commands.")
+    p.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+    args = p.parse_args(argv)
+    report = run_doctor(ROOT, include_fixes=args.fix)
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print("============================================================")
+    print(f" FLINT ENGINE ENVIRONMENT DOCTOR (v{FLINT_CLI_VERSION}, distro={report['distro']})")
+    print("============================================================")
+    mojo_info = report["checks"].get("mojo", {})
+    if mojo_info.get("ok"):
+        print(f"  [OK]   Mojo 1.2 toolchain: {mojo_info.get('detail', '')}")
+    else:
+        print(f"  [WARN] Mojo 1.2 toolchain: {mojo_info.get('detail', 'missing')}")
+    for name, info in report["checks"].items():
+        if name == "mojo":
+            continue
+        tag = "OK  " if info["ok"] else "WARN"
+        print(f"  [{tag}] {name:<12} {info['detail']}")
+    if args.fix:
+        print("\nActionable Fix Commands:")
+        for key, cmds in report["fixes"].items():
+            status = "installed" if report["checks"].get(key, {}).get("ok") else "recommended"
+            print(f"  # {key} ({status})")
+            for cmd in cmds:
+                print(f"  {cmd}")
+    return 0
+
+
+def _cmd_ci_plan(argv: Sequence[str]) -> int:
+    """Computes the minimal impacted test/build plan using `tools/flint_import_graph.py`."""
+    p = argparse.ArgumentParser(
+        prog="flint ci-plan",
+        description="Compute minimal impacted PR CI test/build set using the transitive Mojo import graph.",
+    )
+    p.add_argument("--base", default="HEAD~1", help="Base git ref to diff against (default: HEAD~1).")
+    p.add_argument("--changed", nargs="*", default=None, help="Explicit changed file list (overrides git diff).")
+    p.add_argument("--json", action="store_true", help="Emit machine-readable JSON plan.")
+    args = p.parse_args(argv)
+    tools_dir = str(ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import flint_import_graph
+
+    plan = flint_import_graph.compute_ci_plan(root=ROOT, changed_files=args.changed, base_ref=args.base)
+    if args.json:
+        print(json.dumps(plan, indent=2))
+    else:
+        print(
+            f"[flint ci-plan] base={plan['base_ref']} changed={len(plan['changed_files'])} "
+            f"full_rebuild={plan['full_rebuild']} est={plan['estimated_minutes']}m "
+            f"within_15m={plan['within_15m_budget']}"
+        )
+        print(f"  core_suites:   {', '.join(plan['impacted_core_suites']) or '(none)'}")
+        print(f"  v5_suites:     {', '.join(plan['impacted_v5_suites']) or '(none)'}")
+        print(f"  studio_suites: {', '.join(plan['impacted_studio_suites']) or '(none)'}")
+        print(f"  labs:          {', '.join(plan['impacted_labs']) or '(none)'}")
+        print(f"  python_tests:  {', '.join(plan['impacted_python_tests']) or '(none)'}")
+        print(
+            f"  gates: bridge={plan['run_bridge_check']} fuzz={plan['run_fuzz']} "
+            f"templates={plan['run_template_smoke']} perf={plan['run_perf_gate']} live_mcp={plan['run_live_mcp']}"
+        )
+    return 0
+
+
+def _cmd_fuzz(argv: Sequence[str]) -> int:
+    """Builds and runs the Pure-Mojo 1.2 deterministic decoder fuzzer (`tools/fuzz_tool.mojo`)."""
+    p = argparse.ArgumentParser(
+        prog="flint fuzz",
+        description="Run the Pure-Mojo deterministic corpus/mutation fuzzer across binary & network decoders.",
+    )
+    p.add_argument("--iters", type=int, default=128, help="Iterations per target (default: 128).")
+    p.add_argument("--seed", type=int, default=0xF11A7006, help="Deterministic SplitMix64 seed.")
+    p.add_argument(
+        "--target",
+        default="all",
+        choices=("all", "flpk", "b3dm", "webp", "mp4", "dxf", "net"),
+        help="Decoder target to fuzz (default: all).",
+    )
+    p.add_argument("--opt", default="-O3", choices=("-O0", "-O1", "-O2", "-O3"), help="Mojo optimization level.")
+    p.add_argument("--dry-run", action="store_true", help="Print build/run commands without executing.")
+    p.add_argument("--json", action="store_true", help="Emit JSON summary.")
+    args = p.parse_args(argv)
+
+    fuzz_src = ROOT / "tools" / "fuzz_tool.mojo"
+    fuzz_bin = ROOT / "build" / "fuzz_tool"
+    if not fuzz_src.is_file():
+        sys.stderr.write(f"[flint fuzz] ERROR: Missing {fuzz_src}\n")
+        return 1
+
+    mojo_bin, mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin,
+        "build",
+        str(fuzz_src),
+        "-I",
+        str(ROOT / "src"),
+        "-I",
+        str(ROOT / "tools"),
+        args.opt,
+        "--fp-mode",
+        "contract=off",
+        "--Werror",
+        "-o",
+        str(fuzz_bin),
+    ]
+    run_cmd = [str(fuzz_bin), "--iters", str(args.iters), "--seed", str(args.seed), "--target", args.target]
+    if args.dry_run:
+        payload = {"ok": True, "dry_run": True, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print("Build:", " ".join(build_cmd))
+            print("Run:  ", " ".join(run_cmd))
+        return 0
+
+    tools_dir = str(ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import flint_import_graph
+
+    needs_build = True
+    if fuzz_bin.is_file() and os.access(fuzz_bin, os.X_OK):
+        fresh, _, _ = flint_import_graph.check_binary_fresh(
+            fuzz_src, fuzz_bin, [ROOT / "src", ROOT / "tools"], exclude_build_stamp=True
+        )
+        needs_build = not fresh
+
+    if needs_build:
+        fuzz_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, cwd=str(ROOT), env=mojo_env, capture_output=True, text=True, check=False)
+        if bres.returncode != 0:
+            sys.stderr.write(bres.stderr or bres.stdout)
+            return int(bres.returncode)
+
+    rres = subprocess.run(run_cmd, cwd=str(ROOT), env=mojo_env, capture_output=True, text=True, check=False)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": rres.returncode == 0,
+                    "returncode": rres.returncode,
+                    "target": args.target,
+                    "iters": args.iters,
+                    "seed": args.seed,
+                    "output": rres.stdout.splitlines(),
+                    "stderr": rres.stderr.strip(),
+                },
+                indent=2,
+            )
+        )
+    else:
+        if rres.stdout:
+            sys.stdout.write(rres.stdout)
+        if rres.stderr:
+            sys.stderr.write(rres.stderr)
+    return int(rres.returncode)
+
+
+def _cmd_toml_get(argv: Sequence[str]) -> int:
+    """Single-source-of-truth `flint.toml` lookup helper shared by `tools/flint.sh`."""
+    p = argparse.ArgumentParser(prog="flint toml-get", description="Read a section/key value from flint.toml.")
+    p.add_argument("file", type=Path)
+    p.add_argument("section")
+    p.add_argument("key")
+    p.add_argument("--skip-empty", action="store_true")
+    args = p.parse_args(argv)
+    if not args.file.is_file():
+        return 1
+    data = _parse_simple_toml(args.file)
+    sec = data.get(args.section)
+    if not isinstance(sec, dict) or args.key not in sec:
+        return 1
+    val = str(sec[args.key])
+    if args.skip_empty and val == "":
+        return 1
+    print(val)
+    return 0
+
+
+def _delegate_flint_sh(subcommand: str, rest: Sequence[str], root: Path = ROOT) -> int:
+    """Delegates engine lifecycle commands (`sketch`, `studio`, `mcp`, `lab`, `gate`, etc.) to `tools/flint.sh`."""
+    flint_sh = root / "tools" / "flint.sh"
+    if not flint_sh.is_file():
+        sys.stderr.write(f"[flint] ERROR: Missing {flint_sh}; cannot run '{subcommand}'.\n")
+        return 1
+    cmd = ["bash", str(flint_sh), subcommand, *rest]
+    res = subprocess.run(cmd, check=False)
+    return int(res.returncode)
+
+
+def _cmd_pkg(argv: Sequence[str]) -> int:
+    """Delegates `flint pkg <add|remove|update|search|verify>` to `tools/flint_pkg.py`."""
+    tools_dir = str(ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import flint_pkg
+    return int(flint_pkg.main(argv))
+
+
+def _cmd_vsix(argv: Sequence[str]) -> int:
+    """Packages `tools/ide_companion/` into a zero-npm `.vsix` VS Code / Open VSX extension archive."""
+    p = argparse.ArgumentParser(
+        prog="flint vsix",
+        description="Package tools/ide_companion/ into a verified .vsix archive (stdlib-only, zero npm).",
+    )
+    p.add_argument("--source", type=Path, default=ROOT / "tools" / "ide_companion", help="IDE companion directory.")
+    p.add_argument("--out", "-o", type=Path, default=None, help="Output .vsix file path.")
+    p.add_argument("--version", default="", help="Optional SemVer override for extension manifest.")
+    p.add_argument("--json", action="store_true", help="Emit JSON summary.")
+    args = p.parse_args(argv)
+
+    tools_dir = str(ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import flint_pkg
+
+    ver_tag = args.version.strip() or FLINT_CLI_VERSION
+    out_path = args.out if args.out is not None else (ROOT / "dist" / f"flint-engine-companion-{ver_tag}.vsix")
+    try:
+        rep = flint_pkg.package_vsix(args.source, out_path, version_override=args.version)
+    except Exception as exc:
+        sys.stderr.write(f"[flint vsix] ERROR: {exc}\n")
+        return 1
+    if args.json:
+        print(json.dumps(rep, indent=2))
+    else:
+        print(f"[flint vsix] Packaged {rep['vsix_path']} ({rep['size_bytes']} bytes, sha256={rep['sha256'][:16]}...)")
+    return 0
+
+
+_ENGINE_TEST_SUBCOMMANDS = frozenset({
+    "unit",
+    "e2e",
+    "v5",
+    "studio",
+    "e2e-studio",
+    "e2e-creative-3d",
+    "--check-orphans",
+    "--list-studio-suites",
+    "all",
+})
+
+
+def _cmd_run(argv: Sequence[str], *, root: Path = ROOT) -> int:
+    """Builds and runs a Flint project (`flint run [--fast|-O1|--debug|-O0|--release|-O3] [-- <args>]`)."""
+    p = argparse.ArgumentParser(
+        prog="flint run",
+        description="Build and run a Flint project defined by flint.toml.",
+    )
+    p.add_argument("--fast", "-O1", action="store_true", help="Compile at -O1 for fast dev iteration.")
+    p.add_argument("--debug", "-O0", action="store_true", help="Compile at -O0 for fastest compile.")
+    p.add_argument("--release", "-O3", action="store_true", help="Compile at -O3 (default).")
+    p.add_argument("--project", type=Path, default=None, help="Project directory containing flint.toml (default: cwd).")
+    p.add_argument("--dry-run", action="store_true", help="Print build/run plan without compiling or executing.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output (with --dry-run).")
+    args, passthrough = p.parse_known_args(argv)
+    if passthrough and passthrough[0] == "--":
+        passthrough = passthrough[1:]
+
+    opt = "-O1" if args.fast else ("-O0" if args.debug else "-O3")
+    proj_dir = (args.project if args.project is not None else Path.cwd()).resolve()
+    toml_path = proj_dir / "flint.toml"
+    if not toml_path.is_file():
+        sys.stderr.write(f"[flint run] ERROR: No flint.toml found in {proj_dir}.\n")
+        return 1
+
+    parsed_toml = _parse_simple_toml(toml_path)
+    proj_sec = parsed_toml.get("project", {})
+    proj_name = proj_sec.get("name") or proj_dir.name
+    proj_entry = proj_sec.get("entry") or "src/main.mojo"
+    cmd = ["bash", str(root / "tools" / "flint.sh"), "run", opt]
+    if passthrough:
+        cmd.append("--")
+        cmd.extend(passthrough)
+
+    if args.dry_run:
+        payload = {
+            "ok": True,
+            "command": "run",
+            "project_dir": str(proj_dir),
+            "name": proj_name,
+            "entry": proj_entry,
+            "opt": opt,
+            "fast": args.fast,
+            "cmd": cmd,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"[flint run] dry-run: {proj_name} ({proj_entry}, {opt})")
+        return 0
+
+    proc = subprocess.run(cmd, cwd=str(proj_dir), check=False)
+    return int(proc.returncode)
+
+
+def _cmd_test(argv: Sequence[str], *, root: Path = ROOT) -> int:
+    """Runs project-local `tests/test_*.mojo` suites or delegates engine test suites to `tools/flint.sh test`."""
+    raw = list(argv)
+    if raw and raw[0] in _ENGINE_TEST_SUBCOMMANDS:
+        return _delegate_flint_sh("test", raw, root=root)
+
+    p = argparse.ArgumentParser(
+        prog="flint test",
+        description="Compile and run project tests (`tests/test_*.mojo`), or engine suites (`unit|e2e|v5|studio`).",
+    )
+    p.add_argument("--project", type=Path, default=None, help="Project directory containing flint.toml (default: cwd).")
+    p.add_argument("--fast", "-O1", action="store_true", help="Compile tests at -O1 (default for project tests).")
+    p.add_argument("--debug", "-O0", action="store_true", help="Compile tests at -O0.")
+    p.add_argument("--release", "-O3", action="store_true", help="Compile tests at -O3.")
+    p.add_argument("--filter", default="", help="Only run test files whose stem contains this substring.")
+    p.add_argument("--dry-run", action="store_true", help="List discovered project tests and compile commands without executing.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(raw)
+
+    proj_dir = (args.project if args.project is not None else Path.cwd()).resolve()
+    resolved_root = root.resolve()
+    is_project = (args.project is not None) or (proj_dir != resolved_root and (proj_dir / "flint.toml").is_file())
+    if not is_project:
+        return _delegate_flint_sh("test", raw, root=root)
+
+    toml_path = proj_dir / "flint.toml"
+    if not toml_path.is_file():
+        sys.stderr.write(f"[flint test] ERROR: No flint.toml found in {proj_dir}.\n")
+        return 1
+
+    tests_dir = proj_dir / "tests"
+    discovered = sorted(tests_dir.glob("test_*.mojo")) if tests_dir.is_dir() else []
+    if args.filter:
+        discovered = [t for t in discovered if args.filter in t.stem]
+    if not discovered:
+        msg = f"[flint test] No matching tests/test_*.mojo found in {proj_dir}."
+        if args.json:
+            print(json.dumps({"ok": False, "command": "test", "project_dir": str(proj_dir), "tests": [], "error": msg}, indent=2))
+        else:
+            sys.stderr.write(msg + "\n")
+        return 1
+
+    opt = "-O3" if args.release else ("-O0" if args.debug else "-O1")
+    parsed_toml = _parse_simple_toml(toml_path)
+    eng_sec = parsed_toml.get("engine", {})
+    werror_val = eng_sec.get("werror", "true").lower()
+    det_fp_val = eng_sec.get("deterministic_fp", "true").lower()
+
+    build_dir = proj_dir / "build" / "tests"
+    plan_items: List[Dict[str, Any]] = []
+    for test_src in discovered:
+        out_bin = build_dir / test_src.stem
+        inc_flags = ["-I", str(resolved_root / "src")]
+        if (proj_dir / "src").is_dir():
+            inc_flags.extend(["-I", str(proj_dir / "src")])
+        if tests_dir.is_dir():
+            inc_flags.extend(["-I", str(tests_dir)])
+        if (proj_dir / ".flint" / "packages").is_dir():
+            inc_flags.extend(["-I", str(proj_dir / ".flint" / "packages")])
+        cmd = ["mojo", "build", str(test_src), *inc_flags, opt]
+        if det_fp_val != "false":
+            cmd.extend(["--fp-mode", "contract=off"])
+        if werror_val != "false":
+            cmd.append("--Werror")
+        cmd.extend(["-o", str(out_bin)])
+        plan_items.append({
+            "name": test_src.stem,
+            "source": str(test_src),
+            "binary": str(out_bin),
+            "build_cmd": cmd,
+        })
+
+    if args.dry_run:
+        payload = {
+            "ok": True,
+            "command": "test",
+            "project_dir": str(proj_dir),
+            "opt": opt,
+            "tests": plan_items,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"[flint test] dry-run ({opt}): {len(plan_items)} test(s) in {proj_dir}")
+            for it in plan_items:
+                print(f"  - {it['name']}: {' '.join(it['build_cmd'])}")
+        return 0
+
+    try:
+        mojo_bin, mojo_env = _resolve_mojo_env(resolved_root)
+    except FileNotFoundError as exc:
+        sys.stderr.write(f"[flint test] ERROR: {exc}\n")
+        return 1
+    _ensure_build_stamp(mojo_bin, mojo_env, resolved_root)
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    results: List[Dict[str, Any]] = []
+    failed = 0
+    for it in plan_items:
+        bcmd = [mojo_bin, *it["build_cmd"][1:]]
+        bproc = subprocess.run(bcmd, cwd=str(proj_dir), env=mojo_env, capture_output=args.json, text=True, check=False)
+        if bproc.returncode != 0:
+            failed += 1
+            results.append({"name": it["name"], "status": "build_failed", "rc": bproc.returncode})
+            continue
+        rproc = subprocess.run([it["binary"], *extra], cwd=str(proj_dir), env=mojo_env, capture_output=args.json, text=True, check=False)
+        if rproc.returncode != 0:
+            failed += 1
+            results.append({"name": it["name"], "status": "failed", "rc": rproc.returncode})
+        else:
+            results.append({"name": it["name"], "status": "passed", "rc": 0})
+
+    if args.json:
+        print(json.dumps({"ok": failed == 0, "command": "test", "project_dir": str(proj_dir), "opt": opt, "results": results}, indent=2))
+    else:
+        print(f"[flint test] {len(results) - failed}/{len(results)} passed ({opt})")
+    return 0 if failed == 0 else 1
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in CLI_SUBCOMMANDS:
+        sub = raw_argv[0]
+        rest = raw_argv[1:]
+        if sub == "furnish":
+            from furnish import main as furnish_main
+            return furnish_main(rest)
+        if sub == "acvd":
+            from acvd import main as acvd_main
+            return acvd_main(rest)
+        if sub == "picture-world":
+            from picture_world_build import main as build_picture_world
+            return build_picture_world(rest)
+        if sub == "new":
+            return _cmd_new(rest)
+        if sub == "run":
+            return _cmd_run(rest)
+        if sub == "test":
+            return _cmd_test(rest)
+        if sub == "pkg":
+            return _cmd_pkg(rest)
+        if sub == "publish":
+            return _cmd_publish(rest)
+        if sub == "ci-plan":
+            return _cmd_ci_plan(rest)
+        if sub == "fuzz":
+            return _cmd_fuzz(rest)
+        if sub == "cache-prune":
+            return _cmd_cache_prune(rest)
+        if sub == "toml-get":
+            return _cmd_toml_get(rest)
+        if sub == "models":
+            return _cmd_models(rest)
+        if sub == "charpipe":
+            return _cmd_charpipe(rest)
+        if sub == "vfx":
+            return _cmd_vfx(rest)
+        if sub == "studies":
+            return _cmd_studies(rest)
+        if sub == "visualize":
+            return _cmd_visualize(rest)
+        if sub == "cad":
+            return _cmd_cad(rest)
+        if sub == "rig":
+            return _cmd_rig(rest)
+        if sub == "game":
+            return _cmd_game(rest)
+        if sub == "meshqa":
+            return _cmd_meshqa(rest)
+        if sub == "pbr":
+            return _cmd_pbr(rest)
+        if sub == "bench3d":
+            return _cmd_bench3d(rest)
+        if sub == "dxf":
+            return _cmd_dxf(rest)
+        if sub == "video":
+            return _cmd_video(rest)
+        if sub == "vmesh":
+            return _cmd_vmesh(rest)
+        if sub == "reel":
+            return _cmd_reel(rest)
+        if sub == "sfm":
+            return _cmd_sfm(rest)
+        if sub == "plan":
+            return _cmd_plan(rest)
+        if sub == "impostor":
+            return _cmd_impostor(rest)
+        if sub == "city":
+            return _cmd_city(rest)
+        if sub == "vsix":
+            return _cmd_vsix(rest)
+        if sub == "relay":
+            return _cmd_relay(rest)
+        if sub == "doctor":
+            return _cmd_doctor(rest)
+        if sub == "sdk-root":
+            print(str(ROOT))
+            return 0
+        if sub == "version":
+            print(f"flint {FLINT_CLI_VERSION}")
+            return 0
+    if raw_argv and raw_argv[0] in DELEGATED_FLINT_SH_COMMANDS:
+        return _delegate_flint_sh(raw_argv[0], raw_argv[1:], root=ROOT)
+    if not raw_argv or raw_argv[0] in ("help", "--help", "-h"):
+        print(f"Flint Engine v{FLINT_CLI_VERSION} Global CLI")
+        print("Usage: flint <command> [options]")
+        print("       flint --list | --check-orphans | --suite <name> [--tier <1..5|all>] [options]")
+        print("")
+        print("Native commands:   " + ", ".join(CLI_SUBCOMMANDS))
+        print("Engine commands:   " + ", ".join(DELEGATED_FLINT_SH_COMMANDS))
+        print("E2E test runner:   --list | --check-orphans | --suite <name> | --tier <1..5|all>")
+        print("                   (use `flint <command> --help` for subcommand help)")
+        return 0
+
+    parser = build_parser()
+    args = parser.parse_args(_normalize_argv(raw_argv))
+
+    if args.jobs < 1:
+        sys.stderr.write("Error: --jobs must be >= 1\n")
+        return 2
+
+    try:
+        suites = _normalize_suites(args.suite)
+        tier_label, tiers = _parse_tiers(args.tier)
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 2
+
+    # 1. --check-orphans mode
+    if args.check_orphans:
+        report = check_orphans(ROOT, e2e_only=args.e2e_only)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            if report["ok"]:
+                summary = ", ".join(f"{k}={v}" for k, v in report["counts"].items())
+                print(f"[flint-cli] Orphan check passed ({summary}).")
+            else:
+                if report["top_level_orphans"]:
+                    sys.stderr.write("[flint-cli] ERROR: Unregistered top-level tests:\n")
+                    for p in report["top_level_orphans"]:
+                        sys.stderr.write(f"  - {p}\n")
+                if report["e2e_orphans"]:
+                    sys.stderr.write("[flint-cli] ERROR: Orphaned E2E files not matched by runners:\n")
+                    for p in report["e2e_orphans"]:
+                        sys.stderr.write(f"  - {p}\n")
+                if report["non_executable_scripts"]:
+                    sys.stderr.write("[flint-cli] ERROR: Non-executable E2E shell test scripts (chmod +x):\n")
+                    for p in report["non_executable_scripts"]:
+                        sys.stderr.write(f"  - {p}\n")
+        return 0 if report["ok"] else 1
+
+    # 2. --list mode
+    if args.list:
+        by_suite: Dict[str, List[Dict[str, Any]]] = {}
+        total = 0
+        for s in suites:
+            found = discover_suite_tests(s, tiers, flt=args.filter, include_gated=True, root=ROOT)
+            by_suite[s] = found
+            total += len(found)
+        if args.json:
+            payload = {
+                "mode": "list",
+                "tier": tier_label,
+                "filter": args.filter,
+                "total_tests": total,
+                "suites": {
+                    s: {"count": len(items), "tests": items} for s, items in by_suite.items()
+                },
+            }
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Flint Engine E2E Discovery (tier={tier_label}, suites={','.join(suites)})")
+            for s in suites:
+                items = by_suite[s]
+                print(f"\n[{s}] ({len(items)} test(s))")
+                for it in items:
+                    flags: List[str] = []
+                    if it["gated"]:
+                        flags.append("gated")
+                    elif it["tier"] > 0:
+                        flags.append(f"tier{it['tier']}")
+                    if not it["executable"]:
+                        flags.append("NOT EXECUTABLE")
+                    suffix = f"  ({', '.join(flags)})" if flags else ""
+                    print(f"  {it['path']}{suffix}")
+            print(f"\nTotal discovered E2E tests: {total}")
+        return 0
+
+    # 3. Execution mode
+    t_total_start = time.monotonic()
+    try:
+        mojo_bin, env = _resolve_mojo_env(ROOT)
+    except FileNotFoundError as exc:
+        sys.stderr.write(f"[flint-cli] ERROR: {exc}\n")
+        return 1
+
+    _ensure_build_stamp(mojo_bin, env, ROOT)
+    src_mtime = _newest_mojo_mtime(ROOT / "src")
+    tests_mtime = _newest_mojo_mtime(ROOT / "tests")
+
+    results: List[Dict[str, Any]] = []
+    any_failed = False
+
+    for s in suites:
+        if s == "e2e":
+            res = _run_suite_e2e(
+                mojo_bin, env, tiers, args.filter, args.opt, args.force_build, src_mtime, tests_mtime, args.json, ROOT
+            )
+        elif s == "e2e_opaque":
+            res = _run_suite_e2e_opaque(
+                mojo_bin,
+                env,
+                tiers,
+                args.filter,
+                args.opt,
+                args.jobs,
+                args.strict,
+                args.force_build,
+                src_mtime,
+                tests_mtime,
+                args.json,
+                ROOT,
+            )
+        elif s == "e2e_creative_3d":
+            extra: List[str] = []
+            if args.phase:
+                extra.extend(["--phase", args.phase])
+            if args.keep_tmp:
+                extra.append("--keep-tmp")
+            res = _run_delegated_tier_runner(
+                "e2e_creative_3d",
+                "tests/e2e_creative_3d/run_all.sh",
+                env,
+                tiers,
+                args.filter,
+                args.opt,
+                args.jobs,
+                extra,
+                args.json,
+                ROOT,
+            )
+        elif s == "e2e_studio":
+            extra = []
+            if args.area:
+                extra.extend(["--area", args.area])
+            if args.keep_tmp:
+                extra.append("--keep-tmp")
+            res = _run_delegated_tier_runner(
+                "e2e_studio",
+                "tests/e2e_studio/run_studio_e2e.sh",
+                env,
+                tiers,
+                args.filter,
+                args.opt,
+                args.jobs,
+                extra,
+                args.json,
+                ROOT,
+            )
+        else:
+            raise AssertionError(f"Unexpected suite: {s}")
+
+        results.append(res)
+        if res["status"] == "failed":
+            any_failed = True
+            if args.fail_fast:
+                break
+
+    total_duration = round(time.monotonic() - t_total_start, 3)
+    exit_code = 1 if any_failed else 0
+    summary_payload = {
+        "mode": "run",
+        "ok": not any_failed,
+        "exit_code": exit_code,
+        "tier": tier_label,
+        "jobs": args.jobs,
+        "opt": args.opt,
+        "filter": args.filter,
+        "total_duration_sec": total_duration,
+        "suites": results,
+    }
+
+    if args.json:
+        print(json.dumps(summary_payload, indent=2))
+    else:
+        print("\n============================================================")
+        print(" FLINT ENGINE UNIFIED E2E SUMMARY")
+        print("============================================================")
+        for r in results:
+            print(
+                f"  {r['suite']:<18} status={r['status']:<8} "
+                f"discovered={r['discovered']:<3} passed={r['passed']:<3} "
+                f"failed={r['failed']:<3} pending={r['pending']:<3} "
+                f"time={r['duration_sec']:.2f}s"
+            )
+        print(f"------------------------------------------------------------")
+        print(f"  TOTAL: {'PASS' if not any_failed else 'FAIL'} in {total_duration:.2f}s (jobs={args.jobs}, tier={tier_label})")
+        print("============================================================")
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

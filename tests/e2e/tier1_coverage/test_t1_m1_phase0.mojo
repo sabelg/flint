@@ -53,7 +53,12 @@ from flint.platform.input import (
 from flint.platform.os import write_bytes
 from flint.platform.vulkan import get32, get64
 from flint.platform.wayland import WaylandWindow, wl_fixed, wl_gets32, wl_put32
-from flint.render.aaa_raytracing import emit_rt_surface_cache_ray, write_vk_as_instance_64b
+from flint.render.aaa_raytracing import (
+    AAA_RT_MASK_GLASS,
+    AAA_RT_MASK_OPAQUE,
+    emit_rt_surface_cache_ray,
+    write_vk_as_instance_64b,
+)
 from flint.render.aaa_renderer import FRAMES_IN_FLIGHT, FlintAaaVulkanRenderer
 from flint.render.aaa_skinning_rt import DualQuat, aaa_dq_skinning_shader, blend_dual_quats_cpu
 from flint.render.aaa_visbuffer import (
@@ -127,7 +132,7 @@ def test_f01_model_difference_roughness(mut ctx: TestContext) raises:
     var m2 = MaterialAsset(base_color=Vec3(0.8, 0.2, 0.2), roughness=0.25, metallic=0.75)
     var w1 = m1.pack_words()
     var w2 = m2.pack_words()
-    ctx.assert_equal(len(w1), 24, "MaterialAsset packs 24 GPU words")
+    ctx.assert_equal(len(w1), 28, "MaterialAsset packs 28 GPU words (16-bit bindless IDs)")
     var diff_same = False
     for i in range(len(w1)):
         if w1[i] != w2[i]:
@@ -288,10 +293,18 @@ def test_f04_rt_instance_id_normal(mut ctx: TestContext) raises:
     var addr = Int(buf.unsafe_ptr())
     var mat = trs(Vec3(1, 2, 3), Quat(), Vec3(1, 1, 1))
     write_vk_as_instance_64b(addr, mat, 42, 0x12345678, cull_disable=True)
-    var custom = get32(addr + 48)
+    var opaque = get32(addr + 48)
+    write_vk_as_instance_64b(addr, mat, 43, 0x12345678, glass=True)
+    var glass = get32(addr + 48)
     _ = buf[0]
-    ctx.assert_equal(Int(custom & 0xFFFFFF), 42, "normal instance custom index packed correctly")
-    ctx.assert_equal(Int((custom >> 24) & 0xFF), 0xFF, "upper 8 bits mask packed as 0xFF")
+    ctx.assert_equal(Int(opaque & 0xFFFFFF), 42, "normal instance custom index packed correctly")
+    ctx.assert_equal(Int(glass & 0xFFFFFF), 43, "glass instance custom index packed correctly")
+    var opaque_mask = opaque >> 24
+    var glass_mask = glass >> 24
+    ctx.assert_equal(opaque_mask, AAA_RT_MASK_OPAQUE, "opaque instance responds to opaque rays")
+    ctx.assert_equal(glass_mask, AAA_RT_MASK_GLASS, "glass instance responds to glass rays")
+    ctx.assert_equal(Int(opaque_mask & glass_mask), 0, "glass exit queries and opaque-only shadows are disjoint")
+    ctx.assert_equal(Int(opaque_mask | glass_mask), 0xFF, "all-visible rays include both material classes")
 
 
 def test_f04_rt_instance_id_sentinel(mut ctx: TestContext) raises:

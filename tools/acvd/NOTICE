@@ -1,0 +1,9 @@
+The optional reference executables are based on ACVD by Sébastien Valette and contributors,
+© CNRS, INSA-Lyon, UCBL, INSERM. ACVD processes triangular surfaces and labeled volumes.
+Upstream source: https://github.com/valette/ACVD
+Revision: 1a12f0f3dbc92927a746653dfa3f3baa78650394
+License: CeCILL-B. See LICENSE-ACVD.txt, including the limits on warranty and liability in
+Articles 8 and 9. Full upstream source and applied changes are in /opt/acvd/source in the image.
+
+Flint contributors, 2026-12-09: fixed detached raw-volume filename resolution in
+vtkOOCMetaImageReader and termination of exhausted fixed-seed sampling in vtkUniformClustering.

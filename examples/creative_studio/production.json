@@ -1,0 +1,9 @@
+{
+  "steps": [
+    {"id":"concept", "workflow":"text-image", "options":{"prompt":"Close product photograph of a cobalt blue ceramic mug with a round open handle on the right, centered and filling the frame. Isolated on a seamless plain white background, no horizon, no props, soft even lighting.", "size":384, "steps":12, "seed":42}},
+    {"id":"model", "workflow":"image-mesh", "options":{"image":"@concept", "steps":24, "resolution":192, "seed":42, "opening_z":"0.605,0.115,0.193,0.242"}},
+    {"id":"finish", "workflow":"trained-material", "options":{"model":"stablematerials", "prompt":"blue glazed ceramic, fine crackle, seamless material", "steps":4, "seed":42}},
+    {"id":"voice", "workflow":"speech", "options":{"prompt":"A blue ceramic cup. Made in Flint Studio."}},
+    {"id":"film", "workflow":"film", "options":{"width":320, "height":240, "fps":24, "audio":"@voice", "shots":[{"image":"@concept","frames":96,"end_zoom":1.2,"pan":0.5}]}}
+  ]
+}

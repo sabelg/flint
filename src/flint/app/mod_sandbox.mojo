@@ -1,0 +1,2344 @@
+"""Capability-Gated, Fuel-Metered Sandboxed Pure-Mojo Wasm32 Mod Runtime (`flint.app.mod_sandbox`).
+
+Provides production-hardened user-generated content (UGC) mod isolation in 100% Pure Mojo 1.2:
+  - **Wasm32 MVP Binary Parser & Validator**: Parses standard `\\0asm\\x01\\0\\0\\0` modules
+    (Type, Import, Function, Memory, Global, Export, Code, Data sections), validates LEB128
+    encodings & control-flow nesting (`block`/`loop`/`if`/`else`/`end`/`br`/`br_if`/`br_table`/
+    `call`/`return`), and enforces hard linear-memory page caps.
+  - **Signed `.flmod` Manifest Verification**: FIPS 198-1 HMAC-SHA256 signature verification
+    binding `mod_id`, `version`, capability bitmask, fuel quota, memory cap, and module hash.
+  - **Capability Bitmasks**: `MOD_CAP_ECS_READ`, `MOD_CAP_ECS_WRITE`, `MOD_CAP_EVENTS`,
+    `MOD_CAP_UI`, `MOD_CAP_LOG` checked on every host import invocation.
+  - **Handle-Indexed ECS/Event/UI/Log Host Bridge**: Exposes opaque 1-based entity & component
+    handles with strict byte-offset & POD bounds validation — never raw pointers!
+  - **Fuel Metering & Memory Traps**: Per-instruction fuel quotas (`TRAP_OUT_OF_FUEL`) and
+    overflow-safe bounds-checked linear memory (`TRAP_MEMORY_OOB`).
+  - **Legacy Compatibility**: Retains `ModProgram` / `ModInstr` / `OP_*` / `ModSandboxVm.run(prog)`.
+"""
+from std.collections import Dict, List
+from std.ffi import external_call
+from std.math import abs, ceil, floor, isfinite, max, min, sqrt, trunc
+from flint.core.detmath import (
+    f32_bits,
+    f32_from_bits,
+    f64_bits,
+    f64_from_bits,
+    is_nan,
+    is_nan_f64,
+    quiet_nan,
+    quiet_nan_f64,
+)
+from flint.assets.cooker_v2 import sha256_bytes
+from flint.devtools.mcp_auth import ct_equal_hex, hmac_sha256_hex
+from flint.ecs.world import Entity, NULL_ENTITY, STORAGE_SPARSE, World
+
+# ---------------------------------------------------------------------------
+# Capabilities (with backward-compatible v5 aliases)
+# ---------------------------------------------------------------------------
+
+comptime MOD_CAP_NONE: UInt32 = 0
+comptime MOD_CAP_ECS_READ: UInt32 = 1 << 0
+comptime MOD_CAP_EVENTS: UInt32 = 1 << 1
+comptime MOD_CAP_ECS_WRITE: UInt32 = 1 << 2
+comptime MOD_CAP_UI: UInt32 = 1 << 3
+comptime MOD_CAP_LOG: UInt32 = 1 << 4
+
+# Legacy v5 aliases
+comptime MOD_CAP_READ_STATE: UInt32 = MOD_CAP_ECS_READ
+comptime MOD_CAP_EMIT_EVENT: UInt32 = MOD_CAP_EVENTS
+comptime MOD_CAP_SPAWN_ENTITY: UInt32 = MOD_CAP_ECS_WRITE
+comptime MOD_CAP_UI_OVERLAY: UInt32 = MOD_CAP_UI
+
+comptime MOD_CAP_ALL: UInt32 = (
+    MOD_CAP_ECS_READ
+    | MOD_CAP_EVENTS
+    | MOD_CAP_ECS_WRITE
+    | MOD_CAP_UI
+    | MOD_CAP_LOG
+)
+
+comptime MOD_NUM_REGS: Int = 16
+comptime MOD_MAX_FUEL_LIMIT: Int = 10_000_000
+comptime MOD_MAX_CODE_LEN: Int = 16384
+comptime MOD_MAX_CONSTS: Int = 4096
+comptime MOD_MAX_EVENTS: Int = 1024
+comptime MOD_MAX_SPAWNS: Int = 256
+comptime MOD_MAX_UI_COMMANDS: Int = 512
+comptime MOD_MAX_LOG_LINES: Int = 512
+comptime MOD_WASM_PAGE_BYTES: Int = 65536
+comptime MOD_MAX_MEMORY_PAGES: Int = 64  # Hard cap: 4 MiB per sandboxed mod
+comptime MOD_MAX_CALL_DEPTH: Int = 64
+comptime MOD_MAX_VALUE_STACK: Int = 4096
+
+comptime FLMOD_MAGIC: UInt32 = 0x444D4C46  # "FLMD" little-endian
+comptime FLMOD_VERSION: UInt16 = 1
+
+# Legacy 10-opcode register VM constants
+comptime OP_HALT: UInt8 = 0
+comptime OP_LOAD_K: UInt8 = 1     # r[a] = consts[b]
+comptime OP_ADD: UInt8 = 2        # r[a] = r[b] + r[c]
+comptime OP_SUB: UInt8 = 3        # r[a] = r[b] - r[c]
+comptime OP_MUL: UInt8 = 4        # r[a] = r[b] * r[c]
+comptime OP_DIV: UInt8 = 5        # r[a] = r[b] / r[c] (trap on 0)
+comptime OP_LT: UInt8 = 6         # r[a] = 1.0 if r[b] < r[c] else 0.0
+comptime OP_JMP: UInt8 = 7        # pc = b
+comptime OP_JMP_IF: UInt8 = 8     # if r[a] != 0.0: pc = b
+comptime OP_HOST_CALL: UInt8 = 9  # r[a] = host_call(host_id=b, arg=r[c])
+
+# Trap codes
+comptime TRAP_NONE: Int = 0
+comptime TRAP_OUT_OF_FUEL: Int = 1
+comptime TRAP_CAPABILITY_DENIED: Int = 2
+comptime TRAP_DIV_BY_ZERO: Int = 3
+comptime TRAP_INVALID_OP: Int = 4
+comptime TRAP_BOUNDS: Int = 5
+comptime TRAP_MEMORY_OOB: Int = 6
+comptime TRAP_STACK_OVERFLOW: Int = 7
+comptime TRAP_UNREACHABLE: Int = 8
+comptime TRAP_INVALID_MODULE: Int = 9
+comptime TRAP_SIGNATURE_INVALID: Int = 10
+comptime TRAP_INT_OVERFLOW: Int = 11
+
+# Legacy host function IDs
+comptime HOST_FN_GET_TIME: Int = 0      # requires MOD_CAP_ECS_READ
+comptime HOST_FN_EMIT_EVENT: Int = 1    # requires MOD_CAP_EVENTS
+comptime HOST_FN_SPAWN_PREFAB: Int = 2  # requires MOD_CAP_ECS_WRITE
+
+# Wasm32 handle-indexed host import IDs
+comptime WASM_HOST_UNKNOWN: Int = -1
+comptime WASM_HOST_GET_TIME: Int = 0
+comptime WASM_HOST_ECS_ENTITY_COUNT: Int = 1
+comptime WASM_HOST_ECS_ENTITY_HANDLE: Int = 2
+comptime WASM_HOST_ECS_READ_F32: Int = 3
+comptime WASM_HOST_ECS_WRITE_F32: Int = 4
+comptime WASM_HOST_ECS_READ_I32: Int = 5
+comptime WASM_HOST_ECS_WRITE_I32: Int = 6
+comptime WASM_HOST_ECS_SPAWN: Int = 7
+comptime WASM_HOST_EMIT_EVENT: Int = 8
+comptime WASM_HOST_UI_DRAW_LABEL: Int = 9
+comptime WASM_HOST_LOG: Int = 10
+
+# Wasm32 value type encodings
+comptime WASM_VAL_I32: UInt8 = 0x7F
+comptime WASM_VAL_I64: UInt8 = 0x7E
+comptime WASM_VAL_F32: UInt8 = 0x7D
+comptime WASM_VAL_F64: UInt8 = 0x7C
+comptime WASM_BLOCK_VOID: UInt8 = 0x40
+
+# Wasm32 section IDs
+comptime WASM_SEC_CUSTOM: UInt8 = 0
+comptime WASM_SEC_TYPE: UInt8 = 1
+comptime WASM_SEC_IMPORT: UInt8 = 2
+comptime WASM_SEC_FUNCTION: UInt8 = 3
+comptime WASM_SEC_MEMORY: UInt8 = 5
+comptime WASM_SEC_GLOBAL: UInt8 = 6
+comptime WASM_SEC_EXPORT: UInt8 = 7
+comptime WASM_SEC_CODE: UInt8 = 10
+comptime WASM_SEC_DATA: UInt8 = 11
+
+
+# ---------------------------------------------------------------------------
+# Manifest, Signed `.flmod` Package & Legacy Program Types
+# ---------------------------------------------------------------------------
+
+@fieldwise_init
+struct ModInstr(Copyable, ImplicitlyCopyable, Movable):
+    var op: UInt8
+    var a: UInt8
+    var b: Int16
+    var c: UInt8
+
+
+@fieldwise_init
+struct ModUiLabelCmd(Copyable, Movable):
+    var text: String
+    var x: Float32
+    var y: Float32
+
+
+@fieldwise_init
+struct ModEventRecord(Copyable, ImplicitlyCopyable, Movable):
+    var event_id: Int
+    var payload: Float64
+
+
+struct ModManifest(Copyable, Movable):
+    var mod_id: String
+    var version: String
+    var granted_caps: UInt32
+    var fuel_limit: Int
+    var max_events: Int
+    var max_spawns: Int
+    var max_memory_pages: Int
+    var signature_hex: String
+
+    def __init__(
+        out self,
+        mod_id: String = "mod",
+        version: String = "0.1.0",
+        granted_caps: UInt32 = MOD_CAP_ECS_READ,
+        fuel_limit: Int = 10000,
+        max_events: Int = MOD_MAX_EVENTS,
+        max_spawns: Int = MOD_MAX_SPAWNS,
+        max_memory_pages: Int = 16,
+        signature_hex: String = "",
+    ):
+        self.mod_id = mod_id
+        self.version = version
+        self.granted_caps = granted_caps & MOD_CAP_ALL
+        self.fuel_limit = min(max(1, fuel_limit), MOD_MAX_FUEL_LIMIT)
+        self.max_events = min(max(0, max_events), MOD_MAX_EVENTS)
+        self.max_spawns = min(max(0, max_spawns), MOD_MAX_SPAWNS)
+        self.max_memory_pages = min(max(1, max_memory_pages), MOD_MAX_MEMORY_PAGES)
+        self.signature_hex = signature_hex
+
+    def __init__(out self, *, copy: Self):
+        self.mod_id = copy.mod_id
+        self.version = copy.version
+        self.granted_caps = copy.granted_caps
+        self.fuel_limit = copy.fuel_limit
+        self.max_events = copy.max_events
+        self.max_spawns = copy.max_spawns
+        self.max_memory_pages = copy.max_memory_pages
+        self.signature_hex = copy.signature_hex
+
+
+def _mod_hex_nibble(v: UInt8) -> UInt8:
+    return UInt8(48) + v if v < 10 else UInt8(87) + v
+
+
+def _sha256_hex_bytes(data: List[UInt8]) -> String:
+    var words = sha256_bytes(data)
+    var out = List[UInt8](capacity=64)
+    for i in range(8):
+        var w = words[i]
+        for s in range(7, -1, -1):
+            out.append(_mod_hex_nibble(UInt8((w >> UInt32(s * 4)) & 0xF)))
+    return String(unsafe_from_utf8=out)
+
+
+def _flmod_signing_payload(manifest: ModManifest, wasm_bytes: List[UInt8]) -> String:
+    var wasm_sha256 = _sha256_hex_bytes(wasm_bytes)
+    return (
+        "flmod.v2|"
+        + manifest.mod_id
+        + "|"
+        + manifest.version
+        + "|"
+        + String(Int(manifest.granted_caps))
+        + "|"
+        + String(manifest.fuel_limit)
+        + "|"
+        + String(manifest.max_events)
+        + "|"
+        + String(manifest.max_spawns)
+        + "|"
+        + String(manifest.max_memory_pages)
+        + "|"
+        + String(len(wasm_bytes))
+        + "|"
+        + wasm_sha256
+    )
+
+
+def sign_flmod_manifest(
+    manifest: ModManifest,
+    wasm_bytes: List[UInt8],
+    secret_key: String,
+) -> String:
+    """Computes a FIPS 198-1 HMAC-SHA256 hex signature binding `manifest` (all quota/capability
+    fields) and SHA-256(`wasm_bytes`). Returns empty string if `secret_key` is empty."""
+    if secret_key.byte_length() == 0:
+        return ""
+    var key_raw = secret_key.as_bytes()
+    var key_list = List[UInt8](capacity=len(key_raw))
+    for i in range(len(key_raw)):
+        key_list.append(key_raw[i])
+    return hmac_sha256_hex(key_list, _flmod_signing_payload(manifest, wasm_bytes))
+
+
+def verify_flmod_manifest(
+    manifest: ModManifest,
+    wasm_bytes: List[UInt8],
+    secret_key: String,
+) -> Bool:
+    """Constant-time verification of a signed `.flmod` manifest against `wasm_bytes`."""
+    if manifest.signature_hex.byte_length() != 64 or secret_key.byte_length() == 0:
+        return False
+    var expected = sign_flmod_manifest(manifest, wasm_bytes, secret_key)
+    if expected.byte_length() != 64:
+        return False
+    return ct_equal_hex(manifest.signature_hex, expected)
+
+
+def _mod_put_u16(mut out: List[UInt8], v: UInt16):
+    out.append(UInt8(v & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+
+
+def _mod_put_u32(mut out: List[UInt8], v: UInt32):
+    out.append(UInt8(v & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+    out.append(UInt8((v >> 16) & 0xFF))
+    out.append(UInt8((v >> 24) & 0xFF))
+
+
+def _mod_put_str(mut out: List[UInt8], s: String):
+    var b = s.as_bytes()
+    _mod_put_u32(out, UInt32(len(b)))
+    for i in range(len(b)):
+        out.append(b[i])
+
+
+def _mod_get_u16(buf: List[UInt8], off: Int) -> UInt16:
+    return UInt16(buf[off]) | (UInt16(buf[off + 1]) << 8)
+
+
+def _mod_get_u32(buf: List[UInt8], off: Int) -> UInt32:
+    return (
+        UInt32(buf[off])
+        | (UInt32(buf[off + 1]) << 8)
+        | (UInt32(buf[off + 2]) << 16)
+        | (UInt32(buf[off + 3]) << 24)
+    )
+
+
+def _mod_get_str(buf: List[UInt8], mut off: Int) raises -> String:
+    if off + 4 > len(buf):
+        raise Error("flmod: truncated string length")
+    var n = Int(_mod_get_u32(buf, off))
+    off += 4
+    if n < 0 or off + n > len(buf):
+        raise Error("flmod: truncated string bytes")
+    var out = List[UInt8](capacity=n)
+    for i in range(n):
+        out.append(buf[off + i])
+    off += n
+    return String(unsafe_from_utf8=out)
+
+
+def encode_flmod_package(manifest: ModManifest, wasm_bytes: List[UInt8]) -> List[UInt8]:
+    """Serializes a signed `.flmod` container bundling `manifest` + raw Wasm32 bytecode."""
+    var out = List[UInt8](capacity=128 + len(wasm_bytes))
+    _mod_put_u32(out, FLMOD_MAGIC)
+    _mod_put_u16(out, FLMOD_VERSION)
+    _mod_put_u16(out, 0)
+    _mod_put_str(out, manifest.mod_id)
+    _mod_put_str(out, manifest.version)
+    _mod_put_u32(out, manifest.granted_caps)
+    _mod_put_u32(out, UInt32(manifest.fuel_limit))
+    _mod_put_u32(out, UInt32(manifest.max_events))
+    _mod_put_u32(out, UInt32(manifest.max_spawns))
+    _mod_put_u32(out, UInt32(manifest.max_memory_pages))
+    _mod_put_str(out, manifest.signature_hex)
+    _mod_put_u32(out, UInt32(len(wasm_bytes)))
+    for i in range(len(wasm_bytes)):
+        out.append(wasm_bytes[i])
+    return out^
+
+
+def decode_flmod_package(pkg: List[UInt8]) raises -> Tuple[ModManifest, List[UInt8]]:
+    """Decodes a binary `.flmod` package into `(ModManifest, wasm_bytes)`."""
+    if len(pkg) < 8:
+        raise Error("flmod: truncated header")
+    if _mod_get_u32(pkg, 0) != FLMOD_MAGIC or _mod_get_u16(pkg, 4) != FLMOD_VERSION:
+        raise Error("flmod: bad magic or version")
+    var off = 8
+    var mod_id = _mod_get_str(pkg, off)
+    var version = _mod_get_str(pkg, off)
+    if off + 20 > len(pkg):
+        raise Error("flmod: truncated manifest numeric fields")
+    var caps = _mod_get_u32(pkg, off)
+    var fuel = Int(_mod_get_u32(pkg, off + 4))
+    var max_ev = Int(_mod_get_u32(pkg, off + 8))
+    var max_sp = Int(_mod_get_u32(pkg, off + 12))
+    var max_pg = Int(_mod_get_u32(pkg, off + 16))
+    off += 20
+    var sig = _mod_get_str(pkg, off)
+    if off + 4 > len(pkg):
+        raise Error("flmod: truncated wasm byte length")
+    var wlen = Int(_mod_get_u32(pkg, off))
+    off += 4
+    if wlen < 0 or off + wlen > len(pkg):
+        raise Error("flmod: truncated wasm bytecode")
+    var wasm = List[UInt8](capacity=wlen)
+    for i in range(wlen):
+        wasm.append(pkg[off + i])
+    var manifest = ModManifest(mod_id, version, caps, fuel, max_ev, max_sp, max_pg, sig)
+    return (manifest^, wasm^)
+
+
+struct ModProgram(Copyable, Movable):
+    """Legacy 16-register Float64 program retained for v5 backward compatibility."""
+    var code: List[ModInstr]
+    var consts: List[Float64]
+
+    def __init__(out self):
+        self.code = List[ModInstr]()
+        self.consts = List[Float64]()
+
+    def __init__(out self, *, copy: Self):
+        self.code = copy.code.copy()
+        self.consts = copy.consts.copy()
+
+    def add_const(mut self, val: Float64) -> Int16:
+        if len(self.consts) >= MOD_MAX_CONSTS:
+            return Int16(-1)
+        var idx = len(self.consts)
+        self.consts.append(val)
+        return Int16(idx)
+
+    def emit(mut self, op: UInt8, a: Int = 0, b: Int = 0, c: Int = 0):
+        if len(self.code) >= MOD_MAX_CODE_LEN:
+            return
+        var enc_a = UInt8(a) if (a >= 0 and a <= 255) else UInt8(255)
+        var enc_b = Int16(b) if (b >= -32768 and b <= 32767) else Int16(-1)
+        var enc_c = UInt8(c) if (c >= 0 and c <= 255) else UInt8(255)
+        self.code.append(ModInstr(op, enc_a, enc_b, enc_c))
+
+
+# ---------------------------------------------------------------------------
+# Pure-Mojo Wasm32 MVP Value, Module AST & Binary Parser
+# ---------------------------------------------------------------------------
+
+@fieldwise_init
+struct WasmVal(Copyable, ImplicitlyCopyable, Movable):
+    var kind: UInt8
+    var bits: UInt64
+
+    @staticmethod
+    def i32(v: Int32) -> Self:
+        return Self(WASM_VAL_I32, UInt64(UInt32(v)))
+
+    @staticmethod
+    def i64(v: Int64) -> Self:
+        return Self(WASM_VAL_I64, UInt64(v))
+
+    @staticmethod
+    def f32(v: Float32) -> Self:
+        return Self(WASM_VAL_F32, UInt64(f32_bits(v)))
+
+    @staticmethod
+    def f64(v: Float64) -> Self:
+        return Self(WASM_VAL_F64, f64_bits(v))
+
+    @always_inline
+    def as_i32(self) -> Int32:
+        return Int32(UInt32(self.bits & 0xFFFFFFFF))
+
+    @always_inline
+    def as_u32(self) -> UInt32:
+        return UInt32(self.bits & 0xFFFFFFFF)
+
+    @always_inline
+    def as_i64(self) -> Int64:
+        return Int64(self.bits)
+
+    @always_inline
+    def as_f32(self) -> Float32:
+        return f32_from_bits(UInt32(self.bits & 0xFFFFFFFF))
+
+    @always_inline
+    def as_f64(self) -> Float64:
+        return f64_from_bits(self.bits)
+
+
+struct WasmFuncType(Copyable, Movable):
+    var params: List[UInt8]
+    var results: List[UInt8]
+
+    def __init__(out self):
+        self.params = List[UInt8]()
+        self.results = List[UInt8]()
+
+    def __init__(out self, *, copy: Self):
+        self.params = copy.params.copy()
+        self.results = copy.results.copy()
+
+
+struct WasmImport(Copyable, Movable):
+    var module_name: String
+    var field_name: String
+    var kind: UInt8
+    var type_idx: Int
+    var host_id: Int
+
+    def __init__(out self, module_name: String, field_name: String, kind: UInt8, type_idx: Int, host_id: Int):
+        self.module_name = module_name
+        self.field_name = field_name
+        self.kind = kind
+        self.type_idx = type_idx
+        self.host_id = host_id
+
+    def __init__(out self, *, copy: Self):
+        self.module_name = copy.module_name
+        self.field_name = copy.field_name
+        self.kind = copy.kind
+        self.type_idx = copy.type_idx
+        self.host_id = copy.host_id
+
+
+struct WasmGlobalDef(Copyable, ImplicitlyCopyable, Movable):
+    var val_type: UInt8
+    var mutable: Bool
+    var init_val: WasmVal
+
+    def __init__(out self, val_type: UInt8, mutable: Bool, init_val: WasmVal):
+        self.val_type = val_type
+        self.mutable = mutable
+        self.init_val = init_val
+
+
+struct WasmDataSegment(Copyable, Movable):
+    var offset: Int
+    var bytes: List[UInt8]
+
+    def __init__(out self, offset: Int, var bytes: List[UInt8]):
+        self.offset = offset
+        self.bytes = bytes^
+
+    def __init__(out self, *, copy: Self):
+        self.offset = copy.offset
+        self.bytes = copy.bytes.copy()
+
+
+struct WasmFuncBody(Copyable, Movable):
+    var type_idx: Int
+    var local_types: List[UInt8]
+    var code: List[UInt8]
+    # Pre-indexed control targets: for block/loop/if at `pc`, jump_else[pc] and jump_end[pc]
+    # hold the byte PC immediately after the matching `else` / `end` opcode.
+    var jump_else: List[Int32]
+    var jump_end: List[Int32]
+
+    def __init__(out self, type_idx: Int):
+        self.type_idx = type_idx
+        self.local_types = List[UInt8]()
+        self.code = List[UInt8]()
+        self.jump_else = List[Int32]()
+        self.jump_end = List[Int32]()
+
+    def __init__(out self, *, copy: Self):
+        self.type_idx = copy.type_idx
+        self.local_types = copy.local_types.copy()
+        self.code = copy.code.copy()
+        self.jump_else = copy.jump_else.copy()
+        self.jump_end = copy.jump_end.copy()
+
+
+def _resolve_wasm_host_import(name: String) -> Int:
+    if name == "flint_get_time":
+        return WASM_HOST_GET_TIME
+    if name == "flint_ecs_entity_count":
+        return WASM_HOST_ECS_ENTITY_COUNT
+    if name == "flint_ecs_entity_handle":
+        return WASM_HOST_ECS_ENTITY_HANDLE
+    if name == "flint_ecs_read_f32":
+        return WASM_HOST_ECS_READ_F32
+    if name == "flint_ecs_write_f32":
+        return WASM_HOST_ECS_WRITE_F32
+    if name == "flint_ecs_read_i32":
+        return WASM_HOST_ECS_READ_I32
+    if name == "flint_ecs_write_i32":
+        return WASM_HOST_ECS_WRITE_I32
+    if name == "flint_ecs_spawn":
+        return WASM_HOST_ECS_SPAWN
+    if name == "flint_emit_event":
+        return WASM_HOST_EMIT_EVENT
+    if name == "flint_ui_draw_label":
+        return WASM_HOST_UI_DRAW_LABEL
+    if name == "flint_log":
+        return WASM_HOST_LOG
+    return WASM_HOST_UNKNOWN
+
+
+def _wasm_host_required_cap(host_id: Int) -> UInt32:
+    if (
+        host_id == WASM_HOST_GET_TIME
+        or host_id == WASM_HOST_ECS_ENTITY_COUNT
+        or host_id == WASM_HOST_ECS_ENTITY_HANDLE
+        or host_id == WASM_HOST_ECS_READ_F32
+        or host_id == WASM_HOST_ECS_READ_I32
+    ):
+        return MOD_CAP_ECS_READ
+    if (
+        host_id == WASM_HOST_ECS_WRITE_F32
+        or host_id == WASM_HOST_ECS_WRITE_I32
+        or host_id == WASM_HOST_ECS_SPAWN
+    ):
+        return MOD_CAP_ECS_WRITE
+    if host_id == WASM_HOST_EMIT_EVENT:
+        return MOD_CAP_EVENTS
+    if host_id == WASM_HOST_UI_DRAW_LABEL:
+        return MOD_CAP_UI
+    if host_id == WASM_HOST_LOG:
+        return MOD_CAP_LOG
+    return UInt32(0xFFFFFFFF)
+
+
+struct _WasmBinReader(Copyable, Movable):
+    var data: List[UInt8]
+    var pos: Int
+    var end: Int
+
+    def __init__(out self, data: List[UInt8]):
+        self.data = data.copy()
+        self.pos = 0
+        self.end = len(data)
+
+    def __init__(out self, *, copy: Self):
+        self.data = copy.data.copy()
+        self.pos = copy.pos
+        self.end = copy.end
+
+    @always_inline
+    def remaining(self) -> Int:
+        return self.end - self.pos
+
+    def read_u8(mut self) raises -> UInt8:
+        if self.pos >= self.end:
+            raise Error("wasm: unexpected EOF")
+        var v = self.data[self.pos]
+        self.pos += 1
+        return v
+
+    def read_u32_leb(mut self) raises -> UInt32:
+        var result: UInt32 = 0
+        var shift: UInt32 = 0
+        for _ in range(5):
+            var b = self.read_u8()
+            result |= UInt32(b & 0x7F) << shift
+            if (b & 0x80) == 0:
+                return result
+            shift += 7
+        raise Error("wasm: malformed u32 LEB128")
+
+    def read_i32_leb(mut self) raises -> Int32:
+        var result: UInt32 = 0
+        var shift: UInt32 = 0
+        for _ in range(5):
+            var last_b = self.read_u8()
+            result |= UInt32(last_b & 0x7F) << shift
+            shift += 7
+            if (last_b & 0x80) == 0:
+                if shift < 32 and (last_b & 0x40) != 0:
+                    result |= (~UInt32(0)) << shift
+                return Int32(result)
+        raise Error("wasm: malformed i32 LEB128")
+
+    def read_i64_leb(mut self) raises -> Int64:
+        var result: UInt64 = 0
+        var shift: UInt64 = 0
+        for _ in range(10):
+            var last_b = self.read_u8()
+            result |= UInt64(last_b & 0x7F) << shift
+            shift += 7
+            if (last_b & 0x80) == 0:
+                if shift < 64 and (last_b & 0x40) != 0:
+                    result |= (~UInt64(0)) << shift
+                return Int64(result)
+        raise Error("wasm: malformed i64 LEB128")
+
+    def read_f32_le(mut self) raises -> Float32:
+        if self.pos + 4 > self.end:
+            raise Error("wasm: truncated f32")
+        var bits = (
+            UInt32(self.data[self.pos])
+            | (UInt32(self.data[self.pos + 1]) << 8)
+            | (UInt32(self.data[self.pos + 2]) << 16)
+            | (UInt32(self.data[self.pos + 3]) << 24)
+        )
+        self.pos += 4
+        return f32_from_bits(bits)
+
+    def read_f64_le(mut self) raises -> Float64:
+        if self.pos + 8 > self.end:
+            raise Error("wasm: truncated f64")
+        var bits: UInt64 = 0
+        for i in range(8):
+            bits |= UInt64(self.data[self.pos + i]) << UInt64(i * 8)
+        self.pos += 8
+        return f64_from_bits(bits)
+
+    def read_name(mut self) raises -> String:
+        var n = Int(self.read_u32_leb())
+        if n < 0 or self.pos + n > self.end:
+            raise Error("wasm: truncated UTF-8 name")
+        var out = List[UInt8](capacity=n)
+        for i in range(n):
+            out.append(self.data[self.pos + i])
+        self.pos += n
+        return String(unsafe_from_utf8=out)
+
+    def read_bytes(mut self, n: Int) raises -> List[UInt8]:
+        if n < 0 or self.pos + n > self.end:
+            raise Error("wasm: truncated byte slice")
+        var out = List[UInt8](capacity=n)
+        for i in range(n):
+            out.append(self.data[self.pos + i])
+        self.pos += n
+        return out^
+
+
+@always_inline
+def _read_u32_leb_code(code: List[UInt8], mut pc: Int) -> UInt32:
+    var res: UInt32 = 0
+    var shift: UInt32 = 0
+    while pc < len(code):
+        var b = code[pc]
+        pc += 1
+        res |= UInt32(b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            break
+        shift += 7
+    return res
+
+
+@always_inline
+def _read_i32_leb_code(code: List[UInt8], mut pc: Int) -> Int32:
+    var res: UInt32 = 0
+    var shift: UInt32 = 0
+    while pc < len(code):
+        var b = code[pc]
+        pc += 1
+        res |= UInt32(b & 0x7F) << shift
+        shift += 7
+        if (b & 0x80) == 0:
+            if shift < 32 and (b & 0x40) != 0:
+                res |= (~UInt32(0)) << shift
+            break
+    return Int32(res)
+
+
+@always_inline
+def _read_i64_leb_code(code: List[UInt8], mut pc: Int) -> Int64:
+    var res: UInt64 = 0
+    var shift: UInt64 = 0
+    while pc < len(code):
+        var b = code[pc]
+        pc += 1
+        res |= UInt64(b & 0x7F) << shift
+        shift += 7
+        if (b & 0x80) == 0:
+            if shift < 64 and (b & 0x40) != 0:
+                res |= (~UInt64(0)) << shift
+            break
+    return Int64(res)
+
+
+def _index_wasm_control_flow(mut body: WasmFuncBody) raises:
+    """Pre-indexes `block`/`loop`/`if`/`else`/`end` jump targets for O(1) runtime branching."""
+    var n = len(body.code)
+    body.jump_else = List[Int32](length=n, fill=-1)
+    body.jump_end = List[Int32](length=n, fill=-1)
+    var stack_pc = List[Int]()
+    var stack_kind = List[UInt8]()  # 0x02 block, 0x03 loop, 0x04 if
+    var pc = 0
+    while pc < n:
+        var op_pc = pc
+        var op = body.code[pc]
+        pc += 1
+        if op == 0x02 or op == 0x03 or op == 0x04:  # block / loop / if
+            if pc >= n:
+                raise Error("wasm: truncated block type")
+            pc += 1  # blocktype (0x40 or valtype)
+            stack_pc.append(op_pc)
+            stack_kind.append(op)
+        elif op == 0x05:  # else
+            if len(stack_pc) == 0 or stack_kind[len(stack_kind) - 1] != 0x04:
+                raise Error("wasm: unmatched else opcode")
+            var if_pc = stack_pc[len(stack_pc) - 1]
+            body.jump_else[if_pc] = Int32(pc)
+        elif op == 0x0B:  # end
+            if len(stack_pc) == 0:
+                # Function-level closing end
+                if pc != n:
+                    raise Error("wasm: trailing bytes after function end")
+                break
+            var open_pc = stack_pc.pop()
+            _ = stack_kind.pop()
+            body.jump_end[open_pc] = Int32(pc)
+        elif op == 0x0C or op == 0x0D or op == 0x10 or (op >= 0x20 and op <= 0x24):
+            _ = _read_u32_leb_code(body.code, pc)
+        elif op == 0x0E:  # br_table
+            var cnt = Int(_read_u32_leb_code(body.code, pc))
+            for _ in range(cnt + 1):
+                _ = _read_u32_leb_code(body.code, pc)
+        elif op >= 0x28 and op <= 0x3E:  # memarg: align, offset
+            _ = _read_u32_leb_code(body.code, pc)
+            _ = _read_u32_leb_code(body.code, pc)
+        elif op == 0x3F or op == 0x40:  # memory.size / memory.grow
+            if pc >= n:
+                raise Error("wasm: truncated memory op")
+            pc += 1
+        elif op == 0x41:  # i32.const
+            _ = _read_i32_leb_code(body.code, pc)
+        elif op == 0x42:  # i64.const
+            _ = _read_i64_leb_code(body.code, pc)
+        elif op == 0x43:  # f32.const
+            if pc + 4 > n:
+                raise Error("wasm: truncated f32.const")
+            pc += 4
+        elif op == 0x44:  # f64.const
+            if pc + 8 > n:
+                raise Error("wasm: truncated f64.const")
+            pc += 8
+    if len(stack_pc) != 0:
+        raise Error("wasm: unclosed block/loop/if in function body")
+
+
+struct WasmModule(Copyable, Movable):
+    """Parsed & validated Wasm32 MVP binary module."""
+    var valid: Bool
+    var types: List[WasmFuncType]
+    var imports: List[WasmImport]
+    var func_type_indices: List[Int]
+    var functions: List[WasmFuncBody]
+    var globals: List[WasmGlobalDef]
+    var exports: Dict[String, Int]  # exported function name -> global func index
+    var initial_mem_pages: Int
+    var max_mem_pages: Int
+    var has_memory: Bool
+    var data_segments: List[WasmDataSegment]
+
+    def __init__(out self):
+        self.valid = False
+        self.types = List[WasmFuncType]()
+        self.imports = List[WasmImport]()
+        self.func_type_indices = List[Int]()
+        self.functions = List[WasmFuncBody]()
+        self.globals = List[WasmGlobalDef]()
+        self.exports = Dict[String, Int]()
+        self.initial_mem_pages = 0
+        self.max_mem_pages = 0
+        self.has_memory = False
+        self.data_segments = List[WasmDataSegment]()
+
+    def __init__(out self, *, copy: Self):
+        self.valid = copy.valid
+        self.types = copy.types.copy()
+        self.imports = copy.imports.copy()
+        self.func_type_indices = copy.func_type_indices.copy()
+        self.functions = copy.functions.copy()
+        self.globals = copy.globals.copy()
+        self.exports = copy.exports.copy()
+        self.initial_mem_pages = copy.initial_mem_pages
+        self.max_mem_pages = copy.max_mem_pages
+        self.has_memory = copy.has_memory
+        self.data_segments = copy.data_segments.copy()
+
+    @staticmethod
+    def parse(wasm_bytes: List[UInt8], max_allowed_pages: Int = MOD_MAX_MEMORY_PAGES) raises -> Self:
+        if len(wasm_bytes) < 8:
+            raise Error("wasm: module smaller than 8-byte header")
+        if (
+            wasm_bytes[0] != 0x00
+            or wasm_bytes[1] != 0x61
+            or wasm_bytes[2] != 0x73
+            or wasm_bytes[3] != 0x6D
+            or wasm_bytes[4] != 0x01
+            or wasm_bytes[5] != 0x00
+            or wasm_bytes[6] != 0x00
+            or wasm_bytes[7] != 0x00
+        ):
+            raise Error("wasm: invalid \\0asm v1 binary header")
+
+        var mod = Self()
+        var r = _WasmBinReader(wasm_bytes)
+        r.pos = 8
+        var page_cap = min(max(1, max_allowed_pages), MOD_MAX_MEMORY_PAGES)
+
+        while r.remaining() > 0:
+            var sec_id = r.read_u8()
+            var sec_size = Int(r.read_u32_leb())
+            if sec_size < 0 or sec_size > r.remaining():
+                raise Error("wasm: section length exceeds module bounds")
+            var sec_end = r.pos + sec_size
+
+            if sec_id == WASM_SEC_CUSTOM:
+                r.pos = sec_end
+            elif sec_id == WASM_SEC_TYPE:
+                var cnt = Int(r.read_u32_leb())
+                for _ in range(cnt):
+                    var form = r.read_u8()
+                    if form != 0x60:
+                        raise Error("wasm: unsupported type form")
+                    var ft = WasmFuncType()
+                    var n_p = Int(r.read_u32_leb())
+                    for _ in range(n_p):
+                        ft.params.append(r.read_u8())
+                    var n_r = Int(r.read_u32_leb())
+                    for _ in range(n_r):
+                        ft.results.append(r.read_u8())
+                    mod.types.append(ft^)
+            elif sec_id == WASM_SEC_IMPORT:
+                var cnt = Int(r.read_u32_leb())
+                for _ in range(cnt):
+                    var mname = r.read_name()
+                    var fname = r.read_name()
+                    var kind = r.read_u8()
+                    if kind == 0x00:  # func import
+                        var tidx = Int(r.read_u32_leb())
+                        if tidx < 0 or tidx >= len(mod.types):
+                            raise Error("wasm: import references invalid type index")
+                        var hid = _resolve_wasm_host_import(fname)
+                        mod.imports.append(WasmImport(mname, fname, kind, tidx, hid))
+                    elif kind == 0x02:  # memory import
+                        var flags = r.read_u8()
+                        var init_p = Int(r.read_u32_leb())
+                        var max_p = Int(r.read_u32_leb()) if (flags & 1) != 0 else page_cap
+                        if init_p > page_cap:
+                            raise Error("wasm: imported memory exceeds manifest page cap")
+                        mod.has_memory = True
+                        mod.initial_mem_pages = init_p
+                        mod.max_mem_pages = min(max_p, page_cap)
+                    else:
+                        raise Error("wasm: unsupported import kind " + String(Int(kind)))
+            elif sec_id == WASM_SEC_FUNCTION:
+                var cnt = Int(r.read_u32_leb())
+                for _ in range(cnt):
+                    var tidx = Int(r.read_u32_leb())
+                    if tidx < 0 or tidx >= len(mod.types):
+                        raise Error("wasm: function references invalid type index")
+                    mod.func_type_indices.append(tidx)
+            elif sec_id == WASM_SEC_MEMORY:
+                var cnt = Int(r.read_u32_leb())
+                if cnt > 1:
+                    raise Error("wasm: MVP supports at most 1 linear memory")
+                if cnt == 1:
+                    var flags = r.read_u8()
+                    var init_p = Int(r.read_u32_leb())
+                    var max_p = Int(r.read_u32_leb()) if (flags & 1) != 0 else page_cap
+                    if init_p < 0 or init_p > page_cap:
+                        raise Error("wasm: initial linear memory exceeds manifest cap")
+                    mod.has_memory = True
+                    mod.initial_mem_pages = init_p
+                    mod.max_mem_pages = min(max(init_p, max_p), page_cap)
+            elif sec_id == WASM_SEC_GLOBAL:
+                var cnt = Int(r.read_u32_leb())
+                for _ in range(cnt):
+                    var vt = r.read_u8()
+                    var mut_flag = r.read_u8() != 0
+                    var init_op = r.read_u8()
+                    var init_val: WasmVal
+                    if init_op == 0x41:
+                        init_val = WasmVal.i32(r.read_i32_leb())
+                    elif init_op == 0x42:
+                        init_val = WasmVal.i64(r.read_i64_leb())
+                    elif init_op == 0x43:
+                        init_val = WasmVal.f32(r.read_f32_le())
+                    elif init_op == 0x44:
+                        init_val = WasmVal.f64(r.read_f64_le())
+                    else:
+                        raise Error("wasm: unsupported global init expr")
+                    var end_op = r.read_u8()
+                    if end_op != 0x0B:
+                        raise Error("wasm: missing end in global init expr")
+                    mod.globals.append(WasmGlobalDef(vt, mut_flag, init_val))
+            elif sec_id == WASM_SEC_EXPORT:
+                var cnt = Int(r.read_u32_leb())
+                for _ in range(cnt):
+                    var ename = r.read_name()
+                    var kind = r.read_u8()
+                    var idx = Int(r.read_u32_leb())
+                    if kind == 0x00:  # exported function
+                        mod.exports[ename] = idx
+            elif sec_id == WASM_SEC_CODE:
+                var cnt = Int(r.read_u32_leb())
+                if cnt != len(mod.func_type_indices):
+                    raise Error("wasm: code section count mismatches function section")
+                for fi in range(cnt):
+                    var bsize = Int(r.read_u32_leb())
+                    if bsize <= 0 or r.pos + bsize > sec_end:
+                        raise Error("wasm: function body size out of bounds")
+                    var body_end = r.pos + bsize
+                    var fb = WasmFuncBody(mod.func_type_indices[fi])
+                    var local_decls = Int(r.read_u32_leb())
+                    for _ in range(local_decls):
+                        var n_loc = Int(r.read_u32_leb())
+                        var lt = r.read_u8()
+                        if n_loc < 0 or len(fb.local_types) + n_loc > 4096:
+                            raise Error("wasm: excessive local count")
+                        for _ in range(n_loc):
+                            fb.local_types.append(lt)
+                    var code_len = body_end - r.pos
+                    fb.code = r.read_bytes(code_len)
+                    _index_wasm_control_flow(fb)
+                    mod.functions.append(fb^)
+            elif sec_id == WASM_SEC_DATA:
+                var cnt = Int(r.read_u32_leb())
+                for _ in range(cnt):
+                    var mem_idx = Int(r.read_u32_leb())
+                    if mem_idx != 0:
+                        raise Error("wasm: only memory 0 is supported in data segments")
+                    var op = r.read_u8()
+                    if op != 0x41:
+                        raise Error("wasm: data segment offset must be i32.const")
+                    var off = Int(r.read_i32_leb())
+                    if r.read_u8() != 0x0B:
+                        raise Error("wasm: missing end in data offset expr")
+                    var dlen = Int(r.read_u32_leb())
+                    var dbytes = r.read_bytes(dlen)
+                    mod.data_segments.append(WasmDataSegment(off, dbytes^))
+            else:
+                r.pos = sec_end
+
+            if r.pos != sec_end:
+                r.pos = sec_end
+
+        mod.valid = True
+        return mod^
+
+
+# ---------------------------------------------------------------------------
+# Internal Wasm32 Control-Flow Label & Call Frame State
+# ---------------------------------------------------------------------------
+
+@fieldwise_init
+struct _WasmLabel(Copyable, ImplicitlyCopyable, Movable):
+    var kind: UInt8      # 0x02 block, 0x03 loop, 0x04 if
+    var start_pc: Int    # branch target for loop
+    var end_pc: Int      # branch target for block/if
+    var stack_height: Int
+    var arity: Int       # result arity on branch/end
+
+
+struct _WasmFrame(Copyable, Movable):
+    var func_idx: Int        # local function index (after imports)
+    var pc: Int
+    var locals: List[WasmVal]
+    var labels: List[_WasmLabel]
+    var stack_base: Int
+    var result_arity: Int
+
+    def __init__(out self, func_idx: Int, var locals: List[WasmVal], stack_base: Int, result_arity: Int):
+        self.func_idx = func_idx
+        self.pc = 0
+        self.locals = locals^
+        self.labels = List[_WasmLabel]()
+        self.stack_base = stack_base
+        self.result_arity = result_arity
+
+    def __init__(out self, *, copy: Self):
+        self.func_idx = copy.func_idx
+        self.pc = copy.pc
+        self.locals = copy.locals.copy()
+        self.labels = copy.labels.copy()
+        self.stack_base = copy.stack_base
+        self.result_arity = copy.result_arity
+
+
+# ---------------------------------------------------------------------------
+# ModSandboxVm — Unified Sandboxed Wasm32 + Legacy Register VM
+# ---------------------------------------------------------------------------
+
+struct ModSandboxVm(Copyable, Movable):
+    """Sandboxed Pure-Mojo Wasm32 / linear-memory mod runtime with signed `.flmod` verification,
+    capability bitmasks, per-frame fuel quotas, hard linear-memory caps, and handle-indexed ECS bridge."""
+    var manifest: ModManifest
+    # Legacy register VM state (preserved for backward compatibility)
+    var regs: List[Float64]
+    var host_time_sec: Float64
+    var emitted_events: List[Float64]
+    var emitted_event_records: List[ModEventRecord]
+    var spawned_prefabs: List[Int]
+    var ui_labels: List[ModUiLabelCmd]
+    var log_messages: List[String]
+    var last_trap: Int
+    var last_trap_msg: String
+    var last_fuel_used: Int
+    # Wasm32 runtime state
+    var wasm_loaded: Bool
+    var module: WasmModule
+    var memory: List[UInt8]
+    var mem_pages: Int
+    var globals: List[WasmVal]
+    var last_results: List[WasmVal]
+    # Handle-indexed ECS table (never exposes raw pointers to Wasm!)
+    var _entity_handles: List[Entity]
+
+    def __init__(out self, var manifest: ModManifest = ModManifest()):
+        self.manifest = manifest^
+        self.regs = List[Float64](length=MOD_NUM_REGS, fill=0.0)
+        self.host_time_sec = 0.0
+        self.emitted_events = List[Float64]()
+        self.emitted_event_records = List[ModEventRecord]()
+        self.spawned_prefabs = List[Int]()
+        self.ui_labels = List[ModUiLabelCmd]()
+        self.log_messages = List[String]()
+        self.last_trap = TRAP_NONE
+        self.last_trap_msg = ""
+        self.last_fuel_used = 0
+        self.wasm_loaded = False
+        self.module = WasmModule()
+        self.memory = List[UInt8]()
+        self.mem_pages = 0
+        self.globals = List[WasmVal]()
+        self.last_results = List[WasmVal]()
+        self._entity_handles = List[Entity]()
+
+    def __init__(out self, *, copy: Self):
+        self.manifest = copy.manifest.copy()
+        self.regs = copy.regs.copy()
+        self.host_time_sec = copy.host_time_sec
+        self.emitted_events = copy.emitted_events.copy()
+        self.emitted_event_records = copy.emitted_event_records.copy()
+        self.spawned_prefabs = copy.spawned_prefabs.copy()
+        self.ui_labels = copy.ui_labels.copy()
+        self.log_messages = copy.log_messages.copy()
+        self.last_trap = copy.last_trap
+        self.last_trap_msg = copy.last_trap_msg
+        self.last_fuel_used = copy.last_fuel_used
+        self.wasm_loaded = copy.wasm_loaded
+        self.module = copy.module.copy()
+        self.memory = copy.memory.copy()
+        self.mem_pages = copy.mem_pages
+        self.globals = copy.globals.copy()
+        self.last_results = copy.last_results.copy()
+        self._entity_handles = copy._entity_handles.copy()
+
+    def load_wasm(
+        mut self,
+        wasm_bytes: List[UInt8],
+        secret_key: String = "",
+        allow_unsigned: Bool = False,
+    ) raises:
+        """Validates `.flmod` HMAC-SHA256 signature (rejecting empty keys unless `allow_unsigned=True`
+        is explicitly requested for local testing), parses Wasm32 binary, and initializes linear memory."""
+        self.last_trap = TRAP_NONE
+        self.last_trap_msg = ""
+        if not allow_unsigned:
+            if secret_key.byte_length() == 0:
+                self.last_trap = TRAP_SIGNATURE_INVALID
+                self.last_trap_msg = "empty .flmod verification key rejected"
+                raise Error(self.last_trap_msg)
+            if not verify_flmod_manifest(self.manifest, wasm_bytes, secret_key):
+                self.last_trap = TRAP_SIGNATURE_INVALID
+                self.last_trap_msg = "invalid .flmod HMAC-SHA256 manifest signature"
+                raise Error(self.last_trap_msg)
+        elif secret_key.byte_length() > 0:
+            if not verify_flmod_manifest(self.manifest, wasm_bytes, secret_key):
+                self.last_trap = TRAP_SIGNATURE_INVALID
+                self.last_trap_msg = "invalid .flmod HMAC-SHA256 manifest signature"
+                raise Error(self.last_trap_msg)
+        var parsed = WasmModule.parse(wasm_bytes, self.manifest.max_memory_pages)
+        var init_pages = parsed.initial_mem_pages if parsed.has_memory else 0
+        var mem_bytes = init_pages * MOD_WASM_PAGE_BYTES
+        var mem = List[UInt8](length=mem_bytes, fill=0)
+        for si in range(len(parsed.data_segments)):
+            ref seg = parsed.data_segments[si]
+            if seg.offset < 0 or seg.offset + len(seg.bytes) > mem_bytes:
+                self.last_trap = TRAP_MEMORY_OOB
+                self.last_trap_msg = "wasm data segment exceeds initial linear memory"
+                raise Error(self.last_trap_msg)
+            for bi in range(len(seg.bytes)):
+                mem[seg.offset + bi] = seg.bytes[bi]
+        var globs = List[WasmVal](capacity=len(parsed.globals))
+        for gi in range(len(parsed.globals)):
+            globs.append(parsed.globals[gi].init_val)
+        self.module = parsed^
+        self.memory = mem^
+        self.mem_pages = init_pages
+        self.globals = globs^
+        self.wasm_loaded = True
+
+    def mem_size_pages(self) -> Int:
+        return self.mem_pages
+
+    def mem_read_i32(self, addr: Int) -> Tuple[Bool, Int32]:
+        if addr < 0 or addr + 4 > len(self.memory):
+            return (False, Int32(0))
+        var v = (
+            UInt32(self.memory[addr])
+            | (UInt32(self.memory[addr + 1]) << 8)
+            | (UInt32(self.memory[addr + 2]) << 16)
+            | (UInt32(self.memory[addr + 3]) << 24)
+        )
+        return (True, Int32(v))
+
+    def mem_read_f32(self, addr: Int) -> Tuple[Bool, Float32]:
+        var r = self.mem_read_i32(addr)
+        return (r[0], f32_from_bits(UInt32(r[1])))
+
+    def mem_write_i32(mut self, addr: Int, val: Int32) -> Bool:
+        if addr < 0 or addr + 4 > len(self.memory):
+            return False
+        var u = UInt32(val)
+        self.memory[addr] = UInt8(u & 0xFF)
+        self.memory[addr + 1] = UInt8((u >> 8) & 0xFF)
+        self.memory[addr + 2] = UInt8((u >> 16) & 0xFF)
+        self.memory[addr + 3] = UInt8((u >> 24) & 0xFF)
+        return True
+
+    def mem_write_f32(mut self, addr: Int, val: Float32) -> Bool:
+        return self.mem_write_i32(addr, Int32(f32_bits(val)))
+
+    def _mem_bounds_ok(self, base_u32: UInt32, offset_u32: UInt32, width: Int) -> Tuple[Bool, Int]:
+        var eff = UInt64(base_u32) + UInt64(offset_u32)
+        var end = eff + UInt64(width)
+        if end < eff or end > UInt64(len(self.memory)):
+            return (False, 0)
+        return (True, Int(eff))
+
+    def _read_wasm_string(self, ptr_i32: Int32, length_i32: Int32, max_len: Int = 512) -> Tuple[Bool, String]:
+        if ptr_i32 < 0 or length_i32 < 0 or Int(length_i32) > max_len:
+            return (False, String(""))
+        var p = Int(ptr_i32)
+        var n = Int(length_i32)
+        if p + n > len(self.memory):
+            return (False, String(""))
+        var bytes = List[UInt8](capacity=n)
+        for i in range(n):
+            bytes.append(self.memory[p + i])
+        return (True, String(unsafe_from_utf8=bytes))
+
+    def _refresh_entity_handles(mut self, world: World):
+        self._entity_handles.clear()
+        for i in range(len(world.entities)):
+            if world.entities[i].alive:
+                self._entity_handles.append(Entity(UInt32(i), world.entities[i].generation))
+
+    def _resolve_entity_handle(self, handle: Int32, world: World) -> Entity:
+        var idx = Int(handle) - 1  # 1-based opaque handle
+        if idx < 0 or idx >= len(self._entity_handles):
+            return NULL_ENTITY
+        var e = self._entity_handles[idx]
+        return e if world.is_alive(e) else NULL_ENTITY
+
+    def _get_pod_field_ptr(
+        self,
+        mut world: World,
+        entity: Entity,
+        comp_handle: Int32,
+        field_offset: Int32,
+        width: Int,
+        exposed_tids: List[Int],
+        mark_dirty: Bool,
+    ) -> Int:
+        var ch = Int(comp_handle)
+        if ch < 0 or ch >= len(exposed_tids):
+            return 0
+        var tid = exposed_tids[ch]
+        if tid < 0 or tid >= len(world.components):
+            return 0
+        var info = world.components[tid]
+        if not info.is_trivial_pod:
+            return 0
+        var off = Int(field_offset)
+        if off < 0 or off + width > info.byte_size:
+            return 0
+        var eidx = Int(entity.index)
+        if eidx < 0 or eidx >= len(world.entities) or not world.entities[eidx].alive:
+            return 0
+        if info.storage_mode == STORAGE_SPARSE:
+            var sidx = world.comp_to_sparse[tid]
+            if sidx < 0:
+                return 0
+            var di = world.sparse_sets[sidx].dense_index_of(entity.index)
+            if di < 0:
+                return 0
+            if mark_dirty:
+                world.sparse_sets[sidx].changed_ticks[di] = world.current_tick
+            return world.sparse_sets[sidx].value_ptr(di) + off
+        var arch_id = Int(world.entities[eidx].archetype_id)
+        var ch_idx = Int(world.entities[eidx].chunk_idx)
+        var row = Int(world.entities[eidx].row_in_chunk)
+        var col = world.archetypes[arch_id].col_index(tid)
+        if col < 0:
+            return 0
+        var base = world.archetypes[arch_id].chunks[ch_idx].cell_ptr(col, row)
+        if base == 0:
+            return 0
+        if mark_dirty:
+            world.archetypes[arch_id].chunks[ch_idx].mark_changed(col, row, world.current_tick)
+        return base + off
+
+    def _invoke_wasm_host(
+        mut self,
+        host_id: Int,
+        mut stack: List[WasmVal],
+        world_addr: Int,
+        exposed_tids: List[Int],
+    ) -> Int:
+        var req = _wasm_host_required_cap(host_id)
+        var granted = self.manifest.granted_caps & MOD_CAP_ALL
+        if req == UInt32(0xFFFFFFFF) or (granted & req) != req:
+            self.last_trap_msg = "capability denied for wasm host import " + String(host_id)
+            return TRAP_CAPABILITY_DENIED
+
+        if host_id == WASM_HOST_GET_TIME:
+            stack.append(WasmVal.f64(self.host_time_sec))
+            return TRAP_NONE
+
+        if host_id == WASM_HOST_EMIT_EVENT:
+            if len(stack) < 2:
+                return TRAP_BOUNDS
+            var payload = stack.pop().as_f64()
+            var ev_id = Int(stack.pop().as_i32())
+            if len(self.emitted_event_records) >= self.manifest.max_events or not isfinite(payload):
+                return TRAP_BOUNDS
+            self.emitted_event_records.append(ModEventRecord(ev_id, payload))
+            self.emitted_events.append(payload)
+            stack.append(WasmVal.i32(Int32(len(self.emitted_event_records))))
+            return TRAP_NONE
+
+        if host_id == WASM_HOST_UI_DRAW_LABEL:
+            if len(stack) < 4:
+                return TRAP_BOUNDS
+            var y = stack.pop().as_f32()
+            var x = stack.pop().as_f32()
+            var slen = stack.pop().as_i32()
+            var sptr = stack.pop().as_i32()
+            if len(self.ui_labels) >= MOD_MAX_UI_COMMANDS:
+                return TRAP_BOUNDS
+            var sres = self._read_wasm_string(sptr, slen, 256)
+            if not sres[0]:
+                return TRAP_MEMORY_OOB
+            self.ui_labels.append(ModUiLabelCmd(sres[1], x, y))
+            stack.append(WasmVal.i32(Int32(len(self.ui_labels))))
+            return TRAP_NONE
+
+        if host_id == WASM_HOST_LOG:
+            if len(stack) < 2:
+                return TRAP_BOUNDS
+            var slen = stack.pop().as_i32()
+            var sptr = stack.pop().as_i32()
+            if len(self.log_messages) >= MOD_MAX_LOG_LINES:
+                return TRAP_BOUNDS
+            var sres = self._read_wasm_string(sptr, slen, 512)
+            if not sres[0]:
+                return TRAP_MEMORY_OOB
+            self.log_messages.append(sres[1])
+            stack.append(WasmVal.i32(Int32(len(self.log_messages))))
+            return TRAP_NONE
+
+        if world_addr == 0:
+            self.last_trap_msg = "ECS host import called without bound World"
+            return TRAP_BOUNDS
+        ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+
+        if host_id == WASM_HOST_ECS_ENTITY_COUNT:
+            stack.append(WasmVal.i32(Int32(len(self._entity_handles))))
+            return TRAP_NONE
+
+        if host_id == WASM_HOST_ECS_ENTITY_HANDLE:
+            if len(stack) < 1:
+                return TRAP_BOUNDS
+            var slot = Int(stack.pop().as_i32())
+            if slot < 0 or slot >= len(self._entity_handles):
+                stack.append(WasmVal.i32(0))
+            else:
+                stack.append(WasmVal.i32(Int32(slot + 1)))
+            return TRAP_NONE
+
+        if host_id == WASM_HOST_ECS_SPAWN:
+            if len(self.spawned_prefabs) >= self.manifest.max_spawns:
+                return TRAP_BOUNDS
+            var e = world.spawn_empty()
+            self._entity_handles.append(e)
+            var h = Int32(len(self._entity_handles))
+            self.spawned_prefabs.append(Int(h))
+            stack.append(WasmVal.i32(h))
+            return TRAP_NONE
+
+        if host_id == WASM_HOST_ECS_READ_F32:
+            if len(stack) < 3:
+                return TRAP_BOUNDS
+            var foff = stack.pop().as_i32()
+            var ch = stack.pop().as_i32()
+            var eh = stack.pop().as_i32()
+            var ent = self._resolve_entity_handle(eh, world)
+            if not ent.valid():
+                stack.append(WasmVal.f32(Float32(0.0)))
+                return TRAP_NONE
+            var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, False)
+            if ptr == 0:
+                return TRAP_BOUNDS
+            var val = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
+            stack.append(WasmVal.f32(val))
+            return TRAP_NONE
+
+        if host_id == WASM_HOST_ECS_WRITE_F32:
+            if len(stack) < 4:
+                return TRAP_BOUNDS
+            var val = stack.pop().as_f32()
+            var foff = stack.pop().as_i32()
+            var ch = stack.pop().as_i32()
+            var eh = stack.pop().as_i32()
+            var ent = self._resolve_entity_handle(eh, world)
+            if not ent.valid():
+                stack.append(WasmVal.i32(0))
+                return TRAP_NONE
+            var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, True)
+            if ptr == 0:
+                return TRAP_BOUNDS
+            Pointer[Float32, MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0] = val
+            stack.append(WasmVal.i32(1))
+            return TRAP_NONE
+
+        if host_id == WASM_HOST_ECS_READ_I32:
+            if len(stack) < 3:
+                return TRAP_BOUNDS
+            var foff = stack.pop().as_i32()
+            var ch = stack.pop().as_i32()
+            var eh = stack.pop().as_i32()
+            var ent = self._resolve_entity_handle(eh, world)
+            if not ent.valid():
+                stack.append(WasmVal.i32(0))
+                return TRAP_NONE
+            var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, False)
+            if ptr == 0:
+                return TRAP_BOUNDS
+            var val = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
+            stack.append(WasmVal.i32(val))
+            return TRAP_NONE
+
+        if host_id == WASM_HOST_ECS_WRITE_I32:
+            if len(stack) < 4:
+                return TRAP_BOUNDS
+            var val = stack.pop().as_i32()
+            var foff = stack.pop().as_i32()
+            var ch = stack.pop().as_i32()
+            var eh = stack.pop().as_i32()
+            var ent = self._resolve_entity_handle(eh, world)
+            if not ent.valid():
+                stack.append(WasmVal.i32(0))
+                return TRAP_NONE
+            var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, True)
+            if ptr == 0:
+                return TRAP_BOUNDS
+            Pointer[Int32, MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0] = val
+            stack.append(WasmVal.i32(1))
+            return TRAP_NONE
+
+        return TRAP_CAPABILITY_DENIED
+
+    def call_export(
+        mut self,
+        export_name: String,
+        args: List[WasmVal] = List[WasmVal](),
+    ) -> Int:
+        """Executes exported Wasm32 function without ECS World access."""
+        return self._exec_wasm_export(export_name, args, 0, List[Int]())
+
+    def call_export_with_world(
+        mut self,
+        export_name: String,
+        mut world: World,
+        exposed_tids: List[Int],
+        args: List[WasmVal] = List[WasmVal](),
+    ) -> Int:
+        """Executes exported Wasm32 function with handle-indexed ECS World access."""
+        self._refresh_entity_handles(world)
+        return self._exec_wasm_export(export_name, args, Int(Pointer(to=world)), exposed_tids)
+
+    def _make_frame(self, local_func_idx: Int, mut stack: List[WasmVal]) -> Tuple[Bool, _WasmFrame]:
+        ref fb = self.module.functions[local_func_idx]
+        ref ftype = self.module.types[fb.type_idx]
+        var n_params = len(ftype.params)
+        if len(stack) < n_params:
+            return (False, _WasmFrame(0, List[WasmVal](), 0, 0))
+        var n_locals = n_params + len(fb.local_types)
+        var locs = List[WasmVal](length=n_locals, fill=WasmVal.i32(0))
+        for i in range(n_params - 1, -1, -1):
+            locs[i] = stack.pop()
+        for j in range(len(fb.local_types)):
+            var lt = fb.local_types[j]
+            if lt == WASM_VAL_I64:
+                locs[n_params + j] = WasmVal.i64(0)
+            elif lt == WASM_VAL_F32:
+                locs[n_params + j] = WasmVal.f32(Float32(0.0))
+            elif lt == WASM_VAL_F64:
+                locs[n_params + j] = WasmVal.f64(0.0)
+        return (True, _WasmFrame(local_func_idx, locs^, len(stack), len(ftype.results)))
+
+    def _exec_wasm_export(
+        mut self,
+        export_name: String,
+        args: List[WasmVal],
+        world_addr: Int,
+        exposed_tids: List[Int],
+    ) -> Int:
+        self.last_trap = TRAP_NONE
+        self.last_trap_msg = ""
+        self.last_fuel_used = 0
+        self.last_results.clear()
+        if not self.wasm_loaded or not self.module.valid:
+            self.last_trap = TRAP_INVALID_MODULE
+            self.last_trap_msg = "no Wasm32 module loaded"
+            return self.last_trap
+
+        var exp_hit = self.module.exports.get(export_name)
+        if not exp_hit:
+            self.last_trap = TRAP_BOUNDS
+            self.last_trap_msg = "wasm export not found: " + export_name
+            return self.last_trap
+        var global_fidx = exp_hit.value()
+        var n_imports = len(self.module.imports)
+        if global_fidx < n_imports or global_fidx - n_imports >= len(self.module.functions):
+            self.last_trap = TRAP_BOUNDS
+            self.last_trap_msg = "export does not refer to a defined wasm function"
+            return self.last_trap
+
+        var stack = List[WasmVal](capacity=256)
+        for i in range(len(args)):
+            stack.append(args[i])
+
+        var f_res = self._make_frame(global_fidx - n_imports, stack)
+        if not f_res[0]:
+            self.last_trap = TRAP_BOUNDS
+            self.last_trap_msg = "insufficient arguments for wasm export " + export_name
+            return self.last_trap
+
+        var frames = List[_WasmFrame](capacity=16)
+        frames.append(f_res[1].copy())
+        var fuel = min(max(0, self.manifest.fuel_limit), MOD_MAX_FUEL_LIMIT)
+
+        while len(frames) > 0:
+            if fuel <= 0:
+                self.last_trap = TRAP_OUT_OF_FUEL
+                self.last_trap_msg = "wasm instruction fuel exhausted"
+                return self.last_trap
+            if len(stack) > MOD_MAX_VALUE_STACK:
+                self.last_trap = TRAP_STACK_OVERFLOW
+                self.last_trap_msg = "wasm value stack overflow"
+                return self.last_trap
+
+            var top_fi = len(frames) - 1
+            var local_fidx = frames[top_fi].func_idx
+            var pc = frames[top_fi].pc
+            ref fb = self.module.functions[local_fidx]
+            ref code = fb.code
+            if pc >= len(code):
+                _ = frames.pop()
+                continue
+
+            fuel -= 1
+            self.last_fuel_used += 1
+            var op_pc = pc
+            var op = code[pc]
+            pc += 1
+            frames[top_fi].pc = pc
+
+            # ---- Control instructions ----
+            if op == 0x00:  # unreachable
+                self.last_trap = TRAP_UNREACHABLE
+                self.last_trap_msg = "executed wasm unreachable"
+                return self.last_trap
+            elif op == 0x01:  # nop
+                continue
+            elif op == 0x02 or op == 0x03:  # block / loop
+                if pc >= len(code):
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "truncated block/loop immediate"
+                    return self.last_trap
+                var btype = code[pc]
+                pc += 1
+                frames[top_fi].pc = pc
+                var arity = 0 if btype == WASM_BLOCK_VOID else 1
+                var end_pc = Int(fb.jump_end[op_pc])
+                frames[top_fi].labels.append(_WasmLabel(op, pc, end_pc, len(stack), arity))
+            elif op == 0x04:  # if
+                if pc >= len(code):
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "truncated if immediate"
+                    return self.last_trap
+                var btype = code[pc]
+                pc += 1
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                var cond = stack.pop().as_i32()
+                var arity = 0 if btype == WASM_BLOCK_VOID else 1
+                var else_pc = Int(fb.jump_else[op_pc])
+                var end_pc = Int(fb.jump_end[op_pc])
+                if cond != 0:
+                    frames[top_fi].pc = pc
+                    frames[top_fi].labels.append(_WasmLabel(0x04, pc, end_pc, len(stack), arity))
+                elif else_pc >= 0:
+                    frames[top_fi].pc = else_pc
+                    frames[top_fi].labels.append(_WasmLabel(0x04, else_pc, end_pc, len(stack), arity))
+                else:
+                    frames[top_fi].pc = end_pc
+            elif op == 0x05:  # else (reached at end of taken `if` branch -> jump to `end`)
+                if len(frames[top_fi].labels) == 0:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                var lbl = frames[top_fi].labels.pop()
+                frames[top_fi].pc = lbl.end_pc
+            elif op == 0x0B:  # end
+                if len(frames[top_fi].labels) > 0:
+                    _ = frames[top_fi].labels.pop()
+                else:
+                    _ = frames.pop()
+            elif op == 0x0C or op == 0x0D or op == 0x0E:  # br / br_if / br_table
+                var depth: Int
+                var do_branch = True
+                if op == 0x0C:
+                    depth = Int(_read_u32_leb_code(code, pc))
+                    frames[top_fi].pc = pc
+                elif op == 0x0D:
+                    depth = Int(_read_u32_leb_code(code, pc))
+                    frames[top_fi].pc = pc
+                    if len(stack) < 1:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    do_branch = stack.pop().as_i32() != 0
+                else:
+                    var cnt = Int(_read_u32_leb_code(code, pc))
+                    var targets = List[Int](capacity=cnt + 1)
+                    for _ in range(cnt + 1):
+                        targets.append(Int(_read_u32_leb_code(code, pc)))
+                    frames[top_fi].pc = pc
+                    if len(stack) < 1:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var idx = Int(stack.pop().as_u32())
+                    depth = targets[idx] if idx < cnt else targets[cnt]
+                if do_branch:
+                    var n_lbl = len(frames[top_fi].labels)
+                    if depth == n_lbl:
+                        # Branch out of function body (equivalent to return)
+                        var arity = frames[top_fi].result_arity
+                        var sbase = frames[top_fi].stack_base
+                        var keep = List[WasmVal](capacity=arity)
+                        for _ in range(arity):
+                            if len(stack) > 0:
+                                keep.append(stack.pop())
+                        while len(stack) > sbase:
+                            _ = stack.pop()
+                        for k in range(len(keep) - 1, -1, -1):
+                            stack.append(keep[k])
+                        _ = frames.pop()
+                    elif depth > n_lbl:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    else:
+                        var target_idx = n_lbl - 1 - depth
+                        var lbl = frames[top_fi].labels[target_idx]
+                        if lbl.kind == 0x03:  # loop: keep loop label, jump to start_pc
+                            while len(frames[top_fi].labels) > target_idx + 1:
+                                _ = frames[top_fi].labels.pop()
+                            while len(stack) > lbl.stack_height:
+                                _ = stack.pop()
+                            frames[top_fi].pc = lbl.start_pc
+                        else:  # block / if: pop label, preserve result arity, jump to end_pc
+                            var keep = List[WasmVal](capacity=lbl.arity)
+                            for _ in range(lbl.arity):
+                                if len(stack) > 0:
+                                    keep.append(stack.pop())
+                            while len(frames[top_fi].labels) > target_idx:
+                                _ = frames[top_fi].labels.pop()
+                            while len(stack) > lbl.stack_height:
+                                _ = stack.pop()
+                            for k in range(len(keep) - 1, -1, -1):
+                                stack.append(keep[k])
+                            frames[top_fi].pc = lbl.end_pc
+            elif op == 0x0F:  # return
+                var arity = frames[top_fi].result_arity
+                var sbase = frames[top_fi].stack_base
+                var keep = List[WasmVal](capacity=arity)
+                for _ in range(arity):
+                    if len(stack) > 0:
+                        keep.append(stack.pop())
+                while len(stack) > sbase:
+                    _ = stack.pop()
+                for k in range(len(keep) - 1, -1, -1):
+                    stack.append(keep[k])
+                _ = frames.pop()
+            elif op == 0x10:  # call
+                var target_fn = Int(_read_u32_leb_code(code, pc))
+                frames[top_fi].pc = pc
+                if target_fn < n_imports:
+                    var hid = self.module.imports[target_fn].host_id
+                    var htrap = self._invoke_wasm_host(hid, stack, world_addr, exposed_tids)
+                    if htrap != TRAP_NONE:
+                        self.last_trap = htrap
+                        return self.last_trap
+                else:
+                    var lf = target_fn - n_imports
+                    if lf < 0 or lf >= len(self.module.functions):
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    if len(frames) >= MOD_MAX_CALL_DEPTH:
+                        self.last_trap = TRAP_STACK_OVERFLOW
+                        self.last_trap_msg = "wasm call stack depth exceeded"
+                        return self.last_trap
+                    var nf = self._make_frame(lf, stack)
+                    if not nf[0]:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    frames.append(nf[1].copy())
+
+            # ---- Parametric instructions ----
+            elif op == 0x1A:  # drop
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                _ = stack.pop()
+            elif op == 0x1B:  # select
+                if len(stack) < 3:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                var c = stack.pop().as_i32()
+                var v2 = stack.pop()
+                var v1 = stack.pop()
+                stack.append(v1 if c != 0 else v2)
+
+            # ---- Variable instructions ----
+            elif op == 0x20:  # local.get
+                var idx = Int(_read_u32_leb_code(code, pc))
+                frames[top_fi].pc = pc
+                if idx < 0 or idx >= len(frames[top_fi].locals):
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                stack.append(frames[top_fi].locals[idx])
+            elif op == 0x21:  # local.set
+                var idx = Int(_read_u32_leb_code(code, pc))
+                frames[top_fi].pc = pc
+                if idx < 0 or idx >= len(frames[top_fi].locals) or len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                frames[top_fi].locals[idx] = stack.pop()
+            elif op == 0x22:  # local.tee
+                var idx = Int(_read_u32_leb_code(code, pc))
+                frames[top_fi].pc = pc
+                if idx < 0 or idx >= len(frames[top_fi].locals) or len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                frames[top_fi].locals[idx] = stack[len(stack) - 1]
+            elif op == 0x23:  # global.get
+                var idx = Int(_read_u32_leb_code(code, pc))
+                frames[top_fi].pc = pc
+                if idx < 0 or idx >= len(self.globals):
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                stack.append(self.globals[idx])
+            elif op == 0x24:  # global.set
+                var idx = Int(_read_u32_leb_code(code, pc))
+                frames[top_fi].pc = pc
+                if idx < 0 or idx >= len(self.globals) or len(stack) < 1 or not self.module.globals[idx].mutable:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                self.globals[idx] = stack.pop()
+
+            # ---- Bounds-checked linear memory instructions ----
+            elif op >= 0x28 and op <= 0x3E:
+                _ = _read_u32_leb_code(code, pc)  # align hint
+                var mem_off = _read_u32_leb_code(code, pc)
+                frames[top_fi].pc = pc
+                if op <= 0x35:  # load
+                    if len(stack) < 1:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var base = stack.pop().as_u32()
+                    if op == 0x28:  # i32.load
+                        var b = self._mem_bounds_ok(base, mem_off, 4)
+                        if not b[0]:
+                            self.last_trap = TRAP_MEMORY_OOB
+                            self.last_trap_msg = "wasm i32.load out of bounds"
+                            return self.last_trap
+                        var v = (
+                            UInt32(self.memory[b[1]])
+                            | (UInt32(self.memory[b[1] + 1]) << 8)
+                            | (UInt32(self.memory[b[1] + 2]) << 16)
+                            | (UInt32(self.memory[b[1] + 3]) << 24)
+                        )
+                        stack.append(WasmVal.i32(Int32(v)))
+                    elif op == 0x29:  # i64.load
+                        var b = self._mem_bounds_ok(base, mem_off, 8)
+                        if not b[0]:
+                            self.last_trap = TRAP_MEMORY_OOB
+                            return self.last_trap
+                        var v: UInt64 = 0
+                        for k in range(8):
+                            v |= UInt64(self.memory[b[1] + k]) << UInt64(k * 8)
+                        stack.append(WasmVal.i64(Int64(v)))
+                    elif op == 0x2A:  # f32.load
+                        var b = self._mem_bounds_ok(base, mem_off, 4)
+                        if not b[0]:
+                            self.last_trap = TRAP_MEMORY_OOB
+                            return self.last_trap
+                        var v = (
+                            UInt32(self.memory[b[1]])
+                            | (UInt32(self.memory[b[1] + 1]) << 8)
+                            | (UInt32(self.memory[b[1] + 2]) << 16)
+                            | (UInt32(self.memory[b[1] + 3]) << 24)
+                        )
+                        stack.append(WasmVal.f32(f32_from_bits(v)))
+                    elif op == 0x2B:  # f64.load
+                        var b = self._mem_bounds_ok(base, mem_off, 8)
+                        if not b[0]:
+                            self.last_trap = TRAP_MEMORY_OOB
+                            return self.last_trap
+                        var v: UInt64 = 0
+                        for k in range(8):
+                            v |= UInt64(self.memory[b[1] + k]) << UInt64(k * 8)
+                        stack.append(WasmVal.f64(f64_from_bits(v)))
+                    elif op == 0x2C or op == 0x2D:  # i32.load8_s / u
+                        var b = self._mem_bounds_ok(base, mem_off, 1)
+                        if not b[0]:
+                            self.last_trap = TRAP_MEMORY_OOB
+                            return self.last_trap
+                        var bv = self.memory[b[1]]
+                        var iv = Int32(Int8(bv)) if op == 0x2C else Int32(UInt32(bv))
+                        stack.append(WasmVal.i32(iv))
+                    elif op == 0x2E or op == 0x2F:  # i32.load16_s / u
+                        var b = self._mem_bounds_ok(base, mem_off, 2)
+                        if not b[0]:
+                            self.last_trap = TRAP_MEMORY_OOB
+                            return self.last_trap
+                        var u16 = UInt16(self.memory[b[1]]) | (UInt16(self.memory[b[1] + 1]) << 8)
+                        var iv = Int32(Int16(u16)) if op == 0x2E else Int32(UInt32(u16))
+                        stack.append(WasmVal.i32(iv))
+                    else:
+                        self.last_trap = TRAP_INVALID_OP
+                        return self.last_trap
+                else:  # store (0x36..0x3E)
+                    if len(stack) < 2:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var val = stack.pop()
+                    var base = stack.pop().as_u32()
+                    if op == 0x36 or op == 0x38:  # i32.store / f32.store
+                        var b = self._mem_bounds_ok(base, mem_off, 4)
+                        if not b[0]:
+                            self.last_trap = TRAP_MEMORY_OOB
+                            self.last_trap_msg = "wasm store out of bounds"
+                            return self.last_trap
+                        var u = UInt32(val.bits & 0xFFFFFFFF)
+                        self.memory[b[1]] = UInt8(u & 0xFF)
+                        self.memory[b[1] + 1] = UInt8((u >> 8) & 0xFF)
+                        self.memory[b[1] + 2] = UInt8((u >> 16) & 0xFF)
+                        self.memory[b[1] + 3] = UInt8((u >> 24) & 0xFF)
+                    elif op == 0x37 or op == 0x39:  # i64.store / f64.store
+                        var b = self._mem_bounds_ok(base, mem_off, 8)
+                        if not b[0]:
+                            self.last_trap = TRAP_MEMORY_OOB
+                            return self.last_trap
+                        for k in range(8):
+                            self.memory[b[1] + k] = UInt8((val.bits >> UInt64(k * 8)) & 0xFF)
+                    elif op == 0x3A:  # i32.store8
+                        var b = self._mem_bounds_ok(base, mem_off, 1)
+                        if not b[0]:
+                            self.last_trap = TRAP_MEMORY_OOB
+                            return self.last_trap
+                        self.memory[b[1]] = UInt8(val.bits & 0xFF)
+                    elif op == 0x3B:  # i32.store16
+                        var b = self._mem_bounds_ok(base, mem_off, 2)
+                        if not b[0]:
+                            self.last_trap = TRAP_MEMORY_OOB
+                            return self.last_trap
+                        self.memory[b[1]] = UInt8(val.bits & 0xFF)
+                        self.memory[b[1] + 1] = UInt8((val.bits >> 8) & 0xFF)
+                    else:
+                        self.last_trap = TRAP_INVALID_OP
+                        return self.last_trap
+            elif op == 0x3F:  # memory.size
+                if pc >= len(code):
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                frames[top_fi].pc = pc + 1
+                stack.append(WasmVal.i32(Int32(self.mem_pages)))
+            elif op == 0x40:  # memory.grow
+                if pc >= len(code) or len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                frames[top_fi].pc = pc + 1
+                var delta = Int(stack.pop().as_u32())
+                var cap_pages = min(self.module.max_mem_pages, self.manifest.max_memory_pages)
+                if delta < 0 or self.mem_pages + delta > cap_pages:
+                    stack.append(WasmVal.i32(-1))
+                else:
+                    var old_pages = self.mem_pages
+                    var add_bytes = delta * MOD_WASM_PAGE_BYTES
+                    for _ in range(add_bytes):
+                        self.memory.append(0)
+                    self.mem_pages += delta
+                    stack.append(WasmVal.i32(Int32(old_pages)))
+
+            # ---- Constants ----
+            elif op == 0x41:  # i32.const
+                var v = _read_i32_leb_code(code, pc)
+                frames[top_fi].pc = pc
+                stack.append(WasmVal.i32(v))
+            elif op == 0x42:  # i64.const
+                var v = _read_i64_leb_code(code, pc)
+                frames[top_fi].pc = pc
+                stack.append(WasmVal.i64(v))
+            elif op == 0x43:  # f32.const
+                if pc + 4 > len(code):
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "truncated f32.const immediate"
+                    return self.last_trap
+                var bits = (
+                    UInt32(code[pc])
+                    | (UInt32(code[pc + 1]) << 8)
+                    | (UInt32(code[pc + 2]) << 16)
+                    | (UInt32(code[pc + 3]) << 24)
+                )
+                frames[top_fi].pc = pc + 4
+                stack.append(WasmVal.f32(f32_from_bits(bits)))
+            elif op == 0x44:  # f64.const
+                if pc + 8 > len(code):
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "truncated f64.const immediate"
+                    return self.last_trap
+                var bits: UInt64 = 0
+                for k in range(8):
+                    bits |= UInt64(code[pc + k]) << UInt64(k * 8)
+                frames[top_fi].pc = pc + 8
+                stack.append(WasmVal.f64(f64_from_bits(bits)))
+
+            # ---- Comparisons (bounds-checked operand pops) ----
+            elif op == 0x45:  # i32.eqz
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                var a = stack.pop().as_i32()
+                stack.append(WasmVal.i32(Int32(1) if a == 0 else Int32(0)))
+            elif op >= 0x46 and op <= 0x4F:  # i32 relops
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                var b = stack.pop()
+                var a = stack.pop()
+                var res = False
+                if op == 0x46: res = a.as_i32() == b.as_i32()
+                elif op == 0x47: res = a.as_i32() != b.as_i32()
+                elif op == 0x48: res = a.as_i32() < b.as_i32()
+                elif op == 0x49: res = a.as_u32() < b.as_u32()
+                elif op == 0x4A: res = a.as_i32() > b.as_i32()
+                elif op == 0x4B: res = a.as_u32() > b.as_u32()
+                elif op == 0x4C: res = a.as_i32() <= b.as_i32()
+                elif op == 0x4D: res = a.as_u32() <= b.as_u32()
+                elif op == 0x4E: res = a.as_i32() >= b.as_i32()
+                elif op == 0x4F: res = a.as_u32() >= b.as_u32()
+                stack.append(WasmVal.i32(Int32(1) if res else Int32(0)))
+            elif op == 0x50:  # i64.eqz
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                var a = stack.pop().as_i64()
+                stack.append(WasmVal.i32(Int32(1) if a == 0 else Int32(0)))
+            elif op >= 0x51 and op <= 0x5A:  # i64 relops
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                var b = stack.pop()
+                var a = stack.pop()
+                var res = False
+                if op == 0x51: res = a.as_i64() == b.as_i64()
+                elif op == 0x52: res = a.as_i64() != b.as_i64()
+                elif op == 0x53: res = a.as_i64() < b.as_i64()
+                elif op == 0x54: res = a.bits < b.bits
+                elif op == 0x55: res = a.as_i64() > b.as_i64()
+                elif op == 0x56: res = a.bits > b.bits
+                elif op == 0x57: res = a.as_i64() <= b.as_i64()
+                elif op == 0x58: res = a.bits <= b.bits
+                elif op == 0x59: res = a.as_i64() >= b.as_i64()
+                elif op == 0x5A: res = a.bits >= b.bits
+                stack.append(WasmVal.i32(Int32(1) if res else Int32(0)))
+            elif op >= 0x5B and op <= 0x60:  # f32 relops
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                var b = stack.pop().as_f32()
+                var a = stack.pop().as_f32()
+                var res = False
+                if op == 0x5B: res = a == b
+                elif op == 0x5C: res = a != b
+                elif op == 0x5D: res = a < b
+                elif op == 0x5E: res = a > b
+                elif op == 0x5F: res = a <= b
+                elif op == 0x60: res = a >= b
+                stack.append(WasmVal.i32(Int32(1) if res else Int32(0)))
+            elif op >= 0x61 and op <= 0x66:  # f64 relops
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                var b = stack.pop().as_f64()
+                var a = stack.pop().as_f64()
+                var res = False
+                if op == 0x61: res = a == b
+                elif op == 0x62: res = a != b
+                elif op == 0x63: res = a < b
+                elif op == 0x64: res = a > b
+                elif op == 0x65: res = a <= b
+                elif op == 0x66: res = a >= b
+                stack.append(WasmVal.i32(Int32(1) if res else Int32(0)))
+
+            # ---- i32 numeric ops (bounds-checked + truncating div_s/rem_s + INT32_MIN/-1 trap) ----
+            elif op >= 0x6A and op <= 0x78:
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                var b = stack.pop()
+                var a = stack.pop()
+                var ai = a.as_i32()
+                var bi = b.as_i32()
+                var au = a.as_u32()
+                var bu = b.as_u32()
+                if op == 0x6A: stack.append(WasmVal.i32(Int32(au + bu)))
+                elif op == 0x6B: stack.append(WasmVal.i32(Int32(au - bu)))
+                elif op == 0x6C: stack.append(WasmVal.i32(Int32(au * bu)))
+                elif op == 0x6D:  # div_s (truncating toward zero; traps on /0 and INT32_MIN / -1)
+                    if bi == 0:
+                        self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i32.div_s divide by zero"
+                        return self.last_trap
+                    if ai == Int32(-2147483648) and bi == Int32(-1):
+                        self.last_trap = TRAP_INT_OVERFLOW
+                        self.last_trap_msg = "wasm i32.div_s integer overflow (INT32_MIN / -1)"
+                        return self.last_trap
+                    var neg = (ai < 0) != (bi < 0)
+                    var ua = UInt64(-Int64(ai)) if ai < 0 else UInt64(Int64(ai))
+                    var ub = UInt64(-Int64(bi)) if bi < 0 else UInt64(Int64(bi))
+                    var q = Int64(ua // ub)
+                    stack.append(WasmVal.i32(Int32(-q if neg else q)))
+                elif op == 0x6E:  # div_u
+                    if bu == 0:
+                        self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i32.div_u divide by zero"
+                        return self.last_trap
+                    stack.append(WasmVal.i32(Int32(au // bu)))
+                elif op == 0x6F:  # rem_s (truncating toward zero; INT32_MIN % -1 == 0 per Wasm spec)
+                    if bi == 0:
+                        self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i32.rem_s divide by zero"
+                        return self.last_trap
+                    if ai == Int32(-2147483648) and bi == Int32(-1):
+                        stack.append(WasmVal.i32(Int32(0)))
+                    else:
+                        var ua = UInt64(-Int64(ai)) if ai < 0 else UInt64(Int64(ai))
+                        var ub = UInt64(-Int64(bi)) if bi < 0 else UInt64(Int64(bi))
+                        var r = Int64(ua % ub)
+                        stack.append(WasmVal.i32(Int32(-r if ai < 0 else r)))
+                elif op == 0x70:  # rem_u
+                    if bu == 0:
+                        self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i32.rem_u divide by zero"
+                        return self.last_trap
+                    stack.append(WasmVal.i32(Int32(au % bu)))
+                elif op == 0x71: stack.append(WasmVal.i32(Int32(au & bu)))
+                elif op == 0x72: stack.append(WasmVal.i32(Int32(au | bu)))
+                elif op == 0x73: stack.append(WasmVal.i32(Int32(au ^ bu)))
+                elif op == 0x74: stack.append(WasmVal.i32(Int32(au << (bu & 31))))
+                elif op == 0x75: stack.append(WasmVal.i32(ai >> Int32(bu & 31)))
+                elif op == 0x76: stack.append(WasmVal.i32(Int32(au >> (bu & 31))))
+                elif op == 0x77:
+                    var s = bu & 31
+                    stack.append(WasmVal.i32(Int32((au << s) | (au >> ((32 - s) & 31)))))
+                elif op == 0x78:
+                    var s = bu & 31
+                    stack.append(WasmVal.i32(Int32((au >> s) | (au << ((32 - s) & 31)))))
+
+            # ---- i64 numeric ops (bounds-checked + truncating div_s/rem_s + INT64_MIN/-1 trap) ----
+            elif op >= 0x7C and op <= 0x88:
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                var b = stack.pop()
+                var a = stack.pop()
+                var ai = a.as_i64()
+                var bi = b.as_i64()
+                var au = a.bits
+                var bu = b.bits
+                if op == 0x7C: stack.append(WasmVal.i64(Int64(au + bu)))
+                elif op == 0x7D: stack.append(WasmVal.i64(Int64(au - bu)))
+                elif op == 0x7E: stack.append(WasmVal.i64(Int64(au * bu)))
+                elif op == 0x7F:  # i64.div_s
+                    if bi == 0:
+                        self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i64.div_s divide by zero"
+                        return self.last_trap
+                    if au == UInt64(0x8000000000000000) and bi == Int64(-1):
+                        self.last_trap = TRAP_INT_OVERFLOW
+                        self.last_trap_msg = "wasm i64.div_s integer overflow (INT64_MIN / -1)"
+                        return self.last_trap
+                    var neg = (ai < 0) != (bi < 0)
+                    var ua = (UInt64(0) - au) if ai < 0 else au
+                    var ub = (UInt64(0) - bu) if bi < 0 else bu
+                    var q = ua // ub
+                    stack.append(WasmVal.i64(Int64(UInt64(0) - q) if neg else Int64(q)))
+                elif op == 0x80:
+                    if bu == 0:
+                        self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i64.div_u divide by zero"
+                        return self.last_trap
+                    stack.append(WasmVal.i64(Int64(au // bu)))
+                elif op == 0x81:  # i64.rem_s
+                    if bi == 0:
+                        self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i64.rem_s divide by zero"
+                        return self.last_trap
+                    if au == UInt64(0x8000000000000000) and bi == Int64(-1):
+                        stack.append(WasmVal.i64(Int64(0)))
+                    else:
+                        var ua = (UInt64(0) - au) if ai < 0 else au
+                        var ub = (UInt64(0) - bu) if bi < 0 else bu
+                        var r = ua % ub
+                        stack.append(WasmVal.i64(Int64(UInt64(0) - r) if ai < 0 else Int64(r)))
+                elif op == 0x82:
+                    if bu == 0:
+                        self.last_trap = TRAP_DIV_BY_ZERO
+                        self.last_trap_msg = "wasm i64.rem_u divide by zero"
+                        return self.last_trap
+                    stack.append(WasmVal.i64(Int64(au % bu)))
+                elif op == 0x83: stack.append(WasmVal.i64(Int64(au & bu)))
+                elif op == 0x84: stack.append(WasmVal.i64(Int64(au | bu)))
+                elif op == 0x85: stack.append(WasmVal.i64(Int64(au ^ bu)))
+                elif op == 0x86: stack.append(WasmVal.i64(Int64(au << (bu & 63))))
+                elif op == 0x87: stack.append(WasmVal.i64(ai >> Int64(bu & 63)))
+                elif op == 0x88: stack.append(WasmVal.i64(Int64(au >> (bu & 63))))
+
+            # ---- f32 numeric ops ----
+            elif op >= 0x8B and op <= 0x91:
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                var a = stack.pop().as_f32()
+                if op == 0x8B: stack.append(WasmVal.f32(abs(a)))
+                elif op == 0x8C: stack.append(WasmVal.f32(-a))
+                elif op == 0x8D: stack.append(WasmVal.f32(ceil(a)))
+                elif op == 0x8E: stack.append(WasmVal.f32(floor(a)))
+                elif op == 0x8F: stack.append(WasmVal.f32(trunc(a)))
+                elif op == 0x90: stack.append(WasmVal.f32(floor(a + Float32(0.5))))
+                elif op == 0x91: stack.append(WasmVal.f32(quiet_nan() if a < Float32(0.0) else sqrt(a)))
+            elif op >= 0x92 and op <= 0x98:
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                var b = stack.pop().as_f32()
+                var a = stack.pop().as_f32()
+                if op == 0x92: stack.append(WasmVal.f32(a + b))
+                elif op == 0x93: stack.append(WasmVal.f32(a - b))
+                elif op == 0x94: stack.append(WasmVal.f32(a * b))
+                elif op == 0x95: stack.append(WasmVal.f32(a / b))
+                elif op == 0x96: stack.append(WasmVal.f32(quiet_nan() if (is_nan(a) or is_nan(b)) else min(a, b)))
+                elif op == 0x97: stack.append(WasmVal.f32(quiet_nan() if (is_nan(a) or is_nan(b)) else max(a, b)))
+                elif op == 0x98:
+                    var ab = f32_bits(a) & 0x7FFFFFFF
+                    var sb = f32_bits(b) & 0x80000000
+                    stack.append(WasmVal.f32(f32_from_bits(ab | sb)))
+
+            # ---- f64 numeric ops ----
+            elif op >= 0x99 and op <= 0x9F:
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                var a = stack.pop().as_f64()
+                if op == 0x99: stack.append(WasmVal.f64(abs(a)))
+                elif op == 0x9A: stack.append(WasmVal.f64(-a))
+                elif op == 0x9B: stack.append(WasmVal.f64(ceil(a)))
+                elif op == 0x9C: stack.append(WasmVal.f64(floor(a)))
+                elif op == 0x9D: stack.append(WasmVal.f64(trunc(a)))
+                elif op == 0x9E: stack.append(WasmVal.f64(floor(a + 0.5)))
+                elif op == 0x9F: stack.append(WasmVal.f64(quiet_nan_f64() if a < 0.0 else sqrt(a)))
+            elif op >= 0xA0 and op <= 0xA6:
+                if len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                var b = stack.pop().as_f64()
+                var a = stack.pop().as_f64()
+                if op == 0xA0: stack.append(WasmVal.f64(a + b))
+                elif op == 0xA1: stack.append(WasmVal.f64(a - b))
+                elif op == 0xA2: stack.append(WasmVal.f64(a * b))
+                elif op == 0xA3: stack.append(WasmVal.f64(a / b))
+                elif op == 0xA4: stack.append(WasmVal.f64(quiet_nan_f64() if (is_nan_f64(a) or is_nan_f64(b)) else min(a, b)))
+                elif op == 0xA5: stack.append(WasmVal.f64(quiet_nan_f64() if (is_nan_f64(a) or is_nan_f64(b)) else max(a, b)))
+                elif op == 0xA6:
+                    var ab = f64_bits(a) & 0x7FFFFFFFFFFFFFFF
+                    var sb = f64_bits(b) & 0x8000000000000000
+                    stack.append(WasmVal.f64(f64_from_bits(ab | sb)))
+
+            # ---- Conversions (bounds-checked operand pop) ----
+            elif op >= 0xA7 and op <= 0xBF:
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm operand stack underflow"
+                    return self.last_trap
+                if op == 0xA7:  # i32.wrap_i64
+                    stack.append(WasmVal.i32(Int32(UInt32(stack.pop().bits & 0xFFFFFFFF))))
+                elif op == 0xA8:  # i32.trunc_f32_s
+                    stack.append(WasmVal.i32(Int32(trunc(stack.pop().as_f32()))))
+                elif op == 0xA9:  # i32.trunc_f32_u
+                    stack.append(WasmVal.i32(Int32(UInt32(trunc(stack.pop().as_f32())))))
+                elif op == 0xAA:  # i32.trunc_f64_s
+                    stack.append(WasmVal.i32(Int32(trunc(stack.pop().as_f64()))))
+                elif op == 0xAB:  # i32.trunc_f64_u
+                    stack.append(WasmVal.i32(Int32(UInt32(trunc(stack.pop().as_f64())))))
+                elif op == 0xAC:  # i64.extend_i32_s
+                    stack.append(WasmVal.i64(Int64(stack.pop().as_i32())))
+                elif op == 0xAD:  # i64.extend_i32_u
+                    stack.append(WasmVal.i64(Int64(UInt64(stack.pop().as_u32()))))
+                elif op == 0xB2:  # f32.convert_i32_s
+                    stack.append(WasmVal.f32(Float32(stack.pop().as_i32())))
+                elif op == 0xB3:  # f32.convert_i32_u
+                    stack.append(WasmVal.f32(Float32(stack.pop().as_u32())))
+                elif op == 0xB6:  # f32.demote_f64
+                    stack.append(WasmVal.f32(Float32(stack.pop().as_f64())))
+                elif op == 0xB7:  # f64.convert_i32_s
+                    stack.append(WasmVal.f64(Float64(stack.pop().as_i32())))
+                elif op == 0xB8:  # f64.convert_i32_u
+                    stack.append(WasmVal.f64(Float64(stack.pop().as_u32())))
+                elif op == 0xBB:  # f64.promote_f32
+                    stack.append(WasmVal.f64(Float64(stack.pop().as_f32())))
+                elif op == 0xBC:  # i32.reinterpret_f32
+                    stack.append(WasmVal.i32(stack.pop().as_i32()))
+                elif op == 0xBE:  # f32.reinterpret_i32
+                    stack.append(WasmVal.f32(stack.pop().as_f32()))
+                elif op == 0xBD:  # i64.reinterpret_f64
+                    stack.append(WasmVal.i64(stack.pop().as_i64()))
+                elif op == 0xBF:  # f64.reinterpret_i64
+                    stack.append(WasmVal.f64(stack.pop().as_f64()))
+                else:
+                    self.last_trap = TRAP_INVALID_OP
+                    self.last_trap_msg = "unsupported wasm opcode 0x" + String(Int(op))
+                    return self.last_trap
+            else:
+                self.last_trap = TRAP_INVALID_OP
+                self.last_trap_msg = "unsupported wasm opcode 0x" + String(Int(op))
+                return self.last_trap
+
+        for i in range(len(stack)):
+            self.last_results.append(stack[i])
+        return TRAP_NONE
+
+    # ---- Legacy 10-opcode Float64 VM (preserved for backward compatibility) ----
+
+    def _required_cap(self, host_fn: Int) -> UInt32:
+        if host_fn == HOST_FN_GET_TIME:
+            return MOD_CAP_READ_STATE
+        if host_fn == HOST_FN_EMIT_EVENT:
+            return MOD_CAP_EMIT_EVENT
+        if host_fn == HOST_FN_SPAWN_PREFAB:
+            return MOD_CAP_SPAWN_ENTITY
+        return UInt32(0xFFFFFFFF)
+
+    def run(mut self, prog: ModProgram) -> Int:
+        """Executes legacy `ModProgram` under capability + fuel isolation; returns `TRAP_NONE` on `OP_HALT`."""
+        self.last_trap = TRAP_NONE
+        self.last_fuel_used = 0
+        var n_code = len(prog.code)
+        var n_consts = len(prog.consts)
+        if len(self.regs) != MOD_NUM_REGS or n_code > MOD_MAX_CODE_LEN or n_consts > MOD_MAX_CONSTS:
+            self.last_trap = TRAP_BOUNDS
+            return self.last_trap
+
+        var pc = 0
+        var fuel = min(max(0, self.manifest.fuel_limit), MOD_MAX_FUEL_LIMIT)
+        var granted_caps = self.manifest.granted_caps & MOD_CAP_ALL
+        var max_events = min(max(0, self.manifest.max_events), MOD_MAX_EVENTS)
+        var max_spawns = min(max(0, self.manifest.max_spawns), MOD_MAX_SPAWNS)
+
+        while pc >= 0 and pc < n_code:
+            if fuel <= 0:
+                self.last_trap = TRAP_OUT_OF_FUEL
+                return self.last_trap
+            fuel -= 1
+            self.last_fuel_used += 1
+
+            var ins = prog.code[pc]
+            var a = Int(ins.a)
+            var b = Int(ins.b)
+            var c = Int(ins.c)
+            pc += 1
+
+            if ins.op == OP_HALT:
+                return TRAP_NONE
+            elif ins.op == OP_LOAD_K:
+                if a >= MOD_NUM_REGS or b < 0 or b >= n_consts:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                self.regs[a] = prog.consts[b]
+            elif ins.op == OP_ADD:
+                if a >= MOD_NUM_REGS or b < 0 or b >= MOD_NUM_REGS or c >= MOD_NUM_REGS:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                self.regs[a] = self.regs[b] + self.regs[c]
+            elif ins.op == OP_SUB:
+                if a >= MOD_NUM_REGS or b < 0 or b >= MOD_NUM_REGS or c >= MOD_NUM_REGS:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                self.regs[a] = self.regs[b] - self.regs[c]
+            elif ins.op == OP_MUL:
+                if a >= MOD_NUM_REGS or b < 0 or b >= MOD_NUM_REGS or c >= MOD_NUM_REGS:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                self.regs[a] = self.regs[b] * self.regs[c]
+            elif ins.op == OP_DIV:
+                if a >= MOD_NUM_REGS or b < 0 or b >= MOD_NUM_REGS or c >= MOD_NUM_REGS:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                if self.regs[c] == 0.0:
+                    self.last_trap = TRAP_DIV_BY_ZERO
+                    return self.last_trap
+                self.regs[a] = self.regs[b] / self.regs[c]
+            elif ins.op == OP_LT:
+                if a >= MOD_NUM_REGS or b < 0 or b >= MOD_NUM_REGS or c >= MOD_NUM_REGS:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                self.regs[a] = 1.0 if self.regs[b] < self.regs[c] else 0.0
+            elif ins.op == OP_JMP:
+                if b < 0 or b >= n_code:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                pc = b
+            elif ins.op == OP_JMP_IF:
+                if a >= MOD_NUM_REGS or b < 0 or b >= n_code:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                if self.regs[a] != 0.0 and isfinite(self.regs[a]):
+                    pc = b
+            elif ins.op == OP_HOST_CALL:
+                if a >= MOD_NUM_REGS or c >= MOD_NUM_REGS:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                var req = self._required_cap(b)
+                if req == UInt32(0xFFFFFFFF) or (granted_caps & req) != req:
+                    self.last_trap = TRAP_CAPABILITY_DENIED
+                    return self.last_trap
+                if b == HOST_FN_GET_TIME:
+                    self.regs[a] = self.host_time_sec
+                elif b == HOST_FN_EMIT_EVENT:
+                    if len(self.emitted_events) >= max_events:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var ev = self.regs[c]
+                    if not isfinite(ev):
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    self.emitted_events.append(ev)
+                    self.regs[a] = Float64(len(self.emitted_events))
+                elif b == HOST_FN_SPAWN_PREFAB:
+                    if len(self.spawned_prefabs) >= max_spawns:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var raw_id = self.regs[c]
+                    if not isfinite(raw_id) or raw_id < 0.0 or raw_id > Float64(0x7FFFFFFF):
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    self.spawned_prefabs.append(Int(raw_id))
+                    self.regs[a] = Float64(len(self.spawned_prefabs))
+                else:
+                    self.last_trap = TRAP_CAPABILITY_DENIED
+                    return self.last_trap
+            else:
+                self.last_trap = TRAP_INVALID_OP
+                return self.last_trap
+
+        return TRAP_NONE

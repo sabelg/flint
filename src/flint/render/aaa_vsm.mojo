@@ -22,6 +22,7 @@ from flint.render.spirv import (
     emit,
 )
 from flint.render.aaa_visbuffer import (
+    AAA_CAMERA_FAR_WORD, AAA_ORTHO_HEIGHT_WORD, emit_projection_scale,
     emit_alpha_cutoff,
     AAA_INSTANCE_WORDS,
     AAA_MAX_BINDLESS,
@@ -65,6 +66,171 @@ comptime VSM_GLOBALS_CASCADE_FLAG_WORD: Int = 167
 comptime VSM_GLOBALS_CASCADE_1_WORD: Int = 168    # 16 floats: [168..183]
 comptime VSM_GLOBALS_CASCADE_2_WORD: Int = 184    # 16 floats: [184..199]
 comptime VSM_GLOBALS_CASCADE_3_WORD: Int = 200    # 16 floats: [200..215]
+
+# --- sota:shadow hook --- Area G `b_globals` words (in the 216..255 gap after the cascades; 236..243 is Area G's so
+# other areas can take 216..235): 236 toroidal flag, 237..240 per-cascade toroidal slot offsets `ox | oy << 8`,
+# 241..243 contact shadows (length m, thickness m, steps; 0 steps = off). See `sota_shadow_vsm.mojo`.
+comptime SOTA_SHADOW_GLOBALS_TOROIDAL_WORD: Int = 236
+comptime SOTA_SHADOW_GLOBALS_TOROIDAL_OFFSETS_WORD: Int = 237
+comptime SOTA_SHADOW_GLOBALS_CONTACT_WORD: Int = 241
+# r3 (taken from the shared 216..235 range): 234 flags (bit 0 coarse fallback: samplers use the finest *resident*
+# cascade; bit 1 froxel fog requests its own pages; bit 2 soft fog taps; bit 3 parent pages are requested and the pool
+# allocates coarse-first, only while it is oversubscribed),
+# 235 fog shadow footprint scale (float, fog cascade = finest whose texel >= scale x froxel width).
+comptime SOTA_SHADOW_GLOBALS_FLAGS_WORD: Int = 234
+comptime SOTA_SHADOW_GLOBALS_FOG_WORD: Int = 235
+comptime SOTA_SHADOW_FLAG_COARSE_FALLBACK: Int = 1
+comptime SOTA_SHADOW_FLAG_FOG_REQUESTS: Int = 2
+comptime SOTA_SHADOW_FLAG_FOG_SOFT: Int = 4
+comptime SOTA_SHADOW_FLAG_PARENT_MARKS: Int = 8  # set only while the pool is oversubscribed (see SotaShadowState)
+comptime SOTA_SHADOW_FLAG_TIGHT_MARKS: Int = 16  # neighbour pages only when the PCSS kernel reaches them
+
+
+def emit_sota_shadow_neighbour_needs(
+    mut s: AaaSpirvModule, b_globals: UInt32, casc: UInt32, lu: UInt32, lv: UInt32
+) -> List[UInt32]:
+    """Bools (left, right, up, down): does the PCSS kernel of a pixel at window coords (lu, lv) in cascade `casc` reach
+    that neighbour page? v5 requests all four for every pixel. With the flag the kernel reach is
+    max(search = clamp(sun radius, 0.00025, 0.012), filter <= 0.010) x 4^-cascade window uv (`emit_vsm_pcss_shadow`
+    scales its filter cap by the cascade too while the flag is on), + 0.06 page for the normal offset and texel
+    snapping. All true when flag bit 4 is off."""
+    var on = emit_sota_shadow_flag(s, b_globals, SOTA_SHADOW_FLAG_TIGHT_MARKS)
+    var sc = s.select_f(
+        s.ieq(casc, s.uint(0)),
+        s.float(1.0),
+        s.select_f(s.ieq(casc, s.uint(1)), s.float(0.25), s.select_f(s.ieq(casc, s.uint(2)), s.float(0.0625), s.float(0.015625))),
+    )
+    var search = s.nclamp(s.load_float(b_globals, s.uint(51)), s.float(0.00025), s.float(0.012))
+    var m = s.fma(s.fmul(s.nmax(search, s.float(0.010)), sc), s.float(64.0), s.float(0.06))
+    var fx = s.fract(s.fmul(lu, s.float(64.0)))
+    var fy = s.fract(s.fmul(lv, s.float(64.0)))
+    var off = s.logical_not(on)
+    var out = List[UInt32]()
+    out.append(s.logical_or(off, s.flt(fx, m)))
+    out.append(s.logical_or(off, s.fgt(fx, s.fsub(s.float(1.0), m))))
+    out.append(s.logical_or(off, s.flt(fy, m)))
+    out.append(s.logical_or(off, s.fgt(fy, s.fsub(s.float(1.0), m))))
+    return out^
+
+
+def emit_sota_shadow_flag(mut s: AaaSpirvModule, b_globals: UInt32, flag: Int) -> UInt32:
+    """Bool SSA: Area G flag `flag` is set in `b_globals[234]`."""
+    var w = s.load_word(b_globals, s.uint(UInt32(SOTA_SHADOW_GLOBALS_FLAGS_WORD)))
+    return s.ine(s.bit_and(w, s.uint(UInt32(flag))), s.uint(0))
+
+
+def emit_sota_shadow_page_slot(
+    mut s: AaaSpirvModule, b_globals: UInt32, cascade: UInt32, lu: UInt32, lv: UInt32
+) -> UInt32:
+    """Table index (0..16383, toroidal slot) of the page holding cascade-local window coords (lu, lv) in [0, 1]."""
+    var lx = s.umin(s.uint(63), s.saturate_uint(s.fmul(lu, s.float(64.0))))
+    var ly = s.umin(s.uint(63), s.saturate_uint(s.fmul(lv, s.float(64.0))))
+    var qx = s.imul(s.bit_and(cascade, s.uint(1)), s.uint(64))
+    var qy = s.imul(s.shr(cascade, s.uint(1)), s.uint(64))
+    var slot = emit_sota_shadow_toroidal_remap(s, b_globals, s.iadd(qx, lx), s.iadd(qy, ly))
+    return s.iadd(s.imul(slot[1], s.uint(128)), slot[0])
+
+
+def emit_sota_shadow_select_resident_cascade(
+    mut s: AaaSpirvModule, b_globals: UInt32, b_vsm: UInt32, wx: UInt32, wy: UInt32, wz: UInt32, min_casc: UInt32 = 0
+) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32]:
+    """`_emit_select_vsm_cascade` that skips cascades whose page at the point is not resident (pool oversubscribed,
+    or a point no visible surface requested, e.g. fog) when the coarse fallback flag is on: the finest cascade that
+    fits *and* is mapped wins; with none mapped (or the flag off) it is v5's finest fitting cascade.
+    `min_casc` (SSA uint, 0 = none) prefers cascades at least that coarse (the fog's footprint-matched cascade)."""
+    var r = emit_sota_shadow_select_resident_cascade_ex(s, b_globals, b_vsm, wx, wy, wz, min_casc)
+    return (r[0], r[1], r[2], r[3], r[4], r[5], r[6])
+
+
+def emit_sota_shadow_select_resident_cascade_ex(
+    mut s: AaaSpirvModule, b_globals: UInt32, b_vsm: UInt32, wx: UInt32, wy: UInt32, wz: UInt32, min_casc: UInt32 = 0
+) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32]:
+    """As `emit_sota_shadow_select_resident_cascade`, plus [7] = Bool: some cascade has a resident page at the point.
+    Order: the finest resident cascade >= `min_casc`; else the coarsest resident one below it; else v5's finest
+    fitting cascade >= `min_casc` (unmapped: reads lit)."""
+    var mats = List[UInt32]()
+    mats.append(s.uint(56))
+    mats.append(s.uint(UInt32(VSM_GLOBALS_CASCADE_1_WORD)))
+    mats.append(s.uint(UInt32(VSM_GLOBALS_CASCADE_2_WORD)))
+    mats.append(s.uint(UInt32(VSM_GLOBALS_CASCADE_3_WORD)))
+    var biases = List[Float32]()
+    biases.append(0.012)
+    biases.append(0.036)
+    biases.append(0.11)
+    biases.append(0.35)
+    var fb_on = emit_sota_shadow_flag(s, b_globals, SOTA_SHADOW_FLAG_COARSE_FALLBACK)
+    var lcs = List[Tuple[UInt32, UInt32, UInt32, UInt32]]()
+    var fit = List[UInt32]()  # fits and >= min
+    var ok = List[UInt32]()  # fits, >= min, resident (or fallback off)
+    var res = List[UInt32]()  # fits, resident, fallback on (any cascade)
+    for k in range(4):
+        var lc = emit_mat4_mul_point(s, b_globals, mats[k], wx, wy, wz)
+        var f_any = _emit_cascade_fits(s, lc, Float32(0.99) if k == 3 else Float32(0.95))
+        var f = f_any
+        if min_casc != 0:
+            f = s.logical_and(f_any, s.uge(s.uint(UInt32(k)), min_casc))
+        var lu = s.fma(lc[0], s.float(0.5), s.float(0.5))
+        var lv = s.fma(s.fneg(lc[1]), s.float(0.5), s.float(0.5))
+        var e = s.load_word(b_vsm, emit_sota_shadow_page_slot(s, b_globals, s.uint(UInt32(k)), lu, lv))
+        var mapped = s.ine(s.bit_and(e, s.uint(0x10000)), s.uint(0))
+        lcs.append(lc)
+        fit.append(f)
+        ok.append(s.logical_and(f, s.logical_or(s.logical_not(fb_on), mapped)))
+        res.append(s.logical_and(fb_on, s.logical_and(f_any, mapped)))
+    # finest ok, else coarsest resident, else finest fit (else 3)
+    var c_ok = s.select_u(ok[0], s.uint(0), s.select_u(ok[1], s.uint(1), s.select_u(ok[2], s.uint(2), s.select_u(ok[3], s.uint(3), s.uint(4)))))
+    var c_res = s.select_u(res[3], s.uint(3), s.select_u(res[2], s.uint(2), s.select_u(res[1], s.uint(1), s.select_u(res[0], s.uint(0), s.uint(4)))))
+    var c_fit = s.select_u(fit[0], s.uint(0), s.select_u(fit[1], s.uint(1), s.select_u(fit[2], s.uint(2), s.uint(3))))
+    var casc = s.select_u(s.ult(c_ok, s.uint(4)), c_ok, s.select_u(s.ult(c_res, s.uint(4)), c_res, c_fit))
+    var sel = List[UInt32]()
+    for k in range(4):
+        sel.append(s.ieq(casc, s.uint(UInt32(k))))
+    var mat_off = s.select_u(sel[0], mats[0], s.select_u(sel[1], mats[1], s.select_u(sel[2], mats[2], mats[3])))
+    var lcx = s.select_f(sel[0], lcs[0][0], s.select_f(sel[1], lcs[1][0], s.select_f(sel[2], lcs[2][0], lcs[3][0])))
+    var lcy = s.select_f(sel[0], lcs[0][1], s.select_f(sel[1], lcs[1][1], s.select_f(sel[2], lcs[2][1], lcs[3][1])))
+    var lcz = s.select_f(sel[0], lcs[0][2], s.select_f(sel[1], lcs[1][2], s.select_f(sel[2], lcs[2][2], lcs[3][2])))
+    var n_bias = s.select_f(
+        sel[0], s.float(biases[0]), s.select_f(sel[1], s.float(biases[1]), s.select_f(sel[2], s.float(biases[2]), s.float(biases[3])))
+    )
+    var any_fit = s.logical_or(s.logical_or(fit[0], fit[1]), s.logical_or(fit[2], fit[3]))
+    var any_res = s.logical_or(s.logical_or(res[0], res[1]), s.logical_or(res[2], res[3]))
+    any_fit = s.logical_or(any_fit, any_res)
+    return (any_fit, casc, mat_off, lcx, lcy, lcz, n_bias, any_res)
+
+
+def emit_sota_shadow_mark_parents(
+    mut s: AaaSpirvModule, b_globals: UInt32, b_vsm: UInt32, casc: UInt32, wx: UInt32, wy: UInt32, wz: UInt32
+):
+    """Coarse fallback marking (only while the pool is oversubscribed): also request the page under the point in every
+    coarser cascade (a parent page covers 4 x 4 pages of the next finer cascade: ~7 % more requests, but coarse pages
+    are the expensive ones to raster, +60 pages cost Forest ~75 ms) so a dropped fine page has a resident parent."""
+    s.begin_if(emit_sota_shadow_flag(s, b_globals, SOTA_SHADOW_FLAG_PARENT_MARKS))
+    for k in range(1, 4):
+        s.begin_if(s.ult(casc, s.uint(UInt32(k))))
+        var lc = emit_mat4_mul_point(s, b_globals, s.uint(UInt32(vsm_cascade_globals_word_offset(k))), wx, wy, wz)
+        var lu = s.fma(lc[0], s.float(0.5), s.float(0.5))
+        var lv = s.fma(s.fneg(lc[1]), s.float(0.5), s.float(0.5))
+        var idx = emit_sota_shadow_page_slot(s, b_globals, s.uint(UInt32(k)), lu, lv)
+        s.store_word(b_vsm, s.iadd(s.uint(16384), idx), s.uint(1))
+        s.end_if()
+    s.end_if()
+
+
+def emit_sota_shadow_toroidal_remap(
+    mut s: AaaSpirvModule, b_globals: UInt32, vx: UInt32, vy: UInt32
+) -> Tuple[UInt32, UInt32]:
+    """Table page (vx, vy) in 0..127 -> toroidal slot page when `b_globals[236] != 0` (cascade mode only):
+    slot = (window-local page + cascade offset) mod 64 inside the cascade's quadrant."""
+    var on = s.ine(s.load_word(b_globals, s.uint(UInt32(SOTA_SHADOW_GLOBALS_TOROIDAL_WORD))), s.uint(0))
+    var hx = s.bit_and(vx, s.uint(64))
+    var hy = s.bit_and(vy, s.uint(64))
+    var c = s.iadd(s.shr(hx, s.uint(6)), s.shr(hy, s.uint(5)))
+    var offw = s.load_word(b_globals, s.iadd(s.uint(UInt32(SOTA_SHADOW_GLOBALS_TOROIDAL_OFFSETS_WORD)), c))
+    var sx = s.bit_or(hx, s.bit_and(s.iadd(s.bit_and(vx, s.uint(63)), s.bit_and(offw, s.uint(63))), s.uint(63)))
+    var sy = s.bit_or(hy, s.bit_and(s.iadd(s.bit_and(vy, s.uint(63)), s.bit_and(s.shr(offw, s.uint(8)), s.uint(63))), s.uint(63)))
+    return (s.select_u(on, sx, vx), s.select_u(on, sy, vy))
+# --- end sota:shadow hook ---
+
 
 
 @always_inline
@@ -184,6 +350,75 @@ struct VsmPageManager(Movable):
         for vy in range(y0, y1 + 1):
             for vx in range(x0, x1 + 1):
                 self.virtual_valid[vy * VSM_VIRTUAL_PAGES_DIM + vx] = False
+
+    def invalidate_world_aabb(
+        mut self,
+        world_min: Vec3,
+        world_max: Vec3,
+        cascade_matrices: List[List[Float32]],
+        use_cascades: Bool,
+    ) -> Int:
+        """Invalidates ONLY the VSM virtual pages overlapped by world-space `[world_min, world_max]`
+        across active cascades (+1 page border for PCSS), preserving all untouched static shadow pages.
+        Returns the number of virtual pages invalidated."""
+        if len(cascade_matrices) == 0:
+            self.invalidate_all()
+            return VSM_VIRTUAL_PAGE_COUNT
+        var n_casc = min(VSM_CASCADE_COUNT, len(cascade_matrices)) if use_cascades else 1
+        var invalidated = 0
+        for ci in range(n_casc):
+            ref m = cascade_matrices[ci]
+            if len(m) < 16:
+                continue
+            var min_u = Float32(1.0e9)
+            var min_v = Float32(1.0e9)
+            var max_u = Float32(-1.0e9)
+            var max_v = Float32(-1.0e9)
+            for bx in range(2):
+                var px = world_min.x if bx == 0 else world_max.x
+                for by in range(2):
+                    var py = world_min.y if by == 0 else world_max.y
+                    for bz in range(2):
+                        var pz = world_min.z if bz == 0 else world_max.z
+                        var cx = m[0] * px + m[4] * py + m[8] * pz + m[12]
+                        var cy = m[1] * px + m[5] * py + m[9] * pz + m[13]
+                        var cw = m[3] * px + m[7] * py + m[11] * pz + m[15]
+                        var inv_w = Float32(1.0) / cw if abs(cw) > Float32(1.0e-6) else Float32(1.0)
+                        var u = cx * inv_w * Float32(0.5) + Float32(0.5)
+                        var v = -cy * inv_w * Float32(0.5) + Float32(0.5)
+                        if u < min_u: min_u = u
+                        if v < min_v: min_v = v
+                        if u > max_u: max_u = u
+                        if v > max_v: max_v = v
+            if max_u < Float32(0.0) or min_u > Float32(1.0) or max_v < Float32(0.0) or min_v > Float32(1.0):
+                continue
+            var u0 = max(Float32(0.0), min(Float32(1.0), min_u))
+            var v0 = max(Float32(0.0), min(Float32(1.0), min_v))
+            var u1 = max(Float32(0.0), min(Float32(1.0), max_u))
+            var v1 = max(Float32(0.0), min(Float32(1.0), max_v))
+            if use_cascades:
+                var q = vsm_cascade_quadrant_origin(ci)
+                var lx0 = max(0, min(VSM_CASCADE_PAGES_DIM - 1, Int(u0 * Float32(VSM_CASCADE_PAGES_DIM)) - 1))
+                var ly0 = max(0, min(VSM_CASCADE_PAGES_DIM - 1, Int(v0 * Float32(VSM_CASCADE_PAGES_DIM)) - 1))
+                var lx1 = max(0, min(VSM_CASCADE_PAGES_DIM - 1, Int(u1 * Float32(VSM_CASCADE_PAGES_DIM)) + 1))
+                var ly1 = max(0, min(VSM_CASCADE_PAGES_DIM - 1, Int(v1 * Float32(VSM_CASCADE_PAGES_DIM)) + 1))
+                for ly in range(ly0, ly1 + 1):
+                    var row = (q[1] + ly) * VSM_VIRTUAL_PAGES_DIM + q[0]
+                    for lx in range(lx0, lx1 + 1):
+                        if self.virtual_valid[row + lx]:
+                            invalidated += 1
+                        self.virtual_valid[row + lx] = False
+            else:
+                var x0 = max(0, min(VSM_VIRTUAL_PAGES_DIM - 1, Int(u0 * Float32(VSM_VIRTUAL_PAGES_DIM)) - 1))
+                var y0 = max(0, min(VSM_VIRTUAL_PAGES_DIM - 1, Int(v0 * Float32(VSM_VIRTUAL_PAGES_DIM)) - 1))
+                var x1 = max(0, min(VSM_VIRTUAL_PAGES_DIM - 1, Int(u1 * Float32(VSM_VIRTUAL_PAGES_DIM)) + 1))
+                var y1 = max(0, min(VSM_VIRTUAL_PAGES_DIM - 1, Int(v1 * Float32(VSM_VIRTUAL_PAGES_DIM)) + 1))
+                for vy in range(y0, y1 + 1):
+                    for vx in range(x0, x1 + 1):
+                        if self.virtual_valid[vy * VSM_VIRTUAL_PAGES_DIM + vx]:
+                            invalidated += 1
+                        self.virtual_valid[vy * VSM_VIRTUAL_PAGES_DIM + vx] = False
+        return invalidated
 
     def process_requests(
         mut self,
@@ -514,7 +749,9 @@ def vsm_mark_pages_shader() -> List[UInt32]:
     s.return_if(s.flt(rev_z, s.float(1e-6)))
 
     var near_z = s.load_float(b_globals, s.uint(35))
-    var z_view = s.fdiv(near_z, rev_z)
+    var ortho = s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0))
+    var far_z = s.load_float(b_globals, s.uint(UInt32(AAA_CAMERA_FAR_WORD)))
+    var z_view = s.select_f(ortho, s.fma(rev_z, s.fsub(near_z, far_z), far_z), s.fdiv(near_z, rev_z))
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
     var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
@@ -535,8 +772,8 @@ def vsm_mark_pages_shader() -> List[UInt32]:
     var up_y = s.load_float(b_globals, s.uint(45))
     var up_z = s.load_float(b_globals, s.uint(46))
 
-    var vx_s = s.fmul(s.fmul(ndc_x, tan_x), z_view)
-    var vy_s = s.fmul(s.fmul(ndc_y, tan_y), z_view)
+    var vx_s = s.fmul(s.fmul(ndc_x, tan_x), emit_projection_scale(s, b_globals, z_view))
+    var vy_s = s.fmul(s.fmul(ndc_y, tan_y), emit_projection_scale(s, b_globals, z_view))
     var wx = s.fma(rgt_x, vx_s, s.fma(up_x, vy_s, s.fma(fwd_x, z_view, cam_x)))
     var wy = s.fma(rgt_y, vx_s, s.fma(up_y, vy_s, s.fma(fwd_y, z_view, cam_y)))
     var wz = s.fma(rgt_z, vx_s, s.fma(up_z, vy_s, s.fma(fwd_z, z_view, cam_z)))
@@ -560,11 +797,17 @@ def vsm_mark_pages_shader() -> List[UInt32]:
     var lx_r = s.umin(s.uint(63), s.iadd(lx_u, s.uint(1)))
     var ly_u0 = s.select_u(s.ieq(ly_u, s.uint(0)), s.uint(0), s.isub(ly_u, s.uint(1)))
     var ly_d0 = s.umin(s.uint(63), s.iadd(ly_u, s.uint(1)))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(pvy_c, s.uint(128)), pvx_c)), s.uint(1))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(pvy_c, s.uint(128)), s.iadd(qx, lx_l))), s.uint(1))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(pvy_c, s.uint(128)), s.iadd(qx, lx_r))), s.uint(1))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(s.iadd(qy, ly_u0), s.uint(128)), pvx_c)), s.uint(1))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(s.iadd(qy, ly_d0), s.uint(128)), pvx_c)), s.uint(1))
+    var tc_c = emit_sota_shadow_toroidal_remap(s, b_globals, pvx_c, pvy_c)
+    var tc_l = emit_sota_shadow_toroidal_remap(s, b_globals, s.iadd(qx, lx_l), pvy_c)
+    var tc_r = emit_sota_shadow_toroidal_remap(s, b_globals, s.iadd(qx, lx_r), pvy_c)
+    var tc_u = emit_sota_shadow_toroidal_remap(s, b_globals, pvx_c, s.iadd(qy, ly_u0))
+    var tc_d = emit_sota_shadow_toroidal_remap(s, b_globals, pvx_c, s.iadd(qy, ly_d0))
+    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_c[1], s.uint(128)), tc_c[0])), s.uint(1))
+    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_l[1], s.uint(128)), tc_l[0])), s.uint(1))
+    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_r[1], s.uint(128)), tc_r[0])), s.uint(1))
+    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_u[1], s.uint(128)), tc_u[0])), s.uint(1))
+    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_d[1], s.uint(128)), tc_d[0])), s.uint(1))
+    emit_sota_shadow_mark_parents(s, b_globals, b_vsm, casc, wx, wy, wz)
     s.end_if()
     s.end_if()
 
@@ -759,14 +1002,22 @@ def emit_sample_vsm_depth(
     vsm_samp: Tuple[UInt32, UInt32],
     lu: UInt32,
     lv: UInt32,
+    b_globals: UInt32 = 0,
 ) -> UInt32:
-    """Translates virtual `(lu, lv) in [0..1]^2` through the `128x128` VSM Page Table into the `2048x2048` Physical Atlas."""
+    """Translates virtual `(lu, lv) in [0..1]^2` through the `128x128` VSM Page Table (with toroidal
+    clipmap slot remapping when `b_globals != 0` and `b_globals[236] != 0`) into the `2048x2048` Physical Atlas."""
     var u_cl = s.nclamp(lu, s.float(0.00005), s.float(0.99995))
     var v_cl = s.nclamp(lv, s.float(0.00005), s.float(0.99995))
     var sx = s.fmul(u_cl, s.float(128.0))
     var sy = s.fmul(v_cl, s.float(128.0))
-    var vx = s.umin(s.uint(127), s.saturate_uint(sx))
-    var vy = s.umin(s.uint(127), s.saturate_uint(sy))
+    var vx_raw = s.umin(s.uint(127), s.saturate_uint(sx))
+    var vy_raw = s.umin(s.uint(127), s.saturate_uint(sy))
+    var vx = vx_raw
+    var vy = vy_raw
+    if b_globals != 0:
+        var tor = emit_sota_shadow_toroidal_remap(s, b_globals, vx_raw, vy_raw)
+        vx = tor[0]
+        vy = tor[1]
     var entry = s.load_word(b_vsm, s.iadd(s.imul(vy, s.uint(128)), vx))
 
     var out_z = s.fvar(s.float(1.0))
@@ -803,7 +1054,7 @@ def emit_vsm_pcss_shadow(
     var casc_flag = s.load_word(b_globals, s.uint(UInt32(VSM_GLOBALS_CASCADE_FLAG_WORD)))
     var is_casc = s.ine(casc_flag, s.uint(0))
 
-    var sel = _emit_select_vsm_cascade(s, b_globals, wx, wy, wz)
+    var sel = emit_sota_shadow_select_resident_cascade(s, b_globals, b_vsm, wx, wy, wz)
     var casc_u = s.select_u(is_casc, sel[1], s.uint(0))
     var mat_off = s.select_u(is_casc, sel[2], s.uint(56))
     var n_bias = s.select_f(is_casc, sel[6], s.float(0.012))
@@ -858,7 +1109,7 @@ def emit_vsm_pcss_shadow(
         var oy = s.fmul(search_r, s.float(r_norm * sin(theta)))
         var tu = s.fmul(s.fadd(q_xf, s.nclamp(s.fadd(lu, ox), s.float(0.0002), s.float(0.9998))), atlas_sc)
         var tv = s.fmul(s.fadd(q_yf, s.nclamp(s.fadd(lv, oy), s.float(0.0002), s.float(0.9998))), atlas_sc)
-        var dz = emit_sample_vsm_depth(s, b_vsm, vsm_samp, tu, tv)
+        var dz = emit_sample_vsm_depth(s, b_vsm, vsm_samp, tu, tv, b_globals)
         s.begin_if(s.flt(dz, s.fsub(z_rec, z_bias)))
         s.store(blk_sum, s.fadd(s.load_f(blk_sum), dz))
         s.store(blk_cnt, s.fadd(s.load_f(blk_cnt), s.float(1.0)))
@@ -880,7 +1131,7 @@ def emit_vsm_pcss_shadow(
         var poy = s.fmul(filter_r, s.float(pr * sin(pth)))
         var ptu = s.fmul(s.fadd(q_xf, s.nclamp(s.fadd(lu, pox), s.float(0.0002), s.float(0.9998))), atlas_sc)
         var ptv = s.fmul(s.fadd(q_yf, s.nclamp(s.fadd(lv, poy), s.float(0.0002), s.float(0.9998))), atlas_sc)
-        var pz = emit_sample_vsm_depth(s, b_vsm, vsm_samp, ptu, ptv)
+        var pz = emit_sample_vsm_depth(s, b_vsm, vsm_samp, ptu, ptv, b_globals)
         var is_lit = s.select_f(s.flt(pz, s.fsub(z_rec, z_bias)), s.float(0.0), s.float(1.0))
         s.store(lit_sum, s.fadd(s.load_f(lit_sum), is_lit))
 

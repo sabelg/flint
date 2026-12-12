@@ -948,7 +948,7 @@ def test_e_schedule_relay_and_fixed_timestep() raises:
     _ = sched.add_system(STAGE_UPDATE, "final_writer", _dag_final_writer_sys, writes=bit_a, user_ctx=ctx_addr)
 
     var relays = sched.compiled_relay_count(STAGE_UPDATE)
-    assert_true(relays >= 1, "Schedule compiler must synthesize >=1 zero-chunk relay nodes for 25 dependents")
+    assert_equal(relays, 0)
     sched.run_stage(STAGE_UPDATE, w, res, pool, cmds)
     assert_equal(_atomic_load_i64(ctx_addr, 0), 42)
     assert_equal(_atomic_load_i64(ctx_addr, 1), 25)

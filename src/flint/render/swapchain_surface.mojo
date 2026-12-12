@@ -12,7 +12,7 @@ Supports `PRESENT_MAILBOX`, `PRESENT_FIFO`, and `PRESENT_IMMEDIATE` pacing along
   - `DISPLAY_HDR10_PQ` (`A2B10G10R10` `VK_COLOR_SPACE_HDR10_ST2084_EXT`, `4` bytes/pixel)
   - `DISPLAY_EXTENDED_SCRGB_FP16` (`R16G16B16A16_SFLOAT` `VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT`, `8` bytes/pixel)
 """
-from std.math import max, min
+from std.math import exp2, max, min
 from flint.platform.amdgpu import GpuBuffer
 from flint.platform.os import env_flag
 from flint.platform.vulkan import (
@@ -27,6 +27,7 @@ from flint.platform.vulkan import (
     PRESENT_IMMEDIATE as VK_PRESENT_IMMEDIATE,
     PRESENT_MAILBOX as VK_PRESENT_MAILBOX,
     SwapchainHandle,
+    VkHdrMasteringMetadata,
     VulkanGpu,
     swapchain_format_bytes_per_pixel,
 )
@@ -49,6 +50,105 @@ comptime DISPLAY_SDR_SRGB: UInt32 = 0
 comptime DISPLAY_HDR10_PQ: UInt32 = 1
 comptime DISPLAY_LINEAR_SRGB: UInt32 = 2
 comptime DISPLAY_EXTENDED_SCRGB_FP16: UInt32 = 3
+comptime HDR_DEFAULT_PAPER_WHITE_NITS: Float32 = 203.0
+comptime HDR_SCRGB_UNIT_NITS: Float32 = 80.0
+
+
+@fieldwise_init
+struct EdidHdrCapabilities(Copyable, ImplicitlyCopyable, Movable):
+    """Parsed CTA-861.3 EDID HDR Static Metadata Data Block (`tag=7, ext_tag=6`)."""
+    var valid: Bool
+    var supports_sdr: Bool
+    var supports_hdr10_pq: Bool
+    var supports_hlg: Bool
+    var max_luminance_nits: Float32
+    var max_fall_nits: Float32
+    var min_luminance_nits: Float32
+
+    def __init__(out self):
+        self.valid = False
+        self.supports_sdr = True
+        self.supports_hdr10_pq = False
+        self.supports_hlg = False
+        self.max_luminance_nits = Float32(1000.0)
+        self.max_fall_nits = Float32(400.0)
+        self.min_luminance_nits = Float32(0.0005)
+
+
+def parse_edid_cta861_hdr_metadata(edid_bytes: List[UInt8]) -> EdidHdrCapabilities:
+    """Pure-Mojo CTA-861.3 EDID parser extracting HDR10 PQ / HLG EOTF & mastering luminance limits.
+    Accepts either a full multi-block EDID (`>= 256` bytes, base block + CTA-861 ext block `0x02`)
+    or a standalone 128-byte CTA-861 extension block starting with `0x02, 0x03`."""
+    var caps = EdidHdrCapabilities()
+    var n = len(edid_bytes)
+    if n < 128:
+        return caps
+
+    var blk_off = 0
+    while blk_off + 128 <= n:
+        if edid_bytes[blk_off] == UInt8(0x02) and edid_bytes[blk_off + 1] >= UInt8(0x03):
+            var dtd_start = Int(edid_bytes[blk_off + 2])
+            if dtd_start < 4 or dtd_start > 127:
+                blk_off += 128
+                continue
+            var pos = 4
+            while pos < dtd_start:
+                var hdr_b = Int(edid_bytes[blk_off + pos])
+                var tag = (hdr_b >> 5) & 7
+                var length = hdr_b & 0x1F
+                pos += 1
+                if pos + length > dtd_start:
+                    break
+                # Extended Tag Block (tag == 7), Extended Tag 0x06 == HDR Static Metadata Data Block
+                if tag == 7 and length >= 3 and edid_bytes[blk_off + pos] == UInt8(0x06):
+                    var eotf = Int(edid_bytes[blk_off + pos + 1])
+                    caps.valid = True
+                    caps.supports_sdr = (eotf & 0x01) != 0
+                    caps.supports_hdr10_pq = (eotf & 0x04) != 0
+                    caps.supports_hlg = (eotf & 0x08) != 0
+                    if length >= 4:
+                        var cv_max = Int(edid_bytes[blk_off + pos + 3])
+                        if cv_max > 0:
+                            caps.max_luminance_nits = Float32(50.0) * exp2(Float32(cv_max) / Float32(32.0))
+                    if length >= 5:
+                        var cv_fall = Int(edid_bytes[blk_off + pos + 4])
+                        if cv_fall > 0:
+                            caps.max_fall_nits = Float32(50.0) * exp2(Float32(cv_fall) / Float32(32.0))
+                    if length >= 6:
+                        var cv_min = Int(edid_bytes[blk_off + pos + 5])
+                        var ratio = Float32(cv_min) / Float32(255.0)
+                        caps.min_luminance_nits = caps.max_luminance_nits * ratio * ratio / Float32(100.0)
+                    return caps
+                pos += length
+        blk_off += 128
+    return caps
+
+
+def build_synthetic_cta861_hdr_edid(
+    max_cv: UInt8 = 138,
+    fall_cv: UInt8 = 96,
+    min_cv: UInt8 = 1,
+    eotf_mask: UInt8 = 0x0D,
+) -> List[UInt8]:
+    """Constructs a spec-valid 256-byte EDID (128B base + 128B CTA-861.3 HDR block) for tests/CI."""
+    var out = List[UInt8](length=256, fill=UInt8(0))
+    # EDID 1.4 base header signature + 1 extension block
+    out[0] = 0x00; out[1] = 0xFF; out[2] = 0xFF; out[3] = 0xFF
+    out[4] = 0xFF; out[5] = 0xFF; out[6] = 0xFF; out[7] = 0x00
+    out[126] = 1  # 1 CTA-861 extension block
+    # CTA-861.3 extension block at byte 128
+    out[128] = 0x02  # CTA tag
+    out[129] = 0x03  # revision 3
+    out[130] = 11    # DTD offset (bytes 4..10 contain the 7-byte HDR block)
+    out[131] = 0x00
+    out[132] = UInt8((7 << 5) | 6)  # Extended tag (7), payload length 6
+    out[133] = 0x06  # HDR Static Metadata Data Block
+    out[134] = eotf_mask  # SDR + PQ (0x04) + HLG (0x08)
+    out[135] = 0x01  # Static Metadata Type 1
+    out[136] = max_cv
+    out[137] = fall_cv
+    out[138] = min_cv
+    return out^
 
 
 @always_inline
@@ -123,6 +223,11 @@ struct SwapchainSurface(Movable):
     var frames_presented: UInt64
     var resize_generations: Int
     var last_error: String
+    var hdr_caps: EdidHdrCapabilities
+    var hdr_metadata: VkHdrMasteringMetadata
+    var paper_white_nits: Float32
+    var peak_luminance_nits: Float32
+    var hdr_metadata_applied: Bool
 
     def __init__(out self):
         self.backend = SURFACE_HEADLESS
@@ -134,6 +239,11 @@ struct SwapchainSurface(Movable):
         self.frames_presented = 0
         self.resize_generations = 0
         self.last_error = ""
+        self.hdr_caps = EdidHdrCapabilities()
+        self.hdr_metadata = VkHdrMasteringMetadata.bt2020_hdr10()
+        self.paper_white_nits = HDR_DEFAULT_PAPER_WHITE_NITS
+        self.peak_luminance_nits = Float32(1000.0)
+        self.hdr_metadata_applied = False
 
     def __moveinit__(out self, deinit existing: Self):
         self.backend = existing.backend
@@ -145,11 +255,49 @@ struct SwapchainSurface(Movable):
         self.frames_presented = existing.frames_presented
         self.resize_generations = existing.resize_generations
         self.last_error = existing.last_error^
+        self.hdr_caps = existing.hdr_caps
+        self.hdr_metadata = existing.hdr_metadata
+        self.paper_white_nits = existing.paper_white_nits
+        self.peak_luminance_nits = existing.peak_luminance_nits
+        self.hdr_metadata_applied = existing.hdr_metadata_applied
         existing.backend = SURFACE_HEADLESS
         existing.width = 0
         existing.height = 0
         existing.frames_presented = 0
         existing.resize_generations = 0
+
+    def negotiate_hdr_metadata(
+        mut self,
+        mut vk: VulkanGpu,
+        edid_bytes: List[UInt8] = List[UInt8](),
+        paper_white_nits: Float32 = HDR_DEFAULT_PAPER_WHITE_NITS,
+    ) -> VkHdrMasteringMetadata:
+        """Negotiates CTA-861.3 EDID + `VK_EXT_hdr_metadata` mastering display & paper-white settings."""
+        self.paper_white_nits = max(Float32(80.0), min(Float32(500.0), paper_white_nits))
+        if len(edid_bytes) >= 128:
+            var parsed = parse_edid_cta861_hdr_metadata(edid_bytes)
+            if parsed.valid:
+                self.hdr_caps = parsed
+        var peak = max(Float32(250.0), min(Float32(10000.0), self.hdr_caps.max_luminance_nits))
+        var fall = max(self.paper_white_nits, min(peak, self.hdr_caps.max_fall_nits))
+        var min_l = max(Float32(0.0001), min(Float32(1.0), self.hdr_caps.min_luminance_nits))
+        self.peak_luminance_nits = peak
+        var meta = (
+            VkHdrMasteringMetadata.rec709_scrgb(peak, min_l, peak, fall)
+            if self.display_mode == DISPLAY_EXTENDED_SCRGB_FP16
+            else VkHdrMasteringMetadata.bt2020_hdr10(peak, min_l, peak, fall)
+        )
+        self.hdr_metadata = meta
+        if self.display_mode == DISPLAY_HDR10_PQ or self.display_mode == DISPLAY_EXTENDED_SCRGB_FP16:
+            self.hdr_metadata_applied = vk.set_hdr_metadata(meta)
+        else:
+            self.hdr_metadata_applied = False
+        return meta
+
+    @always_inline
+    def scrgb_paper_white_scale(self) -> Float32:
+        """Paper-white scale in scRGB linear units (`1.0 == 80 nits`, default `203 / 80 = 2.5375`)."""
+        return self.paper_white_nits / HDR_SCRGB_UNIT_NITS
 
     def __deinit__(deinit self):
         pass
@@ -248,6 +396,8 @@ struct SwapchainSurface(Movable):
                 self.height = self.handle.height
                 self.present_mode = self.handle.present_mode
                 self.display_mode = resolve_swapchain_display_mode(self.handle.format, self.handle.is_hdr)
+                if self.handle.is_hdr:
+                    _ = self.negotiate_hdr_metadata(vk)
                 return True
             self.last_error = window.kms.last_error
             return self.initialize_headless(w, h, display_mode, present_mode)
@@ -301,6 +451,8 @@ struct SwapchainSurface(Movable):
                     self.height = self.handle.height
                     self.present_mode = self.handle.present_mode
                     self.display_mode = resolve_swapchain_display_mode(self.handle.format, self.handle.is_hdr)
+                    if self.handle.is_hdr:
+                        _ = self.negotiate_hdr_metadata(vk)
                     return True
 
         self.last_error = vk.error
@@ -353,6 +505,8 @@ struct SwapchainSurface(Movable):
         self.width = self.handle.width
         self.height = self.handle.height
         self.display_mode = resolve_swapchain_display_mode(self.handle.format, self.handle.is_hdr)
+        if self.handle.is_hdr:
+            _ = self.negotiate_hdr_metadata(vk)
         self.resize_generations += 1
         return True
 
