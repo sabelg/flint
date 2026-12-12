@@ -12,6 +12,16 @@ from std.ffi import external_call
 from std.memory import bitcast
 from flint.platform.os import open_read, close_fd, list_directory, read_at
 from flint.assets.json import parse_json
+from flint.ml.tensor import (
+    DT_BF16,
+    DT_F16,
+    DT_F32,
+    DT_I8,
+    DT_U8,
+    Tensor,
+    bf16_bits_to_f32,
+    f16_bits_to_f32,
+)
 
 
 @fieldwise_init
@@ -39,22 +49,12 @@ struct SafeTensor(Copyable, Movable):
 
 @always_inline
 def bf16_to_f32(bits: UInt16) -> Float32:
-    return bitcast[DType.float32, 1](SIMD[DType.uint32, 1](UInt32(bits) << 16))[0]
+    return bf16_bits_to_f32(bits)
 
 
 @always_inline
 def f16_to_f32(h: UInt16) -> Float32:
-    var sign = UInt32(h >> 15) << 31
-    var exp = Int((h >> 10) & 31)
-    var man = UInt32(h & 1023)
-    if exp == 0:
-        if man == 0:
-            return bitcast[DType.float32, 1](SIMD[DType.uint32, 1](sign))[0]
-        var f = Float32(man) * Float32(5.960464477539063e-08)   # 2^-24
-        return -f if sign != 0 else f
-    if exp == 31:
-        return bitcast[DType.float32, 1](SIMD[DType.uint32, 1](sign | 0x7F800000 | (man << 13)))[0]
-    return bitcast[DType.float32, 1](SIMD[DType.uint32, 1](sign | (UInt32(exp + 112) << 23) | (man << 13)))[0]
+    return f16_bits_to_f32(h)
 
 
 def widen_to_f32(t: SafeTensor, dst: Int, start: Int, count: Int) raises:
@@ -167,3 +167,18 @@ struct SafeTensors(Movable):
         var p = external_call["malloc", Int](n * 4)
         widen_to_f32(t, p, 0, n)
         return p
+
+    def as_tensor(self, name: String) raises -> Tensor:
+        """Unified zero-copy `Tensor.borrowed_typed` view into the sharded mmap."""
+        var t = self.get(name)
+        if t.dtype == "F32":
+            return Tensor.borrowed_typed(t.shape.copy(), DT_F32, t.addr)
+        if t.dtype == "F16":
+            return Tensor.borrowed_typed(t.shape.copy(), DT_F16, t.addr)
+        if t.dtype == "BF16":
+            return Tensor.borrowed_typed(t.shape.copy(), DT_BF16, t.addr)
+        if t.dtype == "I8":
+            return Tensor.borrowed_typed(t.shape.copy(), DT_I8, t.addr)
+        if t.dtype == "U8":
+            return Tensor.borrowed_typed(t.shape.copy(), DT_U8, t.addr)
+        raise Error("safetensors: unsupported dtype " + t.dtype + " for " + name)

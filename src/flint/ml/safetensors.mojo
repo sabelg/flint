@@ -153,6 +153,25 @@ struct SafeTensors(Movable):
             raise Error("safetensors: unsupported dtype " + e.dtype + " for " + name)
         return Tensor.floats(e.shape.copy(), out^)
 
+    def weight_borrowed(self, name: String) raises -> Tensor:
+        """Zero-copy typed view (`Tensor.borrowed_typed`) directly into the mmap for F32/F16/BF16/I8/U8."""
+        var found = self.entries.get(name)
+        if not found:
+            raise Error("safetensors: no tensor " + name + " in " + self.path)
+        var e = found.value().copy()
+        var addr = self.data_start + e.begin
+        if e.dtype == "F32":
+            return Tensor.borrowed_typed(DT_F32, e.shape.copy(), addr)
+        if e.dtype == "F16":
+            return Tensor.borrowed_typed(DT_F16, e.shape.copy(), addr)
+        if e.dtype == "BF16":
+            return Tensor.borrowed_typed(DT_BF16, e.shape.copy(), addr)
+        if e.dtype == "I8":
+            return Tensor.borrowed_typed(DT_I8, e.shape.copy(), addr)
+        if e.dtype == "U8":
+            return Tensor.borrowed_typed(DT_U8, e.shape.copy(), addr)
+        raise Error("safetensors: unsupported dtype " + e.dtype + " for " + name)
+
     def scalar(self, name: String) raises -> Float32:
         var t = self.weight(name)
         return t.fget(0)
@@ -234,6 +253,31 @@ struct SafeTensorWeights(Movable):
 
     def address(self) -> Int:
         return self.mapping.address if self.mapping.address else Int(self.archive.unsafe_ptr())
+
+    def weight_borrowed(self, key: String) raises -> Tensor:
+        """Zero-copy typed view (`Tensor.borrowed_typed`) directly into the mmap/archive buffer."""
+        var node = self.header.object_get(self.header.root, key)
+        if node < 0:
+            raise Error("SafeTensorWeights: missing tensor " + key)
+        var dims_n = self.header.object_get(node, "shape")
+        var dtype_s = self.header.text(self.header.object_get(node, "dtype"))
+        var offs_n = self.header.object_get(node, "data_offsets")
+        var begin = self.header.integer(self.header.at(offs_n, 0))
+        var shape = List[Int](capacity=self.header.array_size(dims_n))
+        for i in range(self.header.array_size(dims_n)):
+            shape.append(self.header.integer(self.header.at(dims_n, i)))
+        var addr = self.address() + self.data_offset + begin
+        if dtype_s == "F32":
+            return Tensor.borrowed_typed(DT_F32, shape^, addr)
+        if dtype_s == "F16":
+            return Tensor.borrowed_typed(DT_F16, shape^, addr)
+        if dtype_s == "BF16":
+            return Tensor.borrowed_typed(DT_BF16, shape^, addr)
+        if dtype_s == "I8":
+            return Tensor.borrowed_typed(DT_I8, shape^, addr)
+        if dtype_s == "U8":
+            return Tensor.borrowed_typed(DT_U8, shape^, addr)
+        raise Error("SafeTensorWeights: unsupported dtype " + dtype_s + " for " + key)
 
     def discard_private_changes(mut self) raises:
         # MADV_DONTNEED restores the private mapping from its original file.

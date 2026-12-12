@@ -740,6 +740,50 @@ struct FacialRigComponent(SerializableComponent):
         self.write_morph_weights(model.nodes[m_node].morph_weights, self.mesh_to_arkit_map)
 
 
+struct VoiceMorphStream(Component, Copyable, Movable):
+    """Per-entity voice PCM ring buffer bridging `AudioServer` voice channels directly
+    into `FacialRigComponent` lip-sync (`drive_lip_sync_from_pcm`) or neural `Audio2Face`
+    skin/tongue/jaw/eye outputs (`push_a2f_frame`)."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.VoiceMorphStream")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var voice_id: Int
+    var sample_rate: Int
+    var pcm_ring: List[Float32]
+    var a2f_arkit_frame: List[Float32]
+    var has_a2f_frame: Bool
+    var a2f_blend: Float32
+    var frames_consumed: Int
+
+    def __init__(out self, voice_id: Int = -1, sample_rate: Int = 16000):
+        self.voice_id = voice_id
+        self.sample_rate = max(8000, sample_rate)
+        self.pcm_ring = List[Float32]()
+        self.a2f_arkit_frame = List[Float32](length=ARKIT_BLENDSHAPE_COUNT, fill=Float32(0.0))
+        self.has_a2f_frame = False
+        self.a2f_blend = Float32(1.0)
+        self.frames_consumed = 0
+
+    def push_pcm(mut self, samples: List[Float32]):
+        for i in range(len(samples)):
+            self.pcm_ring.append(samples[i])
+        var max_len = self.sample_rate
+        if len(self.pcm_ring) > max_len:
+            var drop = len(self.pcm_ring) - max_len
+            var kept = List[Float32](capacity=max_len)
+            for i in range(drop, len(self.pcm_ring)):
+                kept.append(self.pcm_ring[i])
+            self.pcm_ring = kept^
+
+    def push_a2f_arkit_frame(mut self, arkit52: List[Float32], blend: Float32 = Float32(1.0)):
+        """Feeds a neural `Audio2Face` ARKit-52 frame (skin/tongue/jaw/eyes) into this entity's stream."""
+        var n = min(ARKIT_BLENDSHAPE_COUNT, len(arkit52))
+        for i in range(n):
+            self.a2f_arkit_frame[i] = _f_clamp01(arkit52[i])
+        self.a2f_blend = _f_clamp01(blend)
+        self.has_a2f_frame = True
+
+
 def _sys_facial_rig_update(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -757,10 +801,26 @@ def _sys_facial_rig_update(
     var mask = world.bit_for[FacialRigComponent]()
     var ents = world.query_entities(mask)
     for i in range(len(ents)):
-        var fp = world.get_ptr_mut[FacialRigComponent](ents[i])
+        var e = ents[i]
+        var fp = world.get_ptr_mut[FacialRigComponent](e)
         if fp:
             ref fac = fp.value()[unsafe_offset=0]
-            if fac.audio_bus_drive and audio_opt:
+            var driven_by_voice = False
+            var vm_opt = world.get_ptr_mut[VoiceMorphStream](e)
+            if vm_opt:
+                ref vm = vm_opt.value()[unsafe_offset=0]
+                if vm.has_a2f_frame:
+                    for ch in range(ARKIT_BLENDSHAPE_COUNT):
+                        fac.expression_targets[ch] = max(fac.expression_targets[ch], vm.a2f_arkit_frame[ch] * vm.a2f_blend)
+                    vm.has_a2f_frame = False
+                    vm.frames_consumed += 1
+                    driven_by_voice = True
+                elif len(vm.pcm_ring) >= 64:
+                    fac.drive_lip_sync_from_pcm(vm.pcm_ring, Float32(vm.sample_rate))
+                    vm.pcm_ring.clear()
+                    vm.frames_consumed += 1
+                    driven_by_voice = True
+            if (not driven_by_voice) and fac.audio_bus_drive and audio_opt:
                 ref srv = audio_opt.value()[unsafe_offset=0]
                 var telem = srv.reactive_telemetry()
                 var flux = max(Float32(0.0), telem.peak_level - telem.rms_level)
@@ -781,24 +841,27 @@ def _sys_facial_rig_update(
 
 
 struct FacialPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
-    """Registers `FacialRigComponent` and parallel-safe `flint.anim.facial` in `STAGE_UPDATE`."""
+    """Registers `FacialRigComponent`, `VoiceMorphStream`, and `flint.anim.facial` in `STAGE_UPDATE`."""
 
     def __init__(out self):
         pass
 
     def build(self, mut app: EngineApp):
         _ = app.world.register_component[FacialRigComponent]()
+        _ = app.world.register_component[VoiceMorphStream]()
         if app.has_system(STAGE_UPDATE, "flint.anim.facial"):
             return
         var b_fac = app.world.bit_for[FacialRigComponent]()
+        var b_vm = app.world.bit_for[VoiceMorphStream]()
         var r_reads = List[UInt64]()
         r_reads.append(FrameTime.RESOURCE_ID)
+        r_reads.append(AudioServer.RESOURCE_ID)
         _ = app.add_system(
             STAGE_UPDATE,
             "flint.anim.facial",
             _sys_facial_rig_update,
-            reads=b_fac,
-            writes=b_fac,
+            reads=b_fac.union(b_vm),
+            writes=b_fac.union(b_vm),
             exclusive=False,
             res_reads=r_reads,
         )

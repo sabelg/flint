@@ -1201,7 +1201,7 @@ def cumsum(x: Tensor, axis_in: Int, exclusive: Bool, reverse: Bool) raises -> Te
     var oi = _outer_inner(x.shape, axis)
     if x.numel() > MAX_RANGE_ELEMS:
         raise Error("cumsum: tensor exceeds maximum limit")
-    var out = Tensor.like(x, x.shape.copy())
+    var out = Tensor.zeros(x.shape.copy()) if x.is_float() else Tensor.like(x, x.shape.copy())
     for a in range(oi[0]):
         for c in range(oi[2]):
             var acc = 0.0
@@ -1299,16 +1299,19 @@ def softmax_rows(mut pool: JobPool, x: Tensor) raises -> Tensor:
         raise Error("softmax_rows: tensor exceeds maximum limit")
     var rows = n // cols
     var out = Tensor.zeros(x.shape.copy())
-    var src = x.fptr()
+    var x_f32 = x.to_f32() if x.dtype != DT_F32 else Tensor()
+    var src = x_f32.fptr() if x.dtype != DT_F32 else x.fptr()
     var dst = out.fptr()
     if rows * cols < 1 << 16 or not pool.ready():
         _softmax_rows(src, dst, cols, 0, rows)
+        _ = len(x_f32.f)
         return out^
     var jobs = min(256, rows)
     var per = (rows + jobs - 1) // jobs
     jobs = (rows + per - 1) // per
     var ctx = _SoftCtx(src, dst, rows, cols, per)
     run_parallel_ctx(pool, jobs, ctx, _softmax_worker)
+    _ = len(x_f32.f)
     return out^
 
 
@@ -1326,7 +1329,7 @@ def softmax(x: Tensor, axis_in: Int) raises -> Tensor:
         raise Error("softmax: empty axis dimension")
     if x.numel() > MAX_RANGE_ELEMS:
         raise Error("softmax: tensor exceeds maximum limit")
-    var out = Tensor.like(x, x.shape.copy())
+    var out = Tensor.zeros(x.shape.copy()) if x.is_float() else Tensor.like(x, x.shape.copy())
     for a in range(oi[0]):
         for c in range(oi[2]):
             var m = x.fget(a * oi[1] * oi[2] + c)
@@ -1440,7 +1443,7 @@ def batch_norm(x: Tensor, scale: Tensor, bias: Tensor, mean: Tensor, var_: Tenso
     for c in range(C):
         mul[c] = scale.fget(c) / sqrt(var_.fget(c) + eps)
         add[c] = bias.fget(c) - mean.fget(c) * mul[c]
-    var out = Tensor.like(x, x.shape.copy())
+    var out = Tensor.zeros(x.shape.copy()) if x.is_float() else Tensor.like(x, x.shape.copy())
     for o in range(outer):
         for c in range(C):
             var base = (o * C + c) * inner

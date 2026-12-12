@@ -29,12 +29,21 @@ from flint.app.engine_app import (
     STAGE_FIXED_UPDATE,
 )
 from flint.assets.json import JsonDocument, parse_json
-from flint.ai.agent_env import ActionSpec, AgentEnv, MultiAgentEnv
+from flint.ai.agent_env import (
+    ACTION_SPACE_CONTINUOUS,
+    ACTION_SPACE_DISCRETE,
+    ACTION_SPACE_HYBRID,
+    ActionSpec,
+    AgentEnv,
+    MultiAgentEnv,
+    MultiAgentStepResult,
+)
 from flint.ai.arena import SelfPlayLeague, VecAgentEnv
-from flint.core.jobs import JobPool
-from flint.core.math import Vec3
+from flint.core.jobs import JobPool, run_parallel_ctx
+from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import STORAGE_TABLE, ParallelCommands, World, comp_hash64
+from flint.physics.articulation import ARTIC_JOINT_FREE
 from flint.physics.plugin import RigidBodyComponent
 from flint.physics.world import (
     BODY_MOTION_DYNAMIC,
@@ -959,13 +968,17 @@ def _read_f32_le(data: List[UInt8], off: Int) -> Float32:
 
 
 struct NeuralPolicyComponent(SerializableComponent):
-    """Compact deterministic actor policy component (<100 KB `.safetensors`, `<0.1 ms` CPU eval)."""
+    """Compact deterministic actor policy component (<100 KB `.safetensors`, `<0.1 ms` CPU eval).
+
+    Drives `RigidBodyComponent`, `SixDofMotorJoint`, `Joint`, and `FeatherstoneArticulation`
+    motors in `PhysicsWorld` via `NeuralPolicyPlugin` (`update_neural_policies`).
+    """
 
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.ml.NeuralPolicyComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "NeuralPolicyComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("NPOL")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var obs_dim: Int
     var hid_dim: Int
@@ -985,6 +998,12 @@ struct NeuralPolicyComponent(SerializableComponent):
     var force_gain: Float32
     var torque_gain: Float32
     var actuation_count: Int
+    var articulation_slot: Int          # >= 0: drives PhysicsWorld.articulations[slot] motors
+    var six_dof_joint_ids: List[Int]    # indices/ids in PhysicsWorld.six_dof_joints
+    var motor_joint_ids: List[Int]      # indices in PhysicsWorld.joints
+    var motor_target_scale: Float32     # action-to-radian target scale for joint/articulation PD motors
+    var articulation_actuations: Int
+    var six_dof_actuations: Int
 
     def __init__(
         out self,
@@ -1010,6 +1029,25 @@ struct NeuralPolicyComponent(SerializableComponent):
         self.force_gain = Float32(25.0)
         self.torque_gain = Float32(8.0)
         self.actuation_count = 0
+        self.articulation_slot = -1
+        self.six_dof_joint_ids = List[Int]()
+        self.motor_joint_ids = List[Int]()
+        self.motor_target_scale = Float32(1.0)
+        self.articulation_actuations = 0
+        self.six_dof_actuations = 0
+
+    def bind_articulation(mut self, slot: Int, target_scale: Float32 = 1.0):
+        """Bind this policy to drive `PhysicsWorld.articulations[slot]` reduced-coordinate motors."""
+        self.articulation_slot = slot
+        self.motor_target_scale = target_scale
+
+    def bind_six_dof_joint(mut self, joint_id: Int):
+        """Append a `SixDofMotorJoint` id/slot to be driven by this policy's actions."""
+        self.six_dof_joint_ids.append(joint_id)
+
+    def bind_motor_joint(mut self, joint_idx: Int):
+        """Append a standard `PhysicsWorld.joints` index to be driven by this policy's actions."""
+        self.motor_joint_ids.append(joint_idx)
 
     def set_observation(mut self, obs: List[Float32]):
         """Feed an external observation vector for the next `NeuralPolicyPlugin` tick."""
@@ -1206,6 +1244,18 @@ struct NeuralPolicyComponent(SerializableComponent):
             out.f32(self.w2[i])
         for i in range(len(self.b2)):
             out.f32(self.b2[i])
+        # v2: articulation, SixDofMotorJoint & Joint motor bindings
+        out.boolean(self.apply_physics_actuation)
+        out.f32(self.force_gain)
+        out.f32(self.torque_gain)
+        out.f32(self.motor_target_scale)
+        out.integer(self.articulation_slot)
+        out.integer(len(self.six_dof_joint_ids))
+        for i in range(len(self.six_dof_joint_ids)):
+            out.integer(self.six_dof_joint_ids[i])
+        out.integer(len(self.motor_joint_ids))
+        for i in range(len(self.motor_joint_ids)):
+            out.integer(self.motor_joint_ids[i])
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -1229,6 +1279,18 @@ struct NeuralPolicyComponent(SerializableComponent):
             comp.w2[i] = reader.f32()
         for i in range(len(comp.b2)):
             comp.b2[i] = reader.f32()
+        if version >= 2:
+            comp.apply_physics_actuation = reader.boolean()
+            comp.force_gain = reader.f32()
+            comp.torque_gain = reader.f32()
+            comp.motor_target_scale = reader.f32()
+            comp.articulation_slot = reader.integer()
+            var n6 = max(0, min(256, reader.integer()))
+            for _ in range(n6):
+                comp.six_dof_joint_ids.append(reader.integer())
+            var nm = max(0, min(256, reader.integer()))
+            for _ in range(nm):
+                comp.motor_joint_ids.append(reader.integer())
         if reader.failed:
             raise Error("NeuralPolicyComponent: truncated blob")
         return comp^
@@ -1243,6 +1305,15 @@ struct NeuralPolicyComponent(SerializableComponent):
             out += "]"
             return out^
 
+        def _i_arr(xs: List[Int]) -> String:
+            var out = String("[")
+            for i in range(len(xs)):
+                if i > 0:
+                    out += ","
+                out += String(xs[i])
+            out += "]"
+            return out^
+
         return (
             "{\"enabled\":"
             + ("true" if self.enabled else "false")
@@ -1250,6 +1321,10 @@ struct NeuralPolicyComponent(SerializableComponent):
             + ",\"hid_dim\":" + String(self.hid_dim)
             + ",\"act_dim\":" + String(self.act_dim)
             + ",\"params\":" + String(self.param_count())
+            + ",\"articulation_slot\":" + String(self.articulation_slot)
+            + ",\"motor_target_scale\":" + String(Float64(self.motor_target_scale))
+            + ",\"six_dof_joint_ids\":" + _i_arr(self.six_dof_joint_ids)
+            + ",\"motor_joint_ids\":" + _i_arr(self.motor_joint_ids)
             + ",\"w0\":" + _f32_arr(self.w0)
             + ",\"b0\":" + _f32_arr(self.b0)
             + ",\"w1\":" + _f32_arr(self.w1)
@@ -1269,6 +1344,16 @@ struct NeuralPolicyComponent(SerializableComponent):
             raise Error("NeuralPolicyComponent.read_json: invalid dimensions")
         var comp = Self(od, hd, ad)
         comp.enabled = en
+        comp.articulation_slot = doc.integer(doc.object_get(node, "articulation_slot"), -1)
+        comp.motor_target_scale = Float32(doc.number(doc.object_get(node, "motor_target_scale"), 1.0))
+
+        def _read_i_arr(d: JsonDocument, parent: Int, key: String, mut dst: List[Int]):
+            var arr_n = d.object_get(parent, key)
+            if arr_n < 0:
+                return
+            var n = min(256, d.array_size(arr_n))
+            for i in range(n):
+                dst.append(d.integer(d.at(arr_n, i), -1))
 
         def _read_arr(d: JsonDocument, parent: Int, key: String, mut dst: List[Float32]):
             var arr_n = d.object_get(parent, key)
@@ -1278,6 +1363,8 @@ struct NeuralPolicyComponent(SerializableComponent):
             for i in range(n):
                 dst[i] = Float32(d.number(d.at(arr_n, i), 0.0))
 
+        _read_i_arr(doc, node, "six_dof_joint_ids", comp.six_dof_joint_ids)
+        _read_i_arr(doc, node, "motor_joint_ids", comp.motor_joint_ids)
         _read_arr(doc, node, "w0", comp.w0)
         _read_arr(doc, node, "b0", comp.b0)
         _read_arr(doc, node, "w1", comp.w1)
@@ -1386,30 +1473,124 @@ def update_neural_policies(mut world: World, mut resources: Resources, dt: Float
                 elif comp.obs_dim >= 8:
                     comp.last_obs[6] = av.x * Float32(0.2)
                     comp.last_obs[7] = av.z * Float32(0.2)
+            # Populate live Featherstone articulation joint positions & velocities into obs
+            if phys_opt and comp.articulation_slot >= 0:
+                ref phys = phys_opt.value()[unsafe_offset=0]
+                if comp.articulation_slot < len(phys.articulations):
+                    ref art = phys.articulations[comp.articulation_slot]
+                    var base_off = 11 if comp.obs_dim >= GYM_V2_OBS_DIM else (8 if comp.obs_dim >= 12 else 0)
+                    var dof_n = min(art.total_dof, max(0, (comp.obs_dim - base_off) // 2))
+                    for d in range(dof_n):
+                        comp.last_obs[base_off + d] = Float32(art.q[d])
+                        comp.last_obs[base_off + dof_n + d] = Float32(art.qd[d]) * Float32(0.1)
 
         comp.evaluate_into(comp.last_obs, comp.last_actions)
 
-        # Closed-loop actuation writeback into dynamic RigidBodyComponent & PhysicsWorld
-        if comp.apply_physics_actuation and rb_opt and len(comp.last_actions) > 0:
-            ref rb = rb_opt.value()[unsafe_offset=0]
-            if rb.active and rb.motion_mode == BODY_MOTION_DYNAMIC:
-                var a0 = _clamp(comp.last_actions[0], Float32(-2.0), Float32(2.0))
-                var a1 = _clamp(comp.last_actions[1], Float32(-2.0), Float32(2.0)) if len(comp.last_actions) > 1 else Float32(0.0)
-                var a2 = _clamp(comp.last_actions[2], Float32(-2.0), Float32(2.0)) if len(comp.last_actions) > 2 else Float32(0.0)
-                var a3 = _clamp(comp.last_actions[3], Float32(-2.0), Float32(2.0)) if len(comp.last_actions) > 3 else Float32(0.0)
-                var force = Vec3(a0 * comp.force_gain, a1 * comp.force_gain * Float32(0.5), a2 * comp.force_gain)
-                var inv_m = Float32(1.0) / max(Float32(0.1), rb.mass)
-                var step_dt = max(Float32(1.0e-5), dt)
-                var dv = force * (inv_m * step_dt)
-                var dw = Vec3(Float32(0.0), a3 * comp.torque_gain * inv_m * step_dt, Float32(0.0))
-                rb.linear_vel = rb.linear_vel + dv
-                rb.angular_vel = rb.angular_vel + dw
-                if phys_opt and rb.body_id >= 0:
-                    ref phys = phys_opt.value()[unsafe_offset=0]
-                    if rb.body_id < len(phys.bodies) and not phys.bodies[rb.body_id].is_static:
-                        phys.apply_force(rb.body_id, force)
-                        phys.bodies[rb.body_id].angular_vel = phys.bodies[rb.body_id].angular_vel + dw
-                        phys.wake(rb.body_id)
+        # Closed-loop actuation writeback into PhysicsWorld (`FeatherstoneArticulation`,
+        # `SixDofMotorJoint`, `Joint`, and dynamic `RigidBodyComponent`)
+        if comp.apply_physics_actuation and len(comp.last_actions) > 0:
+            var acted_any = False
+
+            # 1. FeatherstoneArticulation reduced-coordinate PD / torque motors
+            if phys_opt and comp.articulation_slot >= 0:
+                ref phys = phys_opt.value()[unsafe_offset=0]
+                if comp.articulation_slot < len(phys.articulations):
+                    ref art = phys.articulations[comp.articulation_slot]
+                    var a_cursor = 0
+                    for li in range(len(art.links)):
+                        if a_cursor >= len(comp.last_actions):
+                            break
+                        if art.links[li].dof == 0 or art.links[li].joint_type == ARTIC_JOINT_FREE:
+                            continue
+                        var a_val = _clamp(comp.last_actions[a_cursor], Float32(-2.0), Float32(2.0))
+                        var tgt = Float64(a_val * comp.motor_target_scale)
+                        if art.links[li].has_limits:
+                            tgt = max(art.links[li].q_min, min(art.links[li].q_max, tgt))
+                        art.links[li].q_target = tgt
+                        if art.links[li].kp <= 0.0 and art.links[li].q_offset < len(art.tau):
+                            art.tau[art.links[li].q_offset] = Float64(a_val * comp.torque_gain)
+                        a_cursor += 1
+                    if a_cursor > 0:
+                        comp.articulation_actuations += 1
+                        acted_any = True
+
+            # 2. SixDofMotorJoint angular PD drives
+            if phys_opt and len(comp.six_dof_joint_ids) > 0:
+                ref phys = phys_opt.value()[unsafe_offset=0]
+                var n6 = len(phys.six_dof_joints)
+                var drove_6dof = False
+                for ji in range(len(comp.six_dof_joint_ids)):
+                    var want = comp.six_dof_joint_ids[ji]
+                    var slot = -1
+                    if want >= 0 and want < n6 and phys.six_dof_joints[want].id == want:
+                        slot = want
+                    else:
+                        for s in range(n6):
+                            if phys.six_dof_joints[s].id == want:
+                                slot = s
+                                break
+                        if slot < 0 and want >= 0 and want < n6:
+                            slot = want
+                    if slot < 0 or phys.six_dof_joints[slot].broken:
+                        continue
+                    var b_idx = ji * 3
+                    var ax = _clamp(comp.last_actions[b_idx % len(comp.last_actions)], Float32(-2.0), Float32(2.0)) * comp.motor_target_scale
+                    var ay = _clamp(comp.last_actions[(b_idx + 1) % len(comp.last_actions)], Float32(-2.0), Float32(2.0)) * comp.motor_target_scale if len(comp.last_actions) > 1 else Float32(0.0)
+                    var az = _clamp(comp.last_actions[(b_idx + 2) % len(comp.last_actions)], Float32(-2.0), Float32(2.0)) * comp.motor_target_scale if len(comp.last_actions) > 2 else Float32(0.0)
+                    phys.six_dof_joints[slot].enable_angular_drive = True
+                    phys.six_dof_joints[slot].angular_target = Quat.from_scaled_angle(Vec3(ax, ay, az))
+                    if phys.six_dof_joints[slot].body_a >= 0:
+                        phys.wake(phys.six_dof_joints[slot].body_a)
+                    if phys.six_dof_joints[slot].body_b >= 0:
+                        phys.wake(phys.six_dof_joints[slot].body_b)
+                    drove_6dof = True
+                if drove_6dof:
+                    comp.six_dof_actuations += 1
+                    acted_any = True
+
+            # 3. Standard Joint motor/PD targets
+            if phys_opt and len(comp.motor_joint_ids) > 0:
+                ref phys = phys_opt.value()[unsafe_offset=0]
+                for ji in range(len(comp.motor_joint_ids)):
+                    var jidx = comp.motor_joint_ids[ji]
+                    if jidx < 0 or jidx >= len(phys.joints) or phys.joints[jidx].broken:
+                        continue
+                    var a_val = _clamp(comp.last_actions[ji % len(comp.last_actions)], Float32(-2.0), Float32(2.0))
+                    var tgt = a_val * comp.motor_target_scale
+                    phys.joints[jidx].enable_motor = True
+                    phys.joints[jidx].motor_target = tgt
+                    if phys.joints[jidx].enable_drive:
+                        phys.joints[jidx].drive_target = tgt
+                    if phys.joints[jidx].body_a >= 0:
+                        phys.wake(phys.joints[jidx].body_a)
+                    if phys.joints[jidx].body_b >= 0:
+                        phys.wake(phys.joints[jidx].body_b)
+                    acted_any = True
+
+            # 4. Dynamic RigidBodyComponent force/torque actuation
+            if rb_opt:
+                ref rb = rb_opt.value()[unsafe_offset=0]
+                if rb.active and rb.motion_mode == BODY_MOTION_DYNAMIC:
+                    var a0 = _clamp(comp.last_actions[0], Float32(-2.0), Float32(2.0))
+                    var a1 = _clamp(comp.last_actions[1], Float32(-2.0), Float32(2.0)) if len(comp.last_actions) > 1 else Float32(0.0)
+                    var a2 = _clamp(comp.last_actions[2], Float32(-2.0), Float32(2.0)) if len(comp.last_actions) > 2 else Float32(0.0)
+                    var a3 = _clamp(comp.last_actions[3], Float32(-2.0), Float32(2.0)) if len(comp.last_actions) > 3 else Float32(0.0)
+                    var force = Vec3(a0 * comp.force_gain, a1 * comp.force_gain * Float32(0.5), a2 * comp.force_gain)
+                    var inv_m = Float32(1.0) / max(Float32(0.1), rb.mass)
+                    var step_dt = max(Float32(1.0e-5), dt)
+                    var dv = force * (inv_m * step_dt)
+                    var dw = Vec3(Float32(0.0), a3 * comp.torque_gain * inv_m * step_dt, Float32(0.0))
+                    rb.linear_vel = rb.linear_vel + dv
+                    rb.angular_vel = rb.angular_vel + dw
+                    if phys_opt and rb.body_id >= 0:
+                        ref phys = phys_opt.value()[unsafe_offset=0]
+                        if rb.body_id < len(phys.bodies) and not phys.bodies[rb.body_id].is_static:
+                            phys.apply_force(rb.body_id, force)
+                            phys.bodies[rb.body_id].angular_vel = phys.bodies[rb.body_id].angular_vel + dw
+                            phys.wake(rb.body_id)
+                    acted_any = True
+
+            if acted_any:
                 comp.actuation_count += 1
 
         comp.tick_count += 1
@@ -1827,6 +2008,7 @@ struct PpoAmpTrainer(Movable):
 comptime GYM_V2_NUM_LIMBS: Int = 15   # Pelvis, Spine, Chest, Head, L/R Arm+ForeArm, L/R Thigh+Shin+Foot, Guide
 comptime GYM_V2_ACT_DIM: Int = 15     # 15 active-PD articulated joint motors
 comptime GYM_V2_OBS_DIM: Int = 48     # h, vel3, quat4, angvel3, 15*j_ang, 15*j_vel, 4*contacts, 3*target = 48
+comptime GYM_V2_3DOF_OBS_DIM: Int = 108  # 48D base obs + 15*4 3-DOF sin/cos/vel/delta joint features = 108
 comptime GYM_V2_HIDDEN: Int = 64      # Tensor-Core `mma` 16x8x16 aligned
 comptime GYM_V2_AAA_INSTANCE_WORDS: Int = 40  # Exact `BIND_AAA_INSTANCES` 160-byte stride
 
@@ -2475,6 +2657,28 @@ struct BatchedArticulatedWorld(Movable):
 
     def done_device_ptr(self) -> FP:
         return _dptr(self.d_done.value())
+
+    def extract_obs_3dof(self, env: Int) -> List[Float32]:
+        """Extracts extended 108-dim (`GYM_V2_3DOF_OBS_DIM`) articulated observation for `env`
+        combining the 48D base state with 15x4 per-joint 3-DOF sin/cos/velocity/delta features."""
+        var out = List[Float32](length=GYM_V2_3DOF_OBS_DIM, fill=Float32(0.0))
+        if env < 0 or env >= self.num_envs:
+            return out^
+        var ob = env * GYM_V2_OBS_DIM
+        for k in range(GYM_V2_OBS_DIM):
+            out[k] = self.obs[ob + k]
+        var jb = env * GYM_V2_NUM_LIMBS
+        var inv_dt = Float32(1.0) / max(Float32(1.0e-4), self.dt)
+        for j in range(GYM_V2_NUM_LIMBS):
+            var a = self.j_ang[jb + j]
+            var pa = self.prev_j_ang[jb + j]
+            var v = self.j_vel[jb + j]
+            var dst = GYM_V2_OBS_DIM + j * 4
+            out[dst + 0] = sin(a)
+            out[dst + 1] = cos(a)
+            out[dst + 2] = _clamp(v * Float32(0.1), Float32(-4.0), Float32(4.0))
+            out[dst + 3] = _clamp((a - pa) * inv_dt * Float32(0.1), Float32(-4.0), Float32(4.0))
+        return out^
 
     def step_gpu_resident(mut self, d_actions: FP, sync: Bool = False) raises:
         """Advance all `num_envs` articulated ragdoll arenas on MAX GPU with ZERO host round-trips!"""
@@ -4067,11 +4271,228 @@ struct LeaguePolicy(Copyable, Movable):
         return (act, lp)
 
 
+struct VecMultiAgentBatch(Copyable, Movable):
+    """Packed `[num_envs, num_agents]` observation, reward, done & mask batch for `VecMultiAgentEnv`."""
+
+    var num_envs: Int
+    var num_agents: Int
+    var obs_dim: Int
+    var obs: List[Float32]           # [num_envs * num_agents * obs_dim]
+    var rewards: List[Float32]       # [num_envs * num_agents]
+    var dones: List[Bool]            # [num_envs]
+    var active_agents: List[Int]     # [num_envs]
+    var winners: List[Int]           # [num_envs]
+    var masks: List[List[Bool]]      # [num_envs * num_agents]
+
+    def __init__(out self, num_envs: Int, num_agents: Int, obs_dim: Int):
+        self.num_envs = max(1, num_envs)
+        self.num_agents = max(1, num_agents)
+        self.obs_dim = max(1, obs_dim)
+        var slots = self.num_envs * self.num_agents
+        self.obs = List[Float32](length=slots * self.obs_dim, fill=Float32(0.0))
+        self.rewards = List[Float32](length=slots, fill=Float32(0.0))
+        self.dones = List[Bool](length=self.num_envs, fill=False)
+        self.active_agents = List[Int](length=self.num_envs, fill=0)
+        self.winners = List[Int](length=self.num_envs, fill=-1)
+        self.masks = List[List[Bool]](capacity=slots)
+        for _ in range(slots):
+            self.masks.append(List[Bool]())
+
+
+@fieldwise_init
+struct _VecMultiStepCtx[M: MultiAgentEnv](Copyable, Movable):
+    var envs_addr: Int
+    var mode: Int            # 0=joint, 1=aec, 2=continuous
+    var n_agents: Int
+    var int_acts_addr: Int   # [n_envs * n_agents] for joint, or [n_envs] for aec
+    var agent_ids_addr: Int  # [n_envs] for aec / continuous
+    var cont_acts_addr: Int  # [n_envs * cont_dim] for continuous
+    var cont_dim: Int
+    var out_addr: Int
+    var seeds_addr: Int
+    var auto_reset: Bool
+
+
+def _vec_multi_step_worker[M: MultiAgentEnv](ctx_addr: Int, i: Int):
+    ref ctx = Pointer[_VecMultiStepCtx[M], origin=ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref envs = Pointer[List[M], origin=MutAnyOrigin](unsafe_from_address=ctx.envs_addr)[unsafe_offset=0]
+    ref out = Pointer[List[MultiAgentStepResult], origin=MutAnyOrigin](unsafe_from_address=ctx.out_addr)[unsafe_offset=0]
+    ref seeds = Pointer[List[UInt64], origin=MutAnyOrigin](unsafe_from_address=ctx.seeds_addr)[unsafe_offset=0]
+
+    var res: MultiAgentStepResult
+    if ctx.mode == 0:
+        ref iacts = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=ctx.int_acts_addr)[unsafe_offset=0]
+        var a_vec = List[Int](capacity=ctx.n_agents)
+        var base = i * ctx.n_agents
+        for a in range(ctx.n_agents):
+            a_vec.append(iacts[base + a] if (base + a) < len(iacts) else 0)
+        res = envs[i].step_joint(a_vec)
+    elif ctx.mode == 1:
+        ref iacts = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=ctx.int_acts_addr)[unsafe_offset=0]
+        ref aids = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=ctx.agent_ids_addr)[unsafe_offset=0]
+        var ag = aids[i] if i < len(aids) else 0
+        var act = iacts[i] if i < len(iacts) else 0
+        res = envs[i].step_aec(ag, act)
+    else:
+        ref aids = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=ctx.agent_ids_addr)[unsafe_offset=0]
+        ref cacts = Pointer[List[Float32], origin=ImmutAnyOrigin](unsafe_from_address=ctx.cont_acts_addr)[unsafe_offset=0]
+        var ag = aids[i] if i < len(aids) else 0
+        var cdim = max(1, ctx.cont_dim)
+        var c_vec = List[Float32](capacity=cdim)
+        var base = i * cdim
+        for d in range(cdim):
+            c_vec.append(cacts[base + d] if (base + d) < len(cacts) else Float32(0.0))
+        res = envs[i].step_continuous(ag, c_vec)
+
+    if ctx.auto_reset and res.all_done():
+        seeds[i] += UInt64(7919)
+        var reset_r = envs[i].reset_multi(seeds[i])
+        res.observations = reset_r.observations.copy()
+        res.action_masks = reset_r.action_masks.copy()
+        res.active_agent = reset_r.active_agent
+    out[i] = res^
+
+
+struct VecMultiAgentEnv[M: MultiAgentEnv](Movable):
+    """`JobPool`-parallel vectorized multi-agent environment runner supporting joint,
+    turn-based AEC, and continuous action stepping across `N` independent arenas (v7 #88)."""
+
+    var envs: List[Self.M]
+    var seeds: List[UInt64]
+    var n_agents: Int
+    var obs_dim: Int
+    var total_steps: Int
+
+    def __init__(out self, prototype: Self.M, num_envs: Int = 8, obs_dim: Int = 0):
+        var n = max(1, num_envs)
+        self.envs = List[Self.M](capacity=n)
+        self.seeds = List[UInt64](capacity=n)
+        for i in range(n):
+            self.envs.append(prototype.copy())
+            self.seeds.append(UInt64(1000 + i * 97))
+        self.n_agents = max(1, self.envs[0].num_agents())
+        var probe = self.envs[0].reset_multi(self.seeds[0])
+        var det_obs = len(probe.observations[0]) if len(probe.observations) > 0 else 1
+        self.obs_dim = obs_dim if obs_dim > 0 else max(1, det_obs)
+        self.total_steps = 0
+
+    def num_envs(self) -> Int:
+        return len(self.envs)
+
+    def action_spec(self, agent_id: Int = 0) -> ActionSpec:
+        return self.envs[0].action_spec(agent_id)
+
+    def _pack_results(self, results: List[MultiAgentStepResult]) -> VecMultiAgentBatch:
+        var n = len(self.envs)
+        var na = self.n_agents
+        var batch = VecMultiAgentBatch(n, na, self.obs_dim)
+        for i in range(n):
+            ref r = results[i]
+            batch.dones[i] = r.all_done()
+            batch.active_agents[i] = r.active_agent
+            batch.winners[i] = r.winner
+            for a in range(na):
+                var slot = i * na + a
+                if a < len(r.rewards):
+                    batch.rewards[slot] = r.rewards[a]
+                if a < len(r.observations):
+                    var dst = slot * self.obs_dim
+                    var lim = min(self.obs_dim, len(r.observations[a]))
+                    for d in range(lim):
+                        batch.obs[dst + d] = r.observations[a][d]
+                if a < len(r.action_masks):
+                    batch.masks[slot] = r.action_masks[a].copy()
+        return batch^
+
+    def reset_all(mut self, base_seed: UInt64 = 100) -> VecMultiAgentBatch:
+        var n = len(self.envs)
+        var results = List[MultiAgentStepResult](capacity=n)
+        for i in range(n):
+            self.seeds[i] = base_seed + UInt64(i * 97 + 13)
+            results.append(self.envs[i].reset_multi(self.seeds[i]))
+        return self._pack_results(results)
+
+    def _run_batch(
+        mut self,
+        mode: Int,
+        int_acts: List[Int],
+        agent_ids: List[Int],
+        cont_acts: List[Float32],
+        cont_dim: Int,
+        pool_address: Int,
+        auto_reset: Bool,
+    ) -> VecMultiAgentBatch:
+        var n = len(self.envs)
+        var results = List[MultiAgentStepResult](capacity=n)
+        for _ in range(n):
+            results.append(MultiAgentStepResult(self.n_agents))
+        var ctx = _VecMultiStepCtx[Self.M](
+            Int(Pointer(to=self.envs)),
+            mode,
+            self.n_agents,
+            Int(Pointer(to=int_acts)),
+            Int(Pointer(to=agent_ids)),
+            Int(Pointer(to=cont_acts)),
+            cont_dim,
+            Int(Pointer(to=results)),
+            Int(Pointer(to=self.seeds)),
+            auto_reset,
+        )
+        if pool_address != 0 and n >= 2:
+            ref pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+            run_parallel_ctx(pool, n, ctx, _vec_multi_step_worker[Self.M])
+        else:
+            for i in range(n):
+                _vec_multi_step_worker[Self.M](Int(Pointer(to=ctx)), i)
+        _ = len(int_acts)
+        _ = len(agent_ids)
+        _ = len(cont_acts)
+        self.total_steps += n
+        return self._pack_results(results)
+
+    def step_joint_batch(
+        mut self,
+        actions: List[Int],  # [num_envs * num_agents]
+        pool_address: Int = 0,
+        auto_reset: Bool = True,
+    ) -> VecMultiAgentBatch:
+        var empty_ids = List[Int]()
+        var empty_c = List[Float32]()
+        return self._run_batch(0, actions, empty_ids, empty_c, 0, pool_address, auto_reset)
+
+    def step_aec_batch(
+        mut self,
+        agent_ids: List[Int],  # [num_envs]
+        actions: List[Int],    # [num_envs]
+        pool_address: Int = 0,
+        auto_reset: Bool = True,
+    ) -> VecMultiAgentBatch:
+        var empty_c = List[Float32]()
+        return self._run_batch(1, actions, agent_ids, empty_c, 0, pool_address, auto_reset)
+
+    def step_continuous_batch(
+        mut self,
+        agent_ids: List[Int],       # [num_envs]
+        action_vecs: List[Float32], # [num_envs * cont_dim]
+        cont_dim: Int,
+        pool_address: Int = 0,
+        auto_reset: Bool = True,
+    ) -> VecMultiAgentBatch:
+        var empty_i = List[Int]()
+        return self._run_batch(2, empty_i, agent_ids, action_vecs, cont_dim, pool_address, auto_reset)
+
+
 struct VecPolicyTrainer(Movable):
-    """Bridges `VecAgentEnv` and `MultiAgentEnv` onto `PpoAmpTrainer` for closed-loop
-    masked Categorical PPO training with GAE and Adam weight updates."""
+    """Bridges `VecAgentEnv` and `VecMultiAgentEnv` / `MultiAgentEnv` onto `PpoAmpTrainer`
+    for closed-loop Discrete (masked Categorical), Continuous (diagonal Gaussian), and
+    Hybrid (`ActionSpec`) PPO training with GAE and Adam weight updates (v7 #88)."""
 
     var trainer: PpoAmpTrainer
+    var action_spec: ActionSpec
+    var log_std: List[Float32]
+    var log_std_m: List[Float32]
+    var log_std_v: List[Float32]
+    var log_std_step: Int
     var gamma: Float32
     var gae_lambda: Float32
     var total_env_steps: Int
@@ -4085,19 +4506,88 @@ struct VecPolicyTrainer(Movable):
         lr_actor: Float32 = 3.0e-3,
         lr_critic: Float32 = 5.0e-3,
         seed: UInt32 = 1337,
+        action_spec: ActionSpec = ActionSpec.discrete(0),
     ):
+        var spec = action_spec.copy()
+        var out_dim = max(1, act_dim)
+        if spec.kind == ACTION_SPACE_DISCRETE and spec.num_discrete <= 1 and act_dim > 1:
+            spec = ActionSpec.discrete(act_dim)
+        elif spec.kind == ACTION_SPACE_CONTINUOUS:
+            out_dim = max(1, spec.continuous_dim)
+        elif spec.kind == ACTION_SPACE_HYBRID:
+            out_dim = max(1, spec.num_discrete + spec.continuous_dim)
         self.trainer = PpoAmpTrainer(
             obs_dim=max(1, obs_dim),
-            act_dim=max(1, act_dim),
+            act_dim=out_dim,
             hid_dim=max(4, hid_dim),
             lr_actor=lr_actor,
             lr_critic=lr_critic,
             seed=seed,
         )
+        var cdim = max(1, spec.continuous_dim if spec.continuous_dim > 0 else out_dim)
+        self.action_spec = spec^
+        self.log_std = List[Float32](length=cdim, fill=Float32(-0.4))
+        self.log_std_m = List[Float32](length=cdim, fill=Float32(0.0))
+        self.log_std_v = List[Float32](length=cdim, fill=Float32(0.0))
+        self.log_std_step = 0
         self.gamma = Float32(0.99)
         self.gae_lambda = Float32(0.95)
         self.total_env_steps = 0
         self.updates_run = 0
+
+    def _adam_update_log_std(mut self, g_ls: List[Float32], lr: Float32):
+        self.log_std_step += 1
+        var b1p = Float32(1.0)
+        var b2p = Float32(1.0)
+        for _ in range(min(self.log_std_step, 500)):
+            b1p *= Float32(0.9)
+            b2p *= Float32(0.999)
+        var ib1 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - b1p)
+        var ib2 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - b2p)
+        for k in range(min(len(self.log_std), len(g_ls))):
+            var gk = _clamp(g_ls[k], Float32(-2.0), Float32(2.0))
+            self.log_std_m[k] = Float32(0.9) * self.log_std_m[k] + Float32(0.1) * gk
+            self.log_std_v[k] = Float32(0.999) * self.log_std_v[k] + Float32(0.001) * gk * gk
+            var upd = lr * (self.log_std_m[k] * ib1) / (sqrt(self.log_std_v[k] * ib2) + Float32(1.0e-7))
+            self.log_std[k] = _clamp(self.log_std[k] - upd, Float32(-2.5), Float32(0.8))
+
+    def _compute_gae(
+        self,
+        rew_buf: List[Float32],
+        val_buf: List[Float32],
+        done_buf: List[Bool],
+        n_steps: Int,
+        n_envs: Int,
+        mut adv: List[Float32],
+        mut ret: List[Float32],
+    ) -> Float32:
+        var total_samples = n_steps * n_envs
+        for e in range(n_envs):
+            var gae = Float32(0.0)
+            for t in range(n_steps - 1, -1, -1):
+                var idx = t * n_envs + e
+                var non_term = Float32(0.0) if done_buf[idx] else Float32(1.0)
+                var next_v = val_buf[(t + 1) * n_envs + e] if (t + 1 < n_steps) else Float32(0.0)
+                var delta = rew_buf[idx] + self.gamma * next_v * non_term - val_buf[idx]
+                gae = delta + self.gamma * self.gae_lambda * non_term * gae
+                adv[idx] = gae
+                ret[idx] = gae + val_buf[idx]
+        var mean_a = Float32(0.0)
+        var mean_r = Float32(0.0)
+        for i in range(total_samples):
+            mean_a += adv[i]
+            mean_r += rew_buf[i]
+        var inv_n = Float32(1.0) / Float32(max(1, total_samples))
+        mean_a *= inv_n
+        mean_r *= inv_n
+        var var_a = Float32(0.0)
+        for i in range(total_samples):
+            var d = adv[i] - mean_a
+            var_a += d * d
+        var inv_std = Float32(1.0) / max(Float32(1.0e-5), sqrt(var_a * inv_n))
+        for i in range(total_samples):
+            adv[i] = (adv[i] - mean_a) * inv_std
+        return mean_r
 
     def export_league_policy(self, name: String, frozen: Bool = True) -> LeaguePolicy:
         return LeaguePolicy(name, self.trainer.export_policy_component(), frozen=frozen)
@@ -4121,35 +4611,8 @@ struct VecPolicyTrainer(Movable):
         var total_samples = n_steps * n_envs
         var adv = List[Float32](length=total_samples, fill=Float32(0.0))
         var ret = List[Float32](length=total_samples, fill=Float32(0.0))
-
-        # GAE(lambda) per vectorized env stream
-        for e in range(n_envs):
-            var gae = Float32(0.0)
-            for t in range(n_steps - 1, -1, -1):
-                var idx = t * n_envs + e
-                var non_term = Float32(0.0) if done_buf[idx] else Float32(1.0)
-                var next_v = val_buf[(t + 1) * n_envs + e] if (t + 1 < n_steps) else Float32(0.0)
-                var delta = rew_buf[idx] + self.gamma * next_v * non_term - val_buf[idx]
-                gae = delta + self.gamma * self.gae_lambda * non_term * gae
-                adv[idx] = gae
-                ret[idx] = gae + val_buf[idx]
-
-        # Normalize advantages
-        var mean_a = Float32(0.0)
-        var mean_r = Float32(0.0)
-        for i in range(total_samples):
-            mean_a += adv[i]
-            mean_r += rew_buf[i]
+        var mean_r = self._compute_gae(rew_buf, val_buf, done_buf, n_steps, n_envs, adv, ret)
         var inv_n = Float32(1.0) / Float32(max(1, total_samples))
-        mean_a *= inv_n
-        mean_r *= inv_n
-        var var_a = Float32(0.0)
-        for i in range(total_samples):
-            var d = adv[i] - mean_a
-            var_a += d * d
-        var inv_std = Float32(1.0) / max(Float32(1.0e-5), sqrt(var_a * inv_n))
-        for i in range(total_samples):
-            adv[i] = (adv[i] - mean_a) * inv_std
 
         var h0_a = List[Float32](length=hid_dim, fill=Float32(0.0))
         var h1_a = List[Float32](length=hid_dim, fill=Float32(0.0))
@@ -4233,6 +4696,258 @@ struct VecPolicyTrainer(Movable):
             self.total_env_steps,
         )
 
+    def _ppo_update_continuous(
+        mut self,
+        obs_buf: List[Float32],
+        cont_act_buf: List[Float32],   # [total_samples * cont_dim]
+        old_lp_buf: List[Float32],
+        rew_buf: List[Float32],
+        val_buf: List[Float32],
+        done_buf: List[Bool],
+        cont_dim: Int,
+        n_steps: Int,
+        n_envs: Int,
+        ppo_epochs: Int,
+    ) -> GymTrainMetrics:
+        """Diagonal Gaussian clipped PPO + GAE + Adam over continuous `ActionSpec` vectors."""
+        var obs_dim = self.trainer.obs_dim
+        var out_dim = self.trainer.act_dim
+        var cdim = max(1, min(cont_dim, out_dim))
+        var hid_dim = self.trainer.hid_dim
+        var total_samples = n_steps * n_envs
+        var adv = List[Float32](length=total_samples, fill=Float32(0.0))
+        var ret = List[Float32](length=total_samples, fill=Float32(0.0))
+        var mean_r = self._compute_gae(rew_buf, val_buf, done_buf, n_steps, n_envs, adv, ret)
+        var inv_n = Float32(1.0) / Float32(max(1, total_samples))
+
+        var h0_a = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var h1_a = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var mu_out = List[Float32](length=out_dim, fill=Float32(0.0))
+        var d_mu = List[Float32](length=out_dim, fill=Float32(0.0))
+        var g_ls = List[Float32](length=len(self.log_std), fill=Float32(0.0))
+
+        var h0_c = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var h1_c = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var val_out = List[Float32](length=1, fill=Float32(0.0))
+        var d_val = List[Float32](length=1, fill=Float32(0.0))
+
+        var g_actor = List[Float32](length=self.trainer.actor.total_params(), fill=Float32(0.0))
+        var g_critic = List[Float32](length=self.trainer.critic.total_params(), fill=Float32(0.0))
+
+        var last_p_loss = Float32(0.0)
+        var last_v_loss = Float32(0.0)
+        var last_kl = Float32(0.0)
+        var eps = self.trainer.clip_eps
+        var ent_c = self.trainer.entropy_coef
+        var n_ep = max(1, ppo_epochs)
+
+        for _ in range(n_ep):
+            for k in range(len(g_actor)):
+                g_actor[k] = Float32(0.0)
+            for k in range(len(g_critic)):
+                g_critic[k] = Float32(0.0)
+            for k in range(len(g_ls)):
+                g_ls[k] = Float32(0.0)
+            var p_loss_acc = Float32(0.0)
+            var v_loss_acc = Float32(0.0)
+            var kl_acc = Float32(0.0)
+            for idx in range(total_samples):
+                var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
+                self.trainer.actor.forward_into(x_ptr, h0_a, h1_a, mu_out)
+                var new_lp = Float32(0.0)
+                for d in range(cdim):
+                    var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
+                    var sigma = exp(ls)
+                    var a_d = cont_act_buf[idx * cdim + d]
+                    var z = (a_d - mu_out[d]) / max(Float32(1.0e-4), sigma)
+                    new_lp += Float32(-0.5) * z * z - ls - _LOG_SQRT_2PI
+                var kl = old_lp_buf[idx] - new_lp
+                kl_acc += abs(kl)
+                var ratio = exp(_clamp(new_lp - old_lp_buf[idx], Float32(-10.0), Float32(10.0)))
+                var a_val = adv[idx]
+                var s1 = ratio * a_val
+                var r_clip = _clamp(ratio, Float32(1.0) - eps, Float32(1.0) + eps)
+                var s2 = r_clip * a_val
+                var clipped = (a_val >= Float32(0.0) and ratio > Float32(1.0) + eps) or (
+                    a_val < Float32(0.0) and ratio < Float32(1.0) - eps
+                )
+                p_loss_acc += -min(s1, s2)
+                var coeff = Float32(0.0) if clipped else (-ratio * a_val * inv_n)
+                for d in range(out_dim):
+                    d_mu[d] = Float32(0.0)
+                for d in range(cdim):
+                    var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
+                    var sigma = exp(ls)
+                    var inv_var = Float32(1.0) / max(Float32(1.0e-6), sigma * sigma)
+                    var diff = cont_act_buf[idx * cdim + d] - mu_out[d]
+                    d_mu[d] = coeff * (diff * inv_var)
+                    if d < len(g_ls):
+                        # d(log_prob)/d(log_std) = (diff^2 / sigma^2) - 1; d(-ent_c * H)/d(log_std) = -ent_c
+                        g_ls[d] += coeff * (diff * diff * inv_var - Float32(1.0)) - ent_c * inv_n
+                self.trainer.actor.backward_accum(x_ptr, h0_a, h1_a, d_mu, g_actor)
+
+                self.trainer.critic.forward_into(x_ptr, h0_c, h1_c, val_out)
+                var v_err = val_out[0] - ret[idx]
+                v_loss_acc += Float32(0.5) * v_err * v_err
+                d_val[0] = v_err * inv_n
+                self.trainer.critic.backward_accum(x_ptr, h0_c, h1_c, d_val, g_critic)
+
+            self.trainer.actor.adam_update(g_actor, self.trainer.lr_actor)
+            self.trainer.critic.adam_update(g_critic, self.trainer.lr_critic)
+            self._adam_update_log_std(g_ls, self.trainer.lr_actor * Float32(0.5))
+            last_p_loss = p_loss_acc * inv_n
+            last_v_loss = v_loss_acc * inv_n
+            last_kl = kl_acc * inv_n
+
+        self.trainer.iteration += 1
+        self.updates_run += 1
+        self.total_env_steps += total_samples
+        return GymTrainMetrics(
+            self.trainer.iteration,
+            mean_r,
+            Float32(0.0),
+            last_p_loss,
+            last_v_loss,
+            Float32(0.0),
+            last_kl,
+            self.total_env_steps,
+        )
+
+    def _ppo_update_hybrid(
+        mut self,
+        obs_buf: List[Float32],
+        mask_buf: List[List[Bool]],
+        disc_act_buf: List[Int],
+        cont_act_buf: List[Float32],
+        old_lp_buf: List[Float32],
+        rew_buf: List[Float32],
+        val_buf: List[Float32],
+        done_buf: List[Bool],
+        n_disc: Int,
+        cont_dim: Int,
+        n_steps: Int,
+        n_envs: Int,
+        ppo_epochs: Int,
+    ) -> GymTrainMetrics:
+        """Joint Hybrid (`ACTION_SPACE_HYBRID`) masked Categorical + diagonal Gaussian PPO update."""
+        var obs_dim = self.trainer.obs_dim
+        var out_dim = self.trainer.act_dim
+        var nd = max(1, min(n_disc, out_dim))
+        var cdim = max(1, min(cont_dim, max(1, out_dim - nd)))
+        var hid_dim = self.trainer.hid_dim
+        var total_samples = n_steps * n_envs
+        var adv = List[Float32](length=total_samples, fill=Float32(0.0))
+        var ret = List[Float32](length=total_samples, fill=Float32(0.0))
+        var mean_r = self._compute_gae(rew_buf, val_buf, done_buf, n_steps, n_envs, adv, ret)
+        var inv_n = Float32(1.0) / Float32(max(1, total_samples))
+
+        var h0_a = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var h1_a = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var raw_out = List[Float32](length=out_dim, fill=Float32(0.0))
+        var d_raw = List[Float32](length=out_dim, fill=Float32(0.0))
+        var disc_logits = List[Float32](length=nd, fill=Float32(0.0))
+        var probs = List[Float32](length=nd, fill=Float32(0.0))
+        var g_ls = List[Float32](length=len(self.log_std), fill=Float32(0.0))
+
+        var h0_c = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var h1_c = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var val_out = List[Float32](length=1, fill=Float32(0.0))
+        var d_val = List[Float32](length=1, fill=Float32(0.0))
+
+        var g_actor = List[Float32](length=self.trainer.actor.total_params(), fill=Float32(0.0))
+        var g_critic = List[Float32](length=self.trainer.critic.total_params(), fill=Float32(0.0))
+
+        var last_p_loss = Float32(0.0)
+        var last_v_loss = Float32(0.0)
+        var last_kl = Float32(0.0)
+        var eps = self.trainer.clip_eps
+        var ent_c = self.trainer.entropy_coef
+        var n_ep = max(1, ppo_epochs)
+
+        for _ in range(n_ep):
+            for k in range(len(g_actor)):
+                g_actor[k] = Float32(0.0)
+            for k in range(len(g_critic)):
+                g_critic[k] = Float32(0.0)
+            for k in range(len(g_ls)):
+                g_ls[k] = Float32(0.0)
+            var p_loss_acc = Float32(0.0)
+            var v_loss_acc = Float32(0.0)
+            var kl_acc = Float32(0.0)
+            for idx in range(total_samples):
+                var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
+                self.trainer.actor.forward_into(x_ptr, h0_a, h1_a, raw_out)
+                for a in range(nd):
+                    disc_logits[a] = raw_out[a]
+                _masked_softmax_probs(disc_logits, mask_buf[idx], nd, probs)
+                var a_taken = max(0, min(nd - 1, disc_act_buf[idx]))
+                var new_lp = log(max(Float32(1.0e-8), probs[a_taken]))
+                for d in range(cdim):
+                    var mu_d = raw_out[nd + d] if (nd + d) < out_dim else Float32(0.0)
+                    var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
+                    var sigma = exp(ls)
+                    var z = (cont_act_buf[idx * cdim + d] - mu_d) / max(Float32(1.0e-4), sigma)
+                    new_lp += Float32(-0.5) * z * z - ls - _LOG_SQRT_2PI
+                var kl = old_lp_buf[idx] - new_lp
+                kl_acc += abs(kl)
+                var ratio = exp(_clamp(new_lp - old_lp_buf[idx], Float32(-10.0), Float32(10.0)))
+                var a_val = adv[idx]
+                var s1 = ratio * a_val
+                var r_clip = _clamp(ratio, Float32(1.0) - eps, Float32(1.0) + eps)
+                var s2 = r_clip * a_val
+                var clipped = (a_val >= Float32(0.0) and ratio > Float32(1.0) + eps) or (
+                    a_val < Float32(0.0) and ratio < Float32(1.0) - eps
+                )
+                p_loss_acc += -min(s1, s2)
+                var coeff = Float32(0.0) if clipped else (-ratio * a_val * inv_n)
+                for k in range(out_dim):
+                    d_raw[k] = Float32(0.0)
+                for a in range(nd):
+                    var one_hot = Float32(1.0) if a == a_taken else Float32(0.0)
+                    var p_a = probs[a]
+                    var g_ent = Float32(0.0)
+                    if p_a > Float32(1.0e-7):
+                        g_ent = ent_c * inv_n * p_a * (log(p_a) + Float32(1.0))
+                    d_raw[a] = coeff * (one_hot - p_a) + g_ent
+                for d in range(cdim):
+                    if nd + d >= out_dim:
+                        break
+                    var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
+                    var sigma = exp(ls)
+                    var inv_var = Float32(1.0) / max(Float32(1.0e-6), sigma * sigma)
+                    var diff = cont_act_buf[idx * cdim + d] - raw_out[nd + d]
+                    d_raw[nd + d] = coeff * (diff * inv_var)
+                    if d < len(g_ls):
+                        g_ls[d] += coeff * (diff * diff * inv_var - Float32(1.0)) - ent_c * inv_n
+                self.trainer.actor.backward_accum(x_ptr, h0_a, h1_a, d_raw, g_actor)
+
+                self.trainer.critic.forward_into(x_ptr, h0_c, h1_c, val_out)
+                var v_err = val_out[0] - ret[idx]
+                v_loss_acc += Float32(0.5) * v_err * v_err
+                d_val[0] = v_err * inv_n
+                self.trainer.critic.backward_accum(x_ptr, h0_c, h1_c, d_val, g_critic)
+
+            self.trainer.actor.adam_update(g_actor, self.trainer.lr_actor)
+            self.trainer.critic.adam_update(g_critic, self.trainer.lr_critic)
+            self._adam_update_log_std(g_ls, self.trainer.lr_actor * Float32(0.5))
+            last_p_loss = p_loss_acc * inv_n
+            last_v_loss = v_loss_acc * inv_n
+            last_kl = kl_acc * inv_n
+
+        self.trainer.iteration += 1
+        self.updates_run += 1
+        self.total_env_steps += total_samples
+        return GymTrainMetrics(
+            self.trainer.iteration,
+            mean_r,
+            Float32(0.0),
+            last_p_loss,
+            last_v_loss,
+            Float32(0.0),
+            last_kl,
+            self.total_env_steps,
+        )
+
     def train_iteration[E: AgentEnv](
         mut self,
         mut vec_env: VecAgentEnv[E],
@@ -4294,6 +5009,167 @@ struct VecPolicyTrainer(Movable):
             obs_buf, mask_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, n_steps, n_envs, ppo_epochs
         )
 
+    def train_iteration_continuous[M: MultiAgentEnv](
+        mut self,
+        mut vec_env: VecMultiAgentEnv[M],
+        agent_id: Int = 0,
+        horizon: Int = 16,
+        ppo_epochs: Int = 2,
+        base_seed: UInt64 = 100,
+        pool_address: Int = 0,
+    ) -> GymTrainMetrics:
+        """Runs a vectorized continuous diagonal-Gaussian PPO rollout & Adam update over `VecMultiAgentEnv`."""
+        var n_envs = vec_env.num_envs()
+        var n_steps = max(2, horizon)
+        var obs_dim = self.trainer.obs_dim
+        var spec = vec_env.action_spec(agent_id)
+        var cdim = max(1, min(self.trainer.act_dim, spec.continuous_dim if spec.continuous_dim > 0 else self.trainer.act_dim))
+        var hid_dim = self.trainer.hid_dim
+        var total = n_steps * n_envs
+        var ag = max(0, min(vec_env.n_agents - 1, agent_id))
+
+        var obs_buf = List[Float32](length=total * obs_dim, fill=Float32(0.0))
+        var act_buf = List[Float32](length=total * cdim, fill=Float32(0.0))
+        var old_lp_buf = List[Float32](length=total, fill=Float32(0.0))
+        var rew_buf = List[Float32](length=total, fill=Float32(0.0))
+        var val_buf = List[Float32](length=total, fill=Float32(0.0))
+        var done_buf = List[Bool](length=total, fill=False)
+
+        var batch = vec_env.reset_all(base_seed)
+        var h0 = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var h1 = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var mu_out = List[Float32](length=self.trainer.act_dim, fill=Float32(0.0))
+        var v_out = List[Float32](length=1, fill=Float32(0.0))
+        var agent_ids = List[Int](length=n_envs, fill=ag)
+
+        for t in range(n_steps):
+            var step_c = List[Float32](length=n_envs * cdim, fill=Float32(0.0))
+            for e in range(n_envs):
+                var idx = t * n_envs + e
+                var dst_off = idx * obs_dim
+                var src_slot = e * vec_env.n_agents + ag
+                var src_off = src_slot * vec_env.obs_dim
+                for d in range(min(obs_dim, vec_env.obs_dim)):
+                    obs_buf[dst_off + d] = batch.obs[src_off + d]
+                var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + dst_off * 4)
+                self.trainer.actor.forward_into(x_ptr, h0, h1, mu_out)
+                var lp = Float32(0.0)
+                for d in range(cdim):
+                    var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
+                    var sigma = exp(ls)
+                    var z = _rand_normal(self.trainer.rng_state)
+                    var raw_a = mu_out[d] + sigma * z
+                    var lo = spec.low[d] if d < len(spec.low) else Float32(-1.0)
+                    var hi = spec.high[d] if d < len(spec.high) else Float32(1.0)
+                    var clamped_a = _clamp(raw_a, lo, hi)
+                    act_buf[idx * cdim + d] = clamped_a
+                    step_c[e * cdim + d] = clamped_a
+                    var z_eff = (clamped_a - mu_out[d]) / max(Float32(1.0e-4), sigma)
+                    lp += Float32(-0.5) * z_eff * z_eff - ls - _LOG_SQRT_2PI
+                old_lp_buf[idx] = lp
+                self.trainer.critic.forward_into(x_ptr, h0, h1, v_out)
+                val_buf[idx] = v_out[0]
+            batch = vec_env.step_continuous_batch(agent_ids, step_c, cdim, pool_address, auto_reset=True)
+            for e in range(n_envs):
+                var idx = t * n_envs + e
+                rew_buf[idx] = batch.rewards[e * vec_env.n_agents + ag]
+                done_buf[idx] = batch.dones[e]
+
+        return self._ppo_update_continuous(
+            obs_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, cdim, n_steps, n_envs, ppo_epochs
+        )
+
+    def train_iteration_hybrid[M: MultiAgentEnv](
+        mut self,
+        mut vec_env: VecMultiAgentEnv[M],
+        agent_id: Int = 0,
+        horizon: Int = 16,
+        ppo_epochs: Int = 2,
+        base_seed: UInt64 = 100,
+        pool_address: Int = 0,
+    ) -> GymTrainMetrics:
+        """Runs a vectorized hybrid (`ACTION_SPACE_HYBRID`) masked-Categorical + Gaussian PPO rollout
+        over `VecMultiAgentEnv`, updating both discrete & continuous heads jointly."""
+        var n_envs = vec_env.num_envs()
+        var n_steps = max(2, horizon)
+        var obs_dim = self.trainer.obs_dim
+        var spec = vec_env.action_spec(agent_id)
+        var nd = max(1, min(spec.num_discrete, max(1, self.trainer.act_dim - 1)))
+        var cdim = max(1, min(spec.continuous_dim if spec.continuous_dim > 0 else 1, max(1, self.trainer.act_dim - nd)))
+        var hid_dim = self.trainer.hid_dim
+        var total = n_steps * n_envs
+        var ag = max(0, min(vec_env.n_agents - 1, agent_id))
+
+        var obs_buf = List[Float32](length=total * obs_dim, fill=Float32(0.0))
+        var mask_buf = List[List[Bool]](capacity=total)
+        var disc_buf = List[Int](length=total, fill=0)
+        var cont_buf = List[Float32](length=total * cdim, fill=Float32(0.0))
+        var old_lp_buf = List[Float32](length=total, fill=Float32(0.0))
+        var rew_buf = List[Float32](length=total, fill=Float32(0.0))
+        var val_buf = List[Float32](length=total, fill=Float32(0.0))
+        var done_buf = List[Bool](length=total, fill=False)
+
+        var batch = vec_env.reset_all(base_seed)
+        var h0 = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var h1 = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var raw_out = List[Float32](length=self.trainer.act_dim, fill=Float32(0.0))
+        var d_logits = List[Float32](length=nd, fill=Float32(0.0))
+        var probs = List[Float32](length=nd, fill=Float32(0.0))
+        var v_out = List[Float32](length=1, fill=Float32(0.0))
+        var agent_ids = List[Int](length=n_envs, fill=ag)
+
+        for t in range(n_steps):
+            var step_joint = List[Int](length=n_envs * vec_env.n_agents, fill=0)
+            var step_c = List[Float32](length=n_envs * cdim, fill=Float32(0.0))
+            for e in range(n_envs):
+                var idx = t * n_envs + e
+                var dst_off = idx * obs_dim
+                var src_slot = e * vec_env.n_agents + ag
+                var src_off = src_slot * vec_env.obs_dim
+                for d in range(min(obs_dim, vec_env.obs_dim)):
+                    obs_buf[dst_off + d] = batch.obs[src_off + d]
+                var m_copy = batch.masks[src_slot].copy()
+                var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + dst_off * 4)
+                self.trainer.actor.forward_into(x_ptr, h0, h1, raw_out)
+                for a in range(nd):
+                    d_logits[a] = raw_out[a]
+                _masked_softmax_probs(d_logits, m_copy, nd, probs)
+                var a_disc = _sample_categorical(probs, nd, self.trainer.rng_state)
+                var lp = log(max(Float32(1.0e-8), probs[a_disc]))
+                for d in range(cdim):
+                    var mu_d = raw_out[nd + d] if (nd + d) < len(raw_out) else Float32(0.0)
+                    var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
+                    var sigma = exp(ls)
+                    var raw_a = mu_d + sigma * _rand_normal(self.trainer.rng_state)
+                    var lo = spec.low[d] if d < len(spec.low) else Float32(-1.0)
+                    var hi = spec.high[d] if d < len(spec.high) else Float32(1.0)
+                    var ca = _clamp(raw_a, lo, hi)
+                    cont_buf[idx * cdim + d] = ca
+                    step_c[e * cdim + d] = ca
+                    var z_eff = (ca - mu_d) / max(Float32(1.0e-4), sigma)
+                    lp += Float32(-0.5) * z_eff * z_eff - ls - _LOG_SQRT_2PI
+                disc_buf[idx] = a_disc
+                old_lp_buf[idx] = lp
+                self.trainer.critic.forward_into(x_ptr, h0, h1, v_out)
+                val_buf[idx] = v_out[0]
+                mask_buf.append(m_copy^)
+                for a_i in range(vec_env.n_agents):
+                    step_joint[e * vec_env.n_agents + a_i] = a_disc if a_i == ag else ((t + e + a_i) % nd)
+            # Alternate discrete joint & continuous stepping so both branches train end-to-end
+            if t % 2 == 0:
+                batch = vec_env.step_joint_batch(step_joint, pool_address, auto_reset=True)
+            else:
+                batch = vec_env.step_continuous_batch(agent_ids, step_c, cdim, pool_address, auto_reset=True)
+            for e in range(n_envs):
+                var idx = t * n_envs + e
+                rew_buf[idx] = batch.rewards[e * vec_env.n_agents + ag]
+                done_buf[idx] = batch.dones[e]
+
+        return self._ppo_update_hybrid(
+            obs_buf, mask_buf, disc_buf, cont_buf, old_lp_buf, rew_buf, val_buf, done_buf,
+            nd, cdim, n_steps, n_envs, ppo_epochs,
+        )
+
 
 struct LeaguePolicyBridge(Movable):
     """Closed-loop neural self-play league connecting `SelfPlayLeague` Elo/Glicko-1 matchmaking
@@ -4330,10 +5206,14 @@ struct LeaguePolicyBridge(Movable):
         max_steps: Int = 48,
         ppo_epochs: Int = 2,
         base_seed: UInt64 = 8000,
+        randomize_seating: Bool = True,
+        use_aec: Bool = False,
+        snapshot_every_rounds: Int = 0,
     ) -> GymTrainMetrics:
         """Executes closed-loop neural self-play rounds in `MultiAgentEnv`: pits `focal_trainer`
-        against Elo-matched `LeaguePolicy` snapshots, updates focal actor/critic weights via PPO,
-        refreshes `self.policies[focal_idx]`, and records real Elo/Glicko-1 match outcomes."""
+        against Elo-matched `LeaguePolicy` snapshots with randomized seat assignment, optional
+        turn-based AEC stepping, strict per-round GAE truncation boundaries, and optional
+        periodic frozen opponent snapshotting (v7 #88)."""
         var n_pol = len(self.policies)
         if n_pol < 2 or focal_idx < 0 or focal_idx >= n_pol:
             return GymTrainMetrics(0, Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), 0)
@@ -4359,40 +5239,83 @@ struct LeaguePolicyBridge(Movable):
         for r_i in range(max(1, rounds)):
             var pair = self.league.select_matchmaking_pair(focal_idx)
             var opp_idx = pair[1] if pair[0] == focal_idx else pair[0]
+            var focal_seat = (r_i % 2) if randomize_seating else 0
+            var opp_seat = 1 - focal_seat
             var st = env.reset_multi(base_seed + UInt64(r_i * 67 + 11))
-            for _ in range(max(1, max_steps)):
-                if st.all_done():
-                    break
-                # Focal player 0 uses focal_trainer live actor/critic
-                for d in range(obs_dim):
-                    x_tmp[d] = st.observations[0][d] if d < len(st.observations[0]) else Float32(0.0)
-                    obs_buf.append(x_tmp[d])
-                var m0 = st.action_masks[0].copy()
-                var x_ptr = FP(unsafe_from_address=Int(x_tmp.unsafe_ptr()))
-                focal_trainer.trainer.actor.forward_into(x_ptr, h0, h1, logits)
-                _masked_softmax_probs(logits, m0, act_dim, probs)
-                var a0 = _sample_categorical(probs, act_dim, focal_trainer.trainer.rng_state)
-                var lp0 = log(max(Float32(1.0e-8), probs[a0]))
-                focal_trainer.trainer.critic.forward_into(x_ptr, h0, h1, v_out)
-                # Opponent player 1 uses frozen LeaguePolicy neural snapshot
-                var opp_res = self.policies[opp_idx].select_action(
-                    st.observations[1], st.action_masks[1], self.rng_state, deterministic=False
-                )
-                var a1 = opp_res[0]
-                var acts: List[Int] = [a0, a1]
-                st = env.step_joint(acts)
-                mask_buf.append(m0^)
-                act_buf.append(a0)
-                old_lp_buf.append(lp0)
-                rew_buf.append(st.rewards[0] if len(st.rewards) > 0 else Float32(0.0))
-                val_buf.append(v_out[0])
-                done_buf.append(st.all_done())
+            var round_start_len = len(done_buf)
+
+            if use_aec:
+                for step_k in range(max(1, max_steps)):
+                    if st.all_done():
+                        break
+                    var active = st.active_agent if (st.active_agent == 0 or st.active_agent == 1) else (step_k % 2)
+                    if active == focal_seat:
+                        for d in range(obs_dim):
+                            x_tmp[d] = st.observations[focal_seat][d] if d < len(st.observations[focal_seat]) else Float32(0.0)
+                            obs_buf.append(x_tmp[d])
+                        var mf = st.action_masks[focal_seat].copy()
+                        var x_ptr = FP(unsafe_from_address=Int(x_tmp.unsafe_ptr()))
+                        focal_trainer.trainer.actor.forward_into(x_ptr, h0, h1, logits)
+                        _masked_softmax_probs(logits, mf, act_dim, probs)
+                        var af = _sample_categorical(probs, act_dim, focal_trainer.trainer.rng_state)
+                        var lpf = log(max(Float32(1.0e-8), probs[af]))
+                        focal_trainer.trainer.critic.forward_into(x_ptr, h0, h1, v_out)
+                        st = env.step_aec(focal_seat, af)
+                        mask_buf.append(mf^)
+                        act_buf.append(af)
+                        old_lp_buf.append(lpf)
+                        rew_buf.append(st.rewards[focal_seat] if focal_seat < len(st.rewards) else Float32(0.0))
+                        val_buf.append(v_out[0])
+                        done_buf.append(st.all_done())
+                    else:
+                        var opp_res = self.policies[opp_idx].select_action(
+                            st.observations[opp_seat], st.action_masks[opp_seat], self.rng_state, deterministic=False
+                        )
+                        st = env.step_aec(opp_seat, opp_res[0])
+                        # Attribute opponent-turn damage/reward to focal's last transition
+                        if len(rew_buf) > round_start_len and focal_seat < len(st.rewards):
+                            rew_buf[len(rew_buf) - 1] += st.rewards[focal_seat]
+            else:
+                for _ in range(max(1, max_steps)):
+                    if st.all_done():
+                        break
+                    for d in range(obs_dim):
+                        x_tmp[d] = st.observations[focal_seat][d] if d < len(st.observations[focal_seat]) else Float32(0.0)
+                        obs_buf.append(x_tmp[d])
+                    var mf = st.action_masks[focal_seat].copy()
+                    var x_ptr = FP(unsafe_from_address=Int(x_tmp.unsafe_ptr()))
+                    focal_trainer.trainer.actor.forward_into(x_ptr, h0, h1, logits)
+                    _masked_softmax_probs(logits, mf, act_dim, probs)
+                    var af = _sample_categorical(probs, act_dim, focal_trainer.trainer.rng_state)
+                    var lpf = log(max(Float32(1.0e-8), probs[af]))
+                    focal_trainer.trainer.critic.forward_into(x_ptr, h0, h1, v_out)
+                    var opp_res = self.policies[opp_idx].select_action(
+                        st.observations[opp_seat], st.action_masks[opp_seat], self.rng_state, deterministic=False
+                    )
+                    var ao = opp_res[0]
+                    var acts: List[Int] = [af, ao] if focal_seat == 0 else [ao, af]
+                    st = env.step_joint(acts)
+                    mask_buf.append(mf^)
+                    act_buf.append(af)
+                    old_lp_buf.append(lpf)
+                    rew_buf.append(st.rewards[focal_seat] if focal_seat < len(st.rewards) else Float32(0.0))
+                    val_buf.append(v_out[0])
+                    done_buf.append(st.all_done())
+
+            # Enforce strict episode boundary on round truncation so GAE never leaks across rounds
+            if len(done_buf) > round_start_len:
+                done_buf[len(done_buf) - 1] = True
+
             var sc_focal = 0.5
-            if st.winner == 0:
+            if st.winner == focal_seat:
                 sc_focal = 1.0
-            elif st.winner == 1:
+            elif st.winner == opp_seat:
                 sc_focal = 0.0
             self.league.record_match(focal_idx, opp_idx, sc_focal)
+
+            if snapshot_every_rounds > 0 and ((r_i + 1) % snapshot_every_rounds == 0):
+                var snap_name = self.policies[focal_idx].name + "_snap_" + String(len(self.policies))
+                _ = self.snapshot_from_trainer(snap_name, focal_trainer, initial_elo=1200.0)
 
         var n_samples = len(act_buf)
         if n_samples == 0:

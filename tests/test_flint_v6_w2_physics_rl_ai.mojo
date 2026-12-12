@@ -21,12 +21,15 @@ from flint.ai.behavior_tree import (
     BT_NODE_SERVICE,
     BT_NODE_WAIT,
     BehaviorTree,
+    BehaviorTreeAssetRegistry,
     BehaviorTreeComponent,
     Blackboard,
     BtExecutionState,
     BtNode,
 )
+from flint.ai.game_verify import verify_multi_agent_env
 from flint.ai.tasks import BtAgentContext, BtTaskLibrary
+from flint.ai.tactical_plugin import TacticalAiResource
 from flint.ai.eqs import (
     CoverMap,
     EQS_STATUS_DONE,
@@ -52,17 +55,21 @@ from flint.ml.diff_physics import (
     check_multibody_adjoint_vs_finite_diff,
 )
 from flint.ml.flintgym import (
+    BatchedArticulatedWorld,
     BatchedColliderSpec,
+    GYM_V2_3DOF_OBS_DIM,
     GpuBatchedPhysicsWorld,
     GymAgentEnvBridge,
     LeaguePolicyBridge,
     NeuralPolicyComponent,
+    VecMultiAgentEnv,
     VecPolicyTrainer,
     register_neural_policy_component,
     update_neural_policies,
 )
 from flint.nav.navmesh import NavMesh, NavPoly, OffMeshLink
 from flint.nav.orca import CrowdNavBridge, CrowdSimulator
+from flint.nav.plugin import NavPluginStateResource
 from flint.nav.streaming_cache import StreamingNavConfig, StreamingNavTileCache
 from flint.physics.aero6dof import Aero6DofConfig, Aero6DofControls, Aero6DofState
 from flint.physics.articulated_asset import (
@@ -79,9 +86,9 @@ from flint.physics.articulation import (
     SpatialInertia,
     SpatialTransform,
     Vec3d,
-    compile_mjcf_xml,
     compile_urdf_xml,
 )
+from flint.physics.mjcf import MjcfModel, MjcfArticulation, compile_mjcf_xml
 from flint.physics.broadphase import SplitBroadphaseBvh8
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.physics.character import (
@@ -91,7 +98,7 @@ from flint.physics.character import (
 )
 from flint.physics.destruction import BlastImpulseRequest, DestructibleComponent
 from flint.physics.forces import FieldVolume, SHAPE_BOX
-from flint.physics.joints import JOINT_REVOLUTE, JointDef
+from flint.physics.joints import JOINT_REVOLUTE, Joint, JointDef
 from flint.physics.narrowphase import (
     ConvexHull,
     gjk_distance_convex_convex,
@@ -884,7 +891,7 @@ def test_pillar4_navmesh_clamped_orca_and_streaming_cache() raises:
         a_ids.append(bi)
 
     for i in range(len(a_ids)):
-        var aid = bridge.agents[a_ids[i]].agent_id
+        var aid = bridge.agent_id_at(a_ids[i])
         crowd.vx[aid] = Float32(0.0)
         crowd.vz[aid] = Float32(12.0)
         crowd.set_preferred_velocity(aid, Vec3(0.0, 0.0, 12.0))
@@ -894,7 +901,7 @@ def test_pillar4_navmesh_clamped_orca_and_streaming_cache() raises:
 
     assert_true(bridge.nav_walls_injected > 0)
     for i in range(len(a_ids)):
-        var pos = crowd.agent_position(bridge.agents[a_ids[i]].agent_id)
+        var pos = crowd.agent_position(bridge.agent_id_at(a_ids[i]))
         assert_true(pos.z >= Float32(-0.05) and pos.z <= Float32(2.05))
 
     # Budgeted dirty-epoch repathing: 6 agents, budget 2/frame
@@ -1206,6 +1213,227 @@ def test_round2_cutover_physics_nav_ai_rl() raises:
     print("[PASS] Round 2 Cutover: Aero6Dof, Hybrid Island, Free-Base Artics, KCC/Destruction, NavSplice, BT Services/EQS & Neural SelfPlay")
 
 
+def test_round3_v7_physics_nav_ai_rl_cutover() raises:
+    # 1. Joint v3 serialization of v5/v6 robotics drive, armature & friction fields
+    var j = Joint()
+    j.kind = JOINT_REVOLUTE
+    j.enable_motor = True
+    j.motor_target = Float32(0.75)
+    j.motor_stiffness = Float32(120.0)
+    j.motor_damping = Float32(14.0)
+    j.enable_drive = True
+    j.drive_target = Float32(-0.45)
+    j.drive_velocity = Float32(1.25)
+    j.drive_kp = Float32(80.0)
+    j.drive_kd = Float32(6.5)
+    j.drive_max_torque = Float32(45.0)
+    j.armature = Float32(0.08)
+    j.friction_torque = Float32(0.35)
+    var jw = BlobWriter()
+    j.serialize(jw)
+    var jr = BlobReader(jw.data.copy())
+    var j2 = Joint.deserialize(jr)
+    assert_true(abs(j2.motor_target - Float32(0.75)) < Float32(1.0e-5))
+    assert_true(abs(j2.drive_target - Float32(-0.45)) < Float32(1.0e-5))
+    assert_true(abs(j2.drive_kp - Float32(80.0)) < Float32(1.0e-5))
+    assert_true(abs(j2.armature - Float32(0.08)) < Float32(1.0e-5))
+    assert_true(abs(j2.friction_torque - Float32(0.35)) < Float32(1.0e-5))
+
+    # 2. PhysicsWorld v6 articulation serialization + MjcfModel.to_featherstone()
+    var mjcf_xml = (
+        '<mujoco model="v7_arm"><worldbody>'
+        + '<body name="base" pos="0 1 0"><geom type="box" size="0.1 0.1 0.1" mass="2.0"/>'
+        + '<body name="link1" pos="0 0.3 0"><joint name="j1" type="hinge" axis="0 0 1" range="-90 90"/>'
+        + '<geom type="capsule" size="0.05 0.2" mass="1.0"/></body></body>'
+        + '</worldbody></mujoco>'
+    )
+    var mj_model = MjcfModel.parse(mjcf_xml)
+    var fs_art = mj_model.to_featherstone()
+    assert_true(fs_art.total_dof >= 1 and len(fs_art.links) >= 1)
+    var pw_art = PhysicsWorld()
+    var art_slot = pw_art.add_articulation(fs_art^)
+    pw_art.articulations[art_slot].q[0] = 0.42
+    var pww = BlobWriter()
+    pw_art.serialize(pww)
+    var pw_restored = PhysicsWorld()
+    var pwr = BlobReader(pww.data.copy())
+    pw_restored.deserialize(pwr)
+    assert_equal(len(pw_restored.articulations), 1)
+    assert_true(abs(pw_restored.articulations[0].q[0] - 0.42) < 1.0e-5)
+
+    # 3. CharacterControllerComponent target_half_height / parkour_override & ParkourSolver non-Y up_vec
+    var kcc_c = CharacterControllerComponent()
+    kcc_c.target_half_height = Float32(0.48)
+    kcc_c.parkour_override = True
+    var kw = BlobWriter()
+    kcc_c.write_bin(kw)
+    var kr = BlobReader(kw.data.copy())
+    var kcc_c2 = CharacterControllerComponent.read_bin(kr, CharacterControllerComponent.SCHEMA_VERSION)
+    assert_true(abs(kcc_c2.target_half_height - Float32(0.48)) < Float32(1.0e-5))
+    assert_true(kcc_c2.parkour_override)
+
+    var psol = ParkourSolver()
+    psol.up_vec = Vec3(0.0, 0.0, 1.0)
+    var psw = BlobWriter()
+    psol.write_bin(psw)
+    var psr = BlobReader(psw.data.copy())
+    var psol2 = ParkourSolver.read_bin(psr, ParkourSolver.SCHEMA_VERSION)
+    assert_true(abs(psol2.up_vec.z - Float32(1.0)) < Float32(1.0e-5))
+
+    # 4. Aero6DofState g_load sync inside PhysicsWorld
+    var aero_pw = PhysicsWorld()
+    var aero_cfg = Aero6DofConfig()
+    var aero_st = Aero6DofState()
+    aero_st.pos = Vec3(0.0, 50.0, 0.0)
+    aero_st.linear_vel = Vec3(0.0, 0.0, 40.0)
+    var aero_ctrl = Aero6DofControls()
+    aero_ctrl.throttle = Float32(0.8)
+    aero_ctrl.pitch_cmd = Float32(0.25)
+    var aero_idx = aero_pw.add_aero_body(aero_st, aero_cfg, aero_ctrl)
+    aero_pw.step(Float32(1.0 / 60.0))
+    assert_true(isfinite(aero_pw.aero_bodies[aero_idx].state.g_load) and abs(aero_pw.aero_bodies[aero_idx].state.g_load) > Float32(0.01))
+
+    # 5. CrowdNavBridge NavPathFollower cutover + default feed_nav_boundary_walls=True + NavMeshSet
+    var default_bridge = CrowdNavBridge()
+    assert_true(default_bridge.feed_nav_boundary_walls, "CrowdNavBridge must default feed_nav_boundary_walls=True")
+    var nav_res = NavPluginStateResource()
+    assert_equal(len(nav_res.nav_set.meshes), 0)
+
+    # 6. BehaviorTreeAssetRegistry tree_ref resolution + BtTaskLibrary.tick_with_tactical + SIMD8 PerceptionSystem
+    var reg_bt = BehaviorTreeAssetRegistry()
+    var t_reg = BehaviorTree()
+    _ = t_reg.begin_sequence()
+    _ = t_reg.add_wait(Float32(0.05))
+    t_reg.end_composite()
+    reg_bt.register_tree("ai/patrol.flbt", t_reg^)
+    assert_true(reg_bt.find_tree("ai/patrol.flbt") >= 0)
+
+    var tac_res = TacticalAiResource()
+    var nav_t = _make_bridge_navmesh()
+    var pw_t = PhysicsWorld()
+    _ = pw_t.add_box(Vec3(2.0, 0.75, 2.35), Vec3(2.0, 0.75, 0.25), Float32(0.0))
+    var lib_t = BtTaskLibrary()
+    var bb_t = Blackboard()
+    var k_cov_t = bb_t.def_key("cover")
+    var k_thr_t = bb_t.def_key("threat")
+    bb_t.set_vec3(k_thr_t, Vec3(2.0, 1.0, 5.0))
+    _ = lib_t.add_find_cover(1, k_cov_t, k_thr_t, search_radius=Float32(6.0))
+    var bt_t = BehaviorTree()
+    _ = bt_t.add_action(1)
+    var st_t = BtExecutionState()
+    var ctx_t = BtAgentContext(Vec3(2.0, 0.0, 1.0))
+    _ = lib_t.tick_with_tactical(bt_t, bb_t, st_t, ctx_t, nav_t, pw_t, tac_res.cover_map, tac_res.eqs_manager, Float32(0.1))
+    assert_true(lib_t.cover_tasks_executed >= 1)
+
+    var perc = PerceptionSystem()
+    var p_pool = JobPool()
+    _ = p_pool.start(2)
+    for si in range(16):
+        _ = perc.register_stimulus(UInt64(100 + si), Vec3(Float32(2.0 + Float32(si) * 0.5), 1.0, 0.0), 1)
+    assert_equal(len(perc.entity_to_stimulus), 16)
+    var p_agent = Perceiver(UInt64(1), 0, Float32(110.0), Float32(12.0))
+    var p_idx = perc.add_perceiver(p_agent^)
+    perc.set_perceiver_pose(p_idx, Vec3(0.0, 1.0, 0.0), Vec3(1.0, 0.0, 0.0))
+    perc.update(pw_t, Float32(0.1), Int(Pointer(to=p_pool)))
+    p_pool.stop()
+    assert_true(perc.perceivers[p_idx].knows(UInt64(100)))
+
+    # 7. Active ShacValueCritic.predict_and_grad_obs gradient bootstrapping in GpuShacTrainer
+    var s0 = MultiBodyDiffState()
+    s0.py = Float32(0.86)
+    s0.vx = Float32(0.5)
+    var cols = List[MultiBodyCollider]()
+    cols.append(MultiBodyCollider.ground_plane(Float32(0.0), Float32(1.0)))
+    var shac_tr = GpuShacTrainer(n_envs=16, horizon=16, dt=Float32(0.015), target_vx=Float32(1.2))
+    var shac_r3 = shac_tr.train_multibody_checkpointed(s0, cols, horizon=40, checkpoint_stride=8, steps=12, critic_weight=Float32(0.15))
+    assert_true(shac_r3.critic_bootstrapped_steps >= 10, "ShacValueCritic must actively bootstrap terminal gradients")
+    assert_true(isfinite(shac_r3.terminal_critic_grad_norm) and shac_r3.terminal_critic_grad_norm > Float32(0.0))
+
+    # 8. verify_multi_agent_env + JobPool VecMultiAgentEnv + continuous/hybrid ActionSpec PPO + AEC/seat-randomized SelfPlay
+    var duel_v = ZeroSumDuelEnv()
+    var vrep = verify_multi_agent_env(duel_v, seeds=4, check_zero_sum=True)
+    assert_true(vrep.passed and vrep.action_spec_ok and vrep.joint_determinism_ok and vrep.aec_determinism_ok and vrep.continuous_ok and vrep.zero_sum_ok)
+
+    var ma_pool = JobPool()
+    _ = ma_pool.start(2)
+    var vma = VecMultiAgentEnv[ZeroSumDuelEnv](ZeroSumDuelEnv(), num_envs=4)
+    var c_tr = VecPolicyTrainer(5, 2, hid_dim=16, seed=31, action_spec=ActionSpec.continuous(2, Float32(-1.0), Float32(1.0)))
+    var c_w0 = c_tr.trainer.actor.w2[0]
+    var c_met = c_tr.train_iteration_continuous(vma, agent_id=0, horizon=6, ppo_epochs=2, base_seed=300, pool_address=Int(Pointer(to=ma_pool)))
+    assert_true(c_met.total_env_steps == 24 and isfinite(c_met.policy_loss) and c_tr.trainer.actor.w2[0] != c_w0)
+
+    var h_tr = VecPolicyTrainer(5, 6, hid_dim=16, seed=37, action_spec=ActionSpec.hybrid(4, 2, Float32(-1.0), Float32(1.0)))
+    var h_w0 = h_tr.trainer.actor.w2[0]
+    var h_met = h_tr.train_iteration_hybrid(vma, agent_id=0, horizon=6, ppo_epochs=2, base_seed=400, pool_address=Int(Pointer(to=ma_pool)))
+    ma_pool.stop()
+    assert_true(h_met.total_env_steps == 24 and isfinite(h_met.policy_loss) and h_tr.trainer.actor.w2[0] != h_w0)
+
+    var lb_aec = LeaguePolicyBridge(2027)
+    var tr_aec = VecPolicyTrainer(5, 4, hid_dim=16, seed=55)
+    var f_idx = lb_aec.snapshot_from_trainer("focal_aec", tr_aec, 1200.0)
+    var o_tr = VecPolicyTrainer(5, 4, hid_dim=16, seed=66)
+    _ = lb_aec.snapshot_from_trainer("opp_aec", o_tr, 1200.0)
+    var aec_met = lb_aec.run_neural_self_play(
+        duel_v, tr_aec, f_idx, rounds=4, max_steps=16, ppo_epochs=2,
+        randomize_seating=True, use_aec=True, snapshot_every_rounds=2,
+    )
+    assert_true(isfinite(aec_met.policy_loss) and len(lb_aec.policies) == 4)
+
+    # 9. 108-dim 3-DOF observation extraction on BatchedArticulatedWorld
+    var baw = BatchedArticulatedWorld(num_envs=4)
+    var obs108 = baw.extract_obs_3dof(0)
+    assert_equal(len(obs108), GYM_V2_3DOF_OBS_DIM)
+    assert_equal(GYM_V2_3DOF_OBS_DIM, 108)
+
+    # 10. NeuralPolicyPlugin driving FeatherstoneArticulation & SixDofMotorJoint motors + v2 codec roundtrip
+    var ecs_w = World()
+    var ecs_r = Resources()
+    register_neural_policy_component(ecs_w)
+    var pw_np = PhysicsWorld()
+    var b_dyn = pw_np.add_box(Vec3(0.0, 1.5, 0.0), Vec3(0.2, 0.2, 0.2), Float32(1.0))
+    var j6 = SixDofMotorJoint()
+    j6.body_b = b_dyn
+    j6.enable_angular_drive = False
+    var j6_id = pw_np.add_six_dof_joint(j6)
+    var fs_np = mj_model.to_featherstone()
+    var act_link_idx = 0
+    for li in range(len(fs_np.links)):
+        if fs_np.links[li].dof > 0 and fs_np.links[li].joint_type != ARTIC_JOINT_FREE:
+            fs_np.links[li].kp = 50.0
+            act_link_idx = li
+            break
+    var fs_slot = pw_np.add_articulation(fs_np^)
+    ecs_r.insert[PhysicsWorld](pw_np^)
+
+    var np_ent = ecs_w.spawn()
+    var np_comp = NeuralPolicyComponent(16, 8, 4)
+    np_comp.b2[0] = Float32(0.8)
+    np_comp.b2[1] = Float32(-0.5)
+    np_comp.b2[2] = Float32(0.3)
+    np_comp.bind_articulation(fs_slot, Float32(1.0))
+    np_comp.bind_six_dof_joint(j6_id)
+
+    # Verify NeuralPolicyComponent v2 binary serialization preserves articulation & 6-DOF bindings
+    var npw = BlobWriter()
+    np_comp.write_bin(npw)
+    var npr = BlobReader(npw.data.copy())
+    var np_rt = NeuralPolicyComponent.read_bin(npr, NeuralPolicyComponent.SCHEMA_VERSION)
+    assert_equal(np_rt.articulation_slot, fs_slot)
+    assert_equal(len(np_rt.six_dof_joint_ids), 1)
+    assert_equal(np_rt.six_dof_joint_ids[0], j6_id)
+
+    _ = ecs_w.insert[NeuralPolicyComponent](np_ent, np_rt^)
+    assert_equal(update_neural_policies(ecs_w, ecs_r, Float32(1.0 / 60.0)), 1)
+    var np_after = ecs_w.get_ptr[NeuralPolicyComponent](np_ent)
+    assert_true(Bool(np_after) and np_after.value()[unsafe_offset=0].articulation_actuations == 1)
+    assert_true(Bool(np_after) and np_after.value()[unsafe_offset=0].six_dof_actuations == 1)
+    var pw_chk = ecs_r.get_ptr[PhysicsWorld]()
+    assert_true(Bool(pw_chk))
+    assert_true(abs(pw_chk.value()[unsafe_offset=0].articulations[fs_slot].links[act_link_idx].q_target) > 0.1)
+    assert_true(pw_chk.value()[unsafe_offset=0].six_dof_joints[0].enable_angular_drive)
+    print("[PASS] Round 3 v7 Cutover: Serializers, Mjcf->Featherstone, NavMeshSet/ORCA, SIMD8 Perception, SHAC Critic, MultiAgent/Hybrid PPO & NeuralPolicy Motors")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -1218,4 +1446,5 @@ def main() raises:
     test_pillar4_navmesh_clamped_orca_and_streaming_cache()
     test_pillar4_budgeted_tactical_ai_and_bt_serialization()
     test_round2_cutover_physics_nav_ai_rl()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (11/11)")
+    test_round3_v7_physics_nav_ai_rl_cutover()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (12/12)")

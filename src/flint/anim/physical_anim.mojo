@@ -305,3 +305,54 @@ struct PhysicalAnimator(Copyable, Movable):
             self.hit_level[i] = v if v > Float32(2.0e-3) else Float32(0.0)
         if not self._blending_needed():
             self.state = PA_IDLE
+
+    def update_world(
+        mut self,
+        mut world: PhysicsWorld,
+        mut skel: SkeletonInstance,
+        mut placement: Placement,
+        model: NativeModel,
+        anim_pose: Pose,
+        dt: Float32,
+        step_world: Bool = False,
+    ):
+        """Two-way `PhysicsWorld`-hosted physical animation update:
+        - When `PA_FALLEN`, delegates directly to `self.rsm.update_world(...)` so fallen
+          ragdolls collide two-way with props, walls, vehicles, and other ragdolls.
+        - When `PA_BLEND`, syncs live world collisions + PD targets into the hosted
+          `PhysicsWorld` ragdoll slot (and back into `skel`)."""
+        self._ensure_limbs()
+        skel.ensure_topology(model)
+        if self.limb_count() == 0 or anim_pose.count() != len(model.nodes):
+            skel.apply_pose(anim_pose, model)
+            return
+
+        if self.state == PA_FALLEN:
+            self.rsm.update_world(
+                world,
+                skel,
+                placement,
+                model,
+                anim_pose,
+                dt,
+                auto_recover=True,
+                step_world=step_world,
+                snapshot_previous=False,
+            )
+            if self.rsm.state == RAGDOLL_SM_ANIMATED:
+                if not self.recovering:
+                    self.recovering = True
+                    self.recover_timer = Float32(0.0)
+                self.recover_timer += max(Float32(0.0), dt)
+                if self.recover_timer >= self.recover_seconds:
+                    for i in range(len(self.hit_level)):
+                        self.hit_level[i] = Float32(0.0)
+                    self.state = PA_IDLE
+                    self.has_prev = False
+                    self.recovering = False
+            return
+
+        # For PA_IDLE and PA_BLEND, run full physical blending and mirror state into hosted slot if present
+        self.update(world, skel, placement, model, anim_pose, dt)
+        if self.rsm.world_ragdoll_slot >= 0 and self.rsm.world_ragdoll_slot < len(world.ragdolls):
+            world.sync_ragdoll_from_state(self.rsm.world_ragdoll_slot, self.rsm.ragdoll)

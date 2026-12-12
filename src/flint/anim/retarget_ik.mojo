@@ -28,8 +28,10 @@ from flint.core.math import Quat, Vec3
 from flint.core.detmath import det_atan2, det_acos, det_asin, det_pow, det_sin, det_cos
 from flint.core.ik import shortest_arc_quat
 from flint.assets.model import NativeModel
+from flint.anim.mocap_types import MbClip
 from flint.anim.retarget import (
     RetargetSkeleton, RetargetClip, RetargetResult, RetargetConfig, HumanoidMap, detect_humanoid_roles,
+    skeleton_from_model,
     _bone_dir, _foot_height, _two_bone, _role_parent,
     R_HIPS, R_SPINE, R_CHEST, R_NECK, R_HEAD,
     R_L_UPPER_ARM, R_L_LOWER_ARM, R_L_HAND, R_R_UPPER_ARM, R_R_LOWER_ARM, R_R_HAND,
@@ -1797,3 +1799,101 @@ def retarget_report(src: RetargetClip, res: RetargetResult, body: RetargetBody =
                           arm_max, arm_frames, viol, viol_max, jt, jt / max(js, Float32(1e-6)),
                           dir_sum / Float32(max(dir_n, 1)), dir_max, kj_t, kj_s, skate_t2, skate_s2, ps, ps_s,
                           tm.style, tm.mapped(), tm.from_names, tm.from_topology)
+
+
+# ------------------------------------------------------------------------------- unified 30-bone finger & MbClip bridge (#53)
+
+def _norm_bone_key(name: String) -> String:
+    var b = name.as_bytes()
+    var out = List[UInt8](capacity=len(b))
+    for i in range(len(b)):
+        var c = b[i]
+        if c >= 65 and c <= 90:
+            out.append(c + 32)
+        elif (c >= 97 and c <= 122) or (c >= 48 and c <= 57):
+            out.append(c)
+    return String(unsafe_from_utf8=out)
+
+
+def match_finger_extra(src: RetargetSkeleton, dst: RetargetSkeleton) -> List[Int]:
+    """Builds `extra[dst_joint] = src_joint` for up to 30 humanoid finger bones across
+    SOMA (`LeftHandThumb1..LeftHandPinky3`), Mixamo (`mixamorig:LeftHandIndex1`), VRM, and UE naming."""
+    var extra = List[Int](length=dst.count(), fill=-1)
+    var fingers: List[String] = ["thumb", "index", "middle", "ring", "pinky"]
+    var sides: List[String] = ["left", "right"]
+    var short_sides: List[String] = ["l", "r"]
+    for si in range(2):
+        var side_full = sides[si]
+        var side_short = short_sides[si]
+        for fi in range(5):
+            var fing = fingers[fi]
+            for seg in range(1, 4):
+                var seg_s = String(seg)
+                var s_match = -1
+                var d_match = -1
+                for j in range(src.count()):
+                    var k = _norm_bone_key(src.names[j])
+                    var has_side = (side_full in k) or (k.startswith(side_short + fing)) or (k.endswith(side_short + seg_s))
+                    if has_side and (fing in k) and (seg_s in k):
+                        s_match = j
+                        break
+                if s_match < 0:
+                    continue
+                for j in range(dst.count()):
+                    var k = _norm_bone_key(dst.names[j])
+                    var has_side = (side_full in k) or (k.startswith(side_short + fing)) or (k.endswith(side_short + seg_s))
+                    if has_side and (fing in k) and (seg_s in k):
+                        d_match = j
+                        break
+                if d_match >= 0:
+                    extra[d_match] = s_match
+    return extra^
+
+
+def retarget_mb_clip_ik(
+    clip: MbClip,
+    model: NativeModel,
+    map_fingers: Bool = True,
+    preserve_contacts: Bool = True,
+) -> RetargetResult:
+    """Unified `MbClip` -> `NativeModel` IK retargeter using `retarget_ik` (root scaling split,
+    `RetargetBody` ground fit + self-collision, `humanoid_limits`, 30-bone finger mapping, and
+    `MbClip` foot-contact flag preservation)."""
+    var nj = clip.skeleton.num_joints()
+    var ssk = RetargetSkeleton()
+    for j in range(nj):
+        var r = clip.skeleton.reference[j]
+        ssk.names.append(clip.skeleton.names[j])
+        ssk.parents.append(clip.skeleton.parents[j])
+        ssk.rest_t.append(Vec3(r.p.x, r.p.y, r.p.z))
+        ssk.rest_r.append(Quat(r.q.x, r.q.y, r.q.z, r.q.w).normalized())
+
+    var rclip = RetargetClip(ssk.copy(), clip.sample_rate)
+    for fi in range(clip.num_frames()):
+        ref fr = clip.frames[fi]
+        var rots = List[Quat](capacity=nj)
+        for j in range(nj):
+            rots.append(Quat(fr[j].q.x, fr[j].q.y, fr[j].q.z, fr[j].q.w).normalized())
+        var rt = Vec3(fr[0].p.x, fr[0].p.y, fr[0].p.z) if nj > 0 else Vec3()
+        rclip.root.append(rt)
+        rclip.rotations.append(rots^)
+
+    var tsk = skeleton_from_model(model)
+    var sm = detect_humanoid_roles(ssk)
+    var tm = detect_humanoid_roles(tsk)
+    var extra = match_finger_extra(ssk, tsk) if map_fingers else List[Int]()
+    var body = retarget_body_from_model(model, tsk, tm)
+    var cfg = RetargetIkConfig()
+    cfg.ground_fit = preserve_contacts
+    var res = retarget_ik(rclip, tsk, sm, tm, extra, body, cfg)
+    # Propagate explicit MbClip foot contact flags when present
+    if preserve_contacts and len(clip.left_foot_contacts) == clip.num_frames():
+        if len(res.contacts) < 2:
+            res.contacts = List[List[Bool]]()
+            res.contacts.append(List[Bool](length=clip.num_frames(), fill=False))
+            res.contacts.append(List[Bool](length=clip.num_frames(), fill=False))
+        for fi in range(clip.num_frames()):
+            res.contacts[0][fi] = clip.left_foot_contacts[fi]
+            if fi < len(clip.right_foot_contacts):
+                res.contacts[1][fi] = clip.right_foot_contacts[fi]
+    return res^

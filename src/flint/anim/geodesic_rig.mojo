@@ -89,6 +89,161 @@ def _pack_row_key(vy: Int, vz: Int) -> UInt64:
     return (UInt64(vy & 0xFFFF) << UInt64(16)) | UInt64(vz & 0xFFFF)
 
 
+@fieldwise_init
+struct _WindingBvhNode(Copyable, ImplicitlyCopyable, Movable):
+    var bmin: Vec3
+    var bmax: Vec3
+    var centroid: Vec3
+    var area_normal: Vec3   # sum of 0.5 * (e1 x e2) across subtree (Barill 2018 dipole)
+    var radius: Float32     # bounding sphere radius around centroid
+    var left: Int32         # >= 0 internal child; < 0 leaf
+    var right: Int32        # >= 0 internal child; < 0 leaf
+    var tri_start: Int32
+    var tri_count: Int32
+
+
+struct WindingBvh(Copyable, Movable):
+    """Pure-Mojo hierarchical Barnes-Hut / Barill (2018) dipole-accelerated BVH for
+    O(log T) generalized 3D solid-angle winding numbers on non-watertight meshes."""
+    var nodes: List[_WindingBvhNode]
+    var tri_order: List[Int]
+    var positions: List[Float32]
+    var indices: List[Int]
+    var beta: Float32
+
+    def __init__(out self, beta: Float32 = Float32(2.0)):
+        self.nodes = List[_WindingBvhNode]()
+        self.tri_order = List[Int]()
+        self.positions = List[Float32]()
+        self.indices = List[Int]()
+        self.beta = max(Float32(1.25), beta)
+
+    @staticmethod
+    def build(positions: List[Float32], indices: List[Int], beta: Float32 = Float32(2.0)) -> Self:
+        var bvh = Self(beta)
+        bvh.positions = positions.copy()
+        bvh.indices = indices.copy()
+        var tc = len(indices) // 3
+        var vc = len(positions) // 3
+        if tc == 0 or vc == 0:
+            return bvh^
+        bvh.tri_order = List[Int](capacity=tc)
+        for t in range(tc):
+            var i0 = indices[t * 3]
+            var i1 = indices[t * 3 + 1]
+            var i2 = indices[t * 3 + 2]
+            if i0 >= 0 and i1 >= 0 and i2 >= 0 and i0 < vc and i1 < vc and i2 < vc:
+                bvh.tri_order.append(t)
+        if len(bvh.tri_order) > 0:
+            _ = bvh._build_node(0, len(bvh.tri_order))
+        return bvh^
+
+    def _build_node(mut self, start: Int, end: Int) -> Int:
+        var ni = len(self.nodes)
+        var bmin = Vec3(1.0e30, 1.0e30, 1.0e30)
+        var bmax = Vec3(-1.0e30, -1.0e30, -1.0e30)
+        var area_n_sum = Vec3()
+        var area_sum = Float32(0.0)
+        var weighted_c = Vec3()
+        for k in range(start, end):
+            var t = self.tri_order[k]
+            var i0 = self.indices[t * 3]; var i1 = self.indices[t * 3 + 1]; var i2 = self.indices[t * 3 + 2]
+            var p0 = Vec3(self.positions[i0 * 3], self.positions[i0 * 3 + 1], self.positions[i0 * 3 + 2])
+            var p1 = Vec3(self.positions[i1 * 3], self.positions[i1 * 3 + 1], self.positions[i1 * 3 + 2])
+            var p2 = Vec3(self.positions[i2 * 3], self.positions[i2 * 3 + 1], self.positions[i2 * 3 + 2])
+            bmin = Vec3(min(bmin.x, min(p0.x, min(p1.x, p2.x))), min(bmin.y, min(p0.y, min(p1.y, p2.y))), min(bmin.z, min(p0.z, min(p1.z, p2.z))))
+            bmax = Vec3(max(bmax.x, max(p0.x, max(p1.x, p2.x))), max(bmax.y, max(p0.y, max(p1.y, p2.y))), max(bmax.z, max(p0.z, max(p1.z, p2.z))))
+            var an = (p1 - p0).cross(p2 - p0) * Float32(0.5)
+            var a = an.length()
+            var tc_v = (p0 + p1 + p2) * Float32(1.0 / 3.0)
+            area_n_sum = area_n_sum + an
+            area_sum += a
+            weighted_c = weighted_c + tc_v * a
+        var c = (weighted_c * (Float32(1.0) / area_sum)) if area_sum > Float32(1.0e-10) else ((bmin + bmax) * Float32(0.5))
+        var max_r2 = Float32(0.0)
+        for k in range(start, end):
+            var t = self.tri_order[k]
+            var i0 = self.indices[t * 3]; var i1 = self.indices[t * 3 + 1]; var i2 = self.indices[t * 3 + 2]
+            var p0 = Vec3(self.positions[i0 * 3], self.positions[i0 * 3 + 1], self.positions[i0 * 3 + 2])
+            var p1 = Vec3(self.positions[i1 * 3], self.positions[i1 * 3 + 1], self.positions[i1 * 3 + 2])
+            var p2 = Vec3(self.positions[i2 * 3], self.positions[i2 * 3 + 1], self.positions[i2 * 3 + 2])
+            max_r2 = max(max_r2, max((p0 - c).length_squared(), max((p1 - c).length_squared(), (p2 - c).length_squared())))
+        var rad = sqrt(max_r2)
+        var count = end - start
+        self.nodes.append(_WindingBvhNode(bmin, bmax, c, area_n_sum, rad, Int32(-1), Int32(-1), Int32(start), Int32(count)))
+        if count <= 8:
+            return ni
+        var ext = bmax - bmin
+        var axis = 0
+        if ext.y > ext.x and ext.y >= ext.z:
+            axis = 1
+        elif ext.z > ext.x and ext.z > ext.y:
+            axis = 2
+        var split_v = (bmin.x + bmax.x) * Float32(0.5) if axis == 0 else ((bmin.y + bmax.y) * Float32(0.5) if axis == 1 else (bmin.z + bmax.z) * Float32(0.5))
+        var il = start
+        var ir = end - 1
+        while il <= ir:
+            var t = self.tri_order[il]
+            var i0 = self.indices[t * 3]; var i1 = self.indices[t * 3 + 1]; var i2 = self.indices[t * 3 + 2]
+            var cv = (self.positions[i0 * 3 + axis] + self.positions[i1 * 3 + axis] + self.positions[i2 * 3 + axis]) * Float32(1.0 / 3.0)
+            if cv <= split_v:
+                il += 1
+            else:
+                var tmp = self.tri_order[il]
+                self.tri_order[il] = self.tri_order[ir]
+                self.tri_order[ir] = tmp
+                ir -= 1
+        var mid = il
+        if mid <= start or mid >= end:
+            mid = (start + end) // 2
+        var lc = self._build_node(start, mid)
+        var rc = self._build_node(mid, end)
+        self.nodes[ni].left = Int32(lc)
+        self.nodes[ni].right = Int32(rc)
+        return ni
+
+    def eval_winding(self, p: Vec3) -> Float32:
+        """Evaluates generalized 3D solid-angle winding number at `p` in O(log T) time."""
+        if len(self.nodes) == 0:
+            return Float32(0.0)
+        var stack = Array[Int32, 96](fill=Int32(0))
+        var sp = 1
+        stack[0] = Int32(0)
+        var omega_sum = Float32(0.0)
+        var inv_4pi = Float32(1.0) / (Float32(4.0) * PI)
+        while sp > 0:
+            sp -= 1
+            ref nd = self.nodes[Int(stack[sp])]
+            var d = nd.centroid - p
+            var dist2 = d.length_squared()
+            var thresh = self.beta * nd.radius
+            if nd.left >= 0 and dist2 > thresh * thresh and dist2 > Float32(1.0e-8):
+                # Far-field dipole approximation: Omega ~= (n_area . (c - p)) / |c - p|^3
+                var dist = sqrt(dist2)
+                omega_sum += nd.area_normal.dot(d) / (dist2 * dist)
+            elif nd.left >= 0:
+                if sp + 2 <= 96:
+                    stack[sp] = nd.left
+                    stack[sp + 1] = nd.right
+                    sp += 2
+            else:
+                var s0 = Int(nd.tri_start)
+                var s1 = s0 + Int(nd.tri_count)
+                for k in range(s0, s1):
+                    var t = self.tri_order[k]
+                    var i0 = self.indices[t * 3]; var i1 = self.indices[t * 3 + 1]; var i2 = self.indices[t * 3 + 2]
+                    var a = Vec3(self.positions[i0 * 3], self.positions[i0 * 3 + 1], self.positions[i0 * 3 + 2]) - p
+                    var b = Vec3(self.positions[i1 * 3], self.positions[i1 * 3 + 1], self.positions[i1 * 3 + 2]) - p
+                    var c = Vec3(self.positions[i2 * 3], self.positions[i2 * 3 + 1], self.positions[i2 * 3 + 2]) - p
+                    var la = a.length(); var lb = b.length(); var lc = c.length()
+                    if la < Float32(1.0e-6) or lb < Float32(1.0e-6) or lc < Float32(1.0e-6):
+                        return Float32(0.5)
+                    var num = a.dot(b.cross(c))
+                    var den = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb
+                    omega_sum += Float32(2.0) * det_atan2(num, den)
+        return omega_sum * inv_4pi
+
+
 def solid_angle_winding_number(
     p: Vec3,
     positions: List[Float32],
@@ -496,6 +651,7 @@ def bind_mesh_geodesic_voxel(
                     row_hit_sign[ri].append(hit[2])
 
     # 2b. Winding-number-aware interior solid fill along active (vy, vz) scanlines
+    var winding_bvh = WindingBvh()
     for ri in range(len(row_vy)):
         var vy = row_vy[ri]
         var vz = row_vz[ri]
@@ -546,7 +702,9 @@ def bind_mesh_geodesic_voxel(
                         else:
                             dense_idx[(vy * nz + vz) * nx + vx] = uid
         elif net_w != 0:
-            # Non-watertight/open mesh row: use generalized 3D solid-angle winding number
+            # Non-watertight/open mesh row: use O(log T) BVH-accelerated solid-angle winding number
+            if len(winding_bvh.nodes) == 0:
+                winding_bvh = WindingBvh.build(res.mesh.positions, res.mesh.indices)
             res.winding_fallback_rows += 1
             for vx in range(lo_x, hi_x + 1):
                 var already: Bool
@@ -557,9 +715,7 @@ def bind_mesh_geodesic_voxel(
                 if already:
                     continue
                 var wx = origin.x + (Float32(vx) + Float32(0.5)) * vs
-                var wn = solid_angle_winding_number(
-                    Vec3(wx, wy, wz), res.mesh.positions, res.mesh.indices
-                )
+                var wn = winding_bvh.eval_winding(Vec3(wx, wy, wz))
                 if abs(wn) >= Float32(0.45):
                     var uid = len(vox_x)
                     vox_x.append(vx)

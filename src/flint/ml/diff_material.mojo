@@ -1770,3 +1770,88 @@ def fit_material_from_image_file(
     var h = 0
     var rgb = load_image_rgb_linear(path, w, h, max_size=fit_size)
     return fit_material_from_rgb(rgb, w, h, cfg, name, shared_ctx=shared_ctx)
+
+
+def eval_sh9_ibl(
+    nx: Float32,
+    ny: Float32,
+    nz: Float32,
+    sh_r: StaticTuple[Float32, 9],
+    sh_g: StaticTuple[Float32, 9],
+    sh_b: StaticTuple[Float32, 9],
+) -> Vec3:
+    """Evaluates 2nd-order 9-band Spherical Harmonics diffuse IBL irradiance for unit normal `(nx,ny,nz)`."""
+    comptime C0: Float32 = 0.28209479
+    comptime C1: Float32 = 0.48860251
+    comptime C2: Float32 = 1.09254843
+    comptime C3: Float32 = 0.31539157
+    comptime C4: Float32 = 0.54627422
+    var b0 = C0
+    var b1 = C1 * ny
+    var b2 = C1 * nz
+    var b3 = C1 * nx
+    var b4 = C2 * nx * ny
+    var b5 = C2 * ny * nz
+    var b6 = C3 * (Float32(3.0) * nz * nz - Float32(1.0))
+    var b7 = C2 * nx * nz
+    var b8 = C4 * (nx * nx - ny * ny)
+    var r = max(Float32(0.0), sh_r[0]*b0 + sh_r[1]*b1 + sh_r[2]*b2 + sh_r[3]*b3 + sh_r[4]*b4 + sh_r[5]*b5 + sh_r[6]*b6 + sh_r[7]*b7 + sh_r[8]*b8)
+    var g = max(Float32(0.0), sh_g[0]*b0 + sh_g[1]*b1 + sh_g[2]*b2 + sh_g[3]*b3 + sh_g[4]*b4 + sh_g[5]*b5 + sh_g[6]*b6 + sh_g[7]*b7 + sh_g[8]*b8)
+    var b = max(Float32(0.0), sh_b[0]*b0 + sh_b[1]*b1 + sh_b[2]*b2 + sh_b[3]*b3 + sh_b[4]*b4 + sh_b[5]*b5 + sh_b[6]*b6 + sh_b[7]*b7 + sh_b[8]*b8)
+    return Vec3(r, g, b)
+
+
+def gram_texture_loss(
+    pred_rgb: List[Float32],
+    target_rgb: List[Float32],
+    width: Int,
+    height: Int,
+) -> Float32:
+    """Computes a translation-invariant 6-channel `[R, G, B, dL/dx, dL/dy, Laplacian]` Gram-matrix
+    style texture loss between `pred_rgb` and `target_rgb` for stochastic PBR material fitting."""
+    var n = width * height
+    if n <= 0 or len(pred_rgb) < n * 3 or len(target_rgb) < n * 3:
+        return Float32(0.0)
+    var gp = List[Float32](length=36, fill=Float32(0.0))
+    var gt = List[Float32](length=36, fill=Float32(0.0))
+    var inv_n = Float32(1.0) / Float32(n)
+    for y in range(height):
+        var ym = max(0, y - 1)
+        var yp = min(height - 1, y + 1)
+        for x in range(width):
+            var xm = max(0, x - 1)
+            var xp = min(width - 1, x + 1)
+            var i = (y * width + x) * 3
+            var il = (y * width + xm) * 3
+            var ir = (y * width + xp) * 3
+            var iu = (ym * width + x) * 3
+            var id_ = (yp * width + x) * 3
+            var pl = Float32(0.299) * pred_rgb[i] + Float32(0.587) * pred_rgb[i + 1] + Float32(0.114) * pred_rgb[i + 2]
+            var pl_l = Float32(0.299) * pred_rgb[il] + Float32(0.587) * pred_rgb[il + 1] + Float32(0.114) * pred_rgb[il + 2]
+            var pl_r = Float32(0.299) * pred_rgb[ir] + Float32(0.587) * pred_rgb[ir + 1] + Float32(0.114) * pred_rgb[ir + 2]
+            var pl_u = Float32(0.299) * pred_rgb[iu] + Float32(0.587) * pred_rgb[iu + 1] + Float32(0.114) * pred_rgb[iu + 2]
+            var pl_d = Float32(0.299) * pred_rgb[id_] + Float32(0.587) * pred_rgb[id_ + 1] + Float32(0.114) * pred_rgb[id_ + 2]
+            var fp = StaticTuple[Float32, 6](
+                pred_rgb[i], pred_rgb[i + 1], pred_rgb[i + 2],
+                pl_r - pl_l, pl_d - pl_u,
+                Float32(4.0) * pl - pl_l - pl_r - pl_u - pl_d,
+            )
+            var tl = Float32(0.299) * target_rgb[i] + Float32(0.587) * target_rgb[i + 1] + Float32(0.114) * target_rgb[i + 2]
+            var tl_l = Float32(0.299) * target_rgb[il] + Float32(0.587) * target_rgb[il + 1] + Float32(0.114) * target_rgb[il + 2]
+            var tl_r = Float32(0.299) * target_rgb[ir] + Float32(0.587) * target_rgb[ir + 1] + Float32(0.114) * target_rgb[ir + 2]
+            var tl_u = Float32(0.299) * target_rgb[iu] + Float32(0.587) * target_rgb[iu + 1] + Float32(0.114) * target_rgb[iu + 2]
+            var tl_d = Float32(0.299) * target_rgb[id_] + Float32(0.587) * target_rgb[id_ + 1] + Float32(0.114) * target_rgb[id_ + 2]
+            var ft = StaticTuple[Float32, 6](
+                target_rgb[i], target_rgb[i + 1], target_rgb[i + 2],
+                tl_r - tl_l, tl_d - tl_u,
+                Float32(4.0) * tl - tl_l - tl_r - tl_u - tl_d,
+            )
+            for a in range(6):
+                for b in range(6):
+                    gp[a * 6 + b] += fp[a] * fp[b]
+                    gt[a * 6 + b] += ft[a] * ft[b]
+    var loss = Float32(0.0)
+    for k in range(36):
+        var d = (gp[k] - gt[k]) * inv_n
+        loss += d * d
+    return loss / Float32(36.0)

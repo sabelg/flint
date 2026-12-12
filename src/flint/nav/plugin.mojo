@@ -45,7 +45,7 @@ from flint.nav.navmesh import (
     OffMeshLink,
 )
 from flint.nav.orca import CrowdNavBridge, CrowdSimulator
-from flint.nav.pathfollow import NavPathFollower
+from flint.nav.pathfollow import NavMeshSet, NavPathFollower
 from flint.nav.streaming_cache import StreamingNavTileCache
 from flint.physics.destruction import DestructionQueueResource
 from flint.physics.narrowphase import ConvexHull
@@ -98,9 +98,10 @@ def _read_vec3_json(doc: JsonDocument, node: Int, fallback: Vec3 = Vec3()) -> Ve
 # ---------------------------------------------------------------------------
 
 struct NavPluginStateResource(Resource, Movable):
-    """Owns runtime `NavMesh`, `CrowdSimulator`, `CrowdNavBridge`, and debug overlay state."""
+    """Owns runtime `NavMesh`, multi-radius `NavMeshSet`, `CrowdSimulator`, `CrowdNavBridge`, and debug overlay state."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.nav.NavPluginStateResource")
     var navmesh: NavMesh
+    var nav_set: NavMeshSet
     var crowd: CrowdSimulator
     var bridge: CrowdNavBridge
     var baked: Bool
@@ -114,6 +115,7 @@ struct NavPluginStateResource(Resource, Movable):
 
     def __init__(out self, draw_debug: Bool = True, max_repaths_per_frame: Int = 32):
         self.navmesh = NavMesh()
+        self.nav_set = NavMeshSet()
         self.crowd = CrowdSimulator()
         self.bridge = CrowdNavBridge()
         self.bridge.max_repaths_per_frame = max_repaths_per_frame
@@ -141,6 +143,29 @@ struct NavPluginStateResource(Resource, Movable):
         self.last_poly_count = self.navmesh.poly_count()
         self.baked = self.last_poly_count > 0
         return self.last_poly_count
+
+    def bake_set_from_physics(
+        mut self,
+        pw: PhysicsWorld,
+        cfg: NavMeshConfig,
+        radii: List[Float32],
+    ) -> Int:
+        """Bakes a multi-radius `NavMeshSet` (and syncs default `self.navmesh` to the first profile)."""
+        self.nav_set = NavMeshSet.build_from_physics(pw, cfg, radii)
+        if self.nav_set.count() > 0:
+            self.navmesh = self.nav_set.meshes[0].copy()
+        self.crowd = CrowdSimulator()
+        self.bridge = CrowdNavBridge()
+        self.bridge.max_repaths_per_frame = self.max_repaths_per_frame
+        self.entity_to_bridge.clear()
+        self.entity_to_obstacle.clear()
+        self.entity_obstacle_cache.clear()
+        self.last_poly_count = self.navmesh.poly_count()
+        self.baked = self.last_poly_count > 0
+        return self.nav_set.count()
+
+    def nav_index_for_radius(self, radius: Float32) -> Int:
+        return self.nav_set.mesh_index_for_radius(radius)
 
 
 # ---------------------------------------------------------------------------
@@ -836,7 +861,7 @@ def _sys_nav_crowd_step(
         else:
             ac.bridge_idx = -1
 
-        if ac.bridge_idx < 0 or ac.bridge_idx >= len(state.bridge.agents):
+        if ac.bridge_idx < 0 or ac.bridge_idx >= state.bridge.agent_count():
             var tgt = ac.goal if ac.has_goal else pos
             var b_idx = state.bridge.add_agent(
                 state.crowd,
@@ -849,16 +874,16 @@ def _sys_nav_crowd_step(
                 ac.waypoint_radius,
             )
             ac.bridge_idx = b_idx
-            ac.agent_id = state.bridge.agents[b_idx].agent_id
+            ac.agent_id = state.bridge.agent_id_at(b_idx)
             state.entity_to_bridge[bits] = b_idx
         else:
-            ac.agent_id = state.bridge.agents[ac.bridge_idx].agent_id
+            ac.agent_id = state.bridge.agent_id_at(ac.bridge_idx)
             if ac.has_goal:
-                ref bag = state.bridge.agents[ac.bridge_idx]
+                ref bag = state.bridge.followers[ac.bridge_idx]
                 if (bag.goal - ac.goal).length_squared() > Float32(1.0e-6):
                     state.bridge.set_goal(ac.bridge_idx, state.crowd, state.navmesh, ac.goal)
 
-    if len(state.bridge.agents) > 0:
+    if state.bridge.agent_count() > 0:
         state.bridge.update_and_step(state.crowd, state.navmesh, dt, Int(pool_ptr))
         for i in range(len(ag_ents)):
             var e = ag_ents[i]

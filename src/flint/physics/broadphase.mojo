@@ -679,10 +679,11 @@ def find_pairs_into_bvh8(
 
 
 struct SplitBroadphaseBvh8(Copyable, Movable):
-    """Two-layer 8-wide SAH BVH broadphase splitting static geometry (`static_nodes8`,
-    rebuilt lazily only on static insert/remove) from dynamic bodies (`dynamic_nodes8`,
-    O(N)-refitted when dynamic count is unchanged), with per-slot `CollisionFilter`
-    masking and `JobPool`-parallel awake queries."""
+    """Sole unified two-layer 8-wide SAH BVH broadphase splitting static geometry
+    (`static_nodes8`, incrementally editable & lazily rebuilt) from dynamic bodies
+    (`dynamic_nodes8`, incrementally editable & O(N)-refitted), with per-slot
+    `CollisionFilter` masking, persistent AABB/ray scene queries, and `JobPool`-parallel
+    awake pair queries."""
     var static_nodes8: List[BroadphaseNode8]
     var dynamic_nodes8: List[BroadphaseNode8]
     var is_static: List[Bool]
@@ -691,11 +692,19 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
     var lo: List[Vec3]
     var hi: List[Vec3]
     var filters: List[CollisionFilter]
+    # Incremental BVH8 leaf tracking (node index + lane within static_nodes8 or dynamic_nodes8)
+    var _leaf_node: List[Int]
+    var _leaf_lane: List[Int]
+    var _static_parents: List[Int]
+    var _dynamic_parents: List[Int]
+    var _static_parent_lanes: List[Int]
+    var _dynamic_parent_lanes: List[Int]
     var static_dirty: Bool
     var dynamic_dirty: Bool
     var static_rebuilds: Int
     var dynamic_refits: Int
     var dynamic_rebuilds: Int
+    var incremental_edits: Int
     var static_count: Int
     var dynamic_count: Int
 
@@ -708,11 +717,18 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
         self.lo = List[Vec3]()
         self.hi = List[Vec3]()
         self.filters = List[CollisionFilter]()
+        self._leaf_node = List[Int]()
+        self._leaf_lane = List[Int]()
+        self._static_parents = List[Int]()
+        self._dynamic_parents = List[Int]()
+        self._static_parent_lanes = List[Int]()
+        self._dynamic_parent_lanes = List[Int]()
         self.static_dirty = True
         self.dynamic_dirty = True
         self.static_rebuilds = 0
         self.dynamic_refits = 0
         self.dynamic_rebuilds = 0
+        self.incremental_edits = 0
         self.static_count = 0
         self.dynamic_count = 0
 
@@ -724,30 +740,188 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
             self.lo.append(Vec3())
             self.hi.append(Vec3())
             self.filters.append(CollisionFilter())
+            self._leaf_node.append(-1)
+            self._leaf_lane.append(-1)
+
+    def _index_layer_leaves(mut self, want_static: Bool):
+        ref nodes = self.static_nodes8 if want_static else self.dynamic_nodes8
+        var n_nodes = len(nodes)
+        var parents = List[Int](length=n_nodes, fill=-1)
+        var p_lanes = List[Int](length=n_nodes, fill=-1)
+        for ni in range(n_nodes):
+            ref nd = nodes[ni]
+            comptime for c in range(_BP_LANES):
+                var ch = Int(nd.child[c])
+                if ch < 0:
+                    var slot = -ch - 1
+                    if slot >= 0 and slot < len(self._leaf_node):
+                        self._leaf_node[slot] = ni
+                        self._leaf_lane[slot] = c
+                elif ch > 0 and ch < n_nodes:
+                    parents[ch] = ni
+                    p_lanes[ch] = c
+        if want_static:
+            self._static_parents = parents^
+            self._static_parent_lanes = p_lanes^
+        else:
+            self._dynamic_parents = parents^
+            self._dynamic_parent_lanes = p_lanes^
+
+    def _propagate_bounds_up(mut self, is_static_layer: Bool, start_node: Int, cat: UInt32, mask: UInt32):
+        ref nodes = self.static_nodes8 if is_static_layer else self.dynamic_nodes8
+        ref parents = self._static_parents if is_static_layer else self._dynamic_parents
+        ref p_lanes = self._static_parent_lanes if is_static_layer else self._dynamic_parent_lanes
+        var cur = start_node
+        while cur >= 0 and cur < len(nodes):
+            nodes[cur].cat_or |= cat
+            nodes[cur].mask_or |= mask
+            var p = parents[cur] if cur < len(parents) else -1
+            if p < 0 or p >= len(nodes):
+                break
+            var pl = p_lanes[cur]
+            if pl >= 0 and pl < _BP_LANES:
+                var mn_x = nodes[cur].min_x.reduce_min()
+                var mn_y = nodes[cur].min_y.reduce_min()
+                var mn_z = nodes[cur].min_z.reduce_min()
+                var mx_x = nodes[cur].max_x.reduce_max()
+                var mx_y = nodes[cur].max_y.reduce_max()
+                var mx_z = nodes[cur].max_z.reduce_max()
+                nodes[p].min_x[pl] = mn_x
+                nodes[p].min_y[pl] = mn_y
+                nodes[p].min_z[pl] = mn_z
+                nodes[p].max_x[pl] = mx_x
+                nodes[p].max_y[pl] = mx_y
+                nodes[p].max_z[pl] = mx_z
+            cur = p
+
+    def _try_incremental_insert(mut self, slot: Int, is_static_layer: Bool, blo: Vec3, bhi: Vec3, filt: CollisionFilter) -> Bool:
+        """O(log N) incremental leaf insertion into an existing BVH8 node with a free lane."""
+        ref nodes = self.static_nodes8 if is_static_layer else self.dynamic_nodes8
+        if len(nodes) == 0:
+            return False
+        var cur = 0
+        var q_cx = (blo.x + bhi.x) * Float32(0.5)
+        var q_cy = (blo.y + bhi.y) * Float32(0.5)
+        var q_cz = (blo.z + bhi.z) * Float32(0.5)
+        for _ in range(64):
+            if cur < 0 or cur >= len(nodes):
+                return False
+            ref nd = nodes[cur]
+            # Check for an empty lane directly in this node
+            var empty_lane = -1
+            comptime for c in range(_BP_LANES):
+                if empty_lane < 0 and Int(nd.child[c]) == 0:
+                    empty_lane = c
+            if empty_lane >= 0:
+                nodes[cur].min_x[empty_lane] = blo.x
+                nodes[cur].min_y[empty_lane] = blo.y
+                nodes[cur].min_z[empty_lane] = blo.z
+                nodes[cur].max_x[empty_lane] = bhi.x
+                nodes[cur].max_y[empty_lane] = bhi.y
+                nodes[cur].max_z[empty_lane] = bhi.z
+                nodes[cur].child[empty_lane] = Int32(-(slot + 1))
+                self._leaf_node[slot] = cur
+                self._leaf_lane[slot] = empty_lane
+                self._propagate_bounds_up(is_static_layer, cur, filt.category, filt.mask)
+                self.incremental_edits += 1
+                return True
+            # Descend into the internal child with smallest surface-area increase
+            var best_child = -1
+            var best_cost = Float32(1.0e38)
+            comptime for c in range(_BP_LANES):
+                var ch = Int(nd.child[c])
+                if ch > 0 and ch < len(nodes):
+                    var nlo = Vec3(min(nd.min_x[c], blo.x), min(nd.min_y[c], blo.y), min(nd.min_z[c], blo.z))
+                    var nhi = Vec3(max(nd.max_x[c], bhi.x), max(nd.max_y[c], bhi.y), max(nd.max_z[c], bhi.z))
+                    var old_a = _half_area(Vec3(nd.min_x[c], nd.min_y[c], nd.min_z[c]), Vec3(nd.max_x[c], nd.max_y[c], nd.max_z[c]))
+                    var d_a = _half_area(nlo, nhi) - old_a
+                    var cx = (nd.min_x[c] + nd.max_x[c]) * Float32(0.5)
+                    var cy = (nd.min_y[c] + nd.max_y[c]) * Float32(0.5)
+                    var cz = (nd.min_z[c] + nd.max_z[c]) * Float32(0.5)
+                    var cost = d_a + Float32(1.0e-4) * ((cx - q_cx) * (cx - q_cx) + (cy - q_cy) * (cy - q_cy) + (cz - q_cz) * (cz - q_cz))
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_child = ch
+            if best_child < 0:
+                return False
+            cur = best_child
+        return False
+
+    def _try_incremental_update(mut self, slot: Int, is_static_layer: Bool, blo: Vec3, bhi: Vec3, filt: CollisionFilter) -> Bool:
+        if slot < 0 or slot >= len(self._leaf_node):
+            return False
+        var ni = self._leaf_node[slot]
+        var ln = self._leaf_lane[slot]
+        ref nodes = self.static_nodes8 if is_static_layer else self.dynamic_nodes8
+        if ni < 0 or ni >= len(nodes) or ln < 0 or ln >= _BP_LANES:
+            return False
+        if Int(nodes[ni].child[ln]) != -(slot + 1):
+            return False
+        nodes[ni].min_x[ln] = blo.x
+        nodes[ni].min_y[ln] = blo.y
+        nodes[ni].min_z[ln] = blo.z
+        nodes[ni].max_x[ln] = bhi.x
+        nodes[ni].max_y[ln] = bhi.y
+        nodes[ni].max_z[ln] = bhi.z
+        self._propagate_bounds_up(is_static_layer, ni, filt.category, filt.mask)
+        self.incremental_edits += 1
+        return True
+
+    def _try_incremental_remove(mut self, slot: Int, is_static_layer: Bool) -> Bool:
+        if slot < 0 or slot >= len(self._leaf_node):
+            return False
+        var ni = self._leaf_node[slot]
+        var ln = self._leaf_lane[slot]
+        ref nodes = self.static_nodes8 if is_static_layer else self.dynamic_nodes8
+        if ni < 0 or ni >= len(nodes) or ln < 0 or ln >= _BP_LANES:
+            return False
+        if Int(nodes[ni].child[ln]) != -(slot + 1):
+            return False
+        nodes[ni].min_x[ln] = Float32(1.0e38)
+        nodes[ni].min_y[ln] = Float32(1.0e38)
+        nodes[ni].min_z[ln] = Float32(1.0e38)
+        nodes[ni].max_x[ln] = Float32(-1.0e38)
+        nodes[ni].max_y[ln] = Float32(-1.0e38)
+        nodes[ni].max_z[ln] = Float32(-1.0e38)
+        nodes[ni].child[ln] = Int32(0)
+        self._leaf_node[slot] = -1
+        self._leaf_lane[slot] = -1
+        self._propagate_bounds_up(is_static_layer, ni, UInt32(0), UInt32(0))
+        self.incremental_edits += 1
+        return True
 
     def insert_static(
         mut self, slot: Int, blo: Vec3, bhi: Vec3, filt: CollisionFilter = CollisionFilter()
     ):
         self._ensure_slot(slot)
+        var was_live_static = self.live[slot] and self.is_static[slot]
         if not self.live[slot]:
             self.static_count += 1
         elif not self.is_static[slot]:
+            _ = self._try_incremental_remove(slot, False)
             self.dynamic_count -= 1
             self.static_count += 1
-            self.dynamic_dirty = True
         self.live[slot] = True
         self.is_static[slot] = True
         self.awake[slot] = False
         self.lo[slot] = blo
         self.hi[slot] = bhi
         self.filters[slot] = filt
-        self.static_dirty = True
+        if not self.static_dirty:
+            if was_live_static:
+                if not self._try_incremental_update(slot, True, blo, bhi, filt):
+                    self.static_dirty = True
+            else:
+                if not self._try_incremental_insert(slot, True, blo, bhi, filt):
+                    self.static_dirty = True
 
     def remove_static(mut self, slot: Int):
         if slot >= 0 and slot < len(self.live) and self.live[slot] and self.is_static[slot]:
             self.live[slot] = False
             self.static_count -= 1
-            self.static_dirty = True
+            if not self.static_dirty:
+                if not self._try_incremental_remove(slot, True):
+                    self.static_dirty = True
 
     def insert_dynamic(
         mut self,
@@ -758,23 +932,27 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
         filt: CollisionFilter = CollisionFilter(),
     ):
         self._ensure_slot(slot)
-        var topology_changed = False
+        var was_live_dyn = self.live[slot] and not self.is_static[slot]
         if not self.live[slot]:
             self.dynamic_count += 1
-            topology_changed = True
         elif self.is_static[slot]:
+            if not self.static_dirty and not self._try_incremental_remove(slot, True):
+                self.static_dirty = True
             self.static_count -= 1
             self.dynamic_count += 1
-            self.static_dirty = True
-            topology_changed = True
         self.live[slot] = True
         self.is_static[slot] = False
         self.awake[slot] = is_awake
         self.lo[slot] = blo
         self.hi[slot] = bhi
         self.filters[slot] = filt
-        if topology_changed:
-            self.dynamic_dirty = True
+        if not self.dynamic_dirty:
+            if was_live_dyn:
+                if not self._try_incremental_update(slot, False, blo, bhi, filt):
+                    self.dynamic_dirty = True
+            else:
+                if not self._try_incremental_insert(slot, False, blo, bhi, filt):
+                    self.dynamic_dirty = True
 
     def update_dynamic(
         mut self,
@@ -789,6 +967,8 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
             self.hi[slot] = bhi
             self.awake[slot] = is_awake
             self.filters[slot] = filt
+            if not self.dynamic_dirty:
+                _ = self._try_incremental_update(slot, False, blo, bhi, filt)
         else:
             self.insert_dynamic(slot, blo, bhi, is_awake, filt)
 
@@ -797,7 +977,111 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
             self.live[slot] = False
             self.awake[slot] = False
             self.dynamic_count -= 1
-            self.dynamic_dirty = True
+            if not self.dynamic_dirty:
+                if not self._try_incremental_remove(slot, False):
+                    self.dynamic_dirty = True
+
+    def ensure_built(mut self):
+        """Ensures both `static_nodes8` and `dynamic_nodes8` are up to date for scene queries."""
+        if self.static_dirty:
+            self.static_nodes8 = self._build_layer_bvh8(True)
+            self._index_layer_leaves(True)
+            self.static_dirty = False
+            self.static_rebuilds += 1
+        if self.dynamic_dirty:
+            self.dynamic_nodes8 = self._build_layer_bvh8(False)
+            self._index_layer_leaves(False)
+            self.dynamic_dirty = False
+            self.dynamic_rebuilds += 1
+
+    def query_aabb_into(self, qlo: Vec3, qhi: Vec3, mut out_slots: List[Int]):
+        """SIMD8 AABB overlap query over persistent `static_nodes8` + `dynamic_nodes8`."""
+        self._query_layer_aabb_into(self.static_nodes8, qlo, qhi, out_slots)
+        self._query_layer_aabb_into(self.dynamic_nodes8, qlo, qhi, out_slots)
+
+    def _query_layer_aabb_into(
+        self, nodes: List[BroadphaseNode8], qlo: Vec3, qhi: Vec3, mut out_slots: List[Int]
+    ):
+        if len(nodes) == 0:
+            return
+        var qlo_x = _F8(qlo.x); var qlo_y = _F8(qlo.y); var qlo_z = _F8(qlo.z)
+        var qhi_x = _F8(qhi.x); var qhi_y = _F8(qhi.y); var qhi_z = _F8(qhi.z)
+        var stack = Array[Int32, 96](fill=0)
+        var sp = 1
+        stack[0] = 0
+        while sp > 0:
+            sp -= 1
+            ref node = nodes[Int(stack[sp])]
+            var ov = (
+                qlo_x.le(node.max_x) & qhi_x.ge(node.min_x)
+                & qlo_y.le(node.max_y) & qhi_y.ge(node.min_y)
+                & qlo_z.le(node.max_z) & qhi_z.ge(node.min_z)
+            )
+            if not ov.reduce_or():
+                continue
+            comptime for c in range(_BP_LANES):
+                if ov[c]:
+                    var ch = Int(node.child[c])
+                    if ch > 0:
+                        if sp < 96:
+                            stack[sp] = Int32(ch)
+                            sp += 1
+                    elif ch < 0:
+                        var slot = -ch - 1
+                        if slot >= 0 and slot < len(self.live) and self.live[slot]:
+                            out_slots.append(slot)
+
+    def query_ray_candidates_into(
+        self, orig: Vec3, dir: Vec3, max_dist: Float32, mut out_slots: List[Int]
+    ):
+        """SIMD8 ray-slab candidate query over persistent `static_nodes8` + `dynamic_nodes8`."""
+        self._query_layer_ray_into(self.static_nodes8, orig, dir, max_dist, out_slots)
+        self._query_layer_ray_into(self.dynamic_nodes8, orig, dir, max_dist, out_slots)
+
+    def _query_layer_ray_into(
+        self,
+        nodes: List[BroadphaseNode8],
+        orig: Vec3,
+        dir: Vec3,
+        max_dist: Float32,
+        mut out_slots: List[Int],
+    ):
+        if len(nodes) == 0:
+            return
+        var ox = _F8(orig.x); var oy = _F8(orig.y); var oz = _F8(orig.z)
+        var inv_x = _F8(Float32(1.0) / dir.x if abs(dir.x) > Float32(1.0e-8) else Float32(1.0e18))
+        var inv_y = _F8(Float32(1.0) / dir.y if abs(dir.y) > Float32(1.0e-8) else Float32(1.0e18))
+        var inv_z = _F8(Float32(1.0) / dir.z if abs(dir.z) > Float32(1.0e-8) else Float32(1.0e18))
+        var zero8 = _F8(0.0)
+        var max8 = _F8(max_dist)
+        var stack = Array[Int32, 96](fill=0)
+        var sp = 1
+        stack[0] = 0
+        while sp > 0:
+            sp -= 1
+            ref node = nodes[Int(stack[sp])]
+            var t1x = (node.min_x - ox) * inv_x
+            var t2x = (node.max_x - ox) * inv_x
+            var t1y = (node.min_y - oy) * inv_y
+            var t2y = (node.max_y - oy) * inv_y
+            var t1z = (node.min_z - oz) * inv_z
+            var t2z = (node.max_z - oz) * inv_z
+            var tmin = max(max(min(t1x, t2x), min(t1y, t2y)), max(min(t1z, t2z), zero8))
+            var tmax = min(min(max(t1x, t2x), max(t1y, t2y)), min(max(t1z, t2z), max8))
+            var hit_mask = tmax.ge(tmin)
+            if not hit_mask.reduce_or():
+                continue
+            comptime for c in range(_BP_LANES):
+                if hit_mask[c]:
+                    var ch = Int(node.child[c])
+                    if ch > 0:
+                        if sp < 96:
+                            stack[sp] = Int32(ch)
+                            sp += 1
+                    elif ch < 0:
+                        var slot = -ch - 1
+                        if slot >= 0 and slot < len(self.live) and self.live[slot]:
+                            out_slots.append(slot)
 
     def sync_from_input(mut self, input: BroadphaseInput, static_flags: List[Bool]):
         """Synchronizes static and dynamic layers from a `BroadphaseInput` + `static_flags`,
@@ -882,6 +1166,7 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
 
         if self.static_dirty:
             self.static_nodes8 = self._build_layer_bvh8(True)
+            self._index_layer_leaves(True)
             self.static_dirty = False
             self.static_rebuilds += 1
 
@@ -913,6 +1198,7 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
             self.dynamic_refits += 1
         else:
             self.dynamic_nodes8 = self._build_layer_bvh8(False)
+            self._index_layer_leaves(False)
             self.dynamic_dirty = False
             self.dynamic_rebuilds += 1
 

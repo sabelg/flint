@@ -20,7 +20,7 @@ from flint.physics.tires import PacejkaTire, PacejkaParams
 from flint.physics.bvh import Bvh8MeshCollider
 
 comptime VEHICLE_BLOB_TAG: UInt32 = fourcc("VHCL")
-comptime VEHICLE_BLOB_VERSION: Int = 2
+comptime VEHICLE_BLOB_VERSION: Int = 3
 
 
 @fieldwise_init
@@ -181,6 +181,20 @@ struct VehicleChassis(Copyable, Movable):
     var downshift_rpm: Float32
     var shift_timer: Float32
     var abs_enabled: Bool
+    # Flint v7 powertrain LUT, clutch/torque converter, center diff & TCS/ESC
+    var torque_curve_rpms: List[Float32]
+    var torque_curve_nm: List[Float32]
+    var engine_inertia: Float32
+    var clutch_engagement: Float32
+    var torque_converter_stall_rpm: Float32
+    var center_diff_front_bias: Float32  # 0.0..1.0 torque bias to front axles (0.4 = 40/60 AWD)
+    var center_diff_lock: Float32        # Viscous locking factor between front and rear axles
+    var tcs_enabled: Bool
+    var tcs_slip_threshold: Float32
+    var tcs_throttle_cut: Float32
+    var esc_enabled: Bool
+    var esc_yaw_gain: Float32
+    var camber_rad: Float32
 
     def __init__(out self, mass: Float32 = 1450.0):
         self.mass = mass
@@ -223,6 +237,29 @@ struct VehicleChassis(Copyable, Movable):
         self.downshift_rpm = 2400.0
         self.shift_timer = 0.0
         self.abs_enabled = True
+        self.torque_curve_rpms = List[Float32]()
+        self.torque_curve_rpms.append(850.0)
+        self.torque_curve_rpms.append(2200.0)
+        self.torque_curve_rpms.append(4500.0)
+        self.torque_curve_rpms.append(6200.0)
+        self.torque_curve_rpms.append(7500.0)
+        self.torque_curve_nm = List[Float32]()
+        self.torque_curve_nm.append(340.0)
+        self.torque_curve_nm.append(425.0)
+        self.torque_curve_nm.append(485.0)
+        self.torque_curve_nm.append(455.0)
+        self.torque_curve_nm.append(395.0)
+        self.engine_inertia = 0.24
+        self.clutch_engagement = 1.0
+        self.torque_converter_stall_rpm = 2200.0
+        self.center_diff_front_bias = 0.40
+        self.center_diff_lock = 0.35
+        self.tcs_enabled = True
+        self.tcs_slip_threshold = 0.45
+        self.tcs_throttle_cut = 0.0
+        self.esc_enabled = True
+        self.esc_yaw_gain = 1800.0
+        self.camber_rad = -0.025
 
     def setup_motorcycle(
         mut self,
@@ -329,11 +366,36 @@ struct VehicleChassis(Copyable, Movable):
         self.wheels.append(rr)
         self.wheel_states.append(WheelState())
 
+    def set_torque_curve(mut self, rpms: List[Float32], torques_nm: List[Float32]):
+        """Configure a piecewise-linear engine torque curve LUT `(rpm -> N*m)`."""
+        self.torque_curve_rpms.clear()
+        self.torque_curve_nm.clear()
+        var n = min(len(rpms), len(torques_nm))
+        for i in range(n):
+            self.torque_curve_rpms.append(rpms[i])
+            self.torque_curve_nm.append(torques_nm[i])
+
     def _eval_engine_torque(self, rpm: Float32, throttle: Float32) -> Float32:
-        """Evaluates naturally-aspirated/turbo sports-coupe torque curve with off-throttle engine braking."""
+        """Evaluates configurable torque-curve LUT with rev-limiter and off-throttle engine braking."""
         var norm = max(Float32(0.0), min(Float32(1.0), (rpm - self.idle_rpm) / max(Float32(1.0), self.redline_rpm - self.idle_rpm)))
-        # Parabolic torque curve: ~340 N*m at idle, ~485 N*m peak around 4600 RPM, ~400 N*m at redline
-        var wide_open = Float32(340.0) + Float32(145.0) * (Float32(1.0) - (norm - Float32(0.56)) * (norm - Float32(0.56)) * Float32(2.6))
+        var wide_open: Float32
+        var n_lut = min(len(self.torque_curve_rpms), len(self.torque_curve_nm))
+        if n_lut >= 2:
+            if rpm <= self.torque_curve_rpms[0]:
+                wide_open = self.torque_curve_nm[0]
+            elif rpm >= self.torque_curve_rpms[n_lut - 1]:
+                wide_open = self.torque_curve_nm[n_lut - 1]
+            else:
+                wide_open = self.torque_curve_nm[n_lut - 1]
+                for i in range(n_lut - 1):
+                    var r0 = self.torque_curve_rpms[i]
+                    var r1 = self.torque_curve_rpms[i + 1]
+                    if rpm >= r0 and rpm <= r1:
+                        var t = (rpm - r0) / max(Float32(1.0), r1 - r0)
+                        wide_open = self.torque_curve_nm[i] + t * (self.torque_curve_nm[i + 1] - self.torque_curve_nm[i])
+                        break
+        else:
+            wide_open = Float32(340.0) + Float32(145.0) * (Float32(1.0) - (norm - Float32(0.56)) * (norm - Float32(0.56)) * Float32(2.6))
         if rpm >= self.redline_rpm - Float32(80.0):
             var cut = max(Float32(0.0), (self.redline_rpm - rpm) / Float32(80.0))
             wide_open *= cut
@@ -730,7 +792,8 @@ struct VehicleChassis(Copyable, Movable):
             tt_y64 += Float64(hub_r.z) * Float64(susp_force.x) - Float64(hub_r.x) * Float64(susp_force.z)
             tt_z64 += Float64(hub_r.x) * Float64(susp_force.y) - Float64(hub_r.y) * Float64(susp_force.x)
 
-        # 5. Powertrain: automatic gear shifting, engine RPM, torque curve & N-wheel multi-axle LSD split
+        # 5. Powertrain: automatic gear shifting, clutch/torque-converter coupling, TCS,
+        #    center differential split & per-axle 1.5-way LSD
         if self.shift_timer > Float32(0.0):
             self.shift_timer = max(Float32(0.0), self.shift_timer - dt)
         var n_gears = len(self.gear_ratios)
@@ -748,60 +811,112 @@ struct VehicleChassis(Copyable, Movable):
             total_ratio = self.gear_ratios[gear_idx] * self.final_drive
         var driven_count = 0
         var driven_omega_sum64 = 0.0
+        var max_driven_slip = Float32(0.0)
         for i in range(num_wheels):
             if not isfinite(self.wheel_states[i].angular_velocity):
                 self.wheel_states[i].angular_velocity = Float32(0.0)
             if self.wheels[i].driven:
                 driven_count += 1
                 driven_omega_sum64 += Float64(self.wheel_states[i].angular_velocity)
+                if self.wheel_states[i].grounded:
+                    max_driven_slip = max(max_driven_slip, abs(self.wheel_states[i].slip_ratio))
 
+        # TCS: smoothly cut throttle when driven wheel slip exceeds threshold above launch speed
+        var eff_throttle: Float32
+        if self.tcs_enabled and abs(fwd_speed64) > 2.5 and throttle > Float32(0.05) and max_driven_slip > self.tcs_slip_threshold:
+            var excess = min(Float32(1.0), (max_driven_slip - self.tcs_slip_threshold) / max(Float32(0.15), self.tcs_slip_threshold))
+            self.tcs_throttle_cut = min(Float32(0.50), self.tcs_throttle_cut + excess * min(Float32(1.0), dt * Float32(12.0)))
+            eff_throttle = throttle * (Float32(1.0) - self.tcs_throttle_cut)
+        else:
+            self.tcs_throttle_cut = max(Float32(0.0), self.tcs_throttle_cut - dt * Float32(10.0))
+            eff_throttle = throttle * (Float32(1.0) - self.tcs_throttle_cut)
+
+        # Clutch / torque-converter RPM dynamics (decouples engine inertia from wheel lock/stall)
         var avg_omega64 = driven_omega_sum64 / Float64(max(1, driven_count))
-        var wheel_rpm64 = avg_omega64 * 9.5492966
-        var raw_target64 = abs(wheel_rpm64 * Float64(total_ratio)) + Float64(max(Float32(0.0), throttle)) * 650.0
-        if not isfinite(raw_target64):
-            raw_target64 = Float64(self.redline_rpm)
-        var target_rpm = max(
-            self.idle_rpm,
-            min(
-                self.redline_rpm,
-                Float32(min(Float64(self.redline_rpm), raw_target64)),
-            ),
-        )
-        self.engine_rpm += (target_rpm - self.engine_rpm) * min(Float32(1.0), dt * Float32(20.0))
+        var trans_rpm64 = abs(avg_omega64 * 9.5492966 * Float64(total_ratio))
+        if not isfinite(trans_rpm64):
+            trans_rpm64 = Float64(self.redline_rpm)
+        var shift_clutch = Float32(0.15) if self.shift_timer > Float32(0.12) else Float32(1.0)
+        var eff_clutch = max(Float32(0.0), min(Float32(1.0), self.clutch_engagement * shift_clutch))
+        var eng_torque_raw = self._eval_engine_torque(self.engine_rpm, eff_throttle)
+        # Torque converter speed ratio & torque multiplication below stall RPM
+        var tc_mult = Float32(1.0)
+        if self.torque_converter_stall_rpm > self.idle_rpm and trans_rpm64 < Float64(self.torque_converter_stall_rpm):
+            var sr = max(Float32(0.0), min(Float32(1.0), Float32(trans_rpm64) / max(Float32(1.0), self.engine_rpm)))
+            tc_mult = Float32(1.0) + Float32(0.65) * (Float32(1.0) - sr)
+        var stall_floor = self.idle_rpm + eff_throttle * max(Float32(450.0), self.torque_converter_stall_rpm - self.idle_rpm)
+        var coupled_target64 = max(Float64(stall_floor), trans_rpm64)
+        var eng_inv_j = Float32(1.0) / max(Float32(0.05), self.engine_inertia)
+        var free_rev_rpm = self.engine_rpm + (eng_torque_raw * eng_inv_j * Float32(9.5492966) * Float32(0.15)) * dt
+        var coupled_rpm = self.engine_rpm + (Float32(min(Float64(self.redline_rpm), coupled_target64)) - self.engine_rpm) * min(Float32(1.0), dt * Float32(18.0))
+        var next_rpm = (Float32(1.0) - eff_clutch) * free_rev_rpm + eff_clutch * coupled_rpm
+        self.engine_rpm = max(self.idle_rpm, min(self.redline_rpm, next_rpm))
         if not isfinite(self.engine_rpm):
             self.engine_rpm = self.idle_rpm
 
-        var eng_torque = self._eval_engine_torque(self.engine_rpm, throttle)
+        var eng_torque = self._eval_engine_torque(self.engine_rpm, eff_throttle) * eff_clutch * tc_mult
         var axle_torque = eng_torque * total_ratio
 
-        # Distribute drive torque across arbitrary N driven wheels (paired axles get 1.5-way LSD)
+        # Distribute drive torque across arbitrary N driven wheels with center differential + per-axle 1.5-way LSD
         var wheel_drive_torque = List[Float32](length=num_wheels, fill=Float32(0.0))
         if driven_count > 0:
+            # Group driven wheels into axles (by Z coordinate) and classify front (z >= 0) vs rear (z < 0)
+            var axle_left = List[Int]()
+            var axle_right = List[Int]()
+            var axle_is_front = List[Bool]()
+            var axle_omega = List[Float64]()
             var driven_used = List[Bool](length=num_wheels, fill=False)
-            var driven_axles = 0
+            var n_front_axles = 0
+            var n_rear_axles = 0
+            var front_omega_sum = 0.0
+            var rear_omega_sum = 0.0
             for i in range(num_wheels):
                 if not self.wheels[i].driven or driven_used[i]:
                     continue
                 driven_used[i] = True
-                driven_axles += 1
-                for j in range(i + 1, num_wheels):
-                    if self.wheels[j].driven and not driven_used[j] and abs(self.wheels[i].offset.z - self.wheels[j].offset.z) < Float32(0.25):
-                        driven_used[j] = True
-                        break
-            var per_axle = axle_torque / Float32(max(1, driven_axles))
-            var assigned = List[Bool](length=num_wheels, fill=False)
-            var lock_factor = self.lsd_power_lock if per_axle >= Float32(0.0) else self.lsd_coast_lock
-            var max_lock = self.lsd_preload + lock_factor * abs(per_axle)
-            for i in range(num_wheels):
-                if not self.wheels[i].driven or assigned[i]:
-                    continue
-                assigned[i] = True
                 var mate = -1
                 for j in range(i + 1, num_wheels):
-                    if self.wheels[j].driven and not assigned[j] and abs(self.wheels[i].offset.z - self.wheels[j].offset.z) < Float32(0.25):
+                    if self.wheels[j].driven and not driven_used[j] and abs(self.wheels[i].offset.z - self.wheels[j].offset.z) < Float32(0.25):
                         mate = j
-                        assigned[j] = True
+                        driven_used[j] = True
                         break
+                var is_f = self.wheels[i].offset.z >= Float32(0.0)
+                var w_ax = Float64(self.wheel_states[i].angular_velocity)
+                if mate >= 0:
+                    w_ax = 0.5 * (w_ax + Float64(self.wheel_states[mate].angular_velocity))
+                axle_left.append(i)
+                axle_right.append(mate)
+                axle_is_front.append(is_f)
+                axle_omega.append(w_ax)
+                if is_f:
+                    n_front_axles += 1
+                    front_omega_sum += w_ax
+                else:
+                    n_rear_axles += 1
+                    rear_omega_sum += w_ax
+
+            var n_axles = len(axle_left)
+            var front_share = Float32(0.0)
+            var rear_share = Float32(0.0)
+            if n_front_axles > 0 and n_rear_axles > 0:
+                var bias = max(Float32(0.05), min(Float32(0.95), self.center_diff_front_bias))
+                var w_f = front_omega_sum / Float64(n_front_axles)
+                var w_r = rear_omega_sum / Float64(n_rear_axles)
+                var c_lock_cap = self.center_diff_lock * abs(axle_torque)
+                var t_center = max(-c_lock_cap, min(c_lock_cap, Float32(max(-Float64(c_lock_cap), min(Float64(c_lock_cap), 35.0 * (w_f - w_r))))))
+                front_share = (axle_torque * bias - t_center) / Float32(n_front_axles)
+                rear_share = (axle_torque * (Float32(1.0) - bias) + t_center) / Float32(n_rear_axles)
+            elif n_front_axles > 0:
+                front_share = axle_torque / Float32(n_front_axles)
+            elif n_rear_axles > 0:
+                rear_share = axle_torque / Float32(n_rear_axles)
+
+            for a in range(n_axles):
+                var i = axle_left[a]
+                var mate = axle_right[a]
+                var per_axle = front_share if axle_is_front[a] else rear_share
+                var lock_factor = self.lsd_power_lock if per_axle >= Float32(0.0) else self.lsd_coast_lock
+                var max_lock = self.lsd_preload + lock_factor * abs(per_axle)
                 if mate >= 0:
                     var d_omega64 = Float64(self.wheel_states[i].angular_velocity) - Float64(self.wheel_states[mate].angular_velocity)
                     var t_lsd = max(-max_lock, min(max_lock, Float32(max(-Float64(max_lock), min(Float64(max_lock), 45.0 * d_omega64)))))
@@ -810,7 +925,38 @@ struct VehicleChassis(Copyable, Movable):
                 else:
                     wheel_drive_torque[i] = per_axle
 
-        # 6. Tire traction via bristle-coupled Pacejka combined slip, per-wheel brake_factor & gyroscopics
+        # ESC: compute desired yaw rate from bicycle model and per-wheel corrective brake torques
+        var esc_wheel_brake = List[Float32](length=num_wheels, fill=Float32(0.0))
+        if self.esc_enabled and abs(fwd_speed64) > 4.0 and num_wheels >= 4:
+            var wb = Float32(2.6)
+            var min_z = self.wheels[0].offset.z
+            var max_z = self.wheels[0].offset.z
+            for wi in range(1, num_wheels):
+                min_z = min(min_z, self.wheels[wi].offset.z)
+                max_z = max(max_z, self.wheels[wi].offset.z)
+            if max_z - min_z > Float32(0.5):
+                wb = max_z - min_z
+            var avg_steer = Float32(0.0)
+            var n_steered = 0
+            for wi in range(num_wheels):
+                if self.wheels[wi].steered:
+                    avg_steer += self.wheel_states[wi].steer_angle
+                    n_steered += 1
+            if n_steered > 0:
+                avg_steer /= Float32(n_steered)
+            # Desired yaw rate (about +Y): positive steer turns right (-Y yaw in RH +X right, +Y up, +Z fwd)
+            var desired_yaw = -(Float32(fwd_speed64) * det_sin(avg_steer)) / max(Float32(0.5), wb * max(Float32(0.2), det_cos(avg_steer)))
+            var actual_yaw = self.angular_vel.dot(up)
+            var yaw_err = desired_yaw - actual_yaw
+            if abs(yaw_err) > Float32(0.18):
+                var esc_t = min(Float32(2600.0), (abs(yaw_err) - Float32(0.18)) * self.esc_yaw_gain)
+                for wi in range(num_wheels):
+                    # Apply corrective brake on the side that generates restoring yaw moment
+                    var x_off = self.wheels[wi].offset.x
+                    if (yaw_err > Float32(0.0) and x_off < Float32(-0.1)) or (yaw_err < Float32(0.0) and x_off > Float32(0.1)):
+                        esc_wheel_brake[wi] = esc_t
+
+        # 6. Tire traction via bristle-coupled Pacejka combined slip, torque-modulated ABS/ESC & gyroscopics
         var brake_clamped = max(Float32(0.0), min(Float32(1.0), brake))
         var max_brake_torque = brake_clamped * Float32(4200.0)
         var w_inertia = max(Float32(0.1), self.wheel_inertia)
@@ -854,7 +1000,7 @@ struct VehicleChassis(Copyable, Movable):
             if cfg.driven:
                 omega64 += (Float64(wheel_drive_torque[i]) / Float64(w_inertia)) * Float64(dt)
 
-            var wheel_brake_t = max_brake_torque * max(Float32(0.0), cfg.brake_factor)
+            var wheel_brake_t = max_brake_torque * max(Float32(0.0), cfg.brake_factor) + esc_wheel_brake[i]
             var tire_v64 = omega64 * Float64(r)
             var tire_v = Float32(max(-3.4e38, min(3.4e38, tire_v64))) if isfinite(tire_v64) else Float32(0.0)
             var sr64 = (tire_v64 - v_long64) / max(0.1, abs(v_long64))
@@ -877,8 +1023,6 @@ struct VehicleChassis(Copyable, Movable):
             var fy = forces[1] if isfinite(forces[1]) else Float32(0)
             var mz = forces[2] if isfinite(forces[2]) else Float32(0)
             if i < len(surface_grip) and isfinite(surface_grip[i]):
-                # The road limits the resultant contact force to µFz. Below that
-                # limit the tire retains its authored slip and bristle response.
                 var limit = Float64(max(Float32(0), surface_grip[i])) * Float64(self.wheel_states[i].normal_load)
                 var demand = sqrt(Float64(fx) * Float64(fx) + Float64(fy) * Float64(fy))
                 if demand > limit:
@@ -891,24 +1035,21 @@ struct VehicleChassis(Copyable, Movable):
 
             var reaction_torque64 = -Float64(fx) * Float64(r)
             var new_omega64 = omega64 + (reaction_torque64 / Float64(w_inertia)) * Float64(dt)
-            if brake_clamped > Float32(0.001):
-                var decel64 = (Float64(wheel_brake_t) / Float64(w_inertia)) * Float64(dt)
+            if wheel_brake_t > Float32(0.1):
+                var eff_brake_t = wheel_brake_t
                 if self.abs_enabled and abs(v_long64) > 1.5:
-                    # Configurable ABS modulates brake torque to keep optimal ~15% slip
-                    var abs_floor64 = (1.0 - 0.15 * Float64(brake_clamped)) * (abs(v_long64) / max(0.05, Float64(r)))
-                    if abs(new_omega64) > abs_floor64:
-                        if new_omega64 > 0.0:
-                            new_omega64 = max(abs_floor64, new_omega64 - decel64)
-                        else:
-                            new_omega64 = min(-abs_floor64, new_omega64 + decel64)
+                    # Torque-modulated ABS: proportionally relieves caliper torque as slip exceeds 14%
+                    var cur_slip = abs((new_omega64 * Float64(r) - v_long64) / max(0.5, abs(v_long64)))
+                    if cur_slip > 0.14:
+                        var relief = max(0.0, 1.0 - (cur_slip - 0.14) / 0.12)
+                        eff_brake_t = wheel_brake_t * Float32(relief)
+                var decel64 = (Float64(eff_brake_t) / Float64(w_inertia)) * Float64(dt)
+                if abs(new_omega64) <= decel64:
+                    new_omega64 = 0.0
+                elif new_omega64 > 0.0:
+                    new_omega64 -= decel64
                 else:
-                    # Coupled single-pass wheel-inertia braking (permits true lockup when ABS off)
-                    if abs(new_omega64) <= decel64:
-                        new_omega64 = 0.0
-                    elif new_omega64 > 0.0:
-                        new_omega64 -= decel64
-                    else:
-                        new_omega64 += decel64
+                    new_omega64 += decel64
             var new_omega = Float32(max(-3.4e38, min(3.4e38, new_omega64))) if isfinite(new_omega64) else Float32(0.0)
             self.wheel_states[i].angular_velocity = new_omega
             self.wheel_states[i].longitudinal_force = fx
@@ -1094,6 +1235,29 @@ struct VehicleChassis(Copyable, Movable):
         w.f32(self.downshift_rpm)
         w.f32(self.shift_timer)
         w.boolean(self.abs_enabled)
+        # v3 extension: anisotropic Pacejka, torque LUT, clutch/TC, center diff & TCS/ESC
+        w.f32(tp.By)
+        w.f32(tp.Cy)
+        w.f32(tp.Dy)
+        w.f32(tp.Ey)
+        w.f32(tp.camber_stiffness)
+        w.f32(tp.rolling_resistance)
+        var n_lut = min(len(self.torque_curve_rpms), len(self.torque_curve_nm))
+        w.integer(n_lut)
+        for i in range(n_lut):
+            w.f32(self.torque_curve_rpms[i])
+            w.f32(self.torque_curve_nm[i])
+        w.f32(self.engine_inertia)
+        w.f32(self.clutch_engagement)
+        w.f32(self.torque_converter_stall_rpm)
+        w.f32(self.center_diff_front_bias)
+        w.f32(self.center_diff_lock)
+        w.boolean(self.tcs_enabled)
+        w.f32(self.tcs_slip_threshold)
+        w.f32(self.tcs_throttle_cut)
+        w.boolean(self.esc_enabled)
+        w.f32(self.esc_yaw_gain)
+        w.f32(self.camber_rad)
         w.end()
 
     def deserialize(mut self, mut r: BlobReader) raises:
@@ -1193,4 +1357,30 @@ struct VehicleChassis(Copyable, Movable):
             self.downshift_rpm = r.f32()
             self.shift_timer = r.f32()
             self.abs_enabled = r.boolean()
+        if ver >= 3:
+            self.tire_model.params.By = r.f32()
+            self.tire_model.params.Cy = r.f32()
+            self.tire_model.params.Dy = r.f32()
+            self.tire_model.params.Ey = r.f32()
+            self.tire_model.params.camber_stiffness = r.f32()
+            self.tire_model.params.rolling_resistance = r.f32()
+            var n_lut = r.integer()
+            if r.failed or n_lut < 0 or n_lut > 256:
+                raise Error("vehicle blob: invalid torque curve count")
+            self.torque_curve_rpms.clear()
+            self.torque_curve_nm.clear()
+            for _ in range(n_lut):
+                self.torque_curve_rpms.append(r.f32())
+                self.torque_curve_nm.append(r.f32())
+            self.engine_inertia = r.f32()
+            self.clutch_engagement = r.f32()
+            self.torque_converter_stall_rpm = r.f32()
+            self.center_diff_front_bias = r.f32()
+            self.center_diff_lock = r.f32()
+            self.tcs_enabled = r.boolean()
+            self.tcs_slip_threshold = r.f32()
+            self.tcs_throttle_cut = r.f32()
+            self.esc_enabled = r.boolean()
+            self.esc_yaw_gain = r.f32()
+            self.camber_rad = r.f32()
         r.leave()

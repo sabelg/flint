@@ -13,7 +13,7 @@ Implements:
 """
 from std.collections import List
 from std.math import sqrt, abs, min, max, isfinite
-from flint.app.engine_app import EngineApp, EnginePlugin, FrameTime, Resources, STAGE_UPDATE
+from flint.app.engine_app import EngineApp, EnginePlugin, FrameTime, Resource, Resources, STAGE_UPDATE
 from flint.assets.asset_ref import AssetRef
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
@@ -1888,6 +1888,41 @@ def register_ai_codecs(mut reg: ComponentRegistry):
     reg.register[BehaviorTreeComponent]()
 
 
+struct BehaviorTreeAssetRegistry(Resource, Movable):
+    """Shared registry mapping `tree_ref.rel_path` (or logical asset name) to `BehaviorTree` assets
+    so `BehaviorTreeComponent.tree_ref` resolves automatically at runtime."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.ai.BehaviorTreeAssetRegistry")
+    var paths: List[String]
+    var trees: List[BehaviorTree]
+    var services: BtServiceRegistry
+    var services_dispatched: Int
+    var refs_resolved: Int
+
+    def __init__(out self):
+        self.paths = List[String]()
+        self.trees = List[BehaviorTree]()
+        self.services = BtServiceRegistry()
+        self.services_dispatched = 0
+        self.refs_resolved = 0
+
+    def register_tree(mut self, rel_path: String, var tree: BehaviorTree):
+        for i in range(len(self.paths)):
+            if self.paths[i] == rel_path:
+                self.trees[i] = tree^
+                return
+        self.paths.append(rel_path)
+        self.trees.append(tree^)
+
+    def find_tree(self, rel_path: String) -> Int:
+        for i in range(len(self.paths)):
+            if self.paths[i] == rel_path:
+                return i
+        return -1
+
+    def register_service(mut self, service_id: Int, callback: BtServiceCallback):
+        self.services.register(service_id, callback)
+
+
 def _sys_ai_behavior_tree_tick(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -1902,6 +1937,7 @@ def _sys_ai_behavior_tree_tick(
     if ft_opt:
         var raw_dt = ft_opt.value()[unsafe_offset=0].delta_seconds
         dt = max(Float32(0.0), raw_dt) if isfinite(raw_dt) else Float32(0.0)
+    var reg_opt = resources.get_ptr_mut[BehaviorTreeAssetRegistry]()
 
     var bt_mask = world.bit_for[BehaviorTreeComponent]()
     var ents = world.query_entities(bt_mask)
@@ -1911,19 +1947,31 @@ def _sys_ai_behavior_tree_tick(
         if not btc_opt:
             continue
         ref btc = btc_opt.value()[unsafe_offset=0]
-        if not btc.enabled or len(btc.tree.nodes) == 0:
+        if not btc.enabled:
             continue
+        # Resolve shared `tree_ref` from `BehaviorTreeAssetRegistry` when inline tree is empty
+        if len(btc.tree.nodes) == 0 and reg_opt and btc.tree_ref.rel_path.byte_length() > 0:
+            var tidx = reg_opt.value()[unsafe_offset=0].find_tree(btc.tree_ref.rel_path)
+            if tidx >= 0:
+                btc.tree = reg_opt.value()[unsafe_offset=0].trees[tidx].copy()
+                reg_opt.value()[unsafe_offset=0].refs_resolved += 1
+        if len(btc.tree.nodes) == 0:
+            continue
+        var step_dt = dt
         if btc.tick_interval_sec > Float32(0.0):
             if not isfinite(btc.accum_sec):
                 btc.accum_sec = Float32(0.0)
             btc.accum_sec += dt
             if btc.accum_sec < btc.tick_interval_sec:
                 continue
-            var step_dt = btc.accum_sec
+            step_dt = btc.accum_sec
             btc.accum_sec = Float32(0.0)
-            _ = btc.tree.tick(btc.blackboard, btc.state, step_dt)
-        else:
-            _ = btc.tree.tick(btc.blackboard, btc.state, dt)
+        _ = btc.tree.tick(btc.blackboard, btc.state, step_dt)
+        # Always drain `pending_services` and dispatch registered callbacks so services never leak
+        var svcs = btc.state.take_services()
+        if len(svcs) > 0 and reg_opt:
+            ref reg = reg_opt.value()[unsafe_offset=0]
+            reg.services_dispatched += reg.services.dispatch_ids(svcs, btc.blackboard, step_dt)
 
 
 def _has_ai_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:
@@ -1935,21 +1983,29 @@ def _has_ai_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:
 
 
 struct AiPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
-    """Registers `BehaviorTreeComponent` and schedules `STAGE_UPDATE` BehaviorTree ticking."""
+    """Registers `BehaviorTreeComponent`, `BehaviorTreeAssetRegistry`, and schedules `STAGE_UPDATE` ticking."""
 
     def __init__(out self):
         pass
 
     def build(self, mut app: EngineApp):
         register_ai_components(app.world)
+        if not app.resources.has[BehaviorTreeAssetRegistry]():
+            app.insert_resource[BehaviorTreeAssetRegistry](BehaviorTreeAssetRegistry())
         if _has_ai_system(app, STAGE_UPDATE, "flint.ai.behavior_tree_tick"):
             return
         var b_bt = app.world.bit_for[BehaviorTreeComponent]()
+        var r_reads = List[UInt64]()
+        r_reads.append(FrameTime.RESOURCE_ID)
+        var r_writes = List[UInt64]()
+        r_writes.append(BehaviorTreeAssetRegistry.RESOURCE_ID)
         _ = app.add_system(
             STAGE_UPDATE,
             "flint.ai.behavior_tree_tick",
             _sys_ai_behavior_tree_tick,
             reads=b_bt,
             writes=b_bt,
-            exclusive=True,
+            exclusive=False,
+            res_reads=r_reads,
+            res_writes=r_writes,
         )

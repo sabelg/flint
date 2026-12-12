@@ -45,6 +45,7 @@ comptime BLEND_NODE_2D: Int = 2
 comptime BLEND_NODE_ADDITIVE: Int = 3
 comptime BLEND_NODE_LAYERED_MASK: Int = 4
 comptime BLEND_NODE_LERP: Int = 5
+comptime BLEND_NODE_STATE_MACHINE: Int = 6
 
 comptime ANIM_GRAPH_PATH = "assets/anim/default.json"
 
@@ -301,6 +302,8 @@ struct BlendNodeDef(Copyable, Movable):
     var time_param: Int     # optional normalized [0,1] clip time param (-1 = clock)
     var reference_time: Float32  # additive reference pose time in child_b clip
     var loop: Bool
+    var sub_state_start: Int     # BLEND_NODE_STATE_MACHINE: first state index in graph.states
+    var sub_state_count: Int     # BLEND_NODE_STATE_MACHINE: number of states in sub-SM
 
     def __init__(out self):
         self.name = ""
@@ -317,6 +320,21 @@ struct BlendNodeDef(Copyable, Movable):
         self.time_param = -1
         self.reference_time = Float32(0.0)
         self.loop = True
+        self.sub_state_start = -1
+        self.sub_state_count = 0
+
+    @staticmethod
+    def state_machine_node(
+        sub_state_start: Int,
+        sub_state_count: Int,
+        name: String = "",
+    ) -> Self:
+        var n = Self()
+        n.name = name
+        n.kind = BLEND_NODE_STATE_MACHINE
+        n.sub_state_start = sub_state_start
+        n.sub_state_count = max(0, sub_state_count)
+        return n^
 
     @staticmethod
     def clip_node(

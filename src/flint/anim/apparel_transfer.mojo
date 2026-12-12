@@ -9,8 +9,8 @@
     rigid weapon/prop mesh from bone-local space into mesh bind space (using `bone_bind_world`
     or `inv(skin.inverse_bind)`) and binds 100% weight to `bone_index` for glTF skinning.
 """
-from std.collections import List
-from std.math import abs, max, min, sqrt
+from std.collections import Dict, List
+from std.math import abs, floor, max, min, sqrt
 from flint.assets.model import NativeMesh, NativeSkin
 from flint.core.math import Mat4, Quat, Vec3
 from flint.core.transform import trs
@@ -20,16 +20,22 @@ struct TransferConfig(Copyable, Movable):
     var max_distance: Float32
     var smooth_iters: Int
     var smooth_alpha: Float32
+    var min_normal_dot: Float32   # <= -1 disables normal culling; e.g. 0.0 rejects backface matches
+    var weld_uv_seams: Bool       # averages coincident UV-seam vertices after transfer/smoothing
 
     def __init__(
         out self,
         max_distance: Float32 = 1.0e6,
         smooth_iters: Int = 2,
         smooth_alpha: Float32 = 0.35,
+        min_normal_dot: Float32 = -1.0,
+        weld_uv_seams: Bool = True,
     ):
         self.max_distance = max_distance
         self.smooth_iters = smooth_iters
         self.smooth_alpha = smooth_alpha
+        self.min_normal_dot = min_normal_dot
+        self.weld_uv_seams = weld_uv_seams
 
 
 struct TransferReport(Copyable, ImplicitlyCopyable, Movable):
@@ -160,30 +166,156 @@ def _add_joint_weight(mut cj: List[UInt16], mut cw: List[Float32], j: UInt16, w:
     cw.append(w)
 
 
+@fieldwise_init
+struct _TriBvhNode(Copyable, ImplicitlyCopyable, Movable):
+    var bmin: Vec3
+    var bmax: Vec3
+    var left: Int
+    var right: Int
+    var start: Int
+    var count: Int
+
+
+@always_inline
+def _aabb_dist_sq(p: Vec3, bmin: Vec3, bmax: Vec3) -> Float32:
+    var dx = (bmin.x - p.x) if p.x < bmin.x else ((p.x - bmax.x) if p.x > bmax.x else Float32(0.0))
+    var dy = (bmin.y - p.y) if p.y < bmin.y else ((p.y - bmax.y) if p.y > bmax.y else Float32(0.0))
+    var dz = (bmin.z - p.z) if p.z < bmin.z else ((p.z - bmax.z) if p.z > bmax.z else Float32(0.0))
+    return dx * dx + dy * dy + dz * dz
+
+
+def _build_tri_bvh_node(
+    mut nodes: List[_TriBvhNode],
+    mut order: List[Int],
+    bmin: List[Vec3],
+    bmax: List[Vec3],
+    centroids: List[Vec3],
+    start: Int,
+    count: Int,
+) -> Int:
+    var lo = Vec3(1.0e30, 1.0e30, 1.0e30)
+    var hi = Vec3(-1.0e30, -1.0e30, -1.0e30)
+    var clo = Vec3(1.0e30, 1.0e30, 1.0e30)
+    var chi = Vec3(-1.0e30, -1.0e30, -1.0e30)
+    for k in range(start, start + count):
+        var f = order[k]
+        lo = Vec3(min(lo.x, bmin[f].x), min(lo.y, bmin[f].y), min(lo.z, bmin[f].z))
+        hi = Vec3(max(hi.x, bmax[f].x), max(hi.y, bmax[f].y), max(hi.z, bmax[f].z))
+        var c = centroids[f]
+        clo = Vec3(min(clo.x, c.x), min(clo.y, c.y), min(clo.z, c.z))
+        chi = Vec3(max(chi.x, c.x), max(chi.y, c.y), max(chi.z, c.z))
+    var idx = len(nodes)
+    nodes.append(_TriBvhNode(lo, hi, -1, -1, start, count))
+    if count <= 8:
+        return idx
+    var ext = chi - clo
+    var axis = 0
+    if ext.y >= ext.x and ext.y >= ext.z:
+        axis = 1
+    elif ext.z >= ext.x and ext.z >= ext.y:
+        axis = 2
+    var mid_val = (
+        (clo.x + chi.x) * Float32(0.5)
+        if axis == 0
+        else ((clo.y + chi.y) * Float32(0.5) if axis == 1 else (clo.z + chi.z) * Float32(0.5))
+    )
+    var i = start
+    var j = start + count - 1
+    while i <= j:
+        var cf = centroids[order[i]]
+        var cv = cf.x if axis == 0 else (cf.y if axis == 1 else cf.z)
+        if cv < mid_val:
+            i += 1
+        else:
+            var tmp = order[i]
+            order[i] = order[j]
+            order[j] = tmp
+            j -= 1
+    var left_cnt = i - start
+    if left_cnt <= 0 or left_cnt >= count:
+        left_cnt = count // 2
+    var left_i = _build_tri_bvh_node(nodes, order, bmin, bmax, centroids, start, left_cnt)
+    var right_i = _build_tri_bvh_node(nodes, order, bmin, bmax, centroids, start + left_cnt, count - left_cnt)
+    nodes[idx].left = left_i
+    nodes[idx].right = right_i
+    nodes[idx].count = 0
+    return idx
+
+
+def weld_uv_seam_weights(mut mesh: NativeMesh, pos_eps: Float32 = Float32(1.0e-4)) -> Int:
+    """Averages skin weights across coincident UV-split vertices so garments never crack at UV seams.
+    Returns the number of welded seam vertex groups."""
+    var vc = len(mesh.positions) // 3
+    if vc == 0 or len(mesh.joints) < vc * 4 or len(mesh.weights) < vc * 4:
+        return 0
+    var inv_eps = Float32(1.0) / max(Float32(1.0e-6), pos_eps)
+    var buckets = Dict[Int64, List[Int]]()
+    for v in range(vc):
+        var p = _mesh_pos(mesh, v)
+        var ix = Int64(floor(p.x * inv_eps + Float32(0.5))) + Int64(1 << 19)
+        var iy = Int64(floor(p.y * inv_eps + Float32(0.5))) + Int64(1 << 19)
+        var iz = Int64(floor(p.z * inv_eps + Float32(0.5))) + Int64(1 << 19)
+        var key = ((ix & Int64(0xFFFFF)) << 40) | ((iy & Int64(0xFFFFF)) << 20) | (iz & Int64(0xFFFFF))
+        if key in buckets:
+            try:
+                buckets[key].append(v)
+            except:
+                pass
+        else:
+            var lst = List[Int]()
+            lst.append(v)
+            buckets[key] = lst^
+    var welded_groups = 0
+    for entry in buckets.items():
+        if len(entry.value) < 2:
+            continue
+        welded_groups += 1
+        var cj = List[UInt16](capacity=16)
+        var cw = List[Float32](capacity=16)
+        var inv_n = Float32(1.0) / Float32(len(entry.value))
+        for vi_i in range(len(entry.value)):
+            var v = entry.value[vi_i]
+            for k in range(4):
+                _add_joint_weight(cj, cw, mesh.joints[v * 4 + k], mesh.weights[v * 4 + k] * inv_n)
+        for vi_i in range(len(entry.value)):
+            _accumulate_top4(cj, cw, mesh.joints, mesh.weights, entry.value[vi_i])
+    return welded_groups
+
+
 def transfer_skin_weights(
     mut apparel: NativeMesh, body: NativeMesh, cfg: TransferConfig
 ) -> TransferReport:
-    """Transfers 4-bone skeletal skinning weights from `body` onto `apparel` via closest-triangle
-    barycentric projection plus optional Laplacian weight smoothing across apparel edges."""
+    """Transfers 4-bone skeletal skinning weights from `body` onto `apparel` via BVH-accelerated
+    closest-triangle barycentric projection, optional normal-dot alignment culling, Laplacian
+    weight smoothing across apparel edges, and UV-seam weight welding."""
     var rep = TransferReport()
     var avc = len(apparel.positions) // 3
     var bvc = len(body.positions) // 3
     var bfc = len(body.indices) // 3
     if avc == 0 or bvc == 0 or bfc == 0:
-        return rep
+        if cfg.weld_uv_seams and rep.vertices_transferred > 0:
+        _ = weld_uv_seam_weights(apparel)
+
+    return rep
     if len(body.joints) < bvc * 4 or len(body.weights) < bvc * 4:
-        return rep
+        if cfg.weld_uv_seams and rep.vertices_transferred > 0:
+        _ = weld_uv_seam_weights(apparel)
+
+    return rep
 
     apparel.joints = List[UInt16](length=avc * 4, fill=UInt16(0))
     apparel.weights = List[Float32](length=avc * 4, fill=Float32(0.0))
     apparel.skin = body.skin
 
-    # Precompute body triangle positions & bounding boxes
+    # Precompute body triangle positions, normals, centroids & bounding boxes
     var bp0 = List[Vec3](capacity=bfc)
     var bp1 = List[Vec3](capacity=bfc)
     var bp2 = List[Vec3](capacity=bfc)
+    var bnorm = List[Vec3](capacity=bfc)
     var bmin = List[Vec3](capacity=bfc)
     var bmax = List[Vec3](capacity=bfc)
+    var bcent = List[Vec3](capacity=bfc)
+    var order = List[Int](capacity=bfc)
     for f in range(bfc):
         var a = _mesh_pos(body, body.indices[f * 3])
         var b = _mesh_pos(body, body.indices[f * 3 + 1])
@@ -191,8 +323,17 @@ def transfer_skin_weights(
         bp0.append(a)
         bp1.append(b)
         bp2.append(c)
+        var fn = (b - a).cross(c - a)
+        var fl = fn.length()
+        bnorm.append(fn * (Float32(1.0) / fl) if fl > Float32(1.0e-7) else Vec3(0.0, 1.0, 0.0))
         bmin.append(Vec3(min(a.x, min(b.x, c.x)), min(a.y, min(b.y, c.y)), min(a.z, min(b.z, c.z))))
         bmax.append(Vec3(max(a.x, max(b.x, c.x)), max(a.y, max(b.y, c.y)), max(a.z, max(b.z, c.z))))
+        bcent.append((a + b + c) * Float32(1.0 / 3.0))
+        order.append(f)
+
+    var bvh_nodes = List[_TriBvhNode](capacity=max(1, bfc // 2))
+    _ = _build_tri_bvh_node(bvh_nodes, order, bmin, bmax, bcent, 0, bfc)
+    var use_norm_cull = cfg.min_normal_dot > Float32(-0.999) and len(apparel.normals) >= avc * 3
 
     var max_d = cfg.max_distance
     if max_d != max_d:  # NaN guard
@@ -202,44 +343,58 @@ def transfer_skin_weights(
     var transferred = List[Bool](length=avc, fill=False)
 
     var sum_dist = Float32(0.0)
+    var stack = List[Int](capacity=64)
     for v in range(avc):
         if max_d < Float32(0.0):
             continue
         var p = _mesh_pos(apparel, v)
+        var vn = (
+            Vec3(apparel.normals[v * 3], apparel.normals[v * 3 + 1], apparel.normals[v * 3 + 2]).normalized()
+            if use_norm_cull
+            else Vec3(0.0, 1.0, 0.0)
+        )
         var best_d2 = Float32(1.0e30)
         var best_f = -1
         var best_wa = Float32(1.0)
         var best_wb = Float32(0.0)
         var best_wc = Float32(0.0)
 
-        for f in range(bfc):
-            # Lower-bound AABB distance squared prune
-            var dx = Float32(0.0)
-            if p.x < bmin[f].x:
-                dx = bmin[f].x - p.x
-            elif p.x > bmax[f].x:
-                dx = p.x - bmax[f].x
-            var dy = Float32(0.0)
-            if p.y < bmin[f].y:
-                dy = bmin[f].y - p.y
-            elif p.y > bmax[f].y:
-                dy = p.y - bmax[f].y
-            var dz = Float32(0.0)
-            if p.z < bmin[f].z:
-                dz = bmin[f].z - p.z
-            elif p.z > bmax[f].z:
-                dz = p.z - bmax[f].z
-            var lb_d2 = dx * dx + dy * dy + dz * dz
-            if lb_d2 > max_d2 or lb_d2 >= best_d2:
+        stack.clear()
+        stack.append(0)
+        while len(stack) > 0:
+            var ni = stack.pop()
+            ref node = bvh_nodes[ni]
+            var nd2 = _aabb_dist_sq(p, node.bmin, node.bmax)
+            if nd2 > max_d2 or nd2 >= best_d2:
                 continue
-
-            var cp = _closest_point_on_tri(p, bp0[f], bp1[f], bp2[f])
-            if cp[0] <= max_d2 and cp[0] < best_d2:
-                best_d2 = cp[0]
-                best_f = f
-                best_wa = cp[1]
-                best_wb = cp[2]
-                best_wc = cp[3]
+            if node.count > 0:
+                for k in range(node.start, node.start + node.count):
+                    var f = order[k]
+                    if use_norm_cull and vn.dot(bnorm[f]) < cfg.min_normal_dot:
+                        continue
+                    var lb_d2 = _aabb_dist_sq(p, bmin[f], bmax[f])
+                    if lb_d2 > max_d2 or lb_d2 >= best_d2:
+                        continue
+                    var cp = _closest_point_on_tri(p, bp0[f], bp1[f], bp2[f])
+                    if cp[0] <= max_d2 and cp[0] < best_d2:
+                        best_d2 = cp[0]
+                        best_f = f
+                        best_wa = cp[1]
+                        best_wb = cp[2]
+                        best_wc = cp[3]
+            else:
+                var dl = _aabb_dist_sq(p, bvh_nodes[node.left].bmin, bvh_nodes[node.left].bmax)
+                var dr = _aabb_dist_sq(p, bvh_nodes[node.right].bmin, bvh_nodes[node.right].bmax)
+                if dl <= dr:
+                    if dr <= max_d2 and dr < best_d2:
+                        stack.append(node.right)
+                    if dl <= max_d2 and dl < best_d2:
+                        stack.append(node.left)
+                else:
+                    if dl <= max_d2 and dl < best_d2:
+                        stack.append(node.left)
+                    if dr <= max_d2 and dr < best_d2:
+                        stack.append(node.right)
 
         if best_f < 0:
             continue
@@ -315,6 +470,9 @@ def transfer_skin_weights(
             apparel.joints = nj^
             apparel.weights = nw^
             rep.smooth_passes += 1
+
+    if cfg.weld_uv_seams and rep.vertices_transferred > 0:
+        _ = weld_uv_seam_weights(apparel)
 
     return rep
 

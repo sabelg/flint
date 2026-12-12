@@ -32,7 +32,99 @@ from flint.anim.graph import (
     BLEND_NODE_ADDITIVE,
     BLEND_NODE_LAYERED_MASK,
     BLEND_NODE_LERP,
+    BLEND_NODE_STATE_MACHINE,
 )
+
+comptime CROSSFADE_MAX_SLOTS: Int = 4
+
+
+@fieldwise_init
+struct CrossfadeSlot(Copyable, ImplicitlyCopyable, Movable):
+    """Single outgoing state slot inside `CrossfadeStack` for multi-way smooth crossfade blending."""
+    var active: Bool
+    var state_idx: Int
+    var clip_time: Float32
+    var prev_clip_time: Float32
+    var phase: Float32
+    var prev_phase: Float32
+    var elapsed: Float32
+    var duration: Float32
+    var weight: Float32
+
+    def __init__(out self):
+        self.active = False
+        self.state_idx = -1
+        self.clip_time = Float32(0.0)
+        self.prev_clip_time = Float32(0.0)
+        self.phase = Float32(0.0)
+        self.prev_phase = Float32(0.0)
+        self.elapsed = Float32(0.0)
+        self.duration = Float32(0.15)
+        self.weight = Float32(0.0)
+
+
+struct CrossfadeStack(Copyable, Movable):
+    """Fixed-slot (4-slot) outgoing state crossfade stack evaluating & blending outgoing
+    poses and root motion cleanly alongside the active incoming state."""
+    var slots: List[CrossfadeSlot]
+    var enabled: Bool
+
+    def __init__(out self, enabled: Bool = False):
+        self.slots = List[CrossfadeSlot](length=CROSSFADE_MAX_SLOTS, fill=CrossfadeSlot())
+        self.enabled = enabled
+
+    def clear(mut self):
+        for i in range(len(self.slots)):
+            self.slots[i] = CrossfadeSlot()
+
+    def active_count(self) -> Int:
+        var cnt = 0
+        for i in range(len(self.slots)):
+            if self.slots[i].active and self.slots[i].weight > Float32(1.0e-4):
+                cnt += 1
+        return cnt
+
+    def push(mut self, state_idx: Int, clip_time: Float32, phase: Float32, duration: Float32):
+        if state_idx < 0 or duration <= Float32(1.0e-4):
+            return
+        # Find an inactive slot, or evict the slot with smallest remaining weight
+        var pick = -1
+        var min_w = Float32(2.0)
+        for i in range(len(self.slots)):
+            if not self.slots[i].active:
+                pick = i
+                break
+            if self.slots[i].weight < min_w:
+                min_w = self.slots[i].weight
+                pick = i
+        if pick < 0:
+            pick = 0
+        var sl = CrossfadeSlot()
+        sl.active = True
+        sl.state_idx = state_idx
+        sl.clip_time = clip_time
+        sl.prev_clip_time = clip_time
+        sl.phase = phase
+        sl.prev_phase = phase
+        sl.elapsed = Float32(0.0)
+        sl.duration = max(Float32(0.02), duration)
+        sl.weight = Float32(1.0)
+        self.slots[pick] = sl
+
+    def advance(mut self, dt: Float32):
+        for i in range(len(self.slots)):
+            if not self.slots[i].active:
+                continue
+            self.slots[i].prev_clip_time = self.slots[i].clip_time
+            self.slots[i].clip_time += dt
+            self.slots[i].elapsed += dt
+            var u = min(Float32(1.0), self.slots[i].elapsed / max(Float32(1.0e-4), self.slots[i].duration))
+            # Smoothstep fade out: 1 -> 0
+            var fade = Float32(1.0) - u * u * (Float32(3.0) - Float32(2.0) * u)
+            self.slots[i].weight = max(Float32(0.0), fade)
+            if u >= Float32(1.0) or self.slots[i].weight <= Float32(1.0e-4):
+                self.slots[i].active = False
+                self.slots[i].weight = Float32(0.0)
 
 
 @always_inline
@@ -169,7 +261,15 @@ struct Animator(Copyable, Movable):
     var root_scratch_b: Pose
     var _blend_scratch: List[Pose]
     var node_times: List[Float32]
+    var node_prev_times: List[Float32]
     var node_phases: List[Float32]
+    var node_prev_phases: List[Float32]
+    var node_looped: List[Int]
+    var sub_sm_states: List[Int]
+    var sub_sm_times: List[Float32]
+    var sub_sm_prev_times: List[Float32]
+    var crossfade: CrossfadeStack
+    var _cf_pose: Pose
     var inertial: Inertializer
     var events: List[FiredEvent]
     var weights: List[Float32]
@@ -234,7 +334,15 @@ struct Animator(Copyable, Movable):
         self.root_scratch_b = Pose()
         self._blend_scratch = List[Pose]()
         self.node_times = List[Float32]()
+        self.node_prev_times = List[Float32]()
         self.node_phases = List[Float32]()
+        self.node_prev_phases = List[Float32]()
+        self.node_looped = List[Int]()
+        self.sub_sm_states = List[Int]()
+        self.sub_sm_times = List[Float32]()
+        self.sub_sm_prev_times = List[Float32]()
+        self.crossfade = CrossfadeStack(enabled=False)
+        self._cf_pose = Pose()
         self.inertial = Inertializer()
         self.events = List[FiredEvent]()
         self.weights = List[Float32]()
@@ -298,6 +406,7 @@ struct Animator(Copyable, Movable):
         self.phase = 0
         self.prev_phase = 0
         self.layer_switched = False
+        self.crossfade.clear()
         self.inertial.reset()
         for index in range(len(self.layers)):
             self.layers[index] = LayerState()
@@ -538,26 +647,75 @@ struct Animator(Copyable, Movable):
         var n_bn = len(self.graph.blend_nodes)
         if len(self.node_times) < n_bn:
             self.node_times.resize(n_bn, Float32(0.0))
+        if len(self.node_prev_times) < n_bn:
+            self.node_prev_times.resize(n_bn, Float32(0.0))
         if len(self.node_phases) < n_bn:
             self.node_phases.resize(n_bn, Float32(0.0))
+        if len(self.node_prev_phases) < n_bn:
+            self.node_prev_phases.resize(n_bn, Float32(0.0))
+        if len(self.node_looped) < n_bn:
+            self.node_looped.resize(n_bn, 0)
+        if len(self.sub_sm_states) < n_bn:
+            self.sub_sm_states.resize(n_bn, -1)
+        if len(self.sub_sm_times) < n_bn:
+            self.sub_sm_times.resize(n_bn, Float32(0.0))
+        if len(self.sub_sm_prev_times) < n_bn:
+            self.sub_sm_prev_times.resize(n_bn, Float32(0.0))
+
+    def _select_sub_sm_state(self, start_s: Int, count_s: Int, cur_s: Int) -> Int:
+        var n_st = len(self.graph.states)
+        var lo = max(0, start_s)
+        var hi = min(n_st, lo + max(0, count_s))
+        if lo >= hi:
+            return -1
+        var cur = cur_s if (cur_s >= lo and cur_s < hi) else lo
+        # Check directed transitions restricted to [lo, hi)
+        if self.graph.has_directed_transitions():
+            var best_target = -1
+            var best_prio = -1000000
+            for ti in range(len(self.graph.transitions)):
+                ref tr = self.graph.transitions[ti]
+                if tr.target < lo or tr.target >= hi or tr.target == cur:
+                    continue
+                if tr.source >= 0 and tr.source != cur:
+                    continue
+                if tr.priority > best_prio and all_hold(tr.conditions, self.params):
+                    best_prio = tr.priority
+                    best_target = tr.target
+            if best_target >= 0:
+                return best_target
+        # Fallback: first state in [lo, hi) whose conditions hold
+        for si in range(lo, hi):
+            if all_hold(self.graph.states[si].when, self.params):
+                return si
+        return cur
 
     def _advance_blend_node_tree(
-        mut self, node_idx: Int, dt: Float32, restarted: Bool, depth: Int = 0
+        mut self, node_idx: Int, dt: Float32, restarted: Bool, depth: Int = 0, blend_weight: Float32 = Float32(1.0)
     ):
-        """Advances per-node runtime clocks/phases (`node_times`, `node_phases`) across a `BlendNodeDef` tree."""
+        """Advances per-node runtime clocks/phases (`node_times`, `node_phases`) across a
+        `BlendNodeDef` tree, emitting `passed_events` for all child clip/1D/2D/sub-SM leaves."""
         if depth > 16 or node_idx < 0 or node_idx >= len(self.graph.blend_nodes):
             return
         self._ensure_node_clocks()
         ref bn = self.graph.blend_nodes[node_idx]
         if restarted:
             self.node_times[node_idx] = Float32(0.0)
+            self.node_prev_times[node_idx] = Float32(0.0)
             self.node_phases[node_idx] = Float32(0.0)
+            self.node_prev_phases[node_idx] = Float32(0.0)
+            self.node_looped[node_idx] = 0
+            if bn.kind == BLEND_NODE_STATE_MACHINE:
+                self.sub_sm_states[node_idx] = bn.sub_state_start
+                self.sub_sm_times[node_idx] = Float32(0.0)
+                self.sub_sm_prev_times[node_idx] = Float32(0.0)
         var nrate = bn.rate if isfinite(bn.rate) else Float32(1.0)
         var step_t = Float32(0.0) if restarted else (dt * self.rate * nrate)
         if bn.kind == BLEND_NODE_CLIP:
             if bn.clip >= 0 and bn.clip < len(self.clips):
                 ref info = self.clips[bn.clip]
                 var before = Float32(-1.0) if restarted else self.node_times[node_idx]
+                self.node_prev_times[node_idx] = self.node_times[node_idx]
                 var t = self.node_times[node_idx] + step_t
                 var looped = 0
                 if bn.loop and info.duration > Float32(1.0e-5):
@@ -566,9 +724,10 @@ struct Animator(Copyable, Movable):
                     t = wrap_time(t, info.duration)
                 else:
                     t = max(Float32(0.0), min(t, info.duration))
-                if depth == 0:
-                    passed_events(info, bn.clip, before, t, looped, Float32(1.0), self.events)
+                if blend_weight > Float32(0.05):
+                    passed_events(info, bn.clip, before, t, looped, blend_weight, self.events)
                 self.node_times[node_idx] = t
+                self.node_looped[node_idx] = looped
         elif bn.kind == BLEND_NODE_1D:
             if bn.blend_1d >= 0 and bn.blend_1d < len(self.graph.blend_spaces):
                 ref space = self.graph.blend_spaces[bn.blend_1d]
@@ -580,12 +739,19 @@ struct Animator(Copyable, Movable):
                         if ws[i] > ws[lead_i]:
                             lead_i = i
                     var lead_clip = space.samples[lead_i].clip
+                    self.node_prev_phases[node_idx] = self.node_phases[node_idx]
+                    self.node_prev_times[node_idx] = self.node_times[node_idx]
                     if lead_clip >= 0 and lead_clip < len(self.tracks):
                         ref tr = self.tracks[lead_clip]
-                        var sl = max(Float32(1.0e-4), tr.segment_length(Int(self.node_phases[node_idx])))
-                        self.node_phases[node_idx] = wrap_time(
-                            self.node_phases[node_idx] + step_t / sl, Float32(tr.markers())
-                        )
+                        var prev_ph = self.node_phases[node_idx]
+                        var sl = max(Float32(1.0e-4), tr.segment_length(Int(prev_ph)))
+                        var next_ph = wrap_time(prev_ph + step_t / sl, Float32(tr.markers()))
+                        self.node_phases[node_idx] = next_ph
+                        if blend_weight > Float32(0.05) and lead_clip < len(self.clips):
+                            var t0 = self.sample_time(lead_clip, lead_clip, prev_ph, space.sync)
+                            var t1 = self.sample_time(lead_clip, lead_clip, next_ph, space.sync)
+                            var wrapped = 1 if (next_ph < prev_ph and step_t > Float32(0.0)) else 0
+                            passed_events(self.clips[lead_clip], lead_clip, Float32(-1.0) if restarted else t0, t1, wrapped, blend_weight * ws[lead_i], self.events)
                     self.node_times[node_idx] += step_t
         elif bn.kind == BLEND_NODE_2D:
             if bn.blend_2d >= 0 and bn.blend_2d < len(self.graph.blend_spaces_2d):
@@ -599,21 +765,62 @@ struct Animator(Copyable, Movable):
                         if ws2[i] > ws2[lead2]:
                             lead2 = i
                     var lead_clip2 = space2.samples[lead2].clip
+                    self.node_prev_phases[node_idx] = self.node_phases[node_idx]
+                    self.node_prev_times[node_idx] = self.node_times[node_idx]
                     if lead_clip2 >= 0 and lead_clip2 < len(self.tracks):
                         ref tr2 = self.tracks[lead_clip2]
-                        var sl2 = max(Float32(1.0e-4), tr2.segment_length(Int(self.node_phases[node_idx])))
-                        self.node_phases[node_idx] = wrap_time(
-                            self.node_phases[node_idx] + step_t / sl2, Float32(tr2.markers())
-                        )
+                        var prev_ph2 = self.node_phases[node_idx]
+                        var sl2 = max(Float32(1.0e-4), tr2.segment_length(Int(prev_ph2)))
+                        var next_ph2 = wrap_time(prev_ph2 + step_t / sl2, Float32(tr2.markers()))
+                        self.node_phases[node_idx] = next_ph2
+                        if blend_weight > Float32(0.05) and lead_clip2 < len(self.clips):
+                            var t0 = self.sample_time(lead_clip2, lead_clip2, prev_ph2, space2.sync)
+                            var t1 = self.sample_time(lead_clip2, lead_clip2, next_ph2, space2.sync)
+                            var wrapped = 1 if (next_ph2 < prev_ph2 and step_t > Float32(0.0)) else 0
+                            passed_events(self.clips[lead_clip2], lead_clip2, Float32(-1.0) if restarted else t0, t1, wrapped, blend_weight * ws2[lead2], self.events)
                     self.node_times[node_idx] += step_t
+        elif bn.kind == BLEND_NODE_STATE_MACHINE:
+            var cur_s = self.sub_sm_states[node_idx]
+            var next_s = self._select_sub_sm_state(bn.sub_state_start, bn.sub_state_count, cur_s)
+            var sub_restarted = restarted or (next_s != cur_s and next_s >= 0 and self.graph.states[next_s].reset_time)
+            self.sub_sm_states[node_idx] = next_s
+            if next_s >= 0 and next_s < len(self.graph.states):
+                var s_clip = self.graph.states[next_s].clip
+                var s_bn = self.graph.states[next_s].blend_node
+                var s_loop = self.clips[s_clip].loop if (s_clip >= 0 and s_clip < len(self.clips)) else True
+                if sub_restarted:
+                    self.sub_sm_times[node_idx] = Float32(0.0)
+                    self.sub_sm_prev_times[node_idx] = Float32(0.0)
+                if s_bn >= 0:
+                    self._advance_blend_node_tree(s_bn, dt, sub_restarted, depth + 1, blend_weight)
+                elif s_clip >= 0 and s_clip < len(self.clips):
+                    ref info = self.clips[s_clip]
+                    var before = Float32(-1.0) if sub_restarted else self.sub_sm_times[node_idx]
+                    self.sub_sm_prev_times[node_idx] = self.sub_sm_times[node_idx]
+                    var t = self.sub_sm_times[node_idx] + step_t
+                    var looped = 0
+                    if s_loop and info.duration > Float32(1.0e-5):
+                        looped = max(0, Int(floor(Float64(t) / Float64(info.duration))))
+                        t = wrap_time(t, info.duration)
+                    else:
+                        t = max(Float32(0.0), min(t, info.duration))
+                    if blend_weight > Float32(0.05):
+                        passed_events(info, s_clip, before, t, looped, blend_weight, self.events)
+                    self.sub_sm_times[node_idx] = t
+                    self.node_looped[node_idx] = looped
+            self.node_times[node_idx] += step_t
         else:
+            self.node_prev_times[node_idx] = self.node_times[node_idx]
             self.node_times[node_idx] += step_t
             var ca = bn.child_a
             var cb = bn.child_b
+            var w = self._node_weight(bn.weight, bn.weight_param)
+            var wa = blend_weight * (Float32(1.0) - w) if bn.kind == BLEND_NODE_LERP else blend_weight
+            var wb = blend_weight * w
             if ca >= 0:
-                self._advance_blend_node_tree(ca, dt, restarted, depth + 1)
+                self._advance_blend_node_tree(ca, dt, restarted, depth + 1, wa)
             if cb >= 0:
-                self._advance_blend_node_tree(cb, dt, restarted, depth + 1)
+                self._advance_blend_node_tree(cb, dt, restarted, depth + 1, wb)
 
     def _evaluate_blend_node(
         mut self,
@@ -826,7 +1033,141 @@ struct Animator(Copyable, Movable):
             swap(b_pose, self._blend_scratch[s_bp])
             return
 
+        if bn_kind == BLEND_NODE_STATE_MACHINE:
+            var cur_s = self.sub_sm_states[node_idx]
+            if cur_s < 0 or cur_s >= len(self.graph.states):
+                cur_s = self._select_sub_sm_state(
+                    self.graph.blend_nodes[node_idx].sub_state_start,
+                    self.graph.blend_nodes[node_idx].sub_state_count,
+                    cur_s,
+                )
+                self.sub_sm_states[node_idx] = cur_s
+            if cur_s >= 0 and cur_s < len(self.graph.states):
+                var s_bn = self.graph.states[cur_s].blend_node
+                var s_clip = self.graph.states[cur_s].clip
+                if s_bn >= 0:
+                    self._evaluate_blend_node(model, s_bn, extra, out, depth + 1, clock_override)
+                    return
+                if s_clip >= 0 and s_clip < len(self.clips):
+                    var t = self.sub_sm_times[node_idx] + extra * self.rate * bn_rate
+                    if self.clips[s_clip].loop and self.clips[s_clip].duration > Float32(1.0e-5):
+                        t = wrap_time(t, self.clips[s_clip].duration)
+                    else:
+                        t = max(Float32(0.0), min(t, self.clips[s_clip].duration))
+                    sample_pose(model, s_clip, t, out)
+                    return
+
         out.rest(model)
+
+    def _extract_blend_node_root_motion(
+        mut self, model: NativeModel, node_idx: Int, depth: Int = 0
+    ) -> Tuple[Vec3, Float32, Bool]:
+        """Recursively extracts blended root motion `(delta_pos, delta_yaw, handled)` from a `BlendNodeDef` tree."""
+        if depth > 16 or node_idx < 0 or node_idx >= len(self.graph.blend_nodes):
+            return (Vec3(), Float32(0.0), False)
+        self._ensure_node_clocks()
+        var bn_kind = self.graph.blend_nodes[node_idx].kind
+        var bn_clip = self.graph.blend_nodes[node_idx].clip
+        var bn_b1d = self.graph.blend_nodes[node_idx].blend_1d
+        var bn_b2d = self.graph.blend_nodes[node_idx].blend_2d
+        var bn_ca = self.graph.blend_nodes[node_idx].child_a
+        var bn_cb = self.graph.blend_nodes[node_idx].child_b
+        var bn_w = self.graph.blend_nodes[node_idx].weight
+        var bn_wp = self.graph.blend_nodes[node_idx].weight_param
+
+        if bn_kind == BLEND_NODE_CLIP:
+            if bn_clip >= 0 and bn_clip < len(model.animations):
+                var ext = extract_root_motion(
+                    model, bn_clip, self.node_prev_times[node_idx], self.node_times[node_idx],
+                    self.node_looped[node_idx], self.root_node, self.root_scratch_a, self.root_scratch_b,
+                )
+                return (ext[0], ext[1], True)
+            return (Vec3(), Float32(0.0), False)
+        if bn_kind == BLEND_NODE_1D and bn_b1d >= 0 and bn_b1d < len(self.graph.blend_spaces):
+            var n_s = len(self.graph.blend_spaces[bn_b1d].samples)
+            if n_s == 0:
+                return (Vec3(), Float32(0.0), False)
+            var sp_param = self.graph.blend_spaces[bn_b1d].param
+            var sp_sync = self.graph.blend_spaces[bn_b1d].sync
+            var pv = self.params[sp_param] if sp_param >= 0 and sp_param < len(self.params) else Float32(0.0)
+            var ws = self.graph.blend_spaces[bn_b1d].weights(pv)
+            var lead_i = 0
+            for i in range(n_s):
+                if ws[i] > ws[lead_i]:
+                    lead_i = i
+            var lead_clip = self.graph.blend_spaces[bn_b1d].samples[lead_i].clip
+            var sum_d = Vec3(); var sum_yaw = Float32(0.0); var sum_w = Float32(0.0)
+            for i in range(n_s):
+                if ws[i] <= Float32(0.0001):
+                    continue
+                var c = self.graph.blend_spaces[bn_b1d].samples[i].clip
+                if c < 0 or c >= len(model.animations):
+                    continue
+                var t0 = self.sample_time(c, lead_clip, self.node_prev_phases[node_idx], sp_sync)
+                var t1 = self.sample_time(c, lead_clip, self.node_phases[node_idx], sp_sync)
+                var wrapped = 1 if self.node_phases[node_idx] < self.node_prev_phases[node_idx] else 0
+                var ext = extract_root_motion(model, c, t0, t1, wrapped, self.root_node, self.root_scratch_a, self.root_scratch_b)
+                sum_d = sum_d + ext[0] * ws[i]
+                sum_yaw += ext[1] * ws[i]
+                sum_w += ws[i]
+            if sum_w > Float32(1.0e-5):
+                return (sum_d * (Float32(1.0) / sum_w), sum_yaw / sum_w, True)
+            return (Vec3(), Float32(0.0), False)
+        if bn_kind == BLEND_NODE_2D and bn_b2d >= 0 and bn_b2d < len(self.graph.blend_spaces_2d):
+            var n_s2 = len(self.graph.blend_spaces_2d[bn_b2d].samples)
+            if n_s2 == 0:
+                return (Vec3(), Float32(0.0), False)
+            var sp_px = self.graph.blend_spaces_2d[bn_b2d].param_x
+            var sp_py = self.graph.blend_spaces_2d[bn_b2d].param_y
+            var sp_sync2 = self.graph.blend_spaces_2d[bn_b2d].sync
+            var px = self.params[sp_px] if sp_px >= 0 and sp_px < len(self.params) else Float32(0.0)
+            var py = self.params[sp_py] if sp_py >= 0 and sp_py < len(self.params) else Float32(0.0)
+            var ws2 = self.graph.blend_spaces_2d[bn_b2d].weights(px, py)
+            var lead2 = 0
+            for i in range(n_s2):
+                if ws2[i] > ws2[lead2]:
+                    lead2 = i
+            var lead_clip2 = self.graph.blend_spaces_2d[bn_b2d].samples[lead2].clip
+            var sum_d = Vec3(); var sum_yaw = Float32(0.0); var sum_w = Float32(0.0)
+            for i in range(n_s2):
+                if ws2[i] <= Float32(0.0001):
+                    continue
+                var c = self.graph.blend_spaces_2d[bn_b2d].samples[i].clip
+                if c < 0 or c >= len(model.animations):
+                    continue
+                var t0 = self.sample_time(c, lead_clip2, self.node_prev_phases[node_idx], sp_sync2)
+                var t1 = self.sample_time(c, lead_clip2, self.node_phases[node_idx], sp_sync2)
+                var wrapped = 1 if self.node_phases[node_idx] < self.node_prev_phases[node_idx] else 0
+                var ext = extract_root_motion(model, c, t0, t1, wrapped, self.root_node, self.root_scratch_a, self.root_scratch_b)
+                sum_d = sum_d + ext[0] * ws2[i]
+                sum_yaw += ext[1] * ws2[i]
+                sum_w += ws2[i]
+            if sum_w > Float32(1.0e-5):
+                return (sum_d * (Float32(1.0) / sum_w), sum_yaw / sum_w, True)
+            return (Vec3(), Float32(0.0), False)
+        if bn_kind == BLEND_NODE_LERP:
+            var ra = self._extract_blend_node_root_motion(model, bn_ca, depth + 1)
+            var rb = self._extract_blend_node_root_motion(model, bn_cb, depth + 1)
+            var w = self._node_weight(bn_w, bn_wp)
+            if ra[2] and rb[2]:
+                return (ra[0] * (Float32(1.0) - w) + rb[0] * w, ra[1] * (Float32(1.0) - w) + rb[1] * w, True)
+            return ra if ra[2] else rb
+        if bn_kind == BLEND_NODE_ADDITIVE or bn_kind == BLEND_NODE_LAYERED_MASK:
+            return self._extract_blend_node_root_motion(model, bn_ca, depth + 1)
+        if bn_kind == BLEND_NODE_STATE_MACHINE:
+            var cur_s = self.sub_sm_states[node_idx]
+            if cur_s >= 0 and cur_s < len(self.graph.states):
+                var s_bn = self.graph.states[cur_s].blend_node
+                var s_clip = self.graph.states[cur_s].clip
+                if s_bn >= 0:
+                    return self._extract_blend_node_root_motion(model, s_bn, depth + 1)
+                if s_clip >= 0 and s_clip < len(model.animations):
+                    var ext = extract_root_motion(
+                        model, s_clip, self.sub_sm_prev_times[node_idx], self.sub_sm_times[node_idx],
+                        self.node_looped[node_idx], self.root_node, self.root_scratch_a, self.root_scratch_b,
+                    )
+                    return (ext[0], ext[1], True)
+        return (Vec3(), Float32(0.0), False)
 
     def update(mut self, model: NativeModel, handle: Int, dt: Float32):
         """One frame: state, clocks, pose (in self.pose), events."""
@@ -844,20 +1185,28 @@ struct Animator(Copyable, Movable):
         var chosen = self.select()
         var restart_clock = False
         if chosen != self.state:
+            var prev_state = self.state
+            var prev_clip_t = self.clip_time
+            var prev_ph = self.phase
             self.previous = self.state
             var was_blend = self._is_blend_state(self.state)
+            var fade_dur: Float32
             if self.last_transition_idx >= 0 and self.last_transition_idx < len(self.graph.transitions):
                 ref tr = self.graph.transitions[self.last_transition_idx]
                 self.halflife = tr.duration / Float32(3.5) if tr.duration > Float32(0.0) else tr.blend
+                fade_dur = tr.duration if tr.duration > Float32(0.0) else (tr.blend * Float32(3.5))
             else:
                 self.halflife = self.graph.blend_time(self.state, chosen)
+                fade_dur = self.halflife * Float32(3.5)
+            if prev_state >= 0 and fade_dur > Float32(1.0e-4):
+                self.crossfade.push(prev_state, prev_clip_t, prev_ph, fade_dur)
             self.state = chosen
             self._rebuild_state_path(chosen)
             self.switched = True
             self.switches += 1
             self.state_time = 0
             ref st = self.graph.states[chosen]
-            if st.reset_time or st.clip >= 0 or st.blend_node >= 0:
+            if st.reset_time:
                 self.clip_time = 0
                 self.prev_clip_time = 0
                 restart_clock = True
@@ -883,9 +1232,33 @@ struct Animator(Copyable, Movable):
                 restart_clock = False
             self.match_clip = -1
         self.advance(safe_dt, restart_clock)
+        self.crossfade.advance(safe_dt)
         var out = Pose()
         swap(out, self.pose)
         self.evaluate_base(model, out, 0)
+        # Blend active outgoing crossfade stack slots when crossfade mode is enabled
+        if self.crossfade.enabled:
+            var cf_pose = Pose()
+            swap(cf_pose, self._cf_pose)
+            for cfi in range(len(self.crossfade.slots)):
+                var sl = self.crossfade.slots[cfi]
+                if not sl.active or sl.weight <= Float32(1.0e-4):
+                    continue
+                if sl.state_idx >= 0 and sl.state_idx < len(self.graph.states):
+                    var s_clip = self.graph.states[sl.state_idx].clip
+                    var s_bn = self.graph.states[sl.state_idx].blend_node
+                    if s_bn >= 0:
+                        self._evaluate_blend_node(model, s_bn, Float32(0.0), cf_pose, 0, sl.clip_time)
+                        blend_into(out, cf_pose, sl.weight * Float32(0.5))
+                    elif s_clip >= 0 and s_clip < len(self.clips):
+                        var t_cf = sl.clip_time
+                        if self.clips[s_clip].loop and self.clips[s_clip].duration > Float32(1.0e-5):
+                            t_cf = wrap_time(t_cf, self.clips[s_clip].duration)
+                        else:
+                            t_cf = max(Float32(0.0), min(t_cf, self.clips[s_clip].duration))
+                        sample_pose(model, s_clip, t_cf, cf_pose)
+                        blend_into(out, cf_pose, sl.weight * Float32(0.5))
+            swap(cf_pose, self._cf_pose)
         swap(out, self.pose)
         self.root_motion(model, restart_clock)
         self.update_layers(safe_dt)
@@ -1298,7 +1671,13 @@ struct Animator(Copyable, Movable):
             var raw_yaw = Float32(0.0)
             var handled = False
 
-            if active_clip >= 0 and active_clip < len(model.animations) and st.clip >= 0:
+            if st.blend_node >= 0 and st.blend_node < len(self.graph.blend_nodes):
+                var bn_rm = self._extract_blend_node_root_motion(model, st.blend_node, 0)
+                if bn_rm[2]:
+                    raw_delta = bn_rm[0]
+                    raw_yaw = bn_rm[1]
+                    handled = True
+            elif active_clip >= 0 and active_clip < len(model.animations) and st.clip >= 0:
                 var extracted = extract_root_motion(
                     model,
                     active_clip,
@@ -1565,7 +1944,13 @@ struct Animator(Copyable, Movable):
             ref layer = self.graph.layers[index]
             if w <= 0.001 or not layer.additive:
                 continue
-            sample_pose(model, layer.clip, self.layers[index].time, self.scratch)
+            if layer.blend_node >= 0 and layer.blend_node < len(self.graph.blend_nodes):
+                var sc = Pose()
+                swap(sc, self.scratch)
+                self._evaluate_blend_node(model, layer.blend_node, Float32(0.0), sc, 0, self.layers[index].time)
+                swap(sc, self.scratch)
+            else:
+                sample_pose(model, layer.clip, self.layers[index].time, self.scratch)
             if index < len(self.layer_refs) and self.layer_refs[index].count() == len(model.nodes):
                 if layer.mask >= 0:
                     add_additive(self.pose, self.scratch, self.layer_refs[index], self.masks[layer.mask], w)

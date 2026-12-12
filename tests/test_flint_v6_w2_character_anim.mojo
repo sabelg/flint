@@ -16,7 +16,8 @@ from std.collections import Dict, List
 from std.math import abs, cos, isfinite, sin, sqrt
 from std.testing import assert_equal, assert_false, assert_true
 
-from flint.anim.animator import Animator
+from flint.anim.animator import Animator, CrossfadeStack
+from flint.anim.apparel_transfer import weld_uv_seam_weights
 from flint.anim.choreography import MotionWarpTarget, warp_placement_to_target
 from flint.anim.correctives import Correctives, PostIkDeformationStack, RbfPoseDriver
 from flint.anim.facial import (
@@ -29,6 +30,7 @@ from flint.anim.facial import (
     VISEME_OH,
     FacialRigComponent,
     VisemeCue,
+    VoiceMorphStream,
     arkit_blendshape_names,
 )
 from flint.anim.flanim_ecs import (
@@ -47,17 +49,20 @@ from flint.anim.flrig import (
     FrigIkChainDef,
     FrigJointDef,
     FrigRigDef,
+    apply_flrig_v2_to_model_and_ik,
     load_flrig_bytes,
     save_flrig_bytes,
 )
 from flint.anim.geodesic_rig import (
     CONSTRAINT_DISTANCE,
     RigBoneSegment,
+    WindingBvh,
     bind_mesh_geodesic_voxel,
     solid_angle_winding_number,
 )
 from flint.anim.graph import (
     AnimGraphDef,
+    BLEND_NODE_STATE_MACHINE,
     BlendNodeDef,
     BlendSample2DDef,
     BlendSpace2DDef,
@@ -71,7 +76,7 @@ from flint.anim.graph import (
 )
 from flint.anim.helper_joints import HELPER_HALF, HelperJoints
 from flint.anim.inertialize import InertializeScalar, halflife_to_bollo_duration
-from flint.anim.sync import ClipInfo
+from flint.anim.sync import ClipEventInfo, ClipInfo
 from flint.anim.jacobian_ik import (
     FullBodyIkSolver,
     IkChain,
@@ -92,10 +97,13 @@ from flint.anim.mocap_types import (
     soma77_skeleton,
 )
 from flint.anim.motion_matching import (
+    MM_BACKEND_MM_DB,
     MotionDatabase,
     MotionFeature,
+    MotionMatchingComponent,
     MotionMatchingController,
 )
+from flint.anim.physical_anim import PhysicalAnimator
 from flint.anim.plugin import (
     AnimAssetCache,
     AnimPlugin,
@@ -104,18 +112,23 @@ from flint.anim.plugin import (
     SkeletonComponent,
     register_anim_codecs,
 )
+from flint.anim.procedural import FootPlantSolver, Placement
+from flint.anim.retarget_ik import RetargetSkeleton, match_finger_extra
+from flint.anim.spring_bones import DirectSpringCapsuleCollider, DirectSpringChain
 from flint.app.engine_app import AppConfig, EngineApp
+from flint.core.serial import BlobReader, BlobWriter
 from flint.physics.world import PhysicsWorld
+from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.anim.pose import Inertializer, Pose, SkeletonInstance
-from flint.anim.procedural import Placement
 from flint.anim.ragdoll import ArticulatedRagdoll
 from flint.anim.rig_pipe import eval_rig_pipe_with_mesh
-from flint.anim.skinning import SKIN_COR, SKIN_MAX_INFLUENCES
-from flint.anim.soma_retarget import IkRetargetConfig, ik_retarget
+from flint.anim.skinning import SKIN_COR, SKIN_MAX_INFLUENCES, compute_cor_n, skin_mesh_n
+from flint.anim.soma_retarget import IkRetargetConfig, ik_retarget, retarget_soma_unified
 from flint.assets.model import (
     NativeAnimation,
     NativeChannel,
+    NativeMesh,
     NativeModel,
     NativeNode,
     NativeSkin,
@@ -1101,6 +1114,203 @@ def test_round2_anim_runtime_closure() raises:
     assert_equal(kc.num_tokens, 3)
 
 
+def test_round3_v7_character_anim_cutover() raises:
+    print("  [6/6] Round 3 v7 Cutover: Codecs, CrossfadeStack, Sub-SM, 6-DOF DLS IK, 8-Weight CoR, WindingBvh & Bridges...")
+
+    # 1. FullBodyIkComponent & PostIkDeformationComponent registered in register_anim_codecs + binary roundtrip
+    var reg = ComponentRegistry()
+    register_anim_codecs(reg)
+    assert_true(reg.find_by_name("FullBodyIkComponent") >= 0)
+    assert_true(reg.find_by_name("PostIkDeformationComponent") >= 0)
+    var fb_c = FullBodyIkComponent()
+    fb_c.enabled = True
+    fb_c.solver.damping = Float32(0.08)
+    var fbw = BlobWriter()
+    fb_c.write_bin(fbw)
+    var fbr = BlobReader(fbw.data.copy())
+    var fb_c2 = FullBodyIkComponent.read_bin(fbr, FullBodyIkComponent.SCHEMA_VERSION)
+    assert_true(fb_c2.enabled and abs(fb_c2.solver.damping - Float32(0.08)) < Float32(1.0e-5))
+
+    var pi_c = PostIkDeformationComponent()
+    pi_c.enabled = True
+    var piw = BlobWriter()
+    pi_c.write_bin(piw)
+    var pir = BlobReader(piw.data.copy())
+    var pi_c2 = PostIkDeformationComponent.read_bin(pir, PostIkDeformationComponent.SCHEMA_VERSION)
+    assert_true(pi_c2.enabled)
+
+    # 2. Animator reset_time=False fix, CrossfadeStack, BLEND_NODE_STATE_MACHINE & BlendNodeDef passed_events
+    var rm = _make_test_humanoid_model()
+    rm.animations.append(_make_simple_clip("c0", 1, Float32(0.90), Float32(1.00)))
+    rm.animations.append(_make_simple_clip("c1", 1, Float32(0.95), Float32(1.10)))
+    var g = AnimGraphDef()
+    g.params.append("go")
+    var bn_c0 = g.add_blend_node(BlendNodeDef.clip_node(0, rate=Float32(1.0), loop=True))
+    var bn_sub = BlendNodeDef()
+    bn_sub.kind = BLEND_NODE_STATE_MACHINE
+    bn_sub.child_a = 0
+    var bn_sm = g.add_blend_node(bn_sub^)
+    var st0 = StateDef()
+    st0.name = "A"
+    st0.clip = 0
+    st0.blend_node = bn_c0
+    st0.reset_time = False
+    var st1 = StateDef()
+    st1.name = "B"
+    st1.clip = 1
+    st1.blend_node = -1
+    st1.reset_time = False
+    var st2 = StateDef()
+    st2.name = "SubSM"
+    st2.clip = -1
+    st2.blend_node = bn_sm
+    st2.reset_time = False
+    g.states.append(st0^)
+    g.states.append(st1^)
+    g.states.append(st2^)
+    _ = g.add_directed_transition(0, 1, Float32(0.15), [Condition(0, OP_GT, Float32(0.5))], False, Float32(0.0), True, 1)
+    _ = g.add_directed_transition(1, 2, Float32(0.15), [Condition(0, OP_GT, Float32(1.5))], False, Float32(0.0), True, 1)
+
+    var clips = List[ClipInfo]()
+    var ci0 = ClipInfo("c0", Float32(1.0), True, Float32(1.0))
+    ci0.events.append(ClipEventInfo("step_hit", "left", Float32(0.08)))
+    clips.append(ci0^)
+    clips.append(ClipInfo("c1", Float32(1.0), True, Float32(1.0)))
+
+    var anim = Animator()
+    anim.configure(g, clips)
+    anim.crossfade = CrossfadeStack(enabled=True)
+    anim.update(rm, 7, Float32(0.12))
+    assert_true(len(anim.events) >= 1, "BlendNodeDef clip leaf must emit passed_events")
+    var t_before_hop = anim.clip_time
+    assert_true(t_before_hop > Float32(0.10))
+    anim.set(0, Float32(1.0))
+    anim.update(rm, 7, Float32(0.04))
+    assert_equal(anim.state, 1)
+    assert_true(anim.clip_time >= t_before_hop, "StateDef.reset_time=False must preserve clip_time on transition")
+    assert_true(anim.crossfade.active_count() >= 1, "CrossfadeStack must track outgoing state slot")
+    anim.set(0, Float32(2.0))
+    anim.update(rm, 7, Float32(0.04))
+    assert_equal(anim.state, 2)
+    assert_true(isfinite(anim.pose.t[1].y), "BLEND_NODE_STATE_MACHINE must evaluate valid sub-SM pose")
+
+    # 3. MotionMatchingComponent zero double-tick + stride_warp_scale
+    var mm_comp = MotionMatchingComponent()
+    mm_comp.backend = MM_BACKEND_MM_DB
+    mm_comp.controller.stride_warp_scale = Float32(1.15)
+    assert_true(abs(mm_comp.controller.stride_warp_scale - Float32(1.15)) < Float32(1.0e-5))
+
+    # 4. FullBodyIkSolver hinge JointConeLimit.make_hinge + pole hint + 6-DOF DLS
+    var hlim = JointConeLimit.make_hinge(1, Vec3(1.0, 0.0, 0.0), Float32(0.0), Float32(120.0))
+    assert_true(hlim.is_hinge)
+    var eff = IkEffectorTarget(2, 0, Vec3(0.0, 0.8, 0.3), Float32(1.0), Quat.identity(), Float32(0.0), Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 0.0), Float32(0.0), False, True, Vec3(0.0, 0.8, 1.0), Float32(0.5))
+    var effs = List[IkEffectorTarget]()
+    effs.append(eff)
+    var fbik = FullBodyIkSolver()
+    fbik.add_joint_limit(hlim)
+    var sk = SkeletonInstance()
+    sk.reset_to_rest(rm)
+    _ = fbik.solve(sk, rm, effs)
+    assert_true(isfinite(sk.pose.r[1].w))
+
+    # 5. 8-influence compute_cor_n & skin_mesh_n with SKIN_COR
+    var pos_box: List[Float32] = [
+        Float32(0.0), 0.0, 0.0, Float32(1.0), 0.0, 0.0, Float32(0.0), 1.0, 0.0,
+    ]
+    var idx_box: List[Int] = [0, 1, 2]
+    var j8 = List[UInt16](length=3 * 8, fill=UInt16(0))
+    var w8 = List[Float32](length=3 * 8, fill=Float32(0.0))
+    for v in range(3):
+        w8[v * 8 + 0] = Float32(0.5)
+        w8[v * 8 + 1] = Float32(0.25)
+        w8[v * 8 + 2] = Float32(0.15)
+        w8[v * 8 + 3] = Float32(0.05)
+        w8[v * 8 + 4] = Float32(0.05)
+        j8[v * 8 + 1] = UInt16(1)
+    var cor8 = compute_cor_n(pos_box, idx_box, j8, w8, influences_per_vertex=8)
+    assert_equal(len(cor8), 9)
+    assert_true(isfinite(cor8[0]) and isfinite(cor8[8]))
+    assert_equal(SKIN_MAX_INFLUENCES, 8)
+    var sk_out = skin_mesh_n(rm, 0, SKIN_COR, j8, w8, influences_per_vertex=8) if len(rm.meshes) > 0 else List[Float32]()
+    _ = len(sk_out)
+
+    # 6. WindingBvh accuracy vs brute-force solid_angle_winding_number on closed tetrahedron
+    var tet_p: List[Float32] = [
+        Float32(-1.0), -1.0, -1.0,
+        Float32(1.0), -1.0, 1.0,
+        Float32(1.0), 1.0, -1.0,
+        Float32(-1.0), 1.0, 1.0,
+    ]
+    var tet_i: List[Int] = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
+    var wbvh = WindingBvh.build(tet_p, tet_i)
+    var w_exact = solid_angle_winding_number(Vec3(0.0, 0.0, 0.0), tet_p, tet_i)
+    var w_fast = wbvh.eval_winding(Vec3(0.0, 0.0, 0.0))
+    assert_true(abs(w_fast - w_exact) < Float32(0.15) and abs(w_fast) > Float32(0.5))
+
+    # 7. .flrig v2 consumer apply_flrig_v2_to_model_and_ik
+    var frig = FrigRigDef("v7_rig")
+    var jdef = FrigJointDef()
+    jdef.name = rm.nodes[1].name
+    jdef.has_dof_limits = True
+    jdef.swing_x_rad = Float32(0.8)
+    jdef.swing_z_rad = Float32(0.8)
+    jdef.twist_min_rad = Float32(-0.5)
+    jdef.twist_max_rad = Float32(0.5)
+    frig.joints.append(jdef^)
+    var fp_solver = FootPlantSolver()
+    var fbik2 = FullBodyIkSolver()
+    var applied = apply_flrig_v2_to_model_and_ik(frig, rm, fbik2, fp_solver)
+    assert_true(applied[1] >= 1, ".flrig v2 consumer must register DOF cone limits onto FullBodyIkSolver")
+
+    # 8. VoiceMorphStream PCM + Audio2Face ARKit-52 bridge
+    var vms = VoiceMorphStream(voice_id=3, sample_rate=16000)
+    var pcm = List[Float32](length=256, fill=Float32(0.35))
+    vms.push_pcm(pcm)
+    assert_equal(len(vms.pcm_ring), 256)
+    var a2f = List[Float32](length=ARKIT_BLENDSHAPE_COUNT, fill=Float32(0.0))
+    a2f[ARKIT_JAW_OPEN] = Float32(0.72)
+    vms.push_a2f_arkit_frame(a2f, Float32(0.9))
+    assert_true(vms.has_a2f_frame and abs(vms.a2f_arkit_frame[ARKIT_JAW_OPEN] - Float32(0.72)) < Float32(1.0e-5))
+
+    # 9. retarget_ik.match_finger_extra + soma_retarget.retarget_soma_unified
+    var rsk_s = RetargetSkeleton()
+    var rsk_d = RetargetSkeleton()
+    var f_extra = match_finger_extra(rsk_s, rsk_d)
+    assert_equal(len(f_extra), 0)
+    var _has_uni = retarget_soma_unified
+    _ = _has_uni
+
+    # 10. DirectSpringCapsuleCollider + max_cone_angle_rad angular cone limit
+    var sp_offsets: List[Vec3] = [Vec3(0.0, -0.25, 0.0), Vec3(0.0, -0.25, 0.0)]
+    var schain = DirectSpringChain(sp_offsets, max_cone_angle_rad=Float32(0.45))
+    schain.capsule_colliders.append(DirectSpringCapsuleCollider(Vec3(0.0, 0.0, 0.0), Vec3(0.0, -0.4, 0.0), Float32(0.08)))
+    schain.step(Float32(1.0 / 60.0), Vec3(0.0, 1.5, 0.0), Quat.identity(), Vec3(12.0, 0.0, 0.0))
+    assert_true(isfinite(schain.tails[0].x))
+
+    # 11. apparel_transfer.weld_uv_seam_weights
+    var amesh = NativeMesh()
+    amesh.positions = [
+        Float32(0.0), 0.0, 0.0,
+        Float32(0.0), 0.0, 0.0,
+    ]
+    amesh.joints = [UInt16(0), UInt16(1), UInt16(0), UInt16(0), UInt16(0), UInt16(1), UInt16(0), UInt16(0)]
+    amesh.weights = [Float32(0.8), 0.2, 0.0, 0.0, Float32(0.4), 0.6, 0.0, 0.0]
+    var welded = weld_uv_seam_weights(amesh)
+    assert_true(welded >= 1)
+    assert_true(abs(amesh.weights[0] - amesh.weights[4]) < Float32(1.0e-5))
+
+    # 12. PhysicalAnimator.update_world two-way PhysicsWorld hosting
+    var pa = PhysicalAnimator()
+    var pa_pw = PhysicsWorld()
+    var pa_sk = SkeletonInstance()
+    pa_sk.reset_to_rest(rm)
+    var pa_pl = Placement(Vec3(0.0, 1.0, 0.0), Vec3(1.0, 1.0, 1.0), Float32(0.0))
+    var pa_pose = Pose()
+    pa_pose.rest(rm)
+    pa.update_world(pa_pw, pa_sk, pa_pl, rm, pa_pose, Float32(1.0 / 60.0))
+    assert_true(isfinite(pa_pl.position.y))
+
+
 def main() raises:
     print("Running Flint v6 Wave 2 — Initiative #8 Character Stack Verification Suite...")
     test_pillar1_hsm_blend_nodes_and_bollo_morphs()
@@ -1108,4 +1318,5 @@ def main() raises:
     test_pillar3_post_ik_facial_and_compute_skinning()
     test_pillar4_flrig_v2_geodesic_ik_retarget_kimodo_amp()
     test_round2_anim_runtime_closure()
-    print("[PASS] test_flint_v6_w2_character_anim (all 5 suites verified)")
+    test_round3_v7_character_anim_cutover()
+    print("[PASS] test_flint_v6_w2_character_anim (all 6 suites verified)")

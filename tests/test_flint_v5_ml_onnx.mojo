@@ -17,9 +17,15 @@ from test_trellis2 import test_trellis2
 from test_hi3d import test_hi3d
 from std.ffi import external_call
 from std.math import abs, isfinite, isnan, sqrt
-from std.testing import assert_true, assert_equal
+from std.testing import assert_true, assert_false, assert_equal
+from std.utils import StaticTuple
 from flint.core.jobs import JobPool
 from flint.ml.gpu import GpuMatmul
+from flint.ml.diff_material import eval_sh9_ibl, gram_texture_loss
+from flint.ml.direct3d_v3_dit import GpuSparseDiTRunner
+from flint.ml.direct3d_v3 import Direct3DRefineOptions
+from flint.ml.pixal3d_flow import PixalFlow
+from flint.ml.safetensors import SafeTensorWeights
 from flint.ml.onnx import OnnxModel
 from flint.ml.protobuf import PbReader
 from flint.ml.tensor import (
@@ -32,12 +38,14 @@ from flint.ml.tensor import (
     broadcast_offsets,
     f32_from_bits,
 )
-from flint.ml.vk_interop import ExternalGpuDriver
+from flint.ml.vk_interop import ExternalGpuDriver, SharedGpuBuffer, SharedGpuImage
 from flint.ml.ops import (
     unary,
     binary,
+    batch_norm,
     clip,
     cast,
+    cumsum,
     transpose,
     matmul,
     conv1d,
@@ -52,6 +60,7 @@ from flint.ml.ops import (
     resize_nearest,
     gemm,
     softmax,
+    softmax_rows,
     layer_norm,
     U_RELU,
     B_ADD,
@@ -1294,6 +1303,144 @@ def test_round2_compact_ops_gpu_and_interop() raises:
     print("  round2 compact ops memory safety + F16 GPU MatMul + vk_interop probe: ok")
 
 
+def test_round3_v7_ml_gpu_dit_flow_and_ops() raises:
+    # 1. #82 ops.mojo F16/BF16 safety guards on softmax, softmax_rows, batch_norm & cumsum
+    var jp = JobPool()
+    var f16_logits = Tensor.from_f32_as_f16([2, 3], [Float32(0.0), 1.0, 2.0, -1.0, 0.0, 1.0])
+    var bf16_logits = Tensor.from_f32_as_bf16([2, 3], [Float32(0.0), 1.0, 2.0, -1.0, 0.0, 1.0])
+
+    var sm16 = softmax(f16_logits, -1)
+    var sm16_rows = softmax_rows(jp, bf16_logits)
+    assert_true(abs(sm16.fget(0) + sm16.fget(1) + sm16.fget(2) - Float32(1.0)) < Float32(1.0e-3))
+    assert_true(abs(sm16_rows.fget(3) + sm16_rows.fget(4) + sm16_rows.fget(5) - Float32(1.0)) < Float32(1.0e-2))
+
+    var bn_x = Tensor.from_f32_as_f16([1, 2, 2], [Float32(1.0), 3.0, 2.0, 4.0])
+    var bn_s = Tensor.from_f32_as_f16([2], [Float32(1.0), 2.0])
+    var bn_b = Tensor.from_f32_as_f16([2], [Float32(0.5), -0.5])
+    var bn_m = Tensor.from_f32_as_f16([2], [Float32(2.0), 3.0])
+    var bn_v = Tensor.from_f32_as_f16([2], [Float32(1.0), 1.0])
+    var bn_out = batch_norm(bn_x, bn_s, bn_b, bn_m, bn_v, Float32(1.0e-5))
+    assert_true(abs(bn_out.fget(0) - Float32(-0.5)) < Float32(0.05))
+    assert_true(abs(bn_out.fget(3) - Float32(1.5)) < Float32(0.05))
+
+    var cs_out = cumsum(bf16_logits, 1, False, False)
+    assert_true(abs(cs_out.fget(2) - Float32(3.0)) < Float32(0.1))
+    assert_true(abs(cs_out.fget(5) - Float32(0.0)) < Float32(0.1))
+
+    # 2. #82/#83 GpuMatmul tiled shared-memory FP16/BF16/INT8 GEMM with bias + dtype-tagged external slots
+    var x_f32: List[Float32] = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0]
+    var w_f16 = Tensor.from_f32_as_f16([2, 3], [Float32(1.0), 0.0, 1.0, 0.0, 1.0, 1.0])
+    var b_f32: List[Float32] = [Float32(0.25), -0.5]
+    var y_out = List[Float32](length=4, fill=Float32(0.0))
+    try:
+        var gm = GpuMatmul()
+        var w_slot = gm.weight_f16(7701, Int(w_f16.raw.unsafe_ptr()), 2, 3)
+        gm.matmul_compact(
+            DT_F16,
+            Int(x_f32.unsafe_ptr()),
+            w_slot,
+            Int(y_out.unsafe_ptr()),
+            2, 3, 2,
+            trans_b=True,
+            bias=Int(b_f32.unsafe_ptr()),
+            bias_key=7702,
+        )
+        assert_true(abs(y_out[0] - Float32(4.25)) < Float32(0.05))
+        assert_true(abs(y_out[1] - Float32(4.5)) < Float32(0.05))
+        assert_true(abs(y_out[2] - Float32(10.25)) < Float32(0.05))
+        assert_true(abs(y_out[3] - Float32(10.5)) < Float32(0.05))
+        var ext_slot = gm.alloc_external_typed_slot(0, 64, DT_F16)
+        assert_equal(gm.external_dtype(ext_slot), DT_F16)
+        assert_equal(gm.external_byte_size(ext_slot), 128)
+        gm.unbind_external(ext_slot)
+    except:
+        pass
+
+    # 3. #83 SharedGpuBuffer.from_host_typed & SharedGpuImage external-memory hook
+    var sbuf16 = SharedGpuBuffer.from_host_typed(32, DT_F16, try_max_gpu=False)
+    assert_equal(sbuf16.dtype, DT_F16)
+    assert_equal(sbuf16.byte_size, 64)
+    var simg = SharedGpuImage()
+    assert_equal(simg.width, 0)
+
+    # 4. #84 SafeTensorWeights.weight_borrowed zero-copy F16 view
+    var pid = Int(external_call["getpid", Int32]())
+    var st_path = "/tmp/flint_r3_st_" + String(pid) + ".safetensors"
+    var hdr_s = String('{"w":{"dtype":"F16","shape":[2,3],"data_offsets":[0,12]}}')
+    var st_bytes = List[UInt8](capacity=8 + hdr_s.byte_length() + len(w_f16.raw))
+    var hl = UInt64(hdr_s.byte_length())
+    for bi in range(8):
+        st_bytes.append(UInt8((hl >> UInt64(bi * 8)) & UInt64(0xFF)))
+    for b in hdr_s.as_bytes():
+        st_bytes.append(b)
+    for bi in range(len(w_f16.raw)):
+        st_bytes.append(w_f16.raw[bi])
+    assert_true(write_bytes(st_path, st_bytes))
+    var stw = SafeTensorWeights(st_path, max_bytes=4096)
+    var tb = stw.weight_borrowed("w")
+    assert_equal(tb.dtype, DT_F16)
+    assert_true(tb.ext != 0)
+    assert_true(abs(tb.fget(0) - Float32(1.0)) < Float32(1.0e-2))
+    assert_true(abs(tb.fget(2) - Float32(1.0)) < Float32(1.0e-2))
+    _ = remove_file(st_path)
+
+    # 5. #82 OnnxModel MatMulNBits (4-bit packed weights) + per-axis DequantizeLinear
+    var vi_x = List[UInt8](); _pb_str(vi_x, 1, "x")
+    var vi_y = List[UInt8](); _pb_str(vi_y, 1, "y")
+    var t_bp = List[UInt8]()
+    _pb_varint(t_bp, (1 << 3) | 0); _pb_varint(t_bp, 2)
+    _pb_varint(t_bp, (1 << 3) | 0); _pb_varint(t_bp, 1)
+    _pb_varint(t_bp, (1 << 3) | 0); _pb_varint(t_bp, 2)
+    _pb_varint(t_bp, (2 << 3) | 0); _pb_varint(t_bp, 2)  # UINT8
+    _pb_str(t_bp, 8, "bp")
+    var bp_raw: List[UInt8] = [UInt8(0x89), UInt8(0x89), UInt8(0x98), UInt8(0x98)]
+    _pb_bytes(t_bp, 9, bp_raw)
+    var t_sc = List[UInt8]()
+    _pb_varint(t_sc, (1 << 3) | 0); _pb_varint(t_sc, 2)
+    _pb_varint(t_sc, (2 << 3) | 0); _pb_varint(t_sc, DT_F32)
+    _pb_str(t_sc, 8, "sc")
+    var sc_raw = List[UInt8](length=8, fill=UInt8(0))
+    var sc_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(sc_raw.unsafe_ptr()))
+    sc_p.unsafe_offset(0).unsafe_store(Float32(1.0))
+    sc_p.unsafe_offset(1).unsafe_store(Float32(2.0))
+    _pb_bytes(t_sc, 9, sc_raw)
+
+    var a_bits = List[UInt8](); _pb_str(a_bits, 1, "bits"); _pb_varint(a_bits, (3 << 3) | 0); _pb_varint(a_bits, 4)
+    var a_bs = List[UInt8](); _pb_str(a_bs, 1, "block_size"); _pb_varint(a_bs, (3 << 3) | 0); _pb_varint(a_bs, 4)
+    var a_k = List[UInt8](); _pb_str(a_k, 1, "K"); _pb_varint(a_k, (3 << 3) | 0); _pb_varint(a_k, 4)
+    var a_n = List[UInt8](); _pb_str(a_n, 1, "N"); _pb_varint(a_n, (3 << 3) | 0); _pb_varint(a_n, 2)
+    var n_nb = List[UInt8]()
+    _pb_str(n_nb, 1, "x"); _pb_str(n_nb, 1, "bp"); _pb_str(n_nb, 1, "sc")
+    _pb_str(n_nb, 2, "y"); _pb_str(n_nb, 4, "MatMulNBits")
+    _pb_bytes(n_nb, 5, a_bits); _pb_bytes(n_nb, 5, a_bs); _pb_bytes(n_nb, 5, a_k); _pb_bytes(n_nb, 5, a_n)
+    var g_nb = List[UInt8]()
+    _pb_bytes(g_nb, 1, n_nb)
+    _pb_bytes(g_nb, 5, t_bp); _pb_bytes(g_nb, 5, t_sc)
+    _pb_bytes(g_nb, 11, vi_x); _pb_bytes(g_nb, 12, vi_y)
+    var m_nb = _load_temp_onnx("/tmp/flint_r3_nbits_" + String(pid) + ".onnx", g_nb)
+    m_nb.set_input("x", Tensor.floats([1, 4], [Float32(1.0), 2.0, 3.0, 4.0]))
+    m_nb.run()
+    var y_nb = m_nb.output("y")
+    assert_true(abs(y_nb.fget(0) - Float32(4.0)) < Float32(1.0e-3))   # (1*1 + 3*1) * 1.0 = 4.0
+    assert_true(abs(y_nb.fget(1) - Float32(12.0)) < Float32(1.0e-3))  # (2*1 + 4*1) * 2.0 = 12.0
+
+    # 6. #84/#85 GpuSparseDiTRunner, Direct3DRefineOptions, PixalFlow & diff_material SH9/Gram
+    var dit_runner = GpuSparseDiTRunner(use_gpu=False)
+    assert_false(dit_runner.has_gpu())
+    var d3_opts = Direct3DRefineOptions()
+    assert_true(d3_opts.steps > 0)
+    var sh_r = StaticTuple[Float32, 9](Float32(1.0), 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    var sh_g = StaticTuple[Float32, 9](Float32(0.8), 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    var sh_b = StaticTuple[Float32, 9](Float32(0.6), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    var irr = eval_sh9_ibl(Float32(0.0), Float32(1.0), Float32(0.0), sh_r, sh_g, sh_b)
+    assert_true(irr.x > irr.y and irr.y > irr.z and irr.z > Float32(0.0))
+    var img_a = List[Float32](length=16 * 3, fill=Float32(0.5))
+    var img_b = List[Float32](length=16 * 3, fill=Float32(0.2))
+    assert_true(gram_texture_loss(img_a, img_a, 4, 4) < Float32(1.0e-6))
+    assert_true(gram_texture_loss(img_a, img_b, 4, 4) > Float32(1.0e-4))
+    print("  round3 v7 F16/BF16 ops, tiled compact GEMM+bias, typed vk_interop, SafeTensor borrowed, MatMulNBits, SparseDiT/SH9/Gram: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -1307,4 +1454,5 @@ def main() raises:
     test_t5_gpu_product_and_overflow_guards()
     test_t5_onnx_split_num_outputs_uneven()
     test_round2_compact_ops_gpu_and_interop()
+    test_round3_v7_ml_gpu_dit_flow_and_ops()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

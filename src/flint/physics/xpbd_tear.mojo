@@ -1446,7 +1446,11 @@ struct TetMesh(Copyable, Movable):
     var damping: Float32
     var floor_y: Float32
     var friction: Float32
+    var plastic_yield: Float32       # > 0 enables ductile rest-shape creep when deviatoric strain > plastic_yield
+    var plastic_creep: Float32       # blend rate in [0, 1] per substep for ductile deformation
+    var enable_vertex_split: Bool    # splits broken tet vertices when tearing
     var torn_tets: Int
+    var split_vertices: Int
     var steps_run: Int
 
     def __init__(out self):
@@ -1460,7 +1464,11 @@ struct TetMesh(Copyable, Movable):
         self.damping = Float32(0.6)
         self.floor_y = Float32(0.0)
         self.friction = Float32(0.45)
+        self.plastic_yield = Float32(0.0)
+        self.plastic_creep = Float32(0.15)
+        self.enable_vertex_split = True
         self.torn_tets = 0
+        self.split_vertices = 0
         self.steps_run = 0
 
     def add_vertex(mut self, pos: Vec3, inv_mass: Float32 = 1.0) -> Int:
@@ -1608,7 +1616,37 @@ struct TetMesh(Copyable, Movable):
         if t.tear_strain > Float32(0.0) and c_d > t.tear_strain:
             t.broken = True
             self.torn_tets += 1
+            if self.enable_vertex_split:
+                # Duplicate the most-strained vertex (p3) so fractured fragments separate cleanly
+                var old_idx = t.i3
+                var new_idx = len(self.position)
+                var split_im = self.inv_mass[old_idx] * Float32(2.0) if self.inv_mass[old_idx] > Float32(0.0) else Float32(0.0)
+                if split_im > Float32(0.0):
+                    self.inv_mass[old_idx] = split_im
+                self.position.append(self.position[old_idx])
+                self.previous.append(self.previous[old_idx])
+                self.velocity.append(self.velocity[old_idx])
+                self.inv_mass.append(split_im)
+                t.i3 = new_idx
+                self.split_vertices += 1
             return
+
+        # Optional ductile plasticity: permanently relax rest shape Dm_inv toward deformed shape Ds
+        if self.plastic_yield > Float32(0.0) and c_d > self.plastic_yield:
+            var cur_inv = _mat3_inv_cols(d0, d1, d2)
+            if cur_inv[0] and cur_inv[1] > Float32(1.0e-6):
+                var alpha_p = max(Float32(0.0), min(Float32(0.5), self.plastic_creep))
+                var omt_p = Float32(1.0) - alpha_p
+                var next_dm = t.dm_inv
+                for k in range(9):
+                    next_dm[k] = omt_p * t.dm_inv[k] + alpha_p * cur_inv[2][k]
+                t.dm_inv = next_dm
+                dm = next_dm
+                f0 = d0 * dm[0] + d1 * dm[3] + d2 * dm[6]
+                f1 = d0 * dm[1] + d1 * dm[4] + d2 * dm[7]
+                f2 = d0 * dm[2] + d1 * dm[5] + d2 * dm[8]
+                r2 = f0.length_squared() + f1.length_squared() + f2.length_squared()
+                c_d = sqrt(max(Float32(1.0e-10), r2))
 
         # Gradient of C_D wrt F is (1/c_d) * F; push through Dm_inv^T to vertices p1,p2,p3,p0
         var inv_cd = Float32(1.0) / c_d
@@ -1717,3 +1755,73 @@ struct TetMesh(Copyable, Movable):
         var empty_bodies = SolverBodies()
         for sub in range(n_sub):
             self.step_substep(h, Float32(sub) * h, empty_colliders, empty_bodies, iterations)
+
+    def to_native_mesh(self, name: String = "tet_softbody") -> NativeMesh:
+        """Extracts outward-oriented boundary triangles of all intact tetrahedra into a
+        render-ready `NativeMesh` with smooth vertex normals."""
+        var mesh = NativeMesh(name)
+        var nv = len(self.position)
+        if nv == 0 or len(self.tets) == 0:
+            return mesh^
+        # Collect all 4 faces per intact tet; interior shared faces appear twice and cancel
+        var f_a = List[Int]()
+        var f_b = List[Int]()
+        var f_c = List[Int]()
+        var f_keys = List[UInt64]()
+        for ti in range(len(self.tets)):
+            ref t = self.tets[ti]
+            if t.broken:
+                continue
+            # 4 outward faces of positively oriented tet (i0, i1, i2, i3)
+            var faces = StaticTuple[StaticTuple[Int, 3], 4](
+                StaticTuple[Int, 3](t.i0, t.i2, t.i1),
+                StaticTuple[Int, 3](t.i0, t.i1, t.i3),
+                StaticTuple[Int, 3](t.i1, t.i2, t.i3),
+                StaticTuple[Int, 3](t.i2, t.i0, t.i3),
+            )
+            comptime for fi in range(4):
+                var a = faces[fi][0]
+                var b = faces[fi][1]
+                var c = faces[fi][2]
+                var s0 = a; var s1 = b; var s2 = c
+                if s0 > s1:
+                    var tmp = s0; s0 = s1; s1 = tmp
+                if s1 > s2:
+                    var tmp = s1; s1 = s2; s2 = tmp
+                if s0 > s1:
+                    var tmp = s0; s0 = s1; s1 = tmp
+                var key = (UInt64(s0) << 42) | (UInt64(s1) << 21) | UInt64(s2)
+                f_a.append(a); f_b.append(b); f_c.append(c); f_keys.append(key)
+
+        var nf = len(f_keys)
+        var is_interior = List[Bool](length=nf, fill=False)
+        for i in range(nf):
+            if is_interior[i]:
+                continue
+            var ki = f_keys[i]
+            for j in range(i + 1, nf):
+                if not is_interior[j] and f_keys[j] == ki:
+                    is_interior[i] = True
+                    is_interior[j] = True
+                    break
+
+        var accum_n = List[Vec3](length=nv, fill=Vec3())
+        for i in range(nf):
+            if is_interior[i]:
+                continue
+            var a = f_a[i]; var b = f_b[i]; var c = f_c[i]
+            mesh.indices.append(UInt32(a))
+            mesh.indices.append(UInt32(b))
+            mesh.indices.append(UInt32(c))
+            var fnrm = (self.position[b] - self.position[a]).cross(self.position[c] - self.position[a])
+            accum_n[a] = accum_n[a] + fnrm
+            accum_n[b] = accum_n[b] + fnrm
+            accum_n[c] = accum_n[c] + fnrm
+
+        for i in range(nv):
+            mesh.positions.append(self.position[i])
+            var n = accum_n[i]
+            var nl2 = n.length_squared()
+            mesh.normals.append(n * (Float32(1.0) / sqrt(nl2)) if nl2 > Float32(1.0e-10) else Vec3(0.0, 1.0, 0.0))
+            mesh.uvs.append(Vec2(self.position[i].x, self.position[i].z))
+        return mesh^

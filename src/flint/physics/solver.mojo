@@ -69,6 +69,13 @@ comptime STAGE_INTEGRATE_POSITIONS: Int = 3
 comptime STAGE_RELAX: Int = 4
 comptime STAGE_RESTITUTION: Int = 5
 comptime STAGE_REFRESH_MASSES: Int = 6
+comptime STAGE_SUBSTEP_HOOK: Int = 7
+
+comptime SubstepHookFn = def(Int, Int, Float32, Float32) thin -> None
+
+
+def _noop_substep_hook(ctx: Int, sbodies_addr: Int, h: Float32, sub_t: Float32):
+    pass
 
 # Lane fields (one value per manifold).
 comptime L_NX: Int = 0
@@ -858,6 +865,9 @@ struct SolverRun(Movable):
     var body_skip_ptr: Int
     var body_skip_count: Int
     var has_body_skip: Bool
+    var substep_hook_fn: SubstepHookFn
+    var substep_hook_ctx: Int
+    var has_substep_hook: Bool
 
     def __init__(out self):
         self.bodies = 0
@@ -885,6 +895,9 @@ struct SolverRun(Movable):
         self.body_skip_ptr = 0
         self.body_skip_count = 0
         self.has_body_skip = False
+        self.substep_hook_fn = _noop_substep_hook
+        self.substep_hook_ctx = 0
+        self.has_substep_hook = False
 
     @always_inline
     def word(self, slot: Int) -> Pointer[Atomic[Int64], origin=MutAnyOrigin]:
@@ -894,6 +907,10 @@ struct SolverRun(Movable):
 
 
 def execute_block(run: SolverRun, stage: SolverStage, block: Int):
+    if stage.kind == STAGE_SUBSTEP_HOOK:
+        if run.has_substep_hook:
+            run.substep_hook_fn(run.substep_hook_ctx, run.bodies, run.h, Float32(stage.first) * run.h)
+        return
     ref bodies = Pointer[SolverBodies, origin=MutAnyOrigin](unsafe_from_address=run.bodies)[unsafe_offset=0]
     ref contacts = Pointer[WideContacts, origin=MutAnyOrigin](unsafe_from_address=run.contacts)[unsafe_offset=0]
     var settings = run.settings
@@ -1249,19 +1266,26 @@ def _condition_supported_mass_ratios(
     joint_rows: List[JointRow] = List[JointRow](),
     s6_sa: List[Int] = List[Int](),
     s6_sb: List[Int] = List[Int](),
+    attach_bodies: List[Int] = List[Int](),
 ) -> List[_SavedBodyMass]:
     """Conditions pinched/supported light bodies under heavy loads (e.g. 1000:1 stacks
-    and articulated/jointed heavy-on-light chains including `SixDofMotorJoint`s) using temporary
-    virtual-mass scaling so Gauss-Seidel converges with < 5 mm sag and zero crush-through,
-    while leaving free mid-air collisions completely unperturbed."""
+    and articulated/jointed/XPBD-attached heavy-on-light chains including `SixDofMotorJoint`s)
+    using temporary virtual-mass scaling so Gauss-Seidel converges with < 5 mm sag and zero
+    crush-through, while leaving free mid-air collisions completely unperturbed."""
     var saved = List[_SavedBodyMass]()
     var n_bodies = bodies.count
     var n_s6 = min(len(s6_sa), len(s6_sb))
-    if n_bodies < 2 or (len(manifolds) + len(joint_rows) + n_s6) < 2:
+    if n_bodies < 2 or (len(manifolds) + len(joint_rows) + n_s6 + len(attach_bodies)) < 2:
         return saved^
 
     var has_support = List[Bool](length=n_bodies, fill=False)
     var sup_dir = List[Vec3](length=n_bodies, fill=Vec3())
+
+    for k in range(len(attach_bodies)):
+        var ab = attach_bodies[k]
+        if ab >= 0 and ab < n_bodies and bodies.inv_mass[ab] > Float32(0.0):
+            has_support[ab] = True
+            sup_dir[ab] = Vec3(0.0, 1.0, 0.0)
 
     for k in range(len(manifolds)):
         ref m = manifolds[k]
@@ -1792,6 +1816,10 @@ def _solve_impl(
     pool_address: Int,
     cpus: List[Bool],
     mut ws: SolverWorkspace,
+    substep_hook_fn: SubstepHookFn = _noop_substep_hook,
+    substep_hook_ctx: Int = 0,
+    has_substep_hook: Bool = False,
+    attach_bodies: List[Int] = List[Int](),
 ) -> SolveResult:
     """Unified Soft-Step solver over loaded bodies, coloured manifolds, coloured standard `Joint`s,
     and coloured `SixDofMotorJoint`s with island-parallel lock-free substep dispatch and live
@@ -1850,7 +1878,9 @@ def _solve_impl(
             s6_a_list.append(s6_sa_ref[k])
             s6_b_list.append(s6_sb_ref[k])
 
-    var saved_masses = _condition_supported_mass_ratios(bodies, manifolds, ws.rows, s6_a_list, s6_b_list)
+    var saved_masses = _condition_supported_mass_ratios(
+        bodies, manifolds, ws.rows, s6_a_list, s6_b_list, attach_bodies
+    )
 
     # Partition dynamic bodies, contacts, joints, and 6-DOF joints into disjoint islands.
     var body_moves = List[Bool](capacity=bodies.count)
@@ -1897,7 +1927,7 @@ def _solve_impl(
 
     var n_small = len(small_islands)
     var n_large = len(large_islands)
-    if not settings.force_serial and n_small > 0 and (n_small >= 2 or n_large > 0):
+    if not settings.force_serial and not has_substep_hook and n_small > 0 and (n_small >= 2 or n_large > 0):
         ws.ensure_island_pool(n_small)
         var ctx = _IslandParallelCtx(
             Int(Pointer(to=bodies)),
@@ -2123,6 +2153,9 @@ def _solve_impl(
     ws.run.has_body_skip = hybrid_used and bodies.count > 0
     ws.run.body_skip_ptr = Int(ws.body_skip_mask.unsafe_ptr()) if ws.run.has_body_skip else 0
     ws.run.body_skip_count = bodies.count if ws.run.has_body_skip else 0
+    ws.run.substep_hook_fn = substep_hook_fn
+    ws.run.substep_hook_ctx = substep_hook_ctx
+    ws.run.has_substep_hook = has_substep_hook
     ws.run.stages.clear()
 
     var body_batches = bodies.padded // LANES
@@ -2143,6 +2176,8 @@ def _solve_impl(
             if kind == STAGE_RELAX:
                 if body_batches > 0:
                     ws.run.stages.append(SolverStage(STAGE_INTEGRATE_POSITIONS, 0, body_batches, body_blocks, False, False))
+                if has_substep_hook:
+                    ws.run.stages.append(SolverStage(STAGE_SUBSTEP_HOOK, substep, 1, 1, True, False))
                 if not settings.relax:
                     continue
             if serial_batches > 0:
@@ -2230,12 +2265,17 @@ def solve_with_workspace(
     pool_address: Int,
     cpus: List[Bool],
     mut ws: SolverWorkspace,
+    substep_hook_fn: SubstepHookFn = _noop_substep_hook,
+    substep_hook_ctx: Int = 0,
+    has_substep_hook: Bool = False,
+    attach_bodies: List[Int] = List[Int](),
 ) -> SolveResult:
     """One tick of the Soft Step reusing a caller-owned `SolverWorkspace`."""
     return _solve_impl(
         bodies, manifolds, joints, joint_rows,
         0, 0, 0, 0, 0, False,
         settings, dt, pool_address, cpus, ws,
+        substep_hook_fn, substep_hook_ctx, has_substep_hook, attach_bodies,
     )
 
 
@@ -2273,6 +2313,10 @@ def solve_with_six_dof_workspace(
     pool_address: Int,
     cpus: List[Bool],
     mut ws: SolverWorkspace,
+    substep_hook_fn: SubstepHookFn = _noop_substep_hook,
+    substep_hook_ctx: Int = 0,
+    has_substep_hook: Bool = False,
+    attach_bodies: List[Int] = List[Int](),
 ) -> SolveResult:
     """One tick of the Soft Step with `SixDofMotorJoint`s reusing a caller-owned `SolverWorkspace`."""
     if not settings.warm_starting:
@@ -2287,6 +2331,7 @@ def solve_with_six_dof_workspace(
         Int(Pointer(to=broken_s6_out)),
         len(s6_indices) > 0,
         settings, dt, pool_address, cpus, ws,
+        substep_hook_fn, substep_hook_ctx, has_substep_hook, attach_bodies,
     )
     _ = len(s6_indices)
     _ = len(s6_sa)

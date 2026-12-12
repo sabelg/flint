@@ -1086,103 +1086,163 @@ def launch_tc_grad_w_dev(
     )
 
 
+comptime _CTILE: Int = 16
+
+
 def _mm_compact_f16_kernel(
     a: FP,
     w_f16: Pointer[Float16, MutAnyOrigin],
     c: FP,
+    bias: FP,
     m: Int32,
     k: Int32,
     n: Int32,
+    has_bias: Int32,
     trans_b: Int32,
+    tiles_n: Int32,
 ):
-    """On-the-fly FP16 weight dequantizing GEMM: C[m,n] = A[m,k] @ W_f16."""
-    var idx = Int(global_idx.x)
-    var total = Int(m) * Int(n)
-    if idx >= total:
-        return
-    var r = idx // Int(n)
-    var col = idx % Int(n)
-    var acc = Float32(0.0)
+    """Tiled 16x16 shared-memory FP16 weight dequantizing GEMM: C[m,n] = A[m,k] @ W_f16 (+ bias)."""
+    var As = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.SHARED]()
+    var Bs = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.SHARED]()
+    var t = Int(thread_idx.x)
+    var tx = t % _CTILE
+    var ty = t // _CTILE
+    var blk = Int(block_idx.x)
+    var bn = blk % Int(tiles_n)
+    var bm = blk // Int(tiles_n)
+    var gr = bm * _CTILE + ty
+    var gc = bn * _CTILE + tx
+    var mm = Int(m)
     var ki = Int(k)
     var ni = Int(n)
-    if trans_b != 0:
-        for kk in range(ki):
-            var av = a.unsafe_offset(r * ki + kk).unsafe_load()
-            var bv = Float32(w_f16.unsafe_offset(col * ki + kk).unsafe_load())
-            acc += av * bv
-    else:
-        for kk in range(ki):
-            var av = a.unsafe_offset(r * ki + kk).unsafe_load()
-            var bv = Float32(w_f16.unsafe_offset(kk * ni + col).unsafe_load())
-            acc += av * bv
-    c.unsafe_offset(idx).unsafe_store(acc)
+    var acc = Float32(0.0)
+    var k0 = 0
+    while k0 < ki:
+        var ak = k0 + tx
+        var av = a.unsafe_offset(gr * ki + ak).unsafe_load() if (gr < mm and ak < ki) else Float32(0.0)
+        As[unsafe_offset=ty * _CTILE + tx] = av
+        var bk = k0 + ty
+        var bv = Float32(0.0)
+        if bk < ki and gc < ni:
+            if trans_b != 0:
+                bv = Float32(w_f16.unsafe_offset(gc * ki + bk).unsafe_load())
+            else:
+                bv = Float32(w_f16.unsafe_offset(bk * ni + gc).unsafe_load())
+        Bs[unsafe_offset=ty * _CTILE + tx] = bv
+        barrier()
+        comptime for kk in range(_CTILE):
+            acc += As[unsafe_offset=ty * _CTILE + kk] * Bs[unsafe_offset=kk * _CTILE + tx]
+        barrier()
+        k0 += _CTILE
+    if gr < mm and gc < ni:
+        if has_bias != 0:
+            acc += bias.unsafe_offset(gc).unsafe_load()
+        c.unsafe_offset(gr * ni + gc).unsafe_store(acc)
 
 
 def _mm_compact_bf16_kernel(
     a: FP,
     w_bf16: Pointer[BFloat16, MutAnyOrigin],
     c: FP,
+    bias: FP,
     m: Int32,
     k: Int32,
     n: Int32,
+    has_bias: Int32,
     trans_b: Int32,
+    tiles_n: Int32,
 ):
-    """On-the-fly BF16 weight dequantizing GEMM: C[m,n] = A[m,k] @ W_bf16."""
-    var idx = Int(global_idx.x)
-    var total = Int(m) * Int(n)
-    if idx >= total:
-        return
-    var r = idx // Int(n)
-    var col = idx % Int(n)
-    var acc = Float32(0.0)
+    """Tiled 16x16 shared-memory BF16 weight dequantizing GEMM: C[m,n] = A[m,k] @ W_bf16 (+ bias)."""
+    var As = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.SHARED]()
+    var Bs = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.SHARED]()
+    var t = Int(thread_idx.x)
+    var tx = t % _CTILE
+    var ty = t // _CTILE
+    var blk = Int(block_idx.x)
+    var bn = blk % Int(tiles_n)
+    var bm = blk // Int(tiles_n)
+    var gr = bm * _CTILE + ty
+    var gc = bn * _CTILE + tx
+    var mm = Int(m)
     var ki = Int(k)
     var ni = Int(n)
-    if trans_b != 0:
-        for kk in range(ki):
-            var av = a.unsafe_offset(r * ki + kk).unsafe_load()
-            var bv = Float32(w_bf16.unsafe_offset(col * ki + kk).unsafe_load())
-            acc += av * bv
-    else:
-        for kk in range(ki):
-            var av = a.unsafe_offset(r * ki + kk).unsafe_load()
-            var bv = Float32(w_bf16.unsafe_offset(kk * ni + col).unsafe_load())
-            acc += av * bv
-    c.unsafe_offset(idx).unsafe_store(acc)
+    var acc = Float32(0.0)
+    var k0 = 0
+    while k0 < ki:
+        var ak = k0 + tx
+        var av = a.unsafe_offset(gr * ki + ak).unsafe_load() if (gr < mm and ak < ki) else Float32(0.0)
+        As[unsafe_offset=ty * _CTILE + tx] = av
+        var bk = k0 + ty
+        var bv = Float32(0.0)
+        if bk < ki and gc < ni:
+            if trans_b != 0:
+                bv = Float32(w_bf16.unsafe_offset(gc * ki + bk).unsafe_load())
+            else:
+                bv = Float32(w_bf16.unsafe_offset(bk * ni + gc).unsafe_load())
+        Bs[unsafe_offset=ty * _CTILE + tx] = bv
+        barrier()
+        comptime for kk in range(_CTILE):
+            acc += As[unsafe_offset=ty * _CTILE + kk] * Bs[unsafe_offset=kk * _CTILE + tx]
+        barrier()
+        k0 += _CTILE
+    if gr < mm and gc < ni:
+        if has_bias != 0:
+            acc += bias.unsafe_offset(gc).unsafe_load()
+        c.unsafe_offset(gr * ni + gc).unsafe_store(acc)
 
 
 def _mm_compact_i8_kernel(
     a: FP,
     w_i8: Pointer[Int8, MutAnyOrigin],
     c: FP,
+    bias: FP,
     m: Int32,
     k: Int32,
     n: Int32,
     scale: Float32,
     zero_point: Int32,
+    has_bias: Int32,
     trans_b: Int32,
+    tiles_n: Int32,
 ):
-    """On-the-fly INT8 quantized weight dequantizing GEMM: C[m,n] = A[m,k] @ dequant(W_i8)."""
-    var idx = Int(global_idx.x)
-    var total = Int(m) * Int(n)
-    if idx >= total:
-        return
-    var r = idx // Int(n)
-    var col = idx % Int(n)
-    var acc = Float32(0.0)
+    """Tiled 16x16 shared-memory INT8 quantized weight dequantizing GEMM: C = A @ dequant(W_i8) (+ bias)."""
+    var As = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.SHARED]()
+    var Bs = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.SHARED]()
+    var t = Int(thread_idx.x)
+    var tx = t % _CTILE
+    var ty = t // _CTILE
+    var blk = Int(block_idx.x)
+    var bn = blk % Int(tiles_n)
+    var bm = blk // Int(tiles_n)
+    var gr = bm * _CTILE + ty
+    var gc = bn * _CTILE + tx
+    var mm = Int(m)
     var ki = Int(k)
     var ni = Int(n)
     var zp = Float32(Int(zero_point))
-    if trans_b != 0:
-        for kk in range(ki):
-            var av = a.unsafe_offset(r * ki + kk).unsafe_load()
-            var bv = (Float32(Int(w_i8.unsafe_offset(col * ki + kk).unsafe_load())) - zp) * scale
-            acc += av * bv
-    else:
-        for kk in range(ki):
-            var av = a.unsafe_offset(r * ki + kk).unsafe_load()
-            var bv = (Float32(Int(w_i8.unsafe_offset(kk * ni + col).unsafe_load())) - zp) * scale
-            acc += av * bv
-    c.unsafe_offset(idx).unsafe_store(acc)
+    var acc = Float32(0.0)
+    var k0 = 0
+    while k0 < ki:
+        var ak = k0 + tx
+        var av = a.unsafe_offset(gr * ki + ak).unsafe_load() if (gr < mm and ak < ki) else Float32(0.0)
+        As[unsafe_offset=ty * _CTILE + tx] = av
+        var bk = k0 + ty
+        var bv = Float32(0.0)
+        if bk < ki and gc < ni:
+            if trans_b != 0:
+                bv = (Float32(Int(w_i8.unsafe_offset(gc * ki + bk).unsafe_load())) - zp) * scale
+            else:
+                bv = (Float32(Int(w_i8.unsafe_offset(bk * ni + gc).unsafe_load())) - zp) * scale
+        Bs[unsafe_offset=ty * _CTILE + tx] = bv
+        barrier()
+        comptime for kk in range(_CTILE):
+            acc += As[unsafe_offset=ty * _CTILE + kk] * Bs[unsafe_offset=kk * _CTILE + tx]
+        barrier()
+        k0 += _CTILE
+    if gr < mm and gc < ni:
+        if has_bias != 0:
+            acc += bias.unsafe_offset(gc).unsafe_load()
+        c.unsafe_offset(gr * ni + gc).unsafe_store(acc)
 
 
 def _dequant_f16_to_f32_kernel(
@@ -1249,6 +1309,8 @@ struct GpuMatmul(Movable):
     var pool_used: List[Bool]
     var ext_ptrs: Dict[Int, Int]                  # externally bound GPU pointers (`bind_external`)
     var ext_caps: Dict[Int, Int]
+    var ext_dtypes: Dict[Int, Int]                # dtype tag per external slot (DT_F32/DT_F16/DT_BF16/DT_I8)
+    var ext_bytes: Dict[Int, Int]                 # raw byte capacity per external slot
     var next_ext_slot: Int
     var downloads: Int
     var uploads: Int
@@ -1290,6 +1352,8 @@ struct GpuMatmul(Movable):
         self.pool_used = List[Bool]()
         self.ext_ptrs = Dict[Int, Int]()
         self.ext_caps = Dict[Int, Int]()
+        self.ext_dtypes = Dict[Int, Int]()
+        self.ext_bytes = Dict[Int, Int]()
         self.next_ext_slot = -1
         self.downloads = 0
         self.uploads = 0
@@ -1510,6 +1574,18 @@ struct GpuMatmul(Movable):
             raise Error("GpuMatmul.bind_external: invalid device pointer or element count")
         self.ext_ptrs[slot] = addr
         self.ext_caps[slot] = n
+        self.ext_dtypes[slot] = DT_F32
+        self.ext_bytes[slot] = n * 4
+
+    def bind_external_typed(mut self, slot: Int, dev_addr: Int, num_elements: Int, dtype: Int) raises:
+        """Bind a dtype-tagged external GPU VRAM byte buffer (`DT_F32`/`DT_F16`/`DT_BF16`/`DT_I8`)."""
+        if dev_addr == 0 or num_elements <= 0:
+            raise Error("GpuMatmul.bind_external_typed: invalid device pointer or element count")
+        var bpe = 4 if dtype == DT_F32 else (2 if (dtype == DT_F16 or dtype == DT_BF16) else 1)
+        self.ext_ptrs[slot] = dev_addr
+        self.ext_caps[slot] = num_elements
+        self.ext_dtypes[slot] = dtype
+        self.ext_bytes[slot] = num_elements * bpe
 
     def alloc_external_slot(mut self, dev_ptr: FP, n: Int) raises -> Int:
         """Allocate a fresh non-colliding negative slot ID and bind `dev_ptr` (`n` floats)."""
@@ -1518,12 +1594,23 @@ struct GpuMatmul(Movable):
         self.bind_external(slot, dev_ptr, n)
         return slot
 
+    def alloc_external_typed_slot(mut self, dev_addr: Int, num_elements: Int, dtype: Int) raises -> Int:
+        """Allocate a fresh negative slot ID and bind a dtype-tagged external GPU VRAM buffer."""
+        var slot = self.next_ext_slot
+        self.next_ext_slot -= 1
+        self.bind_external_typed(slot, dev_addr, num_elements, dtype)
+        return slot
+
     def unbind_external(mut self, slot: Int):
         """Detach an externally bound buffer slot without freeing the underlying memory."""
         if slot in self.ext_ptrs:
             _ = self.ext_ptrs.pop(slot, 0)
         if slot in self.ext_caps:
             _ = self.ext_caps.pop(slot, 0)
+        if slot in self.ext_dtypes:
+            _ = self.ext_dtypes.pop(slot, DT_F32)
+        if slot in self.ext_bytes:
+            _ = self.ext_bytes.pop(slot, 0)
 
     def is_external(self, slot: Int) -> Bool:
         return slot in self.ext_ptrs
@@ -1531,6 +1618,14 @@ struct GpuMatmul(Movable):
     def external_capacity(self, slot: Int) -> Int:
         var cap = self.ext_caps.get(slot)
         return cap.value() if cap else 0
+
+    def external_dtype(self, slot: Int) -> Int:
+        var dt = self.ext_dtypes.get(slot)
+        return dt.value() if dt else DT_F32
+
+    def external_byte_size(self, slot: Int) -> Int:
+        var nb = self.ext_bytes.get(slot)
+        return nb.value() if nb else 0
 
     def release(mut self, slot: Int):
         """Returns a pooled buffer; later kernels on the in-order stream may reuse it safely."""
@@ -1764,20 +1859,32 @@ struct GpuMatmul(Movable):
         k: Int,
         n: Int,
         trans_b: Bool = False,
+        bias: Int = 0,
+        bias_key: Int = 0,
     ) raises:
-        """Device-resident GEMM dequantizing compact F16/BF16/INT8 weights on the fly."""
-        var total = m * n
-        var grid = (total + EW_BLOCK - 1) // EW_BLOCK
+        """Device-resident 16x16 shared-memory tiled GEMM dequantizing compact F16/BF16/INT8 weights
+        on the fly, with optional fused row bias `bias`."""
+        var tiles_m = (m + _CTILE - 1) // _CTILE
+        var tiles_n = (n + _CTILE - 1) // _CTILE
+        var grid = tiles_m * tiles_n
         var tb = Int32(1 if trans_b else 0)
+        var pb = pc
+        var has_b = Int32(0)
+        if bias != 0:
+            var bi = self.weight(bias_key, bias, 1, n, False)
+            pb = _dptr(self.buffers[bi])
+            has_b = Int32(1)
         if dtype == DT_F16:
             var pw = Pointer[Float16, MutAnyOrigin](unsafe_from_address=Int(self.buffers_f16[w_idx].unsafe_ptr()))
             self.ctx.enqueue_function[_mm_compact_f16_kernel](
-                pa, pw, pc, Int32(m), Int32(k), Int32(n), tb, grid_dim=grid, block_dim=EW_BLOCK
+                pa, pw, pc, pb, Int32(m), Int32(k), Int32(n), has_b, tb, Int32(tiles_n),
+                grid_dim=grid, block_dim=_CTILE * _CTILE
             )
         elif dtype == DT_BF16:
             var pw = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=Int(self.buffers_bf16[w_idx].unsafe_ptr()))
             self.ctx.enqueue_function[_mm_compact_bf16_kernel](
-                pa, pw, pc, Int32(m), Int32(k), Int32(n), tb, grid_dim=grid, block_dim=EW_BLOCK
+                pa, pw, pc, pb, Int32(m), Int32(k), Int32(n), has_b, tb, Int32(tiles_n),
+                grid_dim=grid, block_dim=_CTILE * _CTILE
             )
         elif dtype == DT_I8:
             var pw = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(self.buffers_i8[w_idx].unsafe_ptr()))
@@ -1785,17 +1892,20 @@ struct GpuMatmul(Movable):
                 pa,
                 pw,
                 pc,
+                pb,
                 Int32(m),
                 Int32(k),
                 Int32(n),
                 self.scales_i8[w_idx],
                 Int32(self.zps_i8[w_idx]),
+                has_b,
                 tb,
+                Int32(tiles_n),
                 grid_dim=grid,
-                block_dim=EW_BLOCK,
+                block_dim=_CTILE * _CTILE,
             )
         else:
-            self._launch_mm(pa, _dptr(self.buffers[w_idx]), pc, pc, False, m, k, n)
+            self._launch_mm(pa, _dptr(self.buffers[w_idx]), pc, pb, has_b != 0, m, k, n)
         self.products += 1
 
     def matmul_compact(
@@ -1808,12 +1918,14 @@ struct GpuMatmul(Movable):
         k: Int,
         n: Int,
         trans_b: Bool = False,
+        bias: Int = 0,
+        bias_key: Int = 0,
     ) raises:
-        """Host-backed convenience wrapper for compact F16/BF16/INT8 weight GEMM."""
+        """Host-backed convenience wrapper for tiled compact F16/BF16/INT8 weight GEMM (+ bias)."""
         var sa = self.alloc(m * k)
         var sc = self.alloc(m * n)
         self.upload(sa, pa_host, m * k)
-        self.matmul_compact_dev(dtype, _dptr(self.pool[sa]), w_idx, _dptr(self.pool[sc]), m, k, n, trans_b)
+        self.matmul_compact_dev(dtype, _dptr(self.pool[sa]), w_idx, _dptr(self.pool[sc]), m, k, n, trans_b, bias, bias_key)
         self.download(sc, pc_host, m * n)
         self.release(sc)
         self.release(sa)

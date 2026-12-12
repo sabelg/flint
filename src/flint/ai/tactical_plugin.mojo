@@ -15,6 +15,8 @@ from std.math import abs, isfinite, max
 
 from flint.ai.behavior_tree import (
     BehaviorTree,
+    BehaviorTreeAssetRegistry,
+    BehaviorTreeComponent,
     Blackboard,
     BtExecutionState,
     BtServiceCallback,
@@ -222,7 +224,20 @@ def _sys_tactical_ai_update(
         var prev_svc_disp = ag.tasks.services.dispatch_count
         var prev_eqs_tasks = ag.tasks.eqs_tasks_executed
         var prev_cov_tasks = ag.tasks.cover_tasks_executed
-        if nav_opt and phys_opt:
+        if nav_opt and phys_opt and tac_opt:
+            ref tac_ref = tac_opt.value()[unsafe_offset=0]
+            ag.last_status = ag.tasks.tick_with_tactical(
+                ag.tree,
+                ag.blackboard,
+                ag.state,
+                ag.ctx,
+                nav_opt.value()[unsafe_offset=0].navmesh,
+                phys_opt.value()[unsafe_offset=0],
+                tac_ref.cover_map,
+                tac_ref.eqs_manager,
+                dt,
+            )
+        elif nav_opt and phys_opt:
             ag.last_status = ag.tasks.tick_with_physics(
                 ag.tree,
                 ag.blackboard,
@@ -266,6 +281,37 @@ def _sys_tactical_ai_update(
                 )
         if tac_opt:
             tac_opt.value()[unsafe_offset=0].agent_ticks += 1
+
+    # Also unify `BehaviorTreeComponent` entities (without `TacticalAgentComponent`) with
+    # `BehaviorTreeAssetRegistry` `tree_ref` resolution, `PerceptionResource` sync, and global services.
+    var bt_reg_opt = resources.get_ptr_mut[BehaviorTreeAssetRegistry]()
+    var bt_mask = world.bit_for[BehaviorTreeComponent]()
+    var bt_ents = world.query_entities(bt_mask)
+    for i in range(len(bt_ents)):
+        var e = bt_ents[i]
+        if world.has[TacticalAgentComponent](e):
+            continue
+        var btc_opt = world.get_ptr_mut[BehaviorTreeComponent](e)
+        if not btc_opt:
+            continue
+        ref btc = btc_opt.value()[unsafe_offset=0]
+        if not btc.enabled:
+            continue
+        if len(btc.tree.nodes) == 0 and bt_reg_opt and btc.tree_ref.rel_path.byte_length() > 0:
+            var tidx = bt_reg_opt.value()[unsafe_offset=0].find_tree(btc.tree_ref.rel_path)
+            if tidx >= 0:
+                btc.tree = bt_reg_opt.value()[unsafe_offset=0].trees[tidx].copy()
+                bt_reg_opt.value()[unsafe_offset=0].refs_resolved += 1
+        if perc_opt:
+            ref pres = perc_opt.value()[unsafe_offset=0]
+            var p_idx_opt = pres.entity_to_perceiver.get(e.to_bits())
+            if p_idx_opt:
+                pres.system.sync_to_blackboard(p_idx_opt.value(), btc.blackboard)
+        if tac_opt and len(btc.state.pending_services) > 0:
+            var svcs = btc.state.take_services()
+            ref tac = tac_opt.value()[unsafe_offset=0]
+            tac.services_dispatched += tac.services.dispatch_ids(svcs, btc.blackboard, dt)
+            tac.services_drained += len(svcs)
 
 
 struct TacticalAiPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):

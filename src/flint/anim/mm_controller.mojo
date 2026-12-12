@@ -236,7 +236,7 @@ def _clamp_rotation(r: Quat, sim: Quat, max_angle: Float32) -> Quat:
 
 # ----------------------------------------------------------------------------- controller
 
-struct MmController(Movable):
+struct MmController(Copyable, Movable):
     var db: MmDatabase
     var cfg: MmControllerConfig
     var nets: List[LmmNetworks]   # empty, or one set of learned networks

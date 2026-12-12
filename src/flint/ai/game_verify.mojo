@@ -12,11 +12,17 @@ from std.collections import List
 from std.math import abs, isfinite
 
 from flint.ai.agent_env import (
+    ACTION_SPACE_CONTINUOUS,
+    ACTION_SPACE_DISCRETE,
+    ACTION_SPACE_HYBRID,
+    ActionSpec,
     AgentEnv,
     EnvStepResult,
     GAME_STATE_PAUSED,
     GAME_STATE_PLAYING,
     GAME_STATE_READY,
+    MultiAgentEnv,
+    MultiAgentStepResult,
     env_rand_int,
 )
 
@@ -247,6 +253,281 @@ def verify_agent_env[E: AgentEnv](mut env: E, seeds: Int = 16) -> GameVerifyRepo
     if rep.heuristic_mean_reward <= rep.random_mean_reward + Float32(5.0):
         rep.policy_separation_ok = False
         rep.issues.append("insufficient_policy_separation")
+
+    rep.passed = len(rep.issues) == 0
+    return rep^
+
+
+# =========================================================================
+# Multi-Agent Environment Verification Gate (`verify_multi_agent_env`, v7 #88)
+# =========================================================================
+
+struct MultiAgentVerifyReport(Copyable, Movable):
+    var passed: Bool
+    var num_agents: Int
+    var action_spec_ok: Bool
+    var bounds_ok: Bool
+    var joint_determinism_ok: Bool
+    var aec_determinism_ok: Bool
+    var continuous_ok: Bool
+    var zero_sum_ok: Bool
+    var seeds_tested: Int
+    var mean_joint_steps: Float32
+    var issues: List[String]
+
+    def __init__(out self, num_agents: Int = 0):
+        self.passed = True
+        self.num_agents = num_agents
+        self.action_spec_ok = True
+        self.bounds_ok = True
+        self.joint_determinism_ok = True
+        self.aec_determinism_ok = True
+        self.continuous_ok = True
+        self.zero_sum_ok = True
+        self.seeds_tested = 0
+        self.mean_joint_steps = Float32(0.0)
+        self.issues = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.passed = copy.passed
+        self.num_agents = copy.num_agents
+        self.action_spec_ok = copy.action_spec_ok
+        self.bounds_ok = copy.bounds_ok
+        self.joint_determinism_ok = copy.joint_determinism_ok
+        self.aec_determinism_ok = copy.aec_determinism_ok
+        self.continuous_ok = copy.continuous_ok
+        self.zero_sum_ok = copy.zero_sum_ok
+        self.seeds_tested = copy.seeds_tested
+        self.mean_joint_steps = copy.mean_joint_steps
+        self.issues = copy.issues.copy()
+
+
+def _check_multi_step_bounds(
+    res: MultiAgentStepResult,
+    n_agents: Int,
+    specs: List[ActionSpec],
+    check_zero_sum: Bool,
+    mut zero_sum_ok: Bool,
+) -> Bool:
+    if (
+        res.num_agents != n_agents
+        or len(res.observations) != n_agents
+        or len(res.rewards) != n_agents
+        or len(res.terminated) != n_agents
+        or len(res.truncated) != n_agents
+        or len(res.action_masks) != n_agents
+    ):
+        return False
+    var rew_sum = Float32(0.0)
+    for a in range(n_agents):
+        if not isfinite(res.rewards[a]):
+            return False
+        rew_sum += res.rewards[a]
+        for k in range(len(res.observations[a])):
+            if not isfinite(res.observations[a][k]):
+                return False
+        if specs[a].kind == ACTION_SPACE_DISCRETE or specs[a].kind == ACTION_SPACE_HYBRID:
+            var m = len(res.action_masks[a])
+            if m > 0:
+                if m != specs[a].num_discrete:
+                    return False
+                if not (res.terminated[a] or res.truncated[a]):
+                    var any_ok = False
+                    for j in range(m):
+                        if res.action_masks[a][j]:
+                            any_ok = True
+                    if not any_ok:
+                        return False
+    if check_zero_sum and abs(rew_sum) > Float32(1.0e-4):
+        zero_sum_ok = False
+    return True
+
+
+def _multi_obs_equal(a: List[List[Float32]], b: List[List[Float32]]) -> Bool:
+    if len(a) != len(b):
+        return False
+    for i in range(len(a)):
+        if not _obs_equal(a[i], b[i]):
+            return False
+    return True
+
+
+def verify_multi_agent_env[M: MultiAgentEnv](
+    mut env: M,
+    seeds: Int = 8,
+    check_zero_sum: Bool = False,
+) -> MultiAgentVerifyReport:
+    """Automated verification gate for `MultiAgentEnv`: validates `ActionSpec` bounds,
+    observation/reward/mask finiteness, simultaneous `step_joint` determinism, turn-based
+    `step_aec` determinism, continuous action stepping (when applicable), and optional
+    zero-sum reward conservation."""
+    var n_agents = env.num_agents()
+    var rep = MultiAgentVerifyReport(n_agents)
+    var n_seeds = max(2, seeds)
+    rep.seeds_tested = n_seeds
+
+    if n_agents < 1:
+        rep.action_spec_ok = False
+        rep.issues.append("invalid_num_agents")
+        rep.passed = False
+        return rep^
+
+    # Gate 1: ActionSpec validity per agent
+    var specs = List[ActionSpec](capacity=n_agents)
+    var has_continuous = False
+    for a in range(n_agents):
+        var sp = env.action_spec(a)
+        if (
+            sp.kind != ACTION_SPACE_DISCRETE
+            and sp.kind != ACTION_SPACE_CONTINUOUS
+            and sp.kind != ACTION_SPACE_HYBRID
+        ):
+            rep.action_spec_ok = False
+        if sp.kind == ACTION_SPACE_DISCRETE or sp.kind == ACTION_SPACE_HYBRID:
+            if sp.num_discrete < 1:
+                rep.action_spec_ok = False
+        if sp.kind == ACTION_SPACE_CONTINUOUS or sp.kind == ACTION_SPACE_HYBRID:
+            has_continuous = True
+            if (
+                sp.continuous_dim < 1
+                or len(sp.low) != sp.continuous_dim
+                or len(sp.high) != sp.continuous_dim
+            ):
+                rep.action_spec_ok = False
+            else:
+                for d in range(sp.continuous_dim):
+                    if not isfinite(sp.low[d]) or not isfinite(sp.high[d]) or sp.low[d] > sp.high[d]:
+                        rep.action_spec_ok = False
+        specs.append(sp^)
+
+    if not rep.action_spec_ok:
+        rep.issues.append("invalid_action_spec")
+
+    # Gate 2: Joint stepping determinism, bounds & optional zero-sum conservation
+    var total_joint_steps = 0
+    for si in range(n_seeds):
+        var seed_u = UInt64(5000 + si * 53)
+        var sa = env.reset_multi(seed_u)
+        if not _check_multi_step_bounds(sa, n_agents, specs, False, rep.zero_sum_ok):
+            rep.bounds_ok = False
+        var rew_a = List[Float32](length=n_agents, fill=Float32(0.0))
+        var steps_a = 0
+        for k in range(24):
+            if sa.all_done():
+                break
+            var acts = List[Int](capacity=n_agents)
+            for a in range(n_agents):
+                var na = max(1, specs[a].num_discrete)
+                acts.append(_pick_masked_det_action(k + a, sa.action_masks[a], na))
+            sa = env.step_joint(acts)
+            steps_a += 1
+            for a in range(n_agents):
+                if a < len(sa.rewards):
+                    rew_a[a] += sa.rewards[a]
+            if not _check_multi_step_bounds(sa, n_agents, specs, check_zero_sum, rep.zero_sum_ok):
+                rep.bounds_ok = False
+        total_joint_steps += steps_a
+
+        var sb = env.reset_multi(seed_u)
+        var rew_b = List[Float32](length=n_agents, fill=Float32(0.0))
+        for k in range(24):
+            if sb.all_done():
+                break
+            var acts = List[Int](capacity=n_agents)
+            for a in range(n_agents):
+                var na = max(1, specs[a].num_discrete)
+                acts.append(_pick_masked_det_action(k + a, sb.action_masks[a], na))
+            sb = env.step_joint(acts)
+            for a in range(n_agents):
+                if a < len(sb.rewards):
+                    rew_b[a] += sb.rewards[a]
+        if not _multi_obs_equal(sa.observations, sb.observations) or sa.winner != sb.winner:
+            rep.joint_determinism_ok = False
+        for a in range(n_agents):
+            if abs(rew_a[a] - rew_b[a]) > Float32(1.0e-5):
+                rep.joint_determinism_ok = False
+
+    rep.mean_joint_steps = Float32(total_joint_steps) / Float32(n_seeds)
+
+    # Gate 3: Turn-based AEC stepping determinism & bounds
+    for si in range(min(4, n_seeds)):
+        var seed_u = UInt64(9000 + si * 41)
+        var ea = env.reset_multi(seed_u)
+        var rewa = List[Float32](length=n_agents, fill=Float32(0.0))
+        for k in range(24):
+            if ea.all_done():
+                break
+            var ag = ea.active_agent if (ea.active_agent >= 0 and ea.active_agent < n_agents) else (k % n_agents)
+            var na = max(1, specs[ag].num_discrete)
+            var act = _pick_masked_det_action(k, ea.action_masks[ag], na)
+            ea = env.step_aec(ag, act)
+            for a in range(n_agents):
+                if a < len(ea.rewards):
+                    rewa[a] += ea.rewards[a]
+            if not _check_multi_step_bounds(ea, n_agents, specs, check_zero_sum, rep.zero_sum_ok):
+                rep.bounds_ok = False
+
+        var eb = env.reset_multi(seed_u)
+        var rewb = List[Float32](length=n_agents, fill=Float32(0.0))
+        for k in range(24):
+            if eb.all_done():
+                break
+            var ag = eb.active_agent if (eb.active_agent >= 0 and eb.active_agent < n_agents) else (k % n_agents)
+            var na = max(1, specs[ag].num_discrete)
+            var act = _pick_masked_det_action(k, eb.action_masks[ag], na)
+            eb = env.step_aec(ag, act)
+            for a in range(n_agents):
+                if a < len(eb.rewards):
+                    rewb[a] += eb.rewards[a]
+        if not _multi_obs_equal(ea.observations, eb.observations):
+            rep.aec_determinism_ok = False
+        for a in range(n_agents):
+            if abs(rewa[a] - rewb[a]) > Float32(1.0e-5):
+                rep.aec_determinism_ok = False
+
+    # Gate 4: Continuous stepping check when any agent exposes continuous/hybrid ActionSpec
+    if has_continuous:
+        var ca = env.reset_multi(UInt64(13579))
+        for k in range(12):
+            if ca.all_done():
+                break
+            var ag = k % n_agents
+            var cdim = max(1, specs[ag].continuous_dim)
+            var vec = List[Float32](capacity=cdim)
+            for d in range(cdim):
+                var lo = specs[ag].low[d] if d < len(specs[ag].low) else Float32(-1.0)
+                var hi = specs[ag].high[d] if d < len(specs[ag].high) else Float32(1.0)
+                var frac = Float32(((k + d) % 5)) * Float32(0.25)
+                vec.append(lo + (hi - lo) * frac)
+            ca = env.step_continuous(ag, vec)
+            if not _check_multi_step_bounds(ca, n_agents, specs, check_zero_sum, rep.zero_sum_ok):
+                rep.continuous_ok = False
+        var cb = env.reset_multi(UInt64(13579))
+        for k in range(12):
+            if cb.all_done():
+                break
+            var ag = k % n_agents
+            var cdim = max(1, specs[ag].continuous_dim)
+            var vec = List[Float32](capacity=cdim)
+            for d in range(cdim):
+                var lo = specs[ag].low[d] if d < len(specs[ag].low) else Float32(-1.0)
+                var hi = specs[ag].high[d] if d < len(specs[ag].high) else Float32(1.0)
+                var frac = Float32(((k + d) % 5)) * Float32(0.25)
+                vec.append(lo + (hi - lo) * frac)
+            cb = env.step_continuous(ag, vec)
+        if not _multi_obs_equal(ca.observations, cb.observations):
+            rep.continuous_ok = False
+
+    if not rep.bounds_ok:
+        rep.issues.append("multi_agent_bounds_violation")
+    if not rep.joint_determinism_ok:
+        rep.issues.append("joint_nondeterministic")
+    if not rep.aec_determinism_ok:
+        rep.issues.append("aec_nondeterministic")
+    if not rep.continuous_ok:
+        rep.issues.append("continuous_step_invalid")
+    if check_zero_sum and not rep.zero_sum_ok:
+        rep.issues.append("zero_sum_reward_violation")
 
     rep.passed = len(rep.issues) == 0
     return rep^

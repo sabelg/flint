@@ -22,6 +22,7 @@ from std.ffi import external_call
 from std.os import getenv
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from flint.ml.gpu import FP, GpuMatmul, max_stream_handle
+from flint.ml.tensor import DT_BF16, DT_F16, DT_F32, DT_I8, dtype_bytes
 from flint.platform.amdgpu import GpuBuffer
 from flint.platform.dynlib import RTLD_LAZY, dl_close, dl_open, dl_sym
 from flint.platform.os import close_fd
@@ -130,6 +131,7 @@ struct ExternalGpuDriver(Movable):
     var backend_mode: Int  # INTEROP_MODE_ZERO_COPY_CUDA / HIP / NONE
     var fn_import_ext_mem: Int
     var fn_map_ext_mem: Int
+    var fn_map_ext_mip_array: Int
     var fn_destroy_ext_mem: Int
     var fn_import_ext_sem: Int
     var fn_wait_ext_sem: Int
@@ -148,6 +150,7 @@ struct ExternalGpuDriver(Movable):
         self.backend_mode = INTEROP_MODE_NONE
         self.fn_import_ext_mem = 0
         self.fn_map_ext_mem = 0
+        self.fn_map_ext_mip_array = 0
         self.fn_destroy_ext_mem = 0
         self.fn_import_ext_sem = 0
         self.fn_wait_ext_sem = 0
@@ -179,6 +182,7 @@ struct ExternalGpuDriver(Movable):
                 drv.backend_mode = INTEROP_MODE_ZERO_COPY_CUDA
                 drv.fn_import_ext_mem = imp_m
                 drv.fn_map_ext_mem = map_m
+                drv.fn_map_ext_mip_array = dl_sym(lib, "cuExternalMemoryGetMappedMipmappedArray")
                 drv.fn_destroy_ext_mem = dst_m
                 drv.fn_import_ext_sem = dl_sym(lib, "cuImportExternalSemaphore")
                 drv.fn_wait_ext_sem = dl_sym(lib, "cuWaitExternalSemaphoresAsync")
@@ -209,6 +213,7 @@ struct ExternalGpuDriver(Movable):
                 drv.backend_mode = INTEROP_MODE_ZERO_COPY_HIP
                 drv.fn_import_ext_mem = imp_m
                 drv.fn_map_ext_mem = map_m
+                drv.fn_map_ext_mip_array = dl_sym(lib, "hipExternalMemoryGetMappedMipmappedArray")
                 drv.fn_destroy_ext_mem = dst_m
                 drv.fn_import_ext_sem = dl_sym(lib, "hipImportExternalSemaphore")
                 drv.fn_wait_ext_sem = dl_sym(lib, "hipWaitExternalSemaphoresAsync")
@@ -449,6 +454,8 @@ struct SharedGpuBuffer(Movable):
     """
 
     var num_floats: Int
+    var num_elements: Int
+    var dtype: Int
     var byte_size: Int
     var mode: Int
     var has_vk_buffer: Bool
@@ -468,6 +475,8 @@ struct SharedGpuBuffer(Movable):
 
     def __init__(out self):
         self.num_floats = 0
+        self.num_elements = 0
+        self.dtype = DT_F32
         self.byte_size = 0
         self.mode = INTEROP_MODE_NONE
         self.has_vk_buffer = False
@@ -500,6 +509,8 @@ struct SharedGpuBuffer(Movable):
 
         var buf = SharedGpuBuffer()
         buf.num_floats = num_floats
+        buf.num_elements = num_floats
+        buf.dtype = DT_F32
         buf.byte_size = num_floats * 4
 
         # Initialize or adopt the shared persistent MAX GPU DeviceContext.
@@ -616,6 +627,8 @@ struct SharedGpuBuffer(Movable):
             raise Error("SharedGpuBuffer.from_staging: num_floats must be positive")
         var buf = SharedGpuBuffer()
         buf.num_floats = num_floats
+        buf.num_elements = num_floats
+        buf.dtype = DT_F32
         buf.byte_size = num_floats * 4
         buf.host_fallback = List[Float32](length=num_floats, fill=Float32(0.0))
         if shared_ctx:
@@ -690,7 +703,53 @@ struct SharedGpuBuffer(Movable):
 
     def bind_to_matmul(self, mut gm: GpuMatmul, slot: Int) raises:
         """Bind this shared buffer directly into a `GpuMatmul` external slot."""
-        gm.bind_external(slot, self.max_device_ptr(), self.num_floats)
+        if self.dtype != DT_F32:
+            gm.bind_external_typed(slot, self.max_device_addr(), self.num_elements, self.dtype)
+        else:
+            gm.bind_external(slot, self.max_device_ptr(), self.num_floats)
+
+    @staticmethod
+    def from_vulkan_typed(
+        mut vk: VulkanGpu,
+        num_elements: Int,
+        dtype: Int,
+        try_zero_copy: Bool = True,
+        try_max_gpu: Bool = True,
+        shared_ctx: Optional[DeviceContext] = None,
+        require_zero_copy: Bool = False,
+    ) raises -> SharedGpuBuffer:
+        """Allocate a dtype-tagged (`DT_F16`/`DT_BF16`/`DT_I8`/`DT_F32`) VRAM byte buffer."""
+        var bpe = dtype_bytes(dtype)
+        if bpe <= 0:
+            bpe = 4
+        var total_bytes = max(4, num_elements * bpe)
+        var n_f32_equiv = (total_bytes + 3) // 4
+        var buf = SharedGpuBuffer.from_vulkan(
+            vk, n_f32_equiv, try_zero_copy, try_max_gpu, shared_ctx, require_zero_copy
+        )
+        buf.num_elements = num_elements
+        buf.dtype = dtype
+        buf.byte_size = total_bytes
+        return buf^
+
+    @staticmethod
+    def from_host_typed(
+        num_elements: Int,
+        dtype: Int,
+        try_max_gpu: Bool = True,
+        shared_ctx: Optional[DeviceContext] = None,
+    ) raises -> SharedGpuBuffer:
+        """Allocate a dtype-tagged (`DT_F16`/`DT_BF16`/`DT_I8`/`DT_F32`) host/GPU shared buffer."""
+        var bpe = dtype_bytes(dtype)
+        if bpe <= 0:
+            bpe = 4
+        var total_bytes = max(4, num_elements * bpe)
+        var n_f32_equiv = (total_bytes + 3) // 4
+        var buf = SharedGpuBuffer.from_staging(n_f32_equiv, try_max_gpu, shared_ctx)
+        buf.num_elements = num_elements
+        buf.dtype = dtype
+        buf.byte_size = total_bytes
+        return buf^
 
     def sync_vk_to_max(mut self) raises:
         """Make Vulkan-side writes visible to MAX GPU (true zero-copy: zero host copies)."""
@@ -1019,3 +1078,103 @@ struct SharedGpuTimeline(Movable):
             self.driver.destroy_ext_sem(self.ext_sem_handle)
         if self.exported_fd >= 0:
             _ = close_fd(self.exported_fd)
+
+
+# ---------------------------------------------------------------------------
+# SharedGpuImage: Zero-Copy Vulkan VkImage <-> CUDA/HIP Mipmapped Array Hook
+# ---------------------------------------------------------------------------
+
+
+struct SharedGpuImage(Movable):
+    """External-memory import handle mapping an exported `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT`
+    `VkImage` allocation directly into a CUDA/HIP mipmapped array (`cuExternalMemoryGetMappedMipmappedArray`
+    / `hipExternalMemoryGetMappedMipmappedArray`) with host-buffer fallback when hardware interop is absent."""
+
+    var width: Int
+    var height: Int
+    var channels: Int
+    var dtype: Int
+    var byte_size: Int
+    var mode: Int
+    var ext_mem_handle: Int
+    var mipmapped_array_handle: Int
+    var driver: ExternalGpuDriver
+    var host_pixels: List[UInt8]
+
+    def __init__(out self):
+        self.width = 0
+        self.height = 0
+        self.channels = 4
+        self.dtype = DT_F16
+        self.byte_size = 0
+        self.mode = INTEROP_MODE_NONE
+        self.ext_mem_handle = 0
+        self.mipmapped_array_handle = 0
+        self.driver = ExternalGpuDriver()
+        self.host_pixels = List[UInt8]()
+
+    @staticmethod
+    def from_external_fd(
+        fd: Int,
+        alloc_bytes: Int,
+        width: Int,
+        height: Int,
+        channels: Int = 4,
+        dtype: Int = DT_F16,
+        num_levels: Int = 1,
+        dedicated: Bool = True,
+    ) -> SharedGpuImage:
+        """Imports an exported Vulkan `VkImage` opaque FD into CUDA/HIP mipmapped array memory."""
+        var img = SharedGpuImage()
+        img.width = max(1, width)
+        img.height = max(1, height)
+        img.channels = max(1, channels)
+        img.dtype = dtype
+        var bpe = max(1, dtype_bytes(dtype))
+        img.byte_size = max(alloc_bytes, img.width * img.height * img.channels * bpe)
+        var drv = ExternalGpuDriver.probe()
+        if fd >= 0 and drv.has_memory_interop() and drv.fn_map_ext_mip_array != 0:
+            # CUDA_EXTERNAL_MEMORY_HANDLE_DESC (40 B)
+            var hdesc = List[UInt8](length=48, fill=0)
+            var hd = Int(hdesc.unsafe_ptr())
+            _put_u32(hd, 0, CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD)
+            _put_i32(hd, 8, Int32(fd))
+            _put_u64(hd, 16, UInt64(img.byte_size))
+            _put_u32(hd, 24, CUDA_EXTERNAL_MEMORY_DEDICATED if dedicated else UInt32(0))
+            var ext_h: Int = 0
+            var rc = _call2(drv.fn_import_ext_mem, Int(Pointer(to=ext_h)), hd)
+            if rc == CU_SUCCESS and ext_h != 0:
+                # CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC: offset(u64), arrayDesc(32 B), numLevels(u32)
+                var mdesc = List[UInt8](length=64, fill=0)
+                var md = Int(mdesc.unsafe_ptr())
+                _put_u64(md, 0, UInt64(0))
+                _put_u64(md, 8, UInt64(img.width))
+                _put_u64(md, 16, UInt64(img.height))
+                _put_u64(md, 24, UInt64(0))
+                # Format: CU_AD_FORMAT_HALF=0x10, FLOAT=0x20, UNSIGNED_INT8=0x01
+                var cu_fmt = UInt32(0x20) if dtype == DT_F32 else (UInt32(0x10) if (dtype == DT_F16 or dtype == DT_BF16) else UInt32(0x01))
+                _put_u32(md, 32, cu_fmt)
+                _put_u32(md, 36, UInt32(img.channels))
+                _put_u32(md, 40, UInt32(0))
+                _put_u32(md, 44, UInt32(max(1, num_levels)))
+                var mip_h: Int = 0
+                var rc2 = _call3(drv.fn_map_ext_mip_array, Int(Pointer(to=mip_h)), ext_h, md)
+                if rc2 == CU_SUCCESS and mip_h != 0:
+                    img.ext_mem_handle = ext_h
+                    img.mipmapped_array_handle = mip_h
+                    img.mode = drv.backend_mode
+                    img.driver = drv^
+                    return img^
+                drv.destroy_ext_mem(ext_h)
+        if fd >= 0:
+            _ = close_fd(fd)
+        img.mode = INTEROP_MODE_PINNED_STAGING_HOST
+        img.host_pixels = List[UInt8](length=img.byte_size, fill=0)
+        return img^
+
+    def is_zero_copy(self) -> Bool:
+        return self.mode == INTEROP_MODE_ZERO_COPY_CUDA or self.mode == INTEROP_MODE_ZERO_COPY_HIP
+
+    def __deinit__(deinit self):
+        if self.ext_mem_handle != 0:
+            self.driver.destroy_ext_mem(self.ext_mem_handle)

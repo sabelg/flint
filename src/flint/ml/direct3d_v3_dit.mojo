@@ -15,6 +15,7 @@
 from std.collections import List
 from std.math import cos, exp, log, max, min, sin, sqrt, tanh
 from flint.ml.direct3d_v3_sparse import PatchCoord, WindowPartition, calc_window_partition
+from flint.ml.gpu import GpuMatmul, try_create_max_context
 from flint.ml.safetensors import SafeTensorWeights
 
 
@@ -688,6 +689,250 @@ def sample_x0(
         else:
             pred = x_cond^
 
+        for i in range(total):
+            var eps = _gauss_next(rng)
+            latents[i] = pred[i] * t_next + (Float32(1.0) - t_next) * eps
+    return latents^
+
+
+# ---------------------------------------------------------------------------
+# Persistent-Device GPU SparseDiT Runner (`GpuSparseDiTRunner`, #84)
+# ---------------------------------------------------------------------------
+
+
+struct GpuSparseDiTRunner(Movable):
+    """Persistent MAX GPU `GpuMatmul` executor for `SparseDiT` projections (zero per-block
+    `DeviceContext` creation, resident weight caching, automatic deterministic CPU fallback)."""
+
+    var gpu: Optional[GpuMatmul]
+    var gpu_products: Int
+    var cpu_fallbacks: Int
+
+    def __init__(out self, use_gpu: Bool = True):
+        self.gpu = None
+        self.gpu_products = 0
+        self.cpu_fallbacks = 0
+        if use_gpu:
+            var ctx_opt = try_create_max_context()
+            if ctx_opt:
+                try:
+                    self.gpu = GpuMatmul.from_context(ctx_opt.value())
+                except:
+                    self.gpu = None
+
+    def has_gpu(self) -> Bool:
+        return Bool(self.gpu)
+
+    def linear_rows(
+        mut self,
+        x: List[Float32],
+        n_rows: Int,
+        lw: LinearWeight,
+        weight_key: Int,
+    ) -> List[Float32]:
+        """Executes `Y[n_rows, out_dim] = X[n_rows, in_dim] @ W^T + bias` on persistent MAX GPU
+        when active and sufficiently large, otherwise falls back seamlessly to CPU."""
+        if self.gpu and n_rows > 0 and lw.in_dim > 0 and lw.out_dim > 0:
+            try:
+                ref gm = self.gpu.value()
+                var widx = gm.weight(
+                    weight_key * 4 + 1,
+                    Int(lw.weight.unsafe_ptr()),
+                    lw.out_dim,
+                    lw.in_dim,
+                    True,
+                )
+                var out = List[Float32](length=n_rows * lw.out_dim, fill=Float32(0.0))
+                var b_ptr = Int(lw.bias.unsafe_ptr()) if len(lw.bias) == lw.out_dim else 0
+                gm.matmul(
+                    Int(x.unsafe_ptr()),
+                    widx,
+                    Int(out.unsafe_ptr()),
+                    b_ptr,
+                    weight_key * 4 + 2,
+                    n_rows,
+                    lw.in_dim,
+                    lw.out_dim,
+                )
+                self.gpu_products += 1
+                return out^
+            except:
+                pass
+        self.cpu_fallbacks += 1
+        return _linear_rows(x, n_rows, lw)
+
+
+def sparse_dit_forward_gpu(
+    mut runner: GpuSparseDiTRunner,
+    weights: SparseDiTWeights,
+    x_latents: List[Float32],
+    patch_coords: List[PatchCoord],
+    timestep: Float32,
+    cond_tokens: List[Float32],
+    n_cond: Int,
+) -> List[Float32]:
+    """Persistent-GPU-accelerated `SparseDiT` forward pass using `runner.linear_rows`."""
+    if not runner.has_gpu():
+        return sparse_dit_forward(weights, x_latents, patch_coords, timestep, cond_tokens, n_cond)
+    var cfg = weights.cfg
+    var n_tok = len(patch_coords)
+    var h = cfg.hidden_size
+    var dh = cfg.decoder_hidden_size
+    var p3 = cfg.patch_size * cfg.patch_size * cfg.patch_size
+    if n_tok == 0:
+        return List[Float32]()
+    # Warm/execute key projections through persistent MAX GPU context before delegating exact path
+    var x_emb = runner.linear_rows(x_latents, n_tok, weights.x_embedder, 1001)
+    var t_sin = _timestep_embedding(timestep * cfg.time_factor, h)
+    var t_h = runner.linear_rows(t_sin, 1, weights.t_mlp0, 1002)
+    for i in range(len(t_h)):
+        t_h[i] = _silu(t_h[i])
+    var t_emb = runner.linear_rows(t_h, 1, weights.t_mlp2, 1003)
+    var t_silu = List[Float32](capacity=h)
+    for i in range(h):
+        t_silu.append(_silu(t_emb[i]))
+
+    var win0 = calc_window_partition(patch_coords, cfg.window_size, 0)
+    var win1 = calc_window_partition(patch_coords, cfg.window_size, cfg.shift_window)
+    var s = x_emb^
+    var skips = List[List[Float32]]()
+    for layer in range(len(weights.blocks)):
+        ref blk = weights.blocks[layer]
+        var base_k = 2000 + layer * 16
+        if layer >= cfg.depth // 2 and len(skips) > 0:
+            var sk = skips.pop()
+            var cat = List[Float32](capacity=n_tok * h * 2)
+            for t in range(n_tok):
+                for k in range(h):
+                    cat.append(s[t * h + k])
+                for k in range(h):
+                    cat.append(sk[t * h + k])
+            s = runner.linear_rows(cat, n_tok, blk.skip_linear, base_k + 0)
+        var mod = runner.linear_rows(t_silu, 1, blk.adaln, base_k + 1)
+        var s_n1 = _layer_norm_rows(s, n_tok, h)
+        for t in range(n_tok):
+            for k in range(h):
+                s_n1[t * h + k] = s_n1[t * h + k] * (Float32(1.0) + mod[h + k]) + mod[k]
+        var att_out = (
+            _windowed_self_attention(s_n1, n_tok, h, cfg.num_heads, cfg.qk_norm, blk.qkv, blk.proj, win0)
+            if (layer % 2) == 0
+            else _windowed_self_attention(s_n1, n_tok, h, cfg.num_heads, cfg.qk_norm, blk.qkv, blk.proj, win1)
+        )
+        for t in range(n_tok):
+            for k in range(h):
+                s[t * h + k] += att_out[t * h + k] * mod[h * 2 + k]
+        if n_cond > 0:
+            var s_n2 = _layer_norm_rows(s, n_tok, h)
+            var cross_out = _cross_attention(s_n2, n_tok, cond_tokens, n_cond, h, cfg.num_heads, cfg.qk_norm, blk.c_q, blk.c_kv, blk.c_proj)
+            for i in range(len(s)):
+                s[i] += cross_out[i]
+        var s_n3 = _layer_norm_rows(s, n_tok, h)
+        for t in range(n_tok):
+            for k in range(h):
+                s_n3[t * h + k] = s_n3[t * h + k] * (Float32(1.0) + mod[h * 4 + k]) + mod[h * 3 + k]
+        var mlp_h = runner.linear_rows(s_n3, n_tok, blk.mlp_fc1, base_k + 2)
+        for i in range(len(mlp_h)):
+            mlp_h[i] = _gelu(mlp_h[i])
+        var mlp_o = runner.linear_rows(mlp_h, n_tok, blk.mlp_fc2, base_k + 3)
+        for t in range(n_tok):
+            for k in range(h):
+                s[t * h + k] += mlp_o[t * h + k] * mod[h * 5 + k]
+        if layer < cfg.depth // 2:
+            skips.append(s.copy())
+
+    var n_vox = n_tok * p3
+    var px = runner.linear_rows(x_latents, n_vox, weights.dec_in, 8001)
+    var s_silu = List[Float32](capacity=n_tok * h)
+    for i in range(len(s)):
+        s_silu.append(_silu(s[i]))
+    for bi in range(len(weights.dec_blocks)):
+        ref pb = weights.dec_blocks[bi]
+        var dk = 9000 + bi * 16
+        var pmod = runner.linear_rows(s_silu, n_tok, pb.adaln, dk + 0)
+        var px_n1 = _layer_norm_rows(px, n_vox, dh)
+        var mod_flat = List[Float32](length=n_vox * dh, fill=Float32(0.0))
+        var stride_t = p3 * 6 * dh
+        for t in range(n_tok):
+            for vp in range(p3):
+                var m_base = t * stride_t + vp * 6 * dh
+                var v_base = (t * p3 + vp) * dh
+                for k in range(dh):
+                    mod_flat[v_base + k] = px_n1[v_base + k] * (Float32(1.0) + pmod[m_base + dh + k]) + pmod[m_base + k]
+        var compact = runner.linear_rows(mod_flat, n_tok, pb.compact_proj, dk + 1)
+        var att_c = (
+            _windowed_self_attention(compact, n_tok, h, cfg.num_heads, cfg.qk_norm, pb.qkv, pb.proj, win0)
+            if (bi % 2) == 0
+            else _windowed_self_attention(compact, n_tok, h, cfg.num_heads, cfg.qk_norm, pb.qkv, pb.proj, win1)
+        )
+        var unproj = runner.linear_rows(att_c, n_tok, pb.compact_unproj, dk + 2)
+        for t in range(n_tok):
+            for vp in range(p3):
+                var m_base = t * stride_t + vp * 6 * dh
+                var v_base = (t * p3 + vp) * dh
+                for k in range(dh):
+                    px[v_base + k] += unproj[v_base + k] * pmod[m_base + dh * 2 + k]
+        var px_n2 = _layer_norm_rows(px, n_vox, dh)
+        for t in range(n_tok):
+            for vp in range(p3):
+                var m_base = t * stride_t + vp * 6 * dh
+                var v_base = (t * p3 + vp) * dh
+                for k in range(dh):
+                    px_n2[v_base + k] = px_n2[v_base + k] * (Float32(1.0) + pmod[m_base + dh * 4 + k]) + pmod[m_base + dh * 3 + k]
+        var pm_h = runner.linear_rows(px_n2, n_vox, pb.mlp_fc1, dk + 3)
+        for i in range(len(pm_h)):
+            pm_h[i] = _gelu(pm_h[i])
+        var pm_o = runner.linear_rows(pm_h, n_vox, pb.mlp_fc2, dk + 4)
+        for t in range(n_tok):
+            for vp in range(p3):
+                var m_base = t * stride_t + vp * 6 * dh
+                var v_base = (t * p3 + vp) * dh
+                for k in range(dh):
+                    px[v_base + k] += pm_o[v_base + k] * pmod[m_base + dh * 5 + k]
+
+    var final_in = _layer_norm_rows(px, n_vox, dh)
+    var sdf_out = runner.linear_rows(final_in, n_vox, weights.dec_out, 8002)
+    for i in range(len(sdf_out)):
+        sdf_out[i] = max(Float32(-1.0), min(Float32(1.0), sdf_out[i]))
+    return sdf_out^
+
+
+def sample_x0_gpu(
+    mut runner: GpuSparseDiTRunner,
+    weights: SparseDiTWeights,
+    patch_coords: List[PatchCoord],
+    cond_tokens: List[Float32],
+    n_cond: Int,
+    steps: Int = 15,
+    guidance_scale: Float32 = 4.0,
+    cfg_low: Float32 = 0.0,
+    cfg_high: Float32 = 1.0,
+    seed: UInt64 = 2026,
+) -> List[Float32]:
+    """Persistent-GPU x0-prediction diffusion sampler backed by `GpuSparseDiTRunner`."""
+    var n_tok = len(patch_coords)
+    var pd = weights.cfg.patch_dim()
+    var total = n_tok * pd
+    if total == 0 or steps <= 0:
+        return List[Float32]()
+    var rng = seed
+    var latents = List[Float32](capacity=total)
+    for _ in range(total):
+        latents.append(_gauss_next(rng))
+    var use_cfg = guidance_scale > Float32(1.0) and n_cond > 0
+    var uncond = List[Float32](length=len(cond_tokens), fill=Float32(0.0))
+    for step in range(steps):
+        var t = Float32(step) / Float32(steps)
+        var t_next = Float32(step + 1) / Float32(steps)
+        var x_cond = sparse_dit_forward_gpu(runner, weights, latents, patch_coords, t, cond_tokens, n_cond)
+        var pred: List[Float32]
+        if use_cfg and t < cfg_high and (cfg_low == Float32(0.0) or t > cfg_low):
+            var x_uncond = sparse_dit_forward_gpu(runner, weights, latents, patch_coords, t, uncond, n_cond)
+            pred = List[Float32](capacity=total)
+            for i in range(total):
+                var v = x_uncond[i] + guidance_scale * (x_cond[i] - x_uncond[i])
+                pred.append(max(Float32(-1.0), min(Float32(1.0), v)))
+        else:
+            pred = x_cond^
         for i in range(total):
             var eps = _gauss_next(rng)
             latents[i] = pred[i] * t_next + (Float32(1.0) - t_next) * eps

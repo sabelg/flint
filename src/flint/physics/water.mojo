@@ -366,6 +366,10 @@ struct ShallowWaterGrid(Copyable, Movable):
     var depth: List[Float32]     # water column depth h(x, z) >= 0; surface eta = b + h
     var vel_x: List[Float32]     # depth-averaged flow u(x, z)
     var vel_z: List[Float32]     # depth-averaged flow w(x, z)
+    var _scratch_h: List[Float32]
+    var _scratch_u: List[Float32]
+    var _scratch_w: List[Float32]
+    var gpu_dirty: Bool
     var steps_run: Int
 
     def __init__(
@@ -392,6 +396,10 @@ struct ShallowWaterGrid(Copyable, Movable):
         self.depth = List[Float32](length=total, fill=d0)
         self.vel_x = List[Float32](length=total, fill=Float32(0.0))
         self.vel_z = List[Float32](length=total, fill=Float32(0.0))
+        self._scratch_h = List[Float32](length=total, fill=Float32(0.0))
+        self._scratch_u = List[Float32](length=total, fill=Float32(0.0))
+        self._scratch_w = List[Float32](length=total, fill=Float32(0.0))
+        self.gpu_dirty = True
         self.steps_run = 0
 
     @always_inline
@@ -483,9 +491,12 @@ struct ShallowWaterGrid(Copyable, Movable):
         var h_dt = min(dt, Float32(0.05)) / Float32(n_sub)
         var inv_dx = Float32(1.0) / self.cell_size
         var total = self.nx * self.nz
-        var next_h = List[Float32](length=total, fill=Float32(0.0))
-        var next_u = List[Float32](length=total, fill=Float32(0.0))
-        var next_w = List[Float32](length=total, fill=Float32(0.0))
+        if len(self._scratch_h) != total:
+            self._scratch_h = List[Float32](length=total, fill=Float32(0.0))
+        if len(self._scratch_u) != total:
+            self._scratch_u = List[Float32](length=total, fill=Float32(0.0))
+        if len(self._scratch_w) != total:
+            self._scratch_w = List[Float32](length=total, fill=Float32(0.0))
         var wind_k = Float32(0.015) * h_dt
 
         for _ in range(n_sub):
@@ -516,8 +527,8 @@ struct ShallowWaterGrid(Copyable, Movable):
                     var w_new = (Float32(0.92) * self.vel_z[k] + Float32(0.08) * w_avg - self.gravity * deta_dz * h_dt) * damp
                     u_new += (wind_vel.x - u_new) * wind_k
                     w_new += (wind_vel.z - w_new) * wind_k
-                    next_u[k] = max(Float32(-12.0), min(Float32(12.0), u_new))
-                    next_w[k] = max(Float32(-12.0), min(Float32(12.0), w_new))
+                    self._scratch_u[k] = max(Float32(-12.0), min(Float32(12.0), u_new))
+                    self._scratch_w[k] = max(Float32(-12.0), min(Float32(12.0), w_new))
 
             for iz in range(self.nz):
                 var iz_m = max(0, iz - 1)
@@ -531,19 +542,20 @@ struct ShallowWaterGrid(Copyable, Movable):
                     var k_d = iz_m * self.nx + ix
                     var k_u = iz_p * self.nx + ix
                     # Continuity: dh/dt = -div(h * v) with gentle Lax-Friedrichs diffusion
-                    var qx_r = self.depth[k_r] * next_u[k_r]
-                    var qx_l = self.depth[k_l] * next_u[k_l]
-                    var qz_u = self.depth[k_u] * next_w[k_u]
-                    var qz_d = self.depth[k_d] * next_w[k_d]
+                    var qx_r = self.depth[k_r] * self._scratch_u[k_r]
+                    var qx_l = self.depth[k_l] * self._scratch_u[k_l]
+                    var qz_u = self.depth[k_u] * self._scratch_w[k_u]
+                    var qz_d = self.depth[k_d] * self._scratch_w[k_d]
                     var div_q = ((qx_r - qx_l) + (qz_u - qz_d)) * Float32(0.5) * inv_dx
                     var h_avg = Float32(0.25) * (self.depth[k_l] + self.depth[k_r] + self.depth[k_d] + self.depth[k_u])
                     var h_new = Float32(0.96) * self.depth[k] + Float32(0.04) * h_avg - div_q * h_dt
-                    next_h[k] = max(Float32(0.01), h_new)
+                    self._scratch_h[k] = max(Float32(0.01), h_new)
 
             for k in range(total):
-                self.depth[k] = next_h[k]
-                self.vel_x[k] = next_u[k]
-                self.vel_z[k] = next_w[k]
+                self.depth[k] = self._scratch_h[k]
+                self.vel_x[k] = self._scratch_u[k]
+                self.vel_z[k] = self._scratch_w[k]
+        self.gpu_dirty = True
         self.steps_run += 1
 
     def sample_surface(self, world_x: Float32, world_z: Float32) -> Tuple[Float32, Vec3, Vec3]:

@@ -21,7 +21,7 @@ from flint.core.detmath import det_atan2
 from flint.nav.navmesh import NavMesh
 from flint.nav.pathfollow import NavPathFollower, NAV_FOLLOW_FAILED, NAV_FOLLOW_ARRIVED, NAV_FOLLOW_OFFMESH_TRAVERSE
 from flint.physics.world import PhysicsWorld
-from flint.ai.eqs import CoverPoint, EnvQuery, generate_cover_points, find_best_cover
+from flint.ai.eqs import CoverMap, CoverPoint, EQS_STATUS_DONE, EnvQuery, EnvQueryManager, generate_cover_points, find_best_cover
 from flint.ai.behavior_tree import (
     Blackboard,
     BehaviorTree,
@@ -378,6 +378,101 @@ struct BtTaskLibrary(Copyable, Movable):
                     self._start(i, bb, ctx, nav)
                     self.phase[i] = _TASK_ACTIVE
                 var r = self._step_with_physics(i, bb, ctx, nav, physics, safe_dt)
+                if r != BT_RUNNING:
+                    self.phase[i] = _TASK_DONE
+                    state.set_action_status(aid, r)
+            elif self.phase[i] == _TASK_ACTIVE:
+                self.phase[i] = _TASK_IDLE
+                self._abort(i, ctx)
+        if ctx.auto_integrate:
+            if ctx.follower.offmesh_landed:
+                ctx.follower.offmesh_landed = False
+                ctx.position = ctx.follower.offmesh_to
+            if ctx.follower.state == NAV_FOLLOW_OFFMESH_TRAVERSE:
+                ctx.position = ctx.follower.offmesh_position()
+            elif ctx.velocity.length_squared() > Float32(0.0):
+                var np = ctx.position + ctx.velocity * safe_dt
+                var near = nav.find_nearest_poly(np, Float32(2.0))
+                if near[0] >= 0:
+                    np.y = near[1].y
+                ctx.position = np
+        return st
+
+    def _step_with_tactical(
+        mut self,
+        i: Int,
+        mut bb: Blackboard,
+        mut ctx: BtAgentContext,
+        nav: NavMesh,
+        physics: PhysicsWorld,
+        mut cover_map: CoverMap,
+        mut eqs_mgr: EnvQueryManager,
+        dt: Float32,
+    ) -> UInt8:
+        """Executes `BT_TASK_FIND_COVER` via cached spatial-hashed `CoverMap` (baked once per
+        `nav.epoch`) and `BT_TASK_RUN_EQS` via budgeted `EnvQueryManager`."""
+        var sp = self.specs[i]
+        if sp.kind == BT_TASK_FIND_COVER:
+            var threat = bb.get_vec3(sp.aux_key) if sp.aux_key >= 0 else Vec3()
+            if cover_map.baked_epoch != nav.epoch or len(cover_map.points) == 0:
+                _ = cover_map.bake(nav, physics, Float32(1.0), sp.aux_f32)
+            var found = cover_map.find_best_cover(ctx.position, threat, physics, sp.radius, sp.aux_f32)
+            self.cover_tasks_executed += 1
+            if found[0]:
+                bb.set_vec3(sp.bb_key, found[1].pos)
+                return BT_SUCCESS
+            return BT_FAILURE
+        if sp.kind == BT_TASK_RUN_EQS:
+            var q_idx = sp.value_int
+            if q_idx < 0 or q_idx >= len(self.eqs_queries):
+                return BT_FAILURE
+            var q = self.eqs_queries[q_idx].copy()
+            q.center = ctx.position
+            var hid = eqs_mgr.submit(q, nav)
+            # Step budgeted queue immediately if budget allows, otherwise evaluate deterministically
+            _ = eqs_mgr.step_budgeted(nav, physics)
+            var res = eqs_mgr.take_result(hid) if eqs_mgr.status(hid) == EQS_STATUS_DONE else q.run(nav, physics)
+            self.eqs_tasks_executed += 1
+            if res.best_index >= 0 and res.best_index < len(res.items):
+                bb.set_vec3(sp.bb_key, res.items[res.best_index].pos)
+                return BT_SUCCESS
+            return BT_FAILURE
+        return self._step_with_physics(i, bb, ctx, nav, physics, dt)
+
+    def tick_with_tactical(
+        mut self,
+        tree: BehaviorTree,
+        mut bb: Blackboard,
+        mut state: BtExecutionState,
+        mut ctx: BtAgentContext,
+        nav: NavMesh,
+        physics: PhysicsWorld,
+        mut cover_map: CoverMap,
+        mut eqs_mgr: EnvQueryManager,
+        dt: Float32,
+    ) -> UInt8:
+        """Full tactical BT tick routing cover & EQS tasks through shared `CoverMap` & `EnvQueryManager`."""
+        var safe_dt = dt if (isfinite(dt) and dt > Float32(0.0)) else Float32(0.0)
+        var n = len(self.specs)
+        var prev_counts = List[Int](capacity=n)
+        for i in range(n):
+            var aid = self.specs[i].action_id
+            prev_counts.append(state.action_exec_counts[aid] if aid < len(state.action_exec_counts) else 0)
+        var st = tree.tick(bb, state, safe_dt)
+        if len(self.services.bindings) > 0:
+            _ = self.services.dispatch_state(state, bb, safe_dt)
+        for i in range(n):
+            var aid = self.specs[i].action_id
+            var after = state.action_exec_counts[aid] if aid < len(state.action_exec_counts) else 0
+            if after > prev_counts[i]:
+                if self.phase[i] == _TASK_DONE:
+                    self.phase[i] = _TASK_IDLE
+                    state.set_action_status(aid, BT_RUNNING)
+                    continue
+                if self.phase[i] == _TASK_IDLE:
+                    self._start(i, bb, ctx, nav)
+                    self.phase[i] = _TASK_ACTIVE
+                var r = self._step_with_tactical(i, bb, ctx, nav, physics, cover_map, eqs_mgr, safe_dt)
                 if r != BT_RUNNING:
                     self.phase[i] = _TASK_DONE
                     state.set_action_status(aid, r)

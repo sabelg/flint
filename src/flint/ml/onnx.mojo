@@ -95,6 +95,7 @@ comptime OP_QUANTIZE_LINEAR: Int = 36
 comptime OP_DEQUANTIZE_LINEAR: Int = 37
 comptime OP_QLINEAR_MATMUL: Int = 38
 comptime OP_MATMUL_INTEGER: Int = 39
+comptime OP_MATMUL_NBITS: Int = 40
 comptime OP_REDUCE_MEAN: Int = 60
 comptime OP_LSTM: Int = 61
 comptime OP_CONV_TRANSPOSE: Int = 62
@@ -131,6 +132,7 @@ def op_code(name: String) -> Int:
     if name == "DequantizeLinear": return OP_DEQUANTIZE_LINEAR
     if name == "QLinearMatMul": return OP_QLINEAR_MATMUL
     if name == "MatMulInteger": return OP_MATMUL_INTEGER
+    if name == "MatMulNBits": return OP_MATMUL_NBITS
     if name == "ReduceMean": return OP_REDUCE_MEAN
     if name == "LSTM": return OP_LSTM
     if name == "ConvTranspose": return OP_CONV_TRANSPOSE
@@ -1294,25 +1296,6 @@ struct OnnxModel(Movable):
             if m > 0x7FFFFFFF // max(kk, n) or m > MAX_RANGE_ELEMS // max(1, n):
                 return Tensor()
             var ci = self._in(k, 2)
-            if w_compact:
-                if ci >= 0:
-                    return Tensor()
-                var widx: Int
-                var wkey = wid * 4 + (1 if tb else 0)
-                if w_dt == DT_F16:
-                    widx = self.gpu.value().weight_f16(wkey, w.raw_ptr(), w.shape[0], w.shape[1])
-                elif w_dt == DT_BF16:
-                    widx = self.gpu.value().weight_bf16(wkey, w.raw_ptr(), w.shape[0], w.shape[1])
-                else:
-                    widx = self.gpu.value().weight_i8(wkey, w.raw_ptr(), w.shape[0], w.shape[1], w.scale, w.zero_point)
-                if self.resident:
-                    var pa = self._dev(xi)
-                    var outd = self._dev_out([m, n])
-                    self.gpu.value().matmul_compact_dev(w_dt, pa, widx, self._pend_ptr(), m, kk, n, tb)
-                    return outd^
-                var out = Tensor.zeros([m, n])
-                self.gpu.value().matmul_compact(w_dt, x.fptr(), widx, out.fptr(), m, kk, n, tb)
-                return out^
             var bias = 0
             var bias_key = 0
             if ci >= 0:
@@ -1326,6 +1309,23 @@ struct OnnxModel(Movable):
                     return Tensor()
                 bias = c.fptr()
                 bias_key = ci * 4 + 2
+            if w_compact:
+                var widx: Int
+                var wkey = wid * 4 + (1 if tb else 0)
+                if w_dt == DT_F16:
+                    widx = self.gpu.value().weight_f16(wkey, w.raw_ptr(), w.shape[0], w.shape[1])
+                elif w_dt == DT_BF16:
+                    widx = self.gpu.value().weight_bf16(wkey, w.raw_ptr(), w.shape[0], w.shape[1])
+                else:
+                    widx = self.gpu.value().weight_i8(wkey, w.raw_ptr(), w.shape[0], w.shape[1], w.scale, w.zero_point)
+                if self.resident:
+                    var pa = self._dev(xi)
+                    var outd = self._dev_out([m, n])
+                    self.gpu.value().matmul_compact_dev(w_dt, pa, widx, self._pend_ptr(), m, kk, n, tb, bias, bias_key)
+                    return outd^
+                var out = Tensor.zeros([m, n])
+                self.gpu.value().matmul_compact(w_dt, x.fptr(), widx, out.fptr(), m, kk, n, tb, bias, bias_key)
+                return out^
             var widx = self.gpu.value().weight(wid * 4 + (1 if tb else 0), w.fptr(), w.shape[0], w.shape[1], tb)
             if self.resident:
                 var pa = self._dev(xi)
@@ -2021,16 +2021,28 @@ struct OnnxModel(Movable):
             ref sc = self.values[self._req_in(k, 1)]
             var zpi = self._in(k, 2)
             var is_signed = False
-            var zp = 0
+            var per_axis = sc.numel() > 1 and x.rank() > 0
+            var axis = norm_axis(node.attr_i("axis", 1), max(1, x.rank())) if per_axis else 0
+            var inner = 1
+            if per_axis:
+                for d in range(axis + 1, x.rank()):
+                    inner *= x.shape[d]
+            var axis_dim = x.shape[axis] if per_axis else 1
+            var zp0 = 0
             if zpi >= 0:
                 is_signed = self.values[zpi].dtype == DT_I8
-                zp = self.values[zpi].int_at(0)
-            var scale = sc.fget(0) if sc.numel() > 0 else Float32(1.0)
-            if scale == Float32(0.0):
-                scale = Float32(1.0)
+                zp0 = self.values[zpi].int_at(0)
+            var sc0 = sc.fget(0) if sc.numel() > 0 else Float32(1.0)
+            if sc0 == Float32(0.0):
+                sc0 = Float32(1.0)
             var n = x.numel()
             var raw = List[UInt8](length=n, fill=0)
             for idx in range(n):
+                var c = ((idx // inner) % axis_dim) if per_axis else 0
+                var scale = sc.fget(c) if (per_axis and c < sc.numel()) else sc0
+                if scale == Float32(0.0):
+                    scale = Float32(1.0)
+                var zp = self.values[zpi].int_at(c) if (per_axis and zpi >= 0 and c < self.values[zpi].numel()) else zp0
                 var qf = x.fget(idx) / scale + Float32(zp)
                 var qi = Int(qf + Float32(0.5)) if qf >= Float32(0.0) else Int(qf - Float32(0.5))
                 if is_signed:
@@ -2039,23 +2051,82 @@ struct OnnxModel(Movable):
                     qi = max(0, min(255, qi))
                 raw[idx] = UInt8(qi & 0xFF)
             if is_signed:
-                out.append(Tensor.int8(x.shape.copy(), raw^, scale, zp))
+                out.append(Tensor.int8(x.shape.copy(), raw^, sc0, zp0))
             else:
-                out.append(Tensor.uint8(x.shape.copy(), raw^, scale, zp))
+                out.append(Tensor.uint8(x.shape.copy(), raw^, sc0, zp0))
         elif op == OP_DEQUANTIZE_LINEAR:
             ref sc = self.values[self._req_in(k, 1)]
             var zpi = self._in(k, 2)
-            var zp = self.values[zpi].int_at(0) if zpi >= 0 else x.zero_point
-            var scale = sc.fget(0) if sc.numel() > 0 else x.scale
+            var per_axis = sc.numel() > 1 and x.rank() > 0
+            var axis = norm_axis(node.attr_i("axis", 1), max(1, x.rank())) if per_axis else 0
+            var inner = 1
+            if per_axis:
+                for d in range(axis + 1, x.rank()):
+                    inner *= x.shape[d]
+            var axis_dim = x.shape[axis] if per_axis else 1
+            var zp0 = self.values[zpi].int_at(0) if zpi >= 0 else x.zero_point
+            var sc0 = sc.fget(0) if sc.numel() > 0 else x.scale
             var n = x.numel()
             var dst = Tensor.zeros(x.shape.copy())
             for idx in range(n):
+                var c = ((idx // inner) % axis_dim) if per_axis else 0
+                var scale = sc.fget(c) if (per_axis and c < sc.numel()) else sc0
+                var zp = self.values[zpi].int_at(c) if (per_axis and zpi >= 0 and c < self.values[zpi].numel()) else zp0
                 if x.dtype == DT_I8 or x.dtype == DT_U8:
                     var raw_b = x.raw[idx] if x.ext == 0 else Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=x.ext).unsafe_load(idx)
                     var iv = (Int(raw_b) - 256 if Int(raw_b) >= 128 else Int(raw_b)) if x.dtype == DT_I8 else Int(raw_b)
                     dst.f[idx] = Float32(iv - zp) * scale
                 else:
                     dst.f[idx] = (x.fget(idx) - Float32(zp)) * scale
+            out.append(dst^)
+        elif op == OP_MATMUL_NBITS:
+            # ONNX contrib MatMulNBits: A[M, K], B_packed[N, n_blocks, blob_bytes], scales[N * n_blocks], optional zp
+            ref bp = self.values[self._req_in(k, 1)]
+            ref bsc = self.values[self._req_in(k, 2)]
+            var zpi = self._in(k, 3)
+            var bits = node.attr_i("bits", 4)
+            var block_size = max(1, node.attr_i("block_size", 32))
+            var kk = node.attr_i("K", x.shape[x.rank() - 1] if x.rank() >= 1 else 0)
+            var n_out = node.attr_i("N", bp.shape[0] if bp.rank() >= 1 else 0)
+            var m = x.numel() // max(1, kk)
+            var n_blocks = (kk + block_size - 1) // block_size
+            var blob_bytes = (block_size * bits + 7) // 8
+            var bp_addr = bp.ext if bp.ext != 0 else (Int(bp.raw.unsafe_ptr()) if len(bp.raw) > 0 else 0)
+            var bp_len = bp.numel() if bp.ext != 0 else len(bp.raw)
+            var dst = Tensor.zeros([m, n_out])
+            for r in range(m):
+                for col in range(n_out):
+                    var acc = Float32(0.0)
+                    for bi in range(n_blocks):
+                        var sc_idx = col * n_blocks + bi
+                        var sc_v = bsc.fget(sc_idx) if sc_idx < bsc.numel() else Float32(1.0)
+                        var zp_v = Float32(8.0) if bits == 4 else Float32(128.0)
+                        if zpi >= 0:
+                            ref zt = self.values[zpi]
+                            if bits == 4:
+                                var zbyte_i = sc_idx // 2
+                                var z_addr = zt.ext if zt.ext != 0 else (Int(zt.raw.unsafe_ptr()) if len(zt.raw) > 0 else 0)
+                                var z_len = zt.numel() if zt.ext != 0 else len(zt.raw)
+                                var zb = Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=z_addr).unsafe_offset(zbyte_i).unsafe_load()) if (z_addr != 0 and zbyte_i < z_len) else 0x88
+                                zp_v = Float32((zb & 0xF) if (sc_idx & 1) == 0 else ((zb >> 4) & 0xF))
+                            elif sc_idx < zt.numel():
+                                zp_v = Float32(zt.int_at(sc_idx))
+                        var b_base = (col * n_blocks + bi) * blob_bytes
+                        var k_start = bi * block_size
+                        var k_end = min(kk, k_start + block_size)
+                        for ki in range(k_start, k_end):
+                            var local_k = ki - k_start
+                            var qv: Float32
+                            if bits == 4:
+                                var byte_idx = b_base + (local_k >> 1)
+                                var bval = Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=bp_addr).unsafe_offset(byte_idx).unsafe_load()) if (bp_addr != 0 and byte_idx < bp_len) else 0
+                                qv = Float32((bval & 0xF) if (local_k & 1) == 0 else ((bval >> 4) & 0xF))
+                            else:
+                                var byte_idx = b_base + local_k
+                                var bval = Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=bp_addr).unsafe_offset(byte_idx).unsafe_load()) if (bp_addr != 0 and byte_idx < bp_len) else 0
+                                qv = Float32(bval)
+                            acc += x.fget(r * kk + ki) * ((qv - zp_v) * sc_v)
+                    dst.f[r * n_out + col] = acc
             out.append(dst^)
         elif op == OP_QLINEAR_MATMUL:
             # Inputs: a, a_scale, a_zp, b, b_scale, b_zp, y_scale, y_zp

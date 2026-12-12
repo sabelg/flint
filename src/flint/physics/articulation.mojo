@@ -17,10 +17,12 @@ Implements Roy Featherstone's *Rigid Body Dynamics Algorithms* (2008) in exact `
   3. Pure-Mojo URDF (`compile_urdf_xml`) and MJCF (`compile_mjcf_xml`) XML compilers.
 """
 from std.collections import List
+from std.memory import bitcast
 from std.utils import StaticTuple
 from std.math import abs, acos, cos, max, min, sin, sqrt
 
 from flint.core.math import Quat, Vec3
+from flint.core.serial import BlobWriter, BlobReader, fourcc
 from flint.physics.poly_inertia import PolyInertiaResult
 
 comptime ARTIC_JOINT_FIXED: Int = 0
@@ -28,6 +30,13 @@ comptime ARTIC_JOINT_REVOLUTE: Int = 1
 comptime ARTIC_JOINT_PRISMATIC: Int = 2
 comptime ARTIC_JOINT_SPHERICAL: Int = 3
 comptime ARTIC_JOINT_FREE: Int = 4
+
+comptime ARTIC_COLLIDER_SPHERE: Int = 0
+comptime ARTIC_COLLIDER_CAPSULE: Int = 1
+comptime ARTIC_COLLIDER_BOX: Int = 2
+
+comptime ARTIC_BLOB_TAG: UInt32 = fourcc("ARTC")
+comptime ARTIC_BLOB_VERSION: Int = 1
 
 
 # =========================================================================
@@ -695,13 +704,17 @@ struct ArticulationLink(Copyable, Movable):
 
 @fieldwise_init
 struct ArticulationCollider(Copyable, ImplicitlyCopyable, Movable):
-    """Sphere proxy collider attached to an articulation link for two-way `PhysicsWorld` contact coupling."""
+    """Shape proxy collider (sphere, capsule, or box) attached to an articulation link
+    for two-way `PhysicsWorld` contact coupling."""
     var link_idx: Int
     var local_offset: Vec3d
     var radius: Float64
     var restitution: Float64
     var friction: Float64
     var proxy_body_id: Int
+    var shape_kind: Int          # ARTIC_COLLIDER_SPHERE / CAPSULE / BOX
+    var half_extents: Vec3d      # box half-extents or (radius, half_height, radius) for capsule
+    var local_rot: Quat
 
     def __init__(
         out self,
@@ -710,6 +723,9 @@ struct ArticulationCollider(Copyable, ImplicitlyCopyable, Movable):
         local_offset: Vec3d = Vec3d(),
         restitution: Float64 = 0.1,
         friction: Float64 = 0.6,
+        shape_kind: Int = ARTIC_COLLIDER_SPHERE,
+        half_extents: Vec3d = Vec3d(0.15, 0.15, 0.15),
+        local_rot: Quat = Quat(),
     ):
         self.link_idx = link_idx
         self.local_offset = local_offset
@@ -717,6 +733,9 @@ struct ArticulationCollider(Copyable, ImplicitlyCopyable, Movable):
         self.restitution = max(0.0, min(1.0, restitution))
         self.friction = max(0.0, friction)
         self.proxy_body_id = -1
+        self.shape_kind = shape_kind
+        self.half_extents = half_extents
+        self.local_rot = local_rot
 
 
 struct FeatherstoneArticulation(Copyable, Movable):
@@ -1393,6 +1412,155 @@ struct FeatherstoneArticulation(Copyable, Movable):
 # 4. Pure-Mojo URDF & MJCF XML Compilers
 # =========================================================================
 
+    def serialize(self, mut w: BlobWriter):
+        """Serializes full `FeatherstoneArticulation` topology, link parameters, colliders, and `(q, qd, tau)` state."""
+        w.begin(ARTIC_BLOB_TAG, ARTIC_BLOB_VERSION)
+        w.text(self.name)
+        w.u64(bitcast[DType.uint64](self.base_pos.x))
+        w.u64(bitcast[DType.uint64](self.base_pos.y))
+        w.u64(bitcast[DType.uint64](self.base_pos.z))
+        for i in range(9):
+            w.u64(bitcast[DType.uint64](self.base_rot.m[i]))
+        w.integer(len(self.links))
+        for li in range(len(self.links)):
+            ref lk = self.links[li]
+            w.text(lk.name)
+            w.integer(lk.parent)
+            w.integer(lk.joint_type)
+            w.u64(bitcast[DType.uint64](lk.axis.x))
+            w.u64(bitcast[DType.uint64](lk.axis.y))
+            w.u64(bitcast[DType.uint64](lk.axis.z))
+            for i in range(9):
+                w.u64(bitcast[DType.uint64](lk.parent_to_joint.E.m[i]))
+            w.u64(bitcast[DType.uint64](lk.parent_to_joint.r.x))
+            w.u64(bitcast[DType.uint64](lk.parent_to_joint.r.y))
+            w.u64(bitcast[DType.uint64](lk.parent_to_joint.r.z))
+            w.u64(bitcast[DType.uint64](lk.inertia.mass))
+            w.u64(bitcast[DType.uint64](lk.inertia.com.x))
+            w.u64(bitcast[DType.uint64](lk.inertia.com.y))
+            w.u64(bitcast[DType.uint64](lk.inertia.com.z))
+            for i in range(9):
+                w.u64(bitcast[DType.uint64](lk.inertia.I_com.m[i]))
+            w.u64(bitcast[DType.uint64](lk.armature))
+            w.u64(bitcast[DType.uint64](lk.damping))
+            w.u64(bitcast[DType.uint64](lk.coulomb_friction))
+            w.boolean(lk.has_limits)
+            w.u64(bitcast[DType.uint64](lk.q_min))
+            w.u64(bitcast[DType.uint64](lk.q_max))
+            w.u64(bitcast[DType.uint64](lk.kp))
+            w.u64(bitcast[DType.uint64](lk.kd))
+            w.u64(bitcast[DType.uint64](lk.q_target))
+            w.u64(bitcast[DType.uint64](lk.qd_target))
+            w.u64(bitcast[DType.uint64](lk.max_effort))
+        w.integer(len(self.colliders))
+        for ci in range(len(self.colliders)):
+            ref col = self.colliders[ci]
+            w.integer(col.link_idx)
+            w.u64(bitcast[DType.uint64](col.local_offset.x))
+            w.u64(bitcast[DType.uint64](col.local_offset.y))
+            w.u64(bitcast[DType.uint64](col.local_offset.z))
+            w.u64(bitcast[DType.uint64](col.radius))
+            w.u64(bitcast[DType.uint64](col.restitution))
+            w.u64(bitcast[DType.uint64](col.friction))
+            w.integer(col.proxy_body_id)
+            w.integer(col.shape_kind)
+            w.u64(bitcast[DType.uint64](col.half_extents.x))
+            w.u64(bitcast[DType.uint64](col.half_extents.y))
+            w.u64(bitcast[DType.uint64](col.half_extents.z))
+            w.quat(col.local_rot)
+        w.integer(self.total_dof)
+        for i in range(self.total_dof):
+            w.u64(bitcast[DType.uint64](self.q[i]))
+            w.u64(bitcast[DType.uint64](self.qd[i]))
+            w.u64(bitcast[DType.uint64](self.qdd[i]))
+            w.u64(bitcast[DType.uint64](self.tau[i]))
+        w.end()
+
+    @staticmethod
+    def deserialize(mut r: BlobReader) raises -> FeatherstoneArticulation:
+        """Restores `FeatherstoneArticulation` topology, colliders, and `(q, qd, tau)` state."""
+        _ = r.enter(ARTIC_BLOB_TAG, ARTIC_BLOB_VERSION)
+        var art = FeatherstoneArticulation(r.text())
+        var bx = bitcast[DType.float64](r.u64())
+        var by = bitcast[DType.float64](r.u64())
+        var bz = bitcast[DType.float64](r.u64())
+        art.base_pos = Vec3d(bx, by, bz)
+        for i in range(9):
+            art.base_rot.m[i] = bitcast[DType.float64](r.u64())
+        var n_links = r.integer()
+        if r.failed or n_links < 0 or n_links > 4096:
+            raise Error("articulation blob: invalid link count")
+        for _ in range(n_links):
+            var lname = r.text()
+            var par = r.integer()
+            var jtype = r.integer()
+            var ax = bitcast[DType.float64](r.u64())
+            var ay = bitcast[DType.float64](r.u64())
+            var az = bitcast[DType.float64](r.u64())
+            var ptj_R = Mat3d.identity()
+            for i in range(9):
+                ptj_R.m[i] = bitcast[DType.float64](r.u64())
+            var rx = bitcast[DType.float64](r.u64())
+            var ry = bitcast[DType.float64](r.u64())
+            var rz = bitcast[DType.float64](r.u64())
+            var mass = bitcast[DType.float64](r.u64())
+            var cx = bitcast[DType.float64](r.u64())
+            var cy = bitcast[DType.float64](r.u64())
+            var cz = bitcast[DType.float64](r.u64())
+            var icom = Mat3d.identity()
+            for i in range(9):
+                icom.m[i] = bitcast[DType.float64](r.u64())
+            var inert = SpatialInertia(mass, Vec3d(cx, cy, cz), icom)
+            var lk = ArticulationLink(
+                lname, par, jtype, Vec3d(ax, ay, az),
+                SpatialTransform(ptj_R, Vec3d(rx, ry, rz)), inert,
+            )
+            lk.armature = bitcast[DType.float64](r.u64())
+            lk.damping = bitcast[DType.float64](r.u64())
+            lk.coulomb_friction = bitcast[DType.float64](r.u64())
+            lk.has_limits = r.boolean()
+            lk.q_min = bitcast[DType.float64](r.u64())
+            lk.q_max = bitcast[DType.float64](r.u64())
+            lk.kp = bitcast[DType.float64](r.u64())
+            lk.kd = bitcast[DType.float64](r.u64())
+            lk.q_target = bitcast[DType.float64](r.u64())
+            lk.qd_target = bitcast[DType.float64](r.u64())
+            lk.max_effort = bitcast[DType.float64](r.u64())
+            _ = art.add_link(lk^)
+        var n_col = r.integer()
+        if r.failed or n_col < 0 or n_col > 4096:
+            raise Error("articulation blob: invalid collider count")
+        for _ in range(n_col):
+            var lidx = r.integer()
+            var ox = bitcast[DType.float64](r.u64())
+            var oy = bitcast[DType.float64](r.u64())
+            var oz = bitcast[DType.float64](r.u64())
+            var rad = bitcast[DType.float64](r.u64())
+            var rest = bitcast[DType.float64](r.u64())
+            var fric = bitcast[DType.float64](r.u64())
+            var pbid = r.integer()
+            var skind = r.integer()
+            var hx = bitcast[DType.float64](r.u64())
+            var hy = bitcast[DType.float64](r.u64())
+            var hz = bitcast[DType.float64](r.u64())
+            var lrot = r.quat()
+            var col = ArticulationCollider(
+                lidx, rad, Vec3d(ox, oy, oz), rest, fric, skind, Vec3d(hx, hy, hz), lrot
+            )
+            col.proxy_body_id = pbid
+            art.colliders.append(col)
+        var tdof = r.integer()
+        if r.failed or tdof != art.total_dof:
+            raise Error("articulation blob: DOF mismatch")
+        for i in range(tdof):
+            art.q[i] = bitcast[DType.float64](r.u64())
+            art.qd[i] = bitcast[DType.float64](r.u64())
+            art.qdd[i] = bitcast[DType.float64](r.u64())
+            art.tau[i] = bitcast[DType.float64](r.u64())
+        r.leave()
+        return art^
+
+
 def _xml_find_substr(text: String, needle: String, start: Int = 0) -> Int:
     var n = text.byte_length()
     var m = needle.byte_length()
@@ -1748,123 +1916,4 @@ def compile_urdf_xml(xml: String) -> FeatherstoneArticulation:
             break
 
     return art^
-
-
-def compile_mjcf_xml(xml: String) -> FeatherstoneArticulation:
-    """Pure-Mojo MuJoCo MJCF XML parser & compiler supporting nested `<body>`, `<inertial>`,
-    and `<joint type="hinge|slide|ball" axis range damping armature>` elements."""
-    var art = FeatherstoneArticulation("mjcf_model")
-    var mpos = _xml_find_substr(xml, "<mujoco", 0)
-    if mpos >= 0:
-        var mend = _xml_find_substr(xml, ">", mpos)
-        if mend > mpos:
-            art.name = _xml_attr(_xml_slice(xml, mpos, mend + 1), "model", "mjcf_model")
-
-    var wb_start = _xml_find_substr(xml, "<worldbody", 0)
-    var scan_pos = wb_start if wb_start >= 0 else 0
-    var scan_end = _xml_find_substr(xml, "</worldbody>", scan_pos)
-    if scan_end < 0:
-        scan_end = xml.byte_length()
-
-    # Stack of active parent link indices as we traverse nested <body> ... </body> tags
-    var parent_stack = List[Int]()
-    parent_stack.append(-1)
-    var cur = scan_pos
-    while cur < scan_end:
-        var next_open = _xml_find_substr(xml, "<body", cur)
-        var next_close = _xml_find_substr(xml, "</body>", cur)
-        if next_open < 0 or next_open >= scan_end:
-            break
-        if next_close >= 0 and next_close < next_open:
-            if len(parent_stack) > 1:
-                _ = parent_stack.pop()
-            cur = next_close + 7
-            continue
-        var tag_end = _xml_find_substr(xml, ">", next_open)
-        if tag_end < 0 or tag_end >= scan_end:
-            break
-        var btag = _xml_slice(xml, next_open, tag_end + 1)
-        var bname = _xml_attr(btag, "name", "body_" + String(len(art.links)))
-        var bpos = _parse_vec3d(_xml_attr(btag, "pos", "0 0 0"))
-        var p_idx = parent_stack[len(parent_stack) - 1]
-
-        # Inspect direct child tags inside this <body> before the next nested <body or </body>
-        var sub_start = tag_end + 1
-        var sub_next_body = _xml_find_substr(xml, "<body", sub_start)
-        var sub_close = _xml_find_substr(xml, "</body>", sub_start)
-        var sub_end = scan_end
-        if sub_next_body >= 0 and sub_next_body < sub_end:
-            sub_end = sub_next_body
-        if sub_close >= 0 and sub_close < sub_end:
-            sub_end = sub_close
-        var own_blk = _xml_slice(xml, sub_start, sub_end)
-
-        var inertia = SpatialInertia()
-        var ip = _xml_find_substr(own_blk, "<inertial", 0)
-        if ip >= 0:
-            var ie = _xml_find_substr(own_blk, ">", ip)
-            var itag = _xml_slice(own_blk, ip, ie + 1)
-            inertia.mass = max(1.0e-6, _parse_f64_token(_xml_attr(itag, "mass", "1.0"), 1.0))
-            inertia.com = _parse_vec3d(_xml_attr(itag, "pos", "0 0 0"))
-            var diag_s = _xml_attr(itag, "diaginertia", "")
-            if diag_s.byte_length() > 0:
-                var dv = _parse_vec3d(diag_s, Vec3d(0.1, 0.1, 0.1))
-                inertia.I_com = Mat3d.diag(dv.x, dv.y, dv.z)
-
-        var jtype = ARTIC_JOINT_FIXED
-        var jaxis = Vec3d(0.0, 0.0, 1.0)
-        var jarm = 0.0
-        var jdamp = 0.0
-        var jfric = 0.0
-        var has_lim = False
-        var qmin = -3.141592653589793
-        var qmax = 3.141592653589793
-        var fp = _xml_find_substr(own_blk, "<freejoint", 0)
-        var jp = _xml_find_substr(own_blk, "<joint", 0)
-        if fp >= 0:
-            jtype = ARTIC_JOINT_FREE
-        elif jp >= 0:
-            var je = _xml_find_substr(own_blk, ">", jp)
-            var jtag = _xml_slice(own_blk, jp, je + 1)
-            var jt = _xml_attr(jtag, "type", "hinge")
-            if jt == "slide":
-                jtype = ARTIC_JOINT_PRISMATIC
-            elif jt == "ball":
-                jtype = ARTIC_JOINT_SPHERICAL
-            elif jt == "free":
-                jtype = ARTIC_JOINT_FREE
-            else:
-                jtype = ARTIC_JOINT_REVOLUTE
-            jaxis = _parse_vec3d(_xml_attr(jtag, "axis", "0 0 1"), Vec3d(0.0, 0.0, 1.0)).normalized()
-            jarm = _parse_f64_token(_xml_attr(jtag, "armature", "0"), 0.0)
-            jdamp = _parse_f64_token(_xml_attr(jtag, "damping", "0"), 0.0)
-            jfric = _parse_f64_token(_xml_attr(jtag, "frictionloss", "0"), 0.0)
-            var rng_s = _xml_attr(jtag, "range", "")
-            if rng_s.byte_length() > 0:
-                # Parse 2 floats from range="lo hi"
-                var sp = _xml_find_substr(rng_s, " ", 0)
-                if sp > 0:
-                    has_lim = True
-                    qmin = _parse_f64_token(_xml_slice(rng_s, 0, sp), qmin)
-                    qmax = _parse_f64_token(_xml_slice(rng_s, sp + 1, rng_s.byte_length()), qmax)
-
-        var lk = ArticulationLink(
-            bname,
-            p_idx,
-            jtype,
-            jaxis,
-            SpatialTransform(Mat3d.identity(), bpos),
-            inertia,
-        )
-        lk.armature = jarm
-        lk.damping = jdamp
-        lk.coulomb_friction = jfric
-        lk.has_limits = has_lim
-        lk.q_min = qmin
-        lk.q_max = qmax
-        var new_idx = art.add_link(lk^)
-        if _xml_find_substr(btag, "/>", 0) < 0:
-            parent_stack.append(new_idx)
-        cur = tag_end + 1
-
-    return art^
+# Note: MJCF XML compilation is unified in `flint.physics.mjcf` (`MjcfModel.to_featherstone` / `compile_mjcf_xml`).

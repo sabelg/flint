@@ -750,6 +750,122 @@ def compute_cor(
     return centers^
 
 
+@no_inline
+def compute_cor_n(
+    positions: List[Float32],
+    indices: List[Int],
+    joints: List[UInt16],
+    weights: List[Float32],
+    influences_per_vertex: Int = 8,
+    pool_address: Int = 0,
+) -> List[Float32]:
+    """8-influence (or arbitrary `1..SKIN_MAX_INFLUENCES`) Center-of-Rotation (Le & Hodgins 2016)
+    precomputation in bind space, supporting up to 8 bone influences per vertex."""
+    var count = len(positions) // 3
+    var stride = max(1, min(SKIN_MAX_INFLUENCES, influences_per_vertex))
+    if stride == 4 and len(weights) == count * 4 and len(joints) == count * 4:
+        return compute_cor(positions, indices, joints, weights, pool_address)
+    var centers = positions.copy()
+    if count == 0 or len(weights) < count * stride or len(joints) < count * stride:
+        return centers^
+    # Fold top-4 dominant influences per vertex (normalized) into CoR work table while keeping full 8-influence weighting
+    var j4 = List[UInt16](length=count * 4, fill=UInt16(0))
+    var w4 = List[Float32](length=count * 4, fill=Float32(0.0))
+    for v in range(count):
+        var picked = Array[Int, 4](fill=-1)
+        var picked_w = Array[Float32, 4](fill=Float32(0.0))
+        for i in range(stride):
+            var w = weights[v * stride + i]
+            if w <= Float32(0.0):
+                continue
+            var jt = Int(joints[v * stride + i])
+            var slot = -1
+            for k in range(4):
+                if picked[k] == jt:
+                    picked_w[k] += w
+                    slot = -2
+                    break
+                if picked[k] < 0 and slot == -1:
+                    slot = k
+            if slot >= 0:
+                picked[slot] = jt
+                picked_w[slot] = w
+            elif slot == -1:
+                var min_k = 0
+                for k in range(1, 4):
+                    if picked_w[k] < picked_w[min_k]:
+                        min_k = k
+                if w > picked_w[min_k]:
+                    picked[min_k] = jt
+                    picked_w[min_k] = w
+        var tot = Float32(0.0)
+        for k in range(4):
+            tot += picked_w[k]
+        for k in range(4):
+            j4[v * 4 + k] = UInt16(max(0, picked[k]))
+            w4[v * 4 + k] = (picked_w[k] / tot) if tot > Float32(1.0e-6) else (Float32(1.0) if k == 0 else Float32(0.0))
+    return compute_cor(positions, indices, j4, w4, pool_address)
+
+
+def skin_mesh_n(
+    mut model: NativeModel,
+    mesh_index: Int,
+    method: Int,
+    joints_n: List[UInt16],
+    weights_n: List[Float32],
+    influences_per_vertex: Int = 8,
+) -> List[Float32]:
+    """Skins a mesh with up to `SKIN_MAX_INFLUENCES` (8) bone influences per vertex across
+    `SKIN_LBS`, `SKIN_DUAL_QUAT`, and `SKIN_COR` (exact 4-step power-iteration + LBS fade parity)."""
+    var count = model.meshes[mesh_index].vertex_count()
+    var out = List[Float32](length=count * 8, fill=Float32(0.0))
+    var stride = max(1, min(SKIN_MAX_INFLUENCES, influences_per_vertex))
+    var skin_index = model.meshes[mesh_index].skin
+    if skin_index < 0 or skin_index >= len(model.skins) or len(weights_n) < count * stride or len(joints_n) < count * stride:
+        return out^
+    var transforms = model.global_transforms()
+    var palette = List[Float32](length=max(1, len(model.skins[skin_index].joints)) * PALETTE_FLOATS, fill=Float32(0.0))
+    var draw = SkinDraw()
+    draw.palette = Int(palette.unsafe_ptr())
+    draw.joint_count = len(model.skins[skin_index].joints)
+    var rigid = fill_palette(draw.palette, model.skins[skin_index], transforms)
+    var has_centers = len(model.meshes[mesh_index].centers) == count * 3
+    draw.method = effective_method(method, rigid, has_centers)
+    var weights = model.morph_weights.copy()
+    var morphs = model.meshes[mesh_index].morph_count
+    if morphs > 0 and len(weights) >= morphs and len(model.meshes[mesh_index].morph_normals) == morphs * count * 3:
+        draw.morph_count = morphs
+        draw.morph_weights = Int(weights.unsafe_ptr())
+    ref mesh = model.meshes[mesh_index]
+    for vertex in range(count):
+        var position = Vec3(mesh.positions[vertex * 3], mesh.positions[vertex * 3 + 1], mesh.positions[vertex * 3 + 2])
+        var normal = Vec3(mesh.normals[vertex * 3], mesh.normals[vertex * 3 + 1], mesh.normals[vertex * 3 + 2])
+        if draw.morph_count > 0:
+            var moved = morphed(position, normal, vertex, count, mesh.morph_positions, mesh.morph_normals, draw)
+            position = moved[0]
+            normal = moved[1]
+        var center = position
+        if has_centers:
+            center = Vec3(mesh.centers[vertex * 3], mesh.centers[vertex * 3 + 1], mesh.centers[vertex * 3 + 2])
+        var result = skin_vertex_n(
+            draw,
+            position,
+            normal,
+            center,
+            Int(joints_n.unsafe_ptr()) + vertex * stride * 2,
+            Int(weights_n.unsafe_ptr()) + vertex * stride * 4,
+            stride,
+        )
+        out[vertex * 8] = result[0].x
+        out[vertex * 8 + 1] = result[0].y
+        out[vertex * 8 + 2] = result[0].z
+        out[vertex * 8 + 4] = result[1].x
+        out[vertex * 8 + 5] = result[1].y
+        out[vertex * 8 + 6] = result[1].z
+    _ = len(palette) + len(weights)
+    return out^
+
+
 def skin_mesh(mut model: NativeModel, mesh_index: Int, method: Int) -> List[Float32]:
     """Every vertex of a skinned mesh in the model's pose now, on this thread:
     eight floats each (position, 0, normal, 0), the layout the GPU pass writes.

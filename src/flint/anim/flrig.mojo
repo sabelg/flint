@@ -1,5 +1,8 @@
 """Binary `.flrig` v2 (`FRIG` FourCC) Rig, Inverse-Bind, DOF Cone Limit, IK Chain, Constraint, Ragdoll & Socket Codec (`flint.anim.flrig`)."""
+from flint.anim.jacobian_ik import FullBodyIkSolver, JointConeLimit
 from flint.anim.pose import invert_affine_mat4
+from flint.anim.procedural import FootPlantSolver
+from flint.assets.model import NativeModel
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.core.transform import Mat4, Quat, trs
@@ -454,3 +457,59 @@ def load_flrig_file(path: String) raises -> FrigRigDef:
     if len(raw) == 0:
         raise Error("failed to read .flrig file: " + path)
     return load_flrig_bytes(raw)
+
+
+def apply_flrig_v2_to_model_and_ik(
+    rig: FrigRigDef,
+    mut model: NativeModel,
+    mut fbik: FullBodyIkSolver,
+    mut foot_plant: FootPlantSolver,
+) -> Tuple[Int, Int, Int]:
+    """Consumes `.flrig` v2 extensions into live runtime structures:
+    1. Applies authored inverse-bind matrices onto matching `NativeModel.skins` joints.
+    2. Registers per-joint swing-twist DOF cone limits onto `FullBodyIkSolver`.
+    3. Wires `FRIG_IK_TWO_BONE` leg chains onto `FootPlantSolver`.
+    Returns `(ibms_applied, dof_limits_applied, ik_chains_applied)`."""
+    var ibms_applied = 0
+    var dofs_applied = 0
+    var iks_applied = 0
+    for ji in range(len(rig.joints)):
+        ref j = rig.joints[ji]
+        var node_idx = model.find_node(j.name)
+        if node_idx < 0:
+            continue
+        if j.has_inverse_bind:
+            for si in range(len(model.skins)):
+                ref sk = model.skins[si]
+                for k in range(len(sk.joints)):
+                    if sk.joints[k] == node_idx and (k + 1) * 16 <= len(sk.inverse_bind):
+                        for m in range(16):
+                            sk.inverse_bind[k * 16 + m] = j.inverse_bind.values[m]
+                        ibms_applied += 1
+        if j.has_dof_limits:
+            var lim = JointConeLimit(
+                bone_node=node_idx,
+                twist_axis=j.twist_axis.normalized(),
+                swing_x_rad=j.swing_x_rad,
+                swing_z_rad=j.swing_z_rad,
+                twist_min_rad=j.twist_min_rad,
+                twist_max_rad=j.twist_max_rad,
+                stiffness=Float32(0.15),
+                rest_rot=j.rotation.normalized(),
+                mass_weight=Float32(1.0),
+                is_hinge=False,
+                hinge_axis=Vec3(1.0, 0.0, 0.0),
+                hinge_min_rad=Float32(-2.6),
+                hinge_max_rad=Float32(2.6),
+            )
+            fbik.add_joint_limit(lim)
+            dofs_applied += 1
+    for ci in range(len(rig.ik_chains)):
+        ref ch = rig.ik_chains[ci]
+        var r_idx = model.find_node(ch.root_joint)
+        var m_idx = model.find_node(ch.mid_joint)
+        var e_idx = model.find_node(ch.end_joint)
+        if ch.chain_kind == FRIG_IK_TWO_BONE and r_idx >= 0 and m_idx >= 0 and e_idx >= 0:
+            foot_plant.add_leg(r_idx, m_idx, e_idx, Float32(0.10), ch.pole_local)
+            iks_applied += 1
+    return (ibms_applied, dofs_applied, iks_applied)

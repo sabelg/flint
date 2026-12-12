@@ -165,9 +165,9 @@ def _sys_ai_perception(
 
     var pw_opt = resources.get_ptr[PhysicsWorld]()
     if pw_opt:
-        st.system.update(pw_opt.value()[unsafe_offset=0], dt)
+        st.system.update(pw_opt.value()[unsafe_offset=0], dt, Int(_pool_ptr))
     else:
-        st.system.update(st.fallback_world, dt)
+        st.system.update(st.fallback_world, dt, Int(_pool_ptr))
 
 
 def _has_perception_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:

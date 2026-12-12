@@ -57,7 +57,6 @@ from flint.nav.orca import (
     OrcaLine,
     CrowdWallSegment,
     CrowdSimulator,
-    NavCrowdAgent,
     CrowdNavBridge,
 )
 from flint.nav.plugin import (

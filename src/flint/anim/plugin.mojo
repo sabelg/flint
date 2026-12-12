@@ -17,7 +17,7 @@ Provides:
 from std.collections import List
 from std.math import abs, isfinite, max, min
 from flint.anim.animator import Animator
-from flint.anim.correctives import PostIkDeformationStack
+from flint.anim.correctives import PostIkDeformationStack, RbfPoseDriver
 from flint.anim.facial import FacialPlugin, FacialRigComponent
 from flint.anim.flanim_ecs import (
     BoneSocketAttachment,
@@ -26,8 +26,16 @@ from flint.anim.flanim_ecs import (
     solve_foot_plant_world,
 )
 from flint.anim.graph import AnimGraphDef, Condition
-from flint.anim.jacobian_ik import FullBodyIkResult, FullBodyIkSolver, IkEffectorTarget
-from flint.anim.motion_matching import MotionMatchingComponent
+from flint.anim.helper_joints import HelperJoint
+from flint.anim.jacobian_ik import (
+    FullBodyIkResult,
+    FullBodyIkSolver,
+    IkEffectorTarget,
+    JointConeLimit,
+    solve_two_hand_grip_skeleton,
+)
+from flint.anim.mecha_ik import DigitigradeLegDriver, FourBarLinkageDriver
+from flint.anim.motion_matching import MM_BACKEND_SIMD8_DB, MotionMatchingComponent
 from flint.anim.neural_motion import NeuralInbetweenComponent
 from flint.anim.pose import Pose, SkeletonInstance, blend_into, sample_pose
 from flint.anim.procedural import DEG, FootPlantSolver, Placement
@@ -1056,11 +1064,14 @@ struct SecondaryMotionComponent(Component, Copyable, Movable):
         self.steps_executed = copy.steps_executed
 
 
-struct PostIkDeformationComponent(Component, Copyable, Movable):
+struct PostIkDeformationComponent(SerializableComponent):
     """Per-entity post-IK deformation stage (`HelperJoints -> RbfPoseDriver -> Correctives`)
     evaluated automatically in `STAGE_UPDATE` after foot-planting and synced to `SkeletonInstance`."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.PostIkDeformationComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "PostIkDeformationComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("APIK")
+    comptime SCHEMA_VERSION: Int = 1
 
     var stack: PostIkDeformationStack
     var enabled: Bool
@@ -1077,12 +1088,137 @@ struct PostIkDeformationComponent(Component, Copyable, Movable):
         self.stack = copy.stack.copy()
         self.enabled = copy.enabled
 
+    def write_bin(self, mut out: BlobWriter):
+        out.boolean(self.enabled)
+        out.integer(self.stack.morph_node)
+        out.u32(UInt32(len(self.stack.helpers.joints)))
+        for i in range(len(self.stack.helpers.joints)):
+            ref h = self.stack.helpers.joints[i]
+            out.integer(h.node)
+            out.integer(h.source)
+            out.integer(h.kind)
+            out.f32(h.amount)
+            out.vec3(h.axis)
+        out.u32(UInt32(len(self.stack.rbf_drivers)))
+        for i in range(len(self.stack.rbf_drivers)):
+            self.stack.rbf_drivers[i].write_bin(out)
+        out.u32(UInt32(len(self.stack.correctives.rows)))
+        for i in range(len(self.stack.correctives.rows)):
+            ref c = self.stack.correctives.rows[i]
+            out.integer(c.node)
+            out.integer(c.morph)
+            out.f32(c.x)
+            out.f32(c.z)
 
-struct FullBodyIkComponent(Component, Copyable, Movable):
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var en = reader.boolean()
+        var mnode = reader.integer()
+        var st = PostIkDeformationStack(mnode)
+        var nh = Int(reader.u32())
+        if reader.failed or nh < 0 or nh > 4096:
+            raise Error("PostIkDeformationComponent: invalid helper count")
+        for _ in range(nh):
+            var h = HelperJoint()
+            h.node = reader.integer()
+            h.source = reader.integer()
+            h.kind = reader.integer()
+            h.amount = reader.f32()
+            h.axis = reader.vec3()
+            st.helpers.joints.append(h)
+        var nr = Int(reader.u32())
+        if reader.failed or nr < 0 or nr > 1024:
+            raise Error("PostIkDeformationComponent: invalid rbf count")
+        for _ in range(nr):
+            st.rbf_drivers.append(RbfPoseDriver.read_bin(reader))
+        var nc = Int(reader.u32())
+        if reader.failed or nc < 0 or nc > 4096:
+            raise Error("PostIkDeformationComponent: invalid corrective count")
+        for _ in range(nc):
+            var cn = reader.integer()
+            var cm = reader.integer()
+            var cx = reader.f32()
+            var cz = reader.f32()
+            st.correctives.add_row(cn, cm, cx, cz)
+        if reader.failed:
+            raise Error("PostIkDeformationComponent: truncated blob")
+        return Self(st^, en)
+
+    def write_json(self) -> String:
+        var hs = String("[")
+        for i in range(len(self.stack.helpers.joints)):
+            if i > 0:
+                hs += ", "
+            ref h = self.stack.helpers.joints[i]
+            hs += (
+                "{\"node\": " + String(h.node)
+                + ", \"source\": " + String(h.source)
+                + ", \"kind\": " + String(h.kind)
+                + ", \"amount\": " + _f32_s(h.amount)
+                + ", \"axis\": " + _vec3_json(h.axis)
+                + "}"
+            )
+        hs += "]"
+        var cs = String("[")
+        for i in range(len(self.stack.correctives.rows)):
+            if i > 0:
+                cs += ", "
+            ref c = self.stack.correctives.rows[i]
+            cs += (
+                "{\"node\": " + String(c.node)
+                + ", \"morph\": " + String(c.morph)
+                + ", \"x\": " + _f32_s(c.x)
+                + ", \"z\": " + _f32_s(c.z)
+                + "}"
+            )
+        cs += "]"
+        return (
+            "{\"enabled\": " + ("true" if self.enabled else "false")
+            + ", \"morph_node\": " + String(self.stack.morph_node)
+            + ", \"helpers\": " + hs
+            + ", \"correctives\": " + cs
+            + ", \"rbf_count\": " + String(len(self.stack.rbf_drivers))
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var en = doc.boolean(doc.object_get(node, "enabled"), True)
+        var mnode = doc.integer(doc.object_get(node, "morph_node"), 0)
+        var st = PostIkDeformationStack(mnode)
+        var hnode = doc.object_get(node, "helpers")
+        if hnode >= 0:
+            for i in range(min(4096, doc.array_size(hnode))):
+                var it = doc.at(hnode, i)
+                var h = HelperJoint()
+                h.node = doc.integer(doc.object_get(it, "node"), -1)
+                h.source = doc.integer(doc.object_get(it, "source"), -1)
+                h.kind = doc.integer(doc.object_get(it, "kind"), 1)
+                h.amount = Float32(doc.number(doc.object_get(it, "amount"), 0.5))
+                h.axis = _read_vec3_json(doc, doc.object_get(it, "axis"), Vec3(0.0, 1.0, 0.0))
+                st.helpers.joints.append(h)
+        var cnode = doc.object_get(node, "correctives")
+        if cnode >= 0:
+            for i in range(min(4096, doc.array_size(cnode))):
+                var it = doc.at(cnode, i)
+                st.correctives.add_row(
+                    doc.integer(doc.object_get(it, "node"), -1),
+                    doc.integer(doc.object_get(it, "morph"), -1),
+                    Float32(doc.number(doc.object_get(it, "x"), 0.0)),
+                    Float32(doc.number(doc.object_get(it, "z"), 0.0)),
+                )
+        return Self(st^, en)
+
+
+struct FullBodyIkComponent(SerializableComponent):
     """Per-entity Full-Body Branched-Tree 6-DOF IK component backed by `FullBodyIkSolver`,
     evaluated in `STAGE_UPDATE` after `flint.anim.foot_plant` and before post-IK deformation."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.FullBodyIkComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "FullBodyIkComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("AFBK")
+    comptime SCHEMA_VERSION: Int = 1
 
     var solver: FullBodyIkSolver
     var effectors: List[IkEffectorTarget]
@@ -1116,6 +1252,247 @@ struct FullBodyIkComponent(Component, Copyable, Movable):
         self.last_result = copy.last_result
         self.solves_executed = copy.solves_executed
 
+    def write_bin(self, mut out: BlobWriter):
+        out.boolean(self.enabled)
+        out.integer(self.max_iters)
+        out.f32(self.tol)
+        out.integer(self.solver.pelvis_node)
+        out.vec3(self.solver.com_target)
+        out.f32(self.solver.com_weight)
+        out.f32(self.solver.pelvis_pull_gain)
+        out.f32(self.solver.max_pelvis_shift_m)
+        out.f32(self.solver.damping)
+        out.f32(self.solver.max_step_rad)
+        out.u32(UInt32(len(self.solver.joint_limits)))
+        for i in range(len(self.solver.joint_limits)):
+            ref jl = self.solver.joint_limits[i]
+            out.integer(jl.bone_node)
+            out.vec3(jl.twist_axis)
+            out.f32(jl.swing_x_rad)
+            out.f32(jl.swing_z_rad)
+            out.f32(jl.twist_min_rad)
+            out.f32(jl.twist_max_rad)
+            out.f32(jl.stiffness)
+            out.quat(jl.rest_rot)
+            out.f32(jl.mass_weight)
+            out.boolean(jl.is_hinge)
+            out.vec3(jl.hinge_axis)
+            out.f32(jl.hinge_min_rad)
+            out.f32(jl.hinge_max_rad)
+        out.u32(UInt32(len(self.effectors)))
+        for i in range(len(self.effectors)):
+            ref ef = self.effectors[i]
+            out.integer(ef.bone_node)
+            out.integer(ef.chain_root_node)
+            out.vec3(ef.target_pos)
+            out.f32(ef.pos_weight)
+            out.quat(ef.target_rot)
+            out.f32(ef.rot_weight)
+            out.vec3(ef.look_axis_local)
+            out.vec3(ef.look_target)
+            out.f32(ef.look_weight)
+            out.boolean(ef.is_foot)
+            out.boolean(ef.has_pole)
+            out.vec3(ef.pole_pos)
+            out.f32(ef.pole_weight)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var en = reader.boolean()
+        var mi = reader.integer()
+        var tol = reader.f32()
+        var pnode = reader.integer()
+        var out = Self(pnode, mi, tol, en)
+        out.solver.com_target = reader.vec3()
+        out.solver.com_weight = reader.f32()
+        out.solver.pelvis_pull_gain = reader.f32()
+        out.solver.max_pelvis_shift_m = reader.f32()
+        out.solver.damping = reader.f32()
+        out.solver.max_step_rad = reader.f32()
+        var nl = Int(reader.u32())
+        if reader.failed or nl < 0 or nl > 4096:
+            raise Error("FullBodyIkComponent: invalid joint limit count")
+        for _ in range(nl):
+            var jl = JointConeLimit(
+                bone_node=reader.integer(),
+                twist_axis=reader.vec3(),
+                swing_x_rad=reader.f32(),
+                swing_z_rad=reader.f32(),
+                twist_min_rad=reader.f32(),
+                twist_max_rad=reader.f32(),
+                stiffness=reader.f32(),
+                rest_rot=reader.quat(),
+                mass_weight=reader.f32(),
+                is_hinge=reader.boolean(),
+                hinge_axis=reader.vec3(),
+                hinge_min_rad=reader.f32(),
+                hinge_max_rad=reader.f32(),
+            )
+            out.solver.add_joint_limit(jl)
+        var ne = Int(reader.u32())
+        if reader.failed or ne < 0 or ne > 256:
+            raise Error("FullBodyIkComponent: invalid effector count")
+        for _ in range(ne):
+            var ef = IkEffectorTarget(
+                bone_node=reader.integer(),
+                chain_root_node=reader.integer(),
+                target_pos=reader.vec3(),
+                pos_weight=reader.f32(),
+                target_rot=reader.quat(),
+                rot_weight=reader.f32(),
+                look_axis_local=reader.vec3(),
+                look_target=reader.vec3(),
+                look_weight=reader.f32(),
+                is_foot=reader.boolean(),
+                has_pole=reader.boolean(),
+                pole_pos=reader.vec3(),
+                pole_weight=reader.f32(),
+            )
+            out.effectors.append(ef)
+        if reader.failed:
+            raise Error("FullBodyIkComponent: truncated blob")
+        return out^
+
+    def write_json(self) -> String:
+        var effs = String("[")
+        for i in range(len(self.effectors)):
+            if i > 0:
+                effs += ", "
+            ref ef = self.effectors[i]
+            effs += (
+                "{\"bone_node\": " + String(ef.bone_node)
+                + ", \"chain_root_node\": " + String(ef.chain_root_node)
+                + ", \"target_pos\": " + _vec3_json(ef.target_pos)
+                + ", \"pos_weight\": " + _f32_s(ef.pos_weight)
+                + ", \"target_rot\": " + _quat_json(ef.target_rot)
+                + ", \"rot_weight\": " + _f32_s(ef.rot_weight)
+                + ", \"is_foot\": " + ("true" if ef.is_foot else "false")
+                + ", \"has_pole\": " + ("true" if ef.has_pole else "false")
+                + ", \"pole_pos\": " + _vec3_json(ef.pole_pos)
+                + ", \"pole_weight\": " + _f32_s(ef.pole_weight)
+                + "}"
+            )
+        effs += "]"
+        return (
+            "{\"enabled\": " + ("true" if self.enabled else "false")
+            + ", \"pelvis_node\": " + String(self.solver.pelvis_node)
+            + ", \"max_iters\": " + String(self.max_iters)
+            + ", \"tol\": " + _f32_s(self.tol)
+            + ", \"com_target\": " + _vec3_json(self.solver.com_target)
+            + ", \"com_weight\": " + _f32_s(self.solver.com_weight)
+            + ", \"damping\": " + _f32_s(self.solver.damping)
+            + ", \"effectors\": " + effs
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var en = doc.boolean(doc.object_get(node, "enabled"), True)
+        var pn = doc.integer(doc.object_get(node, "pelvis_node"), 0)
+        var mi = doc.integer(doc.object_get(node, "max_iters"), 16)
+        var tol = Float32(doc.number(doc.object_get(node, "tol"), 1.0e-3))
+        var out = Self(pn, mi, tol, en)
+        out.solver.com_target = _read_vec3_json(doc, doc.object_get(node, "com_target"), Vec3())
+        out.solver.com_weight = Float32(doc.number(doc.object_get(node, "com_weight"), 0.0))
+        out.solver.damping = Float32(doc.number(doc.object_get(node, "damping"), 0.18))
+        var enode = doc.object_get(node, "effectors")
+        if enode >= 0:
+            for i in range(min(256, doc.array_size(enode))):
+                var it = doc.at(enode, i)
+                var ef = IkEffectorTarget.position_rot(
+                    bone_node=doc.integer(doc.object_get(it, "bone_node"), -1),
+                    target_pos=_read_vec3_json(doc, doc.object_get(it, "target_pos"), Vec3()),
+                    target_rot=_read_quat_json(doc, doc.object_get(it, "target_rot")),
+                    pos_weight=Float32(doc.number(doc.object_get(it, "pos_weight"), 1.0)),
+                    rot_weight=Float32(doc.number(doc.object_get(it, "rot_weight"), 0.0)),
+                    chain_root_node=doc.integer(doc.object_get(it, "chain_root_node"), -1),
+                    is_foot=doc.boolean(doc.object_get(it, "is_foot"), False),
+                    has_pole=doc.boolean(doc.object_get(it, "has_pole"), False),
+                    pole_pos=_read_vec3_json(doc, doc.object_get(it, "pole_pos"), Vec3()),
+                    pole_weight=Float32(doc.number(doc.object_get(it, "pole_weight"), 0.35)),
+                )
+                out.effectors.append(ef)
+        return out^
+
+
+struct TwoHandGripComponent(Component, Copyable, Movable):
+    """Per-entity two-hand prop/weapon grip IK evaluated in `STAGE_UPDATE`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.TwoHandGripComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var dominant_hand_node: Int
+    var off_shoulder_node: Int
+    var off_elbow_node: Int
+    var off_hand_node: Int
+    var foregrip_local_offset: Vec3
+    var foregrip_local_rot: Quat
+    var off_elbow_pole: Vec3
+    var weight: Float32
+    var enabled: Bool
+
+    def __init__(
+        out self,
+        dominant_hand_node: Int = -1,
+        off_shoulder_node: Int = -1,
+        off_elbow_node: Int = -1,
+        off_hand_node: Int = -1,
+        foregrip_local_offset: Vec3 = Vec3(0.0, 0.0, 0.28),
+        foregrip_local_rot: Quat = Quat.identity(),
+        off_elbow_pole: Vec3 = Vec3(-0.3, -0.2, 0.2),
+        weight: Float32 = 1.0,
+        enabled: Bool = True,
+    ):
+        self.dominant_hand_node = dominant_hand_node
+        self.off_shoulder_node = off_shoulder_node
+        self.off_elbow_node = off_elbow_node
+        self.off_hand_node = off_hand_node
+        self.foregrip_local_offset = foregrip_local_offset
+        self.foregrip_local_rot = foregrip_local_rot
+        self.off_elbow_pole = off_elbow_pole
+        self.weight = weight
+        self.enabled = enabled
+
+
+struct FourBarLinkageComponent(Component, Copyable, Movable):
+    """Per-entity closed-loop 4-bar Freudenstein linkage driver evaluated in `STAGE_UPDATE`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.FourBarLinkageComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var driver: FourBarLinkageDriver
+    var crank_angle: Float32
+    var enabled: Bool
+
+    def __init__(
+        out self,
+        driver: FourBarLinkageDriver = FourBarLinkageDriver(-1, -1, -1, Vec3(), Vec3(1, 0, 0), 0.5, 0.8, 0.6),
+        crank_angle: Float32 = 0.0,
+        enabled: Bool = True,
+    ):
+        self.driver = driver
+        self.crank_angle = crank_angle
+        self.enabled = enabled
+
+
+struct DigitigradeLegComponent(Component, Copyable, Movable):
+    """Per-entity 3-bone digitigrade / reverse-knee walker IK evaluated in `STAGE_UPDATE`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.DigitigradeLegComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var legs: List[DigitigradeLegDriver]
+    var in_stance: List[Bool]
+    var ground_y: Float32
+    var enabled: Bool
+
+    def __init__(out self, ground_y: Float32 = 0.0, enabled: Bool = True):
+        self.legs = List[DigitigradeLegDriver]()
+        self.in_stance = List[Bool]()
+        self.ground_y = ground_y
+        self.enabled = enabled
+
+    def __init__(out self, *, copy: Self):
+        self.legs = copy.legs.copy()
+        self.in_stance = copy.in_stance.copy()
+        self.ground_y = copy.ground_y
+        self.enabled = copy.enabled
+
 
 # ---------------------------------------------------------------------------
 # Registration
@@ -1130,14 +1507,17 @@ def register_anim_components(mut world: World):
     _register_non_trivial_anim[RigComponent](world)
     _register_non_trivial_anim[NeuralInbetweenComponent](world)
     _register_non_trivial_anim[FacialRigComponent](world)
+    _register_non_trivial_anim[PostIkDeformationComponent](world)
+    _register_non_trivial_anim[FullBodyIkComponent](world)
     _ = world.register_component[SecondaryMotionComponent]()
-    _ = world.register_component[PostIkDeformationComponent]()
-    _ = world.register_component[FullBodyIkComponent]()
     _ = world.register_component[MotionMatchingComponent]()
+    _ = world.register_component[TwoHandGripComponent]()
+    _ = world.register_component[FourBarLinkageComponent]()
+    _ = world.register_component[DigitigradeLegComponent]()
 
 
 def register_anim_codecs(mut reg: ComponentRegistry):
-    """Registers all 7 animation `SerializableComponent` codecs on `ComponentRegistry`."""
+    """Registers all 9 animation `SerializableComponent` codecs on `ComponentRegistry`."""
     reg.register[SkeletonComponent]()
     reg.register[AnimatorComponent]()
     reg.register[RagdollComponent]()
@@ -1150,6 +1530,8 @@ def register_anim_codecs(mut reg: ComponentRegistry):
     reg.register[RigComponent]()
     reg.register[NeuralInbetweenComponent]()
     reg.register[FacialRigComponent]()
+    reg.register[PostIkDeformationComponent]()
+    reg.register[FullBodyIkComponent]()
 
 
 # ---------------------------------------------------------------------------
@@ -1854,7 +2236,9 @@ def _sys_anim_motion_matching(
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
-    """Drives entities with `MotionMatchingComponent` + `AnimatorComponent` + `SkeletonComponent`."""
+    """Drives entities with `MotionMatchingComponent` + `SkeletonComponent` (and optional `AnimatorComponent`).
+    Supports unified SIMD8-DB (`tick_animator=False` to eliminate double-ticking with `_sys_anim_update`)
+    and Learned Motion Matching (`MmController`/`LmmNetworks`) backends with KCC clamping & stride warping."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
     var cache_opt = resources.get_ptr[AnimAssetCache]()
@@ -1869,36 +2253,169 @@ def _sys_anim_motion_matching(
 
     var mask = (
         world.bit_for[MotionMatchingComponent]()
-        .union(world.bit_for[AnimatorComponent]())
         .union(world.bit_for[SkeletonComponent]())
     )
     var ents = world.query_entities(mask)
     for i in range(len(ents)):
         var e = ents[i]
         var mm_opt = world.get_ptr_mut[MotionMatchingComponent](e)
-        var ac_opt = world.get_ptr_mut[AnimatorComponent](e)
         var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
-        if not mm_opt or not ac_opt or not sk_opt:
+        if not mm_opt or not sk_opt:
             continue
         ref mm = mm_opt.value()[unsafe_offset=0]
-        if not mm.enabled or mm.database.count() == 0:
+        if not mm.enabled:
             continue
-        ref ac = ac_opt.value()[unsafe_offset=0]
         ref sk = sk_opt.value()[unsafe_offset=0]
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
             continue
+
+        var root_pos = Vec3()
+        var root_rot = Quat.identity()
+        var lt_opt = world.get_ptr_mut[LocalTransform](e)
+        if lt_opt:
+            root_pos = lt_opt.value()[unsafe_offset=0].translation
+            root_rot = lt_opt.value()[unsafe_offset=0].rotation.normalized()
+
+        # Clamp desired velocity to live CharacterControllerComponent velocity when enabled
+        var eff_vel = mm.desired_vel_world
+        if mm.clamp_to_kcc:
+            var kcc_opt = world.get_ptr[CharacterControllerComponent](e)
+            if kcc_opt and kcc_opt.value()[unsafe_offset=0].active:
+                var kcc_v = kcc_opt.value()[unsafe_offset=0].controller.velocity
+                var kcc_h = Vec3(kcc_v.x, Float32(0.0), kcc_v.z)
+                if kcc_h.length_squared() > Float32(1.0e-4):
+                    eff_vel = kcc_h
+
+        if mm.backend != MM_BACKEND_SIMD8_DB and mm.has_mm_controller():
+            var lmm_res = mm.step_mm_controller(sk.skeleton, cache.models[m_idx], dt, root_pos)
+            if lmm_res[0] and lt_opt and not mm.clamp_to_kcc:
+                lt_opt.value()[unsafe_offset=0].translation = lmm_res[1]
+                lt_opt.value()[unsafe_offset=0].rotation = lmm_res[2].normalized()
+            continue
+
+        var ac_opt = world.get_ptr_mut[AnimatorComponent](e)
+        if not ac_opt or mm.database.count() == 0:
+            continue
+        ref ac = ac_opt.value()[unsafe_offset=0]
+        var l_hint = (1 if ac.foot_in_stance[0] else 0) if len(ac.foot_in_stance) > 0 else -1
+        var r_hint = (1 if ac.foot_in_stance[1] else 0) if len(ac.foot_in_stance) > 1 else -1
+        # CRITICAL: tick_animator=False because `_sys_anim_update` already ticked `ac.animator` once this frame!
         _ = mm.controller.update(
             mm.database,
             ac.animator,
             sk.skeleton,
             cache.models[m_idx],
             m_idx,
-            mm.desired_vel_world,
+            eff_vel,
             mm.desired_facing_rad,
             dt,
             mm.ground_y_model,
+            tick_animator=False,
+            root_pos_world=root_pos,
+            root_rot_world=root_rot,
+            left_contact_hint=l_hint,
+            right_contact_hint=r_hint,
         )
+        if mm.apply_stride_warp:
+            ac.speed = mm.controller.stride_warp_scale
+
+
+def _sys_anim_specialized_ik(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Evaluates `TwoHandGripComponent`, `FourBarLinkageComponent`, and `DigitigradeLegComponent`."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var cache_opt = resources.get_ptr[AnimAssetCache]()
+    if not cache_opt:
+        return
+    ref cache = cache_opt.value()[unsafe_offset=0]
+
+    var dt = Float32(1.0 / 60.0)
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt:
+        dt = max(Float32(1.0e-5), ft_opt.value()[unsafe_offset=0].delta_seconds)
+
+    var grip_mask = world.bit_for[TwoHandGripComponent]().union(world.bit_for[SkeletonComponent]())
+    var grip_ents = world.query_entities(grip_mask)
+    for i in range(len(grip_ents)):
+        var e = grip_ents[i]
+        var g_opt = world.get_ptr[TwoHandGripComponent](e)
+        var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
+        if not g_opt or not sk_opt:
+            continue
+        ref g = g_opt.value()[unsafe_offset=0]
+        if not g.enabled or g.weight <= Float32(1.0e-4):
+            continue
+        ref sk = sk_opt.value()[unsafe_offset=0]
+        var m_idx = cache.find_model(sk.model_id)
+        if m_idx < 0:
+            continue
+        var dom_pos = sk.skeleton.global_position(g.dominant_hand_node) if g.dominant_hand_node >= 0 else Vec3()
+        var dom_rot = sk.skeleton.global_rotation(g.dominant_hand_node) if g.dominant_hand_node >= 0 else Quat.identity()
+        var grip_solver = FullBodyIkSolver(0)
+        _ = solve_two_hand_grip_skeleton(
+            grip_solver,
+            sk.skeleton,
+            cache.models[m_idx],
+            g.dominant_hand_node,
+            g.off_hand_node,
+            dom_pos,
+            dom_rot,
+            Vec3(),
+            g.foregrip_local_offset,
+            g.off_shoulder_node,
+        )
+
+    var fb_mask = world.bit_for[FourBarLinkageComponent]().union(world.bit_for[SkeletonComponent]())
+    var fb_ents = world.query_entities(fb_mask)
+    for i in range(len(fb_ents)):
+        var e = fb_ents[i]
+        var f_opt = world.get_ptr[FourBarLinkageComponent](e)
+        var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
+        if not f_opt or not sk_opt:
+            continue
+        ref f = f_opt.value()[unsafe_offset=0]
+        if not f.enabled:
+            continue
+        ref sk = sk_opt.value()[unsafe_offset=0]
+        var m_idx = cache.find_model(sk.model_id)
+        if m_idx < 0:
+            continue
+        _ = f.driver.apply_to_skeleton(sk.skeleton, cache.models[m_idx], f.crank_angle)
+
+    var dig_mask = world.bit_for[DigitigradeLegComponent]().union(world.bit_for[SkeletonComponent]())
+    var dig_ents = world.query_entities(dig_mask)
+    for i in range(len(dig_ents)):
+        var e = dig_ents[i]
+        var d_opt = world.get_ptr_mut[DigitigradeLegComponent](e)
+        var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
+        if not d_opt or not sk_opt:
+            continue
+        ref d = d_opt.value()[unsafe_offset=0]
+        if not d.enabled or len(d.legs) == 0:
+            continue
+        ref sk = sk_opt.value()[unsafe_offset=0]
+        var m_idx = cache.find_model(sk.model_id)
+        if m_idx < 0:
+            continue
+        var placement = _placement_from_world(world, e)
+        for li in range(len(d.legs)):
+            var st = d.in_stance[li] if li < len(d.in_stance) else True
+            d.legs[li].apply_to_skeleton(
+                sk.skeleton,
+                cache.models[m_idx],
+                placement,
+                st,
+                d.ground_y,
+                Vec3(0.0, 1.0, 0.0),
+                dt,
+            )
 
 
 def _sys_anim_full_body_ik(
@@ -2160,9 +2677,13 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_fbik = app.world.bit_for[FullBodyIkComponent]()
         var b_fac = app.world.bit_for[FacialRigComponent]()
         var b_mm = app.world.bit_for[MotionMatchingComponent]()
+        var b_grip = app.world.bit_for[TwoHandGripComponent]()
+        var b_fbar = app.world.bit_for[FourBarLinkageComponent]()
+        var b_digi = app.world.bit_for[DigitigradeLegComponent]()
         var all_anim = (
             b_lt.union(b_skel).union(b_anim).union(b_rag).union(b_sock)
-            .union(b_neural).union(b_sec).union(b_post).union(b_fbik).union(b_fac).union(b_mm)
+            .union(b_neural).union(b_sec).union(b_post).union(b_fbik).union(b_fac)
+            .union(b_mm).union(b_grip).union(b_fbar).union(b_digi)
         )
 
         FacialPlugin().build(app)
@@ -2198,6 +2719,19 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             res_reads=anim_r_reads,
             res_writes=anim_r_writes,
         )
+        var mm_r_reads = List[UInt64]()
+        mm_r_reads.append(AnimAssetCache.RESOURCE_ID)
+        mm_r_reads.append(FrameTime.RESOURCE_ID)
+        var id_mm = app.add_system(
+            STAGE_UPDATE,
+            "flint.anim.motion_matching",
+            _sys_anim_motion_matching,
+            reads=all_anim,
+            writes=b_skel.union(b_anim).union(b_mm).union(b_lt),
+            exclusive=False,
+            after_system_id=id_anim,
+            res_reads=mm_r_reads,
+        )
         var neural_r_reads = List[UInt64]()
         neural_r_reads.append(AnimAssetCache.RESOURCE_ID)
         neural_r_reads.append(FrameTime.RESOURCE_ID)
@@ -2208,7 +2742,7 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             reads=all_anim,
             writes=b_skel.union(b_anim).union(b_neural),
             exclusive=False,
-            after_system_id=id_anim,
+            after_system_id=id_mm,
             res_reads=neural_r_reads,
         )
         var rag_r_reads = List[UInt64]()
@@ -2242,20 +2776,6 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             after_system_id=id_rag,
             res_reads=ik_r_reads,
         )
-        var mm_r_reads = List[UInt64]()
-        mm_r_reads.append(AnimAssetCache.RESOURCE_ID)
-        mm_r_reads.append(FrameTime.RESOURCE_ID)
-        var id_mm = app.add_system(
-            STAGE_UPDATE,
-            "flint.anim.motion_matching",
-            _sys_anim_motion_matching,
-            reads=all_anim,
-            writes=b_skel.union(b_anim).union(b_mm),
-            exclusive=False,
-            after_system_id=id_anim,
-            res_reads=mm_r_reads,
-        )
-        _ = id_mm
         var fbik_r_reads = List[UInt64]()
         fbik_r_reads.append(AnimAssetCache.RESOURCE_ID)
         var id_fbik = app.add_system(
@@ -2268,6 +2788,19 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             after_system_id=id_ik,
             res_reads=fbik_r_reads,
         )
+        var spik_r_reads = List[UInt64]()
+        spik_r_reads.append(AnimAssetCache.RESOURCE_ID)
+        spik_r_reads.append(FrameTime.RESOURCE_ID)
+        var id_spik = app.add_system(
+            STAGE_UPDATE,
+            "flint.anim.specialized_ik",
+            _sys_anim_specialized_ik,
+            reads=b_lt.union(b_skel).union(b_grip).union(b_fbar).union(b_digi),
+            writes=b_skel.union(b_digi),
+            exclusive=False,
+            after_system_id=id_fbik,
+            res_reads=spik_r_reads,
+        )
         var post_r_reads = List[UInt64]()
         post_r_reads.append(AnimAssetCache.RESOURCE_ID)
         var id_post_ik = app.add_system(
@@ -2277,7 +2810,7 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             reads=b_skel.union(b_post).union(b_fac),
             writes=b_skel.union(b_post),
             exclusive=False,
-            after_system_id=id_fbik,
+            after_system_id=id_spik,
             res_reads=post_r_reads,
         )
         var sec_r_reads = List[UInt64]()

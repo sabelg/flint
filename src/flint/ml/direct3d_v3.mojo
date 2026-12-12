@@ -23,9 +23,12 @@ from flint.assets.retopo_bake import (
 )
 from flint.ml.direct3d_v3_dit import (
     Direct3DV3Config,
+    GpuSparseDiTRunner,
     SparseDiTWeights,
     sample_x0,
+    sample_x0_gpu,
     sparse_dit_forward,
+    sparse_dit_forward_gpu,
 )
 from flint.ml.direct3d_v3_sparse import (
     PatchCoord,
@@ -143,7 +146,9 @@ def refine_coarse_mesh(
     if res.patch_count == 0:
         return res^
 
-    var sdf_patches = sample_x0(
+    var runner = GpuSparseDiTRunner(use_gpu=True)
+    var sdf_patches = sample_x0_gpu(
+        runner,
         weights,
         patches,
         image_tokens,

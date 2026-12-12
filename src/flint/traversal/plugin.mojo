@@ -9,7 +9,7 @@ Provides:
   wall-continuation raycasts (`step_with_physics`), `LocalTransform` pose sync, and
   `NeuralInbetweenComponent` / `AnimatorComponent` active-PD & IK target updates.
 """
-from std.math import isfinite, sqrt
+from std.math import abs, isfinite, max, sqrt
 from flint.anim.neural_motion import NeuralInbetweenComponent
 from flint.anim.plugin import AnimatorComponent
 from flint.app.engine_app import (
@@ -20,10 +20,11 @@ from flint.app.engine_app import (
     Resources,
     STAGE_FIXED_UPDATE,
 )
+from flint.assets.json import JsonDocument
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
-from flint.core.serial import BlobReader, BlobWriter
-from flint.ecs.world import Entity, ParallelCommands, World, comp_hash64
+from flint.core.serial import BlobReader, BlobWriter, fourcc
+from flint.ecs.world import Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
 from flint.physics.plugin import CharacterControllerComponent
 from flint.physics.world import PhysicsWorld
 from flint.scene.scene import ComponentRegistry
@@ -39,6 +40,76 @@ from flint.traversal.parkour import (
     PARKOUR_WALL_RUN_RIGHT,
     ParkourSolver,
 )
+
+
+struct TraversalIntent(SerializableComponent):
+    """Buffered player/AI traversal trigger intent (`ComponentRegistry`-serializable)."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.traversal.TraversalIntent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "TraversalIntent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("TINT")
+    comptime SCHEMA_VERSION: Int = 1
+
+    var want_parkour: Bool
+    var buffer_sec: Float32
+    var preferred_action: Int
+    var forward_hint: Vec3
+    var has_forward_hint: Bool
+
+    def __init__(out self):
+        self.want_parkour = False
+        self.buffer_sec = Float32(0.0)
+        self.preferred_action = PARKOUR_NONE
+        self.forward_hint = Vec3()
+        self.has_forward_hint = False
+
+    def request(mut self, buffer_sec: Float32 = Float32(0.18), preferred_action: Int = PARKOUR_NONE):
+        self.want_parkour = True
+        self.buffer_sec = max(Float32(0.02), buffer_sec)
+        self.preferred_action = preferred_action
+
+    def write_bin(self, mut out: BlobWriter):
+        out.boolean(self.want_parkour)
+        out.f32(self.buffer_sec)
+        out.integer(self.preferred_action)
+        out.vec3(self.forward_hint)
+        out.boolean(self.has_forward_hint)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var t = Self()
+        t.want_parkour = reader.boolean()
+        t.buffer_sec = max(Float32(0.0), reader.f32())
+        t.preferred_action = reader.integer()
+        t.forward_hint = reader.vec3()
+        t.has_forward_hint = reader.boolean()
+        return t^
+
+    def write_json(self) -> String:
+        var s = String("{")
+        s += '"want_parkour":' + ("true" if self.want_parkour else "false")
+        s += ',"buffer_sec":' + String(Float64(self.buffer_sec))
+        s += ',"preferred_action":' + String(self.preferred_action)
+        s += ',"has_forward_hint":' + ("true" if self.has_forward_hint else "false")
+        s += ',"forward_hint":[' + String(Float64(self.forward_hint.x)) + "," + String(Float64(self.forward_hint.y)) + "," + String(Float64(self.forward_hint.z)) + "]}"
+        return s
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var t = Self()
+        t.want_parkour = doc.boolean(doc.object_get(node, "want_parkour"), False)
+        t.buffer_sec = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "buffer_sec"), 0.0)))
+        t.preferred_action = doc.integer(doc.object_get(node, "preferred_action"), PARKOUR_NONE)
+        t.has_forward_hint = doc.boolean(doc.object_get(node, "has_forward_hint"), False)
+        var fn = doc.object_get(node, "forward_hint")
+        if fn >= 0 and doc.array_size(fn) >= 3:
+            t.forward_hint = Vec3(
+                Float32(doc.number(doc.at(fn, 0), 0.0)),
+                Float32(doc.number(doc.at(fn, 1), 0.0)),
+                Float32(doc.number(doc.at(fn, 2), 0.0)),
+            )
+        return t^
 
 
 def _traversal_bin_write[C: SerializableComponent](comp_addr: Int, writer_addr: Int):
@@ -63,17 +134,23 @@ def _traversal_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr: I
 
 
 def register_traversal_components(mut world: World):
-    """Idempotently registers `ParkourSolver` with binary serialization hooks."""
+    """Idempotently registers `ParkourSolver` & `TraversalIntent` with binary serialization hooks."""
     var tid = world.register_component[ParkourSolver]()
     if tid >= 0 and not world.components[tid].has_custom_bin:
         world.set_component_binary_hooks(
             tid, _traversal_bin_write[ParkourSolver], _traversal_bin_read[ParkourSolver]
+        )
+    var iid = world.register_component[TraversalIntent]()
+    if iid >= 0 and not world.components[iid].has_custom_bin:
+        world.set_component_binary_hooks(
+            iid, _traversal_bin_write[TraversalIntent], _traversal_bin_read[TraversalIntent]
         )
 
 
 def register_traversal_codecs(mut reg: ComponentRegistry):
     """Registers `flint.traversal` `SerializableComponent` codecs on `ComponentRegistry`."""
     reg.register[ParkourSolver]()
+    reg.register[TraversalIntent]()
 
 
 struct TraversalStateResource(Resource, Movable):
@@ -95,23 +172,61 @@ struct TraversalStateResource(Resource, Movable):
 
 
 @always_inline
-def _try_horiz_unit(v: Vec3) -> Tuple[Bool, Vec3]:
-    var hx = v.x
-    var hz = v.z
-    if not (isfinite(hx) and isfinite(hz)):
+def _safe_up_unit(up_in: Vec3) -> Vec3:
+    var l2 = up_in.length_squared()
+    if not isfinite(l2) or l2 <= Float32(1.0e-8):
+        return Vec3(0.0, 1.0, 0.0)
+    return up_in * (Float32(1.0) / sqrt(l2))
+
+
+@always_inline
+def _try_horiz_unit(v: Vec3, up_in: Vec3 = Vec3(0.0, 1.0, 0.0)) -> Tuple[Bool, Vec3]:
+    if not (isfinite(v.x) and isfinite(v.y) and isfinite(v.z)):
         return (False, Vec3(0.0, 0.0, 1.0))
-    var l2 = hx * hx + hz * hz
+    var up = _safe_up_unit(up_in)
+    var h = v - up * v.dot(up)
+    var l2 = h.length_squared()
     if not isfinite(l2) or l2 <= Float32(1.0e-6):
         return (False, Vec3(0.0, 0.0, 1.0))
     var inv = Float32(1.0) / sqrt(l2)
-    return (True, Vec3(hx * inv, Float32(0.0), hz * inv))
+    return (True, h * inv)
+
+
+def _write_world_pose_to_local(mut world: World, e: Entity, world_pos: Vec3):
+    """Writes `world_pos` to `GlobalTransform` and converts into `LocalTransform` through any `Parent`."""
+    var gt_opt = world.get_ptr_mut[GlobalTransform](e)
+    if gt_opt:
+        gt_opt.value()[unsafe_offset=0].translation = world_pos
+    var lt_opt = world.get_ptr_mut[LocalTransform](e)
+    if not lt_opt:
+        return
+    var par_opt = world.get_ptr[Parent](e)
+    if par_opt:
+        var par_e = par_opt.value()[unsafe_offset=0].entity
+        if world.is_alive(par_e):
+            var p_gt_opt = world.get_ptr[GlobalTransform](par_e)
+            if p_gt_opt:
+                var pgt = p_gt_opt.value()[unsafe_offset=0]
+                var rel = pgt.rotation.conjugate().rotate(world_pos - pgt.translation)
+                var sx = pgt.scale.x if abs(pgt.scale.x) > Float32(1.0e-6) else Float32(1.0)
+                var sy = pgt.scale.y if abs(pgt.scale.y) > Float32(1.0e-6) else Float32(1.0)
+                var sz = pgt.scale.z if abs(pgt.scale.z) > Float32(1.0e-6) else Float32(1.0)
+                lt_opt.value()[unsafe_offset=0].translation = Vec3(rel.x / sx, rel.y / sy, rel.z / sz)
+                return
+    lt_opt.value()[unsafe_offset=0].translation = world_pos
 
 
 def _resolve_probe_forward(world: World, e: Entity, kc: CharacterControllerComponent) -> Vec3:
-    """Derives the horizontal parkour probe forward vector from `LocalTransform.rotation`
-    (composed with `Parent` `GlobalTransform` when parented, or `GlobalTransform.rotation`
-    when `LocalTransform` is absent), rotating Flint's canonical `+Z` forward axis `(0, 0, 1)`.
-    Falls back to horizontal `desired_vel`, `controller.velocity`, then `+Z`."""
+    """Derives the tangential parkour probe forward vector perpendicular to `kc.controller.cfg.up`
+    from `TraversalIntent.forward_hint`, `LocalTransform.rotation` (composed with `Parent`),
+    `GlobalTransform.rotation`, `desired_vel`, `controller.velocity`, or an orthogonal fallback."""
+    var up = _safe_up_unit(kc.controller.cfg.up)
+    var intent_opt = world.get_ptr[TraversalIntent](e)
+    if intent_opt and intent_opt.value()[unsafe_offset=0].has_forward_hint:
+        var h_int = _try_horiz_unit(intent_opt.value()[unsafe_offset=0].forward_hint, up)
+        if h_int[0]:
+            return h_int[1]
+
     var has_rot = False
     var rot = Quat()
     var lt_opt = world.get_ptr[LocalTransform](e)
@@ -141,17 +256,21 @@ def _resolve_probe_forward(world: World, e: Entity, kc: CharacterControllerCompo
         and rot.length_squared() > Float32(1.0e-12)
     ):
         var rot_fwd = rot.normalized().rotate(Vec3(0.0, 0.0, 1.0))
-        var h_rot = _try_horiz_unit(rot_fwd)
+        var h_rot = _try_horiz_unit(rot_fwd, up)
         if h_rot[0]:
             return h_rot[1]
 
-    var h_des = _try_horiz_unit(kc.desired_vel)
+    var h_des = _try_horiz_unit(kc.desired_vel, up)
     if h_des[0]:
         return h_des[1]
-    var h_vel = _try_horiz_unit(kc.controller.velocity)
+    var h_vel = _try_horiz_unit(kc.controller.velocity, up)
     if h_vel[0]:
         return h_vel[1]
-    return Vec3(0.0, 0.0, 1.0)
+    var fb = _try_horiz_unit(Vec3(0.0, 0.0, 1.0), up)
+    if fb[0]:
+        return fb[1]
+    var fb2 = _try_horiz_unit(Vec3(1.0, 0.0, 0.0), up)
+    return fb2[1]
 
 
 def _sys_traversal_fixed(
@@ -189,10 +308,26 @@ def _sys_traversal_fixed(
         ref ps = ps_opt.value()[unsafe_offset=0]
         ref kc = kc_opt.value()[unsafe_offset=0]
 
-        if not ps.active and auto_probe and kc.active:
+        var want_intent = False
+        var preferred_action = PARKOUR_NONE
+        var intent_opt = world.get_ptr_mut[TraversalIntent](e)
+        if intent_opt:
+            ref ti = intent_opt.value()[unsafe_offset=0]
+            if ti.want_parkour and ti.buffer_sec > Float32(0.0):
+                want_intent = True
+                preferred_action = ti.preferred_action
+                ti.buffer_sec = max(Float32(0.0), ti.buffer_sec - dt)
+                if ti.buffer_sec <= Float32(0.0):
+                    ti.want_parkour = False
+
+        if not ps.active and (auto_probe or want_intent) and kc.active:
             var fwd = _resolve_probe_forward(world, e, kc)
             var probe = ps.probe_environment(physics, kc.controller, fwd)
-            if probe.detected and ps.begin_action_on_body(probe, physics):
+            var matches_pref = preferred_action == PARKOUR_NONE or probe.action == preferred_action
+            if probe.detected and matches_pref and ps.begin_action_on_body(probe, physics):
+                if intent_opt:
+                    intent_opt.value()[unsafe_offset=0].want_parkour = False
+                    intent_opt.value()[unsafe_offset=0].buffer_sec = Float32(0.0)
                 if st_opt:
                     st_opt.value()[unsafe_offset=0].maneuvers_started += 1
 
@@ -219,12 +354,7 @@ def _sys_traversal_fixed(
                 kc.active,
             )
 
-        var lt_opt = world.get_ptr_mut[LocalTransform](e)
-        if lt_opt:
-            lt_opt.value()[unsafe_offset=0].translation = kc.controller.pos
-        var gt_opt = world.get_ptr_mut[GlobalTransform](e)
-        if gt_opt:
-            gt_opt.value()[unsafe_offset=0].translation = kc.controller.pos
+        _write_world_pose_to_local(world, e, kc.controller.pos)
 
         # Pipe active-PD blend and IK weights into NeuralInbetweenComponent if present
         var ni_opt = world.get_ptr_mut[NeuralInbetweenComponent](e)

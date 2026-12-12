@@ -622,8 +622,8 @@ def dequantize_matmul_cpu(
     b: Tensor,
     trans_b: Bool = False,
 ) raises -> Tensor:
-    """On-the-fly dequantizing 2D matmul `C[M,N] = A[M,K] @ B` supporting F32/F16/BF16/INT8/UINT8
-    without expanding compact weight tensors into an intermediate Float32 matrix."""
+    """SIMD8-accelerated on-the-fly dequantizing 2D matmul `C[M,N] = A[M,K] @ B` supporting
+    F32/F16/BF16/INT8/UINT8 without expanding compact weight tensors into an intermediate F32 matrix."""
     if a.rank() != 2 or b.rank() != 2:
         raise Error("dequantize_matmul_cpu: expected 2D tensors")
     var m = a.shape[0]
@@ -633,14 +633,59 @@ def dequantize_matmul_cpu(
     if k != kb:
         raise Error("dequantize_matmul_cpu: inner dimension mismatch")
     var out = Tensor.zeros([m, n])
-    for r in range(m):
-        for c in range(n):
-            var acc = Float32(0.0)
-            if trans_b:
-                for kk in range(k):
-                    acc += a.fget(r * k + kk) * b.fget(c * k + kk)
-            else:
-                for kk in range(k):
-                    acc += a.fget(r * k + kk) * b.fget(kk * n + c)
-            out.f[r * n + c] = acc
+    var out_ptr = out.f.unsafe_ptr()
+    var row_b = List[Float32](length=n, fill=Float32(0.0))
+    var rb_ptr = row_b.unsafe_ptr()
+    if not trans_b:
+        # Row-major streaming B[kk, 0..n) with 8-wide SIMD FMA into C[r, 0..n)
+        for kk in range(k):
+            var bk_base = kk * n
+            for c in range(n):
+                row_b[c] = b.fget(bk_base + c)
+            for r in range(m):
+                var av = a.fget(r * k + kk)
+                if av == Float32(0.0):
+                    continue
+                var av8 = SIMD[DType.float32, 8](av)
+                var c_base = r * n
+                var c = 0
+                while c + 8 <= n:
+                    var cur = out_ptr.unsafe_load[width=8](c_base + c)
+                    var bv = rb_ptr.unsafe_load[width=8](c)
+                    out_ptr.unsafe_store[width=8](c_base + c, cur + av8 * bv)
+                    c += 8
+                while c < n:
+                    out.f[c_base + c] += av * row_b[c]
+                    c += 1
+    else:
+        # Transposed B[c, kk]: inner K-loop with 8-wide SIMD dot accumulation
+        var row_a = List[Float32](length=k, fill=Float32(0.0))
+        var ra_ptr = row_a.unsafe_ptr()
+        for r in range(m):
+            var ar_base = r * k
+            for kk in range(k):
+                row_a[kk] = a.fget(ar_base + kk)
+            for c in range(n):
+                var bc_base = c * k
+                var acc8 = SIMD[DType.float32, 8](0.0)
+                var kk = 0
+                while kk + 8 <= k:
+                    var av = ra_ptr.unsafe_load[width=8](kk)
+                    var bv = SIMD[DType.float32, 8](
+                        b.fget(bc_base + kk + 0),
+                        b.fget(bc_base + kk + 1),
+                        b.fget(bc_base + kk + 2),
+                        b.fget(bc_base + kk + 3),
+                        b.fget(bc_base + kk + 4),
+                        b.fget(bc_base + kk + 5),
+                        b.fget(bc_base + kk + 6),
+                        b.fget(bc_base + kk + 7),
+                    )
+                    acc8 += av * bv
+                    kk += 8
+                var acc = acc8.reduce_add()
+                while kk < k:
+                    acc += row_a[kk] * b.fget(bc_base + kk)
+                    kk += 1
+                out.f[r * n + c] = acc
     return out^

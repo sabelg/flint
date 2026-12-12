@@ -35,6 +35,7 @@ from flint.core.jobs import JobPool
 from flint.core.math import Vec3, Quat
 from flint.core.serial import BlobReader, BlobWriter, float32_bits, fourcc
 from flint.ecs.world import (
+    Component,
     Entity,
     Events,
     NULL_ENTITY,
@@ -80,6 +81,7 @@ from flint.physics.world import (
     compute_shape_inertia,
 )
 from flint.physics.xpbd import ParticleChain, ParticleMesh, RigidAttachment
+from flint.physics.xpbd_tear import TearableCloth, TearableGrappleRope, TetMesh
 from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import (
     GlobalTransform,
@@ -1267,6 +1269,8 @@ struct CharacterControllerComponent(SerializableComponent):
         out.vec3(self.desired_vel)
         out.f32(self.jump_speed)
         out.boolean(self.active)
+        out.f32(self.target_half_height)
+        out.boolean(self.parkour_override)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -1292,6 +1296,9 @@ struct CharacterControllerComponent(SerializableComponent):
         out.desired_vel = reader.vec3()
         out.jump_speed = reader.f32()
         out.active = reader.boolean()
+        if reader.remaining() >= 5:
+            out.target_half_height = reader.f32()
+            out.parkour_override = reader.boolean()
         if reader.failed:
             raise Error("CharacterControllerComponent: truncated blob")
         return out^
@@ -1304,6 +1311,8 @@ struct CharacterControllerComponent(SerializableComponent):
             + ", \"mass\": " + _f32_s(self.config.mass)
             + ", \"desired_vel\": " + _vec3_json(self.desired_vel)
             + ", \"active\": " + ("true" if self.active else "false")
+            + ", \"target_half_height\": " + _f32_s(self.target_half_height)
+            + ", \"parkour_override\": " + ("true" if self.parkour_override else "false")
             + "}"
         )
 
@@ -1316,7 +1325,10 @@ struct CharacterControllerComponent(SerializableComponent):
         var pos = _read_vec3_json(doc, doc.object_get(node, "pos"), Vec3(0.0, 1.0, 0.0))
         var dv = _read_vec3_json(doc, doc.object_get(node, "desired_vel"), Vec3())
         var act = doc.boolean(doc.object_get(node, "active"), True)
-        return Self(pos, cfg, dv, Float32(0.0), act)
+        var out = Self(pos, cfg, dv, Float32(0.0), act)
+        out.target_half_height = Float32(doc.number(doc.object_get(node, "target_half_height"), 0.0))
+        out.parkour_override = doc.boolean(doc.object_get(node, "parkour_override"), False)
+        return out^
 
 
 struct VehicleComponent(SerializableComponent):
@@ -1790,12 +1802,51 @@ struct RopeChainComponent(SerializableComponent):
         return out^
 
 
+struct TearableClothComponent(Component):
+    """Unified tearable XPBD cloth component coupled directly inside `PhysicsWorld._solve_impl`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.physics.TearableClothComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var cloth: TearableCloth
+    var cloth_slot: Int
+
+    def __init__(out self, var cloth: TearableCloth = TearableCloth(), cloth_slot: Int = -1):
+        self.cloth = cloth^
+        self.cloth_slot = cloth_slot
+
+
+struct TearableRopeComponent(Component):
+    """Unified tearable XPBD grapple-rope component coupled directly inside `PhysicsWorld._solve_impl`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.physics.TearableRopeComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var rope: TearableGrappleRope
+    var rope_slot: Int
+
+    def __init__(out self, var rope: TearableGrappleRope = TearableGrappleRope(), rope_slot: Int = -1):
+        self.rope = rope^
+        self.rope_slot = rope_slot
+
+
+struct TetSoftBodyComponent(Component):
+    """Unified volumetric Neo-Hookean tetrahedral soft-body component coupled inside `PhysicsWorld._solve_impl`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.physics.TetSoftBodyComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var tet_mesh: TetMesh
+    var tet_slot: Int
+
+    def __init__(out self, var tet_mesh: TetMesh = TetMesh(), tet_slot: Int = -1):
+        self.tet_mesh = tet_mesh^
+        self.tet_slot = tet_slot
+
+
 # ---------------------------------------------------------------------------
 # Component & Codec Registration
 # ---------------------------------------------------------------------------
 
 def register_physics_components(mut world: World):
-    """Idempotently registers all 9 physics components + binary hooks for non-trivial/handle-bearing structs."""
+    """Idempotently registers all physics components + binary hooks for non-trivial/handle-bearing structs."""
     _register_phys_bin_hooks[RigidBodyComponent](world)
     _register_non_trivial_phys[ColliderComponent](world)
     _register_phys_bin_hooks[JointComponent](world)
@@ -1805,6 +1856,9 @@ def register_physics_components(mut world: World):
     _register_non_trivial_phys[ClothMeshComponent](world)
     _register_non_trivial_phys[RopeChainComponent](world)
     _register_non_trivial_phys[DestructibleComponent](world)
+    _ = world.register_component[TearableClothComponent]()
+    _ = world.register_component[TearableRopeComponent]()
+    _ = world.register_component[TetSoftBodyComponent]()
 
 
 def register_physics_codecs(mut reg: ComponentRegistry):
@@ -2678,6 +2732,31 @@ def _sys_physics_pre_update(
             if rc.chain_slot >= 0:
                 sync.record_rope(e, rc.chain_slot)
 
+    # 7b. Materialize TearableClothComponent, TearableRopeComponent, and TetSoftBodyComponent
+    var tcloth_entities = world.query_entities(world.bit_for[TearableClothComponent]())
+    for i in range(len(tcloth_entities)):
+        var tc_opt = world.get_ptr_mut[TearableClothComponent](tcloth_entities[i])
+        if tc_opt:
+            ref tc = tc_opt.value()[unsafe_offset=0]
+            if tc.cloth_slot < 0 or tc.cloth_slot >= len(physics.tear_cloths):
+                tc.cloth_slot = physics.add_tearable_cloth(tc.cloth.copy())
+
+    var trope_entities = world.query_entities(world.bit_for[TearableRopeComponent]())
+    for i in range(len(trope_entities)):
+        var tr_opt = world.get_ptr_mut[TearableRopeComponent](trope_entities[i])
+        if tr_opt:
+            ref tr = tr_opt.value()[unsafe_offset=0]
+            if tr.rope_slot < 0 or tr.rope_slot >= len(physics.tear_ropes):
+                tr.rope_slot = physics.add_tearable_rope(tr.rope.copy())
+
+    var tet_entities = world.query_entities(world.bit_for[TetSoftBodyComponent]())
+    for i in range(len(tet_entities)):
+        var tt_opt = world.get_ptr_mut[TetSoftBodyComponent](tet_entities[i])
+        if tt_opt:
+            ref tt = tt_opt.value()[unsafe_offset=0]
+            if tt.tet_slot < 0 or tt.tet_slot >= len(physics.tet_meshes):
+                tt.tet_slot = physics.add_tet_mesh(tt.tet_mesh.copy())
+
     # 8. Materialize & sync CharacterControllerComponent trigger proxies
     var kcc_mask = world.bit_for[CharacterControllerComponent]()
     var kcc_entities = world.query_entities(kcc_mask)
@@ -2783,25 +2862,47 @@ def _sys_physics_fixed_step(
         kc.jump_speed = Float32(0.0)
         _write_world_pose_to_local(world, e, new_pos, rot)
 
-    # 1b. Pairwise KCC-vs-KCC solid capsule separation
+    # 1b. Pairwise KCC-vs-KCC solid capsule separation with AABB broadphase pre-culling
     var n_kcc = len(kcc_entities)
     if n_kcc >= 2:
+        var kcc_lo = List[Vec3](capacity=n_kcc)
+        var kcc_hi = List[Vec3](capacity=n_kcc)
+        var kcc_valid = List[Bool](capacity=n_kcc)
         for i in range(n_kcc):
+            var kc_opt = world.get_ptr[CharacterControllerComponent](kcc_entities[i])
+            if kc_opt and kc_opt.value()[unsafe_offset=0].active and not kc_opt.value()[unsafe_offset=0].parkour_override:
+                ref kc = kc_opt.value()[unsafe_offset=0]
+                var ext = kc.controller.cfg.radius + kc.controller.cfg.half_height + Float32(0.05)
+                var pv = Vec3(ext, ext, ext)
+                kcc_lo.append(kc.controller.pos - pv)
+                kcc_hi.append(kc.controller.pos + pv)
+                kcc_valid.append(True)
+            else:
+                kcc_lo.append(Vec3())
+                kcc_hi.append(Vec3())
+                kcc_valid.append(False)
+        for i in range(n_kcc):
+            if not kcc_valid[i]:
+                continue
             var ea = kcc_entities[i]
             var ka_opt = world.get_ptr_mut[CharacterControllerComponent](ea)
             if not ka_opt:
                 continue
             ref ka = ka_opt.value()[unsafe_offset=0]
-            if not ka.active or ka.parkour_override:
-                continue
+            var alo = kcc_lo[i]
+            var ahi = kcc_hi[i]
             for j in range(i + 1, n_kcc):
+                if not kcc_valid[j]:
+                    continue
+                var blo = kcc_lo[j]
+                var bhi = kcc_hi[j]
+                if ahi.x < blo.x or alo.x > bhi.x or ahi.y < blo.y or alo.y > bhi.y or ahi.z < blo.z or alo.z > bhi.z:
+                    continue
                 var eb = kcc_entities[j]
                 var kb_opt = world.get_ptr_mut[CharacterControllerComponent](eb)
                 if not kb_opt:
                     continue
                 ref kb = kb_opt.value()[unsafe_offset=0]
-                if not kb.active or kb.parkour_override:
-                    continue
                 var before_a = ka.controller.pos
                 var before_b = kb.controller.pos
                 if resolve_kcc_pair(ka.controller, kb.controller):
@@ -2952,6 +3053,30 @@ def _sys_physics_fixed_step(
         if rc_opt and rc_opt.value()[unsafe_offset=0].chain_slot >= 0:
             ref rc = rc_opt.value()[unsafe_offset=0]
             rc.chain = physics.cloth_chain(rc.chain_slot)
+
+    var tcloth_entities = world.query_entities(world.bit_for[TearableClothComponent]())
+    for i in range(len(tcloth_entities)):
+        var tc_opt = world.get_ptr_mut[TearableClothComponent](tcloth_entities[i])
+        if tc_opt:
+            ref tc = tc_opt.value()[unsafe_offset=0]
+            if tc.cloth_slot >= 0 and tc.cloth_slot < len(physics.tear_cloths):
+                tc.cloth = physics.tear_cloths[tc.cloth_slot].copy()
+
+    var trope_entities = world.query_entities(world.bit_for[TearableRopeComponent]())
+    for i in range(len(trope_entities)):
+        var tr_opt = world.get_ptr_mut[TearableRopeComponent](trope_entities[i])
+        if tr_opt:
+            ref tr = tr_opt.value()[unsafe_offset=0]
+            if tr.rope_slot >= 0 and tr.rope_slot < len(physics.tear_ropes):
+                tr.rope = physics.tear_ropes[tr.rope_slot].copy()
+
+    var tet_entities = world.query_entities(world.bit_for[TetSoftBodyComponent]())
+    for i in range(len(tet_entities)):
+        var tt_opt = world.get_ptr_mut[TetSoftBodyComponent](tet_entities[i])
+        if tt_opt:
+            ref tt = tt_opt.value()[unsafe_offset=0]
+            if tt.tet_slot >= 0 and tt.tet_slot < len(physics.tet_meshes):
+                tt.tet_mesh = physics.tet_meshes[tt.tet_slot].copy()
 
     # 5. Drain PhysicsEvents & TriggerEvents into ECS Events buffers
     var pev_opt = resources.get_ptr_mut[PhysicsEventsResource]()

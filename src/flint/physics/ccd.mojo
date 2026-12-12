@@ -562,72 +562,7 @@ def gjk_closest_points(
     return (r.overlapping, r.point_a, r.point_b, r.distance)
 
 
-def _quat_step_ang(q0: Quat, omega: Vec3, t: Float32) -> Quat:
-    var w = omega * t
-    var theta = w.length()
-    if theta < Float32(1.0e-7):
-        return q0
-    var axis = w * (Float32(1.0) / theta)
-    var dq = Quat.from_axis_angle(axis, theta)
-    return (dq * q0).normalized()
-
-
-def swept_convex_cast_rotating(
-    hull_a: ConvexHull,
-    pos_a0: Vec3,
-    rot_a0: Quat,
-    vel_a: Vec3,
-    omega_a: Vec3,
-    hull_b: ConvexHull,
-    pos_b0: Vec3,
-    rot_b0: Quat,
-    vel_b: Vec3,
-    omega_b: Vec3,
-    dt: Float32 = Float32(1.0),
-) -> CcdHit:
-    """Zero-allocation bilateral Rotational Conservative Advancement (RCA) swept cast
-    where BOTH `hull_a` and `hull_b` translate and rotate over `[0, dt]`."""
-    if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0 or dt <= Float32(0.0):
-        return CcdHit()
-    var r_a = Float32(0.0)
-    for i in range(len(hull_a.vertices)):
-        var l2 = hull_a.vertices[i].length_squared()
-        if l2 > r_a:
-            r_a = l2
-    r_a = sqrt(r_a)
-    var r_b = Float32(0.0)
-    for i in range(len(hull_b.vertices)):
-        var l2 = hull_b.vertices[i].length_squared()
-        if l2 > r_b:
-            r_b = l2
-    r_b = sqrt(r_b)
-
-    var rel_vel = vel_a - vel_b
-    var rot_bound = omega_a.length() * r_a + omega_b.length() * r_b
-    var t = Float32(0.0)
-    var hit_n = _safe_norm(-rel_vel)
-    for _ in range(48):
-        var t_sec = t * dt
-        var pa = pos_a0 + vel_a * t_sec
-        var pb = pos_b0 + vel_b * t_sec
-        var qa = _quat_step_ang(rot_a0, omega_a, t_sec)
-        var qb = _quat_step_ang(rot_b0, omega_b, t_sec)
-        var gjk = gjk_distance_convex_convex(hull_a, pa, qa, hull_b, pb, qb)
-        if gjk.overlapping or gjk.distance <= Float32(2.0e-4):
-            var n_out = hit_n
-            if not gjk.overlapping and gjk.distance > Float32(1.0e-6):
-                n_out = -gjk.normal_a_to_b
-            return CcdHit(True, t, (gjk.point_a + gjk.point_b) * Float32(0.5), n_out)
-        var n_ab = gjk.normal_a_to_b
-        var v_close = rel_vel.dot(n_ab) + rot_bound
-        if v_close <= Float32(1.0e-6):
-            return CcdHit()
-        var step_t = (gjk.distance / v_close) / dt
-        t += max(step_t, Float32(1.0e-4))
-        hit_n = -n_ab
-        if t > Float32(1.0):
-            return CcdHit()
-    return CcdHit()
+# Note: bilateral rotating convex CCD is unified in `flint.physics.rca_ccd.swept_hull_rca`.
 
 
 def swept_convex_cast(

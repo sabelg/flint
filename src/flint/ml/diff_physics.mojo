@@ -969,8 +969,9 @@ struct GpuShacTrainer(Movable):
         steps: Int = 35,
         lr_actor: Float32 = 0.05,
         lr_critic: Float32 = 0.03,
+        critic_weight: Float32 = 0.15,
     ) -> MultiBodyShacResult:
-        """Run checkpointed multi-body SHAC (`horizon > 32`) with learned value critic using this trainer's physics params."""
+        """Run checkpointed multi-body SHAC (`horizon > 32`) with active `ShacValueCritic.predict_and_grad_obs` terminal bootstrapping."""
         return train_multibody_checkpointed_shac(
             init_state,
             colliders,
@@ -982,6 +983,7 @@ struct GpuShacTrainer(Movable):
             lr_actor=lr_actor,
             lr_critic=lr_critic,
             target_vx=self.target_vx,
+            critic_weight=critic_weight,
         )
 
 
@@ -2135,6 +2137,41 @@ struct MultiBodyCheckpointedGrad(Copyable, Movable):
         self.grad_actions = List[Float32]()
 
 
+@always_inline
+def _apply_critic_obs_grad(
+    mut g_s: MultiBodyDiffState,
+    g_obs: StaticTuple[Float32, MB_SHAC_OBS_DIM],
+    weight: Float32,
+) -> Float32:
+    """Propagates `weight * dV/d_obs` through `_extract_mb_obs` Jacobian into terminal `g_s`."""
+    var w = max(Float32(0.0), weight)
+    if w <= Float32(0.0):
+        return Float32(0.0)
+    var g_py = _clamp(w * g_obs[0] * Float32(2.0), Float32(-10.0), Float32(10.0))
+    var g_vx = _clamp(w * g_obs[1] * Float32(0.5), Float32(-10.0), Float32(10.0))
+    var g_vy = _clamp(w * g_obs[2] * Float32(0.5), Float32(-10.0), Float32(10.0))
+    var g_th = _clamp(w * g_obs[3], Float32(-10.0), Float32(10.0))
+    var g_om = _clamp(w * g_obs[4] * Float32(0.25), Float32(-10.0), Float32(10.0))
+    var g_q0 = _clamp(w * g_obs[5], Float32(-10.0), Float32(10.0))
+    var g_q1 = _clamp(w * g_obs[6], Float32(-10.0), Float32(10.0))
+    var g_q2 = _clamp(w * g_obs[7], Float32(-10.0), Float32(10.0))
+    var g_q3 = _clamp(w * g_obs[8], Float32(-10.0), Float32(10.0))
+    g_s.py += g_py
+    g_s.vx += g_vx
+    g_s.vy += g_vy
+    g_s.theta += g_th
+    g_s.omega += g_om
+    g_s.q0 += g_q0
+    g_s.q1 += g_q1
+    g_s.q2 += g_q2
+    g_s.q3 += g_q3
+    var norm_sq = (
+        g_py * g_py + g_vx * g_vx + g_vy * g_vy + g_th * g_th + g_om * g_om
+        + g_q0 * g_q0 + g_q1 * g_q1 + g_q2 * g_q2 + g_q3 * g_q3
+    )
+    return sqrt(norm_sq)
+
+
 def diff_multibody_adjoint_checkpointed(
     init_state: MultiBodyDiffState,
     actions: List[Float32],  # [horizon * MB_NUM_LINKS]
@@ -2145,11 +2182,15 @@ def diff_multibody_adjoint_checkpointed(
     checkpoint_stride: Int = 8,
     target_vx: Float32 = 1.6,
     target_py: Float32 = 0.90,
+    terminal_obs_grad: StaticTuple[Float32, MB_SHAC_OBS_DIM] = StaticTuple[Float32, MB_SHAC_OBS_DIM](fill=Float32(0.0)),
+    critic_weight: Float32 = 0.0,
 ) -> MultiBodyCheckpointedGrad:
     """Checkpointed reverse-mode multi-body adjoint supporting arbitrary `horizon > 32`.
 
     Stores only `ceil(horizon / checkpoint_stride)` forward checkpoints instead of a fixed 32-step
     tape, then recomputes each short segment forward on demand during reverse differentiation.
+    When `critic_weight > 0`, adds `critic_weight * dV_phi(s_H)/ds_H` via `terminal_obs_grad`
+    to the terminal adjoint seed (SHAC value bootstrapping).
     """
     var res = MultiBodyCheckpointedGrad()
     var H = max(1, min(horizon, len(actions) // MB_NUM_LINKS))
@@ -2191,6 +2232,8 @@ def diff_multibody_adjoint_checkpointed(
     g_s.vx = tvx
     g_s.py = Float32(2.0) * tpy
     g_s.theta = cur.theta
+    if critic_weight > Float32(0.0):
+        _ = _apply_critic_obs_grad(g_s, terminal_obs_grad, critic_weight)
     var g_p = DiffPhysParams.zero()
 
     var seg_states = List[MultiBodyDiffState](capacity=K + 1)
@@ -2493,6 +2536,8 @@ struct MultiBodyShacResult(Copyable, Movable):
     var checkpoints_per_rollout: Int
     var horizon: Int
     var steps: Int
+    var terminal_critic_grad_norm: Float32
+    var critic_bootstrapped_steps: Int
 
     def __init__(out self):
         self.initial_loss = Float32(0.0)
@@ -2502,6 +2547,8 @@ struct MultiBodyShacResult(Copyable, Movable):
         self.checkpoints_per_rollout = 0
         self.horizon = 0
         self.steps = 0
+        self.terminal_critic_grad_norm = Float32(0.0)
+        self.critic_bootstrapped_steps = 0
 
 
 def train_multibody_checkpointed_shac(
@@ -2516,8 +2563,14 @@ def train_multibody_checkpointed_shac(
     lr_critic: Float32 = 0.03,
     target_vx: Float32 = 1.2,
     target_py: Float32 = 0.90,
+    critic_weight: Float32 = 0.15,
 ) -> MultiBodyShacResult:
-    """Train a multi-body articulated action trajectory + learned value critic via checkpointed SHAC (`H > 32`)."""
+    """Train a multi-body articulated action trajectory + learned value critic via checkpointed SHAC (`H > 32`).
+
+    Actively evaluates `ShacValueCritic.predict_and_grad_obs` on each rollout's terminal state
+    observation and injects `critic_weight * dV_phi(s_H)/ds_H` into the reverse adjoint pass
+    after initial critic warm-up (v7 #45).
+    """
     var res = MultiBodyShacResult()
     var H = max(1, horizon)
     var K = max(1, min(H, checkpoint_stride))
@@ -2533,9 +2586,38 @@ def train_multibody_checkpointed_shac(
     var b1_t: Float32 = 1.0
     var b2_t: Float32 = 1.0
     var total_iters = max(1, steps)
+    var cw = max(Float32(0.0), critic_weight)
+
     for s_i in range(total_iters + 1):
+        # Forward terminal probe to evaluate exact current critic gradient dV_phi(s_H)/d_obs
+        var g_obs_term = StaticTuple[Float32, MB_SHAC_OBS_DIM](fill=Float32(0.0))
+        var active_cw = Float32(0.0)
+        if cw > Float32(0.0) and s_i >= 1:
+            var cur_f = init_state
+            for t in range(H):
+                var ab = t * MB_NUM_LINKS
+                var act = StaticTuple[Float32, MB_NUM_LINKS](
+                    actions[ab + 0], actions[ab + 1], actions[ab + 2], actions[ab + 3],
+                )
+                cur_f = diff_multibody_forward(cur_f, act, colliders, params, dt)
+            var obs_f = _extract_mb_obs(cur_f, target_vx, target_py)
+            var pred_g = critic.predict_and_grad_obs(obs_f)
+            g_obs_term = pred_g[1]
+            # Ramp critic bootstrap smoothly as critic stabilizes
+            var ramp = min(Float32(1.0), Float32(s_i) / Float32(4.0))
+            active_cw = cw * ramp
+            var dummy_gs = MultiBodyDiffState.zero()
+            var gnorm = _apply_critic_obs_grad(dummy_gs, g_obs_term, active_cw)
+            if isfinite(gnorm):
+                res.terminal_critic_grad_norm = gnorm
+                res.critic_bootstrapped_steps += 1
+            else:
+                active_cw = Float32(0.0)
+
         var cg = diff_multibody_adjoint_checkpointed(
             init_state, actions, colliders, params, dt, H, K, target_vx, target_py,
+            terminal_obs_grad=g_obs_term,
+            critic_weight=active_cw,
         )
         var term_obs = _extract_mb_obs(cg.final_state, target_vx, target_py)
         var c_loss = critic.fit_mse_step(term_obs, cg.total_loss, lr_critic)

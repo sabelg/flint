@@ -15,7 +15,15 @@ from flint.ecs.world import Component, STORAGE_TABLE, comp_hash64
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.scene.transform_hierarchy import SerializableComponent
 from flint.assets.json import JsonDocument
-from flint.physics.world import BODY_SHAPE_BOX, PhysicsWorld, SceneCastHit
+from flint.physics.world import (
+    BODY_SHAPE_BOX,
+    BODY_SHAPE_CAPSULE,
+    BODY_SHAPE_COMPOUND,
+    BODY_SHAPE_CONVEX_HULL,
+    BODY_SHAPE_SPHERE,
+    PhysicsWorld,
+    SceneCastHit,
+)
 from flint.physics.character import CharacterController
 from flint.anim.neural_motion import NeuralInbetweenComponent
 
@@ -80,7 +88,7 @@ def _obstacle_span_along_dir(
     fwd: Vec3,
     fallback_depth: Float32,
 ) -> SIMD[DType.float32, 2]:
-    """Computes conservative `(front_s, back_s)` obstacle extent along horizontal `fwd`."""
+    """Computes conservative `(front_s, back_s)` obstacle extent along `fwd` across all shape types."""
     var s_hit = hit.point.dot(fwd)
     var s_front = s_hit
     var s_back = s_hit + max(Float32(0.05), fallback_depth)
@@ -98,6 +106,30 @@ def _obstacle_span_along_dir(
             var c_s = b.pos.dot(fwd)
             s_front = min(s_hit, c_s - r_fwd)
             s_back = max(s_hit, c_s + r_fwd)
+        elif b.shape == BODY_SHAPE_SPHERE:
+            var c_s = b.pos.dot(fwd)
+            var r = max(Float32(0.05), b.radius)
+            s_front = min(s_hit, c_s - r)
+            s_back = max(s_hit, c_s + r)
+        elif b.shape == BODY_SHAPE_CAPSULE:
+            var cap_axis = b.rot.rotate(Vec3(Float32(0.0), Float32(1.0), Float32(0.0)))
+            var r_fwd = max(Float32(0.05), b.radius) + abs(cap_axis.dot(fwd)) * max(Float32(0.0), b.half_height)
+            var c_s = b.pos.dot(fwd)
+            s_front = min(s_hit, c_s - r_fwd)
+            s_back = max(s_hit, c_s + r_fwd)
+        elif b.shape == BODY_SHAPE_CONVEX_HULL and b.shape_index >= 0 and b.shape_index < len(physics.hulls):
+            var max_pt = physics.hulls[b.shape_index].support(fwd, b.pos, b.rot)
+            var min_pt = physics.hulls[b.shape_index].support(fwd * Float32(-1.0), b.pos, b.rot)
+            s_front = min(s_hit, min_pt.dot(fwd))
+            s_back = max(s_hit, max_pt.dot(fwd))
+        elif b.shape == BODY_SHAPE_COMPOUND:
+            var tb = b.tight_aabb_full(physics.hulls, physics.meshes, physics.heightfields, physics.compounds)
+            var c_s = b.pos.dot(fwd)
+            var ext = (tb[1] - tb[0]) * Float32(0.5)
+            var r_fwd = abs(fwd.x) * ext.x + abs(fwd.y) * ext.y + abs(fwd.z) * ext.z
+            if r_fwd > Float32(0.05):
+                s_front = min(s_hit, c_s - r_fwd)
+                s_back = max(s_hit, c_s + r_fwd)
     return SIMD[DType.float32, 2](s_front, s_back)
 
 
@@ -239,7 +271,7 @@ struct ParkourSolver(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "ParkourSolver"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("PKUR")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var cfg: ParkourConfig
     var active: Bool
@@ -315,52 +347,61 @@ struct ParkourSolver(SerializableComponent):
         kcc: CharacterController,
         forward_in: Vec3,
     ) -> ParkourProbeResult:
-        """Probes `physics` around `kcc` along arbitrary `kcc.cfg.up` to detect vaultable
-        obstacles, climbable ledges, and airborne wall-run surfaces, recording `anchor_body_id`."""
+        """Probes `physics` around `kcc` along arbitrary `kcc.cfg.up` using swept-sphere
+        casts to detect vaultable obstacles, climbable ledges, and airborne wall-run surfaces,
+        recording `anchor_body_id` and `up_vec`."""
         var res = ParkourProbeResult()
         var up = _safe_up_vec(kcc.cfg.up)
+        var down = up * Float32(-1.0)
         res.up_vec = up
         var fwd = _safe_horiz(forward_in, up)
         var right = fwd.cross(up).normalized()
         var foot = kcc.foot_position()
+        var foot_u = foot.dot(up)
         var cap_center_offset = kcc.cfg.half_height + kcc.cfg.radius
+        var probe_r = min(Float32(0.10), max(Float32(0.03), kcc.cfg.radius * Float32(0.28)))
+        var fwd_dist = self.cfg.forward_probe_dist + kcc.cfg.radius
 
-        # 1. Forward obstacle wall probe (waist & chest levels)
+        # 1. Forward obstacle wall probe (swept sphere at waist level)
         var waist_orig = foot + up * (self.cfg.min_vault_height + Float32(0.15))
-        var waist_hit = physics.raycast(
-            waist_orig, fwd, self.cfg.forward_probe_dist + kcc.cfg.radius, kcc.cfg.filter, kcc.cfg.ignore_body_id
+        var waist_hit = physics.shapecast_sphere(
+            waist_orig, probe_r, fwd * fwd_dist, kcc.cfg.filter, kcc.cfg.ignore_body_id
         )
 
         if waist_hit.hit and abs(_resolve_hit_normal(physics, waist_hit, fwd).dot(up)) <= self.cfg.max_wall_normal_y:
             res.anchor_body_id = waist_hit.body_id
-            # Cast downward just past the front face to find the obstacle top surface
-            var lip_xz = waist_hit.point + fwd * Float32(0.22)
-            var top_cast_y = foot.y + self.cfg.max_ledge_height + Float32(0.35)
-            var top_hit = physics.raycast(
-                Vec3(lip_xz.x, top_cast_y, lip_xz.z),
-                Vec3(0.0, -1.0, 0.0),
-                self.cfg.max_ledge_height + Float32(0.45),
+            # Cast downward along `-up` just past the front face to find the obstacle top surface
+            var lip_base = waist_hit.point + fwd * Float32(0.22)
+            var lip_rel_u = (lip_base - foot).dot(up)
+            var top_cast_h = self.cfg.max_ledge_height + Float32(0.35)
+            var top_orig = lip_base + up * (top_cast_h - lip_rel_u)
+            var top_hit = physics.shapecast_sphere(
+                top_orig,
+                probe_r,
+                down * (self.cfg.max_ledge_height + Float32(0.45)),
                 kcc.cfg.filter,
                 kcc.cfg.ignore_body_id,
             )
-            var top_n = _resolve_hit_normal(physics, top_hit, Vec3(0.0, -1.0, 0.0)) if top_hit.hit else Vec3()
-            if top_hit.hit and top_n.y >= self.cfg.min_walkable_normal_y:
-                var obs_h = top_hit.point.y - foot.y
+            var top_n = _resolve_hit_normal(physics, top_hit, down) if top_hit.hit else Vec3()
+            if top_hit.hit and top_n.dot(up) >= self.cfg.min_walkable_normal_y:
+                var top_u = top_hit.point.dot(up)
+                var obs_h = top_u - foot_u
 
                 # 1a. Check VAULT: waist-high thin obstacle with clear landing on the far side
                 if obs_h >= self.cfg.min_vault_height and obs_h <= self.cfg.max_vault_height:
                     var far_dist = self.cfg.max_vault_depth + kcc.cfg.radius + Float32(0.35)
-                    var far_probe_xz = waist_hit.point + fwd * far_dist
-                    var far_hit = physics.raycast(
-                        Vec3(far_probe_xz.x, top_hit.point.y + Float32(0.6), far_probe_xz.z),
-                        Vec3(0.0, -1.0, 0.0),
-                        obs_h + Float32(1.4),
+                    var far_base = waist_hit.point + fwd * far_dist
+                    var far_orig = far_base + up * ((top_u + Float32(0.6)) - far_base.dot(up))
+                    var far_hit = physics.shapecast_sphere(
+                        far_orig,
+                        probe_r,
+                        down * (obs_h + Float32(1.4)),
                         kcc.cfg.filter,
                         kcc.cfg.ignore_body_id,
                     )
-                    var far_clear = (not far_hit.hit) or (far_hit.point.y < top_hit.point.y - Float32(0.25))
-                    var land_y = far_hit.point.y if far_hit.hit else foot.y
-                    var land_foot = Vec3(far_probe_xz.x, land_y, far_probe_xz.z)
+                    var far_u = far_hit.point.dot(up) if far_hit.hit else foot_u
+                    var far_clear = (not far_hit.hit) or (far_u < top_u - Float32(0.25))
+                    var land_foot = far_base + up * (far_u - far_base.dot(up))
                     if (
                         far_clear
                         and self._has_headroom(physics, top_hit.point, kcc)
@@ -370,13 +411,13 @@ struct ParkourSolver(SerializableComponent):
                         var s_front = span[0]
                         var s_back = max(
                             s_front + Float32(0.05),
-                            min(span[1], far_probe_xz.dot(fwd) - kcc.cfg.radius),
+                            min(span[1], far_base.dot(fwd) - kcc.cfg.radius),
                         )
                         var end_pos = land_foot + up * cap_center_offset
                         var mid_s = Float32(0.5) * (s_front + s_back)
-                        var mid_xz = top_hit.point + fwd * (mid_s - top_hit.point.dot(fwd))
-                        var mid_y = top_hit.point.y + Float32(0.25) + cap_center_offset
-                        var mid_target = Vec3(mid_xz.x, mid_y, mid_xz.z)
+                        var mid_lat = top_hit.point + fwd * (mid_s - top_hit.point.dot(fwd))
+                        var mid_u = top_u + Float32(0.25) + cap_center_offset
+                        var mid_target = mid_lat + up * (mid_u - mid_lat.dot(up))
                         var chord_mid = (kcc.pos + end_pos) * Float32(0.5)
                         res.action = PARKOUR_VAULT
                         res.detected = True
@@ -392,7 +433,7 @@ struct ParkourSolver(SerializableComponent):
                         res.obstacle_depth = s_back - s_front
                         res.duration_sec = self.cfg.vault_duration
                         res.has_obstacle_bounds = True
-                        res.obstacle_top_y = top_hit.point.y
+                        res.obstacle_top_y = top_u
                         res.obstacle_front_s = s_front
                         res.obstacle_back_s = s_back
                         return res
@@ -405,16 +446,16 @@ struct ParkourSolver(SerializableComponent):
                             physics, waist_hit, fwd, kcc.cfg.radius * Float32(2.0) + Float32(0.5)
                         )
                         var end_pos = stand_foot + up * cap_center_offset
-                        var apex_xz = waist_hit.point - fwd * (kcc.cfg.radius + Float32(0.10))
-                        var mid_y = top_hit.point.y + cap_center_offset + Float32(0.05)
-                        var apex_y = max(
-                            top_hit.point.y + cap_center_offset + Float32(0.15),
-                            Float32(2.0) * mid_y - Float32(0.5) * (kcc.pos.y + end_pos.y),
+                        var apex_base = waist_hit.point - fwd * (kcc.cfg.radius + Float32(0.10))
+                        var mid_u = top_u + cap_center_offset + Float32(0.05)
+                        var apex_u = max(
+                            top_u + cap_center_offset + Float32(0.15),
+                            Float32(2.0) * mid_u - Float32(0.5) * (kcc.pos.dot(up) + end_pos.dot(up)),
                         )
                         res.action = PARKOUR_LEDGE_MANTLE
                         res.detected = True
                         res.start_pos = kcc.pos
-                        res.apex_pos = Vec3(apex_xz.x, apex_y, apex_xz.z)
+                        res.apex_pos = apex_base + up * (apex_u - apex_base.dot(up))
                         res.end_pos = end_pos
                         res.hand_target_l = top_hit.point - right * Float32(0.28)
                         res.hand_target_r = top_hit.point + right * Float32(0.28)
@@ -425,29 +466,32 @@ struct ParkourSolver(SerializableComponent):
                         res.obstacle_depth = Float32(0.0)
                         res.duration_sec = self.cfg.mantle_duration
                         res.has_obstacle_bounds = True
-                        res.obstacle_top_y = top_hit.point.y
+                        res.obstacle_top_y = top_u
                         res.obstacle_front_s = span[0]
                         res.obstacle_back_s = max(span[1], stand_foot.dot(fwd) + kcc.cfg.radius + Float32(0.2))
                         return res
 
-        # 2. High ledge probe (when waist ray passed under an overhang or chest ray catches tall ledge)
+        # 2. High ledge probe (when waist cast passed under an overhang or chest cast catches tall ledge)
         var chest_orig = foot + up * (self.cfg.min_ledge_height + Float32(0.25))
-        var chest_hit = physics.raycast(
-            chest_orig, fwd, self.cfg.forward_probe_dist + kcc.cfg.radius, kcc.cfg.filter, kcc.cfg.ignore_body_id
+        var chest_hit = physics.shapecast_sphere(
+            chest_orig, probe_r, fwd * fwd_dist, kcc.cfg.filter, kcc.cfg.ignore_body_id
         )
-        if chest_hit.hit and abs(_resolve_hit_normal(physics, chest_hit, fwd).y) <= self.cfg.max_wall_normal_y:
-            var lip_xz = chest_hit.point + fwd * Float32(0.22)
-            var top_cast_y = foot.y + self.cfg.max_ledge_height + Float32(0.35)
-            var top_hit = physics.raycast(
-                Vec3(lip_xz.x, top_cast_y, lip_xz.z),
-                Vec3(0.0, -1.0, 0.0),
-                self.cfg.max_ledge_height + Float32(0.45),
+        if chest_hit.hit and abs(_resolve_hit_normal(physics, chest_hit, fwd).dot(up)) <= self.cfg.max_wall_normal_y:
+            res.anchor_body_id = chest_hit.body_id
+            var lip_base = chest_hit.point + fwd * Float32(0.22)
+            var top_cast_h = self.cfg.max_ledge_height + Float32(0.35)
+            var top_orig = lip_base + up * (top_cast_h - (lip_base - foot).dot(up))
+            var top_hit = physics.shapecast_sphere(
+                top_orig,
+                probe_r,
+                down * (self.cfg.max_ledge_height + Float32(0.45)),
                 kcc.cfg.filter,
                 kcc.cfg.ignore_body_id,
             )
-            var top_n2 = _resolve_hit_normal(physics, top_hit, Vec3(0.0, -1.0, 0.0)) if top_hit.hit else Vec3()
-            if top_hit.hit and top_n2.y >= self.cfg.min_walkable_normal_y:
-                var obs_h = top_hit.point.y - foot.y
+            var top_n2 = _resolve_hit_normal(physics, top_hit, down) if top_hit.hit else Vec3()
+            if top_hit.hit and top_n2.dot(up) >= self.cfg.min_walkable_normal_y:
+                var top_u = top_hit.point.dot(up)
+                var obs_h = top_u - foot_u
                 if obs_h >= self.cfg.min_ledge_height and obs_h <= self.cfg.max_ledge_height:
                     var stand_foot = top_hit.point + fwd * (kcc.cfg.radius + Float32(0.18))
                     if self._has_headroom(physics, stand_foot, kcc):
@@ -455,16 +499,16 @@ struct ParkourSolver(SerializableComponent):
                             physics, chest_hit, fwd, kcc.cfg.radius * Float32(2.0) + Float32(0.5)
                         )
                         var end_pos = stand_foot + up * cap_center_offset
-                        var apex_xz = chest_hit.point - fwd * (kcc.cfg.radius + Float32(0.10))
-                        var mid_y = top_hit.point.y + cap_center_offset + Float32(0.05)
-                        var apex_y = max(
-                            top_hit.point.y + cap_center_offset + Float32(0.15),
-                            Float32(2.0) * mid_y - Float32(0.5) * (kcc.pos.y + end_pos.y),
+                        var apex_base = chest_hit.point - fwd * (kcc.cfg.radius + Float32(0.10))
+                        var mid_u = top_u + cap_center_offset + Float32(0.05)
+                        var apex_u = max(
+                            top_u + cap_center_offset + Float32(0.15),
+                            Float32(2.0) * mid_u - Float32(0.5) * (kcc.pos.dot(up) + end_pos.dot(up)),
                         )
                         res.action = PARKOUR_LEDGE_MANTLE
                         res.detected = True
                         res.start_pos = kcc.pos
-                        res.apex_pos = Vec3(apex_xz.x, apex_y, apex_xz.z)
+                        res.apex_pos = apex_base + up * (apex_u - apex_base.dot(up))
                         res.end_pos = end_pos
                         res.hand_target_l = top_hit.point - right * Float32(0.28)
                         res.hand_target_r = top_hit.point + right * Float32(0.28)
@@ -474,22 +518,25 @@ struct ParkourSolver(SerializableComponent):
                         res.obstacle_height = obs_h
                         res.duration_sec = self.cfg.mantle_duration
                         res.has_obstacle_bounds = True
-                        res.obstacle_top_y = top_hit.point.y
+                        res.obstacle_top_y = top_u
                         res.obstacle_front_s = span[0]
                         res.obstacle_back_s = max(span[1], stand_foot.dot(fwd) + kcc.cfg.radius + Float32(0.2))
                         return res
 
-        # 3. Wall-run lateral probe (when airborne with sufficient forward speed)
-        var horiz_speed = sqrt(kcc.velocity.x * kcc.velocity.x + kcc.velocity.z * kcc.velocity.z)
+        # 3. Wall-run lateral swept-sphere probe (when airborne with sufficient tangential speed)
+        var horiz_vel = kcc.velocity - up * kcc.velocity.dot(up)
+        var horiz_speed = horiz_vel.length()
         if (not kcc.grounded) and horiz_speed >= self.cfg.wall_run_min_speed:
+            var wall_dist = self.cfg.wall_run_probe_dist + kcc.cfg.radius
             for side in range(2):
                 var probe_dir = right if side == 0 else (right * Float32(-1.0))
-                var w_hit = physics.raycast(
-                    kcc.pos, probe_dir, self.cfg.wall_run_probe_dist + kcc.cfg.radius, kcc.cfg.filter, kcc.cfg.ignore_body_id
+                var w_hit = physics.shapecast_sphere(
+                    kcc.pos, probe_r, probe_dir * wall_dist, kcc.cfg.filter, kcc.cfg.ignore_body_id
                 )
-                var w_nrm = _resolve_hit_normal(physics, w_hit, probe_dir) if w_hit.hit else Vec3(0.0, 1.0, 0.0)
-                if w_hit.hit and abs(w_nrm.y) <= self.cfg.max_wall_normal_y:
-                    var wn = _safe_horiz(w_nrm)
+                var w_nrm = _resolve_hit_normal(physics, w_hit, probe_dir) if w_hit.hit else up
+                if w_hit.hit and abs(w_nrm.dot(up)) <= self.cfg.max_wall_normal_y:
+                    res.anchor_body_id = w_hit.body_id
+                    var wn = _safe_horiz(w_nrm, up)
                     # Tangent along wall aligned with character forward direction
                     var tang = up.cross(wn).normalized()
                     if tang.dot(fwd) < Float32(0.0):
@@ -648,7 +695,8 @@ struct ParkourSolver(SerializableComponent):
         if self.action != PARKOUR_VAULT and self.action != PARKOUR_LEDGE_MANTLE:
             return pos
 
-        var fwd = _safe_horiz(self.facing_dir)
+        var up = _safe_up_vec(self.up_vec)
+        var fwd = _safe_horiz(self.facing_dir, up)
         var s = pos.dot(fwd)
         var r = max(Float32(0.05), kcc.cfg.radius)
         var skin = max(Float32(0.0), kcc.cfg.skin_width) if prog < Float32(0.98) else Float32(0.0)
@@ -661,15 +709,16 @@ struct ParkourSolver(SerializableComponent):
         if ds >= r_clear:
             return pos
 
-        var min_y = (
+        var min_u = (
             self.obstacle_top_y
             + kcc.cfg.half_height
             + sqrt(max(Float32(0.0), r_clear * r_clear - ds * ds))
         )
-        if pos.y >= min_y:
+        var pos_u = pos.dot(up)
+        if pos_u >= min_u:
             return pos
 
-        var pen_v = min_y - pos.y
+        var pen_v = min_u - pos_u
         if s < s_front:
             var pen_h = (s + r_clear) - s_front
             if pen_h > Float32(0.0) and pen_h < pen_v:
@@ -679,13 +728,14 @@ struct ParkourSolver(SerializableComponent):
             if pen_h > Float32(0.0) and pen_h < pen_v:
                 return pos + fwd * pen_h
 
-        return Vec3(pos.x, min_y, pos.z)
+        return pos + up * pen_v
 
     def step(mut self, dt_sec: Float32, mut kcc: CharacterController) -> ParkourTrajectorySample:
         """Advances active parkour maneuver and updates `CharacterController` pose/velocity
         while enforcing safe clearance against the probed obstacle bounds."""
         if not self.active:
             return ParkourTrajectorySample()
+        var up = _safe_up_vec(self.up_vec)
         var dt = max(Float32(0.0), min(Float32(0.25), dt_sec if isfinite(dt_sec) else Float32(0.0)))
         self.elapsed_sec += dt
         var prog = _clamp01(self.elapsed_sec / max(Float32(0.05), self.duration_sec))
@@ -698,7 +748,7 @@ struct ParkourSolver(SerializableComponent):
         sample.velocity = safe_vel
         kcc.pos = safe_pos
         kcc.velocity = safe_vel
-        kcc.vertical_vel = safe_vel.y
+        kcc.vertical_vel = safe_vel.dot(up)
         if prog >= Float32(1.0):
             self.active = False
             self.action = PARKOUR_NONE
@@ -820,8 +870,8 @@ struct ParkourSolver(SerializableComponent):
             self.action = PARKOUR_NONE
             kcc.pos = cur_pos
             kcc.velocity = safe_vel
-            kcc.vertical_vel = safe_vel.y
-            kcc.grounded = hit_normal.y >= self.cfg.min_walkable_normal_y
+            kcc.vertical_vel = safe_vel.dot(up)
+            kcc.grounded = hit_normal.dot(up) >= self.cfg.min_walkable_normal_y
             sample.active = False
             sample.progress = cur_prog
             sample.position = cur_pos
@@ -833,7 +883,7 @@ struct ParkourSolver(SerializableComponent):
             self.active = False
             self.action = PARKOUR_NONE
             kcc.pos = cur_pos
-            kcc.velocity = Vec3(safe_vel.x, Float32(0.0), safe_vel.z)
+            kcc.velocity = safe_vel - up * safe_vel.dot(up)
             kcc.vertical_vel = Float32(0.0)
             kcc.grounded = True
             sample.progress = Float32(1.0)
@@ -844,7 +894,7 @@ struct ParkourSolver(SerializableComponent):
         self.elapsed_sec = next_elapsed
         kcc.pos = cur_pos
         kcc.velocity = safe_vel
-        kcc.vertical_vel = safe_vel.y
+        kcc.vertical_vel = safe_vel.dot(up)
         sample.position = cur_pos
         sample.velocity = safe_vel
         if next_prog >= Float32(1.0):
@@ -853,18 +903,19 @@ struct ParkourSolver(SerializableComponent):
             kcc.grounded = is_vault_or_mantle
 
         if is_wall_run and self.active:
-            # Verify wall still exists laterally beside character
-            var to_wall = _safe_horiz(self.wall_normal * Float32(-1.0))
+            # Verify wall still exists laterally beside character (swept sphere along -wall_normal)
+            var to_wall = _safe_horiz(self.wall_normal * Float32(-1.0), up)
             var max_d = self.cfg.wall_run_probe_dist + kcc.cfg.radius + Float32(0.25)
-            var cont_hit = physics.raycast(
-                kcc.pos, to_wall, max_d, kcc.cfg.filter, kcc.cfg.ignore_body_id
+            var probe_r = min(Float32(0.10), max(Float32(0.03), kcc.cfg.radius * Float32(0.28)))
+            var cont_hit = physics.shapecast_sphere(
+                kcc.pos, probe_r, to_wall * max_d, kcc.cfg.filter, kcc.cfg.ignore_body_id
             )
             var cont_nrm = (
                 _resolve_hit_normal(physics, cont_hit, to_wall)
                 if cont_hit.hit
-                else Vec3(0.0, 1.0, 0.0)
+                else up
             )
-            if (not cont_hit.hit) or abs(cont_nrm.y) > self.cfg.max_wall_normal_y:
+            if (not cont_hit.hit) or abs(cont_nrm.dot(up)) > self.cfg.max_wall_normal_y:
                 # Wall ended or destroyed -> detach cleanly into airborne state
                 self.active = False
                 self.action = PARKOUR_NONE
@@ -873,7 +924,7 @@ struct ParkourSolver(SerializableComponent):
             else:
                 self.hand_target_l = cont_hit.point
                 self.hand_target_r = cont_hit.point
-                self.foot_target = cont_hit.point - Vec3(0.0, 0.45, 0.0)
+                self.foot_target = cont_hit.point - up * Float32(0.45)
         return sample
 
     def apply_to_neural_inbetween(
@@ -923,10 +974,19 @@ struct ParkourSolver(SerializableComponent):
         out.f32(self.obstacle_top_y)
         out.f32(self.obstacle_front_s)
         out.f32(self.obstacle_back_s)
+        # v2: arbitrary up_vec & body-local moving-platform anchor frame
+        out.vec3(self.up_vec)
+        out.integer(self.anchor_body_id)
+        out.boolean(self.has_local_anchor)
+        out.vec3(self.local_start)
+        out.vec3(self.local_apex)
+        out.vec3(self.local_end)
+        out.vec3(self.local_hand_l)
+        out.vec3(self.local_hand_r)
+        out.vec3(self.local_foot)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        _ = version
         var p = Self()
         p.active = reader.boolean()
         p.action = reader.integer()
@@ -935,7 +995,7 @@ struct ParkourSolver(SerializableComponent):
         p.start_pos = reader.vec3()
         p.apex_pos = reader.vec3()
         p.end_pos = reader.vec3()
-        p.facing_dir = _safe_horiz(reader.vec3())
+        var raw_facing = reader.vec3()
         if reader.remaining() >= 60:
             p.hand_target_l = reader.vec3()
             p.hand_target_r = reader.vec3()
@@ -962,6 +1022,17 @@ struct ParkourSolver(SerializableComponent):
             p.obstacle_top_y = reader.f32()
             p.obstacle_front_s = reader.f32()
             p.obstacle_back_s = reader.f32()
+        if version >= 2 or reader.remaining() >= 93:
+            p.up_vec = _safe_up_vec(reader.vec3())
+            p.anchor_body_id = reader.integer()
+            p.has_local_anchor = reader.boolean()
+            p.local_start = reader.vec3()
+            p.local_apex = reader.vec3()
+            p.local_end = reader.vec3()
+            p.local_hand_l = reader.vec3()
+            p.local_hand_r = reader.vec3()
+            p.local_foot = reader.vec3()
+        p.facing_dir = _safe_horiz(raw_facing, p.up_vec)
         return p^
 
     def write_json(self) -> String:
@@ -986,6 +1057,15 @@ struct ParkourSolver(SerializableComponent):
         s += ',"obstacle_top_y":' + String(Float64(self.obstacle_top_y))
         s += ',"obstacle_front_s":' + String(Float64(self.obstacle_front_s))
         s += ',"obstacle_back_s":' + String(Float64(self.obstacle_back_s))
+        s += ',"up_vec":' + _v3(self.up_vec)
+        s += ',"anchor_body_id":' + String(self.anchor_body_id)
+        s += ',"has_local_anchor":' + ("true" if self.has_local_anchor else "false")
+        s += ',"local_start":' + _v3(self.local_start)
+        s += ',"local_apex":' + _v3(self.local_apex)
+        s += ',"local_end":' + _v3(self.local_end)
+        s += ',"local_hand_l":' + _v3(self.local_hand_l)
+        s += ',"local_hand_r":' + _v3(self.local_hand_r)
+        s += ',"local_foot":' + _v3(self.local_foot)
         s += ',"cfg":{'
         s += '"forward_probe_dist":' + String(Float64(self.cfg.forward_probe_dist))
         s += ',"min_vault_height":' + String(Float64(self.cfg.min_vault_height))
@@ -1020,14 +1100,23 @@ struct ParkourSolver(SerializableComponent):
         p.action = doc.integer(doc.object_get(node, "action"), PARKOUR_NONE)
         p.elapsed_sec = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "elapsed_sec"), 0.0)))
         p.duration_sec = max(Float32(0.05), Float32(doc.number(doc.object_get(node, "duration_sec"), 0.5)))
+        p.up_vec = _safe_up_vec(_rv3(doc, doc.object_get(node, "up_vec"), Vec3(0.0, 1.0, 0.0)))
+        p.anchor_body_id = doc.integer(doc.object_get(node, "anchor_body_id"), -1)
+        p.has_local_anchor = doc.boolean(doc.object_get(node, "has_local_anchor"), False)
+        p.local_start = _rv3(doc, doc.object_get(node, "local_start"), Vec3())
+        p.local_apex = _rv3(doc, doc.object_get(node, "local_apex"), Vec3())
+        p.local_end = _rv3(doc, doc.object_get(node, "local_end"), Vec3())
+        p.local_hand_l = _rv3(doc, doc.object_get(node, "local_hand_l"), Vec3())
+        p.local_hand_r = _rv3(doc, doc.object_get(node, "local_hand_r"), Vec3())
+        p.local_foot = _rv3(doc, doc.object_get(node, "local_foot"), Vec3())
         p.start_pos = _rv3(doc, doc.object_get(node, "start_pos"), Vec3())
         p.apex_pos = _rv3(doc, doc.object_get(node, "apex_pos"), Vec3())
         p.end_pos = _rv3(doc, doc.object_get(node, "end_pos"), Vec3())
-        p.facing_dir = _safe_horiz(_rv3(doc, doc.object_get(node, "facing_dir"), Vec3(0.0, 0.0, 1.0)))
+        p.facing_dir = _safe_horiz(_rv3(doc, doc.object_get(node, "facing_dir"), Vec3(0.0, 0.0, 1.0)), p.up_vec)
         p.hand_target_l = _rv3(doc, doc.object_get(node, "hand_target_l"), Vec3())
         p.hand_target_r = _rv3(doc, doc.object_get(node, "hand_target_r"), Vec3())
         p.foot_target = _rv3(doc, doc.object_get(node, "foot_target"), Vec3())
-        p.wall_normal = _rv3(doc, doc.object_get(node, "wall_normal"), Vec3(0.0, 1.0, 0.0))
+        p.wall_normal = _rv3(doc, doc.object_get(node, "wall_normal"), p.up_vec)
         p.wall_tangent = _rv3(doc, doc.object_get(node, "wall_tangent"), Vec3(0.0, 0.0, 1.0))
         p.has_obstacle_bounds = doc.boolean(doc.object_get(node, "has_obstacle_bounds"), False)
         p.obstacle_top_y = Float32(doc.number(doc.object_get(node, "obstacle_top_y"), 0.0))

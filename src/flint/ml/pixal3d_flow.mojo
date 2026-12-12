@@ -242,11 +242,12 @@ struct PixalFlow(Movable, StructureVelocityModel):
             x.f[i] = _bf(x.f[i] + _bf(h.f[i] + proj.f[i if conditional else i % WIDTH]))
         h = _norm_rows(x, self.ones, Tensor(), False, 1e-6)
         _modulate(h, mod, 3)
-        h = _linear(self.gpu, self.weights, h, key + "mlp.mlp.0", 8192)
-        for i in range(len(h.f)):
-            var a = h.f[i]
-            h.f[i] = _bf(a * 0.5 * (1 + tanh(Float32(0.7978845608) * (a + Float32(0.044715) * a * a * a))))
-        h = _linear(self.gpu, self.weights, h, key + "mlp.mlp.2", WIDTH)
+        # Execute MLP FC1 -> GELU -> FC2 strictly GPU-resident via `UltraTexGpu.run_blocks_resident`
+        var mlp_specs = List[ResidentBlockSpec](capacity=2)
+        mlp_specs.append(ResidentBlockSpec(key + "mlp.mlp.0", 8192, ACT_GELU, False))
+        mlp_specs.append(ResidentBlockSpec(key + "mlp.mlp.2", WIDTH, ACT_NONE, False))
+        var mlp_res = self.gpu.run_blocks_resident(self.weights, h, mlp_specs)
+        h = mlp_res[0].copy()
         _gate(x, h, mod, 5)
 
     def _predict_rows(

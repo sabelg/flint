@@ -12,6 +12,7 @@ Upgrades in Flint v4:
 - Non-mutating `update_skeleton` overload for `SkeletonInstance`.
 """
 from std.math import abs, max, min, sqrt
+from flint.core.detmath import det_cos, det_sin
 from flint.core.math import Vec3
 from flint.core.transform import Quat
 from flint.assets.model import NativeModel
@@ -398,6 +399,14 @@ struct DirectSpringSphereCollider(Copyable, ImplicitlyCopyable, Movable):
         self.radius = 0.0
 
 
+@fieldwise_init
+struct DirectSpringCapsuleCollider(Copyable, ImplicitlyCopyable, Movable):
+    """Capsule collider in the root frame of a `DirectSpringChain` (torso/thigh/arm blocking)."""
+    var local_a: Vec3
+    var local_b: Vec3
+    var radius: Float32
+
+
 struct DirectSpringChain(Copyable, Movable):
     """Standalone fixed-`120 Hz` Verlet secondary-motion chain solver for hair, capes, ribbons & tails."""
     var rest_local_offsets: List[Vec3]
@@ -406,12 +415,14 @@ struct DirectSpringChain(Copyable, Movable):
     var tails: List[Vec3]
     var previous: List[Vec3]
     var colliders: List[DirectSpringSphereCollider]
+    var capsule_colliders: List[DirectSpringCapsuleCollider]
     var stiffness: Float32
     var drag: Float32
     var gravity: Float32
     var wind_scale: Float32
     var link_radius: Float32
     var max_root_step: Float32
+    var max_cone_angle_rad: Float32
     var accumulator: Float32
     var last_root_pos: Vec3
     var last_root_rot: Quat
@@ -426,6 +437,7 @@ struct DirectSpringChain(Copyable, Movable):
         wind_scale: Float32 = 1.0,
         link_radius: Float32 = 0.025,
         max_root_step: Float32 = 0.35,
+        max_cone_angle_rad: Float32 = 0.0,
     ):
         var n = len(rest_local_offsets)
         self.rest_local_offsets = List[Vec3](capacity=max(1, n))
@@ -443,12 +455,14 @@ struct DirectSpringChain(Copyable, Movable):
         self.tails = List[Vec3](length=n, fill=Vec3())
         self.previous = List[Vec3](length=n, fill=Vec3())
         self.colliders = List[DirectSpringSphereCollider]()
+        self.capsule_colliders = List[DirectSpringCapsuleCollider]()
         self.stiffness = max(Float32(0.0), stiffness)
         self.drag = max(Float32(0.0), min(Float32(1.0), drag))
         self.gravity = gravity
         self.wind_scale = wind_scale
         self.link_radius = max(Float32(0.0), link_radius)
         self.max_root_step = max(Float32(1e-4), max_root_step)
+        self.max_cone_angle_rad = max(Float32(0.0), max_cone_angle_rad)
         self.accumulator = 0.0
         self.last_root_pos = Vec3()
         self.last_root_rot = Quat()
@@ -478,6 +492,9 @@ struct DirectSpringChain(Copyable, Movable):
     def add_sphere_collider(mut self, local_center: Vec3, radius: Float32):
         self.colliders.append(DirectSpringSphereCollider(local_center, max(Float32(0.0), radius)))
 
+    def add_capsule_collider(mut self, local_a: Vec3, local_b: Vec3, radius: Float32):
+        self.capsule_colliders.append(DirectSpringCapsuleCollider(local_a, local_b, max(Float32(0.0), radius)))
+
     def _project_link_constraints(
         self,
         head: Vec3,
@@ -495,7 +512,26 @@ struct DirectSpringChain(Copyable, Movable):
         else:
             next = goal
 
-        if len(self.colliders) == 0:
+        if self.max_cone_angle_rad > Float32(1e-4) and self.max_cone_angle_rad < Float32(3.13):
+            var gdir = goal - head
+            var glen = gdir.length()
+            if glen > Float32(1e-6):
+                var u_rest = gdir * (Float32(1.0) / glen)
+                var u_cur = (next - head) * (Float32(1.0) / max(Float32(1e-6), rest_len))
+                var cos_max = det_cos(self.max_cone_angle_rad)
+                var dp = u_cur.dot(u_rest)
+                if dp < cos_max:
+                    var perp = u_cur - u_rest * dp
+                    var plen = perp.length()
+                    var u_perp = (
+                        perp * (Float32(1.0) / plen)
+                        if plen > Float32(1e-5)
+                        else u_rest.cross(Vec3(0.0, 0.0, 1.0) if abs(u_rest.z) < Float32(0.9) else Vec3(1.0, 0.0, 0.0)).normalized()
+                    )
+                    var clamped_dir = u_rest * cos_max + u_perp * det_sin(self.max_cone_angle_rad)
+                    next = head + clamped_dir * rest_len
+
+        if len(self.colliders) == 0 and len(self.capsule_colliders) == 0:
             return next
 
         for _ in range(2):
@@ -533,6 +569,22 @@ struct DirectSpringChain(Copyable, Movable):
                                 v_perp = u_hc.cross(alt).normalized()
                             var y_req = sqrt(max(Float32(0.0), rest_len * rest_len - x_clamped * x_clamped))
                             next = head + u_hc * x_clamped + v_perp * y_req
+
+            for cap_i in range(len(self.capsule_colliders)):
+                var cap = self.capsule_colliders[cap_i]
+                var wa = root_world_pos + q_root.rotate(cap.local_a)
+                var wb = root_world_pos + q_root.rotate(cap.local_b)
+                var closest = closest_on_segment(next, wa, wb)
+                var reach = cap.radius + self.link_radius
+                var away = next - closest
+                var dist_c = away.length()
+                if dist_c < reach:
+                    var push_dir = (
+                        away * (Float32(1.0) / dist_c)
+                        if dist_c > Float32(1e-5)
+                        else Vec3(0.0, 1.0, 0.0)
+                    )
+                    next = closest + push_dir * reach
 
             var arm_f = next - head
             var arm_f_len = arm_f.length()

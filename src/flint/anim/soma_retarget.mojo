@@ -28,6 +28,8 @@ from flint.anim.mocap_types import (
     validate_take,
     world_pose,
 )
+from flint.anim.retarget import RetargetResult
+from flint.anim.retarget_ik import match_finger_extra, retarget_mb_clip_ik
 from flint.assets.model import NativeAnimation, NativeChannel, NativeModel
 from flint.core.ik import shortest_arc_quat
 from flint.core.math import Quat, Vec3
@@ -972,3 +974,13 @@ def ik_retarget(
 
     out.anim = anim^
     return out^
+
+
+def retarget_soma_unified(
+    clip: MbClip,
+    model: NativeModel,
+    map_fingers: Bool = True,
+    preserve_contacts: Bool = True,
+) -> RetargetResult:
+    """Unified SOMA/MbClip retargeting entry point delegating to `flint.anim.retarget_ik.retarget_mb_clip_ik`."""
+    return retarget_mb_clip_ik(clip, model, map_fingers, preserve_contacts)

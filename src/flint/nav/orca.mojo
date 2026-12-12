@@ -11,7 +11,7 @@ Implements van den Berg et al. (2011) Optimal Reciprocal Collision Avoidance (`C
    3D minimum-penetration fallback (`_lp3_orca`), `F8` position advection, and spatial-grid
    hard-disc & swept-wall depenetration (`step_orca_simd8`) enforcing exact 0-overlap invariants.
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import sqrt, abs, min, max, floor, isfinite
 from flint.core.math import Vec3
 from flint.core.detsort import mix64
@@ -19,6 +19,13 @@ from flint.core.jobs import JobPool
 from flint.core.ecs import run_parallel_ctx
 from flint.physics.solver_bodies import F8, LANES
 from flint.nav.navmesh import NavMesh, NavPath, NavQueryFilter
+from flint.nav.pathfollow import (
+    NavPathFollower,
+    NAV_FOLLOW_ARRIVED,
+    NAV_FOLLOW_OFFMESH_TRAVERSE,
+    NAV_FOLLOW_OFFMESH_WAIT,
+    NAV_FOLLOW_PLANNING,
+)
 
 comptime _ORCA_HASH_BUCKETS: Int = 512
 comptime _ORCA_WALL_BUCKETS: Int = 512
@@ -1432,41 +1439,21 @@ struct CrowdSimulator(Copyable, Movable):
 
 
 # =========================================================================
-# NavMesh <-> ORCA Crowd Corridor Bridge (`NavCrowdAgent`, `CrowdNavBridge`)
+# NavMesh <-> ORCA Crowd Corridor Bridge (`CrowdNavBridge` on `NavPathFollower`)
 # =========================================================================
 
-struct NavCrowdAgent(Copyable, Movable):
-    """Links one `CrowdSimulator` agent to a `NavMesh` A*/SSFA waypoint corridor."""
-    var agent_id: Int
-    var path: NavPath
-    var waypoint_idx: Int
-    var goal: Vec3
-    var arrival_radius: Float32
-    var waypoint_radius: Float32
-    var repath_needed: Bool
-
-    def __init__(
-        out self,
-        agent_id: Int = -1,
-        goal: Vec3 = Vec3(),
-        arrival_radius: Float32 = 0.45,
-        waypoint_radius: Float32 = 0.65,
-    ):
-        self.agent_id = agent_id
-        self.path = NavPath()
-        self.waypoint_idx = 0
-        self.goal = goal
-        self.arrival_radius = max(Float32(0.05), arrival_radius)
-        self.waypoint_radius = max(Float32(0.10), waypoint_radius)
-        self.repath_needed = True
-
-
 struct CrowdNavBridge(Copyable, Movable):
-    """Connects `NavMesh` A*/SSFA paths directly to `CrowdSimulator` preferred velocities,
-    injects local `NavMesh` non-portal cliff/wall edges into ORCA, enforces post-ORCA
-    `move_along_surface` XZ+Y polygon clamping (preventing cliff push-offs), and budgets
-    dirty-epoch repathing across frames."""
-    var agents: List[NavCrowdAgent]
+    """Unified NavMesh <-> ORCA bridge built directly on `NavPathFollower` (retiring legacy
+    `NavCrowdAgent`):
+    - Supports both synchronous and time-sliced `NavPathQuery` path planning (`use_sliced_queries`),
+      off-mesh link traversal states, corridor visibility shortcuts, and stuck recovery.
+    - Injects local `NavMesh` non-portal cliff/wall edges into ORCA (`feed_nav_boundary_walls=True`
+      by default, spatial-hashed with no 128-wall global cap).
+    - Enforces post-ORCA `move_along_surface` XZ+Y polygon clamping and budgets dirty-epoch
+      repathing across frames."""
+    var followers: List[NavPathFollower]
+    var agent_ids: List[Int]
+    var repath_needed: List[Bool]
     var agent_poly: List[Int]
     var _released: List[Int]
     var nav_epoch: Int
@@ -1474,6 +1461,7 @@ struct CrowdNavBridge(Copyable, Movable):
     var max_repaths_per_frame: Int   # 0 => unlimited; > 0 => round-robin frame budget
     var repath_cursor: Int
     var repaths_this_tick: Int
+    var use_sliced_queries: Bool
     var clamp_to_navmesh: Bool
     var feed_nav_boundary_walls: Bool
     var _injected_nav_walls: Int
@@ -1481,7 +1469,9 @@ struct CrowdNavBridge(Copyable, Movable):
     var cliff_clamps_applied: Int
 
     def __init__(out self):
-        self.agents = List[NavCrowdAgent]()
+        self.followers = List[NavPathFollower]()
+        self.agent_ids = List[Int]()
+        self.repath_needed = List[Bool]()
         self.agent_poly = List[Int]()
         self._released = List[Int]()
         self.nav_epoch = -1
@@ -1489,11 +1479,20 @@ struct CrowdNavBridge(Copyable, Movable):
         self.max_repaths_per_frame = 32
         self.repath_cursor = 0
         self.repaths_this_tick = 0
+        self.use_sliced_queries = False
         self.clamp_to_navmesh = True
-        self.feed_nav_boundary_walls = False
+        self.feed_nav_boundary_walls = True
         self._injected_nav_walls = 0
         self.nav_walls_injected = 0
         self.cliff_clamps_applied = 0
+
+    def agent_count(self) -> Int:
+        return len(self.followers)
+
+    def agent_id_at(self, bridge_idx: Int) -> Int:
+        if bridge_idx < 0 or bridge_idx >= len(self.agent_ids):
+            return -1
+        return self.agent_ids[bridge_idx]
 
     def add_agent(
         mut self,
@@ -1510,73 +1509,85 @@ struct CrowdNavBridge(Copyable, Movable):
         var pos0 = snap_start[1] if snap_start[0] >= 0 else start
         var poly0 = snap_start[0]
         var aid = crowd.add_agent(pos0, radius, max_speed)
-        var ag = NavCrowdAgent(aid, goal, arrival_radius, waypoint_radius)
-        ag.path = nav.find_path_filtered(pos0, goal, self.query_filter)
-        ag.waypoint_idx = 1 if len(ag.path.waypoints) > 1 else 0
-        ag.repath_needed = not ag.path.found
+        var fl = NavPathFollower(max_speed, max(Float32(0.05), arrival_radius), self.use_sliced_queries)
+        fl.corner_radius = max(Float32(0.10), waypoint_radius)
+        fl.filter = self.query_filter
+        fl.set_goal(nav, pos0, goal)
+        var need_rp = (not fl.corridor.valid_path()) and fl.state != NAV_FOLLOW_PLANNING
         if len(self._released) > 0:
             var reclaimed = self._released.pop()
-            self.agents[reclaimed] = ag^
+            self.followers[reclaimed] = fl^
+            self.agent_ids[reclaimed] = aid
+            self.repath_needed[reclaimed] = need_rp
             self.agent_poly[reclaimed] = poly0
             return reclaimed
-        var b_idx = len(self.agents)
-        self.agents.append(ag^)
+        var b_idx = len(self.followers)
+        self.followers.append(fl^)
+        self.agent_ids.append(aid)
+        self.repath_needed.append(need_rp)
         self.agent_poly.append(poly0)
         return b_idx
 
     def remove_agent(mut self, bridge_idx: Int, mut crowd: CrowdSimulator):
-        if bridge_idx < 0 or bridge_idx >= len(self.agents) or self.agents[bridge_idx].agent_id < 0:
+        if bridge_idx < 0 or bridge_idx >= len(self.agent_ids) or self.agent_ids[bridge_idx] < 0:
             return
-        crowd.remove_agent(self.agents[bridge_idx].agent_id)
-        self.agents[bridge_idx] = NavCrowdAgent()
+        crowd.remove_agent(self.agent_ids[bridge_idx])
+        self.followers[bridge_idx] = NavPathFollower()
+        self.agent_ids[bridge_idx] = -1
+        self.repath_needed[bridge_idx] = False
         if bridge_idx < len(self.agent_poly):
             self.agent_poly[bridge_idx] = -1
         self._released.append(bridge_idx)
 
     def set_goal(mut self, bridge_idx: Int, crowd: CrowdSimulator, nav: NavMesh, goal: Vec3):
-        if bridge_idx < 0 or bridge_idx >= len(self.agents):
+        if bridge_idx < 0 or bridge_idx >= len(self.agent_ids):
             return
-        ref ag = self.agents[bridge_idx]
-        if ag.agent_id < 0:
+        var aid = self.agent_ids[bridge_idx]
+        if aid < 0:
             return
-        ag.goal = goal
-        var pos = crowd.agent_position(ag.agent_id)
-        ag.path = nav.find_path_filtered(pos, goal, self.query_filter)
-        ag.waypoint_idx = 1 if len(ag.path.waypoints) > 1 else 0
-        ag.repath_needed = not ag.path.found
+        ref fl = self.followers[bridge_idx]
+        fl.filter = self.query_filter
+        fl.sliced = self.use_sliced_queries
+        var pos = crowd.agent_position(aid)
+        fl.set_goal(nav, pos, goal)
+        self.repath_needed[bridge_idx] = (not fl.corridor.valid_path()) and fl.state != NAV_FOLLOW_PLANNING
 
     def mark_all_repath(mut self):
-        """Flags all agents for budgeted round-robin repathing after a `NavMesh` rebuild/carve."""
-        for i in range(len(self.agents)):
-            self.agents[i].repath_needed = True
+        """Flags all active followers for budgeted round-robin repathing after a `NavMesh` rebuild/carve."""
+        for i in range(len(self.repath_needed)):
+            if self.agent_ids[i] >= 0:
+                self.repath_needed[i] = True
 
     def pending_repath_count(self) -> Int:
         var cnt = 0
-        for i in range(len(self.agents)):
-            if self.agents[i].agent_id >= 0 and self.agents[i].repath_needed:
+        for i in range(len(self.repath_needed)):
+            if self.agent_ids[i] >= 0 and self.repath_needed[i]:
                 cnt += 1
         return cnt
 
     def is_arrived(self, bridge_idx: Int, crowd: CrowdSimulator) -> Bool:
-        if bridge_idx < 0 or bridge_idx >= len(self.agents):
+        if bridge_idx < 0 or bridge_idx >= len(self.agent_ids):
             return True
-        ref ag = self.agents[bridge_idx]
-        if ag.agent_id < 0:
+        var aid = self.agent_ids[bridge_idx]
+        if aid < 0:
             return True
-        var pos = crowd.agent_position(ag.agent_id)
-        var dx = ag.goal.x - pos.x
-        var dz = ag.goal.z - pos.z
-        return dx * dx + dz * dz <= ag.arrival_radius * ag.arrival_radius
+        ref fl = self.followers[bridge_idx]
+        if fl.state == NAV_FOLLOW_ARRIVED:
+            return True
+        var pos = crowd.agent_position(aid)
+        var dx = fl.goal.x - pos.x
+        var dz = fl.goal.z - pos.z
+        return dx * dx + dz * dz <= fl.arrival_radius * fl.arrival_radius
 
-    def update_preferred_velocities(mut self, mut crowd: CrowdSimulator, nav: NavMesh):
-        """Computes per-agent ORCA preferred velocities along each agent's `NavMesh` corridor
-        with frame-budgeted dirty-epoch repathing (`max_repaths_per_frame`)."""
+    def update_preferred_velocities(mut self, mut crowd: CrowdSimulator, nav: NavMesh, dt: Float32 = Float32(1.0 / 60.0)):
+        """Computes per-agent ORCA preferred velocities along each agent's `NavPathFollower`
+        corridor with frame-budgeted dirty-epoch repathing (`max_repaths_per_frame`)."""
         if nav.epoch != self.nav_epoch:
             if self.nav_epoch >= 0:
                 self.mark_all_repath()
             self.nav_epoch = nav.epoch
         self.repaths_this_tick = 0
-        var n_ag = len(self.agents)
+        var n_ag = len(self.followers)
         if n_ag == 0:
             return
 
@@ -1587,56 +1598,42 @@ struct CrowdNavBridge(Copyable, Movable):
             if self.repaths_this_tick >= budget:
                 break
             var i = (start_c + step_k) % n_ag
-            ref ag = self.agents[i]
-            var aid = ag.agent_id
-            if aid < 0 or aid >= crowd.count or not crowd.active[aid] or not ag.repath_needed:
+            var aid = self.agent_ids[i]
+            if aid < 0 or aid >= crowd.count or not crowd.active[aid] or not self.repath_needed[i]:
                 continue
+            ref fl = self.followers[i]
+            fl.filter = self.query_filter
+            fl.sliced = self.use_sliced_queries
             var pos = crowd.agent_position(aid)
-            ag.path = nav.find_path_filtered(pos, ag.goal, self.query_filter)
-            ag.waypoint_idx = 1 if len(ag.path.waypoints) > 1 else 0
-            ag.repath_needed = False
+            var g_pos = fl.goal
+            fl.set_goal(nav, pos, g_pos)
+            self.repath_needed[i] = False
             self.repaths_this_tick += 1
             self.repath_cursor = (i + 1) % n_ag
 
-        # 2. Compute preferred velocities along current corridors
+        # 2. Compute preferred velocities via NavPathFollower (corridor advance, off-mesh & sliced A*)
         for i in range(n_ag):
-            ref ag = self.agents[i]
-            var aid = ag.agent_id
+            var aid = self.agent_ids[i]
             if aid < 0 or aid >= crowd.count or not crowd.active[aid]:
                 continue
+            ref fl = self.followers[i]
+            fl.max_speed = crowd.max_speed[aid]
             var pos = crowd.agent_position(aid)
-            var n_wp = len(ag.path.waypoints)
-            if not ag.path.found or n_wp == 0:
-                crowd.set_preferred_velocity(aid, Vec3())
-                continue
-
-            var wp_r2 = ag.waypoint_radius * ag.waypoint_radius
-            while ag.waypoint_idx < n_wp - 1:
-                var wp = ag.path.waypoints[ag.waypoint_idx]
-                var ddx = wp.x - pos.x
-                var ddz = wp.z - pos.z
-                if ddx * ddx + ddz * ddz <= wp_r2:
-                    ag.waypoint_idx += 1
-                else:
-                    break
-
-            var target = ag.path.waypoints[min(ag.waypoint_idx, n_wp - 1)]
-            var dx = target.x - pos.x
-            var dz = target.z - pos.z
-            var d2 = dx * dx + dz * dz
-            var at_final = ag.waypoint_idx >= n_wp - 1
-            if at_final and d2 <= ag.arrival_radius * ag.arrival_radius:
-                crowd.set_preferred_velocity(aid, Vec3())
-                continue
-
-            var d = sqrt(max(Float32(1.0e-12), d2))
-            var mspd = crowd.max_speed[aid]
-            var spd = min(mspd, d * Float32(3.0)) if at_final else mspd
-            crowd.set_preferred_velocity(aid, Vec3((dx / d) * spd, Float32(0.0), (dz / d) * spd))
+            # Keep follower's nav_epoch aligned while waiting on budgeted repath so it doesn't bypass budget
+            if self.repath_needed[i]:
+                fl.nav_epoch = nav.epoch
+            var pref = fl.update(nav, pos, dt)
+            if fl.state == NAV_FOLLOW_OFFMESH_TRAVERSE:
+                var target_p = fl.offmesh_position()
+                var d_om = target_p - pos
+                var dl = d_om.length()
+                if dl > Float32(1.0e-4):
+                    pref = d_om * (min(crowd.max_speed[aid], dl / max(Float32(1.0e-3), dt)) / dl)
+            crowd.set_preferred_velocity(aid, Vec3(pref.x, Float32(0.0), pref.z))
 
     def _sync_nav_boundary_walls(mut self, mut crowd: CrowdSimulator, nav: NavMesh):
         """Replaces previously auto-injected NavMesh cliff/boundary wall segments in `crowd.walls`
-        while preserving any caller-authored wall segments."""
+        using O(1) polygon deduplication and spatial hashing (no 128-wall global cap)."""
         if self._injected_nav_walls > 0:
             var keep = max(0, len(crowd.walls) - self._injected_nav_walls)
             while len(crowd.walls) > keep:
@@ -1646,9 +1643,9 @@ struct CrowdNavBridge(Copyable, Movable):
         self.nav_walls_injected = 0
         if not self.feed_nav_boundary_walls or len(nav.polys) == 0:
             return
-        var seen_polys = List[Int]()
-        for i in range(len(self.agents)):
-            var aid = self.agents[i].agent_id
+        var seen_polys = Dict[Int, Bool]()
+        for i in range(len(self.agent_ids)):
+            var aid = self.agent_ids[i]
             if aid < 0 or aid >= crowd.count or not crowd.active[aid]:
                 continue
             var poly_i = self.agent_poly[i] if i < len(self.agent_poly) else -1
@@ -1657,20 +1654,11 @@ struct CrowdNavBridge(Copyable, Movable):
                 poly_i = near[0]
                 if i < len(self.agent_poly):
                     self.agent_poly[i] = poly_i
-            if poly_i < 0:
+            if poly_i < 0 or (poly_i in seen_polys):
                 continue
-            var dup = False
-            for k in range(len(seen_polys)):
-                if seen_polys[k] == poly_i:
-                    dup = True
-                    break
-            if dup:
-                continue
-            seen_polys.append(poly_i)
+            seen_polys[poly_i] = True
             var edges = nav.extract_boundary_edges(poly_i, 1)
             for ei in range(len(edges)):
-                if self._injected_nav_walls >= 128:
-                    break
                 var ea = edges[ei][0]
                 var eb = edges[ei][1]
                 crowd.walls.append(CrowdWallSegment(ea.x, ea.z, eb.x, eb.z))
@@ -1686,37 +1674,46 @@ struct CrowdNavBridge(Copyable, Movable):
         dt: Float32,
         pool_address: Int = 0,
     ):
-        """Updates preferred velocities with budgeted repathing, feeds local `NavMesh`
-        boundary edges into ORCA, steps SIMD8 ORCA, and strictly clamps every agent's
+        """Updates preferred velocities via `NavPathFollower` with budgeted repathing, feeds local
+        `NavMesh` boundary edges into ORCA, steps SIMD8 ORCA, and strictly clamps every agent's
         `(px, py, pz)` onto walkable `NavMesh` polygons via `move_along_surface`."""
-        var n_ag = len(self.agents)
+        var n_ag = len(self.followers)
         var prev_pos = List[Vec3](capacity=n_ag)
         for i in range(n_ag):
-            var aid = self.agents[i].agent_id
+            var aid = self.agent_ids[i]
             if aid >= 0 and aid < crowd.count and crowd.active[aid]:
                 prev_pos.append(crowd.agent_position(aid))
             else:
                 prev_pos.append(Vec3())
 
-        self.update_preferred_velocities(crowd, nav)
+        self.update_preferred_velocities(crowd, nav, dt)
         self._sync_nav_boundary_walls(crowd, nav)
         crowd.step_orca_simd8(dt, pool_address)
 
         var safe_dt = max(Float32(1.0e-4), dt)
         for i in range(n_ag):
-            var aid = self.agents[i].agent_id
+            var aid = self.agent_ids[i]
             if aid < 0 or aid >= crowd.count or not crowd.active[aid]:
                 continue
             var pos = crowd.agent_position(aid)
-            # Do not clamp agents while they are actively traversing an OffMeshLink jump/gap!
-            var on_offmesh_link = False
-            ref ag_path = self.agents[i].path
-            var wp_i = self.agents[i].waypoint_idx
-            for li in range(len(ag_path.link_waypoint_idx)):
-                if wp_i == ag_path.link_waypoint_idx[li] + 1:
-                    on_offmesh_link = True
-                    break
-            if self.clamp_to_navmesh and not on_offmesh_link and len(nav.polys) > 0:
+            ref fl = self.followers[i]
+            var on_offmesh_link = (
+                fl.state == NAV_FOLLOW_OFFMESH_TRAVERSE
+                or fl.state == NAV_FOLLOW_OFFMESH_WAIT
+            )
+            if not on_offmesh_link:
+                ref ag_path = fl.corridor.path
+                var wp_i = fl.corridor.index
+                for li in range(len(ag_path.link_waypoint_idx)):
+                    if wp_i == ag_path.link_waypoint_idx[li] + 1:
+                        on_offmesh_link = True
+                        break
+            if fl.state == NAV_FOLLOW_OFFMESH_TRAVERSE:
+                var omp = fl.offmesh_position()
+                crowd.px[aid] = omp.x
+                crowd.py[aid] = omp.y
+                crowd.pz[aid] = omp.z
+            elif self.clamp_to_navmesh and not on_offmesh_link and len(nav.polys) > 0:
                 var p_cur = self.agent_poly[i] if i < len(self.agent_poly) else -1
                 var moved = nav.move_along_surface(p_cur, prev_pos[i], pos)
                 if moved[0] >= 0:
@@ -1727,7 +1724,6 @@ struct CrowdNavBridge(Copyable, Movable):
                     var dz = clamped.z - pos.z
                     if dx * dx + dz * dz > Float32(1.0e-6):
                         self.cliff_clamps_applied += 1
-                        # Re-project velocity to match clamped displacement along boundary
                         crowd.vx[aid] = (clamped.x - prev_pos[i].x) / safe_dt
                         crowd.vz[aid] = (clamped.z - prev_pos[i].z) / safe_dt
                     crowd.px[aid] = clamped.x

@@ -120,6 +120,7 @@ from flint.physics.events import (
     sort_events,
 )
 from flint.physics.water import (
+    BuoyancyWrench,
     NO_WATER,
     RHO_SEAWATER_SI,
     ShallowWaterGrid,
@@ -186,7 +187,7 @@ comptime SLEEP_LIN_SPEED: Float32 = 0.05
 comptime SLEEP_ANG_SPEED: Float32 = 0.08
 
 comptime WORLD_BLOB_TAG: UInt32 = fourcc("PHYW")
-comptime WORLD_BLOB_VERSION: Int = 5
+comptime WORLD_BLOB_VERSION: Int = 6
 
 
 @always_inline
@@ -1185,11 +1186,27 @@ struct _HostedRagdoll(Copyable, Movable):
         self.filter_group = filter_group
 
 
+struct _XpbdSubstepCtx(Movable):
+    var world_addr: Int
+    var row_to_solver_addr: Int
+
+    def __init__(out self, world_addr: Int, row_to_solver_addr: Int):
+        self.world_addr = world_addr
+        self.row_to_solver_addr = row_to_solver_addr
+
+
+def _world_xpbd_substep_hook(ctx_addr: Int, sbodies_addr: Int, h: Float32, sub_t: Float32):
+    ref ctx = Pointer[_XpbdSubstepCtx, origin=MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref world = Pointer[PhysicsWorld, origin=MutAnyOrigin](unsafe_from_address=ctx.world_addr)[unsafe_offset=0]
+    ref r2s = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.row_to_solver_addr)[unsafe_offset=0]
+    ref sbodies = Pointer[SolverBodies, origin=MutAnyOrigin](unsafe_from_address=sbodies_addr)[unsafe_offset=0]
+    world._step_xpbd_substep_coupled_all(h, sub_t, r2s, sbodies)
+
+
 struct PhysicsWorld(Resource, Movable):
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.physics.PhysicsWorld")
     var bodies: List[RigidBody]
     var id_to_slot: List[Int]
-    var broadphase_nodes: List[BroadphaseNode8]
     var split_broadphase: SplitBroadphaseBvh8
     var _body_batch_depth: Int
     var _body_batch_dirty: Bool
@@ -1276,7 +1293,6 @@ struct PhysicsWorld(Resource, Movable):
     def __init__(out self, gravity: Float32 = 9.81):
         self.bodies = List[RigidBody]()
         self.id_to_slot = List[Int]()
-        self.broadphase_nodes = List[BroadphaseNode8]()
         self.split_broadphase = SplitBroadphaseBvh8()
         self._body_batch_depth = 0
         self._body_batch_dirty = False
@@ -1392,121 +1408,60 @@ struct PhysicsWorld(Resource, Movable):
             self.rebuild_broadphase()
 
     def rebuild_broadphase(mut self):
-        """Rebuilds persisted 8-wide `broadphase_nodes` SAH BVH over all active bodies."""
+        """Rebuilds sole unified `split_broadphase` static/dynamic 8-wide SAH BVH over all active bodies."""
         if self._body_batch_depth > 0:
             self._body_batch_dirty = True
             return
-        self.broadphase_nodes.clear()
         self._bp_topology_dirty = False
         self._bp_refit_ticks = 0
         var n_rows = len(self.bodies)
-        if n_rows == 0:
-            return
-        var bp_in = BroadphaseInput()
-        var live_rows = List[Int](capacity=n_rows)
-        var cx = List[Float32](length=n_rows, fill=0.0)
-        var cy = List[Float32](length=n_rows, fill=0.0)
-        var cz = List[Float32](length=n_rows, fill=0.0)
-
         for r in range(n_rows):
             ref b = self.bodies[r]
             if not b.active:
-                bp_in.add(Vec3(), Vec3(), False, False, b.filter)
+                if r < len(self.split_broadphase.live) and self.split_broadphase.live[r]:
+                    if self.split_broadphase.is_static[r]:
+                        self.split_broadphase.remove_static(r)
+                    else:
+                        self.split_broadphase.remove_dynamic(r)
                 continue
             var tb = b.tight_aabb_full(self.hulls, self.meshes, self.heightfields, self.compounds)
-            var blo = tb[0]
-            var bhi = tb[1]
-            bp_in.add(blo, bhi, True, b.awake, b.filter)
-            if blo.x <= bhi.x and blo.y <= bhi.y and blo.z <= bhi.z:
-                live_rows.append(r)
-                cx[r] = (blo.x + bhi.x) * Float32(0.5)
-                cy[r] = (blo.y + bhi.y) * Float32(0.5)
-                cz[r] = (blo.z + bhi.z) * Float32(0.5)
-
-        var live_count = len(live_rows)
-        if live_count == 0:
-            return
-        var bin_nodes = List[_BpBinNode](capacity=2 * live_count)
-        var bin_root = _build_bp_bvh2(bp_in, live_rows, cx, cy, cz, 0, live_count, bin_nodes)
-        self.broadphase_nodes.reserve((live_count + 7) // 8 + 4)
-        _ = _collapse_bp_bvh8(bin_nodes, bin_root, self.broadphase_nodes)
+            var is_sta = b.is_static and b.motion_mode != BODY_MOTION_KINEMATIC
+            if is_sta:
+                self.split_broadphase.insert_static(r, tb[0], tb[1], b.filter)
+            else:
+                self.split_broadphase.insert_dynamic(r, tb[0], tb[1], b.awake, b.filter)
+        for r in range(n_rows, len(self.split_broadphase.live)):
+            if self.split_broadphase.live[r]:
+                if self.split_broadphase.is_static[r]:
+                    self.split_broadphase.remove_static(r)
+                else:
+                    self.split_broadphase.remove_dynamic(r)
+        self.split_broadphase.ensure_built()
 
     def _refit_broadphase(mut self):
-        """O(N) bottom-up refit of persisted `broadphase_nodes` to post-integration tight bounds,
-        avoiding a redundant second 16-bin SAH BVH8 rebuild per tick."""
-        var n_nodes = len(self.broadphase_nodes)
-        if n_nodes == 0:
-            return
-        for ni in range(n_nodes - 1, -1, -1):
-            var node = self.broadphase_nodes[ni]
-            for c in range(8):
-                var ch = Int(node.child[c])
-                if ch == 0:
-                    continue
-                if ch < 0:
-                    var slot = -(ch + 1)
-                    if slot >= 0 and slot < len(self.bodies) and self.bodies[slot].active:
-                        var tb = self.bodies[slot].tight_aabb_full(
-                            self.hulls, self.meshes, self.heightfields, self.compounds
-                        )
-                        node.min_x[c] = tb[0].x
-                        node.min_y[c] = tb[0].y
-                        node.min_z[c] = tb[0].z
-                        node.max_x[c] = tb[1].x
-                        node.max_y[c] = tb[1].y
-                        node.max_z[c] = tb[1].z
-                    else:
-                        node.min_x[c] = Float32(1.0e30)
-                        node.min_y[c] = Float32(1.0e30)
-                        node.min_z[c] = Float32(1.0e30)
-                        node.max_x[c] = Float32(-1.0e30)
-                        node.max_y[c] = Float32(-1.0e30)
-                        node.max_z[c] = Float32(-1.0e30)
-                else:
-                    ref cn = self.broadphase_nodes[ch]
-                    node.min_x[c] = cn.min_x.reduce_min()
-                    node.min_y[c] = cn.min_y.reduce_min()
-                    node.min_z[c] = cn.min_z.reduce_min()
-                    node.max_x[c] = cn.max_x.reduce_max()
-                    node.max_y[c] = cn.max_y.reduce_max()
-                    node.max_z[c] = cn.max_z.reduce_max()
-            self.broadphase_nodes[ni] = node
+        """Incrementally refits awake dynamic leaves in `split_broadphase` to post-integration tight bounds."""
+        for r in range(len(self.bodies)):
+            ref b = self.bodies[r]
+            if not b.active:
+                continue
+            if b.is_static and b.motion_mode != BODY_MOTION_KINEMATIC:
+                continue
+            var tb = b.tight_aabb_full(self.hulls, self.meshes, self.heightfields, self.compounds)
+            self.split_broadphase.update_dynamic(r, tb[0], tb[1], b.awake, b.filter)
+        self.split_broadphase.ensure_built()
 
     def _insert_broadphase_leaf_fast(mut self, slot: Int):
-        """Incrementally inserts `slot` into `broadphase_nodes` when root has a free lane,
-        rebuilding full SAH BVH8 once the root packet fills."""
+        """O(log N) incremental leaf insert into `split_broadphase` (rebuilding only on full node)."""
         ref b = self.bodies[slot]
         if not b.active:
             return
-        if len(self.broadphase_nodes) == 1:
-            var tb = b.tight_aabb_full(self.hulls, self.meshes, self.heightfields, self.compounds)
-            for c in range(8):
-                if self.broadphase_nodes[0].child[c] == 0:
-                    self.broadphase_nodes[0].min_x[c] = tb[0].x
-                    self.broadphase_nodes[0].min_y[c] = tb[0].y
-                    self.broadphase_nodes[0].min_z[c] = tb[0].z
-                    self.broadphase_nodes[0].max_x[c] = tb[1].x
-                    self.broadphase_nodes[0].max_y[c] = tb[1].y
-                    self.broadphase_nodes[0].max_z[c] = tb[1].z
-                    self.broadphase_nodes[0].child[c] = Int32(-(slot + 1))
-                    self.broadphase_nodes[0].cat_or |= b.filter.category
-                    self.broadphase_nodes[0].mask_or |= b.filter.mask
-                    return
-        elif len(self.broadphase_nodes) == 0:
-            var tb = b.tight_aabb_full(self.hulls, self.meshes, self.heightfields, self.compounds)
-            var node = BroadphaseNode8()
-            node.min_x[0] = tb[0].x
-            node.min_y[0] = tb[0].y
-            node.min_z[0] = tb[0].z
-            node.max_x[0] = tb[1].x
-            node.max_y[0] = tb[1].y
-            node.max_z[0] = tb[1].z
-            node.child[0] = Int32(-(slot + 1))
-            node.cat_or = b.filter.category
-            node.mask_or = b.filter.mask
-            self.broadphase_nodes.append(node)
-            return
-        self.rebuild_broadphase()
+        var tb = b.tight_aabb_full(self.hulls, self.meshes, self.heightfields, self.compounds)
+        var is_sta = b.is_static and b.motion_mode != BODY_MOTION_KINEMATIC
+        if is_sta:
+            self.split_broadphase.insert_static(slot, tb[0], tb[1], b.filter)
+        else:
+            self.split_broadphase.insert_dynamic(slot, tb[0], tb[1], b.awake, b.filter)
+        self.split_broadphase.ensure_built()
 
     def _register_body(mut self, var body: RigidBody) -> Int:
         var slot = len(self.bodies)
@@ -2174,7 +2129,7 @@ struct PhysicsWorld(Resource, Movable):
                 self.wake(slot)
 
             var num_wheels = len(self.vehicles[vi].chassis.wheels)
-            if num_wheels < 4:
+            if num_wheels < 2:
                 continue
             var hit_slots = List[Int](length=num_wheels, fill=-1)
             var ground_vels = List[Vec3](length=num_wheels, fill=Vec3())
@@ -2183,6 +2138,7 @@ struct PhysicsWorld(Resource, Movable):
 
             for _ in range(steps):
                 var up = self.vehicles[vi].chassis.rot.rotate(Vec3(0, 1, 0)).normalized()
+                var right = self.vehicles[vi].chassis.rot.rotate(Vec3(1, 0, 0)).normalized()
                 var down = -up
                 for wi in range(num_wheels):
                     var cfg = self.vehicles[vi].chassis.wheels[wi]
@@ -2190,6 +2146,7 @@ struct PhysicsWorld(Resource, Movable):
                     var world_hub = self.vehicles[vi].chassis.pos + hub_r
                     var sweep_start = world_hub + up * cfg.max_travel
                     var sweep_len = cfg.max_travel + cfg.suspension_rest_len
+                    # 3-probe width-aware sphere cast matching VehicleChassis._probe_bvh_ground
                     var sh = self.shapecast_sphere(
                         sweep_start,
                         cfg.radius,
@@ -2197,6 +2154,26 @@ struct PhysicsWorld(Resource, Movable):
                         self.vehicles[vi].wheel_filter,
                         ignore_body_id=bid,
                     )
+                    if cfg.width > Float32(0.05):
+                        var lat_off = right * (cfg.width * Float32(0.35))
+                        var sh_l = self.shapecast_sphere(
+                            sweep_start - lat_off,
+                            cfg.radius,
+                            down * sweep_len,
+                            self.vehicles[vi].wheel_filter,
+                            ignore_body_id=bid,
+                        )
+                        if sh_l.hit and (not sh.hit or sh_l.fraction < sh.fraction):
+                            sh = sh_l
+                        var sh_r = self.shapecast_sphere(
+                            sweep_start + lat_off,
+                            cfg.radius,
+                            down * sweep_len,
+                            self.vehicles[vi].wheel_filter,
+                            ignore_body_id=bid,
+                        )
+                        if sh_r.hit and (not sh.hit or sh_r.fraction < sh.fraction):
+                            sh = sh_r
                     if sh.hit and sh.fraction < Float32(1.0):
                         var n = sh.normal
                         if n.dot(up) < Float32(0.0):
@@ -2449,6 +2426,7 @@ struct PhysicsWorld(Resource, Movable):
             entry.state.cd = sim_st.cd
             entry.state.cd_wave = sim_st.cd_wave
             entry.state.ge_lift_factor = sim_st.ge_lift_factor
+            entry.state.g_load = sim_st.g_load
             var inv_sub = Float32(1.0) / Float32(n_aero_sub)
             var avg_f = f_sum * inv_sub
             var avg_tau_b = tau_b_sum * inv_sub
@@ -2917,6 +2895,203 @@ struct PhysicsWorld(Resource, Movable):
                     self.xpbd_meshes[mi].mesh.position[pi] = eb_pos + eb_rot.rotate(lp1)
                     self.xpbd_meshes[mi].mesh.velocity[pi] = vel
 
+    def _step_xpbd_substep_coupled_all(
+        mut self,
+        sub_h: Float32,
+        sub_t: Float32,
+        row_to_solver: List[Int],
+        mut sbodies: SolverBodies,
+    ):
+        """Runs ONE coupled substep of all active XPBD chains, meshes, tearable cloth/ropes,
+        and Neo-Hookean TetMeshes directly inside `_solve_impl` against live `SolverBodies`
+        with real broadphase `ChainCollider`s and per-deformable wind sampling."""
+        if sub_h <= Float32(1.0e-8):
+            return
+        var has_wind = len(self.force_world.wind.sources) > 0 or len(self.force_world.wind.vorticles) > 0
+        var colliders = List[ChainCollider]()
+        var env_slots = List[Int]()
+        var world_grav = self.gravity
+        var default_filt = CollisionFilter(CAT_ALL, CAT_ALL, 0)
+
+        for ci in range(len(self.xpbd_chains)):
+            if not self.xpbd_chains[ci].active:
+                continue
+            var n_atts = len(self.xpbd_chains[ci].attachments)
+            var step_atts = List[RigidAttachment](capacity=n_atts)
+            var att_src_idx = List[Int](capacity=n_atts)
+            for ai in range(n_atts):
+                var att = self.xpbd_chains[ci].attachments[ai]
+                if att.body_id >= 0:
+                    var slot = self.find_slot_by_id(att.body_id)
+                    if slot < 0 or not self.bodies[slot].active:
+                        continue
+                    var s_idx = row_to_solver[slot] if slot < len(row_to_solver) else -1
+                    if s_idx >= 0:
+                        att.solver_body = s_idx
+                    else:
+                        att.local_anchor = self.bodies[slot].pos + rotate_vec(self.bodies[slot].rot, att.local_anchor)
+                        att.solver_body = -1
+                else:
+                    att.solver_body = -1
+                step_atts.append(att)
+                att_src_idx.append(ai)
+            self._gather_xpbd_colliders(
+                self.xpbd_chains[ci].chain.position,
+                self.xpbd_chains[ci].chain.velocity,
+                sub_h,
+                self.xpbd_chains[ci].filter,
+                row_to_solver,
+                colliders,
+                env_slots,
+            )
+            var eff_wind = List[Vec3]()
+            if len(self.xpbd_chains[ci].wind) > 0:
+                eff_wind = self.xpbd_chains[ci].wind.copy()
+            elif has_wind:
+                var np = len(self.xpbd_chains[ci].chain.position)
+                eff_wind.reserve(np)
+                for pi in range(np):
+                    eff_wind.append(self.force_world.wind_at(self.xpbd_chains[ci].chain.position[pi]))
+            var iters = max(1, min(64, self.xpbd_chains[ci].iterations))
+            self.xpbd_chains[ci].chain.step_substep_coupled(
+                sub_h, Float32(0.0), world_grav, eff_wind, colliders, step_atts, sbodies, iters
+            )
+            self._resolve_xpbd_env_contacts_chain(ci, sub_h, env_slots)
+            for k in range(len(step_atts)):
+                self.xpbd_chains[ci].attachments[att_src_idx[k]].lam = step_atts[k].lam
+
+        for mi in range(len(self.xpbd_meshes)):
+            if not self.xpbd_meshes[mi].active:
+                continue
+            var n_atts = len(self.xpbd_meshes[mi].attachments)
+            var step_atts = List[RigidAttachment](capacity=n_atts)
+            var att_src_idx = List[Int](capacity=n_atts)
+            for ai in range(n_atts):
+                var att = self.xpbd_meshes[mi].attachments[ai]
+                if att.body_id >= 0:
+                    var slot = self.find_slot_by_id(att.body_id)
+                    if slot < 0 or not self.bodies[slot].active:
+                        continue
+                    var s_idx = row_to_solver[slot] if slot < len(row_to_solver) else -1
+                    if s_idx >= 0:
+                        att.solver_body = s_idx
+                    else:
+                        att.local_anchor = self.bodies[slot].pos + rotate_vec(self.bodies[slot].rot, att.local_anchor)
+                        att.solver_body = -1
+                else:
+                    att.solver_body = -1
+                step_atts.append(att)
+                att_src_idx.append(ai)
+            self._gather_xpbd_colliders(
+                self.xpbd_meshes[mi].mesh.position,
+                self.xpbd_meshes[mi].mesh.velocity,
+                sub_h,
+                self.xpbd_meshes[mi].filter,
+                row_to_solver,
+                colliders,
+                env_slots,
+            )
+            var eff_wind = List[Vec3]()
+            if len(self.xpbd_meshes[mi].wind) > 0:
+                eff_wind = self.xpbd_meshes[mi].wind.copy()
+            elif has_wind:
+                var np = len(self.xpbd_meshes[mi].mesh.position)
+                eff_wind.reserve(np)
+                for pi in range(np):
+                    eff_wind.append(self.force_world.wind_at(self.xpbd_meshes[mi].mesh.position[pi]))
+            var iters = max(1, min(64, self.xpbd_meshes[mi].iterations))
+            self.xpbd_meshes[mi].mesh.step_substep_coupled(
+                sub_h, Float32(0.0), world_grav, eff_wind, colliders, step_atts, sbodies, iters
+            )
+            self._resolve_xpbd_env_contacts_mesh(mi, sub_h, env_slots)
+            for k in range(len(step_atts)):
+                self.xpbd_meshes[mi].attachments[att_src_idx[k]].lam = step_atts[k].lam
+
+        var empty_atts = List[RigidAttachment]()
+        for ci in range(len(self.tear_cloths)):
+            var attached_sb = List[Int]()
+            for ri in range(len(self.tear_cloths[ci].rigid_attachments)):
+                var bid = self.tear_cloths[ci].rigid_attachments[ri].body_id
+                if bid >= 0:
+                    var slot = self.find_slot_by_id(bid)
+                    if slot >= 0 and slot < len(row_to_solver):
+                        var sbi = row_to_solver[slot]
+                        self.tear_cloths[ci].rigid_attachments[ri].solver_body = sbi
+                        if sbi >= 0:
+                            attached_sb.append(sbi)
+            self._gather_xpbd_colliders(
+                self.tear_cloths[ci].position,
+                self.tear_cloths[ci].velocity,
+                sub_h,
+                default_filt,
+                row_to_solver,
+                colliders,
+                env_slots,
+            )
+            # Filter out bodies directly attached to this cloth so anchor particles don't fight the host collider
+            var cloth_cols = List[ChainCollider](capacity=len(colliders))
+            for ki in range(len(colliders)):
+                var skip_col = False
+                for ai in range(len(attached_sb)):
+                    if colliders[ki].solver_body == attached_sb[ai]:
+                        skip_col = True
+                        break
+                if not skip_col:
+                    cloth_cols.append(colliders[ki])
+            var wind_c = Vec3()
+            if has_wind and len(self.tear_cloths[ci].position) > 0:
+                var c_sum = Vec3()
+                for pi in range(len(self.tear_cloths[ci].position)):
+                    c_sum = c_sum + self.tear_cloths[ci].position[pi]
+                wind_c = self.force_world.wind_at(c_sum * (Float32(1.0) / Float32(len(self.tear_cloths[ci].position))))
+            _ = self.tear_cloths[ci].step_coupled_substep(sub_h, Float32(0.0), wind_c, cloth_cols, sbodies, 3)
+
+        for ri in range(len(self.tear_ropes)):
+            self._gather_xpbd_colliders(
+                self.tear_ropes[ri].position,
+                self.tear_ropes[ri].velocity,
+                sub_h,
+                default_filt,
+                row_to_solver,
+                colliders,
+                env_slots,
+            )
+            var wind_r = Vec3()
+            if has_wind and len(self.tear_ropes[ri].position) > 0:
+                wind_r = self.force_world.wind_at(self.tear_ropes[ri].position[len(self.tear_ropes[ri].position) // 2])
+            _ = self.tear_ropes[ri].step_coupled_substep(sub_h, Float32(0.0), wind_r, colliders, empty_atts, sbodies, 3)
+
+        for ti in range(len(self.tet_meshes)):
+            var attached_sb = List[Int]()
+            for ai in range(len(self.tet_meshes[ti].attachments)):
+                var bid = self.tet_meshes[ti].attachments[ai].body_id
+                if bid >= 0:
+                    var slot = self.find_slot_by_id(bid)
+                    if slot >= 0 and slot < len(row_to_solver):
+                        var sbi = row_to_solver[slot]
+                        self.tet_meshes[ti].attachments[ai].solver_body = sbi
+                        if sbi >= 0:
+                            attached_sb.append(sbi)
+            self._gather_xpbd_colliders(
+                self.tet_meshes[ti].position,
+                self.tet_meshes[ti].velocity,
+                sub_h,
+                default_filt,
+                row_to_solver,
+                colliders,
+                env_slots,
+            )
+            var tet_cols = List[ChainCollider](capacity=len(colliders))
+            for ki in range(len(colliders)):
+                var skip_col = False
+                for ai in range(len(attached_sb)):
+                    if colliders[ki].solver_body == attached_sb[ai]:
+                        skip_col = True
+                        break
+                if not skip_col:
+                    tet_cols.append(colliders[ki])
+            self.tet_meshes[ti].step_substep(sub_h, Float32(0.0), tet_cols, sbodies, 3)
+
     def _step_xpbd_post_sbodies(mut self, dt: Float32, row_to_solver: List[Int], mut sbodies: SolverBodies):
         if dt <= Float32(1.0e-8):
             return
@@ -3074,6 +3249,12 @@ struct PhysicsWorld(Resource, Movable):
             ref def_i = hr.rag.limbs[i]
             ref st_i = hr.rag.states[i]
             var q_align = _shortest_arc_quat(Vec3(0.0, 1.0, 0.0), def_i.local_axis)
+            var limb_filt = filt
+            if hr.rag.enable_self_collision and i < len(hr.rag.self_collision_masks) and i < 32:
+                # Per-limb self-collision bitmask: group=0 so non-adjacent limbs collide per self_collision_masks
+                var cat_bit = UInt32(1) << UInt32(i % 16)
+                var sc_mask = hr.rag.self_collision_masks[i]
+                limb_filt = CollisionFilter(CAT_PROP_PIECE | cat_bit, (CAT_ALL & ~UInt32(0xFFFF)) | (sc_mask & UInt32(0xFFFF)), 0)
             var b_slot = self.add_capsule(
                 st_i.com_pos,
                 def_i.radius * hr.rag.scale,
@@ -3082,7 +3263,7 @@ struct PhysicsWorld(Resource, Movable):
                 rot=(st_i.rotation * q_align).normalized(),
                 friction=hr.rag.floor_friction,
                 restitution=Float32(0.05),
-                filter=filt,
+                filter=limb_filt,
             )
             ref b = self.bodies[b_slot]
             var i_trans = Float32(1.0) / max(Float32(1.0e-6), st_i.inv_inertia_trans)
@@ -3154,9 +3335,14 @@ struct PhysicsWorld(Resource, Movable):
             return
         ref src = self.ragdolls[slot].rag
         dst.is_active = src.is_active
+        dst.is_limp = src.is_limp
         dst.motor_scale = src.motor_scale
         dst.still_seconds = src.still_seconds
         dst.target_root_world_rot = src.target_root_world_rot
+        dst.enable_self_collision = src.enable_self_collision
+        dst.self_collision_masks = src.self_collision_masks.copy()
+        dst.enable_gravity_comp = src.enable_gravity_comp
+        dst.use_physical_balance = src.use_physical_balance
         var n_st = len(src.states)
         if len(dst.states) != n_st:
             dst.states = src.states.copy()
@@ -3228,6 +3414,7 @@ struct PhysicsWorld(Resource, Movable):
         if len(self.ragdolls[slot].rag.limbs) == len(rag.limbs) and len(self.ragdolls[slot].rag.states) == len(rag.states):
             ref dst = self.ragdolls[slot].rag
             dst.is_active = rag.is_active
+            dst.is_limp = rag.is_limp
             dst.motor_scale = rag.motor_scale
             dst.still_seconds = rag.still_seconds
             dst.gravity = rag.gravity
@@ -3236,6 +3423,10 @@ struct PhysicsWorld(Resource, Movable):
             dst.floor_normal = rag.floor_normal
             dst.floor_offset = rag.floor_offset
             dst.floor_friction = rag.floor_friction
+            dst.enable_self_collision = rag.enable_self_collision
+            dst.self_collision_masks = rag.self_collision_masks.copy()
+            dst.enable_gravity_comp = rag.enable_gravity_comp
+            dst.use_physical_balance = rag.use_physical_balance
             for i in range(len(rag.states)):
                 dst.states[i] = rag.states[i]
         else:
@@ -3373,31 +3564,117 @@ struct PhysicsWorld(Resource, Movable):
                     if cs >= 0 and not self.bodies[cs].is_static and not self.bodies[cs].awake:
                         self.wake(cs)
 
+        for ci in range(len(self.tear_cloths)):
+            for ai in range(len(self.tear_cloths[ci].rigid_attachments)):
+                var bid = self.tear_cloths[ci].rigid_attachments[ai].body_id
+                if bid >= 0:
+                    var slot = self.find_slot_by_id(bid)
+                    if slot >= 0:
+                        self.wake(slot)
+        for ti in range(len(self.tet_meshes)):
+            for ai in range(len(self.tet_meshes[ti].attachments)):
+                var bid = self.tet_meshes[ti].attachments[ai].body_id
+                if bid >= 0:
+                    var slot = self.find_slot_by_id(bid)
+                    if slot >= 0:
+                        self.wake(slot)
+
         for ri in range(len(self.ragdolls)):
             if not self.ragdolls[ri].rag.is_active:
                 continue
             self._sync_ragdoll_joint_params(ri)
             ref hr = self.ragdolls[ri]
-            if (
-                not hr.rag.is_limp
-                and hr.rag.motor_scale > Float32(1.0e-5)
-                and hr.rag.root_attitude_stiffness > Float32(0.0)
-                and len(hr.limb_body_ids) > 0
-            ):
-                var s0 = self.find_slot_by_id(hr.limb_body_ids[0])
-                if s0 >= 0 and not self.bodies[s0].is_static:
-                    ref b0 = self.bodies[s0]
-                    var q_limb0 = (b0.rot * hr.limb_align_quats[0].conjugate()).normalized()
-                    var err_r = _quat_to_scaled_angle_w(hr.rag.target_root_world_rot * q_limb0.conjugate())
-                    var kp_r = hr.rag.root_attitude_stiffness * hr.rag.motor_scale
-                    var kd_r = hr.rag.root_attitude_damping * hr.rag.motor_scale
-                    var max_tau_r = hr.rag.root_attitude_max_torque * hr.rag.motor_scale
-                    var tau_r = err_r * kp_r - b0.angular_vel * kd_r
-                    var tlen = tau_r.length()
-                    if tlen > max_tau_r and tlen > Float32(1.0e-6):
-                        tau_r = tau_r * (max_tau_r / tlen)
-                    b0.torque_accum = b0.torque_accum + tau_r
-                    self.wake(s0)
+            var n_l = len(hr.limb_body_ids)
+            if (not hr.rag.is_limp) and hr.rag.motor_scale > Float32(1.0e-5) and n_l > 0:
+                # 1. RNEA subtree gravity-compensation torque feedforward across articulated limbs
+                if hr.rag.enable_gravity_comp and hr.rag.gravity.length_squared() > Float32(1.0e-6):
+                    var g_vec = hr.rag.gravity
+                    var sub_mass = List[Float32](length=n_l, fill=Float32(0.0))
+                    var sub_com_sum = List[Vec3](length=n_l, fill=Vec3())
+                    var limb_slots = List[Int](length=n_l, fill=-1)
+                    for li in range(n_l):
+                        var ls = self.find_slot_by_id(hr.limb_body_ids[li])
+                        limb_slots[li] = ls
+                        if ls >= 0 and self.bodies[ls].active:
+                            var m = self.bodies[ls].mass
+                            sub_mass[li] = m
+                            sub_com_sum[li] = self.bodies[ls].pos * m
+                    # Reverse-order accumulation from distal limbs to root
+                    for li in range(n_l - 1, 0, -1):
+                        var p = hr.rag.limbs[li].parent_limb
+                        if p >= 0 and p < n_l:
+                            sub_mass[p] += sub_mass[li]
+                            sub_com_sum[p] = sub_com_sum[p] + sub_com_sum[li]
+                    for li in range(1, n_l):
+                        var ls = limb_slots[li]
+                        var p = hr.rag.limbs[li].parent_limb
+                        if ls < 0 or p < 0 or p >= n_l or limb_slots[p] < 0 or sub_mass[li] <= Float32(1.0e-5):
+                            continue
+                        var ps = limb_slots[p]
+                        var j_anchor = self.bodies[ls].pos - self.bodies[ls].rot.rotate(
+                            hr.limb_align_quats[li].conjugate().rotate(hr.rag.limbs[li].local_com_offset * hr.rag.scale)
+                        )
+                        var sub_com = sub_com_sum[li] * (Float32(1.0) / sub_mass[li])
+                        var r_arm = sub_com - j_anchor
+                        var tau_grav = r_arm.cross(g_vec * sub_mass[li]) * Float32(-1.0) * hr.rag.motor_scale
+                        var cap = hr.rag.limbs[li].max_torque * hr.rag.motor_scale
+                        var tl = tau_grav.length()
+                        if cap > Float32(0.0) and tl > cap:
+                            tau_grav = tau_grav * (cap / tl)
+                        self.bodies[ls].torque_accum = self.bodies[ls].torque_accum + tau_grav
+                        self.bodies[ps].torque_accum = self.bodies[ps].torque_accum - tau_grav
+
+                # 2. Root attitude PD + grounded Capture-Point support-reaction lean correction
+                if hr.rag.root_attitude_stiffness > Float32(0.0):
+                    var s0 = self.find_slot_by_id(hr.limb_body_ids[0])
+                    if s0 >= 0 and not self.bodies[s0].is_static:
+                        var target_rot = hr.rag.target_root_world_rot
+                        var support_slot = -1
+                        if hr.rag.use_physical_balance:
+                            # Compute whole-body CoM, CoM velocity & lowest grounded support limb
+                            var tot_m = Float32(0.0)
+                            var com = Vec3()
+                            var com_v = Vec3()
+                            var min_y = Float32(1.0e9)
+                            var sup_pos = self.bodies[s0].pos
+                            for li in range(n_l):
+                                var ls = self.find_slot_by_id(hr.limb_body_ids[li])
+                                if ls >= 0 and self.bodies[ls].active:
+                                    var m = self.bodies[ls].mass
+                                    tot_m += m
+                                    com = com + self.bodies[ls].pos * m
+                                    com_v = com_v + self.bodies[ls].linear_vel * m
+                                    var foot_y = self.bodies[ls].pos.y - self.bodies[ls].half_height - self.bodies[ls].radius
+                                    if foot_y < min_y:
+                                        min_y = foot_y
+                                        sup_pos = self.bodies[ls].pos
+                                        support_slot = ls
+                            if tot_m > Float32(1.0e-5):
+                                com = com * (Float32(1.0) / tot_m)
+                                com_v = com_v * (Float32(1.0) / tot_m)
+                                var h_com = max(Float32(0.25), com.y - min_y)
+                                var omega0 = sqrt(max(Float32(0.1), self.gravity) / h_com)
+                                var cp_x = com.x + com_v.x / omega0
+                                var cp_z = com.z + com_v.z / omega0
+                                var ex = max(Float32(-0.35), min(Float32(0.35), (sup_pos.x - cp_x) * Float32(0.45)))
+                                var ez = max(Float32(-0.35), min(Float32(0.35), (sup_pos.z - cp_z) * Float32(0.45)))
+                                var cp_lean = Quat.from_axis_angle(Vec3(0.0, 0.0, 1.0), -ex) * Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), ez)
+                                target_rot = (cp_lean * target_rot).normalized()
+                        ref b0 = self.bodies[s0]
+                        var q_limb0 = (b0.rot * hr.limb_align_quats[0].conjugate()).normalized()
+                        var err_r = _quat_to_scaled_angle_w(target_rot * q_limb0.conjugate())
+                        var kp_r = hr.rag.root_attitude_stiffness * hr.rag.motor_scale
+                        var kd_r = hr.rag.root_attitude_damping * hr.rag.motor_scale
+                        var max_tau_r = hr.rag.root_attitude_max_torque * hr.rag.motor_scale
+                        var tau_r = err_r * kp_r - b0.angular_vel * kd_r
+                        var tlen = tau_r.length()
+                        if tlen > max_tau_r and tlen > Float32(1.0e-6):
+                            tau_r = tau_r * (max_tau_r / tlen)
+                        b0.torque_accum = b0.torque_accum + tau_r
+                        if hr.rag.use_physical_balance and support_slot >= 0 and support_slot != s0 and not self.bodies[support_slot].is_static:
+                            # Equal-and-opposite reaction torque into grounded support limb
+                            self.bodies[support_slot].torque_accum = self.bodies[support_slot].torque_accum - tau_r * Float32(0.5)
+                        self.wake(s0)
 
     def _sync_m2_post_solve(mut self, dt: Float32):
         for vi in range(len(self.vehicles)):
@@ -3758,8 +4035,8 @@ struct PhysicsWorld(Resource, Movable):
         ignore_body_id: Int,
         mut out_slots: List[Int],
     ):
-        """Traverses persisted `broadphase_nodes` in 8-wide `F8` SIMD to gather candidate body slots."""
-        if len(self.broadphase_nodes) == 0:
+        """Traverses sole unified `split_broadphase` (`static_nodes8` + `dynamic_nodes8`) in 8-wide `F8` SIMD."""
+        if len(self.split_broadphase.static_nodes8) == 0 and len(self.split_broadphase.dynamic_nodes8) == 0:
             for r in range(len(self.bodies)):
                 ref b = self.bodies[r]
                 if not b.active or b.id == ignore_body_id or not filter.touches(b.filter):
@@ -3769,46 +4046,14 @@ struct PhysicsWorld(Resource, Movable):
                     out_slots.append(r)
             return
 
-        var qlo_x = F8(qlo.x)
-        var qlo_y = F8(qlo.y)
-        var qlo_z = F8(qlo.z)
-        var qhi_x = F8(qhi.x)
-        var qhi_y = F8(qhi.y)
-        var qhi_z = F8(qhi.z)
-
-        var stack = Array[Int32, 96](fill=0)
-        var sp = 1
-        stack[0] = 0
-
-        while sp > 0:
-            sp -= 1
-            ref node = self.broadphase_nodes[Int(stack[sp])]
-            if filter.group == 0 and ((filter.category & node.mask_or) == 0 or (node.cat_or & filter.mask) == 0):
-                continue
-            var ov = (
-                qlo_x.le(node.max_x)
-                & qhi_x.ge(node.min_x)
-                & qlo_y.le(node.max_y)
-                & qhi_y.ge(node.min_y)
-                & qlo_z.le(node.max_z)
-                & qhi_z.ge(node.min_z)
-            )
-            if not ov.reduce_or():
-                continue
-
-            comptime for c in range(LANES):
-                if ov[c]:
-                    var ch = Int(node.child[c])
-                    if ch > 0:
-                        if sp < 96:
-                            stack[sp] = Int32(ch)
-                            sp += 1
-                    elif ch < 0:
-                        var slot = -ch - 1
-                        if slot >= 0 and slot < len(self.bodies):
-                            ref b = self.bodies[slot]
-                            if b.active and b.id != ignore_body_id and filter.touches(b.filter):
-                                out_slots.append(slot)
+        var raw_slots = List[Int]()
+        self.split_broadphase.query_aabb_into(qlo, qhi, raw_slots)
+        for i in range(len(raw_slots)):
+            var slot = raw_slots[i]
+            if slot >= 0 and slot < len(self.bodies):
+                ref b = self.bodies[slot]
+                if b.active and b.id != ignore_body_id and filter.touches(b.filter):
+                    out_slots.append(slot)
 
     def _raycast_single_body(
         self,
@@ -3985,7 +4230,7 @@ struct PhysicsWorld(Resource, Movable):
         best.distance = max_dist
         var ndir = dir * (Float32(1.0) / d_len)
 
-        if len(self.broadphase_nodes) == 0:
+        if len(self.split_broadphase.static_nodes8) == 0 and len(self.split_broadphase.dynamic_nodes8) == 0:
             for r in range(len(self.bodies)):
                 ref b = self.bodies[r]
                 if not b.active or b.id == ignore_body_id or not filter.touches(b.filter):
@@ -4005,80 +4250,84 @@ struct PhysicsWorld(Resource, Movable):
 
         var stack_node = Array[Int32, 96](fill=0)
         var stack_t = Array[Float32, 96](fill=0.0)
-        var sp = 1
-        stack_node[0] = 0
-        stack_t[0] = 0.0
-
         var child_idx = Array[Int32, LANES](fill=0)
         var child_t = Array[Float32, LANES](fill=0.0)
 
-        while sp > 0:
-            sp -= 1
-            if stack_t[sp] > best.distance:
+        for layer in range(2):
+            ref layer_nodes = self.split_broadphase.static_nodes8 if layer == 0 else self.split_broadphase.dynamic_nodes8
+            if len(layer_nodes) == 0:
                 continue
-            ref node = self.broadphase_nodes[Int(stack_node[sp])]
-            if filter.group == 0 and ((filter.category & node.mask_or) == 0 or (node.cat_or & filter.mask) == 0):
-                continue
+            var sp = 1
+            stack_node[0] = 0
+            stack_t[0] = 0.0
 
-            var tx1 = (node.min_x - ox) * idx
-            var tx2 = (node.max_x - ox) * idx
-            var tmin = min(tx1, tx2)
-            var tmax = max(tx1, tx2)
+            while sp > 0:
+                sp -= 1
+                if stack_t[sp] > best.distance:
+                    continue
+                ref node = layer_nodes[Int(stack_node[sp])]
+                if filter.group == 0 and ((filter.category & node.mask_or) == 0 or (node.cat_or & filter.mask) == 0):
+                    continue
 
-            var ty1 = (node.min_y - oy) * idy
-            var ty2 = (node.max_y - oy) * idy
-            tmin = max(tmin, min(ty1, ty2))
-            tmax = min(tmax, max(ty1, ty2))
+                var tx1 = (node.min_x - ox) * idx
+                var tx2 = (node.max_x - ox) * idx
+                var tmin = min(tx1, tx2)
+                var tmax = max(tx1, tx2)
 
-            var tz1 = (node.min_z - oz) * idz
-            var tz2 = (node.max_z - oz) * idz
-            tmin = max(tmin, min(tz1, tz2))
-            tmax = min(tmax, max(tz1, tz2))
+                var ty1 = (node.min_y - oy) * idy
+                var ty2 = (node.max_y - oy) * idy
+                tmin = max(tmin, min(ty1, ty2))
+                tmax = min(tmax, max(ty1, ty2))
 
-            var t_enter = max(F8(0.0), tmin)
-            var mask = tmax.ge(t_enter) & t_enter.le(F8(best.distance))
-            if not mask.reduce_or():
-                continue
+                var tz1 = (node.min_z - oz) * idz
+                var tz2 = (node.max_z - oz) * idz
+                tmin = max(tmin, min(tz1, tz2))
+                tmax = min(tmax, max(tz1, tz2))
 
-            var internal_cnt = 0
-            comptime for c in range(LANES):
-                if mask[c]:
-                    var ch = Int(node.child[c])
-                    if ch < 0:
-                        var slot = -ch - 1
-                        if slot >= 0 and slot < len(self.bodies):
-                            ref b = self.bodies[slot]
-                            if b.active and b.id != ignore_body_id and filter.touches(b.filter):
-                                var h = self._raycast_single_body(slot, origin, ndir, best.distance)
-                                if h.hit and (
-                                    h.distance < best.distance
-                                    or (h.distance == best.distance and h.body_id < best.body_id)
-                                ):
-                                    best = h
-                                    best.fraction = h.distance / max_dist
-                    elif ch > 0:
-                        var te = t_enter[c]
-                        if te <= best.distance:
-                            child_idx[internal_cnt] = Int32(ch)
-                            child_t[internal_cnt] = te
-                            internal_cnt += 1
+                var t_enter = max(F8(0.0), tmin)
+                var mask = tmax.ge(t_enter) & t_enter.le(F8(best.distance))
+                if not mask.reduce_or():
+                    continue
 
-            for i in range(1, internal_cnt):
-                var ki = child_idx[i]
-                var kt = child_t[i]
-                var j = i - 1
-                while j >= 0 and child_t[j] < kt:
-                    child_idx[j + 1] = child_idx[j]
-                    child_t[j + 1] = child_t[j]
-                    j -= 1
-                child_idx[j + 1] = ki
-                child_t[j + 1] = kt
+                var internal_cnt = 0
+                comptime for c in range(LANES):
+                    if mask[c]:
+                        var ch = Int(node.child[c])
+                        if ch < 0:
+                            var slot = -ch - 1
+                            if slot >= 0 and slot < len(self.bodies):
+                                ref b = self.bodies[slot]
+                                if b.active and b.id != ignore_body_id and filter.touches(b.filter):
+                                    var h = self._raycast_single_body(slot, origin, ndir, best.distance)
+                                    if h.hit and (
+                                        h.distance < best.distance
+                                        or (h.distance == best.distance and h.body_id < best.body_id)
+                                    ):
+                                        best = h
+                                        best.fraction = h.distance / max_dist
+                        elif ch > 0:
+                            var te = t_enter[c]
+                            if te <= best.distance:
+                                child_idx[internal_cnt] = Int32(ch)
+                                child_t[internal_cnt] = te
+                                internal_cnt += 1
 
-            for i in range(internal_cnt):
-                if child_t[i] <= best.distance and sp < 96:
-                    stack_node[sp] = child_idx[i]
-                    stack_t[sp] = child_t[i]
-                    sp += 1
+                for i in range(1, internal_cnt):
+                    var ki = child_idx[i]
+                    var kt = child_t[i]
+                    var j = i - 1
+                    while j >= 0 and child_t[j] < kt:
+                        child_idx[j + 1] = child_idx[j]
+                        child_t[j + 1] = child_t[j]
+                        j -= 1
+                    child_idx[j + 1] = ki
+                    child_t[j + 1] = kt
+
+                for i in range(internal_cnt):
+                    if child_t[i] <= best.distance and sp < 96:
+                        stack_node[sp] = child_idx[i]
+                        stack_t[sp] = child_t[i]
+                        sp += 1
 
         return best^
 
@@ -6335,11 +6584,20 @@ struct PhysicsWorld(Resource, Movable):
 
             if self.water_enabled:
                 if b.shape == BODY_SHAPE_SPHERE:
-                    var bw = eval_sphere_buoyancy_drag(
-                        b.pos, b.radius, b.linear_vel, b.angular_vel,
-                        self.time_s, self.water_level, self.fluid_density, self.gravity,
-                        use_waves=self.water_use_waves,
-                    )
+                    var bw: BuoyancyWrench
+                    if self.shallow_water_enabled:
+                        var sw_s = self.shallow_water.sample_surface(b.pos.x, b.pos.z)
+                        bw = eval_sphere_buoyancy_drag(
+                            b.pos, b.radius, b.linear_vel - sw_s[2], b.angular_vel,
+                            self.time_s, sw_s[0], self.fluid_density, self.gravity,
+                            use_waves=False,
+                        )
+                    else:
+                        bw = eval_sphere_buoyancy_drag(
+                            b.pos, b.radius, b.linear_vel, b.angular_vel,
+                            self.time_s, self.water_level, self.fluid_density, self.gravity,
+                            use_waves=self.water_use_waves,
+                        )
                     if bw.submerged_fraction > Float32(0.0):
                         ext_f = ext_f + bw.force
                         ext_tau = ext_tau + bw.torque
@@ -6347,6 +6605,52 @@ struct PhysicsWorld(Resource, Movable):
                         cur_water_id = 0
                         cur_eta = bw.surface_eta
                         has_field = True
+                        if self.shallow_water_enabled and b.linear_vel.length_squared() > Float32(0.04):
+                            self.shallow_water.add_wake_impulse(b.pos.x, b.pos.z, b.linear_vel, max(Float32(0.5), b.radius), Float32(0.12))
+                elif b.shape == BODY_SHAPE_COMPOUND and b.shape_index >= 0 and b.shape_index < len(self.compounds):
+                    ref cmp = self.compounds[b.shape_index]
+                    var n_ch = len(cmp.children)
+                    var sub_sum = Float32(0.0)
+                    var eta_acc = self.water_level
+                    for ci in range(n_ch):
+                        ref ch = cmp.children[ci]
+                        var wp_wr = ch.world_pose(b.pos, b.rot)
+                        var wp = wp_wr[0]
+                        var wr = wp_wr[1]
+                        var rel_r = wp - b.pos
+                        var pt_v = b.linear_vel + b.angular_vel.cross(rel_r)
+                        var surf_y = self.water_level
+                        var flow_v = Vec3()
+                        if self.shallow_water_enabled:
+                            var sw_c = self.shallow_water.sample_surface(wp.x, wp.z)
+                            surf_y = sw_c[0]
+                            flow_v = sw_c[2]
+                        var ch_bw: BuoyancyWrench
+                        if ch.shape == COMPOUND_CHILD_SPHERE:
+                            ch_bw = eval_sphere_buoyancy_drag(
+                                wp, ch.radius, pt_v - flow_v, b.angular_vel,
+                                self.time_s, surf_y, self.fluid_density, self.gravity,
+                                use_waves=self.water_use_waves and not self.shallow_water_enabled,
+                            )
+                        else:
+                            var ch_he = Vec3(ch.radius, ch.half_height + ch.radius, ch.radius) if ch.shape == COMPOUND_CHILD_CAPSULE else ch.half_extents
+                            ch_bw = eval_box_buoyancy_drag(
+                                wp, wr, ch_he, pt_v - flow_v, b.angular_vel,
+                                self.time_s, surf_y, self.fluid_density, self.gravity,
+                                use_waves=self.water_use_waves and not self.shallow_water_enabled,
+                            )
+                        if ch_bw.submerged_fraction > Float32(0.0):
+                            ext_f = ext_f + ch_bw.force
+                            ext_tau = ext_tau + ch_bw.torque + rel_r.cross(ch_bw.force)
+                            sub_sum += ch_bw.submerged_fraction
+                            eta_acc = ch_bw.surface_eta
+                            has_field = True
+                    if n_ch > 0 and sub_sum > Float32(0.0):
+                        cur_submerged = min(Float32(1.0), sub_sum / Float32(n_ch))
+                        cur_water_id = 0
+                        cur_eta = eta_acc
+                        if self.shallow_water_enabled and b.linear_vel.length_squared() > Float32(0.04):
+                            self.shallow_water.add_wake_impulse(b.pos.x, b.pos.z, b.linear_vel, max(Float32(0.6), b.radius), Float32(0.12))
                 else:
                     var he_b = Vec3(b.radius, b.half_height + b.radius, b.radius) if b.shape == BODY_SHAPE_CAPSULE else b.half_extents
                     var bw = eval_box_buoyancy_drag(
@@ -6516,41 +6820,14 @@ struct PhysicsWorld(Resource, Movable):
                     sbodies.tvz[si] = tv.z
                 sbodies.arate[si] = min(MAX_FIELD_RATE, ang_drag_rate)
 
-        # 5b. Closed-loop substepped XPBD chains, meshes, tearable cloth/ropes, Neo-Hookean TetMeshes,
-        # Featherstone articulations, and 2D shallow-water heightfield
-        if len(self.xpbd_chains) > 0 or len(self.xpbd_meshes) > 0:
-            self._step_xpbd_post_sbodies(step_dt, row_to_solver, sbodies)
-        if len(self.tear_cloths) > 0 or len(self.tear_ropes) > 0 or len(self.tet_meshes) > 0:
-            var n_sub = max(1, min(16, self.settings.substeps))
-            var sub_h = step_dt / Float32(n_sub)
-            var empty_colliders = List[ChainCollider]()
-            var empty_atts = List[RigidAttachment]()
-            var wind_sample = self.force_world.wind_at(Vec3()) if (
-                len(self.force_world.wind.sources) > 0 or len(self.force_world.wind.vorticles) > 0
-            ) else Vec3()
-            for sub in range(n_sub):
-                var sub_t = Float32(sub) * sub_h
-                for ci in range(len(self.tear_cloths)):
-                    # Map persistent body_id -> solver_body on RigidAttachments
-                    for ri in range(len(self.tear_cloths[ci].rigid_attachments)):
-                        var bid = self.tear_cloths[ci].rigid_attachments[ri].body_id
-                        if bid >= 0:
-                            var slot = self.find_slot_by_id(bid)
-                            if slot >= 0 and slot < len(row_to_solver):
-                                self.tear_cloths[ci].rigid_attachments[ri].solver_body = row_to_solver[slot]
-                    _ = self.tear_cloths[ci].step_coupled_substep(sub_h, sub_t, wind_sample, empty_colliders, sbodies, 3)
-                for ri in range(len(self.tear_ropes)):
-                    _ = self.tear_ropes[ri].step_coupled_substep(sub_h, sub_t, wind_sample, empty_colliders, empty_atts, sbodies, 3)
-                for ti in range(len(self.tet_meshes)):
-                    for ai in range(len(self.tet_meshes[ti].attachments)):
-                        var bid = self.tet_meshes[ti].attachments[ai].body_id
-                        if bid >= 0:
-                            var slot = self.find_slot_by_id(bid)
-                            if slot >= 0 and slot < len(row_to_solver):
-                                self.tet_meshes[ti].attachments[ai].solver_body = row_to_solver[slot]
-                    self.tet_meshes[ti].step_substep(sub_h, sub_t, empty_colliders, sbodies, 3)
+        # 5b. 2D shallow-water heightfield, GPU wind mirror bake & Featherstone articulations
+        # (XPBD chains/meshes & tearable cloth/ropes/TetMeshes now execute COUPLED inside `_solve_impl`!)
+        if len(self.force_world.wind.sources) > 0 or len(self.force_world.wind.vorticles) > 0:
+            self.bake_wind_mirror()
         if self.shallow_water_enabled:
-            var wind_sw = self.force_world.wind_at(Vec3(self.shallow_water.origin_x, self.shallow_water.base_level, self.shallow_water.origin_z))
+            var sw_cx = self.shallow_water.origin_x + Float32(self.shallow_water.nx) * self.shallow_water.cell_size * Float32(0.5)
+            var sw_cz = self.shallow_water.origin_z + Float32(self.shallow_water.nz) * self.shallow_water.cell_size * Float32(0.5)
+            var wind_sw = self.force_world.wind_at(Vec3(sw_cx, self.shallow_water.base_level, sw_cz))
             self.shallow_water.step(step_dt, wind_sw, 2)
         if len(self.articulations) > 0:
             var grav_d = Vec3d(0.0, -Float64(self.gravity), 0.0)
@@ -6579,7 +6856,7 @@ struct PhysicsWorld(Resource, Movable):
                         var c_rad = Float32(col.radius)
                         var pad_v = Vec3(c_rad, c_rad, c_rad)
                         var cand_slots = self.overlap_aabb(c_pos - pad_v, c_pos + pad_v)
-                        if len(cand_slots) == 0 and len(self.broadphase_nodes) == 0:
+                        if len(cand_slots) == 0 and len(self.split_broadphase.static_nodes8) == 0 and len(self.split_broadphase.dynamic_nodes8) == 0:
                             for bs in range(len(self.bodies)):
                                 if self.bodies[bs].active:
                                     cand_slots.append(bs)
@@ -6903,7 +7180,45 @@ struct PhysicsWorld(Resource, Movable):
                 s6_sa.append(sa_idx)
                 s6_sb.append(sb_idx)
 
-        # 8. Solve soft contacts, joints & SixDofMotorJoints inside substeps (`h = dt / substeps`)
+        # 8. Solve soft contacts, joints, SixDofMotorJoints & coupled XPBD/deformables inside substeps (`h = dt / substeps`)
+        var has_xpbd_hook = (
+            len(self.xpbd_chains) > 0
+            or len(self.xpbd_meshes) > 0
+            or len(self.tear_cloths) > 0
+            or len(self.tear_ropes) > 0
+            or len(self.tet_meshes) > 0
+        )
+        var xpbd_attach_bodies = List[Int]()
+        if has_xpbd_hook:
+            for ci in range(len(self.xpbd_chains)):
+                if not self.xpbd_chains[ci].active:
+                    continue
+                for ai in range(len(self.xpbd_chains[ci].attachments)):
+                    var bid = self.xpbd_chains[ci].attachments[ai].body_id
+                    var sl = self.find_slot_by_id(bid)
+                    if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
+                        xpbd_attach_bodies.append(row_to_solver[sl])
+            for mi in range(len(self.xpbd_meshes)):
+                if not self.xpbd_meshes[mi].active:
+                    continue
+                for ai in range(len(self.xpbd_meshes[mi].attachments)):
+                    var bid = self.xpbd_meshes[mi].attachments[ai].body_id
+                    var sl = self.find_slot_by_id(bid)
+                    if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
+                        xpbd_attach_bodies.append(row_to_solver[sl])
+            for ci in range(len(self.tear_cloths)):
+                for ri in range(len(self.tear_cloths[ci].rigid_attachments)):
+                    var bid = self.tear_cloths[ci].rigid_attachments[ri].body_id
+                    var sl = self.find_slot_by_id(bid)
+                    if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
+                        xpbd_attach_bodies.append(row_to_solver[sl])
+            for ti in range(len(self.tet_meshes)):
+                for ai in range(len(self.tet_meshes[ti].attachments)):
+                    var bid = self.tet_meshes[ti].attachments[ai].body_id
+                    var sl = self.find_slot_by_id(bid)
+                    if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
+                        xpbd_attach_bodies.append(row_to_solver[sl])
+        var xpbd_ctx = _XpbdSubstepCtx(Int(Pointer(to=self)), Int(Pointer(to=row_to_solver)))
         var solve_res: SolveResult
         if len(s6_indices) == 0:
             solve_res = solve_with_workspace(
@@ -6916,6 +7231,10 @@ struct PhysicsWorld(Resource, Movable):
                 pool_address,
                 self.cpus,
                 self.solver_workspace,
+                _world_xpbd_substep_hook,
+                Int(Pointer(to=xpbd_ctx)),
+                has_xpbd_hook,
+                xpbd_attach_bodies,
             )
         else:
             solve_res = solve_with_six_dof_workspace(
@@ -6933,7 +7252,13 @@ struct PhysicsWorld(Resource, Movable):
                 pool_address,
                 self.cpus,
                 self.solver_workspace,
+                _world_xpbd_substep_hook,
+                Int(Pointer(to=xpbd_ctx)),
+                has_xpbd_hook,
+                xpbd_attach_bodies,
             )
+        _ = xpbd_ctx.world_addr
+        _ = len(row_to_solver)
 
         # 9. Write back integrated poses & velocities to bodies (post-CCD velocity already resolved in solver!)
         for si in range(len(awake_slots)):
@@ -7176,11 +7501,10 @@ struct PhysicsWorld(Resource, Movable):
         self._step_solver_manifolds = solver_manifolds^
         self._step_broken_s6 = broken_s6^
 
-        # 13. Refresh persisted `broadphase_nodes` to post-integration tight bounds for scene queries
-        #     O(N) bottom-up refit reuses the BVH8 built in step 3 instead of rebuilding a second SAH BVH8.
+        # 13. Refresh sole unified `split_broadphase` to post-integration tight bounds for scene queries
         if bp_res.cells > 0:
             self._refit_broadphase()
-        elif killed_any or len(self._step_awake_slots) > 0 or len(self.broadphase_nodes) == 0:
+        elif killed_any or len(self._step_awake_slots) > 0 or (len(self.split_broadphase.static_nodes8) == 0 and len(self.split_broadphase.dynamic_nodes8) == 0):
             self.rebuild_broadphase()
         sort_events(self.events)
 
@@ -7459,6 +7783,11 @@ struct PhysicsWorld(Resource, Movable):
             w.boolean(kp.active)
             w.u64(kp.owner_key)
 
+        # 9. Featherstone articulations (WORLD_BLOB_VERSION >= 6)
+        w.integer(len(self.articulations))
+        for ai in range(len(self.articulations)):
+            self.articulations[ai].serialize(w)
+
         w.end()
 
     def deserialize(mut self, mut r: BlobReader) raises:
@@ -7592,8 +7921,9 @@ struct PhysicsWorld(Resource, Movable):
         if n_joints < 0 or n_joints > (1 << 20) or n_joints > max(0, r.limit() - r.offset) // 12:
             raise Error("physics world blob: invalid joint count")
         self.joints.clear()
+        var j_ver = 3 if ver >= 6 else 2
         for _ in range(n_joints):
-            self.joints.append(Joint.deserialize(r))
+            self.joints.append(Joint.deserialize(r, j_ver))
 
         var n_s6 = r.integer()
         if n_s6 < 0 or n_s6 > (1 << 16) or n_s6 > max(0, r.limit() - r.offset) // 12:
@@ -7824,6 +8154,14 @@ struct PhysicsWorld(Resource, Movable):
                         CollisionFilter(kp_fc, kp_fm, kp_fg), kp_act, kp_own,
                     )
                 )
+
+        self.articulations.clear()
+        if ver >= 6:
+            var n_art = r.integer()
+            if r.failed or n_art < 0 or n_art > (1 << 14):
+                raise Error("physics world blob: invalid articulation count")
+            for _ in range(n_art):
+                self.articulations.append(FeatherstoneArticulation.deserialize(r))
 
         r.leave()
 

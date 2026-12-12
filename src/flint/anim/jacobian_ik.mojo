@@ -16,7 +16,7 @@ from std.collections import List
 from flint.anim.inertialize import quat_from_scaled_angle_axis, quat_to_scaled_angle_axis
 from flint.anim.pose import SkeletonInstance
 from flint.assets.model import NativeModel
-from flint.core.detmath import PI as _PI, det_acos, det_cos, det_sin, det_sqrt_f64
+from flint.core.detmath import PI as _PI, det_acos, det_atan2, det_cos, det_sin, det_sqrt_f64
 from flint.core.math import Quat, Vec3
 from flint.physics.poly_inertia import jacobi_eig3x3
 
@@ -432,7 +432,8 @@ def solve_two_hand_grip(
 
 @fieldwise_init
 struct JointConeLimit(Copyable, ImplicitlyCopyable, Movable):
-    """Per-joint swing-twist cone & twist-angle limit on a `SkeletonInstance` bone."""
+    """Unified per-joint swing-twist cone AND hinge constraint on a `SkeletonInstance` bone
+    (unifies `jacobian_ik` and `retarget_ik` joint limits)."""
     var bone_node: Int
     var twist_axis: Vec3
     var swing_x_rad: Float32
@@ -442,6 +443,10 @@ struct JointConeLimit(Copyable, ImplicitlyCopyable, Movable):
     var stiffness: Float32     # [0, 1): 0 = free, 0.8 = stiff spine/clavicle
     var rest_rot: Quat
     var mass_weight: Float32
+    var is_hinge: Bool
+    var hinge_axis: Vec3
+    var hinge_min_rad: Float32
+    var hinge_max_rad: Float32
 
     @staticmethod
     def make(
@@ -466,16 +471,63 @@ struct JointConeLimit(Copyable, ImplicitlyCopyable, Movable):
             stiffness=max(Float32(0.0), min(Float32(0.95), stiffness)),
             rest_rot=rest_rot.normalized(),
             mass_weight=max(Float32(0.0), mass_weight),
+            is_hinge=False,
+            hinge_axis=Vec3(1.0, 0.0, 0.0),
+            hinge_min_rad=Float32(0.0),
+            hinge_max_rad=Float32(2.6),
+        )
+
+    @staticmethod
+    def make_hinge(
+        bone_node: Int,
+        hinge_axis: Vec3,
+        hinge_min_deg: Float32 = 0.0,
+        hinge_max_deg: Float32 = 145.0,
+        stiffness: Float32 = 0.1,
+        rest_rot: Quat = Quat.identity(),
+        mass_weight: Float32 = 1.0,
+    ) -> Self:
+        var d2r = _PI / Float32(180.0)
+        var ax = hinge_axis.normalized()
+        return Self(
+            bone_node=bone_node,
+            twist_axis=ax,
+            swing_x_rad=Float32(0.02),
+            swing_z_rad=Float32(0.02),
+            twist_min_rad=hinge_min_deg * d2r,
+            twist_max_rad=hinge_max_deg * d2r,
+            stiffness=max(Float32(0.0), min(Float32(0.95), stiffness)),
+            rest_rot=rest_rot.normalized(),
+            mass_weight=max(Float32(0.0), mass_weight),
+            is_hinge=True,
+            hinge_axis=ax,
+            hinge_min_rad=hinge_min_deg * d2r,
+            hinge_max_rad=hinge_max_deg * d2r,
         )
 
 
 def clamp_swing_twist_cone(q_local: Quat, limit: JointConeLimit) -> Quat:
     """Clamps local rotation `q_local` relative to `limit.rest_rot` using exact
-    `detmath` swing-twist decomposition (`q_rel = q_swing * q_twist`)."""
+    `detmath` hinge projection (when `limit.is_hinge`) or swing-twist decomposition."""
     var rest_inv = limit.rest_rot.normalized().conjugate()
     var q_rel = (rest_inv * q_local.normalized()).normalized()
     if q_rel.w < Float32(0.0):
         q_rel = Quat(-q_rel.x, -q_rel.y, -q_rel.z, -q_rel.w)
+
+    if limit.is_hinge:
+        var hax = limit.hinge_axis.normalized()
+        var v = Vec3(q_rel.x, q_rel.y, q_rel.z)
+        var proj = hax * v.dot(hax)
+        var q_h = Quat(proj.x, proj.y, proj.z, q_rel.w)
+        var hl2 = q_h.length_squared()
+        if hl2 > Float32(1.0e-12):
+            var inv_h = Float32(1.0) / _det_sqrt(hl2)
+            q_h = Quat(q_h.x * inv_h, q_h.y * inv_h, q_h.z * inv_h, q_h.w * inv_h)
+        else:
+            q_h = Quat.identity()
+        var ang = quat_to_scaled_angle_axis(q_h).dot(hax)
+        var ang_c = max(limit.hinge_min_rad, min(limit.hinge_max_rad, ang))
+        return (limit.rest_rot.normalized() * quat_from_scaled_angle_axis(hax * ang_c)).normalized()
 
     var axis = limit.twist_axis.normalized()
     var v = Vec3(q_rel.x, q_rel.y, q_rel.z)
@@ -521,7 +573,7 @@ def clamp_swing_twist_cone(q_local: Quat, limit: JointConeLimit) -> Quat:
 
 @fieldwise_init
 struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
-    """6-DOF (position + orientation) + look-at effector task for `FullBodyIkSolver`."""
+    """6-DOF (position + orientation) + look-at + pole-vector hint effector task for `FullBodyIkSolver`."""
     var bone_node: Int
     var chain_root_node: Int   # -1: climb all the way to pelvis/root
     var target_pos: Vec3
@@ -532,6 +584,9 @@ struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
     var look_target: Vec3
     var look_weight: Float32
     var is_foot: Bool          # grounded foot anchor (informs CoM & pelvis support)
+    var has_pole: Bool
+    var pole_pos: Vec3
+    var pole_weight: Float32
 
     @staticmethod
     def position_rot(
@@ -542,6 +597,9 @@ struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
         rot_weight: Float32 = 0.0,
         chain_root_node: Int = -1,
         is_foot: Bool = False,
+        has_pole: Bool = False,
+        pole_pos: Vec3 = Vec3(),
+        pole_weight: Float32 = 0.35,
     ) -> Self:
         return Self(
             bone_node=bone_node,
@@ -554,6 +612,9 @@ struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
             look_target=Vec3(),
             look_weight=Float32(0.0),
             is_foot=is_foot,
+            has_pole=has_pole,
+            pole_pos=pole_pos,
+            pole_weight=pole_weight,
         )
 
     @staticmethod
@@ -575,7 +636,37 @@ struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
             look_target=look_target,
             look_weight=look_weight,
             is_foot=False,
+            has_pole=False,
+            pole_pos=Vec3(),
+            pole_weight=Float32(0.0),
         )
+
+
+def _solve_spd_6x6(mut a: Array[Float32, 36], b: Array[Float32, 6]) -> Array[Float32, 6]:
+    """Exact stack-allocated 6x6 Cholesky solver for coupled 6-DOF DLS `(J W^-1 J^T + lambda^2 I) y = e`."""
+    var l = Array[Float32, 36](fill=Float32(0.0))
+    for i in range(6):
+        for j in range(i + 1):
+            var s = a[i * 6 + j]
+            for k in range(j):
+                s -= l[i * 6 + k] * l[j * 6 + k]
+            if i == j:
+                l[i * 6 + j] = _det_sqrt(max(Float32(1.0e-10), s))
+            else:
+                l[i * 6 + j] = s / max(Float32(1.0e-7), l[j * 6 + j])
+    var z = Array[Float32, 6](fill=Float32(0.0))
+    for i in range(6):
+        var s = b[i]
+        for k in range(i):
+            s -= l[i * 6 + k] * z[k]
+        z[i] = s / max(Float32(1.0e-7), l[i * 6 + i])
+    var x = Array[Float32, 6](fill=Float32(0.0))
+    for i in range(5, -1, -1):
+        var s = z[i]
+        for k in range(i + 1, 6):
+            s -= l[k * 6 + i] * x[k]
+        x[i] = s / max(Float32(1.0e-7), l[i * 6 + i])
+    return x^
 
 
 @fieldwise_init
@@ -759,47 +850,23 @@ struct FullBodyIkSolver(Copyable, Movable):
                         break
                     cur = skel.parents[cur]
 
-                # Position task (3-DOF) via damped least-squares / Jacobian transpose
-                if eff.pos_weight > Float32(0.0) and chain_len > 0:
-                    var e_pos = eff.target_pos - end_pos
-                    var pe_len = e_pos.length()
-                    if pe_len > iter_pos_err:
-                        iter_pos_err = pe_len
-                    if pe_len > tol * Float32(0.25):
-                        var denom = lam2
-                        for ci in range(chain_len):
-                            var jn = self._scratch_ancestors[ci]
-                            var r_vec = end_pos - skel.global_position(jn)
-                            var comp = Float32(1.0) - self.bone_stiffness[jn]
-                            denom += comp * r_vec.length_squared()
-                        var alpha = eff.pos_weight / max(Float32(1.0e-5), denom)
-                        for ci in range(chain_len):
-                            var jn = self._scratch_ancestors[ci]
-                            var r_vec = end_pos - skel.global_position(jn)
-                            var comp = Float32(1.0) - self.bone_stiffness[jn]
-                            var d_omega_w = r_vec.cross(e_pos) * (alpha * comp)
-                            self._scratch_rot_acc[jn] = self._scratch_rot_acc[jn] + d_omega_w
-                            self._scratch_rot_w[jn] += eff.pos_weight
+                # Coupled 6-DOF Damped Least-Squares (exact 6x6 Cholesky on J W^-1 J^T + lambda^2 I)
+                # coupling position (rows 0..2) and orientation/look-at (rows 3..5) across the full chain
+                var e_pos = eff.target_pos - end_pos if eff.pos_weight > Float32(0.0) else Vec3()
+                var pe_len = e_pos.length() if eff.pos_weight > Float32(0.0) else Float32(0.0)
+                if pe_len > iter_pos_err:
+                    iter_pos_err = pe_len
 
-                # Orientation task (3-DOF -> 6-DOF total when combined with pos_weight)
+                var e_ang = Vec3()
+                var ang_w = Float32(0.0)
                 if eff.rot_weight > Float32(0.0):
                     var dq_err = (eff.target_rot.normalized() * end_rot.conjugate()).normalized()
                     var ang_err = quat_to_scaled_angle_axis(dq_err)
                     var re_len = ang_err.length()
                     if re_len > iter_rot_err:
                         iter_rot_err = re_len
-                    if re_len > tol:
-                        # Apply primarily to end bone + distribute softly to immediate parent
-                        var end_comp = Float32(1.0) - self.bone_stiffness[eb]
-                        self._scratch_rot_acc[eb] = self._scratch_rot_acc[eb] + ang_err * (Float32(0.65) * eff.rot_weight * end_comp)
-                        self._scratch_rot_w[eb] += eff.rot_weight
-                        if chain_len > 0:
-                            var p0 = self._scratch_ancestors[0]
-                            var p_comp = Float32(1.0) - self.bone_stiffness[p0]
-                            self._scratch_rot_acc[p0] = self._scratch_rot_acc[p0] + ang_err * (Float32(0.25) * eff.rot_weight * p_comp)
-                            self._scratch_rot_w[p0] += eff.rot_weight * Float32(0.5)
-
-                # Look-at task (aiming `look_axis_local` toward `look_target`)
+                    e_ang = e_ang + ang_err * eff.rot_weight
+                    ang_w += eff.rot_weight
                 if eff.look_weight > Float32(0.0):
                     var cur_dir = end_rot.rotate(eff.look_axis_local).normalized()
                     var want_v = eff.look_target - end_pos
@@ -813,14 +880,90 @@ struct FullBodyIkSolver(Copyable, Movable):
                         var cross_d = cur_dir.cross(want_dir)
                         var cl = cross_d.length()
                         if cl > Float32(1.0e-6):
-                            var look_w = (cross_d * (ang_l / cl)) * (Float32(0.55) * eff.look_weight)
-                            self._scratch_rot_acc[eb] = self._scratch_rot_acc[eb] + look_w
-                            self._scratch_rot_w[eb] += eff.look_weight
-                            if chain_len > 0:
-                                var p_spine = self._scratch_ancestors[0]
-                                var sp_comp = Float32(1.0) - self.bone_stiffness[p_spine]
-                                self._scratch_rot_acc[p_spine] = self._scratch_rot_acc[p_spine] + look_w * (Float32(0.35) * sp_comp)
-                                self._scratch_rot_w[p_spine] += eff.look_weight * Float32(0.35)
+                            e_ang = e_ang + (cross_d * (ang_l / cl)) * eff.look_weight
+                            ang_w += eff.look_weight
+
+                if (eff.pos_weight > Float32(0.0) and pe_len > tol * Float32(0.25)) or (ang_w > Float32(0.0) and e_ang.length() > tol * Float32(0.5)):
+                    var pw = max(Float32(0.0), eff.pos_weight)
+                    var rw_eff = max(Float32(0.0), ang_w)
+                    var a6 = Array[Float32, 36](fill=Float32(0.0))
+                    for d in range(6):
+                        a6[d * 6 + d] = lam2 + Float32(1.0e-5)
+                    # Include end bone (for pure orientation/look-at) + all chain ancestors
+                    for ci in range(-1, chain_len):
+                        var jn = eb if ci < 0 else self._scratch_ancestors[ci]
+                        var comp = Float32(1.0) - self.bone_stiffness[jn]
+                        if comp <= Float32(1.0e-5):
+                            continue
+                        var r_vec = Vec3() if ci < 0 else (end_pos - skel.global_position(jn))
+                        # For 3-DOF world rotation d_omega at joint jn:
+                        #   J_p = -[r]_x = [[0, rz, -ry], [-rz, 0, rx], [ry, -rx, 0]] (scaled by pw)
+                        #   J_r = I_3 (scaled by rw_eff)
+                        # Accumulate comp * J_j * J_j^T into 6x6 SPD matrix a6:
+                        var rx = r_vec.x; var ry = r_vec.y; var rz = r_vec.z
+                        var cp2 = comp * pw * pw
+                        var cr2 = comp * rw_eff * rw_eff
+                        var cpr = comp * pw * rw_eff
+                        if pw > Float32(0.0) and ci >= 0:
+                            a6[0 * 6 + 0] += cp2 * (ry * ry + rz * rz)
+                            a6[1 * 6 + 1] += cp2 * (rx * rx + rz * rz)
+                            a6[2 * 6 + 2] += cp2 * (rx * rx + ry * ry)
+                            a6[0 * 6 + 1] -= cp2 * (rx * ry)
+                            a6[1 * 6 + 0] -= cp2 * (rx * ry)
+                            a6[0 * 6 + 2] -= cp2 * (rx * rz)
+                            a6[2 * 6 + 0] -= cp2 * (rx * rz)
+                            a6[1 * 6 + 2] -= cp2 * (ry * rz)
+                            a6[2 * 6 + 1] -= cp2 * (ry * rz)
+                        if rw_eff > Float32(0.0):
+                            a6[3 * 6 + 3] += cr2
+                            a6[4 * 6 + 4] += cr2
+                            a6[5 * 6 + 5] += cr2
+                        if pw > Float32(0.0) and rw_eff > Float32(0.0) and ci >= 0:
+                            # J_p * J_r^T = -[r]_x
+                            a6[0 * 6 + 4] += cpr * rz; a6[4 * 6 + 0] += cpr * rz
+                            a6[0 * 6 + 5] -= cpr * ry; a6[5 * 6 + 0] -= cpr * ry
+                            a6[1 * 6 + 3] -= cpr * rz; a6[3 * 6 + 1] -= cpr * rz
+                            a6[1 * 6 + 5] += cpr * rx; a6[5 * 6 + 1] += cpr * rx
+                            a6[2 * 6 + 3] += cpr * ry; a6[3 * 6 + 2] += cpr * ry
+                            a6[2 * 6 + 4] -= cpr * rx; a6[4 * 6 + 2] -= cpr * rx
+
+                    var rhs = Array[Float32, 6](fill=Float32(0.0))
+                    rhs[0] = e_pos.x * pw; rhs[1] = e_pos.y * pw; rhs[2] = e_pos.z * pw
+                    rhs[3] = e_ang.x; rhs[4] = e_ang.y; rhs[5] = e_ang.z
+                    var y6 = _solve_spd_6x6(a6, rhs)
+                    var yp = Vec3(y6[0], y6[1], y6[2]) * pw
+                    var yr = Vec3(y6[3], y6[4], y6[5]) * rw_eff
+                    var task_w = max(pw, rw_eff)
+                    for ci in range(-1, chain_len):
+                        var jn = eb if ci < 0 else self._scratch_ancestors[ci]
+                        var comp = Float32(1.0) - self.bone_stiffness[jn]
+                        if comp <= Float32(1.0e-5):
+                            continue
+                        var r_vec = Vec3() if ci < 0 else (end_pos - skel.global_position(jn))
+                        # d_omega_j = comp * (J_p^T * y_p + J_r^T * y_r) = comp * (r x y_p + y_r)
+                        var d_omega = (r_vec.cross(yp) + yr) * comp
+                        self._scratch_rot_acc[jn] = self._scratch_rot_acc[jn] + d_omega
+                        self._scratch_rot_w[jn] += task_w
+
+                # Per-chain pole-vector swivel hint (aligns mid-joint bend plane toward `eff.pole_pos`)
+                if eff.has_pole and eff.pole_weight > Float32(0.0) and chain_len >= 2:
+                    var mid_node = self._scratch_ancestors[0]
+                    var root_node = self._scratch_ancestors[chain_len - 1]
+                    var p_root = skel.global_position(root_node)
+                    var p_mid = skel.global_position(mid_node)
+                    var axis_re = end_pos - p_root
+                    var al = axis_re.length()
+                    if al > Float32(1.0e-4):
+                        var n_re = axis_re * (Float32(1.0) / al)
+                        var cur_b = (p_mid - p_root) - n_re * (p_mid - p_root).dot(n_re)
+                        var want_b = (eff.pole_pos - p_root) - n_re * (eff.pole_pos - p_root).dot(n_re)
+                        if cur_b.length_squared() > Float32(1.0e-6) and want_b.length_squared() > Float32(1.0e-6):
+                            var cb = cur_b.normalized()
+                            var wb = want_b.normalized()
+                            var ang_p = det_atan2(cb.cross(wb).dot(n_re), cb.dot(wb))
+                            var sw_comp = Float32(1.0) - self.bone_stiffness[root_node]
+                            self._scratch_rot_acc[root_node] = self._scratch_rot_acc[root_node] + n_re * (ang_p * eff.pole_weight * Float32(0.5) * sw_comp)
+                            self._scratch_rot_w[root_node] += eff.pole_weight * Float32(0.5)
 
             if iter_pos_err <= tol and iter_rot_err <= tol * Float32(2.0):
                 break

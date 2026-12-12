@@ -55,7 +55,7 @@ comptime JOINT_REVOLUTE: Int = 2
 comptime JOINT_PRISMATIC: Int = 3
 comptime JOINT_DISTANCE: Int = 4
 comptime JOINT_SWING_TWIST: Int = 5
-comptime JOINT_BLOB_VERSION: Int = 2  # SOLV v2: the 2.12 fields follow the 2.2 ones
+comptime JOINT_BLOB_VERSION: Int = 3  # SOLV v3: includes v5/v6 robotics drive, armature & friction fields
 
 
 def joint_kind_name(kind: Int) -> String:
@@ -258,6 +258,22 @@ struct Joint(Copyable, ImplicitlyCopyable, Movable):
         out.f32(self.lower_impulse)
         out.f32(self.upper_impulse)
         out.f32(self.swing_impulse)
+        # v3: robotics-grade drive, armature, friction & revolute actuator state
+        out.f32(self.armature)
+        out.f32(self.coulomb_friction)
+        out.f32(self.friction_impulse)
+        out.f32(self.motor_target)
+        out.f32(self.motor_stiffness)
+        out.f32(self.motor_damping)
+        out.boolean(self.enable_drive)
+        out.f32(self.drive_target)
+        out.f32(self.drive_velocity)
+        out.f32(self.drive_kp)
+        out.f32(self.drive_kd)
+        out.f32(self.drive_max_torque)
+        out.f32(self.friction_torque)
+        out.f32(self.rotor_speed)
+        out.f32(self.drive_impulse)
 
     @staticmethod
     def deserialize(mut input: BlobReader, version: Int = JOINT_BLOB_VERSION) raises -> Joint:
@@ -298,6 +314,22 @@ struct Joint(Copyable, ImplicitlyCopyable, Movable):
             j.lower_impulse = input.f32()
             j.upper_impulse = input.f32()
             j.swing_impulse = input.f32()
+        if version >= 3:
+            j.armature = input.f32()
+            j.coulomb_friction = input.f32()
+            j.friction_impulse = input.f32()
+            j.motor_target = input.f32()
+            j.motor_stiffness = input.f32()
+            j.motor_damping = input.f32()
+            j.enable_drive = input.boolean()
+            j.drive_target = input.f32()
+            j.drive_velocity = input.f32()
+            j.drive_kp = input.f32()
+            j.drive_kd = input.f32()
+            j.drive_max_torque = input.f32()
+            j.friction_torque = input.f32()
+            j.rotor_speed = input.f32()
+            j.drive_impulse = input.f32()
         if input.failed:
             raise Error("solver blob: truncated Joint")
         if j.kind < JOINT_WELD or j.kind > JOINT_SWING_TWIST:
