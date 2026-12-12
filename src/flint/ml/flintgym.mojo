@@ -2008,7 +2008,7 @@ struct PpoAmpTrainer(Movable):
 comptime GYM_V2_NUM_LIMBS: Int = 15   # Pelvis, Spine, Chest, Head, L/R Arm+ForeArm, L/R Thigh+Shin+Foot, Guide
 comptime GYM_V2_ACT_DIM: Int = 15     # 15 active-PD articulated joint motors
 comptime GYM_V2_OBS_DIM: Int = 48     # h, vel3, quat4, angvel3, 15*j_ang, 15*j_vel, 4*contacts, 3*target = 48
-comptime GYM_V2_3DOF_OBS_DIM: Int = 108  # 48D base obs + 15*4 3-DOF sin/cos/vel/delta joint features = 108
+comptime GYM_V2_3DOF_OBS_DIM: Int = 11 + GYM_V2_NUM_LIMBS * 6 + 7  # 11 root + 45 rotvec + 45 angvel + 7 aux = 108 (1:1 AmpSomaBridge)
 comptime GYM_V2_HIDDEN: Int = 64      # Tensor-Core `mma` 16x8x16 aligned
 comptime GYM_V2_AAA_INSTANCE_WORDS: Int = 40  # Exact `BIND_AAA_INSTANCES` 160-byte stride
 
@@ -2659,25 +2659,64 @@ struct BatchedArticulatedWorld(Movable):
         return _dptr(self.d_done.value())
 
     def extract_obs_3dof(self, env: Int) -> List[Float32]:
-        """Extracts extended 108-dim (`GYM_V2_3DOF_OBS_DIM`) articulated observation for `env`
-        combining the 48D base state with 15x4 per-joint 3-DOF sin/cos/velocity/delta features."""
+        """Extracts native 108-dim (`GYM_V2_3DOF_OBS_DIM`) heading-local 3-DOF AMP observation
+        matching `AmpSomaBridge.from_mb_clip_3dof` 1:1:
+          `[0..10]`   11 root features (h, vel3*0.25, quat4, angvel3*0.2)
+          `[11..55]`  15*3 joint rotation vectors `(rx, ry, rz)`
+          `[56..100]` 15*3 joint angular velocities `(wx, wy, wz) * 0.1`
+          `[101..107]` 4 contacts + `fwd_spd*0.25`, `upright`, `1.0`."""
         var out = List[Float32](length=GYM_V2_3DOF_OBS_DIM, fill=Float32(0.0))
         if env < 0 or env >= self.num_envs:
             return out^
         var ob = env * GYM_V2_OBS_DIM
-        for k in range(GYM_V2_OBS_DIM):
+        # 1. Heading-local root [0..10]
+        for k in range(11):
             out[k] = self.obs[ob + k]
+        # 2. 15*3 joint rotvecs [11..55] & 15*3 joint angvels [56..100]
         var jb = env * GYM_V2_NUM_LIMBS
-        var inv_dt = Float32(1.0) / max(Float32(1.0e-4), self.dt)
+        var base_q = 11
+        var base_w = 11 + GYM_V2_NUM_LIMBS * 3
         for j in range(GYM_V2_NUM_LIMBS):
-            var a = self.j_ang[jb + j]
-            var pa = self.prev_j_ang[jb + j]
-            var v = self.j_vel[jb + j]
-            var dst = GYM_V2_OBS_DIM + j * 4
-            out[dst + 0] = sin(a)
-            out[dst + 1] = cos(a)
-            out[dst + 2] = _clamp(v * Float32(0.1), Float32(-4.0), Float32(4.0))
-            out[dst + 3] = _clamp((a - pa) * inv_dt * Float32(0.1), Float32(-4.0), Float32(4.0))
+            var a = _clamp(self.j_ang[jb + j], Float32(-3.15), Float32(3.15))
+            var w = _clamp(self.j_vel[jb + j] * Float32(0.1), Float32(-4.0), Float32(4.0))
+            if j == 0:
+                # Root limb carries pelvis angular state matching AmpSomaBridge j==0
+                out[base_q + 0] = _clamp(self.qx[env] * Float32(2.0), Float32(-3.15), Float32(3.15))
+                out[base_q + 1] = _clamp(self.qy[env] * Float32(2.0), Float32(-3.15), Float32(3.15))
+                out[base_q + 2] = _clamp(self.qz[env] * Float32(2.0), Float32(-3.15), Float32(3.15))
+                out[base_w + 0] = _clamp(self.wx[env] * Float32(0.1), Float32(-4.0), Float32(4.0))
+                out[base_w + 1] = _clamp(self.wy[env] * Float32(0.1), Float32(-4.0), Float32(4.0))
+                out[base_w + 2] = _clamp(self.wz[env] * Float32(0.1), Float32(-4.0), Float32(4.0))
+            else:
+                # Primary flexion/hinge axis in X (consistent with SOMA joint axis mapping)
+                out[base_q + j * 3 + 0] = a
+                out[base_q + j * 3 + 1] = Float32(0.0)
+                out[base_q + j * 3 + 2] = Float32(0.0)
+                out[base_w + j * 3 + 0] = w
+                out[base_w + j * 3 + 1] = Float32(0.0)
+                out[base_w + j * 3 + 2] = Float32(0.0)
+        # 3. 7 tail aux features [101..107]: 4 contacts, fwd_spd*0.25, upright, 1.0
+        var tail = 11 + GYM_V2_NUM_LIMBS * 6
+        out[tail + 0] = self.obs[ob + 41]
+        out[tail + 1] = self.obs[ob + 42]
+        out[tail + 2] = self.obs[ob + 43]
+        out[tail + 3] = self.obs[ob + 44]
+        var fwd_spd = sqrt(self.vx[env] * self.vx[env] + self.vz[env] * self.vz[env])
+        var qx = self.qx[env]
+        var qz = self.qz[env]
+        var upright = _clamp(Float32(1.0) - Float32(2.0) * (qx * qx + qz * qz), Float32(0.0), Float32(1.0))
+        out[tail + 4] = _clamp(fwd_spd * Float32(0.25), Float32(0.0), Float32(4.0))
+        out[tail + 5] = upright
+        out[tail + 6] = Float32(1.0)
+        return out^
+
+    def extract_all_obs_3dof(self) -> List[Float32]:
+        """Pack native 108-dim (`GYM_V2_3DOF_OBS_DIM`) observations for all environments."""
+        var out = List[Float32](capacity=self.num_envs * GYM_V2_3DOF_OBS_DIM)
+        for e in range(self.num_envs):
+            var o = self.extract_obs_3dof(e)
+            for k in range(GYM_V2_3DOF_OBS_DIM):
+                out.append(o[k])
         return out^
 
     def step_gpu_resident(mut self, d_actions: FP, sync: Bool = False) raises:
@@ -4127,6 +4166,270 @@ struct GpuBatchedPhysicsWorld(Movable):
     def limb_world_quaternion(self, env: Int, limb: Int) -> Tuple[Float32, Float32, Float32, Float32]:
         var b = (env * BATCH_MB_LIMBS + limb) * 4
         return (self.limb_quat[b + 0], self.limb_quat[b + 1], self.limb_quat[b + 2], self.limb_quat[b + 3])
+
+
+def _step_gpu_featherstone_sdf_env(
+    env: Int,
+    num_dofs: Int,
+    dt: Float32,
+    substeps: Int,
+    num_colliders: Int,
+    colliders: FP,      # [num_colliders * BATCH_COL_STRIDE]
+    parent_idx: FP,     # [num_dofs] (float-encoded parent link index, -1 for root)
+    link_len: FP,       # [num_dofs]
+    link_mass: FP,      # [num_dofs]
+    joint_kp: FP,       # [num_dofs]
+    joint_kd: FP,       # [num_dofs]
+    q: FP,              # [N_ENVS * num_dofs]
+    qd: FP,             # [N_ENVS * num_dofs]
+    actions: FP,        # [N_ENVS * num_dofs]
+    link_pos: FP,       # [N_ENVS * num_dofs * 3]
+    contact_cnt: FP,    # [N_ENVS]
+):
+    """Generalized arbitrary-DOF Featherstone articulated chain/tree forward kinematics +
+    PD torque actuation + `BatchedColliderSpec` SDF contact solver (single-source CPU/GPU)."""
+    var sub_dt = dt / Float32(max(1, substeps))
+    var base = env * num_dofs
+    var pbase = env * num_dofs * 3
+    var contacts = Float32(0.0)
+    var g = Float32(9.81)
+
+    for _ in range(max(1, substeps)):
+        # 1. Forward kinematics along topological parent order + SDF contact evaluation per link
+        var cum_ang_buf = Float32(0.0)
+        for j in range(num_dofs):
+            var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
+            var qj = q.unsafe_offset(base + j).unsafe_load()
+            var qdj = qd.unsafe_offset(base + j).unsafe_load()
+            var act = _clamp(actions.unsafe_offset(base + j).unsafe_load(), Float32(-2.0), Float32(2.0))
+            var kp = joint_kp.unsafe_offset(j).unsafe_load()
+            var kd = joint_kd.unsafe_offset(j).unsafe_load()
+            var ll = max(Float32(0.05), link_len.unsafe_offset(j).unsafe_load())
+            var lm = max(Float32(0.05), link_mass.unsafe_offset(j).unsafe_load())
+            var inv_i = Float32(1.0) / max(Float32(1.0e-3), lm * ll * ll * Float32(0.333333))
+
+            var px = Float32(0.0)
+            var py = Float32(0.95)
+            var pz = Float32(0.0)
+            if par >= 0 and par < j:
+                px = link_pos.unsafe_offset(pbase + par * 3 + 0).unsafe_load()
+                py = link_pos.unsafe_offset(pbase + par * 3 + 1).unsafe_load()
+                pz = link_pos.unsafe_offset(pbase + par * 3 + 2).unsafe_load()
+                cum_ang_buf += qj
+            else:
+                cum_ang_buf = qj
+
+            var ex = px + ll * sin(cum_ang_buf)
+            var ey = py - ll * cos(cum_ang_buf)
+            var ez = pz
+
+            # Generalized torque: PD motor + gravity moment + SDF contact penalty torque
+            var tau = kp * (act - qj) - kd * qdj - lm * g * ll * Float32(0.5) * sin(cum_ang_buf)
+            for ci in range(num_colliders):
+                var sdf = _batched_collider_sdf(colliders, ci, ex, ey, ez)
+                var pen = Float32(0.04) - sdf[0]
+                if pen > Float32(0.0):
+                    contacts += Float32(1.0)
+                    var fn_mag = Float32(180.0) * pen
+                    var nx = sdf[1]; var ny = sdf[2]
+                    # Moment arm r x F in XY plane: (ex-px)*ny - (ey-py)*nx
+                    var lever = (ex - px) * ny - (ey - py) * nx
+                    tau += lever * fn_mag - sdf[4] * Float32(8.0) * qdj * pen
+            var qdd = _clamp(tau * inv_i, Float32(-120.0), Float32(120.0))
+            qdj = _clamp(qdj + qdd * sub_dt, Float32(-25.0), Float32(25.0))
+            qj = _clamp(qj + qdj * sub_dt, Float32(-3.14), Float32(3.14))
+            q.unsafe_offset(base + j).unsafe_store(qj)
+            qd.unsafe_offset(base + j).unsafe_store(qdj)
+            link_pos.unsafe_offset(pbase + j * 3 + 0).unsafe_store(ex)
+            link_pos.unsafe_offset(pbase + j * 3 + 1).unsafe_store(ey)
+            link_pos.unsafe_offset(pbase + j * 3 + 2).unsafe_store(ez)
+
+    contact_cnt.unsafe_offset(env).unsafe_store(contacts)
+
+
+def _flintgym_featherstone_sdf_gpu_kernel(
+    num_envs: Int32,
+    num_dofs: Int32,
+    dt: Float32,
+    substeps: Int32,
+    num_colliders: Int32,
+    colliders: FP,
+    parent_idx: FP,
+    link_len: FP,
+    link_mass: FP,
+    joint_kp: FP,
+    joint_kd: FP,
+    q: FP,
+    qd: FP,
+    actions: FP,
+    link_pos: FP,
+    contact_cnt: FP,
+):
+    var env = Int(global_idx.x)
+    if env >= Int(num_envs):
+        return
+    _step_gpu_featherstone_sdf_env(
+        env, Int(num_dofs), dt, Int(substeps), Int(num_colliders),
+        colliders, parent_idx, link_len, link_mass, joint_kp, joint_kd,
+        q, qd, actions, link_pos, contact_cnt,
+    )
+
+
+struct GpuFeatherstoneBatchedWorld(Movable):
+    """Generalized arbitrary-DOF GPU `FeatherstoneArticulation` + `BatchedColliderSpec` SDF world."""
+
+    var num_envs: Int
+    var num_dofs: Int
+    var dt: Float32
+    var substeps: Int
+    var num_colliders: Int
+    var colliders_packed: List[Float32]
+    var parent_idx: List[Float32]
+    var link_len: List[Float32]
+    var link_mass: List[Float32]
+    var joint_kp: List[Float32]
+    var joint_kd: List[Float32]
+    var q: List[Float32]
+    var qd: List[Float32]
+    var link_pos: List[Float32]
+    var contact_cnt: List[Float32]
+    var gpu_ctx: Optional[DeviceContext]
+    var gpu_ready: Bool
+    var d_cols: Optional[DeviceBuffer[DType.float32]]
+    var d_par: Optional[DeviceBuffer[DType.float32]]
+    var d_len: Optional[DeviceBuffer[DType.float32]]
+    var d_mass: Optional[DeviceBuffer[DType.float32]]
+    var d_kp: Optional[DeviceBuffer[DType.float32]]
+    var d_kd: Optional[DeviceBuffer[DType.float32]]
+    var d_q: Optional[DeviceBuffer[DType.float32]]
+    var d_qd: Optional[DeviceBuffer[DType.float32]]
+    var d_lpos: Optional[DeviceBuffer[DType.float32]]
+    var d_cc: Optional[DeviceBuffer[DType.float32]]
+    var total_env_steps: Int
+
+    def __init__(
+        out self,
+        num_envs: Int,
+        num_dofs: Int,
+        colliders: List[BatchedColliderSpec],
+        dt: Float32 = 1.0 / 60.0,
+        substeps: Int = 4,
+    ):
+        var ne = max(1, num_envs)
+        var nd = max(1, num_dofs)
+        self.num_envs = ne
+        self.num_dofs = nd
+        self.dt = dt
+        self.substeps = max(1, substeps)
+        self.num_colliders = len(colliders)
+        self.colliders_packed = List[Float32](capacity=max(1, len(colliders)) * BATCH_COL_STRIDE)
+        if len(colliders) == 0:
+            self.colliders_packed.extend([Float32(0.0), 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.85])
+            self.num_colliders = 1
+        else:
+            for ci in range(len(colliders)):
+                ref c = colliders[ci]
+                self.colliders_packed.extend([Float32(c.kind), c.cx, c.cy, c.cz, c.hx, c.hy, c.hz, c.friction])
+        self.parent_idx = List[Float32](capacity=nd)
+        self.link_len = List[Float32](length=nd, fill=Float32(0.35))
+        self.link_mass = List[Float32](length=nd, fill=Float32(1.5))
+        self.joint_kp = List[Float32](length=nd, fill=Float32(40.0))
+        self.joint_kd = List[Float32](length=nd, fill=Float32(4.0))
+        for j in range(nd):
+            self.parent_idx.append(Float32(j - 1))
+        self.q = List[Float32](length=ne * nd, fill=Float32(0.0))
+        self.qd = List[Float32](length=ne * nd, fill=Float32(0.0))
+        self.link_pos = List[Float32](length=ne * nd * 3, fill=Float32(0.0))
+        self.contact_cnt = List[Float32](length=ne, fill=Float32(0.0))
+        self.gpu_ctx = None
+        self.gpu_ready = False
+        self.d_cols = None; self.d_par = None; self.d_len = None; self.d_mass = None
+        self.d_kp = None; self.d_kd = None; self.d_q = None; self.d_qd = None
+        self.d_lpos = None; self.d_cc = None
+        self.total_env_steps = 0
+
+    @staticmethod
+    def from_featherstone(
+        art: FeatherstoneArticulation,
+        colliders: List[BatchedColliderSpec],
+        num_envs: Int = 64,
+        dt: Float32 = 1.0 / 60.0,
+        substeps: Int = 4,
+    ) -> GpuFeatherstoneBatchedWorld:
+        """Compiles any arbitrary-DOF `FeatherstoneArticulation` + `BatchedColliderSpec`s into a GPU world."""
+        var nd = max(1, len(art.links))
+        var w = GpuFeatherstoneBatchedWorld(num_envs, nd, colliders, dt, substeps)
+        for j in range(len(art.links)):
+            ref lk = art.links[j]
+            w.parent_idx[j] = Float32(lk.parent)
+            var l_off = lk.parent_to_joint.length()
+            w.link_len[j] = Float32(l_off) if l_off > 0.05 else Float32(0.35)
+            w.link_mass[j] = Float32(max(0.1, lk.mass))
+            w.joint_kp[j] = Float32(lk.motor_kp if lk.motor_kp > 0.0 else 40.0)
+            w.joint_kd[j] = Float32(lk.motor_kd if lk.motor_kd > 0.0 else 4.0)
+        return w^
+
+    def step_cpu(mut self, actions: List[Float32]):
+        var p_cols = FP(unsafe_from_address=Int(self.colliders_packed.unsafe_ptr()))
+        var p_par = FP(unsafe_from_address=Int(self.parent_idx.unsafe_ptr()))
+        var p_len = FP(unsafe_from_address=Int(self.link_len.unsafe_ptr()))
+        var p_mass = FP(unsafe_from_address=Int(self.link_mass.unsafe_ptr()))
+        var p_kp = FP(unsafe_from_address=Int(self.joint_kp.unsafe_ptr()))
+        var p_kd = FP(unsafe_from_address=Int(self.joint_kd.unsafe_ptr()))
+        var p_q = FP(unsafe_from_address=Int(self.q.unsafe_ptr()))
+        var p_qd = FP(unsafe_from_address=Int(self.qd.unsafe_ptr()))
+        var p_act = FP(unsafe_from_address=Int(actions.unsafe_ptr()))
+        var p_lp = FP(unsafe_from_address=Int(self.link_pos.unsafe_ptr()))
+        var p_cc = FP(unsafe_from_address=Int(self.contact_cnt.unsafe_ptr()))
+        for e in range(self.num_envs):
+            _step_gpu_featherstone_sdf_env(
+                e, self.num_dofs, self.dt, self.substeps, self.num_colliders,
+                p_cols, p_par, p_len, p_mass, p_kp, p_kd, p_q, p_qd, p_act, p_lp, p_cc,
+            )
+        var _ka = Int(Pointer(to=actions))
+        _ = _ka
+        self.total_env_steps += self.num_envs
+
+    def ensure_gpu_resident(mut self) raises:
+        if not self.gpu_ctx:
+            self.gpu_ctx = DeviceContext()
+        if self.gpu_ready:
+            return
+        ref ctx = self.gpu_ctx.value()
+        def _up(c: DeviceContext, src: List[Float32]) raises -> DeviceBuffer[DType.float32]:
+            var db = c.enqueue_create_buffer[DType.float32](len(src))
+            with db.map_to_host() as hb:
+                _ = external_call["memcpy", Int](Int(hb.unsafe_ptr()), Int(src.unsafe_ptr()), len(src) * 4)
+            return db^
+        self.d_cols = _up(ctx, self.colliders_packed)
+        self.d_par = _up(ctx, self.parent_idx)
+        self.d_len = _up(ctx, self.link_len)
+        self.d_mass = _up(ctx, self.link_mass)
+        self.d_kp = _up(ctx, self.joint_kp)
+        self.d_kd = _up(ctx, self.joint_kd)
+        self.d_q = _up(ctx, self.q)
+        self.d_qd = _up(ctx, self.qd)
+        self.d_lpos = _up(ctx, self.link_pos)
+        self.d_cc = _up(ctx, self.contact_cnt)
+        ctx.synchronize()
+        self.gpu_ready = True
+
+    def step_gpu_resident(mut self, d_actions: FP, sync: Bool = False) raises:
+        self.ensure_gpu_resident()
+        ref ctx = self.gpu_ctx.value()
+        var blk = 128
+        ctx.enqueue_function[_flintgym_featherstone_sdf_gpu_kernel](
+            Int32(self.num_envs), Int32(self.num_dofs), self.dt, Int32(self.substeps), Int32(self.num_colliders),
+            _dptr(self.d_cols.value()), _dptr(self.d_par.value()), _dptr(self.d_len.value()),
+            _dptr(self.d_mass.value()), _dptr(self.d_kp.value()), _dptr(self.d_kd.value()),
+            _dptr(self.d_q.value()), _dptr(self.d_qd.value()), d_actions,
+            _dptr(self.d_lpos.value()), _dptr(self.d_cc.value()),
+            grid_dim=(self.num_envs + blk - 1) // blk,
+            block_dim=blk,
+        )
+        if sync:
+            ctx.synchronize()
+        self.total_env_steps += self.num_envs
 
 
 struct GymAgentEnvBridge[E: AgentEnv](Movable):

@@ -36,6 +36,7 @@ from flint.anim.neural_motion import (
 from flint.app.engine_app import Resource
 from flint.core.jobs import JOB_PRIO_LOW, NO_JOB, JobPool
 from flint.ecs.world import Entity, World, comp_hash64
+from flint.ml.kimodo import Kimodo, KimodoConditioner
 from flint.ml.motionbricks import (
     MB_MAX_TOKENS,
     MB_MIN_TOKENS,
@@ -744,3 +745,250 @@ struct MotionBricksBridgeResource(Resource):
                 else:
                     _ = self.worker.submit_for_entity(pool, bits, nm)
         return committed
+
+
+# ---------------------------------------------------------------------------
+# Async & Sync Kimodo Text/Spatial-Conditioned Diffusion Worker
+# ---------------------------------------------------------------------------
+
+
+struct _KimodoJobBox(Movable):
+    """Heap-pinned single-slot job state for background `KimodoWorker` sampling."""
+
+    var state: Atomic[Int64]
+    var entity_bits: UInt64
+    var generation_id: UInt64
+    var model_addr: Int
+    var has_model: Bool
+    var conditioner: KimodoConditioner
+    var frames: Int
+    var steps: Int
+    var seed: UInt32
+    var text_guidance: Float32
+    var spatial_guidance: Float32
+    var output: NeuralMotionClip
+    var error_msg: String
+
+    def __init__(out self):
+        self.state = Atomic[Int64](WORKER_IDLE)
+        self.entity_bits = 0
+        self.generation_id = 0
+        self.model_addr = 0
+        self.has_model = False
+        self.conditioner = KimodoConditioner()
+        self.frames = 30
+        self.steps = 20
+        self.seed = 1
+        self.text_guidance = Float32(2.0)
+        self.spatial_guidance = Float32(2.0)
+        self.output = NeuralMotionClip(NEURAL_SAMPLE_RATE)
+        self.error_msg = String()
+
+
+def _synthesize_procedural_kimodo_clip(
+    conditioner: KimodoConditioner,
+    num_frames: Int,
+    generation_id: UInt64,
+) -> NeuralMotionClip:
+    """Deterministic procedural SOMA-30 motion synthesis honoring Kimodo heading and root waypoints
+    when `denoiser.onnx` weights are absent."""
+    var skel = make_default_soma_skeleton()
+    var nj = skel.num_joints()
+    var nf = max(6, min(300, num_frames))
+    var clip = NeuralMotionClip(NEURAL_SAMPLE_RATE)
+    clip.generation_id = generation_id
+    clip.from_neural_model = False
+    var heading = conditioner.first_heading_angle
+    var fwd_x = sin(heading)
+    var fwd_z = cos(heading)
+    var start_root = MbVec3(Float32(0.0), Float32(0.92), Float32(0.0))
+    var end_root = MbVec3(fwd_x * Float32(nf) * Float32(0.035), Float32(0.92), fwd_z * Float32(nf) * Float32(0.035))
+    if len(conditioner.constraints) > 0:
+        for ci in range(len(conditioner.constraints)):
+            ref c = conditioner.constraints[ci]
+            if c.has_root_pos:
+                if c.frame == 0:
+                    start_root = c.root_pos
+                elif c.frame >= nf - 1 or ci == len(conditioner.constraints) - 1:
+                    end_root = c.root_pos
+    var half_h = heading * Float32(0.5)
+    var root_q = MbQuat(Float32(0.0), sin(half_h), Float32(0.0), cos(half_h))
+    for f in range(nf):
+        var u = Float32(f) / Float32(max(1, nf - 1))
+        var pose = skel.reference.copy()
+        var phase = Float32(f) * Float32(0.28)
+        var bob = Float32(0.025) * abs(sin(phase))
+        var rp = _lerp3(start_root, end_root, _smoothstep(u))
+        pose[0] = MbXform(MbVec3(rp.x, rp.y + bob, rp.z), root_q)
+        # Mild deterministic limb swing
+        var sw = Float32(0.22) * sin(phase)
+        var s2 = sin(sw * Float32(0.5))
+        var c2 = cos(sw * Float32(0.5))
+        if nj > 26:
+            pose[22].q = MbQuat(s2, Float32(0.0), Float32(0.0), c2)
+            pose[26].q = MbQuat(-s2, Float32(0.0), Float32(0.0), c2)
+        clip.poses.append(pose^)
+        var l_c = Float32(1.0) if sin(phase) <= Float32(0.0) else Float32(0.0)
+        var r_c = Float32(1.0) if sin(phase) > Float32(0.0) else Float32(0.0)
+        clip.contacts.append(SIMD[DType.float32, 4](l_c, l_c, r_c, r_c))
+    clip.sanitize_quaternions()
+    return clip^
+
+
+def _kimodo_clip_from_mb(clip_in: MbClip, generation_id: UInt64) -> NeuralMotionClip:
+    var out = NeuralMotionClip(clip_in.sample_rate if clip_in.sample_rate > Float32(0.0) else NEURAL_SAMPLE_RATE)
+    out.generation_id = generation_id
+    out.from_neural_model = True
+    var nf = clip_in.num_frames()
+    for f in range(nf):
+        out.poses.append(clip_in.frames[f].copy())
+        var lc = Float32(1.0) if (f < len(clip_in.left_foot_contacts) and clip_in.left_foot_contacts[f]) else Float32(0.0)
+        var rc = Float32(1.0) if (f < len(clip_in.right_foot_contacts) and clip_in.right_foot_contacts[f]) else Float32(0.0)
+        out.contacts.append(SIMD[DType.float32, 4](lc, lc, rc, rc))
+    out.sanitize_quaternions()
+    return out^
+
+
+def _kimodo_worker_entry(box_addr: Int, _job_idx: Int):
+    ref box = Pointer[_KimodoJobBox, origin=MutAnyOrigin](unsafe_from_address=box_addr)[unsafe_offset=0]
+    try:
+        if box.has_model and box.model_addr != 0:
+            ref mdl = Pointer[Kimodo, origin=MutAnyOrigin](unsafe_from_address=box.model_addr)[unsafe_offset=0]
+            var mb = mdl.sample_conditioned(
+                box.conditioner,
+                box.frames,
+                box.steps,
+                box.seed,
+                box.text_guidance,
+                box.spatial_guidance,
+            )
+            box.output = _kimodo_clip_from_mb(mb, box.generation_id)
+        else:
+            box.output = _synthesize_procedural_kimodo_clip(box.conditioner, box.frames, box.generation_id)
+        box.error_msg = String()
+        box.state.store[ordering=Ordering.RELEASE](WORKER_READY)
+    except e:
+        box.output = _synthesize_procedural_kimodo_clip(box.conditioner, box.frames, box.generation_id)
+        box.error_msg = String(e)
+        box.state.store[ordering=Ordering.RELEASE](WORKER_READY)
+
+
+struct KimodoWorker(Movable):
+    """Non-blocking `JobPool` + synchronous worker bridging `flint.ml.kimodo.Kimodo`
+    (`KimodoConditioner`) into `NeuralInbetweenComponent` / `NeuralMotionClip`."""
+
+    var model_box: List[Kimodo]
+    var has_model: Bool
+    var box_store: List[_KimodoJobBox]
+    var job_handles: List[Int]
+    var next_gen_id: UInt64
+    var completions: Int
+
+    def __init__(out self, slots: Int = DEFAULT_WORKER_SLOTS):
+        self.model_box = List[Kimodo](capacity=1)
+        self.has_model = False
+        var n_slots = max(1, slots)
+        self.box_store = List[_KimodoJobBox](capacity=n_slots)
+        self.job_handles = List[Int](length=n_slots, fill=NO_JOB)
+        for _ in range(n_slots):
+            self.box_store.append(_KimodoJobBox())
+        self.next_gen_id = 1
+        self.completions = 0
+
+    @staticmethod
+    def load_or_fallback(model_dir: String = "", gpu: Bool = True, slots: Int = DEFAULT_WORKER_SLOTS) -> Self:
+        var w = Self(slots)
+        if model_dir.byte_length() > 0 and file_size(model_dir + "/denoiser.onnx") > 0:
+            try:
+                var k = Kimodo(model_dir, gpu=gpu)
+                w.model_box.append(k^)
+                w.has_model = True
+            except:
+                w.has_model = False
+        return w^
+
+    def sample_sync(
+        mut self,
+        conditioner: KimodoConditioner,
+        frames: Int = 30,
+        steps: Int = 20,
+        seed: UInt32 = 1,
+        text_guidance: Float32 = 2.0,
+        spatial_guidance: Float32 = 2.0,
+    ) -> NeuralMotionClip:
+        var gen = self.next_gen_id
+        self.next_gen_id += 1
+        self.completions += 1
+        if self.has_model and len(self.model_box) > 0:
+            try:
+                var mb = self.model_box[0].sample_conditioned(
+                    conditioner, frames, steps, seed, text_guidance, spatial_guidance
+                )
+                return _kimodo_clip_from_mb(mb, gen)
+            except:
+                pass
+        return _synthesize_procedural_kimodo_clip(conditioner, frames, gen)
+
+    def submit_async(
+        mut self,
+        mut pool: JobPool,
+        entity_bits: UInt64,
+        conditioner: KimodoConditioner,
+        frames: Int = 30,
+        steps: Int = 20,
+        seed: UInt32 = 1,
+        text_guidance: Float32 = 2.0,
+        spatial_guidance: Float32 = 2.0,
+    ) -> Int:
+        """Submits an async Kimodo conditioned generation job on `pool`; returns slot index or -1."""
+        var slot = -1
+        for i in range(len(self.box_store)):
+            if self.box_store[i].state.load[ordering=Ordering.ACQUIRE]() == WORKER_IDLE:
+                slot = i
+                break
+        if slot < 0:
+            return -1
+        var gen = self.next_gen_id
+        self.next_gen_id += 1
+        ref box = self.box_store[slot]
+        box.entity_bits = entity_bits
+        box.generation_id = gen
+        box.has_model = self.has_model
+        box.model_addr = Int(self.model_box.unsafe_ptr()) if self.has_model else 0
+        box.conditioner = conditioner.copy()
+        box.frames = max(6, min(300, frames))
+        box.steps = max(2, min(1000, steps))
+        box.seed = seed
+        box.text_guidance = text_guidance
+        box.spatial_guidance = spatial_guidance
+        box.state.store[ordering=Ordering.RELEASE](WORKER_RUNNING)
+        var box_addr = Int(Pointer(to=self.box_store[slot]))
+        if pool.workers > 0 and pool.address != 0:
+            self.job_handles[slot] = pool.submit(_kimodo_worker_entry, box_addr, 0, JOB_PRIO_LOW)
+        else:
+            _kimodo_worker_entry(box_addr, 0)
+            self.job_handles[slot] = NO_JOB
+        return slot
+
+    def poll_slot(mut self, mut pool: JobPool, slot: Int) -> Optional[NeuralMotionClip]:
+        if slot < 0 or slot >= len(self.box_store):
+            return None
+        var st = self.box_store[slot].state.load[ordering=Ordering.ACQUIRE]()
+        if st != WORKER_READY:
+            return None
+        var h = self.job_handles[slot]
+        if h != NO_JOB and pool.address != 0:
+            pool.wait(h)
+        self.job_handles[slot] = NO_JOB
+        var out = self.box_store[slot].output.copy()
+        self.box_store[slot].state.store[ordering=Ordering.RELEASE](WORKER_IDLE)
+        self.completions += 1
+        return out^
+
+    def wait_slot(mut self, mut pool: JobPool, slot: Int) -> Optional[NeuralMotionClip]:
+        if slot < 0 or slot >= len(self.box_store):
+            return None
+        var h = self.job_handles[slot]
+        if h != NO_JOB and pool.address != 0:
+            pool.wait(h)
+        return self.poll_slot(pool, slot)

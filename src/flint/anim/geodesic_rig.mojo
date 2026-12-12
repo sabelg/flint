@@ -13,7 +13,7 @@
 """
 from std.collections import Dict, List
 from std.math import abs, cos, floor, max, min, sin, sqrt
-from flint.anim.skinning import compute_cor
+from flint.anim.skinning import compute_cor, compute_cor_n
 from flint.assets.image import encode_png
 from flint.assets.model import NativeMesh
 from flint.core.detmath import PI, det_atan2, det_exp, det_pow
@@ -66,6 +66,7 @@ struct GeodesicBindResult(Copyable, Movable):
     var grid_resolution_used: Int
     var cor_computed: Bool
     var winding_fallback_rows: Int
+    var vert_dists: List[Float32]
 
     def __init__(out self):
         self.mesh = NativeMesh()
@@ -77,6 +78,7 @@ struct GeodesicBindResult(Copyable, Movable):
         self.grid_resolution_used = 28
         self.cor_computed = False
         self.winding_fallback_rows = 0
+        self.vert_dists = List[Float32]()
 
 
 @always_inline
@@ -883,7 +885,8 @@ def bind_mesh_geodesic_voxel(
             if vv >= 0:
                 vert_dists[i * nb + bi] = dist[vv]
 
-    # 6. Continuous inverse-geodesic weighting (det_pow) + Laplacian weight smoothing
+    # 6. Save per-vertex geodesic distances & continuous inverse-geodesic weighting (det_pow) + Laplacian smoothing
+    res.vert_dists = vert_dists.copy()
     var eps_d = max(vs * Float32(0.5), Float32(1.0e-3))
     var pwr = max(Float32(0.5), min(Float32(12.0), falloff_power))
     var full_w = List[Float32](length=vc * nb, fill=Float32(0.0))
@@ -921,26 +924,33 @@ def bind_mesh_geodesic_voxel(
             vc, nb, res.mesh.positions, res.mesh.indices, full_w, smooth_iterations, smooth_lambda, vs
         )
 
-    # 7. Extract top-4 normalized skin weights per vertex
+    # 7. Extract top-8 (top-4 primary + optional top-4 extra) normalized skin weights per vertex
+    var use_8 = nb > 4
     res.mesh.joints = List[UInt16](length=vc * 4, fill=UInt16(0))
     res.mesh.weights = List[Float32](length=vc * 4, fill=Float32(0.0))
+    if use_8:
+        res.mesh.joints_extra = List[UInt16](length=vc * 4, fill=UInt16(0))
+        res.mesh.weights_extra = List[Float32](length=vc * 4, fill=Float32(0.0))
+    var top_k = 8 if use_8 else 4
     for i in range(vc):
-        var top_b: List[Int] = [0, 0, 0, 0]
-        var top_w: List[Float32] = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
+        var top_b = List[Int](length=8, fill=0)
+        var top_w = List[Float32](length=8, fill=Float32(0.0))
         for bi in range(nb):
             var w = full_w[i * nb + bi]
             if w <= Float32(0.0):
                 continue
-            for slot in range(4):
+            for slot in range(top_k):
                 if w > top_w[slot]:
-                    for sh in range(3, slot, -1):
+                    for sh in range(top_k - 1, slot, -1):
                         top_w[sh] = top_w[sh - 1]
                         top_b[sh] = top_b[sh - 1]
                     top_w[slot] = w
                     top_b[slot] = bi
                     break
 
-        var wsum = top_w[0] + top_w[1] + top_w[2] + top_w[3]
+        var wsum = Float32(0.0)
+        for slot in range(top_k):
+            wsum += top_w[slot]
         if wsum < Float32(1.0e-8):
             top_w[0] = Float32(1.0)
             wsum = Float32(1.0)
@@ -948,12 +958,27 @@ def bind_mesh_geodesic_voxel(
         for slot in range(4):
             res.mesh.joints[i * 4 + slot] = UInt16(top_b[slot])
             res.mesh.weights[i * 4 + slot] = top_w[slot] * inv_sum
+        if use_8:
+            for slot in range(4):
+                res.mesh.joints_extra[i * 4 + slot] = UInt16(top_b[4 + slot])
+                res.mesh.weights_extra[i * 4 + slot] = top_w[4 + slot] * inv_sum
 
-    # 8. Optional Le & Hodgins (2016) Center-of-Rotation pivot export
+    # 8. Optional Le & Hodgins (2016) Center-of-Rotation pivot export (full 8-influence when available)
     if compute_cor_pivots and nb >= 2 and len(res.mesh.indices) >= 3:
-        res.mesh.centers = compute_cor(
-            res.mesh.positions, res.mesh.indices, res.mesh.joints, res.mesh.weights
-        )
+        if use_8:
+            var j8 = List[UInt16](length=vc * 8, fill=UInt16(0))
+            var w8 = List[Float32](length=vc * 8, fill=Float32(0.0))
+            for i in range(vc):
+                for k in range(4):
+                    j8[i * 8 + k] = res.mesh.joints[i * 4 + k]
+                    w8[i * 8 + k] = res.mesh.weights[i * 4 + k]
+                    j8[i * 8 + 4 + k] = res.mesh.joints_extra[i * 4 + k]
+                    w8[i * 8 + 4 + k] = res.mesh.weights_extra[i * 4 + k]
+            res.mesh.centers = compute_cor_n(res.mesh.positions, res.mesh.indices, j8, w8, 8)
+        else:
+            res.mesh.centers = compute_cor(
+                res.mesh.positions, res.mesh.indices, res.mesh.joints, res.mesh.weights
+            )
         res.cor_computed = len(res.mesh.centers) == vc * 3
 
     return res^

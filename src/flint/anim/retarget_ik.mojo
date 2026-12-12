@@ -28,7 +28,15 @@ from flint.core.math import Quat, Vec3
 from flint.core.detmath import det_atan2, det_acos, det_asin, det_pow, det_sin, det_cos
 from flint.core.ik import shortest_arc_quat
 from flint.assets.model import NativeModel
-from flint.anim.mocap_types import MbClip
+from flint.anim.mocap_types import (
+    MbClip,
+    MbQuat,
+    MbSkeleton,
+    MbXform,
+    soma78_joint_names,
+    soma78_parents,
+    soma78_t_pose_orient,
+)
 from flint.anim.retarget import (
     RetargetSkeleton, RetargetClip, RetargetResult, RetargetConfig, HumanoidMap, detect_humanoid_roles,
     skeleton_from_model,
@@ -1112,8 +1120,16 @@ def _toe_roll(goal: Vec3, rq: Quat, toe_off: Vec3, left_local: Vec3, hip: Vec3, 
     return (t + q.rotate(v), q.multiply(rq).normalized())
 
 
-def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm: HumanoidMap,
-                extra: List[Int], body: RetargetBody, cfg: RetargetIkConfig) -> RetargetResult:
+def retarget_ik(
+    src: RetargetClip,
+    target: RetargetSkeleton,
+    sm: HumanoidMap,
+    tm: HumanoidMap,
+    extra: List[Int],
+    body: RetargetBody,
+    cfg: RetargetIkConfig,
+    explicit_contacts: List[List[Bool]] = List[List[Bool]](),
+) -> RetargetResult:
     """Retargets `src` onto `target` with the given role maps. `extra[target joint]` names a
     source joint for target joints outside the roles (empty or -1 = follow the parent); those
     take the source's world delta without rest alignment."""
@@ -1247,41 +1263,51 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
         pivots.append(List[Int](length=nf, fill=0))
         if sm.joint[feet[fi]] < 0:
             continue
+        var has_explicit = fi < len(explicit_contacts) and len(explicit_contacts[fi]) == nf
         if locking:
             var fj = tm.joint[feet[fi]]
             var toe_t = tm.joint[R_L_TOES if fi == 0 else R_R_TOES]
             lefts[fi] = tr0[fj].conjugate().rotate(left_w)
-            var ca = _source_contacts(src_feet[fi], src.sample_rate, s_hip_h, cfg)
             var use_toe = cfg.toe_pivot and toe_t >= 0 and sm.joint[R_L_TOES if fi == 0 else R_R_TOES] >= 0
             if use_toe:
                 toe_offs[fi] = tr0[fj].conjugate().rotate(tp0[toe_t] - tp0[fj])
-            var ct = _source_contacts(src_toes[fi], src.sample_rate, s_hip_h, cfg) if use_toe else List[Bool](length=nf, fill=False)
-            var u = List[Bool](length=nf, fill=False)
-            for f in range(nf):
-                u[f] = ca[f] or ct[f]
-            _fill_gaps(u, max(0, Int(cfg.lock_max_gap * src.sample_rate + 0.5)))
-            _drop_short(u, max(1, Int(cfg.lock_min_duration * src.sample_rate + 0.5)))
-            # heel-off: once the ankle has risen past a third of the contact height while the
-            # toes are down, the toes carry the foot even though the ankle is still flagged
-            var ha = _height_above_floor(src_feet[fi])
-            var heel_up = cfg.lock_height * s_hip_h * 0.35
-            var last = 0
-            for f in range(nf):
-                out.contacts[fi][f] = u[f]
-                if ct[f] and (not ca[f] or ha[f] > heel_up):
-                    last = 1
-                elif ca[f]:
-                    last = 0
-                pivots[fi][f] = last
+            if has_explicit:
+                for f in range(nf):
+                    out.contacts[fi][f] = explicit_contacts[fi][f]
+                    pivots[fi][f] = 0
+            else:
+                var ca = _source_contacts(src_feet[fi], src.sample_rate, s_hip_h, cfg)
+                var ct = _source_contacts(src_toes[fi], src.sample_rate, s_hip_h, cfg) if use_toe else List[Bool](length=nf, fill=False)
+                var u = List[Bool](length=nf, fill=False)
+                for f in range(nf):
+                    u[f] = ca[f] or ct[f]
+                _fill_gaps(u, max(0, Int(cfg.lock_max_gap * src.sample_rate + 0.5)))
+                _drop_short(u, max(1, Int(cfg.lock_min_duration * src.sample_rate + 0.5)))
+                # heel-off: once the ankle has risen past a third of the contact height while the
+                # toes are down, the toes carry the foot even though the ankle is still flagged
+                var ha = _height_above_floor(src_feet[fi])
+                var heel_up = cfg.lock_height * s_hip_h * 0.35
+                var last = 0
+                for f in range(nf):
+                    out.contacts[fi][f] = u[f]
+                    if ct[f] and (not ca[f] or ha[f] > heel_up):
+                        last = 1
+                    elif ca[f]:
+                        last = 0
+                    pivots[fi][f] = last
         else:
-            var rest_clear = sp0[sm.joint[feet[fi]]].dot(up) - s_ground
-            for f in range(nf):
-                var a = src_feet[fi][max(0, f - 1)]
-                var b = src_feet[fi][min(nf - 1, f + 1)]
-                var span = Float32(min(nf - 1, f + 1) - max(0, f - 1)) * dt_s
-                var v = Vec3(b.x - a.x, 0, b.z - a.z).length() / max(span, Float32(1e-6))
-                var h = src_feet[fi][f].dot(up) - floor_s - rest_clear
-                out.contacts[fi][f] = h < cfg.contact_height * s_hip_h and v < cfg.contact_speed * s_hip_h
+            if has_explicit:
+                for f in range(nf):
+                    out.contacts[fi][f] = explicit_contacts[fi][f]
+            else:
+                var rest_clear = sp0[sm.joint[feet[fi]]].dot(up) - s_ground
+                for f in range(nf):
+                    var a = src_feet[fi][max(0, f - 1)]
+                    var b = src_feet[fi][min(nf - 1, f + 1)]
+                    var span = Float32(min(nf - 1, f + 1) - max(0, f - 1)) * dt_s
+                    var v = Vec3(b.x - a.x, 0, b.z - a.z).length() / max(span, Float32(1e-6))
+                    var h = src_feet[fi][f].dot(up) - floor_s - rest_clear
+                    out.contacts[fi][f] = h < cfg.contact_height * s_hip_h and v < cfg.contact_speed * s_hip_h
     out.ground_offset = t_ground - floor_s * scale
     var fit = cfg.ground_fit and body.valid
     var floor_t = body.floor if fit else t_ground
@@ -1850,19 +1876,55 @@ def match_finger_extra(src: RetargetSkeleton, dst: RetargetSkeleton) -> List[Int
     return extra^
 
 
+def _soma_rest_local_ik(skeleton: MbSkeleton) -> List[MbXform]:
+    """Returns true T-pose local transforms for SOMA-30 and SOMA-77 skeletons."""
+    var nj = skeleton.num_joints()
+    var spine1 = skeleton.joint_index("Spine1")
+    if (
+        nj == 77
+        and spine1 >= 0
+        and abs(skeleton.reference[spine1].p.x) > abs(skeleton.reference[spine1].p.y)
+    ):
+        var names = soma78_joint_names()
+        var parents = soma78_parents()
+        var oq = soma78_t_pose_orient()
+        var orient = List[MbQuat](capacity=78)
+        for j in range(78):
+            orient.append(
+                MbQuat(oq[4 * j], oq[4 * j + 1], oq[4 * j + 2], oq[4 * j + 3]).normalized()
+            )
+        var rest = List[MbXform](capacity=nj)
+        for j in range(nj):
+            var x = skeleton.reference[j]
+            var s = -1
+            for k in range(1, 78):
+                if names[k] == skeleton.names[j]:
+                    s = k
+                    break
+            if s == 1:
+                x.q = orient[1]
+            elif s >= 2:
+                x.q = (orient[parents[s]].inverse() * orient[s]).normalized()
+            rest.append(x)
+        return rest^
+    return skeleton.reference.copy()
+
+
 def retarget_mb_clip_ik(
     clip: MbClip,
     model: NativeModel,
     map_fingers: Bool = True,
     preserve_contacts: Bool = True,
 ) -> RetargetResult:
-    """Unified `MbClip` -> `NativeModel` IK retargeter using `retarget_ik` (root scaling split,
-    `RetargetBody` ground fit + self-collision, `humanoid_limits`, 30-bone finger mapping, and
-    `MbClip` foot-contact flag preservation)."""
+    """Unified `MbClip` -> `NativeModel` IK retargeter using `retarget_ik` (SOMA rest-pose
+    orientation via `_soma_rest_local_ik`, root scaling split, `RetargetBody` ground fit +
+    self-collision, `humanoid_limits`, 30-bone finger mapping, and pre-IK `MbClip` foot-contact
+    flag propagation into foot locking & ground fitting)."""
     var nj = clip.skeleton.num_joints()
+    var rest_local = _soma_rest_local_ik(clip.skeleton)
     var ssk = RetargetSkeleton()
     for j in range(nj):
-        var r = clip.skeleton.reference[j]
+        var r = rest_local[j]
         ssk.names.append(clip.skeleton.names[j])
         ssk.parents.append(clip.skeleton.parents[j])
         ssk.rest_t.append(Vec3(r.p.x, r.p.y, r.p.z))
@@ -1885,15 +1947,11 @@ def retarget_mb_clip_ik(
     var body = retarget_body_from_model(model, tsk, tm)
     var cfg = RetargetIkConfig()
     cfg.ground_fit = preserve_contacts
-    var res = retarget_ik(rclip, tsk, sm, tm, extra, body, cfg)
-    # Propagate explicit MbClip foot contact flags when present
+    var exp_contacts = List[List[Bool]]()
     if preserve_contacts and len(clip.left_foot_contacts) == clip.num_frames():
-        if len(res.contacts) < 2:
-            res.contacts = List[List[Bool]]()
-            res.contacts.append(List[Bool](length=clip.num_frames(), fill=False))
-            res.contacts.append(List[Bool](length=clip.num_frames(), fill=False))
-        for fi in range(clip.num_frames()):
-            res.contacts[0][fi] = clip.left_foot_contacts[fi]
-            if fi < len(clip.right_foot_contacts):
-                res.contacts[1][fi] = clip.right_foot_contacts[fi]
-    return res^
+        exp_contacts.append(clip.left_foot_contacts.copy())
+        if len(clip.right_foot_contacts) == clip.num_frames():
+            exp_contacts.append(clip.right_foot_contacts.copy())
+        else:
+            exp_contacts.append(List[Bool](length=clip.num_frames(), fill=False))
+    return retarget_ik(rclip, tsk, sm, tm, extra, body, cfg, exp_contacts)

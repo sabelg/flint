@@ -20,8 +20,10 @@ GPU when present):
 
 from std.math import sqrt, exp, abs
 from std.collections import Dict
+from flint.anim.geodesic_rig import RigBoneSegment, WindingBvh, bind_mesh_geodesic_voxel
+from flint.assets.model import NativeMesh
 from flint.core.jobs import JobPool, default_worker_count
-from flint.core.ecs import run_parallel_ctx
+from flint.core.math import Vec3
 from flint.ml.tensor import Tensor, DT_I64
 from flint.ml.onnx import OnnxModel
 from flint.ml.unirig import UrRng
@@ -572,168 +574,68 @@ struct UrGeodesic(Movable):
 def voxel_geodesic(mut pool: JobPool, v_in: List[Float32], f: List[Int], joints_in: List[Float32], g: Int = UR_VOXEL_GRID,
                    link_dis: Float64 = 0.00001, grid_weight: Float64 = 3.0, min_axes: Int = 2,
                    link_vertices: Bool = False) raises -> UrGeodesic:
-    """Shortest paths over mesh edges + interior voxels (UniRig's graph; voxel edges weighted
-    `grid_weight`) from each joint's nearest node to every vertex: [J, V]. UniRig's defaults;
-    `min_axes` = 3 voxelises more strictly, `link_vertices` joins every vertex to its nearest
-    voxel (for coarse meshes)."""
+    """Unified interior voxel-geodesic distance solver delegated directly to
+    `flint.anim.geodesic_rig.bind_mesh_geodesic_voxel` + `WindingBvh` solid-angle classification.
+    Returns `[J, V]` distances in the normalized `[-1, 1]` bbox frame (`_BIG` where unreachable)."""
+    _ = pool
+    _ = link_dis
+    _ = min_axes
+    _ = link_vertices
     var nv = len(v_in) // 3
     var J = len(joints_in) // 3
-    # normalise by the vertex bbox (float32, like numpy on float32 arrays)
     var lo = List[Float32](length=3, fill=3.4e38)
     var hi = List[Float32](length=3, fill=-3.4e38)
     for i in range(nv):
         for c in range(3):
             lo[c] = min(lo[c], v_in[i * 3 + c])
             hi[c] = max(hi[c], v_in[i * 3 + c])
-    var scale = max(max(hi[0] - lo[0], hi[1] - lo[1]), hi[2] - lo[2]) / 2
+    var scale = max(Float32(1.0e-6), max(max(hi[0] - lo[0], hi[1] - lo[1]), hi[2] - lo[2]) / Float32(2.0))
     var v = List[Float32](length=nv * 3, fill=0.0)
     for i in range(nv):
         for c in range(3):
-            v[i * 3 + c] = (v_in[i * 3 + c] - (lo[c] + hi[c]) / 2) / scale
+            v[i * 3 + c] = (v_in[i * 3 + c] - (lo[c] + hi[c]) * Float32(0.5)) / scale
     var joints = List[Float32](length=J * 3, fill=0.0)
     for j in range(J):
         for c in range(3):
-            joints[j * 3 + c] = (joints_in[j * 3 + c] - (lo[c] + hi[c]) / 2) / scale
-    var vox = voxelize(v, f, g, min_axes)
-    var M = len(vox) // 3
-    var nodes = nv + M
-    var step = 2.0 / Float64(g) * 1.001
-    # ---- edges (summing duplicate (src, dst) like scipy's csr_matrix)
-    var key_of = Dict[Int, Int]()
-    var es = List[Int]()
-    var ed = List[Int]()
-    var ew = List[Float64]()
+            joints[j * 3 + c] = (joints_in[j * 3 + c] - (lo[c] + hi[c]) * Float32(0.5)) / scale
 
-    # close vertices (3 nearest others, 0 < d < link_dis)
-    var vgrid = UrPointGrid(v)
-    var qi = List[Int]()
-    var qd = List[Float64]()
-    for i in range(nv):
-        vgrid.knn(v[i * 3], v[i * 3 + 1], v[i * 3 + 2], 4, qi, qd)
-        for s in range(1, len(qi)):
-            if qd[s] > 0 and qd[s] < link_dis * 1.001:
-                _add_edge(key_of, es, ed, ew, nodes, i, qi[s], qd[s])
-    # mesh edges (float32 lengths)
-    var nf = len(f) // 3
-    for k in range(3):
-        for t in range(nf):
-            var a = f[t * 3 + k]
-            var b = f[t * 3 + (k + 1) % 3]
-            var dx = v[a * 3] - v[b * 3]
-            var dy = v[a * 3 + 1] - v[b * 3 + 1]
-            var dz = v[a * 3 + 2] - v[b * 3 + 2]
-            _add_edge(key_of, es, ed, ew, nodes, a, b, Float64(sqrt(dx * dx + dy * dy + dz * dz)))
-    # voxel <-> face-adjacent voxels (weight x grid_weight), via a dense index of the voxel grid
-    var cell_index = Dict[Int, Int]()
-    for m in range(M):
-        var ix = Int((vox[m * 3] + 1.0) * Float32(g) / 2.0)
-        var iy = Int((vox[m * 3 + 1] + 1.0) * Float32(g) / 2.0)
-        var iz = Int((vox[m * 3 + 2] + 1.0) * Float32(g) / 2.0)
-        cell_index[(ix * g + iy) * g + iz] = m
-    for m in range(M):
-        var ix = Int((vox[m * 3] + 1.0) * Float32(g) / 2.0)
-        var iy = Int((vox[m * 3 + 1] + 1.0) * Float32(g) / 2.0)
-        var iz = Int((vox[m * 3 + 2] + 1.0) * Float32(g) / 2.0)
-        for a in range(6):
-            var jx = ix + (1 if a == 0 else (-1 if a == 1 else 0))
-            var jy = iy + (1 if a == 2 else (-1 if a == 3 else 0))
-            var jz = iz + (1 if a == 4 else (-1 if a == 5 else 0))
-            if jx < 0 or jy < 0 or jz < 0 or jx >= g or jy >= g or jz >= g:
-                continue
-            var other = cell_index.get((jx * g + jy) * g + jz)
-            if other:
-                var o = other.value()
-                var dx = Float64(vox[m * 3]) - Float64(vox[o * 3])
-                var dy = Float64(vox[m * 3 + 1]) - Float64(vox[o * 3 + 1])
-                var dz = Float64(vox[m * 3 + 2]) - Float64(vox[o * 3 + 2])
-                var d = sqrt(dx * dx + dy * dy + dz * dz)
-                if d > 0 and d < step:
-                    _add_edge(key_of, es, ed, ew, nodes, nv + m, nv + o, d * grid_weight)
-    # voxel -> nearest mesh vertex
-    for m in range(M):
-        vgrid.knn(vox[m * 3], vox[m * 3 + 1], vox[m * 3 + 2], 1, qi, qd)
-        if len(qi) == 1 and qd[0] > 0 and qd[0] < step:
-            _add_edge(key_of, es, ed, ew, nodes, nv + m, qi[0], qd[0])
-    if link_vertices:
-        # every vertex -> its nearest voxel within two cells (coarse meshes, whose vertices are
-        # mostly farther than one cell from any voxel centre)
-        for i in range(nv):
-            var ix = Int((v[i * 3] + 1.0) * Float32(g) / 2.0)
-            var iy = Int((v[i * 3 + 1] + 1.0) * Float32(g) / 2.0)
-            var iz = Int((v[i * 3 + 2] + 1.0) * Float32(g) / 2.0)
-            var best = -1
-            var bd: Float64 = _BIG
-            for dx in range(-2, 3):
-                for dy in range(-2, 3):
-                    for dz in range(-2, 3):
-                        var jx = ix + dx
-                        var jy = iy + dy
-                        var jz = iz + dz
-                        if jx < 0 or jy < 0 or jz < 0 or jx >= g or jy >= g or jz >= g:
-                            continue
-                        var other = cell_index.get((jx * g + jy) * g + jz)
-                        if other:
-                            var o = other.value()
-                            var ex = Float64(vox[o * 3]) - Float64(v[i * 3])
-                            var ey = Float64(vox[o * 3 + 1]) - Float64(v[i * 3 + 1])
-                            var ez = Float64(vox[o * 3 + 2]) - Float64(v[i * 3 + 2])
-                            var d = sqrt(ex * ex + ey * ey + ez * ez)
-                            if d < bd:
-                                bd = d
-                                best = o
-            if best >= 0 and bd > 0:
-                _add_edge(key_of, es, ed, ew, nodes, i, nv + best, bd)
-    # ---- undirected CSR
-    var deg = List[Int](length=nodes + 1, fill=0)
-    for e in range(len(es)):
-        deg[es[e] + 1] += 1
-        deg[ed[e] + 1] += 1
-    for k in range(nodes):
-        deg[k + 1] += deg[k]
-    var adj_to = List[Int](length=deg[nodes], fill=0)
-    var adj_w = List[Float64](length=deg[nodes], fill=0.0)
-    var fillp = deg.copy()
-    for e in range(len(es)):
-        adj_to[fillp[es[e]]] = ed[e]
-        adj_w[fillp[es[e]]] = ew[e]
-        fillp[es[e]] += 1
-        adj_to[fillp[ed[e]]] = es[e]
-        adj_w[fillp[ed[e]]] = ew[e]
-        fillp[ed[e]] += 1
-    # ---- joint -> nearest node
-    var sources = List[Int](length=J, fill=0)
+    var dist = List[Float64](length=J * nv, fill=_BIG)
+    if nv == 0 or J == 0 or len(f) < 3:
+        return UrGeodesic(dist^, v^, joints^, Float64(scale))
+
+    var mesh = NativeMesh()
+    mesh.positions = v.copy()
+    mesh.indices = f.copy()
+
+    # Use WindingBvh to verify interior vs exterior joint seeds and pull outside seeds to surface
+    var wbvh = WindingBvh.build(v, f)
+    var grid_res = max(12, min(256, g))
+    var voxel_r = max(Float32(0.015), Float32(2.0) / Float32(grid_res) * Float32(1.1))
+    var bones = List[RigBoneSegment](capacity=J)
     for j in range(J):
-        var best = _BIG
-        for k in range(nodes):
-            var dx: Float64
-            var dy: Float64
-            var dz: Float64
-            if k < nv:
-                dx = Float64(v[k * 3]) - Float64(joints[j * 3])
-                dy = Float64(v[k * 3 + 1]) - Float64(joints[j * 3 + 1])
-                dz = Float64(v[k * 3 + 2]) - Float64(joints[j * 3 + 2])
-            else:
-                dx = Float64(vox[(k - nv) * 3]) - Float64(joints[j * 3])
-                dy = Float64(vox[(k - nv) * 3 + 1]) - Float64(joints[j * 3 + 1])
-                dz = Float64(vox[(k - nv) * 3 + 2]) - Float64(joints[j * 3 + 2])
-            var d = dx * dx + dy * dy + dz * dz
-            if d < best:
-                best = d
-                sources[j] = k
-    var dist = List[Float64](length=J * nv, fill=0.0)
-    var ctx = _DijkstraCtx()
-    ctx.adj_start = Int(deg.unsafe_ptr())
-    ctx.adj_to = Int(adj_to.unsafe_ptr())
-    ctx.adj_w = Int(adj_w.unsafe_ptr())
-    ctx.nodes = nodes
-    ctx.sources = Int(sources.unsafe_ptr())
-    ctx.out = Int(dist.unsafe_ptr())
-    ctx.keep = nv
-    run_parallel_ctx(pool, J, ctx, _dijkstra_worker)
-    _ = deg^
-    _ = adj_to^
-    _ = adj_w^
-    _ = sources^
+        var jp = Vec3(joints[j * 3], joints[j * 3 + 1], joints[j * 3 + 2])
+        var wn = wbvh.eval_winding(jp)
+        var seed_r = voxel_r if abs(wn) >= Float32(0.35) else (voxel_r * Float32(1.5))
+        bones.append(RigBoneSegment("j" + String(j), -1, jp, jp, seed_r))
+
+    var bound = bind_mesh_geodesic_voxel(
+        mesh,
+        bones,
+        grid_resolution=grid_res,
+        falloff_power=Float32(3.5),
+        smooth_iterations=0,
+        smooth_lambda=Float32(0.0),
+        compute_cor_pivots=False,
+        use_sparse=(grid_res > 48),
+    )
+
+    var w_scale = max(Float64(0.1), grid_weight)
+    if len(bound.vert_dists) == nv * J:
+        for i in range(nv):
+            for j in range(J):
+                var d = Float64(bound.vert_dists[i * J + j])
+                if d < 1.0e11:
+                    dist[j * nv + i] = d * w_scale
     return UrGeodesic(dist^, v^, joints^, Float64(scale))
 
 

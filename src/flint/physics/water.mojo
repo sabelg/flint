@@ -482,9 +482,16 @@ struct ShallowWaterGrid(Copyable, Movable):
                     var dh = max(Float32(-0.35), min(Float32(0.35), -body_vel.y * Float32(0.04) * strength * falloff))
                     self.depth[k] = max(Float32(0.01), self.depth[k] + dh)
 
-    def step(mut self, dt: Float32, wind_vel: Vec3 = Vec3(), substeps: Int = 2):
+    def step(
+        mut self,
+        dt: Float32,
+        wind_vel: Vec3 = Vec3(),
+        substeps: Int = 2,
+        wind_cell_x: List[Float32] = List[Float32](),
+        wind_cell_z: List[Float32] = List[Float32](),
+    ):
         """Advances the 2D shallow-water equations (continuity + momentum with CFL safety,
-        wind surface stress, and absorbing boundary damping)."""
+        per-cell or uniform wind surface stress, and absorbing boundary damping)."""
         if not isfinite(dt) or dt <= Float32(1.0e-6):
             return
         var n_sub = max(1, min(16, substeps))
@@ -498,6 +505,7 @@ struct ShallowWaterGrid(Copyable, Movable):
         if len(self._scratch_w) != total:
             self._scratch_w = List[Float32](length=total, fill=Float32(0.0))
         var wind_k = Float32(0.015) * h_dt
+        var has_cell_wind = len(wind_cell_x) == total and len(wind_cell_z) == total
 
         for _ in range(n_sub):
             var damp = max(Float32(0.0), Float32(1.0) - self.damping * h_dt)
@@ -525,8 +533,10 @@ struct ShallowWaterGrid(Copyable, Movable):
                     var w_avg = Float32(0.25) * (self.vel_z[k_l] + self.vel_z[k_r] + self.vel_z[k_d] + self.vel_z[k_u])
                     var u_new = (Float32(0.92) * self.vel_x[k] + Float32(0.08) * u_avg - self.gravity * deta_dx * h_dt) * damp
                     var w_new = (Float32(0.92) * self.vel_z[k] + Float32(0.08) * w_avg - self.gravity * deta_dz * h_dt) * damp
-                    u_new += (wind_vel.x - u_new) * wind_k
-                    w_new += (wind_vel.z - w_new) * wind_k
+                    var wx = wind_cell_x[k] if has_cell_wind else wind_vel.x
+                    var wz = wind_cell_z[k] if has_cell_wind else wind_vel.z
+                    u_new += (wx - u_new) * wind_k
+                    w_new += (wz - w_new) * wind_k
                     self._scratch_u[k] = max(Float32(-12.0), min(Float32(12.0), u_new))
                     self._scratch_w[k] = max(Float32(-12.0), min(Float32(12.0), w_new))
 

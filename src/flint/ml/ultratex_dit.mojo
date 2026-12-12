@@ -11,7 +11,7 @@ from flint.ml.tensor import Tensor, DT_F32
 from flint.ml.ultratex_attention import _selected_attention, _precision
 from flint.ml.ops import matmul_2d
 from flint.ml.vision_ops import weighted_linear
-from flint.ml.ultratex_gpu import UltraTexGpu
+from flint.ml.ultratex_gpu import ACT_SILU, ResidentBlockSpec, UltraTexGpu
 from flint.ml.ultratex_gpu_attention import (
     gpu_sparse_attention,
     gpu_sparse_buffer,
@@ -451,9 +451,20 @@ struct UltraTexDiT(Movable):
             5,
         )
 
-    def _device_velocity(
+    def can_run_device(self) -> Bool:
+        """True when this DiT can execute full BF16 diffusion steps strictly GPU-resident."""
+        var d = self.width // self.heads
+        return (
+            self.bf16
+            and d == 128
+            and len(self.gpu) > 0
+            and self.gpu[0].ctx.target.is_nvidia_gpu()
+            and self.context_width % 32 == 0
+        )
+
+    def _device_velocity_rows(
         mut self,
-        image: Tensor,
+        image_rows: DeviceRows,
         ctx: Tensor,
         imrot: Tensor,
         txrot: Tensor,
@@ -462,7 +473,8 @@ struct UltraTexDiT(Movable):
         mt: Tensor,
         ms: Tensor,
         final_mod: Tensor,
-    ) raises -> Tensor:
+    ) raises -> DeviceRows:
+        """Device-resident velocity pass taking and returning GPU `DeviceRows` with zero host sync."""
         var device = self.gpu[0].ctx
         var image_rot = device_floats(device, imrot)
         var text_rot = device_floats(device, txrot)
@@ -471,9 +483,8 @@ struct UltraTexDiT(Movable):
         var tm = DeviceRows.upload(device, mt)
         var sm = DeviceRows.upload(device, ms)
         var final = DeviceRows.upload(device, final_mod)
-        var img = self._device_linear(
-            DeviceRows.upload(device, image), "img_in", self.width
-        )
+        var n_img = image_rows.rows
+        var img = self._device_linear(image_rows, "img_in", self.width)
         var txt = self._device_linear(
             DeviceRows.upload(device, ctx), "txt_in", self.width
         )
@@ -520,10 +531,71 @@ struct UltraTexDiT(Movable):
                 sm,
                 2,
             )
-        var last = both.slice(ctx.shape[0], image.shape[0]).norm(
+        var last = both.slice(ctx.shape[0], n_img).norm(
             device, final, 0
         )
-        return self._device_linear(last, "final_layer.linear", 128).host()
+        return self._device_linear(last, "final_layer.linear", 128)
+
+    def _device_velocity(
+        mut self,
+        image: Tensor,
+        ctx: Tensor,
+        imrot: Tensor,
+        txrot: Tensor,
+        allrot: Tensor,
+        mi: Tensor,
+        mt: Tensor,
+        ms: Tensor,
+        final_mod: Tensor,
+    ) raises -> Tensor:
+        var device = self.gpu[0].ctx
+        var img_dev = DeviceRows.upload(device, image)
+        return self._device_velocity_rows(
+            img_dev, ctx, imrot, txrot, allrot, mi, mt, ms, final_mod
+        ).host()
+
+    def velocity_device(
+        mut self,
+        image_rows: DeviceRows,
+        image_ids: Tensor,
+        ctx: Tensor,
+        time: Float32,
+    ) raises -> DeviceRows:
+        """Compute velocity for GPU-resident `image_rows` returning GPU-resident `DeviceRows`."""
+        var d = self.width // self.heads
+        var txt_ids = Tensor.zeros([ctx.shape[0], 4])
+        for i in range(ctx.shape[0]):
+            txt_ids.f[4 * i + 3] = Float32(i)
+        var txrot = _angles(txt_ids, d)
+        var imrot = _angles(image_ids, d)
+        var allrot = _rows(txrot, imrot)
+        var time_emb = Tensor.zeros([1, 256])
+        for j in range(128):
+            var phase = _precision(time * 1000, self.bf16) * exp(
+                -Float32(9.210340372) * Float32(j) / 128
+            )
+            time_emb.f[j] = _precision(cos(phase), self.bf16)
+            time_emb.f[j + 128] = _precision(sin(phase), self.bf16)
+        var t_specs = List[ResidentBlockSpec](capacity=2)
+        t_specs.append(ResidentBlockSpec("time_in.in_layer", self.width, ACT_SILU, False))
+        t_specs.append(ResidentBlockSpec("time_in.out_layer", self.width, ACT_SILU, False))
+        var t_res = self.gpu[0].run_blocks_resident(self.base, time_emb, t_specs)
+        var vec = t_res[0].copy()
+        var mi = self._linear(
+            vec, "double_stream_modulation_img.lin", 6 * self.width
+        )
+        var mt = self._linear(
+            vec, "double_stream_modulation_txt.lin", 6 * self.width
+        )
+        var ms = self._linear(
+            vec, "single_stream_modulation.lin", 3 * self.width
+        )
+        var final_mod = self._linear(
+            vec, "final_layer.adaLN_modulation.1", 2 * self.width
+        )
+        return self._device_velocity_rows(
+            image_rows, ctx, imrot, txrot, allrot, mi, mt, ms, final_mod
+        )
 
     def velocity(
         mut self, image: Tensor, image_ids: Tensor, ctx: Tensor, time: Float32

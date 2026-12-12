@@ -8,6 +8,7 @@ from flint.assets.image import NativeImage
 from flint.ml.tensor import DT_F32, Tensor
 from flint.ml.ultratex_attention import _precision
 from flint.ml.ultratex_dit import UltraTexDiT, _rows
+from flint.ml.ultratex_gpu_blocks import DeviceRows
 from flint.ml.ultratex_vae import UltraTexVAE
 
 
@@ -182,6 +183,45 @@ def _denoise(
     guidance: Float32,
 ) raises:
     var progress = env_now("FLINT_ULTRATEX_PROGRESS") == "1"
+    if net.can_run_device():
+        # Keep latents & reference tokens strictly GPU-resident across all Euler/CFG steps!
+        var device = net.gpu[0].ctx
+        var target_dev = DeviceRows.upload(device, target.values)
+        var refs_dev = DeviceRows.upload(device, refs)
+        var n_target_elems = target.values.numel()
+        var has_cfg = len(positive.f) > 0
+        for step in range(steps):
+            if progress:
+                print("UltraTex denoising step (GPU-resident)", step + 1, "of", steps)
+            var t = ultratex_time(step, steps, side)
+            var dt = ultratex_time(step + 1, steps, side) - t
+            var time = Float32(BFloat16(t))
+            var input_dev = DeviceRows.join(device, target_dev, refs_dev)
+            var vel_u = net.velocity_device(input_dev, ids, ctx, time)
+            if has_cfg:
+                var vel_p = net.velocity_device(input_dev, ids, positive, time)
+                net.gpu[0].euler_cfg_step_dev(
+                    target_dev.buf,
+                    vel_u.buf,
+                    vel_p.buf,
+                    n_target_elems,
+                    guidance,
+                    dt,
+                    True,
+                )
+            else:
+                net.gpu[0].euler_cfg_step_dev(
+                    target_dev.buf,
+                    vel_u.buf,
+                    vel_u.buf,
+                    n_target_elems,
+                    guidance,
+                    dt,
+                    False,
+                )
+        target.values = target_dev.host()
+        return
+
     for step in range(steps):
         if progress:
             print("UltraTex denoising step", step + 1, "of", steps)

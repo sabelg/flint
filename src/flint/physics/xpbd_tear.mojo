@@ -189,6 +189,7 @@ struct TearableCloth(Copyable, Movable):
     var torn_edge_count: Int
     var split_vertex_count: Int
     var steps_run: Int
+    var active: Bool
 
     def __init__(out self, max_vertices: Int = 2048):
         self.position = List[Vec3]()
@@ -213,6 +214,7 @@ struct TearableCloth(Copyable, Movable):
         self.torn_edge_count = 0
         self.split_vertex_count = 0
         self.steps_run = 0
+        self.active = True
 
     @staticmethod
     def create_banner(
@@ -893,14 +895,16 @@ struct TearableCloth(Copyable, Movable):
         colliders: List[ChainCollider],
         mut bodies: SolverBodies,
         iterations: Int = 3,
+        per_particle_wind: List[Vec3] = List[Vec3](),
     ) -> Int:
         """Single closed-loop XPBD substep coupled two-way with `SolverBodies` via
         `RigidAttachment` and `ChainCollider`, plus dihedral bending and spatial-hash self-collision."""
-        if not isfinite(h) or h <= Float32(1.0e-7):
+        if not self.active or not isfinite(h) or h <= Float32(1.0e-7):
             return 0
         var safe_h = min(h, Float32(0.05))
         var inv_h2 = Float32(1.0) / max(_MIN_DENOM, safe_h * safe_h)
         var wv = _safe_vec3(wind_vel)
+        var has_pp_wind = len(per_particle_wind) == len(self.position)
         var torn_now = 0
 
         for ai in range(len(self.anchors)):
@@ -931,7 +935,8 @@ struct TearableCloth(Copyable, Movable):
             var v = _clamp_vel(self.velocity[i])
             v.y -= self.gravity * safe_h
             if drag_a > Float32(0.0):
-                v = v + (wv - v) * drag_a
+                var wi = _safe_vec3(per_particle_wind[i]) if has_pp_wind else wv
+                v = v + (wi - v) * drag_a
             v = _clamp_vel(v * damp_k)
             self.velocity[i] = v
             self.position[i] = _safe_vec3(self.position[i] + v * safe_h, self.previous[i])
@@ -999,6 +1004,7 @@ struct TearableGrappleRope(Copyable, Movable):
     var inv_mass: List[Float32]
     var edges: List[TearEdge]
     var anchors: List[ClothAnchor]
+    var rigid_attachments: List[RigidAttachment]
     var radius: Float32
     var damping: Float32
     var wind_drag: Float32
@@ -1007,6 +1013,7 @@ struct TearableGrappleRope(Copyable, Movable):
     var torn_segment_count: Int
     var split_vertex_count: Int
     var steps_run: Int
+    var active: Bool
 
     def __init__(out self, radius: Float32 = 0.045):
         self.position = List[Vec3]()
@@ -1015,6 +1022,7 @@ struct TearableGrappleRope(Copyable, Movable):
         self.inv_mass = List[Float32]()
         self.edges = List[TearEdge]()
         self.anchors = List[ClothAnchor]()
+        self.rigid_attachments = List[RigidAttachment]()
         self.radius = max(Float32(0.005), radius)
         self.damping = Float32(0.65)
         self.wind_drag = Float32(1.4)
@@ -1023,6 +1031,20 @@ struct TearableGrappleRope(Copyable, Movable):
         self.torn_segment_count = 0
         self.split_vertex_count = 0
         self.steps_run = 0
+        self.active = True
+
+    def attach_rigid_body(
+        mut self,
+        particle: Int,
+        body_id: Int,
+        local_offset: Vec3 = Vec3(),
+        compliance: Float32 = 0.0001,
+    ):
+        """Couples rope vertex `particle` two-way to rigid body `body_id` at `local_offset`."""
+        if particle >= 0 and particle < len(self.position) and body_id >= 0:
+            self.rigid_attachments.append(
+                RigidAttachment(particle, -1, local_offset, max(Float32(0.0), compliance), Float32(0.0), body_id)
+            )
 
     @staticmethod
     def create_between(
@@ -1306,13 +1328,15 @@ struct TearableGrappleRope(Copyable, Movable):
         mut attachments: List[RigidAttachment],
         mut bodies: SolverBodies,
         iterations: Int = 3,
+        per_particle_wind: List[Vec3] = List[Vec3](),
     ) -> Int:
         """Single closed-loop substep of `TearableGrappleRope` coupled two-way with `SolverBodies`."""
-        if not isfinite(h) or h <= Float32(1.0e-7):
+        if not self.active or not isfinite(h) or h <= Float32(1.0e-7):
             return 0
         var safe_h = min(h, Float32(0.05))
         var inv_h2 = Float32(1.0) / max(_MIN_DENOM, safe_h * safe_h)
         var wv = _safe_vec3(wind_vel)
+        var has_pp_wind = len(per_particle_wind) == len(self.position)
         var snapped = 0
         for ai in range(len(self.anchors)):
             ref anc = self.anchors[ai]
@@ -1336,7 +1360,8 @@ struct TearableGrappleRope(Copyable, Movable):
             var v = _clamp_vel(self.velocity[i])
             v.y -= self.gravity * safe_h
             if drag_a > Float32(0.0):
-                v = v + (wv - v) * drag_a
+                var wi = _safe_vec3(per_particle_wind[i]) if has_pp_wind else wv
+                v = v + (wi - v) * drag_a
             v = _clamp_vel(v * damp_k)
             self.velocity[i] = v
             self.position[i] = _safe_vec3(self.position[i] + v * safe_h, self.previous[i])
@@ -1448,10 +1473,11 @@ struct TetMesh(Copyable, Movable):
     var friction: Float32
     var plastic_yield: Float32       # > 0 enables ductile rest-shape creep when deviatoric strain > plastic_yield
     var plastic_creep: Float32       # blend rate in [0, 1] per substep for ductile deformation
-    var enable_vertex_split: Bool    # splits broken tet vertices when tearing
+    var enable_vertex_split: Bool    # splits broken tet vertices across fracture plane
     var torn_tets: Int
     var split_vertices: Int
     var steps_run: Int
+    var active: Bool
 
     def __init__(out self):
         self.position = List[Vec3]()
@@ -1470,6 +1496,7 @@ struct TetMesh(Copyable, Movable):
         self.torn_tets = 0
         self.split_vertices = 0
         self.steps_run = 0
+        self.active = True
 
     def add_vertex(mut self, pos: Vec3, inv_mass: Float32 = 1.0) -> Int:
         var idx = len(self.position)
@@ -1614,21 +1641,84 @@ struct TetMesh(Copyable, Movable):
         var r2 = f0.length_squared() + f1.length_squared() + f2.length_squared()
         var c_d = sqrt(max(Float32(1.0e-10), r2))
         if t.tear_strain > Float32(0.0) and c_d > t.tear_strain:
+            var v0 = t.i0
+            var v1 = t.i1
+            var v2 = t.i2
+            var v3 = t.i3
             t.broken = True
             self.torn_tets += 1
             if self.enable_vertex_split:
-                # Duplicate the most-strained vertex (p3) so fractured fragments separate cleanly
-                var old_idx = t.i3
-                var new_idx = len(self.position)
-                var split_im = self.inv_mass[old_idx] * Float32(2.0) if self.inv_mass[old_idx] > Float32(0.0) else Float32(0.0)
-                if split_im > Float32(0.0):
-                    self.inv_mass[old_idx] = split_im
-                self.position.append(self.position[old_idx])
-                self.previous.append(self.previous[old_idx])
-                self.velocity.append(self.velocity[old_idx])
-                self.inv_mass.append(split_im)
-                t.i3 = new_idx
-                self.split_vertices += 1
+                # True fracture-plane vertex splitting across neighboring intact tets:
+                # 1. Principal tensile fracture normal along the most-stretched column of F
+                var n_frac = f0
+                if f1.length_squared() > n_frac.length_squared():
+                    n_frac = f1
+                if f2.length_squared() > n_frac.length_squared():
+                    n_frac = f2
+                var nf_len = n_frac.length()
+                if nf_len > Float32(1.0e-6):
+                    n_frac = n_frac * (Float32(1.0) / nf_len)
+                else:
+                    n_frac = Vec3(0.0, 1.0, 0.0)
+                var c_tet = (p0 + p1 + p2 + p3) * Float32(0.25)
+                var tet_verts = StaticTuple[Int, 4](v0, v1, v2, v3)
+                var did_plane_split = False
+                for vi_k in range(4):
+                    var orig_v = tet_verts[vi_k]
+                    var pos_tets = List[Int]()
+                    var neg_tets = List[Int]()
+                    for nti in range(len(self.tets)):
+                        if self.tets[nti].broken:
+                            continue
+                        ref nt = self.tets[nti]
+                        if nt.i0 != orig_v and nt.i1 != orig_v and nt.i2 != orig_v and nt.i3 != orig_v:
+                            continue
+                        var nc = (
+                            self.position[nt.i0]
+                            + self.position[nt.i1]
+                            + self.position[nt.i2]
+                            + self.position[nt.i3]
+                        ) * Float32(0.25)
+                        if (nc - c_tet).dot(n_frac) >= Float32(0.0):
+                            pos_tets.append(nti)
+                        else:
+                            neg_tets.append(nti)
+                    if len(pos_tets) > 0 and len(neg_tets) > 0:
+                        var new_idx = len(self.position)
+                        var split_im = self.inv_mass[orig_v] * Float32(2.0) if self.inv_mass[orig_v] > Float32(0.0) else Float32(0.0)
+                        if split_im > Float32(0.0):
+                            self.inv_mass[orig_v] = split_im
+                        var eps_sep = n_frac * Float32(0.001)
+                        self.position.append(self.position[orig_v] + eps_sep)
+                        self.previous.append(self.previous[orig_v] + eps_sep)
+                        self.velocity.append(self.velocity[orig_v])
+                        self.inv_mass.append(split_im)
+                        self.position[orig_v] = self.position[orig_v] - eps_sep
+                        self.previous[orig_v] = self.previous[orig_v] - eps_sep
+                        for pi in range(len(pos_tets)):
+                            var pt = pos_tets[pi]
+                            if self.tets[pt].i0 == orig_v:
+                                self.tets[pt].i0 = new_idx
+                            if self.tets[pt].i1 == orig_v:
+                                self.tets[pt].i1 = new_idx
+                            if self.tets[pt].i2 == orig_v:
+                                self.tets[pt].i2 = new_idx
+                            if self.tets[pt].i3 == orig_v:
+                                self.tets[pt].i3 = new_idx
+                        self.split_vertices += 1
+                        did_plane_split = True
+                if not did_plane_split:
+                    # Isolated / boundary tet fallback: duplicate vertex v3 cleanly
+                    var new_idx = len(self.position)
+                    var split_im = self.inv_mass[v3] * Float32(2.0) if self.inv_mass[v3] > Float32(0.0) else Float32(0.0)
+                    if split_im > Float32(0.0):
+                        self.inv_mass[v3] = split_im
+                    self.position.append(self.position[v3])
+                    self.previous.append(self.previous[v3])
+                    self.velocity.append(self.velocity[v3])
+                    self.inv_mass.append(split_im)
+                    self.tets[ti].i3 = new_idx
+                    self.split_vertices += 1
             return
 
         # Optional ductile plasticity: permanently relax rest shape Dm_inv toward deformed shape Ds
@@ -1706,7 +1796,7 @@ struct TetMesh(Copyable, Movable):
         iterations: Int = 3,
     ):
         """Advances one XPBD Neo-Hookean substep coupled two-way with `SolverBodies`."""
-        if not isfinite(h) or h <= Float32(1.0e-7):
+        if not self.active or not isfinite(h) or h <= Float32(1.0e-7):
             return
         var safe_h = min(h, Float32(0.05))
         var inv_h2 = Float32(1.0) / max(_MIN_DENOM, safe_h * safe_h)
@@ -1810,18 +1900,26 @@ struct TetMesh(Copyable, Movable):
             if is_interior[i]:
                 continue
             var a = f_a[i]; var b = f_b[i]; var c = f_c[i]
-            mesh.indices.append(UInt32(a))
-            mesh.indices.append(UInt32(b))
-            mesh.indices.append(UInt32(c))
+            mesh.indices.append(a)
+            mesh.indices.append(b)
+            mesh.indices.append(c)
             var fnrm = (self.position[b] - self.position[a]).cross(self.position[c] - self.position[a])
             accum_n[a] = accum_n[a] + fnrm
             accum_n[b] = accum_n[b] + fnrm
             accum_n[c] = accum_n[c] + fnrm
 
         for i in range(nv):
-            mesh.positions.append(self.position[i])
+            var p = self.position[i]
+            mesh.positions.append(p.x)
+            mesh.positions.append(p.y)
+            mesh.positions.append(p.z)
             var n = accum_n[i]
             var nl2 = n.length_squared()
-            mesh.normals.append(n * (Float32(1.0) / sqrt(nl2)) if nl2 > Float32(1.0e-10) else Vec3(0.0, 1.0, 0.0))
-            mesh.uvs.append(Vec2(self.position[i].x, self.position[i].z))
+            var nn = n * (Float32(1.0) / sqrt(nl2)) if nl2 > Float32(1.0e-10) else Vec3(0.0, 1.0, 0.0)
+            mesh.normals.append(nn.x)
+            mesh.normals.append(nn.y)
+            mesh.normals.append(nn.z)
+            mesh.texcoords.append(p.x)
+            mesh.texcoords.append(p.z)
+        mesh.ensure_bounds()
         return mesh^

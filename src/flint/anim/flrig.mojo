@@ -512,4 +512,43 @@ def apply_flrig_v2_to_model_and_ik(
         if ch.chain_kind == FRIG_IK_TWO_BONE and r_idx >= 0 and m_idx >= 0 and e_idx >= 0:
             foot_plant.add_leg(r_idx, m_idx, e_idx, Float32(0.10), ch.pole_local)
             iks_applied += 1
+    for ci in range(len(rig.constraints)):
+        ref c = rig.constraints[ci]
+        if c.kind == 2 and c.node_a >= 0:
+            var j_idx = c.node_a
+            var node_idx = j_idx
+            if j_idx < len(rig.joints):
+                var found = model.find_node(rig.joints[j_idx].name)
+                if found >= 0:
+                    node_idx = found
+            var hlim = JointConeLimit(
+                bone_node=node_idx,
+                twist_axis=Vec3(0.0, 1.0, 0.0),
+                swing_x_rad=Float32(1.57),
+                swing_z_rad=Float32(1.57),
+                twist_min_rad=c.min_limit,
+                twist_max_rad=c.max_limit,
+                stiffness=max(Float32(0.05), min(Float32(1.0), c.stiffness)),
+                rest_rot=Quat.identity(),
+                mass_weight=Float32(1.0),
+                is_hinge=True,
+                hinge_axis=Vec3(1.0, 0.0, 0.0),
+                hinge_min_rad=c.min_limit,
+                hinge_max_rad=c.max_limit,
+            )
+            fbik.add_joint_limit(hlim)
+            dofs_applied += 1
     return (ibms_applied, dofs_applied, iks_applied)
+
+
+def resolve_flrig_socket_node(rig: FrigRigDef, sock: FrigSocketDef, model: NativeModel) -> Int:
+    """Resolves a `FrigSocketDef.bone_name` against `model` nodes or `rig.joints`."""
+    if sock.bone_name.byte_length() == 0:
+        return -1
+    var n_idx = model.find_node(sock.bone_name)
+    if n_idx >= 0:
+        return n_idx
+    for ji in range(len(rig.joints)):
+        if rig.joints[ji].name == sock.bone_name:
+            return ji
+    return -1

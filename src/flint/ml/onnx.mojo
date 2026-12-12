@@ -1335,9 +1335,7 @@ struct OnnxModel(Movable):
             var out = Tensor.zeros([m, n])
             self.gpu.value().matmul(x.fptr(), widx, out.fptr(), bias, bias_key, m, kk, n)
             return out^
-        if w_compact:
-            return Tensor()
-        # Conv1d: im2col^T [t, cin*kw] @ W^T [cin*kw, cout]
+        # Conv1d: im2col^T [t, cin*kw] @ W^T [cin*kw, cout] (supports F32 and compact F16/BF16/INT8!)
         if x.rank() != 3 or w.rank() != 3 or node.attr_i("group", 1) != 1:
             return Tensor()
         var strides = node.attr_ints("strides")
@@ -1382,7 +1380,17 @@ struct OnnxModel(Movable):
                 return Tensor()
             bias = bv.fptr()
             bias_key = bi * 4 + 2
-        var widx = self.gpu.value().weight(wid * 4 + 1, w.fptr(), cout, j, True)
+        var widx: Int
+        if w_compact:
+            var wkey = wid * 4 + 1
+            if w_dt == DT_F16:
+                widx = self.gpu.value().weight_f16(wkey, w.raw_ptr(), cout, j)
+            elif w_dt == DT_BF16:
+                widx = self.gpu.value().weight_bf16(wkey, w.raw_ptr(), cout, j)
+            else:
+                widx = self.gpu.value().weight_i8(wkey, w.raw_ptr(), cout, j, w.scale, w.zero_point)
+        else:
+            widx = self.gpu.value().weight(wid * 4 + 1, w.fptr(), cout, j, True)
         var out = Tensor.zeros([batch, cout, t_out])
         var col = List[Float32](length=t_out * j, fill=0.0)
         var tmp = List[Float32](length=t_out * cout, fill=0.0)
@@ -1392,7 +1400,10 @@ struct OnnxModel(Movable):
                     for q in range(kw):
                         var src = t + q * dil - pad0
                         col[t * j + ci * kw + q] = x.fget((b * cin + ci) * t_in + src) if src >= 0 and src < t_in else 0
-            self.gpu.value().matmul(Int(col.unsafe_ptr()), widx, Int(tmp.unsafe_ptr()), bias, bias_key, t_out, j, cout)
+            if w_compact:
+                self.gpu.value().matmul_compact(w_dt, Int(col.unsafe_ptr()), widx, Int(tmp.unsafe_ptr()), t_out, j, cout, True, bias, bias_key)
+            else:
+                self.gpu.value().matmul(Int(col.unsafe_ptr()), widx, Int(tmp.unsafe_ptr()), bias, bias_key, t_out, j, cout)
             for co in range(cout):
                 for t in range(t_out):
                     out.f[(b * cout + co) * t_out + t] = tmp[t * cout + co]
@@ -1401,6 +1412,12 @@ struct OnnxModel(Movable):
     def input_names(self) -> List[String]:
         var out = List[String]()
         for k in self.input_ids:
+            out.append(self.names[k])
+        return out^
+
+    def output_names(self) -> List[String]:
+        var out = List[String]()
+        for k in self.output_ids:
             out.append(self.names[k])
         return out^
 

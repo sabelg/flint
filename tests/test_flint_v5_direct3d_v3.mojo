@@ -18,9 +18,12 @@ from flint.core.math import Vec3
 from flint.ml.direct3d_v3 import Direct3DRefineOptions, refine_coarse_mesh
 from flint.ml.direct3d_v3_dit import (
     Direct3DV3Config,
+    GpuSparseDiTRunner,
     SparseDiTWeights,
     sample_x0,
+    sample_x0_gpu,
     sparse_dit_forward,
+    sparse_dit_forward_gpu,
 )
 from flint.ml.direct3d_v3_sparse import (
     PatchCoord,
@@ -174,6 +177,15 @@ def test_sparse_dit_forward_x0_sampler_and_end_to_end() raises:
     assert_equal(len(pred), len(patches) * cfg.patch_dim())
     for i in range(len(pred)):
         assert_true(pred[i] >= Float32(-1.0) and pred[i] <= Float32(1.0))
+
+    # Persistent GPU runner forward + x0 sampler matches CPU reference
+    var gpu_runner = GpuSparseDiTRunner(use_gpu=True)
+    var pred_gpu = sparse_dit_forward_gpu(gpu_runner, weights, x, patches, Float32(0.5), cond, 4)
+    assert_equal(len(pred_gpu), len(pred))
+    for i in range(len(pred)):
+        assert_true(abs(pred_gpu[i] - pred[i]) < Float32(1.0e-3))
+    var s_gpu = sample_x0_gpu(gpu_runner, weights, patches, cond, 4, steps=2, guidance_scale=2.0, seed=42)
+    assert_equal(len(s_gpu), len(patches) * cfg.patch_dim())
 
     # Multi-step x0-prediction CFG sampler runs deterministically
     var s1 = sample_x0(weights, patches, cond, 4, steps=3, guidance_scale=4.0, seed=42)

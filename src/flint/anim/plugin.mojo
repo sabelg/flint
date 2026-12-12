@@ -17,14 +17,22 @@ Provides:
 from std.collections import List
 from std.math import abs, isfinite, max, min
 from flint.anim.animator import Animator
-from flint.anim.correctives import PostIkDeformationStack, RbfPoseDriver
-from flint.anim.facial import FacialPlugin, FacialRigComponent
+from flint.anim.correctives import PostIkDeformationStack, RbfPoseCenter, RbfPoseDriver
+from flint.anim.facial import Audio2FaceResource, FacialPlugin, FacialRigComponent, VoiceMorphStream
 from flint.anim.flanim_ecs import (
     BoneSocketAttachment,
     RAGDOLL_SM_ANIMATED,
     RagdollStateMachine,
     solve_foot_plant_world,
 )
+from flint.anim.flrig import (
+    FrigConstraintDef,
+    FrigRigDef,
+    FrigSocketDef,
+    apply_flrig_v2_to_model_and_ik,
+    resolve_flrig_socket_node,
+)
+from flint.anim.geodesic_rig import RigConstraint, solve_rig_constraints
 from flint.anim.graph import AnimGraphDef, Condition
 from flint.anim.helper_joints import HelperJoint
 from flint.anim.jacobian_ik import (
@@ -171,6 +179,9 @@ struct AnimAssetCache(Resource, Movable):
     var graph_clips: List[List[ClipInfo]]
     var model_versions: List[Int]
     var graph_versions: List[Int]
+    var rig_ids: List[UInt64]
+    var rigs: List[FrigRigDef]
+    var rig_versions: List[Int]
 
     def __init__(out self):
         self.model_ids = List[UInt64]()
@@ -180,6 +191,9 @@ struct AnimAssetCache(Resource, Movable):
         self.graph_clips = List[List[ClipInfo]]()
         self.model_versions = List[Int]()
         self.graph_versions = List[Int]()
+        self.rig_ids = List[UInt64]()
+        self.rigs = List[FrigRigDef]()
+        self.rig_versions = List[Int]()
 
     def register_model(mut self, model_id: UInt64, var model: NativeModel):
         var idx = self.find_model(model_id)
@@ -212,6 +226,22 @@ struct AnimAssetCache(Resource, Movable):
     def find_graph(self, graph_id: UInt64) -> Int:
         for i in range(len(self.graph_ids)):
             if self.graph_ids[i] == graph_id:
+                return i
+        return -1
+
+    def register_rig(mut self, rig_id: UInt64, var rig: FrigRigDef):
+        var idx = self.find_rig(rig_id)
+        if idx >= 0:
+            self.rigs[idx] = rig^
+            self.rig_versions[idx] += 1
+            return
+        self.rig_ids.append(rig_id)
+        self.rigs.append(rig^)
+        self.rig_versions.append(1)
+
+    def find_rig(self, rig_id: UInt64) -> Int:
+        for i in range(len(self.rig_ids)):
+            if self.rig_ids[i] == rig_id:
                 return i
         return -1
 
@@ -823,21 +853,34 @@ struct RigComponent(SerializableComponent):
     var rig_ref: AssetRef
     var bound: Bool
     var joint_count: Int
+    var rig_id: UInt64
+    var v2_applied: Bool
+    var constraints: List[FrigConstraintDef]
+    var sockets: List[FrigSocketDef]
 
     def __init__(
         out self,
         var rig_ref: AssetRef = AssetRef(),
         bound: Bool = False,
         joint_count: Int = 0,
+        rig_id: UInt64 = 0,
     ):
         self.rig_ref = rig_ref^
         self.bound = bound
         self.joint_count = joint_count
+        self.rig_id = rig_id
+        self.v2_applied = False
+        self.constraints = List[FrigConstraintDef]()
+        self.sockets = List[FrigSocketDef]()
 
     def __init__(out self, *, copy: Self):
         self.rig_ref = copy.rig_ref.copy()
         self.bound = copy.bound
         self.joint_count = copy.joint_count
+        self.rig_id = copy.rig_id
+        self.v2_applied = copy.v2_applied
+        self.constraints = copy.constraints.copy()
+        self.sockets = copy.sockets.copy()
 
     def write_bin(self, mut out: BlobWriter):
         self.rig_ref.write_bin(out)
@@ -1173,11 +1216,65 @@ struct PostIkDeformationComponent(SerializableComponent):
                 + "}"
             )
         cs += "]"
+        var rs = String("[")
+        for i in range(len(self.stack.rbf_drivers)):
+            if i > 0:
+                rs += ", "
+            ref d = self.stack.rbf_drivers[i]
+            var dns = String("[")
+            for k in range(len(d.driver_nodes)):
+                if k > 0:
+                    dns += ", "
+                dns += String(d.driver_nodes[k])
+            dns += "]"
+            var mts = String("[")
+            for k in range(len(d.morph_targets)):
+                if k > 0:
+                    mts += ", "
+                mts += String(d.morph_targets[k])
+            mts += "]"
+            var ctrs = String("[")
+            for ci in range(len(d.centers)):
+                if ci > 0:
+                    ctrs += ", "
+                ref ctr = d.centers[ci]
+                var chs = String("[")
+                for k in range(len(ctr.channels)):
+                    if k > 0:
+                        chs += ", "
+                    chs += _f32_s(ctr.channels[k])
+                chs += "]"
+                var tws = String("[")
+                for k in range(len(ctr.target_weights)):
+                    if k > 0:
+                        tws += ", "
+                    tws += _f32_s(ctr.target_weights[k])
+                tws += "]"
+                ctrs += (
+                    "{\"swing_x\": " + _f32_s(ctr.swing_x)
+                    + ", \"swing_z\": " + _f32_s(ctr.swing_z)
+                    + ", \"twist\": " + _f32_s(ctr.twist)
+                    + ", \"channels\": " + chs
+                    + ", \"target_weights\": " + tws
+                    + "}"
+                )
+            ctrs += "]"
+            rs += (
+                "{\"node\": " + String(d.node)
+                + ", \"driver_nodes\": " + dns
+                + ", \"morph_targets\": " + mts
+                + ", \"use_twist\": " + ("true" if d.use_twist else "false")
+                + ", \"sigma\": " + _f32_s(d.sigma)
+                + ", \"centers\": " + ctrs
+                + "}"
+            )
+        rs += "]"
         return (
             "{\"enabled\": " + ("true" if self.enabled else "false")
             + ", \"morph_node\": " + String(self.stack.morph_node)
             + ", \"helpers\": " + hs
             + ", \"correctives\": " + cs
+            + ", \"rbf_drivers\": " + rs
             + ", \"rbf_count\": " + String(len(self.stack.rbf_drivers))
             + "}"
         )
@@ -1208,6 +1305,46 @@ struct PostIkDeformationComponent(SerializableComponent):
                     Float32(doc.number(doc.object_get(it, "x"), 0.0)),
                     Float32(doc.number(doc.object_get(it, "z"), 0.0)),
                 )
+        var rnode = doc.object_get(node, "rbf_drivers")
+        if rnode >= 0:
+            for i in range(min(1024, doc.array_size(rnode))):
+                var it = doc.at(rnode, i)
+                var drv_node = doc.integer(doc.object_get(it, "node"), -1)
+                var use_tw = doc.boolean(doc.object_get(it, "use_twist"), False)
+                var drv = RbfPoseDriver(drv_node, use_tw)
+                drv.sigma = Float32(doc.number(doc.object_get(it, "sigma"), 0.0))
+                var dn_node = doc.object_get(it, "driver_nodes")
+                if dn_node >= 0 and doc.array_size(dn_node) > 0:
+                    drv.driver_nodes.clear()
+                    for k in range(min(64, doc.array_size(dn_node))):
+                        drv.driver_nodes.append(doc.integer(doc.at(dn_node, k), -1))
+                var mt_node = doc.object_get(it, "morph_targets")
+                if mt_node >= 0:
+                    for k in range(min(256, doc.array_size(mt_node))):
+                        drv.morph_targets.append(doc.integer(doc.at(mt_node, k), -1))
+                var ctr_node = doc.object_get(it, "centers")
+                if ctr_node >= 0:
+                    for ci in range(min(512, doc.array_size(ctr_node))):
+                        var cit = doc.at(ctr_node, ci)
+                        var sx = Float32(doc.number(doc.object_get(cit, "swing_x"), 0.0))
+                        var sz = Float32(doc.number(doc.object_get(cit, "swing_z"), 0.0))
+                        var tw = Float32(doc.number(doc.object_get(cit, "twist"), 0.0))
+                        var ch_node = doc.object_get(cit, "channels")
+                        var chs = List[Float32]()
+                        if ch_node >= 0:
+                            for k in range(min(256, doc.array_size(ch_node))):
+                                chs.append(Float32(doc.number(doc.at(ch_node, k), 0.0)))
+                        var tw_node = doc.object_get(cit, "target_weights")
+                        var tws = List[Float32]()
+                        if tw_node >= 0:
+                            for k in range(min(256, doc.array_size(tw_node))):
+                                tws.append(Float32(doc.number(doc.at(tw_node, k), 0.0)))
+                        var c = RbfPoseCenter(sx, sz, tw, tws^)
+                        c.channels = chs^
+                        drv.centers.append(c^)
+                if len(drv.centers) > 0:
+                    drv.finalize()
+                st.rbf_drivers.append(drv^)
         return Self(st^, en)
 
 
@@ -1509,6 +1646,7 @@ def register_anim_components(mut world: World):
     _register_non_trivial_anim[FacialRigComponent](world)
     _register_non_trivial_anim[PostIkDeformationComponent](world)
     _register_non_trivial_anim[FullBodyIkComponent](world)
+    _ = world.register_component[VoiceMorphStream]()
     _ = world.register_component[SecondaryMotionComponent]()
     _ = world.register_component[MotionMatchingComponent]()
     _ = world.register_component[TwoHandGripComponent]()
@@ -2576,6 +2714,148 @@ def _sys_anim_secondary_motion(
                     sk.skeleton.update_matrices(cache_opt.value()[unsafe_offset=0].models[m_idx])
 
 
+def _sys_anim_flrig_runtime(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    cmd_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Applies `.flrig` v2 IBMs, DOF cone limits, IK chains, `FrigConstraintDef` constraints,
+    and `FrigSocketDef` socket bindings live in `STAGE_UPDATE`."""
+    _ = _pool_ptr
+    _ = cmd_ptr
+    _ = _ctx
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var cache_opt = resources.get_ptr_mut[AnimAssetCache]()
+
+    var rig_ents = world.query_entities(world.bit_for[RigComponent]())
+    if len(rig_ents) == 0:
+        return
+    var sock_ents = world.query_entities(world.bit_for[BoneSocketComponent]())
+
+    for i in range(len(rig_ents)):
+        var e = rig_ents[i]
+        var rc_opt = world.get_ptr_mut[RigComponent](e)
+        if not rc_opt:
+            continue
+        ref rc = rc_opt.value()[unsafe_offset=0]
+
+        # 1. Lazy one-shot application of `.flrig` v2 payload onto model, FullBodyIk, FootPlant & BoneSockets
+        if cache_opt and rc.rig_id != 0 and not rc.v2_applied:
+            ref cache = cache_opt.value()[unsafe_offset=0]
+            var ridx = cache.find_rig(rc.rig_id)
+            if ridx >= 0:
+                var rig_copy = cache.rigs[ridx].copy()
+                var sk_opt_m = world.get_ptr[SkeletonComponent](e)
+                var an_opt = world.get_ptr_mut[AnimatorComponent](e)
+                var ik_opt = world.get_ptr_mut[FullBodyIkComponent](e)
+                var mid = UInt64(0)
+                if sk_opt_m and sk_opt_m.value()[unsafe_offset=0].model_id != 0:
+                    mid = sk_opt_m.value()[unsafe_offset=0].model_id
+                var m_idx = cache.find_model(mid) if mid != 0 else -1
+                var tmp_model = NativeModel()
+                var tmp_fbik = FullBodyIkSolver()
+                var tmp_fp = FootPlantSolver()
+                if m_idx >= 0:
+                    if ik_opt and an_opt:
+                        _ = apply_flrig_v2_to_model_and_ik(
+                            rig_copy,
+                            cache.models[m_idx],
+                            ik_opt.value()[unsafe_offset=0].solver,
+                            an_opt.value()[unsafe_offset=0].foot_plant,
+                        )
+                    elif ik_opt:
+                        _ = apply_flrig_v2_to_model_and_ik(
+                            rig_copy,
+                            cache.models[m_idx],
+                            ik_opt.value()[unsafe_offset=0].solver,
+                            tmp_fp,
+                        )
+                    elif an_opt:
+                        _ = apply_flrig_v2_to_model_and_ik(
+                            rig_copy,
+                            cache.models[m_idx],
+                            tmp_fbik,
+                            an_opt.value()[unsafe_offset=0].foot_plant,
+                        )
+                    else:
+                        _ = apply_flrig_v2_to_model_and_ik(rig_copy, cache.models[m_idx], tmp_fbik, tmp_fp)
+                else:
+                    if ik_opt and an_opt:
+                        _ = apply_flrig_v2_to_model_and_ik(
+                            rig_copy,
+                            tmp_model,
+                            ik_opt.value()[unsafe_offset=0].solver,
+                            an_opt.value()[unsafe_offset=0].foot_plant,
+                        )
+                    elif ik_opt:
+                        _ = apply_flrig_v2_to_model_and_ik(
+                            rig_copy, tmp_model, ik_opt.value()[unsafe_offset=0].solver, tmp_fp
+                        )
+                    elif an_opt:
+                        _ = apply_flrig_v2_to_model_and_ik(
+                            rig_copy, tmp_model, tmp_fbik, an_opt.value()[unsafe_offset=0].foot_plant
+                        )
+                rc.constraints = rig_copy.constraints.copy()
+                rc.sockets = rig_copy.sockets.copy()
+                # Apply FrigSocketDef offsets to any matching BoneSocketComponent referencing this skeleton
+                for si in range(len(rc.sockets)):
+                    ref sdef = rc.sockets[si]
+                    var bnode = (
+                        resolve_flrig_socket_node(rig_copy, sdef, cache.models[m_idx])
+                        if m_idx >= 0
+                        else resolve_flrig_socket_node(rig_copy, sdef, tmp_model)
+                    )
+                    for sei in range(len(sock_ents)):
+                        var bs_opt = world.get_ptr_mut[BoneSocketComponent](sock_ents[sei])
+                        if bs_opt and bs_opt.value()[unsafe_offset=0].skeleton_entity == e:
+                            if bs_opt.value()[unsafe_offset=0].attachment.name == sdef.name:
+                                if bnode >= 0:
+                                    bs_opt.value()[unsafe_offset=0].attachment.bone_node = bnode
+                                bs_opt.value()[unsafe_offset=0].attachment.local_pos = sdef.translation
+                                bs_opt.value()[unsafe_offset=0].attachment.local_rot = sdef.rotation
+                                bs_opt.value()[unsafe_offset=0].attachment.local_scale = sdef.scale
+                rc.v2_applied = True
+
+        # 2. Solve active FrigConstraintDef closed-loop rig constraints on SkeletonInstance
+        if len(rc.constraints) == 0:
+            continue
+        var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
+        if not sk_opt:
+            continue
+        ref skel = sk_opt.value()[unsafe_offset=0].skeleton
+        var nj = skel.node_count
+        if nj < 2:
+            continue
+        var j_pos = List[Vec3](length=nj, fill=Vec3())
+        var j_orig = List[Vec3](length=nj, fill=Vec3())
+        var j_ang = List[Float32](length=nj, fill=Float32(0.0))
+        var j_pin = List[Bool](length=nj, fill=False)
+        for ji in range(nj):
+            var gp = skel.pose_global_position(ji)
+            j_pos[ji] = gp
+            j_orig[ji] = gp
+            if skel.parents[ji] < 0:
+                j_pin[ji] = True
+        var rcs = List[RigConstraint](capacity=len(rc.constraints))
+        for ci in range(len(rc.constraints)):
+            ref c = rc.constraints[ci]
+            if c.node_a >= 0 and c.node_a < nj:
+                rcs.append(
+                    RigConstraint(c.kind, c.node_a, c.node_b, c.target_value, c.min_limit, c.max_limit, c.stiffness)
+                )
+        if len(rcs) > 0:
+            _ = solve_rig_constraints(j_pos, j_ang, j_pin, rcs, 6)
+            for ji in range(nj):
+                var par = skel.parents[ji]
+                if par >= 0 and par < nj:
+                    var delta = j_pos[ji] - j_orig[ji]
+                    if delta.length_squared() > Float32(1.0e-10):
+                        skel.pose.t[ji] = skel.pose.t[ji] + delta
+
+
 def _sys_anim_bone_sockets(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -2665,9 +2945,12 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             app.insert_resource[AnimEventsResource](AnimEventsResource())
         if not app.resources.has[AnimSyncStateResource]():
             app.insert_resource[AnimSyncStateResource](AnimSyncStateResource())
+        if not app.resources.has[Audio2FaceResource]():
+            app.insert_resource[Audio2FaceResource](Audio2FaceResource())
 
         var b_lt = app.world.bit_for[LocalTransform]()
         var b_skel = app.world.bit_for[SkeletonComponent]()
+        var b_rig = app.world.bit_for[RigComponent]()
         var b_anim = app.world.bit_for[AnimatorComponent]()
         var b_rag = app.world.bit_for[RagdollComponent]()
         var b_sock = app.world.bit_for[BoneSocketComponent]()
@@ -2681,7 +2964,7 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_fbar = app.world.bit_for[FourBarLinkageComponent]()
         var b_digi = app.world.bit_for[DigitigradeLegComponent]()
         var all_anim = (
-            b_lt.union(b_skel).union(b_anim).union(b_rag).union(b_sock)
+            b_lt.union(b_skel).union(b_rig).union(b_anim).union(b_rag).union(b_sock)
             .union(b_neural).union(b_sec).union(b_post).union(b_fbik).union(b_fac)
             .union(b_mm).union(b_grip).union(b_fbar).union(b_digi)
         )
@@ -2826,6 +3109,18 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             after_system_id=id_post_ik,
             res_reads=sec_r_reads,
         )
+        var rig_r_writes = List[UInt64]()
+        rig_r_writes.append(AnimAssetCache.RESOURCE_ID)
+        var id_flrig = app.add_system(
+            STAGE_UPDATE,
+            "flint.anim.flrig_v2_runtime",
+            _sys_anim_flrig_runtime,
+            reads=all_anim,
+            writes=b_rig.union(b_skel).union(b_anim).union(b_fbik).union(b_sock),
+            exclusive=False,
+            after_system_id=id_sec,
+            res_writes=rig_r_writes,
+        )
         var sock_r_reads = List[UInt64]()
         sock_r_reads.append(FrameTime.RESOURCE_ID)
         _ = app.add_system(
@@ -2835,6 +3130,6 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             reads=all_anim,
             writes=b_sock.union(b_lt),
             exclusive=False,
-            after_system_id=id_sec,
+            after_system_id=id_flrig,
             res_reads=sock_r_reads,
         )

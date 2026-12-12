@@ -9,12 +9,14 @@ empty-context.f32, flux2/ and flux2_mr/ LoRA adapters); see examples/ultratex/RE
 For text, TRELLIS supplies the mesh and the Gaussian decoder's colours; a front render of
 that coloured mesh is the reference UltraTex follows.
 """
-from std.collections import Optional
+from std.collections import List, Optional
+from std.math import max, min, sqrt
 from flint.assets.image import NativeImage
-from flint.assets.model import NativeModel
+from flint.assets.model import NativeModel, NativeTexture
 from flint.core.math import Vec3
 from flint.ml.hi3d_io import hi3d_read_rows
 from flint.ml.mesh_render import render_model_rgba
+from flint.ml.migan import MiGan
 from flint.ml.tensor import Tensor
 from flint.ml.trellis_gaussians import GaussianColorField, gaussian_vertex_colors
 from flint.ml.trellis_mesh import trellis_mesh, trellis_model
@@ -23,6 +25,120 @@ from flint.ml.ultratex import ultratex_noise, ultratex_views
 from flint.ml.ultratex_dit import UltraTexDiT
 from flint.ml.ultratex_mesh import UltraTexProjector
 from flint.ml.ultratex_vae import UltraTexVAE, ultratex_encoder_path
+from flint.platform.os import file_size
+
+
+def delight_albedo_texture(mut tex: NativeTexture, strength: Float32 = Float32(0.45)):
+    """Intrinsic albedo delighting pass removing low-frequency directional shading / baked shadow
+    luminance bias while preserving surface chromaticity and fine high-frequency detail."""
+    var n = tex.width * tex.height
+    if n <= 0 or len(tex.pixels) < n or strength <= Float32(0.0):
+        return
+    var w = tex.width
+    var h = tex.height
+    var lum = List[Float32](length=n, fill=Float32(0.0))
+    var mean_lum = Float32(0.0)
+    for i in range(n):
+        var p = tex.pixels[i]
+        var r = Float32((p >> 16) & 0xFF) / Float32(255.0)
+        var g = Float32((p >> 8) & 0xFF) / Float32(255.0)
+        var b = Float32(p & 0xFF) / Float32(255.0)
+        var l = Float32(0.2126) * r + Float32(0.7152) * g + Float32(0.0722) * b
+        lum[i] = l
+        mean_lum += l
+    mean_lum /= Float32(n)
+    var target_l = max(Float32(0.15), mean_lum)
+    var s = min(Float32(0.85), max(Float32(0.0), strength))
+    # Box-filtered low-frequency illumination field (radius 3)
+    for y in range(h):
+        var y0 = max(0, y - 3)
+        var y1 = min(h - 1, y + 3)
+        for x in range(w):
+            var x0 = max(0, x - 3)
+            var x1 = min(w - 1, x + 3)
+            var lf = Float32(0.0)
+            var cnt = 0
+            for yy in range(y0, y1 + 1):
+                for xx in range(x0, x1 + 1):
+                    lf += lum[yy * w + xx]
+                    cnt += 1
+            lf /= Float32(max(1, cnt))
+            var gain = Float32(1.0) + s * (target_l / max(Float32(0.06), lf) - Float32(1.0))
+            gain = min(Float32(1.65), max(Float32(0.65), gain))
+            var idx = y * w + x
+            var p = tex.pixels[idx]
+            var a = p & UInt32(0xFF000000)
+            var r = min(Float32(255.0), max(Float32(0.0), Float32((p >> 16) & 0xFF) * gain + Float32(0.5)))
+            var g = min(Float32(255.0), max(Float32(0.0), Float32((p >> 8) & 0xFF) * gain + Float32(0.5)))
+            var b = min(Float32(255.0), max(Float32(0.0), Float32(p & 0xFF) * gain + Float32(0.5)))
+            tex.pixels[idx] = a | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b)
+
+
+def bake_tangent_normal_texture(albedo: NativeTexture, strength: Float32 = Float32(1.4)) -> NativeTexture:
+    """Bakes a tangent-space RGB normal map (`[128, 128, 255]` flat) from micro-detail luminance gradients."""
+    var tex = NativeTexture()
+    tex.width = albedo.width
+    tex.height = albedo.height
+    var w = albedo.width
+    var h = albedo.height
+    var n = w * h
+    tex.pixels = List[UInt32](length=n, fill=UInt32(0xFF8080FF))
+    if w < 2 or h < 2 or len(albedo.pixels) < n:
+        return tex^
+    var lum = List[Float32](length=n, fill=Float32(0.0))
+    for i in range(n):
+        var p = albedo.pixels[i]
+        lum[i] = (
+            Float32(0.299) * Float32((p >> 16) & 0xFF)
+            + Float32(0.587) * Float32((p >> 8) & 0xFF)
+            + Float32(0.114) * Float32(p & 0xFF)
+        ) / Float32(255.0)
+    for y in range(h):
+        var ym = max(0, y - 1)
+        var yp = min(h - 1, y + 1)
+        for x in range(w):
+            var xm = max(0, x - 1)
+            var xp = min(w - 1, x + 1)
+            var dx = (lum[y * w + xp] - lum[y * w + xm]) * strength
+            var dy = (lum[yp * w + x] - lum[ym * w + x]) * strength
+            var nx = -dx
+            var ny = -dy
+            var nz = Float32(1.0)
+            var inv_l = Float32(1.0) / sqrt(nx * nx + ny * ny + nz * nz)
+            nx *= inv_l
+            ny *= inv_l
+            nz *= inv_l
+            var r = UInt32(min(Float32(255.0), max(Float32(0.0), (nx * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+            var g = UInt32(min(Float32(255.0), max(Float32(0.0), (ny * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+            var b = UInt32(min(Float32(255.0), max(Float32(0.0), (nz * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+            tex.pixels[y * w + x] = UInt32(0xFF000000) | (r << 16) | (g << 8) | b
+    return tex^
+
+
+def _inpaint_occluded_texels(
+    mut tex: NativeTexture, migan_path: String, use_gpu: Bool
+):
+    """Fills occluded/transparent UV texels (`alpha < 128`) using `MiGan.inpaint_windows` when
+    weights are present, ensuring zero black/background seams on hidden folds."""
+    var n = tex.width * tex.height
+    if n <= 0 or len(tex.pixels) < n or migan_path.byte_length() == 0 or file_size(migan_path) <= 0:
+        return
+    var hole = List[UInt8](length=n, fill=0)
+    var holes = 0
+    for i in range(n):
+        if (tex.pixels[i] >> 24) < UInt32(128):
+            hole[i] = UInt8(255)
+            holes += 1
+    if holes == 0 or holes == n:
+        return
+    try:
+        var mig = MiGan.load(migan_path, use_gpu=use_gpu)
+        var filled = mig.inpaint_windows(tex.pixels, hole, tex.width, tex.height)
+        if len(filled) == n:
+            for i in range(n):
+                tex.pixels[i] = filled[i] | UInt32(0xFF000000)
+    except:
+        pass
 
 
 def ultratex_texture(
@@ -35,18 +151,19 @@ def ultratex_texture(
     use_gpu: Bool = True,
     verbose: Bool = False,
     colors: Optional[GaussianColorField] = None,
+    delight_albedo: Bool = True,
+    bake_tangent_normal: Bool = True,
+    migan_onnx_path: String = "",
 ) raises -> NativeModel:
-    """Texture the single static mesh of `model` with UltraTex base colour plus metallic-roughness.
-
-    With `colors` (the TRELLIS Gaussian field in the mesh frame), base-colour texels no
-    camera sees well, mostly the back and hidden folds, take the Gaussian colour instead.
-    """
+    """Texture the single static mesh of `model` with delighted UltraTex base colour,
+    occlusion-inpainted seams (`MiGan.inpaint_windows`), tangent-space normal map, and metallic-roughness."""
     if len(model.meshes) != 1 or len(model.skins) > 0 or model.meshes[0].morph_count > 0:
         raise Error("UltraTex expects a static single-mesh model")
     if not reference.valid:
         raise Error("UltraTex needs an RGBA reference image")
     var root = String(models_root[byte = 0 : models_root.byte_length() - 1]) if models_root.endswith("/") else models_root
     var dir = root + "/ultratex/"
+    var migan_path = migan_onnx_path if migan_onnx_path.byte_length() > 0 else (root + "/migan/migan_pipeline_v2.onnx")
     var projector = UltraTexProjector(model.meshes[0], view_size)
     var noise = ultratex_noise(view_size, seed)
     var ctx = hi3d_read_rows(dir + "empty-context.f32", 12288)
@@ -63,15 +180,22 @@ def ultratex_texture(
         var views = ultratex_views(vae, net, projector.normals, reference, ctx, Tensor(), noise, steps)
         if task == 0:
             mesh.texture = len(model.textures)
+            var base_tex = (
+                projector.blend(views, False, gaussian_atlas(projector, colors.value()), pad=False)
+                if colors
+                else projector.blend(views, False, NativeImage(), pad=False)
+            )
+            _inpaint_occluded_texels(base_tex, migan_path, use_gpu)
+            if delight_albedo:
+                delight_albedo_texture(base_tex)
+            model.textures.append(base_tex^)
+            if bake_tangent_normal:
+                mesh.normal_orm_texture = len(model.textures)
+                model.textures.append(bake_tangent_normal_texture(model.textures[mesh.texture]))
         else:
             mesh.orm_texture = len(model.textures)
             mesh.metallic = 1
             mesh.roughness = 1
-        if task == 0 and colors:
-            model.textures.append(projector.blend(views, False, gaussian_atlas(projector, colors.value())))
-        elif task == 0:
-            model.textures.append(projector.blend(views))
-        else:
             model.textures.append(projector.blend_material(views, model.textures[mesh.texture]))
     model.meshes[0] = mesh^
     return model^

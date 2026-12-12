@@ -13,20 +13,38 @@ Implements:
 """
 from std.collections import List
 from std.math import sqrt, abs, min, max, isfinite
+from flint.ai.eqs import (
+    CoverMap,
+    CoverPoint,
+    EQS_STATUS_DONE,
+    EnvQuery,
+    EnvQueryManager,
+    EqsResult,
+    find_best_cover,
+    generate_cover_points,
+)
 from flint.app.engine_app import EngineApp, EnginePlugin, FrameTime, Resource, Resources, STAGE_UPDATE
 from flint.assets.asset_ref import AssetRef
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
 from flint.core.jobs import JobPool
-from flint.core.math import Vec3
-from flint.core.detmath import det_cos, det_exp, det_pow
+from flint.core.math import Quat, Vec3
+from flint.core.detmath import det_atan2, det_cos, det_exp, det_pow
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import ParallelCommands, STORAGE_TABLE, World, comp_hash64
+from flint.nav.navmesh import NavMesh
+from flint.nav.pathfollow import (
+    NAV_FOLLOW_ARRIVED,
+    NAV_FOLLOW_FAILED,
+    NAV_FOLLOW_OFFMESH_TRAVERSE,
+    NavPathFollower,
+)
+from flint.nav.plugin import NavPluginStateResource
 from flint.physics.filter import CollisionFilter, CAT_ALL
 from flint.physics.solver_bodies import F8, LANES
 from flint.physics.world import PhysicsWorld
 from flint.scene.scene import ComponentRegistry
-from flint.scene.transform_hierarchy import SerializableComponent
+from flint.scene.transform_hierarchy import LocalTransform, Parent, SerializableComponent
 
 comptime BT_SUCCESS: UInt8 = 0
 comptime BT_FAILURE: UInt8 = 1
@@ -1423,11 +1441,569 @@ struct SpatialPerception(Copyable, Movable):
 
 
 # =========================================================================
-# 5. BehaviorTreeComponent, Codecs & AiPlugin
+# 5. Leaf Task Library, Tactical AI Resource, BehaviorTreeComponent & AiPlugin
 # =========================================================================
 
+comptime BT_TASK_MOVE_TO: Int = 0
+comptime BT_TASK_WAIT: Int = 1
+comptime BT_TASK_ROTATE_TO: Int = 2
+comptime BT_TASK_SET_BLACKBOARD: Int = 3
+comptime BT_TASK_RUN_EQS: Int = 4
+comptime BT_TASK_FIND_COVER: Int = 5
+
+comptime BB_VALUE_FLOAT: Int = 0
+comptime BB_VALUE_INT: Int = 1
+comptime BB_VALUE_VEC3: Int = 2
+comptime BB_VALUE_BOOL: Int = 3
+comptime BB_VALUE_ENTITY: Int = 4
+
+comptime _TASK_IDLE: Int = 0
+comptime _TASK_ACTIVE: Int = 1
+comptime _TASK_DONE: Int = 2
+
+comptime _RAD_TO_DEG: Float32 = 57.29577951
+comptime _BT_DEG_TO_RAD: Float32 = 0.01745329252
+comptime PerceptionBbSyncFn = def(Int, UInt64, Int) thin -> Bool
+
+
+struct BtTaskSpec(Copyable, ImplicitlyCopyable, Movable):
+    var kind: Int
+    var action_id: Int
+    var bb_key: Int
+    var value_type: Int
+    var value_f32: Float32
+    var value_int: Int
+    var value_vec: Vec3
+    var value_bool: Bool
+    var value_entity: UInt64
+    var radius: Float32  # MoveTo acceptance / RotateTo tol (deg) / Wait s / FindCover search radius
+    var aux_key: Int     # FindCover/RunEQS threat Vec3 blackboard key (-1 if unused)
+    var aux_f32: Float32 # FindCover crouch height
+
+    def __init__(
+        out self,
+        kind: Int,
+        action_id: Int,
+        bb_key: Int = -1,
+        radius: Float32 = 0.0,
+        aux_key: Int = -1,
+        aux_f32: Float32 = 0.8,
+    ):
+        self.kind = kind
+        self.action_id = action_id
+        self.bb_key = bb_key
+        self.value_type = BB_VALUE_FLOAT
+        self.value_f32 = 0.0
+        self.value_int = 0
+        self.value_vec = Vec3()
+        self.value_bool = False
+        self.value_entity = 0
+        self.radius = radius
+        self.aux_key = aux_key
+        self.aux_f32 = aux_f32
+
+
+struct BtAgentContext(Copyable, Movable):
+    """Agent body state the task library reads and writes."""
+    var position: Vec3
+    var yaw_deg: Float32  # forward = (sin(yaw), 0, cos(yaw))
+    var turn_rate_deg: Float32
+    var velocity: Vec3
+    var follower: NavPathFollower
+    var auto_integrate: Bool
+
+    def __init__(out self, position: Vec3 = Vec3(), max_speed: Float32 = 3.5):
+        self.position = position
+        self.yaw_deg = 0.0
+        self.turn_rate_deg = 360.0
+        self.velocity = Vec3()
+        self.follower = NavPathFollower(max_speed)
+        self.auto_integrate = True
+
+
+struct BtTaskLibrary(Copyable, Movable):
+    var specs: List[BtTaskSpec]
+    var phase: List[Int]
+    var last_exec: List[Int]
+    var timer: List[Float32]
+    var goal_cache: List[Vec3]
+    var eqs_handle: List[Int]
+    var eqs_queries: List[EnvQuery]
+    var services: BtServiceRegistry
+    var eqs_tasks_executed: Int
+    var cover_tasks_executed: Int
+
+    def __init__(out self):
+        self.specs = List[BtTaskSpec]()
+        self.phase = List[Int]()
+        self.last_exec = List[Int]()
+        self.timer = List[Float32]()
+        self.goal_cache = List[Vec3]()
+        self.eqs_handle = List[Int]()
+        self.eqs_queries = List[EnvQuery]()
+        self.services = BtServiceRegistry()
+        self.eqs_tasks_executed = 0
+        self.cover_tasks_executed = 0
+
+    def register_service(mut self, service_id: Int, callback: BtServiceCallback):
+        self.services.register(service_id, callback)
+
+    def _add(mut self, spec: BtTaskSpec) -> Int:
+        self.specs.append(spec)
+        self.phase.append(_TASK_IDLE)
+        self.last_exec.append(0)
+        self.timer.append(0.0)
+        self.goal_cache.append(Vec3())
+        self.eqs_handle.append(-1)
+        return len(self.specs) - 1
+
+    def add_move_to(mut self, action_id: Int, target_key: Int, acceptance_radius: Float32 = 0.4) -> Int:
+        return self._add(BtTaskSpec(BT_TASK_MOVE_TO, action_id, target_key, max(Float32(0.05), acceptance_radius)))
+
+    def add_wait(mut self, action_id: Int, seconds: Float32) -> Int:
+        return self._add(BtTaskSpec(BT_TASK_WAIT, action_id, -1, max(Float32(0.0), seconds)))
+
+    def add_rotate_to(mut self, action_id: Int, target_key: Int, tolerance_deg: Float32 = 3.0) -> Int:
+        return self._add(BtTaskSpec(BT_TASK_ROTATE_TO, action_id, target_key, max(Float32(0.1), tolerance_deg)))
+
+    def add_set_float(mut self, action_id: Int, key: Int, value: Float32) -> Int:
+        var s = BtTaskSpec(BT_TASK_SET_BLACKBOARD, action_id, key)
+        s.value_type = BB_VALUE_FLOAT
+        s.value_f32 = value
+        return self._add(s)
+
+    def add_set_int(mut self, action_id: Int, key: Int, value: Int) -> Int:
+        var s = BtTaskSpec(BT_TASK_SET_BLACKBOARD, action_id, key)
+        s.value_type = BB_VALUE_INT
+        s.value_int = value
+        return self._add(s)
+
+    def add_set_vec3(mut self, action_id: Int, key: Int, value: Vec3) -> Int:
+        var s = BtTaskSpec(BT_TASK_SET_BLACKBOARD, action_id, key)
+        s.value_type = BB_VALUE_VEC3
+        s.value_vec = value
+        return self._add(s)
+
+    def add_set_bool(mut self, action_id: Int, key: Int, value: Bool) -> Int:
+        var s = BtTaskSpec(BT_TASK_SET_BLACKBOARD, action_id, key)
+        s.value_type = BB_VALUE_BOOL
+        s.value_bool = value
+        return self._add(s)
+
+    def add_set_entity(mut self, action_id: Int, key: Int, value: UInt64) -> Int:
+        var s = BtTaskSpec(BT_TASK_SET_BLACKBOARD, action_id, key)
+        s.value_type = BB_VALUE_ENTITY
+        s.value_entity = value
+        return self._add(s)
+
+    def add_run_eqs(
+        mut self,
+        action_id: Int,
+        out_bb_key: Int,
+        var query: EnvQuery,
+        threat_key: Int = -1,
+    ) -> Int:
+        var q_idx = len(self.eqs_queries)
+        self.eqs_queries.append(query^)
+        var s = BtTaskSpec(BT_TASK_RUN_EQS, action_id, out_bb_key, Float32(0.0), threat_key)
+        s.value_int = q_idx
+        return self._add(s)
+
+    def add_find_cover(
+        mut self,
+        action_id: Int,
+        out_bb_key: Int,
+        threat_key: Int,
+        search_radius: Float32 = 12.0,
+        crouch_height: Float32 = 0.8,
+    ) -> Int:
+        var s = BtTaskSpec(
+            BT_TASK_FIND_COVER,
+            action_id,
+            out_bb_key,
+            max(Float32(1.0), search_radius),
+            threat_key,
+            max(Float32(0.2), crouch_height),
+        )
+        return self._add(s)
+
+    def prime(self, mut state: BtExecutionState):
+        for i in range(len(self.specs)):
+            state.set_action_status(self.specs[i].action_id, BT_RUNNING)
+
+    def _exec_count(self, state: BtExecutionState, aid: Int) -> Int:
+        if aid >= 0 and aid < len(state.action_exec_counts):
+            return state.action_exec_counts[aid]
+        return 0
+
+    def _start(mut self, i: Int, bb: Blackboard, mut ctx: BtAgentContext, nav: NavMesh):
+        var sp = self.specs[i]
+        self.timer[i] = 0.0
+        self.eqs_handle[i] = -1
+        if sp.kind == BT_TASK_MOVE_TO:
+            var tgt = bb.get_vec3(sp.bb_key)
+            self.goal_cache[i] = tgt
+            ctx.follower.arrival_radius = sp.radius
+            ctx.follower.set_goal(nav, ctx.position, tgt)
+
+    def _abort(mut self, i: Int, mut ctx: BtAgentContext):
+        self.eqs_handle[i] = -1
+        if self.specs[i].kind == BT_TASK_MOVE_TO:
+            ctx.follower.stop()
+            ctx.velocity = Vec3()
+
+    def _step(mut self, i: Int, mut bb: Blackboard, mut ctx: BtAgentContext, nav: NavMesh, dt: Float32) -> UInt8:
+        var sp = self.specs[i]
+        if sp.kind == BT_TASK_SET_BLACKBOARD:
+            if sp.value_type == BB_VALUE_FLOAT:
+                bb.set_float(sp.bb_key, sp.value_f32)
+            elif sp.value_type == BB_VALUE_INT:
+                bb.set_int(sp.bb_key, sp.value_int)
+            elif sp.value_type == BB_VALUE_VEC3:
+                bb.set_vec3(sp.bb_key, sp.value_vec)
+            elif sp.value_type == BB_VALUE_BOOL:
+                bb.set_bool(sp.bb_key, sp.value_bool)
+            else:
+                bb.set_entity(sp.bb_key, sp.value_entity)
+            return BT_SUCCESS
+        if sp.kind == BT_TASK_WAIT:
+            self.timer[i] += dt
+            return BT_SUCCESS if self.timer[i] >= sp.radius - Float32(1.0e-5) else BT_RUNNING
+        if sp.kind == BT_TASK_ROTATE_TO:
+            var tgt = bb.get_vec3(sp.bb_key)
+            var dx = tgt.x - ctx.position.x
+            var dz = tgt.z - ctx.position.z
+            if dx * dx + dz * dz < Float32(1.0e-8):
+                return BT_SUCCESS
+            var want = det_atan2(dx, dz) * _RAD_TO_DEG
+            var diff = want - ctx.yaw_deg
+            while diff > Float32(180.0):
+                diff -= Float32(360.0)
+            while diff < Float32(-180.0):
+                diff += Float32(360.0)
+            if abs(diff) <= sp.radius:
+                return BT_SUCCESS
+            var step = ctx.turn_rate_deg * dt
+            if abs(diff) <= step:
+                ctx.yaw_deg = want
+                return BT_SUCCESS
+            ctx.yaw_deg += step if diff > Float32(0.0) else -step
+            return BT_RUNNING
+        var tgt = bb.get_vec3(sp.bb_key)
+        if (tgt - self.goal_cache[i]).length_squared() > sp.radius * sp.radius:
+            self.goal_cache[i] = tgt
+            ctx.follower.set_goal(nav, ctx.position, tgt)
+        var dx = tgt.x - ctx.position.x
+        var dz = tgt.z - ctx.position.z
+        if dx * dx + dz * dz <= sp.radius * sp.radius:
+            ctx.velocity = Vec3()
+            ctx.follower.stop()
+            return BT_SUCCESS
+        ctx.velocity = ctx.follower.update(nav, ctx.position, dt)
+        if ctx.follower.state == NAV_FOLLOW_FAILED:
+            ctx.velocity = Vec3()
+            return BT_FAILURE
+        if ctx.follower.state == NAV_FOLLOW_ARRIVED:
+            ctx.velocity = Vec3()
+            return BT_SUCCESS
+        if ctx.velocity.length_squared() > Float32(1.0e-8):
+            ctx.yaw_deg = det_atan2(ctx.velocity.x, ctx.velocity.z) * _RAD_TO_DEG
+        return BT_RUNNING
+
+    def _step_with_physics(
+        mut self,
+        i: Int,
+        mut bb: Blackboard,
+        mut ctx: BtAgentContext,
+        nav: NavMesh,
+        physics: PhysicsWorld,
+        dt: Float32,
+    ) -> UInt8:
+        var sp = self.specs[i]
+        if sp.kind == BT_TASK_RUN_EQS:
+            var q_idx = sp.value_int
+            if q_idx < 0 or q_idx >= len(self.eqs_queries):
+                return BT_FAILURE
+            var q = self.eqs_queries[q_idx].copy()
+            q.center = ctx.position
+            var res = q.run(nav, physics)
+            self.eqs_tasks_executed += 1
+            if res.best_index >= 0 and res.best_index < len(res.items):
+                bb.set_vec3(sp.bb_key, res.items[res.best_index].pos)
+                return BT_SUCCESS
+            return BT_FAILURE
+        if sp.kind == BT_TASK_FIND_COVER:
+            var threat = bb.get_vec3(sp.aux_key) if sp.aux_key >= 0 else Vec3()
+            var pts = generate_cover_points(nav, physics, Float32(1.0), sp.aux_f32)
+            var filtered = List[CoverPoint]()
+            var r2 = sp.radius * sp.radius
+            for pi in range(len(pts)):
+                if (pts[pi].pos - ctx.position).length_squared() <= r2:
+                    filtered.append(pts[pi])
+            var best_i = find_best_cover(filtered, ctx.position, threat, physics, sp.aux_f32)
+            self.cover_tasks_executed += 1
+            if best_i >= 0 and best_i < len(filtered):
+                bb.set_vec3(sp.bb_key, filtered[best_i].pos)
+                return BT_SUCCESS
+            return BT_FAILURE
+        return self._step(i, bb, ctx, nav, dt)
+
+    def tick(
+        mut self,
+        tree: BehaviorTree,
+        mut bb: Blackboard,
+        mut state: BtExecutionState,
+        mut ctx: BtAgentContext,
+        nav: NavMesh,
+        dt: Float32,
+    ) -> UInt8:
+        var empty_phys = PhysicsWorld()
+        return self.tick_with_physics(tree, bb, state, ctx, nav, empty_phys, dt)
+
+    def tick_with_physics(
+        mut self,
+        tree: BehaviorTree,
+        mut bb: Blackboard,
+        mut state: BtExecutionState,
+        mut ctx: BtAgentContext,
+        nav: NavMesh,
+        physics: PhysicsWorld,
+        dt: Float32,
+    ) -> UInt8:
+        var safe_dt = dt if (isfinite(dt) and dt > Float32(0.0)) else Float32(0.0)
+        var st = tree.tick(bb, state, safe_dt)
+        _ = self.services.dispatch_state(state, bb, safe_dt)
+        ctx.velocity = Vec3()
+        for i in range(len(self.specs)):
+            var aid = self.specs[i].action_id
+            var cnt = self._exec_count(state, aid)
+            var evaluated = cnt != self.last_exec[i]
+            self.last_exec[i] = cnt
+            if self.phase[i] == _TASK_DONE:
+                self.phase[i] = _TASK_IDLE
+                state.set_action_status(aid, BT_RUNNING)
+                continue
+            if evaluated:
+                if self.phase[i] == _TASK_IDLE:
+                    self._start(i, bb, ctx, nav)
+                    self.phase[i] = _TASK_ACTIVE
+                var r = self._step_with_physics(i, bb, ctx, nav, physics, safe_dt)
+                if r != BT_RUNNING:
+                    self.phase[i] = _TASK_DONE
+                    state.set_action_status(aid, r)
+            elif self.phase[i] == _TASK_ACTIVE:
+                self.phase[i] = _TASK_IDLE
+                self._abort(i, ctx)
+        if ctx.auto_integrate:
+            if ctx.follower.offmesh_landed:
+                ctx.follower.offmesh_landed = False
+                ctx.position = ctx.follower.offmesh_to
+            if ctx.follower.state == NAV_FOLLOW_OFFMESH_TRAVERSE:
+                ctx.position = ctx.follower.offmesh_position()
+            elif ctx.velocity.length_squared() > Float32(0.0):
+                var np = ctx.position + ctx.velocity * safe_dt
+                var near = nav.find_nearest_poly(np, Float32(2.0))
+                if near[0] >= 0:
+                    np.y = near[1].y
+                ctx.position = np
+        return st
+
+    def _step_with_tactical(
+        mut self,
+        i: Int,
+        mut bb: Blackboard,
+        mut ctx: BtAgentContext,
+        nav: NavMesh,
+        physics: PhysicsWorld,
+        mut cover_map: CoverMap,
+        mut eqs_mgr: EnvQueryManager,
+        dt: Float32,
+    ) -> UInt8:
+        """Executes `BT_TASK_FIND_COVER` via cached spatial-hashed `CoverMap` and
+        `BT_TASK_RUN_EQS` asynchronously across frames via `eqs_handle` + `eqs_mgr.take_result`."""
+        var sp = self.specs[i]
+        if sp.kind == BT_TASK_FIND_COVER:
+            var threat = bb.get_vec3(sp.aux_key) if sp.aux_key >= 0 else Vec3()
+            if cover_map.baked_epoch != nav.epoch or len(cover_map.points) == 0:
+                _ = cover_map.bake(nav, physics, Float32(1.0), sp.aux_f32)
+            var found = cover_map.find_best_cover(ctx.position, threat, physics, sp.radius, sp.aux_f32)
+            self.cover_tasks_executed += 1
+            if found[0]:
+                bb.set_vec3(sp.bb_key, found[1].pos)
+                return BT_SUCCESS
+            return BT_FAILURE
+        if sp.kind == BT_TASK_RUN_EQS:
+            var q_idx = sp.value_int
+            if q_idx < 0 or q_idx >= len(self.eqs_queries):
+                return BT_FAILURE
+            var hid = self.eqs_handle[i]
+            if hid < 0:
+                var q = self.eqs_queries[q_idx].copy()
+                q.center = ctx.position
+                hid = eqs_mgr.submit(q, nav)
+                self.eqs_handle[i] = hid
+                if hid < 0:
+                    return BT_FAILURE
+                _ = eqs_mgr.step_budgeted(nav, physics)
+            if eqs_mgr.status(hid) != EQS_STATUS_DONE:
+                return BT_RUNNING
+            var res = eqs_mgr.take_result(hid)
+            self.eqs_handle[i] = -1
+            self.eqs_tasks_executed += 1
+            if res.best_index >= 0 and res.best_index < len(res.items):
+                bb.set_vec3(sp.bb_key, res.items[res.best_index].pos)
+                return BT_SUCCESS
+            return BT_FAILURE
+        return self._step_with_physics(i, bb, ctx, nav, physics, dt)
+
+    def tick_with_tactical(
+        mut self,
+        tree: BehaviorTree,
+        mut bb: Blackboard,
+        mut state: BtExecutionState,
+        mut ctx: BtAgentContext,
+        nav: NavMesh,
+        physics: PhysicsWorld,
+        mut cover_map: CoverMap,
+        mut eqs_mgr: EnvQueryManager,
+        dt: Float32,
+    ) -> UInt8:
+        """Full tactical BT tick routing cover & EQS tasks through shared `CoverMap` & `EnvQueryManager`."""
+        var safe_dt = dt if (isfinite(dt) and dt > Float32(0.0)) else Float32(0.0)
+        var n = len(self.specs)
+        var prev_counts = List[Int](capacity=n)
+        for i in range(n):
+            var aid = self.specs[i].action_id
+            prev_counts.append(state.action_exec_counts[aid] if aid < len(state.action_exec_counts) else 0)
+        var st = tree.tick(bb, state, safe_dt)
+        if len(self.services.bindings) > 0:
+            _ = self.services.dispatch_state(state, bb, safe_dt)
+        for i in range(n):
+            var aid = self.specs[i].action_id
+            var after = state.action_exec_counts[aid] if aid < len(state.action_exec_counts) else 0
+            if after > prev_counts[i]:
+                if self.phase[i] == _TASK_DONE:
+                    self.phase[i] = _TASK_IDLE
+                    state.set_action_status(aid, BT_RUNNING)
+                    continue
+                if self.phase[i] == _TASK_IDLE:
+                    self._start(i, bb, ctx, nav)
+                    self.phase[i] = _TASK_ACTIVE
+                var r = self._step_with_tactical(i, bb, ctx, nav, physics, cover_map, eqs_mgr, safe_dt)
+                if r != BT_RUNNING:
+                    self.phase[i] = _TASK_DONE
+                    state.set_action_status(aid, r)
+            elif self.phase[i] == _TASK_ACTIVE:
+                self.phase[i] = _TASK_IDLE
+                self._abort(i, ctx)
+        if ctx.auto_integrate:
+            if ctx.follower.offmesh_landed:
+                ctx.follower.offmesh_landed = False
+                ctx.position = ctx.follower.offmesh_to
+            if ctx.follower.state == NAV_FOLLOW_OFFMESH_TRAVERSE:
+                ctx.position = ctx.follower.offmesh_position()
+            elif ctx.velocity.length_squared() > Float32(0.0):
+                var np = ctx.position + ctx.velocity * safe_dt
+                var near = nav.find_nearest_poly(np, Float32(2.0))
+                if near[0] >= 0:
+                    np.y = near[1].y
+                ctx.position = np
+        return st
+
+
+def _noop_perception_sync(_res_addr: Int, _entity_bits: UInt64, _bb_addr: Int) -> Bool:
+    return False
+
+
+struct TacticalAiResource(Resource, Movable):
+    """Unified tactical AI service bridging spatial-hashed `CoverMap`, time-sliced budgeted
+    `EnvQueryManager`, Perception-to-Blackboard sync hook, and `BtTaskLibrary` stats."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.ai.TacticalAiResource")
+    var eqs_queries_run: Int
+    var cover_queries_run: Int
+    var agent_ticks: Int
+    var services_drained: Int
+    var services_dispatched: Int
+    var services: BtServiceRegistry
+    var cover_map: CoverMap
+    var eqs_manager: EnvQueryManager
+    var perception_sync_fn: PerceptionBbSyncFn
+    var has_perception_sync: Bool
+
+    def __init__(out self, eqs_ops_per_frame: Int = 24):
+        self.eqs_queries_run = 0
+        self.cover_queries_run = 0
+        self.agent_ticks = 0
+        self.services_drained = 0
+        self.services_dispatched = 0
+        self.services = BtServiceRegistry()
+        self.cover_map = CoverMap()
+        self.eqs_manager = EnvQueryManager(eqs_ops_per_frame)
+        self.perception_sync_fn = _noop_perception_sync
+        self.has_perception_sync = False
+
+    def set_perception_sync_hook(mut self, hook: PerceptionBbSyncFn):
+        self.perception_sync_fn = hook
+        self.has_perception_sync = True
+
+    def register_service(mut self, service_id: Int, callback: BtServiceCallback):
+        self.services.register(service_id, callback)
+
+    def bake_cover_map(
+        mut self,
+        nav: NavMesh,
+        physics: PhysicsWorld,
+        spacing: Float32 = 1.0,
+        crouch_height: Float32 = 0.8,
+    ) -> Int:
+        return self.cover_map.bake(nav, physics, spacing, crouch_height)
+
+    def submit_eqs(mut self, query: EnvQuery, nav: NavMesh) -> Int:
+        self.eqs_queries_run += 1
+        return self.eqs_manager.submit(query, nav)
+
+    def run_eqs(mut self, query: EnvQuery, nav: NavMesh, physics: PhysicsWorld) -> EqsResult:
+        self.eqs_queries_run += 1
+        return query.run(nav, physics)
+
+    def find_cover(
+        mut self,
+        agent_pos: Vec3,
+        threat_pos: Vec3,
+        nav: NavMesh,
+        physics: PhysicsWorld,
+        search_radius: Float32 = 12.0,
+        crouch_height: Float32 = 0.8,
+    ) -> Tuple[Bool, CoverPoint]:
+        self.cover_queries_run += 1
+        if self.cover_map.baked_epoch != nav.epoch or len(self.cover_map.points) == 0:
+            _ = self.cover_map.bake(nav, physics, crouch_height=crouch_height)
+        return self.cover_map.find_best_cover(agent_pos, threat_pos, physics, search_radius, crouch_height)
+
+    def find_cover_in_points(
+        mut self,
+        points: List[CoverPoint],
+        agent_pos: Vec3,
+        threat_pos: Vec3,
+        physics: PhysicsWorld,
+        search_radius: Float32 = 12.0,
+        crouch_height: Float32 = 0.8,
+    ) -> Tuple[Bool, CoverPoint]:
+        self.cover_queries_run += 1
+        var filtered = List[CoverPoint]()
+        var r2 = search_radius * search_radius
+        for i in range(len(points)):
+            if search_radius <= Float32(0.0) or (points[i].pos - agent_pos).length_squared() <= r2:
+                filtered.append(points[i])
+        var idx = find_best_cover(filtered, agent_pos, threat_pos, physics, crouch_height)
+        if idx >= 0 and idx < len(filtered):
+            return (True, filtered[idx])
+        return (False, CoverPoint(Vec3(), Vec3(), -1, False))
+
+
 struct BehaviorTreeComponent(SerializableComponent):
-    """ECS component holding a `BehaviorTree`, `Blackboard`, `BtExecutionState`, and tick cadence."""
+    """Unified ECS AI component holding a `BehaviorTree` (or zero-copy shared `tree_slot` in
+    `BehaviorTreeAssetRegistry`), `Blackboard`, `BtExecutionState`, `BtTaskLibrary`, and `BtAgentContext`."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.ai.BehaviorTreeComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "BehaviorTreeComponent"
@@ -1438,6 +2014,10 @@ struct BehaviorTreeComponent(SerializableComponent):
     var blackboard: Blackboard
     var state: BtExecutionState
     var tree_ref: AssetRef
+    var tree_slot: Int
+    var tasks: BtTaskLibrary
+    var ctx: BtAgentContext
+    var last_status: UInt8
     var enabled: Bool
     var tick_interval_sec: Float32
     var accum_sec: Float32
@@ -1447,6 +2027,10 @@ struct BehaviorTreeComponent(SerializableComponent):
         self.blackboard = Blackboard()
         self.state = BtExecutionState()
         self.tree_ref = AssetRef()
+        self.tree_slot = -1
+        self.tasks = BtTaskLibrary()
+        self.ctx = BtAgentContext()
+        self.last_status = UInt8(0)
         self.enabled = True
         self.tick_interval_sec = 0.0
         self.accum_sec = 0.0
@@ -1461,8 +2045,31 @@ struct BehaviorTreeComponent(SerializableComponent):
         self.blackboard = Blackboard()
         self.state = BtExecutionState()
         self.tree_ref = AssetRef()
+        self.tree_slot = -1
+        self.tasks = BtTaskLibrary()
+        self.ctx = BtAgentContext()
+        self.last_status = UInt8(0)
         self.enabled = enabled
         self.tick_interval_sec = tick_interval_sec if isfinite(tick_interval_sec) else Float32(0.0)
+        self.accum_sec = 0.0
+
+    def __init__(
+        out self,
+        var tree: BehaviorTree,
+        var tasks: BtTaskLibrary,
+        max_speed: Float32 = 3.5,
+        enabled: Bool = True,
+    ):
+        self.tree = tree^
+        self.blackboard = Blackboard()
+        self.state = BtExecutionState()
+        self.tree_ref = AssetRef()
+        self.tree_slot = -1
+        self.tasks = tasks^
+        self.ctx = BtAgentContext(Vec3(), max_speed)
+        self.last_status = UInt8(0)
+        self.enabled = enabled
+        self.tick_interval_sec = 0.0
         self.accum_sec = 0.0
 
     def __init__(out self, *, copy: Self):
@@ -1470,6 +2077,10 @@ struct BehaviorTreeComponent(SerializableComponent):
         self.blackboard = copy.blackboard.copy()
         self.state = copy.state.copy()
         self.tree_ref = copy.tree_ref.copy()
+        self.tree_slot = copy.tree_slot
+        self.tasks = copy.tasks.copy()
+        self.ctx = copy.ctx.copy()
+        self.last_status = copy.last_status
         self.enabled = copy.enabled
         self.tick_interval_sec = copy.tick_interval_sec
         self.accum_sec = copy.accum_sec
@@ -1930,6 +2541,9 @@ def _sys_ai_behavior_tree_tick(
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
+    """Unified single-path AI tick: advances budgeted EQS, resolves zero-copy shared `tree_slot`,
+    syncs `PerceptionResource` -> `Blackboard`, executes `BtTaskLibrary` / `BehaviorTree`,
+    integrates `LocalTransform`, and drains all `BT_NODE_SERVICE` callbacks."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
     var dt = Float32(1.0 / 60.0)
@@ -1938,6 +2552,17 @@ def _sys_ai_behavior_tree_tick(
         var raw_dt = ft_opt.value()[unsafe_offset=0].delta_seconds
         dt = max(Float32(0.0), raw_dt) if isfinite(raw_dt) else Float32(0.0)
     var reg_opt = resources.get_ptr_mut[BehaviorTreeAssetRegistry]()
+    var tac_opt = resources.get_ptr_mut[TacticalAiResource]()
+    var nav_opt = resources.get_ptr[NavPluginStateResource]()
+    var phys_opt = resources.get_ptr[PhysicsWorld]()
+    var empty_nav = NavMesh()
+
+    # 1. Advance time-sliced budgeted EQS queries once per frame
+    if tac_opt and nav_opt and phys_opt:
+        _ = tac_opt.value()[unsafe_offset=0].eqs_manager.step_budgeted(
+            nav_opt.value()[unsafe_offset=0].navmesh,
+            phys_opt.value()[unsafe_offset=0],
+        )
 
     var bt_mask = world.bit_for[BehaviorTreeComponent]()
     var ents = world.query_entities(bt_mask)
@@ -1949,14 +2574,31 @@ def _sys_ai_behavior_tree_tick(
         ref btc = btc_opt.value()[unsafe_offset=0]
         if not btc.enabled:
             continue
-        # Resolve shared `tree_ref` from `BehaviorTreeAssetRegistry` when inline tree is empty
+
+        # 2. Resolve shared `tree_slot` in `BehaviorTreeAssetRegistry` WITHOUT copying `trees[tidx]`!
         if len(btc.tree.nodes) == 0 and reg_opt and btc.tree_ref.rel_path.byte_length() > 0:
-            var tidx = reg_opt.value()[unsafe_offset=0].find_tree(btc.tree_ref.rel_path)
-            if tidx >= 0:
-                btc.tree = reg_opt.value()[unsafe_offset=0].trees[tidx].copy()
-                reg_opt.value()[unsafe_offset=0].refs_resolved += 1
-        if len(btc.tree.nodes) == 0:
+            ref reg = reg_opt.value()[unsafe_offset=0]
+            if btc.tree_slot < 0 or btc.tree_slot >= len(reg.trees):
+                var tidx = reg.find_tree(btc.tree_ref.rel_path)
+                if tidx >= 0:
+                    btc.tree_slot = tidx
+                    reg.refs_resolved += 1
+
+        var use_shared = (
+            len(btc.tree.nodes) == 0
+            and Bool(reg_opt)
+            and btc.tree_slot >= 0
+            and btc.tree_slot < len(reg_opt.value()[unsafe_offset=0].trees)
+        )
+        if not use_shared and len(btc.tree.nodes) == 0:
             continue
+
+        # 3. Perception -> Blackboard sync hook (wired by TacticalAiPlugin / PerceptionPlugin)
+        if tac_opt and tac_opt.value()[unsafe_offset=0].has_perception_sync:
+            _ = tac_opt.value()[unsafe_offset=0].perception_sync_fn(
+                Int(res_ptr), e.to_bits(), Int(Pointer(to=btc.blackboard))
+            )
+
         var step_dt = dt
         if btc.tick_interval_sec > Float32(0.0):
             if not isfinite(btc.accum_sec):
@@ -1966,12 +2608,106 @@ def _sys_ai_behavior_tree_tick(
                 continue
             step_dt = btc.accum_sec
             btc.accum_sec = Float32(0.0)
-        _ = btc.tree.tick(btc.blackboard, btc.state, step_dt)
-        # Always drain `pending_services` and dispatch registered callbacks so services never leak
+
+        var has_tasks = len(btc.tasks.specs) > 0
+        var lt_opt = world.get_ptr_mut[LocalTransform](e)
+        if has_tasks and lt_opt:
+            btc.ctx.position = lt_opt.value()[unsafe_offset=0].translation
+        var prev_yaw = btc.ctx.yaw_deg
+        var prev_svc_disp = btc.tasks.services.dispatch_count
+        var prev_eqs_tasks = btc.tasks.eqs_tasks_executed
+        var prev_cov_tasks = btc.tasks.cover_tasks_executed
+
+        if has_tasks:
+            if nav_opt and phys_opt and tac_opt:
+                ref tac_ref = tac_opt.value()[unsafe_offset=0]
+                if use_shared:
+                    btc.last_status = btc.tasks.tick_with_tactical(
+                        reg_opt.value()[unsafe_offset=0].trees[btc.tree_slot],
+                        btc.blackboard, btc.state, btc.ctx,
+                        nav_opt.value()[unsafe_offset=0].navmesh,
+                        phys_opt.value()[unsafe_offset=0],
+                        tac_ref.cover_map, tac_ref.eqs_manager, step_dt,
+                    )
+                else:
+                    btc.last_status = btc.tasks.tick_with_tactical(
+                        btc.tree, btc.blackboard, btc.state, btc.ctx,
+                        nav_opt.value()[unsafe_offset=0].navmesh,
+                        phys_opt.value()[unsafe_offset=0],
+                        tac_ref.cover_map, tac_ref.eqs_manager, step_dt,
+                    )
+            elif nav_opt and phys_opt:
+                if use_shared:
+                    btc.last_status = btc.tasks.tick_with_physics(
+                        reg_opt.value()[unsafe_offset=0].trees[btc.tree_slot],
+                        btc.blackboard, btc.state, btc.ctx,
+                        nav_opt.value()[unsafe_offset=0].navmesh,
+                        phys_opt.value()[unsafe_offset=0], step_dt,
+                    )
+                else:
+                    btc.last_status = btc.tasks.tick_with_physics(
+                        btc.tree, btc.blackboard, btc.state, btc.ctx,
+                        nav_opt.value()[unsafe_offset=0].navmesh,
+                        phys_opt.value()[unsafe_offset=0], step_dt,
+                    )
+            elif nav_opt:
+                if use_shared:
+                    btc.last_status = btc.tasks.tick(
+                        reg_opt.value()[unsafe_offset=0].trees[btc.tree_slot],
+                        btc.blackboard, btc.state, btc.ctx,
+                        nav_opt.value()[unsafe_offset=0].navmesh, step_dt,
+                    )
+                else:
+                    btc.last_status = btc.tasks.tick(
+                        btc.tree, btc.blackboard, btc.state, btc.ctx,
+                        nav_opt.value()[unsafe_offset=0].navmesh, step_dt,
+                    )
+            else:
+                if use_shared:
+                    btc.last_status = btc.tasks.tick(
+                        reg_opt.value()[unsafe_offset=0].trees[btc.tree_slot],
+                        btc.blackboard, btc.state, btc.ctx, empty_nav, step_dt,
+                    )
+                else:
+                    btc.last_status = btc.tasks.tick(
+                        btc.tree, btc.blackboard, btc.state, btc.ctx, empty_nav, step_dt,
+                    )
+            if lt_opt and not world.has[Parent](e):
+                ref lt = lt_opt.value()[unsafe_offset=0]
+                if btc.ctx.auto_integrate:
+                    lt.translation = btc.ctx.position
+                elif btc.ctx.velocity.length_squared() > Float32(1.0e-8):
+                    lt.translation = lt.translation + btc.ctx.velocity * step_dt
+                    btc.ctx.position = lt.translation
+                if isfinite(btc.ctx.yaw_deg) and (
+                    abs(btc.ctx.yaw_deg - prev_yaw) > Float32(1.0e-5)
+                    or btc.ctx.velocity.length_squared() > Float32(1.0e-8)
+                ):
+                    lt.rotation = Quat.from_axis_angle(
+                        Vec3(0.0, 1.0, 0.0), btc.ctx.yaw_deg * _BT_DEG_TO_RAD
+                    )
+        else:
+            if use_shared:
+                btc.last_status = reg_opt.value()[unsafe_offset=0].trees[btc.tree_slot].tick(
+                    btc.blackboard, btc.state, step_dt
+                )
+            else:
+                btc.last_status = btc.tree.tick(btc.blackboard, btc.state, step_dt)
+
+        # 4. Drain `pending_services` and dispatch via `BehaviorTreeAssetRegistry` & `TacticalAiResource`
+        var local_dispatched = btc.tasks.services.dispatch_count - prev_svc_disp
         var svcs = btc.state.take_services()
         if len(svcs) > 0 and reg_opt:
             ref reg = reg_opt.value()[unsafe_offset=0]
             reg.services_dispatched += reg.services.dispatch_ids(svcs, btc.blackboard, step_dt)
+        if tac_opt:
+            ref tac = tac_opt.value()[unsafe_offset=0]
+            tac.eqs_queries_run += btc.tasks.eqs_tasks_executed - prev_eqs_tasks
+            tac.cover_queries_run += btc.tasks.cover_tasks_executed - prev_cov_tasks
+            var global_dispatched = tac.services.dispatch_ids(svcs, btc.blackboard, step_dt) if len(svcs) > 0 else 0
+            tac.services_dispatched += local_dispatched + global_dispatched
+            tac.services_drained += local_dispatched + len(svcs)
+            tac.agent_ticks += 1
 
 
 def _has_ai_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:
@@ -1983,7 +2719,8 @@ def _has_ai_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:
 
 
 struct AiPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
-    """Registers `BehaviorTreeComponent`, `BehaviorTreeAssetRegistry`, and schedules `STAGE_UPDATE` ticking."""
+    """Unified AI Plugin: registers `BehaviorTreeComponent`, `BehaviorTreeAssetRegistry`,
+    `TacticalAiResource`, and schedules single-path `flint.ai.behavior_tree_tick` (`exclusive=False`)."""
 
     def __init__(out self):
         pass
@@ -1992,19 +2729,26 @@ struct AiPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         register_ai_components(app.world)
         if not app.resources.has[BehaviorTreeAssetRegistry]():
             app.insert_resource[BehaviorTreeAssetRegistry](BehaviorTreeAssetRegistry())
+        if not app.resources.has[TacticalAiResource]():
+            app.insert_resource[TacticalAiResource](TacticalAiResource())
         if _has_ai_system(app, STAGE_UPDATE, "flint.ai.behavior_tree_tick"):
             return
         var b_bt = app.world.bit_for[BehaviorTreeComponent]()
+        var b_lt = app.world.bit_for[LocalTransform]()
+        var b_par = app.world.bit_for[Parent]()
         var r_reads = List[UInt64]()
         r_reads.append(FrameTime.RESOURCE_ID)
+        r_reads.append(NavPluginStateResource.RESOURCE_ID)
+        r_reads.append(PhysicsWorld.RESOURCE_ID)
         var r_writes = List[UInt64]()
         r_writes.append(BehaviorTreeAssetRegistry.RESOURCE_ID)
+        r_writes.append(TacticalAiResource.RESOURCE_ID)
         _ = app.add_system(
             STAGE_UPDATE,
             "flint.ai.behavior_tree_tick",
             _sys_ai_behavior_tree_tick,
-            reads=b_bt,
-            writes=b_bt,
+            reads=b_bt.union(b_lt).union(b_par),
+            writes=b_bt.union(b_lt),
             exclusive=False,
             res_reads=r_reads,
             res_writes=r_writes,

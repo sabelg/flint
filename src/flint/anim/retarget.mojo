@@ -31,6 +31,7 @@ drifts during the source's contact phases, and its height error against the scal
 """
 from std.math import abs, max, min, sqrt, atan2
 from flint.core.math import Quat, Vec3
+from flint.core.transform import Mat4, trs
 from flint.core.ik import shortest_arc_quat
 from flint.assets.model import NativeAnimation, NativeChannel, NativeModel
 
@@ -147,17 +148,92 @@ struct RetargetSkeleton(Copyable, Movable):
         self.world(self.rest_r, root, out_p, out_r)
 
 
+def _orthonormal_rot_from_mat4(m: Mat4) -> Quat:
+    var c0 = Vec3(m.at(0, 0), m.at(1, 0), m.at(2, 0))
+    var c1 = Vec3(m.at(0, 1), m.at(1, 1), m.at(2, 1))
+    var c2 = Vec3(m.at(0, 2), m.at(1, 2), m.at(2, 2))
+    var x = c0.normalized()
+    if x.length_squared() < Float32(0.5):
+        x = Vec3(1.0, 0.0, 0.0)
+    var y = (c1 - x * c1.dot(x)).normalized()
+    if y.length_squared() < Float32(0.5):
+        y = Vec3(0.0, 1.0, 0.0)
+    var z = x.cross(y).normalized()
+    if z.dot(c2) < Float32(0.0):
+        z = z * Float32(-1.0)
+    var m00 = x.x; var m01 = y.x; var m02 = z.x
+    var m10 = x.y; var m11 = y.y; var m12 = z.y
+    var m20 = x.z; var m21 = y.z; var m22 = z.z
+    var trace = m00 + m11 + m22
+    if trace > Float32(0.0):
+        var s = sqrt(trace + Float32(1.0)) * Float32(2.0)
+        return Quat((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, Float32(0.25) * s).normalized()
+    if m00 > m11 and m00 > m22:
+        var s = sqrt(max(Float32(1.0e-8), Float32(1.0) + m00 - m11 - m22)) * Float32(2.0)
+        return Quat(Float32(0.25) * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s).normalized()
+    if m11 > m22:
+        var s = sqrt(max(Float32(1.0e-8), Float32(1.0) + m11 - m00 - m22)) * Float32(2.0)
+        return Quat((m01 + m10) / s, Float32(0.25) * s, (m12 + m21) / s, (m02 - m20) / s).normalized()
+    var s = sqrt(max(Float32(1.0e-8), Float32(1.0) + m22 - m00 - m11)) * Float32(2.0)
+    return Quat((m02 + m20) / s, (m12 + m21) / s, Float32(0.25) * s, (m10 - m01) / s).normalized()
+
+
 def skeleton_from_model(model: NativeModel, skin: Int = 0) -> RetargetSkeleton:
-    """The joints of `model.skins[skin]` (topologically ordered) with node rest TRS."""
+    """The joints of `model.skins[skin]` (topologically ordered) with exact world-decomposed rest TRS
+    (supports `has_matrix` nodes, non-unit `base_scale`, and non-skin intermediate parent nodes)."""
     var s = RetargetSkeleton()
     if skin >= len(model.skins):
         return s^
     ref joints = model.skins[skin].joints
-    var parent_node = List[Int](length=len(model.nodes), fill=-1)
-    for n in range(len(model.nodes)):
+    var n_nodes = len(model.nodes)
+    var parent_node = List[Int](length=n_nodes, fill=-1)
+    for n in range(n_nodes):
         for c in model.nodes[n].children:
-            parent_node[c] = n
-    var in_skin = List[Int](length=len(model.nodes), fill=-1)
+            if c >= 0 and c < n_nodes:
+                parent_node[c] = n
+
+    var has_matrix_or_scale = False
+    for n in range(n_nodes):
+        ref nd_ref = model.nodes[n]
+        if nd_ref.has_matrix or (nd_ref.base_scale - Vec3(1.0, 1.0, 1.0)).length() > Float32(1.0e-4):
+            has_matrix_or_scale = True
+            break
+
+    # Compute exact world rest transforms for all nodes when matrix/scale/non-skin parents exist
+    var wp = List[Vec3](length=n_nodes, fill=Vec3())
+    var wr = List[Quat](length=n_nodes, fill=Quat.identity())
+    var computed = List[Bool](length=n_nodes, fill=False)
+    var wmats = List[Mat4](capacity=n_nodes)
+    for _ in range(n_nodes):
+        wmats.append(Mat4())
+    var rem_w = n_nodes
+    var w_guard = 0
+    while rem_w > 0 and w_guard < n_nodes + 2:
+        w_guard += 1
+        var progressed = False
+        for n in range(n_nodes):
+            if computed[n]:
+                continue
+            var pn = parent_node[n]
+            if pn >= 0 and not computed[pn]:
+                continue
+            ref nd_ref = model.nodes[n]
+            var local_m = (
+                nd_ref.matrix.copy()
+                if nd_ref.has_matrix
+                else trs(nd_ref.base_translation, nd_ref.base_rotation, nd_ref.base_scale)
+            )
+            var world_m = wmats[pn].multiply(local_m) if pn >= 0 else local_m^
+            wp[n] = Vec3(world_m.at(0, 3), world_m.at(1, 3), world_m.at(2, 3))
+            wr[n] = _orthonormal_rot_from_mat4(world_m)
+            wmats[n] = world_m^
+            computed[n] = True
+            rem_w -= 1
+            progressed = True
+        if not progressed:
+            break
+
+    var in_skin = List[Int](length=n_nodes, fill=-1)
     for j in range(len(joints)):
         in_skin[joints[j]] = j
     # order: repeatedly emit joints whose joint-parent is already emitted
@@ -171,14 +247,28 @@ def skeleton_from_model(model: NativeModel, skin: Int = 0) -> RetargetSkeleton:
                 continue
             var nd = joints[j]
             var pn = parent_node[nd]
+            var skipped_non_skin = False
             while pn >= 0 and in_skin[pn] < 0:
+                skipped_non_skin = True
                 pn = parent_node[pn]
             var pj = in_skin[pn] if pn >= 0 else -1
             if pj >= 0 and emitted[pj] < 0:
                 continue
-            var t = model.nodes[nd].base_translation
-            var r = model.nodes[nd].base_rotation
-            var idx = s.add(model.nodes[nd].name, emitted[pj] if pj >= 0 else -1, t, r)
+            var parent_j = emitted[pj] if pj >= 0 else -1
+            var t: Vec3
+            var r: Quat
+            if has_matrix_or_scale or skipped_non_skin or (parent_j < 0 and parent_node[nd] >= 0):
+                if parent_j < 0:
+                    t = wp[nd]
+                    r = wr[nd]
+                else:
+                    var pnd = s.node_of_joint[parent_j]
+                    r = wr[pnd].conjugate().multiply(wr[nd]).normalized()
+                    t = wr[pnd].conjugate().rotate(wp[nd] - wp[pnd])
+            else:
+                t = model.nodes[nd].base_translation
+                r = model.nodes[nd].base_rotation
+            var idx = s.add(model.nodes[nd].name, parent_j, t, r)
             s.node_of_joint[idx] = nd
             emitted[j] = idx
             remaining -= 1

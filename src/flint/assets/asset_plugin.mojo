@@ -3,8 +3,23 @@ from std.collections import Dict, List
 from std.math import isfinite, max, min
 from flint.anim.flanim_ecs import load_flanim_bytes
 from flint.anim.sync import ClipInfo
-from flint.anim.flrig import FrigRigDef, load_flrig_bytes, validate_rig_bindings
-from flint.anim.plugin import AnimAssetCache, AnimatorComponent, RigComponent, SkeletonComponent
+from flint.anim.flrig import (
+    FrigRigDef,
+    apply_flrig_v2_to_model_and_ik,
+    load_flrig_bytes,
+    resolve_flrig_socket_node,
+    validate_rig_bindings,
+)
+from flint.anim.jacobian_ik import FullBodyIkSolver
+from flint.anim.plugin import (
+    AnimAssetCache,
+    AnimatorComponent,
+    BoneSocketComponent,
+    FullBodyIkComponent,
+    RigComponent,
+    SkeletonComponent,
+)
+from flint.anim.procedural import FootPlantSolver
 from flint.anim.pose import SkeletonInstance
 from flint.app.engine_app import (
     EngineApp,
@@ -664,8 +679,78 @@ struct SceneAssetResolver(Resource, Movable):
                             try:
                                 var rig_def = _parse_rig_bytes(bptr.value()[].bytes)
                                 validate_rig_bindings(rig_def)
+                                var rid = _hash_str_u64(rkey)
                                 r_ptr.value()[].joint_count = len(rig_def.joints)
+                                r_ptr.value()[].rig_id = rid
+                                r_ptr.value()[].constraints = rig_def.constraints.copy()
+                                r_ptr.value()[].sockets = rig_def.sockets.copy()
                                 r_ptr.value()[].bound = True
+                                # Apply .flrig v2 IBMs, DOF cone limits, IK chains, constraints & sockets live
+                                var tmp_model = NativeModel()
+                                var tmp_fbik = FullBodyIkSolver()
+                                var tmp_fp = FootPlantSolver()
+                                var ik_ptr = world.get_ptr_mut[FullBodyIkComponent](e)
+                                var an_ptr = world.get_ptr_mut[AnimatorComponent](e)
+                                var sk_ptr_r = world.get_ptr[SkeletonComponent](e)
+                                var m_idx = -1
+                                if anim_cache_opt:
+                                    var mid = UInt64(0)
+                                    if sk_ptr_r and sk_ptr_r.value()[].model_id != 0:
+                                        mid = sk_ptr_r.value()[].model_id
+                                    if mid != 0:
+                                        m_idx = anim_cache_opt.value()[].find_model(mid)
+                                    anim_cache_opt.value()[].register_rig(rid, rig_def.copy())
+                                if m_idx >= 0 and anim_cache_opt:
+                                    if ik_ptr and an_ptr:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def,
+                                            anim_cache_opt.value()[].models[m_idx],
+                                            ik_ptr.value()[].solver,
+                                            an_ptr.value()[].foot_plant,
+                                        )
+                                    elif ik_ptr:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def, anim_cache_opt.value()[].models[m_idx], ik_ptr.value()[].solver, tmp_fp
+                                        )
+                                    elif an_ptr:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def, anim_cache_opt.value()[].models[m_idx], tmp_fbik, an_ptr.value()[].foot_plant
+                                        )
+                                    else:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def, anim_cache_opt.value()[].models[m_idx], tmp_fbik, tmp_fp
+                                        )
+                                else:
+                                    if ik_ptr and an_ptr:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def, tmp_model, ik_ptr.value()[].solver, an_ptr.value()[].foot_plant
+                                        )
+                                    elif ik_ptr:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def, tmp_model, ik_ptr.value()[].solver, tmp_fp
+                                        )
+                                    elif an_ptr:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def, tmp_model, tmp_fbik, an_ptr.value()[].foot_plant
+                                        )
+                                if len(rig_def.sockets) > 0:
+                                    var sock_ents = world.query_entities(world.bit_for[BoneSocketComponent]())
+                                    for si in range(len(rig_def.sockets)):
+                                        ref sdef = rig_def.sockets[si]
+                                        var bnode = (
+                                            resolve_flrig_socket_node(rig_def, sdef, anim_cache_opt.value()[].models[m_idx])
+                                            if (m_idx >= 0 and anim_cache_opt)
+                                            else resolve_flrig_socket_node(rig_def, sdef, tmp_model)
+                                        )
+                                        for sei in range(len(sock_ents)):
+                                            var bs_ptr = world.get_ptr_mut[BoneSocketComponent](sock_ents[sei])
+                                            if bs_ptr and bs_ptr.value()[].skeleton_entity == e and bs_ptr.value()[].attachment.name == sdef.name:
+                                                if bnode >= 0:
+                                                    bs_ptr.value()[].attachment.bone_node = bnode
+                                                bs_ptr.value()[].attachment.local_pos = sdef.translation
+                                                bs_ptr.value()[].attachment.local_rot = sdef.rotation
+                                                bs_ptr.value()[].attachment.local_scale = sdef.scale
+                                r_ptr.value()[].v2_applied = (m_idx >= 0) or (Bool(ik_ptr) or Bool(an_ptr))
                                 if prev_ep and prev_ep.value() != cur_ep:
                                     reloaded_rig_keys[rkey] = True
                                 self.rig_comp_epochs[rkey] = cur_ep

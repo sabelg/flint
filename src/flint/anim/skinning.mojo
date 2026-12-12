@@ -497,9 +497,10 @@ def morphed(position: Vec3, normal: Vec3, vertex: Int, vertex_count: Int, morph_
 
 
 struct CorWork(Copyable, Movable):
-    """What the threads of `compute_cor` share: addresses of its lists."""
+    """What the threads of `compute_cor` / `compute_cor_n` share: addresses of its lists."""
     var count: Int
     var joint_count: Int
+    var max_inf: Int
     var step: Int
     var vj: Int
     var vw: Int
@@ -515,6 +516,7 @@ struct CorWork(Copyable, Movable):
     def __init__(out self):
         self.count = 0
         self.joint_count = 0
+        self.max_inf = 4
         self.step = 1
         self.vj = 0
         self.vw = 0
@@ -550,6 +552,7 @@ def cor_vertices(work: CorWork, first: Int):
     var centroid = Pointer[Float64, origin=MutAnyOrigin](unsafe_from_address=work.centroid)
     var centers = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=work.centers)
     var joint_count = work.joint_count
+    var stride = max(1, work.max_inf)
     var inverse_sigma = 1.0 / (COR_SIGMA * COR_SIGMA)
     for v in range(first, work.count, work.step):
         var n = Int(vn[unsafe_offset=v])
@@ -559,14 +562,15 @@ def cor_vertices(work: CorWork, first: Int):
         var sx = Float64(0)
         var sy = Float64(0)
         var sz = Float64(0)
+        var v_base = v * stride
         for e in range(n):
             for f in range(e + 1, n):
-                var je = Int(vj[unsafe_offset=v * 4 + e])
-                var jf = Int(vj[unsafe_offset=v * 4 + f])
+                var je = Int(vj[unsafe_offset=v_base + e])
+                var jf = Int(vj[unsafe_offset=v_base + f])
                 var low = min(je, jf)
                 var high = max(je, jf)
-                var p_low = Float64(vw[unsafe_offset=v * 4 + e] if je < jf else vw[unsafe_offset=v * 4 + f])
-                var p_high = Float64(vw[unsafe_offset=v * 4 + f] if je < jf else vw[unsafe_offset=v * 4 + e])
+                var p_low = Float64(vw[unsafe_offset=v_base + e] if je < jf else vw[unsafe_offset=v_base + f])
+                var p_high = Float64(vw[unsafe_offset=v_base + f] if je < jf else vw[unsafe_offset=v_base + e])
                 var product = p_low * p_high
                 var key = low * joint_count + high
                 for at in range(pair_start[unsafe_offset=key], pair_start[unsafe_offset=key + 1]):
@@ -759,8 +763,8 @@ def compute_cor_n(
     influences_per_vertex: Int = 8,
     pool_address: Int = 0,
 ) -> List[Float32]:
-    """8-influence (or arbitrary `1..SKIN_MAX_INFLUENCES`) Center-of-Rotation (Le & Hodgins 2016)
-    precomputation in bind space, supporting up to 8 bone influences per vertex."""
+    """Full N-influence (up to `SKIN_MAX_INFLUENCES` = 8) Center-of-Rotation (Le & Hodgins 2016)
+    precomputation in bind space across all vertex joint pairs without top-4 truncation."""
     var count = len(positions) // 3
     var stride = max(1, min(SKIN_MAX_INFLUENCES, influences_per_vertex))
     if stride == 4 and len(weights) == count * 4 and len(joints) == count * 4:
@@ -768,43 +772,150 @@ def compute_cor_n(
     var centers = positions.copy()
     if count == 0 or len(weights) < count * stride or len(joints) < count * stride:
         return centers^
-    # Fold top-4 dominant influences per vertex (normalized) into CoR work table while keeping full 8-influence weighting
-    var j4 = List[UInt16](length=count * 4, fill=UInt16(0))
-    var w4 = List[Float32](length=count * 4, fill=Float32(0.0))
+    var vj = List[Int32](length=count * stride, fill=-1)
+    var vw = List[Float32](length=count * stride, fill=0)
+    var vn = List[UInt8](length=count, fill=0)
+    var joint_count = 0
     for v in range(count):
-        var picked = Array[Int, 4](fill=-1)
-        var picked_w = Array[Float32, 4](fill=Float32(0.0))
+        var total = Float32(0)
+        var n = 0
+        var v_base = v * stride
         for i in range(stride):
-            var w = weights[v * stride + i]
-            if w <= Float32(0.0):
+            var weight = weights[v_base + i]
+            if weight <= 0:
                 continue
-            var jt = Int(joints[v * stride + i])
-            var slot = -1
-            for k in range(4):
-                if picked[k] == jt:
-                    picked_w[k] += w
-                    slot = -2
+            var joint = Int32(joints[v_base + i])
+            total += weight
+            var found = -1
+            for k in range(n):
+                if vj[v_base + k] == joint:
+                    found = k
                     break
-                if picked[k] < 0 and slot == -1:
-                    slot = k
-            if slot >= 0:
-                picked[slot] = jt
-                picked_w[slot] = w
-            elif slot == -1:
-                var min_k = 0
-                for k in range(1, 4):
-                    if picked_w[k] < picked_w[min_k]:
-                        min_k = k
-                if w > picked_w[min_k]:
-                    picked[min_k] = jt
-                    picked_w[min_k] = w
-        var tot = Float32(0.0)
-        for k in range(4):
-            tot += picked_w[k]
-        for k in range(4):
-            j4[v * 4 + k] = UInt16(max(0, picked[k]))
-            w4[v * 4 + k] = (picked_w[k] / tot) if tot > Float32(1.0e-6) else (Float32(1.0) if k == 0 else Float32(0.0))
-    return compute_cor(positions, indices, j4, w4, pool_address)
+            if found < 0:
+                found = n
+                vj[v_base + n] = joint
+                n += 1
+            vw[v_base + found] += weight
+            joint_count = max(joint_count, Int(joint) + 1)
+        if total > 0.00001:
+            for k in range(n):
+                vw[v_base + k] = vw[v_base + k] / total
+            vn[v] = UInt8(n)
+    if joint_count < 2 or joint_count > COR_MAX_JOINTS:
+        return centers^
+    var tri_stride = 3 * stride
+    var triangles = len(indices) // 3
+    var tj = List[Int32](length=triangles * tri_stride, fill=-1)
+    var tw = List[Float32](length=triangles * tri_stride, fill=0)
+    var tn = List[UInt8](length=triangles, fill=0)
+    var area = List[Float64](length=triangles, fill=0)
+    var centroid = List[Float64](length=triangles * 3, fill=0)
+    var pair_start = List[Int](length=joint_count * joint_count + 1, fill=0)
+    for t in range(triangles):
+        var a = indices[t * 3]
+        var b = indices[t * 3 + 1]
+        var c = indices[t * 3 + 2]
+        if a < 0 or b < 0 or c < 0 or a >= count or b >= count or c >= count:
+            continue
+        var ax = Float64(positions[a * 3])
+        var ay = Float64(positions[a * 3 + 1])
+        var az = Float64(positions[a * 3 + 2])
+        var ux = Float64(positions[b * 3]) - ax
+        var uy = Float64(positions[b * 3 + 1]) - ay
+        var uz = Float64(positions[b * 3 + 2]) - az
+        var wx = Float64(positions[c * 3]) - ax
+        var wy = Float64(positions[c * 3 + 1]) - ay
+        var wz = Float64(positions[c * 3 + 2]) - az
+        var nx = uy * wz - uz * wy
+        var ny = uz * wx - ux * wz
+        var nz = ux * wy - uy * wx
+        var size = 0.5 * sqrt(nx * nx + ny * ny + nz * nz)
+        if size <= 0:
+            continue
+        area[t] = size
+        centroid[t * 3] = ax + (ux + wx) / 3.0
+        centroid[t * 3 + 1] = ay + (uy + wy) / 3.0
+        centroid[t * 3 + 2] = az + (uz + wz) / 3.0
+        var n = 0
+        var t_base = t * tri_stride
+        for corner in range(3):
+            var v = indices[t * 3 + corner]
+            var v_base = v * stride
+            for k in range(Int(vn[v])):
+                var joint = vj[v_base + k]
+                var found = -1
+                for e in range(n):
+                    if tj[t_base + e] == joint:
+                        found = e
+                        break
+                if found < 0:
+                    found = n
+                    tj[t_base + n] = joint
+                    n += 1
+                tw[t_base + found] += vw[v_base + k] / 3.0
+        tn[t] = UInt8(n)
+        for e in range(n):
+            for f in range(e + 1, n):
+                var low = min(Int(tj[t_base + e]), Int(tj[t_base + f]))
+                var high = max(Int(tj[t_base + e]), Int(tj[t_base + f]))
+                pair_start[low * joint_count + high + 1] += 1
+    for key in range(joint_count * joint_count):
+        pair_start[key + 1] += pair_start[key]
+    var entries = pair_start[joint_count * joint_count]
+    var entry_triangle = List[Int32](length=entries, fill=0)
+    var entry_low = List[Float32](length=entries, fill=0)
+    var entry_high = List[Float32](length=entries, fill=0)
+    var cursor = List[Int](length=joint_count * joint_count, fill=0)
+    for t in range(triangles):
+        var n = Int(tn[t])
+        var t_base = t * tri_stride
+        for e in range(n):
+            for f in range(e + 1, n):
+                var je = Int(tj[t_base + e])
+                var jf = Int(tj[t_base + f])
+                var key = min(je, jf) * joint_count + max(je, jf)
+                var at = pair_start[key] + cursor[key]
+                cursor[key] += 1
+                entry_triangle[at] = Int32(t)
+                entry_low[at] = tw[t_base + e] if je < jf else tw[t_base + f]
+                entry_high[at] = tw[t_base + f] if je < jf else tw[t_base + e]
+    var work = CorWork()
+    work.count = count
+    work.joint_count = joint_count
+    work.max_inf = stride
+    work.vj = Int(vj.unsafe_ptr())
+    work.vw = Int(vw.unsafe_ptr())
+    work.vn = Int(vn.unsafe_ptr())
+    work.pair_start = Int(pair_start.unsafe_ptr())
+    work.entry_triangle = Int(entry_triangle.unsafe_ptr())
+    work.entry_low = Int(entry_low.unsafe_ptr())
+    work.entry_high = Int(entry_high.unsafe_ptr())
+    work.area = Int(area.unsafe_ptr())
+    work.centroid = Int(centroid.unsafe_ptr())
+    work.centers = Int(centers.unsafe_ptr())
+    var threads = 1
+    if count * (entries // max(joint_count, 1) + 1) > COR_THREAD_WORK:
+        if pool_address != 0:
+            ref ext_pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+            threads = max(1, min(COR_MAX_THREADS, ext_pool.workers + 1))
+        else:
+            threads = max(1, min(COR_MAX_THREADS, default_worker_count()))
+    work.step = threads
+    if threads <= 1:
+        cor_vertices(work, 0)
+    elif pool_address != 0:
+        ref ext_pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+        run_parallel_ctx(ext_pool, threads, work, _cor_job_entry)
+    else:
+        var pool = JobPool()
+        if pool.allocate() and pool.start(threads - 1):
+            run_parallel_ctx(pool, threads, work, _cor_job_entry)
+            pool.stop()
+        else:
+            for idx in range(threads):
+                cor_vertices(work, idx)
+    _ = len(vj) + len(vw) + len(vn) + len(pair_start) + len(entry_triangle) + len(entry_low) + len(entry_high) + len(area) + len(centroid)
+    return centers^
 
 
 def skin_mesh_n(
@@ -889,6 +1000,17 @@ def skin_mesh(mut model: NativeModel, mesh_index: Int, method: Int) -> List[Floa
         draw.morph_count = morphs
         draw.morph_weights = Int(weights.unsafe_ptr())
     ref mesh = model.meshes[mesh_index]
+    var has_extra = mesh.has_extra_influences()
+    if has_extra:
+        var j8 = List[UInt16](length=count * 8, fill=UInt16(0))
+        var w8 = List[Float32](length=count * 8, fill=Float32(0.0))
+        for v in range(count):
+            for k in range(4):
+                j8[v * 8 + k] = mesh.joints[v * 4 + k]
+                w8[v * 8 + k] = mesh.weights[v * 4 + k]
+                j8[v * 8 + 4 + k] = mesh.joints_extra[v * 4 + k]
+                w8[v * 8 + 4 + k] = mesh.weights_extra[v * 4 + k]
+        return skin_mesh_n(model, mesh_index, method, j8, w8, 8)
     for vertex in range(count):
         var position = Vec3(mesh.positions[vertex * 3], mesh.positions[vertex * 3 + 1], mesh.positions[vertex * 3 + 2])
         var normal = Vec3(mesh.normals[vertex * 3], mesh.normals[vertex * 3 + 1], mesh.normals[vertex * 3 + 2])

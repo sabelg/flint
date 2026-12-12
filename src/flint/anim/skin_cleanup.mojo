@@ -80,7 +80,7 @@ struct SkinCleanupConfig(Copyable, Movable):
         self.band_rings = 3
         self.band_iterations = 40
         self.prune = 0.01
-        self.max_influences = 4
+        self.max_influences = 8
         self.verbose = False
 
 

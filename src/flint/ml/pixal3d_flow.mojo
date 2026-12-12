@@ -1,6 +1,13 @@
 """Pixal3D single-view structure, shape and texture flow transformers."""
+from std.ffi import external_call
 from std.math import cos, exp, sin, sqrt, tanh
+from max.gpu import block_idx, global_idx, thread_idx
+from max.gpu.host import DeviceContext
+from max.gpu.memory import AddressSpace
+from max.gpu.sync import barrier
+from std.memory import stack_allocation
 from flint.core.jobs import JobPool, default_worker_count
+from flint.ml.gpu import FP
 from flint.ml.ops import layer_norm, MAX_RANGE_ELEMS
 from flint.ml.safetensors import SafeTensorWeights
 from flint.ml.tensor import DT_I32, Tensor
@@ -121,6 +128,298 @@ def _gate(mut x: Tensor, h: Tensor, mod: Tensor, offset: Int):
         x.f[i] = _bf(x.f[i] + _bf(h.f[i] * mod.f[offset * WIDTH + i % WIDTH]))
 
 
+def _pixal_ln_modulate_gpu_kernel(
+    x: FP,
+    mod: FP,
+    dst: FP,
+    width_i: Int32,
+    mod_off_i: Int32,
+):
+    """Per-row LayerNorm (eps=1e-6) + adaLN shift/scale modulation in BF16 precision on MAX GPU."""
+    comptime T = 128
+    var sh = stack_allocation[T, Float32, address_space=AddressSpace.SHARED]()
+    var tid = Int(thread_idx.x)
+    var row = Int(block_idx.x)
+    var w = Int(width_i)
+    var base = row * w
+    var s = Float32(0.0)
+    var i = tid
+    while i < w:
+        s += x.unsafe_offset(base + i).unsafe_load()
+        i += T
+    sh[unsafe_offset=tid] = s
+    barrier()
+    var stride = T // 2
+    while stride > 0:
+        if tid < stride:
+            sh[unsafe_offset=tid] += sh[unsafe_offset=tid + stride]
+        barrier()
+        stride //= 2
+    var mean = sh[unsafe_offset=0] / Float32(w)
+    barrier()
+    var vsum = Float32(0.0)
+    i = tid
+    while i < w:
+        var d = x.unsafe_offset(base + i).unsafe_load() - mean
+        vsum += d * d
+        i += T
+    sh[unsafe_offset=tid] = vsum
+    barrier()
+    stride = T // 2
+    while stride > 0:
+        if tid < stride:
+            sh[unsafe_offset=tid] += sh[unsafe_offset=tid + stride]
+        barrier()
+        stride //= 2
+    var inv = Float32(1.0) / sqrt(sh[unsafe_offset=0] / Float32(w) + Float32(1.0e-6))
+    var m_base = Int(mod_off_i) * w
+    i = tid
+    while i < w:
+        var nrm = Float32(BFloat16((x.unsafe_offset(base + i).unsafe_load() - mean) * inv))
+        var sc = Float32(BFloat16(Float32(1.0) + mod.unsafe_offset(m_base + w + i).unsafe_load()))
+        var shf = mod.unsafe_offset(m_base + i).unsafe_load()
+        dst.unsafe_offset(base + i).unsafe_store(Float32(BFloat16(Float32(BFloat16(nrm * sc)) + shf)))
+        i += T
+
+
+def _pixal_ln_affine_gpu_kernel(x: FP, gamma: FP, beta: FP, dst: FP, width_i: Int32):
+    """Per-row affine LayerNorm (`norm2`, eps=1e-6) on MAX GPU."""
+    comptime T = 128
+    var sh = stack_allocation[T, Float32, address_space=AddressSpace.SHARED]()
+    var tid = Int(thread_idx.x)
+    var row = Int(block_idx.x)
+    var w = Int(width_i)
+    var base = row * w
+    var s = Float32(0.0)
+    var i = tid
+    while i < w:
+        s += x.unsafe_offset(base + i).unsafe_load()
+        i += T
+    sh[unsafe_offset=tid] = s
+    barrier()
+    var stride = T // 2
+    while stride > 0:
+        if tid < stride:
+            sh[unsafe_offset=tid] += sh[unsafe_offset=tid + stride]
+        barrier()
+        stride //= 2
+    var mean = sh[unsafe_offset=0] / Float32(w)
+    barrier()
+    var vsum = Float32(0.0)
+    i = tid
+    while i < w:
+        var d = x.unsafe_offset(base + i).unsafe_load() - mean
+        vsum += d * d
+        i += T
+    sh[unsafe_offset=tid] = vsum
+    barrier()
+    stride = T // 2
+    while stride > 0:
+        if tid < stride:
+            sh[unsafe_offset=tid] += sh[unsafe_offset=tid + stride]
+        barrier()
+        stride //= 2
+    var inv = Float32(1.0) / sqrt(sh[unsafe_offset=0] / Float32(w) + Float32(1.0e-6))
+    i = tid
+    while i < w:
+        var y = (x.unsafe_offset(base + i).unsafe_load() - mean) * inv * gamma.unsafe_offset(i).unsafe_load() + beta.unsafe_offset(i).unsafe_load()
+        dst.unsafe_offset(base + i).unsafe_store(y)
+        i += T
+
+
+def _pixal_qk_rope_gpu_kernel(
+    x: FP,
+    gamma: FP,
+    angles: FP,
+    rows_i: Int32,
+    stride_i: Int32,
+    part_i: Int32,
+    has_rope: Int32,
+):
+    """Per-(row, head) RMS QK-norm + optional 3D RoPE rotation in BF16 precision on MAX GPU."""
+    var idx = Int(global_idx.x)
+    var rows = Int(rows_i)
+    if idx >= rows * HEADS:
+        return
+    var r = idx // HEADS
+    var h = idx % HEADS
+    var start = r * Int(stride_i) + Int(part_i) * WIDTH + h * DIM
+    var ss = Float32(0.0)
+    for j in range(DIM):
+        var v = x.unsafe_offset(start + j).unsafe_load()
+        ss += v * v
+    var inv = sqrt(Float32(DIM)) / max(sqrt(ss), Float32(1.0e-12))
+    for j in range(0, DIM, 2):
+        var a = Float32(BFloat16(x.unsafe_offset(start + j).unsafe_load() * inv * gamma.unsafe_offset(h * DIM + j).unsafe_load()))
+        var b = Float32(BFloat16(x.unsafe_offset(start + j + 1).unsafe_load() * inv * gamma.unsafe_offset(h * DIM + j + 1).unsafe_load()))
+        if has_rope != 0:
+            var c = angles.unsafe_offset(r * DIM + j).unsafe_load()
+            var s = angles.unsafe_offset(r * DIM + j + 1).unsafe_load()
+            x.unsafe_offset(start + j).unsafe_store(Float32(BFloat16(a * c - b * s)))
+            x.unsafe_offset(start + j + 1).unsafe_store(Float32(BFloat16(a * s + b * c)))
+        else:
+            x.unsafe_offset(start + j).unsafe_store(a)
+            x.unsafe_offset(start + j + 1).unsafe_store(b)
+
+
+def _pixal_cross_attn_gpu_kernel(
+    q: FP,
+    kv: FP,
+    dst: FP,
+    q_rows_i: Int32,
+    kv_rows_i: Int32,
+):
+    """Multi-head global cross-attention `softmax(Q K^T / sqrt(DIM)) V` on MAX GPU."""
+    var idx = Int(global_idx.x)
+    var q_rows = Int(q_rows_i)
+    if idx >= q_rows * HEADS:
+        return
+    var r = idx // HEADS
+    var h = idx % HEADS
+    var kv_rows = Int(kv_rows_i)
+    var base = r * WIDTH + h * DIM
+    var inv_sqrt = Float32(1.0) / sqrt(Float32(DIM))
+    var peak = Float32(-3.4e38)
+    for t in range(kv_rows):
+        var dot = Float32(0.0)
+        var kb = 2 * t * WIDTH + h * DIM
+        for j in range(DIM):
+            dot += q.unsafe_offset(base + j).unsafe_load() * kv.unsafe_offset(kb + j).unsafe_load()
+        var sc = dot * inv_sqrt
+        if sc > peak:
+            peak = sc
+    var total = Float32(0.0)
+    for t in range(kv_rows):
+        var dot = Float32(0.0)
+        var kb = 2 * t * WIDTH + h * DIM
+        for j in range(DIM):
+            dot += q.unsafe_offset(base + j).unsafe_load() * kv.unsafe_offset(kb + j).unsafe_load()
+        total += exp(dot * inv_sqrt - peak)
+    var inv_tot = Float32(1.0) / max(total, Float32(1.0e-12))
+    for j in range(DIM):
+        var acc = Float32(0.0)
+        for t in range(kv_rows):
+            var dot = Float32(0.0)
+            var kb = 2 * t * WIDTH + h * DIM
+            for dj in range(DIM):
+                dot += q.unsafe_offset(base + dj).unsafe_load() * kv.unsafe_offset(kb + dj).unsafe_load()
+            var w = exp(dot * inv_sqrt - peak) * inv_tot
+            acc += w * kv.unsafe_offset((2 * t + 1) * WIDTH + h * DIM + j).unsafe_load()
+        dst.unsafe_offset(base + j).unsafe_store(Float32(BFloat16(acc)))
+
+
+def _gpu_ln_modulate(ctx: DeviceContext, x: Tensor, mod: Tensor, mod_off: Int) raises -> Tensor:
+    var rows = x.shape[0]
+    var w = x.shape[1]
+    var n = rows * w
+    var out = Tensor.zeros(x.shape.copy())
+    var d_x = ctx.enqueue_create_buffer[DType.float32](n)
+    var d_m = ctx.enqueue_create_buffer[DType.float32](len(mod.f))
+    var d_o = ctx.enqueue_create_buffer[DType.float32](n)
+    with d_x.map_to_host() as hx:
+        _ = external_call["memcpy", Int](Int(hx.unsafe_ptr()), x.fptr(), n * 4)
+    with d_m.map_to_host() as hm:
+        _ = external_call["memcpy", Int](Int(hm.unsafe_ptr()), mod.fptr(), len(mod.f) * 4)
+    ctx.enqueue_function[_pixal_ln_modulate_gpu_kernel](
+        FP(unsafe_from_address=Int(d_x.unsafe_ptr())),
+        FP(unsafe_from_address=Int(d_m.unsafe_ptr())),
+        FP(unsafe_from_address=Int(d_o.unsafe_ptr())),
+        Int32(w),
+        Int32(mod_off),
+        grid_dim=rows,
+        block_dim=128,
+    )
+    with d_o.map_to_host() as ho:
+        _ = external_call["memcpy", Int](out.fptr(), Int(ho.unsafe_ptr()), n * 4)
+    return out^
+
+
+def _gpu_ln_affine(ctx: DeviceContext, x: Tensor, gamma: Tensor, beta: Tensor) raises -> Tensor:
+    var rows = x.shape[0]
+    var w = x.shape[1]
+    var n = rows * w
+    var out = Tensor.zeros(x.shape.copy())
+    var d_x = ctx.enqueue_create_buffer[DType.float32](n)
+    var d_g = ctx.enqueue_create_buffer[DType.float32](w)
+    var d_b = ctx.enqueue_create_buffer[DType.float32](w)
+    var d_o = ctx.enqueue_create_buffer[DType.float32](n)
+    with d_x.map_to_host() as hx:
+        _ = external_call["memcpy", Int](Int(hx.unsafe_ptr()), x.fptr(), n * 4)
+    with d_g.map_to_host() as hg:
+        _ = external_call["memcpy", Int](Int(hg.unsafe_ptr()), gamma.fptr(), w * 4)
+    with d_b.map_to_host() as hb:
+        _ = external_call["memcpy", Int](Int(hb.unsafe_ptr()), beta.fptr(), w * 4)
+    ctx.enqueue_function[_pixal_ln_affine_gpu_kernel](
+        FP(unsafe_from_address=Int(d_x.unsafe_ptr())),
+        FP(unsafe_from_address=Int(d_g.unsafe_ptr())),
+        FP(unsafe_from_address=Int(d_b.unsafe_ptr())),
+        FP(unsafe_from_address=Int(d_o.unsafe_ptr())),
+        Int32(w),
+        grid_dim=rows,
+        block_dim=128,
+    )
+    with d_o.map_to_host() as ho:
+        _ = external_call["memcpy", Int](out.fptr(), Int(ho.unsafe_ptr()), n * 4)
+    return out^
+
+
+def _gpu_normalize_heads(ctx: DeviceContext, mut x: Tensor, part: Int, gamma: Tensor, rotations: Tensor) raises:
+    var rows = x.shape[0]
+    var stride = x.shape[1]
+    var n = rows * stride
+    var has_rope = 1 if rotations.rank() != 0 else 0
+    var d_x = ctx.enqueue_create_buffer[DType.float32](n)
+    var d_g = ctx.enqueue_create_buffer[DType.float32](HEADS * DIM)
+    var d_a = ctx.enqueue_create_buffer[DType.float32](max(1, rows * DIM) if has_rope != 0 else 1)
+    with d_x.map_to_host() as hx:
+        _ = external_call["memcpy", Int](Int(hx.unsafe_ptr()), x.fptr(), n * 4)
+    with d_g.map_to_host() as hg:
+        _ = external_call["memcpy", Int](Int(hg.unsafe_ptr()), gamma.fptr(), HEADS * DIM * 4)
+    if has_rope != 0:
+        with d_a.map_to_host() as ha:
+            _ = external_call["memcpy", Int](Int(ha.unsafe_ptr()), rotations.fptr(), rows * DIM * 4)
+    var work = rows * HEADS
+    ctx.enqueue_function[_pixal_qk_rope_gpu_kernel](
+        FP(unsafe_from_address=Int(d_x.unsafe_ptr())),
+        FP(unsafe_from_address=Int(d_g.unsafe_ptr())),
+        FP(unsafe_from_address=Int(d_a.unsafe_ptr())),
+        Int32(rows),
+        Int32(stride),
+        Int32(part),
+        Int32(has_rope),
+        grid_dim=(work + 127) // 128,
+        block_dim=128,
+    )
+    with d_x.map_to_host() as hx:
+        _ = external_call["memcpy", Int](x.fptr(), Int(hx.unsafe_ptr()), n * 4)
+
+
+def _gpu_global_attention(ctx: DeviceContext, q: Tensor, kv: Tensor) raises -> Tensor:
+    var q_rows = q.shape[0]
+    var kv_rows = kv.shape[0]
+    var out = Tensor.zeros(q.shape.copy())
+    var d_q = ctx.enqueue_create_buffer[DType.float32](q_rows * WIDTH)
+    var d_kv = ctx.enqueue_create_buffer[DType.float32](kv_rows * 2 * WIDTH)
+    var d_o = ctx.enqueue_create_buffer[DType.float32](q_rows * WIDTH)
+    with d_q.map_to_host() as hq:
+        _ = external_call["memcpy", Int](Int(hq.unsafe_ptr()), q.fptr(), q_rows * WIDTH * 4)
+    with d_kv.map_to_host() as hkv:
+        _ = external_call["memcpy", Int](Int(hkv.unsafe_ptr()), kv.fptr(), kv_rows * 2 * WIDTH * 4)
+    var work = q_rows * HEADS
+    ctx.enqueue_function[_pixal_cross_attn_gpu_kernel](
+        FP(unsafe_from_address=Int(d_q.unsafe_ptr())),
+        FP(unsafe_from_address=Int(d_kv.unsafe_ptr())),
+        FP(unsafe_from_address=Int(d_o.unsafe_ptr())),
+        Int32(q_rows),
+        Int32(kv_rows),
+        grid_dim=(work + 127) // 128,
+        block_dim=128,
+    )
+    with d_o.map_to_host() as ho:
+        _ = external_call["memcpy", Int](out.fptr(), Int(ho.unsafe_ptr()), q_rows * WIDTH * 4)
+    return out^
+
+
 def _linear(
     mut gpu: UltraTexGpu, weights: SafeTensorWeights, x: Tensor, key: String, cols: Int
 ) raises -> Tensor:
@@ -206,31 +505,29 @@ struct PixalFlow(Movable, StructureVelocityModel):
         var mod = self.weights.tensor(key + "modulation", [6 * WIDTH])
         for i in range(len(mod.f)):
             mod.f[i] = _bf(mod.f[i] + timestep.f[i])
-        var h = _norm_rows(x, self.ones, Tensor(), False, 1e-6)
-        _modulate(h, mod, 0)
+        var h = _gpu_ln_modulate(self.gpu.ctx, x, mod, 0)
         var att = key + "self_attn."
         var qkv = _linear(self.gpu, self.weights, h, att + "to_qkv", 3 * WIDTH)
-        _normalize_heads(qkv, 0, self.weights.tensor(att + "q_rms_norm.gamma", [HEADS, DIM]), self.angles)
-        _normalize_heads(qkv, 1, self.weights.tensor(att + "k_rms_norm.gamma", [HEADS, DIM]), self.angles)
+        _gpu_normalize_heads(self.gpu.ctx, qkv, 0, self.weights.tensor(att + "q_rms_norm.gamma", [HEADS, DIM]), self.angles)
+        _gpu_normalize_heads(self.gpu.ctx, qkv, 1, self.weights.tensor(att + "k_rms_norm.gamma", [HEADS, DIM]), self.angles)
         # Keep all 64-key blocks for exact dense attention connectivity.
         h = gpu_sparse_attention(self.gpu.ctx, qkv, HEADS, (x.shape[0] + 63) // 64)
         h = _linear(self.gpu, self.weights, h, att + "to_out", WIDTH)
         _gate(x, h, mod, 2)
-        h = _norm_rows(
+        h = _gpu_ln_affine(
+            self.gpu.ctx,
             x,
             self.weights.tensor(key + "norm2.weight", [WIDTH]),
             self.weights.tensor(key + "norm2.bias", [WIDTH]),
-            True,
-            1e-6,
         )
         att = key + "cross_attn.cross_attn_block."
         var q = _linear(self.gpu, self.weights, h, att + "to_q", WIDTH)
         var kv = _linear(
             self.gpu, self.weights, self.globals if conditional else self.negative, att + "to_kv", 2 * WIDTH
         )
-        _normalize_heads(q, 0, self.weights.tensor(att + "q_rms_norm.gamma", [HEADS, DIM]), Tensor())
-        _normalize_heads(kv, 0, self.weights.tensor(att + "k_rms_norm.gamma", [HEADS, DIM]), Tensor())
-        h = _linear(self.gpu, self.weights, _global_attention(q, kv), att + "to_out", WIDTH)
+        _gpu_normalize_heads(self.gpu.ctx, q, 0, self.weights.tensor(att + "q_rms_norm.gamma", [HEADS, DIM]), Tensor())
+        _gpu_normalize_heads(self.gpu.ctx, kv, 0, self.weights.tensor(att + "k_rms_norm.gamma", [HEADS, DIM]), Tensor())
+        h = _linear(self.gpu, self.weights, _gpu_global_attention(self.gpu.ctx, q, kv), att + "to_out", WIDTH)
         var proj = _linear(
             self.gpu,
             self.weights,
@@ -240,8 +537,7 @@ struct PixalFlow(Movable, StructureVelocityModel):
         )
         for i in range(len(x.f)):
             x.f[i] = _bf(x.f[i] + _bf(h.f[i] + proj.f[i if conditional else i % WIDTH]))
-        h = _norm_rows(x, self.ones, Tensor(), False, 1e-6)
-        _modulate(h, mod, 3)
+        h = _gpu_ln_modulate(self.gpu.ctx, x, mod, 3)
         # Execute MLP FC1 -> GELU -> FC2 strictly GPU-resident via `UltraTexGpu.run_blocks_resident`
         var mlp_specs = List[ResidentBlockSpec](capacity=2)
         mlp_specs.append(ResidentBlockSpec(key + "mlp.mlp.0", 8192, ACT_GELU, False))

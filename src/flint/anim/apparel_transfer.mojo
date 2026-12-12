@@ -9,8 +9,9 @@
     rigid weapon/prop mesh from bone-local space into mesh bind space (using `bone_bind_world`
     or `inv(skin.inverse_bind)`) and binds 100% weight to `bone_index` for glTF skinning.
 """
-from std.collections import Dict, List
-from std.math import abs, floor, max, min, sqrt
+from std.collections import List
+from std.math import abs, max, min, sqrt
+from flint.anim.char_refine import weld_uv_seam_weights as _char_weld_uv_seam_weights
 from flint.assets.model import NativeMesh, NativeSkin
 from flint.core.math import Mat4, Quat, Vec3
 from flint.core.transform import trs
@@ -243,43 +244,8 @@ def _build_tri_bvh_node(
 
 
 def weld_uv_seam_weights(mut mesh: NativeMesh, pos_eps: Float32 = Float32(1.0e-4)) -> Int:
-    """Averages skin weights across coincident UV-split vertices so garments never crack at UV seams.
-    Returns the number of welded seam vertex groups."""
-    var vc = len(mesh.positions) // 3
-    if vc == 0 or len(mesh.joints) < vc * 4 or len(mesh.weights) < vc * 4:
-        return 0
-    var inv_eps = Float32(1.0) / max(Float32(1.0e-6), pos_eps)
-    var buckets = Dict[Int64, List[Int]]()
-    for v in range(vc):
-        var p = _mesh_pos(mesh, v)
-        var ix = Int64(floor(p.x * inv_eps + Float32(0.5))) + Int64(1 << 19)
-        var iy = Int64(floor(p.y * inv_eps + Float32(0.5))) + Int64(1 << 19)
-        var iz = Int64(floor(p.z * inv_eps + Float32(0.5))) + Int64(1 << 19)
-        var key = ((ix & Int64(0xFFFFF)) << 40) | ((iy & Int64(0xFFFFF)) << 20) | (iz & Int64(0xFFFFF))
-        if key in buckets:
-            try:
-                buckets[key].append(v)
-            except:
-                pass
-        else:
-            var lst = List[Int]()
-            lst.append(v)
-            buckets[key] = lst^
-    var welded_groups = 0
-    for entry in buckets.items():
-        if len(entry.value) < 2:
-            continue
-        welded_groups += 1
-        var cj = List[UInt16](capacity=16)
-        var cw = List[Float32](capacity=16)
-        var inv_n = Float32(1.0) / Float32(len(entry.value))
-        for vi_i in range(len(entry.value)):
-            var v = entry.value[vi_i]
-            for k in range(4):
-                _add_joint_weight(cj, cw, mesh.joints[v * 4 + k], mesh.weights[v * 4 + k] * inv_n)
-        for vi_i in range(len(entry.value)):
-            _accumulate_top4(cj, cw, mesh.joints, mesh.weights, entry.value[vi_i])
-    return welded_groups
+    """Averages skin weights across coincident UV-split vertices via `char_refine.weld_uv_seam_weights`."""
+    return _char_weld_uv_seam_weights(mesh, pos_eps)
 
 
 def transfer_skin_weights(
@@ -293,15 +259,9 @@ def transfer_skin_weights(
     var bvc = len(body.positions) // 3
     var bfc = len(body.indices) // 3
     if avc == 0 or bvc == 0 or bfc == 0:
-        if cfg.weld_uv_seams and rep.vertices_transferred > 0:
-        _ = weld_uv_seam_weights(apparel)
-
-    return rep
+        return rep
     if len(body.joints) < bvc * 4 or len(body.weights) < bvc * 4:
-        if cfg.weld_uv_seams and rep.vertices_transferred > 0:
-        _ = weld_uv_seam_weights(apparel)
-
-    return rep
+        return rep
 
     apparel.joints = List[UInt16](length=avc * 4, fill=UInt16(0))
     apparel.weights = List[Float32](length=avc * 4, fill=Float32(0.0))
@@ -323,9 +283,9 @@ def transfer_skin_weights(
         bp0.append(a)
         bp1.append(b)
         bp2.append(c)
-        var fn = (b - a).cross(c - a)
-        var fl = fn.length()
-        bnorm.append(fn * (Float32(1.0) / fl) if fl > Float32(1.0e-7) else Vec3(0.0, 1.0, 0.0))
+        var face_n = (b - a).cross(c - a)
+        var fl = face_n.length()
+        bnorm.append(face_n * (Float32(1.0) / fl) if fl > Float32(1.0e-7) else Vec3(0.0, 1.0, 0.0))
         bmin.append(Vec3(min(a.x, min(b.x, c.x)), min(a.y, min(b.y, c.y)), min(a.z, min(b.z, c.z))))
         bmax.append(Vec3(max(a.x, max(b.x, c.x)), max(a.y, max(b.y, c.y)), max(a.z, max(b.z, c.z))))
         bcent.append((a + b + c) * Float32(1.0 / 3.0))

@@ -38,6 +38,29 @@ def _project_bf16_out(
     result.unsafe_store(idx, BFloat16(acc))
 
 
+def _euler_cfg_step_bf16(
+    target: Pointer[BFloat16, MutAnyOrigin],
+    vel_uncond: Pointer[BFloat16, MutAnyOrigin],
+    vel_pos: Pointer[BFloat16, MutAnyOrigin],
+    total: Int32,
+    guidance: Float32,
+    dt: Float32,
+    has_cfg: Int32,
+):
+    """GPU-resident BF16 Euler + optional Classifier-Free Guidance latent update."""
+    var i = Int(global_idx.x)
+    if i >= Int(total):
+        return
+    var vu = Float32(vel_uncond.unsafe_load(i))
+    var v = vu
+    if has_cfg != 0:
+        var vp = Float32(vel_pos.unsafe_load(i))
+        var delta = Float32(BFloat16(vp - vu))
+        v = Float32(BFloat16(vu + Float32(BFloat16(guidance * delta))))
+    var cur = Float32(target.unsafe_load(i))
+    target.unsafe_store(i, BFloat16(cur + Float32(BFloat16(dt * v))))
+
+
 def _activate_residual_bf16(
     dst: Pointer[BFloat16, MutAnyOrigin],
     res: Pointer[BFloat16, MutAnyOrigin],
@@ -545,6 +568,31 @@ struct UltraTexGpu(Movable):
         for i in range(final_elems):
             out.f[i] = Float32(h_out[i])
         return (out^, ResidentRunStats(len(specs), 1, 1, 1, True))
+
+    def euler_cfg_step_dev(
+        self,
+        target_dev: DeviceBuffer[DType.bfloat16],
+        vel_u_dev: DeviceBuffer[DType.bfloat16],
+        vel_p_dev: DeviceBuffer[DType.bfloat16],
+        total_elems: Int,
+        guidance: Float32,
+        dt: Float32,
+        has_cfg: Bool,
+    ) raises:
+        """Update `target_dev` in-place on GPU with one Euler (+ optional CFG) diffusion step."""
+        if total_elems <= 0:
+            return
+        self.ctx.enqueue_function[_euler_cfg_step_bf16](
+            target_dev.unsafe_ptr(),
+            vel_u_dev.unsafe_ptr(),
+            vel_p_dev.unsafe_ptr(),
+            Int32(total_elems),
+            guidance,
+            dt,
+            Int32(1 if has_cfg else 0),
+            grid_dim=(total_elems + 127) // 128,
+            block_dim=128,
+        )
 
 
 def run_blocks_resident_cpu(

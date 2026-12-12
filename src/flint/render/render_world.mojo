@@ -32,7 +32,13 @@ from flint.core.transform import Quat
 from flint.app.engine_app import Resource
 from flint.audio.server import AudioReactiveTelemetry
 from flint.ecs.world import Entity, World, comp_hash64
-from flint.physics.plugin import ClothMeshComponent, RopeChainComponent
+from flint.physics.plugin import (
+    ClothMeshComponent,
+    RopeChainComponent,
+    TearableClothComponent,
+    TearableRopeComponent,
+    TetSoftBodyComponent,
+)
 from flint.physics.xpbd import ParticleChain, ParticleMesh
 from flint.platform.os import close_fd, env_flag, open_path_fd
 from flint.platform.vulkan import VulkanAccelStruct
@@ -1192,6 +1198,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     var bloom_explicitly_set: Bool
     var xpbd_cloth_mesh_ids: Dict[UInt64, Int]
     var xpbd_rope_mesh_ids: Dict[UInt64, Int]
+    var xpbd_tear_cloth_mesh_ids: Dict[UInt64, Int]
+    var xpbd_tear_rope_mesh_ids: Dict[UInt64, Int]
+    var xpbd_tet_mesh_ids: Dict[UInt64, Int]
     var texture_bake: TextureBake
     var proc_tex_cache: Dict[UInt64, Tuple[Int, UInt64]]
     var solid_background: Vec3
@@ -1277,6 +1286,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.bloom_explicitly_set = False
         self.xpbd_cloth_mesh_ids = Dict[UInt64, Int]()
         self.xpbd_rope_mesh_ids = Dict[UInt64, Int]()
+        self.xpbd_tear_cloth_mesh_ids = Dict[UInt64, Int]()
+        self.xpbd_tear_rope_mesh_ids = Dict[UInt64, Int]()
+        self.xpbd_tet_mesh_ids = Dict[UInt64, Int]()
         self.texture_bake = TextureBake()
         self.proc_tex_cache = Dict[UInt64, Tuple[Int, UInt64]]()
         self.solid_background = Vec3(-1, -1, -1)
@@ -2320,6 +2332,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                     break
         self.xpbd_cloth_mesh_ids.clear()
         self.xpbd_rope_mesh_ids.clear()
+        self.xpbd_tear_cloth_mesh_ids.clear()
+        self.xpbd_tear_rope_mesh_ids.clear()
+        self.xpbd_tet_mesh_ids.clear()
         self.proc_tex_cache.clear()
         self.texture_bake.clear()
         self.cpu_particles.particles.clear()
@@ -3892,12 +3907,17 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         mut rw: RenderWorld,
         default_cloth_mat_id: Int = 0,
         default_rope_mat_id: Int = 0,
+        default_tet_mat_id: Int = 0,
     ) -> Int:
-        """Meshes all live XPBD `ClothMeshComponent` and `RopeChainComponent` entities in `world`,
-        updates their GPU/CPU vertices in-place (zero slot leaks), prunes despawned slots, and
-        submits identity-transform `RenderInstancePacket`s into `rw`. Returns number of synced meshes."""
+        """Meshes all live XPBD `ClothMeshComponent`, `RopeChainComponent`, `TearableClothComponent`,
+        `TearableRopeComponent`, and `TetSoftBodyComponent` entities in `world`, updates their
+        GPU/CPU vertices in-place (automatically reallocating buffers when vertex/index counts grow
+        on cloth/rope/tet tears), prunes despawned slots, and submits `RenderInstancePacket`s into `rw`."""
         var seen_cloth = Dict[UInt64, Bool]()
         var seen_rope = Dict[UInt64, Bool]()
+        var seen_tcloth = Dict[UInt64, Bool]()
+        var seen_trope = Dict[UInt64, Bool]()
+        var seen_tet = Dict[UInt64, Bool]()
         var synced = 0
         var ident = Mat4()
 
@@ -3914,7 +3934,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                     var nm = build_cloth_native_mesh(cloth.mesh, cloth.grid_cols, cloth.grid_rows)
                     if nm.vertex_count() >= 3 and nm.triangle_count() >= 1:
                         var mat_id = max(0, default_cloth_mat_id)
-                        var mid = self._upsert_dynamic_xpbd_mesh(False, ebits, nm, mat_id)
+                        var mid = self._upsert_dynamic_xpbd_mesh(0, ebits, nm, mat_id)
                         if mid >= 0:
                             seen_cloth[ebits] = True
                             rw.instances.append(
@@ -3938,7 +3958,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                     var nm = build_rope_native_mesh(rope.chain, rope.visual_radius, 6)
                     if nm.vertex_count() >= 3 and nm.triangle_count() >= 1:
                         var mat_id = max(0, default_rope_mat_id)
-                        var mid = self._upsert_dynamic_xpbd_mesh(True, ebits, nm, mat_id)
+                        var mid = self._upsert_dynamic_xpbd_mesh(1, ebits, nm, mat_id)
                         if mid >= 0:
                             seen_rope[ebits] = True
                             rw.instances.append(
@@ -3955,7 +3975,79 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                             )
                             synced += 1
 
-        # Prune despawned cloth/rope dynamic mesh entries
+            var tcloth_opt = world.get_ptr[TearableClothComponent](ent)
+            if tcloth_opt:
+                ref tc = tcloth_opt.value()[unsafe_offset=0]
+                if len(tc.cloth.position) >= 3 and len(tc.cloth.triangles) >= 1:
+                    var nm = tc.cloth.to_native_mesh()
+                    if nm.vertex_count() >= 3 and nm.triangle_count() >= 1:
+                        var mat_id = max(0, default_cloth_mat_id)
+                        var mid = self._upsert_dynamic_xpbd_mesh(2, ebits, nm, mat_id)
+                        if mid >= 0:
+                            seen_tcloth[ebits] = True
+                            rw.instances.append(
+                                RenderInstancePacket(
+                                    ebits ^ UInt64(0x7EA8C10700000001),
+                                    mid,
+                                    ident,
+                                    ident,
+                                    mat_id,
+                                    Float32(1.0),
+                                    False,
+                                    True,
+                                )
+                            )
+                            synced += 1
+
+            var trope_opt = world.get_ptr[TearableRopeComponent](ent)
+            if trope_opt:
+                ref tr = trope_opt.value()[unsafe_offset=0]
+                if len(tr.rope.position) >= 2 and len(tr.rope.edges) >= 1:
+                    var nm = tr.rope.to_native_mesh(6)
+                    if nm.vertex_count() >= 3 and nm.triangle_count() >= 1:
+                        var mat_id = max(0, default_rope_mat_id)
+                        var mid = self._upsert_dynamic_xpbd_mesh(3, ebits, nm, mat_id)
+                        if mid >= 0:
+                            seen_trope[ebits] = True
+                            rw.instances.append(
+                                RenderInstancePacket(
+                                    ebits ^ UInt64(0x7EA8B0BE00000001),
+                                    mid,
+                                    ident,
+                                    ident,
+                                    mat_id,
+                                    Float32(1.0),
+                                    False,
+                                    True,
+                                )
+                            )
+                            synced += 1
+
+            var tet_opt = world.get_ptr[TetSoftBodyComponent](ent)
+            if tet_opt:
+                ref tt = tet_opt.value()[unsafe_offset=0]
+                if len(tt.tet_mesh.position) >= 4 and len(tt.tet_mesh.tets) >= 1:
+                    var nm = tt.tet_mesh.to_native_mesh()
+                    if nm.vertex_count() >= 3 and nm.triangle_count() >= 1:
+                        var mat_id = max(0, default_tet_mat_id)
+                        var mid = self._upsert_dynamic_xpbd_mesh(4, ebits, nm, mat_id)
+                        if mid >= 0:
+                            seen_tet[ebits] = True
+                            rw.instances.append(
+                                RenderInstancePacket(
+                                    ebits ^ UInt64(0x7E750F7B00000001),
+                                    mid,
+                                    ident,
+                                    ident,
+                                    mat_id,
+                                    Float32(1.0),
+                                    False,
+                                    True,
+                                )
+                            )
+                            synced += 1
+
+        # Prune despawned cloth/rope/tearable/tet dynamic mesh entries
         var dead_cloth = List[UInt64]()
         for kv in self.xpbd_cloth_mesh_ids.items():
             if kv.key not in seen_cloth:
@@ -3974,21 +4066,70 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             if mid >= 0:
                 _ = self.remove_mesh(mid)
 
+        var dead_tcloth = List[UInt64]()
+        for kv in self.xpbd_tear_cloth_mesh_ids.items():
+            if kv.key not in seen_tcloth:
+                dead_tcloth.append(kv.key)
+        for k in dead_tcloth:
+            var mid = self.xpbd_tear_cloth_mesh_ids.pop(k, -1)
+            if mid >= 0:
+                _ = self.remove_mesh(mid)
+
+        var dead_trope = List[UInt64]()
+        for kv in self.xpbd_tear_rope_mesh_ids.items():
+            if kv.key not in seen_trope:
+                dead_trope.append(kv.key)
+        for k in dead_trope:
+            var mid = self.xpbd_tear_rope_mesh_ids.pop(k, -1)
+            if mid >= 0:
+                _ = self.remove_mesh(mid)
+
+        var dead_tet = List[UInt64]()
+        for kv in self.xpbd_tet_mesh_ids.items():
+            if kv.key not in seen_tet:
+                dead_tet.append(kv.key)
+        for k in dead_tet:
+            var mid = self.xpbd_tet_mesh_ids.pop(k, -1)
+            if mid >= 0:
+                _ = self.remove_mesh(mid)
+
         return synced
 
     def _upsert_dynamic_xpbd_mesh(
         mut self,
-        is_rope: Bool,
+        kind: Int,
         entity_bits: UInt64,
         mesh: NativeMesh,
         mat_id: Int,
     ) -> Int:
-        var existing = self.xpbd_rope_mesh_ids.get(entity_bits) if is_rope else self.xpbd_cloth_mesh_ids.get(entity_bits)
+        """Updates existing dynamic XPBD GPU/CPU mesh in-place when topology is unchanged, or
+        dynamically reallocates mesh buffers whenever vertex/index counts grow or change on tears."""
+        var existing: Optional[Int] = None
+        if kind == 0:
+            existing = self.xpbd_cloth_mesh_ids.get(entity_bits)
+        elif kind == 1:
+            existing = self.xpbd_rope_mesh_ids.get(entity_bits)
+        elif kind == 2:
+            existing = self.xpbd_tear_cloth_mesh_ids.get(entity_bits)
+        elif kind == 3:
+            existing = self.xpbd_tear_rope_mesh_ids.get(entity_bits)
+        else:
+            existing = self.xpbd_tet_mesh_ids.get(entity_bits)
         if existing:
             var mid = existing.value()
             if mid >= 0 and mid < len(self.cpu_meshes):
                 ref old = self.cpu_meshes[mid]
-                if len(old.positions) == len(mesh.positions) and len(old.indices) == len(mesh.indices):
+                var same_topology = (
+                    len(old.positions) == len(mesh.positions)
+                    and len(old.indices) == len(mesh.indices)
+                )
+                if same_topology:
+                    # Also verify index topology did not rewire across split vertices on a tear
+                    for ii in range(len(old.indices)):
+                        if old.indices[ii] != mesh.indices[ii]:
+                            same_topology = False
+                            break
+                if same_topology:
                     if self.uses_vulkan():
                         var ok = self.gpu_slot[0].update_sketch_vertices(
                             mid, mesh, mesh.bounds_center, max(Float32(0.05), mesh.bounds_radius)
@@ -3999,14 +4140,21 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                     else:
                         self.cpu_meshes[mid] = mesh.copy()
                         return mid
+            # Vertex/index counts grew or topology changed on tear -> reallocate GPU/CPU mesh buffers!
             if mid >= 0:
                 _ = self.remove_mesh(mid)
         var new_mid = self.register_mesh(mesh, mat_id, build_lods=False)
         if new_mid >= 0:
-            if is_rope:
-                self.xpbd_rope_mesh_ids[entity_bits] = new_mid
-            else:
+            if kind == 0:
                 self.xpbd_cloth_mesh_ids[entity_bits] = new_mid
+            elif kind == 1:
+                self.xpbd_rope_mesh_ids[entity_bits] = new_mid
+            elif kind == 2:
+                self.xpbd_tear_cloth_mesh_ids[entity_bits] = new_mid
+            elif kind == 3:
+                self.xpbd_tear_rope_mesh_ids[entity_bits] = new_mid
+            else:
+                self.xpbd_tet_mesh_ids[entity_bits] = new_mid
         return new_mid
 
     def readback_pixels(self) -> List[UInt32]:

@@ -108,6 +108,8 @@ struct NativeMesh(Copyable, Movable):
     var indices: List[Int]
     var joints: List[UInt16]
     var weights: List[Float32]
+    var joints_extra: List[UInt16]
+    var weights_extra: List[Float32]
     var texture: Int
     var normal_orm_texture: Int
     var orm_texture: Int
@@ -142,6 +144,7 @@ struct NativeMesh(Copyable, Movable):
     var morph_names: List[String]
     var morph_positions: List[Float32]
     var morph_normals: List[Float32]
+    var morph_tangents: List[Float32]
     # Package 3.4: each vertex's center of rotation in bind space (three
     # floats; anim/skinning.mojo `compute_cor`). Empty on unskinned meshes.
     var centers: List[Float32]
@@ -161,6 +164,8 @@ struct NativeMesh(Copyable, Movable):
         self.indices = List[Int]()
         self.joints = List[UInt16]()
         self.weights = List[Float32]()
+        self.joints_extra = List[UInt16]()
+        self.weights_extra = List[Float32]()
         self.texture = -1
         self.normal_orm_texture = -1
         self.orm_texture = -1
@@ -194,6 +199,7 @@ struct NativeMesh(Copyable, Movable):
         self.morph_names = List[String]()
         self.morph_positions = List[Float32]()
         self.morph_normals = List[Float32]()
+        self.morph_tangents = List[Float32]()
         self.centers = List[Float32]()
         self.bounds_verts = 0
         self.bounds_center = Vec3()
@@ -254,6 +260,11 @@ struct NativeMesh(Copyable, Movable):
         if len(self.indices) > 0:
             return len(self.indices) // 3
         return self.vertex_count() // 3
+
+    def has_extra_influences(self) -> Bool:
+        """Returns True when influences 4..7 are populated in `joints_extra`/`weights_extra`."""
+        var vc = self.vertex_count()
+        return vc > 0 and len(self.joints_extra) >= vc * 4 and len(self.weights_extra) >= vc * 4
 
 
 comptime INTERP_LINEAR: UInt8 = 0

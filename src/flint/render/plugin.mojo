@@ -29,6 +29,7 @@ from flint.anim.skinning import (
     fill_palette,
     matrix_rigid,
     skin_vertex,
+    skin_vertex_8,
 )
 from flint.assets.meshlet import AAA_VERTEX_BYTES, AAA_VERTEX_WORDS
 from flint.assets.model import NativeMesh, NativeModel, NativeSkin
@@ -1269,6 +1270,9 @@ def _skin_cpu_mesh_with_palette(
     var has_mnrm = targets > 0 and len(bind_mesh.morph_normals) >= targets * vc * 3
     var j_base = Int(bind_mesh.joints.unsafe_ptr())
     var w_base = Int(bind_mesh.weights.unsafe_ptr())
+    var has_extra = bind_mesh.has_extra_influences()
+    var j8_tmp = List[UInt16](length=8, fill=UInt16(0))
+    var w8_tmp = List[Float32](length=8, fill=Float32(0.0))
     for vi in range(vc):
         var p = Vec3(bind_pos[vi * 3], bind_pos[vi * 3 + 1], bind_pos[vi * 3 + 2])
         var n = (
@@ -1310,7 +1314,16 @@ def _skin_cpu_mesh_with_palette(
             if has_centers
             else p
         )
-        var res = skin_vertex(draw, p, n, center, j_base + vi * 8, w_base + vi * 16)
+        var res: Tuple[Vec3, Vec3]
+        if has_extra:
+            for k in range(4):
+                j8_tmp[k] = bind_mesh.joints[vi * 4 + k]
+                w8_tmp[k] = bind_mesh.weights[vi * 4 + k]
+                j8_tmp[4 + k] = bind_mesh.joints_extra[vi * 4 + k]
+                w8_tmp[4 + k] = bind_mesh.weights_extra[vi * 4 + k]
+            res = skin_vertex_8(draw, p, n, center, Int(j8_tmp.unsafe_ptr()), Int(w8_tmp.unsafe_ptr()))
+        else:
+            res = skin_vertex(draw, p, n, center, j_base + vi * 8, w_base + vi * 16)
         m.positions[vi * 3 + 0] = res[0].x
         m.positions[vi * 3 + 1] = res[0].y
         m.positions[vi * 3 + 2] = res[0].z
@@ -1318,7 +1331,34 @@ def _skin_cpu_mesh_with_palette(
             m.normals[vi * 3 + 0] = res[1].x
             m.normals[vi * 3 + 1] = res[1].y
             m.normals[vi * 3 + 2] = res[1].z
-    _ = len(palette)
+    _ = len(palette) + len(j8_tmp) + len(w8_tmp)
+
+
+def _pack_mesh_extra4_words(bind_mesh: NativeMesh) -> List[UInt32]:
+    """Packs influences 4..7 (`joints_extra`, `weights_extra`) into 6 UInt32 words per vertex
+    for Vulkan compute `Push[13]` (`extra4_base`): `[j4|(j5<<16), j6|(j7<<16), w4, w5, w6, w7]`."""
+    var vc = bind_mesh.vertex_count()
+    if not bind_mesh.has_extra_influences():
+        return List[UInt32]()
+    var out = List[UInt32](length=vc * 6, fill=UInt32(0))
+    for v in range(vc):
+        var j4 = UInt32(bind_mesh.joints_extra[v * 4 + 0]) & UInt32(0xFFFF)
+        var j5 = UInt32(bind_mesh.joints_extra[v * 4 + 1]) & UInt32(0xFFFF)
+        var j6 = UInt32(bind_mesh.joints_extra[v * 4 + 2]) & UInt32(0xFFFF)
+        var j7 = UInt32(bind_mesh.joints_extra[v * 4 + 3]) & UInt32(0xFFFF)
+        var w_tot = Float32(0.0)
+        for k in range(4):
+            if v * 4 + k < len(bind_mesh.weights):
+                w_tot += max(Float32(0.0), bind_mesh.weights[v * 4 + k])
+            w_tot += max(Float32(0.0), bind_mesh.weights_extra[v * 4 + k])
+        var inv_w = (Float32(1.0) / w_tot) if w_tot > Float32(1.0e-6) else Float32(1.0)
+        out[v * 6 + 0] = j4 | (j5 << UInt32(16))
+        out[v * 6 + 1] = j6 | (j7 << UInt32(16))
+        out[v * 6 + 2] = bitcast[DType.uint32](max(Float32(0.0), bind_mesh.weights_extra[v * 4 + 0]) * inv_w)
+        out[v * 6 + 3] = bitcast[DType.uint32](max(Float32(0.0), bind_mesh.weights_extra[v * 4 + 1]) * inv_w)
+        out[v * 6 + 4] = bitcast[DType.uint32](max(Float32(0.0), bind_mesh.weights_extra[v * 4 + 2]) * inv_w)
+        out[v * 6 + 5] = bitcast[DType.uint32](max(Float32(0.0), bind_mesh.weights_extra[v * 4 + 3]) * inv_w)
+    return out^
 
 
 def _pack_mesh_wide_joints_u16(bind_mesh: NativeMesh) -> List[UInt32]:
@@ -1844,10 +1884,12 @@ def _sync_skin_parts(
 
         var all_rigid = cur_rigid and prev_rigid
         var needs_wide_joints = len(skin.joints) > AAA_SKIN_MAX_PACKED_U8_JOINTS
+        var has_extra4 = bind_mesh.has_extra_influences()
         var has_gpu_cor = model.skin_method == SKIN_COR and all_rigid and len(bind_mesh.centers) >= bind_mesh.vertex_count() * 3
         if renderer.uses_vulkan():
             if has_gpu_cor:
                 var wide_j = _pack_mesh_wide_joints_u16(bind_mesh) if needs_wide_joints else List[UInt32]()
+                var ex4 = _pack_mesh_extra4_words(bind_mesh) if has_extra4 else List[UInt32]()
                 _dispatch_gpu_skinning_mode(
                     renderer.gpu_slot[0],
                     part.entry,
@@ -1858,9 +1900,11 @@ def _sync_skin_parts(
                     AAA_GPU_SKIN_MODE_COR,
                     bind_mesh.centers,
                     wide_j,
+                    ex4,
                 )
-            elif needs_wide_joints and all_rigid:
-                var wide_j = _pack_mesh_wide_joints_u16(bind_mesh)
+            elif (needs_wide_joints or has_extra4) and all_rigid:
+                var wide_j = _pack_mesh_wide_joints_u16(bind_mesh) if needs_wide_joints else List[UInt32]()
+                var ex4 = _pack_mesh_extra4_words(bind_mesh) if has_extra4 else List[UInt32]()
                 var gpu_mode = AAA_GPU_SKIN_MODE_LBS if model.skin_method == SKIN_LBS else AAA_GPU_SKIN_MODE_DQS
                 _dispatch_gpu_skinning_mode(
                     renderer.gpu_slot[0],
@@ -1872,6 +1916,7 @@ def _sync_skin_parts(
                     gpu_mode,
                     List[Float32](),
                     wide_j,
+                    ex4,
                 )
             elif (model.skin_method == SKIN_COR and not has_gpu_cor) or (model.skin_method == SKIN_LBS and not all_rigid) or needs_wide_joints:
                 var exact_method = model.skin_method if model.skin_method >= 0 else SKIN_DQS

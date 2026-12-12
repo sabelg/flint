@@ -469,7 +469,11 @@ struct SharedGpuBuffer(Movable):
     var max_ctx: Optional[DeviceContext]
     var max_dev_buf: Optional[DeviceBuffer[DType.float32]]
     var max_host_buf: Optional[HostBuffer[DType.float32]]
+    var max_dev_bytes: Optional[DeviceBuffer[DType.uint8]]
+    var max_host_bytes: Optional[HostBuffer[DType.uint8]]
     var host_fallback: List[Float32]
+    var host_bytes_fallback: List[UInt8]
+    var is_byte_typed: Bool
     var sync_vk_to_max_count: Int
     var sync_max_to_vk_count: Int
 
@@ -490,7 +494,11 @@ struct SharedGpuBuffer(Movable):
         self.max_ctx = None
         self.max_dev_buf = None
         self.max_host_buf = None
+        self.max_dev_bytes = None
+        self.max_host_bytes = None
         self.host_fallback = List[Float32]()
+        self.host_bytes_fallback = List[UInt8]()
+        self.is_byte_typed = False
         self.sync_vk_to_max_count = 0
         self.sync_max_to_vk_count = 0
 
@@ -679,10 +687,15 @@ struct SharedGpuBuffer(Movable):
         """Raw device pointer address for MAX GPU kernels (or host fallback address when CPU-only)."""
         if self.is_zero_copy():
             return self.ext_dev_addr
-        if self.mode == INTEROP_MODE_PINNED_STAGING_GPU and self.max_dev_buf:
-            return Int(self.max_dev_buf.value().unsafe_ptr())
+        if self.mode == INTEROP_MODE_PINNED_STAGING_GPU:
+            if self.is_byte_typed and self.max_dev_bytes:
+                return Int(self.max_dev_bytes.value().unsafe_ptr())
+            if self.max_dev_buf:
+                return Int(self.max_dev_buf.value().unsafe_ptr())
         if self.has_vk_buffer and self.vk_buffer.cpu_address != 0:
             return self.vk_buffer.cpu_address
+        if self.is_byte_typed and len(self.host_bytes_fallback) > 0:
+            return Int(self.host_bytes_fallback.unsafe_ptr())
         if len(self.host_fallback) > 0:
             return Int(self.host_fallback.unsafe_ptr())
         return 0
@@ -691,19 +704,27 @@ struct SharedGpuBuffer(Movable):
         """`Pointer[Float32, MutAnyOrigin]` compatible with `GpuMatmul.bind_external` / `max.gpu`."""
         return FP(unsafe_from_address=self.max_device_addr())
 
+    def max_device_byte_ptr(self) -> Pointer[UInt8, MutAnyOrigin]:
+        """Byte-typed `Pointer[UInt8, MutAnyOrigin]` for compact F16/BF16/INT8/U8 GPU kernels."""
+        return Pointer[UInt8, MutAnyOrigin](unsafe_from_address=self.max_device_addr())
+
     def vk_mapped_addr(self) -> Int:
         """Vulkan host-visible mapped address (or host backing array when Vulkan is inactive)."""
         if self.has_vk_buffer and self.vk_buffer.cpu_address != 0:
             return self.vk_buffer.cpu_address
+        if self.is_byte_typed and len(self.host_bytes_fallback) > 0:
+            return Int(self.host_bytes_fallback.unsafe_ptr())
         if len(self.host_fallback) > 0:
             return Int(self.host_fallback.unsafe_ptr())
+        if self.is_byte_typed and self.max_host_bytes:
+            return Int(self.max_host_bytes.value().unsafe_ptr())
         if self.max_host_buf:
             return Int(self.max_host_buf.value().unsafe_ptr())
         return 0
 
     def bind_to_matmul(self, mut gm: GpuMatmul, slot: Int) raises:
         """Bind this shared buffer directly into a `GpuMatmul` external slot."""
-        if self.dtype != DT_F32:
+        if self.dtype != DT_F32 or self.is_byte_typed:
             gm.bind_external_typed(slot, self.max_device_addr(), self.num_elements, self.dtype)
         else:
             gm.bind_external(slot, self.max_device_ptr(), self.num_floats)
@@ -718,11 +739,11 @@ struct SharedGpuBuffer(Movable):
         shared_ctx: Optional[DeviceContext] = None,
         require_zero_copy: Bool = False,
     ) raises -> SharedGpuBuffer:
-        """Allocate a dtype-tagged (`DT_F16`/`DT_BF16`/`DT_I8`/`DT_F32`) VRAM byte buffer."""
+        """Allocate a byte-typed (`UInt8`-backed) dtype-tagged (`DT_F16`/`DT_BF16`/`DT_I8`/`DT_F32`) VRAM buffer."""
         var bpe = dtype_bytes(dtype)
         if bpe <= 0:
             bpe = 4
-        var total_bytes = max(4, num_elements * bpe)
+        var total_bytes = max(1, num_elements * bpe)
         var n_f32_equiv = (total_bytes + 3) // 4
         var buf = SharedGpuBuffer.from_vulkan(
             vk, n_f32_equiv, try_zero_copy, try_max_gpu, shared_ctx, require_zero_copy
@@ -730,6 +751,16 @@ struct SharedGpuBuffer(Movable):
         buf.num_elements = num_elements
         buf.dtype = dtype
         buf.byte_size = total_bytes
+        if not buf.is_zero_copy():
+            buf.is_byte_typed = True
+            buf.host_bytes_fallback = List[UInt8](length=total_bytes, fill=0)
+            if buf.mode == INTEROP_MODE_PINNED_STAGING_GPU and buf.has_max_ctx:
+                ref ctx = buf.max_ctx.value()
+                buf.max_dev_bytes = ctx.enqueue_create_buffer[DType.uint8](total_bytes)
+                buf.max_host_bytes = ctx.enqueue_create_host_buffer[DType.uint8](total_bytes)
+                buf.max_dev_buf = None
+                buf.max_host_buf = None
+                ctx.synchronize()
         return buf^
 
     @staticmethod
@@ -739,16 +770,45 @@ struct SharedGpuBuffer(Movable):
         try_max_gpu: Bool = True,
         shared_ctx: Optional[DeviceContext] = None,
     ) raises -> SharedGpuBuffer:
-        """Allocate a dtype-tagged (`DT_F16`/`DT_BF16`/`DT_I8`/`DT_F32`) host/GPU shared buffer."""
+        """Allocate a byte-typed (`UInt8`-backed) dtype-tagged (`DT_F16`/`DT_BF16`/`DT_I8`/`DT_F32`) buffer."""
+        if num_elements <= 0:
+            raise Error("SharedGpuBuffer.from_host_typed: num_elements must be positive")
         var bpe = dtype_bytes(dtype)
         if bpe <= 0:
             bpe = 4
-        var total_bytes = max(4, num_elements * bpe)
-        var n_f32_equiv = (total_bytes + 3) // 4
-        var buf = SharedGpuBuffer.from_staging(n_f32_equiv, try_max_gpu, shared_ctx)
+        var total_bytes = max(1, num_elements * bpe)
+        var buf = SharedGpuBuffer()
+        buf.num_floats = (total_bytes + 3) // 4
         buf.num_elements = num_elements
         buf.dtype = dtype
         buf.byte_size = total_bytes
+        buf.is_byte_typed = True
+        buf.host_bytes_fallback = List[UInt8](length=total_bytes, fill=0)
+        if shared_ctx:
+            var ctx = shared_ctx.value()
+            buf.max_dev_bytes = ctx.enqueue_create_buffer[DType.uint8](total_bytes)
+            buf.max_host_bytes = ctx.enqueue_create_host_buffer[DType.uint8](total_bytes)
+            ctx.synchronize()
+            buf.stream_handle = max_stream_handle(ctx)
+            buf.max_ctx = ctx^
+            buf.has_max_ctx = True
+            buf.mode = INTEROP_MODE_PINNED_STAGING_GPU
+            return buf^
+        if try_max_gpu:
+            try:
+                var ctx = DeviceContext()
+                buf.max_dev_bytes = ctx.enqueue_create_buffer[DType.uint8](total_bytes)
+                buf.max_host_bytes = ctx.enqueue_create_host_buffer[DType.uint8](total_bytes)
+                ctx.synchronize()
+                buf.stream_handle = max_stream_handle(ctx)
+                buf.max_ctx = ctx^
+                buf.has_max_ctx = True
+                buf.mode = INTEROP_MODE_PINNED_STAGING_GPU
+                return buf^
+            except:
+                buf.max_ctx = None
+                buf.has_max_ctx = False
+        buf.mode = INTEROP_MODE_PINNED_STAGING_HOST
         return buf^
 
     def sync_vk_to_max(mut self) raises:
@@ -758,18 +818,30 @@ struct SharedGpuBuffer(Movable):
         self.sync_vk_to_max_count += 1
         if self.mode == INTEROP_MODE_PINNED_STAGING_GPU and self.has_max_ctx:
             var src_addr = self.vk_mapped_addr()
-            if src_addr != 0 and self.max_host_buf and self.max_dev_buf:
+            if src_addr != 0:
                 ref ctx = self.max_ctx.value()
-                ref hbuf = self.max_host_buf.value()
-                ref dbuf = self.max_dev_buf.value()
-                var h_addr = Int(hbuf.unsafe_ptr())
-                if src_addr != h_addr:
-                    _ = external_call["memcpy", Int](h_addr, src_addr, self.byte_size)
-                ctx.enqueue_copy(
-                    dbuf.create_sub_buffer[DType.float32](0, self.num_floats),
-                    hbuf.create_sub_buffer[DType.float32](0, self.num_floats),
-                )
-                ctx.synchronize()
+                if self.is_byte_typed and self.max_host_bytes and self.max_dev_bytes:
+                    ref hb = self.max_host_bytes.value()
+                    ref db = self.max_dev_bytes.value()
+                    var h_addr = Int(hb.unsafe_ptr())
+                    if src_addr != h_addr:
+                        _ = external_call["memcpy", Int](h_addr, src_addr, self.byte_size)
+                    ctx.enqueue_copy(
+                        db.create_sub_buffer[DType.uint8](0, self.byte_size),
+                        hb.create_sub_buffer[DType.uint8](0, self.byte_size),
+                    )
+                    ctx.synchronize()
+                elif self.max_host_buf and self.max_dev_buf:
+                    ref hbuf = self.max_host_buf.value()
+                    ref dbuf = self.max_dev_buf.value()
+                    var h_addr = Int(hbuf.unsafe_ptr())
+                    if src_addr != h_addr:
+                        _ = external_call["memcpy", Int](h_addr, src_addr, self.byte_size)
+                    ctx.enqueue_copy(
+                        dbuf.create_sub_buffer[DType.float32](0, self.num_floats),
+                        hbuf.create_sub_buffer[DType.float32](0, self.num_floats),
+                    )
+                    ctx.synchronize()
 
     def sync_max_to_vk(mut self) raises:
         """Make MAX GPU kernel outputs visible to Vulkan/host (true zero-copy: zero host copies)."""
@@ -779,8 +851,20 @@ struct SharedGpuBuffer(Movable):
             return
         self.sync_max_to_vk_count += 1
         if self.mode == INTEROP_MODE_PINNED_STAGING_GPU and self.has_max_ctx:
-            if self.max_host_buf and self.max_dev_buf:
-                ref ctx = self.max_ctx.value()
+            ref ctx = self.max_ctx.value()
+            if self.is_byte_typed and self.max_host_bytes and self.max_dev_bytes:
+                ref hb = self.max_host_bytes.value()
+                ref db = self.max_dev_bytes.value()
+                ctx.enqueue_copy(
+                    hb.create_sub_buffer[DType.uint8](0, self.byte_size),
+                    db.create_sub_buffer[DType.uint8](0, self.byte_size),
+                )
+                ctx.synchronize()
+                var dst_addr = self.vk_mapped_addr()
+                var h_addr = Int(hb.unsafe_ptr())
+                if dst_addr != 0 and dst_addr != h_addr:
+                    _ = external_call["memcpy", Int](dst_addr, h_addr, self.byte_size)
+            elif self.max_host_buf and self.max_dev_buf:
                 ref hbuf = self.max_host_buf.value()
                 ref dbuf = self.max_dev_buf.value()
                 ctx.enqueue_copy(
@@ -792,6 +876,33 @@ struct SharedGpuBuffer(Movable):
                 var h_addr = Int(hbuf.unsafe_ptr())
                 if dst_addr != 0 and dst_addr != h_addr:
                     _ = external_call["memcpy", Int](dst_addr, h_addr, self.byte_size)
+
+    def write_host_bytes(mut self, src: List[UInt8]) raises:
+        """Write raw byte payload (F16/BF16/INT8/U8) from host into VRAM and sync to MAX GPU."""
+        var nb = min(len(src), self.byte_size)
+        if nb <= 0:
+            return
+        if self.is_zero_copy() and self.ext_dev_addr != 0 and self.driver.fn_memcpy_htod != 0:
+            _ = self.driver.memcpy_htod(self.ext_dev_addr, Int(src.unsafe_ptr()), nb)
+            return
+        var dst_addr = self.vk_mapped_addr()
+        if dst_addr != 0:
+            _ = external_call["memcpy", Int](dst_addr, Int(src.unsafe_ptr()), nb)
+            self.sync_vk_to_max()
+
+    def read_host_bytes(mut self) raises -> List[UInt8]:
+        """Synchronize MAX GPU writes back and return raw bytes (`List[UInt8]`)."""
+        self.sync_max_to_vk()
+        var out = List[UInt8](length=self.byte_size, fill=0)
+        if self.byte_size <= 0:
+            return out^
+        if self.is_zero_copy() and self.ext_dev_addr != 0 and self.driver.fn_memcpy_dtoh != 0:
+            _ = self.driver.memcpy_dtoh(Int(out.unsafe_ptr()), self.ext_dev_addr, self.byte_size)
+            return out^
+        var src_addr = self.vk_mapped_addr()
+        if src_addr != 0:
+            _ = external_call["memcpy", Int](Int(out.unsafe_ptr()), src_addr, self.byte_size)
+        return out^
 
     def write_host(mut self, src: List[Float32]) raises:
         """Write float32 payload from host into the shared buffer and make visible to MAX GPU."""
@@ -1134,18 +1245,24 @@ struct SharedGpuImage(Movable):
         img.byte_size = max(alloc_bytes, img.width * img.height * img.channels * bpe)
         var drv = ExternalGpuDriver.probe()
         if fd >= 0 and drv.has_memory_interop() and drv.fn_map_ext_mip_array != 0:
-            # CUDA_EXTERNAL_MEMORY_HANDLE_DESC (40 B)
-            var hdesc = List[UInt8](length=48, fill=0)
+            # CUDA_EXTERNAL_MEMORY_HANDLE_DESC (104 B on 64-bit Linux, zero-padded to 128 B)
+            # type@0, handle.fd@8, size@24, flags@32 (matches `import_fd_buffer` exact ABI)
+            var hdesc = List[UInt8](length=128, fill=0)
             var hd = Int(hdesc.unsafe_ptr())
             _put_u32(hd, 0, CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD)
             _put_i32(hd, 8, Int32(fd))
-            _put_u64(hd, 16, UInt64(img.byte_size))
-            _put_u32(hd, 24, CUDA_EXTERNAL_MEMORY_DEDICATED if dedicated else UInt32(0))
-            var ext_h: Int = 0
-            var rc = _call2(drv.fn_import_ext_mem, Int(Pointer(to=ext_h)), hd)
+            _put_u64(hd, 24, UInt64(img.byte_size))
+            _put_u32(hd, 32, CUDA_EXTERNAL_MEMORY_DEDICATED if dedicated else UInt32(0))
+            var ext_slot = List[UInt64](length=1, fill=0)
+            var rc = _call2(drv.fn_import_ext_mem, Int(ext_slot.unsafe_ptr()), hd)
+            var _ka_hd = Int(Pointer(to=hdesc))
+            _ = _ka_hd
+            var ext_h = Int(ext_slot[0])
             if rc == CU_SUCCESS and ext_h != 0:
-                # CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC: offset(u64), arrayDesc(32 B), numLevels(u32)
-                var mdesc = List[UInt8](length=64, fill=0)
+                # CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC (zero-padded to 128 B):
+                # offset@0 (u64), arrayDesc@8 (CUDA_ARRAY3D_DESCRIPTOR = 40 B padded to 8B align),
+                # numLevels@48 (u32)
+                var mdesc = List[UInt8](length=128, fill=0)
                 var md = Int(mdesc.unsafe_ptr())
                 _put_u64(md, 0, UInt64(0))
                 _put_u64(md, 8, UInt64(img.width))
@@ -1156,9 +1273,12 @@ struct SharedGpuImage(Movable):
                 _put_u32(md, 32, cu_fmt)
                 _put_u32(md, 36, UInt32(img.channels))
                 _put_u32(md, 40, UInt32(0))
-                _put_u32(md, 44, UInt32(max(1, num_levels)))
-                var mip_h: Int = 0
-                var rc2 = _call3(drv.fn_map_ext_mip_array, Int(Pointer(to=mip_h)), ext_h, md)
+                _put_u32(md, 48, UInt32(max(1, num_levels)))
+                var mip_slot = List[UInt64](length=1, fill=0)
+                var rc2 = _call3(drv.fn_map_ext_mip_array, Int(mip_slot.unsafe_ptr()), ext_h, md)
+                var _ka_md = Int(Pointer(to=mdesc))
+                _ = _ka_md
+                var mip_h = Int(mip_slot[0])
                 if rc2 == CU_SUCCESS and mip_h != 0:
                     img.ext_mem_handle = ext_h
                     img.mipmapped_array_handle = mip_h

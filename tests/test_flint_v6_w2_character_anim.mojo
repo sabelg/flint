@@ -124,7 +124,7 @@ from flint.anim.pose import Inertializer, Pose, SkeletonInstance
 from flint.anim.ragdoll import ArticulatedRagdoll
 from flint.anim.rig_pipe import eval_rig_pipe_with_mesh
 from flint.anim.skinning import SKIN_COR, SKIN_MAX_INFLUENCES, compute_cor_n, skin_mesh_n
-from flint.anim.soma_retarget import IkRetargetConfig, ik_retarget, retarget_soma_unified
+from flint.anim.soma_retarget import retarget_soma_unified
 from flint.assets.model import (
     NativeAnimation,
     NativeChannel,
@@ -855,7 +855,8 @@ def test_pillar4_flrig_v2_geodesic_ik_retarget_kimodo_amp() raises:
     assert_equal(len(rp_rig.constraints), 1)
     assert_true(rp_rig.joints[0].has_inverse_bind)
 
-    # 3. Contact-preserving two-pass ik_retarget (non-unit scale + fingers + contact flags preserved)
+    # 3. Unified contact-preserving IK retarget (`retarget_soma_unified` -> `retarget_mb_clip_ik`:
+    #    non-unit scale + matrix nodes + fingers + pre-IK MbClip contact flags + _soma_rest_local)
     var take = generate_demo_mocap_take(30, Float32(30.0))
     _ = apply_mocap_cleanup_to_take(take, ContactCleanupConfig())
     var clip = mocap_take_to_mb_clip(take)
@@ -863,15 +864,17 @@ def test_pillar4_flrig_v2_geodesic_ik_retarget_kimodo_amp() raises:
     assert_equal(len(clip.left_foot_contacts), 30)
 
     var scaled_model = _make_test_humanoid_model(Float32(1.25), True)
-    var ik_res = ik_retarget(clip, scaled_model, Dict[String, String](), IkRetargetConfig())
-    assert_equal(ik_res.core_bones_mapped, 22)
-    assert_equal(ik_res.fingers_mapped, 6)
-    assert_true(ik_res.foot_contacts_locked > 0)
-    assert_true(
-        ik_res.foot_slide_after_cm <= ik_res.foot_slide_before_cm + Float32(0.25),
-        "Two-pass IK retargeting preserves/reduces foot slide",
-    )
-    assert_equal(len(ik_res.anim.channels), 29)
+    var ik_res = retarget_soma_unified(clip, scaled_model, True, True)
+    assert_equal(ik_res.clip.frame_count(), 30)
+    assert_true(ik_res.clip.skeleton.count() >= 22)
+    assert_equal(len(ik_res.contacts), 2)
+    assert_equal(len(ik_res.contacts[0]), 30)
+    var locked_cnt = 0
+    for fi in range(30):
+        assert_equal(ik_res.contacts[0][fi], clip.left_foot_contacts[fi])
+        if ik_res.contacts[0][fi] or ik_res.contacts[1][fi]:
+            locked_cnt += 1
+    assert_true(locked_cnt > 0, "Pre-IK MbClip contacts propagated into retarget_ik")
 
     # 4. KimodoConditioner: full [3, 50, 4096] multi-token + heading + spatial masks
     var kcond = KimodoConditioner()

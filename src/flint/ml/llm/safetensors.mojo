@@ -1,17 +1,13 @@
-"""Memory-mapped safetensors reader (`flint.ml.llm.safetensors`).
+"""Sharded SafeTensors adapter (`flint.ml.llm.safetensors`) delegating directly to `flint.ml.safetensors`.
 
-A safetensors file is an 8-byte little-endian header length, a JSON header naming every tensor
-(`dtype`, `shape`, `data_offsets` relative to the end of the header) and the raw data.
-`SafeTensors.open_dir(dir)` maps every `*.safetensors` file in a directory (sharded checkpoints
-included) read-only; tensors are zero-copy views into the mappings. `to_f32` widens BF16 / F16 /
-F32 data into a fresh float32 buffer.
+Zero duplicated mmap/header/JSON parsing logic: each shard is opened via `flint.ml.safetensors.SafeTensors.open`
+and exposed through the sharded `SafeTensors` / `SafeTensor` API used by LLM/audio-codec loaders.
 """
 
-from std.collections import Dict
+from std.collections import Dict, List
 from std.ffi import external_call
 from std.memory import bitcast
-from flint.platform.os import open_read, close_fd, list_directory, read_at
-from flint.assets.json import parse_json
+from flint.ml.safetensors import SafeTensors as CoreSafeTensors
 from flint.ml.tensor import (
     DT_BF16,
     DT_F16,
@@ -22,6 +18,7 @@ from flint.ml.tensor import (
     bf16_bits_to_f32,
     f16_bits_to_f32,
 )
+from flint.platform.os import list_directory
 
 
 @fieldwise_init
@@ -83,20 +80,14 @@ def widen_to_f32(t: SafeTensor, dst: Int, start: Int, count: Int) raises:
 
 
 struct SafeTensors(Movable):
+    var shards: List[CoreSafeTensors]
     var tensors: List[SafeTensor]
     var index: Dict[String, Int]
-    var maps: List[Int]
-    var sizes: List[Int]
 
     def __init__(out self):
+        self.shards = List[CoreSafeTensors]()
         self.tensors = List[SafeTensor]()
         self.index = Dict[String, Int]()
-        self.maps = List[Int]()
-        self.sizes = List[Int]()
-
-    def __deinit__(deinit self):
-        for i in range(len(self.maps)):
-            _ = external_call["munmap", Int32](self.maps[i], Int64(self.sizes[i]))
 
     @staticmethod
     def open_dir(dir: String) raises -> SafeTensors:
@@ -110,46 +101,16 @@ struct SafeTensors(Movable):
         return st^
 
     def add_file(mut self, path: String) raises:
-        var head = read_at(path, 0, 8)
-        if len(head) != 8:
-            raise Error("safetensors: cannot read " + path)
-        var hlen = 0
-        for i in range(8):
-            hlen |= Int(head[i]) << (8 * i)
-        var hdr = read_at(path, 8, hlen)
-        if len(hdr) != hlen:
-            raise Error("safetensors: short header in " + path)
-        while len(hdr) > 0 and hdr[len(hdr) - 1] == 32:
-            _ = hdr.pop()
-        var doc = parse_json(hdr)
-        if not doc.valid:
-            raise Error("safetensors: bad JSON header in " + path)
-        var fd = open_read(path)
-        if fd < 0:
-            raise Error("safetensors: cannot open " + path)
-        var size = Int(external_call["lseek", Int64](Int32(fd), Int64(0), Int32(2)))
-        var addr = external_call["mmap", Int](Int(0), Int64(size), Int32(1), Int32(2), Int32(fd), Int64(0))
-        close_fd(fd)
-        if addr == 0 or addr == -1:
-            raise Error("safetensors: cannot map " + path)
-        self.maps.append(addr)
-        self.sizes.append(size)
-        var base = addr + 8 + hlen
-        var root = doc.root
-        for k in range(len(doc.nodes[root].keys)):
-            var name = doc.nodes[root].keys[k]
-            if name == "__metadata__":
+        var shard = CoreSafeTensors.open(path)
+        for ni in range(len(shard.names)):
+            var name = shard.names[ni]
+            var entry_opt = shard.entries.get(name)
+            if not entry_opt:
                 continue
-            var node = doc.nodes[root].children[k]
-            var dt = doc.text(doc.object_get(node, "dtype"))
-            var sh = doc.object_get(node, "shape")
-            var shape = List[Int]()
-            for i in range(doc.array_size(sh)):
-                shape.append(Int(doc.number(doc.at(sh, i))))
-            var offs = doc.object_get(node, "data_offsets")
-            var b0 = Int(doc.number(doc.at(offs, 0)))
+            var e = entry_opt.value().copy()
             self.index[name] = len(self.tensors)
-            self.tensors.append(SafeTensor(name, dt, shape^, base + b0))
+            self.tensors.append(SafeTensor(name, e.dtype, e.shape^, shard.data_start + e.begin))
+        self.shards.append(shard^)
 
     def has(self, name: String) -> Bool:
         return name in self.index
@@ -172,13 +133,13 @@ struct SafeTensors(Movable):
         """Unified zero-copy `Tensor.borrowed_typed` view into the sharded mmap."""
         var t = self.get(name)
         if t.dtype == "F32":
-            return Tensor.borrowed_typed(t.shape.copy(), DT_F32, t.addr)
+            return Tensor.borrowed_typed(DT_F32, t.shape.copy(), t.addr)
         if t.dtype == "F16":
-            return Tensor.borrowed_typed(t.shape.copy(), DT_F16, t.addr)
+            return Tensor.borrowed_typed(DT_F16, t.shape.copy(), t.addr)
         if t.dtype == "BF16":
-            return Tensor.borrowed_typed(t.shape.copy(), DT_BF16, t.addr)
+            return Tensor.borrowed_typed(DT_BF16, t.shape.copy(), t.addr)
         if t.dtype == "I8":
-            return Tensor.borrowed_typed(t.shape.copy(), DT_I8, t.addr)
+            return Tensor.borrowed_typed(DT_I8, t.shape.copy(), t.addr)
         if t.dtype == "U8":
-            return Tensor.borrowed_typed(t.shape.copy(), DT_U8, t.addr)
+            return Tensor.borrowed_typed(DT_U8, t.shape.copy(), t.addr)
         raise Error("safetensors: unsupported dtype " + t.dtype + " for " + name)

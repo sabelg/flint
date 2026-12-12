@@ -137,6 +137,49 @@ struct ManifestCorrective(Copyable, Movable):
         self.z = z
 
 
+struct ManifestRbfCenter(Copyable, Movable):
+    """One pose-space RBF sample in an asset manifest."""
+    var swing_x: Float32
+    var swing_z: Float32
+    var twist: Float32
+    var channels: List[Float32]
+    var target_weights: List[Float32]
+
+    def __init__(
+        out self,
+        swing_x: Float32 = 0.0,
+        swing_z: Float32 = 0.0,
+        twist: Float32 = 0.0,
+        var channels: List[Float32] = List[Float32](),
+        var target_weights: List[Float32] = List[Float32](),
+    ):
+        self.swing_x = swing_x
+        self.swing_z = swing_z
+        self.twist = twist
+        self.channels = channels^
+        self.target_weights = target_weights^
+
+
+struct ManifestRbfDriver(Copyable, Movable):
+    """Multi-bone Gaussian RBF pose-space deformer specification exported in asset manifests."""
+    var bone: String
+    var driver_bones: List[String]
+    var morphs: List[String]
+    var use_twist: Bool
+    var sigma: Float32
+    var centers: List[ManifestRbfCenter]
+
+    def __init__(out self, bone: String = "", use_twist: Bool = False, sigma: Float32 = 0.0):
+        self.bone = bone
+        self.driver_bones = List[String]()
+        if bone.byte_length() > 0:
+            self.driver_bones.append(bone)
+        self.morphs = List[String]()
+        self.use_twist = use_twist
+        self.sigma = sigma
+        self.centers = List[ManifestRbfCenter]()
+
+
 struct ManifestSocket(Copyable, Movable):
     var name: String
     var bone: String
@@ -207,6 +250,7 @@ struct AssetManifest(Copyable, Movable):
     var morphs: List[String]
     var morphs_per_vertex: Int
     var correctives: List[ManifestCorrective]
+    var rbf_drivers: List[ManifestRbfDriver]
     var lods: List[ManifestLod]
     var skeleton: List[ManifestBone]
     var clips: List[ManifestClip]
@@ -237,6 +281,7 @@ struct AssetManifest(Copyable, Movable):
         self.morphs = List[String]()
         self.morphs_per_vertex = 0
         self.correctives = List[ManifestCorrective]()
+        self.rbf_drivers = List[ManifestRbfDriver]()
         self.lods = List[ManifestLod]()
         self.skeleton = List[ManifestBone]()
         self.clips = List[ManifestClip]()
@@ -344,6 +389,41 @@ def parse_manifest(data: List[UInt8]) -> AssetManifest:
             document.text(document.object_get(row, "morph")), document.text(document.object_get(row, "bone")),
             Float32(document.number(document.object_get(row, "x"))), Float32(document.number(document.object_get(row, "z"))),
         ))
+    var rbf_node = document.object_get(root, "rbf_drivers")
+    for index in range(document.array_size(rbf_node)):
+        var row = document.at(rbf_node, index)
+        var drv = ManifestRbfDriver(
+            document.text(document.object_get(row, "bone")),
+            document.boolean(document.object_get(row, "use_twist"), False),
+            Float32(document.number(document.object_get(row, "sigma"), 0.0)),
+        )
+        var db_node = document.object_get(row, "driver_bones")
+        if db_node >= 0 and document.array_size(db_node) > 0:
+            drv.driver_bones.clear()
+            for bi in range(document.array_size(db_node)):
+                drv.driver_bones.append(document.text(document.at(db_node, bi)))
+        var dm_node = document.object_get(row, "morphs")
+        for mi in range(document.array_size(dm_node)):
+            drv.morphs.append(document.text(document.at(dm_node, mi)))
+        var ctrs_node = document.object_get(row, "centers")
+        for ci in range(document.array_size(ctrs_node)):
+            var crow = document.at(ctrs_node, ci)
+            var chs = List[Float32]()
+            var ch_n = document.object_get(crow, "channels")
+            for k in range(document.array_size(ch_n)):
+                chs.append(Float32(document.number(document.at(ch_n, k), 0.0)))
+            var tws = List[Float32]()
+            var tw_n = document.object_get(crow, "target_weights")
+            for k in range(document.array_size(tw_n)):
+                tws.append(Float32(document.number(document.at(tw_n, k), 0.0)))
+            drv.centers.append(ManifestRbfCenter(
+                Float32(document.number(document.object_get(crow, "swing_x"), 0.0)),
+                Float32(document.number(document.object_get(crow, "swing_z"), 0.0)),
+                Float32(document.number(document.object_get(crow, "twist"), 0.0)),
+                chs^,
+                tws^,
+            ))
+        manifest.rbf_drivers.append(drv^)
     var lods = document.object_get(root, "lods")
     for index in range(document.array_size(lods)):
         var lod = document.at(lods, index)

@@ -14,6 +14,7 @@ from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
     FrameTime,
+    Resource,
     Resources,
     STAGE_UPDATE,
 )
@@ -23,7 +24,7 @@ from flint.audio.server import AudioServer
 from flint.core.detmath import PI, det_cos, det_exp, det_sin
 from flint.core.ik import angle_axis
 from flint.core.jobs import JobPool
-from flint.core.math import Vec3
+from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import (
     Component,
@@ -32,6 +33,7 @@ from flint.ecs.world import (
     World,
     comp_hash64,
 )
+from flint.ml.audio2face import A2fClip, Audio2Face, morph_name_matches
 from flint.scene.transform_hierarchy import SerializableComponent
 
 comptime ARKIT_BLENDSHAPE_COUNT: Int = 52
@@ -294,6 +296,14 @@ struct FacialRigComponent(SerializableComponent):
     var eye_max_yaw_rad: Float32
     var eye_max_pitch_rad: Float32
     var mesh_to_arkit_map: List[Int]
+    # Neural Audio2Face-3D tongue / jaw-transform / eye-angle outputs
+    var a2f_tongue_weights: List[Float32]
+    var a2f_has_jaw_mat: Bool
+    var a2f_jaw_rotation: Quat
+    var a2f_jaw_translation: Vec3
+    var a2f_has_eye_angles: Bool
+    var a2f_right_eye_deg: Vec3
+    var a2f_left_eye_deg: Vec3
 
     def __init__(out self):
         self.weights = Array[Float32, ARKIT_BLENDSHAPE_COUNT](fill=Float32(0.0))
@@ -320,6 +330,13 @@ struct FacialRigComponent(SerializableComponent):
         self.eye_max_yaw_rad = Float32(0.35)
         self.eye_max_pitch_rad = Float32(0.25)
         self.mesh_to_arkit_map = List[Int]()
+        self.a2f_tongue_weights = List[Float32]()
+        self.a2f_has_jaw_mat = False
+        self.a2f_jaw_rotation = Quat.identity()
+        self.a2f_jaw_translation = Vec3()
+        self.a2f_has_eye_angles = False
+        self.a2f_right_eye_deg = Vec3()
+        self.a2f_left_eye_deg = Vec3()
 
     def __init__(out self, *, copy: Self):
         self.weights = copy.weights.copy()
@@ -346,6 +363,13 @@ struct FacialRigComponent(SerializableComponent):
         self.eye_max_yaw_rad = copy.eye_max_yaw_rad
         self.eye_max_pitch_rad = copy.eye_max_pitch_rad
         self.mesh_to_arkit_map = copy.mesh_to_arkit_map.copy()
+        self.a2f_tongue_weights = copy.a2f_tongue_weights.copy()
+        self.a2f_has_jaw_mat = copy.a2f_has_jaw_mat
+        self.a2f_jaw_rotation = copy.a2f_jaw_rotation
+        self.a2f_jaw_translation = copy.a2f_jaw_translation
+        self.a2f_has_eye_angles = copy.a2f_has_eye_angles
+        self.a2f_right_eye_deg = copy.a2f_right_eye_deg
+        self.a2f_left_eye_deg = copy.a2f_left_eye_deg
 
     def write_bin(self, mut out: BlobWriter):
         out.integer(self.active_viseme)
@@ -671,31 +695,186 @@ struct FacialRigComponent(SerializableComponent):
             var ch = mesh_to_arkit_map[i]
             out_weights[i] = self.weights[ch] if (ch >= 0 and ch < ARKIT_BLENDSHAPE_COUNT) else Float32(0.0)
 
+    def apply_a2f_frame(
+        mut self,
+        arkit52: List[Float32],
+        blend: Float32 = Float32(1.0),
+        tongue: List[Float32] = List[Float32](),
+        jaw_mat: List[Float32] = List[Float32](),
+        eyes_deg: List[Float32] = List[Float32](),
+    ):
+        """Applies one Audio2Face-3D frame (ARKit-52 skin, tongue, 4x4 jaw transform, and
+        eye-gaze angles in degrees) into `self.lip_sync_weights` and bone overrides."""
+        var b = _f_clamp01(blend)
+        var n = min(ARKIT_BLENDSHAPE_COUNT, len(arkit52))
+        for i in range(ARKIT_BLENDSHAPE_COUNT):
+            self.lip_sync_weights[i] = _f_clamp01(arkit52[i] * b) if i < n else Float32(0.0)
+        if len(tongue) > 0:
+            self.a2f_tongue_weights.clear()
+            var max_tongue = Float32(0.0)
+            for ti in range(len(tongue)):
+                var tw = _f_clamp01(tongue[ti] * b)
+                self.a2f_tongue_weights.append(tw)
+                if tw > max_tongue:
+                    max_tongue = tw
+            self.lip_sync_weights[ARKIT_TONGUE_OUT] = max(
+                self.lip_sync_weights[ARKIT_TONGUE_OUT], max_tongue
+            )
+        if len(jaw_mat) >= 16:
+            var q = _quat_from_col_major_mat4(jaw_mat, 0)
+            # Blend rotation toward identity by `b`
+            var qb = Quat(
+                q.x * b,
+                q.y * b,
+                q.z * b,
+                Float32(1.0) + (q.w - Float32(1.0)) * b,
+            ).normalized()
+            self.a2f_jaw_rotation = qb
+            self.a2f_jaw_translation = Vec3(
+                jaw_mat[12] * b, jaw_mat[13] * b, jaw_mat[14] * b
+            )
+            self.a2f_has_jaw_mat = True
+        else:
+            self.a2f_has_jaw_mat = False
+        if len(eyes_deg) >= 6:
+            var rx = eyes_deg[0] * b
+            var ry = eyes_deg[1] * b
+            var lx = eyes_deg[3] * b
+            var ly = eyes_deg[4] * b
+            self.a2f_right_eye_deg = Vec3(rx, ry, Float32(0.0))
+            self.a2f_left_eye_deg = Vec3(lx, ly, Float32(0.0))
+            self.a2f_has_eye_angles = True
+            # Also reflect eye gaze into ARKit-52 eyeLook* lip_sync channels (normalized by 25 deg)
+            var inv_max = Float32(1.0 / 25.0)
+            self.lip_sync_weights[ARKIT_EYE_LOOK_IN_LEFT] = max(
+                self.lip_sync_weights[ARKIT_EYE_LOOK_IN_LEFT], _f_clamp01(ly * inv_max)
+            )
+            self.lip_sync_weights[ARKIT_EYE_LOOK_OUT_LEFT] = max(
+                self.lip_sync_weights[ARKIT_EYE_LOOK_OUT_LEFT], _f_clamp01(-ly * inv_max)
+            )
+            self.lip_sync_weights[ARKIT_EYE_LOOK_DOWN_LEFT] = max(
+                self.lip_sync_weights[ARKIT_EYE_LOOK_DOWN_LEFT], _f_clamp01(lx * inv_max)
+            )
+            self.lip_sync_weights[ARKIT_EYE_LOOK_UP_LEFT] = max(
+                self.lip_sync_weights[ARKIT_EYE_LOOK_UP_LEFT], _f_clamp01(-lx * inv_max)
+            )
+            self.lip_sync_weights[ARKIT_EYE_LOOK_OUT_RIGHT] = max(
+                self.lip_sync_weights[ARKIT_EYE_LOOK_OUT_RIGHT], _f_clamp01(ry * inv_max)
+            )
+            self.lip_sync_weights[ARKIT_EYE_LOOK_IN_RIGHT] = max(
+                self.lip_sync_weights[ARKIT_EYE_LOOK_IN_RIGHT], _f_clamp01(-ry * inv_max)
+            )
+            self.lip_sync_weights[ARKIT_EYE_LOOK_DOWN_RIGHT] = max(
+                self.lip_sync_weights[ARKIT_EYE_LOOK_DOWN_RIGHT], _f_clamp01(rx * inv_max)
+            )
+            self.lip_sync_weights[ARKIT_EYE_LOOK_UP_RIGHT] = max(
+                self.lip_sync_weights[ARKIT_EYE_LOOK_UP_RIGHT], _f_clamp01(-rx * inv_max)
+            )
+        else:
+            self.a2f_has_eye_angles = False
+
+    def apply_a2f_clip_frame(
+        mut self,
+        clip: A2fClip,
+        frame_idx: Int,
+        skin_to_arkit: List[Int],
+        blend: Float32 = Float32(1.0),
+    ):
+        """Extracts frame `frame_idx` from an `A2fClip` and writes skin/tongue/jaw/eye outputs
+        into `self.lip_sync_weights` and hybrid jaw/eye bone targets."""
+        if frame_idx < 0 or frame_idx >= clip.frames:
+            return
+        var arkit52 = List[Float32](length=ARKIT_BLENDSHAPE_COUNT, fill=Float32(0.0))
+        var ns = len(clip.skin_names)
+        if ns == 0 and clip.frames > 0:
+            ns = len(clip.skin) // clip.frames
+        var skin_base = frame_idx * ns
+        if len(skin_to_arkit) >= ns and ns > 0:
+            for j in range(ns):
+                var ch = skin_to_arkit[j]
+                if ch >= 0 and ch < ARKIT_BLENDSHAPE_COUNT and skin_base + j < len(clip.skin):
+                    arkit52[ch] = clip.skin[skin_base + j]
+        elif len(clip.skin_names) == ns and ns > 0:
+            var local_map = _build_a2f_skin_map(clip.skin_names)
+            for j in range(ns):
+                var ch = local_map[j]
+                if ch >= 0 and ch < ARKIT_BLENDSHAPE_COUNT and skin_base + j < len(clip.skin):
+                    arkit52[ch] = clip.skin[skin_base + j]
+        else:
+            var n_copy = min(ARKIT_BLENDSHAPE_COUNT, ns)
+            for j in range(n_copy):
+                if skin_base + j < len(clip.skin):
+                    arkit52[j] = clip.skin[skin_base + j]
+
+        var tongue = List[Float32]()
+        var nt = len(clip.tongue_names)
+        if nt == 0 and clip.frames > 0 and len(clip.tongue) >= clip.frames:
+            nt = len(clip.tongue) // clip.frames
+        if nt > 0 and (frame_idx + 1) * nt <= len(clip.tongue):
+            for ti in range(nt):
+                tongue.append(clip.tongue[frame_idx * nt + ti])
+
+        var jaw_mat = List[Float32]()
+        if (frame_idx + 1) * 16 <= len(clip.jaw):
+            for k in range(16):
+                jaw_mat.append(clip.jaw[frame_idx * 16 + k])
+
+        var eyes_deg = List[Float32]()
+        if (frame_idx + 1) * 6 <= len(clip.eyes):
+            for k in range(6):
+                eyes_deg.append(clip.eyes[frame_idx * 6 + k])
+
+        self.apply_a2f_frame(arkit52, blend, tongue, jaw_mat, eyes_deg)
+
     def apply_to_skeleton(
         self, mut skel: SkeletonInstance, model: NativeModel, additive: Bool = True
     ):
         """Syncs ARKit-52 morphs into `skel.pose.morphs[target_morph_node]` (blending additively
         by default so post-IK corrective morphs are preserved) AND drives hybrid jaw / left-eye /
-        right-eye bone rotations when configured."""
+        right-eye bone rotations from ARKit weights or neural Audio2Face transforms."""
         skel.ensure_topology(model)
         var wrote_bones = False
+        comptime DEG_TO_RAD = Float32(0.017453292519943295)
         if self.jaw_bone_node >= 0 and self.jaw_bone_node < skel.pose.count():
-            var jaw_ang = self.weights[ARKIT_JAW_OPEN] * self.jaw_max_open_rad
-            var q_jaw = angle_axis(jaw_ang, Vec3(1.0, 0.0, 0.0))
             var base_r = model.nodes[self.jaw_bone_node].base_rotation if self.jaw_bone_node < len(model.nodes) else skel.pose.r[self.jaw_bone_node]
-            skel.pose.r[self.jaw_bone_node] = (base_r * q_jaw).normalized()
+            if self.a2f_has_jaw_mat:
+                skel.pose.r[self.jaw_bone_node] = (base_r * self.a2f_jaw_rotation).normalized()
+                if self.jaw_bone_node < len(model.nodes):
+                    skel.pose.t[self.jaw_bone_node] = (
+                        model.nodes[self.jaw_bone_node].base_translation + self.a2f_jaw_translation
+                    )
+            else:
+                var jaw_ang = self.weights[ARKIT_JAW_OPEN] * self.jaw_max_open_rad
+                var q_jaw = angle_axis(jaw_ang, Vec3(1.0, 0.0, 0.0))
+                skel.pose.r[self.jaw_bone_node] = (base_r * q_jaw).normalized()
             wrote_bones = True
 
-        var eye_l_yaw = (self.weights[ARKIT_EYE_LOOK_IN_LEFT] - self.weights[ARKIT_EYE_LOOK_OUT_LEFT]) * self.eye_max_yaw_rad
-        var eye_l_pitch = (self.weights[ARKIT_EYE_LOOK_DOWN_LEFT] - self.weights[ARKIT_EYE_LOOK_UP_LEFT]) * self.eye_max_pitch_rad
+        var eye_l_yaw = (
+            max(-self.eye_max_yaw_rad, min(self.eye_max_yaw_rad, self.a2f_left_eye_deg.y * DEG_TO_RAD))
+            if self.a2f_has_eye_angles
+            else (self.weights[ARKIT_EYE_LOOK_IN_LEFT] - self.weights[ARKIT_EYE_LOOK_OUT_LEFT]) * self.eye_max_yaw_rad
+        )
+        var eye_l_pitch = (
+            max(-self.eye_max_pitch_rad, min(self.eye_max_pitch_rad, self.a2f_left_eye_deg.x * DEG_TO_RAD))
+            if self.a2f_has_eye_angles
+            else (self.weights[ARKIT_EYE_LOOK_DOWN_LEFT] - self.weights[ARKIT_EYE_LOOK_UP_LEFT]) * self.eye_max_pitch_rad
+        )
         if self.left_eye_bone_node >= 0 and self.left_eye_bone_node < skel.pose.count():
             var q_el = (angle_axis(eye_l_yaw, Vec3(0.0, 1.0, 0.0)) * angle_axis(eye_l_pitch, Vec3(1.0, 0.0, 0.0))).normalized()
             var base_el = model.nodes[self.left_eye_bone_node].base_rotation if self.left_eye_bone_node < len(model.nodes) else skel.pose.r[self.left_eye_bone_node]
             skel.pose.r[self.left_eye_bone_node] = (base_el * q_el).normalized()
             wrote_bones = True
 
-        var eye_r_yaw = (self.weights[ARKIT_EYE_LOOK_OUT_RIGHT] - self.weights[ARKIT_EYE_LOOK_IN_RIGHT]) * self.eye_max_yaw_rad
-        var eye_r_pitch = (self.weights[ARKIT_EYE_LOOK_DOWN_RIGHT] - self.weights[ARKIT_EYE_LOOK_UP_RIGHT]) * self.eye_max_pitch_rad
+        var eye_r_yaw = (
+            max(-self.eye_max_yaw_rad, min(self.eye_max_yaw_rad, self.a2f_right_eye_deg.y * DEG_TO_RAD))
+            if self.a2f_has_eye_angles
+            else (self.weights[ARKIT_EYE_LOOK_OUT_RIGHT] - self.weights[ARKIT_EYE_LOOK_IN_RIGHT]) * self.eye_max_yaw_rad
+        )
+        var eye_r_pitch = (
+            max(-self.eye_max_pitch_rad, min(self.eye_max_pitch_rad, self.a2f_right_eye_deg.x * DEG_TO_RAD))
+            if self.a2f_has_eye_angles
+            else (self.weights[ARKIT_EYE_LOOK_DOWN_RIGHT] - self.weights[ARKIT_EYE_LOOK_UP_RIGHT]) * self.eye_max_pitch_rad
+        )
         if self.right_eye_bone_node >= 0 and self.right_eye_bone_node < skel.pose.count():
             var q_er = (angle_axis(eye_r_yaw, Vec3(0.0, 1.0, 0.0)) * angle_axis(eye_r_pitch, Vec3(1.0, 0.0, 0.0))).normalized()
             var base_er = model.nodes[self.right_eye_bone_node].base_rotation if self.right_eye_bone_node < len(model.nodes) else skel.pose.r[self.right_eye_bone_node]
@@ -740,10 +919,121 @@ struct FacialRigComponent(SerializableComponent):
         self.write_morph_weights(model.nodes[m_node].morph_weights, self.mesh_to_arkit_map)
 
 
+def _quat_from_col_major_mat4(m: List[Float32], ofs: Int) -> Quat:
+    """Extracts unit quaternion from column-major 4x4 matrix upper-left 3x3 rotation block."""
+    if ofs < 0 or ofs + 16 > len(m):
+        return Quat.identity()
+    var m00 = m[ofs + 0]
+    var m10 = m[ofs + 1]
+    var m20 = m[ofs + 2]
+    var m01 = m[ofs + 4]
+    var m11 = m[ofs + 5]
+    var m21 = m[ofs + 6]
+    var m02 = m[ofs + 8]
+    var m12 = m[ofs + 9]
+    var m22 = m[ofs + 10]
+    var tr = m00 + m11 + m22
+    if tr > Float32(0.0):
+        var s = sqrt(tr + Float32(1.0)) * Float32(2.0)
+        return Quat((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, Float32(0.25) * s).normalized()
+    if m00 > m11 and m00 > m22:
+        var s = sqrt(max(Float32(1.0e-8), Float32(1.0) + m00 - m11 - m22)) * Float32(2.0)
+        return Quat(Float32(0.25) * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s).normalized()
+    if m11 > m22:
+        var s = sqrt(max(Float32(1.0e-8), Float32(1.0) + m11 - m00 - m22)) * Float32(2.0)
+        return Quat((m01 + m10) / s, Float32(0.25) * s, (m12 + m21) / s, (m02 - m20) / s).normalized()
+    var s = sqrt(max(Float32(1.0e-8), Float32(1.0) + m22 - m00 - m11)) * Float32(2.0)
+    return Quat((m02 + m20) / s, (m12 + m21) / s, Float32(0.25) * s, (m10 - m01) / s).normalized()
+
+
+def _build_a2f_skin_map(skin_names: List[String]) -> List[Int]:
+    """Maps Audio2Face `skin_names` onto canonical ARKit-52 indices."""
+    var arkit = arkit_blendshape_names()
+    var out = List[Int](length=len(skin_names), fill=-1)
+    for i in range(len(skin_names)):
+        var nm = skin_names[i]
+        var idx = arkit_blendshape_index(nm)
+        if idx >= 0:
+            out[i] = idx
+            continue
+        for j in range(len(arkit)):
+            if morph_name_matches(nm, arkit[j]):
+                out[i] = j
+                break
+    return out^
+
+
+def _resample_pcm_to_16k(samples: List[Float32], sample_rate: Int) -> List[Float32]:
+    """Linearly resamples mono PCM from `sample_rate` Hz to 16000 Hz for `Audio2Face.stream_push`."""
+    var n = len(samples)
+    if n == 0 or sample_rate == 16000 or sample_rate <= 0:
+        return samples.copy()
+    var out_n = max(1, Int((Int64(n) * Int64(16000)) // Int64(sample_rate)))
+    var out = List[Float32](capacity=out_n)
+    var step = Float64(sample_rate) / Float64(16000)
+    for i in range(out_n):
+        var src_f = Float64(i) * step
+        var i0 = Int(src_f)
+        if i0 >= n - 1:
+            out.append(samples[n - 1])
+        else:
+            var frac = Float32(src_f - Float64(i0))
+            out.append(samples[i0] * (Float32(1.0) - frac) + samples[i0 + 1] * frac)
+    return out^
+
+
+struct Audio2FaceResource(Resource, Movable):
+    """ECS Resource hosting a live `Audio2Face` neural speech-to-ARKit-52 streaming runner."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.anim.Audio2FaceResource")
+
+    var model: Audio2Face
+    var loaded: Bool
+    var model_dir: String
+    var skin_to_arkit: List[Int]
+    var frames_inferred: Int
+
+    def __init__(out self):
+        self.model = Audio2Face()
+        self.loaded = False
+        self.model_dir = String()
+        self.skin_to_arkit = List[Int]()
+        self.frames_inferred = 0
+
+    @staticmethod
+    def load(
+        dir: String, gpu: Bool = True, fps: Int = 30, batch: Int = 32
+    ) raises -> Self:
+        var res = Self()
+        res.attach(Audio2Face.load(dir, gpu=gpu, fps=fps, batch=batch))
+        return res^
+
+    def attach(mut self, var a2f: Audio2Face):
+        self.model_dir = a2f.dir
+        self.skin_to_arkit = _build_a2f_skin_map(a2f.skin.names)
+        self.model = a2f^
+        self.loaded = True
+        self.frames_inferred = 0
+
+    def reset(mut self):
+        if self.loaded:
+            self.model.stream_reset()
+
+    def stream_push_pcm(
+        mut self, samples: List[Float32], sample_rate: Int = 16000
+    ) raises -> A2fClip:
+        """Resamples `samples` to 16 kHz and pushes them into `Audio2Face.stream_push`."""
+        if not self.loaded or len(samples) == 0:
+            return A2fClip()
+        var pcm16 = _resample_pcm_to_16k(samples, sample_rate)
+        var clip = self.model.stream_push(pcm16)
+        self.frames_inferred += clip.frames
+        return clip^
+
+
 struct VoiceMorphStream(Component, Copyable, Movable):
     """Per-entity voice PCM ring buffer bridging `AudioServer` voice channels directly
-    into `FacialRigComponent` lip-sync (`drive_lip_sync_from_pcm`) or neural `Audio2Face`
-    skin/tongue/jaw/eye outputs (`push_a2f_frame`)."""
+    into `Audio2FaceResource` (`Audio2Face.stream_push`), DSP `drive_lip_sync_from_pcm`,
+    or pre-computed neural `Audio2Face` skin/tongue/jaw/eye outputs (`push_a2f_frame`)."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.VoiceMorphStream")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
 
@@ -751,6 +1041,9 @@ struct VoiceMorphStream(Component, Copyable, Movable):
     var sample_rate: Int
     var pcm_ring: List[Float32]
     var a2f_arkit_frame: List[Float32]
+    var a2f_tongue_frame: List[Float32]
+    var a2f_jaw_mat: List[Float32]
+    var a2f_eyes_deg: List[Float32]
     var has_a2f_frame: Bool
     var a2f_blend: Float32
     var frames_consumed: Int
@@ -760,6 +1053,9 @@ struct VoiceMorphStream(Component, Copyable, Movable):
         self.sample_rate = max(8000, sample_rate)
         self.pcm_ring = List[Float32]()
         self.a2f_arkit_frame = List[Float32](length=ARKIT_BLENDSHAPE_COUNT, fill=Float32(0.0))
+        self.a2f_tongue_frame = List[Float32]()
+        self.a2f_jaw_mat = List[Float32]()
+        self.a2f_eyes_deg = List[Float32]()
         self.has_a2f_frame = False
         self.a2f_blend = Float32(1.0)
         self.frames_consumed = 0
@@ -775,13 +1071,60 @@ struct VoiceMorphStream(Component, Copyable, Movable):
                 kept.append(self.pcm_ring[i])
             self.pcm_ring = kept^
 
-    def push_a2f_arkit_frame(mut self, arkit52: List[Float32], blend: Float32 = Float32(1.0)):
+    def push_a2f_arkit_frame(
+        mut self,
+        arkit52: List[Float32],
+        blend: Float32 = Float32(1.0),
+        tongue: List[Float32] = List[Float32](),
+        jaw_mat: List[Float32] = List[Float32](),
+        eyes_deg: List[Float32] = List[Float32](),
+    ):
         """Feeds a neural `Audio2Face` ARKit-52 frame (skin/tongue/jaw/eyes) into this entity's stream."""
         var n = min(ARKIT_BLENDSHAPE_COUNT, len(arkit52))
         for i in range(n):
             self.a2f_arkit_frame[i] = _f_clamp01(arkit52[i])
+        for i in range(n, ARKIT_BLENDSHAPE_COUNT):
+            self.a2f_arkit_frame[i] = Float32(0.0)
+        self.a2f_tongue_frame = tongue.copy()
+        self.a2f_jaw_mat = jaw_mat.copy()
+        self.a2f_eyes_deg = eyes_deg.copy()
         self.a2f_blend = _f_clamp01(blend)
         self.has_a2f_frame = True
+
+    def push_a2f_clip_frame(
+        mut self,
+        clip: A2fClip,
+        frame_idx: Int = -1,
+        blend: Float32 = Float32(1.0),
+    ):
+        """Queues the specified (or latest) frame of an `A2fClip` into this stream."""
+        if clip.frames <= 0:
+            return
+        var fi = frame_idx if (frame_idx >= 0 and frame_idx < clip.frames) else (clip.frames - 1)
+        var arkit52 = List[Float32](length=ARKIT_BLENDSHAPE_COUNT, fill=Float32(0.0))
+        var ns = len(clip.skin_names)
+        if ns == 0:
+            ns = len(clip.skin) // clip.frames
+        var skin_map = _build_a2f_skin_map(clip.skin_names) if len(clip.skin_names) == ns else List[Int]()
+        var s_base = fi * ns
+        for j in range(ns):
+            var ch = skin_map[j] if j < len(skin_map) else j
+            if ch >= 0 and ch < ARKIT_BLENDSHAPE_COUNT and s_base + j < len(clip.skin):
+                arkit52[ch] = clip.skin[s_base + j]
+        var tongue = List[Float32]()
+        var nt = len(clip.tongue_names) if len(clip.tongue_names) > 0 else (len(clip.tongue) // clip.frames)
+        if nt > 0 and (fi + 1) * nt <= len(clip.tongue):
+            for ti in range(nt):
+                tongue.append(clip.tongue[fi * nt + ti])
+        var jaw_mat = List[Float32]()
+        if (fi + 1) * 16 <= len(clip.jaw):
+            for k in range(16):
+                jaw_mat.append(clip.jaw[fi * 16 + k])
+        var eyes_deg = List[Float32]()
+        if (fi + 1) * 6 <= len(clip.eyes):
+            for k in range(6):
+                eyes_deg.append(clip.eyes[fi * 6 + k])
+        self.push_a2f_arkit_frame(arkit52, blend, tongue, jaw_mat, eyes_deg)
 
 
 def _sys_facial_rig_update(
@@ -798,6 +1141,7 @@ def _sys_facial_rig_update(
     if ft_opt:
         dt = ft_opt.value()[unsafe_offset=0].delta_seconds
     var audio_opt = resources.get_ptr[AudioServer]()
+    var a2f_opt = resources.get_ptr_mut[Audio2FaceResource]()
     var mask = world.bit_for[FacialRigComponent]()
     var ents = world.query_entities(mask)
     for i in range(len(ents)):
@@ -810,11 +1154,33 @@ def _sys_facial_rig_update(
             if vm_opt:
                 ref vm = vm_opt.value()[unsafe_offset=0]
                 if vm.has_a2f_frame:
-                    for ch in range(ARKIT_BLENDSHAPE_COUNT):
-                        fac.expression_targets[ch] = max(fac.expression_targets[ch], vm.a2f_arkit_frame[ch] * vm.a2f_blend)
+                    fac.apply_a2f_frame(
+                        vm.a2f_arkit_frame,
+                        vm.a2f_blend,
+                        vm.a2f_tongue_frame,
+                        vm.a2f_jaw_mat,
+                        vm.a2f_eyes_deg,
+                    )
                     vm.has_a2f_frame = False
                     vm.frames_consumed += 1
                     driven_by_voice = True
+                elif a2f_opt and a2f_opt.value()[unsafe_offset=0].loaded and len(vm.pcm_ring) > 0:
+                    ref a2f_res = a2f_opt.value()[unsafe_offset=0]
+                    var pcm_chunk = vm.pcm_ring.copy()
+                    vm.pcm_ring.clear()
+                    try:
+                        var clip = a2f_res.stream_push_pcm(pcm_chunk, vm.sample_rate)
+                        if clip.frames > 0:
+                            fac.apply_a2f_clip_frame(
+                                clip, clip.frames - 1, a2f_res.skin_to_arkit, vm.a2f_blend
+                            )
+                            vm.frames_consumed += clip.frames
+                        driven_by_voice = True
+                    except:
+                        if len(pcm_chunk) >= 64:
+                            fac.drive_lip_sync_from_pcm(pcm_chunk, Float32(vm.sample_rate))
+                            vm.frames_consumed += 1
+                            driven_by_voice = True
                 elif len(vm.pcm_ring) >= 64:
                     fac.drive_lip_sync_from_pcm(vm.pcm_ring, Float32(vm.sample_rate))
                     vm.pcm_ring.clear()
@@ -841,7 +1207,8 @@ def _sys_facial_rig_update(
 
 
 struct FacialPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
-    """Registers `FacialRigComponent`, `VoiceMorphStream`, and `flint.anim.facial` in `STAGE_UPDATE`."""
+    """Registers `FacialRigComponent`, `VoiceMorphStream`, `Audio2FaceResource`, and
+    `flint.anim.facial` in `STAGE_UPDATE`."""
 
     def __init__(out self):
         pass
@@ -849,6 +1216,8 @@ struct FacialPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
     def build(self, mut app: EngineApp):
         _ = app.world.register_component[FacialRigComponent]()
         _ = app.world.register_component[VoiceMorphStream]()
+        if not app.resources.has[Audio2FaceResource]():
+            app.insert_resource[Audio2FaceResource](Audio2FaceResource())
         if app.has_system(STAGE_UPDATE, "flint.anim.facial"):
             return
         var b_fac = app.world.bit_for[FacialRigComponent]()
@@ -856,6 +1225,8 @@ struct FacialPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var r_reads = List[UInt64]()
         r_reads.append(FrameTime.RESOURCE_ID)
         r_reads.append(AudioServer.RESOURCE_ID)
+        var r_writes = List[UInt64]()
+        r_writes.append(Audio2FaceResource.RESOURCE_ID)
         _ = app.add_system(
             STAGE_UPDATE,
             "flint.anim.facial",
@@ -864,4 +1235,5 @@ struct FacialPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             writes=b_fac.union(b_vm),
             exclusive=False,
             res_reads=r_reads,
+            res_writes=r_writes,
         )

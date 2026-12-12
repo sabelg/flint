@@ -31,9 +31,12 @@ from flint.anim.geodesic_rig import (
 )
 from flint.anim.inertialize import InertializeScalar
 from flint.anim.jacobian_ik import IkChain, IkJoint, solve_ik_fabrik, solve_ik_sdls, solve_two_bone_positions
+from flint.assets.glb_native import parse_native_glb
 from flint.assets.image import encode_png
 from flint.assets.model import NativeMesh
 from flint.core.math import Quat, Vec3
+from flint.ml.unirig import UrSkeleton
+from flint.platform.os import read_bytes
 from flint.physics.poly_inertia import compute_brep_inertia
 from flint.physics.rca_ccd import (
     xpbd_gear_couple,
@@ -381,6 +384,69 @@ def _compile_flrig_from_state(
     rig.compute_inverse_bind_matrices()
 
 
+def ur_skeleton_to_bones(skel: UrSkeleton) -> List[RigBoneSegment]:
+    """Converts a UniRig `UrSkeleton` into geodesic-binding `RigBoneSegment`s."""
+    var nb = skel.num_bones()
+    var out = List[RigBoneSegment](capacity=nb)
+    for i in range(nb):
+        var h = Vec3(skel.joints[i].x, skel.joints[i].y, skel.joints[i].z)
+        var t = (
+            Vec3(skel.tails[i].x, skel.tails[i].y, skel.tails[i].z)
+            if i < len(skel.tails)
+            else h + Vec3(Float32(0.0), Float32(0.05), Float32(0.0))
+        )
+        var par = skel.parents[i] if i < len(skel.parents) else -1
+        var bname = skel.names[i] if (i < len(skel.names) and skel.names[i].byte_length() > 0) else ("bone_" + String(i))
+        var blen = max(Float32(0.02), (t - h).length())
+        out.append(RigBoneSegment(bname, par, h, t, max(Float32(0.02), blen * Float32(0.25))))
+    return out^
+
+
+def ur_skeleton_to_flrig(skel: UrSkeleton, name: String = "unirig") -> FrigRigDef:
+    """Exports a UniRig `UrSkeleton` directly into a compiled `.flrig` v2 `FrigRigDef`
+    with local translations, swing-twist DOF limits, and precomputed inverse-bind matrices."""
+    var rig = FrigRigDef(name if name.byte_length() > 0 else "unirig")
+    var nb = skel.num_bones()
+    for i in range(nb):
+        var h = Vec3(skel.joints[i].x, skel.joints[i].y, skel.joints[i].z)
+        var t = (
+            Vec3(skel.tails[i].x, skel.tails[i].y, skel.tails[i].z)
+            if i < len(skel.tails)
+            else h + Vec3(Float32(0.0), Float32(0.05), Float32(0.0))
+        )
+        var par = skel.parents[i] if i < len(skel.parents) else -1
+        var par_pos = (
+            Vec3(skel.joints[par].x, skel.joints[par].y, skel.joints[par].z)
+            if (par >= 0 and par < nb)
+            else Vec3()
+        )
+        var bname = skel.names[i] if (i < len(skel.names) and skel.names[i].byte_length() > 0) else ("bone_" + String(i))
+        var axis_local = (t - h).normalized()
+        if axis_local.length_squared() < Float32(1.0e-6):
+            axis_local = Vec3(0.0, 1.0, 0.0)
+        var jd = FrigJointDef(bname, par, h - par_pos, Quat.identity(), Vec3(1.0, 1.0, 1.0))
+        if par >= 0:
+            jd.set_dof_limits(Float32(1.35), Float32(1.35), Float32(-0.75), Float32(0.75), axis_local)
+        rig.joints.append(jd^)
+    rig.compute_inverse_bind_matrices()
+    return rig^
+
+
+def autorig_mesh_to_flrig(
+    src_mesh: NativeMesh,
+    template_kind: String = "humanoid",
+    grid_resolution: Int = 32,
+) -> RigPipeResult:
+    """Fits a template skeleton to `src_mesh` bounds, binds via `bind_mesh_geodesic_voxel`
+    (with 8-influence + CoR), and compiles a `.flrig` v2 binary."""
+    var script = (
+        "template " + template_kind
+        + " | autorig " + template_kind + " " + String(max(12, min(128, grid_resolution)))
+        + " | build_flrig " + template_kind
+    )
+    return eval_rig_pipe_with_mesh(script, src_mesh)
+
+
 def eval_rig_pipe(script: String) -> RigPipeResult:
     """Parses and executes a `|`-separated Rig-Pipe DSL expression."""
     return eval_rig_pipe_with_mesh(script, NativeMesh())
@@ -434,6 +500,82 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
             _ = lvl.add_box(Vec3(0.26, 1.28, -0.07), Vec3(0.66, 1.46, 0.07))    # Right arm
             active_mesh = lvl.build_mesh()
             res.summary = "mesh_biped(verts=" + String(active_mesh.vertex_count()) + ")"
+
+        elif op == "load_glb":
+            var glb_path = toks[1] if len(toks) > 1 else String("")
+            var glb_bytes = read_bytes(glb_path) if glb_path.byte_length() > 0 else List[UInt8]()
+            if len(glb_bytes) == 0:
+                res.ok = False
+                res.errors.append("load_glb_failed:" + glb_path)
+            else:
+                var mdl = parse_native_glb(glb_bytes)
+                if len(mdl.meshes) == 0:
+                    res.ok = False
+                    res.errors.append("load_glb_no_meshes:" + glb_path)
+                else:
+                    active_mesh = mdl.meshes[0].copy()
+                    res.summary = "load_glb(verts=" + String(active_mesh.vertex_count()) + ")"
+
+        elif op == "autorig":
+            var kind = toks[1] if len(toks) > 1 else String("humanoid")
+            var grid_res = _to_int(toks[2], 32) if len(toks) > 2 else 32
+            if active_mesh.vertex_count() == 0:
+                var lvl = BrushLevel()
+                _ = lvl.add_box(Vec3(-0.30, 0.0, -0.10), Vec3(-0.06, 0.94, 0.10))
+                _ = lvl.add_box(Vec3(0.06, 0.0, -0.10), Vec3(0.30, 0.94, 0.10))
+                _ = lvl.add_box(Vec3(-0.30, 0.88, -0.12), Vec3(0.30, 1.48, 0.12))
+                active_mesh = lvl.build_mesh()
+            _build_template_skeleton(kind, bones, rig, res)
+            # Fit template skeleton to active_mesh AABB
+            var mvc = active_mesh.vertex_count()
+            if mvc > 0 and len(bones) > 0:
+                var mlo = Vec3(active_mesh.positions[0], active_mesh.positions[1], active_mesh.positions[2])
+                var mhi = mlo
+                for vi in range(1, mvc):
+                    var vp = Vec3(active_mesh.positions[vi * 3], active_mesh.positions[vi * 3 + 1], active_mesh.positions[vi * 3 + 2])
+                    mlo = Vec3(min(mlo.x, vp.x), min(mlo.y, vp.y), min(mlo.z, vp.z))
+                    mhi = Vec3(max(mhi.x, vp.x), max(mhi.y, vp.y), max(mhi.z, vp.z))
+                var blo = bones[0].head
+                var bhi = bones[0].tail
+                for bi in range(len(bones)):
+                    blo = Vec3(min(blo.x, min(bones[bi].head.x, bones[bi].tail.x)), min(blo.y, min(bones[bi].head.y, bones[bi].tail.y)), min(blo.z, min(bones[bi].head.z, bones[bi].tail.z)))
+                    bhi = Vec3(max(bhi.x, max(bones[bi].head.x, bones[bi].tail.x)), max(bhi.y, max(bones[bi].head.y, bones[bi].tail.y)), max(bhi.z, max(bones[bi].head.z, bones[bi].tail.z)))
+                var b_h = max(Float32(1.0e-3), bhi.y - blo.y)
+                var m_h = max(Float32(1.0e-3), mhi.y - mlo.y)
+                var sc = m_h / b_h
+                var b_cx = (blo.x + bhi.x) * Float32(0.5)
+                var b_cz = (blo.z + bhi.z) * Float32(0.5)
+                var m_cx = (mlo.x + mhi.x) * Float32(0.5)
+                var m_cz = (mlo.z + mhi.z) * Float32(0.5)
+                res.joints.clear()
+                for bi in range(len(bones)):
+                    bones[bi].head = Vec3(m_cx + (bones[bi].head.x - b_cx) * sc, mlo.y + (bones[bi].head.y - blo.y) * sc, m_cz + (bones[bi].head.z - b_cz) * sc)
+                    bones[bi].tail = Vec3(m_cx + (bones[bi].tail.x - b_cx) * sc, mlo.y + (bones[bi].tail.y - blo.y) * sc, m_cz + (bones[bi].tail.z - b_cz) * sc)
+                    bones[bi].radius = max(Float32(0.015), bones[bi].radius * sc)
+                    res.joints.append(bones[bi].head)
+                rig = FrigRigDef()
+            var bound = bind_mesh_geodesic_voxel(
+                active_mesh,
+                bones,
+                grid_resolution=grid_res,
+                falloff_power=Float32(3.5),
+                smooth_iterations=2,
+                compute_cor_pivots=True,
+            )
+            res.bound_mesh = bound.mesh.copy()
+            res.has_bound_mesh = True
+            res.bound_vertices = bound.bound_vertices
+            res.cor_computed = bound.cor_computed
+            res.voxel_res_used = bound.grid_resolution_used
+            res.sparse_voxel_mode = bound.sparse_mode
+            _compile_flrig_from_state(kind, bones, rig, constraints, res)
+            res.rig = rig.copy()
+            res.flrig_bytes = save_flrig_bytes(res.rig)
+            res.has_flrig = len(res.flrig_bytes) >= 16
+            res.summary = (
+                "autorig(" + kind + ",joints=" + String(len(bones))
+                + ",verts=" + String(bound.bound_vertices) + ")"
+            )
 
         elif op == "bind_geodesic":
             var grid_res = _to_int(toks[1], 32) if len(toks) > 1 else 32

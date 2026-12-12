@@ -3007,8 +3007,9 @@ struct PhysicsWorld(Resource, Movable):
             for k in range(len(step_atts)):
                 self.xpbd_meshes[mi].attachments[att_src_idx[k]].lam = step_atts[k].lam
 
-        var empty_atts = List[RigidAttachment]()
         for ci in range(len(self.tear_cloths)):
+            if not self.tear_cloths[ci].active:
+                continue
             var attached_sb = List[Int]()
             for ri in range(len(self.tear_cloths[ci].rigid_attachments)):
                 var bid = self.tear_cloths[ci].rigid_attachments[ri].body_id
@@ -3038,15 +3039,26 @@ struct PhysicsWorld(Resource, Movable):
                         break
                 if not skip_col:
                     cloth_cols.append(colliders[ki])
-            var wind_c = Vec3()
+            var pp_wind_c = List[Vec3]()
             if has_wind and len(self.tear_cloths[ci].position) > 0:
-                var c_sum = Vec3()
+                pp_wind_c = List[Vec3](capacity=len(self.tear_cloths[ci].position))
                 for pi in range(len(self.tear_cloths[ci].position)):
-                    c_sum = c_sum + self.tear_cloths[ci].position[pi]
-                wind_c = self.force_world.wind_at(c_sum * (Float32(1.0) / Float32(len(self.tear_cloths[ci].position))))
-            _ = self.tear_cloths[ci].step_coupled_substep(sub_h, Float32(0.0), wind_c, cloth_cols, sbodies, 3)
+                    pp_wind_c.append(self.force_world.wind_at(self.tear_cloths[ci].position[pi]))
+            _ = self.tear_cloths[ci].step_coupled_substep(sub_h, Float32(0.0), Vec3(), cloth_cols, sbodies, 3, pp_wind_c)
 
         for ri in range(len(self.tear_ropes)):
+            if not self.tear_ropes[ri].active:
+                continue
+            var attached_sb_r = List[Int]()
+            for ai in range(len(self.tear_ropes[ri].rigid_attachments)):
+                var bid = self.tear_ropes[ri].rigid_attachments[ai].body_id
+                if bid >= 0:
+                    var slot = self.find_slot_by_id(bid)
+                    if slot >= 0 and slot < len(row_to_solver):
+                        var sbi = row_to_solver[slot]
+                        self.tear_ropes[ri].rigid_attachments[ai].solver_body = sbi
+                        if sbi >= 0:
+                            attached_sb_r.append(sbi)
             self._gather_xpbd_colliders(
                 self.tear_ropes[ri].position,
                 self.tear_ropes[ri].velocity,
@@ -3056,12 +3068,27 @@ struct PhysicsWorld(Resource, Movable):
                 colliders,
                 env_slots,
             )
-            var wind_r = Vec3()
+            var rope_cols = List[ChainCollider](capacity=len(colliders))
+            for ki in range(len(colliders)):
+                var skip_col = False
+                for ai in range(len(attached_sb_r)):
+                    if colliders[ki].solver_body == attached_sb_r[ai]:
+                        skip_col = True
+                        break
+                if not skip_col:
+                    rope_cols.append(colliders[ki])
+            var pp_wind_r = List[Vec3]()
             if has_wind and len(self.tear_ropes[ri].position) > 0:
-                wind_r = self.force_world.wind_at(self.tear_ropes[ri].position[len(self.tear_ropes[ri].position) // 2])
-            _ = self.tear_ropes[ri].step_coupled_substep(sub_h, Float32(0.0), wind_r, colliders, empty_atts, sbodies, 3)
+                pp_wind_r = List[Vec3](capacity=len(self.tear_ropes[ri].position))
+                for pi in range(len(self.tear_ropes[ri].position)):
+                    pp_wind_r.append(self.force_world.wind_at(self.tear_ropes[ri].position[pi]))
+            var rope_atts = self.tear_ropes[ri].rigid_attachments.copy()
+            _ = self.tear_ropes[ri].step_coupled_substep(sub_h, Float32(0.0), Vec3(), rope_cols, rope_atts, sbodies, 3, pp_wind_r)
+            self.tear_ropes[ri].rigid_attachments = rope_atts^
 
         for ti in range(len(self.tet_meshes)):
+            if not self.tet_meshes[ti].active:
+                continue
             var attached_sb = List[Int]()
             for ai in range(len(self.tet_meshes[ti].attachments)):
                 var bid = self.tet_meshes[ti].attachments[ai].body_id
@@ -3565,13 +3592,26 @@ struct PhysicsWorld(Resource, Movable):
                         self.wake(cs)
 
         for ci in range(len(self.tear_cloths)):
+            if not self.tear_cloths[ci].active:
+                continue
             for ai in range(len(self.tear_cloths[ci].rigid_attachments)):
                 var bid = self.tear_cloths[ci].rigid_attachments[ai].body_id
                 if bid >= 0:
                     var slot = self.find_slot_by_id(bid)
                     if slot >= 0:
                         self.wake(slot)
+        for ri in range(len(self.tear_ropes)):
+            if not self.tear_ropes[ri].active:
+                continue
+            for ai in range(len(self.tear_ropes[ri].rigid_attachments)):
+                var bid = self.tear_ropes[ri].rigid_attachments[ai].body_id
+                if bid >= 0:
+                    var slot = self.find_slot_by_id(bid)
+                    if slot >= 0:
+                        self.wake(slot)
         for ti in range(len(self.tet_meshes)):
+            if not self.tet_meshes[ti].active:
+                continue
             for ai in range(len(self.tet_meshes[ti].attachments)):
                 var bid = self.tet_meshes[ti].attachments[ai].body_id
                 if bid >= 0:
@@ -6632,6 +6672,17 @@ struct PhysicsWorld(Resource, Movable):
                                 self.time_s, surf_y, self.fluid_density, self.gravity,
                                 use_waves=self.water_use_waves and not self.shallow_water_enabled,
                             )
+                        elif ch.shape == COMPOUND_CHILD_CONVEX and len(ch.hull.vertices) >= 4:
+                            if self.shallow_water_enabled:
+                                ch_bw = eval_polyhedron_buoyancy_shallow_water(
+                                    ch.hull, wp, wr, pt_v, b.angular_vel,
+                                    self.shallow_water, self.fluid_density, self.gravity,
+                                )
+                            else:
+                                ch_bw = eval_polyhedron_buoyancy_drag(
+                                    ch.hull, wp, wr, pt_v, b.angular_vel,
+                                    surf_y, flow_v, self.fluid_density, self.gravity,
+                                )
                         else:
                             var ch_he = Vec3(ch.radius, ch.half_height + ch.radius, ch.radius) if ch.shape == COMPOUND_CHILD_CAPSULE else ch.half_extents
                             ch_bw = eval_box_buoyancy_drag(
@@ -6825,10 +6876,23 @@ struct PhysicsWorld(Resource, Movable):
         if len(self.force_world.wind.sources) > 0 or len(self.force_world.wind.vorticles) > 0:
             self.bake_wind_mirror()
         if self.shallow_water_enabled:
-            var sw_cx = self.shallow_water.origin_x + Float32(self.shallow_water.nx) * self.shallow_water.cell_size * Float32(0.5)
-            var sw_cz = self.shallow_water.origin_z + Float32(self.shallow_water.nz) * self.shallow_water.cell_size * Float32(0.5)
-            var wind_sw = self.force_world.wind_at(Vec3(sw_cx, self.shallow_water.base_level, sw_cz))
-            self.shallow_water.step(step_dt, wind_sw, 2)
+            var has_sw_wind = len(self.force_world.wind.sources) > 0 or len(self.force_world.wind.vorticles) > 0
+            if has_sw_wind:
+                var sw_n = self.shallow_water.nx * self.shallow_water.nz
+                var sw_wx = List[Float32](length=sw_n, fill=Float32(0.0))
+                var sw_wz = List[Float32](length=sw_n, fill=Float32(0.0))
+                for iz in range(self.shallow_water.nz):
+                    var cz = self.shallow_water.origin_z + (Float32(iz) + Float32(0.5)) * self.shallow_water.cell_size
+                    for ix in range(self.shallow_water.nx):
+                        var cx = self.shallow_water.origin_x + (Float32(ix) + Float32(0.5)) * self.shallow_water.cell_size
+                        var k = iz * self.shallow_water.nx + ix
+                        var eta_k = self.shallow_water.bed[k] + self.shallow_water.depth[k]
+                        var wv_k = self.force_world.wind_at(Vec3(cx, eta_k, cz))
+                        sw_wx[k] = wv_k.x
+                        sw_wz[k] = wv_k.z
+                self.shallow_water.step(step_dt, Vec3(), 2, sw_wx, sw_wz)
+            else:
+                self.shallow_water.step(step_dt, Vec3(), 2)
         if len(self.articulations) > 0:
             var grav_d = Vec3d(0.0, -Float64(self.gravity), 0.0)
             var n_sub = max(1, min(16, self.settings.substeps))
@@ -7207,12 +7271,24 @@ struct PhysicsWorld(Resource, Movable):
                     if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
                         xpbd_attach_bodies.append(row_to_solver[sl])
             for ci in range(len(self.tear_cloths)):
+                if not self.tear_cloths[ci].active:
+                    continue
                 for ri in range(len(self.tear_cloths[ci].rigid_attachments)):
                     var bid = self.tear_cloths[ci].rigid_attachments[ri].body_id
                     var sl = self.find_slot_by_id(bid)
                     if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
                         xpbd_attach_bodies.append(row_to_solver[sl])
+            for ri in range(len(self.tear_ropes)):
+                if not self.tear_ropes[ri].active:
+                    continue
+                for ai in range(len(self.tear_ropes[ri].rigid_attachments)):
+                    var bid = self.tear_ropes[ri].rigid_attachments[ai].body_id
+                    var sl = self.find_slot_by_id(bid)
+                    if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
+                        xpbd_attach_bodies.append(row_to_solver[sl])
             for ti in range(len(self.tet_meshes)):
+                if not self.tet_meshes[ti].active:
+                    continue
                 for ai in range(len(self.tet_meshes[ti].attachments)):
                     var bid = self.tet_meshes[ti].attachments[ai].body_id
                     var sl = self.find_slot_by_id(bid)

@@ -71,6 +71,8 @@ from flint.ml.gemx import (
     write_bvh,
     clip_to_native_animation,
 )
+from flint.ml.onnx import OnnxModel
+from flint.ml.tensor import Tensor
 
 
 # ---------------------------------------------------------------- backend discovery
@@ -217,7 +219,7 @@ def probe_mocap_backends(cache_root: String = "") -> List[MocapBackendInfo]:
         True,
     )
 
-    # Backend 1: RTMPose + MotionBERT (experimental — ONNX inference runner not yet implemented)
+    # Backend 1: RTMPose + MotionBERT (Pure-Mojo ONNX SimCC 2D + DSTFormer 3D lifting runner)
     var rtm_files: List[String] = [
         "rtmpose_body.onnx",
         "motionbert_dstformer.onnx",
@@ -236,19 +238,18 @@ def probe_mocap_backends(cache_root: String = "") -> List[MocapBackendInfo]:
         rtm_dirs,
         rtm_files,
         rtm_default,
-        "experimental (ONNX runner unavailable; use GEM-X or Demo)",
+        "place rtmpose_body.onnx & motionbert_dstformer.onnx in cache dir or preview Demo",
     )
-    var rtm_detail = rtm_probe[1] + " [experimental: ONNX runner unavailable]"
     var rtm_info = MocapBackendInfo(
         MOCAP_BACKEND_RTMPOSE_MBERT,
-        "RTMPose + MotionBERT (Experimental)",
+        "RTMPose + MotionBERT",
         "Apache-2.0 / MIT",
         True,
         "rtmpose_mbert",
         rtm_files^,
         rtm_probe[0],
-        rtm_detail,
-        False,
+        rtm_probe[1],
+        True,
     )
 
     var out = List[MocapBackendInfo](capacity=2)
@@ -917,6 +918,306 @@ def generate_demo_mocap_take(num_frames: Int = 90, fps: Float32 = 30.0) -> Mocap
         dets_per_frame.append(f_dets^)
 
     take.tracks = track_person_boxes(dets_per_frame, iou_threshold=Float32(0.30), max_missed_frames=8)
+    take.foot_slide_before_cm = _estimate_contact_foot_slide_cm(
+        take.frames, SOMA77_LEFT_FOOT, SOMA77_RIGHT_FOOT
+    )
+    take.foot_slide_after_cm = take.foot_slide_before_cm
+    return take^
+
+
+# ---------------------------------------------------------------- Pure-Mojo RTMPose + MotionBERT ONNX Runner
+
+
+def find_rtmpose_mbert_model_dir(cache_root: String = "") -> String:
+    """Returns the first directory holding both `rtmpose_body.onnx` and `motionbert_dstformer.onnx`, or ""."""
+    var env_cache = env_value("FLINT_MODEL_CACHE")
+    var home = env_value("HOME")
+    var files: List[String] = ["rtmpose_body.onnx", "motionbert_dstformer.onnx"]
+    var dirs = List[String]()
+    if cache_root.byte_length() > 0:
+        dirs.append(_join_path(cache_root, "rtmpose_mbert"))
+        dirs.append(cache_root)
+    else:
+        if env_cache.byte_length() > 0:
+            dirs.append(_join_path(env_cache, "rtmpose_mbert"))
+        if home.byte_length() > 0:
+            dirs.append(_join_path(home, ".cache/flint/models/rtmpose_mbert"))
+    for i in range(len(dirs)):
+        if _count_present_files(dirs[i], files) == len(files):
+            return dirs[i]
+    return String()
+
+
+def decode_simcc_keypoints_17(
+    simcc_x: List[Float32],
+    simcc_y: List[Float32],
+    bins_x: Int,
+    bins_y: Int,
+    box: MocapBBox,
+    simcc_split_ratio: Float32 = Float32(2.0),
+) -> List[Float32]:
+    """Decodes RTMPose SimCC 1D logits `[17, bins_x]` & `[17, bins_y]` into `[17 * 3]` `(x, y, conf)`
+    in image pixel coordinates mapped onto `box`."""
+    var out = List[Float32](length=17 * 3, fill=Float32(0.0))
+    if bins_x <= 0 or bins_y <= 0 or len(simcc_x) < 17 * bins_x or len(simcc_y) < 17 * bins_y:
+        return out^
+    var inv_w = Float32(1.0) / max(Float32(1.0), Float32(bins_x) / max(Float32(0.5), simcc_split_ratio))
+    var inv_h = Float32(1.0) / max(Float32(1.0), Float32(bins_y) / max(Float32(0.5), simcc_split_ratio))
+    var bw = max(Float32(1.0), box.width())
+    var bh = max(Float32(1.0), box.height())
+    for j in range(17):
+        var bx_best = 0
+        var vx_best = simcc_x[j * bins_x]
+        for bx in range(1, bins_x):
+            var v = simcc_x[j * bins_x + bx]
+            if v > vx_best:
+                vx_best = v
+                bx_best = bx
+        var by_best = 0
+        var vy_best = simcc_y[j * bins_y]
+        for by in range(1, bins_y):
+            var v = simcc_y[j * bins_y + by]
+            if v > vy_best:
+                vy_best = v
+                by_best = by
+        var u = (Float32(bx_best) / max(Float32(0.5), simcc_split_ratio)) * inv_w
+        var v = (Float32(by_best) / max(Float32(0.5), simcc_split_ratio)) * inv_h
+        out[j * 3 + 0] = box.x0 + u * bw
+        out[j * 3 + 1] = box.y0 + v * bh
+        out[j * 3 + 2] = _clamp01(min(vx_best, vy_best))
+    return out^
+
+
+def lift_coco17_3d_to_soma77_frame(
+    kpts3d_17: List[Vec3],
+    kpts_conf_17: List[Float32],
+    frame_idx: Int,
+    timestamp: Float32,
+    foot_contact_y_thresh: Float32 = Float32(0.08),
+) -> MocapFrame:
+    """Maps a 17-joint Human3.6M/COCO-17 3D skeleton (Y-up metres) onto a 77-joint SOMA-77 `MocapFrame`."""
+    var skel = soma77_skeleton()
+    var nj = skel.num_joints()
+    var mf = MocapFrame(frame_idx, timestamp)
+    var rest_w = world_pose(skel, skel.reference, MbXform.identity())
+    for j in range(nj):
+        mf.joint_positions.append(_mb_to_vec3(rest_w[j].p))
+        mf.joint_rotations.append(Quat.identity())
+        mf.joint_confidences.append(Float32(0.85))
+    if len(kpts3d_17) < 17:
+        return mf^
+
+    # H36M-17 / COCO-17 canonical mapping:
+    # 0=Hips, 1=R_Hip, 2=R_Knee, 3=R_Ankle, 4=L_Hip, 5=L_Knee, 6=L_Ankle,
+    # 7=Spine, 8=Thorax/Chest, 9=Neck, 10=Head, 11=L_Shoulder, 12=L_Elbow, 13=L_Wrist,
+    # 14=R_Shoulder, 15=R_Elbow, 16=R_Wrist
+    var root_p = kpts3d_17[0]
+    var root_delta = root_p - mf.joint_positions[SOMA77_HIPS]
+    for j in range(nj):
+        mf.joint_positions[j] = mf.joint_positions[j] + root_delta
+
+    var soma_map: List[Int] = [
+        SOMA77_HIPS,
+        SOMA77_RIGHT_LEG,
+        SOMA77_RIGHT_SHIN,
+        SOMA77_RIGHT_FOOT,
+        SOMA77_LEFT_LEG,
+        SOMA77_LEFT_SHIN,
+        SOMA77_LEFT_FOOT,
+        SOMA77_SPINE1,
+        SOMA77_CHEST,
+        SOMA77_NECK1,
+        SOMA77_HEAD,
+        SOMA77_LEFT_ARM,
+        SOMA77_LEFT_FOREARM,
+        SOMA77_LEFT_HAND,
+        SOMA77_RIGHT_ARM,
+        SOMA77_RIGHT_FOREARM,
+        SOMA77_RIGHT_HAND,
+    ]
+    var conf_sum = Float32(0.0)
+    for k in range(17):
+        var sj = soma_map[k]
+        mf.joint_positions[sj] = kpts3d_17[k]
+        var c = _clamp01(kpts_conf_17[k]) if k < len(kpts_conf_17) else Float32(0.9)
+        mf.joint_confidences[sj] = c
+        conf_sum += c
+
+    # Interpolate Spine2, Neck2, Shoulders & ToeBases from mapped 17 keypoints
+    mf.joint_positions[SOMA77_SPINE2] = (kpts3d_17[7] + kpts3d_17[8]) * Float32(0.5)
+    mf.joint_positions[SOMA77_NECK2] = (kpts3d_17[9] + kpts3d_17[10]) * Float32(0.5)
+    mf.joint_positions[SOMA77_LEFT_SHOULDER] = (kpts3d_17[8] + kpts3d_17[11]) * Float32(0.5)
+    mf.joint_positions[SOMA77_RIGHT_SHOULDER] = (kpts3d_17[8] + kpts3d_17[14]) * Float32(0.5)
+    mf.joint_positions[SOMA77_LEFT_TOE_BASE] = kpts3d_17[6] + Vec3(Float32(0.0), Float32(-0.02), Float32(0.12))
+    mf.joint_positions[SOMA77_RIGHT_TOE_BASE] = kpts3d_17[3] + Vec3(Float32(0.0), Float32(-0.02), Float32(0.12))
+
+    mf.root_pos = root_p
+    mf.mean_confidence = conf_sum / Float32(17.0)
+    mf.left_foot_contact = kpts3d_17[6].y <= foot_contact_y_thresh
+    mf.right_foot_contact = kpts3d_17[3].y <= foot_contact_y_thresh
+    return mf^
+
+
+struct RtmPoseMotionBertRunner(Movable):
+    """Pure-Mojo ONNX inference runner for `rtmpose_body.onnx` (SimCC 2D pose) +
+    `motionbert_dstformer.onnx` (DSTFormer temporal 2D->3D lifting)."""
+
+    var rtmpose: OnnxModel
+    var motionbert: OnnxModel
+    var input_w: Int
+    var input_h: Int
+    var clip_window: Int
+
+    def __init__(out self, model_dir: String, gpu: Bool = True) raises:
+        var rtm_path = _join_path(model_dir, "rtmpose_body.onnx")
+        var mbert_path = _join_path(model_dir, "motionbert_dstformer.onnx")
+        if file_size(rtm_path) <= 0:
+            raise Error("rgbmocap: missing rtmpose_body.onnx in " + model_dir)
+        if file_size(mbert_path) <= 0:
+            raise Error("rgbmocap: missing motionbert_dstformer.onnx in " + model_dir)
+        self.rtmpose = OnnxModel.load(rtm_path)
+        self.motionbert = OnnxModel.load(mbert_path)
+        if gpu:
+            _ = self.rtmpose.use_gpu()
+            _ = self.motionbert.use_gpu()
+        self.input_w = 192
+        self.input_h = 256
+        self.clip_window = 243
+
+    def detect_2d_frame(mut self, frame: GxFrame, box: MocapBBox) raises -> List[Float32]:
+        """Runs `rtmpose_body.onnx` on a cropped/resized RGB frame and returns `[17*3]` `(x,y,conf)`."""
+        var ih = self.input_h
+        var iw = self.input_w
+        var inp = Tensor.zeros([1, 3, ih, iw])
+        var bw = max(Float32(1.0), box.width())
+        var bh = max(Float32(1.0), box.height())
+        # ImageNet mean/std normalization
+        var mean_r = Float32(123.675); var mean_g = Float32(116.28); var mean_b = Float32(103.53)
+        var inv_r = Float32(1.0 / 58.395); var inv_g = Float32(1.0 / 57.12); var inv_b = Float32(1.0 / 57.375)
+        var fw = max(1, frame.width)
+        var fh = max(1, frame.height)
+        for py in range(ih):
+            var sy = max(0, min(fh - 1, Int(box.y0 + (Float32(py) + Float32(0.5)) / Float32(ih) * bh)))
+            for px in range(iw):
+                var sx = max(0, min(fw - 1, Int(box.x0 + (Float32(px) + Float32(0.5)) / Float32(iw) * bw)))
+                var base = (sy * fw + sx) * 3
+                var r = Float32(frame.rgb[base + 0]) if base + 2 < len(frame.rgb) else Float32(0.0)
+                var g = Float32(frame.rgb[base + 1]) if base + 2 < len(frame.rgb) else Float32(0.0)
+                var b = Float32(frame.rgb[base + 2]) if base + 2 < len(frame.rgb) else Float32(0.0)
+                inp.f[0 * ih * iw + py * iw + px] = (r - mean_r) * inv_r
+                inp.f[1 * ih * iw + py * iw + px] = (g - mean_g) * inv_g
+                inp.f[2 * ih * iw + py * iw + px] = (b - mean_b) * inv_b
+        var in_names = self.rtmpose.input_names()
+        var in_name = in_names[0] if len(in_names) > 0 else String("input")
+        self.rtmpose.set_input(in_name, inp^)
+        self.rtmpose.run()
+        var out_names = self.rtmpose.output_names()
+        if len(out_names) < 2:
+            raise Error("rgbmocap: rtmpose_body.onnx expected 2 SimCC outputs (simcc_x, simcc_y)")
+        var ox = self.rtmpose.output(out_names[0])
+        var oy = self.rtmpose.output(out_names[1])
+        var bx = ox.shape[len(ox.shape) - 1] if len(ox.shape) > 0 else iw * 2
+        var by = oy.shape[len(oy.shape) - 1] if len(oy.shape) > 0 else ih * 2
+        return decode_simcc_keypoints_17(ox.f, oy.f, bx, by, box)
+
+    def lift_2d_sequence_to_3d(
+        mut self,
+        kpts2d_seq: List[List[Float32]],
+        width: Int,
+        height: Int,
+    ) raises -> List[List[Vec3]]:
+        """Runs `motionbert_dstformer.onnx` on `[T][17*3]` normalized 2D keypoints -> `[T][17]` 3D joints."""
+        var nf = len(kpts2d_seq)
+        var out = List[List[Vec3]](capacity=nf)
+        if nf == 0:
+            return out^
+        var scale_xy = Float32(max(1, max(width, height))) * Float32(0.5)
+        var cx = Float32(width) * Float32(0.5)
+        var cy = Float32(height) * Float32(0.5)
+        var inp = Tensor.zeros([1, nf, 17, 3])
+        for f in range(nf):
+            ref kp = kpts2d_seq[f]
+            for j in range(17):
+                var x = (kp[j * 3 + 0] - cx) / scale_xy if j * 3 + 2 < len(kp) else Float32(0.0)
+                var y = (kp[j * 3 + 1] - cy) / scale_xy if j * 3 + 2 < len(kp) else Float32(0.0)
+                var c = kp[j * 3 + 2] if j * 3 + 2 < len(kp) else Float32(0.0)
+                var off = (f * 17 + j) * 3
+                inp.f[off + 0] = x
+                inp.f[off + 1] = y
+                inp.f[off + 2] = c
+        var in_names = self.motionbert.input_names()
+        var in_name = in_names[0] if len(in_names) > 0 else String("input")
+        self.motionbert.set_input(in_name, inp^)
+        self.motionbert.run()
+        var out_names = self.motionbert.output_names()
+        if len(out_names) == 0:
+            raise Error("rgbmocap: motionbert_dstformer.onnx produced no output")
+        var o3 = self.motionbert.output(out_names[0])
+        for f in range(nf):
+            var pts = List[Vec3](capacity=17)
+            for j in range(17):
+                var off = (f * 17 + j) * 3
+                if off + 2 < len(o3.f):
+                    # Convert camera-space (X right, Y down, Z forward) -> Flint Y-up metres
+                    pts.append(Vec3(o3.f[off + 0], -o3.f[off + 1] + Float32(0.92), o3.f[off + 2]))
+                else:
+                    pts.append(Vec3(0.0, 0.92, 0.0))
+            out.append(pts^)
+        return out^
+
+
+def run_rtmpose_mbert_image_sequence(
+    frames_rgb: List[GxFrame],
+    width: Int,
+    height: Int,
+    fps: Float32,
+    model_dir: String,
+    track_box: MocapBBox = MocapBBox(),
+    use_gpu: Bool = True,
+) raises -> MocapTake:
+    """Runs Pure-Mojo `rtmpose_body.onnx` + `motionbert_dstformer.onnx` over RGB frames -> SOMA-77 `MocapTake`."""
+    if len(frames_rgb) == 0:
+        raise Error("rgbmocap: run_rtmpose_mbert_image_sequence received 0 frames")
+    var actual_fps = fps if fps > Float32(0.0) else Float32(30.0)
+    var runner = RtmPoseMotionBertRunner(model_dir, gpu=use_gpu)
+    var box = track_box
+    if box.width() <= Float32(1.0) or box.height() <= Float32(1.0):
+        box = MocapBBox(
+            Float32(width) * Float32(0.15),
+            Float32(height) * Float32(0.05),
+            Float32(width) * Float32(0.85),
+            Float32(height) * Float32(0.95),
+            Float32(1.0),
+        )
+    var nf = len(frames_rgb)
+    var kpts2d = List[List[Float32]](capacity=nf)
+    for f in range(nf):
+        kpts2d.append(runner.detect_2d_frame(frames_rgb[f], box))
+    var kpts3d = runner.lift_2d_sequence_to_3d(kpts2d, width, height)
+
+    var skel = soma77_skeleton()
+    var take = MocapTake()
+    take.name = "RTMPose + MotionBERT Capture"
+    take.backend_id = MOCAP_BACKEND_RTMPOSE_MBERT
+    take.fps = actual_fps
+    take.source_path = model_dir
+    take.joint_names = skel.names.copy()
+    take.parent_indices = skel.parents.copy()
+    take.selected_track_id = 1
+    var trk = MocapTrack(1)
+    trk.active = True
+    var conf_sum = Float32(0.0)
+    for f in range(nf):
+        var confs = List[Float32](capacity=17)
+        for j in range(17):
+            confs.append(kpts2d[f][j * 3 + 2] if j * 3 + 2 < len(kpts2d[f]) else Float32(0.9))
+        var mf = lift_coco17_3d_to_soma77_frame(kpts3d[f], confs, f, Float32(f) / actual_fps)
+        conf_sum += mf.mean_confidence
+        trk.frames.append(f)
+        trk.boxes.append(box)
+        take.frames.append(mf^)
+    trk.mean_confidence = conf_sum / Float32(max(1, nf))
+    take.tracks.append(trk^)
     take.foot_slide_before_cm = _estimate_contact_foot_slide_cm(
         take.frames, SOMA77_LEFT_FOOT, SOMA77_RIGHT_FOOT
     )

@@ -217,9 +217,9 @@ def _attn_kernel[DP: Int](q: Pointer[Float32, MutAnyOrigin], k: Pointer[Float32,
                           v: Pointer[Float32, MutAnyOrigin], o: Pointer[Float32, MutAnyOrigin],
                           L: Int32, S: Int32, H: Int32, D: Int32, scale: Float32, row_blocks: Int32):
     """softmax(scale q k^T) v for one query row per thread (online softmax), K / V tiles of 32
-    keys staged in shared memory; layouts Q [X, L, H, D], K / V [X, S, H, D]; head dim D <= DP."""
-    var Ks = stack_allocation[AT_KEYS * DP, Float32, address_space=AddressSpace.SHARED]()
-    var Vs = stack_allocation[AT_KEYS * DP, Float32, address_space=AddressSpace.SHARED]()
+    keys staged in shared memory as FP16 tiles; layouts Q [X, L, H, D], K / V [X, S, H, D]; head dim D <= DP."""
+    var Ks = stack_allocation[AT_KEYS * DP, Float16, address_space=AddressSpace.SHARED]()
+    var Vs = stack_allocation[AT_KEYS * DP, Float16, address_space=AddressSpace.SHARED]()
     var t = Int(thread_idx.x)
     var blk = Int(block_idx.x)
     var rb = blk % Int(row_blocks)
@@ -246,12 +246,12 @@ def _attn_kernel[DP: Int](q: Pointer[Float32, MutAnyOrigin], k: Pointer[Float32,
         while e < AT_KEYS * DP:
             var j = e // DP
             var d = e % DP
-            var kv: Float32 = 0
-            var vv: Float32 = 0
+            var kv: Float16 = 0
+            var vv: Float16 = 0
             if s0 + j < ss and d < dd:
                 var kb = ((x * ss + s0 + j) * hh + h) * dd + d
-                kv = k.unsafe_offset(kb).unsafe_load()
-                vv = v.unsafe_offset(kb).unsafe_load()
+                kv = Float16(k.unsafe_offset(kb).unsafe_load())
+                vv = Float16(v.unsafe_offset(kb).unsafe_load())
             Ks[unsafe_offset=e] = kv
             Vs[unsafe_offset=e] = vv
             e += AT_ROWS
@@ -262,8 +262,8 @@ def _attn_kernel[DP: Int](q: Pointer[Float32, MutAnyOrigin], k: Pointer[Float32,
                 var kr = SIMD[DType.float32, DP](0)
                 var vr = SIMD[DType.float32, DP](0)
                 comptime for d in range(DP):
-                    kr[d] = Ks[unsafe_offset=j * DP + d]
-                    vr[d] = Vs[unsafe_offset=j * DP + d]
+                    kr[d] = Float32(Ks[unsafe_offset=j * DP + d])
+                    vr[d] = Float32(Vs[unsafe_offset=j * DP + d])
                 var sc = (qv * kr).reduce_add()
                 if sc > mx:
                     var corr = exp(mx - sc)
@@ -681,7 +681,8 @@ def _mm_tc_mma_kernel[
     has_bias: Int32,
     act_mode: Int32,
 ):
-    """Warp-cooperative BF16 Tensor-Core `mma` GEMM (`16x8x16` per warp) with optional bias & activation.
+    """Warp-cooperative BF16 Tensor-Core `mma` GEMM (`16x8x16` per warp) with shared-memory
+    BF16 tile staging (`As_sh`/`Bs_sh`) and optional fused bias & activation.
 
     Computes `C[m, n] = act(A[m, k] @ B[k, n] + bias[n])` when `TRANS_B == False`,
     or `C[m, n] = act(A[m, k] @ B[n, k]^T + bias[n])` when `TRANS_B == True`.
@@ -691,36 +692,68 @@ def _mm_tc_mma_kernel[
     var k = Int(k_i)
     var n = Int(n_i)
     var thread = Int(global_idx.x)
+    var local_tid = Int(thread_idx.x)
+    var warp_in_blk = local_tid // 32
     var lane = thread % 32
     var tile = thread // 32
     var tiles_n = (n + 7) // 8
     var row = 16 * (tile // tiles_n)
     var col = 8 * (tile % tiles_n)
-    if row >= m:
-        return
+
+    # Shared-memory BF16 tile staging per 4-warp (128-thread) block:
+    # 4 warps * (16x16 A tile + 8x16 B tile) = 3 KiB shared memory.
+    var As_sh = stack_allocation[4 * 16 * 16, BFloat16, address_space=AddressSpace.SHARED]()
+    var Bs_sh = stack_allocation[4 * 8 * 16, BFloat16, address_space=AddressSpace.SHARED]()
+    var a_base = warp_in_blk * 256
+    var b_base = warp_in_blk * 128
 
     comptime if is_nvidia_gpu():
         var acc = SIMD[DType.float32, 4](0)
         var group = lane // 4
         var pair = 2 * (lane % 4)
         for first in range(0, k, 16):
-            var af = SIMD[DType.bfloat16, 8](0)
-            var bf = SIMD[DType.bfloat16, 4](0)
-            comptime for j in range(8):
-                var r = row + group + 8 * ((j // 2) % 2)
-                var inner = first + pair + (j % 2) + 8 * (j // 4)
-                if r < m and inner < k:
-                    af[j] = BFloat16(a.unsafe_offset(r * k + inner).unsafe_load())
-            comptime for j in range(4):
-                var inner = first + pair + (j % 2) + 8 * (j // 2)
-                var cc = col + group
-                if cc < n and inner < k:
+            # Cooperative warp load of 16x16 A tile (256 elems = 8 per lane) into shared BF16 tile
+            comptime for q in range(8):
+                var e = lane + q * 32
+                var lr = e // 16
+                var lk = e % 16
+                var gr = row + lr
+                var gk = first + lk
+                var av = BFloat16(0)
+                if gr < m and gk < k:
+                    av = BFloat16(a.unsafe_offset(gr * k + gk).unsafe_load())
+                As_sh[unsafe_offset=a_base + e] = av
+            # Cooperative warp load of 8x16 B tile (128 elems = 4 per lane) into shared BF16 tile
+            comptime for q in range(4):
+                var e = lane + q * 32
+                var lc = e // 16
+                var lk = e % 16
+                var gc = col + lc
+                var gk = first + lk
+                var bv = BFloat16(0)
+                if gc < n and gk < k:
                     comptime if TRANS_B:
-                        bf[j] = BFloat16(b.unsafe_offset(cc * k + inner).unsafe_load())
+                        bv = BFloat16(b.unsafe_offset(gc * k + gk).unsafe_load())
                     else:
-                        bf[j] = BFloat16(b.unsafe_offset(inner * n + cc).unsafe_load())
-            var prev = acc
-            mma(acc, af, bf, prev)
+                        bv = BFloat16(b.unsafe_offset(gk * n + gc).unsafe_load())
+                Bs_sh[unsafe_offset=b_base + e] = bv
+            barrier()
+            if row < m:
+                var af = SIMD[DType.bfloat16, 8](0)
+                var bf = SIMD[DType.bfloat16, 4](0)
+                comptime for j in range(8):
+                    var lr = group + 8 * ((j // 2) % 2)
+                    var lk = pair + (j % 2) + 8 * (j // 4)
+                    af[j] = As_sh[unsafe_offset=a_base + lr * 16 + lk]
+                comptime for j in range(4):
+                    var lk = pair + (j % 2) + 8 * (j // 2)
+                    var lc = group
+                    bf[j] = Bs_sh[unsafe_offset=b_base + lc * 16 + lk]
+                var prev = acc
+                mma(acc, af, bf, prev)
+            barrier()
+        if row >= m:
+            return
         comptime for j in range(4):
             var r = row + group + 8 * (j // 2)
             var cc = col + pair + (j % 2)
@@ -734,6 +767,8 @@ def _mm_tc_mma_kernel[
                     v = tanh(v)
                 c.unsafe_offset(r * n + cc).unsafe_store(v)
     else:
+        if row >= m:
+            return
         for j in range(lane, 128, 32):
             var r = row + j // 8
             var cc = col + j % 8
@@ -1307,6 +1342,11 @@ struct GpuMatmul(Movable):
     var pool: List[DeviceBuffer[DType.float32]]   # device-resident activations (`alloc` / `release`)
     var pool_cap: List[Int]
     var pool_used: List[Bool]
+    var pool_bytes: List[DeviceBuffer[DType.uint8]]  # byte-typed VRAM pool (`alloc_bytes` / `release_bytes`)
+    var pool_bytes_cap: List[Int]
+    var pool_bytes_used: List[Bool]
+    var host_bytes_cap: Int
+    var host_bytes: HostBuffer[DType.uint8]
     var ext_ptrs: Dict[Int, Int]                  # externally bound GPU pointers (`bind_external`)
     var ext_caps: Dict[Int, Int]
     var ext_dtypes: Dict[Int, Int]                # dtype tag per external slot (DT_F32/DT_F16/DT_BF16/DT_I8)
@@ -1350,6 +1390,11 @@ struct GpuMatmul(Movable):
         self.pool = List[DeviceBuffer[DType.float32]]()
         self.pool_cap = List[Int]()
         self.pool_used = List[Bool]()
+        self.pool_bytes = List[DeviceBuffer[DType.uint8]]()
+        self.pool_bytes_cap = List[Int]()
+        self.pool_bytes_used = List[Bool]()
+        self.host_bytes_cap = 1 << 16
+        self.host_bytes = self.ctx.enqueue_create_host_buffer[DType.uint8](self.host_bytes_cap)
         self.ext_ptrs = Dict[Int, Int]()
         self.ext_caps = Dict[Int, Int]()
         self.ext_dtypes = Dict[Int, Int]()
@@ -1566,6 +1611,70 @@ struct GpuMatmul(Movable):
             self.pool_used.append(False)
         self.pool_used[best] = True
         return best
+
+    def alloc_bytes(mut self, n_bytes: Int) raises -> Int:
+        """Allocate a free pooled byte-typed (`UInt8`) VRAM buffer of at least `n_bytes` bytes."""
+        var req = max(1, n_bytes)
+        var best = -1
+        for s in range(len(self.pool_bytes)):
+            if (
+                not self.pool_bytes_used[s]
+                and self.pool_bytes_cap[s] >= req
+                and (best < 0 or self.pool_bytes_cap[s] < self.pool_bytes_cap[best])
+            ):
+                best = s
+        if best < 0:
+            best = len(self.pool_bytes)
+            self.pool_bytes.append(self.ctx.enqueue_create_buffer[DType.uint8](req))
+            self.pool_bytes_cap.append(req)
+            self.pool_bytes_used.append(False)
+        self.pool_bytes_used[best] = True
+        return best
+
+    def ptr_bytes(self, slot: Int) -> Pointer[UInt8, MutAnyOrigin]:
+        """Raw `Pointer[UInt8, MutAnyOrigin]` for a byte-typed VRAM pool or external typed slot."""
+        var ext = self.ext_ptrs.get(slot)
+        if ext:
+            return Pointer[UInt8, MutAnyOrigin](unsafe_from_address=ext.value())
+        return Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(self.pool_bytes[slot].unsafe_ptr()))
+
+    def _reserve_host_bytes(mut self, n_bytes: Int) raises:
+        if n_bytes > self.host_bytes_cap:
+            self.ctx.synchronize()
+            self.host_bytes_cap = n_bytes
+            self.host_bytes = self.ctx.enqueue_create_host_buffer[DType.uint8](n_bytes)
+
+    def upload_bytes(mut self, slot: Int, src_addr: Int, n_bytes: Int) raises:
+        if n_bytes <= 0:
+            return
+        self._reserve_host_bytes(n_bytes)
+        self.ctx.synchronize()
+        _ = external_call["memcpy", Int](Int(self.host_bytes.unsafe_ptr()), src_addr, n_bytes)
+        self.ctx.enqueue_copy(
+            self.pool_bytes[slot].create_sub_buffer[DType.uint8](0, n_bytes),
+            self.host_bytes.create_sub_buffer[DType.uint8](0, n_bytes),
+        )
+        self.ctx.synchronize()
+        self.uploads += 1
+
+    def download_bytes(mut self, slot: Int, dst_addr: Int, n_bytes: Int) raises:
+        if n_bytes <= 0:
+            return
+        self._reserve_host_bytes(n_bytes)
+        self.ctx.enqueue_copy(
+            self.host_bytes.create_sub_buffer[DType.uint8](0, n_bytes),
+            self.pool_bytes[slot].create_sub_buffer[DType.uint8](0, n_bytes),
+        )
+        self.ctx.synchronize()
+        _ = external_call["memcpy", Int](dst_addr, Int(self.host_bytes.unsafe_ptr()), n_bytes)
+        self.downloads += 1
+
+    def release_bytes(mut self, slot: Int):
+        if slot in self.ext_ptrs:
+            self.unbind_external(slot)
+            return
+        if slot >= 0 and slot < len(self.pool_bytes_used):
+            self.pool_bytes_used[slot] = False
 
     def bind_external(mut self, slot: Int, dev_ptr: FP, n: Int) raises:
         """Bind an external GPU buffer (`SharedGpuBuffer` / zero-copy Vulkan interop) at `slot`."""

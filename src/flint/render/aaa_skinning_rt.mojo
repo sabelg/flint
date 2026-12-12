@@ -795,27 +795,31 @@ def _emit_cor_blend_and_transform_dsl(
     bind_nrm: GpuVec3,
     bind_tan: GpuVec3,
 ) -> Tuple[GpuVec3, GpuVec3, GpuVec3]:
-    """Le & Hodgins (2016) Optimized Center-of-Rotation (`SKIN_COR`) up to 8 influences in `ShaderDsl`."""
+    """Le & Hodgins (2016) Optimized Center-of-Rotation (`SKIN_COR`) up to 8 influences in `ShaderDsl`
+    with exact 4-step Markley power iteration (`sum w (q . b)^2`) and agreement-based LBS fade
+    matching CPU `skin_vertex_n`."""
     from flint.render.shader_dsl import BufferRef
     var b_skin = BufferRef[1](dsl.mod_addr, b_skin_buf_id)
 
     var w_sum = max_f(w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7, 1e-6)
     var inv_w = dsl.f32(1.0) / w_sum
 
-    var o0 = palette_base + j0 * UInt32(8)
-    var r0_raw = b_skin.load_vec3(o0)
-    var rw0_raw = b_skin.load_f32(o0 + UInt32(3))
-    var l2_0 = max_f(fma_f(rw0_raw, rw0_raw, dot(r0_raw, r0_raw)), 1e-12)
-    var inv_s0 = rsqrt_f(l2_0)
-    var pr = r0_raw * inv_s0
-    var prw = rw0_raw * inv_s0
-
     var j_arr = [j0, j1, j2, j3, j4, j5, j6, j7]
     var w_arr = [w0, w1, w2, w3, w4, w5, w6, w7]
 
+    # Preload normalized per-influence unit quaternions, weights, and linear-blended CoR / LBS pos+nrm+tan
+    var qv_list = List[GpuVec3](capacity=8)
+    var qw_list = List[GpuF32](capacity=8)
+    var nw_list = List[GpuF32](capacity=8)
+
     var acc_c = dsl.vec3_const(0.0, 0.0, 0.0)
-    var acc_r = dsl.vec3_const(0.0, 0.0, 0.0)
-    var acc_rw = dsl.f32(0.0)
+    var acc_lin_pos = dsl.vec3_const(0.0, 0.0, 0.0)
+    var acc_lin_nrm = dsl.vec3_const(0.0, 0.0, 0.0)
+    var acc_lin_tan = dsl.vec3_const(0.0, 0.0, 0.0)
+
+    var best_w = dsl.f32(-1.0)
+    var best_qv = dsl.vec3_const(0.0, 0.0, 0.0)
+    var best_qw = dsl.f32(1.0)
 
     for k in range(8):
         var wk = w_arr[k] * inv_w
@@ -832,22 +836,71 @@ def _emit_cor_blend_and_transform_dsl(
         var dv = dk_raw * inv_sk
         var dw = dwk_raw * inv_sk
         var trans = (dv * rw - rv * dw + cross(rv, dv)) * Float32(2.0)
+
         var sc = cor_pivot * sk
         var ck = sc + cross(rv, cross(rv, sc) + sc * rw) * Float32(2.0) + trans
         acc_c = acc_c + ck * wk
 
-        var qdot = fma_f(prw, rw, dot(pr, rv))
-        var sw = select_f(qdot.lt(0.0), -wk, wk)
-        acc_r = acc_r + rv * sw
-        acc_rw = fma_f(rw, sw, acc_rw)
+        var sp = bind_pos * sk
+        var pk = sp + cross(rv, cross(rv, sp) + sp * rw) * Float32(2.0) + trans
+        var nk = bind_nrm + cross(rv, cross(rv, bind_nrm) + bind_nrm * rw) * Float32(2.0)
+        var tk = bind_tan + cross(rv, cross(rv, bind_tan) + bind_tan * rw) * Float32(2.0)
+        acc_lin_pos = acc_lin_pos + pk * wk
+        acc_lin_nrm = acc_lin_nrm + nk * wk
+        acc_lin_tan = acc_lin_tan + tk * wk
 
-    var inv_al = rsqrt_f(max_f(fma_f(acc_rw, acc_rw, dot(acc_r, acc_r)), 1e-12))
-    var rv_avg = acc_r * inv_al
-    var rw_avg = acc_rw * inv_al
+        qv_list.append(rv)
+        qw_list.append(rw)
+        nw_list.append(wk)
+
+        var is_heavier = wk.gt(best_w)
+        best_w = select_f(is_heavier, wk, best_w)
+        best_qv = GpuVec3(
+            select_f(is_heavier, rv.x(), best_qv.x()),
+            select_f(is_heavier, rv.y(), best_qv.y()),
+            select_f(is_heavier, rv.z(), best_qv.z()),
+        )
+        best_qw = select_f(is_heavier, rw, best_qw)
+
+    # 4-step Markley power iteration maximizing sum_k w_k (q_k . b)^2 (sign-invariant)
+    var bv = best_qv
+    var bw = best_qw
+    for _ in range(4):
+        var nx = dsl.f32(0.0)
+        var ny = dsl.f32(0.0)
+        var nz = dsl.f32(0.0)
+        var nw = dsl.f32(0.0)
+        for k in range(8):
+            var qdot = fma_f(bw, qw_list[k], dot(bv, qv_list[k]))
+            var sw = qdot * nw_list[k]
+            nx = fma_f(qv_list[k].x(), sw, nx)
+            ny = fma_f(qv_list[k].y(), sw, ny)
+            nz = fma_f(qv_list[k].z(), sw, nz)
+            nw = fma_f(qw_list[k], sw, nw)
+        var n_vec = GpuVec3(nx, ny, nz)
+        var inv_nl = rsqrt_f(max_f(fma_f(nw, nw, dot(n_vec, n_vec)), 1e-12))
+        bv = n_vec * inv_nl
+        bw = nw * inv_nl
+
+    # Agreement = sum_k w_k (q_k . b)^2; smoothstep LBS fade across [0.66 -> 0.52]
+    var agreement = dsl.f32(0.0)
+    for k in range(8):
+        var side = fma_f(bw, qw_list[k], dot(bv, qv_list[k]))
+        agreement = fma_f(side * side, nw_list[k], agreement)
+    var fade_raw = (dsl.f32(0.66) - agreement) * dsl.f32(1.0 / (0.66 - 0.52))
+    var fade_c = select_f(fade_raw.gt(1.0), dsl.f32(1.0), max_f(fade_raw, 0.0))
+    var fade = fade_c * fade_c * (dsl.f32(3.0) - dsl.f32(2.0) * fade_c)
+
     var rel = bind_pos - cor_pivot
-    var out_pos = acc_c + rel + cross(rv_avg, cross(rv_avg, rel) + rel * rw_avg) * Float32(2.0)
-    var out_nrm = (bind_nrm + cross(rv_avg, cross(rv_avg, bind_nrm) + bind_nrm * rw_avg) * Float32(2.0)).normalized()
-    var out_tan = (bind_tan + cross(rv_avg, cross(rv_avg, bind_tan) + bind_tan * rw_avg) * Float32(2.0)).normalized()
+    var cor_pos = acc_c + rel + cross(bv, cross(bv, rel) + rel * bw) * Float32(2.0)
+    var cor_nrm = bind_nrm + cross(bv, cross(bv, bind_nrm) + bind_nrm * bw) * Float32(2.0)
+    var cor_tan = bind_tan + cross(bv, cross(bv, bind_tan) + bind_tan * bw) * Float32(2.0)
+
+    var lin_nrm = acc_lin_nrm.normalized()
+    var lin_tan = acc_lin_tan.normalized()
+    var out_pos = cor_pos + (acc_lin_pos - cor_pos) * fade
+    var out_nrm = (cor_nrm + (lin_nrm - cor_nrm) * fade).normalized()
+    var out_tan = (cor_tan + (lin_tan - cor_tan) * fade).normalized()
     return (out_pos, out_nrm, out_tan)
 
 

@@ -40,14 +40,14 @@ from flint.anim.mocap_types import (
 from flint.core.math import Quat, Vec3
 from flint.ml.flintgym import (
     GYM_OBS_DIM,
+    GYM_V2_3DOF_OBS_DIM,
     GYM_V2_NUM_LIMBS,
     GYM_V2_OBS_DIM,
     GpuPpoAmpTrainer,
 )
 
-# Full 3-DOF heading-local AMP observation dimension:
-# 11 root (y, local_vel3, local_quat4, local_angvel3) + 15*3 joint rotvec + 15*3 joint angvel + 7 contacts/aux = 108
-comptime GYM_V2_3DOF_OBS_DIM: Int = 11 + GYM_V2_NUM_LIMBS * 6 + 7
+# Full 3-DOF heading-local AMP observation dimension (108 = 11 root + 45 rotvec + 45 angvel + 7 aux)
+# imported directly from `flint.ml.flintgym` for 1:1 parity with `BatchedArticulatedWorld.extract_obs_3dof`.
 
 
 @always_inline

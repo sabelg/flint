@@ -18,6 +18,7 @@ Provides:
 """
 from std.collections import Dict, List
 from std.math import abs, max, min, sqrt
+from std.utils import StaticTuple
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
@@ -29,10 +30,11 @@ from flint.app.engine_app import (
     STAGE_PRE_UPDATE,
 )
 from flint.assets.json import JsonDocument
+from flint.assets.model import NativeMesh
 from flint.core.ik import angle_axis
 from flint.core.detmath import det_atan2
 from flint.core.jobs import JobPool
-from flint.core.math import Vec3, Quat
+from flint.core.math import Vec2, Vec3, Quat
 from flint.core.serial import BlobReader, BlobWriter, float32_bits, fourcc
 from flint.ecs.world import (
     Component,
@@ -81,7 +83,15 @@ from flint.physics.world import (
     compute_shape_inertia,
 )
 from flint.physics.xpbd import ParticleChain, ParticleMesh, RigidAttachment
-from flint.physics.xpbd_tear import TearableCloth, TearableGrappleRope, TetMesh
+from flint.physics.xpbd_tear import (
+    ClothAnchor,
+    ClothTriangle,
+    TearEdge,
+    TearableCloth,
+    TearableGrappleRope,
+    TetElement,
+    TetMesh,
+)
 from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import (
     GlobalTransform,
@@ -390,6 +400,61 @@ struct _TrackedStandingShardSync(Copyable, ImplicitlyCopyable, Movable):
         self.body_id = body_id
 
 
+struct ModalFoleyResource(Resource, Movable):
+    """Live persistent `ModalFoleyBank` resource for procedural destruction/impact audio synthesis."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.physics.ModalFoleyResource")
+    var bank: ModalFoleyBank
+
+    def __init__(out self):
+        self.bank = ModalFoleyBank()
+
+
+struct DestructibleMeshRegistryResource(Resource, Movable):
+    """Maps destructible ECS entities to source `NativeMesh` geometry for `ensure_cluster_from_mesh`."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.physics.DestructibleMeshRegistryResource")
+    var entity_meshes: Dict[UInt64, NativeMesh]
+
+    def __init__(out self):
+        self.entity_meshes = Dict[UInt64, NativeMesh]()
+
+    def register_mesh(mut self, entity: Entity, var mesh: NativeMesh):
+        self.entity_meshes[entity.to_bits()] = mesh^
+
+    def unregister(mut self, entity: Entity):
+        _ = self.entity_meshes.pop(entity.to_bits(), NativeMesh())
+
+
+def _convex_hull_to_native_mesh(hull: ConvexHull) -> NativeMesh:
+    """Converts a `ConvexHull` into a `NativeMesh` for arbitrary-shape Voronoi fracturing."""
+    var m = NativeMesh()
+    m.name = "convex_destructible"
+    for i in range(len(hull.vertices)):
+        var v = hull.vertices[i]
+        m.positions.append(v.x)
+        m.positions.append(v.y)
+        m.positions.append(v.z)
+    for fi in range(len(hull.faces)):
+        ref f = hull.faces[fi]
+        var n_fv = f.vert_count
+        if n_fv >= 3 and f.vert_start + n_fv <= len(hull.face_verts):
+            var v0 = hull.face_verts[f.vert_start]
+            for k in range(1, n_fv - 1):
+                m.indices.append(v0)
+                m.indices.append(hull.face_verts[f.vert_start + k])
+                m.indices.append(hull.face_verts[f.vert_start + k + 1])
+    m.ensure_bounds()
+    return m^
+
+
+struct _TrackedTearSlotSync(Copyable, ImplicitlyCopyable, Movable):
+    var entity_bits: UInt64
+    var slot: Int
+
+    def __init__(out self, entity_bits: UInt64 = 0, slot: Int = -1):
+        self.entity_bits = entity_bits
+        self.slot = slot
+
+
 struct PhysicsSyncStateResource(Resource, Movable):
     """Tracks ECS entity <-> `PhysicsWorld` body/slot IDs and last-synced poses."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.physics.PhysicsSyncStateResource")
@@ -402,6 +467,9 @@ struct PhysicsSyncStateResource(Resource, Movable):
     var tracked_aeros: List[_TrackedAeroSync]
     var tracked_cloths: List[_TrackedClothSync]
     var tracked_ropes: List[_TrackedRopeSync]
+    var tracked_tear_cloths: List[_TrackedTearSlotSync]
+    var tracked_tear_ropes: List[_TrackedTearSlotSync]
+    var tracked_tet_meshes: List[_TrackedTearSlotSync]
     var tracked_triggers: List[_TrackedTriggerSync]
     var tracked_joints: List[_TrackedJointSync]
     var tracked_kccs: List[_TrackedKccSync]
@@ -416,9 +484,36 @@ struct PhysicsSyncStateResource(Resource, Movable):
         self.tracked_aeros = List[_TrackedAeroSync]()
         self.tracked_cloths = List[_TrackedClothSync]()
         self.tracked_ropes = List[_TrackedRopeSync]()
+        self.tracked_tear_cloths = List[_TrackedTearSlotSync]()
+        self.tracked_tear_ropes = List[_TrackedTearSlotSync]()
+        self.tracked_tet_meshes = List[_TrackedTearSlotSync]()
         self.tracked_triggers = List[_TrackedTriggerSync]()
         self.tracked_joints = List[_TrackedJointSync]()
         self.tracked_kccs = List[_TrackedKccSync]()
+
+    def record_tear_cloth(mut self, entity: Entity, slot: Int):
+        var bits = entity.to_bits()
+        for i in range(len(self.tracked_tear_cloths)):
+            if self.tracked_tear_cloths[i].entity_bits == bits:
+                self.tracked_tear_cloths[i].slot = slot
+                return
+        self.tracked_tear_cloths.append(_TrackedTearSlotSync(bits, slot))
+
+    def record_tear_rope(mut self, entity: Entity, slot: Int):
+        var bits = entity.to_bits()
+        for i in range(len(self.tracked_tear_ropes)):
+            if self.tracked_tear_ropes[i].entity_bits == bits:
+                self.tracked_tear_ropes[i].slot = slot
+                return
+        self.tracked_tear_ropes.append(_TrackedTearSlotSync(bits, slot))
+
+    def record_tet_mesh(mut self, entity: Entity, slot: Int):
+        var bits = entity.to_bits()
+        for i in range(len(self.tracked_tet_meshes)):
+            if self.tracked_tet_meshes[i].entity_bits == bits:
+                self.tracked_tet_meshes[i].slot = slot
+                return
+        self.tracked_tet_meshes.append(_TrackedTearSlotSync(bits, slot))
 
     def record_standing_shard(mut self, parent_entity: Entity, body_id: Int):
         if body_id < 0:
@@ -1802,10 +1897,13 @@ struct RopeChainComponent(SerializableComponent):
         return out^
 
 
-struct TearableClothComponent(Component):
+struct TearableClothComponent(SerializableComponent):
     """Unified tearable XPBD cloth component coupled directly inside `PhysicsWorld._solve_impl`."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.physics.TearableClothComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "TearableClothComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("PTCL")
+    comptime SCHEMA_VERSION: Int = 1
 
     var cloth: TearableCloth
     var cloth_slot: Int
@@ -1814,11 +1912,119 @@ struct TearableClothComponent(Component):
         self.cloth = cloth^
         self.cloth_slot = cloth_slot
 
+    def write_bin(self, mut out: BlobWriter):
+        out.f32(self.cloth.damping)
+        out.f32(self.cloth.wind_drag)
+        out.f32(self.cloth.gravity)
+        out.f32(self.cloth.floor_y)
+        out.f32(self.cloth.friction)
+        out.f32(self.cloth.bend_compliance)
+        out.boolean(self.cloth.enable_self_collision)
+        out.integer(self.cloth.max_vertices)
+        out.boolean(self.cloth.active)
+        var nv = len(self.cloth.position)
+        out.integer(nv)
+        for i in range(nv):
+            out.vec3(self.cloth.position[i])
+            out.vec3(self.cloth.velocity[i])
+            out.f32(self.cloth.inv_mass[i])
+            var uv_i = self.cloth.uv[i] if i < len(self.cloth.uv) else Vec2()
+            out.f32(uv_i.x); out.f32(uv_i.y)
+        out.integer(len(self.cloth.edges))
+        for ei in range(len(self.cloth.edges)):
+            ref e = self.cloth.edges[ei]
+            out.integer(e.a); out.integer(e.b); out.f32(e.rest)
+            out.f32(e.compliance); out.f32(e.max_stretch_ratio)
+            out.boolean(e.broken); out.boolean(e.is_structural)
+        out.integer(len(self.cloth.triangles))
+        for ti in range(len(self.cloth.triangles)):
+            ref tr = self.cloth.triangles[ti]
+            out.integer(tr.v0); out.integer(tr.v1); out.integer(tr.v2); out.boolean(tr.active)
+        out.integer(len(self.cloth.anchors))
+        for ai in range(len(self.cloth.anchors)):
+            ref a = self.cloth.anchors[ai]
+            out.integer(a.particle); out.integer(a.body_id)
+            out.vec3(a.world_pos); out.vec3(a.local_offset); out.boolean(a.active)
 
-struct TearableRopeComponent(Component):
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var c = TearableCloth()
+        c.damping = reader.f32()
+        c.wind_drag = reader.f32()
+        c.gravity = reader.f32()
+        c.floor_y = reader.f32()
+        c.friction = reader.f32()
+        c.bend_compliance = reader.f32()
+        c.enable_self_collision = reader.boolean()
+        c.max_vertices = max(64, reader.integer())
+        c.active = reader.boolean()
+        var nv = reader.integer()
+        if reader.failed or nv < 0 or nv > 65536:
+            raise Error("TearableClothComponent: invalid vertex count")
+        for _ in range(nv):
+            var p = reader.vec3()
+            var v = reader.vec3()
+            var im = reader.f32()
+            var u = reader.f32(); var vv = reader.f32()
+            c.position.append(p); c.previous.append(p); c.velocity.append(v)
+            c.inv_mass.append(im); c.uv.append(Vec2(u, vv))
+        var ne = reader.integer()
+        if reader.failed or ne < 0 or ne > 262144:
+            raise Error("TearableClothComponent: invalid edge count")
+        for _ in range(ne):
+            var a = reader.integer(); var b = reader.integer(); var rest = reader.f32()
+            var comp = reader.f32(); var msr = reader.f32()
+            var brk = reader.boolean(); var st = reader.boolean()
+            c.edges.append(TearEdge(a, b, rest, comp, msr, Float32(0.0), brk, st))
+        var nt = reader.integer()
+        if reader.failed or nt < 0 or nt > 262144:
+            raise Error("TearableClothComponent: invalid triangle count")
+        for _ in range(nt):
+            var a = reader.integer(); var b = reader.integer(); var cc = reader.integer()
+            var al = reader.boolean()
+            c.triangles.append(ClothTriangle(a, b, cc, al))
+        var na = reader.integer()
+        if reader.failed or na < 0 or na > 65536:
+            raise Error("TearableClothComponent: invalid anchor count")
+        for _ in range(na):
+            var pt = reader.integer(); var bid = reader.integer()
+            var wp = reader.vec3(); var lo = reader.vec3(); var act = reader.boolean()
+            c.anchors.append(ClothAnchor(pt, bid, wp, lo, act))
+        if reader.failed:
+            raise Error("TearableClothComponent: truncated blob")
+        return Self(c^, -1)
+
+    def write_json(self) -> String:
+        return (
+            "{\"damping\": " + _f32_s(self.cloth.damping)
+            + ", \"wind_drag\": " + _f32_s(self.cloth.wind_drag)
+            + ", \"gravity\": " + _f32_s(self.cloth.gravity)
+            + ", \"floor_y\": " + _f32_s(self.cloth.floor_y)
+            + ", \"max_vertices\": " + String(self.cloth.max_vertices)
+            + ", \"vertices\": " + String(len(self.cloth.position))
+            + ", \"edges\": " + String(len(self.cloth.edges))
+            + ", \"triangles\": " + String(len(self.cloth.triangles))
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var c = TearableCloth(doc.integer(doc.object_get(node, "max_vertices"), 2048))
+        c.damping = Float32(doc.number(doc.object_get(node, "damping"), 0.85))
+        c.wind_drag = Float32(doc.number(doc.object_get(node, "wind_drag"), 2.4))
+        c.gravity = Float32(doc.number(doc.object_get(node, "gravity"), 9.81))
+        c.floor_y = Float32(doc.number(doc.object_get(node, "floor_y"), -1.0e6))
+        return Self(c^, -1)
+
+
+struct TearableRopeComponent(SerializableComponent):
     """Unified tearable XPBD grapple-rope component coupled directly inside `PhysicsWorld._solve_impl`."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.physics.TearableRopeComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "TearableRopeComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("PTRP")
+    comptime SCHEMA_VERSION: Int = 1
 
     var rope: TearableGrappleRope
     var rope_slot: Int
@@ -1827,11 +2033,104 @@ struct TearableRopeComponent(Component):
         self.rope = rope^
         self.rope_slot = rope_slot
 
+    def write_bin(self, mut out: BlobWriter):
+        out.f32(self.rope.radius)
+        out.f32(self.rope.damping)
+        out.f32(self.rope.wind_drag)
+        out.f32(self.rope.gravity)
+        out.f32(self.rope.floor_y)
+        out.boolean(self.rope.active)
+        var nv = len(self.rope.position)
+        out.integer(nv)
+        for i in range(nv):
+            out.vec3(self.rope.position[i])
+            out.vec3(self.rope.velocity[i])
+            out.f32(self.rope.inv_mass[i])
+        out.integer(len(self.rope.edges))
+        for ei in range(len(self.rope.edges)):
+            ref e = self.rope.edges[ei]
+            out.integer(e.a); out.integer(e.b); out.f32(e.rest)
+            out.f32(e.compliance); out.f32(e.max_stretch_ratio)
+            out.boolean(e.broken); out.boolean(e.is_structural)
+        out.integer(len(self.rope.anchors))
+        for ai in range(len(self.rope.anchors)):
+            ref a = self.rope.anchors[ai]
+            out.integer(a.particle); out.integer(a.body_id)
+            out.vec3(a.world_pos); out.vec3(a.local_offset); out.boolean(a.active)
+        out.integer(len(self.rope.rigid_attachments))
+        for ri in range(len(self.rope.rigid_attachments)):
+            ref ra = self.rope.rigid_attachments[ri]
+            out.integer(ra.particle); out.integer(ra.body_id)
+            out.vec3(ra.local_anchor); out.f32(ra.compliance)
 
-struct TetSoftBodyComponent(Component):
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var r = TearableGrappleRope(reader.f32())
+        r.damping = reader.f32()
+        r.wind_drag = reader.f32()
+        r.gravity = reader.f32()
+        r.floor_y = reader.f32()
+        r.active = reader.boolean()
+        var nv = reader.integer()
+        if reader.failed or nv < 0 or nv > 65536:
+            raise Error("TearableRopeComponent: invalid vertex count")
+        for _ in range(nv):
+            var p = reader.vec3(); var v = reader.vec3(); var im = reader.f32()
+            r.position.append(p); r.previous.append(p); r.velocity.append(v); r.inv_mass.append(im)
+        var ne = reader.integer()
+        if reader.failed or ne < 0 or ne > 65536:
+            raise Error("TearableRopeComponent: invalid edge count")
+        for _ in range(ne):
+            var a = reader.integer(); var b = reader.integer(); var rest = reader.f32()
+            var comp = reader.f32(); var msr = reader.f32()
+            var brk = reader.boolean(); var st = reader.boolean()
+            r.edges.append(TearEdge(a, b, rest, comp, msr, Float32(0.0), brk, st))
+        var na = reader.integer()
+        if reader.failed or na < 0 or na > 65536:
+            raise Error("TearableRopeComponent: invalid anchor count")
+        for _ in range(na):
+            var pt = reader.integer(); var bid = reader.integer()
+            var wp = reader.vec3(); var lo = reader.vec3(); var act = reader.boolean()
+            r.anchors.append(ClothAnchor(pt, bid, wp, lo, act))
+        var nra = reader.integer()
+        if reader.failed or nra < 0 or nra > 65536:
+            raise Error("TearableRopeComponent: invalid rigid attachment count")
+        for _ in range(nra):
+            var pt = reader.integer(); var bid = reader.integer()
+            var lo = reader.vec3(); var comp = reader.f32()
+            r.rigid_attachments.append(RigidAttachment(pt, -1, lo, comp, Float32(0.0), bid))
+        if reader.failed:
+            raise Error("TearableRopeComponent: truncated blob")
+        return Self(r^, -1)
+
+    def write_json(self) -> String:
+        return (
+            "{\"radius\": " + _f32_s(self.rope.radius)
+            + ", \"damping\": " + _f32_s(self.rope.damping)
+            + ", \"wind_drag\": " + _f32_s(self.rope.wind_drag)
+            + ", \"gravity\": " + _f32_s(self.rope.gravity)
+            + ", \"vertices\": " + String(len(self.rope.position))
+            + ", \"edges\": " + String(len(self.rope.edges))
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var r = TearableGrappleRope(Float32(doc.number(doc.object_get(node, "radius"), 0.045)))
+        r.damping = Float32(doc.number(doc.object_get(node, "damping"), 0.65))
+        r.wind_drag = Float32(doc.number(doc.object_get(node, "wind_drag"), 1.4))
+        r.gravity = Float32(doc.number(doc.object_get(node, "gravity"), 9.81))
+        return Self(r^, -1)
+
+
+struct TetSoftBodyComponent(SerializableComponent):
     """Unified volumetric Neo-Hookean tetrahedral soft-body component coupled inside `PhysicsWorld._solve_impl`."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.physics.TetSoftBodyComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "TetSoftBodyComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("PTET")
+    comptime SCHEMA_VERSION: Int = 1
 
     var tet_mesh: TetMesh
     var tet_slot: Int
@@ -1839,6 +2138,96 @@ struct TetSoftBodyComponent(Component):
     def __init__(out self, var tet_mesh: TetMesh = TetMesh(), tet_slot: Int = -1):
         self.tet_mesh = tet_mesh^
         self.tet_slot = tet_slot
+
+    def write_bin(self, mut out: BlobWriter):
+        out.f32(self.tet_mesh.gravity)
+        out.f32(self.tet_mesh.damping)
+        out.f32(self.tet_mesh.floor_y)
+        out.f32(self.tet_mesh.friction)
+        out.f32(self.tet_mesh.plastic_yield)
+        out.f32(self.tet_mesh.plastic_creep)
+        out.boolean(self.tet_mesh.enable_vertex_split)
+        out.boolean(self.tet_mesh.active)
+        var nv = len(self.tet_mesh.position)
+        out.integer(nv)
+        for i in range(nv):
+            out.vec3(self.tet_mesh.position[i])
+            out.vec3(self.tet_mesh.velocity[i])
+            out.f32(self.tet_mesh.inv_mass[i])
+        out.integer(len(self.tet_mesh.tets))
+        for ti in range(len(self.tet_mesh.tets)):
+            ref t = self.tet_mesh.tets[ti]
+            out.integer(t.i0); out.integer(t.i1); out.integer(t.i2); out.integer(t.i3)
+            for k in range(9):
+                out.f32(t.dm_inv[k])
+            out.f32(t.rest_volume); out.f32(t.mu); out.f32(t.lam_lame)
+            out.f32(t.tear_strain); out.boolean(t.broken)
+        out.integer(len(self.tet_mesh.attachments))
+        for ai in range(len(self.tet_mesh.attachments)):
+            ref ra = self.tet_mesh.attachments[ai]
+            out.integer(ra.particle); out.integer(ra.body_id)
+            out.vec3(ra.local_anchor); out.f32(ra.compliance)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var tm = TetMesh()
+        tm.gravity = reader.f32()
+        tm.damping = reader.f32()
+        tm.floor_y = reader.f32()
+        tm.friction = reader.f32()
+        tm.plastic_yield = reader.f32()
+        tm.plastic_creep = reader.f32()
+        tm.enable_vertex_split = reader.boolean()
+        tm.active = reader.boolean()
+        var nv = reader.integer()
+        if reader.failed or nv < 0 or nv > 65536:
+            raise Error("TetSoftBodyComponent: invalid vertex count")
+        for _ in range(nv):
+            var p = reader.vec3(); var v = reader.vec3(); var im = reader.f32()
+            tm.position.append(p); tm.previous.append(p); tm.velocity.append(v); tm.inv_mass.append(im)
+        var nt = reader.integer()
+        if reader.failed or nt < 0 or nt > 262144:
+            raise Error("TetSoftBodyComponent: invalid tet count")
+        for _ in range(nt):
+            var i0 = reader.integer(); var i1 = reader.integer()
+            var i2 = reader.integer(); var i3 = reader.integer()
+            var dm = StaticTuple[Float32, 9](fill=Float32(0.0))
+            for k in range(9):
+                dm[k] = reader.f32()
+            var rv = reader.f32(); var mu = reader.f32(); var ll = reader.f32()
+            var ts = reader.f32(); var brk = reader.boolean()
+            tm.tets.append(TetElement(i0, i1, i2, i3, dm, rv, mu, ll, ts, Float32(0.0), Float32(0.0), brk))
+        var na = reader.integer()
+        if reader.failed or na < 0 or na > 65536:
+            raise Error("TetSoftBodyComponent: invalid attachment count")
+        for _ in range(na):
+            var pt = reader.integer(); var bid = reader.integer()
+            var lo = reader.vec3(); var comp = reader.f32()
+            tm.attachments.append(RigidAttachment(pt, -1, lo, comp, Float32(0.0), bid))
+        if reader.failed:
+            raise Error("TetSoftBodyComponent: truncated blob")
+        return Self(tm^, -1)
+
+    def write_json(self) -> String:
+        return (
+            "{\"gravity\": " + _f32_s(self.tet_mesh.gravity)
+            + ", \"damping\": " + _f32_s(self.tet_mesh.damping)
+            + ", \"floor_y\": " + _f32_s(self.tet_mesh.floor_y)
+            + ", \"plastic_yield\": " + _f32_s(self.tet_mesh.plastic_yield)
+            + ", \"vertices\": " + String(len(self.tet_mesh.position))
+            + ", \"tets\": " + String(len(self.tet_mesh.tets))
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var tm = TetMesh()
+        tm.gravity = Float32(doc.number(doc.object_get(node, "gravity"), 9.81))
+        tm.damping = Float32(doc.number(doc.object_get(node, "damping"), 0.6))
+        tm.floor_y = Float32(doc.number(doc.object_get(node, "floor_y"), 0.0))
+        tm.plastic_yield = Float32(doc.number(doc.object_get(node, "plastic_yield"), 0.0))
+        return Self(tm^, -1)
 
 
 # ---------------------------------------------------------------------------
@@ -1856,13 +2245,13 @@ def register_physics_components(mut world: World):
     _register_non_trivial_phys[ClothMeshComponent](world)
     _register_non_trivial_phys[RopeChainComponent](world)
     _register_non_trivial_phys[DestructibleComponent](world)
-    _ = world.register_component[TearableClothComponent]()
-    _ = world.register_component[TearableRopeComponent]()
-    _ = world.register_component[TetSoftBodyComponent]()
+    _register_non_trivial_phys[TearableClothComponent](world)
+    _register_non_trivial_phys[TearableRopeComponent](world)
+    _register_non_trivial_phys[TetSoftBodyComponent](world)
 
 
 def register_physics_codecs(mut reg: ComponentRegistry):
-    """Registers all 9 physics `SerializableComponent` codecs on `ComponentRegistry`."""
+    """Registers all 12 physics `SerializableComponent` codecs on `ComponentRegistry`."""
     reg.register[RigidBodyComponent]()
     reg.register[ColliderComponent]()
     reg.register[JointComponent]()
@@ -1872,6 +2261,9 @@ def register_physics_codecs(mut reg: ComponentRegistry):
     reg.register[ClothMeshComponent]()
     reg.register[RopeChainComponent]()
     reg.register[DestructibleComponent]()
+    reg.register[TearableClothComponent]()
+    reg.register[TearableRopeComponent]()
+    reg.register[TetSoftBodyComponent]()
 
 
 # ---------------------------------------------------------------------------
@@ -2337,6 +2729,57 @@ def _sys_physics_pre_update(
             keep_ropes.append(tr)
     sync.tracked_ropes = keep_ropes^
 
+    var keep_tcloths = List[_TrackedTearSlotSync]()
+    for i in range(len(sync.tracked_tear_cloths)):
+        var ttc = sync.tracked_tear_cloths[i]
+        var e = Entity.from_bits(ttc.entity_bits)
+        var tcc_opt = world.get_ptr[TearableClothComponent](e)
+        var alive_tc = (
+            world.is_alive(e)
+            and Bool(tcc_opt)
+            and tcc_opt.value()[unsafe_offset=0].cloth_slot == ttc.slot
+        )
+        if not alive_tc:
+            if ttc.slot >= 0 and ttc.slot < len(physics.tear_cloths):
+                physics.tear_cloths[ttc.slot].active = False
+        else:
+            keep_tcloths.append(ttc)
+    sync.tracked_tear_cloths = keep_tcloths^
+
+    var keep_tropes = List[_TrackedTearSlotSync]()
+    for i in range(len(sync.tracked_tear_ropes)):
+        var ttr = sync.tracked_tear_ropes[i]
+        var e = Entity.from_bits(ttr.entity_bits)
+        var trc_opt = world.get_ptr[TearableRopeComponent](e)
+        var alive_tr = (
+            world.is_alive(e)
+            and Bool(trc_opt)
+            and trc_opt.value()[unsafe_offset=0].rope_slot == ttr.slot
+        )
+        if not alive_tr:
+            if ttr.slot >= 0 and ttr.slot < len(physics.tear_ropes):
+                physics.tear_ropes[ttr.slot].active = False
+        else:
+            keep_tropes.append(ttr)
+    sync.tracked_tear_ropes = keep_tropes^
+
+    var keep_tets = List[_TrackedTearSlotSync]()
+    for i in range(len(sync.tracked_tet_meshes)):
+        var ttm = sync.tracked_tet_meshes[i]
+        var e = Entity.from_bits(ttm.entity_bits)
+        var tmc_opt = world.get_ptr[TetSoftBodyComponent](e)
+        var alive_tm = (
+            world.is_alive(e)
+            and Bool(tmc_opt)
+            and tmc_opt.value()[unsafe_offset=0].tet_slot == ttm.slot
+        )
+        if not alive_tm:
+            if ttm.slot >= 0 and ttm.slot < len(physics.tet_meshes):
+                physics.tet_meshes[ttm.slot].active = False
+        else:
+            keep_tets.append(ttm)
+    sync.tracked_tet_meshes = keep_tets^
+
     var keep_kccs = List[_TrackedKccSync]()
     for i in range(len(sync.tracked_kccs)):
         var tk = sync.tracked_kccs[i]
@@ -2735,27 +3178,36 @@ def _sys_physics_pre_update(
     # 7b. Materialize TearableClothComponent, TearableRopeComponent, and TetSoftBodyComponent
     var tcloth_entities = world.query_entities(world.bit_for[TearableClothComponent]())
     for i in range(len(tcloth_entities)):
-        var tc_opt = world.get_ptr_mut[TearableClothComponent](tcloth_entities[i])
+        var e = tcloth_entities[i]
+        var tc_opt = world.get_ptr_mut[TearableClothComponent](e)
         if tc_opt:
             ref tc = tc_opt.value()[unsafe_offset=0]
             if tc.cloth_slot < 0 or tc.cloth_slot >= len(physics.tear_cloths):
                 tc.cloth_slot = physics.add_tearable_cloth(tc.cloth.copy())
+            if tc.cloth_slot >= 0:
+                sync.record_tear_cloth(e, tc.cloth_slot)
 
     var trope_entities = world.query_entities(world.bit_for[TearableRopeComponent]())
     for i in range(len(trope_entities)):
-        var tr_opt = world.get_ptr_mut[TearableRopeComponent](trope_entities[i])
+        var e = trope_entities[i]
+        var tr_opt = world.get_ptr_mut[TearableRopeComponent](e)
         if tr_opt:
             ref tr = tr_opt.value()[unsafe_offset=0]
             if tr.rope_slot < 0 or tr.rope_slot >= len(physics.tear_ropes):
                 tr.rope_slot = physics.add_tearable_rope(tr.rope.copy())
+            if tr.rope_slot >= 0:
+                sync.record_tear_rope(e, tr.rope_slot)
 
     var tet_entities = world.query_entities(world.bit_for[TetSoftBodyComponent]())
     for i in range(len(tet_entities)):
-        var tt_opt = world.get_ptr_mut[TetSoftBodyComponent](tet_entities[i])
+        var e = tet_entities[i]
+        var tt_opt = world.get_ptr_mut[TetSoftBodyComponent](e)
         if tt_opt:
             ref tt = tt_opt.value()[unsafe_offset=0]
             if tt.tet_slot < 0 or tt.tet_slot >= len(physics.tet_meshes):
                 tt.tet_slot = physics.add_tet_mesh(tt.tet_mesh.copy())
+            if tt.tet_slot >= 0:
+                sync.record_tet_mesh(e, tt.tet_slot)
 
     # 8. Materialize & sync CharacterControllerComponent trigger proxies
     var kcc_mask = world.bit_for[CharacterControllerComponent]()
@@ -3158,7 +3610,9 @@ def _sys_physics_destruction(
 
     var blasts = dq.pending_blasts.copy()
     dq.pending_blasts.clear()
-    var dummy_foley = ModalFoleyBank()
+    var foley_opt = resources.get_ptr_mut[ModalFoleyResource]()
+    var fallback_foley = ModalFoleyBank()
+    var mesh_reg_opt = resources.get_ptr[DestructibleMeshRegistryResource]()
     var need_broadphase = False
 
     for di in range(len(dest_entities)):
@@ -3172,7 +3626,23 @@ def _sys_physics_destruction(
         if not dc_opt:
             continue
         ref dc = dc_opt.value()[unsafe_offset=0]
-        dc.ensure_cluster(w_pos, w_rot)
+        if not dc.cluster_initialized or len(dc.cluster.shards) == 0:
+            var built_from_mesh = False
+            if mesh_reg_opt:
+                var m_opt = mesh_reg_opt.value()[unsafe_offset=0].entity_meshes.get(e.to_bits())
+                if m_opt and m_opt.value().triangle_count() > 0:
+                    dc.ensure_cluster_from_mesh(m_opt.value(), w_pos, w_rot)
+                    built_from_mesh = True
+            if not built_from_mesh:
+                var col_opt = world.get_ptr[ColliderComponent](e)
+                if col_opt and col_opt.value()[unsafe_offset=0].shape == BODY_SHAPE_CONVEX_HULL and len(col_opt.value()[unsafe_offset=0].points) >= 4:
+                    var hull = ConvexHull.build_quickhull(col_opt.value()[unsafe_offset=0].points)
+                    var hm = _convex_hull_to_native_mesh(hull)
+                    if hm.triangle_count() > 0:
+                        dc.ensure_cluster_from_mesh(hm, w_pos, w_rot)
+                        built_from_mesh = True
+            if not built_from_mesh:
+                dc.ensure_cluster(w_pos, w_rot)
 
         # Snapshot pre-blast detached & standing-proxy state
         var n_shards = len(dc.cluster.shards)
@@ -3197,8 +3667,14 @@ def _sys_physics_destruction(
             if d2 > bl.radius * bl.radius:
                 continue
 
-            var triggers = dc.cluster.apply_blast_impulse(
-                bl.origin, bl.radius, bl.impulse, physics, dummy_foley
+            var triggers = (
+                dc.cluster.apply_blast_impulse(
+                    bl.origin, bl.radius, bl.impulse, physics, foley_opt.value()[unsafe_offset=0].bank
+                )
+                if foley_opt
+                else dc.cluster.apply_blast_impulse(
+                    bl.origin, bl.radius, bl.impulse, physics, fallback_foley
+                )
             )
             for ti in range(len(triggers)):
                 dq.pending_foley_triggers.append(triggers[ti])
@@ -3347,6 +3823,10 @@ struct PhysicsPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             app.insert_resource[PhysicsSyncStateResource](PhysicsSyncStateResource())
         if not app.resources.has[DestructionQueueResource]():
             app.insert_resource[DestructionQueueResource](DestructionQueueResource())
+        if not app.resources.has[ModalFoleyResource]():
+            app.insert_resource[ModalFoleyResource](ModalFoleyResource())
+        if not app.resources.has[DestructibleMeshRegistryResource]():
+            app.insert_resource[DestructibleMeshRegistryResource](DestructibleMeshRegistryResource())
 
         if _has_physics_system(app, STAGE_PRE_UPDATE, "flint.physics.pre_sync"):
             return
@@ -3363,9 +3843,13 @@ struct PhysicsPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_cloth = app.world.bit_for[ClothMeshComponent]()
         var b_rope = app.world.bit_for[RopeChainComponent]()
         var b_dest = app.world.bit_for[DestructibleComponent]()
+        var b_tcloth = app.world.bit_for[TearableClothComponent]()
+        var b_trope = app.world.bit_for[TearableRopeComponent]()
+        var b_tet = app.world.bit_for[TetSoftBodyComponent]()
         var all_phys = (
             b_lt.union(b_rb).union(b_col).union(b_jnt)
             .union(b_kcc).union(b_veh).union(b_aero).union(b_cloth).union(b_rope).union(b_dest)
+            .union(b_tcloth).union(b_trope).union(b_tet)
         )
 
         _ = app.add_system(
