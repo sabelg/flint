@@ -23,9 +23,12 @@ from flint.render.octa_impostor import (
     export_impostor_rint_glsl,
     hemi_oct_to_dir,
     hemi_oct_tri_weights,
+    impostor_visbuffer_fragment_shader,
+    impostor_visbuffer_vertex_shader,
     raymarch_octa_impostor,
     stochastic_lod_select,
 )
+from flint.render.spirv_validate import validate_spirv_module
 
 
 def test_hemi_octahedral_bijection_and_barycentric_weights() raises:
@@ -78,6 +81,36 @@ def test_octa_impostor_bake_parallax_raymarch_and_stochastic_lod() raises:
     assert_equal(Int(pngs[1][1]), 80)
     assert_equal(Int(pngs[2][1]), 80)
     assert_true(export_impostor_rint_glsl().find("dirToHemiOct") >= 0)
+
+    # v8-A: verify linear vertex-color baking + 3-ring edge dilation + VisBuffer64 impostor shaders
+    var colored_mesh = sphere(Float32(1.0), 14, True)
+    var nv = len(colored_mesh.positions) // 3
+    colored_mesh.colors = List[UInt8](capacity=nv * 4)
+    for _ in range(nv):
+        colored_mesh.colors.append(UInt8(240))
+        colored_mesh.colors.append(UInt8(40))
+        colored_mesh.colors.append(UInt8(20))
+        colored_mesh.colors.append(UInt8(255))
+    var colored_atlas = bake_octa_impostor_atlas(colored_mesh, 4, 24, "colored_sphere", Vec3(1.0, 1.0, 1.0))
+    var dilated_border_texels = 0
+    var red_dominant_covered = 0
+    var total_px = colored_atlas.atlas_dim * colored_atlas.atlas_dim
+    for i in range(total_px):
+        var alb = colored_atlas.albedo_ao[i]
+        var r = Int((alb >> UInt32(16)) & UInt32(0xFF))
+        var g = Int((alb >> UInt32(8)) & UInt32(0xFF))
+        var cov = Int((colored_atlas.depth_cov[i] >> UInt32(24)) & UInt32(0xFF))
+        if cov > 128 and r > g + 80:
+            red_dominant_covered += 1
+        elif cov == 0 and r > 100 and r > g + 40:
+            dilated_border_texels += 1
+    assert_true(red_dominant_covered > 1000, "Linear vertex-color bake did not modulate impostor albedo")
+    assert_true(dilated_border_texels > 200, "3-ring edge dilation did not populate transparent border texels")
+
+    var vs_rep = validate_spirv_module(impostor_visbuffer_vertex_shader())
+    assert_true(vs_rep.valid, "impostor_visbuffer_vertex_shader SPIR-V invalid")
+    var fs_rep = validate_spirv_module(impostor_visbuffer_fragment_shader())
+    assert_true(fs_rep.valid, "impostor_visbuffer_fragment_shader SPIR-V invalid")
 
 
 def test_fluvial_erosion_and_8_biome_forest_succession() raises:

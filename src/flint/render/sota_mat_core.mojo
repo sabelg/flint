@@ -40,7 +40,12 @@ from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.platform.os import env_value, get_time
 from flint.platform.vulkan import put32, put_float
-from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS
+from flint.render.aaa_bsdf import (
+    AAA_MATERIAL_WORDS,
+    emit_bsdf_eval_ggx_smith_spv,
+    emit_bsdf_pdf_spv,
+    emit_bsdf_sample_spv,
+)
 from flint.render.spirv import AaaSpirvModule
 from flint.render.aaa_visbuffer import emit_vec3_cross, emit_vec3_dot, emit_vec3_normalize
 
@@ -1813,30 +1818,52 @@ def emit_sota_mat_eval_light(
         for k in range(3):
             s.store(res_out[k], s.fmul(s.fmul(tint[k], s.fsub(one, es_v[k])), s.fmul(kt, mul)))
         s.end_if()
-    # Coat on its own normal
+    # Coat on its own normal (unified GGX + height-correlated Smith G2 via `aaa_bsdf.emit_bsdf_eval_ggx_smith_spv`)
     var nl_c = emit_vec3_dot(s, nc[0], nc[1], nc[2], lx, ly, lz)
     s.begin_if(s.logical_and(s.fgt(nl_c, zero), s.fgt(cc, zero)))
     var ndoth_c = s.nmax(zero, emit_vec3_dot(s, nc[0], nc[1], nc[2], h[0], h[1], h[2]))
     var ac = s.nmax(s.float(SOTA_MAT_ALPHA_MIN), s.fmul(rc, rc))
-    var sin_h = s.fsqrt(s.nmax(zero, s.fsub(one, s.fmul(ndoth_c, ndoth_c))))
-    var d_cc = _e_d_aniso(s, ac, ac, zero, sin_h, ndoth_c)
-    var ac2 = s.fmul(ac, ac)
-    var vis_cc = s.fdiv(
-        s.float(0.5),
-        s.nmax(
-            s.float(1e-12),
-            s.fadd(
-                s.fmul(nl_c, s.fsqrt(s.fma(ac2, s.fsub(one, s.fmul(ndotv_c, ndotv_c)), s.fmul(ndotv_c, ndotv_c)))),
-                s.fmul(ndotv_c, s.fsqrt(s.fma(ac2, s.fsub(one, s.fmul(nl_c, nl_c)), s.fmul(nl_c, nl_c)))),
-            ),
-        ),
-    )
+    var cc_lobe = emit_bsdf_eval_ggx_smith_spv(s, ndotv_c, nl_c, ndoth_c, ac)
+    var d_cc = cc_lobe[0]
+    var vis_cc = cc_lobe[1]
     var f_cc = s.fmul(s.fmul(cc, s.fmul(d_cc, vis_cc)), s.fma(s.float(0.96), _e_pow5(s, s.fsub(one, vh)), s.float(0.04)))
     var f_cc_nl = s.fmul(f_cc, nl_c)
     for k in range(3):
         s.store(res_out[k], s.fadd(s.load_f(res_out[k]), f_cc_nl))
     s.end_if()
     return (s.load_f(res_r), s.load_f(res_g), s.load_f(res_b))
+
+
+def emit_sota_mat_bsdf_pdf(
+    mut s: AaaSpirvModule,
+    lb: SotaMatLobesGpu,
+    lx: UInt32,
+    ly: UInt32,
+    lz: UInt32,
+    p_spec: UInt32,
+) -> UInt32:
+    """Unified SPIR-V mixture PDF for `SotaMatLobesGpu`, sharing `aaa_bsdf.emit_bsdf_pdf_spv`."""
+    var n = lb.get3(s, _LB_N)
+    var v = lb.get3(s, _LB_V)
+    var h = emit_vec3_normalize(s, s.fadd(v[0], lx), s.fadd(v[1], ly), s.fadd(v[2], lz))
+    var ndotl = s.nmax(s.float(0.0), emit_vec3_dot(s, n[0], n[1], n[2], lx, ly, lz))
+    var ndotv = lb.get(s, _LB_NDOTV)
+    var ndoth = s.nmax(s.float(0.0), emit_vec3_dot(s, n[0], n[1], n[2], h[0], h[1], h[2]))
+    return emit_bsdf_pdf_spv(s, ndotl, ndotv, ndoth, lb.get(s, _LB_ROUGH), p_spec, lb.get(s, _LB_CC), lb.get(s, _LB_CC_ROUGH))
+
+
+def emit_sota_mat_sample_lobe(
+    mut s: AaaSpirvModule,
+    lb: SotaMatLobesGpu,
+    p_spec: UInt32,
+    u_lobe: UInt32,
+    u1: UInt32,
+    u2: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]:
+    """Unified SPIR-V VNDF/diffuse lobe sampler for `SotaMatLobesGpu`, sharing `aaa_bsdf.emit_bsdf_sample_spv`."""
+    var n = lb.get3(s, _LB_N)
+    var v = lb.get3(s, _LB_V)
+    return emit_bsdf_sample_spv(s, n[0], n[1], n[2], v[0], v[1], v[2], lb.get(s, _LB_ROUGH), p_spec, u_lobe, u1, u2)
 
 
 def emit_sota_mat_wrap(mut s: AaaSpirvModule, lb: SotaMatLobesGpu, lx: UInt32, ly: UInt32, lz: UInt32) -> Tuple[UInt32, UInt32, UInt32]:

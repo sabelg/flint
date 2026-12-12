@@ -155,9 +155,29 @@ def gpu_particles_tile_bins_word_offset(max_pix: Int, num_tiles: Int) -> Int:
     return gpu_particles_tile_counts_word_offset(max_pix) + num_tiles
 
 
+comptime AAA_MAX_RIBBON_CTRL_PTS: Int = 256
+comptime AAA_MAX_MESH_PARTICLES: Int = 256
+comptime AAA_VFX_RIBBON_IND_WORD: Int = 64
+comptime AAA_VFX_MESH_IND_WORD: Int = 72
+comptime AAA_VFX_SUB_RING_WORD: Int = 80
+comptime AAA_VFX_RIBBON_VERTS_WORD: Int = 128
+
+
+@always_inline
+def gpu_particles_ribbon_pts_word_offset(max_pix: Int, num_tiles: Int) -> Int:
+    """Dedicated 8-word/point ribbon control-point slice in `BIND_AAA_OIT_NODES`."""
+    return gpu_particles_tile_bins_word_offset(max_pix, num_tiles) + num_tiles * AAA_MAX_PARTICLES_PER_TILE
+
+
+@always_inline
+def gpu_particles_mesh_insts_word_offset(max_pix: Int, num_tiles: Int) -> Int:
+    """Dedicated 8-word/instance mesh particle slice in `BIND_AAA_OIT_NODES`."""
+    return gpu_particles_ribbon_pts_word_offset(max_pix, num_tiles) + AAA_MAX_RIBBON_CTRL_PTS * 8
+
+
 @always_inline
 def gpu_particles_total_oit_words(max_pix: Int, num_tiles: Int) -> Int:
-    return gpu_particles_tile_bins_word_offset(max_pix, num_tiles) + num_tiles * AAA_MAX_PARTICLES_PER_TILE
+    return gpu_particles_mesh_insts_word_offset(max_pix, num_tiles) + AAA_MAX_MESH_PARTICLES * 8
 
 
 struct AaaParticleEmitter(Copyable, Movable):
@@ -478,15 +498,19 @@ def gpu_particle_clear_tiles_shader() -> List[UInt32]:
 
 def gpu_particle_sim_and_bin_shader() -> List[UInt32]:
     """Pass 1 (`65,536` threads, `group = 64 x 1`, `1024` workgroups):
-    Spawns ring-buffered particles from up to `64` CPU emitters, integrates drag + gravity +
-    3D curl turbulence + wet-road/depth restitution bounce, and bins into `16 x 16` screen tiles!
+    Spawns ring-buffered particles from up to `64` CPU emitters, consumes GPU sub-emitter ring
+    triggers (`BIND_AAA_POST_SCRATCH[sub_ring_off..]`) & indirect ribbon/mesh draw args
+    (`BIND_AAA_POST_SCRATCH[ind_args_off..]`), integrates drag + gravity + 3D curl turbulence +
+    wet-road/depth restitution bounce, and bins into `16 x 16` screen tiles!
     Push[0]=render_w, Push[1]=render_h, Push[2]=dt_sec, Push[3]=emitter_count,
-    Push[4]=emitters_off, Push[5]=pool_off, Push[6]=tile_counts_off, Push[7]=tile_bins_off.
+    Push[4]=emitters_off, Push[5]=pool_off, Push[6]=tile_counts_off, Push[7]=tile_bins_off,
+    Push[8]=sub_ring_off (0=disabled, 80=live), Push[9]=ind_args_off (0=disabled, 64=live).
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=64, group_height=1, push_words=AAA_PUSH_WORDS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_oit = s.buffer(BIND_AAA_OIT_NODES)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
 
     var pid = s.invocation_axis(0)
     s.return_if(s.uge(pid, s.uint(UInt32(AAA_MAX_PARTICLES))))
@@ -499,6 +523,8 @@ def gpu_particle_sim_and_bin_shader() -> List[UInt32]:
     var pool_off = s.push_word(5)
     var counts_off = s.push_word(6)
     var bins_off = s.push_word(7)
+    var sub_ring_off = s.push_word(8)
+    var ind_args_off = s.push_word(9)
 
     var frame_idx = s.load_word(b_globals, s.uint(100))
     var p_off = s.iadd(pool_off, s.imul(pid, s.uint(UInt32(AAA_PARTICLE_WORDS))))
@@ -582,21 +608,111 @@ def gpu_particle_sim_and_bin_shader() -> List[UInt32]:
     s.store_word(b_oit, s.iadd(p_off, s.uint(12)), s.pack_f16x2(ecr, ecg))
     s.store_word(b_oit, s.iadd(p_off, s.uint(13)), s.pack_f16x2(ecb, esz))
     s.store_word(b_oit, s.iadd(p_off, s.uint(14)), s.pack_f16x2(s.load_float(b_oit, s.iadd(e_off, s.uint(20))), s.load_float(b_oit, s.iadd(e_off, s.uint(21)))))
-    # Decode emitter word 23 (`pack_vfx_emitter_v6_word`: carrier, topology, flipbook cols/rows, tex_slot)
+    # Pack particle word 15 keeping exact `pack_vfx_emitter_v6_word` bit offsets:
+    #   bits 0..5   = particle flags (`fl_w22 & 0x3F`)
+    #   bits 6..9   = `flipbook_cols - 1`
+    #   bits 10..13 = `flipbook_rows - 1`
+    #   bits 14..27 = `flipbook_tex_slot` (full 14 bits unmasked, `0x3FFF` = none)
+    #   bits 28..31 = carrier / sub-emitter / mesh flags from `v6_w23`
     var fl_w22 = s.bit_and(s.load_word(b_oit, s.iadd(e_off, s.uint(22))), s.uint(0x3F))
     var v6_w23 = s.load_word(b_oit, s.iadd(e_off, s.uint(23)))
-    var p_w15 = s.bit_or(fl_w22, s.shl(s.bit_and(v6_w23, s.uint(0x03FFFFFF)), s.uint(6)))
+    var p_w15 = s.bit_or(fl_w22, s.bit_and(v6_w23, s.uint(0xFFFFFFC0)))
     s.store_word(b_oit, s.iadd(p_off, s.uint(15)), p_w15)
     s.end_if()
 
     s.store(ei_v, s.iadd(ei, s.uint(1)))
     s.end_loop()
 
+    # 1b. Consume GPU Sub-Emitter Ring Triggers (`BIND_AAA_POST_SCRATCH[sub_ring_off..]`)
+    # Top 512 ring slots (`pid in [65024..65535]`, 8 child particles per trigger * 64 triggers)
+    s.begin_if(s.logical_and(s.ine(sub_ring_off, s.uint(0)), s.uge(pid, s.uint(65024))))
+    var sub_cnt = s.umin(s.load_word(b_post, sub_ring_off), s.uint(64))
+    var trig_i = s.shr(s.isub(pid, s.uint(65024)), s.uint(3))
+    s.begin_if(s.ult(trig_i, sub_cnt))
+    var rbase = s.iadd(sub_ring_off, s.iadd(s.uint(4), s.imul(trig_i, s.uint(4))))
+    var sox = s.load_float(b_post, rbase)
+    var soy = s.load_float(b_post, s.iadd(rbase, s.uint(1)))
+    var soz = s.load_float(b_post, s.iadd(rbase, s.uint(2)))
+    var sseed = s.bit_xor(s.imul(pid, s.uint(2654435761)), s.imul(s.iadd(frame_idx, s.uint(1)), s.uint(2246822519)))
+    var sr0 = _emit_pcg_f01(s, sseed)
+    var sr1 = _emit_pcg_f01(s, sr0[0])
+    var sr2 = _emit_pcg_f01(s, sr1[0])
+    var sz_s = s.fma(sr0[1], s.float(2.0), s.float(-1.0))
+    var sphi = s.fmul(sr1[1], s.float(6.2831853))
+    var srxy = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fmul(sz_s, sz_s))))
+    var sspd = s.fma(sr2[1], s.float(2.4), s.float(0.9))
+    s.store_float(b_oit, p_off, sox)
+    s.store_float(b_oit, s.iadd(p_off, s.uint(1)), soy)
+    s.store_float(b_oit, s.iadd(p_off, s.uint(2)), soz)
+    s.store_float(b_oit, s.iadd(p_off, s.uint(3)), s.fmul(s.fmul(srxy, s.fcos(sphi)), sspd))
+    s.store_float(b_oit, s.iadd(p_off, s.uint(4)), s.fma(sz_s, sspd, s.float(1.2)))
+    s.store_float(b_oit, s.iadd(p_off, s.uint(5)), s.fmul(s.fmul(srxy, s.fsin(sphi)), sspd))
+    s.store_float(b_oit, s.iadd(p_off, s.uint(6)), s.float(0.0))
+    s.store_float(b_oit, s.iadd(p_off, s.uint(7)), s.fma(sr2[1], s.float(0.25), s.float(0.30)))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(8)), s.pack_f16x2(s.float(1.0), s.float(0.65)))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(9)), s.pack_f16x2(s.float(0.25), s.float(0.06)))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(10)), s.pack_f16x2(s.float(0.85), s.float(1.2)))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(11)), s.uint(PARTICLE_GENERIC))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(12)), s.pack_f16x2(s.float(1.0), s.float(0.25)))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(13)), s.pack_f16x2(s.float(0.05), s.float(0.015)))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(14)), s.pack_f16x2(s.float(0.95), s.float(0.0)))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(15)), s.uint(PARTICLE_FLAG_ADDITIVE | PARTICLE_FLAG_STRETCH))
+    s.end_if()
+    s.end_if()
+
+    # 1c. Consume GPU Indirect Draw Args (`BIND_AAA_POST_SCRATCH[ind_args_off..]`) from ribbon/mesh passes:
+    # Mirror active ribbon strip vertices (`b_post[128 + seg*16]`) into particle pool slice `[64768..65023]`
+    s.begin_if(s.logical_and(s.ine(ind_args_off, s.uint(0)), s.logical_and(s.uge(pid, s.uint(64768)), s.ult(pid, s.uint(65024)))))
+    var rib_verts = s.load_word(b_post, ind_args_off)
+    var rib_pts = s.umin(s.shr(rib_verts, s.uint(1)), s.uint(256))
+    var r_idx = s.isub(pid, s.uint(64768))
+    s.begin_if(s.ult(r_idx, rib_pts))
+    var rv_off = s.iadd(s.uint(UInt32(AAA_VFX_RIBBON_VERTS_WORD)), s.imul(r_idx, s.uint(16)))
+    var r0x = s.load_float(b_post, rv_off)
+    var r0y = s.load_float(b_post, s.iadd(rv_off, s.uint(1)))
+    var r0z = s.load_float(b_post, s.iadd(rv_off, s.uint(2)))
+    var r1x = s.load_float(b_post, s.iadd(rv_off, s.uint(8)))
+    var r1y = s.load_float(b_post, s.iadd(rv_off, s.uint(9)))
+    var r1z = s.load_float(b_post, s.iadd(rv_off, s.uint(10)))
+    var rmx = s.fmul(s.fadd(r0x, r1x), s.float(0.5))
+    var rmy = s.fmul(s.fadd(r0y, r1y), s.float(0.5))
+    var rmz = s.fmul(s.fadd(r0z, r1z), s.float(0.5))
+    var ddx = s.fsub(r1x, r0x); var ddy = s.fsub(r1y, r0y); var ddz = s.fsub(r1z, r0z)
+    var r_rad = s.nmax(s.float(0.02), s.fmul(s.fsqrt(s.fma(ddx, ddx, s.fma(ddy, ddy, s.fmul(ddz, ddz)))), s.float(0.5)))
+    s.store_float(b_oit, p_off, rmx)
+    s.store_float(b_oit, s.iadd(p_off, s.uint(1)), rmy)
+    s.store_float(b_oit, s.iadd(p_off, s.uint(2)), rmz)
+    s.store_float(b_oit, s.iadd(p_off, s.uint(3)), s.float(0.0))
+    s.store_float(b_oit, s.iadd(p_off, s.uint(4)), s.float(0.0))
+    s.store_float(b_oit, s.iadd(p_off, s.uint(5)), s.float(0.0))
+    s.store_float(b_oit, s.iadd(p_off, s.uint(6)), s.float(0.0))
+    s.store_float(b_oit, s.iadd(p_off, s.uint(7)), s.fmul(dt, s.float(1.5)))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(8)), s.pack_f16x2(s.float(1.0), s.float(0.85)))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(9)), s.pack_f16x2(s.float(0.55), r_rad))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(10)), s.pack_f16x2(s.float(0.0), s.float(0.0)))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(11)), s.uint(PARTICLE_GENERIC))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(12)), s.pack_f16x2(s.float(1.0), s.float(0.55)))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(13)), s.pack_f16x2(s.float(0.25), r_rad))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(14)), s.pack_f16x2(s.float(0.85), s.float(0.0)))
+    s.store_word(b_oit, s.iadd(p_off, s.uint(15)), s.uint(PARTICLE_FLAG_ADDITIVE))
+    s.end_if()
+    s.end_if()
+
     # 2. Simulate active particles (`lifetime > 0 && age < lifetime`)
     var life = s.load_float(b_oit, s.iadd(p_off, s.uint(7)))
     s.return_if(s.fle(life, s.float(1e-4)))
     var age = s.fadd(s.load_float(b_oit, s.iadd(p_off, s.uint(6))), dt)
     s.begin_if(s.fge(age, life))
+    # Emit GPU sub-emitter death trigger when `PARTICLE_FLAG_SUB_EMITTER` is set
+    var d_w15 = s.load_word(b_oit, s.iadd(p_off, s.uint(15)))
+    s.begin_if(s.logical_and(s.ine(sub_ring_off, s.uint(0)), s.ine(s.bit_and(d_w15, s.uint(PARTICLE_FLAG_SUB_EMITTER)), s.uint(0))))
+    var d_tkt = s.umod(s.atomic_add_word(b_post, sub_ring_off, s.uint(1)), s.uint(64))
+    var d_rb = s.iadd(sub_ring_off, s.iadd(s.uint(4), s.imul(d_tkt, s.uint(4))))
+    s.store_float(b_post, d_rb, s.load_float(b_oit, p_off))
+    s.store_float(b_post, s.iadd(d_rb, s.uint(1)), s.load_float(b_oit, s.iadd(p_off, s.uint(1))))
+    s.store_float(b_post, s.iadd(d_rb, s.uint(2)), s.load_float(b_oit, s.iadd(p_off, s.uint(2))))
+    s.store_word(b_post, s.iadd(d_rb, s.uint(3)), pid)
+    s.end_if()
     s.store_float(b_oit, s.iadd(p_off, s.uint(7)), s.float(0.0))
     s.end_if()
     s.return_if(s.fge(age, life))
@@ -1396,14 +1512,17 @@ def gpu_vfx_mesh_instance_sim_shader() -> List[UInt32]:
 
 def gpu_particle_tile_sorted_flipbook_shader() -> List[UInt32]:
     """SPIR-V 1.5 compute shader on unified `BIND_AAA_*` / `AAA_PUSH_WORDS` layout: per-tile depth-sorted
-    particle compositor with bindless sub-UV flipbook frame lookup and front-to-back transmittance early-out.
+    particle compositor with exact `6/10/14` bit-offset bindless flipbook decoding, particle-space quad
+    UVs, depth-testing against `b_hdr[+3]`, and front-to-back transmittance early-out.
     Bindings:
+      `BIND_AAA_GLOBALS`      = camera basis (`[32..46]`)
       `BIND_AAA_OIT_NODES`    = particle pool (`push[3]`), tile counts (`push[4]`), tile bins (`push[5]`)
       `BIND_AAA_HDR_OUT`      = `8` f32 words/pixel
       `BIND_AAA_BINDLESS_TEX` = `sampler2D[AAA_MAX_BINDLESS]`
     Push[0]=width, Push[1]=height, Push[2]=tiles_x, Push[3]=pool_off, Push[4]=t_cnt_off, Push[5]=t_bin_off.
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=16, group_height=16, push_words=AAA_PUSH_WORDS, enable_bindless=True)
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_oit = s.buffer(BIND_AAA_OIT_NODES)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
@@ -1423,11 +1542,30 @@ def gpu_particle_tile_sorted_flipbook_shader() -> List[UInt32]:
     var t_cnt = s.umin(raw_cnt, s.uint(UInt32(AAA_MAX_PARTICLES_PER_TILE)))
     s.return_if(s.ieq(t_cnt, s.uint(0)))
 
+    var fw = s.float_from_uint(w)
+    var fh = s.float_from_uint(h)
+    var cam_x = s.load_float(b_globals, s.uint(32))
+    var cam_y = s.load_float(b_globals, s.uint(33))
+    var cam_z = s.load_float(b_globals, s.uint(34))
+    var near_z = s.nmax(s.float(0.10), s.load_float(b_globals, s.uint(35)))
+    var fwd_x = s.load_float(b_globals, s.uint(36))
+    var fwd_y = s.load_float(b_globals, s.uint(37))
+    var fwd_z = s.load_float(b_globals, s.uint(38))
+    var tan_x = s.nmax(s.float(0.1), s.load_float(b_globals, s.uint(39)))
+    var rgt_x = s.load_float(b_globals, s.uint(40))
+    var rgt_y = s.load_float(b_globals, s.uint(41))
+    var rgt_z = s.load_float(b_globals, s.uint(42))
+    var tan_y = s.nmax(s.float(0.1), s.load_float(b_globals, s.uint(43)))
+    var up_x = s.load_float(b_globals, s.uint(44))
+    var up_y = s.load_float(b_globals, s.uint(45))
+    var up_z = s.load_float(b_globals, s.uint(46))
+
     var bin_base = s.iadd(t_bin_off, s.imul(tile_id, s.uint(UInt32(AAA_MAX_PARTICLES_PER_TILE))))
     var fpx = s.fadd(s.float_from_uint(px), s.float(0.5))
     var fpy = s.fadd(s.float_from_uint(py), s.float(0.5))
     var pix = s.iadd(s.imul(py, w), px)
     var hb = s.imul(pix, s.uint(8))
+    var z_surf = s.load_float(b_hdr, s.iadd(hb, s.uint(3)))
     var acc_r = s.fvar(s.float(0.0))
     var acc_g = s.fvar(s.float(0.0))
     var acc_b = s.fvar(s.float(0.0))
@@ -1445,29 +1583,65 @@ def gpu_particle_tile_sorted_flipbook_shader() -> List[UInt32]:
     var w15 = s.load_word(b_oit, s.iadd(pb, s.uint(15)))
     var has_fb = s.ine(s.bit_and(w15, s.uint(PARTICLE_FLAG_FLIPBOOK)), s.uint(0))
     s.begin_if(has_fb)
-    var v6_w = s.shr(w15, s.uint(6))
-    var fb_cols = s.iadd(s.bit_and(s.shr(v6_w, s.uint(8)), s.uint(0xF)), s.uint(1))
-    var fb_rows = s.iadd(s.bit_and(s.shr(v6_w, s.uint(12)), s.uint(0xF)), s.uint(1))
-    var fb_slot = s.bit_and(s.shr(v6_w, s.uint(16)), s.uint(0x3FF))
-    s.begin_if(s.ult(fb_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
+    # Exact bit offsets matching `pack_vfx_emitter_v6_word`: cols at 6, rows at 10, unmasked 14-bit slot at 14
+    var fb_cols = s.iadd(s.bit_and(s.shr(w15, s.uint(6)), s.uint(0xF)), s.uint(1))
+    var fb_rows = s.iadd(s.bit_and(s.shr(w15, s.uint(10)), s.uint(0xF)), s.uint(1))
+    var fb_slot = s.bit_and(s.shr(w15, s.uint(14)), s.uint(0x3FFF))
+    var valid_slot = s.logical_and(
+        s.ine(fb_slot, s.uint(0x3FFF)),
+        s.ult(fb_slot, s.uint(UInt32(AAA_MAX_BINDLESS))),
+    )
+    s.begin_if(valid_slot)
+    var pwx = s.load_float(b_oit, pb)
+    var pwy = s.load_float(b_oit, s.iadd(pb, s.uint(1)))
+    var pwz = s.load_float(b_oit, s.iadd(pb, s.uint(2)))
     var age = s.load_float(b_oit, s.iadd(pb, s.uint(6)))
     var life = s.nmax(s.float(1e-4), s.load_float(b_oit, s.iadd(pb, s.uint(7))))
     var age_n = s.nclamp(s.fdiv(age, life), s.float(0.0), s.float(0.9999))
+    var c0 = s.unpack_f16x2(s.load_word(b_oit, s.iadd(pb, s.uint(8))))
+    var c1 = s.unpack_f16x2(s.load_word(b_oit, s.iadd(pb, s.uint(9))))
+    var e1 = s.unpack_f16x2(s.load_word(b_oit, s.iadd(pb, s.uint(13))))
+    var eff_rad_m = s.fma(s.fsub(e1[1], c1[1]), age_n, c1[1])
+
+    # Project particle center & radius to screen space for true particle-space quad UVs
+    var rx_p = s.fsub(pwx, cam_x)
+    var ry_p = s.fsub(pwy, cam_y)
+    var rz_p = s.fsub(pwz, cam_z)
+    var vz_p = emit_vec3_dot(s, rx_p, ry_p, rz_p, fwd_x, fwd_y, fwd_z)
+    var in_front = s.logical_and(s.fgt(vz_p, near_z), s.flt(vz_p, s.fadd(z_surf, s.float(0.20))))
+    s.begin_if(in_front)
+    var vx_p = emit_vec3_dot(s, rx_p, ry_p, rz_p, rgt_x, rgt_y, rgt_z)
+    var vy_p = emit_vec3_dot(s, rx_p, ry_p, rz_p, up_x, up_y, up_z)
+    var pscale = emit_projection_scale(s, b_globals, vz_p)
+    var cx_s = s.fmul(s.fma(s.fdiv(vx_p, s.fmul(pscale, tan_x)), s.float(0.5), s.float(0.5)), fw)
+    var cy_s = s.fmul(s.fma(s.fneg(s.fdiv(vy_p, s.fmul(pscale, tan_y))), s.float(0.5), s.float(0.5)), fh)
+    var px_per_m = s.fdiv(fh, s.nmax(s.float(0.05), s.fmul(s.float(2.0), s.fmul(pscale, tan_y))))
+    var rad_px = s.nclamp(s.fmul(eff_rad_m, px_per_m), s.float(1.5), s.float(128.0))
+    var inv_diam = s.fdiv(s.float(0.5), rad_px)
+    var lu = s.fma(s.fsub(fpx, cx_s), inv_diam, s.float(0.5))
+    var lv = s.fma(s.fsub(fpy, cy_s), inv_diam, s.float(0.5))
+    var inside_quad = s.logical_and(
+        s.logical_and(s.fge(lu, s.float(0.0)), s.fle(lu, s.float(1.0))),
+        s.logical_and(s.fge(lv, s.float(0.0)), s.fle(lv, s.float(1.0))),
+    )
+    s.begin_if(inside_quad)
     var fb_tot = s.imul(fb_cols, fb_rows)
     var frame_i = s.umin(s.isub(fb_tot, s.uint(1)), s.saturate_uint(s.fmul(age_n, s.float_from_uint(fb_tot))))
     var f_col = s.umod(frame_i, fb_cols)
     var f_row = s.udiv(frame_i, fb_cols)
-    var lu = s.fract(s.fmul(fpx, s.float(0.0625)))
-    var lv = s.fract(s.fmul(fpy, s.float(0.0625)))
     var au = s.fdiv(s.fadd(s.float_from_uint(f_col), lu), s.float_from_uint(fb_cols))
     var av = s.fdiv(s.fadd(s.float_from_uint(f_row), lv), s.float_from_uint(fb_rows))
     var tex_s = s.sample_bindless_lod(bindless_arr, fb_slot, s.vec2(au, av), s.float(0.0))
-    var pa = s.nclamp(s.fmul(s.extract_f(tex_s, 3), s.float(0.5)), s.float(0.0), s.float(1.0))
+    var al_p = s.unpack_f16x2(s.load_word(b_oit, s.iadd(pb, s.uint(14))))
+    var alpha_life = s.fma(s.fsub(al_p[1], al_p[0]), age_n, al_p[0])
+    var pa = s.nclamp(s.fmul(s.extract_f(tex_s, 3), alpha_life), s.float(0.0), s.float(1.0))
     var wt = s.fmul(t_cur, pa)
-    s.store(acc_r, s.fma(wt, s.extract_f(tex_s, 0), s.load_f(acc_r)))
-    s.store(acc_g, s.fma(wt, s.extract_f(tex_s, 1), s.load_f(acc_g)))
-    s.store(acc_b, s.fma(wt, s.extract_f(tex_s, 2), s.load_f(acc_b)))
+    s.store(acc_r, s.fma(wt, s.fmul(s.extract_f(tex_s, 0), c0[0]), s.load_f(acc_r)))
+    s.store(acc_g, s.fma(wt, s.fmul(s.extract_f(tex_s, 1), c0[1]), s.load_f(acc_g)))
+    s.store(acc_b, s.fma(wt, s.fmul(s.extract_f(tex_s, 2), c1[0]), s.load_f(acc_b)))
     s.store(trans, s.fmul(t_cur, s.fsub(s.float(1.0), pa)))
+    s.end_if()
+    s.end_if()
     s.end_if()
     s.end_if()
     s.store(idx, s.iadd(cur, s.uint(1)))

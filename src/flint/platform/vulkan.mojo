@@ -144,6 +144,7 @@ comptime DEVICE_TYPE_DISCRETE: UInt32 = 2
 comptime DEVICE_TYPE_VIRTUAL: UInt32 = 3
 comptime QUEUE_GRAPHICS: UInt32 = 1
 comptime QUEUE_COMPUTE: UInt32 = 2
+comptime QUEUE_TRANSFER: UInt32 = 4
 comptime MEMORY_DEVICE_LOCAL: UInt32 = 1
 comptime MEMORY_HOST_VISIBLE: UInt32 = 2
 comptime MEMORY_HOST_COHERENT: UInt32 = 4
@@ -386,10 +387,16 @@ comptime GEOMETRY_TYPE_TRIANGLES_KHR: UInt32 = 0
 comptime GEOMETRY_TYPE_INSTANCES_KHR: UInt32 = 2
 comptime GEOMETRY_OPAQUE_BIT_KHR: UInt32 = 1
 comptime BUILD_AS_ALLOW_UPDATE_KHR: UInt32 = 1
+comptime BUILD_AS_ALLOW_COMPACTION_KHR: UInt32 = 2
 comptime BUILD_AS_PREFER_FAST_TRACE_KHR: UInt32 = 4
+comptime BUILD_AS_PREFER_FAST_BUILD_KHR: UInt32 = 8
 comptime BUILD_AS_MODE_BUILD_KHR: UInt32 = 0
 comptime BUILD_AS_MODE_UPDATE_KHR: UInt32 = 1
 comptime BUILD_AS_TYPE_DEVICE_KHR: Int = 1
+comptime COPY_AS_MODE_CLONE_KHR: UInt32 = 0
+comptime COPY_AS_MODE_COMPACT_KHR: UInt32 = 1
+comptime QUERY_TYPE_AS_COMPACTED_SIZE_KHR: UInt32 = 1000150000
+comptime TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR: UInt32 = 1000150010
 comptime INDEX_TYPE_UINT32: UInt32 = 1
 
 
@@ -1519,6 +1526,7 @@ struct VulkanGpu(Movable):
     var has_xlib_surface: Bool
     var has_win32_surface: Bool
     var has_metal_surface: Bool
+    var has_android_surface: Bool
     var has_swapchain_colorspace: Bool
     var has_display_surface: Bool  # VK_KHR_display + VK_EXT_acquire_drm_display: present with no compositor
     var display: Int  # the VkDisplayKHR taken from a KMS connector, released with the swapchain
@@ -1547,6 +1555,13 @@ struct VulkanGpu(Movable):
     var side_timeline: Int
     var side_next: UInt64
     var side_pool: Int
+    # Dedicated DMA transfer queue (`VK_QUEUE_TRANSFER_BIT` without graphics/compute) for async uploads.
+    var transfer_family: UInt32
+    var transfer_index: Int
+    var transfer_queue: Int
+    var transfer_timeline: Int
+    var transfer_next: UInt64
+    var transfer_pool: Int
     var next_signal: UInt64
     var command_pool: Int
     var command_buffers: List[Int]
@@ -1676,6 +1691,7 @@ struct VulkanGpu(Movable):
         self.has_xlib_surface = False
         self.has_win32_surface = False
         self.has_metal_surface = False
+        self.has_android_surface = False
         self.has_swapchain_colorspace = False
         self.api_version = API_VERSION_1_2
         self.has_vulkan_13 = False
@@ -1699,6 +1715,12 @@ struct VulkanGpu(Movable):
         self.side_timeline = 0
         self.side_next = 1
         self.side_pool = 0
+        self.transfer_family = 0
+        self.transfer_index = -1
+        self.transfer_queue = 0
+        self.transfer_timeline = 0
+        self.transfer_next = 1
+        self.transfer_pool = 0
         self.next_signal = 1
         self.command_pool = 0
         self.command_buffers = List[Int]()
@@ -1805,6 +1827,7 @@ struct VulkanGpu(Movable):
         self.has_xlib_surface = existing.has_xlib_surface
         self.has_win32_surface = existing.has_win32_surface
         self.has_metal_surface = existing.has_metal_surface
+        self.has_android_surface = existing.has_android_surface
         self.has_swapchain_colorspace = existing.has_swapchain_colorspace
         self.has_display_surface = existing.has_display_surface
         self.display = existing.display
@@ -1830,6 +1853,12 @@ struct VulkanGpu(Movable):
         self.side_timeline = existing.side_timeline
         self.side_next = existing.side_next
         self.side_pool = existing.side_pool
+        self.transfer_family = existing.transfer_family
+        self.transfer_index = existing.transfer_index
+        self.transfer_queue = existing.transfer_queue
+        self.transfer_timeline = existing.transfer_timeline
+        self.transfer_next = existing.transfer_next
+        self.transfer_pool = existing.transfer_pool
         self.next_signal = existing.next_signal
         self.command_pool = existing.command_pool
         self.query_pool = existing.query_pool
@@ -1909,6 +1938,9 @@ struct VulkanGpu(Movable):
         existing.side_queue = 0
         existing.side_timeline = 0
         existing.side_pool = 0
+        existing.transfer_queue = 0
+        existing.transfer_timeline = 0
+        existing.transfer_pool = 0
         existing.command_pool = 0
         existing.query_pool = 0
         existing.descriptor_layout = 0
@@ -2425,6 +2457,7 @@ struct VulkanGpu(Movable):
             "VK_KHR_xlib_surface",
             "VK_KHR_win32_surface",
             "VK_EXT_metal_surface",
+            "VK_KHR_android_surface",
             "VK_EXT_swapchain_colorspace",
         ]:
             if String(wanted) in offered:
@@ -2435,6 +2468,7 @@ struct VulkanGpu(Movable):
         var has_xlib = False
         var has_win32 = False
         var has_metal = False
+        var has_android = False
         var has_cs = False
         for ext in extensions:
             if ext == "VK_KHR_surface":
@@ -2449,6 +2483,8 @@ struct VulkanGpu(Movable):
                 has_win32 = True
             elif ext == "VK_EXT_metal_surface":
                 has_metal = True
+            elif ext == "VK_KHR_android_surface":
+                has_android = True
             elif ext == "VK_EXT_swapchain_colorspace":
                 has_cs = True
         self.has_wayland_surface = has_surf and has_wl
@@ -2456,6 +2492,7 @@ struct VulkanGpu(Movable):
         self.has_xlib_surface = has_surf and has_xlib
         self.has_win32_surface = has_surf and has_win32
         self.has_metal_surface = has_surf and has_metal
+        self.has_android_surface = has_surf and has_android
         self.has_swapchain_colorspace = has_surf and has_cs
         # Presenting straight to a KMS connector (platform/kms.mojo, GPU mode): all three or none.
         if has_surf and "VK_KHR_display" in offered and "VK_EXT_direct_mode_display" in offered and "VK_EXT_acquire_drm_display" in offered:
@@ -2584,9 +2621,22 @@ struct VulkanGpu(Movable):
             if (flags & QUEUE_COMPUTE) != 0 and (flags & QUEUE_GRAPHICS) == 0 and get32(families + index * 24 + 4) > 0:
                 self.side_family = UInt32(index)
                 self.side_index = 0
-                return True
-        if get32(families + Int(self.family) * 24 + 4) >= 2:
+                break
+        if self.side_index < 0 and get32(families + Int(self.family) * 24 + 4) >= 2:
             self.side_index = 1
+        # Dedicated DMA transfer queue (`VK_QUEUE_TRANSFER_BIT` without graphics/compute) for async uploads.
+        self.transfer_family = self.family
+        self.transfer_index = -1
+        for index in range(count):
+            var flags = get32(families + index * 24)
+            if (
+                (flags & QUEUE_TRANSFER) != 0
+                and (flags & (QUEUE_GRAPHICS | QUEUE_COMPUTE)) == 0
+                and get32(families + index * 24 + 4) > 0
+            ):
+                self.transfer_family = UInt32(index)
+                self.transfer_index = 0
+                break
         return True
 
     def create_device(mut self) -> Bool:
@@ -2641,16 +2691,31 @@ struct VulkanGpu(Movable):
         put32(priority, 0x3F800000)  # 1.0
         put32(priority + 4, 0x3F800000)
         var separate_side = self.side_index >= 0 and self.side_family != self.family
-        var queue_info = self.scratch(80)
+        var separate_transfer = (
+            self.transfer_index >= 0
+            and self.transfer_family != self.family
+            and (not separate_side or self.transfer_family != self.side_family)
+        )
+        var queue_info = self.scratch(120)
         put32(queue_info, TYPE_DEVICE_QUEUE_CREATE_INFO)
         put32(queue_info + 20, self.family)
         put32(queue_info + 24, UInt32(2) if (self.side_index == 1 and not separate_side) else UInt32(1))
         put64(queue_info + 32, priority)
+        var q_info_count = 1
         if separate_side:
-            put32(queue_info + 40, TYPE_DEVICE_QUEUE_CREATE_INFO)
-            put32(queue_info + 60, self.side_family)
-            put32(queue_info + 64, 1)
-            put64(queue_info + 72, priority)
+            var off = q_info_count * 40
+            put32(queue_info + off, TYPE_DEVICE_QUEUE_CREATE_INFO)
+            put32(queue_info + off + 20, self.side_family)
+            put32(queue_info + off + 24, 1)
+            put64(queue_info + off + 32, priority)
+            q_info_count += 1
+        if separate_transfer:
+            var off = q_info_count * 40
+            put32(queue_info + off, TYPE_DEVICE_QUEUE_CREATE_INFO)
+            put32(queue_info + off + 20, self.transfer_family)
+            put32(queue_info + off + 24, 1)
+            put64(queue_info + off + 32, priority)
+            q_info_count += 1
 
         var pnext_head: Int
         if self.api_version >= API_VERSION_1_3:
@@ -2755,7 +2820,7 @@ struct VulkanGpu(Movable):
         var info = self.scratch(72)
         put32(info, TYPE_DEVICE_CREATE_INFO)
         put64(info + 8, pnext_head)
-        put32(info + 20, UInt32(2) if separate_side else UInt32(1))
+        put32(info + 20, UInt32(q_info_count))
         put64(info + 24, queue_info)
         put32(info + 48, UInt32(len(extensions)))
         put64(info + 56, self.name_list(extensions))
@@ -2775,6 +2840,12 @@ struct VulkanGpu(Movable):
         if self.side_index >= 0:
             _ = call4(get_queue, self.device, Int(self.side_family), self.side_index, slot)
             self.side_queue = get64(slot)
+        self.transfer_queue = self.queue
+        if separate_transfer:
+            _ = call4(get_queue, self.device, Int(self.transfer_family), self.transfer_index, slot)
+            self.transfer_queue = get64(slot)
+        else:
+            self.transfer_index = -1
         if self.has_calibration:
             self.fn_calibrate = self.device_call(calibration)
         return True
@@ -2859,6 +2930,16 @@ struct VulkanGpu(Movable):
                 if not self.check(call4(self.device_call("vkCreateCommandPool"), self.device, pool, 0, slot), "vkCreateCommandPool"):
                     return False
                 self.side_pool = get64(slot)
+        self.transfer_pool = self.command_pool
+        if self.transfer_index >= 0:
+            if not self.check(call4(self.device_call("vkCreateSemaphore"), self.device, info, 0, slot), "vkCreateSemaphore(transfer)"):
+                return False
+            self.transfer_timeline = get64(slot)
+            if self.transfer_family != self.family:
+                put32(pool + 20, self.transfer_family)
+                if not self.check(call4(self.device_call("vkCreateCommandPool"), self.device, pool, 0, slot), "vkCreateCommandPool(transfer)"):
+                    return False
+                self.transfer_pool = get64(slot)
         return True
 
     def allocate_command_buffers(mut self, count: Int) -> Bool:
@@ -2892,6 +2973,122 @@ struct VulkanGpu(Movable):
 
     def has_side_queue(self) -> Bool:
         return self.side_index >= 0
+
+    def has_transfer_queue(self) -> Bool:
+        """True when a dedicated `VK_QUEUE_TRANSFER_BIT` DMA queue & timeline semaphore are available."""
+        return self.transfer_index >= 0 and self.transfer_timeline != 0
+
+    def allocate_transfer_command_buffers(mut self, count: Int) -> Int:
+        """Allocates command buffers from the dedicated `VK_QUEUE_TRANSFER_BIT` pool (or main pool fallback)."""
+        if not self.has_transfer_queue():
+            return self.allocate_extra_command_buffers(count)
+        self.rewind()
+        var info = self.scratch(32)
+        put32(info, TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+        put64(info + 16, self.transfer_pool)
+        put32(info + 28, UInt32(count))
+        var list = self.scratch(count * 8)
+        if not self.check(call3(self.device_call("vkAllocateCommandBuffers"), self.device, info, list), "vkAllocateCommandBuffers(transfer)"):
+            return -1
+        var first = len(self.command_buffers)
+        for index in range(count):
+            self.command_buffers.append(get64(list + index * 8))
+        return first
+
+    def transfer_timeline_value(mut self) -> UInt64:
+        """Non-blocking query of the completed DMA transfer queue timeline value."""
+        if not self.has_transfer_queue():
+            return self.timeline_value()
+        if self.device == 0 or self.robust.device_lost:
+            return 0
+        var saved = self.mark()
+        var slot = self.scratch(8)
+        var rc = call3(self.device_call("vkGetSemaphoreCounterValue"), self.device, self.transfer_timeline, slot)
+        var val = UInt64(get64(slot)) if rc == SUCCESS else UInt64(0)
+        self.reset_to(saved)
+        return val
+
+    def submit_transfer(
+        mut self,
+        frame: Int,
+        wait_semaphore: Int = 0,
+        wait_value: UInt64 = 0,
+        wait_stage: Int = PIPELINE_TRANSFER,
+    ) -> UInt64:
+        """Submits `command_buffers[frame]` on the dedicated `VK_QUEUE_TRANSFER_BIT` queue with timeline signaling."""
+        if not self.has_transfer_queue():
+            if wait_semaphore != 0:
+                return self.submit_with_wait(frame, wait_semaphore, wait_value, wait_stage)
+            return self.submit(frame)
+        if self._submit_blocked():
+            return 0
+        if not self.check(call1(self.fn_end_commands, self.command_buffers[frame]), "vkEndCommandBuffer(transfer)"):
+            return 0
+        var value = self.transfer_next
+        if self.has_sync2 and self.fn_queue_submit2 != 0:
+            var ws = List[VkSubmit2SemaphoreDesc]()
+            if wait_semaphore != 0:
+                ws.append(VkSubmit2SemaphoreDesc(wait_semaphore, wait_value, wait_stage, 0))
+            var ss = List[VkSubmit2SemaphoreDesc]()
+            ss.append(VkSubmit2SemaphoreDesc(self.transfer_timeline, value, PIPELINE_TRANSFER, 0))
+            if not self._queue_submit2_impl(self.transfer_queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2(transfer)"):
+                return 0
+            self.transfer_next += 1
+            return value
+        self.rewind()
+        var commands = self.scratch(8)
+        put64(commands, self.command_buffers[frame])
+        var semaphores = self.scratch(8)
+        put64(semaphores, self.transfer_timeline)
+        var values = self.scratch(8)
+        put64(values, Int(value))
+        var timeline = self.scratch(48)
+        put32(timeline, TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
+        put32(timeline + 32, 1)
+        put64(timeline + 40, values)
+        var info = self.scratch(72)
+        put32(info, TYPE_SUBMIT_INFO)
+        put64(info + 8, timeline)
+        if wait_semaphore != 0:
+            var waits = self.scratch(8)
+            put64(waits, wait_semaphore)
+            var stages = self.scratch(8)
+            put32(stages, UInt32(wait_stage))
+            var wait_vals = self.scratch(8)
+            put64(wait_vals, Int(wait_value))
+            put32(timeline + 16, 1)
+            put64(timeline + 24, wait_vals)
+            put32(info + 16, 1)
+            put64(info + 24, waits)
+            put64(info + 32, stages)
+        put32(info + 40, 1)
+        put64(info + 48, commands)
+        put32(info + 56, 1)
+        put64(info + 64, semaphores)
+        if not self.check(call4(self.fn_queue_submit, self.transfer_queue, 1, info, 0), "vkQueueSubmit(transfer)"):
+            return 0
+        self.transfer_next += 1
+        return value
+
+    def wait_transfer(mut self, fence: UInt64) -> Bool:
+        if not self.has_transfer_queue():
+            return self.wait(fence)
+        if self.robust.device_lost:
+            return self.fail("the Vulkan device is lost; wait_transfer refused")
+        self.rewind()
+        var semaphores = self.scratch(8)
+        put64(semaphores, self.transfer_timeline)
+        var values = self.scratch(8)
+        put64(values, Int(fence))
+        var info = self.scratch(40)
+        put32(info, TYPE_SEMAPHORE_WAIT_INFO)
+        put32(info + 20, 1)
+        put64(info + 24, semaphores)
+        put64(info + 32, values)
+        var result = call3(self.fn_wait_semaphores, self.device, info, WAIT_TIMEOUT_NS)
+        if result == TIMEOUT:
+            return self.fail("transfer queue wait timed out")
+        return self.check(result, "vkWaitSemaphores(transfer)")
 
     def _queue_submit2_impl(
         mut self,
@@ -5097,6 +5294,12 @@ struct VulkanGpu(Movable):
                 _ = call3(self.device_call("vkDestroyDescriptorSetLayout"), self.device, self.descriptor_layout, 0)
             if self.query_pool != 0:
                 _ = call3(self.device_call("vkDestroyQueryPool"), self.device, self.query_pool, 0)
+            if self.transfer_pool != 0 and self.transfer_pool != self.command_pool and self.transfer_pool != self.side_pool:
+                _ = call3(self.device_call("vkDestroyCommandPool"), self.device, self.transfer_pool, 0)
+            self.transfer_pool = 0
+            if self.transfer_timeline != 0:
+                _ = call3(self.device_call("vkDestroySemaphore"), self.device, self.transfer_timeline, 0)
+            self.transfer_timeline = 0
             if self.side_pool != 0 and self.side_pool != self.command_pool:
                 _ = call3(self.device_call("vkDestroyCommandPool"), self.device, self.side_pool, 0)
             self.side_pool = 0
@@ -6762,11 +6965,16 @@ struct VulkanGpu(Movable):
         triangle_count: Int,
         mut scratch_out: GpuBuffer,
         allow_update: Bool = False,
+        allow_compaction: Bool = False,
     ) -> VulkanAccelStruct:
         var out = VulkanAccelStruct()
         if not self.has_ray_query or triangle_count <= 0:
             return out^
-        var as_flags = BUILD_AS_PREFER_FAST_TRACE_KHR | (BUILD_AS_ALLOW_UPDATE_KHR if allow_update else UInt32(0))
+        var as_flags = (
+            BUILD_AS_PREFER_FAST_TRACE_KHR
+            | (BUILD_AS_ALLOW_UPDATE_KHR if allow_update else UInt32(0))
+            | (BUILD_AS_ALLOW_COMPACTION_KHR if allow_compaction else UInt32(0))
+        )
         self.rewind()
         var geom = self.scratch(96)
         put32(geom, TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR)
@@ -6877,6 +7085,116 @@ struct VulkanGpu(Movable):
             out.ctrl_ptr = self.ctrl_ptr
         return out^
 
+    def create_as_compacted_size_query_pool(mut self, count: Int) -> Int:
+        """Creates a `VkQueryPool` for `VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR`."""
+        if not self.has_ray_query or self.device == 0 or count <= 0:
+            return 0
+        self.rewind()
+        var info = self.scratch(32)
+        put32(info, TYPE_QUERY_POOL_CREATE_INFO)
+        put32(info + 20, QUERY_TYPE_AS_COMPACTED_SIZE_KHR)
+        put32(info + 24, UInt32(count))
+        var slot = self.scratch(8)
+        if not self.check(call4(self.device_call("vkCreateQueryPool"), self.device, info, 0, slot), "vkCreateQueryPool(AS-compact)"):
+            return 0
+        return get64(slot)
+
+    def destroy_query_pool_handle(mut self, query_pool: Int):
+        if self.device != 0 and query_pool != 0:
+            _ = call3(self.device_call("vkDestroyQueryPool"), self.device, query_pool, 0)
+
+    def cmd_write_as_compacted_size(
+        mut self,
+        frame: Int,
+        accel: VulkanAccelStruct,
+        query_pool: Int,
+        query_index: Int,
+    ):
+        """Records `vkCmdResetQueryPool` + `vkCmdWriteAccelerationStructuresPropertiesKHR` for BLAS compaction."""
+        if not self.has_ray_query or accel.handle == 0 or query_pool == 0:
+            return
+        self.rewind()
+        var cmd = self.command_buffers[frame]
+        _ = call4(self.fn_reset_query_pool, cmd, query_pool, query_index, 1)
+        var p_as = self.scratch(8)
+        put64(p_as, accel.handle)
+        _ = call6(
+            self.device_call("vkCmdWriteAccelerationStructuresPropertiesKHR"),
+            cmd,
+            1,
+            p_as,
+            Int(QUERY_TYPE_AS_COMPACTED_SIZE_KHR),
+            query_pool,
+            query_index,
+        )
+
+    def read_as_compacted_size(mut self, query_pool: Int, query_index: Int) -> Int:
+        """Reads back the 64-bit compacted BLAS byte size from `query_pool[query_index]` (`0` if unavailable)."""
+        if not self.has_ray_query or self.device == 0 or query_pool == 0:
+            return 0
+        self.rewind()
+        var slot = self.scratch(8)
+        put64(slot, 0)
+        # flags = VK_QUERY_RESULT_64_BIT (1) | VK_QUERY_RESULT_WAIT_BIT (2) = 3
+        var rc = call8(self.fn_get_query_results, self.device, query_pool, query_index, 1, 8, slot, 8, 3)
+        if rc != SUCCESS:
+            return 0
+        return get64(slot)
+
+    def cmd_copy_as_compact(
+        mut self,
+        frame: Int,
+        src: VulkanAccelStruct,
+        compacted_bytes: Int,
+    ) -> VulkanAccelStruct:
+        """Allocates a compacted BLAS of `compacted_bytes` and records `vkCmdCopyAccelerationStructureKHR(COMPACT)`."""
+        var out = VulkanAccelStruct()
+        if not self.has_ray_query or src.handle == 0 or compacted_bytes <= 0:
+            return out^
+        var aligned_b = max(256, (compacted_bytes + 255) & ~255)
+        var as_buf = self.create_buffer_bda(
+            aligned_b,
+            extra_usage=BUFFER_USAGE_AS_STORAGE_KHR | BUFFER_USAGE_DEVICE_ADDRESS,
+            host_visible=False,
+        )
+        if as_buf.vk_buffer == 0:
+            return out^
+        self.rewind()
+        var create_info = self.scratch(64)
+        put32(create_info, TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR)
+        put64(create_info + 24, as_buf.vk_buffer)
+        put64(create_info + 40, aligned_b)
+        put32(create_info + 48, AS_TYPE_BOTTOM_LEVEL_KHR)
+        var slot = self.scratch(8)
+        if not self.check(call4(self.device_call("vkCreateAccelerationStructureKHR"), self.device, create_info, 0, slot), "vkCreateAccelerationStructureKHR(BLAS-Compact)"):
+            self.destroy_buffer(as_buf)
+            return out^
+        var handle = get64(slot)
+
+        self.rewind()
+        var copy_info = self.scratch(40)
+        put32(copy_info, TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR)
+        put64(copy_info + 16, src.handle)
+        put64(copy_info + 24, handle)
+        put32(copy_info + 32, COPY_AS_MODE_COMPACT_KHR)
+        _ = call2(self.device_call("vkCmdCopyAccelerationStructureKHR"), self.command_buffers[frame], copy_info)
+
+        self.rewind()
+        var addr_info = self.scratch(24)
+        put32(addr_info, TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR)
+        put64(addr_info + 16, handle)
+        comptime CallASDA = def(Int, Int) thin abi("C") -> UInt64
+        var fn_asda = self.device_call("vkGetAccelerationStructureDeviceAddressKHR")
+        var as_da = Pointer(to=fn_asda).unsafe_bitcast[CallASDA]()[unsafe_offset=0](self.device, addr_info)
+
+        out.handle = handle
+        out.buffer = as_buf^
+        out.device_address = as_da
+        if self.ctrl_ptr != 0:
+            _vk_ctrl_ptr(self.ctrl_ptr)[unsafe_offset=0].ref_count += 1
+            out.ctrl_ptr = self.ctrl_ptr
+        return out^
+
     def refit_blas_triangles(
         mut self,
         frame: Int,
@@ -6889,12 +7207,13 @@ struct VulkanGpu(Movable):
         scratch_buf: GpuBuffer,
         rebuild_static: Bool = False,
         opaque: Bool = True,
+        scratch_offset: Int = 0,
     ):
         """Records an in-place `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` refit of `accel`
-        after a vertex edit. Static BLASes use a rebuild in the existing allocation."""
+        at a 256B-aligned `scratch_offset` slice (allowing concurrent multi-mesh dynamic refits!)."""
         if not self.has_ray_query or accel.handle == 0 or triangle_count <= 0 or scratch_buf.size == 0:
             return
-        var scratch_addr = (self.buffer_device_address(scratch_buf) + 255) & ~UInt64(255)
+        var scratch_addr = (self.buffer_device_address(scratch_buf) + UInt64(max(0, scratch_offset)) + 255) & ~UInt64(255)
         self.rewind()
         var geom = self.scratch(96)
         put32(geom, TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR)
@@ -6946,7 +7265,7 @@ struct VulkanGpu(Movable):
         var build_info = self.scratch(80)
         put32(build_info, TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR)
         put32(build_info + 16, AS_TYPE_TOP_LEVEL_KHR)
-        put32(build_info + 20, BUILD_AS_PREFER_FAST_TRACE_KHR)
+        put32(build_info + 20, BUILD_AS_PREFER_FAST_TRACE_KHR | BUILD_AS_ALLOW_UPDATE_KHR)
         put32(build_info + 24, BUILD_AS_MODE_BUILD_KHR)
         put32(build_info + 48, 1)
         put64(build_info + 56, geom)
@@ -7046,7 +7365,7 @@ struct VulkanGpu(Movable):
         var build_info = self.scratch(80)
         put32(build_info, TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR)
         put32(build_info + 16, AS_TYPE_TOP_LEVEL_KHR)
-        put32(build_info + 20, BUILD_AS_PREFER_FAST_TRACE_KHR)
+        put32(build_info + 20, BUILD_AS_PREFER_FAST_TRACE_KHR | BUILD_AS_ALLOW_UPDATE_KHR)
         put32(build_info + 24, BUILD_AS_MODE_BUILD_KHR)
         put32(build_info + 48, 1)
         put64(build_info + 56, geom)
@@ -7110,8 +7429,9 @@ struct VulkanGpu(Movable):
         instances_addr: UInt64,
         instance_count: Int,
         scratch_buf: GpuBuffer,
+        update_in_place: Bool = False,
     ):
-        """Records an inline `vkCmdBuildAccelerationStructuresKHR` into `tlas` (`0` host allocations, `0` extra submits!)."""
+        """Records an inline `vkCmdBuildAccelerationStructuresKHR` into `tlas` (`BUILD_AS_MODE_UPDATE_KHR` fast-path when `update_in_place=True`)."""
         if not self.has_ray_query or tlas.handle == 0 or instance_count < 0 or scratch_buf.size == 0:
             return
         var scratch_addr = (self.buffer_device_address(scratch_buf) + 255) & ~UInt64(255)
@@ -7126,8 +7446,9 @@ struct VulkanGpu(Movable):
         var binfo = self.scratch(80)
         put32(binfo, TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR)
         put32(binfo + 16, AS_TYPE_TOP_LEVEL_KHR)
-        put32(binfo + 20, BUILD_AS_PREFER_FAST_TRACE_KHR)
-        put32(binfo + 24, BUILD_AS_MODE_BUILD_KHR)
+        put32(binfo + 20, BUILD_AS_PREFER_FAST_TRACE_KHR | BUILD_AS_ALLOW_UPDATE_KHR)
+        put32(binfo + 24, BUILD_AS_MODE_UPDATE_KHR if update_in_place else BUILD_AS_MODE_BUILD_KHR)
+        put64(binfo + 32, tlas.handle if update_in_place else 0)
         put64(binfo + 40, tlas.handle)
         put32(binfo + 48, 1)
         put64(binfo + 56, geom)

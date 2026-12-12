@@ -13,11 +13,55 @@
     between full-detail meshes and impostors, plus Vulkan `.rint` GLSL shader export.
 """
 from std.collections import List
-from std.math import abs, floor, max, min, sqrt
+from std.math import abs, exp, floor, log, max, min, sqrt
 
 from flint.assets.image import encode_png
 from flint.assets.model import NativeMesh
 from flint.core.math import Vec3
+from flint.render.spirv import (
+    MODEL_FRAGMENT,
+    MODEL_VERTEX,
+    OP_LOAD,
+    OP_STORE,
+    STORAGE_INPUT,
+    STORAGE_OUTPUT,
+    emit,
+)
+from flint.render.shader_dsl import (
+    GpuF32,
+    GpuU32,
+    GpuVec3,
+    ShaderDsl,
+    abs_f,
+    clamp_f,
+    max_f,
+    select_f,
+)
+from flint.render.aaa_visbuffer import (
+    AAA_INSTANCE_WORDS,
+    AAA_MAX_BINDLESS,
+    AAA_PUSH_WORDS,
+    BIND_AAA_BINDLESS_TEX,
+    BIND_AAA_GLOBALS,
+    BIND_AAA_INSTANCES,
+    BIND_AAA_MATERIALS,
+)
+from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS
+
+
+@always_inline
+def _srgb8_to_lin(v: UInt8) -> Float32:
+    var x = Float32(Int(v)) * Float32(1.0 / 255.0)
+    if x <= Float32(0.04045):
+        return x * Float32(1.0 / 12.92)
+    return exp(Float32(2.4) * log((x + Float32(0.055)) * Float32(1.0 / 1.055)))
+
+
+@always_inline
+def _lin_to_srgb8(x: Float32) -> Int:
+    var c = max(Float32(0.0), min(Float32(1.0), x))
+    var s = c * Float32(12.92) if c <= Float32(0.0031308) else Float32(1.055) * exp(Float32(1.0 / 2.4) * log(c)) - Float32(0.055)
+    return max(0, min(255, Int(s * Float32(255.0) + Float32(0.5))))
 
 
 @always_inline
@@ -185,6 +229,20 @@ def bake_octa_impostor_atlas(
     var cr = atlas.cell_res
     var ad = atlas.atlas_dim
 
+    # Linear vertex-color table (ported from legacy `sota_geometry_impostor` into unified `octa_impostor`):
+    # multiplies `base_color` by mesh linear vertex colours when present (RGBA8 sRGB->linear).
+    var has_vcol = len(mesh.colors) >= nv * 4
+    var vcol = List[Vec3](capacity=nv)
+    for i in range(nv):
+        if has_vcol:
+            var vr = _srgb8_to_lin(mesh.colors[i * 4])
+            var vg = _srgb8_to_lin(mesh.colors[i * 4 + 1])
+            var vb = _srgb8_to_lin(mesh.colors[i * 4 + 2])
+            vcol.append(Vec3(base_color.x * vr, base_color.y * vg, base_color.z * vb))
+        else:
+            vcol.append(base_color)
+    var has_nrm = len(mesh.normals) >= nv * 3
+
     for gy in range(gn):
         var vf = Float32(gy) / Float32(gn - 1)
         for gx in range(gn):
@@ -206,6 +264,7 @@ def bake_octa_impostor_atlas(
                 pz.append(_clamp01(Float32(0.5) - _dot(d, fwd) * Float32(0.5)))
 
             var zbuf = List[Float32](length=cr * cr, fill=Float32(2.0))
+            var colb = List[Vec3](length=cr * cr, fill=base_color)
             var n_acc = List[Vec3](length=cr * cr, fill=Vec3())
             var n_cnt = List[Int](length=cr * cr, fill=0)
             var n_first = List[Vec3](length=cr * cr, fill=Vec3(0.0, 1.0, 0.0))
@@ -246,49 +305,107 @@ def bake_octa_impostor_atlas(
                             continue
                         var z = w0 * az + w1 * bz + w2 * cz
                         var li = y * cr + x
-                        n_acc[li] = n_acc[li] + fnorm
+                        var snorm = fnorm
+                        if has_nrm:
+                            snorm = _safe_norm(
+                                Vec3(
+                                    mesh.normals[i0 * 3] * w0 + mesh.normals[i1 * 3] * w1 + mesh.normals[i2 * 3] * w2,
+                                    mesh.normals[i0 * 3 + 1] * w0 + mesh.normals[i1 * 3 + 1] * w1 + mesh.normals[i2 * 3 + 1] * w2,
+                                    mesh.normals[i0 * 3 + 2] * w0 + mesh.normals[i1 * 3 + 2] * w1 + mesh.normals[i2 * 3 + 2] * w2,
+                                )
+                            )
+                            if _dot(snorm, fwd) < Float32(0.0):
+                                snorm = Vec3(-snorm.x, -snorm.y, -snorm.z)
+                        n_acc[li] = n_acc[li] + snorm
                         n_cnt[li] += 1
                         if z < zbuf[li]:
                             zbuf[li] = z
-                            n_first[li] = fnorm
+                            n_first[li] = snorm
+                            colb[li] = vcol[i0] * w0 + vcol[i1] * w1 + vcol[i2] * w2
+
+            # 3-ring edge dilation of colour & normal into empty border texels so bilinear filtering never bleeds black!
+            var cov = List[Bool](length=cr * cr, fill=False)
+            var filled = List[Bool](length=cr * cr, fill=False)
+            for i in range(cr * cr):
+                var is_cov = zbuf[i] <= Float32(1.5)
+                cov[i] = is_cov
+                filled[i] = is_cov
+            for _ in range(3):
+                var nxt = filled.copy()
+                for y in range(cr):
+                    for x in range(cr):
+                        var k = y * cr + x
+                        if filled[k]:
+                            continue
+                        var acc_c = Vec3(0.0, 0.0, 0.0)
+                        var acc_n = Vec3(0.0, 0.0, 0.0)
+                        var cnt_d = 0
+                        for dy in range(-1, 2):
+                            for dx in range(-1, 2):
+                                var qx = x + dx
+                                var qy = y + dy
+                                if qx < 0 or qy < 0 or qx >= cr or qy >= cr:
+                                    continue
+                                var q = qy * cr + qx
+                                if filled[q]:
+                                    acc_c = acc_c + colb[q]
+                                    acc_n = acc_n + n_first[q]
+                                    cnt_d += 1
+                        if cnt_d > 0:
+                            colb[k] = acc_c * (Float32(1.0) / Float32(cnt_d))
+                            n_first[k] = _safe_norm(acc_n)
+                            nxt[k] = True
+                filled = nxt^
 
             var ox = gx * cr
             var oy = gy * cr
             for y in range(cr):
                 for x in range(cr):
                     var li = y * cr + x
-                    if zbuf[li] > Float32(1.5):
+                    if not filled[li]:
                         continue
-                    atlas.covered_texels += 1
                     var dst = (oy + y) * ad + (ox + x)
-                    var d = _clamp01(zbuf[li])
-                    # Radial + depth-based proxy AO (darker inside deep crown pockets, brighter on outer shell)
-                    var u_c = (Float32(x) + Float32(0.5)) / Float32(cr) - Float32(0.5)
-                    var v_c = (Float32(y) + Float32(0.5)) / Float32(cr) - Float32(0.5)
-                    var r_c = min(Float32(1.0), sqrt(u_c * u_c + v_c * v_c) * Float32(2.0))
-                    var ao = _clamp01(Float32(0.35) + Float32(0.45) * (Float32(1.0) - d) + Float32(0.20) * r_c)
-
-                    # Normal spread = 1 - |mean_normal| (measures sub-texel leaf/blade normal variance!)
-                    var cnt = max(1, n_cnt[li])
-                    var avg_n = n_acc[li] * (Float32(1.0) / Float32(cnt))
-                    var mean_len = min(Float32(1.0), sqrt(_dot(avg_n, avg_n)))
-                    var spread = _clamp01(Float32(1.0) - mean_len)
+                    var c_lin = colb[li]
+                    var r8 = _lin_to_srgb8(c_lin.x) if has_vcol else Int(_clamp01(c_lin.x) * Float32(255.0) + Float32(0.5))
+                    var g8 = _lin_to_srgb8(c_lin.y) if has_vcol else Int(_clamp01(c_lin.y) * Float32(255.0) + Float32(0.5))
+                    var b8 = _lin_to_srgb8(c_lin.z) if has_vcol else Int(_clamp01(c_lin.z) * Float32(255.0) + Float32(0.5))
                     var nrm = n_first[li]
+                    if cov[li]:
+                        atlas.covered_texels += 1
+                        var d = _clamp01(zbuf[li])
+                        # Radial + depth-based proxy AO (darker inside deep crown pockets, brighter on outer shell)
+                        var u_c = (Float32(x) + Float32(0.5)) / Float32(cr) - Float32(0.5)
+                        var v_c = (Float32(y) + Float32(0.5)) / Float32(cr) - Float32(0.5)
+                        var r_c = min(Float32(1.0), sqrt(u_c * u_c + v_c * v_c) * Float32(2.0))
+                        var ao = _clamp01(Float32(0.35) + Float32(0.45) * (Float32(1.0) - d) + Float32(0.20) * r_c)
 
-                    atlas.albedo_ao[dst] = _pack_argb(
-                        Int(ao * Float32(255.0) + Float32(0.5)),
-                        Int(_clamp01(base_color.x) * Float32(255.0) + Float32(0.5)),
-                        Int(_clamp01(base_color.y) * Float32(255.0) + Float32(0.5)),
-                        Int(_clamp01(base_color.z) * Float32(255.0) + Float32(0.5)),
-                    )
-                    atlas.normal_spread[dst] = _pack_argb(
-                        Int(spread * Float32(255.0) + Float32(0.5)),
-                        Int((nrm.x * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
-                        Int((nrm.y * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
-                        Int((nrm.z * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
-                    )
-                    var d8 = Int(d * Float32(255.0) + Float32(0.5))
-                    atlas.depth_cov[dst] = _pack_argb(255, d8, d8, 255)
+                        # Normal spread = 1 - |mean_normal| (measures sub-texel leaf/blade normal variance!)
+                        var cnt = max(1, n_cnt[li])
+                        var avg_n = n_acc[li] * (Float32(1.0) / Float32(cnt))
+                        var mean_len = min(Float32(1.0), sqrt(_dot(avg_n, avg_n)))
+                        var spread = _clamp01(Float32(1.0) - mean_len)
+
+                        atlas.albedo_ao[dst] = _pack_argb(
+                            Int(ao * Float32(255.0) + Float32(0.5)), r8, g8, b8
+                        )
+                        atlas.normal_spread[dst] = _pack_argb(
+                            Int(spread * Float32(255.0) + Float32(0.5)),
+                            Int((nrm.x * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
+                            Int((nrm.y * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
+                            Int((nrm.z * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
+                        )
+                        var d8 = Int(d * Float32(255.0) + Float32(0.5))
+                        atlas.depth_cov[dst] = _pack_argb(255, d8, d8, 255)
+                    else:
+                        # Dilated margin texel: valid RGB & normal, zero coverage alpha
+                        atlas.albedo_ao[dst] = _pack_argb(0, r8, g8, b8)
+                        atlas.normal_spread[dst] = _pack_argb(
+                            0,
+                            Int((nrm.x * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
+                            Int((nrm.y * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
+                            Int((nrm.z * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
+                        )
+                        atlas.depth_cov[dst] = _pack_argb(0, 255, 255, 0)
 
     return atlas^
 
@@ -467,3 +584,154 @@ def export_impostor_rint_glsl() -> String:
         "    return u01 < t;\n"
         "}\n"
     )
+
+
+# ---------------------------------------------------------------------------
+# 4. Pure-Mojo `ShaderDsl` VisBuffer64 Hemi-Octahedral Impostor Pipeline
+# ---------------------------------------------------------------------------
+
+
+def impostor_visbuffer_vertex_shader() -> List[UInt32]:
+    """Pure-Mojo `ShaderDsl` VisBuffer64 vertex shader for hemi-octahedral billboard impostors.
+
+    Reads instance world transform (`BIND_AAA_INSTANCES[inst_id * AAA_INSTANCE_WORDS]`) and camera
+    basis (`BIND_AAA_GLOBALS`), generates a camera-facing quad (`6` vertices per instance), maps
+    the object-space view direction to the nearest hemi-octahedral atlas cell `(gx, gy)`, and emits
+    `(atlas_uv, inst_id, mat_id)` for `impostor_visbuffer_fragment_shader`.
+
+    Push constants:
+      - `push[0]`: first_instance_id (UInt32)
+      - `push[1]`: grid_n (UInt32, e.g. 4 or 8)
+      - `push[2]`: impostor_radius_f32 (Float32)
+      - `push[3]`: bindless_depth_cov_slot (UInt32)
+      - `push[4]`: meshlet_id_base (UInt32)
+    """
+    var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+    var b_inst = dsl.buffer[AAA_INSTANCE_WORDS](BIND_AAA_INSTANCES)
+    var b_glob = dsl.buffer[1](BIND_AAA_GLOBALS)
+
+    var raw = dsl.raw_module()
+    var out_uv = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec2, location=0, flat=False)
+    var out_vis = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_uvec2, location=1, flat=True)
+    var out_slot = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_uint, location=2, flat=True)
+
+    var vtx_id = GpuU32(dsl.mod_addr, raw[].vertex_index())
+    var inst_slot = GpuU32(dsl.mod_addr, raw[].instance_index())
+    var inst_id = dsl.push_u32(0) + inst_slot
+    var grid_n_u = dsl.push_u32(1)
+    var grid_n_f = max_f(grid_n_u.to_f32(), Float32(2.0))
+    var radius = max_f(dsl.push_f32(2), Float32(0.05))
+    var tex_slot = dsl.push_u32(3)
+    var ml_id = dsl.push_u32(4)
+
+    var ibase = b_inst.base_word(inst_id)
+    # World center from column 3 of instance model matrix (`words 12..14`)
+    var cx = b_inst.load_f32(ibase + UInt32(12))
+    var cy = b_inst.load_f32(ibase + UInt32(13))
+    var cz = b_inst.load_f32(ibase + UInt32(14))
+    var mat_id = b_inst.load_u32(ibase + UInt32(32))
+
+    # Camera position & basis from `BIND_AAA_GLOBALS` (`[32..34]` pos, `[40..42]` right, `[44..46]` up)
+    var cam_x = b_glob.load_f32(dsl.u32(32))
+    var cam_y = b_glob.load_f32(dsl.u32(33))
+    var cam_z = b_glob.load_f32(dsl.u32(34))
+    var rgt = GpuVec3(b_glob.load_f32(dsl.u32(40)), b_glob.load_f32(dsl.u32(41)), b_glob.load_f32(dsl.u32(42))).normalized()
+    var up_v = GpuVec3(b_glob.load_f32(dsl.u32(44)), b_glob.load_f32(dsl.u32(45)), b_glob.load_f32(dsl.u32(46))).normalized()
+
+    # Quad corner from `vtx_id % 6`: (0=(-1,-1), 1=(1,-1), 2=(1,1), 3=(-1,-1), 4=(1,1), 5=(-1,1))
+    var c_idx = vtx_id % UInt32(6)
+    var is_r = c_idx.eq(UInt32(1)) | c_idx.eq(UInt32(2)) | c_idx.eq(UInt32(4))
+    var is_t = c_idx.eq(UInt32(2)) | c_idx.eq(UInt32(4)) | c_idx.eq(UInt32(5))
+    var qx = select_f(is_r, dsl.f32(1.0), dsl.f32(-1.0))
+    var qy = select_f(is_t, dsl.f32(1.0), dsl.f32(-1.0))
+    var lu = select_f(is_r, dsl.f32(1.0), dsl.f32(0.0))
+    var lv = select_f(is_t, dsl.f32(0.0), dsl.f32(1.0))
+
+    var wp = GpuVec3(
+        cx + (rgt.x() * qx + up_v.x() * qy) * radius,
+        cy + (rgt.y() * qx + up_v.y() * qy) * radius,
+        cz + (rgt.z() * qx + up_v.z() * qy) * radius,
+    )
+    var vp = b_glob.load_mat4(dsl.u32(0))
+    var clip = vp.mul_point(wp)
+    var jit_x = b_glob.load_f32(dsl.u32(101))
+    var jit_y = b_glob.load_f32(dsl.u32(102))
+    raw[].write_clip_position(
+        (clip.x() + jit_x * clip.w()).id,
+        (clip.y() + jit_y * clip.w()).id,
+        clip.z().id,
+        clip.w().id,
+    )
+
+    # Hemi-octahedral view cell selection from camera-to-object view direction
+    var view_d = GpuVec3(cam_x - cx, max_f(cam_y - cy, Float32(0.0)), cam_z - cz).normalized()
+    var l1 = max_f(abs_f(view_d.x()) + view_d.y() + abs_f(view_d.z()), Float32(1e-6))
+    var ox = view_d.x() / l1
+    var oz = view_d.z() / l1
+    var ho_u = clamp_f(Float32(0.5) * (ox + oz) + Float32(0.5), Float32(0.0), Float32(0.9999))
+    var ho_v = clamp_f(Float32(0.5) * (ox - oz) + Float32(0.5), Float32(0.0), Float32(0.9999))
+    var cell_x = GpuF32(dsl.mod_addr, raw[].ffloor((ho_u * grid_n_f).id))
+    var cell_y = GpuF32(dsl.mod_addr, raw[].ffloor((ho_v * grid_n_f).id))
+    var inv_gn = Float32(1.0) / grid_n_f
+    var atlas_u = (cell_x + lu) * inv_gn
+    var atlas_v = (cell_y + lv) * inv_gn
+
+    # Pack VisBuffer64 payload matching `aaa_visbuffer.mojo` (`vis0 = inst_lo<<22 | (ml+1)`, `vis1 = mat<<16 | inst_hi<<8 | tri`)
+    var inst_lo = inst_id & UInt32(0x3FF)
+    var inst_hi = (inst_id >> UInt32(10)) & UInt32(0xFF)
+    var vis0 = (inst_lo << UInt32(22)) | ((ml_id + UInt32(1)) & UInt32(0x3FFFFF))
+    var vis1 = ((mat_id & UInt32(0xFFFF)) << UInt32(16)) | (inst_hi << UInt32(8))
+
+    emit(raw[].code, OP_STORE, out_uv[1], raw[].vec2(atlas_u.id, atlas_v.id))
+    emit(raw[].code, OP_STORE, out_vis[1], raw[].uvec2(vis0.id, vis1.id))
+    emit(raw[].code, OP_STORE, out_slot[1], tex_slot.id)
+    return dsl.finish()
+
+
+def impostor_visbuffer_fragment_shader() -> List[UInt32]:
+    """Pure-Mojo `ShaderDsl` VisBuffer64 fragment shader for hemi-octahedral impostors.
+
+    Samples the bindless impostor atlas alpha/coverage channel at `in_uv`, discards transparent
+    silhouette fragments (`OpKill` when `alpha < 0.5`), and writes the `R32G32_UINT` VisBuffer64
+    payload directly into the active unified VisBuffer render pass.
+    """
+    var dsl = ShaderDsl(
+        exec_model=MODEL_FRAGMENT,
+        push_words=AAA_PUSH_WORDS,
+        enable_bindless=True,
+    )
+    var b_mats = dsl.buffer[AAA_MATERIAL_WORDS](BIND_AAA_MATERIALS)
+    var raw = dsl.raw_module()
+    var bindless_arr = raw[].bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
+
+    var in_uv = raw[].add_stage_io(STORAGE_INPUT, raw[].type_vec2, location=0, flat=False)
+    var in_vis = raw[].add_stage_io(STORAGE_INPUT, raw[].type_uvec2, location=1, flat=True)
+    var in_slot = raw[].add_stage_io(STORAGE_INPUT, raw[].type_uint, location=2, flat=True)
+    var out_vis = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_uvec2, location=0, flat=False)
+
+    var uv_id = raw[].fresh()
+    emit(raw[].code, OP_LOAD, raw[].type_vec2, uv_id, in_uv[1])
+    var vis_id = raw[].fresh()
+    emit(raw[].code, OP_LOAD, raw[].type_uvec2, vis_id, in_vis[1])
+    var slot_id = raw[].fresh()
+    emit(raw[].code, OP_LOAD, raw[].type_uint, slot_id, in_slot[1])
+
+    var slot_u = GpuU32(dsl.mod_addr, slot_id)
+    var vis1 = GpuU32(dsl.mod_addr, raw[].extract_u(vis_id, 1))
+    var mat_id = vis1 >> UInt32(16)
+    var m_w24 = b_mats.load_u32(b_mats.base_word(mat_id) + UInt32(24))
+    var mat_alb_slot = m_w24 & UInt32(0xFFFF)
+    var use_slot = dsl.var_u32(slot_u)
+    dsl.if_then(slot_u.ge(UInt32(AAA_MAX_BINDLESS)))
+    use_slot.set(mat_alb_slot)
+    dsl.end_if()
+
+    var eff_slot = use_slot.get()
+    dsl.if_then(eff_slot.lt(UInt32(AAA_MAX_BINDLESS)))
+    var tex_rgba = raw[].sample_bindless_lod(bindless_arr, eff_slot.id, uv_id, raw[].float(0.0))
+    var alpha = GpuF32(dsl.mod_addr, raw[].extract_f(tex_rgba, 3))
+    raw[].discard_if(alpha.lt(Float32(0.5)).id)
+    dsl.end_if()
+
+    emit(raw[].code, OP_STORE, out_vis[1], vis_id)
+    return dsl.finish()

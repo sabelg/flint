@@ -20,8 +20,14 @@ from flint.platform.vulkan import (
 )
 from flint.render.aaa_gpu_particles import (
     AAA_EMITTER_WORDS,
+    AAA_MAX_MESH_PARTICLES,
     AAA_MAX_PARTICLES,
     AAA_MAX_PARTICLE_EMITTERS,
+    AAA_MAX_RIBBON_CTRL_PTS,
+    AAA_VFX_MESH_IND_WORD,
+    AAA_VFX_RIBBON_IND_WORD,
+    AAA_VFX_RIBBON_VERTS_WORD,
+    AAA_VFX_SUB_RING_WORD,
     AaaParticleEmitter,
     GpuMeshParticleInstance,
     GpuRibbonStripDesc,
@@ -36,7 +42,9 @@ from flint.render.aaa_gpu_particles import (
     VFX_GPU_CARRIER_MESH,
     VFX_GPU_CARRIER_STRIP,
     gpu_particles_emitters_word_offset,
+    gpu_particles_mesh_insts_word_offset,
     gpu_particles_pool_word_offset,
+    gpu_particles_ribbon_pts_word_offset,
     gpu_particles_tile_bins_word_offset,
     gpu_particles_tile_count,
     gpu_particles_tile_counts_word_offset,
@@ -304,99 +312,77 @@ def record_oit_volumetrics_pass(
     )
 
 
-def lower_vfx_carriers_to_emitters(
-    base_emitters: List[AaaParticleEmitter],
-    ribbon_strips: List[GpuRibbonStripDesc],
-    mesh_particles: List[GpuMeshParticleInstance],
-    sub_emitter_ring: GpuSubEmitterRing,
-) -> List[AaaParticleEmitter]:
-    """Combines sprite emitters with v6 multi-carrier `ribbon_strips`, `mesh_particles`, and
-    `sub_emitter_ring` triggers into a unified GPU emitter batch (up to `AAA_MAX_PARTICLE_EMITTERS`)."""
-    var out = List[AaaParticleEmitter](capacity=min(AAA_MAX_PARTICLE_EMITTERS, len(base_emitters) + len(ribbon_strips) + len(mesh_particles) + len(sub_emitter_ring.items)))
-    for i in range(len(base_emitters)):
-        if len(out) >= AAA_MAX_PARTICLE_EMITTERS:
-            return out^
-        out.append(base_emitters[i].copy())
+def stage_ribbon_control_points_words(ribbon_strips: List[GpuRibbonStripDesc]) -> Tuple[List[UInt32], Int]:
+    """Packs `GpuRibbonStripDesc` carriers into dedicated 8-word GPU control-point records
+    `[px, py, pz, width, r, g, b, alpha]` consumed directly by `gpu_vfx_ribbon_strip_build_shader`."""
+    var out = List[UInt32](capacity=min(AAA_MAX_RIBBON_CTRL_PTS, len(ribbon_strips) * 8) * 8)
+    var total_pts = 0
     for ri in range(len(ribbon_strips)):
-        if len(out) >= AAA_MAX_PARTICLE_EMITTERS:
-            return out^
         ref st = ribbon_strips[ri]
-        var fl: UInt32 = PARTICLE_FLAG_STRETCH | (PARTICLE_FLAG_ADDITIVE if st.additive else UInt32(0))
-        if st.flipbook_tex_slot != VFX_FLIPBOOK_SLOT_NONE:
-            fl |= PARTICLE_FLAG_FLIPBOOK
-        out.append(
-            AaaParticleEmitter(
-                origin=st.origin,
-                velocity=st.velocity,
-                color=st.color_start,
-                size=max(Float32(0.02), st.width_start * Float32(0.5)),
-                lifetime=Float32(0.35),
-                spawn_count=max(2, min(128, st.segment_count)),
-                archetype=PARTICLE_GENERIC,
-                spawn_radius=Float32(0.02),
-                velocity_spread=Float32(0.15),
-                gravity_scale=Float32(0.0),
-                drag=Float32(0.5),
-                end_color=st.color_end,
-                end_size=max(Float32(0.01), st.width_end * Float32(0.5)),
-                alpha=st.alpha,
-                end_alpha=Float32(0.0),
-                flags=fl,
-                carrier_kind=VFX_GPU_CARRIER_STRIP,
-                spawn_topology=UInt32(2),
-                flipbook_tex_slot=st.flipbook_tex_slot,
-                flipbook_cols=st.flipbook_cols,
-                flipbook_rows=st.flipbook_rows,
-                strip_width=st.width_start,
-            )
-        )
+        var segs = max(2, min(16, st.segment_count))
+        var inv_s = Float32(1.0) / Float32(segs - 1)
+        for si in range(segs):
+            if total_pts >= AAA_MAX_RIBBON_CTRL_PTS:
+                return (out^, total_pts)
+            var t = Float32(si) * inv_s
+            var pt = st.origin + st.velocity * (t * Float32(0.35))
+            var w = st.width_start + (st.width_end - st.width_start) * t
+            var col = st.color_start + (st.color_end - st.color_start) * t
+            var a = st.alpha * (Float32(1.0) - t)
+            out.append(bitcast[DType.uint32](pt.x))
+            out.append(bitcast[DType.uint32](pt.y))
+            out.append(bitcast[DType.uint32](pt.z))
+            out.append(bitcast[DType.uint32](max(Float32(0.005), w)))
+            out.append(bitcast[DType.uint32](col.x))
+            out.append(bitcast[DType.uint32](col.y))
+            out.append(bitcast[DType.uint32](col.z))
+            out.append(bitcast[DType.uint32](max(Float32(0.0), a)))
+            total_pts += 1
+    return (out^, total_pts)
+
+
+def stage_mesh_particle_instances_words(mesh_particles: List[GpuMeshParticleInstance]) -> Tuple[List[UInt32], Int]:
+    """Packs `GpuMeshParticleInstance` carriers into dedicated 8-word GPU instance records
+    `[px, py, pz, age, vx, vy, vz, life]` consumed directly by `gpu_vfx_mesh_instance_sim_shader`."""
+    var out = List[UInt32](capacity=min(AAA_MAX_MESH_PARTICLES, len(mesh_particles) * 4) * 8)
+    var total_inst = 0
     for mi in range(len(mesh_particles)):
-        if len(out) >= AAA_MAX_PARTICLE_EMITTERS:
-            return out^
         ref mp = mesh_particles[mi]
-        out.append(
-            AaaParticleEmitter(
-                origin=mp.origin,
-                velocity=mp.velocity,
-                color=mp.color * max(Float32(1.0), mp.emissive_boost),
-                size=max(Float32(0.02), mp.scale_start),
-                lifetime=max(Float32(0.05), mp.lifetime),
-                spawn_count=max(1, min(128, mp.instance_count)),
-                archetype=PARTICLE_GENERIC,
-                spawn_radius=Float32(0.05),
-                velocity_spread=Float32(1.2),
-                gravity_scale=Float32(1.0),
-                drag=Float32(0.4),
-                end_color=mp.color,
-                end_size=max(Float32(0.01), mp.scale_end),
-                alpha=Float32(1.0),
-                end_alpha=Float32(0.25),
-                flags=PARTICLE_FLAG_DEPTH_SORTED,
-                carrier_kind=VFX_GPU_CARRIER_MESH,
-                spawn_topology=mp.spawn_topology,
-                mesh_asset_id=mi,
-            )
-        )
-    for si in range(len(sub_emitter_ring.items)):
-        if len(out) >= AAA_MAX_PARTICLE_EMITTERS:
-            return out^
-        ref tr = sub_emitter_ring.items[si]
-        out.append(
-            AaaParticleEmitter(
-                origin=tr.spawn_origin,
-                velocity=tr.spawn_velocity,
-                size=Float32(0.06),
-                lifetime=Float32(0.45),
-                spawn_count=max(1, min(128, tr.burst_count)),
-                archetype=PARTICLE_GENERIC,
-                spawn_radius=Float32(0.04),
-                velocity_spread=Float32(1.8),
-                gravity_scale=Float32(0.8),
-                drag=Float32(1.0),
-                flags=PARTICLE_FLAG_ADDITIVE | PARTICLE_FLAG_SUB_EMITTER,
-                sub_emitter_target=si,
-            )
-        )
+        var cnt = max(1, min(32, mp.instance_count))
+        var life = max(Float32(0.05), mp.lifetime)
+        for k in range(cnt):
+            if total_inst >= AAA_MAX_MESH_PARTICLES:
+                return (out^, total_inst)
+            var frac = Float32(k) / Float32(max(1, cnt))
+            var spread_x = (frac - Float32(0.5)) * Float32(0.25)
+            var spread_z = (((Float32(k * 7) % Float32(11.0)) / Float32(11.0)) - Float32(0.5)) * Float32(0.25)
+            out.append(bitcast[DType.uint32](mp.origin.x + spread_x))
+            out.append(bitcast[DType.uint32](mp.origin.y))
+            out.append(bitcast[DType.uint32](mp.origin.z + spread_z))
+            out.append(bitcast[DType.uint32](Float32(0.0)))
+            out.append(bitcast[DType.uint32](mp.velocity.x + spread_x * Float32(2.0)))
+            out.append(bitcast[DType.uint32](mp.velocity.y))
+            out.append(bitcast[DType.uint32](mp.velocity.z + spread_z * Float32(2.0)))
+            out.append(bitcast[DType.uint32](life))
+            total_inst += 1
+    return (out^, total_inst)
+
+
+def stage_sub_emitter_ring_words(sub_emitter_ring: GpuSubEmitterRing) -> List[UInt32]:
+    """Packs CPU `GpuSubEmitterRing` triggers into `[count, 0, 0, 0, (ox, oy, oz, burst_count)...]`
+    for `BIND_AAA_POST_SCRATCH[AAA_VFX_SUB_RING_WORD..]` consumed by `gpu_particle_sim_and_bin_shader`."""
+    var n = min(64, len(sub_emitter_ring.items))
+    var out = List[UInt32](capacity=4 + n * 4)
+    out.append(UInt32(n))
+    out.append(UInt32(0))
+    out.append(UInt32(0))
+    out.append(UInt32(0))
+    for i in range(n):
+        ref tr = sub_emitter_ring.items[i]
+        out.append(bitcast[DType.uint32](tr.spawn_origin.x))
+        out.append(bitcast[DType.uint32](tr.spawn_origin.y))
+        out.append(bitcast[DType.uint32](tr.spawn_origin.z))
+        out.append(UInt32(max(1, tr.burst_count)))
     return out^
 
 
@@ -430,10 +416,12 @@ def record_gpu_particles_pass(
     pipe_mesh_sim: Int = 0,
     pipe_flipbook_comp: Int = 0,
     cam_pos: Vec3 = Vec3(),
+    buf_post_scratch: GpuBuffer = GpuBuffer(),
 ):
-    """Records `64K` GPU Compute Particle Simulation, `16x16` Tile Binning, Multi-Carrier GPU Ribbon/Mesh
-    Indirect Dispatch (`gpu_vfx_ribbon_strip_build_shader`, `gpu_vfx_mesh_instance_sim_shader`),
-    Bindless Flipbook Tile Composite (`gpu_particle_tile_sorted_flipbook_shader`), and Froxel-Lit Composite."""
+    """Records `64K` GPU Compute Particle Simulation, `16x16` Tile Binning, dedicated 8-word Multi-Carrier
+    GPU Ribbon/Mesh Indirect Dispatch (`gpu_vfx_ribbon_strip_build_shader`, `gpu_vfx_mesh_instance_sim_shader`),
+    GPU sub-emitter ring consumption (`BIND_AAA_POST_SCRATCH[80..]`), Bindless Flipbook Tile Composite
+    (`gpu_particle_tile_sorted_flipbook_shader`), and Froxel-Lit Composite."""
     var q_pt = next_q
     if use_prof and q_pt + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_pt, PIPELINE_TOP)
@@ -444,22 +432,78 @@ def record_gpu_particles_pass(
     var t_cnt_off = gpu_particles_tile_counts_word_offset(max_pix)
     var num_tiles = gpu_particles_tile_count(render_w, render_h)
     var t_bin_off = gpu_particles_tile_bins_word_offset(max_pix, num_tiles)
-    var all_emitters = lower_vfx_carriers_to_emitters(
-        frame_particle_emitters, frame_ribbon_strips, frame_mesh_particles, frame_sub_emitter_ring
-    )
-    var n_em = min(AAA_MAX_PARTICLE_EMITTERS, len(all_emitters))
-    if n_em > 0:
+    var rib_pts_off = gpu_particles_ribbon_pts_word_offset(max_pix, num_tiles)
+    var mesh_inst_off = gpu_particles_mesh_insts_word_offset(max_pix, num_tiles)
+
+    var stage_cursor = AAA_MAX_OIT_PRIMS * 16 * 4
+    var staged_any = False
+
+    # 1. Stage base sprite emitters into `em_off` (keeping top 768 slots `[64768..65535]` for GPU ribbon & sub-emitter bursts)
+    var n_em = min(AAA_MAX_PARTICLE_EMITTERS, len(frame_particle_emitters))
+    if n_em > 0 and oit_staging.cpu_address != 0:
         var em_words = List[UInt32](capacity=n_em * AAA_EMITTER_WORDS)
         for e_i in range(n_em):
-            var sc_e = max(0, min(4095, all_emitters[e_i].spawn_count))
-            all_emitters[e_i].append_words(em_words, particle_ring_cursor)
-            particle_ring_cursor = (particle_ring_cursor + sc_e) & 0xFFFF
-        var em_stage_off = AAA_MAX_OIT_PRIMS * 16 * 4
+            var sc_e = max(0, min(4095, frame_particle_emitters[e_i].spawn_count))
+            frame_particle_emitters[e_i].append_words(em_words, particle_ring_cursor)
+            particle_ring_cursor = (particle_ring_cursor + sc_e) % 64768
         var em_bytes = len(em_words) * 4
-        _ = external_call["memcpy", Int](
-            oit_staging.cpu_address + em_stage_off, Int(em_words.unsafe_ptr()), em_bytes
-        )
-        vk.copy_buffer(cur_slot, oit_staging, em_stage_off, buf_oit_nodes, em_off * 4, em_bytes)
+        if stage_cursor + em_bytes <= oit_staging.size:
+            _ = external_call["memcpy", Int](
+                oit_staging.cpu_address + stage_cursor, Int(em_words.unsafe_ptr()), em_bytes
+            )
+            vk.copy_buffer(cur_slot, oit_staging, stage_cursor, buf_oit_nodes, em_off * 4, em_bytes)
+            stage_cursor += em_bytes
+            staged_any = True
+        _ = len(em_words)
+
+    # 2. Stage dedicated 8-word ribbon control-point slice into `rib_pts_off`
+    var rib_staged = stage_ribbon_control_points_words(frame_ribbon_strips)
+    var n_rib_pts = rib_staged[1]
+    if n_rib_pts > 0 and oit_staging.cpu_address != 0:
+        var rib_bytes = len(rib_staged[0]) * 4
+        if stage_cursor + rib_bytes <= oit_staging.size and (rib_pts_off * 4 + rib_bytes) <= buf_oit_nodes.size:
+            _ = external_call["memcpy", Int](
+                oit_staging.cpu_address + stage_cursor, Int(rib_staged[0].unsafe_ptr()), rib_bytes
+            )
+            vk.copy_buffer(cur_slot, oit_staging, stage_cursor, buf_oit_nodes, rib_pts_off * 4, rib_bytes)
+            stage_cursor += rib_bytes
+            staged_any = True
+        else:
+            n_rib_pts = 0
+
+    # 3. Stage dedicated 8-word mesh particle instances into `mesh_inst_off`
+    var mesh_staged = stage_mesh_particle_instances_words(frame_mesh_particles)
+    var n_mesh_inst = mesh_staged[1]
+    if n_mesh_inst > 0 and oit_staging.cpu_address != 0:
+        var mp_bytes = len(mesh_staged[0]) * 4
+        if stage_cursor + mp_bytes <= oit_staging.size and (mesh_inst_off * 4 + mp_bytes) <= buf_oit_nodes.size:
+            _ = external_call["memcpy", Int](
+                oit_staging.cpu_address + stage_cursor, Int(mesh_staged[0].unsafe_ptr()), mp_bytes
+            )
+            vk.copy_buffer(cur_slot, oit_staging, stage_cursor, buf_oit_nodes, mesh_inst_off * 4, mp_bytes)
+            stage_cursor += mp_bytes
+            staged_any = True
+        else:
+            n_mesh_inst = 0
+
+    # 4. Initialize indirect draw args (`[64..79]`) & stage CPU sub-emitter ring triggers (`[80..]`) in `buf_post_scratch`
+    var has_post_scratch = buf_post_scratch.size >= (AAA_VFX_SUB_RING_WORD + 260) * 4
+    if has_post_scratch:
+        vk.fill_buffer(cur_slot, buf_post_scratch, AAA_VFX_RIBBON_IND_WORD * 4, 16 * 4, 0)
+        var sub_words = stage_sub_emitter_ring_words(frame_sub_emitter_ring)
+        var sub_bytes = len(sub_words) * 4
+        if oit_staging.cpu_address != 0 and stage_cursor + sub_bytes <= oit_staging.size:
+            _ = external_call["memcpy", Int](
+                oit_staging.cpu_address + stage_cursor, Int(sub_words.unsafe_ptr()), sub_bytes
+            )
+            vk.copy_buffer(cur_slot, oit_staging, stage_cursor, buf_post_scratch, AAA_VFX_SUB_RING_WORD * 4, sub_bytes)
+            stage_cursor += sub_bytes
+            staged_any = True
+        else:
+            vk.fill_buffer(cur_slot, buf_post_scratch, AAA_VFX_SUB_RING_WORD * 4, 16, 0)
+        _ = len(sub_words)
+
+    if staged_any or has_post_scratch:
         vk.memory_barrier2(
             cur_slot,
             PIPELINE_TRANSFER,
@@ -467,7 +511,6 @@ def record_gpu_particles_pass(
             PIPELINE_COMPUTE,
             Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
         )
-        _ = len(em_words)
 
     var tiles_x = (render_w + 15) // 16
     var tiles_y = (render_h + 15) // 16
@@ -478,6 +521,37 @@ def record_gpu_particles_pass(
     vk.dispatch_aaa(
         cur_slot, pipe_clear, pipe_layout, desc_set, push_scratch, (num_tiles + 63) // 64, 1
     )
+
+    # Live GPU Multi-Carrier Dispatch 1 (BEFORE `pipe_sim`): `gpu_vfx_ribbon_strip_build_shader`
+    # Expands dedicated 8-word control points (`rib_pts_off`) into billboard strip vertices + indirect args `[64..67]`
+    if pipe_ribbon_build != 0 and n_rib_pts > 0 and has_post_scratch:
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(n_rib_pts)
+        push_scratch[1] = bitcast[DType.uint32](cam_pos.x)
+        push_scratch[2] = bitcast[DType.uint32](cam_pos.y)
+        push_scratch[3] = bitcast[DType.uint32](cam_pos.z)
+        push_scratch[4] = UInt32(rib_pts_off)
+        push_scratch[5] = UInt32(AAA_VFX_RIBBON_VERTS_WORD)
+        push_scratch[6] = UInt32(AAA_VFX_RIBBON_IND_WORD)
+        vk.dispatch_aaa(
+            cur_slot, pipe_ribbon_build, pipe_layout, desc_set, push_scratch, (n_rib_pts + 63) // 64, 1
+        )
+
+    # Live GPU Multi-Carrier Dispatch 2 (BEFORE `pipe_sim`): `gpu_vfx_mesh_instance_sim_shader`
+    # Simulates dedicated 8-word mesh particles (`mesh_inst_off`) -> indirect args `[72..76]` + sub-emitter ring `[80..]`
+    if pipe_mesh_sim != 0 and n_mesh_inst > 0 and has_post_scratch:
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(n_mesh_inst)
+        push_scratch[1] = bitcast[DType.uint32](max(Float32(0.0005), min(Float32(0.1), particle_dt_sec)))
+        push_scratch[2] = bitcast[DType.uint32](Float32(-9.81))
+        push_scratch[3] = UInt32(64)
+        push_scratch[4] = UInt32(mesh_inst_off)
+        push_scratch[5] = UInt32(AAA_VFX_MESH_IND_WORD)
+        push_scratch[6] = UInt32(AAA_VFX_SUB_RING_WORD)
+        vk.dispatch_aaa(
+            cur_slot, pipe_mesh_sim, pipe_layout, desc_set, push_scratch, (n_mesh_inst + 63) // 64, 1
+        )
+
     vk.memory_barrier2(
         cur_slot,
         PIPELINE_COMPUTE,
@@ -486,6 +560,7 @@ def record_gpu_particles_pass(
         Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
     )
 
+    # Pass 1: 64K Particle Sim + Binning (consumes indirect draw args `[64..]` & sub-emitter ring triggers `[80..]`!)
     zero_push_scratch(push_scratch)
     push_scratch[0] = UInt32(render_w)
     push_scratch[1] = UInt32(render_h)
@@ -495,6 +570,8 @@ def record_gpu_particles_pass(
     push_scratch[5] = UInt32(pool_off)
     push_scratch[6] = UInt32(t_cnt_off)
     push_scratch[7] = UInt32(t_bin_off)
+    push_scratch[8] = UInt32(AAA_VFX_SUB_RING_WORD) if has_post_scratch else UInt32(0)
+    push_scratch[9] = UInt32(AAA_VFX_RIBBON_IND_WORD) if has_post_scratch else UInt32(0)
     vk.dispatch_aaa(
         cur_slot, pipe_sim, pipe_layout, desc_set, push_scratch, (AAA_MAX_PARTICLES + 63) // 64, 1
     )
@@ -505,50 +582,6 @@ def record_gpu_particles_pass(
         PIPELINE_COMPUTE,
         Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
     )
-
-    # Live GPU Multi-Carrier Dispatch 1: `gpu_vfx_ribbon_strip_build_shader` (expands ribbon control points + indirect draw)
-    if pipe_ribbon_build != 0 and len(frame_ribbon_strips) > 0:
-        var n_pts = min(64, len(frame_ribbon_strips) * 2)
-        zero_push_scratch(push_scratch)
-        push_scratch[0] = UInt32(n_pts)
-        push_scratch[1] = bitcast[DType.uint32](cam_pos.x)
-        push_scratch[2] = bitcast[DType.uint32](cam_pos.y)
-        push_scratch[3] = bitcast[DType.uint32](cam_pos.z)
-        push_scratch[4] = UInt32(em_off)
-        push_scratch[5] = UInt32(128)  # scratch ribbon vertex output in `BIND_AAA_POST_SCRATCH`
-        push_scratch[6] = UInt32(64)   # indirect draw args in `BIND_AAA_POST_SCRATCH[64..67]`
-        vk.dispatch_aaa(
-            cur_slot, pipe_ribbon_build, pipe_layout, desc_set, push_scratch, (n_pts + 63) // 64, 1
-        )
-        vk.memory_barrier2(
-            cur_slot,
-            PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_WRITE),
-            PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-        )
-
-    # Live GPU Multi-Carrier Dispatch 2: `gpu_vfx_mesh_instance_sim_shader` (simulates mesh particles + sub-emitter ring)
-    if pipe_mesh_sim != 0 and len(frame_mesh_particles) > 0:
-        var n_mp = min(256, len(frame_mesh_particles))
-        zero_push_scratch(push_scratch)
-        push_scratch[0] = UInt32(n_mp)
-        push_scratch[1] = bitcast[DType.uint32](max(Float32(0.0005), min(Float32(0.1), particle_dt_sec)))
-        push_scratch[2] = bitcast[DType.uint32](Float32(-9.81))
-        push_scratch[3] = UInt32(64)   # sub-emitter ring capacity
-        push_scratch[4] = UInt32(em_off)
-        push_scratch[5] = UInt32(72)   # indirect draw args in `BIND_AAA_POST_SCRATCH[72..76]`
-        push_scratch[6] = UInt32(80)   # sub-emitter ring base in `BIND_AAA_POST_SCRATCH`
-        vk.dispatch_aaa(
-            cur_slot, pipe_mesh_sim, pipe_layout, desc_set, push_scratch, (n_mp + 63) // 64, 1
-        )
-        vk.memory_barrier2(
-            cur_slot,
-            PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_WRITE),
-            PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-        )
 
     zero_push_scratch(push_scratch)
     push_scratch[0] = UInt32(render_w)
@@ -564,7 +597,7 @@ def record_gpu_particles_pass(
     if pipe_flipbook_comp != 0:
         var has_any_fb = False
         for e_i in range(n_em):
-            if (all_emitters[e_i].flags & PARTICLE_FLAG_FLIPBOOK) != 0:
+            if (frame_particle_emitters[e_i].flags & PARTICLE_FLAG_FLIPBOOK) != 0:
                 has_any_fb = True
                 break
         if has_any_fb:

@@ -48,6 +48,11 @@ from flint.platform.vulkan import (
     VulkanGpu,
     VulkanImage,
 )
+from flint.render.aaa_pass_staging import (
+    AsyncStagingRingTracker,
+    FRAMES_IN_FLIGHT,
+    LinearStagingRing,
+)
 
 comptime RG_QUEUE_GRAPHICS: Int = 0
 comptime RG_QUEUE_ASYNC_COMPUTE: Int = 1
@@ -319,15 +324,40 @@ struct GpuBufferLayout(Copyable, Movable):
             )
 
 
-@fieldwise_init
 struct RgCommandBatch(Copyable, ImplicitlyCopyable, Movable):
-    """Structured execution batch split across Vulkan <-> `RG_QUEUE_MAX_COMPUTE` `SharedGpuTimeline` handoffs."""
+    """Structured execution batch split across Graphics, Async Compute & MAX GPU `SharedGpuTimeline` handoffs.
+    Tracks exact `ssa_edges`-derived `wait_batch_mask` / `signal_batch_mask` for graphics/async-compute overlap."""
     var batch_index: Int
     var queue_kind: Int
     var first_pass: Int
     var last_pass: Int
     var wait_timeline_step: Int
     var signal_timeline_step: Int
+    var wait_batch_mask: UInt64
+    var signal_batch_mask: UInt64
+    var overlap_capable: Bool
+
+    def __init__(
+        out self,
+        batch_index: Int = 0,
+        queue_kind: Int = RG_QUEUE_GRAPHICS,
+        first_pass: Int = 0,
+        last_pass: Int = 0,
+        wait_timeline_step: Int = 0,
+        signal_timeline_step: Int = 0,
+        wait_batch_mask: UInt64 = 0,
+        signal_batch_mask: UInt64 = 0,
+        overlap_capable: Bool = False,
+    ):
+        self.batch_index = batch_index
+        self.queue_kind = queue_kind
+        self.first_pass = first_pass
+        self.last_pass = last_pass
+        self.wait_timeline_step = wait_timeline_step
+        self.signal_timeline_step = signal_timeline_step
+        self.wait_batch_mask = wait_batch_mask
+        self.signal_batch_mask = signal_batch_mask
+        self.overlap_capable = overlap_capable
 
 
 @fieldwise_init
@@ -1375,29 +1405,91 @@ struct AaaRenderGraph(Movable):
                     else:
                         read_stages_q2[rid] |= dst_st
 
-        # 3. Multi-queue `RgCommandBatch` splits across Graphics, Async Compute & MAX GPU timeline semaphores
+        # 3. Multi-queue `RgCommandBatch` splits across Graphics, Async Compute & MAX GPU timeline semaphores,
+        #    with exact `ssa_edges`-derived `wait_batch_mask` / `signal_batch_mask` for cross-queue overlap!
         if n_live > 0:
             var cur_batch_q = self.passes[self.compiled_pass_order[0]].queue_kind
             var batch_start = 0
-            var next_tl_step = 0
-            var pending_wait = 0
             for rank in range(1, n_live):
                 var pq = self.passes[self.compiled_pass_order[rank]].queue_kind
                 if pq != cur_batch_q:
-                    next_tl_step += 1
                     var b_idx = len(self.command_batches)
                     self.command_batches.append(
-                        RgCommandBatch(b_idx, cur_batch_q, batch_start, rank - 1, pending_wait, next_tl_step)
+                        RgCommandBatch(b_idx, cur_batch_q, batch_start, rank - 1, 0, 0, 0, 0, False)
                     )
-                    pending_wait = next_tl_step
                     cur_batch_q = pq
                     batch_start = rank
             var last_idx = len(self.command_batches)
             self.command_batches.append(
-                RgCommandBatch(last_idx, cur_batch_q, batch_start, n_live - 1, pending_wait, 0)
+                RgCommandBatch(last_idx, cur_batch_q, batch_start, n_live - 1, 0, 0, 0, 0, False)
             )
 
+            var n_batches = len(self.command_batches)
+            var pass_to_batch = List[Int](length=n_passes, fill=-1)
+            for bi in range(n_batches):
+                for r_i in range(self.command_batches[bi].first_pass, self.command_batches[bi].last_pass + 1):
+                    pass_to_batch[self.compiled_pass_order[r_i]] = bi
+
+            # Derive wait/signal bitmasks directly from live SSA dependency edges
+            for e in self.ssa_edges:
+                var bp = pass_to_batch[e.producer_pass] if (e.producer_pass >= 0 and e.producer_pass < n_passes) else -1
+                var bc = pass_to_batch[e.consumer_pass] if (e.consumer_pass >= 0 and e.consumer_pass < n_passes) else -1
+                if bp >= 0 and bc >= 0 and bp < bc:
+                    if bp < 64:
+                        self.command_batches[bc].wait_batch_mask |= UInt64(1) << UInt64(bp)
+                    if bc < 64:
+                        self.command_batches[bp].signal_batch_mask |= UInt64(1) << UInt64(bc)
+
+            # Assign timeline semaphore steps strictly from cross-queue SSA edges (enabling overlap when independent!)
+            var next_tl_step = 0
+            for bi in range(n_batches):
+                var q_i = self.command_batches[bi].queue_kind
+                var sig_m = self.command_batches[bi].signal_batch_mask
+                var needs_xqueue_signal = False
+                for bj in range(bi + 1, min(64, n_batches)):
+                    if ((sig_m >> UInt64(bj)) & UInt64(1)) != 0 and self.command_batches[bj].queue_kind != q_i:
+                        needs_xqueue_signal = True
+                        break
+                if needs_xqueue_signal:
+                    next_tl_step += 1
+                    self.command_batches[bi].signal_timeline_step = next_tl_step
+
+            for bi in range(n_batches):
+                var q_i = self.command_batches[bi].queue_kind
+                var wait_m = self.command_batches[bi].wait_batch_mask
+                var max_wait_step = 0
+                for bp in range(min(64, bi)):
+                    if ((wait_m >> UInt64(bp)) & UInt64(1)) != 0 and self.command_batches[bp].queue_kind != q_i:
+                        var s_step = self.command_batches[bp].signal_timeline_step
+                        if s_step > max_wait_step:
+                            max_wait_step = s_step
+                self.command_batches[bi].wait_timeline_step = max_wait_step
+                # Overlap-capable when an immediately preceding different-queue batch has no SSA dependency into `bi`
+                if bi > 0 and self.command_batches[bi - 1].queue_kind != q_i:
+                    var prev_bit = (wait_m >> UInt64(bi - 1)) & UInt64(1) if (bi - 1) < 64 else UInt64(0)
+                    self.command_batches[bi].overlap_capable = prev_bit == 0
+
         return True
+
+    def find_compiled_pass(self, name: String) -> Int:
+        """Returns the live pass index in `compiled_pass_order` matching `name`, or `-1` if culled/absent."""
+        for p_idx in self.compiled_pass_order:
+            if self.passes[p_idx].name == name:
+                return p_idx
+        return -1
+
+    def is_pass_live(self, pass_idx: Int) -> Bool:
+        """Returns True iff `pass_idx` survived dead-pass culling and is scheduled in `compiled_pass_order`."""
+        if pass_idx < 0 or pass_idx >= len(self.passes):
+            return False
+        return (not self.passes[pass_idx].culled) and self.passes[pass_idx].topo_rank >= 0
+
+    def passes_share_merge_group(self, pass_a: Int, pass_b: Int) -> Bool:
+        """Returns True iff `pass_a` and `pass_b` are compiled into the same `VK_KHR_dynamic_rendering` merge group."""
+        if not self.is_pass_live(pass_a) or not self.is_pass_live(pass_b):
+            return False
+        var ga = self.passes[pass_a].merged_group_id
+        return ga >= 0 and ga == self.passes[pass_b].merged_group_id
 
     def _queue_family_for_kind(self, kind: Int, graphics_family: UInt32, compute_family: UInt32) -> UInt32:
         if kind == RG_QUEUE_ASYNC_COMPUTE:
@@ -1610,7 +1702,7 @@ def bc_format_mip_bytes(width: Int, height: Int, mip_level: Int, vk_format: UInt
 
 
 struct AaaResidencyStreamer(Movable):
-    """Zero-hitch GPU Mip-Tail & Meshlet Residency Feedback Streamer."""
+    """Zero-hitch GPU Mip-Tail & Meshlet Residency Feedback Streamer (non-blocking `LinearStagingRing` + timeline)."""
     var resident_min_mip: List[Int]     # Current resident finest mip per bindless texture
     var requested_min_mip: List[Int]    # GPU feedback requested finest mip
     var streamed_bytes_total: Int
@@ -1625,6 +1717,14 @@ struct AaaResidencyStreamer(Movable):
     var vram_live_bytes: Int
     var vk_ptr: Int
     var initial_tail_mip: Int
+    var staging_ring: LinearStagingRing
+    var staging_tracker: AsyncStagingRingTracker
+    var ring_initialized: Bool
+    var ring_cursor: Int
+    var cmd_base: Int
+    var cmd_count: Int
+    var slot_fence_values: List[UInt64]
+    var retired_uploads_total: Int
 
     def __init__(out self, max_textures: Int = 256, initial_tail_mip: Int = 4):
         self.resident_min_mip = List[Int](length=max_textures, fill=initial_tail_mip)
@@ -1643,6 +1743,14 @@ struct AaaResidencyStreamer(Movable):
         self.vram_live_bytes = 0
         self.vk_ptr = 0
         self.initial_tail_mip = initial_tail_mip
+        self.staging_ring = LinearStagingRing()
+        self.staging_tracker = AsyncStagingRingTracker()
+        self.ring_initialized = False
+        self.ring_cursor = 0
+        self.cmd_base = -1
+        self.cmd_count = 0
+        self.slot_fence_values = List[UInt64](length=FRAMES_IN_FLIGHT, fill=UInt64(0))
+        self.retired_uploads_total = 0
 
     def _ensure_slot(mut self, slot: Int):
         if slot < 0:
@@ -1662,7 +1770,34 @@ struct AaaResidencyStreamer(Movable):
         if vk.device != 0 and len(vk.command_buffers) == 0:
             _ = vk.allocate_command_buffers(1)
 
+    def retire_completed_uploads(mut self) -> Int:
+        """Non-blocking timeline poll: retires finished staging ring slices with zero CPU stalls."""
+        if self.vk_ptr == 0 or not self.ring_initialized:
+            return 0
+        ref vk = Pointer[VulkanGpu, MutAnyOrigin](unsafe_from_address=self.vk_ptr)[unsafe_offset=0]
+        if vk.device == 0:
+            return 0
+        var done = vk.timeline_value()
+        var retired = self.staging_tracker.retire_up_to(done)
+        for rs in range(len(self.slot_fence_values)):
+            if self.slot_fence_values[rs] != 0 and done >= self.slot_fence_values[rs]:
+                self.staging_ring.reset_slot(vk, rs)
+                self.slot_fence_values[rs] = 0
+        self.retired_uploads_total += retired
+        return retired
+
     def detach_vulkan(mut self):
+        if self.vk_ptr != 0 and self.ring_initialized:
+            ref vk = Pointer[VulkanGpu, MutAnyOrigin](unsafe_from_address=self.vk_ptr)[unsafe_offset=0]
+            if vk.device != 0:
+                for rs in range(len(self.slot_fence_values)):
+                    if self.slot_fence_values[rs] != 0 and not vk.is_device_lost():
+                        _ = vk.wait(self.slot_fence_values[rs])
+                    self.slot_fence_values[rs] = 0
+                self.staging_ring.shutdown(vk)
+        self.ring_initialized = False
+        self.cmd_base = -1
+        self.cmd_count = 0
         for i in range(len(self.slot_images)):
             if self.slot_images[i].image != 0:
                 self.slot_images[i] = VulkanImage()
@@ -1684,14 +1819,28 @@ struct AaaResidencyStreamer(Movable):
         data_ptr: Int,
         data_bytes: Int,
     ) -> Int:
+        """Uploads a single mip through `LinearStagingRing` with non-blocking timeline retirement (no `vk.wait(f)`)."""
         if slot < 0 or self.vk_ptr == 0:
             return 0
         ref vk = Pointer[VulkanGpu, MutAnyOrigin](unsafe_from_address=self.vk_ptr)[unsafe_offset=0]
         if vk.device == 0:
             return 0
-        if len(vk.command_buffers) == 0:
-            if not vk.allocate_command_buffers(1):
+        if not self.ring_initialized:
+            if not self.staging_ring.init(vk, 2 * 1024 * 1024):
                 return 0
+            var base = vk.allocate_extra_command_buffers(FRAMES_IN_FLIGHT)
+            if base >= 0:
+                self.cmd_base = base
+                self.cmd_count = FRAMES_IN_FLIGHT
+            else:
+                if len(vk.command_buffers) == 0:
+                    if not vk.allocate_command_buffers(1):
+                        return 0
+                self.cmd_base = 0
+                self.cmd_count = 1
+            self.ring_initialized = True
+
+        _ = self.retire_completed_uploads()
         self._ensure_slot(slot)
         var eff_w = max(1, width)
         var eff_h = max(1, height)
@@ -1725,27 +1874,42 @@ struct AaaResidencyStreamer(Movable):
         var expected_bytes = mip_info[2]
         var stage_bytes = max(16, max(expected_bytes, data_bytes))
 
-        var staging = vk.create_buffer(stage_bytes, local=False)
-        if staging.vk_buffer == 0 or staging.cpu_address == 0:
-            if staging.vk_buffer != 0:
-                vk.destroy_buffer(staging)
+        # Pick a free `LinearStagingRing` slot; only reclaim oldest slot if all ring slots are still in flight
+        var rs = self.ring_cursor % FRAMES_IN_FLIGHT
+        if self.slot_fence_values[rs] != 0:
+            var alt = (rs + 1) % FRAMES_IN_FLIGHT
+            if self.slot_fence_values[alt] == 0:
+                rs = alt
+            else:
+                # Both slots in flight: wait only on the oldest fence (never on the new submit)
+                var oldest = rs if self.slot_fence_values[rs] <= self.slot_fence_values[alt] else alt
+                if not vk.is_device_lost():
+                    _ = vk.wait(self.slot_fence_values[oldest])
+                _ = self.retire_completed_uploads()
+                if self.slot_fence_values[oldest] != 0:
+                    self.staging_ring.reset_slot(vk, oldest)
+                    self.slot_fence_values[oldest] = 0
+                rs = oldest
+
+        var sl = self.staging_ring.alloc(vk, rs, stage_bytes, align=256)
+        if sl.cpu_address == 0 or sl.size < stage_bytes:
             return 0
 
         if data_ptr != 0 and data_bytes > 0:
             var copy_len = min(stage_bytes, data_bytes)
-            _ = external_call["memcpy", Int](staging.cpu_address, data_ptr, copy_len)
+            _ = external_call["memcpy", Int](sl.cpu_address, data_ptr, copy_len)
             if copy_len < stage_bytes:
-                _ = external_call["memset", Int](staging.cpu_address + copy_len, Int32(0), stage_bytes - copy_len)
+                _ = external_call["memset", Int](sl.cpu_address + copy_len, Int32(0), stage_bytes - copy_len)
         else:
-            _ = external_call["memset", Int](staging.cpu_address, Int32(0x7F), stage_bytes)
+            _ = external_call["memset", Int](sl.cpu_address, Int32(0x7F), stage_bytes)
 
-        if not vk.begin_commands(0):
-            vk.destroy_buffer(staging)
+        var cmd_slot = self.cmd_base + (rs % max(1, self.cmd_count))
+        if not vk.begin_commands(cmd_slot):
             return 0
 
         if not self.slot_layouts_init[slot]:
             vk.transition_image_mip_range(
-                0,
+                cmd_slot,
                 self.slot_images[slot],
                 0,
                 eff_mips,
@@ -1760,7 +1924,7 @@ struct AaaResidencyStreamer(Movable):
             self.slot_images[slot].layout = LAYOUT_SHADER_READ_ONLY
 
         vk.transition_image_mip_range(
-            0,
+            cmd_slot,
             self.slot_images[slot],
             eff_mip,
             1,
@@ -1771,9 +1935,11 @@ struct AaaResidencyStreamer(Movable):
             PIPELINE_TRANSFER,
             ACCESS_TRANSFER_WRITE,
         )
-        vk.upload_image_mip(0, self.slot_images[slot], staging, 0, eff_mip, mip_w, mip_h)
+        self.staging_ring.upload_to_image_mip(
+            vk, cmd_slot, rs, sl, self.slot_images[slot], eff_mip, mip_w, mip_h
+        )
         vk.transition_image_mip_range(
-            0,
+            cmd_slot,
             self.slot_images[slot],
             eff_mip,
             1,
@@ -1784,10 +1950,12 @@ struct AaaResidencyStreamer(Movable):
             PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER,
             ACCESS_SHADER_READ,
         )
-        var f = vk.submit(0)
-        if f != 0:
-            _ = vk.wait(f)
-        vk.destroy_buffer(staging)
+        var f = vk.submit(cmd_slot)
+        if f == 0:
+            return 0
+        self.slot_fence_values[rs] = f
+        self.staging_tracker.enqueue(rs, f, stage_bytes)
+        self.ring_cursor = (rs + 1) % FRAMES_IN_FLIGHT
 
         self.slot_mip_mask[slot] |= UInt32(1) << UInt32(eff_mip)
         if eff_mip < self.resident_min_mip[slot]:

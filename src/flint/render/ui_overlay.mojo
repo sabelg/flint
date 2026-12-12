@@ -351,6 +351,83 @@ def _emit_msdf_median(mut s: AaaSpirvModule, r: UInt32, g: UInt32, b: UInt32) ->
 
 
 @always_inline
+def _emit_poly_smin(mut s: AaaSpirvModule, d_a: UInt32, d_b: UInt32, k: UInt32) -> UInt32:
+    """IQ polynomial smooth-min `min(a, b) - h^2 * k * 0.25` for Liquid Glass droplet merging."""
+    var safe_k = s.nmax(s.float(1e-4), k)
+    var h = s.fdiv(s.nmax(s.fsub(safe_k, s.fabs(s.fsub(d_a, d_b))), s.float(0.0)), safe_k)
+    return s.fsub(s.nmin(d_a, d_b), s.fmul(s.fmul(h, h), s.fmul(safe_k, s.float(0.25))))
+
+
+@always_inline
+def _emit_sample_ui_backdrop(
+    mut s: AaaSpirvModule,
+    direct_swapchain: Bool,
+    swap_img: Tuple[UInt32, UInt32],
+    b_hist: UInt32,
+    out_ldr_off: UInt32,
+    out_w: UInt32,
+    out_h: UInt32,
+    is_hdr10: UInt32,
+    bg_lds_r: Tuple[UInt32, UInt32],
+    bg_lds_g: Tuple[UInt32, UInt32],
+    bg_lds_b: Tuple[UInt32, UInt32],
+    tile_x0_u: UInt32,
+    tile_y0_u: UInt32,
+    gx_u: UInt32,
+    gy_u: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Expanded backdrop sample: reads race-free 16x16 workgroup LDS inside the tile and falls back
+    to direct `swap_img` / `b_hist` fetch outside the tile so Liquid Glass refraction has zero tile seams!"""
+    var cx = s.umin(s.isub(out_w, s.uint(1)), gx_u)
+    var cy = s.umin(s.isub(out_h, s.uint(1)), gy_u)
+    var in_tile = s.logical_and(
+        s.logical_and(s.uge(cx, tile_x0_u), s.ult(cx, s.iadd(tile_x0_u, s.uint(16)))),
+        s.logical_and(s.uge(cy, tile_y0_u), s.ult(cy, s.iadd(tile_y0_u, s.uint(16)))),
+    )
+    var res_r = s.fvar(s.float(0.0))
+    var res_g = s.fvar(s.float(0.0))
+    var res_b = s.fvar(s.float(0.0))
+    s.begin_if(in_tile)
+    var l_off = s.iadd(s.imul(s.isub(cy, tile_y0_u), s.uint(16)), s.isub(cx, tile_x0_u))
+    s.store(res_r, s.load_workgroup_f32(bg_lds_r[0], bg_lds_r[1], l_off))
+    s.store(res_g, s.load_workgroup_f32(bg_lds_g[0], bg_lds_g[1], l_off))
+    s.store(res_b, s.load_workgroup_f32(bg_lds_b[0], bg_lds_b[1], l_off))
+    s.begin_else()
+    if direct_swapchain:
+        var v4 = s.image_read(swap_img, s.uvec2(cx, cy))
+        var vx = s.extract_f(v4, 0)
+        var vy = s.extract_f(v4, 1)
+        var vz = s.extract_f(v4, 2)
+        s.begin_if(is_hdr10)
+        s.store(res_r, _emit_pq_eotf_100nits(s, vx))
+        s.store(res_g, _emit_pq_eotf_100nits(s, vy))
+        s.store(res_b, _emit_pq_eotf_100nits(s, vz))
+        s.begin_else()
+        s.store(res_r, vx)
+        s.store(res_g, vy)
+        s.store(res_b, vz)
+        s.end_if()
+    else:
+        var raw = s.load_word(b_hist, s.iadd(out_ldr_off, s.iadd(s.imul(cy, out_w), cx)))
+        s.begin_if(is_hdr10)
+        var inv1023 = s.float(1.0 / 1023.0)
+        var pqr = s.fmul(s.float_from_uint(s.bit_and(raw, s.uint(0x3FF))), inv1023)
+        var pqg = s.fmul(s.float_from_uint(s.bit_and(s.shr(raw, s.uint(10)), s.uint(0x3FF))), inv1023)
+        var pqb = s.fmul(s.float_from_uint(s.bit_and(s.shr(raw, s.uint(20)), s.uint(0x3FF))), inv1023)
+        s.store(res_r, _emit_pq_eotf_100nits(s, pqr))
+        s.store(res_g, _emit_pq_eotf_100nits(s, pqg))
+        s.store(res_b, _emit_pq_eotf_100nits(s, pqb))
+        s.begin_else()
+        var rgba = _emit_unpack_flint_argb(s, raw)
+        s.store(res_r, rgba[0])
+        s.store(res_g, rgba[1])
+        s.store(res_b, rgba[2])
+        s.end_if()
+    s.end_if()
+    return (s.load_f(res_r), s.load_f(res_g), s.load_f(res_b))
+
+
+@always_inline
 def _emit_rounded_box_sdf(
     mut s: AaaSpirvModule,
     px: UInt32,
@@ -535,6 +612,15 @@ def aaa_ui_overlay_shader(
     s.begin_if(s.fgt(c_p1, s.float(0.01)))
     s.store(pad_v, s.fadd(s.load_f(pad_v), s.nmin(c_p1, s.float(16.0))))
     s.end_if()
+    s.begin_if(
+        s.logical_and(
+            s.ieq(c_kind, s.uint(PRIM_GLASS_LENS)),
+            s.ine(s.bit_and(c_flags, s.uint(UI_FLAG_GLASS_SMIN)), s.uint(0)),
+        )
+    )
+    var c_smin_k = s.nclamp(s.load_float(b_post, s.iadd(base_w, s.uint(7))), s.float(0.0), s.float(64.0))
+    s.store(pad_v, s.fadd(s.load_f(pad_v), c_smin_k))
+    s.end_if()
 
     var eff_pad = s.load_f(pad_v)
     var ccx0_f = s.float_from_uint(s.bit_and(c_cxy0, s.uint(0xFFFF)))
@@ -678,6 +764,15 @@ def aaa_ui_overlay_shader(
     s.end_if()
     s.begin_if(s.fgt(param1, s.float(0.01)))
     s.store(box_pad, s.fadd(s.load_f(box_pad), s.nmin(param1, s.float(16.0))))
+    s.end_if()
+    s.begin_if(
+        s.logical_and(
+            s.ieq(kind, s.uint(PRIM_GLASS_LENS)),
+            s.ine(s.bit_and(flags, s.uint(UI_FLAG_GLASS_SMIN)), s.uint(0)),
+        )
+    )
+    var gl_smin_pad = s.nclamp(s.load_float(b_post, s.iadd(pb, s.uint(7))), s.float(0.0), s.float(64.0))
+    s.store(box_pad, s.fadd(s.load_f(box_pad), gl_smin_pad))
     s.end_if()
 
     var bp_val = s.load_f(box_pad)
@@ -1338,7 +1433,7 @@ def aaa_ui_overlay_shader(
 
     # ------------------------------------------------------------------------
     # Kind 9 (`PRIM_GLASS_LENS`): Refracting / Frosted Liquid Glass Lens SDF
-    #   u0=ior, v0=dispersion, u1=blur_radius, v1=smin_k,
+    #   u0=ior, v0=dispersion, u1=blur_radius, v1=smin_k (`UI_FLAG_GLASS_SMIN`),
     #   param0=corner_radius, param1=bevel_px, param2=fresnel_strength,
     #   fill_rgba=tint, sec_rgba=rim
     # ------------------------------------------------------------------------
@@ -1348,7 +1443,65 @@ def aaa_ui_overlay_shader(
     var gl_cx = s.fadd(x0, gl_w_half)
     var gl_cy = s.fadd(y0, gl_h_half)
     var gl_rad = s.nclamp(param0, s.float(0.0), s.nmin(gl_w_half, gl_h_half))
-    var d_gl = _emit_rounded_box_sdf(s, fgx, fgy, gl_cx, gl_cy, gl_w_half, gl_h_half, gl_rad)
+    var d_gl_v = s.fvar(_emit_rounded_box_sdf(s, fgx, fgy, gl_cx, gl_cy, gl_w_half, gl_h_half, gl_rad))
+    var d_gl_dx_v = s.fvar(_emit_rounded_box_sdf(s, s.fadd(fgx, s.float(1.0)), fgy, gl_cx, gl_cy, gl_w_half, gl_h_half, gl_rad))
+    var d_gl_dy_v = s.fvar(_emit_rounded_box_sdf(s, fgx, s.fadd(fgy, s.float(1.0)), gl_cx, gl_cy, gl_w_half, gl_h_half, gl_rad))
+    var smin_deferred = s.uvar(s.uint(0))
+    var has_glass_smin = s.logical_and(
+        s.ine(s.bit_and(flags, s.uint(UI_FLAG_GLASS_SMIN)), s.uint(0)),
+        s.fgt(v1, s.float(0.01)),
+    )
+    s.begin_if(has_glass_smin)
+    var smin_k = s.nclamp(v1, s.float(1.0), s.float(64.0))
+    var sj_v = s.uvar(s.uint(0))
+    s.begin_loop()
+    var sj = s.load_u(sj_v)
+    s.break_if(s.uge(sj, chunk_hits))
+    s.begin_if(s.ine(sj, i))
+    var o_pidx = s.load_workgroup_u32(ordered_prims[0], ordered_prims[1], sj)
+    var o_pb = s.iadd(prims_off, s.imul(o_pidx, s.uint(16)))
+    var o_hdr = s.load_word(b_post, s.iadd(o_pb, s.uint(15)))
+    var o_kind = s.bit_and(o_hdr, s.uint(0xF))
+    var o_flags = s.shr(o_hdr, s.uint(16))
+    s.begin_if(
+        s.logical_and(
+            s.ieq(o_kind, s.uint(PRIM_GLASS_LENS)),
+            s.ine(s.bit_and(o_flags, s.uint(UI_FLAG_GLASS_SMIN)), s.uint(0)),
+        )
+    )
+    var ox0 = s.load_float(b_post, o_pb)
+    var oy0 = s.load_float(b_post, s.iadd(o_pb, s.uint(1)))
+    var ox1 = s.load_float(b_post, s.iadd(o_pb, s.uint(2)))
+    var oy1 = s.load_float(b_post, s.iadd(o_pb, s.uint(3)))
+    var o_k = s.nclamp(s.load_float(b_post, s.iadd(o_pb, s.uint(7))), s.float(1.0), s.float(64.0))
+    var o_p0 = s.load_float(b_post, s.iadd(o_pb, s.uint(12)))
+    var o_wh = s.fmul(s.nmax(s.float(0.5), s.fsub(ox1, ox0)), s.float(0.5))
+    var o_hh = s.fmul(s.nmax(s.float(0.5), s.fsub(oy1, oy0)), s.float(0.5))
+    var o_cx = s.fadd(ox0, o_wh)
+    var o_cy = s.fadd(oy0, o_hh)
+    var o_rad = s.nclamp(o_p0, s.float(0.0), s.nmin(o_wh, o_hh))
+    var eff_k = s.nmax(smin_k, o_k)
+    var o_in_box = s.logical_and(
+        s.logical_and(s.fge(fgx, s.fsub(s.nmin(ox0, ox1), eff_k)), s.fge(s.fadd(s.nmax(ox0, ox1), eff_k), fgx)),
+        s.logical_and(s.fge(fgy, s.fsub(s.nmin(oy0, oy1), eff_k)), s.fge(s.fadd(s.nmax(oy0, oy1), eff_k), fgy)),
+    )
+    s.begin_if(s.logical_and(s.ult(i, sj), o_in_box))
+    s.store(smin_deferred, s.uint(1))
+    s.end_if()
+    var od = _emit_rounded_box_sdf(s, fgx, fgy, o_cx, o_cy, o_wh, o_hh, o_rad)
+    var od_x = _emit_rounded_box_sdf(s, s.fadd(fgx, s.float(1.0)), fgy, o_cx, o_cy, o_wh, o_hh, o_rad)
+    var od_y = _emit_rounded_box_sdf(s, fgx, s.fadd(fgy, s.float(1.0)), o_cx, o_cy, o_wh, o_hh, o_rad)
+    s.store(d_gl_v, _emit_poly_smin(s, s.load_f(d_gl_v), od, eff_k))
+    s.store(d_gl_dx_v, _emit_poly_smin(s, s.load_f(d_gl_dx_v), od_x, eff_k))
+    s.store(d_gl_dy_v, _emit_poly_smin(s, s.load_f(d_gl_dy_v), od_y, eff_k))
+    s.end_if()
+    s.end_if()
+    s.store(sj_v, s.iadd(sj, s.uint(1)))
+    s.end_loop()
+    s.end_if()
+
+    s.begin_if(s.ieq(s.load_u(smin_deferred), s.uint(0)))
+    var d_gl = s.load_f(d_gl_v)
     var cov_gl = s.nclamp(s.fsub(s.float(0.5), d_gl), s.float(0.0), s.float(1.0))
 
     # Optional outer drop shadow under the lens
@@ -1378,13 +1531,15 @@ def aaa_ui_overlay_shader(
         s.float(0.0),
     )
 
-    # Analytical inward bezel normal + domed lens height profile
+    # Analytical inward bezel normal (or smooth-min SDF gradient when `UI_FLAG_GLASS_SMIN` merges droplets!)
     var gl_qx = s.fsub(fgx, gl_cx)
     var gl_qy = s.fsub(fgy, gl_cy)
     var gl_ex = s.nmax(s.float(0.0), s.fsub(gl_w_half, gl_rad))
     var gl_ey = s.nmax(s.float(0.0), s.fsub(gl_h_half, gl_rad))
-    var gl_vx = s.fsub(gl_qx, s.nclamp(gl_qx, s.fneg(gl_ex), gl_ex))
-    var gl_vy = s.fsub(gl_qy, s.nclamp(gl_qy, s.fneg(gl_ey), gl_ey))
+    var gl_vx_a = s.fsub(gl_qx, s.nclamp(gl_qx, s.fneg(gl_ex), gl_ex))
+    var gl_vy_a = s.fsub(gl_qy, s.nclamp(gl_qy, s.fneg(gl_ey), gl_ey))
+    var gl_vx = s.select_f(has_glass_smin, s.fsub(s.load_f(d_gl_dx_v), d_gl), gl_vx_a)
+    var gl_vy = s.select_f(has_glass_smin, s.fsub(s.load_f(d_gl_dy_v), d_gl), gl_vy_a)
     var gl_vlen = s.fsqrt(s.fadd(s.fma(gl_vx, gl_vx, s.fmul(gl_vy, gl_vy)), s.float(1e-4)))
     var gl_nx = s.fdiv(gl_vx, gl_vlen)
     var gl_ny = s.fdiv(gl_vy, gl_vlen)
@@ -1392,14 +1547,14 @@ def aaa_ui_overlay_shader(
     var gl_sin_th = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fmul(gl_edge_t, gl_edge_t))))
     var gl_nz = s.nmax(s.float(0.05), gl_edge_t)
 
-    # Refracted + chromatically dispersed frosted backdrop from tile LDS
+    # Refracted + chromatically dispersed frosted backdrop with expanded full-screen sampling (zero 16x16 seams!)
     s.begin_if(glass_enabled)
-    var gl_max_lx = s.umin(s.uint(15), s.isub(s.isub(out_w, s.uint(1)), tile_x0_u))
-    var gl_max_ly = s.umin(s.uint(15), s.isub(s.isub(out_h, s.uint(1)), tile_y0_u))
-    var gl_max_lxf = s.float_from_uint(gl_max_lx)
-    var gl_max_lyf = s.float_from_uint(gl_max_ly)
-    var gl_lxf = s.float_from_uint(lx)
-    var gl_lyf = s.float_from_uint(ly)
+    var gl_max_gx = s.isub(out_w, s.uint(1))
+    var gl_max_gy = s.isub(out_h, s.uint(1))
+    var gl_max_gxf = s.float_from_uint(gl_max_gx)
+    var gl_max_gyf = s.float_from_uint(gl_max_gy)
+    var gl_gxf = s.float_from_uint(gx)
+    var gl_gyf = s.float_from_uint(gy)
     var gl_refr_mag = s.fmul(s.fmul(s.fsub(gl_ior, s.float(1.0)), gl_bevel), s.fmul(gl_sin_th, s.float(0.55)))
     var gl_dx_g = s.fmul(gl_nx, gl_refr_mag)
     var gl_dy_g = s.fmul(gl_ny, gl_refr_mag)
@@ -1407,78 +1562,45 @@ def aaa_ui_overlay_shader(
     var gl_disp_m = s.nmax(s.float(0.5), s.fsub(s.float(1.0), gl_disp))
     var gl_rblur = s.umin(s.uint(4), s.umax(s.uint(1), s.saturate_uint(s.fadd(s.fmul(u1, s.float(0.5)), s.float(0.5)))))
 
-    var rx_c = s.saturate_uint(s.nclamp(s.fsub(gl_lxf, s.fmul(gl_dx_g, gl_disp_p)), s.float(0.0), gl_max_lxf))
-    var ry_c = s.saturate_uint(s.nclamp(s.fsub(gl_lyf, s.fmul(gl_dy_g, gl_disp_p)), s.float(0.0), gl_max_lyf))
-    var gx_c = s.saturate_uint(s.nclamp(s.fsub(gl_lxf, gl_dx_g), s.float(0.0), gl_max_lxf))
-    var gy_c = s.saturate_uint(s.nclamp(s.fsub(gl_lyf, gl_dy_g), s.float(0.0), gl_max_lyf))
-    var bx_c = s.saturate_uint(s.nclamp(s.fsub(gl_lxf, s.fmul(gl_dx_g, gl_disp_m)), s.float(0.0), gl_max_lxf))
-    var by_c = s.saturate_uint(s.nclamp(s.fsub(gl_lyf, s.fmul(gl_dy_g, gl_disp_m)), s.float(0.0), gl_max_lyf))
+    var rx_c = s.saturate_uint(s.nclamp(s.fsub(gl_gxf, s.fmul(gl_dx_g, gl_disp_p)), s.float(0.0), gl_max_gxf))
+    var ry_c = s.saturate_uint(s.nclamp(s.fsub(gl_gyf, s.fmul(gl_dy_g, gl_disp_p)), s.float(0.0), gl_max_gyf))
+    var gx_c = s.saturate_uint(s.nclamp(s.fsub(gl_gxf, gl_dx_g), s.float(0.0), gl_max_gxf))
+    var gy_c = s.saturate_uint(s.nclamp(s.fsub(gl_gyf, gl_dy_g), s.float(0.0), gl_max_gyf))
+    var bx_c = s.saturate_uint(s.nclamp(s.fsub(gl_gxf, s.fmul(gl_dx_g, gl_disp_m)), s.float(0.0), gl_max_gxf))
+    var by_c = s.saturate_uint(s.nclamp(s.fsub(gl_gyf, s.fmul(gl_dy_g, gl_disp_m)), s.float(0.0), gl_max_gyf))
 
     var rx_lo = s.select_u(s.uge(rx_c, gl_rblur), s.isub(rx_c, gl_rblur), s.uint(0))
-    var rx_hi = s.umin(gl_max_lx, s.iadd(rx_c, gl_rblur))
+    var rx_hi = s.umin(gl_max_gx, s.iadd(rx_c, gl_rblur))
     var ry_lo = s.select_u(s.uge(ry_c, gl_rblur), s.isub(ry_c, gl_rblur), s.uint(0))
-    var ry_hi = s.umin(gl_max_ly, s.iadd(ry_c, gl_rblur))
-    var gl_ref_r = s.fma(
-        s.load_workgroup_f32(bg_lds_r[0], bg_lds_r[1], s.iadd(s.imul(ry_c, s.uint(16)), rx_c)),
-        s.float(0.32),
-        s.fmul(
-            s.fadd(
-                s.fadd(
-                    s.load_workgroup_f32(bg_lds_r[0], bg_lds_r[1], s.iadd(s.imul(ry_lo, s.uint(16)), rx_lo)),
-                    s.load_workgroup_f32(bg_lds_r[0], bg_lds_r[1], s.iadd(s.imul(ry_lo, s.uint(16)), rx_hi)),
-                ),
-                s.fadd(
-                    s.load_workgroup_f32(bg_lds_r[0], bg_lds_r[1], s.iadd(s.imul(ry_hi, s.uint(16)), rx_lo)),
-                    s.load_workgroup_f32(bg_lds_r[0], bg_lds_r[1], s.iadd(s.imul(ry_hi, s.uint(16)), rx_hi)),
-                ),
-            ),
-            s.float(0.17),
-        ),
-    )
+    var ry_hi = s.umin(gl_max_gy, s.iadd(ry_c, gl_rblur))
+    var lr0 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, rx_c, ry_c)[0]
+    var lr1 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, rx_lo, ry_lo)[0]
+    var lr2 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, rx_hi, ry_lo)[0]
+    var lr3 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, rx_lo, ry_hi)[0]
+    var lr4 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, rx_hi, ry_hi)[0]
+    var gl_ref_r = s.fma(lr0, s.float(0.32), s.fmul(s.fadd(s.fadd(lr1, lr2), s.fadd(lr3, lr4)), s.float(0.17)))
 
     var gx_lo = s.select_u(s.uge(gx_c, gl_rblur), s.isub(gx_c, gl_rblur), s.uint(0))
-    var gx_hi = s.umin(gl_max_lx, s.iadd(gx_c, gl_rblur))
+    var gx_hi = s.umin(gl_max_gx, s.iadd(gx_c, gl_rblur))
     var gy_lo = s.select_u(s.uge(gy_c, gl_rblur), s.isub(gy_c, gl_rblur), s.uint(0))
-    var gy_hi = s.umin(gl_max_ly, s.iadd(gy_c, gl_rblur))
-    var gl_ref_g = s.fma(
-        s.load_workgroup_f32(bg_lds_g[0], bg_lds_g[1], s.iadd(s.imul(gy_c, s.uint(16)), gx_c)),
-        s.float(0.32),
-        s.fmul(
-            s.fadd(
-                s.fadd(
-                    s.load_workgroup_f32(bg_lds_g[0], bg_lds_g[1], s.iadd(s.imul(gy_lo, s.uint(16)), gx_lo)),
-                    s.load_workgroup_f32(bg_lds_g[0], bg_lds_g[1], s.iadd(s.imul(gy_lo, s.uint(16)), gx_hi)),
-                ),
-                s.fadd(
-                    s.load_workgroup_f32(bg_lds_g[0], bg_lds_g[1], s.iadd(s.imul(gy_hi, s.uint(16)), gx_lo)),
-                    s.load_workgroup_f32(bg_lds_g[0], bg_lds_g[1], s.iadd(s.imul(gy_hi, s.uint(16)), gx_hi)),
-                ),
-            ),
-            s.float(0.17),
-        ),
-    )
+    var gy_hi = s.umin(gl_max_gy, s.iadd(gy_c, gl_rblur))
+    var lg0 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, gx_c, gy_c)[1]
+    var lg1 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, gx_lo, gy_lo)[1]
+    var lg2 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, gx_hi, gy_lo)[1]
+    var lg3 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, gx_lo, gy_hi)[1]
+    var lg4 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, gx_hi, gy_hi)[1]
+    var gl_ref_g = s.fma(lg0, s.float(0.32), s.fmul(s.fadd(s.fadd(lg1, lg2), s.fadd(lg3, lg4)), s.float(0.17)))
 
     var bx_lo = s.select_u(s.uge(bx_c, gl_rblur), s.isub(bx_c, gl_rblur), s.uint(0))
-    var bx_hi = s.umin(gl_max_lx, s.iadd(bx_c, gl_rblur))
+    var bx_hi = s.umin(gl_max_gx, s.iadd(bx_c, gl_rblur))
     var by_lo = s.select_u(s.uge(by_c, gl_rblur), s.isub(by_c, gl_rblur), s.uint(0))
-    var by_hi = s.umin(gl_max_ly, s.iadd(by_c, gl_rblur))
-    var gl_ref_b = s.fma(
-        s.load_workgroup_f32(bg_lds_b[0], bg_lds_b[1], s.iadd(s.imul(by_c, s.uint(16)), bx_c)),
-        s.float(0.32),
-        s.fmul(
-            s.fadd(
-                s.fadd(
-                    s.load_workgroup_f32(bg_lds_b[0], bg_lds_b[1], s.iadd(s.imul(by_lo, s.uint(16)), bx_lo)),
-                    s.load_workgroup_f32(bg_lds_b[0], bg_lds_b[1], s.iadd(s.imul(by_lo, s.uint(16)), bx_hi)),
-                ),
-                s.fadd(
-                    s.load_workgroup_f32(bg_lds_b[0], bg_lds_b[1], s.iadd(s.imul(by_hi, s.uint(16)), bx_lo)),
-                    s.load_workgroup_f32(bg_lds_b[0], bg_lds_b[1], s.iadd(s.imul(by_hi, s.uint(16)), bx_hi)),
-                ),
-            ),
-            s.float(0.17),
-        ),
-    )
+    var by_hi = s.umin(gl_max_gy, s.iadd(by_c, gl_rblur))
+    var lb0 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, bx_c, by_c)[2]
+    var lb1 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, bx_lo, by_lo)[2]
+    var lb2 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, bx_hi, by_lo)[2]
+    var lb3 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, bx_lo, by_hi)[2]
+    var lb4 = _emit_sample_ui_backdrop(s, direct_swapchain, swap_img, b_hist, out_ldr_off, out_w, out_h, is_hdr10, bg_lds_r, bg_lds_g, bg_lds_b, tile_x0_u, tile_y0_u, bx_hi, by_hi)[2]
+    var gl_ref_b = s.fma(lb0, s.float(0.32), s.fmul(s.fadd(s.fadd(lb1, lb2), s.fadd(lb3, lb4)), s.float(0.17)))
     _emit_blend_over(s, accum_r, accum_g, accum_b, gl_ref_r, gl_ref_g, gl_ref_b, cov_gl)
     s.end_if()
 
@@ -1503,6 +1625,7 @@ def aaa_ui_overlay_shader(
     var wgl_sp = _emit_ui_srgb_to_working(s, is_hdr10, is_scrgb, pw_nits, s.float(1.0), s.float(1.0), s.float(1.0))
     _emit_blend_over(s, accum_r, accum_g, accum_b, wgl_sp[0], wgl_sp[1], wgl_sp[2], gl_spec_a)
     s.end_if()
+    s.end_if()  # smin_deferred == 0
     s.end_if()
 
     s.end_if()  # in_box
@@ -1591,10 +1714,10 @@ def aaa_ui_present_fragment_shader() -> List[UInt32]:
     var disp_mode_f = s.push_word(5)
     var ui_time_sec = s.push_float(6)
     var is_srgb_rt = s.ine(s.push_word(10), s.uint(0))
+    var is_hdr10_rt = s.ieq(disp_mode_f, s.uint(1))
     var is_scrgb_rt = s.ieq(disp_mode_f, s.uint(3))
     var raw_pw_f = s.push_float(12)
     var pw_nits_f = s.select_f(s.fgt(raw_pw_f, s.float(1.0)), raw_pw_f, s.float(203.0))
-    var scrgb_pw_f = s.fdiv(pw_nits_f, s.float(80.0))
 
     var acc_r = s.fvar(s.float(0.0))
     var acc_g = s.fvar(s.float(0.0))
@@ -1639,6 +1762,14 @@ def aaa_ui_present_fragment_shader() -> List[UInt32]:
         ),
     )
     s.end_if()
+    s.begin_if(
+        s.logical_and(
+            s.ieq(kind, s.uint(PRIM_GLASS_LENS)),
+            s.ine(s.bit_and(flags, s.uint(UI_FLAG_GLASS_SMIN)), s.uint(0)),
+        )
+    )
+    s.store(pad_v, s.fadd(s.load_f(pad_v), s.nclamp(s.load_float(b_post, s.iadd(pb, s.uint(7))), s.float(0.0), s.float(64.0))))
+    s.end_if()
     var pad = s.load_f(pad_v)
     var in_box = s.logical_and(
         s.logical_and(s.fge(fgx, s.fsub(s.nmin(x0, x1), pad)), s.fge(s.fadd(s.nmax(x0, x1), pad), fgx)),
@@ -1647,10 +1778,21 @@ def aaa_ui_present_fragment_shader() -> List[UInt32]:
     s.begin_if(in_box)
     var rgba = _emit_unpack_flint_argb(s, s.load_word(b_post, s.iadd(pb, s.uint(10))))
     var sec_rgba = _emit_unpack_flint_argb(s, s.load_word(b_post, s.iadd(pb, s.uint(11))))
+    # Linearize UI sRGB colors before compositing so blending is physically linear across SDR/sRGB/scRGB/HDR10 PQ!
+    var lin_fill = (
+        _emit_srgb_eotf(s, rgba[0]),
+        _emit_srgb_eotf(s, rgba[1]),
+        _emit_srgb_eotf(s, rgba[2]),
+    )
+    var lin_sec = (
+        _emit_srgb_eotf(s, sec_rgba[0]),
+        _emit_srgb_eotf(s, sec_rgba[1]),
+        _emit_srgb_eotf(s, sec_rgba[2]),
+    )
     var cov_v = s.fvar(s.float(0.0))
-    var sr_v = s.fvar(rgba[0])
-    var sg_v = s.fvar(rgba[1])
-    var sb_v = s.fvar(rgba[2])
+    var sr_v = s.fvar(lin_fill[0])
+    var sg_v = s.fvar(lin_fill[1])
+    var sb_v = s.fvar(lin_fill[2])
     var sa_v = s.fvar(rgba[3])
     s.begin_if(s.ieq(kind, s.uint(PRIM_SHAPE)))
     var hw = s.fmul(s.nmax(s.float(0.5), s.fsub(x1, x0)), s.float(0.5))
@@ -1676,13 +1818,13 @@ def aaa_ui_present_fragment_shader() -> List[UInt32]:
     var cov_in = s.nclamp(s.fsub(s.float(0.5), s.fadd(d_s, param1)), s.float(0.0), s.float(1.0))
     var fill_a = s.fmul(rgba[3], cov_in)
     var fill_oma = s.fsub(s.float(1.0), fill_a)
-    s.store(acc_r, s.fma(s.load_f(acc_r), fill_oma, s.fmul(rgba[0], fill_a)))
-    s.store(acc_g, s.fma(s.load_f(acc_g), fill_oma, s.fmul(rgba[1], fill_a)))
-    s.store(acc_b, s.fma(s.load_f(acc_b), fill_oma, s.fmul(rgba[2], fill_a)))
+    s.store(acc_r, s.fma(s.load_f(acc_r), fill_oma, s.fmul(lin_fill[0], fill_a)))
+    s.store(acc_g, s.fma(s.load_f(acc_g), fill_oma, s.fmul(lin_fill[1], fill_a)))
+    s.store(acc_b, s.fma(s.load_f(acc_b), fill_oma, s.fmul(lin_fill[2], fill_a)))
     s.store(acc_a, s.fma(s.load_f(acc_a), fill_oma, fill_a))
-    s.store(sr_v, sec_rgba[0])
-    s.store(sg_v, sec_rgba[1])
-    s.store(sb_v, sec_rgba[2])
+    s.store(sr_v, lin_sec[0])
+    s.store(sg_v, lin_sec[1])
+    s.store(sb_v, lin_sec[2])
     s.store(sa_v, sec_rgba[3])
     s.store(cov_v, s.nmax(s.float(0.0), s.fsub(cov_outer, cov_in)))
     s.begin_else()
@@ -1725,9 +1867,9 @@ def aaa_ui_present_fragment_shader() -> List[UInt32]:
     var cov_tr = s.nclamp(s.fsub(s.float(0.5), d_arc_ring), s.float(0.0), s.float(1.0))
     var tr_a = s.fmul(sec_rgba[3], cov_tr)
     var tr_oma = s.fsub(s.float(1.0), tr_a)
-    s.store(acc_r, s.fma(s.load_f(acc_r), tr_oma, s.fmul(sec_rgba[0], tr_a)))
-    s.store(acc_g, s.fma(s.load_f(acc_g), tr_oma, s.fmul(sec_rgba[1], tr_a)))
-    s.store(acc_b, s.fma(s.load_f(acc_b), tr_oma, s.fmul(sec_rgba[2], tr_a)))
+    s.store(acc_r, s.fma(s.load_f(acc_r), tr_oma, s.fmul(lin_sec[0], tr_a)))
+    s.store(acc_g, s.fma(s.load_f(acc_g), tr_oma, s.fmul(lin_sec[1], tr_a)))
+    s.store(acc_b, s.fma(s.load_f(acc_b), tr_oma, s.fmul(lin_sec[2], tr_a)))
     s.store(acc_a, s.fma(s.load_f(acc_a), tr_oma, tr_a))
     s.end_if()
     var sw_abs = s.fabs(arc_sweep)
@@ -1759,13 +1901,63 @@ def aaa_ui_present_fragment_shader() -> List[UInt32]:
     s.end_if()
     s.begin_else()
     s.begin_if(s.ieq(kind, s.uint(PRIM_GLASS_LENS)))
-    # Dedicated `PRIM_GLASS_LENS` (`kind == 9`) shading: rounded-box SDF + Fresnel rim + specular bevel
+    # Dedicated `PRIM_GLASS_LENS` (`kind == 9`) shading: rounded-box SDF + `UI_FLAG_GLASS_SMIN` droplet merge + Fresnel rim + specular bevel
     var gl_hw = s.fmul(s.nmax(s.float(0.5), s.fsub(x1, x0)), s.float(0.5))
     var gl_hh = s.fmul(s.nmax(s.float(0.5), s.fsub(y1, y0)), s.float(0.5))
     var gl_cx = s.fadd(x0, gl_hw)
     var gl_cy = s.fadd(y0, gl_hh)
     var gl_r = s.nclamp(param0, s.float(0.0), s.nmin(gl_hw, gl_hh))
-    var gl_d = _emit_rounded_box_sdf(s, fgx, fgy, gl_cx, gl_cy, gl_hw, gl_hh, gl_r)
+    var gl_d_v = s.fvar(_emit_rounded_box_sdf(s, fgx, fgy, gl_cx, gl_cy, gl_hw, gl_hh, gl_r))
+    var gl_dx_v = s.fvar(_emit_rounded_box_sdf(s, s.fadd(fgx, s.float(1.0)), fgy, gl_cx, gl_cy, gl_hw, gl_hh, gl_r))
+    var gl_dy_v = s.fvar(_emit_rounded_box_sdf(s, fgx, s.fadd(fgy, s.float(1.0)), gl_cx, gl_cy, gl_hw, gl_hh, gl_r))
+    var gl_smin_def = s.uvar(s.uint(0))
+    var gl_has_smin = s.logical_and(
+        s.ine(s.bit_and(flags, s.uint(UI_FLAG_GLASS_SMIN)), s.uint(0)),
+        s.fgt(v1, s.float(0.01)),
+    )
+    s.begin_if(gl_has_smin)
+    var gl_k = s.nclamp(v1, s.float(1.0), s.float(64.0))
+    var gj_v = s.uvar(s.uint(0))
+    s.begin_loop()
+    var gj = s.load_u(gj_v)
+    s.break_if(s.uge(gj, prim_cnt))
+    s.begin_if(s.ine(gj, i))
+    var g_pb = s.iadd(prims_off, s.imul(gj, s.uint(16)))
+    var g_hdr = s.load_word(b_post, s.iadd(g_pb, s.uint(15)))
+    s.begin_if(
+        s.logical_and(
+            s.ieq(s.bit_and(g_hdr, s.uint(0xF)), s.uint(PRIM_GLASS_LENS)),
+            s.ine(s.bit_and(s.shr(g_hdr, s.uint(16)), s.uint(UI_FLAG_GLASS_SMIN)), s.uint(0)),
+        )
+    )
+    var gox0 = s.load_float(b_post, g_pb)
+    var goy0 = s.load_float(b_post, s.iadd(g_pb, s.uint(1)))
+    var gox1 = s.load_float(b_post, s.iadd(g_pb, s.uint(2)))
+    var goy1 = s.load_float(b_post, s.iadd(g_pb, s.uint(3)))
+    var gok = s.nmax(gl_k, s.nclamp(s.load_float(b_post, s.iadd(g_pb, s.uint(7))), s.float(1.0), s.float(64.0)))
+    var gowh = s.fmul(s.nmax(s.float(0.5), s.fsub(gox1, gox0)), s.float(0.5))
+    var gohh = s.fmul(s.nmax(s.float(0.5), s.fsub(goy1, goy0)), s.float(0.5))
+    var gocx = s.fadd(gox0, gowh)
+    var gocy = s.fadd(goy0, gohh)
+    var gor = s.nclamp(s.load_float(b_post, s.iadd(g_pb, s.uint(12))), s.float(0.0), s.nmin(gowh, gohh))
+    var g_in = s.logical_and(
+        s.logical_and(s.fge(fgx, s.fsub(s.nmin(gox0, gox1), gok)), s.fge(s.fadd(s.nmax(gox0, gox1), gok), fgx)),
+        s.logical_and(s.fge(fgy, s.fsub(s.nmin(goy0, goy1), gok)), s.fge(s.fadd(s.nmax(goy0, goy1), gok), fgy)),
+    )
+    s.begin_if(s.logical_and(s.ult(i, gj), g_in))
+    s.store(gl_smin_def, s.uint(1))
+    s.end_if()
+    s.store(gl_d_v, _emit_poly_smin(s, s.load_f(gl_d_v), _emit_rounded_box_sdf(s, fgx, fgy, gocx, gocy, gowh, gohh, gor), gok))
+    s.store(gl_dx_v, _emit_poly_smin(s, s.load_f(gl_dx_v), _emit_rounded_box_sdf(s, s.fadd(fgx, s.float(1.0)), fgy, gocx, gocy, gowh, gohh, gor), gok))
+    s.store(gl_dy_v, _emit_poly_smin(s, s.load_f(gl_dy_v), _emit_rounded_box_sdf(s, fgx, s.fadd(fgy, s.float(1.0)), gocx, gocy, gowh, gohh, gor), gok))
+    s.end_if()
+    s.end_if()
+    s.store(gj_v, s.iadd(gj, s.uint(1)))
+    s.end_loop()
+    s.end_if()
+
+    s.begin_if(s.ieq(s.load_u(gl_smin_def), s.uint(0)))
+    var gl_d = s.load_f(gl_d_v)
     var gl_cov = s.nclamp(s.fsub(s.float(0.5), gl_d), s.float(0.0), s.float(1.0))
     var gl_bev = s.nmax(s.float(1.5), param1)
     var gl_et = s.nclamp(s.fdiv(s.fneg(gl_d), gl_bev), s.float(0.0), s.float(1.0))
@@ -1778,22 +1970,23 @@ def aaa_ui_present_fragment_shader() -> List[UInt32]:
     var gl_qy = s.fsub(fgy, gl_cy)
     var gl_ex = s.nmax(s.float(0.0), s.fsub(gl_hw, gl_r))
     var gl_ey = s.nmax(s.float(0.0), s.fsub(gl_hh, gl_r))
-    var gl_vx = s.fsub(gl_qx, s.nclamp(gl_qx, s.fneg(gl_ex), gl_ex))
-    var gl_vy = s.fsub(gl_qy, s.nclamp(gl_qy, s.fneg(gl_ey), gl_ey))
-    var gl_vl = s.fsqrt(s.fadd(s.fma(gl_vx, gl_vx, s.fmul(gl_vy, gl_vy)), s.float(1e-4)))
-    var gl_sp = s.fmul(s.nmax(s.float(0.0), s.fma(s.fdiv(gl_vx, gl_vl), s.float(-0.55), s.fmul(s.fdiv(gl_vy, gl_vl), s.float(-0.83)))), s.fmul(gl_sin, s.float(0.35)))
+    var gl_vx_f = s.select_f(gl_has_smin, s.fsub(s.load_f(gl_dx_v), gl_d), s.fsub(gl_qx, s.nclamp(gl_qx, s.fneg(gl_ex), gl_ex)))
+    var gl_vy_f = s.select_f(gl_has_smin, s.fsub(s.load_f(gl_dy_v), gl_d), s.fsub(gl_qy, s.nclamp(gl_qy, s.fneg(gl_ey), gl_ey)))
+    var gl_vl = s.fsqrt(s.fadd(s.fma(gl_vx_f, gl_vx_f, s.fmul(gl_vy_f, gl_vy_f)), s.float(1e-4)))
+    var gl_sp = s.fmul(s.nmax(s.float(0.0), s.fma(s.fdiv(gl_vx_f, gl_vl), s.float(-0.55), s.fmul(s.fdiv(gl_vy_f, gl_vl), s.float(-0.83)))), s.fmul(gl_sin, s.float(0.35)))
     var gl_body_a = s.fmul(rgba[3], gl_cov)
     var gl_body_oma = s.fsub(s.float(1.0), gl_body_a)
-    s.store(acc_r, s.fma(s.load_f(acc_r), gl_body_oma, s.fmul(rgba[0], gl_body_a)))
-    s.store(acc_g, s.fma(s.load_f(acc_g), gl_body_oma, s.fmul(rgba[1], gl_body_a)))
-    s.store(acc_b, s.fma(s.load_f(acc_b), gl_body_oma, s.fmul(rgba[2], gl_body_a)))
+    s.store(acc_r, s.fma(s.load_f(acc_r), gl_body_oma, s.fmul(lin_fill[0], gl_body_a)))
+    s.store(acc_g, s.fma(s.load_f(acc_g), gl_body_oma, s.fmul(lin_fill[1], gl_body_a)))
+    s.store(acc_b, s.fma(s.load_f(acc_b), gl_body_oma, s.fmul(lin_fill[2], gl_body_a)))
     s.store(acc_a, s.fma(s.load_f(acc_a), gl_body_oma, gl_body_a))
     var gl_rim_w = s.nclamp(s.fma(gl_fres, s.float(0.65), s.fmul(gl_rim, s.float(0.45))), s.float(0.0), s.float(1.0))
-    s.store(sr_v, s.nclamp(s.fadd(sec_rgba[0], gl_sp), s.float(0.0), s.float(1.0)))
-    s.store(sg_v, s.nclamp(s.fadd(sec_rgba[1], gl_sp), s.float(0.0), s.float(1.0)))
-    s.store(sb_v, s.nclamp(s.fadd(sec_rgba[2], gl_sp), s.float(0.0), s.float(1.0)))
+    s.store(sr_v, s.nclamp(s.fadd(lin_sec[0], gl_sp), s.float(0.0), s.float(1.0)))
+    s.store(sg_v, s.nclamp(s.fadd(lin_sec[1], gl_sp), s.float(0.0), s.float(1.0)))
+    s.store(sb_v, s.nclamp(s.fadd(lin_sec[2], gl_sp), s.float(0.0), s.float(1.0)))
     s.store(sa_v, s.nclamp(s.fadd(s.fmul(sec_rgba[3], gl_rim_w), gl_sp), s.float(0.0), s.float(1.0)))
     s.store(cov_v, gl_cov)
+    s.end_if()
     s.begin_else()
     var tu = s.nclamp(s.fadd(u0, s.fmul(s.fdiv(s.fsub(fgx, x0), s.nmax(s.float(0.5), s.fsub(x1, x0))), s.fsub(u1, u0))), s.float(0.0), s.float(1.0))
     var tv = s.nclamp(s.fadd(v0, s.fmul(s.fdiv(s.fsub(fgy, y0), s.nmax(s.float(0.5), s.fsub(y1, y0))), s.fsub(v1, v0))), s.float(0.0), s.float(1.0))
@@ -1807,9 +2000,13 @@ def aaa_ui_present_fragment_shader() -> List[UInt32]:
     var q_hh = s.fmul(s.nmax(s.float(0.5), s.fsub(y1, y0)), s.float(0.5))
     var q_rad = s.select_f(s.ieq(kind, s.uint(PRIM_IMAGE)), param0, s.float(0.0))
     var d_q = _emit_rounded_box_sdf(s, fgx, fgy, s.fadd(x0, q_hw), s.fadd(y0, q_hh), q_hw, q_hh, q_rad)
-    s.store(sr_v, s.fmul(rgba[0], s.extract_f(ts, 0)))
-    s.store(sg_v, s.fmul(rgba[1], s.extract_f(ts, 1)))
-    s.store(sb_v, s.fmul(rgba[2], s.extract_f(ts, 2)))
+    var is_lin_tex = s.ine(s.bit_and(flags, s.uint(UI_FLAG_LINEAR_TEX)), s.uint(0))
+    var tr_lin = s.select_f(is_lin_tex, s.extract_f(ts, 0), _emit_srgb_eotf(s, s.extract_f(ts, 0)))
+    var tg_lin = s.select_f(is_lin_tex, s.extract_f(ts, 1), _emit_srgb_eotf(s, s.extract_f(ts, 1)))
+    var tb_lin = s.select_f(is_lin_tex, s.extract_f(ts, 2), _emit_srgb_eotf(s, s.extract_f(ts, 2)))
+    s.store(sr_v, s.fmul(lin_fill[0], tr_lin))
+    s.store(sg_v, s.fmul(lin_fill[1], tg_lin))
+    s.store(sb_v, s.fmul(lin_fill[2], tb_lin))
     s.store(sa_v, s.fmul(rgba[3], s.extract_f(ts, 3)))
     s.store(cov_v, s.nclamp(s.fsub(s.float(0.5), d_q), s.float(0.0), s.float(1.0)))
     s.end_if()
@@ -1829,16 +2026,37 @@ def aaa_ui_present_fragment_shader() -> List[UInt32]:
     s.store(i_v, s.iadd(i, s.uint(1)))
     s.end_loop()
 
+    # Un-premultiply linear UI color and encode to HDR10 ST.2084 PQ, scRGB FP16, sRGB RT, or UNORM sRGB!
     var fa = s.nclamp(s.load_f(acc_a), s.float(0.0), s.float(1.0))
     var inv_a = s.select_f(s.fgt(fa, s.float(1e-5)), s.fdiv(s.float(1.0), fa), s.float(0.0))
-    var pr = s.nclamp(s.fmul(s.load_f(acc_r), inv_a), s.float(0.0), s.float(1.0))
-    var pg = s.nclamp(s.fmul(s.load_f(acc_g), inv_a), s.float(0.0), s.float(1.0))
-    var pb_o = s.nclamp(s.fmul(s.load_f(acc_b), inv_a), s.float(0.0), s.float(1.0))
-    var fr_lin = _emit_srgb_eotf(s, pr)
-    var fg_lin = _emit_srgb_eotf(s, pg)
-    var fb_lin = _emit_srgb_eotf(s, pb_o)
-    var fr = s.select_f(is_scrgb_rt, s.fmul(fr_lin, scrgb_pw_f), s.select_f(is_srgb_rt, s.fpow(s.nmax(pr, s.float(1e-6)), s.float(2.2)), pr))
-    var fg = s.select_f(is_scrgb_rt, s.fmul(fg_lin, scrgb_pw_f), s.select_f(is_srgb_rt, s.fpow(s.nmax(pg, s.float(1e-6)), s.float(2.2)), pg))
-    var fb = s.select_f(is_scrgb_rt, s.fmul(fb_lin, scrgb_pw_f), s.select_f(is_srgb_rt, s.fpow(s.nmax(pb_o, s.float(1e-6)), s.float(2.2)), pb_o))
-    emit(s.code, OP_STORE, out_col[1], s.vec4(fr, fg, fb, fa))
+    var lr_o = s.nclamp(s.fmul(s.load_f(acc_r), inv_a), s.float(0.0), s.float(1.0))
+    var lg_o = s.nclamp(s.fmul(s.load_f(acc_g), inv_a), s.float(0.0), s.float(1.0))
+    var lb_o = s.nclamp(s.fmul(s.load_f(acc_b), inv_a), s.float(0.0), s.float(1.0))
+
+    var fr_v = s.fvar(lr_o)
+    var fg_v = s.fvar(lg_o)
+    var fb_v = s.fvar(lb_o)
+    s.begin_if(is_hdr10_rt)
+    var pw100_f = s.fdiv(pw_nits_f, s.float(100.0))
+    var r2020_f = s.fmul(pw100_f, s.fma(lr_o, s.float(0.627404), s.fma(lg_o, s.float(0.329283), s.fmul(lb_o, s.float(0.043313)))))
+    var g2020_f = s.fmul(pw100_f, s.fma(lr_o, s.float(0.069097), s.fma(lg_o, s.float(0.919540), s.fmul(lb_o, s.float(0.011362)))))
+    var b2020_f = s.fmul(pw100_f, s.fma(lr_o, s.float(0.016391), s.fma(lg_o, s.float(0.088013), s.fmul(lb_o, s.float(0.895595)))))
+    s.store(fr_v, _emit_pq_oetf_100nits(s, r2020_f))
+    s.store(fg_v, _emit_pq_oetf_100nits(s, g2020_f))
+    s.store(fb_v, _emit_pq_oetf_100nits(s, b2020_f))
+    s.begin_else()
+    s.begin_if(is_scrgb_rt)
+    var scrgb_pw_f = s.fdiv(pw_nits_f, s.float(80.0))
+    s.store(fr_v, s.fmul(lr_o, scrgb_pw_f))
+    s.store(fg_v, s.fmul(lg_o, scrgb_pw_f))
+    s.store(fb_v, s.fmul(lb_o, scrgb_pw_f))
+    s.begin_else()
+    s.begin_if(s.logical_not(is_srgb_rt))
+    s.store(fr_v, _emit_srgb_oetf(s, lr_o))
+    s.store(fg_v, _emit_srgb_oetf(s, lg_o))
+    s.store(fb_v, _emit_srgb_oetf(s, lb_o))
+    s.end_if()
+    s.end_if()
+    s.end_if()
+    emit(s.code, OP_STORE, out_col[1], s.vec4(s.load_f(fr_v), s.load_f(fg_v), s.load_f(fb_v), fa))
     return s.finish()

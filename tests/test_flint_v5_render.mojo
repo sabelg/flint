@@ -3016,7 +3016,11 @@ def test_v2_spirv_shaders_and_cpu_models():
     _assert(coverage_tiles == 32400 and gpu_particles_tile_count(17, 33) == 6, "all screen tiles including partial edges")
     var bins = gpu_particles_tile_bins_word_offset(coverage_pixels, coverage_tiles)
     _assert(bins - gpu_particles_tile_counts_word_offset(coverage_pixels) == coverage_tiles, "one count per 4K tile")
-    _assert(gpu_particles_total_oit_words(coverage_pixels, coverage_tiles) - bins == coverage_tiles * AAA_MAX_PARTICLES_PER_TILE, "full 4K particle bin storage")
+    _assert(
+        gpu_particles_total_oit_words(coverage_pixels, coverage_tiles) - bins
+        >= coverage_tiles * AAA_MAX_PARTICLES_PER_TILE,
+        "full 4K particle bin storage (+ v8-A ribbon/mesh carrier slices)",
+    )
 
     # 2. Material 24-word layout, bit 30 interior parallax & road_wetness_mode
     var mat = AaaMaterial(base_color=Vec3(0.4, 0.4, 0.4), roughness=0.7, metallic=0.0)

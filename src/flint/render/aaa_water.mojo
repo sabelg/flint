@@ -65,6 +65,13 @@ comptime AAA_GLOBALS_WATER_SHAPE_WORD: Int = 600
 #   +1 c0_surface_off_u32, +2 c1_surface_off_u32, +3 fft_n_u32
 #   +4 inv_len0_f32, +5 inv_len1_f32, +6 choppiness_f32
 comptime AAA_GLOBALS_FFT_OCEAN_WORD: Int = 616
+# Live Wind-Mirror SSBO (`[626..631]` metadata + `[3040..3295]` 16x16 packed f16x2 `(vx, vz)`)
+comptime AAA_GLOBALS_WATER_WIND_MIRROR_WORD: Int = 626
+# Live Shallow-Water Height/Velocity Grid (`b_globals[632..637]` -> `BIND_AAA_HISTORY[hist_off..]`):
+#   +0 enabled_u32, +1 origin_x, +2 origin_z, +3 inv_extent, +4 dim_u32, +5 hist_off_u32
+#   Each cell = 2 words: word0 = pack_f16x2(height_m, foam_01), word1 = pack_f16x2(vel_x, vel_z)
+comptime AAA_GLOBALS_SHALLOW_WATER_WORD: Int = 632
+comptime AAA_SHALLOW_WATER_MAX_DIM: Int = 64
 
 
 @always_inline
@@ -377,6 +384,68 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
     s.store(dz_w, s.fmul(s.fma(c1_sz, s.float(0.55), c0_sz), fft_scale))
     s.store(crest_h, s.fmul(s.fma(c1_h, s.float(0.35), c0_h), fft_scale))
     s.store(fft_foam_v, s.nclamp(s.nmax(c0_fm, s.fmul(c1_fm, s.float(0.85))), s.float(0.0), s.float(1.0)))
+    s.end_if()
+    s.end_if()
+
+    # Live Wind-Mirror SSBO modulation (`b_globals[AAA_GLOBALS_WATER_WIND_MIRROR_WORD..]`)
+    var wwm_en = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_WATER_WIND_MIRROR_WORD)))
+    s.begin_if(s.ine(wwm_en, s.uint(0)))
+    var wwm_ox = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_WATER_WIND_MIRROR_WORD + 1)))
+    var wwm_oz = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_WATER_WIND_MIRROR_WORD + 2)))
+    var wwm_inv = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_WATER_WIND_MIRROR_WORD + 3)))
+    var wwm_dim = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_WATER_WIND_MIRROR_WORD + 4)))
+    var wwm_base = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_WATER_WIND_MIRROR_WORD + 5)))
+    var wwm_u = s.nclamp(s.fmul(s.fsub(wx, wwm_ox), wwm_inv), s.float(0.0), s.float(0.9999))
+    var wwm_v = s.nclamp(s.fmul(s.fsub(wz, wwm_oz), wwm_inv), s.float(0.0), s.float(0.9999))
+    var wwm_df = s.nmax(s.float(1.0), s.float_from_uint(wwm_dim))
+    var wwm_gx = s.saturate_uint(s.fmul(wwm_u, wwm_df))
+    var wwm_gz = s.saturate_uint(s.fmul(wwm_v, wwm_df))
+    var wwm_pk = s.load_word(b_globals, s.iadd(wwm_base, s.iadd(s.imul(wwm_gz, wwm_dim), wwm_gx)))
+    var wwm_vel = s.unpack_f16x2(wwm_pk)
+    var wwm_spd = s.fsqrt(s.fma(wwm_vel[0], wwm_vel[0], s.fmul(wwm_vel[1], wwm_vel[1])))
+    var wwm_rip = s.fmul(s.fsin(s.fma(wx, s.float(3.2), s.fma(wz, s.float(2.9), s.fmul(time_s, s.float(-6.5))))), s.nmin(s.float(0.08), s.fmul(wwm_spd, s.float(0.008))))
+    s.store(dx_w, s.fadd(s.load_f(dx_w), s.fmul(wwm_rip, s.float(0.85))))
+    s.store(dz_w, s.fadd(s.load_f(dz_w), s.fmul(wwm_rip, s.float(0.65))))
+    s.store(sigma2_lean, s.fma(s.nmin(s.float(1.0), s.fmul(wwm_spd, s.float(0.05))), s.float(0.004), s.load_f(sigma2_lean)))
+    s.end_if()
+
+    # Live Shallow-Water Height/Velocity Grid Sampling (`b_globals[AAA_GLOBALS_SHALLOW_WATER_WORD..]` -> `BIND_AAA_HISTORY`)
+    var sw_en = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_SHALLOW_WATER_WORD)))
+    s.begin_if(s.ine(sw_en, s.uint(0)))
+    var sw_ox = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_SHALLOW_WATER_WORD + 1)))
+    var sw_oz = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_SHALLOW_WATER_WORD + 2)))
+    var sw_inv = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_SHALLOW_WATER_WORD + 3)))
+    var sw_dim = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_SHALLOW_WATER_WORD + 4)))
+    var sw_off = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_SHALLOW_WATER_WORD + 5)))
+    var sw_u = s.fmul(s.fsub(wx, sw_ox), sw_inv)
+    var sw_v = s.fmul(s.fsub(wz, sw_oz), sw_inv)
+    var in_sw = s.logical_and(
+        s.logical_and(s.fge(sw_u, s.float(0.0)), s.flt(sw_u, s.float(1.0))),
+        s.logical_and(s.fge(sw_v, s.float(0.0)), s.flt(sw_v, s.float(1.0))),
+    )
+    s.begin_if(s.logical_and(in_sw, s.uge(sw_dim, s.uint(2))))
+    var sw_df = s.float_from_uint(sw_dim)
+    var sw_max = s.isub(sw_dim, s.uint(1))
+    var sx_u = s.umin(sw_max, s.saturate_uint(s.fmul(sw_u, sw_df)))
+    var sz_u = s.umin(sw_max, s.saturate_uint(s.fmul(sw_v, sw_df)))
+    var sx_r = s.umin(sw_max, s.iadd(sx_u, s.uint(1)))
+    var sz_d = s.umin(sw_max, s.iadd(sz_u, s.uint(1)))
+    var sw_c = s.iadd(sw_off, s.imul(s.iadd(s.imul(sz_u, sw_dim), sx_u), s.uint(2)))
+    var sw_r = s.iadd(sw_off, s.imul(s.iadd(s.imul(sz_u, sw_dim), sx_r), s.uint(2)))
+    var sw_d = s.iadd(sw_off, s.imul(s.iadd(s.imul(sz_d, sw_dim), sx_u), s.uint(2)))
+    var sw_hf = s.unpack_f16x2(s.load_word(b_hist, sw_c))
+    var sw_vel = s.unpack_f16x2(s.load_word(b_hist, s.iadd(sw_c, s.uint(1))))
+    var sw_hr = s.unpack_f16x2(s.load_word(b_hist, sw_r))[0]
+    var sw_hd = s.unpack_f16x2(s.load_word(b_hist, sw_d))[0]
+    var sw_grad_scale = s.fmul(sw_inv, sw_df)
+    var sw_dhdx = s.nclamp(s.fmul(s.fsub(sw_hr, sw_hf[0]), sw_grad_scale), s.float(-0.65), s.float(0.65))
+    var sw_dhdz = s.nclamp(s.fmul(s.fsub(sw_hd, sw_hf[0]), sw_grad_scale), s.float(-0.65), s.float(0.65))
+    var sw_spd = s.fsqrt(s.fma(sw_vel[0], sw_vel[0], s.fmul(sw_vel[1], sw_vel[1])))
+    s.store(dx_w, s.fadd(s.load_f(dx_w), sw_dhdx))
+    s.store(dz_w, s.fadd(s.load_f(dz_w), sw_dhdz))
+    s.store(crest_h, s.fadd(s.load_f(crest_h), sw_hf[0]))
+    var sw_foam = s.nclamp(s.fadd(sw_hf[1], s.fmul(sw_spd, s.float(0.25))), s.float(0.0), s.float(1.0))
+    s.store(fft_foam_v, s.nmax(s.load_f(fft_foam_v), sw_foam))
     s.end_if()
     s.end_if()
 

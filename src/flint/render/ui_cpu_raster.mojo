@@ -36,6 +36,7 @@ from flint.ui.draw_list import (
     UI_FLAG_DROP_SHADOW,
     UI_FLAG_GLASS_DISPERSION,
     UI_FLAG_GLASS_SCRIM,
+    UI_FLAG_GLASS_SMIN,
     UI_FLAG_HORIZ_GRADIENT,
     UI_FLAG_MSDF,
     UI_FLAG_MTSDF,
@@ -86,6 +87,14 @@ def _blend_pixel(mut pixels: List[UInt32], idx: Int, sr: Float32, sg: Float32, s
         sg * a + dst[1] * inv,
         sb * a + dst[2] * inv,
     )
+
+
+@always_inline
+def _poly_smin(d_a: Float32, d_b: Float32, k: Float32) -> Float32:
+    """IQ polynomial smooth-min for Liquid Glass droplet merging (`UI_FLAG_GLASS_SMIN`)."""
+    var safe_k = max(Float32(1e-4), k)
+    var h = max(safe_k - abs(d_a - d_b), Float32(0.0)) / safe_k
+    return min(d_a, d_b) - h * h * safe_k * Float32(0.25)
 
 
 @always_inline
@@ -252,6 +261,8 @@ def rasterize_ui_draw_list_cpu(
             box_pad += _clampf(p2, 2.0, 28.0) + Float32(2.0)
         if p1 > Float32(0.01):
             box_pad += min(p1, Float32(16.0))
+        if kind == PRIM_GLASS_LENS and ((flags & UI_FLAG_GLASS_SMIN) != 0) and isfinite(pr.v1) and pr.v1 > Float32(0.01):
+            box_pad += _clampf(pr.v1, 0.0, 64.0)
 
         var bx0 = min(pr.x0, pr.x1) - box_pad
         var by0 = min(pr.y0, pr.y1) - box_pad
@@ -912,6 +923,8 @@ def rasterize_ui_draw_list_cpu(
             var gl_ey = max(Float32(0.0), gl_hh - gl_rad)
             var f0_r = (gl_ior - Float32(1.0)) / (gl_ior + Float32(1.0))
             var f0 = f0_r * f0_r
+            var gl_has_smin = ((flags & UI_FLAG_GLASS_SMIN) != 0) and isfinite(pr.v1) and pr.v1 > Float32(0.01)
+            var gl_smin_k = _clampf(pr.v1 if isfinite(pr.v1) else Float32(0.0), 1.0, 64.0)
 
             for py in range(iy0, iy1):
                 var fgy = Float32(py) + Float32(0.5)
@@ -919,6 +932,38 @@ def rasterize_ui_draw_list_cpu(
                 for px in range(ix0, ix1):
                     var fgx = Float32(px) + Float32(0.5)
                     var d_gl = _rounded_box_sdf(fgx, fgy, gl_cx, gl_cy, gl_wh, gl_hh, gl_rad)
+                    var d_gl_dx = _rounded_box_sdf(fgx + Float32(1.0), fgy, gl_cx, gl_cy, gl_wh, gl_hh, gl_rad)
+                    var d_gl_dy = _rounded_box_sdf(fgx, fgy + Float32(1.0), gl_cx, gl_cy, gl_wh, gl_hh, gl_rad)
+                    if gl_has_smin:
+                        var deferred = False
+                        for oi in range(prim_cnt):
+                            if oi == p_i:
+                                continue
+                            ref opr = ui.prims[oi]
+                            var okind = opr.header & UInt32(0xF)
+                            var oflags = opr.header >> 16
+                            if okind != PRIM_GLASS_LENS or ((oflags & UI_FLAG_GLASS_SMIN) == 0):
+                                continue
+                            var ok = max(gl_smin_k, _clampf(opr.v1 if isfinite(opr.v1) else Float32(1.0), 1.0, 64.0))
+                            if (
+                                oi > p_i
+                                and fgx >= min(opr.x0, opr.x1) - ok
+                                and fgx <= max(opr.x0, opr.x1) + ok
+                                and fgy >= min(opr.y0, opr.y1) - ok
+                                and fgy <= max(opr.y0, opr.y1) + ok
+                            ):
+                                deferred = True
+                                break
+                            var owh = max(Float32(0.5), opr.x1 - opr.x0) * Float32(0.5)
+                            var ohh = max(Float32(0.5), opr.y1 - opr.y0) * Float32(0.5)
+                            var ocx = opr.x0 + owh
+                            var ocy = opr.y0 + ohh
+                            var orad = _clampf(opr.param0 if isfinite(opr.param0) else Float32(0.0), 0.0, min(owh, ohh))
+                            d_gl = _poly_smin(d_gl, _rounded_box_sdf(fgx, fgy, ocx, ocy, owh, ohh, orad), ok)
+                            d_gl_dx = _poly_smin(d_gl_dx, _rounded_box_sdf(fgx + Float32(1.0), fgy, ocx, ocy, owh, ohh, orad), ok)
+                            d_gl_dy = _poly_smin(d_gl_dy, _rounded_box_sdf(fgx, fgy + Float32(1.0), ocx, ocy, owh, ohh, orad), ok)
+                        if deferred:
+                            continue
                     var cov_gl = _clampf(Float32(0.5) - d_gl, 0.0, 1.0)
                     var pidx = row + px
 
@@ -930,10 +975,16 @@ def rasterize_ui_draw_list_cpu(
                     if cov_gl <= Float32(0.001):
                         continue
 
-                    var qx = fgx - gl_cx
-                    var qy = fgy - gl_cy
-                    var vx = qx - _clampf(qx, -gl_ex, gl_ex)
-                    var vy = qy - _clampf(qy, -gl_ey, gl_ey)
+                    var vx: Float32
+                    var vy: Float32
+                    if gl_has_smin:
+                        vx = d_gl_dx - d_gl
+                        vy = d_gl_dy - d_gl
+                    else:
+                        var qx = fgx - gl_cx
+                        var qy = fgy - gl_cy
+                        vx = qx - _clampf(qx, -gl_ex, gl_ex)
+                        vy = qy - _clampf(qy, -gl_ey, gl_ey)
                     var vl = sqrt(vx * vx + vy * vy + Float32(1.0e-4))
                     var nx = vx / vl
                     var ny = vy / vl

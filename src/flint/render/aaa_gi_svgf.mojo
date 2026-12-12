@@ -53,6 +53,17 @@ from flint.render.aaa_raytracing import (
     emit_rt_surface_cache_ray,
     emit_window_suite_prng_spv,
 )
+from flint.render.sota_gi_core import (
+    SOTA_CTRL_CUR_BANK,
+    _ctrl,
+    emit_sota_gi_mode,
+    emit_sota_wrc_irradiance,
+)
+from flint.render.sota_gi_restir import (
+    emit_sota_disk_offset,
+    emit_sota_gi_jacobian,
+    emit_sota_gi_phat,
+)
 from flint.render.aaa_skinning_rt import AAA_SKIN_PREV_POS_BASE
 from flint.render.aaa_sky_atmosphere import (
     emit_aerial_perspective_spv,
@@ -2036,11 +2047,15 @@ def restir_gi_sample_and_nrc_export_shader(enable_ray_query: Bool = True) -> Lis
     return s.finish()
 
 
-def restir_gi_spatiotemporal_nrc_merge_shader() -> List[UInt32]:
-    """Spatio-Temporal ReSTIR GI Reuse + MAX GPU TC-NRC Multi-Bounce Irradiance Fusion Pass.
+def restir_gi_spatiotemporal_nrc_merge_shader(enable_ray_query: Bool = False) -> List[UInt32]:
+    """Unified Spatio-Temporal ReSTIR GI Reuse + World Radiance Cache + TC-NRC Fusion Pass.
 
     - Reads/writes GI reservoirs in persistent `BIND_AAA_HISTORY` (never `POST_SCRATCH`).
-    - Reads TC-NRC radiance from dedicated `OPAQUE_FD` `BIND_AAA_NRC_RADIANCE`.
+    - Temporal reuse + 4-tap disk spatial neighbor reuse (`emit_sota_disk_offset`) with
+      clamped solid-angle Jacobian `|J| in [0.1, 10.0]` (`emit_sota_gi_jacobian`) and
+      `emit_rt_shadow_query` visibility checks on reused spatial samples when `enable_ray_query=True`.
+    - Integrates `sota_gi_core` World Radiance Cache irradiance fallback when WRC mode is active,
+      plus TC-NRC radiance from dedicated `OPAQUE_FD` `BIND_AAA_NRC_RADIANCE`.
     - Decodes signed octahedral normals from `b_hdr[+6, +7]`.
 
     Early-outs untouched when `(BIND_AAA_GLOBALS[99] & (AAA_FLAG_RESTIR_GI | AAA_FLAG_NEURAL_NRC)) == 0`.
@@ -2048,11 +2063,21 @@ def restir_gi_spatiotemporal_nrc_merge_shader() -> List[UInt32]:
     Push[5]=nrc_rad_off (in `BIND_AAA_NRC_RADIANCE`), Push[6]=frame_idx, Push[7]=nrc_blend_f32,
     Push[8]=replace_hdr_gi (`1` = write demodulated irradiance directly into `b_hdr[0..2]` before SVGF, `0` = add scaled).
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var s = AaaSpirvModule(
+        MODEL_GL_COMPUTE,
+        group_width=8,
+        group_height=8,
+        push_words=AAA_PUSH_WORDS,
+        enable_ray_query=enable_ray_query,
+    )
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_hist = s.buffer(BIND_AAA_HISTORY)
+    var b_surfcache = s.buffer(BIND_AAA_SURFCACHE)
     var b_nrc_rad = s.buffer(BIND_AAA_NRC_RADIANCE)
+    var tlas_var: UInt32 = 0
+    if enable_ray_query:
+        tlas_var = s.acceleration_structure(BIND_AAA_TLAS)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
@@ -2102,13 +2127,29 @@ def restir_gi_spatiotemporal_nrc_merge_shader() -> List[UInt32]:
     var nz = n_dec[2]
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
-    var pu = s.fsub(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), vel_u)
-    var pv = s.fsub(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh), vel_v)
+    var cur_u = s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw)
+    var cur_v = s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh)
+    var ndc_x = s.fma(cur_u, s.float(2.0), s.float(-1.0))
+    var ndc_y = s.fsub(s.float(1.0), s.fmul(cur_v, s.float(2.0)))
+    var ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var fwd_x = s.load_float(b_globals, s.uint(36))
+    var fwd_y = s.load_float(b_globals, s.uint(37))
+    var fwd_z = s.load_float(b_globals, s.uint(38))
+    var cos_fwd = s.nmax(s.float(0.05), emit_vec3_dot(s, ray.direction[0], ray.direction[1], ray.direction[2], fwd_x, fwd_y, fwd_z))
+    var t_cur = s.fdiv(cz, cos_fwd)
+    var wx = s.fma(ray.direction[0], t_cur, ray.origin[0])
+    var wy = s.fma(ray.direction[1], t_cur, ray.origin[1])
+    var wz = s.fma(ray.direction[2], t_cur, ray.origin[2])
+
+    var seed_v = s.uvar(s.iadd(s.imul(pix, s.uint(7919)), s.imul(frame_idx, s.uint(104729))))
+
+    # 1. Temporal reservoir reuse with clamped solid-angle Jacobian `|J|`
+    var pu = s.fsub(cur_u, vel_u)
+    var pv = s.fsub(cur_v, vel_v)
     var in_b = s.logical_and(
         s.logical_and(s.fge(pu, s.float(0.0)), s.flt(pu, s.float(1.0))),
         s.logical_and(s.fge(pv, s.float(0.0)), s.flt(pv, s.float(1.0))),
     )
-
     s.begin_if(s.logical_and(in_b, s.ine(frame_idx, s.uint(0))))
     var ppx = s.umin(s.isub(w_u, s.uint(1)), s.saturate_uint(s.fmul(pu, fw)))
     var ppy = s.umin(s.isub(h_u, s.uint(1)), s.saturate_uint(s.fmul(pv, fh)))
@@ -2118,46 +2159,153 @@ def restir_gi_spatiotemporal_nrc_merge_shader() -> List[UInt32]:
     var poct_x = s.load_float(b_hdr, s.iadd(ph_base, s.uint(6)))
     var poct_y = s.load_float(b_hdr, s.iadd(ph_base, s.uint(7)))
     var pn_dec = emit_oct_decode_normal_spv(s, poct_x, poct_y)
-    var pnx = pn_dec[0]
-    var pny = pn_dec[1]
-    var pnz = pn_dec[2]
     var rel_dz = s.fdiv(s.fabs(s.fsub(cz, pz)), s.nmax(s.float(0.05), cz))
-    var ndot = emit_vec3_dot(s, nx, ny, nz, pnx, pny, pnz)
+    var ndot = emit_vec3_dot(s, nx, ny, nz, pn_dec[0], pn_dec[1], pn_dec[2])
     var p_base = s.iadd(prev_off, s.imul(ppix, s.uint(UInt32(RESTIR_GI_RESERVOIR_WORDS))))
     var pm = s.umin(s.load_word(b_hist, s.iadd(p_base, s.uint(10))), s.uint(RESTIR_GI_MAX_M_TEMPORAL))
     var pucw = s.load_float(b_hist, s.iadd(p_base, s.uint(11)))
+    s.begin_if(s.logical_and(s.logical_and(s.flt(rel_dz, s.float(0.10)), s.fgt(ndot, s.float(0.90))), s.ine(pm, s.uint(0))))
+    var psx = s.load_float(b_hist, p_base)
+    var psy = s.load_float(b_hist, s.iadd(p_base, s.uint(1)))
+    var psz = s.load_float(b_hist, s.iadd(p_base, s.uint(2)))
+    var psnx = s.load_float(b_hist, s.iadd(p_base, s.uint(3)))
+    var psny = s.load_float(b_hist, s.iadd(p_base, s.uint(4)))
+    var psnz = s.load_float(b_hist, s.iadd(p_base, s.uint(5)))
     var prr = s.load_float(b_hist, s.iadd(p_base, s.uint(6)))
     var prg = s.load_float(b_hist, s.iadd(p_base, s.uint(7)))
     var prb = s.load_float(b_hist, s.iadd(p_base, s.uint(8)))
-    var p_lum = s.fma(prr, s.float(0.2126), s.fma(prg, s.float(0.7152), s.fmul(prb, s.float(0.0722))))
-    s.begin_if(s.logical_and(s.logical_and(s.flt(rel_dz, s.float(0.10)), s.fgt(ndot, s.float(0.90))), s.ine(pm, s.uint(0))))
-    var w_prev = s.fmul(s.fmul(p_lum, pucw), s.float_from_uint(pm))
+    var p_ndc_x = s.fma(pu, s.float(2.0), s.float(-1.0))
+    var p_ndc_y = s.fsub(s.float(1.0), s.fmul(pv, s.float(2.0)))
+    var p_ray = emit_camera_ray(s, b_globals, p_ndc_x, p_ndc_y)
+    var p_cos = s.nmax(s.float(0.05), emit_vec3_dot(s, p_ray.direction[0], p_ray.direction[1], p_ray.direction[2], fwd_x, fwd_y, fwd_z))
+    var p_t = s.fdiv(pz, p_cos)
+    var ox = s.fma(p_ray.direction[0], p_t, p_ray.origin[0])
+    var oy = s.fma(p_ray.direction[1], p_t, p_ray.origin[1])
+    var oz = s.fma(p_ray.direction[2], p_t, p_ray.origin[2])
+    var ph_t = emit_sota_gi_phat(s, wx, wy, wz, nx, ny, nz, psx, psy, psz, prr, prg, prb)
+    var jac_t = emit_sota_gi_jacobian(s, wx, wy, wz, ox, oy, oz, psx, psy, psz, psnx, psny, psnz, ph_t[2], ph_t[3], ph_t[4], ph_t[5])
+    var p_eff_t = s.select_f(jac_t[1], ph_t[0], s.float(0.0))
+    var w_prev = s.fmul(s.fmul(p_eff_t, s.nmax(pucw, s.float(0.0))), s.fmul(s.float_from_uint(pm), jac_t[0]))
     var new_ws = s.fadd(s.load_f(out_ws), w_prev)
-    var new_m = s.iadd(s.load_u(out_m), pm)
-    var hr = emit_pcg_hash_f01(s, s.iadd(s.imul(pix, s.uint(7919)), s.imul(frame_idx, s.uint(104729))))
+    var m_add_t = s.select_u(jac_t[1], pm, s.uint(0))
+    var new_m = s.iadd(s.load_u(out_m), m_add_t)
+    var hr = emit_pcg_hash_f01(s, s.load_u(seed_v))
+    s.store(seed_v, hr[0])
     s.store(out_ws, new_ws)
     s.store(out_m, new_m)
-    s.begin_if(s.flt(s.fmul(hr[1], new_ws), w_prev))
-    s.store(out_px, s.load_float(b_hist, p_base))
-    s.store(out_py, s.load_float(b_hist, s.iadd(p_base, s.uint(1))))
-    s.store(out_pz, s.load_float(b_hist, s.iadd(p_base, s.uint(2))))
-    s.store(out_nx, s.load_float(b_hist, s.iadd(p_base, s.uint(3))))
-    s.store(out_ny, s.load_float(b_hist, s.iadd(p_base, s.uint(4))))
-    s.store(out_nz, s.load_float(b_hist, s.iadd(p_base, s.uint(5))))
+    s.begin_if(s.logical_and(s.fgt(w_prev, s.float(0.0)), s.flt(s.fmul(hr[1], new_ws), w_prev)))
+    s.store(out_px, psx)
+    s.store(out_py, psy)
+    s.store(out_pz, psz)
+    s.store(out_nx, psnx)
+    s.store(out_ny, psny)
+    s.store(out_nz, psnz)
     s.store(out_rr, prr)
     s.store(out_rg, prg)
     s.store(out_rb, prb)
     s.end_if()
-    var fin_lum = s.fma(s.load_f(out_rr), s.float(0.2126), s.fma(s.load_f(out_rg), s.float(0.7152), s.fmul(s.load_f(out_rb), s.float(0.0722))))
-    var den = s.fmul(s.float_from_uint(new_m), fin_lum)
-    s.store(out_ucw, s.select_f(s.fgt(den, s.float(1e-7)), s.fdiv(new_ws, den), s.float(0.0)))
+    s.end_if()
+    s.end_if()
+
+    # 2. Disk spatial neighbor reuse (4 taps, r = 12 px) with clamped `|J|` and `emit_rt_shadow_query` visibility!
+    var spatial_src_off = s.select_u(s.ine(frame_idx, s.uint(0)), prev_off, cur_off)
+    var sp_radius = s.float(12.0)
+    for _ in range(4):
+        var h_u1 = emit_pcg_hash_f01(s, s.load_u(seed_v))
+        var h_u2 = emit_pcg_hash_f01(s, h_u1[0])
+        var h_pick = emit_pcg_hash_f01(s, h_u2[0])
+        s.store(seed_v, h_pick[0])
+        var nb_pix = emit_sota_disk_offset(s, px, py, w_u, h_u, sp_radius, h_u1[1], h_u2[1])
+        var nh_base = s.imul(nb_pix, s.uint(8))
+        var nz_n = s.load_float(b_hdr, s.iadd(nh_base, s.uint(3)))
+        var noct_x = s.load_float(b_hdr, s.iadd(nh_base, s.uint(6)))
+        var noct_y = s.load_float(b_hdr, s.iadd(nh_base, s.uint(7)))
+        var nn_dec = emit_oct_decode_normal_spv(s, noct_x, noct_y)
+        var rel_dz_n = s.fdiv(s.fabs(s.fsub(cz, nz_n)), s.nmax(s.float(0.05), cz))
+        var ndot_n = emit_vec3_dot(s, nx, ny, nz, nn_dec[0], nn_dec[1], nn_dec[2])
+        var nb_base = s.iadd(spatial_src_off, s.imul(nb_pix, s.uint(UInt32(RESTIR_GI_RESERVOIR_WORDS))))
+        var nm = s.umin(s.load_word(b_hist, s.iadd(nb_base, s.uint(10))), s.uint(RESTIR_GI_MAX_M_TEMPORAL))
+        var nucw = s.load_float(b_hist, s.iadd(nb_base, s.uint(11)))
+        var geom_ok = s.logical_and(
+            s.logical_and(s.flt(nz_n, s.float(1e5)), s.flt(rel_dz_n, s.float(0.10))),
+            s.logical_and(s.fgt(ndot_n, s.float(0.80)), s.ine(nm, s.uint(0))),
+        )
+        s.begin_if(geom_ok)
+        var nsx = s.load_float(b_hist, nb_base)
+        var nsy = s.load_float(b_hist, s.iadd(nb_base, s.uint(1)))
+        var nsz = s.load_float(b_hist, s.iadd(nb_base, s.uint(2)))
+        var nsnx = s.load_float(b_hist, s.iadd(nb_base, s.uint(3)))
+        var nsny = s.load_float(b_hist, s.iadd(nb_base, s.uint(4)))
+        var nsnz = s.load_float(b_hist, s.iadd(nb_base, s.uint(5)))
+        var nrr = s.load_float(b_hist, s.iadd(nb_base, s.uint(6)))
+        var nrg = s.load_float(b_hist, s.iadd(nb_base, s.uint(7)))
+        var nrb = s.load_float(b_hist, s.iadd(nb_base, s.uint(8)))
+        var nb_px_u = s.umod(nb_pix, w_u)
+        var nb_py_u = s.udiv(nb_pix, w_u)
+        var nb_u = s.fdiv(s.fadd(s.float_from_uint(nb_px_u), s.float(0.5)), fw)
+        var nb_v = s.fdiv(s.fadd(s.float_from_uint(nb_py_u), s.float(0.5)), fh)
+        var nb_ray = emit_camera_ray(s, b_globals, s.fma(nb_u, s.float(2.0), s.float(-1.0)), s.fsub(s.float(1.0), s.fmul(nb_v, s.float(2.0))))
+        var nb_cos = s.nmax(s.float(0.05), emit_vec3_dot(s, nb_ray.direction[0], nb_ray.direction[1], nb_ray.direction[2], fwd_x, fwd_y, fwd_z))
+        var nb_t = s.fdiv(nz_n, nb_cos)
+        var nox = s.fma(nb_ray.direction[0], nb_t, nb_ray.origin[0])
+        var noy = s.fma(nb_ray.direction[1], nb_t, nb_ray.origin[1])
+        var noz = s.fma(nb_ray.direction[2], nb_t, nb_ray.origin[2])
+        var ph_n = emit_sota_gi_phat(s, wx, wy, wz, nx, ny, nz, nsx, nsy, nsz, nrr, nrg, nrb)
+        var jac_n = emit_sota_gi_jacobian(s, wx, wy, wz, nox, noy, noz, nsx, nsy, nsz, nsnx, nsny, nsnz, ph_n[2], ph_n[3], ph_n[4], ph_n[5])
+        var p_eff_n = s.fvar(s.select_f(jac_n[1], ph_n[0], s.float(0.0)))
+        if enable_ray_query:
+            s.begin_if(s.fgt(s.load_f(p_eff_n), s.float(0.0)))
+            var vis_n = emit_rt_shadow_query(
+                s, tlas_var, wx, wy, wz, nx, ny, nz, ph_n[2], ph_n[3], ph_n[4],
+                s.nmax(s.float(0.001), s.fsub(s.fmul(ph_n[5], s.float(0.995)), s.float(0.01))),
+            )
+            s.store(p_eff_n, s.fmul(s.load_f(p_eff_n), vis_n))
+            s.end_if()
+        var p_eff_val = s.load_f(p_eff_n)
+        var w_sp = s.fmul(s.fmul(p_eff_val, s.nmax(nucw, s.float(0.0))), s.fmul(s.float_from_uint(nm), jac_n[0]))
+        var sp_ws = s.fadd(s.load_f(out_ws), w_sp)
+        var sp_dark = s.fle(s.fma(nrr, s.float(0.2126), s.fma(nrg, s.float(0.7152), s.fmul(nrb, s.float(0.0722)))), s.float(0.0))
+        var m_add_sp = s.select_u(s.logical_or(s.fgt(p_eff_val, s.float(0.0)), sp_dark), nm, s.uint(0))
+        s.store(out_ws, sp_ws)
+        s.store(out_m, s.iadd(s.load_u(out_m), m_add_sp))
+        s.begin_if(s.logical_and(s.fgt(w_sp, s.float(0.0)), s.flt(s.fmul(h_pick[1], sp_ws), w_sp)))
+        s.store(out_px, nsx)
+        s.store(out_py, nsy)
+        s.store(out_pz, nsz)
+        s.store(out_nx, nsnx)
+        s.store(out_ny, nsny)
+        s.store(out_nz, nsnz)
+        s.store(out_rr, nrr)
+        s.store(out_rg, nrg)
+        s.store(out_rb, nrb)
+        s.end_if()
+        s.end_if()
+
+    # Finalize unbiased contribution weight `W = w_sum / (M * p_hat(y))`
+    var fin_ph = emit_sota_gi_phat(
+        s, wx, wy, wz, nx, ny, nz,
+        s.load_f(out_px), s.load_f(out_py), s.load_f(out_pz),
+        s.load_f(out_rr), s.load_f(out_rg), s.load_f(out_rb),
+    )
+    var fin_den = s.fmul(s.float_from_uint(s.load_u(out_m)), fin_ph[0])
+    s.store(out_ucw, s.select_f(s.fgt(fin_den, s.float(1e-7)), s.fdiv(s.load_f(out_ws), fin_den), s.float(0.0)))
+
+    # Unified World Radiance Cache fallback when `sota_gi_world_cache` is active and reservoir has zero weight
+    var gi_scale = s.fmul(s.load_f(out_ucw), fin_ph[1])
+    var gi_r = s.fvar(s.fmul(s.load_f(out_rr), gi_scale))
+    var gi_g = s.fvar(s.fmul(s.load_f(out_rg), gi_scale))
+    var gi_b = s.fvar(s.fmul(s.load_f(out_rb), gi_scale))
+    var wrc_mode = emit_sota_gi_mode(s, b_surfcache)
+    s.begin_if(s.logical_and(s.ine(wrc_mode, s.uint(0)), s.fle(s.load_f(out_ucw), s.float(1e-7))))
+    var wrc_rgb = emit_sota_wrc_irradiance(s, b_surfcache, _ctrl(s, b_surfcache, SOTA_CTRL_CUR_BANK), wx, wy, wz, nx, ny, nz)
+    s.begin_if(s.fgt(wrc_rgb[3], s.float(1e-4)))
+    s.store(gi_r, wrc_rgb[0])
+    s.store(gi_g, wrc_rgb[1])
+    s.store(gi_b, wrc_rgb[2])
     s.end_if()
     s.end_if()
 
     # Fuse TC-NRC multi-bounce radiance from dedicated `OPAQUE_FD` `BIND_AAA_NRC_RADIANCE`
-    var gi_r = s.fvar(s.fmul(s.load_f(out_rr), s.load_f(out_ucw)))
-    var gi_g = s.fvar(s.fmul(s.load_f(out_rg), s.load_f(out_ucw)))
-    var gi_b = s.fvar(s.fmul(s.load_f(out_rb), s.load_f(out_ucw)))
     s.begin_if(s.ine(s.bit_and(r_flags, s.uint(AAA_FLAG_NEURAL_NRC)), s.uint(0)))
     var nb = s.iadd(nrc_rad_off, s.imul(pix, s.uint(3)))
     var nr = s.nmax(s.float(0.0), s.nmin(s.float(16.0), s.load_float(b_nrc_rad, nb)))

@@ -11,8 +11,10 @@ from flint.platform.vulkan import (
     AS_TYPE_TOP_LEVEL_KHR,
     BUFFER_USAGE_AS_STORAGE_KHR,
     BUFFER_USAGE_DEVICE_ADDRESS,
+    BUILD_AS_ALLOW_COMPACTION_KHR,
     BUILD_AS_ALLOW_UPDATE_KHR,
     BUILD_AS_MODE_BUILD_KHR,
+    BUILD_AS_MODE_UPDATE_KHR,
     BUILD_AS_PREFER_FAST_TRACE_KHR,
     BUILD_AS_TYPE_DEVICE_KHR,
     FORMAT_R32G32B32_SFLOAT,
@@ -129,9 +131,11 @@ def build_blas_triangles_ex(
     mut scratch_out: GpuBuffer,
     allow_update: Bool = False,
     opaque: Bool = True,
+    allow_compaction: Bool = False,
 ) -> VulkanAccelStruct:
     """Builds a hardware `BLAS` with `VK_GEOMETRY_OPAQUE_BIT_KHR` when `opaque=True` or `flags=0`
-    (non-opaque candidate traversal) for alpha-masked foliage/hedges/fences (`opaque=False`)."""
+    (non-opaque candidate traversal) for alpha-masked foliage/hedges/fences (`opaque=False`),
+    optionally enabling `BUILD_AS_ALLOW_COMPACTION_KHR` for post-build compaction."""
     if opaque:
         return vk.build_blas_triangles(
             frame,
@@ -142,11 +146,16 @@ def build_blas_triangles_ex(
             triangle_count,
             scratch_out,
             allow_update=allow_update,
+            allow_compaction=allow_compaction,
         )
     var out = VulkanAccelStruct()
     if not vk.has_ray_query or triangle_count <= 0:
         return out^
-    var as_flags = BUILD_AS_PREFER_FAST_TRACE_KHR | (BUILD_AS_ALLOW_UPDATE_KHR if allow_update else UInt32(0))
+    var as_flags = (
+        BUILD_AS_PREFER_FAST_TRACE_KHR
+        | (BUILD_AS_ALLOW_UPDATE_KHR if allow_update else UInt32(0))
+        | (BUILD_AS_ALLOW_COMPACTION_KHR if allow_compaction else UInt32(0))
+    )
     var geom_flags = GEOMETRY_OPAQUE_BIT_KHR if opaque else UInt32(0)
     vk.rewind()
     var geom = vk.scratch(96)
@@ -282,7 +291,7 @@ def ensure_tlas_capacity_mixed_opaque(
     var build_info = vk.scratch(80)
     put32(build_info, TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR)
     put32(build_info + 16, AS_TYPE_TOP_LEVEL_KHR)
-    put32(build_info + 20, BUILD_AS_PREFER_FAST_TRACE_KHR)
+    put32(build_info + 20, BUILD_AS_PREFER_FAST_TRACE_KHR | BUILD_AS_ALLOW_UPDATE_KHR)
     put32(build_info + 24, BUILD_AS_MODE_BUILD_KHR)
     put32(build_info + 48, 1)
     put64(build_info + 56, geom)
@@ -346,8 +355,10 @@ def record_build_tlas_mixed_opaque(
     instances_addr: UInt64,
     instance_count: Int,
     scratch_buf: GpuBuffer,
+    update_in_place: Bool = False,
 ):
-    """Records an inline `vkCmdBuildAccelerationStructuresKHR` into `tlas` with `geometry.flags = 0`."""
+    """Records an inline `vkCmdBuildAccelerationStructuresKHR` into `tlas` with `geometry.flags = 0`,
+    supporting `BUILD_AS_MODE_UPDATE_KHR` fast-path updates when `update_in_place=True`."""
     if not vk.has_ray_query or tlas.handle == 0 or instance_count < 0 or scratch_buf.size == 0:
         return
     var scratch_addr = (vk.buffer_device_address(scratch_buf) + 255) & ~UInt64(255)
@@ -362,8 +373,9 @@ def record_build_tlas_mixed_opaque(
     var binfo = vk.scratch(80)
     put32(binfo, TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR)
     put32(binfo + 16, AS_TYPE_TOP_LEVEL_KHR)
-    put32(binfo + 20, BUILD_AS_PREFER_FAST_TRACE_KHR)
-    put32(binfo + 24, BUILD_AS_MODE_BUILD_KHR)
+    put32(binfo + 20, BUILD_AS_PREFER_FAST_TRACE_KHR | BUILD_AS_ALLOW_UPDATE_KHR)
+    put32(binfo + 24, BUILD_AS_MODE_UPDATE_KHR if update_in_place else BUILD_AS_MODE_BUILD_KHR)
+    put64(binfo + 32, tlas.handle if update_in_place else 0)
     put64(binfo + 40, tlas.handle)
     put32(binfo + 48, 1)
     put64(binfo + 56, geom)
@@ -374,6 +386,211 @@ def record_build_tlas_mixed_opaque(
     var pp_range = vk.scratch(8)
     put64(pp_range, range_info)
     _ = call4(vk.device_call("vkCmdBuildAccelerationStructuresKHR"), vk.command_buffers[frame], 1, binfo, pp_range)
+
+
+@fieldwise_init
+struct _PendingBlasCompaction(Copyable, ImplicitlyCopyable, Movable):
+    var mesh_id: Int
+    var query_index: Int
+    var ready_fence: UInt64
+
+
+struct BvhLifecycleManager(Movable):
+    """Production BVH lifecycle manager (`v8-A`):
+      1. `ALLOW_COMPACTION` + `vkCmdWriteAccelerationStructuresPropertiesKHR` + `vkCmdCopyAccelerationStructureKHR`
+         asynchronous BLAS compaction with deferred retirement of uncompacted buffers.
+      2. Distance-selected coarse LOD proxy BLASes (`proxy_lod_distance_m`) reducing TLAS/RT traversal cost.
+      3. 256B-aligned per-mesh scratch slicing (`allocate_refit_scratch_slice`) for concurrent dynamic refits.
+      4. `BUILD_AS_MODE_UPDATE_KHR` TLAS fast-path tracking with periodic full-rebuild SAH refresh.
+    """
+    var query_pool: Int
+    var query_cap: Int
+    var next_query: Int
+    var pending_compactions: List[_PendingBlasCompaction]
+    var retired_blas: List[VulkanAccelStruct]
+    var retired_fences: List[UInt64]
+    var coarse_proxy_blas: List[VulkanAccelStruct]
+    var proxy_lod_distance_m: Float32
+    var refit_scratch_cursor: Int
+    var refit_scratch_peak: Int
+    var slot_tlas_instance_count: List[Int]
+    var slot_tlas_topology_hash: List[UInt64]
+    var slot_tlas_consecutive_updates: List[Int]
+    var max_tlas_updates_before_rebuild: Int
+    var tlas_updates_total: Int
+    var tlas_rebuilds_total: Int
+    var blas_compactions_completed: Int
+    var blas_bytes_saved_total: Int
+
+    def __init__(out self, query_cap: Int = 256, proxy_lod_distance_m: Float32 = 45.0):
+        self.query_pool = 0
+        self.query_cap = max(8, query_cap)
+        self.next_query = 0
+        self.pending_compactions = List[_PendingBlasCompaction]()
+        self.retired_blas = List[VulkanAccelStruct]()
+        self.retired_fences = List[UInt64]()
+        self.coarse_proxy_blas = List[VulkanAccelStruct]()
+        self.proxy_lod_distance_m = max(Float32(5.0), proxy_lod_distance_m)
+        self.refit_scratch_cursor = 0
+        self.refit_scratch_peak = 0
+        self.slot_tlas_instance_count = List[Int]()
+        self.slot_tlas_topology_hash = List[UInt64]()
+        self.slot_tlas_consecutive_updates = List[Int]()
+        self.max_tlas_updates_before_rebuild = 32
+        self.tlas_updates_total = 0
+        self.tlas_rebuilds_total = 0
+        self.blas_compactions_completed = 0
+        self.blas_bytes_saved_total = 0
+
+    def ensure_query_pool(mut self, mut vk: VulkanGpu) -> Bool:
+        if self.query_pool != 0:
+            return True
+        if not vk.has_ray_query:
+            return False
+        self.query_pool = vk.create_as_compacted_size_query_pool(self.query_cap)
+        return self.query_pool != 0
+
+    def record_compaction_size_query(
+        mut self, mut vk: VulkanGpu, frame: Int, mesh_id: Int, blas: VulkanAccelStruct, submit_fence: UInt64
+    ) -> Bool:
+        """Records `vkCmdWriteAccelerationStructuresPropertiesKHR` for a newly built `ALLOW_COMPACTION` BLAS."""
+        if blas.handle == 0 or not self.ensure_query_pool(vk):
+            return False
+        var qi = self.next_query % self.query_cap
+        self.next_query += 1
+        vk.cmd_write_as_compacted_size(frame, blas, self.query_pool, qi)
+        self.pending_compactions.append(_PendingBlasCompaction(mesh_id, qi, submit_fence))
+        return True
+
+    def poll_and_compact_ready(
+        mut self,
+        mut vk: VulkanGpu,
+        frame: Int,
+        mut mesh_blas: List[VulkanAccelStruct],
+        completed_fence: UInt64,
+        next_submit_fence: UInt64,
+    ) -> Int:
+        """Compacts any BLAS whose build fence has retired via `vkCmdCopyAccelerationStructureKHR(COMPACT)`."""
+        self.retire_finished_blas(vk, completed_fence)
+        if self.query_pool == 0 or len(self.pending_compactions) == 0:
+            return 0
+        var compacted_now = 0
+        var i = 0
+        while i < len(self.pending_compactions):
+            var item = self.pending_compactions[i]
+            if item.ready_fence > completed_fence:
+                i += 1
+                continue
+            _ = self.pending_compactions.pop(i)
+            if item.mesh_id < 0 or item.mesh_id >= len(mesh_blas):
+                continue
+            if mesh_blas[item.mesh_id].handle == 0:
+                continue
+            var orig_bytes = mesh_blas[item.mesh_id].buffer.size
+            var comp_bytes = vk.read_as_compacted_size(self.query_pool, item.query_index)
+            if comp_bytes > 0 and comp_bytes + 4096 < orig_bytes:
+                var compact = vk.cmd_copy_as_compact(frame, mesh_blas[item.mesh_id], comp_bytes)
+                if compact.handle != 0:
+                    var old = VulkanAccelStruct()
+                    swap(old, mesh_blas[item.mesh_id])
+                    mesh_blas[item.mesh_id] = compact^
+                    self.retired_blas.append(old^)
+                    self.retired_fences.append(next_submit_fence)
+                    self.blas_compactions_completed += 1
+                    self.blas_bytes_saved_total += max(0, orig_bytes - comp_bytes)
+                    compacted_now += 1
+        return compacted_now
+
+    def retire_finished_blas(mut self, mut vk: VulkanGpu, completed_fence: UInt64, force: Bool = False):
+        var i = 0
+        while i < len(self.retired_blas):
+            if force or self.retired_fences[i] == 0 or self.retired_fences[i] <= completed_fence:
+                var old = self.retired_blas.pop(i)
+                _ = self.retired_fences.pop(i)
+                if old.handle != 0:
+                    vk.destroy_accel_struct(old)
+            else:
+                i += 1
+
+    def register_coarse_proxy_blas(mut self, mesh_id: Int, var proxy: VulkanAccelStruct):
+        if mesh_id < 0:
+            return
+        while len(self.coarse_proxy_blas) <= mesh_id:
+            self.coarse_proxy_blas.append(VulkanAccelStruct())
+        self.coarse_proxy_blas[mesh_id] = proxy^
+
+    def select_blas_address_for_distance(
+        self, mesh_id: Int, full_blas_addr: UInt64, distance_m: Float32
+    ) -> UInt64:
+        """Selects coarse LOD proxy BLAS device address beyond `proxy_lod_distance_m` when registered."""
+        if (
+            distance_m >= self.proxy_lod_distance_m
+            and mesh_id >= 0
+            and mesh_id < len(self.coarse_proxy_blas)
+            and self.coarse_proxy_blas[mesh_id].device_address != 0
+        ):
+            return self.coarse_proxy_blas[mesh_id].device_address
+        return full_blas_addr
+
+    def reset_refit_scratch_cursor(mut self):
+        """Resets the 256B-aligned per-mesh scratch allocator at the start of a concurrent refit batch."""
+        self.refit_scratch_cursor = 0
+
+    def allocate_refit_scratch_slice(mut self, byte_size: Int) -> Int:
+        """Returns a disjoint 256B-aligned byte offset inside the shared dynamic BLAS scratch buffer."""
+        var aligned_sz = max(256, (byte_size + 255) & ~255)
+        var off = (self.refit_scratch_cursor + 255) & ~255
+        self.refit_scratch_cursor = off + aligned_sz
+        if self.refit_scratch_cursor > self.refit_scratch_peak:
+            self.refit_scratch_peak = self.refit_scratch_cursor
+        return off
+
+    def required_refit_scratch_bytes(self) -> Int:
+        return max(4096, self.refit_scratch_cursor + 256)
+
+    def invalidate_tlas_topology(mut self):
+        for i in range(len(self.slot_tlas_instance_count)):
+            self.slot_tlas_instance_count[i] = -1
+            self.slot_tlas_topology_hash[i] = 0
+            self.slot_tlas_consecutive_updates[i] = 0
+
+    def should_update_tlas(
+        mut self, instance_count: Int, topology_hash: UInt64, tlas_reallocated: Bool, slot: Int = 0
+    ) -> Bool:
+        """Returns True iff `BUILD_AS_MODE_UPDATE_KHR` fast-path is valid for `ring_tlas[slot]`."""
+        var s_idx = max(0, slot)
+        while len(self.slot_tlas_instance_count) <= s_idx:
+            self.slot_tlas_instance_count.append(-1)
+            self.slot_tlas_topology_hash.append(0)
+            self.slot_tlas_consecutive_updates.append(0)
+        var can_update = (
+            (not tlas_reallocated)
+            and instance_count > 0
+            and instance_count == self.slot_tlas_instance_count[s_idx]
+            and topology_hash == self.slot_tlas_topology_hash[s_idx]
+            and self.slot_tlas_consecutive_updates[s_idx] < self.max_tlas_updates_before_rebuild
+        )
+        if can_update:
+            self.slot_tlas_consecutive_updates[s_idx] += 1
+            self.tlas_updates_total += 1
+            return True
+        self.slot_tlas_instance_count[s_idx] = instance_count
+        self.slot_tlas_topology_hash[s_idx] = topology_hash
+        self.slot_tlas_consecutive_updates[s_idx] = 0
+        self.tlas_rebuilds_total += 1
+        return False
+
+    def shutdown(mut self, mut vk: VulkanGpu):
+        self.retire_finished_blas(vk, UInt64(0), force=True)
+        for i in range(len(self.coarse_proxy_blas)):
+            if self.coarse_proxy_blas[i].handle != 0:
+                vk.destroy_accel_struct(self.coarse_proxy_blas[i])
+        self.coarse_proxy_blas.clear()
+        self.pending_compactions.clear()
+        if self.query_pool != 0:
+            vk.destroy_query_pool_handle(self.query_pool)
+            self.query_pool = 0
+        self.invalidate_tlas_topology()
 
 
 def emit_decode_vertex_color_rgb_spv(

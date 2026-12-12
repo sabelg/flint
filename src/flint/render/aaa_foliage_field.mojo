@@ -68,6 +68,11 @@ from flint.render.spirv import (
 
 comptime FOLIAGE_MAX_BLADES: Int = 500_000
 comptime FOLIAGE_MAX_TRAMPLE_STAMPS: Int = 16
+# Live Wind-Mirror SSBO metadata & packed 16x16 `(vx, vz)` f16x2 grid inside `ring_globals`
+# (`[626..631]` metadata: +0 enabled_u32, +1 origin_x, +2 origin_z, +3 inv_extent, +4 dim_u32, +5 data_word_off)
+comptime AAA_GLOBALS_WIND_MIRROR_WORD: Int = 626
+comptime AAA_GLOBALS_WIND_MIRROR_DATA_WORD: Int = 3040
+comptime AAA_WIND_MIRROR_MAX_DIM: Int = 16
 comptime FOLIAGE_INSTANCE_WORDS: Int = 8       # 32 B per GPU grass blade descriptor
 comptime FOLIAGE_WIND_WORDS: Int = 12          # 48 B wind + gust uniform block
 comptime FOLIAGE_TRAMPLE_WORDS: Int = 8        # 32 B per dynamic entity trample stamp
@@ -224,6 +229,9 @@ struct FoliageInstanceGpu(Copyable, ImplicitlyCopyable, Movable):
             Float32((self.packed_tint_flags >> UInt32(8)) & UInt32(0xFF)) * inv,
             Float32((self.packed_tint_flags >> UInt32(16)) & UInt32(0xFF)) * inv,
         )
+
+    def unpack_species_id(self) -> Int:
+        return Int((self.packed_tint_flags >> UInt32(26)) & UInt32(0x3F))
 
     def pack_words(self) -> List[UInt32]:
         var out = List[UInt32](capacity=FOLIAGE_INSTANCE_WORDS)
@@ -504,17 +512,24 @@ struct FoliageFieldDispatch(Copyable, Movable):
 
 
 struct FoliageFieldSystem(Copyable, Movable):
-    """Stateful GPU living meadow controller managing wind, trampling, and indirect dispatch."""
+    """Stateful GPU living meadow controller managing wind, trampling, multi-species scatter, and indirect dispatch."""
     var config: FoliageFieldConfig
     var wind: WindFieldState
     var trample_stamps: List[TrampleStamp]
     var prev_trample_stamps: List[TrampleStamp]
+    var species_weights: List[Float32]
 
     def __init__(out self, config: FoliageFieldConfig = FoliageFieldConfig.default_meadow()):
         self.config = config.copy()
         self.wind = WindFieldState.breezy()
         self.trample_stamps = List[TrampleStamp](capacity=FOLIAGE_MAX_TRAMPLE_STAMPS)
         self.prev_trample_stamps = List[TrampleStamp](capacity=FOLIAGE_MAX_TRAMPLE_STAMPS)
+        # Default multi-species meadow mix: 0 = meadow grass (65%), 1 = broad fern (20%), 2 = golden reed (15%)
+        self.species_weights = [Float32(0.65), Float32(0.20), Float32(0.15)]
+
+    def set_species_weights(mut self, weights: List[Float32]):
+        """Configures deterministic multi-species scatter weights (e.g. `[grass, fern, reed, cel]`)."""
+        self.species_weights = weights.copy()
 
     def step_wind(mut self, dt_s: Float32):
         """Advances wind clock and snapshots previous-frame trample stamps for analytic motion vectors."""
@@ -542,13 +557,31 @@ struct FoliageFieldSystem(Copyable, Movable):
         frustum_cos_limit: Float32 = -1.0,
         terrain_height_y: Float32 = 0.0,
         density_threshold: Float32 = 0.0,
+        species_weights: List[Float32] = List[Float32](),
     ) -> FoliageFieldDispatch:
-        """Deterministically populates toroidal cells around `cam_pos`, frustum/LOD-culls, and emits indirect draws."""
+        """Deterministically populates toroidal cells around `cam_pos`, frustum/LOD-culls, scatters
+        multi-species botanical weights (`species_weights`), and emits indirect draws."""
         var disp = FoliageFieldDispatch()
         var cell = max(Float32(0.25), self.config.cell_size_m)
         var radius = max(cell, self.config.field_radius_m)
         var max_blades = max(1, min(FOLIAGE_MAX_BLADES, self.config.max_blades))
         var per_cell = max(1, self.config.blades_per_cell)
+
+        # Build normalized multi-species scatter CDF
+        var eff_weights = species_weights.copy() if len(species_weights) > 0 else self.species_weights.copy()
+        var sp_cdf = List[Float32](capacity=len(eff_weights))
+        var w_sum = Float32(0.0)
+        for wi in range(len(eff_weights)):
+            var wv = max(Float32(0.0), eff_weights[wi])
+            w_sum += wv
+            sp_cdf.append(w_sum)
+        if w_sum > Float32(1e-6):
+            var inv_wsum = Float32(1.0) / w_sum
+            for wi in range(len(sp_cdf)):
+                sp_cdf[wi] *= inv_wsum
+        else:
+            sp_cdf.clear()
+            sp_cdf.append(Float32(1.0))
 
         var cam_cx = Int(floor(Float64(cam_pos.x) / Float64(cell)))
         var cam_cz = Int(floor(Float64(cam_pos.z) / Float64(cell)))
@@ -626,12 +659,43 @@ struct FoliageFieldSystem(Copyable, Movable):
                     var patch_n = Float32(0.5) + Float32(0.5) * simplex2d(
                         bx * Float32(0.15), bz * Float32(0.15), seed=Int(self.config.seed) + 97
                     )
+                    var sp_u = cell_rng.next_f32()
+                    var sp_id = len(sp_cdf) - 1
+                    for si in range(len(sp_cdf)):
+                        if sp_u <= sp_cdf[si]:
+                            sp_id = si
+                            break
                     var tint = Vec3(
                         Float32(0.22) + Float32(0.18) * patch_n,
                         Float32(0.42) + Float32(0.28) * patch_n,
                         Float32(0.10) + Float32(0.08) * cell_rng.next_f32(),
                     )
-                    var packed = FoliageInstanceGpu.pack_tint_flags(tint, species_id=0, lod_level=lod)
+                    if sp_id == 1:
+                        # Broad fern frond: wider, slightly shorter, richer emerald green
+                        bh *= Float32(0.82)
+                        bw *= Float32(1.85)
+                        stiff *= Float32(1.15)
+                        tint = Vec3(tint.x * Float32(0.72), min(Float32(1.0), tint.y * Float32(1.08)), tint.z * Float32(0.85))
+                    elif sp_id == 2:
+                        # Tall dry golden reed / wheat
+                        bh *= Float32(1.38)
+                        bw *= Float32(0.85)
+                        stiff *= Float32(0.82)
+                        tint = Vec3(
+                            min(Float32(1.0), Float32(0.58) + Float32(0.22) * patch_n),
+                            min(Float32(1.0), Float32(0.46) + Float32(0.18) * patch_n),
+                            Float32(0.14) + Float32(0.06) * patch_n,
+                        )
+                    elif sp_id >= 3:
+                        # Stylized cel wildflower / botanical accent
+                        bh *= Float32(1.08)
+                        bw *= Float32(1.35)
+                        tint = Vec3(
+                            min(Float32(1.0), Float32(0.32) + Float32(0.45) * patch_n),
+                            min(Float32(1.0), Float32(0.56) + Float32(0.24) * patch_n),
+                            Float32(0.18) + Float32(0.22) * patch_n,
+                        )
+                    var packed = FoliageInstanceGpu.pack_tint_flags(tint, species_id=sp_id, lod_level=lod)
                     var inst = FoliageInstanceGpu(
                         pos=Vec3(bx, terrain_height_y, bz),
                         yaw_rad=yaw,
@@ -1051,8 +1115,28 @@ def foliage_visbuffer_vertex_shader() -> List[UInt32]:
     var rot_z = local_x * sy + local_z * cy
 
     var time_s = b_globals.load_f32(dsl.u32(123))
-    var wind_x = b_globals.load_f32(dsl.u32(128))
-    var wind_z = b_globals.load_f32(dsl.u32(130))
+    var wind_x_v = dsl.var_f32(b_globals.load_f32(dsl.u32(128)))
+    var wind_z_v = dsl.var_f32(b_globals.load_f32(dsl.u32(130)))
+    # Sample live uploaded Wind-Mirror SSBO (`ring_globals[AAA_GLOBALS_WIND_MIRROR_WORD..]`) when active!
+    var wm_en = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD)))
+    dsl.if_then(wm_en.ne(UInt32(0)))
+    var wm_ox = b_globals.load_f32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 1)))
+    var wm_oz = b_globals.load_f32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 2)))
+    var wm_inv = b_globals.load_f32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 3)))
+    var wm_dim_u = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 4)))
+    var wm_base = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 5)))
+    var wm_dim_f = max_f(wm_dim_u.to_f32(), Float32(1.0))
+    var wm_u = clamp_f((base_pos.x() - wm_ox) * wm_inv, Float32(0.0), Float32(0.9999))
+    var wm_v = clamp_f((base_pos.z() - wm_oz) * wm_inv, Float32(0.0), Float32(0.9999))
+    var wm_gx = GpuU32(dsl.mod_addr, raw[].saturate_uint((wm_u * wm_dim_f).id))
+    var wm_gz = GpuU32(dsl.mod_addr, raw[].saturate_uint((wm_v * wm_dim_f).id))
+    var wm_pk = b_globals.load_u32(wm_base + wm_gz * wm_dim_u + wm_gx)
+    var wm_xy = raw[].unpack_f16x2(wm_pk.id)
+    wind_x_v.set(wind_x_v.get() + GpuF32(dsl.mod_addr, wm_xy[0]))
+    wind_z_v.set(wind_z_v.get() + GpuF32(dsl.mod_addr, wm_xy[1]))
+    dsl.end_if()
+    var wind_x = wind_x_v.get()
+    var wind_z = wind_z_v.get()
     var wind_speed = sqrt_f(max_f(wind_x * wind_x + wind_z * wind_z, Float32(1e-8)))
     var inv_ws = Float32(1.0) / wind_speed
     var wdir_x = wind_x * inv_ws
@@ -1163,8 +1247,28 @@ def foliage_forward_vertex_shader() -> List[UInt32]:
     var rot_z = local_x * sy + local_z * cy
 
     var time_s = b_globals.load_f32(dsl.u32(123))
-    var wind_x = b_globals.load_f32(dsl.u32(128))
-    var wind_z = b_globals.load_f32(dsl.u32(130))
+    var wind_x_v = dsl.var_f32(b_globals.load_f32(dsl.u32(128)))
+    var wind_z_v = dsl.var_f32(b_globals.load_f32(dsl.u32(130)))
+    # Sample live uploaded Wind-Mirror SSBO (`ring_globals[AAA_GLOBALS_WIND_MIRROR_WORD..]`) when active!
+    var wm_en = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD)))
+    dsl.if_then(wm_en.ne(UInt32(0)))
+    var wm_ox = b_globals.load_f32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 1)))
+    var wm_oz = b_globals.load_f32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 2)))
+    var wm_inv = b_globals.load_f32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 3)))
+    var wm_dim_u = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 4)))
+    var wm_base = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 5)))
+    var wm_dim_f = max_f(wm_dim_u.to_f32(), Float32(1.0))
+    var wm_u = clamp_f((base_pos.x() - wm_ox) * wm_inv, Float32(0.0), Float32(0.9999))
+    var wm_v = clamp_f((base_pos.z() - wm_oz) * wm_inv, Float32(0.0), Float32(0.9999))
+    var wm_gx = GpuU32(dsl.mod_addr, raw[].saturate_uint((wm_u * wm_dim_f).id))
+    var wm_gz = GpuU32(dsl.mod_addr, raw[].saturate_uint((wm_v * wm_dim_f).id))
+    var wm_pk = b_globals.load_u32(wm_base + wm_gz * wm_dim_u + wm_gx)
+    var wm_xy = raw[].unpack_f16x2(wm_pk.id)
+    wind_x_v.set(wind_x_v.get() + GpuF32(dsl.mod_addr, wm_xy[0]))
+    wind_z_v.set(wind_z_v.get() + GpuF32(dsl.mod_addr, wm_xy[1]))
+    dsl.end_if()
+    var wind_x = wind_x_v.get()
+    var wind_z = wind_z_v.get()
     var wind_speed = sqrt_f(max_f(wind_x * wind_x + wind_z * wind_z, Float32(1e-8)))
     var inv_ws = Float32(1.0) / wind_speed
     var wdir_x = wind_x * inv_ws
@@ -1219,11 +1323,11 @@ def foliage_forward_vertex_shader() -> List[UInt32]:
         clip.w().id,
     )
 
-    # Unpack 8-bit RGB blade tint (`0..23`) and 4-bit `species_id` (`24..27`) from `packed_tint_flags`
+    # Unpack 8-bit RGB blade tint (`0..23`) and 6-bit `species_id` (`26..31`) from `packed_tint_flags`
     var tr = ((packed_tf & UInt32(0xFF)).to_f32()) * dsl.f32(Float32(1.0 / 255.0))
     var tg = (((packed_tf >> UInt32(8)) & UInt32(0xFF)).to_f32()) * dsl.f32(Float32(1.0 / 255.0))
     var tb = (((packed_tf >> UInt32(16)) & UInt32(0xFF)).to_f32()) * dsl.f32(Float32(1.0 / 255.0))
-    var species_id = (packed_tf >> UInt32(24)) & UInt32(0xF)
+    var species_id = (packed_tf >> UInt32(26)) & UInt32(0x3F)
     # Smooth arched normal tilted upward + outward along blade face
     var n_blade = GpuVec3(
         dsl.f32(0.0) - sy * dsl.f32(0.45) + side_sign * cy * dsl.f32(0.25),

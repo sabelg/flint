@@ -61,10 +61,14 @@ from flint.render.aaa_3dgs import (
 from flint.render.aaa_caustics_rt import caustics_blur_shader, caustics_photon_splat_shader
 from flint.render.aaa_clustered_lights import restir_di_initial_ris_shader, restir_di_spatial_reuse_shader
 from flint.render.aaa_foliage_field import (
+    FoliageFieldSystem,
     foliage_forward_fragment_shader,
     foliage_forward_vertex_shader,
 )
-from flint.render.aaa_gi_svgf import svgf_temporal_reproject_shader
+from flint.render.aaa_gi_svgf import (
+    restir_gi_spatiotemporal_nrc_merge_shader,
+    svgf_temporal_reproject_shader,
+)
 from flint.render.aaa_glass import (
     AaaGlassLayerSample,
     aaa_glass_hzb_ssr_refract_shader,
@@ -100,7 +104,11 @@ from flint.render.aaa_oit_volumetrics import (
     kbuffer_translucent_tri_raster_shader,
     kbuffer_translucent_tri_resolve_shader,
 )
-from flint.render.aaa_pass_effects import lower_vfx_carriers_to_emitters
+from flint.render.aaa_pass_effects import (
+    stage_mesh_particle_instances_words,
+    stage_ribbon_control_points_words,
+    stage_sub_emitter_ring_words,
+)
 from flint.render.aaa_pass_graph import build_v6_ssa_aaa_render_graph
 from flint.render.aaa_pass_post import compute_live_tsr_mip_bias
 from flint.render.aaa_pass_staging import AsyncStagingRingTracker
@@ -128,8 +136,15 @@ from flint.render.aaa_render_graph import (
     RG_USAGE_COMPUTE_WRITE,
     RgResourceAccess,
 )
+from flint.platform.amdgpu import AmdGpu
+from flint.render.aaa_bsdf import AaaMaterial
+from flint.render.aaa_gpu_robustness import AaaAsyncUploadQueue
+from flint.render.aaa_raytracing import BvhLifecycleManager
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
-from flint.render.aaa_spec_reblur import spec_reblur_temporal_shader
+from flint.render.aaa_spec_reblur import (
+    spec_reblur_atrous_shader,
+    spec_reblur_temporal_shader,
+)
 from flint.render.aaa_vsm import vsm_mark_pages_shader
 from flint.render.aaa_water import (
     AaaWaterVolumeDesc,
@@ -137,8 +152,14 @@ from flint.render.aaa_water import (
     eval_water_underwater_and_sloped_cpu,
 )
 from flint.render.material_graph import (
+    MaterialAsset,
     StandardPbrMaterialNode,
+    TriplanarWeatherMaterialNode,
     compile_surface_material_shader,
+)
+from flint.render.octa_impostor import (
+    impostor_visbuffer_fragment_shader,
+    impostor_visbuffer_vertex_shader,
 )
 from flint.render.plugin import RenderPluginStateResource
 from flint.render.simd_canvas import SimdCanvas
@@ -768,16 +789,21 @@ def test_pillar6_round2_render_vfx_cutover() raises:
     assert_true(unp[6])
     _ = pack_vfx_emitter_v6_word
 
-    var base_em = List[AaaParticleEmitter]()
-    base_em.append(em.copy())
     var strips = List[GpuRibbonStripDesc]()
     strips.append(GpuRibbonStripDesc("trail", Vec3(0.0, 1.0, 0.0), Vec3(0.0, 2.0, 0.0), 0.2, 0.05, 8, Vec3(1.0, 0.6, 0.2), Vec3(0.2, 0.1, 0.0), 0.9, 12, 2, 2, True))
     var meshes = List[GpuMeshParticleInstance]()
     meshes.append(GpuMeshParticleInstance("shards", Vec3(0.0, 0.5, 0.0), Vec3(1.0, 3.0, 0.0), 0.15, 0.05, 6, "shard", 1, Vec3(0.8, 0.8, 0.9), 1.5, 0.6))
     var ring = GpuSubEmitterRing()
     ring.push(GpuSubEmitterTrigger("a", "b", 0, Vec3(0.0, 0.0, 0.0), Vec3(0.0, 4.0, 0.0), 8, 0.5))
-    var lowered = lower_vfx_carriers_to_emitters(base_em, strips, meshes, ring)
-    assert_equal(len(lowered), 4)
+    var rib_staged = stage_ribbon_control_points_words(strips)
+    assert_equal(rib_staged[1], 8)
+    assert_equal(len(rib_staged[0]), 8 * 8)
+    var mesh_staged = stage_mesh_particle_instances_words(meshes)
+    assert_equal(mesh_staged[1], 6)
+    assert_equal(len(mesh_staged[0]), 6 * 8)
+    var sub_staged = stage_sub_emitter_ring_words(ring)
+    assert_equal(sub_staged[0], UInt32(1))
+    assert_equal(len(sub_staged), 8)
     _ = VfxRenderQueueResource()
     _ = RenderPluginStateResource()
 
@@ -907,6 +933,113 @@ def test_pillar7_v7_one_path_production_cutover() raises:
     print("  [PASS] Pillar 7: Round 3 v7 One-Path Production Cutover (scRGB UI, SSA RG, GPU VSM, ReSTIR DI, SotaAtmo+IBL, Veach MIS PT, HZB Glass/Water/OIT/Caustics, SotaGeom/TSR4/3DGS/VFX)")
 
 
+def test_pillar8_v8_one_path_cutover() raises:
+    # 1. RgCommandBatch SSA-edge wait/signal masks & async-compute overlap + compiled pass queries
+    var g = AaaRenderGraph()
+    var ids = build_v6_ssa_aaa_render_graph(g, 1280, 720, 1280, 720, 65536)
+    _ = ids
+    assert_true(g.compile(), "v8-A: SSA render graph compiles")
+    assert_true(g.passes_share_merge_group(1, 2), "v8-A: Vis P1/P2 share dynamic-rendering merge group")
+    var p_vsm = g.find_compiled_pass("VsmMarkPagesAsync")
+    assert_true(p_vsm >= 0 and g.is_pass_live(p_vsm), "v8-A: VSM pass is live in compiled order")
+    assert_true(len(g.command_batches) >= 2, "v8-A: expected multi-queue command batches")
+    var has_dep_mask = False
+    for bi in range(len(g.command_batches)):
+        if g.command_batches[bi].wait_batch_mask != UInt64(0) or g.command_batches[bi].signal_batch_mask != UInt64(0):
+            has_dep_mask = True
+    assert_true(has_dep_mask, "v8-A: RgCommandBatch must populate SSA wait/signal bitmasks")
+
+    # 2. BvhLifecycleManager: 256B-aligned refit scratch slicing + TLAS update fast-path
+    var bvh = BvhLifecycleManager()
+    bvh.reset_refit_scratch_cursor()
+    var s0 = bvh.allocate_refit_scratch_slice(100)
+    var s1 = bvh.allocate_refit_scratch_slice(300)
+    assert_equal(s0, 0)
+    assert_equal(s1, 256)
+    assert_equal(s1 % 256, 0)
+    assert_false(bvh.should_update_tlas(4, UInt64(0x1111), False), "v8-A: initial TLAS requires full build")
+    assert_true(bvh.should_update_tlas(4, UInt64(0x1111), False), "v8-A: same topology uses BUILD_AS_MODE_UPDATE_KHR fast-path")
+    assert_false(bvh.should_update_tlas(5, UInt64(0x2222), False), "v8-A: changed instance count triggers full TLAS rebuild")
+
+    # 3. Dedicated transfer queue staging ring (`AaaAsyncUploadQueue`) + `AmdGpu` OffsetAllocator & recovery
+    var upload_q = AaaAsyncUploadQueue()
+    assert_equal(upload_q.pending_count(), 0)
+    var amd = AmdGpu()
+    amd.lost = True
+    assert_false(amd.recover_from_loss(), "v8-A: closed AmdGpu recovery returns False cleanly without crashing")
+
+    # 4. ReSTIR GI spatial reuse + visibility, Spec ReBLUR 2D normal+variance, Impostor VisBuffer64, Extended PBR
+    _assert_spv_valid(restir_gi_spatiotemporal_nrc_merge_shader(False), "restir_gi_merge(bvh_fallback)")
+    _assert_spv_valid(restir_gi_spatiotemporal_nrc_merge_shader(True), "restir_gi_merge(ray_query)")
+    _assert_spv_valid(spec_reblur_temporal_shader(), "spec_reblur_temporal_shader(2d_oct_var)")
+    _assert_spv_valid(spec_reblur_atrous_shader(), "spec_reblur_atrous_shader(var_guided)")
+    _assert_spv_valid(impostor_visbuffer_vertex_shader(), "impostor_visbuffer_vertex_shader")
+    _assert_spv_valid(impostor_visbuffer_fragment_shader(), "impostor_visbuffer_fragment_shader")
+    _assert_spv_valid(aaa_ui_present_fragment_shader(), "aaa_ui_present_fragment_shader(hdr10_smin)")
+    _assert_spv_valid(compile_surface_material_shader(TriplanarWeatherMaterialNode()), "TriplanarWeatherMaterialNode(pom_hex_weather)")
+
+    # Extended MaterialAsset / AaaMaterial 4 new bindless slots (height, bent_normal, aux, weather_mask)
+    var asset = MaterialAsset()
+    asset.height_slot = 11
+    asset.bent_normal_slot = 22
+    asset.aux_slot = 33
+    asset.weather_mask_slot = 44
+    var mat = asset.to_aaa_material()
+    assert_equal(mat.height_tex, 11)
+    assert_equal(mat.bent_normal_tex, 22)
+    assert_equal(mat.aux_tex, 33)
+    assert_equal(mat.weather_mask_tex, 44)
+    var mwords = List[UInt32]()
+    mat.append_words(mwords)
+    assert_equal(mwords[26] & UInt32(0xFFFF), UInt32(11))
+    assert_equal((mwords[26] >> UInt32(16)) & UInt32(0xFFFF), UInt32(22))
+    assert_equal(mwords[27] & UInt32(0xFFFF), UInt32(33))
+    assert_equal((mwords[27] >> UInt32(16)) & UInt32(0xFFFF), UInt32(44))
+
+    # 5. Multi-species FoliageFieldSystem scatter weights
+    var fol = FoliageFieldSystem()
+    var wts = List[Float32]()
+    wts.append(Float32(0.5))
+    wts.append(Float32(0.3))
+    wts.append(Float32(0.2))
+    fol.set_species_weights(wts)
+    var disp = fol.generate_and_cull(Vec3(0.0, 2.0, 0.0), Vec3(0.0, 0.0, -1.0))
+    assert_true(disp.total_visible_blades > 0, "v8-A: FoliageFieldSystem generated blades")
+    var sp0 = 0
+    var sp1 = 0
+    var sp2 = 0
+    for bi in range(len(disp.lod0_instances)):
+        var sid = disp.lod0_instances[bi].unpack_species_id()
+        if sid == 0:
+            sp0 += 1
+        elif sid == 1:
+            sp1 += 1
+        elif sid == 2:
+            sp2 += 1
+    for bi in range(len(disp.lod1_instances)):
+        var sid = disp.lod1_instances[bi].unpack_species_id()
+        if sid == 0:
+            sp0 += 1
+        elif sid == 1:
+            sp1 += 1
+        elif sid == 2:
+            sp2 += 1
+    assert_true(sp0 > 0 and sp1 > 0 and sp2 > 0, "v8-A: multi-species weights must scatter all 3 species")
+
+    # 6. Wind-Mirror SSBO & Shallow-Water grid uploads on FlintAaaVulkanRenderer
+    var ren = FlintAaaVulkanRenderer()
+    var wind_vx = List[Float32](length=16 * 16, fill=Float32(2.5))
+    var wind_vz = List[Float32](length=16 * 16, fill=Float32(-1.25))
+    _ = ren.upload_wind_mirror_ssbo(wind_vx, wind_vz, 16, Float32(-64.0), Float32(-64.0), Float32(128.0))
+    assert_true(ren.wind_mirror_enabled)
+    var sw_h = List[Float32](length=16 * 16, fill=Float32(0.35))
+    var sw_vx = List[Float32](length=16 * 16, fill=Float32(0.4))
+    var sw_vz = List[Float32](length=16 * 16, fill=Float32(-0.2))
+    _ = ren.upload_shallow_water_grid(sw_h, sw_vx, sw_vz, 16, Float32(-32.0), Float32(-32.0), Float32(64.0))
+    assert_true(ren.shallow_water_enabled)
+    print("  [PASS] Pillar 8: v8-A One-Path Production Cutover (RG masks, BVH lifecycle, ReSTIR GI+ReBLUR, Impostor VisBuf, Extended PBR, Multi-species Foliage, Wind/Water)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -916,4 +1049,5 @@ def main() raises:
     test_pillar5_tsr_v4_and_hdr10_scrgb()
     test_pillar6_round2_render_vfx_cutover()
     test_pillar7_v7_one_path_production_cutover()
-    print("=== ALL 7 Flint v6/v7 Render Spine Pillars PASSED ===")
+    test_pillar8_v8_one_path_cutover()
+    print("=== ALL 8 Flint v6/v7/v8 Render Spine Pillars PASSED ===")

@@ -147,7 +147,7 @@ def emit_sota_hist_write(
     s.end_if()
 
 
-def _emit_disk_offset(
+def emit_sota_disk_offset(
     mut s: AaaSpirvModule, cx: UInt32, cy: UInt32, w_u: UInt32, h_u: UInt32, radius: UInt32, u1: UInt32, u2: UInt32
 ) -> UInt32:
     """Neighbour pixel index in a disk of `radius` pixels around `(cx, cy)`, clamped to the screen."""
@@ -158,6 +158,47 @@ def _emit_disk_offset(
     var qx = s.uint_from_float(s.nclamp(fx, s.float(0.0), s.fsub(s.float_from_uint(w_u), s.float(1.0))))
     var qy = s.uint_from_float(s.nclamp(fy, s.float(0.0), s.fsub(s.float_from_uint(h_u), s.float(1.0))))
     return s.iadd(s.imul(qy, w_u), qx)
+
+
+def _emit_disk_offset(
+    mut s: AaaSpirvModule, cx: UInt32, cy: UInt32, w_u: UInt32, h_u: UInt32, radius: UInt32, u1: UInt32, u2: UInt32
+) -> UInt32:
+    return emit_sota_disk_offset(s, cx, cy, w_u, h_u, radius, u1, u2)
+
+
+def emit_sota_gi_jacobian(
+    mut s: AaaSpirvModule,
+    vx: UInt32,
+    vy: UInt32,
+    vz: UInt32,
+    ox: UInt32,
+    oy: UInt32,
+    oz: UInt32,
+    sx: UInt32,
+    sy: UInt32,
+    sz: UInt32,
+    snx: UInt32,
+    sny: UInt32,
+    snz: UInt32,
+    dir_v_to_s_x: UInt32,
+    dir_v_to_s_y: UInt32,
+    dir_v_to_s_z: UInt32,
+    dist_v_to_s: UInt32,
+) -> Tuple[UInt32, UInt32]:
+    """Unified ReSTIR GI solid-angle shift Jacobian `|J|` with `[0.1, 10.0]` clamping and validity guard.
+    Computes `|cos phi_v| / |cos phi_o| * |x_o - x_s|^2 / |x_v - x_s|^2`.
+    Returns `(jac_clamped, jac_valid_bool)`."""
+    var ox_s = s.fsub(ox, sx)
+    var oy_s = s.fsub(oy, sy)
+    var oz_s = s.fsub(oz, sz)
+    var d_o2 = s.nmax(s.float(1e-10), emit_vec3_dot(s, ox_s, oy_s, oz_s, ox_s, oy_s, oz_s))
+    var cos_o = s.fdiv(s.fabs(emit_vec3_dot(s, snx, sny, snz, ox_s, oy_s, oz_s)), s.fsqrt(d_o2))
+    var cos_v = s.fabs(emit_vec3_dot(s, snx, sny, snz, s.fneg(dir_v_to_s_x), s.fneg(dir_v_to_s_y), s.fneg(dir_v_to_s_z)))
+    var d_v2 = s.nmax(s.float(1e-10), s.fmul(dist_v_to_s, dist_v_to_s))
+    var jac_raw = s.fdiv(s.fmul(cos_v, d_o2), s.nmax(s.float(1e-10), s.fmul(cos_o, d_v2)))
+    var jac_ok = s.logical_and(s.fgt(jac_raw, s.float(0.1)), s.flt(jac_raw, s.float(10.0)))
+    var jac_clamped = s.nclamp(jac_raw, s.float(0.1), s.float(10.0))
+    return (jac_clamped, jac_ok)
 
 
 def _emit_snap_pix(
@@ -512,16 +553,11 @@ def _emit_gi_merge_stored(
     var w_r = s.nmax(s.load_float(b_sc, s.iadd(r_off, s.uint(6))), s.float(0.0))
     var m_r = s.nmin(lbm[1], m_cap)
     var ph = emit_sota_gi_phat(s, vx, vy, vz, vnx, vny, vnz, sx, sy, sz, lrg[0], lrg[1], lbm[0])
-    # Jacobian |cos phi_v| / |cos phi_o| * |x_o - x_s|^2 / |x_v - x_s|^2 (sample surface angles)
-    var ox_s = s.fsub(ox, sx)
-    var oy_s = s.fsub(oy, sy)
-    var oz_s = s.fsub(oz, sz)
-    var d_o2 = s.nmax(s.float(1e-10), emit_vec3_dot(s, ox_s, oy_s, oz_s, ox_s, oy_s, oz_s))
-    var cos_o = s.fdiv(s.fabs(emit_vec3_dot(s, sn[0], sn[1], sn[2], ox_s, oy_s, oz_s)), s.fsqrt(d_o2))
-    var cos_v = s.fabs(emit_vec3_dot(s, sn[0], sn[1], sn[2], s.fneg(ph[2]), s.fneg(ph[3]), s.fneg(ph[4])))
-    var d_v2 = s.fmul(ph[5], ph[5])
-    var jac = s.fdiv(s.fmul(cos_v, d_o2), s.nmax(s.float(1e-10), s.fmul(cos_o, d_v2)))
-    var jac_ok = s.logical_and(s.fgt(jac, s.float(0.1)), s.flt(jac, s.float(10.0)))
+    var jac_pair = emit_sota_gi_jacobian(
+        s, vx, vy, vz, ox, oy, oz, sx, sy, sz, sn[0], sn[1], sn[2], ph[2], ph[3], ph[4], ph[5]
+    )
+    var jac = jac_pair[0]
+    var jac_ok = jac_pair[1]
     var p_eff = s.fvar(s.select_f(jac_ok, ph[0], s.float(0.0)))
     if trace_vis:
         s.begin_if(s.fgt(s.load_f(p_eff), s.float(0.0)))
