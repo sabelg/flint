@@ -25,6 +25,7 @@ from flint.anim.facial import (
     ARKIT_JAW_OPEN,
     ARKIT_MOUTH_FROWN_LEFT,
     ARKIT_MOUTH_SMILE_LEFT,
+    Audio2FaceResource,
     VISEME_AA,
     VISEME_COUNT,
     VISEME_OH,
@@ -72,7 +73,9 @@ from flint.anim.graph import (
     OP_GT,
     OP_LT,
     StateDef,
+    TRANS_BLEND_CROSSFADE,
     TransitionDef,
+    parse_anim_graph,
 )
 from flint.anim.helper_joints import HELPER_HALF, HelperJoints
 from flint.anim.inertialize import InertializeScalar, halflife_to_bollo_duration
@@ -107,18 +110,44 @@ from flint.anim.physical_anim import PhysicalAnimator
 from flint.anim.plugin import (
     AnimAssetCache,
     AnimPlugin,
+    DigitigradeLegComponent,
+    FourBarLinkageComponent,
     FullBodyIkComponent,
     PostIkDeformationComponent,
     SkeletonComponent,
+    TwoHandGripComponent,
     register_anim_codecs,
 )
 from flint.anim.procedural import FootPlantSolver, Placement
 from flint.anim.retarget_ik import RetargetSkeleton, match_finger_extra
 from flint.anim.spring_bones import DirectSpringCapsuleCollider, DirectSpringChain
-from flint.app.engine_app import AppConfig, EngineApp
+from flint.ai.agent_env import ZeroSumDuelEnv
+from flint.ai.arena import SelfPlayLeague
+from flint.app.engine_app import AppConfig, EngineApp, STAGE_UPDATE
+from flint.camera.plugin import CameraBrainResource, CameraPlugin, VirtualCameraComponent
+from flint.camera.vcam import VCAM_FIXED
+from flint.core.jobs import JobPool
 from flint.core.serial import BlobReader, BlobWriter
+from flint.ml.neural_motion_bridge import KimodoWorker
+from flint.ml.rgbmocap import RtmPoseMotionBertRunner
+from flint.nav.navmesh import NavMesh, NavMeshConfig
+from flint.nav.orca import CrowdNavBridge, CrowdSimulator
+from flint.nav.pathfollow import NavMeshSet
+from flint.nav.streaming_cache import StreamingNavConfig, StreamingNavTileCache
+from flint.physics.plugin import CharacterControllerComponent
 from flint.physics.world import PhysicsWorld
+from flint.assets.json import parse_json
+from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MaterialAsset
+from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, RenderWorld, ScalableRenderer
+from flint.render.shader_dsl import ShaderDsl
+from flint.render.surface_shader import SurfaceShader, SurfaceShaderInputs, SurfaceShaderOutputs
 from flint.scene.scene import ComponentRegistry
+from flint.scene.sequencer import (
+    SEQ_CAM_BLEND_EASE_OUT,
+    SequenceAsset,
+    SequencePlayerComponent,
+    SequencePlugin,
+)
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.anim.pose import Inertializer, Pose, SkeletonInstance
 from flint.anim.ragdoll import ArticulatedRagdoll
@@ -1314,6 +1343,285 @@ def test_round3_v7_character_anim_cutover() raises:
     assert_true(isfinite(pa_pl.position.y))
 
 
+def _v9_wpo_alpha_shader_eval(mut b: ShaderDsl, _inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    return SurfaceShaderOutputs(
+        base_color=b.vec3_const(0.2, 0.7, 0.9),
+        roughness=b.f32(0.25),
+        opacity=b.f32(0.55),
+        world_pos_offset=b.vec3_const(0.0, 0.08, 0.0),
+    )
+
+
+def test_round5_v9_cutover() raises:
+    print("  [7/7] Round 5 v9 Cutover: MM/KCC Unified DB, AMP 3-DOF, Kimodo, SOMA77, HSM/IK/A2F, NavMeshSet & Optics...")
+
+    # 1. Unified MotionDatabase <-> MmDatabase + MotionMatching KCC seam & AnimPlugin reads
+    var db = MotionDatabase()
+    for fi in range(6):
+        var t = Float32(fi) * Float32(0.1)
+        var ft = MotionFeature()
+        ft.left_foot_pos = Vec3(-0.15, 0.0, t)
+        ft.right_foot_pos = Vec3(0.15, 0.0, -t)
+        ft.left_foot_vel = Vec3(0.0, 0.0, 1.5)
+        ft.right_foot_vel = Vec3(0.0, 0.0, 1.5)
+        ft.hip_vel = Vec3(0.0, 0.0, 1.5)
+        ft.traj_pos_200 = Vec3(0.0, 0.0, 0.3)
+        ft.traj_pos_400 = Vec3(0.0, 0.0, 0.6)
+        ft.traj_pos_800 = Vec3(0.0, 0.0, 0.9)
+        ft.traj_facing_200 = Float32(0.0)
+        ft.traj_facing_400 = Float32(0.0)
+        ft.traj_facing_800 = Float32(0.0)
+        ft.stance_tag = 0
+        db.add_frame(0, fi, t, ft)
+    db.finalize_and_normalize()
+    assert_equal(db.as_mm_database().nframes, 6)
+    var q_ft = db.frames[2].feature
+    var uni_hit = db.query_unified_mm_db(q_ft, 0, Float32(0.0), 0)
+    assert_true(uni_hit[0] >= 0 and uni_hit[0] < 6, "Unified MmDatabase search must return valid frame")
+    var rebuilt_db = MotionDatabase.from_mm_database(db.as_mm_database())
+    assert_equal(len(rebuilt_db.frames), 6)
+
+    var app_mm = EngineApp(AppConfig("v9_mm_reads"))
+    AnimPlugin().build(app_mm)
+    var b_kcc = app_mm.world.bit_for[CharacterControllerComponent]()
+    var found_mm_sys = False
+    ref upd_sys = app_mm.schedule.stages[STAGE_UPDATE].systems
+    for si in range(len(upd_sys)):
+        if upd_sys[si].name == "flint.anim.motion_matching":
+            found_mm_sys = True
+            assert_true(upd_sys[si].reads.intersects(b_kcc), "motion_matching must declare CharacterControllerComponent read")
+            var has_pw_read = False
+            for ri in range(len(upd_sys[si].res_reads)):
+                if upd_sys[si].res_reads[ri] == PhysicsWorld.RESOURCE_ID:
+                    has_pw_read = True
+            assert_true(has_pw_read, "motion_matching must declare PhysicsWorld resource read")
+    assert_true(found_mm_sys)
+    app_mm.shutdown()
+
+    # 2. AMP 3-DOF 108-dim from_mb_clip_3dof + KimodoWorker async + RGBMocap SOMA-77 orientation solver
+    var take = generate_demo_mocap_take(12)
+    var mb_clip = mocap_take_to_mb_clip(take)
+    var amp_br = AmpSomaBridge.from_mb_clip_3dof(mb_clip)
+    assert_true(amp_br.num_transitions > 0, "AmpSomaBridge.from_mb_clip_3dof must emit transitions")
+    assert_equal(amp_br.obs_dim, GYM_V2_3DOF_OBS_DIM)
+    assert_equal(len(amp_br.transitions), amp_br.num_transitions * 2 * GYM_V2_3DOF_OBS_DIM)
+    assert_true(isfinite(amp_br.transitions[0]) and isfinite(amp_br.transitions[GYM_V2_3DOF_OBS_DIM - 1]))
+
+    var worker = KimodoWorker()
+    var enc = KimodoTextEncoder()
+    var jpool = JobPool()
+    _ = jpool.start(2)
+    var prompt_ids: List[Int] = [128000, 42, 77, 108]
+    var job_id = worker.submit_prompt_ids_async(jpool, UInt64(1), prompt_ids, "walk forward briskly", enc, frames=12)
+    assert_true(job_id >= 0)
+    var nclip_opt = worker.wait_slot(jpool, job_id)
+    assert_true(Bool(nclip_opt))
+    var nclip = nclip_opt.value().copy()
+    assert_true(len(nclip.poses) == 12 and len(nclip.contacts) == 12)
+    jpool.stop()
+
+    var kpts = List[Vec3](capacity=17)
+    var confs = List[Float32](length=17, fill=Float32(0.95))
+    for ki in range(17):
+        kpts.append(Vec3(Float32(ki % 3) * Float32(0.18) - Float32(0.18), Float32(1.0) + Float32(ki) * Float32(0.05), Float32(0.12) * Float32((ki & 1) * 2 - 1)))
+    var soma_f = RtmPoseMotionBertRunner.solve_soma77_frame(kpts, confs, 0, Float32(0.0))
+    assert_true(len(soma_f.joint_rotations) == 77)
+    var non_ident_rot = False
+    for ji in range(len(soma_f.joint_rotations)):
+        if abs(soma_f.joint_rotations[ji].w) < Float32(0.999):
+            non_ident_rot = True
+            break
+    assert_true(non_ident_rot, "RtmPoseMotionBertRunner must solve non-identity SOMA-77 orientations")
+
+    # 3. Sub-SM JSON + .flanim v3 round-trip, TRANS_BLEND_CROSSFADE, prioritized IK null-space & A2F isolation
+    var hsm_json = String("""{
+      "params": ["speed", "attack"],
+      "clips": ["idle", "run", "slash"],
+      "blend_nodes": [
+        {"name": "loco_sm", "kind": "state_machine", "sub_state_start": 1, "sub_state_count": 2, "crossfade": 0.15}
+      ],
+      "states": [
+        {"name": "root", "blend_node": "loco_sm", "loop": true},
+        {"name": "idle", "clip": "idle", "loop": true},
+        {"name": "run", "clip": "run", "loop": true}
+      ],
+      "transitions": [
+        {"from": "idle", "to": "run", "crossfade": 0.2, "blend_mode": "crossfade", "when": [["speed", ">", 0.5]]}
+      ]
+    }""")
+    var hsm_bytes = List[UInt8](capacity=hsm_json.byte_length())
+    for bi in range(hsm_json.byte_length()):
+        hsm_bytes.append(hsm_json.as_bytes()[bi])
+    var hsm_doc = parse_json(hsm_bytes)
+    var clip_names: List[String] = ["idle", "run", "slash"]
+    var parsed_g = parse_anim_graph(hsm_doc, clip_names)
+    assert_equal(len(parsed_g.blend_nodes), 1)
+    assert_equal(parsed_g.blend_nodes[0].kind, BLEND_NODE_STATE_MACHINE)
+    assert_equal(parsed_g.blend_nodes[0].sub_state_start, 1)
+    assert_equal(parsed_g.blend_nodes[0].sub_state_count, 2)
+    assert_equal(parsed_g.transitions[0].blend_mode, TRANS_BLEND_CROSSFADE)
+    var flanim_b = save_flanim_bytes(parsed_g)
+    var parsed_rt = load_flanim_bytes(flanim_b)
+    assert_equal(parsed_rt.blend_nodes[0].sub_state_start, 1)
+    assert_equal(parsed_rt.blend_nodes[0].sub_state_count, 2)
+    assert_equal(parsed_rt.transitions[0].blend_mode, TRANS_BLEND_CROSSFADE)
+
+    var reg_v9 = ComponentRegistry()
+    register_anim_codecs(reg_v9)
+    assert_true(reg_v9.find_by_hash(TwoHandGripComponent.COMPONENT_ID) >= 0)
+    assert_true(reg_v9.find_by_hash(FourBarLinkageComponent.COMPONENT_ID) >= 0)
+    assert_true(reg_v9.find_by_hash(DigitigradeLegComponent.COMPONENT_ID) >= 0)
+
+    # Prioritized IK tiers: priority=0 effector wins over conflicting priority=1 on same chain
+    var ik_m = NativeModel()
+    var ik_n0 = NativeNode(); ik_n0.name = "root"; ik_n0.base_translation = Vec3(0.0, 0.0, 0.0); ik_n0.children.append(1)
+    var ik_n1 = NativeNode(); ik_n1.name = "mid"; ik_n1.base_translation = Vec3(0.0, 0.5, 0.0); ik_n1.children.append(2)
+    var ik_n2 = NativeNode(); ik_n2.name = "tip"; ik_n2.base_translation = Vec3(0.0, 0.5, 0.0)
+    ik_m.nodes.append(ik_n0^); ik_m.nodes.append(ik_n1^); ik_m.nodes.append(ik_n2^)
+    ik_m.roots.append(0)
+    var ik_sk = SkeletonInstance()
+    ik_sk.reset_to_rest(ik_m)
+    var prio_solver = FullBodyIkSolver(3)
+    var p_effs = List[IkEffectorTarget]()
+    p_effs.append(IkEffectorTarget.position_rot(2, Vec3(0.6, 0.7, 0.0), pos_weight=1.0, rot_weight=0.0, priority=0))
+    p_effs.append(IkEffectorTarget.position_rot(2, Vec3(-0.6, 0.7, 0.0), pos_weight=1.0, rot_weight=0.0, priority=1))
+    _ = prio_solver.solve(ik_sk, ik_m, p_effs, max_iters=14)
+    assert_true(ik_sk.global_position(2).x > Float32(0.2), "Priority 0 effector must dominate conflicting Priority 1 via null-space projection")
+
+    # Isolated per-entity Audio2Face streaming state
+    var a2f_res = Audio2FaceResource()
+    var pcm_a = List[Float32](length=320, fill=Float32(0.25))
+    var pcm_b = List[Float32](length=160, fill=Float32(-0.40))
+    _ = a2f_res.stream_push_pcm_for_entity(UInt64(101), pcm_a, 16000)
+    _ = a2f_res.stream_push_pcm_for_entity(UInt64(202), pcm_b, 16000)
+    assert_equal(a2f_res.entity_stream_count(), 2)
+    assert_equal(a2f_res.entity_buffered_samples(UInt64(101)), 320)
+    assert_equal(a2f_res.entity_buffered_samples(UInt64(202)), 160)
+    a2f_res.reset_entity(UInt64(101))
+    assert_equal(a2f_res.entity_buffered_samples(UInt64(101)), 0)
+    assert_equal(a2f_res.entity_buffered_samples(UInt64(202)), 160)
+
+    # 4. NavMesh sparse (tx, tz) hash table, CrowdNavBridge sliced default + NavMeshSet + ORCA exempt,
+    #    MultiAgentEnv.step_hybrid, CameraOpticsPacket + Sequencer per-shot + RenderWorld WPO/Alpha SPIR-V
+    var nw_pw = PhysicsWorld()
+    _ = nw_pw.add_box(Vec3(2.0, -0.5, 2.0), Vec3(4.0, 0.5, 4.0), Float32(0.0))
+    _ = nw_pw.add_box(Vec3(402.0, -0.5, 402.0), Vec3(4.0, 0.5, 4.0), Float32(0.0))
+    var scfg = StreamingNavConfig()
+    scfg.tile_world_size = Float32(4.0)
+    var scache = StreamingNavTileCache(scfg)
+    _ = scache.ensure_tile(0, 0)
+    _ = scache.ensure_tile(100, 100)
+    var sp_nav = NavMesh()
+    _ = scache.step_rebuild_sync(nw_pw, sp_nav, max_tiles_override=4)
+    assert_true(sp_nav.sparse_tile_mode and sp_nav.sparse_tile_count() == 2)
+    assert_equal(len(sp_nav.tiles), 2)
+    var hit_far = sp_nav.find_nearest_poly(Vec3(402.0, 0.0, 402.0), Float32(4.0))
+    assert_true(hit_far[0] >= 0, "Sparse (tx, tz) NavMesh must resolve far tile queries in O(1)")
+
+    var br = CrowdNavBridge()
+    assert_true(br.use_sliced_queries, "CrowdNavBridge.use_sliced_queries must default to True")
+    var set_pw = PhysicsWorld()
+    _ = set_pw.add_box(Vec3(0.0, -0.5, 0.0), Vec3(6.0, 0.5, 6.0), Float32(0.0))
+    var radii = List[Float32]()
+    radii.append(Float32(0.3)); radii.append(Float32(0.75))
+    var nset = NavMeshSet.build_from_physics(set_pw, NavMeshConfig(), radii)
+    var cr = CrowdSimulator()
+    var b_small = br.add_agent_set(cr, nset, Vec3(-2.0, 0.0, -2.0), Vec3(2.0, 0.0, 2.0), radius=Float32(0.28))
+    var b_large = br.add_agent_set(cr, nset, Vec3(-1.0, 0.0, -1.0), Vec3(2.0, 0.0, 2.0), radius=Float32(0.65))
+    assert_equal(br.agent_nav_index(b_small), 0)
+    assert_equal(br.agent_nav_index(b_large), 1)
+    br.update_and_step_set(cr, nset, Float32(1.0 / 60.0))
+
+    # ORCA off-mesh depenetration exemption (max_speed=0 isolates step-5 hard-disc depenetration)
+    var ex_cr = CrowdSimulator()
+    var ea = ex_cr.add_agent(Vec3(0.0, 0.0, 0.0), radius=Float32(0.5), max_speed=Float32(0.0))
+    var eb = ex_cr.add_agent(Vec3(0.1, 0.0, 0.0), radius=Float32(0.5), max_speed=Float32(0.0))
+    ex_cr.set_depenetration_exempt(ea, True)
+    ex_cr.set_depenetration_exempt(eb, True)
+    ex_cr.step_orca_simd8(Float32(1.0 / 60.0))
+    assert_true(abs(ex_cr.px[ea] - Float32(0.0)) < Float32(1.0e-5), "Depenetration-exempt agents must not be pushed apart")
+    ex_cr.set_depenetration_exempt(ea, False)
+    ex_cr.set_depenetration_exempt(eb, False)
+    ex_cr.step_orca_simd8(Float32(1.0 / 60.0))
+    assert_true(abs(ex_cr.px[eb] - ex_cr.px[ea]) >= Float32(0.95), "Non-exempt agents must be depenetrated cleanly")
+
+    # Hybrid MultiAgentEnv + SelfPlayLeague
+    var duel = ZeroSumDuelEnv()
+    _ = duel.reset_multi(42)
+    var da: List[Int] = [0, 0]
+    var ca = List[List[Float32]]()
+    var c0: List[Float32] = [Float32(0.8), Float32(1.0)]
+    var c1: List[Float32] = [Float32(-0.5), Float32(0.2)]
+    ca.append(c0^); ca.append(c1^)
+    var hr = duel.step_hybrid(da, ca)
+    assert_equal(hr.step_index, 1)
+    var league = SelfPlayLeague(99)
+    _ = league.register_player("striker", 1)
+    _ = league.register_player("passive", 2)
+    league.run_hybrid_duel_tournament(duel, rounds=4)
+    assert_equal(league.matches_played, 4)
+
+    # CameraOpticsPacket in RenderCameraPacket + Sequencer per-shot blend_sec/blend_curve/priority/target_vcam_id
+    var seq_json = """{
+      "name": "v9_cut",
+      "fps": 60,
+      "duration_sec": 2.0,
+      "tracks": [
+        {
+          "id": 0,
+          "kind": 0,
+          "name": "Director",
+          "keyframes": [
+            {"t": 0.0, "v": [0.0, 2.0, 5.0, 0.0, 1.0, 0.0], "fov": 45.0, "blend_sec": 0.35, "blend_curve": "ease_out", "priority": 2500, "target_vcam_id": 7}
+          ]
+        }
+      ]
+    }"""
+    var seq_asset = SequenceAsset.from_flseq_json(seq_json)
+    assert_equal(len(seq_asset.tracks), 1)
+    assert_true(abs(seq_asset.tracks[0].keyframes[0].blend_sec - Float32(0.35)) < Float32(1.0e-4))
+    assert_equal(seq_asset.tracks[0].keyframes[0].blend_curve, SEQ_CAM_BLEND_EASE_OUT)
+    assert_equal(seq_asset.tracks[0].keyframes[0].priority, 2500)
+    assert_equal(seq_asset.tracks[0].keyframes[0].target_vcam_id, 7)
+
+    var cam_app = EngineApp(AppConfig("v9_cam_seq"))
+    cam_app.insert_resource[RenderWorld](RenderWorld())
+    SequencePlugin().build(cam_app)
+    CameraPlugin().build(cam_app)
+    var ve = cam_app.world.spawn()
+    _ = cam_app.world.insert[LocalTransform](ve, LocalTransform(Vec3(0.0, 2.0, 6.0)))
+    var vcc = VirtualCameraComponent(VCAM_FIXED, priority=10)
+    vcc.use_physical_lens = True
+    vcc.focal_length_mm = Float32(50.0)
+    vcc.aperture_fstop = Float32(2.0)
+    _ = cam_app.world.insert[VirtualCameraComponent](ve, vcc)
+    cam_app.step_one_frame(Float32(1.0 / 60.0))
+    var rw_ptr = cam_app.resources.get_ptr[RenderWorld]()
+    assert_true(Bool(rw_ptr) and rw_ptr.value()[unsafe_offset=0].camera.optics.use_physical_lens)
+    assert_true(abs(rw_ptr.value()[unsafe_offset=0].camera.optics.focal_length_mm - Float32(50.0)) < Float32(1.0e-3))
+
+    var se = cam_app.world.spawn()
+    _ = cam_app.world.insert[SequencePlayerComponent](se, SequencePlayerComponent(seq_asset.copy(), playing=True))
+    cam_app.step_one_frame(Float32(1.0 / 60.0))
+    var sp_chk = cam_app.world.get_ptr[SequencePlayerComponent](se)
+    assert_true(Bool(sp_chk) and sp_chk.value()[unsafe_offset=0].cam_blend_curve == SEQ_CAM_BLEND_EASE_OUT)
+    assert_true(Bool(sp_chk) and sp_chk.value()[unsafe_offset=0].cam_priority == 2500)
+    var cb_ptr = cam_app.resources.get_ptr[CameraBrainResource]()
+    assert_true(Bool(cb_ptr) and cb_ptr.value()[unsafe_offset=0].brain.sequencer_cuts_applied >= 1)
+
+    # ScalableRenderer.register_surface_shader_material wires WPO vertex + forward-alpha SPIR-V
+    var sr_sh = ScalableRenderer(RENDER_TIER_0_HEADLESS_SIMD, 64, 64)
+    var sh = SurfaceShader("v9_wpo_alpha", _v9_wpo_alpha_shader_eval)
+    var alpha_mat = MaterialAsset()
+    alpha_mat.opacity = Float32(0.55)
+    alpha_mat.flags |= MAT_FLAG_ALPHA_BLEND
+    var reg_sh = sr_sh.register_surface_shader_material(sh, alpha_mat)
+    assert_true(reg_sh[0] >= 0 and reg_sh[1] >= 0)
+    assert_true(sr_sh.has_surface_shader_wpo(reg_sh[1]), "ScalableRenderer must cache validated WPO vertex SPIR-V")
+    assert_true(sr_sh.has_surface_shader_forward_alpha(reg_sh[1]), "ScalableRenderer must cache validated forward-alpha SPIR-V")
+    cam_app.shutdown()
+
+
 def main() raises:
     print("Running Flint v6 Wave 2 — Initiative #8 Character Stack Verification Suite...")
     test_pillar1_hsm_blend_nodes_and_bollo_morphs()
@@ -1322,4 +1630,5 @@ def main() raises:
     test_pillar4_flrig_v2_geodesic_ik_retarget_kimodo_amp()
     test_round2_anim_runtime_closure()
     test_round3_v7_character_anim_cutover()
-    print("[PASS] test_flint_v6_w2_character_anim (all 6 suites verified)")
+    test_round5_v9_cutover()
+    print("[PASS] test_flint_v6_w2_character_anim (all 7 suites verified)")

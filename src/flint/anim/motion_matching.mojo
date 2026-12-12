@@ -21,8 +21,12 @@ from flint.assets.model import NativeModel
 from flint.anim.animator import Animator
 from flint.anim.inertialize import spring_damper_exact_f32, spring_damper_exact_vec3
 from flint.anim.mm_controller import MmController, MmInput
+from flint.anim.mm_database import MmDatabase, MM_FPS, mm_fk_velocity
+from flint.anim.mm_springs import mm_quat_inv_mul_vec, mm_quat_yaw
 from flint.anim.pose import Pose, SkeletonInstance, sample_pose, det_quat_to_scaled_angle
 from flint.ecs.world import Component, STORAGE_TABLE, comp_hash64
+from flint.physics.character import CharacterController
+from flint.physics.world import PhysicsWorld
 
 comptime MM_BACKEND_SIMD8_DB: Int = 0
 comptime MM_BACKEND_LMM: Int = 1
@@ -181,6 +185,8 @@ struct MotionDatabase(Copyable, Movable):
     var chunk_stance_masks: List[UInt32]
     # O(1) indexed clip-time continuation lookup (clip_index -> frame span)
     var clip_spans: Dict[Int, _ClipFrameSpan]
+    # Unified backing `MmDatabase` holding canonical pose/feature/AABB tables
+    var mm_db: MmDatabase
 
     def __init__(out self):
         self.frames = List[MotionFrame]()
@@ -202,6 +208,102 @@ struct MotionDatabase(Copyable, Movable):
         self.chunk_ends = List[Int]()
         self.chunk_stance_masks = List[UInt32]()
         self.clip_spans = Dict[Int, _ClipFrameSpan]()
+        self.mm_db = MmDatabase()
+
+    def as_mm_database(self) -> ref [self.mm_db] MmDatabase:
+        """Returns the unified backing `MmDatabase` sharing this database's feature & AABB schema."""
+        return self.mm_db
+
+    @staticmethod
+    def from_mm_database(db: MmDatabase, stance_tag: Int = STANCE_GROUND) -> MotionDatabase:
+        """Builds a unified `MotionDatabase` directly from an `MmDatabase` (preserving poses,
+        contacts, and ranges inside `self.mm_db` while projecting every frame into the 33-ch schema)."""
+        var out = MotionDatabase()
+        var src = db.copy()
+        src.resolve_bones()
+        var nf = src.nframes
+        var nb = src.nbones
+        if nf <= 0:
+            out.mm_db = src^
+            return out^
+        if nb <= 0:
+            if src.nfeatures == MM_DIM and len(src.features) >= nf * MM_DIM:
+                for f in range(nf):
+                    var base = f * MM_DIM
+                    var raw = Array[Float32, MM_DIM](fill=Float32(0.0))
+                    for d in range(MM_DIM):
+                        var sc = src.features_scale[d] if d < len(src.features_scale) else Float32(1.0)
+                        var of = src.features_offset[d] if d < len(src.features_offset) else Float32(0.0)
+                        raw[d] = src.features[base + d] * sc + of
+                    var feat = MotionFeature()
+                    feat.traj_pos_200 = Vec3(raw[0], raw[1], raw[2])
+                    feat.traj_pos_400 = Vec3(raw[3], raw[4], raw[5])
+                    feat.traj_pos_800 = Vec3(raw[6], raw[7], raw[8])
+                    feat.traj_facing_200 = det_atan2(raw[10], raw[9])
+                    feat.traj_facing_400 = det_atan2(raw[12], raw[11])
+                    feat.traj_facing_800 = det_atan2(raw[14], raw[13])
+                    feat.left_foot_pos = Vec3(raw[15], raw[16], raw[17])
+                    feat.left_foot_vel = Vec3(raw[18], raw[19], raw[20])
+                    feat.right_foot_pos = Vec3(raw[21], raw[22], raw[23])
+                    feat.right_foot_vel = Vec3(raw[24], raw[25], raw[26])
+                    feat.hip_vel = Vec3(raw[27], raw[28], raw[29])
+                    feat.ang_vel = Vec3(raw[30], raw[31], raw[32])
+                    feat.stance_tag = src.frame_stances[f] if f < len(src.frame_stances) else stance_tag
+                    var ci = src.frame_clip_indices[f] if f < len(src.frame_clip_indices) else 0
+                    var si = src.frame_source_indices[f] if f < len(src.frame_source_indices) else f
+                    var ts = src.frame_times[f] if f < len(src.frame_times) else Float32(f) / MM_FPS
+                    out.add_frame(ci, si, ts, feat)
+                out.mm_db = src^
+                out.finalize_and_normalize()
+            else:
+                out.mm_db = src^
+            return out^
+        var step200 = max(1, Int(Float32(0.2) * MM_FPS + Float32(0.5)))
+        var step400 = max(1, Int(Float32(0.4) * MM_FPS + Float32(0.5)))
+        var step800 = max(1, Int(Float32(0.8) * MM_FPS + Float32(0.5)))
+        for f in range(nf):
+            var r = src.range_of(f)
+            var clip_i = r if r >= 0 else 0
+            var r_start = src.range_starts[r] if r >= 0 else 0
+            var rel_f = f - r_start
+            var t_s = Float32(rel_f) / MM_FPS
+            var b = f * nb
+            var root_p = src.pos[b]
+            var root_r = src.rot[b]
+            var root_yaw = mm_quat_yaw(root_r)
+
+            var feat = MotionFeature()
+            feat.stance_tag = stance_tag
+            if src.bone_left_foot >= 0 and src.bone_left_foot < nb:
+                var gl = mm_fk_velocity(src.pos, src.vel, src.rot, src.ang, b, src.parents, src.bone_left_foot)
+                feat.left_foot_pos = mm_quat_inv_mul_vec(root_r, gl[0] - root_p)
+                feat.left_foot_vel = mm_quat_inv_mul_vec(root_r, gl[1])
+            if src.bone_right_foot >= 0 and src.bone_right_foot < nb:
+                var gr = mm_fk_velocity(src.pos, src.vel, src.rot, src.ang, b, src.parents, src.bone_right_foot)
+                feat.right_foot_pos = mm_quat_inv_mul_vec(root_r, gr[0] - root_p)
+                feat.right_foot_vel = mm_quat_inv_mul_vec(root_r, gr[1])
+            if src.bone_hips >= 0 and src.bone_hips < nb:
+                var gh = mm_fk_velocity(src.pos, src.vel, src.rot, src.ang, b, src.parents, src.bone_hips)
+                feat.hip_vel = mm_quat_inv_mul_vec(root_r, gh[1])
+                feat.ang_vel = mm_quat_inv_mul_vec(root_r, gh[3])
+            else:
+                feat.hip_vel = mm_quat_inv_mul_vec(root_r, src.vel[b])
+                feat.ang_vel = mm_quat_inv_mul_vec(root_r, src.ang[b])
+
+            var f200 = src.trajectory_index_clamp(f, step200)
+            var f400 = src.trajectory_index_clamp(f, step400)
+            var f800 = src.trajectory_index_clamp(f, step800)
+            feat.traj_pos_200 = mm_quat_inv_mul_vec(root_r, src.pos[f200 * nb] - root_p)
+            feat.traj_pos_400 = mm_quat_inv_mul_vec(root_r, src.pos[f400 * nb] - root_p)
+            feat.traj_pos_800 = mm_quat_inv_mul_vec(root_r, src.pos[f800 * nb] - root_p)
+            feat.traj_facing_200 = _wrap_signed_angle(mm_quat_yaw(src.rot[f200 * nb]) - root_yaw)
+            feat.traj_facing_400 = _wrap_signed_angle(mm_quat_yaw(src.rot[f400 * nb]) - root_yaw)
+            feat.traj_facing_800 = _wrap_signed_angle(mm_quat_yaw(src.rot[f800 * nb]) - root_yaw)
+            out.add_frame(clip_i, rel_f, t_s, feat)
+
+        out.mm_db = src^
+        out.finalize_and_normalize()
+        return out^
 
     def add_frame(mut self, clip: Int, frame: Int, time_s: Float32, feature: MotionFeature):
         var clean = feature
@@ -408,7 +510,67 @@ struct MotionDatabase(Copyable, Movable):
                         is_unif = False
                 self.clip_spans[c_id] = _ClipFrameSpan(start_i, cnt, t0, inv_dt, is_unif)
 
+        # Synchronize the canonical unified `MmDatabase` feature & 2-level AABB table
+        var mm_feats = List[Float32](length=n * MM_DIM, fill=Float32(0.0))
+        var mm_clips = List[Int](capacity=n)
+        var mm_srcs = List[Int](capacity=n)
+        var mm_times = List[Float32](capacity=n)
+        var mm_stances = List[Int](capacity=n)
+        var mm_offset = List[Float32](capacity=MM_DIM)
+        var mm_scale = List[Float32](capacity=MM_DIM)
+        for d in range(MM_DIM):
+            mm_offset.append(self.means[d])
+            mm_scale.append(Float32(1.0) / max(Float32(1.0e-6), self.scales[d]))
+        for i in range(n):
+            var raw_base = i * MM_DIM
+            var dst_base = i * MM_DIM
+            for d in range(MM_DIM):
+                mm_feats[dst_base + d] = (raw_flat[raw_base + d] - self.means[d]) * self.scales[d]
+            mm_clips.append(self.frames[i].clip_index)
+            mm_srcs.append(self.frames[i].frame_index)
+            mm_times.append(self.frames[i].time_seconds)
+            mm_stances.append(self.frames[i].feature.stance_tag)
+        self.mm_db.sync_unified_features(
+            n,
+            MM_DIM,
+            mm_feats^,
+            mm_offset^,
+            mm_scale^,
+            mm_clips^,
+            mm_srcs^,
+            mm_times^,
+            mm_stances^,
+        )
+
         self.is_finalized = True
+
+    def query_unified_mm_db(
+        self,
+        query: MotionFeature,
+        cur_clip: Int = -1,
+        cur_time: Float32 = 0.0,
+        continuing_bias: Float32 = 0.08,
+        exclude_window: Float32 = 0.12,
+    ) -> Tuple[Int, Float32]:
+        """Delegates query evaluation directly to the embedded unified `MmDatabase` AABB index."""
+        if not self.is_finalized or self.mm_db.nframes == 0:
+            return (-1, Float32(1.0e30))
+        var q_norm = Array[Float32, MM_DIM](fill=0.0)
+        self._normalize_query(query, q_norm)
+        var q_list = List[Float32](capacity=MM_DIM)
+        for d in range(MM_DIM):
+            q_list.append(q_norm[d])
+        var cont_idx = self.continuation_frame(cur_clip, cur_time, exclude_window)
+        return self.mm_db.search_unified(
+            q_list,
+            query.stance_tag,
+            cont_idx,
+            continuing_bias,
+            cur_clip,
+            cur_time,
+            exclude_window,
+            self.stance_mismatch_cost,
+        )
 
     @always_inline
     def _normalize_query(self, query: MotionFeature, mut q_norm: Array[Float32, MM_DIM]):
@@ -1147,6 +1309,85 @@ struct MotionMatchingController(Copyable, Movable):
         leg.prev_pos_world = root_pos_world + q_root.rotate(post_model)
         leg.has_prev = True
 
+    @staticmethod
+    def _raycast_leg_ground_y(
+        leg: MotionMatchFootLock,
+        skel: SkeletonInstance,
+        root_pos_world: Vec3,
+        root_rot_world: Quat,
+        fallback_ground_y_model: Float32,
+        phys_addr: Int,
+        ignore_body_id: Int = -1,
+    ) -> Float32:
+        """Casts a world-space vertical terrain ray above the foot ankle and converts the
+        hit height back into model-space Y."""
+        if phys_addr == 0 or leg.ankle_node < 0 or leg.ankle_node >= skel.node_count:
+            return fallback_ground_y_model
+        ref phys = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=phys_addr)[unsafe_offset=0]
+        var q_root = root_rot_world.normalized()
+        var ankle_m = skel.global_position(leg.ankle_node)
+        var ankle_w = root_pos_world + q_root.rotate(ankle_m)
+        var ray_orig = Vec3(ankle_w.x, ankle_w.y + Float32(0.55), ankle_w.z)
+        var hit = phys.raycast(
+            ray_orig, Vec3(Float32(0.0), Float32(-1.0), Float32(0.0)), Float32(1.8), ignore_body_id=ignore_body_id
+        )
+        if hit.hit:
+            var local_hit = q_root.conjugate().rotate(hit.point - root_pos_world)
+            return local_hit.y
+        return fallback_ground_y_model
+
+    @staticmethod
+    def _apply_spatial_stride_warp(
+        leg: MotionMatchFootLock,
+        hip_node: Int,
+        stride_scale: Float32,
+        travel_dir_model: Vec3,
+        in_contact: Bool,
+        mut skel: SkeletonInstance,
+        model: NativeModel,
+    ):
+        """Warps horizontal foot stride offset along `travel_dir_model` relative to `hip_node`
+        via analytic 2-bone IK so foot displacement physically matches KCC velocity."""
+        if (
+            in_contact
+            or abs(stride_scale - Float32(1.0)) <= Float32(0.02)
+            or leg.hip_node < 0
+            or leg.knee_node < 0
+            or leg.ankle_node < 0
+            or leg.ankle_node >= skel.node_count
+        ):
+            return
+        var dir_len2 = travel_dir_model.x * travel_dir_model.x + travel_dir_model.z * travel_dir_model.z
+        if dir_len2 < Float32(1.0e-5):
+            return
+        var inv_dl = Float32(1.0) / sqrt(dir_len2)
+        var dir_h = Vec3(travel_dir_model.x * inv_dl, Float32(0.0), travel_dir_model.z * inv_dl)
+        var pivot_idx = hip_node if (hip_node >= 0 and hip_node < skel.node_count) else leg.hip_node
+        var p_hip = skel.global_position(pivot_idx)
+        var p_ank = skel.global_position(leg.ankle_node)
+        var rel = p_ank - p_hip
+        var along = rel.x * dir_h.x + rel.z * dir_h.z
+        var delta_along = along * (stride_scale - Float32(1.0))
+        if abs(delta_along) <= Float32(1.0e-4):
+            return
+        var target = Vec3(p_ank.x + dir_h.x * delta_along, p_ank.y, p_ank.z + dir_h.z * delta_along)
+        var hip_q = skel.global_rotation(leg.hip_node)
+        var knee_fwd = hip_q.rotate(Vec3(Float32(0.0), Float32(0.0), Float32(1.0)))
+        if knee_fwd.length_squared() < Float32(1.0e-5):
+            knee_fwd = Vec3(Float32(0.0), Float32(0.0), Float32(1.0))
+        else:
+            knee_fwd = knee_fwd.normalized()
+        var pole = skel.global_position(leg.knee_node) + knee_fwd * Float32(0.25)
+        skel.solve_two_bone(
+            leg.hip_node,
+            leg.knee_node,
+            leg.ankle_node,
+            target,
+            pole,
+            model,
+            Float32(1.0),
+        )
+
     def update(
         mut self,
         db: MotionDatabase,
@@ -1164,6 +1405,9 @@ struct MotionMatchingController(Copyable, Movable):
         root_rot_world: Quat = Quat.identity(),
         left_contact_hint: Int = -1,
         right_contact_hint: Int = -1,
+        phys_addr: Int = 0,
+        ignore_body_id: Int = -1,
+        spatial_stride_warp: Bool = False,
     ) -> Bool:
         """Runs one live Motion Matching tick:
         1. Advances velocity/facing springs and search timer.
@@ -1171,8 +1415,8 @@ struct MotionMatchingController(Copyable, Movable):
         3. Queries `MotionDatabase.query_inertial` and triggers direct clip-hopping
            with Bollo quintic inertialization inside `Animator`.
         4. Evaluates `Animator` (once, or paused re-sample on hop when `tick_animator=False`
-           from ECS to prevent double-ticking!) into `skel` and applies world-space
-           contact-tagged two-bone foot locking.
+           from ECS to prevent double-ticking!) into `skel`, optionally warps spatial foot
+           stride, and applies world-space terrain-raycast contact-tagged two-bone foot locking.
         Returns `True` if a clip/time hop occurred on this tick."""
         var safe_dt = max(Float32(1.0e-5), dt)
         var sv = spring_damper_exact_vec3(
@@ -1247,7 +1491,21 @@ struct MotionMatchingController(Copyable, Movable):
             self.current_time = animator.clip_time
 
         animator.apply_to_skeleton(skel, model)
+        if spatial_stride_warp and abs(self.stride_warp_scale - Float32(1.0)) > Float32(0.02):
+            var travel_m = root_rot_world.normalized().conjugate().rotate(desired_vel_world)
+            Self._apply_spatial_stride_warp(
+                self.left_leg, self.hip_node, self.stride_warp_scale, travel_m, left_contact_hint == 1, skel, model
+            )
+            Self._apply_spatial_stride_warp(
+                self.right_leg, self.hip_node, self.stride_warp_scale, travel_m, right_contact_hint == 1, skel, model
+            )
         if self.enable_foot_lock:
+            var l_gy = Self._raycast_leg_ground_y(
+                self.left_leg, skel, root_pos_world, root_rot_world, ground_y_model, phys_addr, ignore_body_id
+            )
+            var r_gy = Self._raycast_leg_ground_y(
+                self.right_leg, skel, root_pos_world, root_rot_world, ground_y_model, phys_addr, ignore_body_id
+            )
             Self._apply_foot_lock(
                 self.left_leg,
                 self.foot_lock_speed_thresh,
@@ -1255,7 +1513,7 @@ struct MotionMatchingController(Copyable, Movable):
                 skel,
                 model,
                 safe_dt,
-                ground_y_model,
+                l_gy,
                 root_pos_world,
                 root_rot_world,
                 left_contact_hint,
@@ -1267,7 +1525,7 @@ struct MotionMatchingController(Copyable, Movable):
                 skel,
                 model,
                 safe_dt,
-                ground_y_model,
+                r_gy,
                 root_pos_world,
                 root_rot_world,
                 right_contact_hint,
@@ -1277,10 +1535,11 @@ struct MotionMatchingController(Copyable, Movable):
 
 struct MotionMatchingComponent(Component, Copyable, Movable):
     """Unified ECS Motion Matching component supporting selectable backends:
-    - `MM_BACKEND_SIMD8_DB` (default): SIMD8 SoA `MotionDatabase` + `MotionMatchingController`
-      driving `Animator` with Bollo quintic inertialization.
+    - `MM_BACKEND_SIMD8_DB` (default): SIMD8 SoA `MotionDatabase` (backed by unified `MmDatabase`)
+      + `MotionMatchingController` driving `Animator` with Bollo quintic inertialization.
     - `MM_BACKEND_LMM` / `MM_BACKEND_MM_DB`: Holden SIGGRAPH 2020 `MmController` + `LmmNetworks`
-      decompressor/stepper/projector writing directly into `SkeletonInstance`."""
+      decompressor/stepper/projector with KCC clamping, terrain-raycast foot locking, and
+      spatial foot-stride warping writing directly into `SkeletonInstance`."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.MotionMatchingComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
 
@@ -1295,6 +1554,8 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
     var clamp_to_kcc: Bool
     var apply_stride_warp: Bool
     var enabled: Bool
+    var last_contacts: Array[Bool, 2]
+    var last_leg_ground_y: Array[Float32, 2]
 
     def __init__(out self):
         self.backend = MM_BACKEND_SIMD8_DB
@@ -1308,6 +1569,8 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
         self.clamp_to_kcc = True
         self.apply_stride_warp = True
         self.enabled = True
+        self.last_contacts = [False, False]
+        self.last_leg_ground_y = [Float32(0.0), Float32(0.0)]
 
     def __init__(out self, *, copy: Self):
         self.backend = copy.backend
@@ -1321,6 +1584,8 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
         self.clamp_to_kcc = copy.clamp_to_kcc
         self.apply_stride_warp = copy.apply_stride_warp
         self.enabled = copy.enabled
+        self.last_contacts = copy.last_contacts.copy()
+        self.last_leg_ground_y = copy.last_leg_ground_y.copy()
 
     def attach_mm_controller(
         mut self,
@@ -1338,35 +1603,37 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
     def has_mm_controller(self) -> Bool:
         return len(self.lmm_controllers) > 0
 
-    def step_mm_controller(
+    def _build_mm_input(self, mc: MmController, eff_vel_world: Vec3) -> MmInput:
+        """Builds an `MmInput` with `camera_azimuth=0` and explicit `strafe=True` + world `look`
+        derived from `desired_facing_rad` so world velocity is NEVER double-rotated."""
+        var des_spd = sqrt(eff_vel_world.x * eff_vel_world.x + eff_vel_world.z * eff_vel_world.z)
+        var move_v = Vec3()
+        var walk_flag = True
+        if des_spd > Float32(1.0e-4):
+            walk_flag = des_spd <= (mc.cfg.walk_fwrd_speed + mc.cfg.run_fwrd_speed) * Float32(0.5)
+            var ref_spd = max(
+                Float32(0.25),
+                mc.cfg.walk_fwrd_speed if walk_flag else mc.cfg.run_fwrd_speed,
+            )
+            move_v = Vec3(eff_vel_world.x / ref_spd, Float32(0.0), eff_vel_world.z / ref_spd)
+            var ml = move_v.length()
+            if ml > Float32(1.0):
+                move_v = move_v * (Float32(1.0) / ml)
+        var look_v = Vec3(det_sin(self.desired_facing_rad), Float32(0.0), det_cos(self.desired_facing_rad))
+        return MmInput(move_v, look_v, walk_flag, True, Float32(0.0))
+
+    def _apply_mm_pose_and_contacts(
         mut self,
         mut skel: SkeletonInstance,
         model: NativeModel,
         dt: Float32,
-        out_root_pos: Vec3,
-    ) -> Tuple[Bool, Vec3, Quat]:
-        """Advances the unified `MmController`/`LmmNetworks` backend and writes its pose into `skel`.
-        Returns `(ok, sim_position, sim_rotation)`."""
-        _ = out_root_pos
-        if len(self.lmm_controllers) == 0:
-            return (False, Vec3(), Quat.identity())
+        eff_vel_world: Vec3,
+        root_pos_world: Vec3,
+        root_rot_world: Quat,
+        phys_addr: Int,
+        ignore_body_id: Int,
+    ):
         ref mc = self.lmm_controllers[0]
-        var des_spd = sqrt(
-            self.desired_vel_world.x * self.desired_vel_world.x
-            + self.desired_vel_world.z * self.desired_vel_world.z
-        )
-        var move_v = Vec3()
-        var walk_flag = True
-        if des_spd > Float32(1.0e-4):
-            var max_spd = max(Float32(1.0), mc.cfg.run_fwrd_speed)
-            move_v = Vec3(
-                max(Float32(-1.0), min(Float32(1.0), self.desired_vel_world.x / max_spd)),
-                Float32(0.0),
-                max(Float32(-1.0), min(Float32(1.0), self.desired_vel_world.z / max_spd)),
-            )
-            walk_flag = des_spd <= (mc.cfg.walk_fwrd_speed + mc.cfg.run_fwrd_speed) * Float32(0.5)
-        var inp = MmInput(move_v, Vec3(), walk_flag, False, self.desired_facing_rad)
-        mc.update(inp, dt)
         skel.ensure_topology(model)
         var nb = mc.out.count()
         var n_map = len(self.lmm_bone_to_node)
@@ -1376,4 +1643,160 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
                 skel.pose.t[node_i] = mc.out.pos[bi]
                 skel.pose.r[node_i] = mc.out.rot[bi]
         skel.update_matrices(model)
-        return (True, mc.sim_position, mc.sim_rotation)
+
+        var lc = mc.curr_contacts[0] if len(mc.curr_contacts) > 0 else False
+        var rc = mc.curr_contacts[1] if len(mc.curr_contacts) > 1 else False
+        self.last_contacts[0] = lc
+        self.last_contacts[1] = rc
+
+        # Compute stride-warp ratio from actual/desired world speed vs MmController root speed
+        var des_spd = sqrt(eff_vel_world.x * eff_vel_world.x + eff_vel_world.z * eff_vel_world.z)
+        var clip_spd = sqrt(mc.out.vel[0].x * mc.out.vel[0].x + mc.out.vel[0].z * mc.out.vel[0].z)
+        if clip_spd > Float32(0.15) and des_spd > Float32(0.10):
+            self.controller.stride_warp_scale = max(Float32(0.65), min(Float32(1.45), des_spd / clip_spd))
+        else:
+            self.controller.stride_warp_scale = Float32(1.0)
+
+        # Auto-resolve leg chain indices from MmDatabase bone map if not configured yet
+        if self.controller.left_leg.ankle_node < 0 and mc.db.bone_left_foot > 0:
+            var la = (
+                self.lmm_bone_to_node[mc.db.bone_left_foot]
+                if mc.db.bone_left_foot < n_map
+                else mc.db.bone_left_foot
+            )
+            var lk = skel.parents[la] if (la >= 0 and la < len(skel.parents)) else -1
+            var lh = skel.parents[lk] if (lk >= 0 and lk < len(skel.parents)) else -1
+            if lh >= 0 and lk >= 0 and la >= 0:
+                self.controller.left_leg = MotionMatchFootLock.make(lh, lk, la)
+                self.controller.left_foot_node = la
+        if self.controller.right_leg.ankle_node < 0 and mc.db.bone_right_foot > 0:
+            var ra = (
+                self.lmm_bone_to_node[mc.db.bone_right_foot]
+                if mc.db.bone_right_foot < n_map
+                else mc.db.bone_right_foot
+            )
+            var rk = skel.parents[ra] if (ra >= 0 and ra < len(skel.parents)) else -1
+            var rh = skel.parents[rk] if (rk >= 0 and rk < len(skel.parents)) else -1
+            if rh >= 0 and rk >= 0 and ra >= 0:
+                self.controller.right_leg = MotionMatchFootLock.make(rh, rk, ra)
+                self.controller.right_foot_node = ra
+
+        if self.apply_stride_warp and abs(self.controller.stride_warp_scale - Float32(1.0)) > Float32(0.02):
+            var travel_m = root_rot_world.normalized().conjugate().rotate(eff_vel_world)
+            MotionMatchingController._apply_spatial_stride_warp(
+                self.controller.left_leg,
+                self.controller.hip_node,
+                self.controller.stride_warp_scale,
+                travel_m,
+                lc,
+                skel,
+                model,
+            )
+            MotionMatchingController._apply_spatial_stride_warp(
+                self.controller.right_leg,
+                self.controller.hip_node,
+                self.controller.stride_warp_scale,
+                travel_m,
+                rc,
+                skel,
+                model,
+            )
+
+        var safe_dt = max(Float32(1.0e-5), dt)
+        var l_gy = MotionMatchingController._raycast_leg_ground_y(
+            self.controller.left_leg, skel, root_pos_world, root_rot_world, self.ground_y_model, phys_addr, ignore_body_id
+        )
+        var r_gy = MotionMatchingController._raycast_leg_ground_y(
+            self.controller.right_leg, skel, root_pos_world, root_rot_world, self.ground_y_model, phys_addr, ignore_body_id
+        )
+        self.last_leg_ground_y[0] = l_gy
+        self.last_leg_ground_y[1] = r_gy
+        if self.controller.enable_foot_lock:
+            MotionMatchingController._apply_foot_lock(
+                self.controller.left_leg,
+                self.controller.foot_lock_speed_thresh,
+                self.controller.foot_lock_max_height,
+                skel,
+                model,
+                safe_dt,
+                l_gy,
+                root_pos_world,
+                root_rot_world,
+                1 if lc else 0,
+            )
+            MotionMatchingController._apply_foot_lock(
+                self.controller.right_leg,
+                self.controller.foot_lock_speed_thresh,
+                self.controller.foot_lock_max_height,
+                skel,
+                model,
+                safe_dt,
+                r_gy,
+                root_pos_world,
+                root_rot_world,
+                1 if rc else 0,
+            )
+
+    def step_mm_controller(
+        mut self,
+        mut skel: SkeletonInstance,
+        model: NativeModel,
+        dt: Float32,
+        out_root_pos: Vec3,
+        out_root_rot: Quat = Quat.identity(),
+        kcc_addr: Int = 0,
+        phys_addr: Int = 0,
+        ignore_body_id: Int = -1,
+    ) -> Tuple[Bool, Vec3, Quat]:
+        """Advances the unified `MmController`/`LmmNetworks` backend with:
+        - `camera_azimuth=0` + explicit `strafe=True`/`look` from `desired_facing_rad` (no double rotation),
+        - `MmController.update_kcc` clamping `sim_position`/`sim_rotation` to `CharacterController` when present,
+        - `mc.curr_contacts[0..1]` routed into world-space terrain-raycast foot locking + spatial stride warping.
+        Returns `(ok, sim_position, sim_rotation)`."""
+        if len(self.lmm_controllers) == 0:
+            return (False, Vec3(), Quat.identity())
+        var eff_vel = self.desired_vel_world
+        if self.clamp_to_kcc and kcc_addr != 0:
+            ref kcc = Pointer[CharacterController, ImmutAnyOrigin](unsafe_from_address=kcc_addr)[unsafe_offset=0]
+            var kcc_h = Vec3(kcc.velocity.x, Float32(0.0), kcc.velocity.z)
+            if kcc_h.length_squared() > Float32(1.0e-4):
+                eff_vel = kcc_h
+        var inp = self._build_mm_input(self.lmm_controllers[0], eff_vel)
+        if self.clamp_to_kcc and kcc_addr != 0:
+            ref kcc = Pointer[CharacterController, ImmutAnyOrigin](unsafe_from_address=kcc_addr)[unsafe_offset=0]
+            self.lmm_controllers[0].update_kcc(inp, kcc, dt)
+        else:
+            self.lmm_controllers[0].update(inp, dt)
+        var sim_p = self.lmm_controllers[0].sim_position
+        var sim_r = self.lmm_controllers[0].sim_rotation
+        var eff_root_p = sim_p if (self.clamp_to_kcc and kcc_addr != 0) else out_root_pos
+        var eff_root_r = sim_r if (self.clamp_to_kcc and kcc_addr != 0) else out_root_rot
+        self._apply_mm_pose_and_contacts(
+            skel, model, dt, eff_vel, eff_root_p, eff_root_r, phys_addr, ignore_body_id
+        )
+        return (True, sim_p, sim_r)
+
+    def step_mm_controller_kcc(
+        mut self,
+        mut skel: SkeletonInstance,
+        model: NativeModel,
+        mut kcc: CharacterController,
+        mut physics: PhysicsWorld,
+        dt: Float32,
+        ignore_body_id: Int = -1,
+    ) -> Tuple[Bool, Vec3, Quat]:
+        """Standalone KCC-coupled step invoking `MmController.update_kcc(inp, kcc, physics, dt)` directly,
+        plus world-space terrain-raycast foot locking and spatial stride warping."""
+        if len(self.lmm_controllers) == 0:
+            return (False, Vec3(), Quat.identity())
+        var inp = self._build_mm_input(self.lmm_controllers[0], self.desired_vel_world)
+        self.lmm_controllers[0].update_kcc(inp, kcc, physics, dt)
+        var sim_p = self.lmm_controllers[0].sim_position
+        var sim_r = self.lmm_controllers[0].sim_rotation
+        var eff_vel = Vec3(kcc.velocity.x, Float32(0.0), kcc.velocity.z)
+        if eff_vel.length_squared() <= Float32(1.0e-4):
+            eff_vel = self.desired_vel_world
+        self._apply_mm_pose_and_contacts(
+            skel, model, dt, eff_vel, sim_p, sim_r, Int(Pointer(to=physics)), ignore_body_id
+        )
+        return (True, sim_p, sim_r)

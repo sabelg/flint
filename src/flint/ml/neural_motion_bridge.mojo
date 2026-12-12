@@ -16,8 +16,9 @@ leaking any `flint.ml` dependency into `src/flint/anim/`:
 
 from std.atomic import Atomic, Ordering
 from std.collections import List
-from std.math import cos, isfinite, max, min, sin, sqrt
+from std.math import abs, cos, isfinite, max, min, sin, sqrt
 from flint.anim.mocap_types import (
+    MbClip,
     MbQuat,
     MbSkeleton,
     MbVec3,
@@ -37,6 +38,7 @@ from flint.app.engine_app import Resource
 from flint.core.jobs import JOB_PRIO_LOW, NO_JOB, JobPool
 from flint.ecs.world import Entity, World, comp_hash64
 from flint.ml.kimodo import Kimodo, KimodoConditioner
+from flint.ml.kimodo_text import KimodoTextEncoder, KimodoTokenizer
 from flint.ml.motionbricks import (
     MB_MAX_TOKENS,
     MB_MIN_TOKENS,
@@ -802,14 +804,20 @@ def _synthesize_procedural_kimodo_clip(
     var fwd_x = sin(heading)
     var fwd_z = cos(heading)
     var start_root = MbVec3(Float32(0.0), Float32(0.92), Float32(0.0))
-    var end_root = MbVec3(fwd_x * Float32(nf) * Float32(0.035), Float32(0.92), fwd_z * Float32(nf) * Float32(0.035))
-    if len(conditioner.constraints) > 0:
-        for ci in range(len(conditioner.constraints)):
-            ref c = conditioner.constraints[ci]
+    var stride_gain = Float32(0.035)
+    if len(conditioner.token_embeddings) >= 16:
+        var emb_energy = Float32(0.0)
+        for k in range(min(32, len(conditioner.token_embeddings))):
+            emb_energy += abs(conditioner.token_embeddings[k])
+        stride_gain = Float32(0.028) + min(Float32(0.04), emb_energy * Float32(0.004))
+    var end_root = MbVec3(fwd_x * Float32(nf) * stride_gain, Float32(0.92), fwd_z * Float32(nf) * stride_gain)
+    if len(conditioner.spatial_constraints) > 0:
+        for ci in range(len(conditioner.spatial_constraints)):
+            ref c = conditioner.spatial_constraints[ci]
             if c.has_root_pos:
                 if c.frame == 0:
                     start_root = c.root_pos
-                elif c.frame >= nf - 1 or ci == len(conditioner.constraints) - 1:
+                elif c.frame >= nf - 1 or ci == len(conditioner.spatial_constraints) - 1:
                     end_root = c.root_pos
     var half_h = heading * Float32(0.5)
     var root_q = MbQuat(Float32(0.0), sin(half_h), Float32(0.0), cos(half_h))
@@ -964,11 +972,82 @@ struct KimodoWorker(Movable):
         box.state.store[ordering=Ordering.RELEASE](WORKER_RUNNING)
         var box_addr = Int(Pointer(to=self.box_store[slot]))
         if pool.workers > 0 and pool.address != 0:
-            self.job_handles[slot] = pool.submit(_kimodo_worker_entry, box_addr, 0, JOB_PRIO_LOW)
+            var handle = pool.create(_kimodo_worker_entry, box_addr, chunks=1)
+            if handle == NO_JOB:
+                box.state.store[ordering=Ordering.RELEASE](WORKER_IDLE)
+                return -1
+            self.job_handles[slot] = handle
+            pool.submit(handle, priority=JOB_PRIO_LOW)
         else:
             _kimodo_worker_entry(box_addr, 0)
             self.job_handles[slot] = NO_JOB
         return slot
+
+    def submit_prompt_async(
+        mut self,
+        mut pool: JobPool,
+        entity_bits: UInt64,
+        prompt: String,
+        tokenizer: KimodoTokenizer,
+        mut encoder: KimodoTextEncoder,
+        frames: Int = 30,
+        steps: Int = 20,
+        seed: UInt32 = 1,
+        text_guidance: Float32 = 2.0,
+        spatial_guidance: Float32 = 2.0,
+        heading_rad: Float32 = 0.0,
+    ) raises -> Int:
+        """Encodes `prompt` via `KimodoTextEncoder.encode_sequence` (falling back to deterministic
+        embeddings when weights are absent) and submits an async Kimodo diffusion job on `pool`."""
+        var cond = KimodoConditioner()
+        cond.first_heading_angle = heading_rad
+        cond.encode_prompt_with_encoder(prompt, tokenizer, encoder)
+        return self.submit_async(
+            pool, entity_bits, cond, frames, steps, seed, text_guidance, spatial_guidance
+        )
+
+    def submit_prompt_ids_async(
+        mut self,
+        mut pool: JobPool,
+        entity_bits: UInt64,
+        token_ids: List[Int],
+        prompt: String,
+        mut encoder: KimodoTextEncoder,
+        frames: Int = 30,
+        steps: Int = 20,
+        seed: UInt32 = 1,
+        text_guidance: Float32 = 2.0,
+        spatial_guidance: Float32 = 2.0,
+        heading_rad: Float32 = 0.0,
+    ) raises -> Int:
+        """Encodes pre-tokenized `token_ids` through `KimodoTextEncoder.encode_sequence`
+        (falling back cleanly to deterministic semantic embeddings when weights are unloaded)
+        and dispatches asynchronous `NeuralMotionClip` synthesis via `submit_async`."""
+        var cond = KimodoConditioner()
+        cond.first_heading_angle = heading_rad
+        cond.encode_prompt_ids_with_encoder(token_ids, encoder, prompt)
+        return self.submit_async(
+            pool, entity_bits, cond, frames, steps, seed, text_guidance, spatial_guidance
+        )
+
+    def sample_prompt_sync(
+        mut self,
+        prompt: String,
+        tokenizer: KimodoTokenizer,
+        mut encoder: KimodoTextEncoder,
+        frames: Int = 30,
+        steps: Int = 20,
+        seed: UInt32 = 1,
+        text_guidance: Float32 = 2.0,
+        spatial_guidance: Float32 = 2.0,
+        heading_rad: Float32 = 0.0,
+    ) raises -> NeuralMotionClip:
+        """Synchronously encodes `prompt` via `KimodoTextEncoder.encode_sequence` and produces a
+        live `NeuralMotionClip` ready for `NeuralInbetweenComponent` or Studio timeline pose buffers."""
+        var cond = KimodoConditioner()
+        cond.first_heading_angle = heading_rad
+        cond.encode_prompt_with_encoder(prompt, tokenizer, encoder)
+        return self.sample_sync(cond, frames, steps, seed, text_guidance, spatial_guidance)
 
     def poll_slot(mut self, mut pool: JobPool, slot: Int) -> Optional[NeuralMotionClip]:
         if slot < 0 or slot >= len(self.box_store):
@@ -992,3 +1071,31 @@ struct KimodoWorker(Movable):
         if h != NO_JOB and pool.address != 0:
             pool.wait(h)
         return self.poll_slot(pool, slot)
+
+    def poll_and_commit(
+        mut self, mut pool: JobPool, slot: Int, mut comp: NeuralInbetweenComponent
+    ) -> Bool:
+        """Non-blocking poll: when ready, commits the generated `NeuralMotionClip` into `comp`."""
+        var res = self.poll_slot(pool, slot)
+        if not res:
+            return False
+        var clip = res.take()
+        comp.commit_back_buffer(clip^)
+        return True
+
+    def wait_and_commit(
+        mut self, mut pool: JobPool, slot: Int, mut comp: NeuralInbetweenComponent
+    ) -> Bool:
+        """Waits for `slot` to finish and commits the generated `NeuralMotionClip` into `comp`."""
+        var res = self.wait_slot(pool, slot)
+        if not res:
+            return False
+        var clip = res.take()
+        comp.commit_back_buffer(clip^)
+        return True
+
+    def wait_all(mut self, mut pool: JobPool):
+        for s in range(len(self.job_handles)):
+            if self.job_handles[s] != NO_JOB and pool.address != 0:
+                pool.wait(self.job_handles[s])
+                self.job_handles[s] = NO_JOB

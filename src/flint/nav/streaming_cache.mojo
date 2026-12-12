@@ -27,12 +27,12 @@ from flint.nav.navmesh import (
     NavMeshConfig,
     NavPath,
     NavPoly,
-    NavTile,
     OFFMESH_CLIMB,
     OFFMESH_DROP,
     OFFMESH_JUMP,
     OffMeshLink,
 )
+from flint.nav.pathfollow import NavMeshSet
 from flint.physics.character import CharacterController, CharacterControllerConfig
 from flint.physics.destruction import (
     DestructibleComponent,
@@ -1200,41 +1200,30 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
                             pair_checks += 1
                             Self._try_link_poly_pair(nav, ids[a], nb_ids[b], max_dy, edge_tol)
 
-        # Keep nav.tiles dense 2D spatial grid synchronized so `find_nearest_poly` stays O(1)
-        # (NEVER zero `nav.tiles_x`/`nav.tiles_z` when tiles are present!).
+        # Synchronize sparse `(tx, tz)` hash table on `nav` so `find_nearest_poly` stays O(1)
+        # without allocating dense `gx * gz` empty tiles across wide streamed open worlds.
+        var ts = max(Float32(1.0), self.cfg.tile_world_size)
+        var cs_cfg = max(Float32(0.05), nav.cfg.cell_size)
+        var t_cells = max(1, Int(Float32(ts / cs_cfg) + Float32(0.5)))
+        nav.tile_size = t_cells
+        nav.chf.cell_size = ts / Float32(t_cells)
+        nav.clear_sparse_tiles(ts)
         if n_tiles > 0:
             var min_tx = self.tiles[0].tx
             var max_tx = self.tiles[0].tx
             var min_tz = self.tiles[0].tz
             var max_tz = self.tiles[0].tz
-            for ti in range(1, n_tiles):
+            for ti in range(n_tiles):
                 var txi = self.tiles[ti].tx
                 var tzi = self.tiles[ti].tz
                 if txi < min_tx: min_tx = txi
                 if txi > max_tx: max_tx = txi
                 if tzi < min_tz: min_tz = tzi
                 if tzi > max_tz: max_tz = tzi
-            var gx = max(1, max_tx - min_tx + 1)
-            var gz = max(1, max_tz - min_tz + 1)
-            var ts = max(Float32(1.0), self.cfg.tile_world_size)
-            var cs_cfg = max(Float32(0.05), nav.cfg.cell_size)
-            var t_cells = max(1, Int(Float32(ts / cs_cfg) + Float32(0.5)))
-            nav.tile_size = t_cells
-            nav.chf.cell_size = ts / Float32(t_cells)
+                nav.set_sparse_tile(txi, tzi, self.tile_poly_ids[ti])
             nav.chf.origin = Vec3(Float32(min_tx) * ts, nav.chf.origin.y, Float32(min_tz) * ts)
-            nav.tiles_x = gx
-            nav.tiles_z = gz
-            nav.tiles.clear()
-            nav.tiles.reserve(gx * gz)
-            for tz in range(min_tz, max_tz + 1):
-                for tx in range(min_tx, max_tx + 1):
-                    nav.tiles.append(NavTile(tx, tz, 0, 0, 0, 0))
-            for ti in range(n_tiles):
-                var ox = self.tiles[ti].tx - min_tx
-                var oz = self.tiles[ti].tz - min_tz
-                var g_idx = oz * gx + ox
-                if g_idx >= 0 and g_idx < len(nav.tiles):
-                    nav.tiles[g_idx].poly_ids = self.tile_poly_ids[ti].copy()
+            nav.tiles_x = max(1, max_tx - min_tx + 1)
+            nav.tiles_z = max(1, max_tz - min_tz + 1)
 
         # Refresh auto-generated OffMeshLinks while PRESERVING all user-authored `nav.off_mesh_links`!
         var preserved_links = List[OffMeshLink]()
@@ -1471,3 +1460,97 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
         """Queries a dynamic path through the live stitched `NavMesh` (honoring breach polygons
         and auto-generated `ParkourSolver` `OffMeshLink`s)."""
         return nav.find_path(start, goal, max_search_dist)
+
+
+struct StreamingNavTileCacheSet(Resource, Copyable, Movable):
+    """Per-radius `StreamingNavTileCache` array synchronized 1:1 with `NavMeshSet.meshes`."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.nav.StreamingNavTileCacheSet")
+
+    var radii: List[Float32]
+    var caches: List[StreamingNavTileCache]
+
+    def __init__(out self):
+        self.radii = List[Float32]()
+        self.caches = List[StreamingNavTileCache]()
+
+    def __init__(out self, *, copy: Self):
+        self.radii = copy.radii.copy()
+        self.caches = copy.caches.copy()
+
+    def count(self) -> Int:
+        return len(self.caches)
+
+    def configure_for_nav_set(
+        mut self,
+        nav_set: NavMeshSet,
+        base_cfg: StreamingNavConfig = StreamingNavConfig(),
+    ):
+        """Creates one `StreamingNavTileCache` per radius profile in `nav_set`."""
+        self.radii.clear()
+        self.caches.clear()
+        for i in range(nav_set.count()):
+            var cfg = base_cfg.copy()
+            cfg.nav_cfg = nav_set.meshes[i].cfg
+            cfg.nav_cfg.walkable_radius = nav_set.radii[i]
+            self.radii.append(nav_set.radii[i])
+            self.caches.append(StreamingNavTileCache(cfg))
+
+    def ensure_synced(mut self, nav_set: NavMeshSet, base_cfg: StreamingNavConfig = StreamingNavConfig()):
+        if len(self.caches) != nav_set.count():
+            self.configure_for_nav_set(nav_set, base_cfg)
+            return
+        for i in range(nav_set.count()):
+            if abs(self.radii[i] - nav_set.radii[i]) > Float32(1.0e-4):
+                self.configure_for_nav_set(nav_set, base_cfg)
+                return
+
+    def register_tiles_in_aabb(mut self, lo: Vec3, hi: Vec3, mark_dirty: Bool = True) -> Int:
+        var total = 0
+        for i in range(len(self.caches)):
+            total += self.caches[i].register_tiles_in_aabb(lo, hi, mark_dirty)
+        return total
+
+    def invalidate_aabb(mut self, lo: Vec3, hi: Vec3, priority: Int = TILE_PRIO_NORMAL) -> Int:
+        var total = 0
+        for i in range(len(self.caches)):
+            total += self.caches[i].invalidate_aabb(lo, hi, priority)
+        return total
+
+    def notify_sdf_edit_bounds(mut self, lo: Vec3, hi: Vec3) -> Int:
+        var total = 0
+        for i in range(len(self.caches)):
+            total += self.caches[i].notify_sdf_edit_bounds(lo, hi)
+        return total
+
+    def dirty_tile_count(self) -> Int:
+        var total = 0
+        for i in range(len(self.caches)):
+            total += self.caches[i].dirty_tile_count()
+        return total
+
+    def step_rebuild_set(
+        mut self,
+        physics: PhysicsWorld,
+        mut nav_set: NavMeshSet,
+        mut pool: JobPool,
+        max_tiles_override: Int = 0,
+    ) -> Int:
+        """Advances one budgeted streaming tile rebuild across all radius profiles in `nav_set`."""
+        var n = min(len(self.caches), nav_set.count())
+        var rebuilt = 0
+        for i in range(n):
+            rebuilt += self.caches[i].step_rebuild(physics, nav_set.meshes[i], pool, max_tiles_override)
+        return rebuilt
+
+    def step_rebuild_set_sync(
+        mut self,
+        physics: PhysicsWorld,
+        mut nav_set: NavMeshSet,
+        max_tiles_override: Int = 0,
+    ) -> Int:
+        """Deterministic single-threaded rebuild across all radius profiles in `nav_set`."""
+        var n = min(len(self.caches), nav_set.count())
+        var rebuilt = 0
+        for i in range(n):
+            rebuilt += self.caches[i].step_rebuild_sync(physics, nav_set.meshes[i], max_tiles_override)
+        return rebuilt

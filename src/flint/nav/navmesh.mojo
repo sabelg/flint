@@ -22,7 +22,7 @@ Implements:
    Mikko Mononen's Simple Stupid Funnel Algorithm (SSFA) + exact `NavPoly` portal-graph line-of-sight
    string-pulling producing taut Euclidean shortest paths.
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import sqrt, abs, min, max, floor, isfinite
 from flint.core.math import Vec3, Quat
 from flint.core.detmath import det_cos, det_sin, PI
@@ -1203,6 +1203,12 @@ def _nav_merge_polys(px: List[Int], pz: List[Int], tris: List[Int], nvp: Int) ->
     return polys^
 
 
+@always_inline
+def _pack_sparse_tile_key(tx: Int, tz: Int) -> Int64:
+    """Packs signed 32-bit `(tx, tz)` tile coordinates into a collision-free 64-bit hash key."""
+    return (Int64(tx) << Int64(32)) | (Int64(tz) & Int64(0xFFFFFFFF))
+
+
 struct NavMesh(Copyable, Movable):
     var cfg: NavMeshConfig
     var chf: CompactHeightfield
@@ -1210,6 +1216,9 @@ struct NavMesh(Copyable, Movable):
     var tiles_z: Int
     var tile_size: Int
     var tiles: List[NavTile]
+    var sparse_tile_mode: Bool
+    var sparse_tile_world_size: Float32
+    var sparse_tile_map: Dict[Int64, Int]
     var polys: List[NavPoly]
     var poly_owner_tile: List[Int]
     var next_region_id: Int32
@@ -1226,6 +1235,9 @@ struct NavMesh(Copyable, Movable):
         self.tiles_z = 0
         self.tile_size = max(8, cfg.tile_size)
         self.tiles = List[NavTile]()
+        self.sparse_tile_mode = False
+        self.sparse_tile_world_size = Float32(0.0)
+        self.sparse_tile_map = Dict[Int64, Int]()
         self.polys = List[NavPoly]()
         self.poly_owner_tile = List[Int]()
         self.next_region_id = 1
@@ -1235,6 +1247,41 @@ struct NavMesh(Copyable, Movable):
         self.area_flags[0] = 0
         self.area_volumes = List[NavConvexVolume]()
         self.epoch = 0
+
+    def clear_sparse_tiles(mut self, tile_world_size: Float32 = Float32(0.0)):
+        """Resets sparse `(tx, tz)` spatial hash indexing for streamed open-world tiles."""
+        self.tiles.clear()
+        self.sparse_tile_map.clear()
+        self.tiles_x = 0
+        self.tiles_z = 0
+        self.sparse_tile_mode = tile_world_size > Float32(1.0e-5)
+        self.sparse_tile_world_size = max(Float32(0.0), tile_world_size)
+
+    def set_sparse_tile(mut self, tx: Int, tz: Int, poly_ids: List[Int]):
+        """Inserts or replaces a single `(tx, tz)` tile entry in the O(1) sparse hash table."""
+        var key = _pack_sparse_tile_key(tx, tz)
+        var existing = self.sparse_tile_map.get(key)
+        if existing:
+            var slot = existing.value()
+            if slot >= 0 and slot < len(self.tiles):
+                self.tiles[slot].tx = tx
+                self.tiles[slot].tz = tz
+                self.tiles[slot].poly_ids = poly_ids.copy()
+                return
+        var t = NavTile(tx, tz, 0, 0, 0, 0)
+        t.poly_ids = poly_ids.copy()
+        var slot = len(self.tiles)
+        self.tiles.append(t^)
+        self.sparse_tile_map[key] = slot
+
+    def find_sparse_tile(self, tx: Int, tz: Int) -> Int:
+        var opt = self.sparse_tile_map.get(_pack_sparse_tile_key(tx, tz))
+        if opt:
+            return opt.value()
+        return -1
+
+    def sparse_tile_count(self) -> Int:
+        return len(self.sparse_tile_map)
 
     def poly_count(self) -> Int:
         return len(self.polys)
@@ -2641,7 +2688,113 @@ struct NavMesh(Copyable, Movable):
         var best_pt = p
         var best_d2 = max_search_dist * max_search_dist
 
-        if len(self.tiles) > 0 and self.tiles_x > 0 and self.tiles_z > 0 and self.tile_size > 0:
+        if self.sparse_tile_mode and len(self.sparse_tile_map) > 0 and self.sparse_tile_world_size > Float32(1.0e-5):
+            var tile_w = self.sparse_tile_world_size
+            var inv_tw64 = 1.0 / Float64(tile_w)
+            var tx0 = Int(floor((Float64(p.x) - Float64(max_search_dist)) * inv_tw64))
+            var tx1 = Int(floor((Float64(p.x) + Float64(max_search_dist)) * inv_tw64))
+            var tz0 = Int(floor((Float64(p.z) - Float64(max_search_dist)) * inv_tw64))
+            var tz1 = Int(floor((Float64(p.z) + Float64(max_search_dist)) * inv_tw64))
+            var ctx = Int(floor(Float64(p.x) * inv_tw64))
+            var ctz = Int(floor(Float64(p.z) * inv_tw64))
+
+            # Tighten `best_d2` using the tile directly under `p` first (O(1) hash lookup)
+            var c_slot = self.find_sparse_tile(ctx, ctz)
+            if c_slot >= 0 and c_slot < len(self.tiles):
+                ref c_pids = self.tiles[c_slot].poly_ids
+                for k in range(len(c_pids)):
+                    var pid = c_pids[k]
+                    if pid < 0 or pid >= len(self.polys):
+                        continue
+                    if use_filter and not self.poly_passes(pid, filter):
+                        continue
+                    var cp = self.polys[pid].closest_point_xz(p)
+                    var d2 = (cp - p).length_squared()
+                    if d2 < best_d2 or (d2 == best_d2 and (best_idx < 0 or pid < best_idx)):
+                        best_d2 = d2
+                        best_idx = pid
+                        best_pt = cp
+
+            var span_x = max(1, tx1 - tx0 + 1)
+            var span_z = max(1, tz1 - tz0 + 1)
+            if span_x <= 32 and span_z <= 32 and span_x * span_z <= len(self.tiles) * 2 + 8:
+                for tz in range(tz0, tz1 + 1):
+                    var tile_z0 = Float32(tz) * tile_w
+                    var tile_z1 = tile_z0 + tile_w
+                    var dz = Float32(0.0)
+                    if p.z < tile_z0:
+                        dz = tile_z0 - p.z
+                    elif p.z > tile_z1:
+                        dz = p.z - tile_z1
+                    var dz2 = dz * dz
+                    if dz2 > best_d2:
+                        continue
+                    for tx in range(tx0, tx1 + 1):
+                        if tx == ctx and tz == ctz:
+                            continue
+                        var slot = self.find_sparse_tile(tx, tz)
+                        if slot < 0 or slot >= len(self.tiles):
+                            continue
+                        var tile_x0 = Float32(tx) * tile_w
+                        var tile_x1 = tile_x0 + tile_w
+                        var dx = Float32(0.0)
+                        if p.x < tile_x0:
+                            dx = tile_x0 - p.x
+                        elif p.x > tile_x1:
+                            dx = p.x - tile_x1
+                        if dx * dx + dz2 > best_d2:
+                            continue
+                        ref pids = self.tiles[slot].poly_ids
+                        for k in range(len(pids)):
+                            var pid = pids[k]
+                            if pid < 0 or pid >= len(self.polys):
+                                continue
+                            if use_filter and not self.poly_passes(pid, filter):
+                                continue
+                            var cp = self.polys[pid].closest_point_xz(p)
+                            var d2 = (cp - p).length_squared()
+                            if d2 < best_d2 or (d2 == best_d2 and (best_idx < 0 or pid < best_idx)):
+                                best_d2 = d2
+                                best_idx = pid
+                                best_pt = cp
+            else:
+                for si in range(len(self.tiles)):
+                    if si == c_slot:
+                        continue
+                    var tx = self.tiles[si].tx
+                    var tz = self.tiles[si].tz
+                    var tile_x0 = Float32(tx) * tile_w
+                    var tile_x1 = tile_x0 + tile_w
+                    var tile_z0 = Float32(tz) * tile_w
+                    var tile_z1 = tile_z0 + tile_w
+                    var dx = Float32(0.0)
+                    if p.x < tile_x0:
+                        dx = tile_x0 - p.x
+                    elif p.x > tile_x1:
+                        dx = p.x - tile_x1
+                    var dz = Float32(0.0)
+                    if p.z < tile_z0:
+                        dz = tile_z0 - p.z
+                    elif p.z > tile_z1:
+                        dz = p.z - tile_z1
+                    if dx * dx + dz * dz > best_d2:
+                        continue
+                    ref pids = self.tiles[si].poly_ids
+                    for k in range(len(pids)):
+                        var pid = pids[k]
+                        if pid < 0 or pid >= len(self.polys):
+                            continue
+                        if use_filter and not self.poly_passes(pid, filter):
+                            continue
+                        var cp = self.polys[pid].closest_point_xz(p)
+                        var d2 = (cp - p).length_squared()
+                        if d2 < best_d2 or (d2 == best_d2 and (best_idx < 0 or pid < best_idx)):
+                            best_d2 = d2
+                            best_idx = pid
+                            best_pt = cp
+            return (best_idx, best_pt)
+
+        if (not self.sparse_tile_mode) and len(self.tiles) > 0 and self.tiles_x > 0 and self.tiles_z > 0 and self.tile_size > 0 and len(self.tiles) >= self.tiles_x * self.tiles_z:
             var tile_w = Float32(self.tile_size) * self.chf.cell_size
             var inv_tw64 = 1.0 / Float64(max(Float32(1.0e-5), tile_w))
             var orig = self.chf.origin
@@ -2733,7 +2886,28 @@ struct NavMesh(Copyable, Movable):
     def _find_poly_containing_probe(self, p: Vec3, ref_y: Float32, max_dy: Float32) -> Int:
         if not _nav_vec3_isfinite(p) or not isfinite(ref_y) or not isfinite(max_dy):
             return -1
-        if len(self.tiles) > 0 and self.tiles_x > 0 and self.tiles_z > 0 and self.tile_size > 0:
+        if self.sparse_tile_mode and len(self.sparse_tile_map) > 0 and self.sparse_tile_world_size > Float32(1.0e-5):
+            var tile_w = self.sparse_tile_world_size
+            var inv_tw64 = 1.0 / Float64(tile_w)
+            var pad = 2.0e-3
+            var tx0 = Int(floor((Float64(p.x) - pad) * inv_tw64))
+            var tx1 = Int(floor((Float64(p.x) + pad) * inv_tw64))
+            var tz0 = Int(floor((Float64(p.z) - pad) * inv_tw64))
+            var tz1 = Int(floor((Float64(p.z) + pad) * inv_tw64))
+            for tz in range(tz0, tz1 + 1):
+                for tx in range(tx0, tx1 + 1):
+                    var slot = self.find_sparse_tile(tx, tz)
+                    if slot < 0 or slot >= len(self.tiles):
+                        continue
+                    ref pids = self.tiles[slot].poly_ids
+                    for k in range(len(pids)):
+                        var pid = pids[k]
+                        if pid >= 0 and pid < len(self.polys) and self.polys[pid].contains_xz(p, Float32(1.5e-3)):
+                            if abs(self.polys[pid].sample_y(p.x, p.z) - ref_y) <= max_dy:
+                                return pid
+            return -1
+
+        if (not self.sparse_tile_mode) and len(self.tiles) > 0 and self.tiles_x > 0 and self.tiles_z > 0 and self.tile_size > 0 and len(self.tiles) >= self.tiles_x * self.tiles_z:
             var tile_w = Float32(self.tile_size) * self.chf.cell_size
             var inv_tw64 = 1.0 / Float64(max(Float32(1.0e-5), tile_w))
             var orig = self.chf.origin

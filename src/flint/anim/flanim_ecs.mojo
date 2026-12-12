@@ -277,6 +277,12 @@ def serialize_flanim(graph: AnimGraphDef, mut w: BlobWriter):
         w.integer(bn.time_param)
         w.f32(bn.reference_time)
         w.boolean(bn.loop)
+    # Trailing v3 extension: sub-SM range per blend_node + per-transition blend_mode
+    for i in range(len(graph.blend_nodes)):
+        w.integer(graph.blend_nodes[i].sub_state_start)
+        w.integer(graph.blend_nodes[i].sub_state_count)
+    for i in range(len(graph.transitions)):
+        w.integer(graph.transitions[i].blend_mode)
     w.end()
 
 
@@ -485,6 +491,13 @@ def deserialize_flanim(mut r: BlobReader) raises -> AnimGraphDef:
             if r.failed:
                 raise Error("corrupted .flanim v3 blend_node payload")
             out.blend_nodes.append(bn^)
+        var ext_bytes = len(out.blend_nodes) * 16 + len(out.transitions) * 8
+        if ext_bytes > 0 and r.offset + ext_bytes <= r.limit():
+            for i in range(len(out.blend_nodes)):
+                out.blend_nodes[i].sub_state_start = r.integer()
+                out.blend_nodes[i].sub_state_count = r.integer()
+            for i in range(len(out.transitions)):
+                out.transitions[i].blend_mode = r.integer()
     r.leave()
     if r.failed:
         raise Error("corrupted .flanim payload")

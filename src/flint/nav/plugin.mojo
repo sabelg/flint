@@ -13,7 +13,7 @@ Provides:
   (`flint.nav.debug_extract`) before `RenderPlugin` draws `STAGE_LAST`.
 """
 from std.collections import Dict, List
-from std.math import isfinite, max
+from std.math import abs, isfinite, max
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
@@ -46,7 +46,7 @@ from flint.nav.navmesh import (
 )
 from flint.nav.orca import CrowdNavBridge, CrowdSimulator
 from flint.nav.pathfollow import NavMeshSet, NavPathFollower
-from flint.nav.streaming_cache import StreamingNavTileCache
+from flint.nav.streaming_cache import StreamingNavTileCache, StreamingNavTileCacheSet
 from flint.physics.destruction import DestructionQueueResource
 from flint.physics.narrowphase import ConvexHull
 from flint.physics.plugin import ColliderComponent, RigidBodyComponent
@@ -166,6 +166,17 @@ struct NavPluginStateResource(Resource, Movable):
 
     def nav_index_for_radius(self, radius: Float32) -> Int:
         return self.nav_set.mesh_index_for_radius(radius)
+
+    def has_nav_set(self) -> Bool:
+        return self.nav_set.count() > 0
+
+    def total_poly_count(self) -> Int:
+        if self.nav_set.count() > 0:
+            var total = 0
+            for i in range(self.nav_set.count()):
+                total += self.nav_set.meshes[i].poly_count()
+            return total
+        return self.navmesh.poly_count()
 
 
 # ---------------------------------------------------------------------------
@@ -485,7 +496,8 @@ struct NavObstacleComponent(SerializableComponent, ImplicitlyCopyable):
 
 
 struct NavPathFollowerComponent(Component, Copyable, Movable):
-    """ECS wrapper around `NavPathFollower` (string-pulled corridor + off-mesh traversal + auto-repath)."""
+    """Unified ECS path-follower component routed through `CrowdNavBridge` + `NavMeshSet`
+    (string-pulled corridor + off-mesh traversal + ORCA avoidance + budgeted repath)."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.nav.NavPathFollowerComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
 
@@ -494,6 +506,9 @@ struct NavPathFollowerComponent(Component, Copyable, Movable):
     var has_goal: Bool
     var enabled: Bool
     var goal_applied: Bool
+    var radius: Float32
+    var bridge_idx: Int
+    var agent_id: Int
 
     def __init__(
         out self,
@@ -502,12 +517,16 @@ struct NavPathFollowerComponent(Component, Copyable, Movable):
         goal: Vec3 = Vec3(),
         has_goal: Bool = False,
         enabled: Bool = True,
+        radius: Float32 = 0.35,
     ):
         self.follower = NavPathFollower(max_speed=max_speed, arrival_radius=arrival_radius)
         self.goal = goal
         self.has_goal = has_goal
         self.enabled = enabled
         self.goal_applied = False
+        self.radius = max(Float32(0.05), radius)
+        self.bridge_idx = -1
+        self.agent_id = -1
 
     def __init__(out self, *, copy: Self):
         self.follower = copy.follower.copy()
@@ -515,6 +534,9 @@ struct NavPathFollowerComponent(Component, Copyable, Movable):
         self.has_goal = copy.has_goal
         self.enabled = copy.enabled
         self.goal_applied = copy.goal_applied
+        self.radius = copy.radius
+        self.bridge_idx = copy.bridge_idx
+        self.agent_id = copy.agent_id
 
     def set_goal(mut self, target: Vec3):
         self.goal = target
@@ -670,11 +692,56 @@ def _sys_nav_crowd_step(
                     _ = state.bake_from_physics(ecs_pw, nmc.to_config())
                 break
 
-    # Drain destruction nav-dirty bounds into StreamingNavTileCache (or active NavMesh) and
-    # perform budgeted tile rebuilds so destroyed structures update walkable corridors cleanly.
+    # Drain destruction nav-dirty bounds into per-radius StreamingNavTileCacheSet,
+    # single StreamingNavTileCache, or active NavMeshSet / NavMesh.
+    var cache_set_opt = resources.get_ptr_mut[StreamingNavTileCacheSet]()
     var cache_opt = resources.get_ptr_mut[StreamingNavTileCache]()
     var dq_opt = resources.get_ptr_mut[DestructionQueueResource]()
-    if cache_opt and cache_opt.value()[unsafe_offset=0].tile_count() > 0:
+    var use_set = state.nav_set.count() > 0
+
+    if cache_set_opt and use_set and cache_set_opt.value()[unsafe_offset=0].count() > 0:
+        ref cache_set = cache_set_opt.value()[unsafe_offset=0]
+        if dq_opt and len(dq_opt.value()[unsafe_offset=0].nav_dirty_bounds) > 0:
+            ref dq = dq_opt.value()[unsafe_offset=0]
+            for i in range(len(dq.nav_dirty_bounds)):
+                var ev = dq.nav_dirty_bounds[i]
+                var obs_opt = state.entity_to_obstacle.get(ev.parent_entity_bits)
+                if obs_opt:
+                    var oid_d = obs_opt.value()
+                    state.navmesh.remove_obstacle(oid_d)
+                    state.nav_set.remove_obstacle(oid_d)
+                    _ = state.entity_to_obstacle.pop(ev.parent_entity_bits, -1)
+                    try:
+                        _ = state.entity_obstacle_cache.pop(ev.parent_entity_bits)
+                    except:
+                        pass
+                for ci in range(len(cache_set.caches)):
+                    _ = cache_set.caches[ci].notify_sdf_edit_bounds(ev.world_min, ev.world_max)
+                dq.total_nav_invalidations += 1
+            dq.nav_dirty_bounds.clear()
+        if cache_set.dirty_tile_count() > 0:
+            var pw_opt = resources.get_ptr[PhysicsWorld]()
+            var rebuilt = 0
+            if pw_opt:
+                if Int(pool_ptr) != 0:
+                    rebuilt = cache_set.step_rebuild_set(
+                        pw_opt.value()[unsafe_offset=0], state.nav_set, pool_ptr[unsafe_offset=0]
+                    )
+                else:
+                    rebuilt = cache_set.step_rebuild_set_sync(pw_opt.value()[unsafe_offset=0], state.nav_set)
+            else:
+                var ecs_pw = _build_physics_world_from_ecs(world)
+                if Int(pool_ptr) != 0:
+                    rebuilt = cache_set.step_rebuild_set(ecs_pw, state.nav_set, pool_ptr[unsafe_offset=0])
+                else:
+                    rebuilt = cache_set.step_rebuild_set_sync(ecs_pw, state.nav_set)
+            if rebuilt > 0:
+                if state.nav_set.count() > 0:
+                    state.navmesh = state.nav_set.meshes[0].copy()
+                state.last_poly_count = state.total_poly_count()
+                if state.last_poly_count > 0:
+                    state.baked = True
+    elif cache_opt and cache_opt.value()[unsafe_offset=0].tile_count() > 0:
         ref cache = cache_opt.value()[unsafe_offset=0]
         if dq_opt and len(dq_opt.value()[unsafe_offset=0].nav_dirty_bounds) > 0:
             ref dq = dq_opt.value()[unsafe_offset=0]
@@ -682,7 +749,10 @@ def _sys_nav_crowd_step(
                 var ev = dq.nav_dirty_bounds[i]
                 var obs_opt = state.entity_to_obstacle.get(ev.parent_entity_bits)
                 if obs_opt:
-                    state.navmesh.remove_obstacle(obs_opt.value())
+                    var oid_d = obs_opt.value()
+                    state.navmesh.remove_obstacle(oid_d)
+                    if use_set:
+                        state.nav_set.remove_obstacle(oid_d)
                     _ = state.entity_to_obstacle.pop(ev.parent_entity_bits, -1)
                     try:
                         _ = state.entity_obstacle_cache.pop(ev.parent_entity_bits)
@@ -710,41 +780,53 @@ def _sys_nav_crowd_step(
                 if state.last_poly_count > 0:
                     state.baked = True
     elif dq_opt and len(dq_opt.value()[unsafe_offset=0].nav_dirty_bounds) > 0:
-        if state.baked or state.navmesh.poly_count() > 0 or len(state.entity_to_obstacle) > 0:
+        if state.baked or state.navmesh.poly_count() > 0 or use_set or len(state.entity_to_obstacle) > 0:
             ref dq = dq_opt.value()[unsafe_offset=0]
             for i in range(len(dq.nav_dirty_bounds)):
                 var ev = dq.nav_dirty_bounds[i]
                 var obs_opt = state.entity_to_obstacle.get(ev.parent_entity_bits)
                 if obs_opt:
-                    state.navmesh.remove_obstacle(obs_opt.value())
+                    var oid_d = obs_opt.value()
+                    state.navmesh.remove_obstacle(oid_d)
+                    if use_set:
+                        state.nav_set.remove_obstacle(oid_d)
                     _ = state.entity_to_obstacle.pop(ev.parent_entity_bits, -1)
                     try:
                         _ = state.entity_obstacle_cache.pop(ev.parent_entity_bits)
                     except:
                         pass
                 state.navmesh.epoch += 1
+                for mi in range(state.nav_set.count()):
+                    state.nav_set.meshes[mi].epoch += 1
                 dq.total_nav_invalidations += 1
             dq.nav_dirty_bounds.clear()
 
-    # Reconcile the registered generation before stepping or allocating new slots.
+    # Reconcile unified bridge slots across both NavAgentComponent and NavPathFollowerComponent
     var released = List[UInt64]()
     for bits in state.entity_to_bridge.keys():
         var e = Entity.from_bits(bits)
         var ac = world.get_ptr_mut[NavAgentComponent](e)
-        if ac and ac.value()[].enabled and world.has[LocalTransform](e):
+        var pf = world.get_ptr_mut[NavPathFollowerComponent](e)
+        var keep_ac = Bool(ac) and ac.value()[].enabled
+        var keep_pf = Bool(pf) and pf.value()[].enabled
+        if (keep_ac or keep_pf) and world.has[LocalTransform](e):
             continue
         if ac:
             ac.value()[].bridge_idx = -1
             ac.value()[].agent_id = -1
+        if pf:
+            pf.value()[].bridge_idx = -1
+            pf.value()[].agent_id = -1
         released.append(bits)
     for bits in released:
         var idx = state.entity_to_bridge.pop(bits, -1)
         state.bridge.remove_agent(idx, state.crowd)
 
-    if not state.baked or state.navmesh.poly_count() == 0:
+    use_set = state.nav_set.count() > 0
+    if not state.baked or (not use_set and state.navmesh.poly_count() == 0):
         return
 
-    # Reconcile dynamic NavObstacleComponent carving against live transforms
+    # Reconcile dynamic NavObstacleComponent carving across `nav_set` and `navmesh`
     var obs_removed = List[UInt64]()
     for bits in state.entity_to_obstacle.keys():
         var e = Entity.from_bits(bits)
@@ -759,6 +841,8 @@ def _sys_nav_crowd_step(
         _ = state.entity_obstacle_cache.pop(bits, NavObstacle.box(-1, Vec3(), Vec3(0.5, 0.5, 0.5)))
         if oid >= 0:
             state.navmesh.remove_obstacle(oid)
+            if use_set:
+                state.nav_set.remove_obstacle(oid)
 
     var obs_mask = world.bit_for[NavObstacleComponent]()
     var obs_ents = world.query_entities(obs_mask)
@@ -811,6 +895,8 @@ def _sys_nav_crowd_step(
         obs.active = oc.active
         if is_new:
             _ = state.navmesh.add_obstacle(obs)
+            if use_set:
+                state.nav_set.add_obstacle(obs)
             state.entity_obstacle_cache[bits] = obs
         else:
             var cached = state.entity_obstacle_cache.get(bits)
@@ -831,13 +917,50 @@ def _sys_nav_crowd_step(
                 )
             if dirty_obs:
                 state.navmesh.update_obstacle(obs)
+                if use_set:
+                    for mi in range(state.nav_set.count()):
+                        state.nav_set.meshes[mi].update_obstacle(obs)
                 state.entity_obstacle_cache[bits] = obs
+
+    # Sync OffMeshLinkComponent entities into `state.navmesh` AND all meshes of `state.nav_set`
+    var om_mask = world.bit_for[OffMeshLinkComponent]()
+    var om_ents = world.query_entities(om_mask)
+    for i in range(len(om_ents)):
+        var e = om_ents[i]
+        var om_opt = world.get_ptr_mut[OffMeshLinkComponent](e)
+        if not om_opt:
+            continue
+        ref om = om_opt.value()[unsafe_offset=0]
+        if om.enabled and om.registered_slot < 0:
+            var base_pos = Vec3()
+            var gt_opt = world.get_ptr[GlobalTransform](e)
+            if gt_opt:
+                base_pos = gt_opt.value()[unsafe_offset=0].translation
+            else:
+                var lt_opt = world.get_ptr[LocalTransform](e)
+                if lt_opt:
+                    base_pos = lt_opt.value()[unsafe_offset=0].translation
+            var link_id = len(state.navmesh.off_mesh_links) + 1
+            var link = OffMeshLink(
+                link_id,
+                base_pos + om.start_offset,
+                base_pos + om.end_offset,
+                om.radius,
+                om.kind,
+                om.bidirectional,
+                om.cost_scale,
+            )
+            om.registered_slot = state.navmesh.add_off_mesh_link(link.copy())
+            if use_set:
+                for mi in range(state.nav_set.count()):
+                    _ = state.nav_set.meshes[mi].add_off_mesh_link(link.copy())
 
     var dt = Float32(1.0 / 60.0)
     var fix_opt = resources.get_ptr[FixedTime]()
     if fix_opt and fix_opt.value()[unsafe_offset=0].dt > Float32(1.0e-5):
         dt = fix_opt.value()[unsafe_offset=0].dt
 
+    # Register & sync NavAgentComponent entities into unified CrowdNavBridge (using NavMeshSet when present)
     var ag_mask = world.bit_for[NavAgentComponent]().union(world.bit_for[LocalTransform]())
     var ag_ents = world.query_entities(ag_mask)
     for i in range(len(ag_ents)):
@@ -863,28 +986,114 @@ def _sys_nav_crowd_step(
 
         if ac.bridge_idx < 0 or ac.bridge_idx >= state.bridge.agent_count():
             var tgt = ac.goal if ac.has_goal else pos
-            var b_idx = state.bridge.add_agent(
-                state.crowd,
-                state.navmesh,
-                pos,
-                tgt,
-                ac.radius,
-                ac.max_speed,
-                ac.arrival_radius,
-                ac.waypoint_radius,
+            var b_idx = (
+                state.bridge.add_agent_set(
+                    state.crowd,
+                    state.nav_set,
+                    pos,
+                    tgt,
+                    ac.radius,
+                    ac.max_speed,
+                    ac.arrival_radius,
+                    ac.waypoint_radius,
+                )
+                if use_set
+                else state.bridge.add_agent(
+                    state.crowd,
+                    state.navmesh,
+                    pos,
+                    tgt,
+                    ac.radius,
+                    ac.max_speed,
+                    ac.arrival_radius,
+                    ac.waypoint_radius,
+                )
             )
             ac.bridge_idx = b_idx
             ac.agent_id = state.bridge.agent_id_at(b_idx)
-            state.entity_to_bridge[bits] = b_idx
+            if b_idx >= 0:
+                state.entity_to_bridge[bits] = b_idx
         else:
             ac.agent_id = state.bridge.agent_id_at(ac.bridge_idx)
             if ac.has_goal:
                 ref bag = state.bridge.followers[ac.bridge_idx]
                 if (bag.goal - ac.goal).length_squared() > Float32(1.0e-6):
-                    state.bridge.set_goal(ac.bridge_idx, state.crowd, state.navmesh, ac.goal)
+                    if use_set:
+                        state.bridge.set_goal_set(ac.bridge_idx, state.crowd, state.nav_set, ac.goal)
+                    else:
+                        state.bridge.set_goal(ac.bridge_idx, state.crowd, state.navmesh, ac.goal)
+
+    # Unify NavPathFollowerComponent entities directly into the same CrowdNavBridge + NavMeshSet!
+    var pf_mask = world.bit_for[NavPathFollowerComponent]().union(world.bit_for[LocalTransform]())
+    var pf_ents = world.query_entities(pf_mask)
+    for i in range(len(pf_ents)):
+        var e = pf_ents[i]
+        # Skip if already driven by an enabled NavAgentComponent on the same entity
+        var existing_ac = world.get_ptr[NavAgentComponent](e)
+        if existing_ac and existing_ac.value()[unsafe_offset=0].enabled:
+            continue
+        var pf_opt = world.get_ptr_mut[NavPathFollowerComponent](e)
+        var lt_opt = world.get_ptr[LocalTransform](e)
+        if not pf_opt or not lt_opt:
+            continue
+        ref pf = pf_opt.value()[unsafe_offset=0]
+        if not pf.enabled or not pf.has_goal:
+            continue
+        var bits = e.to_bits()
+        var pos = lt_opt.value()[unsafe_offset=0].translation
+        var gt_opt = world.get_ptr[GlobalTransform](e)
+        if gt_opt:
+            pos = gt_opt.value()[unsafe_offset=0].translation
+        var b_found = state.entity_to_bridge.get(bits)
+        if b_found:
+            pf.bridge_idx = b_found.value()
+        else:
+            pf.bridge_idx = -1
+        if pf.bridge_idx < 0 or pf.bridge_idx >= state.bridge.agent_count():
+            var b_idx = (
+                state.bridge.add_agent_set(
+                    state.crowd,
+                    state.nav_set,
+                    pos,
+                    pf.goal,
+                    pf.radius,
+                    pf.follower.max_speed,
+                    pf.follower.arrival_radius,
+                    pf.follower.corner_radius,
+                )
+                if use_set
+                else state.bridge.add_agent(
+                    state.crowd,
+                    state.navmesh,
+                    pos,
+                    pf.goal,
+                    pf.radius,
+                    pf.follower.max_speed,
+                    pf.follower.arrival_radius,
+                    pf.follower.corner_radius,
+                )
+            )
+            pf.bridge_idx = b_idx
+            pf.agent_id = state.bridge.agent_id_at(b_idx)
+            if b_idx >= 0:
+                state.bridge.followers[b_idx].filter = pf.follower.filter
+                state.entity_to_bridge[bits] = b_idx
+                pf.goal_applied = True
+        else:
+            pf.agent_id = state.bridge.agent_id_at(pf.bridge_idx)
+            state.bridge.followers[pf.bridge_idx].filter = pf.follower.filter
+            if (not pf.goal_applied) or (state.bridge.followers[pf.bridge_idx].goal - pf.goal).length_squared() > Float32(1.0e-6):
+                if use_set:
+                    state.bridge.set_goal_set(pf.bridge_idx, state.crowd, state.nav_set, pf.goal)
+                else:
+                    state.bridge.set_goal(pf.bridge_idx, state.crowd, state.navmesh, pf.goal)
+                pf.goal_applied = True
 
     if state.bridge.agent_count() > 0:
-        state.bridge.update_and_step(state.crowd, state.navmesh, dt, Int(pool_ptr))
+        if use_set:
+            state.bridge.update_and_step_set(state.crowd, state.nav_set, dt, Int(pool_ptr))
+        else:
+            state.bridge.update_and_step(state.crowd, state.navmesh, dt, Int(pool_ptr))
         for i in range(len(ag_ents)):
             var e = ag_ents[i]
             var ac_opt = world.get_ptr[NavAgentComponent](e)
@@ -900,62 +1109,27 @@ def _sys_nav_crowd_step(
                 var gt_mut = world.get_ptr_mut[GlobalTransform](e)
                 if gt_mut:
                     gt_mut.value()[unsafe_offset=0].translation = new_pos
-
-    # Sync OffMeshLinkComponent entities into `state.navmesh`
-    var om_mask = world.bit_for[OffMeshLinkComponent]()
-    var om_ents = world.query_entities(om_mask)
-    for i in range(len(om_ents)):
-        var e = om_ents[i]
-        var om_opt = world.get_ptr_mut[OffMeshLinkComponent](e)
-        if not om_opt:
-            continue
-        ref om = om_opt.value()[unsafe_offset=0]
-        if om.enabled and om.registered_slot < 0:
-            var base_pos = Vec3()
-            var gt_opt = world.get_ptr[GlobalTransform](e)
-            if gt_opt:
-                base_pos = gt_opt.value()[unsafe_offset=0].translation
-            else:
-                var lt_opt = world.get_ptr[LocalTransform](e)
-                if lt_opt:
-                    base_pos = lt_opt.value()[unsafe_offset=0].translation
-            var link_id = len(state.navmesh.off_mesh_links) + 1
-            om.registered_slot = state.navmesh.add_off_mesh_link(
-                OffMeshLink(
-                    link_id,
-                    base_pos + om.start_offset,
-                    base_pos + om.end_offset,
-                    om.radius,
-                    om.kind,
-                    om.bidirectional,
-                    om.cost_scale,
-                )
-            )
-
-    # Step NavPathFollowerComponent entities (corridor string-pull + off-mesh traversal + repath)
-    var pf_mask = world.bit_for[NavPathFollowerComponent]()
-    var pf_ents = world.query_entities(pf_mask)
-    for i in range(len(pf_ents)):
-        var e = pf_ents[i]
-        var pf_opt = world.get_ptr_mut[NavPathFollowerComponent](e)
-        if not pf_opt:
-            continue
-        ref pf = pf_opt.value()[unsafe_offset=0]
-        if not pf.enabled or not pf.has_goal:
-            continue
-        var cur_pos = Vec3()
-        var lt_opt = world.get_ptr_mut[LocalTransform](e)
-        if lt_opt:
-            cur_pos = lt_opt.value()[unsafe_offset=0].translation
-        if not pf.goal_applied:
-            pf.follower.set_goal(state.navmesh, cur_pos, pf.goal)
-            pf.goal_applied = True
-        pf.follower.step_kinematic(state.navmesh, cur_pos, dt)
-        if lt_opt and not world.has[Parent](e):
-            lt_opt.value()[unsafe_offset=0].translation = cur_pos
-            var gt_mut = world.get_ptr_mut[GlobalTransform](e)
-            if gt_mut:
-                gt_mut.value()[unsafe_offset=0].translation = cur_pos
+        for i in range(len(pf_ents)):
+            var e = pf_ents[i]
+            var existing_ac = world.get_ptr[NavAgentComponent](e)
+            if existing_ac and existing_ac.value()[unsafe_offset=0].enabled:
+                continue
+            var pf_opt = world.get_ptr_mut[NavPathFollowerComponent](e)
+            if not pf_opt or not pf_opt.value()[unsafe_offset=0].enabled:
+                continue
+            ref pf = pf_opt.value()[unsafe_offset=0]
+            if pf.bridge_idx >= 0 and pf.bridge_idx < state.bridge.agent_count():
+                pf.follower = state.bridge.followers[pf.bridge_idx].copy()
+            var aid = pf.agent_id
+            if aid < 0 or aid >= state.crowd.count:
+                continue
+            var new_pos = state.crowd.agent_position(aid)
+            var lt_mut = world.get_ptr_mut[LocalTransform](e)
+            if lt_mut and not world.has[Parent](e):
+                lt_mut.value()[unsafe_offset=0].translation = new_pos
+                var gt_mut = world.get_ptr_mut[GlobalTransform](e)
+                if gt_mut:
+                    gt_mut.value()[unsafe_offset=0].translation = new_pos
 
 
 def _sys_nav_debug_extract(
@@ -980,10 +1154,35 @@ def _sys_nav_debug_extract(
         if nm_opt and nm_opt.value()[unsafe_offset=0].enabled:
             should_draw = should_draw and nm_opt.value()[unsafe_offset=0].draw_debug
             break
-    if not should_draw or len(state.navmesh.polys) == 0:
+    if not should_draw:
         return
 
     ref ol = rw_opt.value()[unsafe_offset=0].overlay_lines
+    if state.nav_set.count() > 0:
+        for mi in range(state.nav_set.count()):
+            ref nm_m = state.nav_set.meshes[mi]
+            var lift = Vec3(0.0, Float32(0.03) + Float32(mi) * Float32(0.015), 0.0)
+            var mod = mi & 3
+            var edge_col = UInt32(0xFF38E898)
+            if mod == 1:
+                edge_col = UInt32(0xFF44B8FF)
+            elif mod == 2:
+                edge_col = UInt32(0xFFFFB844)
+            elif mod == 3:
+                edge_col = UInt32(0xFFE066FF)
+            for pi in range(len(nm_m.polys)):
+                ref poly = nm_m.polys[pi]
+                var nv = len(poly.verts)
+                if nv < 2:
+                    continue
+                for vi in range(nv):
+                    var a = poly.verts[vi] + lift
+                    var b = poly.verts[(vi + 1) % nv] + lift
+                    ol.add_line(a, b, edge_col, Float32(1.5))
+        return
+
+    if len(state.navmesh.polys) == 0:
+        return
     var lift = Vec3(0.0, 0.03, 0.0)
     var edge_col = UInt32(0xFF38E898)
     for pi in range(len(state.navmesh.polys)):
@@ -1023,6 +1222,8 @@ struct NavPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             app.insert_resource[NavPluginStateResource](NavPluginStateResource(self.draw_debug))
         if not app.resources.has[StreamingNavTileCache]():
             app.insert_resource[StreamingNavTileCache](StreamingNavTileCache())
+        if not app.resources.has[StreamingNavTileCacheSet]():
+            app.insert_resource[StreamingNavTileCacheSet](StreamingNavTileCacheSet())
 
         var b_lt = app.world.bit_for[LocalTransform]()
         var b_gt = app.world.bit_for[GlobalTransform]()
@@ -1042,6 +1243,7 @@ struct NavPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             var nav_r_writes = List[UInt64]()
             nav_r_writes.append(NavPluginStateResource.RESOURCE_ID)
             nav_r_writes.append(StreamingNavTileCache.RESOURCE_ID)
+            nav_r_writes.append(StreamingNavTileCacheSet.RESOURCE_ID)
             nav_r_writes.append(DestructionQueueResource.RESOURCE_ID)
             _ = app.add_system(
                 STAGE_FIXED_UPDATE,

@@ -31,8 +31,9 @@ from flint.render.render_world import RenderCameraPacket, RenderWorld
 from flint.scene.scene import ComponentRegistry
 from flint.scene.sequencer import SequencePlayerComponent
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, SerializableComponent
-from flint.camera.physical import PhysicalCameraModel
+from flint.camera.physical import CameraOpticsPacket, PhysicalCameraModel
 from flint.camera.vcam import (
+    CAM_BLEND_SMOOTHSTEP,
     VirtualCamera,
     CameraBrain,
     VCAM_FOLLOW,
@@ -58,66 +59,6 @@ def _cam_read_vec3_json(doc: JsonDocument, node: Int, fallback: Vec3 = Vec3()) -
         Float32(doc.number(doc.at(node, 1), Float64(fallback.y))),
         Float32(doc.number(doc.at(node, 2), Float64(fallback.z))),
     )
-
-
-@fieldwise_init
-struct CameraOpticsPacket(Copyable, ImplicitlyCopyable, Movable):
-    """Extracted immutable physical-camera optical packet synced from `CameraBrain.lens` each frame."""
-    var use_physical_lens: Bool
-    var focal_length_mm: Float32
-    var aperture_fstop: Float32
-    var focus_distance_m: Float32
-    var shutter_speed_s: Float32
-    var iso: Float32
-    var sensor_width_mm: Float32
-    var sensor_height_mm: Float32
-    var exposure_scale: Float32
-    var coc_scale_mm: Float32
-    var vignette_intensity: Float32
-    var shutter_angle_deg: Float32
-    var hyperfocal_m: Float32
-    var near_focus_m: Float32
-    var far_focus_m: Float32
-
-    def __init__(out self):
-        self.use_physical_lens = False
-        self.focal_length_mm = 35.0
-        self.aperture_fstop = 2.8
-        self.focus_distance_m = 5.0
-        self.shutter_speed_s = Float32(1.0 / 60.0)
-        self.iso = 100.0
-        self.sensor_width_mm = 36.0
-        self.sensor_height_mm = 24.0
-        self.exposure_scale = 1.0
-        self.coc_scale_mm = 0.03
-        self.vignette_intensity = 0.0
-        self.shutter_angle_deg = 180.0
-        self.hyperfocal_m = 14.5
-        self.near_focus_m = 3.7
-        self.far_focus_m = 7.6
-
-    @staticmethod
-    def from_lens(
-        lens: PhysicalCameraModel, enabled: Bool, frame_dt_s: Float32 = Float32(1.0 / 60.0)
-    ) -> Self:
-        var dof = lens.depth_of_field_limits_m()
-        return Self(
-            use_physical_lens=enabled,
-            focal_length_mm=lens.focal_length_mm,
-            aperture_fstop=lens.fstop,
-            focus_distance_m=lens.focus_distance_m,
-            shutter_speed_s=lens.shutter_s,
-            iso=lens.iso,
-            sensor_width_mm=lens.sensor_width_mm,
-            sensor_height_mm=lens.sensor_height_mm,
-            exposure_scale=lens.exposure_scale(),
-            coc_scale_mm=lens.acceptable_coc_mm(),
-            vignette_intensity=lens.optical_vignette_strength(),
-            shutter_angle_deg=lens.shutter_angle_deg(max(Float32(1.0 / 240.0), frame_dt_s)),
-            hyperfocal_m=lens.hyperfocal_distance_m(),
-            near_focus_m=dof[0],
-            far_focus_m=dof[1],
-        )
 
 
 struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
@@ -438,6 +379,8 @@ def _sys_camera_brain(
     var best_target = Vec3()
     var best_fov = Float32(52.0)
     var best_blend = Float32(0.0)
+    var best_curve = CAM_BLEND_SMOOTHSTEP
+    var best_target_vcam = -1
     for si in range(len(seq_ents)):
         var sp_opt = world.get_ptr[SequencePlayerComponent](seq_ents[si])
         if not sp_opt:
@@ -450,10 +393,22 @@ def _sys_camera_brain(
             best_target = sp.cam_target
             best_fov = sp.cam_fov_deg
             best_blend = sp.cam_blend_sec
+            best_curve = sp.cam_blend_curve
+            best_target_vcam = sp.cam_target_vcam_id
     if seq_found:
-        _ = st.brain.apply_sequencer_cut(
-            best_eye, best_target, best_fov, best_blend, best_seq_prio
-        )
+        var target_idx = st.brain.index_of(best_target_vcam) if best_target_vcam >= 0 else -1
+        if target_idx >= 0:
+            if st.brain.sequencer_active:
+                st.brain.clear_sequencer_cut()
+            st.brain.set_enabled(best_target_vcam, True)
+            st.brain.set_priority(best_target_vcam, best_seq_prio)
+            st.brain.vcams[target_idx].blend_in_time = max(Float32(0.0), best_blend)
+            st.brain.vcams[target_idx].blend_curve = best_curve
+            st.brain.sequencer_cuts_applied += 1
+        else:
+            _ = st.brain.apply_sequencer_cut(
+                best_eye, best_target, best_fov, best_blend, best_seq_prio, best_curve
+            )
     elif st.brain.sequencer_active:
         st.brain.clear_sequencer_cut()
 
@@ -492,6 +447,8 @@ def _sys_camera_brain(
                 prev_cam.near_z,
                 prev_cam.far_z,
                 eff_exposure,
+                prev_cam.ortho_height,
+                st.optics,
             )
 
 
@@ -525,6 +482,7 @@ struct CameraPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_vc = app.world.bit_for[VirtualCameraComponent]()
         var b_gt = app.world.bit_for[GlobalTransform]()
         var b_lt = app.world.bit_for[LocalTransform]()
+        var b_seq = app.world.bit_for[SequencePlayerComponent]()
         if not _has_camera_system(app, STAGE_POST_UPDATE, "flint.camera.brain"):
             var cam_r_reads = List[UInt64]()
             cam_r_reads.append(FrameTime.RESOURCE_ID)
@@ -536,7 +494,7 @@ struct CameraPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 STAGE_POST_UPDATE,
                 "flint.camera.brain",
                 _sys_camera_brain,
-                reads=b_gt.union(b_lt),
+                reads=b_gt.union(b_lt).union(b_seq),
                 writes=b_vc,
                 exclusive=False,
                 res_reads=cam_r_reads,

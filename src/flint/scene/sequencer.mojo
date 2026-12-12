@@ -44,6 +44,30 @@ comptime SEQ_INTERP_STEP: Int = 0
 comptime SEQ_INTERP_LINEAR: Int = 1
 comptime SEQ_INTERP_BEZIER: Int = 2
 
+comptime SEQ_CAM_BLEND_CUT: UInt8 = 0
+comptime SEQ_CAM_BLEND_LINEAR: UInt8 = 1
+comptime SEQ_CAM_BLEND_SMOOTHSTEP: UInt8 = 2
+comptime SEQ_CAM_BLEND_EASE_IN: UInt8 = 3
+comptime SEQ_CAM_BLEND_EASE_OUT: UInt8 = 4
+comptime SEQ_CAM_BLEND_CUBIC_IN_OUT: UInt8 = 5
+
+
+def _parse_seq_blend_curve(doc_kind: Int, int_val: Int, str_val: String) -> UInt8:
+    if doc_kind == 3:
+        if str_val == "cut" or str_val == "step":
+            return SEQ_CAM_BLEND_CUT
+        if str_val == "linear":
+            return SEQ_CAM_BLEND_LINEAR
+        if str_val == "ease_in":
+            return SEQ_CAM_BLEND_EASE_IN
+        if str_val == "ease_out":
+            return SEQ_CAM_BLEND_EASE_OUT
+        if str_val == "cubic_in_out" or str_val == "ease_in_out":
+            return SEQ_CAM_BLEND_CUBIC_IN_OUT
+        return SEQ_CAM_BLEND_SMOOTHSTEP
+    var clamped = max(0, min(5, int_val))
+    return UInt8(clamped)
+
 
 @always_inline
 def _seq_hermite(p0: Float32, p1: Float32, m0: Float32, m1: Float32, t: Float32) -> Float32:
@@ -94,6 +118,10 @@ struct SequenceKeyframe(Copyable, Movable):
     var fov_deg: Float32
     var interp: Int
     var label: String
+    var blend_sec: Float32
+    var blend_curve: UInt8
+    var priority: Int
+    var target_vcam_id: Int
 
     def __init__(
         out self,
@@ -110,6 +138,10 @@ struct SequenceKeyframe(Copyable, Movable):
         rot_x: Float32 = 0.0,
         rot_y: Float32 = 0.0,
         rot_z: Float32 = 0.0,
+        blend_sec: Float32 = 0.0,
+        blend_curve: UInt8 = SEQ_CAM_BLEND_SMOOTHSTEP,
+        priority: Int = 1000,
+        target_vcam_id: Int = -1,
     ):
         self.time_sec = max(Float32(0.0), time_sec)
         self.v0 = v0
@@ -124,6 +156,10 @@ struct SequenceKeyframe(Copyable, Movable):
         self.fov_deg = fov_deg
         self.interp = interp
         self.label = label
+        self.blend_sec = max(Float32(0.0), blend_sec) if isfinite(blend_sec) else Float32(0.0)
+        self.blend_curve = blend_curve
+        self.priority = priority
+        self.target_vcam_id = target_vcam_id
 
     def __init__(out self, *, copy: Self):
         self.time_sec = copy.time_sec
@@ -139,6 +175,10 @@ struct SequenceKeyframe(Copyable, Movable):
         self.fov_deg = copy.fov_deg
         self.interp = copy.interp
         self.label = copy.label
+        self.blend_sec = copy.blend_sec
+        self.blend_curve = copy.blend_curve
+        self.priority = copy.priority
+        self.target_vcam_id = copy.target_vcam_id
 
 
 struct SequenceTrack(Copyable, Movable):
@@ -253,8 +293,23 @@ struct SequenceAsset(Copyable, Movable):
                         var fov = Float32(doc.number(doc.object_get(kn, "fov"), 52.0))
                         var interp = doc.integer(doc.object_get(kn, "interp"), SEQ_INTERP_LINEAR)
                         var lbl = doc.text(doc.object_get(kn, "label"), "")
+                        var b_sec = Float32(doc.number(doc.object_get(kn, "blend_sec"), 0.0))
+                        var bc_node = doc.object_get(kn, "blend_curve")
+                        var b_curve = SEQ_CAM_BLEND_SMOOTHSTEP
+                        if bc_node >= 0:
+                            var bck = doc.nodes[bc_node].kind
+                            b_curve = _parse_seq_blend_curve(
+                                bck,
+                                doc.integer(bc_node, Int(SEQ_CAM_BLEND_SMOOTHSTEP)),
+                                doc.text(bc_node, "smoothstep"),
+                            )
+                        var prio = doc.integer(doc.object_get(kn, "priority"), 1000)
+                        var tvcam = doc.integer(doc.object_get(kn, "target_vcam_id"), -1)
                         tr.add_keyframe_sorted(
-                            SequenceKeyframe(t_val, v0, v1, v2, v3, v4, v5, fov, interp, lbl, rx, ry, rz)
+                            SequenceKeyframe(
+                                t_val, v0, v1, v2, v3, v4, v5, fov, interp, lbl, rx, ry, rz,
+                                b_sec, b_curve, prio, tvcam,
+                            )
                         )
                 out.tracks.append(tr^)
         return out^
@@ -295,7 +350,9 @@ struct SequencePlayerComponent(Component, Copyable, Movable):
     var cam_target: Vec3
     var cam_fov_deg: Float32
     var cam_blend_sec: Float32
+    var cam_blend_curve: UInt8
     var cam_priority: Int
+    var cam_target_vcam_id: Int
     # Evaluated scalar curve outputs (from `SEQ_TRACK_FLOAT_CURVE`)
     var curve_names: List[String]
     var curve_values: List[Float32]
@@ -321,7 +378,9 @@ struct SequencePlayerComponent(Component, Copyable, Movable):
         self.cam_target = Vec3()
         self.cam_fov_deg = Float32(52.0)
         self.cam_blend_sec = Float32(0.0)
+        self.cam_blend_curve = SEQ_CAM_BLEND_SMOOTHSTEP
         self.cam_priority = 1000
+        self.cam_target_vcam_id = -1
         self.curve_names = List[String]()
         self.curve_values = List[Float32]()
         self.bound_track_ids = List[Int]()
@@ -339,7 +398,9 @@ struct SequencePlayerComponent(Component, Copyable, Movable):
         self.cam_target = copy.cam_target
         self.cam_fov_deg = copy.cam_fov_deg
         self.cam_blend_sec = copy.cam_blend_sec
+        self.cam_blend_curve = copy.cam_blend_curve
         self.cam_priority = copy.cam_priority
+        self.cam_target_vcam_id = copy.cam_target_vcam_id
         self.curve_names = copy.curve_names.copy()
         self.curve_values = copy.curve_values.copy()
         self.bound_track_ids = copy.bound_track_ids.copy()
@@ -472,6 +533,10 @@ def _sys_sequence_player_update(
                     a.v5 + (b.v5 - a.v5) * s,
                 )
                 sp.cam_fov_deg = a.fov_deg + (b.fov_deg - a.fov_deg) * s
+                sp.cam_blend_sec = a.blend_sec
+                sp.cam_blend_curve = a.blend_curve
+                sp.cam_priority = a.priority
+                sp.cam_target_vcam_id = a.target_vcam_id
             elif tr.kind == SEQ_TRACK_ENTITY_TRS:
                 var target = sp._resolve_target_entity(owner, tr.target_entity_id)
                 var lt_opt = world.get_ptr_mut[LocalTransform](target)

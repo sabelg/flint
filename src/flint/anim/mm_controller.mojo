@@ -549,8 +549,22 @@ struct MmController(Copyable, Movable):
         _ = kcc.move_and_slide(world, Vec3(move.x, 0, move.z), dt)
         var foot = kcc.foot_position()
         self.sim_position = foot
-        kcc.yaw = mm_quat_yaw(self.sim_rotation) * _RAD2DEG
         mm_simple_spring_quat(self.sim_rotation, self.sim_angular_velocity, self.desired_rotation, self.cfg.rotation_halflife, dt)
+        kcc.yaw = mm_quat_yaw(self.sim_rotation) * _RAD2DEG
+        self._adjust(dt)
+
+    def update_kcc(mut self, inp: MmInput, kcc: CharacterController, dt: Float32 = 1.0 / 60.0):
+        """One tick clamped to an already-stepped ECS `CharacterController`: synchronizes
+        `sim_position`/`sim_velocity`/`sim_rotation` to the live KCC foot point and facing
+        without double-stepping physics."""
+        self._animate(inp, dt)
+        self.sim_position = kcc.foot_position()
+        self.sim_velocity = Vec3(kcc.velocity.x, Float32(0.0), kcc.velocity.z)
+        self.sim_acceleration = Vec3()
+        mm_simple_spring_quat(self.sim_rotation, self.sim_angular_velocity, self.desired_rotation, self.cfg.rotation_halflife, dt)
+        var kcc_rot = mm_yaw_quat(kcc.yaw / _RAD2DEG)
+        if self.cfg.clamping:
+            self.sim_rotation = _clamp_rotation(self.sim_rotation, kcc_rot, self.cfg.clamp_max_angle)
         self._adjust(dt)
 
     def update_from_input(mut self, imap: InputMap, camera_azimuth: Float32 = 0, dt: Float32 = 1.0 / 60.0):

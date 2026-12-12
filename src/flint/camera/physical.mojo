@@ -227,3 +227,64 @@ struct PhysicalCameraModel(Copyable, ImplicitlyCopyable, Movable):
         """Cat's-eye / optical vignetting fades as the lens is stopped down; gone ~2 stops below wide open."""
         var stops_down = log2(max(Float32(1.0), self.fstop / self.max_aperture_fstop)) * Float32(2.0)
         return max(Float32(0.0), Float32(1.0) - stops_down * Float32(0.5))
+
+
+@fieldwise_init
+struct CameraOpticsPacket(Copyable, ImplicitlyCopyable, Movable):
+    """Extracted immutable physical-camera optical packet synced from `CameraBrain.lens`
+    directly into `RenderCameraPacket.optics` each frame (driving DoF CoC, vignette, shutter, exposure)."""
+    var use_physical_lens: Bool
+    var focal_length_mm: Float32
+    var aperture_fstop: Float32
+    var focus_distance_m: Float32
+    var shutter_speed_s: Float32
+    var iso: Float32
+    var sensor_width_mm: Float32
+    var sensor_height_mm: Float32
+    var exposure_scale: Float32
+    var coc_scale_mm: Float32
+    var vignette_intensity: Float32
+    var shutter_angle_deg: Float32
+    var hyperfocal_m: Float32
+    var near_focus_m: Float32
+    var far_focus_m: Float32
+
+    def __init__(out self):
+        self.use_physical_lens = False
+        self.focal_length_mm = 35.0
+        self.aperture_fstop = 2.8
+        self.focus_distance_m = 5.0
+        self.shutter_speed_s = Float32(1.0 / 60.0)
+        self.iso = 100.0
+        self.sensor_width_mm = 36.0
+        self.sensor_height_mm = 24.0
+        self.exposure_scale = 1.0
+        self.coc_scale_mm = 0.03
+        self.vignette_intensity = 0.0
+        self.shutter_angle_deg = 180.0
+        self.hyperfocal_m = 14.5
+        self.near_focus_m = 3.7
+        self.far_focus_m = 7.6
+
+    @staticmethod
+    def from_lens(
+        lens: PhysicalCameraModel, enabled: Bool, frame_dt_s: Float32 = Float32(1.0 / 60.0)
+    ) -> Self:
+        var dof = lens.depth_of_field_limits_m()
+        return Self(
+            use_physical_lens=enabled,
+            focal_length_mm=lens.focal_length_mm,
+            aperture_fstop=lens.fstop,
+            focus_distance_m=lens.focus_distance_m,
+            shutter_speed_s=lens.shutter_s,
+            iso=lens.iso,
+            sensor_width_mm=lens.sensor_width_mm,
+            sensor_height_mm=lens.sensor_height_mm,
+            exposure_scale=lens.exposure_scale(),
+            coc_scale_mm=lens.acceptable_coc_mm(),
+            vignette_intensity=lens.optical_vignette_strength(),
+            shutter_angle_deg=lens.shutter_angle_deg(max(Float32(1.0 / 240.0), frame_dt_s)),
+            hyperfocal_m=lens.hyperfocal_distance_m(),
+            near_focus_m=dof[0],
+            far_focus_m=dof[1],
+        )

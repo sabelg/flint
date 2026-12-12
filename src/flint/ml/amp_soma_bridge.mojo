@@ -553,6 +553,154 @@ def extract_v2_amp_3dof_transitions_from_take(
     return out^
 
 
+def _encode_3dof_obs_from_clip_poses(
+    clip: MbClip,
+    frame_idx: Int,
+    p0: List[MbXform],
+    p1: List[MbXform],
+    dt: Float32,
+    jmap: List[Int],
+    lf_idx: Int,
+    rf_idx: Int,
+    lh_idx: Int,
+    rh_idx: Int,
+    mut out: List[Float32],
+    offset: Int,
+):
+    """Pack one heading-local 108-dim full 3-DOF AMP observation from `MbClip` poses
+    (`11 root + 45 rotvec + 45 angvel + 7 aux`), matching `_encode_3dof_obs_from_take_frames` 1:1."""
+    var inv_dt = Float32(1.0) / max(Float32(1.0e-3), dt)
+    var wp0 = world_pose(clip.skeleton, p0, MbXform.identity())
+    var wp1 = world_pose(clip.skeleton, p1, MbXform.identity())
+    var r0 = wp0[0].p if len(wp0) > 0 else MbVec3(0.0, 0.94, 0.0)
+    var r1 = wp1[0].p if len(wp1) > 0 else r0
+    var vel_w = Vec3((r1.x - r0.x) * inv_dt, (r1.y - r0.y) * inv_dt, (r1.z - r0.z) * inv_dt)
+    var mq0 = wp0[0].q if len(wp0) > 0 else MbQuat.identity()
+    var mq1 = wp1[0].q if len(wp1) > 0 else mq0
+    var rq0 = _normalize_q(Quat(mq0.x, mq0.y, mq0.z, mq0.w))
+    var rq1 = _normalize_q(Quat(mq1.x, mq1.y, mq1.z, mq1.w))
+
+    var q_inv_yaw = _inv_heading_quat(rq0)
+    var vel_l = q_inv_yaw.rotate(vel_w)
+    var rq_l = _canonical_hemisphere(q_inv_yaw.multiply(rq0))
+    var aw_l = q_inv_yaw.rotate(_quat_world_angvel(rq0, rq1, inv_dt))
+
+    # 11 root channels
+    out[offset + 0] = _clamp_f(r0.y, Float32(0.2), Float32(2.2))
+    out[offset + 1] = _clamp_f(vel_l.x * Float32(0.25), Float32(-4.0), Float32(4.0))
+    out[offset + 2] = _clamp_f(vel_l.y * Float32(0.25), Float32(-4.0), Float32(4.0))
+    out[offset + 3] = _clamp_f(vel_l.z * Float32(0.25), Float32(-4.0), Float32(4.0))
+    out[offset + 4] = rq_l.x
+    out[offset + 5] = rq_l.y
+    out[offset + 6] = rq_l.z
+    out[offset + 7] = rq_l.w
+    out[offset + 8] = _clamp_f(aw_l.x * Float32(0.2), Float32(-4.0), Float32(4.0))
+    out[offset + 9] = _clamp_f(aw_l.y * Float32(0.2), Float32(-4.0), Float32(4.0))
+    out[offset + 10] = _clamp_f(aw_l.z * Float32(0.2), Float32(-4.0), Float32(4.0))
+
+    # 45 rotvec + 45 angvel channels across 15 articulated limbs
+    var base_q = offset + 11
+    var base_w = offset + 11 + GYM_V2_NUM_LIMBS * 3
+    for j in range(GYM_V2_NUM_LIMBS):
+        var sj = jmap[j]
+        var rv = Vec3()
+        var wv = Vec3()
+        if j == 0:
+            rv = _quat_log_vec(rq_l)
+            wv = aw_l
+        elif sj < len(p0):
+            var q0_raw = Quat(p0[sj].q.x, p0[sj].q.y, p0[sj].q.z, p0[sj].q.w)
+            rv = _quat_log_vec(_canonical_hemisphere(q0_raw))
+            if sj < len(p1):
+                var q1_raw = Quat(p1[sj].q.x, p1[sj].q.y, p1[sj].q.z, p1[sj].q.w)
+                wv = _quat_local_angvel(q0_raw, q1_raw, inv_dt)
+        out[base_q + j * 3 + 0] = _clamp_f(rv.x, Float32(-3.15), Float32(3.15))
+        out[base_q + j * 3 + 1] = _clamp_f(rv.y, Float32(-3.15), Float32(3.15))
+        out[base_q + j * 3 + 2] = _clamp_f(rv.z, Float32(-3.15), Float32(3.15))
+        out[base_w + j * 3 + 0] = _clamp_f(wv.x * Float32(0.1), Float32(-4.0), Float32(4.0))
+        out[base_w + j * 3 + 1] = _clamp_f(wv.y * Float32(0.1), Float32(-4.0), Float32(4.0))
+        out[base_w + j * 3 + 2] = _clamp_f(wv.z * Float32(0.1), Float32(-4.0), Float32(4.0))
+
+    # 7 aux channels (4 contacts + forward speed + upright + bias 1.0)
+    var lf_c: Bool
+    if frame_idx >= 0 and frame_idx < len(clip.left_foot_contacts):
+        lf_c = clip.left_foot_contacts[frame_idx]
+    else:
+        var lfy = wp0[lf_idx].p.y if (lf_idx >= 0 and lf_idx < len(wp0)) else Float32(1.0)
+        lf_c = lfy <= Float32(0.12)
+    var rf_c: Bool
+    if frame_idx >= 0 and frame_idx < len(clip.right_foot_contacts):
+        rf_c = clip.right_foot_contacts[frame_idx]
+    else:
+        var rfy = wp0[rf_idx].p.y if (rf_idx >= 0 and rf_idx < len(wp0)) else Float32(1.0)
+        rf_c = rfy <= Float32(0.12)
+    var lh_c: Bool
+    if frame_idx >= 0 and frame_idx < len(clip.left_hand_contacts):
+        lh_c = clip.left_hand_contacts[frame_idx]
+    else:
+        var lhy = wp0[lh_idx].p.y if (lh_idx >= 0 and lh_idx < len(wp0)) else Float32(1.0)
+        lh_c = lhy <= Float32(0.15)
+    var rh_c: Bool
+    if frame_idx >= 0 and frame_idx < len(clip.right_hand_contacts):
+        rh_c = clip.right_hand_contacts[frame_idx]
+    else:
+        var rhy = wp0[rh_idx].p.y if (rh_idx >= 0 and rh_idx < len(wp0)) else Float32(1.0)
+        rh_c = rhy <= Float32(0.15)
+
+    var tail = offset + 11 + GYM_V2_NUM_LIMBS * 6
+    out[tail + 0] = Float32(1.0) if lf_c else Float32(0.0)
+    out[tail + 1] = Float32(1.0) if rf_c else Float32(0.0)
+    out[tail + 2] = Float32(1.0) if lh_c else Float32(0.0)
+    out[tail + 3] = Float32(1.0) if rh_c else Float32(0.0)
+    var fwd_spd = sqrt(vel_l.x * vel_l.x + vel_l.z * vel_l.z)
+    var upright = _clamp_f(Float32(1.0) - Float32(2.0) * (rq_l.x * rq_l.x + rq_l.z * rq_l.z), Float32(0.0), Float32(1.0))
+    out[tail + 4] = _clamp_f(fwd_spd * Float32(0.25), Float32(0.0), Float32(4.0))
+    out[tail + 5] = upright
+    out[tail + 6] = Float32(1.0)
+
+
+def extract_v2_amp_3dof_transitions_from_clip(
+    clip: MbClip,
+    stride: Int = 1,
+) -> List[Float32]:
+    """Extract heading-local 108-dim full 3-DOF AMP `(s_t, s_{t+1})` transitions from `MbClip`."""
+    var nf = clip.num_frames()
+    var step = max(1, stride)
+    if nf < 3:
+        return List[Float32]()
+    var dt = (Float32(1.0) / clip.sample_rate) if clip.sample_rate > Float32(0.0) else Float32(1.0 / 30.0)
+    var jmap = _resolve_clip_15_indices(clip)
+    var lf = clip.skeleton.joint_index("LeftFoot")
+    var rf = clip.skeleton.joint_index("RightFoot")
+    var lh = clip.skeleton.joint_index("LeftHand")
+    var rh = clip.skeleton.joint_index("RightHand")
+    var n_trans = (nf - 2) // step
+    if n_trans <= 0:
+        return List[Float32]()
+    var out = List[Float32](length=n_trans * 2 * GYM_V2_3DOF_OBS_DIM, fill=Float32(0.0))
+    for i in range(n_trans):
+        var f_idx = i * step
+        var base = i * 2 * GYM_V2_3DOF_OBS_DIM
+        _encode_3dof_obs_from_clip_poses(
+            clip, f_idx, clip.frames[f_idx], clip.frames[f_idx + 1], dt, jmap, lf, rf, lh, rh, out, base
+        )
+        _encode_3dof_obs_from_clip_poses(
+            clip,
+            f_idx + 1,
+            clip.frames[f_idx + 1],
+            clip.frames[min(nf - 1, f_idx + 2)],
+            dt,
+            jmap,
+            lf,
+            rf,
+            lh,
+            rh,
+            out,
+            base + GYM_V2_3DOF_OBS_DIM,
+        )
+    return out^
+
+
 struct AmpSomaBridge(Copyable, Movable):
     """High-level bridge ingesting `rgbmocap` / `gemx` / `motionbricks` SOMA clips into `FlintGym v2` AMP."""
 
@@ -594,6 +742,17 @@ struct AmpSomaBridge(Copyable, Movable):
         b.fps = clip.sample_rate
         b.transitions = extract_v2_amp_transitions_from_clip(clip, stride)
         b.num_transitions = len(b.transitions) // (2 * GYM_V2_OBS_DIM)
+        return b^
+
+    @staticmethod
+    def from_mb_clip_3dof(clip: MbClip, name: String = "soma_clip", stride: Int = 1) -> AmpSomaBridge:
+        """Extract heading-local 108-dim 3-DOF AMP transitions (`11 root + 45 rotvec + 45 angvel + 7 aux`)
+        from an `MbClip` (MotionBricks / Kimodo / GEM-X)."""
+        var b = AmpSomaBridge(GYM_V2_3DOF_OBS_DIM)
+        b.source_name = name
+        b.fps = clip.sample_rate
+        b.transitions = extract_v2_amp_3dof_transitions_from_clip(clip, stride)
+        b.num_transitions = len(b.transitions) // (2 * GYM_V2_3DOF_OBS_DIM)
         return b^
 
     def upload_to_trainer(self, mut trainer: GpuPpoAmpTrainer) raises -> Int:

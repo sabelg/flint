@@ -272,12 +272,25 @@ struct _TrackedRagdollSync(Copyable, ImplicitlyCopyable, Movable):
 
 
 struct AnimSyncStateResource(Resource, Movable):
-    """Tracks active ECS entity <-> `PhysicsWorld` ragdoll slot bindings for cleanup."""
+    """Tracks active ECS entity <-> `PhysicsWorld` ragdoll slot bindings for cleanup and caches
+    reusable zero-allocation IK & `.flrig` constraint scratch buffers."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.anim.AnimSyncStateResource")
     var tracked_ragdolls: List[_TrackedRagdollSync]
+    var grip_solver: FullBodyIkSolver
+    var flrig_pos: List[Vec3]
+    var flrig_orig: List[Vec3]
+    var flrig_ang: List[Float32]
+    var flrig_pin: List[Bool]
+    var flrig_rcs: List[RigConstraint]
 
     def __init__(out self):
         self.tracked_ragdolls = List[_TrackedRagdollSync]()
+        self.grip_solver = FullBodyIkSolver(0)
+        self.flrig_pos = List[Vec3]()
+        self.flrig_orig = List[Vec3]()
+        self.flrig_ang = List[Float32]()
+        self.flrig_pin = List[Bool]()
+        self.flrig_rcs = List[RigConstraint]()
 
     def record_ragdoll(mut self, entity: Entity, slot: Int):
         var bits = entity.to_bits()
@@ -1355,7 +1368,7 @@ struct FullBodyIkComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "FullBodyIkComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("AFBK")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var solver: FullBodyIkSolver
     var effectors: List[IkEffectorTarget]
@@ -1432,10 +1445,10 @@ struct FullBodyIkComponent(SerializableComponent):
             out.boolean(ef.has_pole)
             out.vec3(ef.pole_pos)
             out.f32(ef.pole_weight)
+            out.integer(ef.priority)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        _ = version
         var en = reader.boolean()
         var mi = reader.integer()
         var tol = reader.f32()
@@ -1485,6 +1498,7 @@ struct FullBodyIkComponent(SerializableComponent):
                 has_pole=reader.boolean(),
                 pole_pos=reader.vec3(),
                 pole_weight=reader.f32(),
+                priority=reader.integer() if version >= 2 else 0,
             )
             out.effectors.append(ef)
         if reader.failed:
@@ -1492,6 +1506,28 @@ struct FullBodyIkComponent(SerializableComponent):
         return out^
 
     def write_json(self) -> String:
+        var lims = String("[")
+        for i in range(len(self.solver.joint_limits)):
+            if i > 0:
+                lims += ", "
+            ref jl = self.solver.joint_limits[i]
+            lims += (
+                "{\"bone_node\": " + String(jl.bone_node)
+                + ", \"twist_axis\": " + _vec3_json(jl.twist_axis)
+                + ", \"swing_x_rad\": " + _f32_s(jl.swing_x_rad)
+                + ", \"swing_z_rad\": " + _f32_s(jl.swing_z_rad)
+                + ", \"twist_min_rad\": " + _f32_s(jl.twist_min_rad)
+                + ", \"twist_max_rad\": " + _f32_s(jl.twist_max_rad)
+                + ", \"stiffness\": " + _f32_s(jl.stiffness)
+                + ", \"rest_rot\": " + _quat_json(jl.rest_rot)
+                + ", \"mass_weight\": " + _f32_s(jl.mass_weight)
+                + ", \"is_hinge\": " + ("true" if jl.is_hinge else "false")
+                + ", \"hinge_axis\": " + _vec3_json(jl.hinge_axis)
+                + ", \"hinge_min_rad\": " + _f32_s(jl.hinge_min_rad)
+                + ", \"hinge_max_rad\": " + _f32_s(jl.hinge_max_rad)
+                + "}"
+            )
+        lims += "]"
         var effs = String("[")
         for i in range(len(self.effectors)):
             if i > 0:
@@ -1504,10 +1540,14 @@ struct FullBodyIkComponent(SerializableComponent):
                 + ", \"pos_weight\": " + _f32_s(ef.pos_weight)
                 + ", \"target_rot\": " + _quat_json(ef.target_rot)
                 + ", \"rot_weight\": " + _f32_s(ef.rot_weight)
+                + ", \"look_axis_local\": " + _vec3_json(ef.look_axis_local)
+                + ", \"look_target\": " + _vec3_json(ef.look_target)
+                + ", \"look_weight\": " + _f32_s(ef.look_weight)
                 + ", \"is_foot\": " + ("true" if ef.is_foot else "false")
                 + ", \"has_pole\": " + ("true" if ef.has_pole else "false")
                 + ", \"pole_pos\": " + _vec3_json(ef.pole_pos)
                 + ", \"pole_weight\": " + _f32_s(ef.pole_weight)
+                + ", \"priority\": " + String(ef.priority)
                 + "}"
             )
         effs += "]"
@@ -1518,7 +1558,11 @@ struct FullBodyIkComponent(SerializableComponent):
             + ", \"tol\": " + _f32_s(self.tol)
             + ", \"com_target\": " + _vec3_json(self.solver.com_target)
             + ", \"com_weight\": " + _f32_s(self.solver.com_weight)
+            + ", \"pelvis_pull_gain\": " + _f32_s(self.solver.pelvis_pull_gain)
+            + ", \"max_pelvis_shift_m\": " + _f32_s(self.solver.max_pelvis_shift_m)
             + ", \"damping\": " + _f32_s(self.solver.damping)
+            + ", \"max_step_rad\": " + _f32_s(self.solver.max_step_rad)
+            + ", \"joint_limits\": " + lims
             + ", \"effectors\": " + effs
             + "}"
         )
@@ -1532,31 +1576,62 @@ struct FullBodyIkComponent(SerializableComponent):
         var out = Self(pn, mi, tol, en)
         out.solver.com_target = _read_vec3_json(doc, doc.object_get(node, "com_target"), Vec3())
         out.solver.com_weight = Float32(doc.number(doc.object_get(node, "com_weight"), 0.0))
+        out.solver.pelvis_pull_gain = Float32(doc.number(doc.object_get(node, "pelvis_pull_gain"), 0.25))
+        out.solver.max_pelvis_shift_m = Float32(doc.number(doc.object_get(node, "max_pelvis_shift_m"), 0.35))
         out.solver.damping = Float32(doc.number(doc.object_get(node, "damping"), 0.18))
+        out.solver.max_step_rad = Float32(doc.number(doc.object_get(node, "max_step_rad"), 0.30))
+        var lnode = doc.object_get(node, "joint_limits")
+        if lnode >= 0:
+            for i in range(min(4096, doc.array_size(lnode))):
+                var it = doc.at(lnode, i)
+                var jl = JointConeLimit(
+                    bone_node=doc.integer(doc.object_get(it, "bone_node"), -1),
+                    twist_axis=_read_vec3_json(doc, doc.object_get(it, "twist_axis"), Vec3(0.0, 1.0, 0.0)),
+                    swing_x_rad=Float32(doc.number(doc.object_get(it, "swing_x_rad"), 1.13)),
+                    swing_z_rad=Float32(doc.number(doc.object_get(it, "swing_z_rad"), 1.13)),
+                    twist_min_rad=Float32(doc.number(doc.object_get(it, "twist_min_rad"), -0.78)),
+                    twist_max_rad=Float32(doc.number(doc.object_get(it, "twist_max_rad"), 0.78)),
+                    stiffness=Float32(doc.number(doc.object_get(it, "stiffness"), 0.15)),
+                    rest_rot=_read_quat_json(doc, doc.object_get(it, "rest_rot")),
+                    mass_weight=Float32(doc.number(doc.object_get(it, "mass_weight"), 1.0)),
+                    is_hinge=doc.boolean(doc.object_get(it, "is_hinge"), False),
+                    hinge_axis=_read_vec3_json(doc, doc.object_get(it, "hinge_axis"), Vec3(1.0, 0.0, 0.0)),
+                    hinge_min_rad=Float32(doc.number(doc.object_get(it, "hinge_min_rad"), 0.0)),
+                    hinge_max_rad=Float32(doc.number(doc.object_get(it, "hinge_max_rad"), 2.6)),
+                )
+                out.solver.add_joint_limit(jl)
         var enode = doc.object_get(node, "effectors")
         if enode >= 0:
             for i in range(min(256, doc.array_size(enode))):
                 var it = doc.at(enode, i)
-                var ef = IkEffectorTarget.position_rot(
+                var ef = IkEffectorTarget(
                     bone_node=doc.integer(doc.object_get(it, "bone_node"), -1),
-                    target_pos=_read_vec3_json(doc, doc.object_get(it, "target_pos"), Vec3()),
-                    target_rot=_read_quat_json(doc, doc.object_get(it, "target_rot")),
-                    pos_weight=Float32(doc.number(doc.object_get(it, "pos_weight"), 1.0)),
-                    rot_weight=Float32(doc.number(doc.object_get(it, "rot_weight"), 0.0)),
                     chain_root_node=doc.integer(doc.object_get(it, "chain_root_node"), -1),
+                    target_pos=_read_vec3_json(doc, doc.object_get(it, "target_pos"), Vec3()),
+                    pos_weight=Float32(doc.number(doc.object_get(it, "pos_weight"), 1.0)),
+                    target_rot=_read_quat_json(doc, doc.object_get(it, "target_rot")),
+                    rot_weight=Float32(doc.number(doc.object_get(it, "rot_weight"), 0.0)),
+                    look_axis_local=_read_vec3_json(doc, doc.object_get(it, "look_axis_local"), Vec3(0.0, 0.0, 1.0)),
+                    look_target=_read_vec3_json(doc, doc.object_get(it, "look_target"), Vec3()),
+                    look_weight=Float32(doc.number(doc.object_get(it, "look_weight"), 0.0)),
                     is_foot=doc.boolean(doc.object_get(it, "is_foot"), False),
                     has_pole=doc.boolean(doc.object_get(it, "has_pole"), False),
                     pole_pos=_read_vec3_json(doc, doc.object_get(it, "pole_pos"), Vec3()),
                     pole_weight=Float32(doc.number(doc.object_get(it, "pole_weight"), 0.35)),
+                    priority=doc.integer(doc.object_get(it, "priority"), 0),
                 )
                 out.effectors.append(ef)
         return out^
 
 
-struct TwoHandGripComponent(Component, Copyable, Movable):
+struct TwoHandGripComponent(SerializableComponent, ImplicitlyCopyable):
     """Per-entity two-hand prop/weapon grip IK evaluated in `STAGE_UPDATE`."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.TwoHandGripComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "TwoHandGripComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("A2HG")
+    comptime SCHEMA_VERSION: Int = 1
+
     var dominant_hand_node: Int
     var off_shoulder_node: Int
     var off_elbow_node: Int
@@ -1566,6 +1641,7 @@ struct TwoHandGripComponent(Component, Copyable, Movable):
     var off_elbow_pole: Vec3
     var weight: Float32
     var enabled: Bool
+    var dominant_chain_root: Int
 
     def __init__(
         out self,
@@ -1578,6 +1654,7 @@ struct TwoHandGripComponent(Component, Copyable, Movable):
         off_elbow_pole: Vec3 = Vec3(-0.3, -0.2, 0.2),
         weight: Float32 = 1.0,
         enabled: Bool = True,
+        dominant_chain_root: Int = -1,
     ):
         self.dominant_hand_node = dominant_hand_node
         self.off_shoulder_node = off_shoulder_node
@@ -1588,12 +1665,76 @@ struct TwoHandGripComponent(Component, Copyable, Movable):
         self.off_elbow_pole = off_elbow_pole
         self.weight = weight
         self.enabled = enabled
+        self.dominant_chain_root = dominant_chain_root
+
+    def write_bin(self, mut out: BlobWriter):
+        out.integer(self.dominant_hand_node)
+        out.integer(self.off_shoulder_node)
+        out.integer(self.off_elbow_node)
+        out.integer(self.off_hand_node)
+        out.vec3(self.foregrip_local_offset)
+        out.quat(self.foregrip_local_rot)
+        out.vec3(self.off_elbow_pole)
+        out.f32(self.weight)
+        out.boolean(self.enabled)
+        out.integer(self.dominant_chain_root)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var dh = reader.integer()
+        var os = reader.integer()
+        var oe = reader.integer()
+        var oh = reader.integer()
+        var foff = reader.vec3()
+        var frot = reader.quat()
+        var pole = reader.vec3()
+        var w = reader.f32()
+        var en = reader.boolean()
+        var droot = reader.integer()
+        if reader.failed:
+            raise Error("TwoHandGripComponent: truncated blob")
+        return Self(dh, os, oe, oh, foff, frot, pole, w, en, droot)
+
+    def write_json(self) -> String:
+        return (
+            "{\"dominant_hand_node\": " + String(self.dominant_hand_node)
+            + ", \"off_shoulder_node\": " + String(self.off_shoulder_node)
+            + ", \"off_elbow_node\": " + String(self.off_elbow_node)
+            + ", \"off_hand_node\": " + String(self.off_hand_node)
+            + ", \"foregrip_local_offset\": " + _vec3_json(self.foregrip_local_offset)
+            + ", \"foregrip_local_rot\": " + _quat_json(self.foregrip_local_rot)
+            + ", \"off_elbow_pole\": " + _vec3_json(self.off_elbow_pole)
+            + ", \"weight\": " + _f32_s(self.weight)
+            + ", \"enabled\": " + ("true" if self.enabled else "false")
+            + ", \"dominant_chain_root\": " + String(self.dominant_chain_root)
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        return Self(
+            dominant_hand_node=doc.integer(doc.object_get(node, "dominant_hand_node"), -1),
+            off_shoulder_node=doc.integer(doc.object_get(node, "off_shoulder_node"), -1),
+            off_elbow_node=doc.integer(doc.object_get(node, "off_elbow_node"), -1),
+            off_hand_node=doc.integer(doc.object_get(node, "off_hand_node"), -1),
+            foregrip_local_offset=_read_vec3_json(doc, doc.object_get(node, "foregrip_local_offset"), Vec3(0.0, 0.0, 0.28)),
+            foregrip_local_rot=_read_quat_json(doc, doc.object_get(node, "foregrip_local_rot")),
+            off_elbow_pole=_read_vec3_json(doc, doc.object_get(node, "off_elbow_pole"), Vec3(-0.3, -0.2, 0.2)),
+            weight=Float32(doc.number(doc.object_get(node, "weight"), 1.0)),
+            enabled=doc.boolean(doc.object_get(node, "enabled"), True),
+            dominant_chain_root=doc.integer(doc.object_get(node, "dominant_chain_root"), -1),
+        )
 
 
-struct FourBarLinkageComponent(Component, Copyable, Movable):
+struct FourBarLinkageComponent(SerializableComponent, ImplicitlyCopyable):
     """Per-entity closed-loop 4-bar Freudenstein linkage driver evaluated in `STAGE_UPDATE`."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.FourBarLinkageComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "FourBarLinkageComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("A4BL")
+    comptime SCHEMA_VERSION: Int = 1
+
     var driver: FourBarLinkageDriver
     var crank_angle: Float32
     var enabled: Bool
@@ -1608,11 +1749,85 @@ struct FourBarLinkageComponent(Component, Copyable, Movable):
         self.crank_angle = crank_angle
         self.enabled = enabled
 
+    def write_bin(self, mut out: BlobWriter):
+        out.integer(self.driver.crank_node)
+        out.integer(self.driver.coupler_node)
+        out.integer(self.driver.rocker_node)
+        out.vec3(self.driver.ground_a)
+        out.vec3(self.driver.ground_d)
+        out.f32(self.driver.len_crank_ab)
+        out.f32(self.driver.len_coupler_bc)
+        out.f32(self.driver.len_rocker_cd)
+        out.vec3(self.driver.plane_normal)
+        out.f32(self.driver.sign_branch)
+        out.f32(self.crank_angle)
+        out.boolean(self.enabled)
 
-struct DigitigradeLegComponent(Component, Copyable, Movable):
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var cn = reader.integer()
+        var pn = reader.integer()
+        var rn = reader.integer()
+        var ga = reader.vec3()
+        var gd = reader.vec3()
+        var lab = reader.f32()
+        var lbc = reader.f32()
+        var lcd = reader.f32()
+        var nrm = reader.vec3()
+        var sb = reader.f32()
+        var ang = reader.f32()
+        var en = reader.boolean()
+        if reader.failed:
+            raise Error("FourBarLinkageComponent: truncated blob")
+        return Self(FourBarLinkageDriver(cn, pn, rn, ga, gd, lab, lbc, lcd, nrm, sb), ang, en)
+
+    def write_json(self) -> String:
+        return (
+            "{\"crank_node\": " + String(self.driver.crank_node)
+            + ", \"coupler_node\": " + String(self.driver.coupler_node)
+            + ", \"rocker_node\": " + String(self.driver.rocker_node)
+            + ", \"ground_a\": " + _vec3_json(self.driver.ground_a)
+            + ", \"ground_d\": " + _vec3_json(self.driver.ground_d)
+            + ", \"len_crank_ab\": " + _f32_s(self.driver.len_crank_ab)
+            + ", \"len_coupler_bc\": " + _f32_s(self.driver.len_coupler_bc)
+            + ", \"len_rocker_cd\": " + _f32_s(self.driver.len_rocker_cd)
+            + ", \"plane_normal\": " + _vec3_json(self.driver.plane_normal)
+            + ", \"sign_branch\": " + _f32_s(self.driver.sign_branch)
+            + ", \"crank_angle\": " + _f32_s(self.crank_angle)
+            + ", \"enabled\": " + ("true" if self.enabled else "false")
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var drv = FourBarLinkageDriver(
+            crank_node=doc.integer(doc.object_get(node, "crank_node"), -1),
+            coupler_node=doc.integer(doc.object_get(node, "coupler_node"), -1),
+            rocker_node=doc.integer(doc.object_get(node, "rocker_node"), -1),
+            ground_a=_read_vec3_json(doc, doc.object_get(node, "ground_a"), Vec3()),
+            ground_d=_read_vec3_json(doc, doc.object_get(node, "ground_d"), Vec3(1.0, 0.0, 0.0)),
+            len_crank_ab=Float32(doc.number(doc.object_get(node, "len_crank_ab"), 0.5)),
+            len_coupler_bc=Float32(doc.number(doc.object_get(node, "len_coupler_bc"), 0.8)),
+            len_rocker_cd=Float32(doc.number(doc.object_get(node, "len_rocker_cd"), 0.6)),
+            plane_normal=_read_vec3_json(doc, doc.object_get(node, "plane_normal"), Vec3(1.0, 0.0, 0.0)),
+            sign_branch=Float32(doc.number(doc.object_get(node, "sign_branch"), 1.0)),
+        )
+        return Self(
+            drv,
+            Float32(doc.number(doc.object_get(node, "crank_angle"), 0.0)),
+            doc.boolean(doc.object_get(node, "enabled"), True),
+        )
+
+
+struct DigitigradeLegComponent(SerializableComponent):
     """Per-entity 3-bone digitigrade / reverse-knee walker IK evaluated in `STAGE_UPDATE`."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.DigitigradeLegComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "DigitigradeLegComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("ADGL")
+    comptime SCHEMA_VERSION: Int = 1
+
     var legs: List[DigitigradeLegDriver]
     var in_stance: List[Bool]
     var ground_y: Float32
@@ -1630,6 +1845,103 @@ struct DigitigradeLegComponent(Component, Copyable, Movable):
         self.ground_y = copy.ground_y
         self.enabled = copy.enabled
 
+    def write_bin(self, mut out: BlobWriter):
+        out.f32(self.ground_y)
+        out.boolean(self.enabled)
+        out.u32(UInt32(len(self.legs)))
+        for i in range(len(self.legs)):
+            ref lg = self.legs[i]
+            out.integer(lg.hip)
+            out.integer(lg.knee1)
+            out.integer(lg.ankle_rev)
+            out.integer(lg.foot)
+            out.f32(lg.foot_height)
+            out.f32(lg.crouch_bias)
+        out.u32(UInt32(len(self.in_stance)))
+        for i in range(len(self.in_stance)):
+            out.boolean(self.in_stance[i])
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var gy = reader.f32()
+        var en = reader.boolean()
+        var out = Self(gy, en)
+        var nl = Int(reader.u32())
+        if reader.failed or nl < 0 or nl > 64:
+            raise Error("DigitigradeLegComponent: invalid leg count")
+        for _ in range(nl):
+            var hip = reader.integer()
+            var k1 = reader.integer()
+            var ar = reader.integer()
+            var ft = reader.integer()
+            var fh = reader.f32()
+            var cb = reader.f32()
+            out.legs.append(DigitigradeLegDriver(hip, k1, ar, ft, fh, cb))
+        var ns = Int(reader.u32())
+        if reader.failed or ns < 0 or ns > 64:
+            raise Error("DigitigradeLegComponent: invalid stance count")
+        for _ in range(ns):
+            out.in_stance.append(reader.boolean())
+        if reader.failed:
+            raise Error("DigitigradeLegComponent: truncated blob")
+        return out^
+
+    def write_json(self) -> String:
+        var ls = String("[")
+        for i in range(len(self.legs)):
+            if i > 0:
+                ls += ", "
+            ref lg = self.legs[i]
+            ls += (
+                "{\"hip\": " + String(lg.hip)
+                + ", \"knee1\": " + String(lg.knee1)
+                + ", \"ankle_rev\": " + String(lg.ankle_rev)
+                + ", \"foot\": " + String(lg.foot)
+                + ", \"foot_height\": " + _f32_s(lg.foot_height)
+                + ", \"crouch_bias\": " + _f32_s(lg.crouch_bias)
+                + "}"
+            )
+        ls += "]"
+        var ss = String("[")
+        for i in range(len(self.in_stance)):
+            if i > 0:
+                ss += ", "
+            ss += ("true" if self.in_stance[i] else "false")
+        ss += "]"
+        return (
+            "{\"ground_y\": " + _f32_s(self.ground_y)
+            + ", \"enabled\": " + ("true" if self.enabled else "false")
+            + ", \"legs\": " + ls
+            + ", \"in_stance\": " + ss
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var gy = Float32(doc.number(doc.object_get(node, "ground_y"), 0.0))
+        var en = doc.boolean(doc.object_get(node, "enabled"), True)
+        var out = Self(gy, en)
+        var lnode = doc.object_get(node, "legs")
+        if lnode >= 0:
+            for i in range(min(64, doc.array_size(lnode))):
+                var it = doc.at(lnode, i)
+                out.legs.append(
+                    DigitigradeLegDriver(
+                        hip=doc.integer(doc.object_get(it, "hip"), -1),
+                        knee1=doc.integer(doc.object_get(it, "knee1"), -1),
+                        ankle_rev=doc.integer(doc.object_get(it, "ankle_rev"), -1),
+                        foot=doc.integer(doc.object_get(it, "foot"), -1),
+                        foot_height=Float32(doc.number(doc.object_get(it, "foot_height"), 0.08)),
+                        crouch_bias=Float32(doc.number(doc.object_get(it, "crouch_bias"), 0.5)),
+                    )
+                )
+        var snode = doc.object_get(node, "in_stance")
+        if snode >= 0:
+            for i in range(min(64, doc.array_size(snode))):
+                out.in_stance.append(doc.boolean(doc.at(snode, i), True))
+        return out^
+
 
 # ---------------------------------------------------------------------------
 # Registration
@@ -1646,16 +1958,16 @@ def register_anim_components(mut world: World):
     _register_non_trivial_anim[FacialRigComponent](world)
     _register_non_trivial_anim[PostIkDeformationComponent](world)
     _register_non_trivial_anim[FullBodyIkComponent](world)
+    _register_non_trivial_anim[TwoHandGripComponent](world)
+    _register_non_trivial_anim[FourBarLinkageComponent](world)
+    _register_non_trivial_anim[DigitigradeLegComponent](world)
     _ = world.register_component[VoiceMorphStream]()
     _ = world.register_component[SecondaryMotionComponent]()
     _ = world.register_component[MotionMatchingComponent]()
-    _ = world.register_component[TwoHandGripComponent]()
-    _ = world.register_component[FourBarLinkageComponent]()
-    _ = world.register_component[DigitigradeLegComponent]()
 
 
 def register_anim_codecs(mut reg: ComponentRegistry):
-    """Registers all 9 animation `SerializableComponent` codecs on `ComponentRegistry`."""
+    """Registers all 12 animation `SerializableComponent` codecs on `ComponentRegistry`."""
     reg.register[SkeletonComponent]()
     reg.register[AnimatorComponent]()
     reg.register[RagdollComponent]()
@@ -1670,6 +1982,9 @@ def register_anim_codecs(mut reg: ComponentRegistry):
     reg.register[FacialRigComponent]()
     reg.register[PostIkDeformationComponent]()
     reg.register[FullBodyIkComponent]()
+    reg.register[TwoHandGripComponent]()
+    reg.register[FourBarLinkageComponent]()
+    reg.register[DigitigradeLegComponent]()
 
 
 # ---------------------------------------------------------------------------
@@ -2388,6 +2703,8 @@ def _sys_anim_motion_matching(
     var ft_opt = resources.get_ptr[FrameTime]()
     if ft_opt:
         dt = max(Float32(1.0e-5), ft_opt.value()[unsafe_offset=0].delta_seconds)
+    var phys_opt = resources.get_ptr[PhysicsWorld]()
+    var phys_addr = Int(phys_opt.value()) if phys_opt else 0
 
     var mask = (
         world.bit_for[MotionMatchingComponent]()
@@ -2415,24 +2732,44 @@ def _sys_anim_motion_matching(
             root_pos = lt_opt.value()[unsafe_offset=0].translation
             root_rot = lt_opt.value()[unsafe_offset=0].rotation.normalized()
 
-        # Clamp desired velocity to live CharacterControllerComponent velocity when enabled
+        var ac_opt = world.get_ptr_mut[AnimatorComponent](e)
+        var ignore_bid = ac_opt.value()[unsafe_offset=0].ignore_body_id if ac_opt else -1
+
+        # Clamp desired velocity / simulation root to live CharacterControllerComponent when enabled
         var eff_vel = mm.desired_vel_world
+        var kcc_addr = 0
         if mm.clamp_to_kcc:
             var kcc_opt = world.get_ptr[CharacterControllerComponent](e)
             if kcc_opt and kcc_opt.value()[unsafe_offset=0].active:
+                kcc_addr = Int(Pointer(to=kcc_opt.value()[unsafe_offset=0].controller))
                 var kcc_v = kcc_opt.value()[unsafe_offset=0].controller.velocity
                 var kcc_h = Vec3(kcc_v.x, Float32(0.0), kcc_v.z)
                 if kcc_h.length_squared() > Float32(1.0e-4):
                     eff_vel = kcc_h
 
         if mm.backend != MM_BACKEND_SIMD8_DB and mm.has_mm_controller():
-            var lmm_res = mm.step_mm_controller(sk.skeleton, cache.models[m_idx], dt, root_pos)
+            var lmm_res = mm.step_mm_controller(
+                sk.skeleton,
+                cache.models[m_idx],
+                dt,
+                root_pos,
+                root_rot,
+                kcc_addr,
+                phys_addr,
+                ignore_bid,
+            )
+            if ac_opt:
+                ref ac_mm = ac_opt.value()[unsafe_offset=0]
+                if len(ac_mm.foot_in_stance) < 2:
+                    ac_mm.foot_in_stance = [mm.last_contacts[0], mm.last_contacts[1]]
+                else:
+                    ac_mm.foot_in_stance[0] = mm.last_contacts[0]
+                    ac_mm.foot_in_stance[1] = mm.last_contacts[1]
             if lmm_res[0] and lt_opt and not mm.clamp_to_kcc:
                 lt_opt.value()[unsafe_offset=0].translation = lmm_res[1]
                 lt_opt.value()[unsafe_offset=0].rotation = lmm_res[2].normalized()
             continue
 
-        var ac_opt = world.get_ptr_mut[AnimatorComponent](e)
         if not ac_opt or mm.database.count() == 0:
             continue
         ref ac = ac_opt.value()[unsafe_offset=0]
@@ -2454,6 +2791,9 @@ def _sys_anim_motion_matching(
             root_rot_world=root_rot,
             left_contact_hint=l_hint,
             right_contact_hint=r_hint,
+            phys_addr=phys_addr,
+            ignore_body_id=ignore_bid,
+            spatial_stride_warp=mm.apply_stride_warp,
         )
         if mm.apply_stride_warp:
             ac.speed = mm.controller.stride_warp_scale
@@ -2479,6 +2819,8 @@ def _sys_anim_specialized_ik(
     if ft_opt:
         dt = max(Float32(1.0e-5), ft_opt.value()[unsafe_offset=0].delta_seconds)
 
+    var sync_opt = resources.get_ptr_mut[AnimSyncStateResource]()
+    var fallback_solver = FullBodyIkSolver(0)
     var grip_mask = world.bit_for[TwoHandGripComponent]().union(world.bit_for[SkeletonComponent]())
     var grip_ents = world.query_entities(grip_mask)
     for i in range(len(grip_ents)):
@@ -2496,19 +2838,45 @@ def _sys_anim_specialized_ik(
             continue
         var dom_pos = sk.skeleton.global_position(g.dominant_hand_node) if g.dominant_hand_node >= 0 else Vec3()
         var dom_rot = sk.skeleton.global_rotation(g.dominant_hand_node) if g.dominant_hand_node >= 0 else Quat.identity()
-        var grip_solver = FullBodyIkSolver(0)
-        _ = solve_two_hand_grip_skeleton(
-            grip_solver,
-            sk.skeleton,
-            cache.models[m_idx],
-            g.dominant_hand_node,
-            g.off_hand_node,
-            dom_pos,
-            dom_rot,
-            Vec3(),
-            g.foregrip_local_offset,
-            g.off_shoulder_node,
-        )
+        var has_pole = g.off_elbow_pole.length_squared() > Float32(1.0e-8)
+        if sync_opt:
+            _ = solve_two_hand_grip_skeleton(
+                sync_opt.value()[unsafe_offset=0].grip_solver,
+                sk.skeleton,
+                cache.models[m_idx],
+                g.dominant_hand_node,
+                g.off_hand_node,
+                dom_pos,
+                dom_rot,
+                Vec3(),
+                g.foregrip_local_offset,
+                g.off_shoulder_node,
+                dominant_chain_root=g.dominant_chain_root,
+                off_shoulder_node=g.off_shoulder_node,
+                foregrip_local_rot=g.foregrip_local_rot,
+                off_elbow_pole=g.off_elbow_pole,
+                has_off_pole=has_pole,
+                weight=g.weight,
+            )
+        else:
+            _ = solve_two_hand_grip_skeleton(
+                fallback_solver,
+                sk.skeleton,
+                cache.models[m_idx],
+                g.dominant_hand_node,
+                g.off_hand_node,
+                dom_pos,
+                dom_rot,
+                Vec3(),
+                g.foregrip_local_offset,
+                g.off_shoulder_node,
+                dominant_chain_root=g.dominant_chain_root,
+                off_shoulder_node=g.off_shoulder_node,
+                foregrip_local_rot=g.foregrip_local_rot,
+                off_elbow_pole=g.off_elbow_pole,
+                has_off_pole=has_pole,
+                weight=g.weight,
+            )
 
     var fb_mask = world.bit_for[FourBarLinkageComponent]().union(world.bit_for[SkeletonComponent]())
     var fb_ents = world.query_entities(fb_mask)
@@ -2819,41 +3187,91 @@ def _sys_anim_flrig_runtime(
                                 bs_opt.value()[unsafe_offset=0].attachment.local_scale = sdef.scale
                 rc.v2_applied = True
 
-        # 2. Solve active FrigConstraintDef closed-loop rig constraints on SkeletonInstance
+        # 2. Solve active FrigConstraintDef closed-loop rig constraints on SkeletonInstance (zero-alloc)
         if len(rc.constraints) == 0:
             continue
         var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
         if not sk_opt:
             continue
-        ref skel = sk_opt.value()[unsafe_offset=0].skeleton
+        ref sk_comp = sk_opt.value()[unsafe_offset=0]
+        ref skel = sk_comp.skeleton
         var nj = skel.node_count
         if nj < 2:
             continue
-        var j_pos = List[Vec3](length=nj, fill=Vec3())
-        var j_orig = List[Vec3](length=nj, fill=Vec3())
-        var j_ang = List[Float32](length=nj, fill=Float32(0.0))
-        var j_pin = List[Bool](length=nj, fill=False)
-        for ji in range(nj):
-            var gp = skel.pose_global_position(ji)
-            j_pos[ji] = gp
-            j_orig[ji] = gp
-            if skel.parents[ji] < 0:
-                j_pin[ji] = True
-        var rcs = List[RigConstraint](capacity=len(rc.constraints))
-        for ci in range(len(rc.constraints)):
-            ref c = rc.constraints[ci]
-            if c.node_a >= 0 and c.node_a < nj:
-                rcs.append(
-                    RigConstraint(c.kind, c.node_a, c.node_b, c.target_value, c.min_limit, c.max_limit, c.stiffness)
-                )
-        if len(rcs) > 0:
-            _ = solve_rig_constraints(j_pos, j_ang, j_pin, rcs, 6)
+        var sync_opt = resources.get_ptr_mut[AnimSyncStateResource]()
+        if sync_opt:
+            ref sync = sync_opt.value()[unsafe_offset=0]
+            if len(sync.flrig_pos) < nj:
+                sync.flrig_pos.resize(nj, Vec3())
+                sync.flrig_orig.resize(nj, Vec3())
+                sync.flrig_ang.resize(nj, Float32(0.0))
+                sync.flrig_pin.resize(nj, False)
+            else:
+                sync.flrig_pos.shrink(nj)
+                sync.flrig_orig.shrink(nj)
+                sync.flrig_ang.shrink(nj)
+                sync.flrig_pin.shrink(nj)
             for ji in range(nj):
-                var par = skel.parents[ji]
-                if par >= 0 and par < nj:
-                    var delta = j_pos[ji] - j_orig[ji]
-                    if delta.length_squared() > Float32(1.0e-10):
-                        skel.pose.t[ji] = skel.pose.t[ji] + delta
+                var gp = skel.pose_global_position(ji)
+                sync.flrig_pos[ji] = gp
+                sync.flrig_orig[ji] = gp
+                sync.flrig_ang[ji] = Float32(0.0)
+                sync.flrig_pin[ji] = skel.parents[ji] < 0
+            sync.flrig_rcs.clear()
+            for ci in range(len(rc.constraints)):
+                ref c = rc.constraints[ci]
+                if c.node_a >= 0 and c.node_a < nj:
+                    sync.flrig_rcs.append(
+                        RigConstraint(c.kind, c.node_a, c.node_b, c.target_value, c.min_limit, c.max_limit, c.stiffness)
+                    )
+            if len(sync.flrig_rcs) > 0:
+                _ = solve_rig_constraints(sync.flrig_pos, sync.flrig_ang, sync.flrig_pin, sync.flrig_rcs, 6)
+                var wrote_delta = False
+                for ji in range(nj):
+                    var par = skel.parents[ji]
+                    if par >= 0 and par < nj:
+                        var delta = sync.flrig_pos[ji] - sync.flrig_orig[ji]
+                        if delta.length_squared() > Float32(1.0e-10):
+                            var local_delta = skel.global_rotation(par).conjugate().rotate(delta)
+                            skel.pose.t[ji] = skel.pose.t[ji] + local_delta
+                            wrote_delta = True
+                if wrote_delta and cache_opt:
+                    var m_idx_u = cache_opt.value()[unsafe_offset=0].find_model(sk_comp.model_id)
+                    if m_idx_u >= 0:
+                        skel.update_matrices(cache_opt.value()[unsafe_offset=0].models[m_idx_u])
+        else:
+            var j_pos = List[Vec3](length=nj, fill=Vec3())
+            var j_orig = List[Vec3](length=nj, fill=Vec3())
+            var j_ang = List[Float32](length=nj, fill=Float32(0.0))
+            var j_pin = List[Bool](length=nj, fill=False)
+            for ji in range(nj):
+                var gp = skel.pose_global_position(ji)
+                j_pos[ji] = gp
+                j_orig[ji] = gp
+                if skel.parents[ji] < 0:
+                    j_pin[ji] = True
+            var rcs = List[RigConstraint](capacity=len(rc.constraints))
+            for ci in range(len(rc.constraints)):
+                ref c = rc.constraints[ci]
+                if c.node_a >= 0 and c.node_a < nj:
+                    rcs.append(
+                        RigConstraint(c.kind, c.node_a, c.node_b, c.target_value, c.min_limit, c.max_limit, c.stiffness)
+                    )
+            if len(rcs) > 0:
+                _ = solve_rig_constraints(j_pos, j_ang, j_pin, rcs, 6)
+                var wrote_delta = False
+                for ji in range(nj):
+                    var par = skel.parents[ji]
+                    if par >= 0 and par < nj:
+                        var delta = j_pos[ji] - j_orig[ji]
+                        if delta.length_squared() > Float32(1.0e-10):
+                            var local_delta = skel.global_rotation(par).conjugate().rotate(delta)
+                            skel.pose.t[ji] = skel.pose.t[ji] + local_delta
+                            wrote_delta = True
+                if wrote_delta and cache_opt:
+                    var m_idx_u = cache_opt.value()[unsafe_offset=0].find_model(sk_comp.model_id)
+                    if m_idx_u >= 0:
+                        skel.update_matrices(cache_opt.value()[unsafe_offset=0].models[m_idx_u])
 
 
 def _sys_anim_bone_sockets(
@@ -3002,14 +3420,16 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             res_reads=anim_r_reads,
             res_writes=anim_r_writes,
         )
+        var b_kcc = app.world.bit_for[CharacterControllerComponent]()
         var mm_r_reads = List[UInt64]()
         mm_r_reads.append(AnimAssetCache.RESOURCE_ID)
         mm_r_reads.append(FrameTime.RESOURCE_ID)
+        mm_r_reads.append(PhysicsWorld.RESOURCE_ID)
         var id_mm = app.add_system(
             STAGE_UPDATE,
             "flint.anim.motion_matching",
             _sys_anim_motion_matching,
-            reads=all_anim,
+            reads=all_anim.union(b_kcc),
             writes=b_skel.union(b_anim).union(b_mm).union(b_lt),
             exclusive=False,
             after_system_id=id_anim,
@@ -3074,6 +3494,8 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var spik_r_reads = List[UInt64]()
         spik_r_reads.append(AnimAssetCache.RESOURCE_ID)
         spik_r_reads.append(FrameTime.RESOURCE_ID)
+        var spik_r_writes = List[UInt64]()
+        spik_r_writes.append(AnimSyncStateResource.RESOURCE_ID)
         var id_spik = app.add_system(
             STAGE_UPDATE,
             "flint.anim.specialized_ik",
@@ -3083,6 +3505,20 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             exclusive=False,
             after_system_id=id_fbik,
             res_reads=spik_r_reads,
+            res_writes=spik_r_writes,
+        )
+        var rig_r_writes = List[UInt64]()
+        rig_r_writes.append(AnimAssetCache.RESOURCE_ID)
+        rig_r_writes.append(AnimSyncStateResource.RESOURCE_ID)
+        var id_flrig = app.add_system(
+            STAGE_UPDATE,
+            "flint.anim.flrig_v2_runtime",
+            _sys_anim_flrig_runtime,
+            reads=all_anim,
+            writes=b_rig.union(b_skel).union(b_anim).union(b_fbik).union(b_sock),
+            exclusive=False,
+            after_system_id=id_spik,
+            res_writes=rig_r_writes,
         )
         var post_r_reads = List[UInt64]()
         post_r_reads.append(AnimAssetCache.RESOURCE_ID)
@@ -3093,7 +3529,7 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             reads=b_skel.union(b_post).union(b_fac),
             writes=b_skel.union(b_post),
             exclusive=False,
-            after_system_id=id_spik,
+            after_system_id=id_flrig,
             res_reads=post_r_reads,
         )
         var sec_r_reads = List[UInt64]()
@@ -3109,18 +3545,6 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             after_system_id=id_post_ik,
             res_reads=sec_r_reads,
         )
-        var rig_r_writes = List[UInt64]()
-        rig_r_writes.append(AnimAssetCache.RESOURCE_ID)
-        var id_flrig = app.add_system(
-            STAGE_UPDATE,
-            "flint.anim.flrig_v2_runtime",
-            _sys_anim_flrig_runtime,
-            reads=all_anim,
-            writes=b_rig.union(b_skel).union(b_anim).union(b_fbik).union(b_sock),
-            exclusive=False,
-            after_system_id=id_sec,
-            res_writes=rig_r_writes,
-        )
         var sock_r_reads = List[UInt64]()
         sock_r_reads.append(FrameTime.RESOURCE_ID)
         _ = app.add_system(
@@ -3130,6 +3554,6 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             reads=all_anim,
             writes=b_sock.union(b_lt),
             exclusive=False,
-            after_system_id=id_flrig,
+            after_system_id=id_sec,
             res_reads=sock_r_reads,
         )

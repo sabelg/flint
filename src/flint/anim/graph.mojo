@@ -47,6 +47,9 @@ comptime BLEND_NODE_LAYERED_MASK: Int = 4
 comptime BLEND_NODE_LERP: Int = 5
 comptime BLEND_NODE_STATE_MACHINE: Int = 6
 
+comptime TRANS_BLEND_INERTIALIZE: Int = 0
+comptime TRANS_BLEND_CROSSFADE: Int = 1
+
 comptime ANIM_GRAPH_PATH = "assets/anim/default.json"
 
 
@@ -512,7 +515,8 @@ struct TransitionDef(Copyable, Movable):
     var can_interrupt: Bool      # whether this edge may fire during active inertialization / before exit
     var priority: Int            # higher priority edges win among outgoing edges
     var is_directed: Bool        # True: active HSM edge; False: legacy blend-time override entry
-    var duration: Float32        # optional explicit Bollo quintic duration (<= 0 derives from `blend`)
+    var duration: Float32        # optional explicit Bollo quintic / crossfade duration (<= 0 derives from `blend`)
+    var blend_mode: Int          # TRANS_BLEND_INERTIALIZE (default) or TRANS_BLEND_CROSSFADE
 
     def __init__(
         out self,
@@ -525,6 +529,7 @@ struct TransitionDef(Copyable, Movable):
         can_interrupt: Bool = True,
         priority: Int = 0,
         duration: Float32 = Float32(0.0),
+        blend_mode: Int = TRANS_BLEND_INERTIALIZE,
     ):
         self.source = source
         self.target = target
@@ -536,6 +541,7 @@ struct TransitionDef(Copyable, Movable):
         self.priority = priority
         self.is_directed = is_directed
         self.duration = duration
+        self.blend_mode = blend_mode
 
 
 struct FormOffsetDef(Copyable, Movable):
@@ -635,6 +641,7 @@ struct AnimGraphDef(Copyable, Movable):
         can_interrupt: Bool = True,
         priority: Int = 0,
         duration: Float32 = Float32(0.0),
+        blend_mode: Int = TRANS_BLEND_INERTIALIZE,
     ) -> Int:
         var tr = TransitionDef(
             source,
@@ -646,6 +653,7 @@ struct AnimGraphDef(Copyable, Movable):
             can_interrupt=can_interrupt,
             priority=priority,
             duration=duration,
+            blend_mode=blend_mode,
         )
         tr.conditions = conditions^
         var idx = len(self.transitions)
@@ -921,6 +929,10 @@ def parse_anim_graph(document: JsonDocument, clips: List[String]) raises -> Anim
                 bn.kind = BLEND_NODE_LAYERED_MASK
             elif kind_s == "lerp":
                 bn.kind = BLEND_NODE_LERP
+            elif kind_s == "state_machine":
+                bn.kind = BLEND_NODE_STATE_MACHINE
+                bn.sub_state_start = document.integer(document.object_get(body, "sub_state_start"), -1)
+                bn.sub_state_count = max(0, document.integer(document.object_get(body, "sub_state_count"), 0))
             bn.child_a = document.integer(document.object_get(body, "child_a"), -1)
             bn.child_b = document.integer(document.object_get(body, "child_b"), -1)
             var m_name = document.text(document.object_get(body, "mask"))
@@ -1083,6 +1095,8 @@ def parse_anim_graph(document: JsonDocument, clips: List[String]) raises -> Anim
         var can_int = document.boolean(document.object_get(body, "can_interrupt"), True)
         var prio = document.integer(document.object_get(body, "priority"), 0)
         var dur = Float32(document.number(document.object_get(body, "duration"), 0.0))
+        var bm_s = document.text(document.object_get(body, "blend_mode"), "inertialize")
+        var bmode = TRANS_BLEND_CROSSFADE if bm_s == "crossfade" else TRANS_BLEND_INERTIALIZE
         var conds = read_conditions(document, tr_when_node, graph, clips, "transition " + source_name + " -> " + target_name)
         var directed = document.boolean(document.object_get(body, "directed"), len(conds) > 0 or has_exit)
         var tr = TransitionDef(
@@ -1095,6 +1109,7 @@ def parse_anim_graph(document: JsonDocument, clips: List[String]) raises -> Anim
             can_interrupt=can_int,
             priority=prio,
             duration=dur,
+            blend_mode=bmode,
         )
         tr.conditions = conds^
         graph.transitions.append(tr^)

@@ -33,6 +33,8 @@ from flint.anim.graph import (
     BLEND_NODE_LAYERED_MASK,
     BLEND_NODE_LERP,
     BLEND_NODE_STATE_MACHINE,
+    TRANS_BLEND_INERTIALIZE,
+    TRANS_BLEND_CROSSFADE,
 )
 
 comptime CROSSFADE_MAX_SLOTS: Int = 4
@@ -47,6 +49,8 @@ struct CrossfadeSlot(Copyable, ImplicitlyCopyable, Movable):
     var prev_clip_time: Float32
     var phase: Float32
     var prev_phase: Float32
+    var leader_clip: Int
+    var last_looped: Int
     var elapsed: Float32
     var duration: Float32
     var weight: Float32
@@ -58,14 +62,17 @@ struct CrossfadeSlot(Copyable, ImplicitlyCopyable, Movable):
         self.prev_clip_time = Float32(0.0)
         self.phase = Float32(0.0)
         self.prev_phase = Float32(0.0)
+        self.leader_clip = -1
+        self.last_looped = 0
         self.elapsed = Float32(0.0)
         self.duration = Float32(0.15)
         self.weight = Float32(0.0)
 
 
 struct CrossfadeStack(Copyable, Movable):
-    """Fixed-slot (4-slot) outgoing state crossfade stack evaluating & blending outgoing
-    poses and root motion cleanly alongside the active incoming state."""
+    """Fixed-slot (4-slot) outgoing state crossfade stack evaluating & blending full outgoing
+    `StateDef`s (clips, 1D/2D blend spaces, blend nodes) and weighted root motion cleanly
+    with normalized weights."""
     var slots: List[CrossfadeSlot]
     var enabled: Bool
 
@@ -84,7 +91,14 @@ struct CrossfadeStack(Copyable, Movable):
                 cnt += 1
         return cnt
 
-    def push(mut self, state_idx: Int, clip_time: Float32, phase: Float32, duration: Float32):
+    def push(
+        mut self,
+        state_idx: Int,
+        clip_time: Float32,
+        phase: Float32,
+        duration: Float32,
+        leader_clip: Int = -1,
+    ):
         if state_idx < 0 or duration <= Float32(1.0e-4):
             return
         # Find an inactive slot, or evict the slot with smallest remaining weight
@@ -106,16 +120,42 @@ struct CrossfadeStack(Copyable, Movable):
         sl.prev_clip_time = clip_time
         sl.phase = phase
         sl.prev_phase = phase
+        sl.leader_clip = leader_clip
+        sl.last_looped = 0
         sl.elapsed = Float32(0.0)
         sl.duration = max(Float32(0.02), duration)
         sl.weight = Float32(1.0)
         self.slots[pick] = sl
+
+    def normalized_weights(self) -> Tuple[Float32, Array[Float32, CROSSFADE_MAX_SLOTS]]:
+        """Returns `(incoming_weight, slot_weights[4])` summing strictly to `1.0`."""
+        var sw = Array[Float32, CROSSFADE_MAX_SLOTS](fill=Float32(0.0))
+        var sum_out = Float32(0.0)
+        var max_out = Float32(0.0)
+        var n = min(CROSSFADE_MAX_SLOTS, len(self.slots))
+        for i in range(n):
+            if self.slots[i].active and self.slots[i].weight > Float32(1.0e-4):
+                sw[i] = self.slots[i].weight
+                sum_out += sw[i]
+                if sw[i] > max_out:
+                    max_out = sw[i]
+        if sum_out <= Float32(1.0e-5):
+            return (Float32(1.0), sw^)
+        if sum_out <= Float32(1.0):
+            return (Float32(1.0) - sum_out, sw^)
+        var w_in = max(Float32(0.0), Float32(1.0) - max_out)
+        var out_budget = Float32(1.0) - w_in
+        var scale = out_budget / sum_out
+        for i in range(n):
+            sw[i] *= scale
+        return (w_in, sw^)
 
     def advance(mut self, dt: Float32):
         for i in range(len(self.slots)):
             if not self.slots[i].active:
                 continue
             self.slots[i].prev_clip_time = self.slots[i].clip_time
+            self.slots[i].prev_phase = self.slots[i].phase
             self.slots[i].clip_time += dt
             self.slots[i].elapsed += dt
             var u = min(Float32(1.0), self.slots[i].elapsed / max(Float32(1.0e-4), self.slots[i].duration))
@@ -268,8 +308,13 @@ struct Animator(Copyable, Movable):
     var sub_sm_states: List[Int]
     var sub_sm_times: List[Float32]
     var sub_sm_prev_times: List[Float32]
+    var sub_sm_prev_states: List[Int]
+    var sub_sm_prev_state_times: List[Float32]
+    var sub_sm_fade_elapsed: List[Float32]
+    var sub_sm_fade_duration: List[Float32]
     var crossfade: CrossfadeStack
     var _cf_pose: Pose
+    var last_transition_blend_mode: Int
     var inertial: Inertializer
     var events: List[FiredEvent]
     var weights: List[Float32]
@@ -341,8 +386,13 @@ struct Animator(Copyable, Movable):
         self.sub_sm_states = List[Int]()
         self.sub_sm_times = List[Float32]()
         self.sub_sm_prev_times = List[Float32]()
+        self.sub_sm_prev_states = List[Int]()
+        self.sub_sm_prev_state_times = List[Float32]()
+        self.sub_sm_fade_elapsed = List[Float32]()
+        self.sub_sm_fade_duration = List[Float32]()
         self.crossfade = CrossfadeStack(enabled=False)
         self._cf_pose = Pose()
+        self.last_transition_blend_mode = TRANS_BLEND_INERTIALIZE
         self.inertial = Inertializer()
         self.events = List[FiredEvent]()
         self.weights = List[Float32]()
@@ -661,34 +711,69 @@ struct Animator(Copyable, Movable):
             self.sub_sm_times.resize(n_bn, Float32(0.0))
         if len(self.sub_sm_prev_times) < n_bn:
             self.sub_sm_prev_times.resize(n_bn, Float32(0.0))
+        if len(self.sub_sm_prev_states) < n_bn:
+            self.sub_sm_prev_states.resize(n_bn, -1)
+        if len(self.sub_sm_prev_state_times) < n_bn:
+            self.sub_sm_prev_state_times.resize(n_bn, Float32(0.0))
+        if len(self.sub_sm_fade_elapsed) < n_bn:
+            self.sub_sm_fade_elapsed.resize(n_bn, Float32(0.0))
+        if len(self.sub_sm_fade_duration) < n_bn:
+            self.sub_sm_fade_duration.resize(n_bn, Float32(0.0))
 
-    def _select_sub_sm_state(self, start_s: Int, count_s: Int, cur_s: Int) -> Int:
+    def _select_sub_sm_state(self, node_idx: Int, start_s: Int, count_s: Int, cur_s: Int) -> Tuple[Int, Float32]:
         var n_st = len(self.graph.states)
         var lo = max(0, start_s)
         var hi = min(n_st, lo + max(0, count_s))
         if lo >= hi:
-            return -1
+            return (-1, Float32(0.0))
         var cur = cur_s if (cur_s >= lo and cur_s < hi) else lo
-        # Check directed transitions restricted to [lo, hi)
+        var cur_norm = Float32(0.0)
+        if cur >= 0 and cur < n_st:
+            var sc = self.graph.states[cur].clip
+            if sc >= 0 and sc < len(self.clips) and self.clips[sc].duration > Float32(1.0e-5):
+                cur_norm = max(Float32(0.0), min(Float32(1.0), self.sub_sm_times[node_idx] / self.clips[sc].duration))
+        var sub_fading = (
+            node_idx >= 0
+            and node_idx < len(self.sub_sm_fade_duration)
+            and self.sub_sm_fade_duration[node_idx] > Float32(1.0e-4)
+            and self.sub_sm_fade_elapsed[node_idx] < self.sub_sm_fade_duration[node_idx]
+        )
+        # Check directed transitions restricted to [lo, hi), honoring exit_time & can_interrupt
         if self.graph.has_directed_transitions():
             var best_target = -1
             var best_prio = -1000000
+            var best_fade = Float32(0.0)
             for ti in range(len(self.graph.transitions)):
                 ref tr = self.graph.transitions[ti]
                 if tr.target < lo or tr.target >= hi or tr.target == cur:
                     continue
                 if tr.source >= 0 and tr.source != cur:
                     continue
+                if sub_fading and not tr.can_interrupt:
+                    continue
+                if tr.has_exit_time and cur_norm < tr.exit_time:
+                    continue
                 if tr.priority > best_prio and all_hold(tr.conditions, self.params):
                     best_prio = tr.priority
                     best_target = tr.target
+                    best_fade = tr.duration if tr.duration > Float32(0.0) else (tr.blend * Float32(3.5))
             if best_target >= 0:
-                return best_target
+                return (best_target, best_fade)
+            # When directed transitions govern this sub-SM, stay in `cur` until an edge fires
+            var has_sub_edges = False
+            for ti in range(len(self.graph.transitions)):
+                ref tr = self.graph.transitions[ti]
+                if tr.is_directed and tr.target >= lo and tr.target < hi:
+                    has_sub_edges = True
+                    break
+            if has_sub_edges:
+                return (cur, Float32(0.0))
         # Fallback: first state in [lo, hi) whose conditions hold
         for si in range(lo, hi):
             if all_hold(self.graph.states[si].when, self.params):
-                return si
-        return cur
+                var fb = self.graph.blend_time(cur, si) * Float32(3.5) if si != cur else Float32(0.0)
+                return (si, fb)
+        return (cur, Float32(0.0))
 
     def _advance_blend_node_tree(
         mut self, node_idx: Int, dt: Float32, restarted: Bool, depth: Int = 0, blend_weight: Float32 = Float32(1.0)
@@ -709,6 +794,10 @@ struct Animator(Copyable, Movable):
                 self.sub_sm_states[node_idx] = bn.sub_state_start
                 self.sub_sm_times[node_idx] = Float32(0.0)
                 self.sub_sm_prev_times[node_idx] = Float32(0.0)
+                self.sub_sm_prev_states[node_idx] = -1
+                self.sub_sm_prev_state_times[node_idx] = Float32(0.0)
+                self.sub_sm_fade_elapsed[node_idx] = Float32(0.0)
+                self.sub_sm_fade_duration[node_idx] = Float32(0.0)
         var nrate = bn.rate if isfinite(bn.rate) else Float32(1.0)
         var step_t = Float32(0.0) if restarted else (dt * self.rate * nrate)
         if bn.kind == BLEND_NODE_CLIP:
@@ -781,7 +870,20 @@ struct Animator(Copyable, Movable):
                     self.node_times[node_idx] += step_t
         elif bn.kind == BLEND_NODE_STATE_MACHINE:
             var cur_s = self.sub_sm_states[node_idx]
-            var next_s = self._select_sub_sm_state(bn.sub_state_start, bn.sub_state_count, cur_s)
+            var sel_res = self._select_sub_sm_state(node_idx, bn.sub_state_start, bn.sub_state_count, cur_s)
+            var next_s = sel_res[0]
+            var fade_dur = sel_res[1]
+            if next_s != cur_s and cur_s >= 0 and fade_dur > Float32(1.0e-4):
+                self.sub_sm_prev_states[node_idx] = cur_s
+                self.sub_sm_prev_state_times[node_idx] = self.sub_sm_times[node_idx]
+                self.sub_sm_fade_elapsed[node_idx] = Float32(0.0)
+                self.sub_sm_fade_duration[node_idx] = fade_dur
+            if self.sub_sm_prev_states[node_idx] >= 0:
+                self.sub_sm_prev_state_times[node_idx] += step_t
+                self.sub_sm_fade_elapsed[node_idx] += dt
+                if self.sub_sm_fade_elapsed[node_idx] >= self.sub_sm_fade_duration[node_idx]:
+                    self.sub_sm_prev_states[node_idx] = -1
+                    self.sub_sm_fade_duration[node_idx] = Float32(0.0)
             var sub_restarted = restarted or (next_s != cur_s and next_s >= 0 and self.graph.states[next_s].reset_time)
             self.sub_sm_states[node_idx] = next_s
             if next_s >= 0 and next_s < len(self.graph.states):
@@ -793,6 +895,8 @@ struct Animator(Copyable, Movable):
                     self.sub_sm_prev_times[node_idx] = Float32(0.0)
                 if s_bn >= 0:
                     self._advance_blend_node_tree(s_bn, dt, sub_restarted, depth + 1, blend_weight)
+                    self.sub_sm_prev_times[node_idx] = self.sub_sm_times[node_idx]
+                    self.sub_sm_times[node_idx] += step_t
                 elif s_clip >= 0 and s_clip < len(self.clips):
                     ref info = self.clips[s_clip]
                     var before = Float32(-1.0) if sub_restarted else self.sub_sm_times[node_idx]
@@ -808,6 +912,9 @@ struct Animator(Copyable, Movable):
                         passed_events(info, s_clip, before, t, looped, blend_weight, self.events)
                     self.sub_sm_times[node_idx] = t
                     self.node_looped[node_idx] = looped
+                else:
+                    self.sub_sm_prev_times[node_idx] = self.sub_sm_times[node_idx]
+                    self.sub_sm_times[node_idx] += step_t
             self.node_times[node_idx] += step_t
         else:
             self.node_prev_times[node_idx] = self.node_times[node_idx]
@@ -1036,28 +1143,289 @@ struct Animator(Copyable, Movable):
         if bn_kind == BLEND_NODE_STATE_MACHINE:
             var cur_s = self.sub_sm_states[node_idx]
             if cur_s < 0 or cur_s >= len(self.graph.states):
-                cur_s = self._select_sub_sm_state(
+                var sel0 = self._select_sub_sm_state(
+                    node_idx,
                     self.graph.blend_nodes[node_idx].sub_state_start,
                     self.graph.blend_nodes[node_idx].sub_state_count,
                     cur_s,
                 )
+                cur_s = sel0[0]
                 self.sub_sm_states[node_idx] = cur_s
             if cur_s >= 0 and cur_s < len(self.graph.states):
-                var s_bn = self.graph.states[cur_s].blend_node
-                var s_clip = self.graph.states[cur_s].clip
-                if s_bn >= 0:
-                    self._evaluate_blend_node(model, s_bn, extra, out, depth + 1, clock_override)
-                    return
-                if s_clip >= 0 and s_clip < len(self.clips):
-                    var t = self.sub_sm_times[node_idx] + extra * self.rate * bn_rate
-                    if self.clips[s_clip].loop and self.clips[s_clip].duration > Float32(1.0e-5):
-                        t = wrap_time(t, self.clips[s_clip].duration)
-                    else:
-                        t = max(Float32(0.0), min(t, self.clips[s_clip].duration))
-                    sample_pose(model, s_clip, t, out)
-                    return
+                var cur_t = self.sub_sm_times[node_idx] + extra * self.rate * bn_rate
+                self._evaluate_state_def_at(model, cur_s, cur_t, Float32(-1.0), -1, extra, out, depth + 1)
+                var prev_s = self.sub_sm_prev_states[node_idx]
+                var fade_d = self.sub_sm_fade_duration[node_idx]
+                if prev_s >= 0 and prev_s < len(self.graph.states) and fade_d > Float32(1.0e-4):
+                    var u = min(Float32(1.0), self.sub_sm_fade_elapsed[node_idx] / fade_d)
+                    var fade_w = Float32(1.0) - u * u * (Float32(3.0) - Float32(2.0) * u)
+                    if fade_w > Float32(1.0e-4):
+                        var s_sub = depth * 2
+                        self._ensure_blend_scratch(s_sub)
+                        var prev_p = Pose()
+                        swap(prev_p, self._blend_scratch[s_sub])
+                        var pt = self.sub_sm_prev_state_times[node_idx] + extra * self.rate * bn_rate
+                        self._evaluate_state_def_at(model, prev_s, pt, Float32(-1.0), -1, extra, prev_p, depth + 1)
+                        blend_into(out, prev_p, fade_w)
+                        swap(prev_p, self._blend_scratch[s_sub])
+                return
 
         out.rest(model)
+
+    def _evaluate_state_def_at(
+        mut self,
+        model: NativeModel,
+        state_idx: Int,
+        clip_time: Float32,
+        phase_in: Float32,
+        leader_hint: Int,
+        extra: Float32,
+        mut out: Pose,
+        depth: Int = 0,
+    ):
+        """Evaluates any `StateDef` (clip, 1D blend space, 2D blend space, or composable
+        `BlendNodeDef` tree) at an explicit `(clip_time, phase_in)` for `CrossfadeStack`
+        and sub-state-machine evaluation."""
+        if state_idx < 0 or state_idx >= len(self.graph.states):
+            out.rest(model)
+            return
+        var st_bn = self.graph.states[state_idx].blend_node
+        var st_clip = self.graph.states[state_idx].clip
+        var st_b2d = self.graph.states[state_idx].blend_2d
+        var st_b1d = self.graph.states[state_idx].blend
+        var st_tp = self.graph.states[state_idx].time_param
+        var st_rate = self.graph.states[state_idx].rate
+
+        if st_bn >= 0 and st_bn < len(self.graph.blend_nodes):
+            self._evaluate_blend_node(model, st_bn, extra, out, depth + 1, clip_time)
+            return
+        if st_clip >= 0 and st_clip < len(self.clips):
+            ref info = self.clips[st_clip]
+            var t = clip_time
+            if st_tp >= 0 and st_tp < len(self.params):
+                t = max(Float32(0.0), min(Float32(1.0), self.params[st_tp])) * info.duration
+            else:
+                t += extra * st_rate
+                if info.loop and info.duration > Float32(1.0e-5):
+                    t = wrap_time(t, info.duration)
+                else:
+                    t = max(Float32(0.0), min(t, info.duration))
+            sample_pose(model, st_clip, t, out)
+            return
+        if st_b2d >= 0 and st_b2d < len(self.graph.blend_spaces_2d):
+            var n_s2 = len(self.graph.blend_spaces_2d[st_b2d].samples)
+            if n_s2 == 0:
+                out.rest(model)
+                return
+            var sp_px = self.graph.blend_spaces_2d[st_b2d].param_x
+            var sp_py = self.graph.blend_spaces_2d[st_b2d].param_y
+            var sp_sync2 = self.graph.blend_spaces_2d[st_b2d].sync
+            var px = self.params[sp_px] if sp_px >= 0 and sp_px < len(self.params) else Float32(0.0)
+            var py = self.params[sp_py] if sp_py >= 0 and sp_py < len(self.params) else Float32(0.0)
+            var ws2 = self.graph.blend_spaces_2d[st_b2d].weights(px, py)
+            var lead2 = 0
+            for i in range(n_s2):
+                if ws2[i] > ws2[lead2]:
+                    lead2 = i
+            var lead_clip2 = (
+                leader_hint
+                if (leader_hint >= 0 and leader_hint < len(self.tracks))
+                else self.graph.blend_spaces_2d[st_b2d].samples[lead2].clip
+            )
+            var ph2 = phase_in
+            if ph2 < Float32(0.0) and lead_clip2 >= 0 and lead_clip2 < len(self.tracks):
+                ref tr02 = self.tracks[lead_clip2]
+                var d02 = max(Float32(1.0e-4), self.clips[lead_clip2].duration)
+                ph2 = wrap_time(clip_time / d02 * Float32(tr02.markers()), Float32(tr02.markers()))
+            var total2 = Float32(0.0)
+            var s_idx2 = (depth + 1) * 2
+            self._ensure_blend_scratch(s_idx2)
+            var tmp2 = Pose()
+            swap(tmp2, self._blend_scratch[s_idx2])
+            for i in range(n_s2):
+                var w = ws2[i]
+                if w <= Float32(0.0001):
+                    continue
+                var c = self.graph.blend_spaces_2d[st_b2d].samples[i].clip
+                var t = self.sample_time(c, lead_clip2, max(Float32(0.0), ph2), sp_sync2)
+                if total2 <= Float32(0.0):
+                    sample_pose(model, c, t, out)
+                else:
+                    sample_pose(model, c, t, tmp2)
+                    blend_into(out, tmp2, w / (total2 + w))
+                total2 += w
+            swap(tmp2, self._blend_scratch[s_idx2])
+            if total2 <= Float32(0.0):
+                sample_pose(model, lead_clip2, Float32(0.0), out)
+            return
+        if st_b1d >= 0 and st_b1d < len(self.graph.blend_spaces):
+            var n_s = len(self.graph.blend_spaces[st_b1d].samples)
+            if n_s == 0:
+                out.rest(model)
+                return
+            var sp_param = self.graph.blend_spaces[st_b1d].param
+            var sp_sync = self.graph.blend_spaces[st_b1d].sync
+            var pv = self.params[sp_param] if sp_param >= 0 and sp_param < len(self.params) else Float32(0.0)
+            var ws = self.graph.blend_spaces[st_b1d].weights(pv)
+            var lead_i = 0
+            for i in range(n_s):
+                if ws[i] > ws[lead_i]:
+                    lead_i = i
+            var lead_clip = (
+                leader_hint
+                if (leader_hint >= 0 and leader_hint < len(self.tracks))
+                else self.graph.blend_spaces[st_b1d].samples[lead_i].clip
+            )
+            var ph = phase_in
+            if ph < Float32(0.0) and lead_clip >= 0 and lead_clip < len(self.tracks):
+                ref tr0 = self.tracks[lead_clip]
+                var d0 = max(Float32(1.0e-4), self.clips[lead_clip].duration)
+                ph = wrap_time(clip_time / d0 * Float32(tr0.markers()), Float32(tr0.markers()))
+            var total = Float32(0.0)
+            var s_idx = (depth + 1) * 2
+            self._ensure_blend_scratch(s_idx)
+            var tmp = Pose()
+            swap(tmp, self._blend_scratch[s_idx])
+            for i in range(n_s):
+                var w = ws[i]
+                if w <= Float32(0.0001):
+                    continue
+                var c = self.graph.blend_spaces[st_b1d].samples[i].clip
+                var t = self.sample_time(c, lead_clip, max(Float32(0.0), ph), sp_sync)
+                if total <= Float32(0.0):
+                    sample_pose(model, c, t, out)
+                else:
+                    sample_pose(model, c, t, tmp)
+                    blend_into(out, tmp, w / (total + w))
+                total += w
+            swap(tmp, self._blend_scratch[s_idx])
+            if total <= Float32(0.0):
+                sample_pose(model, lead_clip, Float32(0.0), out)
+            return
+        out.rest(model)
+
+    def _advance_crossfade_slots(mut self, dt: Float32):
+        """Advances active `CrossfadeStack` slot clocks, phases (for 1D/2D blend spaces), and weights."""
+        self.crossfade.advance(dt)
+        for cfi in range(len(self.crossfade.slots)):
+            if not self.crossfade.slots[cfi].active:
+                continue
+            var s_idx = self.crossfade.slots[cfi].state_idx
+            if s_idx < 0 or s_idx >= len(self.graph.states):
+                continue
+            var st_rate = self.graph.states[s_idx].rate
+            var st_clip = self.graph.states[s_idx].clip
+            var st_b2d = self.graph.states[s_idx].blend_2d
+            var st_b1d = self.graph.states[s_idx].blend
+            if st_clip >= 0 and st_clip < len(self.clips):
+                ref info = self.clips[st_clip]
+                var t_raw = self.crossfade.slots[cfi].prev_clip_time + dt * st_rate
+                if info.loop and info.duration > Float32(1.0e-5):
+                    var q_f = floor(Float64(t_raw) / Float64(info.duration))
+                    self.crossfade.slots[cfi].last_looped = max(0, Int(q_f))
+                    self.crossfade.slots[cfi].clip_time = wrap_time(t_raw, info.duration)
+                else:
+                    self.crossfade.slots[cfi].last_looped = 0
+                    self.crossfade.slots[cfi].clip_time = max(Float32(0.0), min(t_raw, info.duration))
+            elif st_b2d >= 0 and st_b2d < len(self.graph.blend_spaces_2d):
+                ref sp2 = self.graph.blend_spaces_2d[st_b2d]
+                var lc = self.crossfade.slots[cfi].leader_clip
+                if (lc < 0 or lc >= len(self.tracks)) and len(sp2.samples) > 0:
+                    lc = sp2.samples[0].clip
+                    self.crossfade.slots[cfi].leader_clip = lc
+                if lc >= 0 and lc < len(self.tracks):
+                    ref tr = self.tracks[lc]
+                    var sl = max(Float32(1.0e-4), tr.segment_length(Int(self.crossfade.slots[cfi].prev_phase)))
+                    var next_ph = wrap_time(self.crossfade.slots[cfi].prev_phase + dt * st_rate / sl, Float32(tr.markers()))
+                    self.crossfade.slots[cfi].last_looped = 1 if next_ph < self.crossfade.slots[cfi].prev_phase else 0
+                    self.crossfade.slots[cfi].phase = next_ph
+            elif st_b1d >= 0 and st_b1d < len(self.graph.blend_spaces):
+                ref sp1 = self.graph.blend_spaces[st_b1d]
+                var lc = self.crossfade.slots[cfi].leader_clip
+                if (lc < 0 or lc >= len(self.tracks)) and len(sp1.samples) > 0:
+                    lc = sp1.samples[0].clip
+                    self.crossfade.slots[cfi].leader_clip = lc
+                if lc >= 0 and lc < len(self.tracks):
+                    ref tr = self.tracks[lc]
+                    var sl = max(Float32(1.0e-4), tr.segment_length(Int(self.crossfade.slots[cfi].prev_phase)))
+                    var next_ph = wrap_time(self.crossfade.slots[cfi].prev_phase + dt * st_rate / sl, Float32(tr.markers()))
+                    self.crossfade.slots[cfi].last_looped = 1 if next_ph < self.crossfade.slots[cfi].prev_phase else 0
+                    self.crossfade.slots[cfi].phase = next_ph
+
+    def _extract_state_slot_root_motion(
+        mut self, model: NativeModel, sl: CrossfadeSlot
+    ) -> Tuple[Vec3, Float32, Bool]:
+        """Extracts root motion `(delta_pos, delta_yaw, handled)` for an outgoing `CrossfadeSlot`."""
+        if sl.state_idx < 0 or sl.state_idx >= len(self.graph.states):
+            return (Vec3(), Float32(0.0), False)
+        var st_mode = self.graph.states[sl.state_idx].root_motion
+        if st_mode != ROOT_EXTRACT:
+            return (Vec3(), Float32(0.0), True)
+        var st_bn = self.graph.states[sl.state_idx].blend_node
+        var st_clip = self.graph.states[sl.state_idx].clip
+        var st_b2d = self.graph.states[sl.state_idx].blend_2d
+        var st_b1d = self.graph.states[sl.state_idx].blend
+        if st_bn >= 0 and st_bn < len(self.graph.blend_nodes):
+            return self._extract_blend_node_root_motion(model, st_bn, 0)
+        if st_clip >= 0 and st_clip < len(model.animations):
+            var ext = extract_root_motion(
+                model, st_clip, sl.prev_clip_time, sl.clip_time, sl.last_looped,
+                self.root_node, self.root_scratch_a, self.root_scratch_b,
+            )
+            return (ext[0], ext[1], True)
+        if st_b2d >= 0 and st_b2d < len(self.graph.blend_spaces_2d):
+            var n_s2 = len(self.graph.blend_spaces_2d[st_b2d].samples)
+            if n_s2 == 0:
+                return (Vec3(), Float32(0.0), False)
+            var sp_px = self.graph.blend_spaces_2d[st_b2d].param_x
+            var sp_py = self.graph.blend_spaces_2d[st_b2d].param_y
+            var sp_sync2 = self.graph.blend_spaces_2d[st_b2d].sync
+            var px = self.params[sp_px] if sp_px >= 0 and sp_px < len(self.params) else Float32(0.0)
+            var py = self.params[sp_py] if sp_py >= 0 and sp_py < len(self.params) else Float32(0.0)
+            var ws2 = self.graph.blend_spaces_2d[st_b2d].weights(px, py)
+            var lead2 = sl.leader_clip if (sl.leader_clip >= 0 and sl.leader_clip < len(self.tracks)) else self.graph.blend_spaces_2d[st_b2d].samples[0].clip
+            var sum_d = Vec3(); var sum_y = Float32(0.0); var sum_w = Float32(0.0)
+            for idx in range(n_s2):
+                if ws2[idx] <= Float32(0.0001):
+                    continue
+                var c = self.graph.blend_spaces_2d[st_b2d].samples[idx].clip
+                if c < 0 or c >= len(model.animations):
+                    continue
+                var t0 = self.sample_time(c, lead2, sl.prev_phase, sp_sync2)
+                var t1 = self.sample_time(c, lead2, sl.phase, sp_sync2)
+                var ext = extract_root_motion(model, c, t0, t1, sl.last_looped, self.root_node, self.root_scratch_a, self.root_scratch_b)
+                sum_d = sum_d + ext[0] * ws2[idx]
+                sum_y += ext[1] * ws2[idx]
+                sum_w += ws2[idx]
+            if sum_w > Float32(1.0e-5):
+                return (sum_d * (Float32(1.0) / sum_w), sum_y / sum_w, True)
+            return (Vec3(), Float32(0.0), False)
+        if st_b1d >= 0 and st_b1d < len(self.graph.blend_spaces):
+            var n_s1 = len(self.graph.blend_spaces[st_b1d].samples)
+            if n_s1 == 0:
+                return (Vec3(), Float32(0.0), False)
+            var sp_p = self.graph.blend_spaces[st_b1d].param
+            var sp_sync1 = self.graph.blend_spaces[st_b1d].sync
+            var pv = self.params[sp_p] if sp_p >= 0 and sp_p < len(self.params) else Float32(0.0)
+            var ws1 = self.graph.blend_spaces[st_b1d].weights(pv)
+            var lead1 = sl.leader_clip if (sl.leader_clip >= 0 and sl.leader_clip < len(self.tracks)) else self.graph.blend_spaces[st_b1d].samples[0].clip
+            var sum_d = Vec3(); var sum_y = Float32(0.0); var sum_w = Float32(0.0)
+            for idx in range(n_s1):
+                if ws1[idx] <= Float32(0.0001):
+                    continue
+                var c = self.graph.blend_spaces[st_b1d].samples[idx].clip
+                if c < 0 or c >= len(model.animations):
+                    continue
+                var t0 = self.sample_time(c, lead1, sl.prev_phase, sp_sync1)
+                var t1 = self.sample_time(c, lead1, sl.phase, sp_sync1)
+                var ext = extract_root_motion(model, c, t0, t1, sl.last_looped, self.root_node, self.root_scratch_a, self.root_scratch_b)
+                sum_d = sum_d + ext[0] * ws1[idx]
+                sum_y += ext[1] * ws1[idx]
+                sum_w += ws1[idx]
+            if sum_w > Float32(1.0e-5):
+                return (sum_d * (Float32(1.0) / sum_w), sum_y / sum_w, True)
+            return (Vec3(), Float32(0.0), False)
+        return (Vec3(), Float32(0.0), False)
 
     def _extract_blend_node_root_motion(
         mut self, model: NativeModel, node_idx: Int, depth: Int = 0
@@ -1184,22 +1552,31 @@ struct Animator(Copyable, Movable):
         self.bind(model, handle)
         var chosen = self.select()
         var restart_clock = False
+        var switch_uses_crossfade = False
         if chosen != self.state:
             var prev_state = self.state
             var prev_clip_t = self.clip_time
             var prev_ph = self.phase
+            var prev_leader = self.leader
             self.previous = self.state
             var was_blend = self._is_blend_state(self.state)
             var fade_dur: Float32
+            var tr_bmode = TRANS_BLEND_CROSSFADE if self.crossfade.enabled else TRANS_BLEND_INERTIALIZE
             if self.last_transition_idx >= 0 and self.last_transition_idx < len(self.graph.transitions):
                 ref tr = self.graph.transitions[self.last_transition_idx]
                 self.halflife = tr.duration / Float32(3.5) if tr.duration > Float32(0.0) else tr.blend
                 fade_dur = tr.duration if tr.duration > Float32(0.0) else (tr.blend * Float32(3.5))
+                if tr.blend_mode == TRANS_BLEND_CROSSFADE or self.crossfade.enabled:
+                    tr_bmode = TRANS_BLEND_CROSSFADE
+                else:
+                    tr_bmode = tr.blend_mode
             else:
                 self.halflife = self.graph.blend_time(self.state, chosen)
                 fade_dur = self.halflife * Float32(3.5)
-            if prev_state >= 0 and fade_dur > Float32(1.0e-4):
-                self.crossfade.push(prev_state, prev_clip_t, prev_ph, fade_dur)
+            self.last_transition_blend_mode = tr_bmode
+            if tr_bmode == TRANS_BLEND_CROSSFADE and prev_state >= 0 and fade_dur > Float32(1.0e-4):
+                self.crossfade.push(prev_state, prev_clip_t, prev_ph, fade_dur, prev_leader)
+                switch_uses_crossfade = True
             self.state = chosen
             self._rebuild_state_path(chosen)
             self.switched = True
@@ -1224,40 +1601,41 @@ struct Animator(Copyable, Movable):
                 self.prev_clip_time = self.override_time
                 self.halflife = self.override_halflife
                 self.switched = True
+                switch_uses_crossfade = False
                 restart_clock = False
             elif self.graph.states[chosen].clip == self.match_clip:
                 self.clip_time = self.match_time
                 self.switched = True
+                switch_uses_crossfade = False
                 # Travel and events begin at the match, skipping the discarded interval.
                 restart_clock = False
             self.match_clip = -1
         self.advance(safe_dt, restart_clock)
-        self.crossfade.advance(safe_dt)
+        self._advance_crossfade_slots(safe_dt)
         var out = Pose()
         swap(out, self.pose)
         self.evaluate_base(model, out, 0)
-        # Blend active outgoing crossfade stack slots when crossfade mode is enabled
-        if self.crossfade.enabled:
+        # Evaluate full outgoing StateDefs (clips, 1D/2D blend spaces, blend nodes) with normalized weights
+        if self.crossfade.active_count() > 0:
+            var nw = self.crossfade.normalized_weights()
+            var acc_w = nw[0]
+            var slot_ws = nw[1].copy()
             var cf_pose = Pose()
             swap(cf_pose, self._cf_pose)
             for cfi in range(len(self.crossfade.slots)):
-                var sl = self.crossfade.slots[cfi]
-                if not sl.active or sl.weight <= Float32(1.0e-4):
+                var w_cf = slot_ws[cfi]
+                if w_cf <= Float32(1.0e-4):
                     continue
+                var sl = self.crossfade.slots[cfi]
                 if sl.state_idx >= 0 and sl.state_idx < len(self.graph.states):
-                    var s_clip = self.graph.states[sl.state_idx].clip
-                    var s_bn = self.graph.states[sl.state_idx].blend_node
-                    if s_bn >= 0:
-                        self._evaluate_blend_node(model, s_bn, Float32(0.0), cf_pose, 0, sl.clip_time)
-                        blend_into(out, cf_pose, sl.weight * Float32(0.5))
-                    elif s_clip >= 0 and s_clip < len(self.clips):
-                        var t_cf = sl.clip_time
-                        if self.clips[s_clip].loop and self.clips[s_clip].duration > Float32(1.0e-5):
-                            t_cf = wrap_time(t_cf, self.clips[s_clip].duration)
-                        else:
-                            t_cf = max(Float32(0.0), min(t_cf, self.clips[s_clip].duration))
-                        sample_pose(model, s_clip, t_cf, cf_pose)
-                        blend_into(out, cf_pose, sl.weight * Float32(0.5))
+                    self._evaluate_state_def_at(
+                        model, sl.state_idx, sl.clip_time, sl.phase, sl.leader_clip, Float32(0.0), cf_pose, 0
+                    )
+                    if acc_w <= Float32(1.0e-5):
+                        out.assign(cf_pose)
+                    else:
+                        blend_into(out, cf_pose, w_cf / (acc_w + w_cf))
+                    acc_w += w_cf
             swap(cf_pose, self._cf_pose)
         swap(out, self.pose)
         self.root_motion(model, restart_clock)
@@ -1266,7 +1644,9 @@ struct Animator(Copyable, Movable):
             self.switched = True
         swap(out, self.pose)
         self.apply_layers(model, out, Float32(0.0))
-        if self.switched:
+        # Avoid Inertializer double-blending when this transition is explicitly handled by CrossfadeStack
+        var trigger_inertial = (self.switched and not switch_uses_crossfade) or self.layer_switched
+        if trigger_inertial:
             var ahead = Pose()
             swap(ahead, self.ahead)
             self.evaluate_base(model, ahead, safe_dt)
@@ -1282,7 +1662,7 @@ struct Animator(Copyable, Movable):
                         var strip_q = Quat(0.0, det_sin((base_yaw - cur_yaw) * Float32(0.5)), 0.0, det_cos((base_yaw - cur_yaw) * Float32(0.5)))
                         ahead.r[self.root_node] = strip_q.multiply(ahead.r[self.root_node]).normalized()
             swap(ahead, self.ahead)
-        self.inertial.apply(out, self.ahead, self.switched, self.halflife, safe_dt)
+        self.inertial.apply(out, self.ahead, trigger_inertial, self.halflife, safe_dt)
         swap(out, self.pose)
 
     def evaluate_paused(mut self, model: NativeModel, handle: Int):
@@ -1752,11 +2132,47 @@ struct Animator(Copyable, Movable):
                 raw_delta = root - self.last_root
                 raw_yaw = _wrap_rad(root_yaw - self.last_root_yaw)
 
+            # Weight root motion cleanly across active CrossfadeStack slots using normalized weights
+            if self.crossfade.active_count() > 0:
+                var nw_rm = self.crossfade.normalized_weights()
+                var w_in_rm = nw_rm[0]
+                var sw_rm = nw_rm[1].copy()
+                var blend_d = raw_delta * w_in_rm
+                var blend_y = raw_yaw * w_in_rm
+                for cfi in range(len(self.crossfade.slots)):
+                    if sw_rm[cfi] <= Float32(1.0e-4):
+                        continue
+                    var sl_copy = self.crossfade.slots[cfi]
+                    var slot_rm = self._extract_state_slot_root_motion(model, sl_copy)
+                    if slot_rm[2]:
+                        blend_d = blend_d + slot_rm[0] * sw_rm[cfi]
+                        blend_y += slot_rm[1] * sw_rm[cfi]
+                raw_delta = blend_d
+                raw_yaw = blend_y
+
             var dy = raw_delta.y if self.extract_vertical_root_motion else Float32(0.0)
             self.root_delta = Vec3(raw_delta.x, dy, raw_delta.z)
             self.root_yaw_delta = raw_yaw
             self.root_travel = self.root_travel + self.root_delta
-        if restarted:
+        elif mode == ROOT_EXTRACT and restarted and self.crossfade.active_count() > 0:
+            # On the exact restart tick of a crossfade transition, outgoing slots still contribute weighted root motion
+            var nw_rm = self.crossfade.normalized_weights()
+            var sw_rm = nw_rm[1].copy()
+            var blend_d = Vec3()
+            var blend_y = Float32(0.0)
+            for cfi in range(len(self.crossfade.slots)):
+                if sw_rm[cfi] <= Float32(1.0e-4):
+                    continue
+                var sl_copy = self.crossfade.slots[cfi]
+                var slot_rm = self._extract_state_slot_root_motion(model, sl_copy)
+                if slot_rm[2]:
+                    blend_d = blend_d + slot_rm[0] * sw_rm[cfi]
+                    blend_y += slot_rm[1] * sw_rm[cfi]
+            var dy = blend_d.y if self.extract_vertical_root_motion else Float32(0.0)
+            self.root_delta = Vec3(blend_d.x, dy, blend_d.z)
+            self.root_yaw_delta = blend_y
+            self.root_travel = self.root_travel + self.root_delta
+        if restarted and self.crossfade.active_count() == 0:
             self.root_travel = Vec3()
             self.root_yaw_delta = Float32(0.0)
         self.last_root = root

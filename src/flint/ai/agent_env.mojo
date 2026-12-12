@@ -251,13 +251,19 @@ struct MultiAgentStepResult(Copyable, Movable):
 
 trait MultiAgentEnv(Copyable, Movable, Deinitable):
     """Multi-agent environment contract supporting simultaneous joint stepping, turn-based
-    AEC stepping, and bounded continuous action vectors."""
+    AEC stepping, bounded continuous action vectors, and simultaneous joint hybrid
+    (discrete + continuous) self-play stepping."""
     def num_agents(self) -> Int: ...
     def action_spec(self, agent_id: Int) -> ActionSpec: ...
     def reset_multi(mut self, seed: UInt64) -> MultiAgentStepResult: ...
     def step_joint(mut self, actions: List[Int]) -> MultiAgentStepResult: ...
     def step_aec(mut self, agent_id: Int, action: Int) -> MultiAgentStepResult: ...
     def step_continuous(mut self, agent_id: Int, action_vec: List[Float32]) -> MultiAgentStepResult: ...
+    def step_hybrid(
+        mut self,
+        discrete_actions: List[Int],
+        continuous_actions: List[List[Float32]],
+    ) -> MultiAgentStepResult: ...
 
 
 struct ZeroSumDuelEnv(MultiAgentEnv):
@@ -413,4 +419,69 @@ struct ZeroSumDuelEnv(MultiAgentEnv):
         if self.hp[0] <= Float32(0.0) or self.hp[1] <= Float32(0.0) or self.step_idx >= self.max_steps:
             self.done = True
         var r0 = dmg if a == 0 else -dmg
+        return self._build_result(r0, -r0)
+
+    def step_hybrid(
+        mut self,
+        discrete_actions: List[Int],
+        continuous_actions: List[List[Float32]],
+    ) -> MultiAgentStepResult:
+        """Simultaneous joint discrete + continuous self-play step:
+        - `discrete_actions[a]` selects tactical stance/attack (`0=advance`, `1=retreat`,
+          `2=light_strike`, `3=heavy_strike`, validated against cooldown mask).
+        - `continuous_actions[a][0]` applies fine horizontal micro-positioning (`[-1, 1] * 0.5`).
+        - `continuous_actions[a][1]` modulates strike commitment/power (`0.6..1.4x`) in `[-1, 1]`."""
+        if self.done:
+            return self._build_result(Float32(0.0), Float32(0.0))
+        for i in range(2):
+            if self.cooldown[i] > 0:
+                self.cooldown[i] -= 1
+        var dmg = List[Float32](length=2, fill=Float32(0.0))
+        var empty_c = List[Float32]()
+        # Phase 1: simultaneous movement & micro-positioning before strike range evaluation
+        var acts = List[Int](length=2, fill=0)
+        var power = List[Float32](length=2, fill=Float32(1.0))
+        for a in range(2):
+            var o = 1 - a
+            var mask = List[Bool](capacity=4)
+            mask.append(True); mask.append(True); mask.append(True); mask.append(self.cooldown[a] == 0)
+            var raw_d = discrete_actions[a] if a < len(discrete_actions) else 0
+            var spec = self.action_spec(a)
+            acts[a] = spec.validate_discrete(raw_d, mask)
+            var clamped = (
+                spec.clamp_continuous(continuous_actions[a])
+                if a < len(continuous_actions)
+                else spec.clamp_continuous(empty_c)
+            )
+            var micro_dx = clamped[0] * Float32(0.5) if len(clamped) > 0 else Float32(0.0)
+            var power_v = clamped[1] if len(clamped) > 1 else Float32(0.0)
+            power[a] = Float32(1.0) + Float32(0.4) * power_v
+            var dir_to_opp = Float32(1.0) if self.pos[o] >= self.pos[a] else Float32(-1.0)
+            var move_dx = micro_dx
+            if acts[a] == 0:
+                move_dx += dir_to_opp * Float32(0.85)
+            elif acts[a] == 1:
+                move_dx -= dir_to_opp * Float32(0.85)
+            self.pos[a] = max(Float32(-5.0), min(Float32(5.0), self.pos[a] + move_dx))
+
+        # Phase 2: simultaneous strike resolution
+        var dist = abs(self.pos[1] - self.pos[0])
+        for a in range(2):
+            var o = 1 - a
+            if acts[a] == 2:
+                if dist <= Float32(2.3):
+                    dmg[a] = Float32(2.0) * power[a]
+            elif acts[a] == 3:
+                self.cooldown[a] = 2
+                if dist <= Float32(2.7):
+                    dmg[a] = Float32(4.0) * power[a]
+            self.hp[o] = max(Float32(0.0), self.hp[o] - dmg[a])
+
+        self.step_idx += 1
+        if self.hp[0] <= Float32(0.0) or self.hp[1] <= Float32(0.0) or self.step_idx >= self.max_steps:
+            self.done = True
+        var r0 = dmg[0] - dmg[1]
+        if self.done:
+            if self.hp[0] > self.hp[1]: r0 += Float32(10.0)
+            elif self.hp[1] > self.hp[0]: r0 -= Float32(10.0)
         return self._build_result(r0, -r0)

@@ -7,7 +7,7 @@ Provides a 100% Pure-Mojo facial animation stack ready to drive `AaaRenderer` mo
   - Autonomous natural eye-blink & subtle eye-saccade micro-animation.
   - ECS `FacialRigComponent` + `FacialPlugin` (`STAGE_UPDATE`, `exclusive=False`).
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import abs, isfinite, max, min, sqrt
 from flint.anim.pose import SkeletonInstance
 from flint.app.engine_app import (
@@ -982,8 +982,104 @@ def _resample_pcm_to_16k(samples: List[Float32], sample_rate: Int) -> List[Float
     return out^
 
 
+struct A2fEntityStreamState(Copyable, Movable):
+    """Per-entity isolated `Audio2Face` streaming state (audio ring, dual-EMA filters,
+    BVLS temporal priors, and live saccade clock) so concurrent speakers never cross-contaminate."""
+    var su1: List[Float32]
+    var su2: List[Float32]
+    var sl1: List[Float32]
+    var sl2: List[Float32]
+    var started: Bool
+    var live: Float32
+    var sbuf: List[Float32]
+    var sbase: Int
+    var snext: Int
+    var skin_prev: List[Float32]
+    var tongue_prev: List[Float32]
+    var frames_inferred: Int
+    var total_samples_pushed: Int
+
+    def __init__(out self, skin_k: Int = 0, tongue_k: Int = 0):
+        self.su1 = List[Float32]()
+        self.su2 = List[Float32]()
+        self.sl1 = List[Float32]()
+        self.sl2 = List[Float32]()
+        self.started = False
+        self.live = Float32(0.0)
+        self.sbuf = List[Float32]()
+        self.sbase = 0
+        self.snext = 0
+        self.skin_prev = List[Float32](length=max(0, skin_k), fill=Float32(0.0))
+        self.tongue_prev = List[Float32](length=max(0, tongue_k), fill=Float32(0.0))
+        self.frames_inferred = 0
+        self.total_samples_pushed = 0
+
+    def __init__(out self, *, copy: Self):
+        self.su1 = copy.su1.copy()
+        self.su2 = copy.su2.copy()
+        self.sl1 = copy.sl1.copy()
+        self.sl2 = copy.sl2.copy()
+        self.started = copy.started
+        self.live = copy.live
+        self.sbuf = copy.sbuf.copy()
+        self.sbase = copy.sbase
+        self.snext = copy.snext
+        self.skin_prev = copy.skin_prev.copy()
+        self.tongue_prev = copy.tongue_prev.copy()
+        self.frames_inferred = copy.frames_inferred
+        self.total_samples_pushed = copy.total_samples_pushed
+
+    def reset(mut self, skin_k: Int = 0, tongue_k: Int = 0):
+        self.su1.clear()
+        self.su2.clear()
+        self.sl1.clear()
+        self.sl2.clear()
+        self.started = False
+        self.live = Float32(0.0)
+        self.sbuf.clear()
+        self.sbase = 0
+        self.snext = 0
+        self.skin_prev = List[Float32](length=max(0, skin_k), fill=Float32(0.0))
+        self.tongue_prev = List[Float32](length=max(0, tongue_k), fill=Float32(0.0))
+        self.frames_inferred = 0
+        self.total_samples_pushed = 0
+
+    def load_into(self, mut model: Audio2Face):
+        model.su1 = self.su1.copy()
+        model.su2 = self.su2.copy()
+        model.sl1 = self.sl1.copy()
+        model.sl2 = self.sl2.copy()
+        model.started = self.started
+        model.live = self.live
+        model.sbuf = self.sbuf.copy()
+        model.sbase = self.sbase
+        model.snext = self.snext
+        if len(self.skin_prev) == model.skin.k:
+            model.skin.prev = self.skin_prev.copy()
+        else:
+            model.skin.reset()
+        if len(self.tongue_prev) == model.tongue.k:
+            model.tongue.prev = self.tongue_prev.copy()
+        else:
+            model.tongue.reset()
+
+    def save_from(mut self, model: Audio2Face):
+        self.su1 = model.su1.copy()
+        self.su2 = model.su2.copy()
+        self.sl1 = model.sl1.copy()
+        self.sl2 = model.sl2.copy()
+        self.started = model.started
+        self.live = model.live
+        self.sbuf = model.sbuf.copy()
+        self.sbase = model.sbase
+        self.snext = model.snext
+        self.skin_prev = model.skin.prev.copy()
+        self.tongue_prev = model.tongue.prev.copy()
+
+
 struct Audio2FaceResource(Resource, Movable):
-    """ECS Resource hosting a live `Audio2Face` neural speech-to-ARKit-52 streaming runner."""
+    """ECS Resource hosting a live `Audio2Face` neural speech-to-ARKit-52 streaming runner
+    with per-entity isolated streaming buffers and temporal filter state."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.anim.Audio2FaceResource")
 
     var model: Audio2Face
@@ -991,6 +1087,7 @@ struct Audio2FaceResource(Resource, Movable):
     var model_dir: String
     var skin_to_arkit: List[Int]
     var frames_inferred: Int
+    var entity_streams: Dict[UInt64, A2fEntityStreamState]
 
     def __init__(out self):
         self.model = Audio2Face()
@@ -998,6 +1095,7 @@ struct Audio2FaceResource(Resource, Movable):
         self.model_dir = String()
         self.skin_to_arkit = List[Int]()
         self.frames_inferred = 0
+        self.entity_streams = Dict[UInt64, A2fEntityStreamState]()
 
     @staticmethod
     def load(
@@ -1013,21 +1111,91 @@ struct Audio2FaceResource(Resource, Movable):
         self.model = a2f^
         self.loaded = True
         self.frames_inferred = 0
+        self.entity_streams.clear()
 
     def reset(mut self):
         if self.loaded:
             self.model.stream_reset()
+        self.entity_streams.clear()
+
+    def reset_entity(mut self, entity_bits: UInt64):
+        """Resets isolated streaming state for a single entity without disturbing other speakers."""
+        if entity_bits in self.entity_streams:
+            try:
+                self.entity_streams[entity_bits].reset(self.model.skin.k, self.model.tongue.k)
+            except:
+                pass
+
+    def remove_entity(mut self, entity_bits: UInt64):
+        """Drops the per-entity stream slot when a speaker entity despawns or stops talking."""
+        if entity_bits in self.entity_streams:
+            try:
+                _ = self.entity_streams.pop(entity_bits)
+            except:
+                pass
+
+    def entity_stream_count(self) -> Int:
+        return len(self.entity_streams)
+
+    def has_entity_stream(self, entity_bits: UInt64) -> Bool:
+        return entity_bits in self.entity_streams
+
+    def entity_buffered_samples(self, entity_bits: UInt64) -> Int:
+        var opt = self.entity_streams.get(entity_bits)
+        if opt:
+            return len(opt.value().sbuf)
+        return 0
+
+    def stream_push_pcm_for_entity(
+        mut self, entity_bits: UInt64, samples: List[Float32], sample_rate: Int = 16000
+    ) raises -> A2fClip:
+        """Resamples `samples` to 16 kHz and runs `Audio2Face.stream_push` against the
+        isolated `A2fEntityStreamState` keyed by `entity_bits`."""
+        if len(samples) == 0:
+            return A2fClip()
+        var pcm16 = _resample_pcm_to_16k(samples, sample_rate)
+        if not (entity_bits in self.entity_streams):
+            self.entity_streams[entity_bits] = A2fEntityStreamState(self.model.skin.k, self.model.tongue.k)
+        var st = self.entity_streams[entity_bits].copy()
+        st.total_samples_pushed += len(pcm16)
+        if not self.loaded:
+            for i in range(len(pcm16)):
+                st.sbuf.append(pcm16[i])
+            if len(st.sbuf) > 16000:
+                var drop = len(st.sbuf) - 16000
+                var kept = List[Float32](capacity=16000)
+                for i in range(drop, len(st.sbuf)):
+                    kept.append(st.sbuf[i])
+                st.sbuf = kept^
+                st.sbase += drop
+            self.entity_streams[entity_bits] = st^
+            return A2fClip()
+        st.load_into(self.model)
+        var clip = self.model.stream_push(pcm16)
+        st.save_from(self.model)
+        st.frames_inferred += clip.frames
+        self.frames_inferred += clip.frames
+        self.entity_streams[entity_bits] = st^
+        return clip^
+
+    def stream_finish_for_entity(mut self, entity_bits: UInt64) raises -> A2fClip:
+        """Flushes remaining buffered frames for a single entity's isolated Audio2Face stream."""
+        if not self.loaded or not (entity_bits in self.entity_streams):
+            return A2fClip()
+        var st = self.entity_streams[entity_bits].copy()
+        st.load_into(self.model)
+        var clip = self.model.stream_finish()
+        st.save_from(self.model)
+        st.frames_inferred += clip.frames
+        self.frames_inferred += clip.frames
+        self.entity_streams[entity_bits] = st^
+        return clip^
 
     def stream_push_pcm(
         mut self, samples: List[Float32], sample_rate: Int = 16000
     ) raises -> A2fClip:
-        """Resamples `samples` to 16 kHz and pushes them into `Audio2Face.stream_push`."""
-        if not self.loaded or len(samples) == 0:
-            return A2fClip()
-        var pcm16 = _resample_pcm_to_16k(samples, sample_rate)
-        var clip = self.model.stream_push(pcm16)
-        self.frames_inferred += clip.frames
-        return clip^
+        """Resamples `samples` to 16 kHz and pushes them into the default stream (entity key `0`)."""
+        return self.stream_push_pcm_for_entity(UInt64(0), samples, sample_rate)
 
 
 struct VoiceMorphStream(Component, Copyable, Movable):
@@ -1169,7 +1337,7 @@ def _sys_facial_rig_update(
                     var pcm_chunk = vm.pcm_ring.copy()
                     vm.pcm_ring.clear()
                     try:
-                        var clip = a2f_res.stream_push_pcm(pcm_chunk, vm.sample_rate)
+                        var clip = a2f_res.stream_push_pcm_for_entity(e.to_bits(), pcm_chunk, vm.sample_rate)
                         if clip.frames > 0:
                             fac.apply_a2f_clip_frame(
                                 clip, clip.frames - 1, a2f_res.skin_to_arkit, vm.a2f_blend

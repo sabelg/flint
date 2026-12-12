@@ -38,6 +38,7 @@ from flint.anim.mm_springs import (
 comptime MM_BOUND_SM: Int = 16
 comptime MM_BOUND_LR: Int = 64
 comptime MM_NFEATURES: Int = 27
+comptime MM_UNIFIED_NFEATURES: Int = 33
 comptime MM_FPS: Float32 = 60.0
 comptime MM_BIG: Float32 = 3.0e38
 
@@ -182,6 +183,11 @@ struct MmDatabase(Copyable, Movable):
     var bone_hips: Int
     var bone_left_toe: Int
     var bone_right_toe: Int
+    # Unified clip/time/stance metadata shared with `MotionDatabase`
+    var frame_clip_indices: List[Int]
+    var frame_source_indices: List[Int]
+    var frame_times: List[Float32]
+    var frame_stances: List[Int]
 
     def __init__(out self):
         self.nframes = 0
@@ -209,6 +215,10 @@ struct MmDatabase(Copyable, Movable):
         self.bone_hips = -1
         self.bone_left_toe = -1
         self.bone_right_toe = -1
+        self.frame_clip_indices = List[Int]()
+        self.frame_source_indices = List[Int]()
+        self.frame_times = List[Float32]()
+        self.frame_stances = List[Int]()
 
     def nranges(self) -> Int:
         return len(self.range_starts)
@@ -389,6 +399,111 @@ struct MmDatabase(Copyable, Movable):
 
     def denormalized_feature(self, frame: Int, j: Int) -> Float32:
         return self.features[frame * self.nfeatures + j] * self.features_scale[j] + self.features_offset[j]
+
+    def sync_unified_features(
+        mut self,
+        nframes: Int,
+        nfeatures: Int,
+        var features: List[Float32],
+        var offset: List[Float32],
+        var scale: List[Float32],
+        var clip_indices: List[Int],
+        var source_indices: List[Int],
+        var times: List[Float32],
+        var stances: List[Int],
+    ):
+        """Populates `MmDatabase`'s canonical feature table, clip ranges, metadata, and 2-level
+        AABB bounds from a unified feature set (e.g. `MotionDatabase.finalize_and_normalize`)."""
+        self.nframes = nframes
+        self.nfeatures = nfeatures
+        self.features = features^
+        self.features_offset = offset^
+        self.features_scale = scale^
+        self.frame_clip_indices = clip_indices^
+        self.frame_source_indices = source_indices^
+        self.frame_times = times^
+        self.frame_stances = stances^
+        self.range_starts.clear()
+        self.range_stops.clear()
+        if nframes > 0:
+            var start = 0
+            var cur_c = self.frame_clip_indices[0] if len(self.frame_clip_indices) > 0 else 0
+            for i in range(1, nframes):
+                var ci = self.frame_clip_indices[i] if i < len(self.frame_clip_indices) else cur_c
+                if ci != cur_c:
+                    self.range_starts.append(start)
+                    self.range_stops.append(i)
+                    start = i
+                    cur_c = ci
+            self.range_starts.append(start)
+            self.range_stops.append(nframes)
+        self.build_bounds()
+
+    def search_unified(
+        self,
+        q: List[Float32],
+        query_stance: Int = -1,
+        cont_idx: Int = -1,
+        continuing_bias: Float32 = 0.0,
+        cur_clip: Int = -1,
+        cur_time: Float32 = 0.0,
+        exclude_window: Float32 = 0.0,
+        stance_mismatch_cost: Float32 = 100.0,
+    ) -> Tuple[Int, Float32]:
+        """AABB-accelerated unified search across `MmDatabase.features` honoring stance tags,
+        continuation bias, and temporal exclusion windows."""
+        if self.nframes == 0 or self.nfeatures == 0 or len(q) < self.nfeatures:
+            return (-1, MM_BIG)
+        var best_idx = -1
+        var best_cost = MM_BIG
+        var has_stances = len(self.frame_stances) == self.nframes
+        var has_clips = len(self.frame_clip_indices) == self.nframes and len(self.frame_times) == self.nframes
+        var bias_allow = max(Float32(0.0), continuing_bias) if cont_idx >= 0 else Float32(0.0)
+
+        # Seed with continuation frame first for immediate tight upper bound
+        if cont_idx >= 0 and cont_idx < self.nframes:
+            var c0 = self._frame_cost(q, cont_idx, Float32(0.0), MM_BIG)
+            if query_stance >= 0 and has_stances and self.frame_stances[cont_idx] != query_stance:
+                c0 += stance_mismatch_cost
+            c0 -= continuing_bias
+            best_idx = cont_idx
+            best_cost = c0
+
+        var i = 0
+        while i < self.nframes:
+            var i_lr = i // MM_BOUND_LR
+            var i_lr_next = min(self.nframes, (i_lr + 1) * MM_BOUND_LR)
+            if self._box_cost(q, self.bound_lr_min, self.bound_lr_max, i_lr, Float32(0.0), best_cost + bias_allow) - bias_allow >= best_cost:
+                i = i_lr_next
+                continue
+            while i < i_lr_next:
+                var i_sm = i // MM_BOUND_SM
+                var i_sm_next = min(i_lr_next, (i_sm + 1) * MM_BOUND_SM)
+                if self._box_cost(q, self.bound_sm_min, self.bound_sm_max, i_sm, Float32(0.0), best_cost + bias_allow) - bias_allow >= best_cost:
+                    i = i_sm_next
+                    continue
+                while i < i_sm_next:
+                    if (
+                        cur_clip >= 0
+                        and exclude_window > Float32(0.0)
+                        and i != cont_idx
+                        and has_clips
+                        and self.frame_clip_indices[i] == cur_clip
+                        and abs(self.frame_times[i] - cur_time) < exclude_window
+                    ):
+                        i += 1
+                        continue
+                    var extra = Float32(0.0)
+                    if query_stance >= 0 and has_stances and self.frame_stances[i] != query_stance:
+                        extra += stance_mismatch_cost
+                    if i == cont_idx:
+                        extra -= continuing_bias
+                    var c = self._frame_cost(q, i, extra, best_cost)
+                    if c < best_cost:
+                        best_cost = c
+                        best_idx = i
+                    i += 1
+        return (best_idx, best_cost)
 
     # ------------------------------------------------------------------ search
 

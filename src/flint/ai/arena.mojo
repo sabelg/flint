@@ -643,3 +643,68 @@ struct SelfPlayLeague(Copyable, Movable):
             elif st.winner == 1:
                 sc_a = 0.0
             self.record_match(ia, ib, sc_a)
+
+    def run_hybrid_duel_tournament[M: MultiAgentEnv](
+        mut self,
+        mut env: M,
+        rounds: Int = 12,
+        base_seed: UInt64 = 7100,
+    ):
+        """Runs a joint discrete+continuous self-play league tournament exercising
+        `MultiAgentEnv.step_hybrid(discrete_actions, continuous_actions)` with Elo/Glicko updates."""
+        var n = len(self.players)
+        if n < 2:
+            return
+        for r_i in range(max(1, rounds)):
+            var pair = self.select_matchmaking_pair(r_i % n)
+            var ia = pair[0]
+            var ib = pair[1]
+            var st = env.reset_multi(base_seed + UInt64(r_i * 59 + 11))
+            var strat_a = self.players[ia].strategy_id
+            var strat_b = self.players[ib].strategy_id
+            for _ in range(60):
+                if st.all_done():
+                    break
+                var disc_acts = List[Int](capacity=2)
+                var cont_acts = List[List[Float32]](capacity=2)
+                for p in range(2):
+                    var sid = strat_a if p == 0 else strat_b
+                    ref mask = st.action_masks[p]
+                    var spec = env.action_spec(p)
+                    var cdim = max(2, spec.continuous_dim)
+                    var cvec = List[Float32](length=cdim, fill=Float32(0.0))
+                    var act: Int
+                    var rel_dx = st.observations[p][3] if len(st.observations[p]) >= 4 else Float32(1.0)
+                    var dir_sign = Float32(1.0) if rel_dx >= Float32(0.0) else Float32(-1.0)
+                    if sid == 1:
+                        # Aggressive hybrid striker: close with continuous micro-lunge & full power strike
+                        var rel_d = abs(rel_dx)
+                        if rel_d > Float32(0.45):
+                            act = 0
+                            cvec[0] = dir_sign * Float32(0.9)
+                            cvec[1] = Float32(0.5)
+                        elif len(mask) > 3 and mask[3]:
+                            act = 3
+                            cvec[0] = dir_sign * Float32(0.4)
+                            cvec[1] = Float32(1.0)
+                        else:
+                            act = 2
+                            cvec[0] = dir_sign * Float32(0.3)
+                            cvec[1] = Float32(0.85)
+                    elif sid == 2:
+                        act = 1
+                        cvec[0] = -dir_sign * Float32(0.7)
+                        cvec[1] = Float32(-0.5)
+                    else:
+                        act = sample_masked_action(self.rng, mask, max(1, len(mask)))
+                        for ci in range(cdim):
+                            cvec[ci] = env_rand_f32(self.rng) * Float32(2.0) - Float32(1.0)
+                    disc_acts.append(act)
+                    cont_acts.append(cvec^)
+                st = env.step_hybrid(disc_acts, cont_acts)
+            var sc_a = 0.5
+            if st.winner == 0:
+                sc_a = 1.0
+            elif st.winner == 1:
+                sc_a = 0.0
+            self.record_match(ia, ib, sc_a)

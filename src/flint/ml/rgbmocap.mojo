@@ -988,6 +988,143 @@ def decode_simcc_keypoints_17(
     return out^
 
 
+def _quat_from_two_dirs(from_d: Vec3, to_d: Vec3) -> Quat:
+    """Shortest-arc unit quaternion rotating unit vector `from_d` onto `to_d`."""
+    var a = from_d.normalized()
+    var b = to_d.normalized()
+    var d = a.dot(b)
+    if d >= Float32(0.999999):
+        return Quat.identity()
+    if d <= Float32(-0.999999):
+        var ortho = Vec3(Float32(1.0), Float32(0.0), Float32(0.0)) if abs(a.x) < Float32(0.9) else Vec3(Float32(0.0), Float32(1.0), Float32(0.0))
+        var ax = a.cross(ortho).normalized()
+        return Quat(ax.x, ax.y, ax.z, Float32(0.0))
+    var c = a.cross(b)
+    var q = Quat(c.x, c.y, c.z, Float32(1.0) + d)
+    return q.normalized()
+
+
+def _quat_from_basis_vecs(rx: Vec3, ry: Vec3, rz: Vec3) -> Quat:
+    """Converts a right-handed orthonormal 3x3 basis `(rx, ry, rz)` into a unit `Quat`."""
+    var m00 = rx.x; var m01 = ry.x; var m02 = rz.x
+    var m10 = rx.y; var m11 = ry.y; var m12 = rz.y
+    var m20 = rx.z; var m21 = ry.z; var m22 = rz.z
+    var tr = m00 + m11 + m22
+    var q: Quat
+    if tr > Float32(0.0):
+        var s = sqrt(tr + Float32(1.0)) * Float32(2.0)
+        var inv_s = Float32(1.0) / max(Float32(1.0e-7), s)
+        q = Quat((m21 - m12) * inv_s, (m02 - m20) * inv_s, (m10 - m01) * inv_s, Float32(0.25) * s)
+    elif m00 > m11 and m00 > m22:
+        var s = sqrt(max(Float32(1.0e-7), Float32(1.0) + m00 - m11 - m22)) * Float32(2.0)
+        var inv_s = Float32(1.0) / max(Float32(1.0e-7), s)
+        q = Quat(Float32(0.25) * s, (m01 + m10) * inv_s, (m02 + m20) * inv_s, (m21 - m12) * inv_s)
+    elif m11 > m22:
+        var s = sqrt(max(Float32(1.0e-7), Float32(1.0) + m11 - m00 - m22)) * Float32(2.0)
+        var inv_s = Float32(1.0) / max(Float32(1.0e-7), s)
+        q = Quat((m01 + m10) * inv_s, Float32(0.25) * s, (m12 + m21) * inv_s, (m02 - m20) * inv_s)
+    else:
+        var s = sqrt(max(Float32(1.0e-7), Float32(1.0) + m22 - m00 - m11)) * Float32(2.0)
+        var inv_s = Float32(1.0) / max(Float32(1.0e-7), s)
+        q = Quat((m02 + m20) * inv_s, (m12 + m21) * inv_s, Float32(0.25) * s, (m10 - m01) * inv_s)
+    return q.normalized()
+
+
+def _orthonormal_frame_quat(up_raw: Vec3, lateral_raw: Vec3) -> Quat:
+    """Constructs a right-handed basis quaternion with `+Y = up_raw`, `+X ~= lateral_raw`."""
+    var y = up_raw.normalized() if up_raw.length_squared() > Float32(1.0e-8) else Vec3(0.0, 1.0, 0.0)
+    var lat = lateral_raw - y * lateral_raw.dot(y)
+    var x = lat.normalized() if lat.length_squared() > Float32(1.0e-8) else (
+        Vec3(1.0, 0.0, 0.0) if abs(y.x) < Float32(0.9) else Vec3(0.0, 0.0, 1.0)
+    )
+    var z = x.cross(y).normalized()
+    x = y.cross(z).normalized()
+    return _quat_from_basis_vecs(x, y, z)
+
+
+def solve_soma77_orientations_from_positions(mut mf: MocapFrame):
+    """Solves anatomical local SOMA-77 joint orientations (`mf.joint_rotations`) from 3D world
+    joint positions (`mf.joint_positions`) using torso orthonormal frames + parent-to-child
+    bone-direction swing/twist alignment."""
+    var skel = soma77_skeleton()
+    var nj = skel.num_joints()
+    if len(mf.joint_positions) < nj or len(mf.joint_rotations) < nj:
+        return
+    var rest_w = world_pose(skel, skel.reference, MbXform.identity())
+    var rest_pos = List[Vec3](capacity=nj)
+    var rest_rot = List[Quat](capacity=nj)
+    for j in range(nj):
+        rest_pos.append(_mb_to_vec3(rest_w[j].p))
+        rest_rot.append(_mb_to_quat(rest_w[j].q).normalized())
+
+    # Primary child bone for each major SOMA-77 articulated joint
+    var primary_child = List[Int](length=nj, fill=-1)
+    primary_child[SOMA77_HIPS] = SOMA77_SPINE1
+    primary_child[SOMA77_SPINE1] = SOMA77_SPINE2
+    primary_child[SOMA77_SPINE2] = SOMA77_CHEST
+    primary_child[SOMA77_CHEST] = SOMA77_NECK1
+    primary_child[SOMA77_NECK1] = SOMA77_NECK2
+    primary_child[SOMA77_NECK2] = SOMA77_HEAD
+    primary_child[SOMA77_LEFT_SHOULDER] = SOMA77_LEFT_ARM
+    primary_child[SOMA77_LEFT_ARM] = SOMA77_LEFT_FOREARM
+    primary_child[SOMA77_LEFT_FOREARM] = SOMA77_LEFT_HAND
+    primary_child[SOMA77_RIGHT_SHOULDER] = SOMA77_RIGHT_ARM
+    primary_child[SOMA77_RIGHT_ARM] = SOMA77_RIGHT_FOREARM
+    primary_child[SOMA77_RIGHT_FOREARM] = SOMA77_RIGHT_HAND
+    primary_child[SOMA77_LEFT_LEG] = SOMA77_LEFT_SHIN
+    primary_child[SOMA77_LEFT_SHIN] = SOMA77_LEFT_FOOT
+    primary_child[SOMA77_LEFT_FOOT] = SOMA77_LEFT_TOE_BASE
+    primary_child[SOMA77_RIGHT_LEG] = SOMA77_RIGHT_SHIN
+    primary_child[SOMA77_RIGHT_SHIN] = SOMA77_RIGHT_FOOT
+    primary_child[SOMA77_RIGHT_FOOT] = SOMA77_RIGHT_TOE_BASE
+
+    # Reference torso frames in SOMA-77 rest pose
+    var rest_hips_frame = _orthonormal_frame_quat(
+        rest_pos[SOMA77_SPINE1] - rest_pos[SOMA77_HIPS],
+        rest_pos[SOMA77_LEFT_LEG] - rest_pos[SOMA77_RIGHT_LEG],
+    )
+    var rest_chest_frame = _orthonormal_frame_quat(
+        rest_pos[SOMA77_NECK1] - rest_pos[SOMA77_CHEST],
+        rest_pos[SOMA77_LEFT_ARM] - rest_pos[SOMA77_RIGHT_ARM],
+    )
+
+    var world_delta = List[Quat](length=nj, fill=Quat.identity())
+    var solved_world = List[Quat](length=nj, fill=Quat.identity())
+    for j in range(nj):
+        var par = skel.parents[j]
+        var par_delta = world_delta[par] if (par >= 0 and par < j) else Quat.identity()
+        var j_delta = par_delta
+
+        if j == SOMA77_HIPS:
+            var obs_hips_frame = _orthonormal_frame_quat(
+                mf.joint_positions[SOMA77_SPINE1] - mf.joint_positions[SOMA77_HIPS],
+                mf.joint_positions[SOMA77_LEFT_LEG] - mf.joint_positions[SOMA77_RIGHT_LEG],
+            )
+            j_delta = (obs_hips_frame * rest_hips_frame.conjugate()).normalized()
+        elif j == SOMA77_CHEST:
+            var obs_chest_frame = _orthonormal_frame_quat(
+                mf.joint_positions[SOMA77_NECK1] - mf.joint_positions[SOMA77_CHEST],
+                mf.joint_positions[SOMA77_LEFT_ARM] - mf.joint_positions[SOMA77_RIGHT_ARM],
+            )
+            j_delta = (obs_chest_frame * rest_chest_frame.conjugate()).normalized()
+        else:
+            var c = primary_child[j]
+            if c >= 0 and c < nj:
+                var rest_dir = rest_pos[c] - rest_pos[j]
+                var obs_dir = mf.joint_positions[c] - mf.joint_positions[j]
+                if rest_dir.length_squared() > Float32(1.0e-6) and obs_dir.length_squared() > Float32(1.0e-6):
+                    var pred_dir = par_delta.rotate(rest_dir.normalized())
+                    var swing = _quat_from_two_dirs(pred_dir, obs_dir.normalized())
+                    j_delta = (swing * par_delta).normalized()
+
+        world_delta[j] = j_delta
+        solved_world[j] = (j_delta * rest_rot[j]).normalized()
+        if par >= 0 and par < j:
+            mf.joint_rotations[j] = (solved_world[par].conjugate() * solved_world[j]).normalized()
+        else:
+            mf.joint_rotations[j] = solved_world[j]
+
+
 def lift_coco17_3d_to_soma77_frame(
     kpts3d_17: List[Vec3],
     kpts_conf_17: List[Float32],
@@ -995,14 +1132,15 @@ def lift_coco17_3d_to_soma77_frame(
     timestamp: Float32,
     foot_contact_y_thresh: Float32 = Float32(0.08),
 ) -> MocapFrame:
-    """Maps a 17-joint Human3.6M/COCO-17 3D skeleton (Y-up metres) onto a 77-joint SOMA-77 `MocapFrame`."""
+    """Maps a 17-joint Human3.6M/COCO-17 3D skeleton (Y-up metres) onto a 77-joint SOMA-77
+    `MocapFrame` with solved parent-to-child joint orientations."""
     var skel = soma77_skeleton()
     var nj = skel.num_joints()
     var mf = MocapFrame(frame_idx, timestamp)
     var rest_w = world_pose(skel, skel.reference, MbXform.identity())
     for j in range(nj):
         mf.joint_positions.append(_mb_to_vec3(rest_w[j].p))
-        mf.joint_rotations.append(Quat.identity())
+        mf.joint_rotations.append(_mb_to_quat(skel.reference[j].q).normalized())
         mf.joint_confidences.append(Float32(0.85))
     if len(kpts3d_17) < 17:
         return mf^
@@ -1048,8 +1186,15 @@ def lift_coco17_3d_to_soma77_frame(
     mf.joint_positions[SOMA77_NECK2] = (kpts3d_17[9] + kpts3d_17[10]) * Float32(0.5)
     mf.joint_positions[SOMA77_LEFT_SHOULDER] = (kpts3d_17[8] + kpts3d_17[11]) * Float32(0.5)
     mf.joint_positions[SOMA77_RIGHT_SHOULDER] = (kpts3d_17[8] + kpts3d_17[14]) * Float32(0.5)
-    mf.joint_positions[SOMA77_LEFT_TOE_BASE] = kpts3d_17[6] + Vec3(Float32(0.0), Float32(-0.02), Float32(0.12))
-    mf.joint_positions[SOMA77_RIGHT_TOE_BASE] = kpts3d_17[3] + Vec3(Float32(0.0), Float32(-0.02), Float32(0.12))
+    # Orient toe tips along body forward derived from hip lateral axis
+    var hip_lat = kpts3d_17[4] - kpts3d_17[1]
+    var body_fwd = Vec3(Float32(0.0), Float32(1.0), Float32(0.0)).cross(hip_lat)
+    body_fwd = body_fwd.normalized() if body_fwd.length_squared() > Float32(1.0e-6) else Vec3(0.0, 0.0, 1.0)
+    mf.joint_positions[SOMA77_LEFT_TOE_BASE] = kpts3d_17[6] + Vec3(body_fwd.x * Float32(0.12), Float32(-0.02), body_fwd.z * Float32(0.12))
+    mf.joint_positions[SOMA77_RIGHT_TOE_BASE] = kpts3d_17[3] + Vec3(body_fwd.x * Float32(0.12), Float32(-0.02), body_fwd.z * Float32(0.12))
+
+    # Solve 3D-keypoint-to-SOMA-77 local joint orientations
+    solve_soma77_orientations_from_positions(mf)
 
     mf.root_pos = root_p
     mf.mean_confidence = conf_sum / Float32(17.0)
@@ -1164,6 +1309,37 @@ struct RtmPoseMotionBertRunner(Movable):
                     pts.append(Vec3(0.0, 0.92, 0.0))
             out.append(pts^)
         return out^
+
+    @staticmethod
+    def solve_soma77_frame(
+        kpts3d_17: List[Vec3],
+        kpts_conf_17: List[Float32],
+        frame_idx: Int,
+        timestamp: Float32,
+        foot_contact_y_thresh: Float32 = Float32(0.08),
+    ) -> MocapFrame:
+        """Lifts 17 3D keypoints into SOMA-77 positions and solves full anatomical joint orientations."""
+        return lift_coco17_3d_to_soma77_frame(
+            kpts3d_17, kpts_conf_17, frame_idx, timestamp, foot_contact_y_thresh
+        )
+
+    def lift_2d_sequence_to_soma77(
+        mut self,
+        kpts2d_seq: List[List[Float32]],
+        width: Int,
+        height: Int,
+        fps: Float32 = Float32(30.0),
+    ) raises -> List[MocapFrame]:
+        """Lifts a 2D keypoint sequence via MotionBERT and solves SOMA-77 joint orientations per frame."""
+        var actual_fps = fps if fps > Float32(0.0) else Float32(30.0)
+        var kpts3d = self.lift_2d_sequence_to_3d(kpts2d_seq, width, height)
+        var frames = List[MocapFrame](capacity=len(kpts3d))
+        for f in range(len(kpts3d)):
+            var confs = List[Float32](capacity=17)
+            for j in range(17):
+                confs.append(kpts2d_seq[f][j * 3 + 2] if j * 3 + 2 < len(kpts2d_seq[f]) else Float32(0.9))
+            frames.append(Self.solve_soma77_frame(kpts3d[f], confs, f, Float32(f) / actual_fps))
+        return frames^
 
 
 def run_rtmpose_mbert_image_sequence(

@@ -89,11 +89,13 @@ from flint.render.debug_draw import (
     perpendicular,
     side_of,
 )
+from flint.camera.physical import CameraOpticsPacket
 from flint.render.material_graph import (
     BINDLESS_SLOT_NONE,
     BakedVatCrowdClip,
     GpuDecalVolume,
     MAT_DOMAIN_CLEARCOAT,
+    MAT_FLAG_ALPHA_BLEND,
     MAT_FLAG_ALPHA_MASKED,
     MAT_UV1_SHIFT,
     MAT_FLAG_CLEARCOAT,
@@ -661,7 +663,7 @@ struct DebugLineBatch(Copyable, Movable):
 # ============================================================================
 
 struct RenderCameraPacket(Copyable, ImplicitlyCopyable, Movable):
-    """Extracted immutable camera state for a single render frame."""
+    """Extracted immutable camera state + physical-camera optical parameters for a single render frame."""
     var eye: Vec3
     var target: Vec3
     var up: Vec3
@@ -670,6 +672,7 @@ struct RenderCameraPacket(Copyable, ImplicitlyCopyable, Movable):
     var far_z: Float32
     var exposure: Float32
     var ortho_height: Float32
+    var optics: CameraOpticsPacket
 
     def __init__(
         out self,
@@ -681,6 +684,7 @@ struct RenderCameraPacket(Copyable, ImplicitlyCopyable, Movable):
         far_z: Float32 = 1000.0,
         exposure: Float32 = 1.0,
         ortho_height: Float32 = 0.0,
+        optics: CameraOpticsPacket = CameraOpticsPacket(),
     ):
         self.ortho_height = ortho_height
         self.eye = eye
@@ -690,6 +694,7 @@ struct RenderCameraPacket(Copyable, ImplicitlyCopyable, Movable):
         self.near_z = near_z
         self.far_z = far_z
         self.exposure = exposure
+        self.optics = optics
 
     def view_matrix(self) -> Mat4:
         return make_rh_look_at(self.eye, self.target, self.up)
@@ -1189,6 +1194,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     var cpu_material_cel: Dict[Int, AaaCelParams]
     var cpu_surface_shaders: List[Tuple[String, Int]]
     var cpu_surface_shader_spv: List[List[UInt32]]
+    var cpu_surface_shader_wpo_spv: List[List[UInt32]]
+    var cpu_surface_shader_alpha_spv: List[List[UInt32]]
     var cpu_surface_shader_params: List[ShaderParamBlock]
     var cpu_surface_shader_glsl: List[String]
     var cpu_surface_shader_wgsl: List[String]
@@ -1277,6 +1284,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.cpu_material_cel = Dict[Int, AaaCelParams]()
         self.cpu_surface_shaders = List[Tuple[String, Int]]()
         self.cpu_surface_shader_spv = List[List[UInt32]]()
+        self.cpu_surface_shader_wpo_spv = List[List[UInt32]]()
+        self.cpu_surface_shader_alpha_spv = List[List[UInt32]]()
         self.cpu_surface_shader_params = List[ShaderParamBlock]()
         self.cpu_surface_shader_glsl = List[String]()
         self.cpu_surface_shader_wgsl = List[String]()
@@ -1743,25 +1752,74 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         return (mat_id, sh_id)
 
     def register_surface_shader(mut self, shader: SurfaceShader) -> Int:
-        var spv = shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
-        var spv_rt = shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
-        var glsl = shader.compile_glsl_es300(include_version_header=False)
-        var wgsl = shader.compile_wgsl()
-        return self.register_surface_shader_material_spirv(
-            shader.name, spv, spv_rt, MaterialAsset(), shader.extract_params(), glsl, wgsl
-        )[1]
+        return self.register_surface_shader_material(shader, MaterialAsset())[1]
+
+    def _set_surface_shader_aux_spirv(
+        mut self, shader_id: Int, wpo_spv: List[UInt32], alpha_spv: List[UInt32]
+    ):
+        if shader_id < 0:
+            return
+        while len(self.cpu_surface_shader_wpo_spv) <= shader_id:
+            self.cpu_surface_shader_wpo_spv.append(List[UInt32]())
+        while len(self.cpu_surface_shader_alpha_spv) <= shader_id:
+            self.cpu_surface_shader_alpha_spv.append(List[UInt32]())
+        if len(wpo_spv) > 0:
+            self.cpu_surface_shader_wpo_spv[shader_id] = wpo_spv.copy()
+        if len(alpha_spv) > 0:
+            self.cpu_surface_shader_alpha_spv[shader_id] = alpha_spv.copy()
+
+    def get_surface_shader_wpo_spirv(self, shader_id: Int) -> List[UInt32]:
+        """Returns cached `MODEL_VERTEX` WPO displacement SPIR-V words for `shader_id` (empty if no WPO)."""
+        if shader_id < 0 or shader_id >= len(self.cpu_surface_shader_wpo_spv):
+            return List[UInt32]()
+        return self.cpu_surface_shader_wpo_spv[shader_id].copy()
+
+    def get_surface_shader_alpha_spirv(self, shader_id: Int) -> List[UInt32]:
+        """Returns cached `MODEL_FRAGMENT` forward-alpha SPIR-V words for `shader_id` (empty if opaque)."""
+        if shader_id < 0 or shader_id >= len(self.cpu_surface_shader_alpha_spv):
+            return List[UInt32]()
+        return self.cpu_surface_shader_alpha_spv[shader_id].copy()
+
+    def has_surface_shader_wpo(self, shader_id: Int) -> Bool:
+        return shader_id >= 0 and shader_id < len(self.cpu_surface_shader_wpo_spv) and len(self.cpu_surface_shader_wpo_spv[shader_id]) > 0
+
+    def has_surface_shader_forward_alpha(self, shader_id: Int) -> Bool:
+        return shader_id >= 0 and shader_id < len(self.cpu_surface_shader_alpha_spv) and len(self.cpu_surface_shader_alpha_spv[shader_id]) > 0
 
     def register_surface_shader_material(
         mut self, shader: SurfaceShader, asset: MaterialAsset = MaterialAsset()
     ) -> Tuple[Int, Int]:
-        """Compiles `shader` to SPIR-V, GLSL ES 3.00, and WGSL (`emit_wgsl()`), caching web sources alongside Vulkan."""
+        """Compiles `shader` to SPIR-V (opaque + WPO vertex + forward-alpha when active),
+        GLSL ES 3.00, and WGSL (`emit_wgsl()`), caching all validated stages alongside Vulkan."""
+        var ir = shader.compile_ir(optimize=True)
         var spv = shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
         var spv_rt = shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
         var glsl = shader.compile_glsl_es300(include_version_header=False)
         var wgsl = shader.compile_wgsl()
-        return self.register_surface_shader_material_spirv(
+
+        var wpo_spv = List[UInt32]()
+        if ir.uses_wpo:
+            var cand_wpo = shader.compile_spirv_wpo_vertex()
+            if len(cand_wpo) > 0 and validate_spirv_module(cand_wpo).valid:
+                wpo_spv = cand_wpo^
+
+        var wants_alpha = (
+            ((asset.flags & MAT_FLAG_ALPHA_BLEND) != 0)
+            or (asset.opacity < Float32(0.999))
+            or shader._uses_mat_outputs
+        )
+        var alpha_spv = List[UInt32]()
+        if wants_alpha:
+            var cand_alpha = shader.compile_spirv_forward_alpha()
+            if len(cand_alpha) > 0 and validate_spirv_module(cand_alpha).valid:
+                alpha_spv = cand_alpha^
+
+        var reg = self.register_surface_shader_material_spirv(
             shader.name, spv, spv_rt, asset, shader.extract_params(), glsl, wgsl
         )
+        if reg[1] >= 0:
+            self._set_surface_shader_aux_spirv(reg[1], wpo_spv, alpha_spv)
+        return reg
 
     def set_surface_shader_web_sources(
         mut self, shader_id: Int, glsl_es300: String, wgsl: String
@@ -2300,6 +2358,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             self.cpu_material_cel.clear()
             self.cpu_surface_shaders.clear()
             self.cpu_surface_shader_spv.clear()
+            self.cpu_surface_shader_wpo_spv.clear()
+            self.cpu_surface_shader_alpha_spv.clear()
             self.cpu_surface_shader_params.clear()
             self.cpu_surface_shader_glsl.clear()
             self.cpu_surface_shader_wgsl.clear()
@@ -2322,6 +2382,10 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                     _ = self.cpu_surface_shaders.pop()
                     if last_idx < len(self.cpu_surface_shader_spv):
                         _ = self.cpu_surface_shader_spv.pop()
+                    if last_idx < len(self.cpu_surface_shader_wpo_spv):
+                        _ = self.cpu_surface_shader_wpo_spv.pop()
+                    if last_idx < len(self.cpu_surface_shader_alpha_spv):
+                        _ = self.cpu_surface_shader_alpha_spv.pop()
                     if last_idx < len(self.cpu_surface_shader_params):
                         _ = self.cpu_surface_shader_params.pop()
                     if last_idx < len(self.cpu_surface_shader_glsl):
@@ -3804,6 +3868,19 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         gpu.sun_radiance = world.sun_radiance
         gpu.ibl_intensity = world.ibl_intensity
         gpu.exposure = world.camera.exposure
+        ref opt = world.camera.optics
+        if opt.use_physical_lens:
+            gpu.camera_lens.focal_length_mm = max(Float32(8.0), opt.focal_length_mm)
+            gpu.camera_lens.aperture_fstop = max(Float32(0.7), opt.aperture_fstop)
+            gpu.camera_lens.focus_distance_m = max(Float32(0.1), opt.focus_distance_m)
+            gpu.camera_lens.shutter_seconds = max(Float32(1.0e-5), opt.shutter_speed_s)
+            gpu.camera_lens.iso = max(Float32(10.0), opt.iso)
+            gpu.camera_lens.sensor_height_mm = max(Float32(1.0), opt.sensor_height_mm)
+            gpu.camera_lens.vignette_strength = max(Float32(0.0), min(Float32(2.0), opt.vignette_intensity))
+            gpu.enable_bokeh_dof = opt.coc_scale_mm > Float32(0.0) and opt.aperture_fstop < Float32(16.0)
+            gpu.motion_blur_shutter = max(Float32(0.0), min(Float32(1.0), opt.shutter_angle_deg / Float32(360.0)))
+            if isfinite(opt.exposure_scale) and opt.exposure_scale > Float32(1.0e-4):
+                gpu.exposure = opt.exposure_scale
         gpu.solid_background = self.solid_background
         if self.hdri_active:
             gpu.hdri_active = True
