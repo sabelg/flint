@@ -12,7 +12,8 @@ Supports:
     and locale-aware integer formatting via `ctx.catalog`.
 """
 from std.collections import List
-from std.math import isfinite, max, min
+from std.math import abs, isfinite, max, min
+from flint.assets.json import parse_json
 from flint.input.input_map import InputMap
 from flint.text.catalog import format_locale_int
 from flint.text.rich_text import (
@@ -110,6 +111,67 @@ struct HudAccessibilityConfig(Copyable, ImplicitlyCopyable, Movable):
 
     def text_muted(self) -> UInt32:
         return rgba8(226, 232, 240, 255) if self.high_contrast else rgba8(132, 145, 163, 255)
+
+    def to_json(self) -> String:
+        """Serializes this accessibility profile to deterministic JSON for player preferences."""
+        var ts = max(Float32(0.75), min(Float32(2.0), self.text_scale)) if isfinite(self.text_scale) else Float32(1.0)
+        var hs = max(Float32(0.75), min(Float32(1.75), self.hud_scale)) if isfinite(self.hud_scale) else Float32(1.0)
+        var cb = max(COLORBLIND_NONE, min(COLORBLIND_TRITAN, self.colorblind_mode))
+        return (
+            "{\"text_scale\":" + _hud_fmt_f32(ts)
+            + ",\"hud_scale\":" + _hud_fmt_f32(hs)
+            + ",\"high_contrast\":" + ("true" if self.high_contrast else "false")
+            + ",\"colorblind_mode\":" + String(cb)
+            + ",\"subtitles_enabled\":" + ("true" if self.subtitles_enabled else "false")
+            + "}"
+        )
+
+    @staticmethod
+    def from_json(text: String) -> Self:
+        """Parses a player accessibility profile from JSON (fails safely to clamped defaults on malformed input)."""
+        var sb = text.as_bytes()
+        var buf = List[UInt8](capacity=len(sb))
+        for i in range(len(sb)):
+            buf.append(sb[i])
+        var doc = parse_json(buf)
+        if not doc.valid or doc.root < 0:
+            return Self()
+        var ts = Float32(doc.number(doc.object_get(doc.root, "text_scale"), 1.0))
+        var hs = Float32(doc.number(doc.object_get(doc.root, "hud_scale"), 1.0))
+        var hc = doc.boolean(doc.object_get(doc.root, "high_contrast"), False)
+        var cb_node = doc.object_get(doc.root, "colorblind_mode")
+        var cb = doc.integer(cb_node, COLORBLIND_NONE)
+        if cb_node >= 0:
+            var cb_str = doc.text(cb_node, "")
+            if cb_str == "deutan":
+                cb = COLORBLIND_DEUTAN
+            elif cb_str == "protan":
+                cb = COLORBLIND_PROTAN
+            elif cb_str == "tritan":
+                cb = COLORBLIND_TRITAN
+            elif cb_str == "none":
+                cb = COLORBLIND_NONE
+        cb = max(COLORBLIND_NONE, min(COLORBLIND_TRITAN, cb))
+        var subs = doc.boolean(doc.object_get(doc.root, "subtitles_enabled"), True)
+        return Self(ts, hs, hc, cb, subs)
+
+
+comptime AccessibilityProfile = HudAccessibilityConfig
+
+
+def _hud_fmt_f32(v: Float32) -> String:
+    var fv = v if isfinite(v) else Float32(0.0)
+    var neg = fv < Float32(0.0)
+    var av = abs(fv)
+    var scaled = Int(av * Float32(1000.0) + Float32(0.5))
+    var whole = scaled // 1000
+    var frac = scaled % 1000
+    var fs = String(frac)
+    if frac < 10:
+        fs = "00" + fs
+    elif frac < 100:
+        fs = "0" + fs
+    return ("-" if neg else "") + String(whole) + "." + fs
 
 
 struct HudSubtitleEntry(Copyable, Movable):

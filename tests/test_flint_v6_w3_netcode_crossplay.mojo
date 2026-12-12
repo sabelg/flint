@@ -63,8 +63,20 @@ from flint.gameplay.plugin import (
     GameplayEventBus,
     GameplayPlugin,
 )
-from flint.input.input_map import INPUT_DEV_XBOX, InputContext, InputMap
-from flint.platform.input import InputState, PAD_A
+from flint.input.input_map import (
+    BIND_PAD_AXIS_1D,
+    BIND_PAD_STICK_2D,
+    INPUT_DEV_XBOX,
+    InputContext,
+    InputMap,
+)
+from flint.platform.input import (
+    InputState,
+    PAD_A,
+    PAD_AXIS_LEFT_X,
+    PAD_AXIS_LEFT_Y,
+    PAD_AXIS_RT,
+)
 from flint.platform.os import read_bytes, remove_file
 from flint.narrative.kit import (
     DialogueGraph as NarDialogueGraph,
@@ -109,9 +121,12 @@ from flint.net.plugin import (
     NetReplicationResource,
     NetTransportResource,
     NetworkIdentityComponent,
+    PredictionResource,
     ReplicationComponent,
     ReplicationGraphResource,
 )
+from flint.net.lag_comp import StaticOcclusionWorld
+from flint.net.prediction import PredictedState, PredictionCollisionWorld
 from flint.net.kex import (
     ENCRYPTED_CONNECT_TOKEN_BYTES,
     NOISE_PATTERN_IK,
@@ -126,7 +141,6 @@ from flint.net.kex import (
     x25519_public_key,
 )
 from flint.net.matchmaking import MatchmakingQueue, provision_room_from_match
-from flint.net.prediction import PredictedState
 from flint.net.relay import (
     NAT_TYPE_CONE,
     NAT_TYPE_SYMMETRIC,
@@ -156,6 +170,7 @@ from flint.net.rollback import (
     EcsRollbackEntitySlot,
     PhysicsRollbackAdapter,
     PhysicsRollbackInput,
+    ROLLBACK_PACKET_MTU_BYTES,
     ResyncSnapshot,
     RollbackInput,
     RollbackSession,
@@ -183,8 +198,10 @@ from flint.net.ws_transport import (
     WebRtcTransportSession,
     WsTransport,
     extract_x509_ed25519_pubkey,
+    tls13_build_client_finished,
     tls13_build_client_hello,
     tls13_build_server_hello,
+    tls13_process_client_finished,
     tls13_process_server_hello,
     tls13_unwrap_record,
     tls13_wrap_record,
@@ -226,20 +243,32 @@ from flint.ui.button_glyphs import (
     BUTTON_B,
     BUTTON_DPAD_UP,
     BUTTON_LB,
+    BUTTON_LEFT_STICK,
+    BUTTON_NONE,
+    BUTTON_RT,
     BUTTON_X,
     BUTTON_Y,
     CTRL_SYM_NONE,
     CTRL_SYM_SONY_CROSS,
     CTRL_SYM_XBOX_A,
+    INPUT_DEV_SWITCH,
     PAD_LAYOUT_SONY,
     PAD_LAYOUT_SWITCH,
     PAD_LAYOUT_XBOX,
+    button_from_pad_code,
     controller_symbol_id,
     pad_badge_label,
     resolve_button_glyph_from_input_map,
 )
 from flint.ui.context import UiContext
-from flint.ui.hud import HudAccessibilityConfig, HudSubtitleQueue, hud_subtitles
+from flint.ui.hud import (
+    AccessibilityProfile,
+    COLORBLIND_DEUTAN,
+    COLORBLIND_TRITAN,
+    HudAccessibilityConfig,
+    HudSubtitleQueue,
+    hud_subtitles,
+)
 
 
 def _bytes_from_str(s: String) -> List[UInt8]:
@@ -537,9 +566,13 @@ def test_pillar3_tls13_webrtc_pfs_rekey_and_anticheat() raises:
     var ch = tls13_build_client_hello(tls_c, "play.flint.dev")
     var sh = tls13_build_server_hello(tls_s, ch)
     assert_true(sh[0])
-    assert_true(tls_s.handshake_complete)
+    assert_false(tls_s.handshake_complete)  # Fail-closed until client Finished MAC verified!
     assert_true(tls13_process_server_hello(tls_c, sh[1]))
     assert_true(tls_c.handshake_complete)
+    var cfin = tls13_build_client_finished(tls_c)
+    assert_true(tls13_process_client_finished(tls_s, cfin))
+    assert_true(tls_s.handshake_complete)
+    assert_true(tls_s.client_finished_verified)
 
     var msg_c2s = _bytes_from_str("hello over pure-mojo tls 1.3 wss!")
     var rec_c2s = tls13_wrap_record(tls_c, TLS_CONTENT_APPLICATION_DATA, msg_c2s)
@@ -589,6 +622,8 @@ def test_pillar3_tls13_webrtc_pfs_rekey_and_anticheat() raises:
     var d_sh = tls13_build_server_hello(rtc_srv.dtls, d_ch)
     assert_true(d_sh[0])
     assert_true(tls13_process_server_hello(rtc_cli.dtls, d_sh[1]))
+    var d_cfin = tls13_build_client_finished(rtc_cli.dtls)
+    assert_true(tls13_process_client_finished(rtc_srv.dtls, d_cfin))
     var dc_pay = _bytes_from_str("unreliable-rtc-input-frame")
     var sealed_dc = rtc_cli.seal_data_channel_frame(
         channel_id=7, payload=dc_pay, ordered=False, reliable=False, ppid=SCTP_PPID_WEBRTC_BINARY
@@ -1533,6 +1568,8 @@ def test_round3_v7_netcode_ui_camera_world_cutovers() raises:
     var sh = tls13_build_server_hello(tls_s, ch)
     assert_true(sh[0])
     assert_true(tls13_process_server_hello(tls_c, sh[1]))
+    var cfin = tls13_build_client_finished(tls_c)
+    assert_true(tls13_process_client_finished(tls_s, cfin))
     assert_true(tls_c.encrypted_extensions_received)
     assert_true(tls_c.cert_verified)
     var cert_pub = extract_x509_ed25519_pubkey(tls_c.peer_cert_der)
@@ -1544,6 +1581,8 @@ def test_round3_v7_netcode_ui_camera_world_cutovers() raises:
     var rch = tls13_build_client_hello(rtc_c.dtls, "rtc.flint.local")
     var rsh = tls13_build_server_hello(rtc_s.dtls, rch)
     assert_true(rsh[0] and tls13_process_server_hello(rtc_c.dtls, rsh[1]))
+    var rcfin = tls13_build_client_finished(rtc_c.dtls)
+    assert_true(tls13_process_client_finished(rtc_s.dtls, rcfin))
     var init_dtls = rtc_c.seal_sctp_init(is_ack=False)
     assert_true(init_dtls[0])
     assert_equal(classify_udp_datagram(init_dtls[1][0]), UDP_DEMUX_DTLS)
@@ -1637,6 +1676,221 @@ def test_round3_v7_netcode_ui_camera_world_cutovers() raises:
     cam_app.shutdown()
 
 
+# ==============================================================================
+# Round 4 v8 Cutover: Netcode Compile/Zero-Alloc/Fail-Closed Security, Glyphs & Retained Glass UI/HUD
+# ==============================================================================
+
+
+def test_round4_v8_netcode_security_ui_cutover() raises:
+    # 1. PredictionResource.reconcile_from_server compile fix + ClockPacer in NetPlugin + PhysicsWorld static collider sync
+    var pred_res = PredictionResource[PhysicsRollbackInput]()
+    var rep_res = NetReplicationResource()
+    var in_a = PhysicsRollbackInput(Float32(1.0), Float32(0.0), Float32(0.0), Float32(0.0), 0)
+    pred_res.buffer.push_predicted(1, in_a, PredictedState(Vec3(1.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0)), 1, Float32(1.0 / 60.0))
+    pred_res.buffer.push_predicted(2, in_a, PredictedState(Vec3(2.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0)), 2, Float32(1.0 / 60.0))
+    assert_equal(pred_res.buffer.latest_input_seq(), 2)
+    rep_res.receiver.has_acked_input_seq = True
+    rep_res.receiver.last_acked_input_seq = 1
+    rep_res.receiver.entities[1].active = True
+    rep_res.receiver.entities[1].pos = Vec3(1.25, 0.0, 0.0)
+    rep_res.receiver.entities[1].vel = Vec3(1.0, 0.0, 0.0)
+    var rec = pred_res.reconcile_from_server(rep_res, 1, rtt_ms=20.0)
+    assert_true(rec[0])
+    assert_true(pred_res.clock_pacer.samples >= 1)
+    assert_true(abs(rec[1].pos.x - Float32(2.25)) < Float32(0.05))
+
+    var w_phys = PhysicsRollbackAdapter.create_arena(2)
+    var pcol = PredictionCollisionWorld()
+    var socc = StaticOcclusionWorld()
+    assert_true(pcol.sync_static_colliders_from_physics(w_phys.world) >= 1)
+    assert_true(socc.sync_static_colliders_from_physics(w_phys.world) >= 1)
+
+    # 2. Canonical -0.0 == +0.0 EcsRollbackEntitySlot.hash64, zero-alloc flat physics ring,
+    #    direct ecs.World SimdColumn binding, and MTU-chunked ResyncSnapshot (>1160 B)
+    var sl_pos = EcsRollbackEntitySlot()
+    sl_pos.entity_id = 1
+    sl_pos.pos = Vec3(Float32(0.0), Float32(1.0), Float32(0.0))
+    sl_pos.vel = Vec3(Float32(0.0), Float32(0.0), Float32(0.0))
+    var sl_neg = EcsRollbackEntitySlot()
+    sl_neg.entity_id = 1
+    sl_neg.pos = Vec3(Float32(-0.0), Float32(1.0), Float32(-0.0))
+    sl_neg.vel = Vec3(Float32(-0.0), Float32(-0.0), Float32(-0.0))
+    assert_equal(sl_pos.hash64(), sl_neg.hash64())
+
+    w_phys.capture_flat_ring(0)
+    var dyn_idx = len(w_phys.world.bodies) - 1
+    var p0_init = w_phys.world.bodies[dyn_idx].pos
+    w_phys.world.bodies[dyn_idx].pos = Vec3(99.0, 5.0, -33.0)
+    assert_true(w_phys.restore_flat_ring(0))
+    assert_true((w_phys.world.bodies[dyn_idx].pos - p0_init).length() < Float32(1.0e-5))
+
+    # Direct ecs.World SimdColumn span capture/restore in EcsRollbackArena
+    var col_app = EngineApp(AppConfig(title="V8ColArena", headless=True, worker_threads=0))
+    col_app.add_plugin(TransformPlugin())
+    var ce1 = col_app.world.spawn()
+    _ = col_app.world.insert(ce1, LocalTransform(Vec3(3.0, 4.0, 5.0)))
+    var arena = EcsRollbackArena(ring_capacity=8, max_entities=16, raw_slot_capacity=512)
+    var bound_bytes = arena.bind_world_columns(col_app.world)
+    assert_true(bound_bytes > 0)
+    var ch0 = arena.capture_world_columns(10, col_app.world)
+    assert_true(ch0 != UInt64(0))
+    col_app.world.get_ptr_mut[LocalTransform](ce1).value()[unsafe_offset=0].translation = Vec3(-77.0, 0.0, 12.0)
+    assert_true(arena.restore_world_columns(10, col_app.world))
+    var restored_pos = col_app.world.get_ptr[LocalTransform](ce1).value()[unsafe_offset=0].translation
+    assert_true((restored_pos - Vec3(3.0, 4.0, 5.0)).length() < Float32(1.0e-5))
+    col_app.shutdown()
+
+    # MTU-chunked ResyncSnapshot (> ROLLBACK_PACKET_MTU_BYTES)
+    var mtu_sim = VirtualNetSim(seed=812, one_way_latency_ms=10.0, jitter_ms=0.0, loss_rate=0.0)
+    var mep0 = mtu_sim.create_ipv4_peer(0)
+    var mep1 = mtu_sim.create_ipv4_peer(1)
+    var meps = List[NetEndpoint]()
+    meps.append(mep0.local_endpoint())
+    meps.append(mep1.local_endpoint())
+    var msec = _bytes_from_str("flint_v8_mtu_resync_secret_32by!")
+    var ms0 = RollbackSession[PhysicsRollbackInput](0, meps, input_delay_ticks=1, session_secret=msec)
+    var ms1 = RollbackSession[PhysicsRollbackInput](1, meps, input_delay_ticks=1, session_secret=msec)
+    # 16 bodies produces a flat snapshot well above 1160 B -> forces multi-chunk MTU reassembly!
+    var mw0 = PhysicsRollbackAdapter.create_arena(16)
+    var mw1 = PhysicsRollbackAdapter.create_arena(16)
+    ms0.bind_world(mw0)
+    ms1.bind_world(mw1)
+    ms1.desync_detected = True
+    assert_true(ms0.send_resync_snapshot(mw0, mep0, 1, mtu_sim.now_ms()))
+    assert_true(ROLLBACK_PACKET_MTU_BYTES == 1160)
+    assert_equal(ms0.resync_packets_sent, 1)
+    mtu_sim.advance_ms(20.0)
+    ms1.poll_network(mw1, mep1, mtu_sim.now_ms())
+    assert_equal(ms1.resync_packets_applied, 1)
+    assert_false(ms1.desync_detected)
+    _ = mtu_sim.now_ms()
+
+    # 3. Fail-closed security defaults: Noise require_cookie, CoopOpLog caps/ownership, TLS 1.3 Finished MAC, Spectator idle gate
+    var sec_sim = VirtualNetSim(seed=813, one_way_latency_ms=4.0, jitter_ms=0.0, loss_rate=0.0)
+    var fc_hub = NetHub[VirtualEndpoint](sec_sim.create_ipv4_peer(0), accept=True, max_channels=4)
+    var fc_priv = x25519_generate_private()
+    var fc_ed = _bytes_from_str("flint_v8_failclosed_ed25519_32b!")
+    assert_true(fc_hub.enable_noise_pfs_handshake(fc_priv, fc_ed, NOISE_PATTERN_XX))
+    assert_true(fc_hub.require_cookie)
+    _ = sec_sim.now_ms()
+
+    var fc_log = CoopOpLog(peer_id=1)
+    assert_true(fc_log.enforce_capabilities)
+    assert_true(fc_log.enforce_ownership)
+    var unauth_op = CoopOp()
+    var unauth_hlc = HybridLogicalClock(peer_id=9)
+    unauth_op.hlc = unauth_hlc.tick_local(UInt64(1000))
+    unauth_op.op_kind = EDLT_OP_PATCH_TRANSFORM
+    unauth_op.entity_id = UInt64(10)
+    unauth_op.field_mask = FIELD_MASK_TRANSFORM_ALL
+    unauth_op.payload = encode_transform_payload(Vec3(1.0, 2.0, 3.0), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+    assert_false(fc_log.apply_op(unauth_op, physical_ms=UInt64(1000)))
+
+    # TLS 1.3 server rejects app data before client Finished and rejects tampered client Finished MAC
+    var tc = Tls13Session(is_server=False)
+    var ts = Tls13Session(is_server=True)
+    var ch = tls13_build_client_hello(tc, "v8.flint.local")
+    var sh = tls13_build_server_hello(ts, ch)
+    assert_true(sh[0] and tls13_process_server_hello(tc, sh[1]))
+    assert_false(ts.handshake_complete)
+    var early_app = tls13_wrap_record(tc, TLS_CONTENT_APPLICATION_DATA, _bytes_from_str("early"))
+    assert_false(tls13_unwrap_record(ts, early_app)[0])
+    var bad_fin = tls13_build_client_finished(tc)
+    bad_fin[len(bad_fin) - 1] ^= UInt8(0xFF)
+    assert_false(tls13_process_client_finished(ts, bad_fin))
+    assert_false(ts.handshake_complete)
+
+    # SpectatorFanoutChannel skips DVR/wire publishing when active_count == 0
+    var sf = SpectatorFanoutChannel(max_spectators=8)
+    var rgraph = ReplicationGraph()
+    rgraph.upsert_entity(1, Vec3(1.0, 0.0, 0.0))
+    assert_equal(
+        sf.publish_from_rep_graph(
+            1, Float64(16.6), rgraph, Vec3(0.0, 0.0, 0.0), Float32(100.0), CameraPathKnot()
+        ),
+        0,
+    )
+    assert_equal(sf.total_ticks_encoded, 0)
+
+    # 4. Button glyphs: button_from_pad_code(-1) -> BUTTON_NONE (""), AXIS_1D, STICK_2D & INPUT_DEV_SWITCH
+    assert_equal(button_from_pad_code(-1), BUTTON_NONE)
+    assert_equal(pad_badge_label(BUTTON_NONE, PAD_LAYOUT_XBOX), "")
+    var imap = InputMap()
+    var ctx = InputContext("v8_ctx", priority=10)
+    ctx.bind_pad_axis_1d("fire", PAD_AXIS_RT)
+    ctx.bind_pad_stick_2d("move", 0)
+    ctx.bind_pad_button("jump", PAD_A)
+    imap.add_context(ctx^)
+    imap.push_context("v8_ctx")
+    imap.active_device = INPUT_DEV_XBOX
+    var g_rt = resolve_button_glyph_from_input_map(imap, "fire", PAD_LAYOUT_XBOX)
+    assert_equal(g_rt.button_id, BUTTON_RT)
+    var g_stick = resolve_button_glyph_from_input_map(imap, "move", PAD_LAYOUT_XBOX)
+    assert_equal(g_stick.button_id, BUTTON_LEFT_STICK)
+    imap.active_device = INPUT_DEV_SWITCH
+    var g_sw = resolve_button_glyph_from_input_map(imap, "jump")
+    assert_equal(g_sw.button_id, BUTTON_A)
+    assert_equal(g_sw.label, "B")  # Auto-detected INPUT_DEV_SWITCH -> Nintendo Switch South face button is B!
+
+    # 5. Area 4: Zero-boilerplate retained Liquid Glass widgets, GlassStage idle-sleep, modal/disabled/focus gating & HudAccessibilityConfig JSON
+    var ui = UiContext()
+    var labels = List[String]()
+    labels.append("Audio")
+    labels.append("Video")
+    labels.append("Net")
+    var ui_in = InputState()
+    # Frame 1: create retained glass widgets & verify state_map persistence
+    ui.begin_frame(ui_in, Float32(1280.0), Float32(720.0), Float32(0.016))
+    _ = ui.glass_button("gb1", "Play")
+    _ = ui.glass_action_button("gab1", "Apply")
+    var t_idx = ui.glass_tabs("gt1", labels, initial_idx=1)
+    var sw_on = ui.glass_switch("gsw1", initial_checked=True)
+    var sl_v = ui.glass_range_slider("gsl1", initial_01=Float32(0.75))
+    assert_equal(t_idx, 1)
+    assert_true(sw_on)
+    assert_true(abs(sl_v - Float32(0.75)) < Float32(1.0e-4))
+    # Disabled glass button must not fire on click
+    ui.push_disabled(True)
+    var dis_clicked = ui.glass_button("gb_dis", "Locked")
+    assert_false(dis_clicked)
+    ui.pop_disabled()
+    ui.end_frame()
+    assert_true(len(ui.state_map) >= 5)
+
+    # Step frames with no interaction -> GlassStage enters idle-sleep (needs_redraw == False)
+    for _ in range(90):
+        ui.begin_frame(ui_in, Float32(1280.0), Float32(720.0), Float32(0.032))
+        _ = ui.glass_button("gb1", "Play")
+        _ = ui.glass_action_button("gab1", "Apply")
+        assert_equal(ui.glass_tabs("gt1", labels, initial_idx=0), 1)  # Retained!
+        assert_true(ui.glass_switch("gsw1", initial_checked=False))  # Retained!
+        assert_true(abs(ui.glass_range_slider("gsl1", initial_01=Float32(0.1)) - Float32(0.75)) < Float32(1.0e-3))  # Retained!
+        ui.end_frame()
+    assert_false(ui.glass_stage.needs_redraw)
+
+    # AccessibilityProfile / HudAccessibilityConfig JSON roundtrip + malformed fallback
+    var prof = AccessibilityProfile(
+        text_scale=Float32(1.35),
+        hud_scale=Float32(1.25),
+        high_contrast=True,
+        colorblind_mode=COLORBLIND_DEUTAN,
+        subtitles_enabled=False,
+    )
+    var pjson = prof.to_json()
+    var prof_rt = AccessibilityProfile.from_json(pjson)
+    assert_true(abs(prof_rt.text_scale - Float32(1.35)) < Float32(0.01))
+    assert_true(abs(prof_rt.hud_scale - Float32(1.25)) < Float32(0.01))
+    assert_true(prof_rt.high_contrast)
+    assert_equal(prof_rt.colorblind_mode, COLORBLIND_DEUTAN)
+    assert_false(prof_rt.subtitles_enabled)
+    # Named colorblind mode string + malformed JSON safe fallback
+    var prof_str = HudAccessibilityConfig.from_json('{"colorblind_mode":"tritan","text_scale":1.5}')
+    assert_equal(prof_str.colorblind_mode, COLORBLIND_TRITAN)
+    var prof_bad = HudAccessibilityConfig.from_json("{not valid json")
+    assert_true(abs(prof_bad.text_scale - Float32(1.0)) < Float32(1.0e-4))
+    assert_true(prof_bad.subtitles_enabled)
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -1652,4 +1906,6 @@ def main() raises:
     print("[PASS] Round 2 Regressions: RepGraph rot/wrap/NetPlugin, Noise PFS/spoof, Rollback ECS, STUN/NAT, LZ4 save/flags, Optics, UI/Switch/Indic, BRep f64, DXF, WorldRecipe, Floorplan +Z")
     test_round3_v7_netcode_ui_camera_world_cutovers()
     print("[PASS] Round 3 v7 Cutovers: Glyphs, Noise Cookie/Replay/Zeroize, VOIP Jitter, .flitems/WorldSave LZ4, Rollback Arena/Resync, RepGraph Default/Spectator, TLS X.509/DTLS-SCTP, CJK Break, Multi-Slot Optical Camera")
-    print("=== ALL FLINT v6 WAVE 3 + v7 ROUND 3 NETCODE/CROSSPLAY/GAMEPLAY/CAMERA TESTS PASSED ===")
+    test_round4_v8_netcode_security_ui_cutover()
+    print("[PASS] Round 4 v8 Cutover: Prediction Reconcile/ClockPacer/StaticSync, Canonical Rollback/FlatRing/SimdColumns/MTU-Resync, Fail-Closed Noise/CoopOpLog/TLS-Finished/Spectator, Glyphs, Retained Glass UI & AccessibilityProfile JSON")
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8 NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

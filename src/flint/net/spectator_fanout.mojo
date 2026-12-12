@@ -779,9 +779,13 @@ struct SpectatorFanoutChannel(Movable):
         camera: CameraPathKnot,
         spectator_client_id: Int = 999999,
         is_keyframe: Bool = False,
+        record_when_idle: Bool = False,
     ) -> Int:
         """Unifies `SpectatorFanoutChannel` with `ReplicationGraph`: pulls sparse spatial-AOI updates
-        at full world-scale coordinates (>10 km) and broadcasts once into the 3D DVR ring."""
+        at full world-scale coordinates (>10 km) and broadcasts once into the 3D DVR ring.
+        Skips DVR/wire encoding when `active_count == 0` unless `record_when_idle=True`."""
+        if self.active_count <= 0 and not record_when_idle:
+            return 0
         var upd = graph.collect_client_updates(
             spectator_client_id, observer_pos, aoi_radius, tick
         )

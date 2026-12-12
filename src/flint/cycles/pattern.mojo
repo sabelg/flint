@@ -333,6 +333,8 @@ struct Params(Copyable, Movable):
     var has_sound: Bool
     var vals: Array[Float64, P_COUNT]
     var mask: Int
+    var sig_nodes: Array[Int, P_COUNT]
+    var sig_mask: Int
 
     def __init__(out self):
         self.raw = True
@@ -343,6 +345,8 @@ struct Params(Copyable, Movable):
         self.has_sound = False
         self.vals = Array[Float64, P_COUNT](fill=0.0)
         self.mask = 0
+        self.sig_nodes = Array[Int, P_COUNT](fill=-1)
+        self.sig_mask = 0
 
     def has(self, id: Int) -> Bool:
         if id == P_SOUND:
@@ -357,6 +361,23 @@ struct Params(Copyable, Movable):
     def set(mut self, id: Int, value: Float64):
         self.vals[id] = value
         self.mask |= 1 << id
+        self.raw = False
+
+    def has_signal(self, id: Int) -> Bool:
+        if id < 0 or id >= P_COUNT:
+            return False
+        return ((self.sig_mask >> id) & 1 == 1) and self.sig_nodes[id] >= 0
+
+    def get_signal(self, id: Int) -> Int:
+        if self.has_signal(id):
+            return self.sig_nodes[id]
+        return -1
+
+    def set_signal(mut self, id: Int, node_id: Int):
+        if id < 0 or id >= P_COUNT or node_id < 0:
+            return
+        self.sig_nodes[id] = node_id
+        self.sig_mask |= 1 << id
         self.raw = False
 
     def set_sound(mut self, name: String):
@@ -1044,7 +1065,38 @@ def merge_params(op: Int, left: Params, right: Params) -> Params:
                 out.set(id, _combine(op, out.vals[id], right.vals[id]))
             else:
                 out.set(id, right.vals[id])
+        if right.has_signal(id):
+            if not out.has_signal(id) or op != OP_KEEP:
+                out.set_signal(id, right.sig_nodes[id])
     return out^
+
+
+def _signal_value_f64(shape: Int, x: Float64, seed: Int) -> Float64:
+    if not isfinite(x):
+        return 0.5
+    var ph = x - floor(x)
+    if shape == SIG_SINE:
+        return 0.5 + 0.5 * sin(ph * 6.283185307179586)
+    if shape == SIG_COSINE:
+        return 0.5 + 0.5 * sin((ph + 0.25) * 6.283185307179586)
+    if shape == SIG_SAW:
+        return ph
+    if shape == SIG_ISAW:
+        return 1.0 - ph
+    if shape == SIG_TRI:
+        return ph * 2.0 if ph < 0.5 else 2.0 - ph * 2.0
+    if shape == SIG_SQUARE:
+        return 0.0 if ph < 0.5 else 1.0
+    if shape == SIG_PERLIN:
+        var px = x
+        if abs(px) > 1.0e12:
+            px = px - floor(px / 65536.0) * 65536.0
+        var i = Int(floor(px))
+        var a = time_hash(Frac(i, 1), seed)
+        var b = time_hash(Frac(i + 1, 1), seed)
+        var s = ph * ph * (3.0 - 2.0 * ph)
+        return a + (b - a) * s
+    return time_hash(Frac.from_float(x), seed)
 
 
 def _signal_value(shape: Int, t: Frac, seed: Int) -> Float64:
@@ -1352,6 +1404,40 @@ struct Pattern(Copyable, Movable):
                 out.append(all[i].copy())
         return out^
 
+    def is_continuous_signal(self, id: Int, depth: Int = 0) -> Bool:
+        """Returns True if node `id` is a continuous `K_SIGNAL` (or `K_RANGE`/`K_FAST`/`K_SHIFT` wrapping one)."""
+        if id < 0 or id >= len(self.nodes) or depth > 32:
+            return False
+        var n = self.nodes[id]
+        if n.kind == K_SIGNAL:
+            return True
+        if n.kind == K_RANGE or n.kind == K_FAST or n.kind == K_SHIFT:
+            return self.is_continuous_signal(n.a, depth + 1)
+        return False
+
+    def sample_signal_f64(self, id: Int, t: Float64, depth: Int = 0) -> Float64:
+        """Zero-allocation continuous signal evaluation at floating-point cycle time `t`."""
+        if id < 0 or id >= len(self.nodes) or depth > 32 or not isfinite(t):
+            return 0.0
+        var n = self.nodes[id]
+        var k = n.kind
+        if k == K_SIGNAL:
+            return _signal_value_f64(n.c, t, n.d)
+        if k == K_RANGE:
+            var v = self.sample_signal_f64(n.a, t, depth + 1)
+            return n.x + v * (n.y - n.x)
+        if k == K_FAST:
+            if n.f.num <= 0 or n.f.den <= 0:
+                return 0.0
+            return self.sample_signal_f64(n.a, t * n.f.to_float(), depth + 1)
+        if k == K_SHIFT:
+            return self.sample_signal_f64(n.a, t + n.f.to_float(), depth + 1)
+        if k == K_ATOM:
+            return self.atoms[n.a].num if self.atoms[n.a].has_num else 0.0
+        if k == K_IRAND:
+            return floor(time_hash(Frac.from_float(t), 31) * Float64(n.c))
+        return 0.0
+
     def sample_signal(self, id: Int, t: Frac, depth: Int = 0) -> Float64:
         """Evaluates a continuous `K_SIGNAL` (or `K_RANGE`/`K_FAST`/`K_SHIFT`/`K_ATOM`)
         node at fractional cycle time `t` with zero heap allocation."""
@@ -1591,6 +1677,7 @@ struct Pattern(Copyable, Movable):
             arena.rewind(w)
             return
         if k == K_CONTROL:
+            var is_sig = n.c != P_SOUND and self.is_continuous_signal(n.a)
             var m = arena.mark()
             self._query_push_arena(n.a, begin, end, arena, budget, steps, depth + 1)
             var w = m
@@ -1615,6 +1702,8 @@ struct Pattern(Copyable, Movable):
                         p.set_sound(wd)
                 elif arena.scratch[j].value.has_num:
                     p.set(n.c, arena.scratch[j].value.num)
+                    if is_sig:
+                        p.set_signal(n.c, n.a)
                 else:
                     keep = False
                 if keep:

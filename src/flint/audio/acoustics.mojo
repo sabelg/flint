@@ -25,15 +25,17 @@ comptime MAT_FOLIAGE: UInt16 = 7
 comptime CLEAR_CUTOFF_HZ: Float32 = 20000.0
 
 
-@fieldwise_init
 struct AcousticMaterial(Copyable, ImplicitlyCopyable, Movable):
-    """Acoustic surface properties for raycast transmission loss and Sabine reverb."""
+    """Acoustic surface properties for 3-band raycast transmission loss and Sabine reverb."""
     var id: UInt16
     var absorption_low: Float32
     var absorption_mid: Float32
     var absorption_high: Float32
     var transmission_loss_db: Float32
     var scattering: Float32
+    var transmission_loss_low_db: Float32
+    var transmission_loss_mid_db: Float32
+    var transmission_loss_high_db: Float32
 
     def __init__(out self):
         self.id = MAT_STRUCTURAL_DEFAULT
@@ -42,6 +44,44 @@ struct AcousticMaterial(Copyable, ImplicitlyCopyable, Movable):
         self.absorption_high = 0.12
         self.transmission_loss_db = 24.0
         self.scattering = 0.15
+        self.transmission_loss_low_db = 16.0
+        self.transmission_loss_mid_db = 24.0
+        self.transmission_loss_high_db = 32.0
+
+    def __init__(
+        out self,
+        id: UInt16,
+        absorption_low: Float32,
+        absorption_mid: Float32,
+        absorption_high: Float32,
+        transmission_loss_db: Float32,
+        scattering: Float32,
+        transmission_loss_low_db: Float32 = -1.0,
+        transmission_loss_mid_db: Float32 = -1.0,
+        transmission_loss_high_db: Float32 = -1.0,
+    ):
+        self.id = id
+        self.absorption_low = absorption_low
+        self.absorption_mid = absorption_mid
+        self.absorption_high = absorption_high
+        self.transmission_loss_db = transmission_loss_db
+        self.scattering = scattering
+        # Acoustic mass law: low frequencies transmit more easily, high frequencies attenuate more
+        self.transmission_loss_low_db = (
+            transmission_loss_low_db
+            if transmission_loss_low_db >= Float32(0.0)
+            else transmission_loss_db * Float32(0.65)
+        )
+        self.transmission_loss_mid_db = (
+            transmission_loss_mid_db
+            if transmission_loss_mid_db >= Float32(0.0)
+            else transmission_loss_db
+        )
+        self.transmission_loss_high_db = (
+            transmission_loss_high_db
+            if transmission_loss_high_db >= Float32(0.0)
+            else transmission_loss_db * Float32(1.35)
+        )
 
 
 struct AcousticMaterialTable(Copyable, Movable):
@@ -51,21 +91,21 @@ struct AcousticMaterialTable(Copyable, Movable):
     def __init__(out self):
         self.materials = List[AcousticMaterial]()
         # 0: Default structural wall (concrete plaster)
-        self.materials.append(AcousticMaterial(MAT_STRUCTURAL_DEFAULT, 0.05, 0.08, 0.12, 24.0, 0.15))
+        self.materials.append(AcousticMaterial(MAT_STRUCTURAL_DEFAULT, 0.05, 0.08, 0.12, 24.0, 0.15, 16.0, 24.0, 32.0))
         # 1: Dense poured concrete
-        self.materials.append(AcousticMaterial(MAT_CONCRETE, 0.03, 0.06, 0.09, 28.0, 0.12))
+        self.materials.append(AcousticMaterial(MAT_CONCRETE, 0.03, 0.06, 0.09, 28.0, 0.12, 20.0, 28.0, 38.0))
         # 2: Steel / bulkhead hull
-        self.materials.append(AcousticMaterial(MAT_METAL, 0.02, 0.04, 0.06, 32.0, 0.08))
+        self.materials.append(AcousticMaterial(MAT_METAL, 0.02, 0.04, 0.06, 32.0, 0.08, 22.0, 32.0, 42.0))
         # 3: Timber / interior wood panel
-        self.materials.append(AcousticMaterial(MAT_WOOD, 0.12, 0.15, 0.18, 14.0, 0.22))
+        self.materials.append(AcousticMaterial(MAT_WOOD, 0.12, 0.15, 0.18, 14.0, 0.22, 9.0, 14.0, 21.0))
         # 4: Architectural glass
-        self.materials.append(AcousticMaterial(MAT_GLASS, 0.18, 0.08, 0.05, 10.0, 0.06))
+        self.materials.append(AcousticMaterial(MAT_GLASS, 0.18, 0.08, 0.05, 10.0, 0.06, 6.0, 10.0, 17.0))
         # 5: Heavy acoustic carpet / fabric
-        self.materials.append(AcousticMaterial(MAT_CARPET, 0.15, 0.52, 0.72, 9.0, 0.45))
+        self.materials.append(AcousticMaterial(MAT_CARPET, 0.15, 0.52, 0.72, 9.0, 0.45, 3.0, 9.0, 18.0))
         # 6: Cavern / stone rockface
-        self.materials.append(AcousticMaterial(MAT_ROCK, 0.04, 0.07, 0.11, 30.0, 0.55))
+        self.materials.append(AcousticMaterial(MAT_ROCK, 0.04, 0.07, 0.11, 30.0, 0.55, 22.0, 30.0, 40.0))
         # 7: Foliage / hedge canopy
-        self.materials.append(AcousticMaterial(MAT_FOLIAGE, 0.10, 0.38, 0.62, 5.0, 0.75))
+        self.materials.append(AcousticMaterial(MAT_FOLIAGE, 0.10, 0.38, 0.62, 5.0, 0.75, 1.5, 5.0, 12.0))
 
     def get(self, mat_id: UInt16) -> AcousticMaterial:
         var idx = Int(mat_id)
@@ -82,7 +122,7 @@ struct AcousticMaterialTable(Copyable, Movable):
 
 @fieldwise_init
 struct AcousticOcclusionResult(Copyable, ImplicitlyCopyable, Movable):
-    """Result of direct + 4-ray aperture portal fan acoustic raycast."""
+    """Result of direct + 4-ray aperture portal fan acoustic raycast with 3-band transmission loss."""
     var direct_blocked: Bool
     var wall_hits: Int
     var fan_open_rays: Int
@@ -94,6 +134,12 @@ struct AcousticOcclusionResult(Copyable, ImplicitlyCopyable, Movable):
     var occlusion_cutoff_hz: Float32
     var virtual_source_pos: Vec3
     var bend_angle_rad: Float32
+    var tl_low_db: Float32
+    var tl_mid_db: Float32
+    var tl_high_db: Float32
+    var gain_low: Float32
+    var gain_mid: Float32
+    var gain_high: Float32
 
     def __init__(out self):
         self.direct_blocked = False
@@ -107,6 +153,12 @@ struct AcousticOcclusionResult(Copyable, ImplicitlyCopyable, Movable):
         self.occlusion_cutoff_hz = CLEAR_CUTOFF_HZ
         self.virtual_source_pos = Vec3()
         self.bend_angle_rad = 0.0
+        self.tl_low_db = 0.0
+        self.tl_mid_db = 0.0
+        self.tl_high_db = 0.0
+        self.gain_low = 1.0
+        self.gain_mid = 1.0
+        self.gain_high = 1.0
 
 
 @fieldwise_init
@@ -171,6 +223,9 @@ def evaluate_emitter_acoustics(
     var traveled = eps
     var remaining = dist - Float32(2.0) * eps
     var total_tl_db = Float32(0.0)
+    var total_tl_lo = Float32(0.0)
+    var total_tl_mid = Float32(0.0)
+    var total_tl_hi = Float32(0.0)
     var hits = 0
     var last_wall_t = Float32(-1.0)
     var inside_closed_wall = False
@@ -197,6 +252,9 @@ def evaluate_emitter_acoustics(
             hits += 1
             var mat = materials.get(hit.material_id)
             total_tl_db += mat.transmission_loss_db
+            total_tl_lo += mat.transmission_loss_low_db
+            total_tl_mid += mat.transmission_loss_mid_db
+            total_tl_hi += mat.transmission_loss_high_db
             last_wall_t = hit_t
             inside_closed_wall = not is_backface
 
@@ -258,6 +316,12 @@ def evaluate_emitter_acoustics(
         res.obstruction_factor = grazing_block * Float32(0.35)
         res.room_occlusion_factor = 0.0
         res.transmission_loss_db = grazing_block * Float32(2.0)
+        res.tl_low_db = grazing_block * Float32(0.5)
+        res.tl_mid_db = grazing_block * Float32(2.0)
+        res.tl_high_db = grazing_block * Float32(4.0)
+        res.gain_low = _db_to_linear(-res.tl_low_db)
+        res.gain_mid = _db_to_linear(-res.tl_mid_db)
+        res.gain_high = _db_to_linear(-res.tl_high_db)
         res.occlusion_gain = _db_to_linear(-res.transmission_loss_db)
         res.occlusion_cutoff_hz = CLEAR_CUTOFF_HZ - grazing_block * Float32(3500.0)
         res.virtual_source_pos = emitter_pos
@@ -277,14 +341,24 @@ def evaluate_emitter_acoustics(
     res.obstruction_factor = res.portal_openness
     res.room_occlusion_factor = Float32(1.0) - res.portal_openness
 
-    # Effective dB loss blends diffracted pillar shadow (~6-9 dB) vs full wall transmission loss (24+ dB)
+    # Effective 3-band dB loss: low freqs diffract around pillars readily, high freqs suffer full shadow/mass-law TL
+    var diff_lo = min(total_tl_lo, Float32(3.5))
+    var diff_mid = min(total_tl_mid, Float32(7.5))
+    var diff_hi = min(total_tl_hi, Float32(12.5))
+    res.tl_low_db = diff_lo * res.portal_openness + total_tl_lo * res.room_occlusion_factor
+    res.tl_mid_db = diff_mid * res.portal_openness + total_tl_mid * res.room_occlusion_factor
+    res.tl_high_db = diff_hi * res.portal_openness + total_tl_hi * res.room_occlusion_factor
+    res.gain_low = max(Float32(0.01), _db_to_linear(-res.tl_low_db))
+    res.gain_mid = max(Float32(0.01), _db_to_linear(-res.tl_mid_db))
+    res.gain_high = max(Float32(0.005), _db_to_linear(-res.tl_high_db))
+
     var diffracted_db = min(total_tl_db, Float32(7.5))
     var eff_db = diffracted_db * res.portal_openness + total_tl_db * res.room_occlusion_factor
     res.transmission_loss_db = eff_db
     res.occlusion_gain = max(Float32(0.01), _db_to_linear(-eff_db))
 
-    # Low-pass cutoff: 20 kHz clear -> ~2.4 kHz behind thin pillar -> < 500 Hz behind sealed concrete wall
-    var sealed_cutoff = max(Float32(220.0), CLEAR_CUTOFF_HZ * exp(-total_tl_db * Float32(0.165)))
+    # Low-pass cutoff driven by 3-band high-frequency TL (20 kHz clear -> ~2.4 kHz behind pillar -> < 500 Hz behind concrete)
+    var sealed_cutoff = max(Float32(220.0), CLEAR_CUTOFF_HZ * exp(-total_tl_hi * Float32(0.125)))
     var pillar_cutoff = Float32(2400.0)
     res.occlusion_cutoff_hz = pillar_cutoff * res.portal_openness + sealed_cutoff * res.room_occlusion_factor
     return res^
@@ -941,3 +1015,74 @@ def trace_multiband_room_acoustics(
 
     _sort_early_reflections_by_delay(out.early_reflections)
     return out^
+
+
+def trace_emitter_early_reflections(
+    bvh: Bvh8MeshCollider,
+    materials: AcousticMaterialTable,
+    listener_pos: Vec3,
+    emitter_pos: Vec3,
+    num_rays: Int = 12,
+    max_ray_dist: Float32 = 40.0,
+    max_taps: Int = 8,
+) -> List[AcousticEarlyReflection]:
+    """Traces per-emitter 1st-order specular/scattered early-reflection taps from `emitter_pos`
+    to `listener_pos` over `Bvh8MeshCollider`, returning delay-sorted directional 3-band taps."""
+    var taps = List[AcousticEarlyReflection]()
+    if (
+        len(bvh.nodes) == 0
+        or bvh.root_node < 0
+        or not isfinite(listener_pos.x)
+        or not isfinite(emitter_pos.x)
+    ):
+        return taps^
+    var rays = max(6, min(64, num_rays))
+    var cap = max(1, min(24, max_taps))
+    var safe_max = max(Float32(0.5), min(Float32(120.0), max_ray_dist)) if isfinite(max_ray_dist) else Float32(40.0)
+    var eps = Float32(0.025)
+
+    for ri in range(rays):
+        if len(taps) >= cap:
+            break
+        var rdir = _fibonacci_sphere_dir(ri, rays)
+        var orig = emitter_pos + rdir * eps
+        var hit = bvh.raycast(orig, rdir, safe_max)
+        if not hit.hit or not isfinite(hit.t):
+            continue
+        var d1 = max(Float32(0.1), min(safe_max, hit.t))
+        var hit_pt = orig + rdir * d1
+        var nrm = hit.normal
+        if nrm.dot(rdir) > Float32(0.0):
+            nrm = nrm * Float32(-1.0)
+        var to_l = listener_pos - hit_pt
+        var d2 = to_l.length()
+        if d2 <= Float32(0.08):
+            continue
+        var total_d = d1 + d2
+        var delay_s = total_d / SPEED_OF_SOUND_MPS
+        if delay_s < Float32(0.0015) or delay_s > Float32(0.16):
+            continue
+        if not _bvh_segment_clear(bvh, True, hit_pt + nrm * eps, listener_pos, eps):
+            continue
+        var mat = materials.get(hit.material_id)
+        var a_lo = max(Float32(0.01), min(Float32(0.99), mat.absorption_low))
+        var a_mid = max(Float32(0.01), min(Float32(0.99), mat.absorption_mid))
+        var a_hi = max(Float32(0.01), min(Float32(0.99), mat.absorption_high))
+        var scat = max(Float32(0.0), min(Float32(1.0), mat.scattering))
+        var dist_att = Float32(1.0) / max(Float32(1.0), total_d * Float32(0.65))
+        var air_hi = exp(-total_d * Float32(0.008))
+        # Direction arriving at listener from the reflection point
+        var arrival_dir = (hit_pt - listener_pos) * (Float32(1.0) / d2)
+        taps.append(
+            AcousticEarlyReflection(
+                delay_s,
+                arrival_dir,
+                sqrt(Float32(1.0) - a_lo) * dist_att,
+                sqrt(Float32(1.0) - a_mid) * dist_att,
+                sqrt(Float32(1.0) - a_hi) * dist_att * air_hi,
+                1,
+                scat,
+            )
+        )
+    _sort_early_reflections_by_delay(taps)
+    return taps^

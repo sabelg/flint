@@ -1107,6 +1107,40 @@ struct StereoNupolaConvolver(Copyable, Movable):
             out_lr[i * 2 + 1] = self.scratch_in_r[i] * dry + self.scratch_wet_r[i] * self.wet_mix
 
 
+struct PrebakedFoaNupolaIr(Copyable, Movable):
+    """Off-RT precomputed 4-channel ACN/SN3D FOA 3-tier NUPOLA IR for lock-free RT handoff."""
+    var base_block: Int
+    var wet_mix: Float32
+    var conv_w: NupolaConvolver
+    var conv_y: NupolaConvolver
+    var conv_z: NupolaConvolver
+    var conv_x: NupolaConvolver
+
+    def __init__(out self, base_block: Int = 256, wet_mix: Float32 = 0.25):
+        self.base_block = base_block
+        self.wet_mix = max(Float32(0.0), min(Float32(1.0), wet_mix))
+        self.conv_w = NupolaConvolver(base_block)
+        self.conv_y = NupolaConvolver(base_block)
+        self.conv_z = NupolaConvolver(base_block)
+        self.conv_x = NupolaConvolver(base_block)
+
+    @staticmethod
+    def bake(
+        ir_w: List[Float32],
+        ir_y: List[Float32],
+        ir_z: List[Float32],
+        ir_x: List[Float32],
+        base_block: Int = 256,
+        wet_mix: Float32 = 0.25,
+    ) -> Self:
+        var out = Self(base_block, wet_mix)
+        out.conv_w.load_ir(ir_w)
+        out.conv_y.load_ir(ir_y)
+        out.conv_z.load_ir(ir_z)
+        out.conv_x.load_ir(ir_x)
+        return out^
+
+
 struct FoaNupolaConvolver(Copyable, Movable):
     """4-channel ACN/SN3D FOA spatial reverb convolver using 3-tier NUPOLA (1-4 s spatial IRs)."""
     var conv_w: NupolaConvolver
@@ -1131,6 +1165,10 @@ struct FoaNupolaConvolver(Copyable, Movable):
         self.scratch_out_z = List[Float32](length=b, fill=Float32(0.0))
         self.scratch_out_x = List[Float32](length=b, fill=Float32(0.0))
 
+    @always_inline
+    def has_ir(self) -> Bool:
+        return self.conv_w.has_ir() or self.conv_y.has_ir() or self.conv_z.has_ir() or self.conv_x.has_ir()
+
     def load_foa_ir(
         mut self,
         ir_w: List[Float32],
@@ -1142,6 +1180,13 @@ struct FoaNupolaConvolver(Copyable, Movable):
         self.conv_y.load_ir(ir_y)
         self.conv_z.load_ir(ir_z)
         self.conv_x.load_ir(ir_x)
+
+    def swap_prebaked_ir(mut self, mut pre: PrebakedFoaNupolaIr):
+        """Zero-allocation RT-safe swap of all 4 FOA NUPOLA convolver partition sets."""
+        self.conv_w.swap_from(pre.conv_w)
+        self.conv_y.swap_from(pre.conv_y)
+        self.conv_z.swap_from(pre.conv_z)
+        self.conv_x.swap_from(pre.conv_x)
 
     def process_block(
         mut self,

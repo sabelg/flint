@@ -25,11 +25,14 @@ from flint.core.detmath import (
     det_sin,
     f32_bits,
     f32_from_bits,
+    hash_canonical_f32,
+    normalize_zero_f32,
 )
 from flint.core.detsort import mix64
 from flint.core.lz4 import address_of, hash_list, lz4_pack, lz4_unpack
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
+from flint.ecs.world import World
 from flint.net.bitpack import BitReader, BitWriter
 from flint.net.channel import seq_gt
 from flint.net.crypto import (
@@ -64,6 +67,7 @@ from flint.net.relay import (
     decode_relay_endpoint_at,
 )
 from flint.net.socket_udp import DatagramView, NetEndpoint, NetTransport
+from flint.physics.events import CachedContact
 from flint.physics.world import PhysicsWorld
 
 comptime ROLLBACK_SNAPSHOT_RING: Int = 64
@@ -76,7 +80,10 @@ comptime _INPUT_RING_MASK: Int = 255
 comptime _CHECKSUM_RING_CAP: Int = 256
 comptime _CHECKSUM_RING_MASK: Int = 255
 comptime _RB_WIRE_MAGIC: UInt32 = 0x50474746  # "FGGP"
-comptime _RB_RESYNC_WIRE_MAGIC: UInt32 = 0x52474746  # "FGGR" (AEAD ResyncSnapshot)
+comptime _RB_RESYNC_WIRE_MAGIC: UInt32 = 0x52474746  # "FGGR" (single-packet AEAD ResyncSnapshot)
+comptime _RB_RESYNC_CHUNK_WIRE_MAGIC: UInt32 = 0x43474746  # "FGGC" (MTU-chunked AEAD ResyncSnapshot)
+comptime _RB_RESYNC_CHUNK_HDR_BYTES: Int = 10  # resync_id(2) + chunk_idx(2) + chunk_count(2) + total_len(4)
+comptime _PHYS_FLAT_SNAP_MAGIC: UInt32 = 0x544C4650  # "PFLT" (zero-alloc flat physics snapshot)
 comptime _RB_AEAD_HEADER_BYTES: Int = 21  # magic(4) + session_token(8) + sender_id(1) + nonce(8)
 comptime _RB_AEAD_OVERHEAD_BYTES: Int = _RB_AEAD_HEADER_BYTES + AEAD_TAG_BYTES  # 37 bytes
 comptime _RB_MAX_REMOTE_TICK_DRIFT: Int = 256
@@ -485,6 +492,19 @@ struct RollbackSession[InputT: RollbackInput](Movable):
     var resyncs_applied: Int
     var resync_packets_sent: Int
     var resync_packets_applied: Int
+    var resync_chunks_sent: Int
+    var resync_chunks_received: Int
+    var auto_resync_on_desync: Bool
+    var auto_resyncs_triggered: Int
+    var _last_auto_resync_tick: Int
+    var _next_resync_id: UInt16
+    var _resync_rx_id: UInt16
+    var _resync_rx_sender: Int
+    var _resync_rx_total_chunks: Int
+    var _resync_rx_total_len: Int
+    var _resync_rx_count: Int
+    var _resync_rx_received: List[Bool]
+    var _resync_rx_buf: List[UInt8]
 
     # Reusable zero-alloc scratch buffers
     var tx_bit_writer: BitWriter
@@ -675,6 +695,19 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self.resyncs_applied = 0
         self.resync_packets_sent = 0
         self.resync_packets_applied = 0
+        self.resync_chunks_sent = 0
+        self.resync_chunks_received = 0
+        self.auto_resync_on_desync = True
+        self.auto_resyncs_triggered = 0
+        self._last_auto_resync_tick = -1
+        self._next_resync_id = 1
+        self._resync_rx_id = 0
+        self._resync_rx_sender = -1
+        self._resync_rx_total_chunks = 0
+        self._resync_rx_total_len = 0
+        self._resync_rx_count = 0
+        self._resync_rx_received = List[Bool]()
+        self._resync_rx_buf = List[UInt8]()
 
         self.tx_bit_writer = BitWriter(256)
         self.canon_writer = BitWriter(64)
@@ -1452,7 +1485,11 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                     pkt_len = view.length - RELAY_HEADER_BYTES
                     expected_src_peer = hdr.src_peer
                     is_relayed_rx = True
-                elif magic != _RB_WIRE_MAGIC and magic != _RB_RESYNC_WIRE_MAGIC:
+                elif (
+                    magic != _RB_WIRE_MAGIC
+                    and magic != _RB_RESYNC_WIRE_MAGIC
+                    and magic != _RB_RESYNC_CHUNK_WIRE_MAGIC
+                ):
                     continue
 
                 if not self._crypto_ready or pkt_len < _RB_AEAD_OVERHEAD_BYTES:
@@ -1469,6 +1506,7 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                 if hdr_r.overflowed or (
                     inner_magic != _RB_WIRE_MAGIC
                     and inner_magic != _RB_RESYNC_WIRE_MAGIC
+                    and inner_magic != _RB_RESYNC_CHUNK_WIRE_MAGIC
                 ):
                     self.spoofed_packets_dropped += 1
                     continue
@@ -1514,8 +1552,72 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                     continue
                 self.peer_rx_replay[sender_id].record(pkt_nonce)
 
-                if inner_magic == _RB_RESYNC_WIRE_MAGIC:
-                    var resync_raw = self._rx_decrypt_scratch.copy()
+                if inner_magic == _RB_RESYNC_WIRE_MAGIC or inner_magic == _RB_RESYNC_CHUNK_WIRE_MAGIC:
+                    var full_resync_pt = List[UInt8]()
+                    var ready = False
+                    if inner_magic == _RB_RESYNC_WIRE_MAGIC:
+                        full_resync_pt = self._rx_decrypt_scratch.copy()
+                        ready = True
+                    else:
+                        if len(self._rx_decrypt_scratch) < _RB_RESYNC_CHUNK_HDR_BYTES:
+                            self.spoofed_packets_dropped += 1
+                            continue
+                        var cr = SnapshotReader(
+                            Int(self._rx_decrypt_scratch.unsafe_ptr()),
+                            len(self._rx_decrypt_scratch),
+                        )
+                        var r_id = UInt16(cr.u8()) | (UInt16(cr.u8()) << 8)
+                        var c_idx = Int(UInt16(cr.u8()) | (UInt16(cr.u8()) << 8))
+                        var c_cnt = Int(UInt16(cr.u8()) | (UInt16(cr.u8()) << 8))
+                        var tot_len = Int(cr.u32())
+                        _ = len(self._rx_decrypt_scratch)
+                        if (
+                            c_cnt <= 0
+                            or c_cnt > 1024
+                            or c_idx < 0
+                            or c_idx >= c_cnt
+                            or tot_len <= 0
+                            or tot_len > (1 << 20)
+                        ):
+                            self.spoofed_packets_dropped += 1
+                            continue
+                        var payload_len = len(self._rx_decrypt_scratch) - _RB_RESYNC_CHUNK_HDR_BYTES
+                        if (
+                            self._resync_rx_id != r_id
+                            or self._resync_rx_sender != sender_id
+                            or self._resync_rx_total_chunks != c_cnt
+                            or self._resync_rx_total_len != tot_len
+                        ):
+                            self._resync_rx_id = r_id
+                            self._resync_rx_sender = sender_id
+                            self._resync_rx_total_chunks = c_cnt
+                            self._resync_rx_total_len = tot_len
+                            self._resync_rx_count = 0
+                            self._resync_rx_received = List[Bool](length=c_cnt, fill=False)
+                            self._resync_rx_buf = List[UInt8](length=tot_len, fill=UInt8(0))
+                        # Infer fixed stride from ceiling(tot_len / c_cnt) matching sender chunking
+                        var chunk_stride = (tot_len + c_cnt - 1) // c_cnt
+                        var dst_off = c_idx * chunk_stride
+                        if dst_off + payload_len > tot_len:
+                            self.spoofed_packets_dropped += 1
+                            continue
+                        if not self._resync_rx_received[c_idx]:
+                            for bi in range(payload_len):
+                                self._resync_rx_buf[dst_off + bi] = self._rx_decrypt_scratch[
+                                    _RB_RESYNC_CHUNK_HDR_BYTES + bi
+                                ]
+                            self._resync_rx_received[c_idx] = True
+                            self._resync_rx_count += 1
+                        self.resync_chunks_received += 1
+                        self.packets_received += 1
+                        if self._resync_rx_count >= c_cnt:
+                            full_resync_pt = self._resync_rx_buf.copy()
+                            self._resync_rx_total_chunks = 0
+                            self._resync_rx_count = 0
+                            ready = True
+                    if not ready:
+                        continue
+                    var resync_raw = full_resync_pt^
                     if (
                         len(resync_raw) > 1
                         and resync_raw[0] == UInt8(1)
@@ -1534,7 +1636,8 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                         dec_resync[1], world
                     ):
                         self.resync_packets_applied += 1
-                        self.packets_received += 1
+                        if inner_magic == _RB_RESYNC_WIRE_MAGIC:
+                            self.packets_received += 1
                         earliest_mispredict = self.current_tick
                     else:
                         self.spoofed_packets_dropped += 1
@@ -1682,6 +1785,20 @@ struct RollbackSession[InputT: RollbackInput](Movable):
 
         self._advance_confirmed_ticks()
 
+        # Auto-trigger authoritative MTU-chunked ResyncSnapshot on desync_detected (host peer 0 -> desynced peer)
+        if (
+            self.auto_resync_on_desync
+            and self.desync_detected
+            and self.local_peer_id == 0
+            and self.desync_peer >= 0
+            and self.desync_peer < self.num_peers
+            and self.desync_peer != self.local_peer_id
+            and self.desync_tick != self._last_auto_resync_tick
+        ):
+            self._last_auto_resync_tick = self.desync_tick
+            if self.send_resync_snapshot(world, transport, self.desync_peer, now_ms):
+                self.auto_resyncs_triggered += 1
+
     def should_stall_frame(mut self) -> Bool:
         """Returns `True` when local simulation must pause 1 frame for prediction cap or Rift pacing."""
         if self.num_peers <= 1:
@@ -1819,45 +1936,21 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self.resyncs_applied += 1
         return True
 
-    def send_resync_snapshot[
-        WorldT: RollbackWorld, TransT: NetTransport
+    def _send_aead_resync_frame[
+        TransT: NetTransport
     ](
         mut self,
-        world: WorldT,
         mut transport: TransT,
         dst_peer: Int,
-        now_ms: Float64 = 0.0,
-        tick: Int = -1,
+        wire_magic: UInt32,
+        pt: List[UInt8],
     ) -> Bool:
-        """Transmits an AEAD-protected authoritative `ResyncSnapshot` directly over `transport` to `dst_peer`."""
-        _ = now_ms
-        if (
-            not self._crypto_ready
-            or dst_peer < 0
-            or dst_peer >= self.num_peers
-            or dst_peer == self.local_peer_id
-        ):
-            return False
-        var snap = self.export_resync_snapshot(world, tick=tick)
-        var raw_pt = snap.encode_bytes()
-        if len(raw_pt) == 0:
-            return False
-        var packed_pt = lz4_pack(raw_pt)
-        var pt = List[UInt8](capacity=1 + min(len(raw_pt), len(packed_pt)))
-        if len(packed_pt) > 0 and len(packed_pt) < len(raw_pt):
-            pt.append(UInt8(1))
-            for pi in range(len(packed_pt)):
-                pt.append(packed_pt[pi])
-        else:
-            pt.append(UInt8(0))
-            for pi in range(len(raw_pt)):
-                pt.append(raw_pt[pi])
         var pt_len = len(pt)
         var nonce = self.peer_tx_nonce[dst_peer]
         self.peer_tx_nonce[dst_peer] = nonce + 1
         self._tx_aead_scratch.clear()
         self._tx_aead_scratch.reserve(_RB_AEAD_OVERHEAD_BYTES + pt_len)
-        _rb_append_u32_le(self._tx_aead_scratch, _RB_RESYNC_WIRE_MAGIC)
+        _rb_append_u32_le(self._tx_aead_scratch, wire_magic)
         _rb_append_u64_le(self._tx_aead_scratch, self.session_token)
         self._tx_aead_scratch.append(UInt8(self.local_peer_id & 0xFF))
         _rb_append_u64_le(self._tx_aead_scratch, nonce)
@@ -1907,11 +2000,90 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                 inner_len,
             )
         _ = len(self._tx_aead_scratch)
-        if ok:
-            self.resync_packets_sent += 1
-            self.packets_sent += 1
-            _ = transport.flush_sends()
         return ok
+
+    def send_resync_snapshot[
+        WorldT: RollbackWorld, TransT: NetTransport
+    ](
+        mut self,
+        world: WorldT,
+        mut transport: TransT,
+        dst_peer: Int,
+        now_ms: Float64 = 0.0,
+        tick: Int = -1,
+    ) -> Bool:
+        """Transmits an AEAD-protected authoritative `ResyncSnapshot` over `transport` to `dst_peer`,
+        automatically MTU-chunking (`ROLLBACK_PACKET_MTU_BYTES = 1160`) payloads that exceed one datagram."""
+        _ = now_ms
+        if (
+            not self._crypto_ready
+            or dst_peer < 0
+            or dst_peer >= self.num_peers
+            or dst_peer == self.local_peer_id
+        ):
+            return False
+        var snap = self.export_resync_snapshot(world, tick=tick)
+        var raw_pt = snap.encode_bytes()
+        if len(raw_pt) == 0:
+            return False
+        var packed_pt = lz4_pack(raw_pt)
+        var pt = List[UInt8](capacity=1 + min(len(raw_pt), len(packed_pt)))
+        if len(packed_pt) > 0 and len(packed_pt) < len(raw_pt):
+            pt.append(UInt8(1))
+            for pi in range(len(packed_pt)):
+                pt.append(packed_pt[pi])
+        else:
+            pt.append(UInt8(0))
+            for pi in range(len(raw_pt)):
+                pt.append(raw_pt[pi])
+
+        var relay_ovh = RELAY_HEADER_BYTES if self.is_peer_relayed(dst_peer) else 0
+        var max_single_pt = ROLLBACK_PACKET_MTU_BYTES - _RB_AEAD_OVERHEAD_BYTES - relay_ovh
+        if len(pt) <= max_single_pt:
+            var ok = self._send_aead_resync_frame(
+                transport, dst_peer, _RB_RESYNC_WIRE_MAGIC, pt
+            )
+            if ok:
+                self.resync_packets_sent += 1
+                self.packets_sent += 1
+                _ = transport.flush_sends()
+            return ok
+
+        var max_chunk_data = max(
+            64, max_single_pt - _RB_RESYNC_CHUNK_HDR_BYTES
+        )
+        var tot_len = len(pt)
+        var chunk_cnt = (tot_len + max_chunk_data - 1) // max_chunk_data
+        var chunk_stride = (tot_len + chunk_cnt - 1) // chunk_cnt
+        var r_id = self._next_resync_id
+        self._next_resync_id = UInt16((Int(self._next_resync_id) + 1) & 0xFFFF)
+        if self._next_resync_id == 0:
+            self._next_resync_id = 1
+        var all_ok = True
+        for c_idx in range(chunk_cnt):
+            var off = c_idx * chunk_stride
+            var clen = min(chunk_stride, tot_len - off)
+            var chunk_pt = List[UInt8](capacity=_RB_RESYNC_CHUNK_HDR_BYTES + clen)
+            chunk_pt.append(UInt8(r_id & 0xFF))
+            chunk_pt.append(UInt8((r_id >> 8) & 0xFF))
+            chunk_pt.append(UInt8(c_idx & 0xFF))
+            chunk_pt.append(UInt8((c_idx >> 8) & 0xFF))
+            chunk_pt.append(UInt8(chunk_cnt & 0xFF))
+            chunk_pt.append(UInt8((chunk_cnt >> 8) & 0xFF))
+            _rb_append_u32_le(chunk_pt, UInt32(tot_len))
+            for bi in range(clen):
+                chunk_pt.append(pt[off + bi])
+            if self._send_aead_resync_frame(
+                transport, dst_peer, _RB_RESYNC_CHUNK_WIRE_MAGIC, chunk_pt
+            ):
+                self.resync_chunks_sent += 1
+                self.packets_sent += 1
+            else:
+                all_ok = False
+        if all_ok:
+            self.resync_packets_sent += 1
+            _ = transport.flush_sends()
+        return all_ok
 
     def capture_ecs_frame(
         mut self,
@@ -2020,15 +2192,89 @@ struct PhysicsRollbackInput(RollbackInput):
         )
 
 
+@fieldwise_init
+struct PhysicsFlatBodyState(Copyable, ImplicitlyCopyable, Movable):
+    """Flat POD mutable body snapshot stored in `PhysicsRollbackAdapter`'s zero-alloc ring."""
+    var pos: Vec3
+    var rot: Quat
+    var linear_vel: Vec3
+    var angular_vel: Vec3
+    var force_accum: Vec3
+    var torque_accum: Vec3
+    var awake: Bool
+    var sleep_ticks: Int
+    var in_water: Bool
+    var water_volume_id: Int
+    var active: Bool
+
+    def __init__(out self):
+        self.pos = Vec3()
+        self.rot = Quat.identity()
+        self.linear_vel = Vec3()
+        self.angular_vel = Vec3()
+        self.force_accum = Vec3()
+        self.torque_accum = Vec3()
+        self.awake = True
+        self.sleep_ticks = 0
+        self.in_water = False
+        self.water_volume_id = -1
+        self.active = True
+
+
+struct PhysicsFlatStateSlot(Movable):
+    """Pre-allocated zero-heap-allocation rollback ring slot for `PhysicsWorld`."""
+    var tick: Int
+    var time_s: Float32
+    var body_count: Int
+    var bodies: List[PhysicsFlatBodyState]
+    var cache_next_id: Int
+    var cache_entries: List[CachedContact]
+    var touching_a: List[Int]
+    var touching_b: List[Int]
+    var island_labels: List[Int]
+    var island_link_a: List[Int]
+    var island_link_b: List[Int]
+    var island_pending: List[Int]
+    var island_splits: Int
+    var island_merges: Int
+    var graph_keys: List[Int]
+    var graph_colours: List[Int]
+    var graph_overflow: Int
+    var graph_used: Int
+
+    def __init__(out self, body_cap: Int = 32):
+        self.tick = -1
+        self.time_s = 0.0
+        self.body_count = 0
+        self.bodies = List[PhysicsFlatBodyState](length=max(1, body_cap), fill=PhysicsFlatBodyState())
+        self.cache_next_id = 0
+        self.cache_entries = List[CachedContact](capacity=64)
+        self.touching_a = List[Int](capacity=64)
+        self.touching_b = List[Int](capacity=64)
+        self.island_labels = List[Int](capacity=max(1, body_cap))
+        self.island_link_a = List[Int](capacity=64)
+        self.island_link_b = List[Int](capacity=64)
+        self.island_pending = List[Int](capacity=max(1, body_cap))
+        self.island_splits = 0
+        self.island_merges = 0
+        self.graph_keys = List[Int](capacity=64)
+        self.graph_colours = List[Int](capacity=64)
+        self.graph_overflow = 0
+        self.graph_used = 0
+
+
 struct PhysicsRollbackAdapter(RollbackWorld):
     """Drives a real `flint.physics.world.PhysicsWorld` inside `RollbackSession` via
-    bit-exact `'PHYW'` `PhysicsWorld.serialize` / `PhysicsWorld.deserialize` snapshots."""
+    a zero-alloc flat POD state ring & direct `SnapshotReader` in-place restore (no `BlobReader`/
+    `PhysicsWorld.deserialize` heap churn per rollback)."""
     var world: PhysicsWorld
     var player_body_ids: List[Int]
     var fixed_dt: Float32
     var snapshot_load_failed: Bool
     var snapshot_load_failures: Int
     var snapshot_load_error: String
+    var flat_ring: List[PhysicsFlatStateSlot]
+    var flat_restores_performed: Int
 
     def __init__(
         out self,
@@ -2038,11 +2284,25 @@ struct PhysicsRollbackAdapter(RollbackWorld):
     ):
         self.world = world^
         self.world.settings.force_serial = True
+        var bcap = max(16, len(self.world.bodies))
+        self.world.cache.entries.reserve(128)
+        self.world.cache.touching_a.reserve(128)
+        self.world.cache.touching_b.reserve(128)
+        self.world.islands.label.reserve(bcap)
+        self.world.islands.link_a.reserve(128)
+        self.world.islands.link_b.reserve(128)
+        self.world.islands.pending.reserve(bcap)
+        self.world.graph.keys.reserve(128)
+        self.world.graph.colours.reserve(128)
         self.player_body_ids = player_body_ids.copy()
         self.fixed_dt = fixed_dt
         self.snapshot_load_failed = False
         self.snapshot_load_failures = 0
         self.snapshot_load_error = String("")
+        self.flat_ring = List[PhysicsFlatStateSlot](capacity=ROLLBACK_SNAPSHOT_RING)
+        for _ in range(ROLLBACK_SNAPSHOT_RING):
+            self.flat_ring.append(PhysicsFlatStateSlot(bcap))
+        self.flat_restores_performed = 0
 
     @staticmethod
     def create_arena(
@@ -2136,30 +2396,319 @@ struct PhysicsRollbackAdapter(RollbackWorld):
 
         return PhysicsRollbackAdapter(pw^, pids, fixed_dt=fixed_dt)
 
+    def capture_flat_ring(mut self, tick: Int):
+        """Captures `self.world` dynamic state into pre-allocated `flat_ring[tick & 63]` with zero heap allocs."""
+        var s = tick & ROLLBACK_SNAPSHOT_MASK
+        ref slot = self.flat_ring[s]
+        var nb = len(self.world.bodies)
+        if nb > len(slot.bodies):
+            slot.bodies.resize(nb, PhysicsFlatBodyState())
+        slot.tick = tick
+        slot.time_s = self.world.time_s
+        slot.body_count = nb
+        for i in range(nb):
+            ref b = self.world.bodies[i]
+            slot.bodies[i] = PhysicsFlatBodyState(
+                b.pos, b.rot, b.linear_vel, b.angular_vel,
+                b.force_accum, b.torque_accum,
+                b.awake, b.sleep_ticks, b.in_water, b.water_volume_id, b.active,
+            )
+        slot.cache_next_id = self.world.cache.next_id
+        slot.cache_entries.clear()
+        for i in range(len(self.world.cache.entries)):
+            slot.cache_entries.append(self.world.cache.entries[i])
+        slot.touching_a.clear()
+        slot.touching_b.clear()
+        for i in range(len(self.world.cache.touching_a)):
+            slot.touching_a.append(self.world.cache.touching_a[i])
+            slot.touching_b.append(self.world.cache.touching_b[i])
+        slot.island_labels.clear()
+        for i in range(len(self.world.islands.label)):
+            slot.island_labels.append(self.world.islands.label[i])
+        slot.island_link_a.clear()
+        slot.island_link_b.clear()
+        for i in range(len(self.world.islands.link_a)):
+            slot.island_link_a.append(self.world.islands.link_a[i])
+            slot.island_link_b.append(self.world.islands.link_b[i])
+        slot.island_pending.clear()
+        for i in range(len(self.world.islands.pending)):
+            slot.island_pending.append(self.world.islands.pending[i])
+        slot.island_splits = self.world.islands.splits
+        slot.island_merges = self.world.islands.merges
+        slot.graph_keys.clear()
+        slot.graph_colours.clear()
+        for i in range(len(self.world.graph.keys)):
+            slot.graph_keys.append(self.world.graph.keys[i])
+            slot.graph_colours.append(self.world.graph.colours[i])
+        slot.graph_overflow = self.world.graph.overflow
+        slot.graph_used = self.world.graph.used
+
+    def restore_flat_ring(mut self, tick: Int) -> Bool:
+        """Restores `self.world` in-place from `flat_ring[tick & 63]` with zero heap allocations."""
+        var s = tick & ROLLBACK_SNAPSHOT_MASK
+        ref slot = self.flat_ring[s]
+        if slot.tick != tick or slot.body_count != len(self.world.bodies):
+            return False
+        self.world.tick = tick
+        self.world.time_s = slot.time_s
+        for i in range(slot.body_count):
+            var fb = slot.bodies[i]
+            self.world.bodies[i].pos = fb.pos
+            self.world.bodies[i].rot = fb.rot
+            self.world.bodies[i].linear_vel = fb.linear_vel
+            self.world.bodies[i].angular_vel = fb.angular_vel
+            self.world.bodies[i].force_accum = fb.force_accum
+            self.world.bodies[i].torque_accum = fb.torque_accum
+            self.world.bodies[i].awake = fb.awake
+            self.world.bodies[i].sleep_ticks = fb.sleep_ticks
+            self.world.bodies[i].in_water = fb.in_water
+            self.world.bodies[i].water_volume_id = fb.water_volume_id
+            self.world.bodies[i].active = fb.active
+        self.world.cache.next_id = slot.cache_next_id
+        self.world.cache.entries.clear()
+        for i in range(len(slot.cache_entries)):
+            self.world.cache.entries.append(slot.cache_entries[i])
+        self.world.cache.touching_a.clear()
+        self.world.cache.touching_b.clear()
+        for i in range(len(slot.touching_a)):
+            self.world.cache.touching_a.append(slot.touching_a[i])
+            self.world.cache.touching_b.append(slot.touching_b[i])
+        self.world.cache.tick_pairs.clear()
+        self.world.cache._entries_dirty = True
+        self.world.islands.label.clear()
+        for i in range(len(slot.island_labels)):
+            self.world.islands.label.append(slot.island_labels[i])
+        self.world.islands.link_a.clear()
+        self.world.islands.link_b.clear()
+        for i in range(len(slot.island_link_a)):
+            self.world.islands.link_a.append(slot.island_link_a[i])
+            self.world.islands.link_b.append(slot.island_link_b[i])
+        self.world.islands.pending.clear()
+        for i in range(len(slot.island_pending)):
+            self.world.islands.pending.append(slot.island_pending[i])
+        self.world.islands.splits = slot.island_splits
+        self.world.islands.merges = slot.island_merges
+        self.world._island_index_dirty = True
+        self.world._bp_topology_dirty = True
+        self.world.graph.keys.clear()
+        self.world.graph.colours.clear()
+        for i in range(len(slot.graph_keys)):
+            self.world.graph.keys.append(slot.graph_keys[i])
+            self.world.graph.colours.append(slot.graph_colours[i])
+        self.world.graph.overflow = slot.graph_overflow
+        self.world.graph.used = slot.graph_used
+        self.world.events.clear()
+        self.world.trigger_events.clear()
+        self.world.settings.force_serial = True
+        self.flat_restores_performed += 1
+        return True
+
     def save_snapshot(self, mut writer: BlobWriter):
-        self.world.serialize(writer)
+        """Writes zero-alloc flat POD physics state directly into `writer` (reusing ring capacity)."""
+        writer.u32(_PHYS_FLAT_SNAP_MAGIC)
+        writer.integer(self.world.tick)
+        writer.f32(self.world.time_s)
+        var nb = len(self.world.bodies)
+        writer.integer(nb)
+        for i in range(nb):
+            ref b = self.world.bodies[i]
+            writer.vec3(b.pos)
+            writer.quat(b.rot)
+            writer.vec3(b.linear_vel)
+            writer.vec3(b.angular_vel)
+            writer.vec3(b.force_accum)
+            writer.vec3(b.torque_accum)
+            writer.boolean(b.awake)
+            writer.integer(b.sleep_ticks)
+            writer.boolean(b.in_water)
+            writer.integer(b.water_volume_id)
+            writer.boolean(b.active)
+        writer.integer(self.world.cache.next_id)
+        var nc = len(self.world.cache.entries)
+        writer.integer(nc)
+        for i in range(nc):
+            ref c = self.world.cache.entries[i]
+            writer.integer(c.a)
+            writer.integer(c.b)
+            writer.integer(c.feature)
+            writer.integer(c.id)
+            writer.integer(c.ticks)
+            writer.vec3(c.normal)
+            writer.vec3(c.anchor)
+            writer.f32(c.impulse)
+            writer.vec3(c.tangent)
+            writer.boolean(c.seen)
+        var nt = len(self.world.cache.touching_a)
+        writer.integer(nt)
+        for i in range(nt):
+            writer.integer(self.world.cache.touching_a[i])
+            writer.integer(self.world.cache.touching_b[i])
+        var nl = len(self.world.islands.label)
+        writer.integer(nl)
+        for i in range(nl):
+            writer.integer(self.world.islands.label[i])
+        var nlk = len(self.world.islands.link_a)
+        writer.integer(nlk)
+        for i in range(nlk):
+            writer.integer(self.world.islands.link_a[i])
+            writer.integer(self.world.islands.link_b[i])
+        var np = len(self.world.islands.pending)
+        writer.integer(np)
+        for i in range(np):
+            writer.integer(self.world.islands.pending[i])
+        writer.integer(self.world.islands.splits)
+        writer.integer(self.world.islands.merges)
+        var ng = len(self.world.graph.keys)
+        writer.integer(ng)
+        for i in range(ng):
+            writer.integer(self.world.graph.keys[i])
+            writer.integer(self.world.graph.colours[i])
+        writer.integer(self.world.graph.overflow)
+        writer.integer(self.world.graph.used)
 
     def load_snapshot(mut self, addr: Int, length: Int):
-        if addr == 0 or length <= 0:
+        """Restores `PhysicsWorld` directly from `(addr, length)` via zero-alloc `SnapshotReader`
+        (eliminating per-rollback `BlobReader` / `List[UInt8]` / `PhysicsWorld.deserialize` heap allocs)."""
+        if addr == 0 or length < 24:
             self.snapshot_load_failed = True
             self.snapshot_load_failures += 1
-            self.snapshot_load_error = String("empty or null snapshot buffer")
+            self.snapshot_load_error = String("empty or truncated snapshot buffer")
             return
-        var bytes = List[UInt8](unsafe_uninit_length=length)
-        _ = external_call["memcpy", Int](
-            Int(bytes.unsafe_ptr()), addr, length
-        )
-        var reader = BlobReader(bytes^)
-        try:
-            self.world.deserialize(reader)
-            self.world.settings.force_serial = True
-            self.snapshot_load_failed = False
-            self.snapshot_load_error = String("")
-        except e:
+        var r = SnapshotReader(addr, length)
+        var magic = r.u32()
+        if r.failed or magic != _PHYS_FLAT_SNAP_MAGIC:
             self.snapshot_load_failed = True
             self.snapshot_load_failures += 1
-            self.snapshot_load_error = String(e)
-            print("PhysicsRollbackAdapter.load_snapshot failed:", e)
+            self.snapshot_load_error = String("invalid flat physics snapshot magic")
+            return
+        var w_tick = r.integer()
+        var w_time = r.f32()
+        var nb = r.integer()
+        if r.failed or nb != len(self.world.bodies):
+            self.snapshot_load_failed = True
+            self.snapshot_load_failures += 1
+            self.snapshot_load_error = String("flat physics snapshot body count mismatch")
+            return
+        # Save into pre-allocated flat ring slot for atomic validation before committing
+        var s = max(0, w_tick) & ROLLBACK_SNAPSHOT_MASK
+        ref slot = self.flat_ring[s]
+        if nb > len(slot.bodies):
+            slot.bodies.resize(nb, PhysicsFlatBodyState())
+        slot.tick = w_tick
+        slot.time_s = w_time
+        slot.body_count = nb
+        for i in range(nb):
+            var pos = r.vec3()
+            var rot = r.quat()
+            var lv = r.vec3()
+            var av = r.vec3()
+            var fa = r.vec3()
+            var ta = r.vec3()
+            var awk = r.boolean()
+            var slp = r.integer()
+            var inw = r.boolean()
+            var wvid = r.integer()
+            var act = r.boolean()
+            if r.failed:
+                self.snapshot_load_failed = True
+                self.snapshot_load_failures += 1
+                self.snapshot_load_error = String("truncated flat physics body payload")
+                return
+            slot.bodies[i] = PhysicsFlatBodyState(
+                pos, rot, lv, av, fa, ta, awk, slp, inw, wvid, act
+            )
+        slot.cache_next_id = r.integer()
+        var nc = r.integer()
+        if r.failed or nc < 0 or nc > 65536:
+            self.snapshot_load_failed = True
+            self.snapshot_load_failures += 1
+            self.snapshot_load_error = String("invalid flat physics cache count")
+            return
+        slot.cache_entries.clear()
+        for _ in range(nc):
+            var ca = r.integer()
+            var cb = r.integer()
+            var cf = r.integer()
+            var cid = r.integer()
+            var ct = r.integer()
+            var cn = r.vec3()
+            var can = r.vec3()
+            var cimp = r.f32()
+            var ctan = r.vec3()
+            var cseen = r.boolean()
+            if r.failed:
+                self.snapshot_load_failed = True
+                self.snapshot_load_failures += 1
+                self.snapshot_load_error = String("truncated flat physics cache payload")
+                return
+            var cc = CachedContact(ca, cb, cf, cid, cn, can, cimp)
+            cc.ticks = ct
+            cc.tangent = ctan
+            cc.seen = cseen
+            slot.cache_entries.append(cc)
+        var nt = r.integer()
+        if r.failed or nt < 0 or nt > 65536:
+            self.snapshot_load_failed = True
+            self.snapshot_load_failures += 1
+            self.snapshot_load_error = String("invalid flat physics touching count")
+            return
+        slot.touching_a.clear()
+        slot.touching_b.clear()
+        for _ in range(nt):
+            slot.touching_a.append(r.integer())
+            slot.touching_b.append(r.integer())
+        var nl = r.integer()
+        if r.failed or nl < 0 or nl > 65536:
+            self.snapshot_load_failed = True
+            self.snapshot_load_failures += 1
+            self.snapshot_load_error = String("invalid flat physics island labels")
+            return
+        slot.island_labels.clear()
+        for _ in range(nl):
+            slot.island_labels.append(r.integer())
+        var nlk = r.integer()
+        if r.failed or nlk < 0 or nlk > 65536:
+            self.snapshot_load_failed = True
+            self.snapshot_load_failures += 1
+            self.snapshot_load_error = String("invalid flat physics island links")
+            return
+        slot.island_link_a.clear()
+        slot.island_link_b.clear()
+        for _ in range(nlk):
+            slot.island_link_a.append(r.integer())
+            slot.island_link_b.append(r.integer())
+        var np = r.integer()
+        if r.failed or np < 0 or np > 65536:
+            self.snapshot_load_failed = True
+            self.snapshot_load_failures += 1
+            self.snapshot_load_error = String("invalid flat physics island pending")
+            return
+        slot.island_pending.clear()
+        for _ in range(np):
+            slot.island_pending.append(r.integer())
+        slot.island_splits = r.integer()
+        slot.island_merges = r.integer()
+        var ng = r.integer()
+        if r.failed or ng < 0 or ng > 65536:
+            self.snapshot_load_failed = True
+            self.snapshot_load_failures += 1
+            self.snapshot_load_error = String("invalid flat physics graph count")
+            return
+        slot.graph_keys.clear()
+        slot.graph_colours.clear()
+        for _ in range(ng):
+            slot.graph_keys.append(r.integer())
+            slot.graph_colours.append(r.integer())
+        slot.graph_overflow = r.integer()
+        slot.graph_used = r.integer()
+        if r.failed:
+            self.snapshot_load_failed = True
+            self.snapshot_load_failures += 1
+            self.snapshot_load_error = String("truncated flat physics tail")
+            return
+        _ = self.restore_flat_ring(w_tick)
+        self.snapshot_load_failed = False
+        self.snapshot_load_error = String("")
 
     def step_rollback_tick(
         mut self, inputs_addr: Int, peer_count: Int, tick: Int
@@ -2233,15 +2782,23 @@ struct EcsRollbackEntitySlot(Copyable, ImplicitlyCopyable, Movable):
 
     def hash64(self) -> UInt64:
         var h = mix64(UInt64(self.entity_id) ^ (UInt64(1 if self.active else 0) << 63))
-        h = mix64(h ^ (UInt64(f32_bits(self.pos.x)) | (UInt64(f32_bits(self.pos.y)) << 32)))
-        h = mix64(h ^ (UInt64(f32_bits(self.pos.z)) | (UInt64(f32_bits(self.vel.x)) << 32)))
-        h = mix64(h ^ (UInt64(f32_bits(self.vel.y)) | (UInt64(f32_bits(self.vel.z)) << 32)))
-        h = mix64(h ^ (UInt64(f32_bits(self.rot.x)) | (UInt64(f32_bits(self.rot.y)) << 32)))
-        h = mix64(h ^ (UInt64(f32_bits(self.rot.z)) | (UInt64(f32_bits(self.rot.w)) << 32)))
-        h = mix64(h ^ (UInt64(f32_bits(self.ang_vel.x)) | (UInt64(f32_bits(self.ang_vel.y)) << 32)))
-        h = mix64(h ^ (UInt64(f32_bits(self.ang_vel.z)) | (UInt64(f32_bits(self.hp)) << 32)))
-        h = mix64(h ^ (UInt64(f32_bits(self.poise)) | (UInt64(self.state_flags) << 32)))
-        return mix64(h ^ UInt64(self.team))
+        h = hash_canonical_f32(normalize_zero_f32(self.pos.x), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.pos.y), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.pos.z), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.vel.x), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.vel.y), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.vel.z), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.rot.x), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.rot.y), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.rot.z), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.rot.w), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.ang_vel.x), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.ang_vel.y), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.ang_vel.z), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.hp), h)
+        h = hash_canonical_f32(normalize_zero_f32(self.poise), h)
+        h = mix64(h ^ (UInt64(self.state_flags) | (UInt64(self.team) << 32)))
+        return h
 
 
 struct ResyncSnapshot(Copyable, Movable):
@@ -2331,9 +2888,31 @@ struct ResyncSnapshot(Copyable, Movable):
         return (not r.failed, out^)
 
 
+@fieldwise_init
+struct EcsColumnSpanBinding(Copyable, ImplicitlyCopyable, Movable):
+    """Bound POD `ecs.World` archetype chunk `SimdColumn` span mirrored directly into `EcsRollbackArena`."""
+    var arch_idx: Int
+    var chunk_idx: Int
+    var col_idx: Int
+    var comp_type_id: Int
+    var byte_offset_in_slot: Int
+    var byte_len: Int
+    var row_count: Int
+
+    def __init__(out self):
+        self.arch_idx = -1
+        self.chunk_idx = -1
+        self.col_idx = -1
+        self.comp_type_id = -1
+        self.byte_offset_in_slot = 0
+        self.byte_len = 0
+        self.row_count = 0
+
+
 struct EcsRollbackArena(Movable):
     """Pre-allocated zero-heap-allocation-per-tick ring of flat ECS transform/physics/combat snapshots
-    with automatic checksum verification and authoritative `ResyncSnapshot` recovery."""
+    and direct `ecs.World` archetype `SimdColumn` spans with automatic checksum verification
+    and authoritative `ResyncSnapshot` recovery."""
     var ring_capacity: Int
     var max_entities: Int
     var raw_slot_capacity: Int
@@ -2343,6 +2922,8 @@ struct EcsRollbackArena(Movable):
     var slot_hashes: List[UInt64]
     var entities_flat: List[EcsRollbackEntitySlot]
     var raw_flat: List[UInt8]
+    var column_bindings: List[EcsColumnSpanBinding]
+    var bound_column_bytes: Int
     var heap_allocs_per_tick: Int
     var captures_performed: Int
     var restores_performed: Int
@@ -2372,6 +2953,8 @@ struct EcsRollbackArena(Movable):
             length=self.ring_capacity * self.raw_slot_capacity,
             fill=UInt8(0),
         )
+        self.column_bindings = List[EcsColumnSpanBinding]()
+        self.bound_column_bytes = 0
         self.heap_allocs_per_tick = 0
         self.captures_performed = 0
         self.restores_performed = 0
@@ -2379,6 +2962,103 @@ struct EcsRollbackArena(Movable):
         self.desync_tick = -1
         self.desync_count = 0
         self.resyncs_applied = 0
+
+    def bind_world_columns(mut self, world: World) -> Int:
+        """Binds directly to all POD `ecs.World` archetype chunk `SimdColumn` spans and pre-sizes
+        `raw_flat` once during setup so per-tick capture/restore perform zero heap allocations."""
+        self.column_bindings.clear()
+        var offset = 0
+        for ai in range(len(world.archetypes)):
+            ref arch = world.archetypes[ai]
+            for chi in range(len(arch.chunks)):
+                ref chunk = arch.chunks[chi]
+                if chunk.count <= 0 or chunk.slab_ptr == 0:
+                    continue
+                for ci in range(len(arch.comp_type_ids)):
+                    var tid = arch.comp_type_ids[ci]
+                    ref info = world.components[tid]
+                    if info.byte_size <= 0 or info.has_custom_bin:
+                        continue
+                    var blen = chunk.count * info.byte_size
+                    self.column_bindings.append(
+                        EcsColumnSpanBinding(ai, chi, ci, tid, offset, blen, chunk.count)
+                    )
+                    offset += blen
+        self.bound_column_bytes = offset
+        if offset > 0:
+            self.ensure_raw_capacity(offset)
+        return offset
+
+    def capture_world_columns(mut self, tick: Int, world: World) -> UInt64:
+        """Copies all bound `ecs.World` archetype `SimdColumn` spans directly into `raw_flat`
+        at `tick`'s ring slot with zero heap allocations and returns its canonical 64-bit hash."""
+        if len(self.column_bindings) == 0:
+            _ = self.bind_world_columns(world)
+        var slot = self._slot_index(tick)
+        var raw_base = slot * self.raw_slot_capacity
+        var h = mix64(UInt64(tick) ^ UInt64(len(self.column_bindings)))
+        var total = 0
+        for bi in range(len(self.column_bindings)):
+            var bd = self.column_bindings[bi]
+            if bd.arch_idx < 0 or bd.arch_idx >= len(world.archetypes):
+                continue
+            ref arch = world.archetypes[bd.arch_idx]
+            if bd.chunk_idx < 0 or bd.chunk_idx >= len(arch.chunks):
+                continue
+            ref chunk = arch.chunks[bd.chunk_idx]
+            var col_ptr = chunk.column_ptr(bd.col_idx)
+            var copy_len = min(bd.byte_len, chunk.count * chunk.col_elem_sizes[bd.col_idx])
+            if col_ptr == 0 or copy_len <= 0 or bd.byte_offset_in_slot + copy_len > self.raw_slot_capacity:
+                continue
+            _ = external_call["memcpy", Int](
+                Int(self.raw_flat.unsafe_ptr()) + raw_base + bd.byte_offset_in_slot,
+                col_ptr,
+                copy_len,
+            )
+            for k in range(copy_len):
+                h = mix64(
+                    h
+                    ^ (
+                        UInt64(self.raw_flat[raw_base + bd.byte_offset_in_slot + k])
+                        + UInt64(bd.byte_offset_in_slot + k)
+                    )
+                )
+            total = max(total, bd.byte_offset_in_slot + copy_len)
+        self.slot_raw_lengths[slot] = total
+        if h == 0:
+            h = 1
+        self.slot_ticks[slot] = tick
+        self.slot_hashes[slot] = h
+        self.captures_performed += 1
+        return h
+
+    def restore_world_columns(mut self, tick: Int, mut world: World) -> Bool:
+        """Restores all bound `ecs.World` archetype `SimdColumn` spans in-place from `tick` with zero allocs."""
+        var slot = self._slot_index(tick)
+        if self.slot_ticks[slot] != tick or len(self.column_bindings) == 0:
+            return False
+        var raw_base = slot * self.raw_slot_capacity
+        var change_tick = world.current_tick
+        for bi in range(len(self.column_bindings)):
+            var bd = self.column_bindings[bi]
+            if bd.arch_idx < 0 or bd.arch_idx >= len(world.archetypes):
+                continue
+            ref arch = world.archetypes[bd.arch_idx]
+            if bd.chunk_idx < 0 or bd.chunk_idx >= len(arch.chunks):
+                continue
+            ref chunk = arch.chunks[bd.chunk_idx]
+            var col_ptr = chunk.column_ptr(bd.col_idx)
+            var copy_len = min(bd.byte_len, chunk.count * chunk.col_elem_sizes[bd.col_idx])
+            if col_ptr == 0 or copy_len <= 0 or bd.byte_offset_in_slot + copy_len > self.raw_slot_capacity:
+                continue
+            _ = external_call["memcpy", Int](
+                col_ptr,
+                Int(self.raw_flat.unsafe_ptr()) + raw_base + bd.byte_offset_in_slot,
+                copy_len,
+            )
+            chunk.mark_all_groups_changed(bd.col_idx, change_tick)
+        self.restores_performed += 1
+        return True
 
     @always_inline
     def _slot_index(self, tick: Int) -> Int:

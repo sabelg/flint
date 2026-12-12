@@ -355,6 +355,11 @@ struct ModalVoice8(Copyable, ImplicitlyCopyable, Movable):
     var ddsp_env: Float32
     var ddsp_decay_mul: Float32
     var ddsp_active: Bool
+    # Per-voice 3D spatialization & BVH8 occlusion metadata (for Woodworth ITD + LPF + FOA routing)
+    var has_world_pos: Bool
+    var world_pos: Vec3
+    var occlusion_gain: Float32
+    var occlusion_cutoff_hz: Float32
 
     def __init__(out self):
         self.active = False
@@ -385,6 +390,10 @@ struct ModalVoice8(Copyable, ImplicitlyCopyable, Movable):
         self.ddsp_env = 0.0
         self.ddsp_decay_mul = 0.999
         self.ddsp_active = False
+        self.has_world_pos = False
+        self.world_pos = Vec3()
+        self.occlusion_gain = 1.0
+        self.occlusion_cutoff_hz = 20000.0
 
     def configure_ddsp_noise(
         mut self,
@@ -514,6 +523,9 @@ struct ModalVoice8(Copyable, ImplicitlyCopyable, Movable):
 
         var pg = equal_power_gains(_clamp_f32(pan, -1.0, 1.0, 0.0))
         self.pan_l = pg[0]
+        self.has_world_pos = False
+        self.occlusion_gain = 1.0
+        self.occlusion_cutoff_hz = 20000.0
         self.pan_r = pg[1]
         self.volume = vol
         self.energy = vol
@@ -614,6 +626,19 @@ struct ContinuousFoleyVoice(Copyable, Movable):
     var bub_env: Array[Float32, 6]
     var bub_decay: Array[Float32, 6]
     var bub_delay: Array[Int, 6]
+    # Inline 8-band SIMD8 Cytomic SVF DDSP filtered-noise coloration for `.flfoley` scrape/roll
+    var ddsp_gains: _F32x8
+    var ddsp_a1: _F32x8
+    var ddsp_a2: _F32x8
+    var ddsp_a3: _F32x8
+    var ddsp_ic1: _F32x8
+    var ddsp_ic2: _F32x8
+    var ddsp_active: Bool
+    # Per-voice 3D spatialization & BVH8 occlusion metadata
+    var has_world_pos: Bool
+    var world_pos: Vec3
+    var occlusion_gain: Float32
+    var occlusion_cutoff_hz: Float32
 
     def __init__(out self, sample_rate: Float32 = 48000.0):
         var sr = _clamp_f32(sample_rate, 8000.0, 192000.0, 48000.0)
@@ -647,6 +672,45 @@ struct ContinuousFoleyVoice(Copyable, Movable):
         self.bub_env = Array[Float32, 6](fill=0.0)
         self.bub_decay = Array[Float32, 6](fill=0.999)
         self.bub_delay = Array[Int, 6](fill=0)
+        self.ddsp_gains = _F32x8(0.0)
+        self.ddsp_a1 = _F32x8(0.0)
+        self.ddsp_a2 = _F32x8(0.0)
+        self.ddsp_a3 = _F32x8(0.0)
+        self.ddsp_ic1 = _F32x8(0.0)
+        self.ddsp_ic2 = _F32x8(0.0)
+        self.ddsp_active = False
+        self.has_world_pos = False
+        self.world_pos = Vec3()
+        self.occlusion_gain = 1.0
+        self.occlusion_cutoff_hz = 20000.0
+
+    def configure_ddsp_noise(mut self, band_gains: _F32x8):
+        """Configures 8-band SIMD8 Cytomic bandpass SVF noise shaping for continuous `.flfoley`."""
+        var sr = self.sample_rate
+        var centers = _F32x8(140.0, 280.0, 560.0, 1120.0, 2240.0, 4480.0, 8000.0, 11520.0)
+        var k_damp = Float32(0.75)
+        var a1 = _F32x8(0.0)
+        var a2 = _F32x8(0.0)
+        var a3 = _F32x8(0.0)
+        var any_gain = False
+        for b in range(8):
+            var g_band = max(Float32(0.0), min(Float32(2.0), band_gains[b]))
+            if g_band > Float32(1.0e-4):
+                any_gain = True
+            var fc = min(sr * Float32(0.42), centers[b])
+            var w = Float32(DSP_PI) * fc / sr
+            var g = sin(w) / max(Float32(1.0e-4), cos(w))
+            var ca1 = Float32(1.0) / (Float32(1.0) + g * (g + k_damp))
+            a1[b] = ca1
+            a2[b] = g * ca1
+            a3[b] = g * g * ca1
+        self.ddsp_gains = band_gains
+        self.ddsp_a1 = a1
+        self.ddsp_a2 = a2
+        self.ddsp_a3 = a3
+        self.ddsp_ic1 = _F32x8(0.0)
+        self.ddsp_ic2 = _F32x8(0.0)
+        self.ddsp_active = any_gain
 
     def _configure_body_modes(mut self, preset: ModalMaterialPreset, mass_kg: Float32):
         var mass_scale = _cbrt_pos(preset.ref_mass_kg / max(Float32(0.05), mass_kg))
@@ -660,20 +724,21 @@ struct ContinuousFoleyVoice(Copyable, Movable):
             self.body_c2[i] = r * r
             self.body_g[i] = preset.mode_gains[i] * (Float32(1.0) - r) * Float32(4.0)
 
-    def update_scrape(
+    def update_scrape_preset(
         mut self,
         contact_key: UInt64,
-        material_id: Int,
+        preset: ModalMaterialPreset,
         normal_impulse: Float32,
         slide_speed: Float32,
         mass_kg: Float32,
         pan: Float32,
         seed: Int,
+        ddsp_bands: _F32x8 = _F32x8(0.0),
+        has_ddsp: Bool = False,
     ):
-        var preset = modal_material_preset(material_id)
         var spd = _clamp_f32(slide_speed, 0.0, 40.0, 0.0)
         var n_imp = _clamp_f32(normal_impulse, 0.0, 200.0, 1.0)
-        var need_init = (not self.active) or self.mode != FOLEY_MODE_SCRAPE or self.contact_key != contact_key
+        var need_init = (not self.active) or self.mode != FOLEY_MODE_SCRAPE or self.contact_key != contact_key or self.material_id != preset.material_id
         if need_init:
             self.active = True
             self.mode = FOLEY_MODE_SCRAPE
@@ -685,6 +750,10 @@ struct ContinuousFoleyVoice(Copyable, Movable):
             self.body_y1 = SIMD[DType.float32, 4](0.0)
             self.body_y2 = SIMD[DType.float32, 4](0.0)
             self._configure_body_modes(preset, mass_kg)
+            if has_ddsp:
+                self.configure_ddsp_noise(ddsp_bands)
+            else:
+                self.ddsp_active = False
 
         self.slide_speed = spd
         var speed_norm = min(Float32(1.0), spd / Float32(6.0))
@@ -700,24 +769,41 @@ struct ContinuousFoleyVoice(Copyable, Movable):
         self.grain_rate = Float32(18.0) + spd * Float32(42.0) * (Float32(0.4) + preset.scrape_roughness)
         var pg = equal_power_gains(_clamp_f32(pan, -1.0, 1.0, 0.0))
         self.pan_l = pg[0]
+        self.has_world_pos = False
+        self.occlusion_gain = 1.0
+        self.occlusion_cutoff_hz = 20000.0
         self.pan_r = pg[1]
         # Keep alive ~80 ms after last physics contact refresh so contacts bridge ticks smoothly
         self.hold_samples = max(256, Int(self.sample_rate * Float32(0.08)))
 
-    def update_roll(
+    def update_scrape(
         mut self,
         contact_key: UInt64,
         material_id: Int,
         normal_impulse: Float32,
-        angular_vel: Float32,
+        slide_speed: Float32,
         mass_kg: Float32,
         pan: Float32,
         seed: Int,
     ):
         var preset = modal_material_preset(material_id)
+        self.update_scrape_preset(contact_key, preset, normal_impulse, slide_speed, mass_kg, pan, seed)
+
+    def update_roll_preset(
+        mut self,
+        contact_key: UInt64,
+        preset: ModalMaterialPreset,
+        normal_impulse: Float32,
+        angular_vel: Float32,
+        mass_kg: Float32,
+        pan: Float32,
+        seed: Int,
+        ddsp_bands: _F32x8 = _F32x8(0.0),
+        has_ddsp: Bool = False,
+    ):
         var omega = _clamp_f32(abs(angular_vel), 0.0, 80.0, 0.0)
         var n_imp = _clamp_f32(normal_impulse, 0.0, 200.0, 1.0)
-        var need_init = (not self.active) or self.mode != FOLEY_MODE_ROLL or self.contact_key != contact_key
+        var need_init = (not self.active) or self.mode != FOLEY_MODE_ROLL or self.contact_key != contact_key or self.material_id != preset.material_id
         if need_init:
             self.active = True
             self.mode = FOLEY_MODE_ROLL
@@ -729,6 +815,10 @@ struct ContinuousFoleyVoice(Copyable, Movable):
             self.body_y1 = SIMD[DType.float32, 4](0.0)
             self.body_y2 = SIMD[DType.float32, 4](0.0)
             self._configure_body_modes(preset, mass_kg)
+            if has_ddsp:
+                self.configure_ddsp_noise(ddsp_bands)
+            else:
+                self.ddsp_active = False
 
         self.roll_omega = omega
         var omega_norm = min(Float32(1.0), omega / Float32(14.0))
@@ -745,8 +835,24 @@ struct ContinuousFoleyVoice(Copyable, Movable):
         self.grain_rate = max(Float32(6.0), preset.roll_grain_rate * (Float32(0.35) + omega_norm * Float32(1.8)))
         var pg = equal_power_gains(_clamp_f32(pan, -1.0, 1.0, 0.0))
         self.pan_l = pg[0]
+        self.has_world_pos = False
+        self.occlusion_gain = 1.0
+        self.occlusion_cutoff_hz = 20000.0
         self.pan_r = pg[1]
         self.hold_samples = max(256, Int(self.sample_rate * Float32(0.08)))
+
+    def update_roll(
+        mut self,
+        contact_key: UInt64,
+        material_id: Int,
+        normal_impulse: Float32,
+        angular_vel: Float32,
+        mass_kg: Float32,
+        pan: Float32,
+        seed: Int,
+    ):
+        var preset = modal_material_preset(material_id)
+        self.update_roll_preset(contact_key, preset, normal_impulse, angular_vel, mass_kg, pan, seed)
 
     def trigger_splash(
         mut self,
@@ -798,6 +904,9 @@ struct ContinuousFoleyVoice(Copyable, Movable):
 
         var pg = equal_power_gains(_clamp_f32(pan, -1.0, 1.0, 0.0))
         self.pan_l = pg[0]
+        self.has_world_pos = False
+        self.occlusion_gain = 1.0
+        self.occlusion_cutoff_hz = 20000.0
         self.pan_r = pg[1]
 
     @always_inline
@@ -852,9 +961,18 @@ struct ContinuousFoleyVoice(Copyable, Movable):
             var y0 = self.body_c1 * self.body_y1 - self.body_c2 * self.body_y2 + self.body_g * SIMD[DType.float32, 4](exc)
             self.body_y2 = self.body_y1
             self.body_y1 = y0
-            out = (rumble * Float32(0.55) + y0.reduce_add() * Float32(0.30)) * self.cur_gain
+            var ddsp_out = Float32(0.0)
+            if self.ddsp_active:
+                var v0 = _F32x8(p * Float32(0.75) + grain * Float32(0.45))
+                var v3 = v0 - self.ddsp_ic2
+                var v1 = self.ddsp_a1 * self.ddsp_ic1 + self.ddsp_a2 * v3
+                var v2 = self.ddsp_ic2 + self.ddsp_a2 * self.ddsp_ic1 + self.ddsp_a3 * v3
+                self.ddsp_ic1 = _F32x8(2.0) * v1 - self.ddsp_ic1
+                self.ddsp_ic2 = _F32x8(2.0) * v2 - self.ddsp_ic2
+                ddsp_out = (v1 * self.ddsp_gains).reduce_add() * Float32(0.35)
+            out = (rumble * Float32(0.55) + y0.reduce_add() * Float32(0.30) + ddsp_out) * self.cur_gain
         else:
-            # FOLEY_MODE_SCRAPE: bandpass pink friction + Hertzian slip-stick grain pulses + modal body
+            # FOLEY_MODE_SCRAPE: bandpass pink friction + Hertzian slip-stick grain pulses + modal body + 8-band DDSP noise
             var p = self.pink.next()
             self.grain_phase += self.grain_rate / self.sample_rate
             var grain = Float32(0.0)
@@ -866,7 +984,16 @@ struct ContinuousFoleyVoice(Copyable, Movable):
             var y0 = self.body_c1 * self.body_y1 - self.body_c2 * self.body_y2 + self.body_g * SIMD[DType.float32, 4](friction * Float32(0.45))
             self.body_y2 = self.body_y1
             self.body_y1 = y0
-            out = (friction * Float32(0.65) + y0.reduce_add() * Float32(0.28)) * self.cur_gain
+            var ddsp_out = Float32(0.0)
+            if self.ddsp_active:
+                var v0 = _F32x8(p + grain * Float32(0.55))
+                var v3 = v0 - self.ddsp_ic2
+                var v1 = self.ddsp_a1 * self.ddsp_ic1 + self.ddsp_a2 * v3
+                var v2 = self.ddsp_ic2 + self.ddsp_a2 * self.ddsp_ic1 + self.ddsp_a3 * v3
+                self.ddsp_ic1 = _F32x8(2.0) * v1 - self.ddsp_ic1
+                self.ddsp_ic2 = _F32x8(2.0) * v2 - self.ddsp_ic2
+                ddsp_out = (v1 * self.ddsp_gains).reduce_add() * Float32(0.42)
+            out = (friction * Float32(0.65) + y0.reduce_add() * Float32(0.28) + ddsp_out) * self.cur_gain
 
         self.age_samples += 1
         if not isfinite(out):
@@ -929,6 +1056,50 @@ struct ModalFoleyBank(Copyable, Movable):
         if self.custom_count < FOLEY_MAX_CUSTOM_PRESETS:
             self.custom_count += 1
         return mid
+
+    def register_foley_asset_at(mut self, material_id: Int, asset: FoleyMaterialAsset) -> Int:
+        """Installs a `.flfoley` asset at an explicit caller-allocated `material_id >= FOLEY_MAT_COUNT`."""
+        var idx = material_id - FOLEY_MAT_COUNT
+        if idx < 0 or idx >= FOLEY_MAX_CUSTOM_PRESETS:
+            return self.register_foley_asset(asset)
+        var p = asset.preset
+        p.material_id = material_id
+        self.custom_presets[idx] = p
+        self.custom_ddsp_bands[idx] = asset.noise_bands
+        self.custom_ddsp_decay[idx] = max(Float32(0.008), asset.noise_decay_sec)
+        if idx + 1 > self.custom_count:
+            self.custom_count = idx + 1
+        return material_id
+
+    def set_impact_spatial(
+        mut self,
+        slot: Int,
+        world_pos: Vec3,
+        has_world_pos: Bool = True,
+        occlusion_gain: Float32 = 1.0,
+        occlusion_cutoff_hz: Float32 = 20000.0,
+    ):
+        if slot < 0 or slot >= FOLEY_MAX_IMPACT_VOICES:
+            return
+        self.impact_voices[slot].has_world_pos = has_world_pos
+        self.impact_voices[slot].world_pos = world_pos
+        self.impact_voices[slot].occlusion_gain = _clamp_f32(occlusion_gain, 0.01, 1.0, 1.0)
+        self.impact_voices[slot].occlusion_cutoff_hz = _clamp_f32(occlusion_cutoff_hz, 180.0, 20000.0, 20000.0)
+
+    def set_cont_spatial(
+        mut self,
+        slot: Int,
+        world_pos: Vec3,
+        has_world_pos: Bool = True,
+        occlusion_gain: Float32 = 1.0,
+        occlusion_cutoff_hz: Float32 = 20000.0,
+    ):
+        if slot < 0 or slot >= FOLEY_MAX_CONTINUOUS_VOICES:
+            return
+        self.cont_voices[slot].has_world_pos = has_world_pos
+        self.cont_voices[slot].world_pos = world_pos
+        self.cont_voices[slot].occlusion_gain = _clamp_f32(occlusion_gain, 0.01, 1.0, 1.0)
+        self.cont_voices[slot].occlusion_cutoff_hz = _clamp_f32(occlusion_cutoff_hz, 180.0, 20000.0, 20000.0)
 
     def reset(mut self):
         for i in range(FOLEY_MAX_IMPACT_VOICES):
@@ -1096,14 +1267,28 @@ struct ModalFoleyBank(Copyable, Movable):
         mass_kg: Float32 = 1.0,
         pan: Float32 = 0.0,
     ) -> Int:
-        """Creates or updates a continuous tangential friction scraping voice."""
+        """Creates or updates a continuous tangential friction scraping voice, resolving custom `.flfoley` presets + 8-band DDSP noise."""
         if not isfinite(slide_speed) or abs(slide_speed) < Float32(0.05):
             return -1
         var slot = self._find_or_alloc_cont_slot(contact_key, FOLEY_MODE_SCRAPE)
         var s = self._next_seed(contact_key ^ UInt64(0x5CA9E))
-        self.cont_voices[slot].update_scrape(
-            contact_key, material_id, normal_impulse, abs(slide_speed), mass_kg, pan, s
-        )
+        var custom_idx = material_id - FOLEY_MAT_COUNT
+        if custom_idx >= 0 and custom_idx < self.custom_count:
+            self.cont_voices[slot].update_scrape_preset(
+                contact_key,
+                self.custom_presets[custom_idx],
+                normal_impulse,
+                abs(slide_speed),
+                mass_kg,
+                pan,
+                s,
+                self.custom_ddsp_bands[custom_idx],
+                True,
+            )
+        else:
+            self.cont_voices[slot].update_scrape(
+                contact_key, material_id, normal_impulse, abs(slide_speed), mass_kg, pan, s
+            )
         self.trigger_count += 1
         return slot
 
@@ -1116,14 +1301,28 @@ struct ModalFoleyBank(Copyable, Movable):
         mass_kg: Float32 = 1.0,
         pan: Float32 = 0.0,
     ) -> Int:
-        """Creates or updates a continuous rolling rumble/micro-impact voice."""
+        """Creates or updates a continuous rolling rumble/micro-impact voice, resolving custom `.flfoley` presets + 8-band DDSP noise."""
         if not isfinite(angular_vel) or abs(angular_vel) < Float32(0.15):
             return -1
         var slot = self._find_or_alloc_cont_slot(contact_key, FOLEY_MODE_ROLL)
         var s = self._next_seed(contact_key ^ UInt64(0x9011))
-        self.cont_voices[slot].update_roll(
-            contact_key, material_id, normal_impulse, abs(angular_vel), mass_kg, pan, s
-        )
+        var custom_idx = material_id - FOLEY_MAT_COUNT
+        if custom_idx >= 0 and custom_idx < self.custom_count:
+            self.cont_voices[slot].update_roll_preset(
+                contact_key,
+                self.custom_presets[custom_idx],
+                normal_impulse,
+                abs(angular_vel),
+                mass_kg,
+                pan,
+                s,
+                self.custom_ddsp_bands[custom_idx],
+                True,
+            )
+        else:
+            self.cont_voices[slot].update_roll(
+                contact_key, material_id, normal_impulse, abs(angular_vel), mass_kg, pan, s
+            )
         self.trigger_count += 1
         return slot
 
@@ -1294,6 +1493,10 @@ struct FoleySynthesizer(Copyable, Movable):
         self.profiles = Array[_BodyFoleyProfile, FOLEY_MAX_BODY_PROFILES](fill=_BodyFoleyProfile())
         self.impact_cooldown_sec = 0.045
 
+    def register_foley_asset(mut self, asset: FoleyMaterialAsset) -> Int:
+        """Registers a `.flfoley` / 8-band DDSP material preset on the underlying bank."""
+        return self.bank.register_foley_asset(asset)
+
     def set_body_profile(mut self, body_id: Int, material_id: Int, mass_kg: Float32 = 1.0):
         var slot = -1
         for i in range(FOLEY_MAX_BODY_PROFILES):
@@ -1304,9 +1507,10 @@ struct FoleySynthesizer(Copyable, Movable):
                 slot = i
         if slot < 0:
             slot = abs(body_id) % FOLEY_MAX_BODY_PROFILES
+        var max_mat = FOLEY_MAT_COUNT + FOLEY_MAX_CUSTOM_PRESETS - 1
         self.profiles[slot] = _BodyFoleyProfile(
             body_id,
-            max(0, min(FOLEY_MAT_COUNT - 1, material_id)),
+            max(0, min(max_mat, material_id)),
             _clamp_f32(mass_kg, 0.05, 500.0, 1.0),
             True,
         )

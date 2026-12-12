@@ -37,6 +37,7 @@ from flint.audio.opus import (
     FLOPUS_MAGIC,
     OpusStreamCursor,
     probe_flopus_header_bytes,
+    probe_opus_region_fd,
 )
 from flint.audio.vorbis import VorbisStreamCursor, probe_vorbis_region_fd
 
@@ -254,7 +255,7 @@ def probe_stream_source(path: String) -> StreamSourceInfo:
 
 
 def probe_stream_region(
-    path: String, fd: Int, start: Int, size: Int, cooked_pcm_magic: UInt32 = 0,
+    path: String, fd: Int, start: Int, size: Int, cooked_pcm_magic: UInt32 = 0, checksums_offset: Int = -1,
 ) -> StreamSourceInfo:
     """Read only a stream header within a validated byte range of an open file."""
     var info = StreamSourceInfo()
@@ -297,24 +298,32 @@ def probe_stream_region(
         info.data_offset = start + 8
         return info^
 
-    # Pure-Mojo RFC 6716 Opus stream container ("FLOP")
+    # Pure-Mojo RFC 6716 Opus stream container ("FLOP") via unified CRC-64 region probe
     if hdr[0] == 70 and hdr[1] == 76 and hdr[2] == 79 and hdr[3] == 80:
-        if size >= 20:
-            var ohdr = List[UInt8](length=20, fill=0)
-            if _pread_fd(fd, Int(ohdr.unsafe_ptr()), 20, start) == 20:
-                var oh = probe_flopus_header_bytes(ohdr)
-                if oh.valid:
-                    info.valid = True
-                    info.format = STREAM_FMT_OPUS
-                    info.channels = oh.channels
-                    info.sample_rate = oh.sample_rate
-                    info.total_frames = oh.total_frames
-                    info.data_offset = start
+        var op = probe_opus_region_fd(fd, start, start + size, checksums_offset)
+        if op[0] and op[1] >= 1 and op[1] <= 2 and op[2] > 0 and op[3] > 0:
+            info.valid = True
+            info.format = STREAM_FMT_OPUS
+            info.channels = op[1]
+            info.sample_rate = op[2]
+            info.total_frames = op[3]
+            info.data_offset = start
+            info.checksums_offset = checksums_offset
         return info^
 
-    # Ogg Vorbis ("OggS")
+    # Ogg container ("OggS"): check RFC 7845 OggOpus (`OpusHead`) first, then Ogg Vorbis
     if hdr[0] == 79 and hdr[1] == 103 and hdr[2] == 103 and hdr[3] == 83:
-        var vp = probe_vorbis_region_fd(fd, start, start + size)
+        var op = probe_opus_region_fd(fd, start, start + size, checksums_offset)
+        if op[0] and op[1] >= 1 and op[1] <= 2 and op[2] > 0 and op[3] > 0:
+            info.valid = True
+            info.format = STREAM_FMT_OPUS
+            info.channels = op[1]
+            info.sample_rate = op[2]
+            info.total_frames = op[3]
+            info.data_offset = start
+            info.checksums_offset = checksums_offset
+            return info^
+        var vp = probe_vorbis_region_fd(fd, start, start + size, checksums_offset)
         if vp[0] and vp[1] >= 1 and vp[1] <= 6 and vp[2] > 0 and vp[3] > 0:
             info.valid = True
             info.format = STREAM_FMT_VORBIS
@@ -322,6 +331,7 @@ def probe_stream_region(
             info.sample_rate = vp[2]
             info.total_frames = vp[3]
             info.data_offset = start
+            info.checksums_offset = checksums_offset
             info.loop_start = vp[4]
             info.loop_length = vp[5]
         return info^
@@ -558,7 +568,7 @@ struct AudioStreamPool(Movable):
             if len(p.vorbis_scratch) < need_v:
                 p.vorbis_scratch.resize(need_v, Float32(0.0))
         elif info.format == STREAM_FMT_OPUS:
-            if not p.opus_cursor.open_file(info.path):
+            if not p.opus_cursor.open_region(fd, info.region_start, info.file_bytes, info.checksums_offset):
                 close_fd(fd)
                 p.fd = -1
                 stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_FREE)

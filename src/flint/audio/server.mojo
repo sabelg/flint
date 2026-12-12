@@ -77,6 +77,7 @@ from flint.audio.ambisonics import (
     HoaDecoder,
     HoaRotator,
     HrirBinauralDecoder,
+    foa_encode_dir,
 )
 from flint.audio.attenuation import AttenuationPreset
 from flint.audio.biome_soundscape import (
@@ -89,13 +90,22 @@ from flint.audio.convolution import (
     CrossfadingConvolver,
     FoaNupolaConvolver,
     PrebakedConvolutionIr,
+    PrebakedFoaNupolaIr,
     PrebakedNupolaIr,
     fft_radix2,
     synthesize_multiband_foa_ir,
     synthesize_multiband_room_ir,
     synthesize_procedural_room_ir,
 )
-from flint.audio.foley import FOLEY_MAT_STONE, FoleyMaterialAsset, ModalFoleyBank
+from flint.audio.foley import (
+    FOLEY_MAT_COUNT,
+    FOLEY_MAT_STONE,
+    FOLEY_MAX_CONTINUOUS_VOICES,
+    FOLEY_MAX_CUSTOM_PRESETS,
+    FOLEY_MAX_IMPACT_VOICES,
+    FoleyMaterialAsset,
+    ModalFoleyBank,
+)
 from flint.audio.vorbis import is_ogg_vorbis, decode_ogg_vorbis
 from flint.audio.pcm_stream import PcmStreamRing
 from flint.audio.stream import (
@@ -211,6 +221,9 @@ comptime ACMD_CONFIG_BUS_FX: UInt32 = 36
 comptime ACMD_SET_BUS_SEND: UInt32 = 37
 comptime ACMD_SET_PORTAL_OPENNESS: UInt32 = 38
 comptime ACMD_SET_CYCLES_SWING: UInt32 = 39
+comptime ACMD_REGISTER_FOLEY_ASSET: UInt32 = 40
+comptime ACMD_INSTALL_FOA_NUPOLA_IR: UInt32 = 41
+comptime ACMD_SET_HRIR_BINAURAL_MODE: UInt32 = 42
 comptime CMD_ADD_PCM_STREAM: UInt32 = 40
 comptime MAX_VEHICLE_AUDIO_SLOTS: Int = 4
 comptime MAX_BUS_FX_SLOTS: Int = 6
@@ -1684,16 +1697,14 @@ struct AudioBus(Copyable, Movable):
 # ==============================================================================
 
 struct CyclesStemNode(Movable):
-    """Routes live-coded `CyclesEngine` pattern stems into any `AudioBus` with
-    cycle-quantized equal-power stem crossfading and pre-baked zero-alloc RT playback."""
+    """Dual-engine cycle-quantized crossfading live-coded `CyclesEngine` music stem.
+    Preserves `SampleBank` and custom `SynthDef`s cleanly across transitions without
+    whole-engine swaps or dead prebake tables."""
     var active: Bool
     var bus_id: Int
     var gain: Float32
     var engine_a: CyclesEngine
     var engine_b: CyclesEngine
-    var prebaked_a: List[Event]
-    var prebaked_b: List[Event]
-    var prebaked_cycles: Int
     var has_pending_transition: Bool
     var crossfading: Bool
     var transition_start_cycle: Int
@@ -1701,10 +1712,6 @@ struct CyclesStemNode(Movable):
     var crossfade_frames_done: Int
     var scratch_a: List[Float32]
     var scratch_b: List[Float32]
-    var send_l: List[Float32]
-    var send_r: List[Float32]
-    var dsend_l: List[Float32]
-    var dsend_r: List[Float32]
 
     def __init__(out self, sample_rate: Int = 48000, bus_id: Int = BUS_MUSIC):
         self.active = False
@@ -1714,9 +1721,6 @@ struct CyclesStemNode(Movable):
         self.engine_b = CyclesEngine(sample_rate)
         self.engine_a.rt_noalloc = True
         self.engine_b.rt_noalloc = True
-        self.prebaked_a = List[Event]()
-        self.prebaked_b = List[Event]()
-        self.prebaked_cycles = CYCLES_PREBAKE_CYCLES
         self.has_pending_transition = False
         self.crossfading = False
         self.transition_start_cycle = 0
@@ -1724,62 +1728,67 @@ struct CyclesStemNode(Movable):
         self.crossfade_frames_done = 0
         self.scratch_a = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=0.0)
         self.scratch_b = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=0.0)
-        self.send_l = List[Float32](length=MAX_QUANTUM_FRAMES, fill=0.0)
-        self.send_r = List[Float32](length=MAX_QUANTUM_FRAMES, fill=0.0)
-        self.dsend_l = List[Float32](length=MAX_QUANTUM_FRAMES, fill=0.0)
-        self.dsend_r = List[Float32](length=MAX_QUANTUM_FRAMES, fill=0.0)
 
-    @staticmethod
-    def _prebake_program(prog: Program, num_cycles: Int = CYCLES_PREBAKE_CYCLES) -> List[Event]:
-        """Flattens all track onset events across `[0, num_cycles)` off the RT thread."""
-        var roots = List[Int](capacity=len(prog.tracks))
-        for ti in range(len(prog.tracks)):
-            roots.append(prog.tracks[ti].root)
-        var out = List[Event]()
-        prog.pat.prebake_onsets_into(roots, num_cycles, out, CYCLES_PREBAKE_MAX_EVENTS)
-        return out^
+    def _sync_bank_and_defs_a_to_b(mut self):
+        """Mirrors `engine_a`'s loaded `SampleBank` and `SynthDef`s into `engine_b` so transitions
+        never lose preloaded samples or custom synth graphs."""
+        for i in range(len(self.engine_a.synthdefs)):
+            _ = self.engine_b.register_synthdef(self.engine_a.synthdefs[i].copy())
+        if len(self.engine_b.bank.clips) != len(self.engine_a.bank.clips):
+            self.engine_b.bank.root = self.engine_a.bank.root
+            self.engine_b.bank.folders.clear()
+            for i in range(len(self.engine_a.bank.folders)):
+                self.engine_b.bank.folders.append(self.engine_a.bank.folders[i].copy())
+            self.engine_b.bank.clips.clear()
+            for i in range(len(self.engine_a.bank.clips)):
+                self.engine_b.bank.clips.append(self.engine_a.bank.clips[i].copy())
 
     def load_pattern(mut self, code: String) -> Bool:
         var prog = run_program(code)
         if len(prog.errors) > 0:
             return False
-        var baked = Self._prebake_program(prog, self.prebaked_cycles)
-        self.engine_a.bank.preload_events(baked)
+        for ti in range(len(prog.tracks)):
+            var evs = prog.pat.query_node(prog.tracks[ti].root, Frac(0, 1), Frac.of(2))
+            self.engine_a.bank.preload_events(evs)
         if not self.engine_a.load_program(prog^):
             return False
-        self.prebaked_a = baked^
+        self._sync_bank_and_defs_a_to_b()
         self.active = True
         self.has_pending_transition = False
         self.crossfading = False
         return True
 
-    def queue_quantized_transition_prebaked(
+    def queue_quantized_transition_program_swap(
         mut self,
         mut prog: Program,
-        mut baked: List[Event],
         crossfade_cycles: Float32 = 1.0,
     ) -> Bool:
-        """Installs a pre-parsed `Program` + pre-baked event table via move-swap so the
-        previous `Program`/`List[Event]` are returned in `prog`/`baked` for main-thread reclamation."""
+        """Installs a pre-parsed `Program` via move-swap so the previous `Program` is returned
+        in `prog` for main-thread reclamation while preserving `SampleBank` & `SynthDef`s."""
         if len(prog.errors) > 0:
             return False
         if not self.active:
             if prog.cps_set:
                 self.engine_a.set_cps(prog.cps)
+            for i in range(len(prog.synthdefs)):
+                _ = self.engine_a.register_synthdef(prog.synthdefs[i].copy())
             swap(self.engine_a.program, prog)
-            swap(self.prebaked_a, baked)
             self.active = True
             self.has_pending_transition = False
             self.crossfading = False
             return True
         if prog.cps_set:
             self.engine_b.set_cps(prog.cps)
+        for i in range(len(prog.synthdefs)):
+            _ = self.engine_b.register_synthdef(prog.synthdefs[i].copy())
         swap(self.engine_b.program, prog)
-        swap(self.prebaked_b, baked)
         var now_f = self.engine_a.now().to_float()
         self.transition_start_cycle = Int(floor(now_f)) + 1
         var sec_per_cycle = Float32(1.0 / max(0.05, self.engine_a.cps))
-        self.crossfade_frames_total = max(64, Int(max(Float32(0.125), crossfade_cycles) * sec_per_cycle * Float32(self.engine_a.sample_rate)))
+        self.crossfade_frames_total = max(
+            64,
+            Int(max(Float32(0.125), crossfade_cycles) * sec_per_cycle * Float32(self.engine_a.sample_rate)),
+        )
         self.crossfade_frames_done = 0
         self.has_pending_transition = True
         self.crossfading = False
@@ -1791,64 +1800,11 @@ struct CyclesStemNode(Movable):
         """Queues a pre-parsed `Program` on `engine_b` to crossfade strictly on the next integer cycle boundary."""
         if len(prog.errors) > 0:
             return False
-        var baked = Self._prebake_program(prog, self.prebaked_cycles)
-        return self.queue_quantized_transition_prebaked(prog, baked, crossfade_cycles)
+        return self.queue_quantized_transition_program_swap(prog, crossfade_cycles)
 
     def queue_quantized_transition(mut self, code: String, crossfade_cycles: Float32 = 1.0) -> Bool:
         """Parses and queues `code` on `engine_b` (call from non-RT thread)."""
         return self.queue_quantized_transition_program(run_program(code), crossfade_cycles)
-
-    @staticmethod
-    def _spawn_prebaked_range(
-        mut eng: CyclesEngine,
-        prebaked: List[Event],
-        win_b: Frac,
-        win_e: Frac,
-        base_b: Frac,
-        span: Float64,
-        frames: Int,
-        time_shift: Frac,
-    ):
-        """Binary-searches sorted `prebaked` events for `whole_b` in `[win_b, win_e)` (zero allocs)."""
-        var n = len(prebaked)
-        if n == 0 or not (win_b < win_e):
-            return
-        var lo = 0
-        var hi = n
-        while lo < hi:
-            var mid = (lo + hi) >> 1
-            if prebaked[mid].whole_b < win_b:
-                lo = mid + 1
-            else:
-                hi = mid
-        var idx = lo
-        while idx < n and prebaked[idx].whole_b < win_e:
-            var t_rel = (prebaked[idx].whole_b + time_shift - base_b).to_float()
-            var off = Int(t_rel / span * Float64(frames))
-            eng.spawn(prebaked[idx], max(0, min(frames - 1, off)))
-            idx += 1
-
-    @staticmethod
-    def _render_engine_noalloc(
-        mut eng: CyclesEngine,
-        prebaked: List[Event],
-        prebaked_cycles: Int,
-        mut out_lr: List[Float32],
-        mut send_l: List[Float32],
-        mut send_r: List[Float32],
-        mut dsend_l: List[Float32],
-        mut dsend_r: List[Float32],
-        frames: Int,
-    ):
-        """Steps `CyclesEngine` directly into pre-allocated `out_lr` (`frames * 2` floats) via
-        `eng.render_into` using full per-orbit `FxOrbit` delay/reverb buffers & arena queries."""
-        _ = prebaked
-        _ = prebaked_cycles
-        _ = send_l
-        _ = send_r
-        _ = dsend_l
-        _ = dsend_r
-        eng.render_into(frames, out_lr)
 
     def mix_into_bus(mut self, mut bus_lr: List[Float32], frames: Int):
         if not self.active or frames <= 0:
@@ -1862,17 +1818,7 @@ struct CyclesStemNode(Movable):
                 self.has_pending_transition = False
                 self.crossfade_frames_done = 0
 
-        Self._render_engine_noalloc(
-            self.engine_a,
-            self.prebaked_a,
-            self.prebaked_cycles,
-            self.scratch_a,
-            self.send_l,
-            self.send_r,
-            self.dsend_l,
-            self.dsend_r,
-            frames,
-        )
+        self.engine_a.render_into(frames, self.scratch_a)
         if not self.crossfading:
             var g = self.gain
             for f in range(frames):
@@ -1880,17 +1826,7 @@ struct CyclesStemNode(Movable):
                 bus_lr[f * 2 + 1] += self.scratch_a[f * 2 + 1] * g
             return
 
-        Self._render_engine_noalloc(
-            self.engine_b,
-            self.prebaked_b,
-            self.prebaked_cycles,
-            self.scratch_b,
-            self.send_l,
-            self.send_r,
-            self.dsend_l,
-            self.dsend_r,
-            frames,
-        )
+        self.engine_b.render_into(frames, self.scratch_b)
         var total = max(1, self.crossfade_frames_total)
         var g = self.gain
         for f in range(frames):
@@ -1904,9 +1840,20 @@ struct CyclesStemNode(Movable):
                 self.crossfade_frames_done += 1
 
         if self.crossfade_frames_done >= total:
-            # Swap incoming stem into active engine
-            swap(self.engine_a, self.engine_b)
-            swap(self.prebaked_a, self.prebaked_b)
+            # Transfer active playback state from `engine_b` into `engine_a` WITHOUT swapping
+            # whole engines so `engine_a`'s `SampleBank` and registered `SynthDef`s stay intact.
+            swap(self.engine_a.program, self.engine_b.program)
+            swap(self.engine_a.voices, self.engine_b.voices)
+            swap(self.engine_a.orbits, self.engine_b.orbits)
+            swap(self.engine_a.ks_pool, self.engine_b.ks_pool)
+            swap(self.engine_a.ugen_delay_pool, self.engine_b.ugen_delay_pool)
+            self.engine_a.base_cycle = self.engine_b.base_cycle
+            self.engine_a.frames_since = self.engine_b.frames_since
+            self.engine_a.cps = self.engine_b.cps
+            self.engine_a.cps_frac = self.engine_b.cps_frac
+            for i in range(len(self.engine_b.synthdefs)):
+                if self.engine_a.find_synthdef(self.engine_b.synthdefs[i].name) < 0:
+                    _ = self.engine_a.register_synthdef(self.engine_b.synthdefs[i].copy())
             self.engine_b.voices.clear()
             self.crossfading = False
 
@@ -2040,21 +1987,20 @@ comptime _RETIRE_BOX_NUPOLA_IR: UInt32 = 8
 comptime _RETIRE_BOX_MIX_GRAPH: UInt32 = 9
 comptime _RETIRE_BOX_MIX_SNAPSHOT: UInt32 = 10
 comptime _RETIRE_BOX_FX_SLOT: UInt32 = 11
+comptime _RETIRE_BOX_FOLEY_ASSET: UInt32 = 12
+comptime _RETIRE_BOX_FOA_NUPOLA_IR: UInt32 = 13
 
 
 struct _StemTransitionPayload(Movable):
     var program: Program
-    var prebaked: List[Event]
     var crossfade_cycles: Float32
 
     def __init__(
         out self,
         var program: Program,
-        var prebaked: List[Event],
         crossfade_cycles: Float32,
     ):
         self.program = program^
-        self.prebaked = prebaked^
         self.crossfade_cycles = crossfade_cycles
 
     def take_program(deinit self) -> Program:
@@ -2277,6 +2223,15 @@ struct AudioRtEngine(Movable):
     var foley_reverb_send: Float32
     var foley_reverb_zone: Int
     var foley_bus_id: Int
+    # Per-voice foley Woodworth ITD delay & BVH8 occlusion LPF state (zero RT alloc)
+    var foley_imp_itd_l: Array[ItdDelayLine, FOLEY_MAX_IMPACT_VOICES]
+    var foley_imp_itd_r: Array[ItdDelayLine, FOLEY_MAX_IMPACT_VOICES]
+    var foley_imp_lpf_l: Array[CytomicSVF, FOLEY_MAX_IMPACT_VOICES]
+    var foley_imp_lpf_r: Array[CytomicSVF, FOLEY_MAX_IMPACT_VOICES]
+    var foley_cont_itd_l: Array[ItdDelayLine, FOLEY_MAX_CONTINUOUS_VOICES]
+    var foley_cont_itd_r: Array[ItdDelayLine, FOLEY_MAX_CONTINUOUS_VOICES]
+    var foley_cont_lpf_l: Array[CytomicSVF, FOLEY_MAX_CONTINUOUS_VOICES]
+    var foley_cont_lpf_r: Array[CytomicSVF, FOLEY_MAX_CONTINUOUS_VOICES]
     # Live FOA/HOA Ambisonics, MagLS HRIR Binaural, Amortized FOA NUPOLA Convolution, Planar CompiledMixGraph
     var foa_bus: FoaBus
     var foa_decoder: FoaDecoder
@@ -2490,6 +2445,14 @@ struct AudioRtEngine(Movable):
         self.foley_reverb_send = Float32(0.22)
         self.foley_reverb_zone = 3
         self.foley_bus_id = BUS_SFX
+        self.foley_imp_itd_l = Array[ItdDelayLine, FOLEY_MAX_IMPACT_VOICES](fill=ItdDelayLine())
+        self.foley_imp_itd_r = Array[ItdDelayLine, FOLEY_MAX_IMPACT_VOICES](fill=ItdDelayLine())
+        self.foley_imp_lpf_l = Array[CytomicSVF, FOLEY_MAX_IMPACT_VOICES](fill=CytomicSVF(CLEAR_CUTOFF_HZ, 0.707, self.sr_f))
+        self.foley_imp_lpf_r = Array[CytomicSVF, FOLEY_MAX_IMPACT_VOICES](fill=CytomicSVF(CLEAR_CUTOFF_HZ, 0.707, self.sr_f))
+        self.foley_cont_itd_l = Array[ItdDelayLine, FOLEY_MAX_CONTINUOUS_VOICES](fill=ItdDelayLine())
+        self.foley_cont_itd_r = Array[ItdDelayLine, FOLEY_MAX_CONTINUOUS_VOICES](fill=ItdDelayLine())
+        self.foley_cont_lpf_l = Array[CytomicSVF, FOLEY_MAX_CONTINUOUS_VOICES](fill=CytomicSVF(CLEAR_CUTOFF_HZ, 0.707, self.sr_f))
+        self.foley_cont_lpf_r = Array[CytomicSVF, FOLEY_MAX_CONTINUOUS_VOICES](fill=CytomicSVF(CLEAR_CUTOFF_HZ, 0.707, self.sr_f))
         self.foa_bus = FoaBus(MAX_QUANTUM_FRAMES)
         self.foa_decoder = FoaDecoder(self.sr_f)
         self.foa_binaural = True
@@ -2908,6 +2871,18 @@ struct AudioRtEngine(Movable):
                     unsafe_from_address=ptr_addr
                 )
             )
+        elif rcmd.kind == _RETIRE_BOX_FOLEY_ASSET:
+            _heap_box_free[FoleyMaterialAsset](
+                Pointer[FoleyMaterialAsset, MutAnyOrigin](
+                    unsafe_from_address=ptr_addr
+                )
+            )
+        elif rcmd.kind == _RETIRE_BOX_FOA_NUPOLA_IR:
+            _heap_box_free[PrebakedFoaNupolaIr](
+                Pointer[PrebakedFoaNupolaIr, MutAnyOrigin](
+                    unsafe_from_address=ptr_addr
+                )
+            )
 
     def _flush_retire_overflow(mut self):
         """Drains staged RT retirements into `retire_ring` without allocating."""
@@ -3113,8 +3088,8 @@ struct AudioRtEngine(Movable):
                         )
                         var tr = _heap_box_take_nofree[_StemTransitionPayload](p)
                         var xfade = tr.crossfade_cycles
-                        _ = self.cycles_stem[sid].queue_quantized_transition_prebaked(
-                            tr.program, tr.prebaked, xfade
+                        _ = self.cycles_stem[sid].queue_quantized_transition_program_swap(
+                            tr.program, xfade
                         )
                         _heap_box_put[_StemTransitionPayload](p, tr^)
                         self._retire_ptr(_RETIRE_BOX_TRANSITION, ptr_addr)
@@ -3377,75 +3352,86 @@ struct AudioRtEngine(Movable):
                 var spd = cmd.p1 if isfinite(cmd.p1) else Float32(2.0)
                 var mass = cmd.p2 if (isfinite(cmd.p2) and cmd.p2 > Float32(0.0)) else Float32(1.0)
                 var pan = cmd.p3 if isfinite(cmd.p3) else Float32(0.0)
-                var dist_atten = Float32(1.0)
-                if (cmd.flags & UInt32(1)) != 0:
-                    var wp = Vec3(cmd.p4, cmd.p5, cmd.p6)
-                    var dvec = wp - self.listener_pos
-                    var dist = sqrt(dvec.x * dvec.x + dvec.y * dvec.y + dvec.z * dvec.z)
-                    if dist > Float32(1.0e-3):
-                        var dir = dvec * (Float32(1.0) / dist)
-                        var hrtf = compute_woodworth_hrtf(
-                            self.listener_pos,
-                            self.listener_vel,
-                            self.listener_fwd,
-                            self.listener_right,
-                            self.listener_up,
-                            wp,
-                            Vec3(),
-                            Float32(1.5),
-                            Float32(60.0),
-                            Float32(1.0),
-                            CLEAR_CUTOFF_HZ,
-                            self.sr_f,
-                        )
-                        var gain_sum = max(Float32(1.0e-4), hrtf.gain_l + hrtf.gain_r)
-                        pan = max(Float32(-1.0), min(Float32(1.0), (hrtf.gain_r - hrtf.gain_l) / gain_sum + dir.dot(self.listener_right) * Float32(0.5)))
-                        dist_atten = max(Float32(0.0), min(Float32(1.0), Float32(1.5) / max(Float32(1.5), dist)))
-                if dist_atten > Float32(1.0e-3):
-                    var pkey = UInt64(cmd.generation)
-                    _ = self.foley_bank.trigger_impact(
-                        mat_id, imp * dist_atten, spd, mass, pan, other_mat, pkey
+                var is_spatial = (cmd.flags & UInt32(1)) != 0
+                var occ_g = cmd.p7 if (isfinite(cmd.p7) and cmd.p7 > Float32(0.0)) else Float32(1.0)
+                var occ_cut = cmd.p8 if (isfinite(cmd.p8) and cmd.p8 > Float32(0.0)) else CLEAR_CUTOFF_HZ
+                var pkey = UInt64(cmd.generation)
+                var fslot = self.foley_bank.trigger_impact(
+                    mat_id, imp, spd, mass, pan, other_mat, pkey
+                )
+                if fslot >= 0 and is_spatial:
+                    var wp = Vec3(
+                        cmd.p4 if isfinite(cmd.p4) else Float32(0.0),
+                        cmd.p5 if isfinite(cmd.p5) else Float32(0.0),
+                        cmd.p6 if isfinite(cmd.p6) else Float32(0.0),
                     )
+                    self.foley_bank.set_impact_spatial(fslot, wp, True, occ_g, occ_cut)
             elif k == ACMD_FOLEY_CONTINUOUS:
                 var mat_id = Int(cmd.slot)
                 var norm_imp = cmd.p0 if isfinite(cmd.p0) else Float32(0.0)
                 var spd = cmd.p1 if isfinite(cmd.p1) else Float32(0.0)
                 var mass = cmd.p2 if (isfinite(cmd.p2) and cmd.p2 > Float32(0.0)) else Float32(1.0)
                 var pan = cmd.p3 if isfinite(cmd.p3) else Float32(0.0)
-                var dist_atten = Float32(1.0)
-                if (cmd.flags & UInt32(1)) != 0:
-                    var wp = Vec3(cmd.p4, cmd.p5, cmd.p6)
-                    var dvec = wp - self.listener_pos
-                    var dist = sqrt(dvec.x * dvec.x + dvec.y * dvec.y + dvec.z * dvec.z)
-                    if dist > Float32(1.0e-3):
-                        var dir = dvec * (Float32(1.0) / dist)
-                        pan = max(Float32(-1.0), min(Float32(1.0), dir.dot(self.listener_right)))
-                        dist_atten = max(Float32(0.0), min(Float32(1.0), Float32(1.5) / max(Float32(1.5), dist)))
-                if dist_atten > Float32(1.0e-3):
-                    var ckey = UInt64(cmd.generation)
-                    var is_roll = (cmd.flags & UInt32(2)) != 0
-                    if is_roll:
-                        _ = self.foley_bank.update_roll(ckey, mat_id, norm_imp * dist_atten, spd, mass, pan)
-                    else:
-                        _ = self.foley_bank.update_scrape(ckey, mat_id, norm_imp * dist_atten, spd, mass, pan)
+                var is_spatial = (cmd.flags & UInt32(1)) != 0
+                var occ_g = cmd.p7 if (isfinite(cmd.p7) and cmd.p7 > Float32(0.0)) else Float32(1.0)
+                var occ_cut = cmd.p8 if (isfinite(cmd.p8) and cmd.p8 > Float32(0.0)) else CLEAR_CUTOFF_HZ
+                var ckey = UInt64(cmd.generation)
+                var is_roll = (cmd.flags & UInt32(2)) != 0
+                var cslot = (
+                    self.foley_bank.update_roll(ckey, mat_id, norm_imp, spd, mass, pan)
+                    if is_roll
+                    else self.foley_bank.update_scrape(ckey, mat_id, norm_imp, spd, mass, pan)
+                )
+                if cslot >= 0 and is_spatial:
+                    var wp = Vec3(
+                        cmd.p4 if isfinite(cmd.p4) else Float32(0.0),
+                        cmd.p5 if isfinite(cmd.p5) else Float32(0.0),
+                        cmd.p6 if isfinite(cmd.p6) else Float32(0.0),
+                    )
+                    self.foley_bank.set_cont_spatial(cslot, wp, True, occ_g, occ_cut)
             elif k == ACMD_FOLEY_SPLASH:
                 var imp = cmd.p0 if isfinite(cmd.p0) else Float32(0.0)
                 var spd = cmd.p1 if isfinite(cmd.p1) else Float32(3.0)
                 var mass = cmd.p2 if (isfinite(cmd.p2) and cmd.p2 > Float32(0.0)) else Float32(1.0)
                 var pan = cmd.p3 if isfinite(cmd.p3) else Float32(0.0)
-                var dist_atten = Float32(1.0)
-                if (cmd.flags & UInt32(1)) != 0:
-                    var wp = Vec3(cmd.p4, cmd.p5, cmd.p6)
-                    var dvec = wp - self.listener_pos
-                    var dist = sqrt(dvec.x * dvec.x + dvec.y * dvec.y + dvec.z * dvec.z)
-                    if dist > Float32(1.0e-3):
-                        var dir = dvec * (Float32(1.0) / dist)
-                        pan = max(Float32(-1.0), min(Float32(1.0), dir.dot(self.listener_right)))
-                        dist_atten = max(Float32(0.0), min(Float32(1.0), Float32(1.8) / max(Float32(1.8), dist)))
-                if dist_atten > Float32(1.0e-3):
-                    _ = self.foley_bank.trigger_splash(
-                        imp * dist_atten, spd, mass, pan, UInt64(cmd.generation)
+                var is_spatial = (cmd.flags & UInt32(1)) != 0
+                var occ_g = cmd.p7 if (isfinite(cmd.p7) and cmd.p7 > Float32(0.0)) else Float32(1.0)
+                var occ_cut = cmd.p8 if (isfinite(cmd.p8) and cmd.p8 > Float32(0.0)) else CLEAR_CUTOFF_HZ
+                var sslot = self.foley_bank.trigger_splash(
+                    imp, spd, mass, pan, UInt64(cmd.generation)
+                )
+                if sslot >= 0 and is_spatial:
+                    var wp = Vec3(
+                        cmd.p4 if isfinite(cmd.p4) else Float32(0.0),
+                        cmd.p5 if isfinite(cmd.p5) else Float32(0.0),
+                        cmd.p6 if isfinite(cmd.p6) else Float32(0.0),
                     )
+                    self.foley_bank.set_cont_spatial(sslot, wp, True, occ_g, occ_cut)
+            elif k == ACMD_REGISTER_FOLEY_ASSET:
+                var ptr_addr = _unpack_ptr_from_cmd(cmd)
+                if ptr_addr != 0:
+                    var p = Pointer[FoleyMaterialAsset, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                    var asset = _heap_box_take_nofree[FoleyMaterialAsset](p)
+                    _ = self.foley_bank.register_foley_asset_at(Int(cmd.slot), asset)
+                    _heap_box_put[FoleyMaterialAsset](p, asset^)
+                    self._retire_ptr(_RETIRE_BOX_FOLEY_ASSET, ptr_addr)
+            elif k == ACMD_INSTALL_FOA_NUPOLA_IR:
+                var ptr_addr = _unpack_ptr_from_cmd(cmd)
+                if ptr_addr != 0:
+                    var p = Pointer[PrebakedFoaNupolaIr, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                    var pre = _heap_box_take_nofree[PrebakedFoaNupolaIr](p)
+                    self.foa_convolver.swap_prebaked_ir(pre)
+                    self.foa_convolver_wet = pre.wet_mix
+                    self.foa_convolver_enabled = self.foa_convolver.has_ir()
+                    _heap_box_put[PrebakedFoaNupolaIr](p, pre^)
+                    self._retire_ptr(_RETIRE_BOX_FOA_NUPOLA_IR, ptr_addr)
+            elif k == ACMD_SET_HRIR_BINAURAL_MODE:
+                self.use_hrir_binaural = (cmd.flags & UInt32(1)) != 0
+                self.use_hoa_mode = (cmd.flags & UInt32(2)) != 0
             elif k == ACMD_SET_BIOME_WEATHER:
                 self.biome_enabled = (cmd.flags & UInt32(1)) != 0
                 var mat_id = Int(cmd.slot)
@@ -3693,6 +3679,18 @@ struct AudioRtEngine(Movable):
             elif cmd.kind == ACMD_CONFIG_BUS_FX:
                 _heap_box_free[DspEffectSlot](
                     Pointer[DspEffectSlot, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                )
+            elif cmd.kind == ACMD_REGISTER_FOLEY_ASSET:
+                _heap_box_free[FoleyMaterialAsset](
+                    Pointer[FoleyMaterialAsset, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                )
+            elif cmd.kind == ACMD_INSTALL_FOA_NUPOLA_IR:
+                _heap_box_free[PrebakedFoaNupolaIr](
+                    Pointer[PrebakedFoaNupolaIr, MutAnyOrigin](
                         unsafe_from_address=ptr_addr
                     )
                 )
@@ -4251,6 +4249,9 @@ struct AudioRtEngine(Movable):
             for f in range(n_frames):
                 self.aux_send_l[z_off + f] = 0.0
                 self.aux_send_r[z_off + f] = 0.0
+        # Unconditionally clear FOA bus at start of quantum so spatial emitters, foley, biome & vehicles all feed it
+        self.foa_bus.clear_frames(n_frames)
+        var foa_has_signal = False
 
         var inv_frames = Float32(1.0) / Float32(n_frames)
 
@@ -4325,6 +4326,7 @@ struct AudioRtEngine(Movable):
                 / Float64(self.sample_rate)
             )
             var tgt_rev = Float32(0.0)
+            var em_foa_coeffs = SIMD[DType.float32, 4](0.0)
 
             if em.spatial:
                 var eff_pos = em.virtual_pos if em.use_virtual_pos else em.pos
@@ -4354,6 +4356,10 @@ struct AudioRtEngine(Movable):
                 tgt_step *= Float64(hrtf.doppler_ratio)
                 # Obstruction diffracts around pillars into diffuse room reverb (keep reverb send alive)
                 tgt_rev = max(hrtf.reverb_send, obs * Float32(0.18))
+                var em_dvec = eff_pos - self.listener_pos
+                var em_dir = em_dvec if em_dvec.length_squared() > Float32(1.0e-6) else self.listener_fwd
+                var em_foa_send = max(tgt_rev, Float32(0.12)) * Float32(0.5) * (tgt_gl + tgt_gr) * em.rtpc_gain
+                em_foa_coeffs = foa_encode_dir(em_dir) * em_foa_send
                 self.voices[v].pinna_svf_l.set_params(
                     hrtf.cutoff_l_hz, 0.707, self.sr_f
                 )
@@ -4477,6 +4483,9 @@ struct AudioRtEngine(Movable):
                         if tgt_rev > Float32(0.001):
                             self.aux_send_l[rev_z3_off + f] += out_l * tgt_rev
                             self.aux_send_r[rev_z3_off + f] += out_r * tgt_rev
+                        # Unconditionally feed SpatialEmitter wet send into FOA Ambisonics bus
+                        self.foa_bus.add_frame(f, em_foa_coeffs * (mono * env))
+                        foa_has_signal = True
                     else:
                         out_l = raw_l * gl
                         out_r = raw_r * gr
@@ -4564,28 +4573,149 @@ struct AudioRtEngine(Movable):
             var pb = max(0, min(n_buses - 1, self.pcm_stream_bus[pi]))
             self.pcm_streams[pi].mix_into(self.buses[pb].buf_lr, n_frames, self.pcm_stream_gain[pi])
 
-        # Mix zero-WAV SIMD8 Modal Foley into BUS_SFX + dynamic Sabine reverb aux zone
-        if self.foley_bank.active_impact_count() > 0 or self.foley_bank.active_continuous_count() > 0:
+        # Mix zero-WAV SIMD8 Modal Foley into BUS_SFX with per-voice Woodworth ITD + BVH8 occlusion LPF + FOA wet send
+        var active_foley_imp = self.foley_bank.active_impact_count()
+        var active_foley_cont = self.foley_bank.active_continuous_count()
+        var total_active_foley = active_foley_imp + active_foley_cont
+        if total_active_foley > 0:
             var fb = max(0, min(n_buses - 1, self.foley_bus_id))
             var fz = max(0, min(AUX_REVERB_ZONES - 1, self.foley_reverb_zone))
             var fz_off = fz * MAX_QUANTUM_FRAMES
             var frev = max(Float32(0.0), min(Float32(1.0), self.foley_reverb_send))
-            for f in range(n_frames):
-                var flr = self.foley_bank.render_sample()
-                self.buses[fb].buf_lr[f * 2] += flr[0]
-                self.buses[fb].buf_lr[f * 2 + 1] += flr[1]
-                if frev > Float32(1.0e-4):
-                    self.aux_send_l[fz_off + f] += flr[0] * frev
-                    self.aux_send_r[fz_off + f] += flr[1] * frev
+            var target_fnorm = Float32(1.0) / sqrt(max(Float32(1.0), Float32(total_active_foley) * Float32(0.5)))
+            self.foley_bank.energy_norm += (target_fnorm - self.foley_bank.energy_norm) * Float32(0.1)
+            var f_scale = self.foley_bank.master_gain * self.foley_bank.energy_norm
 
-        # Mix zero-WAV FOA Biome Weather & Spatialized Vehicle Soundscapes into BUS_AMBIENCE
+            # Per-voice impact foley (Woodworth ITD delay + BVH8 occlusion LPF + FOA bus)
+            for iv in range(FOLEY_MAX_IMPACT_VOICES):
+                if not self.foley_bank.impact_voices[iv].active:
+                    continue
+                var is_sp = self.foley_bank.impact_voices[iv].has_world_pos
+                var f_gl = self.foley_bank.impact_voices[iv].pan_l * f_scale
+                var f_gr = self.foley_bank.impact_voices[iv].pan_r * f_scale
+                var f_dl = Float32(0.0)
+                var f_dr = Float32(0.0)
+                var f_foa_c = foa_encode_dir(self.listener_fwd) * (max(frev, Float32(0.15)) * f_scale)
+                if is_sp:
+                    var wp = self.foley_bank.impact_voices[iv].world_pos
+                    var hrtf = compute_woodworth_hrtf(
+                        self.listener_pos,
+                        self.listener_vel,
+                        self.listener_fwd,
+                        self.listener_right,
+                        self.listener_up,
+                        wp,
+                        Vec3(),
+                        Float32(1.5),
+                        Float32(60.0),
+                        self.foley_bank.impact_voices[iv].occlusion_gain,
+                        self.foley_bank.impact_voices[iv].occlusion_cutoff_hz,
+                        self.sr_f,
+                    )
+                    f_gl = hrtf.gain_l * f_scale
+                    f_gr = hrtf.gain_r * f_scale
+                    f_dl = hrtf.delay_l_samples
+                    f_dr = hrtf.delay_r_samples
+                    self.foley_imp_lpf_l[iv].set_params(hrtf.cutoff_l_hz, 0.707, self.sr_f)
+                    self.foley_imp_lpf_r[iv].set_params(hrtf.cutoff_r_hz, 0.707, self.sr_f)
+                    var dvec = wp - self.listener_pos
+                    var fdir = dvec if dvec.length_squared() > Float32(1.0e-6) else self.listener_fwd
+                    f_foa_c = foa_encode_dir(fdir) * (max(frev, hrtf.reverb_send) * Float32(0.5) * (f_gl + f_gr))
+                for f in range(n_frames):
+                    if not self.foley_bank.impact_voices[iv].active:
+                        break
+                    var ms = self.foley_bank.impact_voices[iv].step()
+                    var fl: Float32
+                    var fr: Float32
+                    if is_sp:
+                        self.foley_imp_itd_l[iv].push(ms)
+                        self.foley_imp_itd_r[iv].push(ms)
+                        fl = soft_clip_tanh(
+                            self.foley_imp_lpf_l[iv].process(self.foley_imp_itd_l[iv].read_delayed(f_dl)) * f_gl
+                        )
+                        fr = soft_clip_tanh(
+                            self.foley_imp_lpf_r[iv].process(self.foley_imp_itd_r[iv].read_delayed(f_dr)) * f_gr
+                        )
+                    else:
+                        fl = soft_clip_tanh(ms * f_gl)
+                        fr = soft_clip_tanh(ms * f_gr)
+                    self.buses[fb].buf_lr[f * 2] += fl
+                    self.buses[fb].buf_lr[f * 2 + 1] += fr
+                    if frev > Float32(1.0e-4):
+                        self.aux_send_l[fz_off + f] += fl * frev
+                        self.aux_send_r[fz_off + f] += fr * frev
+                    self.foa_bus.add_frame(f, f_foa_c * ms)
+                    foa_has_signal = True
+
+            # Per-voice continuous scrape/roll/splash foley (Woodworth ITD delay + BVH8 occlusion LPF + FOA bus)
+            for cv in range(FOLEY_MAX_CONTINUOUS_VOICES):
+                if not self.foley_bank.cont_voices[cv].active:
+                    continue
+                var is_sp = self.foley_bank.cont_voices[cv].has_world_pos
+                var f_gl = self.foley_bank.cont_voices[cv].pan_l * f_scale
+                var f_gr = self.foley_bank.cont_voices[cv].pan_r * f_scale
+                var f_dl = Float32(0.0)
+                var f_dr = Float32(0.0)
+                var f_foa_c = foa_encode_dir(self.listener_fwd) * (max(frev, Float32(0.15)) * f_scale)
+                if is_sp:
+                    var wp = self.foley_bank.cont_voices[cv].world_pos
+                    var hrtf = compute_woodworth_hrtf(
+                        self.listener_pos,
+                        self.listener_vel,
+                        self.listener_fwd,
+                        self.listener_right,
+                        self.listener_up,
+                        wp,
+                        Vec3(),
+                        Float32(1.5),
+                        Float32(60.0),
+                        self.foley_bank.cont_voices[cv].occlusion_gain,
+                        self.foley_bank.cont_voices[cv].occlusion_cutoff_hz,
+                        self.sr_f,
+                    )
+                    f_gl = hrtf.gain_l * f_scale
+                    f_gr = hrtf.gain_r * f_scale
+                    f_dl = hrtf.delay_l_samples
+                    f_dr = hrtf.delay_r_samples
+                    self.foley_cont_lpf_l[cv].set_params(hrtf.cutoff_l_hz, 0.707, self.sr_f)
+                    self.foley_cont_lpf_r[cv].set_params(hrtf.cutoff_r_hz, 0.707, self.sr_f)
+                    var dvec = wp - self.listener_pos
+                    var fdir = dvec if dvec.length_squared() > Float32(1.0e-6) else self.listener_fwd
+                    f_foa_c = foa_encode_dir(fdir) * (max(frev, hrtf.reverb_send) * Float32(0.5) * (f_gl + f_gr))
+                for f in range(n_frames):
+                    if not self.foley_bank.cont_voices[cv].active:
+                        break
+                    var ms = self.foley_bank.cont_voices[cv].step()
+                    var fl: Float32
+                    var fr: Float32
+                    if is_sp:
+                        self.foley_cont_itd_l[cv].push(ms)
+                        self.foley_cont_itd_r[cv].push(ms)
+                        fl = soft_clip_tanh(
+                            self.foley_cont_lpf_l[cv].process(self.foley_cont_itd_l[cv].read_delayed(f_dl)) * f_gl
+                        )
+                        fr = soft_clip_tanh(
+                            self.foley_cont_lpf_r[cv].process(self.foley_cont_itd_r[cv].read_delayed(f_dr)) * f_gr
+                        )
+                    else:
+                        fl = soft_clip_tanh(ms * f_gl)
+                        fr = soft_clip_tanh(ms * f_gr)
+                    self.buses[fb].buf_lr[f * 2] += fl
+                    self.buses[fb].buf_lr[f * 2 + 1] += fr
+                    if frev > Float32(1.0e-4):
+                        self.aux_send_l[fz_off + f] += fl * frev
+                        self.aux_send_r[fz_off + f] += fr * frev
+                    self.foa_bus.add_frame(f, f_foa_c * ms)
+                    foa_has_signal = True
+
+        # Mix zero-WAV FOA Biome Weather, Spatialized Vehicle Soundscapes & FOA Room Acoustics into BUS_AMBIENCE
         var any_vehicle = False
         for vi in range(MAX_VEHICLE_AUDIO_SLOTS):
             if self.vehicle_active[vi]:
                 any_vehicle = True
                 break
-        if self.biome_enabled or any_vehicle:
-            self.foa_bus.clear_frames(n_frames)
+        var foa_dry_has_signal = self.biome_enabled or any_vehicle
+        if foa_dry_has_signal:
             if self.biome_enabled:
                 self.biome_gen.render_foa_frames(
                     self.biome_weather, self.foa_bus, n_frames, self.biome_gain
@@ -4607,6 +4737,10 @@ struct AudioRtEngine(Movable):
                         dir_w,
                         self.vehicle_gains[vi] * atten,
                     )
+            foa_has_signal = True
+
+        if foa_has_signal or self.foa_convolver_enabled:
+            # Single head-orientation rotation (never double-rotated when decoding via HOA/HRIR!)
             var rot = FoaRotator.from_basis(
                 self.listener_fwd, self.listener_right, self.listener_up
             )
@@ -4625,45 +4759,46 @@ struct AudioRtEngine(Movable):
                 )
                 var fw = self.foa_convolver_wet
                 for f in range(n_frames):
-                    self.foa_bus.add_frame(
-                        f,
-                        SIMD[DType.float32, 4](
-                            self.foa_wet_w[f] * fw,
-                            self.foa_wet_y[f] * fw,
-                            self.foa_wet_z[f] * fw,
-                            self.foa_wet_x[f] * fw,
-                        ),
+                    var wet_v = SIMD[DType.float32, 4](
+                        self.foa_wet_w[f] * fw,
+                        self.foa_wet_y[f] * fw,
+                        self.foa_wet_z[f] * fw,
+                        self.foa_wet_x[f] * fw,
                     )
-            var amb_bus = min(n_buses - 1, BUS_AMBIENCE)
-            if self.foa_binaural and self.use_hrir_binaural:
-                if self.use_hoa_mode:
-                    self.hoa_bus.clear_frames(n_frames)
-                    for f in range(n_frames):
-                        var fr = self.foa_bus.get_frame(f)
-                        var hb = f * 16
-                        self.hoa_bus.samples[hb + 0] = fr[0]
-                        self.hoa_bus.samples[hb + 1] = fr[1]
-                        self.hoa_bus.samples[hb + 2] = fr[2]
-                        self.hoa_bus.samples[hb + 3] = fr[3]
-                    var hrot = HoaRotator.from_basis(
-                        self.listener_fwd, self.listener_right, self.listener_up
-                    )
-                    hrot.rotate_bus_frames(self.hoa_bus, n_frames)
-                    self.hrir_decoder.decode_hoa_binaural_frames(
-                        self.hoa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
-                    )
-                else:
-                    self.hrir_decoder.decode_foa_binaural_frames(
+                    if foa_dry_has_signal:
+                        self.foa_bus.add_frame(f, wet_v)
+                    else:
+                        # Emitters/foley already rendered dry binaural direct path on BUS_SFX;
+                        # emit pure wet 3D FOA room tail on BUS_AMBIENCE without doubling dry sound.
+                        self.foa_bus.set_frame(f, wet_v)
+            if foa_dry_has_signal or self.foa_convolver_enabled:
+                var amb_bus = min(n_buses - 1, BUS_AMBIENCE)
+                if self.foa_binaural and self.use_hrir_binaural:
+                    if self.use_hoa_mode:
+                        self.hoa_bus.clear_frames(n_frames)
+                        for f in range(n_frames):
+                            var fr = self.foa_bus.get_frame(f)
+                            var hb = f * 16
+                            self.hoa_bus.samples[hb + 0] = fr[0]
+                            self.hoa_bus.samples[hb + 1] = fr[1]
+                            self.hoa_bus.samples[hb + 2] = fr[2]
+                            self.hoa_bus.samples[hb + 3] = fr[3]
+                        # Already rotated in `self.foa_bus` above; decode directly (no double rotation!)
+                        self.hrir_decoder.decode_hoa_binaural_frames(
+                            self.hoa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                        )
+                    else:
+                        self.hrir_decoder.decode_foa_binaural_frames(
+                            self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                        )
+                elif self.foa_binaural:
+                    self.foa_decoder.decode_binaural_frames(
                         self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
                     )
-            elif self.foa_binaural:
-                self.foa_decoder.decode_binaural_frames(
-                    self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
-                )
-            else:
-                self.foa_decoder.decode_stereo_frames(
-                    self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
-                )
+                else:
+                    self.foa_decoder.decode_stereo_frames(
+                        self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                    )
 
         # Advance equal-power MixSnapshot bus transition (cos/sin curve)
         if self.snap_active:
@@ -5519,6 +5654,7 @@ struct AudioServer(Resource, Movable):
     var stream_archive_fds: Dict[String, Int]
     var stream_channel_assets: List[Int]
     var caller_next_atten_id: Int
+    var caller_next_foley_mat_id: Int
     var live_pcm_rings: List[Int]
 
     def __init__(
@@ -5560,6 +5696,7 @@ struct AudioServer(Resource, Movable):
         self.stream_archive_fds = Dict[String, Int]()
         self.stream_channel_assets = List[Int](length=STREAM_MAX_CHANNELS, fill=-1)
         self.caller_next_atten_id = 0
+        self.caller_next_foley_mat_id = FOLEY_MAT_COUNT
         self.live_pcm_rings = List[Int]()
         self._rt_core()[].stream_ctrl_addr = self._stream_pool()[].ctrl_addr
         self._rt_core()[]._publish_liveness()
@@ -5594,6 +5731,7 @@ struct AudioServer(Resource, Movable):
         self.stream_archive_fds = existing.stream_archive_fds^
         self.stream_channel_assets = existing.stream_channel_assets^
         self.caller_next_atten_id = existing.caller_next_atten_id
+        self.caller_next_foley_mat_id = existing.caller_next_foley_mat_id
         self.live_pcm_rings = existing.live_pcm_rings^
 
     @always_inline
@@ -5904,6 +6042,8 @@ struct AudioServer(Resource, Movable):
         pan: Float32 = 0.0,
         other_material_id: Int = -1,
         pair_key: UInt64 = 0,
+        occlusion_gain: Float32 = 1.0,
+        occlusion_cutoff_hz: Float32 = CLEAR_CUTOFF_HZ,
     ) -> Bool:
         """Queues a zero-WAV SIMD8 modal foley impact into `AudioRtEngine` (`BUS_SFX`)."""
         if self.rt_core_addr == 0:
@@ -5921,6 +6061,8 @@ struct AudioServer(Resource, Movable):
         cmd.p4 = world_pos.x
         cmd.p5 = world_pos.y
         cmd.p6 = world_pos.z
+        cmd.p7 = occlusion_gain
+        cmd.p8 = occlusion_cutoff_hz
         return self._rt_core()[].cmd_ring.push(cmd)
 
     def update_foley_continuous(
@@ -5934,6 +6076,8 @@ struct AudioServer(Resource, Movable):
         world_pos: Vec3 = Vec3(),
         spatial: Bool = False,
         pan: Float32 = 0.0,
+        occlusion_gain: Float32 = 1.0,
+        occlusion_cutoff_hz: Float32 = CLEAR_CUTOFF_HZ,
     ) -> Bool:
         """Queues a continuous tangential scrape or angular roll foley update into `AudioRtEngine`."""
         if self.rt_core_addr == 0:
@@ -5950,6 +6094,8 @@ struct AudioServer(Resource, Movable):
         cmd.p4 = world_pos.x
         cmd.p5 = world_pos.y
         cmd.p6 = world_pos.z
+        cmd.p7 = occlusion_gain
+        cmd.p8 = occlusion_cutoff_hz
         return self._rt_core()[].cmd_ring.push(cmd)
 
     def trigger_foley_splash(
@@ -5961,6 +6107,8 @@ struct AudioServer(Resource, Movable):
         spatial: Bool = False,
         pan: Float32 = 0.0,
         pair_key: UInt64 = 0,
+        occlusion_gain: Float32 = 1.0,
+        occlusion_cutoff_hz: Float32 = CLEAR_CUTOFF_HZ,
     ) -> Bool:
         """Queues a Minnaert-bubble + spray water splash into `AudioRtEngine`."""
         if self.rt_core_addr == 0:
@@ -5976,6 +6124,8 @@ struct AudioServer(Resource, Movable):
         cmd.p4 = world_pos.x
         cmd.p5 = world_pos.y
         cmd.p6 = world_pos.z
+        cmd.p7 = occlusion_gain
+        cmd.p8 = occlusion_cutoff_hz
         return self._rt_core()[].cmd_ring.push(cmd)
 
     def foley_active_voices(self) -> Int:
@@ -6332,9 +6482,8 @@ struct AudioServer(Resource, Movable):
         var prog = run_program(code)
         if len(prog.errors) > 0:
             return
-        var baked = CyclesStemNode._prebake_program(prog, CYCLES_PREBAKE_CYCLES)
         var boxed = _heap_box_alloc[_StemTransitionPayload](
-            _StemTransitionPayload(prog^, baked^, crossfade_cycles)
+            _StemTransitionPayload(prog^, crossfade_cycles)
         )
         var cmd = AudioCmd()
         cmd.kind = CMD_TRANSITION_STEM
@@ -6935,29 +7084,48 @@ struct AudioServer(Resource, Movable):
         seed: Int = 9001,
     ) -> Bool:
         """Synthesizes a 3-band `CytomicSVF` 4-channel ACN/SN3D FOA room IR (zero `ir[0]` spike)
-        and loads it into `AudioRtEngine`'s amortized `FoaNupolaConvolver`."""
+        and pre-bakes `PrebakedFoaNupolaIr` off-RT, handing it lock-free over `AudioMpscRing`."""
         if self.rt_core_addr == 0:
             return False
         var sr = Float32(self.sample_rate)
         var foa_ir = synthesize_multiband_foa_ir(acoustics, sr, 96000, seed)
-        self._rt_core()[].foa_convolver.load_foa_ir(foa_ir[0], foa_ir[1], foa_ir[2], foa_ir[3])
-        self._rt_core()[].foa_convolver_wet = max(Float32(0.0), min(Float32(1.0), wet_mix))
-        self._rt_core()[].foa_convolver_enabled = True
+        var pre = PrebakedFoaNupolaIr.bake(
+            foa_ir[0], foa_ir[1], foa_ir[2], foa_ir[3], self.quantum_frames, wet_mix
+        )
+        var boxed = _heap_box_alloc[PrebakedFoaNupolaIr](pre^)
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_INSTALL_FOA_NUPOLA_IR
+        _pack_ptr_into_cmd(cmd, Int(boxed))
+        self._enqueue_guaranteed(cmd)
         return True
 
     def set_hrir_binaural_mode(mut self, enabled: Bool, use_hoa: Bool = False):
-        """Selects live MagLS SH-HRIR binaural decoding (`HrirBinauralDecoder`) for FOA or 3rd-order HOA."""
+        """Selects live MagLS SH-HRIR binaural decoding (`HrirBinauralDecoder`) lock-free over `AudioMpscRing`."""
         if self.rt_core_addr == 0:
             return
-        self._rt_core()[].use_hrir_binaural = enabled
-        self._rt_core()[].use_hoa_mode = use_hoa
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SET_HRIR_BINAURAL_MODE
+        cmd.flags = (UInt32(1) if enabled else UInt32(0)) | (UInt32(2) if use_hoa else UInt32(0))
+        self._enqueue_guaranteed(cmd)
 
     def register_foley_asset(mut self, asset: FoleyMaterialAsset) -> Int:
-        """Registers a `.flfoley` / `diff_audio` material with 8-band SIMD8 DDSP noise on the live
-        `ModalFoleyBank`, returning a runtime `material_id >= FOLEY_MAT_COUNT`."""
+        """Registers a `.flfoley` / `diff_audio` material with 8-band SIMD8 DDSP noise lock-free
+        via `ACMD_REGISTER_FOLEY_ASSET`, returning a deterministic runtime `material_id >= FOLEY_MAT_COUNT`."""
         if self.rt_core_addr == 0:
             return -1
-        return self._rt_core()[].foley_bank.register_foley_asset(asset)
+        var max_id = FOLEY_MAT_COUNT + FOLEY_MAX_CUSTOM_PRESETS - 1
+        var mid = min(max_id, self.caller_next_foley_mat_id)
+        if self.caller_next_foley_mat_id <= max_id:
+            self.caller_next_foley_mat_id += 1
+        var asset_copy = asset.copy()
+        asset_copy.preset.material_id = mid
+        var boxed = _heap_box_alloc[FoleyMaterialAsset](asset_copy^)
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_REGISTER_FOLEY_ASSET
+        cmd.slot = Int32(mid)
+        _pack_ptr_into_cmd(cmd, Int(boxed))
+        self._enqueue_guaranteed(cmd)
+        return mid
 
     def install_procedural_room_ir(
         mut self,

@@ -137,18 +137,16 @@ def encode_voice_frame(pcm: List[Int16], seq: UInt16 = 0) -> List[UInt8]:
     return out^
 
 
-def encode_voice_frame_opus(
+def encode_voice_frame_opus_with(
+    mut enc: OpusEncoder,
     pcm: List[Int16],
     seq: UInt16 = 0,
-    sample_rate: Int = VOIP_WIDEBAND_SAMPLE_RATE,
     aead_key: Optional[AeadKey] = None,
     nonce_salt: UInt32 = 0,
-    bitrate_bps: Int = 48000,
 ) -> List[UInt8]:
-    """Encodes a mono wideband (16/24/48 kHz) `Int16` voice frame using Pure-Mojo RFC 6716 Opus
-    (CELT MDCT/PVQ) with optional ChaCha20-Poly1305 AEAD encryption (`VOIP_FRAME_MAGIC_OPUS_AEAD`)."""
-    var sr = sample_rate if (sample_rate == 16000 or sample_rate == 24000 or sample_rate == 48000) else 24000
-    var enc = OpusEncoder(sr, 1, max(64, len(pcm)), bitrate_bps, OPUS_MODE_CELT)
+    """Encodes a mono `Int16` voice frame using a caller-owned persistent `OpusEncoder`
+    (preserving MDCT overlap-add state across consecutive packets) with optional AEAD encryption."""
+    var sr = enc.sample_rate
     var opus_bytes = enc.encode_frame_i16(pcm)
     var use_aead = Bool(aead_key)
     var hdr = List[UInt8](capacity=4)
@@ -182,12 +180,27 @@ def encode_voice_frame_opus(
     return out^
 
 
-def decode_voice_frame_opus(
+def encode_voice_frame_opus(
+    pcm: List[Int16],
+    seq: UInt16 = 0,
+    sample_rate: Int = VOIP_WIDEBAND_SAMPLE_RATE,
+    aead_key: Optional[AeadKey] = None,
+    nonce_salt: UInt32 = 0,
+    bitrate_bps: Int = 48000,
+) -> List[UInt8]:
+    """Convenience wrapper encoding a single mono wideband `Int16` voice frame using RFC 6716 Opus."""
+    var sr = sample_rate if (sample_rate == 16000 or sample_rate == 24000 or sample_rate == 48000) else 24000
+    var enc = OpusEncoder(sr, 1, max(64, len(pcm)), bitrate_bps, OPUS_MODE_CELT)
+    return encode_voice_frame_opus_with(enc, pcm, seq, aead_key, nonce_salt)
+
+
+def decode_voice_frame_opus_with(
+    mut dec: OpusDecoder,
     packet: List[UInt8],
     aead_key: Optional[AeadKey] = None,
     nonce_salt: UInt32 = 0,
 ) -> Tuple[UInt16, List[Int16]]:
-    """Decodes an RFC 6716 Opus (optionally ChaCha20-Poly1305 AEAD-encrypted) VOIP frame."""
+    """Decodes an RFC 6716 Opus (optionally AEAD-encrypted) VOIP frame using a persistent `OpusDecoder`."""
     if len(packet) < 8:
         return (UInt16(0), List[Int16]())
     var seq = UInt16(packet[0]) | (UInt16(packet[1]) << UInt16(8))
@@ -195,7 +208,7 @@ def decode_voice_frame_opus(
     var magic = packet[3]
     var opus_payload = List[UInt8]()
     if magic == VOIP_FRAME_MAGIC_OPUS_AEAD:
-        if not aead_key or len(packet) < 4 + AEAD_TAG_BYTES + 6:
+        if not aead_key or len(packet) < 4 + AEAD_TAG_BYTES + 4:
             return (seq, List[Int16]())
         var ct_len = len(packet) - 4 - AEAD_TAG_BYTES
         var ok = aead_open_raw(
@@ -219,11 +232,23 @@ def decode_voice_frame_opus(
             opus_payload.append(packet[i])
     else:
         return (seq, List[Int16]())
-    var dec = OpusDecoder(sr if sr > 0 else 24000, 1)
+    if sr > 0 and dec.sample_rate != sr:
+        dec.sample_rate = sr
     var res = dec.decode_frame_i16(opus_payload)
     if not res[0]:
         return (seq, List[Int16]())
     return (seq, res[3].copy())
+
+
+def decode_voice_frame_opus(
+    packet: List[UInt8],
+    aead_key: Optional[AeadKey] = None,
+    nonce_salt: UInt32 = 0,
+) -> Tuple[UInt16, List[Int16]]:
+    """Convenience wrapper decoding a single RFC 6716 Opus (optionally AEAD-encrypted) VOIP frame."""
+    var sr = Int(packet[2]) * 1000 if len(packet) >= 4 else 24000
+    var dec = OpusDecoder(sr if sr > 0 else 24000, 1)
+    return decode_voice_frame_opus_with(dec, packet, aead_key, nonce_salt)
 
 
 def decode_voice_frame(
@@ -325,8 +350,9 @@ struct VoipJitterBuffer(Copyable, Movable):
     var plc_pitch_period: Int
     var plc_phase: Int
     var lpc_a: Array[Float32, 4]
+    var opus_decoder: OpusDecoder
 
-    def __init__(out self, capacity: Int = 16, target_delay_frames: Int = 2):
+    def __init__(out self, capacity: Int = 16, target_delay_frames: Int = 2, sample_rate: Int = VOIP_SAMPLE_RATE):
         var cap = max(4, min(VOIP_MAX_JITTER_CAPACITY, capacity))
         self.slots = List[_JitterSlot](capacity=cap)
         for _ in range(cap):
@@ -346,6 +372,7 @@ struct VoipJitterBuffer(Copyable, Movable):
         self.plc_pitch_period = 80
         self.plc_phase = 0
         self.lpc_a = Array[Float32, 4](fill=Float32(0.0))
+        self.opus_decoder = OpusDecoder(sample_rate, 1)
 
     def __init__(out self, *, copy: Self):
         self.slots = copy.slots.copy()
@@ -364,6 +391,7 @@ struct VoipJitterBuffer(Copyable, Movable):
         self.plc_pitch_period = copy.plc_pitch_period
         self.plc_phase = copy.plc_phase
         self.lpc_a = copy.lpc_a.copy()
+        self.opus_decoder = copy.opus_decoder.copy()
 
     def reset(mut self):
         for i in range(len(self.slots)):
@@ -380,6 +408,7 @@ struct VoipJitterBuffer(Copyable, Movable):
         self.plc_pitch_period = 80
         self.plc_phase = 0
         self.lpc_a = Array[Float32, 4](fill=Float32(0.0))
+        self.opus_decoder.reset()
 
     def buffered_count(self) -> Int:
         var c = 0
@@ -500,7 +529,11 @@ struct VoipJitterBuffer(Copyable, Movable):
         aead_key: Optional[AeadKey] = None,
         nonce_salt: UInt32 = 0,
     ):
-        var dec = decode_voice_frame(packet, aead_key, nonce_salt)
+        var dec: Tuple[UInt16, List[Int16]]
+        if len(packet) >= 8 and (packet[3] == VOIP_FRAME_MAGIC_OPUS or packet[3] == VOIP_FRAME_MAGIC_OPUS_AEAD):
+            dec = decode_voice_frame_opus_with(self.opus_decoder, packet, aead_key, nonce_salt)
+        else:
+            dec = decode_voice_frame(packet, aead_key, nonce_salt)
         var seq = dec[0]
         if len(dec[1]) == 0:
             self.packets_dropped += 1

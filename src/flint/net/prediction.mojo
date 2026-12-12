@@ -16,6 +16,12 @@ from flint.core.detsort import mix64
 from flint.core.math import Quat, Vec3
 from flint.net.bitpack import quat_angular_error_deg
 from flint.net.rollback import RollbackInput, VisualSmoother
+from flint.physics.world import (
+    BODY_MOTION_STATIC,
+    BODY_SHAPE_CAPSULE,
+    BODY_SHAPE_SPHERE,
+    PhysicsWorld,
+)
 
 
 struct PredictedState(Copyable, ImplicitlyCopyable, Movable):
@@ -253,6 +259,14 @@ struct ClientPredictionBuffer[InputT: RollbackInput](Movable):
     @always_inline
     def latest_predicted_state(self) -> PredictedState:
         return self.latest_state
+
+    @always_inline
+    def latest_input_seq(self) -> Int:
+        """Returns the newest pending input sequence from `entries` tail, or `last_acked_input_seq` if empty."""
+        if self.count > 0:
+            var tail = (self.head + self.count - 1) % self.capacity
+            return self.entries[tail].input_seq
+        return self.last_acked_input_seq
 
     def push_predicted(
         mut self,
@@ -730,6 +744,36 @@ struct PredictionCollisionWorld(Copyable, Movable):
     @always_inline
     def is_empty(self) -> Bool:
         return len(self.boxes) == 0 and len(self.capsules) == 0
+
+    def sync_static_colliders_from_physics(mut self, pw: PhysicsWorld) -> Int:
+        """Synchronizes static rigid-body boxes/capsules/spheres directly from `PhysicsWorld`."""
+        self.clear()
+        var synced = 0
+        for i in range(len(pw.bodies)):
+            ref b = pw.bodies[i]
+            if not b.active or (not b.is_static and b.motion_mode != BODY_MOTION_STATIC):
+                continue
+            if b.shape == BODY_SHAPE_CAPSULE:
+                var q = b.rot.normalized()
+                var axis = q.rotate(Vec3(0.0, max(Float32(0.0), b.half_height), 0.0))
+                self.add_capsule(b.pos - axis, b.pos + axis, max(Float32(0.01), b.radius))
+                synced += 1
+            elif b.shape == BODY_SHAPE_SPHERE:
+                self.add_capsule(b.pos, b.pos, max(Float32(0.01), b.radius))
+                synced += 1
+            else:
+                var q = b.rot.normalized()
+                var ux = q.rotate(Vec3(1.0, 0.0, 0.0))
+                var uy = q.rotate(Vec3(0.0, 1.0, 0.0))
+                var uz = q.rotate(Vec3(0.0, 0.0, 1.0))
+                var he = b.half_extents
+                var hx = abs(ux.x) * abs(he.x) + abs(uy.x) * abs(he.y) + abs(uz.x) * abs(he.z)
+                var hy = abs(ux.y) * abs(he.x) + abs(uy.y) * abs(he.y) + abs(uz.y) * abs(he.z)
+                var hz = abs(ux.z) * abs(he.x) + abs(uy.z) * abs(he.y) + abs(uz.z) * abs(he.z)
+                var wh = Vec3(hx, hy, hz)
+                self.add_box(b.pos - wh, b.pos + wh)
+                synced += 1
+        return synced
 
 
 def _ray_aabb_slab(

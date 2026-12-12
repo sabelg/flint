@@ -24,7 +24,13 @@ from flint.cycles.pattern import (
     P_ROOM, P_SIZE, P_SHAPE, P_CRUSH, P_LEGATO, P_ATTACK, P_RELEASE, P_DELAY, P_DELAYTIME, P_DELAYFB, P_COARSE,
     P_BEGIN, P_END, P_SUSTAIN, P_CTRL, P_CTRL_AMT, P_ORBIT, P_LFO_RATE, P_LFO_DEPTH, P_FM_RATIO, P_FM_INDEX, P_DECAY,
 )
-from flint.cycles.script import Program, run_program
+from flint.cycles.script import (
+    Program, run_program,
+    UGEN_OSC_SIN, UGEN_OSC_SAW, UGEN_OSC_SQR, UGEN_OSC_TRI, UGEN_OSC_NOISE,
+    UGEN_SVF_LP, UGEN_SVF_HP, UGEN_SVF_BP, UGEN_ENV_ADSR, UGEN_FM,
+    UGEN_DELAY, UGEN_MIX, UGEN_GAIN, UGEN_LFO, UGEN_WAVEFOLD,
+    MAX_UGEN_NODES, UgenNodeSpec, SynthDef,
+)
 
 comptime TAU: Float32 = 6.283185307179586
 
@@ -53,259 +59,11 @@ comptime VK_FM: Int = 28
 comptime VK_NOISE: Int = 29
 comptime VK_UGEN: Int = 30
 
-# ---- Arena-Compiled Modular UgenGraph / SynthDef ----
-comptime UGEN_OSC_SIN: Int = 0
-comptime UGEN_OSC_SAW: Int = 1
-comptime UGEN_OSC_SQR: Int = 2
-comptime UGEN_OSC_TRI: Int = 3
-comptime UGEN_OSC_NOISE: Int = 4
-comptime UGEN_SVF_LP: Int = 5
-comptime UGEN_SVF_HP: Int = 6
-comptime UGEN_SVF_BP: Int = 7
-comptime UGEN_ENV_ADSR: Int = 8
-comptime UGEN_FM: Int = 9
-comptime UGEN_DELAY: Int = 10
-comptime UGEN_MIX: Int = 11
-comptime UGEN_GAIN: Int = 12
-comptime UGEN_LFO: Int = 13
-comptime UGEN_WAVEFOLD: Int = 14
-
-comptime MAX_UGEN_NODES: Int = 16
+# ---- Arena-Compiled Modular UgenGraph / SynthDef (`UgenNodeSpec` & `SynthDef` re-exported from `flint.cycles.script`) ----
 comptime UGEN_BLOCK_SIZE: Int = 16
 comptime MAX_UGEN_DELAY_SLOTS: Int = 32
 comptime MAX_UGEN_DELAY_LEN: Int = 4800
 comptime MAX_FX_ORBITS: Int = 8
-
-
-@fieldwise_init
-struct UgenNodeSpec(ImplicitlyCopyable, Copyable, Movable):
-    """One node in a compiled topological `SynthDef` / `UgenGraph` arena."""
-
-    var op: Int
-    var in_a: Int
-    var in_b: Int
-    var in_c: Int
-    var p0: Float32
-    var p1: Float32
-    var p2: Float32
-    var p3: Float32
-
-    def __init__(out self):
-        self.op = UGEN_OSC_SIN
-        self.in_a = -1
-        self.in_b = -1
-        self.in_c = -1
-        self.p0 = 1.0
-        self.p1 = 0.0
-        self.p2 = 0.5
-        self.p3 = 0.0
-
-
-struct SynthDef(Copyable, Movable):
-    """Zero-allocation compiled modular `UgenGraph` definition.
-    Nodes are evaluated in topological index order `0..node_count-1` over 16-sample
-    SIMD blocks with no heap allocation on the RT thread."""
-
-    var name: String
-    var nodes: Array[UgenNodeSpec, MAX_UGEN_NODES]
-    var node_count: Int
-    var out_node: Int
-
-    def __init__(out self, name: String = "custom"):
-        self.name = name
-        self.nodes = Array[UgenNodeSpec, MAX_UGEN_NODES](fill=UgenNodeSpec())
-        self.node_count = 0
-        self.out_node = -1
-
-    def add_node(
-        mut self,
-        op: Int,
-        in_a: Int = -1,
-        in_b: Int = -1,
-        in_c: Int = -1,
-        p0: Float32 = 0.0,
-        p1: Float32 = 0.0,
-        p2: Float32 = 0.0,
-        p3: Float32 = 0.0,
-    ) -> Int:
-        if self.node_count >= MAX_UGEN_NODES:
-            return self.node_count - 1
-        var idx = self.node_count
-        self.nodes[idx] = UgenNodeSpec(op, in_a, in_b, in_c, p0, p1, p2, p3)
-        self.node_count += 1
-        self.out_node = idx
-        return idx
-
-    def add_osc_sin(mut self, ratio: Float32 = 1.0, detune_cents: Float32 = 0.0, fm_in: Int = -1) -> Int:
-        return self.add_node(UGEN_OSC_SIN, fm_in, -1, -1, ratio, detune_cents, 0.0, 0.0)
-
-    def add_osc_saw(mut self, ratio: Float32 = 1.0, detune_cents: Float32 = 0.0, fm_in: Int = -1) -> Int:
-        return self.add_node(UGEN_OSC_SAW, fm_in, -1, -1, ratio, detune_cents, 0.0, 0.0)
-
-    def add_osc_sqr(mut self, ratio: Float32 = 1.0, pulse_width: Float32 = 0.5, detune_cents: Float32 = 0.0) -> Int:
-        return self.add_node(UGEN_OSC_SQR, -1, -1, -1, ratio, detune_cents, pulse_width, 0.0)
-
-    def add_osc_tri(mut self, ratio: Float32 = 1.0, detune_cents: Float32 = 0.0) -> Int:
-        return self.add_node(UGEN_OSC_TRI, -1, -1, -1, ratio, detune_cents, 0.0, 0.0)
-
-    def add_noise(mut self, gain: Float32 = 0.5) -> Int:
-        return self.add_node(UGEN_OSC_NOISE, -1, -1, -1, gain, 0.0, 0.0, 0.0)
-
-    def add_svf_lp(
-        mut self,
-        src: Int,
-        cutoff_hz: Float32,
-        q: Float32 = 0.707,
-        mod_in: Int = -1,
-        mod_depth_hz: Float32 = 0.0,
-    ) -> Int:
-        return self.add_node(UGEN_SVF_LP, src, mod_in, -1, cutoff_hz, q, mod_depth_hz, 0.0)
-
-    def add_svf_hp(
-        mut self,
-        src: Int,
-        cutoff_hz: Float32,
-        q: Float32 = 0.707,
-        mod_in: Int = -1,
-        mod_depth_hz: Float32 = 0.0,
-    ) -> Int:
-        return self.add_node(UGEN_SVF_HP, src, mod_in, -1, cutoff_hz, q, mod_depth_hz, 0.0)
-
-    def add_svf_bp(
-        mut self,
-        src: Int,
-        cutoff_hz: Float32,
-        q: Float32 = 1.4,
-        mod_in: Int = -1,
-        mod_depth_hz: Float32 = 0.0,
-    ) -> Int:
-        return self.add_node(UGEN_SVF_BP, src, mod_in, -1, cutoff_hz, q, mod_depth_hz, 0.0)
-
-    def add_env_adsr(
-        mut self,
-        attack_sec: Float32 = 0.005,
-        decay_sec: Float32 = 0.15,
-        sustain_level: Float32 = 0.65,
-        release_sec: Float32 = 0.12,
-    ) -> Int:
-        return self.add_node(UGEN_ENV_ADSR, -1, -1, -1, attack_sec, decay_sec, sustain_level, release_sec)
-
-    def add_fm(
-        mut self,
-        carrier_ratio: Float32 = 1.0,
-        mod_ratio: Float32 = 2.0,
-        mod_index: Float32 = 2.5,
-        index_decay: Float32 = 4.0,
-        env_in: Int = -1,
-    ) -> Int:
-        return self.add_node(UGEN_FM, env_in, -1, -1, carrier_ratio, mod_ratio, mod_index, index_decay)
-
-    def add_delay(
-        mut self,
-        src: Int,
-        delay_ms: Float32 = 28.0,
-        feedback: Float32 = 0.45,
-        wet_mix: Float32 = 0.5,
-    ) -> Int:
-        return self.add_node(UGEN_DELAY, src, -1, -1, delay_ms, feedback, wet_mix, 0.0)
-
-    def add_mix(mut self, a: Int, b: Int, gain_a: Float32 = 0.5, gain_b: Float32 = 0.5) -> Int:
-        return self.add_node(UGEN_MIX, a, b, -1, gain_a, gain_b, 0.0, 0.0)
-
-    def add_gain(mut self, src: Int, mod_in: Int = -1, gain: Float32 = 1.0) -> Int:
-        """Scales `src` by `gain`, and if `mod_in >= 0`, multiplies by node `mod_in` (VCA)."""
-        return self.add_node(UGEN_GAIN, src, mod_in, -1, gain, 0.0, 0.0, 0.0)
-
-    def add_lfo(mut self, rate_hz: Float32 = 3.0, depth: Float32 = 1.0, shape: Float32 = 0.0) -> Int:
-        return self.add_node(UGEN_LFO, -1, -1, -1, rate_hz, depth, shape, 0.0)
-
-    def add_wavefold(mut self, src: Int, drive: Float32 = 2.2) -> Int:
-        return self.add_node(UGEN_WAVEFOLD, src, -1, -1, drive, 0.0, 0.0, 0.0)
-
-    def set_output(mut self, idx: Int):
-        if idx >= 0 and idx < self.node_count:
-            self.out_node = idx
-
-    def validate(self) -> Bool:
-        if self.node_count <= 0 or self.node_count > MAX_UGEN_NODES:
-            return False
-        if self.out_node < 0 or self.out_node >= self.node_count:
-            return False
-        for i in range(self.node_count):
-            var n = self.nodes[i]
-            if n.in_a >= i or n.in_b >= i or n.in_c >= i:
-                return False
-        return True
-
-    def uses_delay(self) -> Bool:
-        for i in range(self.node_count):
-            if self.nodes[i].op == UGEN_DELAY:
-                return True
-        return False
-
-    @staticmethod
-    def acid_bass() -> SynthDef:
-        var sd = SynthDef("ugen_acid")
-        var o1 = sd.add_osc_saw(1.0, 0.0)
-        var o2 = sd.add_osc_sqr(0.5, 0.5, 0.0)
-        var mx = sd.add_mix(o1, o2, 0.65, 0.35)
-        var env_f = sd.add_env_adsr(0.002, 0.14, 0.15, 0.08)
-        var lfo = sd.add_lfo(2.5, 220.0, 0.0)
-        var mod_sum = sd.add_mix(env_f, lfo, 2400.0, 1.0)
-        var filt = sd.add_svf_lp(mx, 280.0, 5.2, mod_sum, 1.0)
-        var env_a = sd.add_env_adsr(0.002, 0.18, 0.55, 0.08)
-        var out = sd.add_gain(filt, env_a, 0.9)
-        sd.set_output(out)
-        return sd^
-
-    @staticmethod
-    def fm_bell() -> SynthDef:
-        var sd = SynthDef("ugen_fmbell")
-        var env = sd.add_env_adsr(0.001, 0.45, 0.05, 0.55)
-        var fm = sd.add_fm(1.0, 2.756, 3.8, 3.5, env)
-        var out = sd.add_gain(fm, env, 0.85)
-        sd.set_output(out)
-        return sd^
-
-    @staticmethod
-    def sub_pad() -> SynthDef:
-        var sd = SynthDef("ugen_pad")
-        var o1 = sd.add_osc_saw(1.0, -9.0)
-        var o2 = sd.add_osc_saw(1.0, 9.0)
-        var o3 = sd.add_osc_tri(0.5, 0.0)
-        var m1 = sd.add_mix(o1, o2, 0.5, 0.5)
-        var m2 = sd.add_mix(m1, o3, 0.7, 0.35)
-        var lfo = sd.add_lfo(0.6, 520.0, 0.0)
-        var filt = sd.add_svf_lp(m2, 1400.0, 1.1, lfo, 1.0)
-        var env = sd.add_env_adsr(0.18, 0.35, 0.78, 0.45)
-        var out = sd.add_gain(filt, env, 0.75)
-        sd.set_output(out)
-        return sd^
-
-    @staticmethod
-    def wavefold_lead() -> SynthDef:
-        var sd = SynthDef("ugen_wavefold")
-        var o1 = sd.add_osc_tri(1.0, 0.0)
-        var wf = sd.add_wavefold(o1, 2.8)
-        var lfo = sd.add_lfo(4.5, 480.0, 0.0)
-        var filt = sd.add_svf_lp(wf, 2200.0, 1.8, lfo, 1.0)
-        var env = sd.add_env_adsr(0.004, 0.22, 0.6, 0.18)
-        var out = sd.add_gain(filt, env, 0.75)
-        sd.set_output(out)
-        return sd^
-
-    @staticmethod
-    def pluck_delay() -> SynthDef:
-        var sd = SynthDef("ugen_pluck")
-        var o1 = sd.add_osc_saw(1.0, 0.0)
-        var nz = sd.add_noise(0.35)
-        var mx = sd.add_mix(o1, nz, 0.75, 0.25)
-        var env = sd.add_env_adsr(0.001, 0.08, 0.0, 0.06)
-        var gated = sd.add_gain(mx, env, 1.0)
-        var dl = sd.add_delay(gated, 22.0, 0.58, 0.65)
-        var filt = sd.add_svf_lp(dl, 3400.0, 0.9)
-        sd.set_output(filt)
-        return sd^
 
 
 struct UgenGraphState(Copyable, Movable):
@@ -829,6 +587,12 @@ struct Voice(Copyable, Movable):
     var ugen_state: UgenGraphState
     var ugen_block: Array[Float32, UGEN_BLOCK_SIZE]
     var ugen_block_pos: Int
+    # v8: Continuous `K_SIGNAL` node IDs evaluated at 16-sample control rate inside `_sample`
+    var sig_cutoff: Int
+    var sig_gain: Int
+    var sig_pan: Int
+    var sig_note: Int
+    var start_cycle_f: Float64
 
     def __init__(out self, kind: Int):
         self.kind = kind
@@ -882,6 +646,11 @@ struct Voice(Copyable, Movable):
         self.ugen_state = UgenGraphState()
         self.ugen_block = Array[Float32, UGEN_BLOCK_SIZE](fill=0.0)
         self.ugen_block_pos = UGEN_BLOCK_SIZE
+        self.sig_cutoff = -1
+        self.sig_gain = -1
+        self.sig_pan = -1
+        self.sig_note = -1
+        self.start_cycle_f = 0.0
 
 
 struct CyclesEngine(Movable):
@@ -1051,11 +820,13 @@ struct CyclesEngine(Movable):
         self.cps_frac = next_frac
 
     def load_program(mut self, var prog: Program) -> Bool:
-        """Install an already-parsed `Program` (for RT-safe off-thread parsing)."""
+        """Install an already-parsed `Program` (for RT-safe off-thread parsing), registering any script-defined `SynthDef`s."""
         if len(prog.errors) > 0:
             return False
         if prog.cps_set:
             self.set_cps(prog.cps)
+        for i in range(len(prog.synthdefs)):
+            _ = self.register_synthdef(prog.synthdefs[i].copy())
         self.program = prog^
         return True
 
@@ -1151,6 +922,11 @@ struct CyclesEngine(Movable):
         v.wait = offset
         v.synthdef_idx = synthdef_idx
         v.noise_seed = Int(ev.whole_b.num * 7919 + ev.whole_b.den * 104729 + self.events_played * 31)
+        v.sig_cutoff = p.get_signal(P_CUTOFF)
+        v.sig_gain = p.get_signal(P_GAIN)
+        v.sig_pan = p.get_signal(P_PAN)
+        v.sig_note = p.get_signal(P_NOTE)
+        v.start_cycle_f = ev.whole_b.to_float()
         var orbit_idx = default_orbit
         if p.has(P_ORBIT) and isfinite(p.vals[P_ORBIT]):
             orbit_idx = Self._safe_int_f64(floor(p.vals[P_ORBIT]), 0, MAX_FX_ORBITS - 1, default_orbit)
@@ -1615,20 +1391,47 @@ struct CyclesEngine(Movable):
                     v.ugen_block_pos = 0
                 x = v.ugen_block[v.ugen_block_pos]
                 v.ugen_block_pos += 1
-        # Continuous 16-sample control-rate LFO & ctrl_slots filter modulation
-        if v.use_lp and k != VK_BASS and (v.t & 15) == 0:
-            var has_lfo = v.lfo_rate > Float32(0.0) and v.lfo_depth > Float32(0.0)
-            var has_ctrl = v.ctrl_slot >= 0 and v.ctrl_slot < 16
-            if has_lfo or has_ctrl or abs(self.live_cutoff_scale - Float32(1.0)) > Float32(0.01):
-                var lfo_hz = Float32(0.0)
-                if has_lfo:
-                    v.lfo_phase = wrap01(v.lfo_phase + v.lfo_rate * Float32(16.0) / sr)
-                    lfo_hz = sin(v.lfo_phase * TAU) * v.lfo_depth
-                var c_mod = self.ctrl_slots[v.ctrl_slot] * v.ctrl_amt if has_ctrl else Float32(0.0)
-                var base_c = v.base_cutoff if v.base_cutoff > Float32(0.0) else v.cutoff
-                var c_mult = self.live_cutoff_scale * max(Float32(0.15), Float32(1.0) + c_mod * Float32(1.5))
-                var dyn_fc = max(Float32(25.0), min(sr * Float32(0.45), base_c * c_mult + lfo_hz))
-                v.lp.set_params(dyn_fc, v.res_q, sr)
+        # Continuous 16-sample control-rate `K_SIGNAL`, LFO, & `ctrl_slots` modulation
+        if (v.t & 15) == 0:
+            var has_sig = v.sig_cutoff >= 0 or v.sig_gain >= 0 or v.sig_pan >= 0 or v.sig_note >= 0
+            if has_sig:
+                var cur_cyc = v.start_cycle_f + Float64(v.t) * self.cps / Float64(sr)
+                if v.sig_cutoff >= 0:
+                    var sv = self.program.pat.sample_signal_f64(v.sig_cutoff, cur_cyc)
+                    if isfinite(sv):
+                        v.use_lp = True
+                        v.base_cutoff = Float32(max(25.0, min(Float64(sr) * 0.45, sv)))
+                        v.cutoff = v.base_cutoff
+                if v.sig_gain >= 0:
+                    var sg = self.program.pat.sample_signal_f64(v.sig_gain, cur_cyc)
+                    if isfinite(sg):
+                        var g_cl = Float32(max(0.0, min(16.0, sg))) * self.live_gain_scale
+                        v.amp = g_cl * g_cl * Float32(0.42)
+                if v.sig_pan >= 0:
+                    var sp = self.program.pat.sample_signal_f64(v.sig_pan, cur_cyc)
+                    if isfinite(sp):
+                        var p_cl = Float32(max(0.0, min(1.0, sp)))
+                        var pg = equal_power_gains(p_cl * Float32(2.0) - Float32(1.0))
+                        v.gain_l = pg[0]
+                        v.gain_r = pg[1]
+                if v.sig_note >= 0 and k >= VK_SINE:
+                    var sn = self.program.pat.sample_signal_f64(v.sig_note, cur_cyc)
+                    if isfinite(sn):
+                        var nc = max(-120.0, min(120.0, sn))
+                        v.freq = Float32(261.6256) * Float32(2.0 ** (nc / 12.0))
+            if v.use_lp and k != VK_BASS:
+                var has_lfo = v.lfo_rate > Float32(0.0) and v.lfo_depth > Float32(0.0)
+                var has_ctrl = v.ctrl_slot >= 0 and v.ctrl_slot < 16
+                if v.sig_cutoff >= 0 or has_lfo or has_ctrl or abs(self.live_cutoff_scale - Float32(1.0)) > Float32(0.01):
+                    var lfo_hz = Float32(0.0)
+                    if has_lfo:
+                        v.lfo_phase = wrap01(v.lfo_phase + v.lfo_rate * Float32(16.0) / sr)
+                        lfo_hz = sin(v.lfo_phase * TAU) * v.lfo_depth
+                    var c_mod = self.ctrl_slots[v.ctrl_slot] * v.ctrl_amt if has_ctrl else Float32(0.0)
+                    var base_c = v.base_cutoff if v.base_cutoff > Float32(0.0) else v.cutoff
+                    var c_mult = self.live_cutoff_scale * max(Float32(0.15), Float32(1.0) + c_mod * Float32(1.5))
+                    var dyn_fc = max(Float32(25.0), min(sr * Float32(0.45), base_c * c_mult + lfo_hz))
+                    v.lp.set_params(dyn_fc, v.res_q, sr)
         # per-event effects (SuperDirt order: shape, crush, coarse, filters)
         if v.shape > 0:
             var drive = Float32(1) + v.shape * 10

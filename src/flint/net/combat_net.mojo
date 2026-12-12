@@ -64,6 +64,7 @@ from flint.net.prediction import (
     step_kinematic_colliding,
 )
 from flint.net.rollback import RollbackInput, VisualSmoother
+from flint.physics.world import PhysicsWorld
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform
 
 # Hurtbox zone identifiers for multi-part lag-compensated rewind
@@ -369,6 +370,9 @@ struct PredictedCombatStepper(PredictionStepper, Copyable, Movable):
 
     def add_pillar_capsule(mut self, a: Vec3, b: Vec3, radius: Float32):
         self.collision_world.add_capsule(a, b, radius)
+
+    def sync_static_colliders_from_physics(mut self, pw: PhysicsWorld) -> Int:
+        return self.collision_world.sync_static_colliders_from_physics(pw)
 
     def step_combo(
         self,
@@ -716,6 +720,10 @@ struct ServerCombatLagCompResolver(Movable):
     def add_wall_aabb(mut self, min_p: Vec3, max_p: Vec3):
         """Registers a static level wall AABB checked during historical lag-compensated rewind."""
         self.walls.add_wall_aabb(min_p, max_p)
+
+    def sync_static_colliders_from_physics(mut self, pw: PhysicsWorld) -> Int:
+        """Synchronizes static occluder AABBs directly from `PhysicsWorld`."""
+        return self.walls.sync_static_colliders_from_physics(pw)
 
     def record_frame_hurtboxes(
         mut self,

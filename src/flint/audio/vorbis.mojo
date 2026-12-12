@@ -1801,6 +1801,7 @@ struct VorbisStreamCursor(Movable):
     var pcm_buf: List[Float32]
     var pcm_frames: Int
     var pcm_read_pos: Int
+    var seek_probe: List[UInt8]
 
     def __init__(out self):
         self.valid = False
@@ -1839,6 +1840,7 @@ struct VorbisStreamCursor(Movable):
         self.pcm_buf = List[Float32]()
         self.pcm_frames = 0
         self.pcm_read_pos = 0
+        self.seek_probe = List[UInt8](length=8192, fill=0)
 
     def _read_verified(mut self, dst_addr: Int, count: Int, offset: Int) -> Int:
         """Reads `[offset, offset + count)` from `self.fd`, enforcing `.flpk` 64 KiB CRC-64-ECMA
@@ -2091,29 +2093,31 @@ struct VorbisStreamCursor(Movable):
         var best_gran = Int64(0)
 
         if goal > 0 and hi > lo + 4096:
-            var probe = List[UInt8](length=8192, fill=0)
+            if len(self.seek_probe) < 8192:
+                self.seek_probe.resize(8192, 0)
+            var probe_addr = Int(self.seek_probe.unsafe_ptr())
             for _ in range(18):
                 if hi - lo <= 4096:
                     break
                 var mid = lo + (hi - lo) // 2
                 var want = min(8192, self.region_end - mid)
-                var got = self._read_verified(Int(probe.unsafe_ptr()), want, mid)
+                var got = self._read_verified(probe_addr, want, mid)
                 if self.crc_error:
                     return False
                 var page_off = -1
                 var page_g = Int64(-1)
                 var p = 0
                 while p + 27 <= got:
-                    if probe[p] == 79 and probe[p + 1] == 103 and probe[p + 2] == 103 and probe[p + 3] == 83:
-                        var nseg = Int(probe[p + 26])
+                    if self.seek_probe[p] == 79 and self.seek_probe[p + 1] == 103 and self.seek_probe[p + 2] == 103 and self.seek_probe[p + 3] == 83:
+                        var nseg = Int(self.seek_probe[p + 26])
                         if p + 27 + nseg <= got:
                             var body = 0
                             for i in range(nseg):
-                                body += Int(probe[p + 27 + i])
+                                body += Int(self.seek_probe[p + 27 + i])
                             var plen = 27 + nseg + body
-                            if p + plen <= got and probe[p + 4] == 0:
-                                if _le32u(probe, p + 14) == self.serial and _ogg_page_crc(probe, p, plen, self.crc) == _le32u(probe, p + 22):
-                                    var g = _ogg_le64(probe, p + 6)
+                            if p + plen <= got and self.seek_probe[p + 4] == 0:
+                                if _le32u(self.seek_probe, p + 14) == self.serial and _ogg_page_crc(self.seek_probe, p, plen, self.crc) == _le32u(self.seek_probe, p + 22):
+                                    var g = _ogg_le64(self.seek_probe, p + 6)
                                     if g >= 0:
                                         page_off = mid + p
                                         page_g = g

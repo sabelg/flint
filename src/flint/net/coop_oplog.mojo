@@ -478,6 +478,8 @@ struct CoopOpLog(Movable):
         peer_id: UInt16,
         actor_kind: UInt8 = ACTOR_HUMAN,
         max_hlc_drift_ms: UInt64 = MAX_HLC_DRIFT_MS,
+        enforce_capabilities: Bool = True,
+        enforce_ownership: Bool = True,
     ):
         self.peer_id = peer_id
         self.actor_kind = actor_kind
@@ -496,8 +498,8 @@ struct CoopOpLog(Movable):
         self.duplicate_count = 0
         self.cycles_rejected = 0
         self.max_hlc_drift_ms = max_hlc_drift_ms
-        self.enforce_capabilities = False
-        self.enforce_ownership = False
+        self.enforce_capabilities = enforce_capabilities
+        self.enforce_ownership = enforce_ownership
         self.peer_capabilities = Dict[Int, UInt32]()
         self.peer_capabilities[Int(peer_id)] = OP_CAP_ALL
         self.hlc_drift_rejected = 0

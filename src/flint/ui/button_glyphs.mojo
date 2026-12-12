@@ -6,12 +6,23 @@ d-pad cross, and stick rings) rendered via `UiDrawList.add_controller_symbol` an
 `UiContext.kbd_pill`.
 """
 from flint.input.input_map import (
+    BIND_PAD_AXIS_1D,
+    BIND_PAD_BUTTON,
+    BIND_PAD_STICK_2D,
     INPUT_DEV_KBM,
     INPUT_DEV_SONY,
     InputMap,
 )
 from flint.platform.input import (
     PAD_A,
+    PAD_AXIS_DPAD_X,
+    PAD_AXIS_DPAD_Y,
+    PAD_AXIS_LEFT_X,
+    PAD_AXIS_LEFT_Y,
+    PAD_AXIS_LT,
+    PAD_AXIS_RIGHT_X,
+    PAD_AXIS_RIGHT_Y,
+    PAD_AXIS_RT,
     PAD_B,
     PAD_BACK,
     PAD_DOWN,
@@ -28,6 +39,9 @@ from flint.platform.input import (
     PAD_X,
     PAD_Y,
 )
+
+# Nintendo Switch active-device constant (compatible with `InputMap.active_device`)
+comptime INPUT_DEV_SWITCH: Int = 3
 
 # Controller glyph layout families
 comptime PAD_LAYOUT_XBOX: Int = 0
@@ -58,6 +72,7 @@ comptime ACTION_CAMERA_RESET: Int = 18
 comptime ACTION_COUNT: Int = 19
 
 # Controller buttons as drawn.
+comptime BUTTON_NONE: Int = -1
 comptime BUTTON_A: Int = 0
 comptime BUTTON_B: Int = 1
 comptime BUTTON_X: Int = 2
@@ -249,7 +264,10 @@ def pad_button(action: Int) -> Int:
 
 
 def button_from_pad_code(pad_code: Int) -> Int:
-    """Maps a `flint.platform.input.PAD_*` button constant to a `BUTTON_*` glyph constant."""
+    """Maps a `flint.platform.input.PAD_*` button constant to a `BUTTON_*` glyph constant,
+    or `BUTTON_NONE` (-1) for unbound / non-button codes (never fabricating `"L"`)."""
+    if pad_code < 0:
+        return BUTTON_NONE
     if pad_code == PAD_A:
         return BUTTON_A
     if pad_code == PAD_B:
@@ -282,7 +300,66 @@ def button_from_pad_code(pad_code: Int) -> Int:
         return BUTTON_START
     if pad_code == PAD_BACK:
         return BUTTON_BACK
-    return BUTTON_LEFT_STICK
+    return BUTTON_NONE
+
+
+def button_from_pad_axis(axis_code: Int) -> Int:
+    """Maps a `PAD_AXIS_*` 1D analog axis (triggers/sticks/d-pad) to its `BUTTON_*` prompt ID."""
+    if axis_code == PAD_AXIS_LT:
+        return BUTTON_LT
+    if axis_code == PAD_AXIS_RT:
+        return BUTTON_RT
+    if axis_code == PAD_AXIS_LEFT_X or axis_code == PAD_AXIS_LEFT_Y:
+        return BUTTON_LEFT_STICK
+    if axis_code == PAD_AXIS_RIGHT_X or axis_code == PAD_AXIS_RIGHT_Y:
+        return BUTTON_RIGHT_STICK
+    if axis_code == PAD_AXIS_DPAD_X:
+        return BUTTON_DPAD_RIGHT
+    if axis_code == PAD_AXIS_DPAD_Y:
+        return BUTTON_DPAD_UP
+    return BUTTON_NONE
+
+
+def button_from_pad_stick(stick_index: Int) -> Int:
+    """Maps a `BIND_PAD_STICK_2D` stick index (`0=Left, 1=Right, 2=D-Pad`) to its `BUTTON_*` prompt ID."""
+    if stick_index == 0:
+        return BUTTON_LEFT_STICK
+    if stick_index == 1:
+        return BUTTON_RIGHT_STICK
+    if stick_index == 2:
+        return BUTTON_DPAD_UP
+    return BUTTON_NONE
+
+
+def _find_pad_binding_button(input_map: InputMap, action_name: String) -> Int:
+    """Searches active stack (top-down) then all contexts for a pad button, 1D axis, or 2D stick binding."""
+    var s_idx = len(input_map.active_stack) - 1
+    while s_idx >= 0:
+        var ci = input_map._context_index(input_map.active_stack[s_idx])
+        if ci >= 0:
+            for bi in range(len(input_map.contexts[ci].bindings)):
+                ref b = input_map.contexts[ci].bindings[bi]
+                if b.action_name != action_name:
+                    continue
+                if b.source_kind == BIND_PAD_BUTTON:
+                    return button_from_pad_code(b.code)
+                if b.source_kind == BIND_PAD_AXIS_1D:
+                    return button_from_pad_axis(b.code)
+                if b.source_kind == BIND_PAD_STICK_2D:
+                    return button_from_pad_stick(b.code)
+        s_idx -= 1
+    for ci in range(len(input_map.contexts)):
+        for bi in range(len(input_map.contexts[ci].bindings)):
+            ref b = input_map.contexts[ci].bindings[bi]
+            if b.action_name != action_name:
+                continue
+            if b.source_kind == BIND_PAD_BUTTON:
+                return button_from_pad_code(b.code)
+            if b.source_kind == BIND_PAD_AXIS_1D:
+                return button_from_pad_axis(b.code)
+            if b.source_kind == BIND_PAD_STICK_2D:
+                return button_from_pad_stick(b.code)
+    return BUTTON_NONE
 
 
 def resolve_button_glyph_from_input_map(
@@ -291,27 +368,42 @@ def resolve_button_glyph_from_input_map(
     pad_layout: Int = -1,
 ) -> ResolvedButtonGlyph:
     """Resolves typed `ResolvedButtonGlyph(shape, button_id, label, color_rgb)` from a live `InputMap`,
-    honoring Xbox (`PAD_LAYOUT_XBOX`), PlayStation (`PAD_LAYOUT_SONY`), and Nintendo Switch (`PAD_LAYOUT_SWITCH`)."""
+    honoring Xbox (`PAD_LAYOUT_XBOX`), PlayStation (`PAD_LAYOUT_SONY`), and Nintendo Switch
+    (`PAD_LAYOUT_SWITCH` / `INPUT_DEV_SWITCH`), plus `BIND_PAD_AXIS_1D` and `BIND_PAD_STICK_2D`."""
     var pg = input_map.prompt_glyph_for(action_name)
     if pg.device_kind == INPUT_DEV_KBM:
+        var lbl = String("") if (pg.symbol_id < 0 and pg.label == "?") else pg.label
         return ResolvedButtonGlyph(
-            SHAPE_KEYCAP, -1, pg.label, pg.color_rgba8 & UInt32(0x00FFFFFF)
+            SHAPE_KEYCAP, BUTTON_NONE, lbl, pg.color_rgba8 & UInt32(0x00FFFFFF)
         )
     var eff_layout = pad_layout
     if eff_layout < 0:
-        eff_layout = PAD_LAYOUT_SONY if pg.device_kind == INPUT_DEV_SONY else PAD_LAYOUT_XBOX
+        if pg.device_kind == INPUT_DEV_SONY or input_map.active_device == INPUT_DEV_SONY:
+            eff_layout = PAD_LAYOUT_SONY
+        elif pg.device_kind == INPUT_DEV_SWITCH or input_map.active_device == INPUT_DEV_SWITCH:
+            eff_layout = PAD_LAYOUT_SWITCH
+        else:
+            eff_layout = PAD_LAYOUT_XBOX
     var btn = button_from_pad_code(pg.symbol_id)
-    if pg.symbol_id < 0:
+    if btn == BUTTON_NONE:
+        btn = _find_pad_binding_button(input_map, action_name)
+    if btn == BUTTON_NONE and pg.symbol_id < 0:
         if pg.label == "RS" or pg.label == "R":
             btn = BUTTON_RIGHT_STICK
+        elif pg.label == "LS" or pg.label == "L":
+            btn = BUTTON_LEFT_STICK
         elif pg.label == "LT" or pg.label == "L2" or pg.label == "ZL":
             btn = BUTTON_LT
         elif pg.label == "RT" or pg.label == "R2" or pg.label == "ZR":
             btn = BUTTON_RT
+    if btn == BUTTON_NONE:
+        return ResolvedButtonGlyph(
+            SHAPE_KEYCAP, BUTTON_NONE, String(""), pg.color_rgba8 & UInt32(0x00FFFFFF)
+        )
     var shape = pad_shape(btn)
     var lbl = pad_label_for_layout(btn, eff_layout)
     if lbl.byte_length() == 0 and eff_layout != PAD_LAYOUT_SONY:
-        lbl = pg.label
+        lbl = String("") if pg.label == "?" else pg.label
     var col = (
         face_color_for_layout(btn, eff_layout)
         if shape == SHAPE_FACE
@@ -330,7 +422,7 @@ def glyph_from_input_map(
 
 def pad_shape(button: Int) -> Int:
     if button < 0:
-        return SHAPE_STICK
+        return SHAPE_KEYCAP
     if button <= BUTTON_Y:
         return SHAPE_FACE
     if button <= BUTTON_RT or button == BUTTON_START or button == BUTTON_BACK:
@@ -387,6 +479,8 @@ def pad_label(button: Int, sony: Bool) -> String:
 
 def pad_badge_label(button: Int, layout: Int) -> String:
     """Legible badge label for pill/stick/d-pad/Switch prompts when not rendered via `PRIM_CONTROLLER_SYMBOL`."""
+    if button < 0:
+        return ""
     var lbl = pad_label_for_layout(button, layout)
     if lbl.byte_length() > 0:
         return lbl

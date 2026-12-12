@@ -51,6 +51,7 @@ from flint.ecs.world import (
     World,
     comp_hash64,
 )
+from flint.audio.opus import OPUS_MODE_CELT, OpusDecoder, OpusEncoder
 from flint.net.crypto import AeadKey
 from flint.net.voip import (
     HangoverVad,
@@ -65,6 +66,7 @@ from flint.net.voip import (
     VoipPeerAoi,
     encode_voice_frame,
     encode_voice_frame_opus,
+    encode_voice_frame_opus_with,
     filter_voip_aoi_recipients,
     voice_frame_rms,
 )
@@ -136,7 +138,7 @@ struct VoipTalkerComponent(Component, Copyable, Movable):
         self.live_ring_addr = 0
         self.asset_id = -1
         self.handle = SoundHandle()
-        self.jitter = VoipJitterBuffer(16)
+        self.jitter = VoipJitterBuffer(16, 2, self.sample_rate)
         self.radio_bp = CytomicSVF()
         self.radio_bp.set_params(Float32(1450.0), Float32(1.35), Float32(self.sample_rate))
         self.speaking = False
@@ -186,6 +188,7 @@ struct VoipRuntimeResource(Resource, Movable):
     var active_talkers: Int
     var auto_capture: Bool
     var use_opus_codec: Bool
+    var opus_encoder: OpusEncoder
     var voip_aead_enabled: Bool
     var voip_aead_key: AeadKey
     var voip_aead_salt: UInt32
@@ -224,6 +227,7 @@ struct VoipRuntimeResource(Resource, Movable):
         self.active_talkers = 0
         self.auto_capture = True
         self.use_opus_codec = True
+        self.opus_encoder = OpusEncoder(sr, 1, fs, 48000, OPUS_MODE_CELT)
         self.voip_aead_enabled = False
         self.voip_aead_key = AeadKey()
         self.voip_aead_salt = UInt32(0)
@@ -280,10 +284,10 @@ struct VoipRuntimeResource(Resource, Movable):
                 continue
             var key_opt: Optional[AeadKey] = self.voip_aead_key if self.voip_aead_enabled else None
             var encoded_voice = (
-                encode_voice_frame_opus(
+                encode_voice_frame_opus_with(
+                    self.opus_encoder,
                     clean_pcm,
                     self.local_seq,
-                    self.sample_rate,
                     key_opt,
                     self.voip_aead_salt,
                 )

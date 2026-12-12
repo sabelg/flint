@@ -815,20 +815,32 @@ struct WsTransport(NetTransport):
                 rec.append(self.conns[slot].tls_raw_rx[k])
             _erase_prefix(self.conns[slot].tls_raw_rx, total_len)
             if not self.conns[slot].tls_handshake_done:
-                if rec_type != TLS_CONTENT_HANDSHAKE:
+                if self.conns[slot].tls_session.state == TLS_STATE_INIT:
+                    if rec_type != TLS_CONTENT_HANDSHAKE:
+                        self.protocol_errors += 1
+                        self._close_conn(slot)
+                        return False
+                    var sh = tls13_build_server_hello(self.conns[slot].tls_session, rec)
+                    if not sh[0]:
+                        self.protocol_errors += 1
+                        self._close_conn(slot)
+                        return False
+                    if not self._append_tx_raw(slot, sh[1]):
+                        self._close_conn(slot)
+                        return False
+                    self._flush_conn_tx(slot)
+                elif rec_type == UInt8(20):  # TLS ChangeCipherSpec compatibility record
+                    pass
+                elif rec_type == TLS_CONTENT_APPLICATION_DATA:
+                    if not tls13_process_client_finished(self.conns[slot].tls_session, rec):
+                        self.protocol_errors += 1
+                        self._close_conn(slot)
+                        return False
+                    self.conns[slot].tls_handshake_done = True
+                else:
                     self.protocol_errors += 1
                     self._close_conn(slot)
                     return False
-                var sh = tls13_build_server_hello(self.conns[slot].tls_session, rec)
-                if not sh[0]:
-                    self.protocol_errors += 1
-                    self._close_conn(slot)
-                    return False
-                if not self._append_tx_raw(slot, sh[1]):
-                    self._close_conn(slot)
-                    return False
-                self._flush_conn_tx(slot)
-                self.conns[slot].tls_handshake_done = True
             else:
                 if rec_type == TLS_CONTENT_APPLICATION_DATA:
                     var unw = tls13_unwrap_record(self.conns[slot].tls_session, rec)
@@ -1496,6 +1508,7 @@ comptime DTLS_RECORD_HEADER_BYTES: Int = 13
 comptime TLS_STATE_INIT: Int = 0
 comptime TLS_STATE_CLIENT_HELLO_SENT: Int = 1
 comptime TLS_STATE_ESTABLISHED: Int = 2
+comptime TLS_STATE_SERVER_HELLO_SENT: Int = 3
 
 
 @always_inline
@@ -1749,6 +1762,7 @@ struct Tls13Session(Movable):
     var encrypted_extensions_received: Bool
     var transcript: List[UInt8]
     var hs_secret: List[UInt8]
+    var c_hs_traffic: List[UInt8]
     var s_hs_traffic: List[UInt8]
     var hs_tx_key: AeadKey
     var hs_rx_key: AeadKey
@@ -1763,6 +1777,8 @@ struct Tls13Session(Movable):
     var tx_seq: UInt64
     var rx_seq: UInt64
     var server_finished_mac: List[UInt8]
+    var client_finished_mac: List[UInt8]
+    var client_finished_verified: Bool
     var records_wrapped: Int
     var records_unwrapped: Int
 
@@ -1781,6 +1797,7 @@ struct Tls13Session(Movable):
         self.encrypted_extensions_received = False
         self.transcript = List[UInt8]()
         self.hs_secret = List[UInt8]()
+        self.c_hs_traffic = List[UInt8]()
         self.s_hs_traffic = List[UInt8]()
         self.hs_tx_key = AeadKey()
         self.hs_rx_key = AeadKey()
@@ -1795,6 +1812,8 @@ struct Tls13Session(Movable):
         self.tx_seq = 0
         self.rx_seq = 0
         self.server_finished_mac = List[UInt8]()
+        self.client_finished_mac = List[UInt8]()
+        self.client_finished_verified = False
         self.records_wrapped = 0
         self.records_unwrapped = 0
 
@@ -1831,6 +1850,7 @@ struct Tls13Session(Movable):
         var derived = _tls13_derive_secret(early, String("derived"), List[UInt8]())
         self.hs_secret = hkdf_extract(derived, shared)
         var c_hs = _tls13_derive_secret(self.hs_secret, String("c hs traffic"), self.transcript)
+        self.c_hs_traffic = c_hs.copy()
         self.s_hs_traffic = _tls13_derive_secret(self.hs_secret, String("s hs traffic"), self.transcript)
 
         var c_k = AeadKey.from_bytes(_tls13_hkdf_expand_label(c_hs, String("key"), List[UInt8](), 32))
@@ -1854,6 +1874,10 @@ struct Tls13Session(Movable):
 
     def _compute_server_finished_mac(self) -> List[UInt8]:
         var fin_key = _tls13_hkdf_expand_label(self.s_hs_traffic, String("finished"), List[UInt8](), 32)
+        return hmac_sha256(fin_key, sha256(self.transcript))
+
+    def _compute_client_finished_mac(self) -> List[UInt8]:
+        var fin_key = _tls13_hkdf_expand_label(self.c_hs_traffic, String("finished"), List[UInt8](), 32)
         return hmac_sha256(fin_key, sha256(self.transcript))
 
     def _derive_application_keys(mut self):
@@ -2177,10 +2201,11 @@ def tls13_build_server_hello(
     for i in range(len(fin_msg)):
         sess.transcript.append(fin_msg[i])
 
-    # Derive application traffic keys from full server flight transcript
+    # Derive application traffic keys from full server flight transcript.
+    # RFC 8446 fail-closed: server does NOT mark handshake established until client `Finished` MAC is verified!
     sess._derive_application_keys()
-    sess.state = TLS_STATE_ESTABLISHED
-    sess.handshake_complete = True
+    sess.state = TLS_STATE_SERVER_HELLO_SENT
+    sess.handshake_complete = False
 
     # Coalesce encrypted handshake messages inside one TLSCiphertext record under s_hs_traffic
     var hs_flight = List[UInt8](
@@ -2342,6 +2367,59 @@ def tls13_process_server_hello(
     return True
 
 
+def tls13_build_client_finished(mut sess: Tls13Session) -> List[UInt8]:
+    """Client side: computes RFC 8446 client `Finished` HMAC-SHA256 over the full handshake transcript
+    and wraps it inside a `c_hs_traffic`-encrypted TLSCiphertext record."""
+    sess.client_finished_mac = sess._compute_client_finished_mac()
+    var fin_msg = List[UInt8](capacity=36)
+    fin_msg.append(TLS_HS_FINISHED)
+    _tls_put_u24_be(fin_msg, 32)
+    for i in range(32):
+        fin_msg.append(sess.client_finished_mac[i])
+    for i in range(len(fin_msg)):
+        sess.transcript.append(fin_msg[i])
+    return _tls13_wrap_with_key(
+        sess.hs_tx_key,
+        sess.hs_tx_iv,
+        sess.hs_tx_seq,
+        TLS_CONTENT_HANDSHAKE,
+        fin_msg,
+    )
+
+
+def tls13_process_client_finished(
+    mut sess: Tls13Session, client_finished_record: List[UInt8]
+) -> Bool:
+    """Server side: decrypts client `Finished` under `c_hs_traffic`, verifies its HMAC-SHA256 MAC in
+    constant time, and only then transitions `Tls13Session` to `TLS_STATE_ESTABLISHED`."""
+    if not sess.is_server or sess.state != TLS_STATE_SERVER_HELLO_SENT:
+        return False
+    var unw = _tls13_unwrap_with_key(
+        sess.hs_rx_key, sess.hs_rx_iv, sess.hs_rx_seq, client_finished_record, 0
+    )
+    if not unw[0] or unw[1] != TLS_CONTENT_HANDSHAKE:
+        return False
+    ref hs_bytes = unw[2]
+    if len(hs_bytes) < 36 or hs_bytes[0] != TLS_HS_FINISHED:
+        return False
+    var hlen = _tls_get_u24_be(hs_bytes, 1)
+    if hlen != 32 or len(hs_bytes) < 4 + 32:
+        return False
+    var got_mac = List[UInt8](capacity=32)
+    for i in range(32):
+        got_mac.append(hs_bytes[4 + i])
+    var expected_mac = sess._compute_client_finished_mac()
+    if not constant_time_eq(got_mac, expected_mac):
+        return False
+    for i in range(36):
+        sess.transcript.append(hs_bytes[i])
+    sess.client_finished_mac = expected_mac^
+    sess.client_finished_verified = True
+    sess.state = TLS_STATE_ESTABLISHED
+    sess.handshake_complete = True
+    return True
+
+
 def tls13_wrap_record(
     mut sess: Tls13Session, content_type: UInt8, plaintext: List[UInt8]
 ) -> List[UInt8]:
@@ -2381,6 +2459,8 @@ def tls13_unwrap_record(
     mut sess: Tls13Session, record: List[UInt8]
 ) -> Tuple[Bool, UInt8, List[UInt8]]:
     """RFC 8446 Section 5.2 TLSCiphertext decryption & header AAD authentication."""
+    if not sess.handshake_complete:
+        return (False, UInt8(0), List[UInt8]())
     if len(record) < 5 + 1 + AEAD_TAG_BYTES or record[0] != TLS_CONTENT_APPLICATION_DATA:
         return (False, UInt8(0), List[UInt8]())
     var rec_len = Int(_tls_get_u16_be(record, 3))
@@ -2644,6 +2724,8 @@ def dtls_unwrap_record(
     mut sess: Tls13Session, record: List[UInt8]
 ) -> Tuple[Bool, UInt8, UInt16, UInt64, List[UInt8]]:
     """Decrypts a 13-byte DTLS record header + ChaCha20-Poly1305 AEAD payload (out-of-order UDP safe)."""
+    if not sess.handshake_complete:
+        return (False, UInt8(0), UInt16(0), UInt64(0), List[UInt8]())
     if (
         len(record) < DTLS_RECORD_HEADER_BYTES + 1 + AEAD_TAG_BYTES
         or record[0] != TLS_CONTENT_APPLICATION_DATA

@@ -248,6 +248,8 @@ struct NetConfigResource(Resource, Copyable, ImplicitlyCopyable, Movable):
     var input_redundancy: Int
     var predict_owned_entities: Bool
     var use_replication_graph: Bool
+    var clock_time_scale: Float32
+    var clock_step_delta: Int
 
     def __init__(
         out self,
@@ -281,6 +283,8 @@ struct NetConfigResource(Resource, Copyable, ImplicitlyCopyable, Movable):
         self.predict_owned_entities = False
         # v7 default: server sends sparse CoW chunked `ReplicationGraph` snapshots (`_NET_RG_CHUNK_MAGIC`).
         self.use_replication_graph = True
+        self.clock_time_scale = Float32(1.0)
+        self.clock_step_delta = 0
 
 
 struct NetReplicationResource(Resource, Movable):
@@ -336,6 +340,7 @@ struct NetReplicationResource(Resource, Movable):
     var voip_spoofs_corrected: Int
     var rg_chunks_sent: Int
     var rg_snapshots_applied: Int
+    var clock_pacer: ClockPacer
 
     def __init__(
         out self,
@@ -402,6 +407,7 @@ struct NetReplicationResource(Resource, Movable):
         self.voip_spoofs_corrected = 0
         self.rg_chunks_sent = 0
         self.rg_snapshots_applied = 0
+        self.clock_pacer = ClockPacer()
 
     def set_voip_peer_authority(
         mut self,
@@ -738,9 +744,11 @@ struct PredictionResource[InputT: RollbackInput](Resource, Movable):
         var a = self._auth_state(rep, net_id)
         if not a[0]:
             return (False, self.buffer.latest_predicted_state())
-        _ = self.clock_pacer.observe_server_tick(
-            self.buffer.latest_input_seq, a[1], rtt_ms
-        )
+        var latest_seq = self.buffer.last_acked_input_seq
+        if self.buffer.count > 0:
+            var tail = (self.buffer.head + self.buffer.count - 1) % self.buffer.capacity
+            latest_seq = self.buffer.entries[tail].input_seq
+        _ = self.clock_pacer.observe_server_tick(latest_seq, a[1], rtt_ms)
         var st = self.buffer.reconcile_smoothed(a[1], a[2], self.smoother)
         return (True, st)
 
@@ -752,11 +760,17 @@ struct PredictionResource[InputT: RollbackInput](Resource, Movable):
         net_id: Int,
         mut stepper: StepperT,
         default_dt: Float32 = Float32(1.0 / 60.0),
+        rtt_ms: Float64 = 0.0,
     ) -> Tuple[Bool, PredictedState]:
         """As `reconcile_from_server`, but re-simulates unacked inputs with `stepper`."""
         var a = self._auth_state(rep, net_id)
         if not a[0]:
             return (False, self.buffer.latest_predicted_state())
+        var latest_seq = self.buffer.last_acked_input_seq
+        if self.buffer.count > 0:
+            var tail = (self.buffer.head + self.buffer.count - 1) % self.buffer.capacity
+            latest_seq = self.buffer.entries[tail].input_seq
+        _ = self.clock_pacer.observe_server_tick(latest_seq, a[1], rtt_ms)
         var prev = self.buffer.latest_predicted_state()
         var had_prev = self.buffer.has_latest_state
         var prev_mis = self.buffer.mispredictions
@@ -1902,6 +1916,37 @@ def _sys_net_fixed_step(
         else:
             cfg.snapshot_phase = 0
             cfg.snapshot_due = False
+        # Adaptive client-server clock pacing via `ClockPacer`
+        if cfg.mode == NET_MODE_CLIENT or (
+            cfg.mode == NET_MODE_VIRTUAL and rep.receiver.has_acked_input_seq
+        ):
+            var rtt_ms = Float64(0.0)
+            var tr_opt = resources.get_ptr[NetTransportResource]()
+            if tr_opt:
+                ref tr = tr_opt.value()[unsafe_offset=0]
+                if len(tr.udp_hubs) > 0 and tr.udp_hubs[0].count > 0 and tr.udp_hubs[0].is_open(0):
+                    rtt_ms = tr.udp_hubs[0].chans[0].srtt_ms
+                elif len(tr.virtual_hubs) > 0 and tr.virtual_hubs[0].count > 0 and tr.virtual_hubs[0].is_open(0):
+                    rtt_ms = tr.virtual_hubs[0].chans[0].srtt_ms
+                elif len(tr.relayed_hubs) > 0 and tr.relayed_hubs[0].count > 0 and tr.relayed_hubs[0].is_open(0):
+                    rtt_ms = tr.relayed_hubs[0].chans[0].srtt_ms
+                elif len(tr.ws_hubs) > 0 and tr.ws_hubs[0].count > 0 and tr.ws_hubs[0].is_open(0):
+                    rtt_ms = tr.ws_hubs[0].chans[0].srtt_ms
+            var srv_tick = (
+                rep.receiver.last_acked_input_seq
+                if rep.receiver.has_acked_input_seq
+                else Int(cfg.last_server_tick)
+            )
+            var local_tick = (
+                rep.local_input_ticks[len(rep.local_input_ticks) - 1]
+                if len(rep.local_input_ticks) > 0
+                else tick
+            )
+            var tick_dt_ms = max(1.0, fixed.dt_f64 * 1000.0)
+            cfg.clock_time_scale = rep.clock_pacer.observe_server_tick(
+                local_tick, srv_tick, rtt_ms, tick_dt_ms
+            )
+            cfg.clock_step_delta = rep.clock_pacer.recommended_step_delta()
 
     var mask = world.bit_for[NetworkIdentityComponent]().union(world.bit_for[ReplicationComponent]())
     var entities = world.query_entities(mask)
@@ -2250,7 +2295,7 @@ def _sys_net_replicate(
         _server_send_hub(tr.ws_hubs[hi], cfg, rep, rg_opt)
     if rg_opt:
         ref rg = rg_opt.value()[unsafe_offset=0]
-        if len(rg.spectator_fanout.spectators) > 0:
+        if rg.spectator_fanout.active_count > 0:
             var cam_knot = CameraPathKnot(
                 Int(cfg.last_server_tick),
                 rg.spectator_observer_pos,

@@ -517,8 +517,11 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         static_priv: List[UInt8],
         ed25519_seed: List[UInt8] = List[UInt8](),
         pattern: Int = NOISE_PATTERN_XX,
+        require_cookie: Bool = True,
     ) -> Bool:
-        """Server: enables live in-band `Noise_XX` / `Noise_IK` PFS handshake with optional Ed25519 identity."""
+        """Server: enables live in-band `Noise_XX` / `Noise_IK` PFS handshake with optional Ed25519 identity.
+        Fail-closed default: enables stateless HMAC-SHA256 cookie gating (`require_cookie=True`) unless
+        explicitly opted out, auto-seeding a CSPRNG cookie key if `enable_cookie_handshake` was not called."""
         if len(static_priv) != X25519_KEY_BYTES or is_all_zero(static_priv):
             return False
         var pub = x25519_public_key(static_priv)
@@ -534,6 +537,12 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
             if len(ed25519_seed) == ED25519_SEED_BYTES
             else List[UInt8]()
         )
+        if require_cookie and not self.require_cookie:
+            var ck_bytes = List[UInt8]()
+            if not fill_secure_random(ck_bytes, 32) or len(ck_bytes) != 32:
+                return False
+            self.enable_cookie_handshake(AeadKey.from_bytes(ck_bytes))
+            zeroize_bytes(ck_bytes)
         for i in range(len(self.noise_server_hs)):
             self.noise_server_hs[i].zeroize_secrets()
         self.noise_server_hs_eps.clear()

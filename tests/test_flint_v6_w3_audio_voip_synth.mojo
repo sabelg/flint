@@ -30,9 +30,12 @@ from flint.app.engine_app import AppConfig, EngineApp
 from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr
 from flint.audio.acoustics import (
     AcousticMaterialTable,
+    AcousticPortal,
     MAT_CARPET,
     MAT_CONCRETE,
     MultiBandRoomAcoustics,
+    evaluate_emitter_acoustics,
+    trace_emitter_early_reflections,
     trace_multiband_room_acoustics,
 )
 from flint.audio.ambisonics import (
@@ -57,8 +60,11 @@ from flint.audio.convolution import (
 )
 from flint.audio.design import SoundBank
 from flint.audio.foley import (
+    ContinuousFoleyVoice,
     FOLEY_MAT_CERAMIC,
+    FOLEY_MAT_COUNT,
     FoleyMaterialAsset,
+    FoleySynthesizer,
     load_flfoley_file,
 )
 from flint.audio.music_director import MusicDirector, MusicSection
@@ -67,8 +73,18 @@ from flint.audio.opus import (
     OPUS_MODE_SILK,
     OpusDecoder,
     OpusEncoder,
+    OpusRangeDecoder,
+    OpusRangeEncoder,
     OpusStreamCursor,
+    _celt_imdct_inverse,
+    _celt_mdct_forward,
+    cwrs_count,
+    cwrs_decode,
+    cwrs_encode,
+    decode_ogg_opus,
     encode_flopus_container,
+    encode_ogg_opus,
+    is_ogg_opus,
     parse_opus_toc,
 )
 from flint.audio.plugin import (
@@ -76,6 +92,7 @@ from flint.audio.plugin import (
     AudioPlugin,
     AudioSyncStateResource,
     BiomeAudioComponent,
+    FoleyMaterialComponent,
 )
 from flint.audio.server import (
     AudioCmd,
@@ -84,6 +101,7 @@ from flint.audio.server import (
     BUS_MASTER,
     BUS_MUSIC,
     BUS_SFX,
+    CyclesStemNode,
     DspEffectSlot,
     MixGraph,
     MixSnapshot,
@@ -92,6 +110,7 @@ from flint.audio.stream import (
     AudioStreamPool,
     STREAM_FMT_OPUS,
     STREAM_FMT_VORBIS,
+    probe_stream_region,
     probe_stream_source,
     stream_ring_channel_sample,
     stream_ring_sample,
@@ -102,9 +121,12 @@ from flint.audio.wasm_worklet import (
     WASM_BUS_MUSIC,
     WASM_BUS_SFX,
     WasmAudioEngine,
+    flint_audio_foley_hit,
+    flint_audio_load_foley_params,
 )
 from flint.core.math import Quat, Vec3
-from flint.cycles.pattern import Event, Frac, PatternQueryArena, mini
+from flint.cycles.pattern import Event, Frac, P_CUTOFF, PatternQueryArena, mini
+from flint.cycles.script import run_program
 from flint.cycles.synth import CyclesEngine, SynthDef
 from flint.ml.diff_audio import (
     ModalMaterialRecipe,
@@ -135,6 +157,7 @@ from flint.net.voip import (
     decode_voice_frame_opus,
     encode_voice_frame,
     encode_voice_frame_opus,
+    encode_voice_frame_opus_with,
     filter_voip_aoi_recipients,
     voice_frame_rms,
 )
@@ -1141,12 +1164,254 @@ def test_round3_v7_audio_opus_and_worlds_cutovers() raises:
     print("  [PASS] Round 3 v7 Cutovers: Opus CELT/SILK/.flopus/AEAD VOIP, Amortized NUPOLA/FOA/HOA/HRIR/Foley, #75 SDF Voxelizer, #79 Ecology Batcher/RMF, #77 PagedTerrainStreamer, #76 SE(3) Mate Assembly")
 
 
+# ==============================================================================
+# Round 4 v8 Cutover: Lock-Free FOA/Foley, Cycles Continuous/SynthDef, RFC 6716 Opus
+# ==============================================================================
+
+def test_round4_v8_audio_opus_cycles_cutover() raises:
+    # 1. Lock-free FOA acoustics, unconditional SpatialEmitter wet sends & single rotation in HOA mode
+    var mat_tbl = AcousticMaterialTable()
+    var room_bvh = _make_box_room_bvh(Float32(6.0), Float32(4.0), Float32(6.0), MAT_CONCRETE)
+    var mb_room = trace_multiband_room_acoustics(
+        room_bvh, mat_tbl, Vec3(0.0, 0.0, 0.0), Vec3(), 32, 2, has_source=False
+    )
+    assert_true(mb_room.hit_rays > 20)
+
+    # 3-band AcousticMaterial transmission loss & per-emitter early reflections
+    var occ_wall = evaluate_emitter_acoustics(
+        room_bvh,
+        mat_tbl,
+        Vec3(0.0, 0.0, 0.0),
+        Vec3(8.0, 0.0, 0.0),  # Behind the +X concrete wall at x=3
+    )
+    assert_true(occ_wall.wall_hits >= 1)
+    assert_true(occ_wall.tl_high_db > occ_wall.tl_low_db)
+    assert_true(occ_wall.gain_low > occ_wall.gain_high)
+    var er_taps = trace_emitter_early_reflections(
+        room_bvh, mat_tbl, Vec3(-1.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), num_rays=16, max_taps=8
+    )
+    assert_true(len(er_taps) >= 2)
+    for ti in range(1, len(er_taps)):
+        assert_true(er_taps[ti].delay_sec >= er_taps[ti - 1].delay_sec)
+
+    # Lock-free AudioServer commands (register_foley_asset, install_foa_room_acoustics, set_hrir_binaural_mode)
+    var srv = AudioServer(sample_rate=48000)
+    assert_true(srv.install_foa_room_acoustics(mb_room, Float32(0.40)))
+    srv.set_hrir_binaural_mode(True, True)
+    var custom_f = FoleyMaterialAsset()
+    custom_f.name = "v8_bronze"
+    custom_f.preset.base_freq_hz = Float32(820.0)
+    custom_f.preset.mode_decays[0] = Float32(0.45)
+    custom_f.preset.mode_gains[0] = Float32(0.85)
+    custom_f.noise_bands[0] = Float32(0.12)
+    custom_f.noise_bands[3] = Float32(0.30)
+    custom_f.noise_bands[6] = Float32(0.18)
+    var mat_id = srv.register_foley_asset(custom_f)
+    assert_true(mat_id >= FOLEY_MAT_COUNT)
+    # Trigger spatial custom foley + render offline so RT consumes lock-free ring commands
+    var fc = FoleyMaterialComponent(material_id=0, foley_asset_id=mat_id)
+    assert_equal(fc.foley_asset_id, mat_id)
+    _ = srv.trigger_foley_impact(
+        mat_id,
+        Float32(6.0),
+        Float32(2.5),
+        Float32(1.5),
+        Vec3(2.5, 0.0, -2.0),
+        spatial=True,
+        occlusion_gain=occ_wall.gain_mid,
+        occlusion_cutoff_hz=occ_wall.occlusion_cutoff_hz,
+    )
+    var out_buf = List[Float32](length=1024, fill=Float32(0.0))
+    srv.render_offline_quantum(out_buf, 512)
+    assert_true(_rms_interleaved(out_buf) > Float32(1.0e-5))
+    srv.stop_all()
+
+    # 2. ContinuousFoleyVoice 8-band DDSP + custom preset + FoleySynthesizer + WASM export
+    var fsyn = FoleySynthesizer(Float32(48000.0))
+    var fs_id = fsyn.register_foley_asset(custom_f)
+    assert_true(fs_id >= FOLEY_MAT_COUNT)
+    fsyn.set_body_profile(1, fs_id, Float32(2.0))
+    var cfv = ContinuousFoleyVoice(Float32(48000.0))
+    cfv.update_scrape_preset(
+        UInt64(77),
+        custom_f.preset,
+        Float32(2.0),
+        Float32(1.8),
+        Float32(1.0),
+        Float32(0.0),
+        1234,
+        custom_f.noise_bands,
+        True,
+    )
+    var cf_peak = Float32(0.0)
+    for _ in range(256):
+        var s = abs(cfv.step())
+        if s > cf_peak:
+            cf_peak = s
+    assert_true(cf_peak > Float32(1.0e-4))
+
+    var weng = WasmAudioEngine(Float32(48000.0))
+    var wptr = Int(Pointer(to=weng))
+    var wmat = flint_audio_load_foley_params(
+        wptr, Int32(0), Float32(1100.0), Float32(0.35), Float32(0.8), Float32(0.25), Float32(2400.0)
+    )
+    assert_equal(Int(wmat), 8)
+    var wslot = flint_audio_foley_hit(wptr, wmat, Float32(8.0), Float32(1.0), Float32(0.0))
+    assert_true(Int(wslot) >= 0)
+
+    # 3. Cycles v8: continuous K_SIGNAL on Params, declarative synthdef/osc/svf/fold/adsr, CyclesStemNode preserve
+    var script_src = (
+        "synthdef \"v8_lead\" $ adsr 0.01 0.1 0.7 0.2 $ svf 1400.0 0.3 $ fold 0.35 $ osc \"saw\" 1.0\n"
+        "d1 $ s \"v8_lead\" # lpf (range 400 2600 sine)\n"
+    )
+    var prog = run_program(script_src)
+    assert_equal(len(prog.errors), 0)
+    assert_true(len(prog.synthdefs) >= 1)
+    assert_equal(prog.synthdefs[0].name, "v8_lead")
+    assert_true(len(prog.tracks) >= 1)
+    var evs = prog.pat.query_node(prog.tracks[0].root, Frac(0, 1), Frac(1, 1))
+    assert_true(len(evs) >= 1)
+    assert_true(evs[0].value.has_signal(P_CUTOFF))
+
+    var ceng = CyclesEngine(48000)
+    assert_true(ceng.load_program(prog^))
+    var cbuf = ceng.render(1024)
+    assert_true(_rms_interleaved(cbuf) > Float32(1.0e-4))
+
+    var stem = CyclesStemNode(48000)
+    assert_true(stem.load_pattern(script_src))
+    var prog2 = run_program("d1 $ s \"v8_lead\"\n")
+    assert_true(stem.queue_quantized_transition_program_swap(prog2, Float32(0.125)))
+    assert_true(stem.engine_a.find_synthdef("v8_lead") >= 0)
+    assert_true(stem.engine_b.find_synthdef("v8_lead") >= 0)
+
+    # 4. True RFC 6716 Opus: ec_enc/ec_dec, CWRS PVQ bijection, FFT MDCT, OggOpus, .flpk CRC-64 & Persistent VOIP
+    var ec = OpusRangeEncoder(128)
+    ec.encode_uint(UInt32(5), UInt32(17))
+    ec.encode_uint(UInt32(1023), UInt32(4096))
+    ec.encode_bits(UInt32(0x15A), 9)
+    ec.encode_uint64(UInt64(123456789), UInt64(987654321))
+    var rc_bytes = ec.done()
+    var dc = OpusRangeDecoder(rc_bytes)
+    assert_equal(dc.decode_uint(UInt32(17)), UInt32(5))
+    assert_equal(dc.decode_uint(UInt32(4096)), UInt32(1023))
+    assert_equal(dc.decode_bits(9), UInt32(0x15A))
+    assert_equal(dc.decode_uint64(UInt64(987654321)), UInt64(123456789))
+
+    # CWRS PVQ exact combinatorial bijection
+    var pulses_in = List[Int8]()
+    pulses_in.append(Int8(2))
+    pulses_in.append(Int8(-1))
+    pulses_in.append(Int8(0))
+    pulses_in.append(Int8(3))
+    pulses_in.append(Int8(-2))
+    pulses_in.append(Int8(1))
+    var cw = cwrs_encode(pulses_in)
+    assert_equal(cw[1], cwrs_count(6, 9))
+    assert_true(cw[0] < cw[1])
+    var pulses_out = List[Int8]()
+    cwrs_decode(6, 9, cw[0], pulses_out)
+    assert_equal(len(pulses_out), 6)
+    for pi in range(6):
+        assert_equal(pulses_out[pi], pulses_in[pi])
+
+    # FFT MDCT / IMDCT overlap-add exact reconstruction
+    var mdct_n = 64
+    var sig_a = List[Float32](length=mdct_n * 2, fill=Float32(0.0))
+    var sig_b = List[Float32](length=mdct_n * 2, fill=Float32(0.0))
+    for i in range(mdct_n * 2):
+        sig_a[i] = sin(Float32(6.2831853 * 5.0) * Float32(i) / Float32(mdct_n * 2))
+        sig_b[i] = sin(Float32(6.2831853 * 5.0) * Float32(i + mdct_n) / Float32(mdct_n * 2))
+    var spec_a = List[Float32](length=mdct_n, fill=Float32(0.0))
+    var spec_b = List[Float32](length=mdct_n, fill=Float32(0.0))
+    var rec_a = List[Float32](length=mdct_n * 2, fill=Float32(0.0))
+    var rec_b = List[Float32](length=mdct_n * 2, fill=Float32(0.0))
+    _celt_mdct_forward(sig_a, mdct_n, spec_a)
+    _celt_mdct_forward(sig_b, mdct_n, spec_b)
+    _celt_imdct_inverse(spec_a, mdct_n, rec_a)
+    _celt_imdct_inverse(spec_b, mdct_n, rec_b)
+    var max_mdct_err = Float32(0.0)
+    for i in range(mdct_n):
+        var err = abs((rec_a[mdct_n + i] + rec_b[i]) - sig_a[mdct_n + i])
+        if err > max_mdct_err:
+            max_mdct_err = err
+    assert_true(max_mdct_err < Float32(1.0e-3))
+
+    # RFC 7845 OggOpus container + unified .flpk CRC-64 streaming + tamper detection
+    var ogg_pcm = List[Float32](capacity=4800 * 2)
+    for i in range(4800):
+        var v = Float32(0.45) * sin(Float32(6.2831853 * 440.0) * Float32(i) / Float32(48000.0))
+        ogg_pcm.append(v)
+        ogg_pcm.append(v * Float32(0.8))
+    var ogg_bytes = encode_ogg_opus(ogg_pcm, sample_rate=48000, channels=2, bitrate_bps=64000)
+    assert_true(is_ogg_opus(ogg_bytes))
+    var ogg_dec = decode_ogg_opus(ogg_bytes)
+    assert_true(ogg_dec[0])
+    assert_equal(ogg_dec[1], 48000)
+    assert_equal(ogg_dec[2], 2)
+    assert_true(len(ogg_dec[3]) >= 4800 * 2 - 64)
+    assert_true(_rms_interleaved(ogg_dec[3]) > Float32(0.05))
+
+    # Pack OggOpus into a synthetic .flpk region with CRC-64 page checksum table
+    var flpk_path = "/tmp/flint_v8_opus_crc64_test.flpk"
+    var region_start = 64
+    var region_len = len(ogg_bytes)
+    var num_pages = (region_len + AUDIO_STREAM_PAGE_BYTES - 1) // AUDIO_STREAM_PAGE_BYTES
+    var cksum_off = region_start + region_len
+    var blob = List[UInt8](length=cksum_off + num_pages * 8, fill=UInt8(0))
+    for i in range(region_len):
+        blob[region_start + i] = ogg_bytes[i]
+    for p in range(num_pages):
+        var p_off = p * AUDIO_STREAM_PAGE_BYTES
+        var p_len = min(AUDIO_STREAM_PAGE_BYTES, region_len - p_off)
+        var c = crc64_ecma_ptr(Int(blob.unsafe_ptr()) + region_start + p_off, p_len)
+        for b in range(8):
+            blob[cksum_off + p * 8 + b] = UInt8((c >> UInt64(b * 8)) & UInt64(0xFF))
+    assert_true(write_bytes(flpk_path, blob))
+    var rfd = open_read(flpk_path)
+    var rinfo = probe_stream_region(flpk_path, rfd, region_start, region_len, checksums_offset=cksum_off)
+    assert_true(rinfo.valid)
+    assert_equal(rinfo.format, STREAM_FMT_OPUS)
+    var ocur = OpusStreamCursor()
+    assert_true(ocur.open_region(rfd, region_start, region_start + region_len, cksum_off))
+    assert_equal(len(ocur.seek_probe), 8192)
+    var oread = List[Float32]()
+    assert_true(ocur.read_stereo_frames(oread, 960) > 0)
+    ocur.seek_frame(960)
+    assert_true(ocur.read_stereo_frames(oread, 480) > 0)
+    close_fd(rfd)
+    # Tamper a payload byte and verify CRC-64 rejects the region
+    blob[region_start + 32] ^= UInt8(0x5A)
+    assert_true(write_bytes(flpk_path, blob))
+    var rfd2 = open_read(flpk_path)
+    var ocur2 = OpusStreamCursor()
+    assert_false(ocur2.open_region(rfd2, region_start, region_start + region_len, cksum_off))
+    close_fd(rfd2)
+    _ = remove_file(flpk_path)
+
+    # VorbisStreamCursor pre-allocated seek_probe + Persistent VOIP OpusEncoder/OpusDecoder
+    var vcur = VorbisStreamCursor()
+    assert_equal(len(vcur.seek_probe), 8192)
+
+    var jb_v8 = VoipJitterBuffer(target_delay_frames=1, sample_rate=VOIP_SAMPLE_RATE)
+    var vp_enc = OpusEncoder(VOIP_SAMPLE_RATE, 1, VOIP_FRAME_SAMPLES, 32000, OPUS_MODE_CELT)
+    var vpcm = _make_sine_pcm16(Float32(340.0), VOIP_FRAME_SAMPLES, VOIP_SAMPLE_RATE, Float32(0.35))
+    var p0 = encode_voice_frame_opus_with(vp_enc, vpcm, seq=UInt16(1))
+    var p1 = encode_voice_frame_opus_with(vp_enc, vpcm, seq=UInt16(2))
+    jb_v8.push_packet(p0)
+    jb_v8.push_packet(p1)
+    assert_true(vp_enc.frames_encoded >= 2)
+    assert_true(jb_v8.opus_decoder.frames_decoded >= 2)
+    print("  [PASS] Round 4 v8 Cutover: Lock-free FOA/Foley, 3-band TL/ER, Cycles K_SIGNAL/SynthDef, RFC 6716 Range/CWRS/FFT-MDCT/OggOpus/.flpk CRC-64 & Persistent VOIP")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7 Cutover verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8 Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
     test_pillar4_voip_plugin_end_to_end()
     test_round2_audio_cycles_voip_regressions()
     test_round3_v7_audio_opus_and_worlds_cutovers()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2 + ROUND 3 v7 CUTOVERS PASSED!")
+    test_round4_v8_audio_opus_cycles_cutover()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2 + ROUND 3 + ROUND 4 v8 CUTOVERS PASSED!")

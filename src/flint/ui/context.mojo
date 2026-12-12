@@ -31,10 +31,12 @@ from flint.text.catalog import MessageCatalog
 from flint.text.shaper import ShapedGlyph
 from flint.text.rich_text import parse_rich, layout_rich, layout_rich_shaped, SPAN_BUTTON
 from flint.ui.liquid_glass import (
+    GLASS_ACTION_IDLE,
     GlassActionButton,
     GlassButton,
     GlassMaterialParams,
     GlassRangeSlider,
+    GlassStage,
     GlassSwitch,
     GlassTabs,
     draw_glass_surface,
@@ -265,7 +267,7 @@ struct UiTheme(Copyable, ImplicitlyCopyable, Movable):
 
 @fieldwise_init
 struct RetainedWidgetState(Copyable, ImplicitlyCopyable, Movable):
-    """Per-widget retained state across frames."""
+    """Per-widget retained state across frames (including liquid-glass spring & control state)."""
     var cursor_cp: Int       # Unicode codepoint cursor index (NEVER mid-UTF8 byte!)
     var select_anchor_cp: Int
     var scroll_y: Float32
@@ -277,6 +279,14 @@ struct RetainedWidgetState(Copyable, ImplicitlyCopyable, Movable):
     var last_click_time: Float32
     var last_click_cp: Int
     var drag_selecting: Bool
+    # Retained liquid-glass widget spring & value state (stored in `state_map` with epoch GC)
+    var glass_init: Bool
+    var glass_val: Float32
+    var glass_vel: Float32
+    var glass_aux: Float32
+    var glass_aux_vel: Float32
+    var glass_int: Int
+    var glass_holding: Bool
 
     def __init__(out self):
         self.cursor_cp = 0
@@ -290,6 +300,13 @@ struct RetainedWidgetState(Copyable, ImplicitlyCopyable, Movable):
         self.last_click_time = -10.0
         self.last_click_cp = -1
         self.drag_selecting = False
+        self.glass_init = False
+        self.glass_val = 0.0
+        self.glass_vel = 0.0
+        self.glass_aux = 0.0
+        self.glass_aux_vel = 0.0
+        self.glass_int = 0
+        self.glass_holding = False
 
 
 @fieldwise_init
@@ -555,6 +572,8 @@ struct UiContext(Movable):
     var _wheel_target_next: UInt64
     var _wheel_tentative: UInt64
     var _wheel_tentative_sy: Float32
+    var glass_stage: GlassStage
+    var glass_any_unsettled: Bool
 
     def __init__(out self, preset_hud: Bool = False):
         self.draw_list = UiDrawList()
@@ -707,6 +726,8 @@ struct UiContext(Movable):
         self._wheel_target_next = 0
         self._wheel_tentative = 0
         self._wheel_tentative_sy = 0.0
+        self.glass_stage = GlassStage(UI_ANIM_NORMAL)
+        self.glass_any_unsettled = False
 
     def set_bold_font(mut self, var face: SdfFont, slot: Int):
         """Registers an optional Bold/SemiBold MSDF/SDF face for section headers, active tabs & primary CTAs."""
@@ -863,6 +884,7 @@ struct UiContext(Movable):
         self.bg_focusables.clear()
         self.modal_focusables.clear()
         self.modal_depth = 0
+        self.glass_any_unsettled = False
         self.hovered_id = 0
         self.last_item_id = 0
         self.culled_items_this_frame = 0
@@ -1084,6 +1106,10 @@ struct UiContext(Movable):
                     else:
                         self.cached_rects[wid] = solved
                     self.cached_rect_epochs[wid] = self.frame_epoch
+
+        # Sync single-context `GlassStage` idle-sleep scheduler with settled spring state
+        self.glass_stage.anim_mode = self.animator.mode
+        _ = self.glass_stage.sync_activity(self.glass_any_unsettled, False)
 
         # Frame-epoch GC for unused `cached_rects`, `cached_scroll_rects`, and `state_map` entries
         var sweep_stride = max(UInt64(1), min(UInt64(30), self.gc_stale_frames))
@@ -5656,6 +5682,21 @@ struct UiContext(Movable):
         )
         self.begin_box(id, gst)
 
+    def _draw_glass_focus_ring(mut self, wid: UInt64, r: RectF, radius: Float32, disabled: Bool):
+        if (not disabled) and self.show_focus_ring(wid):
+            self.draw_list.add_glow_rect(
+                r.x - Float32(1.5),
+                r.y - Float32(1.5),
+                r.w + Float32(3.0),
+                r.h + Float32(3.0),
+                UInt32(0),
+                self.studio_theme.focus_ring,
+                radius,
+                Float32(4.0),
+                Float32(1.75),
+                0,
+            )
+
     def glass_button(
         mut self,
         id: String,
@@ -5663,27 +5704,73 @@ struct UiContext(Movable):
         width: Float32 = 132.0,
         height: Float32 = 34.0,
     ) -> Bool:
-        """Lays out a `GlassButton` inside the active `FlexTree` box and emits GPU `PRIM_GLASS_LENS`."""
+        """Lays out a `GlassButton` inside the active `FlexTree` box with modal/disabled/focus gating."""
         var wid = self.widget_id(id)
         var r = self._alloc_item_rect(wid, width, height)
         self.last_item_id = wid
         self.last_item_rect = r
-        var hovered = (not self.pointer_blocked) and r.contains(self.mouse_x, self.mouse_y)
-        var pressed = hovered and self.mouse_down_l
-        var clicked = hovered and self.mouse_released_l
+        var dis = self.is_disabled()
+        if not dis:
+            self._register_focusable(wid)
+        var blocked = self._blocked_by_modal() or dis
+        var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
+        var hovered = (not ptr_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        if hovered:
+            self.hovered_id = wid
+            self.hovered_rect = self._clip_hovered_rect(r)
+            if self.mouse_pressed_l:
+                self.active_id = wid
+                self._set_focused(wid)
+        var pressed = (not blocked) and hovered and self.mouse_down_l
+        var clicked = False
+        if not blocked:
+            if hovered and self.mouse_released_l and (self.active_id == wid or self.active_id == 0):
+                clicked = True
+            elif self.focused_id == wid and (self.key_enter_pressed or self.key_space_pressed or self.pad_confirm):
+                clicked = True
         btn.set_pointer(hovered, pressed)
         btn.step(self.dt, self.animator.mode)
+        if not btn.is_settled():
+            self.glass_any_unsettled = True
         btn.render_rect(self.draw_list, self.studio_theme, r)
+        self._draw_glass_focus_ring(wid, r, r.h * Float32(0.5), dis)
         var lbl = btn.label
         if lbl.byte_length() > 0:
             var tw = self._measure_text(lbl, self.theme.font_size)
+            var fg = self.studio_theme.text_muted if dis else self.studio_theme.text_primary
             self._draw_text(
                 lbl,
                 r.x + (r.w - tw) * Float32(0.5),
                 r.y + (r.h - self.theme.font_size) * Float32(0.5),
                 self.theme.font_size,
-                self.studio_theme.text_primary,
+                fg,
             )
+        return clicked
+
+    def glass_button(
+        mut self,
+        id: String,
+        label: String,
+        width: Float32 = 132.0,
+        height: Float32 = 34.0,
+        mat: GlassMaterialParams = GlassMaterialParams.clear(),
+    ) -> Bool:
+        """Zero-boilerplate retained `glass_button(id, label)` stored in `RetainedWidgetState`/`state_map`."""
+        var wid = self.widget_id(id)
+        var st = self._get_state(wid)
+        var btn = GlassButton(label, mat)
+        if st.glass_init:
+            btn.swell_spring.value = st.glass_val
+            btn.swell_spring.velocity = st.glass_vel
+            btn.rim_spring.value = st.glass_aux
+            btn.rim_spring.velocity = st.glass_aux_vel
+        var clicked = self.glass_button(id, btn, width, height)
+        st.glass_init = True
+        st.glass_val = btn.swell_spring.value
+        st.glass_vel = btn.swell_spring.velocity
+        st.glass_aux = btn.rim_spring.value
+        st.glass_aux_vel = btn.rim_spring.velocity
+        self.state_map[wid] = st
         return clicked
 
     def glass_action_button(
@@ -5693,17 +5780,75 @@ struct UiContext(Movable):
         width: Float32 = 148.0,
         height: Float32 = 36.0,
     ) -> Bool:
-        """Lays out a merging-droplet `GlassActionButton` in `FlexTree` and emits GPU `PRIM_GLASS_LENS`."""
+        """Lays out a merging-droplet `GlassActionButton` in `FlexTree` with modal/disabled/focus gating."""
         var wid = self.widget_id(id)
         var r = self._alloc_item_rect(wid, width, height)
         self.last_item_id = wid
         self.last_item_rect = r
-        var hovered = (not self.pointer_blocked) and r.contains(self.mouse_x, self.mouse_y)
-        var clicked = hovered and self.mouse_released_l
+        var dis = self.is_disabled()
+        if not dis:
+            self._register_focusable(wid)
+        var blocked = self._blocked_by_modal() or dis
+        var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
+        var hovered = (not ptr_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        if hovered:
+            self.hovered_id = wid
+            self.hovered_rect = self._clip_hovered_rect(r)
+            if self.mouse_pressed_l:
+                self.active_id = wid
+                self._set_focused(wid)
+        var clicked = False
+        if not blocked:
+            if hovered and self.mouse_released_l and (self.active_id == wid or self.active_id == 0):
+                clicked = True
+            elif self.focused_id == wid and (self.key_enter_pressed or self.key_space_pressed or self.pad_confirm):
+                clicked = True
         if clicked:
             btn.trigger()
         btn.step(self.dt, self.animator.mode)
+        if not btn.is_settled():
+            self.glass_any_unsettled = True
         btn.render_rect(self.draw_list, self.studio_theme, r)
+        self._draw_glass_focus_ring(wid, r, r.h * Float32(0.5), dis)
+        if btn.label.byte_length() > 0:
+            var tw = self._measure_text(btn.label, self.theme.font_size)
+            var fg = self.studio_theme.text_muted if dis else self.studio_theme.text_primary
+            self._draw_text(
+                btn.label,
+                r.x + (r.w - tw) * Float32(0.5),
+                r.y + (r.h - self.theme.font_size) * Float32(0.5),
+                self.theme.font_size,
+                fg,
+            )
+        return clicked
+
+    def glass_action_button(
+        mut self,
+        id: String,
+        label: String,
+        width: Float32 = 148.0,
+        height: Float32 = 36.0,
+        mat: GlassMaterialParams = GlassMaterialParams.clear(),
+    ) -> Bool:
+        """Zero-boilerplate retained `glass_action_button(id, label)` stored in `RetainedWidgetState`/`state_map`."""
+        var wid = self.widget_id(id)
+        var st = self._get_state(wid)
+        var btn = GlassActionButton(label, mat)
+        if st.glass_init:
+            btn.state = st.glass_int
+            btn.merge_spring.value = st.glass_val
+            btn.merge_spring.velocity = st.glass_vel
+            btn.merge_spring.target = Float32(0.0) if st.glass_int == GLASS_ACTION_IDLE else Float32(1.0)
+            btn.swell_spring.value = st.glass_aux
+            btn.swell_spring.velocity = st.glass_aux_vel
+        var clicked = self.glass_action_button(id, btn, width, height)
+        st.glass_init = True
+        st.glass_int = btn.state
+        st.glass_val = btn.merge_spring.value
+        st.glass_vel = btn.merge_spring.velocity
+        st.glass_aux = btn.swell_spring.value
+        st.glass_aux_vel = btn.swell_spring.velocity
+        self.state_map[wid] = st
         return clicked
 
     def glass_tabs(
@@ -5713,17 +5858,79 @@ struct UiContext(Movable):
         width: Float32 = 240.0,
         height: Float32 = 32.0,
     ) -> Int:
-        """Lays out a velocity-stretching `GlassTabs` bar in `FlexTree` and emits GPU `PRIM_GLASS_LENS`."""
+        """Lays out a velocity-stretching `GlassTabs` bar in `FlexTree` with modal/disabled/focus gating."""
         var wid = self.widget_id(id)
         var r = self._alloc_item_rect(wid, width, height)
         self.last_item_id = wid
         self.last_item_rect = r
-        if (not self.pointer_blocked) and self.mouse_pressed_l and r.contains(self.mouse_x, self.mouse_y):
+        var dis = self.is_disabled()
+        if not dis:
+            self._register_focusable(wid)
+        var blocked = self._blocked_by_modal() or dis
+        var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
+        var hovered = (not ptr_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        if hovered:
+            self.hovered_id = wid
+            self.hovered_rect = self._clip_hovered_rect(r)
+        if (not ptr_blocked) and self.mouse_pressed_l and hovered:
+            self._set_focused(wid)
             var rel = (self.mouse_x - r.x) / max(Float32(1.0), r.w)
             tabs.select(Int(rel * Float32(tabs.tab_count)))
+        elif (not blocked) and self.focused_id == wid:
+            if self.key_left_pressed:
+                tabs.select(tabs.active_idx - 1)
+            elif self.key_right_pressed:
+                tabs.select(tabs.active_idx + 1)
         tabs.step(self.dt, self.animator.mode)
+        if not tabs.is_settled():
+            self.glass_any_unsettled = True
         tabs.render_rect(self.draw_list, self.studio_theme, r)
+        self._draw_glass_focus_ring(wid, r, r.h * Float32(0.5), dis)
         return tabs.active_idx
+
+    def glass_tabs(
+        mut self,
+        id: String,
+        labels: List[String],
+        initial_idx: Int = 0,
+        width: Float32 = 240.0,
+        height: Float32 = 32.0,
+        mat: GlassMaterialParams = GlassMaterialParams.clear(),
+    ) -> Int:
+        """Zero-boilerplate retained `glass_tabs(id, labels)` stored in `RetainedWidgetState`/`state_map`."""
+        var count = max(1, len(labels))
+        var wid = self.widget_id(id)
+        var st = self._get_state(wid)
+        var init_sel = st.glass_int if st.glass_init else max(0, min(count - 1, initial_idx))
+        var tabs = GlassTabs(count, init_sel, mat)
+        if st.glass_init:
+            tabs.pos_spring.value = st.glass_val
+            tabs.pos_spring.velocity = st.glass_vel
+        var active = self.glass_tabs(id, tabs, width, height)
+        st.glass_init = True
+        st.glass_int = active
+        st.glass_val = tabs.pos_spring.value
+        st.glass_vel = tabs.pos_spring.velocity
+        self.state_map[wid] = st
+        # Draw tab labels centered inside each segment
+        var r = self.last_item_rect
+        var dis = self.is_disabled()
+        var seg_w = r.w / Float32(count)
+        for i in range(len(labels)):
+            var lbl = labels[i]
+            if lbl.byte_length() > 0:
+                var tw = self._measure_text(lbl, self.theme.font_size)
+                var fg = self.studio_theme.text_muted if dis else (
+                    self.studio_theme.text_primary if i == active else self.studio_theme.text_secondary
+                )
+                self._draw_text(
+                    lbl,
+                    r.x + Float32(i) * seg_w + (seg_w - tw) * Float32(0.5),
+                    r.y + (r.h - self.theme.font_size) * Float32(0.5),
+                    self.theme.font_size,
+                    fg,
+                )
+        return active
 
     def glass_switch(
         mut self,
@@ -5732,18 +5939,66 @@ struct UiContext(Movable):
         width: Float32 = 52.0,
         height: Float32 = 28.0,
     ) -> Bool:
-        """Lays out a `GlassSwitch` in `FlexTree` and emits GPU `PRIM_GLASS_LENS`."""
+        """Lays out a `GlassSwitch` in `FlexTree` with modal/disabled/focus gating."""
         var wid = self.widget_id(id)
         var r = self._alloc_item_rect(wid, width, height)
         self.last_item_id = wid
         self.last_item_rect = r
+        var dis = self.is_disabled()
+        if not dis:
+            self._register_focusable(wid)
+        var blocked = self._blocked_by_modal() or dis
+        var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
+        var hovered = (not ptr_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        if hovered:
+            self.hovered_id = wid
+            self.hovered_rect = self._clip_hovered_rect(r)
+            if self.mouse_pressed_l:
+                self.active_id = wid
+                self._set_focused(wid)
         var toggled = False
-        if (not self.pointer_blocked) and self.mouse_released_l and r.contains(self.mouse_x, self.mouse_y):
-            sw.toggle()
-            toggled = True
+        if not blocked:
+            if hovered and self.mouse_released_l and (self.active_id == wid or self.active_id == 0):
+                sw.toggle()
+                toggled = True
+            elif self.focused_id == wid and (self.key_enter_pressed or self.key_space_pressed or self.pad_confirm):
+                sw.toggle()
+                toggled = True
         sw.step(self.dt, self.animator.mode)
+        if not sw.is_settled():
+            self.glass_any_unsettled = True
         sw.render_rect(self.draw_list, self.studio_theme, r)
+        self._draw_glass_focus_ring(wid, r, r.h * Float32(0.5), dis)
         return toggled
+
+    def glass_switch(
+        mut self,
+        id: String,
+        initial_checked: Bool = False,
+        width: Float32 = 52.0,
+        height: Float32 = 28.0,
+        mat: GlassMaterialParams = GlassMaterialParams.clear(),
+    ) -> Bool:
+        """Zero-boilerplate retained `glass_switch(id)` stored in `RetainedWidgetState`/`state_map`.
+        Returns the current checked state."""
+        var wid = self.widget_id(id)
+        var st = self._get_state(wid)
+        var checked = (st.glass_int != 0) if st.glass_init else initial_checked
+        var sw = GlassSwitch(checked, mat)
+        if st.glass_init:
+            sw.pos_spring.value = st.glass_val
+            sw.pos_spring.velocity = st.glass_vel
+            sw.swell_spring.value = st.glass_aux
+            sw.swell_spring.velocity = st.glass_aux_vel
+        _ = self.glass_switch(id, sw, width, height)
+        st.glass_init = True
+        st.glass_int = 1 if sw.checked else 0
+        st.glass_val = sw.pos_spring.value
+        st.glass_vel = sw.pos_spring.velocity
+        st.glass_aux = sw.swell_spring.value
+        st.glass_aux_vel = sw.swell_spring.velocity
+        self.state_map[wid] = st
+        return sw.checked
 
     def glass_range_slider(
         mut self,
@@ -5752,20 +6007,69 @@ struct UiContext(Movable):
         width: Float32 = 200.0,
         height: Float32 = 28.0,
     ) -> Float32:
-        """Lays out a `GlassRangeSlider` in `FlexTree` and emits GPU `PRIM_GLASS_LENS`."""
+        """Lays out a `GlassRangeSlider` in `FlexTree` with modal/disabled/focus gating."""
         var wid = self.widget_id(id)
         var r = self._alloc_item_rect(wid, width, height)
         self.last_item_id = wid
         self.last_item_rect = r
-        var hit = (not self.pointer_blocked) and r.contains(self.mouse_x, self.mouse_y)
-        if hit and self.mouse_down_l:
+        var dis = self.is_disabled()
+        if not dis:
+            self._register_focusable(wid)
+        var blocked = self._blocked_by_modal() or dis
+        var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
+        var hit = (not ptr_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        if hit:
+            self.hovered_id = wid
+            self.hovered_rect = self._clip_hovered_rect(r)
+            if self.mouse_pressed_l:
+                self.active_id = wid
+                self._set_focused(wid)
+        if (not blocked) and ((hit and self.mouse_down_l) or (self.active_id == wid and self.mouse_down_l)):
             slider.set_holding(True)
             slider.set_value((self.mouse_x - r.x) / max(Float32(1.0), r.w))
-        elif not self.mouse_down_l:
+        elif (not self.mouse_down_l) or blocked:
             slider.set_holding(False)
+        if (not blocked) and self.focused_id == wid:
+            if self.key_left_pressed:
+                slider.set_value(slider.value_01 - Float32(0.05))
+            elif self.key_right_pressed:
+                slider.set_value(slider.value_01 + Float32(0.05))
         slider.step(self.dt, self.animator.mode)
+        if not slider.is_settled():
+            self.glass_any_unsettled = True
         slider.render_rect(self.draw_list, self.studio_theme, r)
+        self._draw_glass_focus_ring(wid, r, r.h * Float32(0.5), dis)
         return slider.value_01
+
+    def glass_range_slider(
+        mut self,
+        id: String,
+        initial_01: Float32 = 0.5,
+        width: Float32 = 200.0,
+        height: Float32 = 28.0,
+        mat: GlassMaterialParams = GlassMaterialParams.clear(),
+    ) -> Float32:
+        """Zero-boilerplate retained `glass_range_slider(id)` stored in `RetainedWidgetState`/`state_map`."""
+        var wid = self.widget_id(id)
+        var st = self._get_state(wid)
+        var init_v = st.drag_start_val if st.glass_init else initial_01
+        var slider = GlassRangeSlider(init_v, mat)
+        if st.glass_init:
+            slider.holding = st.glass_holding
+            slider.pos_spring.value = st.glass_val
+            slider.pos_spring.velocity = st.glass_vel
+            slider.lens_scale_spring.value = st.glass_aux
+            slider.lens_scale_spring.velocity = st.glass_aux_vel
+        var val = self.glass_range_slider(id, slider, width, height)
+        st.glass_init = True
+        st.drag_start_val = val
+        st.glass_holding = slider.holding
+        st.glass_val = slider.pos_spring.value
+        st.glass_vel = slider.pos_spring.velocity
+        st.glass_aux = slider.lens_scale_spring.value
+        st.glass_aux_vel = slider.lens_scale_spring.velocity
+        self.state_map[wid] = st
+        return val
 
     def motion_dynamic_island(
         mut self,

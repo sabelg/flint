@@ -12,6 +12,12 @@ Implements:
 from std.collections import List
 from std.math import abs, max, min, sqrt
 from flint.core.math import Quat, Vec3
+from flint.physics.world import (
+    BODY_MOTION_STATIC,
+    BODY_SHAPE_CAPSULE,
+    BODY_SHAPE_SPHERE,
+    PhysicsWorld,
+)
 
 comptime HITBOX_SHAPE_SPHERE: Int = 0
 comptime HITBOX_SHAPE_AABB: Int = 1
@@ -234,6 +240,43 @@ struct StaticOcclusionWorld(Copyable, Movable):
             max(Float32(1.0e-4), (hi.z - lo.z) * Float32(0.5)),
         )
         self.walls.append(StaticOcclusionBox(c, h))
+
+    def sync_static_colliders_from_physics(mut self, pw: PhysicsWorld) -> Int:
+        """Synchronizes static world occluder AABBs directly from `PhysicsWorld` static bodies."""
+        self.clear()
+        var synced = 0
+        for i in range(len(pw.bodies)):
+            ref b = pw.bodies[i]
+            if not b.active or (not b.is_static and b.motion_mode != BODY_MOTION_STATIC):
+                continue
+            if b.shape == BODY_SHAPE_CAPSULE:
+                var q = b.rot.normalized()
+                var axis = q.rotate(Vec3(0.0, max(Float32(0.0), b.half_height), 0.0))
+                var a = b.pos - axis
+                var bp = b.pos + axis
+                var r = max(Float32(0.01), b.radius)
+                var lo = Vec3(min(a.x, bp.x) - r, min(a.y, bp.y) - r, min(a.z, bp.z) - r)
+                var hi = Vec3(max(a.x, bp.x) + r, max(a.y, bp.y) + r, max(a.z, bp.z) + r)
+                self.add_wall_aabb(lo, hi)
+                synced += 1
+            elif b.shape == BODY_SHAPE_SPHERE:
+                var r = max(Float32(0.01), b.radius)
+                var rv = Vec3(r, r, r)
+                self.add_wall_aabb(b.pos - rv, b.pos + rv)
+                synced += 1
+            else:
+                var q = b.rot.normalized()
+                var ux = q.rotate(Vec3(1.0, 0.0, 0.0))
+                var uy = q.rotate(Vec3(0.0, 1.0, 0.0))
+                var uz = q.rotate(Vec3(0.0, 0.0, 1.0))
+                var he = b.half_extents
+                var hx = abs(ux.x) * abs(he.x) + abs(uy.x) * abs(he.y) + abs(uz.x) * abs(he.z)
+                var hy = abs(ux.y) * abs(he.x) + abs(uy.y) * abs(he.y) + abs(uz.y) * abs(he.z)
+                var hz = abs(ux.z) * abs(he.x) + abs(uy.z) * abs(he.y) + abs(uz.z) * abs(he.z)
+                var wh = Vec3(hx, hy, hz)
+                self.add_wall_aabb(b.pos - wh, b.pos + wh)
+                synced += 1
+        return synced
 
     def raycast_wall(
         self, origin: Vec3, dir: Vec3, max_dist: Float32

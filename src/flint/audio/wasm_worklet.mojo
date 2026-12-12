@@ -1101,6 +1101,28 @@ struct WasmVehicleChannel(Copyable, Movable):
         return (s, Float32(0.0), s * Float32(-0.35), s * Float32(0.85))
 
 
+comptime WASM_MAX_CUSTOM_FOLEY: Int = 16
+
+
+@fieldwise_init
+struct WasmFoleyParams(Copyable, ImplicitlyCopyable, Movable):
+    """Freestanding `.flfoley` / DDSP material parameter slot inside `WasmAudioEngine`."""
+    var active: Bool
+    var base_freq_hz: Float32
+    var base_decay_sec: Float32
+    var hardness: Float32
+    var ddsp_gain: Float32
+    var ddsp_centroid_hz: Float32
+
+    def __init__(out self):
+        self.active = False
+        self.base_freq_hz = 280.0
+        self.base_decay_sec = 0.24
+        self.hardness = 0.5
+        self.ddsp_gain = 0.0
+        self.ddsp_centroid_hz = 1800.0
+
+
 struct WasmAudioEngine(Copyable, Movable):
     """Freestanding zero-allocation 128-sample Web Audio `AudioWorklet` v2 spatial render kernel."""
     var sample_rate: Float32
@@ -1113,6 +1135,7 @@ struct WasmAudioEngine(Copyable, Movable):
     var pattern_step_count: Int
     var pattern_steps: Array[WasmPatternStep, WASM_MAX_PATTERN_STEPS]
     var voices: Array[WasmSynthVoice, WASM_MAX_VOICES]
+    var custom_foley: Array[WasmFoleyParams, WASM_MAX_CUSTOM_FOLEY]
     var reverb: WasmFdnReverb
     var qoa: WasmQoaStream
     var foa: WasmFoaSpatializer
@@ -1153,6 +1176,7 @@ struct WasmAudioEngine(Copyable, Movable):
         self.pattern_step_count = 0
         self.pattern_steps = Array[WasmPatternStep, WASM_MAX_PATTERN_STEPS](fill=WasmPatternStep())
         self.voices = Array[WasmSynthVoice, WASM_MAX_VOICES](fill=WasmSynthVoice())
+        self.custom_foley = Array[WasmFoleyParams, WASM_MAX_CUSTOM_FOLEY](fill=WasmFoleyParams())
         self.reverb = WasmFdnReverb()
         self.qoa = WasmQoaStream()
         self.foa = WasmFoaSpatializer(sr)
@@ -1197,6 +1221,8 @@ struct WasmAudioEngine(Copyable, Movable):
             self.pattern_steps[i] = WasmPatternStep()
         for i in range(WASM_MAX_VOICES):
             self.voices[i] = WasmSynthVoice()
+        for i in range(WASM_MAX_CUSTOM_FOLEY):
+            self.custom_foley[i] = WasmFoleyParams()
         self.reverb.reset()
         self.qoa.reset()
         self.foa.reset(sr)
@@ -1766,11 +1792,45 @@ def flint_audio_foley_hit(
         base_hz = Float32(420.0); dur_s = Float32(0.35)
     elif m_id == 7:  # cloth
         base_hz = Float32(115.0); dur_s = Float32(0.09)
+    elif m_id >= 8 and m_id < 8 + WASM_MAX_CUSTOM_FOLEY:
+        var cidx = m_id - 8
+        if eng.custom_foley[cidx].active:
+            base_hz = eng.custom_foley[cidx].base_freq_hz
+            dur_s = eng.custom_foley[cidx].base_decay_sec
     # Mass pitch scaling: f ~ m^(-0.28)
     var pitch_scale = exp(-Float32(0.28) * log_approx_f32(mass))
     var hz = _w_clamp(base_hz * pitch_scale, 45.0, 4800.0, base_hz)
     var vel = _w_clamp(imp / (imp + Float32(3.5)), 0.05, 1.5, 0.5)
     return Int32(eng.note_on(WASM_VOICE_MODAL, hz, vel, _w_clamp(pan, -1.0, 1.0, 0.0), dur_s))
+
+
+@export("flint_audio_load_foley_params")
+def flint_audio_load_foley_params(
+    engine_ptr: Int,
+    slot: Int32,
+    base_freq_hz: Float32,
+    base_decay_sec: Float32,
+    hardness: Float32,
+    ddsp_gain: Float32,
+    ddsp_centroid_hz: Float32,
+) abi("C") -> Int32:
+    """Loads custom `.flfoley` / DDSP modal foley parameters into `WasmAudioEngine` slot `0..15`.
+    Returns the runtime `material_id` (`8 + slot`) usable in `flint_audio_foley_hit` / `flint_audio_foley_3d`."""
+    if engine_ptr == 0:
+        return Int32(-1)
+    var s = Int(slot)
+    if s < 0 or s >= WASM_MAX_CUSTOM_FOLEY:
+        return Int32(-2)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    eng.custom_foley[s] = WasmFoleyParams(
+        True,
+        _w_clamp(base_freq_hz, 40.0, 4800.0, 280.0),
+        _w_clamp(base_decay_sec, 0.02, 4.0, 0.24),
+        _w_clamp(hardness, 0.05, 1.0, 0.5),
+        _w_clamp(ddsp_gain, 0.0, 2.0, 0.0),
+        _w_clamp(ddsp_centroid_hz, 120.0, 12000.0, 1800.0),
+    )
+    return Int32(8 + s)
 
 
 @always_inline
