@@ -49,7 +49,19 @@ from flint.ui.animator import (
     lerp_rgba8,
 )
 from flint.input.input_map import InputMap
-from flint.ui.button_glyphs import face_color, glyph_from_input_map, key_label, pad_button
+from flint.ui.button_glyphs import (
+    PAD_LAYOUT_SONY,
+    PAD_LAYOUT_SWITCH,
+    PAD_LAYOUT_XBOX,
+    ResolvedButtonGlyph,
+    SHAPE_KEYCAP,
+    face_color,
+    face_color_for_layout,
+    glyph_from_input_map,
+    key_label,
+    pad_button,
+    resolve_button_glyph_from_input_map,
+)
 from flint.ui.draw_list import (
     UiDrawList,
     GpuUiPrim,
@@ -445,7 +457,9 @@ struct UiContext(Movable):
     var pad_confirm: Bool
     var pad_cancel: Bool
     var pad_sony: Bool
+    var pad_layout: Int
     var action_prompts: Dict[String, String]
+    var action_glyphs: Dict[String, ResolvedButtonGlyph]
     var from_pad: Bool
     # Clipboard, IME & Timing (M4b F26)
     var ui_time_sec: Float32
@@ -606,7 +620,9 @@ struct UiContext(Movable):
         self.pad_confirm = False
         self.pad_cancel = False
         self.pad_sony = False
+        self.pad_layout = -1
         self.action_prompts = Dict[String, String]()
+        self.action_glyphs = Dict[String, ResolvedButtonGlyph]()
         self.from_pad = False
         self.ui_time_sec = 0.0
         self.clipboard_text = ""
@@ -990,15 +1006,25 @@ struct UiContext(Movable):
         self.pad_nav_prev = pd_up
         self.pad_confirm = input.gamepad_pressed(0, PAD_A)
         self.pad_cancel = input.gamepad_pressed(0, PAD_B)
+        self.pad_sony = input.pad_is_sony()
+        var eff_pad_layout = self.pad_layout if self.pad_layout >= 0 else (PAD_LAYOUT_SONY if self.pad_sony else PAD_LAYOUT_XBOX)
         self.action_prompts.clear()
+        self.action_glyphs.clear()
         for action in input_map.actions:
-            var glyph = glyph_from_input_map(input_map, action.name)
-            self.action_prompts[action.name] = glyph[1]
+            var rg = resolve_button_glyph_from_input_map(input_map, action.name, eff_pad_layout)
+            self.action_prompts[action.name] = rg.label
+            self.action_glyphs[action.name] = rg^
             if action.name == "ui_confirm":
                 self.pad_confirm = action.pressed
             elif action.name == "ui_cancel":
                 self.pad_cancel = action.pressed
-        self.pad_sony = input.pad_is_sony()
+        for ci in range(len(input_map.contexts)):
+            for bi in range(len(input_map.contexts[ci].bindings)):
+                var aname = input_map.contexts[ci].bindings[bi].action_name
+                if aname.byte_length() > 0 and not Bool(self.action_glyphs.get(aname)):
+                    var rg_b = resolve_button_glyph_from_input_map(input_map, aname, eff_pad_layout)
+                    self.action_prompts[aname] = rg_b.label
+                    self.action_glyphs[aname] = rg_b^
         if pd_down or pd_up or self.pad_confirm or self.pad_cancel:
             self.from_pad = True
         elif input.any_key_pressed() or self.mouse_pressed_l:
@@ -2658,11 +2684,29 @@ struct UiContext(Movable):
         var r = self._alloc_item_rect(0, w, h)
         self._draw_text(text, r.x + Float32(2.0), r.y + Float32(3.0), self.theme.font_size, col)
 
-    def _draw_prompt(mut self, action: Int, label: String, x: Float32, y: Float32, width: Float32, px: Float32):
+    def _draw_prompt(
+        mut self,
+        action: Int,
+        label: String,
+        x: Float32,
+        y: Float32,
+        width: Float32,
+        px: Float32,
+        button_shape: Int = -1,
+        button_id: Int = -1,
+        button_color: UInt32 = UInt32(0),
+    ):
+        var eff_layout = self.pad_layout if self.pad_layout >= 0 else (PAD_LAYOUT_SONY if self.pad_sony else PAD_LAYOUT_XBOX)
+        # Render true controller symbol whenever a typed gamepad shape was preserved
+        if button_shape >= 0 and button_shape != SHAPE_KEYCAP:
+            var btn = button_id if button_id >= 0 else pad_button(action)
+            var rgb = button_color if button_color != UInt32(0) else face_color_for_layout(btn, eff_layout)
+            self.draw_list.add_controller_symbol(btn, x, y, width, px * 1.1, UInt32(0xFF000000) | rgb)
+            return
         var effective_label = label
         if effective_label.byte_length() == 0 and not self.from_pad:
             effective_label = key_label(action)
-        if effective_label.byte_length():
+        if effective_label.byte_length() and button_shape <= SHAPE_KEYCAP:
             var kh = px * Float32(1.1)
             var rad = min(RADIUS_XS, px * Float32(0.22))
             self.draw_list.add_rect(x, y + Float32(1.0), width, kh, pack_rgba8(0, 0, 0, 120), rad)
@@ -2676,19 +2720,20 @@ struct UiContext(Movable):
             var r = RectF(x, y, width, kh)
             self.draw_text_in_rect(r, effective_label, label_px, self.theme.text_primary, UI_ALIGN_CENTER, UI_FONT_MONO)
         else:
-            var btn = pad_button(action)
-            self.draw_list.add_controller_symbol(btn, x, y, width, px * 1.1, UInt32(0xFF000000) | face_color(btn, self.pad_sony))
+            var btn = button_id if button_id >= 0 else pad_button(action)
+            self.draw_list.add_controller_symbol(btn, x, y, width, px * 1.1, UInt32(0xFF000000) | face_color_for_layout(btn, eff_layout))
 
     def rich_label(mut self, markup: String, max_width: Float32 = 0.0):
         var safe_max_w = max_width if (isfinite(max_width) and max_width > Float32(0.0)) else Float32(0.0)
-        var spans = parse_rich(markup, self.action_prompts)
+        var eff_layout = self.pad_layout if self.pad_layout >= 0 else (PAD_LAYOUT_SONY if self.pad_sony else PAD_LAYOUT_XBOX)
+        var spans = parse_rich(markup, self.action_prompts, self.action_glyphs)
         # Borrow the fonts (the display face falls back to the UI face) instead of copying an SdfFont.
         var has_display = self.display_font.valid
         if self.font.valid and (self.font.has_source or len(self.font.fallbacks) > 0):
             self.font.sync_shaper()
             if has_display:
                 self.display_font.sync_shaper()
-            var rls = layout_rich_shaped(spans, self.font, self.display_font, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony) if has_display else layout_rich_shaped(spans, self.font, self.font, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony)
+            var rls = layout_rich_shaped(spans, self.font, self.display_font, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony, pad_layout=eff_layout) if has_display else layout_rich_shaped(spans, self.font, self.font, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony, pad_layout=eff_layout)
             var h = max(self.theme.row_height, rls.height + Float32(4.0))
             var w = max(Float32(40.0), rls.width if safe_max_w <= Float32(0.0) else safe_max_w)
             var r = self._alloc_item_rect(0, w, h)
@@ -2697,7 +2742,7 @@ struct UiContext(Movable):
                 var rx = r.x + run.x
                 var ry = r.y + run.baseline - run.px * Float32(0.82)
                 if run.kind == SPAN_BUTTON:
-                    self._draw_prompt(run.action, run.button_label, rx, ry, run.width, run.px)
+                    self._draw_prompt(run.action, run.button_label, rx, ry, run.width, run.px, run.button_shape, run.button_id, run.button_color)
                 else:
                     var col = self.theme.text_primary
                     if run.color >= 0:
@@ -2710,7 +2755,7 @@ struct UiContext(Movable):
                     else:
                         Self._emit_shaped_glyphs(self.draw_list, self.font_slot, self.font, run.glyphs, rx, r.y + run.baseline, run.px, col)
             return
-        var rl = layout_rich(spans, self.font, self.display_font, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony) if has_display else layout_rich(spans, self.font, self.font, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony)
+        var rl = layout_rich(spans, self.font, self.display_font, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony, pad_layout=eff_layout) if has_display else layout_rich(spans, self.font, self.font, self.theme.font_size, 0, safe_max_w, 0, self.from_pad, self.pad_sony, pad_layout=eff_layout)
         var h = max(self.theme.row_height, rl.height + Float32(4.0))
         var w = max(Float32(40.0), rl.width if safe_max_w <= Float32(0.0) else safe_max_w)
         var r = self._alloc_item_rect(0, w, h)
@@ -2719,7 +2764,7 @@ struct UiContext(Movable):
             var rx = r.x + run.x
             var ry = r.y + run.baseline - run.px * Float32(0.82)
             if run.kind == SPAN_BUTTON:
-                self._draw_prompt(run.action, run.button_label, rx, ry, run.width, run.px)
+                self._draw_prompt(run.action, run.button_label, rx, ry, run.width, run.px, run.button_shape, run.button_id, run.button_color)
             else:
                 var col = self.theme.text_primary
                 if run.color >= 0:

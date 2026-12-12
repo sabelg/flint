@@ -14,7 +14,8 @@ from std.math import abs, floor, isfinite, max, min
 from flint.core.detmath import f32_bits, f32_from_bits
 from flint.core.detsort import mix64, stable_order
 from flint.core.math import Quat, Vec3
-from flint.net.bitpack import pack_quat_smallest_three
+from flint.net.bitpack import pack_quat_smallest_three, unpack_quat_smallest_three
+from flint.net.channel import seq_gt
 from flint.net.kex import hmac_sha256
 
 # Dormancy / LOD update-frequency tiers
@@ -514,7 +515,8 @@ struct ReplicationGraph(Movable):
     var entities: Dict[Int, RepEntityRecord]
     var cells: Dict[UInt64, List[Int]]
     var dirty_ids: List[Int]
-    var clients: Dict[Int, _RepGraphClient]
+    var client_slots: List[_RepGraphClient]
+    var client_id_to_slot: Dict[Int, Int]
     var next_snapshot_id: UInt32
     var next_handoff_seq: UInt64
 
@@ -541,7 +543,8 @@ struct ReplicationGraph(Movable):
         self.entities = Dict[Int, RepEntityRecord]()
         self.cells = Dict[UInt64, List[Int]]()
         self.dirty_ids = List[Int]()
-        self.clients = Dict[Int, _RepGraphClient]()
+        self.client_slots = List[_RepGraphClient]()
+        self.client_id_to_slot = Dict[Int, Int]()
         self.next_snapshot_id = 1
         self.next_handoff_seq = 1
         self.dict_deep_copies = 0
@@ -655,8 +658,10 @@ struct ReplicationGraph(Movable):
         self.dirty_ids.clear()
 
     def register_client(mut self, client_id: Int):
-        if not self.clients.get(client_id):
-            self.clients[client_id] = _RepGraphClient(client_id)
+        if not self.client_id_to_slot.get(client_id):
+            var slot = len(self.client_slots)
+            self.client_slots.append(_RepGraphClient(client_id))
+            self.client_id_to_slot[client_id] = slot
 
     def classify_tier(
         self, observer_pos: Vec3, entity: RepEntityRecord
@@ -725,14 +730,46 @@ struct ReplicationGraph(Movable):
         aoi_radius: Float32,
         tick: Int,
     ) -> Tuple[UInt16, List[RepGraphUpdate]]:
-        """Computes sparse CoW delta updates for `client_id` with spatial AOI + dormancy/LOD frequency gating."""
+        """Computes sparse CoW delta updates for `client_id` in-place (zero per-packet `Dict` deep-copies)
+        with spatial AOI, `REP_OP_REMOVE` on exit/destroy, and dormancy/LOD frequency gating."""
         self.register_client(client_id)
+        var slot = self.client_id_to_slot.get(client_id).value()
         var cand_ids = self.query_spatial_aoi(observer_pos, aoi_radius)
         var updates = List[RepGraphUpdate]()
-        var client = self.clients.get(client_id).value().copy()
-        var seq = client.next_seq
-        client.next_seq = UInt16(1) if client.next_seq == UInt16(65535) else (client.next_seq + 1)
+        var seq = self.client_slots[slot].next_seq
+        self.client_slots[slot].next_seq = UInt16(1) if seq == UInt16(65535) else (seq + 1)
         var cow_pkt = _CowPendingPacket(seq)
+
+        # Build set of currently visible AOI IDs to emit REP_OP_REMOVE for exited/destroyed entities
+        var visible_set = Dict[Int, Bool]()
+        for ci in range(len(cand_ids)):
+            visible_set[cand_ids[ci]] = True
+
+        # Check previously ACKed entities that exited AOI or were destroyed
+        var removed_ids = List[Int]()
+        for item in self.client_slots[slot].acked_versions.items():
+            var known_id = item.key
+            if not visible_set.get(known_id):
+                var eff = self._effective_client_version(self.client_slots[slot], known_id)
+                if eff[0]:
+                    removed_ids.append(known_id)
+        if len(removed_ids) > 0:
+            var rem_order = stable_order(removed_ids)
+            for ri in range(len(rem_order)):
+                var rnid = removed_ids[rem_order[ri]]
+                updates.append(
+                    RepGraphUpdate(
+                        op=REP_OP_REMOVE,
+                        net_id=rnid,
+                        tier=REP_TIER_DORMANT,
+                        version=UInt64(0),
+                        pos=Vec3(),
+                        rot=Quat.identity(),
+                        vel=Vec3(),
+                        state_flags=UInt32(0),
+                    )
+                )
+                cow_pkt.deltas.append(_CowDeltaEntry(rnid, UInt64(0), True))
 
         # Sort candidate IDs deterministically by ascending net_id
         var order = stable_order(cand_ids)
@@ -744,7 +781,7 @@ struct ReplicationGraph(Movable):
                 continue
             var rec = e_opt.value()
             var tier = self.classify_tier(observer_pos, rec)
-            var known = self._effective_client_version(client, nid)
+            var known = self._effective_client_version(self.client_slots[slot], nid)
 
             if tier == REP_TIER_DORMANT:
                 # Dormant entities do not emit periodic updates once client already knows their state
@@ -754,7 +791,7 @@ struct ReplicationGraph(Movable):
                     continue
 
             if tier == REP_TIER_LOW_FREQ and known[0]:
-                var last_opt = client.last_sent_tick.get(nid)
+                var last_opt = self.client_slots[slot].last_sent_tick.get(nid)
                 if last_opt and (tick - last_opt.value()) < self.low_freq_divisor:
                     continue
 
@@ -774,25 +811,26 @@ struct ReplicationGraph(Movable):
                 )
             )
             cow_pkt.deltas.append(_CowDeltaEntry(nid, rec.version, False))
-            client.last_sent_tick[nid] = tick
+            self.client_slots[slot].last_sent_tick[nid] = tick
 
         if len(cow_pkt.deltas) > 0:
-            client.pending_cow.append(cow_pkt^)
-            if len(client.pending_cow) > 64:
-                _ = client.pending_cow.pop(0)
-        self.clients[client_id] = client^
+            self.client_slots[slot].pending_cow.append(cow_pkt^)
+            if len(self.client_slots[slot].pending_cow) > 64:
+                _ = self.client_slots[slot].pending_cow.pop(0)
         return (seq, updates^)
 
     def ack_client_seq(mut self, client_id: Int, acked_seq: UInt16):
-        """Promotes CoW delta entries up to `acked_seq` into the client's ACKed sparse baseline in-place."""
-        var c_opt = self.clients.get(client_id)
-        if not c_opt:
+        """Promotes CoW delta entries up to `acked_seq` (RFC-1982 wraparound-safe) into the
+        client's ACKed sparse baseline in-place without copying client `Dict`s."""
+        var slot_opt = self.client_id_to_slot.get(client_id)
+        if not slot_opt:
             return
-        var client = c_opt.value().copy()
+        var slot = slot_opt.value()
+        ref client = self.client_slots[slot]
         var remaining = List[_CowPendingPacket]()
         for i in range(len(client.pending_cow)):
             ref pkt = client.pending_cow[i]
-            if pkt.seq <= acked_seq:
+            if pkt.seq == acked_seq or seq_gt(acked_seq, pkt.seq):
                 for j in range(len(pkt.deltas)):
                     var d = pkt.deltas[j]
                     if d.removed:
@@ -807,7 +845,6 @@ struct ReplicationGraph(Movable):
         client.pending_cow = remaining^
         client.has_acked = True
         client.last_acked_seq = acked_seq
-        self.clients[client_id] = client^
 
     @staticmethod
     def encode_updates(
@@ -858,7 +895,7 @@ struct ReplicationGraph(Movable):
                 _rg_get_f32(data, cur + 10),
                 _rg_get_f32(data, cur + 14),
             )
-            _ = _rg_get_u32(data, cur + 18)  # packed smallest-three rot
+            u.rot = unpack_quat_smallest_three(_rg_get_u32(data, cur + 18))
             u.vel = Vec3(
                 _rg_get_f32(data, cur + 22),
                 _rg_get_f32(data, cur + 26),

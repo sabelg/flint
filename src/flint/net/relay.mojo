@@ -216,6 +216,8 @@ struct RelayServer(Movable):
     var spoofed_packets_dropped: Int
     var invalid_packets_dropped: Int
     var unroutable_drops: Int
+    var stun_hmac_key: List[UInt8]
+    var stun_responses_sent: Int
     var _rx_views: List[DatagramView]
     var _tx_scratch: List[UInt8]
     var _ctrl_scratch: List[UInt8]
@@ -239,6 +241,8 @@ struct RelayServer(Movable):
         self.spoofed_packets_dropped = 0
         self.invalid_packets_dropped = 0
         self.unroutable_drops = 0
+        self.stun_hmac_key = List[UInt8]()
+        self.stun_responses_sent = 0
         self._rx_views = List[DatagramView](capacity=64)
         self._tx_scratch = List[UInt8](capacity=1500)
         self._ctrl_scratch = List[UInt8](
@@ -379,6 +383,32 @@ struct RelayServer(Movable):
             # Pass 1: authenticate & register endpoints before forwarding DATA in the same batch
             for i in range(n):
                 var view = self._rx_views[i]
+                # RFC 5389 STUN Binding Request dispatch (dual-port reflexive endpoint discovery)
+                if view.length >= STUN_HEADER_BYTES and view.data_ptr != 0:
+                    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=view.data_ptr)
+                    var cookie_be = (
+                        (UInt32(p[unsafe_offset=4]) << 24)
+                        | (UInt32(p[unsafe_offset=5]) << 16)
+                        | (UInt32(p[unsafe_offset=6]) << 8)
+                        | UInt32(p[unsafe_offset=7])
+                    )
+                    if (p[unsafe_offset=0] & UInt8(0xC0)) == 0 and cookie_be == STUN_MAGIC_COOKIE:
+                        var sraw = List[UInt8](capacity=view.length)
+                        for b in range(view.length):
+                            sraw.append(p[unsafe_offset=b])
+                        var sdec = StunMessage.decode(sraw, self.stun_hmac_key)
+                        if sdec[0] and sdec[1].msg_type == STUN_BINDING_REQUEST:
+                            var resp = StunMessage.encode_binding_response(
+                                sdec[1].transaction_id, view.sender, self.stun_hmac_key
+                            )
+                            if transport.send_raw(
+                                view.sender, Int(resp.unsafe_ptr()), len(resp)
+                            ):
+                                self.stun_responses_sent += 1
+                            _ = len(resp)
+                        else:
+                            self.invalid_packets_dropped += 1
+                        continue
                 var parsed = RelayForwardHeader.parse_from_ptr(
                     view.data_ptr, view.length
                 )
@@ -547,6 +577,10 @@ struct NATPunchProbe(Copyable, Movable):
     var has_relay_cookie: Bool
     var relay_cookie: Array[UInt8, 16]
     var tx_scratch: List[UInt8]
+    var nat_detector: NatTypeDetector
+    var stun_hmac_key: List[UInt8]
+    var stun_probes_sent: Int
+    var stun_responses_received: Int
 
     def __init__(
         out self,
@@ -588,6 +622,10 @@ struct NATPunchProbe(Copyable, Movable):
         self.tx_scratch = List[UInt8](
             unsafe_uninit_length=RELAY_HEADER_BYTES + 16
         )
+        self.nat_detector = NatTypeDetector()
+        self.stun_hmac_key = List[UInt8]()
+        self.stun_probes_sent = 0
+        self.stun_responses_received = 0
         var seed = (
             self.session_token
             ^ (UInt64(local_peer + 1) * UInt64(0x9E3779B97F4A7C15))
@@ -703,10 +741,57 @@ struct NATPunchProbe(Copyable, Movable):
             return True
         return False
 
+    def send_stun_probe[TransT: NetTransport](
+        mut self,
+        mut transport: TransT,
+        stun_server: NetEndpoint,
+        probe_slot: Int = 0,
+        username: String = String(""),
+    ) -> Bool:
+        """Sends an RFC 5389 STUN Binding Request to `stun_server` for NAT classification."""
+        var tx_id = Array[UInt8, 12](fill=UInt8(0))
+        var n = self.local_nonce ^ UInt64(probe_slot + 1)
+        for i in range(8):
+            tx_id[i] = UInt8((n >> UInt64(i * 8)) & UInt64(0xFF))
+        tx_id[11] = UInt8(probe_slot & 0xFF)
+        var req = StunMessage.encode_binding_request(tx_id, username, self.stun_hmac_key)
+        var ok = transport.send_raw(stun_server, Int(req.unsafe_ptr()), len(req))
+        _ = len(req)
+        if ok:
+            self.stun_probes_sent += 1
+        return ok
+
     def ingest_datagram[TransT: NetTransport](
         mut self, view: DatagramView, mut transport: TransT, now_ms: Float64
     ) -> Bool:
-        if view.data_ptr == 0 or view.length < NAT_PUNCH_PACKET_BYTES:
+        if view.data_ptr == 0:
+            return False
+        # Intercept RFC 5389 STUN Binding Response to feed `NatTypeDetector`
+        if view.length >= STUN_HEADER_BYTES:
+            var sp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=view.data_ptr)
+            var cookie_be = (
+                (UInt32(sp[unsafe_offset=4]) << 24)
+                | (UInt32(sp[unsafe_offset=5]) << 16)
+                | (UInt32(sp[unsafe_offset=6]) << 8)
+                | UInt32(sp[unsafe_offset=7])
+            )
+            if (sp[unsafe_offset=0] & UInt8(0xC0)) == 0 and cookie_be == STUN_MAGIC_COOKIE:
+                var sraw = List[UInt8](capacity=view.length)
+                for b in range(view.length):
+                    sraw.append(sp[unsafe_offset=b])
+                var sdec = StunMessage.decode(sraw, self.stun_hmac_key)
+                if sdec[0] and sdec[1].msg_type == STUN_BINDING_RESPONSE and sdec[1].has_xor_mapped:
+                    self.stun_responses_received += 1
+                    if not self.nat_detector.has_probe_a or sdec[1].transaction_id[11] == UInt8(0):
+                        self.nat_detector.record_probe_a(sdec[1].xor_mapped_addr)
+                    else:
+                        self.nat_detector.record_probe_b(sdec[1].xor_mapped_addr)
+                    if self.nat_detector.is_symmetric_nat() and self.state != PUNCH_STATE_RELAY_FALLBACK:
+                        self.state = PUNCH_STATE_RELAY_FALLBACK
+                        self.relay_fallbacks += 1
+                    return True
+                return False
+        if view.length < NAT_PUNCH_PACKET_BYTES:
             return False
         if _r_load_u32_le(view.data_ptr, 0) != NAT_PUNCH_MAGIC:
             return False
@@ -765,6 +850,10 @@ struct NATPunchProbe(Copyable, Movable):
         mut self, mut transport: TransT, now_ms: Float64
     ):
         if self.state == PUNCH_STATE_IDLE or self.state == PUNCH_STATE_PROBING:
+            if self.nat_detector.is_symmetric_nat():
+                self.state = PUNCH_STATE_RELAY_FALLBACK
+                self.relay_fallbacks += 1
+                return
             if (
                 self.first_probe_ms >= 0.0
                 and (now_ms - self.first_probe_ms) >= self.probe_timeout_ms

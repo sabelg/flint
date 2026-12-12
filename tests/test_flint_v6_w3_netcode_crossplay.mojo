@@ -22,13 +22,24 @@ from std.testing import assert_equal, assert_false, assert_true
 
 from flint.app.engine_app import AppConfig, EngineApp, FixedTime, FrameTime
 from flint.assets.replay_stream import CameraPathKnot
+from flint.camera.physical import PhysicalCameraModel
 from flint.camera.plugin import (
     CameraBrainResource,
     CameraPlugin,
     VirtualCameraComponent,
 )
-from flint.camera.vcam import VCAM_FIXED
-from flint.core.math import Quat, Vec3
+from flint.camera.rig import CAM_MODE_RAIL_DOLLY
+from flint.camera.vcam import (
+    CAM_BLEND_EASE_IN,
+    CAM_BLEND_LINEAR,
+    CameraBrain,
+    VCAM_FIXED,
+    VCAM_RAIL_DOLLY,
+    VirtualCamera,
+    eval_camera_blend_curve,
+)
+from flint.core.math import Quat, Vec2, Vec3
+from flint.core.serial import BlobReader, BlobWriter
 from flint.gameplay.combat import CombatStateComponent, HitboxComponent, HurtboxComponent
 from flint.gameplay.dialogue_quest import (
     DialogueRunnerComponent,
@@ -47,12 +58,16 @@ from flint.gameplay.plugin import (
     GameplayEventBus,
     GameplayPlugin,
 )
+from flint.input.input_map import INPUT_DEV_XBOX, InputContext, InputMap
+from flint.platform.input import InputState, PAD_A
 from flint.narrative.kit import (
     DialogueGraph as NarDialogueGraph,
     NarrativePlugin,
     NarrativeResource,
     QuestDef as NarQuestDef,
     compile_dialogue_to_gameplay,
+    sync_narrative_to_quest_log,
+    sync_quest_log_to_narrative,
 )
 from flint.net.combat_net import (
     COMBAT_BTN_LIGHT,
@@ -76,8 +91,18 @@ from flint.net.coop_oplog import (
     OP_CAP_TRANSFORM,
     encode_transform_payload,
 )
-from flint.net.crypto import AeadKey, constant_time_eq, sha512
+from flint.net.crypto import AeadKey, constant_time_eq, sha512, zeroize_bytes
 from flint.net.hub import NetHub
+from flint.net.plugin import (
+    NET_MODE_VIRTUAL,
+    NetConfigResource,
+    NetPlugin,
+    NetReplicationResource,
+    NetTransportResource,
+    NetworkIdentityComponent,
+    ReplicationComponent,
+    ReplicationGraphResource,
+)
 from flint.net.kex import (
     ENCRYPTED_CONNECT_TOKEN_BYTES,
     NOISE_PATTERN_IK,
@@ -96,9 +121,13 @@ from flint.net.prediction import PredictedState
 from flint.net.relay import (
     NAT_TYPE_CONE,
     NAT_TYPE_SYMMETRIC,
+    NATPunchProbe,
     NatTypeDetector,
+    PUNCH_STATE_RELAY_FALLBACK,
     RELAY_HEADER_BYTES,
     RelayForwardHeader,
+    RelayServer,
+    STUN_BINDING_REQUEST,
     STUN_BINDING_RESPONSE,
     StunMessage,
 )
@@ -109,11 +138,14 @@ from flint.net.rep_graph import (
     RepChunkAssembler,
     ReplicationGraph,
 )
+from flint.net.bitpack import BitReader, BitWriter
 from flint.net.rollback import (
     ClockPacer,
     EcsRollbackArena,
     EcsRollbackEntitySlot,
     ResyncSnapshot,
+    RollbackInput,
+    RollbackSession,
     VisualSmoother,
 )
 from flint.net.room import RoomCode, RoomDirectoryRelay, RoomSession
@@ -139,6 +171,21 @@ from flint.net.ws_transport import (
     tls13_wrap_record,
     ws_encode_frame,
 )
+from flint.physics.world import PhysicsWorld
+from flint.procedural.brep import (
+    SURFACE_PLANE,
+    brep_box,
+    brep_mirrored,
+    brep_transformed,
+)
+from flint.procedural.brep_assembly import BRepAssembly
+from flint.procedural.brush_level import BrushLevel, make_box_brush
+from flint.procedural.dxf import DxfDocument
+from flint.procedural.dxf_diff import diff_dxf_documents
+from flint.procedural.floorplan import generate_floorplan_for_footprint
+from flint.procedural.grammar_wfc import ScopeBox, eval_cga_building_facades
+from flint.procedural.layout_solver import LayoutConstraint, LayoutEntityProxy
+from flint.procedural.world_recipe import WorldRecipeGraph
 from flint.scene.sequencer import (
     SEQ_INTERP_STEP,
     SEQ_TRACK_CAMERA_CUT,
@@ -148,7 +195,17 @@ from flint.scene.sequencer import (
     SequencePlugin,
     SequenceTrack,
 )
-from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform
+from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, TransformPlugin
+from flint.text.rich_text import resolve_rich_button_prompt
+from flint.text.shaper import UseClusterGlyph, reorder_indic_sea_clusters
+from flint.text.ttf import FEAT_PREF, FEAT_RPHF
+from flint.ui.button_glyphs import (
+    ACTION_JUMP,
+    PAD_LAYOUT_SWITCH,
+    resolve_button_glyph_from_input_map,
+)
+from flint.ui.context import UiContext
+from flint.ui.hud import HudAccessibilityConfig, HudSubtitleQueue, hud_subtitles
 
 
 def _bytes_from_str(s: String) -> List[UInt8]:
@@ -817,6 +874,418 @@ def test_pillar4_gameplay_narrative_saves_and_sequencer_camera() raises:
     assert_true(abs(brain_res[unsafe_offset=0].brain.fov_deg - Float32(35.0)) < Float32(0.1))
 
 
+struct _R2DummyInput(RollbackInput):
+    var bits: UInt32
+
+    def __init__(out self):
+        self.bits = 0
+
+    def encode_bits(self, mut writer: BitWriter):
+        writer.write_u32(self.bits)
+
+    def decode_bits(mut self, mut reader: BitReader):
+        self.bits = reader.read_u32()
+
+    def same_input(self, other: Self) -> Bool:
+        return self.bits == other.bits
+
+
+def test_round2_netcode_ui_camera_cad_regressions() raises:
+    # ------------------------------------------------------------------
+    # R2-93: ReplicationGraph decode preserves rotation + wraparound ACK + NetPlugin live ReplicationGraphResource
+    # ------------------------------------------------------------------
+    var rg = ReplicationGraph(16)
+    rg.register_client(1)
+    var q_rot = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(1.25)).normalized()
+    rg.upsert_entity(42, Vec3(10.0, 2.0, -4.0), q_rot, Vec3(), UInt32(0x13))
+    var updates = rg.collect_client_updates(1, Vec3(0.0, 0.0, 0.0), Float32(100.0), 1)
+    assert_equal(len(updates[1]), 1)
+    var enc_u = ReplicationGraph.encode_updates(updates[0], 1, updates[1])
+    var dec_u = ReplicationGraph.decode_updates(enc_u)
+    assert_true(dec_u[0])
+    assert_equal(len(dec_u[3]), 1)
+    var qdot = abs(
+        dec_u[3][0].rot.x * q_rot.x
+        + dec_u[3][0].rot.y * q_rot.y
+        + dec_u[3][0].rot.z * q_rot.z
+        + dec_u[3][0].rot.w * q_rot.w
+    )
+    assert_true(qdot > Float32(0.995))
+
+    # Wraparound-safe ACK: force seq=65535 then ack seq=1 (RFC 1982: 1 > 65535)
+    rg.client_slots[0].next_seq = UInt16(65535)
+    rg.upsert_entity(42, Vec3(12.0, 2.0, -4.0), q_rot, Vec3(), UInt32(0x13))
+    var snap_wrap = rg.build_client_snapshot_chunks(1, Vec3(0.0, 0.0, 0.0), Float32(100.0), 2)
+    assert_equal(snap_wrap[1], UInt16(65535))
+    assert_true(len(rg.client_slots[0].pending_cow) >= 1)
+    rg.ack_client_seq(1, UInt16(1))
+    assert_equal(len(rg.client_slots[0].pending_cow), 0)
+
+    # Live ReplicationGraphResource wired in NetPlugin (use_replication_graph=True)
+    var rg_sim = VirtualNetSim(seed=0x2693, one_way_latency_ms=4.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var rg_srv_hub = NetHub[VirtualEndpoint](rg_sim.create_ipv4_peer(0, 9700), True)
+    var rg_srv_ep = rg_srv_hub.local_endpoint()
+    var rg_cli_hub = NetHub[VirtualEndpoint](rg_sim.create_ipv4_peer(1, 9700), False)
+    var rg_cid = rg_cli_hub.connect(rg_srv_ep)
+    assert_true(rg_cli_hub.send_unreliable(rg_cid, List[UInt8](), rg_sim.now_ms()))
+
+    var rg_srv_cfg = NetConfigResource(NET_MODE_VIRTUAL)
+    rg_srv_cfg.use_replication_graph = True
+    var rg_srv_app = EngineApp(AppConfig(worker_threads=0))
+    rg_srv_app.add_plugin(TransformPlugin())
+    rg_srv_app.insert_resource(rg_srv_cfg^)
+    rg_srv_app.add_plugin(NetPlugin())
+    rg_srv_app.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(rg_srv_hub^)
+
+    var rg_cli_cfg = NetConfigResource(NET_MODE_VIRTUAL)
+    rg_cli_cfg.use_replication_graph = True
+    var rg_cli_app = EngineApp(AppConfig(worker_threads=0))
+    rg_cli_app.add_plugin(TransformPlugin())
+    rg_cli_app.insert_resource(rg_cli_cfg^)
+    rg_cli_app.add_plugin(NetPlugin())
+    rg_cli_app.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(rg_cli_hub^)
+
+    var se = rg_srv_app.world.spawn()
+    _ = rg_srv_app.world.insert(se, LocalTransform(Vec3(5.0, 1.5, -3.0), q_rot, Vec3(1.0, 1.0, 1.0)))
+    _ = rg_srv_app.world.insert(se, GlobalTransform())
+    _ = rg_srv_app.world.insert(se, NetworkIdentityComponent(7, 0, False, 0, UInt32(0)))
+    _ = rg_srv_app.world.insert(se, ReplicationComponent())
+
+    for _ in range(16):
+        rg_srv_app.step_one_frame(Float32(1.0 / 60.0))
+        rg_sim.advance_ms(16.666)
+        rg_cli_app.step_one_frame(Float32(1.0 / 60.0))
+        rg_sim.advance_ms(16.666)
+
+    var rg_cli_rep = rg_cli_app.resources.get_ptr[NetReplicationResource]().value()
+    assert_true(rg_cli_rep[unsafe_offset=0].rg_snapshots_applied >= 1)
+    assert_true(rg_cli_rep[unsafe_offset=0].net_id_to_entity.get(7).__bool__())
+    rg_srv_app.shutdown()
+    rg_cli_app.shutdown()
+    _ = rg_sim.now_ms()
+
+    # ------------------------------------------------------------------
+    # R2-94: NetHub live in-band Noise_XX PFS + peer_client_id binding + CoopOpLog spoof rejection + zeroize
+    # ------------------------------------------------------------------
+    var pfs_sim = VirtualNetSim(seed=0x2694, one_way_latency_ms=5.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var pfs_srv = NetHub[VirtualEndpoint](pfs_sim.create_ipv4_peer(0, 9710), True)
+    var pfs_srv_ep = pfs_srv.local_endpoint()
+    var pfs_cli = NetHub[VirtualEndpoint](pfs_sim.create_ipv4_peer(1, 9710), False)
+    var srv_priv = x25519_generate_private()
+    var cli_priv = x25519_generate_private()
+    assert_true(pfs_srv.enable_noise_pfs_handshake(srv_priv, List[UInt8](), NOISE_PATTERN_XX))
+    assert_true(pfs_cli.enable_noise_pfs_handshake(cli_priv, List[UInt8](), NOISE_PATTERN_XX))
+    assert_true(pfs_cli.begin_noise_pfs_connect(pfs_srv_ep, cli_priv, UInt64(9001)))
+    for _ in range(20):
+        _ = pfs_srv.poll(pfs_sim.now_ms())
+        pfs_sim.advance_ms(10.0)
+        _ = pfs_cli.poll(pfs_sim.now_ms())
+        pfs_sim.advance_ms(10.0)
+    assert_true(pfs_cli.is_open(0))
+    assert_true(pfs_srv.is_open(0))
+    assert_equal(pfs_srv.peer_client_id(0), UInt64(9001))
+    _ = pfs_sim.now_ms()
+
+    var auth_log = CoopOpLog(1)
+    auth_log.enable_anti_cheat(enforce_capabilities=True, enforce_ownership=False, max_hlc_drift_ms=MAX_HLC_DRIFT_MS)
+    auth_log.grant_peer_caps(2, OP_CAP_SPAWN | OP_CAP_TRANSFORM)
+    auth_log.bind_peer_client_id(2, UInt64(9001))
+    var op_spoof = CoopOp(
+        HybridLogicalClock(100, 0, 99),  # mismatched peer_id
+        EDLT_OP_PATCH_TRANSFORM,
+        0,
+        UInt64(10),
+        0,
+        FIELD_MASK_TRANSFORM_ALL,
+        encode_transform_payload(Vec3(1.0, 2.0, 3.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)),
+    )
+    assert_false(auth_log.apply_remote_authenticated(op_spoof, UInt64(9001), 100))
+    assert_equal(auth_log.identity_spoof_rejected, 1)
+
+    var secret = List[UInt8](length=32, fill=UInt8(0xA5))
+    zeroize_bytes(secret)
+    var sec_sum = 0
+    for i in range(len(secret)):
+        sec_sum += Int(secret[i])
+    assert_equal(sec_sum, 0)
+
+    # ------------------------------------------------------------------
+    # R2-92: RollbackSession wired directly to EcsRollbackArena
+    # ------------------------------------------------------------------
+    var rb_peers = List[NetEndpoint]()
+    rb_peers.append(NetEndpoint.ipv4(127, 0, 0, 1, 9715))
+    rb_peers.append(NetEndpoint.ipv4(127, 0, 0, 1, 9716))
+    var rb_sess = RollbackSession[_R2DummyInput](0, rb_peers)
+    var rb_slots = List[EcsRollbackEntitySlot]()
+    rb_slots.append(
+        EcsRollbackEntitySlot(
+            entity_id=101,
+            pos=Vec3(4.0, 1.0, -2.0),
+            vel=Vec3(0.5, 0.0, 0.0),
+            rot=Quat.identity(),
+            ang_vel=Vec3(),
+            hp=Float32(100.0),
+            poise=Float32(50.0),
+            team=0,
+            state_flags=UInt32(1),
+            active=True,
+        )
+    )
+    var h0 = rb_sess.capture_ecs_frame(0, rb_slots)
+    assert_true(rb_sess.verify_remote_ecs_checksum(0, h0))
+    var resync_bytes = rb_sess.export_ecs_resync_bytes(0)
+    assert_true(len(resync_bytes) > 0)
+    var rb_slots2 = List[EcsRollbackEntitySlot]()
+    assert_true(rb_sess.restore_ecs_frame(0, rb_slots2))
+    assert_equal(len(rb_slots2), 1)
+    assert_true(abs(rb_slots2[0].pos.x - Float32(4.0)) < Float32(0.001))
+    var rb_sess2 = RollbackSession[_R2DummyInput](1, rb_peers)
+    var rb_slots3 = List[EcsRollbackEntitySlot]()
+    assert_true(rb_sess2.ingest_ecs_resync_bytes(resync_bytes, rb_slots3))
+    assert_equal(len(rb_slots3), 1)
+
+    # ------------------------------------------------------------------
+    # R2-91: RelayServer STUN dispatch + NATPunchProbe symmetric NAT immediate fallback
+    # ------------------------------------------------------------------
+    var stun_sim = VirtualNetSim(seed=0x2691, one_way_latency_ms=5.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var relay_ep = stun_sim.create_ipv4_peer(0, 9720)
+    var relay_addr = relay_ep.local_endpoint()
+    var cli_ep = stun_sim.create_ipv4_peer(1, 9721)
+    var relay_srv = RelayServer(relay_addr)
+    var stx = Array[UInt8, 12](fill=UInt8(0x33))
+    var stun_wire = StunMessage.encode_binding_request(stx)
+    assert_true(cli_ep.send_raw(relay_addr, Int(stun_wire.unsafe_ptr()), len(stun_wire)))
+    _ = len(stun_wire)
+    stun_sim.advance_ms(10.0)
+    _ = relay_srv.poll(relay_ep, stun_sim.now_ms())
+    assert_true(relay_srv.stun_responses_sent >= 1)
+
+    var probe = NATPunchProbe(1, relay_addr, 2, NetEndpoint.ipv4(203, 0, 113, 9, 9722))
+    probe.restart_probe(Float64(0.0))
+    var tx0 = Array[UInt8, 12](fill=UInt8(0x11))
+    tx0[11] = UInt8(0)
+    var tx1 = Array[UInt8, 12](fill=UInt8(0x11))
+    tx1[11] = UInt8(1)
+    var sym_r1 = StunMessage.encode_binding_response(tx0, NetEndpoint.ipv4(198, 51, 100, 1, 41000))
+    var sym_r2 = StunMessage.encode_binding_response(tx1, NetEndpoint.ipv4(198, 51, 100, 1, 42000))
+    assert_true(probe.ingest_datagram(DatagramView(relay_addr, Int(sym_r1.unsafe_ptr()), len(sym_r1)), cli_ep, Float64(10.0)))
+    assert_true(probe.ingest_datagram(DatagramView(NetEndpoint.ipv4(203, 0, 113, 8, 9720), Int(sym_r2.unsafe_ptr()), len(sym_r2)), cli_ep, Float64(20.0)))
+    _ = len(sym_r1)
+    _ = len(sym_r2)
+    assert_equal(probe.nat_detector.nat_type, NAT_TYPE_SYMMETRIC)
+    assert_equal(probe.state, PUNCH_STATE_RELAY_FALLBACK)
+    _ = stun_sim.now_ms()
+
+    # ------------------------------------------------------------------
+    # R2-95: Narrative cleared-flag no-resurrection + LZ4 v3 GameplaySaveSnapshot compression
+    # ------------------------------------------------------------------
+    var nar_r = NarrativeResource()
+    var ql_r = QuestLogComponent()
+    nar_r.set_flag("door_unlocked")
+    sync_narrative_to_quest_log(nar_r, ql_r)
+    assert_true(ql_r.has_flag("door_unlocked"))
+    ql_r.clear_flag("door_unlocked")
+    sync_quest_log_to_narrative(ql_r, nar_r)
+    assert_false(nar_r.has_flag("door_unlocked"))
+    sync_narrative_to_quest_log(nar_r, ql_r)
+    assert_false(ql_r.has_flag("door_unlocked"))
+
+    var big_snap = GameplaySaveSnapshot("lz4_world_test", tick=999)
+    for i in range(40):
+        var we = SavedWorldEntity(entity_id=1000 + i, name="TownGuard_Standard_Patrol_Unit")
+        we.pos = Vec3(Float32(i), Float32(0.0), Float32(-i))
+        we.has_combat = True
+        we.combat.hp = Float32(100.0)
+        big_snap.add_world_entity(we^)
+    var raw_blob = big_snap.serialize_blob(compress=False)
+    var lz4_blob = big_snap.serialize_blob(compress=True)
+    assert_true(len(lz4_blob) < len(raw_blob))
+    var dec_lz4 = GameplaySaveSnapshot.deserialize_blob(lz4_blob^)
+    assert_equal(dec_lz4.label, "lz4_world_test")
+    assert_equal(len(dec_lz4.world_entities), 40)
+    assert_equal(dec_lz4.world_entities[39].name, "TownGuard_Standard_Patrol_Unit")
+
+    # ------------------------------------------------------------------
+    # R2-96: CameraBrain PhysicalCameraModel optics forwarding + .flseq blend curves + VCAM_RAIL_DOLLY
+    # ------------------------------------------------------------------
+    var rail_vc = VirtualCamera(VCAM_RAIL_DOLLY, 10)
+    assert_equal(rail_vc.rig.mode, CAM_MODE_RAIL_DOLLY)
+    assert_true(eval_camera_blend_curve(Float32(0.5), CAM_BLEND_EASE_IN) < eval_camera_blend_curve(Float32(0.5), CAM_BLEND_LINEAR))
+    var brain_opt = CameraBrain()
+    var pworld = PhysicsWorld()
+    var vc_a = VirtualCamera(VCAM_FIXED, 10)
+    var lens_a = PhysicalCameraModel()
+    lens_a.focal_length_mm = Float32(35.0)
+    lens_a.fstop = Float32(2.0)
+    lens_a.iso = Float32(200.0)
+    vc_a.set_physical_lens(lens_a)
+    var vc_b = VirtualCamera(VCAM_FIXED, 20)
+    var lens_b = PhysicalCameraModel()
+    lens_b.focal_length_mm = Float32(85.0)
+    lens_b.fstop = Float32(8.0)
+    lens_b.iso = Float32(800.0)
+    vc_b.set_physical_lens(lens_b)
+    vc_b.blend_in_time = Float32(1.0)
+    vc_b.blend_curve = CAM_BLEND_LINEAR
+    _ = brain_opt.add_vcam(vc_a^)
+    brain_opt.update(pworld, Float32(0.1))
+    assert_true(brain_opt.has_physical_lens)
+    assert_true(abs(brain_opt.lens.focal_length_mm - Float32(35.0)) < Float32(0.1))
+    _ = brain_opt.add_vcam(vc_b^)
+    brain_opt.update(pworld, Float32(0.5))
+    assert_true(brain_opt.lens.focal_length_mm > Float32(45.0) and brain_opt.lens.focal_length_mm < Float32(75.0))
+
+    # ------------------------------------------------------------------
+    # R2-98 & R2-99: Typed glyph preservation, PAD_LAYOUT_SWITCH, subtitle wrap & Indic/SEA shaping tags
+    # ------------------------------------------------------------------
+    var imap = InputMap()
+    var ictx = InputContext("gameplay")
+    ictx.bind_pad_button("jump", PAD_A)
+    imap.add_context(ictx^)
+    imap.push_context("gameplay")
+    imap.active_device = INPUT_DEV_XBOX
+    var rg_sw = resolve_button_glyph_from_input_map(imap, "jump", PAD_LAYOUT_SWITCH)
+    assert_equal(rg_sw.label, "B")  # Nintendo Switch South button is B
+    var rbp = resolve_rich_button_prompt(imap, ACTION_JUMP, "", True, PAD_LAYOUT_SWITCH)
+    assert_equal(rbp[1], "B")
+
+    var uctx = UiContext()
+    uctx.pad_layout = PAD_LAYOUT_SWITCH
+    var ist = InputState()
+    uctx.begin_frame(ist, Float32(800.0), Float32(600.0), Float32(0.016), imap)
+    var preserved = uctx.action_glyphs.get("jump")
+    assert_true(Bool(preserved))
+    assert_equal(preserved.value().label, "B")
+
+    var sq = HudSubtitleQueue(3)
+    sq.push("Guide", "This is a deliberately long subtitle sentence that must wrap cleanly across multiple display lines inside a narrow HUD box.")
+    var before_prims = uctx.draw_list.count()
+    var sub_a11y = HudAccessibilityConfig()
+    _ = hud_subtitles(uctx, sq, sub_a11y, Float32(0.0), Float32(0.0), Float32(260.0), Float32(400.0))
+    assert_true(uctx.draw_list.count() > before_prims + 2)
+
+    # Indic/SEA cluster tags: Devanagari Reph + Bengali/Tamil/Myanmar support
+    var deva_in = List[UseClusterGlyph]()
+    deva_in.append(UseClusterGlyph(0x0930, 1, 0, 0))  # Ra
+    deva_in.append(UseClusterGlyph(0x094D, 2, 0, 0))  # Virama
+    deva_in.append(UseClusterGlyph(0x0915, 3, 0, 0))  # Ka
+    var deva_out = reorder_indic_sea_clusters(deva_in, "deva")
+    assert_equal(deva_out[0].codepoint, 0x0915)
+    assert_true((deva_out[1].feature_mask & FEAT_RPHF) != UInt32(0))
+
+    var taml_in = List[UseClusterGlyph]()
+    taml_in.append(UseClusterGlyph(0x0B95, 1, 0, 0))  # Tamil Ka
+    taml_in.append(UseClusterGlyph(0x0BC6, 2, 0, 0))  # Tamil E pre-base matra
+    var taml_out = reorder_indic_sea_clusters(taml_in, "taml")
+    assert_equal(taml_out[0].codepoint, 0x0BC6)
+    assert_true((taml_out[0].feature_mask & FEAT_PREF) != UInt32(0))
+
+    # ------------------------------------------------------------------
+    # R2-73: brep_transformed & brep_mirrored keep vertices_f64 + AnalyticSurface synced
+    # ------------------------------------------------------------------
+    var box_s = brep_box(Float32(2.0), Float32(2.0), Float32(2.0))
+    var t_s = brep_transformed(
+        box_s,
+        Vec3(10.0, 5.0, -3.0),
+        Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(1.5707963)),
+        Vec3(2.0, 1.0, 1.0),
+    )
+    assert_equal(len(t_s.vertices_f64), len(t_s.vertices))
+    for vi in range(len(t_s.vertices)):
+        assert_true(abs(Float32(t_s.vertices_f64[vi].x) - t_s.vertices[vi].x) < Float32(1.0e-3))
+        assert_true(abs(Float32(t_s.vertices_f64[vi].y) - t_s.vertices[vi].y) < Float32(1.0e-3))
+        assert_true(abs(Float32(t_s.vertices_f64[vi].z) - t_s.vertices[vi].z) < Float32(1.0e-3))
+    var found_plane = False
+    for fi in range(len(t_s.faces)):
+        if t_s.faces[fi].surface.kind == SURFACE_PLANE:
+            found_plane = True
+            # Plane origin must have moved near x=10, y=5, z=-3 (not stuck at origin!)
+            assert_true(abs(t_s.faces[fi].surface.origin.x - Float64(10.0)) <= Float64(2.5))
+    assert_true(found_plane)
+
+    var m_s = brep_mirrored(t_s, Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0))
+    assert_equal(len(m_s.vertices_f64), len(m_s.vertices))
+    assert_true(m_s.vertices_f64[0].x < Float64(-5.0))
+
+    var asm = BRepAssembly("precision_check")
+    var sid_box = asm.add_solid(box_s.copy())
+    _ = asm.place_instance("inst_1", sid_box, Vec3(20.0, 0.0, 0.0))
+    var ws = asm.world_solid("inst_1")
+    assert_equal(len(ws.vertices_f64), len(ws.vertices))
+    assert_true(ws.vertices_f64[0].x > Float64(18.0))
+
+    # ------------------------------------------------------------------
+    # R2-74: dxf_diff propagates ELLIPSE, SPLINE, DIMENSION, INSERT
+    # ------------------------------------------------------------------
+    var dxf_a = DxfDocument()
+    dxf_a.add_ellipse(Float32(0.0), Float32(0.0), Float32(4.0), Float32(0.0), Float32(0.5))
+    var sp_pts = List[Vec2]()
+    sp_pts.append(Vec2(0.0, 0.0))
+    sp_pts.append(Vec2(1.0, 2.0))
+    sp_pts.append(Vec2(3.0, 1.0))
+    dxf_a.add_spline(sp_pts^)
+    dxf_a.add_dimension(Float32(0.0), Float32(0.0), Float32(5.0), Float32(0.0), "5.00m")
+    dxf_a.add_insert("DOOR_STD", Float32(2.0), Float32(3.0))
+
+    var dxf_b = dxf_a.copy()
+    var diff_same = diff_dxf_documents(dxf_a, dxf_b)
+    assert_equal(diff_same.unchanged_count, 4)
+    assert_equal(diff_same.added_count, 0)
+    assert_equal(diff_same.deleted_count, 0)
+    dxf_b.entities[0].ratio = Float32(0.8)  # Mutate ELLIPSE ratio
+    var diff_chg = diff_dxf_documents(dxf_a, dxf_b)
+    assert_equal(diff_chg.unchanged_count, 3)
+    assert_equal(diff_chg.modified_count, 1)
+
+    # ------------------------------------------------------------------
+    # R2-81: WorldRecipeGraph JSON & binary round-trip preserves RecipeNodePayload
+    # ------------------------------------------------------------------
+    var wg = WorldRecipeGraph()
+    var bl = BrushLevel()
+    bl.brushes.append(make_box_brush(Vec3(0.0, 0.0, 0.0), Vec3(4.0, 2.0, 4.0)))
+    _ = wg.add_brush_level_node("dungeon_room", bl^, 101)
+    var proxies = List[LayoutEntityProxy]()
+    proxies.append(LayoutEntityProxy(1, UInt64(1), "chair_0"))
+    var cstrs = List[LayoutConstraint]()
+    cstrs.append(LayoutConstraint(0))
+    _ = wg.add_layout_solve_node("room_props", proxies^, cstrs^, 202)
+    _ = wg.add_ecology_node("taiga_forest", "boreal_taiga", 5, 128, 303)
+    _ = wg.add_urban_block_node("old_town", Float32(40.0), Float32(30.0), False, 404)
+
+    var wg_json = wg.to_json()
+    var wg_from_json = WorldRecipeGraph.from_json(wg_json)
+    assert_equal(len(wg_from_json.nodes), 4)
+    assert_true(wg_from_json.nodes[0].payload.has_brush_level)
+    assert_equal(len(wg_from_json.nodes[0].payload.brush_level.brushes), 1)
+    assert_true(wg_from_json.nodes[1].payload.has_layout)
+    assert_equal(len(wg_from_json.nodes[1].payload.layout_proxies), 1)
+    assert_equal(wg_from_json.nodes[2].payload.biome_name, "boreal_taiga")
+    assert_false(wg_from_json.nodes[3].payload.urban_include_interiors)
+
+    var bw = BlobWriter()
+    wg.write_bin(bw)
+    var br = BlobReader(bw.data.copy())
+    var wg_from_bin = WorldRecipeGraph.read_bin(br)
+    assert_equal(len(wg_from_bin.nodes), 4)
+    assert_true(wg_from_bin.nodes[0].payload.has_brush_level)
+    assert_equal(len(wg_from_bin.nodes[0].payload.brush_level.brushes), 1)
+    assert_true(wg_from_bin.nodes[1].payload.has_layout)
+    assert_equal(wg_from_bin.nodes[2].payload.biome_name, "boreal_taiga")
+    assert_false(wg_from_bin.nodes[3].payload.urban_include_interiors)
+
+    # ------------------------------------------------------------------
+    # R2-78: generate_floorplan exterior door aligned with +Z CGA front facade
+    # ------------------------------------------------------------------
+    var fp = generate_floorplan_for_footprint("r2_house", Float32(14.0), Float32(10.0), 4, 42)
+    var has_pos_z_door = False
+    for di in range(len(fp.doors)):
+        if fp.doors[di].room_b_idx == -1 and abs(fp.doors[di].y - Float32(10.0)) < Float32(0.05):
+            has_pos_z_door = True
+    assert_true(has_pos_z_door)
+    var fac = eval_cga_building_facades(ScopeBox(Vec3(0.0, 0.0, 0.0), Vec3(14.0, 9.0, 10.0), Float32(0.0)))
+    assert_true(len(fac.floorplan.doors) > 0)
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -828,4 +1297,6 @@ def main() raises:
     print("[PASS] Pillar 3: TLS 1.3 wss:// + STUN/WebRTC DTLS-SCTP + Ed25519/Noise PFS + Encrypted ConnectToken + Auto Rekey + Anti-Cheat CoopOpLog")
     test_pillar4_gameplay_narrative_saves_and_sequencer_camera()
     print("[PASS] Pillar 4: Unified Narrative/Gameplay ECS ticking + Multi-Entity World Saves + Sequencer->CameraBrain live cuts")
-    print("=== ALL FLINT v6 WAVE 3 NETCODE/CROSSPLAY/GAMEPLAY/CAMERA TESTS PASSED ===")
+    test_round2_netcode_ui_camera_cad_regressions()
+    print("[PASS] Round 2 Regressions: RepGraph rot/wrap/NetPlugin, Noise PFS/spoof, Rollback ECS, STUN/NAT, LZ4 save/flags, Optics, UI/Switch/Indic, BRep f64, DXF, WorldRecipe, Floorplan +Z")
+    print("=== ALL FLINT v6 WAVE 3 NETCODE/CROSSPLAY/GAMEPLAY/CAMERA + ROUND 2 TESTS PASSED ===")

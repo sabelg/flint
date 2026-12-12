@@ -20,6 +20,7 @@ aoTuV encoder emits:
 from std.collections import List
 from std.ffi import external_call
 from std.math import sin, cos, exp, log, floor, abs, min, max
+from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr, _ptr_u64
 
 comptime _EMPTY: Int32 = -2147483647
 comptime _PI: Float64 = 3.141592653589793
@@ -1767,6 +1768,11 @@ struct VorbisStreamCursor(Movable):
     var fd: Int
     var region_start: Int
     var region_end: Int
+    var checksums_offset: Int
+    var cached_page: Int
+    var page_buffer: List[UInt8]
+    var crc_expected: List[UInt8]
+    var crc_error: Bool
     var audio_start_offset: Int
     var file_pos: Int
     var serial: UInt32
@@ -1801,6 +1807,11 @@ struct VorbisStreamCursor(Movable):
         self.fd = -1
         self.region_start = 0
         self.region_end = 0
+        self.checksums_offset = -1
+        self.cached_page = -1
+        self.page_buffer = List[UInt8]()
+        self.crc_expected = List[UInt8](length=8, fill=0)
+        self.crc_error = False
         self.audio_start_offset = 0
         self.file_pos = 0
         self.serial = 0
@@ -1829,6 +1840,39 @@ struct VorbisStreamCursor(Movable):
         self.pcm_frames = 0
         self.pcm_read_pos = 0
 
+    def _read_verified(mut self, dst_addr: Int, count: Int, offset: Int) -> Int:
+        """Reads `[offset, offset + count)` from `self.fd`, enforcing `.flpk` 64 KiB CRC-64-ECMA
+        page checksums whenever `self.checksums_offset >= 0`."""
+        if offset < self.region_start or count <= 0 or offset > self.region_end - count:
+            return 0
+        if self.checksums_offset < 0:
+            return _vorbis_pread(self.fd, dst_addr, count, offset)
+        if len(self.page_buffer) < AUDIO_STREAM_PAGE_BYTES:
+            self.page_buffer.resize(AUDIO_STREAM_PAGE_BYTES, 0)
+        var done = 0
+        while done < count:
+            var rel = offset + done - self.region_start
+            var index = rel // AUDIO_STREAM_PAGE_BYTES
+            var base = self.region_start + index * AUDIO_STREAM_PAGE_BYTES
+            var size = min(AUDIO_STREAM_PAGE_BYTES, self.region_end - base)
+            if self.cached_page != index:
+                self.cached_page = -1
+                var exp_addr = Int(self.crc_expected.unsafe_ptr())
+                var page_addr = Int(self.page_buffer.unsafe_ptr())
+                if (
+                    _vorbis_pread(self.fd, exp_addr, 8, self.checksums_offset + index * 8) != 8
+                    or _vorbis_pread(self.fd, page_addr, size, base) != size
+                    or crc64_ecma_ptr(page_addr, size, 0) != _ptr_u64(exp_addr, 0)
+                ):
+                    self.crc_error = True
+                    return done
+                self.cached_page = index
+            var page_pos = rel % AUDIO_STREAM_PAGE_BYTES
+            var take = min(count - done, size - page_pos)
+            _ = external_call["memcpy", Int](dst_addr + done, Int(self.page_buffer.unsafe_ptr()) + page_pos, take)
+            done += take
+        return done
+
     def _refill_io(mut self) -> Bool:
         if self.io_pos > 0:
             var rem = self.io_len - self.io_pos
@@ -1841,7 +1885,7 @@ struct VorbisStreamCursor(Movable):
         var want = min(space, avail)
         if want <= 0:
             return self.io_len > 0
-        var got = _vorbis_pread(self.fd, Int(self.io_buf.unsafe_ptr()) + self.io_len, want, self.file_pos)
+        var got = self._read_verified(Int(self.io_buf.unsafe_ptr()) + self.io_len, want, self.file_pos)
         self.file_pos += got
         self.io_len += got
         return got > 0 or self.io_len > 0
@@ -1951,14 +1995,14 @@ struct VorbisStreamCursor(Movable):
                     return True
             self.io_pos = self.page_body_pos
 
-    def _scan_last_granule(self) -> Int64:
+    def _scan_last_granule(mut self) -> Int64:
         """Reads at most the final 64 KiB of the region to find the stream's exact total frame count."""
         var tail_len = min(65536, self.region_end - self.region_start)
         if tail_len < 27:
             return -1
         var tail_off = self.region_end - tail_len
         var tail = List[UInt8](length=tail_len, fill=0)
-        var got = _vorbis_pread(self.fd, Int(tail.unsafe_ptr()), tail_len, tail_off)
+        var got = self._read_verified(Int(tail.unsafe_ptr()), tail_len, tail_off)
         var best = Int64(-1)
         var p = 0
         while p + 27 <= got:
@@ -1980,12 +2024,19 @@ struct VorbisStreamCursor(Movable):
             p += 1
         return best
 
-    def open_region(mut self, fd: Int, region_start: Int, region_end: Int) -> Bool:
+    def open_region(
+        mut self, fd: Int, region_start: Int, region_end: Int, checksums_offset: Int = -1
+    ) -> Bool:
         """Initializes streaming decode from an open `fd` over `[region_start, region_end)`."""
         self.valid = False
         self.fd = fd
         self.region_start = region_start
         self.region_end = region_end
+        self.checksums_offset = checksums_offset
+        self.cached_page = -1
+        self.crc_error = False
+        if checksums_offset >= 0 and len(self.page_buffer) < AUDIO_STREAM_PAGE_BYTES:
+            self.page_buffer.resize(AUDIO_STREAM_PAGE_BYTES, 0)
         self.file_pos = region_start
         self.io_len = 0
         self.io_pos = 0
@@ -2023,7 +2074,7 @@ struct VorbisStreamCursor(Movable):
         var last_g = self._scan_last_granule()
         self.total_frames = Int(last_g) if last_g > 0 else 0
         self.pcm_buf = List[Float32](length=self.dec.bs1 * self.channels, fill=Float32(0.0))
-        self.valid = self.channels >= 1 and self.channels <= 8 and self.sample_rate > 0
+        self.valid = self.channels >= 1 and self.channels <= 8 and self.sample_rate > 0 and not self.crc_error
         return self.valid
 
     def seek_frame(mut self, target_frame: Int) -> Bool:
@@ -2046,7 +2097,9 @@ struct VorbisStreamCursor(Movable):
                     break
                 var mid = lo + (hi - lo) // 2
                 var want = min(8192, self.region_end - mid)
-                var got = _vorbis_pread(self.fd, Int(probe.unsafe_ptr()), want, mid)
+                var got = self._read_verified(Int(probe.unsafe_ptr()), want, mid)
+                if self.crc_error:
+                    return False
                 var page_off = -1
                 var page_g = Int64(-1)
                 var p = 0
@@ -2139,10 +2192,14 @@ struct VorbisStreamCursor(Movable):
         return done
 
 
-def probe_vorbis_region_fd(fd: Int, region_start: Int, region_end: Int) -> Tuple[Bool, Int, Int, Int, Int, Int]:
+def probe_vorbis_region_fd(
+    fd: Int, region_start: Int, region_end: Int, checksums_offset: Int = -1
+) -> Tuple[Bool, Int, Int, Int, Int, Int]:
     """Probes an Ogg Vorbis header + final granule from `fd` without decoding audio packets.
     Returns `(valid, channels, sample_rate, total_frames, loop_start, loop_length)`."""
     var cur = VorbisStreamCursor()
-    if not cur.open_region(fd, region_start, region_end):
+    if not cur.open_region(fd, region_start, region_end, checksums_offset):
+        return (False, 0, 0, 0, -1, -1)
+    if cur.crc_error:
         return (False, 0, 0, 0, -1, -1)
     return (True, cur.channels, cur.sample_rate, cur.total_frames, cur.loop_start, cur.loop_length)

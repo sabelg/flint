@@ -170,6 +170,7 @@ struct QuestLogComponent(SerializableComponent):
     comptime SCHEMA_VERSION: Int = 1
 
     var flags: List[String]
+    var cleared_flags: List[String]
     var counter_keys: List[String]
     var counter_vals: List[Int]
     var quest_ids: List[String]
@@ -178,6 +179,7 @@ struct QuestLogComponent(SerializableComponent):
 
     def __init__(out self):
         self.flags = List[String]()
+        self.cleared_flags = List[String]()
         self.counter_keys = List[String]()
         self.counter_vals = List[Int]()
         self.quest_ids = List[String]()
@@ -190,7 +192,17 @@ struct QuestLogComponent(SerializableComponent):
                 return True
         return False
 
+    def was_flag_cleared(self, flag: String) -> Bool:
+        for i in range(len(self.cleared_flags)):
+            if self.cleared_flags[i] == flag:
+                return True
+        return False
+
     def set_flag(mut self, flag: String):
+        for i in range(len(self.cleared_flags)):
+            if self.cleared_flags[i] == flag:
+                _ = self.cleared_flags.pop(i)
+                break
         if not self.has_flag(flag):
             self.flags.append(flag)
 
@@ -198,7 +210,9 @@ struct QuestLogComponent(SerializableComponent):
         for i in range(len(self.flags)):
             if self.flags[i] == flag:
                 _ = self.flags.pop(i)
-                return
+                break
+        if not self.was_flag_cleared(flag):
+            self.cleared_flags.append(flag)
 
     def get_counter(self, key: String) -> Int:
         for i in range(len(self.counter_keys)):

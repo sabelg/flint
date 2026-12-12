@@ -242,6 +242,11 @@ struct CameraRig(Copyable, Movable):
         """Vertical FOV from the lens' focal length and sensor height."""
         self.fov_deg = self.lens.fov_y_deg()
 
+    def set_physical_lens(mut self, lens: PhysicalCameraModel):
+        """Installs a `PhysicalCameraModel` on the rig and synchronizes vertical FOV."""
+        self.lens = lens
+        self.fov_deg = self.lens.fov_y_deg()
+
     def focus_on(mut self, world_point: Vec3):
         """Pull focus to a world point (thin-lens focus distance along the optical axis)."""
         self.lens.focus_distance_m = max(Float32(0.05), (world_point - self.world_pos).dot(self.forward()))

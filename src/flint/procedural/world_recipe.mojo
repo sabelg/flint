@@ -49,7 +49,7 @@ from flint.procedural.terrain_graph import (
 )
 from flint.procedural.geology import StrataColumn
 from flint.procedural.forest_succession import ForestSuccessionResult
-from flint.procedural.brush_level import BrushLevel
+from flint.procedural.brush_level import BrushLevel, BrushPlane, BrushSolid
 from flint.procedural.layout_solver import (
     LayoutArrangement,
     LayoutConstraint,
@@ -81,6 +81,7 @@ comptime RECIPE_OP_URBAN_BLOCK: Int = 10
 
 comptime RECIPE_BLOB_TAG: UInt32 = fourcc("WRCP")
 comptime RECIPE_BLOB_VERSION: Int = 1
+comptime RECIPE_BLOB_VERSION_V2: Int = 2  # Includes per-node RecipeNodePayload serialization
 
 
 @always_inline
@@ -1009,7 +1010,59 @@ struct WorldRecipeGraph(Copyable, Movable):
                 out += ',"min":' + String(Float64(p.min_val))
                 out += ',"max":' + String(Float64(p.max_val))
                 out += ',"step":' + String(Float64(p.step)) + "}"
-            out += "]}"
+            # Serialize typed RecipeNodePayload (brush_level, layout proxies/constraints, biome/strata/urban flags)
+            ref pl = nd.payload
+            out += '],"payload":{"has_brush_level":' + ("true" if pl.has_brush_level else "false")
+            out += ',"biome_name":' + _escape_json_str(pl.biome_name)
+            out += ',"strata_volcanic":' + ("true" if pl.strata_volcanic else "false")
+            out += ',"urban_include_interiors":' + ("true" if pl.urban_include_interiors else "false")
+            out += ',"has_layout":' + ("true" if pl.has_layout else "false")
+            if pl.has_brush_level:
+                out += ',"brush_level":{"name":' + _escape_json_str(pl.brush_level.name) + ',"brushes":['
+                for bi in range(len(pl.brush_level.brushes)):
+                    if bi > 0:
+                        out += ","
+                    ref br = pl.brush_level.brushes[bi]
+                    out += '{"brush_id":' + String(br.brush_id)
+                    out += ',"entity_class":' + _escape_json_str(br.entity_class)
+                    out += ',"color":' + String(Int(br.color))
+                    out += ',"is_solid":' + ("true" if br.is_solid else "false")
+                    out += ',"planes":['
+                    for pi in range(len(br.planes)):
+                        if pi > 0:
+                            out += ","
+                        ref bpl = br.planes[pi]
+                        out += '{"normal":' + _v3j(bpl.normal) + ',"dist":' + String(Float64(bpl.dist)) + ',"material":' + _escape_json_str(bpl.material) + "}"
+                    out += "]}"
+                out += "]}"
+            if pl.has_layout:
+                out += ',"layout_proxies":['
+                for lpi in range(len(pl.layout_proxies)):
+                    if lpi > 0:
+                        out += ","
+                    ref lp = pl.layout_proxies[lpi]
+                    out += '{"entity_id":' + String(lp.entity_id)
+                    out += ',"name":' + _escape_json_str(lp.name)
+                    out += ',"pos":' + _v3j(lp.position)
+                    out += ',"half_extents":' + _v3j(lp.local_half_extents)
+                    out += ',"scale":' + _v3j(lp.scale)
+                    out += ',"movable":' + ("true" if lp.movable else "false") + "}"
+                out += '],"layout_constraints":['
+                for lci in range(len(pl.layout_constraints)):
+                    if lci > 0:
+                        out += ","
+                    ref lc = pl.layout_constraints[lci]
+                    out += '{"kind":' + String(lc.kind)
+                    out += ',"subject":' + String(lc.subject_entity_id)
+                    out += ',"target":' + String(lc.target_entity_id)
+                    out += ',"target_pos":' + _v3j(lc.target_pos)
+                    out += ',"has_target_pos":' + ("true" if lc.has_target_pos else "false")
+                    out += ',"min_m":' + String(Float64(lc.min_m))
+                    out += ',"max_m":' + String(Float64(lc.max_m))
+                    out += ',"margin_m":' + String(Float64(lc.margin_m))
+                    out += ',"face":' + String(lc.face) + "}"
+                out += "]"
+            out += "}}"
 
         # Serialize SplineNetworkGraph
         out += '],"splines":['
@@ -1160,6 +1213,63 @@ struct WorldRecipeGraph(Copyable, Movable):
                 var pstep = Float32(doc.number(doc.object_get(po, "step"), 0.0))
                 if pname.byte_length() > 0:
                     nd.params.append(RecipeParam.make(pname, pval, pmin, pmax, pstep))
+            # Restore typed RecipeNodePayload when present
+            var pl_obj = doc.object_get(n_obj, "payload")
+            if pl_obj >= 0:
+                nd.payload.has_brush_level = doc.boolean(doc.object_get(pl_obj, "has_brush_level"), False)
+                nd.payload.biome_name = doc.text(doc.object_get(pl_obj, "biome_name"), "temperate")
+                nd.payload.strata_volcanic = doc.boolean(doc.object_get(pl_obj, "strata_volcanic"), False)
+                nd.payload.urban_include_interiors = doc.boolean(doc.object_get(pl_obj, "urban_include_interiors"), True)
+                nd.payload.has_layout = doc.boolean(doc.object_get(pl_obj, "has_layout"), False)
+                var bl_obj = doc.object_get(pl_obj, "brush_level")
+                if nd.payload.has_brush_level and bl_obj >= 0:
+                    var bl = BrushLevel(doc.text(doc.object_get(bl_obj, "name"), "node_brush"))
+                    var br_arr = doc.object_get(bl_obj, "brushes")
+                    for bi in range(doc.array_size(br_arr)):
+                        var bro = doc.at(br_arr, bi)
+                        var bs = BrushSolid(
+                            brush_id=doc.integer(doc.object_get(bro, "brush_id"), bi),
+                            entity_class=doc.text(doc.object_get(bro, "entity_class"), "worldspawn"),
+                            color=UInt32(doc.integer(doc.object_get(bro, "color"), Int(0xFFD2CCC0))),
+                            is_solid=doc.boolean(doc.object_get(bro, "is_solid"), True),
+                        )
+                        var bp_arr = doc.object_get(bro, "planes")
+                        for pi in range(doc.array_size(bp_arr)):
+                            var bpo = doc.at(bp_arr, pi)
+                            var bn = _read_v3(doc, doc.object_get(bpo, "normal"), Vec3(0.0, 1.0, 0.0))
+                            var bd = Float32(doc.number(doc.object_get(bpo, "dist"), 0.0))
+                            var bm = doc.text(doc.object_get(bpo, "material"), "stone")
+                            bs.planes.append(BrushPlane(bn, bd, bm))
+                        bl.brushes.append(bs^)
+                    nd.payload.brush_level = bl^
+                var lp_arr = doc.object_get(pl_obj, "layout_proxies")
+                if nd.payload.has_layout and lp_arr >= 0:
+                    for lpi in range(doc.array_size(lp_arr)):
+                        var lpo = doc.at(lp_arr, lpi)
+                        nd.payload.layout_proxies.append(
+                            LayoutEntityProxy(
+                                entity_id=doc.integer(doc.object_get(lpo, "entity_id"), lpi),
+                                name=doc.text(doc.object_get(lpo, "name"), ""),
+                                position=_read_v3(doc, doc.object_get(lpo, "pos")),
+                                scale=_read_v3(doc, doc.object_get(lpo, "scale"), Vec3(1.0, 1.0, 1.0)),
+                                local_half_extents=_read_v3(doc, doc.object_get(lpo, "half_extents"), Vec3(0.5, 0.5, 0.5)),
+                                movable=doc.boolean(doc.object_get(lpo, "movable"), False),
+                            )
+                        )
+                var lc_arr = doc.object_get(pl_obj, "layout_constraints")
+                if nd.payload.has_layout and lc_arr >= 0:
+                    for lci in range(doc.array_size(lc_arr)):
+                        var lco = doc.at(lc_arr, lci)
+                        var lc = LayoutConstraint(doc.integer(doc.object_get(lco, "kind"), 0))
+                        lc.subject_entity_id = doc.integer(doc.object_get(lco, "subject"), -1)
+                        lc.target_entity_id = doc.integer(doc.object_get(lco, "target"), -1)
+                        lc.target_pos = _read_v3(doc, doc.object_get(lco, "target_pos"))
+                        lc.has_target_pos = doc.boolean(doc.object_get(lco, "has_target_pos"), False)
+                        lc.min_m = Float32(doc.number(doc.object_get(lco, "min_m"), 0.0))
+                        lc.max_m = Float32(doc.number(doc.object_get(lco, "max_m"), 100.0))
+                        lc.margin_m = Float32(doc.number(doc.object_get(lco, "margin_m"), 0.0))
+                        lc.face = doc.integer(doc.object_get(lco, "face"), 0)
+                        nd.payload.layout_constraints.append(lc^)
             g.nodes.append(nd^)
 
         # Restore SplineNetworkGraph
@@ -1299,7 +1409,7 @@ struct WorldRecipeGraph(Copyable, Movable):
         return g^
 
     def write_bin(self, mut out: BlobWriter):
-        out.begin(RECIPE_BLOB_TAG, RECIPE_BLOB_VERSION)
+        out.begin(RECIPE_BLOB_TAG, RECIPE_BLOB_VERSION_V2)
         out.integer(len(self.nodes))
         for i in range(len(self.nodes)):
             ref nd = self.nodes[i]
@@ -1320,6 +1430,50 @@ struct WorldRecipeGraph(Copyable, Movable):
                 out.f32(p.min_val)
                 out.f32(p.max_val)
                 out.f32(p.step)
+            # Per-node RecipeNodePayload (v2)
+            ref pl = nd.payload
+            out.boolean(pl.has_brush_level)
+            out.text(pl.biome_name)
+            out.boolean(pl.strata_volcanic)
+            out.boolean(pl.urban_include_interiors)
+            out.boolean(pl.has_layout)
+            if pl.has_brush_level:
+                out.text(pl.brush_level.name)
+                out.integer(len(pl.brush_level.brushes))
+                for bi in range(len(pl.brush_level.brushes)):
+                    ref br = pl.brush_level.brushes[bi]
+                    out.integer(br.brush_id)
+                    out.text(br.entity_class)
+                    out.u32(br.color)
+                    out.boolean(br.is_solid)
+                    out.integer(len(br.planes))
+                    for pi in range(len(br.planes)):
+                        ref bpl = br.planes[pi]
+                        out.vec3(bpl.normal)
+                        out.f32(bpl.dist)
+                        out.text(bpl.material)
+            if pl.has_layout:
+                out.integer(len(pl.layout_proxies))
+                for lpi in range(len(pl.layout_proxies)):
+                    ref lp = pl.layout_proxies[lpi]
+                    out.integer(lp.entity_id)
+                    out.text(lp.name)
+                    out.vec3(lp.position)
+                    out.vec3(lp.local_half_extents)
+                    out.vec3(lp.scale)
+                    out.boolean(lp.movable)
+                out.integer(len(pl.layout_constraints))
+                for lci in range(len(pl.layout_constraints)):
+                    ref lc = pl.layout_constraints[lci]
+                    out.integer(lc.kind)
+                    out.integer(lc.subject_entity_id)
+                    out.integer(lc.target_entity_id)
+                    out.vec3(lc.target_pos)
+                    out.boolean(lc.has_target_pos)
+                    out.f32(lc.min_m)
+                    out.f32(lc.max_m)
+                    out.f32(lc.margin_m)
+                    out.integer(lc.face)
 
         # Lossless binary tail: salt, splines, sdf_graph, biome_layers, wfc_tileset
         out.u64(self.extra_content_salt)
@@ -1407,7 +1561,7 @@ struct WorldRecipeGraph(Copyable, Movable):
 
     @staticmethod
     def read_bin(mut reader: BlobReader) raises -> Self:
-        _ = reader.enter(RECIPE_BLOB_TAG, RECIPE_BLOB_VERSION)
+        var blob_ver = reader.enter(RECIPE_BLOB_TAG, RECIPE_BLOB_VERSION_V2)
         var g = Self()
         var n_nodes = reader.integer()
         for _ in range(max(0, n_nodes)):
@@ -1430,6 +1584,60 @@ struct WorldRecipeGraph(Copyable, Movable):
                 var pmax = reader.f32()
                 var pstep = reader.f32()
                 nd.params.append(RecipeParam.make(pname, pv, pmin, pmax, pstep))
+            if blob_ver >= RECIPE_BLOB_VERSION_V2:
+                nd.payload.has_brush_level = reader.boolean()
+                nd.payload.biome_name = reader.text()
+                nd.payload.strata_volcanic = reader.boolean()
+                nd.payload.urban_include_interiors = reader.boolean()
+                nd.payload.has_layout = reader.boolean()
+                if nd.payload.has_brush_level:
+                    var bl = BrushLevel(reader.text())
+                    var n_br = reader.integer()
+                    for _ in range(max(0, n_br)):
+                        var bid = reader.integer()
+                        var ecls = reader.text()
+                        var bcol = reader.u32()
+                        var bsol = reader.boolean()
+                        var bs = BrushSolid(bid, ecls, bcol, bsol)
+                        var n_pl = reader.integer()
+                        for _ in range(max(0, n_pl)):
+                            var bn = reader.vec3()
+                            var bd = reader.f32()
+                            var bm = reader.text()
+                            bs.planes.append(BrushPlane(bn, bd, bm))
+                        bl.brushes.append(bs^)
+                    nd.payload.brush_level = bl^
+                if nd.payload.has_layout:
+                    var n_lp = reader.integer()
+                    for _ in range(max(0, n_lp)):
+                        var eid = reader.integer()
+                        var lname = reader.text()
+                        var lpos = reader.vec3()
+                        var lhe = reader.vec3()
+                        var lsc = reader.vec3()
+                        var lmov = reader.boolean()
+                        nd.payload.layout_proxies.append(
+                            LayoutEntityProxy(
+                                entity_id=eid,
+                                name=lname,
+                                position=lpos,
+                                scale=lsc,
+                                local_half_extents=lhe,
+                                movable=lmov,
+                            )
+                        )
+                    var n_lc = reader.integer()
+                    for _ in range(max(0, n_lc)):
+                        var lc = LayoutConstraint(reader.integer())
+                        lc.subject_entity_id = reader.integer()
+                        lc.target_entity_id = reader.integer()
+                        lc.target_pos = reader.vec3()
+                        lc.has_target_pos = reader.boolean()
+                        lc.min_m = reader.f32()
+                        lc.max_m = reader.f32()
+                        lc.margin_m = reader.f32()
+                        lc.face = reader.integer()
+                        nd.payload.layout_constraints.append(lc^)
             g.nodes.append(nd^)
 
         if reader.remaining() >= 16:

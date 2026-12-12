@@ -1328,8 +1328,27 @@ struct NoiseHandshakeState(Movable):
         var okm = hkdf_sha256(self.ck, List[UInt8](), List[UInt8](), 64)
         var k1 = _aead_key_from_slice(okm, 0)
         var k2 = _aead_key_from_slice(okm, 32)
+        zeroize_bytes(okm)
         zeroize_bytes(self.e_priv)
         zeroize_bytes(self.ck)
+        zeroize_key(self.k)
         if self.is_initiator:
             return (k1, k2)
         return (k2, k1)
+
+    def zeroize_secrets(mut self):
+        """Explicitly wipes all static, ephemeral, Ed25519, chaining, and AEAD secrets."""
+        zeroize_bytes(self.s_priv)
+        zeroize_bytes(self.e_priv)
+        zeroize_bytes(self.ed_seed)
+        zeroize_bytes(self.ck)
+        zeroize_bytes(self.h)
+        zeroize_key(self.k)
+
+    def __deinit__(deinit self):
+        zeroize_bytes(self.s_priv)
+        zeroize_bytes(self.e_priv)
+        zeroize_bytes(self.ed_seed)
+        zeroize_bytes(self.ck)
+        zeroize_bytes(self.h)
+        zeroize_key(self.k)

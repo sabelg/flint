@@ -14,7 +14,7 @@ from std.collections import List
 from std.math import isfinite, max, min
 from flint.core.math import Quat, Vec3
 from flint.ecs.world import Component, STORAGE_TABLE, comp_hash64
-from flint.core.lz4 import hash_list
+from flint.core.lz4 import hash_list, lz4_pack, lz4_unpack
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.scene.transform_hierarchy import SerializableComponent
 from flint.scene.scene import ComponentRegistry
@@ -37,6 +37,7 @@ comptime EQUIP_SLOT_COUNT: Int = 4
 comptime SAVE_BLOB_TAG: UInt32 = fourcc("FSAV")
 comptime SAVE_BLOB_VERSION: Int = 1
 comptime SAVE_BLOB_VERSION_V2: Int = 2
+comptime SAVE_BLOB_VERSION_V3: Int = 3  # LZ4-compressed payload via lz4_pack/lz4_unpack
 comptime SAVE_META_TAG: UInt32 = fourcc("SMET")
 comptime SAVE_PAYLOAD_TAG: UInt32 = fourcc("SPAY")
 comptime SAVE_WORLD_ENT_TAG: UInt32 = fourcc("SWEN")
@@ -439,7 +440,7 @@ struct GameplaySaveSnapshot(Copyable, Movable):
     def add_world_entity(mut self, var ent: SavedWorldEntity):
         self.world_entities.append(ent^)
 
-    def serialize_blob(self) -> List[UInt8]:
+    def serialize_blob(self, compress: Bool = True) -> List[UInt8]:
         # Encode inner payload first so we can stamp its exact hash_list checksum
         var write_ver = (
             SAVE_BLOB_VERSION_V2
@@ -503,36 +504,44 @@ struct GameplaySaveSnapshot(Copyable, Movable):
 
         pay.end()
 
-        var checksum = hash_list(pay.data)
+        var stored = lz4_pack(pay.data) if compress else pay.data.copy()
+        var outer_ver = SAVE_BLOB_VERSION_V3 if compress else write_ver
+        var checksum = hash_list(stored)
 
         var outer = BlobWriter()
-        outer.begin(SAVE_BLOB_TAG, write_ver)
-        outer.begin(SAVE_META_TAG, write_ver)
+        outer.begin(SAVE_BLOB_TAG, outer_ver)
+        outer.begin(SAVE_META_TAG, outer_ver)
         outer.u64(checksum)
-        outer.integer(len(pay.data))
+        outer.integer(len(stored))
         outer.end()
-        for i in range(len(pay.data)):
-            outer.u8(pay.data[i])
+        for i in range(len(stored)):
+            outer.u8(stored[i])
         outer.end()
         return outer.data.copy()
 
     @staticmethod
     def deserialize_blob(var bytes: List[UInt8]) raises -> Self:
         var reader = BlobReader(bytes^)
-        var outer_ver = reader.enter(SAVE_BLOB_TAG, SAVE_BLOB_VERSION_V2)
-        _ = reader.enter(SAVE_META_TAG, SAVE_BLOB_VERSION_V2)
+        var outer_ver = reader.enter(SAVE_BLOB_TAG, SAVE_BLOB_VERSION_V3)
+        _ = reader.enter(SAVE_META_TAG, SAVE_BLOB_VERSION_V3)
         var expected_checksum = reader.u64()
         var payload_len = reader.integer()
         reader.leave()
 
         if payload_len <= 0 or reader.offset + payload_len > reader.limit():
             raise Error("Corrupt save blob payload length")
-        var pay_bytes = List[UInt8](capacity=payload_len)
+        var stored_bytes = List[UInt8](capacity=payload_len)
         for i in range(payload_len):
-            pay_bytes.append(reader.data[reader.offset + i])
-        var actual_checksum = hash_list(pay_bytes)
+            stored_bytes.append(reader.data[reader.offset + i])
+        var actual_checksum = hash_list(stored_bytes)
         if actual_checksum != expected_checksum:
             raise Error("Save blob checksum mismatch")
+
+        var pay_bytes = (
+            lz4_unpack(stored_bytes) if outer_ver >= SAVE_BLOB_VERSION_V3 else stored_bytes^
+        )
+        if len(pay_bytes) == 0:
+            raise Error("Failed to LZ4-decompress save blob payload")
 
         var pr = BlobReader(pay_bytes^)
         var pay_ver = pr.enter(SAVE_PAYLOAD_TAG, SAVE_BLOB_VERSION_V2)

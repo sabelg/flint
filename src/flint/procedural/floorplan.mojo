@@ -814,8 +814,12 @@ def _subdivide_wing_bsp(
     _subdivide_wing_bsp(spec, entries, right_ids, rx + lw, ry, rw - lw, rh, corridor_y, corridor_idx, on_south_wing, seed + 31)
 
 
-def generate_floorplan(program: FloorplanProgram, seed: Int = 42) -> FloorplanSpec:
-    """Generates a validated, 100%-reachable, door-carved `FloorplanSpec` from an architectural program."""
+def generate_floorplan(
+    program: FloorplanProgram, seed: Int = 42, front_entry_pos_z: Bool = True
+) -> FloorplanSpec:
+    """Generates a validated, 100%-reachable, door-carved `FloorplanSpec` from an architectural program.
+    When `front_entry_pos_z=True` (default), places the primary street exterior entrance centered on
+    `y = fh` (`+Z` after footprint centering) so it aligns with `eval_cga_building_facades` canopies."""
     var fw = max(Float32(6.0), program.footprint_w_m)
     var fh = max(Float32(6.0), program.footprint_h_m)
     var cw = min(fh * Float32(0.32), max(Float32(1.8), program.corridor_width_m))
@@ -850,33 +854,59 @@ def generate_floorplan(program: FloorplanProgram, seed: Int = 42) -> FloorplanSp
             north_a += entries[i].target_area_m2
 
     if len(north_ids) == 0:
-        # Single-loaded corridor on the south edge (y = 0)
         var corr_idx = 0
-        spec.rooms.append(
-            FloorplanRoom("C1", "Entry Corridor", "circulation", Float32(0.0), Float32(0.0), fw, cw, fw * cw, True, True)
-        )
-        # Exterior street entrance centered on y = 0
-        spec.doors.append(FloorplanDoor(corr_idx, -1, fw * Float32(0.5), Float32(0.0), Float32(1.4), True))
-        _subdivide_wing_bsp(spec, entries, south_ids, Float32(0.0), cw, fw, fh - cw, cw, corr_idx, False, seed)
+        if front_entry_pos_z:
+            # Single-loaded corridor on the +Z front edge (y = fh - cw) with centered +Z exterior door
+            spec.rooms.append(
+                FloorplanRoom("C1", "Entry Corridor", "circulation", Float32(0.0), fh - cw, fw, cw, fw * cw, True, True)
+            )
+            spec.doors.append(FloorplanDoor(corr_idx, -1, fw * Float32(0.5), fh, Float32(1.4), True))
+            _subdivide_wing_bsp(spec, entries, south_ids, Float32(0.0), Float32(0.0), fw, fh - cw, fh - cw, corr_idx, True, seed)
+        else:
+            # Single-loaded corridor on the south edge (y = 0)
+            spec.rooms.append(
+                FloorplanRoom("C1", "Entry Corridor", "circulation", Float32(0.0), Float32(0.0), fw, cw, fw * cw, True, True)
+            )
+            spec.doors.append(FloorplanDoor(corr_idx, -1, fw * Float32(0.5), Float32(0.0), Float32(1.4), True))
+            _subdivide_wing_bsp(spec, entries, south_ids, Float32(0.0), cw, fw, fh - cw, cw, corr_idx, False, seed)
         return spec^
 
-    # Double-loaded central spine corridor with a front entry vestibule connecting to the street (`y = 0`)
+    # Double-loaded central spine corridor
     var wing_h_avail = max(Float32(2.0), fh - cw)
     var s_frac = max(Float32(0.32), min(Float32(0.68), south_a / max(Float32(1.0), south_a + north_a)))
     var south_h = wing_h_avail * s_frac
     var north_h = wing_h_avail - south_h
     var corr_y = south_h
 
-    # Reserve a clean central entry lobby slice in the south wing if wide enough, otherwise enter corridor at x=0
     var corr_idx = 0
     spec.rooms.append(
         FloorplanRoom("C1", "Main Corridor", "circulation", Float32(0.0), corr_y, fw, cw, fw * cw, True, True)
     )
-    # Exterior street-facing door on the corridor's west facade (`x = 0`) + secondary east exit (`x = fw`)
-    spec.doors.append(FloorplanDoor(corr_idx, -1, Float32(0.0), corr_y + cw * Float32(0.5), min(Float32(1.4), cw * Float32(0.7)), False))
 
     _subdivide_wing_bsp(spec, entries, south_ids, Float32(0.0), Float32(0.0), fw, south_h, corr_y, corr_idx, True, seed + 5)
     _subdivide_wing_bsp(spec, entries, north_ids, Float32(0.0), corr_y + cw, fw, north_h, corr_y + cw, corr_idx, False, seed + 19)
+
+    if front_entry_pos_z:
+        # Place primary street exterior entrance centered on y = fh (+Z) aligned with CGA facade entry canopy
+        var front_x = fw * Float32(0.5)
+        var front_room = -1
+        for ri in range(len(spec.rooms)):
+            ref rm = spec.rooms[ri]
+            if abs((rm.y + rm.h) - fh) < Float32(0.05) and front_x >= rm.x - Float32(0.05) and front_x <= rm.x + rm.w + Float32(0.05):
+                front_room = ri
+                break
+        if front_room >= 0:
+            var rm_w = spec.rooms[front_room].w
+            var door_w = min(Float32(1.4), max(Float32(0.9), rm_w * Float32(0.45)))
+            var door_x = max(
+                spec.rooms[front_room].x + door_w * Float32(0.5) + Float32(0.15),
+                min(spec.rooms[front_room].x + rm_w - door_w * Float32(0.5) - Float32(0.15), front_x),
+            )
+            spec.doors.append(FloorplanDoor(front_room, -1, door_x, fh, door_w, True))
+        else:
+            spec.doors.append(FloorplanDoor(corr_idx, -1, Float32(0.0), corr_y + cw * Float32(0.5), min(Float32(1.4), cw * Float32(0.7)), False))
+    else:
+        spec.doors.append(FloorplanDoor(corr_idx, -1, Float32(0.0), corr_y + cw * Float32(0.5), min(Float32(1.4), cw * Float32(0.7)), False))
     return spec^
 
 
@@ -887,6 +917,7 @@ def generate_floorplan_for_footprint(
     wall_height_m: Float32 = Float32(3.2),
     room_count: Int = 5,
     seed: Int = 42,
+    front_entry_pos_z: Bool = True,
 ) -> FloorplanSpec:
     """Convenience generator creating a balanced multi-room `FloorplanSpec` fitting `(width_m x depth_m)`."""
     var prog = FloorplanProgram(name, width_m, depth_m, wall_height_m, Float32(0.20), min(Float32(2.2), depth_m * Float32(0.24)))
@@ -897,5 +928,5 @@ def generate_floorplan_for_footprint(
         var jitter = Float32(0.75) + _gen_hash01(seed, i * 29 + 3) * Float32(0.55)
         var zone = "public" if i == 0 else ("production" if (i % 3 == 1) else ("office" if (i % 3 == 2) else "service"))
         prog.rooms.append(RoomProgramEntry("Room " + String(i + 1), zone, base_a * jitter))
-    return generate_floorplan(prog, seed)
+    return generate_floorplan(prog, seed, front_entry_pos_z)
 

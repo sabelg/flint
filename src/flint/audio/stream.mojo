@@ -358,6 +358,8 @@ struct _StreamProducer(Movable):
     var format: Int
     var channels: Int
     var total_frames: Int
+    var loop_start: Int
+    var loop_length: Int
     var data_offset: Int
     var block_align: Int
     var file_bytes: Int
@@ -379,6 +381,8 @@ struct _StreamProducer(Movable):
         self.format = STREAM_FMT_NONE
         self.channels = 0
         self.total_frames = 0
+        self.loop_start = -1
+        self.loop_length = -1
         self.data_offset = 0
         self.block_align = 0
         self.file_bytes = 0
@@ -502,6 +506,8 @@ struct AudioStreamPool(Movable):
         p.channels = info.channels
         p.ring_channels = rch
         p.total_frames = info.total_frames
+        p.loop_start = info.loop_start
+        p.loop_length = info.loop_length
         p.data_offset = info.data_offset
         p.block_align = info.block_align
         p.file_bytes = info.file_bytes
@@ -518,7 +524,7 @@ struct AudioStreamPool(Movable):
             if len(p.byte_buf) < need:
                 p.byte_buf.resize(need, 0)
         elif info.format == STREAM_FMT_VORBIS:
-            if not p.vorbis_cursor.open_region(fd, info.region_start, info.file_bytes):
+            if not p.vorbis_cursor.open_region(fd, info.region_start, info.file_bytes, info.checksums_offset):
                 close_fd(fd)
                 p.fd = -1
                 stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_FREE)
@@ -600,12 +606,27 @@ struct AudioStreamPool(Movable):
         if ring == 0:
             return False
         var produced = 0
+        var l_start = self.producers[ch].loop_start
+        var l_len = self.producers[ch].loop_length
+        var has_subloop = looping and l_start >= 0 and l_len > 0 and l_start + l_len <= total
+        var l_end = l_start + l_len if has_subloop else total
         while produced < n:
             var s = wp + produced
-            var f = s % total if looping else s
+            var f: Int
+            var end_frame: Int
+            if has_subloop:
+                if s < l_start:
+                    f = s
+                    end_frame = l_end
+                else:
+                    f = l_start + ((s - l_start) % l_len)
+                    end_frame = l_end
+            else:
+                f = s % total if looping else s
+                end_frame = total
             if f >= total:
                 break
-            var run = min(n - produced, total - f)
+            var run = min(n - produced, max(1, end_frame - f))
             var got: Int
             if fmt == STREAM_FMT_WAV16:
                 got = self._produce_wav(ch, ring, s, f, run)

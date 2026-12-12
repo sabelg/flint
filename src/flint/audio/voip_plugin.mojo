@@ -228,6 +228,17 @@ struct VoipRuntimeResource(Resource, Movable):
         """Feeds loudspeaker playback reference into `NlmsEchoCanceller`."""
         self.last_far_ref = ref_pcm.copy()
 
+    def pull_far_end_reference(mut self, server: AudioServer) -> Int:
+        """Taps `AudioServer`'s mixed stereo output (16 kHz mono far-end ring) into `set_far_end_reference`."""
+        var avail = server.far_end_reference_available()
+        if avail <= 0:
+            return 0
+        var ref_buf = List[Int16](capacity=self.frame_samples)
+        var got = server.read_far_end_reference(ref_buf, self.frame_samples)
+        if got > 0:
+            self.set_far_end_reference(ref_buf)
+        return got
+
     def capture_and_encode(
         mut self,
         local_pos: Vec3 = Vec3(),
@@ -539,6 +550,7 @@ def voip_sync_system(
         dt = ft_opt.value()[unsafe_offset=0].delta_seconds
     ref rt = rt_opt.value()[unsafe_offset=0]
     ref srv = srv_opt.value()[unsafe_offset=0]
+    _ = rt.pull_far_end_reference(srv)
     if rt.auto_capture and rt.capture.is_open():
         var local_pos = Vec3()
         var l_mask = world.bit_for[AudioListenerComponent]().union(world.bit_for[GlobalTransform]())

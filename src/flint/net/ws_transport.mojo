@@ -581,7 +581,7 @@ def ws_endpoint_for_conn(conn_id: Int) -> NetEndpoint:
     )
 
 
-struct _WsConnSlot(Copyable, Movable):
+struct _WsConnSlot(Movable):
     var active: Bool
     var is_virtual: Bool
     var fd: Int
@@ -595,6 +595,9 @@ struct _WsConnSlot(Copyable, Movable):
     var frag_active: Bool
     var frag_opcode: UInt8
     var frag_buf: List[UInt8]
+    var tls_session: Tls13Session
+    var tls_handshake_done: Bool
+    var tls_raw_rx: List[UInt8]
 
     def __init__(out self):
         self.active = False
@@ -610,6 +613,9 @@ struct _WsConnSlot(Copyable, Movable):
         self.frag_active = False
         self.frag_opcode = 0
         self.frag_buf = List[UInt8]()
+        self.tls_session = Tls13Session(is_server=True)
+        self.tls_handshake_done = False
+        self.tls_raw_rx = List[UInt8]()
 
 
 def _erase_prefix(mut buf: List[UInt8], n: Int):
@@ -762,7 +768,7 @@ struct WsTransport(NetTransport):
         self.conns[slot].frag_buf.clear()
         self.conns[slot].text_inbox.clear()
 
-    def _append_tx(mut self, slot: Int, data: List[UInt8]) -> Bool:
+    def _append_tx_raw(mut self, slot: Int, data: List[UInt8]) -> Bool:
         if slot < 0 or slot >= len(self.conns) or not self.conns[slot].active:
             return False
         if len(data) > WS_MAX_TX_BUF_BYTES:
@@ -779,9 +785,78 @@ struct WsTransport(NetTransport):
             self.conns[slot].tx_buf.append(data[i])
         return True
 
+    def _append_tx(mut self, slot: Int, data: List[UInt8]) -> Bool:
+        if slot < 0 or slot >= len(self.conns) or not self.conns[slot].active:
+            return False
+        if self.tls_enabled and self.conns[slot].tls_handshake_done:
+            var wrapped = tls13_wrap_record(
+                self.conns[slot].tls_session, TLS_CONTENT_APPLICATION_DATA, data
+            )
+            return self._append_tx_raw(slot, wrapped)
+        return self._append_tx_raw(slot, data)
+
+    def _pump_tls_rx(mut self, slot: Int) -> Bool:
+        """Processes TLS 1.3 handshake (`0x16`) and decrypts `0x17` records from `tls_raw_rx` into `rx_buf`."""
+        if not self.tls_enabled:
+            return True
+        # Move any newly arrived wire bytes into tls_raw_rx when TLS mode is enabled
+        while len(self.conns[slot].tls_raw_rx) >= 5:
+            var rec_type = self.conns[slot].tls_raw_rx[0]
+            var rec_len = Int(_tls_get_u16_be(self.conns[slot].tls_raw_rx, 3))
+            var total_len = 5 + rec_len
+            if total_len > len(self.conns[slot].tls_raw_rx):
+                break
+            var rec = List[UInt8](capacity=total_len)
+            for k in range(total_len):
+                rec.append(self.conns[slot].tls_raw_rx[k])
+            _erase_prefix(self.conns[slot].tls_raw_rx, total_len)
+            if not self.conns[slot].tls_handshake_done:
+                if rec_type != TLS_CONTENT_HANDSHAKE:
+                    self.protocol_errors += 1
+                    self._close_conn(slot)
+                    return False
+                var sh = tls13_build_server_hello(self.conns[slot].tls_session, rec)
+                if not sh[0]:
+                    self.protocol_errors += 1
+                    self._close_conn(slot)
+                    return False
+                if not self._append_tx_raw(slot, sh[1]):
+                    self._close_conn(slot)
+                    return False
+                self._flush_conn_tx(slot)
+                self.conns[slot].tls_handshake_done = True
+            else:
+                if rec_type == TLS_CONTENT_APPLICATION_DATA:
+                    var unw = tls13_unwrap_record(self.conns[slot].tls_session, rec)
+                    if not unw[0]:
+                        self.protocol_errors += 1
+                        self._close_conn(slot)
+                        return False
+                    if len(self.conns[slot].rx_buf) + len(unw[2]) > WS_MAX_RX_BUF_BYTES:
+                        self.buffer_overflows += 1
+                        self._close_conn(slot)
+                        return False
+                    for k in range(len(unw[2])):
+                        self.conns[slot].rx_buf.append(unw[2][k])
+                elif rec_type == UInt8(20):  # TLS ChangeCipherSpec compatibility record
+                    pass
+                else:
+                    self.protocol_errors += 1
+                    self._close_conn(slot)
+                    return False
+        return self.conns[slot].active and self.conns[slot].tls_handshake_done
+
     def feed_virtual_client_bytes(mut self, slot: Int, raw: List[UInt8]) -> Bool:
         if slot < 0 or slot >= len(self.conns) or not self.conns[slot].active:
             return False
+        if self.tls_enabled and (not self.conns[slot].upgraded or self.conns[slot].tls_handshake_done):
+            if len(raw) > WS_MAX_RX_BUF_BYTES or len(self.conns[slot].tls_raw_rx) + len(raw) > WS_MAX_RX_BUF_BYTES:
+                self.buffer_overflows += 1
+                self._close_conn(slot)
+                return False
+            for i in range(len(raw)):
+                self.conns[slot].tls_raw_rx.append(raw[i])
+            return True
         if len(raw) > WS_MAX_RX_BUF_BYTES or len(self.conns[slot].rx_buf) + len(raw) > WS_MAX_RX_BUF_BYTES:
             self.buffer_overflows += 1
             return False
@@ -832,12 +907,20 @@ struct WsTransport(NetTransport):
                     Int32(self.conns[i].fd), tmp.unsafe_ptr(), Int64(4096), _LINUX_MSG_DONTWAIT
                 ))
                 if got > 0:
-                    if len(self.conns[i].rx_buf) + got > WS_MAX_RX_BUF_BYTES:
-                        self.buffer_overflows += 1
-                        self._close_conn(i)
-                        continue
-                    for k in range(got):
-                        self.conns[i].rx_buf.append(tmp[k])
+                    if self.tls_enabled:
+                        if len(self.conns[i].tls_raw_rx) + got > WS_MAX_RX_BUF_BYTES:
+                            self.buffer_overflows += 1
+                            self._close_conn(i)
+                            continue
+                        for k in range(got):
+                            self.conns[i].tls_raw_rx.append(tmp[k])
+                    else:
+                        if len(self.conns[i].rx_buf) + got > WS_MAX_RX_BUF_BYTES:
+                            self.buffer_overflows += 1
+                            self._close_conn(i)
+                            continue
+                        for k in range(got):
+                            self.conns[i].rx_buf.append(tmp[k])
                 elif got == 0:
                     self._close_conn(i)
                 else:
@@ -920,6 +1003,9 @@ struct WsTransport(NetTransport):
         for i in range(len(self.conns)):
             if not self.conns[i].active:
                 continue
+            if self.tls_enabled and (not self.conns[i].upgraded or self.conns[i].tls_handshake_done):
+                if not self._pump_tls_rx(i):
+                    continue
             if not self.conns[i].upgraded:
                 var hs = ws_parse_handshake_request(self.conns[i].rx_buf)
                 if hs.header_bytes > 0:

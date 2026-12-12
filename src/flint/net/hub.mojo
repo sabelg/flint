@@ -20,12 +20,22 @@ A game usually has one socket and several peers. `NetHub[T: NetTransport]` owns 
   ChaCha20-Poly1305 keys with HKDF-SHA256 (`flint.net.kex.derive_session_keys`).
 """
 from std.collections import Dict, List
-from flint.net.crypto import AeadKey, StatelessCookieAuth, constant_time_eq
+from flint.net.crypto import (
+    AeadKey,
+    StatelessCookieAuth,
+    constant_time_eq,
+    zeroize_bytes,
+    zeroize_key,
+)
 from flint.net.kex import (
+    ED25519_SEED_BYTES,
     ENCRYPTED_CONNECT_TOKEN_BYTES,
+    NOISE_PATTERN_IK,
+    NOISE_PATTERN_XX,
     NoiseHandshakeState,
     X25519_KEY_BYTES,
     derive_session_keys,
+    ed25519_public_key,
     fill_secure_random,
     is_all_zero,
     verify_connect_token,
@@ -47,6 +57,10 @@ from flint.net.channel import (
 
 comptime NET_HUB_DEFAULT_MAX_CHANNELS: Int = 256
 comptime NET_HUB_DEFAULT_IDLE_TIMEOUT_MS: Float64 = 30000.0
+comptime CHAN_NOISE_MSG1: UInt8 = 8
+comptime CHAN_NOISE_MSG2: UInt8 = 9
+comptime CHAN_NOISE_MSG3: UInt8 = 10
+comptime _NOISE_MAX_PENDING_HS: Int = 64
 comptime _COOKIE_BYTES: Int = 16
 comptime _KX_NONCE_BYTES: Int = 16
 comptime _KX_COOKIE_MSG_BYTES: Int = (
@@ -164,6 +178,18 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
     var _pending_cookie_dsts: List[_PendingCookieEntry]
     var _views: List[DatagramView]
     var _hs_scratch: List[UInt8]
+    # Live Noise_XX / Noise_IK PFS wire handshake state
+    var noise_enabled: Bool
+    var noise_pattern: Int
+    var noise_ed_seed: List[UInt8]
+    var noise_ed_pub: List[UInt8]
+    var noise_client_hs: List[NoiseHandshakeState]
+    var noise_client_dst: NetEndpoint
+    var noise_client_id: UInt64
+    var noise_server_hs_eps: List[NetEndpoint]
+    var noise_server_hs: List[NoiseHandshakeState]
+    var noise_server_cids: List[UInt64]
+    var noise_pfs_sessions: Int
 
     def __init__(
         out self,
@@ -221,6 +247,38 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self._pending_cookie_dsts = List[_PendingCookieEntry]()
         self._views = List[DatagramView](capacity=UDP_RING_CAPACITY)
         self._hs_scratch = List[UInt8](capacity=128)
+        self.noise_enabled = False
+        self.noise_pattern = NOISE_PATTERN_XX
+        self.noise_ed_seed = List[UInt8]()
+        self.noise_ed_pub = List[UInt8]()
+        self.noise_client_hs = List[NoiseHandshakeState]()
+        self.noise_client_dst = NetEndpoint()
+        self.noise_client_id = 0
+        self.noise_server_hs_eps = List[NetEndpoint]()
+        self.noise_server_hs = List[NoiseHandshakeState]()
+        self.noise_server_cids = List[UInt64]()
+        self.noise_pfs_sessions = 0
+
+    def zeroize_secrets(mut self):
+        """Wipes all long-term private keys, AEAD keys, token keys, and pending Noise handshakes."""
+        zeroize_bytes(self.kx_private)
+        zeroize_bytes(self.token_key)
+        zeroize_bytes(self.noise_ed_seed)
+        zeroize_key(self.default_aead_key)
+        for i in range(len(self.noise_client_hs)):
+            self.noise_client_hs[i].zeroize_secrets()
+        self.noise_client_hs.clear()
+        for i in range(len(self.noise_server_hs)):
+            self.noise_server_hs[i].zeroize_secrets()
+        self.noise_server_hs.clear()
+        self.noise_server_hs_eps.clear()
+        self.noise_server_cids.clear()
+
+    def __deinit__(deinit self):
+        zeroize_bytes(self.kx_private)
+        zeroize_bytes(self.token_key)
+        zeroize_bytes(self.noise_ed_seed)
+        zeroize_key(self.default_aead_key)
 
     def enable_cookie_handshake(
         mut self, secret: AeadKey, bucket_ms: Float64 = 10000.0
@@ -343,7 +401,126 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
             self.chans[cid].enable_auto_rekey(self.rekey_interval_packets)
         self.peer_client_ids[cid] = client_id
         self.secure_sessions += 1
+        self.noise_pfs_sessions += 1
+        noise_hs.zeroize_secrets()
         return cid
+
+    def _send_noise_frame(mut self, dst: NetEndpoint, kind: UInt8, body: List[UInt8]) -> Bool:
+        var pkt = List[UInt8](capacity=WIRE_HEADER_BYTES + len(body))
+        var hdr = PacketWireHeader(WIRE_MAGIC_VER, kind, UInt16(0), UInt16(0), UInt64(0))
+        hdr.write_into(pkt)
+        for i in range(len(body)):
+            pkt.append(body[i])
+        var ok = self.transport.queue_send_raw(dst, Int(pkt.unsafe_ptr()), len(pkt))
+        _ = len(pkt)
+        _ = self.transport.flush_sends()
+        return ok
+
+    @staticmethod
+    def _encode_noise_client_payload(client_id: UInt64, token: List[UInt8]) -> List[UInt8]:
+        var out = List[UInt8](capacity=8 + len(token))
+        for s in range(8):
+            out.append(UInt8((client_id >> UInt64(s * 8)) & UInt64(0xFF)))
+        for i in range(len(token)):
+            out.append(token[i])
+        return out^
+
+    def _verify_noise_client_payload(
+        mut self, payload: List[UInt8], now_ms: Float64
+    ) -> Tuple[Bool, UInt64]:
+        if len(payload) < 8:
+            return (not self.require_token, UInt64(0))
+        var cid_val = UInt64(0)
+        for s in range(8):
+            cid_val |= UInt64(payload[s]) << UInt64(s * 8)
+        if not self.require_token:
+            return (True, cid_val)
+        var tok_len = len(payload) - 8
+        if tok_len <= 0:
+            self.tokens_rejected += 1
+            return (False, UInt64(0))
+        var token = List[UInt8](capacity=tok_len)
+        for i in range(tok_len):
+            token.append(payload[8 + i])
+        var bind_pub = (
+            self.kx_public.copy() if self.token_bind_server_pub else List[UInt8]()
+        )
+        var info = (
+            verify_encrypted_connect_token(
+                self.token_key, token, self.token_protocol_id, now_ms, bind_pub
+            )
+            if len(token) == ENCRYPTED_CONNECT_TOKEN_BYTES
+            else verify_connect_token(
+                self.token_key, token, self.token_protocol_id, now_ms, bind_pub
+            )
+        )
+        if not info.valid:
+            self.tokens_rejected += 1
+            return (False, UInt64(0))
+        return (True, info.client_id)
+
+    def enable_noise_pfs_handshake(
+        mut self,
+        static_priv: List[UInt8],
+        ed25519_seed: List[UInt8] = List[UInt8](),
+        pattern: Int = NOISE_PATTERN_XX,
+    ) -> Bool:
+        """Server: enables live in-band `Noise_XX` / `Noise_IK` PFS handshake with optional Ed25519 identity."""
+        if len(static_priv) != X25519_KEY_BYTES or is_all_zero(static_priv):
+            return False
+        var pub = x25519_public_key(static_priv)
+        if is_all_zero(pub):
+            return False
+        self.kx_private = static_priv.copy()
+        self.kx_public = pub^
+        self.noise_enabled = True
+        self.noise_pattern = pattern
+        self.noise_ed_seed = ed25519_seed.copy()
+        self.noise_ed_pub = (
+            ed25519_public_key(ed25519_seed)
+            if len(ed25519_seed) == ED25519_SEED_BYTES
+            else List[UInt8]()
+        )
+        self.noise_server_hs_eps.clear()
+        self.noise_server_hs.clear()
+        self.noise_server_cids.clear()
+        return True
+
+    def begin_noise_pfs_connect(
+        mut self,
+        dst: NetEndpoint,
+        static_priv: List[UInt8],
+        client_id: UInt64 = 0,
+        expected_server_ed_pub: List[UInt8] = List[UInt8](),
+        remote_static_pub: List[UInt8] = List[UInt8](),
+        connect_token: List[UInt8] = List[UInt8](),
+        pattern: Int = NOISE_PATTERN_XX,
+    ) -> Bool:
+        """Client: initiates live in-band `Noise_XX` / `Noise_IK` PFS handshake with `dst`."""
+        if len(static_priv) != X25519_KEY_BYTES or is_all_zero(static_priv):
+            return False
+        var hs = NoiseHandshakeState(
+            pattern=pattern,
+            is_initiator=True,
+            static_priv=static_priv,
+            remote_static_pub=remote_static_pub,
+            expected_remote_ed_pub=expected_server_ed_pub,
+        )
+        var payload = Self._encode_noise_client_payload(client_id, connect_token)
+        var m1 = hs.write_message(payload)
+        if not m1[0]:
+            self.kx_rejected += 1
+            return False
+        self.noise_client_hs.clear()
+        self.noise_client_hs.append(hs^)
+        self.noise_client_dst = dst
+        self.noise_client_id = client_id
+        self.kx_token = connect_token.copy()
+        self.kx_dst = dst
+        self.kx_pending = True
+        self.kx_established = False
+        self.kx_cid = -1
+        return self._send_noise_frame(dst, CHAN_NOISE_MSG1, m1[1])
 
     def enable_channel_encryption(
         mut self,
@@ -589,6 +766,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         var keys = derive_session_keys(
             shared, self.kx_public, server_pub, session_nonce
         )
+        zeroize_bytes(shared)
         var cid = self.connect(dst)
         if cid < 0:
             return False
@@ -748,6 +926,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         var keys = derive_session_keys(
             shared, client_pub, self.kx_public, session_nonce
         )
+        zeroize_bytes(shared)
         var cid = self.connect(v.sender)
         if cid < 0 and self.idle_timeout_ms > 0.0:
             self._evict_idle_channels(now_ms)
@@ -789,6 +968,115 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                     self.datagrams_ignored += 1
                     continue
                 var kind = v.byte_at(1) & 0x0F
+
+                # Live Noise_XX / Noise_IK PFS wire handshake dispatch
+                if kind == CHAN_NOISE_MSG1:
+                    if self.accept and self.noise_enabled and v.length > WIRE_HEADER_BYTES:
+                        var body = _copy_ptr_bytes(v.data_ptr, WIRE_HEADER_BYTES, v.length - WIRE_HEADER_BYTES)
+                        var hs = NoiseHandshakeState(
+                            pattern=self.noise_pattern,
+                            is_initiator=False,
+                            static_priv=self.kx_private,
+                            ed25519_seed=self.noise_ed_seed,
+                        )
+                        var r1 = hs.read_message(body)
+                        if not r1[0]:
+                            self.kx_rejected += 1
+                            continue
+                        var v_id = self._verify_noise_client_payload(r1[1], now_ms)
+                        if not v_id[0]:
+                            self.kx_rejected += 1
+                            continue
+                        var m2 = hs.write_message()
+                        if not m2[0]:
+                            self.kx_rejected += 1
+                            continue
+                        _ = self._send_noise_frame(v.sender, CHAN_NOISE_MSG2, m2[1])
+                        if hs.complete:
+                            var ncid = self.install_noise_pfs_session(v.sender, hs, v_id[1])
+                            if ncid >= 0:
+                                self.accepted.append(ncid)
+                                self.last_rx_ms[ncid] = now_ms
+                                self.datagrams_routed += 1
+                        else:
+                            # Store pending Noise_XX responder awaiting MSG3
+                            var existing_idx = -1
+                            for pi in range(len(self.noise_server_hs_eps)):
+                                if self.noise_server_hs_eps[pi] == v.sender:
+                                    existing_idx = pi
+                                    break
+                            if existing_idx >= 0:
+                                self.noise_server_hs[existing_idx] = hs^
+                                self.noise_server_cids[existing_idx] = v_id[1]
+                            elif len(self.noise_server_hs) < _NOISE_MAX_PENDING_HS:
+                                self.noise_server_hs_eps.append(v.sender)
+                                self.noise_server_hs.append(hs^)
+                                self.noise_server_cids.append(v_id[1])
+                    else:
+                        self.datagrams_ignored += 1
+                    continue
+
+                if kind == CHAN_NOISE_MSG2:
+                    if (
+                        len(self.noise_client_hs) > 0
+                        and v.sender == self.noise_client_dst
+                        and v.length > WIRE_HEADER_BYTES
+                    ):
+                        var body = _copy_ptr_bytes(v.data_ptr, WIRE_HEADER_BYTES, v.length - WIRE_HEADER_BYTES)
+                        var hs = self.noise_client_hs.pop()
+                        var r2 = hs.read_message(body)
+                        if not r2[0]:
+                            self.kx_rejected += 1
+                            continue
+                        if not hs.complete:
+                            var payload = Self._encode_noise_client_payload(self.noise_client_id, self.kx_token)
+                            var m3 = hs.write_message(payload)
+                            if not m3[0]:
+                                self.kx_rejected += 1
+                                continue
+                            _ = self._send_noise_frame(v.sender, CHAN_NOISE_MSG3, m3[1])
+                        var ncid = self.install_noise_pfs_session(v.sender, hs, self.noise_client_id)
+                        if ncid >= 0:
+                            self.kx_established = True
+                            self.kx_pending = False
+                            self.kx_cid = ncid
+                            self.last_rx_ms[ncid] = now_ms
+                            self.datagrams_routed += 1
+                    else:
+                        self.datagrams_ignored += 1
+                    continue
+
+                if kind == CHAN_NOISE_MSG3:
+                    if self.accept and self.noise_enabled and v.length > WIRE_HEADER_BYTES:
+                        var found_idx = -1
+                        for pi in range(len(self.noise_server_hs_eps)):
+                            if self.noise_server_hs_eps[pi] == v.sender:
+                                found_idx = pi
+                                break
+                        if found_idx < 0:
+                            self.kx_rejected += 1
+                            continue
+                        var body = _copy_ptr_bytes(v.data_ptr, WIRE_HEADER_BYTES, v.length - WIRE_HEADER_BYTES)
+                        var hs = self.noise_server_hs.pop(found_idx)
+                        _ = self.noise_server_hs_eps.pop(found_idx)
+                        var saved_cid = self.noise_server_cids.pop(found_idx)
+                        var r3 = hs.read_message(body)
+                        if not r3[0] or not hs.complete:
+                            self.kx_rejected += 1
+                            continue
+                        var v_id = self._verify_noise_client_payload(r3[1], now_ms)
+                        if not v_id[0]:
+                            self.kx_rejected += 1
+                            continue
+                        var final_cid = v_id[1] if v_id[1] != 0 else saved_cid
+                        var ncid = self.install_noise_pfs_session(v.sender, hs, final_cid)
+                        if ncid >= 0:
+                            self.accepted.append(ncid)
+                            self.last_rx_ms[ncid] = now_ms
+                            self.datagrams_routed += 1
+                    else:
+                        self.datagrams_ignored += 1
+                    continue
 
                 # Client side: echo server handshake cookies ONLY when a handshake to `v.sender` is pending
                 if kind == CHAN_HANDSHAKE_COOKIE:

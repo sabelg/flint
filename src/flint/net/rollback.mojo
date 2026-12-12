@@ -442,8 +442,9 @@ struct RollbackSession[InputT: RollbackInput](Movable):
     var confirmed_hash: UInt64
     var local_scheduled_tick: Int
 
-    # 64-slot O(1) snapshot ring (`tick & 63`)
+    # 64-slot O(1) snapshot ring (`tick & 63`) + zero-alloc flat ECS rollback arena
     var snapshots: List[SnapshotRingSlot]
+    var ecs_arena: EcsRollbackArena
 
     # Per-peer confirmed & predicted input rings (`num_peers * 256`)
     var auth_inputs: List[Self.InputT]
@@ -612,6 +613,7 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         )
         for _ in range(ROLLBACK_SNAPSHOT_RING):
             self.snapshots.append(SnapshotRingSlot())
+        self.ecs_arena = EcsRollbackArena(ring_capacity=ROLLBACK_SNAPSHOT_RING)
 
         var total_in_slots = self.num_peers * _INPUT_RING_CAP
         self.auth_inputs = List[Self.InputT](
@@ -1719,6 +1721,67 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self.desync_peer = -1
         self.resyncs_applied += 1
         return True
+
+    def capture_ecs_frame(
+        mut self,
+        tick: Int,
+        entities: List[EcsRollbackEntitySlot],
+        raw_src_addr: Int = 0,
+        raw_len: Int = 0,
+    ) -> UInt64:
+        """Captures flat ECS state into `self.ecs_arena` (zero heap allocs) and records tick checksum."""
+        var h = self.ecs_arena.capture_tick(tick, entities, raw_src_addr, raw_len)
+        var c_slot = max(0, tick) & _CHECKSUM_RING_MASK
+        self.local_checksum_tick[c_slot] = tick
+        self.local_checksum_hash[c_slot] = h
+        return h
+
+    def restore_ecs_frame(
+        mut self,
+        tick: Int,
+        mut out_entities: List[EcsRollbackEntitySlot],
+        raw_dst_addr: Int = 0,
+        raw_dst_cap: Int = 0,
+    ) -> Bool:
+        """Restores flat ECS state at `tick` from `self.ecs_arena` without heap allocation."""
+        return self.ecs_arena.restore_tick(tick, out_entities, raw_dst_addr, raw_dst_cap)
+
+    def verify_remote_ecs_checksum(mut self, tick: Int, remote_hash: UInt64) -> Bool:
+        """Verifies remote ECS checksum against `self.ecs_arena`, propagating desync flags to the session."""
+        var ok = self.ecs_arena.verify_checksum(tick, remote_hash)
+        if not ok:
+            self.desync_detected = True
+            if self.desync_tick < 0 or tick < self.desync_tick:
+                self.desync_tick = tick
+        return ok
+
+    def export_ecs_resync_bytes(self, tick: Int) -> List[UInt8]:
+        """Exports an authoritative `ResyncSnapshot` from `self.ecs_arena` encoded for wire transfer."""
+        return self.ecs_arena.build_resync_snapshot(tick).encode_bytes()
+
+    def ingest_ecs_resync_bytes(
+        mut self,
+        data: List[UInt8],
+        mut out_entities: List[EcsRollbackEntitySlot],
+        raw_dst_addr: Int = 0,
+        raw_dst_cap: Int = 0,
+    ) -> Bool:
+        """Decodes and applies an authoritative `ResyncSnapshot` directly into `self.ecs_arena` and clears desync."""
+        var dec = ResyncSnapshot.decode_bytes(data)
+        if not dec[0]:
+            return False
+        var ok = self.ecs_arena.apply_resync_snapshot(
+            dec[1], out_entities, raw_dst_addr, raw_dst_cap
+        )
+        if ok:
+            self.current_tick = dec[1].tick
+            self.confirmed_tick = max(self.confirmed_tick, dec[1].tick - 1)
+            self.confirmed_hash = dec[1].state_hash
+            self.desync_detected = False
+            self.desync_tick = -1
+            self.desync_peer = -1
+            self.resyncs_applied += 1
+        return ok
 
 
 # ============================================================================

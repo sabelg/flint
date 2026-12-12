@@ -607,6 +607,17 @@ def compile_dialogue_to_gameplay(
     return (out^, entry_id)
 
 
+def _narrative_item_id_hash(name: String) -> Int:
+    """Deterministic positive 31-bit FNV-1a item ID hash for `.flquest` / `.flitems` names."""
+    var h = UInt64(14695981039346656037)
+    var bs = name.as_bytes()
+    for i in range(len(bs)):
+        h ^= UInt64(bs[i])
+        h *= UInt64(1099511628211)
+    var id = Int(h & UInt64(0x7FFFFFFF))
+    return id if id > 0 else 1
+
+
 def compile_quest_to_gameplay(src: QuestDef) -> GameplayQuestDef:
     """Compiles a `.flquest` JSON `QuestDef` into a canonical `flint.gameplay.QuestDef`."""
     var out = GameplayQuestDef(src.id, src.title)
@@ -618,14 +629,21 @@ def compile_quest_to_gameplay(src: QuestDef) -> GameplayQuestDef:
         out.add_objective(obj.id, obj.description, counter_key, obj.required_count)
     if src.reward_flag.byte_length() > 0:
         out.add_reward_effect(GameplayEffect.set_flag(src.reward_flag))
+    if src.reward_item.byte_length() > 0:
+        var qty = src.reward_count if src.reward_count > 0 else 1
+        out.add_reward_effect(GameplayEffect.give_item(_narrative_item_id_hash(src.reward_item), qty))
     return out^
 
 
 def sync_narrative_to_quest_log(nar: NarrativeResource, mut ql: QuestLogComponent):
-    """Bridges `NarrativeResource` story flags and quest statuses into `QuestLogComponent`."""
+    """Bridges `NarrativeResource` story flags and quest statuses into `QuestLogComponent`,
+    never resurrecting flags explicitly cleared by `EFF_CLEAR_FLAG`."""
     for item in nar.flags.items():
         if item.value:
-            ql.set_flag(item.key)
+            if not ql.was_flag_cleared(item.key):
+                ql.set_flag(item.key)
+        elif ql.has_flag(item.key):
+            ql.clear_flag(item.key)
     for i in range(len(nar.quests.quests)):
         ref q = nar.quests.quests[i]
         var gp_state = GP_QUEST_LOCKED
@@ -645,8 +663,11 @@ def sync_narrative_to_quest_log(nar: NarrativeResource, mut ql: QuestLogComponen
                 ql.add_counter(ckey, obj.current_count - cur)
 
 
-def sync_quest_log_to_narrative(ql: QuestLogComponent, mut nar: NarrativeResource):
-    """Mirrors `QuestLogComponent` flags and completed quests back into `NarrativeResource`."""
+def sync_quest_log_to_narrative(mut ql: QuestLogComponent, mut nar: NarrativeResource):
+    """Mirrors `QuestLogComponent` set & cleared flags and quest states back into `NarrativeResource`."""
+    for i in range(len(ql.cleared_flags)):
+        nar.set_flag(ql.cleared_flags[i], False)
+    ql.cleared_flags.clear()
     for i in range(len(ql.flags)):
         nar.set_flag(ql.flags[i], True)
     for i in range(len(ql.quest_ids)):

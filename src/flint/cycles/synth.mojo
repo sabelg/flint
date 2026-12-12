@@ -900,9 +900,6 @@ struct CyclesEngine(Movable):
     var ks_stride: Int
     var bank: SampleBank
     var reverb: StereoReverbFDN
-    var delay_l: List[Float32]
-    var delay_r: List[Float32]
-    var delay_idx: Int
     var delay_time: Float32
     var delay_fb: Float32
     var orbits: List[FxOrbit]
@@ -940,9 +937,6 @@ struct CyclesEngine(Movable):
         self.ks_pool = List[Float32](length=MAX_KS_SLOTS * self.ks_stride, fill=0.0)
         self.bank = SampleBank()
         self.reverb = StereoReverbFDN(0.82, 0.32)
-        self.delay_l = List[Float32](length=4, fill=0.0)
-        self.delay_r = List[Float32](length=4, fill=0.0)
-        self.delay_idx = 0
         self.delay_time = 0.375
         self.delay_fb = 0.45
         self.orbits = List[FxOrbit](capacity=MAX_FX_ORBITS)
@@ -1690,7 +1684,9 @@ struct CyclesEngine(Movable):
             self.orbits[oi].prepare_block(frames)
         var vi = 0
         while vi < len(self.voices):
-            var v = self.voices[vi].copy()
+            # Move-swap voice out to avoid per-block List[Voice] element copies on RT threads.
+            var v = Voice(VK_NONE)
+            swap(self.voices[vi], v)
             var oi = max(0, min(n_orbits - 1, v.orbit))
             var has_room = v.room > Float32(0.0)
             var has_delay = v.delay_send > Float32(0.0)
@@ -1713,9 +1709,12 @@ struct CyclesEngine(Movable):
                     self.orbits[oi].dsend_r[f] += r * v.delay_send
             v.wait = 0
             if v.t >= v.life:
-                _ = self.voices.pop(vi)
+                var last = len(self.voices) - 1
+                var tail = self.voices.pop()
+                if vi != last:
+                    self.voices[vi] = tail^
             else:
-                self.voices[vi] = v^
+                swap(self.voices[vi], v)
                 vi += 1
         # Process each active (or orbit-0 tail) FX orbit independently and sum to master
         for oi in range(n_orbits):

@@ -343,6 +343,11 @@ def _sys_camera_brain(
                 up = Vec3(0.0, 1.0, 0.0)
             var fov = st.brain.fov_deg if (isfinite(st.brain.fov_deg) and st.brain.fov_deg > Float32(1.0)) else Float32(65.0)
             ref prev_cam = rw_opt.value()[unsafe_offset=0].camera
+            var eff_exposure = (
+                st.brain.lens.exposure_scale()
+                if st.brain.has_physical_lens
+                else prev_cam.exposure
+            )
             rw_opt.value()[unsafe_offset=0].camera = RenderCameraPacket(
                 eye,
                 eye + fwd.normalized() * Float32(10.0),
@@ -350,7 +355,7 @@ def _sys_camera_brain(
                 fov,
                 prev_cam.near_z,
                 prev_cam.far_z,
-                prev_cam.exposure,
+                eff_exposure,
             )
 
 

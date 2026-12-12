@@ -12,6 +12,7 @@ Implements:
   HMAC-SHA256 over `("COOK" || bucket || peer_endpoint [|| nonce])` to defeat IP-spoofed
   slot-exhaustion DoS without Poly1305 one-time key reuse.
 """
+from std.atomic import Atomic
 from std.collections import List
 from std.math import isfinite
 from flint.net.socket_udp import NetEndpoint
@@ -1085,22 +1086,24 @@ comptime SHA512_BYTES: Int = 64
 
 
 def zeroize_bytes(mut buf: List[UInt8]):
-    """Overwrites secret byte buffer in-place before clearing."""
-    for i in range(len(buf)):
-        buf[i] = UInt8(0)
+    """Overwrites secret byte buffer in-place using atomic stores immune to `-O3` dead-store elimination."""
+    var n = len(buf)
+    if n > 0:
+        var base = Int(buf.unsafe_ptr())
+        for i in range(n):
+            var p = Pointer[Atomic[UInt8], MutAnyOrigin](unsafe_from_address=base + i)
+            p[unsafe_offset=0].store(UInt8(0))
+        _ = len(buf)
     buf.clear()
 
 
 def zeroize_key(mut key: AeadKey):
-    """Wipes an `AeadKey`'s 8 secret words to zero."""
-    key.w0 = 0
-    key.w1 = 0
-    key.w2 = 0
-    key.w3 = 0
-    key.w4 = 0
-    key.w5 = 0
-    key.w6 = 0
-    key.w7 = 0
+    """Wipes an `AeadKey`'s 8 secret words to zero via atomic stores immune to dead-store elimination."""
+    var base = Int(Pointer(to=key))
+    for i in range(8):
+        var p = Pointer[Atomic[UInt32], MutAnyOrigin](unsafe_from_address=base + i * 4)
+        p[unsafe_offset=0].store(UInt32(0))
+    _ = key.w0
 
 
 @always_inline

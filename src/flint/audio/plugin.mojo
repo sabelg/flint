@@ -1129,8 +1129,37 @@ def _sys_audio_sync(
             sync.room_probe_frame += 1
             if moved_enough or due_frame:
                 var has_mb = len(sync.occlusion_bvh) > 0
+                # Select nearest active spatial emitter so early reflections are source-coupled (`has_source=True`)
+                var has_primary_src = False
+                var primary_src_pos = listener_pos
+                var best_src_d2 = Float32(1.0e18)
+                if has_mb:
+                    var src_mask = world.bit_for[AudioEmitterComponent]().union(world.bit_for[GlobalTransform]())
+                    var src_entities = world.query_entities(src_mask)
+                    for si in range(len(src_entities)):
+                        var se = src_entities[si]
+                        var sem_opt = world.get_ptr[AudioEmitterComponent](se)
+                        var sgt_opt = world.get_ptr[GlobalTransform](se)
+                        if not sem_opt or not sgt_opt:
+                            continue
+                        ref sem = sem_opt.value()[unsafe_offset=0]
+                        if not sem.spatial or (not sem.playing and not sem.auto_play_pending):
+                            continue
+                        var sp = sgt_opt.value()[unsafe_offset=0].translation
+                        var dd = sp - listener_pos
+                        var d2 = dd.x * dd.x + dd.y * dd.y + dd.z * dd.z
+                        if d2 > Float32(0.01) and d2 < best_src_d2:
+                            best_src_d2 = d2
+                            primary_src_pos = sp
+                            has_primary_src = True
                 var mb_ac = (
-                    trace_multiband_room_acoustics(sync.occlusion_bvh[0], sync.material_table, listener_pos)
+                    trace_multiband_room_acoustics(
+                        sync.occlusion_bvh[0],
+                        sync.material_table,
+                        listener_pos,
+                        source_pos=primary_src_pos,
+                        has_source=has_primary_src,
+                    )
                     if has_mb
                     else MultiBandRoomAcoustics()
                 )
@@ -1354,6 +1383,9 @@ def _sys_audio_sync(
                                 em.occlusion_gain = res.occlusion_gain
                                 em.cutoff_hz = res.occlusion_cutoff_hz
                                 em.obstruction = res.obstruction_factor
+                                if (res.virtual_source_pos - pos).length() > Float32(0.05):
+                                    vpos = res.virtual_source_pos
+                                    use_vpos = True
                         elif do_phys_occ and phys_opt:
                             var pres = evaluate_physics_occlusion(
                                 phys_opt.value()[unsafe_offset=0],

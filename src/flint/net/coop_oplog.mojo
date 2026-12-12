@@ -469,6 +469,8 @@ struct CoopOpLog(Movable):
     var hlc_drift_rejected: Int
     var invalid_payload_rejected: Int
     var capability_rejected: Int
+    var peer_client_bindings: Dict[Int, UInt64]
+    var identity_spoof_rejected: Int
 
     def __init__(
         out self,
@@ -500,6 +502,8 @@ struct CoopOpLog(Movable):
         self.hlc_drift_rejected = 0
         self.invalid_payload_rejected = 0
         self.capability_rejected = 0
+        self.peer_client_bindings = Dict[Int, UInt64]()
+        self.identity_spoof_rejected = 0
 
     def enable_anti_cheat(
         mut self,
@@ -518,6 +522,26 @@ struct CoopOpLog(Movable):
 
     def revoke_peer_caps(mut self, peer_id: UInt16):
         self.peer_capabilities[Int(peer_id)] = UInt32(0)
+
+    def bind_peer_client_id(
+        mut self, peer_id: UInt16, authenticated_client_id: UInt64, caps: UInt32 = OP_CAP_ALL
+    ):
+        """Binds a CoopOpLog `peer_id` to a `NetHub.peer_client_id(cid)` identity to block spoofing."""
+        self.peer_client_bindings[Int(peer_id)] = authenticated_client_id
+        self.peer_capabilities[Int(peer_id)] = caps
+
+    def apply_remote_authenticated(
+        mut self,
+        op: CoopOp,
+        authenticated_client_id: UInt64,
+        local_wall_ms: UInt64 = 0,
+    ) -> Bool:
+        """Applies a remote `CoopOp` only if `op.hlc.peer_id` is bound to `authenticated_client_id`."""
+        var bound_opt = self.peer_client_bindings.get(Int(op.hlc.peer_id))
+        if not bound_opt or bound_opt.value() != authenticated_client_id or authenticated_client_id == UInt64(0):
+            self.identity_spoof_rejected += 1
+            return False
+        return self.apply_op(op, local_wall_ms)
 
     @staticmethod
     def _required_cap(op_kind: UInt8) -> UInt32:

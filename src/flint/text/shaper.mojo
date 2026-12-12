@@ -13,6 +13,7 @@ from flint.text.utf8 import decode_utf8
 from flint.text.ttf import (
     TrueTypeFont,
     GsubGlyph,
+    GDEF_CLASS_MARK,
     FEAT_LOCL,
     FEAT_CCMP,
     FEAT_ISOL,
@@ -23,6 +24,23 @@ from flint.text.ttf import (
     FEAT_LIGA,
     FEAT_CLIG,
     FEAT_CALT,
+    FEAT_NUKT,
+    FEAT_AKHN,
+    FEAT_RPHF,
+    FEAT_RKRF,
+    FEAT_PREF,
+    FEAT_BLWF,
+    FEAT_ABVF,
+    FEAT_HALF,
+    FEAT_PSTF,
+    FEAT_VATU,
+    FEAT_CJCT,
+    FEAT_PRES,
+    FEAT_ABVS,
+    FEAT_BLWS,
+    FEAT_PSTS,
+    FEAT_HALN,
+    FEAT_INDIC_PRESENTATION,
     FEAT_DEFAULT,
 )
 from flint.text.bidi import (
@@ -422,11 +440,16 @@ def reorder_indic_sea_clusters(
                     break
             var s_end = i
 
-            # Build syllable slice with unified cluster ID
+            # Build syllable slice with unified cluster ID & OpenType Indic feature mask
             var syl = List[UseClusterGlyph](capacity=s_end - s_start)
             for k in range(s_start, s_end):
                 var it = items[k]
                 it.cluster = base_cluster
+                it.feature_mask |= FEAT_INDIC_PRESENTATION
+                if k < cons_end - 1 and k + 1 < s_end and items[k + 1].codepoint == 0x094D:
+                    it.feature_mask |= FEAT_HALF
+                elif it.codepoint == 0x094D:
+                    it.feature_mask |= FEAT_HALF | FEAT_BLWF | FEAT_HALN
                 syl.append(it)
 
             # 1) Pre-base matra (U+093F / U+094E) moves to start of consonant cluster
@@ -437,6 +460,7 @@ def reorder_indic_sea_clusters(
                     break
             if pre_idx > 0:
                 var mv = syl.pop(pre_idx)
+                mv.feature_mask |= FEAT_PREF
                 syl.insert(0, mv)
 
             # 2) Reph: leading Ra (0x0930) + Virama (0x094D) before another consonant moves after base
@@ -449,6 +473,8 @@ def reorder_indic_sea_clusters(
             ):
                 var ra = syl.pop(offset)
                 var vir = syl.pop(offset)
+                ra.feature_mask |= FEAT_RPHF
+                vir.feature_mask |= FEAT_RPHF
                 # Insert after base consonant/conjunct sequence
                 var ins = offset
                 while ins < len(syl) and (_is_deva_consonant(syl[ins].codepoint) or syl[ins].codepoint == 0x094D or syl[ins].codepoint == 0x093C):
@@ -485,6 +511,7 @@ def reorder_indic_sea_clusters(
             for k in range(s_start, i):
                 var it = items[k]
                 it.cluster = base_cluster
+                it.feature_mask |= FEAT_INDIC_PRESENTATION | FEAT_BLWF | FEAT_ABVF | FEAT_PSTF | FEAT_PREF
                 syl.append(it)
             # Move Khmer pre-base vowel (0x17C1..0x17C3) before base consonant
             var pre_idx = -1
@@ -494,6 +521,7 @@ def reorder_indic_sea_clusters(
                     break
             if pre_idx > 0:
                 var mv = syl.pop(pre_idx)
+                mv.feature_mask |= FEAT_PREF
                 syl.insert(0, mv)
             for k in range(len(syl)):
                 out.append(syl[k])
@@ -517,6 +545,7 @@ def reorder_indic_sea_clusters(
             for k in range(s_start, i):
                 var it = items[k]
                 it.cluster = base_cluster
+                it.feature_mask |= FEAT_CCMP | FEAT_ABVS | FEAT_BLWS
                 syl.append(it)
             # Canonical Thai mark ordering: above/below vowel (0x0E31, 0x0E34..0x0E3A) before tone (0x0E48..0x0E4B)
             for k in range(1, len(syl) - 1):
@@ -526,6 +555,65 @@ def reorder_indic_sea_clusters(
                     var tmp = syl[k]
                     syl[k] = syl[k + 1]
                     syl[k + 1] = tmp
+            for k in range(len(syl)):
+                out.append(syl[k])
+        return out^
+
+    # Bengali (`beng`), Tamil (`taml`), Myanmar (`mymr`): pre-base matra/medial reordering + OpenType tags
+    if script == "beng" or script == "taml" or script == "mymr":
+        var virama_cp = 0x09CD if script == "beng" else (0x0BCD if script == "taml" else 0x1039)
+        while i < n:
+            var cp0 = items[i].codepoint
+            var is_cons = (
+                (script == "beng" and ((cp0 >= 0x0995 and cp0 <= 0x09B9) or (cp0 >= 0x09DC and cp0 <= 0x09DF)))
+                or (script == "taml" and (cp0 >= 0x0B95 and cp0 <= 0x0BB9))
+                or (script == "mymr" and (cp0 >= 0x1000 and cp0 <= 0x1021))
+            )
+            if not is_cons:
+                var it = items[i]
+                it.feature_mask |= FEAT_INDIC_PRESENTATION
+                out.append(it)
+                i += 1
+                continue
+            var s_start = i
+            var base_cluster = items[s_start].cluster
+            i += 1
+            while i < n:
+                var cp = items[i].codepoint
+                if cp == virama_cp:
+                    i += 1
+                    if i < n:
+                        i += 1
+                elif (
+                    (script == "beng" and ((cp >= 0x09BC and cp <= 0x09CC) or cp == 0x09D7))
+                    or (script == "taml" and ((cp >= 0x0BBE and cp <= 0x0BCC) or cp == 0x0BD7))
+                    or (script == "mymr" and ((cp >= 0x102B and cp <= 0x103E) and cp != 0x1039))
+                ):
+                    i += 1
+                else:
+                    break
+            var syl = List[UseClusterGlyph](capacity=i - s_start)
+            for k in range(s_start, i):
+                var it = items[k]
+                it.cluster = base_cluster
+                it.feature_mask |= FEAT_INDIC_PRESENTATION | FEAT_HALF | FEAT_BLWF | FEAT_ABVF | FEAT_PSTF | FEAT_PREF
+                syl.append(it)
+            # Reorder pre-base vowel/medial to start of syllable
+            var pre_idx = -1
+            for k in range(1, len(syl)):
+                var c = syl[k].codepoint
+                var is_pre = (
+                    (script == "beng" and (c == 0x09BF or c == 0x09C7 or c == 0x09C8))
+                    or (script == "taml" and (c == 0x0BC6 or c == 0x0BC7 or c == 0x0BC8))
+                    or (script == "mymr" and (c == 0x1031 or c == 0x103C))
+                )
+                if is_pre:
+                    pre_idx = k
+                    break
+            if pre_idx > 0:
+                var mv = syl.pop(pre_idx)
+                mv.feature_mask |= FEAT_PREF
+                syl.insert(0, mv)
             for k in range(len(syl)):
                 out.append(syl[k])
         return out^
@@ -733,6 +821,9 @@ struct TextShaper(Copyable, Movable):
                 var x_off: Float32 = 0.0
                 var y_off: Float32 = 0.0
                 var is_mark = _is_combining_mark(cp)
+                if not is_mark and not use_baked_primary and fi >= 0 and fi < self.chain.count():
+                    if self.chain.fonts[fi].gdef_glyph_class(gid) == GDEF_CLASS_MARK:
+                        is_mark = True
                 if use_baked_primary:
                     var ds_idx = gid - 1
                     if ds_idx >= 0 and ds_idx < len(self.chain.baked_advances):

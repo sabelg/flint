@@ -58,7 +58,26 @@ comptime FEAT_RLIG: UInt32 = 1 << 6
 comptime FEAT_LIGA: UInt32 = 1 << 7
 comptime FEAT_CLIG: UInt32 = 1 << 8
 comptime FEAT_CALT: UInt32 = 1 << 9
+comptime FEAT_NUKT: UInt32 = 1 << 10
+comptime FEAT_AKHN: UInt32 = 1 << 11
+comptime FEAT_RPHF: UInt32 = 1 << 12
+comptime FEAT_RKRF: UInt32 = 1 << 13
+comptime FEAT_PREF: UInt32 = 1 << 14
+comptime FEAT_BLWF: UInt32 = 1 << 15
+comptime FEAT_ABVF: UInt32 = 1 << 16
+comptime FEAT_HALF: UInt32 = 1 << 17
+comptime FEAT_PSTF: UInt32 = 1 << 18
+comptime FEAT_VATU: UInt32 = 1 << 19
+comptime FEAT_CJCT: UInt32 = 1 << 20
+comptime FEAT_PRES: UInt32 = 1 << 21
+comptime FEAT_ABVS: UInt32 = 1 << 22
+comptime FEAT_BLWS: UInt32 = 1 << 23
+comptime FEAT_PSTS: UInt32 = 1 << 24
+comptime FEAT_HALN: UInt32 = 1 << 25
 comptime FEAT_DEFAULT: UInt32 = FEAT_LOCL | FEAT_CCMP | FEAT_RLIG | FEAT_LIGA | FEAT_CLIG | FEAT_CALT
+comptime FEAT_INDIC_PRESENTATION: UInt32 = (
+    FEAT_NUKT | FEAT_AKHN | FEAT_RKRF | FEAT_CJCT | FEAT_VATU | FEAT_PRES | FEAT_ABVS | FEAT_BLWS | FEAT_PSTS | FEAT_HALN
+)
 
 # GDEF GlyphClassDef values & LookupFlag bits
 comptime GDEF_CLASS_BASE: Int = 1
@@ -2668,19 +2687,137 @@ struct TrueTypeFont(Copyable, Movable):
             return FEAT_CLIG
         if tag_val == tag_value("calt"):
             return FEAT_CALT
+        if tag_val == tag_value("nukt"):
+            return FEAT_NUKT
+        if tag_val == tag_value("akhn"):
+            return FEAT_AKHN
+        if tag_val == tag_value("rphf"):
+            return FEAT_RPHF
+        if tag_val == tag_value("rkrf"):
+            return FEAT_RKRF
+        if tag_val == tag_value("pref"):
+            return FEAT_PREF
+        if tag_val == tag_value("blwf"):
+            return FEAT_BLWF
+        if tag_val == tag_value("abvf"):
+            return FEAT_ABVF
+        if tag_val == tag_value("half"):
+            return FEAT_HALF
+        if tag_val == tag_value("pstf"):
+            return FEAT_PSTF
+        if tag_val == tag_value("vatu"):
+            return FEAT_VATU
+        if tag_val == tag_value("cjct"):
+            return FEAT_CJCT
+        if tag_val == tag_value("pres"):
+            return FEAT_PRES
+        if tag_val == tag_value("abvs"):
+            return FEAT_ABVS
+        if tag_val == tag_value("blws"):
+            return FEAT_BLWS
+        if tag_val == tag_value("psts"):
+            return FEAT_PSTS
+        if tag_val == tag_value("haln"):
+            return FEAT_HALN
         return 0
 
-    def _find_gsub_script(self, script_list: Int, wanted_tag: Int) -> Int:
-        var gsub_len = self.table_length("GSUB")
-        var gsub_end = self.gsub_offset + gsub_len
-        if script_list < 0 or script_list + 2 > gsub_end:
+    def _find_table_script(self, table_end: Int, script_list: Int, wanted_tag: Int) -> Int:
+        if script_list < 0 or script_list + 2 > table_end:
             return -1
-        var count = min(self.u16(script_list), (gsub_end - script_list - 2) // 6)
+        var count = min(self.u16(script_list), (table_end - script_list - 2) // 6)
         for i in range(count):
             var rec = script_list + 2 + i * 6
             if self.u32(rec) == wanted_tag:
                 return script_list + self.u16(rec + 4)
         return -1
+
+    def _resolve_script_offset(self, table_end: Int, script_list: Int, script_tag: String) -> Int:
+        """Resolves OpenType ScriptList entry with Indic/SEA v2->v1 tag fallback and DFLT/latn fallback."""
+        var v2_tag = String("")
+        if script_tag == "deva":
+            v2_tag = "dev2"
+        elif script_tag == "beng":
+            v2_tag = "bng2"
+        elif script_tag == "taml":
+            v2_tag = "tml2"
+        elif script_tag == "mymr":
+            v2_tag = "mym2"
+        var off = -1
+        if v2_tag.byte_length() == 4:
+            off = self._find_table_script(table_end, script_list, tag_value(v2_tag))
+        if off < 0:
+            off = self._find_table_script(table_end, script_list, tag_value(script_tag))
+        if off < 0:
+            off = self._find_table_script(table_end, script_list, tag_value("DFLT"))
+        if off < 0 and (script_tag == "latn" or script_tag == "DFLT"):
+            off = self._find_table_script(table_end, script_list, tag_value("latn"))
+        return off
+
+    def _find_gsub_script(self, script_list: Int, wanted_tag: Int) -> Int:
+        var gsub_len = self.table_length("GSUB")
+        var gsub_end = self.gsub_offset + gsub_len
+        return self._find_table_script(gsub_end, script_list, wanted_tag)
+
+    def find_gpos_lookups(self, script_tag: String, lang_tag: String = "") -> List[Tuple[Int, Int]]:
+        """Resolves GPOS `(lookup_offset, feature_tag)` entries scoped by `ScriptList` and `LangSys`."""
+        var out = List[Tuple[Int, Int]]()
+        var gpos = self.table("GPOS")
+        var gpos_len = self.table_length("GPOS")
+        if gpos < 0 or gpos_len < 10 or gpos + gpos_len > len(self.data):
+            return out^
+        var gpos_end = gpos + gpos_len
+        var script_list = gpos + self.u16(gpos + 4)
+        var feature_list = gpos + self.u16(gpos + 6)
+        var lookup_list = gpos + self.u16(gpos + 8)
+        if script_list + 2 > gpos_end or feature_list + 2 > gpos_end or lookup_list + 2 > gpos_end:
+            return out^
+        var script_off = self._resolve_script_offset(gpos_end, script_list, script_tag)
+        if script_off < 0 or script_off + 4 > gpos_end:
+            return out^
+        var lang_off = -1
+        var lang_count = min(self.u16(script_off + 2), (gpos_end - script_off - 4) // 6)
+        if lang_tag.byte_length() == 4:
+            var want_lang = tag_value(lang_tag)
+            for i in range(lang_count):
+                var lrec = script_off + 4 + i * 6
+                if self.u32(lrec) == want_lang:
+                    lang_off = script_off + self.u16(lrec + 4)
+                    break
+        if lang_off < 0:
+            var def_off = self.u16(script_off)
+            if def_off != 0:
+                lang_off = script_off + def_off
+            elif lang_count > 0:
+                lang_off = script_off + self.u16(script_off + 4 + 4)
+        if lang_off < 0 or lang_off + 6 > gpos_end:
+            return out^
+        var feat_count = min(self.u16(feature_list), (gpos_end - feature_list - 2) // 6)
+        var lookup_count = min(self.u16(lookup_list), (gpos_end - lookup_list - 2) // 2)
+        var f_indices = List[Int]()
+        var req_idx = self.u16(lang_off + 2)
+        if req_idx != 0xFFFF and req_idx < feat_count:
+            f_indices.append(req_idx)
+        var lang_fc = min(self.u16(lang_off + 4), (gpos_end - lang_off - 6) // 2)
+        for i in range(lang_fc):
+            var fi = self.u16(lang_off + 6 + i * 2)
+            if fi < feat_count:
+                f_indices.append(fi)
+        var seen = Dict[Int, Bool]()
+        for fi in f_indices:
+            var frec = feature_list + 2 + fi * 6
+            var ftag = self.u32(frec)
+            var ftab = feature_list + self.u16(frec + 4)
+            if ftab + 4 > gpos_end:
+                continue
+            var lcnt = min(self.u16(ftab + 2), (gpos_end - ftab - 4) // 2)
+            for k in range(lcnt):
+                var li = self.u16(ftab + 4 + k * 2)
+                if li < lookup_count and li not in seen:
+                    seen[li] = True
+                    var l_off = lookup_list + self.u16(lookup_list + 2 + li * 2)
+                    if l_off >= gpos and l_off + 6 <= gpos_end:
+                        out.append((l_off, ftag))
+        return out^
 
     def find_gsub_lookups(self, script_tag: String, lang_tag: String = "") -> List[Tuple[Int, UInt32]]:
         var out = List[Tuple[Int, UInt32]]()
@@ -2694,11 +2831,7 @@ struct TrueTypeFont(Copyable, Movable):
         if script_list + 2 > gsub_end or feature_list + 2 > gsub_end:
             return out^
 
-        var script_off = self._find_gsub_script(script_list, tag_value(script_tag))
-        if script_off < 0:
-            script_off = self._find_gsub_script(script_list, tag_value("DFLT"))
-        if script_off < 0 and (script_tag == "latn" or script_tag == "DFLT"):
-            script_off = self._find_gsub_script(script_list, tag_value("latn"))
+        var script_off = self._resolve_script_offset(gsub_end, script_list, script_tag)
         if script_off < 0 or script_off + 4 > gsub_end:
             return out^
 

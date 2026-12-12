@@ -10,12 +10,17 @@ from flint.core.math import Vec2
 from flint.procedural.dxf import (
     DXF_ARC,
     DXF_CIRCLE,
+    DXF_DIMENSION,
+    DXF_ELLIPSE,
+    DXF_INSERT,
     DXF_LINE,
     DXF_LWPOLYLINE,
+    DXF_SPLINE,
     DXF_TEXT,
     DxfDocument,
     DxfEntity,
     entity_bounds,
+    expand_dxf_inserts,
 )
 
 
@@ -149,6 +154,50 @@ def _entities_geom_equal(a: DxfEntity, b: DxfEntity, tol: Float32) -> Bool:
                     rev = False
                     break
         return rev
+    if a.kind == DXF_ELLIPSE:
+        var same_center = _pt_near(a.x0, a.y0, b.x0, b.y0, tol)
+        var same_maj = _pt_near(a.x1, a.y1, b.x1, b.y1, tol) or _pt_near(a.x1, a.y1, -b.x1, -b.y1, tol)
+        return (
+            same_center
+            and same_maj
+            and abs(a.ratio - b.ratio) <= max(Float32(1e-3), tol)
+            and abs(a.start_deg - b.start_deg) <= Float32(0.25)
+            and abs(a.end_deg - b.end_deg) <= Float32(0.25)
+        )
+    if a.kind == DXF_SPLINE:
+        if a.closed != b.closed or len(a.points) != len(b.points):
+            return False
+        var n = len(a.points)
+        if n == 0:
+            return True
+        var fwd = True
+        for i in range(n):
+            if not _pt_near(a.points[i].x, a.points[i].y, b.points[i].x, b.points[i].y, tol):
+                fwd = False
+                break
+        if fwd:
+            return True
+        for i in range(n):
+            var bi = n - 1 - i
+            if not _pt_near(a.points[i].x, a.points[i].y, b.points[bi].x, b.points[bi].y, tol):
+                return False
+        return True
+    if a.kind == DXF_DIMENSION:
+        var fwd = _pt_near(a.x0, a.y0, b.x0, b.y0, tol) and _pt_near(a.x1, a.y1, b.x1, b.y1, tol)
+        var rev = _pt_near(a.x0, a.y0, b.x1, b.y1, tol) and _pt_near(a.x1, a.y1, b.x0, b.y0, tol)
+        return (
+            (fwd or rev)
+            and a.text == b.text
+            and abs(a.text_height - b.text_height) <= tol
+        )
+    if a.kind == DXF_INSERT:
+        return (
+            a.block_name == b.block_name
+            and _pt_near(a.x0, a.y0, b.x0, b.y0, tol)
+            and abs(a.scale_x - b.scale_x) <= max(Float32(1e-3), tol)
+            and abs(a.scale_y - b.scale_y) <= max(Float32(1e-3), tol)
+            and abs(a.rotation_deg - b.rotation_deg) <= Float32(0.25)
+        )
     return False
 
 
@@ -245,10 +294,18 @@ def diff_dxf_documents(
     new_doc: DxfDocument,
     tol: Float32 = Float32(1e-3),
 ) -> DxfDiffReport:
-    """Computes geometric drawing revision diff and generates scalloped revision clouds."""
-    var rep = DxfDiffReport(old_doc.name, new_doc.name, new_doc.units)
-    var n_old = len(old_doc.entities)
-    var n_new = len(new_doc.entities)
+    """Computes geometric drawing revision diff (expanding `BLOCK`/`INSERT` references when defined,
+    and comparing `LINE`/`CIRCLE`/`ARC`/`LWPOLYLINE`/`TEXT`/`ELLIPSE`/`SPLINE`/`DIMENSION`/`INSERT`)
+    and generates scalloped revision clouds."""
+    var old_eff = old_doc.copy()
+    if len(old_eff.blocks) > 0:
+        old_eff.entities = expand_dxf_inserts(old_doc)
+    var new_eff = new_doc.copy()
+    if len(new_eff.blocks) > 0:
+        new_eff.entities = expand_dxf_inserts(new_doc)
+    var rep = DxfDiffReport(old_eff.name, new_eff.name, new_eff.units)
+    var n_old = len(old_eff.entities)
+    var n_new = len(new_eff.entities)
     var old_matched = List[Bool](length=n_old, fill=False)
     var new_matched = List[Bool](length=n_new, fill=False)
 
@@ -257,15 +314,15 @@ def diff_dxf_documents(
         for ni in range(n_new):
             if new_matched[ni]:
                 continue
-            if _entities_geom_equal(old_doc.entities[oi], new_doc.entities[ni], tol):
+            if _entities_geom_equal(old_eff.entities[oi], new_eff.entities[ni], tol):
                 old_matched[oi] = True
                 new_matched[ni] = True
                 rep.unchanged_count += 1
-                rep.items.append(DxfDiffItem(DIFF_UNCHANGED, new_doc.entities[ni], oi, ni))
+                rep.items.append(DxfDiffItem(DIFF_UNCHANGED, new_eff.entities[ni], oi, ni))
                 break
 
     # Compute drawing extent for modified-entity proximity radius
-    var b_new = new_doc.compute_bounds()
+    var b_new = new_eff.compute_bounds()
     var extent = max(Float32(1.0), max(b_new[1].x - b_new[0].x, b_new[1].y - b_new[0].y))
     var mod_radius = extent * Float32(0.08)
 
@@ -273,17 +330,17 @@ def diff_dxf_documents(
     for oi in range(n_old):
         if old_matched[oi]:
             continue
-        var ca = _entity_center(old_doc.entities[oi])
+        var ca = _entity_center(old_eff.entities[oi])
         var best_ni = -1
         var best_d = mod_radius
         for ni in range(n_new):
             if new_matched[ni]:
                 continue
-            if old_doc.entities[oi].kind != new_doc.entities[ni].kind:
+            if old_eff.entities[oi].kind != new_eff.entities[ni].kind:
                 continue
-            if old_doc.entities[oi].layer != new_doc.entities[ni].layer:
+            if old_eff.entities[oi].layer != new_eff.entities[ni].layer:
                 continue
-            var cb = _entity_center(new_doc.entities[ni])
+            var cb = _entity_center(new_eff.entities[ni])
             var d = sqrt((ca.x - cb.x) * (ca.x - cb.x) + (ca.y - cb.y) * (ca.y - cb.y))
             if d <= best_d:
                 best_d = d
@@ -292,17 +349,17 @@ def diff_dxf_documents(
             old_matched[oi] = True
             new_matched[best_ni] = True
             rep.modified_count += 1
-            rep.items.append(DxfDiffItem(DIFF_MODIFIED, new_doc.entities[best_ni], oi, best_ni))
+            rep.items.append(DxfDiffItem(DIFF_MODIFIED, new_eff.entities[best_ni], oi, best_ni))
 
     # Pass 3: Remaining unmatched old -> DELETED, remaining unmatched new -> ADDED
     for oi in range(n_old):
         if not old_matched[oi]:
             rep.deleted_count += 1
-            rep.items.append(DxfDiffItem(DIFF_DELETED, old_doc.entities[oi], oi, -1))
+            rep.items.append(DxfDiffItem(DIFF_DELETED, old_eff.entities[oi], oi, -1))
     for ni in range(n_new):
         if not new_matched[ni]:
             rep.added_count += 1
-            rep.items.append(DxfDiffItem(DIFF_ADDED, new_doc.entities[ni], -1, ni))
+            rep.items.append(DxfDiffItem(DIFF_ADDED, new_eff.entities[ni], -1, ni))
 
     var pad = extent * Float32(0.03)
     var gap = extent * Float32(0.06)

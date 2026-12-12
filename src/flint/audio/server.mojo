@@ -1254,6 +1254,7 @@ struct DspEffectSlot(Copyable, Movable):
     var delay_l: List[Float32]
     var delay_r: List[Float32]
     var delay_head: Int
+    var sample_rate: Float32
     var reverb: StereoReverbFDN
     var chorus: StereoChorus
 
@@ -1287,11 +1288,13 @@ struct DspEffectSlot(Copyable, Movable):
             self.delay_l = List[Float32]()
             self.delay_r = List[Float32]()
         self.delay_head = 0
+        self.sample_rate = sr
         self.reverb = StereoReverbFDN(
             max(Float32(0.1), min(Float32(0.94), p0 if p0 > Float32(0.05) else Float32(0.72))),
             max(Float32(0.05), min(Float32(0.95), p1 if p1 > Float32(0.01) else Float32(0.35))),
         )
-        self.chorus = StereoChorus(sr)
+        var ch_rate = p0 if (kind == DSP_FX_CHORUS and p0 > Float32(0.01)) else Float32(0.85)
+        self.chorus = StereoChorus(ch_rate, sr)
 
     def __init__(out self, *, copy: Self):
         self.kind = copy.kind
@@ -1307,11 +1310,28 @@ struct DspEffectSlot(Copyable, Movable):
         self.delay_l = copy.delay_l.copy()
         self.delay_r = copy.delay_r.copy()
         self.delay_head = copy.delay_head
-        self.reverb = StereoReverbFDN(
-            max(Float32(0.1), min(Float32(0.94), copy.p0 if copy.p0 > Float32(0.05) else Float32(0.72))),
-            max(Float32(0.05), min(Float32(0.95), copy.p1 if copy.p1 > Float32(0.01) else Float32(0.35))),
-        )
-        self.chorus = StereoChorus(Float32(48000.0))
+        var sr = max(Float32(8000.0), copy.sample_rate if isfinite(copy.sample_rate) else Float32(48000.0))
+        self.sample_rate = sr
+        self.reverb = StereoReverbFDN(copy.reverb.feedback, copy.reverb.damp)
+        self.reverb.line0 = copy.reverb.line0.copy()
+        self.reverb.line1 = copy.reverb.line1.copy()
+        self.reverb.line2 = copy.reverb.line2.copy()
+        self.reverb.line3 = copy.reverb.line3.copy()
+        self.reverb.idx0 = copy.reverb.idx0
+        self.reverb.idx1 = copy.reverb.idx1
+        self.reverb.idx2 = copy.reverb.idx2
+        self.reverb.idx3 = copy.reverb.idx3
+        self.reverb.lp0 = copy.reverb.lp0
+        self.reverb.lp1 = copy.reverb.lp1
+        self.reverb.lp2 = copy.reverb.lp2
+        self.reverb.lp3 = copy.reverb.lp3
+        var ch_rate = copy.p0 if (copy.kind == DSP_FX_CHORUS and copy.p0 > Float32(0.01)) else Float32(0.85)
+        self.chorus = StereoChorus(ch_rate, sr)
+        self.chorus.buf_l = copy.chorus.buf_l.copy()
+        self.chorus.buf_r = copy.chorus.buf_r.copy()
+        self.chorus.write_idx = copy.chorus.write_idx
+        self.chorus.lfo_phase = copy.chorus.lfo_phase
+        self.chorus.lfo_inc = copy.chorus.lfo_inc
 
     @staticmethod
     def make_eq(freq_hz: Float32, q: Float32, gain_db: Float32, band_mode: Int = 1, sr: Float32 = 48000.0) -> Self:
@@ -1591,8 +1611,10 @@ struct AudioBus(Copyable, Movable):
     # Per-quantum RMS energy (used by sidechain followers & UI meters)
     var last_rms_db: Float32
     var last_peak: Float32
-    # Pre-allocated stereo mix buffer (MAX_QUANTUM_FRAMES * 2)
+    # Pre-allocated stereo mix buffer (MAX_QUANTUM_FRAMES * 2) + 1-quantum feedback send carry
     var buf_lr: List[Float32]
+    var feedback_lr: List[Float32]
+    var has_feedback: Bool
 
     def __init__(out self, id: Int, name: String, parent_bus: Int = BUS_MASTER, sample_rate: Float32 = 48000.0):
         self.id = id
@@ -1630,6 +1652,8 @@ struct AudioBus(Copyable, Movable):
         self.last_rms_db = -100.0
         self.last_peak = 0.0
         self.buf_lr = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=0.0)
+        self.feedback_lr = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=0.0)
+        self.has_feedback = False
 
     def set_eq_db(mut self, low_db: Float32, mid_db: Float32, high_db: Float32):
         self.eq_low_gain = exp(low_db * Float32(0.11512925465))
@@ -1803,86 +1827,15 @@ struct CyclesStemNode(Movable):
         mut dsend_r: List[Float32],
         frames: Int,
     ):
-        """Steps `CyclesEngine` directly into pre-allocated `out_lr` (`frames * 2` floats) with
-        reverb & delay routing, zero `List[Event]` allocations and zero `Voice.copy()` copies."""
-        for i in range(frames * 2):
-            out_lr[i] = 0.0
-        for f in range(frames):
-            send_l[f] = 0.0
-            send_r[f] = 0.0
-            dsend_l[f] = 0.0
-            dsend_r[f] = 0.0
-        var begin = eng.now()
-        var end = eng.cycle_at(eng.frames_since + frames)
-        var span = (end - begin).to_float()
-        if span > 0.0 and len(prebaked) > 0 and prebaked_cycles > 0:
-            var period_i = prebaked_cycles
-            var period = Frac.of(period_i)
-            var cyc_i = begin.sam()
-            var base_k = cyc_i // period_i
-            if cyc_i < 0 and (cyc_i % period_i) != 0:
-                base_k -= 1
-            var shift = Frac.of(base_k * period_i)
-            var b_mod = begin - shift
-            var e_mod = end - shift
-            if e_mod <= period:
-                Self._spawn_prebaked_range(
-                    eng, prebaked, b_mod, e_mod, b_mod, span, frames, Frac(0, 1)
-                )
-            else:
-                Self._spawn_prebaked_range(
-                    eng, prebaked, b_mod, period, b_mod, span, frames, Frac(0, 1)
-                )
-                Self._spawn_prebaked_range(
-                    eng, prebaked, Frac(0, 1), e_mod - period, b_mod, span, frames, period
-                )
-
-        var dlen = len(eng.delay_l)
-        var dframes = max(1, min(dlen - 1, Int(eng.delay_time * eng.sr)))
-
-        var vi = 0
-        while vi < len(eng.voices):
-            # Move-swap out of `eng.voices[vi]` into a stack `Voice(VK_NONE)` (zero list copies).
-            var v = Voice(VK_NONE)
-            swap(eng.voices[vi], v)
-            for f in range(v.wait, frames):
-                if v.t >= v.life:
-                    break
-                var x = eng._sample(v)
-                v.t += 1
-                var l = x * v.gain_l
-                var r = x * v.gain_r
-                out_lr[f * 2] += l
-                out_lr[f * 2 + 1] += r
-                if v.room > Float32(0.0):
-                    send_l[f] += l * v.room
-                    send_r[f] += r * v.room
-                if v.delay_send > Float32(0.0):
-                    dsend_l[f] += l * v.delay_send
-                    dsend_r[f] += r * v.delay_send
-            v.wait = 0
-            if v.t >= v.life:
-                var last = len(eng.voices) - 1
-                var tail = eng.voices.pop()
-                if vi != last:
-                    eng.voices[vi] = tail^
-            else:
-                swap(eng.voices[vi], v)
-                vi += 1
-
-        for f in range(frames):
-            var wet = eng.reverb.process_send(send_l[f], send_r[f])
-            var read = (eng.delay_idx - dframes + dlen) % dlen
-            var dl = eng.delay_l[read]
-            var dr = eng.delay_r[read]
-            eng.delay_l[eng.delay_idx] = dsend_l[f] + dr * eng.delay_fb
-            eng.delay_r[eng.delay_idx] = dsend_r[f] + dl * eng.delay_fb
-            eng.delay_idx = (eng.delay_idx + 1) % dlen
-            out_lr[f * 2] = soft_clip_tanh((out_lr[f * 2] + wet[0] * Float32(1.4) + dl) * eng.master)
-            out_lr[f * 2 + 1] = soft_clip_tanh((out_lr[f * 2 + 1] + wet[1] * Float32(1.4) + dr) * eng.master)
-
-        eng.frames_since += frames
-        eng.advance_envelopes(frames)
+        """Steps `CyclesEngine` directly into pre-allocated `out_lr` (`frames * 2` floats) via
+        `eng.render_into` using full per-orbit `FxOrbit` delay/reverb buffers & arena queries."""
+        _ = prebaked
+        _ = prebaked_cycles
+        _ = send_l
+        _ = send_r
+        _ = dsend_l
+        _ = dsend_r
+        eng.render_into(frames, out_lr)
 
     def mix_into_bus(mut self, mut bus_lr: List[Float32], frames: Int):
         if not self.active or frames <= 0:
@@ -2197,9 +2150,13 @@ struct AudioRtEngine(Movable):
     var voices: List[PhysicalVoice]
     var buses: List[AudioBus]
     var post_order: List[Int]
+    var bus_order_pos: List[Int]
     var topo_state: List[Int]
     var topo_stack_bus: List[Int]
     var topo_stack_phase: List[Int]
+    var far_ref_ring_addr: Int
+    var far_ref_phase: Float64
+    var far_ref_scratch: List[Float32]
     var reverb_zones: List[StereoReverbFDN]
     var aux_gains: Array[Float32, AUX_REVERB_ZONES]
     var reverb_target_fb: Array[Float32, AUX_REVERB_ZONES]
@@ -2373,6 +2330,10 @@ struct AudioRtEngine(Movable):
         self.topo_state = List[Int](length=MAX_AUDIO_BUSES, fill=0)
         self.topo_stack_bus = List[Int](capacity=MAX_AUDIO_BUSES * 2)
         self.topo_stack_phase = List[Int](capacity=MAX_AUDIO_BUSES * 2)
+        self.bus_order_pos = List[Int](length=MAX_AUDIO_BUSES, fill=0)
+        self.far_ref_ring_addr = live_pcm_ring_alloc(16000)
+        self.far_ref_phase = 0.0
+        self.far_ref_scratch = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
         self.reverb_zones = List[StereoReverbFDN](capacity=AUX_REVERB_ZONES)
         self.reverb_zones.append(StereoReverbFDN(0.58, 0.48))
         self.reverb_zones.append(StereoReverbFDN(0.84, 0.28))
@@ -2712,6 +2673,19 @@ struct AudioRtEngine(Movable):
                             if len(self.topo_stack_bus) < MAX_AUDIO_BUSES * 2:
                                 self.topo_stack_bus.append(child)
                                 self.topo_stack_phase.append(0)
+                    # Include MixSend edges: any bus `src` sending into `b` must run before `b`
+                    for src in range(n - 1, -1, -1):
+                        if src == b or self.topo_state[src] != 0:
+                            continue
+                        var sends_to_b = False
+                        for si in range(len(self.buses[src].sends)):
+                            var snd = self.buses[src].sends[si]
+                            if snd.target_bus == b and snd.gain > Float32(1.0e-5):
+                                sends_to_b = True
+                                break
+                        if sends_to_b and len(self.topo_stack_bus) < MAX_AUDIO_BUSES * 2:
+                            self.topo_stack_bus.append(src)
+                            self.topo_stack_phase.append(0)
                 else:
                     _ = self.topo_stack_bus.pop()
                     _ = self.topo_stack_phase.pop()
@@ -2719,6 +2693,12 @@ struct AudioRtEngine(Movable):
                         self.topo_state[b] = 2
                         if len(self.post_order) < MAX_AUDIO_BUSES:
                             self.post_order.append(b)
+        for i in range(len(self.bus_order_pos)):
+            self.bus_order_pos[i] = -1
+        for i in range(len(self.post_order)):
+            var bid = self.post_order[i]
+            if bid >= 0 and bid < len(self.bus_order_pos):
+                self.bus_order_pos[bid] = i
 
     @staticmethod
     def _free_retired_cmd(rcmd: AudioCmd):
@@ -3475,6 +3455,7 @@ struct AudioRtEngine(Movable):
                             break
                     if not updated and len(self.buses[b].sends) < MAX_BUS_SENDS:
                         self.buses[b].sends.append(MixSend(dst_b, sg, pre_f))
+                    self.rebuild_topology()
             elif k == ACMD_SET_PORTAL_OPENNESS:
                 if isfinite(cmd.p0):
                     self.portal_openness_local = max(Float32(0.0), min(Float32(1.0), cmd.p0))
@@ -3588,6 +3569,9 @@ struct AudioRtEngine(Movable):
         if self.running_atomic != 0:
             external_call["free", NoneType](self.running_atomic)
             self.running_atomic = 0
+        if self.far_ref_ring_addr != 0:
+            live_pcm_ring_free(self.far_ref_ring_addr)
+            self.far_ref_ring_addr = 0
 
     @staticmethod
     @always_inline
@@ -4103,8 +4087,14 @@ struct AudioRtEngine(Movable):
 
         var n_buses = len(self.buses)
         for b in range(n_buses):
-            for i in range(n_frames * 2):
-                self.buses[b].buf_lr[i] = 0.0
+            if self.buses[b].has_feedback:
+                for i in range(n_frames * 2):
+                    self.buses[b].buf_lr[i] = self.buses[b].feedback_lr[i]
+                    self.buses[b].feedback_lr[i] = 0.0
+                self.buses[b].has_feedback = False
+            else:
+                for i in range(n_frames * 2):
+                    self.buses[b].buf_lr[i] = 0.0
         for z in range(AUX_REVERB_ZONES):
             var z_off = z * MAX_QUANTUM_FRAMES
             for f in range(n_frames):
@@ -4502,16 +4492,26 @@ struct AudioRtEngine(Movable):
         var eq_active_eps = Float32(1.0e-5)
         for po_i in range(len(self.post_order)):
             var b = self.post_order[po_i]
-            # Pre-fader bus-to-bus MixGraph sends (SIMD4 vectorized)
+            # Pre-fader bus-to-bus MixGraph sends (SIMD4 vectorized; feedback cycles carry to next quantum)
             for si in range(len(self.buses[b].sends)):
                 var snd = self.buses[b].sends[si]
                 if snd.pre_fader and snd.gain > Float32(1.0e-5) and snd.target_bus >= 0 and snd.target_bus < n_buses and snd.target_bus != b:
-                    _simd4_mix_add_scaled_ptr(
-                        Int(self.buses[snd.target_bus].buf_lr.unsafe_ptr()),
-                        Int(self.buses[b].buf_lr.unsafe_ptr()),
-                        n_frames * 2,
-                        snd.gain,
-                    )
+                    var dst_pos = self.bus_order_pos[snd.target_bus] if snd.target_bus < len(self.bus_order_pos) else -1
+                    if dst_pos > po_i:
+                        _simd4_mix_add_scaled_ptr(
+                            Int(self.buses[snd.target_bus].buf_lr.unsafe_ptr()),
+                            Int(self.buses[b].buf_lr.unsafe_ptr()),
+                            n_frames * 2,
+                            snd.gain,
+                        )
+                    else:
+                        _simd4_mix_add_scaled_ptr(
+                            Int(self.buses[snd.target_bus].feedback_lr.unsafe_ptr()),
+                            Int(self.buses[b].buf_lr.unsafe_ptr()),
+                            n_frames * 2,
+                            snd.gain,
+                        )
+                        self.buses[snd.target_bus].has_feedback = True
 
             if b == BUS_MASTER:
                 var rev_slew = self.reverb_slew_coeff
@@ -4683,16 +4683,26 @@ struct AudioRtEngine(Movable):
             )
             self.buses[b].last_peak = peak_b
 
-            # Post-fader bus-to-bus MixGraph sends (SIMD4 vectorized)
+            # Post-fader bus-to-bus MixGraph sends (SIMD4 vectorized; feedback cycles carry to next quantum)
             for si in range(len(self.buses[b].sends)):
                 var snd = self.buses[b].sends[si]
                 if not snd.pre_fader and snd.gain > Float32(1.0e-5) and snd.target_bus >= 0 and snd.target_bus < n_buses and snd.target_bus != b:
-                    _simd4_mix_add_scaled_ptr(
-                        Int(self.buses[snd.target_bus].buf_lr.unsafe_ptr()),
-                        Int(self.buses[b].buf_lr.unsafe_ptr()),
-                        n_frames * 2,
-                        snd.gain,
-                    )
+                    var dst_pos = self.bus_order_pos[snd.target_bus] if snd.target_bus < len(self.bus_order_pos) else -1
+                    if dst_pos > po_i:
+                        _simd4_mix_add_scaled_ptr(
+                            Int(self.buses[snd.target_bus].buf_lr.unsafe_ptr()),
+                            Int(self.buses[b].buf_lr.unsafe_ptr()),
+                            n_frames * 2,
+                            snd.gain,
+                        )
+                    else:
+                        _simd4_mix_add_scaled_ptr(
+                            Int(self.buses[snd.target_bus].feedback_lr.unsafe_ptr()),
+                            Int(self.buses[b].buf_lr.unsafe_ptr()),
+                            n_frames * 2,
+                            snd.gain,
+                        )
+                        self.buses[snd.target_bus].has_feedback = True
 
             if b != BUS_MASTER:
                 for z in range(AUX_REVERB_ZONES):
@@ -4766,6 +4776,24 @@ struct AudioRtEngine(Movable):
             var pk = max(abs(fl), abs(fr))
             if pk > master_pk:
                 master_pk = pk
+
+        # Tap final mixed stereo output (downmixed & resampled to 16 kHz mono) into lock-free AEC far-end ring
+        if self.far_ref_ring_addr != 0 and n_frames > 0:
+            var step = Float64(self.sample_rate) / Float64(16000.0)
+            var ref_n = 0
+            var ph = self.far_ref_phase
+            while ph < Float64(n_frames) and ref_n < len(self.far_ref_scratch):
+                var i0 = Int(ph)
+                var i1 = min(n_frames - 1, i0 + 1)
+                var frac = Float32(ph - Float64(i0))
+                var m0 = Float32(0.5) * (out_lr[i0 * 2] + out_lr[i0 * 2 + 1])
+                var m1 = Float32(0.5) * (out_lr[i1 * 2] + out_lr[i1 * 2 + 1])
+                self.far_ref_scratch[ref_n] = m0 + (m1 - m0) * frac
+                ref_n += 1
+                ph += step
+            self.far_ref_phase = ph - Float64(n_frames)
+            if ref_n > 0:
+                _ = live_pcm_push(self.far_ref_ring_addr, self.far_ref_scratch, ref_n)
 
         var q_sub = sqrt(max(Float32(0.0), sub_sq * inv_frames))
         var q_mid = sqrt(max(Float32(0.0), mid_sq * inv_frames))
@@ -5383,6 +5411,34 @@ struct AudioServer(Resource, Movable):
     @always_inline
     def rt_engine_address(self) -> Int:
         return self.rt_core_addr
+
+    def far_end_reference_available(self) -> Int:
+        """Returns number of 16 kHz mono far-end AEC reference samples queued from `render_quantum`."""
+        if self.rt_core_addr == 0:
+            return 0
+        var addr = self._rt_core()[].far_ref_ring_addr
+        if addr == 0:
+            return 0
+        return live_pcm_available(addr)
+
+    def read_far_end_reference(self, mut dst: List[Int16], max_samples: Int = 320) -> Int:
+        """Pops up to `max_samples` 16 kHz mono Int16 samples from the lock-free master mix tap
+        for `VoipRuntimeResource.set_far_end_reference` (NLMS acoustic echo cancellation)."""
+        dst.clear()
+        if self.rt_core_addr == 0 or max_samples <= 0:
+            return 0
+        var addr = self._rt_core()[].far_ref_ring_addr
+        if addr == 0:
+            return 0
+        var got = 0
+        while got < max_samples:
+            var popped = live_pcm_pop_sample(addr)
+            if not popped[0]:
+                break
+            var s = max(Float32(-1.0), min(Float32(1.0), popped[1]))
+            dst.append(Int16(Int(s * Float32(32767.0))))
+            got += 1
+        return got
 
     def drain_retired(mut self) -> Int:
         """Reclaims payloads retired by the RT thread on the caller/main thread."""

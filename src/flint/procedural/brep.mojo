@@ -285,6 +285,12 @@ struct BRepSolid(Copyable, Movable):
             return self.vertices_f64[idx]
         return Vec3d.from_vec3(self.vertices[idx])
 
+    def ensure_f64_sync(mut self):
+        """Ensures `vertices_f64` has exact 1:1 length parity with `vertices`."""
+        while len(self.vertices_f64) < len(self.vertices):
+            var idx = len(self.vertices_f64)
+            self.vertices_f64.append(Vec3d.from_vec3(self.vertices[idx]))
+
     def add_edge_curve(mut self, ec: EdgeCurve):
         self.edge_curves.append(ec)
 
@@ -750,19 +756,100 @@ def brep_shell(
 # Transforms & Mirror
 # ---------------------------------------------------------------------------
 
+@always_inline
+def _quat_rotate_f64(q: Quat, v: Vec3d) -> Vec3d:
+    """Rotates a precision Float64 `Vec3d` by unit quaternion `q` without Float32 truncation."""
+    var qx = Float64(q.x)
+    var qy = Float64(q.y)
+    var qz = Float64(q.z)
+    var qw = Float64(q.w)
+    var tx = 2.0 * (qy * v.z - qz * v.y)
+    var ty = 2.0 * (qz * v.x - qx * v.z)
+    var tz = 2.0 * (qx * v.y - qy * v.x)
+    return Vec3d(
+        v.x + qw * tx + (qy * tz - qz * ty),
+        v.y + qw * ty + (qz * tx - qx * tz),
+        v.z + qw * tz + (qx * ty - qy * tx),
+    )
+
+
+@always_inline
+def _norm_f64(v: Vec3d) -> Vec3d:
+    var l2 = v.x * v.x + v.y * v.y + v.z * v.z
+    if l2 < 1.0e-24:
+        return Vec3d(0.0, 1.0, 0.0)
+    var inv = 1.0 / sqrt(l2)
+    return Vec3d(v.x * inv, v.y * inv, v.z * inv)
+
+
+@always_inline
+def _reflect_pt_f64(p: Vec3d, origin: Vec3d, n: Vec3d) -> Vec3d:
+    var dx = p.x - origin.x
+    var dy = p.y - origin.y
+    var dz = p.z - origin.z
+    var d = dx * n.x + dy * n.y + dz * n.z
+    return Vec3d(p.x - 2.0 * d * n.x, p.y - 2.0 * d * n.y, p.z - 2.0 * d * n.z)
+
+
+@always_inline
+def _reflect_dir_f64(v: Vec3d, n: Vec3d) -> Vec3d:
+    var d = v.x * n.x + v.y * n.y + v.z * n.z
+    return _norm_f64(Vec3d(v.x - 2.0 * d * n.x, v.y - 2.0 * d * n.y, v.z - 2.0 * d * n.z))
+
+
 def brep_transformed(
     solid: BRepSolid,
     translation: Vec3 = Vec3(),
     rotation: Quat = Quat.identity(),
     scale: Vec3 = Vec3(1.0, 1.0, 1.0),
 ) -> BRepSolid:
+    """Transforms `solid` while updating `vertices_f64`, `vertices`, `AnalyticSurface`, and `EdgeCurve` in lockstep."""
     var out = solid.copy()
+    out.ensure_f64_sync()
     var q = rotation.normalized()
-    var neg_scale = (scale.x * scale.y * scale.z) < Float32(0.0)
-    for i in range(len(out.vertices)):
-        var p = out.vertices[i]
-        var ps = Vec3(p.x * scale.x, p.y * scale.y, p.z * scale.z)
-        out.vertices[i] = translation + q.rotate(ps)
+    var tx = Float64(translation.x)
+    var ty = Float64(translation.y)
+    var tz = Float64(translation.z)
+    var sx = Float64(scale.x)
+    var sy = Float64(scale.y)
+    var sz = Float64(scale.z)
+    var neg_scale = (sx * sy * sz) < 0.0
+    var mean_abs_scale = (abs(sx) + abs(sy) + abs(sz)) / 3.0
+
+    for i in range(len(out.vertices_f64)):
+        var p64 = out.vertices_f64[i]
+        var ps = Vec3d(p64.x * sx, p64.y * sy, p64.z * sz)
+        var pr = _quat_rotate_f64(q, ps)
+        var pt = Vec3d(tx + pr.x, ty + pr.y, tz + pr.z)
+        out.vertices_f64[i] = pt
+        if i < len(out.vertices):
+            out.vertices[i] = pt.to_vec3()
+
+    for fi in range(len(out.faces)):
+        ref surf = out.faces[fi].surface
+        var os = Vec3d(surf.origin.x * sx, surf.origin.y * sy, surf.origin.z * sz)
+        var orot = _quat_rotate_f64(q, os)
+        surf.origin = Vec3d(tx + orot.x, ty + orot.y, tz + orot.z)
+        if surf.kind == SURFACE_PLANE:
+            # Plane normal transforms by inverse-transpose of scale (1/s) then rotation
+            var isx = (1.0 / sx) if abs(sx) > 1.0e-12 else 1.0
+            var isy = (1.0 / sy) if abs(sy) > 1.0e-12 else 1.0
+            var isz = (1.0 / sz) if abs(sz) > 1.0e-12 else 1.0
+            var an = _norm_f64(_quat_rotate_f64(q, Vec3d(surf.axis.x * isx, surf.axis.y * isy, surf.axis.z * isz)))
+            surf.axis = Vec3d(-an.x, -an.y, -an.z) if neg_scale else an
+        else:
+            surf.axis = _norm_f64(_quat_rotate_f64(q, Vec3d(surf.axis.x * sx, surf.axis.y * sy, surf.axis.z * sz)))
+            surf.radius = surf.radius * mean_abs_scale
+
+    for ei in range(len(out.edge_curves)):
+        ref ec = out.edge_curves[ei]
+        var cs = Vec3d(ec.center.x * sx, ec.center.y * sy, ec.center.z * sz)
+        var crot = _quat_rotate_f64(q, cs)
+        ec.center = Vec3d(tx + crot.x, ty + crot.y, tz + crot.z)
+        var ax = _norm_f64(_quat_rotate_f64(q, Vec3d(ec.axis.x * sx, ec.axis.y * sy, ec.axis.z * sz)))
+        ec.axis = Vec3d(-ax.x, -ax.y, -ax.z) if neg_scale else ax
+        ec.radius = ec.radius * mean_abs_scale
+
     if neg_scale:
         _flip_solid_winding(out)
     else:
@@ -776,14 +863,34 @@ def brep_mirrored(
     plane_point: Vec3 = Vec3(),
     plane_normal: Vec3 = Vec3(1.0, 0.0, 0.0),
 ) -> BRepSolid:
-    """Reflects `solid` across `(plane_point, plane_normal)` and flips winding to keep positive volume."""
+    """Reflects `solid` across `(plane_point, plane_normal)` in Float64, updating `vertices_f64`,
+    `AnalyticSurface`, and `EdgeCurve`, and flips winding to keep positive volume."""
     var out = solid.copy()
-    var n = plane_normal.normalized()
-    if n.length_squared() < Float32(1e-8):
-        n = Vec3(1.0, 0.0, 0.0)
-    for i in range(len(out.vertices)):
-        var d = (out.vertices[i] - plane_point).dot(n)
-        out.vertices[i] = out.vertices[i] - n * (Float32(2.0) * d)
+    out.ensure_f64_sync()
+    var n32 = plane_normal.normalized()
+    if n32.length_squared() < Float32(1e-8):
+        n32 = Vec3(1.0, 0.0, 0.0)
+    var orig64 = Vec3d.from_vec3(plane_point)
+    var n64 = _norm_f64(Vec3d.from_vec3(n32))
+
+    for i in range(len(out.vertices_f64)):
+        var pt = _reflect_pt_f64(out.vertices_f64[i], orig64, n64)
+        out.vertices_f64[i] = pt
+        if i < len(out.vertices):
+            out.vertices[i] = pt.to_vec3()
+
+    for fi in range(len(out.faces)):
+        ref surf = out.faces[fi].surface
+        surf.origin = _reflect_pt_f64(surf.origin, orig64, n64)
+        surf.axis = _reflect_dir_f64(surf.axis, n64)
+
+    for ei in range(len(out.edge_curves)):
+        ref ec = out.edge_curves[ei]
+        ec.center = _reflect_pt_f64(ec.center, orig64, n64)
+        var rax = _reflect_dir_f64(ec.axis, n64)
+        # Reflection flips orientation of circular/arc curves
+        ec.axis = Vec3d(-rax.x, -rax.y, -rax.z)
+
     _flip_solid_winding(out)
     return out^
 

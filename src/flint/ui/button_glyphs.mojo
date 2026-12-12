@@ -85,6 +85,21 @@ comptime SHAPE_DPAD: Int = 3
 comptime SHAPE_STICK: Int = 4
 
 
+@fieldwise_init
+struct ResolvedButtonGlyph(Copyable, Movable):
+    """Typed prompt glyph preserving controller shape, symbol button ID, label & RGB accent."""
+    var shape: Int
+    var button_id: Int
+    var label: String
+    var color_rgb: UInt32
+
+    def __init__(out self):
+        self.shape = SHAPE_KEYCAP
+        self.button_id = -1
+        self.label = String("")
+        self.color_rgb = UInt32(0xE2E8F0)
+
+
 def action_names() -> List[String]:
     return [
         String("jump"),
@@ -229,21 +244,47 @@ def button_from_pad_code(pad_code: Int) -> Int:
     return BUTTON_LEFT_STICK
 
 
-def glyph_from_input_map(
-    input_map: InputMap, action_name: String
-) -> Tuple[Int, String, UInt32]:
-    """Resolves `(shape, label, color_rgb)` dynamically from a game's live `InputMap`."""
+def resolve_button_glyph_from_input_map(
+    input_map: InputMap,
+    action_name: String,
+    pad_layout: Int = -1,
+) -> ResolvedButtonGlyph:
+    """Resolves typed `ResolvedButtonGlyph(shape, button_id, label, color_rgb)` from a live `InputMap`,
+    honoring Xbox (`PAD_LAYOUT_XBOX`), PlayStation (`PAD_LAYOUT_SONY`), and Nintendo Switch (`PAD_LAYOUT_SWITCH`)."""
     var pg = input_map.prompt_glyph_for(action_name)
     if pg.device_kind == INPUT_DEV_KBM:
-        return (SHAPE_KEYCAP, pg.label, pg.color_rgba8 & UInt32(0x00FFFFFF))
-    var sony = pg.device_kind == INPUT_DEV_SONY
+        return ResolvedButtonGlyph(
+            SHAPE_KEYCAP, -1, pg.label, pg.color_rgba8 & UInt32(0x00FFFFFF)
+        )
+    var eff_layout = pad_layout
+    if eff_layout < 0:
+        eff_layout = PAD_LAYOUT_SONY if pg.device_kind == INPUT_DEV_SONY else PAD_LAYOUT_XBOX
     var btn = button_from_pad_code(pg.symbol_id)
+    if pg.symbol_id < 0:
+        if pg.label == "RS" or pg.label == "R":
+            btn = BUTTON_RIGHT_STICK
+        elif pg.label == "LT" or pg.label == "L2" or pg.label == "ZL":
+            btn = BUTTON_LT
+        elif pg.label == "RT" or pg.label == "R2" or pg.label == "ZR":
+            btn = BUTTON_RT
     var shape = pad_shape(btn)
-    var lbl = pad_label(btn, sony)
-    if lbl.byte_length() == 0 and not sony:
+    var lbl = pad_label_for_layout(btn, eff_layout)
+    if lbl.byte_length() == 0 and eff_layout != PAD_LAYOUT_SONY:
         lbl = pg.label
-    var col = face_color(btn, sony) if shape == SHAPE_FACE else (pg.color_rgba8 & UInt32(0x00FFFFFF))
-    return (shape, lbl, col)
+    var col = (
+        face_color_for_layout(btn, eff_layout)
+        if shape == SHAPE_FACE
+        else (pg.color_rgba8 & UInt32(0x00FFFFFF))
+    )
+    return ResolvedButtonGlyph(shape, btn, lbl, col)
+
+
+def glyph_from_input_map(
+    input_map: InputMap, action_name: String, pad_layout: Int = -1
+) -> Tuple[Int, String, UInt32]:
+    """Resolves `(shape, label, color_rgb)` dynamically from a game's live `InputMap`."""
+    var rg = resolve_button_glyph_from_input_map(input_map, action_name, pad_layout)
+    return (rg.shape, rg.label, rg.color_rgb)
 
 
 def pad_shape(button: Int) -> Int:

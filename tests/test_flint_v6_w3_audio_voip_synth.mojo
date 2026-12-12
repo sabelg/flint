@@ -27,6 +27,7 @@ from std.sys import size_of
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.app.engine_app import AppConfig, EngineApp
+from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr
 from flint.audio.acoustics import (
     AcousticMaterialTable,
     MAT_CARPET,
@@ -67,6 +68,7 @@ from flint.audio.plugin import (
 from flint.audio.server import (
     AudioCmd,
     AudioServer,
+    BUS_AMBIENCE,
     BUS_MASTER,
     BUS_MUSIC,
     BUS_SFX,
@@ -96,6 +98,15 @@ from flint.ml.diff_audio import (
     fit_modal_audio_cpu,
     synthesize_modal_ddsp_waveform,
 )
+from flint.net.hub import NetHub
+from flint.net.plugin import (
+    NET_MODE_VIRTUAL,
+    NetConfigResource,
+    NetPlugin,
+    NetReplicationResource,
+    NetTransportResource,
+)
+from flint.net.virtual_sim import VirtualEndpoint, VirtualNetSim
 from flint.net.voip import (
     HangoverVad,
     NlmsEchoCanceller,
@@ -113,7 +124,14 @@ from flint.net.voip import (
 )
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.platform.audio import load_wav
-from flint.platform.os import close_fd, file_size, open_read, remove_file
+from flint.platform.os import (
+    close_fd,
+    file_size,
+    open_read,
+    read_bytes,
+    remove_file,
+    write_bytes,
+)
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, TransformPlugin
 from flint.studio.audio_deck_panel import AudioDeckPanelState
 
@@ -739,10 +757,150 @@ def test_pillar4_voip_plugin_end_to_end() raises:
     print("  [PASS] Pillar 4: VoipPlugin Mic/AEC/VAD -> AOI -> LPC Jitter -> Live SPSC BUS_VOICE Spatial + Occlusion + Ducking")
 
 
+def test_round2_audio_cycles_voip_regressions() raises:
+    # R2-55a: DspEffectSlot copy preserves custom sample_rate & StereoChorus rate/lfo_inc
+    var fx_ch = DspEffectSlot.make_chorus(Float32(1.5), Float32(5.0), Float32(0.4), Float32(44100.0))
+    var fx_ch_copy = fx_ch.copy()
+    assert_true(abs(fx_ch_copy.sample_rate - Float32(44100.0)) < Float32(0.01))
+    assert_true(abs(fx_ch_copy.chorus.lfo_inc - fx_ch.chorus.lfo_inc) < Float32(1.0e-6))
+
+    # R2-55b: MixSend targeting an earlier sibling bus (BUS_AMBIENCE -> BUS_SFX) preserves same-quantum audio
+    var srv_topo = AudioServer(48000, 256)
+    var topo_g = MixGraph.create_default()
+    var amb_idx = topo_g.node_mut(BUS_AMBIENCE)
+    topo_g.nodes[amb_idx].gain = Float32(0.0)  # Mute direct Ambience -> Master path
+    topo_g.nodes[amb_idx].add_send(BUS_SFX, Float32(1.0), True)  # Pre-fader send to earlier bus BUS_SFX
+    assert_true(srv_topo.install_mix_graph(topo_g^))
+    var topo_tone = _make_sine_pcm16(Float32(660.0), 4096, 48000, Float32(0.8))
+    var topo_aid = srv_topo.register_pcm16_asset(topo_tone, 1, 48000)
+    assert_true(srv_topo.play_2d(topo_aid, Float32(1.0), Float32(1.0), Float32(0.0), BUS_AMBIENCE, False).is_valid())
+    var topo_q0 = _render_offline_block(srv_topo, 256)
+    assert_true(_rms_interleaved(topo_q0) > Float32(0.05))
+
+    # R2-62a: AudioServer far-end AEC reference tap feeds VoipRuntimeResource.pull_far_end_reference
+    assert_true(srv_topo.far_end_reference_available() > 0)
+    var voip_ref = VoipRuntimeResource(UInt32(77))
+    var pulled_ref = voip_ref.pull_far_end_reference(srv_topo)
+    assert_true(pulled_ref > 0)
+    srv_topo.stop()
+
+    # R2-61: Live CyclesStemNode renders full FxOrbit delay buffer cleanly (well past 4 samples)
+    var srv_cyc = AudioServer(48000, 256)
+    _ = srv_cyc.add_cycles_stem('d1 $ s "bd" # orbit 0 # delay 0.65 # delaytime 0.05', BUS_MUSIC)
+    var cyc_pcm = _render_offline_block(srv_cyc, 4096)
+    assert_true(_rms_interleaved(cyc_pcm, 0, 1024) > Float32(0.01))
+    assert_true(_rms_interleaved(cyc_pcm, 2200, 3200) > Float32(0.002))
+    srv_cyc.stop()
+
+    # R2-62b: Networked _NET_VOIP_MAGIC + server-side filter_voip_aoi_recipients relay over VirtualNetSim
+    var vsim = VirtualNetSim(seed=0xF01B22, one_way_latency_ms=5.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var srv_hub = NetHub[VirtualEndpoint](vsim.create_ipv4_peer(0, 9610), True)
+    var srv_ep = srv_hub.local_endpoint()
+    var cli_hub = NetHub[VirtualEndpoint](vsim.create_ipv4_peer(1, 9610), False)
+    var c_cid = cli_hub.connect(srv_ep)
+    assert_true(cli_hub.send_unreliable(c_cid, List[UInt8](), vsim.now_ms()))
+
+    var net_srv = EngineApp(AppConfig(worker_threads=0))
+    net_srv.add_plugin(TransformPlugin())
+    net_srv.add_plugin(AudioPlugin(headless=True))
+    net_srv.add_plugin(VoipPlugin(local_talker_id=UInt32(1), loopback_mic=True))
+    net_srv.insert_resource(NetConfigResource(NET_MODE_VIRTUAL))
+    net_srv.add_plugin(NetPlugin())
+    net_srv.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(srv_hub^)
+
+    var net_cli = EngineApp(AppConfig(worker_threads=0))
+    net_cli.add_plugin(TransformPlugin())
+    net_cli.add_plugin(AudioPlugin(headless=True))
+    net_cli.add_plugin(VoipPlugin(local_talker_id=UInt32(2), loopback_mic=True))
+    net_cli.insert_resource(NetConfigResource(NET_MODE_VIRTUAL))
+    net_cli.add_plugin(NetPlugin())
+    net_cli.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(cli_hub^)
+
+    var srv_lis = net_srv.world.spawn()
+    _ = net_srv.world.insert(srv_lis, LocalTransform(Vec3(0.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = net_srv.world.insert(srv_lis, GlobalTransform())
+    _ = net_srv.world.insert(srv_lis, AudioListenerComponent(True, 0, Float32(1.0), False))
+
+    var cli_lis = net_cli.world.spawn()
+    _ = net_cli.world.insert(cli_lis, LocalTransform(Vec3(2.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = net_cli.world.insert(cli_lis, GlobalTransform())
+    _ = net_cli.world.insert(cli_lis, AudioListenerComponent(True, 0, Float32(1.0), False))
+
+    net_cli.resources.get_ptr_mut[VoipRuntimeResource]().value()[unsafe_offset=0].capture.push_loopback_sine(
+        Float32(340.0), Float32(0.65), VOIP_FRAME_SAMPLES * 6
+    )
+    var dt = Float32(0.02)
+    for _ in range(12):
+        net_cli.step_one_frame(dt)
+        vsim.advance_ms(20.0)
+        net_srv.step_one_frame(dt)
+        vsim.advance_ms(20.0)
+
+    var cli_rep = net_cli.resources.get_ptr[NetReplicationResource]().value()
+    var srv_rep = net_srv.resources.get_ptr[NetReplicationResource]().value()
+    assert_true(cli_rep[unsafe_offset=0].voip_packets_sent >= 1)
+    assert_true(srv_rep[unsafe_offset=0].voip_packets_received >= 1)
+    net_cli.shutdown()
+    net_srv.shutdown()
+    _ = vsim.now_ms()
+
+    # R2-58: .flpk CRC-64-ECMA page verification + loop_start/loop_length enforcement
+    var ogg_raw = read_bytes("tests/fixtures/audio/vorbis_stereo_44k.ogg")
+    assert_true(len(ogg_raw) > 1024)
+    var ogg_len = len(ogg_raw)
+    var num_pages = (ogg_len + AUDIO_STREAM_PAGE_BYTES - 1) // AUDIO_STREAM_PAGE_BYTES
+    var pak_buf = List[UInt8](capacity=ogg_len + num_pages * 8)
+    for i in range(ogg_len):
+        pak_buf.append(ogg_raw[i])
+    var cksum_off = len(pak_buf)
+    for p in range(num_pages):
+        var p_off = p * AUDIO_STREAM_PAGE_BYTES
+        var p_sz = min(AUDIO_STREAM_PAGE_BYTES, ogg_len - p_off)
+        var crc = crc64_ecma_ptr(Int(ogg_raw.unsafe_ptr()) + p_off, p_sz, UInt64(0))
+        for b in range(8):
+            pak_buf.append(UInt8((crc >> UInt64(b * 8)) & UInt64(0xFF)))
+    var pak_path = "/tmp/flint_r2_vorbis_crc.bin"
+    assert_true(write_bytes(pak_path, pak_buf))
+    var pfd = open_read(pak_path)
+    assert_true(pfd >= 0)
+    var c_ok = VorbisStreamCursor()
+    assert_true(c_ok.open_region(pfd, 0, ogg_len, cksum_off))
+    assert_false(c_ok.crc_error)
+    close_fd(pfd)
+
+    # Corrupt page-0 CRC and verify open_region rejects the corrupted stream
+    pak_buf[cksum_off] ^= UInt8(0xFF)
+    assert_true(write_bytes(pak_path, pak_buf))
+    var pfd_bad = open_read(pak_path)
+    assert_true(pfd_bad >= 0)
+    var c_bad = VorbisStreamCursor()
+    assert_false(c_bad.open_region(pfd_bad, 0, ogg_len, cksum_off))
+    assert_true(c_bad.crc_error)
+    close_fd(pfd_bad)
+    _ = remove_file(pak_path)
+
+    # Enforce loop_start / loop_length on AudioStreamPool
+    var linfo = probe_stream_source("tests/fixtures/audio/vorbis_stereo_44k.ogg")
+    assert_true(linfo.valid)
+    linfo.loop_start = 256
+    linfo.loop_length = 1024
+    var lpool = AudioStreamPool()
+    var lslot = lpool.claim(linfo, True, 0, UInt32(1), 0)
+    assert_true(lslot >= 0)
+    assert_equal(lpool.producers[lslot].loop_start, 256)
+    assert_equal(lpool.producers[lslot].loop_length, 1024)
+    _ = lpool.service_all()
+    assert_true(isfinite(stream_ring_sample(lpool.ctrl_addr, lslot, 0, 0)))
+    lpool.release_from_main(lslot)
+    lpool.destroy()
+    print("  [PASS] Round 2 Regressions: MixSend topo, DspEffectSlot SR, CyclesStemNode delay, AEC ref + NetPlugin VOIP AOI, Vorbis CRC-64 & subloop")
+
+
 def main() raises:
     print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 full verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
     test_pillar4_voip_plugin_end_to_end()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS PASSED!")
+    test_round2_audio_cycles_voip_regressions()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2 REGRESSIONS PASSED!")

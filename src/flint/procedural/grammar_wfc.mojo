@@ -1321,6 +1321,7 @@ def eval_cga_building_facades(
     out.exterior_mesh.ensure_bounds()
 
     # 2. Generative door-carved interior floorplan aligned inside the ground-floor footprint
+    #    with its primary exterior entrance aligned on the +Z front street facade (`front_entry_pos_z=True`).
     out.floorplan = generate_floorplan_for_footprint(
         "cga_interior_" + String(entity_id),
         max(Float32(5.2), w - Float32(0.4)),
@@ -1328,6 +1329,7 @@ def eval_cga_building_facades(
         sh,
         room_count,
         seed,
+        front_entry_pos_z=True,
     )
     if include_interior:
         var int_mesh = floorplan_to_3d_mesh(out.floorplan, min(Float32(2.2), sh - Float32(0.4)))

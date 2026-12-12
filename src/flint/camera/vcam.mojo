@@ -18,6 +18,7 @@ from flint.core.transform import trs
 from flint.core.detmath import det_sin, det_cos, det_atan2
 from flint.physics.filter import CAT_STATIC, CAT_TERRAIN, CollisionFilter
 from flint.physics.world import PhysicsWorld
+from flint.camera.physical import PhysicalCameraModel
 from flint.camera.rig import (
     CameraRig,
     SpringArm,
@@ -35,7 +36,53 @@ comptime VCAM_LOCK_ON: UInt8 = 3
 comptime VCAM_FIRST_PERSON: UInt8 = 4
 comptime VCAM_RAIL_DOLLY: UInt8 = 5
 
+# Camera blend curve types (aligned with `.flseq` shot blend curves)
+comptime CAM_BLEND_CUT: UInt8 = 0
+comptime CAM_BLEND_LINEAR: UInt8 = 1
+comptime CAM_BLEND_SMOOTHSTEP: UInt8 = 2
+comptime CAM_BLEND_EASE_IN: UInt8 = 3
+comptime CAM_BLEND_EASE_OUT: UInt8 = 4
+comptime CAM_BLEND_CUBIC_IN_OUT: UInt8 = 5
+
 comptime _VC_DEG_TO_RAD: Float32 = 0.01745329252
+
+
+@always_inline
+def eval_camera_blend_curve(t: Float32, curve: UInt8) -> Float32:
+    """Evaluates a `.flseq` / `CameraBrain` blend ease curve on `[0, 1]`."""
+    var x = max(Float32(0.0), min(Float32(1.0), t)) if isfinite(t) else Float32(1.0)
+    if curve == CAM_BLEND_CUT:
+        return Float32(1.0) if x > Float32(0.0) else Float32(0.0)
+    if curve == CAM_BLEND_LINEAR:
+        return x
+    if curve == CAM_BLEND_EASE_IN:
+        return x * x * x
+    if curve == CAM_BLEND_EASE_OUT:
+        var u = Float32(1.0) - x
+        return Float32(1.0) - u * u * u
+    if curve == CAM_BLEND_CUBIC_IN_OUT:
+        if x < Float32(0.5):
+            return Float32(4.0) * x * x * x
+        var u = Float32(-2.0) * x + Float32(2.0)
+        return Float32(1.0) - u * u * u * Float32(0.5)
+    return x * x * (Float32(3.0) - Float32(2.0) * x)
+
+
+def _lerp_physical_lens(
+    a: PhysicalCameraModel, b: PhysicalCameraModel, w: Float32
+) -> PhysicalCameraModel:
+    var t = max(Float32(0.0), min(Float32(1.0), w)) if isfinite(w) else Float32(1.0)
+    var out = b
+    out.focal_length_mm = max(Float32(4.0), a.focal_length_mm + (b.focal_length_mm - a.focal_length_mm) * t)
+    out.fstop = max(Float32(0.7), a.fstop + (b.fstop - a.fstop) * t)
+    out.max_aperture_fstop = max(Float32(0.7), a.max_aperture_fstop + (b.max_aperture_fstop - a.max_aperture_fstop) * t)
+    out.shutter_s = max(Float32(1.0e-5), a.shutter_s + (b.shutter_s - a.shutter_s) * t)
+    out.iso = max(Float32(25.0), a.iso + (b.iso - a.iso) * t)
+    out.sensor_width_mm = max(Float32(1.0), a.sensor_width_mm + (b.sensor_width_mm - a.sensor_width_mm) * t)
+    out.sensor_height_mm = max(Float32(1.0), a.sensor_height_mm + (b.sensor_height_mm - a.sensor_height_mm) * t)
+    out.focus_distance_m = max(Float32(0.05), a.focus_distance_m + (b.focus_distance_m - a.focus_distance_m) * t)
+    out.exposure_compensation_ev = a.exposure_compensation_ev + (b.exposure_compensation_ev - a.exposure_compensation_ev) * t
+    return out
 
 
 struct VirtualCamera(Copyable, Movable):
@@ -44,7 +91,9 @@ struct VirtualCamera(Copyable, Movable):
     var mode: UInt8
     var enabled: Bool
     var blend_in_time: Float32
+    var blend_curve: UInt8
     var fov_deg: Float32
+    var use_physical_lens: Bool
     var rig: CameraRig
     var follow_target: Vec3
     var follow_yaw_deg: Float32  # target heading for VCAM_FOLLOW
@@ -67,8 +116,15 @@ struct VirtualCamera(Copyable, Movable):
         self.mode = mode
         self.enabled = True
         self.blend_in_time = max(Float32(0.0), blend_in_time)
+        self.blend_curve = CAM_BLEND_SMOOTHSTEP
         self.fov_deg = 65.0
-        self.rig = CameraRig(CAM_MODE_FIRST_PERSON if mode == VCAM_FIRST_PERSON else CAM_MODE_ORBIT_FOLLOW)
+        self.use_physical_lens = False
+        var rig_mode = (
+            CAM_MODE_FIRST_PERSON
+            if mode == VCAM_FIRST_PERSON
+            else (CAM_MODE_RAIL_DOLLY if mode == VCAM_RAIL_DOLLY else CAM_MODE_ORBIT_FOLLOW)
+        )
+        self.rig = CameraRig(rig_mode)
         self.rig.trauma_decay = 10.0  # shake lives in the brain
         self.follow_target = Vec3()
         self.follow_yaw_deg = 0.0
@@ -92,8 +148,16 @@ struct VirtualCamera(Copyable, Movable):
         v.fixed_look_at_target = look_at_target
         return v^
 
+    def set_physical_lens(mut self, lens: PhysicalCameraModel):
+        """Configures physical optics on this virtual camera and synchronizes vertical FOV."""
+        self.rig.set_physical_lens(lens)
+        self.fov_deg = self.rig.lens.fov_y_deg()
+        self.use_physical_lens = True
+
     def solve(mut self, world: PhysicsWorld, dt: Float32):
         var safe_dt = Float32(0.0) if (not isfinite(dt) or dt < Float32(0.0)) else min(dt, Float32(1.0))
+        if self.use_physical_lens:
+            self.fov_deg = self.rig.lens.fov_y_deg()
         if self.mode == VCAM_FIXED:
             self.pos = self.fixed_pos
             if self.fixed_look_at_target:
@@ -146,9 +210,11 @@ struct CameraBrain(Copyable, Movable):
     var blending: Bool
     var blend_t: Float32
     var blend_duration: Float32
+    var blend_curve: UInt8
     var blend_from_pos: Vec3
     var blend_from_rot: Quat
     var blend_from_fov: Float32
+    var blend_from_lens: PhysicalCameraModel
     var has_output: Bool
 
     # Event-driven trauma shake
@@ -160,10 +226,12 @@ struct CameraBrain(Copyable, Movable):
     var shake_time: Float32
     var shake_seed: UInt64
 
-    # Output pose
+    # Output pose & physical optics
     var pos: Vec3
     var rot: Quat
     var fov_deg: Float32
+    var lens: PhysicalCameraModel
+    var has_physical_lens: Bool
     var unshaken_pos: Vec3
     var unshaken_rot: Quat
     # Live cinematic sequencer cut vcam bridge
@@ -179,9 +247,11 @@ struct CameraBrain(Copyable, Movable):
         self.blending = False
         self.blend_t = 0.0
         self.blend_duration = 0.0
+        self.blend_curve = CAM_BLEND_SMOOTHSTEP
         self.blend_from_pos = Vec3()
         self.blend_from_rot = Quat()
         self.blend_from_fov = 65.0
+        self.blend_from_lens = PhysicalCameraModel()
         self.has_output = False
         self.trauma = 0.0
         self.trauma_decay = 1.2
@@ -193,6 +263,8 @@ struct CameraBrain(Copyable, Movable):
         self.pos = Vec3()
         self.rot = Quat()
         self.fov_deg = 65.0
+        self.lens = PhysicalCameraModel()
+        self.has_physical_lens = False
         self.unshaken_pos = Vec3()
         self.unshaken_rot = Quat()
         self.sequencer_vcam_id = -1
@@ -206,6 +278,7 @@ struct CameraBrain(Copyable, Movable):
         fov_deg: Float32,
         blend_time: Float32 = Float32(0.0),
         priority: Int = 1000,
+        blend_curve: UInt8 = CAM_BLEND_SMOOTHSTEP,
     ) -> Int:
         """Registers or updates the dedicated high-priority cinematic sequencer vcam so
         `SequencePlayerComponent` `SEQ_TRACK_CAMERA_CUT` outputs actively drive `CameraBrain`."""
@@ -232,6 +305,7 @@ struct CameraBrain(Copyable, Movable):
         cam.fixed_look_at_target = True
         cam.fov_deg = safe_fov
         cam.blend_in_time = max(Float32(0.0), blend_time)
+        cam.blend_curve = blend_curve
         self.sequencer_active = True
         self.sequencer_cuts_applied += 1
         return self.sequencer_vcam_id
@@ -316,7 +390,7 @@ struct CameraBrain(Copyable, Movable):
         """Weight of the active vcam in the current output (1 when not blending)."""
         if not self.blending or self.blend_duration <= Float32(0.0):
             return 1.0
-        return _smoothstep01(self.blend_t / self.blend_duration)
+        return eval_camera_blend_curve(self.blend_t / self.blend_duration, self.blend_curve)
 
     def update(mut self, world: PhysicsWorld, dt: Float32):
         var safe_dt = Float32(0.0) if (not isfinite(dt) or dt < Float32(0.0)) else min(dt, Float32(1.0))
@@ -328,32 +402,40 @@ struct CameraBrain(Copyable, Movable):
             return
         var sel_id = self.vcams[sel].id
         if sel_id != self.active_id:
-            if self.has_output and self.vcams[sel].blend_in_time > Float32(0.0):
+            if self.has_output and self.vcams[sel].blend_in_time > Float32(0.0) and self.vcams[sel].blend_curve != CAM_BLEND_CUT:
                 self.blending = True
                 self.blend_t = 0.0
                 self.blend_duration = self.vcams[sel].blend_in_time
+                self.blend_curve = self.vcams[sel].blend_curve
                 self.blend_from_pos = self.unshaken_pos
                 self.blend_from_rot = self.unshaken_rot
                 self.blend_from_fov = self.fov_deg
+                self.blend_from_lens = self.lens
             else:
                 self.blending = False
+                self.blend_curve = self.vcams[sel].blend_curve
             self.active_id = sel_id
 
         var tgt_pos = self.vcams[sel].pos
         var tgt_rot = self.vcams[sel].rot
         var tgt_fov = self.vcams[sel].fov_deg
+        var tgt_lens = self.vcams[sel].rig.lens
+        self.has_physical_lens = self.vcams[sel].use_physical_lens or self.has_physical_lens
         if self.blending:
             self.blend_t += safe_dt
             var w = self.blend_weight()
             self.unshaken_pos = self.blend_from_pos + (tgt_pos - self.blend_from_pos) * w
             self.unshaken_rot = self.blend_from_rot.slerp(tgt_rot, w).normalized()
             self.fov_deg = self.blend_from_fov + (tgt_fov - self.blend_from_fov) * w
+            self.lens = _lerp_physical_lens(self.blend_from_lens, tgt_lens, w)
             if self.blend_t >= self.blend_duration:
                 self.blending = False
         else:
             self.unshaken_pos = tgt_pos
             self.unshaken_rot = tgt_rot
             self.fov_deg = tgt_fov
+            self.lens = tgt_lens
+            self.has_physical_lens = self.vcams[sel].use_physical_lens
         self.has_output = True
 
         # Deterministic trauma^2 shake (offset + rotation), decays linearly
