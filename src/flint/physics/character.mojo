@@ -211,7 +211,10 @@ struct CharacterController(Copyable, Movable):
         # cross((0, 1, 0), up) = (up.z, 0, -up.x)
         return Quat(up.z, Float32(0.0), -up.x, Float32(1.0) + d).normalized()
 
-    def _sweep_capsule(self, world: PhysicsWorld, start: Vec3, delta: Vec3) -> SceneCastHit:
+    def _sweep_capsule(
+        self, world: PhysicsWorld, start: Vec3, delta: Vec3, ignore_override: Int = -2
+    ) -> SceneCastHit:
+        var ign = self.cfg.ignore_body_id if ignore_override == -2 else ignore_override
         return world.shapecast_capsule(
             start,
             self.cfg.radius,
@@ -219,7 +222,7 @@ struct CharacterController(Copyable, Movable):
             self._capsule_rot(),
             delta,
             self.cfg.filter,
-            self.cfg.ignore_body_id,
+            ign,
         )
 
     def _collide_capsule_vs_slot(self, world: PhysicsWorld, center: Vec3, r_eff: Float32, slot: Int) -> ContactManifold:
@@ -394,7 +397,9 @@ struct CharacterController(Copyable, Movable):
         var b_mass = max(Float32(0.05), world.bodies[slot].mass)
         var eff_char_mass = min(self.cfg.mass * self.cfg.push_force_scale, b_mass * self.cfg.max_push_mass_ratio)
         var impulse_mag = (eff_char_mass * b_mass / (eff_char_mass + b_mass)) * rel_approach
-        var contact_pt = Vec3(hit.point.x, world.bodies[slot].pos.y, hit.point.z)
+        # Project contact point onto the up-orthogonal plane through the body's CoM (works for arbitrary non-Y up!)
+        var cp_rel = hit.point - world.bodies[slot].pos
+        var contact_pt = world.bodies[slot].pos + (cp_rel - up * cp_rel.dot(up))
         world.apply_impulse_at(slot, push_dir * impulse_mag, contact_pt)
 
         var seen = False
@@ -405,7 +410,7 @@ struct CharacterController(Copyable, Movable):
         if not seen:
             self.pushed_body_ids.append(hit.body_id)
 
-    def _apply_platform_attachment(mut self, world: PhysicsWorld, dt: Float32, up: Vec3):
+    def _apply_platform_attachment(mut self, world: PhysicsWorld, dt: Float32, up: Vec3, pre_depen_pos: Vec3):
         self.platform_velocity = Vec3()
         if not self.grounded or self.ground_body_id < 0 or dt <= Float32(1.0e-7):
             return
@@ -424,21 +429,22 @@ struct CharacterController(Copyable, Movable):
             var dq_pose = (b.rot * self.ground_prev_rot.conjugate()).normalized()
             var pose_moved = dp_pose.length_squared() > Float32(1.0e-10) or (Float32(1.0) - abs(dq_pose.w)) > Float32(1.0e-7)
             if pose_moved:
-                var r_prev = self.pos - self.ground_prev_pos
+                # Compute r_prev from pre-depenetration `start_pos` so depenetration never corrupts platform carry
+                var r_prev = pre_depen_pos - self.ground_prev_pos
                 var attached_pos = b.pos + dq_pose.rotate(r_prev)
                 plat_move = attached_pos - self.pos
                 dyaw = _quat_twist_about_axis(dq_pose, up)
             elif b.linear_vel.length_squared() > Float32(1.0e-10) or b.angular_vel.length_squared() > Float32(1.0e-10):
                 var ang_step = b.angular_vel.dot(up) * dt
                 var dq_vel = Quat.from_axis_angle(up, ang_step)
-                var r_cur = self.pos - b.pos
+                var r_cur = pre_depen_pos - b.pos
                 var attached_pos = b.pos + b.linear_vel * dt + dq_vel.rotate(r_cur)
                 plat_move = attached_pos - self.pos
                 dyaw = ang_step
         elif b.linear_vel.length_squared() > Float32(1.0e-10) or b.angular_vel.length_squared() > Float32(1.0e-10):
             var ang_step = b.angular_vel.dot(up) * dt
             var dq_vel = Quat.from_axis_angle(up, ang_step)
-            var r_cur = self.pos - b.pos
+            var r_cur = pre_depen_pos - b.pos
             var attached_pos = b.pos + b.linear_vel * dt + dq_vel.rotate(r_cur)
             plat_move = attached_pos - self.pos
             dyaw = ang_step
@@ -447,7 +453,10 @@ struct CharacterController(Copyable, Movable):
         var pm_len = plat_move.length()
         if pm_len > Float32(1.0e-7):
             var dir = plat_move * (Float32(1.0) / pm_len)
-            var sh = self._sweep_capsule(world, self.pos, dir * (pm_len + self.cfg.skin_width))
+            # Ignore `self.ground_body_id` during the attachment sweep so the moving platform never blocks its own rider
+            var sh = self._sweep_capsule(
+                world, self.pos, dir * (pm_len + self.cfg.skin_width), self.ground_body_id
+            )
             if sh.hit:
                 var safe_d = max(Float32(0.0), sh.distance - self.cfg.skin_width)
                 var actual = dir * safe_d
@@ -625,8 +634,8 @@ struct CharacterController(Copyable, Movable):
         # 1. Recover from any initial penetration
         self._depenetrate(world)
 
-        # 2. Moving & rotating platform attachment
-        self._apply_platform_attachment(world, safe_dt, up)
+        # 2. Moving & rotating platform attachment (using pre-depenetration `start_pos`)
+        self._apply_platform_attachment(world, safe_dt, up, start_pos)
         var pos_after_plat = self.pos
 
         # 3. Decompose desired velocity into horizontal intent & vertical state

@@ -17,6 +17,11 @@ from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.memory import AddressSpace
 from max.gpu.primitives.warp import shuffle_xor
 from std.utils import StaticTuple
+from flint.ml.gen3d_gpu_runtime import (
+    _g3d_concat_cols_kernel,
+    _g3d_cross_attn_kernel,
+)
+from flint.ml.gpu import TC_ACT_NONE, launch_tc_matmul_dev
 from flint.ml.pixal3d_decoder import _sparse_product
 from flint.ml.safetensors import SafeTensorWeights
 from flint.ml.tensor import Tensor
@@ -851,7 +856,7 @@ struct TrellisGpu(Movable):
     def concat(mut self, a: Rows, b: Rows) raises -> Rows:
         var out = self.empty(a.rows, a.cols + b.cols)
         var n = out.count()
-        self.ctx.enqueue_function[_concat](
+        self.ctx.enqueue_function[_g3d_concat_cols_kernel](
             _fp(a.address()), _fp(b.address()), _fp(out.address()), Int32(a.rows), Int32(a.cols), Int32(b.cols),
             grid_dim=(n + _EW - 1) // _EW, block_dim=_EW,
         )
@@ -884,13 +889,50 @@ struct TrellisGpu(Movable):
         return out^
 
     def dense32(mut self, x: Rows, weight: Int, bias: Int, co: Int) raises -> Rows:
-        """float32 linear on resident vectors `weight` [co, x.cols] and `bias` [co]."""
+        """float32 linear on resident vectors `weight` [co, x.cols] and `bias` [co], delegating
+        large GEMMs to `Gen3dGpuRuntime`'s shared Tensor-Core `launch_tc_matmul_dev[True]`."""
         var out = self.empty(x.rows, co)
+        if x.rows >= 16 and x.cols >= 16 and co >= 16:
+            launch_tc_matmul_dev[True](
+                self.ctx,
+                _fp(x.address()),
+                self._vp(weight),
+                _fp(out.address()),
+                self._vp(bias),
+                True,
+                x.rows,
+                x.cols,
+                co,
+                TC_ACT_NONE,
+            )
+            return out^
         var n = x.rows * co
         self.ctx.enqueue_function[_dense32](
             _fp(x.address()), self._vp(weight), self._vp(bias), _fp(out.address()),
             Int32(x.rows), Int32(x.cols), Int32(co),
             grid_dim=(n + _EW - 1) // _EW, block_dim=_EW,
+        )
+        return out^
+
+    def shared_cross_attention(
+        mut self, q: Rows, kv: Rows, heads: Int, dim: Int
+    ) raises -> Rows:
+        """Delegate unsegmented multi-head cross-attention to `Gen3dGpuRuntime`'s shared kernel."""
+        var out = self.empty(q.rows, heads * dim)
+        var total = q.rows * heads
+        var scale = Float32(1.0) / sqrt(Float32(max(1, dim)))
+        self.ctx.enqueue_function[_g3d_cross_attn_kernel](
+            _fp(q.address()),
+            _fp(kv.address()),
+            _fp(out.address()),
+            Int32(q.rows),
+            Int32(kv.rows),
+            Int32(heads * dim),
+            Int32(heads),
+            Int32(dim),
+            scale,
+            grid_dim=(total + 127) // 128,
+            block_dim=128,
         )
         return out^
 

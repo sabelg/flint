@@ -2,12 +2,14 @@
 
 The checkpoint uses NCDHW layout, channel LayerNorm and 3D pixel shuffle.
 The batch dimension (always one) is omitted from Flint tensors.
+On GPU, the entire 3D decode graph chains device-resident `DeviceActHandle`s
+through `Gen3dGpuRuntime` with ZERO intermediate host-RAM roundtrips!
 """
 
+from std.collections import Dict
 from std.memory import bitcast
 from std.math import exp, sqrt
-from max.gpu import global_idx
-from flint.ml.gpu import FP, GpuMatmul, try_create_max_context
+from flint.ml.gen3d_gpu_runtime import DeviceActHandle, Gen3dGpuRuntime
 from flint.ml.safetensors import SafeTensorWeights
 from flint.core.jobs import JobPool
 from flint.ml.ops import matmul_2d
@@ -15,152 +17,78 @@ from flint.ml.tensor import DT_I32, Tensor
 from flint.platform.os import file_size, read_bytes
 
 
-def _trellis_im2col_gpu_kernel(
-    x: FP,
-    patches: FP,
-    c_i: Int32,
-    edge_i: Int32,
-    first_i: Int32,
-    n_i: Int32,
-):
-    """3x3x3 NCDHW im2col gather kernel producing `patches[c*27, n]` on MAX GPU."""
-    var idx = Int(global_idx.x)
-    var c = Int(c_i)
-    var n = Int(n_i)
-    var k = c * 27
-    var total = k * n
-    if idx >= total:
-        return
-    var row = idx // n
-    var j = idx % n
-    var ch = row // 27
-    var tap = row % 27
-    var edge = Int(edge_i)
-    var plane = edge * edge
-    var sites = plane * edge
-    var p = Int(first_i) + j
-    var z = p // plane + (tap // 9 - 1)
-    var h = (p // edge) % edge + ((tap // 3) % 3 - 1)
-    var w = p % edge + (tap % 3 - 1)
-    var v = Float32(0.0)
-    if z >= 0 and z < edge and h >= 0 and h < edge and w >= 0 and w < edge:
-        var source = (z * edge + h) * edge + w
-        v = x.unsafe_offset(ch * sites + source).unsafe_load()
-    patches.unsafe_offset(idx).unsafe_store(v)
-
-
-def _trellis_bias_scatter_gpu_kernel(
-    product: FP,
-    bias: FP,
-    y: FP,
-    channels_i: Int32,
-    sites_i: Int32,
-    first_i: Int32,
-    n_i: Int32,
-    half_flag: Int32,
-):
-    """Add bias and scatter `[channels, n]` tile into NCDHW `y[channels, sites]` with optional F16 round."""
-    var idx = Int(global_idx.x)
-    var channels = Int(channels_i)
-    var n = Int(n_i)
-    if idx >= channels * n:
-        return
-    var ch = idx // n
-    var j = idx % n
-    var v = product.unsafe_offset(idx).unsafe_load() + bias.unsafe_offset(ch).unsafe_load()
-    if half_flag != 0:
-        v = Float32(Float16(v))
-    y.unsafe_offset(ch * Int(sites_i) + Int(first_i) + j).unsafe_store(v)
-
-
-def _trellis_norm_silu_gpu_kernel(
-    x: FP,
-    scale: FP,
-    bias: FP,
-    y: FP,
-    c_i: Int32,
-    sites_i: Int32,
-    half_flag: Int32,
-):
-    """Per-voxel channel LayerNorm + SiLU across NCDHW `x[c, sites]` on MAX GPU."""
-    var p = Int(global_idx.x)
-    var sites = Int(sites_i)
-    if p >= sites:
-        return
-    var c = Int(c_i)
-    var mean = Float32(0.0)
-    for ch in range(c):
-        mean += x.unsafe_offset(ch * sites + p).unsafe_load()
-    mean /= Float32(c)
-    var variance = Float32(0.0)
-    for ch in range(c):
-        var centered = x.unsafe_offset(ch * sites + p).unsafe_load() - mean
-        variance += centered * centered
-    var inv = Float32(1.0) / sqrt(variance / Float32(c) + Float32(1.0e-5))
-    for ch in range(c):
-        var off = ch * sites + p
-        var v = (x.unsafe_offset(off).unsafe_load() - mean) * inv * scale.unsafe_offset(ch).unsafe_load() + bias.unsafe_offset(ch).unsafe_load()
-        if half_flag != 0:
-            v = Float32(Float16(v))
-        v = v / (Float32(1.0) + exp(-v))
-        if half_flag != 0:
-            v = Float32(Float16(v))
-        y.unsafe_offset(off).unsafe_store(v)
-
-
-def _trellis_shuffle_2x_gpu_kernel(
-    x: FP,
-    y: FP,
-    c_i: Int32,
-    edge_i: Int32,
-):
-    """3D pixel shuffle `2x` from `[8*c, edge^3]` to `[c, (2*edge)^3]` on MAX GPU."""
-    var idx = Int(global_idx.x)
-    var c = Int(c_i)
-    var edge = Int(edge_i)
-    var out_edge = edge * 2
-    var out_sites = out_edge * out_edge * out_edge
-    if idx >= c * out_sites:
-        return
-    var ch = idx // out_sites
-    var rem = idx % out_sites
-    var oz = rem // (out_edge * out_edge)
-    var oh = (rem // out_edge) % out_edge
-    var ow = rem % out_edge
-    var z = oz // 2
-    var dz = oz % 2
-    var h = oh // 2
-    var dy = oh % 2
-    var w = ow // 2
-    var dx = ow % 2
-    var src_ch = ((ch * 2 + dz) * 2 + dy) * 2 + dx
-    var src_off = ((src_ch * edge + z) * edge + h) * edge + w
-    y.unsafe_offset(idx).unsafe_store(x.unsafe_offset(src_off).unsafe_load())
-
-
-def _trellis_res_add_half_gpu_kernel(y: FP, x: FP, n_i: Int32):
-    var idx = Int(global_idx.x)
-    if idx < Int(n_i):
-        var v = y.unsafe_offset(idx).unsafe_load() + x.unsafe_offset(idx).unsafe_load()
-        y.unsafe_offset(idx).unsafe_store(Float32(Float16(v)))
-
-
 struct TrellisStructureDecoder(Movable):
     var weights: SafeTensorWeights
-    var gpu: Optional[GpuMatmul]
-    var weight_key_seq: Int
+    var rt: Gen3dGpuRuntime
+    var layer_keys: Dict[String, Int]
 
     def __init__(out self, path: String, use_gpu: Bool = True) raises:
         self.weights = SafeTensorWeights(path, 256 << 20)
-        self.gpu = None
-        self.weight_key_seq = 1
-        if use_gpu:
-            var ctx_opt = try_create_max_context()
-            if ctx_opt:
-                try:
-                    self.gpu = GpuMatmul.from_context(ctx_opt.value())
-                except:
-                    self.gpu = None
+        self.rt = Gen3dGpuRuntime(use_gpu=use_gpu)
+        self.layer_keys = Dict[String, Int]()
+
+    def _key(mut self, name: String) -> Int:
+        var found = self.layer_keys.get(name)
+        if found:
+            return found.value()
+        var k = self.rt.next_weight_key()
+        self.layer_keys[name] = k
+        return k
+
+    # ------------------------------------------------------------------ Device-Chained GPU Path
+
+    def _conv_dev(
+        mut self,
+        x: DeviceActHandle,
+        c_in: Int,
+        edge: Int,
+        name: String,
+        channels: Int,
+        half: Bool,
+    ) raises -> DeviceActHandle:
+        var w = self.weights.tensor(name + ".weight", [channels, c_in, 3, 3, 3])
+        var b = self.weights.tensor(name + ".bias", [channels])
+        var key = self._key(name)
+        var y = self.rt.conv3d_ncdhw_dev(x, c_in, edge, channels, w.fptr(), b.fptr(), key, half)
+        _ = w.fptr()
+        _ = b.fptr()
+        return y^
+
+    def _norm_silu_dev(
+        mut self,
+        x: DeviceActHandle,
+        c: Int,
+        sites: Int,
+        name: String,
+        half: Bool,
+    ) raises -> DeviceActHandle:
+        var scale = self.weights.tensor(name + ".weight", [c])
+        var bias = self.weights.tensor(name + ".bias", [c])
+        var key = self._key(name)
+        var y = self.rt.group_norm_silu_ncdhw_dev(x, c, sites, scale.fptr(), bias.fptr(), key, 1, half)
+        _ = scale.fptr()
+        _ = bias.fptr()
+        return y^
+
+    def _residual_dev(
+        mut self,
+        x: DeviceActHandle,
+        c: Int,
+        edge: Int,
+        name: String,
+    ) raises -> DeviceActHandle:
+        var sites = edge * edge * edge
+        var n1 = self._norm_silu_dev(x, c, sites, name + ".norm1", True)
+        var h = self._conv_dev(n1, c, edge, name + ".conv1", c, True)
+        self.rt.release_act(n1)
+        var n2 = self._norm_silu_dev(h, c, sites, name + ".norm2", True)
+        self.rt.release_act(h)
+        var y = self._conv_dev(n2, c, edge, name + ".conv2", c, True)
+        self.rt.release_act(n2)
+        self.rt.res_add_half_ncdhw_dev(y, x)
+        return y^
+
+    # ------------------------------------------------------------------ CPU Fallback Path
 
     def _conv(mut self, mut pool: JobPool, x: Tensor, name: String, channels: Int, half: Bool) raises -> Tensor:
         var c = x.shape[0]
@@ -171,49 +99,6 @@ struct TrellisStructureDecoder(Movable):
         var bias = self.weights.tensor(name + ".bias", [channels])
         var y = Tensor.zeros([channels, edge, edge, edge])
         var k = c * 27
-        if self.gpu:
-            try:
-                ref gm = self.gpu.value()
-                var tile = min(sites, 512)
-                var sx = gm.alloc(c * sites)
-                var sp = gm.alloc(k * tile)
-                var sprod = gm.alloc(channels * tile)
-                var sy = gm.alloc(channels * sites)
-                var sb = gm.alloc(channels)
-                gm.upload(sx, x.fptr(), c * sites)
-                gm.upload(sb, bias.fptr(), channels)
-                var wkey = self.weight_key_seq
-                self.weight_key_seq += 1
-                var widx = gm.weight(wkey, weights.fptr(), channels, k, False)
-                var px = gm.ptr(sx)
-                var pp = gm.ptr(sp)
-                var pprod = gm.ptr(sprod)
-                var py = gm.ptr(sy)
-                var pb = gm.ptr(sb)
-                for first in range(0, sites, tile):
-                    var n = min(tile, sites - first)
-                    var im_total = k * n
-                    gm.ctx.enqueue_function[_trellis_im2col_gpu_kernel](
-                        px, pp, Int32(c), Int32(edge), Int32(first), Int32(n),
-                        grid_dim=(im_total + 127) // 128, block_dim=128,
-                    )
-                    # [channels, k] @ [k, n] -> [channels, n] using transposed launch via weight [k, n] or matmul_tc_dev
-                    gm.matmul_tc_dev[False](gm.wptr(widx), pp, pprod, pb, False, channels, k, n)
-                    var sc_total = channels * n
-                    gm.ctx.enqueue_function[_trellis_bias_scatter_gpu_kernel](
-                        pprod, pb, py, Int32(channels), Int32(sites), Int32(first), Int32(n),
-                        Int32(1 if half else 0),
-                        grid_dim=(sc_total + 127) // 128, block_dim=128,
-                    )
-                gm.download(sy, y.fptr(), channels * sites)
-                gm.release(sb)
-                gm.release(sy)
-                gm.release(sprod)
-                gm.release(sp)
-                gm.release(sx)
-                return y^
-            except:
-                pass
         # Bound im2col memory independently of the number of voxels.
         var tile = min(sites, 256)
         var patches = List[Float32](length=tile * k, fill=0)
@@ -247,30 +132,6 @@ struct TrellisStructureDecoder(Movable):
         var scale = self.weights.tensor(name + ".weight", [c])
         var bias = self.weights.tensor(name + ".bias", [c])
         var y = Tensor.zeros(x.shape.copy())
-        if self.gpu:
-            try:
-                ref gm = self.gpu.value()
-                var total = c * sites
-                var sx = gm.alloc(total)
-                var ss = gm.alloc(c)
-                var sb = gm.alloc(c)
-                var sy = gm.alloc(total)
-                gm.upload(sx, x.fptr(), total)
-                gm.upload(ss, scale.fptr(), c)
-                gm.upload(sb, bias.fptr(), c)
-                gm.ctx.enqueue_function[_trellis_norm_silu_gpu_kernel](
-                    gm.ptr(sx), gm.ptr(ss), gm.ptr(sb), gm.ptr(sy),
-                    Int32(c), Int32(sites), Int32(1 if half else 0),
-                    grid_dim=(sites + 127) // 128, block_dim=128,
-                )
-                gm.download(sy, y.fptr(), total)
-                gm.release(sy)
-                gm.release(sb)
-                gm.release(ss)
-                gm.release(sx)
-                return y^
-            except:
-                pass
         for p in range(sites):
             var mean = Float32(0)
             for ch in range(c):
@@ -291,50 +152,11 @@ struct TrellisStructureDecoder(Movable):
         return y^
 
     def _shuffle_2x_exec(mut self, x: Tensor) -> Tensor:
-        if self.gpu:
-            try:
-                ref gm = self.gpu.value()
-                var c = x.shape[0] // 8
-                var edge = x.shape[1]
-                var out_edge = edge * 2
-                var total = c * out_edge * out_edge * out_edge
-                var y = Tensor.zeros([c, out_edge, out_edge, out_edge])
-                var sx = gm.alloc(total)
-                var sy = gm.alloc(total)
-                gm.upload(sx, x.fptr(), total)
-                gm.ctx.enqueue_function[_trellis_shuffle_2x_gpu_kernel](
-                    gm.ptr(sx), gm.ptr(sy), Int32(c), Int32(edge),
-                    grid_dim=(total + 127) // 128, block_dim=128,
-                )
-                gm.download(sy, y.fptr(), total)
-                gm.release(sy)
-                gm.release(sx)
-                return y^
-            except:
-                pass
         return _shuffle_2x(x)
 
     def _residual(mut self, mut pool: JobPool, x: Tensor, name: String) raises -> Tensor:
         var h = self._conv(pool, self._norm_silu(x, name + ".norm1", True), name + ".conv1", x.shape[0], True)
         var y = self._conv(pool, self._norm_silu(h, name + ".norm2", True), name + ".conv2", x.shape[0], True)
-        if self.gpu:
-            try:
-                ref gm = self.gpu.value()
-                var n = len(y.f)
-                var sy = gm.alloc(n)
-                var sx = gm.alloc(n)
-                gm.upload(sy, y.fptr(), n)
-                gm.upload(sx, x.fptr(), n)
-                gm.ctx.enqueue_function[_trellis_res_add_half_gpu_kernel](
-                    gm.ptr(sy), gm.ptr(sx), Int32(n),
-                    grid_dim=(n + 127) // 128, block_dim=128,
-                )
-                gm.download(sy, y.fptr(), n)
-                gm.release(sx)
-                gm.release(sy)
-                return y^
-            except:
-                pass
         for i in range(len(y.f)):
             y.f[i] = Float32(Float16(y.f[i] + x.f[i]))
         return y^
@@ -345,6 +167,39 @@ struct TrellisStructureDecoder(Movable):
                 latent.shape[1] < 1 or latent.shape[1] > 16 or latent.shape[1] != latent.shape[2] or
                 latent.shape[1] != latent.shape[3] or not latent.has_valid_storage()):
             raise Error("Expected [8,D,D,D] float32 structure latent with 1 <= D <= 16")
+        if self.rt.has_gpu():
+            var edge = latent.shape[1]
+            var cur = self.rt.upload_ptr_f32(latent.fptr(), 8, edge * edge * edge)
+            var x = self._conv_dev(cur, 8, edge, "input_layer", 512, True)
+            self.rt.release_act(cur)
+            var c = 512
+            for i in range(2):
+                var nxt = self._residual_dev(x, c, edge, "middle_block." + String(i))
+                self.rt.release_act(x)
+                x = nxt^
+            for i in range(8):
+                var name = "blocks." + String(i)
+                if i == 2 or i == 5:
+                    var out_c = 128 if i == 2 else 32
+                    var up_conv = self._conv_dev(x, c, edge, name + ".conv", out_c * 8, True)
+                    self.rt.release_act(x)
+                    x = self.rt.shuffle_2x_ncdhw_dev(up_conv, out_c, edge)
+                    self.rt.release_act(up_conv)
+                    c = out_c
+                    edge *= 2
+                else:
+                    var nxt = self._residual_dev(x, c, edge, name)
+                    self.rt.release_act(x)
+                    x = nxt^
+            var normed = self._norm_silu_dev(x, c, edge * edge * edge, "out_layer.0", False)
+            self.rt.release_act(x)
+            var out_dev = self._conv_dev(normed, c, edge, "out_layer.2", 1, False)
+            self.rt.release_act(normed)
+            var out = Tensor.zeros([1, edge, edge, edge])
+            self.rt.download_into_ptr(out_dev, out.fptr())
+            self.rt.release_act(out_dev)
+            return out^
+
         var x = self._conv(pool, latent, "input_layer", 512, True)
         for i in range(2):
             x = self._residual(pool, x, "middle_block." + String(i))

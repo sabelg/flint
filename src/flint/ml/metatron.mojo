@@ -971,7 +971,13 @@ struct G1Sim(Movable):
         self.world = PhysicsWorld()
         self.world.settings.substeps = substeps
         self.world.settings.contact_hertz = contact_hertz
-        self.art = MjcfArticulation.build(self.world, model, MT_FOOT_FRICTION, joint_hertz, armature, True)
+        self.art = MjcfArticulation.build_featherstone(
+            self.world,
+            model,
+            MT_FOOT_FRICTION,
+            Float32(1.0) if armature else Float32(0.0),
+            True,
+        )
         self.art.set_efforts(G1Gains().effort)
         self.model = model^
         var q = g1_default_qpos(self.model)

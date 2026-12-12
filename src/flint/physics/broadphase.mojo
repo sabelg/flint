@@ -464,6 +464,116 @@ def _query_awake_chunk(
                                 out_pairs.append(a * rows + b)
 
 
+struct _BpDirectQueryShared(Movable):
+    """Zero-copy query context referencing `SplitBroadphaseBvh8` arrays directly."""
+    var lo_addr: Int
+    var hi_addr: Int
+    var awake_addr: Int
+    var filters_addr: Int
+    var nodes_addr: Int
+    var awake_rows_addr: Int
+    var out_lists_addr: Int
+    var rows: Int
+    var awake_count: Int
+
+    def __init__(
+        out self,
+        lo_addr: Int,
+        hi_addr: Int,
+        awake_addr: Int,
+        filters_addr: Int,
+        nodes_addr: Int,
+        awake_rows_addr: Int,
+        out_lists_addr: Int,
+        rows: Int,
+        awake_count: Int,
+    ):
+        self.lo_addr = lo_addr
+        self.hi_addr = hi_addr
+        self.awake_addr = awake_addr
+        self.filters_addr = filters_addr
+        self.nodes_addr = nodes_addr
+        self.awake_rows_addr = awake_rows_addr
+        self.out_lists_addr = out_lists_addr
+        self.rows = rows
+        self.awake_count = awake_count
+
+
+def _query_awake_chunk_direct(
+    lo: List[Vec3],
+    hi: List[Vec3],
+    awake: List[Bool],
+    filters: List[CollisionFilter],
+    nodes: List[BroadphaseNode8],
+    awake_rows: List[Int],
+    first_idx: Int,
+    end_idx: Int,
+    rows: Int,
+    mut out_pairs: List[Int],
+):
+    var stack = Array[Int32, 96](fill=0)
+    for idx in range(first_idx, end_idx):
+        var q = awake_rows[idx]
+        var qlo = lo[q]
+        var qhi = hi[q]
+        var qfilt = filters[q]
+        var qlo_x = _F8(qlo.x)
+        var qlo_y = _F8(qlo.y)
+        var qlo_z = _F8(qlo.z)
+        var qhi_x = _F8(qhi.x)
+        var qhi_y = _F8(qhi.y)
+        var qhi_z = _F8(qhi.z)
+
+        var sp = 1
+        stack[0] = 0
+        while sp > 0:
+            sp -= 1
+            var n_idx = Int(stack[sp])
+            ref node = nodes[n_idx]
+            if qfilt.group == 0 and ((qfilt.category & node.mask_or) == 0 or (node.cat_or & qfilt.mask) == 0):
+                continue
+
+            var ov = (
+                qlo_x.le(node.max_x)
+                & qhi_x.ge(node.min_x)
+                & qlo_y.le(node.max_y)
+                & qhi_y.ge(node.min_y)
+                & qlo_z.le(node.max_z)
+                & qhi_z.ge(node.min_z)
+            )
+            if not ov.reduce_or():
+                continue
+
+            comptime for c in range(_BP_LANES):
+                if ov[c]:
+                    var ch = Int(node.child[c])
+                    if ch > 0:
+                        if sp < 96:
+                            stack[sp] = Int32(ch)
+                            sp += 1
+                    elif ch < 0:
+                        var other = -ch - 1
+                        if other != q and (not awake[other] or q < other):
+                            if qfilt.touches(filters[other]):
+                                var a = min(q, other)
+                                var b = max(q, other)
+                                out_pairs.append(a * rows + b)
+
+
+def _run_bp_direct_query_job(context: Int, chunk: Int):
+    ref shared = Pointer[_BpDirectQueryShared, origin=MutAnyOrigin](unsafe_from_address=context)[unsafe_offset=0]
+    ref lo = Pointer[List[Vec3], origin=MutAnyOrigin](unsafe_from_address=shared.lo_addr)[unsafe_offset=0]
+    ref hi = Pointer[List[Vec3], origin=MutAnyOrigin](unsafe_from_address=shared.hi_addr)[unsafe_offset=0]
+    ref awake = Pointer[List[Bool], origin=MutAnyOrigin](unsafe_from_address=shared.awake_addr)[unsafe_offset=0]
+    ref filters = Pointer[List[CollisionFilter], origin=MutAnyOrigin](unsafe_from_address=shared.filters_addr)[unsafe_offset=0]
+    ref nodes = Pointer[List[BroadphaseNode8], origin=MutAnyOrigin](unsafe_from_address=shared.nodes_addr)[unsafe_offset=0]
+    ref awake_rows = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=shared.awake_rows_addr)[unsafe_offset=0]
+    ref out_lists = Pointer[List[List[Int]], origin=MutAnyOrigin](unsafe_from_address=shared.out_lists_addr)[unsafe_offset=0]
+    var first = chunk * ROWS_PER_JOB
+    var end = min(shared.awake_count, first + ROWS_PER_JOB)
+    _query_awake_chunk_direct(lo, hi, awake, filters, nodes, awake_rows, first, end, shared.rows, out_lists[chunk])
+
+
 def _run_bp_query_job(context: Int, chunk: Int):
     ref shared = Pointer[_BpQueryShared, origin=MutAnyOrigin](unsafe_from_address=context)[unsafe_offset=0]
     ref input = Pointer[BroadphaseInput, origin=MutAnyOrigin](unsafe_from_address=shared.input_addr)[unsafe_offset=0]
@@ -707,6 +817,7 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
     var incremental_edits: Int
     var static_count: Int
     var dynamic_count: Int
+    var _awake_dyn: List[Int]
 
     def __init__(out self):
         self.static_nodes8 = List[BroadphaseNode8]()
@@ -731,6 +842,7 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
         self.incremental_edits = 0
         self.static_count = 0
         self.dynamic_count = 0
+        self._awake_dyn = List[Int]()
 
     def _ensure_slot(mut self, slot: Int):
         while len(self.live) <= slot:
@@ -1154,11 +1266,58 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
         _ = _collapse_bp_bvh8(bin_nodes, bin_root, out_nodes)
         return out_nodes^
 
+    def _refit_dynamic_bvh8_direct(mut self, expected_live: Int) -> Bool:
+        """Zero-copy O(N) bottom-up refit of `dynamic_nodes8` directly from `self.lo`/`self.hi`."""
+        var n_nodes = len(self.dynamic_nodes8)
+        if n_nodes == 0:
+            return False
+        var rows = len(self.live)
+        var leaf_seen = 0
+        for ni in range(n_nodes - 1, -1, -1):
+            var node = self.dynamic_nodes8[ni]
+            var cat_or = UInt32(0)
+            var mask_or = UInt32(0)
+            comptime for c in range(_BP_LANES):
+                var ch = Int(node.child[c])
+                if ch < 0:
+                    var slot = -ch - 1
+                    if slot < 0 or slot >= rows or not self.live[slot] or self.is_static[slot]:
+                        return False
+                    var blo = self.lo[slot]
+                    var bhi = self.hi[slot]
+                    if not (blo.x <= bhi.x and blo.y <= bhi.y and blo.z <= bhi.z):
+                        return False
+                    node.min_x[c] = blo.x
+                    node.min_y[c] = blo.y
+                    node.min_z[c] = blo.z
+                    node.max_x[c] = bhi.x
+                    node.max_y[c] = bhi.y
+                    node.max_z[c] = bhi.z
+                    cat_or |= self.filters[slot].category
+                    mask_or |= self.filters[slot].mask
+                    leaf_seen += 1
+                elif ch > 0:
+                    if ch >= n_nodes:
+                        return False
+                    ref cn = self.dynamic_nodes8[ch]
+                    node.min_x[c] = cn.min_x.reduce_min()
+                    node.min_y[c] = cn.min_y.reduce_min()
+                    node.min_z[c] = cn.min_z.reduce_min()
+                    node.max_x[c] = cn.max_x.reduce_max()
+                    node.max_y[c] = cn.max_y.reduce_max()
+                    node.max_z[c] = cn.max_z.reduce_max()
+                    cat_or |= cn.cat_or
+                    mask_or |= cn.mask_or
+            node.cat_or = cat_or
+            node.mask_or = mask_or
+            self.dynamic_nodes8[ni] = node
+        return leaf_seen == expected_live
+
     def query_pairs(mut self, jobs: Int = 0) -> PairResult:
-        """Updates dynamic BVH8 (refitting O(N) when topology is unchanged) and lazily rebuilds
-        static BVH8 only when `static_dirty`, then returns sorted, deduplicated `(a, b)` pairs
-        covering dynamic-vs-dynamic AND dynamic-vs-static overlaps (zero static-vs-static work),
-        respecting per-body `CollisionFilter` and accelerating awake queries via `JobPool`."""
+        """Updates dynamic BVH8 (zero-copy O(N) refit directly from `self.lo`/`self.hi` when
+        topology is unchanged) and lazily rebuilds static BVH8 only when `static_dirty`, then
+        returns sorted, deduplicated `(a, b)` pairs covering dynamic-vs-dynamic AND
+        dynamic-vs-static overlaps with zero per-tick `BroadphaseInput` copies."""
         var result = PairResult()
         var rows = len(self.live)
         if rows < 2:
@@ -1170,30 +1329,24 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
             self.static_dirty = False
             self.static_rebuilds += 1
 
-        var dyn_in = BroadphaseInput()
-        var awake_dyn = List[Int]()
+        self._awake_dyn.clear()
         var dyn_live = 0
         for r in range(rows):
-            var blo = self.lo[r]
-            var bhi = self.hi[r]
-            var is_dyn = (
-                self.live[r]
-                and not self.is_static[r]
-                and blo.x <= bhi.x and blo.y <= bhi.y and blo.z <= bhi.z
-            )
-            dyn_in.add(blo, bhi, is_dyn, self.awake[r], self.filters[r])
-            if is_dyn:
-                dyn_live += 1
-                if self.awake[r]:
-                    awake_dyn.append(r)
+            if self.live[r] and not self.is_static[r]:
+                var blo = self.lo[r]
+                var bhi = self.hi[r]
+                if blo.x <= bhi.x and blo.y <= bhi.y and blo.z <= bhi.z:
+                    dyn_live += 1
+                    if self.awake[r]:
+                        self._awake_dyn.append(r)
 
-        var awake_count = len(awake_dyn)
+        var awake_count = len(self._awake_dyn)
         if awake_count == 0:
             return result^
 
         var did_refit = False
         if not self.dynamic_dirty and len(self.dynamic_nodes8) > 0 and dyn_live > 0:
-            did_refit = refit_bvh8_from_input(dyn_in, self.dynamic_nodes8, dyn_live)
+            did_refit = self._refit_dynamic_bvh8_direct(dyn_live)
         if did_refit:
             self.dynamic_refits += 1
         else:
@@ -1202,27 +1355,30 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
             self.dynamic_dirty = False
             self.dynamic_rebuilds += 1
 
-        # Build unified filter-aware input for query bounds & CollisionFilter checks
-        var all_in = BroadphaseInput()
-        for r in range(rows):
-            all_in.add(self.lo[r], self.hi[r], self.live[r], self.awake[r], self.filters[r])
-
         var job_count = (awake_count + ROWS_PER_JOB - 1) // ROWS_PER_JOB
         if jobs != 0 and job_count > 1:
             ref pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=jobs)[unsafe_offset=0]
+            var lo_addr = Int(Pointer(to=self.lo))
+            var hi_addr = Int(Pointer(to=self.hi))
+            var awake_addr = Int(Pointer(to=self.awake))
+            var filters_addr = Int(Pointer(to=self.filters))
+            var awake_rows_addr = Int(Pointer(to=self._awake_dyn))
             if len(self.dynamic_nodes8) > 0:
                 var out_dyn = List[List[Int]](capacity=job_count)
                 for _ in range(job_count):
                     out_dyn.append(List[Int]())
-                var sh_dyn = _BpQueryShared(
-                    Int(Pointer(to=all_in)),
+                var sh_dyn = _BpDirectQueryShared(
+                    lo_addr,
+                    hi_addr,
+                    awake_addr,
+                    filters_addr,
                     Int(Pointer(to=self.dynamic_nodes8)),
-                    Int(Pointer(to=awake_dyn)),
+                    awake_rows_addr,
                     Int(Pointer(to=out_dyn)),
                     rows,
                     awake_count,
                 )
-                run_parallel_ctx(pool, job_count, sh_dyn, _run_bp_query_job)
+                run_parallel_ctx(pool, job_count, sh_dyn, _run_bp_direct_query_job)
                 _ = sh_dyn.rows
                 for j in range(job_count):
                     ref sub = out_dyn[j]
@@ -1232,28 +1388,36 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
                 var out_sta = List[List[Int]](capacity=job_count)
                 for _ in range(job_count):
                     out_sta.append(List[Int]())
-                var sh_sta = _BpQueryShared(
-                    Int(Pointer(to=all_in)),
+                var sh_sta = _BpDirectQueryShared(
+                    lo_addr,
+                    hi_addr,
+                    awake_addr,
+                    filters_addr,
                     Int(Pointer(to=self.static_nodes8)),
-                    Int(Pointer(to=awake_dyn)),
+                    awake_rows_addr,
                     Int(Pointer(to=out_sta)),
                     rows,
                     awake_count,
                 )
-                run_parallel_ctx(pool, job_count, sh_sta, _run_bp_query_job)
+                run_parallel_ctx(pool, job_count, sh_sta, _run_bp_direct_query_job)
                 _ = sh_sta.rows
                 for j in range(job_count):
                     ref sub = out_sta[j]
                     for k in range(len(sub)):
                         result.pairs.append(sub[k])
-            _ = len(awake_dyn)
-            _ = all_in.rows()
+            _ = len(self._awake_dyn)
             result.jobs = job_count
         else:
             if len(self.dynamic_nodes8) > 0:
-                _query_awake_chunk(all_in, self.dynamic_nodes8, awake_dyn, 0, awake_count, rows, result.pairs)
+                _query_awake_chunk_direct(
+                    self.lo, self.hi, self.awake, self.filters,
+                    self.dynamic_nodes8, self._awake_dyn, 0, awake_count, rows, result.pairs,
+                )
             if len(self.static_nodes8) > 0:
-                _query_awake_chunk(all_in, self.static_nodes8, awake_dyn, 0, awake_count, rows, result.pairs)
+                _query_awake_chunk_direct(
+                    self.lo, self.hi, self.awake, self.filters,
+                    self.static_nodes8, self._awake_dyn, 0, awake_count, rows, result.pairs,
+                )
             result.jobs = 1
         _sort_and_dedup_pairs(result.pairs)
         result.cells = len(self.static_nodes8) + len(self.dynamic_nodes8)

@@ -20,7 +20,13 @@ from std.math import exp, erf, sqrt, sin, cos
 from max.gpu import global_idx, thread_idx, block_idx, barrier
 from max.gpu.memory import AddressSpace
 from std.memory import stack_allocation
-from flint.ml.gpu import GpuMatmul, FP
+from flint.ml.gen3d_gpu_runtime import (
+    _G3D_LN_THREADS,
+    _g3d_cross_attn_kernel,
+    _g3d_layer_norm_kernel,
+    _g3d_unary_kernel,
+)
+from flint.ml.gpu import FP, GpuMatmul, TC_ACT_GELU, TC_ACT_NONE
 
 comptime TG_BM: Int = 128
 comptime TG_BN: Int = 128
@@ -434,6 +440,25 @@ struct TgGpu(Movable):
              c_so: Int = 0, c_si: Int = 0) raises:
         if m <= 0 or n <= 0:
             return
+        # Delegate contiguous single-batch GEMM directly to shared Tensor-Core `GpuMatmul.matmul_tc_dev`.
+        var expect_ldb = k if trans_b else n
+        if (
+            outer == 1
+            and inner == 1
+            and not accum
+            and alpha == Float32(1.0)
+            and lda == k
+            and ldb == expect_ldb
+            and ldc == n
+            and m >= 16
+            and k >= 16
+            and n >= 16
+        ):
+            if trans_b:
+                self.mm.matmul_tc_dev[True](a, b, c, bias, has_bias, m, k, n, TC_ACT_NONE)
+            else:
+                self.mm.matmul_tc_dev[False](a, b, c, bias, has_bias, m, k, n, TC_ACT_NONE)
+            return
         var tn = (n + TG_BN - 1) // TG_BN
         var tm = (m + TG_BM - 1) // TG_BM
         var grid = tn * tm * outer * inner
@@ -474,8 +499,10 @@ struct TgGpu(Movable):
                                                           grid_dim=rows * heads, block_dim=128)
 
     def gelu(mut self, x: FP, n: Int) raises:
-        self.mm.ctx.enqueue_function[_tg_gelu_kernel](x, Int32(n), grid_dim=(n + TG_EW - 1) // TG_EW,
-                                                      block_dim=TG_EW)
+        """Delegate GELU to `Gen3dGpuRuntime`'s shared `_g3d_unary_kernel`."""
+        self.mm.ctx.enqueue_function[_g3d_unary_kernel](
+            x, x, Int32(n), TC_ACT_GELU, grid_dim=(n + TG_EW - 1) // TG_EW, block_dim=TG_EW
+        )
 
     def add_scaled(mut self, dst: FP, src: FP, scale: FP, n: Int, cols: Int) raises:
         """dst += src * scale[col]; cols = 0 for a plain add."""
@@ -494,4 +521,18 @@ struct TgGpu(Movable):
                                                             block_dim=TG_EW)
 
     def layer_norm(mut self, x: FP, g: FP, b: FP, o: FP, rows: Int, n: Int, eps: Float32) raises:
-        self.mm.layer_norm_dev(x, g, b, o, rows, n, eps, True)
+        """Delegate Row LayerNorm to `Gen3dGpuRuntime`'s shared `_g3d_layer_norm_kernel`."""
+        self.mm.ctx.enqueue_function[_g3d_layer_norm_kernel](
+            x, g, b, o, Int32(n), eps, Int32(1), TC_ACT_NONE, grid_dim=rows, block_dim=_G3D_LN_THREADS
+        )
+
+    def shared_cross_attention(
+        mut self, q: FP, kv: FP, dst: FP, n_tok: Int, n_cond: Int, heads: Int, hd: Int
+    ) raises:
+        """Delegate multi-head cross-attention to `Gen3dGpuRuntime`'s shared `_g3d_cross_attn_kernel`."""
+        var total = n_tok * heads
+        var scale = Float32(1.0) / sqrt(Float32(max(1, hd)))
+        self.mm.ctx.enqueue_function[_g3d_cross_attn_kernel](
+            q, kv, dst, Int32(n_tok), Int32(n_cond), Int32(heads * hd), Int32(heads), Int32(hd), scale,
+            grid_dim=(total + 127) // 128, block_dim=128,
+        )

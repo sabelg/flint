@@ -34,7 +34,7 @@ from flint.core.math import Vec3, Quat
 from flint.core.detmath import set_sim_float_mode
 from flint.core.jobs import run_jobs, JobPool
 from flint.core.profiler import ZONE_SOLVER
-from flint.platform.os import open_read, close_fd
+from flint.platform.os import open_read, close_fd, os_yield_thread
 from flint.physics.solver_bodies import (
     LANES, F8, I8, V8, S8, SolverBodies, Sym3, ld, st, ld_i, gather, scatter, rotate_vec,
 )
@@ -1139,7 +1139,7 @@ def lead(run: SolverRun):
         while done[unsafe_offset=0].load() < blocks:
             spins += 1
             if spins > 2000:
-                _ = external_call["sched_yield", Int32]()
+                os_yield_thread()
     run.word(0)[unsafe_offset=0].store(Int64(STAGE_DONE))
 
 
@@ -1161,7 +1161,7 @@ def help(run: SolverRun):
             continue
         spins += 1
         if spins > 2000:
-            _ = external_call["sched_yield", Int32]()
+            os_yield_thread()
         if spins > 200000:
             return
 

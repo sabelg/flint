@@ -132,6 +132,9 @@ struct ExternalGpuDriver(Movable):
     var fn_import_ext_mem: Int
     var fn_map_ext_mem: Int
     var fn_map_ext_mip_array: Int
+    var fn_mip_array_get_level: Int
+    var fn_surf_obj_create: Int
+    var fn_surf_obj_destroy: Int
     var fn_destroy_ext_mem: Int
     var fn_import_ext_sem: Int
     var fn_wait_ext_sem: Int
@@ -151,6 +154,9 @@ struct ExternalGpuDriver(Movable):
         self.fn_import_ext_mem = 0
         self.fn_map_ext_mem = 0
         self.fn_map_ext_mip_array = 0
+        self.fn_mip_array_get_level = 0
+        self.fn_surf_obj_create = 0
+        self.fn_surf_obj_destroy = 0
         self.fn_destroy_ext_mem = 0
         self.fn_import_ext_sem = 0
         self.fn_wait_ext_sem = 0
@@ -183,6 +189,9 @@ struct ExternalGpuDriver(Movable):
                 drv.fn_import_ext_mem = imp_m
                 drv.fn_map_ext_mem = map_m
                 drv.fn_map_ext_mip_array = dl_sym(lib, "cuExternalMemoryGetMappedMipmappedArray")
+                drv.fn_mip_array_get_level = dl_sym(lib, "cuMipmappedArrayGetLevel")
+                drv.fn_surf_obj_create = dl_sym(lib, "cuSurfObjectCreate")
+                drv.fn_surf_obj_destroy = dl_sym(lib, "cuSurfObjectDestroy")
                 drv.fn_destroy_ext_mem = dst_m
                 drv.fn_import_ext_sem = dl_sym(lib, "cuImportExternalSemaphore")
                 drv.fn_wait_ext_sem = dl_sym(lib, "cuWaitExternalSemaphoresAsync")
@@ -214,6 +223,9 @@ struct ExternalGpuDriver(Movable):
                 drv.fn_import_ext_mem = imp_m
                 drv.fn_map_ext_mem = map_m
                 drv.fn_map_ext_mip_array = dl_sym(lib, "hipExternalMemoryGetMappedMipmappedArray")
+                drv.fn_mip_array_get_level = dl_sym(lib, "hipMipmappedArrayGetLevel")
+                drv.fn_surf_obj_create = dl_sym(lib, "hipCreateSurfaceObject")
+                drv.fn_surf_obj_destroy = dl_sym(lib, "hipDestroySurfaceObject")
                 drv.fn_destroy_ext_mem = dst_m
                 drv.fn_import_ext_sem = dl_sym(lib, "hipImportExternalSemaphore")
                 drv.fn_wait_ext_sem = dl_sym(lib, "hipWaitExternalSemaphoresAsync")
@@ -252,6 +264,49 @@ struct ExternalGpuDriver(Movable):
             and self.fn_signal_ext_sem != 0
             and self.fn_destroy_ext_sem != 0
         )
+
+    def has_surface_interop(self) -> Bool:
+        """True when mipmapped-array level query and surface object creation symbols resolved."""
+        return (
+            self.backend_mode != INTEROP_MODE_NONE
+            and self.fn_map_ext_mip_array != 0
+            and self.fn_mip_array_get_level != 0
+            and self.fn_surf_obj_create != 0
+        )
+
+    def get_mipmapped_array_level(mut self, mip_array: Int, level: Int = 0) -> Tuple[Bool, Int]:
+        """Extract level `level` `CUarray`/`hipArray_t` handle from a mapped mipmapped array."""
+        if mip_array == 0 or level < 0 or self.fn_mip_array_get_level == 0:
+            return False, 0
+        var arr_slot = List[UInt64](length=1, fill=0)
+        var rc = _call3(self.fn_mip_array_get_level, Int(arr_slot.unsafe_ptr()), mip_array, level)
+        self.last_rc = rc
+        if rc != CU_SUCCESS or arr_slot[0] == 0:
+            return False, 0
+        return True, Int(arr_slot[0])
+
+    def create_surface_object(mut self, cu_array: Int) -> Tuple[Bool, Int]:
+        """Create a CUDA `CUsurfObject` / HIP `hipSurfaceObject_t` bound to `cu_array` (`CU_RESOURCE_TYPE_ARRAY=0`)."""
+        if cu_array == 0 or self.fn_surf_obj_create == 0:
+            return False, 0
+        # CUDA_RESOURCE_DESC (144 bytes on Linux 64-bit, zero-padded to 160):
+        # resType@0 (u32 = 0 for CU_RESOURCE_TYPE_ARRAY), res.array.hArray@8 (u64)
+        var res_desc = List[UInt8](length=160, fill=0)
+        var rd = Int(res_desc.unsafe_ptr())
+        _put_u32(rd, 0, UInt32(0))
+        _put_u64(rd, 8, UInt64(cu_array))
+        var surf_slot = List[UInt64](length=1, fill=0)
+        var rc = _call2(self.fn_surf_obj_create, Int(surf_slot.unsafe_ptr()), rd)
+        var _ka_rd = Int(Pointer(to=res_desc))
+        _ = _ka_rd
+        self.last_rc = rc
+        if rc != CU_SUCCESS or surf_slot[0] == 0:
+            return False, 0
+        return True, Int(surf_slot[0])
+
+    def destroy_surface_object(self, surf_obj: Int):
+        if surf_obj != 0 and self.fn_surf_obj_destroy != 0:
+            _ = _call1(self.fn_surf_obj_destroy, surf_obj)
 
     def query_cuda_device_uuid(self) -> List[UInt8]:
         """Return the 16-byte CUDA or HIP UUID of the active context's GPU, or empty if unavailable."""
@@ -728,6 +783,12 @@ struct SharedGpuBuffer(Movable):
             gm.bind_external_typed(slot, self.max_device_addr(), self.num_elements, self.dtype)
         else:
             gm.bind_external(slot, self.max_device_ptr(), self.num_floats)
+
+    def alloc_matmul_slot(self, mut gm: GpuMatmul) raises -> Int:
+        """Allocate a fresh non-colliding negative slot ID on `gm` bound to this shared buffer."""
+        if self.dtype != DT_F32 or self.is_byte_typed:
+            return gm.alloc_external_typed_slot(self.max_device_addr(), self.num_elements, self.dtype)
+        return gm.alloc_external_slot(self.max_device_ptr(), self.num_floats)
 
     @staticmethod
     def from_vulkan_typed(
@@ -1209,6 +1270,8 @@ struct SharedGpuImage(Movable):
     var mode: Int
     var ext_mem_handle: Int
     var mipmapped_array_handle: Int
+    var level0_array_handle: Int
+    var surface_object_handle: Int
     var driver: ExternalGpuDriver
     var host_pixels: List[UInt8]
 
@@ -1221,6 +1284,8 @@ struct SharedGpuImage(Movable):
         self.mode = INTEROP_MODE_NONE
         self.ext_mem_handle = 0
         self.mipmapped_array_handle = 0
+        self.level0_array_handle = 0
+        self.surface_object_handle = 0
         self.driver = ExternalGpuDriver()
         self.host_pixels = List[UInt8]()
 
@@ -1282,6 +1347,12 @@ struct SharedGpuImage(Movable):
                 if rc2 == CU_SUCCESS and mip_h != 0:
                     img.ext_mem_handle = ext_h
                     img.mipmapped_array_handle = mip_h
+                    var ok_lvl, arr_h = drv.get_mipmapped_array_level(mip_h, 0)
+                    if ok_lvl and arr_h != 0:
+                        img.level0_array_handle = arr_h
+                        var ok_surf, surf_h = drv.create_surface_object(arr_h)
+                        if ok_surf and surf_h != 0:
+                            img.surface_object_handle = surf_h
                     img.mode = drv.backend_mode
                     img.driver = drv^
                     return img^
@@ -1295,6 +1366,11 @@ struct SharedGpuImage(Movable):
     def is_zero_copy(self) -> Bool:
         return self.mode == INTEROP_MODE_ZERO_COPY_CUDA or self.mode == INTEROP_MODE_ZERO_COPY_HIP
 
+    def has_surface_object(self) -> Bool:
+        return self.surface_object_handle != 0
+
     def __deinit__(deinit self):
+        if self.surface_object_handle != 0:
+            self.driver.destroy_surface_object(self.surface_object_handle)
         if self.ext_mem_handle != 0:
             self.driver.destroy_ext_mem(self.ext_mem_handle)

@@ -11,6 +11,7 @@ from std.math import sqrt, min, max, abs
 from flint.core.math import Vec3
 from flint.core.transform import Quat
 from flint.physics.narrowphase import ConvexHull, collide_convex_convex, gjk_distance_convex_convex
+from flint.physics.rca_ccd import swept_hull_rca
 
 
 @fieldwise_init
@@ -575,52 +576,21 @@ def swept_convex_cast(
     pos_b1: Vec3,
     rot_b: Quat,
 ) -> CcdHit:
-    """Linear GJK Raycast / Conservative Advancement for moving ConvexHull `hull_a` (`pos_a0 -> pos_a1`)
-    against moving or static ConvexHull `hull_b` (`pos_b0 -> pos_b1`).
-    Returns `CcdHit` with `toi` in `[0, 1]`, world contact point, and outward normal from `hull_b` toward `hull_a`.
-    """
+    """Linear swept convex cast delegating directly to unified `swept_hull_rca`."""
     if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0:
         return CcdHit()
-
-    # 1. Check initial overlap at t = 0
     var m0 = collide_convex_convex(hull_a, pos_a0, rot_a, hull_b, pos_b0, rot_b)
     if m0.has_collision:
         return CcdHit(True, Float32(0.0), m0.p0.point, _safe_norm(-m0.p0.normal))
-
     var dpa = pos_a1 - pos_a0
     var dpb = pos_b1 - pos_b0
-    var rel_move = dpa - dpb
-    if rel_move.length_squared() < Float32(1.0e-10):
+    if (dpa - dpb).length_squared() < Float32(1.0e-10):
         return CcdHit()
-
-    var lam = Float32(0.0)
-    var hit_normal = _safe_norm(-rel_move)
-    var hit_point = pos_a0
-
-    for _ in range(32):
-        var cur_pa = pos_a0 + dpa * lam
-        var cur_pb = pos_b0 + dpb * lam
-        var gjk = gjk_closest_points(hull_a, cur_pa, rot_a, hull_b, cur_pb, rot_b)
-        var overlapping = gjk[0]
-        var ca = gjk[1]
-        var cb = gjk[2]
-        var dist = gjk[3]
-
-        if overlapping or dist <= Float32(2.0e-4):
-            hit_point = (ca + cb) * Float32(0.5)
-            return CcdHit(True, lam, hit_point, hit_normal)
-
-        var n_ab = (cb - ca) * (Float32(1.0) / dist)  # unit vector from A(t) to B(t)
-        var v_close = rel_move.dot(n_ab)
-        if v_close <= Float32(1.0e-7):
-            return CcdHit()  # Separating or parallel to separating plane
-
-        var step = dist / v_close
-        lam += step
-        if lam > Float32(1.0):
-            return CcdHit()
-
-        hit_normal = -n_ab  # Outward from target B toward projectile A
-        hit_point = ca + dpa * step
-
-    return CcdHit()
+    var rca = swept_hull_rca(
+        hull_a, pos_a0, rot_a, dpa, Vec3(),
+        hull_b, pos_b0, rot_b, dpb, Vec3(),
+        Float32(1.0), Float32(2.0e-4), 48,
+    )
+    if not rca.hit:
+        return CcdHit()
+    return CcdHit(True, rca.toi, rca.point, _safe_norm(rca.normal))

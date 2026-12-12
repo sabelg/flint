@@ -8,7 +8,9 @@ from max.gpu.sync import barrier
 from std.memory import bitcast, unsafe_stack_allocation
 from max.gpu.compute.mma import ld_matrix, mma
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
-from flint.ml.tensor import Tensor, dequantize_matmul_cpu
+from flint.ml.gen3d_gpu_runtime import Gen3dGpuRuntime
+from flint.ml.gpu import TC_ACT_GELU, TC_ACT_NONE, TC_ACT_SILU
+from flint.ml.tensor import DT_BF16, Tensor, dequantize_matmul_cpu
 from flint.ml.safetensors import SafeTensorWeights
 
 comptime ACT_NONE: Int = 0
@@ -273,6 +275,7 @@ def _adapter_merge(
 
 struct UltraTexGpu(Movable):
     var ctx: DeviceContext
+    var rt: Gen3dGpuRuntime
     var weights: List[DeviceBuffer[DType.bfloat16]]
     var names: Dict[String, Int]
 
@@ -288,6 +291,7 @@ struct UltraTexGpu(Movable):
 
     def __init__(out self, ctx: DeviceContext) raises:
         self.ctx = ctx
+        self.rt = Gen3dGpuRuntime.from_context(ctx, use_tensor_cores=True)
         self.weights = List[DeviceBuffer[DType.bfloat16]]()
         self.names = Dict[String, Int]()
         self.input_capacity = 1
@@ -472,17 +476,15 @@ struct UltraTexGpu(Movable):
                 block_dim=128,
             )
         else:
-            var total = rows * co
-            self.ctx.enqueue_function[_project_bf16_out](
-                src_dev.unsafe_ptr(),
-                self.weights[w_id].unsafe_ptr(),
-                dst_dev.unsafe_ptr(),
-                Int32(rows),
-                Int32(k),
-                Int32(co),
-                grid_dim=(total + 127) // 128,
-                block_dim=128,
-            )
+            # Delegate BF16 projection through `Gen3dGpuRuntime` -> `GpuMatmul.matmul_tc_typed_dev[True]`
+            ref gm = self.rt.gpu.value()
+            var sa = gm.alloc_external_typed_slot(Int(src_dev.unsafe_ptr()), rows * k, DT_BF16)
+            var sw = gm.alloc_external_typed_slot(Int(self.weights[w_id].unsafe_ptr()), co * k, DT_BF16)
+            var sc = gm.alloc_external_typed_slot(Int(dst_dev.unsafe_ptr()), rows * co, DT_BF16)
+            self.rt.linear_typed_dev[True](DT_BF16, sa, sw, sc, rows, k, co, TC_ACT_NONE)
+            gm.unbind_external(sc)
+            gm.unbind_external(sw)
+            gm.unbind_external(sa)
 
     def run_blocks_resident(
         mut self,
@@ -527,28 +529,24 @@ struct UltraTexGpu(Movable):
                 self._launch_bf16_proj(buf_a, w_ids[i], buf_b, rows, cur_cols, co)
                 if specs[i].act_kind != ACT_NONE or add_res != 0:
                     var total = rows * co
-                    self.ctx.enqueue_function[_activate_residual_bf16](
-                        buf_b.unsafe_ptr(),
-                        buf_a.unsafe_ptr(),
-                        Int32(total),
-                        Int32(specs[i].act_kind),
-                        add_res,
-                        grid_dim=(total + 127) // 128,
-                        block_dim=128,
-                    )
+                    ref gm = self.rt.gpu.value()
+                    var sx = gm.alloc_external_typed_slot(Int(buf_b.unsafe_ptr()), total, DT_BF16)
+                    var sr = gm.alloc_external_typed_slot(Int(buf_a.unsafe_ptr()), total, DT_BF16)
+                    var am = TC_ACT_GELU if specs[i].act_kind == ACT_GELU else (TC_ACT_SILU if specs[i].act_kind == ACT_SILU else TC_ACT_NONE)
+                    gm.activate_typed_dev(DT_BF16, sx, sr, total, am, add_res != 0)
+                    gm.unbind_external(sr)
+                    gm.unbind_external(sx)
             else:
                 self._launch_bf16_proj(buf_b, w_ids[i], buf_a, rows, cur_cols, co)
                 if specs[i].act_kind != ACT_NONE or add_res != 0:
                     var total = rows * co
-                    self.ctx.enqueue_function[_activate_residual_bf16](
-                        buf_a.unsafe_ptr(),
-                        buf_b.unsafe_ptr(),
-                        Int32(total),
-                        Int32(specs[i].act_kind),
-                        add_res,
-                        grid_dim=(total + 127) // 128,
-                        block_dim=128,
-                    )
+                    ref gm = self.rt.gpu.value()
+                    var sx = gm.alloc_external_typed_slot(Int(buf_a.unsafe_ptr()), total, DT_BF16)
+                    var sr = gm.alloc_external_typed_slot(Int(buf_b.unsafe_ptr()), total, DT_BF16)
+                    var am = TC_ACT_GELU if specs[i].act_kind == ACT_GELU else (TC_ACT_SILU if specs[i].act_kind == ACT_SILU else TC_ACT_NONE)
+                    gm.activate_typed_dev(DT_BF16, sx, sr, total, am, add_res != 0)
+                    gm.unbind_external(sr)
+                    gm.unbind_external(sx)
             cur_in_a = not cur_in_a
             cur_cols = co
         var final_elems = rows * cur_cols

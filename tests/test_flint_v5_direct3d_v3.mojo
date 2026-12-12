@@ -178,12 +178,18 @@ def test_sparse_dit_forward_x0_sampler_and_end_to_end() raises:
     for i in range(len(pred)):
         assert_true(pred[i] >= Float32(-1.0) and pred[i] <= Float32(1.0))
 
-    # Persistent GPU runner forward + x0 sampler matches CPU reference
+    # Persistent GPU runner forward + x0 sampler matches CPU reference with zero intermediate host roundtrips
     var gpu_runner = GpuSparseDiTRunner(use_gpu=True)
+    gpu_runner.rt.reset_counters()
     var pred_gpu = sparse_dit_forward_gpu(gpu_runner, weights, x, patches, Float32(0.5), cond, 4)
     assert_equal(len(pred_gpu), len(pred))
     for i in range(len(pred)):
         assert_true(abs(pred_gpu[i] - pred[i]) < Float32(1.0e-3))
+    if gpu_runner.has_gpu():
+        # Strictly 3 input uploads (x_latents, t_sin, cond_tokens) and 1 final download across all DiT + Decoder blocks!
+        assert_equal(gpu_runner.rt.host_uploads, 3)
+        assert_equal(gpu_runner.rt.host_downloads, 1)
+        assert_true(gpu_runner.gpu_resident_ops > 20)
     var s_gpu = sample_x0_gpu(gpu_runner, weights, patches, cond, 4, steps=2, guidance_scale=2.0, seed=42)
     assert_equal(len(s_gpu), len(patches) * cfg.patch_dim())
 

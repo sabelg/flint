@@ -14,7 +14,7 @@ from std.math import abs, max, min, sqrt
 
 from flint.anim.inertialize import quat_from_scaled_angle_axis
 from flint.core.math import Quat, Vec3
-from flint.physics.narrowphase import ConvexHull, gjk_distance_convex_convex
+from flint.physics.narrowphase import ConvexHull, SupportShape, gjk_distance_support
 
 
 @fieldwise_init
@@ -31,83 +31,70 @@ struct RcaHit(Copyable, ImplicitlyCopyable, Movable):
         return Self(False, Float32(1.0), iters, Vec3(), Vec3(0.0, 1.0, 0.0), min_d)
 
 
-def _hull_max_radius(verts: List[Vec3]) -> Float32:
-    var r2 = Float32(0.0)
-    for i in range(len(verts)):
-        var l2 = verts[i].length_squared()
-        if l2 > r2:
-            r2 = l2
-    return sqrt(r2)
+def swept_support_rca(
+    shape_a: SupportShape,
+    pos_a0: Vec3,
+    rot_a0: Quat,
+    vel_a: Vec3,
+    ang_vel_a: Vec3,
+    shape_b: SupportShape,
+    pos_b0: Vec3,
+    rot_b0: Quat,
+    vel_b: Vec3,
+    ang_vel_b: Vec3,
+    dt: Float32 = 1.0,
+    contact_eps: Float32 = 1e-3,
+    max_iters: Int = 64,
+    max_toi: Float32 = 1.0,
+) -> RcaHit:
+    """Zero-allocation bilateral Rotational Conservative Advancement (RCA) for any two
+    stack-only `SupportShape`s (`Point`/`Sphere`, `Segment`, `Capsule`, `Box`, `Triangle`,
+    `ConvexHull`) using exact GJK closest-point distance with persisted hill-climbing hints
+    and exact bilateral angular motion upper bound."""
+    if not shape_a.is_valid() or not shape_b.is_valid() or dt <= Float32(0.0):
+        return RcaHit.miss()
+    var clamped_max_toi = max(Float32(0.0), min(Float32(1.0), max_toi))
+    var r_a = shape_a.max_radius()
+    var r_b = shape_b.max_radius()
+    var margins = shape_a.radius + shape_b.radius
+    var rot_bound = ang_vel_a.length() * r_a + ang_vel_b.length() * r_b
+    var rel_vel = vel_b - vel_a  # velocity of B toward A along n (pointing B -> A)
+    var t = Float32(0.0)
+    var min_d = Float32(1e9)
+    var qa0 = rot_a0.normalized()
+    var qb0 = rot_b0.normalized()
+    var last_n = Vec3(0.0, 1.0, 0.0)
+    var hint_a = 0
+    var hint_b = 0
 
-
-def _support_world(verts: List[Vec3], pos: Vec3, rot: Quat, dir: Vec3) -> Vec3:
-    var local_d = Quat(-rot.x, -rot.y, -rot.z, rot.w).rotate(dir)
-    var best_i = 0
-    var best_dot = verts[0].dot(local_d)
-    for i in range(1, len(verts)):
-        var d = verts[i].dot(local_d)
-        if d > best_dot:
-            best_dot = d
-            best_i = i
-    return pos + rot.rotate(verts[best_i])
-
-
-def _convex_separation_axis(
-    verts_a: List[Vec3],
-    pos_a: Vec3,
-    rot_a: Quat,
-    verts_b: List[Vec3],
-    pos_b: Vec3,
-    rot_b: Quat,
-) -> Tuple[Float32, Vec3, Vec3]:
-    """Zero-allocation conservative separating-plane distance `(sep_dist, normal_b_to_a, midpoint)`
-    between two convex vertex clouds using a stack-allocated `StaticTuple[Vec3, 16]`."""
-    var cands = Array[Vec3, 16](fill=Vec3(0.0, 1.0, 0.0))
-    var n_cands = 0
-    var diff = pos_a - pos_b
-    if diff.length_squared() > Float32(1e-10):
-        cands[n_cands] = diff.normalized()
-        n_cands += 1
-    var ax_a0 = rot_a.rotate(Vec3(1.0, 0.0, 0.0))
-    var ax_a1 = rot_a.rotate(Vec3(0.0, 1.0, 0.0))
-    var ax_a2 = rot_a.rotate(Vec3(0.0, 0.0, 1.0))
-    var ax_b0 = rot_b.rotate(Vec3(1.0, 0.0, 0.0))
-    var ax_b1 = rot_b.rotate(Vec3(0.0, 1.0, 0.0))
-    var ax_b2 = rot_b.rotate(Vec3(0.0, 0.0, 1.0))
-    cands[n_cands] = ax_a0; n_cands += 1
-    cands[n_cands] = ax_a1; n_cands += 1
-    cands[n_cands] = ax_a2; n_cands += 1
-    cands[n_cands] = ax_b0; n_cands += 1
-    cands[n_cands] = ax_b1; n_cands += 1
-    cands[n_cands] = ax_b2; n_cands += 1
-    var ax_a: Array[Vec3, 3] = [ax_a0, ax_a1, ax_a2]
-    var ax_b: Array[Vec3, 3] = [ax_b0, ax_b1, ax_b2]
-    for ia in range(3):
-        for ib in range(3):
-            if n_cands >= 16:
-                break
-            var cr = ax_a[ia].cross(ax_b[ib])
-            if cr.length_squared() > Float32(1e-6):
-                cands[n_cands] = cr.normalized()
-                n_cands += 1
-
-    var best_sep = Float32(-1e30)
-    var best_n = Vec3(0.0, 1.0, 0.0)
-    var best_pt = (pos_a + pos_b) * Float32(0.5)
-
-    for ci in range(n_cands):
-        var n = cands[ci].normalized()
-        if n.dot(pos_a - pos_b) < Float32(0.0):
-            n = n * Float32(-1.0)
-        var sa_min = _support_world(verts_a, pos_a, rot_a, n * Float32(-1.0))
-        var sb_max = _support_world(verts_b, pos_b, rot_b, n)
-        var sep = (sa_min - sb_max).dot(n)
-        if sep > best_sep:
-            best_sep = sep
-            best_n = n
-            best_pt = (sa_min + sb_max) * Float32(0.5)
-
-    return (best_sep, best_n, best_pt)
+    for it in range(max_iters):
+        var t_sec = t * dt
+        var pa = pos_a0 + vel_a * t_sec
+        var pb = pos_b0 + vel_b * t_sec
+        var qa = (quat_from_scaled_angle_axis(ang_vel_a * t_sec) * qa0).normalized()
+        var qb = (quat_from_scaled_angle_axis(ang_vel_b * t_sec) * qb0).normalized()
+        var gjk = gjk_distance_support(
+            shape_a, pa, qa, shape_b, pb, qb, hint_a, hint_b, use_margin=False
+        )
+        var d_core = Float32(0.0) if gjk.overlapping else gjk.distance
+        var d = d_core - margins
+        var n_b_to_a = -gjk.normal_a_to_b if (not gjk.overlapping and d_core > Float32(1.0e-6)) else last_n
+        var pt = gjk.point_b + n_b_to_a * shape_b.radius
+        if margins <= Float32(0.0):
+            pt = (gjk.point_a + gjk.point_b) * Float32(0.5)
+        if d < min_d:
+            min_d = d
+        if gjk.overlapping or d <= contact_eps:
+            return RcaHit(True, t, it + 1, pt, n_b_to_a, max(Float32(0.0), d))
+        last_n = n_b_to_a
+        var v_close = rel_vel.dot(n_b_to_a) + rot_bound
+        if v_close <= Float32(1e-6):
+            return RcaHit.miss(min_d, it + 1)
+        var step_t = (d / v_close) / dt
+        t += max(step_t, Float32(1e-4))
+        if t > clamped_max_toi:
+            return RcaHit.miss(min_d, it + 1)
+    return RcaHit.miss(min_d, max_iters)
 
 
 def swept_hull_rca(
@@ -126,42 +113,17 @@ def swept_hull_rca(
     max_iters: Int = 64,
 ) -> RcaHit:
     """Zero-allocation bilateral Rotational Conservative Advancement (RCA) for two
-    `ConvexHull`s using exact GJK closest-point distance + bilateral angular upper bound."""
+    `ConvexHull`s delegating directly to `swept_support_rca`."""
     if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0 or dt <= Float32(0.0):
         return RcaHit.miss()
-    var r_a = _hull_max_radius(hull_a.vertices)
-    var r_b = _hull_max_radius(hull_b.vertices)
-    var rot_bound = ang_vel_a.length() * r_a + ang_vel_b.length() * r_b
-    var rel_vel = vel_b - vel_a  # velocity of B toward A along n (pointing B -> A)
-    var t = Float32(0.0)
-    var min_d = Float32(1e9)
-    var qa0 = rot_a0.normalized()
-    var qb0 = rot_b0.normalized()
-    var last_n = Vec3(0.0, 1.0, 0.0)
-
-    for it in range(max_iters):
-        var t_sec = t * dt
-        var pa = pos_a0 + vel_a * t_sec
-        var pb = pos_b0 + vel_b * t_sec
-        var qa = (quat_from_scaled_angle_axis(ang_vel_a * t_sec) * qa0).normalized()
-        var qb = (quat_from_scaled_angle_axis(ang_vel_b * t_sec) * qb0).normalized()
-        var gjk = gjk_distance_convex_convex(hull_a, pa, qa, hull_b, pb, qb)
-        var d = Float32(0.0) if gjk.overlapping else gjk.distance
-        var n_b_to_a = -gjk.normal_a_to_b if (not gjk.overlapping and d > Float32(1.0e-6)) else last_n
-        var pt = (gjk.point_a + gjk.point_b) * Float32(0.5)
-        if d < min_d:
-            min_d = d
-        if gjk.overlapping or d <= contact_eps:
-            return RcaHit(True, t, it + 1, pt, n_b_to_a, max(Float32(0.0), d))
-        last_n = n_b_to_a
-        var v_close = rel_vel.dot(n_b_to_a) + rot_bound
-        if v_close <= Float32(1e-6):
-            return RcaHit.miss(min_d, it + 1)
-        var step_t = (d / v_close) / dt
-        t += max(step_t, Float32(1e-4))
-        if t > Float32(1.0):
-            return RcaHit.miss(min_d, it + 1)
-    return RcaHit.miss(min_d, max_iters)
+    var hit = swept_support_rca(
+        SupportShape.hull(hull_a), pos_a0, rot_a0, vel_a, ang_vel_a,
+        SupportShape.hull(hull_b), pos_b0, rot_b0, vel_b, ang_vel_b,
+        dt, contact_eps, max_iters,
+    )
+    _ = len(hull_a.vertices)
+    _ = len(hull_b.vertices)
+    return hit
 
 
 def swept_convex_rca(
@@ -179,51 +141,16 @@ def swept_convex_rca(
     contact_eps: Float32 = 1e-3,
     max_iters: Int = 64,
 ) -> RcaHit:
-    """Rotational Conservative Advancement swept CCD for translating + rotating convex hulls.
-
-    Guarantees zero missed mid-frame collisions for high-speed spinning weapons or tumbling bodies.
-    """
+    """Compatibility wrapper forwarding vertex-list RCA queries straight to `swept_hull_rca`."""
     if len(verts_a) == 0 or len(verts_b) == 0 or dt <= Float32(0.0):
         return RcaHit.miss()
-
-    var r_a = _hull_max_radius(verts_a)
-    var r_b = _hull_max_radius(verts_b)
-    var rot_bound = ang_vel_a.length() * r_a + ang_vel_b.length() * r_b
-    var rel_vel = vel_b - vel_a  # velocity of B toward A along n (which points B -> A)
-
-    var t = Float32(0.0)
-    var min_d = Float32(1e9)
-    var qa0 = rot_a0.normalized()
-    var qb0 = rot_b0.normalized()
-
-    for it in range(max_iters):
-        var t_sec = t * dt
-        var pa = pos_a0 + vel_a * t_sec
-        var pb = pos_b0 + vel_b * t_sec
-        var qa = (quat_from_scaled_angle_axis(ang_vel_a * t_sec) * qa0).normalized()
-        var qb = (quat_from_scaled_angle_axis(ang_vel_b * t_sec) * qb0).normalized()
-
-        var sep = _convex_separation_axis(verts_a, pa, qa, verts_b, pb, qb)
-        var d = sep[0]
-        var n = sep[1]
-        var pt = sep[2]
-        if d < min_d:
-            min_d = d
-        if d <= contact_eps:
-            return RcaHit(True, t, it + 1, pt, n, max(Float32(0.0), d))
-
-        # Exact RCA upper bound on closing rate along separating normal n (from B to A)
-        var v_close = rel_vel.dot(n) + rot_bound
-        if v_close <= Float32(1e-6):
-            return RcaHit.miss(min_d, it + 1)
-
-        var step_sec = d / v_close
-        var step_t = step_sec / dt
-        t += max(step_t, Float32(1e-4))
-        if t > Float32(1.0):
-            return RcaHit.miss(min_d, it + 1)
-
-    return RcaHit.miss(min_d, max_iters)
+    var ha = ConvexHull(verts_a)
+    var hb = ConvexHull(verts_b)
+    return swept_hull_rca(
+        ha, pos_a0, rot_a0, vel_a, ang_vel_a,
+        hb, pos_b0, rot_b0, vel_b, ang_vel_b,
+        dt, contact_eps, max_iters,
+    )
 
 
 # ---------------------------------------------------------------------------

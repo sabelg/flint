@@ -886,6 +886,14 @@ struct ParkourSolver(SerializableComponent):
             kcc.velocity = safe_vel - up * safe_vel.dot(up)
             kcc.vertical_vel = Float32(0.0)
             kcc.grounded = True
+            kcc.ground_normal = hit_normal
+            kcc.ground_body_id = self.anchor_body_id
+            if self.anchor_body_id >= 0:
+                var aslot = physics.find_slot_by_id(self.anchor_body_id)
+                if aslot >= 0 and aslot < len(physics.bodies) and physics.bodies[aslot].active:
+                    kcc.ground_prev_pos = physics.bodies[aslot].pos
+                    kcc.ground_prev_rot = physics.bodies[aslot].rot
+                    kcc.has_ground_frame = True
             sample.progress = Float32(1.0)
             sample.position = cur_pos
             sample.velocity = kcc.velocity
@@ -901,6 +909,15 @@ struct ParkourSolver(SerializableComponent):
             self.active = False
             self.action = PARKOUR_NONE
             kcc.grounded = is_vault_or_mantle
+            if is_vault_or_mantle:
+                kcc.ground_normal = up
+                kcc.ground_body_id = self.anchor_body_id
+                if self.anchor_body_id >= 0:
+                    var aslot = physics.find_slot_by_id(self.anchor_body_id)
+                    if aslot >= 0 and aslot < len(physics.bodies) and physics.bodies[aslot].active:
+                        kcc.ground_prev_pos = physics.bodies[aslot].pos
+                        kcc.ground_prev_rot = physics.bodies[aslot].rot
+                        kcc.has_ground_frame = True
 
         if is_wall_run and self.active:
             # Verify wall still exists laterally beside character (swept sphere along -wall_normal)
@@ -922,6 +939,30 @@ struct ParkourSolver(SerializableComponent):
                 kcc.grounded = False
                 sample.active = False
             else:
+                # Dynamically update curved wall_normal & wall_tangent and steer remaining arc
+                var new_nrm = _safe_horiz(cont_nrm, up)
+                if new_nrm.length_squared() > Float32(0.25):
+                    var new_tan = up.cross(new_nrm)
+                    var nt_l = new_tan.length()
+                    if nt_l > Float32(1.0e-5):
+                        new_tan = new_tan * (Float32(1.0) / nt_l)
+                        if new_tan.dot(self.wall_tangent) < Float32(0.0):
+                            new_tan = new_tan * Float32(-1.0)
+                        var old_tan = self.wall_tangent
+                        self.wall_normal = new_nrm
+                        self.wall_tangent = new_tan
+                        sample.facing_dir = new_tan
+                        # Re-aim remaining Bezier endpoint along the curved wall surface
+                        if (new_tan - old_tan).length_squared() > Float32(1.0e-5):
+                            var rem_t = max(Float32(0.0), Float32(1.0) - next_prog)
+                            var rem_dist = (self.end_pos - cur_pos).length()
+                            if rem_t > Float32(0.05) and rem_dist > Float32(0.05):
+                                var target_surf = cont_hit.point + new_nrm * (kcc.cfg.radius + Float32(0.05))
+                                var end_up = self.end_pos.dot(up)
+                                var cur_up = target_surf.dot(up)
+                                var next_end = target_surf + new_tan * rem_dist + up * (end_up - cur_up)
+                                self.end_pos = next_end
+                                self.mid_pos = (cur_pos + next_end) * Float32(0.5) + up * (Float32(0.15) * rem_t)
                 self.hand_target_l = cont_hit.point
                 self.hand_target_r = cont_hit.point
                 self.foot_target = cont_hit.point - up * Float32(0.45)

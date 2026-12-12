@@ -14,12 +14,13 @@ from std.math import cos, exp, sin
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer
 from flint.core.jobs import JobPool, default_worker_count
+from flint.ml.gen3d_gpu_runtime import Gen3dGpuRuntime
 from flint.ml.hi3d_flow import Hi3DVelocityModel
 from flint.ml.hi3d_sparse import SparseGrid, SparseParents
 from flint.ml.safetensors import SafeTensorWeights
 from flint.ml.tensor import DT_F32, DT_I32, Tensor
 from flint.ml.trellis_gpu import ACT_GELU, ACT_SILU, FP, IP, Rows, TrellisGpu, half
-from flint.ml.vision_ops import weighted_linear
+from flint.ml.vision_ops import weighted_linear_gpu
 
 comptime _W: Int = 2112
 comptime _D: Int = 96
@@ -80,6 +81,7 @@ def _table(grid: SparseGrid) -> List[Int32]:
 struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
     var w: SafeTensorWeights
     var gpu: TrellisGpu
+    var rt: Gen3dGpuRuntime
     var pool: JobPool
     var rows: Int
     var coarse_rows: Int
@@ -111,6 +113,7 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
             raise Error("Expected [1,N,2048] Hi3D condition")
         self.w = SafeTensorWeights(path, 4 << 30)
         self.gpu = TrellisGpu()
+        self.rt = Gen3dGpuRuntime.from_context(self.gpu.ctx)
         self.pool = JobPool()
         _ = self.pool.start(default_worker_count())
         var fine = SparseGrid(coords^, 64)
@@ -249,27 +252,27 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
     def velocity(mut self, x: Tensor, time: Float32, conditional: Bool) raises -> Tensor:
         if x.shape != [self.rows, 32] or x.dtype != DT_F32 or len(x.f) != x.numel():
             raise Error("Expected [N,32] Hi3D latents")
-        # Timestep embedding and the shared adaLN row (float32 weights) on the CPU.
+        # Timestep embedding, shared adaLN row, and input/output projections routed through `Gen3dGpuRuntime`.
         var te = Tensor.zeros([1, 256])
         for j in range(128):
             var phase = time * exp(Float32(-9.210340372) * Float32(j) / 128)
             te.f[j] = cos(phase)
             te.f[128 + j] = sin(phase)
-        te = weighted_linear(self.w, self.pool, te, "t_embedder.mlp.0", _W)
+        te = weighted_linear_gpu(self.rt.gpu.value(), self.w, te, "t_embedder.mlp.0", _W)
         _silu_inplace(te)
-        te = weighted_linear(self.w, self.pool, te, "t_embedder.mlp.2", _W)
+        te = weighted_linear_gpu(self.rt.gpu.value(), self.w, te, "t_embedder.mlp.2", _W)
         var emb = te.copy()
         _half_inplace(emb)
         _silu_inplace(emb)
         _half_inplace(emb)
         _silu_inplace(te)
-        var modulation = weighted_linear(self.w, self.pool, te, "adaLN_modulation.1", 6 * _W)
+        var modulation = weighted_linear_gpu(self.rt.gpu.value(), self.w, te, "adaLN_modulation.1", 6 * _W)
         _half_inplace(modulation)
         var mods = Tensor.zeros([_BLOCKS, 6 * _W])
         for b in range(_BLOCKS):
             for j in range(6 * _W):
                 mods.f[b * 6 * _W + j] = half(self.block_modulation[b].f[j] + modulation.f[j])
-        var h0 = weighted_linear(self.w, self.pool, x, "input_layer", 256)
+        var h0 = weighted_linear_gpu(self.rt.gpu.value(), self.w, x, "input_layer", 256)
         _half_inplace(h0)
 
         var act = self.gpu.upload(emb)
@@ -290,4 +293,4 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
         var out = self.gpu.download(normed)
         _ = act.count() + mrows.count() + h.count() + pooled.count() + t.count() + joined.count() + fine.count()
         _ = o0.count() + j1.count()
-        return weighted_linear(self.w, self.pool, out, "out_layer", 32)
+        return weighted_linear_gpu(self.rt.gpu.value(), self.w, out, "out_layer", 32)

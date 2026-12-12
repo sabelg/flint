@@ -1,17 +1,19 @@
-"""MAX GPU Differentiable 2DGS Surfel Projection, Radix Sort & Relightable PBR Fitting (`flint.ml.splat_gpu`).
+"""MAX GPU Tile-Binned Differentiable 2DGS Surfel Projection, Radix Sort & Relightable PBR Fitting (`flint.ml.splat_gpu`).
 
 Pure-Mojo 1.2 + MAX GPU kernels operating directly over zero-copy `SharedGpuBuffer` (`OPAQUE_FD`
 shared with `FlintAaaVulkanRenderer`) with ZERO `1x1` serial GPU kernels and ZERO C/C++ FFI:
   1. `project_and_sort_surfels_gpu`: projects 2DGS surfels to camera view depth and runs a
-     deterministic, stable 4-pass 4-bit multi-block GPU Radix Sort (`_splat_radix_hist_gpu_kernel`,
-     `_splat_radix_scan_gpu_kernel`, `_splat_radix_scatter_gpu_kernel`) directly on VRAM,
-     writing sorted `SurfelGpu` records into a zero-copy `SharedGpuBuffer`.
-  2. `fit_2dgs_surfels_gpu`: differentiable 2DGS ray-plane ellipse rasterizer + exact analytic
-     reverse-mode adjoint w.r.t. `(albedo_rgb, opacity, scale_u, scale_v, roughness)` with
-     per-surfel 128-thread shared-memory gradient reduction + GPU-resident Adam directly
-     updating `SharedGpuBuffer` VRAM.
+     deterministic, stable 4-pass 4-bit multi-block GPU Radix Sort directly on VRAM.
+  2. `project_and_tile_sort_surfels_gpu`: tile-binned 16x16 screen-tile `(tile_id, depth16)`
+     32-bit key emission + 8-pass 4-bit GPU Radix Sort + per-tile `[start, end)` range table!
+  3. `fit_2dgs_surfels_gpu`: tile-binned differentiable 2DGS ray-plane ellipse rasterizer with
+     per-tile cached transmittance (`T_final` + `last_k` back-to-front recovery) and exact analytic
+     reverse-mode adjoints w.r.t. ALL 14 surfel parameters:
+     `(albedo_rgb[3], opacity[1], scale_uv[2], roughness[1], pos[3], rot_quat[4])`
+     with GPU-resident Adam + quaternion renormalization directly updating `SharedGpuBuffer` VRAM.
 """
 
+from std.atomic import Atomic
 from std.collections import List
 from std.math import abs, cos, exp, isfinite, max, min, sin, sqrt
 from std.memory import stack_allocation
@@ -20,7 +22,7 @@ from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from max.gpu.memory import AddressSpace
 from flint.core.math import Vec3
-from flint.ml.gpu import FP, _dptr
+from flint.ml.gpu import FP, _atomic_add_f32, _dptr
 from flint.ml.vk_interop import SharedGpuBuffer
 from flint.render.aaa_2dgs import SURFEL_GPU_WORDS, SurfelGpu, pack_surfels_flat
 
@@ -28,7 +30,11 @@ comptime _UP = Pointer[UInt32, MutAnyOrigin]
 comptime _RADIX_BLK: Int = 64
 comptime _RADIX_BKT: Int = 16
 comptime _DIFF_BLK: Int = 128
-comptime _SPLAT_GRAD_DIM: Int = 7  # albedo_r, albedo_g, albedo_b, opacity, scale_u, scale_v, roughness
+comptime _TILE_SZ: Int = 16
+# 14 differentiable channels per surfel:
+# [0..2]=albedo_rgb, [3]=opacity, [4]=scale_u, [5]=scale_v, [6]=roughness,
+# [7..9]=pos_xyz, [10..13]=rot_xyzw
+comptime _SPLAT_GRAD_DIM: Int = 14
 
 
 @always_inline
@@ -41,6 +47,13 @@ def _clamp(v: Float32, lo: Float32, hi: Float32) -> Float32:
 @always_inline
 def _uptr(buf: DeviceBuffer[DType.uint32]) -> _UP:
     return Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr()))
+
+
+@always_inline
+def _atomic_add_u32(dst: _UP, val: UInt32) -> UInt32:
+    return Pointer[Atomic[UInt32], MutAnyOrigin](
+        unsafe_from_address=Int(dst)
+    )[unsafe_offset=0].fetch_add(val)
 
 
 @always_inline
@@ -74,9 +87,44 @@ def _quat_basis_dev(
     )
 
 
+@always_inline
+def _quat_basis_vjp(
+    qx: Float32, qy: Float32, qz: Float32, qw: Float32,
+    gux: Float32, guy: Float32, guz: Float32,
+    gvx: Float32, gvy: Float32, gvz: Float32,
+    gmx: Float32, gmy: Float32, gmz: Float32,
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Exact reverse-mode Jacobian of `_quat_basis_dev` w.r.t. unnormalized `(qx, qy, qz, qw)`."""
+    var inv_q = Float32(1.0) / sqrt(max(Float32(1.0e-8), qx * qx + qy * qy + qz * qz + qw * qw))
+    var x = qx * inv_q
+    var y = qy * inv_q
+    var z = qz * inv_q
+    var w = qw * inv_q
+    var gx = Float32(2.0) * (
+        guy * y + guz * z + gvx * y - Float32(2.0) * gvy * x + gvz * w + gmx * z - gmy * w - Float32(2.0) * gmz * x
+    )
+    var gy = Float32(2.0) * (
+        -Float32(2.0) * gux * y + guy * x - guz * w + gvx * x + gvz * z + gmx * w + gmy * z - Float32(2.0) * gmz * y
+    )
+    var gz = Float32(2.0) * (
+        -Float32(2.0) * gux * z + guy * w + guz * x - gvx * w - Float32(2.0) * gvy * z + gvz * y + gmx * x + gmy * y
+    )
+    var gw = Float32(2.0) * (
+        guy * z - guz * y - gvx * z + gvz * x + gmx * y - gmy * x
+    )
+    var dot_gq = gx * x + gy * y + gz * z + gw * w
+    return (
+        (gx - dot_gq * x) * inv_q,
+        (gy - dot_gq * y) * inv_q,
+        (gz - dot_gq * z) * inv_q,
+        (gw - dot_gq * w) * inv_q,
+    )
+
+
 # ---------------------------------------------------------------------------
-# 1. Parallel MAX GPU 2DGS Projection & Stable 4-Bit Multi-Block Radix Sort
+# 1. Parallel MAX GPU 2DGS Projection, Tile-Binning & Stable 4-Bit Radix Sort
 # ---------------------------------------------------------------------------
+
 
 def _splat_project_depth_gpu_kernel(
     surfels: FP,
@@ -106,6 +154,118 @@ def _splat_project_depth_gpu_kernel(
         key = UInt32(Int(zq))
     keys_out.unsafe_offset(i).unsafe_store(key)
     vals_out.unsafe_offset(i).unsafe_store(UInt32(i))
+
+
+def _splat_tile_bin_emit_gpu_kernel(
+    surfels: FP,
+    keys_out: _UP,
+    vals_out: _UP,
+    pair_counter: _UP,
+    max_pairs: Int32,
+    n_surfels: Int32,
+    w: Int32,
+    h: Int32,
+    tiles_x: Int32,
+    tiles_y: Int32,
+    cam_x: Float32, cam_y: Float32, cam_z: Float32,
+    fwd_x: Float32, fwd_y: Float32, fwd_z: Float32,
+    rgt_x: Float32, rgt_y: Float32, rgt_z: Float32,
+    up_x: Float32, up_y: Float32, up_z: Float32,
+    tan_hx: Float32, tan_hy: Float32,
+):
+    """Emit tile-binned 32-bit `(tile_id << 16) | depth16` sort keys for all overlapping 16x16 tiles."""
+    var i = Int(global_idx.x)
+    if i >= Int(n_surfels):
+        return
+    var base = i * SURFEL_GPU_WORDS
+    var px = surfels.unsafe_offset(base + 0).unsafe_load()
+    var py = surfels.unsafe_offset(base + 1).unsafe_load()
+    var pz = surfels.unsafe_offset(base + 2).unsafe_load()
+    var op = surfels.unsafe_offset(base + 3).unsafe_load()
+    var su = max(Float32(0.02), surfels.unsafe_offset(base + 8).unsafe_load())
+    var sv = max(Float32(0.02), surfels.unsafe_offset(base + 9).unsafe_load())
+    if op <= Float32(0.01):
+        return
+
+    var dx = px - cam_x
+    var dy = py - cam_y
+    var dz = pz - cam_z
+    var z = dx * fwd_x + dy * fwd_y + dz * fwd_z
+    var r_world = Float32(2.6) * max(su, sv)
+    if z + r_world <= Float32(0.05):
+        return
+    var z_safe = max(Float32(0.08), z)
+    var vx = dx * rgt_x + dy * rgt_y + dz * rgt_z
+    var vy = dx * up_x + dy * up_y + dz * up_z
+    var ndc_x = vx / (z_safe * max(Float32(1.0e-4), tan_hx))
+    var ndc_y = vy / (z_safe * max(Float32(1.0e-4), tan_hy))
+    var rad_ndc_x = r_world / (max(Float32(0.05), z_safe - r_world * Float32(0.5)) * max(Float32(1.0e-4), tan_hx))
+    var rad_ndc_y = r_world / (max(Float32(0.05), z_safe - r_world * Float32(0.5)) * max(Float32(1.0e-4), tan_hy))
+
+    var fw = Float32(w)
+    var fh = Float32(h)
+    var cx_px = (ndc_x + Float32(1.0)) * Float32(0.5) * fw
+    var cy_px = (Float32(1.0) - ndc_y) * Float32(0.5) * fh
+    var rx_px = rad_ndc_x * Float32(0.5) * fw + Float32(2.0)
+    var ry_px = rad_ndc_y * Float32(0.5) * fh + Float32(2.0)
+
+    var tx0 = max(0, min(Int(tiles_x) - 1, Int((cx_px - rx_px) / Float32(_TILE_SZ))))
+    var tx1 = max(0, min(Int(tiles_x) - 1, Int((cx_px + rx_px) / Float32(_TILE_SZ))))
+    var ty0 = max(0, min(Int(tiles_y) - 1, Int((cy_px - ry_px) / Float32(_TILE_SZ))))
+    var ty1 = max(0, min(Int(tiles_y) - 1, Int((cy_px + ry_px) / Float32(_TILE_SZ))))
+    if cx_px + rx_px < Float32(0.0) or cx_px - rx_px > fw or cy_px + ry_px < Float32(0.0) or cy_px - ry_px > fh:
+        return
+
+    var zq = _clamp(max(Float32(0.0), z) * Float32(64.0), Float32(0.0), Float32(65534.0))
+    var depth16 = UInt32(Int(zq)) & UInt32(0xFFFF)
+    var n_tiles = (tx1 - tx0 + 1) * (ty1 - ty0 + 1)
+    var slot0 = Int(_atomic_add_u32(pair_counter, UInt32(n_tiles)))
+    var cur = slot0
+    for ty in range(ty0, ty1 + 1):
+        for tx in range(tx0, tx1 + 1):
+            if cur < Int(max_pairs):
+                var tile_id = UInt32(ty * Int(tiles_x) + tx) & UInt32(0xFFFF)
+                keys_out.unsafe_offset(cur).unsafe_store((tile_id << UInt32(16)) | depth16)
+                vals_out.unsafe_offset(cur).unsafe_store(UInt32(i))
+            cur += 1
+
+
+def _splat_tile_ranges_gpu_kernel(
+    keys_sorted: _UP,
+    tile_ranges: _UP,
+    n_pairs: Int32,
+    num_tiles: Int32,
+):
+    """Build `[start, end)` index ranges for every screen tile from radix-sorted `(tile_id, depth16)` keys."""
+    var i = Int(global_idx.x)
+    var n = Int(n_pairs)
+    if i >= n:
+        return
+    var tid = Int(keys_sorted.unsafe_offset(i).unsafe_load() >> UInt32(16))
+    if tid >= Int(num_tiles):
+        return
+    if i == 0:
+        tile_ranges.unsafe_offset(tid * 2 + 0).unsafe_store(UInt32(0))
+    else:
+        var prev_tid = Int(keys_sorted.unsafe_offset(i - 1).unsafe_load() >> UInt32(16))
+        if prev_tid != tid:
+            if prev_tid < Int(num_tiles):
+                tile_ranges.unsafe_offset(prev_tid * 2 + 1).unsafe_store(UInt32(i))
+            tile_ranges.unsafe_offset(tid * 2 + 0).unsafe_store(UInt32(i))
+    if i == n - 1:
+        tile_ranges.unsafe_offset(tid * 2 + 1).unsafe_store(UInt32(n))
+
+
+def _splat_zero_u32_gpu_kernel(buf: _UP, n_i: Int32):
+    var i = Int(global_idx.x)
+    if i < Int(n_i):
+        buf.unsafe_offset(i).unsafe_store(UInt32(0))
+
+
+def _splat_zero_f32_gpu_kernel(buf: FP, n_i: Int32):
+    var i = Int(global_idx.x)
+    if i < Int(n_i):
+        buf.unsafe_offset(i).unsafe_store(Float32(0.0))
 
 
 def _splat_radix_hist_gpu_kernel(
@@ -223,17 +383,22 @@ def _splat_gather_sorted_gpu_kernel(
 
 
 # ---------------------------------------------------------------------------
-# 2. Differentiable 2DGS Forward + Analytic Backward + GPU Adam Kernels
+# 2. Tile-Binned Differentiable 2DGS Forward + Cached Transmittance + Analytic Backward (14-dim)
 # ---------------------------------------------------------------------------
 
-def _splat_diff_fwd_gpu_kernel(
-    surfels: FP,       # [n_surfels * 16] (sorted front-to-back)
-    target_rgb: FP,    # [w * h * 3]
-    pred_rgb: FP,      # [w * h * 3]
-    pix_loss: FP,      # [w * h]
-    n_surfels: Int32,
+
+def _splat_tile_fwd_gpu_kernel(
+    surfels: FP,        # [n_surfels * 16]
+    vals_sorted: _UP,   # tile-binned sorted surfel indices
+    tile_ranges: _UP,   # [num_tiles * 2] -> (start, end)
+    target_rgb: FP,     # [w * h * 3]
+    pred_rgb: FP,       # [w * h * 3]
+    pix_loss: FP,       # [w * h]
+    pix_T_final: FP,    # [w * h] cached per-pixel final transmittance
+    pix_last_k: _UP,    # [w * h] cached last processed pair index (for O(tile_hits) exact reverse pass)
     w: Int32,
     h: Int32,
+    tiles_x: Int32,
     cam_x: Float32, cam_y: Float32, cam_z: Float32,
     fwd_x: Float32, fwd_y: Float32, fwd_z: Float32,
     rgt_x: Float32, rgt_y: Float32, rgt_z: Float32,
@@ -242,13 +407,17 @@ def _splat_diff_fwd_gpu_kernel(
     sun_x: Float32, sun_y: Float32, sun_z: Float32,
     sun_r: Float32, sun_g: Float32, sun_b: Float32,
 ):
-    """Parallel per-pixel differentiable 2DGS forward rasterizer on MAX GPU."""
+    """Tile-binned 2DGS forward rasterizer caching per-pixel final transmittance `T_final` & `last_k`."""
     var pix = Int(global_idx.x)
     var npix = Int(w) * Int(h)
     if pix >= npix:
         return
     var px = pix % Int(w)
     var py = pix // Int(w)
+    var tile_id = (py // _TILE_SZ) * Int(tiles_x) + (px // _TILE_SZ)
+    var t_start = Int(tile_ranges.unsafe_offset(tile_id * 2 + 0).unsafe_load())
+    var t_end = Int(tile_ranges.unsafe_offset(tile_id * 2 + 1).unsafe_load())
+
     var sx = Float32(2.0) * (Float32(px) + Float32(0.5)) / Float32(w) - Float32(1.0)
     var sy = Float32(1.0) - Float32(2.0) * (Float32(py) + Float32(0.5)) / Float32(h)
     var rdx = fwd_x + rgt_x * (sx * tan_hx) + up_x * (sy * tan_hy)
@@ -263,10 +432,13 @@ def _splat_diff_fwd_gpu_kernel(
     var cr: Float32 = 0.0
     var cg: Float32 = 0.0
     var cb: Float32 = 0.0
+    var last_k = t_start
 
-    for si in range(Int(n_surfels)):
+    for k in range(t_start, t_end):
         if T < Float32(0.01):
             break
+        last_k = k + 1
+        var si = Int(vals_sorted.unsafe_offset(k).unsafe_load())
         var sb = si * SURFEL_GPU_WORDS
         var spx = surfels.unsafe_offset(sb + 0).unsafe_load()
         var spy = surfels.unsafe_offset(sb + 1).unsafe_load()
@@ -326,6 +498,8 @@ def _splat_diff_fwd_gpu_kernel(
     pred_rgb.unsafe_offset(pix * 3 + 0).unsafe_store(cr)
     pred_rgb.unsafe_offset(pix * 3 + 1).unsafe_store(cg)
     pred_rgb.unsafe_offset(pix * 3 + 2).unsafe_store(cb)
+    pix_T_final.unsafe_offset(pix).unsafe_store(T)
+    pix_last_k.unsafe_offset(pix).unsafe_store(UInt32(last_k))
 
     var dr = cr - target_rgb.unsafe_offset(pix * 3 + 0).unsafe_load()
     var dg = cg - target_rgb.unsafe_offset(pix * 3 + 1).unsafe_load()
@@ -333,14 +507,18 @@ def _splat_diff_fwd_gpu_kernel(
     pix_loss.unsafe_offset(pix).unsafe_store((dr * dr + dg * dg + db * db) * Float32(0.33333334))
 
 
-def _splat_diff_bwd_surfel_gpu_kernel(
-    surfels: FP,      # [n_surfels * 16]
-    target_rgb: FP,   # [w * h * 3]
-    pred_rgb: FP,     # [w * h * 3]
-    out_grad: FP,     # [n_surfels * 7]
-    n_surfels: Int32,
+def _splat_tile_bwd_gpu_kernel(
+    surfels: FP,        # [n_surfels * 16]
+    vals_sorted: _UP,   # tile-binned sorted surfel indices
+    tile_ranges: _UP,   # [num_tiles * 2]
+    target_rgb: FP,     # [w * h * 3]
+    pred_rgb: FP,       # [w * h * 3]
+    pix_T_final: FP,    # [w * h] cached transmittance
+    pix_last_k: _UP,    # [w * h] cached early-stop cursor
+    out_grad: FP,       # [n_surfels * 14]
     w: Int32,
     h: Int32,
+    tiles_x: Int32,
     cam_x: Float32, cam_y: Float32, cam_z: Float32,
     fwd_x: Float32, fwd_y: Float32, fwd_z: Float32,
     rgt_x: Float32, rgt_y: Float32, rgt_z: Float32,
@@ -349,52 +527,72 @@ def _splat_diff_bwd_surfel_gpu_kernel(
     sun_x: Float32, sun_y: Float32, sun_z: Float32,
     sun_r: Float32, sun_g: Float32, sun_b: Float32,
 ):
-    """Per-surfel parallel reverse-mode 2DGS adjoint (`grid_dim=n_surfels`, `block_dim=128`).
-
-    Each block owns 1 surfel `si = block_idx.x`, strides all `w * h` pixels across 128 threads,
-    computes exact analytic gradients w.r.t. `(albedo_rgb, opacity, scale_u, scale_v, roughness)`,
-    and reduces in shared memory with zero global atomics.
-    """
-    var si = Int(block_idx.x)
-    if si >= Int(n_surfels):
-        return
-    var tid = Int(thread_idx.x)
+    """O(tile_hits) back-to-front tile-binned 2DGS adjoint using cached transmittance `pix_T_final`,
+    producing exact analytic gradients for `(albedo[3], opacity, scale_uv[2], roughness, pos[3], rot[4])`."""
+    var pix = Int(global_idx.x)
     var npix = Int(w) * Int(h)
+    if pix >= npix:
+        return
+    var px = pix % Int(w)
+    var py = pix // Int(w)
+    var tile_id = (py // _TILE_SZ) * Int(tiles_x) + (px // _TILE_SZ)
+    var t_start = Int(tile_ranges.unsafe_offset(tile_id * 2 + 0).unsafe_load())
+    var last_k = Int(pix_last_k.unsafe_offset(pix).unsafe_load())
+    if last_k <= t_start:
+        return
+
     var inv_npix = Float32(1.0) / Float32(max(1, npix))
+    var pr = pred_rgb.unsafe_offset(pix * 3 + 0).unsafe_load()
+    var pg = pred_rgb.unsafe_offset(pix * 3 + 1).unsafe_load()
+    var pb = pred_rgb.unsafe_offset(pix * 3 + 2).unsafe_load()
+    var dL_dr = Float32(0.6666667) * (pr - target_rgb.unsafe_offset(pix * 3 + 0).unsafe_load()) * inv_npix
+    var dL_dg = Float32(0.6666667) * (pg - target_rgb.unsafe_offset(pix * 3 + 1).unsafe_load()) * inv_npix
+    var dL_db = Float32(0.6666667) * (pb - target_rgb.unsafe_offset(pix * 3 + 2).unsafe_load()) * inv_npix
 
-    var sb = si * SURFEL_GPU_WORDS
-    var spx = surfels.unsafe_offset(sb + 0).unsafe_load()
-    var spy = surfels.unsafe_offset(sb + 1).unsafe_load()
-    var spz = surfels.unsafe_offset(sb + 2).unsafe_load()
-    var op = _clamp(surfels.unsafe_offset(sb + 3).unsafe_load(), Float32(0.02), Float32(0.99))
-    var qx = surfels.unsafe_offset(sb + 4).unsafe_load()
-    var qy = surfels.unsafe_offset(sb + 5).unsafe_load()
-    var qz = surfels.unsafe_offset(sb + 6).unsafe_load()
-    var qw = surfels.unsafe_offset(sb + 7).unsafe_load()
-    var su = max(Float32(0.02), surfels.unsafe_offset(sb + 8).unsafe_load())
-    var sv = max(Float32(0.02), surfels.unsafe_offset(sb + 9).unsafe_load())
-    var rough = _clamp(surfels.unsafe_offset(sb + 10).unsafe_load(), Float32(0.06), Float32(1.0))
-    var ar = _clamp(surfels.unsafe_offset(sb + 12).unsafe_load(), Float32(0.0), Float32(1.0))
-    var ag = _clamp(surfels.unsafe_offset(sb + 13).unsafe_load(), Float32(0.0), Float32(1.0))
-    var ab = _clamp(surfels.unsafe_offset(sb + 14).unsafe_load(), Float32(0.0), Float32(1.0))
-    var b = _quat_basis_dev(qx, qy, qz, qw)
+    var sx = Float32(2.0) * (Float32(px) + Float32(0.5)) / Float32(w) - Float32(1.0)
+    var sy = Float32(1.0) - Float32(2.0) * (Float32(py) + Float32(0.5)) / Float32(h)
+    var rdx = fwd_x + rgt_x * (sx * tan_hx) + up_x * (sy * tan_hy)
+    var rdy = fwd_y + rgt_y * (sx * tan_hx) + up_y * (sy * tan_hy)
+    var rdz = fwd_z + rgt_z * (sx * tan_hx) + up_z * (sy * tan_hy)
+    var inv_rl = Float32(1.0) / sqrt(max(Float32(1.0e-8), rdx * rdx + rdy * rdy + rdz * rdz))
+    rdx *= inv_rl
+    rdy *= inv_rl
+    rdz *= inv_rl
 
-    var g = StaticTuple[Float32, _SPLAT_GRAD_DIM](fill=Float32(0.0))
+    var hx = sun_x - rdx
+    var hy = sun_y - rdy
+    var hz = sun_z - rdz
+    var inv_h = Float32(1.0) / sqrt(max(Float32(1.0e-8), hx * hx + hy * hy + hz * hz))
+    hx *= inv_h
+    hy *= inv_h
+    hz *= inv_h
 
-    var pix = tid
-    while pix < npix:
-        var px = pix % Int(w)
-        var py = pix // Int(w)
-        var sx = Float32(2.0) * (Float32(px) + Float32(0.5)) / Float32(w) - Float32(1.0)
-        var sy = Float32(1.0) - Float32(2.0) * (Float32(py) + Float32(0.5)) / Float32(h)
-        var rdx = fwd_x + rgt_x * (sx * tan_hx) + up_x * (sy * tan_hy)
-        var rdy = fwd_y + rgt_y * (sx * tan_hx) + up_y * (sy * tan_hy)
-        var rdz = fwd_z + rgt_z * (sx * tan_hx) + up_z * (sy * tan_hy)
-        var inv_rl = Float32(1.0) / sqrt(max(Float32(1.0e-8), rdx * rdx + rdy * rdy + rdz * rdz))
-        rdx *= inv_rl
-        rdy *= inv_rl
-        rdz *= inv_rl
+    # Exact back-to-front recovery from cached `pix_T_final` (zero O(N^2) prefix re-trace!)
+    var T_after = pix_T_final.unsafe_offset(pix).unsafe_load()
+    var c_after_r: Float32 = 0.0
+    var c_after_g: Float32 = 0.0
+    var c_after_b: Float32 = 0.0
 
+    var k = last_k - 1
+    while k >= t_start:
+        var si = Int(vals_sorted.unsafe_offset(k).unsafe_load())
+        var sb = si * SURFEL_GPU_WORDS
+        var spx = surfels.unsafe_offset(sb + 0).unsafe_load()
+        var spy = surfels.unsafe_offset(sb + 1).unsafe_load()
+        var spz = surfels.unsafe_offset(sb + 2).unsafe_load()
+        var op = _clamp(surfels.unsafe_offset(sb + 3).unsafe_load(), Float32(0.02), Float32(0.99))
+        var qx = surfels.unsafe_offset(sb + 4).unsafe_load()
+        var qy = surfels.unsafe_offset(sb + 5).unsafe_load()
+        var qz = surfels.unsafe_offset(sb + 6).unsafe_load()
+        var qw = surfels.unsafe_offset(sb + 7).unsafe_load()
+        var su = max(Float32(0.02), surfels.unsafe_offset(sb + 8).unsafe_load())
+        var sv = max(Float32(0.02), surfels.unsafe_offset(sb + 9).unsafe_load())
+        var rough = _clamp(surfels.unsafe_offset(sb + 10).unsafe_load(), Float32(0.06), Float32(1.0))
+        var ar = _clamp(surfels.unsafe_offset(sb + 12).unsafe_load(), Float32(0.0), Float32(1.0))
+        var ag = _clamp(surfels.unsafe_offset(sb + 13).unsafe_load(), Float32(0.0), Float32(1.0))
+        var ab = _clamp(surfels.unsafe_offset(sb + 14).unsafe_load(), Float32(0.0), Float32(1.0))
+
+        var b = _quat_basis_dev(qx, qy, qz, qw)
         var denom = rdx * b[6] + rdy * b[7] + rdz * b[8]
         if abs(denom) >= Float32(1.0e-5):
             var t_hit = ((spx - cam_x) * b[6] + (spy - cam_y) * b[7] + (spz - cam_z) * b[8]) / denom
@@ -409,57 +607,19 @@ def _splat_diff_bwd_surfel_gpu_kernel(
                     var gauss = exp(Float32(-0.5) * r2)
                     var alpha = _clamp(op * gauss, Float32(0.0), Float32(0.99))
                     if alpha > Float32(1.0e-4):
-                        # Compute exact transmittance `T_before` arriving at surfel `si`
-                        var T_pre: Float32 = 1.0
-                        for k in range(si):
-                            if T_pre < Float32(0.01):
-                                break
-                            var kb = k * SURFEL_GPU_WORDS
-                            var kpx = surfels.unsafe_offset(kb + 0).unsafe_load()
-                            var kpy = surfels.unsafe_offset(kb + 1).unsafe_load()
-                            var kpz = surfels.unsafe_offset(kb + 2).unsafe_load()
-                            var kop = _clamp(surfels.unsafe_offset(kb + 3).unsafe_load(), Float32(0.02), Float32(0.99))
-                            var kb_f = _quat_basis_dev(
-                                surfels.unsafe_offset(kb + 4).unsafe_load(),
-                                surfels.unsafe_offset(kb + 5).unsafe_load(),
-                                surfels.unsafe_offset(kb + 6).unsafe_load(),
-                                surfels.unsafe_offset(kb + 7).unsafe_load(),
-                            )
-                            var kd = rdx * kb_f[6] + rdy * kb_f[7] + rdz * kb_f[8]
-                            if abs(kd) < Float32(1.0e-5):
-                                continue
-                            var kt = ((kpx - cam_x) * kb_f[6] + (kpy - cam_y) * kb_f[7] + (kpz - cam_z) * kb_f[8]) / kd
-                            if kt <= Float32(0.05):
-                                continue
-                            var kdx = cam_x + rdx * kt - kpx
-                            var kdy = cam_y + rdy * kt - kpy
-                            var kdz = cam_z + rdz * kt - kpz
-                            var ksu = max(Float32(0.02), surfels.unsafe_offset(kb + 8).unsafe_load())
-                            var ksv = max(Float32(0.02), surfels.unsafe_offset(kb + 9).unsafe_load())
-                            var klu = (kdx * kb_f[0] + kdy * kb_f[1] + kdz * kb_f[2]) / ksu
-                            var klv = (kdx * kb_f[3] + kdy * kb_f[4] + kdz * kb_f[5]) / ksv
-                            var kr2 = klu * klu + klv * klv
-                            if kr2 < Float32(6.25):
-                                var ka = _clamp(kop * exp(Float32(-0.5) * kr2), Float32(0.0), Float32(0.99))
-                                T_pre *= Float32(1.0) - ka
+                        var one_m_a = max(Float32(0.01), Float32(1.0) - alpha)
+                        var T_pre = T_after / one_m_a
 
-                        var pr = pred_rgb.unsafe_offset(pix * 3 + 0).unsafe_load()
-                        var pg = pred_rgb.unsafe_offset(pix * 3 + 1).unsafe_load()
-                        var pb = pred_rgb.unsafe_offset(pix * 3 + 2).unsafe_load()
-                        var dL_dr = Float32(0.6666667) * (pr - target_rgb.unsafe_offset(pix * 3 + 0).unsafe_load()) * inv_npix
-                        var dL_dg = Float32(0.6666667) * (pg - target_rgb.unsafe_offset(pix * 3 + 1).unsafe_load()) * inv_npix
-                        var dL_db = Float32(0.6666667) * (pb - target_rgb.unsafe_offset(pix * 3 + 2).unsafe_load()) * inv_npix
-
-                        var nx = -b[6] if denom > Float32(0.0) else b[6]
-                        var ny = -b[7] if denom > Float32(0.0) else b[7]
-                        var nz = -b[8] if denom > Float32(0.0) else b[8]
-                        var ndotl = max(Float32(0.0), nx * sun_x + ny * sun_y + nz * sun_z)
-                        var hx = sun_x - rdx
-                        var hy = sun_y - rdy
-                        var hz = sun_z - rdz
-                        var inv_h = Float32(1.0) / sqrt(max(Float32(1.0e-8), hx * hx + hy * hy + hz * hz))
-                        var ndoth = max(Float32(0.0), (nx * hx + ny * hy + nz * hz) * inv_h)
-                        var spec_base = Float32(0.18) * ndoth * ndoth * ndoth * ndoth * ndotl
+                        var sgn = Float32(-1.0) if denom > Float32(0.0) else Float32(1.0)
+                        var nx = sgn * b[6]
+                        var ny = sgn * b[7]
+                        var nz = sgn * b[8]
+                        var ndotl_raw = nx * sun_x + ny * sun_y + nz * sun_z
+                        var ndotl = max(Float32(0.0), ndotl_raw)
+                        var ndoth_raw = nx * hx + ny * hy + nz * hz
+                        var ndoth = max(Float32(0.0), ndoth_raw)
+                        var ndoth3 = ndoth * ndoth * ndoth
+                        var spec_base = Float32(0.18) * ndoth3 * ndoth * ndotl
                         var spec = (Float32(1.05) - rough) * spec_base
 
                         var irr_r = sun_r * ndotl * Float32(0.31830989) + Float32(0.14)
@@ -470,36 +630,82 @@ def _splat_diff_bwd_surfel_gpu_kernel(
                         var lb = ab * irr_b + sun_b * spec
 
                         var wt = T_pre * alpha
-                        # Exact derivatives w.r.t. albedo_rgb & roughness
-                        g[0] += dL_dr * wt * irr_r
-                        g[1] += dL_dg * wt * irr_g
-                        g[2] += dL_db * wt * irr_b
-                        g[6] += -(dL_dr * sun_r + dL_dg * sun_g + dL_db * sun_b) * wt * spec_base
+                        var gb = si * _SPLAT_GRAD_DIM
+                        # 1. Albedo & roughness gradients
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 0), dL_dr * wt * irr_r)
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 1), dL_dg * wt * irr_g)
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 2), dL_db * wt * irr_b)
+                        var dL_dspec_sun = (dL_dr * sun_r + dL_dg * sun_g + dL_db * sun_b) * wt
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 6), -dL_dspec_sun * spec_base)
 
-                        # Derivative w.r.t. alpha -> opacity, scale_u, scale_v
-                        var dL_dalpha = T_pre * (dL_dr * lr + dL_dg * lg + dL_db * lb)
-                        g[3] += dL_dalpha * gauss
-                        # d(alpha)/d(su) = alpha * (lu^2 / su), d(alpha)/d(sv) = alpha * (lv^2 / sv)
-                        g[4] += dL_dalpha * alpha * (lu * lu / su)
-                        g[5] += dL_dalpha * alpha * (lv * lv / sv)
-        pix += _DIFF_BLK
+                        # 2. Exact alpha gradient including downstream occlusion term `-c_after / (1 - alpha)`
+                        var dL_dalpha = (
+                            dL_dr * (T_pre * lr - c_after_r / one_m_a)
+                            + dL_dg * (T_pre * lg - c_after_g / one_m_a)
+                            + dL_db * (T_pre * lb - c_after_b / one_m_a)
+                        )
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 3), dL_dalpha * gauss)
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 4), dL_dalpha * alpha * (lu * lu / su))
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 5), dL_dalpha * alpha * (lv * lv / sv))
 
-    var sh = stack_allocation[_DIFF_BLK * _SPLAT_GRAD_DIM, Float32, address_space=AddressSpace.SHARED]()
-    comptime for k in range(_SPLAT_GRAD_DIM):
-        sh[unsafe_offset=k * _DIFF_BLK + tid] = g[k]
-    barrier()
+                        # 3. Exact analytic `pos` (3D center) & `rot` (quaternion) adjoints
+                        var g_lu = dL_dalpha * (-alpha * lu)
+                        var g_lv = dL_dalpha * (-alpha * lv)
+                        var inv_su = Float32(1.0) / su
+                        var inv_sv = Float32(1.0) / sv
+                        var g_dpx = (g_lu * inv_su) * b[0] + (g_lv * inv_sv) * b[3]
+                        var g_dpy = (g_lu * inv_su) * b[1] + (g_lv * inv_sv) * b[4]
+                        var g_dpz = (g_lu * inv_su) * b[2] + (g_lv * inv_sv) * b[5]
+                        var g_t_over_d = (g_dpx * rdx + g_dpy * rdy + g_dpz * rdz) / denom
 
-    var stride = _DIFF_BLK // 2
-    while stride > 0:
-        if tid < stride:
-            comptime for k in range(_SPLAT_GRAD_DIM):
-                var off = k * _DIFF_BLK + tid
-                sh[unsafe_offset=off] += sh[unsafe_offset=off + stride]
-        barrier()
-        stride //= 2
+                        # dL/dpos = ((g_dp . rd) / denom) * m - g_dp
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 7), g_t_over_d * b[6] - g_dpx)
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 8), g_t_over_d * b[7] - g_dpy)
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 9), g_t_over_d * b[8] - g_dpz)
 
-    if tid < _SPLAT_GRAD_DIM:
-        out_grad.unsafe_offset(si * _SPLAT_GRAD_DIM + tid).unsafe_store(sh[unsafe_offset=tid * _DIFF_BLK])
+                        # dL/d(u, v, m) -> dL/d(qx, qy, qz, qw)
+                        var gux = (g_lu * inv_su) * dpx
+                        var guy = (g_lu * inv_su) * dpy
+                        var guz = (g_lu * inv_su) * dpz
+                        var gvx = (g_lv * inv_sv) * dpx
+                        var gvy = (g_lv * inv_sv) * dpy
+                        var gvz = (g_lv * inv_sv) * dpz
+                        var gmx = -g_t_over_d * dpx
+                        var gmy = -g_t_over_d * dpy
+                        var gmz = -g_t_over_d * dpz
+
+                        # Normal shading contribution to `m`
+                        var g_nx: Float32 = 0.0
+                        var g_ny: Float32 = 0.0
+                        var g_nz: Float32 = 0.0
+                        if ndotl_raw > Float32(0.0):
+                            var g_ndotl = wt * (
+                                (dL_dr * ar * sun_r + dL_dg * ag * sun_g + dL_db * ab * sun_b) * Float32(0.31830989)
+                            ) + dL_dspec_sun * Float32(0.18) * (Float32(1.05) - rough) * ndoth3 * ndoth
+                            g_nx += g_ndotl * sun_x
+                            g_ny += g_ndotl * sun_y
+                            g_nz += g_ndotl * sun_z
+                            if ndoth_raw > Float32(0.0):
+                                var g_ndoth = dL_dspec_sun * Float32(0.72) * (Float32(1.05) - rough) * ndoth3 * ndotl
+                                g_nx += g_ndoth * hx
+                                g_ny += g_ndoth * hy
+                                g_nz += g_ndoth * hz
+                        gmx += sgn * g_nx
+                        gmy += sgn * g_ny
+                        gmz += sgn * g_nz
+
+                        var gq = _quat_basis_vjp(qx, qy, qz, qw, gux, guy, guz, gvx, gvy, gvz, gmx, gmy, gmz)
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 10), gq[0])
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 11), gq[1])
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 12), gq[2])
+                        _atomic_add_f32(out_grad.unsafe_offset(gb + 13), gq[3])
+
+                        # Step back-to-front accumulators
+                        c_after_r += wt * lr
+                        c_after_g += wt * lg
+                        c_after_b += wt * lb
+                        T_after = T_pre
+        k -= 1
 
 
 def _splat_reduce_loss_gpu_kernel(pix_loss: FP, out_loss: FP, npix: Int32):
@@ -533,7 +739,7 @@ def _splat_adam_gpu_kernel(
     inv_b1: Float32,
     inv_b2: Float32,
 ):
-    """Parallel GPU-resident Adam optimizer updating 7 PBR/shape channels per surfel."""
+    """Parallel GPU-resident Adam optimizer updating all 14 PBR + geometry (pos/rot) channels per surfel."""
     var tid = Int(global_idx.x)
     var total = Int(n_surfels) * _SPLAT_GRAD_DIM
     if tid >= total:
@@ -544,6 +750,7 @@ def _splat_adam_gpu_kernel(
     var field_off = 12  # albedo_r
     var lo: Float32 = 0.02
     var hi: Float32 = 0.98
+    var lr_scale: Float32 = 1.0
     if k == 1:
         field_off = 13
     elif k == 2:
@@ -564,24 +771,84 @@ def _splat_adam_gpu_kernel(
         field_off = 10  # roughness
         lo = 0.06
         hi = 0.98
+    elif k == 7:
+        field_off = 0  # pos_x
+        lo = -50.0
+        hi = 50.0
+        lr_scale = 0.15
+    elif k == 8:
+        field_off = 1  # pos_y
+        lo = -50.0
+        hi = 50.0
+        lr_scale = 0.15
+    elif k == 9:
+        field_off = 2  # pos_z
+        lo = -50.0
+        hi = 50.0
+        lr_scale = 0.15
+    elif k == 10:
+        field_off = 4  # rot_qx
+        lo = -2.0
+        hi = 2.0
+        lr_scale = 0.2
+    elif k == 11:
+        field_off = 5  # rot_qy
+        lo = -2.0
+        hi = 2.0
+        lr_scale = 0.2
+    elif k == 12:
+        field_off = 6  # rot_qz
+        lo = -2.0
+        hi = 2.0
+        lr_scale = 0.2
+    elif k == 13:
+        field_off = 7  # rot_qw
+        lo = -2.0
+        hi = 2.0
+        lr_scale = 0.2
 
     var gk = _clamp(grad.unsafe_offset(tid).unsafe_load(), Float32(-2.0), Float32(2.0))
     var v_m1 = Float32(0.9) * m1.unsafe_offset(tid).unsafe_load() + Float32(0.1) * gk
     var v_m2 = Float32(0.999) * m2.unsafe_offset(tid).unsafe_load() + Float32(0.001) * gk * gk
     m1.unsafe_offset(tid).unsafe_store(v_m1)
     m2.unsafe_offset(tid).unsafe_store(v_m2)
-    var upd = lr_t * (v_m1 * inv_b1) / (sqrt(v_m2 * inv_b2) + Float32(1.0e-7))
+    var upd = (lr_t * lr_scale) * (v_m1 * inv_b1) / (sqrt(v_m2 * inv_b2) + Float32(1.0e-7))
     var idx = si * SURFEL_GPU_WORDS + field_off
     var cur = surfels.unsafe_offset(idx).unsafe_load()
     surfels.unsafe_offset(idx).unsafe_store(_clamp(cur - upd, lo, hi))
 
 
+def _splat_renorm_quat_gpu_kernel(surfels: FP, n_surfels: Int32):
+    """Renormalize surfel quaternions in-place after Adam geometry update."""
+    var si = Int(global_idx.x)
+    if si >= Int(n_surfels):
+        return
+    var sb = si * SURFEL_GPU_WORDS
+    var qx = surfels.unsafe_offset(sb + 4).unsafe_load()
+    var qy = surfels.unsafe_offset(sb + 5).unsafe_load()
+    var qz = surfels.unsafe_offset(sb + 6).unsafe_load()
+    var qw = surfels.unsafe_offset(sb + 7).unsafe_load()
+    var n2 = qx * qx + qy * qy + qz * qz + qw * qw
+    if n2 < Float32(1.0e-8):
+        surfels.unsafe_offset(sb + 4).unsafe_store(Float32(0.0))
+        surfels.unsafe_offset(sb + 5).unsafe_store(Float32(0.0))
+        surfels.unsafe_offset(sb + 6).unsafe_store(Float32(0.0))
+        surfels.unsafe_offset(sb + 7).unsafe_store(Float32(1.0))
+        return
+    var inv = Float32(1.0) / sqrt(n2)
+    surfels.unsafe_offset(sb + 4).unsafe_store(qx * inv)
+    surfels.unsafe_offset(sb + 5).unsafe_store(qy * inv)
+    surfels.unsafe_offset(sb + 6).unsafe_store(qz * inv)
+    surfels.unsafe_offset(sb + 7).unsafe_store(qw * inv)
+
+
 # ---------------------------------------------------------------------------
-# Public High-Level MAX GPU APIs (Zero-Copy `SharedGpuBuffer` Ready)
+# Public High-Level MAX GPU APIs + Analytic Gradient CPU Verification Mirror
 # ---------------------------------------------------------------------------
 
+
 struct SplatFitResult(Copyable, Movable):
-    """Output of MAX GPU differentiable 2DGS surfel fitting."""
+    """Output of MAX GPU tile-binned differentiable 2DGS surfel fitting."""
 
     var surfels: List[SurfelGpu]
     var initial_loss: Float32
@@ -597,6 +864,38 @@ struct SplatFitResult(Copyable, Movable):
         self.used_zero_copy = False
 
 
+def _radix_sort_u32_pairs_gpu(
+    mut ctx: DeviceContext,
+    d_keys_a: DeviceBuffer[DType.uint32],
+    d_vals_a: DeviceBuffer[DType.uint32],
+    d_keys_b: DeviceBuffer[DType.uint32],
+    d_vals_b: DeviceBuffer[DType.uint32],
+    d_bhist: DeviceBuffer[DType.uint32],
+    d_boff: DeviceBuffer[DType.uint32],
+    n: Int,
+    num_passes: Int,
+) raises:
+    """Stable multi-pass 4-bit radix sort (`num_passes` must be even so result lands in `d_keys_a`/`d_vals_a`)."""
+    if n <= 1:
+        return
+    var n_blk = (n + _RADIX_BLK - 1) // _RADIX_BLK
+    for p in range(num_passes):
+        var shift = Int32(p * 4)
+        var k_in = _uptr(d_keys_a) if (p % 2 == 0) else _uptr(d_keys_b)
+        var v_in = _uptr(d_vals_a) if (p % 2 == 0) else _uptr(d_vals_b)
+        var k_out = _uptr(d_keys_b) if (p % 2 == 0) else _uptr(d_keys_a)
+        var v_out = _uptr(d_vals_b) if (p % 2 == 0) else _uptr(d_vals_a)
+        ctx.enqueue_function[_splat_radix_hist_gpu_kernel](
+            k_in, _uptr(d_bhist), Int32(n), shift, grid_dim=n_blk, block_dim=_RADIX_BLK,
+        )
+        ctx.enqueue_function[_splat_radix_scan_gpu_kernel](
+            _uptr(d_bhist), _uptr(d_boff), Int32(n_blk), grid_dim=1, block_dim=_RADIX_BKT,
+        )
+        ctx.enqueue_function[_splat_radix_scatter_gpu_kernel](
+            k_in, v_in, k_out, v_out, _uptr(d_boff), Int32(n), shift, grid_dim=n_blk, block_dim=_RADIX_BLK,
+        )
+
+
 def project_and_sort_surfels_gpu(
     mut ctx: DeviceContext,
     mut src_shared: SharedGpuBuffer,
@@ -605,11 +904,7 @@ def project_and_sort_surfels_gpu(
     cam_pos: Vec3,
     cam_fwd: Vec3,
 ) raises -> List[UInt32]:
-    """Project and stably sort `n_surfels` in zero-copy `SharedGpuBuffer` VRAM using MAX GPU 4-bit Radix Sort.
-
-    Returns the sorted depth keys (host copy for verification) while writing sorted `SurfelGpu`
-    directly into `dst_shared` (zero host copy required by Vulkan consumer!).
-    """
+    """Project and stably sort `n_surfels` in zero-copy `SharedGpuBuffer` VRAM using MAX GPU 4-bit Radix Sort."""
     var n = max(1, n_surfels)
     var n_blk = (n + _RADIX_BLK - 1) // _RADIX_BLK
     var d_keys_a = ctx.enqueue_create_buffer[DType.uint32](n)
@@ -625,62 +920,14 @@ def project_and_sort_surfels_gpu(
     var cf = cam_fwd.normalized()
 
     ctx.enqueue_function[_splat_project_depth_gpu_kernel](
-        src_ptr,
-        _uptr(d_keys_a),
-        _uptr(d_vals_a),
-        Int32(n),
-        cam_pos.x,
-        cam_pos.y,
-        cam_pos.z,
-        cf.x,
-        cf.y,
-        cf.z,
-        grid_dim=(n + 127) // 128,
-        block_dim=128,
+        src_ptr, _uptr(d_keys_a), _uptr(d_vals_a), Int32(n),
+        cam_pos.x, cam_pos.y, cam_pos.z, cf.x, cf.y, cf.z,
+        grid_dim=(n + 127) // 128, block_dim=128,
     )
-
-    # 4-pass 4-bit stable radix sort (16-bit depth keys: passes 0, 4, 8, 12 -> output lands back in A!)
-    for p in range(4):
-        var shift = Int32(p * 4)
-        var k_in = _uptr(d_keys_a) if (p % 2 == 0) else _uptr(d_keys_b)
-        var v_in = _uptr(d_vals_a) if (p % 2 == 0) else _uptr(d_vals_b)
-        var k_out = _uptr(d_keys_b) if (p % 2 == 0) else _uptr(d_keys_a)
-        var v_out = _uptr(d_vals_b) if (p % 2 == 0) else _uptr(d_vals_a)
-
-        ctx.enqueue_function[_splat_radix_hist_gpu_kernel](
-            k_in,
-            _uptr(d_bhist),
-            Int32(n),
-            shift,
-            grid_dim=n_blk,
-            block_dim=_RADIX_BLK,
-        )
-        ctx.enqueue_function[_splat_radix_scan_gpu_kernel](
-            _uptr(d_bhist),
-            _uptr(d_boff),
-            Int32(n_blk),
-            grid_dim=1,
-            block_dim=_RADIX_BKT,
-        )
-        ctx.enqueue_function[_splat_radix_scatter_gpu_kernel](
-            k_in,
-            v_in,
-            k_out,
-            v_out,
-            _uptr(d_boff),
-            Int32(n),
-            shift,
-            grid_dim=n_blk,
-            block_dim=_RADIX_BLK,
-        )
-
+    _radix_sort_u32_pairs_gpu(ctx, d_keys_a, d_vals_a, d_keys_b, d_vals_b, d_bhist, d_boff, n, 4)
     ctx.enqueue_function[_splat_gather_sorted_gpu_kernel](
-        src_ptr,
-        _uptr(d_vals_a),
-        dst_ptr,
-        Int32(n),
-        grid_dim=(n + 127) // 128,
-        block_dim=128,
+        src_ptr, _uptr(d_vals_a), dst_ptr, Int32(n),
+        grid_dim=(n + 127) // 128, block_dim=128,
     )
     ctx.enqueue_copy(h_keys, d_keys_a)
     ctx.synchronize()
@@ -689,6 +936,87 @@ def project_and_sort_surfels_gpu(
     for i in range(n):
         out_keys.append(h_keys[i])
     return out_keys^
+
+
+def project_and_tile_sort_surfels_gpu(
+    mut ctx: DeviceContext,
+    mut src_shared: SharedGpuBuffer,
+    n_surfels: Int,
+    w: Int,
+    h: Int,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    tan_hx: Float32,
+    tan_hy: Float32,
+) raises -> Tuple[List[UInt32], List[UInt32], List[UInt32]]:
+    """Tile-binned 16x16 `(tile_id, depth16)` key emission + 8-pass 4-bit GPU Radix Sort.
+
+    Returns `(sorted_keys, sorted_vals, tile_ranges)` where `sorted_keys` are ascending
+    `(tile_id << 16) | depth16` keys and `tile_ranges[2*t .. 2*t+1]` is `[start, end)` for tile `t`.
+    """
+    var n = max(1, n_surfels)
+    var tiles_x = max(1, (w + _TILE_SZ - 1) // _TILE_SZ)
+    var tiles_y = max(1, (h + _TILE_SZ - 1) // _TILE_SZ)
+    var num_tiles = tiles_x * tiles_y
+    var max_pairs = max(1, n * num_tiles)
+    var n_blk = (max_pairs + _RADIX_BLK - 1) // _RADIX_BLK
+
+    var d_keys_a = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
+    var d_vals_a = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
+    var d_keys_b = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
+    var d_vals_b = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
+    var d_bhist = ctx.enqueue_create_buffer[DType.uint32](n_blk * _RADIX_BKT)
+    var d_boff = ctx.enqueue_create_buffer[DType.uint32](n_blk * _RADIX_BKT)
+    var d_cnt = ctx.enqueue_create_buffer[DType.uint32](1)
+    var d_ranges = ctx.enqueue_create_buffer[DType.uint32](num_tiles * 2)
+
+    ctx.enqueue_function[_splat_zero_u32_gpu_kernel](_uptr(d_cnt), Int32(1), grid_dim=1, block_dim=1)
+    ctx.enqueue_function[_splat_zero_u32_gpu_kernel](
+        _uptr(d_ranges), Int32(num_tiles * 2), grid_dim=(num_tiles * 2 + 127) // 128, block_dim=128
+    )
+    var cf = cam_fwd.normalized()
+    ctx.enqueue_function[_splat_tile_bin_emit_gpu_kernel](
+        src_shared.max_device_ptr(),
+        _uptr(d_keys_a), _uptr(d_vals_a), _uptr(d_cnt), Int32(max_pairs), Int32(n),
+        Int32(w), Int32(h), Int32(tiles_x), Int32(tiles_y),
+        cam_pos.x, cam_pos.y, cam_pos.z, cf.x, cf.y, cf.z,
+        cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z, tan_hx, tan_hy,
+        grid_dim=(n + 127) // 128, block_dim=128,
+    )
+    var h_cnt = ctx.enqueue_create_host_buffer[DType.uint32](1)
+    ctx.enqueue_copy(h_cnt, d_cnt)
+    ctx.synchronize()
+    var n_pairs = min(max_pairs, Int(h_cnt[0]))
+
+    if n_pairs > 0:
+        _radix_sort_u32_pairs_gpu(ctx, d_keys_a, d_vals_a, d_keys_b, d_vals_b, d_bhist, d_boff, n_pairs, 8)
+        ctx.enqueue_function[_splat_tile_ranges_gpu_kernel](
+            _uptr(d_keys_a), _uptr(d_ranges), Int32(n_pairs), Int32(num_tiles),
+            grid_dim=(n_pairs + 127) // 128, block_dim=128,
+        )
+
+    var out_k = List[UInt32](capacity=n_pairs)
+    var out_v = List[UInt32](capacity=n_pairs)
+    var out_r = List[UInt32](capacity=num_tiles * 2)
+    if n_pairs > 0:
+        var hk = ctx.enqueue_create_host_buffer[DType.uint32](n_pairs)
+        var hv = ctx.enqueue_create_host_buffer[DType.uint32](n_pairs)
+        ctx.enqueue_copy(hk, d_keys_a.create_sub_buffer[DType.uint32](0, n_pairs))
+        ctx.enqueue_copy(hv, d_vals_a.create_sub_buffer[DType.uint32](0, n_pairs))
+        var hr = ctx.enqueue_create_host_buffer[DType.uint32](num_tiles * 2)
+        ctx.enqueue_copy(hr, d_ranges)
+        ctx.synchronize()
+        for i in range(n_pairs):
+            out_k.append(hk[i])
+            out_v.append(hv[i])
+        for i in range(num_tiles * 2):
+            out_r.append(hr[i])
+    else:
+        for _ in range(num_tiles * 2):
+            out_r.append(UInt32(0))
+    return (out_k^, out_v^, out_r^)
 
 
 def fit_2dgs_surfels_gpu(
@@ -709,7 +1037,7 @@ def fit_2dgs_surfels_gpu(
     steps: Int = 45,
     lr: Float32 = 0.045,
 ) raises -> SplatFitResult:
-    """Differentiable MAX GPU 2DGS surfel relightable PBR fitting with optional zero-copy `SharedGpuBuffer`."""
+    """Tile-binned differentiable MAX GPU 2DGS surfel PBR + geometry (`pos`/`rot`) fitting."""
     var res = SplatFitResult()
     var n = len(init_surfels)
     var npix = w * h
@@ -739,8 +1067,26 @@ def fit_2dgs_surfels_gpu(
         h_target[i] = target_rgb[i]
     ctx.enqueue_copy(d_target, h_target)
 
+    var tiles_x = max(1, (w + _TILE_SZ - 1) // _TILE_SZ)
+    var tiles_y = max(1, (h + _TILE_SZ - 1) // _TILE_SZ)
+    var num_tiles = tiles_x * tiles_y
+    var max_pairs = max(1, n * num_tiles)
+    var pair_blks = (max_pairs + _RADIX_BLK - 1) // _RADIX_BLK
+
+    var d_keys_a = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
+    var d_vals_a = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
+    var d_keys_b = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
+    var d_vals_b = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
+    var d_bhist = ctx.enqueue_create_buffer[DType.uint32](pair_blks * _RADIX_BKT)
+    var d_boff = ctx.enqueue_create_buffer[DType.uint32](pair_blks * _RADIX_BKT)
+    var d_cnt = ctx.enqueue_create_buffer[DType.uint32](1)
+    var h_cnt = ctx.enqueue_create_host_buffer[DType.uint32](1)
+    var d_ranges = ctx.enqueue_create_buffer[DType.uint32](num_tiles * 2)
+
     var d_pred = ctx.enqueue_create_buffer[DType.float32](npix * 3)
     var d_pix_loss = ctx.enqueue_create_buffer[DType.float32](npix)
+    var d_pix_T = ctx.enqueue_create_buffer[DType.float32](npix)
+    var d_pix_last_k = ctx.enqueue_create_buffer[DType.uint32](npix)
     var d_loss = ctx.enqueue_create_buffer[DType.float32](1)
     var h_loss = ctx.enqueue_create_host_buffer[DType.float32](1)
     var d_grad = ctx.enqueue_create_buffer[DType.float32](n * _SPLAT_GRAD_DIM)
@@ -757,19 +1103,38 @@ def fit_2dgs_surfels_gpu(
 
     var sd = sun_dir.normalized()
     var pix_grid = (npix + _DIFF_BLK - 1) // _DIFF_BLK
-    var adam_grid = (n * _SPLAT_GRAD_DIM + 127) // 128
+    var grad_total = n * _SPLAT_GRAD_DIM
+    var adam_grid = (grad_total + 127) // 128
 
-    # Initial forward loss
-    ctx.enqueue_function[_splat_diff_fwd_gpu_kernel](
-        s_ptr, _dptr(d_target), _dptr(d_pred), _dptr(d_pix_loss),
-        Int32(n), Int32(w), Int32(h),
-        cam_pos.x, cam_pos.y, cam_pos.z,
-        cam_fwd.x, cam_fwd.y, cam_fwd.z,
-        cam_right.x, cam_right.y, cam_right.z,
-        cam_up.x, cam_up.y, cam_up.z,
-        tan_hx, tan_hy,
-        sd.x, sd.y, sd.z,
-        sun_rgb.x, sun_rgb.y, sun_rgb.z,
+    # Helper inline: bin & sort tiles + run tile-binned forward pass
+    ctx.enqueue_function[_splat_zero_u32_gpu_kernel](_uptr(d_cnt), Int32(1), grid_dim=1, block_dim=1)
+    ctx.enqueue_function[_splat_zero_u32_gpu_kernel](
+        _uptr(d_ranges), Int32(num_tiles * 2), grid_dim=(num_tiles * 2 + 127) // 128, block_dim=128
+    )
+    ctx.enqueue_function[_splat_tile_bin_emit_gpu_kernel](
+        s_ptr, _uptr(d_keys_a), _uptr(d_vals_a), _uptr(d_cnt), Int32(max_pairs), Int32(n),
+        Int32(w), Int32(h), Int32(tiles_x), Int32(tiles_y),
+        cam_pos.x, cam_pos.y, cam_pos.z, cam_fwd.x, cam_fwd.y, cam_fwd.z,
+        cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z, tan_hx, tan_hy,
+        grid_dim=(n + 127) // 128, block_dim=128,
+    )
+    ctx.enqueue_copy(h_cnt, d_cnt)
+    ctx.synchronize()
+    var n_pairs = min(max_pairs, Int(h_cnt[0]))
+    if n_pairs > 0:
+        _radix_sort_u32_pairs_gpu(ctx, d_keys_a, d_vals_a, d_keys_b, d_vals_b, d_bhist, d_boff, n_pairs, 8)
+        ctx.enqueue_function[_splat_tile_ranges_gpu_kernel](
+            _uptr(d_keys_a), _uptr(d_ranges), Int32(n_pairs), Int32(num_tiles),
+            grid_dim=(n_pairs + 127) // 128, block_dim=128,
+        )
+
+    ctx.enqueue_function[_splat_tile_fwd_gpu_kernel](
+        s_ptr, _uptr(d_vals_a), _uptr(d_ranges), _dptr(d_target), _dptr(d_pred), _dptr(d_pix_loss),
+        _dptr(d_pix_T), _uptr(d_pix_last_k),
+        Int32(w), Int32(h), Int32(tiles_x),
+        cam_pos.x, cam_pos.y, cam_pos.z, cam_fwd.x, cam_fwd.y, cam_fwd.z,
+        cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z,
+        tan_hx, tan_hy, sd.x, sd.y, sd.z, sun_rgb.x, sun_rgb.y, sun_rgb.z,
         grid_dim=pix_grid, block_dim=_DIFF_BLK,
     )
     ctx.enqueue_function[_splat_reduce_loss_gpu_kernel](
@@ -782,17 +1147,17 @@ def fit_2dgs_surfels_gpu(
     var b1_t: Float32 = 1.0
     var b2_t: Float32 = 1.0
     for step_idx in range(steps):
-        ctx.enqueue_function[_splat_diff_bwd_surfel_gpu_kernel](
-            s_ptr, _dptr(d_target), _dptr(d_pred), _dptr(d_grad),
-            Int32(n), Int32(w), Int32(h),
-            cam_pos.x, cam_pos.y, cam_pos.z,
-            cam_fwd.x, cam_fwd.y, cam_fwd.z,
-            cam_right.x, cam_right.y, cam_right.z,
-            cam_up.x, cam_up.y, cam_up.z,
-            tan_hx, tan_hy,
-            sd.x, sd.y, sd.z,
-            sun_rgb.x, sun_rgb.y, sun_rgb.z,
-            grid_dim=n, block_dim=_DIFF_BLK,
+        ctx.enqueue_function[_splat_zero_f32_gpu_kernel](
+            _dptr(d_grad), Int32(grad_total), grid_dim=adam_grid, block_dim=128,
+        )
+        ctx.enqueue_function[_splat_tile_bwd_gpu_kernel](
+            s_ptr, _uptr(d_vals_a), _uptr(d_ranges), _dptr(d_target), _dptr(d_pred),
+            _dptr(d_pix_T), _uptr(d_pix_last_k), _dptr(d_grad),
+            Int32(w), Int32(h), Int32(tiles_x),
+            cam_pos.x, cam_pos.y, cam_pos.z, cam_fwd.x, cam_fwd.y, cam_fwd.z,
+            cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z,
+            tan_hx, tan_hy, sd.x, sd.y, sd.z, sun_rgb.x, sun_rgb.y, sun_rgb.z,
+            grid_dim=pix_grid, block_dim=_DIFF_BLK,
         )
         b1_t *= Float32(0.9)
         b2_t *= Float32(0.999)
@@ -805,16 +1170,38 @@ def fit_2dgs_surfels_gpu(
             Int32(n), lr_t, inv_b1, inv_b2,
             grid_dim=adam_grid, block_dim=128,
         )
-        ctx.enqueue_function[_splat_diff_fwd_gpu_kernel](
-            s_ptr, _dptr(d_target), _dptr(d_pred), _dptr(d_pix_loss),
-            Int32(n), Int32(w), Int32(h),
-            cam_pos.x, cam_pos.y, cam_pos.z,
-            cam_fwd.x, cam_fwd.y, cam_fwd.z,
-            cam_right.x, cam_right.y, cam_right.z,
-            cam_up.x, cam_up.y, cam_up.z,
-            tan_hx, tan_hy,
-            sd.x, sd.y, sd.z,
-            sun_rgb.x, sun_rgb.y, sun_rgb.z,
+        ctx.enqueue_function[_splat_renorm_quat_gpu_kernel](
+            s_ptr, Int32(n), grid_dim=(n + 127) // 128, block_dim=128,
+        )
+
+        # Refresh tile bins because `pos`/`rot` moved, then run tile-binned forward pass
+        ctx.enqueue_function[_splat_zero_u32_gpu_kernel](_uptr(d_cnt), Int32(1), grid_dim=1, block_dim=1)
+        ctx.enqueue_function[_splat_zero_u32_gpu_kernel](
+            _uptr(d_ranges), Int32(num_tiles * 2), grid_dim=(num_tiles * 2 + 127) // 128, block_dim=128
+        )
+        ctx.enqueue_function[_splat_tile_bin_emit_gpu_kernel](
+            s_ptr, _uptr(d_keys_a), _uptr(d_vals_a), _uptr(d_cnt), Int32(max_pairs), Int32(n),
+            Int32(w), Int32(h), Int32(tiles_x), Int32(tiles_y),
+            cam_pos.x, cam_pos.y, cam_pos.z, cam_fwd.x, cam_fwd.y, cam_fwd.z,
+            cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z, tan_hx, tan_hy,
+            grid_dim=(n + 127) // 128, block_dim=128,
+        )
+        ctx.enqueue_copy(h_cnt, d_cnt)
+        ctx.synchronize()
+        n_pairs = min(max_pairs, Int(h_cnt[0]))
+        if n_pairs > 0:
+            _radix_sort_u32_pairs_gpu(ctx, d_keys_a, d_vals_a, d_keys_b, d_vals_b, d_bhist, d_boff, n_pairs, 8)
+            ctx.enqueue_function[_splat_tile_ranges_gpu_kernel](
+                _uptr(d_keys_a), _uptr(d_ranges), Int32(n_pairs), Int32(num_tiles),
+                grid_dim=(n_pairs + 127) // 128, block_dim=128,
+            )
+        ctx.enqueue_function[_splat_tile_fwd_gpu_kernel](
+            s_ptr, _uptr(d_vals_a), _uptr(d_ranges), _dptr(d_target), _dptr(d_pred), _dptr(d_pix_loss),
+            _dptr(d_pix_T), _uptr(d_pix_last_k),
+            Int32(w), Int32(h), Int32(tiles_x),
+            cam_pos.x, cam_pos.y, cam_pos.z, cam_fwd.x, cam_fwd.y, cam_fwd.z,
+            cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z,
+            tan_hx, tan_hy, sd.x, sd.y, sd.z, sun_rgb.x, sun_rgb.y, sun_rgb.z,
             grid_dim=pix_grid, block_dim=_DIFF_BLK,
         )
 
@@ -839,3 +1226,240 @@ def fit_2dgs_surfels_gpu(
     for i in range(n):
         res.surfels.append(SurfelGpu.unpack_from(out_flat, i * SURFEL_GPU_WORDS))
     return res^
+
+
+def eval_2dgs_tile_loss_and_grad_cpu(
+    surfels: List[SurfelGpu],
+    target_rgb: List[Float32],
+    w: Int,
+    h: Int,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    tan_hx: Float32,
+    tan_hy: Float32,
+    sun_dir: Vec3,
+    sun_rgb: Vec3,
+) -> Tuple[Float32, List[Float32]]:
+    """Deterministic CPU reference mirror of tile-binned forward + cached-transmittance 14-dim
+    analytic adjoint (`pos`/`rot`/PBR) for hardware-independent gradient verification."""
+    var n = len(surfels)
+    var npix = w * h
+    var flat = pack_surfels_flat(surfels)
+    var grad = List[Float32](length=n * _SPLAT_GRAD_DIM, fill=Float32(0.0))
+    if n <= 0 or npix <= 0:
+        return (Float32(0.0), grad^)
+
+    # Sort surfels front-to-back by depth (matching `(tile_id, depth16)` per-tile ordering)
+    var order = List[Int](capacity=n)
+    var depths = List[Float32](capacity=n)
+    var cf = cam_fwd.normalized()
+    for i in range(n):
+        order.append(i)
+        var sb = i * SURFEL_GPU_WORDS
+        var z = (flat[sb + 0] - cam_pos.x) * cf.x + (flat[sb + 1] - cam_pos.y) * cf.y + (flat[sb + 2] - cam_pos.z) * cf.z
+        depths.append(z)
+    for i in range(1, n):
+        var key_o = order[i]
+        var key_d = depths[i]
+        var j = i - 1
+        while j >= 0 and depths[j] > key_d:
+            order[j + 1] = order[j]
+            depths[j + 1] = depths[j]
+            j -= 1
+        order[j + 1] = key_o
+        depths[j + 1] = key_d
+
+    var sd = sun_dir.normalized()
+    var inv_npix = Float32(1.0) / Float32(npix)
+    var total_loss: Float32 = 0.0
+
+    for pix in range(npix):
+        var px = pix % w
+        var py = pix // w
+        var sx = Float32(2.0) * (Float32(px) + Float32(0.5)) / Float32(w) - Float32(1.0)
+        var sy = Float32(1.0) - Float32(2.0) * (Float32(py) + Float32(0.5)) / Float32(h)
+        var rdx = cam_fwd.x + cam_right.x * (sx * tan_hx) + cam_up.x * (sy * tan_hy)
+        var rdy = cam_fwd.y + cam_right.y * (sx * tan_hx) + cam_up.y * (sy * tan_hy)
+        var rdz = cam_fwd.z + cam_right.z * (sx * tan_hx) + cam_up.z * (sy * tan_hy)
+        var inv_rl = Float32(1.0) / sqrt(max(Float32(1.0e-8), rdx * rdx + rdy * rdy + rdz * rdz))
+        rdx *= inv_rl
+        rdy *= inv_rl
+        rdz *= inv_rl
+        var hx = sd.x - rdx
+        var hy = sd.y - rdy
+        var hz = sd.z - rdz
+        var inv_h = Float32(1.0) / sqrt(max(Float32(1.0e-8), hx * hx + hy * hy + hz * hz))
+        hx *= inv_h
+        hy *= inv_h
+        hz *= inv_h
+
+        var T: Float32 = 1.0
+        var cr: Float32 = 0.0
+        var cg: Float32 = 0.0
+        var cb: Float32 = 0.0
+        var last_k = 0
+        for k in range(n):
+            if T < Float32(0.01):
+                break
+            last_k = k + 1
+            var si = order[k]
+            var sb = si * SURFEL_GPU_WORDS
+            var b = _quat_basis_dev(flat[sb + 4], flat[sb + 5], flat[sb + 6], flat[sb + 7])
+            var denom = rdx * b[6] + rdy * b[7] + rdz * b[8]
+            if abs(denom) < Float32(1.0e-5):
+                continue
+            var t_hit = ((flat[sb + 0] - cam_pos.x) * b[6] + (flat[sb + 1] - cam_pos.y) * b[7] + (flat[sb + 2] - cam_pos.z) * b[8]) / denom
+            if t_hit <= Float32(0.05):
+                continue
+            var dpx = cam_pos.x + rdx * t_hit - flat[sb + 0]
+            var dpy = cam_pos.y + rdy * t_hit - flat[sb + 1]
+            var dpz = cam_pos.z + rdz * t_hit - flat[sb + 2]
+            var su = max(Float32(0.02), flat[sb + 8])
+            var sv = max(Float32(0.02), flat[sb + 9])
+            var lu = (dpx * b[0] + dpy * b[1] + dpz * b[2]) / su
+            var lv = (dpx * b[3] + dpy * b[4] + dpz * b[5]) / sv
+            var r2 = lu * lu + lv * lv
+            if r2 >= Float32(6.25):
+                continue
+            var op = _clamp(flat[sb + 3], Float32(0.02), Float32(0.99))
+            var alpha = _clamp(op * exp(Float32(-0.5) * r2), Float32(0.0), Float32(0.99))
+            if alpha <= Float32(1.0e-4):
+                continue
+            var sgn = Float32(-1.0) if denom > Float32(0.0) else Float32(1.0)
+            var ndotl = max(Float32(0.0), sgn * (b[6] * sd.x + b[7] * sd.y + b[8] * sd.z))
+            var ndoth = max(Float32(0.0), sgn * (b[6] * hx + b[7] * hy + b[8] * hz))
+            var rough = _clamp(flat[sb + 10], Float32(0.06), Float32(1.0))
+            var spec = Float32(0.18) * (Float32(1.05) - rough) * ndoth * ndoth * ndoth * ndoth * ndotl
+            var lr = _clamp(flat[sb + 12], Float32(0.0), Float32(1.0)) * (sun_rgb.x * ndotl * Float32(0.31830989) + Float32(0.14)) + sun_rgb.x * spec
+            var lg = _clamp(flat[sb + 13], Float32(0.0), Float32(1.0)) * (sun_rgb.y * ndotl * Float32(0.31830989) + Float32(0.14)) + sun_rgb.y * spec
+            var lb = _clamp(flat[sb + 14], Float32(0.0), Float32(1.0)) * (sun_rgb.z * ndotl * Float32(0.31830989) + Float32(0.14)) + sun_rgb.z * spec
+            var wt = T * alpha
+            cr += wt * lr
+            cg += wt * lg
+            cb += wt * lb
+            T *= Float32(1.0) - alpha
+
+        var dr = cr - target_rgb[pix * 3 + 0]
+        var dg = cg - target_rgb[pix * 3 + 1]
+        var db = cb - target_rgb[pix * 3 + 2]
+        total_loss += (dr * dr + dg * dg + db * db) * Float32(0.33333334) * inv_npix
+
+        var dL_dr = Float32(0.6666667) * dr * inv_npix
+        var dL_dg = Float32(0.6666667) * dg * inv_npix
+        var dL_db = Float32(0.6666667) * db * inv_npix
+        var T_after = T
+        var c_after_r: Float32 = 0.0
+        var c_after_g: Float32 = 0.0
+        var c_after_b: Float32 = 0.0
+        var k = last_k - 1
+        while k >= 0:
+            var si = order[k]
+            var sb = si * SURFEL_GPU_WORDS
+            var qx = flat[sb + 4]
+            var qy = flat[sb + 5]
+            var qz = flat[sb + 6]
+            var qw = flat[sb + 7]
+            var b = _quat_basis_dev(qx, qy, qz, qw)
+            var denom = rdx * b[6] + rdy * b[7] + rdz * b[8]
+            if abs(denom) >= Float32(1.0e-5):
+                var t_hit = ((flat[sb + 0] - cam_pos.x) * b[6] + (flat[sb + 1] - cam_pos.y) * b[7] + (flat[sb + 2] - cam_pos.z) * b[8]) / denom
+                if t_hit > Float32(0.05):
+                    var dpx = cam_pos.x + rdx * t_hit - flat[sb + 0]
+                    var dpy = cam_pos.y + rdy * t_hit - flat[sb + 1]
+                    var dpz = cam_pos.z + rdz * t_hit - flat[sb + 2]
+                    var su = max(Float32(0.02), flat[sb + 8])
+                    var sv = max(Float32(0.02), flat[sb + 9])
+                    var lu = (dpx * b[0] + dpy * b[1] + dpz * b[2]) / su
+                    var lv = (dpx * b[3] + dpy * b[4] + dpz * b[5]) / sv
+                    var r2 = lu * lu + lv * lv
+                    if r2 < Float32(6.25):
+                        var op = _clamp(flat[sb + 3], Float32(0.02), Float32(0.99))
+                        var gauss = exp(Float32(-0.5) * r2)
+                        var alpha = _clamp(op * gauss, Float32(0.0), Float32(0.99))
+                        if alpha > Float32(1.0e-4):
+                            var one_m_a = max(Float32(0.01), Float32(1.0) - alpha)
+                            var T_pre = T_after / one_m_a
+                            var sgn = Float32(-1.0) if denom > Float32(0.0) else Float32(1.0)
+                            var ndotl_raw = sgn * (b[6] * sd.x + b[7] * sd.y + b[8] * sd.z)
+                            var ndotl = max(Float32(0.0), ndotl_raw)
+                            var ndoth_raw = sgn * (b[6] * hx + b[7] * hy + b[8] * hz)
+                            var ndoth = max(Float32(0.0), ndoth_raw)
+                            var ndoth3 = ndoth * ndoth * ndoth
+                            var rough = _clamp(flat[sb + 10], Float32(0.06), Float32(1.0))
+                            var spec_base = Float32(0.18) * ndoth3 * ndoth * ndotl
+                            var spec = (Float32(1.05) - rough) * spec_base
+                            var ar = _clamp(flat[sb + 12], Float32(0.0), Float32(1.0))
+                            var ag = _clamp(flat[sb + 13], Float32(0.0), Float32(1.0))
+                            var ab = _clamp(flat[sb + 14], Float32(0.0), Float32(1.0))
+                            var irr_r = sun_rgb.x * ndotl * Float32(0.31830989) + Float32(0.14)
+                            var irr_g = sun_rgb.y * ndotl * Float32(0.31830989) + Float32(0.14)
+                            var irr_b = sun_rgb.z * ndotl * Float32(0.31830989) + Float32(0.14)
+                            var lr = ar * irr_r + sun_rgb.x * spec
+                            var lg = ag * irr_g + sun_rgb.y * spec
+                            var lb = ab * irr_b + sun_rgb.z * spec
+                            var wt = T_pre * alpha
+                            var gb = si * _SPLAT_GRAD_DIM
+                            grad[gb + 0] += dL_dr * wt * irr_r
+                            grad[gb + 1] += dL_dg * wt * irr_g
+                            grad[gb + 2] += dL_db * wt * irr_b
+                            var dL_dspec_sun = (dL_dr * sun_rgb.x + dL_dg * sun_rgb.y + dL_db * sun_rgb.z) * wt
+                            grad[gb + 6] += -dL_dspec_sun * spec_base
+                            var dL_dalpha = (
+                                dL_dr * (T_pre * lr - c_after_r / one_m_a)
+                                + dL_dg * (T_pre * lg - c_after_g / one_m_a)
+                                + dL_db * (T_pre * lb - c_after_b / one_m_a)
+                            )
+                            grad[gb + 3] += dL_dalpha * gauss
+                            grad[gb + 4] += dL_dalpha * alpha * (lu * lu / su)
+                            grad[gb + 5] += dL_dalpha * alpha * (lv * lv / sv)
+                            var g_lu = dL_dalpha * (-alpha * lu)
+                            var g_lv = dL_dalpha * (-alpha * lv)
+                            var inv_su = Float32(1.0) / su
+                            var inv_sv = Float32(1.0) / sv
+                            var g_dpx = (g_lu * inv_su) * b[0] + (g_lv * inv_sv) * b[3]
+                            var g_dpy = (g_lu * inv_su) * b[1] + (g_lv * inv_sv) * b[4]
+                            var g_dpz = (g_lu * inv_su) * b[2] + (g_lv * inv_sv) * b[5]
+                            var g_t_over_d = (g_dpx * rdx + g_dpy * rdy + g_dpz * rdz) / denom
+                            grad[gb + 7] += g_t_over_d * b[6] - g_dpx
+                            grad[gb + 8] += g_t_over_d * b[7] - g_dpy
+                            grad[gb + 9] += g_t_over_d * b[8] - g_dpz
+                            var gux = (g_lu * inv_su) * dpx
+                            var guy = (g_lu * inv_su) * dpy
+                            var guz = (g_lu * inv_su) * dpz
+                            var gvx = (g_lv * inv_sv) * dpx
+                            var gvy = (g_lv * inv_sv) * dpy
+                            var gvz = (g_lv * inv_sv) * dpz
+                            var gmx = -g_t_over_d * dpx
+                            var gmy = -g_t_over_d * dpy
+                            var gmz = -g_t_over_d * dpz
+                            var g_nx: Float32 = 0.0
+                            var g_ny: Float32 = 0.0
+                            var g_nz: Float32 = 0.0
+                            if ndotl_raw > Float32(0.0):
+                                var g_ndotl = wt * (
+                                    (dL_dr * ar * sun_rgb.x + dL_dg * ag * sun_rgb.y + dL_db * ab * sun_rgb.z) * Float32(0.31830989)
+                                ) + dL_dspec_sun * Float32(0.18) * (Float32(1.05) - rough) * ndoth3 * ndoth
+                                g_nx += g_ndotl * sd.x
+                                g_ny += g_ndotl * sd.y
+                                g_nz += g_ndotl * sd.z
+                                if ndoth_raw > Float32(0.0):
+                                    var g_ndoth = dL_dspec_sun * Float32(0.72) * (Float32(1.05) - rough) * ndoth3 * ndotl
+                                    g_nx += g_ndoth * hx
+                                    g_ny += g_ndoth * hy
+                                    g_nz += g_ndoth * hz
+                            gmx += sgn * g_nx
+                            gmy += sgn * g_ny
+                            gmz += sgn * g_nz
+                            var gq = _quat_basis_vjp(qx, qy, qz, qw, gux, guy, guz, gvx, gvy, gvz, gmx, gmy, gmz)
+                            grad[gb + 10] += gq[0]
+                            grad[gb + 11] += gq[1]
+                            grad[gb + 12] += gq[2]
+                            grad[gb + 13] += gq[3]
+                            c_after_r += wt * lr
+                            c_after_g += wt * lg
+                            c_after_b += wt * lb
+                            T_after = T_pre
+            k -= 1
+    return (total_loss, grad^)

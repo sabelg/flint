@@ -184,9 +184,11 @@ struct PacejkaTire(Copyable, ImplicitlyCopyable, Movable):
         dt: Float32,
         mut bristle_x: Float32,
         mut bristle_y: Float32,
+        camber_rad: Float32 = 0.0,
     ) -> Tuple[Float32, Float32, Float32]:
         """Updates semi-implicit elastoplastic tire bristle deflection `(bristle_x, bristle_y)`
-        and evaluates combined-slip `(Fx, Fy, Mz)` with zero-creep hill-hold stability."""
+        and evaluates combined-slip `(Fx, Fy, Mz)` with camber thrust and anisotropic `(peak_x, peak_y)`
+        hill-hold ellipse stability."""
         if not isfinite(bristle_x):
             bristle_x = Float32(0.0)
         if not isfinite(bristle_y):
@@ -234,12 +236,12 @@ struct PacejkaTire(Copyable, ImplicitlyCopyable, Movable):
 
         var kappa_eff = bx / lx
         var alpha_eff = det_atan(by / ly)
-        var forces = self.calc_forces(kappa_eff, alpha_eff, fz, v_long)
+        var forces = self.calc_forces(kappa_eff, alpha_eff, fz, v_long, camber_rad)
         var fx = forces[0]
         var fy = forces[1]
         var mz = forces[2]
 
-        # Critical bristle structural damping near standstill for dead-zero hill-hold
+        # Critical bristle structural damping near standstill with anisotropic (peak_x, peak_y) hill-hold ellipse
         var spd2d64 = sqrt(Float64(v_long) * Float64(v_long) + Float64(v_lat) * Float64(v_lat))
         if spd2d64 < 1.5:
             var damp_w = 1.0 - spd2d64 / 1.5
@@ -247,10 +249,13 @@ struct PacejkaTire(Copyable, ImplicitlyCopyable, Movable):
             var c_visc = 3200.0 * load_scale * damp_w
             var fx64 = Float64(fx) + c_visc * v_sx64
             var fy64 = Float64(fy) + c_visc * v_sy64
-            var peak = Float64(self._peak_force(fz))
-            var mag = sqrt(fx64 * fx64 + fy64 * fy64)
-            if mag > peak and mag > 0.0:
-                var clamp_s = peak / mag
+            var peak_x = max(1.0e-6, Float64(self._peak_force_axis(fz, self.params.D)))
+            var peak_y = max(1.0e-6, Float64(self._peak_force_axis(fz, self.params.Dy if self.params.Dy > Float32(0.0) else self.params.D)))
+            var nx = fx64 / peak_x
+            var ny = fy64 / peak_y
+            var ell = sqrt(nx * nx + ny * ny)
+            if ell > 1.0:
+                var clamp_s = 1.0 / ell
                 fx64 *= clamp_s
                 fy64 *= clamp_s
             fx = Float32(fx64) if isfinite(fx64) else Float32(0.0)

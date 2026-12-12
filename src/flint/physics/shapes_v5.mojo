@@ -20,16 +20,17 @@ from flint.physics.narrowphase import (
     ContactPoint,
     ContactManifold,
     ConvexHull,
+    SupportShape,
     reduce_manifold_candidates,
     collide_sphere_sphere,
     collide_sphere_capsule,
     collide_sphere_box,
     collide_capsule_box,
-    collide_convex_convex,
-    gjk_distance_convex_convex,
+    collide_convex_triangle,
     get_box_axes,
     closest_points_segments,
 )
+from flint.physics.rca_ccd import swept_support_rca
 from flint.physics.bvh import (
     MeshTriangle,
     RayHit,
@@ -1423,12 +1424,9 @@ struct HeightfieldCollider(Copyable, Movable):
         if len(tris) == 0:
             return m^
         var cands = List[ContactPoint]()
-        var tv = List[Vec3](length=3, fill=Vec3())
         for i in range(len(tris)):
             ref tri = tris[i]
-            tv[0] = tri.v0; tv[1] = tri.v1; tv[2] = tri.v2
-            var thull = ConvexHull(tv)
-            var tm = collide_convex_convex(hull, h_pos, h_rot, thull, Vec3(), Quat())
+            var tm = collide_convex_triangle(hull, h_pos, h_rot, tri.v0, tri.v1, tri.v2, 0, -1, spec)
             if tm.has_collision:
                 for pi in range(tm.count):
                     var cp = tm.get_point(pi)
@@ -1438,18 +1436,56 @@ struct HeightfieldCollider(Copyable, Movable):
                     elif n_out.y < Float32(0.0):
                         n_out = -n_out
                     cands.append(ContactPoint(cp.point, n_out, cp.depth, UInt32(tids[i] * 8 + pi)))
-            elif spec > Float32(0.0):
-                var gjk = gjk_distance_convex_convex(hull, h_pos, h_rot, thull, Vec3(), Quat())
-                if not gjk.overlapping and gjk.distance < spec:
-                    var n_out = -gjk.normal_a_to_b
-                    if abs(n_out.dot(tri.normal)) > Float32(0.45):
-                        n_out = tri.normal
-                    elif n_out.y < Float32(0.0):
-                        n_out = -n_out
-                    var cp_w = (gjk.point_a + gjk.point_b) * Float32(0.5)
-                    cands.append(ContactPoint(cp_w, n_out, -gjk.distance, UInt32(tids[i] * 8)))
         reduce_manifold_candidates(m, cands)
         return m^
+
+    def sweep_support(
+        self,
+        shape: SupportShape,
+        pos0: Vec3,
+        rot0: Quat,
+        vel: Vec3,
+        ang_vel: Vec3,
+        dt: Float32 = Float32(1.0),
+        max_t: Float32 = Float32(1.0),
+    ) -> SweepHit:
+        """Zero-alloc continuous rotating + translating RCA sweep of any `SupportShape`
+        against this heightfield's leaf triangle proxies via `swept_support_rca`."""
+        var best = SweepHit()
+        best.toi = max_t
+        if not shape.is_valid() or dt <= Float32(0.0):
+            return best
+        var clamped_t = max(Float32(0.0), min(Float32(1.0), max_t))
+        var move = vel * (dt * clamped_t)
+        var r_bound = shape.max_radius() + ang_vel.length() * (dt * clamped_t) * shape.max_radius() + Float32(2.0e-3)
+        var p1 = pos0 + move
+        var wmin = Vec3(min(pos0.x, p1.x) - r_bound, min(pos0.y, p1.y) - r_bound, min(pos0.z, p1.z) - r_bound)
+        var wmax = Vec3(max(pos0.x, p1.x) + r_bound, max(pos0.y, p1.y) + r_bound, max(pos0.z, p1.z) + r_bound)
+        var tris = List[MeshTriangle]()
+        var tids = List[Int]()
+        self._query_aabb_triangles(wmin, wmax, tris, tids)
+        if len(tris) == 0:
+            return best
+        for i in range(len(tris)):
+            ref tri = tris[i]
+            var tri_shape = SupportShape.triangle(tri.v0, tri.v1, tri.v2)
+            var rca = swept_support_rca(
+                shape, pos0, rot0, vel, ang_vel,
+                tri_shape, Vec3(), Quat(), Vec3(), Vec3(),
+                dt, Float32(2.0e-4), 32, best.toi,
+            )
+            if rca.hit and rca.toi < best.toi:
+                best.hit = True
+                best.toi = rca.toi
+                best.point = rca.point
+                var n_out = rca.normal
+                if abs(n_out.dot(tri.normal)) > Float32(0.45):
+                    n_out = tri.normal
+                elif n_out.y < Float32(0.0):
+                    n_out = -n_out
+                best.normal = n_out
+                best.triangle_index = tids[i]
+        return best
 
 
 # =========================================================================

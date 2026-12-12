@@ -49,16 +49,20 @@ from flint.core.serial import BlobReader, BlobWriter
 from flint.ecs.world import World
 from flint.ml.diff_physics import (
     DiffPhysParams,
+    FeatherstoneDiffState,
     GpuShacTrainer,
     MultiBodyCollider,
     MultiBodyDiffState,
     check_multibody_adjoint_vs_finite_diff,
+    diff_featherstone_sdf_adjoint_checkpointed,
 )
 from flint.ml.flintgym import (
     BatchedArticulatedWorld,
     BatchedColliderSpec,
     GYM_V2_3DOF_OBS_DIM,
     GpuBatchedPhysicsWorld,
+    GpuFeatherstoneBatchedWorld,
+    GpuPpoAmpTrainer,
     GymAgentEnvBridge,
     LeaguePolicyBridge,
     NeuralPolicyComponent,
@@ -67,6 +71,8 @@ from flint.ml.flintgym import (
     register_neural_policy_component,
     update_neural_policies,
 )
+from flint.ml.gpu import try_create_max_context
+from flint.ml.metatron import G1Sim
 from flint.nav.navmesh import NavMesh, NavPoly, OffMeshLink
 from flint.nav.orca import CrowdNavBridge, CrowdSimulator
 from flint.nav.plugin import NavPluginStateResource
@@ -98,10 +104,14 @@ from flint.physics.character import (
 )
 from flint.physics.destruction import BlastImpulseRequest, DestructibleComponent
 from flint.physics.forces import FieldVolume, SHAPE_BOX
+from flint.physics.islands import CcdToiEvent, SolverIslandSlice
 from flint.physics.joints import JOINT_REVOLUTE, Joint, JointDef
 from flint.physics.narrowphase import (
     ConvexHull,
+    SupportShape,
+    collide_support_support,
     gjk_distance_convex_convex,
+    gjk_distance_support,
 )
 from flint.physics.plugin import (
     CharacterControllerComponent,
@@ -109,9 +119,10 @@ from flint.physics.plugin import (
     PhysicsPlugin,
     RigidBodyComponent,
 )
-from flint.physics.rca_ccd import swept_hull_rca
+from flint.physics.rca_ccd import swept_hull_rca, swept_support_rca
 from flint.physics.shapes_v5 import HeightfieldCollider, SixDofMotorJoint
 from flint.physics.solver_bodies import SolverBodies
+from flint.physics.tires import PacejkaParams, PacejkaTire
 from flint.physics.vehicle import VehicleChassis
 from flint.physics.water import (
     ShallowWaterGrid,
@@ -1214,30 +1225,27 @@ def test_round2_cutover_physics_nav_ai_rl() raises:
 
 
 def test_round3_v7_physics_nav_ai_rl_cutover() raises:
-    # 1. Joint v3 serialization of v5/v6 robotics drive, armature & friction fields
+    # 1. Joint v4 serialization of unified robotics motor/PD drive, armature & Coulomb friction fields
     var j = Joint()
     j.kind = JOINT_REVOLUTE
     j.enable_motor = True
     j.motor_target = Float32(0.75)
+    j.motor_speed = Float32(1.25)
     j.motor_stiffness = Float32(120.0)
     j.motor_damping = Float32(14.0)
-    j.enable_drive = True
-    j.drive_target = Float32(-0.45)
-    j.drive_velocity = Float32(1.25)
-    j.drive_kp = Float32(80.0)
-    j.drive_kd = Float32(6.5)
-    j.drive_max_torque = Float32(45.0)
+    j.max_motor = Float32(45.0)
     j.armature = Float32(0.08)
-    j.friction_torque = Float32(0.35)
+    j.coulomb_friction = Float32(0.35)
     var jw = BlobWriter()
     j.serialize(jw)
     var jr = BlobReader(jw.data.copy())
     var j2 = Joint.deserialize(jr)
     assert_true(abs(j2.motor_target - Float32(0.75)) < Float32(1.0e-5))
-    assert_true(abs(j2.drive_target - Float32(-0.45)) < Float32(1.0e-5))
-    assert_true(abs(j2.drive_kp - Float32(80.0)) < Float32(1.0e-5))
+    assert_true(abs(j2.motor_speed - Float32(1.25)) < Float32(1.0e-5))
+    assert_true(abs(j2.motor_stiffness - Float32(120.0)) < Float32(1.0e-5))
+    assert_true(abs(j2.max_motor - Float32(45.0)) < Float32(1.0e-5))
     assert_true(abs(j2.armature - Float32(0.08)) < Float32(1.0e-5))
-    assert_true(abs(j2.friction_torque - Float32(0.35)) < Float32(1.0e-5))
+    assert_true(abs(j2.coulomb_friction - Float32(0.35)) < Float32(1.0e-5))
 
     # 2. PhysicsWorld v6 articulation serialization + MjcfModel.to_featherstone()
     var mjcf_xml = (
@@ -1434,6 +1442,130 @@ def test_round3_v7_physics_nav_ai_rl_cutover() raises:
     print("[PASS] Round 3 v7 Cutover: Serializers, Mjcf->Featherstone, NavMeshSet/ORCA, SIMD8 Perception, SHAC Critic, MultiAgent/Hybrid PPO & NeuralPolicy Motors")
 
 
+def test_v9_cutover_physics_artic_kcc_vehicle_rl() raises:
+    # 1. Pillar 1: Zero-alloc SupportShape GJK/EPA + persisted hints + island TOI min-heap + swept_support_rca
+    var sb = SupportShape.box(Vec3(0.5, 0.5, 0.5))
+    var sc = SupportShape.capsule(Float32(0.4), Float32(0.25))
+    var hint_a = 0
+    var hint_b = 0
+    var d_sep = gjk_distance_support(
+        sb, Vec3(0.0, 0.0, 0.0), Quat.identity(),
+        sc, Vec3(1.2, 0.0, 0.0), Quat.identity(),
+        hint_a, hint_b,
+    )
+    assert_true(d_sep.distance > Float32(0.4) and d_sep.distance < Float32(0.5))
+    var cm_ov = collide_support_support(
+        sb, Vec3(0.0, 0.0, 0.0), Quat.identity(),
+        sc, Vec3(0.6, 0.0, 0.0), Quat.identity(),
+        hint_a, hint_b,
+    )
+    assert_true(cm_ov.count >= 1 and cm_ov.has_collision and cm_ov.get_point(0).depth > Float32(0.0))
+
+    var rca_hit = swept_support_rca(
+        sb, Vec3(0.0, 0.0, 0.0), Quat.identity(), Vec3(2.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0),
+        sc, Vec3(1.5, 0.0, 0.0), Quat.identity(), Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0),
+        Float32(1.0),
+    )
+    assert_true(rca_hit.hit and rca_hit.toi > Float32(0.2) and rca_hit.toi < Float32(0.5))
+
+    var sl = SolverIslandSlice()
+    sl.push_ccd_event(CcdToiEvent(Float32(0.7), 1, 2, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, False))
+    sl.push_ccd_event(CcdToiEvent(Float32(0.2), 3, 4, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, False))
+    sl.push_ccd_event(CcdToiEvent(Float32(0.45), 5, 6, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, False))
+    var ev0 = sl.pop_min_ccd_event()
+    var ev1 = sl.pop_min_ccd_event()
+    var ev2 = sl.pop_min_ccd_event()
+    assert_true(ev0.toi < ev1.toi and ev1.toi < ev2.toi)
+    assert_equal(ev0.mover_slot, 3)
+
+    # 2. Pillar 2: ArticulationCollider BOX/CAPSULE + operational_space_inv_mass + MJCF Z-up->Y-up + G1Sim Featherstone
+    var mj_xml = '<mujoco model="v9_bot"><worldbody><body name="pelvis" pos="0 0 1"><freejoint name="root"/><geom type="box" size="0.15 0.1 0.1" mass="5.0"/><body name="thigh" pos="0 0 -0.2"><joint name="hip" type="hinge" axis="0 1 0"/><geom type="capsule" fromto="0 0 0 0 0 -0.35" size="0.06" mass="2.0"/></body></body></worldbody><actuator><motor joint="hip" gear="40"/></actuator></mujoco>'
+    var mj = MjcfModel.parse(mj_xml)
+    var fs = mj.to_featherstone()
+    # Passive base_rot maps Flint Y-up gravity (0, -9.81, 0) -> MuJoCo Z-up (0, 0, -9.81),
+    # and its transpose maps MuJoCo Z-up (0, 0, 1) -> Flint Y-up (0, 1, 0).
+    var z_up = fs.base_rot.transpose().mul_vec(Vec3d(0.0, 0.0, 1.0))
+    assert_true(abs(z_up.x) < 1.0e-6 and abs(z_up.y - 1.0) < 1.0e-6 and abs(z_up.z) < 1.0e-6)
+    var g_mj = fs.base_rot.mul_vec(Vec3d(0.0, -9.81, 0.0))
+    assert_true(abs(g_mj.x) < 1.0e-6 and abs(g_mj.y) < 1.0e-6 and abs(g_mj.z + 9.81) < 1.0e-6)
+    var fk = fs.forward_kinematics()
+    var op_inv_m = fs.operational_space_inv_mass(0, fk[0].r, Vec3d(0.0, 1.0, 0.0), fk)
+    assert_true(op_inv_m > 0.0 and isfinite(op_inv_m))
+
+    var pw_art = PhysicsWorld()
+    _ = pw_art.add_box(Vec3(0.0, -0.5, 0.0), Vec3(10.0, 0.5, 10.0), Float32(0.0))
+    var ma = MjcfArticulation.build_featherstone(pw_art, mj)
+    assert_true(ma.featherstone_slot >= 0)
+    var q_init: List[Float64] = [0.1, 0.2, 0.8, 1.0, 0.0, 0.0, 0.0, 0.25]
+    var v_init: List[Float64] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5]
+    ma.set_state(pw_art, mj, q_init, v_init)
+    var q_rt = ma.qpos(pw_art, mj)
+    var v_rt = ma.qvel(pw_art, mj)
+    assert_true(abs(q_rt[0] - 0.1) < 1.0e-4 and abs(q_rt[2] - 0.8) < 1.0e-4)
+    assert_true(abs(q_rt[7] - 0.25) < 1.0e-4 and abs(v_rt[6] - 0.5) < 1.0e-4)
+    var poses = ma.body_poses(pw_art, mj)
+    assert_true(len(poses[0]) >= 2 and isfinite(poses[0][1].y))
+    # Verify ArticulationCollider BOX & CAPSULE (built by build_featherstone) step cleanly with operational-space effective mass
+    assert_true(len(pw_art.articulations[ma.featherstone_slot].colliders) >= 2)
+    pw_art.step(Float32(1.0 / 60.0))
+    assert_true(isfinite(pw_art.articulations[ma.featherstone_slot].q[0]))
+
+    # G1Sim compiles cleanly on Featherstone cutover
+    _ = G1Sim
+
+    # WheelConfig camber/toe v4 serialization + anisotropic Pacejka bristle hill-hold ellipse
+    var vc = VehicleChassis()
+    vc.setup_four_wheel_car()
+    vc.wheels[0].static_camber_rad = Float32(-0.04)
+    vc.wheels[0].static_toe_rad = Float32(0.015)
+    vc.wheels[0].camber_gain_rad_per_m = Float32(-0.12)
+    var vbw = BlobWriter()
+    vc.serialize(vbw)
+    var vbr = BlobReader(vbw.data.copy())
+    var vc_rt = VehicleChassis()
+    vc_rt.deserialize(vbr)
+    assert_true(abs(vc_rt.wheels[0].static_camber_rad - Float32(-0.04)) < Float32(1.0e-5))
+    assert_true(abs(vc_rt.wheels[0].static_toe_rad - Float32(0.015)) < Float32(1.0e-5))
+    var tp = PacejkaParams()
+    tp.D = Float32(1.2)
+    tp.Dy = Float32(0.8)
+    var tire = PacejkaTire(tp)
+    var bx = Float32(0.05)
+    var by = Float32(0.05)
+    var f_hh = tire.calc_forces_bristle(Float32(0.01), Float32(0.01), Float32(4000.0), Float32(1.0), Float32(1.0 / 60.0), bx, by, Float32(-0.04))
+    assert_true(isfinite(f_hh[0]) and isfinite(f_hh[1]))
+
+    # 3. Pillar 3: Unified 3D GPU Featherstone ABA + SDF + 108-dim obs + GPU PPO/AMP + SDF Adjoint
+    var gfs_cols = List[BatchedColliderSpec]()
+    gfs_cols.append(BatchedColliderSpec.sphere(Float32(0.0), Float32(0.2), Float32(0.0), Float32(0.25)))
+    var gfs = GpuFeatherstoneBatchedWorld.from_featherstone(fs, gfs_cols, num_envs=8, dt=Float32(1.0 / 60.0))
+    var obs_gfs = gfs.extract_obs_3dof(0)
+    assert_equal(len(obs_gfs), GYM_V2_3DOF_OBS_DIM)
+    var g_ctx = try_create_max_context()
+    if g_ctx:
+        var tr_gfs = GpuPpoAmpTrainer(
+            g_ctx.value(), num_envs=8, horizon=4, obs_dim=GYM_V2_3DOF_OBS_DIM, act_dim=gfs.num_dofs, hid_dim=32, seed=91
+        )
+        var m_gfs = tr_gfs.train_iteration_gpu(gfs, epochs=1)
+        assert_true(isfinite(m_gfs.policy_loss) and m_gfs.total_env_steps == 32)
+
+    # Full SDF contact gradients in checkpointed Featherstone adjoint
+    var fds = FeatherstoneDiffState(4)
+    var actions_adj = List[Float32](length=6 * 4, fill=Float32(0.2))
+    var target_q_adj = List[Float32](length=4, fill=Float32(0.35))
+    var sdf_cols = List[BatchedColliderSpec]()
+    sdf_cols.append(BatchedColliderSpec.box(Float32(0.0), Float32(0.85), Float32(0.0), Float32(1.0), Float32(0.2), Float32(1.0)))
+    var adj_res = diff_featherstone_sdf_adjoint_checkpointed(
+        fds, actions_adj, target_q_adj, sdf_cols, horizon=6, checkpoint_stride=3, dt=Float32(1.0 / 60.0)
+    )
+    assert_true(isfinite(adj_res.total_loss) and len(adj_res.grad_actions) == 24)
+    var grad_norm: Float32 = 0.0
+    for gi in range(len(adj_res.grad_actions)):
+        grad_norm += abs(adj_res.grad_actions[gi])
+    assert_true(grad_norm > Float32(0.0))
+    print("[PASS] v9 Cutover: SupportShape/Island-TOI-CCD, ArticBox/Cap+MJCF/G1+Camber/Bristle, 3D GPU Featherstone+PPO+SDF-Adjoint")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -1447,4 +1579,5 @@ def main() raises:
     test_pillar4_budgeted_tactical_ai_and_bt_serialization()
     test_round2_cutover_physics_nav_ai_rl()
     test_round3_v7_physics_nav_ai_rl_cutover()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (12/12)")
+    test_v9_cutover_physics_artic_kcc_vehicle_rl()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (13/13)")

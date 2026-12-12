@@ -192,11 +192,75 @@ def _try_horiz_unit(v: Vec3, up_in: Vec3 = Vec3(0.0, 1.0, 0.0)) -> Tuple[Bool, V
     return (True, h * inv)
 
 
-def _write_world_pose_to_local(mut world: World, e: Entity, world_pos: Vec3):
-    """Writes `world_pos` to `GlobalTransform` and converts into `LocalTransform` through any `Parent`."""
+def _parkour_world_rot(facing_in: Vec3, up_in: Vec3, wall_tilt_rad: Float32) -> Quat:
+    """Builds world-space orientation quaternion facing `facing_in` around `up_in` with lateral roll `wall_tilt_rad`."""
+    var up = _safe_up_unit(up_in)
+    var fwd_res = _try_horiz_unit(facing_in, up)
+    if not fwd_res[0]:
+        return Quat()
+    var fwd = fwd_res[1]
+    # Right-handed orthonormal basis: +X = right = up x fwd, +Y = up, +Z = fwd
+    var right = up.cross(fwd)
+    var rl = right.length()
+    if rl <= Float32(1.0e-6):
+        return Quat()
+    right = right * (Float32(1.0) / rl)
+    var m00 = right.x; var m01 = up.x; var m02 = fwd.x
+    var m10 = right.y; var m11 = up.y; var m12 = fwd.y
+    var m20 = right.z; var m21 = up.z; var m22 = fwd.z
+    var tr = m00 + m11 + m22
+    var qx: Float32
+    var qy: Float32
+    var qz: Float32
+    var qw: Float32
+    if tr > Float32(0.0):
+        var s = Float32(2.0) * sqrt(max(Float32(1.0e-8), tr + Float32(1.0)))
+        qw = Float32(0.25) * s
+        qx = (m21 - m12) / s
+        qy = (m02 - m20) / s
+        qz = (m10 - m01) / s
+    elif m00 > m11 and m00 > m22:
+        var s = Float32(2.0) * sqrt(max(Float32(1.0e-8), Float32(1.0) + m00 - m11 - m22))
+        qw = (m21 - m12) / s
+        qx = Float32(0.25) * s
+        qy = (m01 + m10) / s
+        qz = (m02 + m20) / s
+    elif m11 > m22:
+        var s = Float32(2.0) * sqrt(max(Float32(1.0e-8), Float32(1.0) + m11 - m00 - m22))
+        qw = (m02 - m20) / s
+        qx = (m01 + m10) / s
+        qy = Float32(0.25) * s
+        qz = (m12 + m21) / s
+    else:
+        var s = Float32(2.0) * sqrt(max(Float32(1.0e-8), Float32(1.0) + m22 - m00 - m11))
+        qw = (m10 - m01) / s
+        qx = (m02 + m20) / s
+        qy = (m12 + m21) / s
+        qz = Float32(0.25) * s
+    var base_q = Quat(qx, qy, qz, qw).normalized()
+    if abs(wall_tilt_rad) > Float32(1.0e-5) and isfinite(wall_tilt_rad):
+        var tilt_q = Quat.from_axis_angle(fwd, wall_tilt_rad)
+        return (tilt_q * base_q).normalized()
+    return base_q
+
+
+def _write_world_pose_to_local(
+    mut world: World,
+    e: Entity,
+    world_pos: Vec3,
+    facing_dir: Vec3 = Vec3(),
+    up_vec: Vec3 = Vec3(0.0, 1.0, 0.0),
+    wall_tilt_rad: Float32 = Float32(0.0),
+):
+    """Writes `world_pos` and parkour `facing_dir`/`wall_tilt_rad` orientation to
+    `GlobalTransform` and converts into `LocalTransform` through any `Parent`."""
+    var has_rot = _try_horiz_unit(facing_dir, up_vec)[0]
+    var world_rot = _parkour_world_rot(facing_dir, up_vec, wall_tilt_rad) if has_rot else Quat()
     var gt_opt = world.get_ptr_mut[GlobalTransform](e)
     if gt_opt:
         gt_opt.value()[unsafe_offset=0].translation = world_pos
+        if has_rot:
+            gt_opt.value()[unsafe_offset=0].rotation = world_rot
     var lt_opt = world.get_ptr_mut[LocalTransform](e)
     if not lt_opt:
         return
@@ -207,13 +271,18 @@ def _write_world_pose_to_local(mut world: World, e: Entity, world_pos: Vec3):
             var p_gt_opt = world.get_ptr[GlobalTransform](par_e)
             if p_gt_opt:
                 ref pgt = p_gt_opt.value()[unsafe_offset=0]
-                var rel = pgt.rotation.conjugate().rotate(world_pos - pgt.translation)
+                var inv_p_rot = pgt.rotation.conjugate()
+                var rel = inv_p_rot.rotate(world_pos - pgt.translation)
                 var sx = pgt.scale.x if abs(pgt.scale.x) > Float32(1.0e-6) else Float32(1.0)
                 var sy = pgt.scale.y if abs(pgt.scale.y) > Float32(1.0e-6) else Float32(1.0)
                 var sz = pgt.scale.z if abs(pgt.scale.z) > Float32(1.0e-6) else Float32(1.0)
                 lt_opt.value()[unsafe_offset=0].translation = Vec3(rel.x / sx, rel.y / sy, rel.z / sz)
+                if has_rot:
+                    lt_opt.value()[unsafe_offset=0].rotation = (inv_p_rot * world_rot).normalized()
                 return
     lt_opt.value()[unsafe_offset=0].translation = world_pos
+    if has_rot:
+        lt_opt.value()[unsafe_offset=0].rotation = world_rot
 
 
 def _resolve_probe_forward(world: World, e: Entity, kc: CharacterControllerComponent) -> Vec3:
@@ -354,7 +423,9 @@ def _sys_traversal_fixed(
                 kc.active,
             )
 
-        _write_world_pose_to_local(world, e, kc.controller.pos)
+        _write_world_pose_to_local(
+            world, e, kc.controller.pos, sample.facing_dir, ps.up_vec, sample.wall_tilt_rad
+        )
 
         # Pipe active-PD blend and IK weights into NeuralInbetweenComponent if present
         var ni_opt = world.get_ptr_mut[NeuralInbetweenComponent](e)

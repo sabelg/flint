@@ -343,6 +343,42 @@ struct Mat3d(Copyable, ImplicitlyCopyable, Movable):
         out.m[6] = c02 * inv; out.m[7] = c12 * inv; out.m[8] = c22 * inv
         return out
 
+    def to_quat(self) -> Quat:
+        """Converts this 3x3 active rotation matrix to a unit `Quat` (Shepperd's method)."""
+        var m00 = self.m[0]; var m01 = self.m[1]; var m02 = self.m[2]
+        var m10 = self.m[3]; var m11 = self.m[4]; var m12 = self.m[5]
+        var m20 = self.m[6]; var m21 = self.m[7]; var m22 = self.m[8]
+        var tr = m00 + m11 + m22
+        var qx: Float64
+        var qy: Float64
+        var qz: Float64
+        var qw: Float64
+        if tr > 0.0:
+            var s = 2.0 * sqrt(max(1.0e-18, tr + 1.0))
+            qw = 0.25 * s
+            qx = (m21 - m12) / s
+            qy = (m02 - m20) / s
+            qz = (m10 - m01) / s
+        elif m00 > m11 and m00 > m22:
+            var s = 2.0 * sqrt(max(1.0e-18, 1.0 + m00 - m11 - m22))
+            qw = (m21 - m12) / s
+            qx = 0.25 * s
+            qy = (m01 + m10) / s
+            qz = (m02 + m20) / s
+        elif m11 > m22:
+            var s = 2.0 * sqrt(max(1.0e-18, 1.0 + m11 - m00 - m22))
+            qw = (m02 - m20) / s
+            qx = (m01 + m10) / s
+            qy = 0.25 * s
+            qz = (m12 + m21) / s
+        else:
+            var s = 2.0 * sqrt(max(1.0e-18, 1.0 + m22 - m00 - m11))
+            qw = (m10 - m01) / s
+            qx = (m02 + m20) / s
+            qy = (m12 + m21) / s
+            qz = 0.25 * s
+        return Quat(Float32(qx), Float32(qy), Float32(qz), Float32(qw)).normalized()
+
 
 # =========================================================================
 # 2. 6D Spatial Algebra (Featherstone 2008)
@@ -829,6 +865,52 @@ struct FeatherstoneArticulation(Copyable, Movable):
         )
         for j in range(self.total_dof):
             self.qd[j] += delta_qd[j]
+
+    def operational_space_inv_mass(
+        self,
+        link_idx: Int,
+        world_point: Vec3d,
+        unit_dir: Vec3d,
+        fk: List[SpatialTransform],
+    ) -> Float64:
+        """Exact projected operational-space inverse effective mass `n^T (J M(q)^{-1} J^T) n`
+        at `world_point` on `link_idx` along `unit_dir` via a single O(N) ABA unit test-impulse."""
+        if link_idx < 0 or link_idx >= len(self.links) or self.total_dof == 0:
+            return 0.0
+        var n = len(self.links)
+        var qd_zero = List[Float64](length=self.total_dof, fill=0.0)
+        var tau_zero = List[Float64](length=self.total_dof, fill=0.0)
+        var unit_forces = List[SpatialVec6](length=n, fill=SpatialVec6())
+        unit_forces[link_idx] = SpatialVec6(world_point.cross(unit_dir), unit_dir)
+        var dqd = self.aba_forward_dynamics(self.q, qd_zero, tau_zero, Vec3d(), unit_forces, 0.0)
+        # Propagate resulting spatial velocities dv from generalized dqd
+        var dv = List[SpatialVec6](length=n, fill=SpatialVec6())
+        for i in range(link_idx + 1):
+            ref lk = self.links[i]
+            var X_j = self._joint_transform(i, self.q)
+            var X_up = lk.parent_to_joint.compose(X_j)
+            var v_j = SpatialVec6()
+            if lk.dof == 1:
+                v_j = self._joint_motion_subspace_1dof(i) * dqd[lk.q_offset]
+            elif lk.dof == 3:
+                var off = lk.q_offset
+                v_j = SpatialVec6(Vec3d(dqd[off], dqd[off + 1], dqd[off + 2]), Vec3d())
+            elif lk.dof == 6:
+                var off = lk.q_offset
+                v_j = SpatialVec6(
+                    Vec3d(dqd[off], dqd[off + 1], dqd[off + 2]),
+                    Vec3d(dqd[off + 3], dqd[off + 4], dqd[off + 5]),
+                )
+            if lk.parent < 0:
+                dv[i] = v_j
+            else:
+                dv[i] = X_up.apply_motion(dv[lk.parent]) + v_j
+        var local_off = fk[link_idx].E.mul_vec(world_point - fk[link_idx].r)
+        var dv_pt_w = self.link_point_world_velocity(link_idx, local_off, fk, dv)
+        var inv_m = dv_pt_w.dot(unit_dir)
+        if inv_m < 1.0e-8:
+            return 1.0 / max(0.25, self.links[link_idx].inertia.mass)
+        return inv_m
 
     def link_world_velocities(self) -> List[SpatialVec6]:
         """Computes per-link spatial velocities expressed in link frames (w_link, v_link)."""

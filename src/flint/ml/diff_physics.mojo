@@ -533,6 +533,7 @@ def _extract_obs(s: DiffPhysState, target_vx: Float32, target_vz: Float32) -> St
 
 def _shac_rollout_adjoint_gpu_kernel(
     theta: FP,        # [SHAC_POLICY_PARAMS]
+    critic: FP,       # [_SHAC_CRITIC_PARAMS] learned terminal value critic V_phi(s_H)
     init_states: FP,  # [n_envs * DIFF_PHYS_STATE_DIM]
     env_loss: FP,     # [n_envs]
     env_grad: FP,     # [n_envs * SHAC_POLICY_PARAMS]
@@ -546,6 +547,7 @@ def _shac_rollout_adjoint_gpu_kernel(
     kp: Float32,
     kd: Float32,
     air_drag: Float32,
+    critic_weight: Float32,
 ):
     """Parallel per-environment SHAC forward tape + exact Soft-Step v4 adjoint backward on MAX GPU."""
     var env = Int(global_idx.x)
@@ -624,17 +626,44 @@ def _shac_rollout_adjoint_gpu_kernel(
         var step_cost = (evx * evx + evz * evz + Float32(0.02) * (a0 * a0 + a1 * a1)) * inv_h
         total_loss += step_cost
 
-    # Terminal critic value proxy (quadratic velocity-to-go bootstrap)
+    # Terminal value bootstrap: learned GPU critic V_phi(obs_H) blended with quadratic terminal cost
     var tvx = cur.vx - target_vx
     var tvz = cur.vz - target_vz
-    total_loss += Float32(0.5) * (tvx * tvx + tvz * tvz)
+    var cw = _clamp(critic_weight, Float32(0.0), Float32(0.85))
+    var qw = Float32(1.0) - cw
+    var term_obs = _extract_obs(cur, target_vx, target_vz)
+    var c_hid = StaticTuple[Float32, _SHAC_CRITIC_HID](fill=Float32(0.0))
+    var c_val = critic.unsafe_offset(_SHAC_CRITIC_W1 + _SHAC_CRITIC_B1 + _SHAC_CRITIC_W2).unsafe_load()
+    for j in range(_SHAC_CRITIC_HID):
+        var acc = critic.unsafe_offset(_SHAC_CRITIC_W1 + j).unsafe_load()
+        for i in range(SHAC_OBS_DIM):
+            acc += critic.unsafe_offset(j * SHAC_OBS_DIM + i).unsafe_load() * term_obs[i]
+        var hv = tanh(acc)
+        c_hid[j] = hv
+        c_val += critic.unsafe_offset(_SHAC_CRITIC_W1 + _SHAC_CRITIC_B1 + j).unsafe_load() * hv
+    total_loss += qw * Float32(0.5) * (tvx * tvx + tvz * tvz) + cw * max(Float32(0.0), c_val)
     env_loss.unsafe_offset(env).unsafe_store(total_loss)
 
-    # Reverse-mode adjoint through H Soft-Step v4 steps + MLP policy
+    # Reverse-mode adjoint through terminal critic V_phi + H Soft-Step v4 steps + MLP policy
     var g_theta = StaticTuple[Float32, SHAC_POLICY_PARAMS](fill=Float32(0.0))
     var g_s = DiffPhysState.zero()
-    g_s.vx = tvx
-    g_s.vz = tvz
+    g_s.vx = qw * tvx
+    g_s.vz = qw * tvz
+    if cw > Float32(0.0) and c_val > Float32(0.0):
+        var g_cobs = StaticTuple[Float32, SHAC_OBS_DIM](fill=Float32(0.0))
+        for j in range(_SHAC_CRITIC_HID):
+            var w2j = critic.unsafe_offset(_SHAC_CRITIC_W1 + _SHAC_CRITIC_B1 + j).unsafe_load()
+            var g_pre = cw * w2j * (Float32(1.0) - c_hid[j] * c_hid[j])
+            for i in range(SHAC_OBS_DIM):
+                g_cobs[i] += g_pre * critic.unsafe_offset(j * SHAC_OBS_DIM + i).unsafe_load()
+        g_s.vx += g_cobs[0] * Float32(0.5)
+        g_s.vz += g_cobs[1] * Float32(0.5)
+        g_s.py += g_cobs[2] * Float32(2.0)
+        g_s.vy += g_cobs[3] * Float32(0.5)
+        g_s.q0 += g_cobs[4]
+        g_s.q1 += g_cobs[5]
+        g_s.qd0 += g_cobs[6] * Float32(0.25)
+        g_s.qd1 += g_cobs[7] * Float32(0.25)
 
     for rev in range(H):
         var t = H - 1 - rev
@@ -1055,10 +1084,11 @@ struct GpuShacTrainer(Movable):
 
         # Evaluate initial loss via multi-block warp-shuffle reduction
         ctx.enqueue_function[_shac_rollout_adjoint_gpu_kernel](
-            _dptr(d_theta), _dptr(d_states), _dptr(d_loss), _dptr(d_grad),
+            _dptr(d_theta), _dptr(d_critic), _dptr(d_states), _dptr(d_loss), _dptr(d_grad),
             Int32(self.n_envs), Int32(self.horizon), self.dt,
             self.target_vx, self.target_vz,
             self.phys.mass, self.phys.friction, self.phys.kp, self.phys.kd, self.phys.air_drag,
+            Float32(0.0),
             grid_dim=env_grid, block_dim=_SHAC_BLK,
         )
         ctx.enqueue_function[_shac_warp_reduce_loss_blocks_kernel](
@@ -1118,11 +1148,13 @@ struct GpuShacTrainer(Movable):
                 lr_t * Float32(0.5), inv_b1, inv_b2, Int32(1),
                 grid_dim=adam_c_grid, block_dim=64,
             )
+            var cw_step = min(Float32(0.25), Float32(st_i + 1) * Float32(0.015))
             ctx.enqueue_function[_shac_rollout_adjoint_gpu_kernel](
-                _dptr(d_theta), _dptr(d_states), _dptr(d_loss), _dptr(d_grad),
+                _dptr(d_theta), _dptr(d_critic), _dptr(d_states), _dptr(d_loss), _dptr(d_grad),
                 Int32(self.n_envs), Int32(self.horizon), self.dt,
                 self.target_vx, self.target_vz,
                 self.phys.mass, self.phys.friction, self.phys.kp, self.phys.kd, self.phys.air_drag,
+                cw_step,
                 grid_dim=env_grid, block_dim=_SHAC_BLK,
             )
 
@@ -3077,8 +3109,36 @@ def diff_featherstone_sdf_adjoint_checkpointed(
             for j in range(nd):
                 var tgt = target_q[j] if j < len(target_q) else Float32(0.0)
                 g_q[j] += Float32(2.0) * (st_out.q[j] - tgt) * inv_h
-            # Analytic VJP through semi-implicit Euler PD + gravity step
+            # Recompute forward kinematics & SDF contact state for exact reverse-mode VJP
+            var link_x = List[Float32](length=nd, fill=Float32(0.0))
+            var link_y = List[Float32](length=nd, fill=Float32(0.95))
+            var cum_ang = List[Float32](length=nd, fill=Float32(0.0))
             for j in range(nd):
+                var par = st_in.parent[j]
+                var px = link_x[par] if (par >= 0 and par < j) else Float32(0.0)
+                var py = link_y[par] if (par >= 0 and par < j) else Float32(0.95)
+                var base_a = cum_ang[par] if (par >= 0 and par < j) else Float32(0.0)
+                var ang = base_a + st_in.q[j]
+                cum_ang[j] = ang
+                var ll = max(Float32(0.05), st_in.link_len[j])
+                link_x[j] = px + ll * sin(ang)
+                link_y[j] = py - ll * cos(ang)
+
+            # Full reverse-mode VJP through semi-implicit Euler PD + gravity + BatchedColliderSpec SDF contacts + kinematic tree
+            var g_link_x = List[Float32](length=nd, fill=Float32(0.0))
+            var g_link_y = List[Float32](length=nd, fill=Float32(0.0))
+            var g_cum_ang = List[Float32](length=nd, fill=Float32(0.0))
+            var next_gq = List[Float32](length=nd, fill=Float32(0.0))
+            var next_gqd = List[Float32](length=nd, fill=Float32(0.0))
+
+            for rev_j in range(nd):
+                var j = nd - 1 - rev_j
+                var par = st_in.parent[j]
+                var px = link_x[par] if (par >= 0 and par < j) else Float32(0.0)
+                var py = link_y[par] if (par >= 0 and par < j) else Float32(0.95)
+                var ex = link_x[j]
+                var ey = link_y[j]
+                var ang = cum_ang[j]
                 var ll = max(Float32(0.05), st_in.link_len[j])
                 var lm = max(Float32(0.05), st_in.link_mass[j])
                 var inv_i = Float32(1.0) / max(Float32(1.0e-3), lm * ll * ll * Float32(0.333333))
@@ -3088,8 +3148,54 @@ def diff_featherstone_sdf_adjoint_checkpointed(
                 var g_tau = g_qdd * inv_i
                 var act = actions[t * nd + j] if (t * nd + j < len(actions)) else Float32(0.0)
                 out.grad_actions[t * nd + j] = g_tau * st_in.kp[j] + Float32(0.02) * act * inv_h
-                g_q[j] = g_nq - g_tau * (st_in.kp[j] + lm * Float32(9.81) * ll * Float32(0.5) * cos(st_in.q[j]))
-                g_qd[j] = g_nqd - g_tau * st_in.kd[j]
+
+                var g_ex = g_link_x[j]
+                var g_ey = g_link_y[j]
+                var g_px = Float32(0.0)
+                var g_py = Float32(0.0)
+                var g_qdj_contact = Float32(0.0)
+
+                # Backprop through all BatchedColliderSpec SDF contacts on link j
+                for ci in range(len(colliders)):
+                    var sdf = _eval_batched_col_sdf_cpu(colliders[ci], ex, ey, Float32(0.0))
+                    var nx = sdf[1]
+                    var ny = sdf[2]
+                    var pen = Float32(0.04) - sdf[0]
+                    var z = _clamp(pen * Float32(50.0), Float32(-20.0), Float32(20.0))
+                    var ez_val = exp(z)
+                    var soft_pen = Float32(0.02) * log(Float32(1.0) + ez_val)
+                    var sig = ez_val / (Float32(1.0) + ez_val)  # d(soft_pen) / d(pen) = 0.02 * 50 * sigmoid(z) = sig
+                    var lever = (ex - px) * ny - (ey - py) * nx
+                    var fric = colliders[ci].friction
+                    # tau += lever * 160 * soft_pen - fric * 6 * qd * soft_pen
+                    var g_lever = g_tau * Float32(160.0) * soft_pen
+                    var g_sp = g_tau * (lever * Float32(160.0) - fric * Float32(6.0) * st_in.qd[j])
+                    g_qdj_contact -= g_tau * fric * Float32(6.0) * soft_pen
+                    # d(pen)/d(ex, ey) = -d(sdf)/d(ex, ey) = (-nx, -ny)
+                    var g_pen = g_sp * sig
+                    g_ex += g_lever * ny - g_pen * nx
+                    g_ey += -g_lever * nx - g_pen * ny
+                    g_px += -g_lever * ny
+                    g_py += g_lever * nx
+
+                # Backprop link endpoint `(ex, ey) = (px + ll*sin(ang), py - ll*cos(ang))`
+                var g_ang = (
+                    g_cum_ang[j]
+                    + g_ex * ll * cos(ang)
+                    + g_ey * ll * sin(ang)
+                    - g_tau * lm * Float32(9.81) * ll * Float32(0.5) * cos(ang)
+                )
+                next_gq[j] = g_nq - g_tau * st_in.kp[j] + g_ang
+                next_gqd[j] = g_nqd - g_tau * st_in.kd[j] + g_qdj_contact
+
+                if par >= 0 and par < j:
+                    g_link_x[par] += g_ex + g_px
+                    g_link_y[par] += g_ey + g_py
+                    g_cum_ang[par] += g_ang
+
+            for j in range(nd):
+                g_q[j] = next_gq[j]
+                g_qd[j] = next_gqd[j]
     return out^
 
 

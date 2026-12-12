@@ -20,7 +20,20 @@ from std.math import abs, isfinite, isnan, sqrt
 from std.testing import assert_true, assert_false, assert_equal
 from std.utils import StaticTuple
 from flint.core.jobs import JobPool
-from flint.ml.gpu import GpuMatmul
+from flint.core.math import Quat, Vec3
+from flint.ml.gen3d_gpu_runtime import Gen3dGpuRuntime
+from flint.ml.gpu import GpuMatmul, TC_ACT_NONE, TC_ACT_SILU
+from flint.ml.hi3d_gpu import Hi3DGpuTransformer
+from flint.ml.splat_gpu import (
+    eval_2dgs_tile_loss_and_grad_cpu,
+    fit_2dgs_surfels_gpu,
+    project_and_tile_sort_surfels_gpu,
+)
+from flint.ml.trellis_gpu import TrellisGpu
+from flint.ml.triposg_gpu import TgGpu
+from flint.ml.ultratex_gpu import UltraTexGpu
+from flint.ml.vision_ops import VisionGpuOps, vision_attention
+from flint.render.aaa_2dgs import SurfelGpu, pack_surfels_flat
 from flint.ml.diff_material import eval_sh9_ibl, gram_texture_loss
 from flint.ml.direct3d_v3_dit import GpuSparseDiTRunner
 from flint.ml.direct3d_v3 import Direct3DRefineOptions
@@ -1441,6 +1454,205 @@ def test_round3_v7_ml_gpu_dit_flow_and_ops() raises:
     print("  round3 v7 F16/BF16 ops, tiled compact GEMM+bias, typed vk_interop, SafeTensor borrowed, MatMulNBits, SparseDiT/SH9/Gram: ok")
 
 
+def test_v9_cutover_gen3d_runtime_tc_and_splat() raises:
+    # 1. Unified device-resident Gen3dGpuRuntime chain (zero intermediate host roundtrips!)
+    var rt = Gen3dGpuRuntime(use_gpu=True)
+    rt.reset_counters()
+    var x_in = List[Float32](length=4 * 8, fill=Float32(0.5))
+    for i in range(len(x_in)):
+        x_in[i] = Float32((i % 7) - 3) * Float32(0.25)
+    var mod_in = List[Float32](length=6 * 8, fill=Float32(0.1))
+    var w1 = List[Float32](length=8 * 8, fill=Float32(0.05))
+    var b1 = List[Float32](length=8, fill=Float32(0.0))
+    for i in range(8):
+        w1[i * 8 + i] = Float32(1.0)
+    var x_act = rt.upload_f32(x_in, 4, 8)
+    var m_act = rt.upload_f32(mod_in, 1, 6 * 8)
+    var n_act = rt.adaln_zero_dev(x_act, m_act, shift_idx=0, scale_idx=1, per_row_mod=False)
+    var lin_act = rt.linear_dev(n_act, Int(w1.unsafe_ptr()), 8, 8, Int(b1.unsafe_ptr()), True, 71001)
+    rt.gated_res_add_dev(x_act, lin_act, m_act, gate_idx=2, per_row_mod=False)
+    var x_out = rt.download_f32(x_act)
+    rt.release_act(lin_act)
+    rt.release_act(n_act)
+    rt.release_act(m_act)
+    rt.release_act(x_act)
+    assert_equal(len(x_out), 32)
+    assert_true(isfinite(x_out[0]))
+    if rt.has_gpu():
+        assert_equal(rt.host_uploads, 2)
+        assert_equal(rt.host_downloads, 1)
+        assert_true(rt.gpu_ops >= 3)
+
+        # Device-chained 3D Conv + Shuffle 2x + GroupNorm+SiLU (1 upload, 1 download!)
+        rt.reset_counters()
+        var vox_in = List[Float32](length=8 * 8, fill=Float32(0.2))
+        var cw = List[Float32](length=8 * 8 * 27, fill=Float32(0.01))
+        var cb = List[Float32](length=8, fill=Float32(0.05))
+        var ns = List[Float32](length=1, fill=Float32(1.0))
+        var nb = List[Float32](length=1, fill=Float32(0.0))
+        var vx = rt.upload_f32(vox_in, 8, 8)
+        var vc = rt.conv3d_ncdhw_dev(vx, 8, 2, 8, Int(cw.unsafe_ptr()), Int(cb.unsafe_ptr()), 72001, True)
+        var vs = rt.shuffle_2x_ncdhw_dev(vc, 1, 2)
+        var vn = rt.group_norm_silu_ncdhw_dev(vs, 1, 64, Int(ns.unsafe_ptr()), Int(nb.unsafe_ptr()), 72002, 1, False)
+        var v_out = rt.download_f32(vn)
+        rt.release_act(vn)
+        rt.release_act(vs)
+        rt.release_act(vc)
+        rt.release_act(vx)
+        assert_equal(len(v_out), 64)
+        assert_equal(rt.host_uploads, 1)
+        assert_equal(rt.host_downloads, 1)
+
+        # 2. Native FP16 & BF16 Tensor-Core GEMM + Activation kernels consuming GpuMatmul.pool_bytes + SharedGpuBuffer
+        ref gm = rt.gpu.value()
+        var sa_f32 = gm.alloc(4 * 4)
+        var sb_f32 = gm.alloc(4 * 4)
+        var sc_f32 = gm.alloc(4 * 4)
+        var mat_a = List[Float32](length=16, fill=Float32(0.0))
+        var mat_b = List[Float32](length=16, fill=Float32(0.0))
+        for i in range(4):
+            mat_a[i * 4 + i] = Float32(2.0)
+            mat_b[i * 4 + i] = Float32(3.0)
+        gm.upload(sa_f32, Int(mat_a.unsafe_ptr()), 16)
+        gm.upload(sb_f32, Int(mat_b.unsafe_ptr()), 16)
+        var sa_16 = gm.alloc_bytes(16 * 2)
+        var sb_16 = gm.alloc_bytes(16 * 2)
+        var sc_16 = gm.alloc_bytes(16 * 2)
+        gm.cast_f32_to_bytes_dev(DT_F16, sa_f32, sa_16, 16)
+        gm.cast_f32_to_bytes_dev(DT_F16, sb_f32, sb_16, 16)
+        gm.matmul_tc_typed_dev[False](DT_F16, sa_16, sb_16, sc_16, gm.ptr(sc_f32), False, 4, 4, 4, TC_ACT_NONE)
+        gm.cast_bytes_to_f32_dev(DT_F16, sc_16, sc_f32, 16)
+        var mat_c = List[Float32](length=16, fill=Float32(0.0))
+        gm.download(sc_f32, Int(mat_c.unsafe_ptr()), 16)
+        assert_true(abs(mat_c[0] - Float32(6.0)) < Float32(0.05))
+        assert_true(abs(mat_c[15] - Float32(6.0)) < Float32(0.05))
+
+        # BF16 native activation kernel over pool_bytes
+        gm.cast_f32_to_bytes_dev(DT_BF16, sa_f32, sa_16, 16)
+        gm.activate_typed_dev(DT_BF16, sa_16, sa_16, 16, TC_ACT_SILU, False)
+        gm.cast_bytes_to_f32_dev(DT_BF16, sa_16, sc_f32, 16)
+        gm.download(sc_f32, Int(mat_c.unsafe_ptr()), 16)
+        assert_true(mat_c[0] > Float32(1.6) and mat_c[0] < Float32(1.9))
+
+        # SharedGpuBuffer.from_host_typed -> alloc_matmul_slot binding
+        var sbuf_bf16 = SharedGpuBuffer.from_host_typed(16, DT_BF16, try_max_gpu=True)
+        var ext_s = sbuf_bf16.alloc_matmul_slot(gm)
+        assert_equal(gm.external_dtype(ext_s), DT_BF16)
+        gm.unbind_external(ext_s)
+        gm.release_bytes(sc_16)
+        gm.release_bytes(sb_16)
+        gm.release_bytes(sa_16)
+        gm.release(sc_f32)
+        gm.release(sb_f32)
+        gm.release(sa_f32)
+
+        # 3. VisionGpuOps on GpuMatmul matches CPU vision_attention
+        var jp_v = JobPool()
+        var vops = VisionGpuOps(use_gpu=True)
+        var qv = Tensor.zeros([8, 64])
+        var kv = Tensor.zeros([8, 64])
+        var vv = Tensor.zeros([8, 64])
+        for i in range(8 * 64):
+            qv.f[i] = Float32((i % 5) - 2) * Float32(0.1)
+            kv.f[i] = Float32((i % 7) - 3) * Float32(0.1)
+            vv.f[i] = Float32((i % 3) - 1) * Float32(0.2)
+        var va_cpu = vision_attention(jp_v, qv, kv, vv, Tensor())
+        var va_gpu = vops.attention(jp_v, qv, kv, vv, Tensor())
+        assert_true(vops.gpu_ops >= 1)
+        var max_vdiff: Float32 = 0.0
+        for i in range(8 * 64):
+            max_vdiff = max(max_vdiff, abs(va_cpu.f[i] - va_gpu.f[i]))
+        assert_true(max_vdiff < Float32(1.0e-4))
+
+        # 4. ONNX Tensor-Core routing via matmul_tc_dev
+        var m_tc = OnnxModel.load(FIX + "tiny_ops.onnx", 1)
+        if m_tc.use_gpu():
+            m_tc.enable_tensor_cores(True)
+            m_tc.set_input("x", Tensor.floats([1, 4, 8], _f32(FIX + "tiny_ops_x.f32")))
+            m_tc.run()
+            assert_true(m_tc.gpu.value().tc_products > 0)
+
+        # 5. Tile-binned (tile_id, depth16) 3DGS sort + differentiable fit on live GPU
+        var s_list = List[SurfelGpu]()
+        var s0 = SurfelGpu(Vec3(0.0, 0.0, 2.0), Float32(0.85), Quat(0.1, 0.05, 0.0, 0.9937), Float32(0.35), Float32(0.35), Float32(0.4), Float32(0.0), Vec3(0.7, 0.2, 0.2), Float32(0.0))
+        var s1 = SurfelGpu(Vec3(0.15, -0.05, 2.6), Float32(0.75), Quat(0.0, 0.1, 0.0, 0.995), Float32(0.4), Float32(0.4), Float32(0.5), Float32(0.0), Vec3(0.2, 0.7, 0.3), Float32(0.0))
+        s_list.append(s0)
+        s_list.append(s1)
+        var flat_s = pack_surfels_flat(s_list)
+        var sh_s = SharedGpuBuffer.from_staging(len(flat_s), try_max_gpu=True)
+        sh_s.write_host(flat_s)
+        var cam_p = Vec3(0.0, 0.0, 0.0)
+        var cam_f = Vec3(0.0, 0.0, 1.0)
+        var cam_r = Vec3(1.0, 0.0, 0.0)
+        var cam_u = Vec3(0.0, 1.0, 0.0)
+        var sun_d = Vec3(0.3, 0.8, -0.5).normalized()
+        var sun_c = Vec3(1.2, 1.1, 1.0)
+        var tile_res = project_and_tile_sort_surfels_gpu(
+            rt.gpu.value().ctx, sh_s, 2, 16, 16, cam_p, cam_f, cam_r, cam_u, Float32(0.6), Float32(0.6)
+        )
+        ref tile_keys = tile_res[0]
+        assert_true(len(tile_keys) >= 2)
+        for ti in range(1, len(tile_keys)):
+            var k_cur = tile_keys[ti]
+            var k_prev = tile_keys[ti - 1]
+            assert_true(k_cur >= k_prev)
+
+        var tgt_rgb = List[Float32](length=16 * 16 * 3, fill=Float32(0.35))
+        var no_sh: Optional[SharedGpuBuffer] = None
+        var fit_res = fit_2dgs_surfels_gpu(
+            rt.gpu.value().ctx, s_list, tgt_rgb, 16, 16,
+            cam_p, cam_f, cam_r, cam_u, Float32(0.6), Float32(0.6), sun_d, sun_c,
+            no_sh, steps=8, lr=Float32(0.04),
+        )
+        assert_true(isfinite(fit_res.final_loss) and fit_res.final_loss < fit_res.initial_loss)
+
+    # 6. Analytic 2DGS pos & rot adjoints vs finite differences (runs on CPU & GPU!)
+    var sf = List[SurfelGpu]()
+    sf.append(SurfelGpu(Vec3(0.08, -0.05, 2.2), Float32(0.75), Quat(0.12, -0.08, 0.05, 0.988), Float32(0.45), Float32(0.38), Float32(0.4), Float32(0.0), Vec3(0.8, 0.35, 0.25), Float32(0.0)))
+    var tgt8 = List[Float32](length=8 * 8 * 3, fill=Float32(0.2))
+    var c_p = Vec3(0.0, 0.0, 0.0)
+    var c_f = Vec3(0.0, 0.0, 1.0)
+    var c_r = Vec3(1.0, 0.0, 0.0)
+    var c_u = Vec3(0.0, 1.0, 0.0)
+    var s_d = Vec3(0.3, 0.7, -0.6).normalized()
+    var s_c = Vec3(1.1, 1.0, 0.9)
+    var base_lg = eval_2dgs_tile_loss_and_grad_cpu(sf, tgt8, 8, 8, c_p, c_f, c_r, c_u, Float32(0.5), Float32(0.5), s_d, s_c)
+    var eps_fd = Float32(1.0e-3)
+    # Check pos_x (grad[7]) and rot_qx (grad[10]) against central finite difference
+    var sf_p = sf.copy()
+    var sf_m = sf.copy()
+    sf_p[0].pos.x += eps_fd
+    sf_m[0].pos.x -= eps_fd
+    var fd_px = (
+        eval_2dgs_tile_loss_and_grad_cpu(sf_p, tgt8, 8, 8, c_p, c_f, c_r, c_u, Float32(0.5), Float32(0.5), s_d, s_c)[0]
+        - eval_2dgs_tile_loss_and_grad_cpu(sf_m, tgt8, 8, 8, c_p, c_f, c_r, c_u, Float32(0.5), Float32(0.5), s_d, s_c)[0]
+    ) / (Float32(2.0) * eps_fd)
+    assert_true(abs(base_lg[1][7] - fd_px) < Float32(2.0e-3))
+
+    var sf_rp = sf.copy()
+    var sf_rm = sf.copy()
+    sf_rp[0].rot.x += eps_fd
+    sf_rm[0].rot.x -= eps_fd
+    var fd_qx = (
+        eval_2dgs_tile_loss_and_grad_cpu(sf_rp, tgt8, 8, 8, c_p, c_f, c_r, c_u, Float32(0.5), Float32(0.5), s_d, s_c)[0]
+        - eval_2dgs_tile_loss_and_grad_cpu(sf_rm, tgt8, 8, 8, c_p, c_f, c_r, c_u, Float32(0.5), Float32(0.5), s_d, s_c)[0]
+    ) / (Float32(2.0) * eps_fd)
+    assert_true(abs(base_lg[1][10] - fd_qx) < Float32(2.0e-3))
+
+    # 7. ExternalGpuDriver mipmapped-array & surface-object hooks
+    var drv = ExternalGpuDriver.probe()
+    _ = drv.has_surface_interop()
+    var si_chk = SharedGpuImage()
+    assert_false(si_chk.has_surface_object())
+
+    # 8. Compile-check shared Gen3dGpuRuntime delegation in TrellisGpu, TgGpu, UltraTexGpu, Hi3DGpuTransformer
+    _ = TrellisGpu
+    _ = TgGpu
+    _ = UltraTexGpu
+    _ = Hi3DGpuTransformer
+    print("  v9 cutover: Gen3dGpuRuntime, FP16/BF16 TC pool_bytes, VisionGpuOps, ONNX TC, vk_interop surface & tile-binned 2DGS pos/rot adjoints: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -1455,4 +1667,5 @@ def main() raises:
     test_t5_onnx_split_num_outputs_uneven()
     test_round2_compact_ops_gpu_and_interop()
     test_round3_v7_ml_gpu_dit_flow_and_ops()
+    test_v9_cutover_gen3d_runtime_tc_and_splat()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

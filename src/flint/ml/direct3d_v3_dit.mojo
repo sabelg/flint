@@ -15,7 +15,7 @@
 from std.collections import List
 from std.math import cos, exp, log, max, min, sin, sqrt, tanh
 from flint.ml.direct3d_v3_sparse import PatchCoord, WindowPartition, calc_window_partition
-from flint.ml.gpu import GpuMatmul, try_create_max_context
+from flint.ml.gen3d_gpu_runtime import DeviceActHandle, Gen3dGpuRuntime
 from flint.ml.safetensors import SafeTensorWeights
 
 
@@ -701,61 +701,53 @@ def sample_x0(
 
 
 struct GpuSparseDiTRunner(Movable):
-    """Persistent MAX GPU `GpuMatmul` executor for `SparseDiT` projections (zero per-block
-    `DeviceContext` creation, resident weight & activation caching, automatic deterministic CPU fallback)."""
+    """Unified `Gen3dGpuRuntime`-backed executor for `SparseDiT` (zero per-layer host roundtrips,
+    device-resident adaLN-Zero, QK-norm windowed/cross attention, and MLP)."""
 
-    var gpu: Optional[GpuMatmul]
+    var rt: Gen3dGpuRuntime
     var gpu_products: Int
     var gpu_resident_ops: Int
     var cpu_fallbacks: Int
 
-    def __init__(out self, use_gpu: Bool = True):
-        self.gpu = None
+    def __init__(out self, use_gpu: Bool = True, use_tensor_cores: Bool = False):
+        self.rt = Gen3dGpuRuntime(use_gpu=use_gpu, use_tensor_cores=use_tensor_cores)
         self.gpu_products = 0
         self.gpu_resident_ops = 0
         self.cpu_fallbacks = 0
-        if use_gpu:
-            var ctx_opt = try_create_max_context()
-            if ctx_opt:
-                try:
-                    self.gpu = GpuMatmul.from_context(ctx_opt.value())
-                except:
-                    self.gpu = None
 
     def has_gpu(self) -> Bool:
-        return Bool(self.gpu)
+        return self.rt.has_gpu()
 
-    def linear_dev_slot(
-        mut self,
-        in_slot: Int,
-        n_rows: Int,
-        lw: LinearWeight,
-        weight_key: Int,
-    ) raises -> Int:
-        """Device-resident `Y_slot = X_slot[n_rows, in_dim] @ W^T + bias` with zero host sync."""
-        ref gm = self.gpu.value()
-        var widx = gm.weight(
-            weight_key * 4 + 1,
-            Int(lw.weight.unsafe_ptr()),
-            lw.out_dim,
-            lw.in_dim,
-            True,
-        )
-        var out_slot = gm.alloc(n_rows * lw.out_dim)
+    def _sync_stats(mut self):
+        self.gpu_products = self.rt.gpu_products
+        self.gpu_resident_ops = self.rt.gpu_ops
+        self.cpu_fallbacks = self.rt.cpu_fallbacks
+
+    def linear_act(mut self, x: DeviceActHandle, lw: LinearWeight, weight_key: Int) -> DeviceActHandle:
         var b_ptr = Int(lw.bias.unsafe_ptr()) if len(lw.bias) == lw.out_dim else 0
-        gm.matmul_dev(
-            gm.ptr(in_slot),
-            widx,
-            gm.ptr(out_slot),
-            b_ptr,
-            weight_key * 4 + 2,
-            n_rows,
-            lw.in_dim,
-            lw.out_dim,
+        var out = self.rt.linear_dev(
+            x, Int(lw.weight.unsafe_ptr()), lw.out_dim, lw.in_dim, b_ptr, len(lw.bias) == lw.out_dim, weight_key
         )
-        self.gpu_products += 1
-        self.gpu_resident_ops += 1
-        return out_slot
+        self._sync_stats()
+        return out^
+
+    def linear_gelu_linear_act(
+        mut self,
+        x: DeviceActHandle,
+        fc1: LinearWeight,
+        fc2: LinearWeight,
+        k1: Int,
+        k2: Int,
+    ) -> DeviceActHandle:
+        var b1 = Int(fc1.bias.unsafe_ptr()) if len(fc1.bias) == fc1.out_dim else 0
+        var b2 = Int(fc2.bias.unsafe_ptr()) if len(fc2.bias) == fc2.out_dim else 0
+        var out = self.rt.linear_gelu_linear_dev(
+            x,
+            Int(fc1.weight.unsafe_ptr()), fc1.out_dim, fc1.in_dim, b1, len(fc1.bias) == fc1.out_dim, k1,
+            Int(fc2.weight.unsafe_ptr()), fc2.out_dim, b2, len(fc2.bias) == fc2.out_dim, k2,
+        )
+        self._sync_stats()
+        return out^
 
     def linear_rows(
         mut self,
@@ -764,23 +756,12 @@ struct GpuSparseDiTRunner(Movable):
         lw: LinearWeight,
         weight_key: Int,
     ) -> List[Float32]:
-        """Executes `Y[n_rows, out_dim] = X[n_rows, in_dim] @ W^T + bias` on persistent MAX GPU
-        when active and sufficiently large, otherwise falls back seamlessly to CPU."""
-        if self.gpu and n_rows > 0 and lw.in_dim > 0 and lw.out_dim > 0:
-            try:
-                ref gm = self.gpu.value()
-                var in_slot = gm.alloc(n_rows * lw.in_dim)
-                gm.upload(in_slot, Int(x.unsafe_ptr()), n_rows * lw.in_dim)
-                var out_slot = self.linear_dev_slot(in_slot, n_rows, lw, weight_key)
-                var out = List[Float32](length=n_rows * lw.out_dim, fill=Float32(0.0))
-                gm.download(out_slot, Int(out.unsafe_ptr()), n_rows * lw.out_dim)
-                gm.release(out_slot)
-                gm.release(in_slot)
-                return out^
-            except:
-                pass
-        self.cpu_fallbacks += 1
-        return _linear_rows(x, n_rows, lw)
+        var x_act = self.rt.upload_f32(x, n_rows, lw.in_dim)
+        var y_act = self.linear_act(x_act, lw, weight_key)
+        var out = self.rt.download_f32(y_act)
+        self.rt.release_act(y_act)
+        self.rt.release_act(x_act)
+        return out^
 
     def linear_gelu_linear_rows(
         mut self,
@@ -791,38 +772,12 @@ struct GpuSparseDiTRunner(Movable):
         k1: Int,
         k2: Int,
     ) -> List[Float32]:
-        """Device-resident `FC2(GELU(FC1(x)))` keeping hidden activations on GPU with 1 upload & 1 download."""
-        if self.gpu and n_rows > 0 and fc1.in_dim > 0 and fc1.out_dim > 0 and fc2.out_dim > 0:
-            try:
-                ref gm = self.gpu.value()
-                var s_in = gm.alloc(n_rows * fc1.in_dim)
-                gm.upload(s_in, Int(x.unsafe_ptr()), n_rows * fc1.in_dim)
-                var s_h = self.linear_dev_slot(s_in, n_rows, fc1, k1)
-                gm.release(s_in)
-                # Device-resident GELU via erf: 0.5 * x * (1 + erf(x / sqrt(2)))
-                var nh = n_rows * fc1.out_dim
-                var s_tmp = gm.alloc(nh)
-                var s_act = gm.alloc(nh)
-                gm.binary_dev(2, gm.ptr(s_h), gm.ptr(s_h), gm.ptr(s_tmp), nh, 1, 1, Float32(0.70710678), False)
-                gm.unary_dev(9, gm.ptr(s_tmp), gm.ptr(s_tmp), nh)
-                gm.binary_dev(0, gm.ptr(s_tmp), gm.ptr(s_tmp), gm.ptr(s_tmp), nh, 1, 1, Float32(1.0), False)
-                gm.binary_dev(2, gm.ptr(s_h), gm.ptr(s_tmp), gm.ptr(s_act), nh, 1, 0, Float32(0.0), False)
-                gm.binary_dev(2, gm.ptr(s_act), gm.ptr(s_act), gm.ptr(s_act), nh, 1, 1, Float32(0.5), False)
-                gm.release(s_tmp)
-                gm.release(s_h)
-                var s_out = self.linear_dev_slot(s_act, n_rows, fc2, k2)
-                gm.release(s_act)
-                var out = List[Float32](length=n_rows * fc2.out_dim, fill=Float32(0.0))
-                gm.download(s_out, Int(out.unsafe_ptr()), n_rows * fc2.out_dim)
-                gm.release(s_out)
-                self.gpu_resident_ops += 5
-                return out^
-            except:
-                pass
-        var h_cpu = self.linear_rows(x, n_rows, fc1, k1)
-        for i in range(len(h_cpu)):
-            h_cpu[i] = _gelu(h_cpu[i])
-        return self.linear_rows(h_cpu, n_rows, fc2, k2)
+        var x_act = self.rt.upload_f32(x, n_rows, fc1.in_dim)
+        var y_act = self.linear_gelu_linear_act(x_act, fc1, fc2, k1, k2)
+        var out = self.rt.download_f32(y_act)
+        self.rt.release_act(y_act)
+        self.rt.release_act(x_act)
+        return out^
 
 
 def sparse_dit_forward_gpu(
@@ -834,9 +789,11 @@ def sparse_dit_forward_gpu(
     cond_tokens: List[Float32],
     n_cond: Int,
 ) -> List[Float32]:
-    """Persistent-GPU-accelerated `SparseDiT` forward pass using device-resident `runner` ops."""
-    if not runner.has_gpu():
-        return sparse_dit_forward(weights, x_latents, patch_coords, timestep, cond_tokens, n_cond)
+    """End-to-end device-resident `SparseDiT` + `PixelAttentionDecoder` forward pass on `Gen3dGpuRuntime`.
+
+    Uploads inputs once, keeps all norms, adaLN-Zero modulations, QK-norm windowed self-attention,
+    cross-attention, skip concats, and MLPs strictly on device, and downloads final SDF logits once.
+    """
     var cfg = weights.cfg
     var n_tok = len(patch_coords)
     var h = cfg.hidden_size
@@ -844,111 +801,151 @@ def sparse_dit_forward_gpu(
     var p3 = cfg.patch_size * cfg.patch_size * cfg.patch_size
     if n_tok == 0:
         return List[Float32]()
-    var x_emb = runner.linear_rows(x_latents, n_tok, weights.x_embedder, 1001)
-    var t_sin = _sinusoidal_timestep_embed(timestep * cfg.time_factor, h)
-    var t_emb = runner.linear_gelu_linear_rows(t_sin, 1, weights.t_mlp_0, weights.t_mlp_2, 1002, 1003)
-    var t_silu = List[Float32](capacity=h)
-    for i in range(h):
-        t_silu.append(_silu(t_emb[i]))
+    if not runner.has_gpu():
+        return sparse_dit_forward(weights, x_latents, patch_coords, timestep, cond_tokens, n_cond)
 
     var win0 = calc_window_partition(patch_coords, cfg.window_size, 0)
     var win1 = calc_window_partition(patch_coords, cfg.window_size, cfg.shift_window)
-    var s = x_emb^
-    var skips = List[List[Float32]]()
+    var pkey0 = 50000 + n_tok * 13 + cfg.window_size * 7
+    var pkey1 = pkey0 + 1
+
+    # Single host -> device upload for x_latents, timestep embedding, and optional conditioning tokens.
+    var x_dev = runner.rt.upload_f32(x_latents, n_tok, cfg.patch_dim())
+    var t_sin = _sinusoidal_timestep_embed(timestep * cfg.time_factor, h)
+    var t_sin_dev = runner.rt.upload_f32(t_sin, 1, h)
+    var cond_dev = DeviceActHandle()
+    if n_cond > 0:
+        cond_dev = runner.rt.upload_f32(cond_tokens, n_cond, cfg.context_dim)
+
+    var s = runner.linear_act(x_dev, weights.x_embedder, 1001)
+    var t_emb = runner.linear_gelu_linear_act(t_sin_dev, weights.t_mlp_0, weights.t_mlp_2, 1002, 1003)
+    runner.rt.release_act(t_sin_dev)
+    var t_silu = runner.rt.silu_dev(t_emb)
+    runner.rt.release_act(t_emb)
+
+    var skips = List[DeviceActHandle]()
     for layer in range(len(weights.blocks)):
         ref blk = weights.blocks[layer]
         var base_k = 2000 + layer * 16
         if blk.has_skip and len(skips) > 0:
             var sk = skips.pop()
-            var cat = List[Float32](capacity=n_tok * h * 2)
-            for t in range(n_tok):
-                for k in range(h):
-                    cat.append(s[t * h + k])
-                for k in range(h):
-                    cat.append(sk[t * h + k])
-            s = runner.linear_rows(_layer_norm_rows(cat, n_tok, h * 2), n_tok, blk.skip_linear, base_k + 0)
-        var mod = runner.linear_rows(t_silu, 1, blk.adaln, base_k + 1)
-        var s_n1 = _layer_norm_rows(s, n_tok, h)
-        for t in range(n_tok):
-            for k in range(h):
-                s_n1[t * h + k] = s_n1[t * h + k] * (Float32(1.0) + mod[h + k]) + mod[k]
-        var att_out = (
-            _windowed_self_attention(s_n1, n_tok, h, cfg.num_heads, cfg.qk_norm, blk.qkv, blk.proj, win0)
-            if (layer % 2) == 0
-            else _windowed_self_attention(s_n1, n_tok, h, cfg.num_heads, cfg.qk_norm, blk.qkv, blk.proj, win1)
-        )
-        for t in range(n_tok):
-            for k in range(h):
-                s[t * h + k] += att_out[t * h + k] * mod[h * 2 + k]
-        if n_cond > 0:
-            var s_n2 = _layer_norm_rows(s, n_tok, h)
-            var cross_out = _cross_attention(
-                s_n2, n_tok, cond_tokens, n_cond, h, cfg.num_heads, cfg.qk_norm,
-                blk.cross_q, blk.cross_kv, blk.cross_proj,
-            )
-            for i in range(len(s)):
-                s[i] += cross_out[i]
-        var s_n3 = _layer_norm_rows(s, n_tok, h)
-        for t in range(n_tok):
-            for k in range(h):
-                s_n3[t * h + k] = s_n3[t * h + k] * (Float32(1.0) + mod[h * 4 + k]) + mod[h * 3 + k]
-        var mlp_o = runner.linear_gelu_linear_rows(s_n3, n_tok, blk.mlp_fc1, blk.mlp_fc2, base_k + 2, base_k + 3)
-        for t in range(n_tok):
-            for k in range(h):
-                s[t * h + k] += mlp_o[t * h + k] * mod[h * 5 + k]
-        if layer < cfg.depth // 2:
-            skips.append(s.copy())
+            var cat = runner.rt.concat_cols_dev(s, sk)
+            runner.rt.release_act(s)
+            runner.rt.release_act(sk)
+            var cat_n = runner.rt.layer_norm_dev(cat)
+            runner.rt.release_act(cat)
+            s = runner.linear_act(cat_n, blk.skip_linear, base_k + 0)
+            runner.rt.release_act(cat_n)
 
+        var mod = runner.linear_act(t_silu, blk.adaln, base_k + 1)
+
+        # 1. Fused adaLN-Zero + Windowed Self-Attention (QK-norm on device) + Gated Residual
+        var s_n1 = runner.rt.adaln_zero_dev(s, mod, shift_idx=0, scale_idx=1, per_row_mod=False)
+        var qkv = runner.linear_act(s_n1, blk.qkv, base_k + 4)
+        runner.rt.release_act(s_n1)
+        var att_raw = (
+            runner.rt.rope_qk_norm_window_attn_dev(qkv, cfg.num_heads, cfg.qk_norm, win0.fwd_indices, win0.window_starts, win0.window_lens, pkey0)
+            if (layer % 2) == 0
+            else runner.rt.rope_qk_norm_window_attn_dev(qkv, cfg.num_heads, cfg.qk_norm, win1.fwd_indices, win1.window_starts, win1.window_lens, pkey1)
+        )
+        runner.rt.release_act(qkv)
+        var att_out = runner.linear_act(att_raw, blk.proj, base_k + 5)
+        runner.rt.release_act(att_raw)
+        runner.rt.gated_res_add_dev(s, att_out, mod, gate_idx=2, per_row_mod=False)
+        runner.rt.release_act(att_out)
+
+        # 2. Device-Resident Cross-Attention
+        if n_cond > 0:
+            var s_n2 = runner.rt.layer_norm_dev(s)
+            var cq = runner.linear_act(s_n2, blk.cross_q, base_k + 6)
+            runner.rt.release_act(s_n2)
+            var ckv = runner.linear_act(cond_dev, blk.cross_kv, base_k + 7)
+            var ca_raw = runner.rt.cross_attn_dev(cq, ckv, cfg.num_heads, cfg.qk_norm)
+            runner.rt.release_act(cq)
+            runner.rt.release_act(ckv)
+            var ca_out = runner.linear_act(ca_raw, blk.cross_proj, base_k + 8)
+            runner.rt.release_act(ca_raw)
+            runner.rt.res_add_dev(s, ca_out)
+            runner.rt.release_act(ca_out)
+
+        # 3. Fused adaLN-Zero + GELU MLP + Gated Residual
+        var s_n3 = runner.rt.adaln_zero_dev(s, mod, shift_idx=3, scale_idx=4, per_row_mod=False)
+        var mlp_o = runner.linear_gelu_linear_act(s_n3, blk.mlp_fc1, blk.mlp_fc2, base_k + 2, base_k + 3)
+        runner.rt.release_act(s_n3)
+        runner.rt.gated_res_add_dev(s, mlp_o, mod, gate_idx=5, per_row_mod=False)
+        runner.rt.release_act(mlp_o)
+        runner.rt.release_act(mod)
+
+        if layer < cfg.depth // 2:
+            skips.append(runner.rt.clone_act(s))
+
+    runner.rt.release_act(t_silu)
+    if n_cond > 0:
+        runner.rt.release_act(cond_dev)
+    while len(skips) > 0:
+        var sk_rem = skips.pop()
+        runner.rt.release_act(sk_rem)
+
+    # PixelAttentionDecoder: view x_dev as [n_vox, in_channels] (zero copy!)
     var n_vox = n_tok * p3
-    var px = runner.linear_rows(x_latents, n_vox, weights.dec_in, 8001)
-    var s_silu = List[Float32](capacity=n_tok * h)
-    for i in range(len(s)):
-        s_silu.append(_silu(s[i]))
+    x_dev.rows = n_vox
+    x_dev.cols = cfg.in_channels
+    var px = runner.linear_act(x_dev, weights.dec_in, 8001)
+    runner.rt.release_act(x_dev)
+
+    var s_silu = runner.rt.silu_dev(s)
+    runner.rt.release_act(s)
+
     for bi in range(len(weights.dec_blocks)):
         ref pb = weights.dec_blocks[bi]
         var dk = 9000 + bi * 16
-        var pmod = runner.linear_rows(s_silu, n_tok, pb.adaln, dk + 0)
-        var px_n1 = _layer_norm_rows(px, n_vox, dh)
-        var mod_flat = List[Float32](length=n_vox * dh, fill=Float32(0.0))
-        var stride_t = p3 * 6 * dh
-        for t in range(n_tok):
-            for vp in range(p3):
-                var m_base = t * stride_t + vp * 6 * dh
-                var v_base = (t * p3 + vp) * dh
-                for k in range(dh):
-                    mod_flat[v_base + k] = px_n1[v_base + k] * (Float32(1.0) + pmod[m_base + dh + k]) + pmod[m_base + k]
-        var compact = runner.linear_rows(mod_flat, n_tok, pb.compact_proj, dk + 1)
-        var att_c = (
-            _windowed_self_attention(compact, n_tok, h, cfg.num_heads, cfg.qk_norm, pb.qkv, pb.proj, win0)
-            if (bi % 2) == 0
-            else _windowed_self_attention(compact, n_tok, h, cfg.num_heads, cfg.qk_norm, pb.qkv, pb.proj, win1)
-        )
-        var unproj = runner.linear_rows(att_c, n_tok, pb.compact_unproj, dk + 2)
-        for t in range(n_tok):
-            for vp in range(p3):
-                var m_base = t * stride_t + vp * 6 * dh
-                var v_base = (t * p3 + vp) * dh
-                for k in range(dh):
-                    px[v_base + k] += unproj[v_base + k] * pmod[m_base + dh * 2 + k]
-        var px_n2 = _layer_norm_rows(px, n_vox, dh)
-        for t in range(n_tok):
-            for vp in range(p3):
-                var m_base = t * stride_t + vp * 6 * dh
-                var v_base = (t * p3 + vp) * dh
-                for k in range(dh):
-                    px_n2[v_base + k] = px_n2[v_base + k] * (Float32(1.0) + pmod[m_base + dh * 4 + k]) + pmod[m_base + dh * 3 + k]
-        var pm_o = runner.linear_gelu_linear_rows(px_n2, n_vox, pb.mlp_fc1, pb.mlp_fc2, dk + 3, dk + 4)
-        for t in range(n_tok):
-            for vp in range(p3):
-                var m_base = t * stride_t + vp * 6 * dh
-                var v_base = (t * p3 + vp) * dh
-                for k in range(dh):
-                    px[v_base + k] += pm_o[v_base + k] * pmod[m_base + dh * 5 + k]
+        var pmod = runner.linear_act(s_silu, pb.adaln, dk + 0)
+        # Reinterpret [n_tok, p3 * 6 * dh] as [n_vox, 6 * dh] (zero copy!)
+        pmod.rows = n_vox
+        pmod.cols = 6 * dh
 
-    var final_in = _layer_norm_rows(px, n_vox, dh)
-    var sdf_out = runner.linear_rows(final_in, n_vox, weights.dec_out, 8002)
-    for i in range(len(sdf_out)):
-        sdf_out[i] = max(Float32(-1.0), min(Float32(1.0), sdf_out[i]))
+        var mod_flat = runner.rt.adaln_zero_dev(px, pmod, shift_idx=0, scale_idx=1, per_row_mod=True)
+        # Reinterpret [n_vox, dh] as [n_tok, p3 * dh] (zero copy!)
+        mod_flat.rows = n_tok
+        mod_flat.cols = p3 * dh
+        var compact = runner.linear_act(mod_flat, pb.compact_proj, dk + 1)
+        runner.rt.release_act(mod_flat)
+
+        var pqkv = runner.linear_act(compact, pb.qkv, dk + 5)
+        runner.rt.release_act(compact)
+        var att_raw = (
+            runner.rt.rope_qk_norm_window_attn_dev(pqkv, cfg.num_heads, cfg.qk_norm, win0.fwd_indices, win0.window_starts, win0.window_lens, pkey0)
+            if (bi % 2) == 0
+            else runner.rt.rope_qk_norm_window_attn_dev(pqkv, cfg.num_heads, cfg.qk_norm, win1.fwd_indices, win1.window_starts, win1.window_lens, pkey1)
+        )
+        runner.rt.release_act(pqkv)
+        var att_c = runner.linear_act(att_raw, pb.proj, dk + 6)
+        runner.rt.release_act(att_raw)
+        var unproj = runner.linear_act(att_c, pb.compact_unproj, dk + 2)
+        runner.rt.release_act(att_c)
+        unproj.rows = n_vox
+        unproj.cols = dh
+        runner.rt.gated_res_add_dev(px, unproj, pmod, gate_idx=2, per_row_mod=True)
+        runner.rt.release_act(unproj)
+
+        var px_n2 = runner.rt.adaln_zero_dev(px, pmod, shift_idx=3, scale_idx=4, per_row_mod=True)
+        var pm_o = runner.linear_gelu_linear_act(px_n2, pb.mlp_fc1, pb.mlp_fc2, dk + 3, dk + 4)
+        runner.rt.release_act(px_n2)
+        runner.rt.gated_res_add_dev(px, pm_o, pmod, gate_idx=5, per_row_mod=True)
+        runner.rt.release_act(pm_o)
+        runner.rt.release_act(pmod)
+
+    runner.rt.release_act(s_silu)
+    var final_in = runner.rt.layer_norm_dev(px)
+    runner.rt.release_act(px)
+    var sdf_dev = runner.linear_act(final_in, weights.dec_out, 8002)
+    runner.rt.release_act(final_in)
+    runner.rt.clamp_dev(sdf_dev, Float32(-1.0), Float32(1.0))
+
+    # Single device -> host download at end of full DiT + Decoder forward pass.
+    var sdf_out = runner.rt.download_f32(sdf_dev)
+    runner.rt.release_act(sdf_dev)
+    runner._sync_stats()
     return sdf_out^
 
 

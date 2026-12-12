@@ -631,29 +631,106 @@ struct ConstraintGraph(Copyable, Movable):
         return (colors^, used)
 
 
+@fieldwise_init
+struct CcdToiEvent(Copyable, ImplicitlyCopyable, Movable):
+    """Time-of-impact CCD event stored in a per-island TOI min-heap."""
+    var toi: Float32
+    var mover_slot: Int
+    var obstacle_slot: Int
+    var point_x: Float32
+    var point_y: Float32
+    var point_z: Float32
+    var normal_x: Float32
+    var normal_y: Float32
+    var normal_z: Float32
+    var target_dx: Float32
+    var target_dy: Float32
+    var target_dz: Float32
+    var angular: Bool
+
+    @always_inline
+    def precedes(self, other: Self) -> Bool:
+        if self.toi != other.toi:
+            return self.toi < other.toi
+        if self.mover_slot != other.mover_slot:
+            return self.mover_slot < other.mover_slot
+        return self.obstacle_slot < other.obstacle_slot
+
+
 struct SolverIslandSlice(Copyable, Movable):
     """A single disjoint connected component of dynamic solver bodies, contact manifolds,
-    standard joints, and SixDofMotorJoints that can run all substeps lock-free in cache."""
+    standard joints, SixDofMotorJoints, and TOI-sorted CCD events that can run lock-free."""
     var bodies: List[Int]
     var manifolds: List[Int]
     var joint_rows: List[Int]
     var s6_entries: List[Int]
+    var ccd_toi_events: List[CcdToiEvent]
 
     def __init__(out self):
         self.bodies = List[Int]()
         self.manifolds = List[Int]()
         self.joint_rows = List[Int]()
         self.s6_entries = List[Int]()
+        self.ccd_toi_events = List[CcdToiEvent]()
+
+    def push_ccd_event(mut self, ev: CcdToiEvent):
+        """Inserts `ev` into this island's binary min-heap ordered by earliest `(toi, mover, obstacle)`."""
+        var idx = len(self.ccd_toi_events)
+        self.ccd_toi_events.append(ev)
+        while idx > 0:
+            var parent = (idx - 1) >> 1
+            if self.ccd_toi_events[idx].precedes(self.ccd_toi_events[parent]):
+                var tmp = self.ccd_toi_events[parent]
+                self.ccd_toi_events[parent] = self.ccd_toi_events[idx]
+                self.ccd_toi_events[idx] = tmp
+                idx = parent
+            else:
+                break
+
+    def pop_min_ccd_event(mut self) -> CcdToiEvent:
+        """Pops and returns the earliest TOI CCD event from this island's min-heap."""
+        var n = len(self.ccd_toi_events)
+        var top = self.ccd_toi_events[0]
+        var last = self.ccd_toi_events.pop()
+        n -= 1
+        if n > 0:
+            self.ccd_toi_events[0] = last
+            var idx = 0
+            while True:
+                var left = (idx << 1) + 1
+                var right = left + 1
+                var smallest = idx
+                if left < n and self.ccd_toi_events[left].precedes(self.ccd_toi_events[smallest]):
+                    smallest = left
+                if right < n and self.ccd_toi_events[right].precedes(self.ccd_toi_events[smallest]):
+                    smallest = right
+                if smallest == idx:
+                    break
+                var tmp = self.ccd_toi_events[idx]
+                self.ccd_toi_events[idx] = self.ccd_toi_events[smallest]
+                self.ccd_toi_events[smallest] = tmp
+                idx = smallest
+        return top
 
 
 struct SolverIslandPartition(Copyable, Movable):
-    """Disjoint island partition built over active solver bodies and constraints."""
+    """Disjoint island partition built over active solver bodies, constraints, and TOI CCD events."""
     var islands: List[SolverIslandSlice]
     var body_to_island: List[Int]
 
     def __init__(out self):
         self.islands = List[SolverIslandSlice]()
         self.body_to_island = List[Int]()
+
+    def push_ccd_event(mut self, ev: CcdToiEvent):
+        """Routes a CCD TOI event into the owning body's island min-heap."""
+        var isl = -1
+        if ev.mover_slot >= 0 and ev.mover_slot < len(self.body_to_island):
+            isl = self.body_to_island[ev.mover_slot]
+        if isl < 0 and ev.obstacle_slot >= 0 and ev.obstacle_slot < len(self.body_to_island):
+            isl = self.body_to_island[ev.obstacle_slot]
+        if isl >= 0 and isl < len(self.islands):
+            self.islands[isl].push_ccd_event(ev)
 
 
 def _uf_find(mut parent: List[Int], x_in: Int) -> Int:

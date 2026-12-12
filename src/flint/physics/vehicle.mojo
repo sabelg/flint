@@ -20,7 +20,7 @@ from flint.physics.tires import PacejkaTire, PacejkaParams
 from flint.physics.bvh import Bvh8MeshCollider
 
 comptime VEHICLE_BLOB_TAG: UInt32 = fourcc("VHCL")
-comptime VEHICLE_BLOB_VERSION: Int = 3
+comptime VEHICLE_BLOB_VERSION: Int = 4
 
 
 @fieldwise_init
@@ -36,6 +36,9 @@ struct WheelConfig(Copyable, ImplicitlyCopyable, Movable):
     var steered: Bool                # Does this wheel steer?
     var driven: Bool                 # Does this wheel receive drive torque?
     var brake_factor: Float32        # Proportion of brake torque
+    var static_camber_rad: Float32   # Static wheel camber angle (rad; negative leans top inward)
+    var static_toe_rad: Float32      # Static wheel toe angle (rad; positive toes right)
+    var camber_gain_rad_per_m: Float32  # Dynamic negative camber gain per meter of compression
 
     def __init__(out self):
         self.offset = Vec3(0, 0, 0)
@@ -49,6 +52,9 @@ struct WheelConfig(Copyable, ImplicitlyCopyable, Movable):
         self.steered = False
         self.driven = False
         self.brake_factor = 0.5
+        self.static_camber_rad = 0.0
+        self.static_toe_rad = 0.0
+        self.camber_gain_rad_per_m = 0.0
 
 
 @fieldwise_init
@@ -956,6 +962,30 @@ struct VehicleChassis(Copyable, Movable):
                     if (yaw_err > Float32(0.0) and x_off < Float32(-0.1)) or (yaw_err < Float32(0.0) and x_off > Float32(0.1)):
                         esc_wheel_brake[wi] = esc_t
 
+        # 5b. Two-wheel motorcycle active lean stabilization (PD roll torque toward equilibrium cornering lean)
+        var is_motorcycle = (
+            num_wheels == 2
+            and abs(self.wheels[0].offset.x) < Float32(0.15)
+            and abs(self.wheels[1].offset.x) < Float32(0.15)
+        )
+        var bike_lean_rad = Float32(0.0)
+        if is_motorcycle:
+            # Measure current chassis roll angle about forward axis relative to world +Y
+            var world_up = Vec3(0.0, 1.0, 0.0)
+            bike_lean_rad = det_atan2(right.dot(world_up), max(Float32(0.1), up.dot(world_up)))
+            var wb_m = max(Float32(0.8), abs(self.wheels[0].offset.z - self.wheels[1].offset.z))
+            var steer_f = self.wheel_states[0].steer_angle if self.wheels[0].steered else self.wheel_states[1].steer_angle
+            var spd_m = Float32(max(-60.0, min(60.0, fwd_speed64)))
+            var lat_a = (spd_m * spd_m) * (det_sin(steer_f) / max(Float32(0.25), det_cos(steer_f))) / wb_m
+            var target_lean = max(Float32(-0.78), min(Float32(0.78), det_atan2(lat_a, max(Float32(1.0), gravity_y))))
+            var roll_rate = self.angular_vel.dot(fwd)
+            var lean_kp = max(Float32(600.0), self.mass * Float32(8.5))
+            var lean_kd = max(Float32(120.0), self.mass * Float32(1.8))
+            var tau_lean = lean_kp * (target_lean - bike_lean_rad) - lean_kd * roll_rate
+            tt_x64 += Float64(fwd.x) * Float64(tau_lean)
+            tt_y64 += Float64(fwd.y) * Float64(tau_lean)
+            tt_z64 += Float64(fwd.z) * Float64(tau_lean)
+
         # 6. Tire traction via bristle-coupled Pacejka combined slip, torque-modulated ABS/ESC & gyroscopics
         var brake_clamped = max(Float32(0.0), min(Float32(1.0), brake))
         var max_brake_torque = brake_clamped * Float32(4200.0)
@@ -981,7 +1011,8 @@ struct VehicleChassis(Copyable, Movable):
             var pv_y64 = lv_y64 + (Float64(self.angular_vel.z) * arm_x64 - Float64(self.angular_vel.x) * arm_z64) - gv_y64
             var pv_z64 = lv_z64 + (Float64(self.angular_vel.x) * arm_y64 - Float64(self.angular_vel.y) * arm_x64) - gv_z64
 
-            var sa = self.wheel_states[i].steer_angle
+            # Thread per-wheel static toe into steering angle and static camber + compression camber gain into Pacejka
+            var sa = self.wheel_states[i].steer_angle + cfg.static_toe_rad
             var c_sa = det_cos(sa)
             var s_sa = det_sin(sa)
             var steer_fwd = fwd * c_sa + right * s_sa
@@ -989,6 +1020,14 @@ struct VehicleChassis(Copyable, Movable):
             if wheel_fwd.length_squared() < Float32(0.25):
                 wheel_fwd = steer_fwd.normalized()
             var wheel_lat = n_contact.cross(wheel_fwd).normalized()
+
+            var side_sign = Float32(-1.0) if cfg.offset.x < Float32(0.0) else Float32(1.0)
+            var eff_camber = (
+                self.camber_rad
+                + cfg.static_camber_rad * side_sign
+                + cfg.camber_gain_rad_per_m * self.wheel_states[i].compression * side_sign
+                + (bike_lean_rad if is_motorcycle else Float32(0.0))
+            )
 
             var v_long64 = pv_x64 * Float64(wheel_fwd.x) + pv_y64 * Float64(wheel_fwd.y) + pv_z64 * Float64(wheel_fwd.z)
             var v_lat64 = pv_x64 * Float64(wheel_lat.x) + pv_y64 * Float64(wheel_lat.y) + pv_z64 * Float64(wheel_lat.z)
@@ -1018,6 +1057,7 @@ struct VehicleChassis(Copyable, Movable):
                 dt,
                 self.wheel_states[i].bristle_x,
                 self.wheel_states[i].bristle_y,
+                eff_camber,
             )
             var fx = forces[0] if isfinite(forces[0]) else Float32(0)
             var fy = forces[1] if isfinite(forces[1]) else Float32(0)
@@ -1258,6 +1298,11 @@ struct VehicleChassis(Copyable, Movable):
         w.boolean(self.esc_enabled)
         w.f32(self.esc_yaw_gain)
         w.f32(self.camber_rad)
+        # v4 extension: per-wheel static camber, toe, and compression camber gain
+        for i in range(len(self.wheels)):
+            w.f32(self.wheels[i].static_camber_rad)
+            w.f32(self.wheels[i].static_toe_rad)
+            w.f32(self.wheels[i].camber_gain_rad_per_m)
         w.end()
 
     def deserialize(mut self, mut r: BlobReader) raises:
@@ -1383,4 +1428,9 @@ struct VehicleChassis(Copyable, Movable):
             self.esc_enabled = r.boolean()
             self.esc_yaw_gain = r.f32()
             self.camber_rad = r.f32()
+        if ver >= 4:
+            for i in range(len(self.wheels)):
+                self.wheels[i].static_camber_rad = r.f32()
+                self.wheels[i].static_toe_rad = r.f32()
+                self.wheels[i].camber_gain_rad_per_m = r.f32()
         r.leave()

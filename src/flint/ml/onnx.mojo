@@ -492,6 +492,7 @@ struct OnnxModel(Movable):
     # GPU residency: with a GPU, products / attention / element-wise / LayerNorm results stay in
     # pooled device buffers (`dslot`); the host copy is filled only when a CPU op reads it.
     var keep_on_gpu: Bool
+    var use_tensor_cores: Bool
     var resident: Bool
     var dslot: List[Int]
     var host_ok: List[Bool]
@@ -523,6 +524,7 @@ struct OnnxModel(Movable):
         self.fuse_scale = List[Float32]()
         self.fuse_w = List[Int]()
         self.keep_on_gpu = True
+        self.use_tensor_cores = False
         self.resident = False
         self.dslot = List[Int]()
         self.host_ok = List[Bool]()
@@ -1273,13 +1275,26 @@ struct OnnxModel(Movable):
                 self.gpu.value().matmul_compact(w_dt, x.fptr(), widx, out.fptr(), m, kk, n, False)
                 return out^
             var widx = self.gpu.value().weight(wid * 4, w.fptr(), kk, n, False)
+            var use_tc = self.use_tensor_cores or (m >= 16 and kk >= 16 and n >= 16)
             if self.resident:
                 var pa = self._dev(xi)
                 var outd = self._dev_out(s^)
-                self.gpu.value().matmul_dev(pa, widx, self._pend_ptr(), 0, 0, m, kk, n)
+                if use_tc:
+                    self.gpu.value().matmul_tc_dev[False](pa, self.gpu.value().wptr(widx), self._pend_ptr(), self._pend_ptr(), False, m, kk, n)
+                else:
+                    self.gpu.value().matmul_dev(pa, widx, self._pend_ptr(), 0, 0, m, kk, n)
                 return outd^
             var out = Tensor.zeros(s^)
-            self.gpu.value().matmul(x.fptr(), widx, out.fptr(), 0, 0, m, kk, n)
+            if use_tc:
+                var sa = self.gpu.value().alloc(m * kk)
+                var sc = self.gpu.value().alloc(m * n)
+                self.gpu.value().upload(sa, x.fptr(), m * kk)
+                self.gpu.value().matmul_tc_dev[False](self.gpu.value().ptr(sa), self.gpu.value().wptr(widx), self.gpu.value().ptr(sc), self.gpu.value().ptr(sc), False, m, kk, n)
+                self.gpu.value().download(sc, out.fptr(), m * n)
+                self.gpu.value().release(sc)
+                self.gpu.value().release(sa)
+            else:
+                self.gpu.value().matmul(x.fptr(), widx, out.fptr(), 0, 0, m, kk, n)
             return out^
         if node.op == OP_GEMM:
             if x.rank() != 2 or w.rank() != 2:
@@ -1327,13 +1342,26 @@ struct OnnxModel(Movable):
                 self.gpu.value().matmul_compact(w_dt, x.fptr(), widx, out.fptr(), m, kk, n, tb, bias, bias_key)
                 return out^
             var widx = self.gpu.value().weight(wid * 4 + (1 if tb else 0), w.fptr(), w.shape[0], w.shape[1], tb)
+            var use_tc = self.use_tensor_cores or (m >= 16 and kk >= 16 and n >= 16)
             if self.resident:
                 var pa = self._dev(xi)
                 var outd = self._dev_out([m, n])
-                self.gpu.value().matmul_dev(pa, widx, self._pend_ptr(), bias, bias_key, m, kk, n)
+                if use_tc:
+                    self.gpu.value().matmul_tc_dev_w(pa, widx, self._pend_ptr(), bias, bias_key, m, kk, n)
+                else:
+                    self.gpu.value().matmul_dev(pa, widx, self._pend_ptr(), bias, bias_key, m, kk, n)
                 return outd^
             var out = Tensor.zeros([m, n])
-            self.gpu.value().matmul(x.fptr(), widx, out.fptr(), bias, bias_key, m, kk, n)
+            if use_tc:
+                var sa = self.gpu.value().alloc(m * kk)
+                var sc = self.gpu.value().alloc(m * n)
+                self.gpu.value().upload(sa, x.fptr(), m * kk)
+                self.gpu.value().matmul_tc_dev_w(self.gpu.value().ptr(sa), widx, self.gpu.value().ptr(sc), bias, bias_key, m, kk, n)
+                self.gpu.value().download(sc, out.fptr(), m * n)
+                self.gpu.value().release(sc)
+                self.gpu.value().release(sa)
+            else:
+                self.gpu.value().matmul(x.fptr(), widx, out.fptr(), bias, bias_key, m, kk, n)
             return out^
         # Conv1d: im2col^T [t, cin*kw] @ W^T [cin*kw, cout] (supports F32 and compact F16/BF16/INT8!)
         if x.rank() != 3 or w.rank() != 3 or node.attr_i("group", 1) != 1:
@@ -1394,6 +1422,9 @@ struct OnnxModel(Movable):
         var out = Tensor.zeros([batch, cout, t_out])
         var col = List[Float32](length=t_out * j, fill=0.0)
         var tmp = List[Float32](length=t_out * cout, fill=0.0)
+        var use_tc_conv = self.use_tensor_cores or (t_out >= 16 and j >= 16 and cout >= 16)
+        var s_col = self.gpu.value().alloc(t_out * j) if (not w_compact and use_tc_conv) else -1
+        var s_tmp = self.gpu.value().alloc(t_out * cout) if (not w_compact and use_tc_conv) else -1
         for b in range(batch):
             for t in range(t_out):
                 for ci in range(cin):
@@ -1402,12 +1433,26 @@ struct OnnxModel(Movable):
                         col[t * j + ci * kw + q] = x.fget((b * cin + ci) * t_in + src) if src >= 0 and src < t_in else 0
             if w_compact:
                 self.gpu.value().matmul_compact(w_dt, Int(col.unsafe_ptr()), widx, Int(tmp.unsafe_ptr()), t_out, j, cout, True, bias, bias_key)
+            elif use_tc_conv:
+                self.gpu.value().upload(s_col, Int(col.unsafe_ptr()), t_out * j)
+                self.gpu.value().matmul_tc_dev_w(
+                    self.gpu.value().ptr(s_col), widx, self.gpu.value().ptr(s_tmp), bias, bias_key, t_out, j, cout
+                )
+                self.gpu.value().download(s_tmp, Int(tmp.unsafe_ptr()), t_out * cout)
             else:
                 self.gpu.value().matmul(Int(col.unsafe_ptr()), widx, Int(tmp.unsafe_ptr()), bias, bias_key, t_out, j, cout)
             for co in range(cout):
                 for t in range(t_out):
                     out.f[(b * cout + co) * t_out + t] = tmp[t * cout + co]
+        if s_tmp >= 0:
+            self.gpu.value().release(s_tmp)
+        if s_col >= 0:
+            self.gpu.value().release(s_col)
         return out^
+
+    def enable_tensor_cores(mut self, enable: Bool = True):
+        """Force BF16 Tensor-Core `matmul_tc_dev` routing for all GPU MatMul/Gemm/Conv1d nodes."""
+        self.use_tensor_cores = enable
 
     def input_names(self) -> List[String]:
         var out = List[String]()
