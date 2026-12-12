@@ -92,7 +92,7 @@ struct _VirtualSimCore(Movable):
     var inboxes: List[_SimInbox]
     var pool: List[_SimPacket]
     var free_slots: List[Int]
-    var flight_heap: MinHeap
+    var flight_heap: MinHeap[]
 
     var packets_submitted: Int
     var packets_delivered: Int
@@ -126,7 +126,7 @@ struct _VirtualSimCore(Movable):
         self.inboxes = List[_SimInbox]()
         self.pool = List[_SimPacket]()
         self.free_slots = List[Int]()
-        self.flight_heap = MinHeap()
+        self.flight_heap = MinHeap[]()
 
         self.packets_submitted = 0
         self.packets_delivered = 0

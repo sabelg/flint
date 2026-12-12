@@ -128,21 +128,21 @@ def _pbr_blend_row_worker(ctx_addr: Int, y: Int):
     var f = ctx[].f
     var c = ctx[].c
 
-    var a_alb = UnsafePointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_albedo)
-    var a_h = UnsafePointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_heights)
-    var a_orm = UnsafePointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_orm)
-    var a_aux = UnsafePointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_aux)
-    var b_alb = UnsafePointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].b_albedo)
-    var b_h = UnsafePointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].b_heights)
-    var b_orm = UnsafePointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].b_orm)
+    var a_alb = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_albedo)
+    var a_h = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_heights)
+    var a_orm = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_orm)
+    var a_aux = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_aux)
+    var b_alb = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].b_albedo)
+    var b_h = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].b_heights)
+    var b_orm = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].b_orm)
 
-    var out_alb = UnsafePointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo)
-    var out_ah = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo_heights)
-    var out_h = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_heights)
-    var out_r = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_roughs)
-    var out_m = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_metals)
-    var out_mask = UnsafePointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_mask)
-    var row_sums = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].row_wb_sums)
+    var out_alb = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo)
+    var out_ah = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo_heights)
+    var out_h = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_heights)
+    var out_r = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_roughs)
+    var out_m = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_metals)
+    var out_mask = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_mask)
+    var row_sums = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].row_wb_sums)
 
     var by = (y * bh) // max(1, h)
     if by >= bh:
@@ -155,13 +155,13 @@ def _pbr_blend_row_worker(ctx_addr: Int, y: Int):
         var ia = y * w + x
         var ib = by * bw + bx
 
-        var col_a = _unpack_rgb01(a_alb[ia])
-        var col_b = _unpack_rgb01(b_alb[ib])
-        var ha = a_h[ia]
-        var hb = b_h[ib]
+        var col_a = _unpack_rgb01(a_alb[unsafe_offset=ia])
+        var col_b = _unpack_rgb01(b_alb[unsafe_offset=ib])
+        var ha = a_h[unsafe_offset=ia]
+        var hb = b_h[unsafe_offset=ib]
 
-        var orm_a = a_orm[ia]
-        var orm_b = b_orm[ib]
+        var orm_a = a_orm[unsafe_offset=ia]
+        var orm_b = b_orm[unsafe_offset=ib]
         var ra = Float32((orm_a >> UInt32(8)) & UInt32(0xFF)) / Float32(255.0)
         var rb = Float32((orm_b >> UInt32(8)) & UInt32(0xFF)) / Float32(255.0)
         var ma = Float32(orm_a & UInt32(0xFF)) / Float32(255.0)
@@ -176,7 +176,7 @@ def _pbr_blend_row_worker(ctx_addr: Int, y: Int):
             wb = f
         elif mode == PBR_BLEND_CAVITY:
             # Cavity infill: B fills low crevices of A first as factor rises.
-            var cav_a = Float32(a_aux[ia] & UInt32(0xFF)) / Float32(255.0)
+            var cav_a = Float32(a_aux[unsafe_offset=ia] & UInt32(0xFF)) / Float32(255.0)
             var depth_score = (Float32(1.0) - cav_a) * Float32(0.65) + (Float32(1.0) - ha) * Float32(0.35)
             var thresh = Float32(1.0) - f
             wb = _clamp01((depth_score - thresh + c * Float32(0.5)) / c)
@@ -199,21 +199,21 @@ def _pbr_blend_row_worker(ctx_addr: Int, y: Int):
         var r_out = _clamp01(ra * wa + rb * wb)
         var m_out = _clamp01(ma * wa + mb * wb)
 
-        out_alb[ia] = _pack_argb(
+        out_alb[unsafe_offset=ia] = _pack_argb(
             255,
             Int(_clamp01(col.x) * Float32(255.0) + Float32(0.5)),
             Int(_clamp01(col.y) * Float32(255.0) + Float32(0.5)),
             Int(_clamp01(col.z) * Float32(255.0) + Float32(0.5)),
         )
-        out_ah[ia] = h_out
-        out_h[ia] = h_out
-        out_r[ia] = r_out
-        out_m[ia] = m_out
+        out_ah[unsafe_offset=ia] = h_out
+        out_h[unsafe_offset=ia] = h_out
+        out_r[unsafe_offset=ia] = r_out
+        out_m[unsafe_offset=ia] = m_out
 
         var g = Int(wb * Float32(255.0) + Float32(0.5))
-        out_mask[ia] = _pack_argb(255, g, g, g)
+        out_mask[unsafe_offset=ia] = _pack_argb(255, g, g, g)
         row_acc += wb
-    row_sums[y] = row_acc
+    row_sums[unsafe_offset=y] = row_acc
 
 
 def blend_pbr_materials(

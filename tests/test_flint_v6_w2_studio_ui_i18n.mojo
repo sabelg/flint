@@ -28,6 +28,7 @@ from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, RenderCameraP
 from flint.net.coop_oplog import (
     ACTOR_HUMAN,
     EDLT_OP_DESPAWN,
+    OP_CAP_ALL,
     EDLT_OP_ENV_PATCH,
     EDLT_OP_PATCH_MATERIAL,
     EDLT_OP_PATCH_META,
@@ -628,6 +629,8 @@ def test_pillar2_studio_shell_lsp_pty_curves_coop() raises:
     var world_b = World()
     var bridge_a = StudioCoopBridge(UInt16(1), ACTOR_HUMAN)
     var bridge_b = StudioCoopBridge(UInt16(2), ACTOR_HUMAN)
+    bridge_b.oplog.grant_peer_caps(UInt16(1), OP_CAP_ALL)
+    bridge_a.oplog.grant_peer_caps(UInt16(2), OP_CAP_ALL)
     var undo_a = List[EditorTransaction]()
 
     var parent_a = world_a.spawn()

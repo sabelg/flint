@@ -1796,6 +1796,8 @@ def _fit_batched_gpu(
             l.z,
             cfg.light_intensity,
             cfg.ambient,
+            cfg.sh9_ibl_weight,
+            cfg.gram_loss_weight,
             grid_dim=ns,
             block_dim=_GPU_GRAD_BLOCK,
         )

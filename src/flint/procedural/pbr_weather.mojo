@@ -166,18 +166,18 @@ def _pbr_weather_row_worker(ctx_addr: Int, y: Int):
     var w_dust = ctx[].w_dust
     var seed = ctx[].seed
 
-    var src_alb = UnsafePointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].src_albedo)
-    var src_h = UnsafePointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].src_heights)
-    var src_orm = UnsafePointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].src_orm)
-    var src_aux = UnsafePointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].src_aux)
+    var src_alb = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].src_albedo)
+    var src_h = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].src_heights)
+    var src_orm = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].src_orm)
+    var src_aux = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].src_aux)
 
-    var out_alb = UnsafePointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo)
-    var out_ah = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo_heights)
-    var out_h = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_heights)
-    var out_r = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_roughs)
-    var out_m = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_metals)
-    var out_mask = UnsafePointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_mask)
-    var rstats = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].row_stats)
+    var out_alb = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo)
+    var out_ah = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo_heights)
+    var out_h = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_heights)
+    var out_r = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_roughs)
+    var out_m = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_metals)
+    var out_mask = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_mask)
+    var rstats = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].row_stats)
 
     var inv_w = Float32(1.0) / Float32(max(1, w))
     var inv_h = Float32(1.0) / Float32(max(1, h))
@@ -198,13 +198,13 @@ def _pbr_weather_row_worker(ctx_addr: Int, y: Int):
         var u = (Float32(x) + Float32(0.5)) * inv_w
         var idx = y * w + x
 
-        var col = _unpack_rgb01(src_alb[idx])
-        var h_val = src_h[idx]
-        var orm_px = src_orm[idx]
+        var col = _unpack_rgb01(src_alb[unsafe_offset=idx])
+        var h_val = src_h[unsafe_offset=idx]
+        var orm_px = src_orm[unsafe_offset=idx]
         var rough = Float32((orm_px >> UInt32(8)) & UInt32(0xFF)) / Float32(255.0)
         var met = Float32(orm_px & UInt32(0xFF)) / Float32(255.0)
 
-        var aux_px = src_aux[idx]
+        var aux_px = src_aux[unsafe_offset=idx]
         var curv = Float32((aux_px >> UInt32(8)) & UInt32(0xFF)) / Float32(255.0)
         var cavity = Float32(aux_px & UInt32(0xFF)) / Float32(255.0)
         var convex = _clamp01((curv - Float32(0.5)) * Float32(3.6))
@@ -266,19 +266,19 @@ def _pbr_weather_row_worker(ctx_addr: Int, y: Int):
             rough = _clamp01(rough * (Float32(1.0) - m_wet * Float32(0.78)) + target_r * (m_wet * Float32(0.78)))
             h_val = h_val * (Float32(1.0) - puddle * Float32(0.55)) + Float32(0.42) * (puddle * Float32(0.55))
 
-        out_alb[idx] = _pack_argb(
+        out_alb[unsafe_offset=idx] = _pack_argb(
             255,
             Int(_clamp01(col.x) * Float32(255.0) + Float32(0.5)),
             Int(_clamp01(col.y) * Float32(255.0) + Float32(0.5)),
             Int(_clamp01(col.z) * Float32(255.0) + Float32(0.5)),
         )
-        out_ah[idx] = h_val
-        out_h[idx] = h_val
-        out_r[idx] = rough
-        out_m[idx] = met
+        out_ah[unsafe_offset=idx] = h_val
+        out_h[unsafe_offset=idx] = h_val
+        out_r[unsafe_offset=idx] = rough
+        out_m[unsafe_offset=idx] = met
 
         var dr = max(m_dirt, m_rust)
-        out_mask[idx] = _pack_argb(
+        out_mask[unsafe_offset=idx] = _pack_argb(
             Int(m_moss * Float32(255.0) + Float32(0.5)),
             Int(m_wear * Float32(255.0) + Float32(0.5)),
             Int(dr * Float32(255.0) + Float32(0.5)),
@@ -289,10 +289,10 @@ def _pbr_weather_row_worker(ctx_addr: Int, y: Int):
         r_wet += m_wet
         r_moss += m_moss
 
-    rstats[y * 4] = r_wear
-    rstats[y * 4 + 1] = r_dr
-    rstats[y * 4 + 2] = r_wet
-    rstats[y * 4 + 3] = r_moss
+    rstats[unsafe_offset=y * 4] = r_wear
+    rstats[unsafe_offset=y * 4 + 1] = r_dr
+    rstats[unsafe_offset=y * 4 + 2] = r_wet
+    rstats[unsafe_offset=y * 4 + 3] = r_moss
 
 
 def apply_pbr_weathering(src: PeriodicPbrSet, params: PbrWeatherParams) -> WeatheredPbrResult:

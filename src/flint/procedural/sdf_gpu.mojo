@@ -21,7 +21,7 @@ Pure-Mojo 1.2 + MAX GPU procedural geometry & terrain simulation engine with zer
 
 from std.collections import Dict, List
 from std.math import abs, cos, floor, isfinite, max, min, sin, sqrt
-from std.memory import UnsafePointer, stack_allocation
+from std.memory import stack_allocation
 from std.utils import StaticTuple
 from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
@@ -910,10 +910,10 @@ def evaluate_and_contour_sdf_gpu(
     var sb_opt: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None
     if shared_verts_out:
         sb_opt = Pointer[SharedGpuBuffer, MutAnyOrigin](
-            unsafe_from_address=Int(UnsafePointer(to=shared_verts_out.value()))
+            unsafe_from_address=Int(Pointer(to=shared_verts_out.value()))
         )
     var desc = vol.extract_surface_zero_readback(sb_opt, None, None, True)
-    var mesh = vol.to_native_mesh(shared_verts_out)
+    var mesh = vol.to_native_mesh(sb_opt)
 
     res.active_bricks = vol.brick_count
     res.active_cells = len(mesh.positions) // 3
@@ -2203,7 +2203,7 @@ struct GpuSdfVolume(Movable):
             return (hi[0], hi[1], hi[2], hi[3], hi[4])
 
     def to_native_mesh(
-        self, shared_verts_out: Optional[SharedGpuBuffer] = None
+        self, shared_verts_out: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None
     ) raises -> NativeMesh:
         """Exports the compacted GPU sparse-brick surface into a compacted `NativeMesh`."""
         var mesh = NativeMesh()
@@ -2217,8 +2217,8 @@ struct GpuSdfVolume(Movable):
                 raw_indices.append(hi[k])
         var total_vfloats = self.brick_count * SDF_BRICK_CELLS * SDF_GPU_VERT_FLOATS
         var verts_host = List[Float32]()
-        if shared_verts_out and shared_verts_out.value().has_gpu_device_memory() and shared_verts_out.value().num_floats >= total_vfloats:
-            verts_host = shared_verts_out.value().read_host()
+        if shared_verts_out and shared_verts_out.value()[].has_gpu_device_memory() and shared_verts_out.value()[].num_floats >= total_vfloats:
+            verts_host = shared_verts_out.value()[].read_host()
         else:
             verts_host = List[Float32](capacity=total_vfloats)
             with self.d_verts.map_to_host() as hv:

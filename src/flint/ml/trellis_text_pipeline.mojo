@@ -132,9 +132,8 @@ def trellis_text_latent(
     var z = _structure(gpu, root, cond, neg, noise^, steps, verbose)
     var pool = JobPool()
     _ = pool.start(default_worker_count())
-    var coords = structure_coordinates(
-        TrellisStructureDecoder(root + "shared/ckpts/ss_dec_conv3d_16l8_fp16.safetensors").decode(pool, z), 64
-    )
+    var dec = TrellisStructureDecoder(root + "shared/ckpts/ss_dec_conv3d_16l8_fp16.safetensors")
+    var coords = structure_coordinates(dec.decode(pool, z), 64)
     var n = coords.shape[0]
     if n == 0:
         raise Error("TRELLIS found no occupied voxels for this prompt")

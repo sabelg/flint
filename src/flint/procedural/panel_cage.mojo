@@ -47,7 +47,7 @@ def panel_cage(mesh: TriangleSurface, uv: List[Vec2], angle_degrees: Float32) ra
             neighbors[i] = other
         else:
             first[key] = i
-    var queue = MinHeap()
+    var queue = MinHeap[]()
     var gate = cos(angle_degrees * Float32(0.01745329252))
     for i in range(len(neighbors)):
         var j = neighbors[i]

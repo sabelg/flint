@@ -102,12 +102,12 @@ struct TraversalIntent(SerializableComponent):
         t.buffer_sec = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "buffer_sec"), 0.0)))
         t.preferred_action = doc.integer(doc.object_get(node, "preferred_action"), PARKOUR_NONE)
         t.has_forward_hint = doc.boolean(doc.object_get(node, "has_forward_hint"), False)
-        var fn = doc.object_get(node, "forward_hint")
-        if fn >= 0 and doc.array_size(fn) >= 3:
+        var fn_node = doc.object_get(node, "forward_hint")
+        if fn_node >= 0 and doc.array_size(fn_node) >= 3:
             t.forward_hint = Vec3(
-                Float32(doc.number(doc.at(fn, 0), 0.0)),
-                Float32(doc.number(doc.at(fn, 1), 0.0)),
-                Float32(doc.number(doc.at(fn, 2), 0.0)),
+                Float32(doc.number(doc.at(fn_node, 0), 0.0)),
+                Float32(doc.number(doc.at(fn_node, 1), 0.0)),
+                Float32(doc.number(doc.at(fn_node, 2), 0.0)),
             )
         return t^
 
@@ -206,7 +206,7 @@ def _write_world_pose_to_local(mut world: World, e: Entity, world_pos: Vec3):
         if world.is_alive(par_e):
             var p_gt_opt = world.get_ptr[GlobalTransform](par_e)
             if p_gt_opt:
-                var pgt = p_gt_opt.value()[unsafe_offset=0]
+                ref pgt = p_gt_opt.value()[unsafe_offset=0]
                 var rel = pgt.rotation.conjugate().rotate(world_pos - pgt.translation)
                 var sx = pgt.scale.x if abs(pgt.scale.x) > Float32(1.0e-6) else Float32(1.0)
                 var sy = pgt.scale.y if abs(pgt.scale.y) > Float32(1.0e-6) else Float32(1.0)

@@ -17,6 +17,7 @@ from std.testing import assert_equal, assert_false, assert_true
 from flint.app.engine_app import AppConfig, EngineApp, FixedTime
 from flint.core.math import Mat4, Quat, Vec3
 from flint.ecs.world import Entity, World
+from flint.net.coop_oplog import OP_CAP_ALL
 from flint.net import (
     ACTOR_AI_AGENT,
     ACTOR_HUMAN,
@@ -320,6 +321,8 @@ def test_coop_oplog_fixes_and_studio_bridge_theatre() raises:
 
     var bridge_human = StudioCoopBridge(UInt16(1), ACTOR_HUMAN)
     var bridge_ai = StudioCoopBridge(UInt16(2), ACTOR_AI_AGENT)
+    bridge_human.oplog.grant_peer_caps(UInt16(2), OP_CAP_ALL)
+    bridge_ai.oplog.grant_peer_caps(UInt16(1), OP_CAP_ALL)
     var shared_cid = bridge_human.ensure_coop_id(ent_a)
     bridge_ai.bind_entity(ent_b, shared_cid)
 

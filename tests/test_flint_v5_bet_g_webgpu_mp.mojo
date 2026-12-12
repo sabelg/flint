@@ -19,6 +19,7 @@ from flint.net.coop_oplog import (
     CoopPeerPresence,
     EDLT_V2_MTU_BYTES,
     HybridLogicalClock,
+    OP_CAP_ALL,
     coop_editor_id_peer,
     coop_editor_id_seq,
     decode_edlt_v2,
@@ -438,6 +439,12 @@ def test_causal_edlt_v2_coop_oplog_and_selective_undo() raises:
     var peer_human = CoopOpLog(UInt16(1), ACTOR_HUMAN)
     var peer_ai = CoopOpLog(UInt16(2), ACTOR_AI_AGENT)
     var peer_bob = CoopOpLog(UInt16(3), ACTOR_HUMAN)
+    peer_human.grant_peer_caps(UInt16(2), OP_CAP_ALL)
+    peer_human.grant_peer_caps(UInt16(3), OP_CAP_ALL)
+    peer_ai.grant_peer_caps(UInt16(1), OP_CAP_ALL)
+    peer_ai.grant_peer_caps(UInt16(3), OP_CAP_ALL)
+    peer_bob.grant_peer_caps(UInt16(1), OP_CAP_ALL)
+    peer_bob.grant_peer_caps(UInt16(2), OP_CAP_ALL)
 
     var op_spawn_a = peer_human.emit_spawn(1000, Vec3(1.0, 2.0, 3.0))
     var op_spawn_b = peer_ai.emit_spawn(1000, Vec3(4.0, 0.0, 0.0))

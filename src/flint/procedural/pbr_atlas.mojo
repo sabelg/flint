@@ -379,11 +379,11 @@ def _pbr_atlas_row_worker(ctx_addr: Int, y: Int):
     ref sp = Pointer[PbrMaterialSpec, ImmutAnyOrigin](unsafe_from_address=ctx[].spec_addr)[]
     var res = ctx[].res
     var seed = ctx[].seed
-    var out_alb = UnsafePointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo)
-    var out_ah = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo_heights)
-    var out_h = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_heights)
-    var out_r = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_roughs)
-    var out_m = UnsafePointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_metals)
+    var out_alb = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo)
+    var out_ah = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo_heights)
+    var out_h = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_heights)
+    var out_r = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_roughs)
+    var out_m = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_metals)
     var inv_res = Float32(1.0) / Float32(res)
     var v = (Float32(y) + Float32(0.5)) * inv_res
 
@@ -610,16 +610,16 @@ def _pbr_atlas_row_worker(ctx_addr: Int, y: Int):
                 col = (base_s * (Float32(1.0) - dot_m * Float32(0.6)) + sp.mortar_color * (dot_m * Float32(0.6))) * (Float32(0.94) + micro * Float32(0.12))
                 rough = _clamp01(sp.base_roughness + (micro - Float32(0.5)) * Float32(0.10))
 
-        out_h[idx] = h_val
-        out_r[idx] = rough
-        out_m[idx] = met
-        out_alb[idx] = _pack_argb(
+        out_h[unsafe_offset=idx] = h_val
+        out_r[unsafe_offset=idx] = rough
+        out_m[unsafe_offset=idx] = met
+        out_alb[unsafe_offset=idx] = _pack_argb(
             255,
             Int(_clamp01(col.x) * Float32(255.0) + Float32(0.5)),
             Int(_clamp01(col.y) * Float32(255.0) + Float32(0.5)),
             Int(_clamp01(col.z) * Float32(255.0) + Float32(0.5)),
         )
-        out_ah[idx] = h_val
+        out_ah[unsafe_offset=idx] = h_val
 
 
 def synthesize_atlas_material(
