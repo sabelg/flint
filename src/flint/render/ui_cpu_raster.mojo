@@ -22,6 +22,7 @@ from flint.ui.draw_list import (
     POLY_VERTS_PER_PRIM,
     PRIM_ARC,
     PRIM_CONTROLLER_SYMBOL,
+    PRIM_GLASS_LENS,
     PRIM_GLYPH,
     PRIM_IMAGE,
     PRIM_LINE,
@@ -33,6 +34,7 @@ from flint.ui.draw_list import (
     UI_FLAG_CIRCLE,
     UI_FLAG_DASHED_FLOW,
     UI_FLAG_DROP_SHADOW,
+    UI_FLAG_GLASS_DISPERSION,
     UI_FLAG_GLASS_SCRIM,
     UI_FLAG_HORIZ_GRADIENT,
     UI_FLAG_MSDF,
@@ -197,7 +199,8 @@ def rasterize_ui_draw_list_cpu(
     if glass_enabled:
         for i in range(ui.count()):
             var hdr = ui.prims[i].header
-            if (hdr & UInt32(0xF)) == PRIM_SHAPE and (((hdr >> 16) & UI_FLAG_GLASS_SCRIM) != 0):
+            var k_chk = hdr & UInt32(0xF)
+            if k_chk == PRIM_GLASS_LENS or (k_chk == PRIM_SHAPE and (((hdr >> 16) & UI_FLAG_GLASS_SCRIM) != 0)):
                 has_any_glass = True
                 break
 
@@ -892,3 +895,98 @@ def rasterize_ui_draw_list_cpu(
                             var ag_a = exp2(Float32(-2.4) * ag_u * ag_u) * (Float32(1.0) - cov_arc) * ca * Float32(0.65)
                             _blend_pixel(canvas.pixels, pidx, cr, cg, cb, ag_a)
                         _blend_pixel(canvas.pixels, pidx, cr, cg, cb, ca * cov_arc)
+
+        # ---- Kind 9: PRIM_GLASS_LENS ----
+        elif kind == PRIM_GLASS_LENS:
+            var gl_wh = max(Float32(0.5), pr.x1 - pr.x0) * Float32(0.5)
+            var gl_hh = max(Float32(0.5), pr.y1 - pr.y0) * Float32(0.5)
+            var gl_cx = pr.x0 + gl_wh
+            var gl_cy = pr.y0 + gl_hh
+            var gl_rad = _clampf(p0, 0.0, min(gl_wh, gl_hh))
+            var gl_bev = max(Float32(1.5), p1)
+            var gl_fres_str = _clampf(p2, 0.0, 2.0)
+            var gl_ior = _clampf(pr.u0 if isfinite(pr.u0) else Float32(1.5), 1.0, 2.5)
+            var gl_disp = _clampf(pr.v0 if isfinite(pr.v0) else Float32(0.0), 0.0, 0.5) if ((flags & UI_FLAG_GLASS_DISPERSION) != 0) else Float32(0.0)
+            var gl_rblur = max(1, min(4, Int((pr.u1 if isfinite(pr.u1) else Float32(4.0)) * Float32(0.5) + Float32(0.5))))
+            var gl_ex = max(Float32(0.0), gl_wh - gl_rad)
+            var gl_ey = max(Float32(0.0), gl_hh - gl_rad)
+            var f0_r = (gl_ior - Float32(1.0)) / (gl_ior + Float32(1.0))
+            var f0 = f0_r * f0_r
+
+            for py in range(iy0, iy1):
+                var fgy = Float32(py) + Float32(0.5)
+                var row = py * w
+                for px in range(ix0, ix1):
+                    var fgx = Float32(px) + Float32(0.5)
+                    var d_gl = _rounded_box_sdf(fgx, fgy, gl_cx, gl_cy, gl_wh, gl_hh, gl_rad)
+                    var cov_gl = _clampf(Float32(0.5) - d_gl, 0.0, 1.0)
+                    var pidx = row + px
+
+                    if (flags & UI_FLAG_DROP_SHADOW) != 0:
+                        var gsh_d = _rounded_box_sdf(fgx - Float32(2.0), fgy - Float32(4.0), gl_cx, gl_cy, gl_wh, gl_hh, gl_rad)
+                        var gsh_t = _clampf(Float32(1.0) - max(gsh_d, Float32(0.0)) / Float32(10.0), 0.0, 1.0)
+                        _blend_pixel(canvas.pixels, pidx, 0.0, 0.0, 0.0, gsh_t * gsh_t * Float32(0.32) * (Float32(1.0) - cov_gl))
+
+                    if cov_gl <= Float32(0.001):
+                        continue
+
+                    var qx = fgx - gl_cx
+                    var qy = fgy - gl_cy
+                    var vx = qx - _clampf(qx, -gl_ex, gl_ex)
+                    var vy = qy - _clampf(qy, -gl_ey, gl_ey)
+                    var vl = sqrt(vx * vx + vy * vy + Float32(1.0e-4))
+                    var nx = vx / vl
+                    var ny = vy / vl
+                    var et = _clampf(-d_gl / gl_bev, 0.0, 1.0)
+                    var sin_th = sqrt(max(Float32(0.0), Float32(1.0) - et * et))
+                    var nz = max(Float32(0.05), et)
+
+                    if has_any_glass and len(bg_snap) == w * h:
+                        var refr = (gl_ior - Float32(1.0)) * gl_bev * sin_th * Float32(0.55)
+                        var dx_g = nx * refr
+                        var dy_g = ny * refr
+                        var rx = max(0, min(w - 1, Int(Float32(px) - dx_g * (Float32(1.0) + gl_disp) + Float32(0.5))))
+                        var ry = max(0, min(h - 1, Int(Float32(py) - dy_g * (Float32(1.0) + gl_disp) + Float32(0.5))))
+                        var gx_i = max(0, min(w - 1, Int(Float32(px) - dx_g + Float32(0.5))))
+                        var gy_i = max(0, min(h - 1, Int(Float32(py) - dy_g + Float32(0.5))))
+                        var bx = max(0, min(w - 1, Int(Float32(px) - dx_g * max(Float32(0.5), Float32(1.0) - gl_disp) + Float32(0.5))))
+                        var by = max(0, min(h - 1, Int(Float32(py) - dy_g * max(Float32(0.5), Float32(1.0) - gl_disp) + Float32(0.5))))
+                        var r0 = _unpack_argb_f32(bg_snap[ry * w + rx])[0]
+                        var r_d = (
+                            _unpack_argb_f32(bg_snap[max(0, ry - gl_rblur) * w + max(0, rx - gl_rblur)])[0]
+                            + _unpack_argb_f32(bg_snap[max(0, ry - gl_rblur) * w + min(w - 1, rx + gl_rblur)])[0]
+                            + _unpack_argb_f32(bg_snap[min(h - 1, ry + gl_rblur) * w + max(0, rx - gl_rblur)])[0]
+                            + _unpack_argb_f32(bg_snap[min(h - 1, ry + gl_rblur) * w + min(w - 1, rx + gl_rblur)])[0]
+                        )
+                        var g0 = _unpack_argb_f32(bg_snap[gy_i * w + gx_i])[1]
+                        var g_d = (
+                            _unpack_argb_f32(bg_snap[max(0, gy_i - gl_rblur) * w + max(0, gx_i - gl_rblur)])[1]
+                            + _unpack_argb_f32(bg_snap[max(0, gy_i - gl_rblur) * w + min(w - 1, gx_i + gl_rblur)])[1]
+                            + _unpack_argb_f32(bg_snap[min(h - 1, gy_i + gl_rblur) * w + max(0, gx_i - gl_rblur)])[1]
+                            + _unpack_argb_f32(bg_snap[min(h - 1, gy_i + gl_rblur) * w + min(w - 1, gx_i + gl_rblur)])[1]
+                        )
+                        var b0 = _unpack_argb_f32(bg_snap[by * w + bx])[2]
+                        var b_d = (
+                            _unpack_argb_f32(bg_snap[max(0, by - gl_rblur) * w + max(0, bx - gl_rblur)])[2]
+                            + _unpack_argb_f32(bg_snap[max(0, by - gl_rblur) * w + min(w - 1, bx + gl_rblur)])[2]
+                            + _unpack_argb_f32(bg_snap[min(h - 1, by + gl_rblur) * w + max(0, bx - gl_rblur)])[2]
+                            + _unpack_argb_f32(bg_snap[min(h - 1, by + gl_rblur) * w + min(w - 1, bx + gl_rblur)])[2]
+                        )
+                        _blend_pixel(
+                            canvas.pixels,
+                            pidx,
+                            r0 * Float32(0.32) + r_d * Float32(0.17),
+                            g0 * Float32(0.32) + g_d * Float32(0.17),
+                            b0 * Float32(0.32) + b_d * Float32(0.17),
+                            cov_gl,
+                        )
+
+                    _blend_pixel(canvas.pixels, pidx, cr, cg, cb, ca * cov_gl)
+                    var om = Float32(1.0) - nz
+                    var om2 = om * om
+                    var fres = _clampf((f0 + (Float32(1.0) - f0) * om2 * om2 * om) * gl_fres_str, 0.0, 1.0)
+                    var rim_band = _clampf(Float32(1.5) - abs(d_gl + Float32(0.75)), 0.0, 1.0)
+                    var rim_a = sa * _clampf(fres * Float32(0.65) + rim_band * Float32(0.45), 0.0, 1.0) * cov_gl
+                    _blend_pixel(canvas.pixels, pidx, sr, sg, sb, rim_a)
+                    var spec_dir = max(Float32(0.0), nx * Float32(-0.55) + ny * Float32(-0.83))
+                    _blend_pixel(canvas.pixels, pidx, 1.0, 1.0, 1.0, spec_dir * sin_th * Float32(0.35) * cov_gl)

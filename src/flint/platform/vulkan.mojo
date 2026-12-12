@@ -1607,6 +1607,7 @@ struct VulkanGpu(Movable):
     var fn_push_constants: Int
     var fn_dispatch: Int
     var fn_dispatch_indirect: Int
+    var fn_copy_buffer: Int
     var fn_pipeline_barrier: Int
     var fn_write_timestamp: Int
     var fn_reset_query_pool: Int
@@ -1751,6 +1752,7 @@ struct VulkanGpu(Movable):
         self.fn_push_constants = 0
         self.fn_dispatch = 0
         self.fn_dispatch_indirect = 0
+        self.fn_copy_buffer = 0
         self.fn_pipeline_barrier = 0
         self.fn_write_timestamp = 0
         self.fn_reset_query_pool = 0
@@ -1865,6 +1867,7 @@ struct VulkanGpu(Movable):
         self.fn_push_constants = existing.fn_push_constants
         self.fn_dispatch = existing.fn_dispatch
         self.fn_dispatch_indirect = existing.fn_dispatch_indirect
+        self.fn_copy_buffer = existing.fn_copy_buffer
         self.fn_pipeline_barrier = existing.fn_pipeline_barrier
         self.fn_write_timestamp = existing.fn_write_timestamp
         self.fn_reset_query_pool = existing.fn_reset_query_pool
@@ -2026,6 +2029,7 @@ struct VulkanGpu(Movable):
         rec.fn_dispatch_indirect = self.fn_dispatch_indirect
         rec.fn_pipeline_barrier = self.fn_pipeline_barrier
         rec.fn_pipeline_barrier2 = self.fn_pipeline_barrier2
+        rec.fn_copy_buffer = self.fn_copy_buffer
         return rec^
 
     def make_command_recorder(self, frame: Int, arena_bytes: Int = 65536) -> CommandRecorder:
@@ -2746,6 +2750,7 @@ struct VulkanGpu(Movable):
         self.fn_push_constants = self.device_call("vkCmdPushConstants")
         self.fn_dispatch = self.device_call("vkCmdDispatch")
         self.fn_dispatch_indirect = self.device_call("vkCmdDispatchIndirect")
+        self.fn_copy_buffer = self.device_call("vkCmdCopyBuffer")
         self.fn_pipeline_barrier = self.device_call("vkCmdPipelineBarrier")
         self.fn_write_timestamp = self.device_call("vkCmdWriteTimestamp")
         self.fn_reset_query_pool = self.device_call("vkCmdResetQueryPool")
@@ -6156,11 +6161,44 @@ struct VulkanGpu(Movable):
         return self.create_aaa_compute_pipeline(pipeline_layout, code, specs)
 
     def sota_submit_waiting(mut self, frame: Int, on_side: Bool, wait_main: UInt64, wait_side: UInt64, wait_stage: Int) -> UInt64:
+        if self._submit_blocked():
+            return 0
         var side = on_side and self.has_side_queue()
         if not self.check(call1(self.fn_end_commands, self.command_buffers[frame]), "vkEndCommandBuffer"):
             return 0
-        self.rewind()
         var value = self.side_next if side else self.next_signal
+        var main_wait = wait_main
+        if not self.has_side_queue() and wait_side > main_wait:
+            main_wait = wait_side
+        if self.has_sync2 and self.fn_queue_submit2 != 0:
+            var waits = List[VkSubmit2SemaphoreDesc]()
+            if main_wait > 0:
+                waits.append(VkSubmit2SemaphoreDesc(self.timeline, main_wait, wait_stage, 0))
+            if wait_side > 0 and self.has_side_queue():
+                waits.append(VkSubmit2SemaphoreDesc(self.side_timeline, wait_side, wait_stage, 0))
+            var signals = List[VkSubmit2SemaphoreDesc]()
+            signals.append(
+                VkSubmit2SemaphoreDesc(
+                    self.side_timeline if side else self.timeline,
+                    value,
+                    PIPELINE_ALL_COMMANDS,
+                    0,
+                )
+            )
+            if not self._queue_submit2_impl(
+                self.side_queue if side else self.queue,
+                self.command_buffers[frame],
+                waits,
+                signals,
+                "vkQueueSubmit2(sota)",
+            ):
+                return 0
+            if side:
+                self.side_next += 1
+            else:
+                self.next_signal += 1
+            return value
+        self.rewind()
         var commands = self.scratch(8)
         put64(commands, self.command_buffers[frame])
         var signal = self.scratch(8)
@@ -6171,9 +6209,6 @@ struct VulkanGpu(Movable):
         var wait_values = self.scratch(16)
         var wait_stages = self.scratch(8)
         var n_wait = 0
-        var main_wait = wait_main
-        if not self.has_side_queue() and wait_side > main_wait:
-            main_wait = wait_side
         if main_wait > 0:
             put64(wait_sems, self.timeline)
             put64(wait_values, Int(main_wait))

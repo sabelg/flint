@@ -1374,13 +1374,14 @@ def eval_water_underwater_and_sloped_cpu(
 
 def aaa_water_hzb_refract_and_underwater_shader() -> List[UInt32]:
     """SPIR-V 1.5 compute shader: non-RT HZB screen-space water refraction + underwater camera
-    volume Beer-Lambert extinction/in-scattering when `camera_y <= water_y`.
-    Bindings: 0 = hdr_out (`8` f32 words/pixel), 1 = globals (`[140]=water_y, [32..34]=cam_pos`).
+    volume Beer-Lambert extinction/in-scattering when `camera_y <= water_y`, on unified
+    `BIND_AAA_*` / `AAA_PUSH_WORDS` descriptor layout.
+    Bindings: `BIND_AAA_HDR_OUT` (`8` f32 words/pixel), `BIND_AAA_GLOBALS` (`[140]=water_y, [32..34]=cam_pos`).
     Push[0] = width, Push[1] = height, Push[2] = absorb_scale_bits.
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=4)
-    var b_hdr = s.buffer(0)
-    var b_globals = s.buffer(1)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)

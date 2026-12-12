@@ -324,14 +324,16 @@ struct MaterialAsset(Copyable, Movable):
             bitcast[DType.float32](words[offset + 22]),
         )
         var tex_pk = words[offset + 23]
-        var t_alb = tex_pk & UInt32(0xFF)
-        var t_nrm = (tex_pk >> UInt32(8)) & UInt32(0xFF)
-        var t_orm = (tex_pk >> UInt32(16)) & UInt32(0xFF)
-        var t_det = (tex_pk >> UInt32(24)) & UInt32(0x3F)
-        m.albedo_slot = UInt16(t_alb) if t_alb < UInt32(0xFF) else BINDLESS_SLOT_NONE
-        m.normal_slot = UInt16(t_nrm) if t_nrm < UInt32(0xFF) else BINDLESS_SLOT_NONE
-        m.orm_slot = UInt16(t_orm) if t_orm < UInt32(0xFF) else BINDLESS_SLOT_NONE
-        m.detail_normal_slot = UInt16(t_det) if t_det < AAA_MAT_DET_NONE else BINDLESS_SLOT_NONE
+        var w24 = words[offset + 24]
+        var w25 = words[offset + 25]
+        var t_alb = w24 & UInt32(0xFFFF)
+        var t_nrm = (w24 >> UInt32(16)) & UInt32(0xFFFF)
+        var t_orm = w25 & UInt32(0xFFFF)
+        var t_det = (w25 >> UInt32(16)) & UInt32(0xFFFF)
+        m.albedo_slot = UInt16(t_alb) if t_alb < UInt32(0xFFFF) else BINDLESS_SLOT_NONE
+        m.normal_slot = UInt16(t_nrm) if t_nrm < UInt32(0xFFFF) else BINDLESS_SLOT_NONE
+        m.orm_slot = UInt16(t_orm) if t_orm < UInt32(0xFFFF) else BINDLESS_SLOT_NONE
+        m.detail_normal_slot = UInt16(t_det) if t_det < UInt32(0xFFFF) else BINDLESS_SLOT_NONE
         if (tex_pk & AAA_MAT_INTERIOR_PARALLAX) != 0:
             m.flags |= MAT_FLAG_INTERIOR_PARALLAX
         if (tex_pk & AAA_MAT_SSS_BIT) != 0:
@@ -576,10 +578,12 @@ struct StandardPbrMaterialNode(SurfaceMaterialNode):
         var cc_r = b_mats.load_f32(base + UInt32(7))
         var emissive = b_mats.load_vec3(base + UInt32(8))
 
-        var tex_pk = b_mats.load_u32(base + UInt32(23))
-        var alb_slot = tex_pk & UInt32(0xFF)
-        var nrm_slot = (tex_pk >> UInt32(8)) & UInt32(0xFF)
-        var orm_slot = (tex_pk >> UInt32(16)) & UInt32(0xFF)
+        # Decode 16-bit bindless texture slots matching `AAA_MATERIAL_WORDS = 28` (`words[24..25]`, `0xFFFF = unbound`)
+        var w24 = b_mats.load_u32(base + UInt32(24))
+        var w25 = b_mats.load_u32(base + UInt32(25))
+        var alb_slot = w24 & UInt32(0xFFFF)
+        var nrm_slot = (w24 >> UInt32(16)) & UInt32(0xFFFF)
+        var orm_slot = w25 & UInt32(0xFFFF)
 
         var out_col = dsl.var_vec3(base_col)
         var out_op = dsl.var_f32(dsl.f32(1.0))
@@ -587,9 +591,9 @@ struct StandardPbrMaterialNode(SurfaceMaterialNode):
         var out_met = dsl.var_f32(metal)
         var out_nrm = dsl.var_vec3(dsl.vec3_const(0.0, 0.0, 1.0))
 
-        # Unified `AAA_MATERIAL_WORDS = 24` bindless slot check (`slot < 0xFF`, capped to `AAA_MAX_BINDLESS - 1`)
+        # Unified `AAA_MATERIAL_WORDS = 28` 16-bit bindless slot check (`slot < 0xFFFF`, capped to `AAA_MAX_BINDLESS - 1`)
         var max_b = dsl.u32(UInt32(AAA_MAX_BINDLESS - 1))
-        dsl.if_then(alb_slot.lt(UInt32(0xFF)))
+        dsl.if_then(alb_slot.lt(UInt32(0xFFFF)))
         var s_alb = bindless.sample_lod(
             GpuU32(dsl.mod_addr, dsl.raw_module()[].umin(alb_slot.id, max_b.id)),
             inputs.uv,
@@ -599,7 +603,7 @@ struct StandardPbrMaterialNode(SurfaceMaterialNode):
         out_op.set(s_alb.w())
         dsl.end_if()
 
-        dsl.if_then(nrm_slot.lt(UInt32(0xFF)))
+        dsl.if_then(nrm_slot.lt(UInt32(0xFFFF)))
         var s_nrm = bindless.sample_lod(
             GpuU32(dsl.mod_addr, dsl.raw_module()[].umin(nrm_slot.id, max_b.id)),
             inputs.uv,
@@ -611,7 +615,7 @@ struct StandardPbrMaterialNode(SurfaceMaterialNode):
         out_nrm.set(normalize(dsl.vec3(nx, ny, max_f(nz, 0.1))))
         dsl.end_if()
 
-        dsl.if_then(orm_slot.lt(UInt32(0xFF)))
+        dsl.if_then(orm_slot.lt(UInt32(0xFFFF)))
         var s_orm = bindless.sample_lod(
             GpuU32(dsl.mod_addr, dsl.raw_module()[].umin(orm_slot.id, max_b.id)),
             inputs.uv,

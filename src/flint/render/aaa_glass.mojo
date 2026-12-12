@@ -42,6 +42,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_INSTANCES,
     BIND_AAA_MATERIALS,
     BIND_AAA_MESHLETS,
+    BIND_AAA_POST_SCRATCH,
     BIND_AAA_SURFCACHE,
     BIND_AAA_TLAS,
     BIND_AAA_VERTICES,
@@ -53,6 +54,7 @@ from flint.render.aaa_visbuffer import (
     emit_vec3_dot,
     emit_vec3_normalize,
 )
+from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
 from flint.render.aaa_raytracing import (
     AAA_RT_MASK_GLASS,
     AAA_RT_MASK_OPAQUE,
@@ -564,26 +566,28 @@ def compose_multi_layer_glass_water_cpu(
 
 def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
     """Non-RT fallback shader: HZB screen-space refraction for glass when `SPV_KHR_ray_query`
-    is unavailable. Displaces screen UV by surface normal * `(1 - 1/IOR)` scaled by depth-thickness
-    clamp against the opaque depth buffer so foreground objects never bleed into background glass.
+    is unavailable, migrated onto unified `BIND_AAA_*` / `AAA_PUSH_WORDS` descriptor layout.
+    Decodes octahedral surface normals via `emit_oct_decode_normal_spv` and displaces screen UV by
+    decoded normal * `(1 - 1/IOR)` scaled by depth-thickness clamp against the opaque depth buffer.
     Bindings:
-      0 = hdr_in_out (`8` f32 words/pixel: `[0..2]=rgb, [3]=z_depth, [6..7]=oct_normal`)
-      1 = glass_mask (`4` f32 words/pixel: `[0]=ior, [1]=opacity, [2]=tint_r_g_packed, [3]=thickness`)
-    Push[0] = width, Push[1] = height, Push[2] = refract_px_scale_bits.
+      `BIND_AAA_HDR_OUT`      = hdr_in_out (`8` f32 words/pixel: `[0..2]=rgb, [3]=z_depth, [6..7]=oct_normal`)
+      `BIND_AAA_POST_SCRATCH` = glass_mask at `push[3]` (`4` f32 words/pixel: `[0]=ior, [1]=opacity, [2]=tint, [3]=thickness`)
+    Push[0] = width, Push[1] = height, Push[2] = refract_px_scale_bits, Push[3] = mask_word_off.
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=4)
-    var b_hdr = s.buffer(0)
-    var b_mask = s.buffer(1)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_mask = s.buffer(BIND_AAA_POST_SCRATCH)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
     var w = s.push_word(0)
     var h = s.push_word(1)
     var px_scale = s.nmax(s.float(2.0), s.push_float(2))
+    var mask_off = s.push_word(3)
     s.return_if(s.logical_or(s.uge(px, w), s.uge(py, h)))
 
     var pix = s.iadd(s.imul(py, w), px)
-    var mb = s.imul(pix, s.uint(4))
+    var mb = s.iadd(mask_off, s.imul(pix, s.uint(4)))
     var ior = s.load_float(b_mask, mb)
     s.return_if(s.flt(ior, s.float(1.01)))
 
@@ -591,8 +595,11 @@ def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
     var thick = s.nmax(s.float(0.05), s.load_float(b_mask, s.iadd(mb, s.uint(3))))
     var hb = s.imul(pix, s.uint(8))
     var z_glass = s.load_float(b_hdr, s.iadd(hb, s.uint(3)))
-    var nx = s.load_float(b_hdr, s.iadd(hb, s.uint(6)))
-    var ny = s.load_float(b_hdr, s.iadd(hb, s.uint(7)))
+    var oct_x = s.load_float(b_hdr, s.iadd(hb, s.uint(6)))
+    var oct_y = s.load_float(b_hdr, s.iadd(hb, s.uint(7)))
+    var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+    var nx = n_dec[0]
+    var ny = n_dec[1]
 
     var bend = s.fmul(s.fsub(s.float(1.0), s.fdiv(s.float(1.0), ior)), s.fmul(px_scale, thick))
     var sx_f = s.nclamp(s.fma(nx, bend, s.float_from_uint(px)), s.float(0.0), s.fsub(s.float_from_uint(w), s.float(1.0)))

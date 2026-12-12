@@ -161,6 +161,8 @@ def record_display_tonemap_and_ui_pass(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    hdr_peak_nits: Float32 = 1000.0,
+    hdr_paper_white_nits: Float32 = 203.0,
 ) -> Bool:
     """Records Display Tonemap (direct storage-image, direct graphics, or headless compute) and
     the tile-binned GPU SDF UI overlay pass. Returns final `direct_live` flag."""
@@ -183,6 +185,8 @@ def record_display_tonemap_and_ui_pass(
     push_scratch[8] = bitcast[DType.uint32](grade_saturation - Float32(1.0))
     push_scratch[9] = bitcast[DType.uint32](grade_contrast - Float32(1.0))
     push_scratch[10] = UInt32(1) if is_srgb_sw else UInt32(0)
+    push_scratch[11] = bitcast[DType.uint32](hdr_peak_nits)
+    push_scratch[12] = bitcast[DType.uint32](hdr_paper_white_nits)
 
     var direct_used_storage = False
     var direct_used_gfx = False
@@ -275,6 +279,8 @@ def record_display_tonemap_and_ui_pass(
         push_scratch[7] = bitcast[DType.uint32](ui_dpi_scale)
         push_scratch[8] = ui_global_flags
         push_scratch[10] = UInt32(1) if is_srgb_sw else UInt32(0)
+        push_scratch[11] = bitcast[DType.uint32](hdr_peak_nits)
+        push_scratch[12] = bitcast[DType.uint32](hdr_paper_white_nits)
 
         if direct_used_gfx:
             vk.bind_graphics_pipeline(cur_slot, pipe_ui_present_gfx, pipe_layout, desc_set, push_scratch)
@@ -384,13 +390,14 @@ def record_scrgb_pack_pass(
     output_h: Int,
     exposure: Float32,
     mut push_scratch: List[UInt32],
+    hdr_paper_white_nits: Float32 = 203.0,
 ):
     """Records Extended Linear scRGB `R16G16B16A16_SFLOAT` (`1.0 = 80 nits`) output pack pass."""
     zero_push_scratch(push_scratch)
     push_scratch[0] = UInt32(output_w)
     push_scratch[1] = UInt32(output_h)
     push_scratch[2] = UInt32(AAA_POST_BLOOM_BASE)
-    push_scratch[3] = bitcast[DType.uint32](exposure * Float32(203.0 / 80.0))
+    push_scratch[3] = bitcast[DType.uint32](exposure * (hdr_paper_white_nits / Float32(80.0)))
     vk.dispatch_aaa(
         cur_slot,
         pipe_scrgb_pack,

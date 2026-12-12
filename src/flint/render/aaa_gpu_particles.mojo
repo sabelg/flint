@@ -22,6 +22,7 @@ from flint.core.math import Vec3
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
     emit_projection_scale,
+    AAA_MAX_BINDLESS,
     AAA_PUSH_WORDS,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
@@ -76,6 +77,49 @@ comptime VFX_FLIPBOOK_SLOT_NONE: UInt32 = 0xFFFF
 # Low mantissa bits of the bounce height that carry the archetype (word 14 of an emitter, 11 of a particle)
 comptime _ARCH_MASK: UInt32 = 7
 comptime _BOUNCE_MASK: UInt32 = 0xFFFFFFF8
+
+
+@always_inline
+def pack_vfx_emitter_v6_word(
+    carrier_kind: UInt32,
+    spawn_topology: UInt32,
+    flipbook_cols: UInt32,
+    flipbook_rows: UInt32,
+    flipbook_tex_slot: UInt32,
+    mesh_asset_id: Int,
+    sub_emitter_target: Int,
+) -> UInt32:
+    """Packs v6 multi-carrier, spawn-topology, flipbook grid/slot, mesh & sub-emitter metadata into word 23."""
+    var ck = carrier_kind & UInt32(0x3)
+    var st = spawn_topology & UInt32(0xF)
+    var fc = UInt32(max(1, min(16, Int(flipbook_cols))) - 1) & UInt32(0xF)
+    var fr = UInt32(max(1, min(16, Int(flipbook_rows))) - 1) & UInt32(0xF)
+    var slot = flipbook_tex_slot & UInt32(0xFFFF)
+    var has_sub = UInt32(1) if sub_emitter_target >= 0 else UInt32(0)
+    var has_mesh = UInt32(1) if mesh_asset_id >= 0 else UInt32(0)
+    return (
+        ck
+        | (st << UInt32(2))
+        | (fc << UInt32(6))
+        | (fr << UInt32(10))
+        | ((slot & UInt32(0x3FFF)) << UInt32(14))
+        | (has_sub << UInt32(30))
+        | (has_mesh << UInt32(31))
+    )
+
+
+@always_inline
+def unpack_vfx_emitter_v6_word(word: UInt32) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32, Bool, Bool]:
+    """Unpacks `(carrier_kind, spawn_topology, flipbook_cols, flipbook_rows, flipbook_tex_slot, has_sub, has_mesh)`."""
+    var ck = word & UInt32(0x3)
+    var st = (word >> UInt32(2)) & UInt32(0xF)
+    var fc = ((word >> UInt32(6)) & UInt32(0xF)) + UInt32(1)
+    var fr = ((word >> UInt32(10)) & UInt32(0xF)) + UInt32(1)
+    var raw_slot = (word >> UInt32(14)) & UInt32(0x3FFF)
+    var slot = VFX_FLIPBOOK_SLOT_NONE if raw_slot == UInt32(0x3FFF) else raw_slot
+    var has_sub = ((word >> UInt32(30)) & UInt32(1)) != UInt32(0)
+    var has_mesh = ((word >> UInt32(31)) & UInt32(1)) != UInt32(0)
+    return (ck, st, fc, fr, slot, has_sub, has_mesh)
 
 
 @always_inline
@@ -386,7 +430,7 @@ struct AaaParticleEmitter(Copyable, Movable):
         _ = cnt_u8
         var meta15 = ((UInt32(ring_start) & UInt32(0xFFFF)) << 16) | (cnt_u12 << 4) | drag_nib
         out.append(meta15)
-        # Words 16..23: end color, end size, start / end alpha, generic flags, (reserved)
+        # Words 16..23: end color, end size, start / end alpha, full v6 flags, packed v6 carrier/topology/flipbook word
         out.append(bitcast[DType.uint32](self.end_color.x))
         out.append(bitcast[DType.uint32](self.end_color.y))
         out.append(bitcast[DType.uint32](self.end_color.z))
@@ -394,7 +438,17 @@ struct AaaParticleEmitter(Copyable, Movable):
         out.append(bitcast[DType.uint32](self.alpha))
         out.append(bitcast[DType.uint32](self.end_alpha))
         out.append(self.flags)
-        out.append(UInt32(0))
+        out.append(
+            pack_vfx_emitter_v6_word(
+                self.carrier_kind,
+                self.spawn_topology,
+                self.flipbook_cols,
+                self.flipbook_rows,
+                self.flipbook_tex_slot,
+                self.mesh_asset_id,
+                self.sub_emitter_target,
+            )
+        )
 
 
 @always_inline
@@ -671,7 +725,7 @@ def gpu_particle_sim_and_bin_shader() -> List[UInt32]:
     var gen_rad = s.fma(s.fsub(s.unpack_f16x2(s.load_word(b_oit, s.iadd(p_off, s.uint(13))))[1], p_size), life_t, p_size)
     var eff_rad_m = s.select_f(is_gen, gen_rad, s.select_f(is_mist, s.fmul(p_size, s.fma(life_t, s.float(1.15), s.float(0.65))), p_size))
     var px_per_m = s.fdiv(fh, s.nmax(s.float(0.05), s.fmul(s.float(2.0), s.fmul(emit_projection_scale(s, b_globals, vz_c), tan_y))))
-    var rad_px = s.nclamp(s.fmul(eff_rad_m, px_per_m), s.float(1.5), s.float(30.0))
+    var rad_px = s.nclamp(s.fmul(eff_rad_m, px_per_m), s.float(1.5), s.float(128.0))
 
     # Include velocity streak tail in screen-space bounding box for `SPARK_STREAK (0)` & `EXHAUST_PLASMA (3)`
     var cx_px = s.fmul(u_sc, fw)
@@ -825,7 +879,7 @@ def gpu_particle_tile_composite_shader() -> List[UInt32]:
     var c1 = s.unpack_f16x2(s.load_word(b_oit, s.iadd(p_off, s.uint(9))))
     var arch = s.bit_and(s.load_word(b_oit, s.iadd(p_off, s.uint(11))), s.uint(_ARCH_MASK))
     var is_gen = s.ieq(arch, s.uint(PARTICLE_GENERIC))
-    var gen_flags = s.bit_and(s.load_word(b_oit, s.iadd(p_off, s.uint(15))), s.uint(7))
+    var gen_flags = s.bit_and(s.load_word(b_oit, s.iadd(p_off, s.uint(15))), s.uint(0x3F))
 
     var life_t = s.nclamp(s.fdiv(age, life), s.float(0.0), s.float(1.0))
     var is_mist = s.logical_or(s.ieq(arch, s.uint(1)), s.ieq(arch, s.uint(2)))
@@ -848,7 +902,7 @@ def gpu_particle_tile_composite_shader() -> List[UInt32]:
     var cy_s = s.fmul(s.fma(s.fneg(s.fdiv(vy_p, s.fmul(emit_projection_scale(s, b_globals, vz_p), tan_y))), s.float(0.5), s.float(0.5)), fh)
 
     var px_per_m = s.fdiv(fh, s.nmax(s.float(0.05), s.fmul(s.float(2.0), s.fmul(emit_projection_scale(s, b_globals, vz_p), tan_y))))
-    var rad_px = s.nclamp(s.fmul(eff_rad_m, px_per_m), s.float(1.35), s.float(30.0))
+    var rad_px = s.nclamp(s.fmul(eff_rad_m, px_per_m), s.float(1.35), s.float(128.0))
 
     var tx_s = s.fvar(cx_s)
     var ty_s = s.fvar(cy_s)
@@ -882,7 +936,7 @@ def gpu_particle_tile_composite_shader() -> List[UInt32]:
     s.store_workgroup_f32(lds_f[0], lds_f[1], s.iadd(fb, s.uint(7)), s.select_f(is_gen, gen_g, c0[1]))
     s.store_workgroup_f32(lds_f[0], lds_f[1], s.iadd(fb, s.uint(8)), s.select_f(is_gen, gen_b, c1[0]))
     s.store_workgroup_f32(lds_f[0], lds_f[1], s.iadd(fb, s.uint(9)), s.select_f(is_gen, gen_a, life_t))
-    s.store_workgroup_u32(lds_u[0], lds_u[1], local_tid, s.bit_or(s.bit_or(arch, s.shl(gen_flags, s.uint(3))), s.shl(pid, s.uint(6))))
+    s.store_workgroup_u32(lds_u[0], lds_u[1], local_tid, s.bit_or(s.bit_or(arch, s.shl(gen_flags, s.uint(3))), s.shl(pid, s.uint(9))))
     s.end_if()
     s.workgroup_barrier()
 
@@ -946,8 +1000,8 @@ def gpu_particle_tile_composite_shader() -> List[UInt32]:
     var k_life_t = s.load_workgroup_f32(lds_f[0], lds_f[1], s.iadd(k_fb, s.uint(9)))
     var meta_u = s.load_workgroup_u32(lds_u[0], lds_u[1], ki)
     var k_arch = s.bit_and(meta_u, s.uint(_ARCH_MASK))
-    var k_flags = s.bit_and(s.shr(meta_u, s.uint(3)), s.uint(7))
-    var pid_f = s.float_from_uint(s.bit_and(s.shr(meta_u, s.uint(6)), s.uint(1023)))
+    var k_flags = s.bit_and(s.shr(meta_u, s.uint(3)), s.uint(0x3F))
+    var pid_f = s.float_from_uint(s.bit_and(s.shr(meta_u, s.uint(9)), s.uint(1023)))
 
     s.begin_if(s.flt(k_vz, s.fadd(z_surf, s.float(0.20))))
     var soft_z = s.nclamp(s.fmul(s.fsub(s.fadd(z_surf, s.float(0.20)), k_vz), s.float(2.2)), s.float(0.0), s.float(1.0))
@@ -1337,20 +1391,22 @@ def gpu_vfx_mesh_instance_sim_shader() -> List[UInt32]:
 
 
 def gpu_particle_tile_sorted_flipbook_shader() -> List[UInt32]:
-    """SPIR-V 1.5 compute shader: per-tile 16-bit depth-sorted particle compositor with sub-UV flipbook
+    """SPIR-V 1.5 compute shader: per-tile 16-bit depth-sorted particle compositor with bindless sub-UV flipbook
     frame lookup and front-to-back transmittance early-out (`T < 0.004`).
     Bindings:
       0 = sorted_vals (`u32[]` particle indices sorted by `(tile_id, depth16)`)
       1 = tile_ranges (`u32[num_tiles * 2]`)
-      2 = particles (`16` f32 words/particle: pos, color, alpha, flipbook_cols_rows_packed, age_norm)
+      2 = particles (`16` f32 words/particle: cx, cy, rad_px, z, color.rgb, alpha, fb_packed, age_norm)
       3 = hdr_out (`8` f32 words/pixel)
+      4 = bindless_tex (`sampler2D[AAA_MAX_BINDLESS]`)
     Push[0] = width, Push[1] = height, Push[2] = tiles_x.
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=16, group_height=16, push_words=4)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=16, group_height=16, push_words=4, enable_bindless=True)
     var b_vals = s.buffer(0)
     var b_ranges = s.buffer(1)
     var b_parts = s.buffer(2)
     var b_hdr = s.buffer(3)
+    var bindless_arr = s.bindless_sampled_array_2d(4, AAA_MAX_BINDLESS)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
@@ -1364,6 +1420,8 @@ def gpu_particle_tile_sorted_flipbook_shader() -> List[UInt32]:
     var r1 = s.load_word(b_ranges, s.iadd(s.imul(tile_id, s.uint(2)), s.uint(1)))
     s.return_if(s.uge(r0, r1))
 
+    var fpx = s.fadd(s.float_from_uint(px), s.float(0.5))
+    var fpy = s.fadd(s.float_from_uint(py), s.float(0.5))
     var pix = s.iadd(s.imul(py, w), px)
     var hb = s.imul(pix, s.uint(8))
     var acc_r = s.fvar(s.float(0.0))
@@ -1380,15 +1438,41 @@ def gpu_particle_tile_sorted_flipbook_shader() -> List[UInt32]:
 
     var p_idx = s.load_word(b_vals, cur)
     var pb = s.imul(p_idx, s.uint(16))
-    var cr = s.load_float(b_parts, s.iadd(pb, s.uint(4)))
-    var cg = s.load_float(b_parts, s.iadd(pb, s.uint(5)))
-    var cb = s.load_float(b_parts, s.iadd(pb, s.uint(6)))
-    var pa = s.nclamp(s.load_float(b_parts, s.iadd(pb, s.uint(7))), s.float(0.0), s.float(1.0))
-    var wt = s.fmul(t_cur, pa)
-    s.store(acc_r, s.fma(wt, cr, s.load_f(acc_r)))
-    s.store(acc_g, s.fma(wt, cg, s.load_f(acc_g)))
-    s.store(acc_b, s.fma(wt, cb, s.load_f(acc_b)))
-    s.store(trans, s.fmul(t_cur, s.fsub(s.float(1.0), pa)))
+    var pcx = s.load_float(b_parts, pb)
+    var pcy = s.load_float(b_parts, s.iadd(pb, s.uint(1)))
+    var prad = s.nmax(s.float(1.0), s.load_float(b_parts, s.iadd(pb, s.uint(2))))
+    var cr = s.fvar(s.load_float(b_parts, s.iadd(pb, s.uint(4))))
+    var cg = s.fvar(s.load_float(b_parts, s.iadd(pb, s.uint(5))))
+    var cb = s.fvar(s.load_float(b_parts, s.iadd(pb, s.uint(6))))
+    var pa = s.fvar(s.nclamp(s.load_float(b_parts, s.iadd(pb, s.uint(7))), s.float(0.0), s.float(1.0)))
+
+    # Bindless flipbook sub-UV lookup (`word 8`: cols-1[0..3] | rows-1[4..7] | tex_slot[16..31], `word 9`: age_norm)
+    var fb_meta = s.load_word(b_parts, s.iadd(pb, s.uint(8)))
+    var fb_slot = s.shr(fb_meta, s.uint(16))
+    s.begin_if(s.ult(fb_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
+    var fb_cols = s.iadd(s.bit_and(fb_meta, s.uint(0xF)), s.uint(1))
+    var fb_rows = s.iadd(s.bit_and(s.shr(fb_meta, s.uint(4)), s.uint(0xF)), s.uint(1))
+    var fb_tot = s.imul(fb_cols, fb_rows)
+    var age_n = s.nclamp(s.load_float(b_parts, s.iadd(pb, s.uint(9))), s.float(0.0), s.float(0.9999))
+    var frame_i = s.umin(s.isub(fb_tot, s.uint(1)), s.saturate_uint(s.fmul(age_n, s.float_from_uint(fb_tot))))
+    var f_col = s.umod(frame_i, fb_cols)
+    var f_row = s.udiv(frame_i, fb_cols)
+    var lu = s.nclamp(s.fma(s.fdiv(s.fsub(fpx, pcx), s.fmul(prad, s.float(2.0))), s.float(1.0), s.float(0.5)), s.float(0.0), s.float(1.0))
+    var lv = s.nclamp(s.fma(s.fdiv(s.fsub(fpy, pcy), s.fmul(prad, s.float(2.0))), s.float(1.0), s.float(0.5)), s.float(0.0), s.float(1.0))
+    var au = s.fdiv(s.fadd(s.float_from_uint(f_col), lu), s.float_from_uint(fb_cols))
+    var av = s.fdiv(s.fadd(s.float_from_uint(f_row), lv), s.float_from_uint(fb_rows))
+    var tex_s = s.sample_bindless_lod(bindless_arr, fb_slot, s.vec2(au, av), s.float(0.0))
+    s.store(cr, s.fmul(s.load_f(cr), s.extract_f(tex_s, 0)))
+    s.store(cg, s.fmul(s.load_f(cg), s.extract_f(tex_s, 1)))
+    s.store(cb, s.fmul(s.load_f(cb), s.extract_f(tex_s, 2)))
+    s.store(pa, s.fmul(s.load_f(pa), s.extract_f(tex_s, 3)))
+    s.end_if()
+
+    var wt = s.fmul(t_cur, s.load_f(pa))
+    s.store(acc_r, s.fma(wt, s.load_f(cr), s.load_f(acc_r)))
+    s.store(acc_g, s.fma(wt, s.load_f(cg), s.load_f(acc_g)))
+    s.store(acc_b, s.fma(wt, s.load_f(cb), s.load_f(acc_b)))
+    s.store(trans, s.fmul(t_cur, s.fsub(s.float(1.0), s.load_f(pa))))
     s.store(idx, s.iadd(cur, s.uint(1)))
     s.end_loop()
 

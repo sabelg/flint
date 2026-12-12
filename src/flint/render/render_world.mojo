@@ -50,7 +50,12 @@ from flint.render.aaa_3dgs import (
     GaussianSplat3D,
     compute_3dgs_bounds,
 )
-from flint.render.aaa_gpu_particles import AaaParticleEmitter
+from flint.render.aaa_gpu_particles import (
+    AaaParticleEmitter,
+    GpuMeshParticleInstance,
+    GpuRibbonStripDesc,
+    GpuSubEmitterRing,
+)
 from flint.render.aaa_npr_cel import AAA_CEL_NO_OUTLINE_MAT, AaaCelParams
 from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams, BrunetonSkyLuts
 from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS
@@ -822,6 +827,9 @@ struct RenderWorld(Resource, Copyable, Movable):
     var cluster_lights: List[AaaClusterLight]
     var particle_emitters: List[AaaParticleEmitter]
     var decals: List[GpuDecalVolume]
+    var ribbon_strips: List[GpuRibbonStripDesc]
+    var mesh_particles: List[GpuMeshParticleInstance]
+    var sub_emitter_ring: GpuSubEmitterRing
     var debug_lines: DebugLineBatch
     var overlay_lines: DebugLineBatch
     # User-facing next-gen GPU pass toggles (Neural NRC, ReSTIR GI, FFT Ocean, Surface Displacement)
@@ -846,6 +854,9 @@ struct RenderWorld(Resource, Copyable, Movable):
         self.cluster_lights = List[AaaClusterLight]()
         self.particle_emitters = List[AaaParticleEmitter]()
         self.decals = List[GpuDecalVolume]()
+        self.ribbon_strips = List[GpuRibbonStripDesc]()
+        self.mesh_particles = List[GpuMeshParticleInstance]()
+        self.sub_emitter_ring = GpuSubEmitterRing()
         self.debug_lines = DebugLineBatch()
         self.overlay_lines = DebugLineBatch()
         self.enable_neural_nrc = False
@@ -868,6 +879,9 @@ struct RenderWorld(Resource, Copyable, Movable):
         self.cluster_lights.clear()
         self.particle_emitters.clear()
         self.decals.clear()
+        self.ribbon_strips.clear()
+        self.mesh_particles.clear()
+        self.sub_emitter_ring = GpuSubEmitterRing()
         self.debug_lines.clear()
         if clear_overlay:
             self.overlay_lines.clear()
@@ -3798,6 +3812,12 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         gpu.particle_dt_sec = world.delta_time
         for emitter in world.particle_emitters:
             gpu.submit_particle_emitter(emitter)
+        for ri in range(len(world.ribbon_strips)):
+            gpu.add_vfx_ribbon_strip(world.ribbon_strips[ri])
+        for mi in range(len(world.mesh_particles)):
+            gpu.add_vfx_mesh_particle(world.mesh_particles[mi])
+        for si in range(len(world.sub_emitter_ring.items)):
+            gpu.add_vfx_sub_emitter_trigger(world.sub_emitter_ring.items[si])
         for l_i in range(len(world.cluster_lights)):
             gpu.add_cluster_light(world.cluster_lights[l_i])
         for d_i in range(len(world.decals)):

@@ -1436,8 +1436,15 @@ def gs3d_project_shader() -> List[UInt32]:
     b_proj.store_f32(pbase + UInt32(7), lin_b)
     b_proj.store_f32(pbase + UInt32(8), op)
     b_proj.store_f32(pbase + UInt32(9), vz)
-    b_proj.store_u32(pbase + UInt32(10), min_px_u | (min_py_u << UInt32(16)))
-    b_proj.store_u32(pbase + UInt32(11), max_px_u | (max_py_u << UInt32(16)))
+    # Aligned with `gs3d_tile_count_and_expand_shader` & `gpu_tile_sort`:
+    #   [10..13] = 16x16 tile AABB `(min_tx, min_ty, max_tx, max_ty)`
+    #   [14..15] = packed pixel AABB `(min_px | min_py<<16, max_px | max_py<<16)`
+    b_proj.store_u32(pbase + UInt32(10), min_px_u >> UInt32(4))
+    b_proj.store_u32(pbase + UInt32(11), min_py_u >> UInt32(4))
+    b_proj.store_u32(pbase + UInt32(12), max_px_u >> UInt32(4))
+    b_proj.store_u32(pbase + UInt32(13), max_py_u >> UInt32(4))
+    b_proj.store_u32(pbase + UInt32(14), min_px_u | (min_py_u << UInt32(16)))
+    b_proj.store_u32(pbase + UInt32(15), max_px_u | (max_py_u << UInt32(16)))
 
     # Emit 32-bit back-to-front key (`vz.bitcast_u32() ^ 0xFFFFFFFF`: largest vz sorts first at index 0)
     var slot = b_meta.atomic_add(dsl.u32(0), dsl.u32(1))
@@ -1718,8 +1725,8 @@ def gs3d_raster_shader() -> List[UInt32]:
     dsl.if_then(s_idx.lt(vis_n))
     var sid = b_vals_a.load_u32(s_idx)
     var pbase = sid * UInt32(GS3D_PROJ_WORDS)
-    var bmin_pk = b_proj.load_u32(pbase + UInt32(10))
-    var bmax_pk = b_proj.load_u32(pbase + UInt32(11))
+    var bmin_pk = b_proj.load_u32(pbase + UInt32(14))
+    var bmax_pk = b_proj.load_u32(pbase + UInt32(15))
     var s_min_x = bmin_pk & UInt32(0xFFFF)
     var s_min_y = bmin_pk >> UInt32(16)
     var s_max_x = bmax_pk & UInt32(0xFFFF)

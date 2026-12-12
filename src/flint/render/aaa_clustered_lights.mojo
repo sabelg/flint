@@ -2154,10 +2154,24 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
     var wy = s.fma(ray.direction[1], t_hit, ray.origin[1])
     var wz = s.fma(ray.direction[2], t_hit, ray.origin[2])
 
-    var best_pdf = s.fvar(s.float(0.0))
-    s.begin_if(s.ine(s.load_u(out_lid), s.uint(RESTIR_DI_EMPTY_LIGHT)))
-    s.store(best_pdf, _emit_restir_eval_p_hat_spv(s, b_clusters, s.load_u(out_lid), wx, wy, wz, nx, ny, nz)[0])
+    var center_lid = s.load_u(out_lid)
+    var center_m = s.load_u(out_m)
+    var center_ucw = s.load_f(out_ucw)
+    var p_c_yc = s.fvar(s.float(0.0))
+    s.begin_if(s.ine(center_lid, s.uint(RESTIR_DI_EMPTY_LIGHT)))
+    s.store(p_c_yc, _emit_restir_eval_p_hat_spv(s, b_clusters, center_lid, wx, wy, wz, nx, ny, nz)[0])
     s.end_if()
+
+    # Bitterli/Wyman Pairwise-MIS spatial reuse matching `restir_di_spatial_pairwise_mis_cpu`:
+    var k_f = s.float(Float32(RESTIR_DI_SPATIAL_TAPS))
+    var inv_k = s.float(Float32(1.0) / Float32(RESTIR_DI_SPATIAL_TAPS))
+    var m_c_f = s.float_from_uint(s.umax(s.uint(1), center_m))
+    var p_c_yc_v = s.load_f(p_c_yc)
+    var canon_w = s.fvar(s.float(0.0))
+    var best_pdf = s.fvar(p_c_yc_v)
+    s.store(out_lid, s.uint(RESTIR_DI_EMPTY_LIGHT))
+    s.store(out_ws, s.float(0.0))
+    s.store(out_m, s.uint(0))
 
     var rng_v = s.uvar(s.iadd(s.imul(pix, s.uint(6151)), s.iadd(s.imul(frame_idx, s.uint(12289)), s.uint(97))))
     var ox_arr = [Float32(0.85), Float32(-0.72), Float32(0.31), Float32(-0.45), Float32(0.12)]
@@ -2190,19 +2204,58 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
             s.logical_and(s.ine(nlid, s.uint(RESTIR_DI_EMPTY_LIGHT)), s.ine(nm, s.uint(0))),
         )
         s.begin_if(tap_ok)
-        var p_cur_n = _emit_restir_eval_p_hat_spv(s, b_clusters, nlid, wx, wy, wz, nx, ny, nz)[0]
-        var w_nb = s.fmul(s.fmul(p_cur_n, nucw), s.float_from_uint(nm))
+        # Reconstruct neighbor world position `(nwx, nwy, nwz)` for exact Pairwise-MIS target PDFs
+        var n_ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(npx), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
+        var n_ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(npy), s.float(0.5)), fh), s.float(2.0)))
+        var n_ray = emit_camera_ray(s, b_globals, n_ndc_x, n_ndc_y)
+        var n_cos_f = s.nmax(s.float(0.05), emit_vec3_dot(s, n_ray.direction[0], n_ray.direction[1], n_ray.direction[2], fwd_x, fwd_y, fwd_z))
+        var n_t = s.fdiv(nz_l, n_cos_f)
+        var nwx = s.fma(n_ray.direction[0], n_t, n_ray.origin[0])
+        var nwy = s.fma(n_ray.direction[1], n_t, n_ray.origin[1])
+        var nwz = s.fma(n_ray.direction[2], n_t, n_ray.origin[2])
+
+        var m_n_f = s.float_from_uint(nm)
+        var p_c_yn = _emit_restir_eval_p_hat_spv(s, b_clusters, nlid, wx, wy, wz, nx, ny, nz)[0]
+        var p_n_yn = _emit_restir_eval_p_hat_spv(s, b_clusters, nlid, nwx, nwy, nwz, nnx, nny, nnz)[0]
+        var denom_n = s.nmax(s.float(1e-7), s.fma(p_c_yn, m_c_f, s.fmul(s.fmul(p_n_yn, m_n_f), k_f)))
+        var mis_n = s.fdiv(s.fmul(p_n_yn, m_n_f), denom_n)
+        var w_nb = s.fmul(s.fmul(mis_n, p_c_yn), nucw)
         var new_ws = s.fadd(s.load_f(out_ws), w_nb)
         s.store(out_ws, new_ws)
         s.store(out_m, s.iadd(s.load_u(out_m), nm))
         s.begin_if(s.flt(s.fmul(h0[1], new_ws), w_nb))
         s.store(out_lid, nlid)
-        s.store(best_pdf, p_cur_n)
-        s.end_if()
+        s.store(best_pdf, p_c_yn)
         s.end_if()
 
-    var den = s.fmul(s.float_from_uint(s.load_u(out_m)), s.load_f(best_pdf))
-    var fin_ucw = s.select_f(s.fgt(den, s.float(1e-7)), s.fdiv(s.load_f(out_ws), den), s.float(0.0))
+        var p_n_yc = s.fvar(s.float(0.0))
+        s.begin_if(s.ine(center_lid, s.uint(RESTIR_DI_EMPTY_LIGHT)))
+        s.store(p_n_yc, _emit_restir_eval_p_hat_spv(s, b_clusters, center_lid, nwx, nwy, nwz, nnx, nny, nnz)[0])
+        s.end_if()
+        var denom_c = s.nmax(s.float(1e-7), s.fma(p_c_yc_v, m_c_f, s.fmul(s.fmul(s.load_f(p_n_yc), m_n_f), k_f)))
+        var mis_c_i = s.fdiv(s.fmul(p_c_yc_v, m_c_f), denom_c)
+        s.store(canon_w, s.fma(inv_k, mis_c_i, s.load_f(canon_w)))
+        s.begin_else()
+        s.store(canon_w, s.fadd(s.load_f(canon_w), inv_k))
+        s.end_if()
+
+    # Merge canonical center reservoir with accumulated Pairwise-MIS weight
+    var hc = _emit_pcg_hash_f01(s, s.load_u(rng_v))
+    s.store(rng_v, hc[0])
+    var w_c = s.fmul(s.fmul(s.load_f(canon_w), p_c_yc_v), center_ucw)
+    s.begin_if(s.logical_and(s.ine(center_lid, s.uint(RESTIR_DI_EMPTY_LIGHT)), s.fgt(w_c, s.float(0.0))))
+    var ws_fin = s.fadd(s.load_f(out_ws), w_c)
+    s.store(out_ws, ws_fin)
+    s.begin_if(s.flt(s.fmul(hc[1], ws_fin), w_c))
+    s.store(out_lid, center_lid)
+    s.store(best_pdf, p_c_yc_v)
+    s.end_if()
+    s.end_if()
+    s.store(out_m, s.iadd(s.load_u(out_m), center_m))
+
+    # Pairwise-MIS weights sum to 1 (not M), so `W_ucw = w_sum / best_pdf`!
+    var bpdf = s.load_f(best_pdf)
+    var fin_ucw = s.select_f(s.fgt(bpdf, s.float(1e-7)), s.fdiv(s.load_f(out_ws), bpdf), s.float(0.0))
     s.store(out_ucw, fin_ucw)
 
     # Evaluate finalized spatial reservoir directly into live HDR / demodulated direct buffer!

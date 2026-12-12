@@ -22,6 +22,18 @@ from flint.render.aaa_gpu_particles import (
     AAA_MAX_PARTICLES,
     AAA_MAX_PARTICLE_EMITTERS,
     AaaParticleEmitter,
+    GpuMeshParticleInstance,
+    GpuRibbonStripDesc,
+    GpuSubEmitterRing,
+    PARTICLE_FLAG_ADDITIVE,
+    PARTICLE_FLAG_DEPTH_SORTED,
+    PARTICLE_FLAG_FLIPBOOK,
+    PARTICLE_FLAG_STRETCH,
+    PARTICLE_FLAG_SUB_EMITTER,
+    PARTICLE_GENERIC,
+    VFX_FLIPBOOK_SLOT_NONE,
+    VFX_GPU_CARRIER_MESH,
+    VFX_GPU_CARRIER_STRIP,
     gpu_particles_emitters_word_offset,
     gpu_particles_pool_word_offset,
     gpu_particles_tile_bins_word_offset,
@@ -291,6 +303,102 @@ def record_oit_volumetrics_pass(
     )
 
 
+def lower_vfx_carriers_to_emitters(
+    base_emitters: List[AaaParticleEmitter],
+    ribbon_strips: List[GpuRibbonStripDesc],
+    mesh_particles: List[GpuMeshParticleInstance],
+    sub_emitter_ring: GpuSubEmitterRing,
+) -> List[AaaParticleEmitter]:
+    """Combines sprite emitters with v6 multi-carrier `ribbon_strips`, `mesh_particles`, and
+    `sub_emitter_ring` triggers into a unified GPU emitter batch (up to `AAA_MAX_PARTICLE_EMITTERS`)."""
+    var out = List[AaaParticleEmitter](capacity=min(AAA_MAX_PARTICLE_EMITTERS, len(base_emitters) + len(ribbon_strips) + len(mesh_particles) + len(sub_emitter_ring.items)))
+    for i in range(len(base_emitters)):
+        if len(out) >= AAA_MAX_PARTICLE_EMITTERS:
+            return out^
+        out.append(base_emitters[i].copy())
+    for ri in range(len(ribbon_strips)):
+        if len(out) >= AAA_MAX_PARTICLE_EMITTERS:
+            return out^
+        ref st = ribbon_strips[ri]
+        var fl: UInt32 = PARTICLE_FLAG_STRETCH | (PARTICLE_FLAG_ADDITIVE if st.additive else UInt32(0))
+        if st.flipbook_tex_slot != VFX_FLIPBOOK_SLOT_NONE:
+            fl |= PARTICLE_FLAG_FLIPBOOK
+        out.append(
+            AaaParticleEmitter(
+                origin=st.origin,
+                velocity=st.velocity,
+                color=st.color_start,
+                size=max(Float32(0.02), st.width_start * Float32(0.5)),
+                lifetime=Float32(0.35),
+                spawn_count=max(2, min(128, st.segment_count)),
+                archetype=PARTICLE_GENERIC,
+                spawn_radius=Float32(0.02),
+                velocity_spread=Float32(0.15),
+                gravity_scale=Float32(0.0),
+                drag=Float32(0.5),
+                end_color=st.color_end,
+                end_size=max(Float32(0.01), st.width_end * Float32(0.5)),
+                alpha=st.alpha,
+                end_alpha=Float32(0.0),
+                flags=fl,
+                carrier_kind=VFX_GPU_CARRIER_STRIP,
+                spawn_topology=UInt32(2),
+                flipbook_tex_slot=st.flipbook_tex_slot,
+                flipbook_cols=st.flipbook_cols,
+                flipbook_rows=st.flipbook_rows,
+                strip_width=st.width_start,
+            )
+        )
+    for mi in range(len(mesh_particles)):
+        if len(out) >= AAA_MAX_PARTICLE_EMITTERS:
+            return out^
+        ref mp = mesh_particles[mi]
+        out.append(
+            AaaParticleEmitter(
+                origin=mp.origin,
+                velocity=mp.velocity,
+                color=mp.color * max(Float32(1.0), mp.emissive_boost),
+                size=max(Float32(0.02), mp.scale_start),
+                lifetime=max(Float32(0.05), mp.lifetime),
+                spawn_count=max(1, min(128, mp.instance_count)),
+                archetype=PARTICLE_GENERIC,
+                spawn_radius=Float32(0.05),
+                velocity_spread=Float32(1.2),
+                gravity_scale=Float32(1.0),
+                drag=Float32(0.4),
+                end_color=mp.color,
+                end_size=max(Float32(0.01), mp.scale_end),
+                alpha=Float32(1.0),
+                end_alpha=Float32(0.25),
+                flags=PARTICLE_FLAG_DEPTH_SORTED,
+                carrier_kind=VFX_GPU_CARRIER_MESH,
+                spawn_topology=mp.spawn_topology,
+                mesh_asset_id=mi,
+            )
+        )
+    for si in range(len(sub_emitter_ring.items)):
+        if len(out) >= AAA_MAX_PARTICLE_EMITTERS:
+            return out^
+        ref tr = sub_emitter_ring.items[si]
+        out.append(
+            AaaParticleEmitter(
+                origin=tr.spawn_origin,
+                velocity=tr.spawn_velocity,
+                size=Float32(0.06),
+                lifetime=Float32(0.45),
+                spawn_count=max(1, min(128, tr.burst_count)),
+                archetype=PARTICLE_GENERIC,
+                spawn_radius=Float32(0.04),
+                velocity_spread=Float32(1.8),
+                gravity_scale=Float32(0.8),
+                drag=Float32(1.0),
+                flags=PARTICLE_FLAG_ADDITIVE | PARTICLE_FLAG_SUB_EMITTER,
+                sub_emitter_target=si,
+            )
+        )
+    return out^
+
+
 def record_gpu_particles_pass(
     mut vk: VulkanGpu,
     cur_slot: Int,
@@ -314,6 +422,9 @@ def record_gpu_particles_pass(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    frame_ribbon_strips: List[GpuRibbonStripDesc] = List[GpuRibbonStripDesc](),
+    frame_mesh_particles: List[GpuMeshParticleInstance] = List[GpuMeshParticleInstance](),
+    frame_sub_emitter_ring: GpuSubEmitterRing = GpuSubEmitterRing(),
 ):
     """Records `64K` GPU Compute Particle Simulation, `16x16` Tile Binning & Froxel-Lit Composite."""
     var q_pt = next_q
@@ -326,12 +437,15 @@ def record_gpu_particles_pass(
     var t_cnt_off = gpu_particles_tile_counts_word_offset(max_pix)
     var num_tiles = gpu_particles_tile_count(render_w, render_h)
     var t_bin_off = gpu_particles_tile_bins_word_offset(max_pix, num_tiles)
-    var n_em = min(AAA_MAX_PARTICLE_EMITTERS, len(frame_particle_emitters))
+    var all_emitters = lower_vfx_carriers_to_emitters(
+        frame_particle_emitters, frame_ribbon_strips, frame_mesh_particles, frame_sub_emitter_ring
+    )
+    var n_em = min(AAA_MAX_PARTICLE_EMITTERS, len(all_emitters))
     if n_em > 0:
         var em_words = List[UInt32](capacity=n_em * AAA_EMITTER_WORDS)
         for e_i in range(n_em):
-            var sc_e = max(0, min(4095, frame_particle_emitters[e_i].spawn_count))
-            frame_particle_emitters[e_i].append_words(em_words, particle_ring_cursor)
+            var sc_e = max(0, min(4095, all_emitters[e_i].spawn_count))
+            all_emitters[e_i].append_words(em_words, particle_ring_cursor)
             particle_ring_cursor = (particle_ring_cursor + sc_e) & 0xFFFF
         var em_stage_off = AAA_MAX_OIT_PRIMS * 16 * 4
         var em_bytes = len(em_words) * 4

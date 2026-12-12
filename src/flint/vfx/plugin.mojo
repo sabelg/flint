@@ -30,7 +30,13 @@ from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.ecs.world import Component, Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
 from flint.render.aaa_clustered_lights import AaaClusterLight
-from flint.render.aaa_gpu_particles import AAA_MAX_PARTICLE_EMITTERS, AaaParticleEmitter
+from flint.render.aaa_gpu_particles import (
+    AAA_MAX_PARTICLE_EMITTERS,
+    AaaParticleEmitter,
+    GpuMeshParticleInstance,
+    GpuRibbonStripDesc,
+    GpuSubEmitterRing,
+)
 from flint.render.material_graph import GpuDecalVolume
 from flint.render.plugin import RenderPluginStateResource
 from flint.render.render_world import RenderWorld
@@ -89,16 +95,25 @@ struct VfxRenderQueueResource(Resource, Movable):
     var emitters: List[AaaParticleEmitter]
     var lights: List[AaaClusterLight]
     var decals: List[GpuDecalVolume]
+    var ribbon_strips: List[GpuRibbonStripDesc]
+    var mesh_instances: List[GpuMeshParticleInstance]
+    var sub_emitter_ring: GpuSubEmitterRing
 
     def __init__(out self):
         self.emitters = List[AaaParticleEmitter]()
         self.lights = List[AaaClusterLight]()
         self.decals = List[GpuDecalVolume]()
+        self.ribbon_strips = List[GpuRibbonStripDesc]()
+        self.mesh_instances = List[GpuMeshParticleInstance]()
+        self.sub_emitter_ring = GpuSubEmitterRing()
 
     def clear(mut self):
         self.emitters.clear()
         self.lights.clear()
         self.decals.clear()
+        self.ribbon_strips.clear()
+        self.mesh_instances.clear()
+        self.sub_emitter_ring = GpuSubEmitterRing()
 
 
 struct VfxPlayerComponent(Component, Copyable, Movable):
@@ -358,6 +373,12 @@ def _sys_vfx_update(
                 q.lights.append(compiled.lights[li].copy())
             for di in range(len(compiled.decals)):
                 q.decals.append(compiled.decals[di].copy())
+            for ri in range(len(compiled.ribbon_strips)):
+                q.ribbon_strips.append(compiled.ribbon_strips[ri].copy())
+            for mi in range(len(compiled.mesh_instances)):
+                q.mesh_instances.append(compiled.mesh_instances[mi].copy())
+            for si in range(len(compiled.sub_emitter_ring.items)):
+                q.sub_emitter_ring.push(compiled.sub_emitter_ring.items[si])
 
         # Advance playhead
         var next_t = vp.playhead_sec + dt * max(Float32(0.0), vp.speed)
@@ -397,6 +418,14 @@ def _sys_vfx_extract(
                 rps.extra_particle_emitters.append(q.emitters[ei].copy())
         for li in range(len(q.lights)):
             rps.extra_lights.append(q.lights[li].copy())
+        for di in range(len(q.decals)):
+            rps.extra_decals.append(q.decals[di].copy())
+        for ri in range(len(q.ribbon_strips)):
+            rps.extra_ribbon_strips.append(q.ribbon_strips[ri].copy())
+        for mi in range(len(q.mesh_instances)):
+            rps.extra_mesh_particles.append(q.mesh_instances[mi].copy())
+        for si in range(len(q.sub_emitter_ring.items)):
+            rps.extra_sub_emitter_ring.push(q.sub_emitter_ring.items[si])
         return
 
     var rw_opt = resources.get_ptr_mut[RenderWorld]()
@@ -409,6 +438,12 @@ def _sys_vfx_extract(
             rw.cluster_lights.append(q.lights[li].copy())
         for di in range(len(q.decals)):
             rw.decals.append(q.decals[di].copy())
+        for ri in range(len(q.ribbon_strips)):
+            rw.ribbon_strips.append(q.ribbon_strips[ri].copy())
+        for mi in range(len(q.mesh_instances)):
+            rw.mesh_particles.append(q.mesh_instances[mi].copy())
+        for si in range(len(q.sub_emitter_ring.items)):
+            rw.sub_emitter_ring.push(q.sub_emitter_ring.items[si])
 
 
 def _has_vfx_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:

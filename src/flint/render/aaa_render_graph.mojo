@@ -1464,12 +1464,14 @@ struct AaaRenderGraph(Movable):
                     batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)
         return batch^
 
-    def emit_pass_barriers(mut self, mut vk: VulkanGpu, cmd_slot: Int, pass_index: Int):
-        """Coalesces all non-image Sync2 barriers before `pass_index` into ONE `vkCmdPipelineBarrier2` call."""
+    def emit_pass_barriers(
+        mut self, mut vk: VulkanGpu, cmd_slot: Int, pass_index: Int, include_images: Bool = True
+    ):
+        """Coalesces all Sync2 memory, buffer, and image barriers before `pass_index` into ONE `vkCmdPipelineBarrier2` call."""
         self.passes_executed_last_frame += 1
         var gfx_fam = vk.family
         var cmp_fam = vk.side_family if vk.has_side_queue() else vk.family
-        var batch = self.build_pass_barrier_batch(pass_index, gfx_fam, cmp_fam, include_images=False)
+        var batch = self.build_pass_barrier_batch(pass_index, gfx_fam, cmp_fam, include_images=include_images)
         var total = batch.total_count()
         if total > 0:
             self.buffer_barriers_emitted_last_frame += len(batch.buffer_barriers)

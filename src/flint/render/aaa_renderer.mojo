@@ -346,6 +346,10 @@ from flint.render.aaa_gpu_particles import (
     AAA_EMITTER_WORDS,
     AAA_MAX_PARTICLE_EMITTERS,
     AaaParticleEmitter,
+    GpuMeshParticleInstance,
+    GpuRibbonStripDesc,
+    GpuSubEmitterRing,
+    GpuSubEmitterTrigger,
     gpu_particle_clear_tiles_shader,
     gpu_particle_sim_and_bin_shader,
     gpu_particle_tile_composite_shader,
@@ -442,6 +446,7 @@ from flint.render.aaa_post_tsr import (
     make_lut3d_preset,
     srgb_u8_to_linear,
     tsr_v2_and_display_shader,
+    tsr_v4_mip_bias,
 )
 from flint.audio.server import AudioReactiveTelemetry
 from flint.render.aaa_pathtrace import (
@@ -497,7 +502,15 @@ from flint.render.aaa_3dgs import (
     gs3d_radix_scan_shader,
     gs3d_radix_scatter_shader,
     gs3d_raster_shader,
+    gs3d_tile_binned_raster_shader,
+    gs3d_tile_count_and_expand_shader,
     pack_3dgs_splats_flat,
+)
+from flint.render.gpu_tile_sort import (
+    blelloch_block_scan_shader,
+    tile_radix_histogram_shader,
+    tile_radix_scatter_shader,
+    tile_range_extract_shader,
 )
 from flint.render.shader_dsl import (
     AAA_GLOBALS_AUDIO_TELEMETRY_WORD,
@@ -514,12 +527,15 @@ from flint.render.aaa_foliage_field import (
     BIND_FOLIAGE_INDIRECT,
     BIND_FOLIAGE_TRAMPLES,
     BIND_FOLIAGE_VISIBLE,
+    BIND_FOLIAGE_VSM_ATLAS,
+    BIND_FOLIAGE_VSM_TABLE,
     FOLIAGE_INDIRECT_CMD_WORDS,
     FOLIAGE_INSTANCE_WORDS,
     FOLIAGE_LOD0_INDICES,
     FOLIAGE_LOD1_INDICES,
     FOLIAGE_MAX_BLADES,
     FOLIAGE_MAX_TRAMPLE_STAMPS,
+    FOLIAGE_SAMPLER_COUNT,
     FOLIAGE_STORAGE_COUNT,
     FOLIAGE_TRAMPLE_WORDS,
     DecalClusterTable,
@@ -610,6 +626,7 @@ from flint.render.aaa_pass_vsm import (
 from flint.render.aaa_pass_graph import (
     bind_hiz_mip_views_to_sets,
     build_default_aaa_render_graph,
+    build_v6_ssa_aaa_render_graph,
     create_hiz_mip_views,
     destroy_image_mip_views,
     material_asset_to_aaa_16bit,
@@ -1037,6 +1054,12 @@ struct FlintAaaVulkanRenderer(Movable):
     var pipe_3dgs_radix_scan: Int
     var pipe_3dgs_radix_scatter: Int
     var pipe_3dgs_raster: Int
+    var pipe_3dgs_tile_expand: Int
+    var pipe_3dgs_tile_scan: Int
+    var pipe_3dgs_tile_hist: Int
+    var pipe_3dgs_tile_scatter: Int
+    var pipe_3dgs_tile_ranges: Int
+    var pipe_3dgs_tile_raster: Int
     var buf_3dgs_splats: GpuBuffer
     var buf_3dgs_clouds: GpuBuffer
     var buf_3dgs_proj: GpuBuffer
@@ -1084,6 +1107,9 @@ struct FlintAaaVulkanRenderer(Movable):
     var frame_decals: List[GpuDecalVolume]
     var frame_plumes: List[AaaVolumetricPlume]
     var frame_particle_emitters: List[AaaParticleEmitter]
+    var frame_vfx_ribbon_strips: List[GpuRibbonStripDesc]
+    var frame_vfx_mesh_particles: List[GpuMeshParticleInstance]
+    var frame_vfx_sub_emitter_ring: GpuSubEmitterRing
     var particle_ring_cursor: Int
     var particles_ever_active: Bool
     var particle_dt_sec: Float32  # GPU particle simulation step per frame (set it to the game's frame time)
@@ -1105,6 +1131,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var aerial_mie_g: Float32
     var vsm: VsmPageManager
     var render_graph: AaaRenderGraph
+    var ssa_render_graph: AaaRenderGraph
     var rg_res_vis: Int
     var rg_res_depth: Int
     var rg_res_indirect: Int
@@ -1170,6 +1197,8 @@ struct FlintAaaVulkanRenderer(Movable):
     var svgf_passes: Int
     var svgf_sigma_luma: Float32
     var display_mode: UInt32
+    var hdr_peak_luminance_nits: Float32
+    var hdr_paper_white_nits: Float32
     var svgf_jitter_depth: Bool
     var tsr_history_weight: Float32
     var tsr_sharpness: Float32
@@ -1481,6 +1510,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.frame_decals = List[GpuDecalVolume]()
         self.frame_plumes = List[AaaVolumetricPlume]()
         self.frame_particle_emitters = List[AaaParticleEmitter]()
+        self.frame_vfx_ribbon_strips = List[GpuRibbonStripDesc]()
+        self.frame_vfx_mesh_particles = List[GpuMeshParticleInstance]()
+        self.frame_vfx_sub_emitter_ring = GpuSubEmitterRing()
         self.particle_ring_cursor = 0
         self.particles_ever_active = False
         self.particle_dt_sec = Float32(1.0 / 60.0)
@@ -1502,6 +1534,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.aerial_mie_g = Float32(0.80)
         self.vsm = VsmPageManager()
         self.render_graph = AaaRenderGraph()
+        self.ssa_render_graph = AaaRenderGraph()
         self.rg_res_vis = -1
         self.rg_res_depth = -1
         self.rg_res_indirect = -1
@@ -1714,6 +1747,12 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pipe_3dgs_radix_scan = 0
         self.pipe_3dgs_radix_scatter = 0
         self.pipe_3dgs_raster = 0
+        self.pipe_3dgs_tile_expand = 0
+        self.pipe_3dgs_tile_scan = 0
+        self.pipe_3dgs_tile_hist = 0
+        self.pipe_3dgs_tile_scatter = 0
+        self.pipe_3dgs_tile_ranges = 0
+        self.pipe_3dgs_tile_raster = 0
         self.buf_3dgs_splats = GpuBuffer()
         self.buf_3dgs_clouds = GpuBuffer()
         self.buf_3dgs_proj = GpuBuffer()
@@ -1774,6 +1813,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.svgf_passes = 2
         self.svgf_sigma_luma = Float32(0.65)
         self.display_mode = AAA_DISPLAY_AGX_REC709
+        self.hdr_peak_luminance_nits = Float32(1000.0)
+        self.hdr_paper_white_nits = Float32(203.0)
         self.svgf_jitter_depth = False
         self.tsr_history_weight = Float32(0.82)
         self.tsr_sharpness = Float32(0.22)
@@ -1897,6 +1938,22 @@ struct FlintAaaVulkanRenderer(Movable):
         self.rg_res_post_img = ids.post_img
         self.rg_res_svgf = ids.svgf
         self.rg_res_tsr = ids.tsr
+        _ = build_v6_ssa_aaa_render_graph(
+            self.ssa_render_graph,
+            self.render_w,
+            self.render_h,
+            self.output_w,
+            self.output_h,
+            self.max_draws,
+        )
+
+    def emit_ssa_pass_barriers_via_recorder(mut self, cmd_slot: Int, pass_index: Int) -> Int:
+        """Emits coalesced v6 SSA render-graph Sync2 barriers via an isolated `CommandRecorder`."""
+        var rec = self.vk.make_command_recorder(cmd_slot)
+        var cmp_fam = self.vk.side_family if self.vk.has_side_queue() else self.vk.family
+        return self.ssa_render_graph.emit_pass_barriers_to_recorder(
+            rec, pass_index, self.vk.family, cmp_fam, include_images=True
+        )
 
     def _allocate_and_bind_aliased_targets(mut self) -> Bool:
         self._free_aliased_targets()
@@ -6575,6 +6632,30 @@ struct FlintAaaVulkanRenderer(Movable):
             self.pipe_3dgs_raster = self.vk.create_aaa_compute_pipeline(
                 self.gs3d_pipe_layout, gs3d_raster_shader()
             )
+        if self.pipe_3dgs_tile_expand == 0:
+            self.pipe_3dgs_tile_expand = self.vk.create_aaa_compute_pipeline(
+                self.gs3d_pipe_layout, gs3d_tile_count_and_expand_shader()
+            )
+        if self.pipe_3dgs_tile_scan == 0:
+            self.pipe_3dgs_tile_scan = self.vk.create_aaa_compute_pipeline(
+                self.gs3d_pipe_layout, blelloch_block_scan_shader()
+            )
+        if self.pipe_3dgs_tile_hist == 0:
+            self.pipe_3dgs_tile_hist = self.vk.create_aaa_compute_pipeline(
+                self.gs3d_pipe_layout, tile_radix_histogram_shader()
+            )
+        if self.pipe_3dgs_tile_scatter == 0:
+            self.pipe_3dgs_tile_scatter = self.vk.create_aaa_compute_pipeline(
+                self.gs3d_pipe_layout, tile_radix_scatter_shader()
+            )
+        if self.pipe_3dgs_tile_ranges == 0:
+            self.pipe_3dgs_tile_ranges = self.vk.create_aaa_compute_pipeline(
+                self.gs3d_pipe_layout, tile_range_extract_shader()
+            )
+        if self.pipe_3dgs_tile_raster == 0:
+            self.pipe_3dgs_tile_raster = self.vk.create_aaa_compute_pipeline(
+                self.gs3d_pipe_layout, gs3d_tile_binned_raster_shader()
+            )
         if (
             self.pipe_3dgs_project == 0
             or self.pipe_3dgs_radix_hist == 0
@@ -6932,14 +7013,20 @@ struct FlintAaaVulkanRenderer(Movable):
             return False
         if self.foliage_pipe_layout == 0:
             var fl = self.vk.create_aaa_layouts(
-                FOLIAGE_STORAGE_COUNT, 0, 0, False, AAA_PUSH_BYTES, storage_image_count=0
+                FOLIAGE_STORAGE_COUNT, FOLIAGE_SAMPLER_COUNT, 0, False, AAA_PUSH_BYTES, storage_image_count=0
             )
             self.foliage_dsl = fl[0]
             self.foliage_pipe_layout = fl[1]
             if self.foliage_dsl == 0 or self.foliage_pipe_layout == 0:
                 return False
             var ps = self.vk.allocate_aaa_descriptor_sets(
-                self.foliage_dsl, FRAMES_IN_FLIGHT, FOLIAGE_STORAGE_COUNT, 0, 0, False, storage_image_count=0
+                self.foliage_dsl,
+                FRAMES_IN_FLIGHT,
+                FOLIAGE_STORAGE_COUNT,
+                FOLIAGE_SAMPLER_COUNT,
+                0,
+                False,
+                storage_image_count=0,
             )
             self.foliage_desc_pool = ps[0]
             self.foliage_desc_sets = ps[1].copy()
@@ -7030,6 +7117,10 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.vk.write_descriptor(ds, BIND_FOLIAGE_GLOBALS, self.ring_globals[s])
             if self.buf_hdr_out.size > 0:
                 self.vk.write_descriptor(ds, BIND_FOLIAGE_HDR_OUT, self.buf_hdr_out)
+            if s < len(self.ring_vsm_table) and self.ring_vsm_table[s].size > 0:
+                self.vk.write_descriptor(ds, BIND_FOLIAGE_VSM_TABLE, self.ring_vsm_table[s])
+            if self.vsm_img.view != 0 and self.samp_linear_clamp != 0:
+                self.vk.write_aaa_texture(ds, BIND_FOLIAGE_VSM_ATLAS, 0, self.samp_linear_clamp, self.vsm_img.view)
 
     def upload_foliage_dispatch(mut self, disp: FoliageFieldDispatch, sys: FoliageFieldSystem) -> Int:
         """Uploads up to 500K grass blades from `FoliageFieldDispatch` + wind/trample state to GPU."""
@@ -7581,6 +7672,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.frame_decals.clear()
         self.frame_plumes.clear()
         self.frame_particle_emitters.clear()
+        self.frame_vfx_ribbon_strips.clear()
+        self.frame_vfx_mesh_particles.clear()
+        self.frame_vfx_sub_emitter_ring = GpuSubEmitterRing()
         self.frame_cluster_lights.clear()
         self.frame_shockwaves.clear()
         self.ui_draw_list.clear()
@@ -7643,6 +7737,23 @@ struct FlintAaaVulkanRenderer(Movable):
 
     def add_particle_emitter(mut self, emitter: AaaParticleEmitter):
         self.submit_particle_emitter(emitter)
+
+    def add_vfx_ribbon_strip(mut self, strip: GpuRibbonStripDesc):
+        """Queues a v6 multi-carrier connected ribbon strip (`VFX_CARRIER_STRIP`) for this frame."""
+        if len(self.frame_vfx_ribbon_strips) < AAA_MAX_PARTICLE_EMITTERS:
+            self.frame_vfx_ribbon_strips.append(strip.copy())
+            self.particles_ever_active = True
+
+    def add_vfx_mesh_particle(mut self, inst: GpuMeshParticleInstance):
+        """Queues a v6 instanced mesh particle carrier (`VFX_CARRIER_MESH`) for this frame."""
+        if len(self.frame_vfx_mesh_particles) < AAA_MAX_PARTICLE_EMITTERS:
+            self.frame_vfx_mesh_particles.append(inst.copy())
+            self.particles_ever_active = True
+
+    def add_vfx_sub_emitter_trigger(mut self, trig: GpuSubEmitterTrigger):
+        """Queues a v6 GPU sub-emitter ring trigger (`VFX_REL_EMITS` / `VFX_REL_SPAWNS`) for this frame."""
+        self.frame_vfx_sub_emitter_ring.push(trig)
+        self.particles_ever_active = True
 
     def _is_instance_alpha_masked(self, di: AaaDrawInstance, mat_final: Int) -> Bool:
         if di.mesh_id >= 0 and di.mesh_id < len(self.mesh_alpha_masked_flags) and self.mesh_alpha_masked_flags[di.mesh_id]:
@@ -8313,7 +8424,10 @@ struct FlintAaaVulkanRenderer(Movable):
             jy_px_cur = hj[1]
             jx_clip = (jx_px_cur * Float32(2.0)) / Float32(self.render_w)
             jy_clip = (jy_px_cur * Float32(2.0)) / Float32(self.render_h)
-            mip_bias = Float32(-0.42)
+            mip_bias = tsr_v4_mip_bias(
+                Float32(self.render_w) / Float32(max(1, self.output_w)),
+                extra_bias=Float32(-0.42),
+            )
 
         var sl_glob = self.staging_ring.alloc(self.vk, cur_slot, AAA_GLOBALS_TOTAL_WORDS * 4)
         var g_addr = sl_glob.cpu_address
@@ -10380,6 +10494,9 @@ struct FlintAaaVulkanRenderer(Movable):
                     next_q,
                     q_limit,
                     prof_pairs,
+                    self.frame_vfx_ribbon_strips,
+                    self.frame_vfx_mesh_particles,
+                    self.frame_vfx_sub_emitter_ring,
                 )
 
             # Pre-TSR Stylized Lookdev 2.0 (`.flook` Object-Anchored Triplanar Hatching + Chromatic Shadow) at native `render_w x render_h`!
@@ -10617,16 +10734,22 @@ struct FlintAaaVulkanRenderer(Movable):
         # has no live pass consumer).
 
         # Direct-to-Swapchain Present vs Headless/Readback Display Tonemap + UI Overlay
-        var disp_tonemap_mode = UInt32(2) if self.display_mode == AAA_DISPLAY_SCRGB_FP16 else self.display_mode
+        # Enable `want_direct_live` for `FORMAT_R16G16B16A16_SFLOAT` (`scrgb_swapchain`) as well so
+        # live scRGB FP16 swapchains execute full AgX tonemap -> display grade -> 32^3 3D LUT ->
+        # paper-white-scaled SDF UI compositing directly instead of bypassing via `record_scrgb_pack_pass`.
         var copy_w = min(self.output_w, self.vk.swapchain_width) if self.vk.swapchain != 0 else self.output_w
         var copy_h = min(self.output_h, self.vk.swapchain_height) if self.vk.swapchain != 0 else self.output_h
         var want_direct_live = (
             self.vk.swapchain != 0
-            and (not scrgb_swapchain)
             and (not do_readback)
             and img_idx != NO_IMAGE
             and copy_w > 0
             and copy_h > 0
+        )
+        var disp_tonemap_mode = (
+            AAA_DISPLAY_SCRGB_FP16
+            if (scrgb_swapchain and want_direct_live)
+            else (UInt32(2) if self.display_mode == AAA_DISPLAY_SCRGB_FP16 else self.display_mode)
         )
         var has_direct_gfx = False
         if want_direct_live:
@@ -10680,10 +10803,13 @@ struct FlintAaaVulkanRenderer(Movable):
             next_q,
             q_limit,
             prof_pairs,
+            self.hdr_peak_luminance_nits,
+            self.hdr_paper_white_nits,
         )
 
-        # Extended Linear scRGB `R16G16B16A16_SFLOAT` (`8` bytes/pixel `RGBA16F`, `1.0 = 80 nits`) Output Pack!
-        var want_scrgb_fp16 = (self.display_mode == AAA_DISPLAY_SCRGB_FP16) or scrgb_swapchain
+        # Extended Linear scRGB `R16G16B16A16_SFLOAT` (`8` bytes/pixel `RGBA16F`, `1.0 = 80 nits`) Output Pack
+        # Fallback: only needed for headless readback or when direct swapchain present fell back to copy.
+        var want_scrgb_fp16 = ((self.display_mode == AAA_DISPLAY_SCRGB_FP16) or scrgb_swapchain) and (not direct_live)
         if want_scrgb_fp16:
             _ = self._ensure_scrgb_pack_pipeline()
             record_scrgb_pack_pass(
@@ -10696,6 +10822,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.output_h,
                 self.exposure,
                 self.push_scratch,
+                self.hdr_paper_white_nits,
             )
 
         # Feature 13 & 14: Presentation & Ring Synchronization (skip PCIe DMA readback on live swapchain unless forced!)
@@ -11335,6 +11462,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.svgf_passes = other.svgf_passes
         self.svgf_sigma_luma = other.svgf_sigma_luma
         self.display_mode = other.display_mode
+        self.hdr_peak_luminance_nits = other.hdr_peak_luminance_nits
+        self.hdr_paper_white_nits = other.hdr_paper_white_nits
         self.svgf_jitter_depth = other.svgf_jitter_depth
         self.tsr_history_weight = other.tsr_history_weight
         self.tsr_sharpness = other.tsr_sharpness
@@ -11899,6 +12028,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.raster_fallbacks.clear_frame()
 
         self.frame_particle_emitters.clear()
+        self.frame_vfx_ribbon_strips.clear()
+        self.frame_vfx_mesh_particles.clear()
+        self.frame_vfx_sub_emitter_ring = GpuSubEmitterRing()
         self.particles_ever_active = False
         self.particle_ring_cursor = 0
         self.frame_plumes.clear()
@@ -12226,6 +12358,24 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_3dgs_raster != 0:
             self.vk.destroy_pipeline(self.pipe_3dgs_raster)
             self.pipe_3dgs_raster = 0
+        if self.pipe_3dgs_tile_expand != 0:
+            self.vk.destroy_pipeline(self.pipe_3dgs_tile_expand)
+            self.pipe_3dgs_tile_expand = 0
+        if self.pipe_3dgs_tile_scan != 0:
+            self.vk.destroy_pipeline(self.pipe_3dgs_tile_scan)
+            self.pipe_3dgs_tile_scan = 0
+        if self.pipe_3dgs_tile_hist != 0:
+            self.vk.destroy_pipeline(self.pipe_3dgs_tile_hist)
+            self.pipe_3dgs_tile_hist = 0
+        if self.pipe_3dgs_tile_scatter != 0:
+            self.vk.destroy_pipeline(self.pipe_3dgs_tile_scatter)
+            self.pipe_3dgs_tile_scatter = 0
+        if self.pipe_3dgs_tile_ranges != 0:
+            self.vk.destroy_pipeline(self.pipe_3dgs_tile_ranges)
+            self.pipe_3dgs_tile_ranges = 0
+        if self.pipe_3dgs_tile_raster != 0:
+            self.vk.destroy_pipeline(self.pipe_3dgs_tile_raster)
+            self.pipe_3dgs_tile_raster = 0
         if self.gs3d_desc_pool != 0 or self.gs3d_dsl != 0 or self.gs3d_pipe_layout != 0:
             self.vk.destroy_aaa_descriptors(self.gs3d_desc_pool, self.gs3d_dsl, self.gs3d_pipe_layout)
             self.gs3d_desc_pool = 0

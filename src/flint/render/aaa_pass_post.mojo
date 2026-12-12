@@ -29,6 +29,7 @@ from flint.render.aaa_post_tsr import (
     LUT3D_FLAG_CDL_ENABLE,
     bloom_mip_word_offset,
     dof_scratch_word_offset,
+    tsr_v4_mip_bias,
 )
 from flint.render.sketch_effects import (
     FlookLookdevProfile,
@@ -122,6 +123,70 @@ def record_tsr_resolve_pass(
     if use_prof and q_tsr + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_tsr + 1, PIPELINE_BOTTOM)
     return out_ldr_off
+
+
+def compute_live_tsr_mip_bias(render_w: Int, output_w: Int, extra_bias: Float32 = -0.42) -> Float32:
+    """Computes `FlintTSR v4` resolution-aware texture LOD bias (`log2(render_w / output_w) + extra_bias`)."""
+    return tsr_v4_mip_bias(Float32(max(1, render_w)) / Float32(max(1, output_w)), extra_bias)
+
+
+def record_tsr_v4_image_resolve_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_tsr_v4: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    render_w: Int,
+    render_h: Int,
+    output_w: Int,
+    output_h: Int,
+    reset_history: Bool,
+    base_blend_alpha: Float32,
+    normal_lock_thresh: Float32,
+    jitter_x_px: Float32,
+    jitter_y_px: Float32,
+    ycocg_gamma: Float32,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+):
+    """Records image-backed `FlintTSR v4` resolve with Halton unjittering & 3x3 YCoCg variance clipping."""
+    var q_tsr4 = next_q
+    if use_prof and q_tsr4 + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_tsr4, PIPELINE_TOP)
+        next_q += 2
+        prof_pairs.append((String("FlintTsrV4ImageResolve"), q_tsr4))
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(output_w)
+    push_scratch[1] = UInt32(output_h)
+    push_scratch[2] = UInt32(render_w)
+    push_scratch[3] = UInt32(render_h)
+    push_scratch[4] = UInt32(1) if reset_history else UInt32(0)
+    push_scratch[5] = bitcast[DType.uint32](base_blend_alpha)
+    push_scratch[6] = bitcast[DType.uint32](normal_lock_thresh)
+    push_scratch[7] = bitcast[DType.uint32](jitter_x_px)
+    push_scratch[8] = bitcast[DType.uint32](jitter_y_px)
+    push_scratch[9] = bitcast[DType.uint32](ycocg_gamma)
+    vk.dispatch_aaa(
+        cur_slot,
+        pipe_tsr_v4,
+        pipe_layout,
+        desc_set,
+        push_scratch,
+        (output_w + 7) // 8,
+        (output_h + 7) // 8,
+    )
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+    if use_prof and q_tsr4 + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_tsr4 + 1, PIPELINE_BOTTOM)
 
 
 def record_bokeh_dof_pass(

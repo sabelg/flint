@@ -44,20 +44,24 @@ def sota_draw_unpack(vertex_index: UInt32, instance_index: UInt32) -> Tuple[Int,
 
 
 def sota_vis_encode(inst: Int, meshlet: Int, mat: Int, prim: Int) -> Tuple[UInt32, UInt32]:
-    var lo = UInt32(meshlet % SOTA_VIS_LO_MOD + 1)
-    var hi = UInt32(meshlet // SOTA_VIS_LO_MOD)
-    var w0 = (UInt32(inst) << 17) | lo
-    var w1 = (UInt32(mat) << 16) | (hi << 8) | (UInt32(prim) & UInt32(0xFF))
+    """Unified 40-bit VisBuffer encoding matching `aaa_visbuffer.mojo` & `aaa_visbuffer_shade.mojo`:
+      word0 = ((inst & 0x3FF) << 22) | min(meshlet + 1, 0x3FFFFF)   (22-bit meshlet 1..4,194,303, 0 = sky)
+      word1 = (mat << 16) | (((inst >> 10) & 0xFF) << 8) | (prim & 0xFF)  (18-bit instance, 16-bit mat, 8-bit prim)
+    """
+    var ml_enc = UInt32(min(meshlet + 1, 0x3FFFFF))
+    var w0 = ((UInt32(inst) & UInt32(0x3FF)) << UInt32(22)) | ml_enc
+    var w1 = (UInt32(mat) << UInt32(16)) | (((UInt32(inst) >> UInt32(10)) & UInt32(0xFF)) << UInt32(8)) | (UInt32(prim) & UInt32(0xFF))
     return (w0, w1)
 
 
 def sota_vis_decode(w0: UInt32, w1: UInt32) -> Tuple[Int, Int, Int, Int]:
     """`(inst, meshlet, mat, prim)`; meshlet is -1 for an empty (sky) texel."""
-    if w0 == 0:
+    var ml_raw = w0 & UInt32(0x3FFFFF)
+    if ml_raw == 0:
         return (-1, -1, -1, -1)
-    var lo = Int(w0 & UInt32(0x1FFFF))
-    var hi = Int((w1 >> 8) & UInt32(0xFF))
-    return (Int(w0 >> 17), hi * SOTA_VIS_LO_MOD + lo - 1, Int(w1 >> 16), Int(w1 & UInt32(0xFF)))
+    var inst = Int(((w0 >> UInt32(22)) & UInt32(0x3FF)) | (((w1 >> UInt32(8)) & UInt32(0xFF)) << UInt32(10)))
+    var ml = Int(ml_raw - UInt32(1))
+    return (inst, ml, Int(w1 >> UInt32(16)), Int(w1 & UInt32(0xFF)))
 
 
 # ---------------------------------------------------------------- SPIR-V emitters
@@ -79,18 +83,30 @@ def emit_sota_draw_first_instance(mut s: AaaSpirvModule, inst: UInt32, meshlet: 
 
 
 def emit_sota_vis_payload(mut s: AaaSpirvModule, inst: UInt32, meshlet: UInt32, mat: UInt32) -> Tuple[UInt32, UInt32]:
-    """`(word0, word1_base)`; the fragment shader ORs the primitive id (< 256) into word1."""
-    var m = s.uint(UInt32(SOTA_VIS_LO_MOD))
-    var w0 = s.bit_or(s.shl(inst, s.uint(17)), s.iadd(s.umod(meshlet, m), s.uint(1)))
-    var w1 = s.bit_or(s.shl(mat, s.uint(16)), s.shl(s.udiv(meshlet, m), s.uint(8)))
+    """`(word0, word1_base)` matching `aaa_visbuffer.mojo` 22-bit meshlet / 18-bit instance layout;
+    the fragment shader ORs the primitive id (`< 256`) into `word1`."""
+    var w0 = s.bit_or(
+        s.shl(s.bit_and(inst, s.uint(0x3FF)), s.uint(22)),
+        s.umin(s.iadd(meshlet, s.uint(1)), s.uint(0x3FFFFF)),
+    )
+    var w1 = s.bit_or(
+        s.shl(mat, s.uint(16)),
+        s.shl(s.bit_and(s.shr(inst, s.uint(10)), s.uint(0xFF)), s.uint(8)),
+    )
     return (w0, w1)
 
 
 def emit_sota_vis_meshlet(mut s: AaaSpirvModule, vis0: UInt32, vis1: UInt32) -> UInt32:
-    """Global meshlet id of a non-empty VisBuffer texel."""
-    var lo = s.bit_and(vis0, s.uint(0x1FFFF))
-    var hi = s.bit_and(s.shr(vis1, s.uint(8)), s.uint(0xFF))
-    return s.isub(s.iadd(s.imul(hi, s.uint(UInt32(SOTA_VIS_LO_MOD))), lo), s.uint(1))
+    """Global 22-bit meshlet id of a non-empty VisBuffer texel (`(vis0 & 0x3FFFFF) - 1`)."""
+    _ = vis1
+    return s.isub(s.bit_and(vis0, s.uint(0x3FFFFF)), s.uint(1))
+
+
+def emit_sota_vis_instance(mut s: AaaSpirvModule, vis0: UInt32, vis1: UInt32) -> UInt32:
+    """18-bit instance id of a non-empty VisBuffer texel (`((vis0 >> 22) & 0x3FF) | (((vis1 >> 8) & 0xFF) << 10)`)."""
+    var lo = s.bit_and(s.shr(vis0, s.uint(22)), s.uint(0x3FF))
+    var hi = s.shl(s.bit_and(s.shr(vis1, s.uint(8)), s.uint(0xFF)), s.uint(10))
+    return s.bit_or(lo, hi)
 
 
 def emit_sota_vis_prim(mut s: AaaSpirvModule, vis1: UInt32) -> UInt32:

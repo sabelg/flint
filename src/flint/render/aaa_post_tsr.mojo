@@ -1643,11 +1643,16 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
     var exp_g = s.fmul(s.load_f(fin_g), exposure)
     var exp_b = s.fmul(s.load_f(fin_b), exposure)
 
+    var raw_peak_nits = s.push_float(11)
+    var raw_pw_nits = s.push_float(12)
+    var peak_nits = s.select_f(s.fgt(raw_peak_nits, s.float(1.0)), raw_peak_nits, s.float(1000.0))
+    var pw_nits = s.select_f(s.fgt(raw_pw_nits, s.float(1.0)), raw_pw_nits, s.float(203.0))
+
     var packed_px = s.uvar(s.uint(0xFF000000))
     s.begin_if(s.ieq(disp_mode, s.uint(AAA_DISPLAY_HDR10_PQ)))
     # Closed-loop HDR10 PQ: display-peak-aware AgX -> display grade -> opt-in 3D LUT -> Rec.2020 -> ST.2084 PQ
-    var hdr_peak_scale = s.float(4.926)  # 1000 nits / 203 nits paper white
-    var hdr_inv_peak = s.float(1.0 / 4.926)
+    var hdr_peak_scale = s.nmax(s.float(1.0), s.fdiv(peak_nits, pw_nits))
+    var hdr_inv_peak = s.fdiv(s.float(1.0), hdr_peak_scale)
     var agx_hdr = _emit_agx_tonemap(
         s,
         s.fmul(exp_r, hdr_inv_peak),
@@ -1788,6 +1793,11 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
     var exp_g = s.fmul(s.load_f(fin_g), exposure)
     var exp_b = s.fmul(s.load_f(fin_b), exposure)
 
+    var raw_peak_nits_d = s.push_float(11)
+    var raw_pw_nits_d = s.push_float(12)
+    var peak_nits_d = s.select_f(s.fgt(raw_peak_nits_d, s.float(1.0)), raw_peak_nits_d, s.float(1000.0))
+    var pw_nits_d = s.select_f(s.fgt(raw_pw_nits_d, s.float(1.0)), raw_pw_nits_d, s.float(203.0))
+
     var out_r = s.fvar(s.float(0.0))
     var out_g = s.fvar(s.float(0.0))
     var out_b = s.fvar(s.float(0.0))
@@ -1797,8 +1807,8 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
     )
     s.begin_if(is_hdr_mode)
     # Unified HDR10 PQ + Extended Linear scRGB FP16 closed-loop AgX -> Grade -> 3D LUT -> Output OETF/Scale
-    var hdr_peak_scale = s.float(4.926)  # 1000 nits / 203 nits paper white
-    var hdr_inv_peak = s.float(1.0 / 4.926)
+    var hdr_peak_scale = s.nmax(s.float(1.0), s.fdiv(peak_nits_d, pw_nits_d))
+    var hdr_inv_peak = s.fdiv(s.float(1.0), hdr_peak_scale)
     var agx_d = _emit_agx_tonemap(
         s,
         s.fmul(exp_r, hdr_inv_peak),
@@ -1834,8 +1844,8 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
     s.store(out_g, _emit_st2084_pq_oetf(s, g2020))
     s.store(out_b, _emit_st2084_pq_oetf(s, b2020))
     s.begin_else()
-    # Extended Linear scRGB FP16: 1.0 == 80 nits, paper_white == 203/80 == 2.5375
-    var scrgb_pw = s.float(203.0 / 80.0)
+    # Extended Linear scRGB FP16: 1.0 == 80 nits, paper_white == pw_nits / 80.0
+    var scrgb_pw = s.fdiv(pw_nits_d, s.float(80.0))
     s.store(out_r, s.fmul(lr_d, scrgb_pw))
     s.store(out_g, s.fmul(lg_d, scrgb_pw))
     s.store(out_b, s.fmul(lb_d, scrgb_pw))
@@ -1939,6 +1949,11 @@ def aaa_display_present_fragment_shader() -> List[UInt32]:
     var exp_g = s.fmul(base_g, exposure)
     var exp_b = s.fmul(base_b, exposure)
 
+    var raw_peak_nits_d = s.push_float(11)
+    var raw_pw_nits_d = s.push_float(12)
+    var peak_nits_d = s.select_f(s.fgt(raw_peak_nits_d, s.float(1.0)), raw_peak_nits_d, s.float(1000.0))
+    var pw_nits_d = s.select_f(s.fgt(raw_pw_nits_d, s.float(1.0)), raw_pw_nits_d, s.float(203.0))
+
     var out_r = s.fvar(s.float(0.0))
     var out_g = s.fvar(s.float(0.0))
     var out_b = s.fvar(s.float(0.0))
@@ -1948,8 +1963,8 @@ def aaa_display_present_fragment_shader() -> List[UInt32]:
     )
     s.begin_if(is_hdr_mode)
     # Unified HDR10 PQ + Extended Linear scRGB FP16 closed-loop AgX -> Grade -> 3D LUT -> Output OETF/Scale
-    var hdr_peak_scale = s.float(4.926)  # 1000 nits / 203 nits paper white
-    var hdr_inv_peak = s.float(1.0 / 4.926)
+    var hdr_peak_scale = s.nmax(s.float(1.0), s.fdiv(peak_nits_d, pw_nits_d))
+    var hdr_inv_peak = s.fdiv(s.float(1.0), hdr_peak_scale)
     var agx_d = _emit_agx_tonemap(
         s,
         s.fmul(exp_r, hdr_inv_peak),
@@ -1985,8 +2000,8 @@ def aaa_display_present_fragment_shader() -> List[UInt32]:
     s.store(out_g, _emit_st2084_pq_oetf(s, g2020))
     s.store(out_b, _emit_st2084_pq_oetf(s, b2020))
     s.begin_else()
-    # Extended Linear scRGB FP16: 1.0 == 80 nits, paper_white == 203/80 == 2.5375
-    var scrgb_pw = s.float(203.0 / 80.0)
+    # Extended Linear scRGB FP16: 1.0 == 80 nits, paper_white == pw_nits / 80.0
+    var scrgb_pw = s.fdiv(pw_nits_d, s.float(80.0))
     s.store(out_r, s.fmul(lr_d, scrgb_pw))
     s.store(out_g, s.fmul(lg_d, scrgb_pw))
     s.store(out_b, s.fmul(lb_d, scrgb_pw))
@@ -2730,9 +2745,10 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
       4 = `out_hist_img` (`storage image2D` RGBA16F output-res resolved HDR + confidence)
       5 = `out_lock_img` (`storage image2D` RGBA16F output-res updated `(confidence, nx, ny, depth)`)
     Push[0]=out_w, Push[1]=out_h, Push[2]=render_w, Push[3]=render_h,
-    Push[4]=reset_history, Push[5]=base_blend_alpha_bits, Push[6]=normal_lock_thresh_bits.
+    Push[4]=reset_history, Push[5]=base_blend_alpha_bits, Push[6]=normal_lock_thresh_bits,
+    Push[7]=jitter_x_px_bits, Push[8]=jitter_y_px_bits, Push[9]=ycocg_gamma_bits (default 1.0).
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=8)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=10)
     var tex_cur = s.sampled_image_2d(0)
     var tex_hist = s.sampled_image_2d(1)
     var tex_meta = s.sampled_image_2d(2)
@@ -2749,6 +2765,10 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var reset_h = s.ine(s.push_word(4), s.uint(0))
     var base_alpha = s.nclamp(s.push_float(5), s.float(0.03), s.float(1.0))
     var norm_thresh = s.nclamp(s.push_float(6), s.float(0.0), s.float(1.0))
+    var jit_x_px = s.push_float(7)
+    var jit_y_px = s.push_float(8)
+    var raw_gamma = s.push_float(9)
+    var var_gamma = s.select_f(s.fgt(raw_gamma, s.float(0.01)), s.nclamp(raw_gamma, s.float(0.5), s.float(2.5)), s.float(1.0))
     s.return_if(s.logical_or(s.uge(dx, out_w), s.uge(dy, out_h)))
 
     var fow = s.float_from_uint(out_w)
@@ -2762,14 +2782,22 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
 
     var u = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), inv_ow)
     var v = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), inv_oh)
-    var uv = s.vec2(u, v)
 
-    # Current-frame Blackman-Harris / 5-tap cross spatial reconstruction + neighborhood bounds
-    var c_mid = s.sample_2d_lod(tex_cur, uv, s.float(0.0))
-    var c_l = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u, inv_rw), v), s.float(0.0))
-    var c_r = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u, inv_rw), v), s.float(0.0))
-    var c_t = s.sample_2d_lod(tex_cur, s.vec2(u, s.fsub(v, inv_rh)), s.float(0.0))
-    var c_b = s.sample_2d_lod(tex_cur, s.vec2(u, s.fadd(v, inv_rh)), s.float(0.0))
+    # Halton sub-pixel unjittered coordinate for current-frame sampling
+    var u_cur = s.nclamp(s.fsub(u, s.fmul(jit_x_px, inv_rw)), s.float(0.0), s.float(1.0))
+    var v_cur = s.nclamp(s.fsub(v, s.fmul(jit_y_px, inv_rh)), s.float(0.0), s.float(1.0))
+    var uv_cur = s.vec2(u_cur, v_cur)
+
+    # Full 3x3 neighborhood sampling around unjittered current pixel for Blackman-Harris + YCoCg variance clipping
+    var c_mid = s.sample_2d_lod(tex_cur, uv_cur, s.float(0.0))
+    var c_l = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u_cur, inv_rw), v_cur), s.float(0.0))
+    var c_r = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u_cur, inv_rw), v_cur), s.float(0.0))
+    var c_t = s.sample_2d_lod(tex_cur, s.vec2(u_cur, s.fsub(v_cur, inv_rh)), s.float(0.0))
+    var c_b = s.sample_2d_lod(tex_cur, s.vec2(u_cur, s.fadd(v_cur, inv_rh)), s.float(0.0))
+    var c_tl = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u_cur, inv_rw), s.fsub(v_cur, inv_rh)), s.float(0.0))
+    var c_tr = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u_cur, inv_rw), s.fsub(v_cur, inv_rh)), s.float(0.0))
+    var c_bl = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u_cur, inv_rw), s.fadd(v_cur, inv_rh)), s.float(0.0))
+    var c_br = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u_cur, inv_rw), s.fadd(v_cur, inv_rh)), s.float(0.0))
 
     var cr = s.extract_f(c_mid, 0); var cg = s.extract_f(c_mid, 1); var cb = s.extract_f(c_mid, 2)
     var lr = s.extract_f(c_l, 0); var lg = s.extract_f(c_l, 1); var lb = s.extract_f(c_l, 2)
@@ -2782,14 +2810,32 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var cur_g = s.fma(cg, s.float(0.52), s.fmul(s.fadd(s.fadd(lg, rg), s.fadd(tg, bg)), s.float(0.12)))
     var cur_b = s.fma(cb, s.float(0.52), s.fmul(s.fadd(s.fadd(lb, rb), s.fadd(tb, bb)), s.float(0.12)))
 
-    var min_r = s.nmin(cr, s.nmin(s.nmin(lr, rr), s.nmin(tr, br)))
-    var min_g = s.nmin(cg, s.nmin(s.nmin(lg, rg), s.nmin(tg, bg)))
-    var min_b = s.nmin(cb, s.nmin(s.nmin(lb, rb), s.nmin(tb, bb)))
-    var max_r = s.nmax(cr, s.nmax(s.nmax(lr, rr), s.nmax(tr, br)))
-    var max_g = s.nmax(cg, s.nmax(s.nmax(lg, rg), s.nmax(tg, bg)))
-    var max_b = s.nmax(cb, s.nmax(s.nmax(lb, rb), s.nmax(tb, bb)))
+    # 3x3 YCoCg first & second moments (`m1`, `m2`) for variance-guided AABB clipping
+    var m1_y = s.fvar(s.float(0.0)); var m1_co = s.fvar(s.float(0.0)); var m1_cg = s.fvar(s.float(0.0))
+    var m2_y = s.fvar(s.float(0.0)); var m2_co = s.fvar(s.float(0.0)); var m2_cg = s.fvar(s.float(0.0))
+    var taps = [c_mid, c_l, c_r, c_t, c_b, c_tl, c_tr, c_bl, c_br]
+    for ti in range(9):
+        var t_r = s.extract_f(taps[ti], 0)
+        var t_g = s.extract_f(taps[ti], 1)
+        var t_b = s.extract_f(taps[ti], 2)
+        var ty_c = s.fma(t_r, s.float(0.25), s.fma(t_g, s.float(0.5), s.fmul(t_b, s.float(0.25))))
+        var tco_c = s.fsub(s.fmul(t_r, s.float(0.5)), s.fmul(t_b, s.float(0.5)))
+        var tcg_c = s.fsub(s.fmul(t_g, s.float(0.5)), s.fma(t_r, s.float(0.25), s.fmul(t_b, s.float(0.25))))
+        s.store(m1_y, s.fadd(s.load_f(m1_y), ty_c))
+        s.store(m1_co, s.fadd(s.load_f(m1_co), tco_c))
+        s.store(m1_cg, s.fadd(s.load_f(m1_cg), tcg_c))
+        s.store(m2_y, s.fma(ty_c, ty_c, s.load_f(m2_y)))
+        s.store(m2_co, s.fma(tco_c, tco_c, s.load_f(m2_co)))
+        s.store(m2_cg, s.fma(tcg_c, tcg_c, s.load_f(m2_cg)))
+    var inv9 = s.float(1.0 / 9.0)
+    var mu_y = s.fmul(s.load_f(m1_y), inv9)
+    var mu_co = s.fmul(s.load_f(m1_co), inv9)
+    var mu_cg = s.fmul(s.load_f(m1_cg), inv9)
+    var sig_y = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.fmul(s.load_f(m2_y), inv9), s.fmul(mu_y, mu_y))))
+    var sig_co = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.fmul(s.load_f(m2_co), inv9), s.fmul(mu_co, mu_co))))
+    var sig_cg = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.fmul(s.load_f(m2_cg), inv9), s.fmul(mu_cg, mu_cg))))
 
-    var meta = s.sample_2d_lod(tex_meta, uv, s.float(0.0))
+    var meta = s.sample_2d_lod(tex_meta, uv_cur, s.float(0.0))
     var vx = s.extract_f(meta, 0)
     var vy = s.extract_f(meta, 1)
     var cur_z = s.extract_f(meta, 2)
@@ -2850,20 +2896,30 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var hg = s.nmax(s.float(0.0), s.fmul(s.fma(s.extract_f(s0, 1), k0, s.fma(s.extract_f(s1, 1), k1, s.fma(s.extract_f(s2, 1), k2, s.fma(s.extract_f(s3, 1), k3, s.fmul(s.extract_f(s4, 1), k4))))), k_sum))
     var hb = s.nmax(s.float(0.0), s.fmul(s.fma(s.extract_f(s0, 2), k0, s.fma(s.extract_f(s1, 2), k1, s.fma(s.extract_f(s2, 2), k2, s.fma(s.extract_f(s3, 2), k3, s.fmul(s.extract_f(s4, 2), k4))))), k_sum))
 
-    # Clamp bicubic history to neighborhood bounds
-    var chr = s.nclamp(hr, min_r, max_r)
-    var chg = s.nclamp(hg, min_g, max_g)
-    var chb = s.nclamp(hb, min_b, max_b)
+    # 3x3 YCoCg variance AABB clipping (`[mu - gamma*sigma, mu + gamma*sigma]`)
+    var hy_c = s.fma(hr, s.float(0.25), s.fma(hg, s.float(0.5), s.fmul(hb, s.float(0.25))))
+    var hco_c = s.fsub(s.fmul(hr, s.float(0.5)), s.fmul(hb, s.float(0.5)))
+    var hcg_c = s.fsub(s.fmul(hg, s.float(0.5)), s.fma(hr, s.float(0.25), s.fmul(hb, s.float(0.25))))
+    var cy_c = s.nclamp(hy_c, s.fsub(mu_y, s.fmul(var_gamma, sig_y)), s.fma(var_gamma, sig_y, mu_y))
+    var cco_c = s.nclamp(hco_c, s.fsub(mu_co, s.fmul(var_gamma, sig_co)), s.fma(var_gamma, sig_co, mu_co))
+    var ccg_c = s.nclamp(hcg_c, s.fsub(mu_cg, s.fmul(var_gamma, sig_cg)), s.fma(var_gamma, sig_cg, mu_cg))
+    var chr = s.nmax(s.float(0.0), s.fsub(s.fadd(cy_c, cco_c), ccg_c))
+    var chg = s.nmax(s.float(0.0), s.fadd(cy_c, ccg_c))
+    var chb = s.nmax(s.float(0.0), s.fsub(s.fsub(cy_c, cco_c), ccg_c))
 
-    # Persistent sample-confidence + normal/depth lock rejection
+    # Persistent sample-confidence + 2-component octahedral normal & depth lock rejection
     var prev_lock = s.sample_2d_lod(tex_lock, s.vec2(hist_u, hist_v), s.float(0.0))
     var prev_conf = s.nclamp(s.extract_f(prev_lock, 0), s.float(0.0), s.float(16.0))
     var prev_z = s.extract_f(prev_lock, 3)
     var z_diff = s.fabs(s.fsub(cur_z, prev_z))
     var z_ok = s.flt(z_diff, s.fma(s.fabs(cur_z), s.float(0.08), s.float(0.05)))
     var prev_nx = s.extract_f(prev_lock, 1)
+    var prev_ny = s.extract_f(prev_lock, 2)
     var cur_nx = s.extract_f(c_mid, 3)
-    var n_ok = s.fge(s.fsub(s.float(1.0), s.fabs(s.fsub(cur_nx, prev_nx))), norm_thresh)
+    # Derive second normal component `cur_ny` from vertical depth/normal differential across neighbors
+    var cur_ny = s.nclamp(s.fsub(s.extract_f(c_b, 3), s.extract_f(c_t, 3)), s.float(-1.0), s.float(1.0))
+    var n_err = s.fadd(s.fabs(s.fsub(cur_nx, prev_nx)), s.fabs(s.fsub(cur_ny, prev_ny)))
+    var n_ok = s.fge(s.fsub(s.float(1.0), s.fmul(n_err, s.float(0.5))), norm_thresh)
     var valid_h = s.logical_and(s.logical_not(reset_h), s.logical_and(in_hist, s.logical_and(z_ok, n_ok)))
 
     var eff_conf = s.select_f(valid_h, s.nmin(s.float(16.0), s.fadd(prev_conf, s.float(1.0))), s.float(1.0))
@@ -2892,7 +2948,7 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
 
     var coord = s.uvec2(dx, dy)
     s.image_write(img_out, coord, s.vec4(fin_r, fin_g, fin_b, eff_conf))
-    s.image_write(img_lock, coord, s.vec4(eff_conf, cur_nx, s.extract_f(prev_lock, 2), cur_z))
+    s.image_write(img_lock, coord, s.vec4(eff_conf, cur_nx, cur_ny, cur_z))
     return s.finish()
 
 

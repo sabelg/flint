@@ -49,28 +49,48 @@ from flint.render.aaa_3dgs import (
     GS3D_SH16_GPU_WORDS,
     GaussianSplat3D,
     ShRest45,
+    gs3d_project_shader,
+    gs3d_raster_shader,
     gs3d_tile_bin_and_sort_cpu,
     gs3d_tile_binned_raster_shader,
     gs3d_tile_count_and_expand_shader,
     pack_splat_sh16,
     unpack_splat_sh16,
 )
+from flint.render.aaa_clustered_lights import restir_di_spatial_reuse_shader
+from flint.render.aaa_foliage_field import (
+    foliage_forward_fragment_shader,
+    foliage_forward_vertex_shader,
+)
+from flint.render.aaa_gi_svgf import svgf_temporal_reproject_shader
 from flint.render.aaa_glass import (
     AaaGlassLayerSample,
     aaa_glass_hzb_ssr_refract_shader,
     compose_multi_layer_glass_water_cpu,
 )
 from flint.render.aaa_gpu_particles import (
+    AAA_EMITTER_WORDS,
+    AaaParticleEmitter,
+    GpuMeshParticleInstance,
+    GpuRibbonStripDesc,
+    GpuSubEmitterRing,
+    GpuSubEmitterTrigger,
+    PARTICLE_FLAG_ADDITIVE,
     PARTICLE_FLAG_DEPTH_SORTED,
     PARTICLE_FLAG_FLIPBOOK,
     PARTICLE_FLAG_SUB_EMITTER,
+    PARTICLE_GENERIC,
     VFX_GPU_CARRIER_MESH,
     VFX_GPU_CARRIER_STRIP,
     eval_flipbook_sub_uv_cpu,
+    gpu_particle_sim_and_bin_shader,
+    gpu_particle_tile_composite_shader,
     gpu_particle_tile_sorted_flipbook_shader,
     gpu_vfx_mesh_instance_sim_shader,
     gpu_vfx_ribbon_strip_build_shader,
+    pack_vfx_emitter_v6_word,
     sort_tile_particles_depth16_cpu,
+    unpack_vfx_emitter_v6_word,
 )
 from flint.render.aaa_oit_volumetrics import (
     TranslucentTriangleDesc,
@@ -78,7 +98,9 @@ from flint.render.aaa_oit_volumetrics import (
     kbuffer_translucent_tri_raster_shader,
     kbuffer_translucent_tri_resolve_shader,
 )
+from flint.render.aaa_pass_effects import lower_vfx_carriers_to_emitters
 from flint.render.aaa_pass_graph import build_v6_ssa_aaa_render_graph
+from flint.render.aaa_pass_post import compute_live_tsr_mip_bias
 from flint.render.aaa_pass_staging import AsyncStagingRingTracker
 from flint.render.aaa_post_tsr import (
     AAA_DISPLAY_EXTENDED_SCRGB_FP16,
@@ -102,11 +124,30 @@ from flint.render.aaa_render_graph import (
     RG_USAGE_COMPUTE_WRITE,
     RgResourceAccess,
 )
+from flint.render.aaa_renderer import FlintAaaVulkanRenderer
+from flint.render.aaa_spec_reblur import spec_reblur_temporal_shader
+from flint.render.aaa_vsm import vsm_mark_pages_shader
 from flint.render.aaa_water import (
     AaaWaterVolumeDesc,
     aaa_water_hzb_refract_and_underwater_shader,
     eval_water_underwater_and_sloped_cpu,
 )
+from flint.render.material_graph import (
+    StandardPbrMaterialNode,
+    compile_surface_material_shader,
+)
+from flint.render.plugin import RenderPluginStateResource
+from flint.render.simd_canvas import SimdCanvas
+from flint.render.sota_geometry_visid import sota_vis_decode, sota_vis_encode
+from flint.render.ui_cpu_raster import rasterize_ui_draw_list_cpu
+from flint.render.ui_overlay import (
+    aaa_ui_overlay_direct_shader,
+    aaa_ui_overlay_shader,
+    aaa_ui_present_fragment_shader,
+)
+from flint.render.font import SdfFont
+from flint.ui.draw_list import UiDrawList
+from flint.vfx.plugin import VfxRenderQueueResource
 from flint.render.gpu_tile_sort import (
     KBUF_LAYER_GLASS,
     KBUF_LAYER_TRANSLUCENT,
@@ -676,6 +717,108 @@ def test_pillar5_tsr_v4_and_hdr10_scrgb() raises:
     print("  [PASS] Pillar 5: Image-backed FlintTSR v4, dynamic mip bias, FXAA, CTA-861 EDID & HDR10/scRGB color pipeline")
 
 
+def test_pillar6_round2_render_vfx_cutover() raises:
+    # 1. Liquid Glass `PRIM_GLASS_LENS` (`kind == 9`) GPU SPIR-V + scRGB UI & Tier-0 CPU rasterizer
+    _assert_spv_valid(aaa_ui_overlay_shader(), "aaa_ui_overlay_shader(PRIM_GLASS_LENS+scRGB)")
+    _assert_spv_valid(aaa_ui_overlay_direct_shader(), "aaa_ui_overlay_direct_shader(PRIM_GLASS_LENS+scRGB)")
+    _assert_spv_valid(aaa_ui_present_fragment_shader(), "aaa_ui_present_fragment_shader(PRIM_GLASS_LENS+scRGB)")
+
+    var canvas = SimdCanvas(64, 64)
+    for y in range(64):
+        for x in range(64):
+            canvas.pixels[y * 64 + x] = UInt32(0xFF204080) if ((x // 8 + y // 8) & 1) == 0 else UInt32(0xFF80C0E0)
+    var before_center = canvas.pixels[32 * 64 + 32]
+    var ui = UiDrawList()
+    ui.add_glass_lens(12.0, 12.0, 40.0, 40.0, UInt32(0x40A0D0FF), UInt32(0xCCF0F8FF), 10.0, 1.5, 0.05, 4.0)
+    var fonts = List[SdfFont]()
+    rasterize_ui_draw_list_cpu(canvas, ui, fonts)
+    assert_true(canvas.pixels[32 * 64 + 32] != before_center)
+
+    # 2. VFX Multi-Carrier packing (`append_words` word 23) + `& 0x3F` flags + carrier lowering + ECS resources
+    var em = AaaParticleEmitter(
+        origin=Vec3(1.0, 2.0, 3.0),
+        spawn_count=16,
+        archetype=PARTICLE_GENERIC,
+        flags=PARTICLE_FLAG_ADDITIVE | PARTICLE_FLAG_FLIPBOOK | PARTICLE_FLAG_DEPTH_SORTED | PARTICLE_FLAG_SUB_EMITTER,
+        carrier_kind=VFX_GPU_CARRIER_STRIP,
+        spawn_topology=UInt32(3),
+        flipbook_tex_slot=UInt32(42),
+        flipbook_cols=UInt32(4),
+        flipbook_rows=UInt32(8),
+        mesh_asset_id=7,
+        sub_emitter_target=2,
+    )
+    var words = List[UInt32]()
+    em.append_words(words, 128)
+    assert_equal(len(words), AAA_EMITTER_WORDS)
+    assert_equal(words[22], em.flags)
+    var unp = unpack_vfx_emitter_v6_word(words[23])
+    assert_equal(unp[0], VFX_GPU_CARRIER_STRIP)
+    assert_equal(unp[1], UInt32(3))
+    assert_equal(unp[2], UInt32(4))
+    assert_equal(unp[3], UInt32(8))
+    assert_equal(unp[4], UInt32(42))
+    assert_true(unp[5])
+    assert_true(unp[6])
+    _ = pack_vfx_emitter_v6_word
+
+    var base_em = List[AaaParticleEmitter]()
+    base_em.append(em.copy())
+    var strips = List[GpuRibbonStripDesc]()
+    strips.append(GpuRibbonStripDesc("trail", Vec3(0.0, 1.0, 0.0), Vec3(0.0, 2.0, 0.0), 0.2, 0.05, 8, Vec3(1.0, 0.6, 0.2), Vec3(0.2, 0.1, 0.0), 0.9, 12, 2, 2, True))
+    var meshes = List[GpuMeshParticleInstance]()
+    meshes.append(GpuMeshParticleInstance("shards", Vec3(0.0, 0.5, 0.0), Vec3(1.0, 3.0, 0.0), 0.15, 0.05, 6, "shard", 1, Vec3(0.8, 0.8, 0.9), 1.5, 0.6))
+    var ring = GpuSubEmitterRing()
+    ring.push(GpuSubEmitterTrigger("a", "b", 0, Vec3(0.0, 0.0, 0.0), Vec3(0.0, 4.0, 0.0), 8, 0.5))
+    var lowered = lower_vfx_carriers_to_emitters(base_em, strips, meshes, ring)
+    assert_equal(len(lowered), 4)
+    _ = VfxRenderQueueResource()
+    _ = RenderPluginStateResource()
+
+    _assert_spv_valid(gpu_particle_sim_and_bin_shader(), "gpu_particle_sim_and_bin_shader")
+    _assert_spv_valid(gpu_particle_tile_composite_shader(), "gpu_particle_tile_composite_shader(v6_flags)")
+
+    # 3. Sync2 `CommandRecorder.fn_copy_buffer` + `sota_submit_waiting` `_submit_blocked()` guard
+    var vk = VulkanGpu()
+    vk.fn_copy_buffer = 0x12345
+    var rec = vk.make_command_recorder_raw(0x7001, 0)
+    assert_equal(rec.fn_copy_buffer, 0x12345)
+    vk.mark_device_lost("injected_test_fault")
+    assert_equal(vk.sota_submit_waiting(0, False, 0, 0, PIPELINE_COMPUTE), UInt64(0))
+
+    # 4. Unified 22-bit meshlet / 18-bit instance VisBuffer encoding in `sota_geometry_visid`
+    var v_enc = sota_vis_encode(195000, 3_500_000, 412, 117)
+    var v_dec = sota_vis_decode(v_enc[0], v_enc[1])
+    assert_equal(v_dec[0], 195000)
+    assert_equal(v_dec[1], 3_500_000)
+    assert_equal(v_dec[2], 412)
+    assert_equal(v_dec[3], 117)
+
+    # 5. Live TSR v4 mip bias + VSM toroidal + ReSTIR Pairwise-MIS + 3DGS + GI/ReBLUR + Foliage + MaterialGraph SPIR-V
+    assert_true(compute_live_tsr_mip_bias(640, 1280) < Float32(-1.4))
+    _assert_spv_valid(vsm_mark_pages_shader(), "vsm_mark_pages_shader(toroidal)")
+    _assert_spv_valid(restir_di_spatial_reuse_shader(), "restir_di_spatial_reuse_shader(pairwise_mis)")
+    _assert_spv_valid(gs3d_project_shader(), "gs3d_project_shader(b_proj_10_13)")
+    _assert_spv_valid(gs3d_raster_shader(), "gs3d_raster_shader(b_proj_14_15)")
+    _assert_spv_valid(svgf_temporal_reproject_shader(), "svgf_temporal_reproject_shader(2x2_oct)")
+    _assert_spv_valid(spec_reblur_temporal_shader(), "spec_reblur_temporal_shader(2x2_rough)")
+    _assert_spv_valid(foliage_forward_vertex_shader(), "foliage_forward_vertex_shader(species)")
+    _assert_spv_valid(foliage_forward_fragment_shader(), "foliage_forward_fragment_shader(vsm+species)")
+    _assert_spv_valid(compile_surface_material_shader(StandardPbrMaterialNode()), "StandardPbrMaterialNode(16bit_bindless)")
+
+    # 6. `FlintAaaVulkanRenderer` headless structural verification (SSA graph + HDR nits + VFX carriers)
+    var ren = FlintAaaVulkanRenderer()
+    assert_true(abs(ren.hdr_peak_luminance_nits - Float32(1000.0)) < Float32(1e-3))
+    assert_true(abs(ren.hdr_paper_white_nits - Float32(203.0)) < Float32(1e-3))
+    ren.add_vfx_ribbon_strip(strips[0])
+    ren.add_vfx_mesh_particle(meshes[0])
+    ren.add_vfx_sub_emitter_trigger(ring.items[0])
+    assert_equal(len(ren.frame_vfx_ribbon_strips), 1)
+    assert_equal(len(ren.frame_vfx_mesh_particles), 1)
+    assert_equal(ren.frame_vfx_sub_emitter_ring.count(), 1)
+    print("  [PASS] Pillar 6: Round 2 Render & VFX Cutover (scRGB, PRIM_GLASS_LENS, multi-carrier VFX, TSR v4, Sync2, VSM/ReSTIR/3DGS/GI/Foliage/OIT)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -683,4 +826,5 @@ def main() raises:
     test_pillar3_shader_ir_v2_and_transpiler()
     test_pillar4_tile_sort_3dgs_oit_glass_water_vfx()
     test_pillar5_tsr_v4_and_hdr10_scrgb()
-    print("=== ALL 5 Flint v6 Render Spine Pillars PASSED ===")
+    test_pillar6_round2_render_vfx_cutover()
+    print("=== ALL 6 Flint v6 Render Spine Pillars PASSED ===")

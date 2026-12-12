@@ -1237,6 +1237,8 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
     Push[0] = w_u, Push[1] = h_u, Push[2] = hist_in_words, Push[3] = hist_out_words, Push[4] = frame_index, Push[5] enables slope-aware rejection under jitter.
     """
     from flint.render.shader_dsl import (
+        GpuF32,
+        GpuU32,
         GpuVec3,
         ShaderDsl,
         abs_f,
@@ -1287,22 +1289,21 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
 
     var in_bounds = prev_u.ge(0.0) & prev_u.lt(1.0) & prev_v.ge(0.0) & prev_v.lt(1.0) & frame_idx.ne(0)
 
-    var prev_x = clamp_f(floor_f(prev_u * fw), dsl.f32(0.0), fw - dsl.f32(1.0)).saturate_u32()
-    var prev_y = clamp_f(floor_f(prev_v * fh), dsl.f32(0.0), fh - dsl.f32(1.0)).saturate_u32()
-    var prev_pix = prev_y * w_u + prev_x
-    var prev_base = hist_in_off + prev_pix * dsl.u32(8)
+    # 2x2 geometry-weighted bilinear history validation using packed 2D octahedral normals in slot `[+7]`
+    var hfx = clamp_f(prev_u * fw - dsl.f32(0.5), dsl.f32(0.0), fw - dsl.f32(1.0))
+    var hfy = clamp_f(prev_v * fh - dsl.f32(0.5), dsl.f32(0.0), fh - dsl.f32(1.0))
+    var hx0 = floor_f(hfx).saturate_u32()
+    var hy0 = floor_f(hfy).saturate_u32()
+    var hx1 = min_u(w_u - 1, hx0 + 1)
+    var hy1 = min_u(h_u - 1, hy0 + 1)
+    var tx_f = clamp_f(hfx - floor_f(hfx), dsl.f32(0.0), dsl.f32(1.0))
+    var ty_f = clamp_f(hfy - floor_f(hfy), dsl.f32(0.0), dsl.f32(1.0))
+    var ox_f = dsl.f32(1.0) - tx_f
+    var oy_f = dsl.f32(1.0) - ty_f
 
-    var prev_rgb = b_hist.load_vec3(prev_base)
-    var prev_len = b_hist.load_f32(prev_base + 3)
-    var prev_m1 = b_hist.load_f32(prev_base + 4)
-    var prev_m2 = b_hist.load_f32(prev_base + 5)
-    var prev_z = b_hist.load_f32(prev_base + 6)
-    var prev_nx = b_hist.load_f32(prev_base + 7)
-
-    var norm_diff = abs_f(cur_nx - prev_nx)
     var tolerance = dsl.var_f32(max_f(cur_z * 0.012, 0.0096))
     dsl.if_then(dsl.push_u32(5).ne(0))
-    # A nearest-pixel history fetch can legitimately move along a sloped surface.
+    # A bilinear history fetch can legitimately move along a sloped surface.
     # Use the shallower side on each axis to avoid widening across a silhouette.
     var xl = select_u(px.ge(1), px - 1, px)
     var xr = min_u(w_u - 1, px + 1)
@@ -1314,7 +1315,35 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
                    abs_f(b_hdr.load_f32(b_hdr.base_word(yd * w_u + px) + 3) - cur_z))
     tolerance.set(tolerance.get() + min_f(dx + dy, cur_z * 0.25) * 1.5)
     dsl.end_if()
-    var is_consistent = in_bounds & abs_f(cur_z - prev_z).lt(tolerance.get()) & norm_diff.lt(0.25) & cur_z.lt(1e5)
+    var tol_v = tolerance.get()
+
+    var raw_s = dsl.raw_module()
+    var acc_rgb = dsl.var_vec3(dsl.vec3_const(0.0, 0.0, 0.0))
+    var acc_len = dsl.var_f32_const(0.0)
+    var acc_m1 = dsl.var_f32_const(0.0)
+    var acc_m2 = dsl.var_f32_const(0.0)
+    var acc_w = dsl.var_f32_const(0.0)
+    var c_xs = [hx0, hx1, hx0, hx1]
+    var c_ys = [hy0, hy0, hy1, hy1]
+    var c_ws = [ox_f * oy_f, tx_f * oy_f, ox_f * ty_f, tx_f * ty_f]
+    for ci in range(4):
+        var cb = hist_in_off + (c_ys[ci] * w_u + c_xs[ci]) * dsl.u32(8)
+        var cz_p = b_hist.load_f32(cb + 6)
+        var oct_pk = b_hist.load_u32(cb + 7)
+        var oct_unp = raw_s[].unpack_f16x2(oct_pk.id)
+        var pnx_c = GpuF32(dsl.mod_addr, oct_unp[0])
+        var pny_c = GpuF32(dsl.mod_addr, oct_unp[1])
+        var nd_c = abs_f(cur_nx - pnx_c) + abs_f(cur_ny - pny_c)
+        var tap_ok = in_bounds & abs_f(cur_z - cz_p).lt(tol_v) & nd_c.lt(0.32) & cur_z.lt(1e5)
+        var tw = select_f(tap_ok, c_ws[ci], dsl.f32(0.0))
+        acc_rgb.set(acc_rgb.get() + b_hist.load_vec3(cb) * tw)
+        acc_len.set(acc_len.get() + b_hist.load_f32(cb + 3) * tw)
+        acc_m1.set(acc_m1.get() + b_hist.load_f32(cb + 4) * tw)
+        acc_m2.set(acc_m2.get() + b_hist.load_f32(cb + 5) * tw)
+        acc_w.set(acc_w.get() + tw)
+
+    var w_tot = acc_w.get()
+    var is_consistent = w_tot.gt(1e-4)
 
     var res_rgb = dsl.var_vec3(cur_rgb)
     var res_m1 = dsl.var_f32(cur_luma)
@@ -1322,6 +1351,11 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
     var res_len = dsl.var_f32_const(1.0)
 
     dsl.if_then(is_consistent)
+    var inv_w = dsl.f32(1.0) / max_f(w_tot, 1e-4)
+    var prev_rgb = acc_rgb.get() * inv_w
+    var prev_len = acc_len.get() * inv_w
+    var prev_m1 = acc_m1.get() * inv_w
+    var prev_m2 = acc_m2.get() * inv_w
     var new_len = min_f(prev_len + dsl.f32(1.0), 24.0)
     var alpha = dsl.f32(1.0) / new_len
     var om_a = dsl.f32(1.0) - alpha
@@ -1347,14 +1381,14 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
     b_hdr.store_f32(c_base + 6, cur_nx)
     b_hdr.store_f32(c_base + 7, cur_ny)
 
-    # Store into persistent history for Frame N+1:
+    # Store into persistent history for Frame N+1 (slot `[+7]` packs full 2D octahedral `(cur_nx, cur_ny)` as `f16x2`):
     var out_base = hist_out_off + pix_idx * dsl.u32(8)
     b_hist.store_vec3(out_base, fin_rgb)
     b_hist.store_f32(out_base + 3, fin_len)
     b_hist.store_f32(out_base + 4, fin_m1)
     b_hist.store_f32(out_base + 5, fin_m2)
     b_hist.store_f32(out_base + 6, cur_z)
-    b_hist.store_f32(out_base + 7, cur_nx)
+    b_hist.store_u32(out_base + 7, GpuU32(dsl.mod_addr, raw_s[].pack_f16x2(cur_nx.id, cur_ny.id)))
 
     return dsl.finish()
 

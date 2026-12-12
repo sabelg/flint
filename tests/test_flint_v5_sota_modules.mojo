@@ -16,6 +16,7 @@ from flint.camera.physical import PhysicalCameraModel
 from flint.camera.rig import CameraRig
 from flint.core.math import Vec3
 from flint.platform.vulkan import sota_e_spirv_hash
+from flint.render.sota_geometry_visid import sota_vis_decode, sota_vis_encode
 from flint.render.sota_atmo_core import (
     SotaAtmoParams,
     cornette_shanks_phase,
@@ -149,7 +150,14 @@ def test_area_a_g_f_cluster_dag_and_vsm() raises:
     var vc = SotaVsmCache()
     _ = sh
     _ = vc
-    print("  Area A + G + F (ClusterDag, toroidal VSM remap, VSM cache): ok")
+    # Verify unified 22-bit meshlet / 18-bit instance VisBuffer bit-packing matches `aaa_visbuffer.mojo`
+    var enc_wide = sota_vis_encode(200000, 4000000, 512, 99)
+    var dec_wide = sota_vis_decode(enc_wide[0], enc_wide[1])
+    assert_equal(dec_wide[0], 200000)
+    assert_equal(dec_wide[1], 4000000)
+    assert_equal(dec_wide[2], 512)
+    assert_equal(dec_wide[3], 99)
+    print("  Area A + G + F (ClusterDag, unified 40-bit VisID, toroidal VSM remap, VSM cache): ok")
 
 
 def main() raises:

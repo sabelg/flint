@@ -24,6 +24,7 @@ from flint.procedural.noise import simplex2d
 from flint.procedural.shapes import HeightFn
 from flint.procedural.terrain_graph import TerrainField
 from flint.render.aaa_visbuffer import AAA_PUSH_WORDS
+from flint.render.aaa_vsm import emit_vsm_pcss_shadow
 from flint.render.material_graph import (
     AAA_MAX_DECALS,
     BINDLESS_SLOT_NONE,
@@ -73,13 +74,16 @@ comptime FOLIAGE_TRAMPLE_WORDS: Int = 8        # 32 B per dynamic entity trample
 comptime FOLIAGE_INDIRECT_CMD_WORDS: Int = 5   # 20 B = VkDrawIndexedIndirectCommand
 
 # Dedicated foliage descriptor set bindings (zero collision with main scene Set 0 buffers!)
-comptime FOLIAGE_STORAGE_COUNT: Int = 6
+comptime FOLIAGE_STORAGE_COUNT: Int = 7
+comptime FOLIAGE_SAMPLER_COUNT: Int = 1
 comptime BIND_FOLIAGE_BLADES: Int = 0          # Candidate `FoliageInstanceGpu` SSBO (8 words/blade)
 comptime BIND_FOLIAGE_INDIRECT: Int = 1        # [0..4] LOD0 indirect cmd, [5..9] LOD1 indirect cmd
 comptime BIND_FOLIAGE_VISIBLE: Int = 2         # Compacted 32-bit visible blade IDs (full 32-bit, >= 500K)
 comptime BIND_FOLIAGE_TRAMPLES: Int = 3        # [0] stamp count, [1..] 8-word `TrampleStamp` structs
 comptime BIND_FOLIAGE_GLOBALS: Int = 4         # Bound to `ring_globals[cur_slot]` (camera/sun/wind/SH9)
 comptime BIND_FOLIAGE_HDR_OUT: Int = 5         # Bound to `buf_hdr_out` (forward-deferred HDR+Z+Vel+N)
+comptime BIND_FOLIAGE_VSM_TABLE: Int = 6       # Bound to `ring_vsm_table[cur_slot]` (128x128 VSM page table)
+comptime BIND_FOLIAGE_VSM_ATLAS: Int = 7       # Bound to `vsm_img` physical 2048x2048 shadow atlas sampler
 
 comptime FOLIAGE_LOD0_VERTS: Int = 7           # 3 tapered left/right pairs + pointed tip
 comptime FOLIAGE_LOD0_INDICES: Int = 15        # 5 triangles
@@ -1121,6 +1125,7 @@ def foliage_forward_vertex_shader() -> List[UInt32]:
     var out_h_z = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec2, location=2, flat=False)
     var out_vel = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec2, location=3, flat=False)
     var out_wpos = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec3, location=4, flat=False)
+    var out_species = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_uint, location=5, flat=True)
 
     var vtx_id = GpuU32(dsl.mod_addr, raw[].vertex_index())
     var draw_slot = GpuU32(dsl.mod_addr, raw[].instance_index())
@@ -1214,10 +1219,11 @@ def foliage_forward_vertex_shader() -> List[UInt32]:
         clip.w().id,
     )
 
-    # Unpack 8-bit RGB blade tint from `packed_tint_flags`
+    # Unpack 8-bit RGB blade tint (`0..23`) and 4-bit `species_id` (`24..27`) from `packed_tint_flags`
     var tr = ((packed_tf & UInt32(0xFF)).to_f32()) * dsl.f32(Float32(1.0 / 255.0))
     var tg = (((packed_tf >> UInt32(8)) & UInt32(0xFF)).to_f32()) * dsl.f32(Float32(1.0 / 255.0))
     var tb = (((packed_tf >> UInt32(16)) & UInt32(0xFF)).to_f32()) * dsl.f32(Float32(1.0 / 255.0))
+    var species_id = (packed_tf >> UInt32(24)) & UInt32(0xF)
     # Smooth arched normal tilted upward + outward along blade face
     var n_blade = GpuVec3(
         dsl.f32(0.0) - sy * dsl.f32(0.45) + side_sign * cy * dsl.f32(0.25),
@@ -1230,23 +1236,27 @@ def foliage_forward_vertex_shader() -> List[UInt32]:
     emit(raw[].code, OP_STORE, out_h_z[1], raw[].vec2(h_frac.id, max_f(clip.w(), Float32(0.05)).id))
     emit(raw[].code, OP_STORE, out_vel[1], raw[].vec2(vel_u.id, vel_v.id))
     emit(raw[].code, OP_STORE, out_wpos[1], raw[].vec3(world_p.x().id, world_p.y().id, world_p.z().id))
+    emit(raw[].code, OP_STORE, out_species[1], species_id.id)
     return dsl.finish()
 
 
 def foliage_forward_fragment_shader() -> List[UInt32]:
-    """Forward-deferred grass fragment shader writing physically-lit two-sided SSS RGB, linear Z,
-    analytic wind+trample velocity, and normal XY directly into `buf_hdr_out` (`BIND_FOLIAGE_HDR_OUT`).
+    """Forward-deferred grass fragment shader writing VSM-shadowed, species-branched two-sided SSS RGB,
+    linear Z, analytic wind+trample velocity, and normal XY directly into `buf_hdr_out` (`BIND_FOLIAGE_HDR_OUT`).
     Runs with hardware Reverse-Z early-depth against opaque VisBuffer depth (zero payload collision!)."""
     var dsl = ShaderDsl(exec_model=MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS)
     var b_globals = dsl.buffer[1](BIND_FOLIAGE_GLOBALS)
     var b_hdr = dsl.buffer[8](BIND_FOLIAGE_HDR_OUT)
+    var b_vsm = dsl.buffer[1](BIND_FOLIAGE_VSM_TABLE)
 
     var raw = dsl.raw_module()
+    var vsm_samp = raw[].sampled_image_2d(BIND_FOLIAGE_VSM_ATLAS)
     var in_normal = raw[].add_stage_io(STORAGE_INPUT, raw[].type_vec3, location=0, flat=False)
     var in_tint = raw[].add_stage_io(STORAGE_INPUT, raw[].type_vec3, location=1, flat=False)
     var in_h_z = raw[].add_stage_io(STORAGE_INPUT, raw[].type_vec2, location=2, flat=False)
     var in_vel = raw[].add_stage_io(STORAGE_INPUT, raw[].type_vec2, location=3, flat=False)
     var in_wpos = raw[].add_stage_io(STORAGE_INPUT, raw[].type_vec3, location=4, flat=False)
+    var in_species = raw[].add_stage_io(STORAGE_INPUT, raw[].type_uint, location=5, flat=True)
 
     var render_w = dsl.push_u32(8)
     var render_h = dsl.push_u32(9)
@@ -1265,6 +1275,8 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
     emit(raw[].code, OP_LOAD, raw[].type_vec2, vel_id, in_vel[1])
     var wp_id = raw[].fresh()
     emit(raw[].code, OP_LOAD, raw[].type_vec3, wp_id, in_wpos[1])
+    var sp_id = raw[].fresh()
+    emit(raw[].code, OP_LOAD, raw[].type_uint, sp_id, in_species[1])
 
     var n = GpuVec3(
         dsl.mod_addr, raw[].extract_f(n_id, 0), raw[].extract_f(n_id, 1), raw[].extract_f(n_id, 2)
@@ -1279,6 +1291,7 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
     var wpos = GpuVec3(
         dsl.mod_addr, raw[].extract_f(wp_id, 0), raw[].extract_f(wp_id, 1), raw[].extract_f(wp_id, 2)
     )
+    var species = GpuU32(dsl.mod_addr, sp_id)
 
     # Camera view direction & sun direction/color from `ring_globals`
     var cam_p = GpuVec3(
@@ -1298,6 +1311,7 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
         b_globals.load_f32(dsl.u32(54)),
     )
     var ibl_int = b_globals.load_f32(dsl.u32(55))
+    var sun_rad_uv = max_f(b_globals.load_f32(dsl.u32(51)), Float32(0.001))
     # Sky SH0 ambient term `[72..74]`
     var sky_amb = GpuVec3(
         max_f(b_globals.load_f32(dsl.u32(72)), Float32(0.04)),
@@ -1305,18 +1319,48 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
         max_f(b_globals.load_f32(dsl.u32(74)), Float32(0.05)),
     ) * ibl_int
 
-    # Root-to-tip botanical AO & sunlit chlorophyll tip warmth
+    # Live 16K VSM PCSS sun shadow visibility lookup (uses toroidal clipmap & resident cascade selection)
+    var vsm_vis = GpuF32(
+        dsl.mod_addr,
+        emit_vsm_pcss_shadow(
+            raw[],
+            b_globals.buf_id,
+            b_vsm.buf_id,
+            vsm_samp,
+            wpos.x().id,
+            wpos.y().id,
+            wpos.z().id,
+            n.x().id,
+            n.y().id,
+            n.z().id,
+            sun_rad_uv.id,
+        ),
+    )
+
+    # Root-to-tip botanical AO & `species_id` material branching:
+    #   0 = meadow grass, 1 = broad fern leaf, 2 = dry golden reed/wheat, 3+ = stylized cel botanical
     var root_ao = Float32(0.28) + Float32(0.72) * h_frac
-    var tip_col = tint * dsl.vec3_const(1.18, 1.32, 0.85)
+    var is_fern = species.eq(UInt32(1))
+    var is_reed = species.eq(UInt32(2))
+    var is_cel = species.ge(UInt32(3))
+
+    var tip_r = select_f(is_reed, dsl.f32(1.42), select_f(is_fern, dsl.f32(0.88), dsl.f32(1.18)))
+    var tip_g = select_f(is_reed, dsl.f32(1.22), select_f(is_fern, dsl.f32(1.24), dsl.f32(1.32)))
+    var tip_b = select_f(is_reed, dsl.f32(0.62), select_f(is_fern, dsl.f32(0.78), dsl.f32(0.85)))
+    var tip_col = GpuVec3(tint.x() * tip_r, tint.y() * tip_g, tint.z() * tip_b)
     var albedo = mix_vec3(tint * Float32(0.55), tip_col, h_frac)
 
-    # Two-sided wrapped Lambertian diffuse + backlit subsurface leaf transmission
+    # Two-sided wrapped Lambertian diffuse + backlit subsurface leaf transmission (+ cel ramp for species >= 3)
     var ndl_raw = dot(n, sun_dir)
-    var wrap_ndl = clamp_f((max_f(ndl_raw, dsl.f32(0.0) - ndl_raw) + Float32(0.35)) * Float32(0.74), Float32(0.0), Float32(1.0))
+    var wrap_bias = select_f(is_fern, dsl.f32(0.45), dsl.f32(0.35))
+    var wrap_ndl_pbr = clamp_f((max_f(ndl_raw, dsl.f32(0.0) - ndl_raw) + wrap_bias) * Float32(0.74), Float32(0.0), Float32(1.0))
+    var cel_ndl = select_f(wrap_ndl_pbr.gt(Float32(0.48)), dsl.f32(1.0), dsl.f32(0.32))
+    var wrap_ndl = select_f(is_cel, cel_ndl, wrap_ndl_pbr)
     var back_cos = clamp_f(dot(v_dir, dsl.vec3_const(0.0, 0.0, 0.0) - sun_dir), Float32(0.0), Float32(1.0))
-    var sss = pow_f(back_cos, dsl.f32(3.0)) * (Float32(0.25) + Float32(0.75) * h_frac) * Float32(0.55)
+    var sss_gain = select_f(is_fern, dsl.f32(0.78), select_f(is_reed, dsl.f32(0.35), dsl.f32(0.55)))
+    var sss = pow_f(back_cos, dsl.f32(3.0)) * (Float32(0.25) + Float32(0.75) * h_frac) * sss_gain
 
-    var direct = sun_rgb * (wrap_ndl * Float32(0.318309886) + sss)
+    var direct = sun_rgb * ((wrap_ndl * Float32(0.318309886) + sss) * vsm_vis)
     var lit = albedo * (direct + sky_amb * Float32(0.85)) * root_ao
 
     var pix = py * render_w + px

@@ -797,11 +797,17 @@ def vsm_mark_pages_shader() -> List[UInt32]:
     var lx_r = s.umin(s.uint(63), s.iadd(lx_u, s.uint(1)))
     var ly_u0 = s.select_u(s.ieq(ly_u, s.uint(0)), s.uint(0), s.isub(ly_u, s.uint(1)))
     var ly_d0 = s.umin(s.uint(63), s.iadd(ly_u, s.uint(1)))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(pvy_c, s.uint(128)), pvx_c)), s.uint(1))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(pvy_c, s.uint(128)), s.iadd(qx, lx_l))), s.uint(1))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(pvy_c, s.uint(128)), s.iadd(qx, lx_r))), s.uint(1))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(s.iadd(qy, ly_u0), s.uint(128)), pvx_c)), s.uint(1))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(s.iadd(qy, ly_d0), s.uint(128)), pvx_c)), s.uint(1))
+    var tc_c = emit_sota_shadow_toroidal_remap(s, b_globals, pvx_c, pvy_c)
+    var tc_l = emit_sota_shadow_toroidal_remap(s, b_globals, s.iadd(qx, lx_l), pvy_c)
+    var tc_r = emit_sota_shadow_toroidal_remap(s, b_globals, s.iadd(qx, lx_r), pvy_c)
+    var tc_u = emit_sota_shadow_toroidal_remap(s, b_globals, pvx_c, s.iadd(qy, ly_u0))
+    var tc_d = emit_sota_shadow_toroidal_remap(s, b_globals, pvx_c, s.iadd(qy, ly_d0))
+    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_c[1], s.uint(128)), tc_c[0])), s.uint(1))
+    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_l[1], s.uint(128)), tc_l[0])), s.uint(1))
+    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_r[1], s.uint(128)), tc_r[0])), s.uint(1))
+    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_u[1], s.uint(128)), tc_u[0])), s.uint(1))
+    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_d[1], s.uint(128)), tc_d[0])), s.uint(1))
+    emit_sota_shadow_mark_parents(s, b_globals, b_vsm, casc, wx, wy, wz)
     s.end_if()
     s.end_if()
 
@@ -996,14 +1002,22 @@ def emit_sample_vsm_depth(
     vsm_samp: Tuple[UInt32, UInt32],
     lu: UInt32,
     lv: UInt32,
+    b_globals: UInt32 = 0,
 ) -> UInt32:
-    """Translates virtual `(lu, lv) in [0..1]^2` through the `128x128` VSM Page Table into the `2048x2048` Physical Atlas."""
+    """Translates virtual `(lu, lv) in [0..1]^2` through the `128x128` VSM Page Table (with toroidal
+    clipmap slot remapping when `b_globals != 0` and `b_globals[236] != 0`) into the `2048x2048` Physical Atlas."""
     var u_cl = s.nclamp(lu, s.float(0.00005), s.float(0.99995))
     var v_cl = s.nclamp(lv, s.float(0.00005), s.float(0.99995))
     var sx = s.fmul(u_cl, s.float(128.0))
     var sy = s.fmul(v_cl, s.float(128.0))
-    var vx = s.umin(s.uint(127), s.saturate_uint(sx))
-    var vy = s.umin(s.uint(127), s.saturate_uint(sy))
+    var vx_raw = s.umin(s.uint(127), s.saturate_uint(sx))
+    var vy_raw = s.umin(s.uint(127), s.saturate_uint(sy))
+    var vx = vx_raw
+    var vy = vy_raw
+    if b_globals != 0:
+        var tor = emit_sota_shadow_toroidal_remap(s, b_globals, vx_raw, vy_raw)
+        vx = tor[0]
+        vy = tor[1]
     var entry = s.load_word(b_vsm, s.iadd(s.imul(vy, s.uint(128)), vx))
 
     var out_z = s.fvar(s.float(1.0))
@@ -1040,7 +1054,7 @@ def emit_vsm_pcss_shadow(
     var casc_flag = s.load_word(b_globals, s.uint(UInt32(VSM_GLOBALS_CASCADE_FLAG_WORD)))
     var is_casc = s.ine(casc_flag, s.uint(0))
 
-    var sel = _emit_select_vsm_cascade(s, b_globals, wx, wy, wz)
+    var sel = emit_sota_shadow_select_resident_cascade(s, b_globals, b_vsm, wx, wy, wz)
     var casc_u = s.select_u(is_casc, sel[1], s.uint(0))
     var mat_off = s.select_u(is_casc, sel[2], s.uint(56))
     var n_bias = s.select_f(is_casc, sel[6], s.float(0.012))
@@ -1095,7 +1109,7 @@ def emit_vsm_pcss_shadow(
         var oy = s.fmul(search_r, s.float(r_norm * sin(theta)))
         var tu = s.fmul(s.fadd(q_xf, s.nclamp(s.fadd(lu, ox), s.float(0.0002), s.float(0.9998))), atlas_sc)
         var tv = s.fmul(s.fadd(q_yf, s.nclamp(s.fadd(lv, oy), s.float(0.0002), s.float(0.9998))), atlas_sc)
-        var dz = emit_sample_vsm_depth(s, b_vsm, vsm_samp, tu, tv)
+        var dz = emit_sample_vsm_depth(s, b_vsm, vsm_samp, tu, tv, b_globals)
         s.begin_if(s.flt(dz, s.fsub(z_rec, z_bias)))
         s.store(blk_sum, s.fadd(s.load_f(blk_sum), dz))
         s.store(blk_cnt, s.fadd(s.load_f(blk_cnt), s.float(1.0)))
@@ -1117,7 +1131,7 @@ def emit_vsm_pcss_shadow(
         var poy = s.fmul(filter_r, s.float(pr * sin(pth)))
         var ptu = s.fmul(s.fadd(q_xf, s.nclamp(s.fadd(lu, pox), s.float(0.0002), s.float(0.9998))), atlas_sc)
         var ptv = s.fmul(s.fadd(q_yf, s.nclamp(s.fadd(lv, poy), s.float(0.0002), s.float(0.9998))), atlas_sc)
-        var pz = emit_sample_vsm_depth(s, b_vsm, vsm_samp, ptu, ptv)
+        var pz = emit_sample_vsm_depth(s, b_vsm, vsm_samp, ptu, ptv, b_globals)
         var is_lit = s.select_f(s.flt(pz, s.fsub(z_rec, z_bias)), s.float(0.0), s.float(1.0))
         s.store(lit_sum, s.fadd(s.load_f(lit_sum), is_lit))
 

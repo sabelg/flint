@@ -66,7 +66,13 @@ from flint.platform.vulkan import (
     PIPELINE_VERTEX_SHADER,
 )
 from flint.render.aaa_clustered_lights import AaaClusterLight
-from flint.render.aaa_gpu_particles import AaaParticleEmitter
+from flint.render.aaa_gpu_particles import (
+    AaaParticleEmitter,
+    GpuMeshParticleInstance,
+    GpuRibbonStripDesc,
+    GpuSubEmitterRing,
+)
+from flint.render.material_graph import GpuDecalVolume
 from flint.render.instance_batch import InstanceBatch
 from flint.render.aaa_renderer import AaaSkinnedMeshEntry, FlintAaaVulkanRenderer, zero_push_scratch
 from flint.render.aaa_skinning_rt import (
@@ -227,6 +233,10 @@ struct RenderPluginStateResource(Resource, Movable):
     var last_render_ok: Bool
     var extra_lights: List[AaaClusterLight]
     var extra_particle_emitters: List[AaaParticleEmitter]
+    var extra_decals: List[GpuDecalVolume]
+    var extra_ribbon_strips: List[GpuRibbonStripDesc]
+    var extra_mesh_particles: List[GpuMeshParticleInstance]
+    var extra_sub_emitter_ring: GpuSubEmitterRing
     var override_slots: Dict[UInt64, _OverrideSlotCacheEntry]
     var free_override_slots: List[Int]
     var editor_camera_override: Bool
@@ -255,6 +265,10 @@ struct RenderPluginStateResource(Resource, Movable):
         self.last_render_ok = True
         self.extra_lights = List[AaaClusterLight]()
         self.extra_particle_emitters = List[AaaParticleEmitter]()
+        self.extra_decals = List[GpuDecalVolume]()
+        self.extra_ribbon_strips = List[GpuRibbonStripDesc]()
+        self.extra_mesh_particles = List[GpuMeshParticleInstance]()
+        self.extra_sub_emitter_ring = GpuSubEmitterRing()
         self.override_slots = Dict[UInt64, _OverrideSlotCacheEntry]()
         self.free_override_slots = List[Int]()
         self.editor_camera_override = False
@@ -2319,6 +2333,14 @@ def _sys_render_extract_and_draw(
         render_world.cluster_lights.append(state.extra_lights[li].copy())
     for pi in range(len(state.extra_particle_emitters)):
         render_world.particle_emitters.append(state.extra_particle_emitters[pi].copy())
+    for di in range(len(state.extra_decals)):
+        render_world.decals.append(state.extra_decals[di].copy())
+    for ri in range(len(state.extra_ribbon_strips)):
+        render_world.ribbon_strips.append(state.extra_ribbon_strips[ri].copy())
+    for mi in range(len(state.extra_mesh_particles)):
+        render_world.mesh_particles.append(state.extra_mesh_particles[mi].copy())
+    for si in range(len(state.extra_sub_emitter_ring.items)):
+        render_world.sub_emitter_ring.push(state.extra_sub_emitter_ring.items[si])
 
     state.extractor.end_extraction()
     state.last_render_ok = renderer.render_world(render_world, state.ui_draw_list)
@@ -2326,6 +2348,10 @@ def _sys_render_extract_and_draw(
     state.ui_draw_list.clear()
     state.extra_lights.clear()
     state.extra_particle_emitters.clear()
+    state.extra_decals.clear()
+    state.extra_ribbon_strips.clear()
+    state.extra_mesh_particles.clear()
+    state.extra_sub_emitter_ring = GpuSubEmitterRing()
     state.studio_override_mat_ids.clear()
     state.entity_smear_scales.clear()
     state.preview_skeletons.clear()

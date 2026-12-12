@@ -25,6 +25,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
     BIND_AAA_OIT_NODES,
+    BIND_AAA_POST_SCRATCH,
     emit_vec3_cross,
     emit_vec3_dot,
     emit_vec3_normalize,
@@ -569,24 +570,26 @@ def eval_translucent_tri_kbuffer4_cpu(
 
 
 def kbuffer_translucent_tri_raster_shader() -> List[UInt32]:
-    """SPIR-V 1.5 compute shader: rasterizes screen-space translucent triangles into per-pixel
-    4-node front-to-back K-buffers (`16` f32 words/pixel) ready for `kbuffer4_tile_resolve_shader()`.
+    """SPIR-V 1.5 compute shader: rasterizes double-sided screen-space translucent triangles into per-pixel
+    4-node front-to-back K-buffers (`16` f32 words/pixel) on unified `BIND_AAA_*` / `AAA_PUSH_WORDS` layout.
     Bindings:
-      0 = tris (`AAA_TRANSLUCENT_TRI_WORDS` per tri)
-      1 = hdr_opaque (`8` f32 words/pixel, `[3]=opaque_depth`)
-      2 = kbuf_out (`16` f32 words/pixel: 4 x `(r, g, b, alpha)`)
-    Push[0] = width, Push[1] = height, Push[2] = tri_count.
+      `BIND_AAA_OIT_NODES`    = translucent triangle list at `push[3]` (`AAA_TRANSLUCENT_TRI_WORDS` per tri)
+      `BIND_AAA_HDR_OUT`      = opaque HDR+depth (`8` f32 words/pixel, `[3]=opaque_depth`)
+      `BIND_AAA_POST_SCRATCH` = 4-node K-buffer output at `push[4]` (`16` f32 words/pixel: 4 x `(r, g, b, alpha)`)
+    Push[0] = width, Push[1] = height, Push[2] = tri_count, Push[3] = tris_word_off, Push[4] = kbuf_word_off.
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=4)
-    var b_tris = s.buffer(0)
-    var b_hdr = s.buffer(1)
-    var b_kbuf = s.buffer(2)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_tris = s.buffer(BIND_AAA_OIT_NODES)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_kbuf = s.buffer(BIND_AAA_POST_SCRATCH)
 
     var px_u = s.invocation_axis(0)
     var py_u = s.invocation_axis(1)
     var w = s.push_word(0)
     var h = s.push_word(1)
     var tri_cnt = s.push_word(2)
+    var tris_off = s.push_word(3)
+    var kbuf_off = s.push_word(4)
     s.return_if(s.logical_or(s.uge(px_u, w), s.uge(py_u, h)))
 
     var px = s.fadd(s.float_from_uint(px_u), s.float(0.5))
@@ -604,7 +607,7 @@ def kbuffer_translucent_tri_raster_shader() -> List[UInt32]:
     s.begin_loop()
     var t_cur = s.load_u(ti)
     s.break_if(s.uge(t_cur, tri_cnt))
-    var tb = s.imul(t_cur, s.uint(UInt32(AAA_TRANSLUCENT_TRI_WORDS)))
+    var tb = s.iadd(tris_off, s.imul(t_cur, s.uint(UInt32(AAA_TRANSLUCENT_TRI_WORDS))))
     var x0 = s.load_float(b_tris, tb)
     var y0 = s.load_float(b_tris, s.iadd(tb, s.uint(1)))
     var z0 = s.load_float(b_tris, s.iadd(tb, s.uint(2)))
@@ -620,11 +623,17 @@ def kbuffer_translucent_tri_raster_shader() -> List[UInt32]:
     var e1 = s.fsub(s.fmul(s.fsub(px, x2), s.fsub(y0, y2)), s.fmul(s.fsub(py, y2), s.fsub(x0, x2)))
     var e2 = s.fsub(s.fmul(s.fsub(px, x0), s.fsub(y1, y0)), s.fmul(s.fsub(py, y0), s.fsub(x1, x0)))
 
+    # Double-sided winding acceptance (`area > 1e-5 && e>=0` OR `area < -1e-5 && e<=0`)
     var pos_in = s.logical_and(
         s.fgt(area, s.float(1e-5)),
         s.logical_and(s.fge(e0, s.float(0.0)), s.logical_and(s.fge(e1, s.float(0.0)), s.fge(e2, s.float(0.0)))),
     )
-    s.begin_if(pos_in)
+    var neg_in = s.logical_and(
+        s.flt(area, s.float(-1e-5)),
+        s.logical_and(s.fle(e0, s.float(0.0)), s.logical_and(s.fle(e1, s.float(0.0)), s.fle(e2, s.float(0.0)))),
+    )
+    var tri_in = s.logical_or(pos_in, neg_in)
+    s.begin_if(tri_in)
     var inv_a = s.fdiv(s.float(1.0), area)
     var z_hit = s.fma(s.fmul(e0, inv_a), z0, s.fma(s.fmul(e1, inv_a), z1, s.fmul(s.fmul(e2, inv_a), z2)))
     var vis = s.logical_and(s.fgt(z_hit, s.float(0.0)), s.flt(z_hit, z_max))
@@ -664,7 +673,7 @@ def kbuffer_translucent_tri_raster_shader() -> List[UInt32]:
     s.store(ti, s.iadd(t_cur, s.uint(1)))
     s.end_loop()
 
-    var kb = s.imul(pix, s.uint(16))
+    var kb = s.iadd(kbuf_off, s.imul(pix, s.uint(16)))
     s.store_float(b_kbuf, s.iadd(kb, s.uint(0)), s.load_f(r0))
     s.store_float(b_kbuf, s.iadd(kb, s.uint(1)), s.load_f(g0))
     s.store_float(b_kbuf, s.iadd(kb, s.uint(2)), s.load_f(b0))
