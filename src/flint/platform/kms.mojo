@@ -104,10 +104,24 @@ comptime DRM_GET_BLOB_BYTES: Int = 16
 comptime DRM_CREATE_BLOB_BYTES: Int = 16
 comptime DRM_DESTROY_BLOB_BYTES: Int = 4
 comptime DRM_HDR_OUTPUT_METADATA_BYTES: Int = 32
+comptime DRM_SET_CLIENT_CAP_BYTES: Int = 16
+comptime DRM_OBJ_GETPROPS_BYTES: Int = 32
+comptime DRM_OBJ_SETPROP_BYTES: Int = 24
+comptime DRM_MODE_ATOMIC_BYTES: Int = 56
+comptime DRM_MODE_CURSOR2_BYTES: Int = 36
 
 comptime DRM_IOCTL_SET_MASTER: Int = 0x641E
 comptime DRM_IOCTL_DROP_MASTER: Int = 0x641F
 comptime DRM_CAP_DUMB_BUFFER: Int = 0x1
+comptime DRM_CLIENT_CAP_UNIVERSAL_PLANES: Int = 2
+comptime DRM_CLIENT_CAP_ATOMIC: Int = 3
+comptime DRM_MODE_OBJECT_CRTC: Int = 0xCCCCCCCC
+comptime DRM_MODE_OBJECT_CONNECTOR: Int = 0xC0C0C0C0
+comptime DRM_MODE_ATOMIC_TEST_ONLY: Int = 0x0100
+comptime DRM_MODE_ATOMIC_NONBLOCK: Int = 0x0200
+comptime DRM_MODE_ATOMIC_ALLOW_MODESET: Int = 0x0400
+comptime DRM_MODE_CURSOR_BO: Int = 0x01
+comptime DRM_MODE_CURSOR_MOVE: Int = 0x02
 comptime DRM_MODE_CONNECTED: Int = 1
 comptime DRM_MODE_TYPE_PREFERRED: Int = 1 << 3
 comptime DRM_MODE_PAGE_FLIP_EVENT: Int = 0x01
@@ -161,6 +175,81 @@ def drm_ioctl_create_prop_blob() -> Int:
 
 def drm_ioctl_destroy_prop_blob() -> Int:
     return drm_iowr(0xBE, DRM_DESTROY_BLOB_BYTES)
+
+
+def drm_ioctl_set_client_cap() -> Int:
+    return drm_iowr(0x0D, DRM_SET_CLIENT_CAP_BYTES)
+
+
+def drm_ioctl_obj_get_properties() -> Int:
+    return drm_iowr(0xB9, DRM_OBJ_GETPROPS_BYTES)
+
+
+def drm_ioctl_obj_set_property() -> Int:
+    return drm_iowr(0xBA, DRM_OBJ_SETPROP_BYTES)
+
+
+def drm_ioctl_mode_cursor2() -> Int:
+    return drm_iowr(0xBB, DRM_MODE_CURSOR2_BYTES)
+
+
+def drm_ioctl_mode_atomic() -> Int:
+    return drm_iowr(0xBC, DRM_MODE_ATOMIC_BYTES)
+
+
+def pack_drm_set_client_cap(capability: Int, value: Int) -> List[UInt8]:
+    """Packs 16-byte Linux uapi `struct drm_set_client_cap`."""
+    var buf = List[UInt8](length=DRM_SET_CLIENT_CAP_BYTES, fill=0)
+    kput64(buf, 0, capability)
+    kput64(buf, 8, value)
+    return buf^
+
+
+def pack_drm_mode_cursor2(
+    flags: Int,
+    crtc_id: Int,
+    x: Int,
+    y: Int,
+    width: Int,
+    height: Int,
+    handle: Int,
+    hot_x: Int = 0,
+    hot_y: Int = 0,
+) -> List[UInt8]:
+    """Packs 36-byte Linux uapi `struct drm_mode_cursor2` for `DRM_IOCTL_MODE_CURSOR2`."""
+    var buf = List[UInt8](length=DRM_MODE_CURSOR2_BYTES, fill=0)
+    kput32(buf, 0, flags)
+    kput32(buf, 4, crtc_id)
+    kput32(buf, 8, x)
+    kput32(buf, 12, y)
+    kput32(buf, 16, width)
+    kput32(buf, 20, height)
+    kput32(buf, 24, handle)
+    kput32(buf, 28, hot_x)
+    kput32(buf, 32, hot_y)
+    return buf^
+
+
+def pack_drm_atomic_req(
+    flags: Int,
+    count_objs: Int,
+    objs_ptr: Int,
+    count_props_ptr: Int,
+    props_ptr: Int,
+    prop_values_ptr: Int,
+    user_data: Int = 0,
+) -> List[UInt8]:
+    """Packs 56-byte Linux uapi `struct drm_mode_atomic` for `DRM_IOCTL_MODE_ATOMIC`."""
+    var buf = List[UInt8](length=DRM_MODE_ATOMIC_BYTES, fill=0)
+    kput32(buf, 0, flags)
+    kput32(buf, 4, count_objs)
+    kput64(buf, 8, objs_ptr)
+    kput64(buf, 16, count_props_ptr)
+    kput64(buf, 24, props_ptr)
+    kput64(buf, 32, prop_values_ptr)
+    kput64(buf, 40, 0)  # reserved
+    kput64(buf, 48, user_data)
+    return buf^
 
 
 def pack_drm_hdr_output_metadata(
@@ -918,6 +1007,13 @@ struct KmsWindow(WindowBackend):
     var hdr_metadata_prop_id: Int
     var hdr_metadata_blob_id: Int
     var vrr_capable: Bool
+    var atomic_enabled: Bool
+    var vrr_enabled: Bool
+    var vrr_prop_id: Int
+    var hw_cursor_handle: Int
+    var hw_cursor_w: Int
+    var hw_cursor_h: Int
+    var hw_cursor_active: Bool
 
     def __init__(out self):
         self.drm_fd = -1
@@ -988,6 +1084,13 @@ struct KmsWindow(WindowBackend):
         self.hdr_metadata_prop_id = 0
         self.hdr_metadata_blob_id = 0
         self.vrr_capable = False
+        self.atomic_enabled = False
+        self.vrr_enabled = False
+        self.vrr_prop_id = 0
+        self.hw_cursor_handle = 0
+        self.hw_cursor_w = 0
+        self.hw_cursor_h = 0
+        self.hw_cursor_active = False
 
     def __init__(out self, *, deinit move: Self):
         self.drm_fd = move.drm_fd
@@ -1058,6 +1161,13 @@ struct KmsWindow(WindowBackend):
         self.hdr_metadata_prop_id = move.hdr_metadata_prop_id
         self.hdr_metadata_blob_id = move.hdr_metadata_blob_id
         self.vrr_capable = move.vrr_capable
+        self.atomic_enabled = move.atomic_enabled
+        self.vrr_enabled = move.vrr_enabled
+        self.vrr_prop_id = move.vrr_prop_id
+        self.hw_cursor_handle = move.hw_cursor_handle
+        self.hw_cursor_w = move.hw_cursor_w
+        self.hw_cursor_h = move.hw_cursor_h
+        self.hw_cursor_active = move.hw_cursor_active
 
     def __deinit__(deinit self):
         self.close()
@@ -1076,8 +1186,8 @@ struct KmsWindow(WindowBackend):
 
     def start_cpu_present(mut self) -> Bool:
         """Leave GPU mode: make the CPU buffers and light the screen with them, for when
-        Vulkan could not take the display."""
-        if self.drm_fd < 0:
+        Vulkan could not take the display. Refuses to modeset while `session_paused` is True."""
+        if self.drm_fd < 0 or self.session_paused:
             return False
         if len(self.fb_ids) == 2:
             self.for_vulkan = False
@@ -1132,9 +1242,15 @@ struct KmsWindow(WindowBackend):
     def detach_vulkan(mut self, mut vk: VulkanGpu) -> Bool:
         """Take the screen back from a swapchain made by attach_vulkan: close it, let Vulkan
         release the display, and present CPU frames again at this window's KMS mode (for a
-        game switching to a CPU-drawn view). attach_vulkan may be called again later."""
+        game switching to a CPU-drawn view). While `session_paused` is True (VT switched away),
+        defers `start_cpu_present()` until DRM master resumes."""
         vk.close_swapchain()
         vk.release_display()
+        if self.session_paused:
+            self.for_vulkan = False
+            self.flip_pending = False
+            self.resize_pointer_space(self.mode.hdisplay, self.mode.vdisplay)
+            return False
         if self.drm_fd < 0:
             return False
         if len(self.fb_ids) == 2:
@@ -1411,6 +1527,127 @@ struct KmsWindow(WindowBackend):
         kput32(drop_blob, 0, new_blob)
         _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_prop_blob(), drop_blob)
         return False
+
+    def enable_atomic_modeset(mut self) -> Bool:
+        """Enables DRM universal planes + atomic modesetting client capabilities on `self.drm_fd`."""
+        if self.drm_fd < 0 or self.session_paused:
+            return False
+        var planes = pack_drm_set_client_cap(DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1)
+        _ = drm_ioctl(self.drm_fd, drm_ioctl_set_client_cap(), planes)
+        var atomic = pack_drm_set_client_cap(DRM_CLIENT_CAP_ATOMIC, 1)
+        var ok = drm_ioctl(self.drm_fd, drm_ioctl_set_client_cap(), atomic)
+        self.atomic_enabled = ok
+        return ok
+
+    def query_crtc_vrr_prop(mut self) -> Int:
+        """Discovers the CRTC `VRR_ENABLED` property ID via `DRM_IOCTL_MODE_OBJ_GETPROPERTIES`."""
+        if self.drm_fd < 0 or self.crtc_id <= 0:
+            return self.vrr_prop_id
+        var probe = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+        kput32(probe, 20, self.crtc_id)
+        kput32(probe, 24, DRM_MODE_OBJECT_CRTC)
+        if not drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), probe):
+            return self.vrr_prop_id
+        var count = kget32(probe, 16)
+        if count <= 0 or count > 256:
+            return self.vrr_prop_id
+        var props = List[UInt8](length=count * 4, fill=0)
+        var vals = List[UInt8](length=count * 8, fill=0)
+        var req = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+        kput64(req, 0, Int(props.unsafe_ptr()))
+        kput64(req, 8, Int(vals.unsafe_ptr()))
+        kput32(req, 16, count)
+        kput32(req, 20, self.crtc_id)
+        kput32(req, 24, DRM_MODE_OBJECT_CRTC)
+        if drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), req):
+            var n = min(count, kget32(req, 16))
+            for i in range(n):
+                var pid = kget32(props, i * 4)
+                if self._read_prop_name(self.drm_fd, pid) == "VRR_ENABLED":
+                    self.vrr_prop_id = pid
+                    self.vrr_enabled = kget64(vals, i * 8) != 0
+                    break
+        _ = props^
+        _ = vals^
+        return self.vrr_prop_id
+
+    def atomic_commit_property(
+        mut self,
+        obj_id: Int,
+        prop_id: Int,
+        value: Int,
+        flags: Int = DRM_MODE_ATOMIC_NONBLOCK,
+    ) -> Bool:
+        """Commits a single DRM atomic property update via `DRM_IOCTL_MODE_ATOMIC` (or falls back to `OBJ_SETPROPERTY`)."""
+        if self.drm_fd < 0 or self.session_paused or obj_id <= 0 or prop_id <= 0:
+            return False
+        if self.atomic_enabled:
+            var objs = List[UInt32](length=1, fill=UInt32(obj_id))
+            var counts = List[UInt32](length=1, fill=UInt32(1))
+            var props = List[UInt32](length=1, fill=UInt32(prop_id))
+            var vals = List[UInt64](length=1, fill=UInt64(value))
+            var req = pack_drm_atomic_req(
+                flags,
+                1,
+                Int(objs.unsafe_ptr()),
+                Int(counts.unsafe_ptr()),
+                Int(props.unsafe_ptr()),
+                Int(vals.unsafe_ptr()),
+            )
+            var ok = drm_ioctl(self.drm_fd, drm_ioctl_mode_atomic(), req)
+            _ = objs^
+            _ = counts^
+            _ = props^
+            _ = vals^
+            return ok
+        var legacy = List[UInt8](length=DRM_OBJ_SETPROP_BYTES, fill=0)
+        kput64(legacy, 0, value)
+        kput32(legacy, 8, prop_id)
+        kput32(legacy, 12, obj_id)
+        kput32(legacy, 16, DRM_MODE_OBJECT_CRTC)
+        return drm_ioctl(self.drm_fd, drm_ioctl_obj_set_property(), legacy)
+
+    def set_vrr_enabled(mut self, enabled: Bool) -> Bool:
+        """Toggles Variable Refresh Rate (`VRR_ENABLED`) on the active CRTC via atomic/object property ioctl."""
+        if not self.vrr_capable and enabled:
+            return False
+        if self.drm_fd < 0 or self.session_paused or self.crtc_id <= 0:
+            return False
+        if self.vrr_prop_id <= 0:
+            _ = self.query_crtc_vrr_prop()
+        if self.vrr_prop_id <= 0:
+            return False
+        var ok = self.atomic_commit_property(
+            self.crtc_id, self.vrr_prop_id, 1 if enabled else 0, DRM_MODE_ATOMIC_ALLOW_MODESET
+        )
+        if ok:
+            self.vrr_enabled = enabled
+        return ok
+
+    def set_hardware_cursor(
+        mut self,
+        bo_handle: Int,
+        width: Int,
+        height: Int,
+        x: Int,
+        y: Int,
+        hot_x: Int = 0,
+        hot_y: Int = 0,
+        move_only: Bool = False,
+    ) -> Bool:
+        """Sets or moves the DRM hardware cursor plane via `DRM_IOCTL_MODE_CURSOR2` (with hotspot support)."""
+        if self.drm_fd < 0 or self.session_paused or self.crtc_id <= 0:
+            return False
+        var flags = DRM_MODE_CURSOR_MOVE if move_only else (DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE)
+        var req = pack_drm_mode_cursor2(flags, self.crtc_id, x, y, width, height, bo_handle, hot_x, hot_y)
+        var ok = drm_ioctl(self.drm_fd, drm_ioctl_mode_cursor2(), req)
+        if ok:
+            if not move_only:
+                self.hw_cursor_handle = bo_handle
+                self.hw_cursor_w = width
+                self.hw_cursor_h = height
+            self.hw_cursor_active = bo_handle != 0
+        return ok
 
     def choose_output(mut self, fd: Int) -> Bool:
         """The first connected connector with a mode, an encoder and a CRTC."""
@@ -1717,8 +1954,11 @@ struct KmsWindow(WindowBackend):
                     self.evdev_paused = False
                     if len(self.evdev_majors) == 0 and not self.using_logind:
                         _ = self.evdev.discover_initial()
-                if not self.for_vulkan and len(self.fb_ids) == 2 and self.drm_fd >= 0:
-                    _ = self.set_crtc(self.front)
+                if not self.for_vulkan and self.drm_fd >= 0:
+                    if len(self.fb_ids) == 2:
+                        _ = self.set_crtc(self.front)
+                    elif self.crtc_id > 0 and self.connector_id > 0:
+                        _ = self.start_cpu_present()
                 self._push_lifecycle(LIFECYCLE_RESUME, self.width, self.height, ev.major)
                 self._push_lifecycle(LIFECYCLE_SURFACE_RESTORED, self.width, self.height, ev.minor)
             elif ev.fd >= 0:

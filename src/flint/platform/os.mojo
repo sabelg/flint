@@ -342,12 +342,105 @@ def env_flag(name: String) -> Bool:
     return text.byte_length() > 0 and text != "0" and text != "false" and text != "FALSE"
 
 
+def _utf16le_to_utf8(units: List[UInt16], start_idx: Int = 0, max_units: Int = -1) -> String:
+    """Decodes null-terminated UTF-16LE code units (from Win32 `*W` APIs) starting at `start_idx` into UTF-8."""
+    var total = len(units)
+    if start_idx < 0 or start_idx >= total:
+        return String()
+    var limit = total if max_units < 0 else min(total, start_idx + max_units)
+    var out = List[UInt8](capacity=max(1, limit - start_idx))
+    var i = start_idx
+    while i < limit:
+        var u0 = UInt32(units[i])
+        if u0 == 0:
+            break
+        var cp = u0
+        if u0 >= 0xD800 and u0 <= 0xDBFF and i + 1 < limit:
+            var u1 = UInt32(units[i + 1])
+            if u1 >= 0xDC00 and u1 <= 0xDFFF:
+                cp = 0x10000 + (((u0 - 0xD800) << 10) | (u1 - 0xDC00))
+                i += 1
+        if cp < 0x80:
+            out.append(UInt8(cp))
+        elif cp < 0x800:
+            out.append(UInt8(0xC0 | (cp >> 6)))
+            out.append(UInt8(0x80 | (cp & 0x3F)))
+        elif cp < 0x10000:
+            out.append(UInt8(0xE0 | (cp >> 12)))
+            out.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+            out.append(UInt8(0x80 | (cp & 0x3F)))
+        else:
+            out.append(UInt8(0xF0 | (cp >> 18)))
+            out.append(UInt8(0x80 | ((cp >> 12) & 0x3F)))
+            out.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+            out.append(UInt8(0x80 | (cp & 0x3F)))
+        i += 1
+    return String(unsafe_from_utf8=out)
+
+
+def _current_process_id() -> Int:
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return 0
+        var fn_pid = dl_sym(k32, "GetCurrentProcessId")
+        var pid = 0
+        if fn_pid != 0:
+            comptime GetPidFn = def() thin abi("C") -> UInt32
+            pid = Int(Pointer(to=fn_pid).unsafe_bitcast[GetPidFn]()[unsafe_offset=0]())
+        _ = dl_close(k32)
+        return pid
+    else:
+        return Int(external_call["getpid", Int32]())
+
+
+def os_yield_thread():
+    """Yields the current thread's time slice (Win32 `SwitchToThread` vs POSIX `sched_yield`)."""
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 != 0:
+            var fn_sw = dl_sym(k32, "SwitchToThread")
+            if fn_sw != 0:
+                comptime SwitchFn = def() thin abi("C") -> Int32
+                _ = Pointer(to=fn_sw).unsafe_bitcast[SwitchFn]()[unsafe_offset=0]()
+            _ = dl_close(k32)
+    else:
+        _ = external_call["sched_yield", Int32]()
+
+
+def os_current_thread_id() -> UInt64:
+    """Returns a stable OS thread identifier (Win32 `GetCurrentThreadId` vs Darwin/Linux thread ID)."""
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return UInt64(0)
+        var fn_tid = dl_sym(k32, "GetCurrentThreadId")
+        var tid = UInt64(0)
+        if fn_tid != 0:
+            comptime GetTidFn = def() thin abi("C") -> UInt32
+            tid = UInt64(Pointer(to=fn_tid).unsafe_bitcast[GetTidFn]()[unsafe_offset=0]())
+        _ = dl_close(k32)
+        return tid
+    elif CompilationTarget.is_macos():
+        var tid = UInt64(0)
+        _ = external_call["pthread_threadid_np", Int32](Int(0), Pointer(to=tid))
+        return tid
+    else:
+        return UInt64(external_call["pthread_self", Int]())
+
+
 @always_inline
 def set_signal_action(signal: Int32, action: Int, previous: Int = 0) -> Int32:
-    return external_call["sigaction", Int32](
-        signal, Pointer[UInt8, MutAnyOrigin](unsafe_from_address=action),
-        Pointer[UInt8, MutAnyOrigin](unsafe_from_address=previous),
-    )
+    comptime if _IS_WINDOWS:
+        _ = signal
+        _ = action
+        _ = previous
+        return Int32(0)
+    else:
+        return external_call["sigaction", Int32](
+            signal, Pointer[UInt8, MutAnyOrigin](unsafe_from_address=action),
+            Pointer[UInt8, MutAnyOrigin](unsafe_from_address=previous),
+        )
 
 
 comptime QuitSignalHandler = def(Int32) abi("C") thin -> None
@@ -362,6 +455,11 @@ def _quit_signal_handler(signal: Int32) abi("C"):
     pass
 
 
+def _win32_ctrl_handler(ctrl_type: UInt32) abi("C") -> Int32:
+    _ = ctrl_type
+    return Int32(0)
+
+
 def _quit_signals() -> List[Int32]:
     var out = List[Int32](capacity=3)
     out.append(Int32(2))   # SIGINT
@@ -373,38 +471,67 @@ def _quit_signals() -> List[Int32]:
 def install_quit_signal_handlers() -> Bool:
     """SIGINT, SIGTERM and SIGHUP become a quit request instead of killing the process: poll
     `quit_signal_received()` once a frame and shut down normally (save, remove sockets, ...).
-    Mojo has no globals and a handler gets no pointer, so the flag is the disposition itself: the
-    handler is installed one-shot (SA_RESETHAND). A second signal therefore takes the default action
-    and ends the process at once, as a stuck shutdown should. Call again to re-arm."""
-    var action = List[Int](length=_SIGACTION_WORDS, fill=0)
-    Pointer[QuitSignalHandler, origin=MutAnyOrigin](unsafe_from_address=Int(action.unsafe_ptr()))[unsafe_offset=0] = _quit_signal_handler
-    action[17] = _SA_RESTART | _SA_RESETHAND
-    var ok = True
-    var signals = _quit_signals()
-    for sig in signals:
-        if set_signal_action(sig, Int(action.unsafe_ptr()), 0) != 0:
-            ok = False
-    _ = action^
-    return ok
+    On Windows registers a Win32 `SetConsoleCtrlHandler` callback instead of POSIX `sigaction`."""
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return False
+        var fn_ctrl = dl_sym(k32, "SetConsoleCtrlHandler")
+        var ok = False
+        if fn_ctrl != 0:
+            comptime WinCtrlFn = def(UInt32) abi("C") thin -> Int32
+            comptime SetCtrlFn = def(WinCtrlFn, Int32) thin abi("C") -> Int32
+            ok = Pointer(to=fn_ctrl).unsafe_bitcast[SetCtrlFn]()[unsafe_offset=0](
+                _win32_ctrl_handler, Int32(1)
+            ) != Int32(0)
+        _ = dl_close(k32)
+        return ok
+    else:
+        var action = List[Int](length=_SIGACTION_WORDS, fill=0)
+        Pointer[QuitSignalHandler, origin=MutAnyOrigin](unsafe_from_address=Int(action.unsafe_ptr()))[unsafe_offset=0] = _quit_signal_handler
+        action[17] = _SA_RESTART | _SA_RESETHAND
+        var ok = True
+        var signals = _quit_signals()
+        for sig in signals:
+            if set_signal_action(sig, Int(action.unsafe_ptr()), 0) != 0:
+                ok = False
+        _ = action^
+        return ok
 
 
 def quit_signal_received() -> Int:
     """The quit signal (2, 15 or 1) delivered since `install_quit_signal_handlers()`, or 0. One
     `sigaction` query per signal; a handler someone else installed meanwhile is not a delivery."""
-    var current = List[Int](length=_SIGACTION_WORDS, fill=0)
-    var signals = _quit_signals()
-    for sig in signals:
-        current[0] = -1
-        if set_signal_action(sig, 0, Int(current.unsafe_ptr())) == 0 and current[0] == 0:
-            _ = current^
-            return Int(sig)
-    _ = current^
-    return 0
+    comptime if _IS_WINDOWS:
+        return 0
+    else:
+        var current = List[Int](length=_SIGACTION_WORDS, fill=0)
+        var signals = _quit_signals()
+        for sig in signals:
+            current[0] = -1
+            if set_signal_action(sig, 0, Int(current.unsafe_ptr())) == 0 and current[0] == 0:
+                _ = current^
+                return Int(sig)
+        _ = current^
+        return 0
 
 
 def open_path_fd(var path: String, flags: Int32, mode: Int32 = 0) -> Int:
-    # openat(AT_FDCWD) also coexists with stdlib's variadic declaration of open.
-    return Int(external_call["openat", Int32](Int32(-100), path.as_c_string_span(), flags, mode))
+    comptime if _IS_WINDOWS:
+        var write_mode = (Int(flags) & (1 | 2 | 64 | 512)) != 0
+        var h = os_win32_create_file_w(path, write_mode=write_mode)
+        if h == UInt64(0):
+            return -1
+        var crt_flags = Int32(0x8000)  # _O_BINARY
+        if not write_mode:
+            crt_flags |= Int32(0)  # _O_RDONLY
+        var fd = Int(external_call["_open_osfhandle", Int32](Int(h), crt_flags))
+        if fd < 0:
+            _ = os_win32_close_handle(h)
+        return fd
+    else:
+        # openat(AT_FDCWD) also coexists with stdlib's variadic declaration of open.
+        return Int(external_call["openat", Int32](Int32(-100), path.as_c_string_span(), flags, mode))
 
 
 def open_read(path: String) -> Int:
@@ -417,43 +544,134 @@ def open_write(path: String) -> Int:
 
 def append_bytes(path: String, mut data: List[UInt8]) -> Bool:
     """Appends to a file, creating it if needed (O_WRONLY | O_CREAT | O_APPEND)."""
-    var fd = open_path_fd(path, Int32(1 | 64 | 1024), 438)
-    if fd < 0:
-        return False
-    var offset = 0
-    while offset < len(data):
-        var count = Int(external_call["write", Int64](Int32(fd), data.unsafe_ptr().unsafe_offset(offset), Int64(len(data) - offset)))
-        if count <= 0:
-            close_fd(fd)
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
             return False
-        offset += count
-    close_fd(fd)
-    return True
+        var fn_create = dl_sym(k32, "CreateFileW")
+        var fn_write = dl_sym(k32, "WriteFile")
+        var fn_seek = dl_sym(k32, "SetFilePointerEx")
+        var fn_close = dl_sym(k32, "CloseHandle")
+        var ok = False
+        if fn_create != 0 and fn_write != 0 and fn_close != 0:
+            var wpath = _utf8_to_utf16le_z(path)
+            comptime CreateFileWFn = def(Int, UInt32, UInt32, Int, UInt32, UInt32, UInt64) thin abi("C") -> UInt64
+            # OPEN_ALWAYS = 4
+            var h = Pointer(to=fn_create).unsafe_bitcast[CreateFileWFn]()[unsafe_offset=0](
+                Int(wpath.unsafe_ptr()), _WIN32_GENERIC_WRITE, _WIN32_FILE_SHARE_READ, 0, UInt32(4), _WIN32_FILE_ATTRIBUTE_NORMAL, UInt64(0)
+            )
+            _ = wpath^
+            if h != UInt64(0) and h != _WIN32_INVALID_HANDLE_VALUE:
+                if fn_seek != 0:
+                    var new_pos = Int64(0)
+                    comptime SeekFn = def(UInt64, Int64, Int, UInt32) thin abi("C") -> Int32
+                    _ = Pointer(to=fn_seek).unsafe_bitcast[SeekFn]()[unsafe_offset=0](h, Int64(0), Int(Pointer(to=new_pos)), UInt32(2))
+                ok = True
+                var offset = 0
+                comptime WriteFileFn = def(UInt64, Int, UInt32, Int, Int) thin abi("C") -> Int32
+                while offset < len(data):
+                    var written = UInt32(0)
+                    var chunk = UInt32(min(len(data) - offset, 0x3FFFFFFF))
+                    var wrc = Pointer(to=fn_write).unsafe_bitcast[WriteFileFn]()[unsafe_offset=0](
+                        h, Int(data.unsafe_ptr().unsafe_offset(offset)), chunk, Int(Pointer(to=written)), 0
+                    )
+                    if wrc == Int32(0) or written == UInt32(0):
+                        ok = False
+                        break
+                    offset += Int(written)
+                comptime CloseFn = def(UInt64) thin abi("C") -> Int32
+                _ = Pointer(to=fn_close).unsafe_bitcast[CloseFn]()[unsafe_offset=0](h)
+        _ = dl_close(k32)
+        return ok
+    else:
+        var fd = open_path_fd(path, Int32(1 | 64 | 1024), 438)
+        if fd < 0:
+            return False
+        var offset = 0
+        while offset < len(data):
+            var count = Int(external_call["write", Int64](Int32(fd), data.unsafe_ptr().unsafe_offset(offset), Int64(len(data) - offset)))
+            if count <= 0:
+                close_fd(fd)
+                return False
+            offset += count
+        close_fd(fd)
+        return True
 
 
 def make_dirs(path: String) -> Bool:
     if path.byte_length() == 0:
         return False
-    for end in range(1, path.byte_length() + 1):
-        if end < path.byte_length() and path.as_bytes()[end] != 47:
-            continue
-        var prefix = List[UInt8]()
-        for index in range(end):
-            prefix.append(path.as_bytes()[index])
-        var owned = String(unsafe_from_utf8=prefix)
-        if owned == "/":
-            continue
-        var result = external_call["mkdirat", Int32](Int32(-100), owned.as_c_string_span(), Int32(511))
-        if result != 0:
-            if Int(last_errno()) != 17:  # EEXIST
-                return False
-    return True
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return False
+        var fn_mkdir = dl_sym(k32, "CreateDirectoryW")
+        var fn_err = dl_sym(k32, "GetLastError")
+        if fn_mkdir == 0:
+            _ = dl_close(k32)
+            return False
+        comptime CreateDirWFn = def(Int, Int) thin abi("C") -> Int32
+        comptime GetErrFn = def() thin abi("C") -> UInt32
+        var ok = True
+        for end in range(1, path.byte_length() + 1):
+            if end < path.byte_length() and path.as_bytes()[end] != 47 and path.as_bytes()[end] != 92:
+                continue
+            var prefix = List[UInt8]()
+            for index in range(end):
+                prefix.append(path.as_bytes()[index])
+            var owned = String(unsafe_from_utf8=prefix)
+            if owned == "/" or owned == "\\" or (owned.byte_length() == 2 and owned.as_bytes()[1] == 58):
+                continue
+            var wpath = _utf8_to_utf16le_z(owned)
+            var rc = Pointer(to=fn_mkdir).unsafe_bitcast[CreateDirWFn]()[unsafe_offset=0](Int(wpath.unsafe_ptr()), 0)
+            _ = wpath^
+            if rc == Int32(0):
+                var err = Pointer(to=fn_err).unsafe_bitcast[GetErrFn]()[unsafe_offset=0]() if fn_err != 0 else UInt32(0)
+                if err != UInt32(183):  # ERROR_ALREADY_EXISTS
+                    ok = False
+                    break
+        _ = dl_close(k32)
+        return ok
+    else:
+        for end in range(1, path.byte_length() + 1):
+            if end < path.byte_length() and path.as_bytes()[end] != 47:
+                continue
+            var prefix = List[UInt8]()
+            for index in range(end):
+                prefix.append(path.as_bytes()[index])
+            var owned = String(unsafe_from_utf8=prefix)
+            if owned == "/":
+                continue
+            var result = external_call["mkdirat", Int32](Int32(-100), owned.as_c_string_span(), Int32(511))
+            if result != 0:
+                if Int(last_errno()) != 17:  # EEXIST
+                    return False
+        return True
 
 
 def rename_file(source: String, destination: String) -> Bool:
-    var old_path = source
-    var new_path = destination
-    return external_call["rename", Int32](old_path.as_c_string_span(), new_path.as_c_string_span()) == 0
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return False
+        var fn_move = dl_sym(k32, "MoveFileExW")
+        var ok = False
+        if fn_move != 0:
+            var wsrc = _utf8_to_utf16le_z(source)
+            var wdst = _utf8_to_utf16le_z(destination)
+            comptime MoveFileExWFn = def(Int, Int, UInt32) thin abi("C") -> Int32
+            # MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_WRITE_THROUGH (0x8)
+            ok = Pointer(to=fn_move).unsafe_bitcast[MoveFileExWFn]()[unsafe_offset=0](
+                Int(wsrc.unsafe_ptr()), Int(wdst.unsafe_ptr()), UInt32(0x9)
+            ) != Int32(0)
+            _ = wsrc^
+            _ = wdst^
+        _ = dl_close(k32)
+        return ok
+    else:
+        var old_path = source
+        var new_path = destination
+        return external_call["rename", Int32](old_path.as_c_string_span(), new_path.as_c_string_span()) == 0
 
 
 comptime DURABLE_OK: Int = 0
@@ -463,27 +681,58 @@ comptime FAULT_BEFORE_RENAME: Int = 2  # written and synced, then "the power fai
 
 
 def remove_file(path: String) -> Bool:
-    var owned = path
-    return external_call["unlink", Int32](owned.as_c_string_span()) == 0
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return False
+        var fn_del = dl_sym(k32, "DeleteFileW")
+        var ok = False
+        if fn_del != 0:
+            var wpath = _utf8_to_utf16le_z(path)
+            comptime DeleteFileWFn = def(Int) thin abi("C") -> Int32
+            ok = Pointer(to=fn_del).unsafe_bitcast[DeleteFileWFn]()[unsafe_offset=0](Int(wpath.unsafe_ptr())) != Int32(0)
+            _ = wpath^
+        _ = dl_close(k32)
+        return ok
+    else:
+        var owned = path
+        return external_call["unlink", Int32](owned.as_c_string_span()) == 0
 
 
 def fsync_path(path: String, directory: Bool) -> Bool:
     """fsync(2) on a file or (O_DIRECTORY) a directory, so its entries are on disk."""
-    var abi = current_os_abi_layout()
-    var flags = abi.o_directory_flag if directory else Int32(0)  # O_RDONLY | O_DIRECTORY
-    var fd = open_path_fd(path, flags)
-    if fd < 0:
-        return False
-    var ok = external_call["fsync", Int32](Int32(fd)) == 0
-    close_fd(fd)
-    return ok
+    comptime if _IS_WINDOWS:
+        if directory:
+            return True  # NTFS MoveFileExW(MOVEFILE_WRITE_THROUGH) commits directory metadata atomically
+        var h = os_win32_create_file_w(path, write_mode=False)
+        if h == UInt64(0):
+            return False
+        var k32 = dl_open("kernel32.dll")
+        var ok = False
+        if k32 != 0:
+            var fn_flush = dl_sym(k32, "FlushFileBuffers")
+            if fn_flush != 0:
+                comptime FlushFn = def(UInt64) thin abi("C") -> Int32
+                ok = Pointer(to=fn_flush).unsafe_bitcast[FlushFn]()[unsafe_offset=0](h) != Int32(0)
+            _ = dl_close(k32)
+        _ = os_win32_close_handle(h)
+        return ok
+    else:
+        var abi = current_os_abi_layout()
+        var flags = abi.o_directory_flag if directory else Int32(0)  # O_RDONLY | O_DIRECTORY
+        var fd = open_path_fd(path, flags)
+        if fd < 0:
+            return False
+        var ok = external_call["fsync", Int32](Int32(fd)) == 0
+        close_fd(fd)
+        return ok
 
 
 def parent_directory(path: String) -> String:
     var bytes = path.as_bytes()
     var cut = -1
     for index in range(len(bytes)):
-        if bytes[index] == 47:
+        if bytes[index] == 47 or bytes[index] == 92:
             cut = index
     if cut < 0:
         return "."
@@ -495,24 +744,41 @@ def parent_directory(path: String) -> String:
 def file_mode(path: String) -> Int:
     """Permission bits (`st_mode & 0o7777`) of `path` from stat(2), following symlinks,
     or -1 when it is missing."""
-    var abi = current_os_abi_layout()
-    var owned = path
-    var buf = List[UInt8](length=256, fill=0)
-    if external_call["stat", Int32](owned.as_c_string_span(), buf.unsafe_ptr()) != 0:
-        return -1
-    var mode: UInt32
-    comptime if CompilationTarget.is_macos():
-        mode = UInt32(
-            Pointer[UInt16, ImmutAnyOrigin](
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return -1
+        var fn_attr = dl_sym(k32, "GetFileAttributesW")
+        var mode_out = -1
+        if fn_attr != 0:
+            var wpath = _utf8_to_utf16le_z(path)
+            comptime GetAttrWFn = def(Int) thin abi("C") -> UInt32
+            var attrs = Pointer(to=fn_attr).unsafe_bitcast[GetAttrWFn]()[unsafe_offset=0](Int(wpath.unsafe_ptr()))
+            _ = wpath^
+            if attrs != UInt32(0xFFFFFFFF):
+                # FILE_ATTRIBUTE_READONLY = 0x1
+                mode_out = 0o444 if (attrs & UInt32(0x1)) != 0 else 0o644
+        _ = dl_close(k32)
+        return mode_out
+    else:
+        var abi = current_os_abi_layout()
+        var owned = path
+        var buf = List[UInt8](length=256, fill=0)
+        if external_call["stat", Int32](owned.as_c_string_span(), buf.unsafe_ptr()) != 0:
+            return -1
+        var mode: UInt32
+        comptime if CompilationTarget.is_macos():
+            mode = UInt32(
+                Pointer[UInt16, ImmutAnyOrigin](
+                    unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
+                )[unsafe_offset=0]
+            )
+        else:
+            mode = Pointer[UInt32, ImmutAnyOrigin](
                 unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
             )[unsafe_offset=0]
-        )
-    else:
-        mode = Pointer[UInt32, ImmutAnyOrigin](
-            unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
-        )[unsafe_offset=0]
-    _ = len(buf)
-    return Int(mode & 0o7777)
+        _ = len(buf)
+        return Int(mode & 0o7777)
 
 
 def write_synced(
@@ -523,34 +789,81 @@ def write_synced(
     (scratch files nobody needs after a power cut: a replay's saves). `mode` >= 0
     fchmods the file to those permission bits before the fsync (best effort: a file we
     do not own keeps the creation mode); otherwise a new file gets 0666 & ~umask."""
-    var fd = open_write(path)
-    if fd < 0:
-        return False
-    if mode >= 0:
-        _ = external_call["fchmod", Int32](Int32(fd), UInt32(mode & 0o7777))
-    var ok = _write_synced_fd(fd, data, fault, sync)
-    if not ok and fault == FAULT_NONE:
-        _ = remove_file(path)
-    return ok
+    comptime if _IS_WINDOWS:
+        _ = mode
+        var h = os_win32_create_file_w(path, write_mode=True)
+        if h == UInt64(0):
+            return False
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            _ = os_win32_close_handle(h)
+            return False
+        var fn_write = dl_sym(k32, "WriteFile")
+        var fn_flush = dl_sym(k32, "FlushFileBuffers")
+        var end = len(data) // 2 if fault == FAULT_SHORT_WRITE else len(data)
+        var ok = fn_write != 0
+        var offset = 0
+        if ok:
+            comptime WriteFileFn = def(UInt64, Int, UInt32, Int, Int) thin abi("C") -> Int32
+            while offset < end:
+                var written = UInt32(0)
+                var chunk = UInt32(min(end - offset, 0x3FFFFFFF))
+                var wrc = Pointer(to=fn_write).unsafe_bitcast[WriteFileFn]()[unsafe_offset=0](
+                    h, Int(data.unsafe_ptr().unsafe_offset(offset)), chunk, Int(Pointer(to=written)), 0
+                )
+                if wrc == Int32(0) or written == UInt32(0):
+                    ok = False
+                    break
+                offset += Int(written)
+        if fault == FAULT_SHORT_WRITE:
+            _ = dl_close(k32)
+            _ = os_win32_close_handle(h)
+            return False
+        if ok and sync and fn_flush != 0:
+            comptime FlushFn = def(UInt64) thin abi("C") -> Int32
+            ok = Pointer(to=fn_flush).unsafe_bitcast[FlushFn]()[unsafe_offset=0](h) != Int32(0)
+        _ = dl_close(k32)
+        var closed = os_win32_close_handle(h)
+        var final_ok = ok and closed and fault != FAULT_BEFORE_RENAME
+        if not final_ok and fault == FAULT_NONE:
+            _ = remove_file(path)
+        return final_ok
+    else:
+        var fd = open_write(path)
+        if fd < 0:
+            return False
+        if mode >= 0:
+            _ = external_call["fchmod", Int32](Int32(fd), UInt32(mode & 0o7777))
+        var ok = _write_synced_fd(fd, data, fault, sync)
+        if not ok and fault == FAULT_NONE:
+            _ = remove_file(path)
+        return ok
 
 
 def _write_synced_fd(fd: Int, mut data: List[UInt8], fault: Int, sync: Bool) -> Bool:
-    var end = len(data) // 2 if fault == FAULT_SHORT_WRITE else len(data)
-    var offset = 0
-    while offset < end:
-        var count = Int(external_call["write", Int64](Int32(fd), data.unsafe_ptr().unsafe_offset(offset), Int64(end - offset)))
-        if count < 0 and last_errno() == EINTR:
-            continue
-        if count <= 0:
-            close_fd(fd)
-            return False
-        offset += count
-    if fault == FAULT_SHORT_WRITE:
-        close_fd(fd)  # left behind cut off, as a crash mid-write would
+    comptime if _IS_WINDOWS:
+        _ = fd
+        _ = data
+        _ = fault
+        _ = sync
         return False
-    var synced = not sync or external_call["fsync", Int32](Int32(fd)) == 0
-    var closed = external_call["close", Int32](Int32(fd)) == 0
-    return synced and closed and fault != FAULT_BEFORE_RENAME
+    else:
+        var end = len(data) // 2 if fault == FAULT_SHORT_WRITE else len(data)
+        var offset = 0
+        while offset < end:
+            var count = Int(external_call["write", Int64](Int32(fd), data.unsafe_ptr().unsafe_offset(offset), Int64(end - offset)))
+            if count < 0 and last_errno() == EINTR:
+                continue
+            if count <= 0:
+                close_fd(fd)
+                return False
+            offset += count
+        if fault == FAULT_SHORT_WRITE:
+            close_fd(fd)  # left behind cut off, as a crash mid-write would
+            return False
+        var synced = not sync or external_call["fsync", Int32](Int32(fd)) == 0
+        var closed = external_call["close", Int32](Int32(fd)) == 0
+        return synced and closed and fault != FAULT_BEFORE_RENAME
 
 
 def durable_rename(source: String, destination: String, sync: Bool = True) -> Bool:
@@ -571,27 +884,35 @@ def write_file_durable(
     `path`, fsync the directory (`sync` False skips the fsyncs for rebuildable caches).
     The replacement keeps the existing file's permission bits (an executable script
     stays executable); a new file gets the usual 0666 & ~umask (0644 under umask 022)."""
-    var existing_mode = file_mode(path)
-    var exists = existing_mode >= 0
-    var mode = Int32(existing_mode) if exists else Int32(0o666)
-    var prefix = parent_directory(path) + "/.flint-write-" + String(Int(external_call["getpid", Int32]())) + "-"
-    var attempt = 0
-    while True:
-        var stage = prefix + String(attempt) + ".tmp"
-        var fd = open_path_fd(stage, Int32(1 | 64 | 128), mode)  # O_WRONLY | O_CREAT | O_EXCL
-        if fd >= 0:
-            # O_CREAT applies the umask; restore the exact bits of the file being replaced.
-            if exists and external_call["fchmod", Int32](Int32(fd), UInt32(existing_mode)) != 0:
-                close_fd(fd)
+    var prefix = parent_directory(path) + "/.flint-write-" + String(_current_process_id()) + "-"
+    comptime if _IS_WINDOWS:
+        var stage = prefix + "0.tmp"
+        if not write_synced(stage, data, fault, sync):
+            if fault != FAULT_SHORT_WRITE:
                 _ = remove_file(stage)
-                return False
-            if not _write_synced_fd(fd, data, fault, sync):
-                _ = remove_file(stage)
-                return False
-            return durable_rename(stage, path, sync)
-        if last_errno() != 17:  # EEXIST means another writer owns this staging file
             return False
-        attempt += 1
+        return durable_rename(stage, path, sync)
+    else:
+        var existing_mode = file_mode(path)
+        var exists = existing_mode >= 0
+        var mode = Int32(existing_mode) if exists else Int32(0o666)
+        var attempt = 0
+        while True:
+            var stage = prefix + String(attempt) + ".tmp"
+            var fd = open_path_fd(stage, Int32(1 | 64 | 128), mode)  # O_WRONLY | O_CREAT | O_EXCL
+            if fd >= 0:
+                # O_CREAT applies the umask; restore the exact bits of the file being replaced.
+                if exists and external_call["fchmod", Int32](Int32(fd), UInt32(existing_mode)) != 0:
+                    close_fd(fd)
+                    _ = remove_file(stage)
+                    return False
+                if not _write_synced_fd(fd, data, fault, sync):
+                    _ = remove_file(stage)
+                    return False
+                return durable_rename(stage, path, sync)
+            if last_errno() != 17:  # EEXIST means another writer owns this staging file
+                return False
+            attempt += 1
 
 
 def player_save_directory() -> String:
@@ -618,7 +939,10 @@ def player_save_directory_for(game_id: String) -> String:
 
 def close_fd(fd: Int):
     if fd >= 0:
-        _ = external_call["close", Int32](Int32(fd))
+        comptime if _IS_WINDOWS:
+            _ = external_call["_close", Int32](Int32(fd))
+        else:
+            _ = external_call["close", Int32](Int32(fd))
 
 
 def run_process_redirected(
@@ -739,47 +1063,83 @@ def run_process_redirected(
 
 
 def _fstat_regular_size(fd: Int) -> Int:
-    """Returns regular-file byte size via `fstat(2)`, or -1 if non-regular / invalid."""
+    """Returns regular-file byte size via `fstat(2)` (or Win32 `_get_osfhandle` + `GetFileSizeEx`), or -1 if non-regular / invalid."""
     if fd < 0:
         return -1
-    var abi = current_os_abi_layout()
-    comptime S_IFMT: UInt32 = 0o170000
-    comptime S_IFREG: UInt32 = 0o100000
-    var buf = List[UInt8](length=256, fill=0)
-    if external_call["fstat", Int32](Int32(fd), buf.unsafe_ptr()) != 0:
-        return -1
-    var mode: UInt32
-    comptime if CompilationTarget.is_macos():
-        mode = UInt32(
-            Pointer[UInt16, ImmutAnyOrigin](
+    comptime if _IS_WINDOWS:
+        var handle = external_call["_get_osfhandle", UInt64](Int32(fd))
+        if handle == UInt64(0) or handle == _WIN32_INVALID_HANDLE_VALUE:
+            return -1
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return -1
+        var fn_gfs = dl_sym(k32, "GetFileSizeEx")
+        var size = -1
+        if fn_gfs != 0:
+            var li_size = Int64(0)
+            comptime GetFileSizeExFn = def(UInt64, Int) thin abi("C") -> Int32
+            if Pointer(to=fn_gfs).unsafe_bitcast[GetFileSizeExFn]()[unsafe_offset=0](handle, Int(Pointer(to=li_size))) != Int32(0):
+                if li_size >= Int64(0) and li_size < Int64(0x7FFFFFFFFFFFFFFF):
+                    size = Int(li_size)
+        _ = dl_close(k32)
+        return size
+    else:
+        var abi = current_os_abi_layout()
+        comptime S_IFMT: UInt32 = 0o170000
+        comptime S_IFREG: UInt32 = 0o100000
+        var buf = List[UInt8](length=256, fill=0)
+        if external_call["fstat", Int32](Int32(fd), buf.unsafe_ptr()) != 0:
+            return -1
+        var mode: UInt32
+        comptime if CompilationTarget.is_macos():
+            mode = UInt32(
+                Pointer[UInt16, ImmutAnyOrigin](
+                    unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
+                )[unsafe_offset=0]
+            )
+        else:
+            mode = Pointer[UInt32, ImmutAnyOrigin](
                 unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
             )[unsafe_offset=0]
+        if (mode & S_IFMT) != S_IFREG:
+            _ = len(buf)
+            return -1
+        var size = Int(
+            Pointer[Int64, origin=ImmutAnyOrigin](
+                unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_size_offset
+            )[unsafe_offset=0]
         )
-    else:
-        mode = Pointer[UInt32, ImmutAnyOrigin](
-            unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
-        )[unsafe_offset=0]
-    if (mode & S_IFMT) != S_IFREG:
         _ = len(buf)
-        return -1
-    var size = Int(
-        Pointer[Int64, origin=ImmutAnyOrigin](
-            unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_size_offset
-        )[unsafe_offset=0]
-    )
-    _ = len(buf)
-    if size < 0 or size >= Int(0x7FFFFFFFFFFFFFFF):
-        return -1
-    return size
+        if size < 0 or size >= Int(0x7FFFFFFFFFFFFFFF):
+            return -1
+        return size
 
 
 def file_size(path: String) -> Int:
-    var fd = open_read(path)
-    if fd < 0:
-        return -1
-    var size = _fstat_regular_size(fd)
-    close_fd(fd)
-    return size
+    comptime if _IS_WINDOWS:
+        var h = os_win32_create_file_w(path, False)
+        if h == UInt64(0):
+            return -1
+        var k32 = dl_open("kernel32.dll")
+        var size = -1
+        if k32 != 0:
+            var fn_gfs = dl_sym(k32, "GetFileSizeEx")
+            if fn_gfs != 0:
+                var li_size = Int64(0)
+                comptime GetFileSizeExFn = def(UInt64, Int) thin abi("C") -> Int32
+                if Pointer(to=fn_gfs).unsafe_bitcast[GetFileSizeExFn]()[unsafe_offset=0](h, Int(Pointer(to=li_size))) != Int32(0):
+                    if li_size >= Int64(0) and li_size < Int64(0x7FFFFFFFFFFFFFFF):
+                        size = Int(li_size)
+            _ = dl_close(k32)
+        _ = os_win32_close_handle(h)
+        return size
+    else:
+        var fd = open_read(path)
+        if fd < 0:
+            return -1
+        var size = _fstat_regular_size(fd)
+        close_fd(fd)
+        return size
 
 
 comptime EINTR: Int32 = 4
@@ -881,68 +1241,166 @@ def is_directory(path: String, follow_symlinks: Bool = False) -> Bool:
 
 
 def real_path(path: String) -> Tuple[Bool, String]:
-    """Resolves `path` via `realpath(3)` (requires `path` to exist). Returns `(ok, resolved)`."""
+    """Resolves `path` via `realpath(3)` (or Win32 `GetFullPathNameW` + `GetFileAttributesW`; requires `path` to exist). Returns `(ok, resolved)`."""
     if path.byte_length() == 0:
         return (False, String())
-    var owned = path
-    var resolved = List[UInt8](length=4096, fill=0)
-    var got = external_call["realpath", Int](owned.as_c_string_span(), resolved.unsafe_ptr())
-    if got == 0:
-        return (False, String())
-    var out = List[UInt8]()
-    var p = resolved.unsafe_ptr()
-    for i in range(4096):
-        var b = p[unsafe_offset=i]
-        if b == 0:
-            break
-        out.append(b)
-    _ = len(resolved)
-    return (True, String(unsafe_from_utf8=out))
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return (False, String())
+        var fn_attr = dl_sym(k32, "GetFileAttributesW")
+        var fn_full = dl_sym(k32, "GetFullPathNameW")
+        if fn_attr == 0 or fn_full == 0:
+            _ = dl_close(k32)
+            return (False, String())
+        var wpath = _utf8_to_utf16le_z(path)
+        comptime GetAttrWFn = def(Int) thin abi("C") -> UInt32
+        var attrs = Pointer(to=fn_attr).unsafe_bitcast[GetAttrWFn]()[unsafe_offset=0](Int(wpath.unsafe_ptr()))
+        if attrs == UInt32(0xFFFFFFFF):
+            _ = wpath^
+            _ = dl_close(k32)
+            return (False, String())
+        var wbuf = List[UInt16](length=4096, fill=UInt16(0))
+        comptime GetFullPathWFn = def(Int, UInt32, Int, Int) thin abi("C") -> UInt32
+        var n_chars = Pointer(to=fn_full).unsafe_bitcast[GetFullPathWFn]()[unsafe_offset=0](
+            Int(wpath.unsafe_ptr()), UInt32(4096), Int(wbuf.unsafe_ptr()), 0
+        )
+        _ = wpath^
+        _ = dl_close(k32)
+        if n_chars == UInt32(0) or n_chars >= UInt32(4096):
+            return (False, String())
+        var resolved_str = _utf16le_to_utf8(wbuf, 0, Int(n_chars))
+        _ = wbuf^
+        return (True, resolved_str^)
+    else:
+        var owned = path
+        var resolved = List[UInt8](length=4096, fill=0)
+        var got = external_call["realpath", Int](owned.as_c_string_span(), resolved.unsafe_ptr())
+        if got == 0:
+            return (False, String())
+        var out = List[UInt8]()
+        var p = resolved.unsafe_ptr()
+        for i in range(4096):
+            var b = p[unsafe_offset=i]
+            if b == 0:
+                break
+            out.append(b)
+        _ = len(resolved)
+        return (True, String(unsafe_from_utf8=out))
 
 
 def file_stamp(path: String) -> Tuple[Int, Int]:
-    """A file's size and modification time in nanoseconds, from stat(2), or
+    """A file's size and modification time in nanoseconds, from stat(2) (or Win32 `GetFileAttributesExW`), or
     (-1, 0) if it is missing. Uses `current_os_abi_layout()` offsets."""
-    var abi = current_os_abi_layout()
-    var owned = path
-    var buffer = List[UInt8](length=256, fill=0)
-    if external_call["stat", Int32](owned.as_c_string_span(), buffer.unsafe_ptr()) != 0:
-        return (-1, 0)
-    var base = Int(buffer.unsafe_ptr())
-    var size = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_size_offset)[unsafe_offset=0])
-    var mtime_sec = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_mtime_sec_offset)[unsafe_offset=0])
-    var mtime_nsec = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_mtime_nsec_offset)[unsafe_offset=0]) if abi.stat_mtime_nsec_offset > 0 else 0
-    var mtime = mtime_sec * 1000000000 + mtime_nsec
-    _ = buffer^
-    return (size, mtime)
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return (-1, 0)
+        var fn_attr_ex = dl_sym(k32, "GetFileAttributesExW")
+        if fn_attr_ex == 0:
+            _ = dl_close(k32)
+            return (-1, 0)
+        var wpath = _utf8_to_utf16le_z(path)
+        var data = List[UInt32](length=9, fill=UInt32(0))  # WIN32_FILE_ATTRIBUTE_DATA (36 bytes)
+        comptime GetAttrExWFn = def(Int, Int32, Int) thin abi("C") -> Int32
+        var ok = Pointer(to=fn_attr_ex).unsafe_bitcast[GetAttrExWFn]()[unsafe_offset=0](
+            Int(wpath.unsafe_ptr()), Int32(0), Int(data.unsafe_ptr())
+        ) != Int32(0)
+        _ = wpath^
+        _ = dl_close(k32)
+        if not ok:
+            return (-1, 0)
+        # ftLastWriteTime at DWORD indices 5 (low) & 6 (high); size at 7 (high) & 8 (low)
+        var ft_ticks = UInt64(data[5]) | (UInt64(data[6]) << UInt64(32))
+        var unix_100ns = Int64(ft_ticks) - Int64(116444736000000000)
+        var mtime_ns = Int(unix_100ns * Int64(100)) if unix_100ns > Int64(0) else 0
+        var size = Int((UInt64(data[7]) << UInt64(32)) | UInt64(data[8]))
+        _ = data^
+        return (size, mtime_ns)
+    else:
+        var abi = current_os_abi_layout()
+        var owned = path
+        var buffer = List[UInt8](length=256, fill=0)
+        if external_call["stat", Int32](owned.as_c_string_span(), buffer.unsafe_ptr()) != 0:
+            return (-1, 0)
+        var base = Int(buffer.unsafe_ptr())
+        var size = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_size_offset)[unsafe_offset=0])
+        var mtime_sec = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_mtime_sec_offset)[unsafe_offset=0])
+        var mtime_nsec = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_mtime_nsec_offset)[unsafe_offset=0]) if abi.stat_mtime_nsec_offset > 0 else 0
+        var mtime = mtime_sec * 1000000000 + mtime_nsec
+        _ = buffer^
+        return (size, mtime)
 
 
 def list_directory(path: String) -> List[String]:
     """The names in a directory (not . or ..), sorted bytewise so every run
-    sees the same order; empty if it cannot be read. Uses `current_os_abi_layout().dirent_name_offset`."""
-    var abi = current_os_abi_layout()
+    sees the same order; empty if it cannot be read. Uses Win32 `FindFirstFileW`/`FindNextFileW`
+    on Windows or POSIX `opendir`/`readdir` with `current_os_abi_layout().dirent_name_offset`."""
     var names = List[String]()
-    var owned = path
-    var directory = external_call["opendir", Int](owned.as_c_string_span())
-    if directory == 0:
-        return names^
-    var dir_ptr = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=directory)
-    while True:
-        var entry = external_call["readdir", Int](dir_ptr)
-        if entry == 0:
-            break
-        var bytes = List[UInt8]()
-        var at = entry + abi.dirent_name_offset
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return names^
+        var fn_first = dl_sym(k32, "FindFirstFileW")
+        var fn_next = dl_sym(k32, "FindNextFileW")
+        var fn_close = dl_sym(k32, "FindClose")
+        if fn_first == 0 or fn_next == 0 or fn_close == 0:
+            _ = dl_close(k32)
+            return names^
+        var pattern = path
+        if pattern.byte_length() > 0:
+            var last = pattern.as_bytes()[pattern.byte_length() - 1]
+            if last != 47 and last != 92:
+                pattern += "\\*"
+            else:
+                pattern += "*"
+        else:
+            pattern = String("*")
+        var wpat = _utf8_to_utf16le_z(pattern)
+        # WIN32_FIND_DATAW is 592 bytes (296 UInt16 units); cFileName starts at byte 44 (UInt16 index 22), max 260 WCHARs.
+        var find_data = List[UInt16](length=296, fill=UInt16(0))
+        comptime FindFirstWFn = def(Int, Int) thin abi("C") -> UInt64
+        comptime FindNextWFn = def(UInt64, Int) thin abi("C") -> Int32
+        comptime FindCloseFn = def(UInt64) thin abi("C") -> Int32
+        var handle = Pointer(to=fn_first).unsafe_bitcast[FindFirstWFn]()[unsafe_offset=0](
+            Int(wpat.unsafe_ptr()), Int(find_data.unsafe_ptr())
+        )
+        _ = wpat^
+        if handle != _WIN32_INVALID_HANDLE_VALUE and handle != UInt64(0):
+            while True:
+                var name = _utf16le_to_utf8(find_data, 22, 260)
+                if name != "." and name != ".." and name.byte_length() > 0:
+                    names.append(name^)
+                if Pointer(to=fn_next).unsafe_bitcast[FindNextWFn]()[unsafe_offset=0](
+                    handle, Int(find_data.unsafe_ptr())
+                ) == Int32(0):
+                    break
+            _ = Pointer(to=fn_close).unsafe_bitcast[FindCloseFn]()[unsafe_offset=0](handle)
+        _ = find_data^
+        _ = dl_close(k32)
+    else:
+        var abi = current_os_abi_layout()
+        var owned = path
+        var directory = external_call["opendir", Int](owned.as_c_string_span())
+        if directory == 0:
+            return names^
+        var dir_ptr = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=directory)
         while True:
-            var byte = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=at)[unsafe_offset=0]
-            if byte == 0:
+            var entry = external_call["readdir", Int](dir_ptr)
+            if entry == 0:
                 break
-            bytes.append(byte)
-            at += 1
-        var name = String(unsafe_from_utf8=bytes)
-        if name != "." and name != "..":
-            names.append(name)
-    _ = external_call["closedir", Int32](dir_ptr)
+            var bytes = List[UInt8]()
+            var at = entry + abi.dirent_name_offset
+            while True:
+                var byte = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=at)[unsafe_offset=0]
+                if byte == 0:
+                    break
+                bytes.append(byte)
+                at += 1
+            var name = String(unsafe_from_utf8=bytes)
+            if name != "." and name != "..":
+                names.append(name)
+        _ = external_call["closedir", Int32](dir_ptr)
     for i in range(1, len(names)):
         var j = i
         while j > 0 and names[j] < names[j - 1]:
@@ -954,26 +1412,64 @@ def list_directory(path: String) -> List[String]:
 
 
 def read_at(path: String, offset: Int, count: Int) -> List[UInt8]:
-    """`count` bytes from `offset` with pread(2), or an empty list if the file
-    is shorter or unreadable."""
+    """`count` bytes from `offset` with pread(2) (or Win32 `CreateFileW` + `SetFilePointerEx` + `ReadFile`),
+    or an empty list if the file is shorter or unreadable."""
     if count <= 0 or offset < 0:
         return List[UInt8]()
-    var fd = open_read(path)
-    if fd < 0:
-        return List[UInt8]()
-    var data = List[UInt8](capacity=count)
-    data.resize(unsafe_uninit_length=count)
-    var done = 0
-    while done < count:
-        var got = Int(external_call["pread", Int64](Int32(fd), Int(data.unsafe_ptr().unsafe_offset(done)), Int64(count - done), Int64(offset + done)))
-        if got < 0 and last_errno() == EINTR:
-            continue
-        if got <= 0:
-            close_fd(fd)
+    comptime if _IS_WINDOWS:
+        var h = os_win32_create_file_w(path, False)
+        if h == UInt64(0):
             return List[UInt8]()
-        done += got
-    close_fd(fd)
-    return data^
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            _ = os_win32_close_handle(h)
+            return List[UInt8]()
+        var fn_seek = dl_sym(k32, "SetFilePointerEx")
+        var fn_read = dl_sym(k32, "ReadFile")
+        if fn_seek == 0 or fn_read == 0:
+            _ = dl_close(k32)
+            _ = os_win32_close_handle(h)
+            return List[UInt8]()
+        comptime SeekFn = def(UInt64, Int64, Int, UInt32) thin abi("C") -> Int32
+        comptime ReadFileFn = def(UInt64, Int, UInt32, Int, Int) thin abi("C") -> Int32
+        if Pointer(to=fn_seek).unsafe_bitcast[SeekFn]()[unsafe_offset=0](h, Int64(offset), 0, UInt32(0)) == Int32(0):
+            _ = dl_close(k32)
+            _ = os_win32_close_handle(h)
+            return List[UInt8]()
+        var data = List[UInt8](capacity=count)
+        data.resize(unsafe_uninit_length=count)
+        var done = 0
+        while done < count:
+            var chunk = min(count - done, 0x40000000)
+            var got = UInt32(0)
+            var ok = Pointer(to=fn_read).unsafe_bitcast[ReadFileFn]()[unsafe_offset=0](
+                h, Int(data.unsafe_ptr().unsafe_offset(done)), UInt32(chunk), Int(Pointer(to=got)), 0
+            ) != Int32(0)
+            if not ok or got == UInt32(0):
+                _ = dl_close(k32)
+                _ = os_win32_close_handle(h)
+                return List[UInt8]()
+            done += Int(got)
+        _ = dl_close(k32)
+        _ = os_win32_close_handle(h)
+        return data^
+    else:
+        var fd = open_read(path)
+        if fd < 0:
+            return List[UInt8]()
+        var data = List[UInt8](capacity=count)
+        data.resize(unsafe_uninit_length=count)
+        var done = 0
+        while done < count:
+            var got = Int(external_call["pread", Int64](Int32(fd), Int(data.unsafe_ptr().unsafe_offset(done)), Int64(count - done), Int64(offset + done)))
+            if got < 0 and last_errno() == EINTR:
+                continue
+            if got <= 0:
+                close_fd(fd)
+                return List[UInt8]()
+            done += got
+        close_fd(fd)
+        return data^
 
 
 def last_errno() -> Int32:
@@ -1324,59 +1820,119 @@ def os_win32_close_handle(handle: UInt64) -> Bool:
 
 
 def read_bytes(path: String) -> List[UInt8]:
-    var fd = open_read(path)
-    if fd < 0:
-        return List[UInt8]()
-    var size = _fstat_regular_size(fd)
-    if size <= 0:
-        close_fd(fd)
-        return List[UInt8]()
-    var data = List[UInt8](length=size, fill=0)
-    var offset = 0
-    while offset < size:
-        var count = Int(external_call["read", Int64](Int32(fd), data.unsafe_ptr().unsafe_offset(offset), Int64(size - offset)))
-        if count < 0 and last_errno() == EINTR:
-            continue  # a signal interrupted the read; the file itself is fine
-        if count <= 0:
+    comptime if _IS_WINDOWS:
+        var size = file_size(path)
+        if size <= 0:
+            return List[UInt8]()
+        return read_at(path, 0, size)
+    else:
+        var fd = open_read(path)
+        if fd < 0:
+            return List[UInt8]()
+        var size = _fstat_regular_size(fd)
+        if size <= 0:
             close_fd(fd)
             return List[UInt8]()
-        offset += count
-    close_fd(fd)
-    return data^
+        var data = List[UInt8](length=size, fill=0)
+        var offset = 0
+        while offset < size:
+            var count = Int(external_call["read", Int64](Int32(fd), data.unsafe_ptr().unsafe_offset(offset), Int64(size - offset)))
+            if count < 0 and last_errno() == EINTR:
+                continue  # a signal interrupted the read; the file itself is fine
+            if count <= 0:
+                close_fd(fd)
+                return List[UInt8]()
+            offset += count
+        close_fd(fd)
+        return data^
 
 
 def read_stream(path: String, capacity: Int = 1048576) -> List[UInt8]:
-    var fd = open_read(path)
-    if fd < 0:
-        return List[UInt8]()
-    var data = List[UInt8]()
-    var buffer = List[UInt8](length=4096, fill=0)
-    while len(data) < capacity:
-        var wanted = min(len(buffer), capacity - len(data))
-        var count = Int(external_call["read", Int64](Int32(fd), buffer.unsafe_ptr(), Int64(wanted)))
-        if count <= 0:
-            break
-        for index in range(count):
-            data.append(buffer[index])
-    close_fd(fd)
-    return data^
+    comptime if _IS_WINDOWS:
+        var h = os_win32_create_file_w(path, False)
+        if h == UInt64(0):
+            return List[UInt8]()
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            _ = os_win32_close_handle(h)
+            return List[UInt8]()
+        var fn_read = dl_sym(k32, "ReadFile")
+        var data = List[UInt8]()
+        if fn_read != 0:
+            var buffer = List[UInt8](length=4096, fill=0)
+            comptime ReadFileFn = def(UInt64, Int, UInt32, Int, Int) thin abi("C") -> Int32
+            while len(data) < capacity:
+                var wanted = min(len(buffer), capacity - len(data))
+                var got = UInt32(0)
+                var ok = Pointer(to=fn_read).unsafe_bitcast[ReadFileFn]()[unsafe_offset=0](
+                    h, Int(buffer.unsafe_ptr()), UInt32(wanted), Int(Pointer(to=got)), 0
+                ) != Int32(0)
+                if not ok or got == UInt32(0):
+                    break
+                for index in range(Int(got)):
+                    data.append(buffer[index])
+            _ = buffer^
+        _ = dl_close(k32)
+        _ = os_win32_close_handle(h)
+        return data^
+    else:
+        var fd = open_read(path)
+        if fd < 0:
+            return List[UInt8]()
+        var data = List[UInt8]()
+        var buffer = List[UInt8](length=4096, fill=0)
+        while len(data) < capacity:
+            var wanted = min(len(buffer), capacity - len(data))
+            var count = Int(external_call["read", Int64](Int32(fd), buffer.unsafe_ptr(), Int64(wanted)))
+            if count <= 0:
+                break
+            for index in range(count):
+                data.append(buffer[index])
+        close_fd(fd)
+        return data^
 
 
 def write_bytes(path: String, mut data: List[UInt8]) -> Bool:
-    var fd = open_write(path)
-    if fd < 0:
-        return False
-    var offset = 0
-    while offset < len(data):
-        var count = Int(external_call["write", Int64](Int32(fd), data.unsafe_ptr().unsafe_offset(offset), Int64(len(data) - offset)))
-        if count < 0 and last_errno() == EINTR:
-            continue  # a signal interrupted the write; retry the rest
-        if count <= 0:
-            close_fd(fd)
+    comptime if _IS_WINDOWS:
+        var h = os_win32_create_file_w(path, True)
+        if h == UInt64(0):
             return False
-        offset += count
-    close_fd(fd)
-    return True
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            _ = os_win32_close_handle(h)
+            return False
+        var fn_write = dl_sym(k32, "WriteFile")
+        var ok = fn_write != 0
+        if ok:
+            comptime WriteFileFn = def(UInt64, Int, UInt32, Int, Int) thin abi("C") -> Int32
+            var offset = 0
+            while offset < len(data):
+                var chunk = min(len(data) - offset, 0x40000000)
+                var written = UInt32(0)
+                if Pointer(to=fn_write).unsafe_bitcast[WriteFileFn]()[unsafe_offset=0](
+                    h, Int(data.unsafe_ptr().unsafe_offset(offset)), UInt32(chunk), Int(Pointer(to=written)), 0
+                ) == Int32(0) or written == UInt32(0):
+                    ok = False
+                    break
+                offset += Int(written)
+        _ = dl_close(k32)
+        _ = os_win32_close_handle(h)
+        return ok
+    else:
+        var fd = open_write(path)
+        if fd < 0:
+            return False
+        var offset = 0
+        while offset < len(data):
+            var count = Int(external_call["write", Int64](Int32(fd), data.unsafe_ptr().unsafe_offset(offset), Int64(len(data) - offset)))
+            if count < 0 and last_errno() == EINTR:
+                continue  # a signal interrupted the write; retry the rest
+            if count <= 0:
+                close_fd(fd)
+                return False
+            offset += count
+        close_fd(fd)
+        return True
 
 
 def write_save(mut path: String, mut data: List[Int32]) -> Bool:
@@ -1472,82 +2028,97 @@ def _fill_sockaddr_in(mut addr: List[UInt8], ip_a: Int, ip_b: Int, ip_c: Int, ip
 def udp_open_nonblocking(bind_port: Int = 0, loopback_only: Bool = False) -> Tuple[Int, Int]:
     """Opens a non-blocking IPv4 UDP socket bound to `bind_port` (`0` = ephemeral).
     Returns `(fd, bound_port)`, or `(-1, 0)` on failure."""
-    var fd = Int(external_call["socket", Int32](_AF_INET, _SOCK_DGRAM_NONBLOCK, Int32(0)))
-    if fd < 0:
+    comptime if _IS_WINDOWS:
+        _ = bind_port
+        _ = loopback_only
         return (-1, 0)
-    var opt_buf = List[Int32](length=1, fill=1)
-    _ = external_call["setsockopt", Int32](Int32(fd), Int32(1), Int32(2), opt_buf.unsafe_ptr(), UInt32(4))
-    _ = len(opt_buf)
-    var addr = List[UInt8](length=16, fill=0)
-    if loopback_only:
-        _fill_sockaddr_in(addr, 127, 0, 0, 1, bind_port)
     else:
-        _fill_sockaddr_in(addr, 0, 0, 0, 0, bind_port)
-    var rc = external_call["bind", Int32](Int32(fd), addr.unsafe_ptr(), UInt32(16))
-    _ = len(addr)
-    if rc < 0:
-        close_fd(fd)
-        return (-1, 0)
-    var name_addr = List[UInt8](length=16, fill=0)
-    var addr_len_buf = List[UInt32](length=1, fill=16)
-    var grc = external_call["getsockname", Int32](Int32(fd), name_addr.unsafe_ptr(), addr_len_buf.unsafe_ptr())
-    _ = len(addr_len_buf)
-    var actual_port = bind_port
-    if grc == 0:
-        actual_port = (Int(name_addr[2]) << 8) | Int(name_addr[3])
-    _ = len(name_addr)
-    return (fd, actual_port)
+        var fd = Int(external_call["socket", Int32](_AF_INET, _SOCK_DGRAM_NONBLOCK, Int32(0)))
+        if fd < 0:
+            return (-1, 0)
+        var opt_buf = List[Int32](length=1, fill=1)
+        _ = external_call["setsockopt", Int32](Int32(fd), Int32(1), Int32(2), opt_buf.unsafe_ptr(), UInt32(4))
+        _ = len(opt_buf)
+        var addr = List[UInt8](length=16, fill=0)
+        if loopback_only:
+            _fill_sockaddr_in(addr, 127, 0, 0, 1, bind_port)
+        else:
+            _fill_sockaddr_in(addr, 0, 0, 0, 0, bind_port)
+        var rc = external_call["bind", Int32](Int32(fd), addr.unsafe_ptr(), UInt32(16))
+        _ = len(addr)
+        if rc < 0:
+            close_fd(fd)
+            return (-1, 0)
+        var name_addr = List[UInt8](length=16, fill=0)
+        var addr_len_buf = List[UInt32](length=1, fill=16)
+        var grc = external_call["getsockname", Int32](Int32(fd), name_addr.unsafe_ptr(), addr_len_buf.unsafe_ptr())
+        _ = len(addr_len_buf)
+        var actual_port = bind_port
+        if grc == 0:
+            actual_port = (Int(name_addr[2]) << 8) | Int(name_addr[3])
+        _ = len(name_addr)
+        return (fd, actual_port)
 
 
 def udp_send_ipv4(fd: Int, ip_a: Int, ip_b: Int, ip_c: Int, ip_d: Int, port: Int, payload: List[UInt8]) -> Int:
     """Sends a single non-blocking UDP datagram to `ip_a.ip_b.ip_c.ip_d:port`."""
     if fd < 0 or port <= 0 or len(payload) == 0:
         return -1
-    var addr = List[UInt8](length=16, fill=0)
-    _fill_sockaddr_in(addr, ip_a, ip_b, ip_c, ip_d, port)
-    var n_bytes = len(payload)
-    var sent = Int(
-        external_call["sendto", Int64](
-            Int32(fd),
-            payload.unsafe_ptr(),
-            Int64(n_bytes),
-            Int32(0x4000),  # MSG_NOSIGNAL
-            addr.unsafe_ptr(),
-            UInt32(16),
+    comptime if _IS_WINDOWS:
+        _ = ip_a
+        _ = ip_b
+        _ = ip_c
+        _ = ip_d
+        return -1
+    else:
+        var addr = List[UInt8](length=16, fill=0)
+        _fill_sockaddr_in(addr, ip_a, ip_b, ip_c, ip_d, port)
+        var n_bytes = len(payload)
+        var sent = Int(
+            external_call["sendto", Int64](
+                Int32(fd),
+                payload.unsafe_ptr(),
+                Int64(n_bytes),
+                Int32(0x4000),  # MSG_NOSIGNAL
+                addr.unsafe_ptr(),
+                UInt32(16),
+            )
         )
-    )
-    _ = len(payload)
-    _ = len(addr)
-    return sent
+        _ = len(payload)
+        _ = len(addr)
+        return sent
 
 
 def udp_recv_nonblocking(fd: Int, max_bytes: Int = 512) -> List[UInt8]:
     """Polls `fd` for one incoming UDP datagram without blocking; returns empty list on `EAGAIN`."""
     if fd < 0 or max_bytes <= 0:
         return List[UInt8]()
-    var buf = List[UInt8](length=max_bytes, fill=0)
-    var src_addr = List[UInt8](length=16, fill=0)
-    var addr_len_buf = List[UInt32](length=1, fill=16)
-    var got = Int(
-        external_call["recvfrom", Int64](
-            Int32(fd),
-            buf.unsafe_ptr(),
-            Int64(max_bytes),
-            Int32(0x40),  # MSG_DONTWAIT
-            src_addr.unsafe_ptr(),
-            addr_len_buf.unsafe_ptr(),
-        )
-    )
-    _ = len(src_addr)
-    _ = len(addr_len_buf)
-    if got <= 0:
-        _ = len(buf)
+    comptime if _IS_WINDOWS:
         return List[UInt8]()
-    var out = List[UInt8](capacity=got)
-    for i in range(got):
-        out.append(buf[i])
-    _ = len(buf)
-    return out^
+    else:
+        var buf = List[UInt8](length=max_bytes, fill=0)
+        var src_addr = List[UInt8](length=16, fill=0)
+        var addr_len_buf = List[UInt32](length=1, fill=16)
+        var got = Int(
+            external_call["recvfrom", Int64](
+                Int32(fd),
+                buf.unsafe_ptr(),
+                Int64(max_bytes),
+                Int32(0x40),  # MSG_DONTWAIT
+                src_addr.unsafe_ptr(),
+                addr_len_buf.unsafe_ptr(),
+            )
+        )
+        _ = len(src_addr)
+        _ = len(addr_len_buf)
+        if got <= 0:
+            _ = len(buf)
+            return List[UInt8]()
+        var out = List[UInt8](capacity=got)
+        for i in range(got):
+            out.append(buf[i])
+        _ = len(buf)
+        return out^
 
 
 comptime LOCKSTEP_MAGIC: UInt32 = 0x50534B4C  # "LKSP"
@@ -1838,24 +2409,27 @@ struct LinuxGamepad(Movable):
         self.begin_frame()
         if self.fd < 0:
             return 0
-        var buf = List[UInt8](length=64, fill=0)
-        var got_events = 0
-        for _ in range(16):
-            var n = Int(external_call["read", Int64](Int32(self.fd), buf.unsafe_ptr(), Int64(64)))
-            if n < 8:
-                if n < 0:
-                    var err = last_errno()
-                    if err != Int32(11) and err != EINTR:  # EAGAIN = 11
-                        self.close()
-                break
-            var off = 0
-            while off + 8 <= n:
-                var raw_u16 = UInt16(buf[off + 4]) | (UInt16(buf[off + 5]) << 8)
-                self.apply_js_event(buf[off + 6], buf[off + 7], Int16(raw_u16))
-                got_events += 1
-                off += 8
-        _ = len(buf)
-        return got_events
+        comptime if _IS_WINDOWS:
+            return 0
+        else:
+            var buf = List[UInt8](length=64, fill=0)
+            var got_events = 0
+            for _ in range(16):
+                var n = Int(external_call["read", Int64](Int32(self.fd), buf.unsafe_ptr(), Int64(64)))
+                if n < 8:
+                    if n < 0:
+                        var err = last_errno()
+                        if err != Int32(11) and err != EINTR:  # EAGAIN = 11
+                            self.close()
+                    break
+                var off = 0
+                while off + 8 <= n:
+                    var raw_u16 = UInt16(buf[off + 4]) | (UInt16(buf[off + 5]) << 8)
+                    self.apply_js_event(buf[off + 6], buf[off + 7], Int16(raw_u16))
+                    got_events += 1
+                    off += 8
+            _ = len(buf)
+            return got_events
 
     def axis_curved(self, axis_idx: Int) -> Float32:
         if axis_idx < 0 or axis_idx >= GAMEPAD_MAX_AXES:

@@ -509,7 +509,9 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
       compute: { module: device.createShaderModule({ code: FLINT_COMPUTE_3DGS_SORT_WGSL }), entryPoint: "main" },
     });
   } catch (_) {}
-  const splatSortParamsBuf = device.createBuffer({ size: 48, usage: BU.UNIFORM | BU.COPY_DST });
+  const splatParamAlign = Math.max(256, Number(device.limits?.minUniformBufferOffsetAlignment || 256));
+  let splatSortParamsCap = splatParamAlign * 4;
+  let splatSortParamsBuf = device.createBuffer({ size: splatSortParamsCap, usage: BU.UNIFORM | BU.COPY_DST });
   let splatSortKeysBuf = null;
   let splatSortKeysCap = 0;
   let stats = { foliageDispatches: 0, particleDispatches: 0, skinDispatches: 0, splatSortDispatches: 0, pcgUploads: 0, lastUploadBytes: 0 };
@@ -685,51 +687,64 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
       splatSortKeysCap = keysBytes;
       splatSortKeysBuf = device.createBuffer({ size: splatSortKeysCap, usage: BU.STORAGE | BU.COPY_DST });
     }
-    const bg = device.createBindGroup({
-      layout: splatSortPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: splatSortParamsBuf } },
-        { binding: 1, resource: { buffer: optsG.splatDataBuffer } },
-        { binding: 2, resource: { buffer: splatSortKeysBuf } },
-        { binding: 3, resource: { buffer: optsG.splatIndexBuffer } },
-      ],
-    });
+
+    // Count total passes (1 depth-key pass + O(log^2 N) bitonic merge steps) so every pass
+    // gets its own aligned uniform slice written once BEFORE command-buffer execution.
+    const passStages = [[0, 0, 0]];
+    for (let k = 2; k <= paddedN; k <<= 1) {
+      for (let j = k >> 1; j > 0; j >>= 1) {
+        passStages.push([k, j, 1]);
+      }
+    }
+    const totalPasses = passStages.length;
+    const paramsBytes = totalPasses * splatParamAlign;
+    if (paramsBytes > splatSortParamsCap) {
+      if (splatSortParamsBuf && splatSortParamsBuf.destroy) splatSortParamsBuf.destroy();
+      splatSortParamsCap = paramsBytes;
+      splatSortParamsBuf = device.createBuffer({ size: splatSortParamsCap, usage: BU.UNIFORM | BU.COPY_DST });
+    }
+
     const eye = optsG.eye || [0, 0, 0];
     const fwd = optsG.forward || [0, 0, -1];
     const stride = Math.max(4, optsG.vec4Stride || 4);
-    const pBuf = new ArrayBuffer(48);
-    const f32 = new Float32Array(pBuf);
-    const u32 = new Uint32Array(pBuf);
-    f32[0] = eye[0]; f32[1] = eye[1]; f32[2] = eye[2]; f32[3] = count;
-    f32[4] = fwd[0]; f32[5] = fwd[1]; f32[6] = fwd[2]; f32[7] = stride;
+    const allParams = new Uint8Array(paramsBytes);
+    for (let pIdx = 0; pIdx < totalPasses; pIdx++) {
+      const byteOff = pIdx * splatParamAlign;
+      const f32 = new Float32Array(allParams.buffer, byteOff, 12);
+      const u32 = new Uint32Array(allParams.buffer, byteOff, 12);
+      f32[0] = eye[0]; f32[1] = eye[1]; f32[2] = eye[2]; f32[3] = count;
+      f32[4] = fwd[0]; f32[5] = fwd[1]; f32[6] = fwd[2]; f32[7] = stride;
+      u32[8] = passStages[pIdx][0];
+      u32[9] = passStages[pIdx][1];
+      u32[10] = paddedN;
+      u32[11] = passStages[pIdx][2];
+    }
+    // Single queue write before encoding any compute passes (zero per-pass overwrite race).
+    device.queue.writeBuffer(splatSortParamsBuf, 0, allParams);
+
+    const layout0 = splatSortPipeline.getBindGroupLayout(0);
     const wg = Math.ceil(paddedN / 64);
-    let passes = 0;
-
-    // Pass 0: generate depth keys + identity indices
-    u32[8] = 0; u32[9] = 0; u32[10] = paddedN; u32[11] = 0;
-    device.queue.writeBuffer(splatSortParamsBuf, 0, pBuf);
-    const keyPass = encoder.beginComputePass({ label: "flint-3dgs-sort-keys" });
-    keyPass.setPipeline(splatSortPipeline);
-    keyPass.setBindGroup(0, bg);
-    keyPass.dispatchWorkgroups(wg);
-    keyPass.end();
-    passes += 1;
-
-    // Bitonic merge network passes (O(log^2 N) GPU compute steps)
-    for (let k = 2; k <= paddedN; k <<= 1) {
-      for (let j = k >> 1; j > 0; j >>= 1) {
-        u32[8] = k; u32[9] = j; u32[10] = paddedN; u32[11] = 1;
-        device.queue.writeBuffer(splatSortParamsBuf, 0, pBuf);
-        const sPass = encoder.beginComputePass({ label: "flint-3dgs-sort-bitonic" });
-        sPass.setPipeline(splatSortPipeline);
-        sPass.setBindGroup(0, bg);
-        sPass.dispatchWorkgroups(wg);
-        sPass.end();
-        passes += 1;
-      }
+    for (let pIdx = 0; pIdx < totalPasses; pIdx++) {
+      const byteOff = pIdx * splatParamAlign;
+      const bg = device.createBindGroup({
+        layout: layout0,
+        entries: [
+          { binding: 0, resource: { buffer: splatSortParamsBuf, offset: byteOff, size: 48 } },
+          { binding: 1, resource: { buffer: optsG.splatDataBuffer } },
+          { binding: 2, resource: { buffer: splatSortKeysBuf } },
+          { binding: 3, resource: { buffer: optsG.splatIndexBuffer } },
+        ],
+      });
+      const cPass = encoder.beginComputePass({
+        label: pIdx === 0 ? "flint-3dgs-sort-keys" : "flint-3dgs-sort-bitonic",
+      });
+      cPass.setPipeline(splatSortPipeline);
+      cPass.setBindGroup(0, bg);
+      cPass.dispatchWorkgroups(wg);
+      cPass.end();
     }
     stats.splatSortDispatches += 1;
-    return { workgroups: wg, count, paddedN, passes };
+    return { workgroups: wg, count, paddedN, passes: totalPasses, uniformStride: splatParamAlign };
   }
 
   function dispose() {

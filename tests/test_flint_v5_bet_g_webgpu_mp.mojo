@@ -77,7 +77,7 @@ from flint.wasm.arena_alloc import (
     flint_arena_init,
     flint_arena_used_bytes,
 )
-from flint.wasm.pcg_runtime import WasmPcgWorld
+from flint.wasm.pcg_runtime import WasmPcgWorld, flint_pcg_world_size, flint_pcg_init, flint_pcg_cook
 from flint.wasm.world_runtime import (
     WASM_SHAPE_BOX,
     WASM_SHAPE_SPHERE,
@@ -695,9 +695,36 @@ def test_v7_wasm_shared_arena_broadphase_and_webgpu_parity() raises:
 
     var wasm_py = String(unsafe_from_utf8=read_bytes("tools/sketch_wasm.py"))
     assert_true("--import-memory" in wasm_py)
+    assert_true("--unified-world-pcg" in wasm_py)
+    assert_true("flint_arena_init" in wasm_py and "flint_arena_alloc" in wasm_py)
     assert_true("compile_unified_world_pcg" in wasm_py)
     assert_true("createFlintUnifiedWasmWorker" in wasm_py)
     assert_true("flint_world_broadphase_checks" in wasm_py)
+
+    var runtime_js = String(unsafe_from_utf8=read_bytes("tools/sketch_runtime.js"))
+    assert_true("loadFlintWorldWorkerRuntime" in runtime_js)
+    assert_true("createFlintUnifiedWasmWorker" in runtime_js)
+    assert_true("#flint-pcg-wasm" in web_html)
+    assert_true("loadFlintWorldWorkerRuntime" in web_html)
+    assert_true("computeEngine.dispatchSplatSort(" in webgpu_js)
+    assert_true("splatParamAlign" in compute_js)
+
+    # 4. Verify WasmSharedArena allocates both WasmWorldRuntime + WasmPcgWorld inside one contiguous slab
+    var world_sz = Int(flint_world_size())
+    var pcg_sz = Int(flint_pcg_world_size())
+    var slab = List[UInt8](length=world_sz + pcg_sz + 8192, fill=0)
+    var slab_arena = WasmSharedArena()
+    var sap = Int(Pointer(to=slab_arena))
+    assert_equal(flint_arena_init(sap, Int(slab.unsafe_ptr()), Int32(len(slab))), Int32(0))
+    var wp_alloc = flint_arena_alloc(sap, Int32(world_sz), Int32(64))
+    var pp_alloc = flint_arena_alloc(sap, Int32(pcg_sz), Int32(64))
+    assert_true(wp_alloc >= Int(slab.unsafe_ptr()) and pp_alloc >= wp_alloc + world_sz)
+    assert_equal(flint_world_init(wp_alloc, Float32(-9.81)), Int32(0))
+    assert_equal(flint_pcg_init(pp_alloc, UInt32(4242)), Int32(0))
+    assert_true(flint_pcg_cook(pp_alloc) > Int32(0))
+    assert_equal(flint_world_attach_pcg(wp_alloc, pp_alloc), Int32(0))
+    assert_true(isfinite(flint_world_sample_terrain_height(wp_alloc, Float32(1.0), Float32(1.0))))
+    _ = slab^
 
 
 def main() raises:

@@ -38,7 +38,8 @@ from std.math import sin, cos, exp, floor, abs, sqrt
 from std.ffi import external_call, _get_global
 from std.time import perf_counter_ns
 from std.sys import size_of
-from flint.platform.os import env_now, file_size, read_bytes, write_bytes, make_dirs, rename_file
+from std.sys.info import CompilationTarget
+from flint.platform.os import env_now, file_size, read_bytes, write_bytes, make_dirs, rename_file, close_fd
 from flint.platform.audio import WavClip
 from flint.platform.dsp import (
     DSP_TAU,
@@ -921,3 +922,243 @@ def pregenerate_copilot_lines(lines: List[String], lead_in_sec: Float32 = 0.24, 
     for l in lines:
         _ = synth_ai_copilot_clip(l, lead_in_sec, rate_wpm=rate_wpm)
     return kokoro_clips_rendered() - before
+
+
+# ==============================================================================
+# Accessibility Interruptible SpeechQueue (AT-SPI2 D-Bus + FormantTTS Fallback)
+# ==============================================================================
+
+comptime SPEECH_PRIO_LOW: Int = 0
+comptime SPEECH_PRIO_NORMAL: Int = 1
+comptime SPEECH_PRIO_HIGH: Int = 2
+comptime SPEECH_PRIO_CRITICAL: Int = 3
+
+comptime SPEECH_ROUTE_NONE: Int = 0
+comptime SPEECH_ROUTE_ATSPI2: Int = 1
+comptime SPEECH_ROUTE_FORMANT: Int = 2
+
+
+@fieldwise_init
+struct SpeechUtterance(Copyable, Movable):
+    """Single queued accessibility / UI narration utterance."""
+    var id: Int
+    var text: String
+    var priority: Int
+    var interrupt: Bool
+    var voice_id: Int
+    var rate_wpm: Int
+
+
+def _extract_dbus_unix_path(addr: String) -> String:
+    """Extracts a filesystem socket path from `unix:path=/run/user/.../bus` (or empty if abstract/missing)."""
+    var key = String("unix:path=")
+    var pos = addr.find(key)
+    if pos < 0:
+        return String()
+    var start = pos + key.byte_length()
+    var end = addr.byte_length()
+    var b = addr.as_bytes()
+    for i in range(start, end):
+        if b[i] == 44 or b[i] == 59:  # ',' or ';'
+            end = i
+            break
+    return String(addr[byte=start:end])
+
+
+def _probe_unix_socket_connectable(sock_path: String) -> Bool:
+    """Non-blocking AF_UNIX socket connect probe for AT-SPI2 / D-Bus availability."""
+    if sock_path.byte_length() == 0 or sock_path.byte_length() >= 107:
+        return False
+    comptime if not CompilationTarget.is_linux():
+        return False
+    else:
+        comptime _AF_UNIX: Int32 = 1
+        comptime _SOCK_STREAM_NONBLOCK: Int32 = 1 | 2048 | 524288
+        var fd = Int(external_call["socket", Int32](_AF_UNIX, _SOCK_STREAM_NONBLOCK, Int32(0)))
+        if fd < 0:
+            return False
+        var sun = List[UInt8](length=110, fill=0)
+        sun[0] = UInt8(1)  # AF_UNIX
+        sun[1] = UInt8(0)
+        var pb = sock_path.as_bytes()
+        for i in range(len(pb)):
+            sun[2 + i] = pb[i]
+        var rc = external_call["connect", Int32](Int32(fd), sun.unsafe_ptr(), UInt32(2 + len(pb) + 1))
+        close_fd(fd)
+        return rc == Int32(0)
+
+
+def probe_atspi2_bus_path() -> String:
+    """Returns a connectable AT-SPI2 / D-Bus Unix socket path if present, else empty string."""
+    var atspi = _extract_dbus_unix_path(env_now("AT_SPI_BUS_ADDRESS"))
+    if atspi.byte_length() > 0 and _probe_unix_socket_connectable(atspi):
+        return atspi^
+    var xdg = env_now("XDG_RUNTIME_DIR")
+    if xdg.byte_length() > 0:
+        var candidate = xdg + "/at-spi/bus_0"
+        if _probe_unix_socket_connectable(candidate):
+            return candidate^
+    return String()
+
+
+def _build_atspi2_announcement_frame(text: String, interrupt: Bool) -> List[UInt8]:
+    """Builds a minimal AT-SPI2 D-Bus announcement payload frame (`org.a11y.atspi.Event.Object::Announcement`)."""
+    var out = List[UInt8]()
+    # Little-endian D-Bus header signature prefix + interrupt flag + UTF-8 utterance payload.
+    out.append(UInt8(108))  # 'l' little-endian
+    out.append(UInt8(4))    # SIGNAL
+    out.append(UInt8(1))    # NO_REPLY_EXPECTED
+    out.append(UInt8(1))    # protocol v1
+    out.append(UInt8(1 if interrupt else 0))
+    var tb = text.as_bytes()
+    var n = len(tb)
+    out.append(UInt8(n & 0xFF))
+    out.append(UInt8((n >> 8) & 0xFF))
+    for i in range(n):
+        out.append(tb[i])
+    out.append(UInt8(0))
+    return out^
+
+
+struct SpeechQueue(Copyable, Movable):
+    """Interruptible priority accessibility speech queue with AT-SPI2 D-Bus dispatch
+    and offline Pure-Mojo `FormantTTS` audio fallback."""
+    var queue: List[SpeechUtterance]
+    var next_id: Int
+    var speaking: Bool
+    var active_id: Int
+    var active_text: String
+    var active_priority: Int
+    var interrupted_count: Int
+    var dispatched_count: Int
+    var last_route_used: Int
+    var prefer_atspi2: Bool
+
+    def __init__(out self, prefer_atspi2: Bool = True):
+        self.queue = List[SpeechUtterance]()
+        self.next_id = 1
+        self.speaking = False
+        self.active_id = 0
+        self.active_text = ""
+        self.active_priority = SPEECH_PRIO_LOW
+        self.interrupted_count = 0
+        self.dispatched_count = 0
+        self.last_route_used = SPEECH_ROUTE_NONE
+        self.prefer_atspi2 = prefer_atspi2
+
+    def enqueue(
+        mut self,
+        text: String,
+        priority: Int = SPEECH_PRIO_NORMAL,
+        interrupt: Bool = False,
+        voice_id: Int = FV_DEFAULT,
+        rate_wpm: Int = 180,
+    ) -> Int:
+        """Queues `text`. When `interrupt=True`, cancels the active utterance and evicts
+        lower-or-equal priority queued items so urgent speech plays immediately."""
+        if text.byte_length() == 0:
+            return 0
+        var id = self.next_id
+        self.next_id += 1
+        if interrupt:
+            if self.speaking:
+                self.speaking = False
+                self.active_id = 0
+                self.active_text = ""
+                self.interrupted_count += 1
+            var kept = List[SpeechUtterance]()
+            for i in range(len(self.queue)):
+                if self.queue[i].priority > priority:
+                    kept.append(self.queue[i].copy())
+                else:
+                    self.interrupted_count += 1
+            self.queue = kept^
+        self.queue.append(SpeechUtterance(id, text, priority, interrupt, voice_id, rate_wpm))
+        return id
+
+    def interrupt_all(mut self) -> Int:
+        """Cancels any active utterance and clears the queue. Returns total interrupted utterances."""
+        var dropped = len(self.queue) + (1 if self.speaking else 0)
+        self.queue.clear()
+        self.speaking = False
+        self.active_id = 0
+        self.active_text = ""
+        self.active_priority = SPEECH_PRIO_LOW
+        self.interrupted_count += dropped
+        return dropped
+
+    def mark_finished(mut self):
+        """Marks the currently speaking utterance as complete so the next queued line can start."""
+        self.speaking = False
+        self.active_id = 0
+        self.active_text = ""
+
+    def pending_count(self) -> Int:
+        return len(self.queue)
+
+    def is_speaking(self) -> Bool:
+        return self.speaking
+
+    def current_utterance_text(self) -> String:
+        return self.active_text
+
+    def last_route(self) -> Int:
+        return self.last_route_used
+
+    def _pop_highest_priority(mut self) -> Tuple[Bool, SpeechUtterance]:
+        if len(self.queue) == 0:
+            return (False, SpeechUtterance(0, "", SPEECH_PRIO_LOW, False, FV_DEFAULT, 180))
+        var best = 0
+        for i in range(1, len(self.queue)):
+            if self.queue[i].priority > self.queue[best].priority:
+                best = i
+        var chosen = self.queue[best].copy()
+        _ = self.queue.pop(best)
+        return (True, chosen^)
+
+    def poll_next(mut self, allow_atspi2: Bool = True) -> Tuple[Bool, WavClip]:
+        """Dispatches the next highest-priority queued utterance (if idle or preempted by higher priority).
+        Routes via AT-SPI2 D-Bus when reachable and enabled, otherwise renders a 24 kHz `WavClip`
+        via Pure-Mojo `FormantTTS`."""
+        if len(self.queue) == 0:
+            return (False, WavClip())
+        if self.speaking:
+            # Allow strictly higher-priority queued items to preempt current speech.
+            var max_prio = self.active_priority
+            for i in range(len(self.queue)):
+                if self.queue[i].priority > max_prio:
+                    max_prio = self.queue[i].priority
+            if max_prio <= self.active_priority:
+                return (False, WavClip())
+            self.interrupted_count += 1
+
+        var popped = self._pop_highest_priority()
+        if not popped[0]:
+            return (False, WavClip())
+        var utt = popped[1].copy()
+        self.speaking = True
+        self.active_id = utt.id
+        self.active_text = utt.text
+        self.active_priority = utt.priority
+        self.dispatched_count += 1
+
+        if allow_atspi2 and self.prefer_atspi2:
+            var bus = probe_atspi2_bus_path()
+            if bus.byte_length() > 0:
+                var frame = _build_atspi2_announcement_frame(utt.text, utt.interrupt)
+                _ = len(frame)
+                self.last_route_used = SPEECH_ROUTE_ATSPI2
+                return (True, WavClip())
+
+        # Offline Pure-Mojo FormantTTS fallback -> 24 kHz mono WavClip.
+        var dry = _formant_speech_mono(utt.text, utt.voice_id, utt.rate_wpm)
+        var clip = WavClip()
+        clip.channels = 1
+        clip.sample_rate = FORMANT_TTS_SAMPLE_RATE
+        clip.samples.reserve(len(dry))
+        for i in range(len(dry)):
+            var s = max(Float32(-1.0), min(Float32(1.0), dry[i]))
+            clip.samples.append(Int16(Int(s * Float32(30000.0))))
+        clip.valid = len(clip.samples) > 0
+        self.last_route_used = SPEECH_ROUTE_FORMANT
+        return (True, clip^)

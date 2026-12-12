@@ -224,38 +224,127 @@ if [[ "$pr_fast" -eq 1 ]]; then
             fi
             python3 "${ROOT}/tools/flint_import_graph.py" write-manifest --entry "${ROOT}/tools/gate_verify.mojo" --out "$_gv_bin" --exclude-build-stamp -I "${ROOT}/src" >/dev/null 2>&1 || true
         fi
-        if [[ -f "${ROOT}/build/shots/flint_spark.png" ]]; then
-            if ! FLINT_GATE_NO_RERUN=1 "$_gv_bin" --no-rerun > "$LOG_DIR/gate_verify.log" 2>&1; then
-                tail -n 30 "$LOG_DIR/gate_verify.log"
-                stamp "FAIL gate_verify.mojo"
+        if [[ -f "${ROOT}/build/shots/pr_fast_spark.png" || -f "${ROOT}/build/shots/flint_spark.png" ]]; then
+            _gv_spark="${ROOT}/build/shots/pr_fast_spark.png"
+            [[ -f "$_gv_spark" ]] || _gv_spark="${ROOT}/build/shots/flint_spark.png"
+            if [[ ! -s "$_gv_spark" ]]; then
+                stamp "FAIL gate_verify: rendered candidate ${_gv_spark#${ROOT}/} is empty"
                 exit 1
             fi
-            tail -n 3 "$LOG_DIR/gate_verify.log"
+            if [[ -f "${ROOT}/build/shots/open_world_noon_vista.png" \
+                && -f "${ROOT}/build/shots/open_world_golden_citadel.png" \
+                && -f "${ROOT}/build/shots/open_world_night_ltc_bokeh.png" \
+                && -f "${ROOT}/build/shots/flint_studio.png" \
+                && -f "${ROOT}/build/shots/flint_studio_smoke.png" ]]; then
+                [[ -f "${ROOT}/build/shots/flint_spark.png" ]] || cp "$_gv_spark" "${ROOT}/build/shots/flint_spark.png"
+                if ! FLINT_GATE_NO_RERUN=1 "$_gv_bin" --no-rerun > "$LOG_DIR/gate_verify.log" 2>&1; then
+                    tail -n 30 "$LOG_DIR/gate_verify.log"
+                    stamp "FAIL gate_verify.mojo"
+                    exit 1
+                fi
+                tail -n 3 "$LOG_DIR/gate_verify.log"
+            else
+                stamp "Validating ${_gv_spark#${ROOT}/} and enforcing docs/PERF_HISTORY.csv on PR-fast lab CSVs"
+                if ! python3 - "${ROOT}/docs/PERF_HISTORY.csv" "${ROOT}/build/labs" "$_gv_spark" > "$LOG_DIR/gate_verify.log" 2>&1 <<'PY'
+import csv, math, pathlib, statistics, sys
+
+hist_path = pathlib.Path(sys.argv[1])
+labs_dir = pathlib.Path(sys.argv[2])
+spark_png = pathlib.Path(sys.argv[3])
+
+if not spark_png.is_file() or spark_png.stat().st_size < 128:
+    raise SystemExit(f"Invalid or empty rendered shot: {spark_png}")
+if spark_png.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
+    raise SystemExit(f"Rendered shot is not a valid PNG: {spark_png}")
+
+with hist_path.open("r", encoding="utf-8", newline="") as f:
+    rows = list(csv.DictReader(f))
+if len(rows) < 3:
+    raise SystemExit(f"docs/PERF_HISTORY.csv has too few baseline rows ({len(rows)})")
+
+baseline = {}
+for col in rows[0].keys():
+    vals = []
+    for r in rows:
+        try:
+            v = float(r.get(col, ""))
+            if math.isfinite(v) and v > 0.0:
+                vals.append(v)
+        except (TypeError, ValueError):
+            pass
+    if vals:
+        baseline[col] = statistics.median(vals)
+
+checked = 0
+failures = []
+if labs_dir.is_dir():
+    for lab_csv in sorted(labs_dir.glob("lab_*_perf.csv")):
+        with lab_csv.open("r", encoding="utf-8", newline="") as f:
+            lrows = list(csv.DictReader(f))
+        if not lrows:
+            failures.append(f"{lab_csv.name}: empty CSV")
+            continue
+        last = lrows[-1]
+        if last.get("result", "").strip() not in ("pass", "accepted"):
+            failures.append(f"{lab_csv.name}: result={last.get('result')!r}")
+        for k, raw_v in last.items():
+            if k not in baseline or not raw_v:
+                continue
+            try:
+                v = float(raw_v)
+            except ValueError:
+                continue
+            if not math.isfinite(v):
+                failures.append(f"{lab_csv.name}: non-finite {k}={raw_v}")
+                continue
+            checked += 1
+            # Guard against catastrophic (>5x) p99/timing regressions on noisy shared PR runners.
+            limit = max(baseline[k] * 5.0, baseline[k] + 50.0)
+            if v > limit:
+                failures.append(f"{lab_csv.name}: {k}={v:.3f} exceeded 5x baseline median {baseline[k]:.3f}")
+
+if failures:
+    for msg in failures:
+        print(f"[GateVerify PR-Fast] FAIL: {msg}")
+    raise SystemExit(1)
+print(f"[GateVerify PR-Fast] PASS: verified {spark_png.name} + {checked} lab metric(s) against docs/PERF_HISTORY.csv ({len(rows)} baseline rows)")
+PY
+                then
+                    tail -n 30 "$LOG_DIR/gate_verify.log"
+                    stamp "FAIL gate_verify PR-fast perf/shot check"
+                    exit 1
+                fi
+                tail -n 3 "$LOG_DIR/gate_verify.log"
+            fi
         else
-            stamp "gate_verify.mojo compiled cleanly (skipped golden-shot execution: full 5-shot bundle not present in PR-fast)"
+            stamp "gate_verify.mojo compiled cleanly (no pr_fast_spark.png rendered on this runner)"
         fi
     fi
 
     # Optional live-MCP smoke check on Lavapipe when Studio/devtools changed or FLINT_CI_LIVE_MCP=1
     _plan_mcp="$(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("1" if d.get("run_live_mcp") else "0")')"
     if [[ "${FLINT_CI_LIVE_MCP:-0}" == "1" || "$_plan_mcp" == "1" ]]; then
+        stamp "Building build/flint-studio for live-MCP smoke check"
+        if ! bash "${ROOT}/tools/flint.sh" build studio > "$LOG_DIR/build_flint_studio.log" 2>&1; then
+            tail -n 40 "$LOG_DIR/build_flint_studio.log"
+            stamp "FAIL build flint-studio for live-MCP smoke check"
+            exit 1
+        fi
         if [[ ! -x "${ROOT}/build/flint-studio" ]]; then
-            stamp "Building build/flint-studio for live-MCP smoke check"
-            bash "${ROOT}/tools/flint.sh" build studio > "$LOG_DIR/build_flint_studio.log" 2>&1 || true
+            stamp "FAIL live-MCP smoke check: build/flint-studio missing after build"
+            exit 1
         fi
-        if [[ -x "${ROOT}/build/flint-studio" ]]; then
-            _mcp_lvp=""
-            for _c in "${LVP_ICD_CANDIDATES[@]}"; do [[ -f "$_c" ]] && { _mcp_lvp="$_c"; break; }; done
-            stamp "Running live-MCP Studio benchmark smoke check (flint_bench.py --mode live-mcp)"
-            if ! env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_mcp_lvp" VK_DRIVER_FILES="$_mcp_lvp" FLINT_HEADLESS=1 \
-                python3 tools/flint_bench.py --mode live-mcp --studio-cmd "${ROOT}/build/flint-studio --mcp-stdio" \
-                > "$LOG_DIR/live_mcp.log" 2>&1; then
-                tail -n 30 "$LOG_DIR/live_mcp.log"
-                stamp "FAIL live-MCP smoke check"
-                exit 1
-            fi
-            tail -n 3 "$LOG_DIR/live_mcp.log"
+        _mcp_lvp=""
+        for _c in "${LVP_ICD_CANDIDATES[@]}"; do [[ -f "$_c" ]] && { _mcp_lvp="$_c"; break; }; done
+        stamp "Running live-MCP Studio benchmark smoke check (flint_bench.py --mode live-mcp)"
+        if ! env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_mcp_lvp" VK_DRIVER_FILES="$_mcp_lvp" FLINT_HEADLESS=1 \
+            python3 tools/flint_bench.py --mode live-mcp --studio-cmd "${ROOT}/build/flint-studio --mcp-stdio" \
+            > "$LOG_DIR/live_mcp.log" 2>&1; then
+            tail -n 30 "$LOG_DIR/live_mcp.log"
+            stamp "FAIL live-MCP smoke check"
+            exit 1
         fi
+        tail -n 3 "$LOG_DIR/live_mcp.log"
     fi
 
     # Restrict suite execution to the impacted tokens when not a full rebuild (including core & studio suites!)

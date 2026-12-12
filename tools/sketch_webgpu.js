@@ -3442,26 +3442,53 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     }
 
     // Pass 1.6: Native Depth-Sorted 3D Gaussian Splatting (`3DGS`) into HDR + Depth
-    if (splatVisibleCount > 0 && splatPipeline && hdrView && depthView) {
-      const spBg = _ensureSplatBindGroup();
-      if (spBg) {
-        const effAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : (fw / Math.max(1, fh));
-        const effTan = Number.isFinite(tanHalfFov) && tanHalfFov > 0 ? tanHalfFov : 0.520567;
-        const effHalfH = Number.isFinite(halfHeight) && halfHeight > 0 ? halfHeight : 0.0;
-        let spRgt = right;
-        let spUp = up;
-        let spFwd = forward;
-        if (!spRgt || !spUp || !spFwd) {
-          const rRaw = [frameScratch[0], frameScratch[4], frameScratch[8]];
-          const uRaw = [frameScratch[1], frameScratch[5], frameScratch[9]];
-          const fRaw = [frameScratch[3], frameScratch[7], frameScratch[11]];
-          const rl = Math.hypot(rRaw[0], rRaw[1], rRaw[2]) || 1;
-          const ul = Math.hypot(uRaw[0], uRaw[1], uRaw[2]) || 1;
-          const fl = Math.hypot(fRaw[0], fRaw[1], fRaw[2]) || 1;
-          spRgt = [rRaw[0] / rl, rRaw[1] / rl, rRaw[2] / rl];
-          spUp = [uRaw[0] / ul, uRaw[1] / ul, uRaw[2] / ul];
-          spFwd = [fRaw[0] / fl, fRaw[1] / fl, fRaw[2] / fl];
+    if ((splatVisibleCount > 0 || splatTotalCount > 0) && splatPipeline && hdrView && depthView) {
+      const effAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : (fw / Math.max(1, fh));
+      const effTan = Number.isFinite(tanHalfFov) && tanHalfFov > 0 ? tanHalfFov : 0.520567;
+      const effHalfH = Number.isFinite(halfHeight) && halfHeight > 0 ? halfHeight : 0.0;
+      let spRgt = right;
+      let spUp = up;
+      let spFwd = forward;
+      if (!spRgt || !spUp || !spFwd) {
+        const rRaw = [frameScratch[0], frameScratch[4], frameScratch[8]];
+        const uRaw = [frameScratch[1], frameScratch[5], frameScratch[9]];
+        const fRaw = [frameScratch[3], frameScratch[7], frameScratch[11]];
+        const rl = Math.hypot(rRaw[0], rRaw[1], rRaw[2]) || 1;
+        const ul = Math.hypot(uRaw[0], uRaw[1], uRaw[2]) || 1;
+        const fl = Math.hypot(fRaw[0], fRaw[1], fRaw[2]) || 1;
+        spRgt = [rRaw[0] / rl, rRaw[1] / rl, rRaw[2] / rl];
+        spUp = [uRaw[0] / ul, uRaw[1] / ul, uRaw[2] / ul];
+        spFwd = [fRaw[0] / fl, fRaw[1] / fl, fRaw[2] / fl];
+      }
+      // Dispatch GPU depth-key + bitonic sort before drawing splats when computeEngine is active
+      if (splatTotalCount > 1 && computeEngine && typeof computeEngine.dispatchSplatSort === "function") {
+        let paddedSplatN = 1;
+        while (paddedSplatN < splatTotalCount) paddedSplatN <<= 1;
+        const needIdxBytes = Math.max(64, paddedSplatN * 4);
+        if (needIdxBytes > splatIndexByteCap) {
+          splatIndexBuffer?.destroy?.();
+          splatIndexByteCap = Math.max(needIdxBytes, splatIndexByteCap * 2);
+          splatIndexBuffer = device.createBuffer({
+            size: splatIndexByteCap,
+            usage: BUF_STORAGE | BUF_COPY_DST,
+          });
+          splatBindGroupDirty = true;
         }
+        const sortRes = computeEngine.dispatchSplatSort(encoder, {
+          count: splatTotalCount,
+          eye: [cx, cy, cz],
+          forward: spFwd,
+          vec4Stride: splatVec4Stride,
+          splatDataBuffer,
+          splatIndexBuffer,
+        });
+        if (sortRes && sortRes.passes > 0) {
+          if (splatVisibleCount <= 0) splatVisibleCount = splatTotalCount;
+          stats.splatGpuSorts = (stats.splatGpuSorts || 0) + 1;
+        }
+      }
+      const spBg = splatVisibleCount > 0 ? _ensureSplatBindGroup() : null;
+      if (spBg) {
         for (let k = 0; k < 16; k++) splatUniformScratch[k] = frameScratch[k];
         splatUniformScratch[16] = cx; splatUniformScratch[17] = cy; splatUniformScratch[18] = cz; splatUniformScratch[19] = effTan;
         splatUniformScratch[20] = spFwd[0]; splatUniformScratch[21] = spFwd[1]; splatUniformScratch[22] = spFwd[2]; splatUniformScratch[23] = effAspect;

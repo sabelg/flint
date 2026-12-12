@@ -72,6 +72,13 @@ PCG_RUNTIME_EXPORTS = (
     "flint_pcg_eval_sdf",
     "flint_pcg_world_hash",
 )
+ARENA_ALLOC_EXPORTS = (
+    "flint_arena_size",
+    "flint_arena_init",
+    "flint_arena_alloc",
+    "flint_arena_free",
+    "flint_arena_used_bytes",
+)
 WORLD_RUNTIME_EXPORTS = (
     "flint_world_size",
     "flint_world_init",
@@ -384,6 +391,43 @@ self.onmessage = async (ev) => {
       }
 
       let sharedCursor = 131072; // 128 KiB safe base above both modules' static data/stack
+      let arenaPtr = 0;
+      let arenaEx = null;
+      let arenaAllocated = false;
+      function _initSharedArena(ex, mem, minBase) {
+        if (arenaEx || !ex || typeof ex.flint_arena_init !== "function" || typeof ex.flint_arena_alloc !== "function") {
+          return false;
+        }
+        const aSize = typeof ex.flint_arena_size === "function" ? (ex.flint_arena_size() | 0) : 2048;
+        const aPtr = (Math.max(sharedCursor, minBase) + 63) & ~63;
+        const poolBase = (aPtr + aSize + 63) & ~63;
+        const poolCap = Math.max(8 * 1024 * 1024, (mem.buffer.byteLength - poolBase));
+        _ensureWasmMemCapacity(mem, poolBase + poolCap);
+        const rc = ex.flint_arena_init(aPtr, poolBase, poolCap | 0);
+        if (rc === 0) {
+          arenaPtr = aPtr;
+          arenaEx = ex;
+          sharedCursor = poolBase;
+          return true;
+        }
+        return false;
+      }
+      function _allocFromSharedArena(mem, sizeBytes, minBase) {
+        if (arenaEx && arenaPtr) {
+          const needGrow = sharedCursor + sizeBytes + 65536;
+          _ensureWasmMemCapacity(mem, needGrow);
+          const ptr = arenaEx.flint_arena_alloc(arenaPtr, sizeBytes | 0, 64) >>> 0;
+          if (ptr > 0) {
+            arenaAllocated = true;
+            _ensureWasmMemCapacity(mem, ptr + sizeBytes + 4096);
+            return ptr;
+          }
+        }
+        const ptr = (Math.max(sharedCursor, minBase) + 63) & ~63;
+        _ensureWasmMemCapacity(mem, ptr + sizeBytes + 4096);
+        sharedCursor = (ptr + sizeBytes + 4096 + 63) & ~63;
+        return ptr;
+      }
       if (worldMod) {
         const wEnv = worldImportsMem ? { ..._mathEnv, memory: sharedWasmMem } : _mathEnv;
         const instance = await WebAssembly.instantiate(worldMod, { env: wEnv });
@@ -391,10 +435,13 @@ self.onmessage = async (ev) => {
         const wMem = worldImportsMem ? sharedWasmMem : worldEx.memory;
         const sz = worldEx.flint_world_size();
         const hb = Number(worldEx.__heap_base?.value ?? 65536);
-        worldPtr = ((worldImportsMem ? Math.max(sharedCursor, hb) : Math.max(65536, hb)) + 63) & ~63;
-        const need = worldPtr + sz + 4096;
-        _ensureWasmMemCapacity(wMem, need);
-        if (worldImportsMem) sharedCursor = (worldPtr + sz + 4096 + 63) & ~63;
+        if (worldImportsMem) {
+          _initSharedArena(worldEx, wMem, hb);
+          worldPtr = _allocFromSharedArena(wMem, sz + 4096, hb);
+        } else {
+          worldPtr = (Math.max(65536, hb) + 63) & ~63;
+          _ensureWasmMemCapacity(wMem, worldPtr + sz + 4096);
+        }
         worldEx.flint_world_init(worldPtr, msg.gravityY ?? -9.81);
       }
       if (pcgMod) {
@@ -404,10 +451,13 @@ self.onmessage = async (ev) => {
         const pMem = pcgImportsMem ? sharedWasmMem : pcgEx.memory;
         const sz = pcgEx.flint_pcg_world_size();
         const hb = Number(pcgEx.__heap_base?.value ?? 65536);
-        pcgPtr = ((pcgImportsMem ? Math.max(sharedCursor, hb) : Math.max(65536, hb)) + 63) & ~63;
-        const need = pcgPtr + sz + 4096;
-        _ensureWasmMemCapacity(pMem, need);
-        if (pcgImportsMem) sharedCursor = (pcgPtr + sz + 4096 + 63) & ~63;
+        if (pcgImportsMem) {
+          if (!arenaEx) _initSharedArena(pcgEx, pMem, hb);
+          pcgPtr = _allocFromSharedArena(pMem, sz + 4096, hb);
+        } else {
+          pcgPtr = (Math.max(65536, hb) + 63) & ~63;
+          _ensureWasmMemCapacity(pMem, pcgPtr + sz + 4096);
+        }
         pcgEx.flint_pcg_init(pcgPtr, (msg.seed ?? 1337) >>> 0);
       }
       // Attach PCG directly to World over the unified shared linear memory when both import `env.memory`!
@@ -423,6 +473,8 @@ self.onmessage = async (ev) => {
         shared: Boolean(sharedCtrl),
         sharedWasmMemory: sharedMemoryBound,
         pcgAttached,
+        arenaPtr,
+        arenaAllocated,
         worldPtr,
         pcgPtr,
       });
@@ -1026,6 +1078,44 @@ def _check_world_runtime_exports_ir(source: str):
             raise ValueError(f'World runtime module must export {sym} with abi("C").')
 
 
+def _compile_arena_alloc_object(mojo, backend, work: Path, mojo_env: dict) -> Path:
+    """Compiles `src/flint/wasm/arena_alloc.mojo` to a `wasm32` object file exporting `flint_arena_*`."""
+    arena_src = (ROOT / "src" / "flint" / "wasm" / "arena_alloc.mojo").resolve(strict=True)
+    arena_ir = work / "arena_alloc.ll"
+    subprocess.run(
+        [
+            str(mojo),
+            "build",
+            str(arena_src),
+            "-I",
+            str(ROOT / "src"),
+            "-I",
+            str(arena_src.parent),
+            "-O3",
+            "--fp-mode",
+            "contract=off",
+            "--Werror",
+            "--target-triple",
+            "x86_64-unknown-linux-gnux32",
+            "--target-cpu",
+            "x86-64",
+            "--emit",
+            "llvm",
+            "-o",
+            str(arena_ir),
+        ],
+        env=mojo_env,
+        check=True,
+    )
+    arena_ir_text = portable_ir(arena_ir.read_text(encoding="utf-8"))
+    for sym in ARENA_ALLOC_EXPORTS:
+        if not re.search(rf"^\s*define\b[^\n]*@{re.escape(sym)}\(", arena_ir_text, re.MULTILINE):
+            raise ValueError(f'Arena allocator module must export {sym} with abi("C").')
+    arena_obj = work / "arena_alloc.o"
+    backend.object(arena_ir_text, arena_obj, callback=False)
+    return arena_obj
+
+
 def compile_world_runtime(
     mojo,
     source: Path,
@@ -1034,6 +1124,7 @@ def compile_world_runtime(
     simd128: bool = False,
     import_memory: bool = False,
     global_base: int = 32768,
+    link_arena: bool = False,
 ):
     """Compiles `src/flint/wasm/world_runtime.mojo` into a freestanding `wasm32` world runtime `.wasm`."""
     source = Path(source).resolve(strict=True)
@@ -1073,6 +1164,12 @@ def compile_world_runtime(
         ir_text = portable_ir(ir.read_text(encoding="utf-8"))
         _check_world_runtime_exports_ir(ir_text)
         backend.object(ir_text, work / "world_runtime.o", callback=False)
+        obj_files = [str(work / "world_runtime.o")]
+        extra_exports = []
+        if link_arena:
+            arena_obj = _compile_arena_alloc_object(mojo, backend, work, mojo_env)
+            obj_files.append(str(arena_obj))
+            extra_exports = [f"--export={sym}" for sym in ARENA_ALLOC_EXPORTS]
         math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
         allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
         (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
@@ -1084,10 +1181,11 @@ def compile_world_runtime(
             *mem_flags,
             "--export=__heap_base",
             *[f"--export={sym}" for sym in WORLD_RUNTIME_EXPORTS],
+            *extra_exports,
             "--fatal-warnings",
             "--strip-all",
             f"--allow-undefined-file={work / 'imports'}",
-            str(work / "world_runtime.o"),
+            *obj_files,
             "-o",
             str(destination),
         ]
@@ -1109,6 +1207,7 @@ def compile_pcg_runtime(
     simd128: bool = False,
     import_memory: bool = False,
     global_base: int = 65536,
+    link_arena: bool = False,
 ):
     """Compiles `src/flint/wasm/pcg_runtime.mojo` into a freestanding `wasm32` procedural world `.wasm`."""
     source = Path(source).resolve(strict=True)
@@ -1148,6 +1247,12 @@ def compile_pcg_runtime(
         ir_text = portable_ir(ir.read_text(encoding="utf-8"))
         _check_pcg_runtime_exports_ir(ir_text)
         backend.object(ir_text, work / "pcg_runtime.o", callback=False)
+        obj_files = [str(work / "pcg_runtime.o")]
+        extra_exports = []
+        if link_arena:
+            arena_obj = _compile_arena_alloc_object(mojo, backend, work, mojo_env)
+            obj_files.append(str(arena_obj))
+            extra_exports = [f"--export={sym}" for sym in ARENA_ALLOC_EXPORTS]
         math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
         allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
         (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
@@ -1159,10 +1264,11 @@ def compile_pcg_runtime(
             *mem_flags,
             "--export=__heap_base",
             *[f"--export={sym}" for sym in PCG_RUNTIME_EXPORTS],
+            *extra_exports,
             "--fatal-warnings",
             "--strip-all",
             f"--allow-undefined-file={work / 'imports'}",
-            str(work / "pcg_runtime.o"),
+            *obj_files,
             "-o",
             str(destination),
         ]
@@ -1177,15 +1283,19 @@ def compile_unified_world_pcg(
     *,
     simd128: bool = False,
 ) -> dict:
-    """Compiles both `world_runtime.wasm` and `pcg_runtime.wasm` with `--import-memory` and
-    disjoint static segments so they share ONE linear `WebAssembly.Memory` inside
-    `createFlintUnifiedWasmWorker` (enabling zero-copy `flint_world_attach_pcg`)."""
+    """Compiles both `world_runtime.wasm` and `pcg_runtime.wasm` linked with `arena_alloc.mojo`
+    using `--import-memory` and disjoint static segments so they share ONE linear `WebAssembly.Memory`
+    inside `createFlintUnifiedWasmWorker` (enabling zero-copy `flint_world_attach_pcg`)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     world_wasm = out_dir / "world_runtime.wasm"
     pcg_wasm = out_dir / "pcg_runtime.wasm"
-    compile_world_runtime(mojo, world_source, world_wasm, simd128=simd128, import_memory=True, global_base=32768)
-    compile_pcg_runtime(mojo, pcg_source, pcg_wasm, simd128=simd128, import_memory=True, global_base=65536)
+    compile_world_runtime(
+        mojo, world_source, world_wasm, simd128=simd128, import_memory=True, global_base=32768, link_arena=True
+    )
+    compile_pcg_runtime(
+        mojo, pcg_source, pcg_wasm, simd128=simd128, import_memory=True, global_base=65536, link_arena=True
+    )
     manifest = build_worker_manifest(
         {"world_runtime": world_wasm.name, "pcg_runtime": pcg_wasm.name},
         simd128=simd128,
@@ -1193,6 +1303,7 @@ def compile_unified_world_pcg(
         atomics=False,
     )
     manifest["shared_linear_memory"] = True
+    manifest["arena_allocator"] = True
     manifest_path = out_dir / "unified.manifest.json"
     worker_js_path = out_dir / "unified.worker.js"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -1209,9 +1320,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=("sketch", "audio-worklet", "world-runtime", "pcg-runtime"),
+        choices=("sketch", "audio-worklet", "world-runtime", "pcg-runtime", "unified-world-pcg"),
         default="sketch",
         help="Compilation target mode (default: sketch).",
+    )
+    parser.add_argument(
+        "--unified-world-pcg",
+        action="store_true",
+        help="Compile unified world_runtime.wasm + pcg_runtime.wasm linked with arena_alloc.mojo and --import-memory.",
+    )
+    parser.add_argument(
+        "--pcg-source",
+        type=Path,
+        default=ROOT / "src" / "flint" / "wasm" / "pcg_runtime.mojo",
+        help="PCG Mojo source for --unified-world-pcg mode.",
     )
     parser.add_argument(
         "--simd128",
@@ -1238,15 +1360,30 @@ if __name__ == "__main__":
     parser.add_argument("destination", type=Path)
     args = parser.parse_args()
     try:
+        if args.unified_world_pcg or args.mode == "unified-world-pcg":
+            compile_unified_world_pcg(
+                args.mojo, args.source, args.pcg_source, args.destination, simd128=args.simd128
+            )
+            sys.exit(0)
         if args.mode == "audio-worklet":
             compile_audio_worklet(args.mojo, args.source, args.destination, simd128=args.simd128)
         elif args.mode == "world-runtime":
             compile_world_runtime(
-                args.mojo, args.source, args.destination, simd128=args.simd128, import_memory=args.import_memory
+                args.mojo,
+                args.source,
+                args.destination,
+                simd128=args.simd128,
+                import_memory=args.import_memory,
+                link_arena=args.import_memory,
             )
         elif args.mode == "pcg-runtime":
             compile_pcg_runtime(
-                args.mojo, args.source, args.destination, simd128=args.simd128, import_memory=args.import_memory
+                args.mojo,
+                args.source,
+                args.destination,
+                simd128=args.simd128,
+                import_memory=args.import_memory,
+                link_arena=args.import_memory,
             )
         else:
             compile_callback(args.mojo, args.source, args.destination, simd128=args.simd128)

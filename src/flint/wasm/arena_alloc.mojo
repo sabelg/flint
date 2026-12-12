@@ -40,7 +40,7 @@ struct WasmSharedArena(Copyable, Movable):
     """Fixed-header bump + coalescing free-list allocator over a contiguous linear-memory region."""
 
     var magic: UInt32
-    var base_addr: Int32
+    var base_addr: Int
     var capacity: Int32
     var bump_cursor: Int32
     var block_count: Int32
@@ -64,7 +64,7 @@ struct WasmSharedArena(Copyable, Movable):
         var delta = aligned_base - max(0, base_addr)
         var usable = max(0, capacity_bytes - delta)
         self.magic = WASM_ARENA_MAGIC
-        self.base_addr = Int32(aligned_base)
+        self.base_addr = aligned_base
         self.capacity = Int32(usable)
         self.bump_cursor = 0
         self.block_count = 0

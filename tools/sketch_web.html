@@ -1168,6 +1168,7 @@
         }
         const moduleSource = document.querySelector("#flint-wasm");
         const worldWasmSource = document.querySelector("#flint-world-wasm");
+        const pcgWasmSource = document.querySelector("#flint-pcg-wasm");
         function uploadMesh(mesh, meshSlot = -1) {
           if (webgpuRenderer) {
             if (meshSlot >= 0) webgpuRenderer.uploadMesh(meshSlot, mesh);
@@ -2255,7 +2256,27 @@ void main() {
         const clipSource = document.querySelector("#flint-clips");
         const clips = clipSource ? await createFlintClips(clipSource, frames[0].draws, liveGeometry) : null;
         let worldRuntime = null;
-        if (worldWasmSource && typeof loadFlintWorldRuntime === "function") {
+        if (
+          (worldWasmSource || pcgWasmSource) &&
+          typeof createFlintUnifiedWasmWorker === "function" &&
+          typeof loadFlintWorldWorkerRuntime === "function" &&
+          Boolean(globalThis.FLINT_WASM_MANIFEST?.worker)
+        ) {
+          try {
+            worldRuntime = await loadFlintWorldWorkerRuntime(worldWasmSource, pcgWasmSource, canvas, {
+              geometry: liveGeometry || noopGeom,
+              webgpu: webgpuRenderer,
+            });
+            if (worldRuntime) {
+              window.flintWorldRuntime = worldRuntime;
+              window.flintWasmWorker = worldRuntime.workerHost;
+            }
+          } catch (workerErr) {
+            console.warn("[Flint WorldWorker] Off-thread unified WASM worker failed, falling back:", workerErr);
+            worldRuntime = null;
+          }
+        }
+        if (!worldRuntime && worldWasmSource && typeof loadFlintWorldRuntime === "function") {
           try {
             worldRuntime = await loadFlintWorldRuntime(worldWasmSource, canvas, {
               geometry: liveGeometry || noopGeom,

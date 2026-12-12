@@ -316,7 +316,7 @@ jobs:
           python3 tools/flint_cli.py new /tmp/flint-macos-smoke --template plugin-kit --json
           python3 tools/flint_cli.py test --project /tmp/flint-macos-smoke --dry-run --json
 
-      - name: Native Mojo macOS core, platform & SwapchainSurface compile + smoke
+      - name: Native Mojo macOS engine modules (minimal_spark, JobPool, AudioServer, SwapchainSurface) compile + smoke
         run: |
           if ! pixi run which mojo >/dev/null 2>&1; then
             echo "[macOS Smoke] ERROR: Mojo toolchain missing after pixi install; refusing silent skip." >&2
@@ -324,19 +324,29 @@ jobs:
           fi
           mkdir -p build
           python3 -c 'import os, tools.flint_cli as fc; fc._ensure_build_stamp(fc.ROOT, os.environ.copy())'
+          # Compile real flagship minimal_spark example on macOS arm64 under --Werror
+          pixi run mojo build examples/minimal_spark/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-spark-macos
+          # Compile and run real subsystem suite (AudioServer, JobPool, Input, UI, Platforms)
           pixi run mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_macos_smoke
           FLINT_HEADLESS=1 ./build/test_macos_smoke
+          # Exercise real JobPool + AudioServer + SwapchainSurface + CocoaWindow + IosWindow on macOS
           cat << 'EOF' > build/macos_platform_compile_smoke.mojo
           from flint.app.game_runtime import GamePresentPlugin, game_present_backend_for_target
           from flint.app.window_plugin import WindowPlugin
+          from flint.audio import AudioServer
+          from flint.core.jobs import JobPool
           from flint.platform.macos_window import CocoaWindow
           from flint.platform.ios_window import IosWindow
           from flint.render.swapchain_surface import SwapchainSurface, SURFACE_COCOA_METAL, SURFACE_IOS
           def main():
+              var pool = JobPool(worker_count=2)
+              var audio = AudioServer(sample_rate=48000)
               var cw = CocoaWindow()
               var iw = IosWindow()
               var ss = SwapchainSurface()
-              print(game_present_backend_for_target(), SURFACE_COCOA_METAL, SURFACE_IOS)
+              print(game_present_backend_for_target(), SURFACE_COCOA_METAL, SURFACE_IOS, pool.worker_count, audio.sample_rate)
+              pool.shutdown()
+              _ = audio^
               _ = cw^
               _ = iw^
               _ = ss^
@@ -380,7 +390,7 @@ jobs:
           python tools/flint_cli.py new $smokeDir --template plugin-kit --json
           python tools/flint_cli.py test --project $smokeDir --dry-run --json
 
-      - name: Native Mojo Windows core, platform & SwapchainSurface compile + smoke
+      - name: Native Mojo Windows engine modules (minimal_spark, JobPool, AudioServer, SwapchainSurface) compile + smoke
         shell: pwsh
         run: |
           $mojoCmd = (pixi run where.exe mojo 2>$null | Select-Object -First 1)
@@ -393,19 +403,30 @@ jobs:
           }
           New-Item -ItemType Directory -Force -Path build | Out-Null
           python -c "import os, tools.flint_cli as fc; fc._ensure_build_stamp(fc.ROOT, os.environ.copy())"
+          # Compile real flagship minimal_spark example on Windows x64 under --Werror
+          pixi run mojo build examples/minimal_spark/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-spark-win.exe
+          # Compile and run real subsystem suite (AudioServer, JobPool, Input, UI, Platforms)
           pixi run mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_windows_smoke.exe
           $env:FLINT_HEADLESS = "1"
           & ./build/test_windows_smoke.exe
+          # Exercise real JobPool + AudioServer + SwapchainSurface + Win32Window + cross-OS Win32 primitives
           @"
           from flint.app.game_runtime import GamePresentPlugin, game_present_backend_for_target
           from flint.app.window_plugin import WindowPlugin
+          from flint.audio import AudioServer
+          from flint.core.jobs import JobPool
           from flint.platform.win32_window import Win32Window
-          from flint.platform.os import os_virtual_alloc, os_virtual_free, os_win32_create_file_w
+          from flint.platform.os import os_virtual_alloc, os_virtual_free, os_win32_create_file_w, os_yield_thread, os_current_thread_id
           from flint.render.swapchain_surface import SwapchainSurface, SURFACE_WIN32
           def main():
+              var pool = JobPool(worker_count=2)
+              var audio = AudioServer(sample_rate=48000)
               var ww = Win32Window()
               var ss = SwapchainSurface()
-              print(game_present_backend_for_target(), SURFACE_WIN32)
+              os_yield_thread()
+              print(game_present_backend_for_target(), SURFACE_WIN32, pool.worker_count, audio.sample_rate, os_current_thread_id())
+              pool.shutdown()
+              _ = audio^
               _ = ww^
               _ = ss^
           "@ | Set-Content -Path build/win_platform_compile_smoke.mojo -Encoding UTF8

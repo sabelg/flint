@@ -410,6 +410,8 @@ struct PadState(Copyable, Movable):
     var imu: ImuState
     var rumble_weak: Float32
     var rumble_strong: Float32
+    var trigger_l_force: Float32
+    var trigger_r_force: Float32
 
     def __init__(out self):
         self.fd = -1
@@ -439,6 +441,13 @@ struct PadState(Copyable, Movable):
         self.imu = ImuState()
         self.rumble_weak = 0.0
         self.rumble_strong = 0.0
+        self.trigger_l_force = 0.0
+        self.trigger_r_force = 0.0
+
+    def set_adaptive_triggers(mut self, left_force: Float32, right_force: Float32):
+        """Sets normalized `[0..1]` adaptive trigger resistance forces (for DualSense / hidraw)."""
+        self.trigger_l_force = max(Float32(0.0), min(Float32(1.0), left_force)) if isfinite(left_force) else Float32(0.0)
+        self.trigger_r_force = max(Float32(0.0), min(Float32(1.0), right_force)) if isfinite(right_force) else Float32(0.0)
 
     def set_back_paddle(mut self, paddle: Int, down: Bool):
         if paddle < 0 or paddle >= PAD_BACK_PADDLES:
@@ -1367,6 +1376,9 @@ struct InputState(Copyable, Movable):
                 self.pads[slot].rumble_weak = 0.0
                 self.pads[slot].rumble_strong = 0.0
                 self.pads[slot].stop_rumble()
+            var tl = self.haptic_bus.slot_trigger_l[slot]
+            var tr = self.haptic_bus.slot_trigger_r[slot]
+            self.pads[slot].set_adaptive_triggers(tl, tr)
 
     def close(mut self):
         for slot in range(MAX_PADS):

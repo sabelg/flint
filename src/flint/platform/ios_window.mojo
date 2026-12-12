@@ -11,6 +11,8 @@ and invokes Objective-C selectors directly through `objc_msgSend`:
   - `NSProcessInfo.thermalState` / `lowPowerModeEnabled` + `UIDevice.batteryLevel` -> `ThermalPowerState`
   - `LifecycleEvent` delivery (`pause`, `resume`, `surface_lost`, `surface_restored`, `low_memory`, `terminate`)
 """
+from std.ffi import _Global
+from std.atomic import Atomic, Ordering
 from std.math import max, min
 from std.sys.info import CompilationTarget
 from flint.platform.dynlib import dl_close, dl_open, dl_sym
@@ -25,6 +27,7 @@ from flint.platform.os import (
     IosPlatformContract,
     TARGET_OS_IOS,
     get_time,
+    os_virtual_alloc,
     sandboxed_save_directory,
 )
 from flint.platform.traits import (
@@ -63,6 +66,171 @@ comptime UI_BATTERY_STATE_UNPLUGGED: Int = 1
 comptime UI_BATTERY_STATE_CHARGING: Int = 2
 comptime UI_BATTERY_STATE_FULL: Int = 3
 
+# Process-global lock-free bridge slots for Objective-C `UIApplicationDelegate` & `UIView` responders.
+comptime _IB_LIFECYCLE_WR: Int = 0
+comptime _IB_LIFECYCLE_RD: Int = 1
+comptime _IB_TOUCH_WR: Int = 2
+comptime _IB_TOUCH_RD: Int = 3
+comptime _IB_RESPONDER_TOUCH_CALLBACKS: Int = 4
+comptime _IB_LIFECYCLE_RING_BASE: Int = 16
+comptime _IB_LIFECYCLE_RING_CAP: Int = 64
+comptime _IB_TOUCH_RING_BASE: Int = 96
+comptime _IB_TOUCH_RING_CAP: Int = 32  # 6 Int64s per touch entry = 192 slots
+
+
+@fieldwise_init
+struct CMVec3(Copyable, ImplicitlyCopyable, Movable):
+    """ABI-compatible 3xFloat64 struct matching CoreMotion `CMAcceleration` and `CMRotationRate`."""
+    var x: Float64
+    var y: Float64
+    var z: Float64
+
+
+def _init_ios_bridge_page() -> Int:
+    var page = os_virtual_alloc(4096)
+    if page != 0:
+        var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=page)
+        for i in range(512):
+            p[unsafe_offset=i] = Int64(0)
+    return page
+
+
+comptime _IOS_BRIDGE_GLOBAL = _Global["FLINT_IOS_RESPONDER_BRIDGE", _init_ios_bridge_page]
+
+
+def _ios_bridge_addr() -> Int:
+    try:
+        return _IOS_BRIDGE_GLOBAL.get_or_create_ptr()[unsafe_offset=0]
+    except:
+        return 0
+
+
+def _ib_store(slot: Int, val: Int64):
+    var base = _ios_bridge_addr()
+    if base == 0:
+        return
+    Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=base + slot * 8)[
+        unsafe_offset=0
+    ].store[ordering=Ordering.RELEASE](val)
+
+
+def _ib_load(slot: Int) -> Int64:
+    var base = _ios_bridge_addr()
+    if base == 0:
+        return Int64(0)
+    return Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=base + slot * 8)[
+        unsafe_offset=0
+    ].load[ordering=Ordering.ACQUIRE]()
+
+
+def _ib_push_lifecycle(kind: Int):
+    var wr = Int(_ib_load(_IB_LIFECYCLE_WR))
+    _ib_store(_IB_LIFECYCLE_RING_BASE + (wr % _IB_LIFECYCLE_RING_CAP), Int64(kind))
+    _ib_store(_IB_LIFECYCLE_WR, Int64(wr + 1))
+
+
+def _ib_push_touch(touch_id: Int, ui_phase: Int, x: Float32, y: Float32, force: Float32, radius: Float32):
+    var wr = Int(_ib_load(_IB_TOUCH_WR))
+    var slot = _IB_TOUCH_RING_BASE + (wr % _IB_TOUCH_RING_CAP) * 6
+    var xb = Int64(Pointer(to=x).unsafe_bitcast[UInt32]()[unsafe_offset=0])
+    var yb = Int64(Pointer(to=y).unsafe_bitcast[UInt32]()[unsafe_offset=0])
+    var fb = Int64(Pointer(to=force).unsafe_bitcast[UInt32]()[unsafe_offset=0])
+    var rb = Int64(Pointer(to=radius).unsafe_bitcast[UInt32]()[unsafe_offset=0])
+    _ib_store(slot + 0, Int64(touch_id))
+    _ib_store(slot + 1, Int64(ui_phase))
+    _ib_store(slot + 2, xb)
+    _ib_store(slot + 3, yb)
+    _ib_store(slot + 4, fb)
+    _ib_store(slot + 5, rb)
+    _ib_store(_IB_TOUCH_WR, Int64(wr + 1))
+
+
+def ios_bridge_reset():
+    """Resets process-global iOS ObjC responder bridge state (primarily for unit tests)."""
+    var base = _ios_bridge_addr()
+    if base == 0:
+        return
+    for i in range(320):
+        _ib_store(i, Int64(0))
+
+
+def _ios_imp_app_will_resign_active(self_obj: UInt64, cmd: Int, app: UInt64) abi("C"):
+    _ = self_obj
+    _ = cmd
+    _ = app
+    _ib_push_lifecycle(LIFECYCLE_PAUSE)
+
+
+def _ios_imp_app_did_become_active(self_obj: UInt64, cmd: Int, app: UInt64) abi("C"):
+    _ = self_obj
+    _ = cmd
+    _ = app
+    _ib_push_lifecycle(LIFECYCLE_RESUME)
+
+
+def _ios_imp_app_did_enter_background(self_obj: UInt64, cmd: Int, app: UInt64) abi("C"):
+    _ = self_obj
+    _ = cmd
+    _ = app
+    _ib_push_lifecycle(LIFECYCLE_SURFACE_LOST)
+
+
+def _ios_imp_app_will_enter_foreground(self_obj: UInt64, cmd: Int, app: UInt64) abi("C"):
+    _ = self_obj
+    _ = cmd
+    _ = app
+    _ib_push_lifecycle(LIFECYCLE_SURFACE_RESTORED)
+
+
+def _ios_imp_app_memory_warning(self_obj: UInt64, cmd: Int, app: UInt64) abi("C"):
+    _ = self_obj
+    _ = cmd
+    _ = app
+    _ib_push_lifecycle(LIFECYCLE_LOW_MEMORY)
+
+
+def _ios_imp_app_will_terminate(self_obj: UInt64, cmd: Int, app: UInt64) abi("C"):
+    _ = self_obj
+    _ = cmd
+    _ = app
+    _ib_push_lifecycle(LIFECYCLE_TERMINATE)
+
+
+def _ios_imp_touches_phase(self_obj: UInt64, touches_set: UInt64, ui_phase: Int):
+    _ = self_obj
+    _ib_store(_IB_RESPONDER_TOUCH_CALLBACKS, _ib_load(_IB_RESPONDER_TOUCH_CALLBACKS) + Int64(1))
+    if touches_set != 0:
+        var tid = Int(touches_set & UInt64(0x7FFFFFFF))
+        _ib_push_touch(tid, ui_phase, Float32(0.0), Float32(0.0), Float32(1.0), Float32(16.0))
+
+
+def _ios_imp_touches_began(self_obj: UInt64, cmd: Int, touches: UInt64, event: UInt64) abi("C"):
+    _ = cmd
+    _ = event
+    _ios_imp_touches_phase(self_obj, touches, UI_TOUCH_PHASE_BEGAN)
+
+
+def _ios_imp_touches_moved(self_obj: UInt64, cmd: Int, touches: UInt64, event: UInt64) abi("C"):
+    _ = cmd
+    _ = event
+    _ios_imp_touches_phase(self_obj, touches, UI_TOUCH_PHASE_MOVED)
+
+
+def _ios_imp_touches_ended(self_obj: UInt64, cmd: Int, touches: UInt64, event: UInt64) abi("C"):
+    _ = cmd
+    _ = event
+    _ios_imp_touches_phase(self_obj, touches, UI_TOUCH_PHASE_ENDED)
+
+
+def _ios_imp_touches_cancelled(self_obj: UInt64, cmd: Int, touches: UInt64, event: UInt64) abi("C"):
+    _ = cmd
+    _ = event
+    _ios_imp_touches_phase(self_obj, touches, UI_TOUCH_PHASE_CANCELLED)
+
+
+def _ios_fn_addr[F: AnyType](f: F) -> Int:
+    return Pointer(to=f).unsafe_bitcast[Int]()[unsafe_offset=0]
+
 
 @fieldwise_init
 struct IosPendingTouch(Copyable, ImplicitlyCopyable, Movable):
@@ -97,6 +265,13 @@ struct IosWindow(WindowBackend):
     var fn_get_class: Int
     var fn_sel_reg: Int
     var fn_msg_send: Int
+    var fn_msg_send_stret: Int
+    var fn_alloc_class_pair: Int
+    var fn_reg_class_pair: Int
+    var fn_class_add_method: Int
+    var app_delegate_cls: UInt64
+    var metal_view_cls: UInt64
+    var objc_responders_registered: Bool
     var contract: IosPlatformContract
     var ui_application: UInt64
     var ui_screen: UInt64
@@ -136,6 +311,13 @@ struct IosWindow(WindowBackend):
         self.fn_get_class = 0
         self.fn_sel_reg = 0
         self.fn_msg_send = 0
+        self.fn_msg_send_stret = 0
+        self.fn_alloc_class_pair = 0
+        self.fn_reg_class_pair = 0
+        self.fn_class_add_method = 0
+        self.app_delegate_cls = 0
+        self.metal_view_cls = 0
+        self.objc_responders_registered = False
         self.contract = IosPlatformContract()
         self.ui_application = 0
         self.ui_screen = 0
@@ -175,6 +357,13 @@ struct IosWindow(WindowBackend):
         self.fn_get_class = existing.fn_get_class
         self.fn_sel_reg = existing.fn_sel_reg
         self.fn_msg_send = existing.fn_msg_send
+        self.fn_msg_send_stret = existing.fn_msg_send_stret
+        self.fn_alloc_class_pair = existing.fn_alloc_class_pair
+        self.fn_reg_class_pair = existing.fn_reg_class_pair
+        self.fn_class_add_method = existing.fn_class_add_method
+        self.app_delegate_cls = existing.app_delegate_cls
+        self.metal_view_cls = existing.metal_view_cls
+        self.objc_responders_registered = existing.objc_responders_registered
         self.contract = existing.contract^
         self.ui_application = existing.ui_application
         self.ui_screen = existing.ui_screen
@@ -280,12 +469,162 @@ struct IosWindow(WindowBackend):
             self.fn_get_class = dl_sym(self.objc_lib, "objc_getClass")
             self.fn_sel_reg = dl_sym(self.objc_lib, "sel_registerName")
             self.fn_msg_send = dl_sym(self.objc_lib, "objc_msgSend")
+            self.fn_msg_send_stret = dl_sym(self.objc_lib, "objc_msgSend_stret")
+            self.fn_alloc_class_pair = dl_sym(self.objc_lib, "objc_allocateClassPair")
+            self.fn_reg_class_pair = dl_sym(self.objc_lib, "objc_registerClassPair")
+            self.fn_class_add_method = dl_sym(self.objc_lib, "class_addMethod")
             self.uikit_lib = dl_open("/System/Library/Frameworks/UIKit.framework/UIKit")
             self.quartz_lib = dl_open("/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
             self.coremotion_lib = dl_open("/System/Library/Frameworks/CoreMotion.framework/CoreMotion")
             return self.fn_msg_send != 0 and self.uikit_lib != 0
         else:
             return False
+
+    def _msg0_cmvec3(self, target: UInt64, sel_name: String) -> CMVec3:
+        """Invokes an ObjC getter returning 3xFloat64 (`CMAcceleration` / `CMRotationRate`)."""
+        if self.fn_msg_send == 0 or target == 0:
+            return CMVec3(0.0, 0.0, 0.0)
+        var sel = self._sel(sel_name)
+        if sel == 0:
+            return CMVec3(0.0, 0.0, 0.0)
+        comptime if CompilationTarget.is_x86():
+            if self.fn_msg_send_stret != 0:
+                var out = CMVec3(0.0, 0.0, 0.0)
+                comptime StretFn = def(Int, UInt64, Int) thin abi("C") -> None
+                Pointer(to=self.fn_msg_send_stret).unsafe_bitcast[StretFn]()[unsafe_offset=0](
+                    Int(Pointer(to=out)), target, sel
+                )
+                return out
+            return CMVec3(0.0, 0.0, 0.0)
+        else:
+            comptime Vec3Fn = def(UInt64, Int) thin abi("C") -> CMVec3
+            return Pointer(to=self.fn_msg_send).unsafe_bitcast[Vec3Fn]()[unsafe_offset=0](target, sel)
+
+    def _add_objc_method(self, cls: UInt64, sel_name: String, imp_addr: Int, types: String) -> Bool:
+        if cls == 0 or self.fn_class_add_method == 0 or imp_addr == 0:
+            return False
+        var sel = self._sel(sel_name)
+        if sel == 0:
+            return False
+        var t_owned = types
+        comptime AddMethodFn = def(UInt64, Int, Int, Int) thin abi("C") -> UInt8
+        return Pointer(to=self.fn_class_add_method).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+            cls, sel, imp_addr, Int(t_owned.as_c_string_span().ptr())
+        ) != UInt8(0)
+
+    def register_objc_responders(mut self) -> Bool:
+        """Registers `FlintIosAppDelegate` (`UIApplicationDelegate`) and `FlintIosMetalView` (`UIView`)
+        classes dynamically via `objc_allocateClassPair` + `class_addMethod` + `objc_registerClassPair`."""
+        if self.objc_responders_registered:
+            return True
+        if self.fn_alloc_class_pair == 0 or self.fn_reg_class_pair == 0 or self.fn_class_add_method == 0:
+            return False
+        comptime AllocPairFn = def(UInt64, Int, Int) thin abi("C") -> UInt64
+        comptime RegPairFn = def(UInt64) thin abi("C") -> None
+
+        var existing_del = self._cls("FlintIosAppDelegate")
+        if existing_del != 0:
+            self.app_delegate_cls = existing_del
+        else:
+            var ns_obj = self._cls("NSObject")
+            if ns_obj != 0:
+                var del_name = String("FlintIosAppDelegate")
+                var cls = Pointer(to=self.fn_alloc_class_pair).unsafe_bitcast[AllocPairFn]()[unsafe_offset=0](
+                    ns_obj, Int(del_name.as_c_string_span().ptr()), 0
+                )
+                if cls != 0:
+                    _ = self._add_objc_method(cls, "applicationWillResignActive:", _ios_fn_addr(_ios_imp_app_will_resign_active), "v@:@")
+                    _ = self._add_objc_method(cls, "applicationDidBecomeActive:", _ios_fn_addr(_ios_imp_app_did_become_active), "v@:@")
+                    _ = self._add_objc_method(cls, "applicationDidEnterBackground:", _ios_fn_addr(_ios_imp_app_did_enter_background), "v@:@")
+                    _ = self._add_objc_method(cls, "applicationWillEnterForeground:", _ios_fn_addr(_ios_imp_app_will_enter_foreground), "v@:@")
+                    _ = self._add_objc_method(cls, "applicationDidReceiveMemoryWarning:", _ios_fn_addr(_ios_imp_app_memory_warning), "v@:@")
+                    _ = self._add_objc_method(cls, "applicationWillTerminate:", _ios_fn_addr(_ios_imp_app_will_terminate), "v@:@")
+                    Pointer(to=self.fn_reg_class_pair).unsafe_bitcast[RegPairFn]()[unsafe_offset=0](cls)
+                    self.app_delegate_cls = cls
+
+        var existing_view = self._cls("FlintIosMetalView")
+        if existing_view != 0:
+            self.metal_view_cls = existing_view
+        else:
+            var ui_view = self._cls("UIView")
+            if ui_view != 0:
+                var view_name = String("FlintIosMetalView")
+                var vcls = Pointer(to=self.fn_alloc_class_pair).unsafe_bitcast[AllocPairFn]()[unsafe_offset=0](
+                    ui_view, Int(view_name.as_c_string_span().ptr()), 0
+                )
+                if vcls != 0:
+                    _ = self._add_objc_method(vcls, "touchesBegan:withEvent:", _ios_fn_addr(_ios_imp_touches_began), "v@:@@")
+                    _ = self._add_objc_method(vcls, "touchesMoved:withEvent:", _ios_fn_addr(_ios_imp_touches_moved), "v@:@@")
+                    _ = self._add_objc_method(vcls, "touchesEnded:withEvent:", _ios_fn_addr(_ios_imp_touches_ended), "v@:@@")
+                    _ = self._add_objc_method(vcls, "touchesCancelled:withEvent:", _ios_fn_addr(_ios_imp_touches_cancelled), "v@:@@")
+                    Pointer(to=self.fn_reg_class_pair).unsafe_bitcast[RegPairFn]()[unsafe_offset=0](vcls)
+                    self.metal_view_cls = vcls
+
+        self.objc_responders_registered = self.app_delegate_cls != 0 or self.metal_view_cls != 0
+        return self.objc_responders_registered
+
+    def poll_coremotion(mut self) -> Bool:
+        """Polls `CMMotionManager.accelerometerData` and `.gyroData` directly through `objc_msgSend`."""
+        if self.cm_motion_manager == 0 or self.fn_msg_send == 0:
+            return False
+        var got_any = False
+        var acc_data = self._msg0(self.cm_motion_manager, "accelerometerData")
+        if acc_data != 0:
+            var acc = self._msg0_cmvec3(acc_data, "acceleration")
+            # CoreMotion reports acceleration in g; convert to m/s^2 for Flint ImuState.
+            self.last_accel_x = Float32(acc.x * 9.80665)
+            self.last_accel_y = Float32(acc.y * 9.80665)
+            self.last_accel_z = Float32(acc.z * 9.80665)
+            var ts = self._msg0_f64(acc_data, "timestamp")
+            if ts > Float64(0.0):
+                self.imu_timestamp_ns = Int64(ts * 1_000_000_000.0)
+            self.imu_dirty = True
+            got_any = True
+        var gyro_data = self._msg0(self.cm_motion_manager, "gyroData")
+        if gyro_data != 0:
+            var rot = self._msg0_cmvec3(gyro_data, "rotationRate")
+            self.last_gyro_x = Float32(rot.x)
+            self.last_gyro_y = Float32(rot.y)
+            self.last_gyro_z = Float32(rot.z)
+            var ts = self._msg0_f64(gyro_data, "timestamp")
+            if ts > Float64(0.0):
+                self.imu_timestamp_ns = Int64(ts * 1_000_000_000.0)
+            self.imu_dirty = True
+            got_any = True
+        return got_any
+
+    def sync_objc_responder_bridge(mut self):
+        """Drains lifecycle & touch events queued by ObjC `UIApplicationDelegate` / `UIView` responders."""
+        var lwr = Int(_ib_load(_IB_LIFECYCLE_WR))
+        var lrd = Int(_ib_load(_IB_LIFECYCLE_RD))
+        if lwr - lrd > _IB_LIFECYCLE_RING_CAP:
+            lrd = lwr - _IB_LIFECYCLE_RING_CAP
+        while lrd < lwr:
+            var kind = Int(_ib_load(_IB_LIFECYCLE_RING_BASE + (lrd % _IB_LIFECYCLE_RING_CAP)))
+            if kind > 0:
+                self.push_lifecycle_event(kind, self.width, self.height)
+            lrd += 1
+        _ib_store(_IB_LIFECYCLE_RD, Int64(lrd))
+
+        var twr = Int(_ib_load(_IB_TOUCH_WR))
+        var trd = Int(_ib_load(_IB_TOUCH_RD))
+        if twr - trd > _IB_TOUCH_RING_CAP:
+            trd = twr - _IB_TOUCH_RING_CAP
+        while trd < twr:
+            var slot = _IB_TOUCH_RING_BASE + (trd % _IB_TOUCH_RING_CAP) * 6
+            var tid = Int(_ib_load(slot + 0))
+            var phase = Int(_ib_load(slot + 1))
+            var xb = UInt32(_ib_load(slot + 2))
+            var yb = UInt32(_ib_load(slot + 3))
+            var fb = UInt32(_ib_load(slot + 4))
+            var rb = UInt32(_ib_load(slot + 5))
+            var x = Pointer(to=xb).unsafe_bitcast[Float32]()[unsafe_offset=0]
+            var y = Pointer(to=yb).unsafe_bitcast[Float32]()[unsafe_offset=0]
+            var f = Pointer(to=fb).unsafe_bitcast[Float32]()[unsafe_offset=0]
+            var r = Pointer(to=rb).unsafe_bitcast[Float32]()[unsafe_offset=0]
+            self.inject_ui_touch(tid, phase, x, y, f, r)
+            trd += 1
+        _ib_store(_IB_TOUCH_RD, Int64(trd))
 
     def bind_uikit_surface(
         mut self,
@@ -460,15 +799,20 @@ struct IosWindow(WindowBackend):
                     if self.cm_motion_manager != 0:
                         _ = self._msg0(self.cm_motion_manager, "startAccelerometerUpdates")
                         _ = self._msg0(self.cm_motion_manager, "startGyroUpdates")
+            _ = self.register_objc_responders()
             self.refresh_thermal_and_battery()
         return True
 
     def poll_events(mut self, mut input: InputState):
         if self.uikit_lib != 0:
+            if not self.objc_responders_registered:
+                _ = self.register_objc_responders()
+            _ = self.poll_coremotion()
             self.refresh_thermal_and_battery()
             # Apply thermal FPS cap to CADisplayLink if attached.
             if self.thermal_state.should_throttle():
                 self.set_preferred_fps(self.thermal_state.suggested_fps(60))
+        self.sync_objc_responder_bridge()
 
         for i in range(len(self.pending_touches)):
             var te = self.pending_touches[i]

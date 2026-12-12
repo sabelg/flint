@@ -190,6 +190,33 @@ def pack_ff_play_event(effect_id: Int, play: Bool) -> List[UInt8]:
     return ev^
 
 
+comptime EVDEV_COMPANION_NONE: Int = 0
+comptime EVDEV_COMPANION_MOTION: Int = 1
+comptime EVDEV_COMPANION_TOUCHPAD: Int = 2
+
+
+def classify_evdev_companion_name(dev_name: String) -> Int:
+    """Identifies DualSense/DualShock/Switch companion evdev sub-nodes for hidraw pairing."""
+    if "Motion Sensors" in dev_name or "IMU" in dev_name or "Accelerometer" in dev_name:
+        return EVDEV_COMPANION_MOTION
+    if "Touchpad" in dev_name:
+        return EVDEV_COMPANION_TOUCHPAD
+    return EVDEV_COMPANION_NONE
+
+
+@fieldwise_init
+struct EvdevCompanionNode(Copyable, Movable):
+    """Companion motion-sensor or touchpad `/dev/input/event*` sub-node retained for `hidraw` pairing."""
+    var path: String
+    var name: String
+    var kind: Int
+    var bustype: UInt16
+    var vendor_id: UInt16
+    var product_id: UInt16
+    var version: UInt16
+    var paired_slot: Int
+
+
 @fieldwise_init
 struct AbsAxisInfo(Copyable, ImplicitlyCopyable, Movable):
     """Per-axis calibration read from `EVIOCGABS` (`struct input_absinfo`)."""
@@ -528,7 +555,9 @@ struct EvdevGamepad(Movable):
                 break
             name_bytes.append(b)
         var dev_name = String(unsafe_from_utf8=name_bytes)
-        if "Motion Sensors" in dev_name or "Touchpad" in dev_name:
+        if classify_evdev_companion_name(dev_name) != EVDEV_COMPANION_NONE:
+            # Companion motion-sensor / touchpad nodes are tracked by `EvdevHub.companion_nodes`
+            # for pairing with `flint.input.hidraw` rather than claiming a duplicate gamepad slot.
             return False
 
         # Read EVIOCGID (8 bytes: bustype, vendor, product, version)
@@ -721,8 +750,10 @@ struct EvdevGamepad(Movable):
 
 
 struct EvdevHub(Movable):
-    """Multi-controller `/dev/input/event*` manager with non-blocking `inotify` hotplug."""
+    """Multi-controller `/dev/input/event*` manager with non-blocking `inotify` hotplug
+    and companion motion-sensor/touchpad node tracking for `hidraw` pairing."""
     var pads: List[EvdevGamepad]
+    var companion_nodes: List[EvdevCompanionNode]
     var synced_gen: Array[UInt64, MAX_EVDEV_PADS]
     var inotify_fd: Int32
     var watch_wd: Int32
@@ -732,6 +763,7 @@ struct EvdevHub(Movable):
         self.pads = List[EvdevGamepad](capacity=MAX_EVDEV_PADS)
         for _ in range(MAX_EVDEV_PADS):
             self.pads.append(EvdevGamepad())
+        self.companion_nodes = List[EvdevCompanionNode]()
         self.synced_gen = Array[UInt64, MAX_EVDEV_PADS](fill=0)
         self.inotify_fd = Int32(-1)
         self.watch_wd = Int32(-1)
@@ -755,6 +787,7 @@ struct EvdevHub(Movable):
 
     def __moveinit__(out self, deinit existing: Self):
         self.pads = existing.pads^
+        self.companion_nodes = existing.companion_nodes^
         self.synced_gen = existing.synced_gen^
         self.inotify_fd = existing.inotify_fd
         self.watch_wd = existing.watch_wd
@@ -770,11 +803,73 @@ struct EvdevHub(Movable):
         for i in range(len(self.pads)):
             self.pads[i].close()
             self.synced_gen[i] = 0
+        self.companion_nodes.clear()
         if self.inotify_fd >= 0:
             close_fd(Int(self.inotify_fd))
             self.inotify_fd = Int32(-1)
             self.watch_wd = Int32(-1)
         self.scanned_once = False
+
+    def register_companion_node(
+        mut self,
+        dev_path: String,
+        dev_name: String,
+        bustype: UInt16,
+        vendor_id: UInt16,
+        product_id: UInt16,
+        version: UInt16 = 0,
+    ) -> Bool:
+        """Retains a motion-sensor or touchpad evdev sub-node for pairing with `hidraw`."""
+        var kind = classify_evdev_companion_name(dev_name)
+        if kind == EVDEV_COMPANION_NONE:
+            return False
+        for i in range(len(self.companion_nodes)):
+            if self.companion_nodes[i].path == dev_path:
+                self.companion_nodes[i].name = dev_name
+                self.companion_nodes[i].kind = kind
+                self.companion_nodes[i].vendor_id = vendor_id
+                self.companion_nodes[i].product_id = product_id
+                self.pair_companions()
+                return True
+        self.companion_nodes.append(
+            EvdevCompanionNode(dev_path, dev_name, kind, bustype, vendor_id, product_id, version, -1)
+        )
+        self.pair_companions()
+        return True
+
+    def pair_companions(mut self):
+        """Matches recorded motion/touchpad companion nodes to connected gamepad slots by `(vendor_id, product_id)`."""
+        for ci in range(len(self.companion_nodes)):
+            var matched = -1
+            var cv = self.companion_nodes[ci].vendor_id
+            var cp = self.companion_nodes[ci].product_id
+            for s in range(len(self.pads)):
+                if self.pads[s].connected and self.pads[s].vendor_id == cv and self.pads[s].product_id == cp:
+                    matched = s
+                    break
+            self.companion_nodes[ci].paired_slot = matched
+
+    def _probe_and_record_companion(mut self, fd: Int, dev_path: String) -> Bool:
+        if fd < 0:
+            return False
+        var name_buf = List[UInt8](length=128, fill=0)
+        if external_call["ioctl", Int32](Int32(fd), EVIOCGNAME_128, name_buf.unsafe_ptr()) < 0:
+            return False
+        var nb = List[UInt8]()
+        for b in name_buf:
+            if b == 0:
+                break
+            nb.append(b)
+        var dev_name = String(unsafe_from_utf8=nb)
+        if classify_evdev_companion_name(dev_name) == EVDEV_COMPANION_NONE:
+            return False
+        var id_buf = List[UInt8](length=8, fill=0)
+        _ = external_call["ioctl", Int32](Int32(fd), EVIOCGID, id_buf.unsafe_ptr())
+        var bustype = _read_u16_le(id_buf, 0)
+        var vid = _read_u16_le(id_buf, 2)
+        var pid = _read_u16_le(id_buf, 4)
+        var ver = _read_u16_le(id_buf, 6)
+        return self.register_companion_node(dev_path, dev_name, bustype, vid, pid, ver)
 
     def _is_path_open(self, full_path: String) -> Bool:
         for i in range(len(self.pads)):
@@ -800,6 +895,13 @@ struct EvdevHub(Movable):
                 break
             if self.pads[free_slot].open_device(full):
                 opened += 1
+            else:
+                var probe_path = full
+                var pfd = open_path_fd(probe_path, O_RDONLY_NONBLOCK_CLOEXEC)
+                if pfd >= 0:
+                    _ = self._probe_and_record_companion(pfd, full)
+                    close_fd(pfd)
+        self.pair_companions()
         self.scanned_once = True
         return opened
 
@@ -814,12 +916,17 @@ struct EvdevHub(Movable):
         minor: Int = -1,
         is_rw: Bool = True,
     ) -> Bool:
-        """Adopts a logind-arbitrated `/dev/input/eventN` gamepad fd into the first free slot."""
+        """Adopts a logind-arbitrated `/dev/input/eventN` gamepad fd into the first free slot,
+        or records it in `companion_nodes` if it is a motion-sensor/touchpad sub-node."""
         if fd < 0 or self._is_path_open(dev_path):
             return False
         for s in range(len(self.pads)):
             if not self.pads[s].connected:
-                return self.pads[s].adopt_fd(fd, dev_path, is_rw=is_rw, major=major, minor=minor)
+                if self.pads[s].adopt_fd(fd, dev_path, is_rw=is_rw, major=major, minor=minor):
+                    self.pair_companions()
+                    return True
+                _ = self._probe_and_record_companion(fd, dev_path)
+                return False
         return False
 
     def pause_device(mut self, major: Int, minor: Int) -> Bool:

@@ -1182,6 +1182,246 @@ console.log("M6B_WEB_SORT_5000_OK");
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("M6B_WEB_SORT_5000_OK", proc.stdout)
 
+    def test_v8_webgpu_splat_sort_per_pass_uniform_slices_and_renderframe_wiring(self):
+        """Verifies dispatchSplatSort uses per-pass uniform slices (1 writeBuffer total, zero in loop)
+        and renderFrame() invokes computeEngine.dispatchSplatSort() before Pass 1.6."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        compute_js = (TOOLS / "sketch_webgpu_compute.js").resolve()
+        webgpu_js = (TOOLS / "sketch_webgpu.js").resolve()
+        probe = f"""
+const fs = require("fs");
+const vm = require("vm");
+const computeCode = fs.readFileSync({json.dumps(str(compute_js))}, "utf8");
+const webgpuCode = fs.readFileSync({json.dumps(str(webgpu_js))}, "utf8");
+const sandbox = {{
+  console,
+  Float32Array, Int32Array, Uint8Array, Uint16Array, Uint32Array, ArrayBuffer, DataView,
+  Map, Set, Math, Number, String, Boolean, Array, Object, Promise,
+  GPUBufferUsage: {{ UNIFORM: 1, STORAGE: 2, COPY_DST: 4, COPY_SRC: 8, VERTEX: 16, INDEX: 32, INDIRECT: 64 }},
+  GPUTextureUsage: {{ TEXTURE_BINDING: 1, COPY_DST: 2, RENDER_ATTACHMENT: 4 }},
+  globalThis: {{}},
+}};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(computeCode, sandbox);
+vm.runInNewContext(webgpuCode, sandbox);
+
+(async () => {{
+  const uniformWrites = [];
+  const sortBgOffsets = [];
+  let computePasses = 0;
+  let splatDraws = 0;
+  const fakeDevice = {{
+    lost: new Promise(() => {{}}),
+    limits: {{ minUniformBufferOffsetAlignment: 256 }},
+    createBuffer: (desc) => ({{ ...desc, _tag: desc.usage & 1 ? "uniform" : "other", destroy() {{}} }}),
+    createTexture: (desc) => ({{ ...desc, createView: () => ({{}}), destroy() {{}} }}),
+    createSampler: (desc) => ({{ ...desc }}),
+    createBindGroupLayout: (desc) => ({{ ...desc }}),
+    createPipelineLayout: (desc) => ({{ ...desc }}),
+    createBindGroup: (desc) => {{
+      const e0 = desc.entries && desc.entries[0] && desc.entries[0].resource;
+      if (e0 && e0.size === 48 && typeof e0.offset === "number") sortBgOffsets.push(e0.offset);
+      return {{ ...desc }};
+    }},
+    createShaderModule: (desc) => ({{ code: desc.code }}),
+    createRenderPipelineAsync: async (desc) => ({{ desc, getBindGroupLayout: () => ({{}}) }}),
+    createComputePipelineAsync: async (desc) => ({{ desc, getBindGroupLayout: () => ({{}}) }}),
+    createCommandEncoder: () => ({{
+      beginComputePass: () => ({{
+        setPipeline() {{}},
+        setBindGroup() {{}},
+        dispatchWorkgroups() {{ computePasses++; }},
+        end() {{}},
+      }}),
+      beginRenderPass: () => {{
+        let cur = null;
+        return {{
+          setPipeline(p) {{ cur = p; }},
+          setBindGroup() {{}},
+          setVertexBuffer() {{}},
+          setIndexBuffer() {{}},
+          draw(vc, ic) {{
+            if (cur && cur.desc && cur.desc.vertex && cur.desc.vertex.entryPoint === "vs_splat") {{
+              splatDraws += ic;
+            }}
+          }},
+          drawIndexed() {{}},
+          end() {{}},
+        }};
+      }},
+      copyTextureToTexture() {{}},
+      finish: () => ({{}}),
+    }}),
+    queue: {{
+      writeBuffer: (buf, off, data) => {{
+        if (buf && buf._tag === "uniform" && data && data.byteLength >= 256) {{
+          uniformWrites.push({{ off, byteLength: data.byteLength }});
+        }}
+      }},
+      writeTexture() {{}},
+      submit() {{}},
+    }},
+    destroy() {{}},
+  }};
+
+  const engine = await sandbox.createFlintWebGPUComputeEngine(fakeDevice);
+  const enc = fakeDevice.createCommandEncoder();
+  const res = engine.dispatchSplatSort(enc, {{
+    count: 8,
+    eye: [0, 0, 5],
+    forward: [0, 0, -1],
+    vec4Stride: 4,
+    splatDataBuffer: fakeDevice.createBuffer({{ size: 512, usage: 6 }}),
+    splatIndexBuffer: fakeDevice.createBuffer({{ size: 64, usage: 6 }}),
+  }});
+  // For N=8: 1 key pass + (1 + 2 + 3) = 7 passes total, ONE writeBuffer call, 7 distinct 256B offsets!
+  if (res.passes !== 7) throw Error("Expected 7 splat sort passes for N=8, got " + res.passes);
+  if (uniformWrites.length !== 1) throw Error("Expected exactly 1 writeBuffer for all sort passes, got " + uniformWrites.length);
+  if (uniformWrites[0].byteLength !== 7 * 256) throw Error("Expected 7*256 uniform buffer bytes, got " + uniformWrites[0].byteLength);
+  if (sortBgOffsets.length !== 7 || sortBgOffsets[0] !== 0 || sortBgOffsets[6] !== 6 * 256) {{
+    throw Error("Expected per-pass aligned uniform slices 0..1536, got " + JSON.stringify(sortBgOffsets));
+  }}
+
+  // Also verify renderFrame() invokes dispatchSplatSort before Pass 1.6 automatically!
+  sandbox.navigator = {{
+    gpu: {{
+      requestAdapter: async () => ({{ features: new Set(), requestDevice: async () => fakeDevice }}),
+      getPreferredCanvasFormat: () => "bgra8unorm",
+    }},
+  }};
+  const canvas = {{
+    width: 320,
+    height: 180,
+    getContext: () => ({{ configure() {{}}, getCurrentTexture: () => ({{ createView: () => ({{}}) }}) }}),
+  }};
+  const ren = await sandbox.createFlintWebGPURenderer(canvas);
+  await ren.initComputeEngine();
+  const flat = new Float32Array(4 * 16);
+  for (let i = 0; i < 4; i++) {{
+    flat[i * 16 + 2] = -2 - i;
+    flat[i * 16 + 3] = 0.9;
+  }}
+  ren.uploadSplats(flat, 4, 4, 0);
+  const beforeDispatches = ren.getComputeEngine().getStats().splatSortDispatches;
+  ren.renderFrame({{
+    width: 320, height: 180,
+    viewProj: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]),
+    eye: [0, 0, 5], forward: [0, 0, -1], right: [-1, 0, 0], up: [0, 1, 0],
+    tanHalfFov: 0.52, aspect: 320 / 180, halfHeight: 0,
+  }});
+  const afterDispatches = ren.getComputeEngine().getStats().splatSortDispatches;
+  if (afterDispatches !== beforeDispatches + 1) {{
+    throw Error("Expected renderFrame to invoke computeEngine.dispatchSplatSort, delta=" + (afterDispatches - beforeDispatches));
+  }}
+  if (splatDraws !== 4) throw Error("Expected 4 GPU-sorted splats drawn, got " + splatDraws);
+  console.log("V8_WEBGPU_SPLAT_SORT_OK");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+        proc = subprocess.run([node, "-"], input=probe, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("V8_WEBGPU_SPLAT_SORT_OK", proc.stdout)
+
+    def test_v8_unified_world_pcg_cli_arena_and_worker_html_cutover(self):
+        """Verifies sketch_wasm.py --unified-world-pcg links arena_alloc.mojo with --import-memory
+        and sketch_web.html + sketch_runtime.js decode #flint-world-wasm / #flint-pcg-wasm into worker."""
+        html_text = (TOOLS / "sketch_web.html").read_text(encoding="utf-8")
+        runtime_text = (TOOLS / "sketch_runtime.js").read_text(encoding="utf-8")
+        self.assertIn("#flint-pcg-wasm", html_text)
+        self.assertIn("loadFlintWorldWorkerRuntime", html_text)
+        self.assertIn("createFlintUnifiedWasmWorker", html_text)
+        self.assertIn("function loadFlintWorldWorkerRuntime", runtime_text)
+        self.assertIn("createFlintUnifiedWasmWorker", runtime_text)
+
+        mojo, _ = flint_cli._resolve_mojo_env()
+        node = shutil.which("node")
+        if not mojo or not node:
+            self.skipTest("mojo or node not installed")
+        with tempfile.TemporaryDirectory(prefix="flint-v8-unified-") as tmp:
+            out_dir = Path(tmp) / "unified"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS / "sketch_wasm.py"),
+                    "--unified-world-pcg",
+                    str(mojo),
+                    str(ROOT / "src" / "flint" / "wasm" / "world_runtime.mojo"),
+                    str(out_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"--unified-world-pcg failed:\n{proc.stderr}\n{proc.stdout}")
+            world_wasm = out_dir / "world_runtime.wasm"
+            pcg_wasm = out_dir / "pcg_runtime.wasm"
+            worker_js = out_dir / "unified.worker.js"
+            self.assertTrue(world_wasm.is_file() and pcg_wasm.is_file() and worker_js.is_file())
+            worker_src = worker_js.read_text(encoding="utf-8")
+            self.assertIn("flint_arena_init", worker_src)
+            self.assertIn("flint_arena_alloc", worker_src)
+
+            # Instantiate both modules in Node with ONE shared WebAssembly.Memory via flint_arena_init/alloc!
+            probe = f"""
+const fs = require("fs");
+(async () => {{
+  const wBytes = fs.readFileSync({json.dumps(str(world_wasm))});
+  const pBytes = fs.readFileSync({json.dumps(str(pcg_wasm))});
+  const wMod = await WebAssembly.compile(wBytes);
+  const pMod = await WebAssembly.compile(pBytes);
+  const wImportsMem = WebAssembly.Module.imports(wMod).some((i) => i.kind === "memory");
+  const pImportsMem = WebAssembly.Module.imports(pMod).some((i) => i.kind === "memory");
+  if (!wImportsMem || !pImportsMem) throw Error("Expected both modules to import env.memory");
+
+  const mem = new WebAssembly.Memory({{ initial: 256, maximum: 1024 }});
+  const m = Math;
+  const mathOps = {{
+    sin: m.sin, cos: m.cos, tan: m.tan, asin: m.asin, acos: m.acos, atan: m.atan, atan2: m.atan2,
+    pow: m.pow, exp: m.exp, exp2: (x) => m.pow(2, x), expm1: m.expm1, log: m.log, log2: m.log2,
+    log10: m.log10, log1p: m.log1p, sqrt: m.sqrt, floor: m.floor, ceil: m.ceil, fabs: m.abs,
+    fmod: (a, b) => a % b, hypot: m.hypot, fmin: m.min, fmax: m.max,
+    copysign: (x, y) => (y < 0 || (y === 0 && 1 / y < 0) ? -m.abs(x) : m.abs(x)),
+    fma: (a, b, c) => a * b + c, trunc: m.trunc, round: m.round, rint: m.round,
+  }};
+  const env = {{
+    memory: mem,
+    flint_net_join_room: () => 0, flint_net_poll: () => 0, flint_net_send: () => 0,
+    flint_net_recv: () => 0, flint_net_peer_id: () => 1, flint_net_state: () => 0,
+  }};
+  for (const [k, fn] of Object.entries(mathOps)) {{ env[k] = fn; env[k + "f"] = fn; }}
+
+  const wInst = await WebAssembly.instantiate(wMod, {{ env }});
+  const pInst = await WebAssembly.instantiate(pMod, {{ env }});
+  const wEx = wInst.exports;
+  const pEx = pInst.exports;
+  if (typeof wEx.flint_arena_init !== "function" || typeof wEx.flint_arena_alloc !== "function") {{
+    throw Error("world_runtime.wasm missing flint_arena_* exports");
+  }}
+  if (typeof pEx.flint_arena_init !== "function" || typeof pEx.flint_arena_alloc !== "function") {{
+    throw Error("pcg_runtime.wasm missing flint_arena_* exports");
+  }}
+  const aSize = wEx.flint_arena_size() | 0;
+  const aPtr = 131072;
+  const poolBase = (aPtr + aSize + 63) & ~63;
+  const poolCap = mem.buffer.byteLength - poolBase;
+  if (wEx.flint_arena_init(aPtr, poolBase, poolCap) !== 0) throw Error("flint_arena_init failed");
+  const wPtr = wEx.flint_arena_alloc(aPtr, wEx.flint_world_size() + 4096, 64) >>> 0;
+  const pPtr = wEx.flint_arena_alloc(aPtr, pEx.flint_pcg_world_size() + 4096, 64) >>> 0;
+  if (!wPtr || !pPtr || pPtr <= wPtr) throw Error("Invalid arena pointers: " + wPtr + ", " + pPtr);
+  if (wEx.flint_world_init(wPtr, -9.81) !== 0) throw Error("flint_world_init failed");
+  if (pEx.flint_pcg_init(pPtr, 1337) !== 0) throw Error("flint_pcg_init failed");
+  if (pEx.flint_pcg_cook(pPtr) <= 0) throw Error("flint_pcg_cook failed");
+  if (wEx.flint_world_attach_pcg(wPtr, pPtr) !== 0) throw Error("flint_world_attach_pcg failed");
+  const h = wEx.flint_world_sample_terrain_height(wPtr, 2.0, 3.0);
+  if (!Number.isFinite(h)) throw Error("Non-finite terrain height");
+  console.log("V8_UNIFIED_ARENA_WASM_OK");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            nproc = subprocess.run([node, "-"], input=probe, capture_output=True, text=True, check=False)
+            self.assertEqual(nproc.returncode, 0, nproc.stderr or nproc.stdout)
+            self.assertIn("V8_UNIFIED_ARENA_WASM_OK", nproc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

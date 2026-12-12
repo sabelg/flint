@@ -802,3 +802,140 @@ async function loadFlintWorldRuntime(worldWasmSource, canvas, { geometry, roomCl
     getAliveCount: () => (typeof ex.flint_world_alive_count === "function" ? (ex.flint_world_alive_count(worldPtr) | 0) : 0),
   };
 }
+
+function _decodeFlintWasmBase64(source) {
+  const rawB64 = typeof source === "string"
+    ? source.trim()
+    : (source?.textContent || "").trim();
+  if (!rawB64) return null;
+  const bin = atob(rawB64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+/**
+ * Decodes `#flint-world-wasm` and optional `#flint-pcg-wasm` into `createFlintUnifiedWasmWorker`
+ * off the main thread (using `flint_arena_init`/`flint_arena_alloc` over shared linear memory),
+ * reading back the double-buffered transform slab for WebGPU/WebGL2 rendering without blocking UI frames.
+ */
+async function loadFlintWorldWorkerRuntime(worldWasmSource, pcgWasmSource, canvas, { geometry, webgpu, gravityY = -9.81, seed = 1337, maxEntities = 256 } = {}) {
+  if (typeof createFlintUnifiedWasmWorker !== "function") return null;
+  const worldBytes = _decodeFlintWasmBase64(worldWasmSource);
+  const pcgBytes = _decodeFlintWasmBase64(pcgWasmSource);
+  if (!worldBytes && !pcgBytes) return null;
+
+  const workerHost = createFlintUnifiedWasmWorker({ worker: true, maxEntities });
+  if (!workerHost || !workerHost.workerEnabled) return null;
+  const ready = await workerHost.start({
+    worldBytes: worldBytes ? worldBytes.buffer : null,
+    pcgBytes: pcgBytes ? pcgBytes.buffer : null,
+    gravityY,
+    seed,
+  });
+  if (!ready || (!ready.hasWorld && !ready.hasPcg)) {
+    workerHost.terminate?.();
+    return null;
+  }
+
+  const edits = new Map();
+  const vstick = { lx: 0, ly: 0, rx: 0, ry: 0 };
+  const gyro = new Float32Array([0, 0, 0, 1]);
+  let inFlight = false;
+  let lastHash = 0n;
+  let lastCount = 0;
+
+  function applySlab(slab, count) {
+    if (!slab || count <= 0) return 0;
+    const n = Math.min(count | 0, Math.floor(slab.length / 12));
+    if (n <= 0) return 0;
+    lastCount = n;
+    if (webgpu && typeof webgpu.syncTransformsFromSlab === "function") {
+      webgpu.syncTransformsFromSlab(slab, n);
+    }
+    for (let i = 0; i < n; i++) {
+      const base = i * 12;
+      const drawIdx = slab[base] | 0;
+      if (geometry && typeof geometry.draw === "function" && !geometry.draw(drawIdx)) continue;
+      let edit = edits.get(drawIdx);
+      if (!edit) {
+        edit = { matrix: new Float32Array(16) };
+        edits.set(drawIdx, edit);
+      }
+      const px = slab[base + 2], py = slab[base + 3], pz = slab[base + 4];
+      const qx = slab[base + 5], qy = slab[base + 6], qz = slab[base + 7], qw = slab[base + 8];
+      const sx = slab[base + 9], sy = slab[base + 10], sz = slab[base + 11];
+      const xx = qx * qx, yy = qy * qy, zz = qz * qz;
+      const xy = qx * qy, xz = qx * qz, yz = qy * qz;
+      const wx = qw * qx, wy = qw * qy, wz = qw * qz;
+      const m = edit.matrix;
+      m[0] = (1 - 2 * (yy + zz)) * sx; m[1] = 2 * (xy + wz) * sx; m[2] = 2 * (xz - wy) * sx; m[3] = 0;
+      m[4] = 2 * (xy - wz) * sy; m[5] = (1 - 2 * (xx + zz)) * sy; m[6] = 2 * (yz + wx) * sy; m[7] = 0;
+      m[8] = 2 * (xz + wy) * sz; m[9] = 2 * (yz - wx) * sz; m[10] = (1 - 2 * (xx + yy)) * sz; m[11] = 0;
+      m[12] = px; m[13] = py; m[14] = pz; m[15] = 1;
+    }
+    return n;
+  }
+
+  function syncSlab() {
+    const latest = workerHost.readLatestSlab();
+    return applySlab(latest?.slab, latest?.count || 0);
+  }
+
+  function step(dt) {
+    const synced = syncSlab();
+    if (!inFlight && ready.hasWorld) {
+      const pads = typeof navigator !== "undefined" && typeof navigator.getGamepads === "function" ? navigator.getGamepads() : null;
+      const pad = pads && pads[0] ? pads[0] : null;
+      let btns = 0;
+      if (pad?.buttons) {
+        for (let b = 0; b < Math.min(16, pad.buttons.length); b++) {
+          if (pad.buttons[b]?.pressed) btns |= (1 << b);
+        }
+      }
+      const input = {
+        lx: pad?.axes?.[0] || vstick.lx || 0,
+        ly: pad?.axes?.[1] || vstick.ly || 0,
+        rx: pad?.axes?.[2] || vstick.rx || 0,
+        ry: pad?.axes?.[3] || vstick.ry || 0,
+        buttons: btns,
+        gx: gyro[0], gy: gyro[1], gz: gyro[2], gw: gyro[3],
+      };
+      inFlight = true;
+      workerHost.step(dt, input).then((res) => {
+        inFlight = false;
+        if (res && res.hash !== undefined) {
+          try { lastHash = BigInt("0x" + String(res.hash).replace(/^0x/i, "")); } catch {}
+        }
+        syncSlab();
+      }).catch(() => { inFlight = false; });
+    }
+    return synced;
+  }
+
+  return {
+    isWorker: true,
+    workerHost,
+    ready,
+    worldPtr: ready.worldPtr || 0,
+    pcgPtr: ready.pcgPtr || 0,
+    arenaPtr: ready.arenaPtr || 0,
+    arenaAllocated: Boolean(ready.arenaAllocated),
+    sharedWasmMemory: Boolean(ready.sharedWasmMemory),
+    pcgAttached: Boolean(ready.pcgAttached),
+    step,
+    syncSlab,
+    cookPcg: (params = {}) => workerHost.cookPcg(params),
+    attachPcg: () => workerHost.attachPcg(),
+    setVirtualStick(lx, ly, rx, ry) {
+      vstick.lx = lx; vstick.ly = ly; vstick.rx = rx; vstick.ry = ry;
+    },
+    resolve(draw, index) {
+      const edit = edits.get(index);
+      return edit ? { ...draw, matrix: edit.matrix } : draw;
+    },
+    getStateHash: () => lastHash,
+    getAliveCount: () => lastCount,
+    terminate: () => workerHost.terminate(),
+  };
+}

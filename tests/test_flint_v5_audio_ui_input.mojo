@@ -40,16 +40,56 @@ from flint.platform.os import (
     os_wake_address_all,
     os_win32_create_file_w,
     os_win32_close_handle,
+    os_yield_thread,
+    os_current_thread_id,
+    _utf8_to_utf16le_z,
+    _utf16le_to_utf8,
+    real_path,
+    read_at,
+    write_synced,
+    remove_file,
 )
-from flint.platform.android_window import AndroidWindow, android_keycode_to_flint_key
-from flint.platform.ios_window import IosWindow, UI_TOUCH_PHASE_BEGAN, UI_TOUCH_PHASE_MOVED, UI_TOUCH_PHASE_ENDED
+from flint.platform.android_window import (
+    AndroidWindow,
+    android_keycode_to_flint_key,
+    ANativeActivity_onCreate,
+    android_bridge_reset,
+    ANATIVE_ACTIVITY_OFF_CALLBACKS,
+    ANATIVE_ACTIVITY_OFF_VM,
+    ANATIVE_ACTIVITY_OFF_SDK_VERSION,
+    ANATIVE_ACTIVITY_OFF_ASSET_MANAGER,
+    ANATIVE_CB_OFF_PAUSE,
+    ANATIVE_CB_OFF_WINDOW_CREATED,
+    ANATIVE_CB_OFF_CONTENT_RECT,
+    ANATIVE_CB_OFF_LOW_MEMORY,
+)
+from flint.platform.ios_window import (
+    IosWindow,
+    UI_TOUCH_PHASE_BEGAN,
+    UI_TOUCH_PHASE_MOVED,
+    UI_TOUCH_PHASE_ENDED,
+    ios_bridge_reset,
+    _ios_imp_app_will_resign_active,
+    _ios_imp_app_did_become_active,
+    _ios_imp_app_did_enter_background,
+    _ios_imp_touches_began,
+)
 from flint.platform.audio import alsa_open_pcm, alsa_close_pcm, NativeAudio
 from flint.platform.pulse import PulseClient
 from flint.platform.logind import LogindSession
 from flint.platform.kms import (
     KmsWindow,
     DRM_HDR_OUTPUT_METADATA_BYTES,
+    DRM_SET_CLIENT_CAP_BYTES,
+    DRM_MODE_CURSOR2_BYTES,
+    DRM_MODE_ATOMIC_BYTES,
+    DRM_CLIENT_CAP_ATOMIC,
+    DRM_MODE_CURSOR_BO,
+    DRM_MODE_CURSOR_MOVE,
     pack_drm_hdr_output_metadata,
+    pack_drm_set_client_cap,
+    pack_drm_mode_cursor2,
+    pack_drm_atomic_req,
     install_rescue,
     rescue_ready,
     rstore,
@@ -58,6 +98,36 @@ from flint.platform.kms import (
     R_TTY_FD,
     R_CRTC_SAVED,
     R_TERMIOS_SAVED,
+)
+from flint.input.hidraw import (
+    GameControllerDb,
+    HidrawDevice,
+    HID_PROTO_DUALSENSE,
+    HID_PROTO_SWITCH_PRO,
+    VID_SONY,
+    PID_DUALSENSE,
+    VID_NINTENDO,
+    PID_SWITCH_PRO,
+    DS_TRIG_MODE_CONTINUOUS,
+    DS_TRIG_MODE_OFF,
+    format_sdl_guid,
+    parse_gamecontrollerdb_line,
+    parse_dualsense_input_report,
+    parse_switch_pro_input_report,
+    pack_dualsense_adaptive_triggers_report,
+)
+from flint.input.evdev import (
+    classify_evdev_companion_name,
+    EVDEV_COMPANION_MOTION,
+    EVDEV_COMPANION_TOUCHPAD,
+)
+from flint.platform.speech import (
+    SpeechQueue,
+    SPEECH_PRIO_LOW,
+    SPEECH_PRIO_NORMAL,
+    SPEECH_PRIO_HIGH,
+    SPEECH_PRIO_CRITICAL,
+    SPEECH_ROUTE_FORMANT,
 )
 from flint.platform.xkb import (
     XkbKeymap,
@@ -79,7 +149,14 @@ from flint.platform.wayland import (
     wl_append_string,
     wl_get32,
 )
-from flint.platform.input import TOUCH_PHASE_BEGAN, TOUCH_PHASE_MOVED, TOUCH_PHASE_ENDED
+from flint.platform.input import (
+    TOUCH_PHASE_BEGAN,
+    TOUCH_PHASE_MOVED,
+    TOUCH_PHASE_ENDED,
+    PadState,
+    HAPTIC_CHANNEL_TRIGGER_L,
+    HAPTIC_CHANNEL_TRIGGER_R,
+)
 from flint.platform.traits import (
     LIFECYCLE_LOW_MEMORY,
     LifecycleEvent,
@@ -5202,6 +5279,253 @@ def test_v7_cross_os_swapchain_mobile_cursor_and_os_cutover() raises:
     _ = ren^
 
 
+def test_v8_cross_os_kms_mobile_hidraw_input_and_speech() raises:
+    # 1. Cross-OS Win32/POSIX primitives in os.mojo
+    os_yield_thread()
+    assert_true(os_current_thread_id() != UInt64(0))
+    var sample_utf8 = String("Flint v8 エンジン 🚀")
+    var w16 = _utf8_to_utf16le_z(sample_utf8)
+    assert_equal(_utf16le_to_utf8(w16), sample_utf8)
+    var rp = real_path(".")
+    assert_true(rp[0] and rp[1].byte_length() > 0)
+    var tmp_file = String("/tmp/flint_v8_os_test.bin")
+    var payload = List[UInt8]()
+    for b in String("HELLO_FLINT_V8").as_bytes():
+        payload.append(b)
+    assert_true(write_synced(tmp_file, payload, sync=False))
+    var slice = read_at(tmp_file, 6, 5)
+    assert_equal(String(unsafe_from_utf8=slice), "FLINT")
+    _ = remove_file(tmp_file)
+
+    # 2. KmsWindow.detach_vulkan() guard while session_paused == True + atomic/cursor2/VRR hooks
+    var kw = KmsWindow()
+    kw.drm_fd = 99999  # synthetic fd to prove session_paused guard prevents start_cpu_present()/ioctl
+    kw.session_paused = True
+    kw.for_vulkan = True
+    kw.mode.hdisplay = 1920
+    kw.mode.vdisplay = 1080
+    var fake_vk = VulkanGpu()
+    assert_false(kw.detach_vulkan(fake_vk))
+    assert_false(kw.for_vulkan)
+    assert_equal(len(kw.fb_ids), 0)
+    assert_false(kw.start_cpu_present())
+    assert_false(kw.set_vrr_enabled(True))
+    assert_false(kw.set_hardware_cursor(1, 64, 64, 10, 10))
+    kw.drm_fd = -1  # reset before __deinit__
+    var cap_pkt = pack_drm_set_client_cap(DRM_CLIENT_CAP_ATOMIC, 1)
+    assert_equal(len(cap_pkt), DRM_SET_CLIENT_CAP_BYTES)
+    var cur_pkt = pack_drm_mode_cursor2(DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE, 7, 100, 200, 64, 64, 9, 4, 4)
+    assert_equal(len(cur_pkt), DRM_MODE_CURSOR2_BYTES)
+    var atom_pkt = pack_drm_atomic_req(0, 1, 0x1000, 0x2000, 0x3000, 0x4000)
+    assert_equal(len(atom_pkt), DRM_MODE_ATOMIC_BYTES)
+    _ = fake_vk^
+    _ = kw^
+
+    # 3. Android ANativeActivity_onCreate callback wiring + safe-area/lifecycle bridge
+    android_bridge_reset()
+    var cbs_buf = List[UInt8](length=136, fill=0)
+    var act_buf = List[UInt8](length=80, fill=0)
+    var cbs_addr = UInt64(Int(cbs_buf.unsafe_ptr()))
+    var act_addr = UInt64(Int(act_buf.unsafe_ptr()))
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=Int(act_addr) + ANATIVE_ACTIVITY_OFF_CALLBACKS)[unsafe_offset=0] = cbs_addr
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=Int(act_addr) + ANATIVE_ACTIVITY_OFF_VM)[unsafe_offset=0] = UInt64(0x1111)
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=Int(act_addr) + ANATIVE_ACTIVITY_OFF_SDK_VERSION)[unsafe_offset=0] = Int32(34)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=Int(act_addr) + ANATIVE_ACTIVITY_OFF_ASSET_MANAGER)[unsafe_offset=0] = UInt64(0x2222)
+    ANativeActivity_onCreate(act_addr, UInt64(0), 0)
+    var fn_pause = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_PAUSE)[unsafe_offset=0]
+    var fn_rect = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_CONTENT_RECT)[unsafe_offset=0]
+    var fn_win_cr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_WINDOW_CREATED)[unsafe_offset=0]
+    var fn_lowmem = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_LOW_MEMORY)[unsafe_offset=0]
+    assert_true(fn_pause != 0 and fn_rect != 0 and fn_win_cr != 0 and fn_lowmem != 0)
+    # Invoke wired callbacks directly like Android runtime does
+    comptime Cb1 = def(UInt64) thin abi("C") -> None
+    comptime Cb2 = def(UInt64, UInt64) thin abi("C") -> None
+    var arect = List[Int32](length=4, fill=0)
+    arect[0] = Int32(12)    # left
+    arect[1] = Int32(84)    # top notch
+    arect[2] = Int32(1068)  # right (1080 - 12)
+    arect[3] = Int32(2336)  # bottom nav bar (2400 - 64)
+    Pointer(to=fn_rect).unsafe_bitcast[Cb2]()[unsafe_offset=0](act_addr, UInt64(Int(arect.unsafe_ptr())))
+    Pointer(to=fn_pause).unsafe_bitcast[Cb1]()[unsafe_offset=0](act_addr)
+    Pointer(to=fn_lowmem).unsafe_bitcast[Cb1]()[unsafe_offset=0](act_addr)
+    var aw = AndroidWindow()
+    assert_true(aw.initialize(1080, 2400))
+    assert_equal(aw.contract.api_level, 34)
+    assert_equal(aw.contract.java_vm_ptr, UInt64(0x1111))
+    assert_equal(aw.safe_area_insets().top, Float32(84.0))
+    assert_equal(aw.safe_area_insets().bottom, Float32(64.0))
+    assert_equal(aw.safe_area_insets().left, Float32(12.0))
+    assert_equal(aw.safe_area_insets().right, Float32(12.0))
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_PAUSE)
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_LOW_MEMORY)
+    _ = arect^
+    _ = cbs_buf^
+    _ = act_buf^
+    aw.shutdown()
+    android_bridge_reset()
+
+    # 4. iOS CMMotionManager polling + ObjC UIApplicationDelegate / UIView responder bridge
+    ios_bridge_reset()
+    _ios_imp_app_will_resign_active(UInt64(1), 0, UInt64(2))
+    _ios_imp_app_did_enter_background(UInt64(1), 0, UInt64(2))
+    _ios_imp_app_did_become_active(UInt64(1), 0, UInt64(2))
+    _ios_imp_touches_began(UInt64(1), 0, UInt64(42), UInt64(0))
+    var iw = IosWindow()
+    assert_true(iw.initialize(1179, 2556))
+    assert_false(iw.poll_coremotion())  # No CoreMotion runtime on Linux host
+    var ios_in = InputState()
+    iw.poll_events(ios_in)
+    assert_equal(ios_in.active_touch_count(), 1)
+    assert_equal(iw.poll_lifecycle_event().kind, LIFECYCLE_PAUSE)
+    assert_equal(iw.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_LOST)
+    assert_equal(iw.poll_lifecycle_event().kind, LIFECYCLE_RESUME)
+    iw.shutdown()
+    ios_bridge_reset()
+
+    # 5. Pure-Mojo hidraw (GameControllerDB + DualSense/Switch IMU & touchpad + adaptive triggers) & evdev companion pairing
+    var db = GameControllerDb()
+    var ds_entry = db.lookup_vid_pid(VID_SONY, PID_DUALSENSE)
+    assert_true(ds_entry.valid and ds_entry.is_sony and ds_entry.has_imu and ds_entry.has_touchpad and ds_entry.has_adaptive_triggers)
+    var sw_entry = db.lookup_vid_pid(VID_NINTENDO, PID_SWITCH_PRO)
+    assert_true(sw_entry.valid and sw_entry.has_imu)
+    var custom_guid = format_sdl_guid(0x0003, 0x1234, 0x5678, 0x0100)
+    assert_equal(custom_guid.byte_length(), 32)
+    var parsed_custom = parse_gamecontrollerdb_line(custom_guid + ",Flint Custom Pad,a:b0,b:b1,leftx:a0,lefty:a1,platform:Linux,")
+    assert_true(parsed_custom.valid and parsed_custom.vendor_id == UInt16(0x1234) and parsed_custom.product_id == UInt16(0x5678))
+
+    var ds_rep = List[UInt8](length=64, fill=0)
+    ds_rep[0] = UInt8(0x01)
+    ds_rep[10] = UInt8(0x02)  # touchpad clicked
+    ds_rep[16] = UInt8(0xE8)  # gyro_x = 1000 (0x03E8)
+    ds_rep[17] = UInt8(0x03)
+    ds_rep[26] = UInt8(0x00)  # accel_z = 8192 (0x2000) -> ~9.8 m/s^2
+    ds_rep[27] = UInt8(0x20)
+    ds_rep[33] = UInt8(0x01)  # finger 0 active (bit7=0)
+    ds_rep[34] = UInt8(0xC0)  # x = 960 (0x3C0), y = 540 (0x21C)
+    ds_rep[35] = UInt8(0xC3)
+    ds_rep[36] = UInt8(0x21)
+    ds_rep[37] = UInt8(0x80)  # finger 1 inactive
+    var pad_ds = PadState()
+    assert_true(parse_dualsense_input_report(ds_rep, pad_ds, 12345))
+    assert_true(pad_ds.imu.available and pad_ds.imu.gyro_x > Float32(0.5) and pad_ds.imu.accel_z > Float32(9.0))
+    assert_true(pad_ds.left_trackpad.touched and pad_ds.left_trackpad.clicked)
+    assert_false(pad_ds.right_trackpad.touched)
+
+    var sw_rep = List[UInt8](length=49, fill=0)
+    sw_rep[0] = UInt8(0x30)
+    sw_rep[17] = UInt8(0x00)
+    sw_rep[18] = UInt8(0x10)  # accel_z = 4096 -> ~9.8 m/s^2
+    sw_rep[19] = UInt8(0xF4)
+    sw_rep[20] = UInt8(0x01)  # gyro_x = 500
+    var pad_sw = PadState()
+    assert_true(parse_switch_pro_input_report(sw_rep, pad_sw, 54321))
+    assert_true(pad_sw.imu.available and pad_sw.imu.accel_z > Float32(9.0) and pad_sw.imu.gyro_x > Float32(0.4))
+
+    var trig_pkt = pack_dualsense_adaptive_triggers_report(0.75, 0.50, 0.25, 0.80, bluetooth=False)
+    assert_equal(len(trig_pkt), 48)
+    assert_equal(trig_pkt[0], UInt8(0x02))
+    assert_equal(trig_pkt[11], DS_TRIG_MODE_CONTINUOUS)
+    assert_equal(trig_pkt[22], DS_TRIG_MODE_CONTINUOUS)
+    var trig_off = pack_dualsense_adaptive_triggers_report(0.0, 0.0, 0.0, 0.0, bluetooth=True)
+    assert_equal(len(trig_off), 78)
+    assert_equal(trig_off[12], DS_TRIG_MODE_OFF)
+
+    # EvdevHub retains motion/touchpad companion nodes & pairs with connected DualSense slot
+    assert_equal(classify_evdev_companion_name("Sony Interactive Entertainment DualSense Motion Sensors"), EVDEV_COMPANION_MOTION)
+    assert_equal(classify_evdev_companion_name("Sony Interactive Entertainment DualSense Touchpad"), EVDEV_COMPANION_TOUCHPAD)
+    var eh = EvdevHub(enable_hotplug=False)
+    eh.pads[0].set_vendor_product(VID_SONY, PID_DUALSENSE, "Sony DualSense")
+    assert_true(eh.register_companion_node("/dev/input/event11", "DualSense Motion Sensors", 0x0003, VID_SONY, PID_DUALSENSE))
+    assert_true(eh.register_companion_node("/dev/input/event12", "DualSense Touchpad", 0x0003, VID_SONY, PID_DUALSENSE))
+    assert_equal(len(eh.companion_nodes), 2)
+    assert_equal(eh.companion_nodes[0].paired_slot, 0)
+    assert_equal(eh.companion_nodes[1].paired_slot, 0)
+    eh.close()
+
+    # 6. InputState.tick_haptics wires HapticBus.slot_trigger_l/r into PadState.trigger_*_force
+    var hi = InputState()
+    assert_true(hi.player_haptic_pulse(0, 0.85, 0.0, 100.0, 2, HAPTIC_CHANNEL_TRIGGER_L))
+    assert_true(hi.player_haptic_pulse(0, 0.60, 0.0, 100.0, 2, HAPTIC_CHANNEL_TRIGGER_R))
+    hi.tick_haptics(16.0)
+    assert_true(abs(hi.pads[0].trigger_l_force - Float32(0.85)) < Float32(1e-3))
+    assert_true(abs(hi.pads[0].trigger_r_force - Float32(0.60)) < Float32(1e-3))
+    hi.tick_haptics(120.0)
+    assert_equal(hi.pads[0].trigger_l_force, Float32(0.0))
+    assert_equal(hi.pads[0].trigger_r_force, Float32(0.0))
+
+    # 7. InputMap multi-player pad_slot + hold / tap / double-tap triggers
+    var imap = InputMap()
+    _ = imap.register_action("p1_fire", ACTION_BOOL)
+    _ = imap.register_action("p2_fire", ACTION_BOOL)
+    _ = imap.register_action("dash", ACTION_BOOL)
+    assert_true(imap.configure_action_triggers("dash", hold_threshold=0.30, tap_max_duration=0.20, double_tap_window=0.35))
+    var mp_ctx = InputContext("multiplayer", 10, False)
+    mp_ctx.bind_pad_button("p1_fire", PAD_A, pad_slot=0)
+    mp_ctx.bind_pad_button("p2_fire", PAD_A, pad_slot=1)
+    mp_ctx.bind_key("dash", 32)
+    imap.add_context(mp_ctx^)
+    imap.push_context("multiplayer")
+
+    var mpi = InputState()
+    mpi.pads[0].connected = True
+    mpi.pads[1].connected = True
+    mpi.pads[0].set_control(PAD_A, True)
+    mpi.pads[1].set_control(PAD_A, True)
+    imap.update(mpi, 0.016)
+    assert_true(imap.is_down("p1_fire") and imap.is_down("p2_fire"))
+    mpi.pads[0].set_control(PAD_A, False)
+    imap.update(mpi, 0.016)
+    assert_false(imap.is_down("p1_fire"))
+    assert_true(imap.is_down("p2_fire"))
+
+    # Tap + double-tap on Space (32)
+    mpi.set_key(32, True)
+    imap.update(mpi, 0.05)
+    mpi.set_key(32, False)
+    imap.update(mpi, 0.05)
+    assert_true(imap.just_tapped("dash"))
+    assert_false(imap.just_double_tapped("dash"))
+    mpi.set_key(32, True)
+    imap.update(mpi, 0.05)
+    mpi.set_key(32, False)
+    imap.update(mpi, 0.05)
+    assert_true(imap.just_tapped("dash"))
+    assert_true(imap.just_double_tapped("dash"))
+    # Hold >= 0.30s fires just_held once
+    mpi.set_key(32, True)
+    imap.update(mpi, 0.05)  # rising edge -> hold_duration = 0.0
+    assert_false(imap.just_held("dash"))
+    imap.update(mpi, 0.15)  # held 0.15s < 0.30s
+    assert_false(imap.just_held("dash"))
+    imap.update(mpi, 0.20)  # held 0.35s >= 0.30s -> fires!
+    assert_true(imap.just_held("dash"))
+    assert_true(imap.is_held_for("dash", 0.30))
+    imap.update(mpi, 0.10)
+    assert_false(imap.just_held("dash"))
+    mpi.set_key(32, False)
+    imap.update(mpi, 0.05)
+    assert_false(imap.just_tapped("dash"))  # held > tap_max_duration
+
+    # 8. Interruptible SpeechQueue (AT-SPI2 + FormantTTS fallback)
+    var sq = SpeechQueue(prefer_atspi2=False)
+    _ = sq.enqueue("Background hint", SPEECH_PRIO_LOW, interrupt=False)
+    _ = sq.enqueue("Shield low", SPEECH_PRIO_HIGH, interrupt=False)
+    assert_equal(sq.pending_count(), 2)
+    var sp1 = sq.poll_next(allow_atspi2=False)
+    assert_true(sp1[0] and sp1[1].valid and len(sp1[1].samples) > 100)
+    assert_equal(sq.last_route(), SPEECH_ROUTE_FORMANT)
+    assert_equal(sq.current_utterance_text(), "Shield low")
+    # Interrupting critical line preempts active speech and drops lower-priority queued items
+    _ = sq.enqueue("Critical alert", SPEECH_PRIO_CRITICAL, interrupt=True)
+    assert_equal(sq.pending_count(), 1)
+    assert_true(sq.interrupted_count >= 2)
+    var sp2 = sq.poll_next(allow_atspi2=False)
+    assert_true(sp2[0] and sp2[1].valid)
+    assert_equal(sq.current_utterance_text(), "Critical alert")
+    assert_true(sq.interrupt_all() >= 1)
+    assert_false(sq.is_speaking())
+
+
 def main() raises:
     test_audio_clip_memory_lifetime()
     var t_start = get_time()
@@ -5243,6 +5567,8 @@ def main() raises:
     print("[PASS] (p) Wave 1C OS Threading/ABI, Wayland release_id, KMS/Evdev VT-Switch, macOS/Win32 Audio & InputPlugin Haptics")
     test_v7_cross_os_swapchain_mobile_cursor_and_os_cutover()
     print("[PASS] (q) v7 Cross-OS SwapchainSurface, KMS EDID/HDR, Wayland Cursor Shape, Android/iOS Backends & Lifecycle")
+    test_v8_cross_os_kms_mobile_hidraw_input_and_speech()
+    print("[PASS] (r) v8 Win32 OS Wiring, KMS Pause/Atomic/VRR/Cursor2, Android/iOS Bridges, Hidraw/Evdev, Multi-Slot InputMap & SpeechQueue")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)

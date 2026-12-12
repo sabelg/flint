@@ -267,6 +267,17 @@ def _newest_mojo_mtime(directory: Path) -> float:
     return newest
 
 
+def _load_import_graph_module(root: Path = ROOT):
+    tools_dir = str(root / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        import flint_import_graph
+        return flint_import_graph
+    except Exception:
+        return None
+
+
 def _is_binary_fresh(
     src: Path,
     out: Path,
@@ -276,6 +287,7 @@ def _is_binary_fresh(
     tests_tree_mtime: float,
     force_build: bool = False,
     root: Path = ROOT,
+    extra_inc_dirs: Sequence[Path] = (),
 ) -> bool:
     if force_build or env.get("FLINT_FORCE_BUILD", "0") == "1":
         return False
@@ -290,6 +302,26 @@ def _is_binary_fresh(
         return False
     if prev_tag != _compute_opt_tag(opt, env, root):
         return False
+    # v8: Content-SHA256 `.deps.sha256` transitive import-graph freshness check (survives mtime resets).
+    if env.get("FLINT_NAIVE_FRESHNESS", "0") != "1":
+        ig = _load_import_graph_module(root)
+        if ig is not None:
+            inc_dirs: List[Path] = [root / "src", root / "tests"]
+            for d in extra_inc_dirs:
+                if d.is_dir() and d not in inc_dirs:
+                    inc_dirs.append(d)
+            pkg_dir = root / ".flint" / "packages"
+            if pkg_dir.is_dir() and pkg_dir not in inc_dirs:
+                inc_dirs.append(pkg_dir)
+            try:
+                manifest_path = Path(f"{out}.deps.sha256")
+                if manifest_path.is_file():
+                    fresh, _deps, _trigger = ig.check_binary_fresh(
+                        src, out, inc_dirs, exclude_build_stamp=True, root=root
+                    )
+                    return bool(fresh)
+            except Exception:
+                pass
     try:
         out_mtime = out.stat().st_mtime
         if src.stat().st_mtime > out_mtime:
@@ -318,7 +350,7 @@ def _compile_mojo_incremental(
     force_build: bool = False,
     root: Path = ROOT,
 ) -> Tuple[bool, bool, str, float]:
-    """Incrementally compiles `src` -> `out`.
+    """Incrementally compiles `src` -> `out` with `.deps.sha256` content-hash manifests.
 
     Returns `(ok, skipped_cached, stderr_or_stdout, elapsed_sec)`.
     """
@@ -351,6 +383,16 @@ def _compile_mojo_incremental(
         opt_tmp.write_text(_compute_opt_tag(opt, env, root) + "\n", encoding="utf-8")
         os.replace(tmp_bin, out)
         os.replace(opt_tmp, Path(f"{out}.opt"))
+        ig = _load_import_graph_module(root)
+        if ig is not None:
+            try:
+                inc_dirs = [root / "src", root / "tests"]
+                pkg_dir = root / ".flint" / "packages"
+                if pkg_dir.is_dir():
+                    inc_dirs.append(pkg_dir)
+                ig.write_hash_manifest(src, out, inc_dirs, exclude_build_stamp=True, root=root)
+            except Exception:
+                pass
         return (True, False, "", time.monotonic() - t0)
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -3502,14 +3544,34 @@ def _run_mojo_tool(
         payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
         print(json.dumps(payload, indent=2) if args.json else f"[flint {name}] dry-run: {' '.join(run_cmd)}")
         return 0
-    transitive_deps = _collect_transitive_flint_deps(tool_src, ROOT / "src")
-    watched = [tool_src, *dep_sources, *transitive_deps]
-    newest_mtime = max((s.stat().st_mtime for s in watched if s.is_file()), default=0.0)
-    if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
+    needs_rebuild = True
+    ig = _load_import_graph_module(ROOT)
+    inc_dirs = [ROOT / "src", ROOT / "tests"]
+    if tool_bin.is_file() and ig is not None and _mojo_env.get("FLINT_NAIVE_FRESHNESS", "0") != "1":
+        manifest_path = Path(f"{tool_bin}.deps.sha256")
+        if manifest_path.is_file():
+            try:
+                fresh, _deps, _trigger = ig.check_binary_fresh(
+                    tool_src, tool_bin, inc_dirs, exclude_build_stamp=True, root=ROOT
+                )
+                needs_rebuild = not bool(fresh)
+            except Exception:
+                needs_rebuild = True
+    if needs_rebuild and tool_bin.is_file() and not Path(f"{tool_bin}.deps.sha256").is_file():
+        transitive_deps = _collect_transitive_flint_deps(tool_src, ROOT / "src")
+        watched = [tool_src, *dep_sources, *transitive_deps]
+        newest_mtime = max((s.stat().st_mtime for s in watched if s.is_file()), default=0.0)
+        needs_rebuild = tool_bin.stat().st_mtime < newest_mtime
+    if needs_rebuild:
         tool_bin.parent.mkdir(parents=True, exist_ok=True)
         bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
         if bres.returncode != 0:
             return bres.returncode
+        if ig is not None:
+            try:
+                ig.write_hash_manifest(tool_src, tool_bin, inc_dirs, exclude_build_stamp=True, root=ROOT)
+            except Exception:
+                pass
     rres = subprocess.run(run_cmd, env=_mojo_env, check=False)
     return rres.returncode
 

@@ -10,7 +10,8 @@ via `dl_open` / `dl_sym` and Vulkan `VK_KHR_android_surface` (`vkCreateAndroidSu
   - `ASensorManager` / `ASensorEventQueue` 6-DOF accelerometer + gyroscope (`ImuState`)
   - `SafeAreaInsets`, `ThermalPowerState`, `VirtualKeyboardConfig`, and `LifecycleEvent` delivery
 """
-from std.ffi import external_call
+from std.ffi import external_call, _Global
+from std.atomic import Atomic, Ordering
 from std.math import max, min
 from std.sys.info import CompilationTarget
 from flint.platform.dynlib import dl_close, dl_open, dl_sym
@@ -27,6 +28,7 @@ from flint.platform.os import (
     VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
     current_target_os,
     get_time,
+    os_virtual_alloc,
     read_bytes,
     read_stream,
     sandboxed_save_directory,
@@ -85,6 +87,243 @@ comptime ASENSOR_TYPE_GYROSCOPE: Int32 = 4
 comptime ASENSOR_EVENT_BYTES: Int = 104  # `sizeof(ASensorEvent)` on LP64 NDK
 comptime WINDOW_FORMAT_RGBA_8888: Int32 = 1
 comptime ANATIVE_WINDOW_BUFFER_BYTES: Int = 48  # `sizeof(ANativeWindow_Buffer)` on LP64
+
+# LP64 `ANativeActivity` / `ANativeActivityCallbacks` field offsets (`android/native_activity.h`).
+comptime ANATIVE_ACTIVITY_OFF_CALLBACKS: Int = 0
+comptime ANATIVE_ACTIVITY_OFF_VM: Int = 8
+comptime ANATIVE_ACTIVITY_OFF_INTERNAL_DATA_PATH: Int = 32
+comptime ANATIVE_ACTIVITY_OFF_SDK_VERSION: Int = 48
+comptime ANATIVE_ACTIVITY_OFF_INSTANCE: Int = 56
+comptime ANATIVE_ACTIVITY_OFF_ASSET_MANAGER: Int = 64
+
+comptime ANATIVE_CB_OFF_START: Int = 0
+comptime ANATIVE_CB_OFF_RESUME: Int = 8
+comptime ANATIVE_CB_OFF_SAVE_STATE: Int = 16
+comptime ANATIVE_CB_OFF_PAUSE: Int = 24
+comptime ANATIVE_CB_OFF_STOP: Int = 32
+comptime ANATIVE_CB_OFF_DESTROY: Int = 40
+comptime ANATIVE_CB_OFF_FOCUS_CHANGED: Int = 48
+comptime ANATIVE_CB_OFF_WINDOW_CREATED: Int = 56
+comptime ANATIVE_CB_OFF_WINDOW_RESIZED: Int = 64
+comptime ANATIVE_CB_OFF_WINDOW_REDRAW: Int = 72
+comptime ANATIVE_CB_OFF_WINDOW_DESTROYED: Int = 80
+comptime ANATIVE_CB_OFF_INPUT_CREATED: Int = 88
+comptime ANATIVE_CB_OFF_INPUT_DESTROYED: Int = 96
+comptime ANATIVE_CB_OFF_CONTENT_RECT: Int = 104
+comptime ANATIVE_CB_OFF_CONFIG_CHANGED: Int = 112
+comptime ANATIVE_CB_OFF_LOW_MEMORY: Int = 120
+
+# Process-global lock-free bridge slots (Int64 array in a 4 KiB page) for `ANativeActivity_onCreate`.
+comptime _AB_ACTIVITY_PTR: Int = 0
+comptime _AB_VM_PTR: Int = 1
+comptime _AB_ASSET_MGR_PTR: Int = 2
+comptime _AB_DATA_PATH_PTR: Int = 3
+comptime _AB_SDK_VERSION: Int = 4
+comptime _AB_WINDOW_PTR: Int = 5
+comptime _AB_INPUT_QUEUE_PTR: Int = 6
+comptime _AB_RECT_LEFT: Int = 7
+comptime _AB_RECT_TOP: Int = 8
+comptime _AB_RECT_RIGHT: Int = 9
+comptime _AB_RECT_BOTTOM: Int = 10
+comptime _AB_RECT_DIRTY: Int = 11
+comptime _AB_HAS_FOCUS: Int = 12
+comptime _AB_WINDOW_DIRTY: Int = 13
+comptime _AB_INPUT_DIRTY: Int = 14
+comptime _AB_LIFECYCLE_WR: Int = 15
+comptime _AB_LIFECYCLE_RD: Int = 16
+comptime _AB_BOUND_DIRTY: Int = 17
+comptime _AB_LIFECYCLE_RING_BASE: Int = 32
+comptime _AB_LIFECYCLE_RING_CAP: Int = 64
+
+
+def _init_android_bridge_page() -> Int:
+    var page = os_virtual_alloc(4096)
+    if page != 0:
+        var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=page)
+        for i in range(128):
+            p[unsafe_offset=i] = Int64(0)
+    return page
+
+
+comptime _ANDROID_BRIDGE_GLOBAL = _Global["FLINT_ANDROID_ACTIVITY_BRIDGE", _init_android_bridge_page]
+
+
+def _android_bridge_addr() -> Int:
+    try:
+        return _ANDROID_BRIDGE_GLOBAL.get_or_create_ptr()[unsafe_offset=0]
+    except:
+        return 0
+
+
+def _ab_store(slot: Int, val: Int64):
+    var base = _android_bridge_addr()
+    if base == 0:
+        return
+    Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=base + slot * 8)[
+        unsafe_offset=0
+    ].store[ordering=Ordering.RELEASE](val)
+
+
+def _ab_load(slot: Int) -> Int64:
+    var base = _android_bridge_addr()
+    if base == 0:
+        return Int64(0)
+    return Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=base + slot * 8)[
+        unsafe_offset=0
+    ].load[ordering=Ordering.ACQUIRE]()
+
+
+def _ab_push_lifecycle(kind: Int):
+    var wr = Int(_ab_load(_AB_LIFECYCLE_WR))
+    var idx = wr % _AB_LIFECYCLE_RING_CAP
+    _ab_store(_AB_LIFECYCLE_RING_BASE + idx, Int64(kind))
+    _ab_store(_AB_LIFECYCLE_WR, Int64(wr + 1))
+
+
+def android_bridge_reset():
+    """Resets process-global `ANativeActivity` bridge state (primarily for unit tests)."""
+    var base = _android_bridge_addr()
+    if base == 0:
+        return
+    for i in range(128):
+        _ab_store(i, Int64(0))
+
+
+def _read_c_string_from_addr(addr: Int, max_len: Int = 1024) -> String:
+    if addr == 0:
+        return String()
+    var out = List[UInt8]()
+    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=addr)
+    for i in range(max_len):
+        var b = p[unsafe_offset=i]
+        if b == 0:
+            break
+        out.append(b)
+    return String(unsafe_from_utf8=out)
+
+
+def _android_cb_on_start(activity: UInt64) abi("C"):
+    _ = activity
+    _ab_push_lifecycle(LIFECYCLE_RESUME)
+
+
+def _android_cb_on_resume(activity: UInt64) abi("C"):
+    _ = activity
+    _ab_push_lifecycle(LIFECYCLE_RESUME)
+
+
+def _android_cb_on_pause(activity: UInt64) abi("C"):
+    _ = activity
+    _ab_push_lifecycle(LIFECYCLE_PAUSE)
+
+
+def _android_cb_on_stop(activity: UInt64) abi("C"):
+    _ = activity
+    _ab_push_lifecycle(LIFECYCLE_PAUSE)
+
+
+def _android_cb_on_destroy(activity: UInt64) abi("C"):
+    _ = activity
+    _ab_push_lifecycle(LIFECYCLE_TERMINATE)
+
+
+def _android_cb_on_focus_changed(activity: UInt64, has_focus: Int32) abi("C"):
+    _ = activity
+    _ab_store(_AB_HAS_FOCUS, Int64(1 if has_focus != 0 else 0))
+
+
+def _android_cb_on_native_window_created(activity: UInt64, window: UInt64) abi("C"):
+    _ = activity
+    _ab_store(_AB_WINDOW_PTR, Int64(window))
+    _ab_store(_AB_WINDOW_DIRTY, _ab_load(_AB_WINDOW_DIRTY) | Int64(1))
+
+
+def _android_cb_on_native_window_resized(activity: UInt64, window: UInt64) abi("C"):
+    _ = activity
+    _ab_store(_AB_WINDOW_PTR, Int64(window))
+    _ab_store(_AB_WINDOW_DIRTY, _ab_load(_AB_WINDOW_DIRTY) | Int64(4))
+
+
+def _android_cb_on_native_window_destroyed(activity: UInt64, window: UInt64) abi("C"):
+    _ = activity
+    _ = window
+    _ab_store(_AB_WINDOW_PTR, Int64(0))
+    _ab_store(_AB_WINDOW_DIRTY, _ab_load(_AB_WINDOW_DIRTY) | Int64(2))
+
+
+def _android_cb_on_input_queue_created(activity: UInt64, queue: UInt64) abi("C"):
+    _ = activity
+    _ab_store(_AB_INPUT_QUEUE_PTR, Int64(queue))
+    _ab_store(_AB_INPUT_DIRTY, _ab_load(_AB_INPUT_DIRTY) | Int64(1))
+
+
+def _android_cb_on_input_queue_destroyed(activity: UInt64, queue: UInt64) abi("C"):
+    _ = activity
+    _ = queue
+    _ab_store(_AB_INPUT_QUEUE_PTR, Int64(0))
+    _ab_store(_AB_INPUT_DIRTY, _ab_load(_AB_INPUT_DIRTY) | Int64(2))
+
+
+def _android_cb_on_content_rect_changed(activity: UInt64, rect_ptr: UInt64) abi("C"):
+    _ = activity
+    if rect_ptr == 0:
+        return
+    var rp = Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=Int(rect_ptr))
+    _ab_store(_AB_RECT_LEFT, Int64(rp[unsafe_offset=0]))
+    _ab_store(_AB_RECT_TOP, Int64(rp[unsafe_offset=1]))
+    _ab_store(_AB_RECT_RIGHT, Int64(rp[unsafe_offset=2]))
+    _ab_store(_AB_RECT_BOTTOM, Int64(rp[unsafe_offset=3]))
+    _ab_store(_AB_RECT_DIRTY, Int64(1))
+
+
+def _android_cb_on_low_memory(activity: UInt64) abi("C"):
+    _ = activity
+    _ab_push_lifecycle(LIFECYCLE_LOW_MEMORY)
+
+
+def _fn_addr_1[F: AnyType](f: F) -> UInt64:
+    return Pointer(to=f).unsafe_bitcast[UInt64]()[unsafe_offset=0]
+
+
+@export("ANativeActivity_onCreate")
+def ANativeActivity_onCreate(activity_ptr: UInt64, saved_state_ptr: UInt64, saved_state_size: Int) abi("C"):
+    """Pure-Mojo Android NDK `ANativeActivity_onCreate` entry point: wires `ANativeActivityCallbacks`
+    and publishes activity/VM/asset/safe-area/lifecycle state into the lock-free `AndroidWindow` bridge."""
+    _ = saved_state_ptr
+    _ = saved_state_size
+    if activity_ptr == 0:
+        return
+    var act_addr = Int(activity_ptr)
+    var cb_ptr = Int(Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_CALLBACKS)[unsafe_offset=0])
+    var vm_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_VM)[unsafe_offset=0]
+    var data_path_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_INTERNAL_DATA_PATH)[unsafe_offset=0]
+    var sdk_ver = Int64(Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_SDK_VERSION)[unsafe_offset=0])
+    var asset_mgr_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_ASSET_MANAGER)[unsafe_offset=0]
+
+    var bridge_addr = _android_bridge_addr()
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_INSTANCE)[unsafe_offset=0] = UInt64(bridge_addr)
+
+    _ab_store(_AB_ACTIVITY_PTR, Int64(activity_ptr))
+    _ab_store(_AB_VM_PTR, Int64(vm_ptr))
+    _ab_store(_AB_ASSET_MGR_PTR, Int64(asset_mgr_ptr))
+    _ab_store(_AB_DATA_PATH_PTR, Int64(data_path_ptr))
+    _ab_store(_AB_SDK_VERSION, sdk_ver if sdk_ver > 0 else Int64(33))
+    _ab_store(_AB_BOUND_DIRTY, Int64(1))
+
+    if cb_ptr != 0:
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_START)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_start)
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_RESUME)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_resume)
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_PAUSE)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_pause)
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_STOP)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_stop)
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_DESTROY)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_destroy)
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_FOCUS_CHANGED)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_focus_changed)
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_WINDOW_CREATED)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_native_window_created)
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_WINDOW_RESIZED)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_native_window_resized)
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_WINDOW_DESTROYED)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_native_window_destroyed)
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_INPUT_CREATED)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_input_queue_created)
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_INPUT_DESTROYED)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_input_queue_destroyed)
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_CONTENT_RECT)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_content_rect_changed)
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_LOW_MEMORY)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_low_memory)
 
 
 @fieldwise_init
@@ -598,12 +837,60 @@ struct AndroidWindow(WindowBackend):
     def presents_on_gpu(self) -> Bool:
         return self.gpu_swapchain != 0
 
+    def sync_native_activity_bridge(mut self):
+        """Drains pending `ANativeActivity_onCreate` / `ANativeActivityCallbacks` updates
+        (surface lifecycle, input queue, content-rect safe-area insets, and lifecycle ring)."""
+        if _ab_load(_AB_BOUND_DIRTY) != 0:
+            _ab_store(_AB_BOUND_DIRTY, Int64(0))
+            var act = UInt64(_ab_load(_AB_ACTIVITY_PTR))
+            var vm = UInt64(_ab_load(_AB_VM_PTR))
+            var am = UInt64(_ab_load(_AB_ASSET_MGR_PTR))
+            var data_path = _read_c_string_from_addr(Int(_ab_load(_AB_DATA_PATH_PTR)))
+            var sdk = Int(_ab_load(_AB_SDK_VERSION))
+            self.bind_native_activity(act, vm, am, data_path, sdk if sdk > 0 else 33)
+
+        var win_dirty = _ab_load(_AB_WINDOW_DIRTY)
+        if win_dirty != 0:
+            _ab_store(_AB_WINDOW_DIRTY, Int64(0))
+            var nw_ptr = UInt64(_ab_load(_AB_WINDOW_PTR))
+            if (win_dirty & Int64(2)) != 0 and nw_ptr == 0:
+                self.on_native_window_destroyed()
+            elif (win_dirty & Int64(1)) != 0 or (win_dirty & Int64(4)) != 0:
+                self.on_native_window_created(nw_ptr)
+
+        var iq_dirty = _ab_load(_AB_INPUT_DIRTY)
+        if iq_dirty != 0:
+            _ab_store(_AB_INPUT_DIRTY, Int64(0))
+            self.attach_input_queue(UInt64(_ab_load(_AB_INPUT_QUEUE_PTR)))
+
+        if _ab_load(_AB_RECT_DIRTY) != 0:
+            _ab_store(_AB_RECT_DIRTY, Int64(0))
+            var left = Float32(max(Int64(0), _ab_load(_AB_RECT_LEFT)))
+            var top = Float32(max(Int64(0), _ab_load(_AB_RECT_TOP)))
+            var right_edge = Int(_ab_load(_AB_RECT_RIGHT))
+            var bottom_edge = Int(_ab_load(_AB_RECT_BOTTOM))
+            var right = Float32(max(0, self.width - right_edge)) if right_edge > 0 else Float32(0.0)
+            var bottom = Float32(max(0, self.height - bottom_edge)) if bottom_edge > 0 else Float32(0.0)
+            self.set_safe_area_insets(top, bottom, left, right)
+
+        var wr = Int(_ab_load(_AB_LIFECYCLE_WR))
+        var rd = Int(_ab_load(_AB_LIFECYCLE_RD))
+        if wr - rd > _AB_LIFECYCLE_RING_CAP:
+            rd = wr - _AB_LIFECYCLE_RING_CAP
+        while rd < wr:
+            var kind = Int(_ab_load(_AB_LIFECYCLE_RING_BASE + (rd % _AB_LIFECYCLE_RING_CAP)))
+            if kind != LIFECYCLE_NONE:
+                self.push_lifecycle_event(kind, self.width, self.height)
+            rd += 1
+        _ab_store(_AB_LIFECYCLE_RD, Int64(rd))
+
     def initialize(mut self, width: Int, height: Int) -> Bool:
         """Initializes `ALooper`, `ASensorManager` (accelerometer + gyroscope), and NDK symbol table."""
         self.width = max(16, width)
         self.height = max(16, height)
         self.close_requested = False
         self.initialized = True
+        self.sync_native_activity_bridge()
         if self._load_ndk_symbols():
             if self.fn_looper_for_thread != 0:
                 comptime ForThreadFn = def() thin abi("C") -> UInt64
@@ -755,6 +1042,7 @@ struct AndroidWindow(WindowBackend):
         _ = buf^
 
     def poll_events(mut self, mut input: InputState):
+        self.sync_native_activity_bridge()
         if self.looper_ptr != 0 and self.fn_looper_poll_once != 0:
             comptime PollOnceFn = def(Int32, Int, Int, Int) thin abi("C") -> Int32
             for _ in range(8):

@@ -46,12 +46,19 @@ from flint.platform.input import (
     PAD_AXIS_RT,
     PAD_AXIS_DPAD_X,
     PAD_AXIS_DPAD_Y,
+    MAX_PADS,
 )
 
 # Action Kinds
 comptime ACTION_BOOL: Int = 0
 comptime ACTION_AXIS1D: Int = 1
 comptime ACTION_AXIS2D: Int = 2
+
+# Action Trigger Modes
+comptime TRIGGER_PRESSED: Int = 0
+comptime TRIGGER_HOLD: Int = 1
+comptime TRIGGER_TAP: Int = 2
+comptime TRIGGER_DOUBLE_TAP: Int = 3
 
 # Modifier Chord Bitmask
 comptime MOD_NONE: Int = 0
@@ -196,6 +203,7 @@ struct InputBinding(Copyable, ImplicitlyCopyable, Movable):
     var scale_y: Float32
     var consume_input: Bool
     var curve: AxisCurve
+    var pad_slot: Int      # -1 = inherit InputMap.pad_slot; 0..MAX_PADS-1 = explicit player pad slot
 
     def __init__(
         out self,
@@ -208,6 +216,7 @@ struct InputBinding(Copyable, ImplicitlyCopyable, Movable):
         consume_input: Bool = True,
         curve: AxisCurve = AxisCurve(),
         action_index: Int = -1,
+        pad_slot: Int = -1,
     ):
         self.action_name = action_name
         self.action_index = action_index
@@ -218,6 +227,7 @@ struct InputBinding(Copyable, ImplicitlyCopyable, Movable):
         self.scale_y = scale_y
         self.consume_input = consume_input
         self.curve = curve
+        self.pad_slot = pad_slot
 
 
 struct InputContext(Copyable, Movable):
@@ -267,14 +277,27 @@ struct InputContext(Copyable, Movable):
         scale_x: Float32 = 1.0,
         scale_y: Float32 = 0.0,
         consume: Bool = True,
+        pad_slot: Int = -1,
     ):
-        self.bindings.append(InputBinding(action, BIND_PAD_BUTTON, pad_btn, MOD_NONE, scale_x, scale_y, consume))
+        self.bindings.append(InputBinding(action, BIND_PAD_BUTTON, pad_btn, MOD_NONE, scale_x, scale_y, consume, AxisCurve(), -1, pad_slot))
 
-    def bind_pad_axis_1d(mut self, action: String, pad_axis: Int, curve: AxisCurve = AxisCurve(DEADZONE_AXIAL, 0.05, 0.98)):
-        self.bindings.append(InputBinding(action, BIND_PAD_AXIS_1D, pad_axis, MOD_NONE, 1.0, 0.0, True, curve))
+    def bind_pad_axis_1d(
+        mut self,
+        action: String,
+        pad_axis: Int,
+        curve: AxisCurve = AxisCurve(DEADZONE_AXIAL, 0.05, 0.98),
+        pad_slot: Int = -1,
+    ):
+        self.bindings.append(InputBinding(action, BIND_PAD_AXIS_1D, pad_axis, MOD_NONE, 1.0, 0.0, True, curve, -1, pad_slot))
 
-    def bind_pad_stick_2d(mut self, action: String, stick_idx: Int = 0, curve: AxisCurve = AxisCurve()):
-        self.bindings.append(InputBinding(action, BIND_PAD_STICK_2D, stick_idx, MOD_NONE, 1.0, 1.0, True, curve))
+    def bind_pad_stick_2d(
+        mut self,
+        action: String,
+        stick_idx: Int = 0,
+        curve: AxisCurve = AxisCurve(),
+        pad_slot: Int = -1,
+    ):
+        self.bindings.append(InputBinding(action, BIND_PAD_STICK_2D, stick_idx, MOD_NONE, 1.0, 1.0, True, curve, -1, pad_slot))
 
 
 struct ActionState(Copyable, Movable):
@@ -287,6 +310,15 @@ struct ActionState(Copyable, Movable):
     var value_y: Float32
     var last_pressed_time: Float64
     var has_unconsumed_press: Bool
+    var hold_duration: Float32
+    var hold_threshold: Float32
+    var tap_max_duration: Float32
+    var double_tap_window: Float32
+    var last_tap_time: Float64
+    var hold_triggered: Bool
+    var hold_fired_this_press: Bool
+    var tap_triggered: Bool
+    var double_tap_triggered: Bool
 
     def __init__(out self, name: String, kind: Int = ACTION_BOOL):
         self.name = name
@@ -298,6 +330,15 @@ struct ActionState(Copyable, Movable):
         self.value_y = 0.0
         self.last_pressed_time = -1000.0
         self.has_unconsumed_press = False
+        self.hold_duration = 0.0
+        self.hold_threshold = 0.40
+        self.tap_max_duration = 0.25
+        self.double_tap_window = 0.35
+        self.last_tap_time = -1000.0
+        self.hold_triggered = False
+        self.hold_fired_this_press = False
+        self.tap_triggered = False
+        self.double_tap_triggered = False
 
 
 @fieldwise_init
@@ -470,6 +511,33 @@ struct InputMap(Resource, Copyable, Movable):
         self.contexts[ci].bindings[last_bi].action_index = self._action_index(action_name)
         return True
 
+    def set_pad_slot(mut self, slot: Int):
+        """Sets the default gamepad slot (`0..MAX_PADS-1`) used by bindings with `pad_slot < 0`."""
+        self.pad_slot = max(0, min(MAX_PADS - 1, slot))
+
+    def configure_action_triggers(
+        mut self,
+        action_name: String,
+        hold_threshold: Float32 = 0.40,
+        tap_max_duration: Float32 = 0.25,
+        double_tap_window: Float32 = 0.35,
+    ) -> Bool:
+        """Configures hold, tap, and double-tap timing windows (in seconds) for `action_name`."""
+        var i = self._action_index(action_name)
+        if i < 0:
+            return False
+        self.actions[i].hold_threshold = max(Float32(0.01), hold_threshold) if isfinite(hold_threshold) else Float32(0.40)
+        self.actions[i].tap_max_duration = max(Float32(0.01), tap_max_duration) if isfinite(tap_max_duration) else Float32(0.25)
+        self.actions[i].double_tap_window = max(Float32(0.02), double_tap_window) if isfinite(double_tap_window) else Float32(0.35)
+        return True
+
+    def update_for_player(mut self, input: InputState, dt: Float32, player_idx: Int):
+        """Evaluates this `InputMap` bound to the pad slot assigned to `player_idx` via `InputState.route_player_to_pad`."""
+        var mapped_slot = input.pad_slot_for_player(player_idx)
+        if mapped_slot >= 0:
+            self.pad_slot = mapped_slot
+        self.update(input, dt)
+
     # ---- Evaluation ----
 
     def update(mut self, input: InputState, dt: Float32):
@@ -513,12 +581,12 @@ struct InputMap(Resource, Copyable, Movable):
         if input.key_down(_KEY_LALT) or input.key_down(_KEY_RALT):
             cur_mods |= MOD_ALT
 
-        # Consumed physical inputs across priority-sorted contexts
+        # Consumed physical inputs across priority-sorted contexts (per pad slot for multi-player!)
         var consumed_keys = Array[Bool, 512](fill=False)
         var consumed_mouse = Array[Bool, 8](fill=False)
-        var consumed_pad_btns = Array[Bool, PAD_CONTROLS](fill=False)
-        var consumed_pad_axes = Array[Bool, 8](fill=False)
-        var consumed_sticks = Array[Bool, 3](fill=False)
+        var consumed_pad_btns = Array[Bool, MAX_PADS * PAD_CONTROLS](fill=False)
+        var consumed_pad_axes = Array[Bool, MAX_PADS * 8](fill=False)
+        var consumed_sticks = Array[Bool, MAX_PADS * 3](fill=False)
 
         # Sort active contexts descending by (priority, stack_pos)
         var ordered_ctx = List[Int]()
@@ -621,53 +689,65 @@ struct InputMap(Resource, Copyable, Movable):
 
                     elif b.source_kind == BIND_PAD_BUTTON:
                         var pb = b.code
-                        if pb >= 0 and pb < PAD_CONTROLS and not consumed_pad_btns[pb] and input.gamepad_down(self.pad_slot, pb):
-                            self.actions[ai].down = True
-                            if pb < len(input.mash_pads) and input.mash_pads[pb] and input.gamepad_pressed(self.pad_slot, pb):
-                                mash_repressed[ai] = True
-                            self.actions[ai].value_x += b.scale_x
-                            self.actions[ai].value_y += b.scale_y
-                            if b.consume_input:
-                                consumed_pad_btns[pb] = True
+                        var slot = b.pad_slot if (b.pad_slot >= 0 and b.pad_slot < MAX_PADS) else self.pad_slot
+                        if slot >= 0 and slot < MAX_PADS and pb >= 0 and pb < PAD_CONTROLS:
+                            var cidx = slot * PAD_CONTROLS + pb
+                            if not consumed_pad_btns[cidx] and input.gamepad_down(slot, pb):
+                                self.actions[ai].down = True
+                                if pb < len(input.mash_pads) and input.mash_pads[pb] and input.gamepad_pressed(slot, pb):
+                                    mash_repressed[ai] = True
+                                self.actions[ai].value_x += b.scale_x
+                                self.actions[ai].value_y += b.scale_y
+                                if b.consume_input:
+                                    consumed_pad_btns[cidx] = True
 
                     elif b.source_kind == BIND_PAD_AXIS_1D:
                         var ax = b.code
-                        if ax >= 0 and ax < 8 and not consumed_pad_axes[ax]:
-                            var raw = input.gamepad_axis(self.pad_slot, ax)
-                            var ev = b.curve.eval_1d(raw) * b.scale_x
-                            if abs(ev) > Float32(1.0e-5):
-                                self.actions[ai].value_x += ev
-                                if ev > Float32(0.25):
-                                    self.actions[ai].down = True
-                                if b.consume_input:
-                                    consumed_pad_axes[ax] = True
+                        var slot = b.pad_slot if (b.pad_slot >= 0 and b.pad_slot < MAX_PADS) else self.pad_slot
+                        if slot >= 0 and slot < MAX_PADS and ax >= 0 and ax < 8:
+                            var cidx = slot * 8 + ax
+                            if not consumed_pad_axes[cidx]:
+                                var raw = input.gamepad_axis(slot, ax)
+                                var ev = b.curve.eval_1d(raw) * b.scale_x
+                                if abs(ev) > Float32(1.0e-5):
+                                    self.actions[ai].value_x += ev
+                                    if ev > Float32(0.25):
+                                        self.actions[ai].down = True
+                                    if b.consume_input:
+                                        consumed_pad_axes[cidx] = True
 
                     elif b.source_kind == BIND_PAD_STICK_2D:
                         var st_idx = b.code
-                        if st_idx >= 0 and st_idx < 3 and not consumed_sticks[st_idx]:
-                            var rx: Float32
-                            var ry: Float32
-                            if st_idx == 0:
-                                rx = input.gamepad_axis(self.pad_slot, PAD_AXIS_LEFT_X)
-                                ry = input.gamepad_axis(self.pad_slot, PAD_AXIS_LEFT_Y)
-                            elif st_idx == 1:
-                                rx = input.gamepad_axis(self.pad_slot, PAD_AXIS_RIGHT_X)
-                                ry = input.gamepad_axis(self.pad_slot, PAD_AXIS_RIGHT_Y)
-                            else:
-                                rx = input.gamepad_axis(self.pad_slot, PAD_AXIS_DPAD_X)
-                                ry = input.gamepad_axis(self.pad_slot, PAD_AXIS_DPAD_Y)
-                            var curved = b.curve.eval_2d(rx, ry)
-                            if abs(curved[0]) + abs(curved[1]) > Float32(1.0e-5):
-                                self.actions[ai].value_x += curved[0]
-                                self.actions[ai].value_y += curved[1]
-                                if b.consume_input:
-                                    consumed_sticks[st_idx] = True
+                        var slot = b.pad_slot if (b.pad_slot >= 0 and b.pad_slot < MAX_PADS) else self.pad_slot
+                        if slot >= 0 and slot < MAX_PADS and st_idx >= 0 and st_idx < 3:
+                            var cidx = slot * 3 + st_idx
+                            if not consumed_sticks[cidx]:
+                                var rx: Float32
+                                var ry: Float32
+                                if st_idx == 0:
+                                    rx = input.gamepad_axis(slot, PAD_AXIS_LEFT_X)
+                                    ry = input.gamepad_axis(slot, PAD_AXIS_LEFT_Y)
+                                elif st_idx == 1:
+                                    rx = input.gamepad_axis(slot, PAD_AXIS_RIGHT_X)
+                                    ry = input.gamepad_axis(slot, PAD_AXIS_RIGHT_Y)
+                                else:
+                                    rx = input.gamepad_axis(slot, PAD_AXIS_DPAD_X)
+                                    ry = input.gamepad_axis(slot, PAD_AXIS_DPAD_Y)
+                                var curved = b.curve.eval_2d(rx, ry)
+                                if abs(curved[0]) + abs(curved[1]) > Float32(1.0e-5):
+                                    self.actions[ai].value_x += curved[0]
+                                    self.actions[ai].value_y += curved[1]
+                                    if b.consume_input:
+                                        consumed_sticks[cidx] = True
 
             if ctx.blocks_lower_all:
                 break
 
-        # Finalize edges, clamping, and jump-buffer timestamps
+        # Finalize edges, hold/tap/double-tap triggers, clamping, and jump-buffer timestamps
         for i in range(len(self.actions)):
+            self.actions[i].hold_triggered = False
+            self.actions[i].tap_triggered = False
+            self.actions[i].double_tap_triggered = False
             var k = self.actions[i].kind
             if k == ACTION_BOOL:
                 var now_d = self.actions[i].down
@@ -676,8 +756,27 @@ struct InputMap(Resource, Copyable, Movable):
                     self.actions[i].pressed = True
                     self.actions[i].last_pressed_time = self.elapsed_time
                     self.actions[i].has_unconsumed_press = True
+                    self.actions[i].hold_duration = Float32(0.0)
+                    self.actions[i].hold_fired_this_press = False
+                elif now_d and was_d:
+                    self.actions[i].hold_duration += safe_dt
+                    if (
+                        not self.actions[i].hold_fired_this_press
+                        and self.actions[i].hold_duration + Float32(1.0e-5) >= self.actions[i].hold_threshold
+                    ):
+                        self.actions[i].hold_triggered = True
+                        self.actions[i].hold_fired_this_press = True
                 elif (not now_d) and was_d:
                     self.actions[i].released = True
+                    if self.actions[i].hold_duration <= self.actions[i].tap_max_duration + Float32(1.0e-5):
+                        self.actions[i].tap_triggered = True
+                        if (self.elapsed_time - self.actions[i].last_tap_time) <= Float64(self.actions[i].double_tap_window) + 1.0e-5:
+                            self.actions[i].double_tap_triggered = True
+                            self.actions[i].last_tap_time = -1000.0
+                        else:
+                            self.actions[i].last_tap_time = self.elapsed_time
+                    self.actions[i].hold_duration = Float32(0.0)
+                    self.actions[i].hold_fired_this_press = False
                 self.actions[i].value_x = Float32(1.0) if now_d else Float32(0.0)
             elif k == ACTION_AXIS1D:
                 if not isfinite(self.actions[i].value_x):
@@ -723,6 +822,29 @@ struct InputMap(Resource, Copyable, Movable):
     def just_released(self, action_name: String) -> Bool:
         var i = self._action_index(action_name)
         return i >= 0 and self.actions[i].released
+
+    def just_held(self, action_name: String) -> Bool:
+        """True on the frame an action crosses its configured `hold_threshold`."""
+        var i = self._action_index(action_name)
+        return i >= 0 and self.actions[i].hold_triggered
+
+    def is_held_for(self, action_name: String, threshold_sec: Float32) -> Bool:
+        var i = self._action_index(action_name)
+        return i >= 0 and self.actions[i].down and self.actions[i].hold_duration + Float32(1.0e-5) >= threshold_sec
+
+    def just_tapped(self, action_name: String) -> Bool:
+        """True on release when the button was held for `<= tap_max_duration`."""
+        var i = self._action_index(action_name)
+        return i >= 0 and self.actions[i].tap_triggered
+
+    def just_double_tapped(self, action_name: String) -> Bool:
+        """True on the second tap release within `double_tap_window`."""
+        var i = self._action_index(action_name)
+        return i >= 0 and self.actions[i].double_tap_triggered
+
+    def action_hold_duration(self, action_name: String) -> Float32:
+        var i = self._action_index(action_name)
+        return self.actions[i].hold_duration if i >= 0 else Float32(0.0)
 
     def axis_1d(self, action_name: String) -> Float32:
         var i = self._action_index(action_name)
@@ -935,6 +1057,7 @@ struct InputMap(Resource, Copyable, Movable):
                 out += ', "dz_out": ' + Self._fmt_f(b.curve.outer_deadzone)
                 out += ', "exp": ' + Self._fmt_f(b.curve.exponent)
                 out += ', "sens": ' + Self._fmt_f(b.curve.sensitivity)
+                out += ', "pad_slot": ' + String(b.pad_slot)
                 out += "}"
             out += "]}"
         out += "]}"
@@ -998,7 +1121,8 @@ struct InputMap(Resource, Copyable, Movable):
                         exp_v if isfinite(exp_v) else Float32(1.0),
                         sens_v if isfinite(sens_v) else Float32(1.0),
                     )
-                    ctx.bindings.append(InputBinding(act, sk, cd, md, sx, sy, cs, curve))
+                    var pslot = doc.integer(doc.object_get(bo, "pad_slot"), -1)
+                    ctx.bindings.append(InputBinding(act, sk, cd, md, sx, sy, cs, curve, -1, pslot))
             self.add_context(ctx^)
 
         if stk_arr >= 0:

@@ -1173,6 +1173,15 @@ gpu_present() {
 }
 
 run_v5_suites() {
+    local req_suite
+    for req_suite in \
+        test_flint_v5_formframe_pipeline \
+        test_flint_v5_direct3d_v3; do
+        if [[ ! -x "${ROOT}/build/v5/${req_suite}" ]]; then
+            echo "[Flint] ERROR: required v5 cutover suite build/v5/${req_suite} missing" >&2
+            return 1
+        fi
+    done
     local v5_bin
     for v5_bin in "${ROOT}"/build/v5/test_flint_v5_*; do
         [[ -x "$v5_bin" ]] || continue
@@ -2040,7 +2049,9 @@ cmd_gate() {
         test_flint_v5_bet_i_studio_decks \
         test_flint_v5_bet_j_2dgs_diff_gpu \
         test_flint_v5_bet_k_webgpu_cinema \
-        test_flint_v5_bet_l_cinderfall_pkg; do
+        test_flint_v5_bet_l_cinderfall_pkg \
+        test_flint_v5_formframe_pipeline \
+        test_flint_v5_direct3d_v3; do
         [[ -x "${ROOT}/build/v5/${w2_suite}" ]] || { echo "[Flint Gate] ERROR: Live-Runtime suite build/v5/${w2_suite} missing from cmd_build all" >&2; return 1; }
     done
     [[ -x "${ROOT}/build/flint-cinderfall" ]] || { echo "[Flint Gate] ERROR: build/flint-cinderfall was not built" >&2; return 1; }
@@ -3866,11 +3877,13 @@ case "$subcmd" in
         echo "Usage: bash tools/flint.sh <command>"
         ;;
     *)
+        echo "[Flint] ERROR: Unknown subcommand '${subcmd}'." >&2
         if command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT}/tools/flint_cli.py" ]]; then
-            python3 "${ROOT}/tools/flint_cli.py" help --format flint-sh
-            exit 0
+            python3 "${ROOT}/tools/flint_cli.py" help --format flint-sh >&2
+        else
+            echo "Flint Engine v5 CLI (Pure Mojo 1.2)" >&2
+            echo "Usage: bash tools/flint.sh <command>" >&2
         fi
-        echo "Flint Engine v5 CLI (Pure Mojo 1.2)"
-        echo "Usage: bash tools/flint.sh <command>"
+        exit 2
         ;;
 esac

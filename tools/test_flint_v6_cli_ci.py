@@ -486,11 +486,62 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         self.assertNotIn("skipped Mojo compile step", ci_yml)
         self.assertIn("refusing silent skip", ci_yml)
 
-        # 4. ci.sh --pr-fast wires impacted_core_suites, gate_verify.mojo, and real Lavapipe FLIP candidate rendering
+        # 4. ci.sh --pr-fast wires impacted_core_suites, gate_verify.mojo, real Lavapipe FLIP candidate rendering,
+        #    validates pr_fast_spark.png, and removes the stale build/flint-studio `|| true` bypass
         self.assertIn("impacted_core_suites", ci_text)
         self.assertIn("impacted_studio_suites", ci_text)
         self.assertIn("gate_verify.mojo", ci_text)
         self.assertIn("pr_fast_spark.png", ci_text)
+        self.assertNotIn("build studio > \"$LOG_DIR/build_flint_studio.log\" 2>&1 || true", ci_text)
+
+        # 5. flint.sh exits non-zero on unknown subcommands and gates formframe + direct3d_v3 cutover suites
+        self.assertIn("test_flint_v5_formframe_pipeline", flint_sh_text)
+        self.assertIn("test_flint_v5_direct3d_v3", flint_sh_text)
+        unk = subprocess.run(
+            ["bash", str(TOOLS / "flint.sh"), "definitely-not-a-real-subcommand"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(unk.returncode, 0, "Unknown flint.sh subcommand MUST exit non-zero")
+
+        # 6. macos-smoke & windows-smoke compile real engine modules (minimal_spark + JobPool + AudioServer)
+        self.assertIn("examples/minimal_spark/main.mojo", ci_yml)
+        self.assertIn("JobPool", ci_yml)
+        self.assertIn("AudioServer", ci_yml)
+
+        # 7. flint_cli._is_binary_fresh uses content-SHA256 `.deps.sha256` manifests instead of naive mtime
+        with tempfile.TemporaryDirectory(prefix="flint-cli-sha-fresh-") as td:
+            base = Path(td)
+            (base / "src" / "flint").mkdir(parents=True)
+            (base / "tests").mkdir(parents=True)
+            dep = base / "src" / "flint" / "dep_mod.mojo"
+            dep.write_text("comptime X: Int = 1\n", encoding="utf-8")
+            entry = base / "tests" / "entry.mojo"
+            entry.write_text("from flint.dep_mod import X\ndef main():\n    _ = X\n", encoding="utf-8")
+            out_bin = base / "entry_bin"
+            out_bin.write_bytes(b"ELF")
+            os.chmod(out_bin, 0o755)
+            env = os.environ.copy()
+            Path(f"{out_bin}.opt").write_text(flint_cli._compute_opt_tag("-O1", env, base) + "\n", encoding="utf-8")
+            flint_import_graph.write_hash_manifest(entry, out_bin, [base / "src", base / "tests"], root=base)
+            now = time.time()
+            # Bump source mtimes far ahead of binary without changing content -> SHA-256 manifest keeps it fresh!
+            os.utime(out_bin, (now - 50, now - 50))
+            os.utime(dep, (now + 50, now + 50))
+            os.utime(entry, (now + 50, now + 50))
+            self.assertTrue(
+                flint_cli._is_binary_fresh(entry, out_bin, "-O1", env, now + 50, now + 50, False, base),
+                "flint_cli._is_binary_fresh must trust .deps.sha256 over newer mtime with identical content",
+            )
+            # Mutate content with an OLD mtime -> SHA-256 manifest MUST invalidate!
+            dep.write_text("comptime X: Int = 2\n", encoding="utf-8")
+            os.utime(dep, (now - 500, now - 500))
+            self.assertFalse(
+                flint_cli._is_binary_fresh(entry, out_bin, "-O1", env, now - 500, now - 500, False, base),
+                "flint_cli._is_binary_fresh must invalidate on content change even with older mtime",
+            )
 
     def test_unified_command_registry_and_transitive_flint_pkg(self):
         import flint_pkg
@@ -546,8 +597,21 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
             self.assertTrue(flint_pkg.semver_satisfies("1.2.3", ">=1.2.0"))
             self.assertFalse(flint_pkg.semver_satisfies("1.1.9", "^1.2.0"))
 
+            # pkg_update() refreshes transitive dependencies & register_installed_kit_plugins() emits Mojo hook
+            (leaf_dir / "__init__.mojo").write_text("comptime LEAF_VAL: Int = 99\n", encoding="utf-8")
+            up = flint_pkg.pkg_update(proj_dir, "mid_kit")
+            self.assertTrue(up["ok"])
+            self.assertIn("mid_kit", up["updated"])
+            reg = flint_pkg.register_installed_kit_plugins(proj_dir)
+            self.assertTrue(reg["ok"])
+            self.assertGreaterEqual(reg["plugin_count"], 2)
+            reg_src = Path(reg["registry_mojo"]).read_text(encoding="utf-8")
+            self.assertIn("def register_installed_kit_plugins(", reg_src)
+            self.assertIn("mid_kit", reg_src)
+            self.assertIn("leaf_kit", reg_src)
+
     def test_scaffolded_templates_compile_and_smoke_run(self):
-        mojo_bin, _ = flint_cli._resolve_mojo_env(ROOT)
+        mojo_bin, mojo_env = flint_cli._resolve_mojo_env(ROOT)
         if not mojo_bin:
             self.skipTest("Mojo toolchain not installed in this environment")
 
@@ -583,6 +647,44 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(mp_res.returncode, 0, f"multiplayer-sandbox compile+smoke failed:\n{mp_res.stdout}\n{mp_res.stderr}")
+
+            # 3 & 4. Scaffold and compile-smoke (-O1 --Werror) `sketch` and `web-interactive` templates
+            for tmpl in ("sketch", "web-interactive"):
+                tproj = base / f"smoke_{tmpl.replace('-', '_')}"
+                flint_cli.scaffold_project(tproj, template=tmpl, sdk_root=ROOT)
+                entry = tproj / "main.mojo"
+                self.assertTrue(entry.is_file(), f"Missing main.mojo in {tmpl}")
+                out_bin = tproj / "build" / f"smoke_{tmpl}"
+                out_bin.parent.mkdir(parents=True, exist_ok=True)
+                cres = subprocess.run(
+                    [
+                        mojo_bin, "build", str(entry),
+                        "-I", str(ROOT / "src"),
+                        "-I", str(tproj),
+                        "-O1", "--fp-mode", "contract=off", "--Werror",
+                        "-o", str(out_bin),
+                    ],
+                    cwd=str(ROOT),
+                    env=mojo_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(cres.returncode, 0, f"{tmpl} compile-smoke failed:\n{cres.stdout}\n{cres.stderr}")
+                self.assertTrue(out_bin.is_file())
+
+            # 5. Scaffold, compile (-O1 --Werror), and run `studio-game` headless smoke
+            studio_proj = base / "smoke_studio_game"
+            flint_cli.scaffold_project(studio_proj, template="studio-game", sdk_root=ROOT)
+            sg_res = subprocess.run(
+                [sys.executable, str(TOOLS / "flint_cli.py"), "run", "--fast", "--project", str(studio_proj), "--", "--headless-smoke"],
+                cwd=str(ROOT),
+                env=mp_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(sg_res.returncode, 0, f"studio-game compile+smoke failed:\n{sg_res.stdout}\n{sg_res.stderr}")
 
 
 if __name__ == "__main__":
