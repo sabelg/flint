@@ -1362,6 +1362,7 @@ def bake_maps(
     var cage = max(Float32(0.01), cfg.cage_distance)
 
     # Rasterize every low-poly UV triangle into texel space
+    var low_has_tan = len(low.tangents) >= low.vertex_count() * 4
     for f in range(low_fc):
         var i0 = low.indices[f * 3]
         var i1 = low.indices[f * 3 + 1]
@@ -1377,18 +1378,25 @@ def bake_maps(
         var n1 = Vec3(low.normals[i1 * 3], low.normals[i1 * 3 + 1], low.normals[i1 * 3 + 2]).normalized() if low_has_n else fn_low
         var n2 = Vec3(low.normals[i2 * 3], low.normals[i2 * 3 + 1], low.normals[i2 * 3 + 2]).normalized() if low_has_n else fn_low
 
-        # Per-triangle tangent & bitangent basis from UV derivatives
+        # Per-vertex MikkTSpace tangents + handedness `w` (or UV-derivative fallback)
         var dp1 = p1 - p0
         var dp2 = p2 - p0
         var duv1 = uv1 - uv0
         var duv2 = uv2 - uv0
         var det_uv = duv1.x * duv2.y - duv2.x * duv1.y
         var tri_t: Vec3
+        var tri_w = Float32(-1.0) if det_uv < Float32(0.0) else Float32(1.0)
         if abs(det_uv) > Float32(1.0e-7):
             var inv_d = Float32(1.0) / det_uv
             tri_t = ((dp1 * duv2.y - dp2 * duv1.y) * inv_d).normalized()
         else:
             tri_t = _hemi_basis(fn_low)[0]
+        var tv0 = Vec3(low.tangents[i0 * 4], low.tangents[i0 * 4 + 1], low.tangents[i0 * 4 + 2]) if low_has_tan else tri_t
+        var tv1 = Vec3(low.tangents[i1 * 4], low.tangents[i1 * 4 + 1], low.tangents[i1 * 4 + 2]) if low_has_tan else tri_t
+        var tv2 = Vec3(low.tangents[i2 * 4], low.tangents[i2 * 4 + 1], low.tangents[i2 * 4 + 2]) if low_has_tan else tri_t
+        var tw0 = low.tangents[i0 * 4 + 3] if low_has_tan else tri_w
+        var tw1 = low.tangents[i1 * 4 + 3] if low_has_tan else tri_w
+        var tw2 = low.tangents[i2 * 4 + 3] if low_has_tan else tri_w
 
         var x0 = uv0.x * Float32(sz)
         var y0 = uv0.y * Float32(sz)
@@ -1422,11 +1430,15 @@ def bake_maps(
 
                 var lp = p0 * w0 + p1 * w1 + p2 * w2
                 var ln = (n0 * w0 + n1 * w1 + n2 * w2).normalized()
-                # Gram-Schmidt orthonormal tangent frame at texel
-                var t_vec = (tri_t - ln * ln.dot(tri_t)).normalized()
+                # Gram-Schmidt orthonormal MikkTSpace tangent frame honoring handedness `w`
+                var t_interp = (tv0 * w0 + tv1 * w1 + tv2 * w2) if low_has_tan else tri_t
+                var t_vec = (t_interp - ln * ln.dot(t_interp)).normalized()
+                if t_vec.length_squared() < Float32(0.1):
+                    t_vec = (tri_t - ln * ln.dot(tri_t)).normalized()
                 if t_vec.length_squared() < Float32(0.1):
                     t_vec = _hemi_basis(ln)[0]
-                var b_vec = ln.cross(t_vec).normalized()
+                var sign_w = Float32(-1.0) if (tw0 * w0 + tw1 * w1 + tw2 * w2) < Float32(0.0) else Float32(1.0)
+                var b_vec = (ln.cross(t_vec) * sign_w).normalized()
 
                 # Ray-cage probe from lp + ln*cage inward along -ln via unified `_BakeBvh`
                 var ray_orig = lp + ln * cage

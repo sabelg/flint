@@ -1777,11 +1777,25 @@ struct FlpkV3MappedArchive(Movable):
 # 7. `CookedMeshSlabHeader` (`AaaGeometryPool`), Texture Mip Slabs & `Bvh8` Slab
 # ============================================================================
 
+comptime COOKED_MESH_SLAB_VERSION: UInt16 = 2
+comptime COOKED_MESH_SLAB_MIN_READER: UInt16 = 1
+comptime COOKED_TEX_SLAB_VERSION: UInt16 = 2
+comptime COOKED_TEX_SLAB_MIN_READER: UInt16 = 1
+comptime COOKED_BVH8_SLAB_VERSION: UInt16 = 2
+comptime COOKED_BVH8_SLAB_MIN_READER: UInt16 = 1
+comptime COOKED_AUD_SLAB_VERSION: UInt16 = 2
+comptime COOKED_AUD_SLAB_MIN_READER: UInt16 = 1
+comptime COOKED_RIG_SLAB_VERSION: UInt16 = 2
+comptime COOKED_RIG_SLAB_MIN_READER: UInt16 = 1
+
+
 @fieldwise_init
 struct CookedMeshSlabHeader(Copyable, ImplicitlyCopyable, Movable):
-    """64-byte header for pre-built `AaaGeometryPool` slabs (`vertex_words`, `index_words`, `meshlet_words` + QEM `LOD0..3`)."""
+    """64-byte header for pre-built `AaaGeometryPool` slabs (`vertex_words`, `index_words`, `meshlet_words` + QEM `LOD0..3`)
+    with `(version, min_reader_version)` packed into `[4..8]`."""
     var magic: UInt32
-    var version: UInt32
+    var version: UInt16
+    var min_reader_version: UInt16
     var mesh_count: UInt32
     var meshlet_cluster_count: UInt32
     var vertex_word_count: UInt32
@@ -1797,7 +1811,8 @@ struct CookedMeshSlabHeader(Copyable, ImplicitlyCopyable, Movable):
 
     def __init__(out self):
         self.magic = COOKED_MESH_SLAB_MAGIC
-        self.version = 1
+        self.version = COOKED_MESH_SLAB_VERSION
+        self.min_reader_version = COOKED_MESH_SLAB_MIN_READER
         self.mesh_count = 0
         self.meshlet_cluster_count = 0
         self.vertex_word_count = 0
@@ -1812,7 +1827,11 @@ struct CookedMeshSlabHeader(Copyable, ImplicitlyCopyable, Movable):
         self.reserved1 = 0
 
 
-def encode_cooked_mesh_slab(pool: AaaGeometryPool) -> List[UInt8]:
+def encode_cooked_mesh_slab(
+    pool: AaaGeometryPool,
+    version: UInt16 = COOKED_MESH_SLAB_VERSION,
+    min_reader_version: UInt16 = COOKED_MESH_SLAB_MIN_READER,
+) -> List[UInt8]:
     """Serializes a pre-cooked `AaaGeometryPool` (`LOD 0..3` QEM meshlets + GPU SSBO words) into an aligned binary slab."""
     var max_lods = 1
     var cx = Float32(0.0); var cy = Float32(0.0); var cz = Float32(0.0); var rad = Float32(0.0)
@@ -1834,7 +1853,8 @@ def encode_cooked_mesh_slab(pool: AaaGeometryPool) -> List[UInt8]:
     var out = List[UInt8](capacity=est)
     # 64-byte CookedMeshSlabHeader
     _put_u32_le(out, COOKED_MESH_SLAB_MAGIC)
-    _put_u32_le(out, 1)
+    _put_u16_le(out, version)
+    _put_u16_le(out, min_reader_version)
     _put_u32_le(out, UInt32(len(pool.meshes)))
     _put_u32_le(out, UInt32(len(pool.meshlets)))
     _put_u32_le(out, UInt32(len(pool.vertex_words)))
@@ -1905,8 +1925,14 @@ def decode_cooked_mesh_slab_ptr_into(
     if addr == 0 or size < 64:
         return (False, hdr)
     hdr.magic = _ptr_u32(addr, 0)
-    hdr.version = _ptr_u32(addr, 4)
-    if hdr.magic != COOKED_MESH_SLAB_MAGIC or hdr.version != 1:
+    hdr.version = _ptr_u16(addr, 4)
+    var raw_min_rv = _ptr_u16(addr, 6)
+    hdr.min_reader_version = raw_min_rv if raw_min_rv > 0 else UInt16(1)
+    if (
+        hdr.magic != COOKED_MESH_SLAB_MAGIC
+        or hdr.version == 0
+        or hdr.min_reader_version > COOKED_MESH_SLAB_VERSION
+    ):
         return (False, hdr)
     hdr.mesh_count = _ptr_u32(addr, 8)
     hdr.meshlet_cluster_count = _ptr_u32(addr, 12)
@@ -2043,15 +2069,16 @@ def decode_cooked_mesh_slab(data: List[UInt8]) -> Tuple[Bool, CookedMeshSlabHead
 
 @fieldwise_init
 struct CookedTextureTailHeader(Copyable, Movable):
-    """Header stored in `sub_id = 0` texture tail chunk alongside packed tail mip bytes."""
+    """Header stored in `sub_id = 0` texture tail chunk alongside packed tail mip bytes,
+    carrying `(version, min_reader_version)` in bytes `[17..20]`."""
     var magic: UInt32
     var width: UInt32
     var height: UInt32
     var mip_count: UInt16
     var tail_first_mip: UInt16
     var tex_format: UInt8
-    var pad0: UInt8
-    var pad1: UInt16
+    var version: UInt8
+    var min_reader_version: UInt16
     var mip_sizes: Array[UInt32, 16]
 
     def __init__(out self):
@@ -2061,8 +2088,8 @@ struct CookedTextureTailHeader(Copyable, Movable):
         self.mip_count = 0
         self.tail_first_mip = 0
         self.tex_format = TEX_FMT_BC7_SRGB
-        self.pad0 = 0
-        self.pad1 = 0
+        self.version = UInt8(COOKED_TEX_SLAB_VERSION)
+        self.min_reader_version = COOKED_TEX_SLAB_MIN_READER
         self.mip_sizes = Array[UInt32, 16](fill=0)
 
 
@@ -2072,6 +2099,8 @@ def encode_texture_tail_slab(
     tex_format: UInt8,
     tail_first_mip: Int,
     all_mips: List[List[UInt8]],
+    version: UInt16 = COOKED_TEX_SLAB_VERSION,
+    min_reader_version: UInt16 = COOKED_TEX_SLAB_MIN_READER,
 ) -> List[UInt8]:
     var mcnt = min(16, len(all_mips))
     var tf = max(0, min(max(0, mcnt - 1), tail_first_mip))
@@ -2082,8 +2111,8 @@ def encode_texture_tail_slab(
     _put_u16_le(out, UInt16(mcnt))
     _put_u16_le(out, UInt16(tf))
     out.append(tex_format)
-    out.append(0)
-    _put_u16_le(out, 0)
+    out.append(UInt8(min(255, Int(version))))
+    _put_u16_le(out, min_reader_version)
     for m in range(16):
         var sz = len(all_mips[m]) if m < mcnt else 0
         _put_u32_le(out, UInt32(sz))
@@ -2107,6 +2136,13 @@ def decode_texture_tail_slab(data: List[UInt8]) -> Tuple[Bool, CookedTextureTail
     hdr.mip_count = _ptr_u16(addr, 12)
     hdr.tail_first_mip = _ptr_u16(addr, 14)
     hdr.tex_format = _ptr_u8(addr, 16)
+    var raw_ver = _ptr_u8(addr, 17)
+    var raw_min_rv = _ptr_u16(addr, 18)
+    hdr.version = raw_ver if raw_ver > 0 else UInt8(1)
+    hdr.min_reader_version = raw_min_rv if raw_min_rv > 0 else UInt16(1)
+    if hdr.min_reader_version > COOKED_TEX_SLAB_VERSION:
+        _ = len(data)
+        return (False, hdr^, mips^)
     for m in range(16):
         hdr.mip_sizes[m] = _ptr_u32(addr, 20 + m * 4)
     var mcnt = Int(hdr.mip_count)
@@ -2129,12 +2165,18 @@ def decode_texture_tail_slab(data: List[UInt8]) -> Tuple[Bool, CookedTextureTail
     return (True, hdr^, mips^)
 
 
-def encode_bvh8_collider_slab(col: Bvh8MeshCollider) -> List[UInt8]:
-    """Serializes pre-built `Bvh8MeshCollider` (`sub_id = 16`) for zero-SAH-rebuild static mesh loading."""
+def encode_bvh8_collider_slab(
+    col: Bvh8MeshCollider,
+    version: UInt16 = COOKED_BVH8_SLAB_VERSION,
+    min_reader_version: UInt16 = COOKED_BVH8_SLAB_MIN_READER,
+) -> List[UInt8]:
+    """Serializes pre-built `Bvh8MeshCollider` (`sub_id = 16`) with `(version, min_reader_version)` header."""
     var n_tri = len(col.triangles)
     var n_nodes = len(col.nodes)
-    var out = List[UInt8](capacity=16 + n_tri * 52 + n_nodes * 256)
+    var out = List[UInt8](capacity=20 + n_tri * 52 + n_nodes * 256)
     _put_u32_le(out, COOKED_BVH8_SLAB_MAGIC)
+    _put_u16_le(out, version)
+    _put_u16_le(out, min_reader_version)
     _put_u32_le(out, UInt32(n_tri))
     _put_u32_le(out, UInt32(n_nodes))
     _put_u32_le(out, bitcast[DType.uint32](Int32(col.root_node)))
@@ -2165,22 +2207,27 @@ def encode_bvh8_collider_slab(col: Bvh8MeshCollider) -> List[UInt8]:
 
 def decode_bvh8_collider_slab(data: List[UInt8]) -> Tuple[Bool, Bvh8MeshCollider]:
     var col = Bvh8MeshCollider()
-    if len(data) < 16:
+    if len(data) < 20:
         return (False, col^)
     var addr = address_of(data)
     if _ptr_u32(addr, 0) != COOKED_BVH8_SLAB_MAGIC:
         return (False, col^)
-    var n_tri_u64 = UInt64(_ptr_u32(addr, 4))
-    var n_nodes_u64 = UInt64(_ptr_u32(addr, 8))
-    col.root_node = Int(bitcast[DType.int32](_ptr_u32(addr, 12)))
+    var ver = _ptr_u16(addr, 4)
+    var min_rv = _ptr_u16(addr, 6)
+    if ver == 0 or min_rv == 0 or min_rv > COOKED_BVH8_SLAB_VERSION:
+        _ = len(data)
+        return (False, col^)
+    var n_tri_u64 = UInt64(_ptr_u32(addr, 8))
+    var n_nodes_u64 = UInt64(_ptr_u32(addr, 12))
+    col.root_node = Int(bitcast[DType.int32](_ptr_u32(addr, 16)))
     if n_tri_u64 > 16_777_216 or n_nodes_u64 > 16_777_216:
         return (False, col^)
-    var needed_bvh = UInt64(16) + n_tri_u64 * 52 + n_nodes_u64 * 256
+    var needed_bvh = UInt64(20) + n_tri_u64 * 52 + n_nodes_u64 * 256
     if needed_bvh > UInt64(len(data)):
         return (False, col^)
     var n_tri = Int(n_tri_u64)
     var n_nodes = Int(n_nodes_u64)
-    var cur = 16
+    var cur = 20
     col.triangles.reserve(n_tri)
     for _ in range(n_tri):
         var v0 = Vec3(float32_from_bits(_ptr_u32(addr, cur)), float32_from_bits(_ptr_u32(addr, cur + 4)), float32_from_bits(_ptr_u32(addr, cur + 8))); cur += 12
@@ -2273,9 +2320,17 @@ def encode_audio_page_hashes(data: List[UInt8]) -> List[UInt8]:
     return out^
 
 
-def encode_audio_pcm_slab(channels: Int, sample_rate: Int, samples: List[Int16]) -> List[UInt8]:
-    var out = List[UInt8](capacity=16 + len(samples) * 2)
+def encode_audio_pcm_slab(
+    channels: Int,
+    sample_rate: Int,
+    samples: List[Int16],
+    version: UInt16 = COOKED_AUD_SLAB_VERSION,
+    min_reader_version: UInt16 = COOKED_AUD_SLAB_MIN_READER,
+) -> List[UInt8]:
+    var out = List[UInt8](capacity=20 + len(samples) * 2)
     _put_u32_le(out, COOKED_AUD_SLAB_MAGIC)
+    _put_u16_le(out, version)
+    _put_u16_le(out, min_reader_version)
     _put_u32_le(out, UInt32(max(1, channels)))
     _put_u32_le(out, UInt32(max(1, sample_rate)))
     _put_u32_le(out, UInt32(len(samples)))
@@ -2286,14 +2341,19 @@ def encode_audio_pcm_slab(channels: Int, sample_rate: Int, samples: List[Int16])
 
 
 def decode_audio_pcm_slab(data: List[UInt8]) -> Tuple[Bool, Int, Int, List[Int16]]:
-    if len(data) < 16:
+    if len(data) < 20:
         return (False, 0, 0, List[Int16]())
     var addr = address_of(data)
     if _ptr_u32(addr, 0) != COOKED_AUD_SLAB_MAGIC:
         return (False, 0, 0, List[Int16]())
-    var ch = Int(_ptr_u32(addr, 4))
-    var sr = Int(_ptr_u32(addr, 8))
-    var cnt_u64 = UInt64(_ptr_u32(addr, 12))
+    var ver = _ptr_u16(addr, 4)
+    var min_rv = _ptr_u16(addr, 6)
+    if ver == 0 or min_rv == 0 or min_rv > COOKED_AUD_SLAB_VERSION:
+        _ = len(data)
+        return (False, 0, 0, List[Int16]())
+    var ch = Int(_ptr_u32(addr, 8))
+    var sr = Int(_ptr_u32(addr, 12))
+    var cnt_u64 = UInt64(_ptr_u32(addr, 16))
     if (
         ch <= 0
         or ch > 8
@@ -2301,7 +2361,7 @@ def decode_audio_pcm_slab(data: List[UInt8]) -> Tuple[Bool, Int, Int, List[Int16
         or sr > 768_000
         or cnt_u64 == 0
         or cnt_u64 > 536_870_912
-        or UInt64(16) + cnt_u64 * 2 > UInt64(len(data))
+        or UInt64(20) + cnt_u64 * 2 > UInt64(len(data))
     ):
         return (False, 0, 0, List[Int16]())
     var cnt = Int(cnt_u64)
@@ -2309,14 +2369,19 @@ def decode_audio_pcm_slab(data: List[UInt8]) -> Tuple[Bool, Int, Int, List[Int16
         return (False, 0, 0, List[Int16]())
     var pcm = List[Int16](capacity=cnt)
     for i in range(cnt):
-        var u = _ptr_u16(addr, 16 + i * 2)
+        var u = _ptr_u16(addr, 20 + i * 2)
         pcm.append(Int16(u))
     _ = len(data)
     return (True, ch, sr, pcm^)
 
 
-def encode_cooked_rig_slab(rig_bytes: List[UInt8]) -> List[UInt8]:
-    """Wraps or validates a `'FRIG'` (`COOKED_RIG_SLAB_MAGIC`) binary rig slab (`sub_id = 17`)."""
+def encode_cooked_rig_slab(
+    rig_bytes: List[UInt8],
+    version: UInt16 = COOKED_RIG_SLAB_VERSION,
+    min_reader_version: UInt16 = COOKED_RIG_SLAB_MIN_READER,
+) -> List[UInt8]:
+    """Wraps or validates a `'FRIG'` (`COOKED_RIG_SLAB_MAGIC`) binary rig slab (`sub_id = 17`)
+    with `(version, min_reader_version)` packed into `[4..8]`."""
     if len(rig_bytes) >= 12:
         var addr = address_of(rig_bytes)
         var magic = _ptr_u32(addr, 0)
@@ -2325,7 +2390,8 @@ def encode_cooked_rig_slab(rig_bytes: List[UInt8]) -> List[UInt8]:
             return rig_bytes.copy()
     var out = List[UInt8](capacity=12 + len(rig_bytes))
     _put_u32_le(out, COOKED_RIG_SLAB_MAGIC)
-    _put_u32_le(out, UInt32(1))
+    _put_u16_le(out, version)
+    _put_u16_le(out, min_reader_version)
     _put_u32_le(out, UInt32(len(rig_bytes)))
     for b in rig_bytes:
         out.append(b)
@@ -2338,9 +2404,17 @@ def decode_cooked_rig_slab(data: List[UInt8]) -> Tuple[Bool, List[UInt8]]:
         return (False, List[UInt8]())
     var addr = address_of(data)
     var magic = _ptr_u32(addr, 0)
-    var ver = _ptr_u32(addr, 4)
+    var ver = _ptr_u16(addr, 4)
+    var raw_min_rv = _ptr_u16(addr, 6)
+    var min_rv = raw_min_rv if raw_min_rv > 0 else UInt16(1)
     var plen = Int(_ptr_u32(addr, 8))
     _ = len(data)
-    if magic != COOKED_RIG_SLAB_MAGIC or ver < 1 or plen < 0 or 12 + plen > len(data):
+    if (
+        magic != COOKED_RIG_SLAB_MAGIC
+        or ver == 0
+        or min_rv > COOKED_RIG_SLAB_VERSION
+        or plen < 0
+        or 12 + plen > len(data)
+    ):
         return (False, List[UInt8]())
     return (True, data.copy())

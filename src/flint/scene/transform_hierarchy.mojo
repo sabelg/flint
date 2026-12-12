@@ -27,8 +27,10 @@ from flint.ecs.world import (
     Entity,
     NULL_ENTITY,
     Component,
+    ComponentBitSet,
     BitSet256,
     ChunkView,
+    QueryCache,
     QueryState,
     ParallelCommands,
     STORAGE_TABLE,
@@ -826,7 +828,7 @@ def _copy_gt_to_prev_chunk(view: ChunkView, _worker_id: Int, _ctx: Int):
 
 def snapshot_prev_global_transforms(mut world: World, mut pool: JobPool):
     """Copies current `GlobalTransform` into `PrevGlobalTransform` in parallel prior to a fixed tick
-    via zero-indirect-call `QueryState` + `par_for_each_chunk`."""
+    via `World.query_cache` (`QueryCache`) + `par_for_each_chunk`."""
     var tid_gt = world.component_id[GlobalTransform]()
     var tid_prev = world.component_id[PrevGlobalTransform]()
     if tid_gt < 0 or tid_prev < 0:
@@ -834,9 +836,25 @@ def snapshot_prev_global_transforms(mut world: World, mut pool: JobPool):
     var req = List[Int](capacity=2)
     req.append(tid_gt)
     req.append(tid_prev)
-    var qs = QueryState(req)
+    _ = world.par_for_each_cached_chunk[_copy_gt_to_prev_chunk](
+        req, ComponentBitSet(), pool, 0, BitSet256().with_bit(tid_prev)
+    )
+
+
+def snapshot_prev_global_transforms_cached(
+    mut world: World, mut pool: JobPool, mut cache: QueryCache
+):
+    """Copies current `GlobalTransform` into `PrevGlobalTransform` using an explicit `QueryCache` resource."""
+    var tid_gt = world.component_id[GlobalTransform]()
+    var tid_prev = world.component_id[PrevGlobalTransform]()
+    if tid_gt < 0 or tid_prev < 0:
+        return
+    var req = List[Int](capacity=2)
+    req.append(tid_gt)
+    req.append(tid_prev)
+    var qidx = cache.get_or_create_index(req)
     _ = world.par_for_each_chunk[_copy_gt_to_prev_chunk](
-        qs, pool, 0, BitSet256().with_bit(tid_prev)
+        cache.entries[qidx], pool, 0, BitSet256().with_bit(tid_prev)
     )
 
 
@@ -1149,12 +1167,20 @@ def interpolate_entity_transform(world: World, entity: Entity, alpha: Float32) -
 
 def _sys_snapshot_prev_transforms(
     world_ptr: Pointer[World, MutAnyOrigin],
-    _res_ptr: Pointer[Resources, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
     pool_ptr: Pointer[JobPool, MutAnyOrigin],
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
-    snapshot_prev_global_transforms(world_ptr[unsafe_offset=0], pool_ptr[unsafe_offset=0])
+    var qc_opt = res_ptr[unsafe_offset=0].get_ptr_mut[QueryCache]()
+    if qc_opt:
+        snapshot_prev_global_transforms_cached(
+            world_ptr[unsafe_offset=0],
+            pool_ptr[unsafe_offset=0],
+            qc_opt.value()[unsafe_offset=0],
+        )
+    else:
+        snapshot_prev_global_transforms(world_ptr[unsafe_offset=0], pool_ptr[unsafe_offset=0])
 
 
 def _sys_propagate_transforms(
@@ -1205,6 +1231,8 @@ struct TransformPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         register_transform_components(app.world)
         if not app.resources.has[TransformPropagationCache]():
             app.insert_resource[TransformPropagationCache](TransformPropagationCache())
+        if not app.resources.has[QueryCache]():
+            app.insert_resource[QueryCache](QueryCache())
         var b_loc = app.world.bit_for[LocalTransform]()
         var b_gt = app.world.bit_for[GlobalTransform]()
         var b_prev = app.world.bit_for[PrevGlobalTransform]()
@@ -1214,6 +1242,8 @@ struct TransformPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         if self.snapshot_prev_in_fixed and not app.has_system(
             STAGE_FIXED_UPDATE, "flint.scene.snapshot_prev_transforms"
         ):
+            var snap_res_w = List[UInt64]()
+            snap_res_w.append(QueryCache.RESOURCE_ID)
             _ = app.add_system(
                 STAGE_FIXED_UPDATE,
                 "flint.scene.snapshot_prev_transforms",
@@ -1221,6 +1251,7 @@ struct TransformPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 reads=b_gt,
                 writes=b_prev,
                 exclusive=False,
+                res_writes=snap_res_w,
             )
 
         # Non-exclusive parallel propagation: defers missing GlobalTransform insertion via

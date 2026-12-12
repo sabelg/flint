@@ -237,6 +237,7 @@ struct AssetManifest(Copyable, Movable):
     var folder: String
     var blender_version: String
     var engine_format: Int
+    var min_reader_version: Int
     var skinning: Int  # package 3.4: 0 linear blend, 1 dual quaternions, 2 centers of rotation; -1 not said
     var source_hash: String
     var content_hash: String
@@ -268,6 +269,7 @@ struct AssetManifest(Copyable, Movable):
         self.folder = ""
         self.blender_version = ""
         self.engine_format = 0
+        self.min_reader_version = 1
         self.skinning = -1
         self.source_hash = ""
         self.content_hash = ""
@@ -352,11 +354,30 @@ def parse_manifest(data: List[UInt8]) -> AssetManifest:
     manifest.blender_version = document.text(document.object_get(root, "blender_version"))
     var fmt_node = document.object_get(root, "engine_format")
     manifest.engine_format = document.integer(fmt_node, 0)
-    if fmt_node < 0 or manifest.engine_format != ENGINE_FORMAT:
+    var min_rv_node = document.object_get(root, "min_reader_version")
+    var has_min_rv = min_rv_node >= 0
+    manifest.min_reader_version = (
+        document.integer(min_rv_node, 0) if has_min_rv else manifest.engine_format
+    )
+    if fmt_node < 0 or manifest.engine_format < 1:
         manifest.error = (
             "incompatible manifest engine_format: got "
             + String(manifest.engine_format)
             + ", expected "
+            + String(ENGINE_FORMAT)
+        )
+        return manifest^
+    if (
+        manifest.min_reader_version < 1
+        or manifest.min_reader_version > manifest.engine_format
+        or ENGINE_FORMAT < manifest.min_reader_version
+    ):
+        manifest.error = (
+            "incompatible manifest (engine_format="
+            + String(manifest.engine_format)
+            + ", min_reader_version="
+            + String(manifest.min_reader_version)
+            + "): reader supports <= "
             + String(ENGINE_FORMAT)
         )
         return manifest^

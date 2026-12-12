@@ -22,7 +22,10 @@ from std.math import abs, cos, sin, sqrt
 from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 
+from flint.app.engine_app import AppConfig, EngineApp
+from flint.assets.asset_plugin import AssetPlugin
 from flint.assets.asset_ref import AssetRef
+from flint.assets.hdr_image import decode_exr_fp16, encode_exr_fp16_ex
 from flint.assets.bc_compress import encode_bc7_rgba
 from flint.assets.cooker_v2 import (
     AssetDepGraph,
@@ -40,8 +43,15 @@ from flint.assets.flpk_v3 import ASSET_KIND_TEXTURE, decode_texture_tail_slab
 from flint.assets.flmat import FlmatAsset
 from flint.assets.geometry_kit import KitOptions, process_model
 from flint.assets.glb_native import (
+    GltfCamera,
+    GltfMaterialExtension,
+    GltfPunctualLight,
+    GltfSceneExtras,
     decode_meshopt_buffer_view,
     load_accessor,
+    meshopt_decode_filter_exponential,
+    meshopt_decode_filter_octahedral,
+    meshopt_decode_filter_quaternion,
     meshopt_decode_index_buffer,
     meshopt_decode_index_sequence,
     meshopt_decode_vertex_buffer,
@@ -51,6 +61,7 @@ from flint.assets.glb_native import (
     meshopt_encode_vertex_buffer_v1,
     parse_gltf_samplers,
     parse_native_glb,
+    parse_native_glb_with_extras,
     resolve_texture_samplers,
 )
 from flint.assets.glb_writer import (
@@ -76,12 +87,17 @@ from flint.assets.gltf_resources import embed_gltf, unsupported_required_extensi
 from flint.assets.json import parse_json
 from flint.assets.ktx2 import (
     DFD_MODEL_RGBSDA,
+    DFD_MODEL_UASTC,
+    KTX2_TARGET_ASTC_4X4,
     KTX2_TARGET_BC7,
+    KTX2_TARGET_ETC2,
     VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
     VK_FORMAT_BC7_UNORM,
     VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
     VK_FORMAT_R16G16B16A16_SFLOAT,
+    decode_ktx2,
     decode_ktx2_gpu,
+    decode_ktx2_gpu_with_pool,
     encode_ktx2_gpu,
 )
 from flint.assets.meshlet import (
@@ -1844,6 +1860,299 @@ def test_pillar8_v8_assets_meshlets_bake_usd_stl_unrender() raises:
     print("  [PASS] Pillar 8: Round 4 v8 async hot-reload/LRU, unified meshlets, BVH albedo/dilate/UV1, Crate v0.8.0/UsdShade/FBX OO/.flmat, STL/merge/attr/sym-printability, PBR/LSD/RANSAC-PnP/NBV")
 
 
+def _v9_make_uastc_mode8_solid_block(r: Int, g: Int, b: Int, a: Int) -> List[UInt8]:
+    """Builds a spec-compliant 16-byte UASTC Mode 8 (solid-color RGBA) 4x4 block (Khronos DFS §23)."""
+    # Mode 8 5-bit prefix = 0x17 (23), followed by R[5..12], G[13..20], B[21..28], A[29..36]
+    var lo: UInt64 = (
+        UInt64(0x17)
+        | (UInt64(r & 0xFF) << 5)
+        | (UInt64(g & 0xFF) << 13)
+        | (UInt64(b & 0xFF) << 21)
+        | (UInt64(a & 0xFF) << 29)
+    )
+    var blk = List[UInt8](length=16, fill=UInt8(0))
+    for i in range(8):
+        blk[i] = UInt8((lo >> UInt64(i * 8)) & UInt64(0xFF))
+    return blk^
+
+
+def test_pillar9_v9_cutover_asset_plugin_retopo_gltf_ktx2_exr() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#068) AssetPlugin attaches JobPool to AssetServer (no longer discarding pool_ptr) + dep_graph rescan/delete
+    var tmp_ap = "/tmp/flint_v9_asset_plugin_" + String(pid)
+    _ = make_dirs(tmp_ap)
+    var tex_a = tmp_ap + "/tex_a.ktx2"
+    var tex_b = tmp_ap + "/tex_b.ktx2"
+    var mat_p = tmp_ap + "/hero.flmat"
+    var dummy_bc7 = List[List[UInt8]]()
+    dummy_bc7.append(List[UInt8](length=16, fill=UInt8(0x5A)))
+    var kbytes = encode_ktx2_gpu(VK_FORMAT_BC7_UNORM, 4, 4, dummy_bc7)
+    assert_true(write_file_durable(tex_a, kbytes, sync=False))
+    assert_true(write_file_durable(tex_b, kbytes, sync=False))
+    var mat_bytes_a = List[UInt8]('{"base_color_texture":"tex_a.ktx2"}'.as_bytes())
+    assert_true(write_file_durable(mat_p, mat_bytes_a, sync=False))
+
+    var app = EngineApp(AppConfig(title="v9-asset-plugin", headless=True, worker_threads=2))
+    app.add_plugin(AssetPlugin(loose_root=tmp_ap, enable_watcher=True))
+    app.startup()
+    app.step_one_frame(Float32(1.0 / 60.0))
+    var srv_opt = app.resources.get_ptr_mut[AssetServer]()
+    assert_true(Bool(srv_opt))
+    ref srv = srv_opt.value()[unsafe_offset=0]
+    assert_true(srv.async_pool_addr != 0)
+    # Seed initial dependency graph edge hero.flmat -> tex_a.ktx2, then modify hero.flmat -> tex_b.ktx2
+    srv.dep_graph.scan_asset_dependencies(mat_p, "hero.flmat")
+    assert_equal(len(srv.dep_graph.dependents_of("tex_a.ktx2")), 1)
+    assert_equal(len(srv.dep_graph.dependents_of("tex_b.ktx2")), 0)
+    var mat_bytes_b = List[UInt8]('{"base_color_texture":"tex_b.ktx2"}'.as_bytes())
+    assert_true(write_file_durable(mat_p, mat_bytes_b, sync=False))
+    srv.watcher.pending_paths.append(mat_p)
+    srv.watcher.first_event_at = 0.0
+    srv.watcher.last_event_at = 0.0
+    _ = srv.tick(10.0)
+    assert_equal(len(srv.dep_graph.dependents_of("tex_a.ktx2")), 0)
+    assert_equal(len(srv.dep_graph.dependents_of("tex_b.ktx2")), 1)
+    # Delete hero.flmat and verify dep_graph clears its edges
+    _ = remove_file(mat_p)
+    srv.watcher.pending_deletes.append(mat_p)
+    srv.watcher.first_event_at = 0.0
+    srv.watcher.last_event_at = 0.0
+    _ = srv.tick(20.0)
+    assert_equal(len(srv.dep_graph.dependents_of("tex_b.ktx2")), 0)
+    app.shutdown()
+    _ = remove_file(tex_a); _ = remove_file(tex_b)
+
+    # 2. (#069) retopo_bake.bake_maps honors MikkTSpace handedness `w` & geometry_kit accepts "lightmap_uv"
+    var low_pos = NativeMesh()
+    low_pos.positions = [0.0, 0.0, 0.0,  1.0, 0.0, 0.0,  1.0, 1.0, 0.0,  0.0, 1.0, 0.0]
+    low_pos.normals = [0.0, 0.0, 1.0,  0.0, 0.0, 1.0,  0.0, 0.0, 1.0,  0.0, 0.0, 1.0]
+    low_pos.texcoords = [0.0, 0.0,  1.0, 0.0,  1.0, 1.0,  0.0, 1.0]
+    low_pos.tangents = [1.0, 0.0, 0.0, 1.0,  1.0, 0.0, 0.0, 1.0,  1.0, 0.0, 0.0, 1.0,  1.0, 0.0, 0.0, 1.0]
+    low_pos.indices = [0, 1, 2, 0, 2, 3]
+
+    var low_neg = low_pos.copy()
+    low_neg.tangents = [1.0, 0.0, 0.0, -1.0,  1.0, 0.0, 0.0, -1.0,  1.0, 0.0, 0.0, -1.0,  1.0, 0.0, 0.0, -1.0]
+
+    var high_tilt = low_pos.copy()
+    # High-poly normal tilted toward +Y (along bitangent B = w * (N x T))
+    var s2 = Float32(0.70710678)
+    high_tilt.normals = [0.0, s2, s2,  0.0, s2, s2,  0.0, s2, s2,  0.0, s2, s2]
+
+    var bcfg = BakeConfig()
+    bcfg.size = 16
+    bcfg.bake_ao = False
+    var bm_pos = bake_maps(high_tilt, low_pos, bcfg)
+    var bm_neg = bake_maps(high_tilt, low_neg, bcfg)
+    var ctr_off = (8 * 16 + 8) * 4
+    var ny_pos = Int(bm_pos.normal_rgba[ctr_off + 1])
+    var ny_neg = Int(bm_neg.normal_rgba[ctr_off + 1])
+    assert_true(ny_pos > 160 and ny_neg < 96)
+
+    # geometry_kit.process_model("lightmap_uv") must no longer be blocked at the entry guard
+    var lm_mdl = NativeModel()
+    lm_mdl.meshes.append(_make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0))
+    var lm_opts = KitOptions("lightmap_uv")
+    var lm_json = process_model(lm_mdl, lm_opts)
+    assert_true("lightmap_uv" in lm_json and not ("unsupported" in lm_json))
+    assert_equal(len(lm_mdl.meshes[0].texcoords1), lm_mdl.meshes[0].vertex_count() * 2)
+
+    # 3. (#064) glTF compress_meshopt=True + JOINTS_1/WEIGHTS_1 8-influence + KHR_materials_* + cameras[] + KHR_lights_punctual
+    var req_json_s = '{"extensionsRequired":["KHR_materials_transmission","KHR_materials_ior","KHR_materials_volume","KHR_materials_unlit","KHR_lights_punctual"]}'
+    var req_doc = parse_json(List[UInt8](req_json_s.as_bytes()))
+    assert_equal(unsupported_required_extension(req_doc), "")
+
+    var ext_mdl = NativeModel()
+    var sm = _make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    var nv_s = sm.vertex_count()
+    sm.joints = List[UInt16](length=nv_s * 4, fill=UInt16(0))
+    sm.weights = List[Float32](length=nv_s * 4, fill=Float32(0.15))
+    sm.joints_extra = List[UInt16](length=nv_s * 4, fill=UInt16(1))
+    sm.weights_extra = List[Float32](length=nv_s * 4, fill=Float32(0.10))
+    for vi in range(nv_s):
+        sm.joints[vi * 4 + 0] = UInt16(0); sm.joints[vi * 4 + 1] = UInt16(1)
+        sm.joints_extra[vi * 4 + 0] = UInt16(4); sm.joints_extra[vi * 4 + 1] = UInt16(5)
+    ext_mdl.meshes.append(sm^)
+
+    var extras = GltfSceneExtras()
+    extras.materials.append(
+        GltfMaterialExtension(
+            material_index=0,
+            transmission_factor=Float32(0.85),
+            ior=Float32(1.45),
+            has_ior=True,
+            volume_thickness=Float32(0.6),
+            volume_attenuation_distance=Float32(2.5),
+            volume_attenuation_color=Vec3(0.4, 0.8, 0.9),
+            has_volume=True,
+            unlit=True,
+        )
+    )
+    extras.cameras.append(GltfCamera("MainCam", -1, True, Float32(0.9), Float32(1.6), Float32(0.05), Float32(500.0)))
+    extras.cameras.append(GltfCamera("OrthoCam", -1, False, Float32(0.0), Float32(1.0), Float32(0.1), Float32(100.0), Float32(4.0), Float32(3.0)))
+    extras.lights.append(GltfPunctualLight("Sun", -1, "directional", Vec3(1.0, 0.95, 0.85), Float32(3.5), Float32(0.0)))
+    extras.lights.append(GltfPunctualLight("Spot", -1, "spot", Vec3(0.2, 0.6, 1.0), Float32(12.0), Float32(15.0), Float32(0.2), Float32(0.55)))
+
+    var glb_mopt = encode_native_glb(ext_mdl, compress_meshopt=True, scene_extras=extras)
+    assert_true(len(glb_mopt) > 20)
+    var parsed_res = parse_native_glb_with_extras(glb_mopt, "v9_mopt_extras.glb")
+    ref pm = parsed_res[0]
+    ref px = parsed_res[1]
+    assert_equal(len(pm.meshes), 1)
+    assert_equal(pm.meshes[0].vertex_count(), nv_s)
+    assert_equal(len(pm.meshes[0].joints_extra), nv_s * 4)
+    assert_equal(len(pm.meshes[0].weights_extra), nv_s * 4)
+    assert_equal(pm.meshes[0].joints_extra[0], UInt16(4))
+    assert_true(abs(pm.meshes[0].weights_extra[0] - Float32(0.10)) < Float32(1e-4))
+    assert_equal(len(px.materials), 1)
+    assert_true(abs(px.materials[0].transmission_factor - Float32(0.85)) < Float32(1e-3))
+    assert_true(px.materials[0].has_ior and abs(px.materials[0].ior - Float32(1.45)) < Float32(1e-3))
+    assert_true(px.materials[0].has_volume and abs(px.materials[0].volume_thickness - Float32(0.6)) < Float32(1e-3))
+    assert_true(px.materials[0].unlit)
+    assert_equal(len(px.cameras), 2)
+    assert_true(px.cameras[0].is_perspective and not px.cameras[1].is_perspective)
+    assert_true(abs(px.cameras[0].yfov - Float32(0.9)) < Float32(1e-3))
+    assert_true(abs(px.cameras[1].xmag - Float32(4.0)) < Float32(1e-3))
+    assert_equal(len(px.lights), 2)
+    assert_equal(px.lights[0].kind, "directional")
+    assert_equal(px.lights[1].kind, "spot")
+    assert_true(abs(px.lights[1].outer_cone_angle - Float32(0.55)) < Float32(1e-3))
+
+    # 4. (#064) All 3 meshopt post-filters (OCTAHEDRAL, QUATERNION, EXPONENTIAL) + TRIANGLE_STRIP & TRIANGLE_FAN
+    # 4a. OCTAHEDRAL 4-byte filter: (0, 0, 127, 0) -> unit +Z normal (0, 0, 127)
+    var oct4: List[UInt8] = [0, 0, 127, 1]
+    meshopt_decode_filter_octahedral(oct4, 1, 4)
+    assert_equal(Int(bitcast[DType.int8](oct4[0])), 0)
+    assert_equal(Int(bitcast[DType.int8](oct4[1])), 0)
+    assert_equal(Int(bitcast[DType.int8](oct4[2])), 127)
+    # 4b. QUATERNION 8-byte filter: qc=3 (w dropped), bits=12 -> (0,0,0) => identity quat (0, 0, 0, 32767)
+    var quat8: List[UInt8] = [0, 0, 0, 0, 0, 0, UInt8(((12 - 4) << 2) | 3), 0]
+    meshopt_decode_filter_quaternion(quat8, 1, 8)
+    var qw_i = Int(bitcast[DType.int16](UInt16(quat8[6]) | (UInt16(quat8[7]) << 8)))
+    assert_equal(qw_i, 32767)
+    # 4c. EXPONENTIAL filter: mant=3, exp=-1 => 3 * 0.5 = 1.5f
+    var exp_word: UInt32 = (UInt32(bitcast[DType.uint8](Int8(-1))) << 24) | UInt32(3)
+    var exp4: List[UInt8] = [
+        UInt8(exp_word & 0xFF),
+        UInt8((exp_word >> 8) & 0xFF),
+        UInt8((exp_word >> 16) & 0xFF),
+        UInt8((exp_word >> 24) & 0xFF),
+    ]
+    meshopt_decode_filter_exponential(exp4, 1, 4)
+    var exp_bits = UInt32(exp4[0]) | (UInt32(exp4[1]) << 8) | (UInt32(exp4[2]) << 16) | (UInt32(exp4[3]) << 24)
+    assert_true(abs(bitcast[DType.float32](exp_bits) - Float32(1.5)) < Float32(1e-5))
+
+    # 4d. TRIANGLE_STRIP (mode=5) & TRIANGLE_FAN (mode=6) decoding in parse_native_glb
+    var sf_bin = List[UInt8]()
+    var quad_v: List[Float32] = [0.0, 0.0, 0.0,  1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  1.0, 1.0, 0.0]
+    for i in range(len(quad_v)):
+        _r2_push_f32(sf_bin, quad_v[i])
+    var sf_idx_off = len(sf_bin)
+    for idx in [UInt32(0), UInt32(1), UInt32(2), UInt32(3)]:
+        _r2_push_u32(sf_bin, idx)
+    var sf_json = (
+        '{"asset":{"version":"2.0"},"buffers":[{"byteLength":' + String(len(sf_bin)) + '}],'
+        + '"bufferViews":['
+        + '{"buffer":0,"byteOffset":0,"byteLength":48},'
+        + '{"buffer":0,"byteOffset":' + String(sf_idx_off) + ',"byteLength":16}],'
+        + '"accessors":['
+        + '{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"},'
+        + '{"bufferView":1,"componentType":5125,"count":4,"type":"SCALAR"}],'
+        + '"meshes":['
+        + '{"name":"Strip","primitives":[{"attributes":{"POSITION":0},"indices":1,"mode":5}]},'
+        + '{"name":"Fan","primitives":[{"attributes":{"POSITION":0},"indices":1,"mode":6}]}],'
+        + '"nodes":[{"mesh":0},{"mesh":1}],"scenes":[{"nodes":[0,1]}],"scene":0}'
+    )
+    var sf_mdl = parse_native_glb(_r2_build_glb(sf_json, sf_bin), "strip_fan.glb")
+    assert_equal(len(sf_mdl.meshes), 2)
+    # Strip [0,1,2,3] -> tri0=(0,1,2), tri1=(2,1,3) (alternating winding!)
+    assert_equal(len(sf_mdl.meshes[0].indices), 6)
+    assert_equal(sf_mdl.meshes[0].indices[0], 0)
+    assert_equal(sf_mdl.meshes[0].indices[1], 1)
+    assert_equal(sf_mdl.meshes[0].indices[2], 2)
+    assert_equal(sf_mdl.meshes[0].indices[3], 2)
+    assert_equal(sf_mdl.meshes[0].indices[4], 1)
+    assert_equal(sf_mdl.meshes[0].indices[5], 3)
+    # Fan [0,1,2,3] -> tri0=(0,1,2), tri1=(0,2,3)
+    assert_equal(len(sf_mdl.meshes[1].indices), 6)
+    assert_equal(sf_mdl.meshes[1].indices[3], 0)
+    assert_equal(sf_mdl.meshes[1].indices[4], 2)
+    assert_equal(sf_mdl.meshes[1].indices[5], 3)
+
+    # 5. (#066) KTX2 KTX2_TARGET_ASTC_4X4 & KTX2_TARGET_ETC2 + BC7 via encode_bc7_rgba_simd + JobPool
+    var uastc_mip0 = List[UInt8]()
+    var b_red = _v9_make_uastc_mode8_solid_block(220, 60, 40, 200)
+    for _ in range(4):  # 8x8 = 2x2 blocks
+        for b in b_red:
+            uastc_mip0.append(b)
+    var uastc_mips = List[List[UInt8]]()
+    uastc_mips.append(uastc_mip0^)
+    var uastc_ktx2 = encode_ktx2_gpu(0, 8, 8, uastc_mips, dfd_color_model=DFD_MODEL_UASTC)
+
+    var gpu_astc = decode_ktx2_gpu(uastc_ktx2, KTX2_TARGET_ASTC_4X4)
+    assert_true(gpu_astc.valid and gpu_astc.is_compressed and not gpu_astc.passthrough)
+    assert_equal(gpu_astc.vk_format, VK_FORMAT_ASTC_4x4_UNORM_BLOCK)
+    assert_equal(len(gpu_astc.mips[0].data), 4 * 16)
+    # Round-trip decode ASTC 4x4 back via decode_ktx2
+    var astc_mips_rt = List[List[UInt8]]()
+    astc_mips_rt.append(gpu_astc.mips[0].data.copy())
+    var astc_rt = decode_ktx2(encode_ktx2_gpu(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, 8, 8, astc_mips_rt))
+    assert_true(astc_rt.valid and astc_rt.width == 8 and astc_rt.height == 8)
+    var ap0 = astc_rt.pixels[0]
+    assert_equal(Int((ap0 >> 16) & 0xFF), 220)
+    assert_equal(Int((ap0 >> 8) & 0xFF), 60)
+    assert_equal(Int(ap0 & 0xFF), 40)
+    assert_equal(Int((ap0 >> 24) & 0xFF), 200)
+
+    var gpu_etc2 = decode_ktx2_gpu(uastc_ktx2, KTX2_TARGET_ETC2)
+    assert_true(gpu_etc2.valid and gpu_etc2.is_compressed)
+    assert_equal(gpu_etc2.vk_format, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK)
+    assert_equal(len(gpu_etc2.mips[0].data), 4 * 16)
+    var etc2_mips_rt = List[List[UInt8]]()
+    etc2_mips_rt.append(gpu_etc2.mips[0].data.copy())
+    var etc2_rt = decode_ktx2(encode_ktx2_gpu(VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, 8, 8, etc2_mips_rt))
+    assert_true(etc2_rt.valid)
+    var ep0 = etc2_rt.pixels[0]
+    assert_true(abs(Int((ep0 >> 16) & 0xFF) - 220) <= 12)
+    assert_true(abs(Int((ep0 >> 24) & 0xFF) - 200) <= 4)
+
+    var ktx_pool = JobPool()
+    assert_true(ktx_pool.allocate())
+    assert_true(ktx_pool.start(2))
+    var gpu_bc7 = decode_ktx2_gpu_with_pool(uastc_ktx2, KTX2_TARGET_BC7, ktx_pool)
+    ktx_pool.stop()
+    assert_true(gpu_bc7.valid and gpu_bc7.is_compressed)
+    assert_equal(gpu_bc7.vk_format, VK_FORMAT_BC7_UNORM)
+    assert_equal(len(gpu_bc7.mips[0].data), 4 * 16)
+
+    # 6. (#066) HdrImage.alpha + OpenEXR chromaticities-to-Rec.709 matrix adaptation
+    var hdr_px = List[Vec3]()
+    hdr_px.append(Vec3(1.0, 0.0, 0.0))  # DCI-P3 pure red
+    hdr_px.append(Vec3(0.0, 1.0, 0.0))  # DCI-P3 pure green
+    hdr_px.append(Vec3(0.0, 0.0, 1.0))  # DCI-P3 pure blue
+    hdr_px.append(Vec3(1.0, 1.0, 1.0))  # D65 white (must remain ~1,1,1!)
+    var hdr_alpha: List[Float32] = [Float32(0.25), Float32(0.5), Float32(0.75), Float32(1.0)]
+    var dci_p3_d65: List[Float32] = [
+        Float32(0.680), Float32(0.320),
+        Float32(0.265), Float32(0.690),
+        Float32(0.150), Float32(0.060),
+        Float32(0.3127), Float32(0.3290),
+    ]
+    var exr_bytes = encode_exr_fp16_ex(hdr_px, 2, 2, alpha=hdr_alpha, chromaticities=dci_p3_d65)
+    var hdr_dec = decode_exr_fp16(exr_bytes)
+    assert_true(hdr_dec.valid and hdr_dec.has_alpha and hdr_dec.chromaticities_adapted)
+    assert_equal(len(hdr_dec.alpha), 4)
+    assert_true(abs(hdr_dec.alpha[0] - Float32(0.25)) < Float32(1e-2))
+    assert_true(abs(hdr_dec.alpha[2] - Float32(0.75)) < Float32(1e-2))
+    # DCI-P3 red (1,0,0) -> Rec.709 (~1.2249, ~-0.0420, ~-0.0196)
+    assert_true(hdr_dec.pixels[0].x > Float32(1.20) and hdr_dec.pixels[0].y < Float32(-0.02))
+    # D65 white (1,1,1) stays (1,1,1)
+    assert_true(abs(hdr_dec.pixels[3].x - Float32(1.0)) < Float32(2e-2))
+    assert_true(abs(hdr_dec.pixels[3].y - Float32(1.0)) < Float32(2e-2))
+    assert_true(abs(hdr_dec.pixels[3].z - Float32(1.0)) < Float32(2e-2))
+    print("  [PASS] Pillar 9: Round 5 v9 AssetPlugin JobPool+dep_graph, MikkTSpace w/lightmap_uv, glTF meshopt/JOINTS_1/KHR_*/cameras/lights/filters/strip+fan, KTX2 ASTC/ETC2/BC7-SIMD, EXR alpha+Rec.709 chroma")
+
+
 def main() raises:
     print("=== Flint v6 Wave 2 — Initiative #6 Content/CAD/ML Suite ===")
     test_pillar1_ml_compact_and_resident()
@@ -1854,4 +2163,5 @@ def main() raises:
     test_pillar6_r2_asset_wiring_depgraph_and_fbx_zlib()
     test_pillar7_v7_assets_meshopt_ddc_bake_usd_crate_fbx_live()
     test_pillar8_v8_assets_meshlets_bake_usd_stl_unrender()
-    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (8/8) ===")
+    test_pillar9_v9_cutover_asset_plugin_retopo_gltf_ktx2_exr()
+    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (9/9) ===")

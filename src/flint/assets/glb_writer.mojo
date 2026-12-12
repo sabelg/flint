@@ -2,10 +2,73 @@
 from std.math import isfinite
 from flint.platform.os import write_bytes
 from flint.core.math import Mat4, Vec3
+from flint.assets.glb_native import (
+    GltfCamera,
+    GltfMaterialExtension,
+    GltfPunctualLight,
+    GltfSceneExtras,
+    meshopt_encode_index_buffer,
+    meshopt_encode_vertex_buffer_v1,
+)
 from flint.assets.image import encode_png, srgb_u8_to_linear
 from flint.assets.jpeg import encode_jpeg_baseline
 from flint.assets.json_write import json_quote
 from flint.assets.model import INTERP_CUBICSPLINE, INTERP_LINEAR, INTERP_STEP, NativeAnimation, NativeModel, NativeMesh
+
+
+def _finalize_vertex_bv(
+    mut bin_data: List[UInt8],
+    mut buffer_views: List[String],
+    mut extensions_used: Dict[String, Bool],
+    mut extensions_required: Dict[String, Bool],
+    off: Int,
+    vcount: Int,
+    stride: Int,
+    emit_stride: Bool,
+    compress_meshopt: Bool,
+) -> Int:
+    """Emits a vertex `bufferView`, optionally compressing `[off..len(bin_data)]` with `EXT_meshopt_compression`."""
+    var raw_len = len(bin_data) - off
+    var bv = len(buffer_views)
+    var stride_str = (', "byteStride": ' + String(stride)) if emit_stride else String("")
+    if compress_meshopt and vcount > 0 and stride > 0 and (stride & 3) == 0 and raw_len == vcount * stride:
+        var raw = List[UInt8](capacity=raw_len)
+        for i in range(raw_len):
+            raw.append(bin_data[off + i])
+        var enc = meshopt_encode_vertex_buffer_v1(raw, vcount, stride)
+        if len(enc) > 0:
+            bin_data.resize(off, UInt8(0))
+            var comp_off = len(bin_data)
+            for i in range(len(enc)):
+                bin_data.append(enc[i])
+            pad4(bin_data, 0)
+            extensions_used["EXT_meshopt_compression"] = True
+            extensions_required["EXT_meshopt_compression"] = True
+            buffer_views.append(
+                '{"buffer": 0, "byteOffset": 0, "byteLength": '
+                + String(raw_len)
+                + stride_str
+                + ', "target": 34962, "extensions": {"EXT_meshopt_compression": {"buffer": 0, "byteOffset": '
+                + String(comp_off)
+                + ', "byteLength": '
+                + String(len(enc))
+                + ', "byteStride": '
+                + String(stride)
+                + ', "count": '
+                + String(vcount)
+                + ', "mode": "ATTRIBUTES"}}}'
+            )
+            return bv
+    pad4(bin_data, 0)
+    buffer_views.append(
+        '{"buffer": 0, "byteOffset": '
+        + String(off)
+        + ', "byteLength": '
+        + String(raw_len)
+        + stride_str
+        + ', "target": 34962}'
+    )
+    return bv
 
 
 def append_u32_le(mut out: List[UInt8], value: Int):
@@ -206,12 +269,17 @@ def encode_native_glb(
     mut model: NativeModel,
     jpeg_texture_mask: UInt64 = 0,
     quantize: Bool = False,
+    compress_meshopt: Bool = False,
+    scene_extras: GltfSceneExtras = GltfSceneExtras(),
 ) -> List[UInt8]:
-    """Serialize a NativeModel (meshes, nodes, materials, textures, skins, morphs and animations) into a standard GLB 2.0 binary.
+    """Serialize a NativeModel (meshes, nodes, materials, textures, skins, morphs, animations,
+    cameras, punctual lights, and KHR material extensions) into a standard GLB 2.0 binary.
 
     When `quantize=True`, enables `KHR_mesh_quantization` (INT16 SNORM positions with exact
     dequantizing node TRS on static meshes, INT8 SNORM normals/tangents, UINT16 UNORM `[0, 1]`
     UVs, and UINT16 indices when `vertex_count <= 65535`) for ~2x smaller geometry payloads.
+    When `compress_meshopt=True`, compresses vertex attributes (`ATTRIBUTES` v1) and triangle
+    indices (`TRIANGLES`) with `EXT_meshopt_compression`.
     """
     var bin_data = List[UInt8]()
     var buffer_views = List[String]()
@@ -352,11 +420,9 @@ def encode_native_glb(
                 # 2-byte pad per vertex so VEC3 INT16 obeys 4-byte vertex attribute alignment
                 bin_data.append(0)
                 bin_data.append(0)
-            var pos_len = len(bin_data) - pos_off
-            var pos_bv = len(buffer_views)
-            buffer_views.append(
-                '{"buffer": 0, "byteOffset": ' + String(pos_off) + ', "byteLength": ' + String(pos_len)
-                + ', "byteStride": 8, "target": 34962}'
+            var pos_bv = _finalize_vertex_bv(
+                bin_data, buffer_views, extensions_used, extensions_required,
+                pos_off, vcount, 8, True, compress_meshopt,
             )
             pos_acc = len(accessors)
             accessors.append(
@@ -391,10 +457,9 @@ def encode_native_glb(
                 append_f32_le(bin_data, px)
                 append_f32_le(bin_data, py)
                 append_f32_le(bin_data, pz)
-            var pos_len = len(bin_data) - pos_off
-            var pos_bv = len(buffer_views)
-            buffer_views.append(
-                '{"buffer": 0, "byteOffset": ' + String(pos_off) + ', "byteLength": ' + String(pos_len) + ', "target": 34962}'
+            var pos_bv = _finalize_vertex_bv(
+                bin_data, buffer_views, extensions_used, extensions_required,
+                pos_off, vcount, 12, False, compress_meshopt,
             )
             pos_acc = len(accessors)
             accessors.append(
@@ -422,11 +487,9 @@ def encode_native_glb(
                 append_i8(bin_data, _quant_snorm8(nvec.y))
                 append_i8(bin_data, _quant_snorm8(nvec.z))
                 bin_data.append(0)  # 4-byte vertex stride alignment
-            var norm_len = len(bin_data) - norm_off
-            var norm_bv = len(buffer_views)
-            buffer_views.append(
-                '{"buffer": 0, "byteOffset": ' + String(norm_off) + ', "byteLength": ' + String(norm_len)
-                + ', "byteStride": 4, "target": 34962}'
+            var norm_bv = _finalize_vertex_bv(
+                bin_data, buffer_views, extensions_used, extensions_required,
+                norm_off, vcount, 4, True, compress_meshopt,
             )
             norm_acc = len(accessors)
             accessors.append(
@@ -440,10 +503,9 @@ def encode_native_glb(
                 append_f32_le(bin_data, nx)
                 append_f32_le(bin_data, ny)
                 append_f32_le(bin_data, nz)
-            var norm_len = len(bin_data) - norm_off
-            var norm_bv = len(buffer_views)
-            buffer_views.append(
-                '{"buffer": 0, "byteOffset": ' + String(norm_off) + ', "byteLength": ' + String(norm_len) + ', "target": 34962}'
+            var norm_bv = _finalize_vertex_bv(
+                bin_data, buffer_views, extensions_used, extensions_required,
+                norm_off, vcount, 12, False, compress_meshopt,
             )
             norm_acc = len(accessors)
             accessors.append(
@@ -468,10 +530,9 @@ def encode_native_glb(
                 var tv = mesh.texcoords[v * 2 + 1] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
                 append_u16_le(bin_data, _quant_unorm16(tu))
                 append_u16_le(bin_data, _quant_unorm16(tv))
-            var uv_len = len(bin_data) - uv_off
-            var uv_bv = len(buffer_views)
-            buffer_views.append(
-                '{"buffer": 0, "byteOffset": ' + String(uv_off) + ', "byteLength": ' + String(uv_len) + ', "target": 34962}'
+            var uv_bv = _finalize_vertex_bv(
+                bin_data, buffer_views, extensions_used, extensions_required,
+                uv_off, vcount, 4, False, compress_meshopt,
             )
             uv_acc = len(accessors)
             accessors.append(
@@ -483,10 +544,9 @@ def encode_native_glb(
                 var tv = mesh.texcoords[v * 2 + 1] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
                 append_f32_le(bin_data, tu)
                 append_f32_le(bin_data, tv)
-            var uv_len = len(bin_data) - uv_off
-            var uv_bv = len(buffer_views)
-            buffer_views.append(
-                '{"buffer": 0, "byteOffset": ' + String(uv_off) + ', "byteLength": ' + String(uv_len) + ', "target": 34962}'
+            var uv_bv = _finalize_vertex_bv(
+                bin_data, buffer_views, extensions_used, extensions_required,
+                uv_off, vcount, 8, False, compress_meshopt,
             )
             uv_acc = len(accessors)
             accessors.append(
@@ -507,10 +567,9 @@ def encode_native_glb(
                     append_i8(bin_data, _quant_snorm8(mesh.tangents[v * 4 + 2]))
                     var tw = Float32(1.0) if mesh.tangents[v * 4 + 3] >= Float32(0.0) else Float32(-1.0)
                     append_i8(bin_data, _quant_snorm8(tw))
-                var tang_len = len(bin_data) - tang_off
-                var tang_bv = len(buffer_views)
-                buffer_views.append(
-                    '{"buffer": 0, "byteOffset": ' + String(tang_off) + ', "byteLength": ' + String(tang_len) + ', "target": 34962}'
+                var tang_bv = _finalize_vertex_bv(
+                    bin_data, buffer_views, extensions_used, extensions_required,
+                    tang_off, vcount, 4, False, compress_meshopt,
                 )
                 tang_acc = len(accessors)
                 accessors.append(
@@ -522,10 +581,9 @@ def encode_native_glb(
                     append_f32_le(bin_data, mesh.tangents[v * 4 + 1])
                     append_f32_le(bin_data, mesh.tangents[v * 4 + 2])
                     append_f32_le(bin_data, mesh.tangents[v * 4 + 3])
-                var tang_len = len(bin_data) - tang_off
-                var tang_bv = len(buffer_views)
-                buffer_views.append(
-                    '{"buffer": 0, "byteOffset": ' + String(tang_off) + ', "byteLength": ' + String(tang_len) + ', "target": 34962}'
+                var tang_bv = _finalize_vertex_bv(
+                    bin_data, buffer_views, extensions_used, extensions_required,
+                    tang_off, vcount, 16, False, compress_meshopt,
                 )
                 tang_acc = len(accessors)
                 accessors.append(
@@ -579,26 +637,58 @@ def encode_native_glb(
         var idx_off = len(bin_data)
         var icount = len(mesh.indices) if len(mesh.indices) > 0 else vcount
         var use_u16_idx = quantize and vcount <= 65535
-        if use_u16_idx:
-            if len(mesh.indices) > 0:
-                for idx_val in mesh.indices:
-                    append_u16_le(bin_data, idx_val)
-            else:
-                for idx_val in range(vcount):
-                    append_u16_le(bin_data, idx_val)
-        else:
-            if len(mesh.indices) > 0:
-                for idx_val in mesh.indices:
-                    append_u32_le(bin_data, idx_val)
-            else:
-                for idx_val in range(vcount):
-                    append_u32_le(bin_data, idx_val)
-        var idx_len = len(bin_data) - idx_off
-        pad4(bin_data, 0)
+        var idx_stride = 2 if use_u16_idx else 4
         var idx_bv = len(buffer_views)
-        buffer_views.append(
-            '{"buffer": 0, "byteOffset": ' + String(idx_off) + ', "byteLength": ' + String(idx_len) + ', "target": 34963}'
-        )
+        var did_meshopt_idx = False
+        if compress_meshopt and icount > 0 and (icount % 3) == 0:
+            var idx_u32 = List[UInt32](capacity=icount)
+            if len(mesh.indices) > 0:
+                for idx_val in mesh.indices:
+                    idx_u32.append(UInt32(max(0, idx_val)))
+            else:
+                for idx_val in range(vcount):
+                    idx_u32.append(UInt32(idx_val))
+            var enc_idx = meshopt_encode_index_buffer(idx_u32)
+            if len(enc_idx) > 0:
+                for b in enc_idx:
+                    bin_data.append(b)
+                pad4(bin_data, 0)
+                extensions_used["EXT_meshopt_compression"] = True
+                extensions_required["EXT_meshopt_compression"] = True
+                buffer_views.append(
+                    '{"buffer": 0, "byteOffset": 0, "byteLength": '
+                    + String(icount * idx_stride)
+                    + ', "target": 34963, "extensions": {"EXT_meshopt_compression": {"buffer": 0, "byteOffset": '
+                    + String(idx_off)
+                    + ', "byteLength": '
+                    + String(len(enc_idx))
+                    + ', "byteStride": '
+                    + String(idx_stride)
+                    + ', "count": '
+                    + String(icount)
+                    + ', "mode": "TRIANGLES"}}}'
+                )
+                did_meshopt_idx = True
+        if not did_meshopt_idx:
+            if use_u16_idx:
+                if len(mesh.indices) > 0:
+                    for idx_val in mesh.indices:
+                        append_u16_le(bin_data, idx_val)
+                else:
+                    for idx_val in range(vcount):
+                        append_u16_le(bin_data, idx_val)
+            else:
+                if len(mesh.indices) > 0:
+                    for idx_val in mesh.indices:
+                        append_u32_le(bin_data, idx_val)
+                else:
+                    for idx_val in range(vcount):
+                        append_u32_le(bin_data, idx_val)
+            var idx_len = len(bin_data) - idx_off
+            pad4(bin_data, 0)
+            buffer_views.append(
+                '{"buffer": 0, "byteOffset": ' + String(idx_off) + ', "byteLength": ' + String(idx_len) + ', "target": 34963}'
+            )
         var idx_acc = len(accessors)
         var idx_ctype = "5123" if use_u16_idx else "5125"
         accessors.append(
@@ -677,6 +767,35 @@ def encode_native_glb(
                 + fmt_f32(mesh.sheen_color.x) + ", " + fmt_f32(mesh.sheen_color.y) + ", " + fmt_f32(mesh.sheen_color.z)
                 + '], "sheenRoughnessFactor": ' + fmt_f32(mesh.sheen_roughness) + "}"
             )
+        var mext_idx = scene_extras.find_material_ext(len(materials_json))
+        if mext_idx >= 0:
+            ref mext = scene_extras.materials[mext_idx]
+            if mext.transmission_factor > 0.0001:
+                extensions_used["KHR_materials_transmission"] = True
+                ext_parts.append(
+                    '"KHR_materials_transmission": {"transmissionFactor": ' + fmt_f32(mext.transmission_factor) + "}"
+                )
+            if mext.has_ior or abs(mext.ior - Float32(1.5)) > 0.0001:
+                extensions_used["KHR_materials_ior"] = True
+                ext_parts.append('"KHR_materials_ior": {"ior": ' + fmt_f32(mext.ior) + "}")
+            if mext.has_volume or mext.volume_thickness > 0.0001:
+                extensions_used["KHR_materials_volume"] = True
+                var vol_s = '"KHR_materials_volume": {"thicknessFactor": ' + fmt_f32(mext.volume_thickness)
+                if mext.volume_attenuation_distance > 0.0001:
+                    vol_s += ', "attenuationDistance": ' + fmt_f32(mext.volume_attenuation_distance)
+                vol_s += (
+                    ', "attenuationColor": ['
+                    + fmt_f32(mext.volume_attenuation_color.x)
+                    + ", "
+                    + fmt_f32(mext.volume_attenuation_color.y)
+                    + ", "
+                    + fmt_f32(mext.volume_attenuation_color.z)
+                    + "]}"
+                )
+                ext_parts.append(vol_s)
+            if mext.unlit:
+                extensions_used["KHR_materials_unlit"] = True
+                ext_parts.append('"KHR_materials_unlit": {}')
         if len(ext_parts) > 0:
             mat_str += ', "extensions": {'
             for e_i in range(len(ext_parts)):
@@ -712,6 +831,21 @@ def encode_native_glb(
                              + String(vcount) + ',"type":"VEC4"}')
             attrs += ',"WEIGHTS_0":' + String(_append_accessor(
                 bin_data, buffer_views, accessors, 0, 0, mesh.weights, vcount, "VEC4", target=34962))
+            # 8-influence skinning export (JOINTS_1 / WEIGHTS_1)
+            if len(mesh.joints_extra) == vcount * 4 and len(mesh.weights_extra) == vcount * 4:
+                pad4(bin_data)
+                var offset1 = len(bin_data)
+                for joint in mesh.joints_extra:
+                    bin_data.append(UInt8(joint & 255))
+                    bin_data.append(UInt8(joint >> 8))
+                var view1 = len(buffer_views)
+                buffer_views.append('{"buffer":0,"byteOffset":' + String(offset1) + ',"byteLength":'
+                                    + String(len(bin_data) - offset1) + ',"target":34962}')
+                attrs += ',"JOINTS_1":' + String(len(accessors))
+                accessors.append('{"bufferView":' + String(view1) + ',"componentType":5123,"count":'
+                                 + String(vcount) + ',"type":"VEC4"}')
+                attrs += ',"WEIGHTS_1":' + String(_append_accessor(
+                    bin_data, buffer_views, accessors, 0, 0, mesh.weights_extra, vcount, "VEC4", target=34962))
         var prim = '{"attributes":{' + attrs + '},"indices":' + String(idx_acc) + ',"material":' + String(mat_idx)
         if mesh.morph_count:
             var stride = vcount * 3
@@ -873,6 +1007,14 @@ def encode_native_glb(
                         n_str += ", "
                     n_str += String(child_list[c_i])
                 n_str += "]"
+            for ci in range(len(scene_extras.cameras)):
+                if scene_extras.cameras[ci].node_index == n_idx:
+                    n_str += ', "camera": ' + String(ci)
+                    break
+            for li in range(len(scene_extras.lights)):
+                if scene_extras.lights[li].node_index == n_idx:
+                    n_str += ', "extensions": {"KHR_lights_punctual": {"light": ' + String(li) + "}}"
+                    break
             n_str += "}"
             nodes_json.append(n_str)
         for dq_n in dequant_child_nodes:
@@ -883,6 +1025,63 @@ def encode_native_glb(
                 roots_json.append(r)
         else:
             roots_json.append(0)
+
+    # Emit standalone nodes for cameras/lights not bound to an existing model node
+    var cameras_json = List[String]()
+    for ci in range(len(scene_extras.cameras)):
+        ref cam = scene_extras.cameras[ci]
+        if cam.is_perspective:
+            var ps = (
+                '"yfov": ' + fmt_f32(cam.yfov)
+                + ', "znear": ' + fmt_f32(cam.znear)
+            )
+            if cam.aspect_ratio > 0.0:
+                ps += ', "aspectRatio": ' + fmt_f32(cam.aspect_ratio)
+            if cam.zfar > 0.0:
+                ps += ', "zfar": ' + fmt_f32(cam.zfar)
+            cameras_json.append(
+                '{"name": ' + json_quote(cam.name) + ', "type": "perspective", "perspective": {' + ps + "}}"
+            )
+        else:
+            cameras_json.append(
+                '{"name": ' + json_quote(cam.name)
+                + ', "type": "orthographic", "orthographic": {"xmag": ' + fmt_f32(cam.xmag)
+                + ', "ymag": ' + fmt_f32(cam.ymag)
+                + ', "znear": ' + fmt_f32(cam.znear)
+                + ', "zfar": ' + fmt_f32(cam.zfar) + "}}"
+            )
+        if cam.node_index < 0 or cam.node_index >= len(model.nodes):
+            var nidx = len(nodes_json)
+            nodes_json.append('{"name": ' + json_quote(cam.name) + ', "camera": ' + String(ci) + "}")
+            roots_json.append(nidx)
+
+    var lights_json = List[String]()
+    if len(scene_extras.lights) > 0:
+        extensions_used["KHR_lights_punctual"] = True
+        for li in range(len(scene_extras.lights)):
+            ref lt = scene_extras.lights[li]
+            var lstr = (
+                '{"name": ' + json_quote(lt.name)
+                + ', "type": ' + json_quote(lt.kind)
+                + ', "color": [' + fmt_f32(lt.color.x) + ", " + fmt_f32(lt.color.y) + ", " + fmt_f32(lt.color.z) + "]"
+                + ', "intensity": ' + fmt_f32(lt.intensity)
+            )
+            if lt.range > 0.0 and lt.kind != "directional":
+                lstr += ', "range": ' + fmt_f32(lt.range)
+            if lt.kind == "spot":
+                lstr += (
+                    ', "spot": {"innerConeAngle": ' + fmt_f32(lt.inner_cone_angle)
+                    + ', "outerConeAngle": ' + fmt_f32(lt.outer_cone_angle) + "}"
+                )
+            lstr += "}"
+            lights_json.append(lstr)
+            if lt.node_index < 0 or lt.node_index >= len(model.nodes):
+                var nidx = len(nodes_json)
+                nodes_json.append(
+                    '{"name": ' + json_quote(lt.name)
+                    + ', "extensions": {"KHR_lights_punctual": {"light": ' + String(li) + "}}}"
+                )
+                roots_json.append(nidx)
 
     var skins = List[String]()
     for skin in model.skins:
@@ -962,6 +1161,10 @@ def encode_native_glb(
         json += ',"skins":[' + ",".join(skins) + "]"
     if animations:
         json += ',"animations":[' + ",".join(animations) + "]"
+    if cameras_json:
+        json += ',"cameras":[' + ",".join(cameras_json) + "]"
+    if lights_json:
+        json += ',"extensions":{"KHR_lights_punctual":{"lights":[' + ",".join(lights_json) + "]}}"
     json += "}"
 
     var json_bytes = List[UInt8]()
@@ -991,6 +1194,15 @@ def encode_native_glb(
 def encode_native_glb_quantized(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> List[UInt8]:
     """Serialize a NativeModel using `KHR_mesh_quantization` (~2x smaller geometry payload)."""
     return encode_native_glb(model, jpeg_texture_mask, True)
+
+
+def encode_native_glb_meshopt(
+    mut model: NativeModel,
+    jpeg_texture_mask: UInt64 = 0,
+    quantize: Bool = False,
+) -> List[UInt8]:
+    """Serialize a NativeModel using `EXT_meshopt_compression` (`ATTRIBUTES` v1 + `TRIANGLES`)."""
+    return encode_native_glb(model, jpeg_texture_mask, quantize, True)
 
 
 def write_native_glb(path: String, mut model: NativeModel, quantize: Bool = False) -> Bool:

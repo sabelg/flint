@@ -33,12 +33,18 @@ struct HdrImage(Copyable, Movable):
     var width: Int
     var height: Int
     var pixels: List[Vec3]
+    var alpha: List[Float32]
+    var has_alpha: Bool
+    var chromaticities_adapted: Bool
 
     def __init__(out self):
         self.valid = False
         self.width = 0
         self.height = 0
         self.pixels = List[Vec3]()
+        self.alpha = List[Float32]()
+        self.has_alpha = False
+        self.chromaticities_adapted = False
 
     def sample_equirect(self, dir_unit: Vec3) -> Vec3:
         """Samples a `2:1` latitude-longitude HDRI environment map at unit world direction `dir_unit`."""
@@ -1003,6 +1009,283 @@ def encode_exr_fp16(pixels: List[Vec3], width: Int, height: Int) -> List[UInt8]:
     return out^
 
 
+def encode_exr_fp16_ex(
+    pixels: List[Vec3],
+    width: Int,
+    height: Int,
+    alpha: List[Float32] = List[Float32](),
+    chromaticities: List[Float32] = List[Float32](),
+) -> List[UInt8]:
+    """Writes an OpenEXR v2 scanline `HALF` (`FP16`) image with optional `A` channel and `chromaticities` (8 floats)."""
+    var out = List[UInt8]()
+    var write_alpha = len(alpha) >= width * height
+    var write_chroma = len(chromaticities) == 8
+    if not write_alpha and not write_chroma:
+        return encode_exr_fp16(pixels, width, height)
+    if width <= 0 or height <= 0 or len(pixels) < width * height:
+        return out^
+    var n_ch = 4 if write_alpha else 3
+    var scanline_bytes = width * n_ch * 2
+    var chunk_bytes = 8 + scanline_bytes
+    _put_le_u32(out, UInt32(EXR_MAGIC))
+    _put_le_u32(out, UInt32(2))
+
+    # 1. Attribute: channels (strictly alphabetical: A, B, G, R or B, G, R)
+    _put_cstr(out, "channels")
+    _put_cstr(out, "chlist")
+    _put_le_u32(out, UInt32(n_ch * 18 + 1))
+    var ch_list = List[String]()
+    if write_alpha:
+        ch_list.append("A")
+    ch_list.append("B")
+    ch_list.append("G")
+    ch_list.append("R")
+    for ci in range(len(ch_list)):
+        _put_cstr(out, ch_list[ci])
+        _put_le_u32(out, UInt32(EXR_PIXEL_HALF))
+        out.append(1)
+        out.append(0); out.append(0); out.append(0)
+        _put_le_u32(out, 1)
+        _put_le_u32(out, 1)
+    out.append(0)
+
+    # 2. Optional attribute: chromaticities (8 x Float32 = 32 bytes)
+    if write_chroma:
+        _put_cstr(out, "chromaticities")
+        _put_cstr(out, "chromaticities")
+        _put_le_u32(out, 32)
+        for ci in range(8):
+            _put_le_u32(out, bitcast[DType.uint32](chromaticities[ci]))
+
+    # 3. Attribute: compression (NO_COMPRESSION = 0)
+    _put_cstr(out, "compression")
+    _put_cstr(out, "compression")
+    _put_le_u32(out, 1)
+    out.append(UInt8(EXR_NO_COMPRESSION))
+
+    # 4. Attribute: dataWindow & displayWindow
+    for win_attr in ["dataWindow", "displayWindow"]:
+        _put_cstr(out, String(win_attr))
+        _put_cstr(out, "box2i")
+        _put_le_u32(out, 16)
+        _put_le_u32(out, 0)
+        _put_le_u32(out, 0)
+        _put_le_u32(out, UInt32(width - 1))
+        _put_le_u32(out, UInt32(height - 1))
+
+    # 5. Attribute: lineOrder (INCREASING_Y = 0)
+    _put_cstr(out, "lineOrder")
+    _put_cstr(out, "lineOrder")
+    _put_le_u32(out, 1)
+    out.append(0)
+
+    # 6. Attribute: pixelAspectRatio = 1.0f
+    _put_cstr(out, "pixelAspectRatio")
+    _put_cstr(out, "float")
+    _put_le_u32(out, 4)
+    _put_le_u32(out, bitcast[DType.uint32](Float32(1.0)))
+
+    out.append(0)  # end of header
+
+    var table_start = len(out)
+    var first_chunk_off = table_start + height * 8
+    for y in range(height):
+        _put_le_u64(out, UInt64(first_chunk_off + y * chunk_bytes))
+
+    for y in range(height):
+        _put_le_u32(out, UInt32(y))
+        _put_le_u32(out, UInt32(scanline_bytes))
+        if write_alpha:
+            for x in range(width):
+                var ha = _f32_to_f16_signed(alpha[y * width + x])
+                out.append(UInt8(ha & 0xFF))
+                out.append(UInt8((ha >> 8) & 0xFF))
+        for x in range(width):
+            var hb = _f32_to_f16_signed(pixels[y * width + x].z)
+            out.append(UInt8(hb & 0xFF))
+            out.append(UInt8((hb >> 8) & 0xFF))
+        for x in range(width):
+            var hg = _f32_to_f16_signed(pixels[y * width + x].y)
+            out.append(UInt8(hg & 0xFF))
+            out.append(UInt8((hg >> 8) & 0xFF))
+        for x in range(width):
+            var hr = _f32_to_f16_signed(pixels[y * width + x].x)
+            out.append(UInt8(hr & 0xFF))
+            out.append(UInt8((hr >> 8) & 0xFF))
+    return out^
+
+
+def _mat3_invert(m: List[Float64]) -> Tuple[Bool, List[Float64]]:
+    var empty = List[Float64]()
+    if len(m) != 9:
+        return (False, empty^)
+    var a00 = m[0]; var a01 = m[1]; var a02 = m[2]
+    var a10 = m[3]; var a11 = m[4]; var a12 = m[5]
+    var a20 = m[6]; var a21 = m[7]; var a22 = m[8]
+    var c00 = a11 * a22 - a12 * a21
+    var c01 = -(a10 * a22 - a12 * a20)
+    var c02 = a10 * a21 - a11 * a20
+    var c10 = -(a01 * a22 - a02 * a21)
+    var c11 = a00 * a22 - a02 * a20
+    var c12 = -(a00 * a21 - a01 * a20)
+    var c20 = a01 * a12 - a02 * a11
+    var c21 = -(a00 * a12 - a02 * a10)
+    var c22 = a00 * a11 - a01 * a10
+    var det = a00 * c00 + a01 * c01 + a02 * c02
+    if det > -1.0e-12 and det < 1.0e-12:
+        return (False, empty^)
+    var inv_d = 1.0 / det
+    var out = List[Float64](capacity=9)
+    out.append(c00 * inv_d); out.append(c10 * inv_d); out.append(c20 * inv_d)
+    out.append(c01 * inv_d); out.append(c11 * inv_d); out.append(c21 * inv_d)
+    out.append(c02 * inv_d); out.append(c12 * inv_d); out.append(c22 * inv_d)
+    return (True, out^)
+
+
+def _mat3_mul(a: List[Float64], b: List[Float64]) -> List[Float64]:
+    var out = List[Float64](length=9, fill=0.0)
+    for r in range(3):
+        for c in range(3):
+            out[r * 3 + c] = (
+                a[r * 3 + 0] * b[0 * 3 + c]
+                + a[r * 3 + 1] * b[1 * 3 + c]
+                + a[r * 3 + 2] * b[2 * 3 + c]
+            )
+    return out^
+
+
+def _rgb_to_xyz_mat3(
+    rx: Float64, ry: Float64,
+    gx: Float64, gy: Float64,
+    bx: Float64, by: Float64,
+    wx: Float64, wy: Float64,
+) -> Tuple[Bool, List[Float64]]:
+    var empty = List[Float64]()
+    if ry <= 1.0e-6 or gy <= 1.0e-6 or by <= 1.0e-6 or wy <= 1.0e-6:
+        return (False, empty^)
+    var xr = rx / ry; var zr = (1.0 - rx - ry) / ry
+    var xg = gx / gy; var zg = (1.0 - gx - gy) / gy
+    var xb = bx / by; var zb = (1.0 - bx - by) / by
+    var xw = wx / wy; var zw = (1.0 - wx - wy) / wy
+
+    var prim = List[Float64](capacity=9)
+    prim.append(xr); prim.append(xg); prim.append(xb)
+    prim.append(1.0); prim.append(1.0); prim.append(1.0)
+    prim.append(zr); prim.append(zg); prim.append(zb)
+    var inv_p = _mat3_invert(prim)
+    if not inv_p[0]:
+        return (False, empty^)
+    ref ip = inv_p[1]
+    var sr = ip[0] * xw + ip[1] * 1.0 + ip[2] * zw
+    var sg = ip[3] * xw + ip[4] * 1.0 + ip[5] * zw
+    var sb = ip[6] * xw + ip[7] * 1.0 + ip[8] * zw
+
+    var out = List[Float64](capacity=9)
+    out.append(sr * xr); out.append(sg * xg); out.append(sb * xb)
+    out.append(sr); out.append(sg); out.append(sb)
+    out.append(sr * zr); out.append(sg * zg); out.append(sb * zb)
+    return (True, out^)
+
+
+def _exr_chromaticities_to_rec709_matrix(chroma: List[Float32]) -> Tuple[Bool, List[Float64]]:
+    """Builds exact 3x3 source-RGB -> Bradford D65 -> linear Rec.709/sRGB adaptation matrix."""
+    var empty = List[Float64]()
+    if len(chroma) != 8:
+        return (False, empty^)
+    for i in range(8):
+        if not isfinite(chroma[i]):
+            return (False, empty^)
+    var rx = Float64(chroma[0]); var ry = Float64(chroma[1])
+    var gx = Float64(chroma[2]); var gy = Float64(chroma[3])
+    var bx = Float64(chroma[4]); var by = Float64(chroma[5])
+    var wx = Float64(chroma[6]); var wy = Float64(chroma[7])
+
+    # Standard Rec.709 / sRGB primaries & D65 white point
+    comptime R709_RX: Float64 = 0.64
+    comptime R709_RY: Float64 = 0.33
+    comptime R709_GX: Float64 = 0.30
+    comptime R709_GY: Float64 = 0.60
+    comptime R709_BX: Float64 = 0.15
+    comptime R709_BY: Float64 = 0.06
+    comptime D65_WX: Float64 = 0.3127
+    comptime D65_WY: Float64 = 0.3290
+
+    def _near(a: Float64, b: Float64) -> Bool:
+        var d = a - b
+        return d > -1.0e-4 and d < 1.0e-4
+
+    if (
+        _near(rx, R709_RX) and _near(ry, R709_RY)
+        and _near(gx, R709_GX) and _near(gy, R709_GY)
+        and _near(bx, R709_BX) and _near(by, R709_BY)
+        and _near(wx, D65_WX) and _near(wy, D65_WY)
+    ):
+        return (False, empty^)
+
+    var src_xyz_res = _rgb_to_xyz_mat3(rx, ry, gx, gy, bx, by, wx, wy)
+    if not src_xyz_res[0]:
+        return (False, empty^)
+    var src_to_xyz = src_xyz_res[1].copy()
+
+    var r709_xyz_res = _rgb_to_xyz_mat3(
+        R709_RX, R709_RY, R709_GX, R709_GY, R709_BX, R709_BY, D65_WX, D65_WY
+    )
+    if not r709_xyz_res[0]:
+        return (False, empty^)
+    var xyz_to_r709_res = _mat3_invert(r709_xyz_res[1])
+    if not xyz_to_r709_res[0]:
+        return (False, empty^)
+
+    # Apply Bradford chromatic adaptation when source white differs from D65
+    var adapted_xyz = src_to_xyz.copy()
+    if not (_near(wx, D65_WX) and _near(wy, D65_WY)):
+        var mb = List[Float64](capacity=9)
+        mb.append(0.8951); mb.append(0.2664); mb.append(-0.1614)
+        mb.append(-0.7502); mb.append(1.7135); mb.append(0.0367)
+        mb.append(0.0389); mb.append(-0.0685); mb.append(1.0296)
+        var inv_mb_res = _mat3_invert(mb)
+        if inv_mb_res[0]:
+            var xw_s = wx / wy; var zw_s = (1.0 - wx - wy) / wy
+            var xw_d = D65_WX / D65_WY; var zw_d = (1.0 - D65_WX - D65_WY) / D65_WY
+            var ls = mb[0] * xw_s + mb[1] * 1.0 + mb[2] * zw_s
+            var ms = mb[3] * xw_s + mb[4] * 1.0 + mb[5] * zw_s
+            var ss = mb[6] * xw_s + mb[7] * 1.0 + mb[8] * zw_s
+            var ld = mb[0] * xw_d + mb[1] * 1.0 + mb[2] * zw_d
+            var md = mb[3] * xw_d + mb[4] * 1.0 + mb[5] * zw_d
+            var sd = mb[6] * xw_d + mb[7] * 1.0 + mb[8] * zw_d
+            if (ls > 1.0e-9 or ls < -1.0e-9) and (ms > 1.0e-9 or ms < -1.0e-9) and (ss > 1.0e-9 or ss < -1.0e-9):
+                var diag = List[Float64](length=9, fill=0.0)
+                diag[0] = ld / ls
+                diag[4] = md / ms
+                diag[8] = sd / ss
+                var adapt = _mat3_mul(inv_mb_res[1], _mat3_mul(diag, mb))
+                adapted_xyz = _mat3_mul(adapt, src_to_xyz)
+
+    var total = _mat3_mul(xyz_to_r709_res[1], adapted_xyz)
+    return (True, total^)
+
+
+def _apply_rec709_chromaticities_adaptation(mut img: HdrImage, chroma: List[Float32]):
+    var mres = _exr_chromaticities_to_rec709_matrix(chroma)
+    if not mres[0]:
+        return
+    ref m = mres[1]
+    for i in range(len(img.pixels)):
+        var p = img.pixels[i]
+        var r = Float64(p.x); var g = Float64(p.y); var b = Float64(p.z)
+        var nr = Float32(m[0] * r + m[1] * g + m[2] * b)
+        var ng = Float32(m[3] * r + m[4] * g + m[5] * b)
+        var nb = Float32(m[6] * r + m[7] * g + m[8] * b)
+        if not isfinite(nr):
+            nr = EXR_MAX_FINITE_HDR if nr > Float32(0.0) else Float32(0.0)
+        if not isfinite(ng):
+            ng = EXR_MAX_FINITE_HDR if ng > Float32(0.0) else Float32(0.0)
+        if not isfinite(nb):
+            nb = EXR_MAX_FINITE_HDR if nb > Float32(0.0) else Float32(0.0)
+        img.pixels[i] = Vec3(nr, ng, nb)
+    img.chromaticities_adapted = True
+
+
 def _exr_write_channel_val(
     mut img: HdrImage,
     dst_x: Int,
@@ -1027,6 +1310,8 @@ def _exr_write_channel_val(
         img.pixels[idx] = Vec3(cur_px.x, cur_px.y, v)
     elif role == 3:
         img.pixels[idx] = Vec3(v, v, v)
+    elif role == 4 and idx < len(img.alpha):
+        img.alpha[idx] = v
 
 
 def _exr_decode_piz_block(
@@ -1687,6 +1972,8 @@ def decode_exr_fp16(data: List[UInt8]) -> HdrImage:
     var ch_types = List[Int]()
     var has_tiles = False
     var tile_x = 0; var tile_y = 0; var level_mode = 0; var rounding_mode = 0
+    var has_chromaticities = False
+    var chromaticities = List[Float32]()
 
     while pos < n:
         if data[pos] == 0:
@@ -1710,6 +1997,18 @@ def decode_exr_fp16(data: List[UInt8]) -> HdrImage:
             y_max = _le_i32(data, pos + 12)
         elif nm[0] == "compression" and attr_sz == 1:
             compression = Int(data[pos])
+        elif nm[0] == "chromaticities" and attr_sz == 32:
+            chromaticities = List[Float32](capacity=8)
+            for ci in range(8):
+                var o = pos + ci * 4
+                var u32_v = (
+                    UInt32(data[o])
+                    | (UInt32(data[o + 1]) << 8)
+                    | (UInt32(data[o + 2]) << 16)
+                    | (UInt32(data[o + 3]) << 24)
+                )
+                chromaticities.append(bitcast[DType.float32](u32_v))
+            has_chromaticities = True
         elif nm[0] == "tiles" and attr_sz == 9:
             has_tiles = True
             tile_x = _le_i32(data, pos)
@@ -1792,6 +2091,7 @@ def decode_exr_fp16(data: List[UInt8]) -> HdrImage:
                 first_y_prefix = _exr_channel_layer_prefix(nm)
                 has_layer_y = True
 
+    var has_alpha_ch = False
     for ci in range(len(ch_names)):
         var bsz = 2 if ch_types[ci] == EXR_PIXEL_HALF else 4
         ch_byte_sizes.append(bsz)
@@ -1803,6 +2103,9 @@ def decode_exr_fp16(data: List[UInt8]) -> HdrImage:
                 ch_rgb_role.append(1)
             elif nm == "B":
                 ch_rgb_role.append(2)
+            elif nm == "A":
+                ch_rgb_role.append(4)
+                has_alpha_ch = True
             else:
                 ch_rgb_role.append(-1)
         elif has_layer_rgb:
@@ -1813,15 +2116,34 @@ def decode_exr_fp16(data: List[UInt8]) -> HdrImage:
                 ch_rgb_role.append(1)
             elif pfx == first_rgb_prefix and _exr_suffix_match(nm, "B", False):
                 ch_rgb_role.append(2)
+            elif (pfx == first_rgb_prefix and _exr_suffix_match(nm, "A", False)) or nm == "A":
+                ch_rgb_role.append(4)
+                has_alpha_ch = True
             else:
                 ch_rgb_role.append(-1)
         elif has_exact_y:
-            ch_rgb_role.append(3 if nm == "Y" else -1)
+            if nm == "Y":
+                ch_rgb_role.append(3)
+            elif nm == "A":
+                ch_rgb_role.append(4)
+                has_alpha_ch = True
+            else:
+                ch_rgb_role.append(-1)
         elif has_layer_y:
             var pfx = _exr_channel_layer_prefix(nm)
-            ch_rgb_role.append(3 if (pfx == first_y_prefix and _exr_suffix_match(nm, "Y", False)) else -1)
+            if pfx == first_y_prefix and _exr_suffix_match(nm, "Y", False):
+                ch_rgb_role.append(3)
+            elif (pfx == first_y_prefix and _exr_suffix_match(nm, "A", False)) or nm == "A":
+                ch_rgb_role.append(4)
+                has_alpha_ch = True
+            else:
+                ch_rgb_role.append(-1)
         else:
-            ch_rgb_role.append(-1)
+            if nm == "A":
+                ch_rgb_role.append(4)
+                has_alpha_ch = True
+            else:
+                ch_rgb_role.append(-1)
 
     if is_tiled:
         var ntx0 = (width + tile_x - 1) // tile_x
@@ -1863,6 +2185,9 @@ def decode_exr_fp16(data: List[UInt8]) -> HdrImage:
         img.width = width
         img.height = height
         img.pixels = List[Vec3](length=width * height, fill=Vec3(0.0, 0.0, 0.0))
+        if has_alpha_ch:
+            img.has_alpha = True
+            img.alpha = List[Float32](length=width * height, fill=Float32(1.0))
 
         var seen_l0 = List[Bool](length=expected_l0_tiles, fill=False)
         var l0_decoded = 0
@@ -1896,6 +2221,8 @@ def decode_exr_fp16(data: List[UInt8]) -> HdrImage:
         if l0_decoded != expected_l0_tiles:
             return HdrImage()
 
+        if has_chromaticities:
+            _apply_rec709_chromaticities_adaptation(img, chromaticities)
         img.valid = True
         return img^
 
@@ -1924,6 +2251,9 @@ def decode_exr_fp16(data: List[UInt8]) -> HdrImage:
     img.width = width
     img.height = height
     img.pixels = List[Vec3](length=width * height, fill=Vec3(0.0, 0.0, 0.0))
+    if has_alpha_ch:
+        img.has_alpha = True
+        img.alpha = List[Float32](length=width * height, fill=Float32(1.0))
 
     var seen_rows = List[Bool](length=height, fill=False)
     var blocks_decoded = 0
@@ -1952,6 +2282,8 @@ def decode_exr_fp16(data: List[UInt8]) -> HdrImage:
     if blocks_decoded != num_blocks or rows_decoded != height:
         return HdrImage()
 
+    if has_chromaticities:
+        _apply_rec709_chromaticities_adaptation(img, chromaticities)
     img.valid = True
     return img^
 

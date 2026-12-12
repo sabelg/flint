@@ -34,14 +34,19 @@ from flint.app.mod_sandbox import (
 )
 from flint.core.crash import install_crash_handler
 from flint.core.jobs import JobPool, NO_JOB, default_worker_count, run_parallel_ctx
+from flint.core.log import LOG_SIM, log_info
 from flint.core.memory import FrameArenas, memory_check_budgets
 from flint.core.profiler import ProfileTimeline, Profiler, ZONE_NONE, profile_ticks
 from flint.core.rng import DetRng
+from flint.core.schema import PodComponentSchema, UnknownFieldBag
 from flint.ecs.world import (
     World,
     Component,
     ComponentBitSet,
+    Events,
     ParallelCommands,
+    QueryCache,
+    Resource,
     comp_hash64,
 )
 
@@ -58,12 +63,8 @@ comptime NUM_SCHEDULE_STAGES: Int = 8
 
 
 # ---------------------------------------------------------------------------
-# Resources: Type-Erased Resource Registry
+# Resources: Type-Erased Resource Registry (`trait Resource` re-exported from `flint.ecs.world`)
 # ---------------------------------------------------------------------------
-
-trait Resource(Movable, Deinitable):
-    """Trait implemented by engine and gameplay singleton resources."""
-    comptime RESOURCE_ID: UInt64
 
 
 comptime _ResDropFn = def(Int) thin -> None
@@ -1427,6 +1428,281 @@ struct ModSandboxRegistryResource(Resource, Movable):
             self.drain_entry_outputs(i)
 
 
+struct PodSchemaRegistryResource(Resource, Movable):
+    """Host-resident registry of POD component schemas registered by gameplay `.so` plugins and
+    enforced by `ModSandboxVm` host field-type validation."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.PodSchemaRegistryResource")
+    var schemas: List[PodComponentSchema]
+    var unknown_bags: List[UnknownFieldBag]
+    var epoch: UInt64
+    var refusal_count: Int
+    var last_refusal: String
+    var migration_count: Int
+    var last_migrated_entities: Int
+
+    def __init__(out self):
+        self.schemas = List[PodComponentSchema]()
+        self.unknown_bags = List[UnknownFieldBag]()
+        self.epoch = 0
+        self.refusal_count = 0
+        self.last_refusal = ""
+        self.migration_count = 0
+        self.last_migrated_entities = 0
+
+    def _refuse(mut self, reason: String) -> Bool:
+        self.refusal_count += 1
+        self.last_refusal = reason
+        return False
+
+    def find_schema(self, name: String) -> Int:
+        for i in range(len(self.schemas)):
+            if self.schemas[i].name == name:
+                return i
+        return -1
+
+    def migrate_schema_in_world(
+        mut self, mut world: World, schema: PodComponentSchema
+    ) -> Int:
+        """Registers `schema` or live-migrates an existing POD schema by field name, kind, and size
+        across all live entities in `world`. Returns the component `type_id`, or `-1` on refusal."""
+        if not schema.validate():
+            _ = self._refuse("invalid POD schema '" + schema.name + "'")
+            return -1
+        var idx = self.find_schema(schema.name)
+        if idx >= 0:
+            ref old = self.schemas[idx]
+            if old.matches_layout(schema):
+                return world.register_pod_component(
+                    schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
+                )
+            if old.storage_mode != schema.storage_mode:
+                _ = self._refuse(
+                    "POD schema '" + schema.name + "' changed storage mode (table <-> sparse)"
+                )
+                return -1
+            var tid = world.find_component_by_hash(schema.component_hash)
+            if tid < 0:
+                tid = world.register_pod_component(
+                    schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
+                )
+                if tid < 0:
+                    _ = self._refuse("failed to register migrated POD schema '" + schema.name + "'")
+                    return -1
+            else:
+                var src_offs = List[Int]()
+                var dst_offs = List[Int]()
+                var f_sizes = List[Int]()
+                for ni in range(len(schema.fields)):
+                    ref nf = schema.fields[ni]
+                    for oi in range(len(old.fields)):
+                        ref of = old.fields[oi]
+                        if of.name == nf.name and of.kind == nf.kind and of.size == nf.size:
+                            src_offs.append(of.offset)
+                            dst_offs.append(nf.offset)
+                            f_sizes.append(nf.size)
+                            break
+                var moved = world.migrate_pod_component(
+                    tid, schema.byte_size, schema.alignment, src_offs, dst_offs, f_sizes
+                )
+                if moved < 0:
+                    _ = self._refuse("live POD migration failed for '" + schema.name + "'")
+                    return -1
+                self.migration_count += 1
+                self.last_migrated_entities = moved
+            self.schemas[idx] = schema.copy()
+            self.epoch += 1
+            return tid
+
+        for i in range(len(self.schemas)):
+            if (
+                self.schemas[i].component_hash == schema.component_hash
+                or self.schemas[i].schema_fourcc == schema.schema_fourcc
+            ):
+                _ = self._refuse(
+                    "POD schema '" + schema.name + "' collides with '" + self.schemas[i].name + "'"
+                )
+                return -1
+        var tid = world.register_pod_component(
+            schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
+        )
+        if tid < 0:
+            _ = self._refuse("POD component '" + schema.name + "' conflicted with World component table")
+            return -1
+        self.schemas.append(schema.copy())
+        self.unknown_bags.append(UnknownFieldBag())
+        self.epoch += 1
+        return tid
+
+    def register_schema(mut self, schema: PodComponentSchema) -> Bool:
+        """Registers `schema`; refusals bump `refusal_count` and set `last_refusal` so the hot-reload
+        host can roll back a plugin whose schemas were refused."""
+        if not schema.validate():
+            return self._refuse("invalid POD schema '" + schema.name + "'")
+        var idx = self.find_schema(schema.name)
+        if idx >= 0:
+            if self.schemas[idx].matches_layout(schema):
+                return True
+            return self._refuse(
+                "POD schema '" + schema.name + "' changed layout (live components keep the old layout)"
+            )
+        for i in range(len(self.schemas)):
+            if (
+                self.schemas[i].component_hash == schema.component_hash
+                or self.schemas[i].schema_fourcc == schema.schema_fourcc
+            ):
+                return self._refuse(
+                    "POD schema '" + schema.name + "' collides with '" + self.schemas[i].name + "'"
+                )
+        self.schemas.append(schema.copy())
+        self.unknown_bags.append(UnknownFieldBag())
+        self.epoch += 1
+        return True
+
+    def set_unknown_bag(mut self, schema_name: String, bag: UnknownFieldBag):
+        var idx = self.find_schema(schema_name)
+        if idx >= 0:
+            while len(self.unknown_bags) <= idx:
+                self.unknown_bags.append(UnknownFieldBag())
+            self.unknown_bags[idx] = bag.copy()
+
+
+struct ModUiOverlayResource(Resource, Movable):
+    """Per-frame UI overlay sink fed by `ModHostBridgePlugin` from sandboxed Wasm32 mods."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.ModUiOverlayResource")
+    var labels: List[ModUiLabelCmd]
+    var total_labels_received: Int
+    var frame_epoch: UInt64
+
+    def __init__(out self):
+        self.labels = List[ModUiLabelCmd]()
+        self.total_labels_received = 0
+        self.frame_epoch = 0
+
+
+struct ModEventsResource(Resource, Movable):
+    """Double-buffered ECS `Events[ModEventRecord]` channel fed by `ModHostBridgePlugin`."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.ModEventsResource")
+    var events: Events[ModEventRecord]
+
+    def __init__(out self):
+        self.events = Events[ModEventRecord]()
+
+
+struct ModHostBridgeStateResource(Resource, Movable):
+    """Tracks per-frame host bridge drain metrics and recent mod log messages."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.ModHostBridgeStateResource")
+    var echo_to_logger: Bool
+    var total_labels_forwarded: Int
+    var total_events_forwarded: Int
+    var total_logs_forwarded: Int
+    var recent_logs: List[String]
+
+    def __init__(out self, echo_to_logger: Bool = True):
+        self.echo_to_logger = echo_to_logger
+        self.total_labels_forwarded = 0
+        self.total_events_forwarded = 0
+        self.total_logs_forwarded = 0
+        self.recent_logs = List[String]()
+
+
+def _swap_mod_events_hook(res_ptr: Pointer[Resources, MutAnyOrigin]):
+    var ev_opt = res_ptr[unsafe_offset=0].get_ptr_mut[ModEventsResource]()
+    if ev_opt:
+        ev_opt.value()[unsafe_offset=0].events.swap_buffers()
+
+
+def _sys_mod_host_bridge_drain(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    ref resources = res_ptr[unsafe_offset=0]
+    var reg_opt = resources.get_ptr_mut[ModSandboxRegistryResource]()
+    if not reg_opt:
+        return
+    ref reg = reg_opt.value()[unsafe_offset=0]
+    # Flush this frame's VM output queues into reg.drained_* first
+    reg.drain_all_outputs()
+
+    var ov_opt = resources.get_ptr_mut[ModUiOverlayResource]()
+    var ev_opt = resources.get_ptr_mut[ModEventsResource]()
+    var st_opt = resources.get_ptr_mut[ModHostBridgeStateResource]()
+
+    if ov_opt:
+        ref ov = ov_opt.value()[unsafe_offset=0]
+        ov.labels.clear()
+        ov.frame_epoch += 1
+        var n_ui = len(reg.drained_ui_labels)
+        for i in range(n_ui):
+            ov.labels.append(reg.drained_ui_labels[i].copy())
+        ov.total_labels_received += n_ui
+        if st_opt:
+            st_opt.value()[unsafe_offset=0].total_labels_forwarded += n_ui
+        reg.drained_ui_labels.clear()
+
+    if ev_opt:
+        ref ev = ev_opt.value()[unsafe_offset=0]
+        var n_ev = len(reg.drained_event_records)
+        for i in range(n_ev):
+            _ = ev.events.send(reg.drained_event_records[i])
+        if st_opt:
+            st_opt.value()[unsafe_offset=0].total_events_forwarded += n_ev
+        reg.drained_event_records.clear()
+
+    if st_opt:
+        ref st = st_opt.value()[unsafe_offset=0]
+        var n_log = len(reg.drained_log_messages)
+        if n_log > 0:
+            if len(st.recent_logs) + n_log > 512:
+                st.recent_logs.clear()
+            for i in range(n_log):
+                var msg = reg.drained_log_messages[i]
+                if st.echo_to_logger:
+                    log_info(LOG_SIM, "[mod] " + msg)
+                st.recent_logs.append(msg)
+            st.total_logs_forwarded += n_log
+            reg.drained_log_messages.clear()
+
+
+struct ModHostBridgePlugin(EnginePlugin, Copyable, Movable):
+    """Engine plugin that drains `ModSandboxRegistryResource` (`drained_ui_labels`,
+    `drained_event_records`, `drained_log_messages`) into `ModUiOverlayResource`,
+    `ModEventsResource` (`Events[ModEventRecord]`), and Flint's logger each frame."""
+    var stage: Int
+    var echo_to_logger: Bool
+
+    def __init__(out self, stage: Int = STAGE_POST_UPDATE, echo_to_logger: Bool = True):
+        self.stage = stage
+        self.echo_to_logger = echo_to_logger
+
+    def build(self, mut app: EngineApp):
+        if not app.resources.has[ModSandboxRegistryResource]():
+            app.resources.insert[ModSandboxRegistryResource](ModSandboxRegistryResource())
+        if not app.resources.has[ModUiOverlayResource]():
+            app.resources.insert[ModUiOverlayResource](ModUiOverlayResource())
+        if not app.resources.has[ModEventsResource]():
+            app.resources.insert[ModEventsResource](ModEventsResource())
+        if not app.resources.has[ModHostBridgeStateResource]():
+            app.resources.insert[ModHostBridgeStateResource](
+                ModHostBridgeStateResource(self.echo_to_logger)
+            )
+        app.add_event_swap_hook(_swap_mod_events_hook)
+        var res_w = List[UInt64]()
+        res_w.append(ModSandboxRegistryResource.RESOURCE_ID)
+        res_w.append(ModUiOverlayResource.RESOURCE_ID)
+        res_w.append(ModEventsResource.RESOURCE_ID)
+        res_w.append(ModHostBridgeStateResource.RESOURCE_ID)
+        _ = app.add_system(
+            self.stage,
+            "mod.host_bridge.drain",
+            _sys_mod_host_bridge_drain,
+            res_writes=res_w,
+            plugin_tag="mod:host_bridge",
+        )
+
+
 def _sys_run_sandboxed_mod(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -1448,6 +1724,9 @@ def _sys_run_sandboxed_mod(
     # so active mods never hit the 512-item TRAP_BOUNDS cap across long sessions.
     reg.drain_entry_outputs(mod_idx)
     ref entry = reg.entries[mod_idx]
+    var ps_opt = resources.get_ptr[PodSchemaRegistryResource]()
+    if ps_opt:
+        entry.vm.sync_pod_schemas(ps_opt.value()[unsafe_offset=0].schemas)
     var ft_opt = resources.get_ptr[FrameTime]()
     if ft_opt:
         entry.vm.host_time_sec = ft_opt.value()[unsafe_offset=0].elapsed_seconds
@@ -1554,6 +1833,7 @@ struct EngineApp(Movable):
         self.resources.insert[WorldTickSyncResource](WorldTickSyncResource())
         self.resources.insert[TimeControl](TimeControl())
         self.resources.insert[RngResource](RngResource(rng_seed))
+        self.resources.insert[QueryCache](QueryCache())
 
     def __deinit__(deinit self):
         if self.profiler.active:
@@ -1666,12 +1946,18 @@ struct EngineApp(Movable):
         secret_key: String = "",
         exclusive: Bool = False,
         allow_unsigned: Bool = False,
+        ed25519_public_key_hex: String = "",
     ) raises -> Int:
         """Loads a sandboxed Wasm32 mod and schedules it inside `Schedule`'s parallel conflict DAG."""
         if not self.resources.has[ModSandboxRegistryResource]():
             self.resources.insert[ModSandboxRegistryResource](ModSandboxRegistryResource())
         var vm = ModSandboxVm(manifest^)
-        vm.load_wasm(wasm_bytes, secret_key, allow_unsigned=allow_unsigned)
+        vm.load_wasm(
+            wasm_bytes,
+            secret_key,
+            allow_unsigned=allow_unsigned,
+            ed25519_public_key_hex=ed25519_public_key_hex,
+        )
         ref reg = self.resources.get_ptr_mut[ModSandboxRegistryResource]().value()[unsafe_offset=0]
         var sys_name = "mod." + mod_id + "." + entry_export
         var ptag = "mod:" + mod_id
@@ -1697,6 +1983,7 @@ struct EngineApp(Movable):
         res_w.append(ModSandboxRegistryResource.RESOURCE_ID)
         var res_r = List[UInt64]()
         res_r.append(FrameTime.RESOURCE_ID)
+        res_r.append(PodSchemaRegistryResource.RESOURCE_ID)
         if self.schedule.has_system(stage, sys_name):
             return self.replace_system(
                 stage,
@@ -1731,6 +2018,7 @@ struct EngineApp(Movable):
         entry_export: String = "on_step",
         secret_key: String = "",
         allow_unsigned: Bool = False,
+        ed25519_public_key_hex: String = "",
     ) raises -> Bool:
         """Atomically validates & hot-swaps a live sandboxed Wasm32 mod via `Schedule.replace_system`."""
         var reg_opt = self.resources.get_ptr_mut[ModSandboxRegistryResource]()
@@ -1742,7 +2030,12 @@ struct EngineApp(Movable):
             return False
         # Validate signature & Wasm32 module BEFORE mutating live registry/schedule.
         var next_vm = ModSandboxVm(manifest^)
-        next_vm.load_wasm(wasm_bytes, secret_key, allow_unsigned=allow_unsigned)
+        next_vm.load_wasm(
+            wasm_bytes,
+            secret_key,
+            allow_unsigned=allow_unsigned,
+            ed25519_public_key_hex=ed25519_public_key_hex,
+        )
         var stage = reg.entries[idx].stage
         var sys_name = reg.entries[idx].system_name
         var ptag = reg.entries[idx].plugin_tag

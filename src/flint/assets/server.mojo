@@ -2953,6 +2953,13 @@ struct AssetServer(Resource, Movable):
         var changed = self.watcher.poll_ready(now)
         var reloaded_set = Dict[String, Bool]()
         for rel_p in changed:
+            # Rescan outgoing dependency edges for modified files so edited manifests/materials/scenes
+            # immediately drop removed dependencies and register newly added ones.
+            if self.loose_root.byte_length() > 0:
+                var full_changed = self._resolve_loose_disk_path(rel_p, allow_empty=True)
+                self.dep_graph.clear_asset(rel_p)
+                if full_changed.byte_length() > 0:
+                    self.dep_graph.scan_asset_dependencies(full_changed, rel_p)
             if not reloaded_set.get(rel_p, False):
                 reloaded_set[rel_p] = True
                 if self.async_pool_addr != 0:
@@ -2976,6 +2983,7 @@ struct AssetServer(Resource, Movable):
             work_done += self.poll_async_loads(attached_pool2)
         var deleted = self.watcher.poll_deleted(now)
         for del_p in deleted:
+            self.dep_graph.clear_asset(del_p)
             var del_keys = List[String]()
             for item in self.loose_uuid_to_rel.items():
                 if item.value == del_p:

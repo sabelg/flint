@@ -23,7 +23,12 @@ from std.testing import assert_equal, assert_false, assert_true
 from flint.app.engine_app import (
     AppConfig,
     EngineApp,
+    ModEventsResource,
+    ModHostBridgePlugin,
+    ModHostBridgeStateResource,
     ModSandboxRegistryResource,
+    ModUiOverlayResource,
+    PodSchemaRegistryResource,
     Resources,
     STAGE_POST_UPDATE,
     STAGE_PRE_UPDATE,
@@ -84,11 +89,31 @@ from flint.assets.flpk_v3 import (
     FlpkBuildChunk,
     FlpkStreamWriter,
     FlpkV3MappedArchive,
+    TEX_FMT_BC7_SRGB,
     crc64_ecma_ptr,
+    decode_audio_pcm_slab,
+    decode_bvh8_collider_slab,
+    decode_cooked_mesh_slab,
+    decode_cooked_rig_slab,
+    decode_texture_tail_slab,
+    encode_audio_pcm_slab,
+    encode_bvh8_collider_slab,
+    encode_cooked_mesh_slab,
+    encode_cooked_rig_slab,
     encode_flpk_v3,
+    encode_texture_tail_slab,
     fnv64_str,
     write_flpk_v3,
 )
+from flint.core.schema import (
+    POD_FIELD_F32,
+    POD_FIELD_INT,
+    PodComponentSchema,
+    PodFieldDesc,
+    SchemaTlvWriter,
+)
+from flint.physics.bvh import Bvh8MeshCollider
+from flint.assets.meshlet import AaaGeometryPool
 from flint.assets.manifest import ENGINE_FORMAT, parse_manifest
 from flint.assets.server import AssetServer
 from flint.core.console import (
@@ -165,7 +190,13 @@ from flint.devtools.overlays import FlintDevOverlays
 from flint.core.jobs import JobPool, NO_JOB, run_parallel_ctx
 from flint.core.lz4 import address_of
 from flint.core.memory import (
+    FLINT_HEAP_TIER_LARGE,
+    FLINT_HEAP_TIER_OFFSET,
+    FLINT_HEAP_TIER_SLAB,
+    FlintHeap,
+    MEM_ASSETS,
     MEM_FRAME,
+    MEM_MESH,
     ScratchArena,
     SlabPageAllocator,
     mem_live,
@@ -2297,6 +2328,443 @@ def test_pillar9_v8_cvars_detmath_detsort_crash_origin() raises:
     print("  [PASS] (9) Round 4 v8: Live CVarRegistry (zero shadow islands), DVec3/DQuat/DMat4 + det_*_f64, generic MinHeap/detsort, RSS/ELF symtab/flight recorder, atomic WorldOrigin rebase")
 
 
+def _build_wasm_call_indirect_table() -> List[UInt8]:
+    """Wasm32 module with Table (section 4), Element (section 9), and `call_indirect` (0x11):
+      - func 0: (i32) -> i32  => x + 10
+      - func 1: (i32) -> i32  => x * 3
+      - table 0: funcref [2..2], elem [0, 1] at offset 0
+      - export `dispatch(idx: i32, x: i32) -> i32`: calls table[idx](x) via `call_indirect (type 0) 0`
+    """
+    var w = _wasm_header()
+    # Type 0: (i32) -> i32; Type 1: (i32, i32) -> i32
+    var sec_type = List[UInt8]()
+    _push_uleb(sec_type, 2)
+    for b in [UInt8(0x60), 1, WASM_VAL_I32, 1, WASM_VAL_I32]: sec_type.append(b)
+    for b in [UInt8(0x60), 2, WASM_VAL_I32, WASM_VAL_I32, 1, WASM_VAL_I32]: sec_type.append(b)
+    _push_section(w, 1, sec_type)
+
+    # Funcs: 0->type0, 1->type0, 2->type1
+    var sec_func: List[UInt8] = [3, 0, 0, 1]
+    _push_section(w, 3, sec_func)
+
+    # Table section (id=4): 1 table, elem_type=0x70 (funcref), limits has_max=1, min=2, max=2
+    var sec_table: List[UInt8] = [1, 0x70, 1, 2, 2]
+    _push_section(w, 4, sec_table)
+
+    # Export "dispatch" -> func 2
+    var sec_exp = List[UInt8]()
+    _push_uleb(sec_exp, 1)
+    _push_str_wasm(sec_exp, "dispatch")
+    sec_exp.append(0x00)
+    _push_uleb(sec_exp, 2)
+    _push_section(w, 7, sec_exp)
+
+    # Element section (id=9): 1 active segment for table 0, offset i32.const 0, end, 2 func indices [0, 1]
+    var sec_elem: List[UInt8] = [1, 0, 0x41, 0, 0x0B, 2, 0, 1]
+    _push_section(w, 9, sec_elem)
+
+    # Code section (id=10): 3 bodies
+    var f0: List[UInt8] = [0, 0x20, 0, 0x41, 10, 0x6A, 0x0B]  # local.get 0; i32.const 10; i32.add; end
+    var f1: List[UInt8] = [0, 0x20, 0, 0x41, 3, 0x6C, 0x0B]   # local.get 0; i32.const 3; i32.mul; end
+    # f2(idx=local0, x=local1): local.get 1; local.get 0; call_indirect type=0 table=0; end
+    var f2: List[UInt8] = [0, 0x20, 1, 0x20, 0, 0x11, 0, 0, 0x0B]
+    var sec_code = List[UInt8]()
+    _push_uleb(sec_code, 3)
+    _push_uleb(sec_code, len(f0))
+    for b in f0: sec_code.append(b)
+    _push_uleb(sec_code, len(f1))
+    for b in f1: sec_code.append(b)
+    _push_uleb(sec_code, len(f2))
+    for b in f2: sec_code.append(b)
+    _push_section(w, 10, sec_code)
+    return w^
+
+
+def _build_wasm_despawn_first() -> List[UInt8]:
+    """Wasm32 module importing `flint_ecs_entity_handle` and `flint_ecs_despawn`, despawning entity 0."""
+    var w = _wasm_header()
+    var sec_type = List[UInt8]()
+    _push_uleb(sec_type, 2)
+    for b in [UInt8(0x60), 0, 0]: sec_type.append(b)                         # type 0: () -> ()
+    for b in [UInt8(0x60), 1, WASM_VAL_I32, 1, WASM_VAL_I32]: sec_type.append(b)  # type 1: (i32) -> i32
+    _push_section(w, 1, sec_type)
+
+    var sec_imp = List[UInt8]()
+    _push_uleb(sec_imp, 2)
+    _push_str_wasm(sec_imp, "flint"); _push_str_wasm(sec_imp, "flint_ecs_entity_handle"); sec_imp.append(0x00); _push_uleb(sec_imp, 1)
+    _push_str_wasm(sec_imp, "flint"); _push_str_wasm(sec_imp, "flint_ecs_despawn"); sec_imp.append(0x00); _push_uleb(sec_imp, 1)
+    _push_section(w, 2, sec_imp)
+
+    var sec_func: List[UInt8] = [1, 0]
+    _push_section(w, 3, sec_func)
+
+    var sec_exp = List[UInt8]()
+    _push_uleb(sec_exp, 1)
+    _push_str_wasm(sec_exp, "despawn0")
+    sec_exp.append(0x00)
+    _push_uleb(sec_exp, 2)
+    _push_section(w, 7, sec_exp)
+
+    # body: i32.const 0; call 0 (entity_handle); call 1 (despawn); drop; end
+    var body: List[UInt8] = [0, 0x41, 0, 0x10, 0, 0x10, 1, 0x1A, 0x0B]
+    var sec_code = List[UInt8]()
+    _push_uleb(sec_code, 1)
+    _push_uleb(sec_code, len(body))
+    for b in body: sec_code.append(b)
+    _push_section(w, 10, sec_code)
+    return w^
+
+
+def _build_wasm_read_f32_at_offset(field_offset: Int) -> List[UInt8]:
+    """Wasm32 module that calls `flint_ecs_read_f32(entity_handle(0), 0, field_offset)`."""
+    var w = _wasm_header()
+    var sec_type = List[UInt8]()
+    _push_uleb(sec_type, 3)
+    for b in [UInt8(0x60), 0, 0]: sec_type.append(b)
+    for b in [UInt8(0x60), 1, WASM_VAL_I32, 1, WASM_VAL_I32]: sec_type.append(b)
+    for b in [UInt8(0x60), 3, WASM_VAL_I32, WASM_VAL_I32, WASM_VAL_I32, 1, WASM_VAL_F32]: sec_type.append(b)
+    _push_section(w, 1, sec_type)
+
+    var sec_imp = List[UInt8]()
+    _push_uleb(sec_imp, 2)
+    _push_str_wasm(sec_imp, "flint"); _push_str_wasm(sec_imp, "flint_ecs_entity_handle"); sec_imp.append(0x00); _push_uleb(sec_imp, 1)
+    _push_str_wasm(sec_imp, "flint"); _push_str_wasm(sec_imp, "flint_ecs_read_f32"); sec_imp.append(0x00); _push_uleb(sec_imp, 2)
+    _push_section(w, 2, sec_imp)
+
+    var sec_func: List[UInt8] = [1, 0]
+    _push_section(w, 3, sec_func)
+
+    var sec_exp = List[UInt8]()
+    _push_uleb(sec_exp, 1)
+    _push_str_wasm(sec_exp, "probe")
+    sec_exp.append(0x00)
+    _push_uleb(sec_exp, 2)
+    _push_section(w, 7, sec_exp)
+
+    var body = List[UInt8]()
+    body.append(0)
+    body.append(0x41); body.append(0)
+    body.append(0x10); body.append(0)  # entity_handle(0)
+    body.append(0x41); body.append(0)  # comp_handle = 0
+    body.append(0x41); _push_sleb(body, field_offset)
+    body.append(0x10); body.append(1)  # read_f32
+    body.append(0x1A)                  # drop
+    body.append(0x0B)
+    var sec_code = List[UInt8]()
+    _push_uleb(sec_code, 1)
+    _push_uleb(sec_code, len(body))
+    for b in body: sec_code.append(b)
+    _push_section(w, 10, sec_code)
+    return w^
+
+
+def test_pillar10_v9_cutover_wasm_bridge_querycache_heap_schema_origin() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#025) Ed25519 signing wired into EngineApp.register_sandboxed_mod & hot_swap_mod + ModHostBridgePlugin
+    var ed_seed = List[UInt8](length=32, fill=UInt8(0))
+    for i in range(32):
+        ed_seed[i] = UInt8((i * 17 + 5) & 0xFF)
+    var ed_pub = ed25519_public_key_from_seed(ed_seed)
+    var hex_chars = "0123456789abcdef".as_bytes()
+    var ed_seed_hex = String()
+    var ed_pub_hex = String()
+    for i in range(32):
+        var sb = Int(ed_seed[i])
+        ed_seed_hex += String(chr(Int(hex_chars[(sb >> 4) & 0xF])))
+        ed_seed_hex += String(chr(Int(hex_chars[sb & 0xF])))
+        var pb = Int(ed_pub[i])
+        ed_pub_hex += String(chr(Int(hex_chars[(pb >> 4) & 0xF])))
+        ed_pub_hex += String(chr(Int(hex_chars[pb & 0xF])))
+
+    var m1_wasm = _build_wasm_ecs_mod(Float32(5.0), "V9:ED1")
+    var m1_man = ModManifest("v9-ed-mod", "1.0.0", MOD_CAP_ALL, fuel_limit=50000, max_memory_pages=4)
+    m1_man.signature_hex = sign_flmod_manifest_ed25519(m1_man, m1_wasm, ed_seed_hex)
+    assert_true(verify_flmod_manifest_ed25519(m1_man, m1_wasm, ed_pub_hex))
+
+    var app = EngineApp(AppConfig(title="v9-bridge-test", headless=True, worker_threads=2))
+    app.add_plugin(ModHostBridgePlugin())
+    var hp_tid = app.register_component[ModHealth]()
+    var e1 = app.world.spawn_empty()
+    _ = app.world.insert[ModHealth](e1, ModHealth(Float32(20.0), 7))
+
+    # Register POD schema in PodSchemaRegistryResource so VM enforces field-type validation
+    var pod_reg = PodSchemaRegistryResource()
+    var hp_schema = PodComponentSchema("ModHealth", 8)
+    hp_schema.component_hash = ModHealth.COMPONENT_ID
+    assert_true(hp_schema.add_field(PodFieldDesc("hp", POD_FIELD_F32, 0, 4)))
+    assert_true(hp_schema.add_field(PodFieldDesc("bonus", POD_FIELD_INT, 4, 4)))
+    pod_reg.schemas.append(hp_schema^)
+    app.insert_resource[PodSchemaRegistryResource](pod_reg^)
+
+    var rw_mask = ComponentBitSet().with_bit(hp_tid)
+    var exposed: List[Int] = [hp_tid]
+    var sid = app.register_sandboxed_mod(
+        "v9-ed-mod",
+        STAGE_UPDATE,
+        m1_man.copy(),
+        m1_wasm,
+        "on_step",
+        reads=rw_mask,
+        writes=rw_mask,
+        exposed_comp_tids=exposed,
+        ed25519_public_key_hex=ed_pub_hex,
+    )
+    assert_true(sid >= 0)
+    app.startup()
+    app.step_one_frame(Float32(1.0 / 60.0))
+
+    assert_true(abs(app.world.get_ptr[ModHealth](e1).value()[unsafe_offset=0].hp - Float32(25.0)) < Float32(1e-4))
+    # Verify ModHostBridgePlugin drained UI labels, Events, and logs into native Flint resources!
+    var ui_ov_opt = app.resources.get_ptr[ModUiOverlayResource]()
+    assert_true(Bool(ui_ov_opt))
+    assert_equal(len(ui_ov_opt.value()[unsafe_offset=0].labels), 1)
+    assert_equal(ui_ov_opt.value()[unsafe_offset=0].labels[0].text, "V9:ED1")
+    var ev_res_opt = app.resources.get_ptr[ModEventsResource]()
+    assert_true(Bool(ev_res_opt))
+    assert_true(ev_res_opt.value()[unsafe_offset=0].events.total_sent >= 1)
+    var st_opt = app.resources.get_ptr[ModHostBridgeStateResource]()
+    assert_true(Bool(st_opt))
+    assert_true(st_opt.value()[unsafe_offset=0].total_labels_forwarded >= 1)
+    assert_true(st_opt.value()[unsafe_offset=0].total_events_forwarded >= 1)
+    assert_true(st_opt.value()[unsafe_offset=0].total_logs_forwarded >= 1)
+
+    # Hot-swap with Ed25519 public key!
+    var m2_wasm = _build_wasm_ecs_mod(Float32(15.0), "V9:ED2")
+    var m2_man = ModManifest("v9-ed-mod", "2.0.0", MOD_CAP_ALL, fuel_limit=50000, max_memory_pages=4)
+    m2_man.signature_hex = sign_flmod_manifest_ed25519(m2_man, m2_wasm, ed_seed_hex)
+    assert_true(app.hot_swap_mod("v9-ed-mod", m2_man^, m2_wasm, "on_step", ed25519_public_key_hex=ed_pub_hex))
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(abs(app.world.get_ptr[ModHealth](e1).value()[unsafe_offset=0].hp - Float32(40.0)) < Float32(1e-4))
+    assert_equal(app.resources.get_ptr[ModUiOverlayResource]().value()[unsafe_offset=0].labels[0].text, "V9:ED2")
+    app.shutdown()
+
+    # 2. (#025) Wasm32 Table/Element/call_indirect (0x11) + WASM_HOST_ECS_DESPAWN + PodSchema field-type validation
+    var ci_wasm = _build_wasm_call_indirect_table()
+    var ci_vm = ModSandboxVm(ModManifest("ci-mod", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=10000))
+    ci_vm.load_wasm(ci_wasm, allow_unsigned=True)
+    var a0: List[WasmVal] = [WasmVal.i32(0), WasmVal.i32(7)]
+    assert_equal(ci_vm.call_export("dispatch", a0), TRAP_NONE)
+    assert_equal(Int32(UInt32(ci_vm.last_results[0].bits & UInt64(0xFFFFFFFF))), Int32(17))
+    var a1: List[WasmVal] = [WasmVal.i32(1), WasmVal.i32(7)]
+    assert_equal(ci_vm.call_export("dispatch", a1), TRAP_NONE)
+    assert_equal(Int32(UInt32(ci_vm.last_results[0].bits & UInt64(0xFFFFFFFF))), Int32(21))
+    var a_oob: List[WasmVal] = [WasmVal.i32(5), WasmVal.i32(7)]
+    assert_equal(ci_vm.call_export("dispatch", a_oob), TRAP_BOUNDS)
+
+    # WASM_HOST_ECS_DESPAWN
+    var w_desp = World()
+    var hp_tid_d = w_desp.register_component[ModHealth]()
+    var ed0 = w_desp.spawn_empty()
+    _ = w_desp.insert[ModHealth](ed0, ModHealth(Float32(99.0), 1))
+    var desp_wasm = _build_wasm_despawn_first()
+    var desp_ro = ModSandboxVm(ModManifest("desp-ro", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=10000))
+    desp_ro.load_wasm(desp_wasm, allow_unsigned=True)
+    assert_equal(desp_ro.call_export_with_world("despawn0", w_desp, [hp_tid_d]), TRAP_CAPABILITY_DENIED)
+    assert_true(w_desp.is_alive(ed0))
+    var desp_rw = ModSandboxVm(ModManifest("desp-rw", "1.0.0", MOD_CAP_ECS_READ | MOD_CAP_ECS_WRITE, fuel_limit=10000))
+    desp_rw.load_wasm(desp_wasm, allow_unsigned=True)
+    assert_equal(desp_rw.call_export_with_world("despawn0", w_desp, [hp_tid_d]), TRAP_NONE)
+    assert_false(w_desp.is_alive(ed0))
+
+    # PodSchemaRegistryResource field-type validation: offset 0 is F32 (valid), offset 4 is INT (reading F32 must trap!)
+    var w_pod = World()
+    var tid_pod = w_pod.register_component[ModHealth]()
+    var epod = w_pod.spawn_empty()
+    _ = w_pod.insert[ModHealth](epod, ModHealth(Float32(42.0), 123))
+    var ps = PodComponentSchema("ModHealth", 8)
+    ps.component_hash = ModHealth.COMPONENT_ID
+    assert_true(ps.add_field(PodFieldDesc("hp", POD_FIELD_F32, 0, 4)))
+    assert_true(ps.add_field(PodFieldDesc("bonus", POD_FIELD_INT, 4, 4)))
+    var ok_vm = ModSandboxVm(ModManifest("pod-ok", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=10000))
+    ok_vm.pod_schemas.append(ps.copy())
+    ok_vm.load_wasm(_build_wasm_read_f32_at_offset(0), allow_unsigned=True)
+    assert_equal(ok_vm.call_export_with_world("probe", w_pod, [tid_pod]), TRAP_NONE)
+    var bad_vm = ModSandboxVm(ModManifest("pod-bad", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=10000))
+    bad_vm.pod_schemas.append(ps.copy())
+    bad_vm.load_wasm(_build_wasm_read_f32_at_offset(4), allow_unsigned=True)
+    assert_equal(bad_vm.call_export_with_world("probe", w_pod, [tid_pod]), TRAP_BOUNDS)
+
+    # 3. (#019) QueryCache hits on par_for_each1 & snapshot_prev_global_transforms + _smallest_sparse_driver fast path
+    var w_qc = World()
+    register_transform_components(w_qc)
+    var tid_a_qc = w_qc.register_component[CompA]()
+    var tid_sp_qc = w_qc.register_component[R2SparseBoost]()
+    var qc_pool = JobPool()
+    assert_true(memory_install())
+    var frame_before_pool = mem_live(MEM_FRAME)
+    assert_true(qc_pool.allocate())
+    assert_true(mem_live(MEM_FRAME) > frame_before_pool)
+    assert_true(qc_pool.start(2))
+    for i in range(64):
+        var e = w_qc.spawn_empty()
+        _ = w_qc.insert[CompA](e, CompA(Float32(i)))
+        var gt = GlobalTransform(); gt.translation = Vec3(Float32(i), 0.0, 0.0)
+        _ = w_qc.insert[GlobalTransform](e, gt^)
+        _ = w_qc.insert[PrevGlobalTransform](e, PrevGlobalTransform())
+        if i < 3:
+            _ = w_qc.insert[R2SparseBoost](e, R2SparseBoost(Float32(2.0)))
+    var hits0 = w_qc.query_cache.hits
+    w_qc.par_for_each1[CompA](qc_pool, _r2_par1_kernel, 0)
+    w_qc.par_for_each1[CompA](qc_pool, _r2_par1_kernel, 0)
+    assert_true(w_qc.query_cache.hits > hits0)
+    var hits1 = w_qc.query_cache.hits
+    snapshot_prev_global_transforms(w_qc, qc_pool)
+    snapshot_prev_global_transforms(w_qc, qc_pool)
+    assert_true(w_qc.query_cache.hits > hits1)
+    # _smallest_sparse_driver fast path: 64 table entities, only 3 sparse entities
+    var qs_sp = QueryState([tid_a_qc, tid_sp_qc])
+    _ = qs_sp.sync(w_qc)
+    assert_true(qs_sp.sparse_driver_sidx >= 0)
+    _ = par_for_each_chunk[_r2_sparse_chunk_kernel](w_qc, qs_sp, qc_pool, 0)
+    qc_pool.stop()
+    assert_equal(mem_live(MEM_FRAME), frame_before_pool)
+
+    # 4. (#020) Tagged 3-tier FlintHeap (Slab <=256KiB, OffsetAllocator 256KiB..16MiB, MemCharge mmap >16MiB)
+    var heap = FlintHeap(default_tag=MEM_ASSETS)
+    var a_slab = heap.alloc_tagged(512, MEM_MESH)
+    var a_off = heap.alloc_tagged(512 * 1024, MEM_MESH)
+    var a_lrg = heap.alloc_tagged(17 * 1024 * 1024, MEM_MESH)
+    assert_true(a_slab.ok() and a_slab.tier == FLINT_HEAP_TIER_SLAB)
+    assert_true(a_off.ok() and a_off.tier == FLINT_HEAP_TIER_OFFSET)
+    assert_true(a_lrg.ok() and a_lrg.tier == FLINT_HEAP_TIER_LARGE)
+    assert_equal(heap.tier_of(a_slab.ptr), FLINT_HEAP_TIER_SLAB)
+    assert_equal(heap.tier_of(a_off.ptr), FLINT_HEAP_TIER_OFFSET)
+    assert_equal(heap.tier_of(a_lrg.ptr), FLINT_HEAP_TIER_LARGE)
+    assert_true(heap.live_bytes >= 17 * 1024 * 1024 + 512 * 1024 + 512)
+    assert_true(heap.free_alloc(a_slab))
+    assert_true(heap.free_alloc(a_off))
+    assert_true(heap.free_alloc(a_lrg))
+    assert_equal(heap.live_bytes, 0)
+
+    # 5. (#023/#030) flint.core.schema TLV + UnknownFieldBag + (version, min_reader_version) headers
+    # 5a. World.snapshot_blob / restore_blob preserves unknown TLV fields
+    var w_snap = World()
+    _ = w_snap.register_component[CompA]()
+    var es0 = w_snap.spawn_empty()
+    _ = w_snap.insert[CompA](es0, CompA(Float32(3.14)))
+    var raw_bw = BlobWriter()
+    w_snap.snapshot_blob(raw_bw)
+    var future_w = SchemaTlvWriter(schema_version=2)
+    future_w.write_bytes(schema_tag["ecs2_blob"](), raw_bw.data)
+    future_w.write_string(schema_tag["future_v99_tag"](), "kept-intact")
+    var w_rest = World()
+    _ = w_rest.register_component[CompA]()
+    w_rest.restore_blob(future_w.finish())
+    assert_equal(w_rest.preserved_unknown_fields.count(), 1)
+
+    # 5b. Scene.save_flscnb_tlv_bytes / load_flscnb_bytes preserves unknown fields
+    var reg_s = ComponentRegistry()
+    var sc_src = Scene()
+    var sw_e = World()
+    var sc_tlv = sc_src.save_flscnb_tlv_bytes(sw_e, reg_s)
+    var sc_loaded = Scene()
+    var sw_dst = World()
+    _ = sc_loaded.load_flscnb_bytes(sw_dst, reg_s, sc_tlv)
+    assert_equal(sc_loaded.preserved_unknown_fields.count(), 0)
+
+    # 5c. HotReloadHost TLV checkpoint roundtrip with UnknownFieldBag
+    var hrh = HotReloadHost()
+    var hr_res = Resources()
+    var hr_blob = hrh.save_reload_checkpoint_tlv(w_snap, hr_res)
+    var w_hr_dst = World()
+    _ = w_hr_dst.register_component[CompA]()
+    var hr_unk = hrh.restore_reload_checkpoint_tlv(hr_blob, w_hr_dst, hr_res)
+    assert_equal(hr_unk.count(), 0)
+
+    # 5d. flpk_v3 (version, min_reader_version) on Mesh/Texture/BVH8/FAUD/FRIG + manifest.mojo
+    var gp = AaaGeometryPool()
+    var m_slab_ok = encode_cooked_mesh_slab(gp)
+    assert_true(decode_cooked_mesh_slab(m_slab_ok)[0])
+    var m_slab_future = encode_cooked_mesh_slab(gp, version=99, min_reader_version=99)
+    assert_false(decode_cooked_mesh_slab(m_slab_future)[0])
+
+    var t_mips = List[List[UInt8]]()
+    t_mips.append(List[UInt8](length=16, fill=UInt8(0xAA)))
+    var t_slab_ok = encode_texture_tail_slab(4, 4, TEX_FMT_BC7_SRGB, 0, t_mips)
+    assert_true(decode_texture_tail_slab(t_slab_ok)[0])
+    var t_slab_future = encode_texture_tail_slab(4, 4, TEX_FMT_BC7_SRGB, 0, t_mips, version=99, min_reader_version=99)
+    assert_false(decode_texture_tail_slab(t_slab_future)[0])
+
+    var bvh_empty = Bvh8MeshCollider()
+    var b_slab_ok = encode_bvh8_collider_slab(bvh_empty)
+    assert_true(decode_bvh8_collider_slab(b_slab_ok)[0])
+    var b_slab_future = encode_bvh8_collider_slab(bvh_empty, version=99, min_reader_version=99)
+    assert_false(decode_bvh8_collider_slab(b_slab_future)[0])
+
+    var pcm_s: List[Int16] = [Int16(100), Int16(-100)]
+    var a_slab_ok = encode_audio_pcm_slab(1, 48000, pcm_s)
+    assert_true(decode_audio_pcm_slab(a_slab_ok)[0])
+    var a_slab_future = encode_audio_pcm_slab(1, 48000, pcm_s, version=99, min_reader_version=99)
+    assert_false(decode_audio_pcm_slab(a_slab_future)[0])
+
+    var rig_raw = List[UInt8]("RIG!".as_bytes())
+    var r_slab_ok = encode_cooked_rig_slab(rig_raw)
+    assert_true(decode_cooked_rig_slab(r_slab_ok)[0])
+    var r_slab_future = encode_cooked_rig_slab(rig_raw, version=99, min_reader_version=99)
+    assert_false(decode_cooked_rig_slab(r_slab_future)[0])
+
+    var man_ok_s = '{"asset":"hero","engine_format":' + String(ENGINE_FORMAT + 1) + ',"min_reader_version":' + String(ENGINE_FORMAT) + '}'
+    var man_ok = parse_manifest(List[UInt8](man_ok_s.as_bytes()))
+    assert_true(man_ok.valid)
+    var man_fut_s = '{"asset":"hero","engine_format":99,"min_reader_version":99}'
+    var man_future = parse_manifest(List[UInt8](man_fut_s.as_bytes()))
+    assert_false(man_future.valid)
+
+    # 6. (#022) WorldOrigin.maybe_rebase invalidates TransformPropagationCache + WorldCellStreamer origin offsets
+    var w_orig = World()
+    register_transform_components(w_orig)
+    var eo = w_orig.spawn_empty()
+    _ = w_orig.insert[LocalTransform](eo, LocalTransform(Vec3(650.0, 2.0, 0.0)))
+    _ = w_orig.insert[GlobalTransform](eo, GlobalTransform())
+    var tcache = TransformPropagationCache()
+    var tpool = JobPool()
+    propagate_transforms_parallel_cached(w_orig, tpool, tcache)
+    assert_true(tcache.last_propagated_tick > 0)
+    var wo = WorldOrigin(0.0, 0.0, 0.0, sector_size=512.0, rebase_threshold=512.0)
+    var rb_res = wo.maybe_rebase(w_orig, Vec3(650.0, 2.0, 0.0), tcache)
+    assert_true(rb_res[0])
+    assert_equal(Int(tcache.last_propagated_tick), 0)
+
+    # WorldCellStreamer save/load with non-zero WorldOrigin offset preserves exact world coordinates!
+    var cell_dir = "/tmp/flint_v9_stream_origin_" + String(pid)
+    _ = make_dirs(cell_dir)
+    var ws_world = World()
+    register_transform_components(ws_world)
+    var reg_ws = ComponentRegistry()
+    reg_ws.register[LocalTransform]()
+    reg_ws.register[CellActor]()
+    var cell_scene_path = cell_dir + "/c_8_0.flscnb"
+    var empty_sc = Scene("c_8_0")
+    var empty_w = World()
+    assert_true(empty_sc.save_flscnb_file(cell_scene_path, empty_w, reg_ws))
+    var assets_ws = AssetServer()
+    assets_ws.loose_root = cell_dir
+    assets_ws.index_loose_directory()
+    var streamer = WorldCellStreamer(cell_size=64.0, radius=0, save_directory=cell_dir)
+    streamer.define_cell(WorldCell("c_8_0", 8, 0, "c_8_0.flscnb"))
+    # Load cell (8,0) at origin (512.0, 0.0) and adopt an actor at local_x=8.0 -> world_x=520.0
+    _ = streamer.update(ws_world, reg_ws, assets_ws, Vec3(8.0, 0.0, 0.0), origin_x=512.0, origin_z=0.0)
+    assert_equal(streamer.resident_count(), 1)
+    var ea = ws_world.spawn_empty()
+    _ = ws_world.insert[LocalTransform](ea, LocalTransform(Vec3(8.0, 3.0, 12.0)))
+    _ = ws_world.insert[CellActor](ea, CellActor("beacon"))
+    streamer.adopt(ws_world, "c_8_0", ea)
+    # Move camera far away to evict & durably save with origin_x=512.0
+    _ = streamer.update(ws_world, reg_ws, assets_ws, Vec3(-4000.0, 0.0, 0.0), origin_x=512.0, origin_z=0.0)
+    assert_equal(streamer.resident_count(), 0)
+    assert_true(streamer.saves >= 1)
+    # Reload cell (8,0) at origin (0.0, 0.0) -> local_x MUST equal 520.0!
+    _ = streamer.update(ws_world, reg_ws, assets_ws, Vec3(520.0, 0.0, 0.0), origin_x=0.0, origin_z=0.0)
+    var re_e = streamer.resolve(ws_world, "c_8_0/beacon")
+    assert_true(re_e.valid())
+    var re_lt = ws_world.get_ptr[LocalTransform](re_e).value()[unsafe_offset=0]
+    assert_true(abs(re_lt.translation.x - Float32(520.0)) < Float32(1e-3))
+    _ = remove_file(cell_scene_path)
+    _ = remove_file(streamer._save_path(0))
+    print("  [PASS] (10) Round 5 v9: Ed25519+ModHostBridgePlugin+call_indirect+despawn+PodSchema, QueryCache+FlintHeap+JobPool MEM_FRAME, flint.core.schema TLV/min_reader, WorldOrigin cache+streamer")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -2308,4 +2776,5 @@ def main() raises:
     test_pillar7_r2_core_ecs_scene_profiler_wasm_hardening()
     test_pillar8_v7_core_cvars_wasm_drain_ed25519_schema_origin()
     test_pillar9_v8_cvars_detmath_detsort_crash_origin()
+    test_pillar10_v9_cutover_wasm_bridge_querycache_heap_schema_origin()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

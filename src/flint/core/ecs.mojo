@@ -16,6 +16,7 @@ from std.sys import size_of
 from flint.core.jobs import JobPool, JobBody, run_jobs_affine, run_parallel_ctx
 from flint.core.memory import MemCharge, MEM_ENTITIES
 from flint.core.serial import BlobWriter, BlobReader, fourcc
+from flint.platform.os import os_yield_thread
 
 comptime FLINT_MAGIC: UInt32 = 0x544E4C46  # "FLNT"
 comptime FLINT_ECS_VERSION: Int = 1
@@ -366,7 +367,7 @@ struct EntityCommandBuffer(Movable):
             var expected = Int64(0)
             if p[unsafe_offset=0].compare_exchange(expected, Int64(1)):
                 return
-            _ = external_call["sched_yield", Int32]()
+            os_yield_thread()
 
     @always_inline
     def _release(self):

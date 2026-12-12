@@ -46,6 +46,7 @@ from flint.scene.transform_hierarchy import (
     Parent,
     PrevGlobalTransform,
     SerializableComponent,
+    TransformPropagationCache,
     set_parent,
 )
 
@@ -159,6 +160,35 @@ struct _CellLoadJobCtx(Movable):
         self.worker_done = 0
 
 
+def _shift_cell_transforms(mut world: World, entities: List[Entity], dx: Float64, dz: Float64):
+    """Shifts root `LocalTransform` and all `GlobalTransform`/`PrevGlobalTransform` in `entities` by `(dx, 0, dz)`."""
+    if dx == 0.0 and dz == 0.0:
+        return
+    var shift = Vec3(Float32(dx), Float32(0.0), Float32(dz))
+    for i in range(len(entities)):
+        var e = entities[i]
+        if not world.is_alive(e):
+            continue
+        if not world.has[Parent](e):
+            var lt = world.get_ptr_mut[LocalTransform](e)
+            if lt:
+                lt.value()[unsafe_offset=0].translation = lt.value()[unsafe_offset=0].translation + shift
+        var gt = world.get_ptr_mut[GlobalTransform](e)
+        if gt:
+            ref g = gt.value()[unsafe_offset=0]
+            g.translation = g.translation + shift
+            g.matrix.values[12] += shift.x
+            g.matrix.values[13] += shift.y
+            g.matrix.values[14] += shift.z
+        var pgt = world.get_ptr_mut[PrevGlobalTransform](e)
+        if pgt:
+            ref pg = pgt.value()[unsafe_offset=0].value
+            pg.translation = pg.translation + shift
+            pg.matrix.values[12] += shift.x
+            pg.matrix.values[13] += shift.y
+            pg.matrix.values[14] += shift.z
+
+
 struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
     """Double-precision (`Float64`) floating-origin resource for large open worlds.
 
@@ -217,10 +247,18 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
             Float32(world_pos.z - self.origin_z),
         )
 
-    def maybe_rebase(mut self, mut world: World, focus_local: Vec3) -> Tuple[Bool, Vec3]:
+    def maybe_rebase(
+        mut self, mut world: World, focus_local: Vec3, mut cache: TransformPropagationCache
+    ) -> Tuple[Bool, Vec3]:
+        """Rebases floating origin and invalidates `TransformPropagationCache` on shift."""
+        return self.maybe_rebase(world, focus_local, Int(Pointer(to=cache)))
+
+    def maybe_rebase(
+        mut self, mut world: World, focus_local: Vec3, cache_addr: Int = 0
+    ) -> Tuple[Bool, Vec3]:
         """Atomically rebases `LocalTransform` (roots), `GlobalTransform` (translation + 4x4 matrix),
-        `PrevGlobalTransform` (translation + 4x4 matrix), ECS dirty ticks, and origin/cell coordinates
-        when `focus_local` drifts beyond `rebase_threshold` on X or Z.
+        `PrevGlobalTransform` (translation + 4x4 matrix), ECS dirty ticks, `TransformPropagationCache`,
+        and origin/cell coordinates when `focus_local` drifts beyond `rebase_threshold` on X or Z.
         Returns `(did_rebase, rebased_focus_local)`."""
         if (
             abs(Float64(focus_local.x)) < self.rebase_threshold
@@ -268,6 +306,10 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
                 pg.matrix.values[12] += shift.x
                 pg.matrix.values[13] += shift.y
                 pg.matrix.values[14] += shift.z
+        if cache_addr != 0:
+            Pointer[TransformPropagationCache, MutAnyOrigin](unsafe_from_address=cache_addr)[
+                unsafe_offset=0
+            ].invalidate()
         self.rebase_count += 1
         return (True, focus_local + shift)
 
@@ -594,12 +636,28 @@ struct WorldCellStreamer(Movable):
     def _save_path(self, index: Int) -> String:
         return self.save_directory + "/" + AssetUuid.from_path(self.cells[index].id).format() + ".flscnb"
 
-    def _save(mut self, world: World, registry: ComponentRegistry, i: Int) raises:
+    def _save(
+        mut self,
+        world: World,
+        registry: ComponentRegistry,
+        i: Int,
+        origin_x: Float64 = 0.0,
+        origin_z: Float64 = 0.0,
+    ) raises:
         if self.save_directory.byte_length() == 0:
             return
         ref cell = self._resident[i]
         var scene = Scene(self.cells[cell.index].id)
-        var data = scene.save_flscnb_entities(world, registry, cell.entities)
+        var data: List[UInt8]
+        if origin_x != 0.0 or origin_z != 0.0:
+            var staged_w = World()
+            var staged_ents = List[Entity]()
+            Self._snapshot_cell_to_staged(
+                world, registry, cell.entities, staged_w, staged_ents, origin_x, origin_z
+            )
+            data = scene.save_flscnb_entities(staged_w, registry, staged_ents)
+        else:
+            data = scene.save_flscnb_entities(world, registry, cell.entities)
         var digest = fnv64(data)
         if digest != cell.baseline:
             if not make_dirs(self.save_directory) or not write_file_durable(self._save_path(cell.index), data):
@@ -607,10 +665,16 @@ struct WorldCellStreamer(Movable):
             cell.baseline = digest
             self.saves += 1
 
-    def checkpoint(mut self, world: World, registry: ComponentRegistry) raises:
+    def checkpoint(
+        mut self,
+        world: World,
+        registry: ComponentRegistry,
+        origin_x: Float64 = 0.0,
+        origin_z: Float64 = 0.0,
+    ) raises:
         """Persist changes in the current window, including a partially completed transition."""
         for i in range(len(self._resident)):
-            self._save(world, registry, i)
+            self._save(world, registry, i, origin_x, origin_z)
 
     def _unload(mut self, mut world: World, i: Int):
         ref cell = self._resident[i]
@@ -627,7 +691,15 @@ struct WorldCellStreamer(Movable):
             self._unload(world, len(self._resident) - 1)
             self.evictions += 1
 
-    def _load(mut self, mut world: World, registry: ComponentRegistry, mut assets: AssetServer, idx: Int) raises:
+    def _load(
+        mut self,
+        mut world: World,
+        registry: ComponentRegistry,
+        mut assets: AssetServer,
+        idx: Int,
+        origin_x: Float64 = 0.0,
+        origin_z: Float64 = 0.0,
+    ) raises:
         var scene = Scene(self.cells[idx].id)
         var members = List[Entity]()
         var saved = self._save_path(idx)
@@ -668,6 +740,8 @@ struct WorldCellStreamer(Movable):
         if self.save_directory.byte_length() > 0:
             scene.name = self.cells[idx].id
             baseline = fnv64(scene.save_flscnb_entities(world, registry, members))
+        # Shift freshly loaded canonical world-space roots into the active local origin frame.
+        _shift_cell_transforms(world, members, -origin_x, -origin_z)
         self._resident.append(_ResidentCell(idx, members^, ids^, baseline))
 
     def update(
@@ -719,13 +793,13 @@ struct WorldCellStreamer(Movable):
                 ):
                     pending += 1
                     continue
-                self._load(world, registry, assets, idx)
+                self._load(world, registry, assets, idx, origin_x, origin_z)
                 added += 1
             # Make outgoing edits durable before removing a single previous cell.
             for i in range(previous):
                 ref cell = self.cells[self._resident[i].index]
                 if abs(cell.x - x) > self.radius or abs(cell.z - z) > self.radius:
-                    self._save(world, registry, i)
+                    self._save(world, registry, i, origin_x, origin_z)
         except err:
             while len(self._resident) > previous:
                 self._unload(world, len(self._resident) - 1)
@@ -790,9 +864,12 @@ struct WorldCellStreamer(Movable):
         entities: List[Entity],
         mut staged: World,
         mut staged_ents: List[Entity],
+        origin_x: Float64 = 0.0,
+        origin_z: Float64 = 0.0,
     ):
         """Fast main-thread entity snapshot into an isolated staging `World` so `save_flscnb_entities`
-        and `lz4_pack` execute completely off the main thread."""
+        and `lz4_pack` execute completely off the main thread. Re-applies `(+origin_x, +origin_z)`
+        so persisted cells always use canonical world coordinates."""
         registry.ensure_registered_in_world(staged)
         staged_ents = staged.merge_from_staged(world, entities)
         # Remap intra-cell Parent links from live `world` handles onto `staged_ents`.
@@ -815,6 +892,7 @@ struct WorldCellStreamer(Movable):
                 var hit = live_to_slot.get((UInt64(pe.index) << 32) | UInt64(pe.generation))
                 if hit and hit.value() < n_staged:
                     _ = set_parent(staged, staged_ents[i], staged_ents[hit.value()])
+        _shift_cell_transforms(staged, staged_ents, origin_x, origin_z)
 
     def flush_async_saves(mut self, mut pool: JobPool) raises:
         """Waits for all off-thread cell eviction saves to complete durably."""
@@ -825,6 +903,8 @@ struct WorldCellStreamer(Movable):
         mut world: World,
         registry: ComponentRegistry,
         ctx_addr: Int,
+        origin_x: Float64 = 0.0,
+        origin_z: Float64 = 0.0,
     ) raises:
         ref ctx = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
         if not ctx.ok:
@@ -855,6 +935,8 @@ struct WorldCellStreamer(Movable):
         if ctx.compute_baseline and has_slot_hooks:
             var bscene = Scene(self.cells[ctx.cell_idx].id)
             baseline = fnv64(bscene.save_flscnb_entities(world, registry, members))
+        # Shift freshly committed canonical world-space roots into the active local origin frame.
+        _shift_cell_transforms(world, members, -origin_x, -origin_z)
         # Register CellActors and rollback cleanly on duplicate actor ID.
         var ids = List[String]()
         for entity in members:
@@ -935,7 +1017,7 @@ struct WorldCellStreamer(Movable):
             var still_wanted = abs(cell_meta.x - x) <= unload_r and abs(cell_meta.z - z) <= unload_r
             if still_wanted:
                 try:
-                    self._commit_loaded_ctx(world, registry, addr)
+                    self._commit_loaded_ctx(world, registry, addr, origin_x, origin_z)
                     committed += 1
                 except err:
                     _free_load_ctx(addr)
@@ -1011,7 +1093,7 @@ struct WorldCellStreamer(Movable):
             if job == NO_JOB:
                 _world_cell_load_worker(ctx_addr, 0)
                 try:
-                    self._commit_loaded_ctx(world, registry, ctx_addr)
+                    self._commit_loaded_ctx(world, registry, ctx_addr, origin_x, origin_z)
                 except err:
                     _free_load_ctx(ctx_addr)
                     raise err^
@@ -1029,7 +1111,7 @@ struct WorldCellStreamer(Movable):
                 ref ctx = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
                 pool.wait(ctx.job_handle)
                 try:
-                    self._commit_loaded_ctx(world, registry, addr)
+                    self._commit_loaded_ctx(world, registry, addr, origin_x, origin_z)
                 except err:
                     _free_load_ctx(addr)
                     raise err^
@@ -1044,7 +1126,7 @@ struct WorldCellStreamer(Movable):
                     var staged_w = World()
                     var staged_ents = List[Entity]()
                     Self._snapshot_cell_to_staged(
-                        world, registry, self._resident[i].entities, staged_w, staged_ents
+                        world, registry, self._resident[i].entities, staged_w, staged_ents, origin_x, origin_z
                     )
                     var sctx = _CellSaveJobCtx(
                         cidx,
@@ -1172,7 +1254,9 @@ def _sys_world_streaming_update(
     var wo_opt = resources.get_ptr_mut[WorldOrigin]()
     if wo_opt:
         ref wo = wo_opt.value()[unsafe_offset=0]
-        var rb = wo.maybe_rebase(world, focus)
+        var tcache_opt = resources.get_ptr_mut[TransformPropagationCache]()
+        var tcache_addr = Int(tcache_opt.value()) if tcache_opt else 0
+        var rb = wo.maybe_rebase(world, focus, tcache_addr)
         focus = rb[1]
         origin_x = wo.origin_x
         origin_z = wo.origin_z

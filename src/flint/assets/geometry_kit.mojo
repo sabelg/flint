@@ -105,6 +105,7 @@ def process_model(mut model: NativeModel, opts: KitOptions) raises -> String:
         and op != "lod"
         and op != "meshlets"
         and op != "unwrap"
+        and op != "lightmap_uv"
         and op != "remesh"
         and op != "retopo"
         and op != "bake"

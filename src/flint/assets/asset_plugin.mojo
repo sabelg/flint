@@ -27,6 +27,7 @@ from flint.app.engine_app import (
     Resource,
     Resources,
     STAGE_PRE_UPDATE,
+    STAGE_SHUTDOWN,
     STAGE_STARTUP,
 )
 from flint.assets.asset_ref import AssetRef, normalize_asset_rel_path
@@ -891,21 +892,39 @@ def _sys_asset_tick_and_resolve(
     cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     ctx: Int,
 ):
-    _ = pool_ptr
     _ = cmds_ptr
     _ = ctx
     var srv_opt = res_ptr[].get_ptr_mut[AssetServer]()
     if not srv_opt:
         return
+    ref srv = srv_opt.value()[]
+    if srv.async_pool_addr == 0 and pool_ptr[].allocated():
+        srv.attach_job_pool(pool_ptr[])
     var rend_opt = res_ptr[].get_ptr_mut[ScalableRenderer]()
     if rend_opt and rend_opt.value()[].uses_vulkan():
         ref gpu = rend_opt.value()[].gpu_slot[0]
-        if srv_opt.value()[].renderer_ptr == 0 or srv_opt.value()[].renderer_generation != gpu.device_generation():
-            srv_opt.value()[].attach_renderer_residency_bridge(gpu)
-    _ = srv_opt.value()[].tick()
+        if srv.renderer_ptr == 0 or srv.renderer_generation != gpu.device_generation():
+            srv.attach_renderer_residency_bridge(gpu)
+    _ = srv.tick()
     var res_opt = res_ptr[].get_ptr_mut[SceneAssetResolver]()
     if res_opt:
-        res_opt.value()[].resolve_world(world_ptr[], srv_opt.value()[], res_ptr[])
+        res_opt.value()[].resolve_world(world_ptr[], srv, res_ptr[])
+
+
+def _sys_asset_shutdown_drain(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    var srv_opt = res_ptr[].get_ptr_mut[AssetServer]()
+    if not srv_opt:
+        return
+    ref srv = srv_opt.value()[]
+    if srv.async_pool_addr != 0 and pool_ptr[].allocated():
+        _ = srv.flush_async_loads(pool_ptr[])
+    srv.detach_job_pool()
 
 
 struct AssetPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
@@ -946,3 +965,4 @@ struct AssetPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             app.resources.insert(SceneAssetResolver())
         _ = app.add_system(STAGE_STARTUP, "asset_tick_resolve_startup", _sys_asset_tick_and_resolve)
         _ = app.add_system(STAGE_PRE_UPDATE, "asset_tick_resolve_pre", _sys_asset_tick_and_resolve)
+        _ = app.add_system(STAGE_SHUTDOWN, "asset_shutdown_drain", _sys_asset_shutdown_drain)

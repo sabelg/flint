@@ -28,6 +28,17 @@ from flint.assets.flpk_v3 import ASSET_KIND_AUDIO, ASSET_KIND_MESH, ASSET_KIND_R
 from flint.core.detsort import stable_order
 from flint.core.lz4 import lz4_pack, lz4_unpack
 from flint.core.math import Vec3
+from flint.core.schema import (
+    CKPT_TYPE_BYTES,
+    CKPT_TYPE_I64,
+    CKPT_TYPE_STRING,
+    CKPT_V2_MAGIC,
+    SchemaTlvReader,
+    SchemaTlvWriter,
+    TypeTreeSchema,
+    UnknownFieldBag,
+    schema_tag,
+)
 from flint.core.serial import BlobWriter, BlobReader, fourcc
 from flint.core.transform import Quat
 from flint.assets.json import JsonDocument, parse_json
@@ -1778,12 +1789,14 @@ struct Scene(Movable):
     var pie_snapshot: List[UInt8]
     var has_pie_snapshot: Bool
     var migrations: SceneMigrationRegistry
+    var preserved_unknown_fields: UnknownFieldBag
 
     def __init__(out self, name: String = "UntitledScene"):
         self.name = name
         self.pie_snapshot = List[UInt8]()
         self.has_pie_snapshot = False
         self.migrations = SceneMigrationRegistry()
+        self.preserved_unknown_fields = UnknownFieldBag()
 
     # ---- Instant Play-In-Editor (PIE) World Snapshot / Restore (<0.2 ms) ----
 
@@ -2137,7 +2150,49 @@ struct Scene(Movable):
                     writer.end()
 
         writer.end()
+        if self.preserved_unknown_fields.count() > 0:
+            comptime TAG_SCENE_NAME = schema_tag["scene_name"]()
+            comptime TAG_ENTITY_CNT = schema_tag["entity_count"]()
+            comptime TAG_FLSCNB_BLOB = schema_tag["flscnb_blob"]()
+            var tt = TypeTreeSchema("FlintSceneBinary", schema_version=SCENE_SCHEMA_VERSION, min_reader_version=1)
+            tt.add_field_comptime["scene_name"](CKPT_TYPE_STRING, 1)
+            tt.add_field_comptime["entity_count"](CKPT_TYPE_I64, 1)
+            tt.add_field_comptime["flscnb_blob"](CKPT_TYPE_BYTES, 1)
+            var tlv = SchemaTlvWriter(SCENE_SCHEMA_VERSION)
+            tlv.write_type_tree(tt)
+            tlv.write_string(TAG_SCENE_NAME, self.name)
+            tlv.write_int(TAG_ENTITY_CNT, len(ents))
+            tlv.write_bytes(TAG_FLSCNB_BLOB, writer.data)
+            tlv.write_unknown_bag(self.preserved_unknown_fields)
+            return lz4_pack(tlv.finish())
         return lz4_pack(writer.data)
+
+    def save_flscnb_tlv_bytes(
+        self,
+        world: World,
+        registry: ComponentRegistry,
+        extra_unknown: UnknownFieldBag = UnknownFieldBag(),
+    ) -> List[UInt8]:
+        """Serializes `world` into an LZ4-packed `SchemaTlv` `.flscnb` container with embedded `TypeTreeSchema`."""
+        comptime TAG_SCENE_NAME = schema_tag["scene_name"]()
+        comptime TAG_ENTITY_CNT = schema_tag["entity_count"]()
+        comptime TAG_FLSCNB_BLOB = schema_tag["flscnb_blob"]()
+        var inner_packed = self.save_flscnb_bytes(world, registry)
+        var inner_raw = lz4_unpack(inner_packed)
+        var tt = TypeTreeSchema("FlintSceneBinary", schema_version=SCENE_SCHEMA_VERSION, min_reader_version=1)
+        tt.add_field_comptime["scene_name"](CKPT_TYPE_STRING, 1)
+        tt.add_field_comptime["entity_count"](CKPT_TYPE_I64, 1)
+        tt.add_field_comptime["flscnb_blob"](CKPT_TYPE_BYTES, 1)
+        var tlv = SchemaTlvWriter(SCENE_SCHEMA_VERSION)
+        tlv.write_type_tree(tt)
+        tlv.write_string(TAG_SCENE_NAME, self.name)
+        tlv.write_int(TAG_ENTITY_CNT, world.live_entities)
+        tlv.write_bytes(TAG_FLSCNB_BLOB, inner_raw)
+        if self.preserved_unknown_fields.count() > 0:
+            tlv.write_unknown_bag(self.preserved_unknown_fields)
+        if extra_unknown.count() > 0:
+            tlv.write_unknown_bag(extra_unknown)
+        return lz4_pack(tlv.finish())
 
     def save_flscnb_file(self, path: String, world: World, registry: ComponentRegistry) -> Bool:
         var packed = self.save_flscnb_bytes(world, registry)
@@ -2150,11 +2205,37 @@ struct Scene(Movable):
         packed: List[UInt8],
         clear_existing: Bool = True,
         resolve_slots: Bool = True,
+        reader_version: Int = SCENE_SCHEMA_VERSION,
     ) raises -> List[Entity]:
-        """Decompresses and validates `.flscnb` LZ4 binary scene in a single pass into `world`."""
+        """Decompresses and validates `.flscnb` LZ4 binary scene (supporting both `SchemaTlv` + `TypeTreeSchema`
+        with lossless `UnknownFieldBag` preservation and raw `FLSB` blobs) in a single pass into `world`."""
         var raw = lz4_unpack(packed)
         if len(raw) == 0:
             raise Error("corrupted or invalid LZ4 frame in .flscnb")
+        var captured_unknown = UnknownFieldBag()
+        var is_tlv = (
+            len(raw) >= 4
+            and (
+                UInt32(raw[0])
+                | (UInt32(raw[1]) << 8)
+                | (UInt32(raw[2]) << 16)
+                | (UInt32(raw[3]) << 24)
+            )
+            == CKPT_V2_MAGIC
+        )
+        if is_tlv:
+            comptime TAG_SCENE_NAME = schema_tag["scene_name"]()
+            comptime TAG_ENTITY_CNT = schema_tag["entity_count"]()
+            comptime TAG_FLSCNB_BLOB = schema_tag["flscnb_blob"]()
+            var tlv = SchemaTlvReader(raw^)
+            tlv.validate_reader_version(reader_version, "Scene.load_flscnb_bytes")
+            _ = tlv.read_string(TAG_SCENE_NAME, "")
+            _ = tlv.read_int(TAG_ENTITY_CNT, 0)
+            var inner = tlv.read_bytes(TAG_FLSCNB_BLOB)
+            if len(inner) == 0:
+                raise Error("missing flscnb_blob payload in .flscnb TLV envelope")
+            captured_unknown = tlv.extract_unknown_fields()
+            raw = inner^
         var reader = BlobReader(raw^)
         var version = reader.enter(SCENE_BIN_MAGIC, SCENE_SCHEMA_VERSION)
         # v1 (pre unknown-component blobs) wrote entity references as raw handles, not scene slots;
@@ -2257,6 +2338,7 @@ struct Scene(Movable):
             var snap = staging.snapshot_blob()
             world.restore_blob(snap)
             self.name = new_name
+            self.preserved_unknown_fields = captured_unknown^
             return spawned^
 
         # Single-pass merge from validated staging World into live `world` (zero BlobReader re-decoding).
@@ -2277,6 +2359,7 @@ struct Scene(Movable):
                         if registry.has_on_entity(ci, world, live_spawned[slot]):
                             registry.resolve_entity_slots(ci, world, live_spawned[slot], live_spawned)
         self.name = new_name
+        self.preserved_unknown_fields = captured_unknown^
         return live_spawned^
 
     def load_flscnb_file(

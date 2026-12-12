@@ -554,6 +554,10 @@ def _read_skin_attributes(
 
     mesh.weights.reserve(4 * vertices)
     mesh.joints.reserve(4 * vertices)
+    var has_extra = len(weight_sets) > 1
+    if has_extra:
+        mesh.joints_extra.reserve(4 * vertices)
+        mesh.weights_extra.reserve(4 * vertices)
     for vertex in range(vertices):
         var offset = 4 * vertex
         var active = 0
@@ -565,14 +569,20 @@ def _read_skin_attributes(
             mesh.weights.append(w0)
             if w0 > Float32(0.0):
                 active += 1
-        if len(weight_sets) > 1:
+        if has_extra:
+            for lane in range(4):
+                var w1 = weight_sets[1].float_value(binary, vertex, lane)
+                if not isfinite(w1) or w1 < Float32(0.0):
+                    w1 = Float32(0.0)
+                mesh.joints_extra.append(UInt16(joint_sets[1].unsigned_value(binary, vertex, lane)))
+                mesh.weights_extra.append(w1)
             for i in range(1, len(weight_sets)):
                 for lane in range(4):
                     var weight = weight_sets[i].float_value(binary, vertex, lane)
                     if not isfinite(weight) or weight <= Float32(0.0):
                         continue
                     active += 1
-                    # Keep the top-4 largest influences (preferring empty 0-weight lanes first).
+                    # Keep the top-4 largest influences in primary slots for 4-bone shaders.
                     var min_lane = 0
                     var min_w = mesh.weights[offset]
                     for k in range(1, 4):
@@ -2545,3 +2555,314 @@ def decode_meshopt_buffer_view(
                 out.append(UInt8((v >> UInt32(24)) & UInt32(0xFF)))
         return (True, out^)
     return (False, List[UInt8]())
+
+
+# ---------------------------------------------------------------------------
+# glTF 2.0 Extended Scene Metadata (`KHR_materials_{transmission,ior,volume,unlit}`,
+# `cameras[]`, and `KHR_lights_punctual`)
+# ---------------------------------------------------------------------------
+
+struct GltfMaterialExtension(Copyable, ImplicitlyCopyable, Movable):
+    """Per-material glTF 2.0 KHR extensions (`transmission`, `ior`, `volume`, `unlit`)."""
+    var material_index: Int
+    var transmission_factor: Float32
+    var ior: Float32
+    var has_ior: Bool
+    var volume_thickness: Float32
+    var volume_attenuation_distance: Float32
+    var volume_attenuation_color: Vec3
+    var has_volume: Bool
+    var unlit: Bool
+
+    def __init__(
+        out self,
+        material_index: Int = 0,
+        transmission_factor: Float32 = 0.0,
+        ior: Float32 = 1.5,
+        has_ior: Bool = False,
+        volume_thickness: Float32 = 0.0,
+        volume_attenuation_distance: Float32 = 0.0,
+        volume_attenuation_color: Vec3 = Vec3(1.0, 1.0, 1.0),
+        has_volume: Bool = False,
+        unlit: Bool = False,
+    ):
+        self.material_index = material_index
+        self.transmission_factor = transmission_factor
+        self.ior = ior
+        self.has_ior = has_ior
+        self.volume_thickness = volume_thickness
+        self.volume_attenuation_distance = volume_attenuation_distance
+        self.volume_attenuation_color = volume_attenuation_color
+        self.has_volume = has_volume
+        self.unlit = unlit
+
+
+struct GltfCamera(Copyable, Movable):
+    """glTF 2.0 `cameras[]` entry (perspective or orthographic) with bound node index."""
+    var name: String
+    var node_index: Int
+    var is_perspective: Bool
+    var yfov: Float32
+    var aspect_ratio: Float32
+    var znear: Float32
+    var zfar: Float32
+    var xmag: Float32
+    var ymag: Float32
+
+    def __init__(
+        out self,
+        name: String = "Camera",
+        node_index: Int = -1,
+        is_perspective: Bool = True,
+        yfov: Float32 = 0.7853982,
+        aspect_ratio: Float32 = 1.7777778,
+        znear: Float32 = 0.1,
+        zfar: Float32 = 1000.0,
+        xmag: Float32 = 1.0,
+        ymag: Float32 = 1.0,
+    ):
+        self.name = name
+        self.node_index = node_index
+        self.is_perspective = is_perspective
+        self.yfov = yfov
+        self.aspect_ratio = aspect_ratio
+        self.znear = znear
+        self.zfar = zfar
+        self.xmag = xmag
+        self.ymag = ymag
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.node_index = copy.node_index
+        self.is_perspective = copy.is_perspective
+        self.yfov = copy.yfov
+        self.aspect_ratio = copy.aspect_ratio
+        self.znear = copy.znear
+        self.zfar = copy.zfar
+        self.xmag = copy.xmag
+        self.ymag = copy.ymag
+
+
+struct GltfPunctualLight(Copyable, Movable):
+    """glTF 2.0 `KHR_lights_punctual` light (`directional`, `point`, or `spot`) with bound node index."""
+    var name: String
+    var node_index: Int
+    var kind: String
+    var color: Vec3
+    var intensity: Float32
+    var range: Float32
+    var inner_cone_angle: Float32
+    var outer_cone_angle: Float32
+
+    def __init__(
+        out self,
+        name: String = "Light",
+        node_index: Int = -1,
+        kind: String = "point",
+        color: Vec3 = Vec3(1.0, 1.0, 1.0),
+        intensity: Float32 = 1.0,
+        range: Float32 = 0.0,
+        inner_cone_angle: Float32 = 0.0,
+        outer_cone_angle: Float32 = 0.7853982,
+    ):
+        self.name = name
+        self.node_index = node_index
+        self.kind = kind
+        self.color = color
+        self.intensity = intensity
+        self.range = range
+        self.inner_cone_angle = inner_cone_angle
+        self.outer_cone_angle = outer_cone_angle
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.node_index = copy.node_index
+        self.kind = copy.kind
+        self.color = copy.color
+        self.intensity = copy.intensity
+        self.range = copy.range
+        self.inner_cone_angle = copy.inner_cone_angle
+        self.outer_cone_angle = copy.outer_cone_angle
+
+
+struct GltfSceneExtras(Copyable, Movable):
+    """Structured round-trip container for glTF 2.0 cameras, punctual lights, and extended PBR materials."""
+    var materials: List[GltfMaterialExtension]
+    var cameras: List[GltfCamera]
+    var lights: List[GltfPunctualLight]
+
+    def __init__(out self):
+        self.materials = List[GltfMaterialExtension]()
+        self.cameras = List[GltfCamera]()
+        self.lights = List[GltfPunctualLight]()
+
+    def __init__(out self, *, copy: Self):
+        self.materials = copy.materials.copy()
+        self.cameras = copy.cameras.copy()
+        self.lights = copy.lights.copy()
+
+    def find_material_ext(self, mat_idx: Int) -> Int:
+        for i in range(len(self.materials)):
+            if self.materials[i].material_index == mat_idx:
+                return i
+        return -1
+
+
+def parse_gltf_scene_extras(file: List[UInt8]) -> GltfSceneExtras:
+    """Extracts `KHR_materials_{transmission,ior,volume,unlit}`, `cameras[]`, and `KHR_lights_punctual`
+    (including node camera/light bindings) from a GLB 2.0 binary."""
+    var out = GltfSceneExtras()
+    if len(file) < 20:
+        return out^
+    var magic = (
+        UInt32(file[0])
+        | (UInt32(file[1]) << 8)
+        | (UInt32(file[2]) << 16)
+        | (UInt32(file[3]) << 24)
+    )
+    if magic != 0x46546C67:
+        return out^
+    var json_len = Int(
+        UInt32(file[12])
+        | (UInt32(file[13]) << 8)
+        | (UInt32(file[14]) << 16)
+        | (UInt32(file[15]) << 24)
+    )
+    var chunk_type = (
+        UInt32(file[16])
+        | (UInt32(file[17]) << 8)
+        | (UInt32(file[18]) << 16)
+        | (UInt32(file[19]) << 24)
+    )
+    if chunk_type != 0x4E4F534A or json_len <= 0 or 20 + json_len > len(file):
+        return out^
+    var json_bytes = List[UInt8](capacity=json_len)
+    for i in range(json_len):
+        json_bytes.append(file[20 + i])
+    var doc = parse_json(json_bytes)
+    if not doc.valid or doc.root < 0:
+        return out^
+
+    # 1. Materials extensions
+    var mats = doc.object_get(doc.root, "materials")
+    for mi in range(doc.array_size(mats)):
+        var mnode = doc.at(mats, mi)
+        var exts = doc.object_get(mnode, "extensions")
+        if exts < 0:
+            continue
+        var tr_ext = doc.object_get(exts, "KHR_materials_transmission")
+        var ior_ext = doc.object_get(exts, "KHR_materials_ior")
+        var vol_ext = doc.object_get(exts, "KHR_materials_volume")
+        var unlit_ext = doc.object_get(exts, "KHR_materials_unlit")
+        if tr_ext < 0 and ior_ext < 0 and vol_ext < 0 and unlit_ext < 0:
+            continue
+        var mext = GltfMaterialExtension(material_index=mi)
+        if tr_ext >= 0:
+            mext.transmission_factor = _clamp_f32_range(
+                doc.number(doc.object_get(tr_ext, "transmissionFactor"), 0.0),
+                Float32(0.0),
+                Float32(1.0),
+                Float32(0.0),
+            )
+        if ior_ext >= 0:
+            mext.has_ior = True
+            mext.ior = _clamp_f32_range(
+                doc.number(doc.object_get(ior_ext, "ior"), 1.5),
+                Float32(1.0),
+                Float32(5.0),
+                Float32(1.5),
+            )
+        if vol_ext >= 0:
+            mext.has_volume = True
+            mext.volume_thickness = max(
+                Float32(0.0), Float32(doc.number(doc.object_get(vol_ext, "thicknessFactor"), 0.0))
+            )
+            mext.volume_attenuation_distance = max(
+                Float32(0.0), Float32(doc.number(doc.object_get(vol_ext, "attenuationDistance"), 0.0))
+            )
+            var ac = doc.object_get(vol_ext, "attenuationColor")
+            if doc.array_size(ac) == 3:
+                mext.volume_attenuation_color = Vec3(
+                    _clamp_f32_range(doc.number(doc.at(ac, 0), 1.0), Float32(0.0), Float32(1.0), Float32(1.0)),
+                    _clamp_f32_range(doc.number(doc.at(ac, 1), 1.0), Float32(0.0), Float32(1.0), Float32(1.0)),
+                    _clamp_f32_range(doc.number(doc.at(ac, 2), 1.0), Float32(0.0), Float32(1.0), Float32(1.0)),
+                )
+        if unlit_ext >= 0:
+            mext.unlit = True
+        out.materials.append(mext)
+
+    # 2. Cameras[]
+    var cams = doc.object_get(doc.root, "cameras")
+    for ci in range(doc.array_size(cams)):
+        var cnode = doc.at(cams, ci)
+        var cname = doc.text(doc.object_get(cnode, "name"), "Camera_" + String(ci))
+        var ctype = doc.text(doc.object_get(cnode, "type"), "perspective")
+        var cam = GltfCamera(name=cname, is_perspective=(ctype != "orthographic"))
+        if cam.is_perspective:
+            var p = doc.object_get(cnode, "perspective")
+            if p >= 0:
+                cam.yfov = Float32(doc.number(doc.object_get(p, "yfov"), 0.7853982))
+                cam.aspect_ratio = Float32(doc.number(doc.object_get(p, "aspectRatio"), 0.0))
+                cam.znear = Float32(doc.number(doc.object_get(p, "znear"), 0.1))
+                cam.zfar = Float32(doc.number(doc.object_get(p, "zfar"), 0.0))
+        else:
+            var o = doc.object_get(cnode, "orthographic")
+            if o >= 0:
+                cam.xmag = Float32(doc.number(doc.object_get(o, "xmag"), 1.0))
+                cam.ymag = Float32(doc.number(doc.object_get(o, "ymag"), 1.0))
+                cam.znear = Float32(doc.number(doc.object_get(o, "znear"), 0.1))
+                cam.zfar = Float32(doc.number(doc.object_get(o, "zfar"), 100.0))
+        out.cameras.append(cam^)
+
+    # 3. KHR_lights_punctual
+    var root_exts = doc.object_get(doc.root, "extensions")
+    if root_exts >= 0:
+        var lp_ext = doc.object_get(root_exts, "KHR_lights_punctual")
+        if lp_ext >= 0:
+            var lights = doc.object_get(lp_ext, "lights")
+            for li in range(doc.array_size(lights)):
+                var lnode = doc.at(lights, li)
+                var lname = doc.text(doc.object_get(lnode, "name"), "Light_" + String(li))
+                var lkind = doc.text(doc.object_get(lnode, "type"), "point")
+                var l = GltfPunctualLight(name=lname, kind=lkind)
+                var lcol = doc.object_get(lnode, "color")
+                if doc.array_size(lcol) == 3:
+                    l.color = Vec3(
+                        Float32(doc.number(doc.at(lcol, 0), 1.0)),
+                        Float32(doc.number(doc.at(lcol, 1), 1.0)),
+                        Float32(doc.number(doc.at(lcol, 2), 1.0)),
+                    )
+                l.intensity = Float32(doc.number(doc.object_get(lnode, "intensity"), 1.0))
+                l.range = Float32(doc.number(doc.object_get(lnode, "range"), 0.0))
+                var spot = doc.object_get(lnode, "spot")
+                if spot >= 0:
+                    l.inner_cone_angle = Float32(doc.number(doc.object_get(spot, "innerConeAngle"), 0.0))
+                    l.outer_cone_angle = Float32(doc.number(doc.object_get(spot, "outerConeAngle"), 0.7853982))
+                out.lights.append(l^)
+
+    # 4. Bind node indices for cameras & punctual lights
+    var nodes = doc.object_get(doc.root, "nodes")
+    for ni in range(doc.array_size(nodes)):
+        var nnode = doc.at(nodes, ni)
+        var cam_idx = doc.integer(doc.object_get(nnode, "camera"), -1)
+        if cam_idx >= 0 and cam_idx < len(out.cameras):
+            out.cameras[cam_idx].node_index = ni
+        var nexts = doc.object_get(nnode, "extensions")
+        if nexts >= 0:
+            var nlp = doc.object_get(nexts, "KHR_lights_punctual")
+            if nlp >= 0:
+                var lidx = doc.integer(doc.object_get(nlp, "light"), -1)
+                if lidx >= 0 and lidx < len(out.lights):
+                    out.lights[lidx].node_index = ni
+
+    return out^
+
+
+def parse_native_glb_with_extras(
+    file: List[UInt8], source_path: String = ""
+) -> Tuple[NativeModel, GltfSceneExtras]:
+    """Parses a GLB 2.0 binary into `(NativeModel, GltfSceneExtras)` including cameras, punctual lights,
+    and `KHR_materials_{transmission,ior,volume,unlit}`."""
+    var model = parse_native_glb(file, source_path)
+    var extras = parse_gltf_scene_extras(file)
+    return (model^, extras^)

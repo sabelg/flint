@@ -1,10 +1,21 @@
 """Resolve a local glTF 2 JSON asset into a self-contained GLB for the existing loader and cooker."""
-from flint.assets.glb_writer import append_u32_le, pad4
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import JSON_OBJECT, json_quote, json_text
 from flint.assets.webp import is_webp_magic
 from flint.devtools.safe_fs import SAFE_FS_OK, read_confined_regular, resolve_confined_path
 from flint.platform.os import parent_directory
+
+
+def _append_u32_le(mut out: List[UInt8], val: Int):
+    out.append(UInt8(val & 0xFF))
+    out.append(UInt8((val >> 8) & 0xFF))
+    out.append(UInt8((val >> 16) & 0xFF))
+    out.append(UInt8((val >> 24) & 0xFF))
+
+
+def _pad4(mut out: List[UInt8], fill: UInt8 = 0):
+    while (len(out) & 3) != 0:
+        out.append(fill)
 
 
 def _digit(c: UInt8) -> Int:
@@ -148,6 +159,11 @@ def unsupported_required_extension(doc: JsonDocument) -> String:
             or name == "KHR_materials_sheen"
             or name == "KHR_materials_iridescence"
             or name == "KHR_materials_emissive_strength"
+            or name == "KHR_materials_transmission"
+            or name == "KHR_materials_ior"
+            or name == "KHR_materials_volume"
+            or name == "KHR_materials_unlit"
+            or name == "KHR_lights_punctual"
             or name == "KHR_mesh_quantization"
             or name == "KHR_texture_basisu"
             or name == "KHR_texture_transform"
@@ -194,7 +210,7 @@ def embed_gltf(source: List[UInt8], path: String, mut files: List[String]) raise
         var bytes = _resource(uri, base, files)
         if n <= 0 or len(bytes) != n:
             raise Error("glTF buffer byteLength mismatch at index " + String(i))
-        pad4(binary)
+        _pad4(binary)
         offsets.append(len(binary))
         lengths.append(n)
         binary.extend(bytes^)
@@ -251,7 +267,7 @@ def embed_gltf(source: List[UInt8], path: String, mut files: List[String]) raise
                 mime = "image/webp"
             else:
                 raise Error("Unrecognized image format in glTF image " + String(i))
-        pad4(binary)
+        _pad4(binary)
         if count:
             views += ","
         views += (
@@ -274,16 +290,16 @@ def embed_gltf(source: List[UInt8], path: String, mut files: List[String]) raise
     var text = List[UInt8]()
     for c in json.as_bytes():
         text.append(c)
-    pad4(text, 32)
-    pad4(binary)
+    _pad4(text, 32)
+    _pad4(binary)
     var out = List[UInt8](capacity=28 + len(text) + len(binary))
-    append_u32_le(out, 0x46546C67)
-    append_u32_le(out, 2)
-    append_u32_le(out, 28 + len(text) + len(binary))
-    append_u32_le(out, len(text))
-    append_u32_le(out, 0x4E4F534A)
+    _append_u32_le(out, 0x46546C67)
+    _append_u32_le(out, 2)
+    _append_u32_le(out, 28 + len(text) + len(binary))
+    _append_u32_le(out, len(text))
+    _append_u32_le(out, 0x4E4F534A)
     out.extend(text^)
-    append_u32_le(out, len(binary))
-    append_u32_le(out, 0x004E4942)
+    _append_u32_le(out, len(binary))
+    _append_u32_le(out, 0x004E4942)
     out.extend(binary^)
     return out^

@@ -43,9 +43,15 @@ from flint.core.memory import (
     tls_get_profiler_ring,
 )
 from flint.platform.os import (
+    close_fd,
+    open_path_fd,
+    os_current_thread_id,
     os_join_thread,
     os_sleep_ms,
     os_spawn_thread,
+    os_wait_on_address,
+    os_wake_address_single,
+    os_yield_thread,
     process_rss_bytes,
     read_bytes,
 )
@@ -56,20 +62,29 @@ comptime _PROF_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not Co
 
 @always_inline
 def _prof_yield_thread():
-    """Cross-OS thread yield (`SwitchToThread` on Windows, `sched_yield` on POSIX)."""
-    comptime if _PROF_IS_WINDOWS:
-        _ = external_call["SwitchToThread", Int32]()
-    else:
-        _ = external_call["sched_yield", Int32]()
+    """Cross-OS thread yield routed through `flint.platform.os.os_yield_thread`."""
+    os_yield_thread()
 
 
 @always_inline
 def _prof_current_tid() -> UInt64:
-    """Cross-OS current thread ID (`GetCurrentThreadId` on Windows, `pthread_self` on POSIX)."""
+    """Cross-OS current thread ID routed through `flint.platform.os.os_current_thread_id`."""
+    return os_current_thread_id()
+
+
+@always_inline
+def _prof_write_fd(fd: Int, addr: Int, count: Int) -> Int:
+    """Cross-OS raw fd write (`_write` on Windows CRT vs `write` on POSIX)."""
     comptime if _PROF_IS_WINDOWS:
-        return UInt64(external_call["GetCurrentThreadId", UInt32]())
+        return Int(external_call["_write", Int32](Int32(fd), addr, UInt32(count)))
     else:
-        return external_call["pthread_self", UInt64]()
+        return Int(
+            external_call["write", Int64](
+                Int32(fd),
+                Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=addr),
+                Int64(count),
+            )
+        )
 
 
 def read_proc_statm_rss_mb() -> Float64:
@@ -638,13 +653,7 @@ def _async_trace_writer_thread(state_addr: Int) abi("C") -> Int:
             var src = data_base + slot * _ASYNC_SLOT_CAP
             var off = 0
             while off < nbytes and fd >= 0:
-                var rc = Int(
-                    external_call["write", Int64](
-                        Int32(fd),
-                        Pointer[UInt8, MutAnyOrigin](unsafe_from_address=src + off),
-                        Int64(nbytes - off),
-                    )
-                )
+                var rc = _prof_write_fd(fd, src + off, nbytes - off)
                 if rc <= 0:
                     words[unsafe_offset=_ASYNC_W_FAILED].store[ordering=Ordering.RELEASE](1)
                     break
@@ -666,18 +675,7 @@ def _async_trace_writer_thread(state_addr: Int) abi("C") -> Int:
             == words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.ACQUIRE]()
             and words[unsafe_offset=_ASYNC_W_STOP].load[ordering=Ordering.ACQUIRE]() == 0
         ):
-            comptime if CompilationTarget.is_linux():
-                _ = external_call["syscall", Int](
-                    _PROF_SYS_FUTEX,
-                    state_addr + _ASYNC_W_EPOCH * 8,
-                    _PROF_FUTEX_WAIT_PRIVATE,
-                    epoch & 0xFFFFFFFF,
-                    Int(0),
-                    Int(0),
-                    Int(0),
-                )
-            else:
-                os_sleep_ms(1)
+            _ = os_wait_on_address(state_addr + _ASYNC_W_EPOCH * 8, UInt32(epoch & 0xFFFFFFFF))
 
 
 struct ProfileTimeline(Movable):
@@ -780,16 +778,7 @@ struct ProfileTimeline(Movable):
             var words = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=self._async_state)
             words[unsafe_offset=_ASYNC_W_STOP].store[ordering=Ordering.RELEASE](1)
             _ = words[unsafe_offset=_ASYNC_W_EPOCH].fetch_add(1)
-            comptime if CompilationTarget.is_linux():
-                _ = external_call["syscall", Int](
-                    _PROF_SYS_FUTEX,
-                    self._async_state + _ASYNC_W_EPOCH * 8,
-                    _PROF_FUTEX_WAKE_PRIVATE,
-                    Int(1),
-                    Int(0),
-                    Int(0),
-                    Int(0),
-                )
+            _ = os_wake_address_single(self._async_state + _ASYNC_W_EPOCH * 8)
             if self._async_thread != 0:
                 _ = os_join_thread(self._async_thread)
                 self._async_thread = 0
@@ -802,7 +791,7 @@ struct ProfileTimeline(Movable):
     def __deinit__(deinit self):
         self._stop_async_writer()
         if self.fd >= 0:
-            _ = external_call["close", Int32](Int32(self.fd))
+            close_fd(self.fd)
         if self.buffer != 0:
             external_call["free", NoneType](self.buffer)
         if self.raw_block != 0:
@@ -1100,7 +1089,7 @@ struct ProfileTimeline(Movable):
             self.append_text("\n]\n")
             self.flush_file()
             self._stop_async_writer()
-            _ = external_call["close", Int32](Int32(self.fd))
+            close_fd(self.fd)
             self.fd = -1
         else:
             self._stop_async_writer()
@@ -1166,7 +1155,7 @@ struct ProfileTimeline(Movable):
     def open_file(mut self, path: String):
         self._stop_async_writer()
         if self.fd >= 0:
-            _ = external_call["close", Int32](Int32(self.fd))
+            close_fd(self.fd)
             self.fd = -1
         if self.buffer != 0:
             external_call["free", NoneType](self.buffer)
@@ -1178,9 +1167,8 @@ struct ProfileTimeline(Movable):
         self.path = path
         if path.byte_length() == 0:
             return
-        var owned = path
-        # O_WRONLY | O_CREAT | O_TRUNC via openat(AT_FDCWD=-100) so we never collide with stdlib `open`.
-        self.fd = Int(external_call["openat", Int32](Int32(-100), owned.as_c_string_span(), Int32(1 | 64 | 512), Int32(438)))
+        # Cross-OS O_WRONLY | O_CREAT | O_TRUNC via flint.platform.os.open_path_fd
+        self.fd = open_path_fd(path, Int32(1 | 64 | 512), Int32(438))
         if self.fd < 0:
             print("PROFILE_FILE_FAILED " + path)
             self.path = String()
@@ -1188,7 +1176,7 @@ struct ProfileTimeline(Movable):
         self.buffer = external_call["malloc", Int](FILE_BUFFER_BYTES)
         if self.buffer == 0:
             print("PROFILE_FILE_FAILED " + path)
-            _ = external_call["close", Int32](Int32(self.fd))
+            close_fd(self.fd)
             self.fd = -1
             self.path = String()
             return
@@ -1383,8 +1371,8 @@ struct ProfileTimeline(Movable):
             print("PROFILE_FILE_FULL " + self.path)
             self._stop_async_writer()
             var closing = "\n]\n"
-            _ = external_call["write", Int64](Int32(self.fd), closing.as_bytes().unsafe_ptr(), Int64(3))
-            _ = external_call["close", Int32](Int32(self.fd))
+            _ = _prof_write_fd(self.fd, Int(closing.as_bytes().unsafe_ptr()), 3)
+            close_fd(self.fd)
             self.fd = -1
             self.buffer_used = 0
             return
@@ -1403,26 +1391,17 @@ struct ProfileTimeline(Movable):
                 slot_lens[unsafe_offset=slot] = Int64(chunk)
                 words[unsafe_offset=_ASYNC_W_HEAD].store[ordering=Ordering.RELEASE](head + 1)
                 _ = words[unsafe_offset=_ASYNC_W_EPOCH].fetch_add(1)
-                comptime if CompilationTarget.is_linux():
-                    _ = external_call["syscall", Int](
-                        _PROF_SYS_FUTEX,
-                        self._async_state + _ASYNC_W_EPOCH * 8,
-                        _PROF_FUTEX_WAKE_PRIVATE,
-                        Int(1),
-                        Int(0),
-                        Int(0),
-                        Int(0),
-                    )
+                _ = os_wake_address_single(self._async_state + _ASYNC_W_EPOCH * 8)
                 off += chunk
             self.file_bytes += self.buffer_used
             self.buffer_used = 0
             return
         var offset = 0
         while offset < self.buffer_used:
-            var count = Int(external_call["write", Int64](Int32(self.fd), Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=self.buffer + offset), Int64(self.buffer_used - offset)))
+            var count = _prof_write_fd(self.fd, self.buffer + offset, self.buffer_used - offset)
             if count <= 0:
                 print("PROFILE_FILE_FAILED " + self.path)
-                _ = external_call["close", Int32](Int32(self.fd))
+                close_fd(self.fd)
                 self.fd = -1
                 break
             offset += count

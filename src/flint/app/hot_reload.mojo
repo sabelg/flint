@@ -16,6 +16,27 @@ from std.sys import size_of
 from std.sys.info import CompilationTarget
 from flint.core.crash import elf_build_id
 from flint.core.memory import _mmap_anon, _OS_PAGE_BYTES
+from flint.core.schema import (
+    CKPT_TYPE_BYTES,
+    CKPT_TYPE_I64,
+    CKPT_TYPE_STRING,
+    CKPT_V2_MAGIC,
+    POD_FIELD_BOOL,
+    POD_FIELD_COLOR_RGB,
+    POD_FIELD_F32,
+    POD_FIELD_INT,
+    POD_FIELD_QUAT,
+    POD_FIELD_STRING,
+    POD_FIELD_VEC3,
+    POD_SCHEMA_BLOB_FOURCC,
+    PodComponentSchema,
+    PodFieldDesc,
+    SchemaTlvReader,
+    SchemaTlvWriter,
+    TypeTreeSchema,
+    UnknownFieldBag,
+    schema_tag,
+)
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.core.jobs import JobPool
 from flint.ecs.world import (
@@ -29,7 +50,13 @@ from flint.ecs.world import (
     comp_hash64,
     comp_hash64_str,
 )
-from flint.app.engine_app import FrameTime, Resource, Resources, Schedule
+from flint.app.engine_app import (
+    FrameTime,
+    PodSchemaRegistryResource,
+    Resource,
+    Resources,
+    Schedule,
+)
 from flint.platform.dynlib import dl_open, dl_sym, dl_close, dl_error, RTLD_NOW, RTLD_LOCAL
 from flint.platform.os import (
     close_fd,
@@ -45,14 +72,6 @@ from flint.platform.os import (
 comptime FLINT_PLUGIN_API_VERSION: UInt32 = 2
 comptime FLINT_PLUGIN_API_V2_MAGIC: UInt32 = 0x32415046  # "FPA2"
 
-comptime POD_FIELD_BOOL: Int = 1
-comptime POD_FIELD_INT: Int = 2
-comptime POD_FIELD_F32: Int = 3
-comptime POD_FIELD_STRING: Int = 4
-comptime POD_FIELD_VEC3: Int = 5
-comptime POD_FIELD_QUAT: Int = 6
-comptime POD_FIELD_COLOR_RGB: Int = 7
-comptime POD_SCHEMA_BLOB_FOURCC: UInt32 = fourcc("PODS")
 
 # Host C-ABI vtable function pointer types
 comptime ApiSpawnEmptyFn = def(Int) thin abi("C") -> UInt64
@@ -78,330 +97,6 @@ comptime GuestApiVersionFn = def() thin abi("C") -> UInt32
 comptime GuestOnLoadFn = def(Int, Int, Int, Int32) thin abi("C") -> Int32
 comptime GuestOnStepFn = def(Int, Int, Int, Float32) thin abi("C") -> Int32
 comptime GuestOnUnloadFn = def(Int, Int, Int, Int32) thin abi("C") -> None
-
-
-# ---------------------------------------------------------------------------
-# Runtime POD Component Schemas (Value-Marshaled Across `.so` Boundary)
-# ---------------------------------------------------------------------------
-
-struct PodFieldDesc(Copyable, Movable):
-    """Describes a single reflected field inside a hot-reloadable POD component."""
-    var name: String
-    var kind: Int
-    var offset: Int
-    var size: Int
-    var min_val: Float32
-    var max_val: Float32
-    var step: Float32
-
-    def __init__(
-        out self,
-        name: String = "",
-        kind: Int = POD_FIELD_F32,
-        offset: Int = 0,
-        size: Int = 4,
-        min_val: Float32 = 0.0,
-        max_val: Float32 = 0.0,
-        step: Float32 = 0.05,
-    ):
-        self.name = name
-        self.kind = kind
-        self.offset = offset
-        self.size = size
-        self.min_val = min_val
-        self.max_val = max_val
-        self.step = step
-
-    def __init__(out self, *, copy: Self):
-        self.name = copy.name
-        self.kind = copy.kind
-        self.offset = copy.offset
-        self.size = copy.size
-        self.min_val = copy.min_val
-        self.max_val = copy.max_val
-        self.step = copy.step
-
-    def is_valid(self, struct_byte_size: Int) -> Bool:
-        if self.name.byte_length() == 0 or self.offset < 0 or self.size <= 0:
-            return False
-        if self.offset + self.size > struct_byte_size:
-            return False
-        if not isfinite(self.min_val) or not isfinite(self.max_val) or not isfinite(self.step):
-            return False
-        if self.kind == POD_FIELD_BOOL:
-            return self.size == 1 or self.size == 4
-        if self.kind == POD_FIELD_INT:
-            return self.size == 4 or self.size == 8
-        if self.kind == POD_FIELD_F32:
-            return self.size == 4
-        if self.kind == POD_FIELD_VEC3:
-            return self.size == 12
-        if self.kind == POD_FIELD_QUAT:
-            return self.size == 16
-        if self.kind == POD_FIELD_COLOR_RGB:
-            return self.size == 12
-        return False
-
-
-struct PodComponentSchema(Copyable, Movable):
-    """Value-marshaled layout & reflection schema for a gameplay POD component."""
-    var name: String
-    var byte_size: Int
-    var alignment: Int
-    var storage_mode: Int
-    var component_hash: UInt64
-    var schema_fourcc: UInt32
-    var fields: List[PodFieldDesc]
-
-    def __init__(
-        out self,
-        name: String = "",
-        byte_size: Int = 0,
-        alignment: Int = 4,
-        storage_mode: Int = STORAGE_TABLE,
-    ):
-        self.name = name
-        self.byte_size = byte_size
-        self.alignment = alignment
-        self.storage_mode = storage_mode
-        if name.byte_length() > 0:
-            self.component_hash = comp_hash64_str(name)
-            self.schema_fourcc = UInt32(0x80000000) | UInt32(self.component_hash & 0x7FFFFFFF)
-        else:
-            self.component_hash = 0
-            self.schema_fourcc = 0
-        self.fields = List[PodFieldDesc]()
-
-    def __init__(out self, *, copy: Self):
-        self.name = copy.name
-        self.byte_size = copy.byte_size
-        self.alignment = copy.alignment
-        self.storage_mode = copy.storage_mode
-        self.component_hash = copy.component_hash
-        self.schema_fourcc = copy.schema_fourcc
-        self.fields = copy.fields.copy()
-
-    def add_field(mut self, desc: PodFieldDesc) -> Bool:
-        if self.byte_size < 0 or not desc.is_valid(self.byte_size):
-            return False
-        for i in range(len(self.fields)):
-            if self.fields[i].name == desc.name:
-                return False
-        self.fields.append(desc.copy())
-        return True
-
-    def validate(self) -> Bool:
-        if self.name.byte_length() == 0 or self.byte_size < 0:
-            return False
-        if self.alignment <= 0 or (self.alignment & (self.alignment - 1)) != 0:
-            return False
-        if self.storage_mode != STORAGE_TABLE and self.storage_mode != STORAGE_SPARSE:
-            return False
-        for i in range(len(self.fields)):
-            if not self.fields[i].is_valid(self.byte_size):
-                return False
-            for j in range(i + 1, len(self.fields)):
-                if self.fields[i].name == self.fields[j].name:
-                    return False
-        return True
-
-    def matches_layout(self, other: Self) -> Bool:
-        if (
-            self.name != other.name
-            or self.byte_size != other.byte_size
-            or self.alignment != other.alignment
-            or self.storage_mode != other.storage_mode
-            or len(self.fields) != len(other.fields)
-        ):
-            return False
-        for i in range(len(self.fields)):
-            ref a = self.fields[i]
-            ref b = other.fields[i]
-            if a.name != b.name or a.kind != b.kind or a.offset != b.offset or a.size != b.size:
-                return False
-        return True
-
-    def encode_bytes(self) -> List[UInt8]:
-        var out = BlobWriter()
-        out.begin(POD_SCHEMA_BLOB_FOURCC, 1)
-        out.text(self.name)
-        out.integer(self.byte_size)
-        out.integer(self.alignment)
-        out.integer(self.storage_mode)
-        out.u32(UInt32(len(self.fields)))
-        for i in range(len(self.fields)):
-            ref f = self.fields[i]
-            out.text(f.name)
-            out.integer(f.kind)
-            out.integer(f.offset)
-            out.integer(f.size)
-            out.f32(f.min_val)
-            out.f32(f.max_val)
-            out.f32(f.step)
-        out.end()
-        var result = List[UInt8]()
-        swap(result, out.data)
-        return result^
-
-    @staticmethod
-    def decode_bytes(var data: List[UInt8]) raises -> Self:
-        var reader = BlobReader(data^)
-        _ = reader.enter(POD_SCHEMA_BLOB_FOURCC, 1)
-        var name = reader.text()
-        var bsz = reader.integer()
-        var aln = reader.integer()
-        var smode = reader.integer()
-        var n_fields = Int(reader.u32())
-        if (
-            reader.failed
-            or n_fields < 0
-            or n_fields > 1024
-            or n_fields > max(0, reader.limit() - reader.offset) // 16
-        ):
-            raise Error("PodComponentSchema: invalid field count")
-        var out = Self(name, bsz, aln, smode)
-        for _ in range(n_fields):
-            var fname = reader.text()
-            var fkind = reader.integer()
-            var foff = reader.integer()
-            var fsize = reader.integer()
-            var fmin = reader.f32()
-            var fmax = reader.f32()
-            var fstep = reader.f32()
-            if reader.failed:
-                raise Error("PodComponentSchema: truncated field")
-            if not out.add_field(PodFieldDesc(fname, fkind, foff, fsize, fmin, fmax, fstep)):
-                raise Error("PodComponentSchema: invalid field in decoded schema")
-        reader.leave()
-        if reader.failed or not out.validate():
-            raise Error("PodComponentSchema: invalid schema layout")
-        return out^
-
-
-struct PodSchemaRegistryResource(Resource, Movable):
-    """Host-resident registry of POD component schemas registered by gameplay `.so` plugins."""
-    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.PodSchemaRegistryResource")
-    var schemas: List[PodComponentSchema]
-    var epoch: UInt64
-    var refusal_count: Int
-    var last_refusal: String
-    var migration_count: Int
-    var last_migrated_entities: Int
-
-    def __init__(out self):
-        self.schemas = List[PodComponentSchema]()
-        self.epoch = 0
-        self.refusal_count = 0
-        self.last_refusal = ""
-        self.migration_count = 0
-        self.last_migrated_entities = 0
-
-    def _refuse(mut self, reason: String) -> Bool:
-        self.refusal_count += 1
-        self.last_refusal = reason
-        return False
-
-    def find_schema(self, name: String) -> Int:
-        for i in range(len(self.schemas)):
-            if self.schemas[i].name == name:
-                return i
-        return -1
-
-    def migrate_schema_in_world(
-        mut self, mut world: World, schema: PodComponentSchema
-    ) -> Int:
-        """Registers `schema` or live-migrates an existing POD schema by field name, kind, and size
-        across all live entities in `world`. Returns the component `type_id`, or `-1` on refusal."""
-        if not schema.validate():
-            _ = self._refuse("invalid POD schema '" + schema.name + "'")
-            return -1
-        var idx = self.find_schema(schema.name)
-        if idx >= 0:
-            ref old = self.schemas[idx]
-            if old.matches_layout(schema):
-                return world.register_pod_component(
-                    schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
-                )
-            if old.storage_mode != schema.storage_mode:
-                _ = self._refuse(
-                    "POD schema '" + schema.name + "' changed storage mode (table <-> sparse)"
-                )
-                return -1
-            var tid = world.find_component_by_hash(schema.component_hash)
-            if tid < 0:
-                tid = world.register_pod_component(
-                    schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
-                )
-                if tid < 0:
-                    _ = self._refuse("failed to register migrated POD schema '" + schema.name + "'")
-                    return -1
-            else:
-                var src_offs = List[Int]()
-                var dst_offs = List[Int]()
-                var f_sizes = List[Int]()
-                for ni in range(len(schema.fields)):
-                    ref nf = schema.fields[ni]
-                    for oi in range(len(old.fields)):
-                        ref of = old.fields[oi]
-                        if of.name == nf.name and of.kind == nf.kind and of.size == nf.size:
-                            src_offs.append(of.offset)
-                            dst_offs.append(nf.offset)
-                            f_sizes.append(nf.size)
-                            break
-                var moved = world.migrate_pod_component(
-                    tid, schema.byte_size, schema.alignment, src_offs, dst_offs, f_sizes
-                )
-                if moved < 0:
-                    _ = self._refuse("live POD migration failed for '" + schema.name + "'")
-                    return -1
-                self.migration_count += 1
-                self.last_migrated_entities = moved
-            self.schemas[idx] = schema.copy()
-            self.epoch += 1
-            return tid
-
-        for i in range(len(self.schemas)):
-            if (
-                self.schemas[i].component_hash == schema.component_hash
-                or self.schemas[i].schema_fourcc == schema.schema_fourcc
-            ):
-                _ = self._refuse(
-                    "POD schema '" + schema.name + "' collides with '" + self.schemas[i].name + "'"
-                )
-                return -1
-        var tid = world.register_pod_component(
-            schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
-        )
-        if tid < 0:
-            _ = self._refuse("POD component '" + schema.name + "' conflicted with World component table")
-            return -1
-        self.schemas.append(schema.copy())
-        self.epoch += 1
-        return tid
-
-    def register_schema(mut self, schema: PodComponentSchema) -> Bool:
-        """Registers `schema`; refusals bump `refusal_count` and set `last_refusal` so the hot-reload
-        host can roll back a plugin whose schemas were refused."""
-        if not schema.validate():
-            return self._refuse("invalid POD schema '" + schema.name + "'")
-        var idx = self.find_schema(schema.name)
-        if idx >= 0:
-            if self.schemas[idx].matches_layout(schema):
-                return True
-            return self._refuse(
-                "POD schema '" + schema.name + "' changed layout (live components keep the old layout)"
-            )
-        for i in range(len(self.schemas)):
-            if (
-                self.schemas[i].component_hash == schema.component_hash
-                or self.schemas[i].schema_fourcc == schema.schema_fourcc
-            ):
-                return self._refuse(
-                    "POD schema '" + schema.name + "' collides with '" + self.schemas[i].name + "'"
-                )
-        self.schemas.append(schema.copy())
-        self.epoch += 1
-        return True
 
 
 # ---------------------------------------------------------------------------
@@ -501,7 +196,22 @@ def _host_register_pod_schema(
     for bi in range(bytes_len):
         buf[bi] = src[unsafe_offset=bi]
     try:
-        var schema = PodComponentSchema.decode_bytes(buf^)
+        var schema: PodComponentSchema
+        var unknown_bag = UnknownFieldBag()
+        var is_tlv = (
+            bytes_len >= 4
+            and (
+                UInt32(buf[0])
+                | (UInt32(buf[1]) << 8)
+                | (UInt32(buf[2]) << 16)
+                | (UInt32(buf[3]) << 24)
+            )
+            == CKPT_V2_MAGIC
+        )
+        if is_tlv:
+            schema = PodComponentSchema.decode_tlv(buf, unknown_bag)
+        else:
+            schema = PodComponentSchema.decode_bytes(buf^)
         ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
         if res_addr != 0:
             ref res = Pointer[Resources, MutAnyOrigin](unsafe_from_address=res_addr)[unsafe_offset=0]
@@ -510,7 +220,10 @@ def _host_register_pod_schema(
             var reg_ptr = res.get_ptr_mut[PodSchemaRegistryResource]()
             if not reg_ptr:
                 return -1
-            return reg_ptr.value()[unsafe_offset=0].migrate_schema_in_world(world, schema)
+            var tid = reg_ptr.value()[unsafe_offset=0].migrate_schema_in_world(world, schema)
+            if tid >= 0 and unknown_bag.count() > 0:
+                reg_ptr.value()[unsafe_offset=0].set_unknown_bag(schema.name, unknown_bag)
+            return tid
         return world.register_pod_component(
             schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
         )
@@ -881,6 +594,7 @@ struct HotReloadHost(Movable):
     var stage_counter: Int
     var _dispatch_slot: Int
     var _dispatch_gen: Int64
+    var preserved_unknown_fields: UnknownFieldBag
 
     def __init__(
         out self,
@@ -908,6 +622,7 @@ struct HotReloadHost(Movable):
         self.stage_counter = 0
         self._dispatch_slot = -1
         self._dispatch_gen = 0
+        self.preserved_unknown_fields = UnknownFieldBag()
 
     def __deinit__(deinit self):
         if self._dispatch_slot >= 0:
@@ -1173,6 +888,54 @@ struct HotReloadHost(Movable):
     def _last_schema_refusal(resources: Resources) -> String:
         var reg = resources.get_ptr[PodSchemaRegistryResource]()
         return reg.value()[unsafe_offset=0].last_refusal if reg else String("")
+
+    def save_reload_checkpoint_tlv(self, world: World, resources: Resources) raises -> List[UInt8]:
+        """Serializes hot-reload metadata + registered POD schemas into a self-describing TLV frame
+        with `TypeTreeSchema` and any preserved `UnknownFieldBag` entries."""
+        comptime TAG_GEN = schema_tag["reload_generation"]()
+        comptime TAG_SRC = schema_tag["source_path"]()
+        comptime TAG_SCHEMA_CNT = schema_tag["pod_schema_count"]()
+        comptime TAG_WORLD_BLOB = schema_tag["world_blob"]()
+        var tt = TypeTreeSchema("HotReloadCheckpoint", schema_version=2, min_reader_version=1)
+        tt.add_field_comptime["reload_generation"](CKPT_TYPE_I64, 1)
+        tt.add_field_comptime["source_path"](CKPT_TYPE_STRING, 1)
+        tt.add_field_comptime["pod_schema_count"](CKPT_TYPE_I64, 1)
+        tt.add_field_comptime["world_blob"](CKPT_TYPE_BYTES, 1)
+        var w = SchemaTlvWriter(2)
+        w.write_type_tree(tt)
+        w.write_int(TAG_GEN, self.reload_generation)
+        w.write_string(TAG_SRC, self.source_path)
+        var reg = resources.get_ptr[PodSchemaRegistryResource]()
+        var n_schemas = len(reg.value()[unsafe_offset=0].schemas) if reg else 0
+        w.write_int(TAG_SCHEMA_CNT, n_schemas)
+        w.write_bytes(TAG_WORLD_BLOB, world.snapshot_blob())
+        if self.preserved_unknown_fields.count() > 0:
+            w.write_unknown_bag(self.preserved_unknown_fields)
+        return w.finish()
+
+    def restore_reload_checkpoint_tlv(
+        mut self,
+        raw: List[UInt8],
+        mut world: World,
+        mut resources: Resources,
+        reader_version: Int = 2,
+    ) raises -> UnknownFieldBag:
+        """Validates `TypeTreeSchema` compatibility, restores world/reload metadata, and captures
+        any unread future fields into `self.preserved_unknown_fields`."""
+        comptime TAG_GEN = schema_tag["reload_generation"]()
+        comptime TAG_SRC = schema_tag["source_path"]()
+        comptime TAG_SCHEMA_CNT = schema_tag["pod_schema_count"]()
+        comptime TAG_WORLD_BLOB = schema_tag["world_blob"]()
+        var r = SchemaTlvReader(raw.copy())
+        r.validate_reader_version(reader_version, "HotReloadHost")
+        self.reload_generation = r.read_int(TAG_GEN, self.reload_generation)
+        self.source_path = r.read_string(TAG_SRC, self.source_path)
+        _ = r.read_int(TAG_SCHEMA_CNT, 0)
+        var wb = r.read_bytes(TAG_WORLD_BLOB)
+        if len(wb) > 0:
+            world.restore_blob(wb)
+        self.preserved_unknown_fields = r.extract_unknown_fields()
+        return self.preserved_unknown_fields.copy()
 
     def step(mut self, mut world: World, mut resources: Resources, dt: Float32) -> Int32:
         """Invokes `flint_plugin_on_step` in the active `.so` plugin."""

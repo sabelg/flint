@@ -36,8 +36,16 @@ Budgets come from the `mem.budget.<tag>` console variables, in MiB (0 = none).
 `memory_check_budgets` runs once per frame on the main thread, outside ticks:
 memory is presentation and never changes the simulation.
 """
+from std.collections import Dict, List
 from std.ffi import external_call, _Global
 from std.atomic import Atomic, Ordering
+from flint.core.offset_allocator import (
+    OA_NO_SPACE,
+    OA_UNUSED,
+    OffsetAllocation,
+    OffsetAllocator,
+)
+from flint.platform.os import os_virtual_alloc, os_virtual_free, os_yield_thread
 
 comptime MEMORY_BYTES: Int = 16384
 comptime MEMORY_MAGIC: Int = 0x314D454D4453  # "SDMEM1"
@@ -882,19 +890,15 @@ def _round_up_page(bytes: Int) -> Int:
 
 @always_inline
 def _mmap_anon(bytes: Int) -> Int:
-    var sz = _round_up_page(bytes)
-    var ptr = external_call["mmap", Int](
-        Int(0), Int64(sz), _MMAP_PROT_RW, _MMAP_PRIV_ANON, Int32(-1), Int64(0)
-    )
-    if ptr == 0 or ptr == -1:
-        return 0
-    return ptr
+    """Cross-OS anonymous virtual memory allocation routed through `flint.platform.os.os_virtual_alloc`."""
+    return os_virtual_alloc(_round_up_page(bytes))
 
 
 @always_inline
 def _munmap_anon(addr: Int, bytes: Int):
+    """Cross-OS anonymous virtual memory release routed through `flint.platform.os.os_virtual_free`."""
     if addr != 0 and bytes > 0:
-        _ = external_call["munmap", Int32](addr, Int64(_round_up_page(bytes)))
+        _ = os_virtual_free(addr, _round_up_page(bytes))
 
 
 @always_inline
@@ -962,7 +966,7 @@ def _spin_lock_word(word_ptr: Pointer[Atomic[Int64], MutAnyOrigin]):
             failure_ordering=Ordering.RELAXED, success_ordering=Ordering.ACQUIRE
         ](expected, Int64(1)):
             return
-        _ = external_call["sched_yield", Int32]()
+        os_yield_thread()
 
 
 @always_inline
@@ -1874,3 +1878,212 @@ def tls_scratch_blocks() -> Int:
     return Pointer[ScratchArena, MutAnyOrigin](unsafe_from_address=rec + _TLS_REC_ARENA_OFF)[
         unsafe_offset=0
     ].block_count
+
+
+# ---------------------------------------------------------------------------
+# Tagged FlintHeap Façade (<=256 KiB Slabs, 256 KiB..16 MiB OffsetAllocator, >16 MiB MemCharge mmap)
+# ---------------------------------------------------------------------------
+
+comptime FLINT_HEAP_SLAB_MAX: Int = 262144            # 256 KiB -> SlabPageAllocator
+comptime FLINT_HEAP_MEDIUM_MAX: Int = 16 * 1024 * 1024  # 16 MiB -> mmap-backed OffsetAllocator
+comptime FLINT_HEAP_DEFAULT_MEDIUM_ARENA: Int = 64 * 1024 * 1024  # 64 MiB virtual arena
+
+comptime FLINT_HEAP_TIER_NONE: Int = 0
+comptime FLINT_HEAP_TIER_SLAB: Int = 1
+comptime FLINT_HEAP_TIER_OFFSET: Int = 2
+comptime FLINT_HEAP_TIER_LARGE: Int = 3
+
+
+@fieldwise_init
+struct FlintHeapAlloc(Copyable, ImplicitlyCopyable, Movable):
+    """Handle describing one tagged allocation returned by `FlintHeap`."""
+    var ptr: Int
+    var bytes: Int
+    var tag: Int
+    var tier: Int
+    var oa_offset: UInt32
+    var oa_metadata: UInt32
+
+    @always_inline
+    def ok(self) -> Bool:
+        return self.ptr != 0
+
+
+struct _LargeHeapBlock(Movable):
+    var ptr: Int
+    var bytes: Int
+    var charge: MemCharge
+
+    def __init__(out self, ptr: Int, bytes: Int, tag: Int):
+        self.ptr = ptr
+        self.bytes = bytes
+        self.charge = MemCharge(tag, bytes, 1)
+
+    def __init__(out self, *, deinit move: Self):
+        self.ptr = move.ptr
+        self.bytes = move.bytes
+        self.charge = move.charge^
+
+    def release(mut self):
+        if self.ptr != 0:
+            _munmap_anon(self.ptr, self.bytes)
+            self.ptr = 0
+            self.bytes = 0
+        self.charge.release()
+
+    def __deinit__(deinit self):
+        if self.ptr != 0:
+            _munmap_anon(self.ptr, self.bytes)
+
+
+struct FlintHeap(Movable):
+    """Unified 3-tier tagged engine heap façade:
+    - `<= 256 KiB`: Pure-Mojo `SlabPageAllocator` (lock-free TLS tcache + small/medium slabs).
+    - `256 KiB < bytes <= 16 MiB`: `os_virtual_alloc`-backed `OffsetAllocator` O(1) sub-allocator.
+    - `> 16 MiB`: `MemCharge`-tracked direct `_mmap_anon` / `_munmap_anon` (`os_virtual_alloc`).
+    """
+    var default_tag: Int
+    var slab: SlabPageAllocator
+    var medium_arena_bytes: Int
+    var medium_base: Int
+    var medium_oa: OffsetAllocator
+    var medium_charge: MemCharge
+    var _alloc_map: Dict[Int, FlintHeapAlloc]
+    var _large_blocks: List[_LargeHeapBlock]
+    var slab_allocs: Int
+    var offset_allocs: Int
+    var large_allocs: Int
+    var live_bytes: Int
+    var peak_bytes: Int
+
+    def __init__(
+        out self,
+        default_tag: Int = MEM_ASSETS,
+        medium_arena_bytes: Int = FLINT_HEAP_DEFAULT_MEDIUM_ARENA,
+    ):
+        var arena_sz = _round_up_page(max(FLINT_HEAP_MEDIUM_MAX, medium_arena_bytes))
+        self.default_tag = default_tag
+        self.slab = SlabPageAllocator(default_tag)
+        self.medium_arena_bytes = arena_sz
+        self.medium_base = 0
+        self.medium_oa = OffsetAllocator(UInt32(arena_sz), max_allocations=4096)
+        self.medium_charge = MemCharge()
+        self._alloc_map = Dict[Int, FlintHeapAlloc]()
+        self._large_blocks = List[_LargeHeapBlock]()
+        self.slab_allocs = 0
+        self.offset_allocs = 0
+        self.large_allocs = 0
+        self.live_bytes = 0
+        self.peak_bytes = 0
+
+    def __deinit__(deinit self):
+        for i in range(len(self._large_blocks)):
+            self._large_blocks[i].release()
+        if self.medium_base != 0:
+            _munmap_anon(self.medium_base, self.medium_arena_bytes)
+        self.medium_charge.release()
+
+    def _ensure_medium_arena(mut self) -> Bool:
+        if self.medium_base != 0:
+            return True
+        var base = _mmap_anon(self.medium_arena_bytes)
+        if base == 0:
+            return False
+        self.medium_base = base
+        self.medium_charge = MemCharge(self.default_tag, self.medium_arena_bytes, 1)
+        return True
+
+    def alloc_tagged(mut self, bytes: Int, tag: Int = -1) -> FlintHeapAlloc:
+        """Allocates `bytes` from the appropriate tier and tracks it under memory `tag`."""
+        if bytes <= 0:
+            return FlintHeapAlloc(0, 0, tag, FLINT_HEAP_TIER_NONE, OA_NO_SPACE, OA_UNUSED)
+        var use_tag = tag if tag >= 0 else self.default_tag
+
+        # Tier 1: <= 256 KiB via SlabPageAllocator
+        if bytes <= FLINT_HEAP_SLAB_MAX:
+            var ptr = self.slab.alloc(bytes)
+            if ptr == 0:
+                return FlintHeapAlloc(0, 0, use_tag, FLINT_HEAP_TIER_NONE, OA_NO_SPACE, OA_UNUSED)
+            if use_tag != self.default_tag and use_tag >= 0 and use_tag <= MEM_DOMAIN_GTT and memory_install():
+                mem_add(use_tag, bytes, 1)
+            var rec = FlintHeapAlloc(ptr, bytes, use_tag, FLINT_HEAP_TIER_SLAB, OA_NO_SPACE, OA_UNUSED)
+            self._alloc_map[ptr] = rec
+            self.slab_allocs += 1
+            self.live_bytes += bytes
+            if self.live_bytes > self.peak_bytes:
+                self.peak_bytes = self.live_bytes
+            return rec
+
+        # Tier 2: 256 KiB .. 16 MiB via mmap-backed OffsetAllocator
+        if bytes <= FLINT_HEAP_MEDIUM_MAX:
+            if self._ensure_medium_arena():
+                var aligned = (bytes + 63) & ~63
+                var oa = self.medium_oa.allocate(UInt32(aligned))
+                if oa.ok():
+                    var ptr = self.medium_base + Int(oa.offset)
+                    if use_tag >= 0 and use_tag <= MEM_DOMAIN_GTT and memory_install():
+                        mem_add(use_tag, aligned, 1)
+                    var rec = FlintHeapAlloc(
+                        ptr, aligned, use_tag, FLINT_HEAP_TIER_OFFSET, oa.offset, oa.metadata
+                    )
+                    self._alloc_map[ptr] = rec
+                    self.offset_allocs += 1
+                    self.live_bytes += aligned
+                    if self.live_bytes > self.peak_bytes:
+                        self.peak_bytes = self.live_bytes
+                    return rec
+
+        # Tier 3: > 16 MiB (or medium-arena overflow) via MemCharge-tracked _mmap_anon
+        var page_sz = _round_up_page(bytes)
+        var ptr = _mmap_anon(page_sz)
+        if ptr == 0:
+            return FlintHeapAlloc(0, 0, use_tag, FLINT_HEAP_TIER_NONE, OA_NO_SPACE, OA_UNUSED)
+        self._large_blocks.append(_LargeHeapBlock(ptr, page_sz, use_tag))
+        var rec = FlintHeapAlloc(ptr, page_sz, use_tag, FLINT_HEAP_TIER_LARGE, OA_NO_SPACE, OA_UNUSED)
+        self._alloc_map[ptr] = rec
+        self.large_allocs += 1
+        self.live_bytes += page_sz
+        if self.live_bytes > self.peak_bytes:
+            self.peak_bytes = self.live_bytes
+        return rec
+
+    def alloc(mut self, bytes: Int, tag: Int = -1) -> Int:
+        """Allocates `bytes` under `tag` and returns its base address (or 0 on OOM)."""
+        return self.alloc_tagged(bytes, tag).ptr
+
+    def tier_of(self, ptr: Int) -> Int:
+        var hit = self._alloc_map.get(ptr)
+        return hit.value().tier if hit else FLINT_HEAP_TIER_NONE
+
+    def free(mut self, ptr: Int) -> Bool:
+        """Frees an allocation returned by `alloc` / `alloc_tagged`, releasing its tier and `MemCharge`."""
+        var hit = self._alloc_map.get(ptr)
+        if not hit:
+            return False
+        var rec = hit.value()
+        try:
+            _ = self._alloc_map.pop(ptr)
+        except:
+            pass
+        if rec.tier == FLINT_HEAP_TIER_SLAB:
+            _ = self.slab.free(ptr)
+            if rec.tag != self.default_tag and rec.tag >= 0 and rec.tag <= MEM_DOMAIN_GTT:
+                mem_add(rec.tag, -rec.bytes, -1)
+        elif rec.tier == FLINT_HEAP_TIER_OFFSET:
+            self.medium_oa.free(OffsetAllocation(rec.oa_offset, rec.oa_metadata))
+            if rec.tag >= 0 and rec.tag <= MEM_DOMAIN_GTT:
+                mem_add(rec.tag, -rec.bytes, -1)
+        elif rec.tier == FLINT_HEAP_TIER_LARGE:
+            for i in range(len(self._large_blocks)):
+                if self._large_blocks[i].ptr == ptr:
+                    self._large_blocks[i].release()
+                    var last = len(self._large_blocks) - 1
+                    if i != last:
+                        self._large_blocks.swap_elements(i, last)
+                    _ = self._large_blocks.pop()
+                    break
+        self.live_bytes = max(0, self.live_bytes - rec.bytes)
+        return True
+
+    def free_alloc(mut self, alloc: FlintHeapAlloc) -> Bool:
+        return self.free(alloc.ptr)

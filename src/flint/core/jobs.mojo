@@ -32,6 +32,7 @@ from flint.core.crash import install_thread_stack
 from flint.core.detmath import set_sim_float_mode
 from flint.core.memory import (
     MEM_FRAME,
+    MemCharge,
     SlabAllocatorView,
     SlabPageAllocator,
     _mmap_anon,
@@ -42,7 +43,16 @@ from flint.core.memory import (
     tls_scratch_sync_epoch,
 )
 from flint.core.profiler import Profiler, ZONE_NONE
-from flint.platform.os import os_join_thread, os_sleep_ms, os_spawn_thread
+from flint.platform.os import (
+    os_current_thread_id,
+    os_join_thread,
+    os_sleep_ms,
+    os_spawn_thread,
+    os_wait_on_address,
+    os_wake_address_all,
+    os_wake_address_single,
+    os_yield_thread,
+)
 
 comptime JobBody = def(Int, Int) thin -> None
 comptime NO_JOB: Int = -1
@@ -147,20 +157,14 @@ comptime _IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not Compila
 
 @always_inline
 def _os_yield_thread():
-    """Cross-OS cooperative thread yield (`SwitchToThread` on Windows, `sched_yield` on POSIX)."""
-    comptime if _IS_WINDOWS:
-        _ = external_call["SwitchToThread", Int32]()
-    else:
-        _ = external_call["sched_yield", Int32]()
+    """Cross-OS cooperative thread yield routed through `flint.platform.os.os_yield_thread`."""
+    os_yield_thread()
 
 
 @always_inline
 def _os_current_tid() -> UInt64:
-    """Cross-OS current thread identifier (`GetCurrentThreadId` on Windows, `pthread_self` on POSIX)."""
-    comptime if _IS_WINDOWS:
-        return UInt64(external_call["GetCurrentThreadId", UInt32]())
-    else:
-        return external_call["pthread_self", UInt64]()
+    """Cross-OS current thread identifier routed through `flint.platform.os.os_current_thread_id`."""
+    return os_current_thread_id()
 
 
 def job_slot(handle: Int) -> Int:
@@ -283,10 +287,7 @@ struct _JobPoolRef(Copyable, Movable):
 
     @always_inline
     def futex_wake_slot(self, slot: Int):
-        comptime if CompilationTarget.is_linux():
-            _ = external_call["syscall", Int](
-                SYS_FUTEX, self.slot_done_addr(slot), FUTEX_WAKE_PRIVATE, FUTEX_WAKE_EVERYONE, Int(0), Int(0), Int(0)
-            )
+        _ = os_wake_address_all(self.slot_done_addr(slot))
 
     # ---- Per-worker 64B-aligned Chase-Lev lock-free work-stealing deques ----
 
@@ -452,21 +453,20 @@ struct _JobPoolRef(Copyable, Movable):
         return False
 
     def sleep(self):
-        """Block until a push. Uses Linux `SYS_FUTEX` when available and cross-OS `os_sleep_ms` elsewhere."""
+        """Block until a push using cross-OS `flint.platform.os.os_wait_on_address`."""
         _ = self.word(SLEEPERS_WORD)[unsafe_offset=0].fetch_add(1)
         fence[Ordering.SEQUENTIAL]()
         var epoch = Int(self.word(EPOCH_WORD)[unsafe_offset=0].load[ordering=Ordering.SEQUENTIAL]())
         var empty = not self.has_any_work()
         if empty and not self.stopping():
-            comptime if CompilationTarget.is_linux():
-                _ = external_call["syscall", Int](SYS_FUTEX, self.address + EPOCH_WORD * 8, FUTEX_WAIT_PRIVATE, epoch & 0xFFFFFFFF, Int(0), Int(0), Int(0))
-            else:
-                os_sleep_ms(1)
+            _ = os_wait_on_address(self.address + EPOCH_WORD * 8, UInt32(epoch & 0xFFFFFFFF))
         _ = self.word(SLEEPERS_WORD)[unsafe_offset=0].fetch_sub(1)
 
     def futex_wake(self, count: Int):
-        comptime if CompilationTarget.is_linux():
-            _ = external_call["syscall", Int](SYS_FUTEX, self.address + EPOCH_WORD * 8, FUTEX_WAKE_PRIVATE, count, Int(0), Int(0), Int(0))
+        if count <= 1:
+            _ = os_wake_address_single(self.address + EPOCH_WORD * 8)
+        else:
+            _ = os_wake_address_all(self.address + EPOCH_WORD * 8)
 
     # ---- execution & completion ----
 
@@ -605,18 +605,21 @@ struct JobPool(Movable):
     var block: Int
     var workers: Int
     var dep_slab: SlabPageAllocator
+    var pool_charge: MemCharge
 
     def __init__(out self):
         self.address = 0
         self.block = 0
         self.workers = 0
         self.dep_slab = SlabPageAllocator(MEM_FRAME)
+        self.pool_charge = MemCharge()
 
     def __init__(out self, *, deinit move: Self):
         self.address = move.address
         self.block = move.block
         self.workers = move.workers
         self.dep_slab = move.dep_slab^
+        self.pool_charge = move.pool_charge^
 
     def __deinit__(deinit self):
         self.stop()
@@ -647,6 +650,7 @@ struct JobPool(Movable):
             return False
         self.block = memory
         self.address = memory
+        self.pool_charge = MemCharge(MEM_FRAME, POOL_WORDS * 8, 1)
         if self.dep_slab.ctrl_addr == 0:
             self.dep_slab = SlabPageAllocator(MEM_FRAME)
         self.word(DEP_SLAB_CTRL_WORD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(self.dep_slab.ctrl_addr))
@@ -706,6 +710,7 @@ struct JobPool(Movable):
             self.slot_word(slot, SLOT_DEP_OVERFLOW_HEAD)[unsafe_offset=0].store(0)
             self.slot_word(slot, SLOT_DEP_OVERFLOW_TAIL)[unsafe_offset=0].store(0)
         self.dep_slab.release()
+        self.pool_charge.release()
         if self.block != 0:
             _munmap_anon(self.block, POOL_WORDS * 8)
         self.address = 0
@@ -966,7 +971,6 @@ struct JobPool(Movable):
         var slot = job_slot(job)
         var req_gen = job_generation(job)
         var idle_spins = 0
-        var timeout_ts: Array[Int64, 2] = [Int64(0), Int64(2_000_000)]  # 2 ms safety wake ceiling; immediate wake on complete()
         while not self.finished(job):
             if r.work_on(job, False):
                 idle_spins = 0
@@ -981,24 +985,13 @@ struct JobPool(Movable):
             if idle_spins < WAIT_SPINS_BEFORE_PARK or r.worker_count() <= 0 or r.stopping():
                 _os_yield_thread()
                 continue
-            # Short spin exhausted with active workers and no ready work: park on SLOT_DONE via futex.
+            # Short spin exhausted with active workers and no ready work: park on SLOT_DONE via cross-OS wait.
             _ = self.slot_word(slot, SLOT_WAITERS)[unsafe_offset=0].fetch_add(1)
             fence[Ordering.SEQUENTIAL]()
             var done_gen = Int(self.slot_word(slot, SLOT_DONE)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
             if done_gen < req_gen and not r.has_any_work() and not r.stopping():
                 _ = self.word(WAIT_PARKS_WORD)[unsafe_offset=0].fetch_add(1)
-                comptime if CompilationTarget.is_linux():
-                    _ = external_call["syscall", Int](
-                        SYS_FUTEX,
-                        r.slot_done_addr(slot),
-                        FUTEX_WAIT_PRIVATE,
-                        done_gen & 0xFFFFFFFF,
-                        Int(Pointer(to=timeout_ts)),
-                        Int(0),
-                        Int(0),
-                    )
-                else:
-                    os_sleep_ms(1)
+                _ = os_wait_on_address(r.slot_done_addr(slot), UInt32(done_gen & 0xFFFFFFFF), 2)
             _ = self.slot_word(slot, SLOT_WAITERS)[unsafe_offset=0].fetch_sub(1)
             idle_spins = 0
 

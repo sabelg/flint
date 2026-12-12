@@ -29,8 +29,14 @@ from flint.core.detmath import (
     quiet_nan_f64,
 )
 from flint.assets.cooker_v2 import sha256_bytes
+from flint.core.schema import POD_FIELD_F32, POD_FIELD_INT, PodComponentSchema
 from flint.devtools.mcp_auth import ct_equal_hex, hmac_sha256_hex
 from flint.ecs.world import Entity, NULL_ENTITY, STORAGE_SPARSE, World
+from flint.net.kex import (
+    ed25519_public_key as _kex_ed25519_public_key,
+    ed25519_sign as _kex_ed25519_sign,
+    ed25519_verify as _kex_ed25519_verify,
+)
 
 # ---------------------------------------------------------------------------
 # Capabilities (with backward-compatible v5 aliases)
@@ -67,6 +73,7 @@ comptime MOD_MAX_UI_COMMANDS: Int = 512
 comptime MOD_MAX_LOG_LINES: Int = 512
 comptime MOD_WASM_PAGE_BYTES: Int = 65536
 comptime MOD_MAX_MEMORY_PAGES: Int = 64  # Hard cap: 4 MiB per sandboxed mod
+comptime MOD_MAX_TABLE_ENTRIES: Int = 16384
 comptime MOD_MAX_CALL_DEPTH: Int = 64
 comptime MOD_MAX_VALUE_STACK: Int = 4096
 
@@ -117,6 +124,7 @@ comptime WASM_HOST_ECS_SPAWN: Int = 7
 comptime WASM_HOST_EMIT_EVENT: Int = 8
 comptime WASM_HOST_UI_DRAW_LABEL: Int = 9
 comptime WASM_HOST_LOG: Int = 10
+comptime WASM_HOST_ECS_DESPAWN: Int = 11
 
 # Wasm32 value type encodings
 comptime WASM_VAL_I32: UInt8 = 0x7F
@@ -124,15 +132,18 @@ comptime WASM_VAL_I64: UInt8 = 0x7E
 comptime WASM_VAL_F32: UInt8 = 0x7D
 comptime WASM_VAL_F64: UInt8 = 0x7C
 comptime WASM_BLOCK_VOID: UInt8 = 0x40
+comptime WASM_ELEM_FUNCREF: UInt8 = 0x70
 
 # Wasm32 section IDs
 comptime WASM_SEC_CUSTOM: UInt8 = 0
 comptime WASM_SEC_TYPE: UInt8 = 1
 comptime WASM_SEC_IMPORT: UInt8 = 2
 comptime WASM_SEC_FUNCTION: UInt8 = 3
+comptime WASM_SEC_TABLE: UInt8 = 4
 comptime WASM_SEC_MEMORY: UInt8 = 5
 comptime WASM_SEC_GLOBAL: UInt8 = 6
 comptime WASM_SEC_EXPORT: UInt8 = 7
+comptime WASM_SEC_ELEMENT: UInt8 = 9
 comptime WASM_SEC_CODE: UInt8 = 10
 comptime WASM_SEC_DATA: UInt8 = 11
 
@@ -272,426 +283,8 @@ def verify_flmod_manifest(
 
 
 # ---------------------------------------------------------------------------
-# Pure-Mojo FIPS 180-4 SHA-512 & RFC 8032 Ed25519 Asymmetric `.flmod` Signing
+# RFC 8032 Ed25519 Asymmetric `.flmod` Signing (delegated to `flint.net.kex`)
 # ---------------------------------------------------------------------------
-
-def _rotr64(x: UInt64, n: UInt64) -> UInt64:
-    return (x >> n) | (x << (UInt64(64) - n))
-
-
-def _sha512_bytes(data: List[UInt8]) -> List[UInt8]:
-    """100% Pure-Mojo FIPS 180-4 SHA-512 returning a 64-byte digest."""
-    comptime _K: List[UInt64] = [
-        0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
-        0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
-        0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
-        0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
-        0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
-        0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
-        0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
-        0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
-        0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
-        0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
-        0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
-        0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
-        0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
-        0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
-        0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
-        0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
-        0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
-        0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
-        0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
-        0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
-    ]
-    var h0: UInt64 = 0x6a09e667f3bcc908
-    var h1: UInt64 = 0xbb67ae8584caa73b
-    var h2: UInt64 = 0x3c6ef372fe94f82b
-    var h3: UInt64 = 0xa54ff53a5f1d36f1
-    var h4: UInt64 = 0x510e527fade682d1
-    var h5: UInt64 = 0x9b05688c2b3e6c1f
-    var h6: UInt64 = 0x1f83d9abfb41bd6b
-    var h7: UInt64 = 0x5be0cd19137e2179
-
-    var n = len(data)
-    var bit_len_lo = UInt64(n) << UInt64(3)
-    var bit_len_hi = UInt64(n) >> UInt64(61)
-    var rem = (n + 17) % 128
-    var pad_zeros = (128 - rem) % 128
-    var total = n + 1 + pad_zeros + 16
-    var msg = List[UInt8](capacity=total)
-    for i in range(n):
-        msg.append(data[i])
-    msg.append(UInt8(0x80))
-    for _ in range(pad_zeros):
-        msg.append(UInt8(0))
-    for i in range(7, -1, -1):
-        msg.append(UInt8((bit_len_hi >> UInt64(i * 8)) & 0xFF))
-    for i in range(7, -1, -1):
-        msg.append(UInt8((bit_len_lo >> UInt64(i * 8)) & 0xFF))
-
-    var w = List[UInt64](length=80, fill=UInt64(0))
-    var k_tbl = materialize[_K]()
-    var blk = 0
-    while blk < total:
-        for i in range(16):
-            var o = blk + i * 8
-            w[i] = (
-                (UInt64(msg[o]) << 56)
-                | (UInt64(msg[o + 1]) << 48)
-                | (UInt64(msg[o + 2]) << 40)
-                | (UInt64(msg[o + 3]) << 32)
-                | (UInt64(msg[o + 4]) << 24)
-                | (UInt64(msg[o + 5]) << 16)
-                | (UInt64(msg[o + 6]) << 8)
-                | UInt64(msg[o + 7])
-            )
-        for i in range(16, 80):
-            var s0 = _rotr64(w[i - 15], 1) ^ _rotr64(w[i - 15], 8) ^ (w[i - 15] >> 7)
-            var s1 = _rotr64(w[i - 2], 19) ^ _rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6)
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1
-        var a = h0; var b = h1; var c = h2; var d = h3
-        var e = h4; var f = h5; var g = h6; var h = h7
-        for i in range(80):
-            var S1 = _rotr64(e, 14) ^ _rotr64(e, 18) ^ _rotr64(e, 41)
-            var ch = (e & f) ^ ((~e) & g)
-            var t1 = h + S1 + ch + k_tbl[i] + w[i]
-            var S0 = _rotr64(a, 28) ^ _rotr64(a, 34) ^ _rotr64(a, 39)
-            var maj = (a & b) ^ (a & c) ^ (b & c)
-            var t2 = S0 + maj
-            h = g; g = f; f = e; e = d + t1
-            d = c; c = b; b = a; a = t1 + t2
-        h0 += a; h1 += b; h2 += c; h3 += d
-        h4 += e; h5 += f; h6 += g; h7 += h
-        blk += 128
-
-    var out = List[UInt8](capacity=64)
-    var hs = [h0, h1, h2, h3, h4, h5, h6, h7]
-    for i in range(8):
-        var hv = hs[i]
-        for s in range(7, -1, -1):
-            out.append(UInt8((hv >> UInt64(s * 8)) & 0xFF))
-    return out^
-
-
-# 16-limb radix-2^16 field arithmetic over GF(2^255 - 19) (TweetNaCl constant-time model)
-struct _EdFe(Copyable, Movable):
-    var v: Array[Int64, 16]
-
-    def __init__(out self, v0: Int64 = 0):
-        self.v = Array[Int64, 16](fill=Int64(0))
-        self.v[0] = v0
-
-    def __init__(out self, *, copy: Self):
-        self.v = Array[Int64, 16](fill=Int64(0))
-        for i in range(16):
-            self.v[i] = copy.v[i]
-
-
-def _ed_fe_from_limbs(
-    l0: Int64, l1: Int64, l2: Int64, l3: Int64, l4: Int64, l5: Int64, l6: Int64, l7: Int64,
-    l8: Int64, l9: Int64, l10: Int64, l11: Int64, l12: Int64, l13: Int64, l14: Int64, l15: Int64,
-) -> _EdFe:
-    var f = _EdFe()
-    f.v[0] = l0; f.v[1] = l1; f.v[2] = l2; f.v[3] = l3
-    f.v[4] = l4; f.v[5] = l5; f.v[6] = l6; f.v[7] = l7
-    f.v[8] = l8; f.v[9] = l9; f.v[10] = l10; f.v[11] = l11
-    f.v[12] = l12; f.v[13] = l13; f.v[14] = l14; f.v[15] = l15
-    return f^
-
-
-def _ed_car25519(mut o: _EdFe):
-    for i in range(16):
-        o.v[i] += Int64(1) << Int64(16)
-        var c = o.v[i] >> Int64(16)
-        if i < 15:
-            o.v[i + 1] += c - Int64(1)
-        else:
-            o.v[0] += Int64(38) * (c - Int64(1))
-        o.v[i] -= c << Int64(16)
-
-
-def _ed_sel25519(mut p: _EdFe, mut q: _EdFe, b: Int64):
-    var c = ~(b - Int64(1))
-    for i in range(16):
-        var t = c & (p.v[i] ^ q.v[i])
-        p.v[i] ^= t
-        q.v[i] ^= t
-
-
-def _ed_fe_add(a: _EdFe, b: _EdFe) -> _EdFe:
-    var o = _EdFe()
-    for i in range(16):
-        o.v[i] = a.v[i] + b.v[i]
-    return o^
-
-
-def _ed_fe_sub(a: _EdFe, b: _EdFe) -> _EdFe:
-    var o = _EdFe()
-    for i in range(16):
-        o.v[i] = a.v[i] - b.v[i]
-    return o^
-
-
-def _ed_fe_mul(a: _EdFe, b: _EdFe) -> _EdFe:
-    var t = Array[Int64, 31](fill=Int64(0))
-    for i in range(16):
-        for j in range(16):
-            t[i + j] += a.v[i] * b.v[j]
-    for i in range(15):
-        t[i] += Int64(38) * t[i + 16]
-    var o = _EdFe()
-    for i in range(16):
-        o.v[i] = t[i]
-    _ed_car25519(o)
-    _ed_car25519(o)
-    return o^
-
-
-def _ed_fe_sq(a: _EdFe) -> _EdFe:
-    return _ed_fe_mul(a, a)
-
-
-def _ed_fe_inv(i: _EdFe) -> _EdFe:
-    var c = i.copy()
-    for a in range(253, -1, -1):
-        c = _ed_fe_sq(c)
-        if a != 2 and a != 4:
-            c = _ed_fe_mul(c, i)
-    return c^
-
-
-def _ed_fe_pow2523(i: _EdFe) -> _EdFe:
-    var c = i.copy()
-    for a in range(250, -1, -1):
-        c = _ed_fe_sq(c)
-        if a != 1:
-            c = _ed_fe_mul(c, i)
-    return c^
-
-
-def _ed_fe_pack(n: _EdFe) -> List[UInt8]:
-    var t = n.copy()
-    _ed_car25519(t)
-    _ed_car25519(t)
-    _ed_car25519(t)
-    var m = _EdFe()
-    for _ in range(2):
-        m.v[0] = t.v[0] - Int64(0xffed)
-        for i in range(1, 15):
-            m.v[i] = t.v[i] - Int64(0xffff) - ((m.v[i - 1] >> Int64(16)) & Int64(1))
-            m.v[i - 1] &= Int64(0xffff)
-        m.v[15] = t.v[15] - Int64(0x7fff) - ((m.v[14] >> Int64(16)) & Int64(1))
-        var b = (m.v[15] >> Int64(16)) & Int64(1)
-        m.v[14] &= Int64(0xffff)
-        _ed_sel25519(t, m, Int64(1) - b)
-    var out = List[UInt8](length=32, fill=UInt8(0))
-    for i in range(16):
-        out[2 * i] = UInt8(t.v[i] & Int64(0xff))
-        out[2 * i + 1] = UInt8((t.v[i] >> Int64(8)) & Int64(0xff))
-    return out^
-
-
-def _ed_fe_unpack(s: List[UInt8], off: Int = 0) -> _EdFe:
-    var o = _EdFe()
-    for i in range(16):
-        o.v[i] = Int64(s[off + 2 * i]) + (Int64(s[off + 2 * i + 1]) << Int64(8))
-    o.v[15] &= Int64(0x7fff)
-    return o^
-
-
-def _ed_fe_neq(a: _EdFe, b: _EdFe) -> Bool:
-    var pa = _ed_fe_pack(a)
-    var pb = _ed_fe_pack(b)
-    var d: UInt8 = 0
-    for i in range(32):
-        d |= pa[i] ^ pb[i]
-    return d != 0
-
-
-def _ed_fe_par(a: _EdFe) -> UInt8:
-    var p = _ed_fe_pack(a)
-    return p[0] & UInt8(1)
-
-
-struct _EdPoint(Copyable, Movable):
-    var x: _EdFe
-    var y: _EdFe
-    var z: _EdFe
-    var t: _EdFe
-
-    def __init__(out self):
-        self.x = _EdFe(0)
-        self.y = _EdFe(1)
-        self.z = _EdFe(1)
-        self.t = _EdFe(0)
-
-    def __init__(out self, var x: _EdFe, var y: _EdFe, var z: _EdFe, var t: _EdFe):
-        self.x = x^
-        self.y = y^
-        self.z = z^
-        self.t = t^
-
-    def __init__(out self, *, copy: Self):
-        self.x = copy.x.copy()
-        self.y = copy.y.copy()
-        self.z = copy.z.copy()
-        self.t = copy.t.copy()
-
-
-def _ed_const_d() -> _EdFe:
-    return _ed_fe_from_limbs(
-        0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
-        0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203,
-    )
-
-
-def _ed_const_d2() -> _EdFe:
-    return _ed_fe_from_limbs(
-        0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0,
-        0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406,
-    )
-
-
-def _ed_const_bx() -> _EdFe:
-    return _ed_fe_from_limbs(
-        0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c,
-        0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169,
-    )
-
-
-def _ed_const_by() -> _EdFe:
-    return _ed_fe_from_limbs(
-        0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
-        0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
-    )
-
-
-def _ed_const_i() -> _EdFe:
-    return _ed_fe_from_limbs(
-        0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43,
-        0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83,
-    )
-
-
-def _ed_add(p: _EdPoint, q: _EdPoint) -> _EdPoint:
-    var a = _ed_fe_sub(p.y, p.x)
-    var t = _ed_fe_sub(q.y, q.x)
-    a = _ed_fe_mul(a, t)
-    var b = _ed_fe_add(p.x, p.y)
-    t = _ed_fe_add(q.x, q.y)
-    b = _ed_fe_mul(b, t)
-    var c = _ed_fe_mul(p.t, q.t)
-    c = _ed_fe_mul(c, _ed_const_d2())
-    var d = _ed_fe_mul(p.z, q.z)
-    d = _ed_fe_add(d, d)
-    var e = _ed_fe_sub(b, a)
-    var f = _ed_fe_sub(d, c)
-    var g = _ed_fe_add(d, c)
-    var h = _ed_fe_add(b, a)
-    return _EdPoint(_ed_fe_mul(e, f), _ed_fe_mul(h, g), _ed_fe_mul(g, f), _ed_fe_mul(e, h))
-
-
-def _ed_cswap(mut p: _EdPoint, mut q: _EdPoint, b: Int64):
-    _ed_sel25519(p.x, q.x, b)
-    _ed_sel25519(p.y, q.y, b)
-    _ed_sel25519(p.z, q.z, b)
-    _ed_sel25519(p.t, q.t, b)
-
-
-def _ed_scalarmult(q_in: _EdPoint, s: List[UInt8]) -> _EdPoint:
-    var p = _EdPoint()
-    var q = q_in.copy()
-    for i in range(255, -1, -1):
-        var b = Int64((s[i >> 3] >> UInt8(i & 7)) & UInt8(1))
-        _ed_cswap(p, q, b)
-        q = _ed_add(q, p)
-        p = _ed_add(p, p)
-        _ed_cswap(p, q, b)
-    return p^
-
-
-def _ed_scalarbase(s: List[UInt8]) -> _EdPoint:
-    var bx = _ed_const_bx()
-    var by = _ed_const_by()
-    var bt = _ed_fe_mul(bx, by)
-    var base = _EdPoint(bx^, by^, _EdFe(1), bt^)
-    return _ed_scalarmult(base, s)
-
-
-def _ed_pack_point(p: _EdPoint) -> List[UInt8]:
-    var zi = _ed_fe_inv(p.z)
-    var tx = _ed_fe_mul(p.x, zi)
-    var ty = _ed_fe_mul(p.y, zi)
-    var r = _ed_fe_pack(ty)
-    r[31] ^= _ed_fe_par(tx) << UInt8(7)
-    return r^
-
-
-def _ed_unpack_neg(s: List[UInt8], off: Int = 0) -> Tuple[Bool, _EdPoint]:
-    var y = _ed_fe_unpack(s, off)
-    var num = _ed_fe_sq(y)
-    var den = _ed_fe_mul(num, _ed_const_d())
-    num = _ed_fe_sub(num, _EdFe(1))
-    den = _ed_fe_add(den, _EdFe(1))
-    var den2 = _ed_fe_sq(den)
-    var den4 = _ed_fe_sq(den2)
-    var den6 = _ed_fe_mul(den4, den2)
-    var t = _ed_fe_mul(den6, num)
-    t = _ed_fe_mul(t, den)
-    t = _ed_fe_pow2523(t)
-    t = _ed_fe_mul(t, num)
-    t = _ed_fe_mul(t, den)
-    t = _ed_fe_mul(t, den)
-    var x = _ed_fe_mul(t, den)
-    var chk = _ed_fe_sq(x)
-    chk = _ed_fe_mul(chk, den)
-    if _ed_fe_neq(chk, num):
-        x = _ed_fe_mul(x, _ed_const_i())
-    chk = _ed_fe_sq(x)
-    chk = _ed_fe_mul(chk, den)
-    if _ed_fe_neq(chk, num):
-        return (False, _EdPoint())
-    if _ed_fe_par(x) == (s[off + 31] >> UInt8(7)):
-        x = _ed_fe_sub(_EdFe(0), x)
-    var xt = _ed_fe_mul(x, y)
-    return (True, _EdPoint(x^, y^, _EdFe(1), xt^))
-
-
-def _ed_mod_l(mut x: Array[Int64, 64]) -> List[UInt8]:
-    comptime _L: List[Int64] = [
-        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
-        0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
-    ]
-    var l_arr = materialize[_L]()
-    for i in range(63, 31, -1):
-        var carry: Int64 = 0
-        for j in range(i - 32, i - 12):
-            x[j] += carry - Int64(16) * x[i] * l_arr[j - (i - 32)]
-            carry = (x[j] + Int64(128)) >> Int64(8)
-            x[j] -= carry << Int64(8)
-        x[i - 12] += carry
-        x[i] = 0
-    var carry: Int64 = 0
-    for j in range(32):
-        x[j] += carry - (x[31] >> Int64(4)) * l_arr[j]
-        carry = x[j] >> Int64(8)
-        x[j] &= Int64(255)
-    for j in range(32):
-        x[j] -= carry * l_arr[j]
-    var r = List[UInt8](length=32, fill=UInt8(0))
-    for i in range(32):
-        x[i + 1] += x[i] >> Int64(8)
-        r[i] = UInt8(x[i] & Int64(255))
-    return r^
-
-
-def _ed_reduce_64(h: List[UInt8]) -> List[UInt8]:
-    var x = Array[Int64, 64](fill=Int64(0))
-    for i in range(64):
-        x[i] = Int64(h[i])
-    return _ed_mod_l(x)
-
 
 def _ed_bytes_to_hex(data: List[UInt8]) -> String:
     var out = List[UInt8](capacity=len(data) * 2)
@@ -727,95 +320,17 @@ def _ed_hex_to_bytes(hex_str: String) -> Tuple[Bool, List[UInt8]]:
 
 def ed25519_public_key_from_seed(seed32: List[UInt8]) -> List[UInt8]:
     """Derives a 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed."""
-    if len(seed32) != 32:
-        return List[UInt8]()
-    var h = _sha512_bytes(seed32)
-    var scalar = List[UInt8](capacity=32)
-    for i in range(32):
-        scalar.append(h[i])
-    scalar[0] &= UInt8(248)
-    scalar[31] &= UInt8(127)
-    scalar[31] |= UInt8(64)
-    return _ed_pack_point(_ed_scalarbase(scalar))
+    return _kex_ed25519_public_key(seed32)
 
 
 def ed25519_sign(seed32: List[UInt8], message: List[UInt8]) -> List[UInt8]:
     """Computes a 64-byte RFC 8032 Ed25519 signature over `message` using a 32-byte seed."""
-    if len(seed32) != 32:
-        return List[UInt8]()
-    var h = _sha512_bytes(seed32)
-    var a_scalar = List[UInt8](capacity=32)
-    for i in range(32):
-        a_scalar.append(h[i])
-    a_scalar[0] &= UInt8(248)
-    a_scalar[31] &= UInt8(127)
-    a_scalar[31] |= UInt8(64)
-    var pub = _ed_pack_point(_ed_scalarbase(a_scalar))
-
-    # r = SHA-512(h[32..64] || message) mod L
-    var r_in = List[UInt8](capacity=32 + len(message))
-    for i in range(32, 64):
-        r_in.append(h[i])
-    for i in range(len(message)):
-        r_in.append(message[i])
-    var r_red = _ed_reduce_64(_sha512_bytes(r_in))
-    var r_enc = _ed_pack_point(_ed_scalarbase(r_red))
-
-    # k = SHA-512(R || pub || message) mod L
-    var k_in = List[UInt8](capacity=64 + len(message))
-    for i in range(32):
-        k_in.append(r_enc[i])
-    for i in range(32):
-        k_in.append(pub[i])
-    for i in range(len(message)):
-        k_in.append(message[i])
-    var k_red = _ed_reduce_64(_sha512_bytes(k_in))
-
-    # S = (r + k * a) mod L
-    var s_acc = Array[Int64, 64](fill=Int64(0))
-    for i in range(32):
-        s_acc[i] = Int64(r_red[i])
-    for i in range(32):
-        for j in range(32):
-            s_acc[i + j] += Int64(k_red[i]) * Int64(a_scalar[j])
-    var s_enc = _ed_mod_l(s_acc)
-
-    var sig = List[UInt8](capacity=64)
-    for i in range(32):
-        sig.append(r_enc[i])
-    for i in range(32):
-        sig.append(s_enc[i])
-    return sig^
+    return _kex_ed25519_sign(seed32, message)
 
 
 def ed25519_verify(pub32: List[UInt8], message: List[UInt8], sig64: List[UInt8]) -> Bool:
-    """Verifies a 64-byte RFC 8032 Ed25519 signature against a 32-byte public key."""
-    if len(pub32) != 32 or len(sig64) != 64:
-        return False
-    # Reject non-canonical S >= L (top 3 bits of sig[63] must be clear and S < L)
-    if (sig64[63] & UInt8(0xE0)) != 0:
-        return False
-    var neg_a = _ed_unpack_neg(pub32, 0)
-    if not neg_a[0]:
-        return False
-    var k_in = List[UInt8](capacity=64 + len(message))
-    for i in range(32):
-        k_in.append(sig64[i])
-    for i in range(32):
-        k_in.append(pub32[i])
-    for i in range(len(message)):
-        k_in.append(message[i])
-    var h_red = _ed_reduce_64(_sha512_bytes(k_in))
-    var s_bytes = List[UInt8](capacity=32)
-    for i in range(32):
-        s_bytes.append(sig64[32 + i])
-    var p = _ed_scalarmult(neg_a[1], h_red)
-    var q = _ed_scalarbase(s_bytes)
-    var r_chk = _ed_pack_point(_ed_add(p, q))
-    var diff: UInt8 = 0
-    for i in range(32):
-        diff |= r_chk[i] ^ sig64[i]
-    return diff == 0
+    """Verifies a 64-byte RFC 8032 Ed25519 signature via `flint.net.kex.ed25519_verify`."""
+    return _kex_ed25519_verify(pub32, message, sig64)
 
 
 def sign_flmod_manifest_ed25519(
@@ -858,7 +373,7 @@ def verify_flmod_manifest_ed25519(
     var msg = List[UInt8](capacity=len(raw))
     for i in range(len(raw)):
         msg.append(raw[i])
-    return ed25519_verify(pub_dec[1], msg, sig_dec[1])
+    return _kex_ed25519_verify(pub_dec[1], msg, sig_dec[1])
 
 
 def _mod_put_u16(mut out: List[UInt8], v: UInt16):
@@ -1092,6 +607,22 @@ struct WasmDataSegment(Copyable, Movable):
         self.bytes = copy.bytes.copy()
 
 
+struct WasmElementSegment(Copyable, Movable):
+    var table_idx: Int
+    var offset: Int
+    var func_indices: List[Int]
+
+    def __init__(out self, table_idx: Int, offset: Int, var func_indices: List[Int]):
+        self.table_idx = table_idx
+        self.offset = offset
+        self.func_indices = func_indices^
+
+    def __init__(out self, *, copy: Self):
+        self.table_idx = copy.table_idx
+        self.offset = copy.offset
+        self.func_indices = copy.func_indices.copy()
+
+
 struct WasmFuncBody(Copyable, Movable):
     var type_idx: Int
     var local_types: List[UInt8]
@@ -1133,6 +664,8 @@ def _resolve_wasm_host_import(name: String) -> Int:
         return WASM_HOST_ECS_WRITE_I32
     if name == "flint_ecs_spawn":
         return WASM_HOST_ECS_SPAWN
+    if name == "flint_ecs_despawn":
+        return WASM_HOST_ECS_DESPAWN
     if name == "flint_emit_event":
         return WASM_HOST_EMIT_EVENT
     if name == "flint_ui_draw_label":
@@ -1155,6 +688,7 @@ def _wasm_host_required_cap(host_id: Int) -> UInt32:
         host_id == WASM_HOST_ECS_WRITE_F32
         or host_id == WASM_HOST_ECS_WRITE_I32
         or host_id == WASM_HOST_ECS_SPAWN
+        or host_id == WASM_HOST_ECS_DESPAWN
     ):
         return MOD_CAP_ECS_WRITE
     if host_id == WASM_HOST_EMIT_EVENT:
@@ -1334,7 +868,7 @@ def _validate_wasm_host_import_sig(host_id: Int, ft: WasmFuncType) raises:
         exp_r.append(WASM_VAL_F64)
     elif host_id == WASM_HOST_ECS_ENTITY_COUNT or host_id == WASM_HOST_ECS_SPAWN:
         exp_r.append(WASM_VAL_I32)
-    elif host_id == WASM_HOST_ECS_ENTITY_HANDLE:
+    elif host_id == WASM_HOST_ECS_ENTITY_HANDLE or host_id == WASM_HOST_ECS_DESPAWN:
         exp_p.append(WASM_VAL_I32)
         exp_r.append(WASM_VAL_I32)
     elif host_id == WASM_HOST_ECS_READ_F32:
@@ -1519,6 +1053,21 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
             if callee < 0 or callee >= total_funcs:
                 raise Error("wasm validate: call target function out of bounds")
             var tidx = mod.imports[callee].type_idx if callee < n_imports else mod.func_type_indices[callee - n_imports]
+            ref ct = mod.types[tidx]
+            for pi in range(len(ct.params) - 1, -1, -1):
+                _ = _val_pop_expect(stack, ctrl[top], ct.params[pi])
+            for ri in range(len(ct.results)):
+                stack.append(ct.results[ri])
+        elif op == 0x11:  # call_indirect
+            if not mod.has_table:
+                raise Error("wasm validate: call_indirect without function table")
+            var tidx = Int(_read_u32_leb_code(code, pc))
+            var tbl_idx = Int(_read_u32_leb_code(code, pc))
+            if tbl_idx != 0:
+                raise Error("wasm validate: call_indirect only supports table 0")
+            if tidx < 0 or tidx >= len(mod.types):
+                raise Error("wasm validate: call_indirect type index out of bounds")
+            _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
             ref ct = mod.types[tidx]
             for pi in range(len(ct.params) - 1, -1, -1):
                 _ = _val_pop_expect(stack, ctrl[top], ct.params[pi])
@@ -1727,6 +1276,9 @@ def _index_wasm_control_flow(mut body: WasmFuncBody) raises:
             body.jump_end[open_pc] = Int32(pc)
         elif op == 0x0C or op == 0x0D or op == 0x10 or (op >= 0x20 and op <= 0x24):
             _ = _read_u32_leb_code(body.code, pc)
+        elif op == 0x11:  # call_indirect: type_idx, table_idx
+            _ = _read_u32_leb_code(body.code, pc)
+            _ = _read_u32_leb_code(body.code, pc)
         elif op == 0x0E:  # br_table
             var cnt = Int(_read_u32_leb_code(body.code, pc))
             for _ in range(cnt + 1):
@@ -1767,6 +1319,10 @@ struct WasmModule(Copyable, Movable):
     var max_mem_pages: Int
     var has_memory: Bool
     var data_segments: List[WasmDataSegment]
+    var has_table: Bool
+    var initial_table_size: Int
+    var max_table_size: Int
+    var element_segments: List[WasmElementSegment]
 
     def __init__(out self):
         self.valid = False
@@ -1780,6 +1336,10 @@ struct WasmModule(Copyable, Movable):
         self.max_mem_pages = 0
         self.has_memory = False
         self.data_segments = List[WasmDataSegment]()
+        self.has_table = False
+        self.initial_table_size = 0
+        self.max_table_size = 0
+        self.element_segments = List[WasmElementSegment]()
 
     def __init__(out self, *, copy: Self):
         self.valid = copy.valid
@@ -1793,6 +1353,10 @@ struct WasmModule(Copyable, Movable):
         self.max_mem_pages = copy.max_mem_pages
         self.has_memory = copy.has_memory
         self.data_segments = copy.data_segments.copy()
+        self.has_table = copy.has_table
+        self.initial_table_size = copy.initial_table_size
+        self.max_table_size = copy.max_table_size
+        self.element_segments = copy.element_segments.copy()
 
     @staticmethod
     def parse(wasm_bytes: List[UInt8], max_allowed_pages: Int = MOD_MAX_MEMORY_PAGES) raises -> Self:
@@ -1851,6 +1415,18 @@ struct WasmModule(Copyable, Movable):
                         var hid = _resolve_wasm_host_import(fname)
                         _validate_wasm_host_import_sig(hid, mod.types[tidx])
                         mod.imports.append(WasmImport(mname, fname, kind, tidx, hid))
+                    elif kind == 0x01:  # table import
+                        var elem_ty = r.read_u8()
+                        if elem_ty != WASM_ELEM_FUNCREF:
+                            raise Error("wasm: unsupported imported table element type")
+                        var flags = r.read_u8()
+                        var init_t = Int(r.read_u32_leb())
+                        var max_t = Int(r.read_u32_leb()) if (flags & 1) != 0 else MOD_MAX_TABLE_ENTRIES
+                        if init_t < 0 or init_t > MOD_MAX_TABLE_ENTRIES:
+                            raise Error("wasm: imported table size exceeds cap")
+                        mod.has_table = True
+                        mod.initial_table_size = init_t
+                        mod.max_table_size = min(max(init_t, max_t), MOD_MAX_TABLE_ENTRIES)
                     elif kind == 0x02:  # memory import
                         var flags = r.read_u8()
                         var init_p = Int(r.read_u32_leb())
@@ -1869,6 +1445,22 @@ struct WasmModule(Copyable, Movable):
                     if tidx < 0 or tidx >= len(mod.types):
                         raise Error("wasm: function references invalid type index")
                     mod.func_type_indices.append(tidx)
+            elif sec_id == WASM_SEC_TABLE:
+                var cnt = Int(r.read_u32_leb())
+                if cnt > 1:
+                    raise Error("wasm: MVP supports at most 1 function table")
+                if cnt == 1:
+                    var elem_ty = r.read_u8()
+                    if elem_ty != WASM_ELEM_FUNCREF:
+                        raise Error("wasm: unsupported table element type")
+                    var flags = r.read_u8()
+                    var init_t = Int(r.read_u32_leb())
+                    var max_t = Int(r.read_u32_leb()) if (flags & 1) != 0 else MOD_MAX_TABLE_ENTRIES
+                    if init_t < 0 or init_t > MOD_MAX_TABLE_ENTRIES:
+                        raise Error("wasm: initial table size exceeds cap")
+                    mod.has_table = True
+                    mod.initial_table_size = init_t
+                    mod.max_table_size = min(max(init_t, max_t), MOD_MAX_TABLE_ENTRIES)
             elif sec_id == WASM_SEC_MEMORY:
                 var cnt = Int(r.read_u32_leb())
                 if cnt > 1:
@@ -1911,6 +1503,25 @@ struct WasmModule(Copyable, Movable):
                     var idx = Int(r.read_u32_leb())
                     if kind == 0x00:  # exported function
                         mod.exports[ename] = idx
+            elif sec_id == WASM_SEC_ELEMENT:
+                var cnt = Int(r.read_u32_leb())
+                for _ in range(cnt):
+                    var tbl_idx = Int(r.read_u32_leb())
+                    if tbl_idx != 0 or not mod.has_table:
+                        raise Error("wasm: element segment requires declared table 0")
+                    var op = r.read_u8()
+                    if op != 0x41:
+                        raise Error("wasm: element segment offset must be i32.const")
+                    var off = Int(r.read_i32_leb())
+                    if r.read_u8() != 0x0B:
+                        raise Error("wasm: missing end in element offset expr")
+                    var n_fn = Int(r.read_u32_leb())
+                    if n_fn < 0 or n_fn > MOD_MAX_TABLE_ENTRIES:
+                        raise Error("wasm: element segment function count out of bounds")
+                    var fidxs = List[Int](capacity=n_fn)
+                    for _ in range(n_fn):
+                        fidxs.append(Int(r.read_u32_leb()))
+                    mod.element_segments.append(WasmElementSegment(tbl_idx, off, fidxs^))
             elif sec_id == WASM_SEC_CODE:
                 var cnt = Int(r.read_u32_leb())
                 if cnt != len(mod.func_type_indices):
@@ -1960,6 +1571,14 @@ struct WasmModule(Copyable, Movable):
         for ex_item in mod.exports.items():
             if ex_item.value < 0 or ex_item.value >= total_funcs:
                 raise Error("wasm: exported function index out of bounds: " + ex_item.key)
+        for ei in range(len(mod.element_segments)):
+            ref eseg = mod.element_segments[ei]
+            if eseg.offset < 0 or eseg.offset + len(eseg.func_indices) > mod.initial_table_size:
+                raise Error("wasm: element segment exceeds initial table size")
+            for fi_k in range(len(eseg.func_indices)):
+                var fn_idx = eseg.func_indices[fi_k]
+                if fn_idx < 0 or fn_idx >= total_funcs:
+                    raise Error("wasm: element segment function index out of bounds")
         for fi in range(len(mod.functions)):
             _validate_wasm_func_body(mod, fi, mod.functions[fi])
 
@@ -2030,9 +1649,12 @@ struct ModSandboxVm(Copyable, Movable):
     var memory: List[UInt8]
     var mem_pages: Int
     var globals: List[WasmVal]
+    var table: List[Int]
     var last_results: List[WasmVal]
     # Handle-indexed ECS table (never exposes raw pointers to Wasm!)
     var _entity_handles: List[Entity]
+    var pod_schemas: List[PodComponentSchema]
+    var require_pod_schema: Bool
 
     def __init__(out self, var manifest: ModManifest = ModManifest()):
         self.manifest = manifest^
@@ -2051,8 +1673,11 @@ struct ModSandboxVm(Copyable, Movable):
         self.memory = List[UInt8]()
         self.mem_pages = 0
         self.globals = List[WasmVal]()
+        self.table = List[Int]()
         self.last_results = List[WasmVal]()
         self._entity_handles = List[Entity]()
+        self.pod_schemas = List[PodComponentSchema]()
+        self.require_pod_schema = False
 
     def __init__(out self, *, copy: Self):
         self.manifest = copy.manifest.copy()
@@ -2071,8 +1696,23 @@ struct ModSandboxVm(Copyable, Movable):
         self.memory = copy.memory.copy()
         self.mem_pages = copy.mem_pages
         self.globals = copy.globals.copy()
+        self.table = copy.table.copy()
         self.last_results = copy.last_results.copy()
         self._entity_handles = copy._entity_handles.copy()
+        self.pod_schemas = copy.pod_schemas.copy()
+        self.require_pod_schema = copy.require_pod_schema
+
+    def sync_pod_schemas(mut self, schemas: List[PodComponentSchema]):
+        """Synchronizes active `PodComponentSchema` definitions from `PodSchemaRegistryResource`."""
+        self.pod_schemas = schemas.copy()
+
+    def bind_pod_schema(mut self, schema: PodComponentSchema):
+        """Registers or updates a single `PodComponentSchema` for strict host field-type validation."""
+        for i in range(len(self.pod_schemas)):
+            if self.pod_schemas[i].component_hash == schema.component_hash:
+                self.pod_schemas[i] = schema.copy()
+                return
+        self.pod_schemas.append(schema.copy())
 
     def load_wasm(
         mut self,
@@ -2139,10 +1779,21 @@ struct ModSandboxVm(Copyable, Movable):
         var globs = List[WasmVal](capacity=len(parsed.globals))
         for gi in range(len(parsed.globals)):
             globs.append(parsed.globals[gi].init_val)
+        var tbl_sz = parsed.initial_table_size if parsed.has_table else 0
+        var tbl = List[Int](length=tbl_sz, fill=-1)
+        for ei in range(len(parsed.element_segments)):
+            ref eseg = parsed.element_segments[ei]
+            if eseg.offset < 0 or eseg.offset + len(eseg.func_indices) > tbl_sz:
+                self.last_trap = TRAP_BOUNDS
+                self.last_trap_msg = "wasm element segment exceeds initial table size"
+                raise Error(self.last_trap_msg)
+            for k in range(len(eseg.func_indices)):
+                tbl[eseg.offset + k] = eseg.func_indices[k]
         self.module = parsed^
         self.memory = mem^
         self.mem_pages = init_pages
         self.globals = globs^
+        self.table = tbl^
         self.wasm_loaded = True
 
     def mem_size_pages(self) -> Int:
@@ -2209,7 +1860,7 @@ struct ModSandboxVm(Copyable, Movable):
         return e if world.is_alive(e) else NULL_ENTITY
 
     def _get_pod_field_ptr(
-        self,
+        mut self,
         mut world: World,
         entity: Entity,
         comp_handle: Int32,
@@ -2217,6 +1868,7 @@ struct ModSandboxVm(Copyable, Movable):
         width: Int,
         exposed_tids: List[Int],
         mark_dirty: Bool,
+        expected_kind: Int,
     ) -> Int:
         var ch = Int(comp_handle)
         if ch < 0 or ch >= len(exposed_tids):
@@ -2228,7 +1880,24 @@ struct ModSandboxVm(Copyable, Movable):
         if not info.is_trivial_pod:
             return 0
         var off = Int(field_offset)
-        if off < 0 or off + width > info.byte_size:
+        if off < 0 or (off & 3) != 0 or off + width > info.byte_size:
+            return 0
+        # Validate field type against registered PodComponentSchema (from PodSchemaRegistryResource)
+        var found_schema = False
+        for si in range(len(self.pod_schemas)):
+            if self.pod_schemas[si].component_hash == info.component_hash:
+                found_schema = True
+                if not self.pod_schemas[si].validate_field_access(off, expected_kind):
+                    self.last_trap_msg = (
+                        "POD schema field type mismatch on '"
+                        + self.pod_schemas[si].name
+                        + "' at offset "
+                        + String(off)
+                    )
+                    return 0
+                break
+        if self.require_pod_schema and not found_schema:
+            self.last_trap_msg = "POD schema required but unregistered for component handle " + String(ch)
             return 0
         var eidx = Int(entity.index)
         if eidx < 0 or eidx >= len(world.entities) or not world.entities[eidx].alive:
@@ -2344,6 +2013,21 @@ struct ModSandboxVm(Copyable, Movable):
             stack.append(WasmVal.i32(h))
             return TRAP_NONE
 
+        if host_id == WASM_HOST_ECS_DESPAWN:
+            if len(stack) < 1:
+                return TRAP_BOUNDS
+            var eh = stack.pop().as_i32()
+            var ent = self._resolve_entity_handle(eh, world)
+            if not ent.valid():
+                stack.append(WasmVal.i32(0))
+                return TRAP_NONE
+            var ok = world.despawn(ent)
+            var slot = Int(eh) - 1
+            if slot >= 0 and slot < len(self._entity_handles):
+                self._entity_handles[slot] = NULL_ENTITY
+            stack.append(WasmVal.i32(Int32(1) if ok else Int32(0)))
+            return TRAP_NONE
+
         if host_id == WASM_HOST_ECS_READ_F32:
             if len(stack) < 3:
                 return TRAP_BOUNDS
@@ -2354,7 +2038,7 @@ struct ModSandboxVm(Copyable, Movable):
             if not ent.valid():
                 stack.append(WasmVal.f32(Float32(0.0)))
                 return TRAP_NONE
-            var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, False)
+            var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, False, POD_FIELD_F32)
             if ptr == 0:
                 return TRAP_BOUNDS
             var val = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
@@ -2372,7 +2056,7 @@ struct ModSandboxVm(Copyable, Movable):
             if not ent.valid():
                 stack.append(WasmVal.i32(0))
                 return TRAP_NONE
-            var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, True)
+            var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, True, POD_FIELD_F32)
             if ptr == 0:
                 return TRAP_BOUNDS
             Pointer[Float32, MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0] = val
@@ -2389,7 +2073,7 @@ struct ModSandboxVm(Copyable, Movable):
             if not ent.valid():
                 stack.append(WasmVal.i32(0))
                 return TRAP_NONE
-            var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, False)
+            var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, False, POD_FIELD_INT)
             if ptr == 0:
                 return TRAP_BOUNDS
             var val = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
@@ -2407,7 +2091,7 @@ struct ModSandboxVm(Copyable, Movable):
             if not ent.valid():
                 stack.append(WasmVal.i32(0))
                 return TRAP_NONE
-            var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, True)
+            var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, True, POD_FIELD_INT)
             if ptr == 0:
                 return TRAP_BOUNDS
             Pointer[Int32, MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0] = val
@@ -2653,6 +2337,69 @@ struct ModSandboxVm(Copyable, Movable):
             elif op == 0x10:  # call
                 var target_fn = Int(_read_u32_leb_code(code, pc))
                 frames[top_fi].pc = pc
+                if target_fn < n_imports:
+                    var hid = self.module.imports[target_fn].host_id
+                    var htrap = self._invoke_wasm_host(hid, stack, world_addr, exposed_tids)
+                    if htrap != TRAP_NONE:
+                        self.last_trap = htrap
+                        return self.last_trap
+                else:
+                    var lf = target_fn - n_imports
+                    if lf < 0 or lf >= len(self.module.functions):
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    if len(frames) >= MOD_MAX_CALL_DEPTH:
+                        self.last_trap = TRAP_STACK_OVERFLOW
+                        self.last_trap_msg = "wasm call stack depth exceeded"
+                        return self.last_trap
+                    var nf = self._make_frame(lf, stack)
+                    if not nf[0]:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    frames.append(nf[1].copy())
+            elif op == 0x11:  # call_indirect
+                var expected_tidx = Int(_read_u32_leb_code(code, pc))
+                var tbl_idx = Int(_read_u32_leb_code(code, pc))
+                frames[top_fi].pc = pc
+                if tbl_idx != 0 or expected_tidx < 0 or expected_tidx >= len(self.module.types):
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm: call_indirect invalid table or type index"
+                    return self.last_trap
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                var elem_idx = Int(stack.pop().as_u32())
+                if elem_idx < 0 or elem_idx >= len(self.table):
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm: call_indirect table index out of bounds"
+                    return self.last_trap
+                var target_fn = self.table[elem_idx]
+                if target_fn < 0:
+                    self.last_trap = TRAP_UNREACHABLE
+                    self.last_trap_msg = "wasm: call_indirect uninitialized table slot"
+                    return self.last_trap
+                var actual_tidx = (
+                    self.module.imports[target_fn].type_idx
+                    if target_fn < n_imports
+                    else self.module.func_type_indices[target_fn - n_imports]
+                )
+                ref exp_ft = self.module.types[expected_tidx]
+                ref act_ft = self.module.types[actual_tidx]
+                var sig_ok = len(exp_ft.params) == len(act_ft.params) and len(exp_ft.results) == len(act_ft.results)
+                if sig_ok:
+                    for pi in range(len(exp_ft.params)):
+                        if exp_ft.params[pi] != act_ft.params[pi]:
+                            sig_ok = False
+                            break
+                if sig_ok:
+                    for ri in range(len(exp_ft.results)):
+                        if exp_ft.results[ri] != act_ft.results[ri]:
+                            sig_ok = False
+                            break
+                if not sig_ok:
+                    self.last_trap = TRAP_INVALID_OP
+                    self.last_trap_msg = "wasm: call_indirect indirect signature mismatch"
+                    return self.last_trap
                 if target_fn < n_imports:
                     var hid = self.module.imports[target_fn].host_id
                     var htrap = self._invoke_wasm_host(hid, stack, world_addr, exposed_tids)
