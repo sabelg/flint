@@ -50,14 +50,21 @@ jobs:
         with:
           path: |
             build/pkgs
+            build/v5
+            build/studio-tests
+            build/flint-studio
+            build/flint-studio.opt
+            build/flint-studio.deps.sha256
             build/fuzz_tool
+            build/gate_verify
+            build/flint-spark
             build/flint-v6-build-dx-ci-test
             build/flint-v6-build-dx-ci-test.opt
             build/flint-v6-build-dx-ci-test.deps.sha256
             build/graphics-qualification/flint-flip-check
-          key: flint-v6-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/core/perf_history.mojo', 'tools/fuzz_tool.mojo') }}
+          key: flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/core/perf_history.mojo', 'tools/fuzz_tool.mojo', 'tools/gate_verify.mojo') }}
           restore-keys: |
-            flint-v6-cache-${{ runner.os }}-${{ runner.arch }}-
+            flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install Mojo 1.2 toolchain
         run: pixi install
@@ -83,6 +90,7 @@ jobs:
 
   cpu:
     name: CPU subset (tools/ci.sh)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -125,6 +133,7 @@ jobs:
 
   studio:
     name: Studio suites (tools/ci.sh --studio)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
     # The Studio editor-model suites (-O1, headless, including test_studio_agent_hardening)
     # and the profile-compare CLI test. Each suite imports the whole editor, so they build in
     # parallel with the CPU job.
@@ -163,6 +172,7 @@ jobs:
 
   e2e-studio:
     name: Studio e2e tiers 1-4 (flint.sh test e2e-studio)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
     # Runs Tier 1 first (matching the gate) followed by extended Tiers 2-4 (boundary,
     # cross-feature, scenario) so every PR exercises Studio E2E end-to-end.
     runs-on: ubuntu-24.04
@@ -200,6 +210,7 @@ jobs:
 
   e2e-creative-3d:
     name: Creative 3D e2e tier 1 (flint.sh test e2e-creative-3d)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -274,11 +285,28 @@ jobs:
           done
 
   macos-smoke:
-    name: macOS 14 (arm64) Cross-Platform Smoke
+    name: macOS 14 (arm64) Native Mojo & Platform Compile Smoke
     runs-on: macos-14
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment (macOS arm64)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain via Pixi (macOS arm64)
+        run: pixi install
 
       - name: Verify CLI, bridge parity, templates & import graph on macOS
         run: |
@@ -288,21 +316,59 @@ jobs:
           python3 tools/flint_cli.py new /tmp/flint-macos-smoke --template plugin-kit --json
           python3 tools/flint_cli.py test --project /tmp/flint-macos-smoke --dry-run --json
 
-      - name: Optional native Mojo macOS platform smoke compile
+      - name: Native Mojo macOS core, platform & SwapchainSurface compile + smoke
         run: |
-          if command -v mojo >/dev/null 2>&1; then
-            mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_macos_smoke
-            ./build/test_macos_smoke
-          else
-            echo "[macOS Smoke] Native Mojo toolchain not installed on runner; skipped Mojo compile step."
+          if ! pixi run which mojo >/dev/null 2>&1; then
+            echo "[macOS Smoke] ERROR: Mojo toolchain missing after pixi install; refusing silent skip." >&2
+            exit 1
           fi
+          mkdir -p build
+          python3 -c 'import os, tools.flint_cli as fc; fc._ensure_build_stamp(fc.ROOT, os.environ.copy())'
+          pixi run mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_macos_smoke
+          FLINT_HEADLESS=1 ./build/test_macos_smoke
+          cat << 'EOF' > build/macos_platform_compile_smoke.mojo
+          from flint.app.game_runtime import GamePresentPlugin, game_present_backend_for_target
+          from flint.app.window_plugin import WindowPlugin
+          from flint.platform.macos_window import CocoaWindow
+          from flint.platform.ios_window import IosWindow
+          from flint.render.swapchain_surface import SwapchainSurface, SURFACE_COCOA_METAL, SURFACE_IOS
+          def main():
+              var cw = CocoaWindow()
+              var iw = IosWindow()
+              var ss = SwapchainSurface()
+              print(game_present_backend_for_target(), SURFACE_COCOA_METAL, SURFACE_IOS)
+              _ = cw^
+              _ = iw^
+              _ = ss^
+          EOF
+          pixi run mojo build build/macos_platform_compile_smoke.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/macos_platform_compile_smoke
+          ./build/macos_platform_compile_smoke
 
   windows-smoke:
-    name: Windows (x64) Cross-Platform Smoke
+    name: Windows (x64) Native Mojo & Platform Compile Smoke
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment (Windows x64)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/AppData/Local/rattler/cache
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain via Pixi (Windows)
+        shell: pwsh
+        run: |
+          pixi install
 
       - name: Verify CLI, bridge parity, templates & import graph on Windows
         shell: pwsh
@@ -314,16 +380,37 @@ jobs:
           python tools/flint_cli.py new $smokeDir --template plugin-kit --json
           python tools/flint_cli.py test --project $smokeDir --dry-run --json
 
-      - name: Optional native Mojo Windows platform smoke compile
+      - name: Native Mojo Windows core, platform & SwapchainSurface compile + smoke
         shell: pwsh
         run: |
-          if (Get-Command mojo -ErrorAction SilentlyContinue) {
-            New-Item -ItemType Directory -Force -Path build | Out-Null
-            mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_windows_smoke.exe
-            & ./build/test_windows_smoke.exe
-          } else {
-            Write-Host "[Windows Smoke] Native Mojo toolchain not installed on runner; skipped Mojo compile step."
+          $mojoCmd = (pixi run where.exe mojo 2>$null | Select-Object -First 1)
+          if (-not $mojoCmd -and (Get-Command mojo -ErrorAction SilentlyContinue)) {
+            $mojoCmd = (Get-Command mojo).Source
           }
+          if (-not $mojoCmd) {
+            Write-Error "[Windows Smoke] ERROR: Mojo toolchain missing after pixi install; refusing silent skip."
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          python -c "import os, tools.flint_cli as fc; fc._ensure_build_stamp(fc.ROOT, os.environ.copy())"
+          pixi run mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_windows_smoke.exe
+          $env:FLINT_HEADLESS = "1"
+          & ./build/test_windows_smoke.exe
+          @"
+          from flint.app.game_runtime import GamePresentPlugin, game_present_backend_for_target
+          from flint.app.window_plugin import WindowPlugin
+          from flint.platform.win32_window import Win32Window
+          from flint.platform.os import os_virtual_alloc, os_virtual_free, os_win32_create_file_w
+          from flint.render.swapchain_surface import SwapchainSurface, SURFACE_WIN32
+          def main():
+              var ww = Win32Window()
+              var ss = SwapchainSurface()
+              print(game_present_backend_for_target(), SURFACE_WIN32)
+              _ = ww^
+              _ = ss^
+          "@ | Set-Content -Path build/win_platform_compile_smoke.mojo -Encoding UTF8
+          pixi run mojo build build/win_platform_compile_smoke.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/win_platform_compile_smoke.exe
+          & ./build/win_platform_compile_smoke.exe
 
   gate:
     name: Full gate (self-hosted GPU)

@@ -1698,6 +1698,11 @@ struct Win32Window(WindowBackend):
         self.gpu_swapchain = UInt64(sc.vk_swapchain)
         return sc^
 
+    def detach_vulkan(mut self, mut vk: VulkanGpu) -> Bool:
+        vk.close_swapchain()
+        self.gpu_swapchain = 0
+        return self.active()
+
     def shutdown(mut self):
         comptime if IS_WINDOWS:
             if self.hwnd != 0 and self.hdc != 0 and self.user32_lib != 0:

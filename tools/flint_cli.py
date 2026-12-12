@@ -223,18 +223,31 @@ def _ensure_build_stamp(mojo_bin: str, env: Dict[str, str], root: Path = ROOT) -
         raise
 
 
+def _has_mojopkg_cache(root: Path = ROOT) -> bool:
+    pkgs = root / "build" / "pkgs"
+    if not pkgs.is_dir():
+        return False
+    for pat in ("flint/*.mojoc", "flint/*.mojopkg", "*.mojoc", "*.mojopkg"):
+        if any(pkgs.glob(pat)):
+            return True
+    return False
+
+
 def _compute_opt_tag(opt: str, env: Dict[str, str], root: Path = ROOT) -> str:
-    stamp_file = root / "src" / "flint" / "core" / "build_stamp.mojo"
-    stamp_sig = "missing"
-    if stamp_file.is_file():
-        stamp_sig = hashlib.sha256(stamp_file.read_bytes()).hexdigest()[:16]
     werror = env.get("FLINT_WERROR", "1")
     det_fp = env.get("FLINT_DETERMINISTIC_FP", "1")
     strip = env.get("FLINT_STRIP_SOURCE_PATHS", "0")
-    tag = f"{opt}|relinc_v1|werror={werror}|fp={det_fp}|strip={strip}"
+    use_pkg = "1" if (env.get("FLINT_USE_MOJOPKG", "1") == "1" and _has_mojopkg_cache(root)) else "0"
+    gc_sec = env.get("FLINT_GC_SECTIONS", "1")
+    tag = f"{opt}|relinc_v2|werror={werror}|fp={det_fp}|strip={strip}|mojopkg={use_pkg}|gc={gc_sec}"
     if env.get("FLINT_PACKAGE_LINE_TABLES", "0") == "1":
         tag += "|lines=1"
-    tag += f"|stamp={stamp_sig}"
+    if env.get("FLINT_STAMP_IN_OPT_TAG", "0") == "1":
+        stamp_file = root / "src" / "flint" / "core" / "build_stamp.mojo"
+        stamp_sig = "missing"
+        if stamp_file.is_file():
+            stamp_sig = hashlib.sha256(stamp_file.read_bytes()).hexdigest()[:16]
+        tag += f"|stamp={stamp_sig}"
     return tag
 
 
@@ -1025,33 +1038,111 @@ PROJECT_TEMPLATES = (
     "plugin-kit",
 )
 PUBLISH_TARGETS = ("web", "pwa", "steamdeck", "appimage", "flatpak", "itch", "windows", "macos", "server")
-CLI_SUBCOMMANDS = ("furnish", "acvd", "picture-world", "new", "run", "test", "pkg", "publish", "ci-plan", "fuzz", "cache-prune", "toml-get", "models", "charpipe", "vfx", "studies", "visualize", "cad", "rig", "game", "meshqa", "pbr", "bench3d", "dxf", "video", "vmesh", "reel", "sfm", "plan", "impostor", "city", "vsix", "relay", "doctor", "sdk-root", "version")
-DELEGATED_FLINT_SH_COMMANDS = (
-    "art-review",
-    "first-art-edit",
-    "sketch",
-    "studio",
-    "mcp",
-    "lab",
-    "gate",
-    "build",
-    "pkg-cache",
-    "clean",
-    "play",
-    "preview",
-    "package",
-    "pack",
-    "cycles",
-    "kms",
-    "kms3d",
-    "shot",
-    "world",
-    "gameplay-so",
-    "character-course",
-    "fern",
-    "model",
-    "sync",
+
+# Single source of truth for all Flint CLI & `tools/flint.sh` commands, categories, usage & help.
+COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
+    # Native Python CLI commands (`tools/flint_cli.py`)
+    {"name": "new", "handler": "native", "category": "Project & Workflow", "usage": "new <dir> [--template <name>] [--force]", "summary": "Scaffold a standalone Flint project with flint.toml, pixi.toml & run.sh"},
+    {"name": "run", "handler": "native", "category": "Project & Workflow", "usage": "run [--fast|-O1] [--project <dir>] [-- <args>]", "summary": "Build and run a Flint game project incrementally"},
+    {"name": "test", "handler": "native", "category": "Project & Workflow", "usage": "test [unit|e2e|v5|studio|--check-orphans|--project <dir>]", "summary": "Run engine or project verification suites"},
+    {"name": "pkg", "handler": "native", "category": "Project & Workflow", "usage": "pkg <add|remove|install|list|verify|search|init>", "summary": "Manage pure-Mojo Flint Kits & transitive dependencies"},
+    {"name": "publish", "handler": "native", "category": "Project & Workflow", "usage": "publish <web|pwa|steamdeck|appimage|flatpak|itch|windows|macos|server>", "summary": "Package and stage cross-platform release bundles"},
+    {"name": "doctor", "handler": "native", "category": "Toolchain & CI", "usage": "doctor [--json] [--fix]", "summary": "Check Mojo 1.2, Vulkan ICD, Wayland/X11/KMS, Audio, disk & cache health"},
+    {"name": "ci-plan", "handler": "native", "category": "Toolchain & CI", "usage": "ci-plan [--base <ref>] [--changed <file>] [--json]", "summary": "Compute transitive import-graph impact plan for <15m PR CI"},
+    {"name": "fuzz", "handler": "native", "category": "Toolchain & CI", "usage": "fuzz [--iters N] [--target all|flpk|b3dm|webp|mp4|dxf|net]", "summary": "Run deterministic pure-Mojo binary decoder fuzzer"},
+    {"name": "cache-prune", "handler": "native", "category": "Toolchain & CI", "usage": "cache-prune [--max-gb N] [--dry-run]", "summary": "LRU-prune .mojo_cache and crash dumps"},
+    {"name": "toml-get", "handler": "native", "category": "Toolchain & CI", "usage": "toml-get <flint.toml> <section> <key>", "summary": "Query typed fields from flint.toml"},
+    {"name": "sdk-root", "handler": "native", "category": "Toolchain & CI", "usage": "sdk-root", "summary": "Print absolute Flint SDK root directory"},
+    {"name": "version", "handler": "native", "category": "Toolchain & CI", "usage": "version", "summary": "Print Flint CLI version"},
+    {"name": "relay", "handler": "native", "category": "Runtime & Networking", "usage": "relay [--udp-port N] [--ws-port N] [--ws-bridge]", "summary": "Run pure-Mojo UDP room relay & RFC 6455 WebSocket bridge"},
+    {"name": "vsix", "handler": "native", "category": "IDE & Authoring", "usage": "vsix [--out <path>]", "summary": "Build VS Code / Antigravity companion extension"},
+    {"name": "vfx", "handler": "native", "category": "Creative & Procedural Tools", "usage": "vfx <presets|export|validate|recombine|eval|bench>", "summary": "Executable .flvfx Effect Trees & VFX-Bench QA"},
+    {"name": "studies", "handler": "native", "category": "Creative & Procedural Tools", "usage": "studies <list|bake|qa|wind-check|export-glsl>", "summary": "Microstructure PBR, SDF sculpt QA & wind Jacobian"},
+    {"name": "visualize", "handler": "native", "category": "Creative & Procedural Tools", "usage": "visualize <presets|route|qa|export-html>", "summary": "3D CAD cutaways, QA gate & offline HTML5 explainers"},
+    {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step>", "summary": "Exact B-Rep solids, planar BSP CSG & STEP AP214 export"},
+    {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer>", "summary": "ASCII DXF inspect/diff, B-Rep extrude & CAD HTML viewer"},
+    {"name": "rig", "handler": "native", "category": "Creative & Procedural Tools", "usage": "rig <spec|eval|inertia|contact-sheet>", "summary": "Rig-Pipe DSL, SDLS/FABRIK IK, inertia & contact sheet"},
+    {"name": "game", "handler": "native", "category": "Creative & Procedural Tools", "usage": "game <list|verify|arena>", "summary": "Dual Human/RL AgentEnv verifier & AI Practice Arena"},
+    {"name": "meshqa", "handler": "native", "category": "Creative & Procedural Tools", "usage": "meshqa <analyze|repair|prompts|scale|auth-test>", "summary": "Mesh QA/repair, expert 3D prompts, scale & MCP auth"},
+    {"name": "pbr", "handler": "native", "category": "Creative & Procedural Tools", "usage": "pbr <list|search|recommend|synth|blend|verify|export-llms>", "summary": "50-material exact-periodic PBR atlas & verifier"},
+    {"name": "bench3d", "handler": "native", "category": "Creative & Procedural Tools", "usage": "bench3d <score|cond-demo|dedup-check>", "summary": "3D shape benchmark (CD/F@0.01/F@0.05/NC) & dedup"},
+    {"name": "video", "handler": "native", "category": "Creative & Procedural Tools", "usage": "video <presets|render>", "summary": "Programmatic video renderer (.gif/.y4m/.wav/.svg/.html)"},
+    {"name": "vmesh", "handler": "native", "category": "Creative & Procedural Tools", "usage": "vmesh <...>", "summary": "Virtual meshlet DAG baking & inspection"},
+    {"name": "reel", "handler": "native", "category": "Creative & Procedural Tools", "usage": "reel <...>", "summary": "3D product render reels & exploded-view explainers"},
+    {"name": "sfm", "handler": "native", "category": "Creative & Procedural Tools", "usage": "sfm <...>", "summary": "Structure-from-Motion / photogrammetry CLI"},
+    {"name": "plan", "handler": "native", "category": "Creative & Procedural Tools", "usage": "plan <...>", "summary": "Architectural floorplan & solver CLI"},
+    {"name": "impostor", "handler": "native", "category": "Creative & Procedural Tools", "usage": "impostor <...>", "summary": "Octahedral impostor atlas baking"},
+    {"name": "city", "handler": "native", "category": "Creative & Procedural Tools", "usage": "city <...>", "summary": "City GIS / urban district reconstruction"},
+    {"name": "models", "handler": "native", "category": "Creative & Procedural Tools", "usage": "models <...>", "summary": "Manage local AI/ML model weights"},
+    {"name": "charpipe", "handler": "native", "category": "Creative & Procedural Tools", "usage": "charpipe <...>", "summary": "Character authoring & rigging pipeline"},
+    {"name": "furnish", "handler": "native", "category": "Creative & Procedural Tools", "usage": "furnish <...>", "summary": "Procedural interior & stall furnishing workflow"},
+    {"name": "acvd", "handler": "native", "category": "Creative & Procedural Tools", "usage": "acvd <...>", "summary": "ACVD isotropic mesh remeshing workflow"},
+    {"name": "picture-world", "handler": "native", "category": "Creative & Procedural Tools", "usage": "picture-world <...>", "summary": "Photo-to-3D world reconstruction builder"},
+    # Delegated engine commands (`tools/flint.sh`)
+    {"name": "build", "handler": "flint.sh", "category": "Engine & Build", "usage": "build [target] [--force] [-j N]", "summary": "Compile engine targets or flint.toml project with incremental skip"},
+    {"name": "pkg-cache", "handler": "flint.sh", "category": "Engine & Build", "usage": "pkg-cache [--force]", "summary": "Build precompiled build/pkgs/flint/*.mojoc layer packages"},
+    {"name": "clean", "handler": "flint.sh", "category": "Engine & Build", "usage": "clean [--all] [--cache] [--prune-cache N] [--tmp] [--dry-run]", "summary": "Remove staging dirs, stale binaries, .mojo_cache & /tmp artifacts"},
+    {"name": "gameplay-so", "handler": "flint.sh", "category": "Engine & Build", "usage": "gameplay-so [--fast|--debug|--release] [--out path.so]", "summary": "Compile hot-reloadable gameplay .so plugin"},
+    {"name": "pack", "handler": "flint.sh", "category": "Engine & Build", "usage": "pack <out.flpk> <files...>", "summary": "Bundle loose assets into a single .flpk VFS archive"},
+    {"name": "package", "handler": "flint.sh", "category": "Engine & Build", "usage": "package [out_dir] [--profile <name>] [--symbols <dir>]", "summary": "Build self-contained release bundle (Linux ELF, Windows .exe/WSL2, macOS .app)"},
+    {"name": "gate", "handler": "flint.sh", "category": "Engine & Build", "usage": "gate", "summary": "Run full standalone verification gate (sync + build + unit/e2e/v5 + shot)"},
+    {"name": "sync", "handler": "flint.sh", "category": "Engine & Build", "usage": "sync [deepsong_dir]", "summary": "Harvest game-agnostic libraries & run Zero-Leak Gate"},
+    {"name": "studio", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "studio [--headless-smoke|--mcp-stdio|--ide|--takes|--compare ...]", "summary": "Launch Flint Studio visual editor, motion tools or TurboMojo IDE"},
+    {"name": "mcp", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "mcp [...]", "summary": "Build and launch Flint Studio headless MCP v2 stdio server"},
+    {"name": "sketch", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "sketch <art.mojo> [--shots|--web|--fast]", "summary": "Hot-reload creative sketch (.so) with persistent window/camera/tweaks"},
+    {"name": "preview", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "preview <spark|world|studio|cycles|cinderfall|file|dir>", "summary": "Live preview: rebuild on .mojo save and hot-swap window"},
+    {"name": "lab", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "lab <physics|anim|render|audio_ui|net|world_stream|all> [--fast]", "summary": "Compile & run <2s subsystem labs"},
+    {"name": "play", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "play", "summary": "Launch interactive minimal_spark 2D+3D showcase"},
+    {"name": "play-cinderfall", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "play-cinderfall [--shots|--headless-smoke]", "summary": "Launch Cinderfall Keep 3D vertical slice"},
+    {"name": "world", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "world [--shots|--check-recovery]", "summary": "Launch 512m x 512m AAA Vulkan Open-World sandbox"},
+    {"name": "kms", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "kms [--probe]", "summary": "Run bare-display DRM/KMS demo from a text console"},
+    {"name": "kms3d", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "kms3d", "summary": "GPU 3D on bare display via VK_KHR_display"},
+    {"name": "cycles", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "cycles <live|render|query> ...", "summary": "Pure-Mojo TidalCycles-style live pattern synth"},
+    {"name": "shot", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "shot", "summary": "Render deterministic headless PNG to build/shots/flint_spark.png"},
+    {"name": "character-course", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "character-course [--capture|--frames|--recovery-bench]", "summary": "Play, capture or benchmark the character course"},
+    {"name": "model", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "model <RECIPE>", "summary": "Inspect and export a parametric model recipe"},
+    {"name": "fern", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "fern <IMAGE> <PREFIX>", "summary": "Bake an upright frond into near, medium and far GLBs"},
+    {"name": "first-art-edit", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "first-art-edit", "summary": "Repaint the miniature car starter sketch"},
+    {"name": "art-review", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "art-review ui", "summary": "Open the shot review and landscape tools"},
+    {"name": "art-review-worker", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "art-review-worker <renderer|finisher|clearance>", "summary": "Build art-review helper worker binaries"},
+    {"name": "render-sequence", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "render-sequence <JOB.json> <OUTPUT>", "summary": "Render multi-frame sequence job"},
 )
+
+CLI_SUBCOMMANDS: Tuple[str, ...] = tuple(c["name"] for c in COMMAND_REGISTRY if c["handler"] == "native")
+DELEGATED_FLINT_SH_COMMANDS: Tuple[str, ...] = tuple(c["name"] for c in COMMAND_REGISTRY if c["handler"] == "flint.sh")
+
+
+def render_unified_help(fmt: str = "cli") -> str:
+    """Renders unified command help from `COMMAND_REGISTRY` for both `flint` and `tools/flint.sh`."""
+    if fmt == "json":
+        return json.dumps(
+            {
+                "version": FLINT_CLI_VERSION,
+                "commands": list(COMMAND_REGISTRY),
+                "native_count": len(CLI_SUBCOMMANDS),
+                "delegated_count": len(DELEGATED_FLINT_SH_COMMANDS),
+            },
+            indent=2,
+        )
+    lines: List[str] = []
+    if fmt == "flint-sh":
+        lines.append(f"Flint Engine v{FLINT_CLI_VERSION} CLI (Pure Mojo 1.2 — Unified COMMAND_REGISTRY)")
+        lines.append("Usage: bash tools/flint.sh <command> [options]")
+    else:
+        lines.append(f"Flint Engine v{FLINT_CLI_VERSION} Global CLI (Unified COMMAND_REGISTRY)")
+        lines.append("Usage: flint <command> [options]")
+        lines.append("       flint --list | --check-orphans | --suite <name> [--tier <1..5|all>] [options]")
+    lines.append("")
+    by_cat: Dict[str, List[Dict[str, str]]] = {}
+    for entry in COMMAND_REGISTRY:
+        by_cat.setdefault(entry["category"], []).append(entry)
+    for cat, entries in by_cat.items():
+        lines.append(f"{cat}:")
+        for e in entries:
+            lines.append(f"  {e['usage']:44s} {e['summary']}")
+        lines.append("")
+    lines.append("Use `flint <command> --help` for subcommand options.")
+    return "\n".join(lines)
 
 
 def _slugify(name: str) -> str:
@@ -2797,18 +2888,50 @@ def publish_project(
         win_bin_dir.mkdir(parents=True, exist_ok=True)
         exe_name = f"{slug}.exe"
         staged_exe = False
+        flpk_staged = False
         for cand in (proj / "build" / exe_name, proj / "dist" / "windows" / "bin" / exe_name):
             if cand.is_file():
                 if not dry_run:
                     shutil.copy2(cand, win_bin_dir / exe_name)
                 staged_exe = True
                 break
+        if not staged_exe and sys.platform.startswith("win"):
+            entry_mojo = proj / "src" / "main.mojo"
+            mojo_bin = _resolve_mojo_binary(root=root) if "_resolve_mojo_binary" in globals() else shutil.which("mojo")
+            build_cmd = [
+                str(mojo_bin or "mojo"),
+                "build",
+                str(entry_mojo),
+                "-I",
+                str(root / "src"),
+                "-I",
+                str(proj / "src"),
+                "-O3",
+                "--fp-mode",
+                "contract=off",
+                "--Werror",
+                "-o",
+                str(win_bin_dir / exe_name),
+            ]
+            commands.append(build_cmd)
+            if not dry_run and entry_mojo.is_file() and mojo_bin:
+                proc = subprocess.run(build_cmd, cwd=str(proj), capture_output=True, text=True, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError(f"Native Windows build failed: {proc.stderr or proc.stdout}")
+                executed.append(build_cmd)
+                staged_exe = (win_bin_dir / exe_name).is_file()
         if not dry_run and not staged_exe:
             raise RuntimeError(
                 f"Windows native binary 'build/{exe_name}' was not built or found; "
                 "cross-compilation from Linux is unsupported (pass --dry-run to preview manifests only, "
-                "or stage a compiled Windows .exe first)."
+                "or build natively on Windows / stage a compiled Windows .exe first)."
             )
+        for flpk_cand in (proj / "build" / "assets.flpk", proj / "assets.flpk"):
+            if flpk_cand.is_file():
+                if not dry_run:
+                    shutil.copy2(flpk_cand, dest / "assets.flpk")
+                flpk_staged = True
+                break
         run_bat = f'@echo off\r\nsetlocal\r\n"%~dp0bin\\{exe_name}" %*\r\n'
         bat_path = dest / "run.bat"
         _write_text_file(bat_path, run_bat)
@@ -2824,6 +2947,9 @@ def publish_project(
         artifacts.append(str(vdf_path))
         sign_cmd = ["signtool", "sign", "/fd", "SHA256", str(win_bin_dir / exe_name)]
         commands.append(sign_cmd)
+        if not dry_run and sys.platform.startswith("win") and os.environ.get("FLINT_SIGN_RELEASE") == "1" and shutil.which("signtool"):
+            subprocess.run(sign_cmd, check=True)
+            executed.append(sign_cmd)
         manifest = {
             "target": "windows",
             "name": kebab,
@@ -2831,6 +2957,7 @@ def publish_project(
             "version": app_ver,
             "executable": f"bin/{exe_name}",
             "binary_staged": staged_exe,
+            "flpk_staged": flpk_staged,
             "steampipe_vdf": vdf_path.name,
             "dry_run": dry_run,
             "commands": commands,
@@ -2848,6 +2975,7 @@ def publish_project(
         (contents / "Frameworks").mkdir(parents=True, exist_ok=True)
         (contents / "Resources").mkdir(parents=True, exist_ok=True)
         staged_macho = False
+        flpk_staged = False
         for cand in (
             proj / "build" / "macos" / slug,
             proj / "dist" / "macos" / f"{title}.app" / "Contents" / "MacOS" / slug,
@@ -2858,12 +2986,46 @@ def publish_project(
                     os.chmod(macos_bin_dir / slug, 0o755)
                 staged_macho = True
                 break
+        if not staged_macho and sys.platform == "darwin":
+            entry_mojo = proj / "src" / "main.mojo"
+            mojo_bin = _resolve_mojo_binary(root=root) if "_resolve_mojo_binary" in globals() else shutil.which("mojo")
+            build_cmd = [
+                str(mojo_bin or "mojo"),
+                "build",
+                str(entry_mojo),
+                "-I",
+                str(root / "src"),
+                "-I",
+                str(proj / "src"),
+                "-O3",
+                "--fp-mode",
+                "contract=off",
+                "--Werror",
+                "-Xlinker",
+                "-dead_strip",
+                "-o",
+                str(macos_bin_dir / slug),
+            ]
+            commands.append(build_cmd)
+            if not dry_run and entry_mojo.is_file() and mojo_bin:
+                proc = subprocess.run(build_cmd, cwd=str(proj), capture_output=True, text=True, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError(f"Native macOS build failed: {proc.stderr or proc.stdout}")
+                os.chmod(macos_bin_dir / slug, 0o755)
+                executed.append(build_cmd)
+                staged_macho = (macos_bin_dir / slug).is_file()
         if not dry_run and not staged_macho:
             raise RuntimeError(
                 f"macOS Mach-O binary 'build/macos/{slug}' was not built or found; "
                 "cross-compilation from Linux is unsupported (pass --dry-run to preview Info.plist/bundle layout only, "
-                "or build on macOS first)."
+                "or build natively on macOS first)."
             )
+        for flpk_cand in (proj / "build" / "assets.flpk", proj / "assets.flpk"):
+            if flpk_cand.is_file():
+                if not dry_run:
+                    shutil.copy2(flpk_cand, contents / "Resources" / "assets.flpk")
+                flpk_staged = True
+                break
         info_plist = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
@@ -2881,6 +3043,9 @@ def publish_project(
         artifacts.append(str(plist_path))
         sign_cmd = ["codesign", "--deep", "--force", "--options", "runtime", "--sign", "-", str(app_bundle)]
         commands.append(sign_cmd)
+        if not dry_run and sys.platform == "darwin" and os.environ.get("FLINT_SIGN_RELEASE") == "1" and shutil.which("codesign"):
+            subprocess.run(sign_cmd, check=True)
+            executed.append(sign_cmd)
         manifest = {
             "target": "macos",
             "name": kebab,
@@ -2889,6 +3054,7 @@ def publish_project(
             "version": app_ver,
             "app_bundle": str(app_bundle),
             "binary_staged": staged_macho,
+            "flpk_staged": flpk_staged,
             "dry_run": dry_run,
             "commands": commands,
         }
@@ -4741,14 +4907,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if raw_argv and raw_argv[0] in DELEGATED_FLINT_SH_COMMANDS:
         return _delegate_flint_sh(raw_argv[0], raw_argv[1:], root=ROOT)
     if not raw_argv or raw_argv[0] in ("help", "--help", "-h"):
-        print(f"Flint Engine v{FLINT_CLI_VERSION} Global CLI")
-        print("Usage: flint <command> [options]")
-        print("       flint --list | --check-orphans | --suite <name> [--tier <1..5|all>] [options]")
-        print("")
-        print("Native commands:   " + ", ".join(CLI_SUBCOMMANDS))
-        print("Engine commands:   " + ", ".join(DELEGATED_FLINT_SH_COMMANDS))
-        print("E2E test runner:   --list | --check-orphans | --suite <name> | --tier <1..5|all>")
-        print("                   (use `flint <command> --help` for subcommand help)")
+        fmt = "cli"
+        rest_help = raw_argv[1:] if raw_argv else []
+        if "--json" in rest_help:
+            fmt = "json"
+        elif "--format" in rest_help:
+            idx = rest_help.index("--format")
+            if idx + 1 < len(rest_help):
+                fmt = rest_help[idx + 1]
+        print(render_unified_help(fmt=fmt))
         return 0
 
     parser = build_parser()

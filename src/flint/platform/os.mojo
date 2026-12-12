@@ -5,6 +5,7 @@ No third-party compatibility library is linked into the game.
 """
 from std.ffi import external_call
 from std.math import isfinite
+from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
 from std.time import monotonic
 from flint.platform.dynlib import dl_close, dl_open, dl_sym
@@ -51,13 +52,44 @@ struct TargetOsAbiLayout(Copyable, ImplicitlyCopyable, Movable):
     var sandboxed_fs: Bool
 
 
-def current_target_os() -> Int:
-    comptime if CompilationTarget.is_macos():
-        return TARGET_OS_MACOS
+def detect_bionic_runtime() -> Bool:
+    """Detects an Android Bionic libc runtime (`ANDROID_ROOT` or `libc.so::__errno` + `libandroid.so`)."""
+    comptime if is_defined["__ANDROID__"]() or is_defined["FLINT_TARGET_ANDROID"]():
+        return True
     elif CompilationTarget.is_linux():
-        return TARGET_OS_LINUX
+        if env_now("ANDROID_ROOT").byte_length() > 0 or env_now("ANDROID_DATA").byte_length() > 0:
+            return True
+        var lib_android = dl_open("libandroid.so")
+        if lib_android != 0:
+            _ = dl_close(lib_android)
+            return True
+        return False
     else:
-        return TARGET_OS_WINDOWS
+        return False
+
+
+def current_target_os() -> Int:
+    """Returns the active target OS, detecting compile-time and runtime Android/Bionic and iOS targets."""
+    comptime if is_defined["__ANDROID__"]() or is_defined["FLINT_TARGET_ANDROID"]():
+        return TARGET_OS_ANDROID
+    elif is_defined["TARGET_OS_IPHONE"]() or is_defined["FLINT_TARGET_IOS"]():
+        return TARGET_OS_IOS
+    else:
+        var override = env_now("FLINT_TARGET_OS")
+        if override == "android":
+            return TARGET_OS_ANDROID
+        if override == "ios":
+            return TARGET_OS_IOS
+        comptime if CompilationTarget.is_macos():
+            if env_now("SIMULATOR_DEVICE_NAME").byte_length() > 0 or env_now("IPHONEOS_DEPLOYMENT_TARGET").byte_length() > 0:
+                return TARGET_OS_IOS
+            return TARGET_OS_MACOS
+        elif CompilationTarget.is_linux():
+            if detect_bionic_runtime():
+                return TARGET_OS_ANDROID
+            return TARGET_OS_LINUX
+        else:
+            return TARGET_OS_WINDOWS
 
 
 def current_target_arch() -> Int:
@@ -1038,6 +1070,257 @@ def os_join_thread(handle: UInt64) -> Bool:
         return ok
     else:
         return external_call["pthread_join", Int32](Int(handle), Int(0)) == Int32(0)
+
+
+comptime _WIN32_MEM_COMMIT_RESERVE: UInt32 = 0x3000
+comptime _WIN32_MEM_RELEASE: UInt32 = 0x8000
+comptime _WIN32_PAGE_READWRITE: UInt32 = 0x04
+comptime _WIN32_GENERIC_READ: UInt32 = 0x80000000
+comptime _WIN32_GENERIC_WRITE: UInt32 = 0x40000000
+comptime _WIN32_FILE_SHARE_READ: UInt32 = 0x00000001
+comptime _WIN32_OPEN_EXISTING: UInt32 = 3
+comptime _WIN32_CREATE_ALWAYS: UInt32 = 2
+comptime _WIN32_FILE_ATTRIBUTE_NORMAL: UInt32 = 0x00000080
+comptime _WIN32_INVALID_HANDLE_VALUE: UInt64 = UInt64(0xFFFFFFFFFFFFFFFF)
+
+
+def _utf8_to_utf16le_z(s: String) -> List[UInt16]:
+    """Encodes a UTF-8 string into null-terminated UTF-16LE code units for Win32 `*W` APIs."""
+    var out = List[UInt16](capacity=s.byte_length() + 1)
+    var b = s.as_bytes()
+    var n = len(b)
+    var i = 0
+    while i < n:
+        var c0 = UInt32(b[i])
+        if c0 < 0x80:
+            out.append(UInt16(c0))
+            i += 1
+        elif (c0 & 0xE0) == 0xC0 and i + 1 < n:
+            var cp = ((c0 & 0x1F) << 6) | (UInt32(b[i + 1]) & 0x3F)
+            out.append(UInt16(cp))
+            i += 2
+        elif (c0 & 0xF0) == 0xE0 and i + 2 < n:
+            var cp = ((c0 & 0x0F) << 12) | ((UInt32(b[i + 1]) & 0x3F) << 6) | (UInt32(b[i + 2]) & 0x3F)
+            out.append(UInt16(cp))
+            i += 3
+        elif (c0 & 0xF8) == 0xF0 and i + 3 < n:
+            var cp = (
+                ((c0 & 0x07) << 18)
+                | ((UInt32(b[i + 1]) & 0x3F) << 12)
+                | ((UInt32(b[i + 2]) & 0x3F) << 6)
+                | (UInt32(b[i + 3]) & 0x3F)
+            ) - 0x10000
+            out.append(UInt16(0xD800 | (cp >> 10)))
+            out.append(UInt16(0xDC00 | (cp & 0x3FF)))
+            i += 4
+        else:
+            out.append(UInt16(0xFFFD))
+            i += 1
+    out.append(UInt16(0))
+    return out^
+
+
+def os_virtual_alloc(size: Int) -> Int:
+    """Allocates zeroed virtual memory pages (Win32 `VirtualAlloc` vs POSIX `mmap(MAP_ANON)`)."""
+    if size <= 0:
+        return 0
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return 0
+        var fn_alloc = dl_sym(k32, "VirtualAlloc")
+        var ptr = 0
+        if fn_alloc != 0:
+            comptime VirtualAllocFn = def(Int, Int, UInt32, UInt32) thin abi("C") -> Int
+            ptr = Pointer(to=fn_alloc).unsafe_bitcast[VirtualAllocFn]()[unsafe_offset=0](
+                0, size, _WIN32_MEM_COMMIT_RESERVE, _WIN32_PAGE_READWRITE
+            )
+        _ = dl_close(k32)
+        return ptr
+    else:
+        comptime _MAP_ANON_FLAGS: Int32 = 0x1002 if CompilationTarget.is_macos() else 0x22
+        var addr = external_call["mmap", Int](
+            Int(0), Int(size), Int32(3), _MAP_ANON_FLAGS, Int32(-1), Int(0)
+        )
+        if addr == -1 or addr == 0:
+            return 0
+        return addr
+
+
+def os_virtual_free(ptr: Int, size: Int) -> Bool:
+    """Releases virtual memory allocated by `os_virtual_alloc` (Win32 `VirtualFree` vs POSIX `munmap`)."""
+    if ptr == 0:
+        return False
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return False
+        var fn_free = dl_sym(k32, "VirtualFree")
+        var ok = False
+        if fn_free != 0:
+            comptime VirtualFreeFn = def(Int, Int, UInt32) thin abi("C") -> Int32
+            ok = Pointer(to=fn_free).unsafe_bitcast[VirtualFreeFn]()[unsafe_offset=0](
+                ptr, 0, _WIN32_MEM_RELEASE
+            ) != Int32(0)
+        _ = dl_close(k32)
+        return ok
+    else:
+        return external_call["munmap", Int32](ptr, Int(max(1, size))) == Int32(0)
+
+
+def os_wait_on_address(addr: Int, compare_val: UInt32, timeout_ms: Int = -1) -> Bool:
+    """Blocks until `*UInt32(addr) != compare_val` or timeout (Win32 `WaitOnAddress` vs Linux `futex` / Darwin sleep)."""
+    if addr == 0:
+        return False
+    comptime if _IS_WINDOWS:
+        var synch = dl_open("API-MS-Win-Core-Synch-l1-2-0.dll")
+        if synch == 0:
+            synch = dl_open("kernelbase.dll")
+        if synch == 0:
+            return False
+        var fn_wait = dl_sym(synch, "WaitOnAddress")
+        var ok = False
+        if fn_wait != 0:
+            var cmp_local = compare_val
+            var dw_ms = UInt32(0xFFFFFFFF) if timeout_ms < 0 else UInt32(timeout_ms)
+            comptime WaitAddrFn = def(Int, Int, Int, UInt32) thin abi("C") -> Int32
+            ok = Pointer(to=fn_wait).unsafe_bitcast[WaitAddrFn]()[unsafe_offset=0](
+                addr, Int(Pointer(to=cmp_local)), 4, dw_ms
+            ) != Int32(0)
+        _ = dl_close(synch)
+        return ok
+    elif CompilationTarget.is_linux():
+        comptime _SYS_FUTEX_OS: Int = 202 if CompilationTarget.is_x86() else 98
+        comptime _FUTEX_WAIT_PRIVATE: Int = 128
+        if timeout_ms >= 0:
+            var ts = SIMD[DType.int64, 2](Int64(timeout_ms // 1000), Int64((timeout_ms % 1000) * 1000000))
+            var rc = external_call["syscall", Int](
+                _SYS_FUTEX_OS, addr, _FUTEX_WAIT_PRIVATE, Int(compare_val), Int(Pointer(to=ts)), Int(0), Int(0)
+            )
+            _ = ts[1]
+            return rc == 0
+        var rc = external_call["syscall", Int](
+            _SYS_FUTEX_OS, addr, _FUTEX_WAIT_PRIVATE, Int(compare_val), Int(0), Int(0), Int(0)
+        )
+        return rc == 0
+    else:
+        # macOS/iOS fallback: check value and yield briefly if still equal.
+        var cur = Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
+        if cur != compare_val:
+            return True
+        os_sleep_ms(1 if timeout_ms < 0 else min(1, timeout_ms))
+        return Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0] != compare_val
+
+
+def os_wake_address_single(addr: Int) -> Bool:
+    """Wakes one thread blocked in `os_wait_on_address` (Win32 `WakeByAddressSingle` vs Linux `futex` wake)."""
+    if addr == 0:
+        return False
+    comptime if _IS_WINDOWS:
+        var synch = dl_open("API-MS-Win-Core-Synch-l1-2-0.dll")
+        if synch == 0:
+            synch = dl_open("kernelbase.dll")
+        if synch == 0:
+            return False
+        var fn_wake = dl_sym(synch, "WakeByAddressSingle")
+        var ok = False
+        if fn_wake != 0:
+            comptime WakeAddrFn = def(Int) thin abi("C") -> None
+            Pointer(to=fn_wake).unsafe_bitcast[WakeAddrFn]()[unsafe_offset=0](addr)
+            ok = True
+        _ = dl_close(synch)
+        return ok
+    elif CompilationTarget.is_linux():
+        comptime _SYS_FUTEX_OS: Int = 202 if CompilationTarget.is_x86() else 98
+        comptime _FUTEX_WAKE_PRIVATE: Int = 129
+        var rc = external_call["syscall", Int](
+            _SYS_FUTEX_OS, addr, _FUTEX_WAKE_PRIVATE, Int(1), Int(0), Int(0), Int(0)
+        )
+        return rc >= 0
+    else:
+        return True
+
+
+def os_wake_address_all(addr: Int) -> Bool:
+    """Wakes all threads blocked in `os_wait_on_address` (Win32 `WakeByAddressAll` vs Linux `futex` wake)."""
+    if addr == 0:
+        return False
+    comptime if _IS_WINDOWS:
+        var synch = dl_open("API-MS-Win-Core-Synch-l1-2-0.dll")
+        if synch == 0:
+            synch = dl_open("kernelbase.dll")
+        if synch == 0:
+            return False
+        var fn_wake = dl_sym(synch, "WakeByAddressAll")
+        var ok = False
+        if fn_wake != 0:
+            comptime WakeAddrFn = def(Int) thin abi("C") -> None
+            Pointer(to=fn_wake).unsafe_bitcast[WakeAddrFn]()[unsafe_offset=0](addr)
+            ok = True
+        _ = dl_close(synch)
+        return ok
+    elif CompilationTarget.is_linux():
+        comptime _SYS_FUTEX_OS: Int = 202 if CompilationTarget.is_x86() else 98
+        comptime _FUTEX_WAKE_PRIVATE: Int = 129
+        var rc = external_call["syscall", Int](
+            _SYS_FUTEX_OS, addr, _FUTEX_WAKE_PRIVATE, Int(0x7FFFFFFF), Int(0), Int(0), Int(0)
+        )
+        return rc >= 0
+    else:
+        return True
+
+
+def os_win32_create_file_w(path: String, write_mode: Bool = False) -> UInt64:
+    """Opens a file via Win32 `CreateFileW` (UTF-16LE) on Windows, returning a HANDLE or 0 on error/non-Windows."""
+    if path.byte_length() == 0:
+        return UInt64(0)
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return UInt64(0)
+        var fn_create = dl_sym(k32, "CreateFileW")
+        var h = UInt64(0)
+        if fn_create != 0:
+            var wpath = _utf8_to_utf16le_z(path)
+            var access = _WIN32_GENERIC_WRITE if write_mode else _WIN32_GENERIC_READ
+            var disp = _WIN32_CREATE_ALWAYS if write_mode else _WIN32_OPEN_EXISTING
+            comptime CreateFileWFn = def(Int, UInt32, UInt32, Int, UInt32, UInt32, UInt64) thin abi("C") -> UInt64
+            h = Pointer(to=fn_create).unsafe_bitcast[CreateFileWFn]()[unsafe_offset=0](
+                Int(wpath.unsafe_ptr()),
+                access,
+                _WIN32_FILE_SHARE_READ,
+                0,
+                disp,
+                _WIN32_FILE_ATTRIBUTE_NORMAL,
+                UInt64(0),
+            )
+            _ = wpath^
+            if h == _WIN32_INVALID_HANDLE_VALUE:
+                h = UInt64(0)
+        _ = dl_close(k32)
+        return h
+    else:
+        _ = write_mode
+        return UInt64(0)
+
+
+def os_win32_close_handle(handle: UInt64) -> Bool:
+    """Closes a Win32 HANDLE via `kernel32.dll::CloseHandle` on Windows."""
+    if handle == UInt64(0) or handle == _WIN32_INVALID_HANDLE_VALUE:
+        return False
+    comptime if _IS_WINDOWS:
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return False
+        var fn_close = dl_sym(k32, "CloseHandle")
+        var ok = False
+        if fn_close != 0:
+            comptime CloseFn = def(UInt64) thin abi("C") -> Int32
+            ok = Pointer(to=fn_close).unsafe_bitcast[CloseFn]()[unsafe_offset=0](handle) != Int32(0)
+        _ = dl_close(k32)
+        return ok
+    else:
+        return False
 
 
 def read_bytes(path: String) -> List[UInt8]:

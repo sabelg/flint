@@ -1738,6 +1738,8 @@ struct X11Window(WindowBackend):
         return True
 
     def present(mut self, mut pixels: List[UInt32], source_width: Int, source_height: Int):
+        if self.gpu_swapchain != 0:
+            return
         if self.fd < 0 or self.window_id == 0 or source_width <= 0 or source_height <= 0:
             return
         self.receive()
@@ -2069,6 +2071,9 @@ struct X11Window(WindowBackend):
         )
         self.gpu_swapchain = sc.vk_swapchain
         return sc^
+
+    def presents_on_gpu(self) -> Bool:
+        return self.gpu_swapchain != 0
 
     def detach_vulkan(mut self, mut vk: VulkanGpu) -> Bool:
         vk.close_swapchain()

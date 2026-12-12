@@ -353,6 +353,30 @@ def wayland_layout_key_map(keymap: XkbKeymap) -> List[Int]:
     return out^
 
 
+# wp_cursor_shape_device_v1::shape (wayland-protocols cursor-shape-v1)
+comptime CURSOR_SHAPE_DEFAULT: Int = 1
+comptime CURSOR_SHAPE_CONTEXT_MENU: Int = 2
+comptime CURSOR_SHAPE_HELP: Int = 3
+comptime CURSOR_SHAPE_POINTER: Int = 4
+comptime CURSOR_SHAPE_PROGRESS: Int = 5
+comptime CURSOR_SHAPE_WAIT: Int = 6
+comptime CURSOR_SHAPE_CELL: Int = 7
+comptime CURSOR_SHAPE_CROSSHAIR: Int = 8
+comptime CURSOR_SHAPE_TEXT: Int = 9
+comptime CURSOR_SHAPE_VERTICAL_TEXT: Int = 10
+comptime CURSOR_SHAPE_ALIAS: Int = 11
+comptime CURSOR_SHAPE_COPY: Int = 12
+comptime CURSOR_SHAPE_MOVE: Int = 13
+comptime CURSOR_SHAPE_NO_DROP: Int = 14
+comptime CURSOR_SHAPE_NOT_ALLOWED: Int = 15
+comptime CURSOR_SHAPE_GRAB: Int = 16
+comptime CURSOR_SHAPE_GRABBING: Int = 17
+comptime CURSOR_SHAPE_EW_RESIZE: Int = 27
+comptime CURSOR_SHAPE_NS_RESIZE: Int = 28
+comptime CURSOR_SHAPE_NESW_RESIZE: Int = 29
+comptime CURSOR_SHAPE_NWSE_RESIZE: Int = 30
+
+
 struct WaylandWindow(WindowBackend):
     var fd: Int
     var bridge: WaylandBridge
@@ -391,6 +415,10 @@ struct WaylandWindow(WindowBackend):
     var relative_manager: Int
     var relative_pointer: Int
     var locked_pointer: Int
+    var cursor_shape_manager: Int
+    var cursor_shape_device: Int
+    var current_cursor_shape: Int
+    var cursor_restore_count: Int
     var pointer_locked: Bool
     var pending_relative_x: Float32
     var pending_relative_y: Float32
@@ -536,6 +564,10 @@ struct WaylandWindow(WindowBackend):
         self.relative_manager = 0
         self.relative_pointer = 0
         self.locked_pointer = 0
+        self.cursor_shape_manager = 0
+        self.cursor_shape_device = 0
+        self.current_cursor_shape = CURSOR_SHAPE_DEFAULT
+        self.cursor_restore_count = 0
         self.pointer_locked = False
         self.pending_relative_x = 0
         self.pending_relative_y = 0
@@ -670,6 +702,10 @@ struct WaylandWindow(WindowBackend):
         self.relative_manager = existing.relative_manager
         self.relative_pointer = existing.relative_pointer
         self.locked_pointer = existing.locked_pointer
+        self.cursor_shape_manager = existing.cursor_shape_manager
+        self.cursor_shape_device = existing.cursor_shape_device
+        self.current_cursor_shape = existing.current_cursor_shape
+        self.cursor_restore_count = existing.cursor_restore_count
         self.pointer_locked = existing.pointer_locked
         self.pending_relative_x = existing.pending_relative_x
         self.pending_relative_y = existing.pending_relative_y
@@ -1497,6 +1533,9 @@ struct WaylandWindow(WindowBackend):
                 self.pointer_constraints = self.bind_global(name, interface, 1)
             elif interface == "zwp_relative_pointer_manager_v1" and self.relative_manager == 0:
                 self.relative_manager = self.bind_global(name, interface, 1)
+            elif interface == "wp_cursor_shape_manager_v1" and self.cursor_shape_manager == 0:
+                self.cursor_shape_manager = self.bind_global(name, interface, 1)
+                self.ensure_cursor_shape_device()
             elif interface == "xdg_wm_base" and self.wm_base == 0:
                 self.wm_name = name
                 self.wm_base = self.bind_global(name, interface, 1)
@@ -1624,6 +1663,8 @@ struct WaylandWindow(WindowBackend):
                 self.pointer_presence = 1
                 if self.pointer_locked:
                     self.hide_cursor()
+                else:
+                    _ = self.restore_cursor()
             elif opcode == 1:
                 self.pending_buttons.append(RELEASE_HELD)
                 self.pending_button_down.append(False)
@@ -1821,6 +1862,7 @@ struct WaylandWindow(WindowBackend):
             var body = List[UInt8]()
             wl_append32(body, self.pointer)
             _ = self.request(self.seat, 0, body)
+            self.ensure_cursor_shape_device()
         if (self.seat_capabilities & 2) != 0 and self.keyboard == 0:
             self.keyboard = self.allocate_id()
             if self.bridge.active():
@@ -2063,7 +2105,11 @@ struct WaylandWindow(WindowBackend):
 
     def presents_on_gpu(self) -> Bool:
         """True once a Vulkan swapchain owns presentation on KMS, Wayland, or X11 (present() is then a no-op)."""
-        return (self.using_kms and self.kms.for_vulkan and len(self.kms.fb_ids) == 0) or self.swapchain.vk_swapchain != 0
+        return (
+            (self.using_kms and self.kms.for_vulkan and len(self.kms.fb_ids) == 0)
+            or (self.using_x11 and self.x11.gpu_swapchain != 0)
+            or self.swapchain.vk_swapchain != 0
+        )
 
     def start_kms(mut self, width: Int, height: Int) -> Bool:
         """Draw straight to the display through DRM/KMS (platform/kms.mojo)."""
@@ -2490,6 +2536,40 @@ struct WaylandWindow(WindowBackend):
         self.buffer_busy.append(False)
         return len(self.buffers) - 1
 
+    def ensure_cursor_shape_device(mut self):
+        """Creates a `wp_cursor_shape_device_v1` for `self.pointer` when `wp_cursor_shape_manager_v1` is bound."""
+        if self.fd < 0 or self.cursor_shape_manager == 0 or self.pointer == 0 or self.cursor_shape_device != 0:
+            return
+        self.cursor_shape_device = self.allocate_id()
+        var body = List[UInt8]()
+        wl_append32(body, self.cursor_shape_device)
+        wl_append32(body, self.pointer)
+        _ = self.request(self.cursor_shape_manager, 1, body)  # get_pointer(id, pointer)
+
+    def set_cursor_shape(mut self, shape: Int = CURSOR_SHAPE_DEFAULT) -> Bool:
+        """Sets the pointer cursor shape via `wp_cursor_shape_device_v1.set_shape(serial, shape)`."""
+        self.current_cursor_shape = shape if shape > 0 else CURSOR_SHAPE_DEFAULT
+        if self.using_kms:
+            self.kms.cursor_visible = True
+            self.cursor_restore_count += 1
+            return True
+        if self.fd < 0 or self.pointer == 0:
+            return False
+        self.ensure_cursor_shape_device()
+        if self.cursor_shape_device == 0 or self.pointer_enter_serial == 0:
+            return False
+        var body = List[UInt8]()
+        wl_append32(body, self.pointer_enter_serial)
+        wl_append32(body, self.current_cursor_shape)
+        var ok = self.request(self.cursor_shape_device, 1, body)  # set_shape(serial, shape)
+        if ok:
+            self.cursor_restore_count += 1
+        return ok
+
+    def restore_cursor(mut self) -> Bool:
+        """Restores the visible cursor after unlocking pointer lock (via `wp_cursor_shape_manager_v1`)."""
+        return self.set_cursor_shape(self.current_cursor_shape)
+
     def set_pointer_lock(mut self, active: Bool):
         """Hold the cursor still and read relative motion while active.
 
@@ -2498,6 +2578,9 @@ struct WaylandWindow(WindowBackend):
         """
         if self.using_kms:
             self.kms.set_pointer_lock(active)
+            if not active:
+                self.kms.cursor_visible = True
+                self.cursor_restore_count += 1
             self.pointer_locked = active
             return
         if self.fd < 0 or self.pointer == 0 or self.surface == 0 or self.pointer_constraints == 0 or self.relative_manager == 0:
@@ -2525,6 +2608,7 @@ struct WaylandWindow(WindowBackend):
             self._release_ephemeral_id(old_locked)
             self.locked_pointer = 0
             self.pointer_locked = False
+            _ = self.restore_cursor()
 
     def hide_cursor(mut self):
         if self.using_kms:
@@ -2769,6 +2853,10 @@ struct WaylandWindow(WindowBackend):
                 _ = self.empty_request(self.xdg_surface, 0)
             if self.surface > 0:
                 _ = self.empty_request(self.surface, 0)
+            if self.cursor_shape_device > 0:
+                _ = self.empty_request(self.cursor_shape_device, 0)
+            if self.cursor_shape_manager > 0:
+                _ = self.empty_request(self.cursor_shape_manager, 0)
             if self.pointer > 0:
                 _ = self.empty_request(self.pointer, 1)
             if self.keyboard > 0:
@@ -2810,6 +2898,8 @@ struct WaylandWindow(WindowBackend):
         self.toplevel = 0
         self.xdg_surface = 0
         self.surface = 0
+        self.cursor_shape_device = 0
+        self.cursor_shape_manager = 0
         self.pointer = 0
         self.keyboard = 0
         self.seat = 0

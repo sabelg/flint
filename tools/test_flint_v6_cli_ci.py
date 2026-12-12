@@ -469,15 +469,120 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         qual_text = (TOOLS / "qualify_graphics.sh").read_text(encoding="utf-8")
         self.assertNotIn('ref_img="$cand"', qual_text)
 
-        # 2. compute_opt_tag excludes build_stamp.mojo by default
+        # 2. compute_opt_tag excludes build_stamp.mojo by default and defaults mojopkg + gc-sections to 1
         flint_sh_text = (TOOLS / "flint.sh").read_text(encoding="utf-8")
         self.assertIn('FLINT_STAMP_IN_OPT_TAG:-0', flint_sh_text)
         self.assertIn('build/pkgs/flint/', flint_sh_text)
+        self.assertIn('FLINT_USE_MOJOPKG:-1', flint_sh_text)
+        self.assertIn('FLINT_GC_SECTIONS:-1', flint_sh_text)
+        self.assertIn('linux|windows-wsl2|windows|macos', flint_sh_text)
 
-        # 3. Cross-platform CI smoke jobs exist in .github/workflows/ci.yml
-        ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        # 3. Cross-platform CI smoke jobs install Pixi/Mojo and refuse silent skip; pixi.toml has osx-arm64
+        pixi_toml = (ROOT / "pixi.toml").read_text(encoding="utf-8")
+        self.assertIn("osx-arm64", pixi_toml)
+        ci_yml = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("runs-on: macos-14", ci_yml)
         self.assertIn("runs-on: windows-latest", ci_yml)
+        self.assertNotIn("skipped Mojo compile step", ci_yml)
+        self.assertIn("refusing silent skip", ci_yml)
+
+        # 4. ci.sh --pr-fast wires impacted_core_suites, gate_verify.mojo, and real Lavapipe FLIP candidate rendering
+        self.assertIn("impacted_core_suites", ci_text)
+        self.assertIn("impacted_studio_suites", ci_text)
+        self.assertIn("gate_verify.mojo", ci_text)
+        self.assertIn("pr_fast_spark.png", ci_text)
+
+    def test_unified_command_registry_and_transitive_flint_pkg(self):
+        import flint_pkg
+
+        # Single-source-of-truth COMMAND_REGISTRY drives both CLI_SUBCOMMANDS and DELEGATED_FLINT_SH_COMMANDS
+        reg_names = {entry["name"] for entry in flint_cli.COMMAND_REGISTRY}
+        self.assertEqual(set(flint_cli.CLI_SUBCOMMANDS) | set(flint_cli.DELEGATED_FLINT_SH_COMMANDS), reg_names)
+        for required_cmd in ("play-cinderfall", "render-sequence", "art-review-worker", "new", "publish", "ci-plan"):
+            self.assertIn(required_cmd, reg_names)
+
+        help_json = json.loads(flint_cli.render_unified_help("json"))
+        self.assertEqual(len(help_json["commands"]), len(flint_cli.COMMAND_REGISTRY))
+        sh_help = subprocess.run(
+            ["bash", str(TOOLS / "flint.sh"), "--help"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(sh_help.returncode, 0, sh_help.stderr)
+        self.assertIn("Unified COMMAND_REGISTRY", sh_help.stdout)
+        self.assertIn("play-cinderfall", sh_help.stdout)
+
+        # Transitive [dependencies] resolution & cycle detection in tools/flint_pkg.py
+        with tempfile.TemporaryDirectory(prefix="flint-pkg-trans-") as td:
+            base = Path(td)
+            leaf_dir = base / "leaf_kit"
+            mid_dir = base / "mid_kit"
+            proj_dir = base / "game_proj"
+            leaf_dir.mkdir()
+            mid_dir.mkdir()
+            proj_dir.mkdir()
+
+            (leaf_dir / "flint-pkg.toml").write_text(
+                '[package]\nname = "leaf_kit"\nversion = "1.2.0"\nzero_c_deps = true\n[dependencies]\n',
+                encoding="utf-8",
+            )
+            (leaf_dir / "__init__.mojo").write_text("comptime LEAF_VAL: Int = 42\n", encoding="utf-8")
+
+            (mid_dir / "flint-pkg.toml").write_text(
+                '[package]\nname = "mid_kit"\nversion = "0.5.0"\nzero_c_deps = true\n'
+                f'[dependencies]\nleaf_kit = "path:{leaf_dir}"\n',
+                encoding="utf-8",
+            )
+            (mid_dir / "__init__.mojo").write_text("comptime MID_VAL: Int = 7\n", encoding="utf-8")
+
+            res = flint_pkg.pkg_add(proj_dir, f"path:{mid_dir}")
+            self.assertTrue(res["ok"])
+            self.assertIn("leaf_kit", res["transitive_dependencies"])
+            lock = flint_pkg.parse_lockfile(proj_dir / flint_pkg.LOCKFILE_NAME)
+            locked_names = {p["name"] for p in lock["packages"]}
+            self.assertEqual(locked_names, {"mid_kit", "leaf_kit"})
+            self.assertTrue(flint_pkg.semver_satisfies("1.2.3", ">=1.2.0"))
+            self.assertFalse(flint_pkg.semver_satisfies("1.1.9", "^1.2.0"))
+
+    def test_scaffolded_templates_compile_and_smoke_run(self):
+        mojo_bin, _ = flint_cli._resolve_mojo_env(ROOT)
+        if not mojo_bin:
+            self.skipTest("Mojo toolchain not installed in this environment")
+
+        with tempfile.TemporaryDirectory(prefix="flint-tmpl-compile-") as td:
+            base = Path(td)
+            # 1. Scaffold, compile (-O1 --Werror), and execute `plugin-kit` via `flint test`
+            kit_proj = base / "smoke_plugin_kit"
+            flint_cli.scaffold_project(kit_proj, template="plugin-kit", sdk_root=ROOT)
+            kit_res = subprocess.run(
+                [sys.executable, str(TOOLS / "flint_cli.py"), "test", "--project", str(kit_proj), "--json"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(kit_res.returncode, 0, f"plugin-kit `flint test` failed:\n{kit_res.stdout}\n{kit_res.stderr}")
+            kit_data = json.loads(kit_res.stdout)
+            self.assertTrue(kit_data["ok"])
+            self.assertGreaterEqual(len(kit_data["results"]), 1)
+            self.assertEqual(kit_data["results"][0]["status"], "passed")
+
+            # 2. Scaffold, compile (-O1 --Werror), and run `multiplayer-sandbox` smoke
+            mp_proj = base / "smoke_mp"
+            flint_cli.scaffold_project(mp_proj, template="multiplayer-sandbox", sdk_root=ROOT)
+            mp_env = os.environ.copy()
+            mp_env["FLINT_HEADLESS"] = "1"
+            mp_res = subprocess.run(
+                [sys.executable, str(TOOLS / "flint_cli.py"), "run", "--fast", "--project", str(mp_proj), "--", "--headless-smoke"],
+                cwd=str(ROOT),
+                env=mp_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(mp_res.returncode, 0, f"multiplayer-sandbox compile+smoke failed:\n{mp_res.stdout}\n{mp_res.stderr}")
 
 
 if __name__ == "__main__":

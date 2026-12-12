@@ -331,8 +331,77 @@ struct GuestStreamingStats(Copyable, ImplicitlyCopyable, Movable):
 
 
 @fieldwise_init
+struct GuestStylizedLookdevDesc(Copyable, ImplicitlyCopyable, Movable):
+    """POD mirror of `StylizedLookdevConfig` passed across `SketchHostBridgeV6Ext`."""
+
+    var flags: UInt32
+    var ink_color: Vec3
+    var ink_thickness_px: Float32
+    var ink_depth_thresh: Float32
+    var ink_normal_thresh: Float32
+    var ink_strength: Float32
+    var ink_use_visbuffer_id: Int32
+    var kuwahara_radius_px: Int
+    var kuwahara_anisotropy: Float32
+    var kuwahara_sharpness: Float32
+    var kuwahara_strength: Float32
+    var hatch_density: Float32
+    var hatch_strength: Float32
+    var halftone_dot_scale: Float32
+    var halftone_strength: Float32
+    var paper_tint: Vec3
+    var lut_slot: Int
+    var lut_intensity: Float32
+
+
+@fieldwise_init
+struct GuestTurntableConfig(Copyable, ImplicitlyCopyable, Movable):
+    """POD mirror of `TurntableConfig` for lightweight guest `.so` sketches."""
+
+    var frame_count: Int
+    var fps: Int
+    var target: Vec3
+    var radius: Float32
+    var elevation_rad: Float32
+    var start_yaw_rad: Float32
+    var sweep_rad: Float32
+    var fov_deg: Float32
+    var near_z: Float32
+    var far_z: Float32
+    var exposure: Float32
+    var step_dt: Float32
+
+    @staticmethod
+    def default(
+        frame_count: Int = 24,
+        fps: Int = 12,
+        target: Vec3 = Vec3(0.0, 0.0, 0.0),
+        radius: Float32 = 4.0,
+        elevation_rad: Float32 = 0.35,
+    ) -> GuestTurntableConfig:
+        var safe_frames = frame_count if frame_count >= 1 else 1
+        var safe_fps = fps if fps >= 1 else 1
+        if safe_fps > 60:
+            safe_fps = 60
+        return GuestTurntableConfig(
+            frame_count=safe_frames,
+            fps=safe_fps,
+            target=target,
+            radius=radius if radius >= Float32(0.1) else Float32(0.1),
+            elevation_rad=elevation_rad,
+            start_yaw_rad=Float32(0.0),
+            sweep_rad=Float32(6.283185307179586),
+            fov_deg=Float32(45.0),
+            near_z=Float32(0.05),
+            far_z=Float32(500.0),
+            exposure=Float32(1.0),
+            step_dt=Float32(1.0) / Float32(safe_fps),
+        )
+
+
+@fieldwise_init
 struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
-    """Auto-generated v6 C-ABI vtable extension closing Stage3D <-> guest parity gaps."""
+    """Auto-generated v6/v7 C-ABI vtable extension closing Stage3D <-> guest parity gaps."""
 
     var set_hdri: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Float32, Int32) thin abi("C") -> Int32
     var set_clouds: def(Int, Float32, Vec3, Float32) thin abi("C") -> Int32
@@ -342,6 +411,7 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
     var streaming_stats: def(Int, Pointer[GuestStreamingStats, MutAnyOrigin]) thin abi("C") -> None
     var streaming_loaded_mesh_ids: def(Int, Pointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int
     var resident_cluster_ids: def(Int, Int, Pointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int
+    var resident_tile_uris: def(Int, Int, Pointer[UInt8, MutAnyOrigin], Int) thin abi("C") -> Int
     var clear: def(Int) thin abi("C") -> None
     var set_cdl_grade: def(Int, Vec3, Vec3, Vec3, Int32) thin abi("C") -> None
     var set_lut3d_preset: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32) thin abi("C") -> Int
@@ -363,6 +433,80 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
     ) thin abi("C") -> Int32
     var set_surface_shader_params_by_id: def(Int, Int, Pointer[Float32, ImmutAnyOrigin]) thin abi("C") -> Int32
     var clear_foliage_field: def(Int) thin abi("C") -> None
+    var add_splat_mesh: def(
+        Int,
+        Pointer[GuestMeshSpan, MutAnyOrigin],
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+        Pointer[GuestMaterialDesc, MutAnyOrigin],
+        Vec3,
+        Vec3,
+        Vec3,
+        Int,
+        Int32,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int
+    var set_stylized_lookdev: def(
+        Int,
+        Pointer[GuestStylizedLookdevDesc, ImmutAnyOrigin],
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> None
+    var capture_turntable_gif: def(
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+        Pointer[GuestTurntableConfig, ImmutAnyOrigin],
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int32
+    var add_xpbd_cloth: def(
+        Int,
+        Pointer[Vec3, ImmutAnyOrigin],
+        Int,
+        Pointer[Int, ImmutAnyOrigin],
+        Pointer[Int, ImmutAnyOrigin],
+        Int,
+        Int,
+        Int,
+        Pointer[GuestMaterialDesc, MutAnyOrigin],
+        Int,
+        Int32,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int
+    var update_xpbd_cloth: def(
+        Int,
+        Int,
+        Pointer[Vec3, ImmutAnyOrigin],
+        Int,
+        Pointer[Int, ImmutAnyOrigin],
+        Pointer[Int, ImmutAnyOrigin],
+        Int,
+        Int,
+        Int,
+    ) thin abi("C") -> Int32
+    var add_xpbd_rope: def(
+        Int,
+        Pointer[Vec3, ImmutAnyOrigin],
+        Int,
+        Float32,
+        Pointer[GuestMaterialDesc, MutAnyOrigin],
+        Int,
+        Int,
+        Int32,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int
+    var update_xpbd_rope: def(
+        Int,
+        Int,
+        Pointer[Vec3, ImmutAnyOrigin],
+        Int,
+        Float32,
+        Int,
+    ) thin abi("C") -> Int32
 # END GENERATED SKETCH BRIDGE V6
 
 

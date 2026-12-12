@@ -98,6 +98,12 @@ comptime DRM_PAGE_FLIP_BYTES: Int = 24
 comptime DRM_CREATE_DUMB_BYTES: Int = 32
 comptime DRM_MAP_DUMB_BYTES: Int = 16
 comptime DRM_GET_CAP_BYTES: Int = 16
+comptime DRM_GET_PROP_BYTES: Int = 64
+comptime DRM_SET_PROP_BYTES: Int = 16
+comptime DRM_GET_BLOB_BYTES: Int = 16
+comptime DRM_CREATE_BLOB_BYTES: Int = 16
+comptime DRM_DESTROY_BLOB_BYTES: Int = 4
+comptime DRM_HDR_OUTPUT_METADATA_BYTES: Int = 32
 
 comptime DRM_IOCTL_SET_MASTER: Int = 0x641E
 comptime DRM_IOCTL_DROP_MASTER: Int = 0x641F
@@ -106,6 +112,11 @@ comptime DRM_MODE_CONNECTED: Int = 1
 comptime DRM_MODE_TYPE_PREFERRED: Int = 1 << 3
 comptime DRM_MODE_PAGE_FLIP_EVENT: Int = 0x01
 comptime DRM_EVENT_FLIP_COMPLETE: Int = 0x02
+comptime DRM_HDR_METADATA_TYPE1: UInt32 = 0
+comptime DRM_EOTF_SDR: UInt8 = 0
+comptime DRM_EOTF_SMPTE_ST2084: UInt8 = 2
+comptime DRM_EOTF_BT2100_HLG: UInt8 = 3
+comptime DRM_COLORSPACE_BT2020_RGB: Int = 9
 
 
 def drm_ioctl_get_cap() -> Int:
@@ -130,6 +141,62 @@ def drm_ioctl_get_encoder() -> Int:
 
 def drm_ioctl_get_connector() -> Int:
     return drm_iowr(0xA7, DRM_CONNECTOR_BYTES)
+
+
+def drm_ioctl_get_property() -> Int:
+    return drm_iowr(0xAA, DRM_GET_PROP_BYTES)
+
+
+def drm_ioctl_set_connector_property() -> Int:
+    return drm_iowr(0xAB, DRM_SET_PROP_BYTES)
+
+
+def drm_ioctl_get_prop_blob() -> Int:
+    return drm_iowr(0xAC, DRM_GET_BLOB_BYTES)
+
+
+def drm_ioctl_create_prop_blob() -> Int:
+    return drm_iowr(0xBD, DRM_CREATE_BLOB_BYTES)
+
+
+def drm_ioctl_destroy_prop_blob() -> Int:
+    return drm_iowr(0xBE, DRM_DESTROY_BLOB_BYTES)
+
+
+def pack_drm_hdr_output_metadata(
+    eotf: UInt8 = DRM_EOTF_SMPTE_ST2084,
+    max_luminance_nits: Float32 = 1000.0,
+    min_luminance_nits: Float32 = 0.005,
+    max_cll_nits: Float32 = 1000.0,
+    max_fall_nits: Float32 = 400.0,
+    bt2020_primaries: Bool = True,
+) -> List[UInt8]:
+    """Packs 32-byte Linux uapi `struct hdr_output_metadata` (CTA-861.3 Static Metadata Type 1)."""
+    var buf = List[UInt8](length=DRM_HDR_OUTPUT_METADATA_BYTES, fill=0)
+    kput32(buf, 0, Int(DRM_HDR_METADATA_TYPE1))
+    buf[4] = eotf
+    buf[5] = UInt8(0)  # metadata_type = Static Metadata Type 1
+    # Display primaries (in 0.00002 units: 50000 * chromaticity).
+    if bt2020_primaries:
+        # Rec. 2020: R(0.708, 0.292), G(0.170, 0.797), B(0.131, 0.046), D65(0.3127, 0.3290)
+        kput16(buf, 6, 35400); kput16(buf, 8, 14600)
+        kput16(buf, 10, 8500); kput16(buf, 12, 39850)
+        kput16(buf, 14, 6550); kput16(buf, 16, 2300)
+    else:
+        # Rec. 709 / sRGB: R(0.64, 0.33), G(0.30, 0.60), B(0.15, 0.06), D65(0.3127, 0.3290)
+        kput16(buf, 6, 32000); kput16(buf, 8, 16500)
+        kput16(buf, 10, 15000); kput16(buf, 12, 30000)
+        kput16(buf, 14, 7500); kput16(buf, 16, 3000)
+    kput16(buf, 18, 15635); kput16(buf, 20, 16450)
+    var max_master = max(1, min(65535, Int(max_luminance_nits + Float32(0.5))))
+    var min_master = max(0, min(65535, Int(min_luminance_nits * Float32(10000.0) + Float32(0.5))))
+    var max_cll = max(0, min(65535, Int(max_cll_nits + Float32(0.5))))
+    var max_fall = max(0, min(65535, Int(max_fall_nits + Float32(0.5))))
+    kput16(buf, 22, max_master)
+    kput16(buf, 24, min_master)
+    kput16(buf, 26, max_cll)
+    kput16(buf, 28, max_fall)
+    return buf^
 
 
 def drm_ioctl_add_fb() -> Int:
@@ -846,6 +913,11 @@ struct KmsWindow(WindowBackend):
     var last_error: String
     var clipboard_text: String
     var evdev: EvdevHub
+    var edid_bytes: List[UInt8]
+    var colorspace_prop_id: Int
+    var hdr_metadata_prop_id: Int
+    var hdr_metadata_blob_id: Int
+    var vrr_capable: Bool
 
     def __init__(out self):
         self.drm_fd = -1
@@ -911,6 +983,11 @@ struct KmsWindow(WindowBackend):
         self.last_error = ""
         self.clipboard_text = ""
         self.evdev = EvdevHub(enable_hotplug=False)
+        self.edid_bytes = List[UInt8]()
+        self.colorspace_prop_id = 0
+        self.hdr_metadata_prop_id = 0
+        self.hdr_metadata_blob_id = 0
+        self.vrr_capable = False
 
     def __init__(out self, *, deinit move: Self):
         self.drm_fd = move.drm_fd
@@ -976,6 +1053,11 @@ struct KmsWindow(WindowBackend):
         self.last_error = move.last_error^
         self.clipboard_text = move.clipboard_text^
         self.evdev = move.evdev^
+        self.edid_bytes = move.edid_bytes^
+        self.colorspace_prop_id = move.colorspace_prop_id
+        self.hdr_metadata_prop_id = move.hdr_metadata_prop_id
+        self.hdr_metadata_blob_id = move.hdr_metadata_blob_id
+        self.vrr_capable = move.vrr_capable
 
     def __deinit__(deinit self):
         self.close()
@@ -1200,6 +1282,136 @@ struct KmsWindow(WindowBackend):
             return (-1, 0)
         return (kget32(buf, 8), kget32(buf, 12))
 
+    def _read_prop_name(self, fd: Int, prop_id: Int) -> String:
+        """Queries a DRM property name via `DRM_IOCTL_MODE_GETPROPERTY`."""
+        var prop = List[UInt8](length=DRM_GET_PROP_BYTES, fill=0)
+        kput32(prop, 16, prop_id)
+        if not drm_ioctl(fd, drm_ioctl_get_property(), prop):
+            return ""
+        var chars = List[UInt8]()
+        for i in range(32):
+            var b = prop[24 + i]
+            if b == 0:
+                break
+            chars.append(b)
+        return String(unsafe_from_utf8=chars)
+
+    def _read_prop_blob(self, fd: Int, blob_id: Int) -> List[UInt8]:
+        """Reads a DRM property blob (e.g. connector `EDID`) via `DRM_IOCTL_MODE_GETPROPBLOB`."""
+        if blob_id <= 0:
+            return List[UInt8]()
+        var req = List[UInt8](length=DRM_GET_BLOB_BYTES, fill=0)
+        kput32(req, 0, blob_id)
+        if not drm_ioctl(fd, drm_ioctl_get_prop_blob(), req):
+            return List[UInt8]()
+        var length = kget32(req, 4)
+        if length <= 0 or length > 65536:
+            return List[UInt8]()
+        var data = List[UInt8](length=length, fill=0)
+        kput32(req, 0, blob_id)
+        kput32(req, 4, length)
+        kput64(req, 8, Int(data.unsafe_ptr()))
+        if not drm_ioctl(fd, drm_ioctl_get_prop_blob(), req):
+            return List[UInt8]()
+        return data^
+
+    def read_connector_edid_and_hdr_props(mut self, fd: Int, connector: Int) -> Bool:
+        """Reads connector properties via `DRM_IOCTL_MODE_GETCONNECTOR` + `GETPROPERTY` + `GETPROPBLOB`,
+        populating `self.edid_bytes`, `self.colorspace_prop_id`, `self.hdr_metadata_prop_id`, and `self.vrr_capable`."""
+        self.edid_bytes.clear()
+        self.colorspace_prop_id = 0
+        self.hdr_metadata_prop_id = 0
+        self.vrr_capable = False
+        if fd < 0 or connector <= 0:
+            return False
+        var buf = List[UInt8](length=DRM_CONNECTOR_BYTES, fill=0)
+        kput32(buf, 48, connector)
+        if not drm_ioctl(fd, drm_ioctl_get_connector(), buf):
+            return False
+        var count_props = kget32(buf, 36)
+        if count_props <= 0 or count_props > 256:
+            return False
+        var prop_buf = List[UInt8](length=count_props * 4, fill=0)
+        var value_buf = List[UInt8](length=count_props * 8, fill=0)
+        var call = List[UInt8](length=DRM_CONNECTOR_BYTES, fill=0)
+        kput64(call, 16, Int(prop_buf.unsafe_ptr()))
+        kput64(call, 24, Int(value_buf.unsafe_ptr()))
+        kput32(call, 36, count_props)
+        kput32(call, 48, connector)
+        if not drm_ioctl(fd, drm_ioctl_get_connector(), call):
+            _ = prop_buf^
+            _ = value_buf^
+            return False
+        var n_props = min(count_props, kget32(call, 36))
+        for i in range(n_props):
+            var pid = kget32(prop_buf, i * 4)
+            var pval = kget64(value_buf, i * 8)
+            var pname = self._read_prop_name(fd, pid)
+            if pname == "EDID" and pval > 0:
+                self.edid_bytes = self._read_prop_blob(fd, pval)
+            elif pname == "Colorspace":
+                self.colorspace_prop_id = pid
+            elif pname == "HDR_OUTPUT_METADATA":
+                self.hdr_metadata_prop_id = pid
+            elif pname == "vrr_capable":
+                self.vrr_capable = pval != 0
+        _ = prop_buf^
+        _ = value_buf^
+        return len(self.edid_bytes) >= 128
+
+    def set_hdr_output_metadata(
+        mut self,
+        eotf: UInt8 = DRM_EOTF_SMPTE_ST2084,
+        max_luminance_nits: Float32 = 1000.0,
+        min_luminance_nits: Float32 = 0.005,
+        max_cll_nits: Float32 = 1000.0,
+        max_fall_nits: Float32 = 400.0,
+        colorspace_value: Int = DRM_COLORSPACE_BT2020_RGB,
+    ) -> Bool:
+        """Uploads a DRM `HDR_OUTPUT_METADATA` property blob and sets `Colorspace` + `HDR_OUTPUT_METADATA` on the connector."""
+        if self.drm_fd < 0 or self.connector_id <= 0 or self.hdr_metadata_prop_id <= 0:
+            return False
+        var payload = pack_drm_hdr_output_metadata(
+            eotf=eotf,
+            max_luminance_nits=max_luminance_nits,
+            min_luminance_nits=min_luminance_nits,
+            max_cll_nits=max_cll_nits,
+            max_fall_nits=max_fall_nits,
+            bt2020_primaries=(colorspace_value == DRM_COLORSPACE_BT2020_RGB),
+        )
+        var create = List[UInt8](length=DRM_CREATE_BLOB_BYTES, fill=0)
+        kput64(create, 0, Int(payload.unsafe_ptr()))
+        kput32(create, 8, len(payload))
+        var created = drm_ioctl(self.drm_fd, drm_ioctl_create_prop_blob(), create)
+        _ = payload^
+        if not created:
+            return False
+        var new_blob = kget32(create, 12)
+        if new_blob <= 0:
+            return False
+        if self.colorspace_prop_id > 0:
+            var set_cs = List[UInt8](length=DRM_SET_PROP_BYTES, fill=0)
+            kput64(set_cs, 0, colorspace_value)
+            kput32(set_cs, 8, self.colorspace_prop_id)
+            kput32(set_cs, 12, self.connector_id)
+            _ = drm_ioctl(self.drm_fd, drm_ioctl_set_connector_property(), set_cs)
+        var set_hdr = List[UInt8](length=DRM_SET_PROP_BYTES, fill=0)
+        kput64(set_hdr, 0, new_blob)
+        kput32(set_hdr, 8, self.hdr_metadata_prop_id)
+        kput32(set_hdr, 12, self.connector_id)
+        var ok = drm_ioctl(self.drm_fd, drm_ioctl_set_connector_property(), set_hdr)
+        if ok:
+            if self.hdr_metadata_blob_id > 0:
+                var old_blob = List[UInt8](length=DRM_DESTROY_BLOB_BYTES, fill=0)
+                kput32(old_blob, 0, self.hdr_metadata_blob_id)
+                _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_prop_blob(), old_blob)
+            self.hdr_metadata_blob_id = new_blob
+            return True
+        var drop_blob = List[UInt8](length=DRM_DESTROY_BLOB_BYTES, fill=0)
+        kput32(drop_blob, 0, new_blob)
+        _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_prop_blob(), drop_blob)
+        return False
+
     def choose_output(mut self, fd: Int) -> Bool:
         """The first connected connector with a mode, an encoder and a CRTC."""
         var crtcs = List[Int]()
@@ -1249,6 +1461,7 @@ struct KmsWindow(WindowBackend):
             self.mode = modes[chosen].copy()
             self.width = self.mode.hdisplay
             self.height = self.mode.vdisplay
+            _ = self.read_connector_edid_and_hdr_props(fd, connector)
             return True
         self.last_error = "no connected display with a usable CRTC"
         return False
@@ -1621,6 +1834,11 @@ struct KmsWindow(WindowBackend):
         var had_console_or_drm = self.drm_fd >= 0 or self.tty_fd >= 0
         if self.drm_fd >= 0:
             self.wait_flip(100)
+            if self.hdr_metadata_blob_id > 0:
+                var drop_blob = List[UInt8](length=DRM_DESTROY_BLOB_BYTES, fill=0)
+                kput32(drop_blob, 0, self.hdr_metadata_blob_id)
+                _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_prop_blob(), drop_blob)
+                self.hdr_metadata_blob_id = 0
         if had_console_or_drm:
             kms_restore_console()
         self.destroy_buffers()

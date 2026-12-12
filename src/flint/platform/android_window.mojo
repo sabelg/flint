@@ -1,0 +1,971 @@
+"""Pure-Mojo Android NDK window, input, asset, sensor, and Vulkan WSI backend (`android_window.mojo`).
+
+Zero C/C++ wrapper libraries: talks directly to Android NDK shared libraries (`libandroid.so`)
+via `dl_open` / `dl_sym` and Vulkan `VK_KHR_android_surface` (`vkCreateAndroidSurfaceKHR`) via
+`VulkanGpu.instance_call`:
+  - `ANativeActivity` / `ANativeWindow` geometry, buffer lock/post fallback, and surface lifecycle
+  - `ALooper` non-blocking event polling (`ALooper_prepare` / `ALooper_pollOnce`)
+  - `AInputQueue` / `AMotionEvent` / `AKeyEvent` multi-touch (`TouchPoint`) and Android keycode mapping
+  - `AAssetManager` APK asset streaming (`read_asset_bytes`)
+  - `ASensorManager` / `ASensorEventQueue` 6-DOF accelerometer + gyroscope (`ImuState`)
+  - `SafeAreaInsets`, `ThermalPowerState`, `VirtualKeyboardConfig`, and `LifecycleEvent` delivery
+"""
+from std.ffi import external_call
+from std.math import max, min
+from std.sys.info import CompilationTarget
+from flint.platform.dynlib import dl_close, dl_open, dl_sym
+from flint.platform.input import (
+    InputState,
+    TOUCH_PHASE_BEGAN,
+    TOUCH_PHASE_CANCELLED,
+    TOUCH_PHASE_ENDED,
+    TOUCH_PHASE_MOVED,
+)
+from flint.platform.os import (
+    AndroidPlatformContract,
+    TARGET_OS_ANDROID,
+    VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
+    current_target_os,
+    get_time,
+    read_bytes,
+    read_stream,
+    sandboxed_save_directory,
+)
+from flint.platform.traits import (
+    LIFECYCLE_LOW_MEMORY,
+    LIFECYCLE_NONE,
+    LIFECYCLE_PAUSE,
+    LIFECYCLE_RESUME,
+    LIFECYCLE_SURFACE_LOST,
+    LIFECYCLE_SURFACE_RESTORED,
+    LIFECYCLE_TERMINATE,
+    LifecycleEvent,
+    POWER_SOURCE_AC,
+    POWER_SOURCE_BATTERY,
+    POWER_SOURCE_CHARGING,
+    SafeAreaInsets,
+    THERMAL_CRITICAL,
+    THERMAL_FAIR,
+    THERMAL_NOMINAL,
+    THERMAL_SERIOUS,
+    ThermalPowerState,
+    VKB_TYPE_TEXT,
+    VirtualKeyboardConfig,
+    WindowBackend,
+)
+from flint.platform.vulkan import (
+    SwapchainHandle,
+    VulkanGpu,
+    call4,
+    get32,
+    get64,
+    put32,
+    put64,
+)
+
+# Android NDK constants (`android/input.h`, `android/looper.h`, `android/sensor.h`, `android/asset_manager.h`).
+comptime AINPUT_EVENT_TYPE_KEY: Int32 = 1
+comptime AINPUT_EVENT_TYPE_MOTION: Int32 = 2
+comptime AMOTION_EVENT_ACTION_MASK: Int32 = 0xFF
+comptime AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT: Int32 = 8
+comptime AMOTION_EVENT_ACTION_DOWN: Int32 = 0
+comptime AMOTION_EVENT_ACTION_UP: Int32 = 1
+comptime AMOTION_EVENT_ACTION_MOVE: Int32 = 2
+comptime AMOTION_EVENT_ACTION_CANCEL: Int32 = 3
+comptime AMOTION_EVENT_ACTION_POINTER_DOWN: Int32 = 5
+comptime AMOTION_EVENT_ACTION_POINTER_UP: Int32 = 6
+comptime AKEY_EVENT_ACTION_DOWN: Int32 = 0
+comptime AKEY_EVENT_ACTION_UP: Int32 = 1
+comptime ALOOPER_PREPARE_ALLOW_NON_CALLBACKS: Int32 = 1
+comptime ALOOPER_IDENT_INPUT: Int32 = 1
+comptime ALOOPER_IDENT_SENSOR: Int32 = 2
+comptime AASSET_MODE_BUFFER: Int32 = 3
+comptime ASENSOR_TYPE_ACCELEROMETER: Int32 = 1
+comptime ASENSOR_TYPE_GYROSCOPE: Int32 = 4
+comptime ASENSOR_EVENT_BYTES: Int = 104  # `sizeof(ASensorEvent)` on LP64 NDK
+comptime WINDOW_FORMAT_RGBA_8888: Int32 = 1
+comptime ANATIVE_WINDOW_BUFFER_BYTES: Int = 48  # `sizeof(ANativeWindow_Buffer)` on LP64
+
+
+@fieldwise_init
+struct PendingTouchEvent(Copyable, ImplicitlyCopyable, Movable):
+    """Queued touch event from Android `AInputQueue` or synthetic host test harness."""
+    var touch_id: Int
+    var phase: Int
+    var x: Float32
+    var y: Float32
+    var pressure: Float32
+    var radius_px: Float32
+
+
+def android_keycode_to_flint_key(keycode: Int) -> Int:
+    """Maps Android `AKEYCODE_*` codes to Flint `InputState` physical key slots."""
+    if keycode >= 29 and keycode <= 54:  # AKEYCODE_A..Z
+        return 65 + (keycode - 29)
+    if keycode >= 7 and keycode <= 16:  # AKEYCODE_0..9
+        return 48 + (keycode - 7)
+    if keycode == 4 or keycode == 111:  # BACK / ESCAPE
+        return 256
+    if keycode == 19:  # DPAD_UP
+        return 265
+    if keycode == 20:  # DPAD_DOWN
+        return 264
+    if keycode == 21:  # DPAD_LEFT
+        return 263
+    if keycode == 22:  # DPAD_RIGHT
+        return 262
+    if keycode == 61:  # TAB
+        return 258
+    if keycode == 62:  # SPACE
+        return 32
+    if keycode == 66:  # ENTER
+        return 257
+    if keycode == 67:  # DEL / BACKSPACE
+        return 259
+    return -1
+
+
+def _parse_int_from_ascii(data: List[UInt8]) -> Int:
+    var sign = 1
+    var val = 0
+    var seen = False
+    for i in range(len(data)):
+        var b = Int(data[i])
+        if not seen and (b == 32 or b == 9 or b == 10 or b == 13):
+            continue
+        if not seen and b == 45:
+            sign = -1
+            seen = True
+            continue
+        if b >= 48 and b <= 57:
+            val = val * 10 + (b - 48)
+            seen = True
+        else:
+            break
+    return sign * val if seen else -1
+
+
+def _read_f32_le(buf: List[UInt8], offset: Int) -> Float32:
+    var bits = (
+        UInt32(buf[offset])
+        | (UInt32(buf[offset + 1]) << 8)
+        | (UInt32(buf[offset + 2]) << 16)
+        | (UInt32(buf[offset + 3]) << 24)
+    )
+    return Pointer(to=bits).unsafe_bitcast[Float32]()[unsafe_offset=0]
+
+
+struct AndroidWindow(WindowBackend):
+    """Pure-Mojo Android NDK `ANativeActivity` + `ALooper` + `AInputQueue` + `ASensorManager` + `VK_KHR_android_surface` backend."""
+    var lib_android: Int
+    var contract: AndroidPlatformContract
+    var looper_ptr: UInt64
+    var input_queue_ptr: UInt64
+    var sensor_manager_ptr: UInt64
+    var sensor_queue_ptr: UInt64
+    var accel_sensor_ptr: UInt64
+    var gyro_sensor_ptr: UInt64
+    var width: Int
+    var height: Int
+    var density_scale: Float32
+    var close_requested: Bool
+    var paused: Bool
+    var focused: Bool
+    var initialized: Bool
+    var vk_surface: Int
+    var gpu_swapchain: UInt64
+    var safe_insets: SafeAreaInsets
+    var thermal_state: ThermalPowerState
+    var vkb: VirtualKeyboardConfig
+    var clipboard_text: String
+    var last_error: String
+    var lifecycle_queue: List[LifecycleEvent]
+    var pending_touches: List[PendingTouchEvent]
+    var pending_keys: List[Int]
+    var pending_key_down: List[Bool]
+    var last_accel_x: Float32
+    var last_accel_y: Float32
+    var last_accel_z: Float32
+    var last_gyro_x: Float32
+    var last_gyro_y: Float32
+    var last_gyro_z: Float32
+    var imu_dirty: Bool
+    var imu_timestamp_ns: Int64
+    var frames_presented: Int
+
+    # Resolved `libandroid.so` function addresses (0 when running off-Android or unavailable).
+    var fn_nw_get_width: Int
+    var fn_nw_get_height: Int
+    var fn_nw_set_geom: Int
+    var fn_nw_lock: Int
+    var fn_nw_unlock_post: Int
+    var fn_looper_prepare: Int
+    var fn_looper_for_thread: Int
+    var fn_looper_poll_once: Int
+    var fn_iq_attach_looper: Int
+    var fn_iq_detach_looper: Int
+    var fn_iq_get_event: Int
+    var fn_iq_pre_dispatch: Int
+    var fn_iq_finish_event: Int
+    var fn_ie_get_type: Int
+    var fn_me_get_action: Int
+    var fn_me_get_ptr_count: Int
+    var fn_me_get_ptr_id: Int
+    var fn_me_get_x: Int
+    var fn_me_get_y: Int
+    var fn_me_get_pressure: Int
+    var fn_me_get_size: Int
+    var fn_ke_get_action: Int
+    var fn_ke_get_keycode: Int
+    var fn_am_open: Int
+    var fn_asset_len: Int
+    var fn_asset_read: Int
+    var fn_asset_close: Int
+    var fn_sm_get_instance: Int
+    var fn_sm_get_default: Int
+    var fn_sm_create_queue: Int
+    var fn_sm_destroy_queue: Int
+    var fn_sq_enable: Int
+    var fn_sq_set_rate: Int
+    var fn_sq_get_events: Int
+
+    def __init__(out self):
+        self.lib_android = 0
+        self.contract = AndroidPlatformContract()
+        self.looper_ptr = 0
+        self.input_queue_ptr = 0
+        self.sensor_manager_ptr = 0
+        self.sensor_queue_ptr = 0
+        self.accel_sensor_ptr = 0
+        self.gyro_sensor_ptr = 0
+        self.width = 1080
+        self.height = 2400
+        self.density_scale = Float32(2.75)
+        self.close_requested = False
+        self.paused = False
+        self.focused = True
+        self.initialized = False
+        self.vk_surface = 0
+        self.gpu_swapchain = 0
+        self.safe_insets = SafeAreaInsets()
+        self.thermal_state = ThermalPowerState()
+        self.vkb = VirtualKeyboardConfig()
+        self.clipboard_text = ""
+        self.last_error = ""
+        self.lifecycle_queue = List[LifecycleEvent]()
+        self.pending_touches = List[PendingTouchEvent]()
+        self.pending_keys = List[Int]()
+        self.pending_key_down = List[Bool]()
+        self.last_accel_x = 0.0
+        self.last_accel_y = 0.0
+        self.last_accel_z = 9.81
+        self.last_gyro_x = 0.0
+        self.last_gyro_y = 0.0
+        self.last_gyro_z = 0.0
+        self.imu_dirty = False
+        self.imu_timestamp_ns = 0
+        self.frames_presented = 0
+        self.fn_nw_get_width = 0
+        self.fn_nw_get_height = 0
+        self.fn_nw_set_geom = 0
+        self.fn_nw_lock = 0
+        self.fn_nw_unlock_post = 0
+        self.fn_looper_prepare = 0
+        self.fn_looper_for_thread = 0
+        self.fn_looper_poll_once = 0
+        self.fn_iq_attach_looper = 0
+        self.fn_iq_detach_looper = 0
+        self.fn_iq_get_event = 0
+        self.fn_iq_pre_dispatch = 0
+        self.fn_iq_finish_event = 0
+        self.fn_ie_get_type = 0
+        self.fn_me_get_action = 0
+        self.fn_me_get_ptr_count = 0
+        self.fn_me_get_ptr_id = 0
+        self.fn_me_get_x = 0
+        self.fn_me_get_y = 0
+        self.fn_me_get_pressure = 0
+        self.fn_me_get_size = 0
+        self.fn_ke_get_action = 0
+        self.fn_ke_get_keycode = 0
+        self.fn_am_open = 0
+        self.fn_asset_len = 0
+        self.fn_asset_read = 0
+        self.fn_asset_close = 0
+        self.fn_sm_get_instance = 0
+        self.fn_sm_get_default = 0
+        self.fn_sm_create_queue = 0
+        self.fn_sm_destroy_queue = 0
+        self.fn_sq_enable = 0
+        self.fn_sq_set_rate = 0
+        self.fn_sq_get_events = 0
+
+    def __moveinit__(out self, deinit existing: Self):
+        self.lib_android = existing.lib_android
+        self.contract = existing.contract^
+        self.looper_ptr = existing.looper_ptr
+        self.input_queue_ptr = existing.input_queue_ptr
+        self.sensor_manager_ptr = existing.sensor_manager_ptr
+        self.sensor_queue_ptr = existing.sensor_queue_ptr
+        self.accel_sensor_ptr = existing.accel_sensor_ptr
+        self.gyro_sensor_ptr = existing.gyro_sensor_ptr
+        self.width = existing.width
+        self.height = existing.height
+        self.density_scale = existing.density_scale
+        self.close_requested = existing.close_requested
+        self.paused = existing.paused
+        self.focused = existing.focused
+        self.initialized = existing.initialized
+        self.vk_surface = existing.vk_surface
+        self.gpu_swapchain = existing.gpu_swapchain
+        self.safe_insets = existing.safe_insets
+        self.thermal_state = existing.thermal_state
+        self.vkb = existing.vkb
+        self.clipboard_text = existing.clipboard_text^
+        self.last_error = existing.last_error^
+        self.lifecycle_queue = existing.lifecycle_queue^
+        self.pending_touches = existing.pending_touches^
+        self.pending_keys = existing.pending_keys^
+        self.pending_key_down = existing.pending_key_down^
+        self.last_accel_x = existing.last_accel_x
+        self.last_accel_y = existing.last_accel_y
+        self.last_accel_z = existing.last_accel_z
+        self.last_gyro_x = existing.last_gyro_x
+        self.last_gyro_y = existing.last_gyro_y
+        self.last_gyro_z = existing.last_gyro_z
+        self.imu_dirty = existing.imu_dirty
+        self.imu_timestamp_ns = existing.imu_timestamp_ns
+        self.frames_presented = existing.frames_presented
+        self.fn_nw_get_width = existing.fn_nw_get_width
+        self.fn_nw_get_height = existing.fn_nw_get_height
+        self.fn_nw_set_geom = existing.fn_nw_set_geom
+        self.fn_nw_lock = existing.fn_nw_lock
+        self.fn_nw_unlock_post = existing.fn_nw_unlock_post
+        self.fn_looper_prepare = existing.fn_looper_prepare
+        self.fn_looper_for_thread = existing.fn_looper_for_thread
+        self.fn_looper_poll_once = existing.fn_looper_poll_once
+        self.fn_iq_attach_looper = existing.fn_iq_attach_looper
+        self.fn_iq_detach_looper = existing.fn_iq_detach_looper
+        self.fn_iq_get_event = existing.fn_iq_get_event
+        self.fn_iq_pre_dispatch = existing.fn_iq_pre_dispatch
+        self.fn_iq_finish_event = existing.fn_iq_finish_event
+        self.fn_ie_get_type = existing.fn_ie_get_type
+        self.fn_me_get_action = existing.fn_me_get_action
+        self.fn_me_get_ptr_count = existing.fn_me_get_ptr_count
+        self.fn_me_get_ptr_id = existing.fn_me_get_ptr_id
+        self.fn_me_get_x = existing.fn_me_get_x
+        self.fn_me_get_y = existing.fn_me_get_y
+        self.fn_me_get_pressure = existing.fn_me_get_pressure
+        self.fn_me_get_size = existing.fn_me_get_size
+        self.fn_ke_get_action = existing.fn_ke_get_action
+        self.fn_ke_get_keycode = existing.fn_ke_get_keycode
+        self.fn_am_open = existing.fn_am_open
+        self.fn_asset_len = existing.fn_asset_len
+        self.fn_asset_read = existing.fn_asset_read
+        self.fn_asset_close = existing.fn_asset_close
+        self.fn_sm_get_instance = existing.fn_sm_get_instance
+        self.fn_sm_get_default = existing.fn_sm_get_default
+        self.fn_sm_create_queue = existing.fn_sm_create_queue
+        self.fn_sm_destroy_queue = existing.fn_sm_destroy_queue
+        self.fn_sq_enable = existing.fn_sq_enable
+        self.fn_sq_set_rate = existing.fn_sq_set_rate
+        self.fn_sq_get_events = existing.fn_sq_get_events
+        existing.lib_android = 0
+        existing.sensor_queue_ptr = 0
+        existing.input_queue_ptr = 0
+        existing.gpu_swapchain = 0
+
+    def __deinit__(deinit self):
+        self.shutdown()
+
+    def _load_ndk_symbols(mut self) -> Bool:
+        if self.lib_android != 0:
+            return True
+        self.lib_android = dl_open("libandroid.so")
+        if self.lib_android == 0:
+            return False
+        self.fn_nw_get_width = dl_sym(self.lib_android, "ANativeWindow_getWidth")
+        self.fn_nw_get_height = dl_sym(self.lib_android, "ANativeWindow_getHeight")
+        self.fn_nw_set_geom = dl_sym(self.lib_android, "ANativeWindow_setBuffersGeometry")
+        self.fn_nw_lock = dl_sym(self.lib_android, "ANativeWindow_lock")
+        self.fn_nw_unlock_post = dl_sym(self.lib_android, "ANativeWindow_unlockAndPost")
+        self.fn_looper_prepare = dl_sym(self.lib_android, "ALooper_prepare")
+        self.fn_looper_for_thread = dl_sym(self.lib_android, "ALooper_forThread")
+        self.fn_looper_poll_once = dl_sym(self.lib_android, "ALooper_pollOnce")
+        self.fn_iq_attach_looper = dl_sym(self.lib_android, "AInputQueue_attachLooper")
+        self.fn_iq_detach_looper = dl_sym(self.lib_android, "AInputQueue_detachLooper")
+        self.fn_iq_get_event = dl_sym(self.lib_android, "AInputQueue_getEvent")
+        self.fn_iq_pre_dispatch = dl_sym(self.lib_android, "AInputQueue_preDispatchEvent")
+        self.fn_iq_finish_event = dl_sym(self.lib_android, "AInputQueue_finishEvent")
+        self.fn_ie_get_type = dl_sym(self.lib_android, "AInputEvent_getType")
+        self.fn_me_get_action = dl_sym(self.lib_android, "AMotionEvent_getAction")
+        self.fn_me_get_ptr_count = dl_sym(self.lib_android, "AMotionEvent_getPointerCount")
+        self.fn_me_get_ptr_id = dl_sym(self.lib_android, "AMotionEvent_getPointerId")
+        self.fn_me_get_x = dl_sym(self.lib_android, "AMotionEvent_getX")
+        self.fn_me_get_y = dl_sym(self.lib_android, "AMotionEvent_getY")
+        self.fn_me_get_pressure = dl_sym(self.lib_android, "AMotionEvent_getPressure")
+        self.fn_me_get_size = dl_sym(self.lib_android, "AMotionEvent_getSize")
+        self.fn_ke_get_action = dl_sym(self.lib_android, "AKeyEvent_getAction")
+        self.fn_ke_get_keycode = dl_sym(self.lib_android, "AKeyEvent_getKeyCode")
+        self.fn_am_open = dl_sym(self.lib_android, "AAssetManager_open")
+        self.fn_asset_len = dl_sym(self.lib_android, "AAsset_getLength")
+        self.fn_asset_read = dl_sym(self.lib_android, "AAsset_read")
+        self.fn_asset_close = dl_sym(self.lib_android, "AAsset_close")
+        self.fn_sm_get_instance = dl_sym(self.lib_android, "ASensorManager_getInstance")
+        self.fn_sm_get_default = dl_sym(self.lib_android, "ASensorManager_getDefaultSensor")
+        self.fn_sm_create_queue = dl_sym(self.lib_android, "ASensorManager_createEventQueue")
+        self.fn_sm_destroy_queue = dl_sym(self.lib_android, "ASensorManager_destroyEventQueue")
+        self.fn_sq_enable = dl_sym(self.lib_android, "ASensorEventQueue_enableSensor")
+        self.fn_sq_set_rate = dl_sym(self.lib_android, "ASensorEventQueue_setEventRate")
+        self.fn_sq_get_events = dl_sym(self.lib_android, "ASensorEventQueue_getEvents")
+        return True
+
+    def bind_native_activity(
+        mut self,
+        activity_ptr: UInt64,
+        java_vm_ptr: UInt64 = 0,
+        asset_manager_ptr: UInt64 = 0,
+        internal_data_path: String = "",
+        api_level: Int = 33,
+    ):
+        """Binds `ANativeActivity`, `JavaVM`, and `AAssetManager` handles from `ANativeActivity_onCreate`."""
+        self.contract.native_activity_ptr = activity_ptr
+        self.contract.java_vm_ptr = java_vm_ptr
+        self.contract.asset_manager_ptr = asset_manager_ptr
+        self.contract.api_level = api_level
+        if internal_data_path.byte_length() > 0:
+            self.contract.internal_data_path = internal_data_path
+
+    def on_native_window_created(mut self, native_window_ptr: UInt64, width: Int = 0, height: Int = 0):
+        """Handles `ANativeActivityCallbacks.onNativeWindowCreated` and enqueues `LIFECYCLE_SURFACE_RESTORED`."""
+        self.contract.native_window_ptr = native_window_ptr
+        var w = width
+        var h = height
+        if native_window_ptr != 0 and self.fn_nw_get_width != 0 and self.fn_nw_get_height != 0:
+            comptime GetDimFn = def(UInt64) thin abi("C") -> Int32
+            var nw = Int(Pointer(to=self.fn_nw_get_width).unsafe_bitcast[GetDimFn]()[unsafe_offset=0](native_window_ptr))
+            var nh = Int(Pointer(to=self.fn_nw_get_height).unsafe_bitcast[GetDimFn]()[unsafe_offset=0](native_window_ptr))
+            if nw > 0 and nh > 0:
+                w = nw
+                h = nh
+        if w > 0:
+            self.width = w
+        if h > 0:
+            self.height = h
+        self.push_lifecycle_event(LIFECYCLE_SURFACE_RESTORED, self.width, self.height)
+
+    def on_native_window_destroyed(mut self):
+        """Handles `ANativeActivityCallbacks.onNativeWindowDestroyed` and enqueues `LIFECYCLE_SURFACE_LOST`."""
+        self.contract.native_window_ptr = 0
+        self.gpu_swapchain = 0
+        self.push_lifecycle_event(LIFECYCLE_SURFACE_LOST, 0, 0)
+
+    def attach_input_queue(mut self, queue_ptr: UInt64):
+        """Attaches an Android `AInputQueue*` to the current `ALooper`."""
+        if self.input_queue_ptr != 0 and self.fn_iq_detach_looper != 0:
+            comptime DetachFn = def(UInt64) thin abi("C") -> None
+            Pointer(to=self.fn_iq_detach_looper).unsafe_bitcast[DetachFn]()[unsafe_offset=0](self.input_queue_ptr)
+        self.input_queue_ptr = queue_ptr
+        if queue_ptr != 0 and self.looper_ptr != 0 and self.fn_iq_attach_looper != 0:
+            comptime AttachFn = def(UInt64, UInt64, Int32, Int, Int) thin abi("C") -> None
+            Pointer(to=self.fn_iq_attach_looper).unsafe_bitcast[AttachFn]()[unsafe_offset=0](
+                queue_ptr, self.looper_ptr, ALOOPER_IDENT_INPUT, 0, 0
+            )
+
+    def push_lifecycle_event(mut self, kind: Int, width: Int = 0, height: Int = 0, reason_code: Int = 0):
+        var ts = Int64(get_time() * 1_000_000_000.0)
+        self.lifecycle_queue.append(LifecycleEvent(kind, ts, width, height, reason_code))
+        if kind == LIFECYCLE_PAUSE:
+            self.paused = True
+            self.focused = False
+        elif kind == LIFECYCLE_RESUME:
+            self.paused = False
+            self.focused = True
+        elif kind == LIFECYCLE_TERMINATE:
+            self.close_requested = True
+
+    def on_pause(mut self):
+        self.push_lifecycle_event(LIFECYCLE_PAUSE, self.width, self.height)
+
+    def on_resume(mut self):
+        self.push_lifecycle_event(LIFECYCLE_RESUME, self.width, self.height)
+
+    def on_low_memory(mut self, level: Int = 1):
+        self.push_lifecycle_event(LIFECYCLE_LOW_MEMORY, self.width, self.height, level)
+
+    def on_terminate(mut self):
+        self.push_lifecycle_event(LIFECYCLE_TERMINATE, 0, 0)
+
+    def set_safe_area_insets(mut self, top: Float32, bottom: Float32, left: Float32, right: Float32):
+        self.safe_insets = SafeAreaInsets(top, bottom, left, right).clamped()
+
+    def set_thermal_power_state(mut self, state: ThermalPowerState):
+        self.thermal_state = state
+
+    def refresh_thermal_power_sysfs(mut self):
+        """Refreshes battery & thermal headroom from Android/Linux `/sys/class/` when readable."""
+        comptime if CompilationTarget.is_linux():
+            var cap_bytes = read_stream("/sys/class/power_supply/battery/capacity", 64)
+            if len(cap_bytes) > 0:
+                var pct = _parse_int_from_ascii(cap_bytes)
+                if pct >= 0 and pct <= 100:
+                    self.thermal_state.battery_percent = Float32(pct)
+                    self.thermal_state.power_source = POWER_SOURCE_BATTERY
+                    if pct <= 15:
+                        self.thermal_state.low_power_mode = True
+            var temp_bytes = read_stream("/sys/class/thermal/thermal_zone0/temp", 64)
+            if len(temp_bytes) > 0:
+                var mc = _parse_int_from_ascii(temp_bytes)
+                if mc >= 85000:
+                    self.thermal_state.thermal_state = THERMAL_CRITICAL
+                elif mc >= 72000:
+                    self.thermal_state.thermal_state = THERMAL_SERIOUS
+                elif mc >= 58000:
+                    self.thermal_state.thermal_state = THERMAL_FAIR
+                elif mc > 0:
+                    self.thermal_state.thermal_state = THERMAL_NOMINAL
+
+    def inject_touch_event(
+        mut self,
+        touch_id: Int,
+        phase: Int,
+        x: Float32,
+        y: Float32,
+        pressure: Float32 = 1.0,
+        radius_px: Float32 = 16.0,
+    ):
+        """Queues a touch sample (from JNI/NDK or host unit tests) for delivery on next `poll_events`."""
+        self.pending_touches.append(PendingTouchEvent(touch_id, phase, x, y, pressure, radius_px))
+
+    def inject_imu_sample(
+        mut self,
+        gx: Float32,
+        gy: Float32,
+        gz: Float32,
+        ax: Float32,
+        ay: Float32,
+        az: Float32,
+        timestamp_ns: Int64 = 0,
+    ):
+        """Stages a 6-DOF gyroscope/accelerometer sample for delivery into `InputState.set_imu_sample`."""
+        self.last_gyro_x = gx
+        self.last_gyro_y = gy
+        self.last_gyro_z = gz
+        self.last_accel_x = ax
+        self.last_accel_y = ay
+        self.last_accel_z = az
+        self.imu_timestamp_ns = timestamp_ns
+        self.imu_dirty = True
+
+    def read_asset_bytes(mut self, rel_path: String) -> List[UInt8]:
+        """Reads an asset from APK `AAssetManager` when bound, or falls back to local filesystem in host mode."""
+        if rel_path.byte_length() == 0:
+            return List[UInt8]()
+        if self.contract.asset_manager_ptr != 0 and self.fn_am_open != 0 and self.fn_asset_len != 0 and self.fn_asset_read != 0 and self.fn_asset_close != 0:
+            var path_owned = rel_path
+            comptime OpenAssetFn = def(UInt64, Int, Int32) thin abi("C") -> UInt64
+            comptime LenAssetFn = def(UInt64) thin abi("C") -> Int64
+            comptime ReadAssetFn = def(UInt64, Int, Int) thin abi("C") -> Int32
+            comptime CloseAssetFn = def(UInt64) thin abi("C") -> None
+            var asset = Pointer(to=self.fn_am_open).unsafe_bitcast[OpenAssetFn]()[unsafe_offset=0](
+                self.contract.asset_manager_ptr,
+                Int(path_owned.as_c_string_span().ptr()),
+                AASSET_MODE_BUFFER,
+            )
+            if asset == 0:
+                return List[UInt8]()
+            var size = Int(Pointer(to=self.fn_asset_len).unsafe_bitcast[LenAssetFn]()[unsafe_offset=0](asset))
+            var out = List[UInt8]()
+            if size > 0 and size <= 256 * 1024 * 1024:
+                out = List[UInt8](length=size, fill=0)
+                var got = Int(Pointer(to=self.fn_asset_read).unsafe_bitcast[ReadAssetFn]()[unsafe_offset=0](
+                    asset, Int(out.unsafe_ptr()), size
+                ))
+                if got < 0:
+                    out.clear()
+                elif got < size:
+                    out.resize(got, 0)
+            Pointer(to=self.fn_asset_close).unsafe_bitcast[CloseAssetFn]()[unsafe_offset=0](asset)
+            return out^
+        return read_bytes(rel_path)
+
+    def save_directory(self, app_id: String = "com.flint.app") -> String:
+        return sandboxed_save_directory(TARGET_OS_ANDROID, app_id, self.contract.internal_data_path)
+
+    def active(self) -> Bool:
+        return self.initialized and not self.close_requested
+
+    def presents_on_gpu(self) -> Bool:
+        return self.gpu_swapchain != 0
+
+    def initialize(mut self, width: Int, height: Int) -> Bool:
+        """Initializes `ALooper`, `ASensorManager` (accelerometer + gyroscope), and NDK symbol table."""
+        self.width = max(16, width)
+        self.height = max(16, height)
+        self.close_requested = False
+        self.initialized = True
+        if self._load_ndk_symbols():
+            if self.fn_looper_for_thread != 0:
+                comptime ForThreadFn = def() thin abi("C") -> UInt64
+                self.looper_ptr = Pointer(to=self.fn_looper_for_thread).unsafe_bitcast[ForThreadFn]()[unsafe_offset=0]()
+            if self.looper_ptr == 0 and self.fn_looper_prepare != 0:
+                comptime PrepareFn = def(Int32) thin abi("C") -> UInt64
+                self.looper_ptr = Pointer(to=self.fn_looper_prepare).unsafe_bitcast[PrepareFn]()[unsafe_offset=0](
+                    ALOOPER_PREPARE_ALLOW_NON_CALLBACKS
+                )
+            if self.looper_ptr != 0 and self.fn_sm_get_instance != 0 and self.fn_sm_create_queue != 0:
+                comptime GetMgrFn = def() thin abi("C") -> UInt64
+                comptime GetDefFn = def(UInt64, Int32) thin abi("C") -> UInt64
+                comptime CreateQFn = def(UInt64, UInt64, Int32, Int, Int) thin abi("C") -> UInt64
+                comptime EnableFn = def(UInt64, UInt64) thin abi("C") -> Int32
+                comptime RateFn = def(UInt64, UInt64, Int32) thin abi("C") -> Int32
+                self.sensor_manager_ptr = Pointer(to=self.fn_sm_get_instance).unsafe_bitcast[GetMgrFn]()[unsafe_offset=0]()
+                if self.sensor_manager_ptr != 0:
+                    self.sensor_queue_ptr = Pointer(to=self.fn_sm_create_queue).unsafe_bitcast[CreateQFn]()[unsafe_offset=0](
+                        self.sensor_manager_ptr, self.looper_ptr, ALOOPER_IDENT_SENSOR, 0, 0
+                    )
+                    if self.sensor_queue_ptr != 0 and self.fn_sm_get_default != 0:
+                        self.accel_sensor_ptr = Pointer(to=self.fn_sm_get_default).unsafe_bitcast[GetDefFn]()[unsafe_offset=0](
+                            self.sensor_manager_ptr, ASENSOR_TYPE_ACCELEROMETER
+                        )
+                        self.gyro_sensor_ptr = Pointer(to=self.fn_sm_get_default).unsafe_bitcast[GetDefFn]()[unsafe_offset=0](
+                            self.sensor_manager_ptr, ASENSOR_TYPE_GYROSCOPE
+                        )
+                        if self.accel_sensor_ptr != 0 and self.fn_sq_enable != 0:
+                            _ = Pointer(to=self.fn_sq_enable).unsafe_bitcast[EnableFn]()[unsafe_offset=0](
+                                self.sensor_queue_ptr, self.accel_sensor_ptr
+                            )
+                            if self.fn_sq_set_rate != 0:
+                                _ = Pointer(to=self.fn_sq_set_rate).unsafe_bitcast[RateFn]()[unsafe_offset=0](
+                                    self.sensor_queue_ptr, self.accel_sensor_ptr, Int32(16667)
+                                )
+                        if self.gyro_sensor_ptr != 0 and self.fn_sq_enable != 0:
+                            _ = Pointer(to=self.fn_sq_enable).unsafe_bitcast[EnableFn]()[unsafe_offset=0](
+                                self.sensor_queue_ptr, self.gyro_sensor_ptr
+                            )
+                            if self.fn_sq_set_rate != 0:
+                                _ = Pointer(to=self.fn_sq_set_rate).unsafe_bitcast[RateFn]()[unsafe_offset=0](
+                                    self.sensor_queue_ptr, self.gyro_sensor_ptr, Int32(16667)
+                                )
+        self.refresh_thermal_power_sysfs()
+        return True
+
+    def _drain_ndk_input_queue(mut self):
+        if self.input_queue_ptr == 0 or self.fn_iq_get_event == 0 or self.fn_ie_get_type == 0:
+            return
+        comptime GetEvFn = def(UInt64, Int) thin abi("C") -> Int32
+        comptime PreDispFn = def(UInt64, UInt64) thin abi("C") -> Int32
+        comptime FinishFn = def(UInt64, UInt64, Int32) thin abi("C") -> None
+        comptime GetTypeFn = def(UInt64) thin abi("C") -> Int32
+        comptime MotionI32Fn = def(UInt64) thin abi("C") -> Int32
+        comptime MotionPtrI32Fn = def(UInt64, Int) thin abi("C") -> Int32
+        comptime MotionPtrF32Fn = def(UInt64, Int) thin abi("C") -> Float32
+        for _ in range(64):
+            var ev_ptr = UInt64(0)
+            var rc = Pointer(to=self.fn_iq_get_event).unsafe_bitcast[GetEvFn]()[unsafe_offset=0](
+                self.input_queue_ptr, Int(Pointer(to=ev_ptr))
+            )
+            if rc < 0 or ev_ptr == 0:
+                break
+            if self.fn_iq_pre_dispatch != 0:
+                if Pointer(to=self.fn_iq_pre_dispatch).unsafe_bitcast[PreDispFn]()[unsafe_offset=0](
+                    self.input_queue_ptr, ev_ptr
+                ) != 0:
+                    continue
+            var handled = Int32(0)
+            var ev_type = Pointer(to=self.fn_ie_get_type).unsafe_bitcast[GetTypeFn]()[unsafe_offset=0](ev_ptr)
+            if ev_type == AINPUT_EVENT_TYPE_MOTION and self.fn_me_get_action != 0 and self.fn_me_get_ptr_count != 0:
+                var raw_act = Pointer(to=self.fn_me_get_action).unsafe_bitcast[MotionI32Fn]()[unsafe_offset=0](ev_ptr)
+                var act = raw_act & AMOTION_EVENT_ACTION_MASK
+                var act_idx = Int((raw_act >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT) & 0xFF)
+                var count = Int(Pointer(to=self.fn_me_get_ptr_count).unsafe_bitcast[MotionI32Fn]()[unsafe_offset=0](ev_ptr))
+                for pi in range(count):
+                    var pid = pi
+                    if self.fn_me_get_ptr_id != 0:
+                        pid = Int(Pointer(to=self.fn_me_get_ptr_id).unsafe_bitcast[MotionPtrI32Fn]()[unsafe_offset=0](ev_ptr, pi))
+                    var tx = Float32(0.0)
+                    var ty = Float32(0.0)
+                    var tp = Float32(1.0)
+                    var tr = Float32(16.0)
+                    if self.fn_me_get_x != 0:
+                        tx = Pointer(to=self.fn_me_get_x).unsafe_bitcast[MotionPtrF32Fn]()[unsafe_offset=0](ev_ptr, pi)
+                    if self.fn_me_get_y != 0:
+                        ty = Pointer(to=self.fn_me_get_y).unsafe_bitcast[MotionPtrF32Fn]()[unsafe_offset=0](ev_ptr, pi)
+                    if self.fn_me_get_pressure != 0:
+                        tp = Pointer(to=self.fn_me_get_pressure).unsafe_bitcast[MotionPtrF32Fn]()[unsafe_offset=0](ev_ptr, pi)
+                    if self.fn_me_get_size != 0:
+                        tr = max(Float32(4.0), Pointer(to=self.fn_me_get_size).unsafe_bitcast[MotionPtrF32Fn]()[unsafe_offset=0](ev_ptr, pi) * Float32(32.0))
+                    var phase = TOUCH_PHASE_MOVED
+                    if act == AMOTION_EVENT_ACTION_DOWN or (act == AMOTION_EVENT_ACTION_POINTER_DOWN and pi == act_idx):
+                        phase = TOUCH_PHASE_BEGAN
+                    elif act == AMOTION_EVENT_ACTION_UP or (act == AMOTION_EVENT_ACTION_POINTER_UP and pi == act_idx):
+                        phase = TOUCH_PHASE_ENDED
+                    elif act == AMOTION_EVENT_ACTION_CANCEL:
+                        phase = TOUCH_PHASE_CANCELLED
+                    self.pending_touches.append(PendingTouchEvent(pid, phase, tx, ty, tp, tr))
+                handled = Int32(1)
+            elif ev_type == AINPUT_EVENT_TYPE_KEY and self.fn_ke_get_action != 0 and self.fn_ke_get_keycode != 0:
+                var kact = Pointer(to=self.fn_ke_get_action).unsafe_bitcast[MotionI32Fn]()[unsafe_offset=0](ev_ptr)
+                var kcode = Int(Pointer(to=self.fn_ke_get_keycode).unsafe_bitcast[MotionI32Fn]()[unsafe_offset=0](ev_ptr))
+                var flint_k = android_keycode_to_flint_key(kcode)
+                if flint_k >= 0:
+                    self.pending_keys.append(flint_k)
+                    self.pending_key_down.append(kact == AKEY_EVENT_ACTION_DOWN)
+                    handled = Int32(1)
+            if self.fn_iq_finish_event != 0:
+                Pointer(to=self.fn_iq_finish_event).unsafe_bitcast[FinishFn]()[unsafe_offset=0](
+                    self.input_queue_ptr, ev_ptr, handled
+                )
+
+    def _drain_ndk_sensors(mut self):
+        if self.sensor_queue_ptr == 0 or self.fn_sq_get_events == 0:
+            return
+        comptime GetSensorsFn = def(UInt64, Int, Int) thin abi("C") -> Int32
+        var buf = List[UInt8](length=ASENSOR_EVENT_BYTES * 8, fill=0)
+        var n = Int(Pointer(to=self.fn_sq_get_events).unsafe_bitcast[GetSensorsFn]()[unsafe_offset=0](
+            self.sensor_queue_ptr, Int(buf.unsafe_ptr()), 8
+        ))
+        for i in range(max(0, min(8, n))):
+            var base = i * ASENSOR_EVENT_BYTES
+            # `ASensorEvent` LP64 layout: version(0), sensor(4), type(8), reserved0(12), timestamp(16..23), data[0..2](24..35)
+            var stype = Int32(
+                UInt32(buf[base + 8])
+                | (UInt32(buf[base + 9]) << 8)
+                | (UInt32(buf[base + 10]) << 16)
+                | (UInt32(buf[base + 11]) << 24)
+            )
+            var ts = Int64(0)
+            for b in range(8):
+                ts |= Int64(buf[base + 16 + b]) << Int64(b * 8)
+            var x = _read_f32_le(buf, base + 24)
+            var y = _read_f32_le(buf, base + 28)
+            var z = _read_f32_le(buf, base + 32)
+            if stype == ASENSOR_TYPE_ACCELEROMETER:
+                self.last_accel_x = x
+                self.last_accel_y = y
+                self.last_accel_z = z
+                self.imu_timestamp_ns = ts
+                self.imu_dirty = True
+            elif stype == ASENSOR_TYPE_GYROSCOPE:
+                self.last_gyro_x = x
+                self.last_gyro_y = y
+                self.last_gyro_z = z
+                self.imu_timestamp_ns = ts
+                self.imu_dirty = True
+        _ = buf^
+
+    def poll_events(mut self, mut input: InputState):
+        if self.looper_ptr != 0 and self.fn_looper_poll_once != 0:
+            comptime PollOnceFn = def(Int32, Int, Int, Int) thin abi("C") -> Int32
+            for _ in range(8):
+                var ident = Pointer(to=self.fn_looper_poll_once).unsafe_bitcast[PollOnceFn]()[unsafe_offset=0](
+                    Int32(0), 0, 0, 0
+                )
+                if ident < 0:
+                    break
+                if ident == ALOOPER_IDENT_INPUT:
+                    self._drain_ndk_input_queue()
+                elif ident == ALOOPER_IDENT_SENSOR:
+                    self._drain_ndk_sensors()
+        else:
+            self._drain_ndk_input_queue()
+            self._drain_ndk_sensors()
+
+        for i in range(len(self.pending_touches)):
+            var te = self.pending_touches[i]
+            if te.phase == TOUCH_PHASE_BEGAN:
+                _ = input.touch_begin(te.touch_id, te.x, te.y, te.pressure, te.radius_px)
+            elif te.phase == TOUCH_PHASE_MOVED:
+                if not input.touch_move(te.touch_id, te.x, te.y, te.pressure, te.radius_px):
+                    _ = input.touch_begin(te.touch_id, te.x, te.y, te.pressure, te.radius_px)
+            elif te.phase == TOUCH_PHASE_ENDED:
+                _ = input.touch_end(te.touch_id, cancelled=False)
+            elif te.phase == TOUCH_PHASE_CANCELLED:
+                _ = input.touch_end(te.touch_id, cancelled=True)
+        self.pending_touches.clear()
+
+        for i in range(len(self.pending_keys)):
+            input.set_key(self.pending_keys[i], self.pending_key_down[i])
+        self.pending_keys.clear()
+        self.pending_key_down.clear()
+
+        if self.imu_dirty:
+            input.set_imu_sample(
+                self.last_gyro_x,
+                self.last_gyro_y,
+                self.last_gyro_z,
+                self.last_accel_x,
+                self.last_accel_y,
+                self.last_accel_z,
+                self.imu_timestamp_ns,
+            )
+            self.imu_dirty = False
+
+    def attach_vulkan(
+        mut self,
+        mut vk: VulkanGpu,
+        width: Int = 0,
+        height: Int = 0,
+        prefer_mailbox: Bool = True,
+        prefer_hdr10: Bool = False,
+    ) -> SwapchainHandle:
+        """Creates a `VK_KHR_android_surface` (`vkCreateAndroidSurfaceKHR`) and Vulkan swapchain for `ANativeWindow*`."""
+        if not self.contract.validate_surface_ready() or vk.device == 0 or not vk.has_swapchain:
+            self.last_error = "Android ANativeWindow or Vulkan device unavailable"
+            return SwapchainHandle()
+        var fn_create = vk.instance_call("vkCreateAndroidSurfaceKHR")
+        if fn_create == 0:
+            self.last_error = "vkCreateAndroidSurfaceKHR not available in Vulkan instance"
+            return SwapchainHandle()
+        vk.rewind()
+        var info = vk.scratch(32)
+        put32(info, VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR)
+        put64(info + 8, 0)
+        put32(info + 16, 0)
+        put64(info + 24, Int(self.contract.native_window_ptr))
+        var slot = vk.scratch(8)
+        if not vk.check(call4(fn_create, vk.instance, info, 0, slot), "vkCreateAndroidSurfaceKHR"):
+            self.last_error = vk.error
+            return SwapchainHandle()
+        vk.surface = get64(slot)
+        self.vk_surface = vk.surface
+        var supported = vk.scratch(8)
+        if not vk.check(
+            call4(vk.instance_call("vkGetPhysicalDeviceSurfaceSupportKHR"), vk.physical, Int(vk.family), vk.surface, supported),
+            "vkGetPhysicalDeviceSurfaceSupportKHR",
+        ):
+            self.last_error = vk.error
+            return SwapchainHandle()
+        if get32(supported) == 0:
+            self.last_error = "Vulkan queue cannot present to Android ANativeWindow"
+            return SwapchainHandle()
+        vk.rewind()
+        for _ in range(2):
+            vk.acquire_semaphores.append(vk.create_binary_semaphore())
+        var sw = width if width > 0 else self.width
+        var sh = height if height > 0 else self.height
+        if not vk.create_swapchain(sw, sh, prefer_mailbox=prefer_mailbox, prefer_hdr10=prefer_hdr10):
+            self.last_error = vk.error
+            return SwapchainHandle()
+        self.gpu_swapchain = UInt64(vk.swapchain)
+        self.width = vk.swapchain_width
+        self.height = vk.swapchain_height
+        return SwapchainHandle(
+            vk.surface,
+            vk.swapchain,
+            vk.swapchain_width,
+            vk.swapchain_height,
+            vk.swapchain_format,
+            vk.swapchain_color_space,
+            vk.swapchain_present_mode,
+            len(vk.images),
+            vk.is_hdr,
+        )
+
+    def detach_vulkan(mut self, mut vk: VulkanGpu) -> Bool:
+        vk.close_swapchain()
+        self.gpu_swapchain = 0
+        self.vk_surface = 0
+        return self.active()
+
+    def present_argb(mut self, pixels: List[UInt32], width: Int, height: Int):
+        """CPU software-present fallback via `ANativeWindow_lock` / `ANativeWindow_unlockAndPost`."""
+        if self.gpu_swapchain != 0 or width <= 0 or height <= 0 or len(pixels) < width * height:
+            return
+        if self.contract.native_window_ptr != 0 and self.fn_nw_lock != 0 and self.fn_nw_unlock_post != 0:
+            if self.fn_nw_set_geom != 0:
+                comptime SetGeomFn = def(UInt64, Int32, Int32, Int32) thin abi("C") -> Int32
+                _ = Pointer(to=self.fn_nw_set_geom).unsafe_bitcast[SetGeomFn]()[unsafe_offset=0](
+                    self.contract.native_window_ptr, Int32(width), Int32(height), WINDOW_FORMAT_RGBA_8888
+                )
+            var buf = List[UInt8](length=ANATIVE_WINDOW_BUFFER_BYTES, fill=0)
+            comptime LockFn = def(UInt64, Int, Int) thin abi("C") -> Int32
+            comptime UnlockFn = def(UInt64) thin abi("C") -> Int32
+            if Pointer(to=self.fn_nw_lock).unsafe_bitcast[LockFn]()[unsafe_offset=0](
+                self.contract.native_window_ptr, Int(buf.unsafe_ptr()), 0
+            ) == 0:
+                var bw = Int(UInt32(buf[0]) | (UInt32(buf[1]) << 8) | (UInt32(buf[2]) << 16) | (UInt32(buf[3]) << 24))
+                var bh = Int(UInt32(buf[4]) | (UInt32(buf[5]) << 8) | (UInt32(buf[6]) << 16) | (UInt32(buf[7]) << 24))
+                var stride = Int(UInt32(buf[8]) | (UInt32(buf[9]) << 8) | (UInt32(buf[10]) << 16) | (UInt32(buf[11]) << 24))
+                var bits_addr = 0
+                for b in range(8):
+                    bits_addr |= Int(buf[16 + b]) << (b * 8)
+                if bits_addr != 0 and bw > 0 and bh > 0 and stride >= bw:
+                    var cw = min(width, bw)
+                    var ch = min(height, bh)
+                    for y in range(ch):
+                        for x in range(cw):
+                            var argb = pixels[y * width + x]
+                            var r = (argb >> 16) & 0xFF
+                            var g = (argb >> 8) & 0xFF
+                            var bl = argb & 0xFF
+                            var abgr = UInt32(0xFF000000) | (bl << 16) | (g << 8) | r
+                            Pointer[UInt32, origin=MutAnyOrigin](
+                                unsafe_from_address=bits_addr + (y * stride + x) * 4
+                            )[unsafe_offset=0] = abgr
+                _ = Pointer(to=self.fn_nw_unlock_post).unsafe_bitcast[UnlockFn]()[unsafe_offset=0](
+                    self.contract.native_window_ptr
+                )
+            _ = buf^
+        self.frames_presented += 1
+
+    def toggle_fullscreen(mut self):
+        """Android activities are always fullscreen/immersive."""
+        pass
+
+    def should_close(self) -> Bool:
+        return self.close_requested
+
+    def framebuffer_size(self) -> Tuple[Int, Int]:
+        return (max(1, self.width), max(1, self.height))
+
+    def content_scale(self) -> Float32:
+        return self.density_scale
+
+    def clipboard_get(mut self) -> String:
+        return self.clipboard_text
+
+    def clipboard_set(mut self, text: String):
+        self.clipboard_text = text
+
+    def poll_lifecycle_event(mut self) -> LifecycleEvent:
+        if len(self.lifecycle_queue) == 0:
+            return LifecycleEvent()
+        var ev = self.lifecycle_queue[0]
+        var next_q = List[LifecycleEvent](capacity=max(0, len(self.lifecycle_queue) - 1))
+        for i in range(1, len(self.lifecycle_queue)):
+            next_q.append(self.lifecycle_queue[i])
+        self.lifecycle_queue = next_q^
+        return ev
+
+    def safe_area_insets(self) -> SafeAreaInsets:
+        return self.safe_insets
+
+    def thermal_power_state(self) -> ThermalPowerState:
+        return self.thermal_state
+
+    def set_virtual_keyboard(mut self, visible: Bool, input_type: Int = VKB_TYPE_TEXT):
+        self.vkb.visible = visible
+        self.vkb.input_type = input_type
+        self.vkb.inset_height_px = Float32(self.height) * Float32(0.32) if visible else Float32(0.0)
+
+    def virtual_keyboard_visible(self) -> Bool:
+        return self.vkb.visible
+
+    def shutdown(mut self):
+        if self.sensor_queue_ptr != 0 and self.sensor_manager_ptr != 0 and self.fn_sm_destroy_queue != 0:
+            comptime DestroyQFn = def(UInt64, UInt64) thin abi("C") -> Int32
+            _ = Pointer(to=self.fn_sm_destroy_queue).unsafe_bitcast[DestroyQFn]()[unsafe_offset=0](
+                self.sensor_manager_ptr, self.sensor_queue_ptr
+            )
+            self.sensor_queue_ptr = 0
+        if self.input_queue_ptr != 0 and self.fn_iq_detach_looper != 0:
+            comptime DetachFn = def(UInt64) thin abi("C") -> None
+            Pointer(to=self.fn_iq_detach_looper).unsafe_bitcast[DetachFn]()[unsafe_offset=0](self.input_queue_ptr)
+            self.input_queue_ptr = 0
+        if self.lib_android != 0:
+            _ = dl_close(self.lib_android)
+            self.lib_android = 0
+        self.gpu_swapchain = 0
+        self.vk_surface = 0
+        self.initialized = False

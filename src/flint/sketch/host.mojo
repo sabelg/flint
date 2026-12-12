@@ -31,8 +31,12 @@ from flint.render.render_world import (
     RenderExtractor,
     RenderWorld,
     ScalableRenderer,
+    build_cloth_native_mesh,
+    build_rope_native_mesh,
 )
+from flint.physics.xpbd import ParticleChain, ParticleMesh
 from flint.render.shader_dsl import ShaderParamBlock
+from flint.render.sketch_effects import StylizedLookdevConfig
 from flint.render.stage_material import StageMaterial
 from flint.sketch._objects_bridge import SketchObjectsBridge, StageHit
 from flint.sketch._bridge import (
@@ -42,6 +46,8 @@ from flint.sketch._bridge import (
     GuestMaterialDesc,
     GuestMeshSpan,
     GuestStreamingStats,
+    GuestStylizedLookdevDesc,
+    GuestTurntableConfig,
     SKETCH_HOST_API_MAGIC,
     SKETCH_HOST_API_VERSION,
     SKETCH_HOST_BRIDGE_RES_ID,
@@ -52,6 +58,7 @@ from flint.sketch._bridge import (
 from flint.sketch._models import ModelPlayback
 from flint.sketch.camera import StageCamera
 from flint.sketch.stage import Stage3D, StageStateResource
+from flint.sketch.stage_capture import TurntableConfig
 
 
 @fieldwise_init
@@ -1670,6 +1677,253 @@ def _c_v6_clear_foliage_field(host_ctx: Int) abi("C") -> None:
     _ctx_ptr(host_ctx)[unsafe_offset=0].stage.clear_foliage_field()
 
 
+def _c_v6_resident_tile_uris(
+    host_ctx: Int, tileset_handle: Int, out_ptr: Pointer[UInt8, MutAnyOrigin], out_cap: Int
+) abi("C") -> Int:
+    var uris = _ctx_ptr(host_ctx)[unsafe_offset=0].stage.resident_tile_uris(tileset_handle)
+    var joined = String("")
+    for i in range(len(uris)):
+        if i > 0:
+            joined += "\n"
+        joined += uris[i]
+    var b = joined.as_bytes()
+    if Int(out_ptr) == 0 or out_cap <= 0:
+        return len(b)
+    var n = min(len(b), out_cap)
+    for i in range(n):
+        out_ptr[unsafe_offset=i] = b[i]
+    return n
+
+
+def _c_v6_add_splat_mesh(
+    host_ctx: Int,
+    mesh_span_ptr: Pointer[GuestMeshSpan, MutAnyOrigin],
+    splat_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    splat_len: Int,
+    mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
+    pos: Vec3,
+    rot_deg: Vec3,
+    scale: Vec3,
+    parent: Int,
+    cast_shadows: Int32,
+    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_len: Int,
+) abi("C") -> Int:
+    if host_ctx == 0:
+        return -1
+    var mesh = _mesh_from_span(mesh_span_ptr)
+    var mat = _mat_from_desc(mat_desc_ptr)
+    var splats = List[UInt32](capacity=max(0, splat_len))
+    if Int(splat_ptr) != 0 and splat_len > 0:
+        for i in range(splat_len):
+            splats.append(splat_ptr[unsafe_offset=i])
+    var name = _read_c_str(name_ptr, name_len)
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_splat_mesh(
+        mesh,
+        splats,
+        mat,
+        pos=pos,
+        rot_deg=rot_deg,
+        scale=scale,
+        parent=parent,
+        cast_shadows=(cast_shadows != 0),
+        name=name,
+    )
+
+
+def _c_v6_set_stylized_lookdev(
+    host_ctx: Int,
+    desc_ptr: Pointer[GuestStylizedLookdevDesc, ImmutAnyOrigin],
+    lut_preset_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    lut_preset_len: Int,
+) abi("C") -> None:
+    if host_ctx == 0 or Int(desc_ptr) == 0:
+        return
+    var d = desc_ptr[unsafe_offset=0]
+    var cfg = StylizedLookdevConfig()
+    cfg.flags = d.flags
+    cfg.ink_color = d.ink_color
+    cfg.ink_thickness_px = d.ink_thickness_px
+    cfg.ink_depth_thresh = d.ink_depth_thresh
+    cfg.ink_normal_thresh = d.ink_normal_thresh
+    cfg.ink_strength = d.ink_strength
+    cfg.ink_use_visbuffer_id = d.ink_use_visbuffer_id != 0
+    cfg.kuwahara_radius_px = d.kuwahara_radius_px
+    cfg.kuwahara_anisotropy = d.kuwahara_anisotropy
+    cfg.kuwahara_sharpness = d.kuwahara_sharpness
+    cfg.kuwahara_strength = d.kuwahara_strength
+    cfg.hatch_density = d.hatch_density
+    cfg.hatch_strength = d.hatch_strength
+    cfg.halftone_dot_scale = d.halftone_dot_scale
+    cfg.halftone_strength = d.halftone_strength
+    cfg.paper_tint = d.paper_tint
+    cfg.lut_slot = d.lut_slot
+    cfg.lut_intensity = d.lut_intensity
+    cfg.lut_preset = _read_c_str(lut_preset_ptr, lut_preset_len)
+    _ctx_ptr(host_ctx)[unsafe_offset=0].stage.set_stylized_lookdev(cfg)
+
+
+def _c_v6_capture_turntable_gif(
+    host_ctx: Int,
+    gif_path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    gif_path_len: Int,
+    cfg_ptr: Pointer[GuestTurntableConfig, ImmutAnyOrigin],
+    out_dir_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    out_dir_len: Int,
+) abi("C") -> Int32:
+    if host_ctx == 0 or Int(cfg_ptr) == 0:
+        return Int32(0)
+    var gif_path = _read_c_str(gif_path_ptr, gif_path_len)
+    var out_dir = _read_c_str(out_dir_ptr, out_dir_len)
+    var g = cfg_ptr[unsafe_offset=0]
+    var cfg = TurntableConfig(
+        frame_count=g.frame_count,
+        fps=g.fps,
+        target=g.target,
+        radius=g.radius,
+        elevation_rad=g.elevation_rad,
+        start_yaw_rad=g.start_yaw_rad,
+        sweep_rad=g.sweep_rad,
+        fov_deg=g.fov_deg,
+        near_z=g.near_z,
+        far_z=g.far_z,
+        exposure=g.exposure,
+        step_dt=g.step_dt,
+    )
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.capture_turntable_gif(
+        gif_path, cfg=cfg, out_dir=out_dir
+    ) else Int32(0)
+
+
+def _reconstruct_particle_mesh(
+    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
+    pos_len: Int,
+    link_a_ptr: Pointer[Int, ImmutAnyOrigin],
+    link_b_ptr: Pointer[Int, ImmutAnyOrigin],
+    link_len: Int,
+) -> ParticleMesh:
+    var pm = ParticleMesh()
+    if Int(pos_ptr) != 0 and pos_len > 0:
+        for i in range(pos_len):
+            var p = pos_ptr[unsafe_offset=i]
+            pm.position.append(p)
+            pm.previous.append(p)
+            pm.velocity.append(Vec3(0.0, 0.0, 0.0))
+            pm.inv_mass.append(Float32(1.0))
+            pm.radius.append(Float32(0.0))
+            pm.floor.append(Float32(-1.0e9))
+            pm.target.append(p)
+            pm.power.append(Float32(0.0))
+            pm.accel.append(Vec3(0.0, 0.0, 0.0))
+    if Int(link_a_ptr) != 0 and Int(link_b_ptr) != 0 and link_len > 0:
+        for i in range(link_len):
+            pm.link_a.append(link_a_ptr[unsafe_offset=i])
+            pm.link_b.append(link_b_ptr[unsafe_offset=i])
+    return pm^
+
+
+def _c_v6_add_xpbd_cloth(
+    host_ctx: Int,
+    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
+    pos_len: Int,
+    link_a_ptr: Pointer[Int, ImmutAnyOrigin],
+    link_b_ptr: Pointer[Int, ImmutAnyOrigin],
+    link_len: Int,
+    grid_cols: Int,
+    grid_rows: Int,
+    mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
+    parent: Int,
+    cast_shadows: Int32,
+    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_len: Int,
+) abi("C") -> Int:
+    if host_ctx == 0 or pos_len < 3:
+        return -1
+    var pm = _reconstruct_particle_mesh(pos_ptr, pos_len, link_a_ptr, link_b_ptr, link_len)
+    var nm = build_cloth_native_mesh(pm, grid_cols, grid_rows)
+    if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
+        return -1
+    var mat = _mat_from_desc(mat_desc_ptr)
+    var name = _read_c_str(name_ptr, name_len)
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add(
+        nm, mat, parent=parent, cast_shadows=(cast_shadows != 0), name=name
+    )
+
+
+def _c_v6_update_xpbd_cloth(
+    host_ctx: Int,
+    handle: Int,
+    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
+    pos_len: Int,
+    link_a_ptr: Pointer[Int, ImmutAnyOrigin],
+    link_b_ptr: Pointer[Int, ImmutAnyOrigin],
+    link_len: Int,
+    grid_cols: Int,
+    grid_rows: Int,
+) abi("C") -> Int32:
+    if host_ctx == 0 or pos_len < 3:
+        return Int32(0)
+    var pm = _reconstruct_particle_mesh(pos_ptr, pos_len, link_a_ptr, link_b_ptr, link_len)
+    var nm = build_cloth_native_mesh(pm, grid_cols, grid_rows)
+    if nm.vertex_count() < 3:
+        return Int32(0)
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_geometry(handle, nm) else Int32(0)
+
+
+def _reconstruct_particle_chain(pos_ptr: Pointer[Vec3, ImmutAnyOrigin], pos_len: Int) -> ParticleChain:
+    var pc = ParticleChain()
+    if Int(pos_ptr) != 0 and pos_len > 0:
+        for i in range(pos_len):
+            var p = pos_ptr[unsafe_offset=i]
+            pc.position.append(p)
+            pc.previous.append(p)
+            pc.velocity.append(Vec3(0.0, 0.0, 0.0))
+            pc.inv_mass.append(Float32(1.0))
+    return pc^
+
+
+def _c_v6_add_xpbd_rope(
+    host_ctx: Int,
+    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
+    pos_len: Int,
+    visual_radius: Float32,
+    mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
+    sides: Int,
+    parent: Int,
+    cast_shadows: Int32,
+    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_len: Int,
+) abi("C") -> Int:
+    if host_ctx == 0 or pos_len < 2:
+        return -1
+    var pc = _reconstruct_particle_chain(pos_ptr, pos_len)
+    var nm = build_rope_native_mesh(pc, visual_radius, sides)
+    if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
+        return -1
+    var mat = _mat_from_desc(mat_desc_ptr)
+    var name = _read_c_str(name_ptr, name_len)
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add(
+        nm, mat, parent=parent, cast_shadows=(cast_shadows != 0), name=name
+    )
+
+
+def _c_v6_update_xpbd_rope(
+    host_ctx: Int,
+    handle: Int,
+    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
+    pos_len: Int,
+    visual_radius: Float32,
+    sides: Int,
+) abi("C") -> Int32:
+    if host_ctx == 0 or pos_len < 2:
+        return Int32(0)
+    var pc = _reconstruct_particle_chain(pos_ptr, pos_len)
+    var nm = build_rope_native_mesh(pc, visual_radius, sides)
+    if nm.vertex_count() < 3:
+        return Int32(0)
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_geometry(handle, nm) else Int32(0)
+
+
 def _build_v6_ext() -> SketchHostBridgeV6Ext:
     return SketchHostBridgeV6Ext(
         set_hdri=_c_v6_set_hdri,
@@ -1680,6 +1934,7 @@ def _build_v6_ext() -> SketchHostBridgeV6Ext:
         streaming_stats=_c_v6_streaming_stats,
         streaming_loaded_mesh_ids=_c_v6_streaming_loaded_mesh_ids,
         resident_cluster_ids=_c_v6_resident_cluster_ids,
+        resident_tile_uris=_c_v6_resident_tile_uris,
         clear=_c_v6_clear,
         set_cdl_grade=_c_v6_set_cdl_grade,
         set_lut3d_preset=_c_v6_set_lut3d_preset,
@@ -1692,6 +1947,13 @@ def _build_v6_ext() -> SketchHostBridgeV6Ext:
         hotswap_surface_shader_spirv=_c_v6_hotswap_surface_shader_spirv,
         set_surface_shader_params_by_id=_c_v6_set_surface_shader_params_by_id,
         clear_foliage_field=_c_v6_clear_foliage_field,
+        add_splat_mesh=_c_v6_add_splat_mesh,
+        set_stylized_lookdev=_c_v6_set_stylized_lookdev,
+        capture_turntable_gif=_c_v6_capture_turntable_gif,
+        add_xpbd_cloth=_c_v6_add_xpbd_cloth,
+        update_xpbd_cloth=_c_v6_update_xpbd_cloth,
+        add_xpbd_rope=_c_v6_add_xpbd_rope,
+        update_xpbd_rope=_c_v6_update_xpbd_rope,
     )
 # END GENERATED SKETCH BRIDGE V6
 

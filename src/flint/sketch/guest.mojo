@@ -43,9 +43,21 @@ from flint.render.shader_transpile import emit_image_effect_glsl_es300, emit_ima
 from flint.render.sketch_effects import (
     ImageEffectFn,
     ImageEffectInputs,
+    StylizedLookdevConfig,
     compile_image_effect,
     compile_image_effect_ir,
 )
+from flint.physics.plugin import ClothMeshComponent, RopeChainComponent
+from flint.procedural.grammar_wfc import (
+    WfcGrid3D,
+    WfcSolveResult,
+    build_wfc_settlement_mesh,
+    build_wfc_settlement_mesh_on_terrain,
+)
+from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
+from flint.procedural.terrain_graph import TerrainField
+from flint.procedural.weathering import WeatheringConfig, analyze_mesh_weathering
+from flint.procedural.world_recipe import WorldRecipeGraph, WorldRecipeOutput
 from flint.render.aaa_3dgs import GaussianSplat3D, pack_3dgs_splats_flat
 from flint.app.hot_reload import FLINT_PLUGIN_API_VERSION, FlintPluginApiV2
 from flint.sketch._objects_bridge import StageHit
@@ -56,12 +68,16 @@ from flint.sketch._bridge import (
     GuestMaterialDesc,
     GuestMeshSpan,
     GuestStreamingStats,
+    GuestStylizedLookdevDesc,
+    GuestTurntableConfig,
     SKETCH_HOST_BRIDGE_RES_ID,
     SketchHostBridge,
     SketchHostBridgeV6Ext,
     compute_sketch_abi_layout_hash,
     validate_plugin_api_v2,
 )
+
+comptime TurntableConfig = GuestTurntableConfig
 from flint.sketch.geometry import line_geometry, point_geometry
 from flint.sketch._scatter_sampler import ScatterPlacement, sample_surface_scatter
 
@@ -1902,6 +1918,380 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     def clear_foliage_field(mut self):
         if self._valid():
             self._bridge()[unsafe_offset=0].v6_ext.clear_foliage_field(self._host_ctx)
+
+    def resident_tile_uris(self, tileset_handle: Int) -> List[String]:
+        var out = List[String]()
+        if not self._valid():
+            return out^
+        var buf = List[UInt8](length=32768, fill=0)
+        var n = self._bridge()[unsafe_offset=0].v6_ext.resident_tile_uris(
+            self._host_ctx,
+            tileset_handle,
+            Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr())),
+            len(buf),
+        )
+        keep(buf)
+        if n <= 0:
+            return out^
+        var lim = min(n, len(buf))
+        var cur = List[UInt8]()
+        for i in range(lim):
+            if buf[i] == UInt8(10):
+                if len(cur) > 0:
+                    out.append(String(unsafe_from_utf8=cur))
+                    cur.clear()
+            else:
+                cur.append(buf[i])
+        if len(cur) > 0:
+            out.append(String(unsafe_from_utf8=cur))
+        return out^
+
+    def add_splat_mesh(
+        mut self,
+        mesh: NativeMesh,
+        splat_weights_u24: List[UInt32],
+        mat: StageMaterial,
+        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
+        rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
+        scale: Vec3 = Vec3(1.0, 1.0, 1.0),
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "splat_mesh",
+    ) -> Int:
+        if not self._valid():
+            return -1
+        var mspan = GuestMeshSpan()
+        _fill_mesh_span(mesh, mspan)
+        var mdesc = GuestMaterialDesc()
+        _fill_mat_desc(mat, mdesc)
+        var sp = _str_span(name)
+        var splat_ptr = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(splat_weights_u24.unsafe_ptr()) if len(splat_weights_u24) > 0 else 0
+        )
+        var h = self._bridge()[unsafe_offset=0].v6_ext.add_splat_mesh(
+            self._host_ctx,
+            Pointer(to=mspan).unsafe_origin_cast[MutAnyOrigin](),
+            splat_ptr,
+            len(splat_weights_u24),
+            Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
+            pos,
+            rot_deg,
+            scale,
+            parent,
+            Int32(1) if cast_shadows else Int32(0),
+            sp[0],
+            sp[1],
+        )
+        keep(mspan)
+        keep(mdesc)
+        keep(mesh)
+        keep(splat_weights_u24)
+        keep(mat)
+        keep(name)
+        return h
+
+    def set_stylized_lookdev(mut self, cfg: StylizedLookdevConfig):
+        if not self._valid():
+            return
+        var desc = GuestStylizedLookdevDesc(
+            flags=cfg.flags,
+            ink_color=cfg.ink_color,
+            ink_thickness_px=cfg.ink_thickness_px,
+            ink_depth_thresh=cfg.ink_depth_thresh,
+            ink_normal_thresh=cfg.ink_normal_thresh,
+            ink_strength=cfg.ink_strength,
+            ink_use_visbuffer_id=Int32(1) if cfg.ink_use_visbuffer_id else Int32(0),
+            kuwahara_radius_px=cfg.kuwahara_radius_px,
+            kuwahara_anisotropy=cfg.kuwahara_anisotropy,
+            kuwahara_sharpness=cfg.kuwahara_sharpness,
+            kuwahara_strength=cfg.kuwahara_strength,
+            hatch_density=cfg.hatch_density,
+            hatch_strength=cfg.hatch_strength,
+            halftone_dot_scale=cfg.halftone_dot_scale,
+            halftone_strength=cfg.halftone_strength,
+            paper_tint=cfg.paper_tint,
+            lut_slot=cfg.lut_slot,
+            lut_intensity=cfg.lut_intensity,
+        )
+        var sp = _str_span(cfg.lut_preset)
+        self._bridge()[unsafe_offset=0].v6_ext.set_stylized_lookdev(
+            self._host_ctx,
+            Pointer[GuestStylizedLookdevDesc, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=desc))),
+            sp[0],
+            sp[1],
+        )
+        keep(desc)
+        keep(cfg)
+
+    def capture_turntable_gif(
+        mut self,
+        gif_path: String,
+        cfg: TurntableConfig = TurntableConfig.default(),
+        out_dir: String = "",
+    ) -> Bool:
+        if not self._valid():
+            return False
+        var gsp = _str_span(gif_path)
+        var osp = _str_span(out_dir)
+        var cfg_local = cfg
+        var ok = (
+            self._bridge()[unsafe_offset=0].v6_ext.capture_turntable_gif(
+                self._host_ctx,
+                gsp[0],
+                gsp[1],
+                Pointer[GuestTurntableConfig, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=cfg_local))),
+                osp[0],
+                osp[1],
+            )
+            != 0
+        )
+        keep(cfg_local)
+        keep(gif_path)
+        keep(out_dir)
+        return ok
+
+    def add_sdf(
+        mut self,
+        graph: SdfGraph,
+        cfg: SdfDcConfig,
+        mat: StageMaterial,
+        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
+        rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
+        scale: Vec3 = Vec3(1.0, 1.0, 1.0),
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "sdf_mesh",
+        apply_weathering: Bool = False,
+        weathering_cfg: WeatheringConfig = WeatheringConfig.default(),
+    ) -> Int:
+        var mesh = contour_sdf(graph, cfg)
+        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
+            return -1
+        if apply_weathering:
+            var analysis = analyze_mesh_weathering(mesh, weathering_cfg)
+            var splats = analysis.to_splat_weights_u24()
+            return self.add_splat_mesh(
+                mesh,
+                splats,
+                mat,
+                pos=pos,
+                rot_deg=rot_deg,
+                scale=scale,
+                parent=parent,
+                cast_shadows=cast_shadows,
+                name=name,
+            )
+        return self.add(
+            mesh, mat, pos=pos, rot_deg=rot_deg, scale=scale, parent=parent, cast_shadows=cast_shadows, name=name
+        )
+
+    def add_terrain_field(
+        mut self,
+        tf: TerrainField,
+        mat: StageMaterial,
+        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
+        name: String = "terrain_field",
+    ) -> Int:
+        var mesh = tf.to_native_mesh()
+        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
+            return -1
+        return self.add_splat_mesh(mesh, tf.splat_u24, mat, pos=pos, name=name)
+
+    def add_wfc_settlement(
+        mut self,
+        grid: WfcGrid3D,
+        res: WfcSolveResult,
+        mat: StageMaterial,
+        origin: Vec3 = Vec3(),
+        cell_size: Float32 = 6.0,
+        story_height: Float32 = 4.0,
+        name: String = "wfc_settlement",
+    ) -> Int:
+        var mesh = build_wfc_settlement_mesh(grid, res, origin, cell_size, story_height)
+        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
+            return -1
+        var w_an = analyze_mesh_weathering(mesh, WeatheringConfig.default(origin.y))
+        return self.add_splat_mesh(mesh, w_an.to_splat_weights_u24(), mat, name=name)
+
+    def add_wfc_settlement_on_terrain(
+        mut self,
+        grid: WfcGrid3D,
+        res: WfcSolveResult,
+        terrain: TerrainField,
+        mat: StageMaterial,
+        origin: Vec3 = Vec3(),
+        cell_size: Float32 = 6.0,
+        story_height: Float32 = 4.0,
+        max_slope: Float32 = 0.72,
+        name: String = "wfc_settlement",
+    ) -> Int:
+        var mesh = build_wfc_settlement_mesh_on_terrain(
+            grid, res, terrain, origin, cell_size, story_height, max_slope
+        )
+        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
+            return -1
+        var w_an = analyze_mesh_weathering(mesh, WeatheringConfig.default(origin.y))
+        return self.add_splat_mesh(mesh, w_an.to_splat_weights_u24(), mat, name=name)
+
+    def add_world_recipe(
+        mut self,
+        mut recipe: WorldRecipeGraph,
+        terrain_mat: StageMaterial,
+        road_mat: StageMaterial,
+        river_mat: StageMaterial,
+        bridge_mat: StageMaterial,
+        settlement_mat: StageMaterial,
+        sdf_mat: StageMaterial,
+        sdf_pos: Vec3 = Vec3(),
+    ) -> WorldRecipeOutput:
+        var out = recipe.evaluate()
+        if out.terrain_mesh.vertex_count() >= 3 and out.terrain_mesh.triangle_count() > 0:
+            if len(out.terrain_splats) == out.terrain_mesh.vertex_count():
+                _ = self.add_splat_mesh(out.terrain_mesh, out.terrain_splats, terrain_mat, name="recipe_terrain")
+            else:
+                _ = self.add(out.terrain_mesh, terrain_mat, name="recipe_terrain")
+        if out.road_mesh.vertex_count() >= 3 and out.road_mesh.triangle_count() > 0:
+            _ = self.add(out.road_mesh, road_mat, name="recipe_road")
+        if out.river_mesh.vertex_count() >= 3 and out.river_mesh.triangle_count() > 0:
+            _ = self.add(out.river_mesh, river_mat, name="recipe_river")
+        if out.bridge_mesh.vertex_count() >= 3 and out.bridge_mesh.triangle_count() > 0:
+            _ = self.add(out.bridge_mesh, bridge_mat, name="recipe_bridge")
+        if out.settlement_mesh.vertex_count() >= 3 and out.settlement_mesh.triangle_count() > 0:
+            if len(out.settlement_splats) == out.settlement_mesh.vertex_count():
+                _ = self.add_splat_mesh(
+                    out.settlement_mesh, out.settlement_splats, settlement_mat, name="recipe_settlement"
+                )
+            else:
+                _ = self.add(out.settlement_mesh, settlement_mat, name="recipe_settlement")
+        if out.sdf_prop_mesh.vertex_count() >= 3 and out.sdf_prop_mesh.triangle_count() > 0:
+            if len(out.sdf_splats) == out.sdf_prop_mesh.vertex_count():
+                _ = self.add_splat_mesh(
+                    out.sdf_prop_mesh, out.sdf_splats, sdf_mat, pos=sdf_pos, name="recipe_sdf_prop"
+                )
+            else:
+                _ = self.add(out.sdf_prop_mesh, sdf_mat, pos=sdf_pos, name="recipe_sdf_prop")
+        return out^
+
+    def add_xpbd_cloth(
+        mut self,
+        cloth: ClothMeshComponent,
+        mat: StageMaterial,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "xpbd_cloth",
+    ) -> Int:
+        if not self._valid() or len(cloth.mesh.position) < 3:
+            return -1
+        var mdesc = GuestMaterialDesc()
+        _fill_mat_desc(mat, mdesc)
+        var sp = _str_span(name)
+        var pos_ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=Int(cloth.mesh.position.unsafe_ptr()))
+        var n_links = min(len(cloth.mesh.link_a), len(cloth.mesh.link_b))
+        var la_ptr = Pointer[Int, ImmutAnyOrigin](
+            unsafe_from_address=Int(cloth.mesh.link_a.unsafe_ptr()) if n_links > 0 else 0
+        )
+        var lb_ptr = Pointer[Int, ImmutAnyOrigin](
+            unsafe_from_address=Int(cloth.mesh.link_b.unsafe_ptr()) if n_links > 0 else 0
+        )
+        var h = self._bridge()[unsafe_offset=0].v6_ext.add_xpbd_cloth(
+            self._host_ctx,
+            pos_ptr,
+            len(cloth.mesh.position),
+            la_ptr,
+            lb_ptr,
+            n_links,
+            cloth.grid_cols,
+            cloth.grid_rows,
+            Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
+            parent,
+            Int32(1) if cast_shadows else Int32(0),
+            sp[0],
+            sp[1],
+        )
+        keep(mdesc)
+        keep(cloth)
+        keep(mat)
+        keep(name)
+        return h
+
+    def update_xpbd_cloth(mut self, handle: Int, cloth: ClothMeshComponent) -> Bool:
+        if not self._valid() or len(cloth.mesh.position) < 3:
+            return False
+        var pos_ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=Int(cloth.mesh.position.unsafe_ptr()))
+        var n_links = min(len(cloth.mesh.link_a), len(cloth.mesh.link_b))
+        var la_ptr = Pointer[Int, ImmutAnyOrigin](
+            unsafe_from_address=Int(cloth.mesh.link_a.unsafe_ptr()) if n_links > 0 else 0
+        )
+        var lb_ptr = Pointer[Int, ImmutAnyOrigin](
+            unsafe_from_address=Int(cloth.mesh.link_b.unsafe_ptr()) if n_links > 0 else 0
+        )
+        var ok = (
+            self._bridge()[unsafe_offset=0].v6_ext.update_xpbd_cloth(
+                self._host_ctx,
+                handle,
+                pos_ptr,
+                len(cloth.mesh.position),
+                la_ptr,
+                lb_ptr,
+                n_links,
+                cloth.grid_cols,
+                cloth.grid_rows,
+            )
+            != 0
+        )
+        keep(cloth)
+        return ok
+
+    def add_xpbd_rope(
+        mut self,
+        rope: RopeChainComponent,
+        mat: StageMaterial,
+        sides: Int = 6,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "xpbd_rope",
+    ) -> Int:
+        if not self._valid() or len(rope.chain.position) < 2:
+            return -1
+        var mdesc = GuestMaterialDesc()
+        _fill_mat_desc(mat, mdesc)
+        var sp = _str_span(name)
+        var pos_ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=Int(rope.chain.position.unsafe_ptr()))
+        var h = self._bridge()[unsafe_offset=0].v6_ext.add_xpbd_rope(
+            self._host_ctx,
+            pos_ptr,
+            len(rope.chain.position),
+            rope.visual_radius,
+            Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
+            sides,
+            parent,
+            Int32(1) if cast_shadows else Int32(0),
+            sp[0],
+            sp[1],
+        )
+        keep(mdesc)
+        keep(rope)
+        keep(mat)
+        keep(name)
+        return h
+
+    def update_xpbd_rope(mut self, handle: Int, rope: RopeChainComponent, sides: Int = 6) -> Bool:
+        if not self._valid() or len(rope.chain.position) < 2:
+            return False
+        var pos_ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=Int(rope.chain.position.unsafe_ptr()))
+        var ok = (
+            self._bridge()[unsafe_offset=0].v6_ext.update_xpbd_rope(
+                self._host_ctx,
+                handle,
+                pos_ptr,
+                len(rope.chain.position),
+                rope.visual_radius,
+                sides,
+            )
+            != 0
+        )
+        keep(rope)
+        return ok
     # END GENERATED SKETCH BRIDGE V6
 
 

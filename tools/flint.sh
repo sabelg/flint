@@ -184,9 +184,36 @@ validate_project_flint_version() {
     return 0
 }
 
+_flint_has_mojopkgs() {
+    [[ -d "${ROOT}/build/pkgs" ]] || return 1
+    compgen -G "${ROOT}/build/pkgs/flint/*.mojoc" >/dev/null 2>&1 \
+        || compgen -G "${ROOT}/build/pkgs/flint/*.mojopkg" >/dev/null 2>&1 \
+        || compgen -G "${ROOT}/build/pkgs/*.mojoc" >/dev/null 2>&1 \
+        || compgen -G "${ROOT}/build/pkgs/*.mojopkg" >/dev/null 2>&1
+}
+
+_flint_effective_use_mojopkg() {
+    local want="${FLINT_USE_MOJOPKG:-1}"
+    if [[ "$want" == "1" ]] && _flint_has_mojopkgs; then
+        printf '1'
+    else
+        printf '0'
+    fi
+}
+
+_flint_gc_linker_flag() {
+    if [[ "$(uname -s 2>/dev/null || echo Linux)" == "Darwin" ]]; then
+        printf '%s' "-dead_strip"
+    else
+        printf '%s' "--gc-sections"
+    fi
+}
+
 compute_opt_tag() {
     local opt="${1:--O3}"
-    local opt_tag="${opt}|relinc_v2|werror=${FLINT_WERROR:-1}|fp=${FLINT_DETERMINISTIC_FP:-1}|strip=${FLINT_STRIP_SOURCE_PATHS:-0}|mojopkg=${FLINT_USE_MOJOPKG:-0}|gc=${FLINT_GC_SECTIONS:-0}"
+    local eff_pkg
+    eff_pkg="$(_flint_effective_use_mojopkg)"
+    local opt_tag="${opt}|relinc_v2|werror=${FLINT_WERROR:-1}|fp=${FLINT_DETERMINISTIC_FP:-1}|strip=${FLINT_STRIP_SOURCE_PATHS:-0}|mojopkg=${eff_pkg}|gc=${FLINT_GC_SECTIONS:-1}"
     [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || opt_tag+="|lines=1"
     # Exclude build_stamp.mojo by default so regenerating build provenance does not bust every cached binary.
     if [[ "${FLINT_STAMP_IN_OPT_TAG:-0}" == "1" ]]; then
@@ -297,17 +324,8 @@ compile_mojo() {
         werror_args=("--Werror")
     fi
     local inc_args=()
-    if [[ "${FLINT_USE_MOJOPKG:-0}" == "1" && -d "${ROOT}/build/pkgs" ]]; then
-        local has_pkg=0
-        if compgen -G "${ROOT}/build/pkgs/flint/*.mojoc" >/dev/null 2>&1 \
-            || compgen -G "${ROOT}/build/pkgs/flint/*.mojopkg" >/dev/null 2>&1 \
-            || compgen -G "${ROOT}/build/pkgs/*.mojoc" >/dev/null 2>&1 \
-            || compgen -G "${ROOT}/build/pkgs/*.mojopkg" >/dev/null 2>&1; then
-            has_pkg=1
-        fi
-        if [[ "$has_pkg" -eq 1 ]]; then
-            inc_args+=("-I" "build/pkgs")
-        fi
+    if [[ "$(_flint_effective_use_mojopkg)" == "1" ]]; then
+        inc_args+=("-I" "build/pkgs")
     fi
     inc_args+=("-I" "src")
     if [[ "$extra_inc" == "__DEFAULT_TESTS__" ]]; then
@@ -346,8 +364,8 @@ compile_mojo() {
     local debug_args=()
     [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || debug_args=(-g1)
     local linker_args=()
-    if [[ "${FLINT_GC_SECTIONS:-0}" == "1" ]]; then
-        linker_args+=("-Xlinker" "--gc-sections")
+    if [[ "${FLINT_GC_SECTIONS:-1}" == "1" ]]; then
+        linker_args+=("-Xlinker" "$(_flint_gc_linker_flag)")
     fi
     if ! "$MOJO_BIN" build "$build_src" "${debug_args[@]}" -o "$tmp" "${inc_args[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}" "${linker_args[@]}"; then
         rm -rf "$stage_dir"
@@ -2275,7 +2293,7 @@ cmd_package() {
         [[ "$opt" =~ ^-O[0-3]$ && "$loose" =~ ^(true|false)$ ]] || { echo "Invalid optimization or loose_assets in $profile" >&2; return 1; }
         [[ "$loose" == false ]] || loose_assets=1
         case "$platform" in
-            linux|windows-wsl2) ;;
+            linux|windows-wsl2|windows|macos) ;;
             *) echo "Unsupported build platform: $platform" >&2; return 1 ;;
         esac
         [[ -z "$target" ]] || { echo "Project profiles use the project entry" >&2; return 1; }
@@ -2617,7 +2635,44 @@ ${pack_export}
 exec "\${HERE}/bin/${proj_name}" "\$@"
 EOF
     chmod 0755 "${out_dir}/run.sh"
-    if [[ "$platform" == windows-wsl2 ]]; then
+    if [[ "$platform" == windows ]]; then
+        local win_exe="${out_dir}/bin/${proj_name}.exe"
+        if [[ -f "${out_dir}/bin/${proj_name}" && ! -f "$win_exe" ]]; then
+            mv -f "${out_dir}/bin/${proj_name}" "$win_exe"
+        fi
+        cat > "${out_dir}/run.bat" <<EOF
+@echo off
+setlocal
+"%~dp0bin\\${proj_name}.exe" %*
+EOF
+        echo "[Flint Package] Packaged native Windows bundle (${win_exe}, run.bat)."
+    elif [[ "$platform" == macos ]]; then
+        local app_bundle="${out_dir}/${proj_name}.app"
+        mkdir -p "${app_bundle}/Contents/MacOS" "${app_bundle}/Contents/Frameworks" "${app_bundle}/Contents/Resources"
+        if [[ -f "${out_dir}/bin/${proj_name}" ]]; then
+            cp -f "${out_dir}/bin/${proj_name}" "${app_bundle}/Contents/MacOS/${proj_name}"
+            chmod 0755 "${app_bundle}/Contents/MacOS/${proj_name}"
+        fi
+        if [[ -d "${out_dir}/lib" ]]; then
+            cp -a "${out_dir}/lib/." "${app_bundle}/Contents/Frameworks/" 2>/dev/null || true
+        fi
+        if [[ -f "${out_dir}/${pack_output_name}" ]]; then
+            cp -f "${out_dir}/${pack_output_name}" "${app_bundle}/Contents/Resources/${pack_output_name}"
+        fi
+        cat > "${app_bundle}/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>${proj_name}</string>
+  <key>CFBundleIdentifier</key><string>com.flint.${proj_name}</string>
+  <key>CFBundleVersion</key><string>${proj_version}</string>
+  <key>CFBundleExecutable</key><string>${proj_name}</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+EOF
+        echo "[Flint Package] Packaged native macOS .app bundle (${app_bundle})."
+    elif [[ "$platform" == windows-wsl2 ]]; then
         # Rebuild on a differently architected Windows PC using the same sources and lockfile.
         local kit
         kit="$(mktemp -d -- "$out_dir/.wsl-source.XXXXXX")"
@@ -2685,8 +2740,10 @@ WSL_README
     local mojo_ver
     mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo "1.2.0")"
     local bin_sha="unknown"
-    if command -v sha256sum >/dev/null 2>&1; then
-        bin_sha="$(sha256sum "${out_dir}/bin/${proj_name}" | awk '{print $1}')"
+    local sha_target="${out_dir}/bin/${proj_name}"
+    [[ -f "${out_dir}/bin/${proj_name}.exe" ]] && sha_target="${out_dir}/bin/${proj_name}.exe"
+    if command -v sha256sum >/dev/null 2>&1 && [[ -f "$sha_target" ]]; then
+        bin_sha="$(sha256sum "$sha_target" | awk '{print $1}')"
     fi
     local engine_revision game_revision="none" pack_sha="none" engine_lock_sha="unavailable"
     local engine_dirty="unknown" game_dirty="unknown"
@@ -2894,10 +2951,18 @@ cmd_gameplay_so() {
     if [[ "$eff_werror" != "0" ]]; then
         werror_args=("--Werror")
     fi
-    local inc_args=("-I" "${ROOT}/src")
+    local inc_args=()
+    if [[ "$(_flint_effective_use_mojopkg)" == "1" ]]; then
+        inc_args+=("-I" "${ROOT}/build/pkgs")
+    fi
+    inc_args+=("-I" "${ROOT}/src")
     if [[ -d "${CALLER_PWD}/src" ]]; then
         inc_args+=("-I" "${CALLER_PWD}/src")
     fi
+    local pkg_dir
+    for pkg_dir in "${CALLER_PWD}/.flint/packages" "${ROOT}/.flint/packages"; do
+        [[ -d "$pkg_dir" ]] && inc_args+=("-I" "$pkg_dir")
+    done
 
     resolve_mojo
     write_build_stamp "$MOJO_BIN"
@@ -2912,7 +2977,11 @@ cmd_gameplay_so() {
     echo "[Flint] Building gameplay plugin ${gp_entry} -> ${out_so} (${opt}) ..."
     local debug_args=()
     [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || debug_args=(-g1)
-    if ! "$MOJO_BIN" build "$src_path" "${debug_args[@]}" --emit shared-lib -o "$tmp_so" "${inc_args[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}"; then
+    local linker_args=()
+    if [[ "${FLINT_GC_SECTIONS:-1}" == "1" ]]; then
+        linker_args+=("-Xlinker" "$(_flint_gc_linker_flag)")
+    fi
+    if ! "$MOJO_BIN" build "$src_path" "${debug_args[@]}" --emit shared-lib -o "$tmp_so" "${inc_args[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}" "${linker_args[@]}"; then
         rm -f "$tmp_so"
         echo "[Flint] ERROR: Failed to build gameplay plugin shared library." >&2
         return 1
@@ -3441,8 +3510,17 @@ cmd_sketch() {
             rm -f "$next_so"
             return 1
         fi
+        local sketch_inc=("-I" "$wrap_dir/modules")
+        if [[ "$(_flint_effective_use_mojopkg)" == "1" ]]; then
+            sketch_inc+=("-I" "${ROOT}/build/pkgs")
+        fi
+        sketch_inc+=("-I" "${ROOT}/src" "-I" "$art_dir")
+        local sketch_linker=()
+        if [[ "${FLINT_GC_SECTIONS:-1}" == "1" ]]; then
+            sketch_linker+=("-Xlinker" "$(_flint_gc_linker_flag)")
+        fi
         if ! "$MOJO_BIN" build "$wrap_src" "${debug_args[@]}" --emit shared-lib -o "$next_so" \
-            -I "$wrap_dir/modules" -I "${ROOT}/src" -I "$art_dir" "$opt" "${fp_args[@]}" "${werror_args[@]}" \
+            "${sketch_inc[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}" "${sketch_linker[@]}" \
             2>"$diag_log"; then
             _flint_sketch_emit_diag "$diag_log" "$wrap_src" "$art_abs" "${wrap_dir}/modules" "$art_dir"
             rm -f "$next_so"
@@ -3779,53 +3857,20 @@ case "$subcmd" in
     shot)    cmd_shot "$@" ;;
     gate)    cmd_gate "$@" ;;
     new)     cmd_new "$@" ;;
-    *)
+    help|--help|-h)
+        if command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT}/tools/flint_cli.py" ]]; then
+            python3 "${ROOT}/tools/flint_cli.py" help --format flint-sh
+            exit $?
+        fi
         echo "Flint Engine v5 CLI (Pure Mojo 1.2)"
         echo "Usage: bash tools/flint.sh <command>"
-        echo "  art-review ui         Open the shot review and landscape tools"
-        echo "  first-art-edit        Repaint the miniature car"
-        echo "  render-sequence JOB.json OUTPUT [--sample FRAME ... | --frames-only]"
-        echo ""
-        echo "Commands:"
-        echo "  doctor               Check Mojo 1.2 toolchain, Vulkan ICD, Wayland/X11/KMS, Audio, evdev & inotify"
-        echo "  lab <name|all> [--fast] Compile & run subsystem lab (physics|anim|render|audio_ui|net|world_stream|all)"
-        echo "  studio --takes [take or recipe]     Preview and author motion, capture video and export BVH/GLB"
-        echo "  studio --kimodo [PROMPT OUTPUT.bvh [FRAMES STEPS SEED]]   Generate SOMA motion"
-        echo "  studio --compare A B [--text | --shot FILE]   Compare two frame captures"
-        echo "  studio --capture TRACE | --build-profiles    Capture a running game or select a build"
-        echo "  studio --moves                              Browse and rehearse project move presets"
-        echo "  studio --ide-gui [FILE[:LINE[:COL]]]         Open the native TurboMojo desktop window"
-        echo "  studio --ide [FILE[:LINE[:COL]]]             Open project source in TurboMojo"
-        echo "  studio [...]         Launch the visual editor, or use --motion / --combat / --room PRESET.json"
-        echo "  mcp [...]            Build and launch Flint Studio headless MCP v2 stdio server"
-        echo "  build [target] [--force] [-j N] Compile standalone targets (or flint.toml project) with incremental skip"
-        echo "  clean [--all] [--dry-run]       Remove build/.flint-link-* staging dirs and stale build outputs"
-        echo "  gameplay-so [--fast|--debug|--release] [--out path.so]  Compile hot-reloadable gameplay .so plugin"
-        echo "  run [...]            Build and run a scaffolded game project using flint.toml [project] entry"
-        echo "  test [unit|e2e|v5|studio|--check-orphans] Build and run standalone Flint Engine verification suites"
-        echo "  test e2e-studio [--all|--extended|runner args]  Studio e2e tiers (gate: 1; --extended: 2-4)"
-        echo "  test e2e-creative-3d [runner args]              Creative 3D e2e tiers (tests/e2e_creative_3d)"
-        echo "  test e2e-opaque [--strict|--tier N|--jobs N|--json]  Standalone opaque E2E suite (tests/e2e_opaque)"
-        echo "  test e2e-all [--tier 1|all|--jobs N|--json]     Unified orchestration across all 4 E2E frameworks"
-        echo "  test e2e-list [--suite S|--tier T|--json]       List discovered tests across all 4 E2E frameworks"
-        echo "  play                 Launch interactive 'minimal_spark' 2D+3D showcase"
-        echo "  play-cinderfall      Launch Cinderfall Keep 3D vertical slice (--shots/--headless-smoke)"
-        echo "  sketch <art.mojo>    Hot-reload creative sketch (.so) with persistent window/camera/tweaks"
-        echo "  preview <program>    Live preview: rebuild on save and swap window (spark|world|studio|cycles|emberwell|cinderfall|file|dir)"
-        echo "  character-course [--capture|--frames|--recovery-bench]   Play, capture or benchmark the character"
-        echo "  model RECIPE         Inspect and export a model recipe (--help for options)"
-        echo "  fern IMAGE PREFIX    Bake an upright frond into near, medium and far GLBs"
-        echo "  world [--shots]      Launch 512m x 512m AAA Vulkan Open-World sandbox"
-        echo "  world --check-recovery [pack]  Verify 28 bridge falls and checkpoint round trips on CPU"
-        echo "  kms [--probe]        Run bare-display DRM/KMS demo from a text console (no X11/Wayland)"
-        echo "  kms3d                GPU 3D on the bare display via VK_KHR_display"
-        echo "  cycles live|render|query ... Pure-Mojo TidalCycles-style live coding (docs/CYCLES.md)"
-        echo "  pack <out.flpk> <files...> Bundle loose assets into a single .flpk VFS archive"
-        echo "  package [out_dir] [...]    Build a self-contained release bundle (bin/, lib/, assets.flpk, flint.toml, run.sh)"
-        echo "  relay [--udp-port N] [--ws-port N] [--ws-bridge] [--max-ticks N]  Run pure-Mojo UDP room relay & RFC 6455 WS bridge"
-        echo "  shot                 Render deterministic headless PNG to build/shots/flint_spark.png"
-        echo "  sync [deepsong_dir]  Harvest latest pure-Mojo libraries from Deepsong & run Zero-Leak Gate"
-        echo "  gate                 Run full standalone verification gate (sync + build + unit/e2e/v5 + shot)"
-        echo "  new <dir>            Scaffold a standalone Flint v5 game project with flint.toml"
+        ;;
+    *)
+        if command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT}/tools/flint_cli.py" ]]; then
+            python3 "${ROOT}/tools/flint_cli.py" help --format flint-sh
+            exit 0
+        fi
+        echo "Flint Engine v5 CLI (Pure Mojo 1.2)"
+        echo "Usage: bash tools/flint.sh <command>"
         ;;
 esac

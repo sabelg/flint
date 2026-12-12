@@ -31,7 +31,13 @@ from flint.platform.vulkan import (
     VulkanGpu,
     swapchain_format_bytes_per_pixel,
 )
+from flint.platform.android_window import AndroidWindow
+from flint.platform.ios_window import IosWindow
+from flint.platform.kms import DRM_EOTF_SMPTE_ST2084
+from flint.platform.macos_window import CocoaWindow
 from flint.platform.wayland import WaylandWindow
+from flint.platform.win32_window import Win32Window
+from flint.platform.x11 import X11Window
 
 # Surface Backend Kinds
 comptime SURFACE_HEADLESS: UInt32 = 0
@@ -39,6 +45,10 @@ comptime SURFACE_WAYLAND: UInt32 = 1
 comptime SURFACE_X11_XCB: UInt32 = 2
 comptime SURFACE_X11_WIRE: UInt32 = 2
 comptime SURFACE_KMS_DISPLAY: UInt32 = 3
+comptime SURFACE_COCOA_METAL: UInt32 = 4
+comptime SURFACE_WIN32: UInt32 = 5
+comptime SURFACE_ANDROID: UInt32 = 6
+comptime SURFACE_IOS: UInt32 = 7
 
 # Present Pacing Modes
 comptime PRESENT_IMMEDIATE: UInt32 = VK_PRESENT_IMMEDIATE
@@ -228,6 +238,8 @@ struct SwapchainSurface(Movable):
     var paper_white_nits: Float32
     var peak_luminance_nits: Float32
     var hdr_metadata_applied: Bool
+    var surface_paused: Bool
+    var surface_loss_count: Int
 
     def __init__(out self):
         self.backend = SURFACE_HEADLESS
@@ -244,6 +256,8 @@ struct SwapchainSurface(Movable):
         self.paper_white_nits = HDR_DEFAULT_PAPER_WHITE_NITS
         self.peak_luminance_nits = Float32(1000.0)
         self.hdr_metadata_applied = False
+        self.surface_paused = False
+        self.surface_loss_count = 0
 
     def __moveinit__(out self, deinit existing: Self):
         self.backend = existing.backend
@@ -260,11 +274,14 @@ struct SwapchainSurface(Movable):
         self.paper_white_nits = existing.paper_white_nits
         self.peak_luminance_nits = existing.peak_luminance_nits
         self.hdr_metadata_applied = existing.hdr_metadata_applied
+        self.surface_paused = existing.surface_paused
+        self.surface_loss_count = existing.surface_loss_count
         existing.backend = SURFACE_HEADLESS
         existing.width = 0
         existing.height = 0
         existing.frames_presented = 0
         existing.resize_generations = 0
+        existing.surface_paused = False
 
     def negotiate_hdr_metadata(
         mut self,
@@ -305,15 +322,23 @@ struct SwapchainSurface(Movable):
     def backend_name(self) -> String:
         if self.backend == SURFACE_WAYLAND:
             return "Wayland-Vulkan"
-        if self.backend == SURFACE_X11_WIRE:
-            return "X11-PureWire"
+        if self.backend == SURFACE_X11_XCB:
+            return "X11-XCB-Vulkan" if self.handle.vk_swapchain != 0 else "X11-PureWire"
         if self.backend == SURFACE_KMS_DISPLAY:
             return "KMS-Display-Vulkan"
+        if self.backend == SURFACE_COCOA_METAL:
+            return "macOS-Cocoa-Metal-Vulkan"
+        if self.backend == SURFACE_WIN32:
+            return "Win32-Vulkan"
+        if self.backend == SURFACE_ANDROID:
+            return "Android-Vulkan"
+        if self.backend == SURFACE_IOS:
+            return "iOS-Metal-Vulkan"
         return "Headless-Offscreen"
 
     @always_inline
     def is_zero_copy_gpu(self) -> Bool:
-        return self.backend != SURFACE_HEADLESS and self.handle.vk_swapchain != 0
+        return (not self.surface_paused) and self.backend != SURFACE_HEADLESS and self.handle.vk_swapchain != 0
 
     @always_inline
     def is_hdr10(self) -> Bool:
@@ -364,6 +389,25 @@ struct SwapchainSurface(Movable):
         self.last_error = ""
         return True
 
+    def _adopt_live_swapchain(
+        mut self,
+        backend: UInt32,
+        var sc: SwapchainHandle,
+        mut vk: VulkanGpu,
+        edid_bytes: List[UInt8] = List[UInt8](),
+    ) -> Bool:
+        self.backend = backend
+        self.handle = sc^
+        self.width = self.handle.width
+        self.height = self.handle.height
+        self.present_mode = self.handle.present_mode
+        self.display_mode = resolve_swapchain_display_mode(self.handle.format, self.handle.is_hdr)
+        self.surface_paused = False
+        self.last_error = ""
+        if self.handle.is_hdr or len(edid_bytes) >= 128:
+            _ = self.negotiate_hdr_metadata(vk, edid_bytes)
+        return True
+
     def initialize(
         mut self,
         mut window: WaylandWindow,
@@ -373,8 +417,8 @@ struct SwapchainSurface(Movable):
         present_mode: UInt32 = PRESENT_MAILBOX,
         display_mode: UInt32 = DISPLAY_SDR_SRGB,
     ) -> Bool:
-        """Attaches a zero-copy Vulkan swapchain across Wayland (`WaylandBridge`) or KMS (`VK_KHR_display`),
-        or pure-wire X11 / `SURFACE_HEADLESS` without loading any external C wrapper (`libxcb`)."""
+        """Attaches a zero-copy Vulkan swapchain across Wayland (`WaylandBridge`), KMS (`VK_KHR_display`),
+        or X11 (`VK_KHR_xcb_surface`), falling back to `SURFACE_HEADLESS` when Vulkan WSI is unavailable."""
         var w = max(16, width)
         var h = max(16, height)
         var want_mailbox = present_mode == PRESENT_MAILBOX
@@ -386,24 +430,28 @@ struct SwapchainSurface(Movable):
         if env_flag("FLINT_HEADLESS") or vk.device == 0 or not vk.has_swapchain:
             return self.initialize_headless(w, h, display_mode, present_mode)
 
-        # 1. Direct DRM/KMS Display Plane Surface (`VK_KHR_display`)
+        # 1. Direct DRM/KMS Display Plane Surface (`VK_KHR_display`) + real connector EDID/HDR metadata
         if window.using_kms:
             var sc_kms = window.attach_vulkan(vk, w, h, prefer_mailbox=False, prefer_hdr10=want_hdr)
             if sc_kms.vk_swapchain != 0:
-                self.backend = SURFACE_KMS_DISPLAY
-                self.handle = sc_kms^
-                self.width = self.handle.width
-                self.height = self.handle.height
-                self.present_mode = self.handle.present_mode
-                self.display_mode = resolve_swapchain_display_mode(self.handle.format, self.handle.is_hdr)
+                _ = self._adopt_live_swapchain(SURFACE_KMS_DISPLAY, sc_kms^, vk, window.kms.edid_bytes)
                 if self.handle.is_hdr:
-                    _ = self.negotiate_hdr_metadata(vk)
+                    _ = window.kms.set_hdr_output_metadata(
+                        eotf=DRM_EOTF_SMPTE_ST2084,
+                        max_luminance_nits=self.peak_luminance_nits,
+                        min_luminance_nits=self.hdr_caps.min_luminance_nits,
+                        max_cll_nits=self.peak_luminance_nits,
+                        max_fall_nits=self.hdr_caps.max_fall_nits,
+                    )
                 return True
             self.last_error = window.kms.last_error
             return self.initialize_headless(w, h, display_mode, present_mode)
 
-        # 2. Pure-wire X11 (`x11.mojo` MIT-SHM / socket wire protocol — zero `libxcb` C wrapper!)
+        # 2. Live X11 GPU Presentation (`VK_KHR_xcb_surface` via `WaylandWindow.attach_vulkan`)
         if window.using_x11:
+            var sc_x11 = window.attach_vulkan(vk, w, h, prefer_mailbox=want_mailbox, prefer_hdr10=want_hdr)
+            if sc_x11.vk_swapchain != 0:
+                return self._adopt_live_swapchain(SURFACE_X11_XCB, sc_x11^, vk)
             var ok_hl = self.initialize_headless(w, h, display_mode, present_mode)
             if window.x11.window_id != 0:
                 self.backend = SURFACE_X11_WIRE
@@ -445,18 +493,144 @@ struct SwapchainSurface(Movable):
                     window.gpu_width = sc_wl.width
                     window.gpu_height = sc_wl.height
                     window.fit_swapchain_to_window()
-                    self.backend = SURFACE_WAYLAND
-                    self.handle = sc_wl^
-                    self.width = self.handle.width
-                    self.height = self.handle.height
-                    self.present_mode = self.handle.present_mode
-                    self.display_mode = resolve_swapchain_display_mode(self.handle.format, self.handle.is_hdr)
-                    if self.handle.is_hdr:
-                        _ = self.negotiate_hdr_metadata(vk)
-                    return True
+                    return self._adopt_live_swapchain(SURFACE_WAYLAND, sc_wl^, vk)
 
         self.last_error = vk.error
         return self.initialize_headless(w, h, display_mode, present_mode)
+
+    def initialize_x11(
+        mut self,
+        mut x11: X11Window,
+        mut vk: VulkanGpu,
+        width: Int,
+        height: Int,
+        present_mode: UInt32 = PRESENT_MAILBOX,
+        display_mode: UInt32 = DISPLAY_SDR_SRGB,
+    ) -> Bool:
+        """Attaches a live Vulkan swapchain (`SURFACE_X11_XCB`) directly to an `X11Window`."""
+        var w = max(16, width)
+        var h = max(16, height)
+        var want_mailbox = present_mode == PRESENT_MAILBOX
+        var want_hdr = (
+            display_mode == DISPLAY_HDR10_PQ or display_mode == DISPLAY_EXTENDED_SCRGB_FP16
+        ) and vk.has_swapchain_colorspace
+        if env_flag("FLINT_HEADLESS") or vk.device == 0 or not vk.has_swapchain:
+            return self.initialize_headless(w, h, display_mode, present_mode)
+        var sc = x11.attach_vulkan(vk, width=w, height=h, prefer_mailbox=want_mailbox, prefer_hdr10=want_hdr)
+        if sc.vk_swapchain != 0:
+            return self._adopt_live_swapchain(SURFACE_X11_XCB, sc^, vk)
+        self.last_error = vk.error
+        return self.initialize_headless(w, h, display_mode, present_mode)
+
+    def initialize_macos(
+        mut self,
+        mut mac_win: CocoaWindow,
+        mut vk: VulkanGpu,
+        width: Int,
+        height: Int,
+        present_mode: UInt32 = PRESENT_MAILBOX,
+        display_mode: UInt32 = DISPLAY_SDR_SRGB,
+    ) -> Bool:
+        """Attaches a live MoltenVK `VK_EXT_metal_surface` swapchain (`SURFACE_COCOA_METAL`) to a `CocoaWindow`."""
+        var w = max(16, width)
+        var h = max(16, height)
+        var want_mailbox = present_mode == PRESENT_MAILBOX
+        var want_hdr = (
+            display_mode == DISPLAY_HDR10_PQ or display_mode == DISPLAY_EXTENDED_SCRGB_FP16
+        ) and vk.has_swapchain_colorspace
+        if env_flag("FLINT_HEADLESS") or vk.device == 0 or not vk.has_swapchain:
+            return self.initialize_headless(w, h, display_mode, present_mode)
+        var sc = mac_win.attach_vulkan(vk, width=w, height=h, prefer_mailbox=want_mailbox, prefer_hdr10=want_hdr)
+        if sc.vk_swapchain != 0:
+            return self._adopt_live_swapchain(SURFACE_COCOA_METAL, sc^, vk)
+        self.last_error = vk.error
+        return self.initialize_headless(w, h, display_mode, present_mode)
+
+    def initialize_win32(
+        mut self,
+        mut win32_win: Win32Window,
+        mut vk: VulkanGpu,
+        width: Int,
+        height: Int,
+        present_mode: UInt32 = PRESENT_MAILBOX,
+        display_mode: UInt32 = DISPLAY_SDR_SRGB,
+    ) -> Bool:
+        """Attaches a live `VK_KHR_win32_surface` swapchain (`SURFACE_WIN32`) to a `Win32Window`."""
+        var w = max(16, width)
+        var h = max(16, height)
+        var want_mailbox = present_mode == PRESENT_MAILBOX
+        var want_hdr = (
+            display_mode == DISPLAY_HDR10_PQ or display_mode == DISPLAY_EXTENDED_SCRGB_FP16
+        ) and vk.has_swapchain_colorspace
+        if env_flag("FLINT_HEADLESS") or vk.device == 0 or not vk.has_swapchain:
+            return self.initialize_headless(w, h, display_mode, present_mode)
+        var sc = win32_win.attach_vulkan(vk, width=w, height=h, prefer_mailbox=want_mailbox, prefer_hdr10=want_hdr)
+        if sc.vk_swapchain != 0:
+            return self._adopt_live_swapchain(SURFACE_WIN32, sc^, vk)
+        self.last_error = vk.error
+        return self.initialize_headless(w, h, display_mode, present_mode)
+
+    def initialize_android(
+        mut self,
+        mut android_win: AndroidWindow,
+        mut vk: VulkanGpu,
+        width: Int,
+        height: Int,
+        present_mode: UInt32 = PRESENT_FIFO,
+        display_mode: UInt32 = DISPLAY_SDR_SRGB,
+    ) -> Bool:
+        """Attaches a live `VK_KHR_android_surface` swapchain (`SURFACE_ANDROID`) to an `AndroidWindow`."""
+        var w = max(16, width)
+        var h = max(16, height)
+        var want_mailbox = present_mode == PRESENT_MAILBOX
+        var want_hdr = (
+            display_mode == DISPLAY_HDR10_PQ or display_mode == DISPLAY_EXTENDED_SCRGB_FP16
+        ) and vk.has_swapchain_colorspace
+        if env_flag("FLINT_HEADLESS") or vk.device == 0 or not vk.has_swapchain:
+            return self.initialize_headless(w, h, display_mode, present_mode)
+        var sc = android_win.attach_vulkan(vk, width=w, height=h, prefer_mailbox=want_mailbox, prefer_hdr10=want_hdr)
+        if sc.vk_swapchain != 0:
+            return self._adopt_live_swapchain(SURFACE_ANDROID, sc^, vk)
+        self.last_error = android_win.last_error if android_win.last_error.byte_length() > 0 else vk.error
+        return self.initialize_headless(w, h, display_mode, present_mode)
+
+    def initialize_ios(
+        mut self,
+        mut ios_win: IosWindow,
+        mut vk: VulkanGpu,
+        width: Int,
+        height: Int,
+        present_mode: UInt32 = PRESENT_FIFO,
+        display_mode: UInt32 = DISPLAY_SDR_SRGB,
+    ) -> Bool:
+        """Attaches a live iOS MoltenVK `VK_EXT_metal_surface` swapchain (`SURFACE_IOS`) to an `IosWindow`."""
+        var w = max(16, width)
+        var h = max(16, height)
+        var want_mailbox = present_mode == PRESENT_MAILBOX
+        var want_hdr = (
+            display_mode == DISPLAY_HDR10_PQ or display_mode == DISPLAY_EXTENDED_SCRGB_FP16
+        ) and vk.has_swapchain_colorspace
+        if env_flag("FLINT_HEADLESS") or vk.device == 0 or not vk.has_swapchain:
+            return self.initialize_headless(w, h, display_mode, present_mode)
+        var sc = ios_win.attach_vulkan(vk, width=w, height=h, prefer_mailbox=want_mailbox, prefer_hdr10=want_hdr)
+        if sc.vk_swapchain != 0:
+            return self._adopt_live_swapchain(SURFACE_IOS, sc^, vk)
+        self.last_error = ios_win.last_error if ios_win.last_error.byte_length() > 0 else vk.error
+        return self.initialize_headless(w, h, display_mode, present_mode)
+
+    def detach_vulkan(mut self, mut vk: VulkanGpu, pause: Bool = True):
+        """Detaches and destroys the live swapchain on `LIFECYCLE_SURFACE_LOST` without tearing down the Vulkan device."""
+        if vk.surface != 0 or vk.swapchain != 0:
+            vk.wait_idle()
+            vk.close_swapchain()
+        self.handle = SwapchainHandle()
+        self.surface_paused = pause
+        if pause:
+            self.surface_loss_count += 1
+
+    def resume_surface(mut self):
+        """Clears `surface_paused` on `LIFECYCLE_SURFACE_RESTORED` so the runtime can re-attach a live swapchain."""
+        self.surface_paused = False
 
     def recreate(
         mut self,
@@ -465,10 +639,10 @@ struct SwapchainSurface(Movable):
         new_height: Int,
     ) -> Bool:
         """Recreates the live Vulkan swapchain in-place passing `old_swapchain` (`VkSwapchainKHR`)
-        so window resizes never drop the surface or leak driver swapchain allocations."""
+        across Wayland, X11, KMS, macOS Metal, Win32, Android, and iOS so resizes never drop the surface."""
         var nw = max(16, new_width)
         var nh = max(16, new_height)
-        if self.backend == SURFACE_HEADLESS or self.backend == SURFACE_X11_WIRE or vk.surface == 0:
+        if self.backend == SURFACE_HEADLESS or self.surface_paused or vk.surface == 0:
             self.width = nw
             self.height = nh
             self.handle.width = nw
@@ -511,8 +685,8 @@ struct SwapchainSurface(Movable):
         return True
 
     def acquire_next_frame(mut self, mut vk: VulkanGpu, slot_index: Int) -> AcquiredFrame:
-        """Acquires the next swapchain image (or returns a virtual headless frame in CI mode)."""
-        if self.backend == SURFACE_HEADLESS or self.backend == SURFACE_X11_WIRE or vk.swapchain == 0:
+        """Acquires the next swapchain image (or returns a virtual headless frame in CI/paused mode)."""
+        if self.backend == SURFACE_HEADLESS or self.surface_paused or vk.swapchain == 0:
             return AcquiredFrame(
                 0,
                 slot_index,
@@ -522,7 +696,7 @@ struct SwapchainSurface(Movable):
                 self.display_mode,
                 True,
                 False,
-                True,
+                not self.surface_paused,
             )
 
         var img_idx = vk.acquire_image(slot_index)

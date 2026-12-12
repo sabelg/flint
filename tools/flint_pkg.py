@@ -573,8 +573,60 @@ def _materialize_official_kit(kit: Dict[str, Any], dest_dir: Path) -> None:
     )
 
 
+def _parse_semver(ver: str) -> Tuple[int, int, int]:
+    """Parses `MAJOR.MINOR.PATCH` (tolerating leading `v` or prerelease suffix) into a 3-tuple."""
+    raw = ver.strip().lstrip("vV")
+    raw = raw.split("-", 1)[0].split("+", 1)[0]
+    parts = [p for p in raw.split(".") if p.isdigit()]
+    major = int(parts[0]) if len(parts) > 0 else 0
+    minor = int(parts[1]) if len(parts) > 1 else 0
+    patch = int(parts[2]) if len(parts) > 2 else 0
+    return (major, minor, patch)
+
+
+def semver_satisfies(version: str, constraint: str) -> bool:
+    """Checks whether `version` satisfies a semver constraint (`*`, `>=`, `^`, `~`, `==`, or exact)."""
+    c = constraint.strip()
+    if not c or c == "*" or c.startswith("path:") or c.startswith("git+"):
+        return True
+    v = _parse_semver(version)
+    for clause in c.split(","):
+        cl = clause.strip()
+        if not cl or cl == "*":
+            continue
+        if cl.startswith(">="):
+            if v < _parse_semver(cl[2:]):
+                return False
+        elif cl.startswith("<="):
+            if v > _parse_semver(cl[2:]):
+                return False
+        elif cl.startswith(">"):
+            if v <= _parse_semver(cl[1:]):
+                return False
+        elif cl.startswith("<"):
+            if v >= _parse_semver(cl[1:]):
+                return False
+        elif cl.startswith("=="):
+            if v != _parse_semver(cl[2:]):
+                return False
+        elif cl.startswith("^"):
+            base = _parse_semver(cl[1:])
+            upper = (base[0] + 1, 0, 0) if base[0] > 0 else (0, base[1] + 1, 0)
+            if not (base <= v < upper):
+                return False
+        elif cl.startswith("~"):
+            base = _parse_semver(cl[1:])
+            upper = (base[0], base[1] + 1, 0)
+            if not (base <= v < upper):
+                return False
+        else:
+            if v < _parse_semver(cl):
+                return False
+    return True
+
+
 def _regenerate_kits_registry_mojo(project_dir: Path, locked_pkgs: Sequence[Dict[str, Any]]) -> Path:
-    """Generates `.flint/packages/flint_kits_registry.mojo` listing installed kits."""
+    """Generates `.flint/packages/flint_kits_registry.mojo` listing installed kits and plugin hooks."""
     reg_path = project_dir / ".flint" / "packages" / "flint_kits_registry.mojo"
     reg_path.parent.mkdir(parents=True, exist_ok=True)
     names = sorted(str(p["name"]) for p in locked_pkgs)
@@ -590,6 +642,9 @@ def _regenerate_kits_registry_mojo(project_dir: Path, locked_pkgs: Sequence[Dict
     for n in names:
         lines.append(f'    out.append(String("{n}"))')
     lines.append("    return out^")
+    lines.append("")
+    lines.append("def installed_flint_kit_plugin_count() -> Int:")
+    lines.append("    return INSTALLED_FLINT_KIT_COUNT")
     reg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return reg_path
 
@@ -661,6 +716,8 @@ def _install_from_spec(
             "entry": entry,
             "targets": targets,
             "install_dir": str(dest),
+            "dependencies": dict(meta.get("dependencies", {})),
+            "manifest_dir": str(local_dir),
         }
 
     # 2. Git URL spec (`git+https://...[@tag]`, `git+file://...[@ref]`)
@@ -706,6 +763,8 @@ def _install_from_spec(
                 "entry": entry,
                 "targets": targets,
                 "install_dir": str(dest),
+                "dependencies": dict(meta.get("dependencies", {})),
+                "manifest_dir": str(dest),
             }
 
     # 3. Official seeded `flint-kits` or decentralized registry entry
@@ -738,7 +797,67 @@ def _install_from_spec(
         "entry": str(kit.get("entry", "")),
         "targets": list(kit.get("targets", ["native"])),
         "install_dir": str(dest),
+        "dependencies": dict(kit.get("dependencies", {})),
+        "manifest_dir": str(dest),
     }
+
+
+def _install_with_transitive_deps(
+    project_dir: Path,
+    spec: str,
+    *,
+    registry_path: Optional[Path] = None,
+    visiting: Optional[set] = None,
+    resolved: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Installs `spec` and recursively resolves & installs its transitive `[dependencies]` with semver & cycle checks."""
+    if visiting is None:
+        visiting = set()
+    if resolved is None:
+        resolved = {}
+
+    root_rec = _install_from_spec(project_dir, spec, registry_path=registry_path)
+    root_name = str(root_rec["name"])
+    if root_name in visiting:
+        raise ValueError(f"Cyclic package dependency detected involving '{root_name}'")
+    visiting.add(root_name)
+    resolved[root_name] = root_rec
+
+    dep_map = root_rec.get("dependencies") or {}
+    base_dir = Path(root_rec.get("manifest_dir") or project_dir)
+    for dep_name, dep_val in dep_map.items():
+        constraint = str(dep_val).strip()
+        if constraint.startswith("path:"):
+            raw_rel = Path(constraint[len("path:"):]).expanduser()
+            dep_path = raw_rel if raw_rel.is_absolute() else (base_dir / raw_rel).resolve()
+            dep_spec = f"path:{dep_path}"
+        elif constraint.startswith("git+"):
+            dep_spec = constraint
+        else:
+            dep_spec = str(dep_name)
+
+        if dep_name in resolved:
+            existing_ver = str(resolved[dep_name].get("version", "0.0.0"))
+            if not semver_satisfies(existing_ver, constraint):
+                raise ValueError(
+                    f"Dependency version conflict for '{dep_name}': installed {existing_ver} does not satisfy '{constraint}' required by '{root_name}'"
+                )
+            continue
+
+        dep_rec, _ = _install_with_transitive_deps(
+            project_dir,
+            dep_spec,
+            registry_path=registry_path,
+            visiting=visiting,
+            resolved=resolved,
+        )
+        if not semver_satisfies(str(dep_rec.get("version", "0.0.0")), constraint):
+            raise ValueError(
+                f"Dependency '{dep_name}' resolved to {dep_rec.get('version')}, which does not satisfy '{constraint}' required by '{root_name}'"
+            )
+
+    visiting.discard(root_name)
+    return root_rec, list(resolved.values())
 
 
 def pkg_add(
@@ -749,7 +868,7 @@ def pkg_add(
 ) -> Dict[str, Any]:
     proj = project_dir.resolve()
     manifest = _ensure_project_manifest(proj)
-    installed = _install_from_spec(proj, spec, registry_path=registry_path)
+    installed, all_installed = _install_with_transitive_deps(proj, spec, registry_path=registry_path)
 
     manifest.setdefault("dependencies", {})[installed["name"]] = (
         installed["source"] if (spec.startswith("path:") or spec.startswith("git+")) else installed["version"]
@@ -758,24 +877,27 @@ def pkg_add(
 
     lock_path = proj / LOCKFILE_NAME
     lock = parse_lockfile(lock_path)
-    pkgs = [p for p in lock.get("packages", []) if p.get("name") != installed["name"]]
-    pkgs.append(
-        {
-            "name": installed["name"],
-            "version": installed["version"],
-            "source": installed["source"],
-            "sha256": installed["sha256"],
-            "zero_c_deps": True,
-            "entry": installed["entry"],
-            "targets": installed["targets"],
-        }
-    )
+    installed_names = {str(item["name"]) for item in all_installed}
+    pkgs = [p for p in lock.get("packages", []) if p.get("name") not in installed_names]
+    for item in all_installed:
+        pkgs.append(
+            {
+                "name": item["name"],
+                "version": item["version"],
+                "source": item["source"],
+                "sha256": item["sha256"],
+                "zero_c_deps": True,
+                "entry": item["entry"],
+                "targets": item["targets"],
+            }
+        )
     write_lockfile(lock_path, pkgs)
     reg_mojo = _regenerate_kits_registry_mojo(proj, pkgs)
     return {
         "ok": True,
         "action": "add",
         "package": installed,
+        "transitive_dependencies": [p["name"] for p in all_installed if p["name"] != installed["name"]],
         "lockfile": str(lock_path),
         "registry_mojo": str(reg_mojo),
     }

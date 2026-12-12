@@ -24,12 +24,32 @@ from std.sys.info import size_of
 from std.testing import assert_true, assert_equal, assert_false
 from flint.core.math import Vec3
 from flint.core.jobs import JobPool
-from flint.platform.os import get_time, close_fd, list_directory, LockstepPeer, LinuxGamepad, RollbackPeer
+from flint.platform.os import (
+    TARGET_OS_ANDROID,
+    TARGET_OS_IOS,
+    current_target_os,
+    get_time,
+    close_fd,
+    list_directory,
+    LockstepPeer,
+    LinuxGamepad,
+    RollbackPeer,
+    os_virtual_alloc,
+    os_virtual_free,
+    os_wake_address_single,
+    os_wake_address_all,
+    os_win32_create_file_w,
+    os_win32_close_handle,
+)
+from flint.platform.android_window import AndroidWindow, android_keycode_to_flint_key
+from flint.platform.ios_window import IosWindow, UI_TOUCH_PHASE_BEGAN, UI_TOUCH_PHASE_MOVED, UI_TOUCH_PHASE_ENDED
 from flint.platform.audio import alsa_open_pcm, alsa_close_pcm, NativeAudio
 from flint.platform.pulse import PulseClient
 from flint.platform.logind import LogindSession
 from flint.platform.kms import (
     KmsWindow,
+    DRM_HDR_OUTPUT_METADATA_BYTES,
+    pack_drm_hdr_output_metadata,
     install_rescue,
     rescue_ready,
     rstore,
@@ -48,7 +68,42 @@ from flint.platform.xkb import (
     XKB_MOD_MOD1,
     XKB_MOD_MOD5,
 )
-from flint.platform.wayland import WaylandWindow, wl_put16, wl_put32, wl_append32, wl_append_string, wl_get32
+from flint.platform.wayland import (
+    WaylandWindow,
+    CURSOR_SHAPE_DEFAULT,
+    CURSOR_SHAPE_POINTER,
+    CURSOR_SHAPE_TEXT,
+    wl_put16,
+    wl_put32,
+    wl_append32,
+    wl_append_string,
+    wl_get32,
+)
+from flint.platform.input import TOUCH_PHASE_BEGAN, TOUCH_PHASE_MOVED, TOUCH_PHASE_ENDED
+from flint.platform.traits import (
+    LIFECYCLE_LOW_MEMORY,
+    LifecycleEvent,
+    SafeAreaInsets,
+    THERMAL_SERIOUS,
+    ThermalPowerState,
+    POWER_SOURCE_BATTERY,
+)
+from flint.render.swapchain_surface import (
+    SwapchainSurface,
+    SURFACE_COCOA_METAL,
+    SURFACE_WIN32,
+    SURFACE_X11_XCB,
+    SURFACE_ANDROID,
+    SURFACE_IOS,
+    DISPLAY_HDR10_PQ,
+    build_synthetic_cta861_hdr_edid,
+)
+from flint.app.game_runtime import (
+    GamePresentStateResource,
+    game_present_backend_for_target,
+    _consume_lifecycle_transition,
+)
+from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, ScalableRenderer
 from flint.platform.wayland_bridge import (
     WaylandBridge,
     STATE_WORDS,
@@ -4994,6 +5049,159 @@ def test_w1c_platform_os_haptics_and_desktop_cutover() raises:
     app.shutdown()
 
 
+def test_v7_cross_os_swapchain_mobile_cursor_and_os_cutover() raises:
+    # 1. Cross-OS SwapchainSurface backends, detach_vulkan/surface_paused lifecycle, KMS EDID/HDR metadata
+    var surf = SwapchainSurface()
+    assert_true(surf.initialize_headless(640, 360, display_mode=DISPLAY_HDR10_PQ))
+    var vk_stub = VulkanGpu()
+    var synth_edid = build_synthetic_cta861_hdr_edid(max_cv=144, fall_cv=96, min_cv=1)
+    var meta = surf.negotiate_hdr_metadata(vk_stub, synth_edid, paper_white_nits=220.0)
+    assert_true(surf.hdr_caps.valid)
+    assert_true(surf.hdr_caps.supports_hdr10_pq)
+    assert_true(meta.max_luminance > Float32(900.0))
+    assert_equal(surf.paper_white_nits, Float32(220.0))
+
+    surf.backend = SURFACE_COCOA_METAL
+    assert_equal(surf.backend_name(), "macOS-Cocoa-Metal-Vulkan")
+    surf.backend = SURFACE_WIN32
+    assert_equal(surf.backend_name(), "Win32-Vulkan")
+    surf.backend = SURFACE_X11_XCB
+    assert_equal(surf.backend_name(), "X11-PureWire")
+    surf.handle.vk_swapchain = 777
+    assert_equal(surf.backend_name(), "X11-XCB-Vulkan")
+    assert_true(surf.is_zero_copy_gpu())
+    surf.detach_vulkan(vk_stub, pause=True)
+    assert_true(surf.surface_paused)
+    assert_false(surf.is_zero_copy_gpu())
+    assert_equal(surf.surface_loss_count, 1)
+    var paused_frame = surf.acquire_next_frame(vk_stub, 0)
+    assert_false(paused_frame.valid)
+    surf.resume_surface()
+    assert_false(surf.surface_paused)
+    surf.backend = SURFACE_ANDROID
+    assert_equal(surf.backend_name(), "Android-Vulkan")
+    surf.backend = SURFACE_IOS
+    assert_equal(surf.backend_name(), "iOS-Metal-Vulkan")
+
+    var hdr_pkt = pack_drm_hdr_output_metadata(max_luminance_nits=1200.0, max_fall_nits=450.0)
+    assert_equal(len(hdr_pkt), DRM_HDR_OUTPUT_METADATA_BYTES)
+
+    # 2. Wayland wp_cursor_shape_manager_v1 cursor restore + X11 presents_on_gpu sync
+    var ww = WaylandWindow()
+    ww.using_x11 = True
+    assert_false(ww.presents_on_gpu())
+    ww.x11.gpu_swapchain = 999
+    assert_true(ww.presents_on_gpu())
+    ww.x11.gpu_swapchain = 0
+    ww.using_x11 = False
+    ww.using_kms = True
+    ww.set_pointer_lock(True)
+    ww.hide_cursor()
+    assert_false(ww.kms.cursor_visible)
+    ww.set_pointer_lock(False)
+    assert_true(ww.kms.cursor_visible)
+    assert_true(ww.cursor_restore_count >= 1)
+    assert_true(ww.set_cursor_shape(CURSOR_SHAPE_TEXT))
+    assert_equal(ww.current_cursor_shape, CURSOR_SHAPE_TEXT)
+    assert_equal(CURSOR_SHAPE_DEFAULT, 1)
+    assert_equal(CURSOR_SHAPE_POINTER, 4)
+
+    # 3. Cross-OS os.mojo virtual memory, wait/wake address, CreateFileW & Android/iOS target OS detection
+    var mem = os_virtual_alloc(4096)
+    assert_true(mem != 0)
+    Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=mem)[unsafe_offset=0] = UInt32(0xCAFEBABE)
+    assert_equal(Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=mem)[unsafe_offset=0], UInt32(0xCAFEBABE))
+    assert_true(os_wake_address_single(mem))
+    assert_true(os_wake_address_all(mem))
+    assert_true(os_virtual_free(mem, 4096))
+    assert_equal(os_win32_create_file_w("/tmp/nonexistent_v7_check"), UInt64(0))
+    assert_false(os_win32_close_handle(UInt64(0)))
+
+    var k_env = String("FLINT_TARGET_OS")
+    var v_and = String("android")
+    var v_ios = String("ios")
+    _ = external_call["setenv", Int32](k_env.as_c_string_span(), v_and.as_c_string_span(), Int32(1))
+    assert_equal(current_target_os(), TARGET_OS_ANDROID)
+    assert_equal(game_present_backend_for_target(), "android_ndk_vulkan")
+    _ = external_call["setenv", Int32](k_env.as_c_string_span(), v_ios.as_c_string_span(), Int32(1))
+    assert_equal(current_target_os(), TARGET_OS_IOS)
+    assert_equal(game_present_backend_for_target(), "ios_uikit_metal_vulkan")
+    _ = external_call["unsetenv", Int32](k_env.as_c_string_span())
+
+    # 4. Runnable Pure-Mojo AndroidWindow & IosWindow (touch, IMU, safe area, thermal, lifecycle)
+    var aw = AndroidWindow()
+    assert_true(aw.initialize(1080, 2400))
+    aw.set_safe_area_insets(48.0, 24.0, 0.0, 0.0)
+    aw.set_thermal_power_state(ThermalPowerState(THERMAL_SERIOUS, POWER_SOURCE_BATTERY, 42.0, False, 0))
+    aw.set_virtual_keyboard(True)
+    assert_true(aw.virtual_keyboard_visible())
+    assert_equal(android_keycode_to_flint_key(4), 256)
+    aw.inject_touch_event(1, TOUCH_PHASE_BEGAN, 300.0, 500.0, 0.9, 18.0)
+    aw.inject_touch_event(1, TOUCH_PHASE_MOVED, 320.0, 515.0, 0.85, 18.0)
+    aw.inject_imu_sample(0.1, -0.2, 0.3, 0.0, 9.8, 0.1, 12345)
+    var a_in = InputState()
+    aw.poll_events(a_in)
+    assert_equal(a_in.active_touch_count(), 1)
+    assert_true(a_in.imu.available)
+    assert_true(abs(a_in.imu.gyro_z - Float32(0.3)) < Float32(1.0e-4))
+    aw.inject_touch_event(1, TOUCH_PHASE_ENDED, 320.0, 515.0)
+    aw.poll_events(a_in)
+    assert_equal(a_in.active_touch_count(), 0)
+    aw.on_pause()
+    aw.on_native_window_destroyed()
+    aw.on_low_memory()
+    aw.on_native_window_created(0, 1080, 2400)
+    aw.on_resume()
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_PAUSE)
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_LOST)
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_LOW_MEMORY)
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_RESTORED)
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_RESUME)
+    assert_true(aw.save_directory("com.flint.demo").byte_length() > 0)
+    aw.shutdown()
+
+    var iw = IosWindow()
+    assert_true(iw.initialize(1179, 2556))
+    iw.set_safe_area_insets(59.0, 34.0, 0.0, 0.0)
+    assert_equal(iw.safe_area_insets().top, Float32(59.0))
+    iw.inject_ui_touch(7, UI_TOUCH_PHASE_BEGAN, 100.0, 200.0, 1.0, 14.0)
+    iw.inject_ui_touch(7, UI_TOUCH_PHASE_MOVED, 110.0, 210.0, 1.0, 14.0)
+    iw.inject_coremotion_sample(0.05, 0.02, -0.1, 0.0, -9.81, 0.0, 99999)
+    var i_in = InputState()
+    iw.poll_events(i_in)
+    assert_equal(i_in.active_touch_count(), 1)
+    assert_true(i_in.imu.available)
+    iw.inject_ui_touch(7, UI_TOUCH_PHASE_ENDED, 110.0, 210.0)
+    iw.poll_events(i_in)
+    assert_equal(i_in.active_touch_count(), 0)
+    iw.on_did_enter_background()
+    iw.on_will_enter_foreground()
+    iw.on_did_receive_memory_warning()
+    assert_equal(iw.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_LOST)
+    assert_equal(iw.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_RESTORED)
+    assert_equal(iw.poll_lifecycle_event().kind, LIFECYCLE_LOW_MEMORY)
+    iw.shutdown()
+
+    # 5. GamePresentStateResource lifecycle transitions (surface_paused, pause/resume, low_memory)
+    var st = GamePresentStateResource()
+    var ren = ScalableRenderer(RENDER_TIER_0_HEADLESS_SIMD, 64, 64)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_PAUSE, 1, 64, 64, 0), st, ren)
+    assert_true(st.app_paused)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_SURFACE_LOST, 2, 0, 0, 0), st, ren)
+    assert_true(st.surface_paused)
+    assert_equal(st.surface_losses, 1)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_LOW_MEMORY, 3, 64, 64, 1), st, ren)
+    assert_equal(st.low_memory_warnings, 1)
+    assert_true(st.requested_render_scale <= Float32(0.75))
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_SURFACE_RESTORED, 4, 64, 64, 0), st, ren)
+    assert_false(st.surface_paused)
+    assert_equal(st.surface_restores, 1)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_RESUME, 5, 64, 64, 0), st, ren)
+    assert_false(st.app_paused)
+    _ = st^
+    _ = ren^
+
+
 def main() raises:
     test_audio_clip_memory_lifetime()
     var t_start = get_time()
@@ -5033,6 +5241,8 @@ def main() raises:
     print("[PASS] (o) Tier 5 AudioPlugin .flpk VFS Resolution (WAV & QOA from empty CWD)")
     test_w1c_platform_os_haptics_and_desktop_cutover()
     print("[PASS] (p) Wave 1C OS Threading/ABI, Wayland release_id, KMS/Evdev VT-Switch, macOS/Win32 Audio & InputPlugin Haptics")
+    test_v7_cross_os_swapchain_mobile_cursor_and_os_cutover()
+    print("[PASS] (q) v7 Cross-OS SwapchainSurface, KMS EDID/HDR, Wayland Cursor Shape, Android/iOS Backends & Lifecycle")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)

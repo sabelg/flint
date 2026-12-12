@@ -1288,6 +1288,11 @@ struct CocoaWindow(WindowBackend):
         self.gpu_swapchain = UInt64(sc.vk_swapchain)
         return sc^
 
+    def detach_vulkan(mut self, mut vk: VulkanGpu) -> Bool:
+        vk.close_swapchain()
+        self.gpu_swapchain = 0
+        return self.active()
+
     def poll_lifecycle_event(mut self) -> LifecycleEvent:
         if len(self.lifecycle_queue) == 0:
             return LifecycleEvent()

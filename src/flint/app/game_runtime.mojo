@@ -36,16 +36,42 @@ from flint.core.math import Vec3
 from flint.ecs.world import ParallelCommands, World, comp_hash64
 from flint.gameplay.inventory_save import register_gameplay_codecs
 from flint.gameplay.plugin import GameplayPlugin
-from flint.input.plugin import InputPlugin
+from flint.input.plugin import InputPlugin, InputStateResource
 from flint.nav.plugin import NavPlugin, register_nav_codecs
 from flint.net.plugin import NetPlugin, register_net_codecs
 from flint.physics.plugin import PhysicsPlugin, register_physics_codecs
-from flint.platform.traits import LIFECYCLE_SURFACE_LOST, LIFECYCLE_SURFACE_RESTORED
+from flint.platform.android_window import AndroidWindow
+from flint.platform.input import ImuState, InputState, TouchPoint
+from flint.platform.ios_window import IosWindow
+from flint.platform.os import (
+    TARGET_OS_ANDROID,
+    TARGET_OS_IOS,
+    current_target_os,
+    sandboxed_save_directory,
+)
+from flint.platform.traits import (
+    LIFECYCLE_LOW_MEMORY,
+    LIFECYCLE_PAUSE,
+    LIFECYCLE_RESUME,
+    LIFECYCLE_SURFACE_LOST,
+    LIFECYCLE_SURFACE_RESTORED,
+    LIFECYCLE_TERMINATE,
+    LifecycleEvent,
+    SafeAreaInsets,
+    THERMAL_CRITICAL,
+    THERMAL_SERIOUS,
+    ThermalPowerState,
+)
+from flint.platform.vulkan import SwapchainHandle
 from flint.platform.x11 import X11Window
 from flint.render.material_graph import MaterialAsset
 from flint.render.plugin import RenderPlugin, register_render_codecs
 from flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT, ScalableRenderer
-from flint.render.swapchain_surface import PRESENT_FIFO, PRESENT_MAILBOX
+from flint.render.swapchain_surface import (
+    DISPLAY_SDR_SRGB,
+    PRESENT_FIFO,
+    PRESENT_MAILBOX,
+)
 from flint.scene import ComponentRegistry, TransformPlugin
 from flint.traversal.plugin import TraversalPlugin, register_traversal_codecs
 
@@ -147,6 +173,21 @@ struct GamePresentStateResource(Resource, Movable):
     var recovery_failed: Bool
     var requested_render_scale: Float32
     var applied_render_scale: Float32
+    # v7 Cross-OS & Mobile lifecycle, safe-area, thermal, touch, and IMU runtime state.
+    var surface_paused: Bool
+    var app_paused: Bool
+    var surface_losses: Int
+    var surface_restores: Int
+    var low_memory_warnings: Int
+    var safe_area_insets: SafeAreaInsets
+    var thermal_power_state: ThermalPowerState
+    var effective_fps_cap: Int
+    var active_touch_count: Int
+    var primary_touch: TouchPoint
+    var imu_state: ImuState
+    var active_save_dir: String
+    var android_windows: List[AndroidWindow]
+    var ios_windows: List[IosWindow]
 
     def __init__(out self, vsync: Bool = True):
         self.attached = False
@@ -158,6 +199,34 @@ struct GamePresentStateResource(Resource, Movable):
         self.recovery_failed = False
         self.requested_render_scale = Float32(1.0)
         self.applied_render_scale = Float32(1.0)
+        self.surface_paused = False
+        self.app_paused = False
+        self.surface_losses = 0
+        self.surface_restores = 0
+        self.low_memory_warnings = 0
+        self.safe_area_insets = SafeAreaInsets()
+        self.thermal_power_state = ThermalPowerState()
+        self.effective_fps_cap = 60
+        self.active_touch_count = 0
+        self.primary_touch = TouchPoint()
+        self.imu_state = ImuState()
+        self.active_save_dir = sandboxed_save_directory(current_target_os(), "flint.game")
+        self.android_windows = List[AndroidWindow]()
+        self.ios_windows = List[IosWindow]()
+
+    def attach_android_window(mut self, var win: AndroidWindow):
+        """Registers an `AndroidWindow` for mobile presentation, touch/IMU, safe-area & lifecycle pumping."""
+        self.android_windows.clear()
+        self.android_windows.append(win^)
+        self.attached = False
+        self.attach_failed = False
+
+    def attach_ios_window(mut self, var win: IosWindow):
+        """Registers an `IosWindow` for mobile presentation, touch/IMU, safe-area & lifecycle pumping."""
+        self.ios_windows.clear()
+        self.ios_windows.append(win^)
+        self.attached = False
+        self.attach_failed = False
 
 
 def register_builtin_primitives(mut renderer: ScalableRenderer) -> Bool:
@@ -176,7 +245,12 @@ def register_builtin_primitives(mut renderer: ScalableRenderer) -> Bool:
 
 
 def game_present_backend_for_target() -> String:
-    """Returns the native presentation surface backend selected for the active `CompilationTarget`."""
+    """Returns the native presentation surface backend selected for the active target OS."""
+    var target_os = current_target_os()
+    if target_os == TARGET_OS_ANDROID:
+        return "android_ndk_vulkan"
+    if target_os == TARGET_OS_IOS:
+        return "ios_uikit_metal_vulkan"
     comptime if CompilationTarget.is_macos():
         return "macos_cocoa_metal"
     elif CompilationTarget.is_linux():
@@ -192,19 +266,177 @@ def attach_x11_window_surface(
     height: Int,
     vsync: Bool = True,
 ) -> Bool:
-    """Attaches a Vulkan XCB/Xlib swapchain surface to an `X11Window` (fallback to readback if unavailable)."""
+    """Attaches a live Vulkan XCB swapchain (`SURFACE_X11_XCB`) through `SwapchainSurface` so
+    `renderer.surface.is_zero_copy_gpu()` and `x11.presents_on_gpu()` stay synchronized."""
     if not renderer.uses_vulkan():
         return True
-    var sc = x11.attach_vulkan(
+    var mode = PRESENT_FIFO if vsync else PRESENT_MAILBOX
+    _ = renderer.surface.initialize_x11(
+        x11,
         renderer.gpu_slot[0].vk,
         width=width,
         height=height,
-        prefer_mailbox=not vsync,
+        present_mode=mode,
+        display_mode=DISPLAY_SDR_SRGB,
     )
-    if sc.vk_swapchain != 0:
+    renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
+    if renderer.surface.is_zero_copy_gpu() and x11.presents_on_gpu():
+        renderer.gpu_slot[0].deferred_readback = False
         return True
     renderer.gpu_slot[0].deferred_readback = True
     return False
+
+
+def _consume_lifecycle_transition(
+    lc: LifecycleEvent,
+    mut st: GamePresentStateResource,
+    mut renderer: ScalableRenderer,
+):
+    """Applies pause/resume/surface-loss/restoration/low-memory transitions to present & GPU state."""
+    if lc.kind == LIFECYCLE_PAUSE:
+        st.app_paused = True
+    elif lc.kind == LIFECYCLE_RESUME:
+        st.app_paused = False
+    elif lc.kind == LIFECYCLE_SURFACE_LOST:
+        st.surface_paused = True
+        st.attached = False
+        st.attach_failed = False
+        st.surface_losses += 1
+        if renderer.uses_vulkan():
+            renderer.surface.detach_vulkan(renderer.gpu_slot[0].vk, pause=True)
+    elif lc.kind == LIFECYCLE_SURFACE_RESTORED:
+        st.surface_paused = False
+        st.attached = False
+        st.attach_failed = False
+        st.surface_restores += 1
+        renderer.surface.resume_surface()
+    elif lc.kind == LIFECYCLE_LOW_MEMORY:
+        st.low_memory_warnings += 1
+        var reduced = min(st.requested_render_scale, Float32(0.75))
+        if reduced < st.requested_render_scale:
+            st.requested_render_scale = reduced
+            if renderer.uses_vulkan() and renderer.gpu_slot[0].set_render_scale(reduced):
+                st.applied_render_scale = reduced
+    elif lc.kind == LIFECYCLE_TERMINATE:
+        st.app_paused = True
+        st.surface_paused = True
+        if renderer.uses_vulkan():
+            renderer.surface.detach_vulkan(renderer.gpu_slot[0].vk, pause=True)
+
+
+def _sync_mobile_telemetry_and_input(
+    mut st: GamePresentStateResource,
+    mut renderer: ScalableRenderer,
+    ref resources: Resources,
+    safe_area: SafeAreaInsets,
+    thermal: ThermalPowerState,
+):
+    """Updates safe-area insets, thermal/power throttling, active `TouchPoint`, and 6-DOF `ImuState`."""
+    st.safe_area_insets = safe_area.clamped()
+    st.thermal_power_state = thermal
+    st.effective_fps_cap = thermal.suggested_fps(60)
+    if thermal.should_throttle() and renderer.uses_vulkan():
+        var cap_scale = Float32(0.60) if thermal.thermal_state >= THERMAL_CRITICAL else Float32(0.75)
+        var target_scale = min(st.requested_render_scale, cap_scale)
+        if abs(target_scale - st.applied_render_scale) > Float32(1.0e-3):
+            if renderer.gpu_slot[0].set_render_scale(target_scale):
+                st.applied_render_scale = target_scale
+    var inp_opt = resources.get_ptr[InputStateResource]()
+    if inp_opt:
+        ref inp = inp_opt.value()[unsafe_offset=0].input
+        st.active_touch_count = inp.active_touch_count()
+        st.primary_touch = TouchPoint()
+        for i in range(len(inp.touches)):
+            if inp.touches[i].active:
+                st.primary_touch = inp.touches[i]
+                break
+        st.imu_state = inp.imu
+
+
+def _pump_android_mobile_present(
+    mut st: GamePresentStateResource,
+    mut renderer: ScalableRenderer,
+    mut resources: Resources,
+) -> Bool:
+    if len(st.android_windows) == 0:
+        return False
+    var inp_opt = resources.get_ptr_mut[InputStateResource]()
+    if inp_opt:
+        st.android_windows[0].poll_events(inp_opt.value()[unsafe_offset=0].input)
+    var events = List[LifecycleEvent]()
+    var lc = st.android_windows[0].poll_lifecycle_event()
+    while lc.kind != 0:
+        if lc.kind == LIFECYCLE_SURFACE_LOST and renderer.uses_vulkan():
+            _ = st.android_windows[0].detach_vulkan(renderer.gpu_slot[0].vk)
+        events.append(lc)
+        lc = st.android_windows[0].poll_lifecycle_event()
+    var safe_area = st.android_windows[0].safe_area_insets()
+    var thermal = st.android_windows[0].thermal_power_state()
+    var fb = st.android_windows[0].framebuffer_size()
+    for i in range(len(events)):
+        _consume_lifecycle_transition(events[i], st, renderer)
+    _sync_mobile_telemetry_and_input(st, renderer, resources, safe_area, thermal)
+    if st.app_paused or st.surface_paused:
+        return True
+    if not st.attached and not st.attach_failed:
+        if renderer.uses_vulkan():
+            var mode = PRESENT_FIFO if st.vsync else PRESENT_MAILBOX
+            _ = renderer.surface.initialize_android(
+                st.android_windows[0], renderer.gpu_slot[0].vk, fb[0], fb[1], present_mode=mode
+            )
+            renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
+            if not renderer.surface.is_zero_copy_gpu():
+                renderer.gpu_slot[0].deferred_readback = True
+        st.attached = True
+    if not renderer.surface.is_zero_copy_gpu() and not st.android_windows[0].presents_on_gpu():
+        var px = renderer.readback_pixels()
+        if len(px) >= renderer.width * renderer.height and renderer.width > 0:
+            st.android_windows[0].present_argb(px, renderer.width, renderer.height)
+    st.frames_presented += 1
+    return True
+
+
+def _pump_ios_mobile_present(
+    mut st: GamePresentStateResource,
+    mut renderer: ScalableRenderer,
+    mut resources: Resources,
+) -> Bool:
+    if len(st.ios_windows) == 0:
+        return False
+    var inp_opt = resources.get_ptr_mut[InputStateResource]()
+    if inp_opt:
+        st.ios_windows[0].poll_events(inp_opt.value()[unsafe_offset=0].input)
+    var events = List[LifecycleEvent]()
+    var lc = st.ios_windows[0].poll_lifecycle_event()
+    while lc.kind != 0:
+        if lc.kind == LIFECYCLE_SURFACE_LOST and renderer.uses_vulkan():
+            _ = st.ios_windows[0].detach_vulkan(renderer.gpu_slot[0].vk)
+        events.append(lc)
+        lc = st.ios_windows[0].poll_lifecycle_event()
+    var safe_area = st.ios_windows[0].safe_area_insets()
+    var thermal = st.ios_windows[0].thermal_power_state()
+    var fb = st.ios_windows[0].framebuffer_size()
+    for i in range(len(events)):
+        _consume_lifecycle_transition(events[i], st, renderer)
+    _sync_mobile_telemetry_and_input(st, renderer, resources, safe_area, thermal)
+    if st.app_paused or st.surface_paused:
+        return True
+    if not st.attached and not st.attach_failed:
+        if renderer.uses_vulkan():
+            var mode = PRESENT_FIFO if st.vsync else PRESENT_MAILBOX
+            _ = renderer.surface.initialize_ios(
+                st.ios_windows[0], renderer.gpu_slot[0].vk, fb[0], fb[1], present_mode=mode
+            )
+            renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
+            if not renderer.surface.is_zero_copy_gpu():
+                renderer.gpu_slot[0].deferred_readback = True
+        st.attached = True
+    if not renderer.surface.is_zero_copy_gpu() and not st.ios_windows[0].presents_on_gpu():
+        var px = renderer.readback_pixels()
+        if len(px) >= renderer.width * renderer.height and renderer.width > 0:
+            st.ios_windows[0].present_argb(px, renderer.width, renderer.height)
+    st.frames_presented += 1
+    return True
 
 
 def _sys_game_present(
@@ -242,6 +474,28 @@ def _sys_game_present(
                 st.requested_render_scale = want
                 if gpu.set_render_scale(want):
                     st.applied_render_scale = want
+
+    # Mobile backends (Android NDK / iOS UIKit+Metal) take precedence when explicitly attached or targeted.
+    if len(st.android_windows) > 0:
+        _ = _pump_android_mobile_present(st, renderer, resources)
+        return
+    if len(st.ios_windows) > 0:
+        _ = _pump_ios_mobile_present(st, renderer, resources)
+        return
+    var runtime_os = current_target_os()
+    if not win_res.headless and runtime_os == TARGET_OS_ANDROID:
+        var aw = AndroidWindow()
+        _ = aw.initialize(win_res.width, win_res.height)
+        st.attach_android_window(aw^)
+        _ = _pump_android_mobile_present(st, renderer, resources)
+        return
+    if not win_res.headless and runtime_os == TARGET_OS_IOS:
+        var iw = IosWindow()
+        _ = iw.initialize(win_res.width, win_res.height)
+        st.attach_ios_window(iw^)
+        _ = _pump_ios_mobile_present(st, renderer, resources)
+        return
+
     if win_res.headless or not win_res.initialized:
         return
 
@@ -249,27 +503,37 @@ def _sys_game_present(
         if len(win_res.macos_windows) == 0:
             return
         ref mac_win = win_res.macos_windows[0]
+        var lc_mac = mac_win.poll_lifecycle_event()
+        while lc_mac.kind != 0:
+            if lc_mac.kind == LIFECYCLE_SURFACE_LOST and renderer.uses_vulkan():
+                _ = mac_win.detach_vulkan(renderer.gpu_slot[0].vk)
+            _consume_lifecycle_transition(lc_mac, st, renderer)
+            lc_mac = mac_win.poll_lifecycle_event()
+        _sync_mobile_telemetry_and_input(
+            st, renderer, resources, mac_win.safe_area_insets(), mac_win.thermal_power_state()
+        )
+        if st.app_paused or st.surface_paused:
+            return
         if not st.attached and not st.attach_failed:
             if renderer.uses_vulkan():
-                var sc = mac_win.attach_vulkan(
+                var mode = PRESENT_FIFO if st.vsync else PRESENT_MAILBOX
+                _ = renderer.surface.initialize_macos(
+                    mac_win,
                     renderer.gpu_slot[0].vk,
                     width=win_res.width,
                     height=win_res.height,
-                    prefer_mailbox=not st.vsync,
+                    present_mode=mode,
                 )
-                if sc.vk_swapchain == 0:
+                renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
+                if not renderer.surface.is_zero_copy_gpu():
                     renderer.gpu_slot[0].deferred_readback = True
+                else:
+                    renderer.gpu_slot[0].deferred_readback = False
             st.attached = True
         if win_res.resized and win_res.width >= 64 and win_res.height >= 64:
+            # `renderer.resize()` recreates the `SURFACE_COCOA_METAL` swapchain via `old_swapchain`.
             _ = renderer.resize(win_res.width, win_res.height)
-            if renderer.uses_vulkan() and mac_win.presents_on_gpu():
-                _ = mac_win.attach_vulkan(
-                    renderer.gpu_slot[0].vk,
-                    width=win_res.width,
-                    height=win_res.height,
-                    prefer_mailbox=not st.vsync,
-                )
-        if not mac_win.presents_on_gpu():
+        if not renderer.surface.is_zero_copy_gpu() and not mac_win.presents_on_gpu():
             var px = renderer.readback_pixels()
             if len(px) >= renderer.width * renderer.height and renderer.width > 0:
                 mac_win.present_argb(px, renderer.width, renderer.height)
@@ -281,24 +545,41 @@ def _sys_game_present(
         # Consume display lifecycle events (e.g. KMS VT switch surface loss/restoration).
         var lc = lin_win.poll_lifecycle_event()
         while lc.kind != 0:
-            if lc.kind == LIFECYCLE_SURFACE_LOST:
-                st.attached = False
-                st.attach_failed = False
-            elif lc.kind == LIFECYCLE_SURFACE_RESTORED:
-                st.attached = False
-                st.attach_failed = False
+            if lc.kind == LIFECYCLE_SURFACE_LOST and renderer.uses_vulkan():
+                _ = lin_win.detach_vulkan(renderer.gpu_slot[0].vk)
+            _consume_lifecycle_transition(lc, st, renderer)
             lc = lin_win.poll_lifecycle_event()
+        _sync_mobile_telemetry_and_input(
+            st, renderer, resources, lin_win.safe_area_insets(), lin_win.thermal_power_state()
+        )
+        if st.app_paused or st.surface_paused:
+            return
         if not st.attached and not st.attach_failed:
             var mode = PRESENT_FIFO if st.vsync else PRESENT_MAILBOX
             if renderer.attach_window_surface(lin_win, present_mode=mode):
                 st.attached = True
                 if renderer.uses_vulkan() and renderer.gpu_slot[0].vk.swapchain == 0:
                     if lin_win.using_x11:
-                        _ = attach_x11_window_surface(
+                        if attach_x11_window_surface(
                             lin_win.x11, renderer, win_res.width, win_res.height, vsync=st.vsync
-                        )
+                        ):
+                            lin_win.swapchain = SwapchainHandle(
+                                renderer.surface.handle.surface,
+                                renderer.surface.handle.swapchain,
+                                renderer.surface.handle.width,
+                                renderer.surface.handle.height,
+                                renderer.surface.handle.format,
+                                renderer.surface.handle.color_space,
+                                renderer.surface.handle.present_mode,
+                                renderer.surface.handle.image_count,
+                                renderer.surface.handle.is_hdr,
+                            )
+                            lin_win.gpu_width = lin_win.swapchain.width
+                            lin_win.gpu_height = lin_win.swapchain.height
                     if renderer.gpu_slot[0].vk.swapchain == 0:
                         renderer.gpu_slot[0].deferred_readback = True  # no swapchain: present through read-back
+                elif renderer.uses_vulkan():
+                    renderer.gpu_slot[0].deferred_readback = False
             else:
                 st.attach_failed = True
         if win_res.resized and win_res.width >= 64 and win_res.height >= 64:
@@ -314,27 +595,37 @@ def _sys_game_present(
         if len(win_res.win32_windows) == 0:
             return
         ref win32_win = win_res.win32_windows[0]
+        var lc_w = win32_win.poll_lifecycle_event()
+        while lc_w.kind != 0:
+            if lc_w.kind == LIFECYCLE_SURFACE_LOST and renderer.uses_vulkan():
+                _ = win32_win.detach_vulkan(renderer.gpu_slot[0].vk)
+            _consume_lifecycle_transition(lc_w, st, renderer)
+            lc_w = win32_win.poll_lifecycle_event()
+        _sync_mobile_telemetry_and_input(
+            st, renderer, resources, win32_win.safe_area_insets(), win32_win.thermal_power_state()
+        )
+        if st.app_paused or st.surface_paused:
+            return
         if not st.attached and not st.attach_failed:
             if renderer.uses_vulkan():
-                var sc = win32_win.attach_vulkan(
+                var mode = PRESENT_FIFO if st.vsync else PRESENT_MAILBOX
+                _ = renderer.surface.initialize_win32(
+                    win32_win,
                     renderer.gpu_slot[0].vk,
                     width=win_res.width,
                     height=win_res.height,
-                    prefer_mailbox=not st.vsync,
+                    present_mode=mode,
                 )
-                if sc.vk_swapchain == 0:
+                renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
+                if not renderer.surface.is_zero_copy_gpu():
                     renderer.gpu_slot[0].deferred_readback = True
+                else:
+                    renderer.gpu_slot[0].deferred_readback = False
             st.attached = True
         if win_res.resized and win_res.width >= 64 and win_res.height >= 64:
+            # `renderer.resize()` recreates the `SURFACE_WIN32` swapchain via `old_swapchain`.
             _ = renderer.resize(win_res.width, win_res.height)
-            if renderer.uses_vulkan() and win32_win.presents_on_gpu():
-                _ = win32_win.attach_vulkan(
-                    renderer.gpu_slot[0].vk,
-                    width=win_res.width,
-                    height=win_res.height,
-                    prefer_mailbox=not st.vsync,
-                )
-        if not win32_win.presents_on_gpu():
+        if not renderer.surface.is_zero_copy_gpu() and not win32_win.presents_on_gpu():
             var px = renderer.readback_pixels()
             if len(px) >= renderer.width * renderer.height and renderer.width > 0:
                 win32_win.present_argb(px, renderer.width, renderer.height)
