@@ -33,7 +33,15 @@ from flint.assets.meshlet import (
     MeshletCluster,
 )
 from flint.physics.bvh import Bvh8MeshCollider, Bvh8Node, MeshTriangle
-from flint.platform.os import _fstat_regular_size, close_fd, open_read, read_bytes, write_bytes, write_file_durable
+from flint.platform.os import (
+    _fstat_regular_size,
+    close_fd,
+    open_read,
+    open_write,
+    read_bytes,
+    write_bytes,
+    write_file_durable,
+)
 
 # ============================================================================
 # 1. Constants & Asset Kinds
@@ -53,10 +61,12 @@ comptime FLPK_EMPTY_SLOT_SENTINEL: UInt32 = 0xFFFFFFFF
 
 comptime FLPK_FLAG_PAGE_ALIGNED: UInt32 = 1 << 0
 comptime FLPK_FLAG_WIDE_STR_POOL: UInt32 = 1 << 1
+comptime FLPK_FLAG_TOMBSTONE: UInt32 = 1 << 2
 comptime FLPK_MAX_PATH_BYTES: Int = 65535
 
 comptime CHUNK_COMP_NONE: UInt8 = 0
 comptime CHUNK_COMP_LZ4: UInt8 = 1
+comptime CHUNK_COMP_TOMBSTONE: UInt8 = 0xFF
 
 comptime ASSET_KIND_RAW: UInt8 = 0
 comptime ASSET_KIND_MESH: UInt8 = 1
@@ -632,6 +642,11 @@ struct FlpkBuildChunk(Copyable, Movable):
         self.compression = compression
         self.raw_payload = raw_payload^
 
+    @staticmethod
+    def tombstone(uuid: AssetUuid, rel_path: String, sub_id: UInt16 = 0, asset_kind: UInt8 = ASSET_KIND_RAW) -> Self:
+        """Creates a VFS delta tombstone chunk that shadows/deletes an asset from lower-priority mounts."""
+        return Self(uuid, rel_path, sub_id, asset_kind, List[UInt8](), CHUNK_COMP_TOMBSTONE)
+
 
 @fieldwise_init
 struct FlpkZeroCopySlice(Copyable, ImplicitlyCopyable, Movable):
@@ -744,7 +759,10 @@ def encode_flpk_v3(chunks: List[FlpkBuildChunk], page_align: Bool = True) -> Lis
             path_offsets[ch.rel_path] = packed
             str_packed.append(packed)
 
-        if ch.compression == CHUNK_COMP_LZ4 and len(ch.raw_payload) >= 64:
+        if ch.compression == CHUNK_COMP_TOMBSTONE:
+            stored_slabs.append(List[UInt8]())
+            comp_modes.append(CHUNK_COMP_TOMBSTONE)
+        elif ch.compression == CHUNK_COMP_LZ4 and len(ch.raw_payload) >= 64:
             var lz = lz4_compress(ch.raw_payload)
             if len(lz) > 0 and len(lz) < len(ch.raw_payload):
                 stored_slabs.append(lz^)
@@ -911,6 +929,359 @@ def write_flpk_v3(
     if len(img) < FLPK_HEADER_BYTES:
         return False
     return write_file_durable(output_path, img, sync=sync)
+
+
+def _crc64_ecma_slice(buf: List[UInt8], n: Int, init: UInt64 = 0) -> UInt64:
+    """ASAP-safe ECMA-182 CRC64 over the first `n` bytes of `buf` (borrows `buf` across the call)."""
+    if n <= 0 or len(buf) == 0:
+        return init
+    var count = min(n, len(buf))
+    var res = crc64_ecma_ptr(Int(buf.unsafe_ptr()), count, init)
+    _ = len(buf)
+    return res
+
+
+def _stream_write_all(fd: Int, buf: List[UInt8]) -> Bool:
+    var n = len(buf)
+    var off = 0
+    while off < n:
+        var wrote = Int(
+            external_call["write", Int64](
+                Int32(fd), buf.unsafe_ptr().unsafe_offset(off), Int64(n - off)
+            )
+        )
+        if wrote <= 0:
+            return False
+        off += wrote
+    return True
+
+
+def _stream_write_zeros(fd: Int, count: Int) -> Bool:
+    if count <= 0:
+        return True
+    var chunk_sz = min(count, 4096)
+    var zeros = List[UInt8](length=chunk_sz, fill=UInt8(0))
+    var left = count
+    while left > 0:
+        var n = min(left, chunk_sz)
+        var off = 0
+        while off < n:
+            var wrote = Int(
+                external_call["write", Int64](
+                    Int32(fd), zeros.unsafe_ptr().unsafe_offset(off), Int64(n - off)
+                )
+            )
+            if wrote <= 0:
+                return False
+            off += wrote
+        left -= n
+    return True
+
+
+@fieldwise_init
+struct _FlpkStreamEntryMeta(Copyable, Movable):
+    var uuid: AssetUuid
+    var rel_path: String
+    var sub_id: UInt16
+    var asset_kind: UInt8
+    var compression: UInt8
+    var payload_offset: UInt64
+    var compressed_bytes: UInt64
+    var uncompressed_bytes: UInt64
+    var payload_crc64: UInt64
+
+
+struct FlpkStreamWriter(Movable):
+    """Streaming `.flpk` v3 archive writer that writes chunk payloads directly to disk without
+    holding the entire archive in RAM, supporting delta VFS tombstones (`add_tombstone`)."""
+    var output_path: String
+    var stage_path: String
+    var fd: Int
+    var page_align: Bool
+    var cur_off: Int
+    var entries: List[_FlpkStreamEntryMeta]
+    var has_tombstone: Bool
+    var failed: Bool
+
+    def __init__(out self, output_path: String, page_align: Bool = True):
+        self.output_path = output_path
+        self.stage_path = output_path + ".stream.tmp"
+        self.page_align = page_align
+        self.cur_off = 0
+        self.entries = List[_FlpkStreamEntryMeta]()
+        self.has_tombstone = False
+        self.failed = False
+        self.fd = open_write(self.stage_path)
+        if self.fd < 0:
+            self.failed = True
+            return
+        # Reserve 64-byte header placeholder at offset 0.
+        if not _stream_write_zeros(self.fd, FLPK_HEADER_BYTES):
+            self.failed = True
+            close_fd(self.fd)
+            self.fd = -1
+            return
+        self.cur_off = FLPK_HEADER_BYTES
+
+    def __deinit__(deinit self):
+        if self.fd >= 0:
+            close_fd(self.fd)
+
+    def add_chunk(
+        mut self,
+        uuid: AssetUuid,
+        rel_path: String,
+        sub_id: UInt16,
+        asset_kind: UInt8,
+        raw_payload: List[UInt8],
+        compression: UInt8 = CHUNK_COMP_NONE,
+    ) -> Bool:
+        """Streams one payload chunk directly to disk (optionally LZ4-compressed) and records TOC metadata."""
+        if self.failed or self.fd < 0 or rel_path.byte_length() > FLPK_MAX_PATH_BYTES:
+            return False
+        if compression == CHUNK_COMP_TOMBSTONE:
+            return self.add_tombstone(uuid, rel_path, sub_id, asset_kind)
+        var stored: List[UInt8]
+        var comp_mode = CHUNK_COMP_NONE
+        if compression == CHUNK_COMP_LZ4 and len(raw_payload) >= 64:
+            var lz = lz4_compress(raw_payload)
+            if len(lz) > 0 and len(lz) < len(raw_payload):
+                stored = lz^
+                comp_mode = CHUNK_COMP_LZ4
+            else:
+                stored = raw_payload.copy()
+        else:
+            stored = raw_payload.copy()
+
+        var align = 4096 if (self.page_align and len(stored) >= 4096) else 64
+        var next_off = _align_up(self.cur_off, align)
+        if not _stream_write_zeros(self.fd, next_off - self.cur_off):
+            self.failed = True
+            return False
+        self.cur_off = next_off
+        if len(stored) > 0 and not _stream_write_all(self.fd, stored):
+            self.failed = True
+            return False
+        var crc = crc64_ecma(stored) if len(stored) > 0 else UInt64(0)
+        self.entries.append(
+            _FlpkStreamEntryMeta(
+                uuid,
+                rel_path,
+                sub_id,
+                asset_kind,
+                comp_mode,
+                UInt64(self.cur_off),
+                UInt64(len(stored)),
+                UInt64(len(raw_payload)),
+                crc,
+            )
+        )
+        self.cur_off += len(stored)
+        return True
+
+    def add_tombstone(
+        mut self,
+        uuid: AssetUuid,
+        rel_path: String,
+        sub_id: UInt16 = 0,
+        asset_kind: UInt8 = ASSET_KIND_RAW,
+    ) -> Bool:
+        """Adds a zero-byte VFS tombstone entry shadowing `(uuid, rel_path, sub_id)` in lower-priority mounts."""
+        if self.failed or self.fd < 0 or rel_path.byte_length() > FLPK_MAX_PATH_BYTES:
+            return False
+        self.has_tombstone = True
+        self.entries.append(
+            _FlpkStreamEntryMeta(
+                uuid,
+                rel_path,
+                sub_id,
+                asset_kind,
+                CHUNK_COMP_TOMBSTONE,
+                UInt64(FLPK_HEADER_BYTES),
+                UInt64(0),
+                UInt64(0),
+                UInt64(0),
+            )
+        )
+        return True
+
+    def finish(mut self, sync: Bool = True) -> Bool:
+        """Appends TOC, Robin-Hood tables, and string pool at the tail, patches the 64B header +
+        CRC64 at offset 0, optionally fsyncs, and atomically renames into `output_path`."""
+        if self.failed or self.fd < 0:
+            return False
+        var n = len(self.entries)
+        var hcap = 0 if n == 0 else 16
+        while n > 0 and hcap < max(16, n * 2):
+            if UInt64(hcap) > FLPK_MAX_HASH_CAP // 2:
+                self.failed = True
+                return False
+            hcap <<= 1
+        var hmask = (hcap - 1) if hcap > 0 else 0
+
+        # Measure and build deduplicated string pool
+        var seen_paths = Dict[String, UInt32]()
+        var compact_bytes = 0
+        var max_path_len = 0
+        for i in range(n):
+            ref p = self.entries[i].rel_path
+            var plen = p.byte_length()
+            if plen > max_path_len:
+                max_path_len = plen
+            if not seen_paths.get(p):
+                seen_paths[p] = UInt32(0)
+                compact_bytes += plen
+        var wide_str = (compact_bytes > 0xFFFFF) or (max_path_len > 4095)
+        var str_pool = List[UInt8]()
+        var str_packed = List[UInt32](capacity=n)
+        var path_offsets = Dict[String, UInt32]()
+        for i in range(n):
+            ref p = self.entries[i].rel_path
+            var cached = path_offsets.get(p)
+            if cached:
+                str_packed.append(cached.value())
+            else:
+                var p_off = len(str_pool)
+                var pb = p.as_bytes()
+                var p_len = len(pb)
+                var packed: UInt32
+                if wide_str:
+                    _put_u32_le(str_pool, UInt32(p_len))
+                    for k in range(p_len):
+                        str_pool.append(pb[k])
+                    packed = UInt32(p_off)
+                else:
+                    for k in range(p_len):
+                        str_pool.append(pb[k])
+                    packed = UInt32(p_off & 0xFFFFF) | (UInt32(p_len & 0xFFF) << 20)
+                path_offsets[p] = packed
+                str_packed.append(packed)
+
+        # Build Robin-Hood UUID & Path tables
+        var u_hi = List[UInt64](length=hcap, fill=0)
+        var u_lo = List[UInt64](length=hcap, fill=0)
+        var u_toc = List[UInt32](length=hcap, fill=FLPK_EMPTY_SLOT_SENTINEL)
+        var u_psl = List[UInt32](length=hcap, fill=0)
+        var u_sub = List[UInt16](length=hcap, fill=0)
+
+        var p_fnv = List[UInt64](length=hcap, fill=0)
+        var p_toc = List[UInt32](length=hcap, fill=FLPK_EMPTY_SLOT_SENTINEL)
+        var p_psl = List[UInt16](length=hcap, fill=0)
+        var p_sub = List[UInt16](length=hcap, fill=0)
+
+        for i in range(n):
+            ref e = self.entries[i]
+            var ins_hi = e.uuid.hi; var ins_lo = e.uuid.lo
+            var ins_toc = UInt32(i); var ins_sub = e.sub_id; var ins_psl = UInt32(1)
+            var slot = Int(_robin_uuid_hash(e.uuid, e.sub_id)) & hmask
+            for _ in range(hcap):
+                if u_psl[slot] == 0:
+                    u_hi[slot] = ins_hi; u_lo[slot] = ins_lo; u_toc[slot] = ins_toc; u_psl[slot] = ins_psl; u_sub[slot] = ins_sub
+                    break
+                if u_psl[slot] < ins_psl:
+                    var th = u_hi[slot]; var tl = u_lo[slot]; var tt = u_toc[slot]; var tp = u_psl[slot]; var ts = u_sub[slot]
+                    u_hi[slot] = ins_hi; u_lo[slot] = ins_lo; u_toc[slot] = ins_toc; u_psl[slot] = ins_psl; u_sub[slot] = ins_sub
+                    ins_hi = th; ins_lo = tl; ins_toc = tt; ins_psl = tp; ins_sub = ts
+                slot = (slot + 1) & hmask
+                ins_psl += 1
+
+            var pk_fnv = fnv64_str(e.rel_path)
+            var pk_toc = UInt32(i); var pk_sub = e.sub_id; var pk_psl = UInt16(1)
+            var pslot = Int(_robin_path_hash(pk_fnv, pk_sub)) & hmask
+            for _ in range(hcap):
+                if p_psl[pslot] == 0:
+                    p_fnv[pslot] = pk_fnv; p_toc[pslot] = pk_toc; p_psl[pslot] = pk_psl; p_sub[pslot] = pk_sub
+                    break
+                if p_psl[pslot] < pk_psl:
+                    var tf = p_fnv[pslot]; var tt = p_toc[pslot]; var tp = p_psl[pslot]; var ts = p_sub[pslot]
+                    p_fnv[pslot] = pk_fnv; p_toc[pslot] = pk_toc; p_psl[pslot] = pk_psl; p_sub[pslot] = pk_sub
+                    pk_fnv = tf; pk_toc = tt; pk_psl = tp; pk_sub = ts
+                pslot = (pslot + 1) & hmask
+                pk_psl += 1
+
+        # Align tail metadata to 64 bytes
+        var toc_off = _align_up(self.cur_off, 64)
+        if not _stream_write_zeros(self.fd, toc_off - self.cur_off):
+            self.failed = True
+            return False
+        self.cur_off = toc_off
+
+        var uuid_tbl_off = toc_off + n * FLPK_TOC_ENTRY_BYTES
+        var path_tbl_off = uuid_tbl_off + hcap * FLPK_UUID_SLOT_BYTES
+        var str_pool_off = path_tbl_off + hcap * FLPK_PATH_SLOT_BYTES
+        var meta_end = _align_up(str_pool_off + len(str_pool), 64)
+
+        var meta_buf = List[UInt8](capacity=meta_end - toc_off)
+        for i in range(n):
+            ref e = self.entries[i]
+            _put_u64_le(meta_buf, e.uuid.hi)
+            _put_u64_le(meta_buf, e.uuid.lo)
+            _put_u64_le(meta_buf, fnv64_str(e.rel_path))
+            _put_u64_le(meta_buf, e.payload_offset)
+            _put_u64_le(meta_buf, e.compressed_bytes)
+            _put_u64_le(meta_buf, e.uncompressed_bytes)
+            _put_u64_le(meta_buf, e.payload_crc64)
+            _put_u16_le(meta_buf, e.sub_id)
+            meta_buf.append(e.asset_kind)
+            meta_buf.append(e.compression)
+            _put_u32_le(meta_buf, str_packed[i])
+        for s in range(hcap):
+            _put_u64_le(meta_buf, u_hi[s])
+            _put_u64_le(meta_buf, u_lo[s])
+            _put_u32_le(meta_buf, u_toc[s])
+            _put_u32_le(meta_buf, u_psl[s])
+            _put_u16_le(meta_buf, u_sub[s])
+            _put_u16_le(meta_buf, 0)
+            _put_u32_le(meta_buf, 0)
+        for s in range(hcap):
+            _put_u64_le(meta_buf, p_fnv[s])
+            _put_u32_le(meta_buf, p_toc[s])
+            _put_u16_le(meta_buf, p_psl[s])
+            _put_u16_le(meta_buf, p_sub[s])
+        for b in str_pool:
+            meta_buf.append(b)
+        while len(meta_buf) < meta_end - toc_off:
+            meta_buf.append(0)
+
+        if len(meta_buf) > 0 and not _stream_write_all(self.fd, meta_buf):
+            self.failed = True
+            return False
+
+        var hdr_flags: UInt32 = (FLPK_FLAG_PAGE_ALIGNED if self.page_align else UInt32(0))
+        if wide_str:
+            hdr_flags |= FLPK_FLAG_WIDE_STR_POOL
+        if self.has_tombstone:
+            hdr_flags |= FLPK_FLAG_TOMBSTONE
+        var hdr_buf = List[UInt8](capacity=FLPK_HEADER_BYTES)
+        _put_u32_le(hdr_buf, FLPK_V3_MAGIC)
+        _put_u32_le(hdr_buf, FLPK_V3_VERSION)
+        _put_u32_le(hdr_buf, hdr_flags)
+        _put_u32_le(hdr_buf, UInt32(n))
+        _put_u64_le(hdr_buf, UInt64(toc_off))
+        _put_u64_le(hdr_buf, UInt64(uuid_tbl_off))
+        _put_u64_le(hdr_buf, UInt64(path_tbl_off))
+        _put_u32_le(hdr_buf, UInt32(hcap))
+        _put_u32_le(hdr_buf, UInt32(len(str_pool)))
+        _put_u64_le(hdr_buf, UInt64(meta_end))
+        _put_u64_le(hdr_buf, 0)  # placeholder toc_crc64
+
+        var hdr_crc = _crc64_ecma_slice(hdr_buf, 56, 0)
+        var meta_crc = _crc64_ecma_slice(meta_buf, len(meta_buf), hdr_crc) if len(meta_buf) > 0 else hdr_crc
+        _write_u64_at(hdr_buf, 56, meta_crc)
+
+        # Seek back to offset 0 and patch header
+        var seek_res = external_call["lseek", Int64](Int32(self.fd), Int64(0), Int32(0))
+        if seek_res != 0 or not _stream_write_all(self.fd, hdr_buf):
+            self.failed = True
+            return False
+        if sync:
+            _ = external_call["fsync", Int32](Int32(self.fd))
+        close_fd(self.fd)
+        self.fd = -1
+        var src = self.stage_path
+        var dst = self.output_path
+        var rc = external_call["rename", Int32](src.as_c_string_span(), dst.as_c_string_span())
+        return rc == 0
 
 
 struct FlpkV3MappedArchive(Movable):
@@ -1085,7 +1456,8 @@ struct FlpkV3MappedArchive(Movable):
             return
 
         var c0 = crc64_ecma_ptr(self.addr, 56, 0)
-        var calc_crc = crc64_ecma_ptr(self.addr + 64, Int(meta_end - UInt64(64)), c0)
+        var crc_start = Int(h.toc_offset)
+        var calc_crc = crc64_ecma_ptr(self.addr + crc_start, Int(meta_end - h.toc_offset), c0) if meta_end > h.toc_offset else c0
         if calc_crc != h.toc_crc64:
             self.error_note = "TOC ECMA-182 CRC64 mismatch"
             return
@@ -1107,11 +1479,14 @@ struct FlpkV3MappedArchive(Movable):
             if u_bytes > FLPK_MAX_UNCOMPRESSED_BYTES:
                 self.error_note = "TOC entry uncompressed_bytes exceeds 1 GiB limit"
                 return
-            if comp != CHUNK_COMP_NONE and comp != CHUNK_COMP_LZ4:
+            if comp != CHUNK_COMP_NONE and comp != CHUNK_COMP_LZ4 and comp != CHUNK_COMP_TOMBSTONE:
                 self.error_note = "TOC entry has unknown compression mode"
                 return
             if comp == CHUNK_COMP_NONE and c_bytes != u_bytes:
                 self.error_note = "CHUNK_COMP_NONE entry has mismatched compressed/uncompressed sizes"
+                return
+            if comp == CHUNK_COMP_TOMBSTONE and (c_bytes != 0 or u_bytes != 0):
+                self.error_note = "CHUNK_COMP_TOMBSTONE entry must have zero payload size"
                 return
 
             if (h.flags & FLPK_FLAG_WIDE_STR_POOL) != 0:
@@ -1214,6 +1589,13 @@ struct FlpkV3MappedArchive(Movable):
         for i in range(n_len):
             b.append(_ptr_u8(str_base, i))
         return String(unsafe_from_utf8=b)
+
+    def entry_is_tombstone(self, toc_idx: Int) -> Bool:
+        """Returns True if TOC entry `toc_idx` is a VFS delta tombstone."""
+        if not self.valid or toc_idx < 0 or toc_idx >= self.entry_count:
+            return False
+        var e_base = self.addr + Int(self.header.toc_offset) + toc_idx * FLPK_TOC_ENTRY_BYTES
+        return _ptr_u8(e_base, 59) == CHUNK_COMP_TOMBSTONE
 
     def find_by_uuid(self, uuid: AssetUuid, sub_id: UInt16 = 0) -> Int:
         """O(1) Robin-Hood lookup in the mapped UUID table; returns `toc_idx` or `-1`."""

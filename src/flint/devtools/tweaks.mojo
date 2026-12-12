@@ -28,8 +28,19 @@ It is presentation: the panel owns plain numbers and never reaches into the
 simulation. A game that feeds a tweak into a tick reads it between ticks, as
 `ConsoleVars` asks. It draws on a `SimdCanvas`, so it works on every backend.
 """
+from std.collections import Dict
 from std.math import abs, isfinite, sqrt
 from flint.app.engine_app import Resource
+from flint.core.cvars import (
+    CVAR_FLAG_DEV,
+    CVAR_FLAG_READONLY,
+    CVAR_FLAG_RENDERER,
+    CVAR_TYPE_BOOL,
+    CVAR_TYPE_FLOAT,
+    CVAR_TYPE_INT,
+    CVarHandle,
+    CVarRegistry,
+)
 from flint.core.math import Vec3
 from flint.ecs.world import comp_hash64
 from flint.platform.input import InputState
@@ -317,6 +328,9 @@ struct TweakPanel(Resource, Movable):
     var _bounds_y0: Int
     var _bounds_x1: Int
     var _bounds_y1: Int
+    var _name_to_idx: Dict[String, Int]
+    var _cvar_bound_indices: List[Int]
+    var _last_cvar_epoch: UInt64
 
     def __init__(out self, path: String = TWEAK_DEFAULT_PATH, visible: Bool = False):
         self.tweaks = List[Tweak]()
@@ -340,6 +354,9 @@ struct TweakPanel(Resource, Movable):
         self._bounds_y0 = 0
         self._bounds_x1 = 0
         self._bounds_y1 = 0
+        self._name_to_idx = Dict[String, Int]()
+        self._cvar_bound_indices = List[Int]()
+        self._last_cvar_epoch = UInt64(0)
 
     def set_bounds(mut self, x0: Int, y0: Int, x1: Int, y1: Int):
         """Constrains panel anchoring/sizing inside `(x0, y0)..(x1, y1)`."""
@@ -362,6 +379,11 @@ struct TweakPanel(Resource, Movable):
     # ------------------------------------------------------------------
 
     def find(self, name: String) -> Int:
+        var hit = self._name_to_idx.get(name)
+        if hit:
+            var idx = hit.value()
+            if idx >= 0 and idx < len(self.tweaks) and self.tweaks[idx].name == name:
+                return idx
         for i in range(len(self.tweaks)):
             if self.tweaks[i].name == name:
                 return i
@@ -371,8 +393,86 @@ struct TweakPanel(Resource, Movable):
         var existing = self.find(tweak.name)
         if existing >= 0:
             return existing
+        var idx = len(self.tweaks)
+        var nm = tweak.name
         self.tweaks.append(tweak^)
-        return len(self.tweaks) - 1
+        self._name_to_idx[nm] = idx
+        self._cvar_bound_indices.append(-1)
+        return idx
+
+    def project_cvars(
+        mut self,
+        cvars: CVarRegistry,
+        flag_mask: UInt32 = CVAR_FLAG_RENDERER | CVAR_FLAG_DEV,
+    ) -> Int:
+        """Auto-projects numeric/bool CVars matching `flag_mask` from `CVarRegistry` into `TweakPanel`."""
+        var projected = 0
+        for ci in range(cvars.count()):
+            ref m = cvars.metas[ci]
+            if (m.flags & flag_mask) == 0 or (m.flags & CVAR_FLAG_READONLY) != 0:
+                continue
+            if m.kind != CVAR_TYPE_BOOL and m.kind != CVAR_TYPE_INT and m.kind != CVAR_TYPE_FLOAT:
+                continue
+            var tidx = self.find(m.name)
+            if tidx < 0:
+                if m.kind == CVAR_TYPE_BOOL:
+                    tidx = self.toggle(m.name, m.default_i64 != 0)
+                elif m.kind == CVAR_TYPE_INT:
+                    var lo = Int(m.min_val) if m.has_bounds else 0
+                    var hi = Int(m.max_val) if m.has_bounds else max(100, Int(m.default_i64) * 2 + 1)
+                    tidx = self.integer(m.name, Int(m.default_i64), lo, hi)
+                else:
+                    var lo = Float32(m.min_val) if m.has_bounds else min(Float32(0.0), m.default_f32)
+                    var hi = Float32(m.max_val) if m.has_bounds else max(Float32(100.0), abs(m.default_f32) * Float32(2.0) + Float32(1.0))
+                    tidx = self.number(m.name, m.default_f32, lo, hi)
+                projected += 1
+            if tidx >= 0 and tidx < len(self._cvar_bound_indices):
+                var was_bound = self._cvar_bound_indices[tidx] == ci
+                self._cvar_bound_indices[tidx] = ci
+                if not was_bound and not self.tweaks[tidx].dirty:
+                    var cur_v = cvars.get(ci)
+                    if self.tweaks[tidx].value != cur_v:
+                        _ = self.set_index(tidx, cur_v)
+                        self.tweaks[tidx].dirty = False
+        return projected
+
+    def sync_cvars(
+        mut self,
+        mut cvars: CVarRegistry,
+        flag_mask: UInt32 = CVAR_FLAG_RENDERER | CVAR_FLAG_DEV,
+    ) -> Int:
+        """Bidirectionally syncs `TweakPanel` rows with `CVarRegistry`:
+        - Newly registered `RENDERER`/`DEV` CVars are auto-projected.
+        - Dirty tweak edits push into `CVarRegistry`.
+        - External CVar edits (e.g. from `DevConsole` or `GameSettings`) pull into `TweakPanel`.
+        Returns the number of values synchronized.
+        """
+        var prev_epoch = self._last_cvar_epoch
+        var synced = self.project_cvars(cvars, flag_mask)
+        var n = min(len(self.tweaks), len(self._cvar_bound_indices))
+        for ti in range(n):
+            var ci = self._cvar_bound_indices[ti]
+            if ci < 0 or ci >= cvars.count():
+                continue
+            if self.tweaks[ti].dirty:
+                var h = CVarHandle(ci)
+                var k = cvars.metas[ci].kind
+                if k == CVAR_TYPE_BOOL:
+                    _ = cvars.set_bool(h, self.tweaks[ti].value != 0)
+                elif k == CVAR_TYPE_INT:
+                    _ = cvars.set_int(h, Int(self.tweaks[ti].value))
+                else:
+                    _ = cvars.set_float(h, self.tweaks[ti].value)
+                self.tweaks[ti].dirty = False
+                synced += 1
+            elif cvars.dirty_epochs[ci] > prev_epoch:
+                var cv = cvars.get(ci)
+                if self.tweaks[ti].value != cv:
+                    _ = self.set_index(ti, cv)
+                    self.tweaks[ti].dirty = False
+                    synced += 1
+        self._last_cvar_epoch = cvars.global_epoch
+        return synced
 
     def number(mut self, name: String, default: Float32, min_value: Float32, max_value: Float32, step: Float32 = 0) -> Int:
         """A slider for a real number. `step` 0 lets it take any value in the range.

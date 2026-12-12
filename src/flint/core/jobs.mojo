@@ -42,6 +42,7 @@ from flint.core.memory import (
     tls_scratch_sync_epoch,
 )
 from flint.core.profiler import Profiler, ZONE_NONE
+from flint.platform.os import os_join_thread, os_sleep_ms, os_spawn_thread
 
 comptime JobBody = def(Int, Int) thin -> None
 comptime NO_JOB: Int = -1
@@ -261,9 +262,10 @@ struct _JobPoolRef(Copyable, Movable):
 
     @always_inline
     def futex_wake_slot(self, slot: Int):
-        _ = external_call["syscall", Int](
-            SYS_FUTEX, self.slot_done_addr(slot), FUTEX_WAKE_PRIVATE, FUTEX_WAKE_EVERYONE, Int(0), Int(0), Int(0)
-        )
+        comptime if CompilationTarget.is_linux():
+            _ = external_call["syscall", Int](
+                SYS_FUTEX, self.slot_done_addr(slot), FUTEX_WAKE_PRIVATE, FUTEX_WAKE_EVERYONE, Int(0), Int(0), Int(0)
+            )
 
     # ---- Per-worker 64B-aligned Chase-Lev lock-free work-stealing deques ----
 
@@ -429,17 +431,21 @@ struct _JobPoolRef(Copyable, Movable):
         return False
 
     def sleep(self):
-        """Block until a push. Sleepers rises with seq_cst before checking all queues."""
+        """Block until a push. Uses Linux `SYS_FUTEX` when available and cross-OS `os_sleep_ms` elsewhere."""
         _ = self.word(SLEEPERS_WORD)[unsafe_offset=0].fetch_add(1)
         fence[Ordering.SEQUENTIAL]()
         var epoch = Int(self.word(EPOCH_WORD)[unsafe_offset=0].load[ordering=Ordering.SEQUENTIAL]())
         var empty = not self.has_any_work()
         if empty and not self.stopping():
-            _ = external_call["syscall", Int](SYS_FUTEX, self.address + EPOCH_WORD * 8, FUTEX_WAIT_PRIVATE, epoch & 0xFFFFFFFF, Int(0), Int(0), Int(0))
+            comptime if CompilationTarget.is_linux():
+                _ = external_call["syscall", Int](SYS_FUTEX, self.address + EPOCH_WORD * 8, FUTEX_WAIT_PRIVATE, epoch & 0xFFFFFFFF, Int(0), Int(0), Int(0))
+            else:
+                os_sleep_ms(1)
         _ = self.word(SLEEPERS_WORD)[unsafe_offset=0].fetch_sub(1)
 
     def futex_wake(self, count: Int):
-        _ = external_call["syscall", Int](SYS_FUTEX, self.address + EPOCH_WORD * 8, FUTEX_WAKE_PRIVATE, count, Int(0), Int(0), Int(0))
+        comptime if CompilationTarget.is_linux():
+            _ = external_call["syscall", Int](SYS_FUTEX, self.address + EPOCH_WORD * 8, FUTEX_WAKE_PRIVATE, count, Int(0), Int(0), Int(0))
 
     # ---- execution & completion ----
 
@@ -633,28 +639,24 @@ struct JobPool(Movable):
         return True
 
     def start(mut self, workers: Int) -> Bool:
-        """Start the worker threads once. Zero workers is a valid, serial pool."""
+        """Start the worker threads once using cross-OS `os_spawn_thread`. Zero workers is a valid, serial pool."""
         if not self.allocate() or self.workers != 0:
             return False
         self.word(START_GATE_WORD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
-        var attribute_words = List[UInt64](length=8, fill=0)  # pthread_attr_t: 56 bytes
-        var attributes = Int(attribute_words.unsafe_ptr())
-        _ = external_call["pthread_attr_init", Int32](attributes)
-        _ = external_call["pthread_attr_setstacksize", Int32](attributes, UInt64(WORKER_STACK_BYTES))
+        comptime WorkerFn = def(Int) thin abi("C") -> Int
+        var worker_fn: WorkerFn = job_worker
+        var entry_addr = Pointer(to=worker_fn).unsafe_bitcast[Int]()[unsafe_offset=0]
         var target = min(workers, MAX_WORKERS)
         for idx in range(target):
             var boot_addr = self.address + (WORKER_BOOT_WORD + idx * WORKER_BOOT_WORDS) * 8
             var boot = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=boot_addr)
             boot[unsafe_offset=0] = Int64(self.address)
             boot[unsafe_offset=1] = Int64(idx + 1)
-            var handle = UInt64(0)
-            var code = external_call["pthread_create", Int32](Pointer(to=handle), attributes, job_worker, boot_addr)
-            if code != 0:
+            var handle = os_spawn_thread(entry_addr, boot_addr)
+            if handle == UInt64(0):
                 break
             self.word(THREADS_WORD + self.workers)[unsafe_offset=0].store[ordering=Ordering.RELAXED](Int64(handle))
             self.workers += 1
-        _ = external_call["pthread_attr_destroy", Int32](attributes)
-        _ = attribute_words^
         self.word(WORKERS_WORD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(self.workers))
         self.word(START_GATE_WORD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](1)
         return True
@@ -673,7 +675,7 @@ struct JobPool(Movable):
         for index in range(self.workers):
             var handle = UInt64(self.word(THREADS_WORD + index)[unsafe_offset=0].load())
             if handle != 0:
-                _ = external_call["pthread_join", Int32](handle, Int(0))
+                _ = os_join_thread(handle)
         for slot in range(JOB_SLOTS):
             var ov = Int(self.slot_word(slot, SLOT_DEP_OVERFLOW_HEAD)[unsafe_offset=0].load())
             while ov != 0:
@@ -964,15 +966,18 @@ struct JobPool(Movable):
             var done_gen = Int(self.slot_word(slot, SLOT_DONE)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
             if done_gen < req_gen and not r.has_any_work() and not r.stopping():
                 _ = self.word(WAIT_PARKS_WORD)[unsafe_offset=0].fetch_add(1)
-                _ = external_call["syscall", Int](
-                    SYS_FUTEX,
-                    r.slot_done_addr(slot),
-                    FUTEX_WAIT_PRIVATE,
-                    done_gen & 0xFFFFFFFF,
-                    Int(Pointer(to=timeout_ts)),
-                    Int(0),
-                    Int(0),
-                )
+                comptime if CompilationTarget.is_linux():
+                    _ = external_call["syscall", Int](
+                        SYS_FUTEX,
+                        r.slot_done_addr(slot),
+                        FUTEX_WAIT_PRIVATE,
+                        done_gen & 0xFFFFFFFF,
+                        Int(Pointer(to=timeout_ts)),
+                        Int(0),
+                        Int(0),
+                    )
+                else:
+                    os_sleep_ms(1)
             _ = self.slot_word(slot, SLOT_WAITERS)[unsafe_offset=0].fetch_sub(1)
             idle_spins = 0
 

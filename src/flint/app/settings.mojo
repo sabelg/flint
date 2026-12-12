@@ -18,6 +18,12 @@ from flint.app.window_plugin import WindowStateResource
 from flint.assets.json import parse_json
 from flint.assets.json_write import json_quote
 from flint.audio.server import AudioServer, BUS_AMBIENCE, BUS_MASTER, BUS_MUSIC, BUS_SFX, BUS_UI, BUS_VOICE
+from flint.core.cvars import (
+    CVAR_FLAG_ARCHIVE,
+    CVAR_FLAG_RENDERER,
+    CVAR_FLAG_USER_SETTING,
+    CVarRegistry,
+)
 from flint.ecs.world import comp_hash64
 from flint.input.input_map import InputMap
 from flint.platform.os import file_size, make_dirs, player_save_directory_for, read_bytes, write_file_durable
@@ -27,6 +33,28 @@ comptime QUALITY_LOW: Int = 0
 comptime QUALITY_MEDIUM: Int = 1
 comptime QUALITY_HIGH: Int = 2
 comptime QUALITY_ULTRA: Int = 3
+
+
+@fieldwise_init
+struct QualityPresetParams(Copyable, ImplicitlyCopyable, Movable):
+    """Concrete renderer scalability targets mapped from `QUALITY_LOW..QUALITY_ULTRA`."""
+    var quality_level: Int
+    var shadow_resolution: Int
+    var render_scale: Float32
+    var lod_bias: Float32
+    var ssr_enabled: Bool
+    var gi_bounces: Int
+    var anisotropy: Int
+
+
+def quality_preset_params(quality: Int) -> QualityPresetParams:
+    if quality <= QUALITY_LOW:
+        return QualityPresetParams(QUALITY_LOW, 512, Float32(0.75), Float32(1.5), False, 0, 2)
+    if quality == QUALITY_MEDIUM:
+        return QualityPresetParams(QUALITY_MEDIUM, 1024, Float32(0.85), Float32(0.75), False, 1, 4)
+    if quality == QUALITY_HIGH:
+        return QualityPresetParams(QUALITY_HIGH, 2048, Float32(1.0), Float32(0.0), True, 1, 8)
+    return QualityPresetParams(QUALITY_ULTRA, 4096, Float32(1.0), Float32(-0.5), True, 2, 16)
 
 
 def _clamp01(v: Float64, fallback: Float32) -> Float32:
@@ -192,10 +220,123 @@ struct GameSettings(Resource, Copyable, Movable):
         return n
 
     def apply_window(self, mut win_res: WindowStateResource):
-        if len(win_res.windows) == 0:
-            return
-        if win_res.windows[0].fullscreen != self.fullscreen:
-            win_res.windows[0].toggle_fullscreen()
+        """Applies `width`, `height`, and `fullscreen` from settings onto `WindowStateResource`."""
+        if self.width >= 320 and self.height >= 200:
+            if win_res.width != self.width or win_res.height != self.height:
+                win_res.width = self.width
+                win_res.height = self.height
+                win_res.resized = True
+        if len(win_res.windows) > 0:
+            if win_res.windows[0].fullscreen != self.fullscreen:
+                win_res.windows[0].toggle_fullscreen()
+            if not self.fullscreen and self.width >= 320 and self.height >= 200:
+                win_res.windows[0].width = self.width
+                win_res.windows[0].height = self.height
+
+    def quality_params(self) -> QualityPresetParams:
+        return quality_preset_params(self.quality)
+
+    def register_and_sync_cvars(self, mut cvars: CVarRegistry):
+        """Registers and pushes all `GameSettings` fields (`width`, `height`, `vsync`, `QUALITY_*`,
+        audio, input, UI) into the unified `CVarRegistry`."""
+        var user_arch = CVAR_FLAG_USER_SETTING | CVAR_FLAG_ARCHIVE
+        var vid_flags = user_arch | CVAR_FLAG_RENDERER
+        var h_w = cvars.register_int("video.width", self.width, 320, 16384, vid_flags, "window width in pixels")
+        var h_h = cvars.register_int("video.height", self.height, 200, 16384, vid_flags, "window height in pixels")
+        var h_fs = cvars.register_bool("video.fullscreen", self.fullscreen, vid_flags, "fullscreen window mode")
+        var h_vs = cvars.register_bool("video.vsync", self.vsync, vid_flags, "vertical sync (FIFO vs mailbox)")
+        var h_rs = cvars.register_float("video.render_scale", self.render_scale, Float32(0.5), Float32(1.0), vid_flags, "internal render scale")
+        var h_q = cvars.register_int("video.quality", self.quality, QUALITY_LOW, QUALITY_ULTRA, vid_flags, "quality preset (0=low..3=ultra)")
+        _ = cvars.set_int(h_w, self.width)
+        _ = cvars.set_int(h_h, self.height)
+        _ = cvars.set_bool(h_fs, self.fullscreen)
+        _ = cvars.set_bool(h_vs, self.vsync)
+        _ = cvars.set_float(h_rs, self.render_scale)
+        _ = cvars.set_int(h_q, self.quality)
+
+        # Project QUALITY_* scalability tier parameters into live renderer CVars
+        var qp = self.quality_params()
+        var h_sh = cvars.register_int("r.shadow_resolution", qp.shadow_resolution, 256, 8192, CVAR_FLAG_RENDERER, "shadow cascade resolution")
+        var h_lb = cvars.register_float("r.lod_bias", qp.lod_bias, Float32(-2.0), Float32(4.0), CVAR_FLAG_RENDERER, "mesh LOD distance bias")
+        var h_ssr = cvars.register_bool("r.ssr", qp.ssr_enabled, CVAR_FLAG_RENDERER, "screen-space reflections")
+        var h_gi = cvars.register_int("r.gi_bounces", qp.gi_bounces, 0, 4, CVAR_FLAG_RENDERER, "diffuse GI bounce count")
+        var h_an = cvars.register_int("r.anisotropy", qp.anisotropy, 1, 16, CVAR_FLAG_RENDERER, "max texture anisotropy")
+        _ = cvars.set_int(h_sh, qp.shadow_resolution)
+        _ = cvars.set_float(h_lb, qp.lod_bias)
+        _ = cvars.set_bool(h_ssr, qp.ssr_enabled)
+        _ = cvars.set_int(h_gi, qp.gi_bounces)
+        _ = cvars.set_int(h_an, qp.anisotropy)
+
+        # Audio / Input / UI user settings
+        var h_am = cvars.register_float("audio.master", self.master_volume, Float32(0.0), Float32(1.0), user_arch, "master bus volume")
+        var h_amu = cvars.register_float("audio.music", self.music_volume, Float32(0.0), Float32(1.0), user_arch, "music bus volume")
+        var h_as = cvars.register_float("audio.sfx", self.sfx_volume, Float32(0.0), Float32(1.0), user_arch, "sfx bus volume")
+        var h_av = cvars.register_float("audio.voice", self.voice_volume, Float32(0.0), Float32(1.0), user_arch, "voice bus volume")
+        var h_aa = cvars.register_float("audio.ambience", self.ambience_volume, Float32(0.0), Float32(1.0), user_arch, "ambience bus volume")
+        var h_au = cvars.register_float("audio.ui", self.ui_volume, Float32(0.0), Float32(1.0), user_arch, "ui bus volume")
+        var h_ms = cvars.register_float("input.mouse_sensitivity", self.mouse_sensitivity, Float32(0.05), Float32(10.0), user_arch, "mouse look sensitivity")
+        var h_iy = cvars.register_bool("input.invert_y", self.invert_y, user_arch, "invert vertical look axis")
+        var h_sub = cvars.register_bool("ui.subtitles", self.subtitles, user_arch, "show subtitles")
+        var h_cap = cvars.register_int("ui.caption_size", self.caption_size, 12, 64, user_arch, "subtitle font size")
+        var h_lng = cvars.register_string("ui.language", self.language, user_arch, "UI language code")
+        _ = cvars.set_float(h_am, self.master_volume)
+        _ = cvars.set_float(h_amu, self.music_volume)
+        _ = cvars.set_float(h_as, self.sfx_volume)
+        _ = cvars.set_float(h_av, self.voice_volume)
+        _ = cvars.set_float(h_aa, self.ambience_volume)
+        _ = cvars.set_float(h_au, self.ui_volume)
+        _ = cvars.set_float(h_ms, self.mouse_sensitivity)
+        _ = cvars.set_bool(h_iy, self.invert_y)
+        _ = cvars.set_bool(h_sub, self.subtitles)
+        _ = cvars.set_int(h_cap, self.caption_size)
+        _ = cvars.set_string(h_lng, self.language)
+
+    def pull_from_cvars(mut self, cvars: CVarRegistry) -> Bool:
+        """Pulls any modified `video.*`/`audio.*`/`input.*`/`ui.*` CVar values back into `GameSettings`."""
+        var changed = False
+        var hw = cvars.find_handle("video.width")
+        if hw.valid():
+            var v = cvars.get_int(hw)
+            if v >= 320 and v <= 16384 and v != self.width:
+                self.width = v
+                changed = True
+        var hh = cvars.find_handle("video.height")
+        if hh.valid():
+            var v = cvars.get_int(hh)
+            if v >= 200 and v <= 16384 and v != self.height:
+                self.height = v
+                changed = True
+        var hfs = cvars.find_handle("video.fullscreen")
+        if hfs.valid():
+            var v = cvars.get_bool(hfs)
+            if v != self.fullscreen:
+                self.fullscreen = v
+                changed = True
+        var hvs = cvars.find_handle("video.vsync")
+        if hvs.valid():
+            var v = cvars.get_bool(hvs)
+            if v != self.vsync:
+                self.vsync = v
+                changed = True
+        var hrs = cvars.find_handle("video.render_scale")
+        if hrs.valid():
+            var v = cvars.get_float(hrs)
+            if isfinite(v) and v >= Float32(0.5) and v <= Float32(1.0) and v != self.render_scale:
+                self.render_scale = v
+                changed = True
+        var hq = cvars.find_handle("video.quality")
+        if hq.valid():
+            var v = cvars.get_int(hq)
+            if v >= QUALITY_LOW and v <= QUALITY_ULTRA and v != self.quality:
+                self.quality = v
+                changed = True
+        var hlng = cvars.find_handle("ui.language")
+        if hlng.valid():
+            var v = cvars.get_string(hlng)
+            if v.byte_length() > 0 and v.byte_length() <= 16 and v != self.language:
+                self.language = v
+                changed = True
+        return changed
 
     def save_bindings(self, input_map: InputMap) -> Bool:
         if not make_dirs(self.folder()):

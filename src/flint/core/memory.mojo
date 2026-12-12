@@ -477,10 +477,9 @@ struct MemCharge(Movable):
 # ---------------------------------------------------------------------------
 
 struct Arena(Movable):
-    """A bump allocator over one block, charged at its capacity. Allocation is
-    for one thread (the owner's); `reset` frees everything at once. A request
-    that does not fit returns 0 and counts as an overflow: the caller falls back
-    to the heap, and the overlay shows the arena is too small."""
+    """A bump allocator backed by Pure-Mojo `ScratchArena` `mmap` pages (zero libc `aligned_alloc`),
+    charged at its requested capacity. Allocation is for one thread (the owner's); `reset` frees
+    everything at once. A request that does not fit returns 0 and counts as an overflow."""
     var tag: Int
     var base: Int
     var capacity: Int
@@ -490,11 +489,13 @@ struct Arena(Movable):
     var overflows: Int
     var resets: Int
     var charge: MemCharge
+    var _backing: ScratchArena
 
     def __init__(out self, tag: Int, capacity: Int):
         self.tag = tag
         self.capacity = (max(0, capacity) + 63) & ~63
-        self.base = external_call["aligned_alloc", Int](64, self.capacity) if self.capacity > 0 else 0
+        self._backing = ScratchArena(self.capacity, tag, track_mem=False)
+        self.base = (self._backing.head_blk + _SCRATCH_BLK_HDR_BYTES) if (self.capacity > 0 and self._backing.head_blk != 0) else 0
         if self.base == 0:
             self.capacity = 0
         self.used = 0
@@ -514,19 +515,18 @@ struct Arena(Movable):
         self.overflows = move.overflows
         self.resets = move.resets
         self.charge = move.charge^
+        self._backing = move._backing^
 
     def release(mut self):
-        """Idempotently free the arena buffer and release its MemCharge."""
-        if self.base != 0:
-            external_call["free", NoneType](self.base)
-            self.base = 0
+        """Idempotently unmap the backing `ScratchArena` and release its `MemCharge`."""
+        self._backing.release()
+        self.base = 0
         self.capacity = 0
         self.used = 0
         self.charge.release()
 
     def __deinit__(deinit self):
-        if self.base != 0:
-            external_call["free", NoneType](self.base)
+        self._backing.release()
 
     @always_inline
     def alloc(mut self, bytes: Int, align: Int = 16) -> Int:
@@ -547,6 +547,7 @@ struct Arena(Movable):
         return aligned_addr
 
     def reset(mut self):
+        self._backing.reset()
         self.used = 0
         self.allocations = 0
         self.resets += 1
@@ -1102,9 +1103,10 @@ struct SlabAllocatorView(Copyable, Movable):
         var want_batch = _tcache_batch_for(cls)
         var stash_head = 0
         var stash_cnt = 0
-        if rec != 0 and aid > 0 and _tls_tcache_can_bind(rec, self.ctrl_addr, aid):
+        var tslot = _tls_tcache_bind_slot(rec, self.ctrl_addr, aid) if (rec != 0 and aid > 0) else -1
+        if tslot >= 0:
             var cap = _tcache_cap_for(cls)
-            var cur_cnt = _tls_tcache_count(rec, cls)
+            var cur_cnt = _tls_tcache_count_slot(rec, tslot, cls)
             var room = max(0, min(want_batch - 1, cap - cur_cnt))
             while nxt != 0 and stash_cnt < room:
                 var item = nxt
@@ -1123,8 +1125,8 @@ struct SlabAllocatorView(Copyable, Movable):
 
         if cls >= SLAB_CLASS_COUNT:
             _ = self._stat_word(_SLAB_STAT_MED_ALLOCS)[unsafe_offset=0].fetch_add(1)
-        if stash_cnt > 0:
-            _tls_tcache_prepend_chain(rec, self.ctrl_addr, aid, cls, stash_head, stash_cnt)
+        if stash_cnt > 0 and tslot >= 0:
+            _tls_tcache_prepend_chain_slot(rec, tslot, self.ctrl_addr, aid, cls, stash_head, stash_cnt)
         return result
 
     def free(self, ptr: Int) -> Bool:
@@ -1161,14 +1163,15 @@ struct SlabAllocatorView(Copyable, Movable):
 
         var aid = self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].load[ordering=Ordering.RELAXED]()
         var rec = _get_or_create_worker_tls_record()
-        if rec != 0 and aid > 0 and _tls_tcache_can_bind(rec, self.ctrl_addr, aid):
+        var tslot = _tls_tcache_bind_slot(rec, self.ctrl_addr, aid) if (rec != 0 and aid > 0) else -1
+        if tslot >= 0:
             var cap = _tcache_cap_for(cls)
-            if _tls_tcache_count(rec, cls) < cap:
-                _tls_tcache_push(rec, self.ctrl_addr, aid, cls, ptr)
+            if _tls_tcache_count_slot(rec, tslot, cls) < cap:
+                _tls_tcache_push_slot(rec, tslot, self.ctrl_addr, aid, cls, ptr)
                 return True
             # Magazine full: flush half of magazine + ptr back to central freelist in one lock.
             var half = max(1, cap // 2)
-            var flushed = _tls_tcache_pop_chain(rec, cls, half)
+            var flushed = _tls_tcache_pop_chain_slot(rec, tslot, cls, half)
             if flushed[0] != 0 and flushed[1] != 0:
                 Pointer[Int64, MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0] = Int64(flushed[0])
                 self._return_chain_to_central(cls, ptr, flushed[1], flushed[2] + 1)
@@ -1319,8 +1322,9 @@ struct ScratchArena(Movable):
     var peak_bytes: Int
     var allocations: Int
     var resets: Int
+    var track_mem: Bool
 
-    def __init__(out self, initial_bytes: Int = SCRATCH_DEFAULT_BYTES, tag: Int = MEM_FRAME):
+    def __init__(out self, initial_bytes: Int = SCRATCH_DEFAULT_BYTES, tag: Int = MEM_FRAME, track_mem: Bool = True):
         self.tag = tag
         self.head_blk = 0
         self.cur_blk = 0
@@ -1330,6 +1334,7 @@ struct ScratchArena(Movable):
         self.peak_bytes = 0
         self.allocations = 0
         self.resets = 0
+        self.track_mem = track_mem
         _ = memory_install()
         if initial_bytes > 0:
             var blk = self._map_block(initial_bytes)
@@ -1346,6 +1351,7 @@ struct ScratchArena(Movable):
         self.peak_bytes = move.peak_bytes
         self.allocations = move.allocations
         self.resets = move.resets
+        self.track_mem = move.track_mem
 
     def __deinit__(deinit self):
         self._unmap_all()
@@ -1362,7 +1368,8 @@ struct ScratchArena(Movable):
         hdr[unsafe_offset=3] = 0
         self.block_count += 1
         self.total_capacity += sz - _SCRATCH_BLK_HDR_BYTES
-        mem_add(self.tag, sz, 1)
+        if self.track_mem:
+            mem_add(self.tag, sz, 1)
         return blk
 
     def _unmap_all(mut self):
@@ -1371,7 +1378,8 @@ struct ScratchArena(Movable):
             var hdr = Pointer[Int64, MutAnyOrigin](unsafe_from_address=cur)
             var nxt = Int(hdr[unsafe_offset=0])
             var sz = Int(hdr[unsafe_offset=1])
-            mem_add(self.tag, -sz, -1)
+            if self.track_mem:
+                mem_add(self.tag, -sz, -1)
             _munmap_anon(cur, sz)
             cur = nxt
         self.head_blk = 0
@@ -1444,7 +1452,8 @@ struct ScratchArena(Movable):
             var hdr = Pointer[Int64, MutAnyOrigin](unsafe_from_address=cur)
             var nxt = Int(hdr[unsafe_offset=0])
             var sz = Int(hdr[unsafe_offset=1])
-            mem_add(self.tag, -sz, -1)
+            if self.track_mem:
+                mem_add(self.tag, -sz, -1)
             self.block_count -= 1
             self.total_capacity -= sz - _SCRATCH_BLK_HDR_BYTES
             _munmap_anon(cur, sz)
@@ -1453,34 +1462,37 @@ struct ScratchArena(Movable):
         self.used_bytes = 0
 
 
-# ---- POSIX TLS Worker Context (O(1) worker slot + per-thread growable ScratchArena + TCache) ----
+# ---- POSIX TLS Worker Context (O(1) worker slot + per-thread growable ScratchArena + Multi-Tag TCache) ----
 
 comptime _TLS_REC_POOL_OFF: Int = 0
 comptime _TLS_REC_SLOT_OFF: Int = 8
 comptime _TLS_REC_PROF_ADDR_OFF: Int = 16
 comptime _TLS_REC_PROF_RING_OFF: Int = 24
 comptime _TLS_REC_SCRATCH_EPOCH_OFF: Int = 32
-comptime _TLS_REC_ARENA_OFF: Int = 64  # inline ScratchArena stored here (~72 bytes)
-# Per-thread lock-free slab tcache magazine stored at byte offset 256 in the 4096B TLS page:
-#   word 0: bound ctrl_addr
-#   word 1: bound alloc_id
-#   words 2 .. 2 + 2 * SLAB_TOTAL_CLASS_COUNT - 1: pairs of (head_ptr, count) per class
+comptime _TLS_REC_ARENA_OFF: Int = 64  # inline ScratchArena stored here (~80 bytes)
+# Multi-tag lock-free per-worker TLS tcache magazines stored at byte offset 256 in the 4096B TLS page:
+#   8 independent slots (240 bytes each = 1920 bytes total, ending at byte 2176 <= 4096):
+#   Per slot (30 Int64 words):
+#     word 0: bound ctrl_addr
+#     word 1: bound alloc_id
+#     words 2 .. 2 + 2 * SLAB_TOTAL_CLASS_COUNT - 1: pairs of (head_ptr, count) per class
 comptime _TLS_REC_TCACHE_OFF: Int = 256
+comptime _TCACHE_SLOTS: Int = 8
 comptime _TCACHE_W_CTRL: Int = 0
 comptime _TCACHE_W_AID: Int = 1
 comptime _TCACHE_W_BINS: Int = 2
+comptime _TCACHE_SLOT_WORDS: Int = _TCACHE_W_BINS + SLAB_TOTAL_CLASS_COUNT * 2
 
 
 @always_inline
-def _tls_tcache_words(rec: Int) -> Pointer[Int64, MutAnyOrigin]:
-    return Pointer[Int64, MutAnyOrigin](unsafe_from_address=rec + _TLS_REC_TCACHE_OFF)
+def _tls_tcache_slot_words(rec: Int, slot: Int) -> Pointer[Int64, MutAnyOrigin]:
+    return Pointer[Int64, MutAnyOrigin](
+        unsafe_from_address=rec + _TLS_REC_TCACHE_OFF + slot * _TCACHE_SLOT_WORDS * 8
+    )
 
 
-def _tls_tcache_flush_rec(rec: Int):
-    """Flushes all cached slab slots in `rec` back to its bound allocator if still live, else clears."""
-    if rec == 0:
-        return
-    var tw = _tls_tcache_words(rec)
+def _tls_tcache_flush_slot(rec: Int, slot: Int):
+    var tw = _tls_tcache_slot_words(rec, slot)
     var old_ctrl = Int(tw[unsafe_offset=_TCACHE_W_CTRL])
     var old_aid = tw[unsafe_offset=_TCACHE_W_AID]
     if old_ctrl != 0 and old_aid > 0 and _slab_alloc_id_is_live(old_aid):
@@ -1504,8 +1516,16 @@ def _tls_tcache_flush_rec(rec: Int):
         tw[unsafe_offset=_TCACHE_W_BINS + c * 2 + 1] = 0
 
 
+def _tls_tcache_flush_rec(rec: Int):
+    """Flushes all cached slab slots across all multi-tag TLS tcache slots in `rec`."""
+    if rec == 0:
+        return
+    for slot in range(_TCACHE_SLOTS):
+        _tls_tcache_flush_slot(rec, slot)
+
+
 def _tls_tcache_discard_for_alloc_id(aid: Int64):
-    """Discards the calling thread's TLS tcache entries if bound to `aid` (called during allocator teardown)."""
+    """Discards any calling-thread TLS tcache slot bound to `aid` (called during allocator teardown)."""
     if aid <= 0:
         return
     var key = _get_worker_tls_key()
@@ -1514,46 +1534,70 @@ def _tls_tcache_discard_for_alloc_id(aid: Int64):
     var rec = external_call["pthread_getspecific", Int](UInt32(key))
     if rec == 0:
         return
-    var tw = _tls_tcache_words(rec)
-    if tw[unsafe_offset=_TCACHE_W_AID] == aid:
-        tw[unsafe_offset=_TCACHE_W_CTRL] = 0
-        tw[unsafe_offset=_TCACHE_W_AID] = 0
-        for c in range(SLAB_TOTAL_CLASS_COUNT):
-            tw[unsafe_offset=_TCACHE_W_BINS + c * 2] = 0
-            tw[unsafe_offset=_TCACHE_W_BINS + c * 2 + 1] = 0
+    for slot in range(_TCACHE_SLOTS):
+        var tw = _tls_tcache_slot_words(rec, slot)
+        if tw[unsafe_offset=_TCACHE_W_AID] == aid:
+            tw[unsafe_offset=_TCACHE_W_CTRL] = 0
+            tw[unsafe_offset=_TCACHE_W_AID] = 0
+            for c in range(SLAB_TOTAL_CLASS_COUNT):
+                tw[unsafe_offset=_TCACHE_W_BINS + c * 2] = 0
+                tw[unsafe_offset=_TCACHE_W_BINS + c * 2 + 1] = 0
 
 
 @always_inline
-def _tls_tcache_can_bind(rec: Int, ctrl_addr: Int, aid: Int64) -> Bool:
-    var tw = _tls_tcache_words(rec)
-    var cur_aid = tw[unsafe_offset=_TCACHE_W_AID]
-    if cur_aid == aid and Int(tw[unsafe_offset=_TCACHE_W_CTRL]) == ctrl_addr:
-        return True
-    if cur_aid == 0:
-        tw[unsafe_offset=_TCACHE_W_CTRL] = Int64(ctrl_addr)
-        tw[unsafe_offset=_TCACHE_W_AID] = aid
-        return True
-    if not _slab_alloc_id_is_live(cur_aid):
-        for c in range(SLAB_TOTAL_CLASS_COUNT):
-            tw[unsafe_offset=_TCACHE_W_BINS + c * 2] = 0
-            tw[unsafe_offset=_TCACHE_W_BINS + c * 2 + 1] = 0
-        tw[unsafe_offset=_TCACHE_W_CTRL] = Int64(ctrl_addr)
-        tw[unsafe_offset=_TCACHE_W_AID] = aid
-        return True
-    return False
+def _tls_tcache_find_slot(rec: Int, ctrl_addr: Int, aid: Int64) -> Int:
+    for slot in range(_TCACHE_SLOTS):
+        var tw = _tls_tcache_slot_words(rec, slot)
+        if tw[unsafe_offset=_TCACHE_W_AID] == aid and Int(tw[unsafe_offset=_TCACHE_W_CTRL]) == ctrl_addr:
+            return slot
+    return -1
 
 
 @always_inline
-def _tls_tcache_count(rec: Int, cls: Int) -> Int:
-    var tw = _tls_tcache_words(rec)
+def _tls_tcache_bind_slot(rec: Int, ctrl_addr: Int, aid: Int64) -> Int:
+    """Finds or binds a multi-tag TLS tcache slot for `(ctrl_addr, aid)` (up to `_TCACHE_SLOTS=8` live allocators)."""
+    var free_slot = -1
+    var dead_slot = -1
+    for slot in range(_TCACHE_SLOTS):
+        var tw = _tls_tcache_slot_words(rec, slot)
+        var cur_aid = tw[unsafe_offset=_TCACHE_W_AID]
+        if cur_aid == aid and Int(tw[unsafe_offset=_TCACHE_W_CTRL]) == ctrl_addr:
+            return slot
+        if cur_aid == 0 and free_slot < 0:
+            free_slot = slot
+        elif cur_aid != 0 and dead_slot < 0 and not _slab_alloc_id_is_live(cur_aid):
+            dead_slot = slot
+    var chosen = free_slot if free_slot >= 0 else dead_slot
+    if chosen >= 0:
+        var tw = _tls_tcache_slot_words(rec, chosen)
+        if chosen == dead_slot:
+            for c in range(SLAB_TOTAL_CLASS_COUNT):
+                tw[unsafe_offset=_TCACHE_W_BINS + c * 2] = 0
+                tw[unsafe_offset=_TCACHE_W_BINS + c * 2 + 1] = 0
+        tw[unsafe_offset=_TCACHE_W_CTRL] = Int64(ctrl_addr)
+        tw[unsafe_offset=_TCACHE_W_AID] = aid
+        return chosen
+    # All 8 live slots occupied: flush & reclaim victim slot by hash of aid.
+    var victim = Int(aid & Int64(_TCACHE_SLOTS - 1))
+    _tls_tcache_flush_slot(rec, victim)
+    var vtw = _tls_tcache_slot_words(rec, victim)
+    vtw[unsafe_offset=_TCACHE_W_CTRL] = Int64(ctrl_addr)
+    vtw[unsafe_offset=_TCACHE_W_AID] = aid
+    return victim
+
+
+@always_inline
+def _tls_tcache_count_slot(rec: Int, slot: Int, cls: Int) -> Int:
+    var tw = _tls_tcache_slot_words(rec, slot)
     return Int(tw[unsafe_offset=_TCACHE_W_BINS + cls * 2 + 1])
 
 
 @always_inline
 def _tls_tcache_try_pop(rec: Int, ctrl_addr: Int, aid: Int64, cls: Int) -> Int:
-    var tw = _tls_tcache_words(rec)
-    if tw[unsafe_offset=_TCACHE_W_AID] != aid or Int(tw[unsafe_offset=_TCACHE_W_CTRL]) != ctrl_addr:
+    var slot = _tls_tcache_find_slot(rec, ctrl_addr, aid)
+    if slot < 0:
         return 0
+    var tw = _tls_tcache_slot_words(rec, slot)
     var cnt = Int(tw[unsafe_offset=_TCACHE_W_BINS + cls * 2 + 1])
     if cnt <= 0:
         return 0
@@ -1568,8 +1612,8 @@ def _tls_tcache_try_pop(rec: Int, ctrl_addr: Int, aid: Int64, cls: Int) -> Int:
 
 
 @always_inline
-def _tls_tcache_push(rec: Int, ctrl_addr: Int, aid: Int64, cls: Int, ptr: Int):
-    var tw = _tls_tcache_words(rec)
+def _tls_tcache_push_slot(rec: Int, slot: Int, ctrl_addr: Int, aid: Int64, cls: Int, ptr: Int):
+    var tw = _tls_tcache_slot_words(rec, slot)
     tw[unsafe_offset=_TCACHE_W_CTRL] = Int64(ctrl_addr)
     tw[unsafe_offset=_TCACHE_W_AID] = aid
     var head = tw[unsafe_offset=_TCACHE_W_BINS + cls * 2]
@@ -1579,10 +1623,10 @@ def _tls_tcache_push(rec: Int, ctrl_addr: Int, aid: Int64, cls: Int, ptr: Int):
 
 
 @always_inline
-def _tls_tcache_prepend_chain(rec: Int, ctrl_addr: Int, aid: Int64, cls: Int, chain_head: Int, count: Int):
+def _tls_tcache_prepend_chain_slot(rec: Int, slot: Int, ctrl_addr: Int, aid: Int64, cls: Int, chain_head: Int, count: Int):
     if count <= 0 or chain_head == 0:
         return
-    var tw = _tls_tcache_words(rec)
+    var tw = _tls_tcache_slot_words(rec, slot)
     tw[unsafe_offset=_TCACHE_W_CTRL] = Int64(ctrl_addr)
     tw[unsafe_offset=_TCACHE_W_AID] = aid
     var old_head = tw[unsafe_offset=_TCACHE_W_BINS + cls * 2]
@@ -1598,8 +1642,8 @@ def _tls_tcache_prepend_chain(rec: Int, ctrl_addr: Int, aid: Int64, cls: Int, ch
     tw[unsafe_offset=_TCACHE_W_BINS + cls * 2 + 1] += Int64(seen)
 
 
-def _tls_tcache_pop_chain(rec: Int, cls: Int, max_n: Int) -> Tuple[Int, Int, Int]:
-    var tw = _tls_tcache_words(rec)
+def _tls_tcache_pop_chain_slot(rec: Int, slot: Int, cls: Int, max_n: Int) -> Tuple[Int, Int, Int]:
+    var tw = _tls_tcache_slot_words(rec, slot)
     var cnt = Int(tw[unsafe_offset=_TCACHE_W_BINS + cls * 2 + 1])
     var take = min(cnt, max_n)
     if take <= 0:

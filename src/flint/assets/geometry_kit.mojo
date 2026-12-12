@@ -16,7 +16,7 @@ diagonal; `hausdorff_worst_part_relative` is the same distance over that part's 
 """
 from std.math import max, min
 from flint.core.math import Vec3
-from flint.assets.model import NativeModel
+from flint.assets.model import NativeModel, NativeTexture
 from flint.assets.mesh_kit import hausdorff_distance, mesh_bounds, mesh_topology, surface_area
 from flint.assets.meshlet import simplify_mesh_qem
 from flint.assets.mesh_lod import build_meshlets, validate_meshlets
@@ -29,6 +29,48 @@ from flint.assets.retopo_bake import (
 )
 from flint.assets.uv_unwrap import UnwrapConfig, unwrap_mesh, uv_report
 from flint.procedural.remesh import RemeshConfig, isotropic_remesh, pair_quads, triangle_quality
+
+
+def _rgba_to_native_texture(rgba: List[UInt8], width: Int, height: Int) -> NativeTexture:
+    var tex = NativeTexture()
+    tex.width = width
+    tex.height = height
+    var n = width * height
+    tex.pixels = List[UInt32](capacity=n)
+    for i in range(n):
+        var o = i * 4
+        if o + 3 < len(rgba):
+            var r = UInt32(rgba[o])
+            var g = UInt32(rgba[o + 1])
+            var b = UInt32(rgba[o + 2])
+            var a = UInt32(rgba[o + 3])
+            tex.pixels.append((a << 24) | (r << 16) | (g << 8) | b)
+        else:
+            tex.pixels.append(UInt32(0xFFFFFFFF))
+    return tex^
+
+
+def _combine_orm_ao_texture(
+    ao_rgba: List[UInt8],
+    orm_rgba: List[UInt8],
+    width: Int,
+    height: Int,
+) -> NativeTexture:
+    """Packs AO into R (combining ray-baked AO and BVH cavity AO), Roughness into G, Metallic into B."""
+    var tex = NativeTexture()
+    tex.width = width
+    tex.height = height
+    var n = width * height
+    tex.pixels = List[UInt32](capacity=n)
+    for i in range(n):
+        var o = i * 4
+        var ao_r = Int(ao_rgba[o]) if o < len(ao_rgba) else 255
+        var orm_r = Int(orm_rgba[o]) if o < len(orm_rgba) else 255
+        var r = UInt32((ao_r * orm_r + 127) // 255)
+        var g = UInt32(orm_rgba[o + 1]) if o + 1 < len(orm_rgba) else UInt32(140)
+        var b = UInt32(orm_rgba[o + 2]) if o + 2 < len(orm_rgba) else UInt32(0)
+        tex.pixels.append(UInt32(0xFF000000) | (r << 16) | (g << 8) | b)
+    return tex^
 
 
 struct KitOptions(Copyable, Movable):
@@ -178,6 +220,27 @@ def process_model(mut model: NativeModel, opts: KitOptions) raises -> String:
             baked_texels += bmaps.covered_texels
             var bextras = bake_curvature_orm_thickness_bvh(low, bake_res, Float32(2.5))
             baked_extra_texels += bextras.texels_baked
+            # Attach baked normal, ORM/AO, and albedo (when absent) onto NativeModel.textures
+            if bmaps.width > 0 and bmaps.height > 0:
+                if low.texture < 0 and len(bmaps.albedo_rgba) >= bmaps.width * bmaps.height * 4:
+                    var alb_idx = len(model.textures)
+                    model.textures.append(_rgba_to_native_texture(bmaps.albedo_rgba, bmaps.width, bmaps.height))
+                    low.texture = alb_idx
+                    low.base_texcoord = 0
+                if len(bmaps.normal_rgba) >= bmaps.width * bmaps.height * 4:
+                    var nrm_idx = len(model.textures)
+                    model.textures.append(_rgba_to_native_texture(bmaps.normal_rgba, bmaps.width, bmaps.height))
+                    low.normal_orm_texture = nrm_idx
+                    low.normal_texcoord = 0
+                if len(bextras.orm_rgba) >= bmaps.width * bmaps.height * 4:
+                    var orm_idx = len(model.textures)
+                    model.textures.append(
+                        _combine_orm_ao_texture(bmaps.ao_rgba, bextras.orm_rgba, bmaps.width, bmaps.height)
+                    )
+                    low.orm_texture = orm_idx
+                    low.metal_rough_texcoord = 0
+                    low.occlusion_texture = orm_idx
+                    low.occlusion_texcoord = 0
             model.meshes[m] = low^
         var t_out = mesh_topology(model.meshes[m])
         tris_out += t_out.triangles
@@ -195,7 +258,7 @@ def process_model(mut model: NativeModel, opts: KitOptions) raises -> String:
     elif op == "retopo":
         extra = ',"collapses_performed":' + String(retopo_collapses) + ',"max_quadric_error":' + _f(retopo_max_err)
     elif op == "bake":
-        extra = ',"bake_resolution":' + String(bake_res) + ',"texels_baked":' + String(baked_texels) + ',"extra_texels_baked":' + String(baked_extra_texels)
+        extra = ',"bake_resolution":' + String(bake_res) + ',"texels_baked":' + String(baked_texels) + ',"extra_texels_baked":' + String(baked_extra_texels) + ',"textures_attached":' + String(len(model.textures))
     elif op == "remesh":
         var ti = Float64(max(1, tris_in))
         var to = Float64(max(1, tris_out))

@@ -87,6 +87,55 @@ def _other_fields(doc: JsonDocument, node: Int, skip1: String, skip2: String, sk
     return rest^
 
 
+def _rebase_buffer_view_extensions(
+    doc: JsonDocument,
+    view_node: Int,
+    offsets: List[Int],
+    lengths: List[Int],
+) raises -> String:
+    """Rebases `EXT_meshopt_compression` / `KHR_meshopt_compression` `buffer` -> 0 and
+    `byteOffset` -> `offsets[src_buf] + src_off` when `embed_gltf` merges multi-buffer `.gltf` files."""
+    var exts = doc.object_get(view_node, "extensions")
+    if exts < 0 or doc.nodes[exts].kind != JSON_OBJECT:
+        return String()
+    var has_meshopt = (
+        doc.object_get(exts, "EXT_meshopt_compression") >= 0
+        or doc.object_get(exts, "KHR_meshopt_compression") >= 0
+    )
+    if not has_meshopt:
+        return ', "extensions": ' + json_text(doc, exts)
+    var inner = String()
+    for i in range(len(doc.nodes[exts].keys)):
+        ref k = doc.nodes[exts].keys[i]
+        var child = doc.nodes[exts].children[i]
+        if i > 0:
+            inner += ", "
+        if (k == "EXT_meshopt_compression" or k == "KHR_meshopt_compression") and doc.nodes[child].kind == JSON_OBJECT:
+            var mbuf = doc.integer(doc.object_get(child, "buffer"), -1)
+            var moff = doc.integer(doc.object_get(child, "byteOffset"), 0)
+            var mlen = doc.integer(doc.object_get(child, "byteLength"), -1)
+            if (
+                mbuf < 0
+                or mbuf >= len(offsets)
+                or offsets[mbuf] < 0
+                or moff < 0
+                or mlen <= 0
+                or mlen > lengths[mbuf]
+                or moff > lengths[mbuf] - mlen
+            ):
+                raise Error("Invalid EXT_meshopt_compression buffer span in glTF bufferView")
+            inner += (
+                json_quote(k)
+                + ': {"buffer": 0, "byteOffset": '
+                + String(offsets[mbuf] + moff)
+                + _other_fields(doc, child, "buffer", "byteOffset")
+                + "}"
+            )
+        else:
+            inner += json_quote(k) + ": " + json_text(doc, child)
+    return ', "extensions": {' + inner + "}"
+
+
 def unsupported_required_extension(doc: JsonDocument) -> String:
     var required = doc.object_get(doc.root, "extensionsRequired")
     if required >= 0 and doc.nodes[required].kind != 4:
@@ -171,10 +220,12 @@ def embed_gltf(source: List[UInt8], path: String, mut files: List[String]) raise
         if i:
             views += ","
         var resolved_off = 0 if is_fallback_buf else (offsets[index] + off)
+        var rebased_exts = _rebase_buffer_view_extensions(doc, node, offsets, lengths)
         views += (
             '{"buffer":0,"byteOffset":'
             + String(resolved_off)
-            + _other_fields(doc, node, "buffer", "byteOffset")
+            + _other_fields(doc, node, "buffer", "byteOffset", "extensions")
+            + rebased_exts
             + "}"
         )
     var images_text = String()

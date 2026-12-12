@@ -33,6 +33,150 @@ comptime CKPT_TYPE_BOOL: UInt8 = 5
 comptime CKPT_TYPE_STRING: UInt8 = 6
 comptime CKPT_TYPE_BYTES: UInt8 = 7
 comptime CKPT_TYPE_SUBRECORD: UInt8 = 8
+comptime CKPT_TYPE_TYPETREE: UInt8 = 9
+comptime CKPT_TAG_TYPETREE: UInt32 = 0x54545245  # "ERTT" reserved schema TypeTree tag
+
+
+def schema_tag[name: StaticString]() -> UInt32:
+    """Compile-time FNV-1a 32-bit field tag for zero-cost schema TLV encoding."""
+    comptime raw = name.as_bytes()
+    var h: UInt64 = 14695981039346656037
+    for i in range(len(raw)):
+        h ^= UInt64(raw[i])
+        h *= 1099511628211
+    return UInt32((h ^ (h >> 32)) & 0xFFFFFFFF)
+
+
+@fieldwise_init
+struct TypeTreeField(Copyable, Movable):
+    """Describes one named, typed TLV field in a self-describing `TypeTreeSchema`."""
+    var name: String
+    var tag: UInt32
+    var type_id: UInt8
+    var version_added: UInt16
+
+
+struct TypeTreeSchema(Copyable, Movable):
+    """Self-describing comptime/runtime schema TypeTree for forward/backward-compatible TLV streams."""
+    var type_name: String
+    var schema_version: UInt16
+    var min_reader_version: UInt16
+    var fields: List[TypeTreeField]
+
+    def __init__(
+        out self,
+        type_name: String = "",
+        schema_version: Int = 1,
+        min_reader_version: Int = 1,
+    ):
+        self.type_name = type_name
+        self.schema_version = UInt16(max(0, min(65535, schema_version)))
+        self.min_reader_version = UInt16(max(0, min(65535, min_reader_version)))
+        self.fields = List[TypeTreeField]()
+
+    def __init__(out self, *, copy: Self):
+        self.type_name = copy.type_name
+        self.schema_version = copy.schema_version
+        self.min_reader_version = copy.min_reader_version
+        self.fields = copy.fields.copy()
+
+    def add_field(mut self, name: String, type_id: UInt8, version_added: Int = 1):
+        self.fields.append(TypeTreeField(name, ckpt_field_tag(name), type_id, UInt16(max(0, min(65535, version_added)))))
+
+    def add_field_comptime[name: StaticString](mut self, type_id: UInt8, version_added: Int = 1):
+        comptime t = schema_tag[name]()
+        self.fields.append(TypeTreeField(String(name), t, type_id, UInt16(max(0, min(65535, version_added)))))
+
+    def is_compatible_with_reader(self, reader_version: Int) -> Bool:
+        return reader_version >= Int(self.min_reader_version)
+
+    def encode(self) -> List[UInt8]:
+        var out = List[UInt8]()
+        var tn = self.type_name.as_bytes()
+        _put_u16_le(out, UInt16(len(tn)))
+        for i in range(len(tn)):
+            out.append(tn[i])
+        _put_u16_le(out, self.schema_version)
+        _put_u16_le(out, self.min_reader_version)
+        _put_u32_le(out, UInt32(len(self.fields)))
+        for i in range(len(self.fields)):
+            ref f = self.fields[i]
+            var nb = f.name.as_bytes()
+            _put_u16_le(out, UInt16(len(nb)))
+            for k in range(len(nb)):
+                out.append(nb[k])
+            _put_u32_le(out, f.tag)
+            out.append(f.type_id)
+            _put_u16_le(out, f.version_added)
+        return out^
+
+    @staticmethod
+    def decode(raw: List[UInt8]) raises -> Self:
+        if len(raw) < 10:
+            raise Error("TypeTreeSchema: truncated header")
+        var off = 0
+        var tn_len = Int(_get_u16_le(raw, off))
+        off += 2
+        if off + tn_len + 8 > len(raw):
+            raise Error("TypeTreeSchema: truncated type name")
+        var tnb = List[UInt8](capacity=tn_len)
+        for i in range(tn_len):
+            tnb.append(raw[off + i])
+        off += tn_len
+        var sver = Int(_get_u16_le(raw, off)); off += 2
+        var mver = Int(_get_u16_le(raw, off)); off += 2
+        var fcnt = Int(_get_u32_le(raw, off)); off += 4
+        if fcnt < 0 or fcnt > 65536:
+            raise Error("TypeTreeSchema: invalid field count")
+        var schema = Self(String(unsafe_from_utf8=tnb), sver, mver)
+        for _ in range(fcnt):
+            if off + 2 > len(raw):
+                raise Error("TypeTreeSchema: truncated field name length")
+            var flen = Int(_get_u16_le(raw, off)); off += 2
+            if off + flen + 7 > len(raw):
+                raise Error("TypeTreeSchema: truncated field metadata")
+            var fnb = List[UInt8](capacity=flen)
+            for k in range(flen):
+                fnb.append(raw[off + k])
+            off += flen
+            var tag = _get_u32_le(raw, off); off += 4
+            var tid = raw[off]; off += 1
+            var vadd = _get_u16_le(raw, off); off += 2
+            schema.fields.append(TypeTreeField(String(unsafe_from_utf8=fnb), tag, tid, vadd))
+        return schema^
+
+
+@fieldwise_init
+struct UnknownFieldEntry(Copyable, Movable):
+    """Raw preserved TLV record for lossless round-tripping across older/newer engine builds."""
+    var tag: UInt32
+    var type_id: UInt8
+    var payload: List[UInt8]
+
+
+struct UnknownFieldBag(Copyable, Movable):
+    """Stores unread/unknown TLV fields captured from a `CheckpointV2Reader` for lossless re-serialization."""
+    var entries: List[UnknownFieldEntry]
+
+    def __init__(out self):
+        self.entries = List[UnknownFieldEntry]()
+
+    def __init__(out self, *, copy: Self):
+        self.entries = copy.entries.copy()
+
+    def count(self) -> Int:
+        return len(self.entries)
+
+    def clear(mut self):
+        self.entries.clear()
+
+    def write_to(self, mut writer: CheckpointV2Writer):
+        """Re-emits every preserved unknown TLV entry verbatim into `writer`."""
+        for i in range(len(self.entries)):
+            ref e = self.entries[i]
+            writer._begin_field(e.tag, e.type_id, len(e.payload))
+            for k in range(len(e.payload)):
+                writer.body.append(e.payload[k])
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +334,17 @@ struct CheckpointV2Writer(Copyable, Movable):
         self._begin_field(tag, CKPT_TYPE_SUBRECORD, len(encoded))
         for i in range(len(encoded)):
             self.body.append(encoded[i])
+
+    def write_type_tree(mut self, schema: TypeTreeSchema):
+        """Embeds a self-describing `TypeTreeSchema` TLV record inside this checkpoint."""
+        var enc = schema.encode()
+        self._begin_field(CKPT_TAG_TYPETREE, CKPT_TYPE_TYPETREE, len(enc))
+        for i in range(len(enc)):
+            self.body.append(enc[i])
+
+    def write_unknown_bag(mut self, bag: UnknownFieldBag):
+        """Re-emits all preserved unknown TLV fields from `bag` for lossless round-tripping."""
+        bag.write_to(self)
 
     def finish(self) -> List[UInt8]:
         """Serializes the complete self-describing Checkpoint v2 frame."""
@@ -359,6 +514,33 @@ struct CheckpointV2Reader(Copyable, Movable):
         for i in range(flen):
             sub.append(self.data[off + i])
         return CheckpointV2Reader(sub^)
+
+    def read_type_tree(mut self) raises -> TypeTreeSchema:
+        """Decodes the embedded `TypeTreeSchema` record if present."""
+        var slot = self._lookup(CKPT_TAG_TYPETREE, CKPT_TYPE_TYPETREE)
+        if slot < 0:
+            raise Error("CheckpointV2: no embedded TypeTreeSchema")
+        var off = self._fields[slot].offset
+        var flen = self._fields[slot].length
+        var raw = List[UInt8](capacity=flen)
+        for i in range(flen):
+            raw.append(self.data[off + i])
+        return TypeTreeSchema.decode(raw)
+
+    def extract_unknown_fields(self) -> UnknownFieldBag:
+        """Captures all unread TLV fields into an `UnknownFieldBag` for lossless round-trip editing."""
+        var bag = UnknownFieldBag()
+        for i in range(len(self._fields)):
+            if self._read_mask[i]:
+                continue
+            ref sp = self._fields[i]
+            if sp.tag == CKPT_TAG_TYPETREE and sp.type_id == CKPT_TYPE_TYPETREE:
+                continue
+            var payload = List[UInt8](capacity=sp.length)
+            for k in range(sp.length):
+                payload.append(self.data[sp.offset + k])
+            bag.entries.append(UnknownFieldEntry(sp.tag, sp.type_id, payload^))
+        return bag^
 
 
 def pack_checkpoint_v2_lz4(writer: CheckpointV2Writer) -> List[UInt8]:

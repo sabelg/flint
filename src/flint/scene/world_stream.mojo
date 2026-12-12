@@ -6,6 +6,7 @@ against the current entity generation whenever the target cell is resident.
 With a save directory, changed cell contents are written atomically on eviction
 or checkpoint. Scene parent handles remain local to a cell.
 """
+from std.atomic import Atomic
 from std.collections import Dict, List
 from std.ffi import external_call
 from std.math import abs, floor, isfinite
@@ -23,6 +24,7 @@ from flint.assets.flpk_v3 import AssetUuid, Handle
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
 from flint.assets.server import AssetServer, RawBytesAsset
+from flint.core.detmath import DetVec3f64
 from flint.core.jobs import JobPool, NO_JOB
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fnv64, fourcc
@@ -35,7 +37,7 @@ from flint.ecs.world import (
     World,
     comp_hash64,
 )
-from flint.platform.os import file_size, make_dirs, read_bytes, write_file_durable
+from flint.platform.os import file_size, make_dirs, os_sleep_ms, read_bytes, write_file_durable
 from flint.scene.scene import ComponentRegistry, Scene
 from flint.scene.transform_hierarchy import (
     Children,
@@ -117,7 +119,7 @@ struct _CellLoadJobCtx(Movable):
     var raw_bytes: List[UInt8]
     var is_binary: Bool
     var compute_baseline: Bool
-    var registry_ptr: Int
+    var registry: ComponentRegistry
     var staged_world: World
     var staged_entities: List[Entity]
     var parent_slots: List[Int]
@@ -126,6 +128,7 @@ struct _CellLoadJobCtx(Movable):
     var error_msg: String
     var ok: Bool
     var job_handle: Int
+    var worker_done: Int64
 
     def __init__(
         out self,
@@ -135,7 +138,7 @@ struct _CellLoadJobCtx(Movable):
         var raw_bytes: List[UInt8],
         is_binary: Bool,
         compute_baseline: Bool,
-        registry_ptr: Int,
+        var registry: ComponentRegistry,
     ):
         self.cell_idx = cell_idx
         self.cell_id = cell_id
@@ -143,7 +146,7 @@ struct _CellLoadJobCtx(Movable):
         self.raw_bytes = raw_bytes^
         self.is_binary = is_binary
         self.compute_baseline = compute_baseline
-        self.registry_ptr = registry_ptr
+        self.registry = registry^
         self.staged_world = World()
         self.staged_entities = List[Entity]()
         self.parent_slots = List[Int]()
@@ -152,26 +155,137 @@ struct _CellLoadJobCtx(Movable):
         self.error_msg = ""
         self.ok = False
         self.job_handle = NO_JOB
+        self.worker_done = 0
+
+
+struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
+    """Double-precision (`Float64`) floating-origin resource for large open worlds.
+
+    Keeps local physics/render `Vec3` (`Float32`) coordinates near `(0, 0, 0)` while tracking
+    exact `Float64` world-space offset `(origin_x, origin_y, origin_z)` and integer sector coords.
+    """
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.scene.WorldOrigin")
+
+    var origin_x: Float64
+    var origin_y: Float64
+    var origin_z: Float64
+    var sector_size: Float64
+    var rebase_threshold: Float64
+    var rebase_count: Int
+
+    def __init__(
+        out self,
+        origin_x: Float64 = 0.0,
+        origin_y: Float64 = 0.0,
+        origin_z: Float64 = 0.0,
+        sector_size: Float64 = 512.0,
+        rebase_threshold: Float64 = 512.0,
+    ):
+        self.origin_x = origin_x
+        self.origin_y = origin_y
+        self.origin_z = origin_z
+        self.sector_size = max(1.0, sector_size)
+        self.rebase_threshold = max(1.0, rebase_threshold)
+        self.rebase_count = 0
+
+    def sector_x(self) -> Int64:
+        return Int64(floor(self.origin_x / self.sector_size))
+
+    def sector_z(self) -> Int64:
+        return Int64(floor(self.origin_z / self.sector_size))
+
+    def local_to_world(self, local: Vec3) -> DetVec3f64:
+        """Converts local `Float32` coordinates into exact `Float64` world-space coordinates."""
+        return DetVec3f64(
+            self.origin_x + Float64(local.x),
+            self.origin_y + Float64(local.y),
+            self.origin_z + Float64(local.z),
+        )
+
+    def world_to_local(self, world_pos: DetVec3f64) -> Vec3:
+        """Converts exact `Float64` world-space coordinates into local `Float32` coordinates."""
+        return Vec3(
+            Float32(world_pos.x - self.origin_x),
+            Float32(world_pos.y - self.origin_y),
+            Float32(world_pos.z - self.origin_z),
+        )
+
+    def maybe_rebase(mut self, mut world: World, focus_local: Vec3) -> Tuple[Bool, Vec3]:
+        """Rebases all root `LocalTransform` and `GlobalTransform` translations when `focus_local`
+        drifts beyond `rebase_threshold` on X or Z. Returns `(did_rebase, rebased_focus_local)`."""
+        if (
+            abs(Float64(focus_local.x)) < self.rebase_threshold
+            and abs(Float64(focus_local.z)) < self.rebase_threshold
+        ):
+            return (False, focus_local)
+        var sx = floor(Float64(focus_local.x) / self.sector_size) * self.sector_size
+        var sz = floor(Float64(focus_local.z) / self.sector_size) * self.sector_size
+        if sx == 0.0 and sz == 0.0:
+            sx = Float64(focus_local.x)
+            sz = Float64(focus_local.z)
+        self.origin_x += sx
+        self.origin_z += sz
+        var shift = Vec3(Float32(-sx), Float32(0.0), Float32(-sz))
+        var lt_mask = world.bit_for[LocalTransform]()
+        var lt_ents = world.query_entities(lt_mask)
+        for i in range(len(lt_ents)):
+            var e = lt_ents[i]
+            # Shift only root entities (children inherit parent's translation)
+            if not world.has[Parent](e):
+                var lt = world.get_ptr_mut[LocalTransform](e)
+                if lt:
+                    lt.value()[unsafe_offset=0].translation = lt.value()[unsafe_offset=0].translation + shift
+        var gt_mask = world.bit_for[GlobalTransform]()
+        var gt_ents = world.query_entities(gt_mask)
+        for i in range(len(gt_ents)):
+            var gt = world.get_ptr_mut[GlobalTransform](gt_ents[i])
+            if gt:
+                gt.value()[unsafe_offset=0].translation = gt.value()[unsafe_offset=0].translation + shift
+        self.rebase_count += 1
+        return (True, focus_local + shift)
 
 
 struct _CellSaveJobCtx(Movable):
-    """Heap-boxed worker payload for off-thread durable cell eviction saves."""
+    """Heap-boxed worker payload for off-thread cell serialization (`save_flscnb_entities` + `lz4_pack`)
+    and durable write (`fsync` + `rename`)."""
+    var cell_idx: Int
     var save_dir: String
     var save_path: String
     var cell_id: String
-    var data: List[UInt8]
+    var staged_world: World
+    var staged_entities: List[Entity]
+    var baseline: UInt64
+    var registry: ComponentRegistry
+    var did_write: Bool
     var ok: Bool
     var error_msg: String
     var job_handle: Int
+    var worker_done: Int64
 
-    def __init__(out self, save_dir: String, save_path: String, cell_id: String, var data: List[UInt8]):
+    def __init__(
+        out self,
+        cell_idx: Int,
+        save_dir: String,
+        save_path: String,
+        cell_id: String,
+        var staged_world: World,
+        var staged_entities: List[Entity],
+        baseline: UInt64,
+        var registry: ComponentRegistry,
+    ):
+        self.cell_idx = cell_idx
         self.save_dir = save_dir
         self.save_path = save_path
         self.cell_id = cell_id
-        self.data = data^
+        self.staged_world = staged_world^
+        self.staged_entities = staged_entities^
+        self.baseline = baseline
+        self.registry = registry^
+        self.did_write = False
         self.ok = False
         self.error_msg = ""
         self.job_handle = NO_JOB
+        self.worker_done = 0
 
 
 def _alloc_load_ctx(var ctx: _CellLoadJobCtx) -> Int:
@@ -215,23 +329,24 @@ def _free_save_ctx(addr: Int):
 def _world_cell_load_worker(ctx_addr: Int, _chunk: Int):
     """JobPool worker: performs cell disk read + single-pass decode into `staged_world` + baseline hash."""
     ref ctx = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    ref registry = Pointer[ComponentRegistry, ImmutAnyOrigin](unsafe_from_address=ctx.registry_ptr)[unsafe_offset=0]
+    var done_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(Pointer(to=ctx.worker_done)))
     try:
         if ctx.source_disk_path.byte_length() > 0:
             ctx.raw_bytes = read_bytes(ctx.source_disk_path)
             if len(ctx.raw_bytes) == 0:
                 ctx.error_msg = "missing or unreadable world cell file: " + ctx.source_disk_path
                 ctx.ok = False
+                done_ptr[unsafe_offset=0].store(Int64(1))
                 return
         ctx.source_bytes_len = len(ctx.raw_bytes)
         var scene = Scene(ctx.cell_id)
         if ctx.is_binary:
             ctx.staged_entities = scene.load_flscnb_bytes(
-                ctx.staged_world, registry, ctx.raw_bytes, clear_existing=True, resolve_slots=False
+                ctx.staged_world, ctx.registry, ctx.raw_bytes, clear_existing=True, resolve_slots=False
             )
         else:
             ctx.staged_entities = scene.load_flscn_bytes(
-                ctx.staged_world, registry, ctx.raw_bytes, clear_existing=True, resolve_slots=False
+                ctx.staged_world, ctx.registry, ctx.raw_bytes, clear_existing=True, resolve_slots=False
             )
         # Snapshot local parent-slot indices so main-thread commit remaps hierarchy links in O(N).
         var n_ents = len(ctx.staged_entities)
@@ -248,28 +363,42 @@ def _world_cell_load_worker(ctx_addr: Int, _chunk: Int):
                 if hit:
                     ctx.parent_slots[slot] = hit.value()
         var has_slot_hooks = False
-        for ci in range(len(registry.entries)):
-            if registry.entries[ci].has_slot_hooks:
+        for ci in range(len(ctx.registry.entries)):
+            if ctx.registry.entries[ci].has_slot_hooks:
                 has_slot_hooks = True
                 break
         if ctx.compute_baseline and not has_slot_hooks:
             scene.name = ctx.cell_id
-            ctx.baseline = fnv64(scene.save_flscnb_entities(ctx.staged_world, registry, ctx.staged_entities))
+            ctx.baseline = fnv64(scene.save_flscnb_entities(ctx.staged_world, ctx.registry, ctx.staged_entities))
         ctx.raw_bytes.clear()
         ctx.ok = True
     except err:
         ctx.error_msg = String(err)
         ctx.ok = False
+    done_ptr[unsafe_offset=0].store(Int64(1))
 
 
 def _world_cell_save_worker(ctx_addr: Int, _chunk: Int):
-    """JobPool worker: writes evicted dirty cell atomically (`fsync` + `rename`) off the main thread."""
+    """JobPool worker: runs `save_flscnb_entities` + `lz4_pack` + baseline digest + durable atomic
+    write (`fsync` + `rename`) completely off the main thread."""
     ref ctx = Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    if not make_dirs(ctx.save_dir) or not write_file_durable(ctx.save_path, ctx.data):
+    var done_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(Pointer(to=ctx.worker_done)))
+    var scene = Scene(ctx.cell_id)
+    var data = scene.save_flscnb_entities(ctx.staged_world, ctx.registry, ctx.staged_entities)
+    var digest = fnv64(data)
+    if digest == ctx.baseline:
+        ctx.did_write = False
+        ctx.ok = True
+        done_ptr[unsafe_offset=0].store(Int64(1))
+        return
+    if not make_dirs(ctx.save_dir) or not write_file_durable(ctx.save_path, data):
         ctx.error_msg = "could not save streamed cell: " + ctx.cell_id
         ctx.ok = False
+        done_ptr[unsafe_offset=0].store(Int64(1))
         return
+    ctx.did_write = True
     ctx.ok = True
+    done_ptr[unsafe_offset=0].store(Int64(1))
 
 
 struct WorldCellStreamer(Movable):
@@ -318,9 +447,27 @@ struct WorldCellStreamer(Movable):
 
     def __deinit__(deinit self):
         for i in range(len(self._inflight_loads)):
-            _free_load_ctx(self._inflight_loads[i])
+            var addr = self._inflight_loads[i]
+            if addr != 0:
+                ref ctx = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
+                var done_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(Pointer(to=ctx.worker_done)))
+                var spins = 0
+                while done_ptr[unsafe_offset=0].load() == 0:
+                    spins += 1
+                    if spins > 2000:
+                        os_sleep_ms(1)
+            _free_load_ctx(addr)
         for i in range(len(self._inflight_saves)):
-            _free_save_ctx(self._inflight_saves[i])
+            var addr = self._inflight_saves[i]
+            if addr != 0:
+                ref ctx = Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
+                var done_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(Pointer(to=ctx.worker_done)))
+                var spins = 0
+                while done_ptr[unsafe_offset=0].load() == 0:
+                    spins += 1
+                    if spins > 2000:
+                        os_sleep_ms(1)
+            _free_save_ctx(addr)
 
     def pending_async_loads(self) -> Int:
         return len(self._inflight_loads)
@@ -581,11 +728,65 @@ struct WorldCellStreamer(Movable):
             if pool.finished(ctx.job_handle):
                 if not ctx.ok and first_err.byte_length() == 0:
                     first_err = ctx.error_msg
+                elif ctx.ok and ctx.did_write:
+                    self.saves += 1
                 _ = self._inflight_saves.pop(i)
                 _free_save_ctx(addr)
             i -= 1
         if first_err.byte_length() > 0:
             raise Error(first_err)
+
+    def _wait_inflight_save_for_cell(mut self, mut pool: JobPool, cell_idx: Int) raises:
+        """Waits ONLY for an in-flight save matching `cell_idx` (never stalls on unrelated cells)."""
+        var i = len(self._inflight_saves) - 1
+        var first_err = String("")
+        while i >= 0:
+            var addr = self._inflight_saves[i]
+            ref ctx = Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
+            if ctx.cell_idx == cell_idx:
+                pool.wait(ctx.job_handle)
+                if not ctx.ok and first_err.byte_length() == 0:
+                    first_err = ctx.error_msg
+                elif ctx.ok and ctx.did_write:
+                    self.saves += 1
+                _ = self._inflight_saves.pop(i)
+                _free_save_ctx(addr)
+            i -= 1
+        if first_err.byte_length() > 0:
+            raise Error(first_err)
+
+    @staticmethod
+    def _snapshot_cell_to_staged(
+        world: World,
+        registry: ComponentRegistry,
+        entities: List[Entity],
+        mut staged: World,
+        mut staged_ents: List[Entity],
+    ):
+        """Fast main-thread entity snapshot into an isolated staging `World` so `save_flscnb_entities`
+        and `lz4_pack` execute completely off the main thread."""
+        registry.ensure_registered_in_world(staged)
+        staged_ents = staged.merge_from_staged(world, entities)
+        # Remap intra-cell Parent links from live `world` handles onto `staged_ents`.
+        var n_live = len(entities)
+        var n_staged = len(staged_ents)
+        var live_to_slot = Dict[UInt64, Int]()
+        for i in range(n_live):
+            var le = entities[i]
+            if world.is_alive(le):
+                live_to_slot[(UInt64(le.index) << 32) | UInt64(le.generation)] = i
+        for i in range(n_staged):
+            if staged.has[Parent](staged_ents[i]):
+                _ = staged.remove[Parent](staged_ents[i])
+            if staged.has[Children](staged_ents[i]):
+                _ = staged.remove[Children](staged_ents[i])
+        for i in range(min(n_live, n_staged)):
+            var p_opt = world.get_ptr[Parent](entities[i])
+            if p_opt:
+                var pe = p_opt.value()[unsafe_offset=0].entity
+                var hit = live_to_slot.get((UInt64(pe.index) << 32) | UInt64(pe.generation))
+                if hit and hit.value() < n_staged:
+                    _ = set_parent(staged, staged_ents[i], staged_ents[hit.value()])
 
     def flush_async_saves(mut self, mut pool: JobPool) raises:
         """Waits for all off-thread cell eviction saves to complete durably."""
@@ -653,12 +854,15 @@ struct WorldCellStreamer(Movable):
         load_budget: Int = 1,
         time_budget_ms: Float64 = 0,
         wait_for_loads: Bool = False,
+        origin_x: Float64 = 0.0,
+        origin_z: Float64 = 0.0,
     ) raises -> Bool:
         """Two-phase `JobPool`-backed async world streamer:
         - Worker threads perform cell file I/O, LZ4/JSON/binary single-pass decode into a staged `World`,
-          baseline digest calculation, and off-thread durable eviction saves (`fsync` + `rename`).
+          baseline digest calculation, and off-thread eviction serialization (`save_flscnb_entities` +
+          `lz4_pack` + durable `fsync` + `rename`).
         - Main thread commits completed staged cells via single-pass `World.merge_from_staged` within
-          `time_budget_ms` (zero double-decoding, zero main-thread `fsync` stalls).
+          `time_budget_ms`, using `Float64` `WorldOrigin` offsets for unbounded open-world precision.
         Returns `True` when all cells inside `radius` are resident and no async loads remain pending.
         """
         if (
@@ -670,8 +874,8 @@ struct WorldCellStreamer(Movable):
             or time_budget_ms < 0
         ):
             raise Error("invalid world streaming window or budget")
-        var fx = floor(Float64(focus.x) / Float64(self.cell_size))
-        var fz = floor(Float64(focus.z) / Float64(self.cell_size))
+        var fx = floor((origin_x + Float64(focus.x)) / Float64(self.cell_size))
+        var fz = floor((origin_z + Float64(focus.z)) / Float64(self.cell_size))
         if not (fx >= -2147483648 and fx <= 2147483647 and fz >= -2147483648 and fz <= 2147483647):
             raise Error("world streaming focus exceeds grid coordinates")
         var x = Int(fx)
@@ -726,7 +930,6 @@ struct WorldCellStreamer(Movable):
         _ = pool.allocate()
         var dispatched = 0
         var missing = 0
-        var reg_addr = Int(Pointer(to=registry))
         for idx in targets:
             var present = False
             for i in range(len(self._resident)):
@@ -742,9 +945,10 @@ struct WorldCellStreamer(Movable):
             var disk_path = String("")
             var raw_bytes = List[UInt8]()
             var is_bin: Bool
+            if self.save_directory.byte_length() > 0:
+                # Wait ONLY if this specific cell has an in-flight save (no global wait_all stall!).
+                self._wait_inflight_save_for_cell(pool, idx)
             if self.save_directory.byte_length() > 0 and file_size(saved) >= 0:
-                # Ensure any in-flight save to this cell has flushed before reloading it.
-                self._retire_completed_saves(pool, wait_all=True)
                 disk_path = saved
                 is_bin = True
             else:
@@ -770,7 +974,7 @@ struct WorldCellStreamer(Movable):
                 raw_bytes^,
                 is_bin,
                 self.save_directory.byte_length() > 0,
-                reg_addr,
+                registry.copy(),
             )
             var ctx_addr = _alloc_load_ctx(ctx^)
             if ctx_addr == 0:
@@ -803,36 +1007,48 @@ struct WorldCellStreamer(Movable):
                     raise err^
                 _free_load_ctx(addr)
 
-        # 4. Evict cells outside `unload_radius`, offloading dirty `write_file_durable` saves to `JobPool`.
+        # 4. Evict cells outside `unload_radius`, offloading `save_flscnb_entities` + `lz4_pack` + `write_file_durable` to `JobPool`.
         for i in range(len(self._resident) - 1, -1, -1):
             var cidx = self._resident[i].index
             ref cell = self.cells[cidx]
             if abs(cell.x - x) > unload_r or abs(cell.z - z) > unload_r:
                 if self.save_directory.byte_length() > 0:
-                    var scene = Scene(cell.id)
-                    var data = scene.save_flscnb_entities(world, registry, self._resident[i].entities)
-                    var digest = fnv64(data)
-                    if digest != self._resident[i].baseline:
-                        var sctx = _CellSaveJobCtx(self.save_directory, self._save_path(cidx), cell.id, data^)
-                        var saddr = _alloc_save_ctx(sctx^)
-                        if saddr != 0:
-                            var sjob = pool.create(_world_cell_save_worker, saddr, chunks=1)
-                            if sjob != NO_JOB:
-                                Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=saddr)[
-                                    unsafe_offset=0
-                                ].job_handle = sjob
-                                self._inflight_saves.append(saddr)
-                                pool.submit(sjob)
-                                self.async_saves_dispatched += 1
-                                self.saves += 1
-                            else:
-                                _world_cell_save_worker(saddr, 0)
-                                var ok = Pointer[_CellSaveJobCtx, ImmutAnyOrigin](unsafe_from_address=saddr)[
-                                    unsafe_offset=0
-                                ].ok
-                                _free_save_ctx(saddr)
-                                if not ok:
-                                    raise Error("could not save streamed cell: " + cell.id)
+                    var staged_w = World()
+                    var staged_ents = List[Entity]()
+                    Self._snapshot_cell_to_staged(
+                        world, registry, self._resident[i].entities, staged_w, staged_ents
+                    )
+                    var sctx = _CellSaveJobCtx(
+                        cidx,
+                        self.save_directory,
+                        self._save_path(cidx),
+                        cell.id,
+                        staged_w^,
+                        staged_ents^,
+                        self._resident[i].baseline,
+                        registry.copy(),
+                    )
+                    var saddr = _alloc_save_ctx(sctx^)
+                    if saddr != 0:
+                        var sjob = pool.create(_world_cell_save_worker, saddr, chunks=1)
+                        if sjob != NO_JOB:
+                            Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=saddr)[
+                                unsafe_offset=0
+                            ].job_handle = sjob
+                            self._inflight_saves.append(saddr)
+                            pool.submit(sjob)
+                            self.async_saves_dispatched += 1
+                        else:
+                            _world_cell_save_worker(saddr, 0)
+                            ref done_ctx = Pointer[_CellSaveJobCtx, ImmutAnyOrigin](unsafe_from_address=saddr)[
+                                unsafe_offset=0
+                            ]
+                            var ok = done_ctx.ok
+                            var wrote = done_ctx.did_write
+                            _free_save_ctx(saddr)
+                            if not ok:
+                                raise Error("could not save streamed cell: " + cell.id)
+                            if wrote:
                                 self.saves += 1
                 self._unload(world, i)
                 self.evictions += 1
@@ -923,6 +1139,15 @@ def _sys_world_streaming_update(
             found_anchor = True
     if not found_anchor:
         return
+    var origin_x = 0.0
+    var origin_z = 0.0
+    var wo_opt = resources.get_ptr_mut[WorldOrigin]()
+    if wo_opt:
+        ref wo = wo_opt.value()[unsafe_offset=0]
+        var rb = wo.maybe_rebase(world, focus)
+        focus = rb[1]
+        origin_x = wo.origin_x
+        origin_z = wo.origin_z
     ws.last_focus = focus
     try:
         ref pool = _pool_ptr[unsafe_offset=0]
@@ -936,6 +1161,8 @@ def _sys_world_streaming_update(
                 ws.load_budget_per_frame,
                 ws.time_budget_ms,
                 wait_for_loads=not pool.ready(),
+                origin_x=origin_x,
+                origin_z=origin_z,
             )
         else:
             _ = ws.streamer.update(
@@ -963,6 +1190,8 @@ struct WorldStreamingPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable)
         _ = app.world.register_component[WorldStreamingAnchorComponent]()
         if not app.resources.has[WorldStreamingResource]():
             app.insert_resource[WorldStreamingResource](WorldStreamingResource())
+        if not app.resources.has[WorldOrigin]():
+            app.insert_resource[WorldOrigin](WorldOrigin())
         if app.has_system(STAGE_PRE_UPDATE, "flint.scene.world_stream"):
             return
         _ = app.add_system(

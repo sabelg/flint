@@ -174,6 +174,42 @@ def normalize_zero_f64(x: Float64) -> Float64:
     return x
 
 
+@always_inline
+def hash_canonical_f32(x: Float32, seed: UInt64 = 0xCBF29CE484222325) -> UInt64:
+    """FNV-1a 64-bit hash of `normalize_zero_f32(x)` so `-0.0`/`+0.0` and all NaNs hash identically."""
+    var bits = f32_bits(normalize_zero_f32(x))
+    var h = seed
+    for shift in range(4):
+        h = (h ^ UInt64((bits >> UInt32(shift * 8)) & UInt32(0xFF))) * UInt64(0x100000001B3)
+    return h
+
+
+@always_inline
+def hash_canonical_f64(x: Float64, seed: UInt64 = 0xCBF29CE484222325) -> UInt64:
+    """FNV-1a 64-bit hash of `normalize_zero_f64(x)` so `-0.0`/`+0.0` and all NaNs hash identically."""
+    var bits = f64_bits(normalize_zero_f64(x))
+    var h = seed
+    for shift in range(8):
+        h = (h ^ UInt64((bits >> UInt64(shift * 8)) & UInt64(0xFF))) * UInt64(0x100000001B3)
+    return h
+
+
+def hash_canonical_f32_slice(vals: List[Float32], seed: UInt64 = 0xCBF29CE484222325) -> UInt64:
+    """Deterministic canonical FNV-1a 64-bit hash over a `List[Float32]` normalizing `-0.0` and NaN."""
+    var h = seed
+    for i in range(len(vals)):
+        h = hash_canonical_f32(vals[i], h)
+    return h
+
+
+def hash_canonical_f64_slice(vals: List[Float64], seed: UInt64 = 0xCBF29CE484222325) -> UInt64:
+    """Deterministic canonical FNV-1a 64-bit hash over a `List[Float64]` normalizing `-0.0` and NaN."""
+    var h = seed
+    for i in range(len(vals)):
+        h = hash_canonical_f64(vals[i], h)
+    return h
+
+
 def scale_by_pow2(x: Float32, n: Int) -> Float32:
     """x * 2^n with exact powers of two (ldexp). At most three steps, so a
     result that underflows rounds the same way everywhere."""

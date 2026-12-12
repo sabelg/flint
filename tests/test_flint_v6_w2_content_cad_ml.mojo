@@ -29,6 +29,8 @@ from flint.assets.cooker_v2 import (
     TEX_FMT_BC7_SRGB,
     TEX_FMT_BC7_UNORM,
     cook_png_texture_bundle,
+    cook_workspace,
+    prune_cook_cache_lru,
 )
 from flint.assets.flpk_v3 import decode_texture_tail_slab
 from flint.assets.flmat import FlmatAsset
@@ -42,13 +44,15 @@ from flint.assets.glb_native import (
     meshopt_encode_index_buffer,
     meshopt_encode_index_sequence,
     meshopt_encode_vertex_buffer,
+    meshopt_encode_vertex_buffer_v1,
     parse_gltf_samplers,
     parse_native_glb,
     resolve_texture_samplers,
 )
+from flint.assets.glb_writer import encode_native_glb
 from flint.assets.server import AssetServer
 from flint.assets.watcher import AssetWatcher
-from flint.assets.gltf_resources import unsupported_required_extension
+from flint.assets.gltf_resources import embed_gltf, unsupported_required_extension
 from flint.assets.json import parse_json
 from flint.assets.ktx2 import (
     DFD_MODEL_RGBSDA,
@@ -105,6 +109,7 @@ from flint.assets.virtual_mesh_pack import (
     pack_flvm_meshlets_compressed,
     unpack_flvm_meshlets_compressed,
 )
+from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec2, Vec3
 from flint.ml.gpu import GpuMatmul, try_create_max_context
 from flint.ml.onnx import op_code
@@ -1280,6 +1285,311 @@ def test_pillar6_r2_asset_wiring_depgraph_and_fbx_zlib() raises:
     print("  [PASS] Pillar 6: Round 2 live GLB meshopt/KTX2, cooker KTX2, uv_unwrap/retopo_bake, DepGraph/DDC/watcher & FBX zlib/Cluster")
 
 
+def _v7_build_fbx_layered_tex_model_multiskin() -> List[UInt8]:
+    """Builds a binary FBX 7.4 fixture with:
+      - Geometry (quad with `LayerElementUV` `ByPolygonVertex` + `IndexToDirect` + `UVIndex` creating a UV seam,
+        and `LayerElementNormal` `ByPolygon` + `Direct`)
+      - Material + 2 Texture objects wired via `OP` Connections (`DiffuseColor`, `NormalMap`)
+      - Parent/Child `Model` nodes with `Lcl Translation` TRS
+      - 2 separate `Deformer` Skin hierarchies (multi-skin!)
+    """
+    var out = List[UInt8]()
+    for b in "Kaydara FBX Binary  ".as_bytes():
+        out.append(b)
+    out.append(UInt8(0x00)); out.append(UInt8(0x1A)); out.append(UInt8(0x00))
+    _r2_push_u32(out, UInt32(7400))
+
+    var objs_st = _r2_fbx_begin(out, "Objects", 0, 0)
+
+    # Geometry UID=100 (2 triangles sharing diagonal 0-2, with distinct UVs per triangle on shared vertices)
+    var gp = List[UInt8]()
+    _r2_fbx_i64(gp, Int64(100)); _r2_fbx_str(gp, "SeamQuad"); _r2_fbx_str(gp, "Mesh")
+    var gst = _r2_fbx_begin(out, "Geometry", 3, len(gp))
+    for b in gp: out.append(b)
+    var verts: List[Float64] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]
+    var vp = List[UInt8](); _r2_fbx_zlib_f64_arr(vp, verts)
+    _r2_fbx_leaf(out, "Vertices", 1, vp)
+    var pvi: List[Int32] = [0, 1, -3, 0, 2, -4]
+    var pp = List[UInt8](); _r2_fbx_zlib_i32_arr(pp, pvi)
+    _r2_fbx_leaf(out, "PolygonVertexIndex", 1, pp)
+
+    # LayerElementUV: ByPolygonVertex + IndexToDirect + UVIndex (shared vertex 0 has UV 0 in tri0, UV 4 in tri1)
+    var uv_st = _r2_fbx_begin(out, "LayerElementUV", 0, 0)
+    var mp_p = List[UInt8](); _r2_fbx_str(mp_p, "ByPolygonVertex")
+    _r2_fbx_leaf(out, "MappingInformationType", 1, mp_p)
+    var rf_p = List[UInt8](); _r2_fbx_str(rf_p, "IndexToDirect")
+    _r2_fbx_leaf(out, "ReferenceInformationType", 1, rf_p)
+    var uvs: List[Float64] = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.5, 0.5]
+    var uvp = List[UInt8](); _r2_fbx_zlib_f64_arr(uvp, uvs)
+    _r2_fbx_leaf(out, "UV", 1, uvp)
+    var uv_idxs: List[Int32] = [0, 1, 2, 4, 2, 3]
+    var uvip = List[UInt8](); _r2_fbx_zlib_i32_arr(uvip, uv_idxs)
+    _r2_fbx_leaf(out, "UVIndex", 1, uvip)
+    _r2_fbx_end(out, uv_st, True)
+
+    # LayerElementNormal: ByPolygon + Direct (2 polygon normals)
+    var n_st = _r2_fbx_begin(out, "LayerElementNormal", 0, 0)
+    var nmp_p = List[UInt8](); _r2_fbx_str(nmp_p, "ByPolygon")
+    _r2_fbx_leaf(out, "MappingInformationType", 1, nmp_p)
+    var nrf_p = List[UInt8](); _r2_fbx_str(nrf_p, "Direct")
+    _r2_fbx_leaf(out, "ReferenceInformationType", 1, nrf_p)
+    var nrms: List[Float64] = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0]
+    var nrmp = List[UInt8](); _r2_fbx_zlib_f64_arr(nrmp, nrms)
+    _r2_fbx_leaf(out, "Normals", 1, nrmp)
+    _r2_fbx_end(out, n_st, True)
+    _r2_fbx_end(out, gst, True)
+
+    # Material UID=200
+    var m_props = List[UInt8]()
+    _r2_fbx_i64(m_props, Int64(200)); _r2_fbx_str(m_props, "HeroMat"); _r2_fbx_str(m_props, "")
+    _r2_fbx_leaf(out, "Material", 3, m_props)
+
+    # Textures UID=210 (albedo) and UID=211 (normal)
+    var t1_props = List[UInt8]()
+    _r2_fbx_i64(t1_props, Int64(210)); _r2_fbx_str(t1_props, "AlbedoTex"); _r2_fbx_str(t1_props, "")
+    var t1_st = _r2_fbx_begin(out, "Texture", 3, len(t1_props))
+    for b in t1_props: out.append(b)
+    var t1_rf = List[UInt8](); _r2_fbx_str(t1_rf, "textures/hero_albedo.png")
+    _r2_fbx_leaf(out, "RelativeFilename", 1, t1_rf)
+    _r2_fbx_end(out, t1_st, True)
+
+    var t2_props = List[UInt8]()
+    _r2_fbx_i64(t2_props, Int64(211)); _r2_fbx_str(t2_props, "NormalTex"); _r2_fbx_str(t2_props, "")
+    var t2_st = _r2_fbx_begin(out, "Texture", 3, len(t2_props))
+    for b in t2_props: out.append(b)
+    var t2_rf = List[UInt8](); _r2_fbx_str(t2_rf, "textures/hero_normal.png")
+    _r2_fbx_leaf(out, "RelativeFilename", 1, t2_rf)
+    _r2_fbx_end(out, t2_st, True)
+
+    # Model hierarchy: RootModel (UID=500, translation=(1,2,3)) -> ChildModel (UID=501)
+    var m1_props = List[UInt8]()
+    _r2_fbx_i64(m1_props, Int64(500)); _r2_fbx_str(m1_props, "RootModel"); _r2_fbx_str(m1_props, "Mesh")
+    var m1_st = _r2_fbx_begin(out, "Model", 3, len(m1_props))
+    for b in m1_props: out.append(b)
+    var m1_p70 = _r2_fbx_begin(out, "Properties70", 0, 0)
+    var m1_tr = List[UInt8]()
+    _r2_fbx_str(m1_tr, "Lcl Translation"); _r2_fbx_str(m1_tr, "Lcl Translation"); _r2_fbx_str(m1_tr, ""); _r2_fbx_str(m1_tr, "A")
+    _r2_fbx_f64(m1_tr, 1.0); _r2_fbx_f64(m1_tr, 2.0); _r2_fbx_f64(m1_tr, 3.0)
+    _r2_fbx_leaf(out, "P", 7, m1_tr)
+    _r2_fbx_end(out, m1_p70, True)
+    _r2_fbx_end(out, m1_st, True)
+
+    var m2_props = List[UInt8]()
+    _r2_fbx_i64(m2_props, Int64(501)); _r2_fbx_str(m2_props, "ChildModel"); _r2_fbx_str(m2_props, "Mesh")
+    _r2_fbx_leaf(out, "Model", 3, m2_props)
+
+    # Two separate Skins (UID=300 and UID=350) with clusters (UID=301 and UID=351)
+    var sk1_p = List[UInt8](); _r2_fbx_i64(sk1_p, Int64(300)); _r2_fbx_str(sk1_p, "SkinA"); _r2_fbx_str(sk1_p, "Skin")
+    _r2_fbx_leaf(out, "Deformer", 3, sk1_p)
+    var cl1_p = List[UInt8](); _r2_fbx_i64(cl1_p, Int64(301)); _r2_fbx_str(cl1_p, "BoneA"); _r2_fbx_str(cl1_p, "Cluster")
+    var cl1_st = _r2_fbx_begin(out, "Deformer", 3, len(cl1_p))
+    for b in cl1_p: out.append(b)
+    var c1_idx = List[UInt8](); var c1i: List[Int32] = [0, 1]; _r2_fbx_zlib_i32_arr(c1_idx, c1i)
+    var c1_w = List[UInt8](); var c1w: List[Float64] = [1.0, 1.0]; _r2_fbx_zlib_f64_arr(c1_w, c1w)
+    _r2_fbx_leaf(out, "Indexes", 1, c1_idx); _r2_fbx_leaf(out, "Weights", 1, c1_w)
+    _r2_fbx_end(out, cl1_st, True)
+
+    var sk2_p = List[UInt8](); _r2_fbx_i64(sk2_p, Int64(350)); _r2_fbx_str(sk2_p, "SkinB"); _r2_fbx_str(sk2_p, "Skin")
+    _r2_fbx_leaf(out, "Deformer", 3, sk2_p)
+    var cl2_p = List[UInt8](); _r2_fbx_i64(cl2_p, Int64(351)); _r2_fbx_str(cl2_p, "BoneB"); _r2_fbx_str(cl2_p, "Cluster")
+    var cl2_st = _r2_fbx_begin(out, "Deformer", 3, len(cl2_p))
+    for b in cl2_p: out.append(b)
+    var c2_idx = List[UInt8](); var c2i: List[Int32] = [2, 3]; _r2_fbx_zlib_i32_arr(c2_idx, c2i)
+    var c2_w = List[UInt8](); var c2w: List[Float64] = [1.0, 1.0]; _r2_fbx_zlib_f64_arr(c2_w, c2w)
+    _r2_fbx_leaf(out, "Indexes", 1, c2_idx); _r2_fbx_leaf(out, "Weights", 1, c2_w)
+    _r2_fbx_end(out, cl2_st, True)
+
+    _r2_fbx_end(out, objs_st, True)
+
+    # Connections: OP textures -> material, OO child->parent model, OO geom->model, OO clusters->skins->geom
+    var conn_st = _r2_fbx_begin(out, "Connections", 0, 0)
+    var op1 = List[UInt8](); _r2_fbx_str(op1, "OP"); _r2_fbx_i64(op1, Int64(210)); _r2_fbx_i64(op1, Int64(200)); _r2_fbx_str(op1, "DiffuseColor")
+    _r2_fbx_leaf(out, "C", 4, op1)
+    var op2 = List[UInt8](); _r2_fbx_str(op2, "OP"); _r2_fbx_i64(op2, Int64(211)); _r2_fbx_i64(op2, Int64(200)); _r2_fbx_str(op2, "NormalMap")
+    _r2_fbx_leaf(out, "C", 4, op2)
+    var oo_pairs: List[Tuple[Int64, Int64]] = [
+        (Int64(501), Int64(500)),
+        (Int64(100), Int64(500)),
+        (Int64(301), Int64(300)),
+        (Int64(300), Int64(100)),
+        (Int64(351), Int64(350)),
+        (Int64(350), Int64(100)),
+    ]
+    for ci in range(len(oo_pairs)):
+        var cp = List[UInt8]()
+        _r2_fbx_str(cp, "OO"); _r2_fbx_i64(cp, oo_pairs[ci][0]); _r2_fbx_i64(cp, oo_pairs[ci][1])
+        _r2_fbx_leaf(out, "C", 3, cp)
+    _r2_fbx_end(out, conn_st, True)
+
+    for _ in range(13):
+        out.append(UInt8(0))
+    return out^
+
+
+def test_pillar7_v7_assets_meshopt_ddc_bake_usd_crate_fbx_live() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#64) Meshopt 0xA1 v1 vertex stream roundtrip + multi-buffer embed_gltf EXT_meshopt_compression rebase
+    var raw_v = List[UInt8](capacity=32 * 12)
+    for i in range(32):
+        var fx = Float32(i) * Float32(0.25)
+        var fy = Float32(i & 3) * Float32(0.5)
+        var fz = Float32(1.0)
+        var bx = bitcast[DType.uint32](fx); var by = bitcast[DType.uint32](fy); var bz = bitcast[DType.uint32](fz)
+        for s in range(4): raw_v.append(UInt8((bx >> UInt32(s * 8)) & 0xFF))
+        for s in range(4): raw_v.append(UInt8((by >> UInt32(s * 8)) & 0xFF))
+        for s in range(4): raw_v.append(UInt8((bz >> UInt32(s * 8)) & 0xFF))
+    var enc_v1 = meshopt_encode_vertex_buffer_v1(raw_v, 32, 12)
+    assert_true(len(enc_v1) > 0 and enc_v1[0] == UInt8(0xA1))
+    var dec_v1 = meshopt_decode_vertex_buffer(enc_v1, 32, 12)
+    assert_true(dec_v1[0] and len(dec_v1[1]) == len(raw_v))
+    for i in range(len(raw_v)):
+        assert_equal(dec_v1[1][i], raw_v[i])
+
+    # Multi-buffer .gltf with buffer 0 = 64B pad, buffer 1 = meshopt compressed verts/tris, buffer 2 = fallback!
+    var m_dir = "/tmp/flint_v7_meshopt_" + String(pid)
+    _ = make_dirs(m_dir)
+    var pad_bin = List[UInt8](length=64, fill=UInt8(0x55))
+    assert_true(write_file_durable(m_dir + "/pad.bin", pad_bin, sync=False))
+    var tri_verts = List[UInt8](capacity=3 * 12)
+    var tpts: List[Float32] = [0.0, 0.0, 0.0,  2.0, 0.0, 0.0,  0.0, 3.0, 0.0]
+    for i in range(len(tpts)):
+        var b = bitcast[DType.uint32](tpts[i])
+        for s in range(4): tri_verts.append(UInt8((b >> UInt32(s * 8)) & 0xFF))
+    var m_vbuf = meshopt_encode_vertex_buffer_v1(tri_verts, 3, 12)
+    var m_ibuf = meshopt_encode_index_buffer([UInt32(0), UInt32(1), UInt32(2)])
+    var comp_bin = m_vbuf.copy()
+    var ibuf_off = len(comp_bin)
+    for i in range(len(m_ibuf)): comp_bin.append(m_ibuf[i])
+    assert_true(write_file_durable(m_dir + "/comp.bin", comp_bin, sync=False))
+    var gltf_txt = (
+        '{"asset":{"version":"2.0"},"extensionsUsed":["EXT_meshopt_compression"],'
+        + '"buffers":['
+        + '{"uri":"pad.bin","byteLength":64},'
+        + '{"uri":"comp.bin","byteLength":' + String(len(comp_bin)) + '},'
+        + '{"byteLength":64,"extensions":{"EXT_meshopt_compression":{"fallback":true}}}],'
+        + '"bufferViews":['
+        + '{"buffer":2,"byteOffset":0,"byteLength":36,"byteStride":12,"extensions":{"EXT_meshopt_compression":{"buffer":1,"byteOffset":0,"byteLength":' + String(len(m_vbuf)) + ',"byteStride":12,"count":3,"mode":"ATTRIBUTES"}}},'
+        + '{"buffer":2,"byteOffset":36,"byteLength":12,"extensions":{"EXT_meshopt_compression":{"buffer":1,"byteOffset":' + String(ibuf_off) + ',"byteLength":' + String(len(m_ibuf)) + ',"byteStride":4,"count":3,"mode":"TRIANGLES"}}}],'
+        + '"accessors":['
+        + '{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},'
+        + '{"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}],'
+        + '"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],'
+        + '"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}'
+    )
+    var gltf_src = List[UInt8](gltf_txt.as_bytes())
+    var emb_files = List[String]()
+    var emb_glb = embed_gltf(gltf_src, m_dir + "/multi.gltf", emb_files)
+    var parsed_multi = parse_native_glb(emb_glb)
+    assert_true(len(parsed_multi.meshes) == 1)
+    assert_equal(parsed_multi.meshes[0].vertex_count(), 3)
+    assert_true(abs(parsed_multi.meshes[0].positions[3] - Float32(2.0)) < Float32(1e-4))
+    assert_true(abs(parsed_multi.meshes[0].positions[7] - Float32(3.0)) < Float32(1e-4))
+
+    # 2. (#69) geometry_kit.process_model("bake") attaches baked textures onto NativeModel!
+    var bake_mdl = NativeModel()
+    bake_mdl.meshes.append(uv_unwrap(_make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)).mesh.copy())
+    var b_opts = KitOptions("bake")
+    b_opts.resolution = 16
+    var b_json = process_model(bake_mdl, b_opts)
+    assert_true("textures_attached" in b_json)
+    assert_true(len(bake_mdl.textures) >= 2)
+    assert_true(bake_mdl.meshes[0].normal_orm_texture >= 0)
+    assert_true(bake_mdl.meshes[0].orm_texture >= 0)
+    assert_true(bake_mdl.meshes[0].occlusion_texture >= 0)
+    var baked_glb = encode_native_glb(bake_mdl)
+    assert_true(len(baked_glb) > 64)
+
+    # 3. (#71) Real Binary Pixar Crate `.usdc` (TOKENS/STRINGS/FIELDS/FIELDSETS/PATHS/SPECS + LZ4) + FBX Layers/Tex/TRS/Multi-Skin
+    var usd_mdl = NativeModel()
+    usd_mdl.meshes.append(_make_box_mesh(0.0, 0.0, 0.0, 1.0, 2.0, 1.0))
+    var usd_mat = FlmatAsset("CrateMetal")
+    usd_mat.base_color = Vec3(0.2, 0.6, 0.9)
+    usd_mat.roughness = Float32(0.25)
+    usd_mat.metallic = Float32(0.95)
+    var usd_cam = UsdCamera("ShotCam", Vec3(1.0, 2.0, 5.0), Float32(50.0))
+    var usd_sk = UsdSkeletonData("CrateSkel")
+    usd_sk.joints.append("Root"); usd_sk.bind_translations.append(Vec3(0.0, 1.0, 0.0))
+    var crate_bytes = export_usdc(usd_mdl, [usd_cam.copy()], [usd_mat.copy()], [usd_sk.copy()])
+    # Verify real 6-section Crate TOC (NOT ASCII `#usda` text!)
+    var crate_str_chk = String(unsafe_from_utf8=crate_bytes)
+    assert_false("#usda 1.0" in crate_str_chk)
+    var crate_scene = import_usdc(crate_bytes)
+    assert_true(crate_scene.valid)
+    assert_equal(crate_scene.format_tag, "usdc")
+    assert_equal(len(crate_scene.model.meshes), 1)
+    assert_equal(crate_scene.model.meshes[0].vertex_count(), usd_mdl.meshes[0].vertex_count())
+    assert_equal(len(crate_scene.model.meshes[0].indices), len(usd_mdl.meshes[0].indices))
+    assert_equal(len(crate_scene.materials), 1)
+    assert_true(abs(crate_scene.materials[0].metallic - Float32(0.95)) < Float32(1e-3))
+    assert_equal(len(crate_scene.cameras), 1)
+    assert_true(abs(crate_scene.cameras[0].focal_length_mm - Float32(50.0)) < Float32(1e-3))
+    assert_equal(len(crate_scene.skeletons), 1)
+    assert_equal(crate_scene.skeletons[0].joints[0], "Root")
+
+    # FBX LayerElementUV (ByPolygonVertex+IndexToDirect+UVIndex), LayerElementNormal (ByPolygon), Texture->FlmatAsset, Model TRS, Multi-Skin
+    var adv_fbx = _v7_build_fbx_layered_tex_model_multiskin()
+    var adv_scene = import_fbx_binary(adv_fbx)
+    assert_true(adv_scene.valid)
+    assert_equal(len(adv_scene.model.meshes), 1)
+    # Vertex 0 split into 2 distinct UV/normal corners -> > 4 vertices!
+    assert_true(adv_scene.model.meshes[0].vertex_count() > 4)
+    assert_equal(len(adv_scene.model.meshes[0].indices), 6)
+    assert_equal(len(adv_scene.model.meshes[0].texcoords), adv_scene.model.meshes[0].vertex_count() * 2)
+    assert_equal(len(adv_scene.model.meshes[0].normals), adv_scene.model.meshes[0].vertex_count() * 3)
+    assert_equal(len(adv_scene.materials), 1)
+    assert_equal(adv_scene.materials[0].albedo_tex.rel_path, "textures/hero_albedo.png")
+    assert_equal(adv_scene.materials[0].normal_tex.rel_path, "textures/hero_normal.png")
+    assert_true(len(adv_scene.model.nodes) >= 2)
+    assert_true(abs(adv_scene.model.nodes[0].translation.x - Float32(1.0)) < Float32(1e-4))
+    assert_equal(len(adv_scene.model.nodes[0].children), 1)
+    assert_equal(len(adv_scene.model.skins), 2)
+
+    # 4. (#68 + #71) Live USD/FBX in cook_workspace + AssetServer async DDC + .flcook LRU pruning
+    var ws_dir = "/tmp/flint_v7_ws_" + String(pid)
+    var ws_cache = ws_dir + "_cache"
+    var ws_flpk = ws_dir + "_out.flpk"
+    _ = make_dirs(ws_dir)
+    _ = make_dirs(ws_cache)
+    assert_true(write_file_durable(ws_dir + "/crate_box.usdc", crate_bytes, sync=False))
+    assert_true(write_file_durable(ws_dir + "/seam_quad.fbx", adv_fbx, sync=False))
+    var pool = JobPool()
+    assert_true(pool.start(2))
+    var cook_rep = cook_workspace(ws_dir, ws_flpk, pool, cache_dir=ws_cache)
+    assert_true(cook_rep.ok)
+    assert_equal(cook_rep.total_assets, 2)
+    assert_equal(cook_rep.failed_count, 0)
+
+    # AssetServer live loose-loading + async DDC hit on `.usdc` and `.fbx`!
+    var srv_a = AssetServer()
+    _ = srv_a.watch_loose_directory(ws_dir)
+    srv_a.set_cook_cache_dir(ws_cache)
+    srv_a.attach_job_pool(pool)
+    var h_usdc = srv_a.load_mesh_async("crate_box.usdc")
+    var h_fbx = srv_a.load_mesh_async("seam_quad.fbx")
+    for _ in range(200):
+        _ = srv_a.tick()
+        if srv_a.meshes.is_loaded(h_usdc) and srv_a.meshes.is_loaded(h_fbx):
+            break
+        _ = external_call["usleep", Int32](Int32(1000))
+    assert_true(srv_a.meshes.is_loaded(h_usdc))
+    assert_true(srv_a.meshes.is_loaded(h_fbx))
+    assert_true(srv_a.ddc_hits >= 2)
+    pool.stop()
+
+    # `.flcook` LRU cache pruning
+    var lru_dir = "/tmp/flint_v7_lru_" + String(pid)
+    _ = make_dirs(lru_dir)
+    var blk_1k = List[UInt8](length=1024, fill=UInt8(0xAB))
+    assert_true(write_file_durable(lru_dir + "/a.flcook", blk_1k, sync=False))
+    assert_true(write_file_durable(lru_dir + "/b.flcook", blk_1k, sync=False))
+    assert_true(write_file_durable(lru_dir + "/c.flcook", blk_1k, sync=False))
+    var evicted = prune_cook_cache_lru(lru_dir, max_bytes=1500)
+    assert_equal(evicted, 2)
+    _ = remove_file(ws_flpk)
+    print("  [PASS] Pillar 7: Round 3 v7 meshopt 0xA1 & multi-buf rebase, bake attach, real Pixar Crate .usdc, FBX layers/tex/TRS/multi-skin, live USD/FBX cook+DDC+LRU")
+
+
 def main() raises:
     print("=== Flint v6 Wave 2 — Initiative #6 Content/CAD/ML Suite ===")
     test_pillar1_ml_compact_and_resident()
@@ -1288,4 +1598,5 @@ def main() raises:
     test_pillar4_usd_fbx_colmap_and_h264_mp4()
     test_pillar5_cad_dxf_mating_and_gpu_sdf()
     test_pillar6_r2_asset_wiring_depgraph_and_fbx_zlib()
-    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (6/6) ===")
+    test_pillar7_v7_assets_meshopt_ddc_bake_usd_crate_fbx_live()
+    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (7/7) ===")

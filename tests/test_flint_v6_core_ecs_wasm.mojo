@@ -23,6 +23,7 @@ from std.testing import assert_equal, assert_false, assert_true
 from flint.app.engine_app import (
     AppConfig,
     EngineApp,
+    ModSandboxRegistryResource,
     Resources,
     STAGE_POST_UPDATE,
     STAGE_PRE_UPDATE,
@@ -42,6 +43,7 @@ from flint.app.mod_sandbox import (
     TRAP_BOUNDS,
     TRAP_CAPABILITY_DENIED,
     TRAP_INT_OVERFLOW,
+    TRAP_INVALID_MODULE,
     TRAP_MEMORY_OOB,
     TRAP_NONE,
     TRAP_OUT_OF_FUEL,
@@ -51,21 +53,36 @@ from flint.app.mod_sandbox import (
     WASM_VAL_I32,
     WasmVal,
     decode_flmod_package,
+    ed25519_public_key_from_seed,
+    ed25519_sign,
+    ed25519_verify,
     encode_flmod_package,
     sign_flmod_manifest,
+    sign_flmod_manifest_ed25519,
     verify_flmod_manifest,
+    verify_flmod_manifest_ed25519,
 )
+from flint.app.settings import GameSettings, QUALITY_LOW, QUALITY_ULTRA
+from flint.app.window_plugin import WindowStateResource
 from flint.assets.checkpoint import (
+    CKPT_TYPE_F32,
+    CKPT_TYPE_I64,
+    CKPT_TYPE_STRING,
     CheckpointV2Reader,
     CheckpointV2Writer,
+    TypeTreeSchema,
+    UnknownFieldBag,
     ckpt_field_tag,
     load_checkpoint_v2_lz4,
     save_checkpoint_v2_lz4,
+    schema_tag,
 )
 from flint.assets.flpk_v3 import (
     ASSET_KIND_RAW,
     AssetUuid,
+    CHUNK_COMP_TOMBSTONE,
     FlpkBuildChunk,
+    FlpkStreamWriter,
     FlpkV3MappedArchive,
     crc64_ecma_ptr,
     encode_flpk_v3,
@@ -74,6 +91,27 @@ from flint.assets.flpk_v3 import (
 )
 from flint.assets.manifest import ENGINE_FORMAT, parse_manifest
 from flint.assets.server import AssetServer
+from flint.core.console import (
+    DevConsole,
+    KEY_BACKSPACE,
+    KEY_DELETE,
+    KEY_DOWN,
+    KEY_END,
+    KEY_ENTER,
+    KEY_HOME,
+    KEY_LEFT,
+    KEY_RIGHT,
+    KEY_TAB,
+    KEY_UP,
+)
+from flint.core.cvars import (
+    CVAR_FLAG_ARCHIVE,
+    CVAR_FLAG_CHEAT,
+    CVAR_FLAG_DEV,
+    CVAR_FLAG_READONLY,
+    CVAR_FLAG_RENDERER,
+    CVarRegistry,
+)
 from flint.core.detmath import (
     CANONICAL_QNAN_F32_BITS,
     CANONICAL_QNAN_F64_BITS,
@@ -88,6 +126,8 @@ from flint.core.detmath import (
     det_sin,
     det_sin_f64,
     det_sqrt_f64,
+    hash_canonical_f32,
+    hash_canonical_f64,
     f32_bits,
     f32_from_bits,
     f64_bits,
@@ -150,7 +190,8 @@ from flint.scene.transform_hierarchy import (
     set_parent,
     snapshot_prev_global_transforms,
 )
-from flint.scene.world_stream import CellActor, WorldCell, WorldCellStreamer
+from flint.devtools.tweaks import TweakPanel
+from flint.scene.world_stream import CellActor, WorldCell, WorldCellStreamer, WorldOrigin
 
 
 # ============================================================================
@@ -1743,10 +1784,15 @@ def test_pillar7_r2_core_ecs_scene_profiler_wasm_hardening() raises:
     m_tampered_ev.max_events = 9999
     assert_false(verify_flmod_manifest(m_tampered_ev, good_wasm, "r2-secret"))
 
-    # Malformed Wasm operand stack underflow traps with TRAP_BOUNDS (no panic/OOB)
+    # Malformed Wasm operand stack underflow is rejected at load time (TRAP_INVALID_MODULE)
     var uf_vm = ModSandboxVm(ModManifest("uf", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=1000))
-    uf_vm.load_wasm(_build_wasm_stack_underflow(), allow_unsigned=True)
-    assert_equal(uf_vm.call_export("bad"), TRAP_BOUNDS)
+    var uf_rejected = False
+    try:
+        uf_vm.load_wasm(_build_wasm_stack_underflow(), allow_unsigned=True)
+    except:
+        uf_rejected = True
+    assert_true(uf_rejected)
+    assert_equal(uf_vm.last_trap, TRAP_INVALID_MODULE)
 
     # i32.div_s(INT32_MIN, -1) -> TRAP_INT_OVERFLOW; i32.rem_s(INT32_MIN, -1) == 0; -7 / 2 == -3
     var div_ov_vm = ModSandboxVm(ModManifest("divov", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=1000))
@@ -1780,6 +1826,313 @@ def test_pillar7_r2_core_ecs_scene_profiler_wasm_hardening() raises:
     print("  [PASS] (7) Round 2 hardening: WorldCellStreamer remap, SPARSE QueryState, TLS tcache/barrier, Profiler overflow, Wasm/HotReload")
 
 
+def _v7_test_concmd_echo(args: List[String], cvars_ptr: Pointer[CVarRegistry, MutAnyOrigin]) -> String:
+    var out = String("echo:")
+    for i in range(len(args)):
+        out += " " + args[i]
+    return out^
+
+
+def _hex_to_bytes_test(s: String) -> List[UInt8]:
+    var b = s.as_bytes()
+    var out = List[UInt8](capacity=len(b) // 2)
+    for i in range(0, len(b), 2):
+        var c0 = Int(b[i]); var c1 = Int(b[i + 1])
+        var h0 = (c0 - 48) if c0 <= 57 else (c0 - 87)
+        var h1 = (c1 - 48) if c1 <= 57 else (c1 - 87)
+        out.append(UInt8((h0 << 4) | h1))
+    return out^
+
+
+def _bytes_to_hex_test(d: List[UInt8]) -> String:
+    var out = List[UInt8](capacity=len(d) * 2)
+    for i in range(len(d)):
+        var hi = (d[i] >> 4) & 0xF
+        var lo = d[i] & 0xF
+        out.append(UInt8(48 + hi) if hi < 10 else UInt8(87 + hi))
+        out.append(UInt8(48 + lo) if lo < 10 else UInt8(87 + lo))
+    return String(unsafe_from_utf8=out)
+
+
+def _build_wasm_bad_type_add() -> List[UInt8]:
+    """Invalid Wasm32: pushes two i32 values and executes f32.add (0x92)."""
+    var w = _wasm_header()
+    var sec_t = List[UInt8]()
+    _push_uleb(sec_t, 1); sec_t.append(0x60); _push_uleb(sec_t, 0); _push_uleb(sec_t, 0)
+    _push_section(w, 1, sec_t)
+    var sec_f = List[UInt8]()
+    _push_uleb(sec_f, 1); _push_uleb(sec_f, 0)
+    _push_section(w, 3, sec_f)
+    var sec_e = List[UInt8]()
+    _push_uleb(sec_e, 1); _push_str_wasm(sec_e, "bad"); sec_e.append(0x00); _push_uleb(sec_e, 0)
+    _push_section(w, 7, sec_e)
+    var body = List[UInt8]()
+    _push_uleb(body, 0)
+    body.append(0x41); body.append(1)
+    body.append(0x41); body.append(2)
+    body.append(0x92)  # f32.add on i32 operands -> type mismatch!
+    body.append(0x1A)
+    body.append(0x0B)
+    var sec_c = List[UInt8]()
+    _push_uleb(sec_c, 1); _push_uleb(sec_c, len(body))
+    for i in range(len(body)):
+        sec_c.append(body[i])
+    _push_section(w, 10, sec_c)
+    return w^
+
+
+def _build_wasm_trunc_nan() -> List[UInt8]:
+    """Valid Wasm32 that executes i32.trunc_f32_s(NaN) -> must trap with TRAP_INT_OVERFLOW."""
+    var w = _wasm_header()
+    var sec_t = List[UInt8]()
+    _push_uleb(sec_t, 1); sec_t.append(0x60); _push_uleb(sec_t, 0); _push_uleb(sec_t, 1); sec_t.append(WASM_VAL_I32)
+    _push_section(w, 1, sec_t)
+    var sec_f = List[UInt8]()
+    _push_uleb(sec_f, 1); _push_uleb(sec_f, 0)
+    _push_section(w, 3, sec_f)
+    var sec_e = List[UInt8]()
+    _push_uleb(sec_e, 1); _push_str_wasm(sec_e, "nan_trunc"); sec_e.append(0x00); _push_uleb(sec_e, 0)
+    _push_section(w, 7, sec_e)
+    var body = List[UInt8]()
+    _push_uleb(body, 0)
+    body.append(0x43)  # f32.const 0x7FC00000 (qNaN)
+    body.append(0x00); body.append(0x00); body.append(0xC0); body.append(0x7F)
+    body.append(0xA8)  # i32.trunc_f32_s
+    body.append(0x0B)
+    var sec_c = List[UInt8]()
+    _push_uleb(sec_c, 1); _push_uleb(sec_c, len(body))
+    for i in range(len(body)):
+        sec_c.append(body[i])
+    _push_section(w, 10, sec_c)
+    return w^
+
+
+def test_pillar8_v7_core_cvars_wasm_drain_ed25519_schema_origin() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#25) 512-Frame Wasm Mod Soft-Lock Fix: 600 ticks emitting UI/event/log EVERY tick!
+    var app = EngineApp(AppConfig(title="v7-drain-test", headless=True, worker_threads=2))
+    var hp_tid = app.register_component[ModHealth]()
+    var e1 = app.world.spawn_empty()
+    _ = app.world.insert[ModHealth](e1, ModHealth(Float32(100.0), Int32(0)))
+    var wasm_loop = _build_wasm_ecs_mod(Float32(1.0), "HUD:600")
+    var manifest = ModManifest("drain-mod", "1.0.0", MOD_CAP_ALL, fuel_limit=50000, max_memory_pages=4)
+    var secret = "v7-drain-secret"
+    manifest.signature_hex = sign_flmod_manifest(manifest, wasm_loop, secret)
+    var rw_mask = ComponentBitSet().with_bit(hp_tid)
+    var exposed: List[Int] = [hp_tid]
+    assert_true(
+        app.register_sandboxed_mod(
+            "drain-mod",
+            STAGE_UPDATE,
+            manifest^,
+            wasm_loop,
+            "on_step",
+            reads=rw_mask,
+            writes=rw_mask,
+            exposed_comp_tids=exposed,
+            secret_key=secret,
+        )
+        >= 0
+    )
+    app.startup()
+    for _ in range(600):
+        app.step_one_frame(Float32(1.0 / 60.0))
+    ref d_entry = app.get_sandboxed_mod_entry("drain-mod").value()[unsafe_offset=0]
+    assert_equal(d_entry.last_trap, TRAP_NONE)
+    assert_equal(d_entry.steps_executed, 600)
+    assert_true(abs(app.world.get_ptr[ModHealth](e1).value()[unsafe_offset=0].hp - Float32(700.0)) < Float32(1e-2))
+    var reg_opt = app.resources.get_ptr[ModSandboxRegistryResource]()
+    assert_true(Bool(reg_opt))
+    assert_true(reg_opt.value()[unsafe_offset=0].total_ui_labels_drained >= 599)
+    assert_true(reg_opt.value()[unsafe_offset=0].total_events_drained >= 599)
+    assert_true(reg_opt.value()[unsafe_offset=0].total_logs_drained >= 599)
+    app.shutdown()
+
+    # 2. (#25) Pure-Mojo RFC 8032 Ed25519 Test Vector #1 + `.flmod` Ed25519 + Full Load-Time Validation
+    var rfc_seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    var rfc_pub_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    var rfc_sig_hex = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    var seed_b = _hex_to_bytes_test(rfc_seed_hex)
+    var derived_pub = ed25519_public_key_from_seed(seed_b)
+    assert_equal(_bytes_to_hex_test(derived_pub), rfc_pub_hex)
+    var empty_msg = List[UInt8]()
+    var derived_sig = ed25519_sign(seed_b, empty_msg)
+    assert_equal(_bytes_to_hex_test(derived_sig), rfc_sig_hex)
+    assert_true(ed25519_verify(derived_pub, empty_msg, derived_sig))
+    # Tampered signature must fail
+    var bad_sig = derived_sig.copy()
+    bad_sig[0] ^= UInt8(0x01)
+    assert_false(ed25519_verify(derived_pub, empty_msg, bad_sig))
+
+    var m_ed = ModManifest("ed25519-mod", "1.0.0", MOD_CAP_ALL, fuel_limit=50000, max_memory_pages=4)
+    m_ed.signature_hex = sign_flmod_manifest_ed25519(m_ed, wasm_loop, rfc_seed_hex)
+    assert_true(verify_flmod_manifest_ed25519(m_ed, wasm_loop, rfc_pub_hex))
+    var vm_ed = ModSandboxVm(m_ed.copy())
+    vm_ed.load_wasm(wasm_loop, ed25519_public_key_hex=rfc_pub_hex)
+    assert_true(vm_ed.wasm_loaded)
+
+    # Load-time type mismatch rejection (i32 + i32 passed to f32.add)
+    var bad_type_vm = ModSandboxVm(ModManifest("badty", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=1000))
+    var bad_type_rejected = False
+    try:
+        bad_type_vm.load_wasm(_build_wasm_bad_type_add(), allow_unsigned=True)
+    except:
+        bad_type_rejected = True
+    assert_true(bad_type_rejected)
+    assert_equal(bad_type_vm.last_trap, TRAP_INVALID_MODULE)
+
+    # Runtime i32.trunc_f32_s(NaN) traps cleanly with TRAP_INT_OVERFLOW
+    var nan_vm = ModSandboxVm(ModManifest("nantrunc", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=1000))
+    nan_vm.load_wasm(_build_wasm_trunc_nan(), allow_unsigned=True)
+    assert_equal(nan_vm.call_export("nan_trunc"), TRAP_INT_OVERFLOW)
+
+    # 3. (#26) Unified CVarRegistry (ECS Resource) + ConCommand + DevConsole + TweakPanel + GameSettings
+    var res = Resources()
+    res.insert[CVarRegistry](CVarRegistry())
+    ref cv = res.get_ptr_mut[CVarRegistry]().value()[unsafe_offset=0]
+    var h_exp = cv.register_float("r.exposure", Float32(1.0), Float32(0.1), Float32(4.0), CVAR_FLAG_RENDERER | CVAR_FLAG_ARCHIVE, "exposure")
+    var h_god = cv.register_bool("cheat.god", False, CVAR_FLAG_CHEAT, "god mode")
+    var h_ver = cv.register_string("engine.tag", "v7", CVAR_FLAG_READONLY, "build tag")
+    var ep0 = cv.dirty_epoch(h_exp)
+    assert_true(cv.set_float(h_exp, Float32(99.0)))  # clamped to 4.0!
+    assert_true(abs(cv.get_float(h_exp) - Float32(4.0)) < Float32(1e-5))
+    assert_true(cv.is_dirty_since(h_exp, ep0))
+    assert_false(cv.set_bool(h_god, True))  # cheat blocked while cheats_enabled=False
+    cv.cheats_enabled = True
+    assert_true(cv.set_bool(h_god, True))
+    assert_false(cv.set_string(h_ver, "hacked"))  # readonly rejected
+    assert_equal(cv.get_string(h_ver), "v7")
+
+    _ = cv.register_command("echo", "echo args", _v7_test_concmd_echo)
+    var dc = DevConsole()
+    dc.line = "echo Hello_World/123"
+    dc.submit(cv)
+    assert_equal(dc.log[len(dc.log) - 1], "echo: Hello_World/123")
+    # Cursor editing + history navigation (KEY_UP -> KEY_HOME -> KEY_DELETE -> insert)
+    dc.key(KEY_UP, cv)
+    assert_equal(dc.line, "echo Hello_World/123")
+    dc.key(KEY_HOME, cv)
+    dc.key(KEY_RIGHT, cv)
+    dc.key(KEY_LEFT, cv)
+    dc.key(KEY_END, cv)
+    dc.key(KEY_BACKSPACE, cv)
+    assert_equal(dc.line, "echo Hello_World/12")
+    dc.key(KEY_DOWN, cv)
+    assert_equal(dc.line, "")
+
+    # Auto-project RENDERER/DEV CVars into TweakPanel & sync bidirectionally
+    var tp = TweakPanel()
+    var proj_n = tp.sync_cvars(cv, CVAR_FLAG_RENDERER)
+    assert_true(proj_n > 0)
+    assert_true(tp.find("r.exposure") >= 0)
+    assert_true(abs(tp.get("r.exposure") - Float32(4.0)) < Float32(1e-4))
+    assert_true(tp.set("r.exposure", Float32(2.25)))
+    _ = tp.sync_cvars(cv, CVAR_FLAG_RENDERER)
+    assert_true(abs(cv.get_float(h_exp) - Float32(2.25)) < Float32(1e-4))
+
+    # GameSettings -> CVarRegistry + QUALITY_* scalability presets + apply_window(width/height)
+    var gs = GameSettings("v7_test")
+    gs.width = 1920
+    gs.height = 1080
+    gs.vsync = False
+    gs.quality = QUALITY_ULTRA
+    gs.register_and_sync_cvars(cv)
+    assert_equal(cv.get_int(cv.find_handle("video.width")), 1920)
+    assert_equal(cv.get_int(cv.find_handle("video.height")), 1080)
+    assert_false(cv.get_bool(cv.find_handle("video.vsync")))
+    assert_equal(cv.get_int(cv.find_handle("r.shadow_resolution")), 4096)
+    var win_res = WindowStateResource()
+    gs.apply_window(win_res)
+    assert_equal(win_res.width, 1920)
+    assert_equal(win_res.height, 1080)
+    assert_true(win_res.resized)
+
+    # 4. (#20) Multi-Tag TLS TCache (4 simultaneous live SlabPageAllocators all hit TLS tcache!)
+    var s0 = SlabPageAllocator(MEM_FRAME)
+    var s1 = SlabPageAllocator(MEM_FRAME)
+    var s2 = SlabPageAllocator(MEM_FRAME)
+    var s3 = SlabPageAllocator(MEM_FRAME)
+    var p0 = s0.alloc(64); _ = s0.free(p0); var p0b = s0.alloc(64); _ = s0.free(p0b)
+    var p1 = s1.alloc(64); _ = s1.free(p1); var p1b = s1.alloc(64); _ = s1.free(p1b)
+    var p2 = s2.alloc(64); _ = s2.free(p2); var p2b = s2.alloc(64); _ = s2.free(p2b)
+    var p3 = s3.alloc(64); _ = s3.free(p3); var p3b = s3.alloc(64); _ = s3.free(p3b)
+    assert_true(s0.tcache_hits() >= 1)
+    assert_true(s1.tcache_hits() >= 1)
+    assert_true(s2.tcache_hits() >= 1)
+    assert_true(s3.tcache_hits() >= 1)
+
+    # 5. (#22) WorldOrigin Float64 Rebasing
+    var wo = WorldOrigin(0.0, 0.0, 0.0, sector_size=512.0, rebase_threshold=512.0)
+    var rw = World()
+    var re = rw.spawn_empty()
+    _ = rw.insert[LocalTransform](re, LocalTransform(Vec3(600.0, 10.0, 1200.0)))
+    var wpos_before = wo.local_to_world(Vec3(600.0, 10.0, 1200.0))
+    var rb = wo.maybe_rebase(rw, Vec3(600.0, 10.0, 1200.0))
+    assert_true(rb[0])
+    assert_equal(wo.rebase_count, 1)
+    var re_local = rw.get_ptr[LocalTransform](re).value()[unsafe_offset=0].translation
+    var wpos_after = wo.local_to_world(re_local)
+    assert_true(abs(wpos_before.x - wpos_after.x) < 1e-3 and abs(wpos_before.z - wpos_after.z) < 1e-3)
+
+    # 6. (#23) TypeTreeSchema + UnknownFieldBag + FlpkStreamWriter Tombstones + (#21) Canonical Hashing
+    comptime TAG_HP = schema_tag["hp"]()
+    comptime TAG_NEW_FUTURE = schema_tag["future_mana"]()
+    var schema = TypeTreeSchema("HeroState", schema_version=2, min_reader_version=1)
+    schema.add_field_comptime["hp"](CKPT_TYPE_F32, version_added=1)
+    schema.add_field_comptime["future_mana"](CKPT_TYPE_I64, version_added=2)
+    var cw = CheckpointV2Writer(schema_version=2)
+    cw.write_type_tree(schema)
+    cw.write_f32(TAG_HP, Float32(85.5))
+    cw.write_i64(TAG_NEW_FUTURE, Int64(420))
+    var cr = CheckpointV2Reader(cw.finish())
+    var dec_schema = cr.read_type_tree()
+    assert_equal(dec_schema.type_name, "HeroState")
+    assert_equal(len(dec_schema.fields), 2)
+    assert_true(abs(cr.read_f32(TAG_HP) - Float32(85.5)) < Float32(1e-4))
+    # Older v1 reader doesn't know TAG_NEW_FUTURE -> captures into UnknownFieldBag and re-emits!
+    var ubag = cr.extract_unknown_fields()
+    assert_equal(ubag.count(), 1)
+    var cw2 = CheckpointV2Writer(schema_version=2)
+    cw2.write_f32(TAG_HP, Float32(90.0))
+    cw2.write_unknown_bag(ubag)
+    var cr2 = CheckpointV2Reader(cw2.finish())
+    assert_true(abs(cr2.read_f32(TAG_HP) - Float32(90.0)) < Float32(1e-4))
+    assert_equal(cr2.read_i64(TAG_NEW_FUTURE), Int64(420))
+
+    # FlpkStreamWriter + Tombstone shadowing across mounts in AssetServer
+    var base_pack = "/tmp/flint_v7_base_" + String(pid) + ".flpk"
+    var patch_pack = "/tmp/flint_v7_patch_" + String(pid) + ".flpk"
+    var u_keep = AssetUuid.from_path("data/keep.bin")
+    var u_del = AssetUuid.from_path("data/deleted.bin")
+    var pl_keep: List[UInt8] = [1, 2, 3, 4]
+    var pl_del: List[UInt8] = [9, 8, 7, 6]
+    var sw_base = FlpkStreamWriter(base_pack)
+    assert_true(sw_base.add_chunk(u_keep, "data/keep.bin", 0, ASSET_KIND_RAW, pl_keep))
+    assert_true(sw_base.add_chunk(u_del, "data/deleted.bin", 0, ASSET_KIND_RAW, pl_del))
+    assert_true(sw_base.finish(sync=False))
+    var sw_patch = FlpkStreamWriter(patch_pack)
+    assert_true(sw_patch.add_tombstone(u_del, "data/deleted.bin", 0, ASSET_KIND_RAW))
+    assert_true(sw_patch.finish(sync=False))
+
+    var asrv = AssetServer()
+    assert_true(asrv.mount_flpk(base_pack))
+    assert_true(asrv.mount_flpk(patch_pack))
+    var h_keep = asrv.load_raw("data/keep.bin")
+    assert_true(h_keep.is_valid())
+    var h_del = asrv.load_raw("data/deleted.bin")
+    assert_false(h_del.is_valid())
+    _ = remove_file(base_pack)
+    _ = remove_file(patch_pack)
+
+    # Canonical normalize_zero hashing (#21)
+    assert_equal(hash_canonical_f32(Float32(-0.0)), hash_canonical_f32(Float32(0.0)))
+    assert_equal(hash_canonical_f64(-0.0), hash_canonical_f64(0.0))
+    assert_equal(hash_canonical_f32(f32_from_bits(0x7FC01234)), hash_canonical_f32(f32_from_bits(0xFFC09999)))
+    assert_equal(hash_canonical_f64(f64_from_bits(0x7FF8000000001234)), hash_canonical_f64(f64_from_bits(0xFFF8000000009999)))
+    print("  [PASS] (8) Round 3 v7: 600-frame Wasm drain, RFC 8032 Ed25519, Wasm validator, unified CVarRegistry/Console/TweakPanel/Settings, multi-tag TLS tcache, WorldOrigin, TypeTree/UnknownFieldBag, FlpkStreamWriter tombstones")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -1789,4 +2142,5 @@ def main() raises:
     test_pillar5_vfs_manifest_and_checkpoint_v2()
     test_pillar6_wasm32_sandbox_and_engine_app()
     test_pillar7_r2_core_ecs_scene_profiler_wasm_hardening()
+    test_pillar8_v7_core_cvars_wasm_drain_ed25519_schema_origin()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

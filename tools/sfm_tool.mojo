@@ -15,14 +15,18 @@ from std.sys import argv
 from flint.assets.json_write import json_quote
 from flint.assets.sfm_io import (
     SfmPoint3D,
+    SfmTrackedPoint3D,
     export_colmap_cameras_txt,
     export_colmap_images_txt,
     export_colmap_points3d_txt,
     export_tum_trajectory,
     interpolate_keyframe_trajectory,
     opencv_to_flint_pose,
+    parse_colmap_cameras_bin,
     parse_colmap_cameras_txt,
+    parse_colmap_images_bin,
     parse_colmap_images_txt,
+    parse_colmap_points3d_bin,
     parse_colmap_points3d_txt,
     parse_tum_trajectory,
 )
@@ -100,16 +104,31 @@ def _cmd_inspect_colmap(args: List[String]):
     if len(args) < 3:
         _fail("usage: sfm inspect-colmap <dir>")
     var dir = args[2]
+    # Auto-detect binary COLMAP (`cameras.bin`/`images.bin`/`points3D.bin`) first, then fallback to text.
+    var cams_bin = read_bytes(dir + "/cameras.bin")
+    var imgs_bin = read_bytes(dir + "/images.bin")
+    if len(cams_bin) > 0 and len(imgs_bin) > 0:
+        var pts_bin = read_bytes(dir + "/points3D.bin")
+        var cams = parse_colmap_cameras_bin(cams_bin)
+        var imgs = parse_colmap_images_bin(imgs_bin)
+        var pts = parse_colmap_points3d_bin(pts_bin) if len(pts_bin) > 0 else List[SfmTrackedPoint3D]()
+        print(
+            '{"ok":true,"format":"binary","dir":' + json_quote(dir)
+            + ',"cameras":' + String(len(cams))
+            + ',"images":' + String(len(imgs))
+            + ',"points3d":' + String(len(pts)) + "}"
+        )
+        return
     var cams_r = _read_text(dir + "/cameras.txt")
     var imgs_r = _read_text(dir + "/images.txt")
     var pts_r = _read_text(dir + "/points3D.txt")
     if not cams_r[0] or not imgs_r[0]:
-        _fail("missing cameras.txt or images.txt in: " + dir)
+        _fail("missing cameras.bin/images.bin or cameras.txt/images.txt in: " + dir)
     var cams = parse_colmap_cameras_txt(cams_r[1])
     var imgs = parse_colmap_images_txt(imgs_r[1])
     var pts = parse_colmap_points3d_txt(pts_r[1]) if pts_r[0] else List[SfmPoint3D]()
     print(
-        '{"ok":true,"dir":' + json_quote(dir)
+        '{"ok":true,"format":"text","dir":' + json_quote(dir)
         + ',"cameras":' + String(len(cams))
         + ',"images":' + String(len(imgs))
         + ',"points3d":' + String(len(pts)) + "}"

@@ -15,8 +15,11 @@ which thread solves what: the solver gives the same bits either way
 `FLINT_CVARS="debug.draw=1,debug.lights=1"` sets them at start. A flag written
 alone, as in `FLINT_CVARS=debug.draw`, turns on.
 """
-from std.math import abs, isfinite
+from std.collections import Dict, List
+from std.math import abs, isfinite, max, min
+from flint.app.engine_app import Resource
 from flint.core.memory import MEM_TAGS, mem_tag_key, default_budget_mib
+from flint.ecs.world import comp_hash64
 
 comptime CVAR_DEBUG_DRAW: Int = 0
 comptime CVAR_DEBUG_PLAYER: Int = 1
@@ -227,25 +230,317 @@ def parse_value(text: String) -> Optional[Float32]:
         return None
 
 
-struct ConsoleVars(Copyable, Movable):
+comptime CVAR_TYPE_BOOL: Int = 0
+comptime CVAR_TYPE_INT: Int = 1
+comptime CVAR_TYPE_FLOAT: Int = 2
+comptime CVAR_TYPE_STRING: Int = 3
+
+comptime CVAR_FLAG_NONE: UInt32 = 0
+comptime CVAR_FLAG_ARCHIVE: UInt32 = 1 << 0
+comptime CVAR_FLAG_USER_SETTING: UInt32 = 1 << 1
+comptime CVAR_FLAG_RENDERER: UInt32 = 1 << 2
+comptime CVAR_FLAG_CHEAT: UInt32 = 1 << 3
+comptime CVAR_FLAG_READONLY: UInt32 = 1 << 4
+comptime CVAR_FLAG_DEV: UInt32 = 1 << 5
+
+
+@fieldwise_init
+struct CVarHandle(Copyable, ImplicitlyCopyable, Movable):
+    """O(1) typed handle into `CVarRegistry`."""
+    var index: Int
+
+    @always_inline
+    def valid(self) -> Bool:
+        return self.index >= 0
+
+
+@fieldwise_init
+struct CVarMeta(Copyable, Movable):
+    """Metadata for a single typed CVar entry in `CVarRegistry`."""
+    var name: String
+    var kind: Int
+    var flags: UInt32
+    var default_f32: Float32
+    var default_i64: Int64
+    var default_str: String
+    var min_val: Float64
+    var max_val: Float64
+    var has_bounds: Bool
+    var help: String
+
+
+comptime ConCommandFn = def(List[String], Pointer[CVarRegistry, MutAnyOrigin]) thin -> String
+
+
+@fieldwise_init
+struct ConCommand(Copyable, Movable):
+    """Registered console command executable from `DevConsole` or scripts."""
+    var name: String
+    var help: String
+    var flags: UInt32
+    var handler: ConCommandFn
+
+
+def _default_builtin_flags(index: Int, name: String) -> UInt32:
+    var flags = CVAR_FLAG_DEV
+    if (
+        name.startswith("debug.")
+        or name.startswith("fx.")
+        or name.startswith("terrain.")
+        or name.startswith("particles.")
+        or name.startswith("skin.")
+        or name.startswith("camera.")
+        or name.startswith("gpu.")
+    ):
+        flags |= CVAR_FLAG_RENDERER
+    if name.startswith("mem.budget."):
+        flags |= CVAR_FLAG_ARCHIVE
+    return flags
+
+
+def _parse_bool_text(text: String) -> Tuple[Bool, Bool]:
+    var lo = String(text.strip()).lower()
+    if lo == "1" or lo == "true" or lo == "on" or lo == "yes":
+        return (True, True)
+    if lo == "0" or lo == "false" or lo == "off" or lo == "no":
+        return (True, False)
+    return (False, False)
+
+
+def _parse_int_text(text: String) -> Tuple[Bool, Int64]:
+    var s = String(text.strip())
+    if s.byte_length() == 0:
+        return (False, Int64(0))
+    try:
+        return (True, Int64(Int(s)))
+    except:
+        var fv = parse_value(s)
+        if fv:
+            return (True, Int64(Int(fv.value())))
+        return (False, Int64(0))
+
+
+struct CVarRegistry(Resource, Copyable, Movable):
+    """Unified typed ECS `Resource` CVar & `ConCommand` registry (`Bool`/`Int`/`Float32`/`String`).
+
+    Supports `CVarFlags` (`ARCHIVE`, `USER_SETTING`, `RENDERER`, `CHEAT`, `READONLY`, `DEV`),
+    min/max clamping, monotonic dirty epochs, O(1) `CVarHandle` lookups, and O(1) name resolution.
+    Backward-compatible with the legacy `ConsoleVars` API (which is now a direct alias).
+    """
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.core.CVarRegistry")
+
     var values: List[Float32]
-    var dynamic_entries: List[CVarEntry]
+    var int_values: List[Int64]
+    var str_values: List[String]
+    var metas: List[CVarMeta]
+    var dirty_epochs: List[UInt64]
+    var global_epoch: UInt64
+    var cheats_enabled: Bool
+    var _name_to_idx: Dict[String, Int]
+    var commands: List[ConCommand]
+    var _cmd_to_idx: Dict[String, Int]
 
     def __init__(out self):
-        self.values = List[Float32](capacity=CVAR_COUNT)
-        self.dynamic_entries = List[CVarEntry]()
+        self.values = List[Float32](capacity=CVAR_COUNT + 32)
+        self.int_values = List[Int64](capacity=CVAR_COUNT + 32)
+        self.str_values = List[String](capacity=CVAR_COUNT + 32)
+        self.metas = List[CVarMeta](capacity=CVAR_COUNT + 32)
+        self.dirty_epochs = List[UInt64](capacity=CVAR_COUNT + 32)
+        self.global_epoch = UInt64(1)
+        self.cheats_enabled = False
+        self._name_to_idx = Dict[String, Int]()
+        self.commands = List[ConCommand]()
+        self._cmd_to_idx = Dict[String, Int]()
         for index in range(CVAR_COUNT):
-            self.values.append(cvar_entry(index).default)
+            var e = cvar_entry(index)
+            var kind = CVAR_TYPE_BOOL if e.flag else CVAR_TYPE_FLOAT
+            var v = (Float32(1.0) if e.default != 0 else Float32(0.0)) if e.flag else e.default
+            var iv = Int64(1 if v != 0 else 0) if e.flag else Int64(Int(v) if isfinite(v) else 0)
+            var flags = _default_builtin_flags(index, e.name)
+            var has_b = e.flag
+            var lo = 0.0 if e.flag else -1.0e30
+            var hi = 1.0 if e.flag else 1.0e30
+            self.values.append(v)
+            self.int_values.append(iv)
+            self.str_values.append(show_value(v))
+            self.metas.append(CVarMeta(e.name, kind, flags, v, iv, show_value(v), lo, hi, has_b, e.help))
+            self.dirty_epochs.append(UInt64(0))
+            if e.name.byte_length() > 0:
+                self._name_to_idx[e.name] = index
+
+    def __init__(out self, *, copy: Self):
+        self.values = copy.values.copy()
+        self.int_values = copy.int_values.copy()
+        self.str_values = copy.str_values.copy()
+        self.metas = copy.metas.copy()
+        self.dirty_epochs = copy.dirty_epochs.copy()
+        self.global_epoch = copy.global_epoch
+        self.cheats_enabled = copy.cheats_enabled
+        self._name_to_idx = copy._name_to_idx.copy()
+        self.commands = copy.commands.copy()
+        self._cmd_to_idx = copy._cmd_to_idx.copy()
 
     def count(self) -> Int:
         return len(self.values)
 
     def entry(self, index: Int) -> CVarEntry:
-        if index < 0 or index >= len(self.values):
+        if index < 0 or index >= len(self.metas):
             return CVarEntry("", 0, False, "")
-        if index < CVAR_COUNT:
-            return cvar_entry(index)
-        return self.dynamic_entries[index - CVAR_COUNT].copy()
+        ref m = self.metas[index]
+        return CVarEntry(m.name, m.default_f32, m.kind == CVAR_TYPE_BOOL, m.help)
+
+    def meta(self, index: Int) -> CVarMeta:
+        if index < 0 or index >= len(self.metas):
+            return CVarMeta("", CVAR_TYPE_FLOAT, CVAR_FLAG_NONE, 0, 0, "", 0.0, 0.0, False, "")
+        return self.metas[index].copy()
+
+    def find(self, name: String) -> Int:
+        """O(1) hash lookup by CVar name; returns -1 if unregistered."""
+        var hit = self._name_to_idx.get(name)
+        if hit:
+            return hit.value()
+        return -1
+
+    def find_handle(self, name: String) -> CVarHandle:
+        return CVarHandle(self.find(name))
+
+    def _register_typed(
+        mut self,
+        name: String,
+        kind: Int,
+        default_f32: Float32,
+        default_i64: Int64,
+        default_str: String,
+        min_val: Float64,
+        max_val: Float64,
+        has_bounds: Bool,
+        flags: UInt32,
+        help: String,
+    ) -> CVarHandle:
+        var existing = self.find(name)
+        if existing >= 0:
+            # Merge flags/bounds if re-registered with richer metadata
+            self.metas[existing].flags |= flags
+            if has_bounds and not self.metas[existing].has_bounds:
+                self.metas[existing].min_val = min(min_val, max_val)
+                self.metas[existing].max_val = max(min_val, max_val)
+                self.metas[existing].has_bounds = True
+            return CVarHandle(existing)
+        var idx = len(self.values)
+        var lo = min(min_val, max_val)
+        var hi = max(min_val, max_val)
+        var fval = default_f32
+        var ival = default_i64
+        var sval = default_str
+        if kind == CVAR_TYPE_BOOL:
+            fval = Float32(1.0) if (default_i64 != 0 or default_f32 != 0) else Float32(0.0)
+            ival = Int64(1) if fval != 0 else Int64(0)
+            sval = String("1") if ival != 0 else String("0")
+        elif kind == CVAR_TYPE_INT:
+            if has_bounds:
+                ival = Int64(max(Int(lo), min(Int(hi), Int(ival))))
+            fval = Float32(ival)
+            sval = String(ival)
+        elif kind == CVAR_TYPE_FLOAT:
+            if not isfinite(fval):
+                fval = Float32(0.0)
+            if has_bounds:
+                fval = Float32(max(lo, min(hi, Float64(fval))))
+            ival = Int64(Int(fval))
+            sval = show_value(fval)
+        self.values.append(fval)
+        self.int_values.append(ival)
+        self.str_values.append(sval)
+        self.metas.append(CVarMeta(name, kind, flags, fval, ival, sval, lo, hi, has_bounds, help))
+        self.dirty_epochs.append(UInt64(0))
+        if name.byte_length() > 0:
+            self._name_to_idx[name] = idx
+        return CVarHandle(idx)
+
+    def register_bool(
+        mut self,
+        name: String,
+        default: Bool = False,
+        flags: UInt32 = CVAR_FLAG_DEV,
+        help: String = "",
+    ) -> CVarHandle:
+        return self._register_typed(
+            name,
+            CVAR_TYPE_BOOL,
+            Float32(1.0) if default else Float32(0.0),
+            Int64(1) if default else Int64(0),
+            "1" if default else "0",
+            0.0,
+            1.0,
+            True,
+            flags,
+            help,
+        )
+
+    def register_int(
+        mut self,
+        name: String,
+        default: Int = 0,
+        min_val: Int = -2147483648,
+        max_val: Int = 2147483647,
+        flags: UInt32 = CVAR_FLAG_DEV,
+        help: String = "",
+    ) -> CVarHandle:
+        return self._register_typed(
+            name,
+            CVAR_TYPE_INT,
+            Float32(default),
+            Int64(default),
+            String(default),
+            Float64(min_val),
+            Float64(max_val),
+            True,
+            flags,
+            help,
+        )
+
+    def register_float(
+        mut self,
+        name: String,
+        default: Float32 = 0.0,
+        min_val: Float32 = Float32(-1.0e30),
+        max_val: Float32 = Float32(1.0e30),
+        flags: UInt32 = CVAR_FLAG_DEV,
+        help: String = "",
+        has_bounds: Bool = True,
+    ) -> CVarHandle:
+        return self._register_typed(
+            name,
+            CVAR_TYPE_FLOAT,
+            default,
+            Int64(Int(default) if isfinite(default) else 0),
+            show_value(default),
+            Float64(min_val),
+            Float64(max_val),
+            has_bounds,
+            flags,
+            help,
+        )
+
+    def register_string(
+        mut self,
+        name: String,
+        default: String = "",
+        flags: UInt32 = CVAR_FLAG_DEV,
+        help: String = "",
+    ) -> CVarHandle:
+        return self._register_typed(
+            name,
+            CVAR_TYPE_STRING,
+            Float32(0.0),
+            Int64(0),
+            default,
+            0.0,
+            0.0,
+            False,
+            flags,
+            help,
+        )
 
     def register_cvar(
         mut self,
@@ -253,39 +548,228 @@ struct ConsoleVars(Copyable, Movable):
         default: Float32 = 0.0,
         flag: Bool = False,
         help: String = "",
+        flags: UInt32 = CVAR_FLAG_DEV,
     ) -> Int:
-        """Dynamically registers a game- or plugin-defined CVar and returns its dense index.
-        Idempotent: if `name` already exists, returns its existing index."""
-        var existing = self.find(name)
+        """Backward-compatible dynamic CVar registration returning its dense index."""
+        if flag:
+            return self.register_bool(name, default != 0, flags, help).index
+        return self.register_float(name, default, Float32(-1.0e30), Float32(1.0e30), flags, help, has_bounds=False).index
+
+    def register_command(
+        mut self,
+        name: String,
+        help: String,
+        handler: ConCommandFn,
+        flags: UInt32 = CVAR_FLAG_NONE,
+    ) -> Int:
+        var existing = self.find_command(name)
         if existing >= 0:
+            self.commands[existing] = ConCommand(name, help, flags, handler)
             return existing
-        var idx = len(self.values)
-        self.dynamic_entries.append(CVarEntry(name, default, flag, help))
-        self.values.append((Float32(1) if default != 0 else Float32(0)) if flag else default)
+        var idx = len(self.commands)
+        self.commands.append(ConCommand(name, help, flags, handler))
+        self._cmd_to_idx[name] = idx
         return idx
 
+    def find_command(self, name: String) -> Int:
+        var hit = self._cmd_to_idx.get(name)
+        if hit:
+            return hit.value()
+        return -1
+
+    def exec_command(mut self, name: String, args: List[String]) -> Tuple[Bool, String]:
+        var idx = self.find_command(name)
+        if idx < 0:
+            return (False, "")
+        if (self.commands[idx].flags & CVAR_FLAG_CHEAT) != 0 and not self.cheats_enabled:
+            return (True, "cheat command blocked: " + name + " (enable cheats first)")
+        var fn_ptr = self.commands[idx].handler
+        var self_ptr = Pointer[CVarRegistry, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=self)))
+        var msg = fn_ptr(args, self_ptr)
+        return (True, msg^)
+
+    def _can_write(self, index: Int, force: Bool) -> Bool:
+        if index < 0 or index >= len(self.metas):
+            return False
+        if force:
+            return True
+        var fl = self.metas[index].flags
+        if (fl & CVAR_FLAG_READONLY) != 0:
+            return False
+        if (fl & CVAR_FLAG_CHEAT) != 0 and not self.cheats_enabled:
+            return False
+        return True
+
+    def _mark_dirty(mut self, index: Int):
+        self.global_epoch += UInt64(1)
+        self.dirty_epochs[index] = self.global_epoch
+
+    @always_inline
+    def dirty_epoch(self, h: CVarHandle) -> UInt64:
+        if h.index < 0 or h.index >= len(self.dirty_epochs):
+            return UInt64(0)
+        return self.dirty_epochs[h.index]
+
+    @always_inline
+    def is_dirty_since(self, h: CVarHandle, since_epoch: UInt64) -> Bool:
+        return self.dirty_epoch(h) > since_epoch
+
+    # ---- O(1) Typed Getters ----
+
+    @always_inline
+    def get_bool(self, h: CVarHandle) -> Bool:
+        if h.index < 0 or h.index >= len(self.values):
+            return False
+        return self.values[h.index] != 0
+
+    @always_inline
+    def get_int(self, h: CVarHandle) -> Int:
+        if h.index < 0 or h.index >= len(self.int_values):
+            return 0
+        return Int(self.int_values[h.index])
+
+    @always_inline
+    def get_float(self, h: CVarHandle) -> Float32:
+        if h.index < 0 or h.index >= len(self.values):
+            return Float32(0.0)
+        return self.values[h.index]
+
+    def get_string(self, h: CVarHandle) -> String:
+        if h.index < 0 or h.index >= len(self.str_values):
+            return ""
+        return self.str_values[h.index]
+
+    # ---- O(1) Typed Setters with Bounds, Flags & Dirty Epochs ----
+
+    def set_bool(mut self, h: CVarHandle, value: Bool, force: Bool = False) -> Bool:
+        var idx = h.index
+        if not self._can_write(idx, force):
+            return False
+        var fv = Float32(1.0) if value else Float32(0.0)
+        var iv = Int64(1) if value else Int64(0)
+        var sv = String("1") if value else String("0")
+        if self.values[idx] != fv or self.int_values[idx] != iv:
+            self.values[idx] = fv
+            self.int_values[idx] = iv
+            self.str_values[idx] = sv
+            self._mark_dirty(idx)
+        return True
+
+    def set_int(mut self, h: CVarHandle, value: Int, force: Bool = False) -> Bool:
+        var idx = h.index
+        if not self._can_write(idx, force):
+            return False
+        var v = value
+        if self.metas[idx].kind == CVAR_TYPE_BOOL:
+            return self.set_bool(h, v != 0, force)
+        if self.metas[idx].has_bounds:
+            var lo = Int(self.metas[idx].min_val)
+            var hi = Int(self.metas[idx].max_val)
+            v = max(lo, min(hi, v))
+        var iv = Int64(v)
+        var fv = Float32(v)
+        if self.int_values[idx] != iv or self.values[idx] != fv:
+            self.int_values[idx] = iv
+            self.values[idx] = fv
+            self.str_values[idx] = String(v)
+            self._mark_dirty(idx)
+        return True
+
+    def set_float(mut self, h: CVarHandle, value: Float32, force: Bool = False) -> Bool:
+        var idx = h.index
+        if not self._can_write(idx, force) or not isfinite(value):
+            return False
+        if self.metas[idx].kind == CVAR_TYPE_BOOL:
+            return self.set_bool(h, value != 0, force)
+        if self.metas[idx].kind == CVAR_TYPE_INT:
+            return self.set_int(h, Int(value), force)
+        var v = value
+        if self.metas[idx].has_bounds:
+            v = Float32(max(self.metas[idx].min_val, min(self.metas[idx].max_val, Float64(v))))
+        if self.values[idx] != v:
+            self.values[idx] = v
+            self.int_values[idx] = Int64(Int(v) if abs(Float64(v)) <= 1.0e15 else 0)
+            self.str_values[idx] = show_value(v)
+            self._mark_dirty(idx)
+        return True
+
+    def set_string(mut self, h: CVarHandle, value: String, force: Bool = False) -> Bool:
+        var idx = h.index
+        if not self._can_write(idx, force):
+            return False
+        if self.metas[idx].kind != CVAR_TYPE_STRING:
+            var r = self.set_from_text(idx, value, force)
+            return r[0]
+        if self.str_values[idx] != value:
+            self.str_values[idx] = value
+            self._mark_dirty(idx)
+        return True
+
+    def set_from_text(mut self, index: Int, raw_text: String, force: Bool = False) -> Tuple[Bool, String]:
+        if index < 0 or index >= len(self.metas):
+            return (False, "unknown cvar")
+        if not force:
+            if (self.metas[index].flags & CVAR_FLAG_READONLY) != 0:
+                return (False, self.metas[index].name + " is read-only")
+            if (self.metas[index].flags & CVAR_FLAG_CHEAT) != 0 and not self.cheats_enabled:
+                return (False, self.metas[index].name + " is cheat-protected")
+        var kind = self.metas[index].kind
+        var h = CVarHandle(index)
+        if kind == CVAR_TYPE_STRING:
+            _ = self.set_string(h, raw_text, force)
+            return (True, self.describe(index))
+        if kind == CVAR_TYPE_BOOL:
+            var bp = _parse_bool_text(raw_text)
+            if bp[0]:
+                _ = self.set_bool(h, bp[1], force)
+                return (True, self.describe(index))
+            var fv = parse_value(raw_text)
+            if fv:
+                _ = self.set_bool(h, fv.value() != 0, force)
+                return (True, self.describe(index))
+            return (False, "not a boolean: " + raw_text)
+        if kind == CVAR_TYPE_INT:
+            var ip = _parse_int_text(raw_text)
+            if not ip[0]:
+                return (False, "not an integer: " + raw_text)
+            _ = self.set_int(h, Int(ip[1]), force)
+            return (True, self.describe(index))
+        var fv = parse_value(raw_text)
+        if fv is None:
+            return (False, "not a number: " + raw_text)
+        _ = self.set_float(h, fv.value(), force)
+        return (True, self.describe(index))
+
+    def reset_to_default(mut self, h: CVarHandle, force: Bool = False) -> Bool:
+        var idx = h.index
+        if not self._can_write(idx, force):
+            return False
+        var k = self.metas[idx].kind
+        if k == CVAR_TYPE_BOOL:
+            return self.set_bool(h, self.metas[idx].default_i64 != 0, force)
+        if k == CVAR_TYPE_INT:
+            return self.set_int(h, Int(self.metas[idx].default_i64), force)
+        if k == CVAR_TYPE_STRING:
+            var dval = self.metas[idx].default_str
+            return self.set_string(h, dval, force)
+        return self.set_float(h, self.metas[idx].default_f32, force)
+
+    # ---- Legacy ConsoleVars-compatible API (zero caller breakage) ----
+
+    @always_inline
     def get(self, index: Int) -> Float32:
         if index < 0 or index >= len(self.values):
             return Float32(0.0)
         return self.values[index]
 
+    @always_inline
     def on(self, index: Int) -> Bool:
         if index < 0 or index >= len(self.values):
             return False
         return self.values[index] != 0
 
     def set(mut self, index: Int, value: Float32):
-        if index < 0 or index >= len(self.values):
-            return
-        if not isfinite(value):
-            return
-        self.values[index] = (Float32(1) if value != 0 else Float32(0)) if self.entry(index).flag else value
-
-    def find(self, name: String) -> Int:
-        for index in range(len(self.values)):
-            if self.entry(index).name == name:
-                return index
-        return -1
+        _ = self.set_float(CVarHandle(index), value)
 
     def get_by_name(self, name: String, default: Float32 = 0.0) -> Float32:
         var idx = self.find(name)
@@ -297,16 +781,20 @@ struct ConsoleVars(Copyable, Movable):
         var idx = self.find(name)
         if idx < 0:
             return False
-        self.set(idx, value)
-        return True
+        return self.set_float(CVarHandle(idx), value)
 
     def is_dynamic(self, index: Int) -> Bool:
         return index >= CVAR_COUNT and index < len(self.values)
 
     def describe(self, index: Int) -> String:
-        if index < 0 or index >= len(self.values):
+        if index < 0 or index >= len(self.metas):
             return ""
-        return self.entry(index).name + " = " + show_value(self.values[index])
+        ref m = self.metas[index]
+        if m.kind == CVAR_TYPE_STRING:
+            return m.name + " = \"" + self.str_values[index] + "\""
+        if m.kind == CVAR_TYPE_INT:
+            return m.name + " = " + String(self.int_values[index])
+        return m.name + " = " + show_value(self.values[index])
 
     def text(self) -> String:
         """Every variable, one `name = value` line each, as a crash report lists them."""
@@ -320,26 +808,33 @@ struct ConsoleVars(Copyable, Movable):
         an unknown name or a bad value is reported and skipped."""
         var applied = 0
         for part in text.split(","):
-            var item = String(part).strip()
+            var item = String(String(part).strip())
             if item.byte_length() == 0:
                 continue
-            var pieces = String(item).split("=")
-            var name = String(pieces[0]).strip()
-            var index = self.find(String(name))
-            if index < 0:
-                print("CVAR_UNKNOWN " + String(name))
-                continue
-            if len(pieces) == 1:
-                if not self.entry(index).flag:
-                    print("CVAR_NEEDS_VALUE " + String(name))
+            var eq = item.find("=")
+            if eq < 0:
+                var index = self.find(item)
+                if index < 0:
+                    print("CVAR_UNKNOWN " + item)
                     continue
-                self.set(index, 1)
-                applied += 1
+                if self.metas[index].kind != CVAR_TYPE_BOOL:
+                    print("CVAR_NEEDS_VALUE " + item)
+                    continue
+                if self.set_bool(CVarHandle(index), True):
+                    applied += 1
                 continue
-            var value = parse_value(String(String(pieces[1]).strip()))
-            if value is None:
-                print("CVAR_BAD_VALUE " + String(item))
+            var name = String(String(item[byte=0:eq]).strip())
+            var val_str = String(String(item[byte=eq + 1:]).strip())
+            var index = self.find(name)
+            if index < 0:
+                print("CVAR_UNKNOWN " + name)
                 continue
-            self.set(index, value.value())
+            var res = self.set_from_text(index, val_str)
+            if not res[0]:
+                print("CVAR_BAD_VALUE " + item)
+                continue
             applied += 1
         return applied
+
+
+comptime ConsoleVars = CVarRegistry

@@ -613,22 +613,28 @@ struct _PendingMeshLoad(Movable):
     var handle: Handle[CookedMeshAsset]
     var rel_path: String
     var full_path: String
+    var cache_dir: String
     var is_cooked_slab: Bool
     var slab_bytes: List[UInt8]
     var collider_bytes: List[UInt8]
     var has_source: Bool
     var ok: Bool
+    var used_ddc: Bool
+    var was_ddc_hit: Bool
     var asset: CookedMeshAsset
 
-    def __init__(out self, handle: Handle[CookedMeshAsset], rel_path: String):
+    def __init__(out self, handle: Handle[CookedMeshAsset], rel_path: String, cache_dir: String = ""):
         self.handle = handle
         self.rel_path = rel_path
         self.full_path = String()
+        self.cache_dir = cache_dir
         self.is_cooked_slab = False
         self.slab_bytes = List[UInt8]()
         self.collider_bytes = List[UInt8]()
         self.has_source = False
         self.ok = False
+        self.used_ddc = False
+        self.was_ddc_hit = False
         self.asset = CookedMeshAsset()
 
 
@@ -680,7 +686,10 @@ def _mesh_async_job_worker(box_addr: Int, _chunk: Int):
         job.ok = False
         return
     var meta = load_or_init_flmeta(job.full_path, job.rel_path, ASSET_KIND_MESH, persist_if_missing=False)
-    var b = cook_single_source_bytes(raw, meta, job.rel_path, job.full_path)
+    var ddc = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir)
+    job.used_ddc = True
+    job.was_ddc_hit = ddc[1]
+    ref b = ddc[0]
     if not b.valid or len(b.chunks) == 0:
         job.ok = False
         return
@@ -699,22 +708,28 @@ struct _PendingTextureLoad(Movable):
     var handle: Handle[CookedTextureAsset]
     var rel_path: String
     var full_path: String
+    var cache_dir: String
     var is_cooked_tail: Bool
     var progressive: Bool
     var tail_bytes: List[UInt8]
     var has_source: Bool
     var ok: Bool
+    var used_ddc: Bool
+    var was_ddc_hit: Bool
     var asset: CookedTextureAsset
 
-    def __init__(out self, handle: Handle[CookedTextureAsset], rel_path: String, progressive: Bool):
+    def __init__(out self, handle: Handle[CookedTextureAsset], rel_path: String, progressive: Bool, cache_dir: String = ""):
         self.handle = handle
         self.rel_path = rel_path
         self.full_path = String()
+        self.cache_dir = cache_dir
         self.is_cooked_tail = False
         self.progressive = progressive
         self.tail_bytes = List[UInt8]()
         self.has_source = False
         self.ok = False
+        self.used_ddc = False
+        self.was_ddc_hit = False
         self.asset = CookedTextureAsset()
 
 
@@ -744,7 +759,10 @@ def _tex_async_job_worker(box_addr: Int, _chunk: Int):
         job.ok = False
         return
     var meta = load_or_init_flmeta(job.full_path, job.rel_path, ASSET_KIND_TEXTURE, persist_if_missing=False)
-    var cooked = cook_png_texture_bundle(raw, meta, job.rel_path)
+    var ddc = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir)
+    job.used_ddc = True
+    job.was_ddc_hit = ddc[1]
+    ref cooked = ddc[0]
     if not cooked.valid or len(cooked.chunks) == 0:
         job.ok = False
         return
@@ -1160,6 +1178,8 @@ struct AssetServer(Resource, Movable):
         while m_idx >= 0:
             var toc = self.mounts[m_idx].find_by_uuid(uuid, sub_id)
             if toc >= 0:
+                if self.mounts[m_idx].entry_is_tombstone(toc):
+                    return (-1, -1)
                 return (m_idx, toc)
             m_idx -= 1
         return (-1, -1)
@@ -1178,10 +1198,14 @@ struct AssetServer(Resource, Movable):
         while m_idx >= 0:
             var toc = self.mounts[m_idx].find_by_path(rel_path, sub_id)
             if toc >= 0:
+                if self.mounts[m_idx].entry_is_tombstone(toc):
+                    return (-1, -1)
                 return (m_idx, toc)
             if alt.byte_length() > 0:
                 var atoc = self.mounts[m_idx].find_by_path(alt, sub_id)
                 if atoc >= 0:
+                    if self.mounts[m_idx].entry_is_tombstone(atoc):
+                        return (-1, -1)
                     return (m_idx, atoc)
             m_idx -= 1
         return (-1, -1)
@@ -1978,7 +2002,7 @@ struct AssetServer(Resource, Movable):
             return h
 
         var h = Handle[CookedMeshAsset]()
-        var job = _PendingMeshLoad(h, clean_rel)
+        var job = _PendingMeshLoad(h, clean_rel, self.cook_cache_dir)
         var loc = self._find_in_mounts_by_path(clean_rel, SUB_ID_PRIMARY_OR_TAIL)
         var from_mount = False
         if loc[0] >= 0:
@@ -2048,7 +2072,7 @@ struct AssetServer(Resource, Movable):
             return h
 
         var h = Handle[CookedTextureAsset]()
-        var job = _PendingTextureLoad(h, clean_rel, progressive)
+        var job = _PendingTextureLoad(h, clean_rel, progressive, self.cook_cache_dir)
         var loc = self._find_in_mounts_by_path(clean_rel, SUB_ID_PRIMARY_OR_TAIL)
         var from_mount = False
         if loc[0] >= 0:
@@ -2101,6 +2125,11 @@ struct AssetServer(Resource, Movable):
 
     def _commit_mesh_job(mut self, var job: _PendingMeshLoad):
         var h = job.handle
+        if job.used_ddc:
+            if job.was_ddc_hit:
+                self.ddc_hits += 1
+            else:
+                self.ddc_misses += 1
         if job.ok:
             var moved = CookedMeshAsset()
             swap(moved, job.asset)
@@ -2110,6 +2139,11 @@ struct AssetServer(Resource, Movable):
 
     def _commit_texture_job(mut self, var job: _PendingTextureLoad):
         var h = job.handle
+        if job.used_ddc:
+            if job.was_ddc_hit:
+                self.ddc_hits += 1
+            else:
+                self.ddc_misses += 1
         if job.ok:
             var tail_mip = job.asset.tail_first_mip
             var is_cooked = job.is_cooked_tail
@@ -2273,7 +2307,14 @@ struct AssetServer(Resource, Movable):
             var role = role_opt.value() if role_opt else 0
             if not has_flmeta and (role == 1 or role == 2):
                 meta.srgb = False
-            var cooked = cook_png_texture_bundle(raw, meta, tex_rel, force_normal=(not has_flmeta and role == 1))
+            var ddc_t = lookup_or_cook_ddc(
+                raw, meta, tex_rel, full, self.cook_cache_dir, force_normal=(not has_flmeta and role == 1)
+            )
+            if ddc_t[1]:
+                self.ddc_hits += 1
+            else:
+                self.ddc_misses += 1
+            ref cooked = ddc_t[0]
             if cooked.valid and len(cooked.chunks) > 0:
                 var dec = decode_texture_tail_slab(cooked.chunks[0].raw_payload)
                 if dec[0]:
@@ -2301,7 +2342,12 @@ struct AssetServer(Resource, Movable):
         var ms = self.meshes.find_slot_by_path(clean_rel)
         if ms >= 0:
             var meta = load_or_init_flmeta(full, clean_rel, ASSET_KIND_MESH)
-            var b = cook_single_source_bytes(raw, meta, clean_rel, full)
+            var ddc_m = lookup_or_cook_ddc(raw, meta, clean_rel, full, self.cook_cache_dir)
+            if ddc_m[1]:
+                self.ddc_hits += 1
+            else:
+                self.ddc_misses += 1
+            ref b = ddc_m[0]
             if b.valid and len(b.chunks) > 0:
                 var asset = CookedMeshAsset()
                 var dec = decode_cooked_mesh_slab_into(b.chunks[0].raw_payload, asset.geom)
@@ -2319,7 +2365,12 @@ struct AssetServer(Resource, Movable):
         var hs = self.hdrs.find_slot_by_path(clean_rel)
         if hs >= 0:
             var meta = load_or_init_flmeta(full, clean_rel, ASSET_KIND_HDR)
-            var cooked = cook_hdr_texture_bundle(raw, meta, clean_rel)
+            var ddc_h = lookup_or_cook_ddc(raw, meta, clean_rel, full, self.cook_cache_dir)
+            if ddc_h[1]:
+                self.ddc_hits += 1
+            else:
+                self.ddc_misses += 1
+            ref cooked = ddc_h[0]
             if cooked.valid and len(cooked.chunks) > 0:
                 var dec = decode_texture_tail_slab(cooked.chunks[0].raw_payload)
                 if dec[0]:
@@ -2350,7 +2401,12 @@ struct AssetServer(Resource, Movable):
                 fa.dsf_data = raw.copy()
             else:
                 var meta = load_or_init_flmeta(full, clean_rel, ASSET_KIND_FONT)
-                var cooked = cook_ttf_font_bundle(raw, meta, clean_rel)
+                var ddc_f = lookup_or_cook_ddc(raw, meta, clean_rel, full, self.cook_cache_dir)
+                if ddc_f[1]:
+                    self.ddc_hits += 1
+                else:
+                    self.ddc_misses += 1
+                ref cooked = ddc_f[0]
                 if cooked.valid and len(cooked.chunks) > 0:
                     fa.dsf_data = cooked.chunks[0].raw_payload.copy()
                     loaded_ok = fa.font.load_bytes(fa.dsf_data) and fa.font.attach_source_bytes(raw.copy())
@@ -2430,6 +2486,15 @@ struct AssetServer(Resource, Movable):
         `AssetWatcher` for live hot-reloads, and enforces global cross-pool LRU memory budget."""
         self.current_tick += 1
         var work_done = 0
+
+        # 0. Harvest any completed JobPool async loads if a JobPool is attached
+        if self.async_pool_addr != 0 and (
+            len(self.pending_mesh_loads) > 0 or len(self.pending_texture_loads) > 0
+        ):
+            ref attached_pool = Pointer[JobPool, MutAnyOrigin](
+                unsafe_from_address=self.async_pool_addr
+            )[unsafe_offset=0]
+            work_done += self.poll_async_loads(attached_pool)
 
         # 1. Drain byte-budgeted progressive mip uploads
         var has_gpu = self.renderer_ptr != 0 or self.streamer.vk_ptr != 0

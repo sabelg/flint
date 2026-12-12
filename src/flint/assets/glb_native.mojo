@@ -1979,10 +1979,135 @@ def meshopt_encode_vertex_buffer(data: List[UInt8], vertex_count: Int, vertex_si
     return out^
 
 
+def _meshopt_decode_bytes_group_v1(
+    src: List[UInt8], mut pos: Int, bits: Int, mut dst: List[UInt8], dst_off: Int
+) -> Bool:
+    """Decode one 16-byte group in meshopt vertex v1 (`0xA1`) with `bits` in `{0, 1, 2, 4, 8}`."""
+    if bits == 0:
+        for i in range(16):
+            dst[dst_off + i] = UInt8(0)
+        return True
+    if bits == 1:
+        if pos + 2 > len(src):
+            return False
+        for i in range(2):
+            var b = src[pos + i]
+            for k in range(8):
+                dst[dst_off + i * 8 + k] = (b >> UInt8(7 - k)) & UInt8(1)
+        pos += 2
+        return True
+    if bits == 2:
+        return _meshopt_decode_bytes_group(src, pos, 1, dst, dst_off)
+    if bits == 4:
+        return _meshopt_decode_bytes_group(src, pos, 2, dst, dst_off)
+    if bits == 8:
+        return _meshopt_decode_bytes_group(src, pos, 3, dst, dst_off)
+    return False
+
+
+def meshopt_encode_vertex_buffer_v1(data: List[UInt8], vertex_count: Int, vertex_size: Int) -> List[UInt8]:
+    """Encode a vertex attribute stream in meshopt `ATTRIBUTES` v1 format (header `0xA1`) with
+    per-channel mode headers (0=const-zero, 1=delta-bitgroups with 0/1/2/4/8-bit packing, 2=xor-bitgroups, 3=raw)."""
+    var out = List[UInt8]()
+    if vertex_count <= 0 or vertex_size <= 0 or vertex_size > 256 or (vertex_size % 4) != 0:
+        return out^
+    if len(data) < vertex_count * vertex_size:
+        return out^
+    out.append(UInt8(0xA1))  # meshopt vertex header v1
+    var max_block = (8192 // vertex_size) & ~15
+    var block_cap = max(16, min(256, max_block))
+    var last = List[UInt8](length=vertex_size, fill=UInt8(0))
+    var vi = 0
+    while vi < vertex_count:
+        var cnt = min(block_cap, vertex_count - vi)
+        var aligned = (cnt + 15) & ~15
+        var groups = aligned // 16
+        var hdr_bytes = (groups + 3) // 4
+        for comp in range(vertex_size):
+            var deltas = List[UInt8](length=aligned, fill=UInt8(0))
+            var xors = List[UInt8](length=aligned, fill=UInt8(0))
+            var prev = last[comp]
+            var delta_sum = 0
+            var xor_sum = 0
+            var all_zero = True
+            for j in range(cnt):
+                var cur = data[(vi + j) * vertex_size + comp]
+                var dz = _zigzag8(UInt8((Int(cur) - Int(prev)) & 0xFF))
+                var xv = cur ^ prev
+                deltas[j] = dz
+                xors[j] = xv
+                delta_sum += Int(dz)
+                xor_sum += Int(xv)
+                if dz != 0:
+                    all_zero = False
+                prev = cur
+            last[comp] = prev
+            if all_zero:
+                out.append(UInt8(0x00))  # mode 0: constant channel (zero delta)
+                continue
+            var use_xor = xor_sum < delta_sum
+            ref vals = xors if use_xor else deltas
+            # Choose bit-length alphabet: 0->(0,1,2,4) if max<=15 else 1->(0,2,4,8)
+            var chan_max = UInt8(0)
+            for j in range(cnt):
+                if vals[j] > chan_max:
+                    chan_max = vals[j]
+            var narrow = chan_max <= UInt8(15)
+            # Channel mode byte: lo2 = predictor (1=delta, 2=xor), bit2 = narrow(0/1/2/4) vs wide(0/2/4/8)
+            var mode_byte = UInt8((2 if use_xor else 1) | (4 if narrow else 0))
+            out.append(mode_byte)
+            var hdr_start = len(out)
+            for _ in range(hdr_bytes):
+                out.append(UInt8(0))
+            for g in range(groups):
+                var max_v = UInt8(0)
+                for j in range(16):
+                    var dv = vals[g * 16 + j]
+                    if dv > max_v:
+                        max_v = dv
+                var code: Int
+                if narrow:
+                    if max_v == 0: code = 0
+                    elif max_v <= 1: code = 1
+                    elif max_v <= 3: code = 2
+                    else: code = 3
+                else:
+                    if max_v == 0: code = 0
+                    elif max_v <= 3: code = 1
+                    elif max_v <= 15: code = 2
+                    else: code = 3
+                out[hdr_start + (g // 4)] |= UInt8(code << ((g % 4) * 2))
+                var bits = (0 if code == 0 else (1 if code == 1 else (2 if code == 2 else 4))) if narrow else (0 if code == 0 else (2 if code == 1 else (4 if code == 2 else 8)))
+                if bits == 1:
+                    for k in range(2):
+                        var b = UInt8(0)
+                        for bi in range(8):
+                            b = (b << 1) | (vals[g * 16 + k * 8 + bi] & UInt8(1))
+                        out.append(b)
+                elif bits == 2:
+                    for k in range(4):
+                        out.append(
+                            (vals[g * 16 + k * 4 + 0] << 6)
+                            | (vals[g * 16 + k * 4 + 1] << 4)
+                            | (vals[g * 16 + k * 4 + 2] << 2)
+                            | vals[g * 16 + k * 4 + 3]
+                        )
+                elif bits == 4:
+                    for k in range(8):
+                        out.append((vals[g * 16 + k * 2 + 0] << 4) | vals[g * 16 + k * 2 + 1])
+                elif bits == 8:
+                    for k in range(16):
+                        out.append(vals[g * 16 + k])
+        vi += cnt
+    for _ in range(vertex_size):
+        out.append(UInt8(0))
+    return out^
+
+
 def meshopt_decode_vertex_buffer(
     encoded: List[UInt8], vertex_count: Int, vertex_size: Int
 ) -> Tuple[Bool, List[UInt8]]:
-    """Decode a meshopt `EXT_meshopt_compression` `ATTRIBUTES` vertex buffer (v0/v1)."""
+    """Decode a meshopt `EXT_meshopt_compression` `ATTRIBUTES` vertex buffer (v0 `0xA0` and v1 `0xA1`)."""
     var out = List[UInt8]()
     if vertex_count <= 0 or vertex_size <= 0 or vertex_size > 256 or (vertex_size % 4) != 0:
         return (False, out^)
@@ -2011,21 +2136,65 @@ def meshopt_decode_vertex_buffer(
         var groups = aligned // 16
         var hdr_bytes = (groups + 3) // 4
         var comp_buf = List[UInt8](length=aligned, fill=UInt8(0))
-        for comp in range(vertex_size):
-            if pos + hdr_bytes > tail_off:
-                return (False, List[UInt8]())
-            var hdr_pos = pos
-            pos += hdr_bytes
-            for g in range(groups):
-                var bl2 = Int((encoded[hdr_pos + (g // 4)] >> UInt8((g % 4) * 2)) & UInt8(3))
-                if not _meshopt_decode_bytes_group(encoded, pos, bl2, comp_buf, g * 16):
+        if version == 0:
+            for comp in range(vertex_size):
+                if pos + hdr_bytes > tail_off:
                     return (False, List[UInt8]())
-            var prev = last[comp]
-            for j in range(cnt):
-                var delta = _unzigzag8(comp_buf[j])
-                prev = UInt8((Int(prev) + Int(delta)) & 0xFF)
-                out[(vi + j) * vertex_size + comp] = prev
-            last[comp] = prev
+                var hdr_pos = pos
+                pos += hdr_bytes
+                for g in range(groups):
+                    var bl2 = Int((encoded[hdr_pos + (g // 4)] >> UInt8((g % 4) * 2)) & UInt8(3))
+                    if not _meshopt_decode_bytes_group(encoded, pos, bl2, comp_buf, g * 16):
+                        return (False, List[UInt8]())
+                var prev = last[comp]
+                for j in range(cnt):
+                    var delta = _unzigzag8(comp_buf[j])
+                    prev = UInt8((Int(prev) + Int(delta)) & 0xFF)
+                    out[(vi + j) * vertex_size + comp] = prev
+                last[comp] = prev
+        else:
+            # v1 (`0xA1`): per-channel mode byte (0=const, 1=delta, 2=xor, 3=raw) + narrow(0/1/2/4)/wide(0/2/4/8) bitgroups
+            for comp in range(vertex_size):
+                if pos >= tail_off:
+                    return (False, List[UInt8]())
+                var mode_byte = encoded[pos]
+                pos += 1
+                var pred = Int(mode_byte & UInt8(3))
+                var narrow = (mode_byte & UInt8(4)) != 0
+                if (mode_byte & UInt8(0xF8)) != 0:
+                    return (False, List[UInt8]())
+                if pred == 0:
+                    var prev = last[comp]
+                    for j in range(cnt):
+                        out[(vi + j) * vertex_size + comp] = prev
+                elif pred == 3:
+                    if pos + cnt > tail_off:
+                        return (False, List[UInt8]())
+                    for j in range(cnt):
+                        out[(vi + j) * vertex_size + comp] = encoded[pos + j]
+                    last[comp] = encoded[pos + cnt - 1]
+                    pos += cnt
+                else:
+                    if pos + hdr_bytes > tail_off:
+                        return (False, List[UInt8]())
+                    var hdr_pos = pos
+                    pos += hdr_bytes
+                    for g in range(groups):
+                        var code = Int((encoded[hdr_pos + (g // 4)] >> UInt8((g % 4) * 2)) & UInt8(3))
+                        var bits = (0 if code == 0 else (1 if code == 1 else (2 if code == 2 else 4))) if narrow else (0 if code == 0 else (2 if code == 1 else (4 if code == 2 else 8)))
+                        if not _meshopt_decode_bytes_group_v1(encoded, pos, bits, comp_buf, g * 16):
+                            return (False, List[UInt8]())
+                    var prev = last[comp]
+                    if pred == 2:
+                        for j in range(cnt):
+                            prev = prev ^ comp_buf[j]
+                            out[(vi + j) * vertex_size + comp] = prev
+                    else:
+                        for j in range(cnt):
+                            var delta = _unzigzag8(comp_buf[j])
+                            prev = UInt8((Int(prev) + Int(delta)) & 0xFF)
+                            out[(vi + j) * vertex_size + comp] = prev
+                    last[comp] = prev
         vi += cnt
     return (True, out^)
 
@@ -2321,13 +2490,14 @@ def decode_meshopt_buffer_view(
     if mext < 0:
         return (False, List[UInt8]())
 
+    var m_buf = document.integer(document.object_get(mext, "buffer"), 0)
     var off = document.integer(document.object_get(mext, "byteOffset"), 0)
     var blen = document.integer(document.object_get(mext, "byteLength"), 0)
     var stride = document.integer(document.object_get(mext, "byteStride"), 0)
     var count = document.integer(document.object_get(mext, "count"), 0)
     var mode = document.text(document.object_get(mext, "mode"))
     var filt = document.text(document.object_get(mext, "filter"))
-    if off < 0 or blen <= 0 or off + blen > len(binary) or count <= 0:
+    if m_buf != 0 or off < 0 or blen <= 0 or off + blen > len(binary) or count <= 0:
         return (False, List[UInt8]())
 
     var slice = List[UInt8](capacity=blen)

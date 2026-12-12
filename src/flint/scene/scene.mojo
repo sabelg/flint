@@ -791,7 +791,7 @@ struct ComponentCodecEntry(Copyable, Movable):
     var pod_schema_idx: Int
 
 
-struct ComponentRegistry(Movable):
+struct ComponentRegistry(Copyable, Movable):
     """Type-erased registry of `SerializableComponent` and runtime POD binary & JSON codecs."""
     var entries: List[ComponentCodecEntry]
     var pod_schemas: List[PodComponentSchema]
@@ -799,6 +799,10 @@ struct ComponentRegistry(Movable):
     def __init__(out self):
         self.entries = List[ComponentCodecEntry]()
         self.pod_schemas = List[PodComponentSchema]()
+
+    def __init__(out self, *, copy: Self):
+        self.entries = copy.entries.copy()
+        self.pod_schemas = copy.pod_schemas.copy()
 
     @staticmethod
     def with_builtins() -> Self:

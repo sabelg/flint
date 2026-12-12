@@ -83,6 +83,12 @@ from flint.procedural.model_assembly import model_from_recipe_bytes, model_mesh_
 from flint.assets.model import NativeModel
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.platform.audio import decode_wav
+from flint.assets.usd_io import (
+    import_fbx_binary,
+    import_usda,
+    import_usdc,
+    import_usdz,
+)
 from flint.platform.os import (
     close_fd,
     file_stamp,
@@ -93,6 +99,7 @@ from flint.platform.os import (
     open_read,
     parent_directory,
     read_bytes,
+    remove_file,
     write_file_durable,
 )
 from flint.text.sdf_bake import bake_font, default_charset, dsf_bytes
@@ -704,6 +711,28 @@ def cook_single_source_bytes(
             var bad = CookedAssetBundle()
             bad.error = String(err)
             return bad^
+    if (
+        rel_path.endswith(".usda")
+        or rel_path.endswith(".usdc")
+        or rel_path.endswith(".usdz")
+        or rel_path.endswith(".fbx")
+    ):
+        var scene = import_fbx_binary(source_bytes) if rel_path.endswith(".fbx") else (
+            import_usdz(source_bytes) if rel_path.endswith(".usdz") else (
+                import_usdc(source_bytes) if rel_path.endswith(".usdc") else import_usda(String(unsafe_from_utf8=source_bytes))
+            )
+        )
+        if not scene.valid or len(scene.model.meshes) == 0:
+            var bad = CookedAssetBundle()
+            bad.error = "failed to decode USD/FBX mesh asset: " + rel_path
+            return bad^
+        var bundle = cook_native_model_bundle(scene.model, meta, rel_path)
+        if bundle.valid:
+            var glb = encode_native_glb(scene.model)
+            bundle.chunks.append(
+                FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_SOURCE_GLB, ASSET_KIND_MESH, glb^, CHUNK_COMP_LZ4)
+            )
+        return bundle^
     if meta.asset_kind == ASSET_KIND_MESH or rel_path.endswith(".glb") or rel_path.endswith(".gltf"):
         return _cook_glb(source_bytes, meta, rel_path)
     if (
@@ -932,7 +961,15 @@ def _cook_worker_body(ctx_addr: Int, task_idx: Int):
 def _classify_asset_ext(name: String) -> Tuple[Bool, UInt8]:
     if name.endswith(".flmeta"):
         return (False, ASSET_KIND_RAW)
-    if name.endswith(".glb") or name.endswith(".gltf") or name.endswith(".flmodel"):
+    if (
+        name.endswith(".glb")
+        or name.endswith(".gltf")
+        or name.endswith(".flmodel")
+        or name.endswith(".usda")
+        or name.endswith(".usdc")
+        or name.endswith(".usdz")
+        or name.endswith(".fbx")
+    ):
         return (True, ASSET_KIND_MESH)
     if name.endswith(".png") or name.endswith(".jpg") or name.endswith(".jpeg") or name.endswith(".ktx2"):
         return (True, ASSET_KIND_TEXTURE)
@@ -1222,6 +1259,9 @@ def cook_workspace(
                         out_st[1] >= idx_time_ns - RACY_WINDOW_NS
                         or out_st[2] >= idx_time_ns - RACY_WINDOW_NS
                     )
+                    var dep_graph_loaded = False
+                    var dep_graph = AssetDepGraph()
+                    var clean_src_root = _strip_trailing_slashes(source_dir)
                     var cached_uuids = List[AssetUuid](capacity=saved_cnt)
                     for i in range(saved_cnt):
                         var u_hi = ir.u64()
@@ -1256,8 +1296,29 @@ def cook_workspace(
                         ):
                             all_stamps_match = False
                             break
+                        var gltf_dep_dirty = False
+                        if full_paths[i].endswith(".gltf"):
+                            if not dep_graph_loaded:
+                                dep_graph = AssetDepGraph.load_bin(cache_dir + "/" + DEFAULT_DEP_GRAPH_FILE)
+                                dep_graph_loaded = True
+                            var deps = dep_graph.dependencies_of(rel_paths[i])
+                            if len(deps) == 0:
+                                gltf_dep_dirty = True
+                            else:
+                                for di in range(len(deps)):
+                                    if deps[di].endswith(".flmeta"):
+                                        continue
+                                    var dfull = clean_src_root + "/" + deps[di]
+                                    var dst = _file_stat_tuple(dfull)
+                                    if (
+                                        dst[0] < 0
+                                        or dst[1] >= idx_time_ns - RACY_WINDOW_NS
+                                        or dst[2] >= idx_time_ns - RACY_WINDOW_NS
+                                    ):
+                                        gltf_dep_dirty = True
+                                        break
                         if (
-                            full_paths[i].endswith(".gltf")
+                            gltf_dep_dirty
                             or cur_s[1] >= idx_time_ns - RACY_WINDOW_NS
                             or cur_s[2] >= idx_time_ns - RACY_WINDOW_NS
                             or (
@@ -1382,6 +1443,9 @@ def cook_workspace(
         for i in range(len(full_paths)):
             dep_graph.scan_asset_dependencies(full_paths[i], rel_paths[i])
         _ = dep_graph.save_bin(dep_path)
+
+    if cache_dir.byte_length() > 0:
+        _ = prune_cook_cache_lru(cache_dir, DEFAULT_COOK_CACHE_MAX_BYTES)
 
     rep.elapsed_ms = (get_time() - t0) * 1000.0
     return rep^
@@ -1632,6 +1696,62 @@ struct AssetDepGraph(Copyable, Movable):
         except:
             return AssetDepGraph()
         return g^
+
+
+comptime DEFAULT_COOK_CACHE_MAX_BYTES: Int = 512 * 1024 * 1024  # 512 MiB default `.flcook` DDC budget
+
+
+def prune_cook_cache_lru(cache_dir: String, max_bytes: Int = DEFAULT_COOK_CACHE_MAX_BYTES) -> Int:
+    """Enforces a byte budget on `.flcook` DDC files in `cache_dir`, evicting oldest-mtime entries first.
+    Returns the number of `.flcook` cache files removed."""
+    if cache_dir.byte_length() == 0 or max_bytes < 0:
+        return 0
+    var clean = _strip_trailing_slashes(cache_dir)
+    var names = list_directory(clean)
+    var paths = List[String]()
+    var sizes = List[Int]()
+    var mtimes = List[Int]()
+    var total_bytes = 0
+    for i in range(len(names)):
+        ref nm = names[i]
+        if not nm.endswith(".flcook"):
+            continue
+        var full = clean + "/" + nm
+        var st = _file_stat_tuple(full)
+        if st[0] < 0:
+            continue
+        paths.append(full)
+        sizes.append(st[0])
+        mtimes.append(st[1])
+        total_bytes += st[0]
+    if total_bytes <= max_bytes:
+        return 0
+
+    # Insertion-sort indices by ascending (mtime_ns, path) so oldest cache entries evict first.
+    var n = len(paths)
+    var order = List[Int](capacity=n)
+    for i in range(n):
+        order.append(i)
+    for i in range(1, n):
+        var key = order[i]
+        var j = i - 1
+        while j >= 0 and (
+            mtimes[order[j]] > mtimes[key]
+            or (mtimes[order[j]] == mtimes[key] and paths[order[j]] > paths[key])
+        ):
+            order[j + 1] = order[j]
+            j -= 1
+        order[j + 1] = key
+
+    var evicted = 0
+    for oi in range(n):
+        if total_bytes <= max_bytes:
+            break
+        var idx = order[oi]
+        if remove_file(paths[idx]):
+            total_bytes -= sizes[idx]
+            evicted += 1
+    return evicted
 
 
 def lookup_or_cook_ddc(

@@ -25,8 +25,10 @@ from std.math import isfinite, min, max
 from std.sys import size_of
 from std.time import monotonic
 from flint.app.mod_sandbox import (
+    ModEventRecord,
     ModManifest,
     ModSandboxVm,
+    ModUiLabelCmd,
     TRAP_NONE,
     WasmVal,
 )
@@ -1357,18 +1359,72 @@ struct SandboxedModEntry(Copyable, Movable):
 
 
 struct ModSandboxRegistryResource(Resource, Movable):
-    """Engine resource hosting live sandboxed Wasm32 mod VMs scheduled inside `Schedule`."""
+    """Engine resource hosting live sandboxed Wasm32 mod VMs scheduled inside `Schedule`.
+
+    Drains per-tick `ui_labels`, `emitted_event_records`, and `log_messages` out of active VMs
+    every tick so long-running mods never hit the 512-item `TRAP_BOUNDS` queue cap.
+    """
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.ModSandboxRegistryResource")
     var entries: List[SandboxedModEntry]
+    var drained_ui_labels: List[ModUiLabelCmd]
+    var drained_event_records: List[ModEventRecord]
+    var drained_log_messages: List[String]
+    var total_ui_labels_drained: Int
+    var total_events_drained: Int
+    var total_logs_drained: Int
 
     def __init__(out self):
         self.entries = List[SandboxedModEntry]()
+        self.drained_ui_labels = List[ModUiLabelCmd]()
+        self.drained_event_records = List[ModEventRecord]()
+        self.drained_log_messages = List[String]()
+        self.total_ui_labels_drained = 0
+        self.total_events_drained = 0
+        self.total_logs_drained = 0
 
     def find_index(self, mod_id: String) -> Int:
         for i in range(len(self.entries)):
             if self.entries[i].mod_id == mod_id:
                 return i
         return -1
+
+    def drain_entry_outputs(mut self, mod_idx: Int):
+        """Drains pending UI label, event, and log queues from `entries[mod_idx]` into bounded host sinks."""
+        if mod_idx < 0 or mod_idx >= len(self.entries):
+            return
+        ref vm = self.entries[mod_idx].vm
+        var n_ui = len(vm.ui_labels)
+        if n_ui > 0:
+            self.total_ui_labels_drained += n_ui
+            if len(self.drained_ui_labels) + n_ui > 512:
+                self.drained_ui_labels.clear()
+            for i in range(n_ui):
+                self.drained_ui_labels.append(vm.ui_labels[i].copy())
+            vm.ui_labels.clear()
+        var n_ev = len(vm.emitted_event_records)
+        if n_ev > 0:
+            self.total_events_drained += n_ev
+            if len(self.drained_event_records) + n_ev > 1024:
+                self.drained_event_records.clear()
+            for i in range(n_ev):
+                self.drained_event_records.append(vm.emitted_event_records[i])
+            vm.emitted_event_records.clear()
+            vm.emitted_events.clear()
+        elif len(vm.emitted_events) > 0:
+            vm.emitted_events.clear()
+        var n_log = len(vm.log_messages)
+        if n_log > 0:
+            self.total_logs_drained += n_log
+            if len(self.drained_log_messages) + n_log > 512:
+                self.drained_log_messages.clear()
+            for i in range(n_log):
+                self.drained_log_messages.append(vm.log_messages[i])
+            vm.log_messages.clear()
+
+    def drain_all_outputs(mut self):
+        """Drains output queues from every registered sandboxed mod VM."""
+        for i in range(len(self.entries)):
+            self.drain_entry_outputs(i)
 
 
 def _sys_run_sandboxed_mod(
@@ -1386,9 +1442,12 @@ def _sys_run_sandboxed_mod(
     ref reg = reg_opt.value()[unsafe_offset=0]
     if mod_idx < 0 or mod_idx >= len(reg.entries):
         return
-    ref entry = reg.entries[mod_idx]
-    if not entry.active or not entry.vm.wasm_loaded:
+    if not reg.entries[mod_idx].active or not reg.entries[mod_idx].vm.wasm_loaded:
         return
+    # Drain previous tick's UI labels, events, and log lines before running this tick
+    # so active mods never hit the 512-item TRAP_BOUNDS cap across long sessions.
+    reg.drain_entry_outputs(mod_idx)
+    ref entry = reg.entries[mod_idx]
     var ft_opt = resources.get_ptr[FrameTime]()
     if ft_opt:
         entry.vm.host_time_sec = ft_opt.value()[unsafe_offset=0].elapsed_seconds

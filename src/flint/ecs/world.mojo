@@ -1896,271 +1896,6 @@ struct Changed[C: Component](Copyable, ImplicitlyCopyable, Movable):
     var since_tick: UInt32
 
 
-@fieldwise_init
-struct _ParSlice3(Copyable, ImplicitlyCopyable, Movable):
-    var entities_ptr: Int
-    var col0_ptr: Int
-    var elem0_size: Int
-    var col1_ptr: Int
-    var elem1_size: Int
-    var col2_ptr: Int
-    var elem2_size: Int
-    var row_start: Int
-    var row_count: Int
-    var global_order_base: Int
-    var is_sparse0: Bool
-    var is_sparse1: Bool
-    var is_sparse2: Bool
-    var chunk_addr: Int
-    var col0_idx: Int
-    var col1_idx: Int
-    var col2_idx: Int
-    var sparse_driven: Bool
-    var pre_filtered: Bool
-
-
-@fieldwise_init
-struct _ParDispatch3[C0: Component, C1: Component, C2: Component](Copyable, Movable):
-    var world_addr: Int
-    var pool_addr: Int
-    var slices_ptr: Int
-    var kernel: def(
-        Int,
-        Int,
-        Entity,
-        Pointer[Self.C0, MutAnyOrigin],
-        Pointer[Self.C1, MutAnyOrigin],
-        Pointer[Self.C2, MutAnyOrigin],
-        Int,
-    ) thin -> None
-    var user_ctx: Int
-    var tid0: Int
-    var tid1: Int
-    var tid2: Int
-    var ex_sparse: ComponentBitSet
-    var has_ex_sparse: Bool
-    var ex_table: ComponentBitSet
-    var has_ex_table: Bool
-    var rt_base: Int
-    var changed_since: UInt32
-    var read_only: Bool
-    var current_tick: UInt32
-
-
-def _par_worker3[C0: Component, C1: Component, C2: Component](ctx_addr: Int, slice_idx: Int):
-    ref disp = Pointer[_ParDispatch3[C0, C1, C2], ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    var lane = 0
-    if disp.pool_addr != 0:
-        ref pool = Pointer[JobPool, ImmutAnyOrigin](unsafe_from_address=disp.pool_addr)[unsafe_offset=0]
-        lane = pool.current_thread_index()
-    var prev_imp = UInt64(0)
-    if disp.rt_base != 0:
-        prev_imp = UInt64(_lane_order_slot_from_base(disp.rt_base, lane)[unsafe_offset=0].load())
-    var sl = Pointer[_ParSlice3, ImmutAnyOrigin](unsafe_from_address=disp.slices_ptr)[unsafe_offset=slice_idx]
-    var kfn = disp.kernel
-    var ents = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=sl.entities_ptr)
-    if not sl.is_sparse0 and not sl.is_sparse1 and not sl.is_sparse2 and not disp.has_ex_sparse:
-        for i in range(sl.row_count):
-            var r = sl.row_start + i
-            var ord = sl.global_order_base + i
-            var e = ents[unsafe_offset=r]
-            var p0 = Pointer[C0, MutAnyOrigin](unsafe_from_address=sl.col0_ptr + r * sl.elem0_size)
-            var p1 = Pointer[C1, MutAnyOrigin](unsafe_from_address=sl.col1_ptr + r * sl.elem1_size)
-            var p2 = Pointer[C2, MutAnyOrigin](unsafe_from_address=sl.col2_ptr + r * sl.elem2_size)
-            if disp.rt_base != 0:
-                _lane_order_slot_from_base(disp.rt_base, lane)[unsafe_offset=0].store(
-                    Int64(UInt64(ord) + 1)
-                )
-            kfn(lane, ord, e, p0, p1, p2, disp.user_ctx)
-    elif sl.sparse_driven:
-        ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=disp.world_addr)[unsafe_offset=0]
-        for i in range(sl.row_count):
-            var r = sl.row_start + i
-            var ord = sl.global_order_base + i
-            var e = ents[unsafe_offset=r]
-            ref rec = world.entities[Int(e.index)]
-            if not sl.pre_filtered:
-                if not world.is_alive(e):
-                    continue
-                if disp.has_ex_sparse and rec.sparse_mask.intersects(disp.ex_sparse):
-                    continue
-                if disp.has_ex_table and world.archetypes[Int(rec.archetype_id)].table_mask.intersects(disp.ex_table):
-                    continue
-            var a0: Int
-            var d0 = -1
-            if sl.is_sparse0:
-                ref s0 = world.sparse_sets[world.comp_to_sparse[disp.tid0]]
-                d0 = s0.dense_index_of(e.index)
-                if d0 < 0:
-                    continue
-                a0 = s0.value_ptr(d0)
-            else:
-                ref arch = world.archetypes[Int(rec.archetype_id)]
-                var col0 = arch.col_index(disp.tid0)
-                a0 = arch.chunks[Int(rec.chunk_idx)].cell_ptr(col0, Int(rec.row_in_chunk))
-                if a0 == 0 and sl.elem0_size == 0:
-                    a0 = Int(Pointer(to=world.entities))
-            var a1: Int
-            var d1 = -1
-            if sl.is_sparse1:
-                ref s1 = world.sparse_sets[world.comp_to_sparse[disp.tid1]]
-                d1 = s1.dense_index_of(e.index)
-                if d1 < 0:
-                    continue
-                a1 = s1.value_ptr(d1)
-            else:
-                ref arch = world.archetypes[Int(rec.archetype_id)]
-                var col1 = arch.col_index(disp.tid1)
-                a1 = arch.chunks[Int(rec.chunk_idx)].cell_ptr(col1, Int(rec.row_in_chunk))
-                if a1 == 0 and sl.elem1_size == 0:
-                    a1 = Int(Pointer(to=world.entities))
-            var a2: Int
-            var d2 = -1
-            if sl.is_sparse2:
-                ref s2 = world.sparse_sets[world.comp_to_sparse[disp.tid2]]
-                d2 = s2.dense_index_of(e.index)
-                if d2 < 0:
-                    continue
-                a2 = s2.value_ptr(d2)
-            else:
-                ref arch = world.archetypes[Int(rec.archetype_id)]
-                var col2 = arch.col_index(disp.tid2)
-                a2 = arch.chunks[Int(rec.chunk_idx)].cell_ptr(col2, Int(rec.row_in_chunk))
-                if a2 == 0 and sl.elem2_size == 0:
-                    a2 = Int(Pointer(to=world.entities))
-            if not sl.pre_filtered:
-                if disp.changed_since > 0:
-                    var c0 = world.sparse_sets[world.comp_to_sparse[disp.tid0]].changed_ticks[d0] > disp.changed_since
-                    var c1 = world.sparse_sets[world.comp_to_sparse[disp.tid1]].changed_ticks[d1] > disp.changed_since
-                    var c2 = world.sparse_sets[world.comp_to_sparse[disp.tid2]].changed_ticks[d2] > disp.changed_since
-                    if not c0 and not c1 and not c2:
-                        continue
-                if not disp.read_only:
-                    world.sparse_sets[world.comp_to_sparse[disp.tid0]].changed_ticks[d0] = disp.current_tick
-                    world.sparse_sets[world.comp_to_sparse[disp.tid1]].changed_ticks[d1] = disp.current_tick
-                    world.sparse_sets[world.comp_to_sparse[disp.tid2]].changed_ticks[d2] = disp.current_tick
-            if disp.rt_base != 0:
-                _lane_order_slot_from_base(disp.rt_base, lane)[unsafe_offset=0].store(
-                    Int64(UInt64(ord) + 1)
-                )
-            kfn(
-                lane,
-                ord,
-                e,
-                Pointer[C0, MutAnyOrigin](unsafe_from_address=a0),
-                Pointer[C1, MutAnyOrigin](unsafe_from_address=a1),
-                Pointer[C2, MutAnyOrigin](unsafe_from_address=a2),
-                disp.user_ctx,
-            )
-    else:
-        ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=disp.world_addr)[unsafe_offset=0]
-        var filter_sparse_ticks = disp.changed_since > 0 and (sl.is_sparse0 or sl.is_sparse1 or sl.is_sparse2)
-        var cur_grp = -1
-        var grp_chg0 = False
-        var grp_chg1 = False
-        var grp_chg2 = False
-        for i in range(sl.row_count):
-            var r = sl.row_start + i
-            var ord = sl.global_order_base + i
-            if filter_sparse_ticks and (r >> 3) != cur_grp:
-                cur_grp = r >> 3
-                if sl.chunk_addr != 0:
-                    ref ch_ref = Pointer[ArchetypeChunk, ImmutAnyOrigin](unsafe_from_address=sl.chunk_addr)[unsafe_offset=0]
-                    grp_chg0 = False if sl.is_sparse0 else (
-                        ch_ref.group_changed_tick(sl.col0_idx, cur_grp) > disp.changed_since
-                    )
-                    grp_chg1 = False if sl.is_sparse1 else (
-                        ch_ref.group_changed_tick(sl.col1_idx, cur_grp) > disp.changed_since
-                    )
-                    grp_chg2 = False if sl.is_sparse2 else (
-                        ch_ref.group_changed_tick(sl.col2_idx, cur_grp) > disp.changed_since
-                    )
-                else:
-                    grp_chg0 = False
-                    grp_chg1 = False
-                    grp_chg2 = False
-            var e = ents[unsafe_offset=r]
-            if disp.has_ex_sparse and world.entities[Int(e.index)].sparse_mask.intersects(disp.ex_sparse):
-                continue
-            var a0: Int
-            var d0 = -1
-            if not sl.is_sparse0:
-                a0 = sl.col0_ptr + r * sl.elem0_size
-            else:
-                ref s0 = world.sparse_sets[world.comp_to_sparse[disp.tid0]]
-                d0 = s0.dense_index_of(e.index)
-                if d0 < 0:
-                    continue
-                a0 = s0.value_ptr(d0)
-            var a1: Int
-            var d1 = -1
-            if not sl.is_sparse1:
-                a1 = sl.col1_ptr + r * sl.elem1_size
-            else:
-                ref s1 = world.sparse_sets[world.comp_to_sparse[disp.tid1]]
-                d1 = s1.dense_index_of(e.index)
-                if d1 < 0:
-                    continue
-                a1 = s1.value_ptr(d1)
-            var a2: Int
-            var d2 = -1
-            if not sl.is_sparse2:
-                a2 = sl.col2_ptr + r * sl.elem2_size
-            else:
-                ref s2 = world.sparse_sets[world.comp_to_sparse[disp.tid2]]
-                d2 = s2.dense_index_of(e.index)
-                if d2 < 0:
-                    continue
-                a2 = s2.value_ptr(d2)
-            if filter_sparse_ticks:
-                var any_chg = grp_chg0 or grp_chg1 or grp_chg2
-                if not any_chg and sl.is_sparse0:
-                    if world.sparse_sets[world.comp_to_sparse[disp.tid0]].changed_ticks[d0] > disp.changed_since:
-                        any_chg = True
-                if not any_chg and sl.is_sparse1:
-                    if world.sparse_sets[world.comp_to_sparse[disp.tid1]].changed_ticks[d1] > disp.changed_since:
-                        any_chg = True
-                if not any_chg and sl.is_sparse2:
-                    if world.sparse_sets[world.comp_to_sparse[disp.tid2]].changed_ticks[d2] > disp.changed_since:
-                        any_chg = True
-                if not any_chg:
-                    continue
-                if not disp.read_only:
-                    if sl.is_sparse0:
-                        world.sparse_sets[world.comp_to_sparse[disp.tid0]].changed_ticks[d0] = disp.current_tick
-                    elif sl.chunk_addr != 0:
-                        Pointer[ArchetypeChunk, MutAnyOrigin](unsafe_from_address=sl.chunk_addr)[unsafe_offset=0].mark_changed(
-                            sl.col0_idx, r, disp.current_tick
-                        )
-                    if sl.is_sparse1:
-                        world.sparse_sets[world.comp_to_sparse[disp.tid1]].changed_ticks[d1] = disp.current_tick
-                    elif sl.chunk_addr != 0:
-                        Pointer[ArchetypeChunk, MutAnyOrigin](unsafe_from_address=sl.chunk_addr)[unsafe_offset=0].mark_changed(
-                            sl.col1_idx, r, disp.current_tick
-                        )
-                    if sl.is_sparse2:
-                        world.sparse_sets[world.comp_to_sparse[disp.tid2]].changed_ticks[d2] = disp.current_tick
-                    elif sl.chunk_addr != 0:
-                        Pointer[ArchetypeChunk, MutAnyOrigin](unsafe_from_address=sl.chunk_addr)[unsafe_offset=0].mark_changed(
-                            sl.col2_idx, r, disp.current_tick
-                        )
-            if disp.rt_base != 0:
-                _lane_order_slot_from_base(disp.rt_base, lane)[unsafe_offset=0].store(
-                    Int64(UInt64(ord) + 1)
-                )
-            kfn(
-                lane,
-                ord,
-                e,
-                Pointer[C0, MutAnyOrigin](unsafe_from_address=a0),
-                Pointer[C1, MutAnyOrigin](unsafe_from_address=a1),
-                Pointer[C2, MutAnyOrigin](unsafe_from_address=a2),
-                disp.user_ctx,
-            )
-    if disp.rt_base != 0:
-        _lane_order_slot_from_base(disp.rt_base, lane)[unsafe_offset=0].store(Int64(prev_imp))
-
-
 # ---------------------------------------------------------------------------
 # Flint v6 Cached QueryState & Zero-Indirect-Call Arbitrary-Arity Chunk Views
 # ---------------------------------------------------------------------------
@@ -4800,10 +4535,14 @@ struct World(Movable):
                             total_visited += rc
                 else:
                     # Sparse-filtered chunk: coalesce matching contiguous row runs into ChunkViews.
+                    # Defer write-tick stamping until after scanning all rows in this chunk so
+                    # marking an 8-row dense SIMD group on row `r` cannot falsely trigger
+                    # `changed_since` on sibling rows `r+1..r+7` in the same group.
                     var has_req_sp = not query.req_sparse_mask.is_empty()
                     var has_ex_sp = not query.ex_sparse_mask.is_empty()
                     var run_start = -1
                     var run_end = 0
+                    var write_runs = List[Tuple[Int, Int]]()
                     for r in range(cnt):
                         var e = self.archetypes[a].chunks[ch].entities[r]
                         ref sm = self.entities[Int(e.index)].sparse_mask
@@ -4830,23 +4569,12 @@ struct World(Movable):
                             if not row_chg:
                                 ok = False
                         if ok:
-                            if has_writes:
-                                for k in range(n_cols):
-                                    if write_mask.test(query.required_tids[k]):
-                                        if query.col_is_sparse[k] != 0:
-                                            var sidx = Int(query.col_sparse_sidx[k])
-                                            if sidx >= 0:
-                                                var di = self.sparse_sets[sidx].dense_index_of(e.index)
-                                                if di >= 0:
-                                                    self.sparse_sets[sidx].changed_ticks[di] = tick
-                                        else:
-                                            var ci = Int(cols[k])
-                                            if ci >= 0:
-                                                self.archetypes[a].chunks[ch].mark_changed(ci, r, tick)
                             if run_start < 0:
                                 run_start = r
                             run_end = r + 1
                         elif run_start >= 0:
+                            if has_writes:
+                                write_runs.append((run_start, run_end))
                             var rc = run_end - run_start
                             var run_ptrs = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
                             for k in range(n_cols):
@@ -4870,6 +4598,8 @@ struct World(Movable):
                             total_visited += rc
                             run_start = -1
                     if run_start >= 0:
+                        if has_writes:
+                            write_runs.append((run_start, run_end))
                         var rc = run_end - run_start
                         var run_ptrs = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
                         for k in range(n_cols):
@@ -4891,6 +4621,23 @@ struct World(Movable):
                             )
                         )
                         total_visited += rc
+                    if has_writes:
+                        for wi in range(len(write_runs)):
+                            var wr = write_runs[wi]
+                            for r in range(wr[0], wr[1]):
+                                var we = self.archetypes[a].chunks[ch].entities[r]
+                                for k in range(n_cols):
+                                    if write_mask.test(query.required_tids[k]):
+                                        if query.col_is_sparse[k] != 0:
+                                            var sidx = Int(query.col_sparse_sidx[k])
+                                            if sidx >= 0:
+                                                var di = self.sparse_sets[sidx].dense_index_of(we.index)
+                                                if di >= 0:
+                                                    self.sparse_sets[sidx].changed_ticks[di] = tick
+                                        else:
+                                            var ci = Int(cols[k])
+                                            if ci >= 0:
+                                                self.archetypes[a].chunks[ch].mark_changed(ci, r, tick)
         return total_visited
 
     def for_each_chunk[

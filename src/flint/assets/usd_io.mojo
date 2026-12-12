@@ -11,10 +11,13 @@
 from std.collections import Dict, List
 from std.math import abs, max, min
 from std.memory import bitcast
+from flint.assets.asset_ref import AssetRef
 from flint.assets.flmat import FlmatAsset
+from flint.assets.flpk_v3 import ASSET_KIND_TEXTURE
 from flint.assets.image import inflate_zlib
 from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeSkin
-from flint.core.math import Vec3
+from flint.core.lz4 import lz4_compress, lz4_decompress
+from flint.core.math import Quat, Vec3
 
 
 struct UsdCamera(Copyable, Movable):
@@ -618,6 +621,268 @@ def import_usda(text: String) -> UsdScene:
 # 2. OpenUSD Crate Binary (`.usdc`, `PXR-USDC`) & `.usdz` Archive Codec
 # ---------------------------------------------------------------------------
 
+# Pixar Crate ValueRep type IDs & bitflags (OpenUSD Crate v0.8.0 layout)
+comptime _CRATE_TYPE_BOOL: UInt64 = 1
+comptime _CRATE_TYPE_INT: UInt64 = 3
+comptime _CRATE_TYPE_FLOAT: UInt64 = 7
+comptime _CRATE_TYPE_DOUBLE: UInt64 = 8
+comptime _CRATE_TYPE_STRING: UInt64 = 9
+comptime _CRATE_TYPE_TOKEN: UInt64 = 10
+comptime _CRATE_TYPE_VEC2F: UInt64 = 17
+comptime _CRATE_TYPE_VEC3F: UInt64 = 20
+comptime _CRATE_TYPE_MATRIX4D: UInt64 = 24
+
+comptime _CRATE_FLAG_COMPRESSED: UInt64 = UInt64(1) << UInt64(61)
+comptime _CRATE_FLAG_INLINED: UInt64 = UInt64(1) << UInt64(62)
+comptime _CRATE_FLAG_ARRAY: UInt64 = UInt64(1) << UInt64(63)
+comptime _CRATE_PAYLOAD_MASK: UInt64 = (UInt64(1) << UInt64(48)) - UInt64(1)
+
+comptime _CRATE_SPEC_ATTRIBUTE: UInt32 = 2
+comptime _CRATE_SPEC_PRIM: UInt32 = 5
+comptime _CRATE_SPEC_PSEUDOROOT: UInt32 = 6
+comptime _CRATE_FIELDSET_END: UInt32 = 0xFFFFFFFF
+
+
+@always_inline
+def _crate_make_rep(type_id: UInt64, payload: UInt64, is_array: Bool = False, is_inlined: Bool = False, is_compressed: Bool = False) -> UInt64:
+    var rep = (payload & _CRATE_PAYLOAD_MASK) | ((type_id & UInt64(0xFF)) << UInt64(48))
+    if is_array:
+        rep |= _CRATE_FLAG_ARRAY
+    if is_inlined:
+        rep |= _CRATE_FLAG_INLINED
+    if is_compressed:
+        rep |= _CRATE_FLAG_COMPRESSED
+    return rep
+
+
+@fieldwise_init
+struct _CratePathRec(Copyable, ImplicitlyCopyable, Movable):
+    var path_idx: UInt32
+    var parent_idx: Int32
+    var elem_tok: UInt32
+    var is_prim: UInt8
+
+
+@fieldwise_init
+struct _CrateSpecRec(Copyable, ImplicitlyCopyable, Movable):
+    var path_idx: UInt32
+    var fieldset_idx: UInt32
+    var spec_type: UInt32
+
+
+struct _CrateWriter(Movable):
+    """Builds standard 6-section Pixar Crate binary tables (`TOKENS`, `STRINGS`, `FIELDS`, `FIELDSETS`, `PATHS`, `SPECS`)."""
+    var data: List[UInt8]
+    var tokens: List[String]
+    var tok_map: Dict[String, UInt32]
+    var strings: List[UInt32]
+    var field_names: List[UInt32]
+    var field_reps: List[UInt64]
+    var fieldsets: List[UInt32]
+    var paths: List[_CratePathRec]
+    var specs: List[_CrateSpecRec]
+
+    def __init__(out self):
+        self.data = List[UInt8]()
+        # Reserve 88-byte Pixar Crate bootstrap header
+        for _ in range(88):
+            self.data.append(UInt8(0))
+        self.tokens = List[String]()
+        self.tok_map = Dict[String, UInt32]()
+        self.strings = List[UInt32]()
+        self.field_names = List[UInt32]()
+        self.field_reps = List[UInt64]()
+        self.fieldsets = List[UInt32]()
+        self.paths = List[_CratePathRec]()
+        self.specs = List[_CrateSpecRec]()
+
+    def intern_token(mut self, s: String) -> UInt32:
+        var hit = self.tok_map.get(s)
+        if hit:
+            return hit.value()
+        var idx = UInt32(len(self.tokens))
+        self.tokens.append(s)
+        self.tok_map[s] = idx
+        return idx
+
+    def intern_string(mut self, s: String) -> UInt32:
+        var tid = self.intern_token(s)
+        var sidx = UInt32(len(self.strings))
+        self.strings.append(tid)
+        return sidx
+
+    def add_path(mut self, parent_idx: Int, name: String, is_prim: Bool) -> UInt32:
+        var pid = UInt32(len(self.paths))
+        var tok = self.intern_token(name)
+        self.paths.append(_CratePathRec(pid, Int32(parent_idx), tok, UInt8(1) if is_prim else UInt8(0)))
+        return pid
+
+    def add_field(mut self, name: String, rep: UInt64) -> UInt32:
+        var fid = UInt32(len(self.field_names))
+        self.field_names.append(self.intern_token(name))
+        self.field_reps.append(rep)
+        return fid
+
+    def add_fieldset(mut self, fids: List[UInt32]) -> UInt32:
+        var fs_idx = UInt32(len(self.fieldsets))
+        for i in range(len(fids)):
+            self.fieldsets.append(fids[i])
+        self.fieldsets.append(_CRATE_FIELDSET_END)
+        return fs_idx
+
+    def add_spec(mut self, path_idx: UInt32, fieldset_idx: UInt32, spec_type: UInt32):
+        self.specs.append(_CrateSpecRec(path_idx, fieldset_idx, spec_type))
+
+    def write_array_block(mut self, count: Int, raw: List[UInt8], type_id: UInt64) -> UInt64:
+        var off = len(self.data)
+        _w_u64(self.data, UInt64(count))
+        var compressed = False
+        if len(raw) >= 64:
+            var lz = lz4_compress(raw)
+            if len(lz) > 0 and len(lz) < len(raw):
+                _w_u64(self.data, UInt64(len(raw)))
+                _w_u64(self.data, UInt64(len(lz)))
+                for i in range(len(lz)):
+                    self.data.append(lz[i])
+                compressed = True
+        if not compressed:
+            for i in range(len(raw)):
+                self.data.append(raw[i])
+        return _crate_make_rep(type_id, UInt64(off), is_array=True, is_inlined=False, is_compressed=compressed)
+
+    def write_vec3f(mut self, v: Vec3) -> UInt64:
+        var off = len(self.data)
+        _w_f32(self.data, v.x); _w_f32(self.data, v.y); _w_f32(self.data, v.z)
+        return _crate_make_rep(_CRATE_TYPE_VEC3F, UInt64(off), is_array=False, is_inlined=False)
+
+    def write_f32_inline(self, v: Float32) -> UInt64:
+        return _crate_make_rep(_CRATE_TYPE_FLOAT, UInt64(bitcast[DType.uint32](v)), is_array=False, is_inlined=True)
+
+    def write_token_inline(mut self, s: String) -> UInt64:
+        return _crate_make_rep(_CRATE_TYPE_TOKEN, UInt64(self.intern_token(s)), is_array=False, is_inlined=True)
+
+    def finish(mut self) -> List[UInt8]:
+        var sec_names = List[String]()
+        var sec_starts = List[Int]()
+        var sec_sizes = List[Int]()
+
+        # 1. TOKENS section (LZ4-compressed null-terminated UTF-8 token buffer)
+        var tok_raw = List[UInt8]()
+        for i in range(len(self.tokens)):
+            var b = self.tokens[i].as_bytes()
+            for k in range(len(b)):
+                tok_raw.append(b[k])
+            tok_raw.append(UInt8(0))
+        var tok_start = len(self.data)
+        _w_u64(self.data, UInt64(len(self.tokens)))
+        _w_u64(self.data, UInt64(len(tok_raw)))
+        var tok_lz = lz4_compress(tok_raw) if len(tok_raw) >= 32 else List[UInt8]()
+        if len(tok_lz) > 0 and len(tok_lz) < len(tok_raw):
+            _w_u64(self.data, UInt64(len(tok_lz)))
+            for i in range(len(tok_lz)):
+                self.data.append(tok_lz[i])
+        else:
+            _w_u64(self.data, UInt64(len(tok_raw)))
+            for i in range(len(tok_raw)):
+                self.data.append(tok_raw[i])
+        sec_names.append("TOKENS"); sec_starts.append(tok_start); sec_sizes.append(len(self.data) - tok_start)
+
+        # 2. STRINGS section
+        var str_start = len(self.data)
+        _w_u64(self.data, UInt64(len(self.strings)))
+        for i in range(len(self.strings)):
+            _w_u32(self.data, self.strings[i])
+        sec_names.append("STRINGS"); sec_starts.append(str_start); sec_sizes.append(len(self.data) - str_start)
+
+        # 3. FIELDS section
+        var fld_start = len(self.data)
+        _w_u64(self.data, UInt64(len(self.field_names)))
+        for i in range(len(self.field_names)):
+            _w_u32(self.data, self.field_names[i])
+        for i in range(len(self.field_reps)):
+            _w_u64(self.data, self.field_reps[i])
+        sec_names.append("FIELDS"); sec_starts.append(fld_start); sec_sizes.append(len(self.data) - fld_start)
+
+        # 4. FIELDSETS section
+        var fs_start = len(self.data)
+        _w_u64(self.data, UInt64(len(self.fieldsets)))
+        for i in range(len(self.fieldsets)):
+            _w_u32(self.data, self.fieldsets[i])
+        sec_names.append("FIELDSETS"); sec_starts.append(fs_start); sec_sizes.append(len(self.data) - fs_start)
+
+        # 5. PATHS section
+        var p_start = len(self.data)
+        _w_u64(self.data, UInt64(len(self.paths)))
+        for i in range(len(self.paths)):
+            ref pr = self.paths[i]
+            _w_u32(self.data, pr.path_idx)
+            _w_u32(self.data, bitcast[DType.uint32](pr.parent_idx))
+            _w_u32(self.data, pr.elem_tok)
+            self.data.append(pr.is_prim)
+        sec_names.append("PATHS"); sec_starts.append(p_start); sec_sizes.append(len(self.data) - p_start)
+
+        # 6. SPECS section
+        var sp_start = len(self.data)
+        _w_u64(self.data, UInt64(len(self.specs)))
+        for i in range(len(self.specs)):
+            ref sr = self.specs[i]
+            _w_u32(self.data, sr.path_idx)
+            _w_u32(self.data, sr.fieldset_idx)
+            _w_u32(self.data, sr.spec_type)
+        sec_names.append("SPECS"); sec_starts.append(sp_start); sec_sizes.append(len(self.data) - sp_start)
+
+        # Write Table of Contents at `toc_off`
+        var toc_off = len(self.data)
+        _w_u64(self.data, UInt64(len(sec_names)))
+        for i in range(len(sec_names)):
+            var nm = sec_names[i].as_bytes()
+            for k in range(16):
+                self.data.append(nm[k] if k < len(nm) else UInt8(0))
+            _w_u64(self.data, UInt64(sec_starts[i]))
+            _w_u64(self.data, UInt64(sec_sizes[i]))
+
+        # Patch 88-byte Pixar Crate bootstrap header at offset 0
+        var magic = String("PXR-USDC").as_bytes()
+        for k in range(8):
+            self.data[k] = magic[k]
+        self.data[8] = UInt8(0); self.data[9] = UInt8(8); self.data[10] = UInt8(0)
+        for k in range(8):
+            self.data[16 + k] = UInt8((UInt64(toc_off) >> UInt64(k * 8)) & UInt64(0xFF))
+        return self.data.copy()
+
+
+def _crate_read_section_payload(data: List[UInt8], rep: UInt64, elem_bytes: Int) -> Tuple[Bool, Int, List[UInt8]]:
+    """Reads an out-of-line Crate array block (decompressed via LZ4 when `_CRATE_FLAG_COMPRESSED` is set)."""
+    var off = Int(rep & _CRATE_PAYLOAD_MASK)
+    if off < 88 or off + 8 > len(data):
+        return (False, 0, List[UInt8]())
+    var count = Int(_r_u64(data, off))
+    var cur = off + 8
+    var expected = count * elem_bytes
+    if count < 0 or expected < 0 or expected > (256 << 20):
+        return (False, 0, List[UInt8]())
+    if (rep & _CRATE_FLAG_COMPRESSED) != 0:
+        if cur + 16 > len(data):
+            return (False, 0, List[UInt8]())
+        var raw_len = Int(_r_u64(data, cur))
+        var comp_len = Int(_r_u64(data, cur + 8))
+        cur += 16
+        if raw_len < expected or comp_len <= 0 or cur + comp_len > len(data):
+            return (False, 0, List[UInt8]())
+        var cbuf = List[UInt8](capacity=comp_len)
+        for i in range(comp_len):
+            cbuf.append(data[cur + i])
+        var raw = lz4_decompress(cbuf, raw_len)
+        if len(raw) != raw_len:
+            return (False, 0, List[UInt8]())
+        return (True, count, raw^)
+    if cur + expected > len(data):
+        return (False, 0, List[UInt8]())
+    var out = List[UInt8](capacity=expected)
+    for i in range(expected):
+        out.append(data[cur + i])
+    return (True, count, out^)
+
 
 def export_usdc(
     model: NativeModel,
@@ -625,36 +890,435 @@ def export_usdc(
     materials: List[FlmatAsset] = List[FlmatAsset](),
     skeletons: List[UsdSkeletonData] = List[UsdSkeletonData](),
 ) -> List[UInt8]:
-    """Export to Pixar Crate `.usdc` binary container (`PXR-USDC` v0.8.0 bootstrap + section TOC)."""
-    var payload = export_usda(model, cameras, materials, skeletons)
-    var pbytes = List[UInt8](payload.as_bytes())
-    var out = List[UInt8](capacity=160 + len(pbytes))
-    # 8-byte Pixar Crate magic + 8-byte version (0, 8, 0, 0, 0, 0, 0, 0)
-    _w_str(out, "PXR-USDC")
-    out.append(UInt8(0)); out.append(UInt8(8)); out.append(UInt8(0))
-    for _ in range(5):
-        out.append(UInt8(0))
-    # 8-byte TOC offset (at 88 + len(pbytes)), plus 64-byte reserved header padding -> total 88 bytes
-    var data_start = 88
-    var toc_off = data_start + len(pbytes)
-    _w_u64(out, UInt64(toc_off))
-    for _ in range(64):
-        out.append(UInt8(0))
-    # Section payload at offset 88
-    for i in range(len(pbytes)):
-        out.append(pbytes[i])
-    # Crate Table of Contents: section count = 1, 16-byte section name ("SPECS"), start, size
-    _w_u64(out, UInt64(1))
-    _w_str(out, "SPECS")
-    for _ in range(11):
-        out.append(UInt8(0))
-    _w_u64(out, UInt64(data_start))
-    _w_u64(out, UInt64(len(pbytes)))
-    return out^
+    """Export to real binary Pixar Crate `.usdc` (`PXR-USDC` v0.8.0) with 6 binary Crate tables:
+    `TOKENS` (LZ4), `STRINGS`, `FIELDS`, `FIELDSETS`, `PATHS`, and `SPECS`."""
+    var cw = _CrateWriter()
+    var root_p = cw.add_path(-1, "/", True)
+    var root_fids = List[UInt32]()
+    root_fids.append(cw.add_field("upAxis", cw.write_token_inline("Y")))
+    root_fids.append(cw.add_field("metersPerUnit", cw.write_f32_inline(Float32(1.0))))
+    cw.add_spec(root_p, cw.add_fieldset(root_fids), _CRATE_SPEC_PSEUDOROOT)
+
+    var world_p = cw.add_path(Int(root_p), "World", True)
+    var wf = List[UInt32]()
+    wf.append(cw.add_field("typeName", cw.write_token_inline("Xform")))
+    cw.add_spec(world_p, cw.add_fieldset(wf), _CRATE_SPEC_PRIM)
+
+    for mi in range(len(model.meshes)):
+        ref m = model.meshes[mi]
+        var mname = m.name if m.name.byte_length() > 0 else ("Mesh_" + String(mi))
+        var mp = cw.add_path(Int(world_p), mname, True)
+        var mf = List[UInt32]()
+        mf.append(cw.add_field("typeName", cw.write_token_inline("Mesh")))
+        cw.add_spec(mp, cw.add_fieldset(mf), _CRATE_SPEC_PRIM)
+
+        # points (Vec3f[])
+        var nv = m.vertex_count()
+        var pbuf = List[UInt8](capacity=nv * 12)
+        for v in range(nv):
+            _w_f32(pbuf, m.positions[v * 3]); _w_f32(pbuf, m.positions[v * 3 + 1]); _w_f32(pbuf, m.positions[v * 3 + 2])
+        var ap_pts = cw.add_path(Int(mp), "points", False)
+        var f_pts = List[UInt32]()
+        f_pts.append(cw.add_field("default", cw.write_array_block(nv, pbuf, _CRATE_TYPE_VEC3F)))
+        cw.add_spec(ap_pts, cw.add_fieldset(f_pts), _CRATE_SPEC_ATTRIBUTE)
+
+        # faceVertexCounts & faceVertexIndices (Int32[])
+        var nt = len(m.indices) // 3
+        var fvc_buf = List[UInt8](capacity=nt * 4)
+        for _ in range(nt):
+            _w_u32(fvc_buf, UInt32(3))
+        var ap_fvc = cw.add_path(Int(mp), "faceVertexCounts", False)
+        var f_fvc = List[UInt32]()
+        f_fvc.append(cw.add_field("default", cw.write_array_block(nt, fvc_buf, _CRATE_TYPE_INT)))
+        cw.add_spec(ap_fvc, cw.add_fieldset(f_fvc), _CRATE_SPEC_ATTRIBUTE)
+
+        var fvi_buf = List[UInt8](capacity=len(m.indices) * 4)
+        for k in range(len(m.indices)):
+            _w_u32(fvi_buf, UInt32(m.indices[k]))
+        var ap_fvi = cw.add_path(Int(mp), "faceVertexIndices", False)
+        var f_fvi = List[UInt32]()
+        f_fvi.append(cw.add_field("default", cw.write_array_block(len(m.indices), fvi_buf, _CRATE_TYPE_INT)))
+        cw.add_spec(ap_fvi, cw.add_fieldset(f_fvi), _CRATE_SPEC_ATTRIBUTE)
+
+        if len(m.normals) >= nv * 3 and nv > 0:
+            var nbuf = List[UInt8](capacity=nv * 12)
+            for v in range(nv):
+                _w_f32(nbuf, m.normals[v * 3]); _w_f32(nbuf, m.normals[v * 3 + 1]); _w_f32(nbuf, m.normals[v * 3 + 2])
+            var ap_n = cw.add_path(Int(mp), "normals", False)
+            var f_n = List[UInt32]()
+            f_n.append(cw.add_field("default", cw.write_array_block(nv, nbuf, _CRATE_TYPE_VEC3F)))
+            cw.add_spec(ap_n, cw.add_fieldset(f_n), _CRATE_SPEC_ATTRIBUTE)
+
+        if len(m.texcoords) >= nv * 2 and nv > 0:
+            var uvbuf = List[UInt8](capacity=nv * 8)
+            for v in range(nv):
+                _w_f32(uvbuf, m.texcoords[v * 2]); _w_f32(uvbuf, m.texcoords[v * 2 + 1])
+            var ap_uv = cw.add_path(Int(mp), "primvars:st", False)
+            var f_uv = List[UInt32]()
+            f_uv.append(cw.add_field("default", cw.write_array_block(nv, uvbuf, _CRATE_TYPE_VEC2F)))
+            cw.add_spec(ap_uv, cw.add_fieldset(f_uv), _CRATE_SPEC_ATTRIBUTE)
+
+    for mati in range(len(materials)):
+        ref mat = materials[mati]
+        var mat_name = mat.name if mat.name.byte_length() > 0 else ("Material_" + String(mati))
+        var mat_p = cw.add_path(Int(world_p), mat_name, True)
+        var mat_f = List[UInt32]()
+        mat_f.append(cw.add_field("typeName", cw.write_token_inline("Material")))
+        cw.add_spec(mat_p, cw.add_fieldset(mat_f), _CRATE_SPEC_PRIM)
+
+        var ap_dc = cw.add_path(Int(mat_p), "inputs:diffuseColor", False)
+        var f_dc = List[UInt32](); f_dc.append(cw.add_field("default", cw.write_vec3f(mat.base_color)))
+        cw.add_spec(ap_dc, cw.add_fieldset(f_dc), _CRATE_SPEC_ATTRIBUTE)
+
+        var ap_rg = cw.add_path(Int(mat_p), "inputs:roughness", False)
+        var f_rg = List[UInt32](); f_rg.append(cw.add_field("default", cw.write_f32_inline(mat.roughness)))
+        cw.add_spec(ap_rg, cw.add_fieldset(f_rg), _CRATE_SPEC_ATTRIBUTE)
+
+        var ap_mt = cw.add_path(Int(mat_p), "inputs:metallic", False)
+        var f_mt = List[UInt32](); f_mt.append(cw.add_field("default", cw.write_f32_inline(mat.metallic)))
+        cw.add_spec(ap_mt, cw.add_fieldset(f_mt), _CRATE_SPEC_ATTRIBUTE)
+
+        var ap_em = cw.add_path(Int(mat_p), "inputs:emissiveColor", False)
+        var f_em = List[UInt32](); f_em.append(cw.add_field("default", cw.write_vec3f(mat.emissive)))
+        cw.add_spec(ap_em, cw.add_fieldset(f_em), _CRATE_SPEC_ATTRIBUTE)
+
+    for ci in range(len(cameras)):
+        ref cam = cameras[ci]
+        var cp = cw.add_path(Int(world_p), cam.name, True)
+        var cf = List[UInt32]()
+        cf.append(cw.add_field("typeName", cw.write_token_inline("Camera")))
+        cw.add_spec(cp, cw.add_fieldset(cf), _CRATE_SPEC_PRIM)
+
+        var ap_fl = cw.add_path(Int(cp), "focalLength", False)
+        var f_fl = List[UInt32](); f_fl.append(cw.add_field("default", cw.write_f32_inline(cam.focal_length_mm)))
+        cw.add_spec(ap_fl, cw.add_fieldset(f_fl), _CRATE_SPEC_ATTRIBUTE)
+
+        var ap_tr = cw.add_path(Int(cp), "xformOp:translate", False)
+        var f_tr = List[UInt32](); f_tr.append(cw.add_field("default", cw.write_vec3f(cam.position)))
+        cw.add_spec(ap_tr, cw.add_fieldset(f_tr), _CRATE_SPEC_ATTRIBUTE)
+
+    for si in range(len(skeletons)):
+        ref sk = skeletons[si]
+        var sp = cw.add_path(Int(world_p), sk.name, True)
+        var sf = List[UInt32]()
+        sf.append(cw.add_field("typeName", cw.write_token_inline("Skeleton")))
+        cw.add_spec(sp, cw.add_fieldset(sf), _CRATE_SPEC_PRIM)
+
+        var nj = len(sk.joints)
+        var jbuf = List[UInt8](capacity=nj * 4)
+        for ji in range(nj):
+            _w_u32(jbuf, cw.intern_token(sk.joints[ji]))
+        var ap_j = cw.add_path(Int(sp), "joints", False)
+        var f_j = List[UInt32]()
+        f_j.append(cw.add_field("default", cw.write_array_block(nj, jbuf, _CRATE_TYPE_TOKEN)))
+        cw.add_spec(ap_j, cw.add_fieldset(f_j), _CRATE_SPEC_ATTRIBUTE)
+
+        var btbuf = List[UInt8](capacity=nj * 12)
+        for ji in range(nj):
+            var bt = sk.bind_translations[ji] if ji < len(sk.bind_translations) else Vec3()
+            _w_f32(btbuf, bt.x); _w_f32(btbuf, bt.y); _w_f32(btbuf, bt.z)
+        var ap_bt = cw.add_path(Int(sp), "bindTransforms", False)
+        var f_bt = List[UInt32]()
+        f_bt.append(cw.add_field("default", cw.write_array_block(nj, btbuf, _CRATE_TYPE_VEC3F)))
+        cw.add_spec(ap_bt, cw.add_fieldset(f_bt), _CRATE_SPEC_ATTRIBUTE)
+
+    return cw.finish()
+
+
+def _crate_decode_tables(
+    data: List[UInt8],
+    tok_s: Int, tok_n: Int,
+    fld_s: Int, fld_n: Int,
+    fs_s: Int, fs_n: Int,
+    path_s: Int, path_n: Int,
+    spec_s: Int, spec_n: Int,
+) -> UsdScene:
+    """Decodes real binary Pixar Crate `TOKENS`/`FIELDS`/`FIELDSETS`/`PATHS`/`SPECS` tables into `UsdScene`."""
+    var scene = UsdScene()
+    if tok_s < 88 or tok_n < 24 or tok_s + tok_n > len(data):
+        return scene^
+    # 1. Decode TOKENS (LZ4-decompressed or raw)
+    var n_toks = Int(_r_u64(data, tok_s))
+    var tok_uncomp = Int(_r_u64(data, tok_s + 8))
+    var tok_comp = Int(_r_u64(data, tok_s + 16))
+    if n_toks < 0 or tok_uncomp < 0 or tok_comp < 0 or tok_s + 24 + tok_comp > len(data):
+        return scene^
+    var tok_bytes: List[UInt8]
+    if tok_comp == tok_uncomp:
+        tok_bytes = List[UInt8](capacity=tok_uncomp)
+        for i in range(tok_uncomp):
+            tok_bytes.append(data[tok_s + 24 + i])
+    else:
+        var cbuf = List[UInt8](capacity=tok_comp)
+        for i in range(tok_comp):
+            cbuf.append(data[tok_s + 24 + i])
+        tok_bytes = lz4_decompress(cbuf, tok_uncomp)
+        if len(tok_bytes) != tok_uncomp:
+            return scene^
+    var tokens = List[String](capacity=n_toks)
+    var tc = 0
+    for _ in range(n_toks):
+        var start = tc
+        while tc < len(tok_bytes) and tok_bytes[tc] != 0:
+            tc += 1
+        var sb = List[UInt8](capacity=tc - start)
+        for k in range(start, tc):
+            sb.append(tok_bytes[k])
+        tokens.append(String(unsafe_from_utf8=sb))
+        if tc < len(tok_bytes):
+            tc += 1
+
+    # 2. Decode FIELDS
+    if fld_s < 88 or fld_n < 8 or fld_s + fld_n > len(data):
+        return scene^
+    var n_flds = Int(_r_u64(data, fld_s))
+    if n_flds < 0 or fld_s + 8 + n_flds * 12 > len(data):
+        return scene^
+    var fld_names = List[UInt32](capacity=n_flds)
+    var fld_reps = List[UInt64](capacity=n_flds)
+    for i in range(n_flds):
+        fld_names.append(_r_u32(data, fld_s + 8 + i * 4))
+    var reps_off = fld_s + 8 + n_flds * 4
+    for i in range(n_flds):
+        fld_reps.append(_r_u64(data, reps_off + i * 8))
+
+    # 3. Decode FIELDSETS
+    if fs_s < 88 or fs_n < 8 or fs_s + fs_n > len(data):
+        return scene^
+    var n_fs = Int(_r_u64(data, fs_s))
+    if n_fs < 0 or fs_s + 8 + n_fs * 4 > len(data):
+        return scene^
+    var fsets = List[UInt32](capacity=n_fs)
+    for i in range(n_fs):
+        fsets.append(_r_u32(data, fs_s + 8 + i * 4))
+
+    # 4. Decode PATHS
+    if path_s < 88 or path_n < 8 or path_s + path_n > len(data):
+        return scene^
+    var n_paths = Int(_r_u64(data, path_s))
+    if n_paths < 0 or path_s + 8 + n_paths * 13 > len(data):
+        return scene^
+    var paths = List[_CratePathRec](capacity=n_paths)
+    for i in range(n_paths):
+        var po = path_s + 8 + i * 13
+        var pid = _r_u32(data, po)
+        var par = _r_i32(data, po + 4)
+        var tok = _r_u32(data, po + 8)
+        var isp = data[po + 12]
+        paths.append(_CratePathRec(pid, par, tok, isp))
+
+    # 5. Decode SPECS
+    if spec_s < 88 or spec_n < 8 or spec_s + spec_n > len(data):
+        return scene^
+    var n_specs = Int(_r_u64(data, spec_s))
+    if n_specs < 0 or spec_s + 8 + n_specs * 12 > len(data):
+        return scene^
+    var specs = List[_CrateSpecRec](capacity=n_specs)
+    for i in range(n_specs):
+        var so = spec_s + 8 + i * 12
+        specs.append(_CrateSpecRec(_r_u32(data, so), _r_u32(data, so + 4), _r_u32(data, so + 8)))
+
+    scene.valid = True
+    scene.format_tag = "usdc"
+
+    # First pass: materialize Prims by path_idx
+    var path_to_mesh = Dict[Int, Int]()
+    var path_to_mat = Dict[Int, Int]()
+    var path_to_cam = Dict[Int, Int]()
+    var path_to_skel = Dict[Int, Int]()
+    var mesh_fvc = Dict[Int, List[Int]]()
+    var mesh_fvi = Dict[Int, List[Int]]()
+
+    for si in range(len(specs)):
+        ref sp = specs[si]
+        var pid = Int(sp.path_idx)
+        if pid < 0 or pid >= len(paths):
+            continue
+        var pname_tok = Int(paths[pid].elem_tok)
+        var pname = tokens[pname_tok] if (pname_tok >= 0 and pname_tok < len(tokens)) else String("Prim")
+        var fsi = Int(sp.fieldset_idx)
+        if sp.spec_type == _CRATE_SPEC_PSEUDOROOT:
+            while fsi >= 0 and fsi < len(fsets) and fsets[fsi] != _CRATE_FIELDSET_END:
+                var fid = Int(fsets[fsi])
+                if fid >= 0 and fid < len(fld_names):
+                    var fn_tok = Int(fld_names[fid])
+                    var fname = tokens[fn_tok] if (fn_tok >= 0 and fn_tok < len(tokens)) else String()
+                    var rep = fld_reps[fid]
+                    if fname == "upAxis":
+                        var vt = Int(rep & _CRATE_PAYLOAD_MASK)
+                        if vt >= 0 and vt < len(tokens):
+                            scene.up_axis = tokens[vt]
+                    elif fname == "metersPerUnit":
+                        scene.meters_per_unit = bitcast[DType.float32](UInt32(rep & UInt64(0xFFFFFFFF)))
+                fsi += 1
+        elif sp.spec_type == _CRATE_SPEC_PRIM:
+            var type_name = String()
+            while fsi >= 0 and fsi < len(fsets) and fsets[fsi] != _CRATE_FIELDSET_END:
+                var fid = Int(fsets[fsi])
+                if fid >= 0 and fid < len(fld_names):
+                    var fn_tok = Int(fld_names[fid])
+                    if fn_tok >= 0 and fn_tok < len(tokens) and tokens[fn_tok] == "typeName":
+                        var vt = Int(fld_reps[fid] & _CRATE_PAYLOAD_MASK)
+                        if vt >= 0 and vt < len(tokens):
+                            type_name = tokens[vt]
+                fsi += 1
+            if type_name == "Mesh":
+                var m = NativeMesh(); m.name = pname
+                path_to_mesh[pid] = len(scene.model.meshes)
+                scene.model.meshes.append(m^)
+            elif type_name == "Material":
+                path_to_mat[pid] = len(scene.materials)
+                scene.materials.append(FlmatAsset(pname))
+            elif type_name == "Camera":
+                path_to_cam[pid] = len(scene.cameras)
+                scene.cameras.append(UsdCamera(pname))
+            elif type_name == "Skeleton":
+                path_to_skel[pid] = len(scene.skeletons)
+                scene.skeletons.append(UsdSkeletonData(pname))
+
+    # Second pass: decode Attribute specs onto their parent Prims
+    for si in range(len(specs)):
+        ref sp = specs[si]
+        if sp.spec_type != _CRATE_SPEC_ATTRIBUTE:
+            continue
+        var pid = Int(sp.path_idx)
+        if pid < 0 or pid >= len(paths):
+            continue
+        var parent_pid = Int(paths[pid].parent_idx)
+        var aname_tok = Int(paths[pid].elem_tok)
+        var aname = tokens[aname_tok] if (aname_tok >= 0 and aname_tok < len(tokens)) else String()
+        var def_rep = UInt64(0)
+        var has_def = False
+        var fsi = Int(sp.fieldset_idx)
+        while fsi >= 0 and fsi < len(fsets) and fsets[fsi] != _CRATE_FIELDSET_END:
+            var fid = Int(fsets[fsi])
+            if fid >= 0 and fid < len(fld_names):
+                var fn_tok = Int(fld_names[fid])
+                if fn_tok >= 0 and fn_tok < len(tokens) and tokens[fn_tok] == "default":
+                    def_rep = fld_reps[fid]
+                    has_def = True
+                    break
+            fsi += 1
+        if not has_def:
+            continue
+
+        var mhit = path_to_mesh.get(parent_pid)
+        if mhit:
+            var mi = mhit.value()
+            if aname == "points":
+                var r = _crate_read_section_payload(data, def_rep, 12)
+                if r[0]:
+                    var pts = List[Float32](capacity=r[1] * 3)
+                    for k in range(r[1] * 3):
+                        pts.append(_r_f32(r[2], k * 4))
+                    scene.model.meshes[mi].positions = pts^
+            elif aname == "normals":
+                var r = _crate_read_section_payload(data, def_rep, 12)
+                if r[0]:
+                    var nrms = List[Float32](capacity=r[1] * 3)
+                    for k in range(r[1] * 3):
+                        nrms.append(_r_f32(r[2], k * 4))
+                    scene.model.meshes[mi].normals = nrms^
+            elif aname == "primvars:st":
+                var r = _crate_read_section_payload(data, def_rep, 8)
+                if r[0]:
+                    var uvs = List[Float32](capacity=r[1] * 2)
+                    for k in range(r[1] * 2):
+                        uvs.append(_r_f32(r[2], k * 4))
+                    scene.model.meshes[mi].texcoords = uvs^
+            elif aname == "faceVertexCounts":
+                var r = _crate_read_section_payload(data, def_rep, 4)
+                if r[0]:
+                    var cnts = List[Int](capacity=r[1])
+                    for k in range(r[1]):
+                        cnts.append(Int(_r_i32(r[2], k * 4)))
+                    mesh_fvc[mi] = cnts^
+            elif aname == "faceVertexIndices":
+                var r = _crate_read_section_payload(data, def_rep, 4)
+                if r[0]:
+                    var idxs = List[Int](capacity=r[1])
+                    for k in range(r[1]):
+                        idxs.append(Int(_r_i32(r[2], k * 4)))
+                    mesh_fvi[mi] = idxs^
+            continue
+
+        var mathit = path_to_mat.get(parent_pid)
+        if mathit:
+            var mati = mathit.value()
+            if aname == "inputs:diffuseColor":
+                var off = Int(def_rep & _CRATE_PAYLOAD_MASK)
+                if off >= 88 and off + 12 <= len(data):
+                    scene.materials[mati].base_color = Vec3(_r_f32(data, off), _r_f32(data, off + 4), _r_f32(data, off + 8))
+            elif aname == "inputs:emissiveColor":
+                var off = Int(def_rep & _CRATE_PAYLOAD_MASK)
+                if off >= 88 and off + 12 <= len(data):
+                    scene.materials[mati].emissive = Vec3(_r_f32(data, off), _r_f32(data, off + 4), _r_f32(data, off + 8))
+            elif aname == "inputs:roughness":
+                scene.materials[mati].roughness = bitcast[DType.float32](UInt32(def_rep & UInt64(0xFFFFFFFF)))
+            elif aname == "inputs:metallic":
+                scene.materials[mati].metallic = bitcast[DType.float32](UInt32(def_rep & UInt64(0xFFFFFFFF)))
+            continue
+
+        var chit = path_to_cam.get(parent_pid)
+        if chit:
+            var ci = chit.value()
+            if aname == "focalLength":
+                scene.cameras[ci].focal_length_mm = bitcast[DType.float32](UInt32(def_rep & UInt64(0xFFFFFFFF)))
+            elif aname == "xformOp:translate":
+                var off = Int(def_rep & _CRATE_PAYLOAD_MASK)
+                if off >= 88 and off + 12 <= len(data):
+                    scene.cameras[ci].position = Vec3(_r_f32(data, off), _r_f32(data, off + 4), _r_f32(data, off + 8))
+            continue
+
+        var shit = path_to_skel.get(parent_pid)
+        if shit:
+            var ski = shit.value()
+            if aname == "joints":
+                var r = _crate_read_section_payload(data, def_rep, 4)
+                if r[0]:
+                    for k in range(r[1]):
+                        var jt = Int(_r_u32(r[2], k * 4))
+                        if jt >= 0 and jt < len(tokens):
+                            scene.skeletons[ski].joints.append(tokens[jt])
+            elif aname == "bindTransforms":
+                var r = _crate_read_section_payload(data, def_rep, 12)
+                if r[0]:
+                    for k in range(r[1]):
+                        scene.skeletons[ski].bind_translations.append(
+                            Vec3(_r_f32(r[2], k * 12), _r_f32(r[2], k * 12 + 4), _r_f32(r[2], k * 12 + 8))
+                        )
+
+    # Triangulate faceVertexCounts + faceVertexIndices onto each mesh
+    for mi in range(len(scene.model.meshes)):
+        var fvi_opt = mesh_fvi.get(mi)
+        if not fvi_opt:
+            continue
+        ref fvi = fvi_opt.value()
+        var fvc_opt = mesh_fvc.get(mi)
+        if fvc_opt:
+            ref fvc = fvc_opt.value()
+            var cursor = 0
+            for fi in range(len(fvc)):
+                var c = fvc[fi]
+                if c >= 3 and cursor + c <= len(fvi):
+                    for k in range(1, c - 1):
+                        scene.model.meshes[mi].indices.append(fvi[cursor])
+                        scene.model.meshes[mi].indices.append(fvi[cursor + k])
+                        scene.model.meshes[mi].indices.append(fvi[cursor + k + 1])
+                cursor += c
+        else:
+            for k in range(len(fvi)):
+                scene.model.meshes[mi].indices.append(fvi[k])
+
+    return scene^
 
 
 def import_usdc(data: List[UInt8]) -> UsdScene:
-    """Import a Pixar Crate `.usdc` binary (`PXR-USDC`) into `UsdScene`."""
+    """Import a Pixar Crate `.usdc` binary (`PXR-USDC`) into `UsdScene`.
+
+    Decodes real 6-section binary Pixar Crate tables (`TOKENS` + LZ4, `STRINGS`, `FIELDS`,
+    `FIELDSETS`, `PATHS`, `SPECS`) and retains backward-compatible fallback for legacy ASCII-in-SPECS files.
+    """
     var scene = UsdScene()
     if len(data) < 96 or _r_str(data, 0, 8) != "PXR-USDC":
         return scene^
@@ -663,18 +1327,48 @@ def import_usdc(data: List[UInt8]) -> UsdScene:
         return scene^
     var n_sec = Int(_r_u64(data, toc_off))
     var cur = toc_off + 8
+    var tok_s = 0; var tok_n = 0
+    var fld_s = 0; var fld_n = 0
+    var fs_s = 0; var fs_n = 0
+    var path_s = 0; var path_n = 0
+    var spec_s = 0; var spec_n = 0
+    var has_tokens = False; var has_fields = False; var has_fsets = False; var has_paths = False; var has_specs = False
+
     for _ in range(n_sec):
         if cur + 32 > len(data):
             break
+        var name_end = 0
+        while name_end < 16 and data[cur + name_end] != 0:
+            name_end += 1
+        var sname = _r_str(data, cur, name_end)
         var s_start = Int(_r_u64(data, cur + 16))
         var s_size = Int(_r_u64(data, cur + 24))
         cur += 32
-        if s_start >= 88 and s_size > 0 and s_start + s_size <= len(data):
-            var text = _r_str(data, s_start, s_size)
-            var parsed = import_usda(text)
-            if parsed.valid:
-                parsed.format_tag = "usdc"
-                return parsed^
+        if sname == "TOKENS":
+            tok_s = s_start; tok_n = s_size; has_tokens = True
+        elif sname == "FIELDS":
+            fld_s = s_start; fld_n = s_size; has_fields = True
+        elif sname == "FIELDSETS":
+            fs_s = s_start; fs_n = s_size; has_fsets = True
+        elif sname == "PATHS":
+            path_s = s_start; path_n = s_size; has_paths = True
+        elif sname == "SPECS":
+            spec_s = s_start; spec_n = s_size; has_specs = True
+
+    if has_tokens and has_fields and has_fsets and has_paths and has_specs:
+        var decoded = _crate_decode_tables(
+            data, tok_s, tok_n, fld_s, fld_n, fs_s, fs_n, path_s, path_n, spec_s, spec_n
+        )
+        if decoded.valid:
+            return decoded^
+
+    # Backward-compatible fallback for legacy ASCII-in-SPECS `.usdc` files
+    if has_specs and spec_s >= 88 and spec_n > 0 and spec_s + spec_n <= len(data):
+        var text = _r_str(data, spec_s, spec_n)
+        var parsed = import_usda(text)
+        if parsed.valid:
+            parsed.format_tag = "usdc"
+            return parsed^
     return scene^
 
 
@@ -1380,8 +2074,98 @@ def _fbx_parse_material_props70(
     return found_any
 
 
+@fieldwise_init
+struct _FbxOpConn(Copyable, Movable):
+    var child_uid: Int64
+    var parent_uid: Int64
+    var prop_name: String
+
+
+@fieldwise_init
+struct _FbxModelNode(Copyable, Movable):
+    var uid: Int64
+    var name: String
+    var translation: Vec3
+    var rotation_deg: Vec3
+    var scale: Vec3
+
+
+def _fbx_parse_model_trs(
+    data: List[UInt8], sub_cur: Int, c_end: Int, is_75: Bool, mut node: _FbxModelNode
+):
+    var sc = sub_cur
+    while sc < c_end:
+        var sh = _fbx_read_node_header(data, sc, is_75)
+        if not sh[0] or sh[1] > c_end:
+            break
+        if sh[4] == "Properties70":
+            var pc = sh[5] + sh[3]
+            while pc < sh[1]:
+                var ph = _fbx_read_node_header(data, pc, is_75)
+                if not ph[0] or ph[1] > sh[1]:
+                    break
+                if ph[4] == "P" and ph[2] >= 7:
+                    var pp = ph[5]
+                    var pname = _fbx_read_str_prop(data, pp)
+                    if pname[0]:
+                        var ok_skip = _fbx_skip_prop(data, pp) and _fbx_skip_prop(data, pp) and _fbx_skip_prop(data, pp)
+                        if ok_skip:
+                            var x = _fbx_read_f64_prop(data, pp)
+                            var y = _fbx_read_f64_prop(data, pp)
+                            var z = _fbx_read_f64_prop(data, pp)
+                            if x[0] and y[0] and z[0]:
+                                var v = Vec3(Float32(x[1]), Float32(y[1]), Float32(z[1]))
+                                if pname[1] == "Lcl Translation":
+                                    node.translation = v
+                                elif pname[1] == "Lcl Rotation":
+                                    node.rotation_deg = v
+                                elif pname[1] == "Lcl Scaling":
+                                    node.scale = v
+                pc = ph[1]
+        sc = sh[1]
+
+
+def _fbx_resolve_layer_elem(
+    vals: List[Float32],
+    idxs: List[Int],
+    stride: Int,
+    mapping: String,
+    reference: String,
+    ctrl_pt: Int,
+    poly_vert_idx: Int,
+    poly_idx: Int,
+) -> Tuple[Bool, Int]:
+    """Resolves the starting float index in `vals` for a given `(ctrl_pt, poly_vert_idx, poly_idx)`."""
+    if len(vals) < stride:
+        return (False, 0)
+    var elem_idx: Int
+    if mapping == "AllSame":
+        elem_idx = 0
+    elif mapping == "ByPolygon":
+        elem_idx = poly_idx
+    elif mapping == "ByPolygonVertex":
+        elem_idx = poly_vert_idx
+    else:
+        # Default: ByControlPoint
+        elem_idx = ctrl_pt
+    if reference == "IndexToDirect" or reference == "Index":
+        if elem_idx < 0 or elem_idx >= len(idxs):
+            return (False, 0)
+        elem_idx = idxs[elem_idx]
+    var base = elem_idx * stride
+    if base < 0 or base + stride > len(vals):
+        return (False, 0)
+    return (True, base)
+
+
 def import_fbx_binary(data: List[UInt8]) -> UsdScene:
-    """Import a Binary FBX 7.4/7.5 (`Kaydara FBX Binary`) file into `UsdScene`."""
+    """Import a Binary FBX 7.4/7.5 (`Kaydara FBX Binary`) file into `UsdScene`.
+
+    Supports `LayerElementNormal`/`LayerElementUV` `MappingInformationType` (`ByControlPoint`,
+    `ByPolygonVertex`, `ByPolygon`, `AllSame`) + `ReferenceInformationType` (`Direct`,
+    `IndexToDirect`) + `NormalsIndex`/`UVIndex`, `Texture` -> `FlmatAsset.*_tex` wiring via
+    `OP` Connections, `Model` TRS node hierarchies, and multi-skin `Cluster` skinning.
+    """
     var scene = UsdScene()
     if len(data) < 27 or _r_str(data, 0, 20) != "Kaydara FBX Binary  ":
         return scene^
@@ -1393,9 +2177,16 @@ def import_fbx_binary(data: List[UInt8]) -> UsdScene:
     scene.format_tag = "fbx"
 
     var geom_uid_to_mesh = Dict[Int64, Int]()
+    var mesh_vert_to_ctrl = List[List[Int]]()
+    var mat_uid_to_idx = Dict[Int64, Int]()
+    var tex_uid_to_path = Dict[Int64, String]()
+    var model_nodes = List[_FbxModelNode]()
+    var model_uid_to_idx = Dict[Int64, Int]()
     var skin_uid_to_name = Dict[Int64, String]()
     var clusters = List[_FbxClusterData]()
     var conn_child_to_parent = Dict[Int64, Int64]()
+    var conn_oo_children = List[Tuple[Int64, Int64]]()
+    var conn_op = List[_FbxOpConn]()
 
     var pos = 27
     while pos < len(data):
@@ -1429,6 +2220,20 @@ def import_fbx_binary(data: List[UInt8]) -> UsdScene:
                     var nm = _fbx_read_str_prop(data, pcur)
                     if nm[0]:
                         mesh.name = _fbx_clean_name(nm[1])
+
+                    var raw_positions = List[Float32]()
+                    var tri_ctrl_pts = List[Int]()
+                    var tri_poly_verts = List[Int]()
+                    var tri_poly_ids = List[Int]()
+                    var raw_normals = List[Float32]()
+                    var raw_norm_idx = List[Int]()
+                    var norm_map = String("ByControlPoint")
+                    var norm_ref = String("Direct")
+                    var raw_uvs = List[Float32]()
+                    var raw_uv_idx = List[Int]()
+                    var uv_map = String("ByControlPoint")
+                    var uv_ref = String("Direct")
+
                     var sc = sub_cur
                     while sc < c_end:
                         var sh = _fbx_read_node_header(data, sc, is_75)
@@ -1440,41 +2245,65 @@ def import_fbx_binary(data: List[UInt8]) -> UsdScene:
                         if sname == "Vertices":
                             var arr = _fbx_read_f64_arr_prop(data, sp)
                             if arr[0]:
-                                mesh.positions = arr[1].copy()
+                                raw_positions = arr[1].copy()
                         elif sname == "PolygonVertexIndex":
                             var arr = _fbx_read_i32_arr_prop(data, sp)
                             if arr[0]:
-                                var poly = List[Int]()
+                                var poly_ctrl = List[Int]()
+                                var poly_pv = List[Int]()
+                                var poly_id = 0
                                 for ii in range(len(arr[1])):
                                     var v = arr[1][ii]
                                     if v < 0:
-                                        poly.append((-v) - 1)
-                                        for k in range(1, len(poly) - 1):
-                                            mesh.indices.append(poly[0])
-                                            mesh.indices.append(poly[k])
-                                            mesh.indices.append(poly[k + 1])
-                                        poly.clear()
+                                        poly_ctrl.append((-v) - 1)
+                                        poly_pv.append(ii)
+                                        for k in range(1, len(poly_ctrl) - 1):
+                                            tri_ctrl_pts.append(poly_ctrl[0])
+                                            tri_ctrl_pts.append(poly_ctrl[k])
+                                            tri_ctrl_pts.append(poly_ctrl[k + 1])
+                                            tri_poly_verts.append(poly_pv[0])
+                                            tri_poly_verts.append(poly_pv[k])
+                                            tri_poly_verts.append(poly_pv[k + 1])
+                                            tri_poly_ids.append(poly_id)
+                                            tri_poly_ids.append(poly_id)
+                                            tri_poly_ids.append(poly_id)
+                                        poly_ctrl.clear()
+                                        poly_pv.clear()
+                                        poly_id += 1
                                     else:
-                                        poly.append(v)
+                                        poly_ctrl.append(v)
+                                        poly_pv.append(ii)
                         elif sname == "Normals":
                             var arr = _fbx_read_f64_arr_prop(data, sp)
                             if arr[0]:
-                                mesh.normals = arr[1].copy()
+                                raw_normals = arr[1].copy()
                         elif sname == "UV":
                             var arr = _fbx_read_f64_arr_prop(data, sp)
                             if arr[0]:
-                                mesh.texcoords = arr[1].copy()
+                                raw_uvs = arr[1].copy()
                         elif sname == "LayerElementNormal":
                             var lc = s_sub
                             while lc < sh[1]:
                                 var lh = _fbx_read_node_header(data, lc, is_75)
                                 if not lh[0] or lh[1] > sh[1]:
                                     break
-                                if lh[4] == "Normals":
-                                    var lp = lh[5]
+                                var lp = lh[5]
+                                if lh[4] == "MappingInformationType":
+                                    var st = _fbx_read_str_prop(data, lp)
+                                    if st[0]:
+                                        norm_map = st[1]
+                                elif lh[4] == "ReferenceInformationType":
+                                    var st = _fbx_read_str_prop(data, lp)
+                                    if st[0]:
+                                        norm_ref = st[1]
+                                elif lh[4] == "Normals":
                                     var arr = _fbx_read_f64_arr_prop(data, lp)
                                     if arr[0]:
-                                        mesh.normals = arr[1].copy()
+                                        raw_normals = arr[1].copy()
+                                elif lh[4] == "NormalsIndex":
+                                    var arr = _fbx_read_i32_arr_prop(data, lp)
+                                    if arr[0]:
+                                        raw_norm_idx = arr[1].copy()
                                 lc = lh[1]
                         elif sname == "LayerElementUV":
                             var lc = s_sub
@@ -1482,16 +2311,108 @@ def import_fbx_binary(data: List[UInt8]) -> UsdScene:
                                 var lh = _fbx_read_node_header(data, lc, is_75)
                                 if not lh[0] or lh[1] > sh[1]:
                                     break
-                                if lh[4] == "UV":
-                                    var lp = lh[5]
+                                var lp = lh[5]
+                                if lh[4] == "MappingInformationType":
+                                    var st = _fbx_read_str_prop(data, lp)
+                                    if st[0]:
+                                        uv_map = st[1]
+                                elif lh[4] == "ReferenceInformationType":
+                                    var st = _fbx_read_str_prop(data, lp)
+                                    if st[0]:
+                                        uv_ref = st[1]
+                                elif lh[4] == "UV":
                                     var arr = _fbx_read_f64_arr_prop(data, lp)
                                     if arr[0]:
-                                        mesh.texcoords = arr[1].copy()
+                                        raw_uvs = arr[1].copy()
+                                elif lh[4] == "UVIndex":
+                                    var arr = _fbx_read_i32_arr_prop(data, lp)
+                                    if arr[0]:
+                                        raw_uv_idx = arr[1].copy()
                                 lc = lh[1]
                         sc = sh[1]
+
+                    var n_ctrl = len(raw_positions) // 3
+                    var has_nrm = len(raw_normals) >= 3
+                    var has_uv = len(raw_uvs) >= 2
+                    var need_corner_split = (
+                        (has_nrm and (norm_map == "ByPolygonVertex" or norm_map == "ByPolygon"))
+                        or (has_uv and (uv_map == "ByPolygonVertex" or uv_map == "ByPolygon"))
+                    )
+                    var vert_to_ctrl = List[Int]()
+
+                    if need_corner_split and len(tri_ctrl_pts) > 0:
+                        # Split vertices per distinct (ctrl_pt, normal_idx, uv_idx) corner to preserve UV seams & hard edges
+                        var corner_map = Dict[String, Int]()
+                        var n_corners = len(tri_ctrl_pts)
+                        for ci in range(n_corners):
+                            var cp = tri_ctrl_pts[ci]
+                            var pvi = tri_poly_verts[ci]
+                            var pid = tri_poly_ids[ci]
+                            var nr = _fbx_resolve_layer_elem(raw_normals, raw_norm_idx, 3, norm_map, norm_ref, cp, pvi, pid) if has_nrm else (False, -1)
+                            var ur = _fbx_resolve_layer_elem(raw_uvs, raw_uv_idx, 2, uv_map, uv_ref, cp, pvi, pid) if has_uv else (False, -1)
+                            var key = String(cp) + ":" + String(nr[1] if nr[0] else -1) + ":" + String(ur[1] if ur[0] else -1)
+                            var hit = corner_map.get(key)
+                            if hit:
+                                mesh.indices.append(hit.value())
+                            else:
+                                var v_idx = len(mesh.positions) // 3
+                                corner_map[key] = v_idx
+                                vert_to_ctrl.append(cp)
+                                if cp >= 0 and cp < n_ctrl:
+                                    mesh.positions.append(raw_positions[cp * 3])
+                                    mesh.positions.append(raw_positions[cp * 3 + 1])
+                                    mesh.positions.append(raw_positions[cp * 3 + 2])
+                                else:
+                                    mesh.positions.append(Float32(0.0)); mesh.positions.append(Float32(0.0)); mesh.positions.append(Float32(0.0))
+                                if has_nrm:
+                                    if nr[0]:
+                                        mesh.normals.append(raw_normals[nr[1]])
+                                        mesh.normals.append(raw_normals[nr[1] + 1])
+                                        mesh.normals.append(raw_normals[nr[1] + 2])
+                                    else:
+                                        mesh.normals.append(Float32(0.0)); mesh.normals.append(Float32(1.0)); mesh.normals.append(Float32(0.0))
+                                if has_uv:
+                                    if ur[0]:
+                                        mesh.texcoords.append(raw_uvs[ur[1]])
+                                        mesh.texcoords.append(raw_uvs[ur[1] + 1])
+                                    else:
+                                        mesh.texcoords.append(Float32(0.0)); mesh.texcoords.append(Float32(0.0))
+                                mesh.indices.append(v_idx)
+                    else:
+                        mesh.positions = raw_positions^
+                        mesh.indices = tri_ctrl_pts^
+                        for v in range(n_ctrl):
+                            vert_to_ctrl.append(v)
+                        if has_nrm:
+                            if norm_map == "ByControlPoint" and (norm_ref == "Direct" or len(raw_norm_idx) == 0):
+                                mesh.normals = raw_normals^
+                            else:
+                                mesh.normals = List[Float32](capacity=n_ctrl * 3)
+                                for v in range(n_ctrl):
+                                    var nr = _fbx_resolve_layer_elem(raw_normals, raw_norm_idx, 3, norm_map, norm_ref, v, v, 0)
+                                    if nr[0]:
+                                        mesh.normals.append(raw_normals[nr[1]])
+                                        mesh.normals.append(raw_normals[nr[1] + 1])
+                                        mesh.normals.append(raw_normals[nr[1] + 2])
+                                    else:
+                                        mesh.normals.append(Float32(0.0)); mesh.normals.append(Float32(1.0)); mesh.normals.append(Float32(0.0))
+                        if has_uv:
+                            if uv_map == "ByControlPoint" and (uv_ref == "Direct" or len(raw_uv_idx) == 0):
+                                mesh.texcoords = raw_uvs^
+                            else:
+                                mesh.texcoords = List[Float32](capacity=n_ctrl * 2)
+                                for v in range(n_ctrl):
+                                    var ur = _fbx_resolve_layer_elem(raw_uvs, raw_uv_idx, 2, uv_map, uv_ref, v, v, 0)
+                                    if ur[0]:
+                                        mesh.texcoords.append(raw_uvs[ur[1]])
+                                        mesh.texcoords.append(raw_uvs[ur[1] + 1])
+                                    else:
+                                        mesh.texcoords.append(Float32(0.0)); mesh.texcoords.append(Float32(0.0))
+
                     var mesh_idx = len(scene.model.meshes)
                     if geom_uid != Int64(0):
                         geom_uid_to_mesh[geom_uid] = mesh_idx
+                    mesh_vert_to_ctrl.append(vert_to_ctrl^)
                     scene.model.meshes.append(mesh^)
                 elif cname == "Material":
                     var p0 = pcur
@@ -1510,7 +2431,50 @@ def import_fbx_binary(data: List[UInt8]) -> UsdScene:
                         mat.base_color = Vec3(Float32(r[1]), Float32(g[1]), Float32(b[1]))
                         mat.roughness = Float32(rough[1])
                         mat.metallic = Float32(metal[1])
+                    var midx = len(scene.materials)
+                    if u0[0] and u0[1] != Int64(0):
+                        mat_uid_to_idx[u0[1]] = midx
                     scene.materials.append(mat^)
+                elif cname == "Texture":
+                    var p0 = pcur
+                    var u0 = _fbx_read_i64_prop(data, p0)
+                    var t_uid = u0[1] if u0[0] else Int64(0)
+                    var rel_file = String()
+                    var abs_file = String()
+                    var sc = sub_cur
+                    while sc < c_end:
+                        var sh = _fbx_read_node_header(data, sc, is_75)
+                        if not sh[0] or sh[1] > c_end:
+                            break
+                        var sp = sh[5]
+                        if sh[4] == "RelativeFilename":
+                            var st = _fbx_read_str_prop(data, sp)
+                            if st[0]:
+                                rel_file = st[1]
+                        elif sh[4] == "FileName":
+                            var st = _fbx_read_str_prop(data, sp)
+                            if st[0]:
+                                abs_file = st[1]
+                        sc = sh[1]
+                    var chosen = rel_file if rel_file.byte_length() > 0 else abs_file
+                    if t_uid != Int64(0) and chosen.byte_length() > 0:
+                        tex_uid_to_path[t_uid] = chosen
+                elif cname == "Model":
+                    var p0 = pcur
+                    var u0 = _fbx_read_i64_prop(data, p0)
+                    var m_nm = _fbx_read_str_prop(data, p0)
+                    if u0[0] and u0[1] != Int64(0):
+                        var mn = _FbxModelNode(
+                            u0[1],
+                            _fbx_clean_name(m_nm[1]) if m_nm[0] else "Node",
+                            Vec3(0, 0, 0),
+                            Vec3(0, 0, 0),
+                            Vec3(1, 1, 1),
+                        )
+                        if sub_cur < c_end:
+                            _fbx_parse_model_trs(data, sub_cur, c_end, is_75, mn)
+                        model_uid_to_idx[u0[1]] = len(model_nodes)
+                        model_nodes.append(mn^)
                 elif cname == "Camera" and c_np >= 5:
                     var c_nm = _fbx_read_str_prop(data, pcur)
                     var cx = _fbx_read_f64_prop(data, pcur)
@@ -1584,89 +2548,181 @@ def import_fbx_binary(data: List[UInt8]) -> UsdScene:
                     var child_u = _fbx_read_i64_prop(data, cp)
                     var parent_u = _fbx_read_i64_prop(data, cp)
                     if ctype[0] and child_u[0] and parent_u[0]:
-                        conn_child_to_parent[child_u[1]] = parent_u[1]
+                        if ctype[1] == "OP" and ch[2] >= 4:
+                            var prop_nm = _fbx_read_str_prop(data, cp)
+                            if prop_nm[0]:
+                                conn_op.append(_FbxOpConn(child_u[1], parent_u[1], prop_nm[1]))
+                        else:
+                            conn_child_to_parent[child_u[1]] = parent_u[1]
+                            conn_oo_children.append((child_u[1], parent_u[1]))
                 c = ch[1]
         pos = end_off
 
-    # Materialize FBX Cluster skinning into NativeModel (`nodes`, `skins`, `mesh.joints`, `mesh.weights`)
+    # Wire Texture -> Material OP connections onto FlmatAsset.*_tex
+    for ci in range(len(conn_op)):
+        ref op = conn_op[ci]
+        var tpath_opt = tex_uid_to_path.get(op.child_uid)
+        var midx_opt = mat_uid_to_idx.get(op.parent_uid)
+        if tpath_opt and midx_opt:
+            var midx = midx_opt.value()
+            var tref = AssetRef.from_path(tpath_opt.value(), ASSET_KIND_TEXTURE)
+            var pn = op.prop_name
+            if pn == "DiffuseColor" or pn == "BaseColor" or pn == "Albedo" or pn == "Diffuse":
+                scene.materials[midx].albedo_tex = tref^
+            elif pn == "NormalMap" or pn == "Bump":
+                scene.materials[midx].normal_tex = tref^
+            elif pn == "Roughness" or pn == "RoughnessFactor" or pn == "Metallic" or pn == "Metalness" or pn == "AmbientOcclusion" or pn == "ShininessExponent":
+                scene.materials[midx].orm_tex = tref^
+            elif pn == "EmissiveColor" or pn == "Emissive":
+                scene.materials[midx].emissive_tex = tref^
+
+    # Materialize Model TRS node hierarchy into NativeModel.nodes
+    var model_uid_to_native_node = Dict[Int64, Int]()
+    comptime _DEG2RAD: Float32 = Float32(0.017453292519943295)
+    for mi in range(len(model_nodes)):
+        ref mn = model_nodes[mi]
+        var node = NativeNode()
+        node.name = mn.name
+        node.translation = mn.translation
+        node.base_translation = mn.translation
+        var rot = Quat.from_euler(
+            mn.rotation_deg.x * _DEG2RAD,
+            mn.rotation_deg.y * _DEG2RAD,
+            mn.rotation_deg.z * _DEG2RAD,
+        )
+        node.rotation = rot
+        node.base_rotation = rot
+        node.scale = mn.scale
+        node.base_scale = mn.scale
+        var nidx = len(scene.model.nodes)
+        model_uid_to_native_node[mn.uid] = nidx
+        scene.model.nodes.append(node^)
+    for oi in range(len(conn_oo_children)):
+        var ch_u = conn_oo_children[oi][0]
+        var par_u = conn_oo_children[oi][1]
+        var ch_n = model_uid_to_native_node.get(ch_u)
+        var par_n = model_uid_to_native_node.get(par_u)
+        if ch_n and par_n:
+            scene.model.nodes[par_n.value()].children.append(ch_n.value())
+        var g_m = geom_uid_to_mesh.get(ch_u)
+        if g_m and par_n:
+            scene.model.nodes[par_n.value()].mesh = g_m.value()
+
+    # Materialize multi-skin FBX Cluster skinning grouped by parent_skin_uid
     if len(clusters) > 0:
-        var skin = NativeSkin()
-        skin.name = "FBXSkin"
-        var skel_data = UsdSkeletonData("FBXSkin")
-        # Determine target mesh index via Cluster -> Skin -> Geometry Connections (fallback to mesh 0)
-        var target_mesh_idx = 0
+        var skin_order = List[Int64]()
+        var skin_groups = Dict[Int64, List[Int]]()
         for ci in range(len(clusters)):
             var p_skin = clusters[ci].parent_skin_uid
             if p_skin == Int64(0) and clusters[ci].uid != Int64(0):
                 p_skin = conn_child_to_parent.get(clusters[ci].uid, Int64(0))
-            if p_skin != Int64(0):
-                if p_skin in skin_uid_to_name:
-                    skin.name = skin_uid_to_name.get(p_skin, "FBXSkin")
-                    skel_data.name = skin.name
-                var p_geom = conn_child_to_parent.get(p_skin, Int64(0))
+            var grp_opt = skin_groups.get(p_skin)
+            if grp_opt:
+                var lst = grp_opt.value().copy()
+                lst.append(ci)
+                skin_groups[p_skin] = lst^
+            else:
+                skin_order.append(p_skin)
+                var lst = List[Int]()
+                lst.append(ci)
+                skin_groups[p_skin] = lst^
+
+        for si in range(len(skin_order)):
+            var skin_uid = skin_order[si]
+            var c_indices = skin_groups.get(skin_uid).value().copy()
+            var sname = skin_uid_to_name.get(skin_uid, "FBXSkin" if si == 0 else ("FBXSkin_" + String(si)))
+            var skin = NativeSkin()
+            skin.name = sname
+            var skel_data = UsdSkeletonData(sname)
+
+            # Resolve target mesh via Skin -> Geometry Connections (fallback to mesh 0)
+            var target_mesh_idx = 0
+            if skin_uid != Int64(0):
+                var p_geom = conn_child_to_parent.get(skin_uid, Int64(0))
                 if p_geom != Int64(0) and p_geom in geom_uid_to_mesh:
                     target_mesh_idx = geom_uid_to_mesh.get(p_geom, 0)
-                    break
 
-        var has_target_mesh = target_mesh_idx >= 0 and target_mesh_idx < len(scene.model.meshes)
-        var vcount = scene.model.meshes[target_mesh_idx].vertex_count() if has_target_mesh else 0
-        var v_joints = List[UInt16](length=vcount * 4, fill=UInt16(0))
-        var v_weights = List[Float32](length=vcount * 4, fill=Float32(0.0))
+            var has_target_mesh = target_mesh_idx >= 0 and target_mesh_idx < len(scene.model.meshes)
+            var vcount = scene.model.meshes[target_mesh_idx].vertex_count() if has_target_mesh else 0
+            var v_joints = List[UInt16](length=vcount * 4, fill=UInt16(0))
+            var v_weights = List[Float32](length=vcount * 4, fill=Float32(0.0))
 
-        for ci in range(len(clusters)):
-            ref cl = clusters[ci]
-            var node = NativeNode()
-            node.name = cl.name
-            var inv_bind = _fbx_invert_4x4(cl.transform_link)
-            if len(cl.transform_link) >= 16:
-                node.translation = Vec3(cl.transform_link[12], cl.transform_link[13], cl.transform_link[14])
-                node.base_translation = node.translation
-            var node_idx = len(scene.model.nodes)
-            scene.model.nodes.append(node^)
-            skin.joints.append(node_idx)
-            for k in range(16):
-                skin.inverse_bind.append(inv_bind[k])
-            skel_data.joints.append(cl.name)
-            skel_data.bind_translations.append(
-                Vec3(cl.transform_link[12], cl.transform_link[13], cl.transform_link[14])
-                if len(cl.transform_link) >= 16
-                else Vec3()
-            )
+            # Build ctrl_pt -> list of split vertex indices for accurate skinning on split meshes
+            var ctrl_to_verts = Dict[Int, List[Int]]()
+            if has_target_mesh and target_mesh_idx < len(mesh_vert_to_ctrl):
+                ref v2c = mesh_vert_to_ctrl[target_mesh_idx]
+                for vi in range(len(v2c)):
+                    var cp = v2c[vi]
+                    var hit = ctrl_to_verts.get(cp)
+                    if hit:
+                        var l = hit.value().copy()
+                        l.append(vi)
+                        ctrl_to_verts[cp] = l^
+                    else:
+                        var l = List[Int]()
+                        l.append(vi)
+                        ctrl_to_verts[cp] = l^
 
-            # Accumulate top-4 joint influences per vertex
+            for local_ji in range(len(c_indices)):
+                ref cl = clusters[c_indices[local_ji]]
+                var node = NativeNode()
+                node.name = cl.name
+                var inv_bind = _fbx_invert_4x4(cl.transform_link)
+                if len(cl.transform_link) >= 16:
+                    node.translation = Vec3(cl.transform_link[12], cl.transform_link[13], cl.transform_link[14])
+                    node.base_translation = node.translation
+                var node_idx = len(scene.model.nodes)
+                scene.model.nodes.append(node^)
+                skin.joints.append(node_idx)
+                for k in range(16):
+                    skin.inverse_bind.append(inv_bind[k])
+                skel_data.joints.append(cl.name)
+                skel_data.bind_translations.append(
+                    Vec3(cl.transform_link[12], cl.transform_link[13], cl.transform_link[14])
+                    if len(cl.transform_link) >= 16
+                    else Vec3()
+                )
+
+                if has_target_mesh and vcount > 0:
+                    var n_inf = min(len(cl.indices), len(cl.weights))
+                    for k in range(n_inf):
+                        var ctrl_i = cl.indices[k]
+                        var w = cl.weights[k]
+                        if ctrl_i < 0 or w <= Float32(0.0):
+                            continue
+                        var vlist_opt = ctrl_to_verts.get(ctrl_i)
+                        if vlist_opt:
+                            ref vlist = vlist_opt.value()
+                            for vli in range(len(vlist)):
+                                var vi = vlist[vli]
+                                if vi < 0 or vi >= vcount:
+                                    continue
+                                var base = vi * 4
+                                var min_slot = 0
+                                var min_w = v_weights[base]
+                                for s in range(1, 4):
+                                    if v_weights[base + s] < min_w:
+                                        min_w = v_weights[base + s]
+                                        min_slot = s
+                                if w > min_w:
+                                    v_joints[base + min_slot] = UInt16(local_ji)
+                                    v_weights[base + min_slot] = w
+
             if has_target_mesh and vcount > 0:
-                var n_inf = min(len(cl.indices), len(cl.weights))
-                for k in range(n_inf):
-                    var vi = cl.indices[k]
-                    var w = cl.weights[k]
-                    if vi < 0 or vi >= vcount or w <= Float32(0.0):
-                        continue
+                for vi in range(vcount):
                     var base = vi * 4
-                    var min_slot = 0
-                    var min_w = v_weights[base]
-                    for s in range(1, 4):
-                        if v_weights[base + s] < min_w:
-                            min_w = v_weights[base + s]
-                            min_slot = s
-                    if w > min_w:
-                        v_joints[base + min_slot] = UInt16(ci)
-                        v_weights[base + min_slot] = w
+                    var sum_w = v_weights[base] + v_weights[base + 1] + v_weights[base + 2] + v_weights[base + 3]
+                    if sum_w > Float32(1e-6):
+                        var inv_s = Float32(1.0) / sum_w
+                        for s in range(4):
+                            v_weights[base + s] *= inv_s
+                    else:
+                        v_weights[base] = Float32(1.0)
+                scene.model.meshes[target_mesh_idx].joints = v_joints^
+                scene.model.meshes[target_mesh_idx].weights = v_weights^
+                scene.model.meshes[target_mesh_idx].skin = len(scene.model.skins)
 
-        # Normalize per-vertex skin weights
-        if has_target_mesh and vcount > 0:
-            for vi in range(vcount):
-                var base = vi * 4
-                var sum_w = v_weights[base] + v_weights[base + 1] + v_weights[base + 2] + v_weights[base + 3]
-                if sum_w > Float32(1e-6):
-                    var inv_s = Float32(1.0) / sum_w
-                    for s in range(4):
-                        v_weights[base + s] *= inv_s
-                else:
-                    v_weights[base] = Float32(1.0)
-            scene.model.meshes[target_mesh_idx].joints = v_joints^
-            scene.model.meshes[target_mesh_idx].weights = v_weights^
-
-        scene.model.skins.append(skin^)
-        scene.skeletons.append(skel_data^)
+            scene.model.skins.append(skin^)
+            scene.skeletons.append(skel_data^)
 
     return scene^
