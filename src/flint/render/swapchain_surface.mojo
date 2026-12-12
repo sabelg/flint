@@ -451,7 +451,7 @@ struct SwapchainSurface(Movable):
                     self.height = self.handle.height
                     self.present_mode = self.handle.present_mode
                     self.display_mode = resolve_swapchain_display_mode(self.handle.format, self.handle.is_hdr)
-                    if self.is_hdr():
+                    if self.handle.is_hdr:
                         _ = self.negotiate_hdr_metadata(vk)
                     return True
 

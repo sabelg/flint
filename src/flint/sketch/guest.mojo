@@ -33,6 +33,8 @@ from flint.render.stage_material import (
     TextureUploadTarget,
     hex_to_linear,
 )
+
+comptime BUS_MUSIC: Int = 2
 from flint.render.surface_shader import SurfaceShader
 from flint.sketch.camera import StageCamera
 from flint.camera.spline_sequencer import DroneSplinePath
@@ -1830,7 +1832,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         mut self,
         code: String,
         gain: Float32 = 0.85,
-        bus_id: Int = 1,
+        bus_id: Int = BUS_MUSIC,
     ) -> Int:
         if not self._valid():
             return -1

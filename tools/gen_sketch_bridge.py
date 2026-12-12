@@ -115,9 +115,7 @@ def extract_struct_public_methods(path: Path, struct_name: str = "Stage3D") -> L
 
 # Pre-existing legacy default mismatch in `guest.mojo` tracked explicitly until regenerated via `--write`.
 # Any other parameter or default-argument drift between `stage.mojo` and `guest.mojo` fails `--check`.
-KNOWN_DEFAULT_DRIFT_ALLOWLIST: Dict[Tuple[str, str], Tuple[str, str]] = {
-    ("play_cycles", "bus_id"): ("BUS_MUSIC", "1"),
-}
+KNOWN_DEFAULT_DRIFT_ALLOWLIST: Dict[Tuple[str, str], Tuple[str, str]] = {}
 
 
 def _split_top_level_params(params_raw: str) -> List[str]:
@@ -495,7 +493,7 @@ def render_guest_block() -> str:
         mut self,
         code: String,
         gain: Float32 = 0.85,
-        bus_id: Int = 1,
+        bus_id: Int = BUS_MUSIC,
     ) -> Int:
         if not self._valid():
             return -1
