@@ -213,111 +213,37 @@ if [[ "$pr_fast" -eq 1 ]]; then
     fi
     if [[ "$_plan_perf" == "1" && -f "${ROOT}/tools/gate_verify.mojo" && -f "${ROOT}/docs/PERF_HISTORY.csv" ]]; then
         stamp "Building & verifying tools/gate_verify.mojo (--Werror, perf_history check)"
-        _gv_mojo="${ROOT}/.pixi/envs/default/bin/mojo"
-        [[ -x "$_gv_mojo" ]] || _gv_mojo="$(command -v mojo)"
         _gv_bin="${ROOT}/build/gate_verify"
-        if ! [[ -x "$_gv_bin" ]] || ! python3 "${ROOT}/tools/flint_import_graph.py" is-fresh --entry "${ROOT}/tools/gate_verify.mojo" --out "$_gv_bin" --exclude-build-stamp -I "${ROOT}/src" >/dev/null 2>&1; then
-            if ! "$_gv_mojo" build "${ROOT}/tools/gate_verify.mojo" -I "${ROOT}/src" -O1 --fp-mode contract=off --Werror -o "$_gv_bin" > "$LOG_DIR/gate_verify_build.log" 2>&1; then
-                cat "$LOG_DIR/gate_verify_build.log"
-                stamp "FAIL build tools/gate_verify.mojo"
-                exit 1
-            fi
-            python3 "${ROOT}/tools/flint_import_graph.py" write-manifest --entry "${ROOT}/tools/gate_verify.mojo" --out "$_gv_bin" --exclude-build-stamp -I "${ROOT}/src" >/dev/null 2>&1 || true
+        if ! bash "${ROOT}/tools/flint.sh" compile-one "${ROOT}/tools/gate_verify.mojo" "$_gv_bin" "-O1" "" > "$LOG_DIR/gate_verify_build.log" 2>&1; then
+            cat "$LOG_DIR/gate_verify_build.log"
+            stamp "FAIL build tools/gate_verify.mojo"
+            exit 1
         fi
-        if [[ -f "${ROOT}/build/shots/pr_fast_spark.png" || -f "${ROOT}/build/shots/flint_spark.png" ]]; then
+        if [[ -f "${ROOT}/build/shots/open_world_noon_vista.png" \
+            && -f "${ROOT}/build/shots/open_world_golden_citadel.png" \
+            && -f "${ROOT}/build/shots/open_world_night_ltc_bokeh.png" \
+            && -f "${ROOT}/build/shots/flint_studio.png" \
+            && -f "${ROOT}/build/shots/flint_studio_smoke.png" \
+            && ( -f "${ROOT}/build/shots/pr_fast_spark.png" || -f "${ROOT}/build/shots/flint_spark.png" ) ]]; then
             _gv_spark="${ROOT}/build/shots/pr_fast_spark.png"
             [[ -f "$_gv_spark" ]] || _gv_spark="${ROOT}/build/shots/flint_spark.png"
-            if [[ ! -s "$_gv_spark" ]]; then
-                stamp "FAIL gate_verify: rendered candidate ${_gv_spark#${ROOT}/} is empty"
+            [[ -f "${ROOT}/build/shots/flint_spark.png" ]] || cp "$_gv_spark" "${ROOT}/build/shots/flint_spark.png"
+            if ! FLINT_GATE_NO_RERUN=1 "$_gv_bin" --no-rerun > "$LOG_DIR/gate_verify.log" 2>&1; then
+                tail -n 30 "$LOG_DIR/gate_verify.log"
+                stamp "FAIL gate_verify.mojo"
                 exit 1
             fi
-            if [[ -f "${ROOT}/build/shots/open_world_noon_vista.png" \
-                && -f "${ROOT}/build/shots/open_world_golden_citadel.png" \
-                && -f "${ROOT}/build/shots/open_world_night_ltc_bokeh.png" \
-                && -f "${ROOT}/build/shots/flint_studio.png" \
-                && -f "${ROOT}/build/shots/flint_studio_smoke.png" ]]; then
-                [[ -f "${ROOT}/build/shots/flint_spark.png" ]] || cp "$_gv_spark" "${ROOT}/build/shots/flint_spark.png"
-                if ! FLINT_GATE_NO_RERUN=1 "$_gv_bin" --no-rerun > "$LOG_DIR/gate_verify.log" 2>&1; then
-                    tail -n 30 "$LOG_DIR/gate_verify.log"
-                    stamp "FAIL gate_verify.mojo"
-                    exit 1
-                fi
-                tail -n 3 "$LOG_DIR/gate_verify.log"
-            else
-                stamp "Validating ${_gv_spark#${ROOT}/} and enforcing docs/PERF_HISTORY.csv on PR-fast lab CSVs"
-                if ! python3 - "${ROOT}/docs/PERF_HISTORY.csv" "${ROOT}/build/labs" "$_gv_spark" > "$LOG_DIR/gate_verify.log" 2>&1 <<'PY'
-import csv, math, pathlib, statistics, sys
-
-hist_path = pathlib.Path(sys.argv[1])
-labs_dir = pathlib.Path(sys.argv[2])
-spark_png = pathlib.Path(sys.argv[3])
-
-if not spark_png.is_file() or spark_png.stat().st_size < 128:
-    raise SystemExit(f"Invalid or empty rendered shot: {spark_png}")
-if spark_png.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
-    raise SystemExit(f"Rendered shot is not a valid PNG: {spark_png}")
-
-with hist_path.open("r", encoding="utf-8", newline="") as f:
-    rows = list(csv.DictReader(f))
-if len(rows) < 3:
-    raise SystemExit(f"docs/PERF_HISTORY.csv has too few baseline rows ({len(rows)})")
-
-baseline = {}
-for col in rows[0].keys():
-    vals = []
-    for r in rows:
-        try:
-            v = float(r.get(col, ""))
-            if math.isfinite(v) and v > 0.0:
-                vals.append(v)
-        except (TypeError, ValueError):
-            pass
-    if vals:
-        baseline[col] = statistics.median(vals)
-
-checked = 0
-failures = []
-if labs_dir.is_dir():
-    for lab_csv in sorted(labs_dir.glob("lab_*_perf.csv")):
-        with lab_csv.open("r", encoding="utf-8", newline="") as f:
-            lrows = list(csv.DictReader(f))
-        if not lrows:
-            failures.append(f"{lab_csv.name}: empty CSV")
-            continue
-        last = lrows[-1]
-        if last.get("result", "").strip() not in ("pass", "accepted"):
-            failures.append(f"{lab_csv.name}: result={last.get('result')!r}")
-        for k, raw_v in last.items():
-            if k not in baseline or not raw_v:
-                continue
-            try:
-                v = float(raw_v)
-            except ValueError:
-                continue
-            if not math.isfinite(v):
-                failures.append(f"{lab_csv.name}: non-finite {k}={raw_v}")
-                continue
-            checked += 1
-            # Guard against catastrophic (>5x) p99/timing regressions on noisy shared PR runners.
-            limit = max(baseline[k] * 5.0, baseline[k] + 50.0)
-            if v > limit:
-                failures.append(f"{lab_csv.name}: {k}={v:.3f} exceeded 5x baseline median {baseline[k]:.3f}")
-
-if failures:
-    for msg in failures:
-        print(f"[GateVerify PR-Fast] FAIL: {msg}")
-    raise SystemExit(1)
-print(f"[GateVerify PR-Fast] PASS: verified {spark_png.name} + {checked} lab metric(s) against docs/PERF_HISTORY.csv ({len(rows)} baseline rows)")
-PY
-                then
-                    tail -n 30 "$LOG_DIR/gate_verify.log"
-                    stamp "FAIL gate_verify PR-fast perf/shot check"
-                    exit 1
-                fi
-                tail -n 3 "$LOG_DIR/gate_verify.log"
+            tail -n 3 "$LOG_DIR/gate_verify.log"
+        elif [[ "${#_plan_labs[@]}" -gt 0 ]]; then
+            stamp "Enforcing Pure-Mojo perf_history gate via gate_verify.mojo --perf-only --impacted-labs (fail-closed on checked==0)"
+            if ! FLINT_GATE_NO_RERUN=1 "$_gv_bin" --perf-only --impacted-labs --no-rerun > "$LOG_DIR/gate_verify.log" 2>&1; then
+                tail -n 30 "$LOG_DIR/gate_verify.log"
+                stamp "FAIL gate_verify.mojo --perf-only --impacted-labs"
+                exit 1
             fi
+            tail -n 3 "$LOG_DIR/gate_verify.log"
         else
-            stamp "gate_verify.mojo compiled cleanly (no pr_fast_spark.png rendered on this runner)"
+            stamp "gate_verify.mojo compiled cleanly (no impacted labs scheduled in ci-plan)"
         fi
     fi
 
@@ -379,18 +305,13 @@ pid_studio=""
 if [[ "$pr_fast" -eq 1 && "${_full_rb:-0}" == "0" ]]; then
     stamp "Building impacted PR-fast core, v5 & studio suites (--Werror)"
     (
-        _pixi_mojo="${ROOT}/.pixi/envs/default/bin/mojo"
-        [[ -x "$_pixi_mojo" ]] || _pixi_mojo="$(command -v mojo)"
+        FLINT_LIB_ONLY=1 source "${ROOT}/tools/flint.sh"
+        resolve_mojo
+        write_build_stamp "$MOJO_BIN"
         mkdir -p "${ROOT}/build/v5" "${ROOT}/build/studio-tests"
         _build_one() {
             local src="$1" out="$2" opt="${3:--O3}"
-            if [[ -x "$out" ]] && python3 "${ROOT}/tools/flint_import_graph.py" is-fresh --entry "$src" --out "$out" --exclude-build-stamp -I "${ROOT}/src" -I "${ROOT}/tests" >/dev/null 2>&1; then
-                echo "[PR-Fast] Up-to-date: ${out#${ROOT}/}"
-                return 0
-            fi
-            echo "[PR-Fast] Building ${src#${ROOT}/} -> ${out#${ROOT}/} (${opt})"
-            "$_pixi_mojo" build "$src" -I "${ROOT}/src" -I "${ROOT}/tests" "$opt" --fp-mode contract=off --Werror -o "$out" || return 1
-            python3 "${ROOT}/tools/flint_import_graph.py" write-manifest --entry "$src" --out "$out" --exclude-build-stamp -I "${ROOT}/src" -I "${ROOT}/tests" >/dev/null 2>&1 || true
+            compile_mojo "$src" "$out" "$opt"
         }
         _build_one "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo" "${ROOT}/build/flint-v6-build-dx-ci-test" "-O3"
         mapfile -t _imp_core < <(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("\n".join(d.get("impacted_core_suites", [])))')

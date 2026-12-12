@@ -503,18 +503,54 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
   let pcgInstCap = 0;
   let lastPcgHash = "";
   let splatSortPipeline = null;
+  let splatSortBindGroupLayout = null;
+  let splatSortUsesDynamicOffset = false;
   try {
-    splatSortPipeline = await device.createComputePipelineAsync({
-      layout: "auto",
-      compute: { module: device.createShaderModule({ code: FLINT_COMPUTE_3DGS_SORT_WGSL }), entryPoint: "main" },
-    });
+    const COMPUTE_VIS = (typeof GPUShaderStage !== "undefined" && GPUShaderStage.COMPUTE) ? GPUShaderStage.COMPUTE : 0x4;
+    if (typeof device.createBindGroupLayout === "function" && typeof device.createPipelineLayout === "function") {
+      splatSortBindGroupLayout = device.createBindGroupLayout({
+        label: "flint-3dgs-sort-bgl",
+        entries: [
+          { binding: 0, visibility: COMPUTE_VIS, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 48 } },
+          { binding: 1, visibility: COMPUTE_VIS, buffer: { type: "read-only-storage" } },
+          { binding: 2, visibility: COMPUTE_VIS, buffer: { type: "storage" } },
+          { binding: 3, visibility: COMPUTE_VIS, buffer: { type: "storage" } },
+        ],
+      });
+      const splatSortPipelineLayout = device.createPipelineLayout({
+        label: "flint-3dgs-sort-pl",
+        bindGroupLayouts: [splatSortBindGroupLayout],
+      });
+      splatSortPipeline = await device.createComputePipelineAsync({
+        layout: splatSortPipelineLayout,
+        compute: { module: device.createShaderModule({ code: FLINT_COMPUTE_3DGS_SORT_WGSL }), entryPoint: "main" },
+      });
+      splatSortUsesDynamicOffset = true;
+    } else {
+      splatSortPipeline = await device.createComputePipelineAsync({
+        layout: "auto",
+        compute: { module: device.createShaderModule({ code: FLINT_COMPUTE_3DGS_SORT_WGSL }), entryPoint: "main" },
+      });
+    }
   } catch (_) {}
   const splatParamAlign = Math.max(256, Number(device.limits?.minUniformBufferOffsetAlignment || 256));
   let splatSortParamsCap = splatParamAlign * 4;
   let splatSortParamsBuf = device.createBuffer({ size: splatSortParamsCap, usage: BU.UNIFORM | BU.COPY_DST });
   let splatSortKeysBuf = null;
   let splatSortKeysCap = 0;
-  let stats = { foliageDispatches: 0, particleDispatches: 0, skinDispatches: 0, splatSortDispatches: 0, pcgUploads: 0, lastUploadBytes: 0 };
+  let cachedSplatSortBg = null;
+  let cachedSplatSortKey = { paramsBuf: null, dataBuf: null, keysBuf: null, idxBuf: null };
+  let cachedStaticSplatSortBgs = [];
+  let cachedStaticSplatSortPasses = 0;
+  let stats = {
+    foliageDispatches: 0,
+    particleDispatches: 0,
+    skinDispatches: 0,
+    splatSortDispatches: 0,
+    splatSortBindGroupCreates: 0,
+    pcgUploads: 0,
+    lastUploadBytes: 0,
+  };
 
   function uploadPcgWorldToGpu(pcgResult) {
     const vBytes = Math.max(48, pcgResult.vertices.byteLength);
@@ -722,29 +758,86 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
     // Single queue write before encoding any compute passes (zero per-pass overwrite race).
     device.queue.writeBuffer(splatSortParamsBuf, 0, allParams);
 
-    const layout0 = splatSortPipeline.getBindGroupLayout(0);
+    const layout0 = splatSortBindGroupLayout || splatSortPipeline.getBindGroupLayout(0);
     const wg = Math.ceil(paddedN / 64);
-    for (let pIdx = 0; pIdx < totalPasses; pIdx++) {
-      const byteOff = pIdx * splatParamAlign;
-      const bg = device.createBindGroup({
-        layout: layout0,
-        entries: [
-          { binding: 0, resource: { buffer: splatSortParamsBuf, offset: byteOff, size: 48 } },
-          { binding: 1, resource: { buffer: optsG.splatDataBuffer } },
-          { binding: 2, resource: { buffer: splatSortKeysBuf } },
-          { binding: 3, resource: { buffer: optsG.splatIndexBuffer } },
-        ],
-      });
-      const cPass = encoder.beginComputePass({
-        label: pIdx === 0 ? "flint-3dgs-sort-keys" : "flint-3dgs-sort-bitonic",
-      });
-      cPass.setPipeline(splatSortPipeline);
-      cPass.setBindGroup(0, bg);
-      cPass.dispatchWorkgroups(wg);
-      cPass.end();
+    const buffersChanged =
+      cachedSplatSortKey.paramsBuf !== splatSortParamsBuf ||
+      cachedSplatSortKey.dataBuf !== optsG.splatDataBuffer ||
+      cachedSplatSortKey.keysBuf !== splatSortKeysBuf ||
+      cachedSplatSortKey.idxBuf !== optsG.splatIndexBuffer;
+    if (splatSortUsesDynamicOffset) {
+      if (!cachedSplatSortBg || buffersChanged) {
+        cachedSplatSortBg = device.createBindGroup({
+          label: "flint-3dgs-sort-dyn-bg",
+          layout: layout0,
+          entries: [
+            { binding: 0, resource: { buffer: splatSortParamsBuf, offset: 0, size: 48 } },
+            { binding: 1, resource: { buffer: optsG.splatDataBuffer } },
+            { binding: 2, resource: { buffer: splatSortKeysBuf } },
+            { binding: 3, resource: { buffer: optsG.splatIndexBuffer } },
+          ],
+        });
+        cachedSplatSortKey = {
+          paramsBuf: splatSortParamsBuf,
+          dataBuf: optsG.splatDataBuffer,
+          keysBuf: splatSortKeysBuf,
+          idxBuf: optsG.splatIndexBuffer,
+        };
+        stats.splatSortBindGroupCreates += 1;
+      }
+      for (let pIdx = 0; pIdx < totalPasses; pIdx++) {
+        const byteOff = pIdx * splatParamAlign;
+        const cPass = encoder.beginComputePass({
+          label: pIdx === 0 ? "flint-3dgs-sort-keys" : "flint-3dgs-sort-bitonic",
+        });
+        cPass.setPipeline(splatSortPipeline);
+        cPass.setBindGroup(0, cachedSplatSortBg, [byteOff]);
+        cPass.dispatchWorkgroups(wg);
+        cPass.end();
+      }
+    } else {
+      if (buffersChanged || cachedStaticSplatSortPasses !== totalPasses) {
+        cachedStaticSplatSortBgs = new Array(totalPasses);
+        for (let pIdx = 0; pIdx < totalPasses; pIdx++) {
+          const byteOff = pIdx * splatParamAlign;
+          cachedStaticSplatSortBgs[pIdx] = device.createBindGroup({
+            layout: layout0,
+            entries: [
+              { binding: 0, resource: { buffer: splatSortParamsBuf, offset: byteOff, size: 48 } },
+              { binding: 1, resource: { buffer: optsG.splatDataBuffer } },
+              { binding: 2, resource: { buffer: splatSortKeysBuf } },
+              { binding: 3, resource: { buffer: optsG.splatIndexBuffer } },
+            ],
+          });
+          stats.splatSortBindGroupCreates += 1;
+        }
+        cachedSplatSortKey = {
+          paramsBuf: splatSortParamsBuf,
+          dataBuf: optsG.splatDataBuffer,
+          keysBuf: splatSortKeysBuf,
+          idxBuf: optsG.splatIndexBuffer,
+        };
+        cachedStaticSplatSortPasses = totalPasses;
+      }
+      for (let pIdx = 0; pIdx < totalPasses; pIdx++) {
+        const cPass = encoder.beginComputePass({
+          label: pIdx === 0 ? "flint-3dgs-sort-keys" : "flint-3dgs-sort-bitonic",
+        });
+        cPass.setPipeline(splatSortPipeline);
+        cPass.setBindGroup(0, cachedStaticSplatSortBgs[pIdx]);
+        cPass.dispatchWorkgroups(wg);
+        cPass.end();
+      }
     }
     stats.splatSortDispatches += 1;
-    return { workgroups: wg, count, paddedN, passes: totalPasses, uniformStride: splatParamAlign };
+    return {
+      workgroups: wg,
+      count,
+      paddedN,
+      passes: totalPasses,
+      uniformStride: splatParamAlign,
+      dynamicOffset: splatSortUsesDynamicOffset,
+    };
   }
 
   function dispose() {

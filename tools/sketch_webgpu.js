@@ -2732,9 +2732,22 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     splatBindGroupDirty = true;
   }
 
+  function hasGpuSplatSort() {
+    return Boolean(
+      splatPipeline &&
+      computeEngine &&
+      computeEngine.capabilities?.splatGpuSort &&
+      typeof computeEngine.dispatchSplatSort === "function"
+    );
+  }
+
   function setSplatOrder(sortedIndicesU32, visibleCount) {
     const vis = Math.max(0, Math.min(splatTotalCount, visibleCount | 0));
     splatVisibleCount = vis;
+    if (hasGpuSplatSort()) {
+      stats.splatCpuOrderUploadsSkipped = (stats.splatCpuOrderUploadsSkipped || 0) + 1;
+      return;
+    }
     if (vis <= 0 || !sortedIndicesU32) return;
     const needBytes = Math.max(64, vis * 4);
     if (needBytes > splatIndexByteCap) {
@@ -3710,6 +3723,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       imageEffects: imageEffectEntries.length,
       computeParticles: Boolean(particlePipeline),
       splats3D: Boolean(splatPipeline),
+      get splatGpuSort() { return hasGpuSplatSort(); },
       iblSh9: true,
       mipmaps2D: true,
       alphaSortedTransparency: true,
@@ -3730,6 +3744,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     uploadTexture,
     uploadSplats,
     setSplatOrder,
+    hasGpuSplatSort,
     setAudioTelemetry,
     setCustomShaderParams,
     renderFrame,

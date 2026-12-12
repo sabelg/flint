@@ -34,6 +34,9 @@ from flint.platform.os import (
     LockstepPeer,
     LinuxGamepad,
     RollbackPeer,
+    os_open_read,
+    os_pread,
+    os_opendir,
     os_virtual_alloc,
     os_virtual_free,
     os_wake_address_single,
@@ -47,6 +50,7 @@ from flint.platform.os import (
     real_path,
     read_at,
     write_synced,
+    make_dirs,
     remove_file,
 )
 from flint.platform.android_window import (
@@ -64,17 +68,33 @@ from flint.platform.android_window import (
     ANATIVE_CB_OFF_LOW_MEMORY,
 )
 from flint.platform.ios_window import (
+    CGPoint,
+    CGRect,
+    UIEdgeInsets,
     IosWindow,
     UI_TOUCH_PHASE_BEGAN,
     UI_TOUCH_PHASE_MOVED,
     UI_TOUCH_PHASE_ENDED,
     ios_bridge_reset,
+    ios_bridge_bind_objc_runtime,
     _ios_imp_app_will_resign_active,
     _ios_imp_app_did_become_active,
     _ios_imp_app_did_enter_background,
     _ios_imp_touches_began,
+    _ios_imp_metal_view_layer_class,
 )
-from flint.platform.audio import alsa_open_pcm, alsa_close_pcm, NativeAudio
+from flint.platform.audio import (
+    alsa_open_pcm,
+    alsa_close_pcm,
+    NativeAudio,
+    AAudioStreamBuilder,
+    AAudioBackend,
+    AAUDIO_FORMAT_PCM_FLOAT,
+    AAUDIO_SHARING_MODE_SHARED,
+    AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+    configure_ios_audio_session,
+    set_audio_session_active,
+)
 from flint.platform.pulse import PulseClient
 from flint.platform.logind import LogindSession
 from flint.platform.kms import (
@@ -136,6 +156,9 @@ from flint.platform.xkb import (
     XKB_MOD_LOCK,
     XKB_MOD_CONTROL,
     XKB_MOD_MOD1,
+    XKB_MOD_MOD2,
+    XKB_MOD_MOD3,
+    XKB_MOD_MOD4,
     XKB_MOD_MOD5,
 )
 from flint.platform.wayland import (
@@ -159,6 +182,7 @@ from flint.platform.input import (
 )
 from flint.platform.traits import (
     LIFECYCLE_LOW_MEMORY,
+    LIFECYCLE_TERMINATE,
     LifecycleEvent,
     SafeAreaInsets,
     THERMAL_SERIOUS,
@@ -177,9 +201,14 @@ from flint.render.swapchain_surface import (
 )
 from flint.app.game_runtime import (
     GamePresentStateResource,
+    GameRuntimeConfig,
+    InstalledKitPluginsResource,
+    add_game_plugins,
     game_present_backend_for_target,
+    register_installed_kit_plugins,
     _consume_lifecycle_transition,
 )
+from flint.app.window_plugin import WindowStateResource
 from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, ScalableRenderer
 from flint.platform.wayland_bridge import (
     WaylandBridge,
@@ -1691,7 +1720,7 @@ def test_f23_wayland_desktop_parity() raises:
     # 3. WaylandWindow protocol injection over real AF_UNIX socketpair:
     #    fractional scale, SSD configure, XKB memfd SCM_RIGHTS, clipboard, DnD
     var sv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sv.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv.unsafe_ptr())), Int32(0))
     var client_fd = Int(sv[0])
     var server_fd = Int(sv[1])
 
@@ -1884,9 +1913,9 @@ def test_f23_wayland_desktop_parity() raises:
     # 4. WaylandBridge server-offer ID tracking & game-FD routing (`WORD_GAME_FDS`)
     var st_ptr = external_call["calloc", Int](Int(STATE_WORDS), Int(8))
     var b_sv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), b_sv.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(b_sv.unsafe_ptr())), Int32(0))
     var l_sv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), l_sv.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(l_sv.unsafe_ptr())), Int32(0))
     set_word(st_ptr, 0, Int(b_sv[0]))  # WORD_REAL
     set_word(st_ptr, WORD_LIBRARY, Int(l_sv[0]))
     set_word(st_ptr, WORD_IN, external_call["malloc", Int](STREAM_BYTES))
@@ -2237,8 +2266,8 @@ def test_f23_wayland_desktop_parity() raises:
     var st_strict = external_call["calloc", Int](Int(STATE_WORDS), Int(8))
     var sb_sv = List[Int32](length=2, fill=-1)
     var sl_sv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sb_sv.unsafe_ptr()), Int32(0))
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sl_sv.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sb_sv.unsafe_ptr())), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sl_sv.unsafe_ptr())), Int32(0))
     set_word(st_strict, 0, Int(sb_sv[0]))  # WORD_REAL
     set_word(st_strict, WORD_LIBRARY, Int(sl_sv[0]))
     set_word(st_strict, WORD_IN, external_call["malloc", Int](STREAM_BYTES))
@@ -2572,7 +2601,7 @@ def test_f23_wayland_desktop_parity() raises:
     #    and WaylandWindow(fd=-1, shared_fd>=0).close() 0 FD leak
     var fds_dnd_before = _count_open_fds()
     var dsv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), dsv.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(dsv.unsafe_ptr())), Int32(0))
     var w_dnd = WaylandWindow()
     w_dnd.fd = Int(dsv[0])
     w_dnd.data_device = 7
@@ -2738,7 +2767,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 5. Regression: wire MappingNotify (byte 4 == 1, byte 1 == 0) + PutImage alpha normalization over socketpair
     var xsv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), xsv.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(xsv.unsafe_ptr())), Int32(0))
     var x_wire = X11Window()
     x_wire.uncapped = True
     x_wire.fd = Int(xsv[0])
@@ -2821,7 +2850,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6a. Same-batch [MappingNotify, KeyPress] -> inline refresh yields 'a' (97), NOT stale 'q' (113)
     var sv6a = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sv6a.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv6a.unsafe_ptr())), Int32(0))
     var xb = X11Window()
     xb.fd = Int(sv6a[0])
     xb.min_keycode = 24; xb.max_keycode = 25; xb.keysyms_per_keycode = 2
@@ -2840,7 +2869,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6b. MappingNotify + 16B partial KeyPress (remaining 16B + GetKeyboardMapping reply on server_fd)
     var sv6b = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sv6b.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv6b.unsafe_ptr())), Int32(0))
     var xs = X11Window()
     xs.fd = Int(sv6b[0])
     xs.min_keycode = 24; xs.max_keycode = 25; xs.keysyms_per_keycode = 2
@@ -2863,7 +2892,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6c. Direct _wait_reply() via intern_atom() with 16B partial KeyPress already in incoming
     var sv6c = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sv6c.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv6c.unsafe_ptr())), Int32(0))
     var xi = X11Window()
     xi.fd = Int(sv6c[0])
     xi.min_keycode = 24; xi.max_keycode = 25; xi.keysyms_per_keycode = 2
@@ -2890,7 +2919,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6d. X11Window.close() after peer close_fd without initialize() (MSG_NOSIGNAL / no SIGPIPE)
     var sv6d = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sv6d.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv6d.unsafe_ptr())), Int32(0))
     var xd = X11Window()
     xd.fd = Int(sv6d[0])
     xd.window_id = 0x300001
@@ -5526,6 +5555,198 @@ def test_v8_cross_os_kms_mobile_hidraw_input_and_speech() raises:
     assert_false(sq.is_speaking())
 
 
+def test_v9_cross_os_audio_ios_xkb_window_facade_and_kit_plugins() raises:
+    """Verifies v9 cross-OS OS/AAudio/AVAudioSession/AudioServer lifecycle pause, iOS ABI structs,
+    WindowStateResource cursor/IME/facade, CocoaWindow wait_events/wait_for_frame, XKB xkb_types
+    + modifier_map dynamic level resolution, and register_installed_kit_plugins in add_game_plugins."""
+    # 1. Cross-OS os_open_read / os_pread / os_opendir
+    var tmp_dir = "/tmp/flint_v9_os_test"
+    assert_true(make_dirs(tmp_dir))
+    var tmp_file = tmp_dir + "/sample.bin"
+    var payload = List[UInt8]()
+    var txt = String("0123456789ABCDEF")
+    for b in txt.as_bytes():
+        payload.append(b)
+    assert_true(write_synced(tmp_file, payload, sync=False))
+    var fd = os_open_read(tmp_file)
+    assert_true(fd >= 0)
+    var out_buf = List[UInt8](length=6, fill=0)
+    var n_read = os_pread(fd, Int(out_buf.unsafe_ptr()), 6, 10)
+    close_fd(fd)
+    assert_equal(n_read, 6)
+    assert_equal(String(unsafe_from_utf8=out_buf), "ABCDEF")
+    var dstream = os_opendir(tmp_dir)
+    assert_true(dstream.is_open())
+    var saw_sample = False
+    while True:
+        var nxt = dstream.next_name()
+        if not nxt[0]:
+            break
+        if nxt[1] == "sample.bin":
+            saw_sample = True
+    dstream.close()
+    assert_true(saw_sample)
+    _ = remove_file(tmp_file)
+
+    # 2. Pure-Mojo AAudioStreamBuilder / AAudioBackend & Darwin AVAudioSession safe fallback
+    var ab = AAudioStreamBuilder()
+    ab.configure(
+        sample_rate=48000,
+        channel_count=2,
+        pcm_format=AAUDIO_FORMAT_PCM_FLOAT,
+        sharing_mode=AAUDIO_SHARING_MODE_SHARED,
+        performance_mode=AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+        frames_per_burst=192,
+    )
+    assert_equal(Int(ab.sample_rate), 48000)
+    assert_equal(Int(ab.frames_per_burst), 192)
+    ab.destroy()
+    var aa = AAudioBackend()
+    assert_false(aa.is_open())
+    assert_false(aa.open(sample_rate=48000, channels=2))  # libaaudio.so absent on desktop Linux
+    aa.close()
+    assert_false(configure_ios_audio_session())
+    assert_false(set_audio_session_active(True))
+
+    # 3. AudioServer.pause_all() / resume_all() wired inside _consume_lifecycle_transition
+    var srv_lc = AudioServer(48000, 128)
+    var st_lc = GamePresentStateResource()
+    var ren_lc = ScalableRenderer(RENDER_TIER_0_HEADLESS_SIMD, 64, 64)
+    var srv_ptr = Optional[Pointer[AudioServer, ImmutAnyOrigin]](
+        Pointer[AudioServer, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=srv_lc)))
+    )
+    assert_false(st_lc.audio_paused)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_PAUSE, 0, 64, 64, 0), st_lc, ren_lc, srv_ptr)
+    assert_true(st_lc.app_paused and st_lc.audio_paused)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_RESUME, 0, 64, 64, 0), st_lc, ren_lc, srv_ptr)
+    assert_false(st_lc.app_paused or st_lc.audio_paused)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_TERMINATE, 0, 0, 0, 0), st_lc, ren_lc, srv_ptr)
+    assert_true(st_lc.app_paused and st_lc.surface_paused and st_lc.audio_paused)
+    _ = srv_lc^
+    _ = ren_lc^
+
+    # 4. iOS CoreGraphics / UIEdgeInsets ABI & responder bridge metal layerClass binding
+    assert_equal(size_of[CGPoint](), 16)
+    assert_equal(size_of[CGRect](), 32)
+    assert_equal(size_of[UIEdgeInsets](), 32)
+    ios_bridge_reset()
+    ios_bridge_bind_objc_runtime(0, 0, 0, Float32(3.0), UInt64(0xCAFEBABE))
+    assert_equal(_ios_imp_metal_view_layer_class(0, 0), UInt64(0xCAFEBABE))
+    ios_bridge_reset()
+
+    # 5. WindowStateResource cursor_shape / surrounding_text / content_type & cross-OS facade + CocoaWindow pacing
+    var wr = WindowStateResource(headless=True, width=640, height=360, title="v9-test")
+    assert_false(wr.has_native_window())
+    wr.set_cursor_shape(CURSOR_SHAPE_TEXT)
+    assert_true(wr.cursor_shape_dirty and wr.cursor_shape == CURSOR_SHAPE_TEXT)
+    wr.set_text_input_surrounding("hello world", 5, 5, 1)
+    assert_true(wr.text_input_surrounding_dirty and wr.text_input_surrounding_text == "hello world")
+    wr.set_text_input_content_type(3, 2)
+    assert_true(wr.text_input_content_type_dirty and wr.text_input_content_hint == 3 and wr.text_input_content_purpose == 2)
+    wr.request_close()
+    assert_true(wr.close_requested)
+    wr.clear_close_request()
+    assert_false(wr.close_requested)
+    var cw_pace = CocoaWindow()
+    assert_false(cw_pace.wait_events(0))
+    cw_pace.wait_for_frame(1)
+    cw_pace.shutdown()
+
+    # 6. XKB xkb_types + modifier_map dynamic level resolution (LevelThree -> Mod3, NumLock -> Mod4)
+    var km = XkbKeymap()
+    var custom_xkb = String(
+        'xkb_keymap {\n'
+        '  xkb_keycodes "test" {\n'
+        '    <AD03> = 26;\n'
+        '    <KP7>  = 79;\n'
+        '    <LVL3> = 108;\n'
+        '    <NMLK> = 77;\n'
+        '  };\n'
+        '  xkb_types "test" {\n'
+        '    virtual_modifiers NumLock, LevelThree;\n'
+        '    type "FOUR_LEVEL_CUSTOM" {\n'
+        '      modifiers = Shift+LevelThree;\n'
+        '      map[Shift] = Level2;\n'
+        '      map[LevelThree] = Level3;\n'
+        '      map[Shift+LevelThree] = Level4;\n'
+        '    };\n'
+        '    type "KEYPAD_CUSTOM" {\n'
+        '      modifiers = Shift+NumLock;\n'
+        '      map[NumLock] = Level2;\n'
+        '      map[Shift] = Level2;\n'
+        '    };\n'
+        '  };\n'
+        '  xkb_compat "test" {\n'
+        '    interpret ISO_Level3_Shift+AnyOfOrNone(all) { virtualModifier = LevelThree; };\n'
+        '    interpret Num_Lock+AnyOf(all) { virtualModifier = NumLock; };\n'
+        '  };\n'
+        '  xkb_symbols "test" {\n'
+        '    key <LVL3> { [ ISO_Level3_Shift ] };\n'
+        '    key <NMLK> { [ Num_Lock ] };\n'
+        '    modifier_map Mod3 { <LVL3> };\n'
+        '    modifier_map Mod4 { <NMLK> };\n'
+        '    key <AD03> { type[Group1]="FOUR_LEVEL_CUSTOM", symbols[Group1]=[ e, E, EuroSign, cent ] };\n'
+        '    key <KP7>  { type[Group1]="KEYPAD_CUSTOM", symbols[Group1]=[ NoSymbol, KP_7 ] };\n'
+        '  };\n'
+        '};\n'
+    )
+    assert_true(km.parse(custom_xkb))
+    assert_equal(km.vmod_mask("LevelThree"), XKB_MOD_MOD3)
+    assert_equal(km.vmod_mask("NumLock"), XKB_MOD_MOD4)
+    # Mod3 (not hardcoded Mod5!) must now select Level 3 (EuroSign 0x20AC) on evdev 18 (<AD03>=26-8)
+    km.set_modifiers(XKB_MOD_MOD3, 0, 0, 0)
+    assert_equal(km.translate_key_to_codepoint(18), 0x20AC)
+    # Shift + Mod3 must select Level 4 (cent 0x00A2)
+    km.set_modifiers(XKB_MOD_SHIFT | XKB_MOD_MOD3, 0, 0, 0)
+    assert_equal(km.translate_key_to_codepoint(18), 0x00A2)
+    # Old hardcoded Mod5 must NOT select Level 3 anymore!
+    km.set_modifiers(XKB_MOD_MOD5, 0, 0, 0)
+    assert_equal(km.translate_key_to_codepoint(18), 101)  # 'e' (Level 1)
+    # Mod4 (not hardcoded Mod2!) must select Level 2 ('7' = 55) on keypad <KP7> (evdev 71)
+    km.set_modifiers(0, 0, XKB_MOD_MOD4, 0)
+    assert_equal(km.translate_key_to_codepoint(71), 55)
+    km.set_modifiers(0, 0, XKB_MOD_MOD2, 0)
+    assert_equal(km.translate_key_to_codepoint(71), 0)
+
+    # 7. register_installed_kit_plugins wired inside add_game_plugins()
+    var kit_proj = "/tmp/flint_v9_kit_proj"
+    assert_true(make_dirs(kit_proj + "/.flint/packages"))
+    var reg_src = String(
+        'def installed_flint_kit_names() -> List[String]:\n'
+        '    var out = List[String]()\n'
+        '    out.append(String("kit-weather"))\n'
+        '    return out^\n'
+        'def installed_flint_kit_plugin_names() -> List[String]:\n'
+        '    var out = List[String]()\n'
+        '    out.append(String("kit_weather.WeatherPlugin"))\n'
+        '    out.append(String("kit_weather.WindPlugin"))\n'
+        '    return out^\n'
+    )
+    var reg_bytes = List[UInt8]()
+    for b in reg_src.as_bytes():
+        reg_bytes.append(b)
+    assert_true(write_synced(kit_proj + "/.flint/packages/flint_kits_registry.mojo", reg_bytes, sync=False))
+    var gcfg = GameRuntimeConfig(
+        title="v9-kit-test",
+        width=64,
+        height=64,
+        headless=True,
+        render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+        project_root=kit_proj,
+    )
+    var gapp = EngineApp(AppConfig(title="v9-kit-test", headless=True))
+    add_game_plugins(gapp, gcfg)
+    var kopt = gapp.resources.get_ptr[InstalledKitPluginsResource]()
+    assert_true(Bool(kopt))
+    assert_true(kopt.value()[unsafe_offset=0].registry_loaded)
+    assert_equal(len(kopt.value()[unsafe_offset=0].kit_names), 1)
+    assert_equal(len(kopt.value()[unsafe_offset=0].plugin_names), 2)
+    assert_true(kopt.value()[unsafe_offset=0].has_plugin("kit_weather.WeatherPlugin"))
+    assert_true(kopt.value()[unsafe_offset=0].has_plugin("kit_weather.WindPlugin"))
+    _ = remove_file(kit_proj + "/.flint/packages/flint_kits_registry.mojo")
+    gapp.shutdown()
+
+
 def main() raises:
     test_audio_clip_memory_lifetime()
     var t_start = get_time()
@@ -5569,6 +5790,8 @@ def main() raises:
     print("[PASS] (q) v7 Cross-OS SwapchainSurface, KMS EDID/HDR, Wayland Cursor Shape, Android/iOS Backends & Lifecycle")
     test_v8_cross_os_kms_mobile_hidraw_input_and_speech()
     print("[PASS] (r) v8 Win32 OS Wiring, KMS Pause/Atomic/VRR/Cursor2, Android/iOS Bridges, Hidraw/Evdev, Multi-Slot InputMap & SpeechQueue")
+    test_v9_cross_os_audio_ios_xkb_window_facade_and_kit_plugins()
+    print("[PASS] (s) v9 Cross-OS OS/AAudio/AVAudioSession/AudioPause, iOS Touch/ABI, WindowStateResource Facade, XKB xkb_types/modifier_map & Kit Plugins")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)

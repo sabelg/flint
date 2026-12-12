@@ -1209,7 +1209,9 @@ vm.runInNewContext(webgpuCode, sandbox);
 
 (async () => {{
   const uniformWrites = [];
-  const sortBgOffsets = [];
+  const sortDynOffsets = [];
+  let sortBgCreates = 0;
+  let splatIdxCpuWrites = 0;
   let computePasses = 0;
   let splatDraws = 0;
   const fakeDevice = {{
@@ -1222,7 +1224,7 @@ vm.runInNewContext(webgpuCode, sandbox);
     createPipelineLayout: (desc) => ({{ ...desc }}),
     createBindGroup: (desc) => {{
       const e0 = desc.entries && desc.entries[0] && desc.entries[0].resource;
-      if (e0 && e0.size === 48 && typeof e0.offset === "number") sortBgOffsets.push(e0.offset);
+      if (e0 && e0.size === 48 && typeof e0.offset === "number") sortBgCreates++;
       return {{ ...desc }};
     }},
     createShaderModule: (desc) => ({{ code: desc.code }}),
@@ -1231,7 +1233,9 @@ vm.runInNewContext(webgpuCode, sandbox);
     createCommandEncoder: () => ({{
       beginComputePass: () => ({{
         setPipeline() {{}},
-        setBindGroup() {{}},
+        setBindGroup(idx, bg, dynOffsets) {{
+          if (Array.isArray(dynOffsets) && dynOffsets.length === 1) sortDynOffsets.push(dynOffsets[0]);
+        }},
         dispatchWorkgroups() {{ computePasses++; }},
         end() {{}},
       }}),
@@ -1259,6 +1263,9 @@ vm.runInNewContext(webgpuCode, sandbox);
         if (buf && buf._tag === "uniform" && data && data.byteLength >= 256) {{
           uniformWrites.push({{ off, byteLength: data.byteLength }});
         }}
+        if (data instanceof Uint32Array) {{
+          splatIdxCpuWrites++;
+        }}
       }},
       writeTexture() {{}},
       submit() {{}},
@@ -1268,23 +1275,39 @@ vm.runInNewContext(webgpuCode, sandbox);
 
   const engine = await sandbox.createFlintWebGPUComputeEngine(fakeDevice);
   const enc = fakeDevice.createCommandEncoder();
+  const sData = fakeDevice.createBuffer({{ size: 512, usage: 6 }});
+  const sIdx = fakeDevice.createBuffer({{ size: 64, usage: 6 }});
   const res = engine.dispatchSplatSort(enc, {{
     count: 8,
     eye: [0, 0, 5],
     forward: [0, 0, -1],
     vec4Stride: 4,
-    splatDataBuffer: fakeDevice.createBuffer({{ size: 512, usage: 6 }}),
-    splatIndexBuffer: fakeDevice.createBuffer({{ size: 64, usage: 6 }}),
+    splatDataBuffer: sData,
+    splatIndexBuffer: sIdx,
   }});
-  // For N=8: 1 key pass + (1 + 2 + 3) = 7 passes total, ONE writeBuffer call, 7 distinct 256B offsets!
+  // For N=8: 1 key pass + (1 + 2 + 3) = 7 passes total, ONE writeBuffer call, ONE cached dynamic BindGroup, 7 distinct 256B dynamic offsets!
   if (res.passes !== 7) throw Error("Expected 7 splat sort passes for N=8, got " + res.passes);
+  if (!res.dynamicOffset) throw Error("Expected dynamic-offset BindGroup mode in dispatchSplatSort");
   if (uniformWrites.length !== 1) throw Error("Expected exactly 1 writeBuffer for all sort passes, got " + uniformWrites.length);
   if (uniformWrites[0].byteLength !== 7 * 256) throw Error("Expected 7*256 uniform buffer bytes, got " + uniformWrites[0].byteLength);
-  if (sortBgOffsets.length !== 7 || sortBgOffsets[0] !== 0 || sortBgOffsets[6] !== 6 * 256) {{
-    throw Error("Expected per-pass aligned uniform slices 0..1536, got " + JSON.stringify(sortBgOffsets));
+  if (sortBgCreates !== 1) throw Error("Expected exactly 1 cached dynamic BindGroup create, got " + sortBgCreates);
+  if (sortDynOffsets.length !== 7 || sortDynOffsets[0] !== 0 || sortDynOffsets[6] !== 6 * 256) {{
+    throw Error("Expected per-pass dynamic uniform offsets 0..1536, got " + JSON.stringify(sortDynOffsets));
+  }}
+  // Second frame dispatch with identical buffers must create ZERO additional BindGroups!
+  engine.dispatchSplatSort(enc, {{
+    count: 8,
+    eye: [0, 0, 4],
+    forward: [0, 0, -1],
+    vec4Stride: 4,
+    splatDataBuffer: sData,
+    splatIndexBuffer: sIdx,
+  }});
+  if (sortBgCreates !== 1 || engine.getStats().splatSortBindGroupCreates !== 1) {{
+    throw Error("Expected cached dynamic BindGroup reuse across frames, creates=" + sortBgCreates);
   }}
 
-  // Also verify renderFrame() invokes dispatchSplatSort before Pass 1.6 automatically!
+  // Also verify renderFrame() invokes dispatchSplatSort before Pass 1.6 automatically and skips redundant CPU setSplatOrder!
   sandbox.navigator = {{
     gpu: {{
       requestAdapter: async () => ({{ features: new Set(), requestDevice: async () => fakeDevice }}),
@@ -1298,12 +1321,23 @@ vm.runInNewContext(webgpuCode, sandbox);
   }};
   const ren = await sandbox.createFlintWebGPURenderer(canvas);
   await ren.initComputeEngine();
+  if (!ren.capabilities.splatGpuSort || !ren.hasGpuSplatSort()) {{
+    throw Error("Expected renderer.capabilities.splatGpuSort === true after initComputeEngine()");
+  }}
   const flat = new Float32Array(4 * 16);
   for (let i = 0; i < 4; i++) {{
     flat[i * 16 + 2] = -2 - i;
     flat[i * 16 + 3] = 0.9;
   }}
   ren.uploadSplats(flat, 4, 4, 0);
+  const writesBefore = splatIdxCpuWrites;
+  ren.setSplatOrder(new Uint32Array([3, 2, 1, 0]), 4);
+  if (splatIdxCpuWrites !== writesBefore) {{
+    throw Error("Expected setSplatOrder to skip redundant CPU index upload when splatGpuSort is active");
+  }}
+  if ((ren.getStats().splatCpuOrderUploadsSkipped || 0) < 1) {{
+    throw Error("Expected splatCpuOrderUploadsSkipped >= 1");
+  }}
   const beforeDispatches = ren.getComputeEngine().getStats().splatSortDispatches;
   ren.renderFrame({{
     width: 320, height: 180,
@@ -1421,6 +1455,167 @@ const fs = require("fs");
             nproc = subprocess.run([node, "-"], input=probe, capture_output=True, text=True, check=False)
             self.assertEqual(nproc.returncode, 0, nproc.stderr or nproc.stdout)
             self.assertIn("V8_UNIFIED_ARENA_WASM_OK", nproc.stdout)
+
+    def test_v9_worker_export_net_pcg_bridge_and_zero_redundant_cpu_sort(self):
+        """Verifies loadFlintWorldWorkerRuntime export/destructuring, worker flint_net_* + cookPcg
+        bridging, and zero-redundant CPU splat sort when WebGPU splatGpuSort is active."""
+        import sketch_wasm
+        import sketch_web
+
+        self.assertIn("loadFlintWorldWorkerRuntime", sketch_web.PUBLIC_RUNTIME_SYMBOLS)
+        html_text = (TOOLS / "sketch_web.html").read_text(encoding="utf-8")
+        self.assertRegex(html_text, r"const\s*\{[^}]*loadFlintWorldWorkerRuntime[^}]*\}\s*=\s*RT\s*;")
+        self.assertIn("gpuSplatSortActive", html_text)
+        self.assertIn("if (splatState.count > 0 && !gpuSplatSortActive) sortSplatsForView", html_text)
+        self.assertIn("if (splatState.count > 0 && !gpuSplatSortActive)", html_text)
+
+        boot_js = sketch_wasm.generate_worker_bootstrap_js(
+            sketch_wasm.build_worker_manifest({"world": "flint-world-wasm", "pcg": "flint-pcg-wasm"}, worker=True)
+        )
+        for tok in ("netJoinRoom", "netSend", "netRecv", "netState", "syncNetState", "pushNetRecv", "cookPcg", "worldHash"):
+            self.assertIn(tok, boot_js)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        # Execute the generated worker bootstrap + worker script inside Node VM to verify flint_net_* & cookPcg bridging!
+        probe = f"""
+const vm = require("vm");
+const bootSrc = {json.dumps(boot_js)};
+const hostSandbox = {{
+  console, Math, Number, String, Boolean, Array, Object, Promise, Map, Set,
+  Uint8Array, Int32Array, Float32Array, Uint32Array, ArrayBuffer, TextDecoder, TextEncoder,
+  URL: {{ createObjectURL: () => "blob:mock", revokeObjectURL() {{}} }},
+  Blob: class {{ constructor(parts) {{ this.src = parts.join(""); }} }},
+  globalThis: {{}},
+}};
+hostSandbox.globalThis = hostSandbox;
+
+let workerSandbox = null;
+hostSandbox.Worker = class MockWorker {{
+  constructor() {{
+    const postedToHost = [];
+    this._posted = postedToHost;
+    workerSandbox = {{
+      console, Math, Number, String, Boolean, Array, Object, Promise, Map, Set,
+      Uint8Array, Int32Array, Float32Array, Uint32Array, ArrayBuffer, TextDecoder, TextEncoder,
+      WebAssembly: {{
+        Memory: WebAssembly.Memory,
+        Module: {{ imports: () => [{{ kind: "memory" }}] }},
+        compile: async (bytes) => ({{ _tag: new Uint8Array(bytes)[0] }}),
+        instantiate: async (mod, {{ env }}) => {{
+          if (mod._tag === 1) {{
+            // Mock world module exercising flint_net_*
+            workerSandbox._worldEnv = env;
+            return {{
+              exports: {{
+                memory: env.memory,
+                flint_world_size: () => 256,
+                flint_world_init: () => 0,
+                flint_world_attach_pcg: () => 0,
+                flint_world_step: () => 0,
+                flint_world_sync_transforms_ptr: () => 65536,
+                flint_world_state_hash: () => 0x1234n,
+                flint_world_broadphase_checks: () => 0,
+              }},
+            }};
+          }}
+          // Mock PCG module exercising cookPcg
+          workerSandbox._pcgParams = {{}};
+          return {{
+            exports: {{
+              memory: env.memory,
+              flint_pcg_world_size: () => 256,
+              flint_pcg_init: () => 0,
+              flint_pcg_set_param: (_p, k, v) => {{ workerSandbox._pcgParams[k] = v; }},
+              flint_pcg_cook: () => 12,
+              flint_pcg_vertex_count: () => 3,
+              flint_pcg_index_count: () => 3,
+              flint_pcg_instance_count: () => 1,
+              flint_pcg_vertex_ptr: () => 140000,
+              flint_pcg_index_ptr: () => 144000,
+              flint_pcg_instance_ptr: () => 148000,
+              flint_pcg_world_hash: () => 0xbeefn,
+            }},
+          }};
+        }},
+      }},
+      self: {{
+        postMessage: (msg) => {{
+          if (this.onmessage) this.onmessage({{ data: msg }});
+        }},
+      }},
+    }};
+    vm.runInNewContext(hostSandbox.FLINT_WASM_WORKER_SOURCE, workerSandbox);
+  }}
+  postMessage(msg) {{
+    workerSandbox.self.onmessage({{ data: msg }});
+  }}
+  terminate() {{}}
+}};
+
+vm.runInNewContext(bootSrc, hostSandbox);
+
+(async () => {{
+  const joined = [];
+  const sent = [];
+  const rxFromRoom = [new Uint8Array([9, 8, 7, 6])];
+  const mockRoomClient = {{
+    join: (code, relay) => joined.push({{ code, relay }}),
+    sendBinary: (u8) => {{ sent.push(Array.from(u8)); return u8.byteLength; }},
+    recvBinary: () => rxFromRoom.shift() || null,
+    getState: () => ({{ connected: true, connecting: false, rtcActive: true, peerId: 42 }}),
+  }};
+  const host = hostSandbox.createFlintUnifiedWasmWorker({{ worker: true, sharedMemory: false, roomClient: mockRoomClient }});
+  const ready = await host.start({{
+    worldBytes: new Uint8Array([1]).buffer,
+    pcgBytes: new Uint8Array([2]).buffer,
+  }});
+  if (!ready.hasWorld || !ready.hasPcg || !ready.pcgAttached) throw Error("Worker init failed: " + JSON.stringify(ready));
+
+  // Verify flint_net_* bridge: netState + netRecv + netJoinRoom + netSend
+  await host.syncNetState({{ connected: true, rtcActive: true, peerId: 42 }});
+  await host.pushNetRecv(new Uint8Array([11, 22, 33]));
+  const env = workerSandbox._worldEnv;
+  if (env.flint_net_state() !== 3 || env.flint_net_peer_id() !== 42) {{
+    throw Error("Unexpected worker net state/peerId: " + env.flint_net_state() + "/" + env.flint_net_peer_id());
+  }}
+  if (env.flint_net_poll() !== 1) throw Error("Expected 1 queued net packet");
+  const recvCount = env.flint_net_recv(150000, 16);
+  const recvMem = new Uint8Array(env.memory.buffer, 150000, 3);
+  if (recvCount !== 3 || recvMem[0] !== 11 || recvMem[1] !== 22 || recvMem[2] !== 33) {{
+    throw Error("Worker flint_net_recv mismatch: " + recvCount + " " + Array.from(recvMem));
+  }}
+  // Write room code "AB12CD" into WASM memory and call flint_net_join_room
+  const codeBytes = new TextEncoder().encode("AB12CD");
+  new Uint8Array(env.memory.buffer, 152000, codeBytes.length).set(codeBytes);
+  const jrc = env.flint_net_join_room(152000, codeBytes.length, 0, 0);
+  if (jrc !== 1 || joined.length !== 1 || joined[0].code !== "AB12CD") {{
+    throw Error("Worker flint_net_join_room bridge failed: " + JSON.stringify(joined));
+  }}
+  // Send a packet from worker to roomClient
+  new Uint8Array(env.memory.buffer, 153000, 3).set([5, 6, 7]);
+  const src = env.flint_net_send(153000, 3);
+  if (src !== 3 || sent.length !== 1 || sent[0][0] !== 5 || sent[0][2] !== 7) {{
+    throw Error("Worker flint_net_send bridge failed: " + JSON.stringify(sent));
+  }}
+
+  // Verify cookPcg message bridge returns typed arrays & worldHash
+  const cooked = await host.cookPcg({{ 0: 2.5, 1: 4 }});
+  if (cooked.triCount !== 12 || cooked.worldHash !== "beef" || !(cooked.vertices instanceof Float32Array) || cooked.vertices.length !== 36) {{
+    throw Error("Worker cookPcg bridge failed: " + JSON.stringify({{ triCount: cooked.triCount, worldHash: cooked.worldHash, vlen: cooked.vertices?.length }}));
+  }}
+  if (workerSandbox._pcgParams[0] !== 2.5 || workerSandbox._pcgParams[1] !== 4) {{
+    throw Error("Worker cookPcg params not forwarded: " + JSON.stringify(workerSandbox._pcgParams));
+  }}
+  host.terminate();
+  console.log("V9_WORKER_NET_PCG_BRIDGE_OK");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+        proc = subprocess.run([node, "-"], input=probe, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("V9_WORKER_NET_PCG_BRIDGE_OK", proc.stdout)
 
 
 if __name__ == "__main__":

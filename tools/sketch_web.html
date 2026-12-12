@@ -208,6 +208,7 @@
           createFlintClips,
           loadFlintRuntime,
           loadFlintWorldRuntime,
+          loadFlintWorldWorkerRuntime,
           createFlintRayQueries,
           attachFlintViewer, mountFlintContactReview,
           createFlintAudioWorklet,
@@ -4047,7 +4048,13 @@ void main() {
           renderedRevision = scene.revision;
 
           let distantDraws = 0, culled = 0, drawCalls = 0, triangles = 0, batches = 0, instances = 0, textureBinds = 0;
-          if (splatState.count > 0) sortSplatsForView(cameraEye, forward);
+          const gpuSplatSortActive = Boolean(
+            webgpuRenderer && (
+              webgpuRenderer.capabilities?.splatGpuSort ||
+              webgpuRenderer.getComputeEngine?.()?.capabilities?.splatGpuSort
+            )
+          );
+          if (splatState.count > 0 && !gpuSplatSortActive) sortSplatsForView(cameraEye, forward);
           if (webgpuRenderer) {
             buildWebGPUViewProj(wgpuViewProj, cameraEye, forward, right, up, tanHalfFov, aspect, halfHeight, farPlane);
             webgpuRenderer.resize(w, h);
@@ -4069,7 +4076,9 @@ void main() {
                 wgpuDraws.push(detail);
               }
             }
-            if (splatState.count > 0) webgpuRenderer.setSplatOrder(splatState.sortedIndices, splatState.visibleCount);
+            if (splatState.count > 0 && !gpuSplatSortActive) {
+              webgpuRenderer.setSplatOrder(splatState.sortedIndices, splatState.visibleCount);
+            }
             const wgpuRes = webgpuRenderer.renderFrame({
               width: w,
               height: h,

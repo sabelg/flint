@@ -301,13 +301,31 @@ is_binary_fresh() {
 }
 
 compile_mojo() {
+    local emit_shared=0
+    local skip_fresh=0
+    local diag_log=""
+    local pre_incs=()
+    local post_incs=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --shared) emit_shared=1; shift ;;
+            --no-fresh) skip_fresh=1; shift ;;
+            --diag-log) diag_log="${2:-}"; shift 2 ;;
+            --pre-inc) pre_incs+=("${2:-}"); shift 2 ;;
+            --inc) post_incs+=("${2:-}"); shift 2 ;;
+            --) shift; break ;;
+            *) break ;;
+        esac
+    done
     local src="$1"
     local out="$2"
     local opt="${3:--O3}"
     local extra_inc="${4-__DEFAULT_TESTS__}"
-    if is_binary_fresh "$src" "$out" "$extra_inc" "$opt"; then
-        echo "[Flint] Up-to-date: ${out#${ROOT}/}"
-        return 0
+    if [[ "$skip_fresh" -eq 0 && "$emit_shared" -eq 0 ]]; then
+        if is_binary_fresh "$src" "$out" "$extra_inc" "$opt"; then
+            echo "[Flint] Up-to-date: ${out#${ROOT}/}"
+            return 0
+        fi
     fi
     local out_dir
     out_dir="$(dirname "$out")"
@@ -315,6 +333,10 @@ compile_mojo() {
     local stage_dir
     stage_dir="$(mktemp -d "${out_dir}/.flint-link-$(basename "$out")-XXXXXX")"
     local tmp="${stage_dir}/$(basename "$out")"
+    local emit_args=()
+    if [[ "$emit_shared" -eq 1 ]]; then
+        emit_args=("--emit" "shared-lib")
+    fi
     local fp_args=()
     if [[ "${FLINT_DETERMINISTIC_FP:-1}" != "0" ]]; then
         fp_args=("--fp-mode" "contract=off")
@@ -324,6 +346,10 @@ compile_mojo() {
         werror_args=("--Werror")
     fi
     local inc_args=()
+    local p_inc
+    for p_inc in "${pre_incs[@]}"; do
+        [[ -n "$p_inc" ]] && inc_args+=("-I" "$p_inc")
+    done
     if [[ "$(_flint_effective_use_mojopkg)" == "1" ]]; then
         inc_args+=("-I" "build/pkgs")
     fi
@@ -335,6 +361,13 @@ compile_mojo() {
         [[ "$rel_extra" == "${ROOT}/"* ]] && rel_extra="${rel_extra#${ROOT}/}"
         inc_args+=("-I" "$rel_extra")
     fi
+    for p_inc in "${post_incs[@]}"; do
+        if [[ -n "$p_inc" ]]; then
+            local rel_post="$p_inc"
+            [[ "$rel_post" == "${ROOT}/"* ]] && rel_post="${rel_post#${ROOT}/}"
+            inc_args+=("-I" "$rel_post")
+        fi
+    done
     # Auto-wire installed pure-Mojo packages (`flint pkg add` / `flint-lock.toml` -> `.flint/packages`).
     local added_pkg_dirs=""
     local cand_pkg
@@ -349,7 +382,7 @@ compile_mojo() {
         fi
     done
     local build_src="$src"
-    if [[ "${FLINT_STRIP_SOURCE_PATHS:-0}" == "1" && "$src" == "${ROOT}/"* ]]; then
+    if [[ "$emit_shared" -eq 0 && "${FLINT_STRIP_SOURCE_PATHS:-0}" == "1" && "$src" == "${ROOT}/"* ]]; then
         local rel_entry="${src#${ROOT}/}"
         local rel_entry_dir
         rel_entry_dir="$(dirname "$rel_entry")"
@@ -367,9 +400,21 @@ compile_mojo() {
     if [[ "${FLINT_GC_SECTIONS:-1}" == "1" ]]; then
         linker_args+=("-Xlinker" "$(_flint_gc_linker_flag)")
     fi
-    if ! "$MOJO_BIN" build "$build_src" "${debug_args[@]}" -o "$tmp" "${inc_args[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}" "${linker_args[@]}"; then
+    local build_rc=0
+    if [[ -n "$diag_log" ]]; then
+        "$MOJO_BIN" build "$build_src" "${debug_args[@]}" "${emit_args[@]}" -o "$tmp" "${inc_args[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}" "${linker_args[@]}" 2>"$diag_log" || build_rc=$?
+    else
+        "$MOJO_BIN" build "$build_src" "${debug_args[@]}" "${emit_args[@]}" -o "$tmp" "${inc_args[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}" "${linker_args[@]}" || build_rc=$?
+    fi
+    if [[ "$build_rc" -ne 0 ]]; then
         rm -rf "$stage_dir"
         return 1  # also when called from an `if`, where `set -e` does not stop us
+    fi
+    if [[ "$emit_shared" -eq 1 ]]; then
+        chmod 0755 "$tmp"
+        mv -f "$tmp" "$out"
+        rm -rf "$stage_dir"
+        return 0
     fi
     chmod +x "$tmp"
     local opt_tmp="${stage_dir}/$(basename "$out").opt"
@@ -598,6 +643,11 @@ cmd_build() {
     resolve_mojo
     write_build_stamp "$MOJO_BIN"
     mkdir -p "${ROOT}/build" "${ROOT}/build/v5"
+    # Auto-bootstrap layered .mojoc/.mojopkg cache on fresh checkouts when build/pkgs is missing.
+    if [[ "${FLINT_USE_MOJOPKG:-1}" == "1" && "${FLINT_AUTO_PKG_CACHE:-1}" != "0" && ! -d "${ROOT}/build/pkgs" ]]; then
+        echo "[Flint] Bootstrapping precompiled subsystem cache (build/pkgs)..."
+        cmd_pkg_cache || true
+    fi
 
     local target=""
     local jobs="${FLINT_BUILD_JOBS:-1}"
@@ -2207,24 +2257,73 @@ report_elf_size_budget() {
     local elf="$1"
     local max_mb="${2:-${FLINT_MAX_BINARY_MB:-128}}"
     local strict="${3:-${FLINT_STRICT_BINARY_BUDGET:-0}}"
+    local max_text_mb="${4:-${FLINT_MAX_TEXT_MB:-64}}"
+    local max_rodata_mb="${5:-${FLINT_MAX_RODATA_MB:-32}}"
     [[ -f "$elf" ]] || return 0
     local bytes
     bytes="$(stat -c%s "$elf" 2>/dev/null || wc -c < "$elf")"
     local mb_text
     mb_text="$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / (1024 * 1024) }')"
-    echo "[Flint Package] ELF binary size: ${mb_text} MiB (${bytes} bytes; budget: ${max_mb} MiB) -> $(basename "$elf")"
+    local text_bytes=0 rodata_bytes=0
+    if command -v size >/dev/null 2>&1; then
+        local sec_out
+        sec_out="$(size -A "$elf" 2>/dev/null | awk '
+            $1 == ".text" { t = $2 }
+            $1 == ".rodata" { r = $2 }
+            END { printf "%d %d", t + 0, r + 0 }
+        ' || echo "0 0")"
+        read -r text_bytes rodata_bytes <<<"$sec_out"
+    elif command -v readelf >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        local sec_out
+        sec_out="$(readelf -S -W "$elf" 2>/dev/null | python3 -c '
+import re, sys
+t = r = 0
+for line in sys.stdin:
+    m = re.search(r"\]\s+(\.text|\.rodata)\s+\S+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)", line)
+    if m:
+        sz = int(m.group(2), 16)
+        if m.group(1) == ".text": t = sz
+        elif m.group(1) == ".rodata": r = sz
+print(t, r)
+' || echo "0 0")"
+        read -r text_bytes rodata_bytes <<<"$sec_out"
+    fi
+    local text_mb rodata_mb
+    text_mb="$(awk -v b="$text_bytes" 'BEGIN { printf "%.2f", b / (1024 * 1024) }')"
+    rodata_mb="$(awk -v b="$rodata_bytes" 'BEGIN { printf "%.2f", b / (1024 * 1024) }')"
+    echo "[Flint Package] ELF binary size: ${mb_text} MiB (budget: ${max_mb} MiB) | .text=${text_mb} MiB (cap: ${max_text_mb} MiB) | .rodata=${rodata_mb} MiB (cap: ${max_rodata_mb} MiB) -> $(basename "$elf")"
     if command -v size >/dev/null 2>&1; then
         size "$elf" 2>/dev/null | sed 's/^/[Flint Package]   /' || true
     fi
     local max_bytes=$(( max_mb * 1024 * 1024 ))
+    local max_text_bytes=$(( max_text_mb * 1024 * 1024 ))
+    local max_rodata_bytes=$(( max_rodata_mb * 1024 * 1024 ))
+    local failed=0
     if (( bytes > max_bytes )); then
         if [[ "$strict" == "1" ]]; then
-            echo "[Flint Package] ERROR: ELF binary size ${mb_text} MiB exceeds budget of ${max_mb} MiB." >&2
-            return 1
+            echo "[Flint Package] ERROR: ELF binary size ${mb_text} MiB exceeds budget of ${max_mb} MiB ($(basename "$elf"))." >&2
+            failed=1
+        else
+            echo "[Flint Package] WARN: ELF binary size ${mb_text} MiB exceeds soft budget of ${max_mb} MiB (set FLINT_STRICT_BINARY_BUDGET=1 to enforce)." >&2
         fi
-        echo "[Flint Package] WARN: ELF binary size ${mb_text} MiB exceeds soft budget of ${max_mb} MiB (set FLINT_STRICT_BINARY_BUDGET=1 to enforce)." >&2
     fi
-    return 0
+    if (( text_bytes > max_text_bytes )); then
+        if [[ "$strict" == "1" ]]; then
+            echo "[Flint Package] ERROR: ELF .text section ${text_mb} MiB exceeds cap of ${max_text_mb} MiB ($(basename "$elf"))." >&2
+            failed=1
+        else
+            echo "[Flint Package] WARN: ELF .text section ${text_mb} MiB exceeds soft cap of ${max_text_mb} MiB (set FLINT_STRICT_BINARY_BUDGET=1 to enforce)." >&2
+        fi
+    fi
+    if (( rodata_bytes > max_rodata_bytes )); then
+        if [[ "$strict" == "1" ]]; then
+            echo "[Flint Package] ERROR: ELF .rodata section ${rodata_mb} MiB exceeds cap of ${max_rodata_mb} MiB ($(basename "$elf"))." >&2
+            failed=1
+        else
+            echo "[Flint Package] WARN: ELF .rodata section ${rodata_mb} MiB exceeds soft cap of ${max_rodata_mb} MiB (set FLINT_STRICT_BINARY_BUDGET=1 to enforce)." >&2
+        fi
+    fi
+    return "$failed"
 }
 
 cmd_package() {
@@ -2500,6 +2599,9 @@ cmd_package() {
         fi
     fi
     report_elf_size_budget "$out_dir/bin/$proj_name" "$max_binary_mb" "$strict_budget" || return 1
+    if [[ "$gameplay_bundled" == 1 && -f "$out_dir/lib/gameplay.so" ]]; then
+        report_elf_size_budget "$out_dir/lib/gameplay.so" "$max_binary_mb" "$strict_budget" || return 1
+    fi
 
     local has_flpk=0
     local packed_flpk="${out_dir}/${pack_output_name}"
@@ -2954,52 +3056,21 @@ cmd_gameplay_so() {
     [[ "$toml_werror" == "false" ]] && eff_werror="0"
     [[ "$toml_det_fp" == "false" ]] && eff_det_fp="0"
 
-    local fp_args=()
-    if [[ "$eff_det_fp" != "0" ]]; then
-        fp_args=("--fp-mode" "contract=off")
-    fi
-    local werror_args=()
-    if [[ "$eff_werror" != "0" ]]; then
-        werror_args=("--Werror")
-    fi
-    local inc_args=()
-    if [[ "$(_flint_effective_use_mojopkg)" == "1" ]]; then
-        inc_args+=("-I" "${ROOT}/build/pkgs")
-    fi
-    inc_args+=("-I" "${ROOT}/src")
-    if [[ -d "${CALLER_PWD}/src" ]]; then
-        inc_args+=("-I" "${CALLER_PWD}/src")
-    fi
-    local pkg_dir
-    for pkg_dir in "${CALLER_PWD}/.flint/packages" "${ROOT}/.flint/packages"; do
-        [[ -d "$pkg_dir" ]] && inc_args+=("-I" "$pkg_dir")
-    done
-
     resolve_mojo
     write_build_stamp "$MOJO_BIN"
 
-    local out_dir tmp_base tmp_so
-    out_dir="$(dirname "$out_so")"
-    mkdir -p "$out_dir"
-    tmp_base="$(mktemp "${out_dir}/.$(basename "$out_so").tmp.XXXXXX")"
-    tmp_so="${tmp_base}.so"
-    rm -f "$tmp_base"
+    local gp_extra_inc=""
+    if [[ -d "${CALLER_PWD}/src" ]]; then
+        gp_extra_inc="${CALLER_PWD}/src"
+    fi
 
     echo "[Flint] Building gameplay plugin ${gp_entry} -> ${out_so} (${opt}) ..."
-    local debug_args=()
-    [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || debug_args=(-g1)
-    local linker_args=()
-    if [[ "${FLINT_GC_SECTIONS:-1}" == "1" ]]; then
-        linker_args+=("-Xlinker" "$(_flint_gc_linker_flag)")
-    fi
-    if ! "$MOJO_BIN" build "$src_path" "${debug_args[@]}" --emit shared-lib -o "$tmp_so" "${inc_args[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}" "${linker_args[@]}"; then
-        rm -f "$tmp_so"
+    if ! FLINT_WERROR="$eff_werror" FLINT_DETERMINISTIC_FP="$eff_det_fp" \
+        compile_mojo --shared --no-fresh "$src_path" "$out_so" "$opt" "$gp_extra_inc"; then
         echo "[Flint] ERROR: Failed to build gameplay plugin shared library." >&2
         return 1
     fi
 
-    chmod 0755 "$tmp_so"
-    mv -f "$tmp_so" "$out_so"
     echo "[Flint] Gameplay plugin built: ${out_so}"
 }
 
@@ -3521,24 +3592,13 @@ cmd_sketch() {
             rm -f "$next_so"
             return 1
         fi
-        local sketch_inc=("-I" "$wrap_dir/modules")
-        if [[ "$(_flint_effective_use_mojopkg)" == "1" ]]; then
-            sketch_inc+=("-I" "${ROOT}/build/pkgs")
-        fi
-        sketch_inc+=("-I" "${ROOT}/src" "-I" "$art_dir")
-        local sketch_linker=()
-        if [[ "${FLINT_GC_SECTIONS:-1}" == "1" ]]; then
-            sketch_linker+=("-Xlinker" "$(_flint_gc_linker_flag)")
-        fi
-        if ! "$MOJO_BIN" build "$wrap_src" "${debug_args[@]}" --emit shared-lib -o "$next_so" \
-            "${sketch_inc[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}" "${sketch_linker[@]}" \
-            2>"$diag_log"; then
+        if ! compile_mojo --shared --no-fresh --diag-log "$diag_log" --pre-inc "$wrap_dir/modules" \
+            "$wrap_src" "$next_so" "$opt" "$art_dir"; then
             _flint_sketch_emit_diag "$diag_log" "$wrap_src" "$art_abs" "${wrap_dir}/modules" "$art_dir"
             rm -f "$next_so"
             return 1
         fi
         _flint_sketch_emit_diag "$diag_log" "$wrap_src" "$art_abs" "${wrap_dir}/modules" "$art_dir"
-        chmod 0755 "$next_so"
         mv -f "$next_so" "$so_path"
         return 0
     }
@@ -3804,11 +3864,20 @@ cmd_clean() {
     echo "[Flint Clean] Removed ${#targets[@]} stale build artifact(s) under build/."
 }
 
+if [[ "${FLINT_LIB_ONLY:-0}" == "1" ]]; then
+    return 0 2>/dev/null || exit 0
+fi
+
 subcmd="${1:-help}"
 shift || true
 case "$subcmd" in
     sync)      cmd_sync "$@" ;;
     build)     cmd_build "$@" ;;
+    compile-one)
+        resolve_mojo
+        write_build_stamp "$MOJO_BIN"
+        compile_mojo "$@"
+        ;;
     pkg-cache) cmd_pkg_cache "$@" ;;
     clean)     cmd_clean "$@" ;;
     run)     cmd_run "$@" ;;

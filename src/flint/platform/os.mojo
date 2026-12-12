@@ -538,6 +538,70 @@ def open_read(path: String) -> Int:
     return open_path_fd(path, Int32(0))
 
 
+def os_open_read(path: String) -> Int:
+    """Cross-OS read-only file open (`CreateFileW` + `_open_osfhandle` on Windows, `openat` on POSIX)."""
+    return open_read(path)
+
+
+def os_pread(fd: Int, dst_ptr: Int, count: Int, offset: Int) -> Int:
+    """Cross-OS positional read of up to `count` bytes from `fd` at byte `offset` into `dst_ptr`.
+    Returns bytes read (`>= 0`), or `-1` on error."""
+    if fd < 0 or dst_ptr == 0 or count < 0 or offset < 0:
+        return -1
+    if count == 0:
+        return 0
+    comptime if _IS_WINDOWS:
+        var h_raw = external_call["_get_osfhandle", Int](Int32(fd))
+        if h_raw == -1 or h_raw == 0:
+            return -1
+        var h = UInt64(h_raw)
+        var k32 = dl_open("kernel32.dll")
+        if k32 == 0:
+            return -1
+        var fn_read = dl_sym(k32, "ReadFile")
+        if fn_read == 0:
+            _ = dl_close(k32)
+            return -1
+        comptime ReadFileFn = def(UInt64, Int, UInt32, Int, Int) thin abi("C") -> Int32
+        var done = 0
+        while done < count:
+            var chunk = min(count - done, 0x40000000)
+            var got = UInt32(0)
+            # Win64 OVERLAPPED (32 bytes): Offset @ +16, OffsetHigh @ +20, hEvent @ +24
+            var ov = List[UInt8](length=32, fill=0)
+            var cur_off = UInt64(offset + done)
+            _os_put32(ov, 16, UInt32(cur_off & 0xFFFFFFFF))
+            _os_put32(ov, 20, UInt32((cur_off >> 32) & 0xFFFFFFFF))
+            var ok = Pointer(to=fn_read).unsafe_bitcast[ReadFileFn]()[unsafe_offset=0](
+                h, dst_ptr + done, UInt32(chunk), Int(Pointer(to=got)), Int(ov.unsafe_ptr())
+            ) != Int32(0)
+            _ = ov^
+            if not ok:
+                _ = dl_close(k32)
+                return done if done > 0 else -1
+            if got == UInt32(0):
+                break
+            done += Int(got)
+        _ = dl_close(k32)
+        return done
+    else:
+        var done = 0
+        while done < count:
+            var got = Int(
+                external_call["pread", Int64](
+                    Int32(fd), dst_ptr + done, Int64(count - done), Int64(offset + done)
+                )
+            )
+            if got < 0 and last_errno() == EINTR:
+                continue
+            if got < 0:
+                return done if done > 0 else -1
+            if got == 0:
+                break
+            done += got
+        return done
+
+
 def open_write(path: String) -> Int:
     return open_path_fd(path, Int32(1 | 64 | 512), 438)
 
@@ -1409,6 +1473,56 @@ def list_directory(path: String) -> List[String]:
             names[j - 1] = t
             j -= 1
     return names^
+
+
+struct OsDirStream(Movable):
+    """Cross-OS directory enumeration handle eliminating direct POSIX `opendir`/`readdir` calls."""
+    var valid: Bool
+    var entries: List[String]
+    var cursor: Int
+
+    def __init__(out self):
+        self.valid = False
+        self.entries = List[String]()
+        self.cursor = 0
+
+    def __init__(out self, valid: Bool, var entries: List[String]):
+        self.valid = valid
+        self.entries = entries^
+        self.cursor = 0
+
+    def __moveinit__(out self, deinit existing: Self):
+        self.valid = existing.valid
+        self.entries = existing.entries^
+        self.cursor = existing.cursor
+        existing.valid = False
+        existing.cursor = 0
+
+    def is_open(self) -> Bool:
+        return self.valid
+
+    def remaining(self) -> Int:
+        return max(0, len(self.entries) - self.cursor) if self.valid else 0
+
+    def next_name(mut self) -> Tuple[Bool, String]:
+        if not self.valid or self.cursor >= len(self.entries):
+            return (False, String())
+        var name = self.entries[self.cursor]
+        self.cursor += 1
+        return (True, name)
+
+    def close(mut self):
+        self.valid = False
+        self.entries.clear()
+        self.cursor = 0
+
+
+def os_opendir(path: String) -> OsDirStream:
+    """Cross-OS directory open returning a sorted `OsDirStream` (`FindFirstFileW` on Win32, `opendir` on POSIX)."""
+    if path.byte_length() == 0 or not is_directory(path, follow_symlinks=True):
+        return OsDirStream()
+    var entries = list_directory(path)
+    return OsDirStream(True, entries^)
 
 
 def read_at(path: String, offset: Int, count: Int) -> List[UInt8]:

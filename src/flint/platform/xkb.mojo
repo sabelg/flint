@@ -17,6 +17,8 @@ comptime XKB_MOD_LOCK: Int = 2
 comptime XKB_MOD_CONTROL: Int = 4
 comptime XKB_MOD_MOD1: Int = 8
 comptime XKB_MOD_MOD2: Int = 16
+comptime XKB_MOD_MOD3: Int = 32
+comptime XKB_MOD_MOD4: Int = 64
 comptime XKB_MOD_MOD5: Int = 128
 
 comptime XKB_TYPE_ONE_LEVEL: Int = 1
@@ -27,6 +29,101 @@ comptime XKB_TYPE_FOUR_LEVEL_ALPHABETIC: Int = 5
 comptime XKB_TYPE_FOUR_LEVEL_SEMIALPHABETIC: Int = 6
 comptime XKB_TYPE_KEYPAD: Int = 7
 comptime XKB_TYPE_FOUR_LEVEL_PLUS_LOCK: Int = 8
+comptime XKB_PARSED_TYPE_BASE: Int = 100
+
+
+def _real_mod_name_to_bit(name: String) -> Int:
+    if name == "Shift" or name == "shift":
+        return XKB_MOD_SHIFT
+    if name == "Lock" or name == "lock" or name == "CapsLock":
+        return XKB_MOD_LOCK
+    if name == "Control" or name == "control" or name == "Ctrl":
+        return XKB_MOD_CONTROL
+    if name == "Mod1" or name == "mod1":
+        return XKB_MOD_MOD1
+    if name == "Mod2" or name == "mod2":
+        return XKB_MOD_MOD2
+    if name == "Mod3" or name == "mod3":
+        return XKB_MOD_MOD3
+    if name == "Mod4" or name == "mod4":
+        return XKB_MOD_MOD4
+    if name == "Mod5" or name == "mod5":
+        return XKB_MOD_MOD5
+    return 0
+
+
+def _parse_level_token(tok: String) -> Int:
+    """Parses `Level1`..`Level8` (or `1`..`8`) into 0-based level index, or -1."""
+    if tok.byte_length() >= 6 and (tok.startswith("Level") or tok.startswith("level")):
+        var lv = _parse_dec_or_hex(String(tok[byte=5:]))
+        if lv >= 1 and lv <= MAX_XKB_LEVELS:
+            return lv - 1
+    var raw = _parse_dec_or_hex(tok)
+    if raw >= 1 and raw <= MAX_XKB_LEVELS:
+        return raw - 1
+    return -1
+
+
+def _unquote_xkb_str(tok: String) -> String:
+    if tok.byte_length() >= 2 and tok.startswith('"'):
+        return String(tok[byte=1 : tok.byte_length() - 1])
+    return tok
+
+
+struct XkbKeyTypeDef(Copyable, Movable):
+    """Parsed `xkb_types` entry (`modifiers = ...; map[mods] = LevelN;`) resolved against `modifier_map`."""
+    var name: String
+    var mod_tokens: List[String]
+    var map_token_lists: List[List[String]]
+    var map_levels: List[Int]
+    var mod_mask: Int
+    var map_mods: List[Int]
+
+    def __init__(out self, name: String = ""):
+        self.name = name
+        self.mod_tokens = List[String]()
+        self.map_token_lists = List[List[String]]()
+        self.map_levels = List[Int]()
+        self.mod_mask = 0
+        self.map_mods = List[Int]()
+
+    def resolve_masks(mut self, vmod_masks: Dict[String, Int]):
+        var mask = 0
+        for i in range(len(self.mod_tokens)):
+            var tok = self.mod_tokens[i]
+            var bit = _real_mod_name_to_bit(tok)
+            if bit != 0:
+                mask |= bit
+            elif tok in vmod_masks:
+                try:
+                    mask |= vmod_masks[tok]
+                except:
+                    pass
+        self.mod_mask = mask
+        self.map_mods.clear()
+        for m in range(len(self.map_token_lists)):
+            var mm = 0
+            ref toks = self.map_token_lists[m]
+            for k in range(len(toks)):
+                var t = toks[k]
+                if t == "None" or t == "none":
+                    continue
+                var b = _real_mod_name_to_bit(t)
+                if b != 0:
+                    mm |= b
+                elif t in vmod_masks:
+                    try:
+                        mm |= vmod_masks[t]
+                    except:
+                        pass
+            self.map_mods.append(mm & mask)
+
+    def lookup_level(self, mods_eff: Int) -> Int:
+        var relevant = mods_eff & self.mod_mask
+        for i in range(len(self.map_mods)):
+            if self.map_mods[i] == relevant:
+                return self.map_levels[i]
+        return 0
 
 
 def _hex_val(b: UInt8) -> Int:
@@ -966,10 +1063,10 @@ def _tokenize_xkb(text: String) -> List[String]:
                 i += 1
             tokens.append(String(text[byte=start:i]))
             continue
-        # Single-char punctuation: { } [ ] ( ) = , ; .
+        # Single-char punctuation: { } [ ] ( ) = , ; . +
         if (
             b == 123 or b == 125 or b == 91 or b == 93
-            or b == 40 or b == 41 or b == 61 or b == 44 or b == 59 or b == 46
+            or b == 40 or b == 41 or b == 61 or b == 44 or b == 59 or b == 46 or b == 43
         ):
             tokens.append(String(text[byte=i : i + 1]))
             i += 1
@@ -981,7 +1078,7 @@ def _tokenize_xkb(text: String) -> List[String]:
             if (
                 c == 32 or c == 9 or c == 10 or c == 13
                 or c == 123 or c == 125 or c == 91 or c == 93
-                or c == 40 or c == 41 or c == 61 or c == 44 or c == 59 or c == 46
+                or c == 40 or c == 41 or c == 61 or c == 44 or c == 59 or c == 46 or c == 43
                 or c == 60 or c == 34 or c == 47
             ):
                 break
@@ -1003,6 +1100,12 @@ struct XkbKeymap(Movable):
     var active_group: Int
     var has_parsed_keymap: Bool
     var compose: XkbComposeState
+    var type_defs: List[XkbKeyTypeDef]
+    var type_name_to_idx: Dict[String, Int]
+    var vmod_masks: Dict[String, Int]
+    var numlock_mask: Int
+    var level3_mask: Int
+    var level5_mask: Int
 
     def __init__(out self):
         self.syms = List[Int](length=MAX_EVDEV_KEYS * MAX_XKB_GROUPS * MAX_XKB_LEVELS, fill=0)
@@ -1016,6 +1119,12 @@ struct XkbKeymap(Movable):
         self.active_group = 0
         self.has_parsed_keymap = False
         self.compose = XkbComposeState()
+        self.type_defs = List[XkbKeyTypeDef]()
+        self.type_name_to_idx = Dict[String, Int]()
+        self.vmod_masks = Dict[String, Int]()
+        self.numlock_mask = XKB_MOD_MOD2
+        self.level3_mask = XKB_MOD_MOD5
+        self.level5_mask = 0
         self.reset_us_fallback()
 
     def __moveinit__(out self, deinit existing: Self):
@@ -1030,6 +1139,12 @@ struct XkbKeymap(Movable):
         self.active_group = existing.active_group
         self.has_parsed_keymap = existing.has_parsed_keymap
         self.compose = existing.compose^
+        self.type_defs = existing.type_defs^
+        self.type_name_to_idx = existing.type_name_to_idx^
+        self.vmod_masks = existing.vmod_masks^
+        self.numlock_mask = existing.numlock_mask
+        self.level3_mask = existing.level3_mask
+        self.level5_mask = existing.level5_mask
 
     def _clear_tables(mut self):
         for i in range(len(self.syms)):
@@ -1041,6 +1156,12 @@ struct XkbKeymap(Movable):
         for i in range(len(self.group_counts)):
             self.group_counts[i] = 0
         self.compose.reset()
+        self.type_defs.clear()
+        self.type_name_to_idx = Dict[String, Int]()
+        self.vmod_masks = Dict[String, Int]()
+        self.numlock_mask = XKB_MOD_MOD2
+        self.level3_mask = XKB_MOD_MOD5
+        self.level5_mask = 0
 
     def _clear_key(mut self, evdev: Int):
         if evdev < 0 or evdev >= MAX_EVDEV_KEYS:
@@ -1129,8 +1250,46 @@ struct XkbKeymap(Movable):
         self.mods_locked = locked
         self.active_group = max(0, group)
 
+    def _type_id_to_name(self, tid: Int) -> String:
+        if tid == XKB_TYPE_ONE_LEVEL:
+            return "ONE_LEVEL"
+        if tid == XKB_TYPE_TWO_LEVEL:
+            return "TWO_LEVEL"
+        if tid == XKB_TYPE_ALPHABETIC:
+            return "ALPHABETIC"
+        if tid == XKB_TYPE_FOUR_LEVEL:
+            return "FOUR_LEVEL"
+        if tid == XKB_TYPE_FOUR_LEVEL_ALPHABETIC:
+            return "FOUR_LEVEL_ALPHABETIC"
+        if tid == XKB_TYPE_FOUR_LEVEL_SEMIALPHABETIC:
+            return "FOUR_LEVEL_SEMIALPHABETIC"
+        if tid == XKB_TYPE_KEYPAD:
+            return "KEYPAD"
+        if tid == XKB_TYPE_FOUR_LEVEL_PLUS_LOCK:
+            return "FOUR_LEVEL_PLUS_LOCK"
+        return String()
+
+    def _resolve_type_id_for_name(self, type_name: String) -> Int:
+        if type_name in self.type_name_to_idx:
+            try:
+                return XKB_PARSED_TYPE_BASE + self.type_name_to_idx[type_name]
+            except:
+                pass
+        return _type_name_to_id(type_name)
+
+    def vmod_mask(self, name: String) -> Int:
+        """Returns the resolved real modifier bitmask for virtual modifier `name`, or 0 if unbound."""
+        if name in self.vmod_masks:
+            try:
+                return self.vmod_masks[name]
+            except:
+                return 0
+        return 0
+
     def parse(mut self, text: String) -> Bool:
-        """Parses an XKB text v1 keymap (`xkb_keycodes` + `xkb_symbols`). Returns True if keys were parsed."""
+        """Parses an XKB text v1 keymap (`xkb_keycodes`, `xkb_types`, `xkb_compat`, `xkb_symbols`).
+        Resolves `virtual_modifiers` + `modifier_map` into real modifier bitmasks and builds per-type
+        `map[mods] = LevelN` lookup tables. Returns True if keys were parsed."""
         self.reset_us_fallback()
         var tokens = _tokenize_xkb(text)
         var n = len(tokens)
@@ -1140,6 +1299,27 @@ struct XkbKeymap(Movable):
         var keyname_to_evdev = Dict[String, Int]()
         var alias_src = List[String]()
         var alias_dst = List[String]()
+        var alias_resolved = Dict[String, String]()
+        var explicit_vmod_masks = Dict[String, Int]()
+        var declared_vmods = List[String]()
+        var compat_sym_to_vmod = Dict[String, String]()
+        compat_sym_to_vmod["Num_Lock"] = "NumLock"
+        compat_sym_to_vmod["ISO_Level3_Shift"] = "LevelThree"
+        compat_sym_to_vmod["Mode_switch"] = "AltGr"
+        compat_sym_to_vmod["ISO_Level5_Shift"] = "LevelFive"
+        compat_sym_to_vmod["Alt_L"] = "Alt"
+        compat_sym_to_vmod["Alt_R"] = "Alt"
+        compat_sym_to_vmod["Meta_L"] = "Meta"
+        compat_sym_to_vmod["Meta_R"] = "Meta"
+        compat_sym_to_vmod["Super_L"] = "Super"
+        compat_sym_to_vmod["Super_R"] = "Super"
+        compat_sym_to_vmod["Hyper_L"] = "Hyper"
+        compat_sym_to_vmod["Hyper_R"] = "Hyper"
+        compat_sym_to_vmod["Scroll_Lock"] = "ScrollLock"
+        var key_to_vmod = Dict[String, String]()
+        var modmap_bits = List[Int]()
+        var modmap_items = List[String]()
+
         var section = String("")
         var brace_depth = 0
         var parsed_symbols_count = 0
@@ -1165,6 +1345,7 @@ struct XkbKeymap(Movable):
                 if tok == "alias" and i + 3 < n and tokens[i + 2] == "=":
                     alias_src.append(tokens[i + 1])
                     alias_dst.append(tokens[i + 3])
+                    alias_resolved[tokens[i + 1]] = tokens[i + 3]
                     i += 4
                     continue
                 if tok.startswith("<") and i + 2 < n and tokens[i + 1] == "=":
@@ -1173,6 +1354,116 @@ struct XkbKeymap(Movable):
                         keyname_to_evdev[tok] = code - 8
                     i += 3
                     continue
+            elif section == "xkb_types":
+                if tok == "virtual_modifiers":
+                    var j = i + 1
+                    while j < n and tokens[j] != ";" and tokens[j] != "}":
+                        var vm = tokens[j]
+                        if vm == ",":
+                            j += 1
+                            continue
+                        declared_vmods.append(vm)
+                        if j + 2 < n and tokens[j + 1] == "=":
+                            var rmask = 0
+                            var k = j + 2
+                            while k < n and tokens[k] != "," and tokens[k] != ";" and tokens[k] != "}":
+                                if tokens[k] != "+":
+                                    rmask |= _real_mod_name_to_bit(tokens[k])
+                                k += 1
+                            if rmask != 0:
+                                explicit_vmod_masks[vm] = rmask
+                            j = k
+                            continue
+                        j += 1
+                    if j < n and tokens[j] == ";":
+                        j += 1
+                    i = j
+                    continue
+                if tok == "type" and i + 2 < n and tokens[i + 2] == "{":
+                    var tname = _unquote_xkb_str(tokens[i + 1])
+                    var tdef = XkbKeyTypeDef(tname)
+                    var j = i + 3
+                    while j < n and tokens[j] != "}":
+                        var sub = tokens[j]
+                        if sub == ";" or sub == ",":
+                            j += 1
+                            continue
+                        if sub == "modifiers" and j + 1 < n and tokens[j + 1] == "=":
+                            var k = j + 2
+                            while k < n and tokens[k] != ";" and tokens[k] != "}":
+                                if tokens[k] != "+" and tokens[k] != "None" and tokens[k] != "none":
+                                    tdef.mod_tokens.append(tokens[k])
+                                k += 1
+                            if k < n and tokens[k] == ";":
+                                k += 1
+                            j = k
+                            continue
+                        if sub == "map" and j + 1 < n and tokens[j + 1] == "[":
+                            var k = j + 2
+                            var mtoks = List[String]()
+                            while k < n and tokens[k] != "]" and tokens[k] != "}":
+                                if tokens[k] != "+":
+                                    mtoks.append(tokens[k])
+                                k += 1
+                            if k < n and tokens[k] == "]":
+                                k += 1
+                            if k + 1 < n and tokens[k] == "=":
+                                var lvl = _parse_level_token(tokens[k + 1])
+                                if lvl >= 0:
+                                    tdef.map_token_lists.append(mtoks^)
+                                    tdef.map_levels.append(lvl)
+                                k += 2
+                            while k < n and tokens[k] != ";" and tokens[k] != "}":
+                                k += 1
+                            if k < n and tokens[k] == ";":
+                                k += 1
+                            j = k
+                            continue
+                        # Skip level_name[...] / preserve[...] statements until ';' or '}'
+                        while j < n and tokens[j] != ";" and tokens[j] != "}":
+                            j += 1
+                        if j < n and tokens[j] == ";":
+                            j += 1
+                    if j < n and tokens[j] == "}":
+                        j += 1
+                    if tname.byte_length() > 0:
+                        if tname in self.type_name_to_idx:
+                            try:
+                                var existing_idx = self.type_name_to_idx[tname]
+                                self.type_defs[existing_idx] = tdef^
+                            except:
+                                pass
+                        else:
+                            var new_idx = len(self.type_defs)
+                            self.type_defs.append(tdef^)
+                            self.type_name_to_idx[tname] = new_idx
+                    i = j
+                    continue
+            elif section == "xkb_compat":
+                if tok == "interpret" and i + 1 < n:
+                    var sym_name = tokens[i + 1]
+                    var j = i + 2
+                    while j < n and tokens[j] != "{" and tokens[j] != ";":
+                        j += 1
+                    if j < n and tokens[j] == "{":
+                        j += 1
+                        var inner = 1
+                        while j < n and inner > 0:
+                            if tokens[j] == "{":
+                                inner += 1
+                            elif tokens[j] == "}":
+                                inner -= 1
+                            elif (
+                                inner == 1
+                                and (tokens[j] == "virtualModifier" or tokens[j] == "virtualMod")
+                                and j + 2 < n
+                                and tokens[j + 1] == "="
+                            ):
+                                compat_sym_to_vmod[sym_name] = tokens[j + 2]
+                                j += 2
+                            j += 1
+                        i = j
+                        continue
             elif section == "xkb_symbols":
                 # Resolve aliases (including chained forward aliases) once we enter xkb_symbols
                 if len(alias_src) > 0:
@@ -1193,6 +1484,19 @@ struct XkbKeymap(Movable):
                     alias_src.clear()
                     alias_dst.clear()
 
+                if tok == "modifier_map" and i + 2 < n and tokens[i + 2] == "{":
+                    var mbit = _real_mod_name_to_bit(tokens[i + 1])
+                    var j = i + 3
+                    while j < n and tokens[j] != "}":
+                        if tokens[j] != "," and mbit != 0:
+                            modmap_bits.append(mbit)
+                            modmap_items.append(tokens[j])
+                        j += 1
+                    if j < n and tokens[j] == "}":
+                        j += 1
+                    i = j
+                    continue
+
                 if tok == "key" and i + 2 < n and tokens[i + 1].startswith("<") and tokens[i + 2] == "{":
                     var kname = tokens[i + 1]
                     var evdev = -1
@@ -1211,6 +1515,11 @@ struct XkbKeymap(Movable):
                             at_stmt_start = True
                             j += 1
                             continue
+                        if (sub == "vmods" or sub == "virtualMods" or sub == "virtualModifiers") and j + 2 < n and tokens[j + 1] == "=":
+                            key_to_vmod[kname] = tokens[j + 2]
+                            at_stmt_start = False
+                            j += 3
+                            continue
                         if sub == "type":
                             var grp = 0
                             var k = j + 1
@@ -1220,11 +1529,8 @@ struct XkbKeymap(Movable):
                                     grp = parsed_grp
                                 k += 3
                             if k + 1 < n and tokens[k] == "=":
-                                var t_str = tokens[k + 1]
-                                if t_str.byte_length() >= 2 and t_str.startswith('"'):
-                                    var unquoted = String(t_str[byte=1 : t_str.byte_length() - 1])
-                                    t_str = unquoted
-                                var tid = _type_name_to_id(t_str)
+                                var t_str = _unquote_xkb_str(tokens[k + 1])
+                                var tid = self._resolve_type_id_for_name(t_str)
                                 if tid != 0:
                                     explicit_types[grp] = tid
                                 at_stmt_start = False
@@ -1247,13 +1553,21 @@ struct XkbKeymap(Movable):
                                 k += 1
                                 var lvls = List[Int]()
                                 var dead_lvls = List[Int]()
+                                var first_sym_name = String()
                                 while k < n and tokens[k] != "]" and tokens[k] != "}":
                                     if tokens[k] != ",":
+                                        if first_sym_name.byte_length() == 0:
+                                            first_sym_name = tokens[k]
                                         lvls.append(xkb_keysym_name_to_codepoint(tokens[k]))
                                         dead_lvls.append(xkb_dead_keysym_id(tokens[k]))
                                     k += 1
                                 if k < n and tokens[k] == "]":
                                     k += 1
+                                if first_sym_name.byte_length() > 0 and (first_sym_name in compat_sym_to_vmod) and (kname not in key_to_vmod):
+                                    try:
+                                        key_to_vmod[kname] = compat_sym_to_vmod[first_sym_name]
+                                    except:
+                                        pass
                                 if evdev >= 0 and evdev < MAX_EVDEV_KEYS and len(lvls) > 0:
                                     if not cleared_key:
                                         self._clear_key(evdev)
@@ -1266,7 +1580,10 @@ struct XkbKeymap(Movable):
                                     self.level_counts[evdev * MAX_XKB_GROUPS + grp] = cnt
                                     var tid = explicit_types[grp]
                                     if tid == 0:
-                                        tid = _infer_key_type(lvls)
+                                        var inferred = _infer_key_type(lvls)
+                                        var inf_name = self._type_id_to_name(inferred)
+                                        var parsed_tid = self._resolve_type_id_for_name(inf_name) if inf_name.byte_length() > 0 else 0
+                                        tid = parsed_tid if parsed_tid != 0 else inferred
                                     self.key_types[evdev * MAX_XKB_GROUPS + grp] = tid
                                     if grp + 1 > self.group_counts[evdev]:
                                         self.group_counts[evdev] = grp + 1
@@ -1274,7 +1591,7 @@ struct XkbKeymap(Movable):
                                 at_stmt_start = was_bare
                                 j = k
                                 continue
-                        # Skip unknown attribute statements (e.g. actions[Group1]=[...], vmods=..., overlay...)
+                        # Skip unknown attribute statements (e.g. actions[Group1]=[...], overlay...)
                         at_stmt_start = False
                         var bracket_depth = 0
                         var paren_depth = 0
@@ -1317,6 +1634,77 @@ struct XkbKeymap(Movable):
                     continue
             i += 1
 
+        # Resolve virtual modifiers from explicit `virtual_modifiers X = ModY` and `modifier_map`
+        self.vmod_masks = Dict[String, Int]()
+        for dv_i in range(len(declared_vmods)):
+            var vm_name = declared_vmods[dv_i]
+            if vm_name in explicit_vmod_masks:
+                try:
+                    self.vmod_masks[vm_name] = explicit_vmod_masks[vm_name]
+                except:
+                    pass
+        for mm_i in range(len(modmap_items)):
+            var mbit = modmap_bits[mm_i]
+            var item = modmap_items[mm_i]
+            var resolved_vmod = String()
+            if item in key_to_vmod:
+                try:
+                    resolved_vmod = key_to_vmod[item]
+                except:
+                    pass
+            elif item in alias_resolved:
+                try:
+                    var dst_k = alias_resolved[item]
+                    if dst_k in key_to_vmod:
+                        resolved_vmod = key_to_vmod[dst_k]
+                except:
+                    pass
+            elif item in compat_sym_to_vmod:
+                try:
+                    resolved_vmod = compat_sym_to_vmod[item]
+                except:
+                    pass
+            if resolved_vmod.byte_length() == 0:
+                if item == "<LVL3>":
+                    resolved_vmod = "LevelThree"
+                elif item == "<MDSW>":
+                    resolved_vmod = "AltGr"
+                elif item == "<NMLK>":
+                    resolved_vmod = "NumLock"
+                elif item == "<LVL5>":
+                    resolved_vmod = "LevelFive"
+                elif item == "<LALT>" or item == "<RALT>" or item == "<ALT>":
+                    resolved_vmod = "Alt"
+                elif item == "<LWIN>" or item == "<RWIN>" or item == "<SUPR>":
+                    resolved_vmod = "Super"
+            if resolved_vmod.byte_length() > 0:
+                var prev = 0
+                if resolved_vmod in self.vmod_masks:
+                    try:
+                        prev = self.vmod_masks[resolved_vmod]
+                    except:
+                        prev = 0
+                self.vmod_masks[resolved_vmod] = prev | mbit
+
+        # Standard XKB fallback masks ONLY for virtual modifiers never bound by `modifier_map`
+        if "NumLock" not in self.vmod_masks:
+            self.vmod_masks["NumLock"] = XKB_MOD_MOD2
+        if "LevelThree" not in self.vmod_masks:
+            self.vmod_masks["LevelThree"] = XKB_MOD_MOD5
+        if "AltGr" not in self.vmod_masks:
+            self.vmod_masks["AltGr"] = self.vmod_mask("LevelThree")
+        if "Alt" not in self.vmod_masks:
+            self.vmod_masks["Alt"] = XKB_MOD_MOD1
+        if "Super" not in self.vmod_masks:
+            self.vmod_masks["Super"] = XKB_MOD_MOD4
+
+        self.numlock_mask = self.vmod_mask("NumLock")
+        self.level3_mask = self.vmod_mask("LevelThree") | self.vmod_mask("AltGr")
+        self.level5_mask = self.vmod_mask("LevelFive")
+
+        for ti in range(len(self.type_defs)):
+            self.type_defs[ti].resolve_masks(self.vmod_masks)
+
         if parsed_symbols_count > 0:
             self.has_parsed_keymap = True
         return self.has_parsed_keymap
@@ -1325,9 +1713,6 @@ struct XkbKeymap(Movable):
         if evdev_code < 0 or evdev_code >= MAX_EVDEV_KEYS:
             return -1
         var mods_active = self.mods_depressed | self.mods_latched
-        # Suppress printable UTF-8 text while Control or Alt (Mod1) is held
-        if (mods_active & (XKB_MOD_CONTROL | XKB_MOD_MOD1)) != 0:
-            return -1
         var n_groups = self.group_counts[evdev_code]
         if n_groups <= 0:
             return -1
@@ -1344,35 +1729,47 @@ struct XkbKeymap(Movable):
 
         var mods_eff = mods_active | self.mods_locked
         var shift = (mods_eff & XKB_MOD_SHIFT) != 0
-        var caps = (self.mods_locked & XKB_MOD_LOCK) != 0
-        var numlock = (mods_eff & XKB_MOD_MOD2) != 0
-        var altgr = (mods_eff & XKB_MOD_MOD5) != 0
-
         var level = 0
-        if ktype == XKB_TYPE_ONE_LEVEL:
-            level = 0
-        elif ktype == XKB_TYPE_TWO_LEVEL:
-            level = 1 if shift else 0
-        elif ktype == XKB_TYPE_ALPHABETIC:
-            level = 1 if (shift != caps) else 0
-        elif ktype == XKB_TYPE_KEYPAD:
-            level = 1 if (numlock != shift) else 0
-        elif ktype == XKB_TYPE_FOUR_LEVEL:
-            level = (2 if altgr else 0) + (1 if shift else 0)
-        elif ktype == XKB_TYPE_FOUR_LEVEL_ALPHABETIC:
-            level = (2 if altgr else 0) + (1 if (shift != caps) else 0)
-        elif ktype == XKB_TYPE_FOUR_LEVEL_SEMIALPHABETIC:
-            if altgr:
-                level = 2 + (1 if shift else 0)
-            else:
-                level = 1 if (shift != caps) else 0
-        elif ktype == XKB_TYPE_FOUR_LEVEL_PLUS_LOCK:
-            if caps and not altgr and not shift and n_levels > 4:
-                level = 4
-            elif altgr:
-                level = 2 + (1 if shift else 0)
-            else:
+
+        if ktype >= XKB_PARSED_TYPE_BASE and (ktype - XKB_PARSED_TYPE_BASE) < len(self.type_defs):
+            ref td = self.type_defs[ktype - XKB_PARSED_TYPE_BASE]
+            # Suppress printable UTF-8 text while Control or Alt (Mod1) is held unless consumed by this key type
+            var unconsumed_shortcut_mods = (XKB_MOD_CONTROL | XKB_MOD_MOD1) & (~td.mod_mask)
+            if (mods_active & unconsumed_shortcut_mods) != 0:
+                return -1
+            level = td.lookup_level(mods_eff)
+        else:
+            # Suppress printable UTF-8 text while Control or Alt (Mod1) is held
+            if (mods_active & (XKB_MOD_CONTROL | XKB_MOD_MOD1)) != 0:
+                return -1
+            var caps = (self.mods_locked & XKB_MOD_LOCK) != 0
+            var numlock = (mods_eff & self.numlock_mask) != 0
+            var altgr = (mods_eff & self.level3_mask) != 0
+
+            if ktype == XKB_TYPE_ONE_LEVEL:
+                level = 0
+            elif ktype == XKB_TYPE_TWO_LEVEL:
                 level = 1 if shift else 0
+            elif ktype == XKB_TYPE_ALPHABETIC:
+                level = 1 if (shift != caps) else 0
+            elif ktype == XKB_TYPE_KEYPAD:
+                level = 1 if (numlock != shift) else 0
+            elif ktype == XKB_TYPE_FOUR_LEVEL:
+                level = (2 if altgr else 0) + (1 if shift else 0)
+            elif ktype == XKB_TYPE_FOUR_LEVEL_ALPHABETIC:
+                level = (2 if altgr else 0) + (1 if (shift != caps) else 0)
+            elif ktype == XKB_TYPE_FOUR_LEVEL_SEMIALPHABETIC:
+                if altgr:
+                    level = 2 + (1 if shift else 0)
+                else:
+                    level = 1 if (shift != caps) else 0
+            elif ktype == XKB_TYPE_FOUR_LEVEL_PLUS_LOCK:
+                if caps and not altgr and not shift and n_levels > 4:
+                    level = 4
+                elif altgr:
+                    level = 2 + (1 if shift else 0)
+                else:
+                    level = 1 if shift else 0
 
         if level >= n_levels:
             level = 1 if (shift and n_levels >= 2) else 0

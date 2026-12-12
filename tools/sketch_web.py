@@ -60,6 +60,7 @@ PUBLIC_RUNTIME_SYMBOLS = (
     "createFlintLights",
     "loadFlintRuntime",
     "loadFlintWorldRuntime",
+    "loadFlintWorldWorkerRuntime",
     "createFlintClips",
     "FlintSceneEdits",
 )
@@ -73,6 +74,7 @@ COMPAT_WINDOW_SYMBOLS = (
     "parseCubeLut3D",
     "createFlintWalkControls",
     "loadFlintWorldRuntime",
+    "loadFlintWorldWorkerRuntime",
     "flintAudioCamera",
     "FlintSceneEdits",
 )

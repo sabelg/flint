@@ -32,6 +32,7 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import abs, max, min
 from std.sys import argv
+from std.sys.info import CompilationTarget
 from flint.app.engine_app import STAGE_FIRST
 from flint.app.window_plugin import WindowStateResource
 from flint.assets.asset_plugin import SceneAssetResolver
@@ -65,6 +66,7 @@ from flint.platform.os import (
     install_quit_signal_handlers,
     is_directory,
     make_dirs,
+    os_sleep_ms,
     parent_directory,
     quit_signal_received,
     read_bytes,
@@ -105,6 +107,74 @@ from flint.ui.theme import (
     THEME_OKABE_ITO,
     THEME_PAPER_LIGHT,
 )
+
+
+def _attach_studio_window_surface(
+    mut win_res: WindowStateResource,
+    mut renderer: ScalableRenderer,
+    present_mode: UInt32 = PRESENT_FIFO,
+) -> Bool:
+    """Attaches `renderer` to the active platform window (Wayland/X11/KMS, Cocoa, or Win32)."""
+    var fb = win_res.framebuffer_size()
+    var sw = max(64, fb[0])
+    var sh = max(64, fb[1])
+    comptime if CompilationTarget.is_macos():
+        if len(win_res.macos_windows) == 0:
+            return False
+        if not renderer.uses_vulkan():
+            return renderer.surface.initialize_headless(sw, sh, present_mode=present_mode)
+        var ok = renderer.surface.initialize_macos(
+            win_res.macos_windows[0],
+            renderer.gpu_slot[0].vk,
+            width=sw,
+            height=sh,
+            present_mode=present_mode,
+        )
+        renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
+        renderer.gpu_slot[0].deferred_readback = not renderer.surface.is_zero_copy_gpu()
+        return ok
+    elif CompilationTarget.is_linux():
+        if len(win_res.windows) == 0:
+            return False
+        var ok = renderer.attach_window_surface(win_res.windows[0], present_mode=present_mode)
+        if renderer.uses_vulkan():
+            renderer.gpu_slot[0].deferred_readback = renderer.gpu_slot[0].vk.swapchain == 0
+        return ok
+    else:
+        if len(win_res.win32_windows) == 0:
+            return False
+        if not renderer.uses_vulkan():
+            return renderer.surface.initialize_headless(sw, sh, present_mode=present_mode)
+        var ok = renderer.surface.initialize_win32(
+            win_res.win32_windows[0],
+            renderer.gpu_slot[0].vk,
+            width=sw,
+            height=sh,
+            present_mode=present_mode,
+        )
+        renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
+        renderer.gpu_slot[0].deferred_readback = not renderer.surface.is_zero_copy_gpu()
+        return ok
+
+
+def _present_source_editor_cross_os(
+    mut studio: FlintStudioState,
+    mut win_res: WindowStateResource,
+    inp: InputState,
+) -> Bool:
+    """Dispatches `studio.source_editor.present` to the active OS `WindowBackend`."""
+    comptime if CompilationTarget.is_macos():
+        if len(win_res.macos_windows) > 0:
+            return studio.source_editor.present(win_res.macos_windows[0], inp, scene_hotkey=False)
+        return False
+    elif CompilationTarget.is_linux():
+        if len(win_res.windows) > 0:
+            return studio.source_editor.present(win_res.windows[0], inp, scene_hotkey=False)
+        return False
+    else:
+        if len(win_res.win32_windows) > 0:
+            return studio.source_editor.present(win_res.win32_windows[0], inp, scene_hotkey=False)
+        return False
 
 
 def _fill_instance_entity_maps(
@@ -786,18 +856,18 @@ def _run_studio() raises -> Int:
         studio.shutdown()
         return 0
 
-    # Interactive Window Mode via `WindowPlugin` + `ScalableRenderer`
+    # Interactive Window Mode via `WindowPlugin` + `ScalableRenderer` (Linux Wayland/X11/KMS, macOS Cocoa, Win32)
     var win_ok = False
     var win_opt = studio.app.resources.get_ptr_mut[WindowStateResource]()
-    if win_opt and win_opt.value()[unsafe_offset=0].initialized and len(win_opt.value()[unsafe_offset=0].windows) > 0:
+    if win_opt and win_opt.value()[unsafe_offset=0].initialized and win_opt.value()[unsafe_offset=0].has_native_window():
         var rend_i = studio.app.resources.get_ptr_mut[ScalableRenderer]()
         if rend_i:
             # FIFO: presents pace the loop to the display instead of rendering frames nobody sees.
-            _ = rend_i.value()[unsafe_offset=0].attach_window_surface(win_opt.value()[unsafe_offset=0].windows[0], present_mode=PRESENT_FIFO)
-            if rend_i.value()[unsafe_offset=0].uses_vulkan():
-                ref gpu = rend_i.value()[unsafe_offset=0].gpu_slot[0]
-                if gpu.vk.swapchain == 0:
-                    gpu.deferred_readback = True
+            _ = _attach_studio_window_surface(
+                win_opt.value()[unsafe_offset=0],
+                rend_i.value()[unsafe_offset=0],
+                present_mode=PRESENT_FIFO,
+            )
             # The window may not be the size Studio asked for (HiDPI, a tiling compositor): start at its
             # real framebuffer size, since no resize event will report the difference.
             out_w = max(64, win_opt.value()[unsafe_offset=0].width)
@@ -807,7 +877,7 @@ def _run_studio() raises -> Int:
             win_ok = True
 
     if not win_ok:
-        print("[Flint Studio] No Wayland/X11/KMS display detected. Use '--headless-smoke', '--shots', or '--gallery'.")
+        print("[Flint Studio] No native display (Wayland/X11/KMS/Cocoa/Win32) detected. Use '--headless-smoke', '--shots', or '--gallery'.")
         var rend_s = studio.app.resources.get_ptr_mut[ScalableRenderer]()
         if rend_s and rend_s.value()[unsafe_offset=0].uses_vulkan():
             picker.shutdown(rend_s.value()[unsafe_offset=0].gpu_slot[0])
@@ -882,10 +952,10 @@ def _run_studio() raises -> Int:
             var ide_live = studio.source_editor.pty.fd >= 0
             if studio.source_editor.visible:
                 studio.source_editor.visible = False
-                if resume_swapchain and len(win_res.windows) > 0:
+                if resume_swapchain and win_res.has_native_window():
                     var r_back = studio.app.resources.get_ptr_mut[ScalableRenderer]()
                     if r_back:
-                        _ = r_back.value()[unsafe_offset=0].attach_window_surface(win_res.windows[0], present_mode=PRESENT_FIFO)
+                        _ = _attach_studio_window_surface(win_res, r_back.value()[unsafe_offset=0], present_mode=PRESENT_FIFO)
                     resume_swapchain = False
             var hold = False
             if studio.dirty and not studio.quit_requested:
@@ -897,11 +967,7 @@ def _run_studio() raises -> Int:
                 ide_quit_warned = True
                 studio.push_toast("TurboMojo is still running and closes with Studio: save its buffers, then close again to quit.", 1, 8.0)
             if hold:
-                win_res.close_requested = False
-                if len(win_res.windows) > 0:
-                    win_res.windows[0].close_requested = False
-                    win_res.windows[0].x11.close_requested = False
-                    win_res.windows[0].kms.close_requested = False
+                win_res.clear_close_request()
             else:
                 break
         if studio.quit_requested:
@@ -933,8 +999,7 @@ def _run_studio() raises -> Int:
         if studio.source_editor.visible:
             # The TurboMojo terminal takes text (IME commits go to its PTY); the scene UI is not drawn.
             win_res.set_text_input(True, Float32(8.0), Float32(8.0), Float32(2.0), Float32(18.0))
-        ref window = win_res.windows[0]
-        if studio.source_editor.present(window, frame_input, scene_hotkey=False):
+        if _present_source_editor_cross_os(studio, win_res, frame_input):
             # Track held keys across the focus boundary so returning with Ctrl+F8
             # cannot trigger the scene's F8 binding again on the following frame.
             studio.input_map.update(frame_input, dt)
@@ -943,11 +1008,11 @@ def _run_studio() raises -> Int:
                 ref renderer = editor_renderer.value()[unsafe_offset=0]
                 if studio.source_editor.visible and renderer.surface.is_zero_copy_gpu():
                     # The text workspace presents a cached, pixel-aligned frame.
-                    _ = window.detach_vulkan(renderer.gpu_slot[0].vk)
+                    _ = win_res.detach_vulkan(renderer.gpu_slot[0].vk)
                     _ = renderer.surface.initialize_headless(out_w, out_h)
                     resume_swapchain = True
                 elif not studio.source_editor.visible and resume_swapchain:
-                    _ = renderer.attach_window_surface(window)
+                    _ = _attach_studio_window_surface(win_res, renderer, present_mode=PRESENT_FIFO)
                     resume_swapchain = False
                 _ = assets.tick(now)
                 var res_ed = studio.app.resources.get_ptr_mut[SceneAssetResolver]()
@@ -1159,12 +1224,12 @@ def _run_studio() raises -> Int:
                         studio.push_toast("The GPU device was lost; retrying every 2 s. Save your work (Ctrl+S).", 2, 10.0)
                     next_gpu_recovery_at = now + 2.0
             if r_dev.value()[unsafe_offset=0].gpu_slot[0].is_device_lost():
-                _ = external_call["usleep", Int32](UInt32(50000))
+                os_sleep_ms(50)
         # Clipboard: the OS selection feeds a paste; a copy or cut in a text field goes out to it.
         if studio.ui_ctx.wants_clipboard_paste(frame_input):
             var w_clip = studio.app.resources.get_ptr_mut[WindowStateResource]()
-            if w_clip and len(w_clip.value()[unsafe_offset=0].windows) > 0:
-                var os_text = w_clip.value()[unsafe_offset=0].windows[0].clipboard_get()
+            if w_clip and w_clip.value()[unsafe_offset=0].has_native_window():
+                var os_text = w_clip.value()[unsafe_offset=0].clipboard_get()
                 if os_text.byte_length() > 0:
                     studio.ui_ctx.set_clipboard(os_text)
         var r_mcp = studio.app.resources.get_ptr_mut[ScalableRenderer]()
@@ -1201,8 +1266,8 @@ def _run_studio() raises -> Int:
         if studio.ui_ctx.has_clipboard_out():
             var clip_out = studio.ui_ctx.take_clipboard_out()
             var w_cout = studio.app.resources.get_ptr_mut[WindowStateResource]()
-            if w_cout and len(w_cout.value()[unsafe_offset=0].windows) > 0:
-                w_cout.value()[unsafe_offset=0].windows[0].clipboard_set(clip_out)
+            if w_cout and w_cout.value()[unsafe_offset=0].has_native_window():
+                w_cout.value()[unsafe_offset=0].clipboard_set(clip_out)
 
         var r_post = studio.app.resources.get_ptr_mut[ScalableRenderer]()
         var zero_copy = False
@@ -1214,20 +1279,19 @@ def _run_studio() raises -> Int:
             if not zero_copy:
                 var frame_px = renderer.readback_pixels()
                 var w_p = studio.app.resources.get_ptr_mut[WindowStateResource]()
-                if w_p and len(w_p.value()[unsafe_offset=0].windows) > 0:
-                    w_p.value()[unsafe_offset=0].windows[0].present(frame_px, renderer.width, renderer.height)
+                if w_p and w_p.value()[unsafe_offset=0].has_native_window():
+                    w_p.value()[unsafe_offset=0].present_pixels(frame_px, renderer.width, renderer.height)
 
         # Frame pacing. A FIFO swapchain paces itself. The CPU present path waits for the compositor's
-        # frame callback (Wayland; X11 caps its own presents). An unfocused or minimized window blocks in
-        # poll instead of rendering flat out: 10 Hz idle, 30 Hz while agents or Play still need it.
+        # frame callback (Wayland; X11/Cocoa/Win32 cap their own presents). An unfocused or minimized
+        # window blocks in wait_events instead of rendering flat out: 10 Hz idle, 30 Hz while agents or Play need it.
         var w_pace = studio.app.resources.get_ptr_mut[WindowStateResource]()
-        if w_pace and len(w_pace.value()[unsafe_offset=0].windows) > 0:
-            ref pace_win = w_pace.value()[unsafe_offset=0].windows[0]
+        if w_pace and w_pace.value()[unsafe_offset=0].has_native_window():
             if not w_pace.value()[unsafe_offset=0].focused:
                 var busy = mcp_sock.client_count() > 0 or studio.pie.mode == PIE_PLAYING
-                _ = pace_win.wait_events(33 if busy else 100)
+                _ = w_pace.value()[unsafe_offset=0].wait_events(33 if busy else 100)
             elif not zero_copy:
-                pace_win.wait_for_frame(17)
+                w_pace.value()[unsafe_offset=0].wait_for_frame(17)
 
     if studio.creative.active_id:
         studio.creative.request = "cancel"

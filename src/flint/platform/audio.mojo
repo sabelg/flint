@@ -7,7 +7,9 @@ loaded or linked. Failure to open or configure a device leaves the game silent.
 from std.atomic import Atomic, Ordering
 from std.ffi import external_call, _Global
 from std.math import floor, cos, sin, abs, isfinite, sqrt
+from std.sys.info import CompilationTarget
 from flint.core.math import Vec3
+from flint.platform.dynlib import dl_close, dl_open, dl_sym
 from flint.platform.os import read_bytes, close_fd, env_value
 from flint.platform.pulse import PulseClient, PulseCaptureClient
 from flint.platform.dsp import (
@@ -1836,3 +1838,568 @@ struct AudioCaptureBackend(Movable):
                 out_pcm.append(Int16(0) if self.muted else s)
             return got
         return 0
+
+
+# ==============================================================================
+# Pure-Mojo Android AAudio (`libaaudio.so`, NDK API 26+) Output Backend
+# ==============================================================================
+
+comptime AAUDIO_OK: Int32 = 0
+comptime AAUDIO_DIRECTION_OUTPUT: Int32 = 0
+comptime AAUDIO_DIRECTION_INPUT: Int32 = 1
+comptime AAUDIO_FORMAT_PCM_I16: Int32 = 1
+comptime AAUDIO_FORMAT_PCM_FLOAT: Int32 = 2
+comptime AAUDIO_SHARING_MODE_EXCLUSIVE: Int32 = 0
+comptime AAUDIO_SHARING_MODE_SHARED: Int32 = 1
+comptime AAUDIO_PERFORMANCE_MODE_NONE: Int32 = 10
+comptime AAUDIO_PERFORMANCE_MODE_POWER_SAVING: Int32 = 11
+comptime AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: Int32 = 12
+comptime AAUDIO_STREAM_STATE_UNINITIALIZED: Int32 = 0
+comptime AAUDIO_STREAM_STATE_OPEN: Int32 = 2
+comptime AAUDIO_STREAM_STATE_STARTED: Int32 = 4
+comptime AAUDIO_STREAM_STATE_PAUSED: Int32 = 6
+comptime AAUDIO_STREAM_STATE_STOPPED: Int32 = 10
+comptime AAUDIO_STREAM_STATE_CLOSED: Int32 = 13
+
+
+struct AAudioStreamBuilder(Movable):
+    """Pure-Mojo `libaaudio.so` `AAudioStreamBuilder` wrapper (zero C/C++ glue)."""
+    var lib: Int
+    var builder_ptr: UInt64
+    var direction: Int32
+    var sample_rate: Int32
+    var channel_count: Int32
+    var pcm_format: Int32
+    var sharing_mode: Int32
+    var performance_mode: Int32
+    var frames_per_burst: Int32
+    var fn_create_builder: Int
+    var fn_set_direction: Int
+    var fn_set_sample_rate: Int
+    var fn_set_channel_count: Int
+    var fn_set_format: Int
+    var fn_set_sharing_mode: Int
+    var fn_set_perf_mode: Int
+    var fn_set_frames_cb: Int
+    var fn_open_stream: Int
+    var fn_delete_builder: Int
+    var last_error: String
+
+    def __init__(out self):
+        self.lib = 0
+        self.builder_ptr = 0
+        self.direction = AAUDIO_DIRECTION_OUTPUT
+        self.sample_rate = 48000
+        self.channel_count = 2
+        self.pcm_format = AAUDIO_FORMAT_PCM_FLOAT
+        self.sharing_mode = AAUDIO_SHARING_MODE_SHARED
+        self.performance_mode = AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
+        self.frames_per_burst = 256
+        self.fn_create_builder = 0
+        self.fn_set_direction = 0
+        self.fn_set_sample_rate = 0
+        self.fn_set_channel_count = 0
+        self.fn_set_format = 0
+        self.fn_set_sharing_mode = 0
+        self.fn_set_perf_mode = 0
+        self.fn_set_frames_cb = 0
+        self.fn_open_stream = 0
+        self.fn_delete_builder = 0
+        self.last_error = ""
+
+    def __moveinit__(out self, deinit existing: Self):
+        self.lib = existing.lib
+        self.builder_ptr = existing.builder_ptr
+        self.direction = existing.direction
+        self.sample_rate = existing.sample_rate
+        self.channel_count = existing.channel_count
+        self.pcm_format = existing.pcm_format
+        self.sharing_mode = existing.sharing_mode
+        self.performance_mode = existing.performance_mode
+        self.frames_per_burst = existing.frames_per_burst
+        self.fn_create_builder = existing.fn_create_builder
+        self.fn_set_direction = existing.fn_set_direction
+        self.fn_set_sample_rate = existing.fn_set_sample_rate
+        self.fn_set_channel_count = existing.fn_set_channel_count
+        self.fn_set_format = existing.fn_set_format
+        self.fn_set_sharing_mode = existing.fn_set_sharing_mode
+        self.fn_set_perf_mode = existing.fn_set_perf_mode
+        self.fn_set_frames_cb = existing.fn_set_frames_cb
+        self.fn_open_stream = existing.fn_open_stream
+        self.fn_delete_builder = existing.fn_delete_builder
+        self.last_error = existing.last_error^
+        existing.lib = 0
+        existing.builder_ptr = 0
+
+    def __deinit__(deinit self):
+        self.destroy()
+
+    def load_library(mut self) -> Bool:
+        if self.lib != 0:
+            return True
+        comptime if CompilationTarget.is_linux():
+            self.lib = dl_open("libaaudio.so")
+            if self.lib == 0:
+                self.last_error = "libaaudio.so unavailable"
+                return False
+            self.fn_create_builder = dl_sym(self.lib, "AAudio_createStreamBuilder")
+            self.fn_set_direction = dl_sym(self.lib, "AAudioStreamBuilder_setDirection")
+            self.fn_set_sample_rate = dl_sym(self.lib, "AAudioStreamBuilder_setSampleRate")
+            self.fn_set_channel_count = dl_sym(self.lib, "AAudioStreamBuilder_setChannelCount")
+            self.fn_set_format = dl_sym(self.lib, "AAudioStreamBuilder_setFormat")
+            self.fn_set_sharing_mode = dl_sym(self.lib, "AAudioStreamBuilder_setSharingMode")
+            self.fn_set_perf_mode = dl_sym(self.lib, "AAudioStreamBuilder_setPerformanceMode")
+            self.fn_set_frames_cb = dl_sym(self.lib, "AAudioStreamBuilder_setFramesPerDataCallback")
+            self.fn_open_stream = dl_sym(self.lib, "AAudioStreamBuilder_openStream")
+            self.fn_delete_builder = dl_sym(self.lib, "AAudioStreamBuilder_delete")
+            if self.fn_create_builder == 0 or self.fn_open_stream == 0 or self.fn_delete_builder == 0:
+                self.last_error = "libaaudio.so missing required AAudioStreamBuilder symbols"
+                _ = dl_close(self.lib)
+                self.lib = 0
+                return False
+            return True
+        else:
+            self.last_error = "libaaudio.so only supported on Android/Linux"
+            return False
+
+    def create(mut self) -> Bool:
+        if self.builder_ptr != 0:
+            return True
+        if not self.load_library():
+            return False
+        var out_ptr = UInt64(0)
+        comptime CreateFn = def(Int) thin abi("C") -> Int32
+        var rc = Pointer(to=self.fn_create_builder).unsafe_bitcast[CreateFn]()[unsafe_offset=0](
+            Int(Pointer(to=out_ptr))
+        )
+        if rc != AAUDIO_OK or out_ptr == 0:
+            self.last_error = "AAudio_createStreamBuilder failed (" + String(Int(rc)) + ")"
+            return False
+        self.builder_ptr = out_ptr
+        self._apply_config()
+        return True
+
+    def _set_i32(self, fn_addr: Int, value: Int32):
+        if self.builder_ptr == 0 or fn_addr == 0:
+            return
+        comptime SetI32Fn = def(UInt64, Int32) thin abi("C") -> None
+        Pointer(to=fn_addr).unsafe_bitcast[SetI32Fn]()[unsafe_offset=0](self.builder_ptr, value)
+
+    def _apply_config(self):
+        self._set_i32(self.fn_set_direction, self.direction)
+        self._set_i32(self.fn_set_sample_rate, self.sample_rate)
+        self._set_i32(self.fn_set_channel_count, self.channel_count)
+        self._set_i32(self.fn_set_format, self.pcm_format)
+        self._set_i32(self.fn_set_sharing_mode, self.sharing_mode)
+        self._set_i32(self.fn_set_perf_mode, self.performance_mode)
+        if self.frames_per_burst > 0:
+            self._set_i32(self.fn_set_frames_cb, self.frames_per_burst)
+
+    def configure(
+        mut self,
+        sample_rate: Int = 48000,
+        channel_count: Int = 2,
+        pcm_format: Int32 = AAUDIO_FORMAT_PCM_FLOAT,
+        sharing_mode: Int32 = AAUDIO_SHARING_MODE_SHARED,
+        performance_mode: Int32 = AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+        frames_per_burst: Int = 256,
+        direction: Int32 = AAUDIO_DIRECTION_OUTPUT,
+    ):
+        self.direction = direction
+        self.sample_rate = Int32(max(8000, min(192000, sample_rate)))
+        self.channel_count = Int32(max(1, min(8, channel_count)))
+        self.pcm_format = pcm_format
+        self.sharing_mode = sharing_mode
+        self.performance_mode = performance_mode
+        self.frames_per_burst = Int32(max(32, min(4096, frames_per_burst)))
+        if self.builder_ptr != 0:
+            self._apply_config()
+
+    def open_stream(mut self) -> UInt64:
+        if self.builder_ptr == 0 and not self.create():
+            return UInt64(0)
+        var stream_ptr = UInt64(0)
+        comptime OpenFn = def(UInt64, Int) thin abi("C") -> Int32
+        var rc = Pointer(to=self.fn_open_stream).unsafe_bitcast[OpenFn]()[unsafe_offset=0](
+            self.builder_ptr, Int(Pointer(to=stream_ptr))
+        )
+        if rc != AAUDIO_OK or stream_ptr == 0:
+            self.last_error = "AAudioStreamBuilder_openStream failed (" + String(Int(rc)) + ")"
+            return UInt64(0)
+        return stream_ptr
+
+    def destroy(mut self):
+        if self.builder_ptr != 0 and self.fn_delete_builder != 0:
+            comptime DelFn = def(UInt64) thin abi("C") -> Int32
+            _ = Pointer(to=self.fn_delete_builder).unsafe_bitcast[DelFn]()[unsafe_offset=0](self.builder_ptr)
+        self.builder_ptr = 0
+        if self.lib != 0:
+            _ = dl_close(self.lib)
+            self.lib = 0
+
+
+struct AAudioBackend(Movable):
+    """Pure-Mojo Android `libaaudio.so` low-latency PCM output backend."""
+    var lib: Int
+    var stream_ptr: UInt64
+    var sample_rate: Int
+    var channels: Int
+    var pcm_format: Int32
+    var frames_per_burst: Int
+    var paused: Bool
+    var active_flag: Bool
+    var frames_written: UInt64
+    var fn_request_start: Int
+    var fn_request_pause: Int
+    var fn_request_flush: Int
+    var fn_request_stop: Int
+    var fn_close: Int
+    var fn_write: Int
+    var fn_get_sample_rate: Int
+    var fn_get_channels: Int
+    var fn_get_burst: Int
+    var fn_get_xruns: Int
+    var fn_get_state: Int
+    var last_error: String
+
+    def __init__(out self):
+        self.lib = 0
+        self.stream_ptr = 0
+        self.sample_rate = 48000
+        self.channels = 2
+        self.pcm_format = AAUDIO_FORMAT_PCM_FLOAT
+        self.frames_per_burst = 256
+        self.paused = False
+        self.active_flag = False
+        self.frames_written = 0
+        self.fn_request_start = 0
+        self.fn_request_pause = 0
+        self.fn_request_flush = 0
+        self.fn_request_stop = 0
+        self.fn_close = 0
+        self.fn_write = 0
+        self.fn_get_sample_rate = 0
+        self.fn_get_channels = 0
+        self.fn_get_burst = 0
+        self.fn_get_xruns = 0
+        self.fn_get_state = 0
+        self.last_error = ""
+
+    def __moveinit__(out self, deinit existing: Self):
+        self.lib = existing.lib
+        self.stream_ptr = existing.stream_ptr
+        self.sample_rate = existing.sample_rate
+        self.channels = existing.channels
+        self.pcm_format = existing.pcm_format
+        self.frames_per_burst = existing.frames_per_burst
+        self.paused = existing.paused
+        self.active_flag = existing.active_flag
+        self.frames_written = existing.frames_written
+        self.fn_request_start = existing.fn_request_start
+        self.fn_request_pause = existing.fn_request_pause
+        self.fn_request_flush = existing.fn_request_flush
+        self.fn_request_stop = existing.fn_request_stop
+        self.fn_close = existing.fn_close
+        self.fn_write = existing.fn_write
+        self.fn_get_sample_rate = existing.fn_get_sample_rate
+        self.fn_get_channels = existing.fn_get_channels
+        self.fn_get_burst = existing.fn_get_burst
+        self.fn_get_xruns = existing.fn_get_xruns
+        self.fn_get_state = existing.fn_get_state
+        self.last_error = existing.last_error^
+        existing.lib = 0
+        existing.stream_ptr = 0
+        existing.active_flag = False
+
+    def __deinit__(deinit self):
+        self.close()
+
+    def is_open(self) -> Bool:
+        return self.active_flag and self.stream_ptr != 0
+
+    def open(
+        mut self,
+        sample_rate: Int = 48000,
+        channels: Int = 2,
+        frames_per_burst: Int = 256,
+        use_float: Bool = True,
+        exclusive: Bool = False,
+    ) -> Bool:
+        self.close()
+        var builder = AAudioStreamBuilder()
+        var fmt = AAUDIO_FORMAT_PCM_FLOAT if use_float else AAUDIO_FORMAT_PCM_I16
+        var share = AAUDIO_SHARING_MODE_EXCLUSIVE if exclusive else AAUDIO_SHARING_MODE_SHARED
+        builder.configure(
+            sample_rate=sample_rate,
+            channel_count=channels,
+            pcm_format=fmt,
+            sharing_mode=share,
+            performance_mode=AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+            frames_per_burst=frames_per_burst,
+        )
+        var st = builder.open_stream()
+        if st == 0:
+            self.last_error = builder.last_error
+            builder.destroy()
+            return False
+        comptime if CompilationTarget.is_linux():
+            self.lib = dl_open("libaaudio.so")
+        builder.destroy()
+        if self.lib == 0:
+            self.last_error = "libaaudio.so handle unavailable after open"
+            return False
+        self.stream_ptr = st
+        self.fn_request_start = dl_sym(self.lib, "AAudioStream_requestStart")
+        self.fn_request_pause = dl_sym(self.lib, "AAudioStream_requestPause")
+        self.fn_request_flush = dl_sym(self.lib, "AAudioStream_requestFlush")
+        self.fn_request_stop = dl_sym(self.lib, "AAudioStream_requestStop")
+        self.fn_close = dl_sym(self.lib, "AAudioStream_close")
+        self.fn_write = dl_sym(self.lib, "AAudioStream_write")
+        self.fn_get_sample_rate = dl_sym(self.lib, "AAudioStream_getSampleRate")
+        self.fn_get_channels = dl_sym(self.lib, "AAudioStream_getChannelCount")
+        self.fn_get_burst = dl_sym(self.lib, "AAudioStream_getFramesPerBurst")
+        self.fn_get_xruns = dl_sym(self.lib, "AAudioStream_getXRunCount")
+        self.fn_get_state = dl_sym(self.lib, "AAudioStream_getState")
+        comptime GetI32Fn = def(UInt64) thin abi("C") -> Int32
+        if self.fn_get_sample_rate != 0:
+            var sr = Int(Pointer(to=self.fn_get_sample_rate).unsafe_bitcast[GetI32Fn]()[unsafe_offset=0](self.stream_ptr))
+            if sr > 0:
+                self.sample_rate = sr
+        else:
+            self.sample_rate = sample_rate
+        if self.fn_get_channels != 0:
+            var ch = Int(Pointer(to=self.fn_get_channels).unsafe_bitcast[GetI32Fn]()[unsafe_offset=0](self.stream_ptr))
+            if ch > 0:
+                self.channels = ch
+        else:
+            self.channels = channels
+        if self.fn_get_burst != 0:
+            var bp = Int(Pointer(to=self.fn_get_burst).unsafe_bitcast[GetI32Fn]()[unsafe_offset=0](self.stream_ptr))
+            if bp > 0:
+                self.frames_per_burst = bp
+        else:
+            self.frames_per_burst = frames_per_burst
+        self.pcm_format = fmt
+        self.paused = False
+        self.active_flag = True
+        return self.start()
+
+    def _call_stream_op(self, fn_addr: Int) -> Bool:
+        if self.stream_ptr == 0 or fn_addr == 0:
+            return False
+        comptime OpFn = def(UInt64) thin abi("C") -> Int32
+        return Pointer(to=fn_addr).unsafe_bitcast[OpFn]()[unsafe_offset=0](self.stream_ptr) == AAUDIO_OK
+
+    def start(mut self) -> Bool:
+        if self._call_stream_op(self.fn_request_start):
+            self.paused = False
+            return True
+        return False
+
+    def pause(mut self) -> Bool:
+        self.paused = True
+        var ok = self._call_stream_op(self.fn_request_pause)
+        _ = self._call_stream_op(self.fn_request_flush)
+        return ok
+
+    def resume(mut self) -> Bool:
+        return self.start()
+
+    def write_pcm_f32(mut self, samples: List[Float32], frames: Int, timeout_ns: Int64 = 10_000_000) -> Int:
+        if not self.is_open() or self.fn_write == 0 or frames <= 0 or len(samples) < frames * self.channels:
+            return -1
+        comptime WriteFn = def(UInt64, Int, Int32, Int64) thin abi("C") -> Int32
+        var rc = Int(
+            Pointer(to=self.fn_write).unsafe_bitcast[WriteFn]()[unsafe_offset=0](
+                self.stream_ptr, Int(samples.unsafe_ptr()), Int32(frames), timeout_ns
+            )
+        )
+        _ = len(samples)
+        if rc > 0:
+            self.frames_written += UInt64(rc)
+        return rc
+
+    def write_pcm_i16(mut self, samples: List[Int16], frames: Int, timeout_ns: Int64 = 10_000_000) -> Int:
+        if not self.is_open() or self.fn_write == 0 or frames <= 0 or len(samples) < frames * self.channels:
+            return -1
+        comptime WriteFn = def(UInt64, Int, Int32, Int64) thin abi("C") -> Int32
+        var rc = Int(
+            Pointer(to=self.fn_write).unsafe_bitcast[WriteFn]()[unsafe_offset=0](
+                self.stream_ptr, Int(samples.unsafe_ptr()), Int32(frames), timeout_ns
+            )
+        )
+        _ = len(samples)
+        if rc > 0:
+            self.frames_written += UInt64(rc)
+        return rc
+
+    def xrun_count(self) -> Int:
+        if self.stream_ptr == 0 or self.fn_get_xruns == 0:
+            return 0
+        comptime GetI32Fn = def(UInt64) thin abi("C") -> Int32
+        return max(0, Int(Pointer(to=self.fn_get_xruns).unsafe_bitcast[GetI32Fn]()[unsafe_offset=0](self.stream_ptr)))
+
+    def stream_state(self) -> Int32:
+        if self.stream_ptr == 0 or self.fn_get_state == 0:
+            return AAUDIO_STREAM_STATE_CLOSED
+        comptime GetI32Fn = def(UInt64) thin abi("C") -> Int32
+        return Pointer(to=self.fn_get_state).unsafe_bitcast[GetI32Fn]()[unsafe_offset=0](self.stream_ptr)
+
+    def close(mut self):
+        if self.stream_ptr != 0:
+            _ = self._call_stream_op(self.fn_request_stop)
+            _ = self._call_stream_op(self.fn_close)
+            self.stream_ptr = 0
+        if self.lib != 0:
+            _ = dl_close(self.lib)
+            self.lib = 0
+        self.active_flag = False
+        self.paused = False
+
+
+# ==============================================================================
+# Pure-Mojo Darwin iOS `AVAudioSession` Lifecycle & Category Hooks
+# ==============================================================================
+
+comptime AV_AUDIO_SESSION_CATEGORY_AMBIENT: String = "AVAudioSessionCategoryAmbient"
+comptime AV_AUDIO_SESSION_CATEGORY_SOLO_AMBIENT: String = "AVAudioSessionCategorySoloAmbient"
+comptime AV_AUDIO_SESSION_CATEGORY_PLAYBACK: String = "AVAudioSessionCategoryPlayback"
+comptime AV_AUDIO_SESSION_CATEGORY_PLAY_AND_RECORD: String = "AVAudioSessionCategoryPlayAndRecord"
+
+comptime AV_AUDIO_SESSION_OPTION_MIX_WITH_OTHERS: Int = 1
+comptime AV_AUDIO_SESSION_OPTION_DUCK_OTHERS: Int = 2
+comptime AV_AUDIO_SESSION_SET_ACTIVE_NOTIFY_OTHERS: Int = 1
+
+
+def _darwin_objc_sel(fn_sel_reg: Int, name: String) -> Int:
+    var owned = name
+    comptime SelFn = def(Int) thin abi("C") -> Int
+    var s = Pointer(to=fn_sel_reg).unsafe_bitcast[SelFn]()[unsafe_offset=0](
+        Int(owned.as_c_string_span().ptr())
+    )
+    _ = owned.byte_length()
+    return s
+
+
+def _darwin_objc_cls(fn_get_cls: Int, name: String) -> UInt64:
+    var owned = name
+    comptime ClsFn = def(Int) thin abi("C") -> UInt64
+    var c = Pointer(to=fn_get_cls).unsafe_bitcast[ClsFn]()[unsafe_offset=0](
+        Int(owned.as_c_string_span().ptr())
+    )
+    _ = owned.byte_length()
+    return c
+
+
+def configure_ios_audio_session(
+    category: String = AV_AUDIO_SESSION_CATEGORY_PLAYBACK,
+    options: Int = AV_AUDIO_SESSION_OPTION_MIX_WITH_OTHERS,
+    preferred_sample_rate: Float64 = 48000.0,
+    preferred_io_buffer_sec: Float64 = 0.005333,
+) -> Bool:
+    """Configures Darwin iOS `AVAudioSession.sharedInstance` category, options, sample rate & I/O buffer duration.
+    Returns `False` gracefully on non-iOS hosts where `AVAudioSession` is absent."""
+    comptime if CompilationTarget.is_macos():
+        var objc = dl_open("/usr/lib/libobjc.A.dylib")
+        if objc == 0:
+            return False
+        var avfaudio = dl_open("/System/Library/Frameworks/AVFAudio.framework/AVFAudio")
+        if avfaudio == 0:
+            avfaudio = dl_open("/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
+        var fn_cls = dl_sym(objc, "objc_getClass")
+        var fn_sel = dl_sym(objc, "sel_registerName")
+        var fn_msg = dl_sym(objc, "objc_msgSend")
+        var ok = False
+        if fn_cls != 0 and fn_sel != 0 and fn_msg != 0:
+            var av_cls = _darwin_objc_cls(fn_cls, "AVAudioSession")
+            var ns_cls = _darwin_objc_cls(fn_cls, "NSString")
+            if av_cls != 0 and ns_cls != 0:
+                comptime Msg0Fn = def(UInt64, Int) thin abi("C") -> UInt64
+                var session = Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](
+                    av_cls, _darwin_objc_sel(fn_sel, "sharedInstance")
+                )
+                if session != 0:
+                    var cat_owned = category
+                    comptime StrFn = def(UInt64, Int, Int) thin abi("C") -> UInt64
+                    var ns_cat = Pointer(to=fn_msg).unsafe_bitcast[StrFn]()[unsafe_offset=0](
+                        ns_cls,
+                        _darwin_objc_sel(fn_sel, "stringWithUTF8String:"),
+                        Int(cat_owned.as_c_string_span().ptr()),
+                    )
+                    _ = cat_owned.byte_length()
+                    var err_out = UInt64(0)
+                    if ns_cat != 0:
+                        comptime SetCatFn = def(UInt64, Int, UInt64, UInt64, Int) thin abi("C") -> UInt8
+                        ok = Pointer(to=fn_msg).unsafe_bitcast[SetCatFn]()[unsafe_offset=0](
+                            session,
+                            _darwin_objc_sel(fn_sel, "setCategory:withOptions:error:"),
+                            ns_cat,
+                            UInt64(max(0, options)),
+                            Int(Pointer(to=err_out)),
+                        ) != UInt8(0)
+                    comptime SetF64ErrFn = def(UInt64, Int, Float64, Int) thin abi("C") -> UInt8
+                    if preferred_sample_rate >= Float64(8000.0):
+                        _ = Pointer(to=fn_msg).unsafe_bitcast[SetF64ErrFn]()[unsafe_offset=0](
+                            session,
+                            _darwin_objc_sel(fn_sel, "setPreferredSampleRate:error:"),
+                            preferred_sample_rate,
+                            Int(Pointer(to=err_out)),
+                        )
+                    if preferred_io_buffer_sec > Float64(0.0):
+                        _ = Pointer(to=fn_msg).unsafe_bitcast[SetF64ErrFn]()[unsafe_offset=0](
+                            session,
+                            _darwin_objc_sel(fn_sel, "setPreferredIOBufferDuration:error:"),
+                            preferred_io_buffer_sec,
+                            Int(Pointer(to=err_out)),
+                        )
+        if avfaudio != 0:
+            _ = dl_close(avfaudio)
+        _ = dl_close(objc)
+        return ok
+    else:
+        _ = category
+        _ = options
+        _ = preferred_sample_rate
+        _ = preferred_io_buffer_sec
+        return False
+
+
+def set_audio_session_active(active: Bool, notify_others_on_deactivation: Bool = True) -> Bool:
+    """Activates or deactivates Darwin iOS `AVAudioSession.sharedInstance` on lifecycle pause/resume."""
+    comptime if CompilationTarget.is_macos():
+        var objc = dl_open("/usr/lib/libobjc.A.dylib")
+        if objc == 0:
+            return False
+        var avfaudio = dl_open("/System/Library/Frameworks/AVFAudio.framework/AVFAudio")
+        if avfaudio == 0:
+            avfaudio = dl_open("/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
+        var fn_cls = dl_sym(objc, "objc_getClass")
+        var fn_sel = dl_sym(objc, "sel_registerName")
+        var fn_msg = dl_sym(objc, "objc_msgSend")
+        var ok = False
+        if fn_cls != 0 and fn_sel != 0 and fn_msg != 0:
+            var av_cls = _darwin_objc_cls(fn_cls, "AVAudioSession")
+            if av_cls != 0:
+                comptime Msg0Fn = def(UInt64, Int) thin abi("C") -> UInt64
+                var session = Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](
+                    av_cls, _darwin_objc_sel(fn_sel, "sharedInstance")
+                )
+                if session != 0:
+                    var err_out = UInt64(0)
+                    var opts = UInt64(AV_AUDIO_SESSION_SET_ACTIVE_NOTIFY_OTHERS) if (not active and notify_others_on_deactivation) else UInt64(0)
+                    comptime SetActFn = def(UInt64, Int, UInt8, UInt64, Int) thin abi("C") -> UInt8
+                    ok = Pointer(to=fn_msg).unsafe_bitcast[SetActFn]()[unsafe_offset=0](
+                        session,
+                        _darwin_objc_sel(fn_sel, "setActive:withOptions:error:"),
+                        UInt8(1) if active else UInt8(0),
+                        opts,
+                        Int(Pointer(to=err_out)),
+                    ) != UInt8(0)
+        if avfaudio != 0:
+            _ = dl_close(avfaudio)
+        _ = dl_close(objc)
+        return ok
+    else:
+        _ = active
+        _ = notify_others_on_deactivation
+        return False

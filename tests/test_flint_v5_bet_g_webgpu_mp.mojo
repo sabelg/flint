@@ -713,8 +713,16 @@ def test_v7_wasm_shared_arena_broadphase_and_webgpu_parity() raises:
     assert_true("createFlintUnifiedWasmWorker" in runtime_js)
     assert_true("#flint-pcg-wasm" in web_html)
     assert_true("loadFlintWorldWorkerRuntime" in web_html)
+    assert_true("gpuSplatSortActive" in web_html)
     assert_true("computeEngine.dispatchSplatSort(" in webgpu_js)
+    assert_true("hasGpuSplatSort" in webgpu_js)
+    assert_true("splatCpuOrderUploadsSkipped" in webgpu_js)
     assert_true("splatParamAlign" in compute_js)
+    assert_true("hasDynamicOffset: true" in compute_js)
+    assert_true("splatSortBindGroupCreates" in compute_js)
+    var web_py = String(unsafe_from_utf8=read_bytes("tools/sketch_web.py"))
+    assert_true('"loadFlintWorldWorkerRuntime"' in web_py)
+    assert_true("netJoinRoom" in wasm_py and "netSend" in wasm_py and "netRecv" in wasm_py and "syncNetState" in wasm_py)
 
     # 4. Verify WasmSharedArena allocates both WasmWorldRuntime + WasmPcgWorld inside one contiguous slab
     var world_sz = Int(flint_world_size())

@@ -15,6 +15,7 @@ from std.ffi import _Global
 from std.atomic import Atomic, Ordering
 from std.math import max, min
 from std.sys.info import CompilationTarget
+from flint.platform.audio import configure_ios_audio_session, set_audio_session_active
 from flint.platform.dynlib import dl_close, dl_open, dl_sym
 from flint.platform.input import (
     InputState,
@@ -72,10 +73,40 @@ comptime _IB_LIFECYCLE_RD: Int = 1
 comptime _IB_TOUCH_WR: Int = 2
 comptime _IB_TOUCH_RD: Int = 3
 comptime _IB_RESPONDER_TOUCH_CALLBACKS: Int = 4
+comptime _IB_OBJC_SEL_REG: Int = 5
+comptime _IB_OBJC_MSG_SEND: Int = 6
+comptime _IB_OBJC_MSG_SEND_STRET: Int = 7
+comptime _IB_BACKING_SCALE_X1000: Int = 8
+comptime _IB_METAL_LAYER_CLS: Int = 9
 comptime _IB_LIFECYCLE_RING_BASE: Int = 16
 comptime _IB_LIFECYCLE_RING_CAP: Int = 64
 comptime _IB_TOUCH_RING_BASE: Int = 96
 comptime _IB_TOUCH_RING_CAP: Int = 32  # 6 Int64s per touch entry = 192 slots
+
+
+@fieldwise_init
+struct CGPoint(Copyable, ImplicitlyCopyable, Movable):
+    """ABI-compatible 2xFloat64 struct matching CoreGraphics `CGPoint`."""
+    var x: Float64
+    var y: Float64
+
+
+@fieldwise_init
+struct CGRect(Copyable, ImplicitlyCopyable, Movable):
+    """ABI-compatible 4xFloat64 struct matching CoreGraphics `CGRect`."""
+    var x: Float64
+    var y: Float64
+    var width: Float64
+    var height: Float64
+
+
+@fieldwise_init
+struct UIEdgeInsets(Copyable, ImplicitlyCopyable, Movable):
+    """ABI-compatible 4xFloat64 struct matching UIKit `UIEdgeInsets` (`top, left, bottom, right`)."""
+    var top: Float64
+    var left: Float64
+    var bottom: Float64
+    var right: Float64
 
 
 @fieldwise_init
@@ -154,6 +185,42 @@ def ios_bridge_reset():
         _ib_store(i, Int64(0))
 
 
+def ios_bridge_bind_objc_runtime(
+    fn_sel_reg: Int,
+    fn_msg_send: Int,
+    fn_msg_send_stret: Int = 0,
+    backing_scale: Float32 = 1.0,
+    metal_layer_cls: UInt64 = 0,
+):
+    """Binds ObjC runtime dispatch pointers & Retina scale into the lock-free responder bridge."""
+    _ib_store(_IB_OBJC_SEL_REG, Int64(fn_sel_reg))
+    _ib_store(_IB_OBJC_MSG_SEND, Int64(fn_msg_send))
+    _ib_store(_IB_OBJC_MSG_SEND_STRET, Int64(fn_msg_send_stret))
+    var scale_clamped = max(Float32(1.0), min(Float32(4.0), backing_scale))
+    _ib_store(_IB_BACKING_SCALE_X1000, Int64(Int(scale_clamped * Float32(1000.0) + Float32(0.5))))
+    if metal_layer_cls != 0:
+        _ib_store(_IB_METAL_LAYER_CLS, Int64(metal_layer_cls))
+
+
+def _ios_bridge_sel(fn_sel_reg: Int, name: String) -> Int:
+    if fn_sel_reg == 0:
+        return 0
+    var owned = name
+    comptime SelFn = def(Int) thin abi("C") -> Int
+    var sel = Pointer(to=fn_sel_reg).unsafe_bitcast[SelFn]()[unsafe_offset=0](
+        Int(owned.as_c_string_span().ptr())
+    )
+    _ = owned.byte_length()
+    return sel
+
+
+def _ios_imp_metal_view_layer_class(self_cls: UInt64, cmd: Int) abi("C") -> UInt64:
+    """`+[FlintIosMetalView layerClass]` returning `CAMetalLayer` so `UIView.layer` is Metal-backed."""
+    _ = self_cls
+    _ = cmd
+    return UInt64(_ib_load(_IB_METAL_LAYER_CLS))
+
+
 def _ios_imp_app_will_resign_active(self_obj: UInt64, cmd: Int, app: UInt64) abi("C"):
     _ = self_obj
     _ = cmd
@@ -197,11 +264,55 @@ def _ios_imp_app_will_terminate(self_obj: UInt64, cmd: Int, app: UInt64) abi("C"
 
 
 def _ios_imp_touches_phase(self_obj: UInt64, touches_set: UInt64, ui_phase: Int):
-    _ = self_obj
     _ib_store(_IB_RESPONDER_TOUCH_CALLBACKS, _ib_load(_IB_RESPONDER_TOUCH_CALLBACKS) + Int64(1))
-    if touches_set != 0:
-        var tid = Int(touches_set & UInt64(0x7FFFFFFF))
-        _ib_push_touch(tid, ui_phase, Float32(0.0), Float32(0.0), Float32(1.0), Float32(16.0))
+    if touches_set == 0:
+        return
+    var fn_sel = Int(_ib_load(_IB_OBJC_SEL_REG))
+    var fn_msg = Int(_ib_load(_IB_OBJC_MSG_SEND))
+    var scale_milli = Int(_ib_load(_IB_BACKING_SCALE_X1000))
+    var scale = Float32(scale_milli) / Float32(1000.0) if scale_milli >= 1000 else Float32(1.0)
+    if fn_sel != 0 and fn_msg != 0:
+        comptime Msg0Fn = def(UInt64, Int) thin abi("C") -> UInt64
+        comptime Msg1IntFn = def(UInt64, Int, Int) thin abi("C") -> UInt64
+        comptime Msg1PtFn = def(UInt64, Int, UInt64) thin abi("C") -> CGPoint
+        comptime Msg0F64Fn = def(UInt64, Int) thin abi("C") -> Float64
+        var sel_all = _ios_bridge_sel(fn_sel, "allObjects")
+        var sel_count = _ios_bridge_sel(fn_sel, "count")
+        var sel_obj_at = _ios_bridge_sel(fn_sel, "objectAtIndex:")
+        var sel_loc = _ios_bridge_sel(fn_sel, "locationInView:")
+        var sel_phase = _ios_bridge_sel(fn_sel, "phase")
+        var sel_force = _ios_bridge_sel(fn_sel, "force")
+        var sel_radius = _ios_bridge_sel(fn_sel, "majorRadius")
+        if sel_all != 0 and sel_count != 0 and sel_obj_at != 0 and sel_loc != 0:
+            var arr = Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](touches_set, sel_all)
+            if arr != 0:
+                var n_touches = Int(Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](arr, sel_count))
+                var cap = min(16, max(0, n_touches))
+                for idx in range(cap):
+                    var touch = Pointer(to=fn_msg).unsafe_bitcast[Msg1IntFn]()[unsafe_offset=0](arr, sel_obj_at, idx)
+                    if touch == 0:
+                        continue
+                    var pt = Pointer(to=fn_msg).unsafe_bitcast[Msg1PtFn]()[unsafe_offset=0](touch, sel_loc, self_obj)
+                    var t_phase = ui_phase
+                    if sel_phase != 0:
+                        var raw_phase = Int(Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](touch, sel_phase))
+                        if raw_phase >= UI_TOUCH_PHASE_BEGAN and raw_phase <= UI_TOUCH_PHASE_CANCELLED:
+                            t_phase = raw_phase
+                    var eff_force = Float32(1.0)
+                    if sel_force != 0:
+                        var f_val = Pointer(to=fn_msg).unsafe_bitcast[Msg0F64Fn]()[unsafe_offset=0](touch, sel_force)
+                        if f_val > Float64(0.0):
+                            eff_force = Float32(f_val)
+                    var eff_radius = Float32(16.0)
+                    if sel_radius != 0:
+                        var r_val = Pointer(to=fn_msg).unsafe_bitcast[Msg0F64Fn]()[unsafe_offset=0](touch, sel_radius)
+                        if r_val > Float64(0.0):
+                            eff_radius = Float32(r_val) * scale
+                    var tid = Int(touch & UInt64(0x7FFFFFFF))
+                    _ib_push_touch(tid, t_phase, Float32(pt.x) * scale, Float32(pt.y) * scale, eff_force, eff_radius)
+                return
+    var tid = Int(touches_set & UInt64(0x7FFFFFFF))
+    _ib_push_touch(tid, ui_phase, Float32(0.0), Float32(0.0), Float32(1.0), Float32(16.0))
 
 
 def _ios_imp_touches_began(self_obj: UInt64, cmd: Int, touches: UInt64, event: UInt64) abi("C"):
@@ -269,8 +380,10 @@ struct IosWindow(WindowBackend):
     var fn_alloc_class_pair: Int
     var fn_reg_class_pair: Int
     var fn_class_add_method: Int
+    var fn_object_get_class: Int
     var app_delegate_cls: UInt64
     var metal_view_cls: UInt64
+    var ui_view_controller: UInt64
     var objc_responders_registered: Bool
     var contract: IosPlatformContract
     var ui_application: UInt64
@@ -315,8 +428,10 @@ struct IosWindow(WindowBackend):
         self.fn_alloc_class_pair = 0
         self.fn_reg_class_pair = 0
         self.fn_class_add_method = 0
+        self.fn_object_get_class = 0
         self.app_delegate_cls = 0
         self.metal_view_cls = 0
+        self.ui_view_controller = 0
         self.objc_responders_registered = False
         self.contract = IosPlatformContract()
         self.ui_application = 0
@@ -361,8 +476,10 @@ struct IosWindow(WindowBackend):
         self.fn_alloc_class_pair = existing.fn_alloc_class_pair
         self.fn_reg_class_pair = existing.fn_reg_class_pair
         self.fn_class_add_method = existing.fn_class_add_method
+        self.fn_object_get_class = existing.fn_object_get_class
         self.app_delegate_cls = existing.app_delegate_cls
         self.metal_view_cls = existing.metal_view_cls
+        self.ui_view_controller = existing.ui_view_controller
         self.objc_responders_registered = existing.objc_responders_registered
         self.contract = existing.contract^
         self.ui_application = existing.ui_application
@@ -459,6 +576,71 @@ struct IosWindow(WindowBackend):
         comptime Msg0F32Fn = def(UInt64, Int) thin abi("C") -> Float32
         return Pointer(to=self.fn_msg_send).unsafe_bitcast[Msg0F32Fn]()[unsafe_offset=0](target, sel)
 
+    def _msg1_u64(self, target: UInt64, sel_name: String, arg0: UInt64) -> UInt64:
+        if self.fn_msg_send == 0 or target == 0:
+            return UInt64(0)
+        var sel = self._sel(sel_name)
+        if sel == 0:
+            return UInt64(0)
+        comptime Msg1U64Fn = def(UInt64, Int, UInt64) thin abi("C") -> UInt64
+        return Pointer(to=self.fn_msg_send).unsafe_bitcast[Msg1U64Fn]()[unsafe_offset=0](target, sel, arg0)
+
+    def _msg1_f64(self, target: UInt64, sel_name: String, arg0: Float64):
+        if self.fn_msg_send == 0 or target == 0:
+            return
+        var sel = self._sel(sel_name)
+        if sel == 0:
+            return
+        comptime Msg1F64Fn = def(UInt64, Int, Float64) thin abi("C") -> None
+        Pointer(to=self.fn_msg_send).unsafe_bitcast[Msg1F64Fn]()[unsafe_offset=0](target, sel, arg0)
+
+    def _msg1_cgrect(self, target: UInt64, sel_name: String, rect: CGRect) -> UInt64:
+        if self.fn_msg_send == 0 or target == 0:
+            return UInt64(0)
+        var sel = self._sel(sel_name)
+        if sel == 0:
+            return UInt64(0)
+        comptime Msg1RectFn = def(UInt64, Int, CGRect) thin abi("C") -> UInt64
+        return Pointer(to=self.fn_msg_send).unsafe_bitcast[Msg1RectFn]()[unsafe_offset=0](target, sel, rect)
+
+    def _msg0_cgrect(self, target: UInt64, sel_name: String) -> CGRect:
+        if self.fn_msg_send == 0 or target == 0:
+            return CGRect(0.0, 0.0, 0.0, 0.0)
+        var sel = self._sel(sel_name)
+        if sel == 0:
+            return CGRect(0.0, 0.0, 0.0, 0.0)
+        comptime if CompilationTarget.is_x86():
+            if self.fn_msg_send_stret != 0:
+                var out = CGRect(0.0, 0.0, 0.0, 0.0)
+                comptime StretRectFn = def(Int, UInt64, Int) thin abi("C") -> None
+                Pointer(to=self.fn_msg_send_stret).unsafe_bitcast[StretRectFn]()[unsafe_offset=0](
+                    Int(Pointer(to=out)), target, sel
+                )
+                return out
+            return CGRect(0.0, 0.0, 0.0, 0.0)
+        else:
+            comptime RectFn = def(UInt64, Int) thin abi("C") -> CGRect
+            return Pointer(to=self.fn_msg_send).unsafe_bitcast[RectFn]()[unsafe_offset=0](target, sel)
+
+    def _msg0_uiedgeinsets(self, target: UInt64, sel_name: String) -> UIEdgeInsets:
+        if self.fn_msg_send == 0 or target == 0:
+            return UIEdgeInsets(0.0, 0.0, 0.0, 0.0)
+        var sel = self._sel(sel_name)
+        if sel == 0:
+            return UIEdgeInsets(0.0, 0.0, 0.0, 0.0)
+        comptime if CompilationTarget.is_x86():
+            if self.fn_msg_send_stret != 0:
+                var out = UIEdgeInsets(0.0, 0.0, 0.0, 0.0)
+                comptime StretInsFn = def(Int, UInt64, Int) thin abi("C") -> None
+                Pointer(to=self.fn_msg_send_stret).unsafe_bitcast[StretInsFn]()[unsafe_offset=0](
+                    Int(Pointer(to=out)), target, sel
+                )
+                return out
+            return UIEdgeInsets(0.0, 0.0, 0.0, 0.0)
+        else:
+            comptime InsFn = def(UInt64, Int) thin abi("C") -> UIEdgeInsets
+            return Pointer(to=self.fn_msg_send).unsafe_bitcast[InsFn]()[unsafe_offset=0](target, sel)
+
     def _load_ios_frameworks(mut self) -> Bool:
         if self.objc_lib != 0:
             return True
@@ -473,9 +655,18 @@ struct IosWindow(WindowBackend):
             self.fn_alloc_class_pair = dl_sym(self.objc_lib, "objc_allocateClassPair")
             self.fn_reg_class_pair = dl_sym(self.objc_lib, "objc_registerClassPair")
             self.fn_class_add_method = dl_sym(self.objc_lib, "class_addMethod")
+            self.fn_object_get_class = dl_sym(self.objc_lib, "object_getClass")
             self.uikit_lib = dl_open("/System/Library/Frameworks/UIKit.framework/UIKit")
             self.quartz_lib = dl_open("/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
             self.coremotion_lib = dl_open("/System/Library/Frameworks/CoreMotion.framework/CoreMotion")
+            var metal_cls = self._cls("CAMetalLayer")
+            ios_bridge_bind_objc_runtime(
+                self.fn_sel_reg,
+                self.fn_msg_send,
+                self.fn_msg_send_stret,
+                self.backing_scale,
+                metal_cls,
+            )
             return self.fn_msg_send != 0 and self.uikit_lib != 0
         else:
             return False
@@ -557,6 +748,14 @@ struct IosWindow(WindowBackend):
                     _ = self._add_objc_method(vcls, "touchesMoved:withEvent:", _ios_fn_addr(_ios_imp_touches_moved), "v@:@@")
                     _ = self._add_objc_method(vcls, "touchesEnded:withEvent:", _ios_fn_addr(_ios_imp_touches_ended), "v@:@@")
                     _ = self._add_objc_method(vcls, "touchesCancelled:withEvent:", _ios_fn_addr(_ios_imp_touches_cancelled), "v@:@@")
+                    if self.fn_object_get_class != 0:
+                        comptime ObjGetClsFn = def(UInt64) thin abi("C") -> UInt64
+                        var metaclass = Pointer(to=self.fn_object_get_class).unsafe_bitcast[ObjGetClsFn]()[unsafe_offset=0](vcls)
+                        if metaclass != 0:
+                            var metal_cls = self._cls("CAMetalLayer")
+                            if metal_cls != 0:
+                                _ib_store(_IB_METAL_LAYER_CLS, Int64(metal_cls))
+                            _ = self._add_objc_method(metaclass, "layerClass", _ios_fn_addr(_ios_imp_metal_view_layer_class), "#@:")
                     Pointer(to=self.fn_reg_class_pair).unsafe_bitcast[RegPairFn]()[unsafe_offset=0](vcls)
                     self.metal_view_cls = vcls
 
@@ -770,8 +969,26 @@ struct IosWindow(WindowBackend):
     def presents_on_gpu(self) -> Bool:
         return self.gpu_swapchain != 0
 
+    def refresh_safe_area_insets(mut self) -> Bool:
+        """Queries `UIView.safeAreaInsets` (falling back to `UIWindow.safeAreaInsets`) into `self.safe_insets`."""
+        if self.fn_msg_send == 0 or self.uikit_lib == 0:
+            return False
+        var target = self.contract.ui_view_ptr if self.contract.ui_view_ptr != 0 else self.contract.ui_window_ptr
+        if target == 0:
+            return False
+        var insets = self._msg0_uiedgeinsets(target, "safeAreaInsets")
+        var scale = max(Float32(1.0), self.backing_scale)
+        self.set_safe_area_insets(
+            Float32(insets.top) * scale,
+            Float32(insets.bottom) * scale,
+            Float32(insets.left) * scale,
+            Float32(insets.right) * scale,
+        )
+        return True
+
     def initialize(mut self, width: Int, height: Int) -> Bool:
-        """Initializes UIKit (`UIApplication`/`UIScreen`/`CAMetalLayer`), `CADisplayLink`, and `CMMotionManager`."""
+        """Initializes UIKit (`UIApplication`/`UIScreen`/`UIWindow`/`FlintIosMetalView`/`CAMetalLayer`),
+        `UIView.safeAreaInsets`, `CADisplayLink`, `AVAudioSession`, and `CMMotionManager`."""
         self.width = max(16, width)
         self.height = max(16, height)
         self.close_requested = False
@@ -780,6 +997,12 @@ struct IosWindow(WindowBackend):
             var app_cls = self._cls("UIApplication")
             if app_cls != 0:
                 self.ui_application = self._msg0(app_cls, "sharedApplication")
+            var bounds = CGRect(
+                0.0,
+                0.0,
+                Float64(self.width) / Float64(max(Float32(1.0), self.backing_scale)),
+                Float64(self.height) / Float64(max(Float32(1.0), self.backing_scale)),
+            )
             var scr_cls = self._cls("UIScreen")
             if scr_cls != 0:
                 self.ui_screen = self._msg0(scr_cls, "mainScreen")
@@ -788,9 +1011,55 @@ struct IosWindow(WindowBackend):
                     if scale >= Float64(1.0) and scale <= Float64(4.0):
                         self.backing_scale = Float32(scale)
                         self.contract.backing_scale = self.backing_scale
-            var layer_cls = self._cls("CAMetalLayer")
-            if layer_cls != 0 and self.contract.ca_metal_layer_ptr == 0:
-                self.contract.ca_metal_layer_ptr = self._msg0(layer_cls, "layer")
+                        ios_bridge_bind_objc_runtime(
+                            self.fn_sel_reg,
+                            self.fn_msg_send,
+                            self.fn_msg_send_stret,
+                            self.backing_scale,
+                            self._cls("CAMetalLayer"),
+                        )
+                    var scr_bounds = self._msg0_cgrect(self.ui_screen, "bounds")
+                    if scr_bounds.width >= 16.0 and scr_bounds.height >= 16.0:
+                        bounds = scr_bounds
+                        self.width = max(16, Int(scr_bounds.width * Float64(self.backing_scale) + 0.5))
+                        self.height = max(16, Int(scr_bounds.height * Float64(self.backing_scale) + 0.5))
+            _ = self.register_objc_responders()
+            if self.contract.ui_window_ptr == 0:
+                var win_cls = self._cls("UIWindow")
+                if win_cls != 0:
+                    var win_alloc = self._msg0(win_cls, "alloc")
+                    if win_alloc != 0:
+                        self.contract.ui_window_ptr = self._msg1_cgrect(win_alloc, "initWithFrame:", bounds)
+            if self.contract.ui_view_ptr == 0:
+                var view_cls = self.metal_view_cls if self.metal_view_cls != 0 else self._cls("UIView")
+                if view_cls != 0:
+                    var view_alloc = self._msg0(view_cls, "alloc")
+                    if view_alloc != 0:
+                        self.contract.ui_view_ptr = self._msg1_cgrect(view_alloc, "initWithFrame:", bounds)
+            if self.contract.ui_view_ptr != 0:
+                _ = self._msg1_int(self.contract.ui_view_ptr, "setMultipleTouchEnabled:", 1)
+                self._msg1_f64(self.contract.ui_view_ptr, "setContentScaleFactor:", Float64(self.backing_scale))
+                if self.contract.ca_metal_layer_ptr == 0:
+                    self.contract.ca_metal_layer_ptr = self._msg0(self.contract.ui_view_ptr, "layer")
+            if self.contract.ca_metal_layer_ptr == 0:
+                var layer_cls = self._cls("CAMetalLayer")
+                if layer_cls != 0:
+                    self.contract.ca_metal_layer_ptr = self._msg0(layer_cls, "layer")
+            if self.contract.ca_metal_layer_ptr != 0:
+                self._msg1_f64(self.contract.ca_metal_layer_ptr, "setContentsScale:", Float64(self.backing_scale))
+            if self.contract.ui_window_ptr != 0 and self.contract.ui_view_ptr != 0:
+                var vc_cls = self._cls("UIViewController")
+                if vc_cls != 0:
+                    var vc_alloc = self._msg0(vc_cls, "alloc")
+                    if vc_alloc != 0:
+                        self.ui_view_controller = self._msg0(vc_alloc, "init")
+                        if self.ui_view_controller != 0:
+                            _ = self._msg1_u64(self.ui_view_controller, "setView:", self.contract.ui_view_ptr)
+                            _ = self._msg1_u64(self.contract.ui_window_ptr, "setRootViewController:", self.ui_view_controller)
+                else:
+                    _ = self._msg1_u64(self.contract.ui_window_ptr, "addSubview:", self.contract.ui_view_ptr)
+                _ = self._msg0(self.contract.ui_window_ptr, "makeKeyAndVisible")
+            _ = self.refresh_safe_area_insets()
             var mm_cls = self._cls("CMMotionManager")
             if mm_cls != 0:
                 var mm_alloc = self._msg0(mm_cls, "alloc")
@@ -799,7 +1068,8 @@ struct IosWindow(WindowBackend):
                     if self.cm_motion_manager != 0:
                         _ = self._msg0(self.cm_motion_manager, "startAccelerometerUpdates")
                         _ = self._msg0(self.cm_motion_manager, "startGyroUpdates")
-            _ = self.register_objc_responders()
+            _ = configure_ios_audio_session()
+            _ = set_audio_session_active(True)
             self.refresh_thermal_and_battery()
         return True
 
@@ -807,6 +1077,7 @@ struct IosWindow(WindowBackend):
         if self.uikit_lib != 0:
             if not self.objc_responders_registered:
                 _ = self.register_objc_responders()
+            _ = self.refresh_safe_area_insets()
             _ = self.poll_coremotion()
             self.refresh_thermal_and_battery()
             # Apply thermal FPS cap to CADisplayLink if attached.

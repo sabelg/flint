@@ -163,6 +163,8 @@ def _verify_shot(
 def main() raises:
     var bootstrap_mode = False
     var no_rerun = env_value("FLINT_GATE_NO_RERUN") == "1"
+    var perf_only = False
+    var impacted_labs = False
     var args = argv()
     for i in range(1, len(args)):
         var a = String(args[i])
@@ -170,6 +172,10 @@ def main() raises:
             bootstrap_mode = True
         elif a == "--no-rerun":
             no_rerun = True
+        elif a == "--perf-only":
+            perf_only = True
+        elif a == "--impacted-labs":
+            impacted_labs = True
 
     var shot_names: List[String] = [
         "flint_spark",
@@ -191,68 +197,73 @@ def main() raises:
         return
 
     print("============================================================")
-    print(" FLINT GATE VERIFIER (Golden FLIP + perf_history p99)")
+    if perf_only:
+        print(" FLINT GATE VERIFIER (perf_history p50/p99" + (" --impacted-labs" if impacted_labs else "") + ")")
+    else:
+        print(" FLINT GATE VERIFIER (Golden FLIP + perf_history p99)")
     print("============================================================")
 
-    # 1. Golden-frame FLIP verification
-    var flip_suite = EngineBenchSuite("flint_v5_golden_flip")
-    _ = _verify_shot(
-        flip_suite,
-        "flint_spark",
-        "build/shots/flint_spark.png",
-        "tests/golden/shots/flint_spark.png",
-        tolerance=1,
-        spread_per_million=250,
-        flip_limit=0.01,
-    )
-    _ = _verify_shot(
-        flip_suite,
-        "open_world_noon_vista",
-        "build/shots/open_world_noon_vista.png",
-        "tests/golden/shots/open_world_noon_vista.png",
-        tolerance=4,
-        spread_per_million=1000,
-        flip_limit=0.02,
-    )
-    _ = _verify_shot(
-        flip_suite,
-        "open_world_golden_citadel",
-        "build/shots/open_world_golden_citadel.png",
-        "tests/golden/shots/open_world_golden_citadel.png",
-        tolerance=4,
-        spread_per_million=1000,
-        flip_limit=0.02,
-    )
-    _ = _verify_shot(
-        flip_suite,
-        "open_world_night_ltc_bokeh",
-        "build/shots/open_world_night_ltc_bokeh.png",
-        "tests/golden/shots/open_world_night_ltc_bokeh.png",
-        tolerance=4,
-        spread_per_million=1000,
-        flip_limit=0.02,
-    )
-    _ = _verify_shot(
-        flip_suite,
-        "flint_studio",
-        "build/shots/flint_studio.png",
-        "tests/golden/shots/flint_studio.png",
-        tolerance=4,
-        spread_per_million=1000,
-        flip_limit=0.02,
-    )
-    _ = _verify_shot(
-        flip_suite,
-        "flint_studio_smoke",
-        "build/shots/flint_studio_smoke.png",
-        "tests/golden/shots/flint_studio.png",
-        tolerance=4,
-        spread_per_million=1000,
-        flip_limit=0.02,
-    )
-    var flip_ok = flip_suite.print_summary()
+    # 1. Golden-frame FLIP verification (skipped in --perf-only mode)
+    var flip_ok = True
+    if not perf_only:
+        var flip_suite = EngineBenchSuite("flint_v5_golden_flip")
+        _ = _verify_shot(
+            flip_suite,
+            "flint_spark",
+            "build/shots/flint_spark.png",
+            "tests/golden/shots/flint_spark.png",
+            tolerance=1,
+            spread_per_million=250,
+            flip_limit=0.01,
+        )
+        _ = _verify_shot(
+            flip_suite,
+            "open_world_noon_vista",
+            "build/shots/open_world_noon_vista.png",
+            "tests/golden/shots/open_world_noon_vista.png",
+            tolerance=4,
+            spread_per_million=1000,
+            flip_limit=0.02,
+        )
+        _ = _verify_shot(
+            flip_suite,
+            "open_world_golden_citadel",
+            "build/shots/open_world_golden_citadel.png",
+            "tests/golden/shots/open_world_golden_citadel.png",
+            tolerance=4,
+            spread_per_million=1000,
+            flip_limit=0.02,
+        )
+        _ = _verify_shot(
+            flip_suite,
+            "open_world_night_ltc_bokeh",
+            "build/shots/open_world_night_ltc_bokeh.png",
+            "tests/golden/shots/open_world_night_ltc_bokeh.png",
+            tolerance=4,
+            spread_per_million=1000,
+            flip_limit=0.02,
+        )
+        _ = _verify_shot(
+            flip_suite,
+            "flint_studio",
+            "build/shots/flint_studio.png",
+            "tests/golden/shots/flint_studio.png",
+            tolerance=4,
+            spread_per_million=1000,
+            flip_limit=0.02,
+        )
+        _ = _verify_shot(
+            flip_suite,
+            "flint_studio_smoke",
+            "build/shots/flint_studio_smoke.png",
+            "tests/golden/shots/flint_studio.png",
+            tolerance=4,
+            spread_per_million=1000,
+            flip_limit=0.02,
+        )
+        flip_ok = flip_suite.print_summary()
 
-    # 2. Merge 5 lab CSVs and judge against docs/PERF_HISTORY.csv + docs/PERF_HISTORY.md
+    # 2. Merge lab CSVs and judge against docs/PERF_HISTORY.csv + docs/PERF_HISTORY.md
     var lab_csv_paths: List[String] = [
         "build/labs/lab_physics_perf.csv",
         "build/labs/lab_anim_perf.csv",
@@ -264,7 +275,9 @@ def main() raises:
     for i in range(len(lab_csv_paths)):
         var txt = _read_text(lab_csv_paths[i])
         if txt.byte_length() == 0:
-            raise Error("missing or empty lab CSV: " + lab_csv_paths[i])
+            if not impacted_labs:
+                raise Error("missing or empty lab CSV: " + lab_csv_paths[i])
+            continue
         lab_texts.append(txt)
     # Include optional v6 extended perf CSVs when emitted by CI/bench runs.
     var optional_csv_paths: List[String] = [
@@ -276,6 +289,8 @@ def main() raises:
         var otxt = _read_text(optional_csv_paths[i])
         if otxt.byte_length() > 0:
             lab_texts.append(otxt)
+    if len(lab_texts) == 0:
+        raise Error("[GateVerify] FAIL: checked == 0 lab CSVs in build/labs/ (refusing silent pass)")
 
     var pkg = resolve_lab_package("v5-gate")
     var date_s = resolve_lab_date("2026-11-20")
@@ -395,24 +410,28 @@ def main() raises:
 
     var perf_suite = EngineBenchSuite("flint_v5_perf_regression_gate")
     var missing_core = List[String]()
-    for k in range(len(metrics)):
-        var src = metrics[k].source
-        var is_core_lab = (
-            src == "lab_physics"
-            or src == "lab_anim"
-            or src == "lab_render"
-            or src == "lab_audio_ui"
-            or src == "lab_net"
-        )
-        if not is_core_lab:
-            continue
-        var seen = False
-        for i in range(len(findings)):
-            if findings[i].metric == metrics[k].name:
-                seen = True
-                break
-        if not seen:
-            missing_core.append(metrics[k].name)
+    if not impacted_labs:
+        for k in range(len(metrics)):
+            var src = metrics[k].source
+            var is_core_lab = (
+                src == "lab_physics"
+                or src == "lab_anim"
+                or src == "lab_render"
+                or src == "lab_audio_ui"
+                or src == "lab_net"
+            )
+            if not is_core_lab:
+                continue
+            var seen = False
+            for i in range(len(findings)):
+                if findings[i].metric == metrics[k].name:
+                    seen = True
+                    break
+            if not seen:
+                missing_core.append(metrics[k].name)
+
+    if len(findings) == 0:
+        raise Error("[GateVerify] FAIL: checked == 0 perf metrics against docs/PERF_HISTORY.csv (refusing silent pass)")
 
     var perf_ok = csv_results_ok and (not rerun_failed) and (len(missing_core) == 0)
     if not csv_results_ok:
@@ -496,4 +515,12 @@ def main() raises:
 
     if not flip_ok or not perf_ok:
         raise Error("Flint gate verification failed")
-    print("[GateVerify] PASS: All 6 golden FLIP checks and 33 p50/p99 perf gates passed.")
+    if perf_only:
+        print(
+            "[GateVerify] PASS: Verified "
+            + String(len(findings))
+            + " p50/p99 perf metric(s) against docs/PERF_HISTORY.csv"
+            + (" (--impacted-labs)." if impacted_labs else ".")
+        )
+    else:
+        print("[GateVerify] PASS: All 6 golden FLIP checks and " + String(len(findings)) + " p50/p99 perf gates passed.")

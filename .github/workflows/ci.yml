@@ -308,6 +308,14 @@ jobs:
       - name: Install Mojo 1.2 toolchain via Pixi (macOS arm64)
         run: pixi install
 
+      - name: Install MoltenVK & Vulkan loader (macOS arm64)
+        run: |
+          brew install molten-vk vulkan-loader
+          BREW_PREFIX="$(brew --prefix)"
+          echo "VK_ICD_FILENAMES=${BREW_PREFIX}/etc/vulkan/icd.d/MoltenVK_icd.json" >> "$GITHUB_ENV"
+          echo "VK_DRIVER_FILES=${BREW_PREFIX}/etc/vulkan/icd.d/MoltenVK_icd.json" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=${BREW_PREFIX}/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
       - name: Verify CLI, bridge parity, templates & import graph on macOS
         run: |
           python3 tools/gen_sketch_bridge.py --check
@@ -316,7 +324,7 @@ jobs:
           python3 tools/flint_cli.py new /tmp/flint-macos-smoke --template plugin-kit --json
           python3 tools/flint_cli.py test --project /tmp/flint-macos-smoke --dry-run --json
 
-      - name: Native Mojo macOS engine modules (minimal_spark, JobPool, AudioServer, SwapchainSurface) compile + smoke
+      - name: Native Mojo macOS engine modules (minimal_spark, CocoaWindow, MacOsAudioUnitSink, MoltenVK attach_macos_surface) compile + smoke
         run: |
           if ! pixi run which mojo >/dev/null 2>&1; then
             echo "[macOS Smoke] ERROR: Mojo toolchain missing after pixi install; refusing silent skip." >&2
@@ -326,28 +334,56 @@ jobs:
           python3 -c 'import os, tools.flint_cli as fc; fc._ensure_build_stamp(fc.ROOT, os.environ.copy())'
           # Compile real flagship minimal_spark example on macOS arm64 under --Werror
           pixi run mojo build examples/minimal_spark/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-spark-macos
+          FLINT_HEADLESS=1 ./build/flint-spark-macos --headless-smoke --out build/flint_spark_macos_smoke.png
+          test -s build/flint_spark_macos_smoke.png
           # Compile and run real subsystem suite (AudioServer, JobPool, Input, UI, Platforms)
           pixi run mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_macos_smoke
           FLINT_HEADLESS=1 ./build/test_macos_smoke
-          # Exercise real JobPool + AudioServer + SwapchainSurface + CocoaWindow + IosWindow on macOS
+          # Exercise live CocoaWindow + MacOsAudioUnitSink + MoltenVK attach_macos_surface + SwapchainSurface on macOS
           cat << 'EOF' > build/macos_platform_compile_smoke.mojo
           from flint.app.game_runtime import GamePresentPlugin, game_present_backend_for_target
           from flint.app.window_plugin import WindowPlugin
           from flint.audio import AudioServer
           from flint.core.jobs import JobPool
+          from flint.platform.macos_audio import MacOsAudioUnitSink, enumerate_coreaudio_output_devices
           from flint.platform.macos_window import CocoaWindow
           from flint.platform.ios_window import IosWindow
+          from flint.platform.vulkan import VulkanGpu
           from flint.render.swapchain_surface import SwapchainSurface, SURFACE_COCOA_METAL, SURFACE_IOS
           def main():
               var pool = JobPool(worker_count=2)
               var audio = AudioServer(sample_rate=48000)
+              var ca_devs = enumerate_coreaudio_output_devices()
+              var ca_sink = MacOsAudioUnitSink()
+              var ca_opened = ca_sink.open(sample_rate=48000, quantum_frames=256)
               var cw = CocoaWindow()
+              var cw_init = cw.initialize(320, 240, "Flint macOS Smoke")
+              var vk = VulkanGpu()
+              var vk_ok = vk.initialize(enable_swapchain=True)
+              var sc_ok = False
+              if vk_ok and cw_init and cw.ca_metal_layer != 0:
+                  var sc = vk.attach_macos_surface(cw.ca_metal_layer, width=320, height=240)
+                  sc_ok = sc.vk_swapchain != 0
+                  vk.close_swapchain()
               var iw = IosWindow()
               var ss = SwapchainSurface()
-              print(game_present_backend_for_target(), SURFACE_COCOA_METAL, SURFACE_IOS, pool.worker_count, audio.sample_rate)
+              print(
+                  "[macOS Live Smoke]",
+                  game_present_backend_for_target(),
+                  "vk_ok=", vk_ok,
+                  "cw_init=", cw_init,
+                  "sc_ok=", sc_ok,
+                  "ca_devs=", len(ca_devs),
+                  "ca_opened=", ca_opened,
+                  SURFACE_COCOA_METAL, SURFACE_IOS, pool.worker_count, audio.sample_rate,
+              )
+              if not vk_ok:
+                  print("[macOS Live Smoke] WARN: MoltenVK Vulkan device unavailable on headless runner:", vk.error)
+              ca_sink.close()
+              cw.shutdown()
+              vk.shutdown()
               pool.shutdown()
               _ = audio^
-              _ = cw^
               _ = iw^
               _ = ss^
           EOF
@@ -403,11 +439,17 @@ jobs:
           }
           New-Item -ItemType Directory -Force -Path build | Out-Null
           python -c "import os, tools.flint_cli as fc; fc._ensure_build_stamp(fc.ROOT, os.environ.copy())"
-          # Compile real flagship minimal_spark example on Windows x64 under --Werror
+          # Compile & execute real flagship minimal_spark example on Windows x64 under --Werror
           pixi run mojo build examples/minimal_spark/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-spark-win.exe
+          $env:FLINT_HEADLESS = "1"
+          & ./build/flint-spark-win.exe --headless
+          & ./build/flint-spark-win.exe --headless-smoke --out build/flint_spark_win_smoke.png
+          if (-not (Test-Path build/flint_spark_win_smoke.png) -or ((Get-Item build/flint_spark_win_smoke.png).Length -lt 128)) {
+            Write-Error "[Windows Smoke] ERROR: flint-spark-win.exe headless smoke PNG missing or empty."
+            exit 1
+          }
           # Compile and run real subsystem suite (AudioServer, JobPool, Input, UI, Platforms)
           pixi run mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_windows_smoke.exe
-          $env:FLINT_HEADLESS = "1"
           & ./build/test_windows_smoke.exe
           # Exercise real JobPool + AudioServer + SwapchainSurface + Win32Window + cross-OS Win32 primitives
           @"

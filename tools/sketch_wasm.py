@@ -322,6 +322,31 @@ def generate_worker_bootstrap_js(manifest: dict) -> str:
     """Emits a zero-dependency Dedicated Web Worker + SharedArrayBuffer / double-buffered transform-slab host."""
     manifest_json = json.dumps(manifest, separators=(",", ":"))
     worker_body = r"""
+let worldEx = null, worldPtr = 0;
+let pcgEx = null, pcgPtr = 0;
+let sharedWasmMem = null;
+let sharedMemoryBound = false;
+let pcgAttached = false;
+let sharedCtrl = null, sharedSlabs = null;
+let slabMaxFloats = 256 * 12;
+const _utf8 = typeof TextDecoder !== "undefined" ? new TextDecoder() : null;
+const _netState = { connected: false, connecting: false, rtcActive: false, peerId: 1, roomCode: "", relayUrl: "", rxQueue: [] };
+
+function _activeWasmMem() {
+  return sharedWasmMem || (worldEx && worldEx.memory) || (pcgEx && pcgEx.memory) || null;
+}
+
+function _readWasmUtf8(ptr, len) {
+  const mem = _activeWasmMem();
+  const start = ptr >>> 0;
+  if (!mem || len <= 0 || start + len > mem.buffer.byteLength) return "";
+  const bytes = new Uint8Array(mem.buffer, start, len);
+  if (_utf8) return _utf8.decode(bytes);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+  return out;
+}
+
 const _mathEnv = (() => {
   const m = Math;
   const ops = {
@@ -333,20 +358,42 @@ const _mathEnv = (() => {
     fma: (a, b, c) => a * b + c, trunc: m.trunc, round: m.round, rint: m.round,
   };
   const env = {
-    flint_net_join_room: () => 0, flint_net_poll: () => 0, flint_net_send: () => 0,
-    flint_net_recv: () => 0, flint_net_peer_id: () => 1, flint_net_state: () => 0,
+    flint_net_join_room: (codePtr, codeLen, relayPtr, relayLen) => {
+      const code = _readWasmUtf8(codePtr, codeLen);
+      const relay = relayLen > 0 ? _readWasmUtf8(relayPtr, relayLen) : "";
+      if (!code) return 0;
+      _netState.roomCode = code;
+      _netState.relayUrl = relay;
+      _netState.connecting = true;
+      self.postMessage({ type: "netJoinRoom", code, relay });
+      return 1;
+    },
+    flint_net_poll: () => _netState.rxQueue.length | 0,
+    flint_net_send: (ptr, len) => {
+      const mem = _activeWasmMem();
+      const start = ptr >>> 0;
+      if (!mem || len <= 0 || start + len > mem.buffer.byteLength) return 0;
+      const copy = new Uint8Array(mem.buffer, start, len).slice();
+      self.postMessage({ type: "netSend", payload: copy.buffer }, [copy.buffer]);
+      return len | 0;
+    },
+    flint_net_recv: (outPtr, maxBytes) => {
+      const mem = _activeWasmMem();
+      if (!mem || maxBytes <= 0 || _netState.rxQueue.length === 0) return 0;
+      const pkt = _netState.rxQueue.shift();
+      if (!pkt || pkt.byteLength === 0) return 0;
+      const start = outPtr >>> 0;
+      const n = Math.min(maxBytes | 0, pkt.byteLength);
+      if (start + n > mem.buffer.byteLength) return 0;
+      new Uint8Array(mem.buffer, start, n).set(pkt.subarray(0, n));
+      return n;
+    },
+    flint_net_peer_id: () => _netState.peerId | 0,
+    flint_net_state: () => (_netState.connected ? (_netState.rtcActive ? 3 : 2) : (_netState.connecting ? 1 : 0)),
   };
   for (const [k, fn] of Object.entries(ops)) { env[k] = fn; env[k + "f"] = fn; }
   return env;
 })();
-
-let worldEx = null, worldPtr = 0;
-let pcgEx = null, pcgPtr = 0;
-let sharedWasmMem = null;
-let sharedMemoryBound = false;
-let pcgAttached = false;
-let sharedCtrl = null, sharedSlabs = null;
-let slabMaxFloats = 256 * 12;
 
 function _moduleImportsMemory(mod) {
   try {
@@ -548,6 +595,22 @@ self.onmessage = async (ev) => {
       }
       return;
     }
+    if (msg.type === "netState") {
+      if (msg.connected !== undefined) _netState.connected = Boolean(msg.connected);
+      if (msg.connecting !== undefined) _netState.connecting = Boolean(msg.connecting);
+      if (msg.rtcActive !== undefined) _netState.rtcActive = Boolean(msg.rtcActive);
+      if (msg.peerId !== undefined) _netState.peerId = msg.peerId | 0;
+      if (msg.id) self.postMessage({ type: "netStateAck", id: msg.id, state: _mathEnv.flint_net_state(), peerId: _netState.peerId });
+      return;
+    }
+    if (msg.type === "netRecv") {
+      if (msg.payload) {
+        const bytes = msg.payload instanceof Uint8Array ? msg.payload : new Uint8Array(msg.payload);
+        if (bytes.byteLength > 0) _netState.rxQueue.push(bytes);
+      }
+      if (msg.id) self.postMessage({ type: "netRecvAck", id: msg.id, queued: _netState.rxQueue.length });
+      return;
+    }
     if (msg.type === "cookPcg" && pcgEx) {
       if (msg.params && typeof msg.params === "object") {
         for (const [pid, val] of Object.entries(msg.params)) {
@@ -562,8 +625,14 @@ self.onmessage = async (ev) => {
       const verts = new Float32Array(pMem.buffer, pcgEx.flint_pcg_vertex_ptr(pcgPtr) >>> 0, vCount * 12).slice();
       const idxs = new Uint32Array(pMem.buffer, pcgEx.flint_pcg_index_ptr(pcgPtr) >>> 0, iCount).slice();
       const insts = new Float32Array(pMem.buffer, pcgEx.flint_pcg_instance_ptr(pcgPtr) >>> 0, instCount * 12).slice();
+      const hashRaw = typeof pcgEx.flint_pcg_world_hash === "function" ? pcgEx.flint_pcg_world_hash(pcgPtr) : 0;
+      const worldHash = typeof hashRaw === "bigint" ? hashRaw.toString(16) : String(hashRaw >>> 0);
+      if (sharedMemoryBound && worldEx && typeof worldEx.flint_world_attach_pcg === "function") {
+        worldEx.flint_world_attach_pcg(worldPtr, pcgPtr);
+        pcgAttached = true;
+      }
       self.postMessage(
-        { type: "pcgCooked", id: msg.id, triCount, vertexCount: vCount, indexCount: iCount, instanceCount: instCount, pcgAttached, vertices: verts.buffer, indices: idxs.buffer, instances: insts.buffer },
+        { type: "pcgCooked", id: msg.id, triCount, vertexCount: vCount, indexCount: iCount, instanceCount: instCount, worldHash, pcgAttached, vertices: verts.buffer, indices: idxs.buffer, instances: insts.buffer },
         [verts.buffer, idxs.buffer, insts.buffer]
       );
       return;
@@ -620,6 +689,19 @@ self.onmessage = async (ev) => {
         "    worker = new Worker(workerUrl);\n"
         "    worker.onmessage = (ev) => {\n"
         "      const d = ev.data || {};\n"
+        "      if (d.type === 'netJoinRoom') {\n"
+        "        const client = options.roomClient || (typeof globalThis !== 'undefined' ? globalThis.flintRoomClient : null);\n"
+        "        if (client && typeof client.join === 'function') client.join(d.code, d.relay || undefined);\n"
+        "        if (typeof options.onNetJoinRoom === 'function') options.onNetJoinRoom(d.code, d.relay || '');\n"
+        "        return;\n"
+        "      }\n"
+        "      if (d.type === 'netSend') {\n"
+        "        const bytes = d.payload ? new Uint8Array(d.payload) : new Uint8Array(0);\n"
+        "        const client = options.roomClient || (typeof globalThis !== 'undefined' ? globalThis.flintRoomClient : null);\n"
+        "        if (client && typeof client.sendBinary === 'function' && bytes.byteLength > 0) client.sendBinary(bytes);\n"
+        "        if (typeof options.onNetSend === 'function') options.onNetSend(bytes);\n"
+        "        return;\n"
+        "      }\n"
         "      if (d.type === 'stepped') {\n"
         "        latestCount = d.count || 0;\n"
         "        if (d.shared && sharedSlabs) {\n"
@@ -654,12 +736,47 @@ self.onmessage = async (ev) => {
         "    });\n"
         "  }\n"
         "\n"
+        "  function syncNetState(state = {}) {\n"
+        "    if (!worker) return Promise.resolve({ state: 0, peerId: 1 });\n"
+        "    return _send({ type: 'netState', ...state });\n"
+        "  }\n"
+        "\n"
+        "  function pushNetRecv(bytes) {\n"
+        "    if (!worker || !bytes) return Promise.resolve({ queued: 0 });\n"
+        "    const u8 = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes).slice();\n"
+        "    return _send({ type: 'netRecv', payload: u8.buffer }, [u8.buffer]);\n"
+        "  }\n"
+        "\n"
+        "  function pumpRoomClient() {\n"
+        "    const client = options.roomClient || (typeof globalThis !== 'undefined' ? globalThis.flintRoomClient : null);\n"
+        "    if (!worker || !client) return;\n"
+        "    if (typeof client.getState === 'function') {\n"
+        "      const st = client.getState() || {};\n"
+        "      worker.postMessage({ type: 'netState', connected: Boolean(st.connected), connecting: Boolean(st.connecting), rtcActive: Boolean(st.rtcActive), peerId: st.peerId ?? 1 });\n"
+        "    }\n"
+        "    if (typeof client.recvBinary === 'function') {\n"
+        "      for (let i = 0; i < 16; i++) {\n"
+        "        const pkt = client.recvBinary();\n"
+        "        if (!pkt || pkt.byteLength === 0) break;\n"
+        "        const u8 = new Uint8Array(pkt).slice();\n"
+        "        worker.postMessage({ type: 'netRecv', payload: u8.buffer }, [u8.buffer]);\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "\n"
         "  function step(dt = 1 / 60, input = null) {\n"
+        "    pumpRoomClient();\n"
         "    return _send({ type: 'step', dt, input });\n"
         "  }\n"
         "\n"
-        "  function cookPcg(params = {}) {\n"
-        "    return _send({ type: 'cookPcg', params });\n"
+        "  async function cookPcg(params = {}) {\n"
+        "    const res = await _send({ type: 'cookPcg', params });\n"
+        "    return {\n"
+        "      ...res,\n"
+        "      vertices: res && res.vertices ? new Float32Array(res.vertices) : new Float32Array(0),\n"
+        "      indices: res && res.indices ? new Uint32Array(res.indices) : new Uint32Array(0),\n"
+        "      instances: res && res.instances ? new Float32Array(res.instances) : new Float32Array(0),\n"
+        "    };\n"
         "  }\n"
         "\n"
         "  function attachPcg() {\n"
@@ -708,6 +825,9 @@ self.onmessage = async (ev) => {
         "    step,\n"
         "    cookPcg,\n"
         "    attachPcg,\n"
+        "    syncNetState,\n"
+        "    pushNetRecv,\n"
+        "    pumpRoomClient,\n"
         "    spawnBody,\n"
         "    spawnCharacter,\n"
         "    stepCharacter,\n"

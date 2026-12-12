@@ -13,6 +13,7 @@ from std.memory import bitcast
 from std.sys.info import CompilationTarget
 from flint.platform.dynlib import dl_open, dl_sym, dl_close
 from flint.platform.input import InputState
+from flint.platform.os import get_time, os_sleep_ms
 from flint.platform.traits import (
     WindowBackend,
     LifecycleEvent,
@@ -535,6 +536,7 @@ struct CocoaWindow(WindowBackend):
     var vkb_visible: Bool
     var safe_insets: SafeAreaInsets
     var thermal_state: ThermalPowerState
+    var last_frame_time_s: Float64
 
     def __init__(out self):
         self.ns_app = 0
@@ -575,6 +577,7 @@ struct CocoaWindow(WindowBackend):
         self.vkb_visible = False
         self.safe_insets = SafeAreaInsets()
         self.thermal_state = ThermalPowerState()
+        self.last_frame_time_s = 0.0
 
     def __moveinit__(out self, deinit existing: Self):
         self.ns_app = existing.ns_app
@@ -615,6 +618,7 @@ struct CocoaWindow(WindowBackend):
         self.vkb_visible = existing.vkb_visible
         self.safe_insets = existing.safe_insets
         self.thermal_state = existing.thermal_state
+        self.last_frame_time_s = existing.last_frame_time_s
         existing.ns_app = 0
         existing.ns_window = 0
         existing.ns_view = 0
@@ -1146,6 +1150,54 @@ struct CocoaWindow(WindowBackend):
                 _ = self._msg0(pool, "drain")
         else:
             _ = input.uses_legacy_jsdev()
+
+    def wait_events(mut self, timeout_ms: Int) -> Bool:
+        """Waits up to `timeout_ms` for an AppKit `NSEvent` without dequeuing it (returns True if an event arrived)."""
+        var clamped_ms = max(0, timeout_ms)
+        comptime if CompilationTarget.is_macos():
+            if not self.active() or self.ns_app == 0 or self.fn_msg_send == 0:
+                if clamped_ms > 0:
+                    os_sleep_ms(clamped_ms)
+                return False
+            var cls_pool = self._objc_cls("NSAutoreleasePool")
+            var pool = self._msg0(self._msg0(cls_pool, "alloc"), "init")
+            var cls_date = self._objc_cls("NSDate")
+            var until_date = UInt64(0)
+            if cls_date != 0 and clamped_ms > 0:
+                var sel_date = self._objc_sel("dateWithTimeIntervalSinceNow:")
+                var fn_p = self.fn_msg_send
+                comptime DateFn = def(UInt64, UInt64, Float64) thin abi("C") -> UInt64
+                until_date = Pointer(to=fn_p).unsafe_bitcast[DateFn]()[unsafe_offset=0](
+                    cls_date, sel_date, Float64(clamped_ms) / Float64(1000.0)
+                )
+            var mode = self._nsstring("kCFRunLoopDefaultMode")
+            var sel_next = self._objc_sel("nextEventMatchingMask:untilDate:inMode:dequeue:")
+            var fn_p2 = self.fn_msg_send
+            comptime NextEventFn = def(
+                UInt64, UInt64, UInt64, UInt64, UInt64, UInt8
+            ) thin abi("C") -> UInt64
+            var ev = Pointer(to=fn_p2).unsafe_bitcast[NextEventFn]()[unsafe_offset=0](
+                self.ns_app, sel_next, 0xFFFFFFFFFFFFFFFF, until_date, mode, 0
+            )
+            if pool != 0:
+                _ = self._msg0(pool, "drain")
+            return ev != 0
+        else:
+            if clamped_ms > 0:
+                os_sleep_ms(min(clamped_ms, 100))
+            return False
+
+    def wait_for_frame(mut self, max_wait_ms: Int = 17):
+        """Paces non-swapchain Cocoa frames to ~60 Hz (capped by `max_wait_ms`) using monotonic clock."""
+        var now = get_time()
+        var target_dt = Float64(max(1, max_wait_ms)) / Float64(1000.0)
+        if self.last_frame_time_s > 0.0:
+            var rem_s = (self.last_frame_time_s + target_dt) - now
+            if rem_s > 0.001:
+                var sleep_ms = min(max(1, max_wait_ms), Int(rem_s * Float64(1000.0)))
+                os_sleep_ms(sleep_ms)
+                now = get_time()
+        self.last_frame_time_s = now
 
     def present_argb(mut self, pixels: List[UInt32], width: Int, height: Int):
         comptime if CompilationTarget.is_macos():
