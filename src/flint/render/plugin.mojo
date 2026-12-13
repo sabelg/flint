@@ -114,6 +114,7 @@ from flint.render.render_world import (
     GaussianSplatPacket,
     RenderCameraPacket,
     RenderExtractor,
+    RenderPhysicsSyncPlugin,
     RenderWorld,
     ScalableRenderer,
     TerrainClipmapPacket,
@@ -1514,6 +1515,7 @@ def _dispatch_gpu_skinning_mode(
     gpu.push_scratch[11] = UInt32(wj_dst_words) if has_wide_j else UInt32(0)
     gpu.push_scratch[12] = UInt32(cor_dst_words) if has_cor else UInt32(0)
     gpu.push_scratch[13] = UInt32(ex_dst_words) if has_extra4 else UInt32(0)
+    gpu.push_scratch[14] = UInt32(gpu.skinned_mesh_morph_stride(skin_entry.mesh_entry.mesh_id))
 
     _ = gpu._ensure_dq_skinning_pipeline()
     var ds_skin = gpu.desc_sets[0] if len(gpu.desc_sets) > 0 else gpu.desc_set
@@ -2461,6 +2463,8 @@ struct RenderPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             )
         if not app.resources.has[RenderPluginStateResource]():
             app.insert_resource[RenderPluginStateResource](RenderPluginStateResource())
+        # v12 (#044): Auto-register live physics shallow-water & wind-mirror sync hook with RenderPlugin.
+        RenderPhysicsSyncPlugin().build(app)
 
         var b_gt = app.world.bit_for[GlobalTransform]()
         var b_prev = app.world.bit_for[PrevGlobalTransform]()

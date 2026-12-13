@@ -32,17 +32,18 @@ from flint.platform.vulkan import (
     PIPELINE_TRANSFER,
     VulkanGpu,
 )
-from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
-from flint.render.aaa_visbuffer import (
-    AAA_PUSH_WORDS,
-    BIND_AAA_GLOBALS,
-    BIND_AAA_HDR_OUT,
-    BIND_AAA_HISTORY,
-    BIND_AAA_OIT_NODES,
-    BIND_AAA_POST_SCRATCH,
+from flint.render.spirv import AaaSpirvModule, IMAGE_FORMAT_RGBA16F, MODEL_GL_COMPUTE
+from flint.render.aaa_post_tsr import (
+    BIND_TSR4_CUR_TEX,
+    BIND_TSR4_HDR,
+    BIND_TSR4_HIST_TEX,
+    BIND_TSR4_LOCK_IMG,
+    BIND_TSR4_LOCK_TEX,
+    BIND_TSR4_META_TEX,
+    BIND_TSR4_OUT_IMG,
+    BIND_TSR4_POST,
+    TSR4_PUSH_WORDS,
 )
-from flint.render.aaa_oit_volumetrics import AAA_OIT_REACTIVE_BASE_WORDS
-from flint.render.aaa_post_tsr import _emit_catmull_rom_5tap_hist
 
 comptime SOTA_ML_UP_NF: Int = 6
 comptime SOTA_ML_UP_DEFAULT_WEIGHTS: String = "/flint-models/_train/render/weights/sota_ml_upscale_v1.flmlw"
@@ -153,165 +154,106 @@ def sota_ml_up_mlp_cpu(w: SotaMlUpWeights, f: Array[Float32, 6]) -> Tuple[Float3
 
 
 def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
-    """Learned TSR resolve. Push layout identical to `aaa_tsr_v3_resolve_shader`:
-    0 src_w, 1 src_h, 2 dst_w, 3 dst_h, 4 history weight (> 0.001 enables history), 5 hist_in,
-    6 hist_out, 7 dst scratch offset, 8 sharpening."""
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
-    var b_globals = s.buffer(BIND_AAA_GLOBALS)
-    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
-    var b_hist = s.buffer(BIND_AAA_HISTORY)
-    var b_oit = s.buffer(BIND_AAA_OIT_NODES)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    """Learned TSR v4 Image-Backed Resolve (`BIND_TSR4_*` 8-binding layout, drop-in for `aaa_tsr_v4_image_resolve_shader`).
+
+    Uses hardware-bilinear `RGBA16F` `VkImage` inputs/outputs (`tex_cur`, `tex_hist`, `tex_meta`, `tex_lock`,
+    `img_out`, `img_lock`) + direct `b_hdr` writeback and replaces the hand-tuned variance box `gamma` and
+    temporal blend weight `w_cur` with a baked-constant `6 -> H (ReLU) -> 2` MLP per output pixel!
+    Push layout identical to `aaa_tsr_v4_image_resolve_shader`:
+      0=out_w, 1=out_h, 2=render_w, 3=render_h, 4=reset_history, 5=base_blend_alpha_bits,
+      6=normal_lock_thresh_bits, 7=jitter_x_px_bits, 8=jitter_y_px_bits, 9=ycocg_gamma_bits, 10=rcas_sharp_bits."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
+    var b_hdr = s.buffer(BIND_TSR4_HDR)
+    var b_post = s.buffer(BIND_TSR4_POST)
+    _ = b_post
+    var tex_cur = s.sampled_image_2d(BIND_TSR4_CUR_TEX)
+    var tex_hist = s.sampled_image_2d(BIND_TSR4_HIST_TEX)
+    var tex_meta = s.sampled_image_2d(BIND_TSR4_META_TEX)
+    var tex_lock = s.sampled_image_2d(BIND_TSR4_LOCK_TEX)
+    var img_out = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=IMAGE_FORMAT_RGBA16F)
+    var img_lock = s.storage_image_2d(BIND_TSR4_LOCK_IMG, format=IMAGE_FORMAT_RGBA16F)
 
     var dx = s.invocation_axis(0)
     var dy = s.invocation_axis(1)
-    var src_w = s.push_word(0)
-    var src_h = s.push_word(1)
-    var dst_w = s.push_word(2)
-    var dst_h = s.push_word(3)
-    var base_hist_w = s.push_float(4)
-    var hist_in_off = s.push_word(5)
-    var hist_out_off = s.push_word(6)
-    var dst_scratch_off = s.push_word(7)
-    var sharp_amt = s.nclamp(s.push_float(8), s.float(0.0), s.float(1.0))
-    s.return_if(s.logical_or(s.uge(dx, dst_w), s.uge(dy, dst_h)))
+    var out_w = s.push_word(0)
+    var out_h = s.push_word(1)
+    var ren_w = s.umax(s.uint(1), s.push_word(2))
+    var ren_h = s.umax(s.uint(1), s.push_word(3))
+    var reset_h = s.ine(s.push_word(4), s.uint(0))
+    var base_alpha = s.nclamp(s.push_float(5), s.float(0.03), s.float(1.0))
+    var norm_thresh = s.nclamp(s.push_float(6), s.float(0.0), s.float(1.0))
+    var jit_x_px = s.push_float(7)
+    var jit_y_px = s.push_float(8)
+    _ = s.push_float(9)
+    var rcas_sharp = s.nclamp(s.push_float(10), s.float(0.0), s.float(1.0))
+    s.return_if(s.logical_or(s.uge(dx, out_w), s.uge(dy, out_h)))
 
-    var f_sw = s.float_from_uint(src_w)
-    var f_sh = s.float_from_uint(src_h)
-    var f_dw = s.float_from_uint(dst_w)
-    var f_dh = s.float_from_uint(dst_h)
-    var uv_u = s.fdiv(s.fadd(s.float_from_uint(dx), s.float(0.5)), f_dw)
-    var uv_v = s.fdiv(s.fadd(s.float_from_uint(dy), s.float(0.5)), f_dh)
-    var jx_px = s.load_float(b_globals, s.uint(151))
-    var jy_px = s.load_float(b_globals, s.uint(152))
-    var fx_raw = s.fsub(s.fadd(s.fmul(uv_u, f_sw), jx_px), s.float(0.5))
-    var fy_raw = s.fsub(s.fsub(s.fmul(uv_v, f_sh), jy_px), s.float(0.5))
-    var fx = s.nclamp(fx_raw, s.float(0.0), s.nmax(s.float(0.0), s.fsub(f_sw, s.float(1.0))))
-    var fy = s.nclamp(fy_raw, s.float(0.0), s.nmax(s.float(0.0), s.fsub(f_sh, s.float(1.0))))
-    var ix0 = s.umin(s.isub(src_w, s.uint(1)), s.saturate_uint(s.ffloor(fx)))
-    var iy0 = s.umin(s.isub(src_h, s.uint(1)), s.saturate_uint(s.ffloor(fy)))
-    var ix1 = s.umin(s.isub(src_w, s.uint(1)), s.iadd(ix0, s.uint(1)))
-    var iy1 = s.umin(s.isub(src_h, s.uint(1)), s.iadd(iy0, s.uint(1)))
-    var tx = s.nclamp(s.fsub(fx, s.float_from_uint(ix0)), s.float(0.0), s.float(1.0))
-    var ty = s.nclamp(s.fsub(fy, s.float_from_uint(iy0)), s.float(0.0), s.float(1.0))
+    var fow = s.float_from_uint(out_w)
+    var foh = s.float_from_uint(out_h)
+    var frw = s.float_from_uint(ren_w)
+    var frh = s.float_from_uint(ren_h)
+    var inv_ow = s.fdiv(s.float(1.0), fow)
+    var inv_oh = s.fdiv(s.float(1.0), foh)
+    var inv_rw = s.fdiv(s.float(1.0), frw)
+    var inv_rh = s.fdiv(s.float(1.0), frh)
+
+    var u = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), inv_ow)
+    var v = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), inv_oh)
+
+    # Sub-pixel unjittered coordinate + squared distance to nearest render texel
+    var fx_raw = s.fsub(s.fadd(s.fmul(u, frw), jit_x_px), s.float(0.5))
+    var fy_raw = s.fsub(s.fsub(s.fmul(v, frh), jit_y_px), s.float(0.5))
     var near_x = s.ffloor(s.fadd(fx_raw, s.float(0.5)))
     var near_y = s.ffloor(s.fadd(fy_raw, s.float(0.5)))
     var sdx = s.fsub(fx_raw, near_x)
     var sdy = s.fsub(fy_raw, near_y)
     var sub_d2 = s.nmin(s.float(1.0), s.fma(sdx, sdx, s.fmul(sdy, sdy)))
 
-    var p00 = s.imul(s.iadd(s.imul(iy0, src_w), ix0), s.uint(8))
-    var p10 = s.imul(s.iadd(s.imul(iy0, src_w), ix1), s.uint(8))
-    var p01 = s.imul(s.iadd(s.imul(iy1, src_w), ix0), s.uint(8))
-    var p11 = s.imul(s.iadd(s.imul(iy1, src_w), ix1), s.uint(8))
-    var om_tx = s.fsub(s.float(1.0), tx)
-    var om_ty = s.fsub(s.float(1.0), ty)
-    var w00 = s.fmul(om_tx, om_ty)
-    var w10 = s.fmul(tx, om_ty)
-    var w01 = s.fmul(om_tx, ty)
-    var w11 = s.fmul(tx, ty)
-    var cur = List[UInt32]()
-    for c in range(3):
-        var o = s.uint(UInt32(c))
-        cur.append(
-            s.fma(
-                s.load_float(b_hdr, s.iadd(p00, o)),
-                w00,
-                s.fma(s.load_float(b_hdr, s.iadd(p10, o)), w10, s.fma(s.load_float(b_hdr, s.iadd(p01, o)), w01, s.fmul(s.load_float(b_hdr, s.iadd(p11, o)), w11))),
-            )
-        )
+    var u_cur = s.nclamp(s.fma(jit_x_px, inv_rw, u), s.float(0.0), s.float(1.0))
+    var v_cur = s.nclamp(s.fma(s.fneg(jit_y_px), inv_rh, v), s.float(0.0), s.float(1.0))
+    var uv_cur = s.vec2(u_cur, v_cur)
 
-    var ix_c = s.umin(s.isub(src_w, s.uint(1)), s.saturate_uint(s.nmax(s.float(0.0), near_x)))
-    var iy_c = s.umin(s.isub(src_h, s.uint(1)), s.saturate_uint(s.nmax(s.float(0.0), near_y)))
-    var p_center = s.imul(s.iadd(s.imul(iy_c, src_w), ix_c), s.uint(8))
-    var best_p = s.uvar(p_center)
-    var best_z = s.fvar(s.load_float(b_hdr, s.iadd(p_center, s.uint(3))))
+    # 3x3 hardware-bilinear neighborhood around unjittered current pixel
+    var c_mid = s.sample_2d_lod(tex_cur, uv_cur, s.float(0.0))
+    var c_l = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u_cur, inv_rw), v_cur), s.float(0.0))
+    var c_r = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u_cur, inv_rw), v_cur), s.float(0.0))
+    var c_t = s.sample_2d_lod(tex_cur, s.vec2(u_cur, s.fsub(v_cur, inv_rh)), s.float(0.0))
+    var c_b = s.sample_2d_lod(tex_cur, s.vec2(u_cur, s.fadd(v_cur, inv_rh)), s.float(0.0))
+    var c_tl = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u_cur, inv_rw), s.fsub(v_cur, inv_rh)), s.float(0.0))
+    var c_tr = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u_cur, inv_rw), s.fsub(v_cur, inv_rh)), s.float(0.0))
+    var c_bl = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u_cur, inv_rw), s.fadd(v_cur, inv_rh)), s.float(0.0))
+    var c_br = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u_cur, inv_rw), s.fadd(v_cur, inv_rh)), s.float(0.0))
+
+    var cr = s.extract_f(c_mid, 0); var cg = s.extract_f(c_mid, 1); var cb = s.extract_f(c_mid, 2)
+    var lr = s.extract_f(c_l, 0); var lg = s.extract_f(c_l, 1); var lb = s.extract_f(c_l, 2)
+    var rr = s.extract_f(c_r, 0); var rg = s.extract_f(c_r, 1); var rb = s.extract_f(c_r, 2)
+    var tr = s.extract_f(c_t, 0); var tg = s.extract_f(c_t, 1); var tb = s.extract_f(c_t, 2)
+    var br = s.extract_f(c_b, 0); var bg = s.extract_f(c_b, 1); var bb = s.extract_f(c_b, 2)
+
+    var cur_r = s.fma(cr, s.float(0.52), s.fmul(s.fadd(s.fadd(lr, rr), s.fadd(tr, br)), s.float(0.12)))
+    var cur_g = s.fma(cg, s.float(0.52), s.fmul(s.fadd(s.fadd(lg, rg), s.fadd(tg, bg)), s.float(0.12)))
+    var cur_b = s.fma(cb, s.float(0.52), s.fmul(s.fadd(s.fadd(lb, rb), s.fadd(tb, bb)), s.float(0.12)))
+
+    # Karis-weighted 3x3 YCoCg first & second moments (`m1`, `m2`)
     var sum_wk = s.fvar(s.float(0.0))
-    var m1_y = s.fvar(s.float(0.0))
-    var m2_y = s.fvar(s.float(0.0))
-    var m1_co = s.fvar(s.float(0.0))
-    var m2_co = s.fvar(s.float(0.0))
-    var m1_cg = s.fvar(s.float(0.0))
-    var m2_cg = s.fvar(s.float(0.0))
-    var mins = List[UInt32]()
-    var maxs = List[UInt32]()
-    var laps = List[UInt32]()
-    for _ in range(3):
-        mins.append(s.fvar(s.float(1e9)))
-        maxs.append(s.fvar(s.float(-1e9)))
-        laps.append(s.fvar(s.float(0.0)))
-    for ny in range(-1, 2):
-        for nx in range(-1, 2):
-            var sx_n = ix_c
-            if nx < 0:
-                sx_n = s.select_u(s.uge(ix_c, s.uint(1)), s.isub(ix_c, s.uint(1)), s.uint(0))
-            elif nx > 0:
-                sx_n = s.umin(s.isub(src_w, s.uint(1)), s.iadd(ix_c, s.uint(1)))
-            var sy_n = iy_c
-            if ny < 0:
-                sy_n = s.select_u(s.uge(iy_c, s.uint(1)), s.isub(iy_c, s.uint(1)), s.uint(0))
-            elif ny > 0:
-                sy_n = s.umin(s.isub(src_h, s.uint(1)), s.iadd(iy_c, s.uint(1)))
-            var np = s.imul(s.iadd(s.imul(sy_n, src_w), sx_n), s.uint(8))
-            var nrgb = [s.load_float(b_hdr, np), s.load_float(b_hdr, s.iadd(np, s.uint(1))), s.load_float(b_hdr, s.iadd(np, s.uint(2)))]
-            var nz = s.load_float(b_hdr, s.iadd(np, s.uint(3)))
-            s.begin_if(s.flt(nz, s.load_f(best_z)))
-            s.store(best_z, nz)
-            s.store(best_p, np)
-            s.end_if()
-            for c in range(3):
-                if (nx == 0 and abs(ny) == 1) or (ny == 0 and abs(nx) == 1):
-                    s.store(laps[c], s.fadd(s.load_f(laps[c]), nrgb[c]))
-                s.store(mins[c], s.nmin(s.load_f(mins[c]), nrgb[c]))
-                s.store(maxs[c], s.nmax(s.load_f(maxs[c]), nrgb[c]))
-            var ny_c = s.fma(nrgb[0], s.float(0.25), s.fma(nrgb[1], s.float(0.5), s.fmul(nrgb[2], s.float(0.25))))
-            var nco = s.fmul(s.fsub(nrgb[0], nrgb[2]), s.float(0.5))
-            var ncg = s.fma(nrgb[1], s.float(0.5), s.fmul(s.fadd(nrgb[0], nrgb[2]), s.float(-0.25)))
-            var wk = s.fdiv(s.float(1.0), s.fma(s.nmax(s.float(0.0), ny_c), s.float(0.25), s.float(1.0)))
-            s.store(sum_wk, s.fadd(s.load_f(sum_wk), wk))
-            s.store(m1_y, s.fma(ny_c, wk, s.load_f(m1_y)))
-            s.store(m2_y, s.fma(s.fmul(ny_c, ny_c), wk, s.load_f(m2_y)))
-            s.store(m1_co, s.fma(nco, wk, s.load_f(m1_co)))
-            s.store(m2_co, s.fma(s.fmul(nco, nco), wk, s.load_f(m2_co)))
-            s.store(m1_cg, s.fma(ncg, wk, s.load_f(m1_cg)))
-            s.store(m2_cg, s.fma(s.fmul(ncg, ncg), wk, s.load_f(m2_cg)))
-
-    var bp = s.load_u(best_p)
-    var cur_z = s.load_f(best_z)
-    var vel_u = s.load_float(b_hdr, s.iadd(bp, s.uint(4)))
-    var vel_v = s.load_float(b_hdr, s.iadd(bp, s.uint(5)))
-    var cur_nx = s.load_float(b_hdr, s.iadd(bp, s.uint(6)))
-    var cur_ny = s.load_float(b_hdr, s.iadd(bp, s.uint(7)))
-    var sharp = List[UInt32]()
-    for c in range(3):
-        var raw = s.fma(s.fsub(cur[c], s.fmul(s.load_f(laps[c]), s.float(0.25))), sharp_amt, cur[c])
-        sharp.append(s.nmax(s.float(0.0), s.nclamp(raw, s.load_f(mins[c]), s.load_f(maxs[c]))))
-    var res_r = s.fvar(sharp[0])
-    var res_g = s.fvar(sharp[1])
-    var res_b = s.fvar(sharp[2])
-
-    var src_pix_idx = s.iadd(s.imul(iy_c, src_w), ix_c)
-    var reactive = s.load_float(b_oit, s.iadd(s.uint(UInt32(AAA_OIT_REACTIVE_BASE_WORDS)), src_pix_idx))
-    var prev_u = s.fsub(uv_u, vel_u)
-    var prev_v = s.fsub(uv_v, vel_v)
-    var valid_reproj = s.logical_and(
-        s.logical_and(s.fgt(base_hist_w, s.float(0.001)), s.flt(reactive, s.float(0.55))),
-        s.logical_and(
-            s.logical_and(s.fge(prev_u, s.float(0.0)), s.flt(prev_u, s.float(1.0))),
-            s.logical_and(s.fge(prev_v, s.float(0.0)), s.flt(prev_v, s.float(1.0))),
-        ),
-    )
-    s.begin_if(valid_reproj)
-    var h_cat = _emit_catmull_rom_5tap_hist(s, b_hist, hist_in_off, dst_w, dst_h, f_dw, f_dh, prev_u, prev_v)
-    var hr = h_cat[0]
-    var hg = h_cat[1]
-    var hb = h_cat[2]
-    var hz = h_cat[3]
-    var rel_dz = s.fdiv(s.fabs(s.fsub(cur_z, hz)), s.nmax(s.float(0.1), cur_z))
-    s.begin_if(s.flt(rel_dz, s.float(0.10)))
-    var vpx_x = s.fmul(vel_u, f_dw)
-    var vpx_y = s.fmul(vel_v, f_dh)
-    var vel_px = s.fsqrt(s.fma(vpx_x, vpx_x, s.fmul(vpx_y, vpx_y)))
+    var m1_y = s.fvar(s.float(0.0)); var m1_co = s.fvar(s.float(0.0)); var m1_cg = s.fvar(s.float(0.0))
+    var m2_y = s.fvar(s.float(0.0)); var m2_co = s.fvar(s.float(0.0)); var m2_cg = s.fvar(s.float(0.0))
+    var taps = [c_mid, c_l, c_r, c_t, c_b, c_tl, c_tr, c_bl, c_br]
+    for ti in range(9):
+        var t_r = s.extract_f(taps[ti], 0)
+        var t_g = s.extract_f(taps[ti], 1)
+        var t_b = s.extract_f(taps[ti], 2)
+        var ty_c = s.fma(t_r, s.float(0.25), s.fma(t_g, s.float(0.5), s.fmul(t_b, s.float(0.25))))
+        var tco_c = s.fmul(s.fsub(t_r, t_b), s.float(0.5))
+        var tcg_c = s.fma(t_g, s.float(0.5), s.fmul(s.fadd(t_r, t_b), s.float(-0.25)))
+        var wk = s.fdiv(s.float(1.0), s.fma(s.nmax(s.float(0.0), ty_c), s.float(0.25), s.float(1.0)))
+        s.store(sum_wk, s.fadd(s.load_f(sum_wk), wk))
+        s.store(m1_y, s.fma(ty_c, wk, s.load_f(m1_y)))
+        s.store(m1_co, s.fma(tco_c, wk, s.load_f(m1_co)))
+        s.store(m1_cg, s.fma(tcg_c, wk, s.load_f(m1_cg)))
+        s.store(m2_y, s.fma(s.fmul(ty_c, ty_c), wk, s.load_f(m2_y)))
+        s.store(m2_co, s.fma(s.fmul(tco_c, tco_c), wk, s.load_f(m2_co)))
+        s.store(m2_cg, s.fma(s.fmul(tcg_c, tcg_c), wk, s.load_f(m2_cg)))
     var inv_swk = s.fdiv(s.float(1.0), s.nmax(s.float(1e-5), s.load_f(sum_wk)))
     var mu_y = s.fmul(s.load_f(m1_y), inv_swk)
     var mu_co = s.fmul(s.load_f(m1_co), inv_swk)
@@ -319,25 +261,112 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
     var sig_y = s.fsqrt(s.nmax(s.float(1e-7), s.fsub(s.fmul(s.load_f(m2_y), inv_swk), s.fmul(mu_y, mu_y))))
     var sig_co = s.fsqrt(s.nmax(s.float(1e-7), s.fsub(s.fmul(s.load_f(m2_co), inv_swk), s.fmul(mu_co, mu_co))))
     var sig_cg = s.fsqrt(s.nmax(s.float(1e-7), s.fsub(s.fmul(s.load_f(m2_cg), inv_swk), s.fmul(mu_cg, mu_cg))))
+
+    # Read render-res meta (`vel_x, vel_y, depth, reactive`)
+    var meta = s.sample_2d_lod(tex_meta, uv_cur, s.float(0.0))
+    var vel_u = s.extract_f(meta, 0)
+    var vel_v = s.extract_f(meta, 1)
+    var cur_z = s.extract_f(meta, 2)
+    var reactive = s.nclamp(s.extract_f(meta, 3), s.float(0.0), s.float(1.0))
+
+    var hist_u = s.fsub(u, vel_u)
+    var hist_v = s.fsub(v, vel_v)
+    var in_hist = s.logical_and(
+        s.logical_and(s.fge(hist_u, s.float(0.0)), s.flt(hist_u, s.float(1.0))),
+        s.logical_and(s.fge(hist_v, s.float(0.0)), s.flt(hist_v, s.float(1.0))),
+    )
+
+    # 5-tap Jimenez Catmull-Rom bicubic history on hardware bilinear `tex_hist`
+    var h_pos_x = s.fsub(s.fmul(hist_u, fow), s.float(0.5))
+    var h_pos_y = s.fsub(s.fmul(hist_v, foh), s.float(0.5))
+    var tc_x = s.fadd(s.ffloor(h_pos_x), s.float(0.5))
+    var tc_y = s.fadd(s.ffloor(h_pos_y), s.float(0.5))
+    var fx = s.fsub(h_pos_x, s.ffloor(h_pos_x))
+    var fy = s.fsub(h_pos_y, s.ffloor(h_pos_y))
+    var fx2 = s.fmul(fx, fx)
+    var fy2 = s.fmul(fy, fy)
+
+    var w0x = s.fmul(fx, s.fma(fx, s.fsub(s.float(1.0), s.fmul(fx, s.float(0.5))), s.float(-0.5)))
+    var w1x = s.fma(fx2, s.fma(fx, s.float(1.5), s.float(-2.5)), s.float(1.0))
+    var w2x = s.fmul(fx, s.fma(fx, s.fma(fx, s.float(-1.5), s.float(2.0)), s.float(0.5)))
+    var w3x = s.fmul(fx2, s.fma(fx, s.float(0.5), s.float(-0.5)))
+    var w12x = s.fadd(w1x, w2x)
+    var off12x = s.fdiv(w2x, s.nmax(s.float(1e-4), w12x))
+
+    var w0y = s.fmul(fy, s.fma(fy, s.fsub(s.float(1.0), s.fmul(fy, s.float(0.5))), s.float(-0.5)))
+    var w1y = s.fma(fy2, s.fma(fy, s.float(1.5), s.float(-2.5)), s.float(1.0))
+    var w2y = s.fmul(fy, s.fma(fy, s.fma(fy, s.float(-1.5), s.float(2.0)), s.float(0.5)))
+    var w3y = s.fmul(fy2, s.fma(fy, s.float(0.5), s.float(-0.5)))
+    var w12y = s.fadd(w1y, w2y)
+    var off12y = s.fdiv(w2y, s.nmax(s.float(1e-4), w12y))
+
+    var u0 = s.fmul(s.fsub(tc_x, s.float(1.0)), inv_ow)
+    var u12 = s.fmul(s.fadd(tc_x, off12x), inv_ow)
+    var u3 = s.fmul(s.fadd(tc_x, s.float(2.0)), inv_ow)
+    var v0 = s.fmul(s.fsub(tc_y, s.float(1.0)), inv_oh)
+    var v12 = s.fmul(s.fadd(tc_y, off12y), inv_oh)
+    var v3 = s.fmul(s.fadd(tc_y, s.float(2.0)), inv_oh)
+
+    var s0 = s.sample_2d_lod(tex_hist, s.vec2(u12, v0), s.float(0.0))
+    var s1 = s.sample_2d_lod(tex_hist, s.vec2(u0, v12), s.float(0.0))
+    var s2 = s.sample_2d_lod(tex_hist, s.vec2(u12, v12), s.float(0.0))
+    var s3 = s.sample_2d_lod(tex_hist, s.vec2(u3, v12), s.float(0.0))
+    var s4 = s.sample_2d_lod(tex_hist, s.vec2(u12, v3), s.float(0.0))
+
+    var k0 = s.fmul(w12x, w0y)
+    var k1 = s.fmul(w0x, w12y)
+    var k2 = s.fmul(w12x, w12y)
+    var k3 = s.fmul(w3x, w12y)
+    var k4 = s.fmul(w12x, w3y)
+    var k_sum = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), s.fadd(s.fadd(k0, k1), s.fadd(k2, s.fadd(k3, k4)))))
+
+    var hr = s.nmax(s.float(0.0), s.fmul(s.fma(s.extract_f(s0, 0), k0, s.fma(s.extract_f(s1, 0), k1, s.fma(s.extract_f(s2, 0), k2, s.fma(s.extract_f(s3, 0), k3, s.fmul(s.extract_f(s4, 0), k4))))), k_sum))
+    var hg = s.nmax(s.float(0.0), s.fmul(s.fma(s.extract_f(s0, 1), k0, s.fma(s.extract_f(s1, 1), k1, s.fma(s.extract_f(s2, 1), k2, s.fma(s.extract_f(s3, 1), k3, s.fmul(s.extract_f(s4, 1), k4))))), k_sum))
+    var hb = s.nmax(s.float(0.0), s.fmul(s.fma(s.extract_f(s0, 2), k0, s.fma(s.extract_f(s1, 2), k1, s.fma(s.extract_f(s2, 2), k2, s.fma(s.extract_f(s3, 2), k3, s.fmul(s.extract_f(s4, 2), k4))))), k_sum))
+
+    # Persistent lock & normal/depth consistency from `tex_lock` + `b_hdr`
+    var prev_lock = s.sample_2d_lod(tex_lock, s.vec2(hist_u, hist_v), s.float(0.0))
+    var prev_conf = s.nclamp(s.extract_f(prev_lock, 0), s.float(0.0), s.float(16.0))
+    var prev_nx = s.extract_f(prev_lock, 1)
+    var prev_ny = s.extract_f(prev_lock, 2)
+    var prev_z = s.extract_f(prev_lock, 3)
+    var rel_dz = s.fdiv(s.fabs(s.fsub(cur_z, prev_z)), s.nmax(s.float(0.1), cur_z))
+    var z_ok = s.flt(rel_dz, s.float(0.10))
+
+    var sx_n = s.umin(s.isub(ren_w, s.uint(1)), s.uint_from_float(s.fmul(u_cur, frw)))
+    var sy_n = s.umin(s.isub(ren_h, s.uint(1)), s.uint_from_float(s.fmul(v_cur, frh)))
+    var src_hb = s.imul(s.iadd(s.imul(sy_n, ren_w), sx_n), s.uint(8))
+    var cur_nx = s.load_float(b_hdr, s.iadd(src_hb, s.uint(6)))
+    var cur_ny = s.load_float(b_hdr, s.iadd(src_hb, s.uint(7)))
+    var n_err = s.fadd(s.fabs(s.fsub(cur_nx, prev_nx)), s.fabs(s.fsub(cur_ny, prev_ny)))
+    var n_ok = s.fge(s.fsub(s.float(1.0), s.fmul(n_err, s.float(0.5))), norm_thresh)
+    var valid_h = s.logical_and(
+        s.logical_not(reset_h),
+        s.logical_and(in_hist, s.logical_and(z_ok, s.logical_and(n_ok, s.flt(reactive, s.float(0.55))))),
+    )
+
+    # Compute 6-feature vector and evaluate baked-constant MLP `6 -> H (ReLU) -> 2` -> `(gamma, w_cur)`
     var hy_raw = s.fma(hr, s.float(0.25), s.fma(hg, s.float(0.5), s.fmul(hb, s.float(0.25))))
     var hco_raw = s.fmul(s.fsub(hr, hb), s.float(0.5))
     var hcg_raw = s.fma(hg, s.float(0.5), s.fmul(s.fadd(hr, hb), s.float(-0.25)))
     var d_y = s.fsub(hy_raw, mu_y)
     var d_co = s.fsub(hco_raw, mu_co)
     var d_cg = s.fsub(hcg_raw, mu_cg)
-    # history deviation in unit-sigma boxes (before the learned box size)
     var r_unit = s.nmax(
         s.fdiv(s.fabs(d_y), s.nmax(s.float(1e-4), sig_y)),
         s.nmax(s.fdiv(s.fabs(d_co), s.nmax(s.float(1e-4), sig_co)), s.fdiv(s.fabs(d_cg), s.nmax(s.float(1e-4), sig_cg))),
     )
-    # features
+    var vpx_x = s.fmul(vel_u, fow)
+    var vpx_y = s.fmul(vel_v, foh)
+    var vel_px = s.fsqrt(s.fma(vpx_x, vpx_x, s.fmul(vpx_y, vpx_y)))
     var feats = List[UInt32]()
     feats.append(sub_d2)
     feats.append(s.nmin(s.fmul(vel_px, s.float(0.25)), s.float(4.0)))
     feats.append(s.nmin(s.fmul(rel_dz, s.float(10.0)), s.float(4.0)))
     feats.append(s.fmul(s.nmin(s.nmax(s.fsub(r_unit, s.float(1.0)), s.float(0.0)), s.float(8.0)), s.float(0.25)))
     feats.append(s.fmul(s.nmin(s.fdiv(sig_y, s.fadd(s.nmax(s.float(0.0), mu_y), s.float(0.02))), s.float(4.0)), s.float(0.5)))
-    feats.append(s.fdiv(f_sw, f_dw))
+    feats.append(s.fdiv(frw, fow))
+
     var o0 = s.float(w.b2(0))
     var o1 = s.float(w.b2(1))
     for j in range(w.hidden):
@@ -351,8 +380,8 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
     var sg1 = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.exp2(s.fmul(o1, s.float(-1.442695)))))
     var gamma = s.fma(sg0, s.float(1.5), s.float(0.5))
     var w_cur = s.fma(sg1, s.float(0.98), s.float(0.02))
-    var max_rat = s.nmax(s.float(1.0), s.fdiv(r_unit, gamma))
-    var clip_s = s.fdiv(s.float(1.0), max_rat)
+
+    var clip_s = s.fdiv(s.float(1.0), s.nmax(s.float(1.0), s.fdiv(r_unit, gamma)))
     var hy_c = s.fma(d_y, clip_s, mu_y)
     var hco = s.fma(d_co, clip_s, mu_co)
     var hcg = s.fma(d_cg, clip_s, mu_cg)
@@ -360,33 +389,58 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
     var chr = s.nmax(s.float(0.0), s.fadd(tmp_yc, hco))
     var chg = s.nmax(s.float(0.0), s.fadd(hy_c, hcg))
     var chb = s.nmax(s.float(0.0), s.fsub(tmp_yc, hco))
+
+    var eff_conf = s.select_f(valid_h, s.nmin(s.float(16.0), s.fadd(prev_conf, s.float(1.0))), s.float(1.0))
     var react_atten = s.nclamp(s.fsub(s.float(1.0), s.fmul(reactive, s.float(1.85))), s.float(0.0), s.float(1.0))
-    var hw = s.fmul(s.fsub(s.float(1.0), w_cur), react_atten)
-    var cw = s.fsub(s.float(1.0), hw)
-    s.store(res_r, s.fma(chr, hw, s.fmul(sharp[0], cw)))
-    s.store(res_g, s.fma(chg, hw, s.fmul(sharp[1], cw)))
-    s.store(res_b, s.fma(chb, hw, s.fmul(sharp[2], cw)))
-    s.end_if()
+    var hw_ml = s.fmul(s.fsub(s.float(1.0), s.nmax(w_cur, base_alpha)), react_atten)
+    var blend_a = s.select_f(valid_h, s.nclamp(s.fsub(s.float(1.0), hw_ml), s.float(0.02), s.float(1.0)), s.float(1.0))
+
+    # Karis-tonemapped temporal blend
+    var cur_l = s.fma(cur_r, s.float(0.2126), s.fma(cur_g, s.float(0.7152), s.fmul(cur_b, s.float(0.0722))))
+    var hist_l = s.fma(chr, s.float(0.2126), s.fma(chg, s.float(0.7152), s.fmul(chb, s.float(0.0722))))
+    var kc = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.nmax(s.float(0.0), cur_l)))
+    var kh = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.nmax(s.float(0.0), hist_l)))
+    var om_a = s.fsub(s.float(1.0), blend_a)
+    var tr_k = s.fma(s.fmul(cur_r, kc), blend_a, s.fmul(s.fmul(chr, kh), om_a))
+    var tg_k = s.fma(s.fmul(cur_g, kc), blend_a, s.fmul(s.fmul(chg, kh), om_a))
+    var tb_k = s.fma(s.fmul(cur_b, kc), blend_a, s.fmul(s.fmul(chb, kh), om_a))
+    var out_lk = s.fma(tr_k, s.float(0.2126), s.fma(tg_k, s.float(0.7152), s.fmul(tb_k, s.float(0.0722))))
+    var inv_k = s.fdiv(s.float(1.0), s.nmax(s.float(0.01), s.fsub(s.float(1.0), out_lk)))
+
+    var fin_r_v = s.fvar(s.fmul(tr_k, inv_k))
+    var fin_g_v = s.fvar(s.fmul(tg_k, inv_k))
+    var fin_b_v = s.fvar(s.fmul(tb_k, inv_k))
+
+    # RCAS sharpening clamped to 5-tap neighborhood
+    s.begin_if(s.fgt(rcas_sharp, s.float(0.001)))
+    var r_c = s.load_f(fin_r_v); var g_c = s.load_f(fin_g_v); var b_c = s.load_f(fin_b_v)
+    var r_mn = s.nmin(r_c, s.nmin(s.nmin(lr, rr), s.nmin(tr, br)))
+    var r_mx = s.nmax(r_c, s.nmax(s.nmax(lr, rr), s.nmax(tr, br)))
+    var g_mn = s.nmin(g_c, s.nmin(s.nmin(lg, rg), s.nmin(tg, bg)))
+    var g_mx = s.nmax(g_c, s.nmax(s.nmax(lg, rg), s.nmax(tg, bg)))
+    var b_mn = s.nmin(b_c, s.nmin(s.nmin(lb, rb), s.nmin(tb, bb)))
+    var b_mx = s.nmax(b_c, s.nmax(s.nmax(lb, rb), s.nmax(tb, bb)))
+    var l_mn = s.fma(r_mn, s.float(0.25), s.fma(g_mn, s.float(0.5), s.fmul(b_mn, s.float(0.25))))
+    var l_mx = s.fma(r_mx, s.float(0.25), s.fma(g_mx, s.float(0.5), s.fmul(b_mx, s.float(0.25))))
+    var peak_w = s.fmul(s.nclamp(s.fdiv(l_mn, s.nmax(s.float(1e-4), s.fmul(l_mx, s.float(4.0)))), s.float(0.0), s.float(0.25)), rcas_sharp)
+    var w_neg = s.fneg(peak_w)
+    var inv_w_rcas = s.fdiv(s.float(1.0), s.nmax(s.float(0.1), s.fma(w_neg, s.float(4.0), s.float(1.0))))
+    s.store(fin_r_v, s.nclamp(s.fmul(s.fma(s.fadd(s.fadd(lr, rr), s.fadd(tr, br)), w_neg, r_c), inv_w_rcas), r_mn, r_mx))
+    s.store(fin_g_v, s.nclamp(s.fmul(s.fma(s.fadd(s.fadd(lg, rg), s.fadd(tg, bg)), w_neg, g_c), inv_w_rcas), g_mn, g_mx))
+    s.store(fin_b_v, s.nclamp(s.fmul(s.fma(s.fadd(s.fadd(lb, rb), s.fadd(tb, bb)), w_neg, b_c), inv_w_rcas), b_mn, b_mx))
     s.end_if()
 
-    var fin_r = s.load_f(res_r)
-    var fin_g = s.load_f(res_g)
-    var fin_b = s.load_f(res_b)
-    var dst_pix = s.iadd(s.imul(dy, dst_w), dx)
-    var ho_idx = s.iadd(hist_out_off, s.imul(dst_pix, s.uint(4)))
-    s.store_float(b_hist, ho_idx, fin_r)
-    s.store_float(b_hist, s.iadd(ho_idx, s.uint(1)), fin_g)
-    s.store_float(b_hist, s.iadd(ho_idx, s.uint(2)), fin_b)
-    s.store_float(b_hist, s.iadd(ho_idx, s.uint(3)), cur_z)
-    var post_out = s.iadd(dst_scratch_off, s.imul(dst_pix, s.uint(8)))
-    s.store_float(b_post, post_out, fin_r)
-    s.store_float(b_post, s.iadd(post_out, s.uint(1)), fin_g)
-    s.store_float(b_post, s.iadd(post_out, s.uint(2)), fin_b)
-    s.store_float(b_post, s.iadd(post_out, s.uint(3)), cur_z)
-    s.store_float(b_post, s.iadd(post_out, s.uint(4)), vel_u)
-    s.store_float(b_post, s.iadd(post_out, s.uint(5)), vel_v)
-    s.store_float(b_post, s.iadd(post_out, s.uint(6)), cur_nx)
-    s.store_float(b_post, s.iadd(post_out, s.uint(7)), cur_ny)
+    var fin_r = s.load_f(fin_r_v)
+    var fin_g = s.load_f(fin_g_v)
+    var fin_b = s.load_f(fin_b_v)
+    var coord = s.uvec2(dx, dy)
+    s.image_write(img_out, coord, s.vec4(fin_r, fin_g, fin_b, eff_conf))
+    s.image_write(img_lock, coord, s.vec4(eff_conf, cur_nx, cur_ny, cur_z))
+    var out_hb = s.imul(s.iadd(s.imul(dy, out_w), dx), s.uint(8))
+    s.store_float(b_hdr, out_hb, fin_r)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(1)), fin_g)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(2)), fin_b)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(3)), cur_z)
     return s.finish()
 
 

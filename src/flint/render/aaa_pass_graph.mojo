@@ -61,6 +61,11 @@ struct AaaRenderGraphIds(Copyable, ImplicitlyCopyable, Movable):
     var tsr: Int
     var tsr4_cur: Int
     var tsr4_meta: Int
+    var vsm_img: Int
+    var tsr4_hist_a: Int
+    var tsr4_hist_b: Int
+    var tsr4_lock_a: Int
+    var tsr4_lock_b: Int
 
 
 def build_v6_ssa_aaa_render_graph(
@@ -92,13 +97,14 @@ def build_v6_ssa_aaa_render_graph(
     enable_bloom: Bool = False,
     enable_display_tonemap_ui: Bool = False,
     preserve_vis_depth_for_picking: Bool = True,
+    enable_pathtrace: Bool = False,
 ) -> AaaRenderGraphIds:
-    """Builds the live Flint v10 SSA-versioned DAG with explicit `ResourceVersion` edges,
+    """Builds the live Flint v12 SSA-versioned DAG with explicit `ResourceVersion` edges,
     dynamic-rendering pass merging, Hi-Z Phase 2 disocclusion, async-compute VSM/Atmosphere/Cloud split,
-    conditional feature passes (`SotaShadowGpu`, `SotaAtmosphere`, `Froxel`, `RtSunShadow`,
-    `CloudShadowMap`, `ReSTIR` + `MAX_TC_NRC` via `add_opt_in_neural_lighting_passes`, `SpecReblur`,
-    `3DGS`, `Bloom`, `DisplayTonemapUi`), real `OffsetAllocator`-bound transient images
-    (`Tsr4CurTransientImg`/`Tsr4MetaTransientImg`), and exported sink."""
+    conditional `PathTraceAndDenoise` + feature passes (`SotaShadowGpu`, `SotaAtmosphere`, `Froxel`,
+    `RtSunShadow`, `CloudShadowMap`, `ReSTIR` + `MAX_TC_NRC`, `SpecReblur`, `3DGS`, `Bloom`,
+    `DisplayTonemapUi`), graph-tracked `vsm_img` / `tsr4_hist_a/b` / `tsr4_lock_a/b` transitions,
+    real `OffsetAllocator`-bound transient images, and exported sink."""
     rg = AaaRenderGraph()
     var pix_r = max(1, render_w * render_h)
     var pix_o = max(1, output_w * output_h)
@@ -115,6 +121,11 @@ def build_v6_ssa_aaa_render_graph(
     var r_tsr4_meta = rg.add_resource(
         "Tsr4MetaTransientImg", max(4096, max(req_tsr4_meta.size, pix_r * 8)), transient=True, is_image=True
     )
+    var r_vsm_img = rg.add_resource("VsmPhysicalAtlasImg", 2048 * 2048 * 4, transient=False, is_image=True)
+    var r_tsr4_hist_a = rg.add_resource("Tsr4HistAImg", pix_o * 8, transient=False, is_image=True)
+    var r_tsr4_hist_b = rg.add_resource("Tsr4HistBImg", pix_o * 8, transient=False, is_image=True)
+    var r_tsr4_lock_a = rg.add_resource("Tsr4LockAImg", pix_o * 8, transient=False, is_image=True)
+    var r_tsr4_lock_b = rg.add_resource("Tsr4LockBImg", pix_o * 8, transient=False, is_image=True)
     var r_vsm_req = rg.add_resource("VsmPageRequests", VSM_TABLE_WORDS * 4, transient=False, is_image=False)
     var r_hdr = rg.add_resource("LinearHdrScratch", pix_r * 32, transient=True, is_image=False)
     var r_svgf = rg.add_resource("SvgfPingPong", pix_r * 32, transient=False, is_image=False)
@@ -156,6 +167,62 @@ def build_v6_ssa_aaa_render_graph(
     if req_tsr4_meta.size > 0:
         rg.set_resource_requirements(r_tsr4_meta, req_tsr4_meta)
 
+    if enable_pathtrace:
+        var w_pt_hdr = rg.ssa_write(r_hdr, RG_USAGE_COMPUTE_WRITE)
+        var w_pt_tsr = rg.ssa_write(r_tsr, RG_USAGE_COMPUTE_WRITE)
+        var w_pt_cur = rg.ssa_write(r_tsr4_cur, RG_USAGE_COMPUTE_WRITE)
+        var w_pt_meta = rg.ssa_write(r_tsr4_meta, RG_USAGE_COMPUTE_WRITE)
+        var p_pt = List[RgResourceAccess]()
+        p_pt.append(w_pt_hdr[0].copy())
+        p_pt.append(w_pt_tsr[0].copy())
+        p_pt.append(w_pt_cur[0].copy())
+        p_pt.append(w_pt_meta[0].copy())
+        _ = rg.add_pass_ssa("PathTraceAndDenoise", p_pt, RG_QUEUE_GRAPHICS)
+
+        if enable_bloom:
+            var w_blm_pt = rg.ssa_write(r_tsr, RG_USAGE_COMPUTE_WRITE)
+            var pbl_pt = List[RgResourceAccess]()
+            pbl_pt.append(rg.ssa_read(rg.ssa_current_version(r_tsr), RG_USAGE_COMPUTE_READ))
+            pbl_pt.append(w_blm_pt[0].copy())
+            _ = rg.add_pass_ssa("Bloom", pbl_pt, RG_QUEUE_GRAPHICS)
+
+        if enable_display_tonemap_ui:
+            var w_disp1_pt = rg.ssa_write(r_display, RG_USAGE_COMPUTE_WRITE)
+            var ptone_pt = List[RgResourceAccess]()
+            ptone_pt.append(rg.ssa_read(rg.ssa_current_version(r_tsr), RG_USAGE_COMPUTE_READ))
+            ptone_pt.append(rg.ssa_read(w_pt_cur[1], RG_USAGE_COMPUTE_READ))
+            ptone_pt.append(rg.ssa_read(w_pt_meta[1], RG_USAGE_COMPUTE_READ))
+            ptone_pt.append(w_disp1_pt[0].copy())
+            _ = rg.add_pass_ssa("CinemaDisplayTonemap", ptone_pt, RG_QUEUE_GRAPHICS)
+
+            var w_disp_pt = rg.ssa_write(r_display, RG_USAGE_COLOR_ATT_WRITE)
+            var pui_pt = List[RgResourceAccess]()
+            pui_pt.append(rg.ssa_read(w_disp1_pt[1], RG_USAGE_COMPUTE_READ))
+            pui_pt.append(w_disp_pt[0].copy())
+            _ = rg.add_pass_ssa("DisplayTonemapUi", pui_pt, RG_QUEUE_GRAPHICS)
+
+        _ = rg.compile(cull_dead_passes=True)
+        return AaaRenderGraphIds(
+            vis=r_vis,
+            depth=r_hiz,
+            indirect=r_indirect,
+            indirect_p2=r_indirect_p2,
+            candidates=r_candidates,
+            vsm_req=r_vsm_req,
+            hdr=r_hdr,
+            oit=r_oit,
+            post_img=r_tsr4_cur,
+            svgf=r_svgf,
+            tsr=r_tsr,
+            tsr4_cur=r_tsr4_cur,
+            tsr4_meta=r_tsr4_meta,
+            vsm_img=r_vsm_img,
+            tsr4_hist_a=r_tsr4_hist_a,
+            tsr4_hist_b=r_tsr4_hist_b,
+            tsr4_lock_a=r_tsr4_lock_a,
+            tsr4_lock_b=r_tsr4_lock_b,
+        )
+
     var w_ind = rg.ssa_write(r_indirect, RG_USAGE_COMPUTE_WRITE)
     var w_ind2 = rg.ssa_write(r_indirect_p2, RG_USAGE_COMPUTE_WRITE)
     var w_cand = rg.ssa_write(r_candidates, RG_USAGE_COMPUTE_WRITE)
@@ -185,10 +252,12 @@ def build_v6_ssa_aaa_render_graph(
 
     # Async-compute pre-lighting wave: VSM page marking + optional SotaAtmosphere / CloudShadowMap
     var w_vsm = rg.ssa_write(r_vsm_req, RG_USAGE_COMPUTE_WRITE)
+    var w_vsm_img = rg.ssa_write(r_vsm_img, RG_USAGE_DEPTH_ATT_WRITE)
     var p2 = List[RgResourceAccess]()
     p2.append(rg.ssa_read(w_vis2[1], RG_USAGE_COMPUTE_READ))
     p2.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
     p2.append(w_vsm[0].copy())
+    p2.append(w_vsm_img[0].copy())
     _ = rg.add_pass_ssa("VsmMarkPagesAsync", p2, RG_QUEUE_ASYNC_COMPUTE)
 
     var v_atmo = rg.ssa_current_version(r_sota_atmo)
@@ -196,7 +265,7 @@ def build_v6_ssa_aaa_render_graph(
         var w_atmo = rg.ssa_write(r_sota_atmo, RG_USAGE_COMPUTE_WRITE)
         var pa = List[RgResourceAccess]()
         pa.append(w_atmo[0].copy())
-        _ = rg.add_pass_ssa("SotaAtmosphere", pa, RG_QUEUE_GRAPHICS)
+        _ = rg.add_pass_ssa("SotaAtmosphere", pa, RG_QUEUE_ASYNC_COMPUTE)
         v_atmo = w_atmo[1]
 
     var v_cloud = rg.ssa_current_version(r_cloud_sh)
@@ -204,7 +273,7 @@ def build_v6_ssa_aaa_render_graph(
         var w_cld = rg.ssa_write(r_cloud_sh, RG_USAGE_COMPUTE_WRITE)
         var pc = List[RgResourceAccess]()
         pc.append(w_cld[0].copy())
-        _ = rg.add_pass_ssa("CloudShadowMap", pc, RG_QUEUE_GRAPHICS)
+        _ = rg.add_pass_ssa("CloudShadowMap", pc, RG_QUEUE_ASYNC_COMPUTE)
         v_cloud = w_cld[1]
 
     # Pre-shade lighting preparation passes on Graphics queue
@@ -214,6 +283,7 @@ def build_v6_ssa_aaa_render_graph(
         var psh = List[RgResourceAccess]()
         psh.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
         psh.append(rg.ssa_read(w_vsm[1], RG_USAGE_COMPUTE_READ))
+        psh.append(rg.ssa_read(w_vsm_img[1], RG_USAGE_COMPUTE_READ))
         psh.append(w_sh[0].copy())
         _ = rg.add_pass_ssa("SotaShadowGpu", psh, RG_QUEUE_GRAPHICS)
         v_sota_sh = w_sh[1]
@@ -256,6 +326,7 @@ def build_v6_ssa_aaa_render_graph(
     p3.append(rg.ssa_read(w_vis2[1], RG_USAGE_COMPUTE_READ))
     p3.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
     p3.append(rg.ssa_read(w_vsm[1], RG_USAGE_COMPUTE_READ))
+    p3.append(rg.ssa_read(w_vsm_img[1], RG_USAGE_COMPUTE_READ))
     p3.append(rg.ssa_read(w_cl[1], RG_USAGE_COMPUTE_READ))
     if enable_sota_shadow_gpu:
         p3.append(rg.ssa_read(v_sota_sh, RG_USAGE_COMPUTE_READ))
@@ -344,9 +415,13 @@ def build_v6_ssa_aaa_render_graph(
         pgs.append(w_gs[0].copy())
         _ = rg.add_pass_ssa("3DGS", pgs, RG_QUEUE_GRAPHICS)
 
-    # TSR v4 writes real transient `Tsr4CurTransientImg` & `Tsr4MetaTransientImg` (aliased when picking doesn't pin Vis/Depth)
+    # TSR v4 writes real transient `Tsr4CurTransientImg` & `Tsr4MetaTransientImg` + graph-tracked `tsr4_hist/lock` ping-pong images
     var w_tsr_cur = rg.ssa_write(r_tsr4_cur, RG_USAGE_COMPUTE_WRITE)
     var w_tsr_meta = rg.ssa_write(r_tsr4_meta, RG_USAGE_COMPUTE_WRITE)
+    var w_tsr_ha = rg.ssa_write(r_tsr4_hist_a, RG_USAGE_COMPUTE_WRITE)
+    var w_tsr_hb = rg.ssa_write(r_tsr4_hist_b, RG_USAGE_COMPUTE_WRITE)
+    var w_tsr_la = rg.ssa_write(r_tsr4_lock_a, RG_USAGE_COMPUTE_WRITE)
+    var w_tsr_lb = rg.ssa_write(r_tsr4_lock_b, RG_USAGE_COMPUTE_WRITE)
     var w_tsr = rg.ssa_write(r_tsr, RG_USAGE_COMPUTE_WRITE)
     var p6 = List[RgResourceAccess]()
     if preserve_vis_depth_for_picking:
@@ -355,6 +430,10 @@ def build_v6_ssa_aaa_render_graph(
     p6.append(rg.ssa_read(w_oit[1], RG_USAGE_COMPUTE_READ))
     p6.append(w_tsr_cur[0].copy())
     p6.append(w_tsr_meta[0].copy())
+    p6.append(w_tsr_ha[0].copy())
+    p6.append(w_tsr_hb[0].copy())
+    p6.append(w_tsr_la[0].copy())
+    p6.append(w_tsr_lb[0].copy())
     p6.append(w_tsr[0].copy())
     _ = rg.add_pass_ssa("FlintTsrV4ResolveAndHdr", p6, RG_QUEUE_GRAPHICS)
 
@@ -407,6 +486,11 @@ def build_v6_ssa_aaa_render_graph(
         tsr=r_tsr,
         tsr4_cur=r_tsr4_cur,
         tsr4_meta=r_tsr4_meta,
+        vsm_img=r_vsm_img,
+        tsr4_hist_a=r_tsr4_hist_a,
+        tsr4_hist_b=r_tsr4_hist_b,
+        tsr4_lock_a=r_tsr4_lock_a,
+        tsr4_lock_b=r_tsr4_lock_b,
     )
 
 

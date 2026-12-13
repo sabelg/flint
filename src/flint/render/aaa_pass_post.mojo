@@ -56,8 +56,10 @@ def compute_live_tsr_mip_bias(render_w: Int, output_w: Int, extra_bias: Float32 
 
 
 def aaa_fxaa_upscale_spatial_fallback_shader() -> List[UInt32]:
-    """FXAA 3.11-style luma edge-detect spatial AA + bilinear upscale fallback when TSR history is disabled,
+    """Full 3x3 FXAA 3.11 luma edge-detect spatial AA + bilinear upscale fallback when TSR history is disabled,
     running cleanly even when `tsr_scale < 1.0` (`render_w < output_w`).
+    Samples all 9 taps (M, N, S, E, W, NW, NE, SW, SE), computes full 3x3 Sobel orientation + gradient side
+    selection + 2-step edge endpoint span blend + FXAA 3.11 cubic smoothstep subpixel anti-aliasing.
     Shares `BIND_TSR4_*` layout (`tex_cur` at 2, `img_out` at 6, `b_hdr` at 0).
     Push[0]=output_w, Push[1]=output_h, Push[2]=edge_threshold_bits, Push[3]=subpix_blend_bits,
     Push[4]=render_w (0 -> output_w), Push[5]=render_h (0 -> output_h)."""
@@ -84,34 +86,114 @@ def aaa_fxaa_upscale_spatial_fallback_shader() -> List[UInt32]:
     var ih_src = s.fdiv(s.float(1.0), s.float_from_uint(rh))
     var u = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), iw_out)
     var v = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), ih_out)
+    var u_w = s.fsub(u, iw_src); var u_e = s.fadd(u, iw_src)
+    var v_n = s.fsub(v, ih_src); var v_s = s.fadd(v, ih_src)
 
+    # Full 3x3 neighborhood fetch (M, N, S, E, W, NW, NE, SW, SE)
     var cm = s.sample_2d_lod(tex_src, s.vec2(u, v), s.float(0.0))
-    var cn = s.sample_2d_lod(tex_src, s.vec2(u, s.fsub(v, ih_src)), s.float(0.0))
-    var cs = s.sample_2d_lod(tex_src, s.vec2(u, s.fadd(v, ih_src)), s.float(0.0))
-    var ce = s.sample_2d_lod(tex_src, s.vec2(s.fadd(u, iw_src), v), s.float(0.0))
-    var cw = s.sample_2d_lod(tex_src, s.vec2(s.fsub(u, iw_src), v), s.float(0.0))
+    var cn = s.sample_2d_lod(tex_src, s.vec2(u, v_n), s.float(0.0))
+    var cs = s.sample_2d_lod(tex_src, s.vec2(u, v_s), s.float(0.0))
+    var ce = s.sample_2d_lod(tex_src, s.vec2(u_e, v), s.float(0.0))
+    var cw = s.sample_2d_lod(tex_src, s.vec2(u_w, v), s.float(0.0))
+    var cnw = s.sample_2d_lod(tex_src, s.vec2(u_w, v_n), s.float(0.0))
+    var cne = s.sample_2d_lod(tex_src, s.vec2(u_e, v_n), s.float(0.0))
+    var csw = s.sample_2d_lod(tex_src, s.vec2(u_w, v_s), s.float(0.0))
+    var cse = s.sample_2d_lod(tex_src, s.vec2(u_e, v_s), s.float(0.0))
 
-    var lm = s.fma(s.extract_f(cm, 0), s.float(0.299), s.fma(s.extract_f(cm, 1), s.float(0.587), s.fmul(s.extract_f(cm, 2), s.float(0.114))))
-    var ln = s.fma(s.extract_f(cn, 0), s.float(0.299), s.fma(s.extract_f(cn, 1), s.float(0.587), s.fmul(s.extract_f(cn, 2), s.float(0.114))))
-    var ls = s.fma(s.extract_f(cs, 0), s.float(0.299), s.fma(s.extract_f(cs, 1), s.float(0.587), s.fmul(s.extract_f(cs, 2), s.float(0.114))))
-    var le = s.fma(s.extract_f(ce, 0), s.float(0.299), s.fma(s.extract_f(ce, 1), s.float(0.587), s.fmul(s.extract_f(ce, 2), s.float(0.114))))
-    var lw = s.fma(s.extract_f(cw, 0), s.float(0.299), s.fma(s.extract_f(cw, 1), s.float(0.587), s.fmul(s.extract_f(cw, 2), s.float(0.114))))
+    # Perceptual tone-compressed luma `l / (1 + l)` so HDR highlights don't overwhelm edge contrast
+    var lm_r = s.fma(s.extract_f(cm, 0), s.float(0.299), s.fma(s.extract_f(cm, 1), s.float(0.587), s.fmul(s.extract_f(cm, 2), s.float(0.114))))
+    var ln_r = s.fma(s.extract_f(cn, 0), s.float(0.299), s.fma(s.extract_f(cn, 1), s.float(0.587), s.fmul(s.extract_f(cn, 2), s.float(0.114))))
+    var ls_r = s.fma(s.extract_f(cs, 0), s.float(0.299), s.fma(s.extract_f(cs, 1), s.float(0.587), s.fmul(s.extract_f(cs, 2), s.float(0.114))))
+    var le_r = s.fma(s.extract_f(ce, 0), s.float(0.299), s.fma(s.extract_f(ce, 1), s.float(0.587), s.fmul(s.extract_f(ce, 2), s.float(0.114))))
+    var lw_r = s.fma(s.extract_f(cw, 0), s.float(0.299), s.fma(s.extract_f(cw, 1), s.float(0.587), s.fmul(s.extract_f(cw, 2), s.float(0.114))))
+    var lnw_r = s.fma(s.extract_f(cnw, 0), s.float(0.299), s.fma(s.extract_f(cnw, 1), s.float(0.587), s.fmul(s.extract_f(cnw, 2), s.float(0.114))))
+    var lne_r = s.fma(s.extract_f(cne, 0), s.float(0.299), s.fma(s.extract_f(cne, 1), s.float(0.587), s.fmul(s.extract_f(cne, 2), s.float(0.114))))
+    var lsw_r = s.fma(s.extract_f(csw, 0), s.float(0.299), s.fma(s.extract_f(csw, 1), s.float(0.587), s.fmul(s.extract_f(csw, 2), s.float(0.114))))
+    var lse_r = s.fma(s.extract_f(cse, 0), s.float(0.299), s.fma(s.extract_f(cse, 1), s.float(0.587), s.fmul(s.extract_f(cse, 2), s.float(0.114))))
+
+    var lm = s.fdiv(s.nmax(s.float(0.0), lm_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lm_r)))
+    var ln = s.fdiv(s.nmax(s.float(0.0), ln_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), ln_r)))
+    var ls = s.fdiv(s.nmax(s.float(0.0), ls_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), ls_r)))
+    var le = s.fdiv(s.nmax(s.float(0.0), le_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), le_r)))
+    var lw = s.fdiv(s.nmax(s.float(0.0), lw_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lw_r)))
+    var lnw = s.fdiv(s.nmax(s.float(0.0), lnw_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lnw_r)))
+    var lne = s.fdiv(s.nmax(s.float(0.0), lne_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lne_r)))
+    var lsw = s.fdiv(s.nmax(s.float(0.0), lsw_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lsw_r)))
+    var lse = s.fdiv(s.nmax(s.float(0.0), lse_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lse_r)))
 
     var lmin = s.nmin(lm, s.nmin(s.nmin(ln, ls), s.nmin(le, lw)))
     var lmax = s.nmax(lm, s.nmax(s.nmax(ln, ls), s.nmax(le, lw)))
     var lrange = s.fsub(lmax, lmin)
     var is_edge = s.fge(lrange, s.nmax(edge_th, s.fmul(lmax, s.float(0.125))))
 
-    var avg_l = s.fmul(s.fadd(s.fadd(ln, ls), s.fadd(le, lw)), s.float(0.25))
-    var blend = s.select_f(
-        is_edge,
-        s.fmul(s.nclamp(s.fdiv(s.fabs(s.fsub(avg_l, lm)), s.nmax(s.float(1e-4), lrange)), s.float(0.0), s.float(1.0)), subpix),
+    # FXAA 3.11 3x3 subpixel low-pass aliasing factor: `(3 - 2*t) * t^2 * subpix`
+    var l_ns = s.fadd(ln, ls)
+    var l_ew = s.fadd(le, lw)
+    var l_corners = s.fadd(s.fadd(lnw, lne), s.fadd(lsw, lse))
+    var l_avg3x3 = s.fmul(s.fma(s.fadd(l_ns, l_ew), s.float(2.0), l_corners), s.float(1.0 / 12.0))
+    var sp_raw = s.nclamp(s.fdiv(s.fabs(s.fsub(l_avg3x3, lm)), s.nmax(s.float(1e-4), lrange)), s.float(0.0), s.float(1.0))
+    var sp_smooth = s.fmul(s.fmul(sp_raw, sp_raw), s.fma(sp_raw, s.float(-2.0), s.float(3.0)))
+    var subpix_blend = s.fmul(s.fmul(sp_smooth, sp_smooth), subpix)
+
+    # Full 3x3 Sobel horizontal vs vertical edge orientation
+    var two_lm = s.fmul(lm, s.float(2.0))
+    var edge_h = s.fma(
+        s.fabs(s.fsub(l_ns, two_lm)),
+        s.float(2.0),
+        s.fadd(
+            s.fabs(s.fsub(s.fadd(lnw, lsw), s.fmul(lw, s.float(2.0)))),
+            s.fabs(s.fsub(s.fadd(lne, lse), s.fmul(le, s.float(2.0)))),
+        ),
+    )
+    var edge_v = s.fma(
+        s.fabs(s.fsub(l_ew, two_lm)),
+        s.float(2.0),
+        s.fadd(
+            s.fabs(s.fsub(s.fadd(lnw, lne), s.fmul(ln, s.float(2.0)))),
+            s.fabs(s.fsub(s.fadd(lsw, lse), s.fmul(ls, s.float(2.0)))),
+        ),
+    )
+    var is_horiz = s.fge(edge_h, edge_v)
+
+    # Select perpendicular normal side with stronger local contrast (`grad_pos >= grad_neg`)
+    var l_neg = s.select_f(is_horiz, ln, lw)
+    var l_pos = s.select_f(is_horiz, ls, le)
+    var grad_neg = s.fabs(s.fsub(l_neg, lm))
+    var grad_pos = s.fabs(s.fsub(l_pos, lm))
+    var step_sign = s.select_f(s.fge(grad_pos, grad_neg), s.float(1.0), s.float(-1.0))
+    var grad_max = s.nmax(grad_neg, grad_pos)
+    var l_edge_mid = s.fmul(s.fadd(lm, s.select_f(s.fge(grad_pos, grad_neg), l_pos, l_neg)), s.float(0.5))
+
+    # 2-step bilateral edge endpoint search along the edge tangent for smooth diagonal AA
+    var step_perp_u = s.select_f(is_horiz, s.float(0.0), s.fmul(iw_src, step_sign))
+    var step_perp_v = s.select_f(is_horiz, s.fmul(ih_src, step_sign), s.float(0.0))
+    var tang_u = s.select_f(is_horiz, iw_src, s.float(0.0))
+    var tang_v = s.select_f(is_horiz, s.float(0.0), ih_src)
+    var base_u = s.fma(step_perp_u, s.float(0.5), u)
+    var base_v = s.fma(step_perp_v, s.float(0.5), v)
+
+    var sp1 = s.sample_2d_lod(tex_src, s.vec2(s.fadd(base_u, tang_u), s.fadd(base_v, tang_v)), s.float(0.0))
+    var sn1 = s.sample_2d_lod(tex_src, s.vec2(s.fsub(base_u, tang_u), s.fsub(base_v, tang_v)), s.float(0.0))
+    var lp1_r = s.fma(s.extract_f(sp1, 0), s.float(0.299), s.fma(s.extract_f(sp1, 1), s.float(0.587), s.fmul(s.extract_f(sp1, 2), s.float(0.114))))
+    var ln1_r = s.fma(s.extract_f(sn1, 0), s.float(0.299), s.fma(s.extract_f(sn1, 1), s.float(0.587), s.fmul(s.extract_f(sn1, 2), s.float(0.114))))
+    var lp1 = s.fdiv(s.nmax(s.float(0.0), lp1_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lp1_r)))
+    var ln1 = s.fdiv(s.nmax(s.float(0.0), ln1_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), ln1_r)))
+
+    var end_th = s.fmul(grad_max, s.float(0.25))
+    var done_p1 = s.fge(s.fabs(s.fsub(lp1, l_edge_mid)), end_th)
+    var done_n1 = s.fge(s.fabs(s.fsub(ln1, l_edge_mid)), end_th)
+    var d_pos = s.select_f(done_p1, s.float(1.0), s.float(2.5))
+    var d_neg = s.select_f(done_n1, s.float(1.0), s.float(2.5))
+    var edge_blend = s.nmax(
+        s.float(0.0),
+        s.fsub(s.float(0.5), s.fdiv(s.nmin(d_pos, d_neg), s.fadd(d_pos, d_neg))),
+    )
+    var final_blend = s.select_f(is_edge, s.nmax(subpix_blend, edge_blend), s.float(0.0))
+    var out_c = s.sample_2d_lod(
+        tex_src,
+        s.vec2(s.fma(step_perp_u, final_blend, u), s.fma(step_perp_v, final_blend, v)),
         s.float(0.0),
     )
-    var is_horiz = s.fge(s.fabs(s.fsub(s.fadd(ln, ls), s.fmul(lm, s.float(2.0)))), s.fabs(s.fsub(s.fadd(le, lw), s.fmul(lm, s.float(2.0)))))
-    var step_u = s.select_f(is_horiz, s.float(0.0), s.fmul(iw_src, blend))
-    var step_v = s.select_f(is_horiz, s.fmul(ih_src, blend), s.float(0.0))
-    var out_c = s.sample_2d_lod(tex_src, s.vec2(s.fadd(u, step_u), s.fadd(v, step_v)), s.float(0.0))
     s.image_write(img_dst, s.uvec2(dx, dy), out_c)
     var out_hb = s.imul(s.iadd(s.imul(dy, w), dx), s.uint(8))
     s.store_float(b_hdr, out_hb, s.extract_f(out_c, 0))

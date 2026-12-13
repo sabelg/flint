@@ -47,9 +47,14 @@ def record_ui_stage_and_upload(
     ui_draw_list: UiDrawList,
     buf_post_scratch: GpuBuffer,
     prims_word_offset: Int,
+    cmd_slot: Int = -1,
 ) -> Int:
     """Uploads dirty SDF font atlas pages and stages GPU UI primitives into `buf_post_scratch`.
+    Uses `cur_slot` for per-frame staging ring indexing and `cmd_slot` (defaulting to `cur_slot`)
+    for Vulkan command buffer recording so multi-batch RenderGraph async splits never record into
+    an already-submitted command buffer.
     Returns the clamped primitive count (`0` when `ui_draw_list` is empty)."""
+    var rec_slot = cmd_slot if cmd_slot >= 0 else cur_slot
     if ui_draw_list.count() <= 0:
         return 0
     if (
@@ -75,7 +80,7 @@ def record_ui_stage_and_upload(
                     else ACCESS_SHADER_READ
                 )
                 vk.transition_image(
-                    cur_slot,
+                    rec_slot,
                     bindless_images[ui_font_atlas_slot],
                     LAYOUT_TRANSFER_TARGET,
                     src_st,
@@ -85,7 +90,7 @@ def record_ui_stage_and_upload(
                 )
                 staging_ring.upload_to_image_subregion(
                     vk,
-                    cur_slot,
+                    rec_slot,
                     cur_slot,
                     sl_font,
                     bindless_images[ui_font_atlas_slot],
@@ -95,7 +100,7 @@ def record_ui_stage_and_upload(
                     ui_font.atlas_height,
                 )
                 vk.transition_image(
-                    cur_slot,
+                    rec_slot,
                     bindless_images[ui_font_atlas_slot],
                     LAYOUT_SHADER_READ_ONLY,
                     PIPELINE_TRANSFER,
@@ -112,9 +117,9 @@ def record_ui_stage_and_upload(
         var sl_ui = staging_ring.stage_bytes(
             vk, cur_slot, Int(ui_draw_list.prims.unsafe_ptr()), prim_bytes
         )
-        staging_ring.record_copy(vk, cur_slot, cur_slot, sl_ui, buf_post_scratch, prims_word_offset * 4)
+        staging_ring.record_copy(vk, rec_slot, cur_slot, sl_ui, buf_post_scratch, prims_word_offset * 4)
     vk.memory_barrier2(
-        cur_slot,
+        rec_slot,
         PIPELINE_TRANSFER | PIPELINE_COMPUTE,
         Int(ACCESS_TRANSFER_WRITE | ACCESS_SHADER_WRITE),
         PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER,

@@ -52,6 +52,153 @@ from flint.render.aaa_gpu_particles import (
 from flint.render.aaa_oit_volumetrics import AAA_MAX_OIT_PRIMS
 from flint.render.aaa_pass_staging import zero_push_scratch
 from flint.render.aaa_post_tsr import AAA_POST_BLOOM_BASE
+from flint.render.gpu_tile_sort import TILE_SORT_BLOCK_SIZE, TILE_SORT_BUCKETS
+from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+
+
+def gs3d_indirect_radix_histogram_shader(
+    bind_keys: Int,
+    bind_hist: Int,
+    push_words: Int = 16,
+    bind_keys_alt: Int = -1,
+    count_word: Int = 1,
+) -> List[UInt32]:
+    """Indirect-dispatch 256-lane 4-bit radix digit histogram reading live `expanded_keys` directly
+    from `b_hist[count_word]` (`GS3D_META_EXPANDED_KEYS_WORD`) so `vkCmdDispatchIndirect` skips
+    all trailing sentinel keys!
+    Push[0] = max_n, Push[1] = bit_shift (0..28), Push[2] = num_blocks, Push[3] = hist_off, Push[4] = use_alt_keys."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=push_words)
+    var b_keys = s.buffer(bind_keys)
+    var b_hist = b_keys if bind_hist == bind_keys else s.buffer(bind_hist)
+    var b_keys_alt = b_keys
+    if bind_keys_alt >= 0 and bind_keys_alt != bind_keys and bind_keys_alt != bind_hist:
+        b_keys_alt = s.buffer(bind_keys_alt)
+
+    var lds_h = s.workgroup_array_u32(TILE_SORT_BUCKETS)
+    var lds_ptr = lds_h[0]
+    var lds_var = lds_h[1]
+
+    var lid = s.local_axis(0)
+    var wgid = s.workgroup_axis(0)
+    var gid = s.invocation_axis(0)
+    var n_cap = s.push_word(0)
+    var shift = s.push_word(1)
+    var num_blocks = s.push_word(2)
+    var hist_off = s.push_word(3)
+    var use_alt = s.ine(s.push_word(4), s.uint(0))
+    var n_live = s.umin(n_cap, s.load_word(b_hist, s.uint(UInt32(count_word)))) if count_word >= 0 else n_cap
+
+    var is_bkt = s.ult(lid, s.uint(UInt32(TILE_SORT_BUCKETS)))
+    s.begin_if(is_bkt)
+    s.store_workgroup_u32(lds_ptr, lds_var, lid, s.uint(0))
+    s.end_if()
+    s.workgroup_barrier()
+
+    var in_b = s.ult(gid, n_live)
+    s.begin_if(in_b)
+    var k_v = s.uvar(s.uint(0))
+    if bind_keys_alt >= 0 and bind_keys_alt != bind_keys:
+        s.begin_if(use_alt)
+        s.store(k_v, s.load_word(b_keys_alt, gid))
+        s.begin_else()
+        s.store(k_v, s.load_word(b_keys, gid))
+        s.end_if()
+    else:
+        s.store(k_v, s.load_word(b_keys, gid))
+    var d = s.bit_and(s.shr(s.load_u(k_v), shift), s.uint(15))
+    _ = s.atomic_add_workgroup_u32(lds_ptr, lds_var, d, s.uint(1))
+    s.end_if()
+    s.workgroup_barrier()
+
+    s.begin_if(is_bkt)
+    var cnt = s.load_workgroup_u32(lds_ptr, lds_var, lid)
+    var out_idx = s.iadd(hist_off, s.iadd(s.imul(lid, num_blocks), wgid))
+    s.store_word(b_hist, out_idx, cnt)
+    s.end_if()
+    return s.finish()
+
+
+def gs3d_indirect_radix_scatter_shader(
+    bind_kin: Int,
+    bind_vin: Int,
+    bind_off: Int,
+    bind_kout: Int,
+    bind_vout: Int,
+    push_words: Int = 16,
+    count_word: Int = 1,
+) -> List[UInt32]:
+    """Indirect-dispatch stable 256-lane 4-bit radix scatter reading live `expanded_keys` from
+    `b_off[count_word]` (`GS3D_META_EXPANDED_KEYS_WORD`) for zero wasted sentinel scatter workgroups!
+    Push[0] = max_n, Push[1] = bit_shift, Push[2] = num_blocks, Push[3] = off_base, Push[4] = swap_ab (0|1)."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=push_words)
+    var b_kin = s.buffer(bind_kin)
+    var b_vin = s.buffer(bind_vin)
+    var b_off = s.buffer(bind_off)
+    var b_kout = s.buffer(bind_kout)
+    var b_vout = s.buffer(bind_vout)
+
+    var lds_d = s.workgroup_array_u32(TILE_SORT_BLOCK_SIZE)
+    var lds_base = s.workgroup_array_u32(TILE_SORT_BUCKETS)
+
+    var lid = s.local_axis(0)
+    var wgid = s.workgroup_axis(0)
+    var gid = s.invocation_axis(0)
+    var n_cap = s.push_word(0)
+    var shift = s.push_word(1)
+    var num_blocks = s.push_word(2)
+    var off_base = s.push_word(3)
+    var swap_ab = s.ine(s.push_word(4), s.uint(0))
+    var n_live = s.umin(n_cap, s.load_word(b_off, s.uint(UInt32(count_word)))) if count_word >= 0 else n_cap
+
+    var is_bkt = s.ult(lid, s.uint(UInt32(TILE_SORT_BUCKETS)))
+    s.begin_if(is_bkt)
+    var off_idx = s.iadd(off_base, s.iadd(s.imul(lid, num_blocks), wgid))
+    s.store_workgroup_u32(lds_base[0], lds_base[1], lid, s.load_word(b_off, off_idx))
+    s.end_if()
+
+    var in_b = s.ult(gid, n_live)
+    var key_v = s.uvar(s.uint(0))
+    var val_v = s.uvar(s.uint(0))
+    var dig_v = s.uvar(s.uint(16))
+    s.begin_if(in_b)
+    s.begin_if(swap_ab)
+    var k2 = s.load_word(b_kout, gid)
+    s.store(key_v, k2)
+    s.store(val_v, s.load_word(b_vout, gid))
+    s.store(dig_v, s.bit_and(s.shr(k2, shift), s.uint(15)))
+    s.begin_else()
+    var k = s.load_word(b_kin, gid)
+    s.store(key_v, k)
+    s.store(val_v, s.load_word(b_vin, gid))
+    s.store(dig_v, s.bit_and(s.shr(k, shift), s.uint(15)))
+    s.end_if()
+    s.end_if()
+    s.store_workgroup_u32(lds_d[0], lds_d[1], lid, s.load_u(dig_v))
+    s.workgroup_barrier()
+
+    s.begin_if(in_b)
+    var my_d = s.load_u(dig_v)
+    var rank_v = s.uvar(s.uint(0))
+    var j_v = s.uvar(s.uint(0))
+    s.begin_loop()
+    var j_cur = s.load_u(j_v)
+    s.break_if(s.uge(j_cur, lid))
+    var other_d = s.load_workgroup_u32(lds_d[0], lds_d[1], j_cur)
+    var same = s.ieq(other_d, my_d)
+    s.store(rank_v, s.iadd(s.load_u(rank_v), s.select_u(same, s.uint(1), s.uint(0))))
+    s.store(j_v, s.iadd(j_cur, s.uint(1)))
+    s.end_loop()
+
+    var dst = s.iadd(s.load_workgroup_u32(lds_base[0], lds_base[1], my_d), s.load_u(rank_v))
+    s.begin_if(swap_ab)
+    s.store_word(b_kin, dst, s.load_u(key_v))
+    s.store_word(b_vin, dst, s.load_u(val_v))
+    s.begin_else()
+    s.store_word(b_kout, dst, s.load_u(key_v))
+    s.store_word(b_vout, dst, s.load_u(val_v))
+    s.end_if()
+    s.end_if()
+    return s.finish()
 
 
 def record_npr_cel_pass(
@@ -199,70 +346,6 @@ def record_glass_hzb_ssr_pass(
     )
 
 
-def record_water_hzb_underwater_pass(
-    mut vk: VulkanGpu,
-    cur_slot: Int,
-    pipe_water_hzb_underwater: Int,
-    pipe_layout: Int,
-    desc_set: Int,
-    buf_hdr_out: GpuBuffer,
-    buf_post_scratch: GpuBuffer,
-    render_w: Int,
-    render_h: Int,
-    absorb_scale: Float32,
-    slope_x: Float32,
-    slope_z: Float32,
-    scatter_rgb: Vec3,
-    mut push_scratch: List[UInt32],
-):
-    """Copies `buf_hdr_out` to `buf_post_scratch[AAA_POST_BLOOM_BASE]` and dispatches
-    race-free sloped HZB water refraction + SSR + static motion vectors + underwater volume pass."""
-    vk.memory_barrier2(
-        cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ)
-    )
-    vk.copy_buffer(
-        cur_slot,
-        buf_hdr_out,
-        0,
-        buf_post_scratch,
-        AAA_POST_BLOOM_BASE * 4,
-        render_w * render_h * 8 * 4,
-    )
-    vk.memory_barrier2(
-        cur_slot,
-        PIPELINE_TRANSFER,
-        Int(ACCESS_TRANSFER_WRITE),
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-    )
-    zero_push_scratch(push_scratch)
-    push_scratch[0] = UInt32(render_w)
-    push_scratch[1] = UInt32(render_h)
-    push_scratch[2] = bitcast[DType.uint32](absorb_scale)
-    push_scratch[3] = bitcast[DType.uint32](slope_x)
-    push_scratch[4] = bitcast[DType.uint32](slope_z)
-    push_scratch[5] = bitcast[DType.uint32](scatter_rgb.x)
-    push_scratch[6] = bitcast[DType.uint32](scatter_rgb.y)
-    push_scratch[7] = bitcast[DType.uint32](scatter_rgb.z)
-    push_scratch[8] = UInt32(AAA_POST_BLOOM_BASE)
-    vk.dispatch_aaa(
-        cur_slot,
-        pipe_water_hzb_underwater,
-        pipe_layout,
-        desc_set,
-        push_scratch,
-        (render_w + 7) // 8,
-        (render_h + 7) // 8,
-    )
-    vk.memory_barrier2(
-        cur_slot,
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_WRITE),
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-    )
-
-
 def record_water_refract_pass(
     mut vk: VulkanGpu,
     cur_slot: Int,
@@ -279,8 +362,12 @@ def record_water_refract_pass(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    slope_x: Float32 = 0.0,
+    slope_z: Float32 = 0.0,
+    absorb_scale: Float32 = 1.0,
+    scatter_rgb: Vec3 = Vec3(0.03, 0.14, 0.20),
 ):
-    """Records Dielectric Beer-Lambert Refracting + Caustic + Foaming Water pass."""
+    """Records unified Dielectric Beer-Lambert Refracting + Sloped-Plane + Underwater + HZB/RT Water pass."""
     var q_wt = next_q
     if use_prof and q_wt + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_wt, PIPELINE_TOP)
@@ -309,6 +396,12 @@ def record_water_refract_pass(
     push_scratch[1] = UInt32(render_h)
     push_scratch[2] = UInt32(AAA_POST_BLOOM_BASE)
     push_scratch[3] = UInt32(1) if use_rt_frame else UInt32(0)
+    push_scratch[4] = bitcast[DType.uint32](slope_x)
+    push_scratch[5] = bitcast[DType.uint32](slope_z)
+    push_scratch[6] = bitcast[DType.uint32](absorb_scale)
+    push_scratch[7] = bitcast[DType.uint32](scatter_rgb.x)
+    push_scratch[8] = bitcast[DType.uint32](scatter_rgb.y)
+    push_scratch[9] = bitcast[DType.uint32](scatter_rgb.z)
     vk.dispatch_aaa(
         cur_slot,
         pipe_water_refract,

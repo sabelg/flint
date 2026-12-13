@@ -56,6 +56,8 @@ comptime AAA_GPU_SKIN_MODE_COR: UInt32 = 2
 # Legacy 4xUInt8 packed joint word in bind_verts[12] holds joints 0..255; rigs with >256 joints use wide UInt16 joint paths (`AAA_SKIN_WIDE_J03_BASE`).
 comptime AAA_SKIN_MAX_PACKED_U8_JOINTS: Int = 256
 comptime AAA_SKIN_MAX_INFLUENCES: Int = 8
+comptime AAA_SKIN_MORPH_DELTA_STRIDE_6: Int = 6
+comptime AAA_SKIN_MORPH_DELTA_STRIDE_9: Int = 9
 
 
 struct FlintAaaSkinningArena(Copyable, Movable):
@@ -1154,6 +1156,7 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
     var joint_u16_base = dsl.push_u32(11)
     var cor_centers_base = dsl.push_u32(12)
     var extra4_base = dsl.push_u32(13)
+    var morph_stride_in = dsl.push_u32(14)
     dsl.return_if(local_v.ge(v_cnt))
 
     var eff_prev_bones = select_u(prev_bones_base.eq(dsl.u32(0)), dsl.u32(UInt32(AAA_SKIN_PREV_BONES_BASE)), prev_bones_base)
@@ -1231,9 +1234,13 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
 
     var cur_bp = dsl.var_vec3(bind_pos)
     var cur_bn = dsl.var_vec3(bind_nrm)
+    var cur_bt = dsl.var_vec3(bind_tan)
     var prev_bp = dsl.var_vec3(bind_pos)
     var prev_bn = dsl.var_vec3(bind_nrm)
+    var prev_bt = dsl.var_vec3(bind_tan)
     var m_var = dsl.var_u32(dsl.u32(0))
+    var has_morph_tan = morph_stride_in.eq(dsl.u32(UInt32(AAA_SKIN_MORPH_DELTA_STRIDE_9)))
+    var morph_stride = select_u(has_morph_tan, dsl.u32(UInt32(AAA_SKIN_MORPH_DELTA_STRIDE_9)), dsl.u32(UInt32(AAA_SKIN_MORPH_DELTA_STRIDE_6)))
 
     dsl.if_then(dsl.u32(0).lt(morph_cnt))
     dsl.begin_loop()
@@ -1242,17 +1249,26 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
     var w_off = morph_w_slot + m_idx
     var cw = b_skin.load_f32(dsl.u32(UInt32(AAA_SKIN_CUR_MORPH_WEIGHTS_BASE)) + w_off)
     var pw = b_skin.load_f32(dsl.u32(UInt32(AAA_SKIN_PREV_MORPH_WEIGHTS_BASE)) + w_off)
-    var d_off = dsl.u32(UInt32(AAA_SKIN_MORPH_DELTAS_BASE)) + (morph_d_slot + m_idx * v_cnt + local_v) * UInt32(6)
+    var d_off = dsl.u32(UInt32(AAA_SKIN_MORPH_DELTAS_BASE)) + morph_d_slot * UInt32(6) + (m_idx * v_cnt + local_v) * morph_stride
     var dp = b_skin.load_vec3(d_off)
     var dn = b_skin.load_vec3(d_off + UInt32(3))
     cur_bp.set(cur_bp.get() + dp * cw)
     cur_bn.set(cur_bn.get() + dn * cw)
     prev_bp.set(prev_bp.get() + dp * pw)
     prev_bn.set(prev_bn.get() + dn * pw)
+    dsl.if_then(has_morph_tan)
+    var dt = b_skin.load_vec3(d_off + UInt32(6))
+    cur_bt.set(cur_bt.get() + dt * cw)
+    prev_bt.set(prev_bt.get() + dt * pw)
+    dsl.end_if()
     m_var.set(m_idx + UInt32(1))
     dsl.end_loop()
     cur_bn.set(cur_bn.get().normalized())
     prev_bn.set(prev_bn.get().normalized())
+    dsl.if_then(has_morph_tan)
+    cur_bt.set(cur_bt.get().normalized())
+    prev_bt.set(prev_bt.get().normalized())
+    dsl.end_if()
     dsl.end_if()
 
     var out_pos_v = dsl.var_vec3(dsl.vec3_const(0.0, 0.0, 0.0))
@@ -1271,13 +1287,13 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
         dsl, b_skin.buf_id, cur_bones_base,
         j0, j1, j2, j3, w0, w1, w2, w3,
         j4, j5, j6, j7, w4, w5, w6, w7,
-        cor_piv, cur_bp.get(), cur_bn.get(), bind_tan,
+        cor_piv, cur_bp.get(), cur_bn.get(), cur_bt.get(),
     )
     var prev_cor = _emit_cor_blend_and_transform_dsl(
         dsl, b_skin.buf_id, eff_prev_bones,
         j0, j1, j2, j3, w0, w1, w2, w3,
         j4, j5, j6, j7, w4, w5, w6, w7,
-        cor_piv, prev_bp.get(), prev_bn.get(), bind_tan,
+        cor_piv, prev_bp.get(), prev_bn.get(), prev_bt.get(),
     )
     out_pos_v.set(cur_cor[0])
     out_nrm_v.set(cur_cor[1])
@@ -1289,13 +1305,13 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
         dsl, b_skin.buf_id, cur_bones_base, eff_cur_smear,
         j0, j1, j2, j3, w0, w1, w2, w3,
         j4, j5, j6, j7, w4, w5, w6, w7,
-        cur_bp.get(), cur_bn.get(), bind_tan,
+        cur_bp.get(), cur_bn.get(), cur_bt.get(),
     )
     var prev_lbs = _emit_lbs_blend_and_transform_dsl(
         dsl, b_skin.buf_id, eff_prev_bones, eff_prev_smear,
         j0, j1, j2, j3, w0, w1, w2, w3,
         j4, j5, j6, j7, w4, w5, w6, w7,
-        prev_bp.get(), prev_bn.get(), bind_tan,
+        prev_bp.get(), prev_bn.get(), prev_bt.get(),
     )
     out_pos_v.set(cur_lbs[0])
     out_nrm_v.set(cur_lbs[1])
@@ -1306,13 +1322,13 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
         dsl, b_skin.buf_id, cur_bones_base, eff_cur_smear,
         j0, j1, j2, j3, w0, w1, w2, w3,
         j4, j5, j6, j7, w4, w5, w6, w7,
-        cur_bp.get(), cur_bn.get(), bind_tan,
+        cur_bp.get(), cur_bn.get(), cur_bt.get(),
     )
     var prev_def = _emit_dq_blend_and_transform_dsl(
         dsl, b_skin.buf_id, eff_prev_bones, eff_prev_smear,
         j0, j1, j2, j3, w0, w1, w2, w3,
         j4, j5, j6, j7, w4, w5, w6, w7,
-        prev_bp.get(), prev_bn.get(), bind_tan,
+        prev_bp.get(), prev_bn.get(), prev_bt.get(),
     )
     out_pos_v.set(cur_def[0])
     out_nrm_v.set(cur_def[1])

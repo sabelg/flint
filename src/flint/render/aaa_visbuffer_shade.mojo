@@ -436,6 +436,8 @@ struct VisBufferShadePreamble(Copyable, Movable):
     var meta1: UInt32
     var meta2: UInt32
     var vtx_ao: UInt32
+    var mat_w26: UInt32
+    var mat_w27: UInt32
 
     def __init__(out self):
         self.b_verts = 0
@@ -509,6 +511,8 @@ struct VisBufferShadePreamble(Copyable, Movable):
         self.meta1 = 0
         self.meta2 = 0
         self.vtx_ao = 0
+        self.mat_w26 = 0
+        self.mat_w27 = 0
 
 
 def emit_visbuffer_shade_preamble(
@@ -819,6 +823,70 @@ def emit_visbuffer_shade_preamble(
     var ddy_u = s.fmul(s.fsub(s.fma(u0, b0_dy, s.fma(u1, bary[4], s.fmul(u2, bary[5]))), uv_u), grad_bias_scale)
     var ddy_v = s.fmul(s.fsub(s.fma(v0_t, b0_dy, s.fma(v1_t, bary[4], s.fmul(v2_t, bary[5]))), uv_v), grad_bias_scale)
 
+    # Flint v12 (#080): Decode `MaterialAsset` SSBO `words[26..27]` (`height_slot`, `bent_normal_slot`, `aux_slot`, `weather_mask_slot`)
+    # and run 6-step Steep Parallax Occlusion Mapping (POM) UV displacement when `height_slot` is bound!
+    var m_base_ex = s.imul(mat_id, s.uint(UInt32(AAA_MATERIAL_WORDS)))
+    var mat_w26 = s.load_word(b_materials, s.iadd(m_base_ex, s.uint(26)))
+    var mat_w27 = s.load_word(b_materials, s.iadd(m_base_ex, s.uint(27)))
+    var height_slot = s.bit_and(mat_w26, s.uint(0xFFFF))
+    var pom_u_v = s.fvar(uv_u)
+    var pom_v_v = s.fvar(uv_v)
+    var has_pom = s.logical_and(s.logical_not(is_furnace), s.ult(height_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
+    s.begin_if(has_pom)
+    var vx_p = s.fneg(ray_c[0]); var vy_p = s.fneg(ray_c[1]); var vz_p = s.fneg(ray_c[2])
+    var vt_x = emit_vec3_dot(s, vx_p, vy_p, vz_p, wt_u[0], wt_u[1], wt_u[2])
+    var vt_y = emit_vec3_dot(s, vx_p, vy_p, vz_p, wb_u[0], wb_u[1], wb_u[2])
+    var vt_z = s.nmax(s.float(0.25), s.fabs(emit_vec3_dot(s, vx_p, vy_p, vz_p, wn_geom[0], wn_geom[1], wn_geom[2])))
+    var pom_scale = s.fdiv(s.float(0.035), vt_z)
+    var step_du = s.fmul(s.fneg(vt_x), s.fmul(pom_scale, s.float(1.0 / 6.0)))
+    var step_dv = s.fmul(s.fneg(vt_y), s.fmul(pom_scale, s.float(1.0 / 6.0)))
+    var pom_ddx = s.vec2(ddx_u, ddx_v)
+    var pom_ddy = s.vec2(ddy_u, ddy_v)
+    var cur_u_p = s.fvar(uv_u)
+    var cur_v_p = s.fvar(uv_v)
+    var prev_u_p = s.fvar(uv_u)
+    var prev_v_p = s.fvar(uv_v)
+    var layer_d = s.fvar(s.float(0.0))
+    var prev_diff = s.fvar(s.float(1.0))
+    var pom_hit = s.uvar(s.uint(0))
+    var pom_i = s.uvar(s.uint(0))
+    s.begin_loop()
+    var pi_u = s.load_u(pom_i)
+    s.break_if(s.uge(pi_u, s.uint(6)))
+    s.begin_if(s.ieq(s.load_u(pom_hit), s.uint(0)))
+    var cu = s.load_f(cur_u_p)
+    var cv = s.load_f(cur_v_p)
+    var h_s = s.extract_f(s.sample_bindless_grad(bindless_arr, height_slot, s.vec2(cu, cv), pom_ddx, pom_ddy), 0)
+    var surf_d = s.fsub(s.float(1.0), s.nclamp(h_s, s.float(0.0), s.float(1.0)))
+    var ld = s.load_f(layer_d)
+    var diff = s.fsub(surf_d, ld)
+    s.begin_if(s.fle(diff, s.float(0.0)))
+    var p_diff = s.load_f(prev_diff)
+    var w_lin = s.nclamp(s.fdiv(p_diff, s.nmax(s.float(1e-4), s.fsub(p_diff, diff))), s.float(0.0), s.float(1.0))
+    var pu = s.load_f(prev_u_p)
+    var pv = s.load_f(prev_v_p)
+    s.store(pom_u_v, s.fma(s.fsub(cu, pu), w_lin, pu))
+    s.store(pom_v_v, s.fma(s.fsub(cv, pv), w_lin, pv))
+    s.store(pom_hit, s.uint(1))
+    s.begin_else()
+    s.store(prev_u_p, cu)
+    s.store(prev_v_p, cv)
+    s.store(prev_diff, diff)
+    s.store(cur_u_p, s.fadd(cu, step_du))
+    s.store(cur_v_p, s.fadd(cv, step_dv))
+    s.store(layer_d, s.fadd(ld, s.float(1.0 / 6.0)))
+    s.end_if()
+    s.end_if()
+    s.store(pom_i, s.iadd(pi_u, s.uint(1)))
+    s.end_loop()
+    s.begin_if(s.ieq(s.load_u(pom_hit), s.uint(0)))
+    s.store(pom_u_v, s.load_f(cur_u_p))
+    s.store(pom_v_v, s.load_f(cur_v_p))
+    s.end_if()
+    s.end_if()
+    uv_u = s.load_f(pom_u_v)
+    uv_v = s.load_f(pom_v_v)
+
     var rel_cam_x = s.fsub(wx, cam_x)
     var rel_cam_y = s.fsub(wy, cam_y)
     var rel_cam_z = s.fsub(wz, cam_z)
@@ -902,6 +970,8 @@ def emit_visbuffer_shade_preamble(
     out.meta1 = meta1
     out.meta2 = meta2
     out.vtx_ao = vtx_ao
+    out.mat_w26 = mat_w26
+    out.mat_w27 = mat_w27
     return out^
 
 
@@ -1228,6 +1298,36 @@ def emit_visbuffer_shade_lighting_and_output(
     var ny = s.load_f(ny_v)
     var nz = s.load_f(nz_v)
 
+    # Flint v12 (#080): Decode `MaterialAsset` SSBO `words[27]` (`aux_slot`, `weather_mask_slot`)
+    # for live weathering roughness/albedo modulation & cavity micro-occlusion!
+    var aux_slot_ex = s.bit_and(pre.mat_w27, s.uint(0xFFFF))
+    var weather_slot_ex = s.shr(pre.mat_w27, s.uint(16))
+    var ex_uv = s.vec2(uv_u, uv_v)
+    var ex_ddx = s.vec2(ddx_u, ddx_v)
+    var ex_ddy = s.vec2(ddy_u, ddy_v)
+    s.begin_if(s.logical_and(s.logical_not(is_furnace), s.ult(weather_slot_ex, s.uint(UInt32(AAA_MAX_BINDLESS)))))
+    var wm_s = s.sample_bindless_grad(bindless_arr, weather_slot_ex, ex_uv, ex_ddx, ex_ddy)
+    var wm_wet = s.nclamp(s.extract_f(wm_s, 0), s.float(0.0), s.float(1.0))
+    var wm_dust = s.nclamp(s.extract_f(wm_s, 1), s.float(0.0), s.float(1.0))
+    var wm_grunge = s.nclamp(s.extract_f(wm_s, 2), s.float(0.0), s.float(1.0))
+    var wm_dk = s.fma(wm_wet, s.float(-0.35), s.float(1.0))
+    var dust_w = s.fmul(wm_dust, s.float(0.45))
+    var om_dw = s.fsub(s.float(1.0), dust_w)
+    s.store(alb_r, s.fma(s.float(0.68), dust_w, s.fmul(s.load_f(alb_r), s.fmul(wm_dk, om_dw))))
+    s.store(alb_g, s.fma(s.float(0.66), dust_w, s.fmul(s.load_f(alb_g), s.fmul(wm_dk, om_dw))))
+    s.store(alb_b, s.fma(s.float(0.62), dust_w, s.fmul(s.load_f(alb_b), s.fmul(wm_dk, om_dw))))
+    var r_wm0 = s.load_f(rough)
+    var r_wm1 = s.fma(s.fsub(s.float(0.08), r_wm0), s.fmul(wm_wet, s.float(0.85)), r_wm0)
+    var r_wm2 = s.nclamp(s.fma(s.fsub(s.float(0.88), r_wm1), s.fmul(wm_dust, s.float(0.65)), r_wm1), s.float(0.04), s.float(1.0))
+    s.store(rough, r_wm2)
+    s.store(mat_ao, s.fmul(s.load_f(mat_ao), s.fma(wm_grunge, s.float(-0.45), s.float(1.0))))
+    s.end_if()
+    s.begin_if(s.logical_and(s.logical_not(is_furnace), s.ult(aux_slot_ex, s.uint(UInt32(AAA_MAX_BINDLESS)))))
+    var aux_s = s.sample_bindless_grad(bindless_arr, aux_slot_ex, ex_uv, ex_ddx, ex_ddy)
+    var cav_ao = s.nclamp(s.extract_f(aux_s, 0), s.float(0.20), s.float(1.0))
+    s.store(mat_ao, s.fmul(s.load_f(mat_ao), cav_ao))
+    s.end_if()
+
     # Pre-BSDF coupled shoreline & rain wetness (darkens porous diffuse albedo & drops roughness -> bright specular!)
     var shore_wet_band = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_SHORE_WET_WORD)))
     s.begin_if(s.logical_and(s.logical_not(is_furnace), s.fgt(shore_wet_band, s.float(0.001))))
@@ -1451,6 +1551,33 @@ def emit_visbuffer_shade_lighting_and_output(
     var bent_nx = s.fvar(nx)
     var bent_ny = s.fvar(ny)
     var bent_nz = s.fvar(nz)
+
+    # Flint v12 (#080): Decode `MaterialAsset` SSBO `words[26]` high16 `bent_normal_slot` for baked bent normals
+    # and specular cone occlusion (`emit_gtso_spec_occlusion_spv` + `r_dot_bn` + SH9 ambient steering)!
+    var bn_slot_ex = s.shr(pre.mat_w26, s.uint(16))
+    s.begin_if(s.logical_and(s.logical_not(is_furnace), s.ult(bn_slot_ex, s.uint(UInt32(AAA_MAX_BINDLESS)))))
+    var bn_s = s.sample_bindless_grad(bindless_arr, bn_slot_ex, ex_uv, ex_ddx, ex_ddy)
+    var btx = s.fma(s.extract_f(bn_s, 0), s.float(2.0), s.float(-1.0))
+    var bty = s.fma(s.extract_f(bn_s, 1), s.float(2.0), s.float(-1.0))
+    var btz = s.fma(s.extract_f(bn_s, 2), s.float(2.0), s.float(-1.0))
+    var bn_len = s.nclamp(s.fsqrt(s.nmax(s.float(1e-5), s.fma(btx, btx, s.fma(bty, bty, s.fmul(btz, btz))))), s.float(0.20), s.float(1.0))
+    var bn_w = emit_vec3_normalize(
+        s,
+        s.fma(wt_u[0], btx, s.fma(wb_u[0], bty, s.fmul(wn_geom[0], btz))),
+        s.fma(wt_u[1], btx, s.fma(wb_u[1], bty, s.fmul(wn_geom[1], btz))),
+        s.fma(wt_u[2], btx, s.fma(wb_u[2], bty, s.fmul(wn_geom[2], btz))),
+    )
+    s.store(bent_nx, bn_w[0])
+    s.store(bent_ny, bn_w[1])
+    s.store(bent_nz, bn_w[2])
+    var cone_occ = s.fmul(bn_len, s.nclamp(s.extract_f(bn_s, 3), s.float(0.25), s.float(1.0)))
+    s.store(mat_ao, s.fmul(s.load_f(mat_ao), cone_occ))
+    s.store(diff_ao_v, s.fmul(s.load_f(diff_ao_v), cone_occ))
+    var sh_bn_ex = emit_eval_sh9_irradiance(s, b_globals, 72, bn_w[0], bn_w[1], bn_w[2])
+    s.store(gi_r, s.fmul(sh_bn_ex[0], ibl_int))
+    s.store(gi_g, s.fmul(sh_bn_ex[1], ibl_int))
+    s.store(gi_b, s.fmul(sh_bn_ex[2], ibl_int))
+    s.end_if()
 
     var pix_seed = s.iadd(s.imul(pix_idx_u, s.uint(1973)), s.imul(frame_idx, s.uint(9277)))
 

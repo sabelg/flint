@@ -43,6 +43,7 @@ from flint.platform.vulkan import (
     PIPELINE_COMPUTE,
     VK_QUEUE_FAMILY_IGNORED,
     VkBarrierBatch,
+    VulkanAccelStruct,
     VulkanGpu,
     put32,
     put64,
@@ -94,6 +95,7 @@ from flint.render.aaa_foliage_field import (
     foliage_forward_vertex_shader,
 )
 from flint.render.aaa_gi_svgf import (
+    aaa_deferred_shade_shader,
     restir_gi_spatiotemporal_nrc_merge_shader,
     svgf_temporal_reproject_shader,
 )
@@ -140,6 +142,8 @@ from flint.render.aaa_oit_volumetrics import (
     kbuffer_translucent_tri_resolve_shader,
 )
 from flint.render.aaa_pass_effects import (
+    gs3d_indirect_radix_histogram_shader,
+    gs3d_indirect_radix_scatter_shader,
     stage_mesh_particle_instances_words,
     stage_ribbon_control_points_words,
     stage_sub_emitter_ring_words,
@@ -157,14 +161,17 @@ from flint.render.aaa_post_tsr import (
     aaa_display_present_fragment_shader,
     aaa_display_tonemap_direct_shader,
     aaa_display_tonemap_shader,
-    aaa_fxaa_spatial_fallback_shader,
     aaa_tsr_v4_image_resolve_shader,
     aaa_tsr_v4_pack_inputs_shader,
     hdr_composite_ui_paper_white_cpu,
     hdr_display_encode_cpu,
     tsr_v4_mip_bias,
 )
-from flint.render.aaa_pathtrace import aaa_pathtrace_shader
+from flint.render.aaa_pathtrace import (
+    AAA_PT_FLAG_DEMOD_ALBEDO,
+    aaa_pathtrace_shader,
+    build_hdri_env_alias_table_from_hdr,
+)
 from flint.render.aaa_render_graph import (
     AaaRenderGraph,
     RG_QUEUE_ASYNC_COMPUTE,
@@ -178,7 +185,13 @@ from flint.platform.amdgpu import AmdGpu
 from flint.render.aaa_bsdf import AaaMaterial
 from flint.render.aaa_gpu_robustness import AaaAsyncUploadQueue
 from flint.render.aaa_raytracing import BvhLifecycleManager
-from flint.render.aaa_renderer import FlintAaaVulkanRenderer
+from flint.render.aaa_renderer import FlintAaaVulkanRenderer, aaa_sdf_unpack_verts_to_48b_shader
+from flint.render.aaa_skinning_rt import (
+    AAA_SKIN_MORPH_DELTA_STRIDE_6,
+    AAA_SKIN_MORPH_DELTA_STRIDE_9,
+    aaa_dq_skinning_shader,
+)
+from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams
 from flint.render.aaa_spec_reblur import (
     spec_reblur_atrous_shader,
     spec_reblur_temporal_shader,
@@ -186,7 +199,7 @@ from flint.render.aaa_spec_reblur import (
 from flint.render.aaa_vsm import vsm_mark_pages_shader
 from flint.render.aaa_water import (
     AaaWaterVolumeDesc,
-    aaa_water_hzb_refract_and_underwater_shader,
+    aaa_water_refract_shader,
     eval_water_underwater_and_sloped_cpu,
 )
 from flint.render.material_graph import (
@@ -197,10 +210,16 @@ from flint.render.material_graph import (
     compile_surface_material_shader,
 )
 from flint.render.octa_impostor import (
+    impostor_resolve_normal_ao_shader,
     impostor_visbuffer_fragment_shader,
     impostor_visbuffer_vertex_shader,
 )
-from flint.render.plugin import RenderPluginStateResource
+from flint.render.plugin import RenderPlugin, RenderPluginStateResource
+from flint.render.render_world import ScalableRenderer
+from flint.render.sota_ml_denoise import SOTA_ML_MODE_PT_DENOISE, SotaMlWeights, sota_ml_atrous_shader
+from flint.render.sota_ml_upscale import SotaMlUpWeights, sota_ml_upscale_shader
+from flint.app.engine_app import AppConfig, EngineApp
+from flint.physics.plugin import PhysicsRenderSyncHookResource
 from flint.render.simd_canvas import SimdCanvas
 from flint.render.sota_atmo_ibl import sota_atmo_ibl_cube_shader, sota_atmo_ibl_sh_shader
 from flint.render.sota_geometry_cull import sota_cluster_cull_shader
@@ -666,7 +685,7 @@ def test_pillar4_tile_sort_3dgs_oit_glass_water_vfx() raises:
     _assert_spv_valid(kbuffer_translucent_tri_raster_shader(), "kbuffer_translucent_tri_raster_shader")
     _assert_spv_valid(kbuffer_translucent_tri_resolve_shader(), "kbuffer_translucent_tri_resolve_shader")
     _assert_spv_valid(aaa_glass_hzb_ssr_refract_shader(), "aaa_glass_hzb_ssr_refract_shader")
-    _assert_spv_valid(aaa_water_hzb_refract_and_underwater_shader(), "aaa_water_hzb_refract_and_underwater_shader")
+    _assert_spv_valid(aaa_water_refract_shader(False), "aaa_water_refract_shader(hzb_fallback)")
 
     # 4. Multi-carrier .flvfx: STRIP, MESH, Flipbook, Depth-Sort & GPU Sub-Emitter Ring (EMITS / SPAWNS)
     var tree = EffectTree("v6_multi_carrier_slash")
@@ -742,7 +761,7 @@ def test_pillar5_tsr_v4_and_hdr10_scrgb() raises:
 
     # 2. Validate FlintTSR v4 image-backed resolve, FXAA fallback & closed-loop HDR display SPIR-V shaders
     _assert_spv_valid(aaa_tsr_v4_image_resolve_shader(), "aaa_tsr_v4_image_resolve_shader")
-    _assert_spv_valid(aaa_fxaa_spatial_fallback_shader(), "aaa_fxaa_spatial_fallback_shader")
+    _assert_spv_valid(aaa_fxaa_upscale_spatial_fallback_shader(), "aaa_fxaa_upscale_spatial_fallback_shader")
     _assert_spv_valid(aaa_display_tonemap_shader(), "aaa_display_tonemap_shader")
     _assert_spv_valid(aaa_display_tonemap_direct_shader(), "aaa_display_tonemap_direct_shader")
     _assert_spv_valid(aaa_display_present_fragment_shader(), "aaa_display_present_fragment_shader")
@@ -933,7 +952,7 @@ def test_pillar7_v7_one_path_production_cutover() raises:
 
     # 6. HZB Glass, HZB Water/Underwater, 16x16 tile-binned 4-node K-buffer OIT, fixed-point atomic caustics
     _assert_spv_valid(aaa_glass_hzb_ssr_refract_shader(), "aaa_glass_hzb_ssr_refract_shader(hzb_march)")
-    _assert_spv_valid(aaa_water_hzb_refract_and_underwater_shader(), "aaa_water_hzb_refract_and_underwater_shader")
+    _assert_spv_valid(aaa_water_refract_shader(False), "aaa_water_refract_shader(hzb_fallback)")
     _assert_spv_valid(kbuffer_translucent_tri_raster_shader(), "kbuffer_translucent_tri_raster_shader(16x16_tile)")
     _assert_spv_valid(kbuffer_translucent_tri_resolve_shader(), "kbuffer_translucent_tri_resolve_shader(depth_ior_layer)")
     _assert_spv_valid(caustics_photon_splat_shader(), "caustics_photon_splat_shader(atomic_iadd)")
@@ -962,7 +981,7 @@ def test_pillar7_v7_one_path_production_cutover() raises:
     _assert_spv_valid(sota_cluster_cull_shader(1), "sota_cluster_cull_shader(p2_draw_pairs)")
     _assert_spv_valid(aaa_tsr_v4_pack_inputs_shader(), "aaa_tsr_v4_pack_inputs_shader")
     _assert_spv_valid(aaa_tsr_v4_image_resolve_shader(), "aaa_tsr_v4_image_resolve_shader(oct_normal_jitter)")
-    _assert_spv_valid(aaa_fxaa_spatial_fallback_shader(), "aaa_fxaa_spatial_fallback_shader")
+    _assert_spv_valid(aaa_fxaa_upscale_spatial_fallback_shader(), "aaa_fxaa_upscale_spatial_fallback_shader")
     _assert_spv_valid(gs3d_tile_touch_count_shader(), "gs3d_tile_touch_count_shader(10_binding)")
     _assert_spv_valid(gs3d_tile_count_and_expand_shader(), "gs3d_tile_count_and_expand_shader(10_binding)")
     _assert_spv_valid(gs3d_tile_binned_raster_shader(), "gs3d_tile_binned_raster_shader(10_binding)")
@@ -1120,7 +1139,7 @@ def test_pillar9_v9_single_path_production_cutover() raises:
 
     # 4. Race-free Glass/Water HZB SSR + sloped water + Caustics glass-normal & VSM gating
     _assert_spv_valid(aaa_glass_hzb_ssr_refract_shader(), "v9: aaa_glass_hzb_ssr_refract_shader(race_free_ssr)")
-    _assert_spv_valid(aaa_water_hzb_refract_and_underwater_shader(), "v9: aaa_water_hzb_refract_and_underwater_shader(sloped_ssr_mv)")
+    _assert_spv_valid(aaa_water_refract_shader(True), "v9: aaa_water_refract_shader(ray_query_sloped_ssr_mv)")
     _assert_spv_valid(caustics_photon_splat_shader(True), "v9: caustics_photon_splat_shader(glass_normal_rq)")
     _assert_spv_valid(caustics_composite_shader(), "v9: caustics_composite_shader(vsm_gated)")
 
@@ -1338,6 +1357,174 @@ def test_pillar11_v11_core_render_cutover() raises:
     print("  [PASS] Pillar 11: v11-A Core Render Cutover (PackedMeshlets+SW MicroTri, Finer RG+Layouts, FXAA Upscale, 3DGS SH16+Count, Glass MV, Front2Back VFX, UI 16w+Scrim, Impostor/SDF/GPU.* Zones)")
 
 
+def test_pillar12_v12_single_path_cutover() raises:
+    # #046: 8-bone joint sum8 normalization + stride-9 tangent morph deltas
+    assert_equal(AAA_SKIN_MORPH_DELTA_STRIDE_6, 6)
+    assert_equal(AAA_SKIN_MORPH_DELTA_STRIDE_9, 9)
+    _assert_spv_valid(aaa_dq_skinning_shader(1, 2), "v12 #046: aaa_dq_skinning_shader(stride9_tangent_morph)")
+
+    # #005: Coarse proxy BLAS selection + first_index tracking
+    var bvh = BvhLifecycleManager()
+    var proxy_as = VulkanAccelStruct()
+    proxy_as.device_address = UInt64(0xCAFE0000)
+    bvh.register_coarse_proxy_blas(mesh_id=7, proxy=proxy_as^, coarse_first_index=4096)
+    var sel_near = bvh.select_blas_for_instance(7, UInt64(0xBEEF0000), 128, Float32(10.0))
+    assert_equal(sel_near[0], UInt64(0xBEEF0000))
+    assert_equal(sel_near[1], 128)
+    assert_false(sel_near[2])
+    var sel_far = bvh.select_blas_for_instance(7, UInt64(0xBEEF0000), 128, Float32(120.0))
+    assert_equal(sel_far[0], UInt64(0xCAFE0000))
+    assert_equal(sel_far[1], 4096)
+    assert_true(sel_far[2])
+
+    # #044: Rectangular shallow-water grid + 3D wind mirror (vy preserved) + RenderPlugin auto-sync
+    var ren = FlintAaaVulkanRenderer()
+    var sw_h = List[Float32](length=16 * 8, fill=Float32(0.25))
+    var sw_vx = List[Float32](length=16 * 8, fill=Float32(0.5))
+    var sw_vz = List[Float32](length=16 * 8, fill=Float32(-0.25))
+    assert_true(
+        ren.upload_shallow_water_grid(
+            sw_h, sw_vx, sw_vz, 16, Float32(-16.0), Float32(-8.0), Float32(32.0), dim_z=8, extent_z=Float32(16.0)
+        )
+    )
+    assert_true(ren.shallow_water_enabled)
+    assert_equal(ren.shallow_water_dim_z, 8)
+    assert_true(abs(ren.shallow_water_extent_z - Float32(16.0)) < Float32(1e-3))
+
+    var wm_bytes = List[UInt8](length=16 * 8 * 16 * 8, fill=UInt8(0))
+    # Set vx = +1.0 (0x0100), vy = +2.0 (0x0200), vz = +3.0 (0x0300) Q8.8
+    for c in range(16 * 8 * 16):
+        wm_bytes[c * 8 + 1] = UInt8(0x01)
+        wm_bytes[c * 8 + 3] = UInt8(0x02)
+        wm_bytes[c * 8 + 5] = UInt8(0x03)
+    assert_true(ren.upload_wind_mirror_q88(wm_bytes, Vec3(-16.0, 0.0, -16.0), Float32(2.0)))
+    var w3 = ren.sample_wind_mirror_3d(Float32(0.0), Float32(4.0), Float32(0.0))
+    assert_true(abs(w3.x - Float32(1.0)) < Float32(0.05))
+    assert_true(abs(w3.y - Float32(2.0)) < Float32(0.05), "v12 #044: 3D wind mirror preserves vertical vy")
+    assert_true(abs(w3.z - Float32(3.0)) < Float32(0.05))
+
+    var app = EngineApp(AppConfig(worker_threads=0))
+    RenderPlugin().build(app)
+    assert_true(app.resources.has[PhysicsRenderSyncHookResource](), "v12 #044: RenderPlugin auto-registers RenderPhysicsSyncPlugin")
+
+    # #075: Zero-readback SDF 24B -> 48B unpack compute shader
+    _assert_spv_valid(aaa_sdf_unpack_verts_to_48b_shader(), "v12 #075: aaa_sdf_unpack_verts_to_48b_shader")
+
+    # #001: CommandRecorder indirect/graphics fn ptrs + VulkanGpu GPU-side transfer wait
+    var vk = VulkanGpu()
+    assert_equal(vk.fn_draw_indirect, 0)
+    assert_equal(vk.fn_draw_indexed_indirect_count, 0)
+    assert_equal(vk.fn_draw_indirect_count, 0)
+    vk.set_pending_transfer_wait(UInt64(42))
+    assert_equal(vk.pending_transfer_wait_value, UInt64(42))
+    var rec = CommandRecorder()
+    assert_equal(rec.fn_draw_indirect, 0)
+    assert_equal(rec.fn_draw_indexed_indirect_count, 0)
+    assert_equal(rec.fn_draw_indirect_count, 0)
+
+    # #002: Unified RenderGraph (VSM/TSR4 images, async-compute Atmo/Cloud, PathTraceAndDenoise pass)
+    var g_pt = AaaRenderGraph()
+    var ids_pt = build_v6_ssa_aaa_render_graph(
+        g_pt,
+        640,
+        360,
+        1280,
+        720,
+        4096,
+        enable_pathtrace=True,
+        enable_display_tonemap_ui=True,
+    )
+    assert_true(ids_pt.vsm_img >= 0 and ids_pt.tsr4_hist_a >= 0 and ids_pt.tsr4_hist_b >= 0)
+    assert_true(ids_pt.tsr4_lock_a >= 0 and ids_pt.tsr4_lock_b >= 0)
+    var p_pt = g_pt.find_compiled_pass("PathTraceAndDenoise")
+    assert_true(p_pt >= 0, "v12 #002: PathTraceAndDenoise scheduled in unified SSA graph")
+
+    var g_rast = AaaRenderGraph()
+    var ids_rast = build_v6_ssa_aaa_render_graph(
+        g_rast,
+        640,
+        360,
+        1280,
+        720,
+        4096,
+        enable_sota_shadow_gpu=True,
+        enable_sota_atmo=True,
+        enable_cloud_shadow=True,
+        enable_pathtrace=False,
+        enable_display_tonemap_ui=True,
+    )
+    assert_true(ids_rast.vsm_img >= 0 and ids_rast.tsr4_hist_a >= 0 and ids_rast.tsr4_lock_a >= 0)
+    var p_atmo = g_rast.find_compiled_pass("SotaAtmosphere")
+    var p_cloud = g_rast.find_compiled_pass("CloudShadowMap")
+    assert_true(p_atmo >= 0 and g_rast.passes[p_atmo].queue_kind == RG_QUEUE_ASYNC_COMPUTE)
+    assert_true(p_cloud >= 0 and g_rast.passes[p_cloud].queue_kind == RG_QUEUE_ASYNC_COMPUTE)
+
+    # #008: Async upload queue drains & retires non-blocking startup texture uploads cleanly
+    ren.gpu_robust.uploads.drain(ren.vk)
+    assert_equal(ren.gpu_robust.uploads.pending_count(), 0)
+    assert_true(ren.gpu_robust.uploads.retired >= ren.gpu_robust.uploads.submitted)
+
+    # #007: SotaMlUpscaler on BIND_TSR4_* VkImages + full 3x3 FXAA 3.11 fallback
+    _assert_spv_valid(sota_ml_upscale_shader(SotaMlUpWeights(4)), "v12 #007: sota_ml_upscale_shader(BIND_TSR4)")
+    _assert_spv_valid(aaa_fxaa_upscale_spatial_fallback_shader(), "v12 #007: aaa_fxaa_upscale_spatial_fallback_shader(3x3_fxaa311)")
+    assert_false(ren.enable_ml_upscale)
+
+    # #011: Path tracer demodulated albedo + 3-lobe clearcoat + exact acos HDRI alias table + PT_DENOISE remodulation
+    assert_equal(AAA_PT_FLAG_DEMOD_ALBEDO, 128)
+    _assert_spv_valid(aaa_pathtrace_shader(True), "v12 #011: aaa_pathtrace_shader(rq_demod_clearcoat)")
+    _assert_spv_valid(aaa_pathtrace_shader(False), "v12 #011: aaa_pathtrace_shader(bvh2_demod_clearcoat)")
+    var hdr_env = List[Float32](length=8 * 4 * 3, fill=Float32(1.0))
+    var alias_tbl = build_hdri_env_alias_table_from_hdr(hdr_env, 8, 4)
+    assert_equal(len(alias_tbl), 64 * 32 * 2)
+    assert_equal(SOTA_ML_MODE_PT_DENOISE, 2)
+    _assert_spv_valid(sota_ml_atrous_shader(SotaMlWeights(), 0, True), "v12 #011: sota_ml_atrous_shader(pt_remod)")
+
+    # #012: Single-path GPU SotaAtmosphere via set_bruneton_atmosphere
+    var sky_p = BrunetonAtmosphereParams()
+    assert_true(ren.set_bruneton_atmosphere(sky_p))
+    assert_true(ren.sota_atmo.enabled)
+    assert_true(ren.sun_radiance.x > Float32(0.0))
+
+    # #013: Single unified aaa_water_refract_shader(False/True)
+    _assert_spv_valid(aaa_water_refract_shader(False), "v12 #013: aaa_water_refract_shader(unified_hzb)")
+    _assert_spv_valid(aaa_water_refract_shader(True), "v12 #013: aaa_water_refract_shader(unified_rq)")
+
+    # #014: 3DGS indirect radix histogram/scatter + SH16 clouds packing
+    _assert_spv_valid(
+        gs3d_indirect_radix_histogram_shader(bind_keys=2, bind_hist=7, bind_keys_alt=8, count_word=GS3D_META_EXPANDED_KEYS_WORD),
+        "v12 #014: gs3d_indirect_radix_histogram_shader",
+    )
+    _assert_spv_valid(
+        gs3d_indirect_radix_scatter_shader(bind_kin=2, bind_vin=3, bind_off=7, bind_kout=8, bind_vout=9, count_word=GS3D_META_EXPANDED_KEYS_WORD),
+        "v12 #014: gs3d_indirect_radix_scatter_shader",
+    )
+    ren.gs3d_use_sh16 = True
+    var flat60 = List[Float32](length=GS3D_GPU_WORDS, fill=Float32(0.0))
+    ren.set_3dgs_clouds_flat(flat60, 1, 1)
+    assert_true(ren.gs3d_sh16_active, "v12 #014: set_3dgs_clouds_flat packs SH16")
+    assert_equal(len(ren.gs3d_flat), GS3D_SH16_GPU_WORDS)
+
+    # #015: Exact ray-plane impostor normal/AO/depth/MV resolve shader
+    _assert_spv_valid(impostor_resolve_normal_ao_shader(), "v12 #015: impostor_resolve_normal_ao_shader(ray_plane)")
+
+    # #016: Custom SurfaceShader WPO + forward-alpha + WPO VSM shadow pipelines wired into ScalableRenderer & Renderer
+    var sr = ScalableRenderer()
+    var surf_wpo = SurfaceShader("v12_wpo_mat", _sample_surface_eval, shading_model=SURFACE_SHADING_PBR_MULTILOBE)
+    var wpo_asset = MaterialAsset()
+    wpo_asset.opacity = Float32(0.5)
+    var reg_wpo = sr.register_surface_shader_material(surf_wpo, wpo_asset)
+    assert_true(reg_wpo[1] >= 0)
+    assert_true(sr.has_surface_shader_wpo(reg_wpo[1]), "v12 #016: WPO vertex SPIR-V cached")
+    assert_true(sr.has_surface_shader_forward_alpha(reg_wpo[1]), "v12 #016: forward-alpha SPIR-V cached")
+    assert_equal(len(ren.surface_shader_wpo_shadow_pipes), 0)
+
+    # #080: VisBuffer shade shader with POM height_slot, bent_normal_slot, aux_slot & weather_mask_slot
+    _assert_spv_valid(aaa_deferred_shade_shader(False), "v12 #080: aaa_deferred_shade_shader(pom_bent_weather_aux_bvh)")
+    _assert_spv_valid(aaa_deferred_shade_shader(True), "v12 #080: aaa_deferred_shade_shader(pom_bent_weather_aux_rq)")
+
+    print("  [PASS] Pillar 12: v12-A Single-Path Cutover & Deletion (All 15 items: #046 #005 #044 #075 #001 #002 #008 #007 #011 #012 #013 #014 #015 #016 #080)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -1351,4 +1538,5 @@ def main() raises:
     test_pillar9_v9_single_path_production_cutover()
     test_pillar10_v10_live_cutover_and_deletion()
     test_pillar11_v11_core_render_cutover()
-    print("=== ALL 11 Flint v6/v7/v8/v9/v10/v11 Render Spine Pillars PASSED ===")
+    test_pillar12_v12_single_path_cutover()
+    print("=== ALL 12 Flint v6/v7/v8/v9/v10/v11/v12 Render Spine Pillars PASSED ===")

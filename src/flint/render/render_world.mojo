@@ -74,7 +74,8 @@ from flint.render.aaa_gpu_particles import (
     GpuSubEmitterRing,
 )
 from flint.render.aaa_npr_cel import AAA_CEL_NO_OUTLINE_MAT, AaaCelParams
-from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams, BrunetonSkyLuts
+from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams
+from flint.render.sota_atmo_core import RGB, SotaAtmoParams, optical_depth, ray_top_dist, rgb, rgb_exp
 from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS
 from flint.render.cpu_particles import CpuParticles
 from flint.render.aaa_post_tsr import CubeLut3D
@@ -1886,6 +1887,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             self.cpu_surface_shader_wpo_spv[shader_id] = wpo_spv.copy()
         if len(alpha_spv) > 0:
             self.cpu_surface_shader_alpha_spv[shader_id] = alpha_spv.copy()
+        if self.uses_vulkan() and (len(wpo_spv) > 0 or len(alpha_spv) > 0):
+            _ = self.gpu_slot[0].register_surface_shader_aux_spirv(shader_id, wpo_spv, alpha_spv)
 
     def get_surface_shader_wpo_spirv(self, shader_id: Int) -> List[UInt32]:
         """Returns cached `MODEL_VERTEX` WPO displacement SPIR-V words for `shader_id` (empty if no WPO)."""
@@ -2310,8 +2313,15 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 var sh_params = self.cpu_surface_shader_params[sh_i].copy() if sh_i < len(self.cpu_surface_shader_params) else ShaderParamBlock()
                 gpu.surface_shader_params.append(sh_params.copy())
                 gpu.surface_shader_params_live.append(sh_params.used_floats > 0)
+                gpu.surface_shader_wpo_pipes.append(0)
+                gpu.surface_shader_alpha_pipes.append(0)
+                gpu.surface_shader_wpo_shadow_pipes.append(0)
                 if sh_name.byte_length() > 0:
                     gpu.surface_shader_name_to_id[sh_name] = sh_i
+                var wpo_spv = self.cpu_surface_shader_wpo_spv[sh_i].copy() if sh_i < len(self.cpu_surface_shader_wpo_spv) else List[UInt32]()
+                var alpha_spv = self.cpu_surface_shader_alpha_spv[sh_i].copy() if sh_i < len(self.cpu_surface_shader_alpha_spv) else List[UInt32]()
+                if len(wpo_spv) > 0 or len(alpha_spv) > 0:
+                    _ = gpu.register_surface_shader_aux_spirv(sh_i, wpo_spv, alpha_spv)
 
             for ki in range(len(self.cpu_meshes)):
                 var mat_k = self.cpu_mesh_materials[ki] if ki < len(self.cpu_mesh_materials) else -1
@@ -2734,11 +2744,22 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 self.sky_bottom_rgb = Self._linear_to_argb_sky(self.gpu_slot[0].sky_horizon_clear)
         else:
             if not (self._preserving_hdri_in_mood and self.hdri_active and self.hdri_show_background):
-                var luts = BrunetonSkyLuts(params)
-                self.sky_top_rgb = Self._linear_to_argb_sky(luts.sample_sky(Vec3(0.0, 1.0, 0.0)))
-                self.sky_bottom_rgb = Self._linear_to_argb_sky(
-                    luts.sample_sky(Vec3(0.7071, 0.06, 0.7071).normalized())
-                )
+                var turb = max(Float32(0.2), params.turbidity)
+                var sp = SotaAtmoParams(turbidity=turb)
+                sp.r_bottom_km = params.r_bottom_km
+                sp.r_top_km = params.r_top_km
+                sp.solar_irradiance = rgb(params.solar_irradiance.x, params.solar_irradiance.y, params.solar_irradiance.z)
+                var sd = params.sun_dir.normalized()
+                var r_obs = sp.r_bottom_km + max(Float32(0.01), params.observer_alt_km)
+                var mu_s = max(Float32(-0.999), min(Float32(0.999), sd.y))
+                var t_sun = rgb_exp(optical_depth(r_obs, mu_s, ray_top_dist(r_obs, mu_s, sp.r_top_km), 8, sp) * Float32(-1.0))
+                var day_f = max(Float32(0.0), min(Float32(1.0), sd.y * Float32(3.0) + Float32(0.15)))
+                var z_att = RGB(Float32(1.0)) - rgb_exp(optical_depth(r_obs, Float32(1.0), ray_top_dist(r_obs, Float32(1.0), sp.r_top_km), 6, sp) * Float32(-1.0))
+                var h_att = RGB(Float32(1.0)) - rgb_exp(optical_depth(r_obs, Float32(0.06), ray_top_dist(r_obs, Float32(0.06), sp.r_top_km), 6, sp) * Float32(-1.0))
+                var zc = sp.solar_irradiance * t_sun * z_att * (Float32(0.35) * day_f + Float32(0.008))
+                var hc = sp.solar_irradiance * t_sun * h_att * (Float32(0.55) * day_f + Float32(0.015))
+                self.sky_top_rgb = Self._linear_to_argb_sky(Vec3(max(Float32(0.0), zc[0]), max(Float32(0.0), zc[1]), max(Float32(0.0), zc[2])))
+                self.sky_bottom_rgb = Self._linear_to_argb_sky(Vec3(max(Float32(0.0), hc[0]), max(Float32(0.0), hc[1]), max(Float32(0.0), hc[2])))
         self.cloud_coverage = max(Float32(0.0), min(Float32(1.0), params.cloud_coverage))
         self.cloud_wind_offset = params.cloud_wind_offset
         self.cloud_wind_velocity = Vec3(0.0, 0.0, 0.0)
@@ -3983,14 +4004,15 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             gpu.clear_terrain_clipmap()
             self.gpu_terrain_synced = False
 
-        # v11 (#044): Gate-checked live physics-to-GPU shallow-water & wind-mirror bridge.
+        # v12 (#044): Gate-checked live physics-to-GPU shallow-water (rectangular nx x nz) & wind-mirror bridge.
         if (
             world.shallow_water_gpu.sync_count > 0
             and world.shallow_water_gpu.sync_count != self.gpu_shallow_water_sync_count
             and world.shallow_water_gpu.nx >= 2
-            and world.shallow_water_gpu.nx == world.shallow_water_gpu.nz
+            and world.shallow_water_gpu.nz >= 2
         ):
-            var sw_extent = Float32(world.shallow_water_gpu.nx) * world.shallow_water_gpu.cell_size
+            var sw_extent_x = Float32(world.shallow_water_gpu.nx) * world.shallow_water_gpu.cell_size
+            var sw_extent_z = Float32(world.shallow_water_gpu.nz) * world.shallow_water_gpu.cell_size
             if gpu.upload_shallow_water_grid(
                 world.shallow_water_gpu.surface_deltas,
                 world.shallow_water_gpu.vel_x,
@@ -3998,7 +4020,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 world.shallow_water_gpu.nx,
                 world.shallow_water_gpu.origin_x,
                 world.shallow_water_gpu.origin_z,
-                sw_extent,
+                sw_extent_x,
+                dim_z=world.shallow_water_gpu.nz,
+                extent_z=sw_extent_z,
             ):
                 self.gpu_shallow_water_sync_count = world.shallow_water_gpu.sync_count
         if (

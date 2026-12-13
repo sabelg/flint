@@ -571,19 +571,18 @@ def _level_store(
     pt_denoise: GpuBool,
 ):
     """Packed f16 level output; the final level writes into HDR_OUT.
-    In `pt_denoise` mode (path-tracer output already albedo-modulated), double albedo remodulation is disabled."""
+    Both raster and `pt_denoise` modes remodulate demodulated radiance by `alb` and add back `crisp`
+    from `BIND_AAA_POST_SCRATCH[SOTA_ML_POST_BASE + pix * 8]` so primary textures & emissives stay sharp."""
     var d_base = dst_off + pix * dsl.u32(2)
     b_hist.store_u32(d_base, _pack2(dsl, f_rgb.x(), f_rgb.y()))
     b_hist.store_u32(d_base + 1, _pack2(dsl, f_rgb.z(), f_var))
     dsl.if_then(final_pass)
     var c_base = b_hdr.base_word(pix)
-    dsl.if_then(pt_denoise)
-    b_hdr.store_vec3(c_base, f_rgb)
-    dsl.else_branch()
     var p_base = dsl.u32(UInt32(SOTA_ML_POST_BASE)) + c_base
     var crisp = b_post.load_vec3(p_base)
     var alb = b_post.load_vec3(p_base + UInt32(3))
     b_hdr.store_vec3(c_base, GpuVec3(fma_f(alb.x(), f_rgb.x(), crisp.x()), fma_f(alb.y(), f_rgb.y(), crisp.y()), fma_f(alb.z(), f_rgb.z(), crisp.z())))
+    dsl.if_then(pt_denoise.not_())
     b_hdr.store_f32(c_base + 4, b_post.load_f32(p_base + UInt32(6)))
     b_hdr.store_f32(c_base + 5, b_post.load_f32(p_base + UInt32(7)))
     dsl.if_then(capture)

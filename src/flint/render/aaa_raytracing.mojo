@@ -410,6 +410,7 @@ struct BvhLifecycleManager(Movable):
     var retired_blas: List[VulkanAccelStruct]
     var retired_fences: List[UInt64]
     var coarse_proxy_blas: List[VulkanAccelStruct]
+    var coarse_proxy_first_index: List[Int]
     var proxy_lod_distance_m: Float32
     var refit_scratch_cursor: Int
     var refit_scratch_peak: Int
@@ -430,6 +431,7 @@ struct BvhLifecycleManager(Movable):
         self.retired_blas = List[VulkanAccelStruct]()
         self.retired_fences = List[UInt64]()
         self.coarse_proxy_blas = List[VulkanAccelStruct]()
+        self.coarse_proxy_first_index = List[Int]()
         self.proxy_lod_distance_m = max(Float32(5.0), proxy_lod_distance_m)
         self.refit_scratch_cursor = 0
         self.refit_scratch_peak = 0
@@ -512,25 +514,48 @@ struct BvhLifecycleManager(Movable):
             else:
                 i += 1
 
-    def register_coarse_proxy_blas(mut self, mesh_id: Int, var proxy: VulkanAccelStruct):
+    def register_coarse_proxy_blas(
+        mut self, mesh_id: Int, var proxy: VulkanAccelStruct, coarse_first_index: Int = -1
+    ):
         if mesh_id < 0:
             return
         while len(self.coarse_proxy_blas) <= mesh_id:
             self.coarse_proxy_blas.append(VulkanAccelStruct())
+        while len(self.coarse_proxy_first_index) <= mesh_id:
+            self.coarse_proxy_first_index.append(-1)
         self.coarse_proxy_blas[mesh_id] = proxy^
+        self.coarse_proxy_first_index[mesh_id] = coarse_first_index
 
-    def select_blas_address_for_distance(
-        self, mesh_id: Int, full_blas_addr: UInt64, distance_m: Float32
-    ) -> UInt64:
-        """Selects coarse LOD proxy BLAS device address beyond `proxy_lod_distance_m` when registered."""
+    def select_blas_for_instance(
+        self,
+        mesh_id: Int,
+        full_blas_addr: UInt64,
+        full_first_index: Int,
+        distance_m: Float32,
+    ) -> Tuple[UInt64, Int, Bool]:
+        """Selects `(blas_device_address, rt_first_index, used_proxy)` for an RT TLAS instance.
+        When `proxy_blas` is chosen beyond `proxy_lod_distance_m`, returns the coarse LOD's
+        `first_index` so `b_instances` word 38 matches proxy hit primitive IDs (and callers
+        disable LOD0 per-triangle surface-cache lookups via `0xFFFFFF`)."""
         if (
             distance_m >= self.proxy_lod_distance_m
             and mesh_id >= 0
             and mesh_id < len(self.coarse_proxy_blas)
             and self.coarse_proxy_blas[mesh_id].device_address != 0
         ):
-            return self.coarse_proxy_blas[mesh_id].device_address
-        return full_blas_addr
+            var c_fi = (
+                self.coarse_proxy_first_index[mesh_id]
+                if (mesh_id < len(self.coarse_proxy_first_index) and self.coarse_proxy_first_index[mesh_id] >= 0)
+                else full_first_index
+            )
+            return (self.coarse_proxy_blas[mesh_id].device_address, c_fi, True)
+        return (full_blas_addr, full_first_index, False)
+
+    def select_blas_address_for_distance(
+        self, mesh_id: Int, full_blas_addr: UInt64, distance_m: Float32
+    ) -> UInt64:
+        """Selects coarse LOD proxy BLAS device address beyond `proxy_lod_distance_m` when registered."""
+        return self.select_blas_for_instance(mesh_id, full_blas_addr, 0, distance_m)[0]
 
     def reset_refit_scratch_cursor(mut self):
         """Resets the 256B-aligned per-mesh scratch allocator at the start of a concurrent refit batch."""
@@ -601,6 +626,7 @@ struct BvhLifecycleManager(Movable):
             if self.coarse_proxy_blas[i].handle != 0:
                 vk.destroy_accel_struct(self.coarse_proxy_blas[i])
         self.coarse_proxy_blas.clear()
+        self.coarse_proxy_first_index.clear()
         self.pending_compactions.clear()
         if self.query_pool != 0:
             vk.destroy_query_pool_handle(self.query_pool)

@@ -51,6 +51,9 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_INSTANCES,
     BIND_AAA_MATERIALS,
     BIND_AAA_VIS_TEX,
+    emit_camera_ray,
+    emit_mat4_mul_point,
+    emit_vec3_dot,
     emit_vec3_normalize,
 )
 from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS
@@ -951,11 +954,15 @@ def impostor_vsm_shadow_fragment_shader() -> List[UInt32]:
 
 
 def impostor_resolve_normal_ao_shader() -> List[UInt32]:
-    """Compute resolve pass for impostor pixels in `BIND_AAA_VIS_TEX`: blends 3-frame hemi-octahedral
-    object-space normals (`normal_spread` slot) and baked AO (`albedo_ao` alpha) into `BIND_AAA_HDR_OUT`.
+    """Compute resolve pass for impostor pixels in `BIND_AAA_VIS_TEX`: reconstructs exact per-pixel
+    quad `(lu, lv)` by intersecting the camera ray with the world billboard plane `(C, rgt, up)`,
+    blends 3-frame hemi-octahedral object-space normals (`normal_spread` slot) & albedo/AO (`albedo_ao`
+    slot), decodes impostor VisBuffer pixels cleanly, and writes lit HDR + depth + velocity + oct normal
+    into `BIND_AAA_HDR_OUT`.
 
     Push[0]=render_w, Push[1]=render_h, Push[2]=grid_n, Push[3]=albedo_ao_slot, Push[4]=normal_slot,
-    Push[5]=impostor_ml_id, Push[6]=ao_strength_bits.
+    Push[5]=impostor_ml_id, Push[6]=ao_strength_bits, Push[7]=impostor_radius_bits (0 -> instance radius),
+    Push[8]=first_instance_id, Push[9]=instance_count (0 -> match any instance with `impostor_ml_id`).
     """
     var s = AaaSpirvModule(
         MODEL_GL_COMPUTE,
@@ -978,26 +985,99 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var alb_slot = s.push_word(3)
     var nrm_slot = s.push_word(4)
     var imp_ml_id = s.push_word(5)
-    var ao_str = s.push_float(6)
+    var ao_str = s.nclamp(s.push_float(6), s.float(0.0), s.float(1.0))
+    var push_radius = s.push_float(7)
+    var first_inst = s.push_word(8)
+    var inst_count = s.push_word(9)
     s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
 
+    # Clean VisBuffer64 decode: empty sky pixels (`vis0 == 0`) or non-matching meshlet/instance early-out
     var vis = s.texel_fetch_u2d(vis_samp, s.uvec2(px, py), s.uint(0))
     var vis0 = s.extract_u(vis, 0)
     var vis1 = s.extract_u(vis, 1)
+    s.return_if(s.ieq(vis0, s.uint(0)))
     var ml_p1 = s.bit_and(vis0, s.uint(0x3FFFFF))
     s.return_if(s.ine(ml_p1, s.iadd(imp_ml_id, s.uint(1))))
 
     var inst_lo = s.shr(vis0, s.uint(22))
     var inst_hi = s.bit_and(s.shr(vis1, s.uint(8)), s.uint(0xFF))
     var inst_id = s.bit_or(inst_lo, s.shl(inst_hi, s.uint(10)))
+    var has_range = s.ine(inst_count, s.uint(0))
+    var out_range = s.logical_and(
+        has_range,
+        s.logical_or(s.ult(inst_id, first_inst), s.uge(inst_id, s.iadd(first_inst, inst_count))),
+    )
+    s.return_if(out_range)
+
     var ib = s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS)))
     var cx = s.load_float(b_inst, s.iadd(ib, s.uint(12)))
     var cy = s.load_float(b_inst, s.iadd(ib, s.uint(13)))
     var cz = s.load_float(b_inst, s.iadd(ib, s.uint(14)))
+    var inst_rad = s.load_float(b_inst, s.iadd(ib, s.uint(35)))
+    var radius = s.select_f(
+        s.fgt(push_radius, s.float(1e-3)),
+        push_radius,
+        s.select_f(s.fgt(inst_rad, s.float(1e-3)), inst_rad, s.float(1.0)),
+    )
+
+    # Reconstruct camera ray & intersect world billboard plane `(C, fwd)` to recover exact per-pixel `(lu, lv)`!
+    var fw = s.float_from_uint(w_u)
+    var fh = s.float_from_uint(h_u)
+    var jit_x = s.load_float(b_globals, s.uint(101))
+    var jit_y = s.load_float(b_globals, s.uint(102))
+    var u_scr = s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw)
+    var v_scr = s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh)
+    var ndc_x = s.fsub(s.fma(u_scr, s.float(2.0), s.float(-1.0)), jit_x)
+    var ndc_y = s.fsub(s.fsub(s.float(1.0), s.fmul(v_scr, s.float(2.0))), jit_y)
+    var cam_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var ro = cam_ray.origin
+    var rd = cam_ray.direction
+
+    var fwd = emit_vec3_normalize(
+        s,
+        s.load_float(b_globals, s.uint(36)),
+        s.load_float(b_globals, s.uint(37)),
+        s.load_float(b_globals, s.uint(38)),
+    )
+    var rgt = emit_vec3_normalize(
+        s,
+        s.load_float(b_globals, s.uint(40)),
+        s.load_float(b_globals, s.uint(41)),
+        s.load_float(b_globals, s.uint(42)),
+    )
+    var up_v = emit_vec3_normalize(
+        s,
+        s.load_float(b_globals, s.uint(44)),
+        s.load_float(b_globals, s.uint(45)),
+        s.load_float(b_globals, s.uint(46)),
+    )
+    var denom = emit_vec3_dot(s, rd[0], rd[1], rd[2], fwd[0], fwd[1], fwd[2])
+    var safe_den = s.select_f(s.fge(s.fabs(denom), s.float(1e-4)), denom, s.float(1e-4))
+    var num_t = emit_vec3_dot(
+        s,
+        s.fsub(cx, ro[0]),
+        s.fsub(cy, ro[1]),
+        s.fsub(cz, ro[2]),
+        fwd[0],
+        fwd[1],
+        fwd[2],
+    )
+    var t_plane = s.nmax(s.float(0.05), s.fdiv(num_t, safe_den))
+    var hx = s.fma(rd[0], t_plane, ro[0])
+    var hy = s.fma(rd[1], t_plane, ro[1])
+    var hz = s.fma(rd[2], t_plane, ro[2])
+    var rel_x = s.fsub(hx, cx)
+    var rel_y = s.fsub(hy, cy)
+    var rel_z = s.fsub(hz, cz)
+    var inv_rad = s.fdiv(s.float(1.0), radius)
+    var qx = s.fmul(emit_vec3_dot(s, rel_x, rel_y, rel_z, rgt[0], rgt[1], rgt[2]), inv_rad)
+    var qy = s.fmul(emit_vec3_dot(s, rel_x, rel_y, rel_z, up_v[0], up_v[1], up_v[2]), inv_rad)
+    var lu = s.nclamp(s.fma(qx, s.float(0.5), s.float(0.5)), s.float(0.002), s.float(0.998))
+    var lv = s.nclamp(s.fsub(s.float(0.5), s.fmul(qy, s.float(0.5))), s.float(0.002), s.float(0.998))
+
     var cam_x = s.load_float(b_globals, s.uint(32))
     var cam_y = s.load_float(b_globals, s.uint(33))
     var cam_z = s.load_float(b_globals, s.uint(34))
-
     var vd = emit_vec3_normalize(s, s.fsub(cam_x, cx), s.nmax(s.float(0.0), s.fsub(cam_y, cy)), s.fsub(cam_z, cz))
     var l1 = s.nmax(s.float(1e-6), s.fadd(s.fadd(s.fabs(vd[0]), vd[1]), s.fabs(vd[2])))
     var ox = s.fdiv(vd[0], l1)
@@ -1019,14 +1099,17 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var c2y = s.select_f(upper, fy, s.fadd(fy, s.float(1.0)))
     var inv_gn = s.fdiv(s.float(1.0), grid_n_f)
 
-    # Sample cell centers (`+0.5`) across the 3 blended hemi-octahedral frames for normal & AO
-    var uv0 = s.vec2(s.fmul(s.fadd(fx, s.float(0.5)), inv_gn), s.fmul(s.fadd(fy, s.float(0.5)), inv_gn))
-    var uv1 = s.vec2(s.fmul(s.fadd(fx, s.float(1.5)), inv_gn), s.fmul(s.fadd(fy, s.float(1.5)), inv_gn))
-    var uv2 = s.vec2(s.fmul(s.fadd(c2x, s.float(0.5)), inv_gn), s.fmul(s.fadd(c2y, s.float(0.5)), inv_gn))
+    # Exact per-pixel quad `(lu, lv)` across the 3 blended hemi-octahedral frames!
+    var uv0 = s.vec2(s.fmul(s.fadd(fx, lu), inv_gn), s.fmul(s.fadd(fy, lv), inv_gn))
+    var uv1 = s.vec2(s.fmul(s.fadd(s.fadd(fx, s.float(1.0)), lu), inv_gn), s.fmul(s.fadd(s.fadd(fy, s.float(1.0)), lv), inv_gn))
+    var uv2 = s.vec2(s.fmul(s.fadd(c2x, lu), inv_gn), s.fmul(s.fadd(c2y, lv), inv_gn))
 
     var pix = s.iadd(s.imul(py, w_u), px)
     var hb = s.imul(pix, s.uint(8))
 
+    var wn_x = s.fvar(s.float(0.0))
+    var wn_y = s.fvar(s.float(1.0))
+    var wn_z = s.fvar(s.float(0.0))
     s.begin_if(s.ult(nrm_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var n0 = s.sample_bindless_lod(bindless_arr, nrm_slot, uv0, s.float(0.0))
     var n1 = s.sample_bindless_lod(bindless_arr, nrm_slot, uv1, s.float(0.0))
@@ -1040,19 +1123,52 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
         s.fma(by, s.float(2.0), s.float(-1.0)),
         s.fma(bz, s.float(2.0), s.float(-1.0)),
     )
+    s.store(wn_x, wn[0])
+    s.store(wn_y, wn[1])
+    s.store(wn_z, wn[2])
     var oct_n = emit_oct_encode_normal_spv(s, wn[0], wn[1], wn[2])
     s.store_float(b_hdr, s.iadd(hb, s.uint(6)), oct_n[0])
     s.store_float(b_hdr, s.iadd(hb, s.uint(7)), oct_n[1])
     s.end_if()
 
     s.begin_if(s.ult(alb_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
-    var a0 = s.extract_f(s.sample_bindless_lod(bindless_arr, alb_slot, uv0, s.float(0.0)), 3)
-    var a1 = s.extract_f(s.sample_bindless_lod(bindless_arr, alb_slot, uv1, s.float(0.0)), 3)
-    var a2 = s.extract_f(s.sample_bindless_lod(bindless_arr, alb_slot, uv2, s.float(0.0)), 3)
-    var ao_val = s.nclamp(s.fma(w0, a0, s.fma(w1, a1, s.fmul(w2, a2))), s.float(0.15), s.float(1.0))
+    var a0_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv0, s.float(0.0))
+    var a1_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv1, s.float(0.0))
+    var a2_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv2, s.float(0.0))
+    var ar = s.nmax(s.float(0.0), s.fma(w0, s.extract_f(a0_s, 0), s.fma(w1, s.extract_f(a1_s, 0), s.fmul(w2, s.extract_f(a2_s, 0)))))
+    var ag = s.nmax(s.float(0.0), s.fma(w0, s.extract_f(a0_s, 1), s.fma(w1, s.extract_f(a1_s, 1), s.fmul(w2, s.extract_f(a2_s, 1)))))
+    var ab = s.nmax(s.float(0.0), s.fma(w0, s.extract_f(a0_s, 2), s.fma(w1, s.extract_f(a1_s, 2), s.fmul(w2, s.extract_f(a2_s, 2)))))
+    var ao_val = s.nclamp(
+        s.fma(w0, s.extract_f(a0_s, 3), s.fma(w1, s.extract_f(a1_s, 3), s.fmul(w2, s.extract_f(a2_s, 3)))),
+        s.float(0.15),
+        s.float(1.0),
+    )
     var ao_mul = s.fsub(s.float(1.0), s.fmul(ao_str, s.fsub(s.float(1.0), ao_val)))
-    s.store_float(b_hdr, hb, s.fmul(s.load_float(b_hdr, hb), ao_mul))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(1))), ao_mul))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(2))), ao_mul))
+    # Shade impostor pixel cleanly with decoded albedo + sun directional + hemisphere ambient + AO
+    var sun_x = s.load_float(b_globals, s.uint(48))
+    var sun_y = s.load_float(b_globals, s.uint(49))
+    var sun_z = s.load_float(b_globals, s.uint(50))
+    var sun_r = s.load_float(b_globals, s.uint(52))
+    var sun_g = s.load_float(b_globals, s.uint(53))
+    var sun_b = s.load_float(b_globals, s.uint(54))
+    var ibl_i = s.nmax(s.float(0.15), s.load_float(b_globals, s.uint(55)))
+    var ndotl = s.nmax(s.float(0.0), emit_vec3_dot(s, s.load_f(wn_x), s.load_f(wn_y), s.load_f(wn_z), sun_x, sun_y, sun_z))
+    var hemi = s.fma(s.load_f(wn_y), s.float(0.25), s.float(0.35))
+    var lit_r = s.fmul(ar, s.fmul(s.fma(sun_r, s.fmul(ndotl, s.float(0.3183099)), s.fmul(hemi, ibl_i)), ao_mul))
+    var lit_g = s.fmul(ag, s.fmul(s.fma(sun_g, s.fmul(ndotl, s.float(0.3183099)), s.fmul(hemi, ibl_i)), ao_mul))
+    var lit_b = s.fmul(ab, s.fmul(s.fma(sun_b, s.fmul(ndotl, s.float(0.3183099)), s.fmul(hemi, ibl_i)), ao_mul))
+    s.store_float(b_hdr, hb, lit_r)
+    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), lit_g)
+    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), lit_b)
     s.end_if()
+
+    # Write linear depth & reprojected billboard motion vectors for TSR v4 stability
+    var z_lin = s.fmul(t_plane, s.nmax(s.float(0.02), denom))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(3)), z_lin)
+    var pclip = emit_mat4_mul_point(s, b_globals, s.uint(16), hx, hy, hz)
+    var inv_pw = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), pclip[3]))
+    var prev_u = s.fma(s.fmul(pclip[0], inv_pw), s.float(0.5), s.float(0.5))
+    var prev_v = s.fma(s.fneg(s.fmul(pclip[1], inv_pw)), s.float(0.5), s.float(0.5))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(4)), s.fsub(u_scr, prev_u))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(5)), s.fsub(v_scr, prev_v))
     return s.finish()
