@@ -295,28 +295,87 @@ def draw_dockable_terminal_grid_ui(
         if grid.y < draw_rows:
             start_row = 0
         var any_cell = False
+        var max_vis_cols = max(1, Int((w - Float32(16.0)) / cell_w))
+        var draw_cols = min(grid.cols, max_vis_cols)
         for r in range(draw_rows):
             var gr = start_row + r
             var ly = body_y + Float32(r) * line_h
-            var row_txt = grid.row_text(gr)
-            var trimmed_len = row_txt.byte_length()
-            var rb = row_txt.as_bytes()
-            while trimmed_len > 0 and rb[trimmed_len - 1] == 32:
-                trimmed_len -= 1
-            if trimmed_len > 0:
-                any_cell = True
-                var clean_row = String(row_txt[byte=0:trimmed_len])
-                # Render background highlights for non-default ANSI cell backgrounds
-                for c in range(min(grid.cols, trimmed_len)):
-                    var cell = grid.cell(gr, c)
-                    if cell.bg != DEFAULT_BG:
-                        ui.add_rect(x + Float32(8.0) + Float32(c) * cell_w, ly, cell_w, line_h, ui_color(cell.bg))
-                if font.valid:
-                    var fg_col = grid.cell(gr, 0).fg
-                    ui.add_text(font_slot, font, clean_row, x + Float32(8.0), ly + Float32(12.0), Float32(11.5), ui_color(fg_col))
-                else:
-                    var rw = min(w - Float32(16.0), Float32(max(4, trimmed_len)) * Float32(6.0))
-                    ui.add_rect(x + Float32(8.0), ly + Float32(4.0), rw, Float32(7.0), ui_color(OBS_TXT_PRI))
+            # 1. Batched ANSI cell background spans
+            var bx = 0
+            while bx < draw_cols:
+                var bg = grid.cell(gr, bx).bg
+                var bstart = bx
+                bx += 1
+                while bx < draw_cols and grid.cell(gr, bx).bg == bg:
+                    bx += 1
+                if bg != DEFAULT_BG:
+                    any_cell = True
+                    ui.add_rect(
+                        x + Float32(8.0) + Float32(bstart) * cell_w,
+                        ly,
+                        Float32(bx - bstart) * cell_w,
+                        line_h,
+                        ui_color(bg),
+                    )
+            # 2. Batched same-(fg, underline) text runs skipping WIDE_CONTINUATION cells
+            var c = 0
+            while c < draw_cols:
+                var cell = grid.cell(gr, c)
+                if cell.code == WIDE_CONTINUATION:
+                    c += 1
+                    continue
+                var mark0 = grid.mark(gr, c)
+                var is_vis0 = (cell.code > 32) or (mark0.byte_length() > 0) or cell.underline
+                if not is_vis0:
+                    c += 1
+                    continue
+                var run_start = c
+                var run_fg = cell.fg
+                var run_ul = cell.underline
+                var run_txt = String("")
+                var run_cols = 0
+                while c < draw_cols:
+                    var cur = grid.cell(gr, c)
+                    if cur.code == WIDE_CONTINUATION:
+                        c += 1
+                        break
+                    if cur.fg != run_fg or cur.underline != run_ul:
+                        break
+                    var mk = grid.mark(gr, c)
+                    var cur_vis = (cur.code > 32) or (mk.byte_length() > 0) or cur.underline
+                    if not cur_vis:
+                        # Keep a single interior space only if next cell continues the same (fg, underline) run
+                        if c + 1 < draw_cols:
+                            var nxt = grid.cell(gr, c + 1)
+                            var nxt_mk = grid.mark(gr, c + 1)
+                            var nxt_vis = (nxt.code != WIDE_CONTINUATION) and (
+                                (nxt.code > 32) or (nxt_mk.byte_length() > 0) or nxt.underline
+                            )
+                            if nxt_vis and nxt.fg == run_fg and nxt.underline == run_ul:
+                                run_txt += " "
+                                run_cols += 1
+                                c += 1
+                                continue
+                        break
+                    var ch_code = cur.code if cur.code >= 32 else 32
+                    run_txt += String(chr(ch_code)) + mk
+                    run_cols += 1
+                    c += 1
+                    # Flush run right after a wide character whose trailing cell is WIDE_CONTINUATION
+                    if c < draw_cols and grid.cell(gr, c).code == WIDE_CONTINUATION:
+                        run_cols += 1
+                        c += 1
+                        break
+                if run_cols > 0:
+                    any_cell = True
+                    var rx = x + Float32(8.0) + Float32(run_start) * cell_w
+                    if font.valid:
+                        ui.add_text(font_slot, font, run_txt, rx, ly + Float32(12.0), Float32(11.5), ui_color(run_fg))
+                    else:
+                        var rw = min(w - Float32(16.0), Float32(max(1, run_cols)) * cell_w)
+                        ui.add_rect(rx, ly + Float32(4.0), rw, Float32(7.0), ui_color(run_fg))
+                    if run_ul:
+                        ui.add_rect(rx, ly + Float32(14.0), Float32(max(1, run_cols)) * cell_w, Float32(1.0), ui_color(run_fg))
         if not any_cell:
             var lines = pty.visible_scrollback_lines(vis_rows)
             if len(lines) == 0:

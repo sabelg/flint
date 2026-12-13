@@ -91,10 +91,7 @@ from flint.studio import (
     WORKSPACE_PLAY,
     BridgedMcpEvent,
     FlintStudioState,
-    VisBufferGpuPicker,
-    fill_instance_entity_maps,
 )
-from flint.studio.viewport_controller import StudioViewportController
 from flint.studio.viewport_transform import ViewportTransform
 from flint.studio.studio_app import (
     populate_default_studio_scene,
@@ -175,14 +172,6 @@ def _present_source_editor_cross_os(
         if len(win_res.win32_windows) > 0:
             return studio.source_editor.present(win_res.win32_windows[0], inp, scene_hotkey=False)
         return False
-
-
-def _fill_instance_entity_maps(
-    studio: FlintStudioState,
-    mut out_inst_to_entity: List[Int],
-    mut out_inst_to_bits: List[UInt64],
-):
-    fill_instance_entity_maps(studio, out_inst_to_entity, out_inst_to_bits)
 
 
 def _parse_workspace_arg(raw: String) -> Int:
@@ -638,6 +627,17 @@ def _run_studio() raises -> Int:
         worker_threads=max(1, default_worker_count()),
         project_root=proj_arg,
     )
+    var cli_args = List[String](capacity=len(args))
+    for ci in range(len(args)):
+        cli_args.append(String(args[ci]))
+    if studio.configure_coop_from_args(cli_args):
+        print(
+            "[Flint Studio] Co-op UDP active on :"
+            + String(studio.coop_transport.local_port)
+            + " ("
+            + String(len(studio.coop_transport.peers))
+            + " peers)"
+        )
     # The UI scale follows the window's content scale (Wayland preferred / fractional scale, X11 Xft.dpi / 96,
     # 1.0 on KMS) for the whole session, unless the user chose one (--ui-scale, FLINT_UI_SCALE, or
     # a zoom hotkey, seen as the scale drifting from the one applied here).
@@ -750,7 +750,6 @@ def _run_studio() raises -> Int:
         return 1
 
     upload_default_studio_gpu_assets(studio)
-    var picker = VisBufferGpuPicker()
     var inst_to_ent = List[Int]()
     var inst_to_bits = List[UInt64]()
 
@@ -777,9 +776,6 @@ def _run_studio() raises -> Int:
             var res = _render_deterministic_png(studio, assets, out_w, out_h, out_path, pinned_t)
             if not res[0]:
                 print("[Flint Studio] ERROR: Failed to write gallery PNG -> " + out_path)
-                var rf = studio.app.resources.get_ptr_mut[ScalableRenderer]()
-                if rf and rf.value()[unsafe_offset=0].uses_vulkan():
-                    picker.shutdown(rf.value()[unsafe_offset=0].gpu_slot[0])
                 studio.shutdown()
                 return 1
             print(
@@ -794,9 +790,6 @@ def _run_studio() raises -> Int:
                 + ")"
             )
 
-        var rf_done = studio.app.resources.get_ptr_mut[ScalableRenderer]()
-        if rf_done and rf_done.value()[unsafe_offset=0].uses_vulkan():
-            picker.shutdown(rf_done.value()[unsafe_offset=0].gpu_slot[0])
         # Restore canonical Edit layout before shutdown so --gallery never leaves Play saved on disk
         studio.workspace_mgr.reset_preset(WORKSPACE_EDIT)
         _ = studio.apply_workspace_preset(WORKSPACE_EDIT, Float32(out_w), Float32(out_h))
@@ -836,9 +829,6 @@ def _run_studio() raises -> Int:
                 out_h = rz.value()[unsafe_offset=0].height
         var res = _render_deterministic_png(studio, assets, out_w, out_h, target_png, Float32(0.0))
 
-        var rend_fin = studio.app.resources.get_ptr_mut[ScalableRenderer]()
-        if rend_fin and rend_fin.value()[unsafe_offset=0].uses_vulkan():
-            picker.shutdown(rend_fin.value()[unsafe_offset=0].gpu_slot[0])
         if not res[0]:
             print("[Flint Studio] ERROR: Failed to write Studio frame PNG -> " + target_png)
             studio.shutdown()
@@ -878,9 +868,6 @@ def _run_studio() raises -> Int:
 
     if not win_ok:
         print("[Flint Studio] No native display (Wayland/X11/KMS/Cocoa/Win32) detected. Use '--headless-smoke', '--shots', or '--gallery'.")
-        var rend_s = studio.app.resources.get_ptr_mut[ScalableRenderer]()
-        if rend_s and rend_s.value()[unsafe_offset=0].uses_vulkan():
-            picker.shutdown(rend_s.value()[unsafe_offset=0].gpu_slot[0])
         studio.shutdown()
         return 1
 
@@ -917,7 +904,6 @@ def _run_studio() raises -> Int:
         )
     var mcp_pool = JobPool()
     _ = mcp_pool.start(2)
-    var pending_pick_ctrls = List[Tuple[UInt64, Int]]()  # (pick request id, bit0 Shift-add | bit1 Ctrl-toggle)
     # Left press on empty viewport space: a click picks on release, a drag becomes a marquee.
     var press_pending = False
     var press_x = Float32(0.0)
@@ -1031,45 +1017,8 @@ def _run_studio() raises -> Int:
             studio.marquee_active = False
             continue
 
-        # Harvest completed non-stalling async GPU viewport picks from previous frames
-        var r_pick = studio.app.resources.get_ptr_mut[ScalableRenderer]()
-        if r_pick and r_pick.value()[unsafe_offset=0].uses_vulkan():
-            while True:
-                var harvested = picker.poll_completed_pick_entry(r_pick.value()[unsafe_offset=0].gpu_slot[0])
-                if not harvested:
-                    break
-                var entry = harvested.value()
-                var h_req_id = entry[0]
-                var pres = entry[1]
-                var pick_mods = 0  # bit 0: Shift adds, bit 1: Ctrl toggles
-                var kept = List[Tuple[UInt64, Int]](capacity=len(pending_pick_ctrls))
-                for pi in range(len(pending_pick_ctrls)):
-                    if pending_pick_ctrls[pi][0] == h_req_id:
-                        pick_mods = pending_pick_ctrls[pi][1]
-                    else:
-                        kept.append(pending_pick_ctrls[pi])
-                pending_pick_ctrls = kept^
-                var pick_hit = (
-                    pres.hit
-                    and pres.entity_id >= 0
-                    and studio.is_alive_id(pres.entity_id)
-                    and (pres.entity_bits == 0 or studio.resolve_entity(pres.entity_id).to_bits() == pres.entity_bits)
-                )
-                # A hit on a locked entity is ignored rather than clearing the selection.
-                if not (pick_hit and studio.is_entity_locked(pres.entity_id)):
-                    studio.click_select(pres.entity_id, pick_hit, (pick_mods & 1) != 0, (pick_mods & 2) != 0)
-            while True:
-                var box_h = picker.poll_box_pick_ids()
-                if not box_h[0]:
-                    break
-                var b_add = studio.viewport_ctrl.last_box_pick_additive
-                var b_tog = studio.viewport_ctrl.last_box_pick_toggle
-                if not b_add and not b_tog:
-                    studio.clear_selection()
-                for bi in range(len(box_h[2])):
-                    var beid = box_h[2][bi]
-                    if studio.is_alive_id(beid) and (not studio.is_entity_locked(beid)) and studio.entities[beid].visible:
-                        studio.select_entity(beid, multi_select=True, add_only=not b_tog)
+        # Harvest completed non-stalling async GPU/Tier-0 viewport picks solely through `viewport_ctrl.pane_pickers[0..4]`
+        _ = studio.harvest_routed_pane_picks()
 
         if studio.handle_command_menu(frame_input, out_w, out_h):
             # Record held keys without sending menu gestures to the scene.
@@ -1097,6 +1046,7 @@ def _run_studio() raises -> Int:
             or studio.menu.bar.group >= 0
             or studio.pie.mode != PIE_STOPPED
         )
+        studio.viewport_ctrl.viewport_xf = vxf
         studio.viewport_xf = vxf
         studio.viewport_hovered = in_vp and not ui_blocks_vp
         var alt_down = frame_input.key_down(342) or frame_input.key_down(346)
@@ -1128,7 +1078,7 @@ def _run_studio() raises -> Int:
                 press_additive = shift_down and not ctrl_down
                 press_toggle = ctrl_down
 
-        if studio.gz_dragging and frame_input.mouse_down(0):
+        if studio.viewport_ctrl.gizmo.dragging and frame_input.mouse_down(0):
             _ = studio.gizmo_drag_update(mx, my)
 
         if press_pending and frame_input.mouse_down(0):
@@ -1141,61 +1091,26 @@ def _run_studio() raises -> Int:
                 studio.marquee_y1 = my
 
         if not frame_input.mouse_down(0):
-            if studio.gz_dragging:
+            if studio.viewport_ctrl.gizmo.dragging:
                 studio.gizmo_drag_end()
             if press_pending:
+                # Route ALL viewport clicks & marquee box-picks SOLELY through `viewport_ctrl.pane_pickers[0..4]`
                 if studio.marquee_active:
-                    var r_box = studio.app.resources.get_ptr[ScalableRenderer]()
-                    if r_box and r_box.value()[unsafe_offset=0].uses_vulkan():
-                        _ = studio.viewport_ctrl.queue_box_pick(
-                            picker,
-                            Int(press_x),
-                            Int(press_y),
-                            Int(mx),
-                            Int(my),
-                            additive=press_additive,
-                            toggle=press_toggle,
-                        )
-                    else:
-                        _ = studio.marquee_select(press_x, press_y, mx, my, press_additive, toggle=press_toggle)
+                    _ = studio.dispatch_routed_viewport_box_pick(
+                        press_x / _ui_s,
+                        press_y / _ui_s,
+                        mx / _ui_s,
+                        my / _ui_s,
+                        additive=press_additive,
+                        toggle=press_toggle,
+                    )
                 else:
-                    # Click (no drag): pick what is under the release point (forwarding `is_ortho` & `ortho_half_height`).
-                    var r_rel = studio.app.resources.get_ptr[ScalableRenderer]()
-                    if r_rel and r_rel.value()[unsafe_offset=0].uses_vulkan():
-                        if picker.has_pending_pick:
-                            var stale_id = picker.queued_request_id
-                            var kept = List[Tuple[UInt64, Int]](capacity=len(pending_pick_ctrls))
-                            for pi in range(len(pending_pick_ctrls)):
-                                if pending_pick_ctrls[pi][0] != stale_id:
-                                    kept.append(pending_pick_ctrls[pi])
-                            pending_pick_ctrls = kept^
-                        var req_id = StudioViewportController.queue_point_pick(
-                            picker,
-                            Int(press_x),
-                            Int(press_y),
-                            studio.cam_ortho,
-                            studio.cam_ortho_half_height,
-                        )
-                        pending_pick_ctrls.append((req_id, (1 if press_additive else 0) | (2 if press_toggle else 0)))
-                    else:
-                        # Software renderer: pick with the CPU scene raycast instead of the GPU id buffer.
-                        var ray = (
-                            vxf.ray_logical_ortho(
-                                press_x / _ui_s,
-                                press_y / _ui_s,
-                                studio.cam_pos,
-                                studio.cam_fwd,
-                                studio.cam_right,
-                                studio.cam_up,
-                                studio.cam_ortho_half_height,
-                            )
-                            if studio.cam_ortho
-                            else vxf.ray_phys(press_x, press_y, studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg)
-                        )
-                        var hit = studio.raycast_scene(ray.origin, ray.dir)
-                        var hit_ok = hit.hit and studio.is_alive_id(hit.entity_id)
-                        if not (hit_ok and studio.is_entity_locked(hit.entity_id)):
-                            studio.click_select(hit.entity_id, hit_ok, press_additive, press_toggle)
+                    _ = studio.dispatch_routed_viewport_pick(
+                        press_x / _ui_s,
+                        press_y / _ui_s,
+                        additive=press_additive,
+                        toggle=press_toggle,
+                    )
                 press_pending = False
                 studio.marquee_active = False
 
@@ -1214,8 +1129,7 @@ def _run_studio() raises -> Int:
         if r_dev and r_dev.value()[unsafe_offset=0].uses_vulkan() and r_dev.value()[unsafe_offset=0].gpu_slot[0].is_device_lost():
             if now >= next_gpu_recovery_at:
                 if r_dev.value()[unsafe_offset=0].gpu_slot[0].recover_from_device_loss():
-                    picker = VisBufferGpuPicker()  # its buffers died with the old device
-                    pending_pick_ctrls.clear()
+                    studio.reset_viewport_panes_after_device_loss()
                     press_pending = False
                     next_gpu_recovery_at = 0.0
                     studio.push_toast("The GPU device was lost and has been recreated.", 1, 6.0)
@@ -1251,6 +1165,8 @@ def _run_studio() raises -> Int:
         if studio.pie.mode == PIE_PLAYING:
             _ = studio.step_pie_frame(dt)
 
+        # Dedicated pre-UI multi-pane viewport render pass (NEVER inside `emit_studio_ui_draw_list`)
+        _ = studio.render_viewport_panes_pre_ui(out_w, out_h)
         studio.render_editor_frame(
             out_w,
             out_h,
@@ -1262,7 +1178,7 @@ def _run_studio() raises -> Int:
             gpu_pass_timings=live_gpu_timings,
             rg_aliasing=live_rg_alias,
         )
-        _fill_instance_entity_maps(studio, inst_to_ent, inst_to_bits)
+        _ = studio.dispatch_primary_pane_picks(inst_to_ent, inst_to_bits)
         if studio.ui_ctx.has_clipboard_out():
             var clip_out = studio.ui_ctx.take_clipboard_out()
             var w_cout = studio.app.resources.get_ptr_mut[WindowStateResource]()
@@ -1274,8 +1190,6 @@ def _run_studio() raises -> Int:
         if r_post:
             ref renderer = r_post.value()[unsafe_offset=0]
             zero_copy = renderer.surface.is_zero_copy_gpu()
-            if renderer.uses_vulkan():
-                _ = picker.dispatch_pending_pick(renderer.gpu_slot[0], inst_to_ent, inst_to_bits)
             if not zero_copy:
                 var frame_px = renderer.readback_pixels()
                 var w_p = studio.app.resources.get_ptr_mut[WindowStateResource]()
@@ -1299,9 +1213,6 @@ def _run_studio() raises -> Int:
     mcp.shutdown_jobs()
     mcp_sock.close()
     mcp_pool.stop()
-    var r_end = studio.app.resources.get_ptr_mut[ScalableRenderer]()
-    if r_end and r_end.value()[unsafe_offset=0].uses_vulkan():
-        picker.shutdown(r_end.value()[unsafe_offset=0].gpu_slot[0])
     studio.shutdown()
     return 0
 

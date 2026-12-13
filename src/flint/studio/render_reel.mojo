@@ -834,6 +834,7 @@ def render_product_reel(
         audio_sample_rate=22050 if mp4_with_audio else 0,
         chunk_frames=max(1, min(15, max(1, n_frames))),
         qp=mp4_qp,
+        faststart=True,
     )
     var mp4_open_ok = False
     var mp4_stream_ok = True

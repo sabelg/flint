@@ -565,6 +565,7 @@ def render_programmatic_video(
         audio_sample_rate=avc_audio_sr,
         chunk_frames=max(1, min(15, n_frames)),
         qp=mp4_qp,
+        faststart=True,
     )
     var avc_open_ok = False
     if stream_avc1:
@@ -733,6 +734,7 @@ def write_mp4_avc1_av_video(
         audio_sample_rate=22050 if include_audio else 0,
         chunk_frames=max(1, min(15, n_frames)),
         qp=qp,
+        faststart=True,
     )
     if not writer.open():
         return (False, 0)

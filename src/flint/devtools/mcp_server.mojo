@@ -7,6 +7,7 @@ zero game-specific coupling.
 from std.atomic import Atomic
 from std.ffi import external_call
 from std.math import abs, cos, max, min, sin
+from std.sys.info import CompilationTarget
 from flint.assets.image import decode_png
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
@@ -15,7 +16,7 @@ from flint.core.cvars import CVarHandle, CVarRegistry
 from flint.core.math import Vec3
 from flint.core.memory import W_CPU_LIVE, W_VRAM_LIVE, mem_total
 from flint.core.transform import Quat, Mat4, trs
-from flint.platform.os import read_bytes, close_fd, last_errno
+from flint.platform.os import read_bytes, close_fd, last_errno, remove_file
 from flint.render.aaa_clustered_lights import AAA_LIGHT_SPOT, AAA_MAX_CLUSTERED_LIGHTS, AaaClusterLight
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.render.camera_basis import view_right
@@ -124,29 +125,35 @@ struct FlintSceneMutation(Copyable, Movable):
 
 
 def _mcp_scene_ensure() -> Bool:
-    if external_call["msync", Int32](MCP_SCENE_BASE, 4096, Int32(1)) == 0:
-        var magic = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_SCENE_BASE)[unsafe_offset=0].load()
-        if magic == MCP_SCENE_MAGIC:
-            return True
-    var got = external_call["mmap", Int](
-        MCP_SCENE_BASE, MCP_SCENE_BYTES, Int32(3), Int32(0x22 | 0x100000), Int32(-1), Int(0)
-    )
-    if got != MCP_SCENE_BASE:
-        return external_call["msync", Int32](MCP_SCENE_BASE, 4096, Int32(1)) == 0
-    Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_SCENE_BASE + 8)[unsafe_offset=0].store(Int64(0))
-    Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_SCENE_BASE + 16)[unsafe_offset=0].store(Int64(0))
-    Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_SCENE_BASE + 24)[unsafe_offset=0].store(Int64(0))
-    Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_SCENE_BASE)[unsafe_offset=0].store(MCP_SCENE_MAGIC)
-    return True
+    comptime if CompilationTarget.is_linux():
+        if external_call["msync", Int32](MCP_SCENE_BASE, 4096, Int32(1)) == 0:
+            var magic = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_SCENE_BASE)[unsafe_offset=0].load()
+            if magic == MCP_SCENE_MAGIC:
+                return True
+        var got = external_call["mmap", Int](
+            MCP_SCENE_BASE, MCP_SCENE_BYTES, Int32(3), Int32(0x22 | 0x100000), Int32(-1), Int(0)
+        )
+        if got != MCP_SCENE_BASE:
+            return external_call["msync", Int32](MCP_SCENE_BASE, 4096, Int32(1)) == 0
+        Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_SCENE_BASE + 8)[unsafe_offset=0].store(Int64(0))
+        Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_SCENE_BASE + 16)[unsafe_offset=0].store(Int64(0))
+        Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_SCENE_BASE + 24)[unsafe_offset=0].store(Int64(0))
+        Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_SCENE_BASE)[unsafe_offset=0].store(MCP_SCENE_MAGIC)
+        return True
+    else:
+        return False
 
 
 def _mcp_scene_lock():
-    var lp = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_SCENE_BASE + 8)
-    while True:
-        var expected = Int64(0)
-        if lp[unsafe_offset=0].compare_exchange(expected, Int64(1)):
-            return
-        _ = external_call["sched_yield", Int32]()
+    comptime if CompilationTarget.is_linux():
+        var lp = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=MCP_SCENE_BASE + 8)
+        while True:
+            var expected = Int64(0)
+            if lp[unsafe_offset=0].compare_exchange(expected, Int64(1)):
+                return
+            _ = external_call["sched_yield", Int32]()
+    else:
+        return
 
 
 def _mcp_scene_unlock():
@@ -898,11 +905,7 @@ def _make_sockaddr_un(path: String) -> List[UInt8]:
 
 
 def _unlink_cpath(path: String):
-    var cstr = List[UInt8]()
-    for b in path.as_bytes():
-        cstr.append(b)
-    cstr.append(0)
-    _ = external_call["unlink", Int32](cstr.unsafe_ptr())
+    _ = remove_file(path)
 
 
 struct FlintMcpLiveEndpoint(Movable):
@@ -940,21 +943,24 @@ struct FlintMcpLiveEndpoint(Movable):
     def start(mut self, socket_path: String) -> Bool:
         self.close()
         self.socket_path = socket_path
-        _unlink_cpath(socket_path)
-        var fd = Int(external_call["socket", Int32](AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, Int32(0)))
-        if fd < 0:
-            return False
-        var addr = _make_sockaddr_un(socket_path)
-        if external_call["bind", Int32](Int32(fd), addr.unsafe_ptr(), UInt32(110)) != 0:
-            close_fd(fd)
-            return False
-        if external_call["listen", Int32](Int32(fd), Int32(8)) != 0:
-            close_fd(fd)
+        comptime if CompilationTarget.is_linux():
             _unlink_cpath(socket_path)
+            var fd = Int(external_call["socket", Int32](AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, Int32(0)))
+            if fd < 0:
+                return False
+            var addr = _make_sockaddr_un(socket_path)
+            if external_call["bind", Int32](Int32(fd), addr.unsafe_ptr(), UInt32(110)) != 0:
+                close_fd(fd)
+                return False
+            if external_call["listen", Int32](Int32(fd), Int32(8)) != 0:
+                close_fd(fd)
+                _unlink_cpath(socket_path)
+                return False
+            self.listen_fd = fd
+            self.active = True
+            return True
+        else:
             return False
-        self.listen_fd = fd
-        self.active = True
-        return True
 
     def _drop_client(mut self, idx: Int):
         close_fd(self.client_fds[idx])
@@ -982,9 +988,10 @@ struct FlintMcpLiveEndpoint(Movable):
         var rbytes = List[UInt8]()
         for b in resp.as_bytes():
             rbytes.append(b)
-        _ = external_call["send", Int64](
-            Int32(self.client_fds[idx]), rbytes.unsafe_ptr(), Int64(len(rbytes)), MSG_NOSIGNAL
-        )
+        comptime if CompilationTarget.is_linux():
+            _ = external_call["send", Int64](
+                Int32(self.client_fds[idx]), rbytes.unsafe_ptr(), Int64(len(rbytes)), MSG_NOSIGNAL
+            )
         self._drop_client(idx)
         return True
 
@@ -996,81 +1003,84 @@ struct FlintMcpLiveEndpoint(Movable):
 
     def poll_once(mut self, info: FlintMcpInfo) -> Int:
         """Accepts and answers any queued non-blocking MCP requests. Returns count answered."""
-        if not self.active or self.listen_fd < 0:
+        comptime if not CompilationTarget.is_linux():
             return 0
-        var answered = 0
-        for _ in range(4):
-            if len(self.client_fds) >= MCP_MAX_CLIENTS:
-                break
-            var cfd = Int(
-                external_call["accept4", Int32](
-                    Int32(self.listen_fd), Int(0), Int(0), SOCK_CLOEXEC | SOCK_NONBLOCK,
+        else:
+            if not self.active or self.listen_fd < 0:
+                return 0
+            var answered = 0
+            for _ in range(4):
+                if len(self.client_fds) >= MCP_MAX_CLIENTS:
+                    break
+                var cfd = Int(
+                    external_call["accept4", Int32](
+                        Int32(self.listen_fd), Int(0), Int(0), SOCK_CLOEXEC | SOCK_NONBLOCK,
+                    )
                 )
-            )
-            if cfd < 0:
-                break
-            self.client_fds.append(cfd)
-            self.client_bufs.append(List[UInt8]())
-            self.client_idle.append(0)
-
-        var idx = 0
-        while idx < len(self.client_fds):
-            var cfd = self.client_fds[idx]
-            var eof = False
-            var fatal = False
-            while len(self.client_bufs[idx]) < MCP_MAX_REQ_BYTES:
-                var room = MCP_MAX_REQ_BYTES - len(self.client_bufs[idx])
-                var n = Int(external_call["read", Int64](Int32(cfd), self._scratch.unsafe_ptr(), Int64(room)))
-                if n > 0:
-                    for k in range(n):
-                        self.client_bufs[idx].append(self._scratch[k])
-                    self.client_idle[idx] = 0
-                elif n == 0:
-                    eof = True
+                if cfd < 0:
                     break
-                else:
-                    var err = last_errno()
-                    if err == EINTR:
-                        continue
-                    if err == EAGAIN:
+                self.client_fds.append(cfd)
+                self.client_bufs.append(List[UInt8]())
+                self.client_idle.append(0)
+
+            var idx = 0
+            while idx < len(self.client_fds):
+                var cfd = self.client_fds[idx]
+                var eof = False
+                var fatal = False
+                while len(self.client_bufs[idx]) < MCP_MAX_REQ_BYTES:
+                    var room = MCP_MAX_REQ_BYTES - len(self.client_bufs[idx])
+                    var n = Int(external_call["read", Int64](Int32(cfd), self._scratch.unsafe_ptr(), Int64(room)))
+                    if n > 0:
+                        for k in range(n):
+                            self.client_bufs[idx].append(self._scratch[k])
+                        self.client_idle[idx] = 0
+                    elif n == 0:
+                        eof = True
                         break
-                    fatal = True
-                    break
+                    else:
+                        var err = last_errno()
+                        if err == EINTR:
+                            continue
+                        if err == EAGAIN:
+                            break
+                        fatal = True
+                        break
 
-            if fatal:
-                self._drop_client(idx)
-                continue
-
-            var blen = len(self.client_bufs[idx])
-            if blen == 0:
-                if eof:
+                if fatal:
                     self._drop_client(idx)
                     continue
+
+                var blen = len(self.client_bufs[idx])
+                if blen == 0:
+                    if eof:
+                        self._drop_client(idx)
+                        continue
+                    self.client_idle[idx] += 1
+                    if self.client_idle[idx] >= MCP_CLIENT_IDLE_POLLS:
+                        self._drop_client(idx)
+                        continue
+                    idx += 1
+                    continue
+
+                var complete = eof or blen >= MCP_MAX_REQ_BYTES or self.client_bufs[idx][blen - 1] == 10
+                if not complete:
+                    var probe_doc = parse_json(self.client_bufs[idx])
+                    if probe_doc.valid:
+                        complete = True
+
+                if complete:
+                    if self._answer_client(idx, info):
+                        answered += 1
+                    continue
+
                 self.client_idle[idx] += 1
                 if self.client_idle[idx] >= MCP_CLIENT_IDLE_POLLS:
                     self._drop_client(idx)
                     continue
                 idx += 1
-                continue
 
-            var complete = eof or blen >= MCP_MAX_REQ_BYTES or self.client_bufs[idx][blen - 1] == 10
-            if not complete:
-                var probe_doc = parse_json(self.client_bufs[idx])
-                if probe_doc.valid:
-                    complete = True
-
-            if complete:
-                if self._answer_client(idx, info):
-                    answered += 1
-                continue
-
-            self.client_idle[idx] += 1
-            if self.client_idle[idx] >= MCP_CLIENT_IDLE_POLLS:
-                self._drop_client(idx)
-                continue
-            idx += 1
-
-        return answered
+            return answered
 
     def close(mut self):
         for i in range(len(self.client_fds)):
@@ -1088,26 +1098,29 @@ struct FlintMcpLiveEndpoint(Movable):
 
 def query_flint_mcp_unix(socket_path: String, method: String, args_json: String = "{}") -> String:
     """Connects to a running `FlintMcpLiveEndpoint` Unix socket and returns its JSON response."""
-    var fd = Int(external_call["socket", Int32](AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, Int32(0)))
-    if fd < 0:
-        return '{"ok":false,"error":"socket failed"}'
-    var addr = _make_sockaddr_un(socket_path)
-    if external_call["connect", Int32](Int32(fd), addr.unsafe_ptr(), UInt32(110)) != 0:
+    comptime if not CompilationTarget.is_linux():
+        return '{"ok":false,"error":"unix socket unsupported on this platform"}'
+    else:
+        var fd = Int(external_call["socket", Int32](AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, Int32(0)))
+        if fd < 0:
+            return '{"ok":false,"error":"socket failed"}'
+        var addr = _make_sockaddr_un(socket_path)
+        if external_call["connect", Int32](Int32(fd), addr.unsafe_ptr(), UInt32(110)) != 0:
+            close_fd(fd)
+            return '{"ok":false,"error":"connect failed"}'
+        var payload = '{"method":' + json_quote(method) + ',"args":' + json_quote(args_json) + "}"
+        var pbytes = List[UInt8]()
+        for b in payload.as_bytes():
+            pbytes.append(b)
+        _ = external_call["send", Int64](Int32(fd), pbytes.unsafe_ptr(), Int64(len(pbytes)), MSG_NOSIGNAL)
+        _ = external_call["shutdown", Int32](Int32(fd), Int32(1))  # SHUT_WR
+        var buf = List[UInt8](length=4096, fill=0)
+        var n = Int(external_call["read", Int64](Int32(fd), buf.unsafe_ptr(), Int64(4095)))
         close_fd(fd)
-        return '{"ok":false,"error":"connect failed"}'
-    var payload = '{"method":' + json_quote(method) + ',"args":' + json_quote(args_json) + "}"
-    var pbytes = List[UInt8]()
-    for b in payload.as_bytes():
-        pbytes.append(b)
-    _ = external_call["send", Int64](Int32(fd), pbytes.unsafe_ptr(), Int64(len(pbytes)), MSG_NOSIGNAL)
-    _ = external_call["shutdown", Int32](Int32(fd), Int32(1))  # SHUT_WR
-    var buf = List[UInt8](length=4096, fill=0)
-    var n = Int(external_call["read", Int64](Int32(fd), buf.unsafe_ptr(), Int64(4095)))
-    close_fd(fd)
-    if n <= 0:
-        return '{"ok":false,"error":"empty response"}'
-    var out = List[UInt8](capacity=n)
-    for i in range(n):
-        if buf[i] != 10:
-            out.append(buf[i])
-    return String(unsafe_from_utf8=out)
+        if n <= 0:
+            return '{"ok":false,"error":"empty response"}'
+        var out = List[UInt8](capacity=n)
+        for i in range(n):
+            if buf[i] != 10:
+                out.append(buf[i])
+        return String(unsafe_from_utf8=out)

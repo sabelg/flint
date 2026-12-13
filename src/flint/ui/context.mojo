@@ -146,6 +146,27 @@ comptime BTN_GHOST: Int = 2
 comptime BTN_DANGER: Int = 3
 comptime BTN_ACCENT_OUTLINE: Int = 4
 
+# Generic cursor shapes matching `wp_cursor_shape_device_v1` / cross-OS platform values
+comptime UI_CURSOR_DEFAULT: Int = 1
+comptime UI_CURSOR_POINTER: Int = 4
+comptime UI_CURSOR_CROSSHAIR: Int = 8
+comptime UI_CURSOR_TEXT: Int = 9
+comptime UI_CURSOR_MOVE: Int = 13
+comptime UI_CURSOR_NOT_ALLOWED: Int = 15
+comptime UI_CURSOR_GRAB: Int = 16
+comptime UI_CURSOR_GRABBING: Int = 17
+comptime UI_CURSOR_EW_RESIZE: Int = 27
+comptime UI_CURSOR_NS_RESIZE: Int = 28
+
+# Generic IME content hint/purpose & change cause matching `zwp_text_input_v3`
+comptime UI_IME_CAUSE_INPUT_METHOD: Int = 0
+comptime UI_IME_CAUSE_OTHER: Int = 1
+comptime UI_IME_HINT_NONE: Int = 0
+comptime UI_IME_PURPOSE_NORMAL: Int = 0
+comptime UI_IME_PURPOSE_NUMBER: Int = 5
+comptime UI_IME_PURPOSE_PASSWORD: Int = 10
+comptime UI_IME_PURPOSE_TERMINAL: Int = 13
+
 
 @always_inline
 def pack_rgba8(r: Int, g: Int, b: Int, a: Int = 255) -> UInt32:
@@ -577,6 +598,19 @@ struct UiContext(Movable):
     var _wheel_tentative_sy: Float32
     var glass_stage: GlassStage
     var glass_any_unsettled: Bool
+    # Generic platform cursor-shape, IME surrounding-text/content-type, and XKB `preserve[...]` state
+    var cursor_shape: Int
+    var _cursor_shape_explicit: Bool
+    var ime_surrounding_text: String
+    var ime_surrounding_cursor_byte: Int
+    var ime_surrounding_anchor_byte: Int
+    var ime_surrounding_cause: Int
+    var ime_content_hint: Int
+    var ime_content_purpose: Int
+    var ime_surrounding_updated: Bool
+    var xkb_active_mods: UInt32
+    var xkb_consumed_mods: UInt32
+    var xkb_preserved_mods: UInt32
 
     def __init__(out self, preset_hud: Bool = False):
         self.draw_list = UiDrawList()
@@ -733,6 +767,18 @@ struct UiContext(Movable):
         self._wheel_tentative_sy = 0.0
         self.glass_stage = GlassStage(UI_ANIM_NORMAL)
         self.glass_any_unsettled = False
+        self.cursor_shape = UI_CURSOR_DEFAULT
+        self._cursor_shape_explicit = False
+        self.ime_surrounding_text = String("")
+        self.ime_surrounding_cursor_byte = 0
+        self.ime_surrounding_anchor_byte = 0
+        self.ime_surrounding_cause = UI_IME_CAUSE_OTHER
+        self.ime_content_hint = UI_IME_HINT_NONE
+        self.ime_content_purpose = UI_IME_PURPOSE_NORMAL
+        self.ime_surrounding_updated = False
+        self.xkb_active_mods = UInt32(0)
+        self.xkb_consumed_mods = UInt32(0)
+        self.xkb_preserved_mods = UInt32(0)
 
     def set_bold_font(mut self, var face: SdfFont, slot: Int):
         """Registers an optional Bold/SemiBold MSDF/SDF face for section headers, active tabs & primary CTAs."""
@@ -873,6 +919,9 @@ struct UiContext(Movable):
                 self.cached_rect_epochs[item.key] = self.frame_epoch
 
         self._in_frame = True
+        self.cursor_shape = UI_CURSOR_DEFAULT
+        self._cursor_shape_explicit = False
+        self.ime_surrounding_updated = False
         self.frame_epoch += 1
         self.draw_list.clear()
         self.flex.clear()
@@ -3588,6 +3637,80 @@ struct UiContext(Movable):
         var ctrl = input.key_down(UI_KEY_LEFT_CTRL) or input.key_down(UI_KEY_RIGHT_CTRL)
         return ctrl and input.key_pressed(UI_KEY_V) and not self.ime_active
 
+    def set_cursor_shape(mut self, shape: Int):
+        """Requests a semantic cursor shape (`UI_CURSOR_*` / `wp_cursor_shape_device_v1`) for this frame."""
+        self.cursor_shape = shape
+        self._cursor_shape_explicit = True
+
+    def requested_cursor_shape(self) -> Int:
+        """Returns the resolved cursor shape for this frame (explicit override > text focus > pointer hover > default)."""
+        if self._cursor_shape_explicit:
+            return self.cursor_shape
+        if self.cursor_shape != UI_CURSOR_DEFAULT:
+            return self.cursor_shape
+        if self.hovered_id != 0:
+            return UI_CURSOR_POINTER
+        return UI_CURSOR_DEFAULT
+
+    def set_ime_surrounding_text(
+        mut self,
+        text: String,
+        cursor_byte: Int,
+        anchor_byte: Int,
+        cause: Int = UI_IME_CAUSE_OTHER,
+    ):
+        """Records focused text-input UTF-8 surrounding text & byte cursor/anchor for `zwp_text_input_v3`."""
+        var blen = text.byte_length()
+        self.ime_surrounding_text = text
+        self.ime_surrounding_cursor_byte = max(0, min(blen, cursor_byte))
+        self.ime_surrounding_anchor_byte = max(0, min(blen, anchor_byte))
+        self.ime_surrounding_cause = cause
+        self.ime_surrounding_updated = True
+
+    def set_ime_content_type(
+        mut self,
+        hint: Int = UI_IME_HINT_NONE,
+        purpose: Int = UI_IME_PURPOSE_NORMAL,
+    ):
+        """Records semantic `zwp_text_input_v3.set_content_type(hint, purpose)` hints for the active field."""
+        self.ime_content_hint = hint
+        self.ime_content_purpose = purpose
+
+    def ime_surrounding_state(self) -> Tuple[String, Int, Int, Int]:
+        """Returns `(text, cursor_byte, anchor_byte, cause)` for forwarding to platform `WindowStateResource`."""
+        return (
+            self.ime_surrounding_text,
+            self.ime_surrounding_cursor_byte,
+            self.ime_surrounding_anchor_byte,
+            self.ime_surrounding_cause,
+        )
+
+    def ime_content_type_state(self) -> Tuple[Int, Int]:
+        """Returns `(content_hint, content_purpose)` for forwarding to platform `WindowStateResource`."""
+        return (self.ime_content_hint, self.ime_content_purpose)
+
+    def set_xkb_modifier_state(
+        mut self,
+        active_mods: UInt32,
+        consumed_mods: UInt32 = UInt32(0),
+        preserved_mods: UInt32 = UInt32(0),
+    ):
+        """Forwards XKB modifier masks including `xkb_types` `preserve[...]` unconsumed shortcut modifiers."""
+        self.xkb_active_mods = active_mods
+        self.xkb_consumed_mods = consumed_mods
+        self.xkb_preserved_mods = preserved_mods
+
+    def effective_xkb_shortcut_mods(self) -> UInt32:
+        """Computes effective shortcut modifiers respecting XKB `preserve[...]`:
+        `(active & ~consumed) | (active & preserved)`."""
+        return (self.xkb_active_mods & (~self.xkb_consumed_mods)) | (
+            self.xkb_active_mods & self.xkb_preserved_mods
+        )
+
+    def xkb_shortcut_has_mod(self, mod_mask: UInt32) -> Bool:
+        """True when all bits in `mod_mask` remain active after XKB consumed/`preserve[...]` resolution."""
+        return (self.effective_xkb_shortcut_mods() & mod_mask) == mod_mask
+
     def set_ime_preedit(mut self, preedit: String, cursor_cp: Int = -1, sel_len: Int = 0):
         self._ime_suppressed = False
         self.ime_preedit = preedit
@@ -4086,6 +4209,8 @@ struct UiContext(Movable):
         if hovered:
             self.hovered_id = wid
             self.hovered_rect = self._clip_hovered_rect(r)
+            if not self._cursor_shape_explicit:
+                self.cursor_shape = UI_CURSOR_TEXT
             if self.mouse_pressed_l:
                 self._set_focused(wid)
                 self.active_id = wid
@@ -4365,6 +4490,13 @@ struct UiContext(Movable):
             self.text_caret_rect = RectF(
                 pad_x + caret_px - st.scroll_x, r.y + Float32(2.0), Float32(2.0), max(Float32(1.0), r.h - Float32(4.0))
             )
+            var surr_cur_b = encode_utf8(codes, 0, st.cursor_cp).byte_length()
+            var surr_anc_b = (
+                encode_utf8(codes, 0, st.select_anchor_cp).byte_length()
+                if st.select_anchor_cp >= 0
+                else surr_cur_b
+            )
+            self.set_ime_surrounding_text(text, surr_cur_b, surr_anc_b, UI_IME_CAUSE_OTHER)
 
         self.state_map[wid] = st
 

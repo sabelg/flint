@@ -16,7 +16,10 @@ from flint.platform.vulkan import (
     ACCESS_SHADER_WRITE,
     ACCESS_TRANSFER_READ,
     ACCESS_TRANSFER_WRITE,
+    FORMAT_D32_SFLOAT,
+    FORMAT_R32G32_UINT,
     FORMAT_R8G8B8A8_UNORM,
+    IMAGE_USAGE_DEPTH_ATTACHMENT,
     IMAGE_USAGE_SAMPLED,
     IMAGE_USAGE_TRANSFER_TARGET,
     LAYOUT_SHADER_READ_ONLY,
@@ -25,6 +28,14 @@ from flint.platform.vulkan import (
     PIPELINE_COMPUTE,
     PIPELINE_FRAGMENT_SHADER,
     PIPELINE_TRANSFER,
+    VulkanImage,
+    call3,
+)
+from flint.render.aaa_renderer import FlintAaaVulkanRenderer
+from flint.render.aaa_visbuffer import (
+    BIND_AAA_DEPTH_TEX,
+    BIND_AAA_POST_SCRATCH,
+    BIND_AAA_VIS_TEX,
 )
 from flint.render.render_world import ScalableRenderer
 from flint.studio.gizmo import (
@@ -413,14 +424,187 @@ def _argb_to_rgba8_bytes(pixels: List[UInt32]) -> List[UInt8]:
     return out^
 
 
+struct PaneRenderTarget(Movable):
+    """Persistent per-pane offscreen render target (`color_img`, `vis_img`, `depth_img`,
+    `desc_set`, and cached `(width, height)`) owned by `StudioViewportController`.
+
+    Reallocates ONLY when a pane's cached dimensions actually change, eliminating
+    mid-UI-emit `ren.resize()` thrashing across Quad-View + PiP panes."""
+    var pane_idx: Int
+    var color_img: VulkanImage
+    var color_slot: Int
+    var vis_img: VulkanImage
+    var depth_img: VulkanImage
+    var desc_pool: Int
+    var desc_set: Int
+    var width: Int
+    var height: Int
+    var render_w: Int
+    var render_h: Int
+    var is_gpu_slot: Bool
+    var resize_count: Int
+    var active: Bool
+
+    def __init__(out self, pane_idx: Int = 0):
+        self.pane_idx = pane_idx
+        self.color_img = VulkanImage()
+        self.color_slot = -1
+        self.vis_img = VulkanImage()
+        self.depth_img = VulkanImage()
+        self.desc_pool = 0
+        self.desc_set = 0
+        self.width = 0
+        self.height = 0
+        self.render_w = 0
+        self.render_h = 0
+        self.is_gpu_slot = False
+        self.resize_count = 0
+        self.active = False
+
+    def ensure_logical_size(mut self, w: Int, h: Int) -> Bool:
+        """Updates cached pane dimensions and increments `resize_count` ONLY when `(w, h)` changes."""
+        var cw = max(1, w)
+        var ch = max(1, h)
+        if self.active and self.width == cw and self.height == ch:
+            return False
+        self.width = cw
+        self.height = ch
+        self.render_w = cw
+        self.render_h = ch
+        self.resize_count += 1
+        self.active = True
+        return True
+
+    def ensure_vulkan_allocated(
+        mut self,
+        mut gpu: FlintAaaVulkanRenderer,
+        w: Int,
+        h: Int,
+        ren_w: Int,
+        ren_h: Int,
+    ) -> Bool:
+        """Allocates/resizes persistent Vulkan per-pane `color_img` (bindless slot), `vis_img`,
+        `depth_img`, and `desc_set` ONLY when cached dimensions actually change."""
+        if not gpu.active or gpu.vk.device == 0 or w <= 0 or h <= 0 or ren_w <= 0 or ren_h <= 0:
+            return False
+        var slot_valid = (
+            self.color_slot >= 0
+            and self.is_gpu_slot
+            and self.color_slot < len(gpu.bindless_images)
+            and gpu.bindless_images[self.color_slot].image != 0
+        )
+        if (
+            self.active
+            and slot_valid
+            and self.width == w
+            and self.height == h
+            and self.render_w == ren_w
+            and self.render_h == ren_h
+            and self.vis_img.image != 0
+            and self.depth_img.image != 0
+        ):
+            return True
+
+        self.destroy_auxiliary(gpu)
+
+        var usage = IMAGE_USAGE_TRANSFER_TARGET | IMAGE_USAGE_SAMPLED
+        var c_img = gpu.vk.create_image_2d(w, h, FORMAT_R8G8B8A8_UNORM, usage, mip_levels=1)
+        if c_img.image == 0:
+            return False
+        var c_handle = c_img.image
+        var c_view = c_img.view
+        var dst_slot = gpu._acquire_bindless_slot(c_img^, gpu.samp_linear_clamp)
+        if dst_slot < 0:
+            return False
+        self.color_img = VulkanImage()
+        self.color_img.image = c_handle
+        self.color_img.view = c_view
+        self.color_img.width = w
+        self.color_img.height = h
+        self.color_img.format = FORMAT_R8G8B8A8_UNORM
+        self.color_slot = dst_slot
+        self.is_gpu_slot = True
+
+        self.vis_img = gpu.vk.create_image_2d(
+            ren_w, ren_h, FORMAT_R32G32_UINT, IMAGE_USAGE_TRANSFER_TARGET | IMAGE_USAGE_SAMPLED, mip_levels=1
+        )
+        self.depth_img = gpu.vk.create_image_2d(
+            ren_w, ren_h, FORMAT_D32_SFLOAT, IMAGE_USAGE_DEPTH_ATTACHMENT | IMAGE_USAGE_SAMPLED, mip_levels=1
+        )
+        if gpu.dsl != 0 and self.vis_img.view != 0 and self.depth_img.view != 0:
+            var ps = gpu.vk.allocate_aaa_descriptor_set(
+                gpu.dsl,
+                64,
+                32,
+                512,
+                gpu.vk.has_ray_query,
+                storage_image_count=max(16, gpu.hiz_mip_levels + 4),
+            )
+            if ps[0] != 0 and ps[1] != 0:
+                self.desc_pool = ps[0]
+                self.desc_set = ps[1]
+                gpu.vk.write_aaa_texture(self.desc_set, BIND_AAA_VIS_TEX, 0, gpu.samp_nearest, self.vis_img.view)
+                gpu.vk.write_aaa_texture(self.desc_set, BIND_AAA_DEPTH_TEX, 0, gpu.samp_linear_clamp, self.depth_img.view)
+                if gpu.buf_post_scratch.vk_buffer != 0:
+                    gpu.vk.write_descriptor(self.desc_set, BIND_AAA_POST_SCRATCH, gpu.buf_post_scratch)
+
+        self.width = w
+        self.height = h
+        self.render_w = ren_w
+        self.render_h = ren_h
+        self.resize_count += 1
+        self.active = True
+        return True
+
+    def destroy_auxiliary(mut self, mut gpu: FlintAaaVulkanRenderer):
+        if gpu.vk.device != 0:
+            if self.vis_img.image != 0:
+                gpu.vk.destroy_image(self.vis_img)
+            if self.depth_img.image != 0:
+                gpu.vk.destroy_image(self.depth_img)
+            if self.desc_pool != 0:
+                _ = call3(gpu.vk.device_call("vkDestroyDescriptorPool"), gpu.vk.device, self.desc_pool, 0)
+        self.vis_img = VulkanImage()
+        self.depth_img = VulkanImage()
+        self.desc_pool = 0
+        self.desc_set = 0
+
+    def shutdown(mut self, mut gpu: FlintAaaVulkanRenderer):
+        self.destroy_auxiliary(gpu)
+        self.color_img = VulkanImage()
+        self.color_slot = -1
+        self.is_gpu_slot = False
+        self.width = 0
+        self.height = 0
+        self.render_w = 0
+        self.render_h = 0
+        self.active = False
+
+    def reset_handles_only(mut self):
+        """Resets handles after Vulkan device loss without issuing calls on the dead device."""
+        self.color_img = VulkanImage()
+        self.color_slot = -1
+        self.vis_img = VulkanImage()
+        self.depth_img = VulkanImage()
+        self.desc_pool = 0
+        self.desc_set = 0
+        self.is_gpu_slot = False
+        self.width = 0
+        self.height = 0
+        self.render_w = 0
+        self.render_h = 0
+        self.active = False
+
+
 struct StudioViewportController(Movable):
-    """Owns multi-pane offscreen viewport layout, texture compositing slots, camera state,
-    gizmo drag state, and per-pane `VisBufferGpuPicker` routing."""
+    """Owns multi-pane offscreen viewport layout, persistent `PaneRenderTarget` allocations,
+    texture compositing slots, camera state, gizmo drag state, and per-pane `VisBufferGpuPicker` routing."""
     var offscreen_viewport: OffscreenViewportTarget
     var quad_view: QuadViewLayout
     var viewport_xf: ViewportTransform
     var camera: StudioCameraState
     var gizmo: StudioGizmoDragState
+    var pane_targets: List[PaneRenderTarget]  # Persistent per-pane render targets [0..4]
     var pane_tex_slots: List[Int]        # [0..3] quad panes, [4] PiP pane; -1 = unbound
     var pane_is_gpu_slot: List[Bool]     # True when slot is a live Vulkan bindless texture
     var pane_tex_dims: List[Tuple[Int, Int]]
@@ -440,12 +624,14 @@ struct StudioViewportController(Movable):
         )
         self.camera = StudioCameraState()
         self.gizmo = StudioGizmoDragState()
+        self.pane_targets = List[PaneRenderTarget](capacity=MAX_VIEWPORT_PANES)
         self.pane_tex_slots = List[Int](length=MAX_VIEWPORT_PANES, fill=-1)
         self.pane_is_gpu_slot = List[Bool](length=MAX_VIEWPORT_PANES, fill=False)
         self.pane_tex_dims = List[Tuple[Int, Int]](capacity=MAX_VIEWPORT_PANES)
         self.pane_pixels = List[List[UInt32]](capacity=MAX_VIEWPORT_PANES)
         self.pane_pickers = List[VisBufferGpuPicker](capacity=MAX_VIEWPORT_PANES)
         for pi in range(MAX_VIEWPORT_PANES):
+            self.pane_targets.append(PaneRenderTarget(pi))
             self.pane_tex_dims.append((0, 0))
             self.pane_pixels.append(List[UInt32]())
             var pk = VisBufferGpuPicker()
@@ -457,11 +643,47 @@ struct StudioViewportController(Movable):
         self.last_box_pick_toggle = False
         self.gpu_pane_blits = 0
 
+    def shutdown_gpu_resources(mut self, mut renderer: ScalableRenderer):
+        """Releases all persistent per-pane `PaneRenderTarget` and `VisBufferGpuPicker` Vulkan resources."""
+        if renderer.uses_vulkan():
+            ref gpu = renderer.gpu_slot[0]
+            for pi in range(len(self.pane_targets)):
+                self.pane_targets[pi].shutdown(gpu)
+            for pi in range(len(self.pane_pickers)):
+                self.pane_pickers[pi].shutdown(gpu)
+        else:
+            for pi in range(len(self.pane_targets)):
+                self.pane_targets[pi].reset_handles_only()
+
+    def reset_after_device_loss(mut self):
+        """Reinitializes per-pane targets and pickers after Vulkan device recovery."""
+        for pi in range(len(self.pane_targets)):
+            self.pane_targets[pi].reset_handles_only()
+            self.pane_tex_slots[pi] = -1
+            self.pane_is_gpu_slot[pi] = False
+            self.pane_tex_dims[pi] = (0, 0)
+        self.pane_pickers.clear()
+        for pi in range(MAX_VIEWPORT_PANES):
+            var pk = VisBufferGpuPicker()
+            pk.queued_pane_id = pi
+            self.pane_pickers.append(pk^)
+        self.ensure_logical_pane_targets_bound()
+
+    def total_pane_resizes(self) -> Int:
+        """Sum of `resize_count` across all persistent `pane_targets[0..4]`."""
+        var n = 0
+        for pi in range(len(self.pane_targets)):
+            n += self.pane_targets[pi].resize_count
+        return n
+
     def bind_pane_texture_slot(mut self, pane_idx: Int, tex_slot: Int, is_gpu_slot: Bool = True):
         """Binds a Vulkan/UI texture slot to Quad-View pane `0..3` or PiP pane `4` for `add_image` compositing."""
         if pane_idx >= 0 and pane_idx < len(self.pane_tex_slots):
             self.pane_tex_slots[pane_idx] = tex_slot
             self.pane_is_gpu_slot[pane_idx] = is_gpu_slot
+            if pane_idx < len(self.pane_targets):
+                self.pane_targets[pane_idx].color_slot = tex_slot
+                self.pane_targets[pane_idx].is_gpu_slot = is_gpu_slot
             if pane_idx == 0:
                 self.offscreen_viewport.color_slot = tex_slot
             if pane_idx < 4:
@@ -474,8 +696,9 @@ struct StudioViewportController(Movable):
         pane_idx: Int,
         mut renderer: ScalableRenderer,
     ) -> Int:
-        """Copies the freshly rendered Vulkan GPU LDR output directly into a bindless GPU texture slot
-        for `pane_idx` via device-to-device `vkCmdCopyBufferToImage` (zero CPU readback)."""
+        """Copies the freshly rendered Vulkan GPU LDR output directly into the pane's persistent
+        `PaneRenderTarget` bindless GPU texture slot via device-to-device `vkCmdCopyBufferToImage`
+        (zero CPU readback, zero per-frame `ren.resize()`)."""
         if pane_idx < 0 or pane_idx >= MAX_VIEWPORT_PANES or not renderer.uses_vulkan():
             return -1
         ref gpu = renderer.gpu_slot[0]
@@ -488,27 +711,11 @@ struct StudioViewportController(Movable):
         if ldr_byte_off + w * h * 4 > gpu.buf_history.size:
             return -1
 
-        var cur_slot = self.pane_tex_slots[pane_idx]
-        var cur_dims = self.pane_tex_dims[pane_idx]
-        var need_alloc = (
-            cur_slot < 0
-            or (not self.pane_is_gpu_slot[pane_idx])
-            or cur_dims[0] != w
-            or cur_dims[1] != h
-            or cur_slot >= len(gpu.bindless_images)
-            or gpu.bindless_images[cur_slot].image == 0
-        )
-        var dst_slot = cur_slot
-        if need_alloc:
-            var usage = IMAGE_USAGE_TRANSFER_TARGET | IMAGE_USAGE_SAMPLED
-            var img = gpu.vk.create_image_2d(w, h, FORMAT_R8G8B8A8_UNORM, usage, mip_levels=1)
-            if img.image == 0:
-                return -1
-            dst_slot = gpu._acquire_bindless_slot(img^, gpu.samp_linear_clamp)
-            if dst_slot < 0:
-                return -1
-            self.pane_tex_dims[pane_idx] = (w, h)
-            self.bind_pane_texture_slot(pane_idx, dst_slot, is_gpu_slot=True)
+        if not self.pane_targets[pane_idx].ensure_vulkan_allocated(gpu, w, h, gpu.render_w, gpu.render_h):
+            return -1
+        var dst_slot = self.pane_targets[pane_idx].color_slot
+        self.pane_tex_dims[pane_idx] = (w, h)
+        self.bind_pane_texture_slot(pane_idx, dst_slot, is_gpu_slot=True)
 
         gpu._wait_cmd_slot0()
         if not gpu.vk.begin_commands(0):
@@ -562,7 +769,8 @@ struct StudioViewportController(Movable):
                 self.pane_tex_dims[pane_idx] = (width, height)
                 self.bind_pane_texture_slot(pane_idx, fresh, is_gpu_slot=True)
                 return fresh
-        # Tier-0 / headless: retain panel-scoped pixel buffer and bind logical offscreen slot `pane_idx`
+        # Tier-0 / headless: retain panel-scoped pixel buffer and update persistent PaneRenderTarget size ONLY on change
+        _ = self.pane_targets[pane_idx].ensure_logical_size(width, height)
         self.pane_tex_dims[pane_idx] = (width, height)
         self.bind_pane_texture_slot(pane_idx, pane_idx, is_gpu_slot=False)
         return pane_idx

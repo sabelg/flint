@@ -19,12 +19,15 @@ from flint.platform.os import make_dirs, read_bytes, write_bytes
 from flint.render.flip import flip_error_map, flip_heat_image, flip_mean
 from flint.sketch.stage_capture import compose_ab_split_pixels, write_ab_comparison_png
 
+comptime GATE_STATUS_UNRENDERED: Int = -1
 comptime GATE_STATUS_GREEN: Int = 0
 comptime GATE_STATUS_AMBER: Int = 1
 comptime GATE_STATUS_RED: Int = 2
 
 
 def gate_status_label(status: Int) -> String:
+    if status == GATE_STATUS_UNRENDERED:
+        return "unrendered"
     if status == GATE_STATUS_GREEN:
         return "green"
     if status == GATE_STATUS_AMBER:
@@ -227,7 +230,7 @@ struct CriticVerdict(Copyable, Movable):
         self.spatial_status = GATE_STATUS_GREEN
         self.visual_status = GATE_STATUS_GREEN
         self.gameplay_status = GATE_STATUS_GREEN
-        self.web_status = GATE_STATUS_GREEN
+        self.web_status = GATE_STATUS_UNRENDERED
         self.flip_mean = Float64(0.0)
         self.flip_delta = Float64(0.0)
         self.health_score = Float64(1.0)
@@ -699,8 +702,10 @@ struct AgentCritic(Copyable, Movable, Resource):
                 + ")"
             )
 
-        # 5. Web parity gate
-        if metrics.has_web_parity and metrics.web_parity_flip > self.contract.max_web_parity_flip:
+        # 5. Web parity gate (fail-closed: never silently green without real rendered web pixels)
+        if not metrics.has_web_parity:
+            v.web_status = GATE_STATUS_UNRENDERED
+        elif metrics.web_parity_flip > self.contract.max_web_parity_flip:
             v.web_status = GATE_STATUS_RED
             v.passed = False
             v.remediation.append(
@@ -709,6 +714,8 @@ struct AgentCritic(Copyable, Movable, Resource):
                 + " > "
                 + _critic_fmt_f64(self.contract.max_web_parity_flip)
             )
+        else:
+            v.web_status = GATE_STATUS_GREEN
 
         # Attach specific entity remediation hints
         for oi in range(min(len(metrics.offending_editor_ids), len(metrics.offending_reasons))):

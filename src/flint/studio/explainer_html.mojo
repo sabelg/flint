@@ -9,7 +9,7 @@ Braun/Rams 2D tactile instrument) into a single offline `.html` file with:
     single-source-of-truth *Now You Try* challenge verifier.
 """
 from std.collections import List
-from std.math import abs, max, min, round
+from std.math import abs, max, min, round, sqrt
 
 from flint.assets.json_write import json_quote
 from flint.procedural.cad_kit import cad_token_rgb
@@ -74,9 +74,9 @@ def _compute_deck_section_bounds(
             Float32(1.5),
             Float32(1.5),
         )
-    var pad_x = max(Float32(0.05), (max_x - min_x) * Float32(0.06))
-    var pad_y = max(Float32(0.05), (max_y - min_y) * Float32(0.06))
-    var pad_z = max(Float32(0.05), (max_z - min_z) * Float32(0.06))
+    var pad_x = max(Float32(1.0e-4), (max_x - min_x) * Float32(0.06))
+    var pad_y = max(Float32(1.0e-4), (max_y - min_y) * Float32(0.06))
+    var pad_z = max(Float32(1.0e-4), (max_z - min_z) * Float32(0.06))
     min_x -= pad_x
     max_x += pad_x
     min_y -= pad_y
@@ -91,6 +91,23 @@ def _compute_deck_section_bounds(
         ),
     )
     return (min_x, max_x, min_y, max_y, min_z, max_z, extent)
+
+
+def compute_deck_aabb_framing(
+    deck: ExplainerDeck,
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Computes assembly AABB center `(cx, cy, cz)` and bounding radius `R` across all parts
+    (including exploded positions) so arbitrary off-origin / non-unit-scale `.glb`, `.flscn`,
+    and B-Rep assemblies auto-frame cleanly without hardcoded scale or Z-clip constants."""
+    var sb = _compute_deck_section_bounds(deck)
+    var cx = (sb[0] + sb[1]) * Float32(0.5)
+    var cy = (sb[2] + sb[3]) * Float32(0.5)
+    var cz = (sb[4] + sb[5]) * Float32(0.5)
+    var rx = (sb[1] - sb[0]) * Float32(0.5)
+    var ry = (sb[3] - sb[2]) * Float32(0.5)
+    var rz = (sb[5] - sb[4]) * Float32(0.5)
+    var r = max(Float32(1.0e-3), sqrt(rx * rx + ry * ry + rz * rz))
+    return (cx, cy, cz, r)
 
 
 def _serialize_deck_payload(deck: ExplainerDeck) -> String:
@@ -235,11 +252,14 @@ def _serialize_deck_payload(deck: ExplainerDeck) -> String:
     )
 
     var sb = _compute_deck_section_bounds(deck)
+    var af = compute_deck_aabb_framing(deck)
     var sb_j = (
         '{"x":[' + _fmt_f3(sb[0]) + "," + _fmt_f3(sb[1]) + "]"
         + ',"y":[' + _fmt_f3(sb[2]) + "," + _fmt_f3(sb[3]) + "]"
         + ',"z":[' + _fmt_f3(sb[4]) + "," + _fmt_f3(sb[5]) + "]"
-        + ',"extent":' + _fmt_f3(sb[6]) + "}"
+        + ',"extent":' + _fmt_f3(sb[6])
+        + ',"center":[' + _fmt_f3(af[0]) + "," + _fmt_f3(af[1]) + "," + _fmt_f3(af[2]) + "]"
+        + ',"radius":' + _fmt_f3(af[3]) + "}"
     )
 
     return (
@@ -483,10 +503,12 @@ def export_explainer_html(deck: ExplainerDeck) -> String:
         "const capPosBuf=gl.createBuffer(),capNrmBuf=gl.createBuffer();const capIdxBuf=gl.createBuffer();"
         "gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,capIdxBuf);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array([0,1,2,0,2,3]),gl.STATIC_DRAW);"
         "const ID_MAT=new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);"
-        "function updateSectionCapQuad(sax,cutVal){const E=Math.max(4.5,((DECK.sectionBounds&&DECK.sectionBounds.extent)||1.5)*3.0);let p,n;"
-        "if(sax[0]>0.5){p=new Float32Array([cutVal,-E,-E, cutVal,E,-E, cutVal,E,E, cutVal,-E,E]);n=new Float32Array([1,0,0,1,0,0,1,0,0,1,0,0]);}"
-        "else if(sax[1]>0.5){p=new Float32Array([-E,cutVal,-E, E,cutVal,-E, E,cutVal,E, -E,cutVal,E]);n=new Float32Array([0,1,0,0,1,0,0,1,0,0,1,0]);}"
-        "else{p=new Float32Array([-E,-E,cutVal, E,-E,cutVal, E,E,cutVal, -E,E,cutVal]);n=new Float32Array([0,0,1,0,0,1,0,0,1,0,0,1]);}"
+        "const aabbCenter=(DECK.sectionBounds&&DECK.sectionBounds.center)||[0,0,0];"
+        "const aabbRadius=Math.max(0.05,(DECK.sectionBounds&&DECK.sectionBounds.radius)||1.5);"
+        "function updateSectionCapQuad(sax,cutVal){const E=Math.max(2.0,aabbRadius*2.5);const bc=aabbCenter;let p,n;"
+        "if(sax[0]>0.5){p=new Float32Array([cutVal,bc[1]-E,bc[2]-E, cutVal,bc[1]+E,bc[2]-E, cutVal,bc[1]+E,bc[2]+E, cutVal,bc[1]-E,bc[2]+E]);n=new Float32Array([1,0,0,1,0,0,1,0,0,1,0,0]);}"
+        "else if(sax[1]>0.5){p=new Float32Array([bc[0]-E,cutVal,bc[2]-E, bc[0]+E,cutVal,bc[2]-E, bc[0]+E,cutVal,bc[2]+E, bc[0]-E,cutVal,bc[2]+E]);n=new Float32Array([0,1,0,0,1,0,0,1,0,0,1,0]);}"
+        "else{p=new Float32Array([bc[0]-E,bc[1]-E,cutVal, bc[0]+E,bc[1]-E,cutVal, bc[0]+E,bc[1]+E,cutVal, bc[0]-E,bc[1]+E,cutVal]);n=new Float32Array([0,0,1,0,0,1,0,0,1,0,0,1]);}"
         "gl.bindBuffer(gl.ARRAY_BUFFER,capPosBuf);gl.bufferData(gl.ARRAY_BUFFER,p,gl.DYNAMIC_DRAW);"
         "gl.bindBuffer(gl.ARRAY_BUFFER,capNrmBuf);gl.bufferData(gl.ARRAY_BUFFER,n,gl.DYNAMIC_DRAW);}"
         "const maxStage=DECK.parts.reduce((m,p)=>Math.max(m,p.stage||0),0);"
@@ -499,8 +521,10 @@ def export_explainer_html(deck: ExplainerDeck) -> String:
         "let vpW=0,vpH=0;function loop(tMs){const tSec=(tMs||0)*0.001;const dpr=window.devicePixelRatio||1;const cw=Math.max(1,cv.clientWidth),ch=Math.max(1,cv.clientHeight);const tw=Math.max(1,Math.round(cw*dpr)),th=Math.max(1,Math.round(ch*dpr));if(cv.width!==tw||cv.height!==th){cv.width=tw;cv.height=th;}if(vpW!==tw||vpH!==th){vpW=tw;vpH=th;gl.viewport(0,0,tw,th);}"
         "yaw+=(tYaw-yaw)*0.12;pitch+=(tPitch-pitch)*0.12;zoom+=(tZoom-zoom)*0.12;"
         "gl.clearColor(dark?0.067:0.965,dark?0.075:0.961,dark?0.090:0.941,1);gl.clearStencil(0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT|gl.STENCIL_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);"
-        "const asp=cv.width/Math.max(1,cv.height),s=0.52*zoom,cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);"
-        "const m=new Float32Array([cy*s/asp,sy*sp*s,sy*cp*0.2,0, 0,cp*s,-sp*0.2,0, -sy*s/asp,cy*sp*s,cy*cp*0.2,0, 0,0,0,1]);"
+        "const asp=cv.width/Math.max(1,cv.height),s=(0.78/aabbRadius)*zoom,zs=0.72/Math.max(0.05,aabbRadius*1.5),cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);"
+        "const m00=cy*s/asp,m10=sy*sp*s,m20=sy*cp*zs,m01=0,m11=cp*s,m21=-sp*zs,m02=-sy*s/asp,m12=cy*sp*s,m22=cy*cp*zs;"
+        "const tx=-(m00*aabbCenter[0]+m01*aabbCenter[1]+m02*aabbCenter[2]),ty=-(m10*aabbCenter[0]+m11*aabbCenter[1]+m12*aabbCenter[2]),tz=-(m20*aabbCenter[0]+m21*aabbCenter[1]+m22*aabbCenter[2]);"
+        "const m=new Float32Array([m00,m10,m20,0, m01,m11,m21,0, m02,m12,m22,0, tx,ty,tz,1]);"
         "gl.useProgram(pg);gl.uniformMatrix4fv(uMVP,false,m);"
         "const sax=sectionAxis==='y'?[0,1,0]:(sectionAxis==='z'?[0,0,1]:[1,0,0]);"
         "gl.uniform4f(uSectionPlane,sax[0],sax[1],sax[2],sectionX);gl.uniform1f(uSectionEnabled,sectionCut?1.0:0.0);gl.uniform1f(uCapPass,0.0);"

@@ -24,6 +24,7 @@ from flint.net.coop_oplog import (
     CoopPeerPresence,
     EDLT_OP_DESPAWN,
     EDLT_OP_ENV_PATCH,
+    EDLT_OP_PATCH_COMPONENT,
     EDLT_OP_PATCH_MATERIAL,
     EDLT_OP_PATCH_META,
     EDLT_OP_PATCH_TRANSFORM,
@@ -35,10 +36,12 @@ from flint.net.coop_oplog import (
     FIELD_MASK_MAT_ALL,
     FIELD_MASK_TRANSFORM_ALL,
     HybridLogicalClock,
+    decode_component_payload,
     decode_edlt_v2,
     decode_edlt_v2_batch,
     decode_material_payload,
     decode_transform_payload,
+    encode_component_payload,
     encode_edlt_v2,
     encode_edlt_v2_batch,
     encode_material_payload,
@@ -530,38 +533,61 @@ def decode_tweak_payload(payload: List[UInt8]) -> Tuple[Bool, String, Float32]:
     return (True, String(unsafe_from_utf8=kb), bitcast[DType.float32](bits))
 
 
-comptime EDLT_OP_PATCH_COMPONENT: UInt8 = 9
+def comp_name_to_schema_fourcc(comp_name: String) -> UInt32:
+    """Maps a component name deterministically to a non-zero `SCHEMA_FOURCC` for canonical
+    `coop_oplog.EDLT_OP_PATCH_COMPONENT` binary payloads."""
+    if comp_name == "LightComponent":
+        return fourcc("LGHT")
+    if comp_name == "CameraComponent":
+        return fourcc("CAMR")
+    if comp_name == "RigidBodyComponent":
+        return fourcc("RGBD")
+    if comp_name == "ColliderComponent":
+        return fourcc("COLL")
+    if comp_name == "AudioSourceComponent":
+        return fourcc("AUDS")
+    if comp_name == "StudioStyleComponent":
+        return fourcc("STYL")
+    if comp_name == "BehaviorTreeComponent":
+        return fourcc("BTRE")
+    if comp_name == "MeshRendererComponent":
+        return fourcc("MSHR")
+    var h = UInt32(0x811C9DC5)
+    var nb = comp_name.as_bytes()
+    for i in range(len(nb)):
+        h ^= UInt32(nb[i])
+        h *= UInt32(0x01000193)
+    return h if h != UInt32(0) else fourcc("COMP")
 
 
 def encode_component_patch_payload(comp_name: String, patch_json: String) -> List[UInt8]:
-    """Encodes an `EDLT_OP_PATCH_COMPONENT` payload (`u16 name_len + name_utf8 + patch_json_utf8`)."""
-    var nb = comp_name.as_bytes()
-    var jb = patch_json.as_bytes()
-    var nlen = min(65535, len(nb))
-    var out = List[UInt8](capacity=2 + nlen + len(jb))
-    out.append(UInt8(nlen & 0xFF))
-    out.append(UInt8((nlen >> 8) & 0xFF))
-    for i in range(nlen):
-        out.append(nb[i])
-    for i in range(len(jb)):
-        out.append(jb[i])
-    return out^
+    """Encodes an `EDLT_OP_PATCH_COMPONENT` payload using `coop_oplog.encode_component_payload`
+    canonical binary wire format (`[u32 SCHEMA_FOURCC | u32 blob_len | BlobWriter(comp_name, patch_json)]`)."""
+    var schema_fourcc = comp_name_to_schema_fourcc(comp_name)
+    var bw = BlobWriter()
+    bw.begin(schema_fourcc, 1)
+    bw.text(comp_name)
+    bw.text(patch_json)
+    bw.end()
+    return encode_component_payload(schema_fourcc, bw.data)
 
 
 def decode_component_patch_payload(payload: List[UInt8]) -> Tuple[Bool, String, String]:
-    """Decodes an `EDLT_OP_PATCH_COMPONENT` payload into `(ok, comp_name, patch_json)`."""
-    if len(payload) < 2:
+    """Decodes a canonical `coop_oplog.EDLT_OP_PATCH_COMPONENT` payload into `(ok, comp_name, patch_json)`."""
+    var dec = decode_component_payload(payload)
+    if not dec[0]:
         return (False, String(""), String(""))
-    var nlen = Int(payload[0]) | (Int(payload[1]) << 8)
-    if 2 + nlen > len(payload):
+    var br = BlobReader(dec[2].copy())
+    try:
+        _ = br.enter(dec[1], 1)
+        var comp_name = br.text()
+        var patch_json = br.text()
+        br.leave()
+        if br.failed:
+            return (False, String(""), String(""))
+        return (True, comp_name, patch_json)
+    except:
         return (False, String(""), String(""))
-    var nb = List[UInt8](capacity=nlen)
-    for i in range(nlen):
-        nb.append(payload[2 + i])
-    var jb = List[UInt8](capacity=len(payload) - (2 + nlen))
-    for i in range(2 + nlen, len(payload)):
-        jb.append(payload[i])
-    return (True, String(unsafe_from_utf8=nb), String(unsafe_from_utf8=jb))
 
 
 def _str_to_utf8_bytes(s: String) -> List[UInt8]:
@@ -631,6 +657,7 @@ struct StudioCoopBridge(Movable):
     var synced_tweaks: Dict[String, Float32]
     var component_patches: Dict[String, String]
     var component_patch_hlcs: Dict[String, HybridLogicalClock]
+    var pending_component_applies: List[Tuple[UInt64, String, String]]
     var latest_env_patch: String
     var autosave_journal: IncrementalAutosaveJournal
     var autosave_journal_cursor: Int
@@ -647,6 +674,7 @@ struct StudioCoopBridge(Movable):
         self.synced_tweaks = Dict[String, Float32]()
         self.component_patches = Dict[String, String]()
         self.component_patch_hlcs = Dict[String, HybridLogicalClock]()
+        self.pending_component_applies = List[Tuple[UInt64, String, String]]()
         self.latest_env_patch = String("")
         self.autosave_journal = IncrementalAutosaveJournal()
         self.autosave_journal_cursor = 0
@@ -1220,8 +1248,7 @@ struct StudioCoopBridge(Movable):
             0,
             encode_component_patch_payload(comp_name, new_json),
         )
-        self.oplog.log.append(after_op.copy())
-        self.oplog.applied_count += 1
+        _ = self.oplog.apply_op(after_op, physical_ms)
         var pkey = String(cid) + ":" + comp_name
         self.component_patches[pkey] = new_json
         self.component_patch_hlcs[pkey] = ts
@@ -1263,8 +1290,7 @@ struct StudioCoopBridge(Movable):
             0,
             encode_component_patch_payload(comp_name, new_json),
         )
-        self.oplog.log.append(after_op.copy())
-        self.oplog.applied_count += 1
+        _ = self.oplog.apply_op(after_op, physical_ms)
         var pkey = String(cid) + ":" + comp_name
         self.component_patches[pkey] = new_json
         self.component_patch_hlcs[pkey] = ts
@@ -1354,25 +1380,21 @@ struct StudioCoopBridge(Movable):
         var applied = 0
         for i in range(len(dec)):
             ref op = dec[i]
-            if op.op_kind == EDLT_OP_PATCH_COMPONENT:
-                var dec_c = decode_component_patch_payload(op.payload)
-                if not dec_c[0]:
-                    continue
-                if op.hlc.peer_id != self.oplog.peer_id:
-                    _ = self.oplog.clock.observe_remote(op.hlc, physical_ms)
-                var pkey = String(op.entity_id) + ":" + dec_c[1]
-                var prev_hlc = self.component_patch_hlcs.get(pkey)
-                if (not prev_hlc) or (op.hlc > prev_hlc.value()):
-                    self.oplog.log.append(op.copy())
-                    self.oplog.applied_count += 1
-                    self.remote_ops_applied += 1
-                    self.component_patches[pkey] = dec_c[2]
-                    self.component_patch_hlcs[pkey] = op.hlc
-                    applied += 1
-                continue
             if not self.oplog.apply_op(op, physical_ms):
                 continue
             self.remote_ops_applied += 1
+
+            if op.op_kind == EDLT_OP_PATCH_COMPONENT:
+                var dec_c = decode_component_patch_payload(op.payload)
+                if dec_c[0]:
+                    var pkey = String(op.entity_id) + ":" + dec_c[1]
+                    var prev_hlc = self.component_patch_hlcs.get(pkey)
+                    if (not prev_hlc) or (op.hlc > prev_hlc.value()):
+                        self.component_patches[pkey] = dec_c[2]
+                        self.component_patch_hlcs[pkey] = op.hlc
+                        self.pending_component_applies.append((op.entity_id, dec_c[1], dec_c[2]))
+                        applied += 1
+                continue
 
             if op.op_kind == EDLT_OP_ENV_PATCH:
                 var eb = self.oplog.env_patch_blob.copy()

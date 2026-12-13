@@ -598,14 +598,17 @@ from flint.studio.gizmo import (
 )
 from flint.ml.gemx import load_frames, png_frame_paths
 from flint.ml.rgbmocap import (
+    MOCAP_BACKEND_RTMPOSE_MBERT,
     MocapBBox,
     export_mocap_take_bvh,
     export_mocap_take_glb,
     find_gemx_model_dir,
+    find_rtmpose_mbert_model_dir,
     mocap_take_to_mb_clip,
     mocap_take_to_native_animation,
     mocap_take_to_native_model,
     run_gemx_image_sequence,
+    run_rtmpose_mbert_image_sequence,
 )
 from flint.studio.mocap_panel import (
     MocapStudioState,
@@ -2724,6 +2727,11 @@ struct FlintStudioState(Movable):
     var _last_offscreen_pane_sig: UInt64
     var _applying_remote_coop: Bool
     var pending_pane_pick_mods: List[Tuple[Int, UInt64, Int]]
+    var coop_peer_input: String
+    var last_web_preview_pixels: List[UInt32]
+    var last_web_preview_w: Int
+    var last_web_preview_h: Int
+    var _pre_ui_panes_frame_epoch: UInt64
 
     def __init__(
         out self,
@@ -2971,6 +2979,11 @@ struct FlintStudioState(Movable):
         self._last_offscreen_pane_sig = UInt64(0)
         self._applying_remote_coop = False
         self.pending_pane_pick_mods = List[Tuple[Int, UInt64, Int]]()
+        self.coop_peer_input = String("127.0.0.1:47777")
+        self.last_web_preview_pixels = List[UInt32]()
+        self.last_web_preview_w = 0
+        self.last_web_preview_h = 0
+        self._pre_ui_panes_frame_epoch = UInt64(0)
         self.viewport_ctrl.ensure_logical_pane_targets_bound()
         self.app.insert_resource(
             MotionBricksBridgeResource(MotionBricksWorker.auto_load(make_default_soma_skeleton()))
@@ -3073,6 +3086,7 @@ struct FlintStudioState(Movable):
         _ = self.command_palette.frecency.save_file(_studio_palette_frecency_path())
         self.menu.close()
         self.source_editor.close()
+        self.shutdown_viewport_panes()
         # The swapchain goes before the window: STAGE_SHUTDOWN closes the window (and its wl_display /
         # xcb connection, which the driver's swapchain buffers live on) before the renderer.
         var sc_ren = self.app.resources.get_ptr_mut[ScalableRenderer]()
@@ -5006,12 +5020,17 @@ struct FlintStudioState(Movable):
             )
             return
         if not has_weights:
-            self.mocap.status_message = "Cache empty — run python tools/gemx/export.py (demo take active)"
+            var hint_cmd = (
+                "install RTMPose + MotionBERT ONNX weights"
+                if self.mocap.selected_backend == MOCAP_BACKEND_RTMPOSE_MBERT
+                else "run python tools/gemx/export.py"
+            )
             if not self.mocap.has_take:
                 self.mocap.load_demo_take()
+            self.mocap.status_message = b_name + " cache empty — " + hint_cmd + " (demo take active)"
             _ = self.job_tracker.complete_job(jid, True, "Demo take active (weights missing)")
             self.push_toast(
-                "Model cache empty — run python tools/gemx/export.py (using 90f demo take)",
+                b_name + " cache empty — " + hint_cmd + " (using 90f demo take)",
                 1,
                 4.0,
             )
@@ -5037,28 +5056,35 @@ struct FlintStudioState(Movable):
                 3.5,
             )
             return
+        var use_rtmpose = self.mocap.selected_backend == MOCAP_BACKEND_RTMPOSE_MBERT
         if not is_directory(src, follow_symlinks=True) or len(png_frame_paths(src)) == 0:
-            self.mocap.status_message = "GEM-X expects a PNG frame folder (no .png files in: " + src + ")"
+            self.mocap.status_message = b_name + " expects a PNG frame folder (no .png files in: " + src + ")"
             _ = self.job_tracker.complete_job(jid, False, "Source is not a PNG frame folder")
             self.push_toast(
-                "GEM-X requires a PNG frame folder (ffmpeg -i video.mp4 frames/%05d.png): " + src,
+                b_name + " requires a PNG frame folder (ffmpeg -i video.mp4 frames/%05d.png): " + src,
                 1,
                 4.5,
             )
             return
-        var model_dir = find_gemx_model_dir()
+        var model_dir = find_rtmpose_mbert_model_dir() if use_rtmpose else find_gemx_model_dir()
         if model_dir.byte_length() == 0:
-            self.mocap.status_message = "GEM-X weights directory not found in cache"
+            self.mocap.status_message = b_name + " weights directory not found in cache"
             _ = self.job_tracker.complete_job(jid, False, "Model weights directory missing")
-            self.push_toast("GEM-X model weights not found on disk — re-probe cache", 2, 4.0)
+            self.push_toast(b_name + " model weights not found on disk — re-probe cache", 2, 4.0)
             return
-        self.job_tracker.update_job(jid, Float32(0.25), "Running GEM-X on PNG frames...")
+        self.job_tracker.update_job(jid, Float32(0.25), "Running " + b_name + " on PNG frames...")
         try:
             var frames = load_frames(src, limit=120)
             var fw = frames[0].width
             var fh = frames[0].height
-            var take = run_gemx_image_sequence(
-                frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+            var take = (
+                run_rtmpose_mbert_image_sequence(
+                    frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+                )
+                if use_rtmpose
+                else run_gemx_image_sequence(
+                    frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+                )
             )
             take.source_path = src
             self.mocap.raw_take = take^
@@ -5067,11 +5093,11 @@ struct FlintStudioState(Movable):
             var nf = self.mocap.clean_take.num_frames()
             self.mocap.status_message = "Captured " + String(nf) + "f via " + b_name + " (" + src + ")"
             _ = self.job_tracker.complete_job(jid, True, self.mocap.status_message)
-            self.push_toast("GEM-X captured " + String(nf) + " frames from " + src, 0, 3.5)
+            self.push_toast(b_name + " captured " + String(nf) + " frames from " + src, 0, 3.5)
         except err:
-            self.mocap.status_message = "GEM-X capture failed: " + String(err)
+            self.mocap.status_message = b_name + " capture failed: " + String(err)
             _ = self.job_tracker.complete_job(jid, False, self.mocap.status_message)
-            self.push_toast("GEM-X capture failed: " + String(err), 2, 4.5)
+            self.push_toast(b_name + " capture failed: " + String(err), 2, 4.5)
 
     def _apply_mocap_to_selected_entity(mut self) -> Bool:
         self.ensure_mocap_initialized()
@@ -6121,8 +6147,183 @@ struct FlintStudioState(Movable):
             if eh.valid() and ed_id != UInt64(0):
                 self.coop_bridge.bind_entity(eh, ed_id)
 
+    def _apply_coop_component_patch_to_entity(
+        mut self, e: Entity, comp_name: String, patch_json: String
+    ) -> Bool:
+        """Applies an inbound remote `EDLT_OP_PATCH_COMPONENT` JSON patch directly onto live ECS components."""
+        if not e.valid() or not self.app.world.is_alive(e) or patch_json.byte_length() == 0:
+            return False
+        var pb = patch_json.as_bytes()
+        var pbytes = List[UInt8](capacity=len(pb))
+        for i in range(len(pb)):
+            pbytes.append(pb[i])
+        var doc = parse_json(pbytes)
+        if not doc.valid or doc.root < 0:
+            return False
+        var root = doc.root
+        if comp_name == "LightComponent" or comp_name == "PointLightComponent":
+            var lp = self.app.world.get_ptr_mut[PointLightComponent](e)
+            var lc = lp.value()[unsafe_offset=0] if lp else PointLightComponent()
+            var ni = doc.object_get(root, "intensity")
+            if ni >= 0:
+                var inten = Float32(doc.number(ni, 1.0))
+                if isfinite(inten) and inten >= Float32(0.0):
+                    lc.radiance = Vec3(inten, inten, inten)
+            var nr = doc.object_get(root, "radius")
+            if nr >= 0:
+                var rad = Float32(doc.number(nr, 10.0))
+                if isfinite(rad) and rad > Float32(0.0):
+                    lc.radius = rad
+            var ne = doc.object_get(root, "enabled")
+            if ne >= 0:
+                lc.enabled = doc.boolean(ne, True)
+            var nc_r = doc.object_get(root, "r")
+            var nc_g = doc.object_get(root, "g")
+            var nc_b = doc.object_get(root, "b")
+            if nc_r >= 0 and nc_g >= 0 and nc_b >= 0:
+                lc.radiance = Vec3(
+                    Float32(doc.number(nc_r, 1.0)),
+                    Float32(doc.number(nc_g, 1.0)),
+                    Float32(doc.number(nc_b, 1.0)),
+                )
+            _ = self.app.world.insert[PointLightComponent](e, lc)
+            return True
+        if comp_name == "CameraComponent":
+            var cp = self.app.world.get_ptr_mut[CameraComponent](e)
+            var cc = cp.value()[unsafe_offset=0] if cp else CameraComponent()
+            var nf = doc.object_get(root, "fov_y_deg")
+            if nf >= 0:
+                cc.fov_y_deg = max(Float32(15.0), min(Float32(140.0), Float32(doc.number(nf, 60.0))))
+            var nn = doc.object_get(root, "near_z")
+            if nn >= 0:
+                cc.near_z = max(Float32(0.01), Float32(doc.number(nn, 0.1)))
+            var nfar = doc.object_get(root, "far_z")
+            if nfar >= 0:
+                cc.far_z = max(cc.near_z + Float32(1.0), Float32(doc.number(nfar, 500.0)))
+            var na = doc.object_get(root, "active")
+            if na >= 0:
+                cc.active = doc.boolean(na, False)
+            _ = self.app.world.insert[CameraComponent](e, cc)
+            return True
+        if comp_name == "StudioStyleComponent":
+            var sp = self.app.world.get_ptr_mut[StudioStyleComponent](e)
+            var sc = sp.value()[unsafe_offset=0] if sp else StudioStyleComponent()
+            var nsm = doc.object_get(root, "shading_mode")
+            if nsm >= 0:
+                sc.shading_mode = Int(doc.integer(nsm, 0))
+            var ncc = doc.object_get(root, "clearcoat")
+            if ncc >= 0:
+                sc.clearcoat = max(Float32(0.0), min(Float32(1.0), Float32(doc.number(ncc, 0.0))))
+            var ncr = doc.object_get(root, "clearcoat_roughness")
+            if ncr >= 0:
+                sc.clearcoat_roughness = max(Float32(0.04), min(Float32(1.0), Float32(doc.number(ncr, 0.1))))
+            var now = doc.object_get(root, "cel_outline_width_px")
+            if now >= 0:
+                sc.cel_outline_width_px = max(Float32(0.0), Float32(doc.number(now, 0.0)))
+            var nev = doc.object_get(root, "vfx_erosion")
+            if nev >= 0:
+                sc.vfx_erosion = max(Float32(0.0), min(Float32(1.0), Float32(doc.number(nev, 0.0))))
+            _ = self.app.world.insert[StudioStyleComponent](e, sc)
+            return True
+        if comp_name == "RigidBodyComponent":
+            var rbp = self.app.world.get_ptr_mut[RigidBodyComponent](e)
+            if rbp:
+                ref rb = rbp.value()[unsafe_offset=0]
+                var nm = doc.object_get(root, "mass")
+                if nm >= 0:
+                    var m = Float32(doc.number(nm, 0.0))
+                    rb.mass = max(Float32(0.0), m)
+                    rb.motion_mode = BODY_MOTION_DYNAMIC if m > Float32(0.0) else BODY_MOTION_STATIC
+                var nfr = doc.object_get(root, "friction")
+                if nfr >= 0:
+                    rb.friction = max(Float32(0.0), Float32(doc.number(nfr, 0.5)))
+                var nrs = doc.object_get(root, "restitution")
+                if nrs >= 0:
+                    rb.restitution = max(Float32(0.0), min(Float32(1.0), Float32(doc.number(nrs, 0.1))))
+                return True
+        if comp_name == "ColliderComponent":
+            var col_p = self.app.world.get_ptr_mut[ColliderComponent](e)
+            if col_p:
+                ref col = col_p.value()[unsafe_offset=0]
+                var nhx = doc.object_get(root, "hx")
+                var nhy = doc.object_get(root, "hy")
+                var nhz = doc.object_get(root, "hz")
+                if nhx >= 0 and nhy >= 0 and nhz >= 0:
+                    col.half_extents = Vec3(
+                        max(Float32(0.01), Float32(doc.number(nhx, 0.5))),
+                        max(Float32(0.01), Float32(doc.number(nhy, 0.5))),
+                        max(Float32(0.01), Float32(doc.number(nhz, 0.5))),
+                    )
+                var ntr = doc.object_get(root, "is_trigger")
+                if ntr >= 0:
+                    col.is_trigger = doc.boolean(ntr, False)
+                return True
+        return False
+
+    def _broadcast_entity_components_coop(mut self, entity_id: Int, label: String = ""):
+        """Broadcasts live ECS component edits on `entity_id` via canonical `EDLT_OP_PATCH_COMPONENT`."""
+        if self._applying_remote_coop or not self.is_alive_id(entity_id):
+            return
+        var eh = self.resolve_entity(entity_id)
+        if not eh.valid():
+            return
+        var lp = self.app.world.get_ptr[PointLightComponent](eh)
+        if lp:
+            ref lc = lp.value()[unsafe_offset=0]
+            var j = (
+                '{"r":' + String(lc.radiance.x)
+                + ',"g":' + String(lc.radiance.y)
+                + ',"b":' + String(lc.radiance.z)
+                + ',"radius":' + String(lc.radius)
+                + ',"enabled":' + ("true" if lc.enabled else "false") + "}"
+            )
+            _ = self.broadcast_component_patch_coop(entity_id, "LightComponent", j)
+        var cp = self.app.world.get_ptr[CameraComponent](eh)
+        if cp:
+            ref cc = cp.value()[unsafe_offset=0]
+            var j = (
+                '{"fov_y_deg":' + String(cc.fov_y_deg)
+                + ',"near_z":' + String(cc.near_z)
+                + ',"far_z":' + String(cc.far_z)
+                + ',"active":' + ("true" if cc.active else "false") + "}"
+            )
+            _ = self.broadcast_component_patch_coop(entity_id, "CameraComponent", j)
+        var sp = self.app.world.get_ptr[StudioStyleComponent](eh)
+        if sp:
+            ref sc = sp.value()[unsafe_offset=0]
+            var j = (
+                '{"shading_mode":' + String(sc.shading_mode)
+                + ',"clearcoat":' + String(sc.clearcoat)
+                + ',"clearcoat_roughness":' + String(sc.clearcoat_roughness)
+                + ',"cel_outline_width_px":' + String(sc.cel_outline_width_px)
+                + ',"vfx_erosion":' + String(sc.vfx_erosion) + "}"
+            )
+            _ = self.broadcast_component_patch_coop(entity_id, "StudioStyleComponent", j)
+        var rbp = self.app.world.get_ptr[RigidBodyComponent](eh)
+        if rbp:
+            ref rb = rbp.value()[unsafe_offset=0]
+            var m = rb.mass if rb.motion_mode == BODY_MOTION_DYNAMIC else Float32(0.0)
+            var j = (
+                '{"mass":' + String(m)
+                + ',"friction":' + String(rb.friction)
+                + ',"restitution":' + String(rb.restitution) + "}"
+            )
+            _ = self.broadcast_component_patch_coop(entity_id, "RigidBodyComponent", j)
+        var col_p = self.app.world.get_ptr[ColliderComponent](eh)
+        if col_p:
+            ref col = col_p.value()[unsafe_offset=0]
+            var j = (
+                '{"hx":' + String(col.half_extents.x)
+                + ',"hy":' + String(col.half_extents.y)
+                + ',"hz":' + String(col.half_extents.z)
+                + ',"is_trigger":' + ("true" if col.is_trigger else "false") + "}"
+            )
+            _ = self.broadcast_component_patch_coop(entity_id, "ColliderComponent", j)
+        _ = label
+
     def _apply_coop_post_ingest(mut self):
-        """Propagates remote entity meta names, component patches, `StudioArtEnvState` patches, and F6 tweaks into Studio."""
+        """Propagates remote entity meta names, inbound `EDLT_OP_PATCH_COMPONENT` patches,
+        `StudioArtEnvState` patches, and F6 tweaks into Studio's live ECS world."""
         self._applying_remote_coop = True
         for i in range(len(self.entities)):
             if not self.is_alive_id(i):
@@ -6137,6 +6338,20 @@ struct FlintStudioState(Movable):
                         var mp = self.app.world.get_ptr_mut[StudioEntityMetaComponent](eh)
                         if mp:
                             mp.value()[unsafe_offset=0].name = nm_opt.value()
+        # Drain and apply inbound remote `EDLT_OP_PATCH_COMPONENT` edits directly onto ECS components
+        var pending_comps = self.coop_bridge.pending_component_applies.copy()
+        self.coop_bridge.pending_component_applies.clear()
+        for ci in range(len(pending_comps)):
+            var cid = pending_comps[ci][0]
+            var cname = pending_comps[ci][1]
+            var pjson = pending_comps[ci][2]
+            var bits_opt = self.coop_bridge.coop_to_entity.get(cid)
+            if bits_opt:
+                _ = self._apply_coop_component_patch_to_entity(Entity.from_bits(bits_opt.value()), cname, pjson)
+            else:
+                var slot = self.editor_id_slots.get(cid)
+                if slot and self.is_alive_id(slot.value()):
+                    _ = self._apply_coop_component_patch_to_entity(self.resolve_entity(slot.value()), cname, pjson)
         var synced = apply_coop_env_and_tweaks(self.coop_bridge, self.art_env, self.pie_tweaks)
         if synced[0]:
             self.apply_art_env_to_renderer()
@@ -6190,6 +6405,7 @@ struct FlintStudioState(Movable):
                             if not self.coop_transport.bound:
                                 _ = self.start_coop_udp(0, loopback_only=(a == 127))
                             self.connect_coop_peer_ipv4(a, b, c, d, port)
+                            self.coop_peer_input = spec
                             did = True
                 i += 2
                 continue
@@ -6300,7 +6516,24 @@ struct FlintStudioState(Movable):
             out.append(b * b)
         return out^
 
-    def run_live_critic_check(mut self, auto_rollback: Bool = True) -> Bool:
+    def set_web_preview_pixels(mut self, pixels: List[UInt32], w: Int, h: Int):
+        """Caches real rendered web/WebGPU preview pixels for `AgentCritic` web-parity evaluation."""
+        if w > 0 and h > 0 and len(pixels) >= w * h:
+            self.last_web_preview_pixels = pixels.copy()
+            self.last_web_preview_w = w
+            self.last_web_preview_h = h
+        else:
+            self.last_web_preview_pixels.clear()
+            self.last_web_preview_w = 0
+            self.last_web_preview_h = 0
+
+    def run_live_critic_check(
+        mut self,
+        auto_rollback: Bool = True,
+        web_pixels: List[UInt32] = List[UInt32](),
+        web_w: Int = 0,
+        web_h: Int = 0,
+    ) -> Bool:
         """Runs live `AgentCritic.evaluate()` from real scene semantic health, exposure, linear
         `hdr_flip_error` against baseline pixels, and `AgentCritic.baseline_state_hash` determinism;
         persists ratchet baselines to `.flint/memory/ratchet.json` on pass and rolls back on fail."""
@@ -6387,8 +6620,18 @@ struct FlintStudioState(Movable):
                 var cur_hdr = Self._argb_to_linear_hdr_rgb(cap_px)
                 metrics.flip_mean = Float64(hdr_flip_error(ref_hdr, cur_hdr, cap_w, cap_h, num_exposures=3))
                 metrics.has_flip = True
+        var eff_web_px = web_pixels.copy() if (len(web_pixels) >= web_w * web_h and web_w > 0 and web_h > 0) else self.last_web_preview_pixels.copy()
+        var eff_web_w = web_w if (len(web_pixels) >= web_w * web_h and web_w > 0 and web_h > 0) else self.last_web_preview_w
+        var eff_web_h = web_h if (len(web_pixels) >= web_w * web_h and web_w > 0 and web_h > 0) else self.last_web_preview_h
         critic.populate_derived_metrics(
-            metrics, cap_px, cap_w, cap_h, expected_hash=exp_hash
+            metrics,
+            cap_px,
+            cap_w,
+            cap_h,
+            web_pixels=eff_web_px,
+            web_w=eff_web_w,
+            web_h=eff_web_h,
+            expected_hash=exp_hash,
         )
         var res = self.agent_runtime.evaluate_post_turn_critic(
             c_opt.value()[unsafe_offset=0],
@@ -6589,6 +6832,8 @@ struct FlintStudioState(Movable):
                             sdf_remeshed = 1
                 except:
                     used_persistent_gpu_sdf = False
+            if used_persistent_gpu_sdf:
+                _ = self.sync_brush_sdf_zero_readback_slots()
             if not used_persistent_gpu_sdf:
                 mesh = contour_sdf(
                     sdf_graph_copy,
@@ -6693,6 +6938,29 @@ struct FlintStudioState(Movable):
         if fol_spawned > 0 or dec_spawned > 0 or sdf_remeshed > 0:
             self.invalidate_capture_cache()
         return (fol_spawned, dec_spawned, sdf_remeshed)
+
+    def sync_brush_sdf_zero_readback_slots(mut self) -> Int:
+        """Registers `BrushToolState`'s `SdfZeroReadbackDescriptor` with
+        `FlintAaaVulkanRenderer.register_sdf_zero_readback_slot` during Studio frame sync when GPU SDF sculpting is active."""
+        var r_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not r_opt or len(r_opt.value()[unsafe_offset=0].gpu_slot) == 0:
+            return 0
+        ref gpu = r_opt.value()[unsafe_offset=0].gpu_slot[0]
+        gpu.clear_sdf_zero_readback_slots()
+        var b_opt = self.app.resources.get_ptr[BrushToolState]()
+        if not b_opt:
+            return 0
+        ref brush = b_opt.value()[unsafe_offset=0]
+        if not brush.gpu_sdf_desc.zero_readback_ready or brush.gpu_sdf_desc.indirect_cmd_bytes < 20:
+            return 0
+        var slot = gpu.register_sdf_zero_readback_slot(
+            brush.gpu_sdf_desc,
+            brush.gpu_sdf_indices.vk_buffer,
+            brush.gpu_sdf_indirect_cmd.vk_buffer,
+            0,
+            0,
+        )
+        return len(gpu.sdf_zero_readback_slots) if slot >= 0 else 0
 
     def rewind_pie_to_timeline_frame(mut self, target_frame: Int) -> Bool:
         """Cleanly rewinds PIE world to the nearest saved timeline snapshot `<= target_frame` (never steps forward on backward scrub)."""
@@ -6982,9 +7250,9 @@ struct FlintStudioState(Movable):
         ref wr = win_res.value()[unsafe_offset=0]
         var req = self.text_input_request()
 
-        # 1. Contextual cursor shape from Studio drag / dock splitter / brush / gizmo / UI hover state
-        var shape = CURSOR_SHAPE_DEFAULT
-        if self.gz_dragging or self._rmb_fly_active:
+        # 1. Contextual cursor shape from Studio drag / dock splitter / brush / gizmo / generic UiContext
+        var shape = self.ui_ctx.requested_cursor_shape()
+        if self.viewport_ctrl.gizmo.dragging or self._rmb_fly_active:
             shape = CURSOR_SHAPE_GRABBING
         elif self.dock.dragging_node >= 0 or self.dock.hovered_splitter_node >= 0:
             var sn = self.dock.dragging_node if self.dock.dragging_node >= 0 else self.dock.hovered_splitter_node
@@ -6998,29 +7266,47 @@ struct FlintStudioState(Movable):
             shape = CURSOR_SHAPE_CROSSHAIR
         elif self.viewport_ctrl.gizmo.hovered_handle != GIZMO_AXIS_NONE:
             shape = CURSOR_SHAPE_MOVE
-        elif self.ui_ctx.hovered_id != 0:
-            shape = CURSOR_SHAPE_POINTER
         wr.set_cursor_shape(shape)
 
         # 2. IME surrounding text & semantic content type whenever a text input owns focus
         if req[0]:
             var surr = String("")
+            var cbyte = 0
+            var abyte = 0
+            var cause = TI3_CHANGE_CAUSE_OTHER
+            var hint = TI3_CONTENT_HINT_NONE
             var purpose = TI3_CONTENT_PURPOSE_NORMAL
             if self.command_palette.is_open:
                 surr = self.command_palette.raw_query
+                cbyte = surr.byte_length()
+                abyte = cbyte
             elif self.code_drawer.has_keyboard_focus and self.code_drawer.active_tab >= 0:
                 if self.code_drawer.active_tab < len(self.code_drawer.tabs):
                     var cl = self.code_drawer.tabs[self.code_drawer.active_tab].cursor_line
                     if cl >= 0 and cl < len(self.code_drawer.tabs[self.code_drawer.active_tab].lines):
                         surr = self.code_drawer.tabs[self.code_drawer.active_tab].lines[cl]
+                        cbyte = surr.byte_length()
+                        abyte = cbyte
             elif self.agent_panel.wants_keyboard():
                 surr = self.agent_panel.prompt_text
+                cbyte = surr.byte_length()
+                abyte = cbyte
             elif self._int_edit_wid != 0:
                 surr = self._int_edit_buf
+                cbyte = surr.byte_length()
+                abyte = cbyte
                 purpose = TI3_CONTENT_PURPOSE_NUMBER
-            var cbyte = surr.byte_length()
-            wr.set_text_input_surrounding(surr, cbyte, cbyte, TI3_CHANGE_CAUSE_OTHER)
-            wr.set_text_input_content_type(TI3_CONTENT_HINT_NONE, purpose)
+            elif self.ui_ctx.ime_surrounding_updated:
+                var ust = self.ui_ctx.ime_surrounding_state()
+                var uct = self.ui_ctx.ime_content_type_state()
+                surr = ust[0]
+                cbyte = ust[1]
+                abyte = ust[2]
+                cause = ust[3]
+                hint = uct[0]
+                purpose = uct[1]
+            wr.set_text_input_surrounding(surr, cbyte, abyte, cause)
+            wr.set_text_input_content_type(hint, purpose)
         else:
             wr.set_text_input_surrounding(String(""), 0, 0, TI3_CHANGE_CAUSE_OTHER)
             wr.set_text_input_content_type(TI3_CONTENT_HINT_NONE, TI3_CONTENT_PURPOSE_NORMAL)
@@ -12054,6 +12340,7 @@ struct FlintStudioState(Movable):
             coalesce_key=coalesce_key,
             before_delta_opt=before_delta,
         )
+        self._broadcast_entity_components_coop(entity_id, label)
         return True
 
     def commit_ecs_edit(
@@ -12063,7 +12350,7 @@ struct FlintStudioState(Movable):
         var before_blob: List[UInt8],
         coalesce_key: UInt64 = 0,
     ) -> Bool:
-        """Commits direct ECS component edits on `entity_id` with full Undo/Redo and physics/compat sync."""
+        """Commits direct ECS component edits on `entity_id` with full Undo/Redo, co-op broadcast, and physics/compat sync."""
         if not self.is_alive_id(entity_id):
             return False
         var prev_ids = self.selected_entity_ids.copy()
@@ -12094,6 +12381,7 @@ struct FlintStudioState(Movable):
             coalesce_key=coalesce_key,
             before_delta_opt=pre_delta,
         )
+        self._broadcast_entity_components_coop(entity_id, label)
         return True
 
     def register_pod_schema(mut self, schema: PodComponentSchema) -> Bool:
@@ -12583,13 +12871,61 @@ struct FlintStudioState(Movable):
         """Binds a per-pane `OffscreenViewportTarget` texture slot directly onto `viewport_ctrl`."""
         self.viewport_ctrl.bind_pane_texture_slot(pane_idx, tex_slot, is_gpu_slot=is_gpu_slot)
 
+    def shutdown_viewport_panes(mut self):
+        """Releases persistent per-pane `PaneRenderTarget` and `VisBufferGpuPicker` Vulkan resources."""
+        var r_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if r_opt:
+            self.viewport_ctrl.shutdown_gpu_resources(r_opt.value()[unsafe_offset=0])
+        self.pending_pane_pick_mods.clear()
+
+    def reset_viewport_panes_after_device_loss(mut self):
+        """Resets persistent per-pane targets and pickers after Vulkan device recovery."""
+        self.viewport_ctrl.reset_after_device_loss()
+        self.pending_pane_pick_mods.clear()
+
+    def dispatch_primary_pane_picks(
+        mut self,
+        mut inst_to_ent: List[Int],
+        mut inst_to_bits: List[UInt64],
+    ) -> Int:
+        """Dispatches queued 1-pixel and marquee box picks on `viewport_ctrl.pane_pickers[0..4]`
+        after the main viewport renders using live `fill_render_instance_entity_maps`."""
+        self.fill_render_instance_entity_maps(inst_to_ent, inst_to_bits)
+        var r_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not r_opt or not r_opt.value()[unsafe_offset=0].uses_vulkan():
+            return 0
+        ref gpu = r_opt.value()[unsafe_offset=0].gpu_slot[0]
+        var dispatched = 0
+        for pi in range(len(self.viewport_ctrl.pane_pickers)):
+            ref pk = self.viewport_ctrl.pane_pickers[pi]
+            if not pk.has_pending_pick and not pk.has_pending_box_pick:
+                continue
+            if pi == 0 or not self.viewport_ctrl.quad_view.enabled:
+                pk.configure_pane_target(
+                    pi,
+                    gpu.output_w,
+                    gpu.output_h,
+                    gpu.render_w,
+                    gpu.render_h,
+                    gpu.vis_img.image,
+                    gpu.depth_img.image,
+                    gpu.desc_set,
+                )
+            if pk.has_pending_pick:
+                if pk.dispatch_pending_pick(gpu, inst_to_ent, inst_to_bits):
+                    dispatched += 1
+            if pk.has_pending_box_pick:
+                if pk.dispatch_pending_box_pick(gpu, inst_to_ent):
+                    dispatched += 1
+        return dispatched
+
     def route_viewport_pick(self, logical_x: Float32, logical_y: Float32) -> Tuple[Int, Int, Int, Bool, Float32]:
         """Routes pointer coordinates to `(pane_idx, px, py, is_ortho, ortho_half_height)` using bound per-pane
         `OffscreenViewportTarget` rects."""
+        var s = self.viewport_ctrl.viewport_xf.ui_scale if self.viewport_ctrl.viewport_xf.ui_scale > Float32(0.0) else Float32(1.0)
         if self.viewport_ctrl.any_bound_pane_target() or self.viewport_ctrl.quad_view.enabled:
-            return self.viewport_ctrl.route_pane_pick(logical_x, logical_y, self.viewport_xf.ui_scale)
-        var s = self.viewport_xf.ui_scale if self.viewport_xf.ui_scale > Float32(0.0) else Float32(1.0)
-        return (0, Int(logical_x * s), Int(logical_y * s), self.cam_ortho, self.cam_ortho_half_height)
+            return self.viewport_ctrl.route_pane_pick(logical_x, logical_y, s)
+        return (0, Int(logical_x * s), Int(logical_y * s), self.viewport_ctrl.camera.ortho, self.viewport_ctrl.camera.ortho_half_height)
 
     def dispatch_routed_viewport_pick(
         mut self,
@@ -12600,9 +12936,10 @@ struct FlintStudioState(Movable):
     ) -> Tuple[Int, UInt64]:
         """Routes `(logical_x, logical_y)` to its active offscreen pane and queues a 1-pixel pick on
         that pane's `VisBufferGpuPicker` (`viewport_ctrl.pane_pickers[pane_idx]`). Resolved on GPU in
-        `render_offscreen_viewport_panes` (Vulkan) or on CPU in `harvest_routed_pane_picks` (Tier-0)."""
+        `render_viewport_panes_pre_ui` / `dispatch_primary_pane_picks` (Vulkan) or on CPU in `harvest_routed_pane_picks` (Tier-0)."""
+        var s = self.viewport_ctrl.viewport_xf.ui_scale if self.viewport_ctrl.viewport_xf.ui_scale > Float32(0.0) else self.effective_ui_scale()
         var res = self.viewport_ctrl.queue_routed_point_pick(
-            logical_x, logical_y, self.viewport_xf.ui_scale, far_z=Float32(1000.0)
+            logical_x, logical_y, s, far_z=Float32(1000.0)
         )
         var mods = (1 if additive else 0) | (2 if toggle else 0)
         self.pending_pane_pick_mods.append((res[0], res[1], mods))
@@ -12618,13 +12955,14 @@ struct FlintStudioState(Movable):
         toggle: Bool = False,
     ) -> Tuple[Int, UInt64]:
         """Routes a marquee drag `(lx0, ly0) -> (lx1, ly1)` to its active pane's `VisBufferGpuPicker`."""
+        var s = self.viewport_ctrl.viewport_xf.ui_scale if self.viewport_ctrl.viewport_xf.ui_scale > Float32(0.0) else self.effective_ui_scale()
         return self.viewport_ctrl.queue_routed_box_pick(
-            lx0, ly0, lx1, ly1, self.viewport_xf.ui_scale, additive=additive, toggle=toggle
+            lx0, ly0, lx1, ly1, s, additive=additive, toggle=toggle
         )
 
     def harvest_routed_pane_picks(mut self) -> Int:
         """Harvests completed 1-pixel and marquee box picks across all `viewport_ctrl.pane_pickers[0..4]`
-        and applies selection updates onto Studio (with Tier-0 software raycast fallback when Vulkan is inactive)."""
+        and applies selection updates onto Studio (with Tier-0 software raycast/marquee fallback when Vulkan is inactive)."""
         var harvested_n = 0
         var r_pick = self.app.resources.get_ptr_mut[ScalableRenderer]()
         var use_vk = Bool(r_pick) and r_pick.value()[unsafe_offset=0].uses_vulkan()
@@ -12633,36 +12971,54 @@ struct FlintStudioState(Movable):
                 _ = self.viewport_ctrl.pane_pickers[pi].poll_completed_pick_entry(
                     r_pick.value()[unsafe_offset=0].gpu_slot[0]
                 )
-            elif self.viewport_ctrl.pane_pickers[pi].has_pending_pick:
-                ref pk = self.viewport_ctrl.pane_pickers[pi]
-                var p_pos = pk.pane_cam_pos if pk.has_pane_camera else self.cam_pos
-                var p_fwd = pk.pane_cam_fwd if pk.has_pane_camera else self.cam_fwd
-                var p_rgt = pk.pane_cam_right if pk.has_pane_camera else self.cam_right
-                var p_up = pk.pane_cam_up if pk.has_pane_camera else self.cam_up
-                var p_fov = pk.pane_fov_y_deg if pk.has_pane_camera else self.fov_y_deg
-                var pw = Float32(max(1, pk.target_pane_w))
-                var ph = Float32(max(1, pk.target_pane_h))
-                var ray = (
-                    ViewportRay.from_screen_ortho(
-                        Float32(pk.queued_px), Float32(pk.queued_py), Float32(0.0), Float32(0.0), pw, ph,
-                        p_pos, p_fwd, p_rgt, p_up, pk.queued_ortho_half_height,
+            else:
+                if self.viewport_ctrl.pane_pickers[pi].has_pending_pick:
+                    ref pk = self.viewport_ctrl.pane_pickers[pi]
+                    var p_pos = pk.pane_cam_pos if pk.has_pane_camera else self.viewport_ctrl.camera.pos
+                    var p_fwd = pk.pane_cam_fwd if pk.has_pane_camera else self.viewport_ctrl.camera.fwd
+                    var p_rgt = pk.pane_cam_right if pk.has_pane_camera else self.viewport_ctrl.camera.right
+                    var p_up = pk.pane_cam_up if pk.has_pane_camera else self.viewport_ctrl.camera.up
+                    var p_fov = pk.pane_fov_y_deg if pk.has_pane_camera else self.viewport_ctrl.camera.fov_y_deg
+                    var pw = Float32(max(1, pk.target_pane_w))
+                    var ph = Float32(max(1, pk.target_pane_h))
+                    var ray = (
+                        ViewportRay.from_screen_ortho(
+                            Float32(pk.queued_px), Float32(pk.queued_py), Float32(0.0), Float32(0.0), pw, ph,
+                            p_pos, p_fwd, p_rgt, p_up, pk.queued_ortho_half_height,
+                        )
+                        if pk.queued_is_ortho
+                        else ViewportRay.from_screen(
+                            Float32(pk.queued_px), Float32(pk.queued_py), Float32(0.0), Float32(0.0), pw, ph,
+                            p_pos, p_fwd, p_rgt, p_up, p_fov,
+                        )
                     )
-                    if pk.queued_is_ortho
-                    else ViewportRay.from_screen(
-                        Float32(pk.queued_px), Float32(pk.queued_py), Float32(0.0), Float32(0.0), pw, ph,
-                        p_pos, p_fwd, p_rgt, p_up, p_fov,
+                    var req_id = pk.queued_request_id
+                    var hit = self.raycast_scene(ray.origin, ray.dir)
+                    var pres = ViewportPickResult()
+                    pres.hit = hit.hit and self.is_alive_id(hit.entity_id)
+                    if pres.hit:
+                        pres.entity_id = hit.entity_id
+                        pres.entity_bits = self.resolve_entity(hit.entity_id).to_bits()
+                        pres.world_pos = hit.point
+                        pres.linear_depth_m = hit.distance
+                    self.viewport_ctrl.pane_pickers[pi].push_software_pick_result(req_id, pres)
+                if self.viewport_ctrl.pane_pickers[pi].has_pending_box_pick:
+                    var brect = self.viewport_ctrl.pane_pickers[pi].queued_box_rect
+                    var breq_id = self.viewport_ctrl.pane_pickers[pi].queued_box_request_id
+                    self.viewport_ctrl.pane_pickers[pi].has_pending_box_pick = False
+                    var s = self.viewport_ctrl.viewport_xf.ui_scale if self.viewport_ctrl.viewport_xf.ui_scale > Float32(0.0) else Float32(1.0)
+                    var ox = self.viewport_ctrl.offscreen_viewport.panel_rect.x * s
+                    var oy = self.viewport_ctrl.offscreen_viewport.panel_rect.y * s
+                    _ = self.marquee_select(
+                        ox + Float32(brect.x0),
+                        oy + Float32(brect.y0),
+                        ox + Float32(brect.x1),
+                        oy + Float32(brect.y1),
+                        brect.additive,
+                        toggle=brect.toggle,
                     )
-                )
-                var req_id = pk.queued_request_id
-                var hit = self.raycast_scene(ray.origin, ray.dir)
-                var pres = ViewportPickResult()
-                pres.hit = hit.hit and self.is_alive_id(hit.entity_id)
-                if pres.hit:
-                    pres.entity_id = hit.entity_id
-                    pres.entity_bits = self.resolve_entity(hit.entity_id).to_bits()
-                    pres.world_pos = hit.point
-                    pres.linear_depth_m = hit.distance
-                self.viewport_ctrl.pane_pickers[pi].push_software_pick_result(req_id, pres)
+                    _ = breq_id
+                    harvested_n += 1
             while self.viewport_ctrl.pane_pickers[pi].has_completed_pick():
                 var entry = self.viewport_ctrl.pane_pickers[pi].completed_results.pop(0)
                 var h_req_id = entry[0]
@@ -12685,11 +13041,11 @@ struct FlintStudioState(Movable):
                     self.click_select(pres.entity_id, pick_hit, (pick_mods & 1) != 0, (pick_mods & 2) != 0)
                 harvested_n += 1
             while True:
-                var box_h = self.viewport_ctrl.pane_pickers[pi].poll_box_pick_ids()
+                var box_h = self.viewport_ctrl.pane_pickers[pi].take_completed_box_pick_with_modifiers()
                 if not box_h[0]:
                     break
-                var b_add = self.viewport_ctrl.last_box_pick_additive
-                var b_tog = self.viewport_ctrl.last_box_pick_toggle
+                var b_add = box_h[3]
+                var b_tog = box_h[4]
                 if not b_add and not b_tog:
                     self.clear_selection()
                 for bi in range(len(box_h[2])):
@@ -12720,11 +13076,17 @@ struct FlintStudioState(Movable):
         )
         self.viewport_ctrl.ensure_logical_pane_targets_bound()
 
-    def render_offscreen_viewport_panes(mut self) -> Int:
-        """Renders active secondary offscreen panes (Quad-View Persp/Top/Front/Right & PiP) from their
-        real pane cameras. On Vulkan GPU, renders directly on-device and blits via device-to-device
-        `capture_gpu_pane_texture` (zero CPU readback round-trip!) while dispatching per-pane
-        `VisBufferGpuPicker` requests. Falls back to `render_viewport_capture` only on Tier-0 software."""
+    def render_viewport_panes_pre_ui(mut self, screen_w: Int, screen_h: Int) -> Int:
+        """Dedicated pre-UI multi-pane viewport render pass called BEFORE `emit_studio_ui_draw_list`.
+
+        Renders active secondary panes (Quad-View Persp/Top/Front/Right & PiP) into persistent
+        `StudioViewportController.pane_targets[0..4]` with ZERO mid-UI-emit `ren.resize()` calls
+        (resizing a pane's target ONLY when that pane's dimensions change), while dispatching
+        per-pane `VisBufferGpuPicker` point & marquee picks with live `fill_render_instance_entity_maps`."""
+        if screen_w > 0:
+            self._last_screen_w = Float32(screen_w)
+        if screen_h > 0:
+            self._last_screen_h = Float32(screen_h)
         self.sync_offscreen_viewports()
         var need_quad = self.viewport_ctrl.quad_view.enabled
         var need_pip = self.viewport_ctrl.quad_view.pip_enabled and self.viewport_ctrl.quad_view.pip_pane.active
@@ -12738,9 +13100,11 @@ struct FlintStudioState(Movable):
                 break
 
         var sig = self.scene_version ^ (UInt64(1 if need_quad else 0) << 40) ^ (UInt64(1 if need_pip else 0) << 41)
-        sig ^= UInt64(Int(self.cam_pos.x * 100.0)) * UInt64(0x9E3779B97F4A7C15)
-        sig ^= UInt64(Int(self.cam_pos.y * 100.0)) * UInt64(0xBF58476D1CE4E5B9)
-        sig ^= UInt64(Int(self.cam_pos.z * 100.0)) * UInt64(0x94D049BB133111EB)
+        sig ^= UInt64(Int(self.viewport_ctrl.camera.pos.x * 100.0)) * UInt64(0x9E3779B97F4A7C15)
+        sig ^= UInt64(Int(self.viewport_ctrl.camera.pos.y * 100.0)) * UInt64(0xBF58476D1CE4E5B9)
+        sig ^= UInt64(Int(self.viewport_ctrl.camera.pos.z * 100.0)) * UInt64(0x94D049BB133111EB)
+        sig ^= UInt64(max(1, screen_w)) * UInt64(0x2545F4914F6CDD1D)
+        sig ^= UInt64(max(1, screen_h)) * UInt64(0x517CC1B727220A95)
         if not any_pane_pick_pending and sig == self._last_offscreen_pane_sig and self.viewport_ctrl.any_bound_pane_target():
             var active_n = 4 if need_quad else 1
             if need_pip:
@@ -12759,14 +13123,12 @@ struct FlintStudioState(Movable):
         self.allow_lazy_headless_vulkan = False
 
         var use_gpu_panes = False
-        var saved_ren_w = 0
-        var saved_ren_h = 0
         var r_chk = self.app.resources.get_ptr[ScalableRenderer]()
         if r_chk and r_chk.value()[unsafe_offset=0].uses_vulkan():
             use_gpu_panes = True
-            saved_ren_w = r_chk.value()[unsafe_offset=0].width
-            saved_ren_h = r_chk.value()[unsafe_offset=0].height
 
+        var inst_to_ent = List[Int]()
+        var inst_to_bits = List[UInt64]()
         var rendered = 0
         var pane_indices = List[Int]()
         if need_quad:
@@ -12816,15 +13178,14 @@ struct FlintStudioState(Movable):
             self.cam_ortho = p_ortho
             self.cam_ortho_half_height = p_hh
             if use_gpu_panes:
-                # Native GPU offscreen pane path: render directly on Vulkan device with `force_readback=False`
-                # and blit GPU-to-GPU via `capture_gpu_pane_texture` (zero CPU readback round-trip!).
+                # Persistent GPU pane render path: NEVER calls `ren.resize()` per pane!
+                # Renders at the renderer's active persistent resolution with `force_readback=False`
+                # and blits GPU-to-GPU into `viewport_ctrl.pane_targets[pi]` (zero CPU readback).
                 var rend_gpu = self.app.resources.get_ptr_mut[ScalableRenderer]()
                 if rend_gpu:
                     ref ren = rend_gpu.value()[unsafe_offset=0]
                     var prev_rb = ren.gpu_slot[0].force_readback
                     ren.gpu_slot[0].force_readback = False
-                    if ren.width != p_w or ren.height != p_h:
-                        _ = ren.resize(p_w, p_h)
                     self._sync_studio_pre_render(
                         ren.width, ren.height, mounted_packs=0, mcp_clients=0, dt=Float32(1.0 / 60.0), emit_ui=False
                     )
@@ -12834,7 +13195,7 @@ struct FlintStudioState(Movable):
                     self.app.world.flush_commands(self.app.commands)
                     ren.gpu_slot[0].flush_deferred_frame()
                     _ = self.viewport_ctrl.capture_gpu_pane_texture(pi, ren)
-                    # Configure parameterized per-pane `VisBufferGpuPicker` & dispatch any queued pick/marquee on-GPU
+                    self.fill_render_instance_entity_maps(inst_to_ent, inst_to_bits)
                     self.viewport_ctrl.pane_pickers[pi].configure_pane_target(
                         pi,
                         ren.gpu_slot[0].output_w,
@@ -12849,9 +13210,13 @@ struct FlintStudioState(Movable):
                         p_pos, p_fwd, p_rgt, p_up, p_fov, self.near_z
                     )
                     if self.viewport_ctrl.pane_pickers[pi].has_pending_pick:
-                        _ = self.viewport_ctrl.pane_pickers[pi].dispatch_pending_pick(ren.gpu_slot[0])
+                        _ = self.viewport_ctrl.pane_pickers[pi].dispatch_pending_pick(
+                            ren.gpu_slot[0], inst_to_ent, inst_to_bits
+                        )
                     if self.viewport_ctrl.pane_pickers[pi].has_pending_box_pick:
-                        _ = self.viewport_ctrl.pane_pickers[pi].dispatch_pending_box_pick(ren.gpu_slot[0])
+                        _ = self.viewport_ctrl.pane_pickers[pi].dispatch_pending_box_pick(
+                            ren.gpu_slot[0], inst_to_ent
+                        )
                     ren.gpu_slot[0].force_readback = prev_rb
             else:
                 var cap = self.render_viewport_capture(p_w, p_h, suppress_stdio=True)
@@ -12861,13 +13226,9 @@ struct FlintStudioState(Movable):
                         pi, cap[2], cap[0], cap[1], rend_opt.value()[unsafe_offset=0]
                     )
                 else:
+                    _ = self.viewport_ctrl.pane_targets[pi].ensure_logical_size(p_w, p_h)
                     self.viewport_ctrl.bind_pane_texture_slot(pi, pi, is_gpu_slot=False)
             rendered += 1
-
-        if use_gpu_panes and saved_ren_w > 0 and saved_ren_h > 0:
-            var rend_rst = self.app.resources.get_ptr_mut[ScalableRenderer]()
-            if rend_rst and (rend_rst.value()[unsafe_offset=0].width != saved_ren_w or rend_rst.value()[unsafe_offset=0].height != saved_ren_h):
-                _ = rend_rst.value()[unsafe_offset=0].resize(saved_ren_w, saved_ren_h)
 
         self.cam_pos = saved_pos
         self.cam_fwd = saved_fwd
@@ -12877,7 +13238,12 @@ struct FlintStudioState(Movable):
         self.cam_ortho = saved_ortho
         self.cam_ortho_half_height = saved_hh
         self.allow_lazy_headless_vulkan = saved_lazy
+        self._pre_ui_panes_frame_epoch = UInt64(self.app.world.current_tick) + UInt64(1)
         return rendered
+
+    def render_offscreen_viewport_panes(mut self) -> Int:
+        """Compatibility wrapper delegating to dedicated pre-UI `render_viewport_panes_pre_ui`."""
+        return self.render_viewport_panes_pre_ui(Int(self._last_screen_w), Int(self._last_screen_h))
 
     def run_kimodo_generation(
         mut self,
@@ -13810,6 +14176,8 @@ struct FlintStudioState(Movable):
             self._last_hot_reload_count = srv_hr.value()[unsafe_offset=0].hot_reloads_applied
             self.asset_browser_scanned = False
 
+        _ = self.sync_brush_sdf_zero_readback_slots()
+
         # 1. Sync camera (isolate Edit/Paused mode or Shift+F1 ejected PIE from CameraComponent hijack)
         if self.pie.mode != PIE_STOPPED:
             self._apply_pie_tweaks()
@@ -14432,6 +14800,8 @@ struct FlintStudioState(Movable):
             if sync_rst:
                 sync_rst.value()[unsafe_offset=0].reset()
 
+        if emit_ui and self._pre_ui_panes_frame_epoch != (UInt64(self.app.world.current_tick) + UInt64(1)):
+            _ = self.render_viewport_panes_pre_ui(screen_w, screen_h)
         self._sync_studio_pre_render(screen_w, screen_h, gpu_ms, mounted_packs, mcp_clients, input, dt, emit_ui=emit_ui)
         _ = self.harvest_routed_pane_picks()
 

@@ -695,6 +695,7 @@ struct McpServerV2(Movable, McpTransportHandler):
     var client_sessions: List[McpClientSession]
     """Stored state of every client except the active one, whose state lives in the fields above."""
     var active_client_key: Int
+    var _has_new_peer_pid: Bool
     var default_gate_mode: Int
     """Gate a newly connected socket client starts with. `MCP_GATE_MUTATING` unless the host chose
     otherwise with `set_gate_mode`: an agent Studio has not mapped never runs mutating tools unasked."""
@@ -785,6 +786,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         self.siglip_dir = String()
         self.anim = AnimToolState()
         self.gen = GenToolState()
+        self._has_new_peer_pid = False
         var env_dirs = env_value("FLINT_MCP_IMPORT_DIRS")
         if env_dirs.byte_length() > 0:
             for part in env_dirs.split(":"):
@@ -792,7 +794,14 @@ struct McpServerV2(Movable, McpTransportHandler):
 
     def poll_jobs(mut self, mut studio: FlintStudioState):
         """UI thread, every frame: commits finished async `anim.*` / `gen.*` work (undoable file
-        writes, viewport refresh) without waiting for the agent to poll."""
+        writes, viewport refresh) and auto-syncs `SO_PEERCRED` director auth & dirty asset index."""
+        if (
+            studio.agent_runtime.has_pending_mcp_auth_binding
+            or self._has_new_peer_pid
+            or (studio.creative_asset_index_dirty and self.siglip)
+        ):
+            _ = self.sync_director_auth_sessions(studio)
+            self._has_new_peer_pid = False
         self.anim.poll(studio)
         self.gen.poll(studio)
 
@@ -931,7 +940,10 @@ struct McpServerV2(Movable, McpTransportHandler):
         return out^
 
     def set_client_peer_pid(mut self, key: Int, pid: Int):
+        var prev = self.client_peer_pids.get(key, -1)
         self.client_peer_pids[key] = pid
+        if pid > 0 and prev != pid:
+            self._has_new_peer_pid = True
 
     def peer_pid_of(self, key: Int) -> Int:
         return self.client_peer_pids.get(key, -1)
@@ -1574,6 +1586,7 @@ struct McpServerV2(Movable, McpTransportHandler):
             count += 1
 
         # Also flush any pending creative AssetIndex refresh triggered by `place_creative_result`
+        # and persist to disk BEFORE clearing `creative_asset_index_dirty`.
         if studio.creative_asset_index_dirty and self.siglip:
             var runs_dir = (
                 (studio.project_root + "/.flint/gen")
@@ -1581,14 +1594,17 @@ struct McpServerV2(Movable, McpTransportHandler):
                 else (self.workspace_root + "/.flint/gen")
             )
             try:
+                _ = make_dirs(runs_dir)
                 var cache = runs_dir + "/.siglip_" + self.siglip.value().name + ".flsg"
                 var index = AssetIndex.open(cache, self.siglip.value())
                 _ = index.update(self.siglip.value(), runs_dir)
-                studio.creative_asset_index_dirty = False
+                if index.save(cache):
+                    studio.creative_asset_index_dirty = False
             except:
                 pass
 
         studio.agent_runtime.has_pending_mcp_auth_binding = False
+        self._has_new_peer_pid = False
         return count
 
     def disable_hmac_auth(mut self):
@@ -1641,6 +1657,9 @@ struct McpServerV2(Movable, McpTransportHandler):
         ref studio = Pointer[FlintStudioState, MutAnyOrigin](unsafe_from_address=studio_ptr)[unsafe_offset=0]
         ref assets = Pointer[AssetServer, MutAnyOrigin](unsafe_from_address=assets_ptr)[unsafe_offset=0]
         ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_ptr)[unsafe_offset=0]
+        if studio.agent_runtime.has_pending_mcp_auth_binding or self._has_new_peer_pid:
+            _ = self.sync_director_auth_sessions(studio)
+            self._has_new_peer_pid = False
         return self._handle_request_bytes(payload, studio, assets, pool, has_renderer, ren_ptr)
 
     # ---- Modularized 4-Domain Studio MCP Tool Dispatch ----

@@ -7,12 +7,13 @@ Extracted from `studio_app.mojo`:
   - Re-exported by `flint.studio.studio_app` for seamless backwards compatibility.
 """
 from std.collections import Dict
-from std.math import abs, ceil, isfinite, max, min
+from std.math import abs, ceil, floor, isfinite, max, min
 from flint.ai import BehaviorTreeComponent
 from flint.ai.behavior_tree import BtExecutionState
 from flint.anim.choreography import MotionSequence
 from flint.anim.combat_timing import CombatTiming
 from flint.anim.plugin import AnimAssetCache, AnimatorComponent, BoneSocketComponent, RigComponent, SkeletonComponent
+from flint.app.engine_app import Resource
 from flint.app.hot_reload import (
     POD_FIELD_BOOL,
     POD_FIELD_COLOR_RGB,
@@ -28,8 +29,11 @@ from flint.assets.asset_ref import AssetRef
 from flint.assets.image import linear_to_srgb_u8
 from flint.assets.flmat import FlmatAsset, load_flmat_file, save_flmat_file
 from flint.assets.flpk_v3 import ASSET_KIND_MESH, ASSET_KIND_RAW, ASSET_KIND_TEXTURE
+from flint.render.material_graph import MaterialAsset
 from flint.audio.plugin import AudioEmitterComponent
 from flint.audio.server import AudioServer
+from flint.cycles.pattern import CyclesEventTrigger, Frac, extract_cycle_triggers
+from flint.cycles.script import run_program
 from flint.camera.rig import CAM_MODE_FREE_FLY, CAM_MODE_ORBIT_FOLLOW
 from flint.core.detmath import PI
 from flint.core.math import Quat, Vec3
@@ -201,6 +205,7 @@ from flint.studio.studio_app import (
     FlintStudioState,
     InspectedField,
     StudioEntityMetaComponent,
+    StudioStyleComponent,
     _euler_deg_to_quat,
     _fmt_f32_2dp,
     _quat_to_euler_deg,
@@ -246,6 +251,7 @@ from flint.studio.audio_deck_panel import (
     AUDIO_ACT_EVAL_CYCLES,
     AUDIO_ACT_INSPECT_SPECTRUM,
     AUDIO_ACT_MIXER_CHANGED,
+    AUDIO_TAB_CYCLES,
     AudioDeckPanelState,
     draw_audio_deck_panel,
 )
@@ -269,10 +275,13 @@ from flint.procedural.world_recipe import (
     RECIPE_OP_TERRAIN,
     RECIPE_OP_WFC_SETTLEMENT,
     WorldRecipeGraph,
+    WorldRecipeOutput,
 )
-from flint.render.shader_dsl import ShaderDsl
+from flint.render.shader_dsl import SHADER_PARAM_KIND_FLOAT, SHADER_PARAM_KIND_VEC3, ShaderDsl
 from flint.render.surface_shader import (
+    SURFACE_SHADING_PBR_MULTILOBE,
     SURFACE_SHADING_PBR_STANDARD,
+    SURFACE_SHADING_UNLIT,
     SurfaceShader,
     SurfaceShaderInputs,
     SurfaceShaderOutputs,
@@ -432,8 +441,418 @@ def _ui_default_pbr_shader_eval(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) ->
     var tint = dsl.param_color("base_color", Vec3(0.75, 0.72, 0.68))
     var rgh = dsl.param_float("roughness", Float32(0.45), Float32(0.04), Float32(1.0))
     var met = dsl.param_float("metallic", Float32(0.05), Float32(0.0), Float32(1.0))
+    var opa = dsl.param_float("opacity", Float32(1.0), Float32(0.0), Float32(1.0))
     var tex = inp.sample_grad(inp.uv)
-    return SurfaceShaderOutputs(base_color=tex * tint, roughness=rgh, metallic=met)
+    return SurfaceShaderOutputs(base_color=tex * tint, roughness=rgh, metallic=met, opacity=opa)
+
+
+def _ui_multilobe_clearcoat_shader_eval(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var tint = dsl.param_color("base_color", Vec3(0.75, 0.72, 0.68))
+    var rgh = dsl.param_float("roughness", Float32(0.35), Float32(0.04), Float32(1.0))
+    var met = dsl.param_float("metallic", Float32(0.10), Float32(0.0), Float32(1.0))
+    var cc = dsl.param_float("clearcoat", Float32(0.65), Float32(0.0), Float32(1.0))
+    var opa = dsl.param_float("opacity", Float32(1.0), Float32(0.0), Float32(1.0))
+    var tex = inp.sample_grad(inp.uv)
+    return SurfaceShaderOutputs(base_color=tex * tint, roughness=rgh, metallic=met, clearcoat=cc, opacity=opa)
+
+
+def _ui_unlit_vfx_shader_eval(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var tint = dsl.param_color("base_color", Vec3(0.95, 0.55, 0.20))
+    var ero = dsl.param_float("erosion", Float32(0.25), Float32(0.0), Float32(1.0))
+    var opa = dsl.param_float("opacity", Float32(0.85), Float32(0.0), Float32(1.0))
+    var tex = inp.sample_grad(inp.uv)
+    return SurfaceShaderOutputs(base_color=tex * tint, emissive=tex * tint * ero, opacity=opa)
+
+
+def sync_graph_inspector_entity_shader_ir(
+    studio: FlintStudioState,
+    mut gi_state: GraphInspectorState,
+) -> Bool:
+    """Builds a live `SurfaceShader` reflecting the currently selected entity's real material
+    (`MaterialOverrideComponent` + `StudioStyleComponent`) and binds it into `GraphInspectorState`."""
+    var eid = studio.selected_entity_id
+    var sh_name = studio.active_shader_name if studio.active_shader_name.byte_length() > 0 else String("studio_pbr")
+    var base_col = Vec3(0.75, 0.72, 0.68)
+    var rough = Float32(0.45)
+    var metal = Float32(0.05)
+    var clearcoat = Float32(0.0)
+    var opacity = Float32(1.0)
+    var erosion = Float32(0.25)
+    var shading_mode = SHADING_PBR
+
+    if eid >= 0 and studio.is_alive_id(eid):
+        var ename = studio.entities[eid].name if eid < len(studio.entities) else ("entity_" + String(eid))
+        if ename.byte_length() > 0:
+            sh_name = ename + "_mat"
+        base_col = studio.entities[eid].base_color
+        rough = studio.entities[eid].roughness
+        metal = studio.entities[eid].metallic
+        shading_mode = studio.entities[eid].shading_mode
+        var eh = studio.resolve_entity(eid)
+        if eh.valid():
+            var mo = studio.app.world.get_ptr[MaterialOverrideComponent](eh)
+            if mo:
+                ref m = mo.value()[unsafe_offset=0]
+                base_col = m.base_color
+                rough = m.roughness
+                metal = m.metallic
+                clearcoat = m.clearcoat
+                opacity = m.opacity
+            var st = studio.app.world.get_ptr[StudioStyleComponent](eh)
+            if st:
+                ref sc = st.value()[unsafe_offset=0]
+                shading_mode = sc.shading_mode
+                if sc.clearcoat > clearcoat:
+                    clearcoat = sc.clearcoat
+                erosion = sc.vfx_erosion
+
+    var sh = (
+        SurfaceShader(sh_name, _ui_unlit_vfx_shader_eval, shading_model=SURFACE_SHADING_UNLIT)
+        if shading_mode == SHADING_STYLIZED_VFX
+        else (
+            SurfaceShader(sh_name, _ui_multilobe_clearcoat_shader_eval, shading_model=SURFACE_SHADING_PBR_MULTILOBE)
+            if clearcoat > Float32(0.01)
+            else SurfaceShader(sh_name, _ui_default_pbr_shader_eval, shading_model=SURFACE_SHADING_PBR_STANDARD)
+        )
+    )
+    var sh_ir = sh.compile_ir()
+    for pi in range(len(sh_ir.params.specs)):
+        ref sp = sh_ir.params.specs[pi]
+        if sp.kind == SHADER_PARAM_KIND_FLOAT and sp.slot >= 0 and sp.slot < 16:
+            if sp.name == "roughness":
+                sh_ir.params.values[sp.slot] = rough
+            elif sp.name == "metallic":
+                sh_ir.params.values[sp.slot] = metal
+            elif sp.name == "clearcoat":
+                sh_ir.params.values[sp.slot] = clearcoat
+            elif sp.name == "opacity":
+                sh_ir.params.values[sp.slot] = opacity
+            elif sp.name == "erosion":
+                sh_ir.params.values[sp.slot] = erosion
+        elif sp.kind == SHADER_PARAM_KIND_VEC3 and sp.slot >= 0 and sp.slot + 2 < 16:
+            if sp.name == "base_color":
+                sh_ir.params.values[sp.slot + 0] = base_col.x
+                sh_ir.params.values[sp.slot + 1] = base_col.y
+                sh_ir.params.values[sp.slot + 2] = base_col.z
+    gi_state.load_shader_ir(sh_ir)
+    gi_state.bound_entity_id = eid
+    return True
+
+
+def _find_studio_entity_by_name(studio: FlintStudioState, name: String) -> Int:
+    for i in range(len(studio.entities)):
+        if studio.is_alive_id(i) and studio.entities[i].name == name:
+            return i
+    return -1
+
+
+def apply_world_recipe_eval_to_studio(
+    mut studio: FlintStudioState,
+    wr_eval: WorldRecipeOutput,
+) -> Tuple[Int, Int, Int]:
+    """Applies `WorldRecipeGraph.evaluate()` outputs (terrain mesh, settlement mesh, and ecology plants)
+    directly into the live Studio scene. Returns `(terrain_tris, settlement_tris, plants_applied)`."""
+    var terrain_tris = wr_eval.terrain_mesh.triangle_count()
+    var settlement_tris = wr_eval.settlement_mesh.triangle_count()
+    var plants_applied = 0
+
+    if terrain_tris > 0:
+        var t_mesh_id = 0
+        var r_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+        if r_opt:
+            var mat_id = r_opt.value()[unsafe_offset=0].register_material(
+                MaterialAsset(base_color=Vec3(0.46, 0.56, 0.38), roughness=0.88, metallic=0.02)
+            )
+            t_mesh_id = r_opt.value()[unsafe_offset=0].register_mesh(wr_eval.terrain_mesh, mat_id, build_lods=False)
+        var tid = _find_studio_entity_by_name(studio, "WorldRecipe_Terrain")
+        if tid >= 0:
+            var cur = studio.entities[tid].copy()
+            if t_mesh_id != 0:
+                cur.mesh_id = t_mesh_id
+            _ = studio.commit_node_edit(tid, cur^, "WorldRecipe Terrain")
+        else:
+            _ = studio.spawn_entity(
+                name="WorldRecipe_Terrain",
+                position=Vec3(0.0, 0.0, 0.0),
+                base_color=Vec3(0.46, 0.56, 0.38),
+                roughness=Float32(0.88),
+                metallic=Float32(0.02),
+                mesh_id=t_mesh_id,
+                record_undo=True,
+            )
+
+    if settlement_tris > 0:
+        var s_mesh_id = 0
+        var r_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+        if r_opt:
+            var mat_id = r_opt.value()[unsafe_offset=0].register_material(
+                MaterialAsset(base_color=Vec3(0.72, 0.66, 0.58), roughness=0.72, metallic=0.08)
+            )
+            s_mesh_id = r_opt.value()[unsafe_offset=0].register_mesh(wr_eval.settlement_mesh, mat_id, build_lods=False)
+        var sid = _find_studio_entity_by_name(studio, "WorldRecipe_Settlement")
+        if sid >= 0:
+            var cur = studio.entities[sid].copy()
+            if s_mesh_id != 0:
+                cur.mesh_id = s_mesh_id
+            _ = studio.commit_node_edit(sid, cur^, "WorldRecipe Settlement")
+        else:
+            _ = studio.spawn_entity(
+                name="WorldRecipe_Settlement",
+                position=Vec3(0.0, 0.0, 0.0),
+                base_color=Vec3(0.72, 0.66, 0.58),
+                roughness=Float32(0.72),
+                metallic=Float32(0.08),
+                mesh_id=s_mesh_id,
+                record_undo=True,
+            )
+
+    var max_plants = min(12, len(wr_eval.ecology_result.plants))
+    for pi in range(max_plants):
+        ref pl = wr_eval.ecology_result.plants[pi]
+        var pname = "WorldRecipe_Plant_" + String(pi)
+        var peid = _find_studio_entity_by_name(studio, pname)
+        var sc = max(Float32(0.25), pl.scale)
+        var ppos = Vec3(pl.x, pl.y, pl.z)
+        if peid >= 0:
+            var cur = studio.entities[peid].copy()
+            cur.translation = ppos
+            cur.scale = Vec3(sc, sc, sc)
+            _ = studio.commit_node_edit(peid, cur^, "WorldRecipe Ecology")
+        else:
+            _ = studio.spawn_entity(
+                name=pname,
+                position=ppos,
+                scale=Vec3(sc, sc, sc),
+                base_color=Vec3(0.24, 0.54, 0.28),
+                roughness=Float32(0.82),
+                metallic=Float32(0.0),
+                record_undo=False,
+            )
+        plants_applied += 1
+
+    if terrain_tris > 0 or settlement_tris > 0 or plants_applied > 0:
+        studio.mark_dirty(True)
+        studio.invalidate_capture_cache()
+    return (terrain_tris, settlement_tris, plants_applied)
+
+
+struct AudioDeckStepGridCache(Copyable, Movable, Resource):
+    """Cached per-track `CyclesEventTrigger` onset grid powering Tab 0 of `PANEL_AUDIO_DECK`
+    with real pattern steps and click-to-toggle `cycles_code` editing."""
+    comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F41555354)
+
+    var cached_code: String
+    var num_steps: Int
+    var track_names: List[String]
+    var track_triggers: List[List[CyclesEventTrigger]]
+    var track_step_active: List[List[Bool]]
+    var track_step_sounds: List[List[String]]
+    var track_default_sounds: List[String]
+    var track_suffixes: List[String]
+
+    def __init__(out self):
+        self.cached_code = String("")
+        self.num_steps = 8
+        self.track_names = List[String]()
+        self.track_triggers = List[List[CyclesEventTrigger]]()
+        self.track_step_active = List[List[Bool]]()
+        self.track_step_sounds = List[List[String]]()
+        self.track_default_sounds = List[String]()
+        self.track_suffixes = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.cached_code = copy.cached_code
+        self.num_steps = copy.num_steps
+        self.track_names = copy.track_names.copy()
+        self.track_triggers = List[List[CyclesEventTrigger]](capacity=len(copy.track_triggers))
+        for i in range(len(copy.track_triggers)):
+            self.track_triggers.append(copy.track_triggers[i].copy())
+        self.track_step_active = List[List[Bool]](capacity=len(copy.track_step_active))
+        for i in range(len(copy.track_step_active)):
+            self.track_step_active.append(copy.track_step_active[i].copy())
+        self.track_step_sounds = List[List[String]](capacity=len(copy.track_step_sounds))
+        for i in range(len(copy.track_step_sounds)):
+            self.track_step_sounds.append(copy.track_step_sounds[i].copy())
+        self.track_default_sounds = copy.track_default_sounds.copy()
+        self.track_suffixes = copy.track_suffixes.copy()
+
+    @staticmethod
+    def _extract_track_suffixes(code: String, n_tracks: Int) -> List[String]:
+        var out = List[String](length=n_tracks, fill=String(""))
+        var lines = code.split("\n")
+        var ti = 0
+        for li in range(len(lines)):
+            var ln = String(lines[li].strip())
+            if ln.byte_length() == 0 or ln.startswith("--"):
+                continue
+            if ti < n_tracks:
+                var hash_pos = ln.find("#")
+                if hash_pos >= 0:
+                    out[ti] = String(ln[byte=hash_pos:])
+                ti += 1
+        return out^
+
+    def sync_from_cycles_code(mut self, code: String) -> Bool:
+        """Parses `code` via `run_program` and caches per-track `CyclesEventTrigger` onsets in `[0, 1)`."""
+        if code == self.cached_code and len(self.track_step_active) > 0:
+            return False
+        var prog = run_program(code)
+        if len(prog.errors) > 0 or len(prog.tracks) == 0:
+            return False
+        self.cached_code = code
+        self.track_names.clear()
+        self.track_triggers.clear()
+        self.track_step_active.clear()
+        self.track_step_sounds.clear()
+        self.track_default_sounds.clear()
+        var n_tr = len(prog.tracks)
+        self.track_suffixes = Self._extract_track_suffixes(code, n_tr)
+        var n_steps = max(4, self.num_steps)
+        for ti in range(n_tr):
+            var tname = prog.tracks[ti].name if prog.tracks[ti].name.byte_length() > 0 else ("d" + String(ti + 1))
+            var trigs = extract_cycle_triggers(prog.pat, prog.tracks[ti].root, Frac(0, 1), Frac(1, 1))
+            var active_row = List[Bool](length=n_steps, fill=False)
+            var sound_row = List[String](length=n_steps, fill=String("~"))
+            var def_snd = String("bd")
+            var got_def = False
+            for ei in range(len(trigs)):
+                var cp = trigs[ei].cycle_pos
+                if cp < 0.0 or cp >= 1.0:
+                    continue
+                var si = max(0, min(n_steps - 1, Int(floor(cp * Float64(n_steps) + 1.0e-6))))
+                active_row[si] = True
+                var snd = trigs[ei].sound if trigs[ei].sound.byte_length() > 0 else String("bd")
+                sound_row[si] = snd
+                if not got_def:
+                    def_snd = snd
+                    got_def = True
+            self.track_names.append(tname)
+            self.track_triggers.append(trigs^)
+            self.track_step_active.append(active_row^)
+            self.track_step_sounds.append(sound_row^)
+            self.track_default_sounds.append(def_snd)
+        return True
+
+    def is_step_active(self, lane_idx: Int, step_idx: Int) -> Bool:
+        if lane_idx < 0 or lane_idx >= len(self.track_step_active):
+            return False
+        if step_idx < 0 or step_idx >= len(self.track_step_active[lane_idx]):
+            return False
+        return self.track_step_active[lane_idx][step_idx]
+
+    def toggle_step_and_rewrite(
+        mut self,
+        lane_idx: Int,
+        step_idx: Int,
+        mut ad_state: AudioDeckPanelState,
+    ) -> Bool:
+        """Click-toggles step `(lane_idx, step_idx)` and writes the updated pattern back into `ad_state.cycles_code`."""
+        _ = self.sync_from_cycles_code(ad_state.cycles_code)
+        if lane_idx < 0 or lane_idx >= len(self.track_step_active):
+            return False
+        if step_idx < 0 or step_idx >= len(self.track_step_active[lane_idx]):
+            return False
+        var next_on = not self.track_step_active[lane_idx][step_idx]
+        self.track_step_active[lane_idx][step_idx] = next_on
+        if next_on:
+            var def_s = self.track_default_sounds[lane_idx] if lane_idx < len(self.track_default_sounds) else String("bd")
+            self.track_step_sounds[lane_idx][step_idx] = def_s
+        else:
+            self.track_step_sounds[lane_idx][step_idx] = String("~")
+        var new_code = String("")
+        for ti in range(len(self.track_names)):
+            if ti > 0:
+                new_code += "\n"
+            var pat_s = String("")
+            for si in range(len(self.track_step_active[ti])):
+                if si > 0:
+                    pat_s += " "
+                if self.track_step_active[ti][si]:
+                    var tok = self.track_step_sounds[ti][si]
+                    pat_s += tok if (tok.byte_length() > 0 and tok != "~") else self.track_default_sounds[ti]
+                else:
+                    pat_s += "~"
+            var line = self.track_names[ti] + ' $ s "' + pat_s + '"'
+            if ti < len(self.track_suffixes) and self.track_suffixes[ti].byte_length() > 0:
+                line += " " + self.track_suffixes[ti]
+            new_code += line
+        ad_state.cycles_code = new_code
+        ad_state.cycles_code_dirty = True
+        ad_state.code_cursor = new_code.byte_length()
+        _ = self.sync_from_cycles_code(new_code)
+        return True
+
+
+def draw_live_audio_deck_step_grid(
+    mut ui: UiContext,
+    mut state: AudioDeckPanelState,
+    mut step_cache: AudioDeckStepGridCache,
+    rect: RectF,
+    theme: StudioTheme,
+) -> Bool:
+    """Renders real `CyclesEventTrigger` onset steps in Tab 0 of `PANEL_AUDIO_DECK` (replacing the
+    hardcoded `(si + li) % 2 == 0` checkerboard) and click-toggles steps back into `state.cycles_code`."""
+    if state.active_tab != AUDIO_TAB_CYCLES or rect.w < Float32(40.0) or rect.h < Float32(40.0):
+        return False
+    _ = step_cache.sync_from_cycles_code(state.cycles_code)
+    var pad = Float32(8.0)
+    var x0 = rect.x + pad
+    var w = max(Float32(120.0), rect.w - pad * Float32(2.0))
+    var hdr_h = Float32(24.0)
+    var inp_h = ui.theme.row_height + Float32(4.0)
+    var y = rect.y + pad + hdr_h + Float32(8.0) + inp_h + Float32(3.0) + Float32(15.0)
+
+    var n_lanes = max(1, min(4, len(state.track_names)))
+    var any_track_solo = False
+    for li in range(min(len(state.track_names), len(state.track_solo))):
+        if state.track_solo[li]:
+            any_track_solo = True
+            break
+    var lane_h = Float32(16.0)
+    var n_steps = step_cache.num_steps
+    var cur_step = Int(max(Float32(0.0), min(Float32(0.999), state.beat_phase)) * Float32(n_steps))
+    var lbl_w = Float32(28.0)
+    var btn_w = Float32(16.0)
+    var grid_x = x0 + lbl_w + btn_w * Float32(2.0) + Float32(10.0)
+    var grid_w = max(Float32(48.0), w - (grid_x - x0))
+    var step_gap = Float32(3.0)
+    var step_w = max(Float32(4.0), (grid_w - Float32(6.0) - step_gap * Float32(n_steps - 1)) / Float32(n_steps))
+
+    var mx = ui.mouse_x
+    var my = ui.mouse_y
+    var click = ui.mouse_pressed_l and (not ui._blocked_by_modal())
+    var toggled = False
+
+    for li in range(n_lanes):
+        var is_muted = state.track_muted[li] if li < len(state.track_muted) else False
+        var is_solo = state.track_solo[li] if li < len(state.track_solo) else False
+        var lane_audible = (not is_muted) and ((not any_track_solo) or is_solo)
+        ui.draw_list.add_rect(grid_x, y, grid_w, lane_h, theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        for si in range(n_steps):
+            var sx = grid_x + Float32(3.0) + Float32(si) * (step_w + step_gap)
+            var sy = y + Float32(3.0)
+            var sh = lane_h - Float32(6.0)
+            var has_onset = step_cache.is_step_active(li, si)
+            var is_playhead = si == cur_step
+            var hov = mx >= sx and mx <= sx + step_w and my >= y and my <= y + lane_h
+            if click and hov:
+                if step_cache.toggle_step_and_rewrite(li, si, state):
+                    has_onset = step_cache.is_step_active(li, si)
+                    toggled = True
+            var scol: UInt32
+            if is_playhead and has_onset:
+                scol = theme.accent_primary if lane_audible else theme.text_muted
+            elif has_onset:
+                scol = theme.accent_soft if lane_audible else theme.l3_raised
+            elif is_playhead:
+                scol = theme.l3_hover
+            elif hov:
+                scol = theme.l3_raised
+            else:
+                scol = theme.l2_card
+            ui.draw_list.add_rect(sx, sy, step_w, sh, scol, Float32(2.0))
+        y += lane_h + Float32(3.0)
+    return toggled
 
 
 def _studio_hierarchy_row(
@@ -1141,14 +1560,22 @@ def _emit_studio_modals(mut studio: FlintStudioState):
                     studio.push_toast(
                         "Co-op UDP host bound on :" + String(studio.coop_transport.local_port), 0, 2.5
                     )
-            if studio.ui_ctx.button("share_coop_join_btn", "Join 127.0.0.1:7777", 156.0, 26.0):
-                if not studio.coop_transport.bound:
-                    _ = studio.start_coop_udp(0, loopback_only=True)
-                studio.connect_coop_peer_ipv4(127, 0, 0, 1, 7777)
-                studio.push_toast("Co-op peer 127.0.0.1:7777 connected", 0, 2.5)
             if studio.ui_ctx.button("share_coop_undo_btn", "Local Peer Undo", 156.0, 26.0):
                 if studio.selective_undo_local_peer():
                     studio.push_toast("Reverted newest local co-op edit", 0, 2.0)
+            studio.ui_ctx.end_box()
+            studio.ui_ctx.begin_box("share_hub_coop_peer_row", FlexStyle.row(gap=8.0, pad=2.0))
+            var peer_buf = studio.coop_peer_input
+            _ = studio.ui_ctx.text_input("share_coop_peer_addr", peer_buf, Float32(316.0), "peer host:port (e.g. 127.0.0.1:7777)")
+            studio.coop_peer_input = peer_buf
+            if studio.ui_ctx.button("share_coop_join_btn", "Connect Peer", 156.0, 26.0):
+                var peer_args = List[String](capacity=2)
+                peer_args.append("--coop-peer")
+                peer_args.append(String(studio.coop_peer_input.strip()))
+                if studio.configure_coop_from_args(peer_args):
+                    studio.push_toast("Co-op peer " + studio.coop_peer_input + " connected", 0, 2.5)
+                else:
+                    studio.push_toast("Invalid peer address (use a.b.c.d:port): " + studio.coop_peer_input, 1, 2.8)
             studio.ui_ctx.end_box()
             var lut_info = "Stylized Post LUT: " + studio.stylized_lookdev.lut_preset + " (flags=" + String(Int(studio.stylized_lookdev.flags)) + ")"
             studio.ui_ctx.label(lut_info, studio.studio_theme.accent_primary)
@@ -1623,6 +2050,8 @@ def emit_studio_ui_draw_list(
         studio.app.insert_resource(BrushToolState())
     if not studio.app.resources.has[AudioDeckPanelState]():
         studio.app.insert_resource(AudioDeckPanelState())
+    if not studio.app.resources.has[AudioDeckStepGridCache]():
+        studio.app.insert_resource(AudioDeckStepGridCache())
     if not studio.app.resources.has[GraphInspectorState]():
         studio.app.insert_resource(GraphInspectorState())
     if not studio.app.resources.has[FlookDrawerState]():
@@ -1916,26 +2345,9 @@ def emit_studio_ui_draw_list(
     elif vhud_act.kind == VHUD_ACT_TOGGLE_ORTHO:
         studio.toggle_ortho_camera()
 
-    # Sync & render panel-scoped offscreen viewport targets, harvest/route per-pane picks,
-    # composite bound offscreen textures via `add_image`, and render Quad-View / PiP dividers when active.
+    # Harvest per-pane picks and composite pre-rendered offscreen viewport panes via `add_image`
+    # (multi-pane rendering happens strictly pre-UI in `render_viewport_panes_pre_ui`, NEVER mid-UI-emit!).
     _ = studio.harvest_routed_pane_picks()
-    if (
-        (studio.viewport_ctrl.quad_view.enabled or (studio.viewport_ctrl.quad_view.pip_enabled and studio.viewport_ctrl.quad_view.pip_pane.active))
-        and not overlay_blocked
-        and not brush_active
-        and studio.ui_ctx.mouse_pressed_l
-        and vp.contains(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y)
-        and not studio.viewport_hud.contains_point(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y)
-    ):
-        var routed_preview = studio.route_viewport_pick(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y)
-        if routed_preview[0] > 0:
-            _ = studio.dispatch_routed_viewport_pick(
-                studio.ui_ctx.mouse_x,
-                studio.ui_ctx.mouse_y,
-                additive=studio.ui_ctx.key_shift and not studio.ui_ctx.key_ctrl,
-                toggle=studio.ui_ctx.key_ctrl,
-            )
-    _ = studio.render_offscreen_viewport_panes()
     _ = studio.viewport_ctrl.composite_bound_panes(studio.ui_ctx.draw_list)
     var q_border = studio.ui_ctx.studio_theme.border_control
     var q_text = studio.ui_ctx.studio_theme.text_primary
@@ -3819,6 +4231,7 @@ def emit_studio_ui_draw_list(
     if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_AUDIO_DECK):
         var ad_info = studio.dock.find_panel(PANEL_AUDIO_DECK)
         var ad_ptr = studio.app.resources.get_ptr_mut[AudioDeckPanelState]()
+        var sg_ptr = studio.app.resources.get_ptr_mut[AudioDeckStepGridCache]()
         var ad_toast = String("")
         var ad_foley_mat = -1
         if ad_ptr:
@@ -3829,8 +4242,20 @@ def emit_studio_ui_draw_list(
                 ad_info[3],
                 studio.studio_theme,
             )
+            if sg_ptr:
+                if draw_live_audio_deck_step_grid(
+                    studio.ui_ctx,
+                    ad_state,
+                    sg_ptr.value()[unsafe_offset=0],
+                    ad_info[3],
+                    studio.studio_theme,
+                ):
+                    ad_act.kind = AUDIO_ACT_EVAL_CYCLES
+                    ad_act.cycles_code = ad_state.cycles_code
             if ad_act.kind == AUDIO_ACT_EVAL_CYCLES:
                 var ev_res = ad_state.eval_and_analyze_cycles(ad_act.cycles_code)
+                if sg_ptr:
+                    _ = sg_ptr.value()[unsafe_offset=0].sync_from_cycles_code(ad_state.cycles_code)
                 if ev_res[0]:
                     ad_toast = "Cycles hot-swapped (" + String(ad_state.track_count) + " track)"
                 else:
@@ -3906,14 +4331,17 @@ def emit_studio_ui_draw_list(
         var tweaked_owner_node = -1
         var tweaked_mode = -1
         var reeval_toast = String("")
+        var pending_wr_apply = False
+        var pending_wr_eval = WorldRecipeOutput()
         if gi_ptr:
             ref gi_state = gi_ptr.value()[unsafe_offset=0]
-            # Auto-populate live Shader IR / BehaviorTree / WorldRecipe tabs on demand without overwriting active tweaks
-            if gi_state.mode == GRAPH_MODE_SHADER_IR and (not gi_state.has_cached_shader_ir or len(gi_state.nodes) == 0):
-                var sh_name = studio.active_shader_name if studio.active_shader_name.byte_length() > 0 else String("studio_pbr")
-                var sh = SurfaceShader(sh_name, _ui_default_pbr_shader_eval, shading_model=SURFACE_SHADING_PBR_STANDARD)
-                var sh_ir = sh.compile_ir()
-                gi_state.load_shader_ir(sh_ir)
+            # Auto-populate & live-sync Shader IR whenever selected entity changes (`selected_entity_id != bound_entity_id`)
+            if gi_state.mode == GRAPH_MODE_SHADER_IR and (
+                not gi_state.has_cached_shader_ir
+                or len(gi_state.nodes) == 0
+                or studio.selected_entity_id != gi_state.bound_entity_id
+            ):
+                _ = sync_graph_inspector_entity_shader_ir(studio, gi_state)
             elif gi_state.mode == GRAPH_MODE_BEHAVIOR_TREE and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
                 var sel_ent = studio.resolve_entity(studio.selected_entity_id)
                 if sel_ent.valid():
@@ -3953,18 +4381,19 @@ def emit_studio_ui_draw_list(
                 tweaked_owner_node = gi_state.params[gi_act.param_index].owner_node_id
                 tweaked_mode = gi_state.mode
             elif gi_act.kind == GRAPH_ACT_REEVAL_RECIPE and gi_state.has_cached_world_recipe:
-                var wr_eval = gi_state.cached_world_recipe.evaluate()
+                pending_wr_eval = gi_state.cached_world_recipe.evaluate()
                 var wr_copy = gi_state.cached_world_recipe.copy()
                 gi_state.load_world_recipe(wr_copy)
-                reeval_toast = (
-                    "Re-evaluated WorldRecipe ("
-                    + String(len(gi_state.cached_world_recipe.nodes))
-                    + " nodes, "
-                    + String(wr_eval.terrain_mesh.triangle_count() + wr_eval.settlement_mesh.triangle_count())
-                    + " tris, "
-                    + String(len(wr_eval.ecology_result.plants))
-                    + " plants)"
-                )
+                pending_wr_apply = True
+        if pending_wr_apply:
+            var app_res = apply_world_recipe_eval_to_studio(studio, pending_wr_eval)
+            reeval_toast = (
+                "Applied WorldRecipe ("
+                + String(app_res[0] + app_res[1])
+                + " tris, "
+                + String(app_res[2])
+                + " plants)"
+            )
         if tweaked_param_name.byte_length() > 0:
             _ = studio.pie_tweaks.number(tweaked_param_name, tweaked_param_val, Float32(-1000.0), Float32(1000.0))
             if tweaked_mode == GRAPH_MODE_SHADER_IR and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):

@@ -451,6 +451,42 @@ def solve_non_overlapping_callouts(
     return out^
 
 
+def compute_assembly_aabb_framing(
+    assembly: ExplodedAssembly,
+    explode_t: Float32 = Float32(0.0),
+) -> Tuple[Vec3, Float32]:
+    """Computes assembly AABB center `(cx, cy, cz)` and bounding sphere radius `R` at `explode_t`
+    for arbitrary off-origin / non-unit-scale `.glb`, `.flscn`, and B-Rep assemblies."""
+    var has_v = False
+    var mn = Vec3(Float32(1.0e9), Float32(1.0e9), Float32(1.0e9))
+    var mx = Vec3(Float32(-1.0e9), Float32(-1.0e9), Float32(-1.0e9))
+    var max_st = assembly.max_stage()
+    for pi in range(len(assembly.parts)):
+        ref part = assembly.parts[pi]
+        var f = compute_stage_factor(explode_t, part.stage, max_st)
+        var shift = part.base_offset + part.explode_offset * f
+        var nv = len(part.mesh.positions) // 3
+        for vi in range(nv):
+            var px = part.mesh.positions[vi * 3] + shift.x
+            var py = part.mesh.positions[vi * 3 + 1] + shift.y
+            var pz = part.mesh.positions[vi * 3 + 2] + shift.z
+            has_v = True
+            mn = Vec3(min(mn.x, px), min(mn.y, py), min(mn.z, pz))
+            mx = Vec3(max(mx.x, px), max(mx.y, py), max(mx.z, pz))
+    if not has_v:
+        return (Vec3(0.0, 0.0, 0.0), Float32(1.8))
+    var center = Vec3(
+        (mn.x + mx.x) * Float32(0.5),
+        (mn.y + mx.y) * Float32(0.5),
+        (mn.z + mx.z) * Float32(0.5),
+    )
+    var dx = (mx.x - mn.x) * Float32(0.5)
+    var dy = (mx.y - mn.y) * Float32(0.5)
+    var dz = (mx.z - mn.z) * Float32(0.5)
+    var radius = max(Float32(0.05), sqrt(dx * dx + dy * dy + dz * dz))
+    return (center, radius)
+
+
 def render_exploded_view(
     assembly: ExplodedAssembly,
     cfg: ExplodedRenderConfig,
@@ -469,7 +505,11 @@ def render_exploded_view(
     var cy = cos(yaw); var sy = sin(yaw)
     var cp = cos(pitch); var sp = sin(pitch)
 
-    var cam_dist = Float32(4.8)
+    var framing = compute_assembly_aabb_framing(assembly, cfg.explode_t)
+    var aabb_center = framing[0]
+    var aabb_radius = framing[1]
+    var cam_dist = max(Float32(0.5), aabb_radius * Float32(2.65))
+    var near_clip = max(Float32(0.01), aabb_radius * Float32(0.05))
     var focal = Float32(min(w, h)) * Float32(1.15)
     var cx = Float32(w) * Float32(0.5)
     var mid_y = Float32(h) * Float32(0.5)
@@ -494,13 +534,13 @@ def render_exploded_view(
             var f = compute_stage_factor(cfg.explode_t, part.stage, max_st)
             var shift = part.base_offset + part.explode_offset * f
 
-            # Record anchor projection once
-            var aw = part.anchor_local + shift
+            # Record anchor projection once (centered on assembly AABB)
+            var aw = part.anchor_local + shift - aabb_center
             var ax1 = aw.x * cy + aw.z * sy
             var az1 = -aw.x * sy + aw.z * cy
             var ay2 = aw.y * cp - az1 * sp
             var az2 = aw.y * sp + az1 * cp
-            var az_cam = max(Float32(0.3), cam_dist - az2)
+            var az_cam = max(near_clip, cam_dist - az2)
             l_names.append(part.name)
             l_notes.append(part.note)
             l_ax.append(Int(cx + ax1 * (focal / az_cam)))
@@ -520,11 +560,12 @@ def render_exploded_view(
                     part.mesh.positions[vi * 3 + 2] + shift.z,
                 )
                 wp.append(p)
-                var x1 = p.x * cy + p.z * sy
-                var z1 = -p.x * sy + p.z * cy
-                var y2 = p.y * cp - z1 * sp
-                var z2 = p.y * sp + z1 * cp
-                var zc = max(Float32(0.3), cam_dist - z2)
+                var pc = p - aabb_center
+                var x1 = pc.x * cy + pc.z * sy
+                var z1 = -pc.x * sy + pc.z * cy
+                var y2 = pc.y * cp - z1 * sp
+                var z2 = pc.y * sp + z1 * cp
+                var zc = max(near_clip, cam_dist - z2)
                 var iz = focal / zc
                 sx.append(cx + x1 * iz)
                 sy_arr.append(mid_y - y2 * iz)
