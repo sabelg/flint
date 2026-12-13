@@ -1,6 +1,11 @@
 name: Direct wasm32 SDK
 on:
   workflow_dispatch:
+    inputs:
+      package_run:
+        description: 'Optional run ID from this branch to retest existing SDK and scene artifacts'
+        type: string
+        required: false
   push:
     branches: [main, tweak-panel, 'codex/wasm32-sdk-*']
     paths: &sources
@@ -20,9 +25,31 @@ on:
     paths: *sources
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  check-producer:
+    if: ${{ inputs.package_run != '' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Check the producer used the same branch, SDK and sketch sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCER: ${{ inputs.package_run }}
+        run: |
+          [[ "$PRODUCER" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRODUCER" > "$RUNNER_TEMP/producer.json"
+          sha=$(jq -er --arg repo "$GITHUB_REPOSITORY" --arg branch "$GITHUB_REF_NAME" '
+            select(.head_repository.full_name == $repo and .head_branch == $branch
+              and .path == ".github/workflows/wasm32-sdk.yml" and (.event == "push" or .event == "workflow_dispatch"))
+            | .head_sha' "$RUNNER_TEMP/producer.json")
+          git diff --exit-code "$sha" HEAD -- src tools examples pixi.lock docs/research/mojo-wasm/upstream-wasm32.patch
+
   scene:
+    if: ${{ inputs.package_run == '' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -54,6 +81,7 @@ jobs:
           if-no-files-found: error
 
   package:
+    if: ${{ inputs.package_run == '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -77,8 +105,8 @@ jobs:
           if-no-files-found: error
 
   verify:
-    needs: [package, scene]
-    if: ${{ !cancelled() && needs.scene.result == 'success' }}
+    needs: [package, scene, check-producer]
+    if: ${{ !cancelled() && (needs.scene.result == 'success' || needs.check-producer.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -92,12 +120,16 @@ jobs:
           python-version: '3.12'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.package_run || github.run_id }}
           name: sdk-${{ matrix.host }}
           path: packages
       - name: Install and compile a probe before installing the reference toolchain
         run: python3 tools/wasm32_sdk.py install packages/*-${{ matrix.host }}.tar.gz --prefix "$RUNNER_TEMP/Flint SDK"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.package_run || github.run_id }}
           name: plate-gate-scene
           path: captured
       - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659
@@ -121,7 +153,12 @@ jobs:
           pixi exec --spec 'llvm-tools=20.1.8' -- bash -ec '
             export FLINT_WASM_LLC="$(command -v llc)" FLINT_WASM_OPT="$(command -v opt)"
             test -x "$FLINT_WASM_LLC"
-            python3 docs/research/mojo-wasm/verify_callback.py build/compare --scene-page captured/plate-gate.html'
+            display=()
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              export LIBGL_ALWAYS_SOFTWARE=1
+              display=(xvfb-run -a)
+            fi
+            "${display[@]}" python3 docs/research/mojo-wasm/verify_callback.py build/compare --scene-page captured/plate-gate.html'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: browser-parity-${{ matrix.host }}
