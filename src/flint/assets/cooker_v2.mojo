@@ -39,6 +39,7 @@ from flint.assets.bc_compress import (
     encode_bc7_rgba,
 )
 from flint.anim.flrig import FrigJointDef, FrigRigDef, load_flrig_bytes, save_flrig_bytes
+from flint.assets.asset_ref import AssetRef
 from flint.assets.flmat import FlmatAsset
 from flint.assets.flpk_v3 import (
     ASSET_KIND_AUDIO,
@@ -198,8 +199,86 @@ def sha256_bytes(data: List[UInt8]) -> Array[UInt32, 8]:
     return h^
 
 
-def compute_cook_cache_key(source_bytes: List[UInt8], meta: AssetMeta) -> String:
-    """Computes content-addressed `SHA-256` + `CRC64` cache key over `(COOKER_V2_VERSION, meta, source_bytes)`."""
+def canonicalize_asset_rel_path(path: String) -> String:
+    """Canonicalizes an asset path by converting `\\` -> `/`, removing `.` and duplicate `/`,
+    and collapsing `..` segments cleanly without escaping root."""
+    if path.byte_length() == 0:
+        return String()
+    var raw = path.as_bytes()
+    var n = len(raw)
+    var segs = List[String]()
+    var start = 0
+    for i in range(n + 1):
+        var is_sep = (i == n) or (raw[i] == 47) or (raw[i] == 92)
+        if not is_sep:
+            continue
+        if i > start:
+            var seg_bytes = List[UInt8](capacity=i - start)
+            for k in range(start, i):
+                seg_bytes.append(raw[k])
+            var seg = String(unsafe_from_utf8=seg_bytes)
+            if seg == ".":
+                pass
+            elif seg == "..":
+                if len(segs) > 0:
+                    _ = segs.pop()
+            else:
+                segs.append(seg^)
+        start = i + 1
+    var out = String()
+    for i in range(len(segs)):
+        if i > 0:
+            out += "/"
+        out += segs[i]
+    return out^
+
+
+def _append_gltf_external_deps_to_hash(
+    source_bytes: List[UInt8],
+    full_path: String,
+    mut pre: List[UInt8],
+):
+    """Folds external `.bin` and image URI payloads referenced by a loose `.gltf` into the DDC hash preimage."""
+    if full_path.byte_length() == 0 or not full_path.endswith(".gltf"):
+        return
+    var doc = parse_json(source_bytes)
+    if not doc.valid or doc.root < 0:
+        return
+    var base_dir = parent_directory(full_path)
+    var uris = List[String]()
+    var buffers = doc.object_get(doc.root, "buffers")
+    for i in range(doc.array_size(buffers)):
+        var uri = doc.text(doc.object_get(doc.at(buffers, i), "uri"))
+        if uri.byte_length() > 0 and not uri.startswith("data:") and not uri.startswith("http"):
+            uris.append(uri^)
+    var images = doc.object_get(doc.root, "images")
+    for i in range(doc.array_size(images)):
+        var uri = doc.text(doc.object_get(doc.at(images, i), "uri"))
+        if uri.byte_length() > 0 and not uri.startswith("data:") and not uri.startswith("http"):
+            uris.append(uri^)
+    for ui in range(len(uris)):
+        var c_uri = canonicalize_asset_rel_path(uris[ui])
+        if c_uri.byte_length() == 0:
+            continue
+        var dep_path = (base_dir + "/" + c_uri) if (base_dir.byte_length() > 0 and base_dir != ".") else c_uri
+        var dep_bytes = read_bytes(dep_path)
+        for b in c_uri.as_bytes():
+            pre.append(b)
+        pre.append(UInt8(0))
+        var dlen = UInt64(len(dep_bytes))
+        for s in range(8):
+            pre.append(UInt8((dlen >> UInt64(s * 8)) & 0xFF))
+        for b in dep_bytes:
+            pre.append(b)
+
+
+def compute_cook_cache_key(
+    source_bytes: List[UInt8],
+    meta: AssetMeta,
+    full_path: String = "",
+) -> String:
+    """Computes content-addressed `SHA-256` + `CRC64` cache key over `(COOKER_V2_VERSION, meta, source_bytes)`
+    plus any external `.bin`/image URIs referenced by loose `.gltf` files (#068)."""
     var pre = List[UInt8](capacity=32 + len(source_bytes))
     var v = COOKER_V2_VERSION
     for s in range(4):
@@ -209,6 +288,7 @@ def compute_cook_cache_key(source_bytes: List[UInt8], meta: AssetMeta) -> String
         pre.append(UInt8((sh >> UInt64(s * 8)) & 0xFF))
     for b in source_bytes:
         pre.append(b)
+    _append_gltf_external_deps_to_hash(source_bytes, full_path, pre)
     var crc = crc64_ecma(pre)
     var digest = sha256_bytes(pre)
     var hex = "0123456789abcdef".as_bytes()
@@ -430,6 +510,56 @@ def encode_flmat_materials_chunk(
     return out^
 
 
+def decode_flmat_materials_chunk(raw: List[UInt8]) -> List[FlmatAsset]:
+    """Decodes a cooked `SUB_ID_FLMAT_MATERIALS` (`23`) JSON chunk into `List[FlmatAsset]`."""
+    var out = List[FlmatAsset]()
+    if len(raw) == 0:
+        return out^
+    var doc = parse_json(raw)
+    if not doc.valid or doc.root < 0:
+        return out^
+    var mats = doc.object_get(doc.root, "materials")
+    var n = doc.array_size(mats)
+    for i in range(n):
+        var mn = doc.at(mats, i)
+        var fm = FlmatAsset()
+        fm.name = doc.text(doc.object_get(mn, "name"), "material_" + String(i))
+        var bc = doc.object_get(mn, "base_color")
+        if doc.array_size(bc) >= 3:
+            fm.base_color = Vec3(
+                Float32(doc.number(doc.at(bc, 0), 1.0)),
+                Float32(doc.number(doc.at(bc, 1), 1.0)),
+                Float32(doc.number(doc.at(bc, 2), 1.0)),
+            )
+            if doc.array_size(bc) >= 4:
+                fm.opacity = Float32(doc.number(doc.at(bc, 3), 1.0))
+        fm.roughness = Float32(doc.number(doc.object_get(mn, "roughness"), 0.5))
+        fm.metallic = Float32(doc.number(doc.object_get(mn, "metallic"), 0.0))
+        var em = doc.object_get(mn, "emissive")
+        if doc.array_size(em) >= 3:
+            fm.emissive = Vec3(
+                Float32(doc.number(doc.at(em, 0), 0.0)),
+                Float32(doc.number(doc.at(em, 1), 0.0)),
+                Float32(doc.number(doc.at(em, 2), 0.0)),
+            )
+        fm.clearcoat = Float32(doc.number(doc.object_get(mn, "clearcoat"), 0.0))
+        fm.alpha_cutoff = Float32(doc.number(doc.object_get(mn, "alpha_cutoff"), 0.5))
+        var alb = doc.text(doc.object_get(mn, "albedo_tex"))
+        if alb.byte_length() > 0:
+            fm.albedo_tex = AssetRef.from_path(alb)
+        var nrm = doc.text(doc.object_get(mn, "normal_tex"))
+        if nrm.byte_length() > 0:
+            fm.normal_tex = AssetRef.from_path(nrm)
+        var orm = doc.text(doc.object_get(mn, "orm_tex"))
+        if orm.byte_length() > 0:
+            fm.orm_tex = AssetRef.from_path(orm)
+        var emt = doc.text(doc.object_get(mn, "emissive_tex"))
+        if emt.byte_length() > 0:
+            fm.emissive_tex = AssetRef.from_path(emt)
+        out.append(fm^)
+    return out^
+
+
 def _load_bundle_from_cache(cache_path: String, expected_rel_path: String = "") -> CookedAssetBundle:
     var b = CookedAssetBundle()
     var raw = read_bytes(cache_path)
@@ -560,18 +690,35 @@ def cook_native_model_bundle(
             FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_FLMAT_MATERIALS, ASSET_KIND_RAW, flmat_chunk^, comp_mode)
         )
 
-    # Emit embedded textures (e.g., extracted from `.usdz` archives) as cooked sub-chunks
+    # Transcode embedded textures (e.g., extracted from `.usdz` archives) through `cook_png_texture_bundle`
+    # so `SUB_ID_EMBEDDED_TEX_BASE + ti` carries cooked mip/BC7-ready texture slabs instead of raw PNG bytes (#071).
     var max_embed_tex = min(len(model.textures), 32)
     for ti in range(max_embed_tex):
         ref tex = model.textures[ti]
         if len(tex.encoded) > 0:
+            var tex_rel = rel_path + "#embedded_tex_" + String(ti) + ".png"
+            var tex_meta = AssetMeta()
+            tex_meta.uuid = AssetUuid.from_path(tex_rel)
+            tex_meta.asset_kind = ASSET_KIND_TEXTURE
+            tex_meta.source_path = tex_rel
+            tex_meta.srgb = True
+            tex_meta.generate_mips = True
+            tex_meta.tail_first_mip = 0  # Pack entire BC7/BC5 mip chain into single self-contained slab
+            tex_meta.max_tex_dim = max(256, meta.max_tex_dim)
+            tex_meta.compress_lz4 = meta.compress_lz4
+            var cooked_tex = cook_png_texture_bundle(tex.encoded, tex_meta, tex_rel)
+            var payload = (
+                cooked_tex.chunks[0].raw_payload.copy()
+                if (cooked_tex.valid and len(cooked_tex.chunks) > 0)
+                else tex.encoded.copy()
+            )
             bundle.chunks.append(
                 FlpkBuildChunk(
                     meta.uuid,
                     rel_path,
                     SUB_ID_EMBEDDED_TEX_BASE + UInt16(ti),
                     ASSET_KIND_TEXTURE,
-                    tex.encoded.copy(),
+                    payload^,
                     comp_mode,
                 )
             )
@@ -1128,7 +1275,7 @@ def _cook_worker_body(ctx_addr: Int, task_idx: Int):
     var meta = load_or_init_flmeta(slot.full_path, slot.rel_path, slot.default_kind, persist_if_missing=False)
     slot.source_hash = hash_list(src_bytes)
     slot.settings_hash = meta.settings_hash()
-    var key = compute_cook_cache_key(src_bytes, meta)
+    var key = compute_cook_cache_key(src_bytes, meta, slot.full_path)
     var cache_file = slot.cache_dir + "/" + key + ".flcook"
     if not slot.force_recook:
         var cached = _load_bundle_from_cache(cache_file, slot.rel_path)
@@ -1634,25 +1781,22 @@ def cook_workspace(
 
 
 def _dep_join_rel(base_rel: String, target_ref: String) -> String:
-    """Resolves a relative reference inside `base_rel`'s directory into a clean normalized path."""
+    """Resolves a relative reference inside `base_rel`'s directory into a canonical path
+    (collapsing `./`, `..`, backslashes, and duplicate slashes)."""
     if target_ref.byte_length() == 0 or target_ref.startswith("data:") or target_ref.startswith("http"):
         return String()
-    var clean = target_ref
-    if clean.startswith("./"):
-        var stripped = String(clean[byte=2 : clean.byte_length()])
-        clean = stripped^
-    if clean.startswith("/"):
-        var stripped = String(clean[byte=1 : clean.byte_length()])
-        return stripped^
+    if target_ref.startswith("/"):
+        return canonicalize_asset_rel_path(target_ref)
+    var norm_base = canonicalize_asset_rel_path(base_rel)
     var slash = -1
-    var b = base_rel.as_bytes()
+    var b = norm_base.as_bytes()
     for i in range(len(b) - 1, -1, -1):
         if b[i] == 47:
             slash = i
             break
     if slash < 0:
-        return clean^
-    return String(base_rel[byte=0 : slash + 1]) + clean
+        return canonicalize_asset_rel_path(target_ref)
+    return canonicalize_asset_rel_path(String(norm_base[byte=0 : slash + 1]) + target_ref)
 
 
 def _looks_like_asset_ref(s: String) -> Bool:
@@ -1719,22 +1863,25 @@ struct AssetDepGraph(Copyable, Movable):
         lst.append(item)
 
     def add_edge(mut self, asset_rel: String, dep_rel: String):
-        """Records that `asset_rel` depends on `dep_rel`."""
-        if asset_rel.byte_length() == 0 or dep_rel.byte_length() == 0 or asset_rel == dep_rel:
+        """Records that canonical `asset_rel` depends on canonical `dep_rel`."""
+        var c_asset = canonicalize_asset_rel_path(asset_rel)
+        var c_dep = canonicalize_asset_rel_path(dep_rel)
+        if c_asset.byte_length() == 0 or c_dep.byte_length() == 0 or c_asset == c_dep:
             return
-        var fwd = self.edges.get(asset_rel)
+        var fwd = self.edges.get(c_asset)
         var flist = fwd.value().copy() if fwd else List[String]()
-        Self._append_unique(flist, dep_rel)
-        self.edges[asset_rel] = flist^
+        Self._append_unique(flist, c_dep)
+        self.edges[c_asset] = flist^
 
-        var rev = self.reverse_edges.get(dep_rel)
+        var rev = self.reverse_edges.get(c_dep)
         var rlist = rev.value().copy() if rev else List[String]()
-        Self._append_unique(rlist, asset_rel)
-        self.reverse_edges[dep_rel] = rlist^
+        Self._append_unique(rlist, c_asset)
+        self.reverse_edges[c_dep] = rlist^
 
     def clear_asset(mut self, asset_rel: String):
-        """Removes all outgoing dependency edges for `asset_rel` (keeping reverse edges consistent)."""
-        var old_opt = self.edges.get(asset_rel)
+        """Removes all outgoing dependency edges for canonical `asset_rel` (keeping reverse edges consistent)."""
+        var c_asset = canonicalize_asset_rel_path(asset_rel)
+        var old_opt = self.edges.get(c_asset)
         if not old_opt:
             return
         var old_deps = old_opt.value().copy()
@@ -1745,23 +1892,25 @@ struct AssetDepGraph(Copyable, Movable):
                 var rl = rev_opt.value().copy()
                 var i = len(rl) - 1
                 while i >= 0:
-                    if rl[i] == asset_rel:
+                    if rl[i] == c_asset:
                         _ = rl.pop(i)
                     i -= 1
                 self.reverse_edges[dep] = rl^
-        self.edges[asset_rel] = List[String]()
+        self.edges[c_asset] = List[String]()
 
     def dependencies_of(self, asset_rel: String) -> List[String]:
-        var hit = self.edges.get(asset_rel)
+        var c_asset = canonicalize_asset_rel_path(asset_rel)
+        var hit = self.edges.get(c_asset)
         return hit.value().copy() if hit else List[String]()
 
     def dependents_of(self, dep_rel: String) -> List[String]:
-        """BFS transitive closure of all assets affected when `dep_rel` changes."""
+        """BFS transitive closure of all assets affected when canonical `dep_rel` changes."""
+        var c_dep = canonicalize_asset_rel_path(dep_rel)
         var visited = Dict[String, Bool]()
         var queue = List[String]()
         var out = List[String]()
-        visited[dep_rel] = True
-        queue.append(dep_rel)
+        visited[c_dep] = True
+        queue.append(c_dep)
         var head = 0
         while head < len(queue):
             var cur = queue[head]
@@ -1929,7 +2078,7 @@ def lookup_or_cook_ddc(
 ) -> Tuple[CookedAssetBundle, Bool]:
     """Shared `.flcook` Derived Data Cache (DDC) lookup/store for both `cook_workspace` and
     `AssetServer` loose-loading. Returns `(bundle, was_cache_hit)`."""
-    var key = compute_cook_cache_key(source_bytes, meta)
+    var key = compute_cook_cache_key(source_bytes, meta, full_path)
     var effective_key = (key + "_nrm") if force_normal else key
     var cache_file = (cache_dir + "/" + effective_key + ".flcook") if cache_dir.byte_length() > 0 else String()
     if cache_file.byte_length() > 0:

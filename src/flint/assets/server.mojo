@@ -21,14 +21,19 @@ from flint.ecs.world import comp_hash64
 from flint.assets.asset_ref import AssetRef, normalize_asset_rel_path
 from flint.assets.cooker_v2 import (
     AssetDepGraph,
+    CookedAssetBundle,
     DEFAULT_COOK_CACHE_DIR,
     DEFAULT_DEP_GRAPH_FILE,
+    SUB_ID_EMBEDDED_TEX_BASE,
+    SUB_ID_FLMAT_MATERIALS,
     cook_hdr_texture_bundle,
     cook_png_texture_bundle,
     cook_single_source_bytes,
     cook_ttf_font_bundle,
+    decode_flmat_materials_chunk,
     lookup_or_cook_ddc,
 )
+from flint.assets.flmat import FlmatAsset
 from flint.assets.flpk_v3 import (
     ASSET_KIND_AUDIO,
     CHUNK_COMP_NONE,
@@ -49,6 +54,7 @@ from flint.assets.flpk_v3 import (
     TEX_FMT_BC6H_UFLOAT,
     TEX_FMT_BC7_SRGB,
     TEX_FMT_BC7_UNORM,
+    AssetMeta,
     AssetPayload,
     AssetUuid,
     FlpkV3MappedArchive,
@@ -117,6 +123,9 @@ struct CookedMeshAsset(AssetPayload):
     var collider: Bvh8MeshCollider
     var resident_lod: Int
     var source_mount: Int
+    var materials: List[FlmatAsset]
+    var embedded_textures: List[CookedTextureAsset]
+    var embedded_texture_handles: List[Handle[CookedTextureAsset]]
 
     def __init__(out self):
         self.geom = AaaGeometryPool()
@@ -124,6 +133,9 @@ struct CookedMeshAsset(AssetPayload):
         self.collider = Bvh8MeshCollider()
         self.resident_lod = 0
         self.source_mount = -1
+        self.materials = List[FlmatAsset]()
+        self.embedded_textures = List[CookedTextureAsset]()
+        self.embedded_texture_handles = List[Handle[CookedTextureAsset]]()
 
     def __init__(out self, *, copy: Self):
         self.geom = clone_geometry_pool(copy.geom)
@@ -131,20 +143,27 @@ struct CookedMeshAsset(AssetPayload):
         self.collider = copy.collider.copy()
         self.resident_lod = copy.resident_lod
         self.source_mount = copy.source_mount
+        self.materials = copy.materials.copy()
+        self.embedded_textures = copy.embedded_textures.copy()
+        self.embedded_texture_handles = copy.embedded_texture_handles.copy()
 
     @staticmethod
     def asset_kind() -> UInt8:
         return ASSET_KIND_MESH
 
     def byte_footprint(self) -> Int:
+        var tex_bytes = 0
+        for ti in range(len(self.embedded_textures)):
+            tex_bytes += self.embedded_textures[ti].byte_footprint()
         return (
             (len(self.geom.vertex_words) + len(self.geom.index_words) + len(self.geom.meshlet_words)) * 4
             + len(self.collider.triangles) * 52
             + len(self.collider.nodes) * 256
+            + tex_bytes
         )
 
 
-struct CookedTextureAsset(AssetPayload):
+struct CookedTextureAsset(AssetPayload, Copyable):
     var width: Int
     var height: Int
     var mip_count: Int
@@ -163,6 +182,16 @@ struct CookedTextureAsset(AssetPayload):
         self.tex_format = TEX_FMT_BC7_SRGB
         self.mip_sizes = Array[UInt32, 16](fill=0)
         self.mips = List[List[UInt8]]()
+
+    def __init__(out self, *, copy: Self):
+        self.width = copy.width
+        self.height = copy.height
+        self.mip_count = copy.mip_count
+        self.tail_first_mip = copy.tail_first_mip
+        self.resident_min_mip = copy.resident_min_mip
+        self.tex_format = copy.tex_format
+        self.mip_sizes = copy.mip_sizes.copy()
+        self.mips = copy.mips.copy()
 
     @staticmethod
     def asset_kind() -> UInt8:
@@ -665,6 +694,61 @@ struct _AsyncJobSlot(Copyable, ImplicitlyCopyable, Movable):
     var inline_done: Bool
 
 
+def _decode_embedded_texture_payload(payload: List[UInt8]) -> Tuple[Bool, CookedTextureAsset]:
+    """Decodes a cooked `SUB_ID_EMBEDDED_TEX_BASE + i` texture tail slab (with legacy raw PNG/JPEG fallback)."""
+    var dec = decode_texture_tail_slab(payload)
+    if dec[0]:
+        var hdr = dec[1].copy()
+        var tex = CookedTextureAsset()
+        tex.width = Int(hdr.width)
+        tex.height = Int(hdr.height)
+        tex.mip_count = Int(hdr.mip_count)
+        tex.tail_first_mip = Int(hdr.tail_first_mip)
+        tex.resident_min_mip = Int(hdr.tail_first_mip)
+        tex.tex_format = hdr.tex_format
+        tex.mip_sizes = hdr.mip_sizes.copy()
+        tex.mips = dec[2].copy()
+        return (True, tex^)
+    # Legacy raw PNG/JPEG embedded texture fallback: transcode on the fly
+    var tmeta = AssetMeta()
+    tmeta.asset_kind = ASSET_KIND_TEXTURE
+    tmeta.generate_mips = True
+    tmeta.tail_first_mip = 0
+    var cooked = cook_png_texture_bundle(payload, tmeta, "embedded.png")
+    if cooked.valid and len(cooked.chunks) > 0:
+        var dec2 = decode_texture_tail_slab(cooked.chunks[0].raw_payload)
+        if dec2[0]:
+            var hdr = dec2[1].copy()
+            var tex = CookedTextureAsset()
+            tex.width = Int(hdr.width)
+            tex.height = Int(hdr.height)
+            tex.mip_count = Int(hdr.mip_count)
+            tex.tail_first_mip = Int(hdr.tail_first_mip)
+            tex.resident_min_mip = Int(hdr.tail_first_mip)
+            tex.tex_format = hdr.tex_format
+            tex.mip_sizes = hdr.mip_sizes.copy()
+            tex.mips = dec2[2].copy()
+            return (True, tex^)
+    return (False, CookedTextureAsset())
+
+
+def _apply_mesh_bundle_subchunks(mut asset: CookedMeshAsset, b: CookedAssetBundle):
+    """Decodes BVH8 collider, cooked `SUB_ID_FLMAT_MATERIALS` (`23`), and cooked
+    `SUB_ID_EMBEDDED_TEX_BASE` (`32+`) sub-chunks from `b` onto `asset` (#071)."""
+    for ci in range(1, len(b.chunks)):
+        var sid = b.chunks[ci].sub_id
+        if sid == SUB_ID_BVH8_COLLIDER:
+            var cdec = decode_bvh8_collider_slab(b.chunks[ci].raw_payload)
+            asset.has_collider = cdec[0]
+            asset.collider = cdec[1].copy()
+        elif sid == SUB_ID_FLMAT_MATERIALS:
+            asset.materials = decode_flmat_materials_chunk(b.chunks[ci].raw_payload)
+        elif sid >= SUB_ID_EMBEDDED_TEX_BASE and sid < SUB_ID_EMBEDDED_TEX_BASE + UInt16(32):
+            var tdec = _decode_embedded_texture_payload(b.chunks[ci].raw_payload)
+            if tdec[0]:
+                asset.embedded_textures.append(tdec[1].copy())
+
+
 def _mesh_async_job_worker(box_addr: Int, _chunk: Int):
     ref job = Pointer[_PendingMeshLoad, MutAnyOrigin](unsafe_from_address=box_addr)[unsafe_offset=0]
     if not job.has_source:
@@ -698,10 +782,7 @@ def _mesh_async_job_worker(box_addr: Int, _chunk: Int):
     if not dec[0]:
         job.ok = False
         return
-    if len(b.chunks) > 1 and b.chunks[1].sub_id == SUB_ID_BVH8_COLLIDER:
-        var cdec = decode_bvh8_collider_slab(b.chunks[1].raw_payload)
-        job.asset.has_collider = cdec[0]
-        job.asset.collider = cdec[1].copy()
+    _apply_mesh_bundle_subchunks(job.asset, b)
     job.ok = True
 
 
@@ -911,10 +992,7 @@ def _hot_reload_async_job_worker(box_addr: Int, _chunk: Int):
         if not dec[0]:
             job.ok = False
             return
-        if len(b.chunks) > 1 and b.chunks[1].sub_id == SUB_ID_BVH8_COLLIDER:
-            var cdec = decode_bvh8_collider_slab(b.chunks[1].raw_payload)
-            job.mesh_asset.has_collider = cdec[0]
-            job.mesh_asset.collider = cdec[1].copy()
+        _apply_mesh_bundle_subchunks(job.mesh_asset, b)
         job.ok = True
         return
 
@@ -1474,10 +1552,16 @@ struct AssetServer(Resource, Movable):
                     var asset = CookedMeshAsset()
                     var dec = decode_cooked_mesh_slab_into(b.chunks[0].raw_payload, asset.geom)
                     if dec[0]:
-                        if len(b.chunks) > 1 and b.chunks[1].sub_id == SUB_ID_BVH8_COLLIDER:
-                            var cdec = decode_bvh8_collider_slab(b.chunks[1].raw_payload)
-                            asset.has_collider = cdec[0]
-                            asset.collider = cdec[1].copy()
+                        _apply_mesh_bundle_subchunks(asset, b)
+                        for ti in range(len(asset.embedded_textures)):
+                            var tpath = clean_rel + "#embedded_tex_" + String(ti)
+                            var h_t = self.textures.insert(
+                                asset.embedded_textures[ti].copy(),
+                                AssetUuid.from_path(tpath),
+                                tpath,
+                                self.current_tick,
+                            )
+                            asset.embedded_texture_handles.append(h_t)
                         return self.meshes.insert(asset^, meta.uuid, clean_rel, self.current_tick)
         return Handle[CookedMeshAsset]()
 
@@ -1778,6 +1862,32 @@ struct AssetServer(Resource, Movable):
                 if cdec[0]:
                     asset.has_collider = True
                     asset.collider = cdec[1].copy()
+
+        # Materialize cooked USD/FBX/GLB `.flmat` materials (`SUB_ID_FLMAT_MATERIALS = 23`)
+        var mat_loc = self._find_in_mounts_by_uuid(entry.uuid, SUB_ID_FLMAT_MATERIALS)
+        if mat_loc[0] >= 0:
+            var mpay = self.mounts[mat_loc[0]].read_payload_by_toc(mat_loc[1], verify_crc=True)
+            if mpay[0]:
+                asset.materials = decode_flmat_materials_chunk(mpay[1])
+
+        # Materialize cooked embedded textures (`SUB_ID_EMBEDDED_TEX_BASE = 32..63`)
+        for ti in range(32):
+            var t_loc = self._find_in_mounts_by_uuid(entry.uuid, SUB_ID_EMBEDDED_TEX_BASE + UInt16(ti))
+            if t_loc[0] < 0:
+                break
+            var tpay = self.mounts[t_loc[0]].read_payload_by_toc(t_loc[1], verify_crc=True)
+            if tpay[0]:
+                var tdec = _decode_embedded_texture_payload(tpay[1])
+                if tdec[0]:
+                    var tpath = rpath + "#embedded_tex_" + String(ti)
+                    var h_t = self.textures.insert(
+                        tdec[1].copy(),
+                        AssetUuid.from_path(tpath),
+                        tpath,
+                        self.current_tick,
+                    )
+                    asset.embedded_textures.append(tdec[1].copy())
+                    asset.embedded_texture_handles.append(h_t)
 
         return self.meshes.insert(asset^, entry.uuid, rpath, self.current_tick)
 

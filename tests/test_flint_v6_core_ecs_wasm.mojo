@@ -46,6 +46,7 @@ from flint.app.mod_sandbox import (
     MOD_CAP_UI,
     ModManifest,
     ModSandboxVm,
+    ModUiLabelCmd,
     TRAP_BOUNDS,
     TRAP_CAPABILITY_DENIED,
     TRAP_INT_OVERFLOW,
@@ -67,6 +68,12 @@ from flint.app.mod_sandbox import (
     sign_flmod_manifest_ed25519,
     verify_flmod_manifest,
     verify_flmod_manifest_ed25519,
+)
+from flint.app.game_runtime import (
+    GamePresentStateResource,
+    GameRuntimeConfig,
+    add_game_plugins,
+    emit_mod_ui_overlay_primitives,
 )
 from flint.app.settings import GameSettings, QUALITY_LOW, QUALITY_ULTRA
 from flint.app.window_plugin import WindowStateResource
@@ -111,7 +118,11 @@ from flint.core.schema import (
     POD_FIELD_INT,
     PodComponentSchema,
     PodFieldDesc,
+    SchemaTlvReader,
     SchemaTlvWriter,
+    decode_struct_tlv,
+    encode_struct_tlv,
+    reflect_type_tree,
 )
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.assets.meshlet import AaaGeometryPool
@@ -149,6 +160,7 @@ from flint.core.crash import (
     resolve_dwarf_line,
     symbolize_address_elf,
     symbolize_crash_backtrace,
+    symbolize_crash_log_file,
 )
 from flint.core.detmath import (
     CANONICAL_QNAN_F32_BITS,
@@ -202,6 +214,7 @@ from flint.core.jobs import JobPool, NO_JOB, run_parallel_ctx
 from flint.core.lz4 import address_of
 from flint.core.memory import (
     FLINT_HEAP_TIER_LARGE,
+    FLINT_HEAP_TIER_NONE,
     FLINT_HEAP_TIER_OFFSET,
     FLINT_HEAP_TIER_SLAB,
     FlintHeap,
@@ -238,15 +251,19 @@ from flint.ecs import (
     Entity,
     NULL_ENTITY,
     ParallelCommands,
+    QueryCache,
     QueryState,
     STORAGE_SPARSE,
     STORAGE_TABLE,
     World,
     comp_hash64,
+    for_each_cached_chunk,
     for_each_chunk,
+    par_for_each_cached_chunk,
     par_for_each_chunk,
 )
-from flint.core.math import Vec3
+from flint.core.math import Quat, Vec3
+from flint.render.plugin import RenderPluginStateResource
 from flint.assets.json import JsonDocument
 from flint.platform.os import make_dirs, read_bytes, remove_file, write_file_durable
 from flint.scene.scene import ComponentRegistry, Scene, SerializableComponent
@@ -2657,11 +2674,11 @@ def test_pillar10_v9_cutover_wasm_bridge_querycache_heap_schema_origin() raises:
     assert_equal(heap.tier_of(a_slab.ptr), FLINT_HEAP_TIER_SLAB)
     assert_equal(heap.tier_of(a_off.ptr), FLINT_HEAP_TIER_OFFSET)
     assert_equal(heap.tier_of(a_lrg.ptr), FLINT_HEAP_TIER_LARGE)
-    assert_true(heap.live_bytes >= 17 * 1024 * 1024 + 512 * 1024 + 512)
+    assert_true(heap.live_bytes() >= 17 * 1024 * 1024 + 512 * 1024 + 512)
     assert_true(heap.free_alloc(a_slab))
     assert_true(heap.free_alloc(a_off))
     assert_true(heap.free_alloc(a_lrg))
-    assert_equal(heap.live_bytes, 0)
+    assert_equal(heap.live_bytes(), 0)
 
     # 5. (#023/#030) flint.core.schema TLV + UnknownFieldBag + (version, min_reader_version) headers
     # 5a. World.snapshot_blob / restore_blob preserves unknown TLV fields
@@ -3057,6 +3074,204 @@ def test_pillar11_v10_parametric_detmath_dwarf_profiler_clock_sandbox() raises:
     print("  [PASS] (11) Round 6 v10: parametric detmath F64 SIMD, daffine_inverse/dtransform_normal, stable_order_f64_into, DWARF .debug_line, 1Hz RSS/FrameTime/flight-recorder, NetConfig clock pacing, require_pod_schema=True, unload_all origin")
 
 
+@fieldwise_init
+struct _V11cReflectedSave(Copyable, Movable):
+    var level: Int
+    var health: Float32
+    var timestamp: Float64
+    var active: Bool
+    var hero_name: String
+    var pos: Vec3
+    var rot: Quat
+    var flags: UInt32
+
+
+@fieldwise_init
+struct _V11cHeapWorkerCtx(Copyable, ImplicitlyCopyable, Movable):
+    var heap_ptr: Int
+    var ok_ptr: Int
+
+
+def _v11c_heap_mt_worker(ctx_addr: Int, idx: Int):
+    ref c = Pointer[_V11cHeapWorkerCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref heap = Pointer[FlintHeap, ImmutAnyOrigin](unsafe_from_address=c.heap_ptr)[unsafe_offset=0]
+    var p1 = heap.alloc(256 + (idx & 7) * 64, MEM_MESH)
+    var p2 = heap.alloc(300 * 1024, MEM_MESH)
+    var ok = (
+        p1 != 0
+        and p2 != 0
+        and heap.tier_of(p1) == FLINT_HEAP_TIER_SLAB
+        and heap.tier_of(p2) == FLINT_HEAP_TIER_OFFSET
+    )
+    var f1 = heap.free(p1)
+    var f2 = heap.free(p2)
+    Pointer[Int, MutAnyOrigin](unsafe_from_address=c.ok_ptr)[unsafe_offset=idx] = 1 if (ok and f1 and f2) else 0
+
+
+def test_pillar12_v11c_ecs_heap_schema_crash_modhost() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#019) Cached ECS for_each_cached_chunk, QueryCache re-export & fast query_entities
+    var w = World()
+    var ta = w.register_component[CompA]()
+    var tb = w.register_component[CompB]()
+    var tc = w.register_component[CompC]()
+    var qc_ref = QueryCache()
+    assert_equal(qc_ref.entry_count(), 0)
+    for i in range(40):
+        var e = w.spawn_empty()
+        _ = w.insert[CompA](e, CompA(Float32(i + 1)))
+        if i % 2 == 0:
+            _ = w.insert[CompB](e, CompB(Float32(10.0)))
+        if i % 4 == 0:
+            _ = w.insert[CompC](e, CompC(Float32(1.0)))
+    var req_ab = List[Int]()
+    req_ab.append(ta); req_ab.append(tb)
+    var ex_c = ComponentBitSet().with_bit(tc)
+    var sum1 = Float64(0.0)
+    def _accum_ab(view: ChunkView) capturing:
+        var pa = view.col_ptr_const[CompA](0)
+        for r in range(view.len()):
+            sum1 += Float64(pa[unsafe_offset=r].v)
+    var vis1 = for_each_cached_chunk[_accum_ab](w, req_ab, ex_c)
+    assert_equal(vis1, 10)  # even i in [0..39] with i%4 != 0 -> 10 entities
+    assert_equal(w.query_cache.misses, 1)
+    assert_equal(w.query_cache.hits, 0)
+    var vis2 = for_each_cached_chunk[_accum_ab](w, req_ab, ex_c)
+    assert_equal(vis2, 10)
+    assert_equal(w.query_cache.hits, 1)
+    assert_true(sum1 > 100.0)
+
+    # Fast query_entities via comp_to_archetypes inverted index matches exact count
+    var with_ab = ComponentBitSet().with_bit(ta).with_bit(tb)
+    var qe = w.query_entities(with_ab, ex_c)
+    assert_equal(len(qe), 10)
+    var qe_all = w.query_entities(with_ab)
+    assert_equal(len(qe_all), 20)
+
+    # 2. (#020) Thread-safe single-charged FlintHeap (16B inline header, zero Dict, zero double-charge)
+    _ = memory_install()
+    var assets_before = mem_live(MEM_ASSETS)
+    var mesh_before = mem_live(MEM_MESH)
+    var heap = FlintHeap(default_tag=MEM_ASSETS)
+    var h_off = heap.alloc_tagged(512 * 1024, MEM_MESH)
+    assert_true(h_off.ok() and h_off.tier == FLINT_HEAP_TIER_OFFSET)
+    # Single-charged: MEM_ASSETS was NOT charged 64 MiB for medium arena!
+    assert_equal(mem_live(MEM_ASSETS), assets_before)
+    assert_equal(mem_live(MEM_MESH) - mesh_before, h_off.bytes)
+    var h_lrg = heap.alloc_tagged(17 * 1024 * 1024, MEM_MESH)
+    assert_true(h_lrg.ok() and h_lrg.tier == FLINT_HEAP_TIER_LARGE)
+    assert_equal(mem_live(MEM_MESH) - mesh_before, h_off.bytes + h_lrg.bytes)
+    assert_equal(heap.tier_of(h_off.ptr), FLINT_HEAP_TIER_OFFSET)
+    assert_equal(heap.tier_of(h_lrg.ptr), FLINT_HEAP_TIER_LARGE)
+    assert_true(heap.free_alloc(h_off))
+    assert_false(heap.free_alloc(h_off))  # double-free cleanly rejected
+    assert_equal(heap.tier_of(h_off.ptr), FLINT_HEAP_TIER_NONE)
+    assert_true(heap.free_alloc(h_lrg))
+    assert_equal(mem_live(MEM_MESH), mesh_before)
+    assert_equal(heap.live_bytes(), 0)
+
+    # Multi-threaded concurrent FlintHeap stress across JobPool
+    var hpool = JobPool()
+    assert_true(hpool.allocate() and hpool.start(4))
+    var n_mt = 16
+    var mt_ok = List[Int](length=n_mt, fill=0)
+    var mt_ctx = _V11cHeapWorkerCtx(Int(Pointer(to=heap)), Int(mt_ok.unsafe_ptr()))
+    run_parallel_ctx(hpool, n_mt, mt_ctx, _v11c_heap_mt_worker)
+    hpool.stop()
+    for i in range(n_mt):
+        assert_equal(mt_ok[i], 1)
+    assert_equal(heap.live_bytes(), 0)
+
+    # Profiler wired onto FlintHeap + tls_scratch (no raw malloc/free)
+    var prof_p = "/tmp/flint_v11c_prof_" + String(pid) + ".json"
+    var pt = ProfileTimeline()
+    assert_true(pt.start(prof_p, overlay=True, async_flush=False))
+    pt.begin_frame()
+    pt.handle.record(ZONE_SIM, profile_ticks(), profile_ticks() + UInt64(100))
+    pt.end_frame()
+    pt.finish()
+    assert_equal(pt._heap.live_bytes(), 0)
+    assert_true(len(read_bytes(prof_p)) > 0)
+    _ = remove_file(prof_p)
+
+    # 3. (#023) SchemaTlv compile-time reflection (encode_struct_tlv / decode_struct_tlv)
+    var tt_refl = reflect_type_tree[_V11cReflectedSave](schema_version=2, min_reader_version=1)
+    assert_equal(len(tt_refl.fields), 8)
+    var orig_save = _V11cReflectedSave(
+        42, Float32(87.5), 123456.75, True, "Alder",
+        Vec3(Float32(1.5), Float32(-2.25), Float32(9.0)),
+        Quat(Float32(0.0), Float32(0.7071), Float32(0.0), Float32(0.7071)),
+        UInt32(0xCAFEBABE),
+    )
+    var extra_unk = UnknownFieldBag()
+    var fut_w = SchemaTlvWriter(2)
+    fut_w.write_string(schema_tag["v99_future_field"](), "preserved")
+    var unk_bag_src = SchemaTlvReader(fut_w.finish()).extract_unknown_fields()
+    var encoded_save = encode_struct_tlv(orig_save, schema_version=2, min_reader_version=1, extra_unknown=unk_bag_src)
+    var dec_save = _V11cReflectedSave(0, Float32(0.0), 0.0, False, "", Vec3(), Quat(), UInt32(0))
+    var unk_out = UnknownFieldBag()
+    var n_dec = decode_struct_tlv(encoded_save, dec_save, unk_out, reader_version=2)
+    assert_equal(n_dec, 8)
+    assert_equal(dec_save.level, 42)
+    assert_true(abs(dec_save.health - Float32(87.5)) < Float32(1e-5))
+    assert_true(abs(dec_save.timestamp - 123456.75) < 1e-9)
+    assert_true(dec_save.active)
+    assert_equal(dec_save.hero_name, "Alder")
+    assert_true(abs(dec_save.pos.x - Float32(1.5)) < Float32(1e-5) and abs(dec_save.pos.z - Float32(9.0)) < Float32(1e-5))
+    assert_true(abs(dec_save.rot.y - Float32(0.7071)) < Float32(1e-4))
+    assert_equal(dec_save.flags, UInt32(0xCAFEBABE))
+    assert_equal(unk_out.count(), 1)
+    _ = extra_unk
+
+    # 4. (#024) symbolize_crash_log_file with DWARF .debug_line + ELF64 .symtab
+    var elf_raw = _build_synthetic_elf64_with_dwarf_line("v11c_crash_fn", UInt64(0x401000), UInt64(0x80), "src/demo.mojo", 123)
+    var elf_path = "/tmp/flint_v11c_sym_" + String(pid) + ".elf"
+    var log_path = "/tmp/flint_v11c_crash_" + String(pid) + ".txt"
+    assert_true(write_file_durable(elf_path, elf_raw, sync=False))
+    var crash_txt = String(
+        "Flint crash report\nexecutable: " + elf_path + "\nbacktrace:\n  #0 0x401014\n  pc 0x401014\nmaps:\nend\n"
+    )
+    var crash_raw = List[UInt8](capacity=crash_txt.byte_length())
+    for b in crash_txt.as_bytes():
+        crash_raw.append(b)
+    assert_true(write_file_durable(log_path, crash_raw, sync=False))
+    var sym_out = symbolize_crash_log_file(log_path, elf_path)
+    assert_true(sym_out.find("v11c_crash_fn+0x14") >= 0)
+    assert_true(sym_out.find("at src/demo.mojo:123") >= 0)
+    _ = remove_file(elf_path)
+    _ = remove_file(log_path)
+
+    # 5. (#025) Live ModHostBridgePlugin in add_game_plugins + ModUiOverlayResource emission + ModSandboxVm caps
+    var gapp = EngineApp(AppConfig(title="v11c-game", headless=True, worker_threads=0))
+    add_game_plugins(gapp, GameRuntimeConfig(title="v11c-game", width=160, height=120, headless=True))
+    assert_true(gapp.resources.has[ModUiOverlayResource]())
+    ref mov = gapp.resources.get_ptr_mut[ModUiOverlayResource]().value()[unsafe_offset=0]
+    mov.labels.append(ModUiLabelCmd("HP: 100", Float32(16.0), Float32(20.0)))
+    var emitted = emit_mod_ui_overlay_primitives(gapp.resources)
+    assert_true(emitted >= 1)
+    assert_true(gapp.resources.get_ptr[RenderPluginStateResource]().value()[unsafe_offset=0].ui_draw_list.count() >= 1)
+    assert_true(gapp.resources.get_ptr[GamePresentStateResource]().value()[unsafe_offset=0].mod_ui_primitives_emitted >= 1)
+
+    # Generational host handle slots & per-call fuel/memory caps in ModSandboxVm
+    var cap_vm = ModSandboxVm(ModManifest("cap-mod", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=10000, max_memory_pages=4))
+    cap_vm.load_wasm(_build_wasm_read_f32_at_offset(0), allow_unsigned=True)
+    var w_cap = World()
+    var tid_cap = w_cap.register_component[ModHealth]()
+    assert_equal(cap_vm.active_host_slot_count(), 0)
+    # Per-call fuel cap = 1 traps TRAP_OUT_OF_FUEL even though manifest allows 10000
+    assert_equal(cap_vm.call_export_with_world("probe", w_cap, [tid_cap], call_fuel_cap=1), TRAP_OUT_OF_FUEL)
+    assert_equal(cap_vm.active_host_slot_count(), 0)  # host slot unbound cleanly after trap!
+    # Stale host slot handle rejection
+    var hh = cap_vm.bind_host_world(w_cap)
+    assert_true(hh > 0 and cap_vm.active_host_slot_count() == 1)
+    assert_true(cap_vm.unbind_host_world(hh))
+    assert_false(cap_vm.unbind_host_world(hh))
+    assert_equal(cap_vm.active_host_slot_count(), 0)
+
+    print("  [PASS] (12) v11-C: for_each_cached_chunk/query_entities, thread-safe single-charged FlintHeap+Profiler, SchemaTlv reflection, symbolize_crash_log_file, live ModHostBridgePlugin+ModUiOverlayResource & ModSandboxVm host slots/caps")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -3070,4 +3285,5 @@ def main() raises:
     test_pillar9_v8_cvars_detmath_detsort_crash_origin()
     test_pillar10_v9_cutover_wasm_bridge_querycache_heap_schema_origin()
     test_pillar11_v10_parametric_detmath_dwarf_profiler_clock_sandbox()
+    test_pillar12_v11c_ecs_heap_schema_crash_modhost()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

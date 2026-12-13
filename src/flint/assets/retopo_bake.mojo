@@ -12,6 +12,7 @@ from std.collections import Dict, List
 from std.math import abs, cos, floor, max, min, sin, sqrt
 from flint.assets.model import NativeMesh, NativeTexture
 from flint.core.detsort import MinHeap, f64_to_sortable_u64
+from flint.core.jobs import JobPool, default_worker_count, run_parallel_ctx
 from flint.core.math import Vec2, Vec3
 
 
@@ -1235,8 +1236,235 @@ def _sample_native_texture_bilinear(
     return (_clamp_u8(r), _clamp_u8(g), _clamp_u8(b), _clamp_u8(a))
 
 
+@fieldwise_init
+struct _BakeMapsStripCtx(Copyable, ImplicitlyCopyable, Movable):
+    var high_ptr: Int
+    var low_ptr: Int
+    var cfg_ptr: Int
+    var high_tex_ptr: Int
+    var bvh_ptr: Int
+    var hp0_ptr: Int
+    var hp1_ptr: Int
+    var hp2_ptr: Int
+    var hn0_ptr: Int
+    var hn1_ptr: Int
+    var hn2_ptr: Int
+    var ao_dirs_ptr: Int
+    var strip_tris_ptr: Int
+    var mask_ptr: Int
+    var out_ptr: Int
+    var strip_covered_ptr: Int
+    var strip_hits_ptr: Int
+    var sz: Int
+    var strip_h: Int
+    var cage: Float32
+    var n_ao: Int
+    var low_has_n: Bool
+    var low_has_tan: Bool
+    var high_has_c: Bool
+    var has_high_tex: Bool
+
+
+def _bake_maps_strip_worker(ctx_addr: Int, strip_idx: Int):
+    """Parallel scanline-strip worker for `bake_maps` sharing one immutable `_BakeBvh` (#069)."""
+    ref c = Pointer[_BakeMapsStripCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var y0_strip = strip_idx * c.strip_h
+    var y1_strip = min(c.sz, y0_strip + c.strip_h)
+    if y0_strip >= y1_strip:
+        return
+    ref high = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=c.high_ptr)[unsafe_offset=0]
+    ref low = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=c.low_ptr)[unsafe_offset=0]
+    ref high_albedo_tex = Pointer[NativeTexture, ImmutAnyOrigin](unsafe_from_address=c.high_tex_ptr)[unsafe_offset=0]
+    ref bvh = Pointer[_BakeBvh, ImmutAnyOrigin](unsafe_from_address=c.bvh_ptr)[unsafe_offset=0]
+    ref hp0 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.hp0_ptr)[unsafe_offset=0]
+    ref hp1 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.hp1_ptr)[unsafe_offset=0]
+    ref hp2 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.hp2_ptr)[unsafe_offset=0]
+    ref hn0 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.hn0_ptr)[unsafe_offset=0]
+    ref hn1 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.hn1_ptr)[unsafe_offset=0]
+    ref hn2 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.hn2_ptr)[unsafe_offset=0]
+    ref ao_dirs = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.ao_dirs_ptr)[unsafe_offset=0]
+    ref strip_tris = Pointer[List[List[Int]], ImmutAnyOrigin](unsafe_from_address=c.strip_tris_ptr)[unsafe_offset=0][strip_idx]
+    var mask_p = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=c.mask_ptr)
+    ref out = Pointer[BakedMaps, MutAnyOrigin](unsafe_from_address=c.out_ptr)[unsafe_offset=0]
+    var normal_p = out.normal_rgba.unsafe_ptr()
+    var albedo_p = out.albedo_rgba.unsafe_ptr()
+    var ao_p = out.ao_rgba.unsafe_ptr()
+
+    var local_covered = 0
+    var local_hits = 0
+    var sz = c.sz
+    ref cfg = Pointer[BakeConfig, ImmutAnyOrigin](unsafe_from_address=c.cfg_ptr)[unsafe_offset=0]
+    var cage = c.cage
+    var n_ao = c.n_ao
+
+    for ti in range(len(strip_tris)):
+        var f = strip_tris[ti]
+        var i0 = low.indices[f * 3]
+        var i1 = low.indices[f * 3 + 1]
+        var i2 = low.indices[f * 3 + 2]
+        var uv0 = _uv_of(low, i0)
+        var uv1 = _uv_of(low, i1)
+        var uv2 = _uv_of(low, i2)
+        var p0 = _pos_of(low, i0)
+        var p1 = _pos_of(low, i1)
+        var p2 = _pos_of(low, i2)
+        var fn_low = (p1 - p0).cross(p2 - p0).normalized()
+        var n0 = Vec3(low.normals[i0 * 3], low.normals[i0 * 3 + 1], low.normals[i0 * 3 + 2]).normalized() if c.low_has_n else fn_low
+        var n1 = Vec3(low.normals[i1 * 3], low.normals[i1 * 3 + 1], low.normals[i1 * 3 + 2]).normalized() if c.low_has_n else fn_low
+        var n2 = Vec3(low.normals[i2 * 3], low.normals[i2 * 3 + 1], low.normals[i2 * 3 + 2]).normalized() if c.low_has_n else fn_low
+
+        var dp1 = p1 - p0
+        var dp2 = p2 - p0
+        var duv1 = uv1 - uv0
+        var duv2 = uv2 - uv0
+        var det_uv = duv1.x * duv2.y - duv2.x * duv1.y
+        var tri_t: Vec3
+        var tri_w = Float32(-1.0) if det_uv < Float32(0.0) else Float32(1.0)
+        if abs(det_uv) > Float32(1.0e-7):
+            var inv_d = Float32(1.0) / det_uv
+            tri_t = ((dp1 * duv2.y - dp2 * duv1.y) * inv_d).normalized()
+        else:
+            tri_t = _hemi_basis(fn_low)[0]
+        var tv0 = Vec3(low.tangents[i0 * 4], low.tangents[i0 * 4 + 1], low.tangents[i0 * 4 + 2]) if c.low_has_tan else tri_t
+        var tv1 = Vec3(low.tangents[i1 * 4], low.tangents[i1 * 4 + 1], low.tangents[i1 * 4 + 2]) if c.low_has_tan else tri_t
+        var tv2 = Vec3(low.tangents[i2 * 4], low.tangents[i2 * 4 + 1], low.tangents[i2 * 4 + 2]) if c.low_has_tan else tri_t
+        var tw0 = low.tangents[i0 * 4 + 3] if c.low_has_tan else tri_w
+        var tw1 = low.tangents[i1 * 4 + 3] if c.low_has_tan else tri_w
+        var tw2 = low.tangents[i2 * 4 + 3] if c.low_has_tan else tri_w
+
+        var x0 = uv0.x * Float32(sz)
+        var y0 = uv0.y * Float32(sz)
+        var x1 = uv1.x * Float32(sz)
+        var y1 = uv1.y * Float32(sz)
+        var x2 = uv2.x * Float32(sz)
+        var y2 = uv2.y * Float32(sz)
+        var denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        if abs(denom) < Float32(1.0e-6):
+            continue
+        var inv_den = Float32(1.0) / denom
+
+        var min_x = max(0, Int(floor(min(x0, min(x1, x2)))))
+        var max_x = min(sz - 1, Int(floor(max(x0, max(x1, x2)))))
+        var min_y = max(y0_strip, Int(floor(min(y0, min(y1, y2)))))
+        var max_y = min(y1_strip - 1, Int(floor(max(y0, max(y1, y2)))))
+
+        for ty in range(min_y, max_y + 1):
+            var py = Float32(ty) + Float32(0.5)
+            for tx in range(min_x, max_x + 1):
+                var px = Float32(tx) + Float32(0.5)
+                var w0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) * inv_den
+                var w1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) * inv_den
+                var w2 = Float32(1.0) - w0 - w1
+                if w0 < Float32(-0.002) or w1 < Float32(-0.002) or w2 < Float32(-0.002):
+                    continue
+
+                var tidx = ty * sz + tx
+                mask_p[unsafe_offset=tidx] = UInt8(1)
+                local_covered += 1
+
+                var lp = p0 * w0 + p1 * w1 + p2 * w2
+                var ln = (n0 * w0 + n1 * w1 + n2 * w2).normalized()
+                var t_interp = (tv0 * w0 + tv1 * w1 + tv2 * w2) if c.low_has_tan else tri_t
+                var t_vec = (t_interp - ln * ln.dot(t_interp)).normalized()
+                if t_vec.length_squared() < Float32(0.1):
+                    t_vec = (tri_t - ln * ln.dot(tri_t)).normalized()
+                if t_vec.length_squared() < Float32(0.1):
+                    t_vec = _hemi_basis(ln)[0]
+                var sign_w = Float32(-1.0) if (tw0 * w0 + tw1 * w1 + tw2 * w2) < Float32(0.0) else Float32(1.0)
+                var b_vec = (ln.cross(t_vec) * sign_w).normalized()
+
+                var ray_orig = lp + ln * cage
+                var ray_dir = -ln
+                var probe = bvh.find_closest_to_cage(ray_orig, ray_dir, cage, hp0, hp1, hp2)
+                var best_f = probe[0]
+                var best_t = probe[1]
+                var best_u = probe[2]
+                var best_v = probe[3]
+
+                var surf_p = lp
+                var surf_n = ln
+                if best_f >= 0:
+                    local_hits += 1
+                    var bw = Float32(1.0) - best_u - best_v
+                    surf_p = ray_orig + ray_dir * best_t
+                    surf_n = (hn0[best_f] * bw + hn1[best_f] * best_u + hn2[best_f] * best_v).normalized()
+
+                    if cfg.bake_normal:
+                        var nx = surf_n.dot(t_vec)
+                        var ny = surf_n.dot(b_vec)
+                        var nz = surf_n.dot(ln)
+                        var ts = Vec3(nx, ny, nz).normalized()
+                        normal_p[unsafe_offset=tidx * 4] = _clamp_u8((ts.x * Float32(0.5) + Float32(0.5)) * Float32(255.0))
+                        normal_p[unsafe_offset=tidx * 4 + 1] = _clamp_u8((ts.y * Float32(0.5) + Float32(0.5)) * Float32(255.0))
+                        normal_p[unsafe_offset=tidx * 4 + 2] = _clamp_u8((ts.z * Float32(0.5) + Float32(0.5)) * Float32(255.0))
+                        normal_p[unsafe_offset=tidx * 4 + 3] = UInt8(255)
+
+                    if cfg.bake_albedo:
+                        var hi0 = high.indices[best_f * 3]
+                        var hi1 = high.indices[best_f * 3 + 1]
+                        var hi2 = high.indices[best_f * 3 + 2]
+                        if c.has_high_tex:
+                            var hu = (
+                                high.texcoords[hi0 * 2] * bw
+                                + high.texcoords[hi1 * 2] * best_u
+                                + high.texcoords[hi2 * 2] * best_v
+                            )
+                            var hv = (
+                                high.texcoords[hi0 * 2 + 1] * bw
+                                + high.texcoords[hi1 * 2 + 1] * best_u
+                                + high.texcoords[hi2 * 2 + 1] * best_v
+                            )
+                            var tex_rgba = _sample_native_texture_bilinear(high_albedo_tex, hu, hv)
+                            if c.high_has_c:
+                                var vc0 = Float32(high.colors[hi0 * 4]) * bw + Float32(high.colors[hi1 * 4]) * best_u + Float32(high.colors[hi2 * 4]) * best_v
+                                var vc1 = Float32(high.colors[hi0 * 4 + 1]) * bw + Float32(high.colors[hi1 * 4 + 1]) * best_u + Float32(high.colors[hi2 * 4 + 1]) * best_v
+                                var vc2 = Float32(high.colors[hi0 * 4 + 2]) * bw + Float32(high.colors[hi1 * 4 + 2]) * best_u + Float32(high.colors[hi2 * 4 + 2]) * best_v
+                                var vc3 = Float32(high.colors[hi0 * 4 + 3]) * bw + Float32(high.colors[hi1 * 4 + 3]) * best_u + Float32(high.colors[hi2 * 4 + 3]) * best_v
+                                albedo_p[unsafe_offset=tidx * 4] = _clamp_u8(Float32(tex_rgba[0]) * vc0 / Float32(255.0))
+                                albedo_p[unsafe_offset=tidx * 4 + 1] = _clamp_u8(Float32(tex_rgba[1]) * vc1 / Float32(255.0))
+                                albedo_p[unsafe_offset=tidx * 4 + 2] = _clamp_u8(Float32(tex_rgba[2]) * vc2 / Float32(255.0))
+                                albedo_p[unsafe_offset=tidx * 4 + 3] = _clamp_u8(Float32(tex_rgba[3]) * vc3 / Float32(255.0))
+                            else:
+                                albedo_p[unsafe_offset=tidx * 4] = tex_rgba[0]
+                                albedo_p[unsafe_offset=tidx * 4 + 1] = tex_rgba[1]
+                                albedo_p[unsafe_offset=tidx * 4 + 2] = tex_rgba[2]
+                                albedo_p[unsafe_offset=tidx * 4 + 3] = tex_rgba[3]
+                        elif c.high_has_c:
+                            for ch in range(4):
+                                var col_f = (
+                                    Float32(high.colors[hi0 * 4 + ch]) * bw
+                                    + Float32(high.colors[hi1 * 4 + ch]) * best_u
+                                    + Float32(high.colors[hi2 * 4 + ch]) * best_v
+                                )
+                                albedo_p[unsafe_offset=tidx * 4 + ch] = _clamp_u8(col_f)
+                        else:
+                            albedo_p[unsafe_offset=tidx * 4] = UInt8((high.base_color >> UInt32(16)) & UInt32(0xFF))
+                            albedo_p[unsafe_offset=tidx * 4 + 1] = UInt8((high.base_color >> UInt32(8)) & UInt32(0xFF))
+                            albedo_p[unsafe_offset=tidx * 4 + 2] = UInt8(high.base_color & UInt32(0xFF))
+                            albedo_p[unsafe_offset=tidx * 4 + 3] = UInt8(255)
+
+                if cfg.bake_ao:
+                    var hb = _hemi_basis(surf_n)
+                    var ao_orig = surf_p + surf_n * Float32(0.002)
+                    var occ = 0
+                    for s in range(n_ao):
+                        var d_ts = ao_dirs[s]
+                        var d_ws = (hb[0] * d_ts.x + hb[1] * d_ts.y + surf_n * d_ts.z).normalized()
+                        if bvh.ray_occluded(ao_orig, d_ws, cfg.ao_radius, hp0, hp1, hp2):
+                            occ += 1
+                    var vis = Float32(1.0) - Float32(occ) / Float32(n_ao)
+                    var ao_u8 = _clamp_u8(vis * Float32(255.0))
+                    ao_p[unsafe_offset=tidx * 4] = ao_u8
+                    ao_p[unsafe_offset=tidx * 4 + 1] = ao_u8
+                    ao_p[unsafe_offset=tidx * 4 + 2] = ao_u8
+                    ao_p[unsafe_offset=tidx * 4 + 3] = UInt8(255)
+
+    Pointer[Int, MutAnyOrigin](unsafe_from_address=c.strip_covered_ptr)[unsafe_offset=strip_idx] = local_covered
+    Pointer[Int, MutAnyOrigin](unsafe_from_address=c.strip_hits_ptr)[unsafe_offset=strip_idx] = local_hits
+
+
 def bake_maps(high: NativeMesh, low: NativeMesh, cfg: BakeConfig) -> BakedMaps:
-    """Bakes tangent-space Normal, Base Color, and raycast AO from `high` onto `low`'s UVs via `_BakeBvh`."""
+    """Bakes tangent-space Normal, Base Color, and raycast AO from `high` onto `low`'s UVs via parallel `_BakeBvh`."""
     var empty_tex = NativeTexture()
     return bake_maps(high, low, cfg, empty_tex)
 
@@ -1244,11 +1472,30 @@ def bake_maps(high: NativeMesh, low: NativeMesh, cfg: BakeConfig) -> BakedMaps:
 def bake_maps(
     high: NativeMesh, low: NativeMesh, cfg: BakeConfig, high_albedo_tex: NativeTexture
 ) -> BakedMaps:
-    """Bakes tangent-space Normal, Base Color (with optional high-poly `NativeTexture` albedo sampling),
-    and raycast AO from `high` onto `low`'s UVs through the unified `_BakeBvh` accelerator."""
+    """Bakes tangent-space Normal, Base Color, and raycast AO over scanline strips via `JobPool`."""
+    var sz = max(8, cfg.size)
+    var pool = JobPool()
+    var started = False
+    if sz >= 64 and len(low.indices) // 3 >= 8:
+        var n_w = min(8, max(2, default_worker_count()))
+        if pool.allocate() and pool.start(n_w):
+            started = True
+    var res = bake_maps_with_pool(high, low, cfg, high_albedo_tex, pool)
+    if started:
+        pool.stop()
+    return res^
+
+
+def bake_maps_with_pool(
+    high: NativeMesh,
+    low: NativeMesh,
+    cfg: BakeConfig,
+    high_albedo_tex: NativeTexture,
+    mut pool: JobPool,
+) -> BakedMaps:
+    """Parallel scanline-strip ray-cage baker sharing a single immutable `_BakeBvh` across `pool` workers (#069)."""
     var sz = max(8, cfg.size)
     var out = BakedMaps(sz, sz)
-    # Initialize default flat tangent-space normal (128, 128, 255, 255)
     for i in range(sz * sz):
         out.normal_rgba[i * 4] = UInt8(128)
         out.normal_rgba[i * 4 + 1] = UInt8(128)
@@ -1288,24 +1535,19 @@ def bake_maps(
         var a = _pos_of(high, i0)
         var b = _pos_of(high, i1)
         var c = _pos_of(high, i2)
-        hp0.append(a)
-        hp1.append(b)
-        hp2.append(c)
+        hp0.append(a); hp1.append(b); hp2.append(c)
         var fn_vec = (b - a).cross(c - a).normalized()
         if high_has_n:
             hn0.append(Vec3(high.normals[i0 * 3], high.normals[i0 * 3 + 1], high.normals[i0 * 3 + 2]).normalized())
             hn1.append(Vec3(high.normals[i1 * 3], high.normals[i1 * 3 + 1], high.normals[i1 * 3 + 2]).normalized())
             hn2.append(Vec3(high.normals[i2 * 3], high.normals[i2 * 3 + 1], high.normals[i2 * 3 + 2]).normalized())
         else:
-            hn0.append(fn_vec)
-            hn1.append(fn_vec)
-            hn2.append(fn_vec)
+            hn0.append(fn_vec); hn1.append(fn_vec); hn2.append(fn_vec)
 
-    # Unified BVH over high-poly triangles (shared with curvature/ORM/thickness baker)
+    # Single immutable BVH shared read-only across all parallel scanline strips
     var bvh = _BakeBvh()
     bvh.build(hp0, hp1, hp2)
 
-    # Precompute Fibonacci-hemisphere AO sample directions in tangent space
     var ao_dirs = List[Vec3](capacity=max(1, cfg.ao_samples))
     comptime GOLDEN_ANGLE = Float32(2.3999632)
     var n_ao = max(1, cfg.ao_samples)
@@ -1317,173 +1559,69 @@ def bake_maps(
 
     var mask = List[UInt8](length=sz * sz, fill=UInt8(0))
     var low_has_n = len(low.normals) >= len(low.positions)
+    var low_has_tan = len(low.tangents) >= low.vertex_count() * 4
     var cage = max(Float32(0.01), cfg.cage_distance)
 
-    # Rasterize every low-poly UV triangle into texel space
-    var low_has_tan = len(low.tangents) >= low.vertex_count() * 4
+    # Partition rows into disjoint horizontal scanline strips and bin overlapping triangles
+    var n_strips = min(16, max(1, (sz + 7) // 8))
+    var strip_h = (sz + n_strips - 1) // n_strips
+    var actual_strips = (sz + strip_h - 1) // strip_h
+    var strip_tris = List[List[Int]](capacity=actual_strips)
+    for _ in range(actual_strips):
+        strip_tris.append(List[Int]())
     for f in range(low_fc):
-        var i0 = low.indices[f * 3]
-        var i1 = low.indices[f * 3 + 1]
-        var i2 = low.indices[f * 3 + 2]
-        var uv0 = _uv_of(low, i0)
-        var uv1 = _uv_of(low, i1)
-        var uv2 = _uv_of(low, i2)
-        var p0 = _pos_of(low, i0)
-        var p1 = _pos_of(low, i1)
-        var p2 = _pos_of(low, i2)
-        var fn_low = (p1 - p0).cross(p2 - p0).normalized()
-        var n0 = Vec3(low.normals[i0 * 3], low.normals[i0 * 3 + 1], low.normals[i0 * 3 + 2]).normalized() if low_has_n else fn_low
-        var n1 = Vec3(low.normals[i1 * 3], low.normals[i1 * 3 + 1], low.normals[i1 * 3 + 2]).normalized() if low_has_n else fn_low
-        var n2 = Vec3(low.normals[i2 * 3], low.normals[i2 * 3 + 1], low.normals[i2 * 3 + 2]).normalized() if low_has_n else fn_low
-
-        # Per-vertex MikkTSpace tangents + handedness `w` (or UV-derivative fallback)
-        var dp1 = p1 - p0
-        var dp2 = p2 - p0
-        var duv1 = uv1 - uv0
-        var duv2 = uv2 - uv0
-        var det_uv = duv1.x * duv2.y - duv2.x * duv1.y
-        var tri_t: Vec3
-        var tri_w = Float32(-1.0) if det_uv < Float32(0.0) else Float32(1.0)
-        if abs(det_uv) > Float32(1.0e-7):
-            var inv_d = Float32(1.0) / det_uv
-            tri_t = ((dp1 * duv2.y - dp2 * duv1.y) * inv_d).normalized()
-        else:
-            tri_t = _hemi_basis(fn_low)[0]
-        var tv0 = Vec3(low.tangents[i0 * 4], low.tangents[i0 * 4 + 1], low.tangents[i0 * 4 + 2]) if low_has_tan else tri_t
-        var tv1 = Vec3(low.tangents[i1 * 4], low.tangents[i1 * 4 + 1], low.tangents[i1 * 4 + 2]) if low_has_tan else tri_t
-        var tv2 = Vec3(low.tangents[i2 * 4], low.tangents[i2 * 4 + 1], low.tangents[i2 * 4 + 2]) if low_has_tan else tri_t
-        var tw0 = low.tangents[i0 * 4 + 3] if low_has_tan else tri_w
-        var tw1 = low.tangents[i1 * 4 + 3] if low_has_tan else tri_w
-        var tw2 = low.tangents[i2 * 4 + 3] if low_has_tan else tri_w
-
-        var x0 = uv0.x * Float32(sz)
-        var y0 = uv0.y * Float32(sz)
-        var x1 = uv1.x * Float32(sz)
-        var y1 = uv1.y * Float32(sz)
-        var x2 = uv2.x * Float32(sz)
-        var y2 = uv2.y * Float32(sz)
-        var denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
-        if abs(denom) < Float32(1.0e-6):
-            continue
-        var inv_den = Float32(1.0) / denom
-
-        var min_x = max(0, Int(floor(min(x0, min(x1, x2)))))
-        var max_x = min(sz - 1, Int(floor(max(x0, max(x1, x2)))))
+        var y0 = _uv_of(low, low.indices[f * 3]).y * Float32(sz)
+        var y1 = _uv_of(low, low.indices[f * 3 + 1]).y * Float32(sz)
+        var y2 = _uv_of(low, low.indices[f * 3 + 2]).y * Float32(sz)
         var min_y = max(0, Int(floor(min(y0, min(y1, y2)))))
         var max_y = min(sz - 1, Int(floor(max(y0, max(y1, y2)))))
+        if min_y <= max_y:
+            var s0 = min_y // strip_h
+            var s1 = min(actual_strips - 1, max_y // strip_h)
+            for si in range(s0, s1 + 1):
+                strip_tris[si].append(f)
 
-        for ty in range(min_y, max_y + 1):
-            var py = Float32(ty) + Float32(0.5)
-            for tx in range(min_x, max_x + 1):
-                var px = Float32(tx) + Float32(0.5)
-                var w0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) * inv_den
-                var w1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) * inv_den
-                var w2 = Float32(1.0) - w0 - w1
-                if w0 < Float32(-0.002) or w1 < Float32(-0.002) or w2 < Float32(-0.002):
-                    continue
+    var strip_covered = List[Int](length=actual_strips, fill=0)
+    var strip_hits = List[Int](length=actual_strips, fill=0)
+    var ctx = _BakeMapsStripCtx(
+        Int(Pointer(to=high)),
+        Int(Pointer(to=low)),
+        Int(Pointer(to=cfg)),
+        Int(Pointer(to=high_albedo_tex)),
+        Int(Pointer(to=bvh)),
+        Int(Pointer(to=hp0)),
+        Int(Pointer(to=hp1)),
+        Int(Pointer(to=hp2)),
+        Int(Pointer(to=hn0)),
+        Int(Pointer(to=hn1)),
+        Int(Pointer(to=hn2)),
+        Int(Pointer(to=ao_dirs)),
+        Int(Pointer(to=strip_tris)),
+        Int(mask.unsafe_ptr()),
+        Int(Pointer(to=out)),
+        Int(strip_covered.unsafe_ptr()),
+        Int(strip_hits.unsafe_ptr()),
+        sz,
+        strip_h,
+        cage,
+        n_ao,
+        low_has_n,
+        low_has_tan,
+        high_has_c,
+        has_high_tex,
+    )
+    run_parallel_ctx(pool, actual_strips, ctx, _bake_maps_strip_worker)
 
-                var tidx = ty * sz + tx
-                mask[tidx] = UInt8(1)
-                out.covered_texels += 1
+    # ASAP destructor safety: keep immutable BVH & all source/output buffers alive past parallel barrier
+    bvh.keep_alive()
+    var _ka0 = len(hp0) + len(hp1) + len(hp2) + len(hn0) + len(hn1) + len(hn2) + len(ao_dirs) + len(strip_tris)
+    var _ka1 = Int(mask.unsafe_ptr()) + Int(strip_covered.unsafe_ptr()) + Int(strip_hits.unsafe_ptr())
+    _ = _ka0
+    _ = _ka1
 
-                var lp = p0 * w0 + p1 * w1 + p2 * w2
-                var ln = (n0 * w0 + n1 * w1 + n2 * w2).normalized()
-                # Gram-Schmidt orthonormal MikkTSpace tangent frame honoring handedness `w`
-                var t_interp = (tv0 * w0 + tv1 * w1 + tv2 * w2) if low_has_tan else tri_t
-                var t_vec = (t_interp - ln * ln.dot(t_interp)).normalized()
-                if t_vec.length_squared() < Float32(0.1):
-                    t_vec = (tri_t - ln * ln.dot(tri_t)).normalized()
-                if t_vec.length_squared() < Float32(0.1):
-                    t_vec = _hemi_basis(ln)[0]
-                var sign_w = Float32(-1.0) if (tw0 * w0 + tw1 * w1 + tw2 * w2) < Float32(0.0) else Float32(1.0)
-                var b_vec = (ln.cross(t_vec) * sign_w).normalized()
-
-                # Ray-cage probe from lp + ln*cage inward along -ln via unified `_BakeBvh`
-                var ray_orig = lp + ln * cage
-                var ray_dir = -ln
-                var probe = bvh.find_closest_to_cage(ray_orig, ray_dir, cage, hp0, hp1, hp2)
-                var best_f = probe[0]
-                var best_t = probe[1]
-                var best_u = probe[2]
-                var best_v = probe[3]
-
-                var surf_p = lp
-                var surf_n = ln
-                if best_f >= 0:
-                    out.hit_texels += 1
-                    var bw = Float32(1.0) - best_u - best_v
-                    surf_p = ray_orig + ray_dir * best_t
-                    surf_n = (hn0[best_f] * bw + hn1[best_f] * best_u + hn2[best_f] * best_v).normalized()
-
-                    if cfg.bake_normal:
-                        var nx = surf_n.dot(t_vec)
-                        var ny = surf_n.dot(b_vec)
-                        var nz = surf_n.dot(ln)
-                        var ts = Vec3(nx, ny, nz).normalized()
-                        out.normal_rgba[tidx * 4] = _clamp_u8((ts.x * Float32(0.5) + Float32(0.5)) * Float32(255.0))
-                        out.normal_rgba[tidx * 4 + 1] = _clamp_u8((ts.y * Float32(0.5) + Float32(0.5)) * Float32(255.0))
-                        out.normal_rgba[tidx * 4 + 2] = _clamp_u8((ts.z * Float32(0.5) + Float32(0.5)) * Float32(255.0))
-                        out.normal_rgba[tidx * 4 + 3] = UInt8(255)
-
-                    if cfg.bake_albedo:
-                        var hi0 = high.indices[best_f * 3]
-                        var hi1 = high.indices[best_f * 3 + 1]
-                        var hi2 = high.indices[best_f * 3 + 2]
-                        if has_high_tex:
-                            var hu = (
-                                high.texcoords[hi0 * 2] * bw
-                                + high.texcoords[hi1 * 2] * best_u
-                                + high.texcoords[hi2 * 2] * best_v
-                            )
-                            var hv = (
-                                high.texcoords[hi0 * 2 + 1] * bw
-                                + high.texcoords[hi1 * 2 + 1] * best_u
-                                + high.texcoords[hi2 * 2 + 1] * best_v
-                            )
-                            var tex_rgba = _sample_native_texture_bilinear(high_albedo_tex, hu, hv)
-                            if high_has_c:
-                                var vc0 = Float32(high.colors[hi0 * 4]) * bw + Float32(high.colors[hi1 * 4]) * best_u + Float32(high.colors[hi2 * 4]) * best_v
-                                var vc1 = Float32(high.colors[hi0 * 4 + 1]) * bw + Float32(high.colors[hi1 * 4 + 1]) * best_u + Float32(high.colors[hi2 * 4 + 1]) * best_v
-                                var vc2 = Float32(high.colors[hi0 * 4 + 2]) * bw + Float32(high.colors[hi1 * 4 + 2]) * best_u + Float32(high.colors[hi2 * 4 + 2]) * best_v
-                                var vc3 = Float32(high.colors[hi0 * 4 + 3]) * bw + Float32(high.colors[hi1 * 4 + 3]) * best_u + Float32(high.colors[hi2 * 4 + 3]) * best_v
-                                out.albedo_rgba[tidx * 4] = _clamp_u8(Float32(tex_rgba[0]) * vc0 / Float32(255.0))
-                                out.albedo_rgba[tidx * 4 + 1] = _clamp_u8(Float32(tex_rgba[1]) * vc1 / Float32(255.0))
-                                out.albedo_rgba[tidx * 4 + 2] = _clamp_u8(Float32(tex_rgba[2]) * vc2 / Float32(255.0))
-                                out.albedo_rgba[tidx * 4 + 3] = _clamp_u8(Float32(tex_rgba[3]) * vc3 / Float32(255.0))
-                            else:
-                                out.albedo_rgba[tidx * 4] = tex_rgba[0]
-                                out.albedo_rgba[tidx * 4 + 1] = tex_rgba[1]
-                                out.albedo_rgba[tidx * 4 + 2] = tex_rgba[2]
-                                out.albedo_rgba[tidx * 4 + 3] = tex_rgba[3]
-                        elif high_has_c:
-                            for c in range(4):
-                                var col_f = (
-                                    Float32(high.colors[hi0 * 4 + c]) * bw
-                                    + Float32(high.colors[hi1 * 4 + c]) * best_u
-                                    + Float32(high.colors[hi2 * 4 + c]) * best_v
-                                )
-                                out.albedo_rgba[tidx * 4 + c] = _clamp_u8(col_f)
-                        else:
-                            out.albedo_rgba[tidx * 4] = UInt8((high.base_color >> UInt32(16)) & UInt32(0xFF))
-                            out.albedo_rgba[tidx * 4 + 1] = UInt8((high.base_color >> UInt32(8)) & UInt32(0xFF))
-                            out.albedo_rgba[tidx * 4 + 2] = UInt8(high.base_color & UInt32(0xFF))
-                            out.albedo_rgba[tidx * 4 + 3] = UInt8(255)
-
-                if cfg.bake_ao:
-                    var hb = _hemi_basis(surf_n)
-                    var ao_orig = surf_p + surf_n * Float32(0.002)
-                    var occ = 0
-                    for s in range(n_ao):
-                        var d_ts = ao_dirs[s]
-                        var d_ws = (hb[0] * d_ts.x + hb[1] * d_ts.y + surf_n * d_ts.z).normalized()
-                        if bvh.ray_occluded(ao_orig, d_ws, cfg.ao_radius, hp0, hp1, hp2):
-                            occ += 1
-                    var vis = Float32(1.0) - Float32(occ) / Float32(n_ao)
-                    var ao_u8 = _clamp_u8(vis * Float32(255.0))
-                    out.ao_rgba[tidx * 4] = ao_u8
-                    out.ao_rgba[tidx * 4 + 1] = ao_u8
-                    out.ao_rgba[tidx * 4 + 2] = ao_u8
-                    out.ao_rgba[tidx * 4 + 3] = UInt8(255)
+    for si in range(actual_strips):
+        out.covered_texels += strip_covered[si]
+        out.hit_texels += strip_hits[si]
 
     if cfg.pad_px > 0:
         if cfg.bake_albedo:
@@ -1525,6 +1663,11 @@ struct _BakeBvh(Movable):
     def __init__(out self):
         self.nodes = List[_BakeBvhNode]()
         self.order = List[Int]()
+
+    @always_inline
+    def keep_alive(self):
+        var a = Int(self.nodes.unsafe_ptr()) + Int(self.order.unsafe_ptr())
+        _ = a
 
     def build(mut self, p0: List[Vec3], p1: List[Vec3], p2: List[Vec3]):
         var n = len(p0)
@@ -1748,13 +1891,132 @@ struct BakedPbrExtras(Copyable, Movable):
         self.texels_baked = 0
 
 
+@fieldwise_init
+struct _BakeExtrasStripCtx(Copyable, ImplicitlyCopyable, Movable):
+    var mesh_ptr: Int
+    var bvh_ptr: Int
+    var p0_ptr: Int
+    var p1_ptr: Int
+    var p2_ptr: Int
+    var v_norms_ptr: Int
+    var v_curv_ptr: Int
+    var strip_tris_ptr: Int
+    var mask_ptr: Int
+    var out_ptr: Int
+    var strip_baked_ptr: Int
+    var sz: Int
+    var strip_h: Int
+    var max_ray_dist: Float32
+    var r_base: Float32
+    var m_base: Float32
+
+
+def _bake_extras_strip_worker(ctx_addr: Int, strip_idx: Int):
+    """Parallel scanline-strip worker for `bake_curvature_orm_thickness_bvh` sharing one immutable `_BakeBvh`."""
+    ref c = Pointer[_BakeExtrasStripCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var y0_strip = strip_idx * c.strip_h
+    var y1_strip = min(c.sz, y0_strip + c.strip_h)
+    if y0_strip >= y1_strip:
+        return
+    ref mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=c.mesh_ptr)[unsafe_offset=0]
+    ref bvh = Pointer[_BakeBvh, ImmutAnyOrigin](unsafe_from_address=c.bvh_ptr)[unsafe_offset=0]
+    ref p0 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.p0_ptr)[unsafe_offset=0]
+    ref p1 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.p1_ptr)[unsafe_offset=0]
+    ref p2 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.p2_ptr)[unsafe_offset=0]
+    ref v_norms = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.v_norms_ptr)[unsafe_offset=0]
+    ref v_curv = Pointer[List[Float32], ImmutAnyOrigin](unsafe_from_address=c.v_curv_ptr)[unsafe_offset=0]
+    ref strip_tris = Pointer[List[List[Int]], ImmutAnyOrigin](unsafe_from_address=c.strip_tris_ptr)[unsafe_offset=0][strip_idx]
+    var mask_p = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=c.mask_ptr)
+    ref out = Pointer[BakedPbrExtras, MutAnyOrigin](unsafe_from_address=c.out_ptr)[unsafe_offset=0]
+    var curv_p = out.curvature_rgba.unsafe_ptr()
+    var thick_p = out.thickness_rgba.unsafe_ptr()
+    var orm_p = out.orm_rgba.unsafe_ptr()
+
+    var sz = c.sz
+    var max_ray_dist = c.max_ray_dist
+    var r_u8 = _clamp_u8(c.r_base * Float32(255.0))
+    var m_u8 = _clamp_u8(c.m_base * Float32(255.0))
+    var local_baked = 0
+
+    for ti in range(len(strip_tris)):
+        var f = strip_tris[ti]
+        var i0 = mesh.indices[f * 3]; var i1 = mesh.indices[f * 3 + 1]; var i2 = mesh.indices[f * 3 + 2]
+        var u0 = Vec2(mesh.texcoords[i0 * 2] * Float32(sz), mesh.texcoords[i0 * 2 + 1] * Float32(sz))
+        var u1 = Vec2(mesh.texcoords[i1 * 2] * Float32(sz), mesh.texcoords[i1 * 2 + 1] * Float32(sz))
+        var u2 = Vec2(mesh.texcoords[i2 * 2] * Float32(sz), mesh.texcoords[i2 * 2 + 1] * Float32(sz))
+        var min_x = max(0, Int(floor(min(u0.x, min(u1.x, u2.x)))))
+        var max_x = min(sz - 1, Int(floor(max(u0.x, max(u1.x, u2.x)))) + 1)
+        var min_y = max(y0_strip, Int(floor(min(u0.y, min(u1.y, u2.y)))))
+        var max_y = min(y1_strip - 1, Int(floor(max(u0.y, max(u1.y, u2.y)))) + 1)
+        var denom = (u1.y - u2.y) * (u0.x - u2.x) + (u2.x - u1.x) * (u0.y - u2.y)
+        if abs(denom) < Float32(1.0e-6):
+            continue
+        var inv_d = Float32(1.0) / denom
+        for y in range(min_y, max_y + 1):
+            for x in range(min_x, max_x + 1):
+                var px = Float32(x) + Float32(0.5)
+                var py = Float32(y) + Float32(0.5)
+                var w0 = ((u1.y - u2.y) * (px - u2.x) + (u2.x - u1.x) * (py - u2.y)) * inv_d
+                var w1 = ((u2.y - u0.y) * (px - u2.x) + (u0.x - u2.x) * (py - u2.y)) * inv_d
+                var w2 = Float32(1.0) - w0 - w1
+                if w0 < Float32(-1.0e-3) or w1 < Float32(-1.0e-3) or w2 < Float32(-1.0e-3):
+                    continue
+                var pos_w = p0[f] * w0 + p1[f] * w1 + p2[f] * w2
+                var nrm_w = (v_norms[i0] * w0 + v_norms[i1] * w1 + v_norms[i2] * w2).normalized()
+                var curv = v_curv[i0] * w0 + v_curv[i1] * w1 + v_curv[i2] * w2
+                var curv_u8 = _clamp_u8((curv * Float32(0.5) + Float32(0.5)) * Float32(255.0))
+                var thick_d = bvh.trace_closest(pos_w - nrm_w * Float32(2.0e-3), -nrm_w, max_ray_dist, p0, p1, p2)
+                var thick_norm = min(Float32(1.0), thick_d / max(Float32(1.0e-4), max_ray_dist))
+                var thick_u8 = _clamp_u8(thick_norm * Float32(255.0))
+                var ao_d = bvh.trace_closest(pos_w + nrm_w * Float32(2.0e-3), nrm_w, max_ray_dist * Float32(0.5), p0, p1, p2)
+                var ao_norm = min(Float32(1.0), ao_d / max(Float32(1.0e-4), max_ray_dist * Float32(0.5)))
+                var pix = y * sz + x
+                mask_p[unsafe_offset=pix] = UInt8(1)
+                var tidx = pix * 4
+                curv_p[unsafe_offset=tidx] = curv_u8
+                curv_p[unsafe_offset=tidx + 1] = curv_u8
+                curv_p[unsafe_offset=tidx + 2] = curv_u8
+                curv_p[unsafe_offset=tidx + 3] = UInt8(255)
+                thick_p[unsafe_offset=tidx] = thick_u8
+                thick_p[unsafe_offset=tidx + 1] = thick_u8
+                thick_p[unsafe_offset=tidx + 2] = thick_u8
+                thick_p[unsafe_offset=tidx + 3] = UInt8(255)
+                orm_p[unsafe_offset=tidx] = _clamp_u8(ao_norm * Float32(255.0))
+                orm_p[unsafe_offset=tidx + 1] = r_u8
+                orm_p[unsafe_offset=tidx + 2] = m_u8
+                orm_p[unsafe_offset=tidx + 3] = UInt8(255)
+                local_baked += 1
+    Pointer[Int, MutAnyOrigin](unsafe_from_address=c.strip_baked_ptr)[unsafe_offset=strip_idx] = local_baked
+
+
 def bake_curvature_orm_thickness_bvh(
     mesh: NativeMesh,
     resolution: Int = 64,
     max_ray_dist: Float32 = Float32(1.0),
     pad_px: Int = 4,
 ) -> BakedPbrExtras:
-    """BVH-accelerated curvature, interior raycast thickness, and packed ORM baking with `_dilate_rgba` padding."""
+    """BVH-accelerated parallel curvature, interior raycast thickness, and packed ORM baking (#069)."""
+    var sz = max(8, resolution)
+    var pool = JobPool()
+    var started = False
+    if sz >= 64 and len(mesh.indices) // 3 >= 8:
+        var n_w = min(8, max(2, default_worker_count()))
+        if pool.allocate() and pool.start(n_w):
+            started = True
+    var res = bake_curvature_orm_thickness_bvh_with_pool(mesh, pool, resolution, max_ray_dist, pad_px)
+    if started:
+        pool.stop()
+    return res^
+
+
+def bake_curvature_orm_thickness_bvh_with_pool(
+    mesh: NativeMesh,
+    mut pool: JobPool,
+    resolution: Int = 64,
+    max_ray_dist: Float32 = Float32(1.0),
+    pad_px: Int = 4,
+) -> BakedPbrExtras:
+    """Parallel scanline-strip curvature, thickness, and ORM baker sharing a single immutable `_BakeBvh` (#069)."""
     var sz = max(8, resolution)
     var out = BakedPbrExtras(sz)
     var vc = mesh.vertex_count()
@@ -1786,7 +2048,6 @@ def bake_curvature_orm_thickness_bvh(
     for v in range(vc):
         v_norms[v] = v_norms[v].normalized() if v_norms[v].length_squared() > Float32(1.0e-12) else Vec3(0.0, 1.0, 0.0)
 
-    # Compute per-vertex mean curvature proxy from normal divergence against adjacent faces
     var v_curv = List[Float32](length=vc, fill=Float32(0.0))
     var v_deg = List[Int](length=vc, fill=0)
     for f in range(fc):
@@ -1808,55 +2069,54 @@ def bake_curvature_orm_thickness_bvh(
     var r_base = max(Float32(0.05), min(Float32(1.0), mesh.roughness))
     var m_base = max(Float32(0.0), min(Float32(1.0), mesh.metallic))
 
+    var n_strips = min(16, max(1, (sz + 7) // 8))
+    var strip_h = (sz + n_strips - 1) // n_strips
+    var actual_strips = (sz + strip_h - 1) // strip_h
+    var strip_tris = List[List[Int]](capacity=actual_strips)
+    for _ in range(actual_strips):
+        strip_tris.append(List[Int]())
     for f in range(fc):
         var i0 = mesh.indices[f * 3]; var i1 = mesh.indices[f * 3 + 1]; var i2 = mesh.indices[f * 3 + 2]
-        var u0 = Vec2(mesh.texcoords[i0 * 2] * Float32(sz), mesh.texcoords[i0 * 2 + 1] * Float32(sz))
-        var u1 = Vec2(mesh.texcoords[i1 * 2] * Float32(sz), mesh.texcoords[i1 * 2 + 1] * Float32(sz))
-        var u2 = Vec2(mesh.texcoords[i2 * 2] * Float32(sz), mesh.texcoords[i2 * 2 + 1] * Float32(sz))
-        var min_x = max(0, Int(floor(min(u0.x, min(u1.x, u2.x)))))
-        var max_x = min(sz - 1, Int(floor(max(u0.x, max(u1.x, u2.x)))) + 1)
-        var min_y = max(0, Int(floor(min(u0.y, min(u1.y, u2.y)))))
-        var max_y = min(sz - 1, Int(floor(max(u0.y, max(u1.y, u2.y)))) + 1)
-        var denom = (u1.y - u2.y) * (u0.x - u2.x) + (u2.x - u1.x) * (u0.y - u2.y)
-        if abs(denom) < Float32(1.0e-6):
-            continue
-        var inv_d = Float32(1.0) / denom
-        for y in range(min_y, max_y + 1):
-            for x in range(min_x, max_x + 1):
-                var px = Float32(x) + Float32(0.5)
-                var py = Float32(y) + Float32(0.5)
-                var w0 = ((u1.y - u2.y) * (px - u2.x) + (u2.x - u1.x) * (py - u2.y)) * inv_d
-                var w1 = ((u2.y - u0.y) * (px - u2.x) + (u0.x - u2.x) * (py - u2.y)) * inv_d
-                var w2 = Float32(1.0) - w0 - w1
-                if w0 < Float32(-1.0e-3) or w1 < Float32(-1.0e-3) or w2 < Float32(-1.0e-3):
-                    continue
-                var pos_w = p0[f] * w0 + p1[f] * w1 + p2[f] * w2
-                var nrm_w = (v_norms[i0] * w0 + v_norms[i1] * w1 + v_norms[i2] * w2).normalized()
-                var curv = v_curv[i0] * w0 + v_curv[i1] * w1 + v_curv[i2] * w2
-                var curv_u8 = _clamp_u8((curv * Float32(0.5) + Float32(0.5)) * Float32(255.0))
-                # Trace inverted normal ray through BVH for local thickness
-                var thick_d = bvh.trace_closest(pos_w - nrm_w * Float32(2.0e-3), -nrm_w, max_ray_dist, p0, p1, p2)
-                var thick_norm = min(Float32(1.0), thick_d / max(Float32(1.0e-4), max_ray_dist))
-                var thick_u8 = _clamp_u8(thick_norm * Float32(255.0))
-                # Trace outward normal ray for simple cavity AO
-                var ao_d = bvh.trace_closest(pos_w + nrm_w * Float32(2.0e-3), nrm_w, max_ray_dist * Float32(0.5), p0, p1, p2)
-                var ao_norm = min(Float32(1.0), ao_d / max(Float32(1.0e-4), max_ray_dist * Float32(0.5)))
-                var pix = y * sz + x
-                mask[pix] = UInt8(1)
-                var tidx = pix * 4
-                out.curvature_rgba[tidx] = curv_u8
-                out.curvature_rgba[tidx + 1] = curv_u8
-                out.curvature_rgba[tidx + 2] = curv_u8
-                out.curvature_rgba[tidx + 3] = UInt8(255)
-                out.thickness_rgba[tidx] = thick_u8
-                out.thickness_rgba[tidx + 1] = thick_u8
-                out.thickness_rgba[tidx + 2] = thick_u8
-                out.thickness_rgba[tidx + 3] = UInt8(255)
-                out.orm_rgba[tidx] = _clamp_u8(ao_norm * Float32(255.0))
-                out.orm_rgba[tidx + 1] = _clamp_u8(r_base * Float32(255.0))
-                out.orm_rgba[tidx + 2] = _clamp_u8(m_base * Float32(255.0))
-                out.orm_rgba[tidx + 3] = UInt8(255)
-                out.texels_baked += 1
+        var y0 = mesh.texcoords[i0 * 2 + 1] * Float32(sz)
+        var y1 = mesh.texcoords[i1 * 2 + 1] * Float32(sz)
+        var y2 = mesh.texcoords[i2 * 2 + 1] * Float32(sz)
+        var min_y = max(0, Int(floor(min(y0, min(y1, y2)))))
+        var max_y = min(sz - 1, Int(floor(max(y0, max(y1, y2)))) + 1)
+        if min_y <= max_y:
+            var s0 = min_y // strip_h
+            var s1 = min(actual_strips - 1, max_y // strip_h)
+            for si in range(s0, s1 + 1):
+                strip_tris[si].append(f)
+
+    var strip_baked = List[Int](length=actual_strips, fill=0)
+    var ctx = _BakeExtrasStripCtx(
+        Int(Pointer(to=mesh)),
+        Int(Pointer(to=bvh)),
+        Int(Pointer(to=p0)),
+        Int(Pointer(to=p1)),
+        Int(Pointer(to=p2)),
+        Int(Pointer(to=v_norms)),
+        Int(Pointer(to=v_curv)),
+        Int(Pointer(to=strip_tris)),
+        Int(mask.unsafe_ptr()),
+        Int(Pointer(to=out)),
+        Int(strip_baked.unsafe_ptr()),
+        sz,
+        strip_h,
+        max_ray_dist,
+        r_base,
+        m_base,
+    )
+    run_parallel_ctx(pool, actual_strips, ctx, _bake_extras_strip_worker)
+
+    bvh.keep_alive()
+    var _ka0 = len(p0) + len(p1) + len(p2) + len(v_norms) + len(v_curv) + len(strip_tris)
+    var _ka1 = Int(mask.unsafe_ptr()) + Int(strip_baked.unsafe_ptr())
+    _ = _ka0
+    _ = _ka1
+
+    for si in range(actual_strips):
+        out.texels_baked += strip_baked[si]
     if pad_px > 0:
         _dilate_rgba(out.curvature_rgba, mask, sz, sz, pad_px)
         _dilate_rgba(out.thickness_rgba, mask, sz, sz, pad_px)

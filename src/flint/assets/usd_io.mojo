@@ -906,6 +906,66 @@ def _crate_int_decode_raw_u32(raw: List[UInt8], count: Int) -> Tuple[Bool, List[
     return (True, out^)
 
 
+def crate_encode_int_compression(vals: List[Int]) -> List[UInt8]:
+    """Public helper encoding signed `Int32` values into Pixar `Usd_IntegerCompression`
+    (`[Int32 common_delta][ceil(N/4) 2-bit codewords][variable delta bytes]`)."""
+    var u = List[UInt32](capacity=len(vals))
+    for i in range(len(vals)):
+        u.append(bitcast[DType.uint32](Int32(vals[i])))
+    return _crate_int_encode_raw_u32(u)
+
+
+def crate_decode_int_compression(raw: List[UInt8], count: Int) -> Tuple[Bool, List[Int]]:
+    """Public helper decoding Pixar `Usd_IntegerCompression` delta + 2-bit codewords into `List[Int]`."""
+    var dec = _crate_int_decode_raw_u32(raw, count)
+    if not dec[0]:
+        return (False, List[Int]())
+    var out = List[Int](capacity=len(dec[1]))
+    for i in range(len(dec[1])):
+        out.append(Int(bitcast[DType.int32](dec[1][i])))
+    return (True, out^)
+
+
+def _crate_read_int_array_payload(data: List[UInt8], rep: UInt64) -> Tuple[Bool, List[Int]]:
+    """Reads a Crate `Int32[]` attribute payload (`faceVertexCounts`, `faceVertexIndices`),
+    decoding Pixar Crate v0.8.0 `Usd_IntegerCompression` (delta + 2-bit codewords wrapped in
+    `TfFastCompression`) when `_CRATE_FLAG_COMPRESSED` is set, with uncompressed/raw LZ4 fallback."""
+    var off = Int(rep & _CRATE_PAYLOAD_MASK)
+    if off < 88 or off + 8 > len(data):
+        return (False, List[Int]())
+    var count = Int(_r_u64(data, off))
+    var cur = off + 8
+    if count < 0 or count > (64 << 20):
+        return (False, List[Int]())
+    if count == 0:
+        return (True, List[Int]())
+
+    if (rep & _CRATE_FLAG_COMPRESSED) != 0:
+        # 1. Pixar Crate v0.8.0 Usd_IntegerCompression: [u64 comp_len][TfFastCompression(delta+2-bit)]
+        var dec_v08 = _crate_read_compressed_u32_v08(data, cur, len(data), count)
+        if dec_v08[0] and len(dec_v08[1]) == count:
+            var out = List[Int](capacity=count)
+            for i in range(count):
+                out.append(Int(bitcast[DType.int32](dec_v08[1][i])))
+            return (True, out^)
+        # 2. Fallback: raw TfFastCompression / legacy LZ4 over plain Int32 bytes
+        var raw_res = _crate_read_section_payload(data, rep, 4)
+        if raw_res[0] and raw_res[1] == count and len(raw_res[2]) >= count * 4:
+            var out = List[Int](capacity=count)
+            for k in range(count):
+                out.append(Int(_r_i32(raw_res[2], k * 4)))
+            return (True, out^)
+        return (False, List[Int]())
+
+    # Uncompressed Int32 array
+    if cur + count * 4 > len(data):
+        return (False, List[Int]())
+    var out = List[Int](capacity=count)
+    for k in range(count):
+        out.append(Int(_r_i32(data, cur + k * 4)))
+    return (True, out^)
+
+
 def _crate_write_compressed_u32(mut dst: List[UInt8], vals: List[UInt32]):
     """Writes Pixar Crate v0.8.0 compressed integer stream: `[u64 comp_len][TfFastCompression(int_coded)]`."""
     if len(vals) == 0:
@@ -1416,22 +1476,53 @@ def export_usdc(
         f_pts.append(cw.add_field("default", cw.write_array_block(nv, pbuf, _CRATE_TYPE_VEC3F)))
         cw.add_spec(ap_pts, cw.add_fieldset(f_pts), _CRATE_SPEC_ATTRIBUTE)
 
-        # faceVertexCounts & faceVertexIndices (Int32[])
+        # faceVertexCounts & faceVertexIndices (Int32[] with Pixar Usd_IntegerCompression)
         var nt = len(m.indices) // 3
-        var fvc_buf = List[UInt8](capacity=nt * 4)
+        var fvc_u32 = List[UInt32](capacity=nt)
         for _ in range(nt):
-            _w_u32(fvc_buf, UInt32(3))
+            fvc_u32.append(UInt32(3))
+        var fvc_off = len(cw.data)
+        _w_u64(cw.data, UInt64(nt))
+        var fvc_rep: UInt64
+        if nt >= 16:
+            _crate_write_compressed_u32(cw.data, fvc_u32)
+            fvc_rep = (
+                (UInt64(_CRATE_TYPE_INT) << _CRATE_TYPE_SHIFT)
+                | _CRATE_FLAG_ARRAY
+                | _CRATE_FLAG_COMPRESSED
+                | UInt64(fvc_off)
+            )
+        else:
+            for k in range(nt):
+                _w_u32(cw.data, fvc_u32[k])
+            fvc_rep = (UInt64(_CRATE_TYPE_INT) << _CRATE_TYPE_SHIFT) | _CRATE_FLAG_ARRAY | UInt64(fvc_off)
         var ap_fvc = cw.add_path(Int(mp), "faceVertexCounts", False)
         var f_fvc = List[UInt32]()
-        f_fvc.append(cw.add_field("default", cw.write_array_block(nt, fvc_buf, _CRATE_TYPE_INT)))
+        f_fvc.append(cw.add_field("default", fvc_rep))
         cw.add_spec(ap_fvc, cw.add_fieldset(f_fvc), _CRATE_SPEC_ATTRIBUTE)
 
-        var fvi_buf = List[UInt8](capacity=len(m.indices) * 4)
-        for k in range(len(m.indices)):
-            _w_u32(fvi_buf, UInt32(m.indices[k]))
+        var n_idx = len(m.indices)
+        var fvi_u32 = List[UInt32](capacity=n_idx)
+        for k in range(n_idx):
+            fvi_u32.append(UInt32(m.indices[k]))
+        var fvi_off = len(cw.data)
+        _w_u64(cw.data, UInt64(n_idx))
+        var fvi_rep: UInt64
+        if n_idx >= 16:
+            _crate_write_compressed_u32(cw.data, fvi_u32)
+            fvi_rep = (
+                (UInt64(_CRATE_TYPE_INT) << _CRATE_TYPE_SHIFT)
+                | _CRATE_FLAG_ARRAY
+                | _CRATE_FLAG_COMPRESSED
+                | UInt64(fvi_off)
+            )
+        else:
+            for k in range(n_idx):
+                _w_u32(cw.data, fvi_u32[k])
+            fvi_rep = (UInt64(_CRATE_TYPE_INT) << _CRATE_TYPE_SHIFT) | _CRATE_FLAG_ARRAY | UInt64(fvi_off)
         var ap_fvi = cw.add_path(Int(mp), "faceVertexIndices", False)
         var f_fvi = List[UInt32]()
-        f_fvi.append(cw.add_field("default", cw.write_array_block(len(m.indices), fvi_buf, _CRATE_TYPE_INT)))
+        f_fvi.append(cw.add_field("default", fvi_rep))
         cw.add_spec(ap_fvi, cw.add_fieldset(f_fvi), _CRATE_SPEC_ATTRIBUTE)
 
         if len(m.normals) >= nv * 3 and nv > 0:
@@ -1921,19 +2012,13 @@ def _crate_decode_tables(
                         uvs.append(_r_f32(r[2], k * 4))
                     scene.model.meshes[mi].texcoords = uvs^
             elif aname == "faceVertexCounts":
-                var r = _crate_read_section_payload(data, def_rep, 4)
+                var r = _crate_read_int_array_payload(data, def_rep)
                 if r[0]:
-                    var cnts = List[Int](capacity=r[1])
-                    for k in range(r[1]):
-                        cnts.append(Int(_r_i32(r[2], k * 4)))
-                    mesh_fvc[mi] = cnts^
+                    mesh_fvc[mi] = r[1].copy()
             elif aname == "faceVertexIndices":
-                var r = _crate_read_section_payload(data, def_rep, 4)
+                var r = _crate_read_int_array_payload(data, def_rep)
                 if r[0]:
-                    var idxs = List[Int](capacity=r[1])
-                    for k in range(r[1]):
-                        idxs.append(Int(_r_i32(r[2], k * 4)))
-                    mesh_fvi[mi] = idxs^
+                    mesh_fvi[mi] = r[1].copy()
             elif aname == "material:binding":
                 var vt = Int(def_rep & _CRATE_PAYLOAD_MASK)
                 if vt >= 0 and vt < len(tokens):

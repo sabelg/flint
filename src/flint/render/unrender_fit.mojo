@@ -1123,7 +1123,8 @@ def solve_pnp_6dof(
 
 
 struct ClosedLoopSceneParams(Copyable, ImplicitlyCopyable, Movable):
-    """Differentiable parametric inverse-rendering state: pose, scale, albedo, roughness & light."""
+    """Differentiable parametric inverse-rendering state: 2D or 6-DoF perspective `UnrenderCamera` pose,
+    PBR albedo/roughness/metallic, and 4-basis NNLS light weights (#017)."""
 
     var center_x: Float32
     var center_y: Float32
@@ -1133,6 +1134,19 @@ struct ClosedLoopSceneParams(Copyable, ImplicitlyCopyable, Movable):
     var albedo_b: Float32
     var light_intensity: Float32
     var roughness: Float32
+    var metallic: Float32
+    var use_perspective_6dof: Bool
+    var cam_pos_x: Float32
+    var cam_pos_y: Float32
+    var cam_pos_z: Float32
+    var cam_yaw_deg: Float32
+    var cam_pitch_deg: Float32
+    var cam_roll_deg: Float32
+    var cam_fov_y_deg: Float32
+    var light_w0: Float32
+    var light_w1: Float32
+    var light_w2: Float32
+    var light_w3: Float32
 
     def __init__(
         out self,
@@ -1144,6 +1158,19 @@ struct ClosedLoopSceneParams(Copyable, ImplicitlyCopyable, Movable):
         albedo_b: Float32 = 0.4,
         light_intensity: Float32 = 2.0,
         roughness: Float32 = 0.35,
+        metallic: Float32 = 0.0,
+        use_perspective_6dof: Bool = False,
+        cam_pos_x: Float32 = 0.0,
+        cam_pos_y: Float32 = 0.0,
+        cam_pos_z: Float32 = 3.2,
+        cam_yaw_deg: Float32 = 0.0,
+        cam_pitch_deg: Float32 = 0.0,
+        cam_roll_deg: Float32 = 0.0,
+        cam_fov_y_deg: Float32 = 45.0,
+        light_w0: Float32 = 2.0,
+        light_w1: Float32 = 0.0,
+        light_w2: Float32 = 0.0,
+        light_w3: Float32 = 0.0,
     ):
         self.center_x = center_x
         self.center_y = center_y
@@ -1153,6 +1180,30 @@ struct ClosedLoopSceneParams(Copyable, ImplicitlyCopyable, Movable):
         self.albedo_b = albedo_b
         self.light_intensity = light_intensity
         self.roughness = roughness
+        self.metallic = metallic
+        self.use_perspective_6dof = use_perspective_6dof
+        self.cam_pos_x = cam_pos_x
+        self.cam_pos_y = cam_pos_y
+        self.cam_pos_z = cam_pos_z
+        self.cam_yaw_deg = cam_yaw_deg
+        self.cam_pitch_deg = cam_pitch_deg
+        self.cam_roll_deg = cam_roll_deg
+        self.cam_fov_y_deg = cam_fov_y_deg
+        self.light_w0 = light_w0
+        self.light_w1 = light_w1
+        self.light_w2 = light_w2
+        self.light_w3 = light_w3
+
+    def to_camera(self, width: Int, height: Int) -> UnrenderCamera:
+        return UnrenderCamera(
+            width=width,
+            height=height,
+            fov_y_deg=self.cam_fov_y_deg,
+            eye=Vec3(self.cam_pos_x, self.cam_pos_y, self.cam_pos_z),
+            yaw_deg=self.cam_yaw_deg,
+            pitch_deg=self.cam_pitch_deg,
+            roll_deg=self.cam_roll_deg,
+        )
 
 
 def _build_default_pbr_sphere_mesh(segs: Int = 16, rings: Int = 10) -> NativeMesh:
@@ -1360,6 +1411,116 @@ def render_mesh_pbr_hdr(
     return (hdr^, mask^)
 
 
+@always_inline
+def _closed_loop_light_dir(idx: Int) -> Vec3:
+    """4 canonical hemisphere directional light basis vectors (key, fill, rim, bounce)."""
+    if idx == 0:
+        return Vec3(Float32(0.45), Float32(0.65), Float32(0.61)).normalized()
+    if idx == 1:
+        return Vec3(Float32(-0.62), Float32(0.48), Float32(0.62)).normalized()
+    if idx == 2:
+        return Vec3(Float32(0.10), Float32(0.75), Float32(-0.65)).normalized()
+    return Vec3(Float32(0.25), Float32(-0.45), Float32(0.85)).normalized()
+
+
+@always_inline
+def _shade_cook_torrance_direct_only(
+    nrm: Vec3,
+    vdir: Vec3,
+    ldir: Vec3,
+    albedo: Vec3,
+    roughness: Float32,
+    metallic: Float32,
+    light_intensity: Float32,
+) -> Vec3:
+    """Direct Cook-Torrance GGX specular + Lambertian diffuse contribution (no IBL) for linear light basis."""
+    comptime PI = Float32(3.14159265358979323846)
+    var n = nrm.normalized()
+    var v = vdir.normalized()
+    var l = ldir.normalized()
+    var h = (l + v).normalized()
+    var rough = max(Float32(0.06), min(Float32(0.98), roughness))
+    var metal = max(Float32(0.0), min(Float32(1.0), metallic))
+    var ndl = max(Float32(0.0), n.dot(l))
+    if ndl <= Float32(0.0) or light_intensity <= Float32(0.0):
+        return Vec3(Float32(0.0), Float32(0.0), Float32(0.0))
+    var ndv = max(Float32(1.0e-4), n.dot(v))
+    var ndh = max(Float32(0.0), n.dot(h))
+    var vdh = max(Float32(0.0), v.dot(h))
+    var a = rough * rough
+    var a2 = a * a
+    var denom_d = ndh * ndh * (a2 - Float32(1.0)) + Float32(1.0)
+    var d_ggx = a2 / max(Float32(1.0e-5), PI * denom_d * denom_d)
+    var k = (rough + Float32(1.0)) * (rough + Float32(1.0)) * Float32(0.125)
+    var g_smith = (ndv / (ndv * (Float32(1.0) - k) + k)) * (ndl / (ndl * (Float32(1.0) - k) + k))
+    var f0 = Vec3(
+        Float32(0.04) * (Float32(1.0) - metal) + albedo.x * metal,
+        Float32(0.04) * (Float32(1.0) - metal) + albedo.y * metal,
+        Float32(0.04) * (Float32(1.0) - metal) + albedo.z * metal,
+    )
+    var omt = Float32(1.0) - vdh
+    var omt5 = omt * omt * omt * omt * omt
+    var fres = Vec3(
+        f0.x + (Float32(1.0) - f0.x) * omt5,
+        f0.y + (Float32(1.0) - f0.y) * omt5,
+        f0.z + (Float32(1.0) - f0.z) * omt5,
+    )
+    var spec_scale = (d_ggx * g_smith) / max(Float32(1.0e-4), Float32(4.0) * ndv * ndl)
+    var kd_x = (Float32(1.0) - fres.x) * (Float32(1.0) - metal)
+    var kd_y = (Float32(1.0) - fres.y) * (Float32(1.0) - metal)
+    var kd_z = (Float32(1.0) - fres.z) * (Float32(1.0) - metal)
+    var s = ndl * light_intensity
+    return Vec3(
+        (kd_x * albedo.x / PI + fres.x * spec_scale) * s,
+        (kd_y * albedo.y / PI + fres.y * spec_scale) * s,
+        (kd_z * albedo.z / PI + fres.z * spec_scale) * s,
+    )
+
+
+@always_inline
+def _shade_cook_torrance_ibl_only(
+    nrm: Vec3,
+    vdir: Vec3,
+    albedo: Vec3,
+    roughness: Float32,
+    metallic: Float32,
+) -> Vec3:
+    var n = nrm.normalized()
+    var v = vdir.normalized()
+    var rough = max(Float32(0.06), min(Float32(0.98), roughness))
+    var metal = max(Float32(0.0), min(Float32(1.0), metallic))
+    var f0 = Vec3(
+        Float32(0.04) * (Float32(1.0) - metal) + albedo.x * metal,
+        Float32(0.04) * (Float32(1.0) - metal) + albedo.y * metal,
+        Float32(0.04) * (Float32(1.0) - metal) + albedo.z * metal,
+    )
+    var ndv = max(Float32(0.0), min(Float32(1.0), n.dot(v)))
+    var omt = Float32(1.0) - ndv
+    var omt5 = omt * omt * omt * omt * omt
+    var fres = Vec3(
+        f0.x + (Float32(1.0) - f0.x) * omt5,
+        f0.y + (Float32(1.0) - f0.y) * omt5,
+        f0.z + (Float32(1.0) - f0.z) * omt5,
+    )
+    var kd = Vec3(
+        (Float32(1.0) - fres.x) * (Float32(1.0) - metal),
+        (Float32(1.0) - fres.y) * (Float32(1.0) - metal),
+        (Float32(1.0) - fres.z) * (Float32(1.0) - metal),
+    )
+    var sky = Vec3(Float32(0.32), Float32(0.38), Float32(0.46))
+    var gnd = Vec3(Float32(0.12), Float32(0.11), Float32(0.10))
+    var ht = max(Float32(0.0), min(Float32(1.0), n.y * Float32(0.5) + Float32(0.5)))
+    var env_d = gnd * (Float32(1.0) - ht) + sky * ht
+    var rvec = (n * (Float32(2.0) * n.dot(v)) - v).normalized()
+    var rt = max(Float32(0.0), min(Float32(1.0), rvec.y * Float32(0.5) + Float32(0.5)))
+    var env_s = (gnd * (Float32(1.0) - rt) + sky * rt) * (Float32(1.0) - rough * Float32(0.65))
+    return Vec3(
+        env_d.x * kd.x * albedo.x + env_s.x * fres.x,
+        env_d.y * kd.y * albedo.y + env_s.y * fres.y,
+        env_d.z * kd.z * albedo.z + env_s.z * fres.z,
+    )
+
+
 def render_mesh_pbr_camera_hdr(
     mesh: NativeMesh,
     cam: UnrenderCamera,
@@ -1367,8 +1528,13 @@ def render_mesh_pbr_camera_hdr(
     roughness: Float32 = Float32(0.35),
     metallic: Float32 = Float32(0.0),
     light_intensity: Float32 = Float32(2.2),
+    light_w0: Float32 = Float32(-1.0),
+    light_w1: Float32 = Float32(0.0),
+    light_w2: Float32 = Float32(0.0),
+    light_w3: Float32 = Float32(0.0),
 ) -> Tuple[List[Float32], List[UInt8], List[Int]]:
-    """Perspective `UnrenderCamera` Z-buffered Cook-Torrance PBR/IBL rasterizer returning `(hdr_rgb, mask, tri_ids)`."""
+    """Perspective `UnrenderCamera` Z-buffered Cook-Torrance PBR/IBL rasterizer supporting either
+    single key light (`light_w0 < 0`) or 4-basis NNLS light weights, returning `(hdr_rgb, mask, tri_ids)`."""
     var w = cam.width
     var h = cam.height
     var n = w * h
@@ -1394,7 +1560,11 @@ def render_mesh_pbr_camera_hdr(
         proj_y.append(pr[1].y)
         proj_z.append(pr[2])
 
-    var ldir = Vec3(Float32(0.45), Float32(0.65), Float32(0.61)).normalized()
+    var use_basis = light_w0 >= Float32(0.0)
+    var l0 = _closed_loop_light_dir(0)
+    var l1 = _closed_loop_light_dir(1)
+    var l2 = _closed_loop_light_dir(2)
+    var l3 = _closed_loop_light_dir(3)
     for t in range(nt):
         var i0 = mesh.indices[t * 3]
         var i1 = mesh.indices[t * 3 + 1]
@@ -1443,10 +1613,97 @@ def render_mesh_pbr_camera_hdr(
                     var nrm = (n0 * w0 + n1 * w1 + n2 * w2).normalized()
                     if nrm.dot(vdir) < Float32(0.0):
                         nrm = Vec3(-nrm.x, -nrm.y, -nrm.z)
-                    var rgb = _shade_cook_torrance_ibl(nrm, vdir, ldir, albedo, roughness, metallic, light_intensity)
+                    var rgb: Vec3
+                    if use_basis:
+                        rgb = _shade_cook_torrance_ibl_only(nrm, vdir, albedo, roughness, metallic)
+                        if light_w0 > Float32(0.0):
+                            rgb = rgb + _shade_cook_torrance_direct_only(nrm, vdir, l0, albedo, roughness, metallic, light_w0)
+                        if light_w1 > Float32(0.0):
+                            rgb = rgb + _shade_cook_torrance_direct_only(nrm, vdir, l1, albedo, roughness, metallic, light_w1)
+                        if light_w2 > Float32(0.0):
+                            rgb = rgb + _shade_cook_torrance_direct_only(nrm, vdir, l2, albedo, roughness, metallic, light_w2)
+                        if light_w3 > Float32(0.0):
+                            rgb = rgb + _shade_cook_torrance_direct_only(nrm, vdir, l3, albedo, roughness, metallic, light_w3)
+                    else:
+                        rgb = _shade_cook_torrance_ibl(nrm, vdir, l0, albedo, roughness, metallic, light_intensity)
                     var b = idx * 3
                     hdr[b] = rgb.x; hdr[b + 1] = rgb.y; hdr[b + 2] = rgb.z
     return (hdr^, mask^, tri_ids^)
+
+
+def render_closed_loop_hdr(
+    mesh: NativeMesh,
+    params: ClosedLoopSceneParams,
+    width: Int,
+    height: Int,
+) -> Tuple[List[Float32], List[UInt8]]:
+    """Dispatches either perspective 6-DoF `UnrenderCamera` + 4-basis NNLS lighting or legacy 2D sphere pass."""
+    if params.use_perspective_6dof:
+        var cam = params.to_camera(width, height)
+        var r = render_mesh_pbr_camera_hdr(
+            mesh,
+            cam,
+            Vec3(params.albedo_r, params.albedo_g, params.albedo_b),
+            params.roughness,
+            params.metallic,
+            params.light_intensity,
+            params.light_w0,
+            params.light_w1,
+            params.light_w2,
+            params.light_w3,
+        )
+        return (r[0].copy(), r[1].copy())
+    return render_mesh_pbr_hdr(mesh, params, width, height, params.metallic)
+
+
+def _fit_light_basis_weights_for_params(
+    mesh: NativeMesh,
+    params: ClosedLoopSceneParams,
+    ref_hdr_rgb: List[Float32],
+    ref_mask: List[UInt8],
+    width: Int,
+    height: Int,
+) -> LightBasisFit:
+    """Renders 4 directional unit-intensity light basis images (minus IBL) over foreground pixels
+    and solves optimal non-negative light weights via `fit_light_basis_nnls` (#017)."""
+    var cam = params.to_camera(width, height)
+    var albedo = Vec3(params.albedo_r, params.albedo_g, params.albedo_b)
+    var ibl_only = render_mesh_pbr_camera_hdr(
+        mesh, cam, albedo, params.roughness, params.metallic, Float32(0.0),
+        Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0),
+    )
+    var fg_indices = List[Int]()
+    var n = width * height
+    for idx in range(n):
+        if ibl_only[1][idx] > 0 and idx < len(ref_mask) and ref_mask[idx] > 0:
+            fg_indices.append(idx)
+    if len(fg_indices) == 0:
+        return LightBasisFit()
+
+    var target = List[Float32](capacity=len(fg_indices) * 3)
+    for fi in range(len(fg_indices)):
+        var b = fg_indices[fi] * 3
+        for ch in range(3):
+            var v = ref_hdr_rgb[b + ch] - ibl_only[0][b + ch]
+            target.append(v if v > Float32(0.0) else Float32(0.0))
+
+    var basis = List[List[Float32]](capacity=4)
+    for k in range(4):
+        var w0 = Float32(1.0) if k == 0 else Float32(0.0)
+        var w1 = Float32(1.0) if k == 1 else Float32(0.0)
+        var w2 = Float32(1.0) if k == 2 else Float32(0.0)
+        var w3 = Float32(1.0) if k == 3 else Float32(0.0)
+        var rk = render_mesh_pbr_camera_hdr(
+            mesh, cam, albedo, params.roughness, params.metallic, Float32(1.0), w0, w1, w2, w3
+        )
+        var col = List[Float32](capacity=len(fg_indices) * 3)
+        for fi in range(len(fg_indices)):
+            var b = fg_indices[fi] * 3
+            for ch in range(3):
+                var d = rk[0][b + ch] - ibl_only[0][b + ch]
+                col.append(d if d > Float32(0.0) else Float32(0.0))
+        basis.append(col^)
+    return fit_light_basis_nnls(basis, target, iters=48)
 
 
 def render_parametric_sphere_hdr(
@@ -1459,6 +1716,8 @@ def render_parametric_sphere_hdr(
 
 struct ClosedLoopFitResult(Copyable, ImplicitlyCopyable, Movable):
     var params: ClosedLoopSceneParams
+    var fitted_camera: UnrenderCamera
+    var light_basis_rmse: Float32
     var initial_loss: Float32
     var final_loss: Float32
     var initial_hdr_flip: Float32
@@ -1468,6 +1727,8 @@ struct ClosedLoopFitResult(Copyable, ImplicitlyCopyable, Movable):
 
     def __init__(out self):
         self.params = ClosedLoopSceneParams()
+        self.fitted_camera = UnrenderCamera()
+        self.light_basis_rmse = Float32(0.0)
         self.initial_loss = Float32(1.0)
         self.final_loss = Float32(1.0)
         self.initial_hdr_flip = Float32(1.0)
@@ -1477,24 +1738,45 @@ struct ClosedLoopFitResult(Copyable, ImplicitlyCopyable, Movable):
 
 
 def _params_to_vec(p: ClosedLoopSceneParams) -> List[Float32]:
-    var v = List[Float32](capacity=8)
+    if p.use_perspective_6dof:
+        var v = List[Float32](capacity=11)
+        v.append(p.cam_pos_x); v.append(p.cam_pos_y); v.append(p.cam_pos_z)
+        v.append(p.cam_yaw_deg); v.append(p.cam_pitch_deg); v.append(p.cam_roll_deg)
+        v.append(p.albedo_r); v.append(p.albedo_g); v.append(p.albedo_b)
+        v.append(p.roughness); v.append(p.metallic)
+        return v^
+    var v = List[Float32](capacity=9)
     v.append(p.center_x); v.append(p.center_y); v.append(p.radius_px)
     v.append(p.albedo_r); v.append(p.albedo_g); v.append(p.albedo_b)
-    v.append(p.light_intensity); v.append(p.roughness)
+    v.append(p.light_intensity); v.append(p.roughness); v.append(p.metallic)
     return v^
 
 
-def _vec_to_params(v: List[Float32], width: Int, height: Int) -> ClosedLoopSceneParams:
-    return ClosedLoopSceneParams(
-        max(Float32(2.0), min(Float32(width - 2), v[0])),
-        max(Float32(2.0), min(Float32(height - 2), v[1])),
-        max(Float32(2.0), min(Float32(min(width, height)) * Float32(0.48), v[2])),
-        max(Float32(0.02), min(Float32(1.0), v[3])),
-        max(Float32(0.02), min(Float32(1.0), v[4])),
-        max(Float32(0.02), min(Float32(1.0), v[5])),
-        max(Float32(0.1), min(Float32(12.0), v[6])),
-        max(Float32(0.08), min(Float32(0.95), v[7])),
-    )
+def _vec_to_params(v: List[Float32], width: Int, height: Int, template: ClosedLoopSceneParams) -> ClosedLoopSceneParams:
+    var out = template
+    if template.use_perspective_6dof:
+        out.cam_pos_x = max(Float32(-12.0), min(Float32(12.0), v[0]))
+        out.cam_pos_y = max(Float32(-12.0), min(Float32(12.0), v[1]))
+        out.cam_pos_z = max(Float32(1.2), min(Float32(20.0), v[2]))
+        out.cam_yaw_deg = max(Float32(-60.0), min(Float32(60.0), v[3]))
+        out.cam_pitch_deg = max(Float32(-60.0), min(Float32(60.0), v[4]))
+        out.cam_roll_deg = max(Float32(-45.0), min(Float32(45.0), v[5]))
+        out.albedo_r = max(Float32(0.02), min(Float32(1.0), v[6]))
+        out.albedo_g = max(Float32(0.02), min(Float32(1.0), v[7]))
+        out.albedo_b = max(Float32(0.02), min(Float32(1.0), v[8]))
+        out.roughness = max(Float32(0.06), min(Float32(0.95), v[9]))
+        out.metallic = max(Float32(0.0), min(Float32(1.0), v[10]))
+        return out
+    out.center_x = max(Float32(2.0), min(Float32(width - 2), v[0]))
+    out.center_y = max(Float32(2.0), min(Float32(height - 2), v[1]))
+    out.radius_px = max(Float32(2.0), min(Float32(min(width, height)) * Float32(0.48), v[2]))
+    out.albedo_r = max(Float32(0.02), min(Float32(1.0), v[3]))
+    out.albedo_g = max(Float32(0.02), min(Float32(1.0), v[4]))
+    out.albedo_b = max(Float32(0.02), min(Float32(1.0), v[5]))
+    out.light_intensity = max(Float32(0.1), min(Float32(12.0), v[6]))
+    out.roughness = max(Float32(0.08), min(Float32(0.95), v[7]))
+    out.metallic = max(Float32(0.0), min(Float32(1.0), v[8]))
+    return out
 
 
 def optimize_unrender_closed_loop(
@@ -1506,11 +1788,14 @@ def optimize_unrender_closed_loop(
     iters: Int = 24,
     mesh: NativeMesh = NativeMesh(),
 ) -> ClosedLoopFitResult:
-    """Closed-loop SPSA + coordinate refinement using the Pure-Mojo rasterized `NativeMesh` Cook-Torrance PBR/IBL forward pass."""
+    """Closed-loop SPSA + NNLS light-basis refinement jointly optimizing 6-DoF perspective `UnrenderCamera`
+    pose (or 2D sphere pose), albedo, roughness, `metallic`, and `fit_light_basis_nnls` light weights (#017)."""
     var active_mesh = mesh.copy() if len(mesh.indices) >= 3 else _build_default_pbr_sphere_mesh(16, 10)
     var res = ClosedLoopFitResult()
-    var v = _params_to_vec(init_params)
-    var init_render = render_mesh_pbr_hdr(active_mesh, init_params, width, height)
+    var cur_template = init_params
+    var v = _params_to_vec(cur_template)
+    var dim = len(v)
+    var init_render = render_closed_loop_hdr(active_mesh, cur_template, width, height)
     var init_sc = score_hdr_flip_and_chamfer(init_render[0], ref_hdr_rgb, init_render[1], ref_mask, width, height)
     res.initial_loss = init_sc.total_loss
     res.initial_hdr_flip = init_sc.hdr_flip
@@ -1520,53 +1805,60 @@ def optimize_unrender_closed_loop(
     var best_flip = init_sc.hdr_flip
     var best_chamfer = init_sc.chamfer_px
 
-    var step_scale = List[Float32](capacity=8)
-    step_scale.append(Float32(1.2)); step_scale.append(Float32(1.2)); step_scale.append(Float32(1.0))
-    step_scale.append(Float32(0.15)); step_scale.append(Float32(0.15)); step_scale.append(Float32(0.15))
-    step_scale.append(Float32(0.5)); step_scale.append(Float32(0.12))
+    var step_scale = List[Float32](capacity=dim)
+    if cur_template.use_perspective_6dof:
+        # [cam_x, cam_y, cam_z, yaw_deg, pitch_deg, roll_deg, alb_r, alb_g, alb_b, roughness, metallic]
+        step_scale.append(Float32(0.25)); step_scale.append(Float32(0.25)); step_scale.append(Float32(0.35))
+        step_scale.append(Float32(4.0)); step_scale.append(Float32(4.0)); step_scale.append(Float32(4.0))
+        step_scale.append(Float32(0.15)); step_scale.append(Float32(0.15)); step_scale.append(Float32(0.15))
+        step_scale.append(Float32(0.12)); step_scale.append(Float32(0.15))
+    else:
+        step_scale.append(Float32(1.2)); step_scale.append(Float32(1.2)); step_scale.append(Float32(1.0))
+        step_scale.append(Float32(0.15)); step_scale.append(Float32(0.15)); step_scale.append(Float32(0.15))
+        step_scale.append(Float32(0.5)); step_scale.append(Float32(0.12)); step_scale.append(Float32(0.15))
 
     var rng: UInt32 = UInt32(0x9E3779B9)
     for it in range(max(1, iters)):
         res.iterations = it + 1
         var decay = Float32(1.0) / (Float32(1.0) + Float32(it) * Float32(0.08))
-        # Deterministic Rademacher perturbation vector for SPSA gradient estimate
-        var delta = List[Float32](length=8, fill=Float32(1.0))
+        var delta = List[Float32](length=dim, fill=Float32(1.0))
         var vp = best_v.copy()
         var vm = best_v.copy()
-        for d in range(8):
+        for d in range(dim):
             rng = rng * UInt32(1664525) + UInt32(1013904223)
             var sgn = Float32(1.0) if ((rng >> 31) == UInt32(0)) else Float32(-1.0)
             var ck = step_scale[d] * Float32(0.45) * decay
             delta[d] = sgn * ck
             vp[d] += delta[d]
             vm[d] -= delta[d]
-        var rp = render_mesh_pbr_hdr(active_mesh, _vec_to_params(vp, width, height), width, height)
-        var rm = render_mesh_pbr_hdr(active_mesh, _vec_to_params(vm, width, height), width, height)
+        var pp = _vec_to_params(vp, width, height, cur_template)
+        var pm = _vec_to_params(vm, width, height, cur_template)
+        var rp = render_closed_loop_hdr(active_mesh, pp, width, height)
+        var rm = render_closed_loop_hdr(active_mesh, pm, width, height)
         var sp = score_hdr_flip_and_chamfer(rp[0], ref_hdr_rgb, rp[1], ref_mask, width, height)
         var sm = score_hdr_flip_and_chamfer(rm[0], ref_hdr_rgb, rm[1], ref_mask, width, height)
 
-        # Keep whichever probe improved directly, plus take an SPSA gradient step
         if sp.total_loss < best_loss:
             best_loss = sp.total_loss
             best_flip = sp.hdr_flip
             best_chamfer = sp.chamfer_px
-            best_v = _params_to_vec(_vec_to_params(vp, width, height))
+            best_v = _params_to_vec(pp)
         if sm.total_loss < best_loss:
             best_loss = sm.total_loss
             best_flip = sm.hdr_flip
             best_chamfer = sm.chamfer_px
-            best_v = _params_to_vec(_vec_to_params(vm, width, height))
+            best_v = _params_to_vec(pm)
 
         var diff = sp.total_loss - sm.total_loss
         var cand = best_v.copy()
-        for d in range(8):
+        for d in range(dim):
             if abs(delta[d]) > Float32(1.0e-6):
                 var g_est = diff / (Float32(2.0) * delta[d])
                 var lr = step_scale[d] * step_scale[d] * Float32(0.35) * decay
                 var upd = max(-step_scale[d] * decay, min(step_scale[d] * decay, -lr * g_est))
                 cand[d] += upd
-        var cand_p = _vec_to_params(cand, width, height)
-        var rc = render_mesh_pbr_hdr(active_mesh, cand_p, width, height)
+        var cand_p = _vec_to_params(cand, width, height, cur_template)
+        var rc = render_closed_loop_hdr(active_mesh, cand_p, width, height)
         var sc = score_hdr_flip_and_chamfer(rc[0], ref_hdr_rgb, rc[1], ref_mask, width, height)
         if sc.total_loss < best_loss:
             best_loss = sc.total_loss
@@ -1574,7 +1866,35 @@ def optimize_unrender_closed_loop(
             best_chamfer = sc.chamfer_px
             best_v = _params_to_vec(cand_p)
 
-    res.params = _vec_to_params(best_v, width, height)
+        # Periodically refit 4-basis NNLS lighting weights in 6-DoF perspective mode
+        if cur_template.use_perspective_6dof and ((it + 1) % 6 == 0 or it + 1 == max(1, iters)):
+            var cur_best_p = _vec_to_params(best_v, width, height, cur_template)
+            var lf = _fit_light_basis_weights_for_params(
+                active_mesh, cur_best_p, ref_hdr_rgb, ref_mask, width, height
+            )
+            if len(lf.weights) == 4:
+                var with_l = cur_best_p
+                with_l.light_w0 = max(Float32(0.0), min(Float32(12.0), lf.weights[0]))
+                with_l.light_w1 = max(Float32(0.0), min(Float32(12.0), lf.weights[1]))
+                with_l.light_w2 = max(Float32(0.0), min(Float32(12.0), lf.weights[2]))
+                with_l.light_w3 = max(Float32(0.0), min(Float32(12.0), lf.weights[3]))
+                with_l.light_intensity = max(Float32(0.1), with_l.light_w0 + with_l.light_w1 + with_l.light_w2 + with_l.light_w3)
+                var rl = render_closed_loop_hdr(active_mesh, with_l, width, height)
+                var sl = score_hdr_flip_and_chamfer(rl[0], ref_hdr_rgb, rl[1], ref_mask, width, height)
+                if sl.total_loss <= best_loss + Float32(1.0e-4):
+                    best_loss = sl.total_loss
+                    best_flip = sl.hdr_flip
+                    best_chamfer = sl.chamfer_px
+                    cur_template.light_w0 = with_l.light_w0
+                    cur_template.light_w1 = with_l.light_w1
+                    cur_template.light_w2 = with_l.light_w2
+                    cur_template.light_w3 = with_l.light_w3
+                    cur_template.light_intensity = with_l.light_intensity
+                    res.light_basis_rmse = lf.residual_rmse
+
+    var final_p = _vec_to_params(best_v, width, height, cur_template)
+    res.params = final_p
+    res.fitted_camera = final_p.to_camera(width, height)
     res.final_loss = best_loss
     res.final_hdr_flip = best_flip
     res.final_chamfer_px = best_chamfer

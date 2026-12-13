@@ -895,7 +895,8 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
     var rtc_x = 0.0
     var rtc_y = 0.0
     var rtc_z = 0.0
-    return _parse_native_glb_impl(file, source_path, has_rtc, rtc_x, rtc_y, rtc_z)
+    var extras = GltfSceneExtras()
+    return _parse_native_glb_impl(file, source_path, has_rtc, rtc_x, rtc_y, rtc_z, extras)
 
 
 def parse_native_glb_with_rtc(
@@ -906,7 +907,8 @@ def parse_native_glb_with_rtc(
     var rtc_x = 0.0
     var rtc_y = 0.0
     var rtc_z = 0.0
-    var model = _parse_native_glb_impl(file, source_path, has_rtc, rtc_x, rtc_y, rtc_z)
+    var extras = GltfSceneExtras()
+    var model = _parse_native_glb_impl(file, source_path, has_rtc, rtc_x, rtc_y, rtc_z, extras)
     return (model^, has_rtc, rtc_x, rtc_y, rtc_z)
 
 
@@ -917,11 +919,13 @@ def _parse_native_glb_impl(
     mut out_rtc_x: Float64,
     mut out_rtc_y: Float64,
     mut out_rtc_z: Float64,
+    mut out_extras: GltfSceneExtras,
 ) -> NativeModel:
     out_has_rtc = False
     out_rtc_x = 0.0
     out_rtc_y = 0.0
     out_rtc_z = 0.0
+    out_extras = GltfSceneExtras()
     var model = NativeModel()
     if len(file) < 20 or little_u32(file, 0) != 0x46546C67 or little_u32(file, 4) != 2 or little_u32(file, 8) != len(file):
         return model^
@@ -1767,6 +1771,10 @@ def _parse_native_glb_impl(
                 var arg = document.text(document.object_get(event, "arg"))
                 animation.events.append(ClipEvent(kind, arg, time))
         model.animations.append(animation^)
+    # Single-pass extraction of GltfSceneExtras (cameras, punctual lights, variants, material extensions)
+    # directly from the already-parsed JSON document & threaded onto `NativeModel` metadata (#064).
+    out_extras = extract_gltf_scene_extras_from_doc(document)
+    _apply_gltf_scene_extras_to_model(model, out_extras, document)
     return model^
 
 
@@ -2686,20 +2694,24 @@ struct GltfPunctualLight(Copyable, Movable):
 
 
 struct GltfSceneExtras(Copyable, Movable):
-    """Structured round-trip container for glTF 2.0 cameras, punctual lights, and extended PBR materials."""
+    """Structured round-trip container for glTF 2.0 cameras, punctual lights, material variants,
+    and extended PBR materials."""
     var materials: List[GltfMaterialExtension]
     var cameras: List[GltfCamera]
     var lights: List[GltfPunctualLight]
+    var variants: List[String]
 
     def __init__(out self):
         self.materials = List[GltfMaterialExtension]()
         self.cameras = List[GltfCamera]()
         self.lights = List[GltfPunctualLight]()
+        self.variants = List[String]()
 
     def __init__(out self, *, copy: Self):
         self.materials = copy.materials.copy()
         self.cameras = copy.cameras.copy()
         self.lights = copy.lights.copy()
+        self.variants = copy.variants.copy()
 
     def find_material_ext(self, mat_idx: Int) -> Int:
         for i in range(len(self.materials)):
@@ -2708,38 +2720,58 @@ struct GltfSceneExtras(Copyable, Movable):
         return -1
 
 
-def parse_gltf_scene_extras(file: List[UInt8]) -> GltfSceneExtras:
-    """Extracts `KHR_materials_{transmission,ior,volume,unlit}`, `cameras[]`, and `KHR_lights_punctual`
-    (including node camera/light bindings) from a GLB 2.0 binary."""
+def _apply_gltf_scene_extras_to_model(
+    mut model: NativeModel,
+    extras: GltfSceneExtras,
+    doc: JsonDocument,
+):
+    """Threads single-pass `GltfSceneExtras` (cameras, lights, material extensions) onto `NativeModel`
+    mesh & node metadata so callers inspecting `NativeModel` don't need to re-parse glTF JSON (#064)."""
+    # Annotate camera/light nodes with deterministic display_name metadata when unlabeled
+    for ci in range(len(extras.cameras)):
+        var ni = extras.cameras[ci].node_index
+        if ni >= 0 and ni < len(model.nodes) and model.nodes[ni].display_name.byte_length() == 0:
+            model.nodes[ni].display_name = "gltf:camera:" + extras.cameras[ci].name
+    for li in range(len(extras.lights)):
+        var ni = extras.lights[li].node_index
+        if ni >= 0 and ni < len(model.nodes) and model.nodes[ni].display_name.byte_length() == 0:
+            model.nodes[ni].display_name = (
+                "gltf:light:" + extras.lights[li].kind + ":" + extras.lights[li].name
+            )
+    # Apply KHR_materials_{transmission,ior,volume,unlit} onto NativeMesh material properties
+    if len(extras.materials) == 0:
+        return
+    var mats = doc.object_get(doc.root, "materials")
+    var mat_names = List[String](capacity=doc.array_size(mats))
+    for mi in range(doc.array_size(mats)):
+        mat_names.append(doc.text(doc.object_get(doc.at(mats, mi), "name")))
+    for k in range(len(model.meshes)):
+        var matched_mi = -1
+        if model.meshes[k].material_name.byte_length() > 0:
+            for mi in range(len(mat_names)):
+                if mat_names[mi] == model.meshes[k].material_name:
+                    matched_mi = mi
+                    break
+        if matched_mi < 0 and k < len(mat_names):
+            matched_mi = k
+        if matched_mi < 0:
+            continue
+        var ext_idx = extras.find_material_ext(matched_mi)
+        if ext_idx < 0:
+            continue
+        ref mext = extras.materials[ext_idx]
+        if mext.has_ior:
+            model.meshes[k].iridescence_ior = mext.ior
+        if mext.transmission_factor > Float32(0.0) and model.meshes[k].alpha_mode == 0:
+            model.meshes[k].alpha_mode = 2  # BLEND for transmissive surfaces
+        if mext.unlit and model.meshes[k].emissive_strength <= Float32(0.0):
+            model.meshes[k].emissive_strength = Float32(1.0)
+
+
+def extract_gltf_scene_extras_from_doc(doc: JsonDocument) -> GltfSceneExtras:
+    """Single-pass extraction of `KHR_materials_{transmission,ior,volume,unlit}`, `KHR_materials_variants`,
+    `cameras[]`, and `KHR_lights_punctual` from an already-parsed glTF `JsonDocument`."""
     var out = GltfSceneExtras()
-    if len(file) < 20:
-        return out^
-    var magic = (
-        UInt32(file[0])
-        | (UInt32(file[1]) << 8)
-        | (UInt32(file[2]) << 16)
-        | (UInt32(file[3]) << 24)
-    )
-    if magic != 0x46546C67:
-        return out^
-    var json_len = Int(
-        UInt32(file[12])
-        | (UInt32(file[13]) << 8)
-        | (UInt32(file[14]) << 16)
-        | (UInt32(file[15]) << 24)
-    )
-    var chunk_type = (
-        UInt32(file[16])
-        | (UInt32(file[17]) << 8)
-        | (UInt32(file[18]) << 16)
-        | (UInt32(file[19]) << 24)
-    )
-    if chunk_type != 0x4E4F534A or json_len <= 0 or 20 + json_len > len(file):
-        return out^
-    var json_bytes = List[UInt8](capacity=json_len)
-    for i in range(json_len):
-        json_bytes.append(file[20 + i])
-    var doc = parse_json(json_bytes)
     if not doc.valid or doc.root < 0:
         return out^
 
@@ -2814,7 +2846,7 @@ def parse_gltf_scene_extras(file: List[UInt8]) -> GltfSceneExtras:
                 cam.zfar = Float32(doc.number(doc.object_get(o, "zfar"), 100.0))
         out.cameras.append(cam^)
 
-    # 3. KHR_lights_punctual
+    # 3. KHR_lights_punctual & KHR_materials_variants
     var root_exts = doc.object_get(doc.root, "extensions")
     if root_exts >= 0:
         var lp_ext = doc.object_get(root_exts, "KHR_lights_punctual")
@@ -2839,6 +2871,12 @@ def parse_gltf_scene_extras(file: List[UInt8]) -> GltfSceneExtras:
                     l.inner_cone_angle = Float32(doc.number(doc.object_get(spot, "innerConeAngle"), 0.0))
                     l.outer_cone_angle = Float32(doc.number(doc.object_get(spot, "outerConeAngle"), 0.7853982))
                 out.lights.append(l^)
+        var mv_ext = doc.object_get(root_exts, "KHR_materials_variants")
+        if mv_ext >= 0:
+            var vars = doc.object_get(mv_ext, "variants")
+            for vi in range(doc.array_size(vars)):
+                var vname = doc.text(doc.object_get(doc.at(vars, vi), "name"), "Variant_" + String(vi))
+                out.variants.append(vname^)
 
     # 4. Bind node indices for cameras & punctual lights
     var nodes = doc.object_get(doc.root, "nodes")
@@ -2858,11 +2896,48 @@ def parse_gltf_scene_extras(file: List[UInt8]) -> GltfSceneExtras:
     return out^
 
 
+def parse_gltf_scene_extras(file: List[UInt8]) -> GltfSceneExtras:
+    """Extracts `KHR_materials_{transmission,ior,volume,unlit}`, `KHR_materials_variants`,
+    `cameras[]`, and `KHR_lights_punctual` from a GLB 2.0 binary."""
+    if len(file) < 20:
+        return GltfSceneExtras()
+    var magic = (
+        UInt32(file[0])
+        | (UInt32(file[1]) << 8)
+        | (UInt32(file[2]) << 16)
+        | (UInt32(file[3]) << 24)
+    )
+    if magic != 0x46546C67:
+        return GltfSceneExtras()
+    var json_len = Int(
+        UInt32(file[12])
+        | (UInt32(file[13]) << 8)
+        | (UInt32(file[14]) << 16)
+        | (UInt32(file[15]) << 24)
+    )
+    var chunk_type = (
+        UInt32(file[16])
+        | (UInt32(file[17]) << 8)
+        | (UInt32(file[18]) << 16)
+        | (UInt32(file[19]) << 24)
+    )
+    if chunk_type != 0x4E4F534A or json_len <= 0 or 20 + json_len > len(file):
+        return GltfSceneExtras()
+    var json_bytes = List[UInt8](capacity=json_len)
+    for i in range(json_len):
+        json_bytes.append(file[20 + i])
+    var doc = parse_json(json_bytes)
+    return extract_gltf_scene_extras_from_doc(doc)
+
+
 def parse_native_glb_with_extras(
     file: List[UInt8], source_path: String = ""
 ) -> Tuple[NativeModel, GltfSceneExtras]:
-    """Parses a GLB 2.0 binary into `(NativeModel, GltfSceneExtras)` including cameras, punctual lights,
-    and `KHR_materials_{transmission,ior,volume,unlit}`."""
-    var model = parse_native_glb(file, source_path)
-    var extras = parse_gltf_scene_extras(file)
+    """Single-pass GLB 2.0 parser returning `(NativeModel, GltfSceneExtras)` with zero JSON re-parsing (#064)."""
+    var has_rtc = False
+    var rtc_x = 0.0
+    var rtc_y = 0.0
+    var rtc_z = 0.0
+    var extras = GltfSceneExtras()
+    var model = _parse_native_glb_impl(file, source_path, has_rtc, rtc_x, rtc_y, rtc_z, extras)
     return (model^, extras^)

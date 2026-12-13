@@ -12,6 +12,7 @@ from flint.assets.model import NativeMesh
 from flint.assets.mesh_kit import (
     unit, EdgeMap, copy_mesh_material, pair_key, pos_at, vpos, weld_positions, mesh_bounds,
 )
+from flint.core.detsort import MinHeap, f32_to_sortable_u32
 from flint.core.math import Vec2, Vec3
 
 
@@ -226,65 +227,11 @@ struct UnwrapResult(Movable):
         self.splits = 0
 
 
-# ------------------------------------------------------------------------------- min-heap
-
-struct _CostHeap(Movable):
-    var cost: List[Float32]
-    var face: List[Int]
-    var chart: List[Int]
-
-    def __init__(out self):
-        self.cost = List[Float32]()
-        self.face = List[Int]()
-        self.chart = List[Int]()
-
-    def size(self) -> Int:
-        return len(self.cost)
-
-    def clear(mut self):
-        self.cost.clear()
-        self.face.clear()
-        self.chart.clear()
-
-    def _swap(mut self, i: Int, j: Int):
-        var c = self.cost[i]; self.cost[i] = self.cost[j]; self.cost[j] = c
-        var f = self.face[i]; self.face[i] = self.face[j]; self.face[j] = f
-        var h = self.chart[i]; self.chart[i] = self.chart[j]; self.chart[j] = h
-
-    def push(mut self, c: Float32, f: Int, ch: Int):
-        self.cost.append(c)
-        self.face.append(f)
-        self.chart.append(ch)
-        var i = len(self.cost) - 1
-        while i > 0:
-            var p = (i - 1) // 2
-            if self.cost[p] <= self.cost[i]:
-                break
-            self._swap(i, p)
-            i = p
-
-    def pop(mut self) -> Tuple[Float32, Int, Int]:
-        var top = (self.cost[0], self.face[0], self.chart[0])
-        var last = len(self.cost) - 1
-        self._swap(0, last)
-        _ = self.cost.pop()
-        _ = self.face.pop()
-        _ = self.chart.pop()
-        var n = len(self.cost)
-        var i = 0
-        while True:
-            var l = i * 2 + 1
-            var r = l + 1
-            var m = i
-            if l < n and self.cost[l] < self.cost[m]:
-                m = l
-            if r < n and self.cost[r] < self.cost[m]:
-                m = r
-            if m == i:
-                break
-            self._swap(i, m)
-            i = m
-        return top
+@fieldwise_init
+struct _ChartGrowItem(Copyable, ImplicitlyCopyable, Movable):
+    var cost: Float32
+    var face: Int
+    var chart: Int
 
 
 # ------------------------------------------------------------------------------- face graph
@@ -388,7 +335,7 @@ def _segment(g: _FaceGraph, cfg: UnwrapConfig) -> List[Int]:
     var n_sum = List[Vec3]()
     var c_sum = List[Vec3]()
     var a_sum = List[Float32]()
-    var heap = _CostHeap()
+    var heap = MinHeap[UInt32, _ChartGrowItem]()
 
     # pass 0: sequential growth gives initial seeds; later passes regrow from relaxed seeds at once
     for it in range(cfg.lloyd_iterations + 1):
@@ -425,14 +372,15 @@ def _segment(g: _FaceGraph, cfg: UnwrapConfig) -> List[Int]:
             for k in range(3):
                 var nb = g.adj[s * 3 + k]
                 if nb >= 0 and chart_of[nb] < 0:
-                    heap.push(_grow_cost(g, nb, s, k, g.fn_[s], g.fc[s], g.fa[s], cfg), nb, c)
+                    var gc = _grow_cost(g, nb, s, k, g.fn_[s], g.fc[s], g.fa[s], cfg)
+                    heap.push(f32_to_sortable_u32(gc), _ChartGrowItem(gc, nb, c))
         var next_unassigned = 0
         while True:
             # multi-source growth of all live charts
-            while heap.size() > 0:
-                var top = heap.pop()
-                var f = top[1]
-                var c = top[2]
+            while len(heap) > 0:
+                var top = heap.pop().value
+                var f = top.face
+                var c = top.chart
                 if chart_of[f] >= 0:
                     continue
                 var n_avg = unit(n_sum[c])
@@ -447,7 +395,8 @@ def _segment(g: _FaceGraph, cfg: UnwrapConfig) -> List[Int]:
                 for k in range(3):
                     var nb = g.adj[f * 3 + k]
                     if nb >= 0 and chart_of[nb] < 0:
-                        heap.push(_grow_cost(g, nb, f, k, nn, cen, a_sum[c], cfg), nb, c)
+                        var gc = _grow_cost(g, nb, f, k, nn, cen, a_sum[c], cfg)
+                        heap.push(f32_to_sortable_u32(gc), _ChartGrowItem(gc, nb, c))
             # seed a new chart on the next unassigned face
             while next_unassigned < g.nf and chart_of[next_unassigned] >= 0:
                 next_unassigned += 1
@@ -467,7 +416,8 @@ def _segment(g: _FaceGraph, cfg: UnwrapConfig) -> List[Int]:
             for k in range(3):
                 var nb = g.adj[s * 3 + k]
                 if nb >= 0 and chart_of[nb] < 0:
-                    heap.push(_grow_cost(g, nb, s, k, g.fn_[s], g.fc[s], g.fa[s], cfg), nb, c)
+                    var gc = _grow_cost(g, nb, s, k, g.fn_[s], g.fc[s], g.fa[s], cfg)
+                    heap.push(f32_to_sortable_u32(gc), _ChartGrowItem(gc, nb, c))
         # drop seeds of charts that never formed in this round
         while len(seeds) > len(n_sum):
             _ = seeds.pop()

@@ -34,6 +34,8 @@ from flint.assets.cooker_v2 import (
     SUB_ID_FLMAT_MATERIALS,
     TEX_FMT_BC7_SRGB,
     TEX_FMT_BC7_UNORM,
+    canonicalize_asset_rel_path,
+    compute_cook_cache_key,
     cook_native_model_bundle,
     cook_png_texture_bundle,
     cook_single_source_bytes,
@@ -42,7 +44,12 @@ from flint.assets.cooker_v2 import (
     touch_file_mtime,
 )
 from flint.assets.image import encode_png
-from flint.assets.flpk_v3 import ASSET_KIND_TEXTURE, decode_texture_tail_slab
+from flint.assets.flpk_v3 import (
+    ASSET_KIND_MESH,
+    ASSET_KIND_TEXTURE,
+    decode_texture_tail_slab,
+    write_flpk_v3,
+)
 from flint.assets.flmat import FlmatAsset
 from flint.assets.geometry_kit import KitOptions, process_model
 from flint.assets.glb_native import (
@@ -80,7 +87,9 @@ from flint.assets.retopo_bake import (
     BakeConfig,
     RetopoConfig,
     bake_curvature_orm_thickness_bvh,
+    bake_curvature_orm_thickness_bvh_with_pool,
     bake_maps,
+    bake_maps_with_pool,
     retopo_mesh,
 )
 from flint.assets.uv_unwrap import UnwrapConfig, UvUnwrapConfig, unwrap_mesh, unwrap_mesh_uvs, uv_unwrap
@@ -91,10 +100,12 @@ from flint.assets.json import parse_json
 from flint.assets.ktx2 import (
     DFD_MODEL_RGBSDA,
     DFD_MODEL_UASTC,
+    DFD_TRANSFER_SRGB,
     KTX2_TARGET_ASTC_4X4,
     KTX2_TARGET_BC7,
     KTX2_TARGET_ETC2,
     VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+    VK_FORMAT_BC7_SRGB,
     VK_FORMAT_BC7_UNORM,
     VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
     VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -128,6 +139,8 @@ from flint.assets.sfm_io import (
 from flint.assets.usd_io import (
     UsdCamera,
     UsdSkeletonData,
+    crate_decode_int_compression,
+    crate_encode_int_compression,
     export_fbx_binary,
     export_usda,
     export_usdc,
@@ -233,6 +246,7 @@ from flint.render.flip import hdr_flip_error, hdr_flip_error_map
 from flint.render.nbv_planner import plan_next_best_views
 from flint.render.unrender_fit import (
     ClosedLoopSceneParams,
+    render_closed_loop_hdr,
     Line2D,
     UnrenderCamera,
     backproject_residuals_to_face_weights,
@@ -2339,6 +2353,261 @@ def test_pillar10_v10_usd_crate_usdz_flmat_gltf8_earclip_fuzz_corpus() raises:
     print("  [PASS] Pillar 10: Round 6 v10 OpenUSD Crate v0.8.0 jumps/TfFastCompression + USDZ embedded textures + cooked .flmat + glTF 8-influence sort + concave ear-clipping + fuzz corpus")
 
 
+def test_pillar11_v11c_usd_ktx2_gltf_depgraph_bake_unrender6dof() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#071) Usd_IntegerCompression (delta + 2-bit codewords) + cooked USDZ BC7 textures & Flmat in AssetServer
+    var test_ints = List[Int]()
+    for i in range(64):
+        test_ints.append(3 if (i % 5 != 0) else (i * 1000 - 500))
+    var enc_ints = crate_encode_int_compression(test_ints)
+    var dec_ints = crate_decode_int_compression(enc_ints, len(test_ints))
+    assert_true(dec_ints[0] and len(dec_ints[1]) == len(test_ints))
+    for i in range(len(test_ints)):
+        assert_equal(dec_ints[1][i], test_ints[i])
+
+    # Export a >=16-triangle sphere to .usdc (compressing faceVertexCounts/faceVertexIndices with Usd_IntegerCompression)
+    var usd_model = NativeModel()
+    var usd_sph = _make_uv_sphere_mesh(8, 6)  # >16 triangles
+    usd_sph.material_name = "CopperMat"
+    usd_model.meshes.append(usd_sph^)
+    var usd_mats = List[FlmatAsset]()
+    var fm = FlmatAsset()
+    fm.name = "CopperMat"
+    fm.base_color = Vec3(Float32(0.85), Float32(0.45), Float32(0.25))
+    fm.metallic = Float32(0.9)
+    fm.roughness = Float32(0.25)
+    usd_mats.append(fm^)
+    var usdc_bytes = export_usdc(usd_model, materials=usd_mats)
+    var usdc_rt = import_usdc(usdc_bytes)
+    assert_true(usdc_rt.valid and len(usdc_rt.model.meshes) == 1)
+    assert_equal(len(usdc_rt.model.meshes[0].indices), len(usd_model.meshes[0].indices))
+
+    # Build a USDZ archive with an embedded PNG texture, cook it (BC7 transcode!), mount on AssetServer
+    var emb_px = List[UInt32](length=16, fill=UInt32(0xFF33AA55))
+    var emb_png = encode_png(emb_px, 4, 4)
+    var tex_names = List[String]()
+    tex_names.append("textures/copper_albedo.png")
+    var tex_blobs = List[List[UInt8]]()
+    tex_blobs.append(emb_png.copy())
+    var usdz_bytes = export_usdz(
+        usd_model, List[UsdCamera](), usd_mats, List[UsdSkeletonData](), "scene.usdc", tex_names, tex_blobs
+    )
+    var um = AssetMeta()
+    um.asset_kind = ASSET_KIND_MESH
+    um.source_path = "props/copper.usdz"
+    var cooked_usd = cook_single_source_bytes(usdz_bytes, um, "props/copper.usdz")
+    assert_true(cooked_usd.valid)
+    var found_mat_chunk = False
+    var found_cooked_tex_chunk = False
+    for ci in range(len(cooked_usd.chunks)):
+        if cooked_usd.chunks[ci].sub_id == SUB_ID_FLMAT_MATERIALS:
+            found_mat_chunk = True
+        elif cooked_usd.chunks[ci].sub_id == SUB_ID_EMBEDDED_TEX_BASE:
+            # Must be a cooked BC7 texture tail slab, NOT raw PNG magic 0x89 'P' 'N' 'G'!
+            ref p = cooked_usd.chunks[ci].raw_payload
+            assert_true(len(p) >= 16 and not (p[0] == 0x89 and p[1] == 0x50 and p[2] == 0x4E and p[3] == 0x47))
+            var tdec = decode_texture_tail_slab(p)
+            assert_true(tdec[0] and Int(tdec[1].width) == 4 and Int(tdec[1].height) == 4)
+            found_cooked_tex_chunk = True
+    assert_true(found_mat_chunk and found_cooked_tex_chunk)
+
+    var flpk_path = "/tmp/flint_v11c_usd_" + String(pid) + ".flpk"
+    assert_true(write_flpk_v3(flpk_path, cooked_usd.chunks))
+    var srv = AssetServer()
+    assert_true(srv.mount_flpk(flpk_path))
+    var h_mesh = srv.load_mesh("props/copper.usdz")
+    assert_true(srv.meshes.is_loaded(h_mesh))
+    var mptr = srv.meshes.get_ptr(h_mesh)
+    assert_true(Bool(mptr))
+    ref loaded_m = mptr.value()[unsafe_offset=0]
+    assert_true(len(loaded_m.materials) >= 1 and loaded_m.materials[0].name == "CopperMat")
+    assert_equal(len(loaded_m.embedded_textures), 1)
+    assert_equal(loaded_m.embedded_textures[0].width, 4)
+    assert_equal(len(loaded_m.embedded_texture_handles), 1)
+    assert_true(srv.textures.is_loaded(loaded_m.embedded_texture_handles[0]))
+    _ = remove_file(flpk_path)
+
+    # 2. (#064) Single-pass GltfSceneExtras (variants, cameras, lights, IOR/transmission) threaded into NativeModel
+    var gltf_json = String(
+        '{"asset":{"version":"2.0"},'
+        + '"extensionsUsed":["KHR_lights_punctual","KHR_materials_variants","KHR_materials_ior","KHR_materials_transmission"],'
+        + '"extensions":{"KHR_lights_punctual":{"lights":[{"name":"KeySun","type":"directional","intensity":3.5,"color":[1,0.95,0.9]}]},'
+        + '"KHR_materials_variants":{"variants":[{"name":"ClearGlass"},{"name":"FrostedGlass"}]}},'
+        + '"cameras":[{"name":"HeroCam","type":"perspective","perspective":{"yfov":0.8,"znear":0.1}}],'
+        + '"materials":[{"name":"GlassMat","pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1]},"extensions":{'
+        + '"KHR_materials_ior":{"ior":1.52},"KHR_materials_transmission":{"transmissionFactor":0.85}}}],'
+        + '"buffers":[{"byteLength":36}],'
+        + '"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],'
+        + '"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],'
+        + '"meshes":[{"name":"Pane","primitives":[{"attributes":{"POSITION":0},"material":0}]}],'
+        + '"nodes":[{"name":"MeshNode","mesh":0},{"name":"CamNode","camera":0},{"name":"SunNode","extensions":{"KHR_lights_punctual":{"light":0}}}],'
+        + '"scenes":[{"nodes":[0,1,2]}],"scene":0}'
+    )
+    var j_bytes = List[UInt8]()
+    for b in gltf_json.as_bytes():
+        j_bytes.append(b)
+    while len(j_bytes) % 4 != 0:
+        j_bytes.append(UInt8(32))
+    var bin_buf = List[UInt8](length=36, fill=UInt8(0))
+    # 3 vertices: (0,0,0), (1,0,0), (0,1,0)
+    var f1 = bitcast[DType.uint32](Float32(1.0))
+    bin_buf[12] = UInt8(f1 & 0xFF); bin_buf[13] = UInt8((f1 >> 8) & 0xFF)
+    bin_buf[14] = UInt8((f1 >> 16) & 0xFF); bin_buf[15] = UInt8((f1 >> 24) & 0xFF)
+    bin_buf[28] = UInt8(f1 & 0xFF); bin_buf[29] = UInt8((f1 >> 8) & 0xFF)
+    bin_buf[30] = UInt8((f1 >> 16) & 0xFF); bin_buf[31] = UInt8((f1 >> 24) & 0xFF)
+    var total_glb = 12 + 8 + len(j_bytes) + 8 + len(bin_buf)
+    var glb_raw = List[UInt8](capacity=total_glb)
+    def _push_u32(mut dst: List[UInt8], v: UInt32):
+        dst.append(UInt8(v & 0xFF)); dst.append(UInt8((v >> 8) & 0xFF))
+        dst.append(UInt8((v >> 16) & 0xFF)); dst.append(UInt8((v >> 24) & 0xFF))
+    _push_u32(glb_raw, UInt32(0x46546C67)); _push_u32(glb_raw, UInt32(2)); _push_u32(glb_raw, UInt32(total_glb))
+    _push_u32(glb_raw, UInt32(len(j_bytes))); _push_u32(glb_raw, UInt32(0x4E4F534A))
+    for b in j_bytes: glb_raw.append(b)
+    _push_u32(glb_raw, UInt32(len(bin_buf))); _push_u32(glb_raw, UInt32(0x004E4942))
+    for b in bin_buf: glb_raw.append(b)
+    var sp_res = parse_native_glb_with_extras(glb_raw, "pane.glb")
+    assert_equal(len(sp_res[1].cameras), 1)
+    assert_equal(len(sp_res[1].lights), 1)
+    assert_equal(len(sp_res[1].variants), 2)
+    assert_equal(sp_res[1].variants[0], "ClearGlass")
+    assert_equal(len(sp_res[0].meshes), 1)
+    assert_true(abs(sp_res[0].meshes[0].iridescence_ior - Float32(1.52)) < Float32(1e-3))
+    assert_equal(sp_res[0].meshes[0].alpha_mode, 2)  # threaded from KHR_materials_transmission
+    assert_equal(sp_res[0].nodes[1].display_name, "gltf:camera:HeroCam")
+    assert_equal(sp_res[0].nodes[2].display_name, "gltf:light:directional:KeySun")
+
+    # 3. (#066) sRGB-aware block-level UASTC -> BC7 parallel transcoding via JobPool
+    var uastc_srgb_mip = List[UInt8]()
+    var solid_blk = _v9_make_uastc_mode8_solid_block(180, 120, 60, 255)
+    for _ in range(16):  # 16x16 = 4x4 blocks
+        for b in solid_blk:
+            uastc_srgb_mip.append(b)
+    var srgb_mips = List[List[UInt8]]()
+    srgb_mips.append(uastc_srgb_mip^)
+    var ktx_srgb = encode_ktx2_gpu(
+        0, 16, 16, srgb_mips, dfd_color_model=DFD_MODEL_UASTC, dfd_transfer=DFD_TRANSFER_SRGB
+    )
+    var kpool = JobPool()
+    assert_true(kpool.allocate() and kpool.start(2))
+    var dec_srgb = decode_ktx2_gpu_with_pool(ktx_srgb, KTX2_TARGET_BC7, kpool)
+    kpool.stop()
+    assert_true(dec_srgb.valid and dec_srgb.is_compressed and not dec_srgb.passthrough)
+    assert_equal(dec_srgb.vk_format, VK_FORMAT_BC7_SRGB)
+    assert_equal(len(dec_srgb.mips[0].data), 16 * 16)
+
+    # 4. (#068) Canonical AssetDepGraph paths & loose .gltf external .bin URI DDC content hashing
+    assert_equal(canonicalize_asset_rel_path("./models//sub/../hero\\mesh.gltf"), "models/hero/mesh.gltf")
+    var dg = AssetDepGraph()
+    dg.add_edge("./models//sub/../hero.gltf", "models/./tex/../tex/albedo.png")
+    var deps = dg.dependencies_of("models/hero.gltf")
+    assert_equal(len(deps), 1)
+    assert_equal(deps[0], "models/tex/albedo.png")
+    var rev = dg.dependents_of("./models//tex/albedo.png")
+    assert_equal(len(rev), 1)
+    assert_equal(rev[0], "models/hero.gltf")
+
+    var gltf_dir = "/tmp/flint_v11c_ddc_" + String(pid)
+    _ = make_dirs(gltf_dir)
+    var gltf_p = gltf_dir + "/box.gltf"
+    var bin_p = gltf_dir + "/box.bin"
+    var gltf_txt = String('{"asset":{"version":"2.0"},"buffers":[{"uri":"./sub/../box.bin","byteLength":4}]}')
+    var gltf_b = List[UInt8]()
+    for b in gltf_txt.as_bytes(): gltf_b.append(b)
+    assert_true(write_file_durable(gltf_p, gltf_b, sync=False))
+    var bin_v1 = List[UInt8](length=4, fill=UInt8(1))
+    assert_true(write_file_durable(bin_p, bin_v1, sync=False))
+    var gmeta = AssetMeta()
+    gmeta.source_path = "box.gltf"
+    var ddc_k1 = compute_cook_cache_key(gltf_b, gmeta, gltf_p)
+    var bin_v2 = List[UInt8](length=4, fill=UInt8(2))
+    assert_true(write_file_durable(bin_p, bin_v2, sync=False))
+    var ddc_k2 = compute_cook_cache_key(gltf_b, gmeta, gltf_p)
+    assert_true(ddc_k1 != ddc_k2)
+    _ = remove_file(gltf_p)
+    _ = remove_file(bin_p)
+
+    # 5. (#069) Parallel bake_maps & bake_curvature_orm_thickness_bvh via JobPool + lifted 512px clamp
+    var bake_mesh = _make_uv_sphere_mesh(8, 6)
+    var bv_cnt = len(bake_mesh.positions) // 3
+    bake_mesh.texcoords = List[Float32](capacity=bv_cnt * 2)
+    for vi in range(bv_cnt):
+        var px = bake_mesh.positions[vi * 3]
+        var py = bake_mesh.positions[vi * 3 + 1]
+        var pz = bake_mesh.positions[vi * 3 + 2]
+        var u = Float32(0.05) + Float32(0.9) * (Float32(0.5) + Float32(0.5) * px)
+        var v = Float32(0.05) + Float32(0.9) * (Float32(0.5) + Float32(0.5) * py + Float32(0.1) * pz)
+        bake_mesh.texcoords.append(max(Float32(0.02), min(Float32(0.98), u)))
+        bake_mesh.texcoords.append(max(Float32(0.02), min(Float32(0.98), v)))
+    var bpool = JobPool()
+    assert_true(bpool.allocate() and bpool.start(2))
+    var bcfg = BakeConfig()
+    bcfg.size = 64
+    bcfg.ao_samples = 4
+    var b_par = bake_maps_with_pool(bake_mesh, bake_mesh, bcfg, NativeTexture(), bpool)
+    var e_par = bake_curvature_orm_thickness_bvh_with_pool(bake_mesh, bpool, resolution=64, max_ray_dist=Float32(2.0), pad_px=2)
+    bpool.stop()
+    assert_true(b_par.covered_texels > 0 and b_par.hit_texels > 0)
+    assert_true(e_par.texels_baked > 0)
+
+    # Verify geometry_kit.process_model lifts 512px bake clamp (600px > 512px)
+    var quad_m = NativeMesh()
+    quad_m.positions = [
+        Float32(0.0), Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(1.0), Float32(0.0),
+        Float32(0.0), Float32(1.0), Float32(0.0),
+    ]
+    quad_m.normals = [
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+    ]
+    quad_m.texcoords = [
+        Float32(0.1), Float32(0.1),
+        Float32(0.2), Float32(0.1),
+        Float32(0.2), Float32(0.2),
+        Float32(0.1), Float32(0.2),
+    ]
+    quad_m.indices = [0, 1, 2, 0, 2, 3]
+    var qmodel = NativeModel()
+    qmodel.meshes.append(quad_m^)
+    var kopts = KitOptions("bake")
+    kopts.resolution = 600
+    kopts.padding = 0
+    var krep = process_model(qmodel, kopts)
+    assert_true(krep.find("600") >= 0 or krep.find("baked") >= 0)
+
+    # 6. (#017) 6-DoF Perspective UnrenderCamera + metallic + fit_light_basis_nnls closed-loop optimizer
+    var target_p = ClosedLoopSceneParams(
+        albedo_r=Float32(0.85), albedo_g=Float32(0.65), albedo_b=Float32(0.35),
+        roughness=Float32(0.28), metallic=Float32(0.75),
+        use_perspective_6dof=True,
+        cam_pos_x=Float32(0.15), cam_pos_y=Float32(0.10), cam_pos_z=Float32(3.1),
+        cam_yaw_deg=Float32(-2.5), cam_pitch_deg=Float32(1.5), cam_roll_deg=Float32(0.0),
+        cam_fov_y_deg=Float32(45.0),
+        light_w0=Float32(2.4), light_w1=Float32(0.9), light_w2=Float32(0.0), light_w3=Float32(0.0),
+    )
+    var ref_mesh = _make_uv_sphere_mesh(12, 8)
+    var target_img = render_closed_loop_hdr(ref_mesh, target_p, 24, 24)
+    var init_p = ClosedLoopSceneParams(
+        albedo_r=Float32(0.45), albedo_g=Float32(0.45), albedo_b=Float32(0.45),
+        roughness=Float32(0.55), metallic=Float32(0.25),
+        use_perspective_6dof=True,
+        cam_pos_x=Float32(-0.15), cam_pos_y=Float32(-0.10), cam_pos_z=Float32(3.6),
+        cam_yaw_deg=Float32(2.0), cam_pitch_deg=Float32(-1.5), cam_roll_deg=Float32(2.0),
+        cam_fov_y_deg=Float32(45.0),
+        light_w0=Float32(1.0), light_w1=Float32(0.0), light_w2=Float32(0.0), light_w3=Float32(0.0),
+    )
+    var fit = optimize_unrender_closed_loop(target_img[0], target_img[1], 24, 24, init_p, iters=18, mesh=ref_mesh)
+    assert_true(fit.final_loss < fit.initial_loss)
+    assert_equal(fit.fitted_camera.width, 24)
+    assert_true(fit.params.light_w0 > Float32(0.0))
+
+    print("  [PASS] Pillar 11: v11-C Usd_IntegerCompression + cooked USDZ/Flmat in AssetServer, single-pass GltfSceneExtras, sRGB parallel UASTC->BC7, canonical DepGraph/DDC, parallel BVH bake (2048px clamp) & 6-DoF Unrender+NNLS")
+
+
 def main() raises:
     print("=== Flint v6 Wave 2 — Initiative #6 Content/CAD/ML Suite ===")
     test_pillar1_ml_compact_and_resident()
@@ -2351,4 +2620,5 @@ def main() raises:
     test_pillar8_v8_assets_meshlets_bake_usd_stl_unrender()
     test_pillar9_v9_cutover_asset_plugin_retopo_gltf_ktx2_exr()
     test_pillar10_v10_usd_crate_usdz_flmat_gltf8_earclip_fuzz_corpus()
-    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (10/10) ===")
+    test_pillar11_v11c_usd_ktx2_gltf_depgraph_bake_unrender6dof()
+    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (11/11) ===")

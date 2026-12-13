@@ -3121,10 +3121,37 @@ struct World(Movable):
                             best_len = slen
         return (best_sidx, best_len)
 
+    def _smallest_table_archetype_driver(self, req_table: ComponentBitSet) -> Int:
+        """Returns the required table component `tid` with the smallest `comp_to_archetypes[tid]` list, or `-1`."""
+        var best_tid = -1
+        var best_len = 0x7FFFFFFF
+        var wc = req_table.trimmed_word_count()
+        for wi in range(wc):
+            var w = req_table.word_at(wi)
+            while w != 0:
+                var tid = wi * 64 + _ctz64(w)
+                w &= w - 1
+                if tid >= 0 and tid < len(self.comp_to_archetypes):
+                    var cnt = len(self.comp_to_archetypes[tid])
+                    if cnt < best_len:
+                        best_len = cnt
+                        best_tid = tid
+                        if cnt == 0:
+                            return best_tid
+        return best_tid
+
     def _matching_archetype_entity_count(
         self, req_table: ComponentBitSet, ex_table: ComponentBitSet
     ) -> Int:
         var total = 0
+        var best_tid = self._smallest_table_archetype_driver(req_table)
+        if best_tid >= 0:
+            ref candidates = self.comp_to_archetypes[best_tid]
+            for ci in range(len(candidates)):
+                ref arch = self.archetypes[candidates[ci]]
+                if arch.table_mask.contains_all(req_table) and not arch.table_mask.intersects(ex_table):
+                    total += arch.entity_count()
+            return total
         for a in range(len(self.archetypes)):
             ref arch = self.archetypes[a]
             if arch.table_mask.contains_all(req_table) and not arch.table_mask.intersects(ex_table):
@@ -3136,7 +3163,11 @@ struct World(Movable):
         with_mask: ComponentBitSet,
         without_mask: ComponentBitSet = ComponentBitSet(),
     ) -> List[Entity]:
-        """Collects all live entities matching `with_mask` and excluding `without_mask`."""
+        """Collects all live entities matching `with_mask` and excluding `without_mask`.
+
+        Accelerates table-component queries via `comp_to_archetypes` inverted index intersection
+        (iterating matching archetype chunks directly instead of scanning all archetypes/slots).
+        """
         var out = List[Entity]()
         var req_table = with_mask.intersection(self.table_comp_mask)
         var req_sparse = with_mask.intersection(self.sparse_comp_mask)
@@ -3173,6 +3204,37 @@ struct World(Movable):
                     return out^
 
         var check_sparse = (not req_sparse.is_empty()) or (not ex_sparse.is_empty())
+        var best_tid = self._smallest_table_archetype_driver(req_table)
+        if best_tid >= 0:
+            ref candidates = self.comp_to_archetypes[best_tid]
+            if len(candidates) == 0:
+                return out^
+            if not check_sparse:
+                var est = 0
+                for ci in range(len(candidates)):
+                    ref arch = self.archetypes[candidates[ci]]
+                    if arch.table_mask.contains_all(req_table) and not arch.table_mask.intersects(ex_table):
+                        est += arch.entity_count()
+                if est == 0:
+                    return out^
+                out.reserve(est)
+            for ci in range(len(candidates)):
+                ref arch = self.archetypes[candidates[ci]]
+                if not arch.table_mask.contains_all(req_table):
+                    continue
+                if arch.table_mask.intersects(ex_table):
+                    continue
+                for ch in range(len(arch.chunks)):
+                    ref chunk = arch.chunks[ch]
+                    for r in range(chunk.count):
+                        var e = chunk.entities[r]
+                        if check_sparse:
+                            ref sm = self.entities[Int(e.index)].sparse_mask
+                            if not sm.contains_all(req_sparse) or sm.intersects(ex_sparse):
+                                continue
+                        out.append(e)
+            return out^
+
         for a in range(len(self.archetypes)):
             ref arch = self.archetypes[a]
             if not arch.table_mask.contains_all(req_table):
@@ -3296,6 +3358,23 @@ struct World(Movable):
                                 continue
                         out.append(e)
         return out^
+
+    def for_each_cached_chunk[
+        body: def(ChunkView) capturing -> None
+    ](
+        mut self,
+        required_tids: List[Int],
+        excluded_mask: ComponentBitSet = ComponentBitSet(),
+        write_mask: ComponentBitSet = ComponentBitSet(),
+        changed_since: UInt32 = 0,
+    ) -> Int:
+        """Executes sequential `for_each_chunk` using `self.query_cache` (zero per-call `QueryState` alloc)."""
+        var idx = self.query_cache.get_or_create_index(required_tids, excluded_mask)
+        var qs = QueryState()
+        swap(qs, self.query_cache.entries[idx])
+        var visited = self.for_each_chunk[body](qs, write_mask, changed_since)
+        swap(qs, self.query_cache.entries[idx])
+        return visited
 
     def par_for_each_cached_chunk[
         body: def(ChunkView, Int, Int) thin -> None
@@ -4780,3 +4859,33 @@ def par_for_each_chunk[
 ) -> Int:
     """Module-level helper forwarding to `world.par_for_each_chunk[body](query, pool, ...)`."""
     return world.par_for_each_chunk[body](query, pool, user_ctx, write_mask, changed_since)
+
+
+def for_each_cached_chunk[
+    body: def(ChunkView) capturing -> None
+](
+    mut world: World,
+    required_tids: List[Int],
+    excluded_mask: ComponentBitSet = ComponentBitSet(),
+    write_mask: ComponentBitSet = ComponentBitSet(),
+    changed_since: UInt32 = 0,
+) -> Int:
+    """Module-level helper forwarding to `world.for_each_cached_chunk[body](...)`."""
+    return world.for_each_cached_chunk[body](required_tids, excluded_mask, write_mask, changed_since)
+
+
+def par_for_each_cached_chunk[
+    body: def(ChunkView, Int, Int) thin -> None
+](
+    mut world: World,
+    required_tids: List[Int],
+    excluded_mask: ComponentBitSet,
+    mut pool: JobPool,
+    user_ctx: Int = 0,
+    write_mask: ComponentBitSet = ComponentBitSet(),
+    changed_since: UInt32 = 0,
+) -> Int:
+    """Module-level helper forwarding to `world.par_for_each_cached_chunk[body](...)`."""
+    return world.par_for_each_cached_chunk[body](
+        required_tids, excluded_mask, pool, user_ctx, write_mask, changed_since
+    )

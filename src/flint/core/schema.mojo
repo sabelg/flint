@@ -15,7 +15,10 @@ cooked binary asset headers:
 """
 from std.collections import Dict, List
 from std.math import isfinite, max, min
+from std.reflection import reflect
+from std.sys import size_of
 from flint.core.detmath import f64_bits, f64_from_bits
+from flint.core.math import Quat, Vec2, Vec3
 from flint.core.serial import (
     BlobReader,
     BlobWriter,
@@ -901,3 +904,275 @@ struct PodComponentSchema(Copyable, Movable):
         if reader.failed or not out.validate():
             raise Error("PodComponentSchema: invalid schema layout")
         return out^
+
+
+# ---------------------------------------------------------------------------
+# Compile-Time Struct Reflection TLV Encoding / Decoding (`std.reflection`)
+# ---------------------------------------------------------------------------
+
+
+def _tlv_type_id_for_field[F: AnyType]() -> UInt8:
+    comptime tname = reflect[F].name()
+    comptime if (
+        tname == reflect[Int].name()
+        or tname == reflect[Int64].name()
+        or tname == reflect[Int32].name()
+        or tname == reflect[Int16].name()
+        or tname == reflect[Int8].name()
+    ):
+        return CKPT_TYPE_I64
+    elif (
+        tname == reflect[UInt64].name()
+        or tname == reflect[UInt32].name()
+        or tname == reflect[UInt16].name()
+        or tname == reflect[UInt8].name()
+    ):
+        return CKPT_TYPE_U64
+    elif tname == reflect[Float32].name():
+        return CKPT_TYPE_F32
+    elif tname == reflect[Float64].name():
+        return CKPT_TYPE_F64
+    elif tname == reflect[Bool].name():
+        return CKPT_TYPE_BOOL
+    elif tname == reflect[String].name():
+        return CKPT_TYPE_STRING
+    else:
+        return CKPT_TYPE_BYTES
+
+
+def reflect_type_tree[T: AnyType](
+    schema_version: Int = 1,
+    min_reader_version: Int = 1,
+) -> TypeTreeSchema:
+    """Builds a self-describing `TypeTreeSchema` from compile-time `std.reflection.reflect[T]`."""
+    comptime R = reflect[T]
+    comptime names = R.field_names()
+    comptime types = R.field_types()
+    var tt = TypeTreeSchema(String(R.name()), schema_version, min_reader_version)
+    comptime for i in range(R.field_count()):
+        comptime fname = names[i]
+        comptime F = types[i]
+        tt.add_field(String(fname), _tlv_type_id_for_field[F](), schema_version)
+    return tt^
+
+
+def encode_struct_tlv[T: AnyType](
+    val: T,
+    schema_version: Int = 1,
+    min_reader_version: Int = 1,
+    extra_unknown: UnknownFieldBag = UnknownFieldBag(),
+) -> List[UInt8]:
+    """Encodes a Mojo struct into a self-describing, forward-compatible `SchemaTlv` byte stream
+    using compile-time field reflection (`std.reflection.reflect[T]`).
+
+    Primitive integers, floats, `Bool`, `String`, `Vec2`/`Vec3`/`Quat`, and `List[UInt8]`
+    are encoded as typed TLV fields keyed by field name; other POD fields fall back cleanly to
+    raw little-endian `CKPT_TYPE_BYTES` payloads.
+    """
+    comptime R = reflect[T]
+    comptime names = R.field_names()
+    comptime types = R.field_types()
+    var w = SchemaTlvWriter(schema_version)
+    w.write_type_tree(reflect_type_tree[T](schema_version, min_reader_version))
+    comptime for i in range(R.field_count()):
+        comptime fname = names[i]
+        comptime F = types[i]
+        comptime tname = reflect[F].name()
+        var tag = schema_field_tag(String(fname))
+        comptime if tname == reflect[Int].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[Int]()[unsafe_offset=0]
+            w.write_int(tag, v)
+        elif tname == reflect[Int64].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[Int64]()[unsafe_offset=0]
+            w.write_i64(tag, v)
+        elif tname == reflect[Int32].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[Int32]()[unsafe_offset=0]
+            w.write_i64(tag, Int64(v))
+        elif tname == reflect[Int16].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[Int16]()[unsafe_offset=0]
+            w.write_i64(tag, Int64(v))
+        elif tname == reflect[Int8].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[Int8]()[unsafe_offset=0]
+            w.write_i64(tag, Int64(v))
+        elif tname == reflect[UInt64].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[UInt64]()[unsafe_offset=0]
+            w.write_u64(tag, v)
+        elif tname == reflect[UInt32].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[UInt32]()[unsafe_offset=0]
+            w.write_u64(tag, UInt64(v))
+        elif tname == reflect[UInt16].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[UInt16]()[unsafe_offset=0]
+            w.write_u64(tag, UInt64(v))
+        elif tname == reflect[UInt8].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[UInt8]()[unsafe_offset=0]
+            w.write_u64(tag, UInt64(v))
+        elif tname == reflect[Float32].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[Float32]()[unsafe_offset=0]
+            w.write_f32(tag, v)
+        elif tname == reflect[Float64].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[Float64]()[unsafe_offset=0]
+            w.write_f64(tag, v)
+        elif tname == reflect[Bool].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[Bool]()[unsafe_offset=0]
+            w.write_bool(tag, v)
+        elif tname == reflect[String].name():
+            ref v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[String]()[unsafe_offset=0]
+            w.write_string(tag, v)
+        elif tname == reflect[Vec2].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[Vec2]()[unsafe_offset=0]
+            var b = List[UInt8](capacity=8)
+            _put_u32_le(b, float32_bits(v.x))
+            _put_u32_le(b, float32_bits(v.y))
+            w.write_bytes(tag, b)
+        elif tname == reflect[Vec3].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[Vec3]()[unsafe_offset=0]
+            var b = List[UInt8](capacity=12)
+            _put_u32_le(b, float32_bits(v.x))
+            _put_u32_le(b, float32_bits(v.y))
+            _put_u32_le(b, float32_bits(v.z))
+            w.write_bytes(tag, b)
+        elif tname == reflect[Quat].name():
+            var v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[Quat]()[unsafe_offset=0]
+            var b = List[UInt8](capacity=16)
+            _put_u32_le(b, float32_bits(v.x))
+            _put_u32_le(b, float32_bits(v.y))
+            _put_u32_le(b, float32_bits(v.z))
+            _put_u32_le(b, float32_bits(v.w))
+            w.write_bytes(tag, b)
+        elif tname == reflect[List[UInt8]].name():
+            ref v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[List[UInt8]]()[unsafe_offset=0]
+            w.write_bytes(tag, v)
+        else:
+            comptime fsz = size_of[F]()
+            var raw_ptr = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[UInt8]()
+            var b = List[UInt8](capacity=fsz)
+            for k in range(fsz):
+                b.append(raw_ptr[unsafe_offset=k])
+            w.write_bytes(tag, b)
+    if extra_unknown.count() > 0:
+        w.write_unknown_bag(extra_unknown)
+    return w.finish()
+
+
+def decode_struct_tlv[T: AnyType](
+    raw: List[UInt8],
+    mut out: T,
+    mut preserved_unknown: UnknownFieldBag,
+    reader_version: Int = 1,
+) raises -> Int:
+    """Decodes a `SchemaTlv` payload into `out` via compile-time `std.reflection.reflect[T]`.
+
+    - Missing fields retain their pre-populated defaults in `out`.
+    - Unknown/future TLV fields are preserved losslessly in `preserved_unknown`.
+    - Validates any embedded `TypeTreeSchema` against `reader_version`.
+    Returns the number of struct fields decoded.
+    """
+    comptime R = reflect[T]
+    comptime names = R.field_names()
+    comptime types = R.field_types()
+    var r = SchemaTlvReader(raw.copy())
+    r.validate_reader_version(reader_version, String(R.name()))
+    var decoded = 0
+    comptime for i in range(R.field_count()):
+        comptime fname = names[i]
+        comptime F = types[i]
+        comptime tname = reflect[F].name()
+        var tag = schema_field_tag(String(fname))
+        if r.has_field(tag):
+            comptime if tname == reflect[Int].name():
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[Int]()
+                p[unsafe_offset=0] = r.read_int(tag, p[unsafe_offset=0])
+                decoded += 1
+            elif tname == reflect[Int64].name():
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[Int64]()
+                p[unsafe_offset=0] = r.read_i64(tag, p[unsafe_offset=0])
+                decoded += 1
+            elif tname == reflect[Int32].name():
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[Int32]()
+                p[unsafe_offset=0] = Int32(r.read_i64(tag, Int64(p[unsafe_offset=0])))
+                decoded += 1
+            elif tname == reflect[Int16].name():
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[Int16]()
+                p[unsafe_offset=0] = Int16(r.read_i64(tag, Int64(p[unsafe_offset=0])))
+                decoded += 1
+            elif tname == reflect[Int8].name():
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[Int8]()
+                p[unsafe_offset=0] = Int8(r.read_i64(tag, Int64(p[unsafe_offset=0])))
+                decoded += 1
+            elif tname == reflect[UInt64].name():
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[UInt64]()
+                p[unsafe_offset=0] = r.read_u64(tag, p[unsafe_offset=0])
+                decoded += 1
+            elif tname == reflect[UInt32].name():
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[UInt32]()
+                p[unsafe_offset=0] = UInt32(r.read_u64(tag, UInt64(p[unsafe_offset=0])))
+                decoded += 1
+            elif tname == reflect[UInt16].name():
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[UInt16]()
+                p[unsafe_offset=0] = UInt16(r.read_u64(tag, UInt64(p[unsafe_offset=0])))
+                decoded += 1
+            elif tname == reflect[UInt8].name():
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[UInt8]()
+                p[unsafe_offset=0] = UInt8(r.read_u64(tag, UInt64(p[unsafe_offset=0])))
+                decoded += 1
+            elif tname == reflect[Float32].name():
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[Float32]()
+                p[unsafe_offset=0] = r.read_f32(tag, p[unsafe_offset=0])
+                decoded += 1
+            elif tname == reflect[Float64].name():
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[Float64]()
+                p[unsafe_offset=0] = r.read_f64(tag, p[unsafe_offset=0])
+                decoded += 1
+            elif tname == reflect[Bool].name():
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[Bool]()
+                p[unsafe_offset=0] = r.read_bool(tag, p[unsafe_offset=0])
+                decoded += 1
+            elif tname == reflect[String].name():
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[String]()
+                p[unsafe_offset=0] = r.read_string(tag, p[unsafe_offset=0])
+                decoded += 1
+            elif tname == reflect[Vec2].name():
+                var b = r.read_bytes(tag)
+                if len(b) == 8:
+                    var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[Vec2]()
+                    p[unsafe_offset=0] = Vec2(
+                        float32_from_bits(_get_u32_le(b, 0)),
+                        float32_from_bits(_get_u32_le(b, 4)),
+                    )
+                    decoded += 1
+            elif tname == reflect[Vec3].name():
+                var b = r.read_bytes(tag)
+                if len(b) == 12:
+                    var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[Vec3]()
+                    p[unsafe_offset=0] = Vec3(
+                        float32_from_bits(_get_u32_le(b, 0)),
+                        float32_from_bits(_get_u32_le(b, 4)),
+                        float32_from_bits(_get_u32_le(b, 8)),
+                    )
+                    decoded += 1
+            elif tname == reflect[Quat].name():
+                var b = r.read_bytes(tag)
+                if len(b) == 16:
+                    var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[Quat]()
+                    p[unsafe_offset=0] = Quat(
+                        float32_from_bits(_get_u32_le(b, 0)),
+                        float32_from_bits(_get_u32_le(b, 4)),
+                        float32_from_bits(_get_u32_le(b, 8)),
+                        float32_from_bits(_get_u32_le(b, 12)),
+                    )
+                    decoded += 1
+            elif tname == reflect[List[UInt8]].name():
+                var b = r.read_bytes(tag)
+                var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[List[UInt8]]()
+                p[unsafe_offset=0] = b^
+                decoded += 1
+            else:
+                comptime fsz = size_of[F]()
+                var b = r.read_bytes(tag)
+                if len(b) == fsz:
+                    var raw_ptr = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[UInt8]()
+                    for k in range(fsz):
+                        raw_ptr[unsafe_offset=k] = b[k]
+                    decoded += 1
+    preserved_unknown = r.extract_unknown_fields()
+    return decoded

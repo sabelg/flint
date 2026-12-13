@@ -38,7 +38,10 @@ from flint.ecs.world import (
     EntityRecord,
     ChunkView,
     QueryState,
+    QueryCache,
     World,
     for_each_chunk,
     par_for_each_chunk,
+    for_each_cached_chunk,
+    par_for_each_cached_chunk,
 )

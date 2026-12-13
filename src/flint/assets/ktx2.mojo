@@ -8,11 +8,12 @@ from flint.assets.bc_compress import (
     _bc7_weight3,
     _bc7_weight4,
     _decode_bc4_channel,
+    _encode_bc7_tile_at,
     encode_bc7_rgba_simd,
     uf16_bits_to_f32,
 )
 from flint.assets.image import NativeImage, inflate_zlib
-from flint.core.jobs import JobPool
+from flint.core.jobs import JobPool, run_parallel_ctx
 
 # KTX2 Supercompression schemes
 comptime KTX2_SC_NONE: Int = 0
@@ -20,10 +21,12 @@ comptime KTX2_SC_BASIS_LZ: Int = 1
 comptime KTX2_SC_ZSTD: Int = 2
 comptime KTX2_SC_ZLIB: Int = 3
 
-# Khronos DFD color models
+# Khronos DFD color models & transfer functions
 comptime DFD_MODEL_RGBSDA: Int = 1
 comptime DFD_MODEL_ETC1S: Int = 163
 comptime DFD_MODEL_UASTC: Int = 166
+comptime DFD_TRANSFER_LINEAR: Int = 1
+comptime DFD_TRANSFER_SRGB: Int = 2
 
 # Common VkFormat values
 comptime VK_FORMAT_R8_UNORM: Int = 9
@@ -2960,6 +2963,99 @@ def _decode_etc2_blocks(payload: List[UInt8], width: Int, height: Int, has_alpha
     return pixels^
 
 
+@always_inline
+def _is_srgb_vk_format(vk_format: Int) -> Bool:
+    return (
+        vk_format == VK_FORMAT_R8_SRGB
+        or vk_format == VK_FORMAT_R8G8_SRGB
+        or vk_format == VK_FORMAT_R8G8B8_SRGB
+        or vk_format == VK_FORMAT_B8G8R8_SRGB
+        or vk_format == VK_FORMAT_R8G8B8A8_SRGB
+        or vk_format == VK_FORMAT_B8G8R8A8_SRGB
+        or vk_format == VK_FORMAT_BC1_RGB_SRGB
+        or vk_format == VK_FORMAT_BC1_RGBA_SRGB
+        or vk_format == VK_FORMAT_BC2_SRGB
+        or vk_format == VK_FORMAT_BC3_SRGB
+        or vk_format == VK_FORMAT_BC7_SRGB
+        or vk_format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK
+        or vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK
+        or vk_format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK
+    )
+
+
+@fieldwise_init
+struct _UastcToBc7ParallelCtx(Copyable, ImplicitlyCopyable, Movable):
+    var blocks_ptr: Int
+    var dst_ptr: Int
+    var bw: Int
+    var bh: Int
+    var rows_per_job: Int
+    var is_srgb: Bool
+    var error_flag_ptr: Int
+
+
+def _uastc_to_bc7_block_worker(ctx_addr: Int, job_idx: Int):
+    """Block-level parallel UASTC -> BC7 transcoder worker (zero full-mip RGBA8 staging buffer)."""
+    ref ctx = Pointer[_UastcToBc7ParallelCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var by0 = job_idx * ctx.rows_per_job
+    var by1 = min(ctx.bh, by0 + ctx.rows_per_job)
+    var src_p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ctx.blocks_ptr)
+    var single_blk = List[UInt8](length=16, fill=UInt8(0))
+    for by in range(by0, by1):
+        for bx in range(ctx.bw):
+            var bidx = by * ctx.bw + bx
+            var boff = bidx * 16
+            for k in range(16):
+                single_blk[k] = src_p[unsafe_offset=boff + k]
+            var dec = _decode_uastc_blocks(single_blk, 4, 4)
+            if not dec[0] or len(dec[1]) < 16:
+                Pointer[Int, MutAnyOrigin](unsafe_from_address=ctx.error_flag_ptr)[unsafe_offset=0] = 1
+                return
+            var bp = _encode_bc7_tile_at(Int(dec[1].unsafe_ptr()), 4, 4, 0, 0, True)
+            bp.write_at(ctx.dst_ptr + boff)
+            var keep_tile = Int(dec[1].unsafe_ptr())
+            _ = keep_tile
+
+
+def _transcode_uastc_to_bc7_parallel(
+    blocks: List[UInt8],
+    mw: Int,
+    mh: Int,
+    is_srgb: Bool,
+    mut pool: JobPool,
+) -> Tuple[Bool, List[UInt8]]:
+    """Block-level parallel UASTC -> BC7 (UNORM or sRGB) transcoder across `JobPool` workers (#066)."""
+    var bw = max(1, (mw + 3) // 4)
+    var bh = max(1, (mh + 3) // 4)
+    var total_bytes = bw * bh * 16
+    if len(blocks) < total_bytes:
+        return (False, List[UInt8]())
+    var out = List[UInt8](length=total_bytes, fill=UInt8(0))
+    var err_flag = List[Int](length=1, fill=0)
+
+    var jobs = min(bh, max(1, min(16, (bh + 1) // 2)))
+    var rows_per_job = (bh + jobs - 1) // jobs
+    var actual_jobs = (bh + rows_per_job - 1) // rows_per_job
+    var ctx = _UastcToBc7ParallelCtx(
+        Int(blocks.unsafe_ptr()),
+        Int(out.unsafe_ptr()),
+        bw,
+        bh,
+        rows_per_job,
+        is_srgb,
+        Int(err_flag.unsafe_ptr()),
+    )
+    run_parallel_ctx(pool, actual_jobs, ctx, _uastc_to_bc7_block_worker)
+    var keep_src = Int(blocks.unsafe_ptr())
+    var keep_dst = Int(out.unsafe_ptr())
+    var failed = err_flag[0] != 0
+    _ = keep_src
+    _ = keep_dst
+    if failed:
+        return (False, List[UInt8]())
+    return (True, out^)
+
+
 def _transcode_pixels_to_target(
     pixels_argb: List[UInt32],
     mw: Int,
@@ -2967,11 +3063,11 @@ def _transcode_pixels_to_target(
     vk_format: Int,
     mut pool: JobPool,
 ) -> List[UInt8]:
-    if vk_format == VK_FORMAT_BC7_UNORM:
-        return encode_bc7_rgba_simd(pixels_argb, mw, mh, pool, False)
-    if vk_format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+    if vk_format == VK_FORMAT_BC7_UNORM or vk_format == VK_FORMAT_BC7_SRGB:
+        return encode_bc7_rgba_simd(pixels_argb, mw, mh, pool, True)
+    if vk_format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK or vk_format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
         return encode_astc_4x4_rgba(pixels_argb, mw, mh)
-    if vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK:
+    if vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK or vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK:
         return encode_etc2_rgba(pixels_argb, mw, mh)
     return _argb_to_rgba_bytes(pixels_argb)
 
@@ -3020,8 +3116,11 @@ def decode_ktx2_gpu_with_pool(
         return tex^
 
     var dfd_color_model = 0
+    var dfd_transfer = DFD_TRANSFER_LINEAR
     if dfd_len >= 16 and dfd_off >= 80 and dfd_off + dfd_len <= len(data):
         dfd_color_model = Int(data[dfd_off + 12])
+        dfd_transfer = Int(data[dfd_off + 14])
+    var is_srgb_dfd = dfd_transfer == DFD_TRANSFER_SRGB
 
     var is_universal_uastc = dfd_color_model == DFD_MODEL_UASTC and vk_format == 0
     var is_universal_etc1s = supercompression == KTX2_SC_BASIS_LZ or dfd_color_model == DFD_MODEL_ETC1S
@@ -3037,16 +3136,16 @@ def decode_ktx2_gpu_with_pool(
     else:
         tex.transcoded_from_dfd = DFD_MODEL_UASTC if is_universal_uastc else DFD_MODEL_ETC1S
         if target == KTX2_TARGET_BC7 or target == KTX2_TARGET_NATIVE:
-            tex.vk_format = VK_FORMAT_BC7_UNORM
+            tex.vk_format = VK_FORMAT_BC7_SRGB if is_srgb_dfd else VK_FORMAT_BC7_UNORM
             tex.is_compressed = True
         elif target == KTX2_TARGET_ASTC_4X4:
-            tex.vk_format = VK_FORMAT_ASTC_4x4_UNORM_BLOCK
+            tex.vk_format = VK_FORMAT_ASTC_4x4_SRGB_BLOCK if is_srgb_dfd else VK_FORMAT_ASTC_4x4_UNORM_BLOCK
             tex.is_compressed = True
         elif target == KTX2_TARGET_ETC2:
-            tex.vk_format = VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
+            tex.vk_format = VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK if is_srgb_dfd else VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
             tex.is_compressed = True
         else:
-            tex.vk_format = VK_FORMAT_R8G8B8A8_UNORM
+            tex.vk_format = VK_FORMAT_R8G8B8A8_SRGB if is_srgb_dfd else VK_FORMAT_R8G8B8A8_UNORM
             tex.is_compressed = False
 
     for lvl in range(level_count):
@@ -3095,10 +3194,16 @@ def decode_ktx2_gpu_with_pool(
                 # Zero-decompression GPU block passthrough!
                 mip.data = payload^
             elif is_universal_uastc:
-                var ures = _decode_uastc_blocks(payload, mw, mh)
-                if not ures[0]:
-                    return DecodedGpuTexture()
-                mip.data = _transcode_pixels_to_target(ures[1], mw, mh, tex.vk_format, pool)
+                if tex.vk_format == VK_FORMAT_BC7_UNORM or tex.vk_format == VK_FORMAT_BC7_SRGB:
+                    var bres = _transcode_uastc_to_bc7_parallel(payload, mw, mh, is_srgb_dfd, pool)
+                    if not bres[0]:
+                        return DecodedGpuTexture()
+                    mip.data = bres[1].copy()
+                else:
+                    var ures = _decode_uastc_blocks(payload, mw, mh)
+                    if not ures[0]:
+                        return DecodedGpuTexture()
+                    mip.data = _transcode_pixels_to_target(ures[1], mw, mh, tex.vk_format, pool)
             else:
                 return DecodedGpuTexture()
         tex.mips.append(mip^)
@@ -3127,6 +3232,7 @@ def encode_ktx2_gpu(
     height: Int,
     mips: List[List[UInt8]],
     dfd_color_model: Int = DFD_MODEL_RGBSDA,
+    dfd_transfer: Int = 0,
 ) -> List[UInt8]:
     """Build a spec-compliant uncompressed KTX2 container carrying a full GPU mip-chain."""
     var out = List[UInt8]()
@@ -3178,7 +3284,12 @@ def encode_ktx2_gpu(
     _append_u32_le(out, (2 << 0) | (24 << 16))  # version=2, descriptorBlockSize=24
     out.append(UInt8(dfd_color_model & 0xFF))  # +12 colorModel
     out.append(UInt8(1))  # colorPrimaries BT.709
-    out.append(UInt8(2))  # transferFunction sRGB
+    var eff_transfer = (
+        dfd_transfer
+        if dfd_transfer > 0
+        else (DFD_TRANSFER_SRGB if _is_srgb_vk_format(vk_format) else DFD_TRANSFER_LINEAR)
+    )
+    out.append(UInt8(eff_transfer & 0xFF))  # transferFunction (1=linear, 2=sRGB)
     out.append(UInt8(0))  # flags
     for _ in range(12):
         out.append(UInt8(0))

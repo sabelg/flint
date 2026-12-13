@@ -22,9 +22,12 @@ from flint.anim.plugin import AnimPlugin, register_anim_codecs
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
+    ModHostBridgePlugin,
+    ModUiOverlayResource,
     Resource,
     Resources,
     STAGE_LAST,
+    STAGE_POST_UPDATE,
     STAGE_PRE_UPDATE,
 )
 from flint.app.settings import GameSettings, QUALITY_HIGH
@@ -75,8 +78,9 @@ from flint.platform.traits import (
 )
 from flint.platform.vulkan import SwapchainHandle
 from flint.platform.x11 import X11Window
+from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS, BIND_AAA_BINDLESS_TEX
 from flint.render.material_graph import MaterialAsset
-from flint.render.plugin import RenderPlugin, register_render_codecs
+from flint.render.plugin import RenderPlugin, RenderPluginStateResource, register_render_codecs
 from flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT, RenderWorld, ScalableRenderer
 from flint.render.swapchain_surface import (
     DISPLAY_SDR_SRGB,
@@ -266,6 +270,7 @@ def add_game_plugins(mut app: EngineApp, cfg: GameRuntimeConfig):
     app.add_plugin(CameraPlugin())
     if cfg.enable_net:
         app.add_plugin(NetPlugin(max_clients=cfg.net_max_clients))
+    app.add_plugin(ModHostBridgePlugin())
     app.add_plugin(RenderPlugin(tier=cfg.render_tier, width=cfg.width, height=cfg.height))
     app.add_plugin(GamePresentPlugin(vsync=cfg.vsync))
     _ = register_installed_kit_plugins(app, cfg.project_root)
@@ -305,6 +310,8 @@ struct GamePresentStateResource(Resource, Movable):
     var applied_ssr: Bool
     var applied_gi_bounces: Int
     var applied_anisotropy: Int
+    var anisotropy_descriptor_rewrites: Int
+    var mod_ui_primitives_emitted: Int
     var vsync_recreations: Int
     var hud_accessibility: HudAccessibilityConfig
     var applied_mouse_sensitivity: Float32
@@ -344,6 +351,8 @@ struct GamePresentStateResource(Resource, Movable):
         self.applied_ssr = True
         self.applied_gi_bounces = 1
         self.applied_anisotropy = 8
+        self.anisotropy_descriptor_rewrites = 0
+        self.mod_ui_primitives_emitted = 0
         self.vsync_recreations = 0
         self.hud_accessibility = HudAccessibilityConfig()
         self.applied_mouse_sensitivity = Float32(1.0)
@@ -664,6 +673,8 @@ def sync_renderer_cvars(
             ref gpu = renderer.gpu_slot[0]
             if gpu.active and gpu.vk.device != 0:
                 gpu.vk.wait_idle()
+                var old_aniso = gpu.samp_aniso16
+                var old_min_lods = gpu.samp_aniso16_min_lod.copy()
                 var new_samp = gpu.vk.create_sampler(
                     linear=True,
                     max_anisotropy=Float32(want_aniso),
@@ -671,8 +682,6 @@ def sync_renderer_cvars(
                     max_lod=Float32(16.0),
                 )
                 if new_samp != 0:
-                    if gpu.samp_aniso16 != 0:
-                        gpu.vk.destroy_sampler(gpu.samp_aniso16)
                     gpu.samp_aniso16 = new_samp
                 for m_lod in range(len(gpu.samp_aniso16_min_lod)):
                     var ms = gpu.vk.create_sampler(
@@ -683,9 +692,92 @@ def sync_renderer_cvars(
                         min_lod=Float32(m_lod),
                     )
                     if ms != 0:
-                        if gpu.samp_aniso16_min_lod[m_lod] != 0:
-                            gpu.vk.destroy_sampler(gpu.samp_aniso16_min_lod[m_lod])
                         gpu.samp_aniso16_min_lod[m_lod] = ms
+
+                # Immediately rewrite every live BIND_AAA_BINDLESS_TEX descriptor slot on all
+                # descriptor sets BEFORE destroying the old VkSampler handles so live sets never
+                # reference a destroyed VkSampler (#026).
+                var fb_view = (
+                    gpu.bindless_images[gpu.fallback_white_slot].view
+                    if (gpu.fallback_white_slot >= 0 and gpu.fallback_white_slot < len(gpu.bindless_images))
+                    else 0
+                )
+                var n_imgs = len(gpu.bindless_images)
+                for s_idx in range(n_imgs):
+                    if s_idx == gpu.ui_font_atlas_slot and gpu.bindless_images[s_idx].view != 0:
+                        continue  # Font atlas uses samp_linear_clamp
+                    var view = gpu.bindless_images[s_idx].view
+                    if view == 0:
+                        view = fb_view
+                    if view == 0:
+                        continue
+                    var min_mip = (
+                        gpu.bindless_resident_min_mip[s_idx]
+                        if s_idx < len(gpu.bindless_resident_min_mip)
+                        else 0
+                    )
+                    var samp = gpu.samp_aniso16
+                    if (
+                        min_mip > 0
+                        and min_mip < len(gpu.samp_aniso16_min_lod)
+                        and gpu.samp_aniso16_min_lod[min_mip] != 0
+                    ):
+                        samp = gpu.samp_aniso16_min_lod[min_mip]
+                    if samp != 0:
+                        for ds_i in range(len(gpu.desc_sets)):
+                            gpu.vk.write_aaa_texture(
+                                gpu.desc_sets[ds_i], BIND_AAA_BINDLESS_TEX, s_idx, samp, view
+                            )
+                            if ds_i < len(gpu.desc_sets_alpha):
+                                gpu.vk.write_aaa_texture(
+                                    gpu.desc_sets_alpha[ds_i], BIND_AAA_BINDLESS_TEX, s_idx, samp, view
+                                )
+                if fb_view != 0 and gpu.samp_aniso16 != 0:
+                    var prefill_end = min(256, AAA_MAX_BINDLESS)
+                    for s_idx in range(n_imgs, prefill_end):
+                        for ds_i in range(len(gpu.desc_sets)):
+                            gpu.vk.write_aaa_texture(
+                                gpu.desc_sets[ds_i],
+                                BIND_AAA_BINDLESS_TEX,
+                                s_idx,
+                                gpu.samp_aniso16,
+                                fb_view,
+                            )
+                            if ds_i < len(gpu.desc_sets_alpha):
+                                gpu.vk.write_aaa_texture(
+                                    gpu.desc_sets_alpha[ds_i],
+                                    BIND_AAA_BINDLESS_TEX,
+                                    s_idx,
+                                    gpu.samp_aniso16,
+                                    fb_view,
+                                )
+                # Patch any pending deferred descriptor writes that still reference old samplers.
+                for ds_i in range(len(gpu.pending_bindless_desc_writes)):
+                    for wi in range(len(gpu.pending_bindless_desc_writes[ds_i])):
+                        var w = gpu.pending_bindless_desc_writes[ds_i][wi]
+                        if w[1] == old_aniso and gpu.samp_aniso16 != 0:
+                            gpu.pending_bindless_desc_writes[ds_i][wi] = (w[0], gpu.samp_aniso16, w[2])
+                        else:
+                            for m_lod in range(len(old_min_lods)):
+                                if (
+                                    old_min_lods[m_lod] != 0
+                                    and w[1] == old_min_lods[m_lod]
+                                    and m_lod < len(gpu.samp_aniso16_min_lod)
+                                    and gpu.samp_aniso16_min_lod[m_lod] != 0
+                                ):
+                                    gpu.pending_bindless_desc_writes[ds_i][wi] = (
+                                        w[0],
+                                        gpu.samp_aniso16_min_lod[m_lod],
+                                        w[2],
+                                    )
+                                    break
+                st.anisotropy_descriptor_rewrites += 1
+
+                if old_aniso != 0 and old_aniso != gpu.samp_aniso16:
+                    gpu.vk.destroy_sampler(old_aniso)
+                for m_lod in range(len(old_min_lods)):
+                    if old_min_lods[m_lod] != 0 and old_min_lods[m_lod] != gpu.samp_aniso16_min_lod[m_lod]:
+                        gpu.vk.destroy_sampler(old_min_lods[m_lod])
     var h_rs = cvars.find_handle("video.render_scale")
     if h_rs.valid():
         var want = max(Float32(0.5), min(Float32(1.0), cvars.get_float(h_rs)))
@@ -792,6 +884,77 @@ def _sys_cvar_runtime_sync(
     _ctx: Int,
 ):
     _run_cvar_runtime_sync(res_ptr[unsafe_offset=0])
+
+
+def emit_mod_ui_overlay_primitives(mut resources: Resources) -> Int:
+    """Projects `ModUiOverlayResource.labels` into `RenderPluginStateResource.ui_draw_list` so
+    mod HUD labels render cleanly inside the live UI/overlay render pass (#025)."""
+    var ov_opt = resources.get_ptr[ModUiOverlayResource]()
+    var rp_opt = resources.get_ptr_mut[RenderPluginStateResource]()
+    if not ov_opt or not rp_opt:
+        return 0
+    ref ov = ov_opt.value()[unsafe_offset=0]
+    var n_labels = len(ov.labels)
+    if n_labels == 0:
+        return 0
+    ref ui = rp_opt.value()[unsafe_offset=0].ui_draw_list
+    var rend_opt = resources.get_ptr[ScalableRenderer]()
+    var has_font = False
+    var font_slot = 0
+    if rend_opt:
+        ref rend = rend_opt.value()[unsafe_offset=0]
+        for fi in range(len(rend.cpu_ui_fonts)):
+            if len(rend.cpu_ui_fonts[fi].glyphs) > 0:
+                has_font = True
+                font_slot = fi
+                break
+    var before = ui.count()
+    var text_scale = Float32(1.0)
+    var st_opt = resources.get_ptr_mut[GamePresentStateResource]()
+    if st_opt:
+        text_scale = max(Float32(0.75), min(Float32(2.5), st_opt.value()[unsafe_offset=0].hud_accessibility.text_scale))
+    var font_px = Float32(14.0) * text_scale
+    for i in range(n_labels):
+        ref lbl = ov.labels[i]
+        var x = lbl.x
+        var y = lbl.y
+        var est_w = max(Float32(48.0), Float32(lbl.text.byte_length()) * font_px * Float32(0.58) + Float32(16.0))
+        var est_h = font_px + Float32(10.0)
+        # Translucent dark slate pill backdrop + crisp accent border
+        ui.add_rect(
+            x - Float32(6.0),
+            y - Float32(4.0),
+            est_w,
+            est_h,
+            UInt32(0xC8141A24),
+            corner_radius=Float32(6.0),
+            border_width=Float32(1.0),
+            border_color=UInt32(0xFF4EA8DE),
+        )
+        if has_font and rend_opt:
+            ui.add_text(
+                font_slot,
+                rend_opt.value()[unsafe_offset=0].cpu_ui_fonts[font_slot],
+                lbl.text,
+                x + Float32(2.0),
+                y + Float32(1.0),
+                font_px,
+                UInt32(0xFFF4F7FB),
+            )
+    var emitted = max(0, ui.count() - before)
+    if st_opt:
+        st_opt.value()[unsafe_offset=0].mod_ui_primitives_emitted += emitted
+    return emitted
+
+
+def _sys_emit_mod_ui_overlay(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    _ = emit_mod_ui_overlay_primitives(res_ptr[unsafe_offset=0])
 
 
 def _sys_game_present(
@@ -1041,6 +1204,15 @@ struct GamePresentPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 "flint.app.cvar_runtime_sync",
                 _sys_cvar_runtime_sync,
                 exclusive=True,
+            )
+        if _find_system_id(app, STAGE_POST_UPDATE, "flint.app.mod_ui_overlay_emit") < 0:
+            var mod_drain_id = _find_system_id(app, STAGE_POST_UPDATE, "mod.host_bridge.drain")
+            _ = app.add_system(
+                STAGE_POST_UPDATE,
+                "flint.app.mod_ui_overlay_emit",
+                _sys_emit_mod_ui_overlay,
+                exclusive=True,
+                after_system_id=mod_drain_id,
             )
         if _find_system_id(app, STAGE_LAST, "flint.app.game_present") >= 0:
             return

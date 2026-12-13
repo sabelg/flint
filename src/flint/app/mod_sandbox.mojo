@@ -1628,9 +1628,20 @@ struct _WasmFrame(Copyable, Movable):
 # ModSandboxVm — Unified Sandboxed Wasm32 + Legacy Register VM
 # ---------------------------------------------------------------------------
 
+comptime MOD_MAX_HOST_SLOTS: Int = 16
+
+
+@fieldwise_init
+struct _ModHostWorldSlot(Copyable, ImplicitlyCopyable, Movable):
+    """Bounds-checked generational host handle slot binding an ECS `World` for one sandbox call."""
+    var world_addr: Int
+    var generation: UInt32
+    var active: Bool
+
+
 struct ModSandboxVm(Copyable, Movable):
     """Sandboxed Pure-Mojo Wasm32 / linear-memory mod runtime with signed `.flmod` verification,
-    capability bitmasks, per-frame fuel quotas, hard linear-memory caps, and handle-indexed ECS bridge."""
+    capability bitmasks, per-call fuel & memory caps, and bounds-checked generational host handle slots."""
     var manifest: ModManifest
     # Legacy register VM state (preserved for backward compatibility)
     var regs: List[Float64]
@@ -1643,6 +1654,8 @@ struct ModSandboxVm(Copyable, Movable):
     var last_trap: Int
     var last_trap_msg: String
     var last_fuel_used: Int
+    var last_call_fuel_cap: Int
+    var last_call_memory_pages_cap: Int
     # Wasm32 runtime state
     var wasm_loaded: Bool
     var module: WasmModule
@@ -1651,8 +1664,10 @@ struct ModSandboxVm(Copyable, Movable):
     var globals: List[WasmVal]
     var table: List[Int]
     var last_results: List[WasmVal]
-    # Handle-indexed ECS table (never exposes raw pointers to Wasm!)
+    # Handle-indexed ECS table & bounds-checked host slots (never exposes raw pointers to Wasm!)
     var _entity_handles: List[Entity]
+    var _host_slots: List[_ModHostWorldSlot]
+    var _next_host_gen: UInt32
     var pod_schemas: List[PodComponentSchema]
     var require_pod_schema: Bool
 
@@ -1668,6 +1683,8 @@ struct ModSandboxVm(Copyable, Movable):
         self.last_trap = TRAP_NONE
         self.last_trap_msg = ""
         self.last_fuel_used = 0
+        self.last_call_fuel_cap = self.manifest.fuel_limit
+        self.last_call_memory_pages_cap = self.manifest.max_memory_pages
         self.wasm_loaded = False
         self.module = WasmModule()
         self.memory = List[UInt8]()
@@ -1676,6 +1693,10 @@ struct ModSandboxVm(Copyable, Movable):
         self.table = List[Int]()
         self.last_results = List[WasmVal]()
         self._entity_handles = List[Entity]()
+        self._host_slots = List[_ModHostWorldSlot](
+            length=MOD_MAX_HOST_SLOTS, fill=_ModHostWorldSlot(0, UInt32(0), False)
+        )
+        self._next_host_gen = UInt32(1)
         self.pod_schemas = List[PodComponentSchema]()
         self.require_pod_schema = True
 
@@ -1691,6 +1712,8 @@ struct ModSandboxVm(Copyable, Movable):
         self.last_trap = copy.last_trap
         self.last_trap_msg = copy.last_trap_msg
         self.last_fuel_used = copy.last_fuel_used
+        self.last_call_fuel_cap = copy.last_call_fuel_cap
+        self.last_call_memory_pages_cap = copy.last_call_memory_pages_cap
         self.wasm_loaded = copy.wasm_loaded
         self.module = copy.module.copy()
         self.memory = copy.memory.copy()
@@ -1699,8 +1722,55 @@ struct ModSandboxVm(Copyable, Movable):
         self.table = copy.table.copy()
         self.last_results = copy.last_results.copy()
         self._entity_handles = copy._entity_handles.copy()
+        # Copied VMs never inherit live host World references (always start cleanly unbound).
+        self._host_slots = List[_ModHostWorldSlot](
+            length=MOD_MAX_HOST_SLOTS, fill=_ModHostWorldSlot(0, UInt32(0), False)
+        )
+        self._next_host_gen = copy._next_host_gen
         self.pod_schemas = copy.pod_schemas.copy()
         self.require_pod_schema = copy.require_pod_schema
+
+    def bind_host_world(mut self, mut world: World) -> Int:
+        """Binds `world` into a bounds-checked generational host slot and returns an opaque handle (`0` if full)."""
+        for i in range(len(self._host_slots)):
+            if not self._host_slots[i].active:
+                var gen = self._next_host_gen
+                self._next_host_gen = gen + UInt32(1) if gen < UInt32(0x00FFFFFF) else UInt32(1)
+                self._host_slots[i] = _ModHostWorldSlot(Int(Pointer(to=world)), gen, True)
+                return (Int(gen) << 8) | (i + 1)
+        return 0
+
+    def unbind_host_world(mut self, host_handle: Int) -> Bool:
+        """Invalidates a generational host slot handle so no dangling `World` reference can persist."""
+        var slot = (host_handle & 0xFF) - 1
+        var gen = UInt32((host_handle >> 8) & 0x00FFFFFF)
+        if slot < 0 or slot >= len(self._host_slots):
+            return False
+        ref s = self._host_slots[slot]
+        if not s.active or s.generation != gen:
+            return False
+        s.world_addr = 0
+        s.active = False
+        return True
+
+    def active_host_slot_count(self) -> Int:
+        var n = 0
+        for i in range(len(self._host_slots)):
+            if self._host_slots[i].active:
+                n += 1
+        return n
+
+    def _resolve_host_world_addr(self, host_handle: Int) -> Int:
+        if host_handle <= 0:
+            return 0
+        var slot = (host_handle & 0xFF) - 1
+        var gen = UInt32((host_handle >> 8) & 0x00FFFFFF)
+        if slot < 0 or slot >= len(self._host_slots):
+            return 0
+        ref s = self._host_slots[slot]
+        if not s.active or s.generation != gen or s.world_addr == 0:
+            return 0
+        return s.world_addr
 
     def sync_pod_schemas(mut self, schemas: List[PodComponentSchema]):
         """Synchronizes active `PodComponentSchema` definitions from `PodSchemaRegistryResource`."""
@@ -1929,7 +1999,7 @@ struct ModSandboxVm(Copyable, Movable):
         mut self,
         host_id: Int,
         mut stack: List[WasmVal],
-        world_addr: Int,
+        host_handle: Int,
         exposed_tids: List[Int],
     ) -> Int:
         var req = _wasm_host_required_cap(host_id)
@@ -1984,8 +2054,9 @@ struct ModSandboxVm(Copyable, Movable):
             stack.append(WasmVal.i32(Int32(len(self.log_messages))))
             return TRAP_NONE
 
+        var world_addr = self._resolve_host_world_addr(host_handle)
         if world_addr == 0:
-            self.last_trap_msg = "ECS host import called without bound World"
+            self.last_trap_msg = "ECS host import called with invalid or unbound host slot"
             return TRAP_BOUNDS
         ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
 
@@ -2104,9 +2175,13 @@ struct ModSandboxVm(Copyable, Movable):
         mut self,
         export_name: String,
         args: List[WasmVal] = List[WasmVal](),
+        call_fuel_cap: Int = -1,
+        call_memory_pages_cap: Int = -1,
     ) -> Int:
-        """Executes exported Wasm32 function without ECS World access."""
-        return self._exec_wasm_export(export_name, args, 0, List[Int]())
+        """Executes exported Wasm32 function without ECS World access, enforcing per-call fuel/memory caps."""
+        return self._exec_wasm_export(
+            export_name, args, 0, List[Int](), call_fuel_cap, call_memory_pages_cap
+        )
 
     def call_export_with_world(
         mut self,
@@ -2114,10 +2189,22 @@ struct ModSandboxVm(Copyable, Movable):
         mut world: World,
         exposed_tids: List[Int],
         args: List[WasmVal] = List[WasmVal](),
+        call_fuel_cap: Int = -1,
+        call_memory_pages_cap: Int = -1,
     ) -> Int:
-        """Executes exported Wasm32 function with handle-indexed ECS World access."""
+        """Executes exported Wasm32 function via a bounds-checked generational host World handle slot
+        with per-call fuel and linear-memory caps."""
         self._refresh_entity_handles(world)
-        return self._exec_wasm_export(export_name, args, Int(Pointer(to=world)), exposed_tids)
+        var host_handle = self.bind_host_world(world)
+        if host_handle == 0:
+            self.last_trap = TRAP_BOUNDS
+            self.last_trap_msg = "mod host world slot table exhausted"
+            return self.last_trap
+        var trap = self._exec_wasm_export(
+            export_name, args, host_handle, exposed_tids, call_fuel_cap, call_memory_pages_cap
+        )
+        _ = self.unbind_host_world(host_handle)
+        return trap
 
     def _make_frame(self, local_func_idx: Int, mut stack: List[WasmVal]) -> Tuple[Bool, _WasmFrame]:
         ref fb = self.module.functions[local_func_idx]
@@ -2143,8 +2230,10 @@ struct ModSandboxVm(Copyable, Movable):
         mut self,
         export_name: String,
         args: List[WasmVal],
-        world_addr: Int,
+        host_handle: Int,
         exposed_tids: List[Int],
+        call_fuel_cap: Int = -1,
+        call_memory_pages_cap: Int = -1,
     ) -> Int:
         self.last_trap = TRAP_NONE
         self.last_trap_msg = ""
@@ -2153,6 +2242,21 @@ struct ModSandboxVm(Copyable, Movable):
         if not self.wasm_loaded or not self.module.valid:
             self.last_trap = TRAP_INVALID_MODULE
             self.last_trap_msg = "no Wasm32 module loaded"
+            return self.last_trap
+
+        var manifest_fuel = min(max(0, self.manifest.fuel_limit), MOD_MAX_FUEL_LIMIT)
+        var fuel = manifest_fuel if call_fuel_cap < 0 else min(manifest_fuel, max(0, call_fuel_cap))
+        var manifest_mem = min(self.module.max_mem_pages, self.manifest.max_memory_pages)
+        var eff_mem_cap = (
+            manifest_mem
+            if call_memory_pages_cap < 0
+            else min(manifest_mem, max(0, call_memory_pages_cap))
+        )
+        self.last_call_fuel_cap = fuel
+        self.last_call_memory_pages_cap = eff_mem_cap
+        if self.mem_pages > eff_mem_cap:
+            self.last_trap = TRAP_MEMORY_OOB
+            self.last_trap_msg = "wasm linear memory exceeds per-call page cap"
             return self.last_trap
 
         var exp_hit = self.module.exports.get(export_name)
@@ -2179,7 +2283,6 @@ struct ModSandboxVm(Copyable, Movable):
 
         var frames = List[_WasmFrame](capacity=16)
         frames.append(f_res[1].copy())
-        var fuel = min(max(0, self.manifest.fuel_limit), MOD_MAX_FUEL_LIMIT)
 
         while len(frames) > 0:
             if fuel <= 0:
@@ -2339,7 +2442,7 @@ struct ModSandboxVm(Copyable, Movable):
                 frames[top_fi].pc = pc
                 if target_fn < n_imports:
                     var hid = self.module.imports[target_fn].host_id
-                    var htrap = self._invoke_wasm_host(hid, stack, world_addr, exposed_tids)
+                    var htrap = self._invoke_wasm_host(hid, stack, host_handle, exposed_tids)
                     if htrap != TRAP_NONE:
                         self.last_trap = htrap
                         return self.last_trap
@@ -2402,7 +2505,7 @@ struct ModSandboxVm(Copyable, Movable):
                     return self.last_trap
                 if target_fn < n_imports:
                     var hid = self.module.imports[target_fn].host_id
-                    var htrap = self._invoke_wasm_host(hid, stack, world_addr, exposed_tids)
+                    var htrap = self._invoke_wasm_host(hid, stack, host_handle, exposed_tids)
                     if htrap != TRAP_NONE:
                         self.last_trap = htrap
                         return self.last_trap
@@ -2597,7 +2700,7 @@ struct ModSandboxVm(Copyable, Movable):
                     return self.last_trap
                 frames[top_fi].pc = pc + 1
                 var delta = Int(stack.pop().as_u32())
-                var cap_pages = min(self.module.max_mem_pages, self.manifest.max_memory_pages)
+                var cap_pages = eff_mem_cap
                 if delta < 0 or self.mem_pages + delta > cap_pages:
                     stack.append(WasmVal.i32(-1))
                 else:

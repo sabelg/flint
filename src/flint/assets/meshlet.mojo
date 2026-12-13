@@ -10,6 +10,7 @@ Implements:
 """
 from std.math import floor, isfinite, max, min, sqrt
 from std.memory import bitcast
+from flint.core.detsort import MinHeap, f64_to_sortable_u64
 from flint.core.math import Vec3
 from flint.assets.model import NativeMesh
 from flint.assets.bc_compress import f32_to_uf16_bits
@@ -608,9 +609,15 @@ def _eval_qem_pair(
     return (total_c, p_opt, t_opt)
 
 
+@fieldwise_init
+struct _QemHeapRef(Copyable, ImplicitlyCopyable, Movable):
+    var cid: Int
+    var gen: Int
+
+
 struct _IndexedQemMinHeap(Movable):
-    """Indexed binary min-heap of candidate edge collapses with per-vertex generation stamps
-    and `O(1)` open-addressed edge lookup for in-place priority updates in `O(log E)`."""
+    """QEM candidate edge-collapse priority queue backed by `flint.core.detsort.MinHeap[]`
+    with lazy generation stamps and `O(1)` open-addressed edge lookup."""
     var c_ra: List[Int]
     var c_rb: List[Int]
     var c_ver_a: List[Int]
@@ -620,8 +627,8 @@ struct _IndexedQemMinHeap(Movable):
     var c_py: List[Float32]
     var c_pz: List[Float32]
     var c_t: List[Float32]
-    var heap: List[Int]
-    var heap_pos: List[Int]
+    var c_entry_gen: List[Int]
+    var pq: MinHeap[UInt64, _QemHeapRef]
     var map_keys: List[UInt64]
     var map_cids: List[Int]
     var map_mask: Int
@@ -638,59 +645,15 @@ struct _IndexedQemMinHeap(Movable):
         self.c_py = List[Float32](capacity=cap * 2)
         self.c_pz = List[Float32](capacity=cap * 2)
         self.c_t = List[Float32](capacity=cap * 2)
-        self.heap = List[Int](capacity=cap * 2)
-        self.heap_pos = List[Int](capacity=cap * 2)
+        self.c_entry_gen = List[Int](capacity=cap * 2)
+        self.pq = MinHeap[UInt64, _QemHeapRef](capacity=cap * 2)
         self.map_keys = List[UInt64](length=hcap, fill=UInt64(0xFFFFFFFFFFFFFFFF))
         self.map_cids = List[Int](length=hcap, fill=-1)
         self.map_mask = hcap - 1
 
     @always_inline
     def size(self) -> Int:
-        return len(self.heap)
-
-    @always_inline
-    def _less(self, cid_a: Int, cid_b: Int) -> Bool:
-        var ca = self.c_cost[cid_a]
-        var cb = self.c_cost[cid_b]
-        if ca != cb:
-            return ca < cb
-        return cid_a < cid_b
-
-    @always_inline
-    def _swap_heap(mut self, i: Int, j: Int):
-        var ci = self.heap[i]
-        var cj = self.heap[j]
-        self.heap[i] = cj
-        self.heap[j] = ci
-        self.heap_pos[cj] = i
-        self.heap_pos[ci] = j
-
-    def _sift_up(mut self, start_idx: Int):
-        var idx = start_idx
-        while idx > 0:
-            var parent = (idx - 1) >> 1
-            if self._less(self.heap[idx], self.heap[parent]):
-                self._swap_heap(idx, parent)
-                idx = parent
-            else:
-                break
-
-    def _sift_down(mut self, start_idx: Int):
-        var n = len(self.heap)
-        var idx = start_idx
-        while True:
-            var left = (idx << 1) + 1
-            if left >= n:
-                break
-            var smallest = left
-            var right = left + 1
-            if right < n and self._less(self.heap[right], self.heap[left]):
-                smallest = right
-            if self._less(self.heap[smallest], self.heap[idx]):
-                self._swap_heap(idx, smallest)
-                idx = smallest
-            else:
-                break
+        return len(self.pq)
 
     def push_or_update(
         mut self,
@@ -731,6 +694,7 @@ struct _IndexedQemMinHeap(Movable):
             slot = (slot + 1) & self.map_mask
             probe += 1
 
+        var sort_key = f64_to_sortable_u64(cost)
         if existing_cid >= 0:
             self.c_ver_a[existing_cid] = va
             self.c_ver_b[existing_cid] = vb
@@ -739,15 +703,9 @@ struct _IndexedQemMinHeap(Movable):
             self.c_py[existing_cid] = pt.y
             self.c_pz[existing_cid] = pt.z
             self.c_t[existing_cid] = tp
-            var hp = self.heap_pos[existing_cid]
-            if hp >= 0:
-                self._sift_up(hp)
-                self._sift_down(self.heap_pos[existing_cid])
-            else:
-                var new_hp = len(self.heap)
-                self.heap.append(existing_cid)
-                self.heap_pos[existing_cid] = new_hp
-                self._sift_up(new_hp)
+            var next_gen = self.c_entry_gen[existing_cid] + 1
+            self.c_entry_gen[existing_cid] = next_gen
+            self.pq.push(sort_key, _QemHeapRef(existing_cid, next_gen))
             return
 
         var cid = len(self.c_ra)
@@ -760,26 +718,19 @@ struct _IndexedQemMinHeap(Movable):
         self.c_py.append(pt.y)
         self.c_pz.append(pt.z)
         self.c_t.append(tp)
-        var hp = len(self.heap)
-        self.heap.append(cid)
-        self.heap_pos.append(hp)
+        self.c_entry_gen.append(1)
         if insert_slot >= 0:
             self.map_keys[insert_slot] = key
             self.map_cids[insert_slot] = cid
-        self._sift_up(hp)
+        self.pq.push(sort_key, _QemHeapRef(cid, 1))
 
     def pop_min(mut self) -> Int:
-        var n = len(self.heap)
-        if n <= 0:
-            return -1
-        var top_cid = self.heap[0]
-        var last_cid = self.heap.pop()
-        self.heap_pos[top_cid] = -1
-        if n > 1:
-            self.heap[0] = last_cid
-            self.heap_pos[last_cid] = 0
-            self._sift_down(0)
-        return top_cid
+        while len(self.pq) > 0:
+            var item = self.pq.pop().value
+            if item.gen == self.c_entry_gen[item.cid]:
+                self.c_entry_gen[item.cid] = item.gen + 1
+                return item.cid
+        return -1
 
 
 @always_inline

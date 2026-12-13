@@ -33,6 +33,7 @@ from flint.app.mod_sandbox import (
     WasmVal,
 )
 from flint.core.crash import install_crash_handler, update_crash_flight_recorder
+from flint.core.detsort import MinHeap
 from flint.core.jobs import JobPool, NO_JOB, default_worker_count, run_parallel_ctx
 from flint.core.log import LOG_SIM, log_info
 from flint.core.memory import FrameArenas, memory_check_budgets
@@ -532,45 +533,6 @@ struct _CompiledNode(Copyable, Movable):
 
 
 @always_inline
-def _min_heap_push(mut heap: List[Int], val: Int):
-    heap.append(val)
-    var i = len(heap) - 1
-    while i > 0:
-        var p = (i - 1) >> 1
-        if heap[p] <= heap[i]:
-            break
-        var tmp = heap[p]
-        heap[p] = heap[i]
-        heap[i] = tmp
-        i = p
-
-
-@always_inline
-def _min_heap_pop(mut heap: List[Int]) -> Int:
-    var top = heap[0]
-    var last = heap.pop()
-    var n = len(heap)
-    if n > 0:
-        heap[0] = last
-        var i = 0
-        while True:
-            var l = (i << 1) + 1
-            var r = l + 1
-            var sm = i
-            if l < n and heap[l] < heap[sm]:
-                sm = l
-            if r < n and heap[r] < heap[sm]:
-                sm = r
-            if sm == i:
-                break
-            var tmp = heap[i]
-            heap[i] = heap[sm]
-            heap[sm] = tmp
-            i = sm
-    return top
-
-
-@always_inline
 def _bm_test(bm: List[UInt64], row: Int, col: Int, words: Int) -> Bool:
     return (bm[row * words + (col >> 6)] & (UInt64(1) << UInt64(col & 63))) != 0
 
@@ -590,19 +552,19 @@ def _bm_or_row(mut bm: List[UInt64], dst_row: Int, src_row: Int, words: Int):
 
 def _kahn_topo_order(n: Int, adj: List[List[Int]], indeg_in: List[Int]) -> List[Int]:
     var indeg = indeg_in.copy()
-    var heap = List[Int](capacity=n)
+    var heap = MinHeap[Int, Int](capacity=n)
     for i in range(n):
         if indeg[i] == 0:
-            _min_heap_push(heap, i)
+            heap.push(i, i)
     var order = List[Int](capacity=n)
     while len(heap) > 0:
-        var u = _min_heap_pop(heap)
+        var u = heap.pop().value
         order.append(u)
         for e in range(len(adj[u])):
             var v = adj[u][e]
             indeg[v] -= 1
             if indeg[v] == 0:
-                _min_heap_push(heap, v)
+                heap.push(v, v)
     return order^
 
 

@@ -1084,6 +1084,165 @@ def symbolize_crash_backtrace(
     return out^
 
 
+def _parse_hex_u64_slice(raw: Span[UInt8, _], start: Int, end: Int) -> Tuple[Bool, UInt64]:
+    var pos = start
+    if pos + 2 <= end and raw[pos] == 48 and (raw[pos + 1] == 120 or raw[pos + 1] == 88):
+        pos += 2
+    if pos >= end:
+        return (False, UInt64(0))
+    var val = UInt64(0)
+    var digits = 0
+    while pos < end:
+        var b = raw[pos]
+        var nib: Int
+        if b >= 48 and b <= 57:
+            nib = Int(b - 48)
+        elif b >= 97 and b <= 102:
+            nib = Int(b - 87)
+        elif b >= 65 and b <= 70:
+            nib = Int(b - 55)
+        else:
+            break
+        val = (val << 4) | UInt64(nib)
+        digits += 1
+        pos += 1
+    return (digits > 0, val)
+
+
+def _extract_first_hex_addr(line: String) -> Tuple[Bool, UInt64]:
+    """Finds the first `0x<hex>` address token in `line`."""
+    var raw = line.as_bytes()
+    var n = len(raw)
+    var i = 0
+    while i + 2 < n:
+        if raw[i] == 48 and (raw[i + 1] == 120 or raw[i + 1] == 88):
+            var parsed = _parse_hex_u64_slice(raw, i, n)
+            if parsed[0]:
+                return parsed
+        i += 1
+    return (False, UInt64(0))
+
+
+def _path_basename(path: String) -> String:
+    var raw = path.as_bytes()
+    var last_slash = -1
+    for i in range(len(raw)):
+        if raw[i] == 47 or raw[i] == 92:
+            last_slash = i
+    if last_slash < 0 or last_slash + 1 >= len(raw):
+        return path
+    var out = List[UInt8](capacity=len(raw) - last_slash - 1)
+    for i in range(last_slash + 1, len(raw)):
+        out.append(raw[i])
+    return String(unsafe_from_utf8=out)
+
+
+def _infer_load_base_from_maps(lines: List[String], binary_path: String) -> UInt64:
+    """Infers the PIE load base (`start - file_offset`) from `/proc/self/maps` lines in a crash log."""
+    var base_name = _path_basename(binary_path)
+    var in_maps = False
+    var best_base = UInt64(0)
+    var found = False
+    for li in range(len(lines)):
+        var line = String(lines[li].strip())
+        if line == "maps:":
+            in_maps = True
+            continue
+        if in_maps and (line == "end" or line.byte_length() == 0):
+            break
+        if not in_maps:
+            continue
+        var matches = binary_path.byte_length() > 0 and (
+            line.find(binary_path) >= 0 or (base_name.byte_length() > 0 and line.find(base_name) >= 0)
+        )
+        if not matches:
+            continue
+        # Format: `<start>-<end> <perms> <offset> ...`
+        var parts = line.split(" ")
+        if len(parts) < 3:
+            continue
+        var range_str = String(parts[0])
+        var dash = range_str.find("-")
+        if dash <= 0:
+            continue
+        var start_s = String(range_str[byte=:dash])
+        var off_s = String(parts[2])
+        var s_raw = start_s.as_bytes()
+        var o_raw = off_s.as_bytes()
+        var p_start = _parse_hex_u64_slice(s_raw, 0, len(s_raw))
+        var p_off = _parse_hex_u64_slice(o_raw, 0, len(o_raw))
+        if p_start[0] and p_off[0] and p_start[1] >= p_off[1]:
+            var cand = p_start[1] - p_off[1]
+            if not found or cand < best_base:
+                best_base = cand
+                found = True
+    return best_base
+
+
+def symbolize_crash_log_file(log_path: String, binary_path: String) -> String:
+    """Offline crash-log symbolizer for `flint crash symbolize`.
+
+    Reads `log_path` and `binary_path` (falling back to the log's `executable:` field if
+    `binary_path` is empty), parses ELF64 `.symtab`/`.dynsym` + DWARF `.debug_line` tables,
+    infers any PIE load base from `maps:`, and annotates every backtrace frame address with
+    `symbol+0xoff` and `at file:line`.
+    """
+    var log_bytes = read_bytes(log_path)
+    if len(log_bytes) == 0:
+        return String()
+    var log_text = String(unsafe_from_utf8=log_bytes)
+    var raw_lines = log_text.split("\n")
+    var lines = List[String](capacity=len(raw_lines))
+    for i in range(len(raw_lines)):
+        lines.append(String(raw_lines[i]))
+
+    var bin_path = binary_path
+    if bin_path.byte_length() == 0:
+        for i in range(len(lines)):
+            var s = String(lines[i].strip())
+            if s.startswith("executable:"):
+                bin_path = String(s[byte=11:].strip())
+                break
+
+    var elf_bytes = read_bytes(bin_path) if bin_path.byte_length() > 0 else List[UInt8]()
+    var syms = parse_elf64_symtab(elf_bytes)
+    var line_rows = parse_elf64_dwarf_line(elf_bytes)
+    var load_base = _infer_load_base_from_maps(lines, bin_path)
+
+    var out = String()
+    var in_backtrace = False
+    for i in range(len(lines)):
+        var line = lines[i]
+        var trimmed = String(line.strip())
+        if trimmed == "backtrace:":
+            in_backtrace = True
+            out += line + "\n"
+            continue
+        if in_backtrace and (
+            trimmed.startswith("cvars:")
+            or trimmed.startswith("log:")
+            or trimmed.startswith("maps:")
+            or trimmed == "end"
+        ):
+            in_backtrace = False
+
+        var is_frame_line = in_backtrace or trimmed.startswith("#") or trimmed.startswith("pc ")
+        if is_frame_line:
+            var addr_res = _extract_first_hex_addr(line)
+            if addr_res[0]:
+                var addr = addr_res[1]
+                var rel = addr - load_base if (load_base > 0 and addr >= load_base) else addr
+                var entry = symbolize_address_elf(syms, rel)
+                var loc = resolve_dwarf_line(line_rows, rel)
+                if loc[0] and loc[1].byte_length() > 0:
+                    entry += " at " + loc[1] + ":" + String(loc[2])
+                out += line + "  -> " + entry + "\n"
+                continue
+        if i + 1 < len(lines) or line.byte_length() > 0:
+            out += line + "\n"
+    return out^
+
+
 def format_profiler_flight_recorder(timeline: ProfileTimeline, max_frames: Int = 30) -> String:
     """Formats the last `max_frames` (default 30) profiled frames for crash flight-recorder reports."""
     return timeline.format_flight_recorder(max_frames)

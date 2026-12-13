@@ -37,10 +37,16 @@ from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
 from std.time import monotonic
 from flint.core.memory import (
+    FLINT_HEAP_MEDIUM_MAX,
+    FlintHeap,
+    MEM_FRAME,
     _mmap_anon,
     _munmap_anon,
     tls_bind_profiler_ring,
     tls_get_profiler_ring,
+    tls_scratch_alloc,
+    tls_scratch_restore,
+    tls_scratch_save,
 )
 from flint.platform.os import (
     close_fd,
@@ -727,6 +733,7 @@ struct ProfileTimeline(Movable):
     var _async_flushes_done: Int
     var gpu_spans_ingested: Int
     var counters_ingested: Int
+    var _heap: FlintHeap
 
     def __init__(out self):
         self.handle = Profiler()
@@ -772,6 +779,7 @@ struct ProfileTimeline(Movable):
         self._async_flushes_done = 0
         self.gpu_spans_ingested = 0
         self.counters_ingested = 0
+        self._heap = FlintHeap(default_tag=MEM_FRAME, medium_arena_bytes=FLINT_HEAP_MEDIUM_MAX)
 
     def _stop_async_writer(mut self):
         if self._async_state != 0:
@@ -793,7 +801,7 @@ struct ProfileTimeline(Movable):
         if self.fd >= 0:
             close_fd(self.fd)
         if self.buffer != 0:
-            external_call["free", NoneType](self.buffer)
+            _ = self._heap.free(self.buffer)
         if self.raw_block != 0:
             _munmap_anon(self.raw_block, BLOCK_BYTES)
 
@@ -1015,26 +1023,37 @@ struct ProfileTimeline(Movable):
         self.candidate_ms = total_ms
         self.candidate.clear()
         self.display_events_in_frame = len(self.frame_events)
-        var stacks = List[UInt64](length=MAX_LANES * MAX_DEPTH, fill=0)
-        var depths = List[Int](length=MAX_LANES, fill=0)
+        var mark = tls_scratch_save()
+        var stacks_addr = tls_scratch_alloc(MAX_LANES * MAX_DEPTH * 8, 16)
+        var depths_addr = tls_scratch_alloc(MAX_LANES * 8, 16)
+        if stacks_addr == 0 or depths_addr == 0:
+            tls_scratch_restore(mark)
+            return
+        var stacks = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=stacks_addr)
+        var depths = Pointer[Int64, MutAnyOrigin](unsafe_from_address=depths_addr)
+        for i in range(MAX_LANES * MAX_DEPTH):
+            stacks[unsafe_offset=i] = 0
+        for i in range(MAX_LANES):
+            depths[unsafe_offset=i] = 0
         var index = len(self.frame_events)
         while index > 0 and len(self.candidate) < MAX_DISPLAY_EVENTS:
             index -= 1
             ref event = self.frame_events[index]
             if Int64(event.ended - self.frame_started) < 0 or event.zone == ZONE_FRAME:
                 continue
-            var depth = depths[event.lane]
+            var depth = Int(depths[unsafe_offset=event.lane])
             # Going backwards in time, a zone that starts after this one ends is
             # a sibling or a sibling's child, not a parent.
-            while depth > 0 and Int64(stacks[event.lane * MAX_DEPTH + depth - 1] - event.ended) >= 0:
+            while depth > 0 and Int64(stacks[unsafe_offset=event.lane * MAX_DEPTH + depth - 1] - event.ended) >= 0:
                 depth -= 1
             var clamped_start = event.started if Int64(event.started - self.frame_started) >= 0 else self.frame_started
             var start_ms = self.to_ms(clamped_start - self.frame_started)
             self.candidate.append(DisplayEvent(event.zone, event.lane, depth, start_ms, self.to_ms(event.ended - self.frame_started)))
             if depth < MAX_DEPTH:
-                stacks[event.lane * MAX_DEPTH + depth] = event.started
+                stacks[unsafe_offset=event.lane * MAX_DEPTH + depth] = event.started
                 depth += 1
-            depths[event.lane] = depth
+            depths[unsafe_offset=event.lane] = Int64(depth)
+        tls_scratch_restore(mark)
 
     def show_held_frame(mut self):
         swap(self.display, self.candidate)
@@ -1094,7 +1113,7 @@ struct ProfileTimeline(Movable):
         else:
             self._stop_async_writer()
         if self.buffer != 0:
-            external_call["free", NoneType](self.buffer)
+            _ = self._heap.free(self.buffer)
             self.buffer = 0
 
     def report(mut self):
@@ -1158,7 +1177,7 @@ struct ProfileTimeline(Movable):
             close_fd(self.fd)
             self.fd = -1
         if self.buffer != 0:
-            external_call["free", NoneType](self.buffer)
+            _ = self._heap.free(self.buffer)
             self.buffer = 0
         self.buffer_used = 0
         self.file_bytes = 0
@@ -1173,7 +1192,7 @@ struct ProfileTimeline(Movable):
             print("PROFILE_FILE_FAILED " + path)
             self.path = String()
             return
-        self.buffer = external_call["malloc", Int](FILE_BUFFER_BYTES)
+        self.buffer = self._heap.alloc(FILE_BUFFER_BYTES, MEM_FRAME)
         if self.buffer == 0:
             print("PROFILE_FILE_FAILED " + path)
             close_fd(self.fd)

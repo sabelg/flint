@@ -150,7 +150,7 @@ def process_model(mut model: NativeModel, opts: KitOptions) raises -> String:
     var retopo_max_err: Float32 = 0
     var baked_texels = 0
     var baked_extra_texels = 0
-    var bake_res = max(16, min(512, opts.resolution))
+    var bake_res = max(16, min(2048, opts.resolution))
     for m in range(len(model.meshes)):
         if model.meshes[m].triangle_count() == 0:
             continue
